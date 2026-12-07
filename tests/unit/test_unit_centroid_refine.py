@@ -549,7 +549,7 @@ def test_refine_default_is_auto_and_none_is_main():
     from tests._wave_fixtures import _lazy_import_driver
     kmeans_cli = _lazy_import_driver("centroid.kmeans_cli")
     args = kmeans_cli.build_parser().parse_args(["16"])
-    assert args.refine == "auto" and args.refine_iterations == 200 and args.refine_probes == 16
+    assert args.refine == "auto" and args.refine_iterations == 200 and args.refine_probes is None
     bare = kmeans_cli.build_parser().parse_args([])
     kmeans_cli.validate_mode_policy(bare)
     assert bare.n_centroids == "auto" and bare.n_centroids_default and bare.refine == "auto"
@@ -616,8 +616,8 @@ def test_w19_roofline_gather_bucket_fused_q_and_nondiv_probes(monkeypatch):
     plan = ro._window_plan(prob.left, prob.right, prob.n_occ)
     psi_pack, g_bounds, (nb_i, ns_i, _) = ro._resident(prob, four)
     kq_d, kinv_d, _, _, c_kf_d, w_d, _ = ro._q_side(prob, four)
-    p_t = ro._program_full(four, 8, 8, plan, 1e-4, g_bounds, "q", False, False, nb_i, ns_i, 8, 2.0, 16 << 20, budget=1 << 34)
-    p_f = ro._program_full(four, 8, 8, plan, 1e-4, g_bounds, "q", False, False, nb_i, ns_i, 8, 2.0, 16 << 20, budget=1)
+    p_t = ro._program_full(four, 8, 8, plan, 1e-4, g_bounds, "q", False, nb_i, ns_i, budget=1 << 34)
+    p_f = ro._program_full(four, 8, 8, plan, 1e-4, g_bounds, "q", False, nb_i, ns_i, budget=1)
     o_t = [np.asarray(a.addressable_data(0)) for a in p_t(r_d, l_d, psi_pack, kq_d, kinv_d, c_kf_d, w_d)]
     o_f = [np.asarray(a.addressable_data(0)) for a in p_f(r_d, l_d, psi_pack, kq_d, kinv_d, c_kf_d, w_d)]
     for k_i in range(3):
@@ -759,34 +759,55 @@ def test_a_step_that_merges_points_is_refused_not_fatal():
     assert len(np.unique(res.rows, axis=0)) == 2 and res.value < res.value_start
 
 
-def test_auto_count_grows_until_the_tolerances_residual():
-    """``n_centroids auto`` with the refinement: a set whose refined J_v already meets the tolerance's J_v (within
-    the slack) is kept; a set 6 times short grows, each step within GROW_STEP, until its J_v meets it or the rounds
-    run out (cells with deep kept shells were 1.05 to 1.74 times short of the count)."""
-    from centroid.refine_stage import GROW_ROUNDS, GROW_SLACK, GROW_STEP, grow_to_tolerance
-    rule = SimpleNamespace(residual=1e-5, L=16.0, B=52.0, n_atoms=2, tolerance_mev=5.0)
-    dens = {"left": np.ones((12, 12, 12)), "right": np.ones((12, 12, 12))}
-    wfn = SimpleNamespace(cell_volume=270.0)
-    rows = []
-    row = lambda label, text: rows.append((label, text))
-    assert grow_to_tolerance(None, rule, dens, wfn, None, {"j_v_end": 1.1e-5}, 272, row,
-                             place=None, refine=None) is None
-    assert rows[-1][0] == "count check" and rows[-1][1].endswith("kept")
-    placed = []
+def test_exchange_score_and_near_gap_bands():
+    """The probe estimate of a set's exchange error: which bands count, the unit, the orbit mean."""
+    from centroid.refine_stage import RY_EV, exchange_score, near_gap_bands, orbit_mean
 
-    def place(n):
-        placed.append(n)
-        return np.zeros((n, 3), dtype=np.int64), n
+    ev = np.array([-40.0, -40.0, -12.0, -6.0, -3.0, 0.0, 2.0, 5.0]) / RY_EV
+    e = np.tile(ev, (4, 1))
+    e[1, 5] += 0.3 / RY_EV                                    # the VBM is the maximum over k: threshold -9.7 eV
+    assert near_gap_bands(e, (1, 8), 6).tolist() == [False, False, True, True, True, True, True]
+    assert near_gap_bands(None, (1, 8), 6) is None and near_gap_bands(e, (1, 8), 0) is None
 
-    def refine(rows_in):                       # J_v falls as N^-6 (an exponential tail seen locally)
-        n = len(rows_in)
-        return SimpleNamespace(rows=rows_in, lattice=(1, 1, 1), receipt={"j_v_end": 6e-5 * (272 / n) ** 6})
+    # q weights summing to 4: one unit of the sums of (m, k) is RY_EV / 4 eV of |Sigma_x|.  Two k, three bands.
+    u = 4.0 / 1e3                                             # the sums that make 1 meV * RY_EV
+    caps = np.zeros((2, 3, 3))
+    caps[..., 0] = 16.0
+    caps[0, :, 1] = 16.0 + np.array([3.0, -1.0, 0.0]) * u     # signed (meV / RY_EV): k0 = [3, -1, 0]
+    caps[1, :, 1] = 16.0 + np.array([-1.0, -1.0, 8.0]) * u    #                       k1 = [-1, -1, 8]
+    caps[..., 2] = 16.0
+    near = np.array([True, True, False])
+    got = exchange_score(caps, near, q_weight_sum=4.0)
+    np.testing.assert_allclose(got["signed"], RY_EV * np.array([[3.0, -1.0, 0.0], [-1.0, -1.0, 8.0]]), rtol=1e-9)
+    np.testing.assert_allclose(got["near_rms"], RY_EV * np.sqrt((9 + 1 + 1 + 1) / 4.0), rtol=1e-9)
+    np.testing.assert_allclose(got["near_max"], 3.0 * RY_EV, rtol=1e-9)
+    np.testing.assert_allclose(got["near_kmean"], RY_EV * np.sqrt((1.0 + 1.0) / 2.0), rtol=1e-9)   # k-means 1, -1
+    np.testing.assert_allclose(got["all_rms"], RY_EV * np.sqrt((9 + 1 + 0 + 1 + 1 + 64) / 6.0), rtol=1e-9)
+    np.testing.assert_allclose(got["near_sx"], RY_EV * 16.0 / 4.0, rtol=1e-9)
+    assert got["near_bands"] == 2
+    assert exchange_score(caps, None, q_weight_sum=4.0)["near_bands"] == 3              # no energies: every band
 
-    got = grow_to_tolerance(None, rule, dens, wfn, None, {"j_v_end": 6e-5}, 272, row, place=place, refine=refine)
-    assert got.receipt["grown_from"] == 272 and 1 <= got.receipt["rounds"] <= GROW_ROUNDS
-    steps = [b / a for a, b in zip([272] + placed[:-1], placed)]
-    assert all(GROW_STEP[0] - 0.01 <= s <= GROW_STEP[1] + 0.01 for s in steps)
-    assert got.receipt["j_v_end"] <= GROW_SLACK * rule.residual
+    # one q per star: both k in one orbit, the sums are averaged over it before anything is read
+    np.testing.assert_allclose(orbit_mean(caps, np.array([7, 7]))[0], caps.mean(axis=0))
+    star = exchange_score(caps, near, q_weight_sum=4.0, k_class=np.array([7, 7]))
+    np.testing.assert_allclose(star["near_rms"], RY_EV * 1.0, rtol=1e-9)                # [1, -1] at both k
+    np.testing.assert_allclose(star["near_kmean"], star["near_rms"], rtol=1e-12)
+    two = exchange_score(caps, near, q_weight_sum=4.0, k_class=np.array([0, 1]))        # orbits of one k: no change
+    np.testing.assert_allclose(two["signed"], got["signed"], rtol=1e-12)
+
+
+def test_exchange_row_says_how_the_start_was_chosen():
+    """The stage's exchange error row: met at the first start, met later, not met, or --starts K."""
+    from tests._wave_fixtures import _lazy_import_driver
+    kmeans_cli = _lazy_import_driver("centroid.kmeans_cli")
+    r = dict(x_near=3.21, x_near_max=9.5, x_near_bands=36)
+    head = "3.21 meV rms (max 9.50) over k and the 36 bands within 10 eV of the gap, estimated from the probes; 5 meV asked"
+    assert kmeans_cli._exchange_text(r, 5.0, 1, 3, True, False) == head
+    assert kmeans_cli._exchange_text(r, 5.0, 2, 3, True, False) == head + "; start 2 is the first to meet it"
+    assert kmeans_cli._exchange_text(r, 5.0, 6, 6, False, True) == head + "; the lowest of 6 starts"
+    late = kmeans_cli._exchange_text(dict(r, x_near=6.1), 5.0, 3, 3, False, False)
+    assert "the lowest of 3 starts, none meets it" in late and "a larger count lowers it" in late
+    assert kmeans_cli.FEW_ORBITS == 12 and kmeans_cli.FEW_ORBIT_STARTS == 10 and kmeans_cli.MORE_STARTS == 3
 
 
 # ==========================================================================
@@ -922,3 +943,564 @@ def test_hsuite_kmeans_auto_refine_policy_and_comparator(tmp_path):
     ))
     bad = chain.auto_refine_centroid_problems(h2_dir, "kmeans_auto_refine", "_auto_refine")
     assert any("strict J descent" in p for p in bad), bad
+
+
+# ==========================================================================
+# Source: 4 Pareto-proven exact-G Coulomb refinement speedups
+# ==========================================================================
+def test_choose_refine_kgrid_and_coarse_q_stars():
+    """Verify k-axis downsampling table (1..24), hex/cubic invariance, mixed-stride & shift guards, and coarse q-stars."""
+    from centroid.refine_stage import _choose_refine_kgrid, q_stars_for_context
+
+    want_axis = {
+        1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 3, 7: 7, 8: 4, 9: 3, 10: 5, 11: 11, 12: 4,
+        13: 13, 14: 7, 15: 3, 16: 4, 17: 17, 18: 3, 19: 19, 20: 4, 21: 3, 22: 22, 23: 23, 24: 4,
+    }
+    for n, tgt in want_axis.items():
+        kg_c, st = _choose_refine_kgrid((n, 1, 1), None)
+        assert kg_c == (tgt, 1, 1) and st == (n // tgt, 1, 1), (n, kg_c, st)
+
+    # Hexagonal C6 + TRS: 8x8x1 -> 4x4x1, 6x6x1 -> 3x3x1, 3x3x1 -> unchanged
+    c6 = np.array([[0, -1, 0], [1, 1, 0], [0, 0, 1]], dtype=np.int64)
+    hex_mats = np.stack([np.linalg.matrix_power(c6, p) for p in range(6)]
+                        + [-np.linalg.matrix_power(c6, p) for p in range(6)])
+    sym_hex = SimpleNamespace(sym_mats_k=hex_mats)
+    assert _choose_refine_kgrid((8, 8, 1), sym_hex) == ((4, 4, 1), (2, 2, 1))
+    assert _choose_refine_kgrid((6, 6, 1), sym_hex) == ((3, 3, 1), (2, 2, 1))
+    assert _choose_refine_kgrid((3, 3, 1), sym_hex) == ((3, 3, 1), (1, 1, 1))
+
+    # Cubic swap/inversion: 8x8x8 -> 4x4x4, 4x4x4 -> unchanged
+    swap_xy = np.array([[0, 1, 0], [1, 0, 0], [0, 0, 1]], dtype=np.int64)
+    sym_cub = SimpleNamespace(sym_mats_k=np.stack([np.eye(3, dtype=np.int64), swap_xy, -np.eye(3, dtype=np.int64)]))
+    assert _choose_refine_kgrid((8, 8, 8), sym_cub) == ((4, 4, 4), (2, 2, 2))
+    assert _choose_refine_kgrid((4, 4, 4), sym_cub) == ((4, 4, 4), (1, 1, 1))
+
+    # Mixed-stride symmetry-breaking fallback: (8, 4, 4) gives stride (2, 1, 1), broken by swap_xy
+    assert _choose_refine_kgrid((8, 4, 4), sym_cub) == ((8, 4, 4), (1, 1, 1))
+
+    # Shifted grid symmetry guard: (0.5, 0.5, 0.5) on 8x8x8 breaks -I under stride (2,2,2),
+    # whereas shift only along un-downsampled z=(0,0,0.5) on 8x8x1 still downsamples cleanly
+    assert _choose_refine_kgrid((8, 8, 8), sym_cub, shift=(0.5, 0.5, 0.5)) == ((8, 8, 8), (1, 1, 1))
+    assert _choose_refine_kgrid((8, 8, 1), sym_hex, shift=(0.0, 0.0, 0.5)) == ((4, 4, 1), (2, 2, 1))
+
+    # Coarse q_stars_for_context on hex 8x8x1 -> 4x4x1
+    from gw import qgrid_symmetry
+    kx, ky, kz = np.meshgrid(np.arange(8), np.arange(8), np.arange(1), indexing="ij")
+    k_int = np.stack([kx.ravel(), ky.ravel(), kz.ravel()], axis=1)
+    # Partition 8x8x1 into hex stars
+    star_id = np.full(64, -1, dtype=np.int64)
+    nxt = 0
+    for i in range(64):
+        if star_id[i] >= 0:
+            continue
+        imgs = (hex_mats @ k_int[i]) % np.array([8, 8, 1])
+        flat = np.ravel_multi_index(tuple(imgs.T), (8, 8, 1))
+        star_id[flat] = nxt
+        nxt += 1
+    sym_mock = SimpleNamespace(kvecs_asints=k_int, irr_idx_q=star_id)
+    cx, cy, cz = np.meshgrid(np.arange(4), np.arange(4), np.arange(1), indexing="ij")
+    q_c = np.stack([cx.ravel(), cy.ravel(), cz.ravel()], axis=1) / np.array([4.0, 4.0, 1.0])
+    ctx = SimpleNamespace(kgrid_full=(8, 8, 1), kgrid_refine=(4, 4, 1), coarse_k_idx=np.arange(16), q_all=q_c)
+    orig = qgrid_symmetry.resolve_qgrid_symmetry_tables
+    try:
+        qgrid_symmetry.resolve_qgrid_symmetry_tables = lambda **kw: SimpleNamespace(use_ibz=True)
+        reps, weights, use_ibz = q_stars_for_context(sym_mock, np.zeros((1, 3), dtype=np.int64), (12, 12, 12), ctx)
+        assert use_ibz is True and int(weights.sum()) == 16 and len(reps) < 16
+        qgrid_symmetry.resolve_qgrid_symmetry_tables = lambda **kw: SimpleNamespace(use_ibz=False)
+        reps_f, weights_f, use_ibz_f = q_stars_for_context(sym_mock, np.zeros((1, 3), dtype=np.int64), (12, 12, 12), ctx)
+        assert use_ibz_f is False and len(reps_f) == 16 and np.all(weights_f == 1.0)
+    finally:
+        qgrid_symmetry.resolve_qgrid_symmetry_tables = orig
+
+
+def test_coulomb_table_kgrid_override_scales_head_cleanly():
+    """Passing ``kgrid=kgrid_c`` to ``coulomb_table`` scales the q=0 head to match the coarse q-grid identically."""
+    from centroid.refine_stage import coulomb_table
+
+    avec_3d = np.diag([6.0, 6.0, 6.0])
+    bvec_3d = 2.0 * np.pi * np.linalg.inv(avec_3d).T
+    omega_3d = float(np.linalg.det(avec_3d))
+    wfn_full = SimpleNamespace(blat=1.0, bvec=bvec_3d, cell_volume=omega_3d, ecutwfc=20.0, kgrid=np.array([8, 8, 8]))
+    wfn_coarse = SimpleNamespace(blat=1.0, bvec=bvec_3d, cell_volume=omega_3d, ecutwfc=20.0, kgrid=np.array([4, 4, 4]))
+    deck_3d = dict(sys_dim=3, bare_coulomb_cutoff=None, mc_average_vcoul_body=False,
+                   use_bgw_vcoul=False, mc_average_placement="off", bgw_metal_q0_treatment="exact",
+                   head_minibz_average=True)
+    qpts = np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0]], dtype=np.float64)
+    miller = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.int32)
+
+    v_full = coulomb_table(deck_3d, wfn_full, qpts, miller)
+    v_override = coulomb_table(deck_3d, wfn_full, qpts, miller, kgrid=(4, 4, 4))
+    v_native = coulomb_table(deck_3d, wfn_coarse, qpts, miller)
+    np.testing.assert_allclose(v_override, v_native, rtol=1e-13, atol=1e-15)
+    assert v_override[0, 0] > 0.0 and v_full[0, 0] > v_override[0, 0]
+    np.testing.assert_allclose(v_full[0, 0] / v_override[0, 0], 4.0, rtol=1e-2)  # 3D head scales as N_q^(2/3)
+    np.testing.assert_allclose(v_override[:, 1:], v_full[:, 1:], rtol=1e-13)
+
+
+def test_virtual_band_sketch_exactness_and_ibz_invariance():
+    """Verify ``_build_virtual_sketch`` properties, exact orthogonal invariance, and ``< 1e-13`` IBZ parity."""
+    from centroid.refine_objective import IBZKTable, RefineProblem, value_and_grad
+    from centroid.refine_probes import draw_probes, project_probes
+    from centroid.refine_stage import (
+        VIRTUAL_SKETCH_TARGET,
+        _build_virtual_sketch,
+        _sketch_ibz_table,
+        _sketch_psi_bands,
+        _unfold_child_psi_G,
+    )
+
+    # (1) Threshold & orthogonality properties
+    assert _build_virtual_sketch(100, 16) is None
+    assert _build_virtual_sketch(144 + VIRTUAL_SKETCH_TARGET, 144) is None
+    s_mat = _build_virtual_sketch(1018, 144, seed=7)
+    assert s_mat is not None and s_mat.shape == (VIRTUAL_SKETCH_TARGET, 874) and s_mat.dtype == np.float64
+    np.testing.assert_allclose(s_mat @ s_mat.T, (874.0 / VIRTUAL_SKETCH_TARGET) * np.eye(VIRTUAL_SKETCH_TARGET),
+                               rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(float(np.trace(s_mat.T @ s_mat)), 874.0, rtol=1e-12)
+    assert np.array_equal(s_mat, _build_virtual_sketch(1018, 144, seed=7))
+    assert not np.array_equal(s_mat, _build_virtual_sketch(1018, 144, seed=8))
+
+    # (2) End-to-end synthetic multi-band test with IBZ unfolding (both spatial ops and TRS)
+    s = _system()
+    W, w = _group()
+    mesh = _mesh((1, 1))
+    # Build 16 synthetic virtual bands on top of exact bands [0..4) by unfolding IBZ parents cleanly
+    # Parent k indices on the 2x2x2 C4v grid: find orbits under W (+ TRS via -W)
+    nk, _, ns, ng = s.psi.shape
+    l_top = N_OCC  # 4 exact bands
+    n_vir = 12
+    nb_full = l_top + n_vir
+    rng = np.random.default_rng(19)
+    # Build IBZ mapping over s.kpts using W (and -W for TRS)
+    parent_k_list, k_to_ibz = [], np.zeros(nk, dtype=np.int32)
+    R_k = np.zeros((nk, 3, 3), dtype=np.float64)
+    tau_k = np.zeros((nk, 3), dtype=np.float64)
+    is_trs = np.zeros(nk, dtype=bool)
+    k_to_uniq = np.zeros(nk, dtype=np.int32)
+    seen_k: dict[int, int] = {}
+    for ik in range(nk):
+        if ik in seen_k:
+            continue
+        p_slot = len(parent_k_list)
+        parent_k_list.append(ik)
+        seen_k[ik] = p_slot
+        k_to_ibz[ik] = p_slot
+        R_k[ik] = np.eye(3)
+        for s_i in range(len(W)):
+            for tr in (False, True):
+                sign = -1.0 if tr else 1.0
+                k_img = (sign * (s.kpts[ik] @ W[s_i])) % 1.0
+                jk = int(np.argmin(np.abs(s.kpts - k_img[None, :]).sum(axis=1)))
+                if jk not in seen_k:
+                    seen_k[jk] = p_slot
+                    k_to_ibz[jk] = p_slot
+                    R_k[jk] = W[s_i].astype(np.float64)
+                    tau_k[jk] = w[s_i]
+                    is_trs[jk] = tr
+                    k_to_uniq[jk] = s_i
+    parent_k = np.array(parent_k_list, dtype=np.int32)
+    assert len(parent_k) < nk
+    tbl_full = IBZKTable(
+        nk=nk, nk_ibz=len(parent_k), nb=nb_full, parent_k=parent_k, k_to_ibz=k_to_ibz,
+        R_k=R_k, tau_k=tau_k, is_trs=is_trs, D_spin=np.ones((nk, 1, 1), dtype=np.complex128),
+        u_blocks=[None] * nk, R_uniq=W.astype(np.float64), tau_uniq=w.astype(np.float64),
+        k_to_uniq=k_to_uniq, k_parent_vec=s.kpts[parent_k[k_to_ibz]], is_sym_exact=True,
+    )
+    # Populate parent wavefunctions (exact prefix + synthetic virtual bands), unfold children exactly
+    psi_ibz_full = np.zeros((len(parent_k), nb_full, ns, ng), dtype=np.complex128)
+    for p_slot, p_ik in enumerate(parent_k):
+        psi_ibz_full[p_slot, :l_top] = s.psi[p_ik, :l_top]
+        lv = s.live[p_ik]
+        ng_lv = int(np.count_nonzero(lv))
+        raw = rng.standard_normal((n_vir, ng_lv)) + 1j * rng.standard_normal((n_vir, ng_lv))
+        q_v, _ = np.linalg.qr(raw.T, mode="reduced")
+        psi_ibz_full[p_slot, l_top:, 0, lv] = q_v
+    psi_bz_full = np.stack([_unfold_child_psi_G(psi_ibz_full, tbl_full, ki, s.miller, s.live, s.kpts)
+                            for ki in range(nk)])
+
+    # Sketch n_vir=12 -> r_v=6
+    r_v = 6
+    s_vir = _build_virtual_sketch(nb_full, l_top, target=r_v, seed=3)
+    assert s_vir is not None and s_vir.shape == (r_v, n_vir)
+    nb_eff = l_top + r_v
+    psi_ibz_sk = _sketch_psi_bands(psi_ibz_full, l_top, s_vir)
+    psi_bz_sk = _sketch_psi_bands(psi_bz_full, l_top, s_vir)
+    tbl_sk = _sketch_ibz_table(tbl_full, nb_eff, l_top)
+    assert tbl_sk is not None and tbl_sk.nb == nb_eff and tbl_sk.k_perm_grp is None
+
+    # Verify child unfolding of sketched parent matches sketching of unfolded child to < 1e-14
+    for ki in range(nk):
+        unfolded = _unfold_child_psi_G(psi_ibz_sk, tbl_sk, ki, s.miller, s.live, s.kpts)
+        np.testing.assert_allclose(unfolded, psi_bz_sk[ki], atol=1e-14, rtol=1e-13)
+
+    # Project probes and compare sketched IBZ vs sketched full-BZ value_and_grad (< 1e-13!)
+    probe_miller, _ = complete_probes()
+    flat = np.ravel_multi_index((probe_miller % np.array(BOX)).T, BOX)
+    xi = draw_probes(np.sqrt(np.stack(s.vq)[:, flat]), n_random=7, n_det=1, seed=5)
+    closed, _ = _orbits(REPS_BOX, BOX)
+
+    prob_bz_sk = RefineProblem(
+        read_psi_G=lambda k: psi_bz_sk[int(k)], miller=s.miller, live=s.live, kpts=s.kpts,
+        kq=s.kq, couplings=None, q_weight=np.ones(nk), left=(0, l_top), right=(0, nb_eff),
+        n_occ=l_top, ridge_rel=RIDGE,
+    )
+    c_bz_sk = project_probes(prob_bz_sk, s.kpts, probe_miller, xi, fft_grid=BOX, mesh=mesh)
+    prob_bz_sk = prob_bz_sk._replace(couplings=c_bz_sk)
+
+    parent_map = {int(parent_k[p]): p for p in range(len(parent_k))}
+    prob_ibz_sk = prob_bz_sk._replace(
+        read_psi_G=lambda k: psi_ibz_sk[parent_map[int(k)]] if int(k) in parent_map else psi_bz_sk[int(k)],
+        ibz_table=tbl_sk,
+    )
+    c_ibz_sk = project_probes(prob_ibz_sk._replace(couplings=None), s.kpts, probe_miller, xi, fft_grid=BOX, mesh=mesh)
+    np.testing.assert_allclose(np.asarray(c_ibz_sk), np.asarray(c_bz_sk), atol=1e-12 * float(np.abs(c_bz_sk).max()))
+    prob_ibz_sk = prob_ibz_sk._replace(couplings=c_ibz_sk)
+
+    val_bz = value_and_grad(prob_bz_sk, closed, BOX, mesh=mesh, ibz=False)
+    val_ibz = value_and_grad(prob_ibz_sk, closed, BOX, mesh=mesh, ibz=True)
+    assert abs(val_ibz.value - val_bz.value) < 1e-13 * max(1.0, abs(val_bz.value))
+    assert abs(val_ibz.j_v - val_bz.j_v) < 1e-13 * max(1.0, abs(val_bz.j_v))
+    assert abs(val_ibz.j_x - val_bz.j_x) < 1e-13 * max(1.0, abs(val_bz.j_x))
+    np.testing.assert_allclose(val_ibz.grad, val_bz.grad, rtol=1e-12, atol=1e-13 * max(1.0, float(np.abs(val_bz.grad).max())))
+
+    # Also verify J_v parity: sketched J_v is bounded and close to full J_v (and exact under full orthogonal rotation)
+    prob_full = RefineProblem(
+        read_psi_G=lambda k: psi_bz_full[int(k)], miller=s.miller, live=s.live, kpts=s.kpts,
+        kq=s.kq, couplings=None, q_weight=np.ones(nk), left=(0, l_top), right=(0, nb_full),
+        n_occ=l_top, ridge_rel=RIDGE,
+    )
+    c_full = project_probes(prob_full, s.kpts, probe_miller, xi, fft_grid=BOX, mesh=mesh)
+    val_full = value_and_grad(prob_full._replace(couplings=c_full), closed, BOX, mesh=mesh, ibz=False)
+    assert 0.0 < val_bz.j_v < 1.0 and abs(val_bz.j_v - val_full.j_v) < 0.25 * max(val_full.j_v, 0.1)
+
+
+def test_resolve_refine_probes_and_preflight():
+    """Verify adaptive probe schedule and preflight acceptance of ``refine_probes=None``."""
+    from centroid.refine_stage import preflight, resolve_refine_probes
+
+    assert resolve_refine_probes(None, 1) == 16
+    assert resolve_refine_probes(None, 4) == 16
+    assert resolve_refine_probes(None, 5) == 13
+    assert resolve_refine_probes(None, 8) == 8
+    assert resolve_refine_probes(None, 9) == 8
+    assert resolve_refine_probes(None, 16) == 8
+    assert resolve_refine_probes(0, 16) == 8
+    assert resolve_refine_probes(24, 16) == 24
+    assert resolve_refine_probes(16, 64) == 16
+    assert resolve_refine_probes(None, 8, n_g=2313) == 16
+    assert resolve_refine_probes(None, 9, n_g=81345) == 8
+
+    wfn = SimpleNamespace(occs=np.repeat([[1.0] * 4 + [0.0] * 4], 2, axis=0),
+                          blat=1.0, bvec=np.eye(3), cell_volume=100.0, ecutwfc=10.0, kgrid=np.array([2, 1, 1]))
+    deck = dict(sys_dim=3, bare_coulomb_cutoff=10.0, mc_average_vcoul_body=False, head_correction="off",
+                use_bgw_vcoul=False, mc_average_placement="off", bgw_metal_q0_treatment="exact")
+    # refine_probes=None passes preflight cleanly; explicit < 2 still refuses GATE refine_options
+    preflight(SimpleNamespace(density_mode="scalar", refine_probes=None, refine_iterations=20),
+              wfn, deck, ((0, 4), (0, 8)))
+    with pytest.raises(ValueError, match="GATE refine_options"):
+        preflight(SimpleNamespace(density_mode="scalar", refine_probes=1, refine_iterations=20),
+                  wfn, deck, ((0, 4), (0, 8)))
+
+
+# ── (g) exchange sums of the fitted couplings by k and band (the quality score of a refined set) ────────────────────
+def band_referee(u, *, qs=None, weights=None, couplings=None):
+    """Exchange sums by dense linear algebra, ``(n_k, L, 3)``: over q (weights) and the occupied right bands
+    ``[sum V_jj, sum (Pi V Pi)_jj, Re sum (Pi V)_jj]`` (the columns of ``RefineValue.band_caps``).  The fitted
+    exchange of left band ``m`` at k is ``-`` column 1, the exact one ``-`` column 0."""
+    s = _system()
+    qs = range(len(s.kpts)) if qs is None else qs
+    weights = np.ones(len(qs)) if weights is None else weights
+    n_l, n_b = LEFT[1] - LEFT[0], RIGHT[1] - RIGHT[0]
+    occ = _occ_pairs().reshape(len(s.kpts), n_l, n_b)
+    out = np.zeros((len(s.kpts), n_l, 3))
+    for j, (iq, wq) in enumerate(zip(qs, weights)):
+        if couplings is None:
+            v = s.V[iq]
+        else:
+            cm = couplings[j].reshape(couplings.shape[1], -1).T
+            v = cm @ cm.conj().T
+        pi = _projector(u, iq)
+        diags = (np.diag(v).real, np.diag(pi @ v @ pi.conj().T).real, np.diag(pi @ v).real)
+        for col, d in enumerate(diags):
+            out[..., col] += wq * np.sum(np.where(occ, d.reshape(occ.shape), 0.0), axis=2)
+    return out
+
+
+def _multiplet_sums(caps):
+    """Partial sums of ``(n_k, L, 3)`` over the left bands between the edges that cut no multiplet at any k."""
+    e = _system().energies
+    cuts = [0] + [m - LEFT[0] for m in range(LEFT[0] + 1, LEFT[1]) if np.min(e[:, m] - e[:, m - 1]) > 1e-6]
+    return np.add.reduceat(np.asarray(caps), cuts, axis=1)
+
+
+def _k_orbits():
+    """Label of the orbit of every k under the group (the q grid is the k grid: the stars of ``_stars``)."""
+    s = _system()
+    W, _ = _group()
+    labels = -np.ones(len(s.kpts), dtype=np.int64)
+    for ik, k in enumerate(s.kpts):
+        if labels[ik] >= 0:
+            continue
+        for Ws in W:
+            labels[int(np.argmin(np.abs(((np.linalg.inv(Ws).T @ k) % 1.0)[None] - s.kpts).sum(1)))] = ik
+    return labels
+
+
+def test_band_caps_match_referee_and_are_mesh_invariant():
+    from centroid.refine_objective import band_caps, value_and_grad
+    from centroid.refine_stage import orbit_mean
+    one, four = _mesh((1, 1)), _mesh((2, 2))
+    lat = np.asarray(FINE, dtype=np.float64)
+
+    # (g1) complete probes on a set with no symmetry: the dense diagonals, k by k and band by band; the J_x identity
+    probe_miller, xi = complete_probes()
+    exact = _problem(brute_couplings(xi, probe_miller))
+    rows = _general_rows()
+    got = value_and_grad(exact, rows, FINE, mesh=one)
+    want = band_referee(rows / lat)
+    tiny = 1e-12 * want[..., 0].max()
+    assert got.band_caps.shape == (len(_system().kpts), LEFT[1] - LEFT[0], 3)
+    np.testing.assert_allclose(got.band_caps, want, rtol=1e-9, atol=tiny)
+    np.testing.assert_allclose(band_caps(exact, rows, FINE, mesh=one), got.band_caps, rtol=1e-13, atol=tiny)
+    t0, t1, t2 = (got.band_caps[..., i] for i in range(3))
+    np.testing.assert_allclose(np.sum(t0 - 2 * t2 + t1) / np.sum(t0), got.j_x, rtol=1e-8)
+    assert np.all(t0 > 0) and np.any(np.abs(t1 - t0) > 1e-6 * t0)             # a 20-point fit is not exact
+
+    # (g2) random probes: the estimator of the same couplings
+    rng = np.random.default_rng(11)
+    xi_r = rng.standard_normal((8, 5, len(probe_miller))) + 1j * rng.standard_normal((8, 5, len(probe_miller)))
+    c_r = brute_couplings(xi_r, probe_miller)
+    est = value_and_grad(_problem(c_r), rows, FINE, mesh=one)
+    np.testing.assert_allclose(est.band_caps, band_referee(rows / lat, couplings=c_r), rtol=1e-9, atol=tiny)
+
+    # (g3) a closed set.  Full q grid: every (k, m) without the reduction, every (k, multiplet) with it (the
+    # reduction rotates inside multiplets).  One q per star: the same after the mean over the orbit of each k.
+    closed, _ = _orbits([tuple(int(x) * (FINE[0] // BOX[0]) + d for x, d in zip(rep, (0, 0, 7))) for rep in REPS_BOX],
+                        FINE)
+    reps, mult = _stars()
+    star = _problem(brute_couplings(xi[reps], probe_miller, reps), reps, mult)
+    ref_c = band_referee(closed / lat)
+    want_c = _multiplet_sums(ref_c)
+    assert want_c.shape[1] >= 2
+    orbits = _k_orbits()
+    assert len(np.unique(orbits)) == len(reps) < len(orbits)
+    np.testing.assert_allclose(orbit_mean(ref_c, orbits), ref_c, rtol=1e-9, atol=10 * tiny)   # the sums are symmetric
+    full_1 = value_and_grad(exact, closed, FINE, mesh=one)
+    star_1 = value_and_grad(star, closed, FINE, mesh=one)
+    plain_1 = value_and_grad(exact, closed, FINE, mesh=one, ibz=False)
+    np.testing.assert_allclose(plain_1.band_caps, ref_c, rtol=1e-8, atol=10 * tiny)
+    np.testing.assert_allclose(_multiplet_sums(full_1.band_caps), want_c, rtol=1e-8, atol=10 * tiny)
+    assert np.abs(_multiplet_sums(star_1.band_caps) - want_c).max() > 1e-6 * want_c.max()    # not before the mean
+    np.testing.assert_allclose(_multiplet_sums(orbit_mean(star_1.band_caps, orbits)), want_c, rtol=1e-8,
+                               atol=10 * tiny)
+
+    # (g4) the emulated 2x2 mesh (including use_ub=True & standalone band_caps) computes what one device computes
+    for prob, ref in ((exact, full_1), (star, star_1)):
+        multi = value_and_grad(prob, closed, FINE, mesh=four)
+        np.testing.assert_allclose(multi.band_caps, ref.band_caps, rtol=1e-10, atol=tiny)
+        np.testing.assert_allclose(band_caps(prob, closed, FINE, mesh=four), ref.band_caps, rtol=1e-10, atol=tiny)
+    multi_ub = value_and_grad(exact, closed, FINE, mesh=four, use_ub=True)
+    np.testing.assert_allclose(_multiplet_sums(multi_ub.band_caps), want_c, rtol=1e-8, atol=10 * tiny)
+    multi_g = value_and_grad(exact, rows, FINE, mesh=four)
+    np.testing.assert_allclose(multi_g.band_caps, got.band_caps, rtol=1e-10, atol=tiny)
+
+
+def test_ibz_sharded_reader_zero_wfn_rereads_and_context_metadata(monkeypatch, tmp_path):
+    """Prove IBZ ng-sharded WFN is read at most ONCE per parent across project_probes + refine + band_caps,
+    and verify ctx.energies (under virtual sketching) & ctx.k_class (under k-downsampling)."""
+    import logging
+    import shutil
+    from centroid import refine_descent as rd
+    from centroid import refine_objective as ro
+    from centroid import refine_probes as rp
+    from centroid import refine_stage as rs
+    from gw.gw_config import read_lorrax_input
+    from tests.hsuite import chain
+    from wfn_loader import IBZRows, WfnLoader
+
+    assert rd._MAX_LS_EVALS == 10
+    four = _mesh((2, 2))
+    s = _system()
+    W, w = _group()
+    nk, nb, ns, ng = s.psi.shape
+
+    # Build an exact scalar-gauge IBZ table from the C4v parent wavefunctions (R_s = W_s^-1: R_s (u' - w_s) = u)
+    W_inv = np.rint(np.linalg.inv(W)).astype(np.int64)
+    parent_k_list, k_to_ibz = [], np.zeros(nk, dtype=np.int32)
+    R_k = np.zeros((nk, 3, 3), dtype=np.float64)
+    tau_k = np.zeros((nk, 3), dtype=np.float64)
+    is_trs = np.zeros(nk, dtype=bool)
+    k_to_uniq = np.zeros(nk, dtype=np.int32)
+    seen_k: dict[int, int] = {}
+    for ik in range(nk):
+        if ik in seen_k:
+            continue
+        p_slot = len(parent_k_list)
+        parent_k_list.append(ik)
+        seen_k[ik] = p_slot
+        k_to_ibz[ik] = p_slot
+        R_k[ik] = np.eye(3)
+        for s_i in range(len(W)):
+            for tr in (False, True):
+                sign = -1.0 if tr else 1.0
+                k_img = (sign * (s.kpts[ik] @ W_inv[s_i])) % 1.0
+                jk = int(np.argmin(np.abs(s.kpts - k_img[None, :]).sum(axis=1)))
+                if jk not in seen_k:
+                    seen_k[jk] = p_slot
+                    k_to_ibz[jk] = p_slot
+                    R_k[jk] = W_inv[s_i].astype(np.float64)
+                    tau_k[jk] = w[s_i]
+                    is_trs[jk] = tr
+                    k_to_uniq[jk] = s_i
+    parent_k = np.array(parent_k_list, dtype=np.int32)
+    nk_ibz = len(parent_k)
+    assert nk_ibz < nk
+    tbl = ro.IBZKTable(
+        nk=nk, nk_ibz=nk_ibz, nb=nb, parent_k=parent_k, k_to_ibz=k_to_ibz,
+        R_k=R_k, tau_k=tau_k, is_trs=is_trs, D_spin=np.ones((nk, 1, 1), dtype=np.complex128),
+        u_blocks=[None] * nk, R_uniq=W_inv.astype(np.float64), tau_uniq=w.astype(np.float64),
+        k_to_uniq=k_to_uniq, k_parent_vec=s.kpts[parent_k[k_to_ibz]], is_sym_exact=True,
+    )
+    psi_ibz = np.ascontiguousarray(s.psi[parent_k])
+    psi_bz = np.stack([rs._unfold_child_psi_G(psi_ibz, tbl, ki, s.miller, s.live, s.kpts) for ki in range(nk)])
+
+    # 1) Read-counting fake WFN through _make_sharded_ibz_reader: read ONCE per parent, ZERO re-reads afterwards
+    wfn_reads: list[tuple] = []
+
+    class _CountingWfn:
+        nspinor = ns
+        ngkmax = ng
+
+        def load_process_local(self, *, bands, k):
+            wfn_reads.append((bands, k))
+            b0, b1 = bands
+            if isinstance(k, IBZRows):
+                return np.ascontiguousarray(psi_ibz[list(k.rows), b0:b1])
+            return np.ascontiguousarray(psi_bz[list(k), b0:b1])
+
+    used_irr = np.arange(nk_ibz, dtype=np.int64)
+    _, raw_reader = rs._make_sharded_ibz_reader(
+        _CountingWfn(), used_irr, tbl, 0, nb, s.miller, s.live, s.kpts, four)
+    assert len(wfn_reads) == nk_ibz, f"expected 1 read per IBZ parent, got {len(wfn_reads)}"
+
+    # Wrap reader to FORBID direct full-k reads (simulates multi-process ng-sharding where g_lo/g_hi != [0, ng])
+    parent_set = set(int(p) for p in parent_k)
+    slice_reads: list[tuple[int, int, int]] = []
+
+    def _strict_reader(k):
+        raise AssertionError(f"direct WFN re-read of k={int(k)} forbidden in ng-sharded IBZ mode!")
+
+    def _strict_slice(k, s0, s1):
+        ki = int(k)
+        assert ki in parent_set, f"read_slice called for non-parent k={ki}"
+        slice_reads.append((ki, int(s0), int(s1)))
+        return raw_reader.read_slice(ki, s0, s1)
+
+    _strict_reader.psi_shape = raw_reader.psi_shape
+    _strict_reader.read_slice = _strict_slice
+
+    probe_miller, _ = complete_probes()
+    flat = np.ravel_multi_index((probe_miller % np.array(BOX)).T, BOX)
+    xi = rp.draw_probes(np.sqrt(np.stack(s.vq)[:, flat]), n_random=5, n_det=1, seed=13)
+    prob_strict = ro.RefineProblem(
+        read_psi_G=_strict_reader, miller=s.miller, live=s.live, kpts=s.kpts, kq=s.kq,
+        couplings=None, q_weight=np.ones(nk), left=LEFT, right=RIGHT, n_occ=N_OCC,
+        ridge_rel=RIDGE, ibz_table=tbl,
+    )
+    prob_bz = ro.RefineProblem(
+        read_psi_G=lambda k: psi_bz[int(k)], miller=s.miller, live=s.live, kpts=s.kpts, kq=s.kq,
+        couplings=None, q_weight=np.ones(nk), left=LEFT, right=RIGHT, n_occ=N_OCC, ridge_rel=RIDGE,
+    )
+    ro._IBZ_PSI_CACHE.clear()
+    rp._PROBE_C_CACHE.clear()
+
+    # project_probes with dev_cr=True -> loads parent ng-shards ONCE, ZERO direct WFN re-reads
+    c_ibz = rp.project_probes(prob_strict, s.kpts, probe_miller, xi, fft_grid=BOX, mesh=four)
+    c_ref = rp.project_probes(prob_bz, s.kpts, probe_miller, xi, fft_grid=BOX, mesh=four)
+    np.testing.assert_allclose(np.asarray(c_ibz), np.asarray(c_ref), atol=1e-12 * float(np.abs(c_ref).max()))
+    assert len(wfn_reads) == nk_ibz
+    assert len(slice_reads) == nk_ibz * int(four.devices.size)
+
+    # project_probes with dev_cr=False (streaming IBZ parents on GPU, CrI3 8x8 -> 4x4 regime!) -> ZERO new reads!
+    slice_reads.clear()
+    rp._PROBE_C_CACHE.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(rp, "_CR_DEV_HBM_FRACTION", 0.0)
+        c_stream = rp.project_probes(prob_strict, s.kpts, probe_miller, xi, fft_grid=BOX, mesh=four)
+    np.testing.assert_allclose(np.asarray(c_stream), np.asarray(c_ref), atol=1e-12 * float(np.abs(c_ref).max()))
+    assert not slice_reads and len(wfn_reads) == nk_ibz
+
+    # refine_points_device (use_ub=False AND use_ub=True) + band_caps -> ZERO new reads!
+    closed, _ = _orbits(REPS_BOX, BOX)
+    prob_strict = prob_strict._replace(couplings=c_ibz)
+    prob_bz = prob_bz._replace(couplings=c_ref)
+    for ub_flag in (False, True):
+        res, _, _ = rd.refine_points_device(
+            prob_strict, closed, BOX, W, w, AVEC, mesh=four, fine_lattice=FINE,
+            max_iters=3, stop=(2, 1e-6), accept_cap=True, ibz=True, use_ub=ub_flag, use_kconv=False)
+        assert res.value < res.value_start
+    caps_ibz = ro.band_caps(prob_strict, res.rows, FINE, mesh=four, ibz=True)
+    caps_bz = ro.band_caps(prob_bz, res.rows, FINE, mesh=four, ibz=False)
+    np.testing.assert_allclose(caps_ibz, caps_bz, rtol=1e-10, atol=1e-11 * float(np.abs(caps_bz).max()))
+    assert not slice_reads and len(wfn_reads) == nk_ibz
+
+    # 2) Verify CRITICAL FIX 1 (ctx.energies preserved under virtual sketching) & CRITICAL FIX 2 (ctx.k_class)
+    import symmetry_maps
+    h2_dir = tmp_path / "h2_ctx"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "hsuite" / "fixture", h2_dir)
+    chain.ensure_auto_refine_deck(h2_dir)
+    deck_h2 = read_lorrax_input(str(h2_dir / "gnppm.in"))
+    wfn_h2 = WfnLoader(str(h2_dir / "WFN.h5"))
+    wfn_h2.adopt_mesh(four)
+    sym_h2 = wfn_h2.symmetry()
+    fft_h2 = tuple(int(v) for v in wfn_h2.fft_grid)
+    _, Rinv, tau = symmetry_maps.recover_atomic_space_group(
+        np.asarray(wfn_h2.avec), np.asarray(wfn_h2.atom_crys), np.asarray(wfn_h2.atom_types))
+    args = SimpleNamespace(
+        density_mode="scalar", refine="auto", refine_probes=8, refine_iterations=10,
+        seed=42, fit_window=None, sigma_ncond=2, tolerance=5.0,
+    )
+    windows = ((0, 5), (0, 7))
+    orig_sk = rs._build_virtual_sketch
+    with monkeypatch.context() as mp:
+        mp.setattr(rs, "_build_virtual_sketch", lambda nb_h, lt, seed=0: orig_sk(nb_h, lt, target=1, seed=seed))
+        ctx_sk = rs.prepare_refine_context(
+            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=windows,
+            deck=deck_h2, mesh=four, log=logging.getLogger("test_ctx_sk"),
+        )
+    assert ctx_sk.right_rel == (0, 6)    # n_vir=2 sketched to target=1 -> 5 + 1 = 6 effective bands
+    assert ctx_sk.energies is not None and ctx_sk.energies.shape == (len(ctx_sk.kpts), windows[0][1])
+    near = rs.near_gap_bands(ctx_sk.energies, ctx_sk.left_rel, ctx_sk.n_occ_rel)
+    assert near is not None and near.shape == (windows[0][1] - windows[0][0],) and bool(np.any(near))
+    assert ctx_sk.k_class is not None and len(ctx_sk.k_class) == len(ctx_sk.kpts)
+    np.testing.assert_array_equal(ctx_sk.k_class, np.asarray(sym_h2.irr_idx_k, dtype=np.int64))
+
+    # 3) Collective GPU virtual-band sketch parity across full / ng / k modes on 4 devices
+    import jax
+    from jax.sharding import NamedSharding
+    rng_sk = np.random.default_rng(7)
+    nk_s, nb_s, ns_s, ng_s = 5, 29, 2, 19
+    psi_s = rng_sk.standard_normal((nk_s, nb_s, ns_s, ng_s)) + 1j * rng_sk.standard_normal((nk_s, nb_s, ns_s, ng_s))
+
+    class _FakeCollectiveWfn:
+        nspinor, ngkmax, _mesh = ns_s, ng_s, four
+
+        def load(self, *, bands, k, sharding=None):
+            b0, b1 = bands
+            nb_l = b1 - b0
+            nb_p = -(-nb_l // 4) * 4
+            arr = np.zeros((nk_s, nb_p, ns_s, ng_s), dtype=np.complex128)
+            arr[:, :nb_l] = psi_s[:, b0:b1]
+            return jax.device_put(arr, NamedSharding(four, sharding))
+
+    s_vir_t = orig_sk(nb_s, 7, target=6, seed=3)
+    ref_sk = rs._sketch_psi_bands(psi_s, 7, s_vir_t)
+    wfn_col = _FakeCollectiveWfn()
+    np.testing.assert_allclose(
+        ro._load_sketched_sharded_gpu(wfn_col, 0, nb_s, "full_bz", nk_s, 7, s_vir_t, four, "full"),
+        ref_sk, atol=1e-13, rtol=1e-13)
+    o_ng, g0, g1 = ro._load_sketched_sharded_gpu(wfn_col, 0, nb_s, "full_bz", nk_s, 7, s_vir_t, four, "ng")
+    np.testing.assert_allclose(o_ng, ref_sk[:, :, :, g0:g1], atol=1e-13, rtol=1e-13)
+    o_k = ro._load_sketched_sharded_gpu(wfn_col, 0, nb_s, "full_bz", nk_s, 7, s_vir_t, four, "k")
+    for ki in range(nk_s):
+        np.testing.assert_allclose(o_k[ki], ref_sk[ki], atol=1e-13, rtol=1e-13)

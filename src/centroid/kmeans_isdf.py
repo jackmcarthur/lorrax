@@ -368,22 +368,6 @@ def assign_labels_chunked(
 # Orbit-aware nearest-rep assignment (phase 2)
 # ─────────────────────────────────────────────────────────────────────────
 
-def _orbit_d2_per_point(positions, image_per_point, metric, offsets):
-    """(P,) min-image squared distance with one image per point;
-    ``offsets`` is a :func:`static_offsets` tuple."""
-    g00, g01, g02 = metric[0, 0], metric[0, 1], metric[0, 2]
-    g11, g12, g22 = metric[1, 1], metric[1, 2], metric[2, 2]
-    delta = positions - image_per_point
-    delta = delta - jnp.round(delta)
-    dx0, dy0, dz0 = delta[:, 0], delta[:, 1], delta[:, 2]
-    best = None
-    for nx, ny, nz in offsets:
-        d2 = _quadform_G(dx0 + nx, dy0 + ny, dz0 + nz,
-                         g00, g01, g02, g11, g12, g22)
-        best = d2 if best is None else jnp.minimum(best, d2)
-    return best
-
-
 @partial(jax.jit, static_argnames=['n_rep', 'c_block', 'offsets'])
 def _assign_labels_orbit_nearest(
     positions: jnp.ndarray,
@@ -439,48 +423,6 @@ def _assign_labels_orbit_nearest(
     return labels, best_d2
 
 
-@partial(jax.jit, static_argnames=['n_rep', 'c_block', 'offsets'])
-def assign_labels_orbit_chunked(
-    positions: jnp.ndarray,
-    reps: jnp.ndarray,
-    metric: jnp.ndarray,
-    n_rep: int,
-    c_block: int = _DEFAULT_C_BLOCK,
-    offsets: tuple = ((0, 0, 0),),
-    Rinv: jnp.ndarray | None = None,
-    tau: jnp.ndarray | None = None,
-    tie_tol: float = 1e-10,
-):
-    """Orbit-aware nearest-rep assignment returning ``(labels, best_d2, tie_mask)``.
-
-    Lloyd iterations use :func:`_assign_labels_orbit_nearest` +
-    :func:`_orbit_local_update_packed_fused` directly so no ``(P, n_sym)``
-    ``tie_mask`` is materialized during clustering; this 3-tuple wrapper is
-    retained for direct inspection/testing callers.
-    """
-    if Rinv is None:
-        Rinv = jnp.eye(3, dtype=jnp.int32)[None]
-        tau = jnp.zeros((1, 3), dtype=positions.dtype)
-    n_sym = Rinv.shape[0]
-    labels, best_d2 = _assign_labels_orbit_nearest(
-        positions, reps, metric, n_rep, c_block=c_block,
-        offsets=offsets, Rinv=Rinv, tau=tau,
-    )
-    winning_rep = reps[labels]
-    P = positions.shape[0]
-
-    def tie_sym_loop(s, tie_mask):
-        image_p = _sym.r_action_forward_one(
-            winning_rep, Rinv[s], tau[s], wrap=False)
-        d2_s = _orbit_d2_per_point(positions, image_p, metric, offsets)
-        return tie_mask.at[:, s].set(d2_s <= best_d2 + tie_tol)
-
-    tie_mask = lax.fori_loop(
-        0, n_sym, tie_sym_loop, jnp.zeros((P, n_sym), dtype=bool)
-    )
-    return labels, best_d2, tie_mask
-
-
 # ─────────────────────────────────────────────────────────────────────────
 # Min-image displacement (vector) + Lloyd update internals
 # ─────────────────────────────────────────────────────────────────────────
@@ -520,15 +462,6 @@ def _local_update_packed(positions_frac, centroids_frac, rho_flat,
     return jax.ops.segment_sum(packed, labels, num_segments=n_c)
 
 
-def _local_update_accumulators(positions_frac, centroids_frac, rho_flat,
-                               labels, n_c, metric_tensor, offsets):
-    """Per-centroid weighted-sum accumulators; O(P+C) memory, 1 segment_sum."""
-    packed = _local_update_packed(
-        positions_frac, centroids_frac, rho_flat, labels, n_c,
-        metric_tensor, offsets)
-    return packed[:, :3], packed[:, 3]
-
-
 def _orbit_local_update_packed_fused(positions, reps, rho, labels, best_d2,
                                      n_rep, metric, offsets, R, Rinv, tau,
                                      tie_tol: float = 1e-10):
@@ -565,43 +498,6 @@ def _orbit_local_update_packed_fused(positions, reps, rho, labels, best_d2,
     point_w = jnp.where(n_tied > 0, rho, jnp.zeros((), dtype=rho.dtype))
     packed = jnp.concatenate([point_wd, point_w[:, None]], axis=1)
     return jax.ops.segment_sum(packed, labels, num_segments=n_rep)
-
-
-def _orbit_local_update_packed(positions, reps, rho, labels, tie_mask,
-                               n_rep, metric, offsets, R, Rinv, tau):
-    """Orbit-aware accumulator accepting a precomputed ``tie_mask`` (retained
-    for external callers/tests); uses scalar-FMA fold-back and 1 ``segment_sum``."""
-    n_sym = R.shape[0]
-    n_tied = tie_mask.sum(axis=1).astype(rho.dtype)             # (P,)
-    inv_n_tied = jnp.where(n_tied > 0, 1.0 / n_tied, 0.0)        # (P,)
-    rep_per_point = reps[labels]                                # (P, 3)
-
-    def sym_body(s, point_wd):
-        image_p = _sym.r_action_forward_one(                    # (P, 3)
-            rep_per_point, Rinv[s], tau[s], wrap=False)     # min-image metric
-        delta_image = _min_image_delta(
-            positions - image_p, metric, offsets
-        )                                                        # (P, 3)
-        delta_rep = _matvec_3x3_T(delta_image, R[s])             # (P, 3) fold-back
-        w_s = rho * inv_n_tied * tie_mask[:, s].astype(rho.dtype)  # (P,)
-        return point_wd + w_s[:, None] * delta_rep
-
-    point_wd = lax.fori_loop(
-        0, n_sym, sym_body,
-        jnp.zeros((positions.shape[0], 3), dtype=rho.dtype),
-    )
-    point_w = jnp.where(n_tied > 0, rho, jnp.zeros((), dtype=rho.dtype))
-    packed = jnp.concatenate([point_wd, point_w[:, None]], axis=1)
-    return jax.ops.segment_sum(packed, labels, num_segments=n_rep)
-
-
-def _orbit_local_update_accumulators(positions, reps, rho, labels, tie_mask,
-                                     n_rep, metric, offsets, R, Rinv, tau):
-    """Orbit-aware ``(sum_wd, sum_w)`` accumulators via ONE fused ``segment_sum``."""
-    packed = _orbit_local_update_packed(
-        positions, reps, rho, labels, tie_mask,
-        n_rep, metric, offsets, R, Rinv, tau)
-    return packed[:, :3], packed[:, 3]
 
 
 def _finalize_update(centroids_frac, sum_weighted_delta, sum_weights,

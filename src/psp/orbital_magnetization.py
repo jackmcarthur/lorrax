@@ -79,45 +79,6 @@ MU_B_PREFACTOR = 0.5  # |m_e/hbar^2| in Ry-a0^2 units (magnitude; sign handled b
 VELOCITY_ARTIFACT = "velocity_only.h5"
 
 
-def _velocity_wedge_to_star_rows(sym, arr_ibz_star, *, axial: bool, time_odd: bool,
-                                 component_axis: int = 1):
-    """Map untransformed star-wedge IBZ rows to ``star.rows`` for ``unfold_vector(..., wedge='star')``."""
-    from symmetry_maps import KStarMap, apply_band_matrix_symmetry, star_tables_of
-
-    irr, sidx, nss = star_tables_of(sym)
-    star = KStarMap(irr, sidx, nss)
-    ref_sidx = sidx[star.rows]
-    eye3 = np.eye(3, dtype=np.int64)
-    mats = np.asarray(sym.sym_mats_k, dtype=np.int64)
-    all_id = bool(
-        np.all(ref_sidx < nss)
-        and np.all(mats[ref_sidx] == eye3[None, :, :])
-    )
-    if all_id:
-        return arr_ibz_star
-    rot_ref = np.asarray(
-        sym.cartesian_action(ref_sidx, axial=bool(axial), time_odd=bool(time_odd)),
-        dtype=np.float64,
-    )
-    anti_ref = (ref_sidx >= nss)
-    if arr_ibz_star.ndim >= 4:
-        return apply_band_matrix_symmetry(
-            arr_ibz_star,
-            antiunitary=anti_ref,
-            component_mix=rot_ref,
-            component_axis=component_axis,
-        )
-    out = np.where(
-        anti_ref.reshape((-1,) + (1,) * (arr_ibz_star.ndim - 1)),
-        np.conj(arr_ibz_star),
-        arr_ibz_star,
-    )
-    ax = component_axis if component_axis >= 0 else arr_ibz_star.ndim + component_axis
-    moved = np.moveaxis(out, ax, 1)
-    rotated = np.einsum("koi,ki...->ko...", rot_ref, moved)
-    return np.moveaxis(rotated, 1, ax)
-
-
 def dft_velocity_star_wedge(wfn, sym, *, nbnd, mesh, artifact, pseudos):
     """Return ``(v_wedge, wedge_kind, wedge_labels, source)`` on the star wedge.
 
@@ -230,13 +191,10 @@ def dft_velocity_full_bz(wfn, sym, *, nbnd, mesh, artifact, pseudos):
         wfn, sym, nbnd=nbnd, mesh=mesh, artifact=artifact, pseudos=pseudos)
     if wedge_kind == "full":
         return v_wedge, source
-    v_star = (
-        _velocity_wedge_to_star_rows(sym, v_wedge, axial=False, time_odd=True,
-                                     component_axis=1)
-        if wedge_kind == "ibz_star" else v_wedge
-    )
     v_full = unfold_vector(
-        sym, v_star, wedge="star", axial=False, time_odd=True, component_axis=1)
+        sym, v_wedge,
+        wedge=("ibz_star" if wedge_kind == "ibz_star" else "star"),
+        axial=False, time_odd=True, component_axis=1)
     return np.ascontiguousarray(v_full), source
 
 
@@ -466,14 +424,10 @@ def main(argv=None):
         v_diag_full = v_diag_wedge
     else:
         from symmetry_maps import unfold_vector
-        v_diag_star = (
-            _velocity_wedge_to_star_rows(
-                sym, v_diag_wedge, axial=False, time_odd=True, component_axis=1)
-            if wedge_kind == "ibz_star" else v_diag_wedge
-        )
         v_diag_full = unfold_vector(
-            sym, v_diag_star, wedge="star", axial=False, time_odd=True,
-            component_axis=1)
+            sym, v_diag_wedge,
+            wedge=("ibz_star" if wedge_kind == "ibz_star" else "star"),
+            axial=False, time_odd=True, component_axis=1)
     hf = hf_group_velocity_check(
         v_diag_full, E, np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64),
         np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat),

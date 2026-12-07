@@ -5,6 +5,7 @@ physics: matrix operations enter through distrib_la, matrix results remain
 face tiled, and only spectra, masks and small scalar receipts replicate.
 """
 from functools import lru_cache, partial
+import itertools
 
 import jax
 import jax.numpy as jnp
@@ -694,33 +695,6 @@ def _face_price(mesh, rows, width, side, phase, **terms):
     return FACE_PROGRAM_COPIES * int(price['terms_bytes_per_rank']['phase_dense_temporaries'])
 
 
-def face_round_compiled_price(mesh, width, *, rows, finite, infinity_width, infinities, ordered,
-                              odd_moments, keep_budget, carrier, eigh_backend, room, density_gram=False):
-    """Per-rank executable bytes and extra scratch of q-local eighs for ``width`` parents, compiled
-    (``compiled_new_bytes``, the largest any rank read; never run) at abstract operands of the round's layout: ``finite`` packed columns of
-    ``rows`` rows (Q, WQ, dWQ on the face), ``infinities`` infinity panels of ``infinity_width``,
-    the pencil side ``finite`` plus the infinity block, its eighs decided in ``room``."""
-    import jax
-    from runtime.aot_memory import agreed_chunk, compiled_new_bytes
-    face = NamedSharding(mesh, P(None, 'x', 'y'))
-    block = (2 * int(infinity_width) if odd_moments else 0) if ordered else int(infinity_width)
-    side, b, n = int(finite) + block, int(width), int(rows)
-    panel = lambda f: jax.ShapeDtypeStruct((b, n, int(f)), np.complex128, sharding=face)
-    args = (jax.ShapeDtypeStruct((b, int(finite)), np.complex128),
-            jax.ShapeDtypeStruct((b, side), np.bool_), *(panel(finite) for _ in range(3)),
-            tuple(panel(infinity_width) for _ in range(int(infinities))))
-    carrier = None if carrier is None else int(carrier)
-    program = lambda r: face_parent_program(mesh, bool(ordered), bool(odd_moments), keep_budget, False, side,
-                                            None, face_eigh(mesh, side, room=r, backend=eigh_backend), carrier,
-                                            plan_room(r), density_gram)
-    executable = face_compiled(("parent", mesh, bool(ordered), bool(odd_moments), keep_budget, False, side, None,
-                                str(eigh_backend), carrier, density_gram), room, program, args)[0]
-    from distrib_la import resharded_eigh_scratch
-    checks = program(room).checked(*args).first_eighs
-    scratch = resharded_eigh_scratch(face_eigh(mesh, side, room=room, backend=eigh_backend), b, checks)
-    return -agreed_chunk(-compiled_new_bytes(executable)), scratch
-
-
 def face_reduction_bytes(mesh, width, *, rows, side, carrier, retain_span=False):
     """Price of ``face_parent_program`` for ``width`` parents of ``rows`` at a pencil
     ``side``: an ordered pencil's kept span on ``carrier`` columns
@@ -875,23 +849,6 @@ def compact_program(mesh,width):
 # iteration of 61 parents 10.7 s, the eigh root 25.2 s; claim 3425).
 
 
-@lru_cache(maxsize=None)
-def _stack_parents(mesh, ndim):
-    out = NamedSharding(mesh, P(None, 'x', 'y')) if ndim >= 3 else NamedSharding(mesh, P())
-
-    def concat_parents(*parts):
-        return jnp.concatenate(parts, axis=0)
-    return jax.jit(concat_parents, out_shardings=out)
-
-
-def _stack(mesh, parts):
-    """Concatenate per-sub-batch outputs along the parent axis; matrices stay on the
-    face, a 0-d entry (a side, a count) is the same in every part and passes through."""
-    def join(*leaves):
-        return leaves[0] if jnp.ndim(leaves[0]) == 0 else _stack_parents(mesh, leaves[0].ndim)(*leaves)
-    return jax.tree.map(join, *parts)
-
-
 @lru_cache(maxsize=64)
 def _init_stack_tree(nq, shardings):
     """Allocate full parent stacks and write the first sub-batch in ONE compiled program."""
@@ -916,64 +873,45 @@ def _write_stack_tree(shardings):
 
 
 def _assemble(mesh, nq, parts):
-    """``_stack`` with the stack allocated once and each sub-batch written into it in
-    place as it arrives (``parts`` an iterator of (offset, tree)): one stack and one
-    sub-batch live, not the sub-batches and their concatenation."""
+    """Allocate the parent stack once and write each ``(offset, tree)`` sub-batch in place."""
     from common.collectives import device_put_process_local_cached
+    it = iter(parts)
+    first = next(it, None)
+    if first is None:
+        return None
+    i0, part0 = first
     nq_i = int(nq)
+    leaves0, treedef = jax.tree.flatten(part0)
+    second = None
+    if int(i0) == 0 and all(jnp.ndim(a) == 0 or int(a.shape[0]) == nq_i for a in leaves0):
+        second = next(it, None)
+        if second is None:
+            return part0
     rep = NamedSharding(mesh, P())
-    treedef = None
-    dyn_pos = None
-    shard_tuple = None
-    full_leaves = None
-    direct = None
-    writer = None
-
-    def _init_from(i_start, leaves):
-        nonlocal dyn_pos, shard_tuple, full_leaves, writer
-        dyn_pos, shardings, full_leaves = [], [], list(leaves)
-        for pos, a in enumerate(leaves):
-            if jnp.ndim(a) == 0:
-                continue
-            dyn_pos.append(pos)
-            shardings.append(NamedSharding(mesh, P(None, 'x', 'y')) if a.ndim >= 3 else rep)
-        shard_tuple = tuple(shardings)
+    dyn_pos = [p for p, a in enumerate(leaves0) if jnp.ndim(a) > 0]
+    full_leaves = list(leaves0)
+    if dyn_pos:
+        shard_tuple = tuple(
+            NamedSharding(mesh, P(None, 'x', 'y')) if leaves0[p].ndim >= 3 else rep
+            for p in dyn_pos)
+        init_vals = _init_stack_tree(nq_i, shard_tuple)(
+            device_put_process_local_cached(np.int32(i0), rep),
+            *(leaves0[p] for p in dyn_pos))
+        for p, v in zip(dyn_pos, init_vals):
+            full_leaves[p] = v
+        writer = _write_stack_tree(shard_tuple)
+    del part0, leaves0
+    rest = it if second is None else itertools.chain((second,), it)
+    for ik, part_k in rest:
         if dyn_pos:
-            i_dev = device_put_process_local_cached(np.int32(i_start), rep)
-            init_vals = _init_stack_tree(nq_i, shard_tuple)(
-                i_dev, *(leaves[p] for p in dyn_pos))
-            for p, v in zip(dyn_pos, init_vals):
-                full_leaves[p] = v
-            writer = _write_stack_tree(shard_tuple)
-
-    for i0, part in parts:
-        if treedef is None:
-            leaves, treedef = jax.tree.flatten(part)
-            # Zero-copy / zero-compile fast path when a single part already spans all nq rows.
-            if int(i0) == 0 and all(jnp.ndim(a) == 0 or int(a.shape[0]) == nq_i for a in leaves):
-                direct = (i0, part, leaves)
-                continue
-            _init_from(i0, leaves)
-            del part, leaves
-            continue
-        if direct is not None:
-            d_i0, d_part, d_leaves = direct
-            direct = None
-            _init_from(d_i0, d_leaves)
-            del d_part, d_leaves
-        leaves_k = treedef.flatten_up_to(part)
-        if dyn_pos:
-            ik_dev = device_put_process_local_cached(np.int32(i0), rep)
-            cur_fulls = tuple(full_leaves[p] for p in dyn_pos)
-            new_vals = writer(ik_dev, cur_fulls, tuple(leaves_k[p] for p in dyn_pos))
+            leaves_k = treedef.flatten_up_to(part_k)
+            new_vals = writer(
+                device_put_process_local_cached(np.int32(ik), rep),
+                tuple(full_leaves[p] for p in dyn_pos),
+                tuple(leaves_k[p] for p in dyn_pos))
             for p, v in zip(dyn_pos, new_vals):
                 full_leaves[p] = v
-        del part, leaves_k
-
-    if direct is not None:
-        return direct[1]
-    if treedef is None:
-        return None
+        del part_k
     return jax.tree.unflatten(treedef, full_leaves)
 
 
@@ -1216,26 +1154,27 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
     if max_width is not None:
         width = min(width, max(1, int(max_width)))
 
+    def _local_eigh_fits(nb_eigh, m):
+        return distrib_la.decide_route(
+            "eigh", nb=nb_eigh, n=m, dtype=np.complex128, mesh=mesh,
+            room=1 << 60, workspace_bytes=1, whole_mesh_available=whole_ok,
+            requested=req_str, backend=req_backend, record=False,
+        ).local_batch
+
     def _eval(w):
         budget.batch_width, budget.program_bytes, budget.resharded_eigh_scratch = w, 0, 0
-        prior_parents = ((nq_i - 1) // w) * w
-        prior_outputs = (int(held) * prior_parents + nq_i - 1) // nq_i
+        prior_outputs = (int(held) * (((nq_i - 1) // w) * w) + nq_i - 1) // nq_i
         sel_row = None
         if selection is not None:
             sel_res = budget.resident_quote(side, phase='selection', **selection)['resident_bytes_per_rank']
-            sel_dec = distrib_la.decide_route(
-                "eigh", nb=w * n_dense, n=n, dtype=np.complex128, mesh=mesh,
-                room=1 << 60, workspace_bytes=1, whole_mesh_available=whole_ok,
-                requested=req_str, backend=req_backend, record=False,
-            )
             sel_ws = (
                 distrib_la.eigh_stack_bytes(local_n, (w * n_dense, n, n), np.complex128, phase="first")
-                if sel_dec.local_batch else -(-4 * 16 * n * n // ranks)
+                if _local_eigh_fits(w * n_dense, n) else -(-4 * 16 * n * n // ranks)
             )
             sel_row = ledger.preview(
                 resident_bytes_per_rank=sel_res + prior_outputs,
                 workspace_bytes_per_rank=sel_ws, concurrent_with=upstream)
-        stacks_b, _ = staged_scalar_bytes(
+        stacks_b, bounds = staged_scalar_bytes(
             parents=w, ranks=ranks, side=side, carrier=carrier, packed=n,
             ordered=ordered, infinity_width=infinity_width)
         held_panels = -(-16 * w * (3 * n * int(side) + 5 * n * int(infinity_width)) // ranks)
@@ -1244,18 +1183,20 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
         red_row = ledger.preview(
             resident_bytes_per_rank=stacks_b + held_panels + prior_outputs + prog_1,
             workspace_bytes_per_rank=0, concurrent_with=upstream)
-        return sel_row, red_row, prior_outputs, stacks_b, prog_1
+        return sel_row, red_row, prior_outputs, stacks_b, bounds, prog_1
+
+    def _fits(sel_r, red_r):
+        return (sel_r is None or sel_r['device_budget_status'] == 'PASS') and red_r['device_budget_status'] == 'PASS'
 
     while True:
-        sel_row, red_row, prior_outputs, stacks_b, prog_1 = _eval(width)
-        sel_ok = sel_row is None or sel_row['device_budget_status'] == 'PASS'
-        red_ok = red_row['device_budget_status'] == 'PASS'
-        if (sel_ok and red_ok) or width == 1:
+        sel_row, red_row, prior_outputs, stacks_b, bounds, prog_1 = _eval(width)
+        if _fits(sel_row, red_row) or width == 1:
             break
-        ratios = []
-        for row in (sel_row, red_row):
-            if row is not None and row['device_budget_status'] != 'PASS' and row['aggregate_bytes_per_rank'] > 0:
-                ratios.append(width * row['available_device_bytes_per_rank'] // row['aggregate_bytes_per_rank'])
+        ratios = [
+            width * row['available_device_bytes_per_rank'] // row['aggregate_bytes_per_rank']
+            for row in (sel_row, red_row)
+            if row is not None and row['device_budget_status'] != 'PASS' and row['aggregate_bytes_per_rank'] > 0
+        ]
         width = max(1, min(width - 1, min(ratios) if ratios else width - 1))
 
     # Balance round sizes evenly across the chosen round count (no sparse tail rounds).
@@ -1263,51 +1204,39 @@ def staged_face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, n
     balanced = -(-nq_i // n_rounds)
     if balanced != width:
         width = balanced
-        sel_row, red_row, prior_outputs, stacks_b, prog_1 = _eval(width)
+        sel_row, red_row, prior_outputs, stacks_b, bounds, prog_1 = _eval(width)
 
     # If any decoupled eigh stack barely overflows route (c) at ``width`` (forcing
     # serial whole-mesh cuSOLVERMp/ScaLAPACK), step up the balanced round count
     # while local-batch utilization ``w / P`` still beats 2D distributed efficiency.
-    def _route_c_overflow(w):
-        _, bounds = staged_scalar_bytes(
-            parents=w, ranks=ranks, side=side, carrier=carrier, packed=n,
-            ordered=ordered, infinity_width=infinity_width)
-        prior_p = ((nq_i - 1) // w) * w
-        prior_o = (int(held) * prior_p + nq_i - 1) // nq_i
+    def _route_c_overflow(w, bnds, prior_o):
         held_inf = -(-16 * w * 5 * n * int(infinity_width) // ranks)
-        overflow = []
-        for m, bound in bounds:
-            eigh_c = distrib_la.eigh_stack_bytes(
-                _local_eigenplan(mesh, m), (w, m, m), np.complex128, phase="first")
+        return [
+            int(m) for m, bound in bnds
             if ledger.preview(
-                resident_bytes_per_rank=bound + held_inf + prior_o + eigh_c,
+                resident_bytes_per_rank=(
+                    bound + held_inf + prior_o + distrib_la.eigh_stack_bytes(
+                        _local_eigenplan(mesh, m), (w, m, m), np.complex128, phase="first")),
                 workspace_bytes_per_rank=0, concurrent_with=upstream,
-            )['device_budget_status'] != 'PASS':
-                overflow.append(int(m))
-        return overflow
+            )['device_budget_status'] != 'PASS'
+        ]
 
-    overflow_m = _route_c_overflow(width)
+    overflow_m = _route_c_overflow(width, bounds, prior_outputs)
     if overflow_m and ranks > 1:
         max_m = max(overflow_m)
         seen = {width}
         for nr in range(n_rounds + 1, nq_i + 1):
             w_c = -(-nq_i // nr)
-            if not distrib_la.decide_route(
-                "eigh", nb=w_c, n=max_m, dtype=np.complex128, mesh=mesh,
-                room=1 << 60, workspace_bytes=1, whole_mesh_available=whole_ok,
-                requested=req_str, backend=req_backend, record=False,
-            ).local_batch:
+            if not _local_eigh_fits(w_c, max_m):
                 break
             if w_c in seen:
                 continue
             seen.add(w_c)
-            if not _route_c_overflow(w_c):
-                s_c, r_c, p_c, st_c, pr_c = _eval(w_c)
-                if ((s_c is None or s_c['device_budget_status'] == 'PASS')
-                        and r_c['device_budget_status'] == 'PASS'):
-                    width = w_c
-                    sel_row, red_row, prior_outputs, stacks_b, prog_1 = s_c, r_c, p_c, st_c, pr_c
-                    break
+            ev_c = _eval(w_c)
+            if _fits(ev_c[0], ev_c[1]) and not _route_c_overflow(w_c, ev_c[4], ev_c[2]):
+                width = w_c
+                sel_row, red_row, prior_outputs, stacks_b, bounds, prog_1 = ev_c
+                break
 
     receipt = dict(
         parent_batch=int(width),

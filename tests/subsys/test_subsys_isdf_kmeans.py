@@ -448,13 +448,32 @@ def test_kmeans_isdf_fused_notie_orbit_kpp_and_2x2_parity(mesh1x1, mesh2x2):
     metric = jnp.asarray(avec @ avec.T)
     offsets = km.static_offsets(km.build_min_image_offsets(np.asarray(metric)))
 
-    lbl_r, d2_r, tm = km.assign_labels_orbit_chunked(positions, reps, metric, 6, c_block=4, offsets=offsets, Rinv=Rinv, tau=tau)
+    # Independent NumPy reference for orbit nearest-neighbor & tie-averaged fold-back update
+    pos_np, reps_np, rho_np, g_np = np.asarray(positions), np.asarray(reps), np.asarray(rho), np.asarray(metric)
+    offs_np = np.asarray(offsets, dtype=np.float64)
+    img_np = np.einsum("sab,cb->sca", Rinv_np, reps_np) + tau_np[:, None, :]          # (S, C, 3) (wrap=False)
+    d0 = pos_np[:, None, None, :] - img_np[None, :, :, :]
+    d0 = d0 - np.round(d0)
+    cand_d = d0[..., None, :] + offs_np[None, None, None, :, :]                       # (P, S, C, O, 3)
+    cand_d2 = np.einsum("pscoi,ij,pscoj->psco", cand_d, g_np, cand_d)
+    best_o = np.argmin(cand_d2, axis=-1)
+    d2_psc = np.take_along_axis(cand_d2, best_o[..., None], axis=-1)[..., 0]          # (P, S, C)
+    del_psc = np.take_along_axis(cand_d, best_o[..., None, None], axis=-2)[..., 0, :]
+    d2_pc = np.min(d2_psc, axis=1)
+    lbl_r = np.argmin(d2_pc, axis=1).astype(np.int32)
+    d2_r = d2_pc[np.arange(len(pos_np)), lbl_r]
+    p_ref = np.zeros((6, 4), dtype=np.float64)
+    for pi in range(len(pos_np)):
+        ci = int(lbl_r[pi])
+        tied = d2_psc[pi, :, ci] <= d2_r[pi] + 1e-10
+        d_rep = np.einsum("sab,sb->sa", R_np[tied], del_psc[pi, tied, ci]).mean(axis=0)
+        p_ref[ci, :3] += rho_np[pi] * d_rep
+        p_ref[ci, 3] += rho_np[pi]
     lbl_g, d2_g = km._assign_labels_orbit_nearest(positions, reps, metric, 6, c_block=4, offsets=offsets, Rinv=Rinv, tau=tau)
-    np.testing.assert_array_equal(np.asarray(lbl_g), np.asarray(lbl_r))
-    np.testing.assert_allclose(np.asarray(d2_g), np.asarray(d2_r), rtol=1e-14, atol=1e-14)
-    p_ref = km._orbit_local_update_packed(positions, reps, rho, lbl_r, tm, 6, metric, offsets, R, Rinv, tau)
+    np.testing.assert_array_equal(np.asarray(lbl_g), lbl_r)
+    np.testing.assert_allclose(np.asarray(d2_g), d2_r, rtol=1e-14, atol=1e-14)
     p_got = km._orbit_local_update_packed_fused(positions, reps, rho, lbl_g, d2_g, 6, metric, offsets, R, Rinv, tau)
-    np.testing.assert_allclose(np.asarray(p_got), np.asarray(p_ref), rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.asarray(p_got), p_ref, rtol=1e-13, atol=1e-13)
     canon, _ = km._orbit_finalize_update(reps, p_got[:, :3], p_got[:, 3], metric, offsets, Rinv, tau)
     ref_canon = orbit_syms.canonicalize_orbit((reps + jnp.where(p_got[:, 3:4] > 0, p_got[:, :3] / jnp.maximum(p_got[:, 3:4], 1e-10), 0.0)) % 1.0, Rinv, tau)
     np.testing.assert_allclose(np.asarray(canon), np.asarray(ref_canon), atol=1e-15)
@@ -638,9 +657,38 @@ def test_es_nufft_value_grad_and_bloch_pullback_parity():
     val_box = np.asarray(en.eval_nufft(u_box, jnp.asarray(pts), w=8, sigma=2.0))
     np.testing.assert_allclose(val_box, val_ref, rtol=1e-12, atol=1e-12)
 
+    # U_b default parameters (w=9, sigma=1.5, beta=12*pi): < 1e-12 rel val, < 1e-11 rel grad (FP64 sweet spot)
+    u_box9 = en.prepare_box(f_box, box, w=9, sigma=1.5, mode_bounds=bounds)
+    bval9 = np.asarray(en.eval_bloch_nufft(u_box9, jnp.asarray(kvec), jnp.asarray(pts), w=9, sigma=1.5))
+    bgrad9 = np.asarray(en.pull_bloch_nufft(
+        u_box9, jnp.asarray(kvec), jnp.asarray(pts), jnp.asarray(bar), x_val=jnp.asarray(bval9), w=9, sigma=1.5))
+    v_scale = float(np.max(np.abs(bloch_ref)))
+    g_scale = float(np.max(np.abs(bgrad_ref)))
+    assert float(np.max(np.abs(bval9 - bloch_ref))) < 1e-12 * v_scale
+    assert float(np.max(np.abs(bgrad9 - bgrad_ref))) < 1e-11 * g_scale
 
-# ── 2. Full-BZ parity: shard_mode ('q' vs 'k'), stream_k, use_nufft_psi, 1-dev vs 4-dev, FD grad ──────────────────
+    # Derivative endpoint guard: rational fine-lattice point with |z| = 1 - 1e-11 must have finite, accurate grad
+    n_os = u_box9.shape[0]
+    pts_ep = pts.copy()
+    pts_ep[0, 0] = (0.5 + 1e-11) / n_os   # lands right on |z| ~ 1 - 2e-11 for odd w=9
+    bloch_ep_ref = np.einsum("bg,gm->bm", coeffs, np.exp(2j * np.pi * (g_int + kvec) @ pts_ep.T))
+    bgrad_ep_ref = np.zeros_like(pts_ep)
+    for d in range(3):
+        df = np.einsum("bg,g,gm->bm", coeffs, 2j * np.pi * (g_int[:, d] + kvec[d]),
+                       np.exp(2j * np.pi * (g_int + kvec) @ pts_ep.T))
+        bgrad_ep_ref[:, d] = np.real(np.sum(np.conj(bar) * df, axis=0))
+    bval_ep = np.asarray(en.eval_bloch_nufft(u_box9, jnp.asarray(kvec), jnp.asarray(pts_ep), w=9, sigma=1.5))
+    bgrad_ep = np.asarray(en.pull_bloch_nufft(
+        u_box9, jnp.asarray(kvec), jnp.asarray(pts_ep), jnp.asarray(bar), x_val=jnp.asarray(bval_ep), w=9, sigma=1.5))
+    assert np.all(np.isfinite(bgrad_ep))
+    assert float(np.max(np.abs(bval_ep - bloch_ep_ref))) < 1e-12 * float(np.max(np.abs(bloch_ep_ref)))
+    assert float(np.max(np.abs(bgrad_ep - bgrad_ep_ref))) < 1e-10 * float(np.max(np.abs(bgrad_ep_ref)))
+
+
+# ── 2. Full-BZ parity: shard_mode ('q'/'k'), stream_k, U_b (w=9), kconv, dispatch policy, 1-dev vs 4-dev ───────
 def test_objective_full_bz_nufft_and_sharding_modes_parity():
+    from centroid import refine_descent as rd
+    from centroid import refine_objective as ro
     from centroid.refine_objective import value_and_grad
     one, four = _mesh((1, 1)), _mesh((2, 2))
     probe_miller, xi = _ref.complete_probes()
@@ -649,30 +697,166 @@ def test_objective_full_bz_nufft_and_sharding_modes_parity():
     rows = _ref._general_rows(n_points=18, seed=7)
     lat = np.asarray(_ref.FINE, dtype=np.float64)
 
-    ref_q1 = value_and_grad(prob, rows, _ref.FINE, mesh=one, shard_mode="q", stream_k=False, use_nufft_psi=False)
+    assert ro._UB_W_DEFAULT == 9
+    assert not hasattr(ro, "_should_use_nufft_psi")
+
+    ref_q1 = value_and_grad(prob, rows, _ref.FINE, mesh=one, shard_mode="q", stream_k=False,
+                            use_ub=False, use_kconv=False)
     want = _ref.referee(rows / lat)
     np.testing.assert_allclose([ref_q1.value, ref_q1.j_v, ref_q1.j_x], want, rtol=1e-10)
     grad_fd = _ref.referee_grad(rows / lat)
     assert np.linalg.norm(ref_q1.grad - grad_fd) < 1e-7 * np.linalg.norm(grad_fd)
 
-    # Test every execution mode against 1-device direct q-sharded reference (< 1e-12)
+    # Test every full-BZ execution mode (q/k sharding, stream_k, U_b w=9, and Mode 1+2 kconv) vs 1-dev reference
     configs = [
-        (one, "q", True, False),
-        (one, "q", False, True),
-        (four, "q", False, False),
-        (four, "k", False, False),
-        (four, "k", True, False),
-        (four, "k", False, True),
+        (one, "q", True, False, False),
+        (four, "q", False, False, False),
+        (four, "k", False, False, False),
+        (four, "k", True, False, False),
+        (four, "q", False, True, False),
+        (four, "k", False, True, False),
+        (four, "q", False, False, True),
+        (four, "q", False, True, True),
+        (four, "k", False, False, True),
+        (four, "k", False, True, True),
     ]
     g_scale = float(np.abs(ref_q1.grad).max())
-    for mesh, sm, sk, nufft in configs:
-        got = value_and_grad(prob, rows, _ref.FINE, mesh=mesh, shard_mode=sm, stream_k=sk, use_nufft_psi=nufft)
-        tol_v = 1e-11 if nufft else 1e-12
-        tol_g = 1e-10 if nufft else 1e-12
-        assert abs(got.value - ref_q1.value) < tol_v * max(1.0, abs(ref_q1.value)), (mesh, sm, sk, nufft)
+    for mesh, sm, sk, ub, kc in configs:
+        got = value_and_grad(prob, rows, _ref.FINE, mesh=mesh, shard_mode=sm, stream_k=sk,
+                             use_ub=ub, use_kconv=kc)
+        tol_v = 1e-11 if ub else 1e-12
+        tol_g = 1e-10 if ub else 1e-12
+        assert abs(got.value - ref_q1.value) < tol_v * max(1.0, abs(ref_q1.value)), (mesh, sm, sk, ub, kc)
         assert abs(got.j_v - ref_q1.j_v) < tol_v * max(1.0, abs(ref_q1.j_v))
         assert abs(got.j_x - ref_q1.j_x) < tol_v * max(1.0, abs(ref_q1.j_x))
         np.testing.assert_allclose(got.grad, ref_q1.grad, rtol=tol_g, atol=tol_g * g_scale)
+
+    # Wave 20 dispatch policies: _should_use_kconv + _choose_shard_mode (CrI3 3x3, Si 4^3, CrI3 4x4/8x8)
+    bud_40, bud_80 = int(35.2e9), int(70.4e9)
+    dummy_kg = ((3, 3, 1), None, None, None)
+    # CrI3 3x3 80 Ry (nk=9, nq=9, P=4, ns=2, n_u=3, m_pad=2240, full-BZ): NEVER fires auto, and HBM gate rejects True!
+    assert not ro._should_use_kconv(dummy_kg, 9, 9, 12, 3, 2, 2240, False, True, False, False, False, bud_80,
+                                    use_kconv="auto", n_dev=4)
+    assert not ro._should_use_kconv(dummy_kg, 9, 9, 12, 3, 2, 2240, False, False, False, False, False, bud_80,
+                                    use_kconv="auto", n_dev=4)
+    assert not ro._should_use_kconv(dummy_kg, 9, 9, 12, 3, 2, 2240, False, True, False, False, False, bud_80,
+                                    use_kconv=True, n_dev=4)
+    # Small full-BZ with shard_k=True: auto is ALWAYS False, explicit True works when it fits HBM
+    assert not ro._should_use_kconv(dummy_kg, 64, 64, 64, 2, 1, 64, False, True, False, False, False, bud_40,
+                                    use_kconv="auto", n_dev=4)
+    assert ro._should_use_kconv(dummy_kg, 64, 64, 64, 2, 1, 64, False, True, False, False, False, bud_40,
+                                use_kconv=True, n_dev=4)
+    # Full-BZ not shard_k: fires auto iff nq_loc >= 12 * ns (e.g. nq=48, P=4 -> nq_loc=12 >= 12*1, < 12*2)
+    assert ro._should_use_kconv(dummy_kg, 48, 64, 64, 2, 1, 128, False, False, False, False, False, bud_40,
+                                use_kconv="auto", n_dev=4)
+    assert not ro._should_use_kconv(dummy_kg, 48, 64, 64, 2, 2, 128, False, False, False, False, False, bud_40,
+                                    use_kconv="auto", n_dev=4)
+    # IBZ auto: fires iff nk >= 16 and n_q >= 4 (Si 4^3, CrI3 4x4, CrI3 8x8 -> True; nk=9 -> False)
+    assert ro._should_use_kconv(dummy_kg, 8, 64, 64, 3, 1, 640, False, False, True, True, True, bud_40,
+                                use_kconv="auto", n_dev=4, nk_par=8)
+    assert ro._should_use_kconv(dummy_kg, 16, 16, 16, 2, 2, 1024, False, False, True, True, True, bud_40,
+                                use_kconv="auto", n_dev=4, nk_par=6)
+    assert not ro._should_use_kconv(dummy_kg, 9, 9, 12, 2, 2, 256, False, False, True, True, True, bud_40,
+                                    use_kconv="auto", n_dev=4, nk_par=5)
+    # _choose_shard_mode: full-BZ always uses 'k' when psi_bytes exceeds threshold (including nk=9 CrI3 3x3)
+    assert ro._choose_shard_mode("auto", 4, 9, 9, 22 << 30, bud_80, ng=76533) == "k"
+    assert ro._choose_shard_mode("auto", 4, 8, 8, 22 << 30, bud_80, ng=76533) == "k"
+    assert ro._choose_shard_mode("k", 1, 9, 9, 1 << 20, bud_80, ng=76533) == "q"
+
+    # Unified GPU-resident L-BFGS matches across shard_mode='q'/'k', use_kconv, use_ub, and compat alias
+    W_id = np.eye(3, dtype=np.int64)[None]
+    t_id = np.zeros((1, 3), dtype=np.float64)
+    r_q, jv_q, jx_q = rd.refine_points_device(
+        prob, rows, _ref.FINE, W_id, t_id, _ref.AVEC, mesh=four, fine_lattice=_ref.FINE,
+        max_iters=3, stop=(2, 1e-6), accept_cap=True, shard_mode="q", ibz=False, use_ub=False, use_kconv=False)
+    r_k, jv_k, jx_k = ro.refine_points_device_accelerated(
+        prob, rows, _ref.FINE, W_id, t_id, _ref.AVEC, mesh=four, fine_lattice=_ref.FINE,
+        max_iters=3, stop=(2, 1e-6), accept_cap=True, shard_mode="k", ibz=False, use_ub=False, use_kconv=False)
+    r_kc_ub, jv_kc_ub, jx_kc_ub = rd.refine_points_device(
+        prob, rows, _ref.FINE, W_id, t_id, _ref.AVEC, mesh=four, fine_lattice=_ref.FINE,
+        max_iters=3, stop=(2, 1e-6), accept_cap=True, shard_mode="k", ibz=False, use_ub=True, use_kconv=True)
+    assert abs(r_k.value - r_q.value) < 1e-12
+    assert abs(jv_k - jv_q) < 1e-12 and abs(jx_k - jx_q) < 1e-12
+    np.testing.assert_array_equal(r_k.rows, r_q.rows)
+    assert abs(r_kc_ub.value - r_q.value) < 1e-10
+    assert abs(jv_kc_ub - jv_q) < 1e-10 and abs(jx_kc_ub - jx_q) < 1e-10
+    np.testing.assert_array_equal(r_kc_ub.rows, r_q.rows)
+
+    # Mode-1 prewarm q_sel match: non-ROCm passes q_sel != None so MathDx prewarms bit-16 variant
+    import ffi.fft as _ff
+    seen_qsel: list = []
+    orig_mk = _ff.make_fused_conv_kparent
+
+    def _spy_mk(*a, **kw):
+        seen_qsel.append(kw.get("q_sel"))
+        return orig_mk(*a, **kw)
+
+    ro._KCONV_CACHE.clear()
+    with patch.object(_ff, "make_fused_conv_kparent", side_effect=_spy_mk):
+        ro._kconv_plan_cached(prob, None, four, ro._window_plan(prob.left, prob.right, prob.n_occ), 1, 32, 4, False, False)
+    assert seen_qsel and all(qs is not None for qs in seen_qsel), f"expected q_sel prewarm, got {seen_qsel}"
+    ro._KCONV_CACHE.clear()
+
+
+def test_sampling_metric_disjoint_segments_zero_redundant_ifft_and_stash(monkeypatch):
+    """Multi-segment build_feature_metric_diagonal IFFTs each band ONCE and preserves retain_psi_out stash."""
+    import gw.qsgw_density as qd
+    from wfn_loader import IBZRows, WfnLoader
+    from centroid import refine_objective as ro
+    from centroid.sampling_metric import build_feature_metric_diagonal
+
+    four = _mesh((2, 2))
+    wfn_path = Path(__file__).resolve().parents[1] / "hsuite" / "fixture" / "WFN.h5"
+    wfn = WfnLoader(str(wfn_path))
+    wfn.adopt_mesh(four)
+    sym = wfn.symmetry()
+
+    calls: list[tuple[int, int]] = []
+    orig_rho = qd.rho_from_wfns
+
+    def _spy_rho(psi_g, occ, *a, **kw):
+        occ_np = np.asarray(occ, dtype=np.float64)
+        assert np.all(occ_np == 1.0), "segment-aligned chunks must have zero masked-out 0-weight bands!"
+        calls.append((int(occ_np.shape[0]), int(occ_np.shape[1])))
+        return orig_rho(psi_g, occ, *a, **kw)
+
+    monkeypatch.setattr(qd, "rho_from_wfns", _spy_rho)
+    stash: dict = {}
+    diag, (rho_l, rho_r) = build_feature_metric_diagonal(
+        wfn, sym, (0, 3), (0, 3), gamma_mode="charge", dist_mesh=four,
+        verbose=False, return_densities=True, density_windows=((0, 5), (0, 7)),
+        retain_psi_out=stash,
+    )
+    # 3 disjoint segments [0,3), [3,5), [5,7) -> total bands transformed per k == 7 (NOT 3*7=21!)
+    n_parents = int(len(stash["parents"]))
+    total_k_bands = sum(k * b for k, b in calls)
+    assert total_k_bands == n_parents * 7, f"redundant IFFTs detected: {calls} (n_parents={n_parents})"
+    assert sorted({b for _, b in calls}) == [2, 3]
+
+    # Exact parity against separate single-window calls
+    monkeypatch.undo()
+    diag_ref = build_feature_metric_diagonal(wfn, sym, (0, 3), (0, 3), gamma_mode="charge", dist_mesh=four, verbose=False)
+    _, (rho_l_ref, _) = build_feature_metric_diagonal(
+        wfn, sym, (0, 5), (0, 5), gamma_mode="charge", dist_mesh=four, verbose=False, return_densities=True)
+    _, (rho_r_ref, _) = build_feature_metric_diagonal(
+        wfn, sym, (0, 7), (0, 7), gamma_mode="charge", dist_mesh=four, verbose=False, return_densities=True)
+    np.testing.assert_allclose(diag, diag_ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(rho_l, rho_l_ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(rho_r, rho_r_ref, rtol=1e-13, atol=1e-13)
+
+    # Verify retain_psi_out stash resharding ('full', 'ng', 'k') across non-uniform segment widths (3, 2, 2)
+    ref_psi = np.asarray(wfn.load(bands=(0, 7), k=IBZRows(tuple(int(p) for p in stash["parents"]))))[:, :7]
+    for kind in ("full", "ng", "k"):
+        stash_copy = dict(stash, shards={k: [a.copy() for a in v] for k, v in stash["shards"].items()})
+        res = ro._reshard_stash_to_local_host(stash_copy, 0, 7, four, kind)
+        if kind == "full":
+            np.testing.assert_array_equal(res, ref_psi)
+        elif kind == "ng":
+            arr_ng, g_lo, g_hi = res
+            np.testing.assert_array_equal(arr_ng, ref_psi[:, :, :, g_lo:g_hi])
+        else:
+            for ki, arr_k in res.items():
+                np.testing.assert_array_equal(arr_k, ref_psi[ki])
 
 
 # ── 3. Wave 12 Closure #1: nl == nocc (L == O) merged bl + bo exact parity vs general 3-slot & referee ────────────
@@ -720,7 +904,7 @@ def test_w12_nl_eq_nocc_merged_bl_bo_exact_parity():
     kq_d, kinv_d, _, _, c_kf_d, w_d, _ = ro._q_side(prob_full, one)
     rep = NamedSharding(one, jax.sharding.PartitionSpec())
     prog_unmerged = ro._program_full(
-        one, n_k, n_k, plan_unmerged, _ref.RIDGE, g_bounds, "q", False, False, nb, ns, 8, 2.0, 24 << 20)
+        one, n_k, n_k, plan_unmerged, _ref.RIDGE, g_bounds, "q", False, nb, ns)
     u_out = prog_unmerged(
         ro.device_put_process_local(np.asarray(rows, np.int32), rep),
         ro.device_put_process_local(np.asarray(_ref.FINE, np.int32), rep),
@@ -835,33 +1019,36 @@ def test_ibz_k_table_prescreen_hoist_orbit_grad_and_stars():
     assert ro.build_ibz_k_table(prob_broken, time_reversal=False, tol=1e-10, psi_array=spy_all) is None
     assert not spy_all.full_copied, "Fix #5 pre-screen must reject broken symmetry without copying all bands!"
 
-    # 4c. IBZ vs full-BZ exact parity (unconstrained grad, 1-dev & 4-dev, direct & NUFFT, stream_k)
+    # 4c. IBZ vs full-BZ exact parity (unconstrained grad, 1-dev & 4-dev parent-sharded Grams, stream_k, U_b w=9, kconv)
     rows_closed, _ = _closed_fine_rows()
-    full_ref = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=one, ibz=False)
+    full_ref = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=one, ibz=False, use_ub=False, use_kconv=False)
     g_scale = float(np.abs(full_ref.grad).max())
-    for mesh, sk, nufft in ((one, False, False), (four, False, False), (one, True, False), (one, False, True)):
-        got = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=mesh, ibz=True, stream_k=sk, use_nufft_psi=nufft)
-        tol = 1e-10 if nufft else 1e-11
-        assert abs(got.value - full_ref.value) < tol * full_ref.value
-        np.testing.assert_allclose(got.grad, full_ref.grad, rtol=tol, atol=tol * g_scale)
+    for mesh, sk, ub in ((one, False, False), (four, False, False), (one, True, False), (four, False, True)):
+        got = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=mesh, ibz=True, stream_k=sk,
+                                use_ub=ub, use_kconv=False)
+        tol_v = 1e-11
+        tol_g = 1e-10 if ub else 1e-11
+        assert abs(got.value - full_ref.value) < tol_v * full_ref.value
+        np.testing.assert_allclose(got.grad, full_ref.grad, rtol=tol_g, atol=tol_g * g_scale)
 
     # 4d. Wave 12 Closure #2: non-hoisted IBZ matches hoisted IBZ (< 1e-13)
     plan = ro._window_plan(prob.left, prob.right, prob.n_occ)
     g_bounds = ro._g_bounds_from_miller(prob.miller, prob.live)
-    psi_ibz, meta_dev = ro._ibz_psi_resident(prob, tbl, one, g_bounds, False, 8, 2.0)
+    psi_ibz, meta_dev = ro._ibz_psi_resident(prob, tbl, one, g_bounds)
     kq_d, kinv_d, _, _, c_kf_d, w_d, _ = ro._q_side(prob, one)
     c_rot_d = ro._ibz_c_rotated(prob, tbl, c_kf_d, kq_d, one)
     perms = ro._ibz_perms_dev(tbl, rows_closed / np.asarray(_ref.FINE, np.float64), one)
     rep = NamedSharding(one, jax.sharding.PartitionSpec())
     prog_no_hoist = ro._program_ibz(
-        one, plan, _ref.RIDGE, g_bounds, False, False, False, False, False, 7, 1, 8, 2.0, 24 << 20)
+        one, plan, _ref.RIDGE, g_bounds, False, False, False, False, 7, 1)
     out_nh = prog_no_hoist(
         ro.device_put_process_local(rows_closed.astype(np.int32), rep),
         ro.device_put_process_local(np.asarray(_ref.FINE, np.int32), rep),
         psi_ibz, meta_dev, perms[0], perms[1], kq_d, kinv_d, c_rot_d, w_d,
     )
     nh_j, _, _, nh_g = (np.asarray(o.addressable_data(0)) for o in out_nh)
-    ibz_hoist_ref = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=one, ibz=True, stream_k=False, use_nufft_psi=False)
+    ibz_hoist_ref = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=one, ibz=True, stream_k=False,
+                                      use_ub=False, use_kconv=False)
     assert abs(float(nh_j) - ibz_hoist_ref.value) < 1e-14 * max(1.0, abs(ibz_hoist_ref.value))
     np.testing.assert_allclose(nh_g, ibz_hoist_ref.grad, rtol=1e-13, atol=1e-13 * g_scale)
     np.testing.assert_allclose(nh_g, full_ref.grad, rtol=1e-11, atol=1e-11 * g_scale)
@@ -883,9 +1070,17 @@ def test_ibz_k_table_prescreen_hoist_orbit_grad_and_stars():
 
     og_res = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=one, ibz=True, orbit_grad=True)
     og_stream = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=one, ibz=True, orbit_grad=True, stream_k=True)
+    og_kc = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=four, ibz=True, orbit_grad=True,
+                              use_ub=False, use_kconv=True)
+    og_kc_ub = ro.value_and_grad(prob, rows_closed, _ref.FINE, mesh=four, ibz=True, orbit_grad=True,
+                                 use_ub=True, use_kconv=True)
     p_ref = pull_reduced(full_ref.grad)
     np.testing.assert_allclose(pull_reduced(og_res.grad), p_ref, rtol=1e-12, atol=1e-12 * np.abs(p_ref).max())
     np.testing.assert_allclose(pull_reduced(og_stream.grad), p_ref, rtol=1e-12, atol=1e-12 * np.abs(p_ref).max())
+    assert abs(og_kc.value - full_ref.value) < 1e-11 * full_ref.value
+    np.testing.assert_allclose(pull_reduced(og_kc.grad), p_ref, rtol=1e-11, atol=1e-11 * np.abs(p_ref).max())
+    assert abs(og_kc_ub.value - full_ref.value) < 1e-11 * full_ref.value
+    np.testing.assert_allclose(pull_reduced(og_kc_ub.grad), p_ref, rtol=1e-10, atol=1e-10 * np.abs(p_ref).max())
 
     # 4f. Star-reduced q with IBZ matches full-BZ full-q (< 1e-10)
     reps, mult = _ref._stars()
@@ -968,8 +1163,8 @@ def test_w12_solve_adjoint_batched_and_transpose_free_grams():
         np.testing.assert_allclose(got_bx, ref_bx, rtol=1e-13, atol=1e-13)
 
 
-# ── 6. Wave 11 Fix #4: 1-slot cached device c_psi in gn_hessian & project_probes (< 1e-12 parity) ────────────────
-def test_w11_fix4_cached_c_psi_gn_hessian_and_probe_draw():
+# ── 6. Wave 11 Fix #4: 1-slot cached device c_psi in value_and_grad & project_probes (< 1e-12 parity) ───────────
+def test_w11_fix4_cached_c_psi_and_probe_draw():
     from centroid import refine_objective as ro
     from centroid import refine_probes as rp
 
@@ -982,7 +1177,7 @@ def test_w11_fix4_cached_c_psi_gn_hessian_and_probe_draw():
     reads: list[int] = []
     prob = _make_sym_problem(None, with_sym=True, read_counter=reads)
 
-    # Cold project_probes draws seed=0 -> populates 1-slot cache and matches brute couplings (< 1e-12)
+    # Cold project_probes draws seed=0 -> populates 1-slot _PROBE_C_CACHE & _RESIDENT_K and matches brute (< 1e-12)
     xi0 = rp.draw_probes(sqrt_v, n_random=5, n_det=1, seed=0)
     c0_four = rp.project_probes(prob, s.kpts, probe_miller, xi0, fft_grid=_ref.BOX, mesh=four)
     want0 = _ref.brute_couplings(xi0, probe_miller)
@@ -997,37 +1192,36 @@ def test_w11_fix4_cached_c_psi_gn_hessian_and_probe_draw():
     np.testing.assert_allclose(np.asarray(c1_four), want1, atol=1e-11 * np.abs(want1).max())
     assert not reads, f"warm project_probes re-read psi from host: {reads}"
 
-    # Cold full-BZ gn_hessian on 4 devices -> populates 1-slot _RESIDENT cache
+    # Full-BZ value_and_grad on 4 devices reuses warm _RESIDENT_K into _RESIDENT -> ZERO host reads!
     prob_c = prob._replace(couplings=c0_four)
     rows, _ = _closed_fine_rows()
-    W, w_tau = _ref._group()
     reads.clear()
-    h4, hv4, hx4 = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=four, parts=True, ibz=False)
+    v4 = ro.value_and_grad(prob_c, rows, _ref.FINE, mesh=four, shard_mode="q", ibz=False)
+    assert not reads, f"full-BZ value_and_grad failed to reuse warm _RESIDENT_K: {reads}"
     assert len(ro._RESIDENT) == 1
-    assert np.allclose(h4, h4.T, atol=1e-14)
-    assert np.allclose(h4, 0.5 * (hv4 + hx4), rtol=1e-14, atol=1e-14)
-    # Gauss-Newton H_v is positive semidefinite
-    assert float(np.min(np.linalg.eigvalsh(hv4))) >= -1e-10 * float(np.max(np.abs(hv4)))
 
-    # Warm gn_hessian (even with stream_k=True!) -> ZERO additional read_psi_G calls & exact parity!
+    # Warm value_and_grad (even with stream_k=True!) -> ZERO additional read_psi_G calls & exact parity!
     reads.clear()
-    h4_stream = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=four, stream_k=True, ibz=False)
-    assert not reads, f"warm gn_hessian re-read psi from host: {reads}"
-    np.testing.assert_allclose(h4_stream, h4, rtol=1e-11, atol=1e-11 * np.abs(h4).max())
+    v4_stream = ro.value_and_grad(prob_c, rows, _ref.FINE, mesh=four, shard_mode="q", stream_k=True, ibz=False)
+    assert not reads, f"warm value_and_grad re-read psi from host: {reads}"
+    assert abs(v4_stream.value - v4.value) < 1e-14
+    np.testing.assert_allclose(v4_stream.grad, v4.grad, rtol=1e-11, atol=1e-11 * np.abs(v4.grad).max())
 
-    # IBZ & IBZ+ES-NUFFT gn_hessian reuse warm device psi (ZERO reads once IBZ table is built) and match full-BZ!
-    h4_ibz = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=four, ibz=True)
+    # IBZ value_and_grad populates 1-slot _IBZ_PSI_CACHE, then warm call does ZERO reads and matches full-BZ!
+    v4_ibz = ro.value_and_grad(prob_c, rows, _ref.FINE, mesh=four, ibz=True)
     assert len(ro._IBZ_PSI_CACHE) == 1
-    np.testing.assert_allclose(h4_ibz, h4, rtol=1e-11, atol=1e-11 * np.abs(h4).max())
+    assert abs(v4_ibz.value - v4.value) < 1e-11
+    np.testing.assert_allclose(v4_ibz.grad, v4.grad, rtol=1e-10, atol=1e-10 * np.abs(v4.grad).max())
     reads.clear()
-    h4_ibz_nufft = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=four, ibz=True, use_nufft_psi=True)
-    assert not reads, f"warm IBZ+NUFFT gn_hessian re-read psi from host: {reads}"
-    np.testing.assert_allclose(h4_ibz_nufft, h4, rtol=1e-9, atol=1e-9 * np.abs(h4).max())
+    v4_ibz2 = ro.value_and_grad(prob_c, rows, _ref.FINE, mesh=four, ibz=True)
+    assert not reads, f"warm IBZ value_and_grad re-read psi from host: {reads}"
+    np.testing.assert_allclose(v4_ibz2.grad, v4_ibz.grad, rtol=1e-14, atol=1e-14 * np.abs(v4.grad).max())
 
     # Switching mesh (4-dev -> 1-dev) preserves 1-slot bound AND < 1e-14 multi-device parity!
-    h1 = ro.gn_hessian(prob_c, rows, _ref.FINE, W, w_tau, _ref.AVEC, mesh=one, ibz=False)
+    v1 = ro.value_and_grad(prob_c, rows, _ref.FINE, mesh=one, shard_mode="q", ibz=False)
     assert len(ro._RESIDENT) == 1
-    np.testing.assert_allclose(h1, h4, rtol=1e-14, atol=1e-14 * np.abs(h4).max())
+    assert abs(v1.value - v4.value) < 1e-14
+    np.testing.assert_allclose(v1.grad, v4.grad, rtol=1e-13, atol=1e-13 * np.abs(v4.grad).max())
 
     # Calling project_probes on `one` now reuses `_RESIDENT` directly -> ZERO read_psi_G calls!
     reads.clear()
@@ -1197,16 +1391,13 @@ def test_w12_task3_off_box_lattice_bse_and_galerkin(tmp_path, monkeypatch):
 
 
 # ── 8. Wave 13 Roofline Strike: HLO zero-shuffle invariants, dense gauge path, & exact GN Hessian referee ───────
-def test_w13_roofline_hlo_invariants_and_gn_referee(monkeypatch):
+def test_w13_roofline_hlo_invariants(monkeypatch):
     import re
     from centroid import es_nufft as en
     from centroid import refine_objective as ro
-    from centroid.refine_descent import reduced_basis
-    from symmetry_maps import lattice_orbit_structure, require_invariant_lattice
 
-    one, four = _mesh((1, 1)), _mesh((2, 2))
+    four = _mesh((2, 2))
     rep = NamedSharding(four, jax.sharding.PartitionSpec())
-    s = _ref._system()
     probe_miller, xi = _ref.complete_probes()
     c_lo = _ref.brute_couplings(xi, probe_miller)[:, :, :, :4, :]
     rows, _ = _closed_fine_rows()
@@ -1226,11 +1417,11 @@ def test_w13_roofline_hlo_invariants_and_gn_referee(monkeypatch):
 
     # 8b. HLO invariant: _program_ibz emits ZERO 4D (M, L, ns, P) transposes inside _q_forward / _b_adjoint
     tbl = ro._get_ibz_table(prob, 1e-10)
-    psi_ibz, meta_dev = ro._ibz_psi_resident(prob, tbl, four, g_bounds, False, 8, 2.0)
+    psi_ibz, meta_dev = ro._ibz_psi_resident(prob, tbl, four, g_bounds)
     kq_d, kinv_d, _, _, c_kf_d, w_d, _ = ro._q_side(prob, four)
     c_rot_d = ro._ibz_c_rotated(prob, tbl, c_kf_d, kq_d, four)
     perms = ro._ibz_perms_dev(tbl, rows / np.asarray(_ref.FINE, np.float64), four)
-    prog_ibz = ro._program_ibz(four, plan, _ref.RIDGE, g_bounds, False, True, True, True, False, 7, 1, 8, 2.0, 24 << 20)
+    prog_ibz = ro._program_ibz(four, plan, _ref.RIDGE, g_bounds, False, True, True, True, 7, 1)
     hlo_ibz = prog_ibz.lower(
         ro.device_put_process_local(rows.astype(np.int32), rep),
         ro.device_put_process_local(np.asarray(_ref.FINE, np.int32), rep),
@@ -1244,100 +1435,6 @@ def test_w13_roofline_hlo_invariants_and_gn_referee(monkeypatch):
     c_rot_dense = ro._rotate_c_to_ibz_gauge(c_kf_d, kq_d, tbl, prob.left, prob.right, four)
     np.testing.assert_allclose(np.asarray(c_rot_dense), np.asarray(c_rot_d), rtol=1e-14, atol=1e-14)
     monkeypatch.undo()
-
-    # 8d. Independent dense Gauss-Newton Hessian referee parity (< 1e-12) for ns=1 & ns=2, stream_k=False/True!
-    W_grp, w_tau = _ref._group()
-    orbit_id, rep_index, _, projector = lattice_orbit_structure(rows, _ref.FINE, W_grp, w_tau)
-    A_lat, t_lat = require_invariant_lattice(_ref.FINE, W_grp, w_tau)
-    images = (np.einsum("sab,ob->soa", A_lat, rows[rep_index]) + t_lat[:, None, :]) % np.asarray(_ref.FINE)
-    op = np.argmax(np.all(images[:, orbit_id, :] == rows[None], axis=-1), axis=0)
-    basis = reduced_basis(projector, _ref.AVEC)
-    active = np.any(basis != 0.0, axis=1)
-    nf = int(active.sum())
-    # Dense orbit Jacobian J_full[a, mu, f] = d u_mu_a / d theta_f
-    j_full = np.zeros((3, len(rows), nf), dtype=np.float64)
-    k_jac = np.einsum("iab,ibc->iac", W_grp[op].astype(np.float64), basis[orbit_id])
-    var_pos = np.flatnonzero(active.reshape(-1))
-    pos_map = {int(v): f for f, v in enumerate(var_pos)}
-    for mu in range(len(rows)):
-        o = int(orbit_id[mu])
-        for k_i in range(3):
-            vp = 3 * o + k_i
-            if vp in pos_map:
-                j_full[:, mu, pos_map[vp]] = k_jac[mu, :, k_i]
-
-    def _dense_gn_referee(psi_arr, c_arr, ridge):
-        nk_i, _, ns_i, _ = psi_arr.shape
-        u = rows / np.asarray(_ref.FINE, np.float64)
-        # Evaluate psi and dpsi/du_a at u for all k
-        x_val = np.zeros((nk_i, 7, ns_i, len(rows)), dtype=np.complex128)
-        dx_val = np.zeros((3, nk_i, 7, ns_i, len(rows)), dtype=np.complex128)
-        for ik in range(nk_i):
-            gk = s.miller[ik].astype(np.float64) + s.kpts[ik][None, :]
-            ph = np.where(s.live[ik][:, None], np.exp(2j * np.pi * (gk @ u.T)), 0.0)
-            x_val[ik] = np.einsum("bsg,gm->bsm", psi_arr[ik], ph)
-            for a in range(3):
-                dph = (2j * np.pi) * gk[:, a:a + 1] * ph
-                dx_val[a, ik] = np.einsum("bsg,gm->bsm", psi_arr[ik], dph)
-        # Pair-density matrices C_q (n_pair, M) and dC_q/du_a (3, n_pair, M)
-        n_p, n_l, n_r = c_arr.shape[1], c_arr.shape[3], c_arr.shape[4]
-        occ_mask = np.tile(np.arange(n_r) < 4, nk_i * n_l)
-        hv_ref = np.zeros((nf, nf), dtype=np.float64)
-        hx_ref = np.zeros((nf, nf), dtype=np.float64)
-        nv = float(np.sum(np.abs(c_arr) ** 2))
-        nx = float(np.sum(np.abs(c_arr[..., :4]) ** 2))
-        for iq in range(nk_i):
-            kp = s.kq[iq]
-            c_mat = np.einsum("klsm,krsm->klrm", x_val[:, :n_l], x_val[kp, :n_r].conj()).reshape(-1, len(rows))
-            dc_mat = np.zeros((3, c_mat.shape[0], len(rows)), dtype=np.complex128)
-            for a in range(3):
-                dc_mat[a] = (
-                    np.einsum("klsm,krsm->klrm", dx_val[a, :, :n_l], x_val[kp, :n_r].conj())
-                    + np.einsum("klsm,krsm->klrm", x_val[:, :n_l], dx_val[a, kp, :n_r].conj())
-                ).reshape(-1, len(rows))
-            g = c_mat.conj().T @ c_mat
-            lam = ridge * np.trace(g).real / len(rows)
-            gi = np.linalg.inv(g + lam * np.eye(len(rows)))
-            pi = c_mat @ gi @ c_mat.conj().T
-            cm = c_arr[iq].reshape(n_p, -1).T  # (n_pair, P)
-            a_sol = gi @ (c_mat.conj().T @ cm)  # (M, P)
-            t_all = np.zeros((nf, c_mat.shape[0], n_p), dtype=np.complex128)
-            dr_v = np.zeros((nf, c_mat.shape[0], n_p), dtype=np.complex128)
-            for f in range(nf):
-                dc_f = sum(dc_mat[a] * j_full[a, None, :, f] for a in range(3))
-                t_f = dc_f @ a_sol
-                t_all[f] = t_f
-                dr_v[f] = t_f - pi @ t_f
-            hv_q = 2.0 * np.real(np.einsum("fip,gip->fg", t_all.conj(), dr_v))
-            dr_x = dr_v[:, occ_mask, :]
-            hx_q = 2.0 * np.real(np.einsum("fip,gip->fg", dr_x.conj(), dr_x))
-            hv_ref += hv_q
-            hx_ref += hx_q
-        hv_ref /= nv
-        hx_ref /= nx
-        return 0.5 * (hv_ref + hx_ref), hv_ref, hx_ref
-
-    # Test ns=1 (with ridge=1e-4 so exact GN matches without ill-conditioning noise)
-    ridge_wc = 1e-4
-    prob_wc = prob._replace(ridge_rel=ridge_wc)
-    h_ref1, hv_ref1, hx_ref1 = _dense_gn_referee(s.psi, c_lo, ridge_wc)
-    for mesh, sk in ((one, False), (four, False), (four, True)):
-        h_got, hv_got, hx_got = ro.gn_hessian(prob_wc, rows, _ref.FINE, W_grp, w_tau, _ref.AVEC,
-                                              mesh=mesh, stream_k=sk, parts=True)
-        np.testing.assert_allclose(hv_got, hv_ref1, rtol=1e-12, atol=1e-12 * np.abs(hv_ref1).max())
-        np.testing.assert_allclose(hx_got, hx_ref1, rtol=1e-12, atol=1e-12 * np.abs(hx_ref1).max())
-        np.testing.assert_allclose(h_got, h_ref1, rtol=1e-12, atol=1e-12 * np.abs(h_ref1).max())
-
-    # Test ns=2 spinor wavefunctions through gn_hessian (verifies 4D spinor transpose & P4 contraction!)
-    rng_s = np.random.default_rng(1313)
-    psi2 = np.concatenate([s.psi, 0.3 * s.psi * np.exp(1j * rng_s.uniform(-1, 1, s.psi.shape))], axis=2)
-    prob_s2 = prob_wc._replace(read_psi_G=lambda k, _p=psi2: _p[int(k)])
-    h_ref2, hv_ref2, hx_ref2 = _dense_gn_referee(psi2, c_lo, ridge_wc)
-    h_got2, hv_got2, hx_got2 = ro.gn_hessian(prob_s2, rows, _ref.FINE, W_grp, w_tau, _ref.AVEC,
-                                             mesh=four, stream_k=False, parts=True)
-    np.testing.assert_allclose(hv_got2, hv_ref2, rtol=1e-12, atol=1e-12 * np.abs(hv_ref2).max())
-    np.testing.assert_allclose(hx_got2, hx_ref2, rtol=1e-12, atol=1e-12 * np.abs(hx_ref2).max())
-    np.testing.assert_allclose(h_got2, h_ref2, rtol=1e-12, atol=1e-12 * np.abs(h_ref2).max())
 
 
 # ==========================================================================

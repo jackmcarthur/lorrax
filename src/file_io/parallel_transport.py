@@ -76,31 +76,6 @@ def _moveaxis_k_dir_fn(mesh):
     return _move
 
 
-@lru_cache(maxsize=8)
-def _pt_ibz_unfold_program(mesh):
-    """Rank-local star-wedge PT tensor unfold at ``P(None, None, 'x', 'y')``."""
-    from jax import shard_map
-    from symmetry_maps import apply_band_matrix_symmetry
-
-    def _local(stored_loc, take_sel, trs_sel, rot_sel):
-        v_k = jnp.moveaxis(stored_loc, 1, 0)
-        v_out = apply_band_matrix_symmetry(
-            v_k[take_sel],
-            antiunitary=trs_sel,
-            component_mix=rot_sel,
-            component_axis=-3,
-        )
-        return jnp.moveaxis(v_out, 1, 0)
-
-    return jax.jit(shard_map(
-        _local,
-        mesh=mesh,
-        in_specs=(P(None, None, "x", "y"), P(), P(), P()),
-        out_specs=P(None, None, "x", "y"),
-        check_vma=False,
-    ))
-
-
 def _pt_face_matmuls(mesh, nb: int):
     """Return ``(matmul, matmul_adj)`` for ``(nk, nb, nb)`` faces at ``P(None, 'x', 'y')``.
 
@@ -141,6 +116,32 @@ def _concat_centres_fn(mesh, nd: int):
         out_shardings=NamedSharding(mesh, P(None, None, "x", "y")))
 
 
+def _contract_band_edge(bra_g, ket_g, *, px: int, py: int, axes, nbx: int, nby: int,
+                        ns: int, gs: int, n_panels: int, width: int):
+    """Contract G-slabbed ``(nb_pad, ns, gs)`` bra/ket into one ``(nbx, nby)`` band tile."""
+    from common.contract_bands import reduce_scatter_to_band_block
+
+    if px * py == 1:
+        return jnp.einsum("bsg,nsg->bn", bra_g, ket_g, optimize=True)
+    if n_panels == 1:
+        part = jnp.einsum("bsg,nsg->bn", bra_g, ket_g, optimize=True)
+        return reduce_scatter_to_band_block(part, px=px, py=py, axes=axes)
+    bra_rows = bra_g.reshape(px, nbx, ns, gs)
+
+    def _panel(j, acc):
+        idx = j * width + jnp.arange(width, dtype=jnp.int32)
+        bra = jnp.take(bra_rows, idx, axis=1, mode="fill", fill_value=0).reshape(
+            px * width, ns, gs)
+        part = jnp.einsum("bsg,nsg->bn", bra, ket_g, optimize=True)
+        return jax.lax.dynamic_update_slice_in_dim(
+            acc, reduce_scatter_to_band_block(part, px=px, py=py, axes=axes),
+            j * width, axis=0)
+
+    return jax.lax.fori_loop(
+        0, n_panels, _panel,
+        jnp.zeros((n_panels * width, nby), bra_g.dtype))[:nbx, :]
+
+
 @lru_cache(maxsize=None)
 def _tile_overlap_scan_fn(mesh):
     """Fused tile overlap scan using O(1/P) G-slab all_to_all + local GEMM + reduce_scatter.
@@ -151,8 +152,7 @@ def _tile_overlap_scan_fn(mesh):
     ``(m_c * nd, nb_pad, nb_pad)`` at ``P(None, 'x', 'y')`` ready for batched polar.
     """
     from common.collectives import warm_mesh_cliques
-    from common.contract_bands import (bands_to_contraction_slabs,
-                                       reduce_scatter_to_band_block)
+    from common.contract_bands import bands_to_contraction_slabs
     from runtime.tiles import tile_units
 
     warm_mesh_cliques(mesh)
@@ -174,27 +174,6 @@ def _tile_overlap_scan_fn(mesh):
         n_panels = -(-nbx // fit)
         width = -(-nbx // n_panels)
 
-        def _contract_edge(bra_g, ket_g):
-            if n_ranks == 1:
-                return jnp.einsum("bsg,nsg->bn", bra_g, ket_g, optimize=True)
-            if n_panels == 1:
-                part = jnp.einsum("bsg,nsg->bn", bra_g, ket_g, optimize=True)
-                return reduce_scatter_to_band_block(part, px=px, py=py, axes=axes)
-            bra_rows = bra_g.reshape(px, nbx, ns, gs)
-
-            def _panel(j, acc):
-                idx = j * width + jnp.arange(width, dtype=jnp.int32)
-                bra = jnp.take(bra_rows, idx, axis=1, mode="fill", fill_value=0).reshape(
-                    px * width, ns, gs)
-                part = jnp.einsum("bsg,nsg->bn", bra, ket_g, optimize=True)
-                return jax.lax.dynamic_update_slice_in_dim(
-                    acc, reduce_scatter_to_band_block(part, px=px, py=py, axes=axes),
-                    j * width, axis=0)
-
-            return jax.lax.fori_loop(
-                0, n_panels, _panel,
-                jnp.zeros((n_panels * width, nby), bra_g.dtype))[:nbx, :]
-
         def _one_center(_, c_xs):
             c_i, n_ids_c, g_idx_c, g_val_c = c_xs
             center_loc = jax.lax.dynamic_slice_in_dim(center_tile, c_i, 1, axis=0)
@@ -213,7 +192,9 @@ def _tile_overlap_scan_fn(mesh):
                 ket_g = (neighbor[0] if n_ranks == 1 else
                          bands_to_contraction_slabs(
                              neighbor, band_axis=1, slab_axis=3, carrier=gc, axes=axes)[0])
-                return None, _contract_edge(bra_g, ket_g)
+                return None, _contract_band_edge(
+                    bra_g, ket_g, px=px, py=py, axes=axes, nbx=nbx, nby=nby,
+                    ns=ns, gs=gs, n_panels=n_panels, width=width)
 
             _, raw_c = jax.lax.scan(_one_dir, None, (n_ids_c, g_idx_c, g_val_c))
             return None, raw_c
@@ -274,8 +255,7 @@ def _parent_edge_overlap_scan_fn(mesh, ns: int):
     Returns ``(n_edges, nb_pad, nb_pad)`` at ``P(None, 'x', 'y')``.
     """
     from common.collectives import warm_mesh_cliques
-    from common.contract_bands import (bands_to_contraction_slabs,
-                                       reduce_scatter_to_band_block)
+    from common.contract_bands import bands_to_contraction_slabs
     from runtime.tiles import tile_units
     from symmetry_maps import apply_spinor_rotation
 
@@ -298,27 +278,6 @@ def _parent_edge_overlap_scan_fn(mesh, ns: int):
         n_panels = -(-nbx // fit)
         width = -(-nbx // n_panels)
 
-        def _contract_edge(bra_g, ket_g):
-            if n_ranks == 1:
-                return jnp.einsum("bsg,nsg->bn", bra_g, ket_g, optimize=True)
-            if n_panels == 1:
-                part = jnp.einsum("bsg,nsg->bn", bra_g, ket_g, optimize=True)
-                return reduce_scatter_to_band_block(part, px=px, py=py, axes=axes)
-            bra_rows = bra_g.reshape(px, nbx, ns_t, gs)
-
-            def _panel(j, acc):
-                idx = j * width + jnp.arange(width, dtype=jnp.int32)
-                bra = jnp.take(bra_rows, idx, axis=1, mode="fill", fill_value=0).reshape(
-                    px * width, ns_t, gs)
-                part = jnp.einsum("bsg,nsg->bn", bra, ket_g, optimize=True)
-                return jax.lax.dynamic_update_slice_in_dim(
-                    acc, reduce_scatter_to_band_block(part, px=px, py=py, axes=axes),
-                    j * width, axis=0)
-
-            return jax.lax.fori_loop(
-                0, n_panels, _panel,
-                jnp.zeros((n_panels * width, nby), bra_g.dtype))[:nbx, :]
-
         def _one_edge(_, xs):
             p0_i, p1_i, t0_i, t1_i, w_i, g_i, ph_i = xs
             c0_loc = jax.lax.dynamic_slice_in_dim(parent_tile, p0_i, 1, axis=0)
@@ -337,7 +296,9 @@ def _parent_edge_overlap_scan_fn(mesh, ns: int):
             ket_g = (ket[0] if n_ranks == 1 else
                      bands_to_contraction_slabs(
                          ket, band_axis=1, slab_axis=3, carrier=gc, axes=axes)[0])
-            return None, _contract_edge(bra_g, ket_g)
+            return None, _contract_band_edge(
+                bra_g, ket_g, px=px, py=py, axes=axes, nbx=nbx, nby=nby,
+                ns=ns_t, gs=gs, n_panels=n_panels, width=width)
 
         _, raw_all = jax.lax.scan(
             _one_edge, None, (p0_idx, p1_idx, trs0, trs1, w_spin, g_idx, tau_phase))
@@ -843,34 +804,15 @@ def _unfold_minimal_orbit_links(
         sewing["sew_diag"], sewing["sew_block_meta"], sewing["sew_block_data"])
     left_id = np.asarray(sewing["sew_left_id"], dtype=np.int32) + 1
     right_id = np.asarray(sewing["sew_right_id"], dtype=np.int32) + 1
-    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    if nb_storage % (px * py) == 0:
-        return _apply_sparse_sewing_sharded_fn(mesh, nb_storage, d_max)(
-            unfolded,
-            device_put_process_local(
-                np.asarray(sewing["edge_phase"], dtype=np.complex128), rep_sh),
-            device_put_process_local(left_id, rep_sh),
-            device_put_process_local(right_id, rep_sh),
-            device_put_process_local(col_idx, rep_sh),
-            device_put_process_local(w_tbl, rep_sh),
-        )
-    # Fallback for tiny unpadded test shapes where nb_storage is not mesh-divisible.
-    unfolded = unfolded * jnp.asarray(sewing["edge_phase"])[:, :, None, None]
-    col_j = jnp.asarray(col_idx)
-    w_j = jnp.asarray(w_tbl)
-    idx_l = col_j[jnp.asarray(left_id)]
-    w_l = w_j[jnp.asarray(left_id)]
-    acc_l = jnp.zeros_like(unfolded)
-    for r in range(d_max):
-        acc_l = acc_l + w_l[:, :, :, r:r + 1] * jnp.take_along_axis(
-            unfolded, idx_l[:, :, :, r:r + 1], axis=2)
-    idx_r = col_j[jnp.asarray(right_id)]
-    w_r = jnp.conj(w_j[jnp.asarray(right_id)])
-    acc_r = jnp.zeros_like(acc_l)
-    for r in range(d_max):
-        acc_r = acc_r + w_r[:, :, None, :, r] * jnp.take_along_axis(
-            acc_l, idx_r[:, :, None, :, r], axis=3)
-    return acc_r
+    return _apply_sparse_sewing_sharded_fn(mesh, nb_storage, d_max)(
+        unfolded,
+        device_put_process_local(
+            np.asarray(sewing["edge_phase"], dtype=np.complex128), rep_sh),
+        device_put_process_local(left_id, rep_sh),
+        device_put_process_local(right_id, rep_sh),
+        device_put_process_local(col_idx, rep_sh),
+        device_put_process_local(w_tbl, rep_sh),
+    )
 
 
 def wfn_link_stencil(wfn):
@@ -1001,36 +943,6 @@ def _full_band_tables(wfn, sym, nbands: int) -> tuple[np.ndarray, np.ndarray]:
             np.asarray(occupations[irr, :nb], dtype=np.float64))
 
 
-def _pt_star_tables(sym, reciprocal_cart: np.ndarray) -> dict[str, np.ndarray]:
-    """Self-contained star-wedge unfold tables for derived PT tensors (A5c)."""
-    from symmetry_maps import KStarMap, star_tables_of
-
-    irr, sidx, nss = star_tables_of(sym)
-    star = KStarMap(irr, sidx, nss)
-    ref = star.rows[star.take]
-    r_odd = np.asarray(
-        sym.cartesian_action(sidx, axial=False, time_odd=True), dtype=np.float64)
-    r_even = np.asarray(
-        sym.cartesian_action(sidx, axial=False, time_odd=False), dtype=np.float64)
-    r_odd_rel = np.einsum("kij,klj->kil", r_odd, r_odd[ref])
-    r_even_rel = np.einsum("kij,klj->kil", r_even, r_even[ref])
-    B = np.asarray(reciprocal_cart, dtype=np.float64)
-    B_inv = np.linalg.inv(B)
-    # Reduced-coordinate action for collapsed_position_reduced: B @ R_even @ B^{-1}.
-    r_red_even = np.einsum("ai,kij,jb->kab", B, r_even_rel, B_inv)
-    return {
-        "n_orbits": int(star.nk_irr),
-        "nk_full": int(star.nk_full),
-        "n_sym_spatial": int(nss),
-        "star_rows": np.asarray(star.rows, dtype=np.int32),
-        "star_irr_take": np.asarray(star.take, dtype=np.int32),
-        "star_sym_idx": np.asarray(sidx, dtype=np.int32),
-        "star_polar_odd_actions": np.ascontiguousarray(r_odd_rel, dtype=np.float64),
-        "star_polar_even_actions": np.ascontiguousarray(r_even_rel, dtype=np.float64),
-        "star_reduced_even_actions": np.ascontiguousarray(r_red_even, dtype=np.float64),
-    }
-
-
 def initialize_parallel_transport_artifact(
     path: str | Path,
     *,
@@ -1050,7 +962,6 @@ def initialize_parallel_transport_artifact(
     collapsed_axis_centers=None,
     velocity_kinetic_kmajor=None,
     return_position_dir_major: bool = False,
-    derived_k_storage: str = "full_bz",
 ):
     """Create the schema and write exact velocity before the WFN stream.
 
@@ -1066,32 +977,13 @@ def initialize_parallel_transport_artifact(
     the k grid has a collapsed axis and refused when it has none.
     ``collapsed_axis_centers`` are the three slab/wire centre fractional
     coordinates (NaN on stencil axes), stamped for provenance.
-
-    ``derived_k_storage`` controls disk storage for the star-symmetric derived
-    tensors (``velocity_dft_cart``, ``velocity_kinetic_cart``,
-    ``collapsed_position_reduced``): ``"full_bz"`` (default, compatible with
-    direct SlabIO readers) or ``"ibz"`` (star-wedge ``(3, n_orbits, nb, nb)``
-    unfolded on read by :func:`load_parallel_transport_tensor`).  The gauge-
-    covariant Berry connection datasets remain ``full_bz`` because discrete
-    parallel-transport connections transform inhomogeneously across neighbor
-    stabilizer/umklapp boundaries.
     """
-    if derived_k_storage not in ("full_bz", "ibz"):
-        raise ValueError(
-            f"derived_k_storage must be 'full_bz' or 'ibz'; got {derived_k_storage!r}")
     nb = int(nbands)
     kgrid = tuple(int(n) for n in np.asarray(wfn.kgrid).reshape(3))
     reduced = link_symmetry_reduction_applies(sym, kgrid, wfn=wfn, nbands=nb)
     nk = int(sym.nk_tot)
     stencil = (None if undersampled_link_axes(kgrid)
                else wfn_link_stencil(wfn))
-    if reduced and stencil is not None:
-        edge_table = _minimal_edge_orbit_table(sym, wfn, stencil.steps)
-        link_rows = int(edge_table["n_orbits"])
-        link_nd = 1
-    else:
-        link_rows = nk
-        link_nd = 3 if stencil is None else stencil.ndir
     energies, occupations = _full_band_tables(wfn, sym, nb)
     velocity = jnp.asarray(velocity_dft_kmajor)
     if velocity.ndim != 4 or velocity.shape[:2] != (nk, 3):
@@ -1131,18 +1023,13 @@ def initialize_parallel_transport_artifact(
                 f"{centers.shape}")
 
     reciprocal = np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat)
-    use_ibz_derived = (derived_k_storage == "ibz"
-                       and getattr(sym, "parent_k_domain", "ibz") != "full_bz")
-    star_tbl = _pt_star_tables(sym, reciprocal) if use_ibz_derived else None
-    nk_derived = int(star_tbl["n_orbits"]) if use_ibz_derived else nk
-    k_store_label = "ibz" if use_ibz_derived else "full_bz"
 
     with SlabIO(str(path), mode="w", mesh=mesh) as io:
         io.create_dataset(
-            VELOCITY_DFT_DATASET, shape=(3, nk_derived, nb, nb),
+            VELOCITY_DFT_DATASET, shape=(3, nk, nb, nb),
             dtype=np.complex128,
             attrs={
-                "k_storage": k_store_label,
+                "k_storage": "full_bz",
                 "components": "Cartesian",
                 "band_layout": "P(None,None,x,y)",
                 "units": "WFN velocity convention",
@@ -1150,10 +1037,10 @@ def initialize_parallel_transport_artifact(
             })
         if velocity_kinetic_kmajor is not None:
             io.create_dataset(
-                VELOCITY_KINETIC_DATASET, shape=(3, nk_derived, nb, nb),
+                VELOCITY_KINETIC_DATASET, shape=(3, nk, nb, nb),
                 dtype=np.complex128,
                 attrs={
-                    "k_storage": k_store_label,
+                    "k_storage": "full_bz",
                     "components": "Cartesian",
                     "band_layout": "P(None,None,x,y)",
                     "units": "WFN velocity convention",
@@ -1161,10 +1048,10 @@ def initialize_parallel_transport_artifact(
                 })
         if position is not None:
             io.create_dataset(
-                COLLAPSED_POSITION_DATASET, shape=(3, nk_derived, nb, nb),
+                COLLAPSED_POSITION_DATASET, shape=(3, nk, nb, nb),
                 dtype=np.complex128,
                 attrs={
-                    "k_storage": k_store_label,
+                    "k_storage": "full_bz",
                     "components": ("reduced reciprocal coordinates: "
                                    "Z_a = <m| b_a . r |n> = 2 pi <m| f_a |n>"),
                     "band_layout": "P(None,None,x,y)",
@@ -1196,40 +1083,14 @@ def initialize_parallel_transport_artifact(
                 "conversion": "A_cart = B^{-T} A_reduced",
             })
         move_k_dir = _moveaxis_k_dir_fn(mesh)
-        if use_ibz_derived:
-            srows = star_tbl["star_rows"]
-            io.write_slab(VELOCITY_DFT_DATASET, move_k_dir(velocity[srows]))
-            if velocity_kinetic_kmajor is not None:
-                io.write_slab(
-                    VELOCITY_KINETIC_DATASET,
-                    move_k_dir(jnp.asarray(velocity_kinetic_kmajor)[srows]))
-            position_dir_major = None
-            if position is not None:
-                io.write_slab(
-                    COLLAPSED_POSITION_DATASET, move_k_dir(position[srows]))
-                position_dir_major = move_k_dir(position)
-            io.write_attr("derived_k_storage_ibz", np.int32(1))
-            io.write_attr("star_n_sym_spatial", np.int32(star_tbl["n_sym_spatial"]))
-            io.write_attr("star_rows", star_tbl["star_rows"])
-            io.write_attr("star_irr_take", star_tbl["star_irr_take"])
-            io.write_attr("star_sym_idx", star_tbl["star_sym_idx"])
-            io.write_attr(
-                "star_polar_odd_actions", star_tbl["star_polar_odd_actions"])
-            io.write_attr(
-                "star_polar_even_actions", star_tbl["star_polar_even_actions"])
-            io.write_attr(
-                "star_reduced_even_actions", star_tbl["star_reduced_even_actions"])
-        else:
-            velocity_dir_major = move_k_dir(velocity)
-            io.write_slab(VELOCITY_DFT_DATASET, velocity_dir_major)
-            if velocity_kinetic_kmajor is not None:
-                io.write_slab(
-                    VELOCITY_KINETIC_DATASET, move_k_dir(velocity_kinetic_kmajor))
-            position_dir_major = None
-            if position is not None:
-                position_dir_major = move_k_dir(position)
-                io.write_slab(COLLAPSED_POSITION_DATASET, position_dir_major)
-            io.write_attr("derived_k_storage_ibz", np.int32(0))
+        io.write_slab(VELOCITY_DFT_DATASET, move_k_dir(velocity))
+        if velocity_kinetic_kmajor is not None:
+            io.write_slab(
+                VELOCITY_KINETIC_DATASET, move_k_dir(velocity_kinetic_kmajor))
+        position_dir_major = None
+        if position is not None:
+            position_dir_major = move_k_dir(position)
+            io.write_slab(COLLAPSED_POSITION_DATASET, position_dir_major)
         if orders is not None:
             io.write_attr("link_stencil_orders",
                           np.asarray(orders, dtype=np.int32))
@@ -1551,6 +1412,19 @@ def _write_link_stage(
                     edge_tiles.append((e0, e1, np.asarray(sorted(pset), dtype=np.int32)))
                     e0 = e1
 
+            def _fallback_full_bz():
+                solved_chunks.clear()
+                solved_edges[0] = 0
+                sv_chunks.clear()
+                log.debug(
+                    "  parallel-transport links: top stabilizer multiplet truncated by WFN "
+                    f"nbands={nb}; falling back to full-BZ direct IBZ-parent links.")
+                return _write_link_stage(
+                    path, wfn=wfn, sym=sym, mesh=mesh, nbands=nb, bispinor=bispinor,
+                    polar_plan=polar_plan, io=active_io,
+                    return_source_links=return_source_links,
+                    defer_attrs=defer_attrs, _force_full_bz=True)
+
             if reduced and len(edge_tiles) > 1:
                 for e in range(n_edges):
                     wraps[e] = g_wrap_for_step(
@@ -1560,14 +1434,7 @@ def _write_link_stage(
                     wfn=wfn, sym=sym, mesh=mesh, table=table,
                     orb_wraps=wraps, nb=nb, bispinor=bool(bispinor))
                 if sewing is None:
-                    log.debug(
-                        "  parallel-transport links: top stabilizer multiplet truncated by WFN "
-                        f"nbands={nb}; falling back to full-BZ direct IBZ-parent links.")
-                    return _write_link_stage(
-                        path, wfn=wfn, sym=sym, mesh=mesh, nbands=nb, bispinor=bispinor,
-                        polar_plan=polar_plan, io=active_io,
-                        return_source_links=return_source_links,
-                        defer_attrs=defer_attrs, _force_full_bz=True)
+                    return _fallback_full_bz()
 
             scan_parent = _parent_edge_overlap_scan_fn(mesh, ns)
             zero3 = np.zeros(3, dtype=np.int32)
@@ -1650,24 +1517,9 @@ def _write_link_stage(
                         parent_tile=parent_tile, parent_pos_map=parent_pos)
                     if sewing is None:
                         del parent_tile
-                        solved_chunks.clear()
-                        solved_edges[0] = 0
-                        sv_chunks.clear()
-                        log.debug(
-                            "  parallel-transport links: top stabilizer multiplet truncated by WFN "
-                            f"nbands={nb}; falling back to full-BZ direct IBZ-parent links.")
-                        return _write_link_stage(
-                            path, wfn=wfn, sym=sym, mesh=mesh, nbands=nb, bispinor=bispinor,
-                            polar_plan=polar_plan, io=active_io,
-                            return_source_links=return_source_links,
-                            defer_attrs=defer_attrs, _force_full_bz=True)
+                        return _fallback_full_bz()
                 del parent_tile
                 write_complete(sync_after=(ti + 1 < len(edge_tiles)))
-
-            if reduced and sewing is None:
-                sewing = _compute_minimal_edge_sewing_tables(
-                    wfn=wfn, sym=sym, mesh=mesh, table=table,
-                    orb_wraps=wraps, nb=nb, bispinor=bool(bispinor))
         elif n_edges > 0:
             # Trivial symmetry view (sym.parent_k_domain == "full_bz"): legacy full-BZ path.
             center_on_x, overlap_kernel = make_cross_k_overlap(mesh)
@@ -1859,8 +1711,6 @@ def _write_connection_stage(
     full_plus: np.ndarray,
     source_full: np.ndarray,
     source_steps: np.ndarray,
-    directed_edge_orbit_table,
-    apply_band_matrix_symmetry,
     return_links_state: bool = False,
     preloaded_source_links=None,
     preloaded_collapsed_position=None,
@@ -1872,7 +1722,6 @@ def _write_connection_stage(
     """Unfold links (in-memory or via SlabIO) and write the Berry connection once."""
     from distrib_la import cuda_lhs_jit
 
-    del directed_edge_orbit_table, apply_band_matrix_symmetry
     nb = int(nbands)
     nb_storage = band_storage_extent(mesh, nb)
     table = edge_table
@@ -2056,7 +1905,7 @@ def write_parallel_transport_artifact(
             "operator)\n"
             "  fix:  densify the axis to >= 3 points or collapse it to 1\n"
             "  doc:  common.parallel_transport.link_stencil_orders")
-    plan_polar, edge_table_fn, apply_symmetry = _require_service_apis()
+    plan_polar, _, _ = _require_service_apis()
     nb = int(nbands)
     nb_padded = band_storage_extent(mesh, nb)
     polar_plan = plan_polar(
@@ -2084,8 +1933,6 @@ def write_parallel_transport_artifact(
                 str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
                 full_plus=full_plus, source_full=source_full,
                 source_steps=source_steps,
-                directed_edge_orbit_table=edge_table_fn,
-                apply_band_matrix_symmetry=apply_symmetry,
                 return_links_state=return_links_state,
                 preloaded_source_links=source_links,
                 preloaded_collapsed_position=preloaded_collapsed_position,
@@ -2098,8 +1945,6 @@ def write_parallel_transport_artifact(
         str(path), wfn=wfn, sym=sym, mesh=mesh, nbands=nb,
         full_plus=full_plus, source_full=source_full,
         source_steps=source_steps,
-        directed_edge_orbit_table=edge_table_fn,
-        apply_band_matrix_symmetry=apply_symmetry,
         return_links_state=return_links_state,
         preloaded_collapsed_position=preloaded_collapsed_position,
         edge_table=tbl, edge_sewing=sewing)
@@ -2859,85 +2704,16 @@ def load_parallel_transport_tensor(
     nb_logical: int | None = None,
     sym=None,
 ):
-    """Read a ``(3, nk, nb_storage, nb_storage)`` PT tensor, unfolding ``k_storage='ibz'`` on read.
-
-    Transparently reads both star-wedge ``k_storage="ibz"`` artifacts (unfolding
-    polar time-odd velocities via :func:`symmetry_maps.unfold_vector` and
-    polar time-even ``collapsed_position_reduced`` via the stored star actions)
-    and legacy ``k_storage="full_bz"`` artifacts.
-    """
-    spec = P(None, None, "x", "y")
-    try:
-        is_ibz = bool(int(io.read_small("derived_k_storage_ibz", dtype=np.int32)))
-    except (KeyError, RuntimeError, OSError, ValueError):
-        is_ibz = False
-    is_star_symmetric = dataset_name in (
-        VELOCITY_DFT_DATASET, VELOCITY_KINETIC_DATASET, COLLAPSED_POSITION_DATASET)
-    if not (is_ibz and is_star_symmetric):
-        if nb_logical is not None:
-            io.create_dataset(
-                dataset_name, shape=(3, int(nk), int(nb_logical), int(nb_logical)),
-                dtype=np.complex128)
-        return io.read_slab(
-            dataset_name,
-            shape=(3, int(nk), int(nb_storage), int(nb_storage)),
-            partition_spec=spec)
-
-    star_rows = np.asarray(
-        io.read_slab("star_rows", partition_spec=P(None), as_numpy=True),
-        dtype=np.int32)
-    n_orbits = int(star_rows.size)
+    """Read a ``(3, nk, nb_storage, nb_storage)`` full-BZ PT tensor through SlabIO."""
+    del mesh, sym
     if nb_logical is not None:
         io.create_dataset(
-            dataset_name, shape=(3, n_orbits, int(nb_logical), int(nb_logical)),
+            dataset_name, shape=(3, int(nk), int(nb_logical), int(nb_logical)),
             dtype=np.complex128)
-    stored = io.read_slab(
+    return io.read_slab(
         dataset_name,
-        shape=(3, n_orbits, int(nb_storage), int(nb_storage)),
-        partition_spec=spec)
-    if sym is not None and int(getattr(sym, "nk_tot", nk)) != int(nk):
-        raise ValueError(
-            f"load_parallel_transport_tensor({dataset_name!r}): sym.nk_tot="
-            f"{int(getattr(sym, 'nk_tot', -1))} != artifact nk={int(nk)}")
-    action_name = (
-        "star_polar_odd_actions"
-        if dataset_name in (VELOCITY_DFT_DATASET, VELOCITY_KINETIC_DATASET)
-        else "star_reduced_even_actions"
-    )
-    irr_take = np.asarray(
-        io.read_slab("star_irr_take", shape=(int(nk),),
-                     partition_spec=P(None), as_numpy=True), dtype=np.int32)
-    sidx = np.asarray(
-        io.read_slab("star_sym_idx", shape=(int(nk),),
-                     partition_spec=P(None), as_numpy=True), dtype=np.int32)
-    nss = int(io.read_small("star_n_sym_spatial", dtype=np.int32))
-    actions = np.asarray(
-        io.read_slab(action_name, shape=(int(nk), 3, 3),
-                     partition_spec=P(None, None, None), as_numpy=True),
-        dtype=np.float64)
-    if (star_rows.ndim != 1 or n_orbits < 1 or nss < 1
-            or irr_take.shape != (int(nk),) or sidx.shape != (int(nk),)
-            or actions.shape != (int(nk), 3, 3)):
-        raise ValueError(
-            f"load_parallel_transport_tensor({dataset_name!r}): malformed star unfold "
-            f"tables (n_orbits={n_orbits}, nk={int(nk)}, nss={nss}, "
-            f"actions={actions.shape})")
-    if (irr_take.size and (int(irr_take.min()) < 0 or int(irr_take.max()) >= n_orbits)) or (
-            star_rows.size and (int(star_rows.min()) < 0 or int(star_rows.max()) >= int(nk))) or (
-            sidx.size and (int(sidx.min()) < 0 or int(sidx.max()) >= 2 * nss)):
-        raise ValueError(
-            f"load_parallel_transport_tensor({dataset_name!r}): star unfold index "
-            f"out of bounds (n_orbits={n_orbits}, nk={int(nk)}, nss={nss})")
-    trs_all = (sidx >= nss)
-    trs_rel = np.ascontiguousarray(trs_all ^ trs_all[star_rows[irr_take]], dtype=bool)
-    from common.collectives import device_put_process_local
-    rep_sh = NamedSharding(mesh, P())
-    return _pt_ibz_unfold_program(mesh)(
-        stored,
-        device_put_process_local(np.ascontiguousarray(irr_take, dtype=np.int32), rep_sh),
-        device_put_process_local(trs_rel, rep_sh),
-        device_put_process_local(np.ascontiguousarray(actions, dtype=np.float64), rep_sh),
-    )
+        shape=(3, int(nk), int(nb_storage), int(nb_storage)),
+        partition_spec=P(None, None, "x", "y"))
 
 
 def load_full_bz_links(
@@ -2951,11 +2727,8 @@ def load_full_bz_links(
 ):
     """Read the stored links and return them as ``(nd, nk, nb, nb)``.
 
-    Supports all three on-disk layouts seamlessly:
-      1. Minimal directed-edge orbits (``links_minimal_orbits == 1``, A5a):
-         ``(n_orbits, 1, nb, nb)`` unfolded with exact sparse multiplet sewing.
-      2. Legacy canonical-endpoint IBZ edges (``n_source < nk``).
-      3. Full-BZ unreduced links (``n_source == nk``).
+    Supports minimal directed-edge orbits (``links_minimal_orbits == 1``, A5a)
+    and full-BZ unreduced links (``n_source == nk``).
     """
     block_spec = P(None, None, "x", "y")
     source_full = np.asarray(io.read_slab(
@@ -3016,34 +2789,14 @@ def load_full_bz_links(
             sewing=sewing)
         links = _moveaxis_k_dir_fn(mesh)(unfolded)
     else:
+        if n_source != nk:
+            raise ValueError(
+                f"unreduced link storage must cover the full BZ; got "
+                f"{n_source} source rows for nk={nk}")
         stored = io.read_slab(
             LINKS_DATASET, shape=(n_source, n_dir, nb_storage, nb_storage),
             partition_spec=block_spec)
-        if n_source == nk:
-            links = jnp.moveaxis(stored, 1, 0)
-        else:
-            try:
-                from symmetry_maps import apply_band_matrix_symmetry
-            except (ImportError, AttributeError) as exc:
-                raise RuntimeError(
-                    "unfolding symmetry-reduced parallel-transport links requires "
-                    "symmetry_maps.apply_band_matrix_symmetry; merge the symmetry "
-                    "service lane") from exc
-
-            def _table(name):
-                return np.asarray(io.read_slab(
-                    f"directed_edge_{name}", shape=(nk, n_dir),
-                    partition_spec=P(None, None), as_numpy=True))
-
-            selected = stored[_table("source_row"), _table("source_direction")]
-            unfolded = apply_band_matrix_symmetry(
-                selected,
-                antiunitary=_table("antiunitary"),
-                reverse=_table("reverse"),
-                sewing_start=None,
-                sewing_end=None,
-            )
-            links = jnp.moveaxis(unfolded, 1, 0)
+        links = jnp.moveaxis(stored, 1, 0)
 
     if int(nb_storage) > nb:
         links = _add_pad_identity_links(links, nb, mesh)
@@ -3323,13 +3076,7 @@ def collapsed_axis_position_operators(
     from common.mtxel_sweep import (axis_window_operator,
                                     collapsed_position_operator,
                                     sweep_matrix_elements)
-    from symmetry_maps import (
-        apply_band_matrix_symmetry,
-        star_broadcast,
-        star_tables_of,
-        star_wedge_rows,
-        unfold_file_wedge_polar_matrix,
-    )
+    from symmetry_maps import star_wedge_rows, unfold_vector
     from wfn_loader import IBZRows
     from common.parallel_transport import (
         COLLAPSED_CUT_DENSITY_MAX, COLLAPSED_CUT_PROBE_GAP_FRACTION,
@@ -3411,18 +3158,11 @@ def collapsed_axis_position_operators(
             f"kgrid {tuple(int(n) for n in wfn.kgrid)} has no collapsed axis")
     if is_full:
         Z_vec = Z_vec_wedge
-    elif w_arr is not None:
-        irr, sidx, nss = star_tables_of(sym)
-        out = star_broadcast(
-            Z_vec_wedge, irr, sidx, nss, irr_labels=w_arr,
-            trs_reference="ibz_slab")
-        rot = np.asarray(
-            sym.cartesian_action(sidx, axial=False, time_odd=False),
-            dtype=np.float64)
-        Z_vec = apply_band_matrix_symmetry(
-            out, component_mix=rot, component_axis=-3)
     else:
-        Z_vec = unfold_file_wedge_polar_matrix(sym, Z_vec_wedge, time_odd=False)
+        Z_vec = unfold_vector(
+            sym, Z_vec_wedge,
+            wedge=("ibz_star" if w_arr is not None else "file"),
+            axial=False, time_odd=False, component_axis=-3)
     position = jnp.zeros_like(Z_vec)
     for axis in axes:
         Z_full = jnp.einsum("j,kjmn->kmn", bhat[axis], Z_vec, optimize=True)
@@ -3437,8 +3177,7 @@ def publish_dft_velocity(path, velocity_kmajor, psi_G, *, wfn, sym, geom,
                          vnl_included, rcond, emit=print,
                          velocity_kinetic=None,
                          return_collapsed_position: bool = False,
-                         k_spec=None, wedge_labels=None,
-                         derived_k_storage: str = "full_bz"):
+                         k_spec=None, wedge_labels=None):
     """The artifact's velocity stage, from the producer's live sweep."""
     import common.timing as timing
     from common.parallel_transport import wfn_fingerprint
@@ -3459,8 +3198,7 @@ def publish_dft_velocity(path, velocity_kmajor, psi_G, *, wfn, sym, geom,
             rcond=rcond, collapsed_position_kmajor=position,
             collapsed_axis_centers=centers,
             velocity_kinetic_kmajor=velocity_kinetic,
-            return_position_dir_major=bool(return_collapsed_position),
-            derived_k_storage=derived_k_storage)
+            return_position_dir_major=bool(return_collapsed_position))
     if return_collapsed_position:
         return position_dir_major
     return None

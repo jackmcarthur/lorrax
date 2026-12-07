@@ -2767,17 +2767,6 @@ def compute_chi0_matsubara(wfns, meta, mesh_xy, *, occupation_state, nu_indices,
     return values[0] if n_out == 1 else values
 
 
-def compute_no_pair_dirac_current_block(
-    wfns_left, wfns_right, quad, meta, mesh_xy, *,
-    vertex_left: int, vertex_right: int, energy_reference=0.0,
-):
-    """Return one paramagnetic no-pair block without a Ward contact."""
-    return compute_no_pair_dirac_current_blocks(
-        wfns_left, wfns_right, quad, meta, mesh_xy,
-        vertex_pairs=((vertex_left, vertex_right),),
-        energy_reference=energy_reference)[0]
-
-
 def _require_current_chi_endpoints(wfns_left, wfns_right):
     """Authenticate the paired raw-parent face, spin and band extents."""
     if wfns_left.layout != wfns_right.layout:
@@ -3654,273 +3643,22 @@ def compute_chi0_contour_fractional(
 # Exact finite-occupation response — active-sliced, q-vectorized face kernel
 # ============================================================================
 #
-def _get_parent_rho_cov_kernel(mesh_xy: Mesh, *, nb_full: int, nb_log: int, layout: str):
-    """Cached tiny device check of parent-WFN density invariance under each parent's little group."""
-    from jax import shard_map
-    from lxkit import ordered_psum
-    from common.wfn_layout import psi_specs
-
-    _, PSI_MUN_SPEC = psi_specs(layout)
-    key = ("rho_cov_check", _mesh_key(mesh_xy), int(nb_full), int(nb_log), str(layout))
-    hit = _chi_minimax_kernel_cache.get(key)
-    if hit is not None:
-        return hit
-
-    def _local(psi_mun, e_par, f_par, perm_x, gp_p, gp_g):
-        shard_w_y = int(psi_mun.shape[3])
-        y_idx = jax.lax.axis_index('y')
-        band_lo = jnp.int32(0) if shard_w_y == nb_full else y_idx * shard_w_y
-        g_band = band_lo + jnp.arange(shard_w_y, dtype=jnp.int32)
-        in_log = g_band < int(nb_log)
-        b_safe = jnp.clip(g_band, 0, int(nb_log) - 1)
-        e_loc = jnp.where(in_log[None, :], e_par[:, b_safe], 0.0)
-        f_loc = jnp.where(in_log[None, :], f_par[:, b_safe], 0.0)
-        u_loc = jnp.where(in_log[None, :], 1.0 - f_par[:, b_safe], 0.0)
-        abs2 = jnp.sum(psi_mun.real * psi_mun.real + psi_mun.imag * psi_mun.imag, axis=1)
-        rho1 = jnp.einsum("pmn,pn->pm", abs2, f_loc)
-        rho2 = jnp.einsum("pmn,pn->pm", abs2, u_loc)
-        rho3 = jnp.einsum("pmn,pn->pm", abs2, e_loc * f_loc)
-        rho = jnp.stack([rho1, rho2, rho3], axis=0)
-        if shard_w_y < nb_full:
-            rho = ordered_psum(rho, 'y')
-        orig = rho[:, gp_p, :]
-        pidx = perm_x[gp_g]
-        mapped = jnp.take_along_axis(orig, pidx[None, :, :], axis=2)
-        diff = jax.lax.pmax(jnp.max(jnp.abs(mapped - orig)), ('x', 'y'))
-        scale = jax.lax.pmax(jnp.maximum(jnp.max(jnp.abs(orig)), 1e-30), ('x', 'y'))
-        return diff / scale
-
-    in_specs = (PSI_MUN_SPEC, P(None, None), P(None, None), P(None, 'x'), P(None), P(None))
-    kernel = jax.jit(shard_map(
-        _local, mesh=mesh_xy, in_specs=in_specs, out_specs=P(), check_vma=False))
-    _chi_minimax_kernel_cache[key] = kernel
-    return kernel
-
-
-def _build_fractional_gq_plan(
-    kmq_orig: np.ndarray,
-    kmq_used: np.ndarray,
-    e_host: np.ndarray,
-    f_host: np.ndarray,
-    *,
-    nb_log: int,
-    occ_lo: int,
-    occ_hi: int,
-    unocc_lo: int,
-    unocc_hi: int,
-    meta,
-    plan,
-    psi_mun_in,
-    unfold_ops,
-    mesh_xy: Mesh,
-    nb_full: int,
-    layout: str,
-):
-    """Build chunked ``G_q`` little-group orbit tables for direct fractional ``chi0``.
-
-    When ``plan`` carries crystal symmetry and both the band spectrum/occupations
-    and parent wavefunctions are verified ``G_p``-covariant (and multiplet-clean
-    at active band boundaries), each ``q`` row sums only over its ``G_q`` orbit
-    representatives weighted by ``mult / |G_q|``, followed by a single shard-local
-    Reynolds projection over ``G_q`` on the contracted ``(n_z, mu_x, mu_y)`` tile.
-    Falls back cleanly to trivial ``G_q = {I}`` orbits (still parent-only without
-    full-BZ WFN materialization) whenever the inputs are non-covariant.
-    """
-    nq, nk = int(kmq_used.shape[0]), int(kmq_used.shape[1])
-    k_all = np.arange(nk, dtype=np.int32)
-    q_orig_frac = np.zeros((nq, 3), dtype=np.float64)
-    orbit_list = None
-    gq_lists = None
-    id_row = 0
-
-    sym = None if plan is None else getattr(plan, "sym", None)
-    if (plan is not None and sym is not None and int(plan.n_parent) < nk
-            and getattr(sym, "kvecs_asints", None) is not None
-            and getattr(sym, "sym_mats_k", None) is not None
-            and getattr(sym, "sym_matrices", None) is not None):
-        k_full_int = np.asarray(sym.kvecs_asints, dtype=np.int64)
-        grid = np.asarray(meta.kgrid, dtype=np.int64).reshape(3)
-        n_sp = int(plan.n_sym_spatial)
-        S_all = np.asarray(sym.sym_mats_k, dtype=np.int64)
-        local_perm = np.asarray(plan.centroid_local_perm, dtype=np.int32)
-        if k_full_int.shape == (nk, 3) and S_all.shape[0] >= n_sp and local_perm.shape[0] >= n_sp:
-            lookup = {tuple(int(v) for v in k_full_int[k]): k for k in range(nk)}
-            # Find identity row and spatial ops preserving (e, f) and k-grid.
-            eye3 = np.eye(3, dtype=np.int64)
-            trans = np.asarray(sym.translations, dtype=np.float64)
-            id_hits = np.flatnonzero(
-                np.all(np.asarray(sym.sym_matrices, dtype=np.int64)[:n_sp] == eye3[None], axis=(1, 2))
-                & np.all(np.isclose(trans[:n_sp], 0.0, atol=1e-12), axis=1))
-            id_row = int(id_hits[0]) if id_hits.size else 0
-            e_log = e_host[:, :nb_log]
-            f_log = f_host[:, :nb_log]
-            e_tol = 1e-12 * (1.0 + np.abs(e_log))
-            valid_spatial: list[tuple[int, np.ndarray]] = []
-            for g in range(n_sp):
-                if np.any(local_perm[g] < 0):
-                    continue
-                rot = (k_full_int @ S_all[g].T) % grid[None, :]
-                mapped = np.array([lookup.get(tuple(int(v) for v in r), -1) for r in rot], dtype=np.int32)
-                if np.any(mapped < 0) or not np.array_equal(np.sort(mapped), k_all):
-                    continue
-                if (np.all(np.abs(e_log[mapped] - e_log) <= e_tol)
-                        and np.all(np.abs(f_log[mapped] - f_log) <= 1e-12)):
-                    valid_spatial.append((g, mapped))
-
-            # Verify multiplet-clean boundaries and occupation constancy inside multiplets.
-            b_lo = min(int(occ_lo), int(unocc_lo))
-            b_hi = max(int(occ_hi), int(unocc_hi))
-            multiplet_clean = len(valid_spatial) > 1
-            if multiplet_clean:
-                for b in {int(occ_lo), int(occ_hi), int(unocc_lo), int(unocc_hi)}:
-                    if 0 < b < nb_log and float(np.min(np.abs(e_log[:, b] - e_log[:, b - 1]))) <= 1e-6:
-                        multiplet_clean = False
-                        break
-            if multiplet_clean and b_hi - b_lo > 1:
-                de_in = np.abs(np.diff(e_log[:, b_lo:b_hi], axis=1))
-                df_in = np.abs(np.diff(f_log[:, b_lo:b_hi], axis=1))
-                if np.any((de_in <= 1e-7) & (df_in > 1e-6)):
-                    multiplet_clean = False
-
-            # Verify parent-WFN density invariance under every parent's stabilizer G_p.
-            covariant_ok = multiplet_clean
-            if covariant_ok:
-                irr_arr = np.asarray(plan.irr_idx, dtype=np.int32)
-                sym_arr = np.asarray(plan.sym_idx, dtype=np.int32)
-                n_par = int(plan.n_parent)
-                par_rows = getattr(plan, "parent_full_rows", None)
-                if par_rows is not None and int(np.asarray(par_rows).shape[0]) == n_par:
-                    par_full = np.asarray(par_rows, dtype=np.int32)
-                else:
-                    par_full = np.zeros(n_par, dtype=np.int32)
-                    for p in range(n_par):
-                        hits = np.flatnonzero(irr_arr == p)
-                        if hits.size:
-                            par_full[p] = int(hits[0])
-                has_trs_rows = bool(np.any(sym_arr >= n_sp))
-                gp_p_list: list[int] = []
-                gp_g_list: list[int] = []
-                valid_g_ids = [g for g, _ in valid_spatial]
-                for p in range(n_par):
-                    kp_int = k_full_int[int(par_full[p])]
-                    for g in valid_g_ids:
-                        if g != id_row and np.all(((S_all[g] @ kp_int) % grid) == (kp_int % grid)):
-                            gp_p_list.append(p)
-                            gp_g_list.append(g)
-                        if (has_trs_rows and g + n_sp < local_perm.shape[0]
-                                and not np.any(local_perm[g + n_sp] < 0)
-                                and np.all((((-S_all[g]) @ kp_int) % grid) == (kp_int % grid))):
-                            gp_p_list.append(p)
-                            gp_g_list.append(g + n_sp)
-                if gp_p_list:
-                    rep = NamedSharding(mesh_xy, P())
-                    e_par_dev = device_put_process_local(
-                        np.ascontiguousarray(e_log[par_full]), NamedSharding(mesh_xy, P(None, None)))
-                    f_par_dev = device_put_process_local(
-                        np.ascontiguousarray(f_log[par_full]), NamedSharding(mesh_xy, P(None, None)))
-                    gp_p_dev = device_put_process_local(
-                        np.asarray(gp_p_list, dtype=np.int32), NamedSharding(mesh_xy, P(None)))
-                    gp_g_dev = device_put_process_local(
-                        np.asarray(gp_g_list, dtype=np.int32), NamedSharding(mesh_xy, P(None)))
-                    defect = float(np.asarray(jax.device_get(
-                        _get_parent_rho_cov_kernel(
-                            mesh_xy, nb_full=nb_full, nb_log=nb_log, layout=layout
-                        )(psi_mun_in, e_par_dev, f_par_dev, unfold_ops[4], gp_p_dev, gp_g_dev))))
-                    covariant_ok = np.isfinite(defect) and defect <= 1e-6
-
-            if covariant_ok:
-                orbit_list = []
-                gq_lists = []
-                for iq in range(nq):
-                    q_int = (k_full_int[0] - k_full_int[int(kmq_orig[iq, 0])]) % grid
-                    uniform_q = bool(np.all(((k_full_int - k_full_int[kmq_orig[iq]]) % grid) == q_int[None, :]))
-                    if uniform_q:
-                        q_orig_frac[iq] = q_int.astype(np.float64) / grid.astype(np.float64)
-                        gq_members = [
-                            (g, km) for g, km in valid_spatial
-                            if np.all(((S_all[g] @ q_int) % grid) == q_int)
-                        ]
-                    else:
-                        gq_members = []
-                    if len(gq_members) <= 1:
-                        gq_lists.append([id_row])
-                        orbit_list.append((k_all, kmq_used[iq], np.ones(nk, dtype=np.float64)))
-                        continue
-                    gq_ids = [g for g, _ in gq_members]
-                    gq_maps = [km for _, km in gq_members]
-                    gq_size = float(len(gq_ids))
-                    visited = np.zeros(nk, dtype=bool)
-                    reps: list[int] = []
-                    weights: list[float] = []
-                    for k0 in range(nk):
-                        if visited[k0]:
-                            continue
-                        orb = {int(km[k0]) for km in gq_maps}
-                        for kv in orb:
-                            visited[kv] = True
-                        reps.append(k0)
-                        weights.append(float(len(orb)) / gq_size)
-                    rep_arr = np.asarray(reps, dtype=np.int32)
-                    gq_lists.append(gq_ids)
-                    orbit_list.append((rep_arr, kmq_used[iq, rep_arr], np.asarray(weights, dtype=np.float64)))
-
-    if orbit_list is None:
-        gq_lists = [[id_row] for _ in range(nq)]
-        orbit_list = [(k_all, kmq_used[iq], np.ones(nk, dtype=np.float64)) for iq in range(nq)]
-
-    max_orb = max(int(ka.shape[0]) for ka, _, _ in orbit_list)
-    k_blk = min(max_orb, 16)
-    ch_q, ch_ka, ch_kb, ch_w = [], [], [], []
-    for iq, (ka, kb, w) in enumerate(orbit_list):
-        n_o = int(ka.shape[0])
-        for start in range(0, n_o, k_blk):
-            end = min(start + k_blk, n_o)
-            pad_n = k_blk - (end - start)
-            ch_q.append(iq)
-            if pad_n:
-                ch_ka.append(np.pad(ka[start:end], (0, pad_n)))
-                ch_kb.append(np.pad(kb[start:end], (0, pad_n)))
-                ch_w.append(np.pad(w[start:end], (0, pad_n)))
-            else:
-                ch_ka.append(ka[start:end])
-                ch_kb.append(kb[start:end])
-                ch_w.append(w[start:end])
-
-    max_gq = max(len(ops) for ops in gq_lists)
-    gq_ops = np.full((nq, max_gq), id_row, dtype=np.int32)
-    gq_valid = np.zeros((nq, max_gq), dtype=np.float64)
-    for iq, ops in enumerate(gq_lists):
-        gq_ops[iq, :len(ops)] = ops
-        gq_valid[iq, :len(ops)] = 1.0
-
-    return (
-        np.asarray(ch_q, dtype=np.int32),
-        np.stack(ch_ka, axis=0).astype(np.int32),
-        np.stack(ch_kb, axis=0).astype(np.int32),
-        np.stack(ch_w, axis=0).astype(np.float64),
-        q_orig_frac,
-        gq_ops,
-        gq_valid,
-        max_gq,
-    )
-
-
 def _fractional_pair_scan_face(
-    psi_mun, psi_nmu, chunk_q, chunk_ka, chunk_kb, chunk_w,
-    q_orig_frac, gq_ops, gq_valid, energies, occupations, z_values, *,
-    nb_full, n_q, occ_lo, occ_hi, unocc_lo, unocc_hi, tile, m_occ,
-    max_gq, unfold_x=None, unfold_y=None, ordered=False,
+    psi_mun, psi_nmu, kmq_rows, energies, occupations, z_values, *,
+    nb_full, occ_lo, occ_hi, unocc_lo, unocc_hi, tile,
+    unfold_x=None, unfold_y=None, k_unfold_plan=None, ordered=False,
 ):
     """Exact active-sliced band-pair response ``(f_a - f_b) / (e_a - e_b + z)`` over all q rows.
 
-    Gathers parent wavefunctions ONCE per occupied macro-block and ONCE per
-    unoccupied band tile (never inside the inner loop and never materialized
-    over all full-BZ ``N_k``), unfolds only ``k_blk`` ``G_q`` orbit rows on the
-    fly per chunk, and applies the shard-local ``G_q`` Reynolds projection once
-    at the end on ``(n_q, n_z, mu_x, mu_y)``.
+    Restricts the scan to the exact support ``[occ_lo, occ_hi) x [unocc_lo, unocc_hi)`` plus its
+    transposed rectangle (masking the overlap square so every active pair has multiplicity 1 and
+    all ``(core, core)`` / ``(empty, empty)`` zero-weight pairs are skipped).  Unfolds and gathers
+    each wavefunction band tile ONCE across all ``q`` rows (``kmq_rows`` ``[nq, nk]``).
+    ``ordered=True`` returns ``FT_q[chi]`` (caller supplies the ``-q`` inverse-permutation map and
+    conjugation moves to the ``mu`` density); ``ordered=False`` keeps ``FT_q[chi^T]``.
     """
     nk = int(energies.shape[0])
-    nq = int(n_q)
+    nq = int(kmq_rows.shape[0])
     nmu_x_loc = int(psi_mun.shape[2])
     nmu_y_loc = int(psi_nmu.shape[3])
     shard_w_y = int(psi_mun.shape[3])
@@ -3928,28 +3666,13 @@ def _fractional_pair_scan_face(
     y_idx = jax.lax.axis_index('y')
     x_idx = jax.lax.axis_index('x')
 
-    def _unfold_rows(par_tile, k_rows, tables):
+    def _children(tile_psi, tables):
         if tables is None:
-            return jnp.take(par_tile, k_rows, axis=0)
-        irr = jnp.take(tables["irr_idx"], k_rows, axis=0)
-        sym_r = jnp.take(tables["sym_idx"], k_rows, axis=0)
-        perm = jnp.take(tables["local_perm"], sym_r, axis=0)
-        L_r = jnp.take(tables["L_table"], sym_r, axis=0)
-        k_r = jnp.take(tables["k_irr_frac"], irr, axis=0)
-        phase = jnp.exp(2j * jnp.pi * jnp.einsum(
-            "qi,qmi->qm", k_r, L_r).astype(jnp.complex128))
-        rows = jnp.take(par_tile, irr, axis=0)
-        rows = jnp.take_along_axis(rows, perm[:, None, :, None], axis=2)
-        rows = rows * phase[:, None, :, None]
-        trs = (sym_r >= int(tables["n_sym_spatial"]))[:, None, None, None]
-        rows = jnp.where(trs, jnp.conj(rows), rows)
-        U = jnp.take(tables["spin_action_full"], sym_r, axis=0)
-        if int(rows.shape[1]) == 1:
-            return rows * U[:, 0, 0][:, None, None, None]
-        return jnp.einsum("qac,qcmb->qamb", U, rows)
+            return tile_psi
+        return k_unfold_plan.unfold_face(tile_psi, spin_axis=1, mu_axis=2, tables=tables)
 
-    def _gather_mun(g_lo, span):
-        global_band = g_lo + jnp.arange(span, dtype=jnp.int32)
+    def _gather_mun(g_lo):
+        global_band = g_lo + jnp.arange(tile, dtype=jnp.int32)
         if shard_w_y == nb_full:
             return jnp.take(psi_mun, jnp.clip(global_band, 0, nb_full - 1), axis=3)
         owns = (global_band // shard_w_y) == y_idx
@@ -3957,8 +3680,8 @@ def _fractional_pair_scan_face(
         gathered = jnp.where(owns[None, None, None, :], jnp.take(psi_mun, local_idx, axis=3), 0)
         return jax.lax.psum(gathered, 'y')  # exact-reduce: masked gather, one owner per band
 
-    def _gather_nmu(g_lo, span):
-        global_band = g_lo + jnp.arange(span, dtype=jnp.int32)
+    def _gather_nmu(g_lo):
+        global_band = g_lo + jnp.arange(tile, dtype=jnp.int32)
         if shard_w_x == nb_full:
             gathered = jnp.take(psi_nmu, jnp.clip(global_band, 0, nb_full - 1), axis=1)
         else:
@@ -3969,18 +3692,16 @@ def _fractional_pair_scan_face(
         return jnp.transpose(gathered, (0, 2, 3, 1))
 
     nt_occ = (int(occ_hi) - int(occ_lo) + tile - 1) // tile
-    n_macro = (nt_occ + int(m_occ) - 1) // int(m_occ)
-    macro_span = int(m_occ) * tile
     nt_unocc = (int(unocc_hi) - int(unocc_lo) + tile - 1) // tile
-    need_b = max(int(energies.shape[1]), int(occ_lo) + n_macro * macro_span, int(unocc_lo) + nt_unocc * tile)
+    need_b = max(int(energies.shape[1]), int(occ_lo) + nt_occ * tile, int(unocc_lo) + nt_unocc * tile)
     pad = max(0, need_b - int(energies.shape[1]))
     e_pad = jnp.pad(energies, ((0, 0), (0, pad))) if pad else energies
     f_pad = jnp.pad(occupations, ((0, 0), (0, pad))) if pad else occupations
     z = jnp.asarray(z_values, dtype=jnp.complex128)
 
-    def _rect_contrib(pa_x, pb_x, pa_y, pb_y, ea, eb, fa, fb, mask, w_k):
+    def _rect_contrib(pa_x, pb_x, pa_y, pb_y, ea, eb, fa, fb, mask):
         de = ea[:, :, None] - eb[:, None, :]
-        df = (fa[:, :, None] - fb[:, None, :]) * w_k[:, None, None]
+        df = fa[:, :, None] - fb[:, None, :]
         weights = jnp.where(mask[None, None, :, :],
                             df[None, :, :, :] / (de[None, :, :, :] + z[:, None, None, None]), 0.0)
         dx = jnp.einsum("ksma,ksmb->kmab", pa_x, jnp.conj(pb_x), optimize=True)
@@ -3990,101 +3711,46 @@ def _fractional_pair_scan_face(
         return jnp.einsum("zkab,kmab,knab->zmn", weights, dx, jnp.conj(dy), optimize=True)
 
     zero = jnp.zeros((nq, z.size, nmu_x_loc, nmu_y_loc), dtype=jnp.complex128)
-    zero_zmn = jnp.zeros((z.size, nmu_x_loc, nmu_y_loc), dtype=jnp.complex128)
 
-    def _macro_step(acc, im_step):
-        ia_m0 = int(occ_lo) + im_step * macro_span
-        a_x_macro = _gather_mun(ia_m0, macro_span)
-        a_y_macro = _gather_nmu(ia_m0, macro_span)
-        ea_macro = jax.lax.dynamic_slice(e_pad, (jnp.int32(0), ia_m0), (nk, macro_span))
-        fa_macro = jax.lax.dynamic_slice(f_pad, (jnp.int32(0), ia_m0), (nk, macro_span))
+    def _outer(acc, ia_step):
+        ia = int(occ_lo) + ia_step * tile
+        ga = ia + jnp.arange(tile, dtype=jnp.int32)
+        valid_a = ga < int(occ_hi)
+        a_x = _children(_gather_mun(ia), unfold_x)
+        a_y = _children(_gather_nmu(ia), unfold_y)
+        ea = jax.lax.dynamic_slice(e_pad, (jnp.int32(0), ia), (nk, tile))
+        fa = jax.lax.dynamic_slice(f_pad, (jnp.int32(0), ia), (nk, tile))
 
-        def _unocc_step(acc_in, ib_step):
+        def _inner(acc_in, ib_step):
             ib = int(unocc_lo) + ib_step * tile
             gb = ib + jnp.arange(tile, dtype=jnp.int32)
             valid_b = gb < int(unocc_hi)
-            b_x_par = _gather_mun(ib, tile)
-            b_y_par = _gather_nmu(ib, tile)
-            eb_all = jax.lax.dynamic_slice(e_pad, (jnp.int32(0), ib), (nk, tile))
-            fb_all = jax.lax.dynamic_slice(f_pad, (jnp.int32(0), ib), (nk, tile))
+            b_x = _children(_gather_mun(ib), unfold_x)
+            b_y = _children(_gather_nmu(ib), unfold_y)
+            eb = jax.lax.dynamic_slice(e_pad, (jnp.int32(0), ib), (nk, tile))
+            fb = jax.lax.dynamic_slice(f_pad, (jnp.int32(0), ib), (nk, tile))
+            mask1 = valid_a[:, None] & valid_b[None, :]
+            in_r1 = ((gb[:, None] >= int(occ_lo)) & (gb[:, None] < int(occ_hi))
+                     & (ga[None, :] >= int(unocc_lo)) & (ga[None, :] < int(unocc_hi)))
+            mask2 = (valid_b[:, None] & valid_a[None, :]) & (~in_r1)
 
-            def _chunk_step(acc_q, item):
-                iq, ka, kb, w_k = item
-                pb_kb_x = _unfold_rows(b_x_par, kb, unfold_x)
-                pb_kb_y = _unfold_rows(b_y_par, kb, unfold_y)
-                pb_ka_x = _unfold_rows(b_x_par, ka, unfold_x)
-                pb_ka_y = _unfold_rows(b_y_par, ka, unfold_y)
-                eb_kb = jnp.take(eb_all, kb, axis=0)
-                fb_kb = jnp.take(fb_all, kb, axis=0)
-                eb_ka = jnp.take(eb_all, ka, axis=0)
-                fb_ka = jnp.take(fb_all, ka, axis=0)
+            def _over_q(_, item):
+                prev, row = item
+                c1 = _rect_contrib(
+                    a_x, jnp.take(b_x, row, axis=0), a_y, jnp.take(b_y, row, axis=0),
+                    ea, jnp.take(eb, row, axis=0), fa, jnp.take(fb, row, axis=0), mask1)
+                c2 = _rect_contrib(
+                    b_x, jnp.take(a_x, row, axis=0), b_y, jnp.take(a_y, row, axis=0),
+                    eb, jnp.take(ea, row, axis=0), fb, jnp.take(fa, row, axis=0), mask2)
+                return None, prev + c1 + c2
 
-                def _occ_sub(delta_acc, ia_loc):
-                    ia = ia_m0 + ia_loc * tile
-                    ga = ia + jnp.arange(tile, dtype=jnp.int32)
-                    valid_a = ga < int(occ_hi)
-                    a_x_par = jax.lax.dynamic_slice_in_dim(a_x_macro, ia_loc * tile, tile, axis=3)
-                    a_y_par = jax.lax.dynamic_slice_in_dim(a_y_macro, ia_loc * tile, tile, axis=3)
-                    ea_tile = jax.lax.dynamic_slice_in_dim(ea_macro, ia_loc * tile, tile, axis=1)
-                    fa_tile = jax.lax.dynamic_slice_in_dim(fa_macro, ia_loc * tile, tile, axis=1)
-                    mask1 = valid_a[:, None] & valid_b[None, :]
-                    in_r1 = ((gb[:, None] >= int(occ_lo)) & (gb[:, None] < int(occ_hi))
-                             & (ga[None, :] >= int(unocc_lo)) & (ga[None, :] < int(unocc_hi)))
-                    mask2 = (valid_b[:, None] & valid_a[None, :]) & (~in_r1)
-                    pa_ka_x = _unfold_rows(a_x_par, ka, unfold_x)
-                    pa_ka_y = _unfold_rows(a_y_par, ka, unfold_y)
-                    pa_kb_x = _unfold_rows(a_x_par, kb, unfold_x)
-                    pa_kb_y = _unfold_rows(a_y_par, kb, unfold_y)
-                    c1 = _rect_contrib(
-                        pa_ka_x, pb_kb_x, pa_ka_y, pb_kb_y,
-                        jnp.take(ea_tile, ka, axis=0), eb_kb,
-                        jnp.take(fa_tile, ka, axis=0), fb_kb, mask1, w_k)
-                    c2 = _rect_contrib(
-                        pb_ka_x, pa_kb_x, pb_ka_y, pa_kb_y,
-                        eb_ka, jnp.take(ea_tile, kb, axis=0),
-                        fb_ka, jnp.take(fa_tile, kb, axis=0), mask2, w_k)
-                    return delta_acc + c1 + c2, None
-
-                delta_c, _ = jax.lax.scan(
-                    _occ_sub, zero_zmn, jnp.arange(int(m_occ), dtype=jnp.int32), unroll=1)
-                return acc_q.at[iq].add(delta_c), None
-
-            acc_next, _ = jax.lax.scan(
-                _chunk_step, acc_in, (chunk_q, chunk_ka, chunk_kb, chunk_w), unroll=1)
+            _, acc_next = jax.lax.scan(_over_q, None, (acc_in, kmq_rows), unroll=1)
             return acc_next, None
 
-        acc_out, _ = jax.lax.scan(_unocc_step, acc, jnp.arange(nt_unocc, dtype=jnp.int32), unroll=1)
+        acc_out, _ = jax.lax.scan(_inner, acc, jnp.arange(nt_unocc, dtype=jnp.int32), unroll=1)
         return acc_out, None
 
-    chi_qz, _ = jax.lax.scan(_macro_step, zero, jnp.arange(n_macro, dtype=jnp.int32), unroll=1)
-
-    if int(max_gq) > 1 and unfold_x is not None and unfold_y is not None:
-        perm_x_all = unfold_x["local_perm"]
-        L_x_all = unfold_x["L_table"]
-        perm_y_all = unfold_y["local_perm"]
-        L_y_all = unfold_y["L_table"]
-
-        def _project_q(_, item):
-            chi_q, q_frac, ops_q, valid_q = item
-
-            def _add_g(acc_p, g_item):
-                g, v = g_item
-                px = perm_x_all[g]
-                py = perm_y_all[g]
-                ph_x = jnp.exp(2j * jnp.pi * jnp.einsum(
-                    "i,mi->m", q_frac, L_x_all[g]).astype(jnp.complex128))
-                ph_y = jnp.exp(-2j * jnp.pi * jnp.einsum(
-                    "i,mi->m", q_frac, L_y_all[g]).astype(jnp.complex128))
-                chi_perm = jnp.take(jnp.take(chi_q, px, axis=1), py, axis=2)
-                return acc_p + v * (chi_perm * ph_x[None, :, None] * ph_y[None, None, :]), None
-
-            proj, _ = jax.lax.scan(
-                _add_g, jnp.zeros_like(chi_q), (ops_q, valid_q), unroll=1)
-            return None, proj
-
-        _, chi_qz = jax.lax.scan(
-            _project_q, None, (chi_qz, q_orig_frac, gq_ops, gq_valid), unroll=1)
-
+    chi_qz, _ = jax.lax.scan(_outer, zero, jnp.arange(nt_occ, dtype=jnp.int32), unroll=1)
     return jnp.swapaxes(chi_qz, 0, 1) / jnp.sqrt(jnp.asarray(nk, jnp.float64))
 
 
@@ -4130,10 +3796,9 @@ def _unfold_tables_from_operands(irr, sym, kfrac, U, perm_x, L_x, perm_y, L_y,
 
 def _get_chi_fractional_q_kernel_face(
     mesh_xy: Mesh, *, nb_full: int, occ_lo: int, occ_hi: int, unocc_lo: int, unocc_hi: int,
-    pair_tile: int, m_occ: int, n_z: int, n_q: int, n_chunks: int, k_blk: int,
-    max_gq: int, k_unfold_plan=None, layout="face", ordered=False,
+    pair_tile: int, n_z: int, n_q: int, k_unfold_plan=None, layout="face", ordered=False,
 ):
-    """Cached active-sliced, ``G_q``-orbit fractional-occupation response kernel."""
+    """Cached active-sliced, q-vectorized fractional-occupation response kernel."""
     from jax import shard_map
     from common.wfn_layout import psi_specs
     PSI_NMU_SPEC, PSI_MUN_SPEC = psi_specs(layout)
@@ -4142,32 +3807,26 @@ def _get_chi_fractional_q_kernel_face(
     ordered = bool(ordered)
     key = ("direct_fractional_q_face", _mesh_key(mesh_xy), int(nb_full),
            int(occ_lo), int(occ_hi), int(unocc_lo), int(unocc_hi),
-           tile, int(m_occ), int(n_z), int(n_q), int(n_chunks), int(k_blk),
-           int(max_gq), id(k_unfold_plan), layout, ordered)
+           tile, int(n_z), int(n_q), id(k_unfold_plan), layout, ordered)
     hit = _chi_minimax_kernel_cache.get(key)
     if hit is not None:
         return hit
 
     n_sym_spatial = 0 if k_unfold_plan is None else int(k_unfold_plan.n_sym_spatial)
 
-    def _local(psi_mun, psi_nmu, chunk_q, chunk_ka, chunk_kb, chunk_w,
-               q_orig_frac, gq_ops, gq_valid, energies, occupations, z_values, *tables):
+    def _local(psi_mun, psi_nmu, kmq_rows, energies, occupations, z_values, *tables):
         unfold_x, unfold_y = (
             (None, None) if k_unfold_plan is None
             else _unfold_tables_from_operands(*tables, n_sym_spatial=n_sym_spatial))
         return _fractional_pair_scan_face(
-            psi_mun, psi_nmu, chunk_q, chunk_ka, chunk_kb, chunk_w,
-            q_orig_frac, gq_ops, gq_valid, energies, occupations, z_values,
-            nb_full=nb_full, n_q=n_q, occ_lo=occ_lo, occ_hi=occ_hi,
-            unocc_lo=unocc_lo, unocc_hi=unocc_hi, tile=tile, m_occ=m_occ,
-            max_gq=max_gq, unfold_x=unfold_x, unfold_y=unfold_y, ordered=ordered)
+            psi_mun, psi_nmu, kmq_rows, energies, occupations, z_values,
+            nb_full=nb_full, occ_lo=occ_lo, occ_hi=occ_hi,
+            unocc_lo=unocc_lo, unocc_hi=unocc_hi, tile=tile,
+            unfold_x=unfold_x, unfold_y=unfold_y,
+            k_unfold_plan=k_unfold_plan, ordered=ordered)
 
-    in_specs = (
-        PSI_MUN_SPEC, PSI_NMU_SPEC,
-        P(None), P(None, None), P(None, None), P(None, None),
-        P(None, None), P(None, None), P(None, None),
-        P(None, None), P(None, None), P(None),
-    ) + (() if k_unfold_plan is None else _PARENT_UNFOLD_SPECS)
+    in_specs = (PSI_MUN_SPEC, PSI_NMU_SPEC, P(None, None), P(None, None),
+                P(None, None), P(None)) + (() if k_unfold_plan is None else _PARENT_UNFOLD_SPECS)
     kernel = jax.jit(shard_map(
         _local, mesh=mesh_xy, in_specs=in_specs,
         out_specs=P(None, None, "x", "y"), check_vma=False))
@@ -4207,20 +3866,18 @@ def compute_chi0_direct_fractional(
     nb_log = nb if nb_logical is None else int(nb_logical)
     if not (0 < nb_log <= nb):
         raise ValueError(f"direct fractional chi needs 0 < nb_logical <= {nb}; got {nb_logical}")
-    kmq_orig = np.asarray(kminq_rows, dtype=np.int32)
-    if kmq_orig.ndim != 2 or kmq_orig.shape[1] != int(e_host.shape[0]):
+    kmq = np.asarray(kminq_rows, dtype=np.int32)
+    if kmq.ndim != 2 or kmq.shape[1] != int(e_host.shape[0]):
         raise ValueError(
-            f"direct fractional chi kminq_rows must have shape (n_q, nk={e_host.shape[0]}); got {kmq_orig.shape}")
+            f"direct fractional chi kminq_rows must have shape (n_q, nk={e_host.shape[0]}); got {kmq.shape}")
     if ordered:
-        if not np.all(np.sort(kmq_orig, axis=1) == np.arange(kmq_orig.shape[1])[None, :]):
+        if not np.all(np.sort(kmq, axis=1) == np.arange(kmq.shape[1])[None, :]):
             raise ValueError(
                 "GATE direct_fractional_ordered_rows: got a kminq row that is "
                 "not a permutation of the full k grid; want one full-grid "
                 "k-q map per q row; why: the physical orientation gathers "
                 "the -q row through the inverse permutation")
-        kmq = np.argsort(kmq_orig, axis=1, kind="stable").astype(np.int32)
-    else:
-        kmq = kmq_orig
+        kmq = np.argsort(kmq, axis=1, kind="stable").astype(np.int32)
     z = np.asarray(z_values, dtype=np.complex128)
     if z.ndim != 1 or not z.size or not np.all(np.isfinite(z)):
         raise ValueError("direct fractional chi z_values must be a finite nonempty vector")
@@ -4267,40 +3924,16 @@ def compute_chi0_direct_fractional(
     e_full = device_put_process_local(np.ascontiguousarray(e_full_h), rep)
     f_full = device_put_process_local(np.ascontiguousarray(f_full_h), rep)
     tables = () if plan is None else _parent_face_unfold_operands(plan, mesh_xy)[0]
-    (chunk_q, chunk_ka, chunk_kb, chunk_w,
-     q_orig_frac, gq_ops, gq_valid, max_gq) = _build_fractional_gq_plan(
-        kmq_orig, kmq, e_host, f_all_host,
-        nb_log=nb_log, occ_lo=occ_lo, occ_hi=occ_hi,
-        unocc_lo=unocc_lo, unocc_hi=unocc_hi,
-        meta=meta, plan=plan, psi_mun_in=psi_mun_in,
-        unfold_ops=tables, mesh_xy=mesh_xy, nb_full=nb_full, layout=wfns.layout)
-    tile = int(_FRACTIONAL_PAIR_TILE)
-    nt_occ = (occ_hi - occ_lo + tile - 1) // tile
-    n_src = int(psi_mun_in.shape[0])
-    ns = int(psi_mun_in.shape[1])
-    mu_x_loc = int(psi_mun_in.shape[2]) // int(mesh_xy.shape["x"])
-    mu_y_loc = int(psi_nmu_in.shape[3]) // int(mesh_xy.shape["y"])
-    bytes_per_occ_tile = max(1, n_src * ns * (mu_x_loc + mu_y_loc) * tile * 16)
-    m_occ = min(nt_occ, max(1, (64 << 20) // bytes_per_occ_tile))
     kernel = _get_chi_fractional_q_kernel_face(
         mesh_xy, nb_full=nb_full, occ_lo=occ_lo, occ_hi=occ_hi,
-        unocc_lo=unocc_lo, unocc_hi=unocc_hi, pair_tile=tile, m_occ=m_occ,
-        n_z=z.size, n_q=kmq.shape[0], n_chunks=int(chunk_q.shape[0]),
-        k_blk=int(chunk_ka.shape[1]), max_gq=max_gq,
-        k_unfold_plan=plan, layout=wfns.layout, ordered=ordered)
+        unocc_lo=unocc_lo, unocc_hi=unocc_hi, pair_tile=_FRACTIONAL_PAIR_TILE,
+        n_z=z.size, n_q=kmq.shape[0], k_unfold_plan=plan, layout=wfns.layout,
+        ordered=ordered)
     started = time.monotonic()
-    values = kernel(
-        psi_mun_in, psi_nmu_in,
-        device_put_process_local_cached(chunk_q, NamedSharding(mesh_xy, P(None))),
-        device_put_process_local_cached(chunk_ka, NamedSharding(mesh_xy, P(None, None))),
-        device_put_process_local_cached(chunk_kb, NamedSharding(mesh_xy, P(None, None))),
-        device_put_process_local_cached(chunk_w, NamedSharding(mesh_xy, P(None, None))),
-        device_put_process_local_cached(q_orig_frac, NamedSharding(mesh_xy, P(None, None))),
-        device_put_process_local_cached(gq_ops, NamedSharding(mesh_xy, P(None, None))),
-        device_put_process_local_cached(gq_valid, NamedSharding(mesh_xy, P(None, None))),
-        e_full, f_full,
-        device_put_process_local_cached(z, NamedSharding(mesh_xy, P(None))),
-        *tables)
+    values = kernel(psi_mun_in, psi_nmu_in,
+                    device_put_process_local_cached(kmq, rep),
+                    e_full, f_full,
+                    device_put_process_local_cached(z, rep), *tables)
     if progress_fn is not None:
         values.block_until_ready()
         progress_fn(len(kmq), len(kmq), time.monotonic() - started)

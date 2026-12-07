@@ -30,34 +30,12 @@ from typing import TYPE_CHECKING
 
 RUNTIME = None
 _DEPS_LOADED = False
-_DEFERRED_EXPORTS = frozenset({
-	"np", "jax", "jnp", "IBZRows", "WfnLoader",
-	"KStarMap", "apply_band_matrix_symmetry", "little_group_k_orbits",
-	"star_broadcast", "star_tables_of", "unfold_vector",
-	"gather_k_blocks", "CapturedBlock", "PreprocessingProductionReport",
-	"StageSequence", "dipole_result_rows", "parallel_transport_text",
-	"soc_setting", "soc_text", "spin_text", "stage_row", "LoopProgress",
-	"GATE_RE", "Setting", "band_range", "pseudopotential_file_rows",
-	"SweepGeometry", "dipole_operator", "sweep_matrix_elements",
-	"sweep_uniform_current_matrix_elements", "vnl_velocity_operator",
-	"WFN_FINGERPRINT_SCHEME", "build_g_table_index", "lookup_g_wrap_indexed",
-	"wfn_fingerprint", "band_sphere_spec", "ALPHA_FS",
-	"gamma_apply", "gamma_perm_phase", "Meta",
-	"BispinorGWMode", "LorraxConfig", "coerce_bispinor_gw_mode",
-	"read_cohsex_input", "resolve_distrib_la_batched_route",
-	"resolve_eigh_backend", "resolve_four_current_representation",
-	"load_pseudopotentials", "print_atomic_structure",
-	"padded_gvectors", "gather_psi_G_from_crys", "momentum_matrix_k",
-	"vnl_ops", "DIPOLE_BASIS_ATTR", "DipoleSlabWriter",
-	"band_energies_on_full_bz", "finite_q_payload", "wfn_psi_basis",
-	"write_dipole", "complete_parallel_transport", "publish_dft_velocity",
-})
 
 if TYPE_CHECKING:
 	from typing import Any
 	_LAZY: Any = None
 	np = jax = jnp = IBZRows = WfnLoader = _LAZY
-	KStarMap = apply_band_matrix_symmetry = little_group_k_orbits = _LAZY
+	KStarMap = apply_band_matrix_symmetry = _LAZY
 	star_broadcast = star_tables_of = unfold_vector = _LAZY
 	gather_k_blocks = CapturedBlock = PreprocessingProductionReport = _LAZY
 	StageSequence = dipole_result_rows = parallel_transport_text = _LAZY
@@ -72,7 +50,7 @@ if TYPE_CHECKING:
 	read_cohsex_input = resolve_distrib_la_batched_route = _LAZY
 	resolve_eigh_backend = resolve_four_current_representation = _LAZY
 	load_pseudopotentials = print_atomic_structure = _LAZY
-	padded_gvectors = gather_psi_G_from_crys = momentum_matrix_k = _LAZY
+	padded_gvectors = momentum_matrix_k = _LAZY
 	vnl_ops = DIPOLE_BASIS_ATTR = DipoleSlabWriter = _LAZY
 	band_energies_on_full_bz = finite_q_payload = wfn_psi_basis = _LAZY
 	write_dipole = complete_parallel_transport = publish_dft_velocity = _LAZY
@@ -87,7 +65,7 @@ def _load_deps():
 	import jax.numpy as jnp
 	from wfn_loader import IBZRows, WfnLoader
 	from symmetry_maps import (
-		KStarMap, apply_band_matrix_symmetry, little_group_k_orbits,
+		KStarMap, apply_band_matrix_symmetry,
 		star_broadcast, star_tables_of, unfold_vector,
 	)
 	from common.collectives import gather_k_blocks
@@ -118,9 +96,7 @@ def _load_deps():
 	)
 	from common.four_current_model import resolve_four_current_representation
 	from psp.pseudos import load_pseudopotentials, print_atomic_structure
-	from psp.dft_operators import (
-		padded_gvectors, gather_psi_G_from_crys, momentum_matrix_k,
-	)
+	from psp.dft_operators import padded_gvectors, momentum_matrix_k
 	import psp.vnl_ops as vnl_ops
 	from file_io.dipole import (
 		DIPOLE_BASIS_ATTR, DipoleSlabWriter, band_energies_on_full_bz,
@@ -129,9 +105,9 @@ def _load_deps():
 	from file_io.parallel_transport import (
 		complete_parallel_transport, publish_dft_velocity,
 	)
-	_ns = locals()
-	for _k in _DEFERRED_EXPORTS:
-		globals().setdefault(_k, _ns[_k])
+	for _k, _v in locals().items():
+		if not _k.startswith("_"):
+			globals().setdefault(_k, _v)
 	_DEPS_LOADED = True
 
 
@@ -177,61 +153,15 @@ def _lazy_jit(*jit_args, **jit_kwargs):
 
 
 def __getattr__(name: str):
-	if name in _DEFERRED_EXPORTS:
+	if not _DEPS_LOADED and not name.startswith("__"):
 		_load_deps()
-		return globals()[name]
+		if name in globals():
+			return globals()[name]
 	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # --------------------------
 # K+G helpers
 # --------------------------
-
-
-def compute_p_operator_k(wfn_k: jax.Array, Gk_crys: np.ndarray, kpoint_crys: np.ndarray, bdot: np.ndarray, bvec: np.ndarray, blat: float, *, g_mask=None) -> jax.Array:
-	"""Compute p-operator matrix elements per Cartesian component.
-
-	Returns array of shape (3, nb, nb) for components x,y,z.
-	p_i = sum_G (k+G)_cart[i] c*_mk(G) c_nk(G)
-
-	``g_mask`` is 1 on the k's physical G and 0 on the ngkmax pad.  It
-	is applied to ψ_G, which is enough: the sum above closes against
-	conj(ψ) so a zeroed column contributes nothing.  Omitting it on a
-	padded G-list does NOT crash — pad rows hold (0,0,0), which aliases
-	Γ — it silently adds (ngkmax − ngk) extra copies of the Γ term.
-	"""
-	_load_deps()
-	C_bsg = gather_psi_G_from_crys(wfn_k, Gk_crys, g_mask)
-	k_crys = jnp.asarray(kpoint_crys, dtype=jnp.float64)
-	G_int = jnp.asarray(Gk_crys, dtype=jnp.int32)
-	B = jnp.asarray(bvec, dtype=jnp.float64) * float(blat)
-	return momentum_matrix_k(C_bsg, G_int, k_crys, B)
-
-
-def compute_vnl_matrix_from_setup(
-	wfn_k: jax.Array,
-	Gk_crys: np.ndarray,
-	kpoint_crys: np.ndarray,
-	vnl_setup,
-	*,
-	g_mask=None,
-) -> jax.Array:
-	"""Return <m|V_NL(k)|n> using the unified JAX VNL setup."""
-	_load_deps()
-	kdata = vnl_ops.build_vnl_kdata_from_kvec(
-		np.asarray(kpoint_crys, dtype=float),
-		np.asarray(Gk_crys, dtype=int),
-		vnl_setup,
-		compute_dZ=False,
-	)
-	# Z is finite on the pad columns (it is evaluated at K = kvec there),
-	# so the mask has to reach ψ — every contraction in ``vnl_matrix``
-	# runs through ψ_G at least once.
-	psi_G = gather_psi_G_from_crys(wfn_k, Gk_crys, g_mask)
-	# Slice to physical spinor components for bispinor wavefunctions
-	nspinor_E = vnl_ops.coupling_nspinor(vnl_setup)
-	if psi_G.shape[1] > nspinor_E:
-		psi_G = psi_G[:, :nspinor_E, :]
-	return vnl_ops.vnl_matrix(psi_G, kdata.Z, vnl_ops.preferred_coupling(kdata))
 
 
 def _vnl_matrix_from_psi_G(
@@ -241,7 +171,6 @@ def _vnl_matrix_from_psi_G(
 	vnl_setup,
 ) -> jax.Array:
 	"""Return <m|V_NL(k)|n> directly from G-sphere coefficients (no FFT box)."""
-	_load_deps()
 	kdata = vnl_ops.build_vnl_kdata_from_kvec(
 		np.asarray(kpoint_crys, dtype=float),
 		np.asarray(Gk_crys, dtype=int),
@@ -255,7 +184,6 @@ def _vnl_matrix_from_psi_G(
 
 def _dipole_wedge_spec(wfn, sym):
 	"""Return ``(k_spec, star, wedge_labels)`` selecting one WFN row per star orbit."""
-	_load_deps()
 	if getattr(sym, "parent_k_domain", "ibz") == "full_bz":
 		return "full_bz", None, None
 	_, _, nss = star_tables_of(sym)
@@ -269,60 +197,8 @@ def _dipole_wedge_spec(wfn, sym):
 
 def _wedge_sweep_inputs(wfn, sym):
 	"""Return ``(k_spec, star, wedge_labels, gtab_wedge)`` for a star-wedge sweep."""
-	_load_deps()
 	k_spec, star, wedge_labels = _dipole_wedge_spec(wfn, sym)
 	return k_spec, star, wedge_labels, padded_gvectors(wfn, k=k_spec)
-
-
-def _ibz_wedge_to_star_rows(
-	sym, data_ibz, star, *,
-	axial: bool = False, time_odd: bool = True, component_axis: int = -3,
-):
-	"""Map values on ``IBZRows(star.labels)`` to ``star.rows`` before ``unfold_vector(..., wedge='star')``."""
-	_load_deps()
-	_, sidx, nss = star_tables_of(sym)
-	ref_sidx = np.asarray(sidx[star.rows], dtype=np.int32)
-	actions = np.asarray(
-		sym.cartesian_action(ref_sidx, axial=axial, time_odd=time_odd),
-		dtype=np.float64)
-	ref_trs = ref_sidx >= int(nss)
-	is_id = (~ref_trs) & np.all(
-		np.abs(actions - np.eye(3, dtype=np.float64)[None, :, :]) < 1.0e-12,
-		axis=(1, 2))
-	if bool(np.all(is_id)):
-		return data_ibz
-	xp = jnp if isinstance(data_ibz, jax.Array) else np
-	out = data_ibz
-	if bool(np.any(ref_trs)):
-		trs_mask = xp.asarray(ref_trs).reshape(
-			(int(ref_trs.size),) + (1,) * (out.ndim - 1))
-		out = xp.where(trs_mask, xp.conj(out), out)
-	ax = int(component_axis)
-	if ax < 0:
-		ax += out.ndim
-	if out.ndim >= 3 and 0 < ax < out.ndim - 2:
-		return apply_band_matrix_symmetry(
-			out, component_mix=actions, component_axis=ax)
-	moved = xp.moveaxis(out, ax, -1)
-	mix = xp.asarray(actions, dtype=np.float64)
-	moved = xp.einsum("koi,k...i->k...o", mix, moved)
-	return xp.moveaxis(moved, -1, ax)
-
-
-def _unfold_dipole_wedge(
-	sym, data_wedge, star, *,
-	axial: bool = False, time_odd: bool = True, component_axis: int = -3,
-):
-	"""Unfold a star-wedge vector array to the full BZ via ``symmetry_maps.unfold_vector``."""
-	_load_deps()
-	if star is None:
-		return data_wedge
-	on_star = _ibz_wedge_to_star_rows(
-		sym, data_wedge, star,
-		axial=axial, time_odd=time_odd, component_axis=component_axis)
-	return unfold_vector(
-		sym, on_star, wedge="star",
-		axial=axial, time_odd=time_odd, component_axis=component_axis)
 
 
 # --------------------------
@@ -468,24 +344,6 @@ def _batched_parent_finite_q_overlap(
     )
 
 
-@_lazy_jit()
-def _batched_parent_window_sewing(psi_p, g_idx, ph, m_spin, th_bra, th_ket):
-    """Exact stabilizer sewing ``B_{mn} = <psi_{m, k_dst}|T_g psi_{n, k_src}>`` on a band window."""
-    nb_w, ns, nG = int(psi_p.shape[0]), int(psi_p.shape[1]), int(psi_p.shape[2])
-    sG = ns * nG
-
-    def _one(gi, ph_i, ms, tb, tk):
-        bra = jnp.where(tb, jnp.conj(psi_p), psi_p)
-        ket = jnp.where(tk, jnp.conj(psi_p), psi_p)
-        bra_g = jnp.conj(jnp.take(bra, gi, axis=-1)) * ph_i[None, None, :]
-        ket_s = jnp.einsum("st,ntg->nsg", ms, ket)
-        return jax.lax.dot_general(
-            bra_g.reshape(nb_w, sG), ket_s.reshape(nb_w, sG),
-            (((1,), (1,)), ((), ())))
-
-    return jax.vmap(_one)(g_idx, ph, m_spin, th_bra, th_ket)
-
-
 def _dirac_alpha_matrices() -> np.ndarray:
     """Explicit ``(3, 4, 4)`` Dirac ``alpha_1, alpha_2, alpha_3`` matrices."""
     _load_deps()
@@ -495,25 +353,6 @@ def _dirac_alpha_matrices() -> np.ndarray:
         for r in range(4):
             mats[idx, r, int(perm[r])] = complex(phase[r])
     return mats
-
-
-def _apply_finite_q_symmetry(mat, *, is_vec: bool, g_op: int, nss: int,
-                             R_po: np.ndarray, ph_gw: complex, Bc, Bv):
-    """Apply exact ``(k0, q0) --g--> (k, q)`` endpoint-sewn transform."""
-    _load_deps()
-    out = np.conj(mat) if (int(g_op) >= int(nss)) else mat
-    if np.ndim(Bc) == 0:
-        out = complex(Bc) * out
-    else:
-        out = np.einsum("ij,...jk->...ik", Bc, out)
-    if np.ndim(Bv) == 0:
-        out = np.conj(complex(Bv)) * out
-    else:
-        out = np.einsum("...ij,kj->...ik", out, np.conj(Bv))
-    out = complex(ph_gw) * out
-    if is_vec:
-        out = np.einsum("ab,bcv->acv", R_po, out)
-    return out
 
 
 def _q0_dipole_ops(geom, *, wfn, vnl_setup, hubbard_setup, skip_vnl: bool,
@@ -542,7 +381,6 @@ def _q0_dipole_ops(geom, *, wfn, vnl_setup, hubbard_setup, skip_vnl: bool,
 def _run_q0_dipole_sweep(psi_G, *, ops_spec, geom, sym, gtab_file, wfn,
                          k_spec="ibz", star=None):
     """Run ``sweep_matrix_elements`` once on the star wedge and return ``(H_v, [H_p])`` unfolded."""
-    _load_deps()
     mode, ops = ops_spec
     if star is None and getattr(sym, "parent_k_domain", "ibz") != "full_bz":
         _, _, nss = star_tables_of(sym)
@@ -552,15 +390,18 @@ def _run_q0_dipole_sweep(psi_G, *, ops_spec, geom, sym, gtab_file, wfn,
         gvecs=gtab_file.gvecs, gmask=gtab_file.mask,
         box_index=wfn.box_index(k=k_spec),
         kvecs=np.asarray(gtab_file.kvecs))
+
+    def _unfold(x):
+        return (x if star is None else unfold_vector(
+            sym, x, wedge="ibz_star", axial=False, time_odd=True, component_axis=-3))
+
     if mode == "single":
-        return (_unfold_dipole_wedge(sym, raw[0], star, axial=False, time_odd=True, component_axis=-3),)
+        return (_unfold(raw[0]),)
     if mode == "p_only":
-        h_p = _unfold_dipole_wedge(sym, raw[0], star, axial=False, time_odd=True, component_axis=-3)
+        h_p = _unfold(raw[0])
         return (h_p, h_p)
     h_p_w, h_nl_w = raw[0], raw[1]
-    h_v = _unfold_dipole_wedge(sym, h_p_w + h_nl_w, star, axial=False, time_odd=True, component_axis=-3)
-    h_p = _unfold_dipole_wedge(sym, h_p_w, star, axial=False, time_odd=True, component_axis=-3)
-    return (h_v, h_p)
+    return (_unfold(h_p_w + h_nl_w), _unfold(h_p_w))
 
 
 #: Hard per-GPU peak ceiling for streamed q=0 dipole construction (16 GiB).
@@ -800,273 +641,6 @@ def finite_q_k_tile(gtab, *, nb, nk, nspinor):
     return tile if chosen == routes[0][0] else 1
 
 
-def _build_finite_q_orbit_plan(
-    *, sym, wfn, kpts_full, qvecs_all, kminq_idx_kq,
-    star, irr, sidx, nss, Smk, Smk_inv, tnp, U_all, Gu_all,
-    k_to_w, gvecs_w, ngk_w, g_indices_w, psi_v_w, psi_c_w,
-    v_lo: int, n_occ: int, c_hi: int, bispinor: bool = False,
-):
-    """Build strict ``G_q`` + ``q``-star orbit plan and endpoint sewings for finite-q overlaps.
-
-    Returns ``(eval_pairs, stage1_ops, stage2_ops, sew_v, sew_c)`` where:
-      * ``eval_pairs`` is the sorted list of ``(ik, jq)`` pairs evaluated directly
-        from star-wedge parent wavefunctions (orbit reps + any pair whose band
-        window cuts a stabilizer multiplet).
-      * ``stage1_ops`` lists ``(ik, jq, k0, g_op)`` unfolded within each rep ``jq``.
-      * ``stage2_ops`` lists ``(ik, jq, k_prev, jq0, g_op)`` unfolded across strict
-        symmetry-equivalent ``q`` rows in ``iq_list``.
-      * ``sew_v`` / ``sew_c`` map ``(k_src, g_op, k_dst) -> scalar | (n, n) ndarray``.
-    """
-    _load_deps()
-    nk_full, nq = int(kminq_idx_kq.shape[0]), int(kminq_idx_kq.shape[1])
-    eye3 = np.eye(3, dtype=np.int64)
-    if star is None:
-        return ([(k, jq) for jq in range(nq) for k in range(nk_full)],
-                [], [], {}, {})
-
-    active_rows = np.asarray(
-        getattr(sym, "active_symmetry_rows", np.arange(Smk.shape[0], dtype=np.int32)),
-        dtype=np.int64).reshape(-1)
-    id_candidates = [int(g) for g in active_rows
-                     if int(g) < nss and np.array_equal(Smk[int(g)], eye3)
-                     and np.all(np.abs(tnp[int(g)]) < 1.0e-12)]
-    id_op = id_candidates[0] if id_candidates else 0
-
-    key_scale = np.int64(100_000_000)
-    k_keys = np.mod(np.rint(np.mod(kpts_full, 1.0) * key_scale).astype(np.int64), key_scale)
-    key_lookup = {tuple(int(v) for v in row): i for i, row in enumerate(k_keys)}
-    perm_cache: dict[int, np.ndarray | None] = {}
-
-    def _k_perm(g_op: int) -> np.ndarray | None:
-        if g_op in perm_cache:
-            return perm_cache[g_op]
-        img = kpts_full @ Smk[g_op].T
-        img_keys = np.mod(np.rint(np.mod(img, 1.0) * key_scale).astype(np.int64), key_scale)
-        perm = np.fromiter(
-            (key_lookup.get(tuple(int(v) for v in row), -1) for row in img_keys),
-            dtype=np.int32, count=nk_full)
-        ok = (not np.any(perm < 0)) and (np.unique(perm).size == nk_full)
-        perm_cache[g_op] = perm if ok else None
-        return perm_cache[g_op]
-
-    # Stage 2 discovery: strict zero-umklapp q_ir -> q_full mapping across iq_list.
-    q_rep_of = np.arange(nq, dtype=np.int32)
-    q_op_of = np.full(nq, id_op, dtype=np.int32)
-    q_inv_perm: dict[int, np.ndarray] = {}
-    for jq in range(nq):
-        qv = qvecs_all[jq]
-        found = False
-        for jq0 in range(jq):
-            if q_rep_of[jq0] != jq0:
-                continue
-            q0 = qvecs_all[jq0]
-            matches = active_rows[np.all(np.abs(Smk[active_rows] @ q0 - qv) < 1.0e-10, axis=1)]
-            for g in matches:
-                g_i = int(g)
-                perm = _k_perm(g_i)
-                if perm is None:
-                    continue
-                inv_p = np.argsort(perm).astype(np.int32)
-                if np.array_equal(kminq_idx_kq[:, jq], perm[kminq_idx_kq[inv_p, jq0]]):
-                    q_rep_of[jq] = jq0
-                    q_op_of[jq] = g_i
-                    q_inv_perm[jq] = inv_p
-                    found = True
-                    break
-            if found:
-                break
-
-    # Stage 1 discovery: strict zero-umklapp little-group G_q orbits per rep jq.
-    s1_raw: list[tuple[int, int, int, int]] = []
-    s2_raw: list[tuple[int, int, int, int, int]] = []
-    eval_set: set[tuple[int, int]] = set()
-
-    for jq in range(nq):
-        if q_rep_of[jq] != jq:
-            jq0 = int(q_rep_of[jq])
-            g_q = int(q_op_of[jq])
-            inv_p = q_inv_perm[jq]
-            for k in range(nk_full):
-                s2_raw.append((k, jq, int(inv_p[k]), jq0, g_q))
-            continue
-        qv = qvecs_all[jq]
-        diff = np.mod(kpts_full - qv[None, :] + 0.5, 1.0) - 0.5
-        q_idx = int(np.argmin(np.max(np.abs(diff), axis=1)))
-        q_ok = float(np.max(np.abs(diff[q_idx]))) < 1.0e-6
-        strict_rows = active_rows[
-            np.all(np.abs(Smk[active_rows] @ qv - qv) < 1.0e-10, axis=1)]
-        if q_ok and strict_rows.size > 1:
-            lg = little_group_k_orbits(sym, q_idx, active_rows=strict_rows)
-            for k in range(nk_full):
-                k0 = int(lg.rep_k[int(lg.k_to_orb[k])])
-                g_k = int(lg.k_to_lg_op[k])
-                if k == k0 and g_k == id_op:
-                    eval_set.add((k, jq))
-                else:
-                    s1_raw.append((k, jq, k0, g_k))
-        else:
-            for k in range(nk_full):
-                eval_set.add((k, jq))
-
-    # Collect unique endpoint triples (k_src, g_op, k_dst) and compute sewings.
-    need_v: set[tuple[int, int, int]] = set()
-    need_c: set[tuple[int, int, int]] = set()
-    for k, jq, k0, g_k in s1_raw:
-        need_v.add((k0, g_k, k))
-        need_c.add((int(kminq_idx_kq[k0, jq]), g_k, int(kminq_idx_kq[k, jq])))
-    for k, jq, kp, jq0, g_q in s2_raw:
-        need_v.add((kp, g_q, k))
-        need_c.add((int(kminq_idx_kq[kp, jq0]), g_q, int(kminq_idx_kq[k, jq])))
-
-    sew_v: dict[tuple[int, int, int], complex | np.ndarray] = {}
-    sew_c: dict[tuple[int, int, int], complex | np.ndarray] = {}
-    ok_v: dict[tuple[int, int, int], bool] = {}
-    ok_c: dict[tuple[int, int, int], bool] = {}
-    stab_by_w: dict[int, list[tuple[int, int, int]]] = {}
-
-    for key in (need_v | need_c):
-        k_src, g_op, k_dst = key
-        h0, h1 = int(sidx[k_src]), int(sidx[k_dst])
-        Sg, Sh0, Sh1 = Smk[g_op], Smk[h0], Smk[h1]
-        S_stab = Smk_inv[h1] @ Sg @ Sh0
-        th_g, th_0, th_1 = (g_op >= nss), (h0 >= nss), (h1 >= nss)
-        th_stab = (th_1 != (th_g != th_0))
-        if np.array_equal(S_stab, eye3) and not th_stab:
-            U_h0_g = np.conj(U_all[h0]) if th_g else U_all[h0]
-            M_spin = U_all[h1].conj().T @ U_all[g_op] @ U_h0_g
-            alpha = complex(M_spin[0, 0]) * np.exp(
-                1j * float((Sg @ Gu_all[k_src]) @ tnp[g_op % nss]))
-            if key in need_v:
-                sew_v[key] = alpha
-                ok_v[key] = True
-            if key in need_c:
-                sew_c[key] = alpha
-                ok_c[key] = True
-        else:
-            stab_by_w.setdefault(int(k_to_w[k_src]), []).append(key)
-
-    zero3 = np.zeros(3, dtype=np.int32)
-    ngkmax = int(psi_v_w.shape[-1])
-    ns_eff = int(psi_v_w.shape[-2])
-    # For raw kinetic-balance 4-spinors (unnormalized by 1 + (alpha/2)^2 <p^2>),
-    # compute exact unitary band sewing on the orthonormal upper 2-spinor block.
-    ns_sew = 2 if (bispinor and ns_eff == 4) else ns_eff
-    U_sew = U_all[:, :ns_sew, :ns_sew]
-    nv_eff = int(psi_v_w.shape[1])
-    nc_eff = int(psi_c_w.shape[1])
-    eye_v = np.eye(nv_eff, dtype=np.complex128)
-    eye_c = np.eye(nc_eff, dtype=np.complex128)
-
-    # Exact eigenvalue boundary degeneracy check per IBZ parent (catches cut multiplets
-    # even when a stabilizer happens to rotate by a small angle).
-    en_ibz = np.asarray(wfn.energies, dtype=np.float64)
-    if en_ibz.ndim == 3:
-        en_ibz = en_ibz[0]
-    nb_file = int(en_ibz.shape[1])
-    deg_tol = 1.0e-4
-
-    def _window_cut(p_idx: int, lo_b: int, hi_b: int) -> bool:
-        e_p = en_ibz[p_idx]
-        if lo_b > 0 and lo_b < nb_file and abs(float(e_p[lo_b]) - float(e_p[lo_b - 1])) <= deg_tol:
-            return True
-        if hi_b > 0 and hi_b < nb_file and abs(float(e_p[hi_b]) - float(e_p[hi_b - 1])) <= deg_tol:
-            return True
-        return False
-
-    for w_idx, keys in stab_by_w.items():
-        p_ibz = int(irr[keys[0][0]])
-        v_is_cut = _window_cut(p_ibz, int(v_lo), int(n_occ))
-        c_is_cut = _window_cut(p_ibz, int(n_occ), int(c_hi))
-        v_mask = [] if v_is_cut else [i for i, k in enumerate(keys) if k in need_v]
-        c_mask = [] if c_is_cut else [i for i, k in enumerate(keys) if k in need_c]
-        if v_is_cut:
-            for k in keys:
-                if k in need_v:
-                    ok_v[k] = False
-        if c_is_cut:
-            for k in keys:
-                if k in need_c:
-                    ok_c[k] = False
-        if not v_mask and not c_mask:
-            continue
-        g_p = gvecs_w[w_idx]
-        ngp = ngk_w[w_idx]
-        gidx_p = g_indices_w[w_idx]
-        Gp = g_p[:ngp].astype(np.int64)
-        n_ops = len(keys)
-        g_idx_ops = np.zeros((n_ops, ngkmax), dtype=np.int32)
-        ph_ops = np.zeros((n_ops, ngkmax), dtype=np.complex128)
-        m_spin_ops = np.empty((n_ops, ns_sew, ns_sew), dtype=np.complex128)
-        th_bra_ops = np.empty((n_ops,), dtype=bool)
-        th_ket_ops = np.empty((n_ops,), dtype=bool)
-        for oi, (k_src, g_op, k_dst) in enumerate(keys):
-            h0, h1 = int(sidx[k_src]), int(sidx[k_dst])
-            Sg, Sh0, Sh1 = Smk[g_op], Smk[h0], Smk[h1]
-            th_g, th_0, th_1 = (g_op >= nss), (h0 >= nss), (h1 >= nss)
-            U_h0_g = np.conj(U_sew[h0]) if th_g else U_sew[h0]
-            m_spin_ops[oi] = U_sew[h1].conj().T @ U_sew[g_op] @ U_h0_g
-            th_bra_ops[oi] = th_1
-            th_ket_ops[oi] = (th_g != th_0)
-            Gu_gk = np.rint(kpts_full[k_dst] - Sg @ kpts_full[k_src]).astype(np.int64)
-            Gk = Gp @ Sh0.T - Gu_all[k_src][None, :]
-            Ggk = Gk @ Sg.T - Gu_gk[None, :]
-            Gp_dst = (Ggk + Gu_all[k_dst][None, :]) @ Smk_inv[h1].T
-            g_pad = np.zeros_like(g_p)
-            g_pad[:ngp] = Gp_dst
-            gi, gv = lookup_g_wrap_indexed(gidx_p, g_pad, zero3, ngk_center=ngp)
-            g_idx_ops[oi] = gi
-            tg, t0, t1 = tnp[g_op % nss], tnp[h0 % nss], tnp[h1 % nss]
-            arg = ((Gp_dst @ Sh1.T) @ t1
-                   - (Gk @ Sg.T) @ tg
-                   - (-1.0 if th_g else 1.0) * ((Gp @ Sh0.T) @ t0))
-            ph_ops[oi, :ngp] = np.where(gv[:ngp], np.exp(1j * arg), 0.0)
-
-        gi_j = jnp.asarray(g_idx_ops, dtype=jnp.int32)
-        ph_j = jnp.asarray(ph_ops, dtype=jnp.complex128)
-        ms_j = jnp.asarray(m_spin_ops, dtype=jnp.complex128)
-        tb_j = jnp.asarray(th_bra_ops)
-        tk_j = jnp.asarray(th_ket_ops)
-        if v_mask:
-            idx_v = jnp.asarray(v_mask, dtype=jnp.int32)
-            Bv_all = np.asarray(jax.device_get(_batched_parent_window_sewing(
-                psi_v_w[w_idx][:, :ns_sew, :], gi_j[idx_v], ph_j[idx_v],
-                ms_j[idx_v], tb_j[idx_v], tk_j[idx_v])))
-            for loc_i, oi in enumerate(v_mask):
-                B = Bv_all[loc_i]
-                sew_v[keys[oi]] = B
-                ok_v[keys[oi]] = float(np.max(np.abs(B.conj().T @ B - eye_v))) < 1.0e-6
-        if c_mask:
-            idx_c = jnp.asarray(c_mask, dtype=jnp.int32)
-            Bc_all = np.asarray(jax.device_get(_batched_parent_window_sewing(
-                psi_c_w[w_idx][:, :ns_sew, :], gi_j[idx_c], ph_j[idx_c],
-                ms_j[idx_c], tb_j[idx_c], tk_j[idx_c])))
-            for loc_i, oi in enumerate(c_mask):
-                B = Bc_all[loc_i]
-                sew_c[keys[oi]] = B
-                ok_c[keys[oi]] = float(np.max(np.abs(B.conj().T @ B - eye_c))) < 1.0e-6
-
-    # Fall back to direct evaluation only for pairs whose window cuts a multiplet.
-    stage1_ops: list[tuple[int, int, int, int]] = []
-    for k, jq, k0, g_k in s1_raw:
-        kv = (k0, g_k, k)
-        kc = (int(kminq_idx_kq[k0, jq]), g_k, int(kminq_idx_kq[k, jq]))
-        if ok_v.get(kv, False) and ok_c.get(kc, False):
-            stage1_ops.append((k, jq, k0, g_k))
-        else:
-            eval_set.add((k, jq))
-
-    stage2_ops: list[tuple[int, int, int, int, int]] = []
-    for k, jq, kp, jq0, g_q in s2_raw:
-        kv = (kp, g_q, k)
-        kc = (int(kminq_idx_kq[kp, jq0]), g_q, int(kminq_idx_kq[k, jq]))
-        if ok_v.get(kv, False) and ok_c.get(kc, False):
-            stage2_ops.append((k, jq, kp, jq0, g_q))
-        else:
-            eval_set.add((k, jq))
-
-    return sorted(eval_set), stage1_ops, stage2_ops, sew_v, sew_c
-
-
 def compute_finite_q_mtxels(
     wfn, sym, meta, vnl_setup, gtab=None,
     *,
@@ -1097,14 +671,9 @@ def compute_finite_q_mtxels(
           (E_c,k-q - E_v,k)_Ry rho + q_bohr^-1 · (2 alpha / alpha_fs), in Ry.
       kminq_idx[nk, nq] int32 — canonical k-q lookup.
 
-    Symmetry & plumbing:
-      • Direct G-sphere loads on the unique star wedge (``star_wedge_rows(sym)``)
-        with zero FFT-box roundtrips — ``r_k``× fewer ``V_NL`` projector builds
-        and velocity ket applies.
-      • Strict little-group ``G_q`` orbits (``little_group_k_orbits``) and strict
-        ``q_ir -> q_full`` unfolding reduce ``(k, q)`` overlap pairs by ``|G_q|``×
-        (up to ``|G|``×) with exact non-symmorphic phase, polar time-odd
-        Cartesian action, and exact stabilizer band sewing.
+    Direct G-sphere loads on the unique star wedge (``star_wedge_rows(sym)``)
+    with zero FFT-box roundtrips — ``r_k``× fewer ``V_NL`` projector builds
+    and velocity ket applies — followed by batched parent-G-sphere overlaps.
     """
     _load_deps()
     from common.kq_mapping import kminq_idx_for_iq, umklapp_G_wrap
@@ -1293,19 +862,12 @@ def compute_finite_q_mtxels(
         ngk_w = [int(gtab_wedge.ngk[w]) for w in range(n_wedge)]
         g_indices_w = [build_g_table_index(gvecs_w[w], ngk_w[w]) for w in range(n_wedge)]
 
-        eval_pairs, stage1_ops, stage2_ops, sew_v, sew_c = _build_finite_q_orbit_plan(
-            sym=sym, wfn=wfn, kpts_full=kpts_full, qvecs_all=qvecs_all,
-            kminq_idx_kq=kminq_idx_kq, star=star, irr=irr, sidx=sidx, nss=nss,
-            Smk=Smk, Smk_inv=Smk_inv, tnp=tnp, U_all=U_all, Gu_all=Gu_all,
-            k_to_w=k_to_w, gvecs_w=gvecs_w, ngk_w=ngk_w, g_indices_w=g_indices_w,
-            psi_v_w=psi_v_w, psi_c_w=psi_c_w,
-            v_lo=v_lo, n_occ=n_occ, c_hi=c_hi, bispinor=bool(bispinor))
-
+        eval_pairs = [(k, jq) for jq in range(nq) for k in range(nk_full)]
         n_eval = len(eval_pairs)
         if diagnostic_fn is not None:
             diagnostic_fn(
-                f"  finite-q: evaluating {n_eval} orbit-representative (k, q) pairs "
-                f"(of {n_pairs} full-BZ pairs; {n_pairs / max(1, n_eval):.2f}x reduction)")
+                f"  finite-q: evaluating {n_eval} (k, q) pairs directly from "
+                f"{n_wedge} star-wedge parents")
 
         # Partition eval_pairs evenly across ranks and evaluate via direct IBZ-parent kernel.
         p_per_rank = (n_eval + nproc - 1) // nproc
@@ -1419,50 +981,12 @@ def compute_finite_q_mtxels(
             v_eval = v_eval_loc[:n_eval]
             alpha_eval = alpha_eval_loc[:n_eval] if bispinor else None
 
-        # Scatter evaluated orbit representatives into full (c, v, k, q) arrays.
+        # Scatter evaluated (k, q) pairs into full (c, v, k, q) arrays.
         for idx_e, (ik_i, jq_i) in enumerate(eval_pairs):
             rho_cvkq[:, :, ik_i, jq_i] = rho_eval[idx_e]
             v_cvkq[:, :, :, ik_i, jq_i] = v_eval[idx_e]
             if bispinor:
                 alpha_cvkq[:, :, :, ik_i, jq_i] = alpha_eval[idx_e]
-
-        # Stage 1 unfold: little-group G_q orbits within each representative q.
-        for k, jq, k0, g_k in stage1_ops:
-            k0_bra = int(kminq_idx_kq[k0, jq])
-            k_bra = int(kminq_idx_kq[k, jq])
-            ph_gw = np.exp(1j * float((Smk[g_k] @ G_wrap_all[jq, k0]) @ tnp[g_k % nss]))
-            Bc = sew_c[(k0_bra, g_k, k_bra)]
-            Bv = sew_v[(k0, g_k, k)]
-            R_po = R_po_all[g_k]
-            rho_cvkq[:, :, k, jq] = _apply_finite_q_symmetry(
-                rho_cvkq[:, :, k0, jq], is_vec=False, g_op=g_k, nss=nss,
-                R_po=R_po, ph_gw=ph_gw, Bc=Bc, Bv=Bv)
-            v_cvkq[:, :, :, k, jq] = _apply_finite_q_symmetry(
-                v_cvkq[:, :, :, k0, jq], is_vec=True, g_op=g_k, nss=nss,
-                R_po=R_po, ph_gw=ph_gw, Bc=Bc, Bv=Bv)
-            if bispinor:
-                alpha_cvkq[:, :, :, k, jq] = _apply_finite_q_symmetry(
-                    alpha_cvkq[:, :, :, k0, jq], is_vec=True, g_op=g_k, nss=nss,
-                    R_po=R_po, ph_gw=ph_gw, Bc=Bc, Bv=Bv)
-
-        # Stage 2 unfold: strict symmetry-equivalent q rows in iq_list.
-        for k, jq, kp, jq0, g_q in stage2_ops:
-            kp_bra = int(kminq_idx_kq[kp, jq0])
-            k_bra = int(kminq_idx_kq[k, jq])
-            ph_gw = np.exp(1j * float((Smk[g_q] @ G_wrap_all[jq0, kp]) @ tnp[g_q % nss]))
-            Bc = sew_c[(kp_bra, g_q, k_bra)]
-            Bv = sew_v[(kp, g_q, k)]
-            R_po = R_po_all[g_q]
-            rho_cvkq[:, :, k, jq] = _apply_finite_q_symmetry(
-                rho_cvkq[:, :, kp, jq0], is_vec=False, g_op=g_q, nss=nss,
-                R_po=R_po, ph_gw=ph_gw, Bc=Bc, Bv=Bv)
-            v_cvkq[:, :, :, k, jq] = _apply_finite_q_symmetry(
-                v_cvkq[:, :, :, kp, jq0], is_vec=True, g_op=g_q, nss=nss,
-                R_po=R_po, ph_gw=ph_gw, Bc=Bc, Bv=Bv)
-            if bispinor:
-                alpha_cvkq[:, :, :, k, jq] = _apply_finite_q_symmetry(
-                    alpha_cvkq[:, :, :, kp, jq0], is_vec=True, g_op=g_q, nss=nss,
-                    R_po=R_po, ph_gw=ph_gw, Bc=Bc, Bv=Bv)
 
         if bispinor:
             for jq in range(nq):
@@ -1603,7 +1127,6 @@ def _publish_dft_velocity(args, H_v, psi_G, *, return_collapsed_position: bool =
     ``ValueError`` on every rank, e.g. ``GATE pt_collapsed_axis_cut_density``)
     is dropped with the reason in the report; an explicit one refuses.
     """
-    _load_deps()
     import os
     pt_path = Path(args.parallel_transport_out).resolve()
     if not getattr(args, "parallel_transport_defaulted", False):
@@ -1634,7 +1157,6 @@ def _complete_parallel_transport(args, pt_path, **kwargs):
     deterministic table or stencil refusal, raised on every rank) removes it,
     says why, and the dipole step continues.
     """
-    _load_deps()
     import os
     if not getattr(args, "parallel_transport_defaulted", False):
         complete_parallel_transport(pt_path, **kwargs)
@@ -1990,7 +1512,6 @@ def _report_run_facts(report, *, wfn, sym, meta, pseudos, bispinor, nval,
                       ncond, nband, nband_eff, head_nbands) -> None:
     """The numerical environment (JSON), SYSTEM, SYMMETRY, K POINTS and BAND
     WINDOWS of the q = 0 route (print-only)."""
-    _load_deps()
     from psp.pseudos import pseudo_summary_rows
     report.environment(wfn=wfn, lines=(
         "Matrix storage : distributed band blocks on the X x Y mesh",
@@ -2020,7 +1541,6 @@ def _report_run_facts(report, *, wfn, sym, meta, pseudos, bispinor, nval,
 def _parallel_transport_outcome(args, pt_path, capture):
     """The parallel-transport row of stage 1 and RESULTS; the validation
     block itself goes to the JSON sidecar."""
-    _load_deps()
     if capture.lines:
         log.debug("parallel-transport validation", extra=record(
             "dipole.parallel_transport.validation", lines=capture.lines))
@@ -2037,7 +1557,6 @@ def _parallel_transport_outcome(args, pt_path, capture):
 def _report_results(report, stages, *, args, out_path, bands, nk, operator,
                     hubbard_setup, vnl_setup, finite_q, parallel_transport) -> None:
     """Close the write stage, then RESULTS: what dipole.h5 holds and why."""
-    _load_deps()
     stages.result(f"{out_path.name} written")
     stages.end()
     report.results(dipole_result_rows(
@@ -2055,7 +1574,6 @@ def _run_capped_pt_velocity(
     k_spec="ibz", star=None, wedge_labels=None,
 ):
     """Run the small protected-band sweep and publish parallel-transport DFT velocity."""
-    _load_deps()
     n_wedge = int(len(gtab_file.kvecs))
     with timing.section("load_psi_sphere") as load_sec:
         psi_pt = wfn.load(
@@ -2100,7 +1618,6 @@ def _run_analytic_q0_stage(
     hubbard_stamp, wfn_path, band_energies, dipole_attrs, params, pt_capture,
 ):
     """Execute the analytic q=0 velocity stage (streamed or monolithic) + optional PT."""
-    _load_deps()
     from common.gpu_utils import device_budget_bytes
 
     nk = int(sym.nk_tot)
@@ -2196,7 +1713,6 @@ def _reduce_star_wedge_hall(
     star, wedge_labels,
 ):
     """Reduce star-wedge ``Gamma_raw`` to the canonical sealed Hall transaction."""
-    _load_deps()
     from common.mtxel_sweep import _uniform_gauge_sweep_fingerprint
     from gw.qsgw_head import (
         _static_gauge_hall_transaction_from_artifact,
@@ -2245,10 +1761,8 @@ def _reduce_star_wedge_hall(
             cell_volume=float(wfn.cell_volume), nk_tot=1,
             nspin=int(wfn.nspin), nspinor_wfn=int(wfn.nspinor))
         hall_ibz[i] = np.asarray(jax.device_get(hall_i), dtype=np.float64)
-    hall_star = _ibz_wedge_to_star_rows(
-        sym, hall_ibz, star, axial=True, time_odd=True, component_axis=-1)
     hall_by_k = unfold_vector(
-        sym, hall_star, wedge="star",
+        sym, hall_ibz, wedge="ibz_star",
         axial=True, time_odd=True, component_axis=-1)
     hall_vec = np.mean(hall_by_k, axis=0)
     return _static_gauge_hall_transaction_from_artifact(
@@ -2614,19 +2128,18 @@ def main(argv=None):
 				nspinor=int(wfn.nspinor), soc=bool(vnl_setup.soc),
 				hubbard=hubbard_stamp),
 		}
-		already_written = False
-		velocity = None
+		already_written, velocity = False, None
 		if args.vnl_mode == "numeric":
 			with timing.section("dipole_sweep"):
 				_, star_num, w_labels_num, gtab_num = _wedge_sweep_inputs(wfn, sym)
-				velocity = _unfold_dipole_wedge(
-					sym,
-					gather_k_blocks(
-						int(len(gtab_num.kvecs)),
-						lambda i: _dipole_block(
-							i, gtab_w=gtab_num, star_w=star_num, w_labels=w_labels_num),
-						item_shape=(3, nb, nb), label="dipole", owner_only=False),
-					star_num, axial=False, time_odd=True, component_axis=-3)
+				vel_w = gather_k_blocks(
+					int(len(gtab_num.kvecs)),
+					lambda i: _dipole_block(
+						i, gtab_w=gtab_num, star_w=star_num, w_labels=w_labels_num),
+					item_shape=(3, nb, nb), label="dipole", owner_only=False)
+				velocity = (vel_w if star_num is None else unfold_vector(
+					sym, vel_w, wedge="ibz_star",
+					axial=False, time_odd=True, component_axis=-3))
 		else:
 			velocity, pt_path, already_written = _run_analytic_q0_stage(
 				args, out_path=out_path, wfn=wfn, sym=sym, meta=meta,

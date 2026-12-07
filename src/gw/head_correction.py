@@ -1506,6 +1506,28 @@ class HeadResolver:
         """The WFN whose transition manifold this provider validates."""
         return self._wfn
 
+    def bare_vc0(self) -> HeadSample:
+        """Return bare ``v_c(q->0)`` without re-reading ``dipole.h5`` or solving ``S(0)``."""
+        key0 = self._cache_key(0.0)
+        if key0 in self._cache and self._cache[key0].response_kind is not HeadResponseKind.OFF:
+            return self._cache[key0]
+        if key0 in self._direct_cache:
+            return self._direct_cache[key0]
+        override = resolve_head_override(self._params, 0.0 + 0.0j)
+        if override is not None:
+            return override
+        for store in (self._cache, self._direct_cache):
+            for sample in store.values():
+                if sample.response_kind not in (HeadResponseKind.OFF, HeadResponseKind.OVERRIDE):
+                    vc0 = complex(sample.vc0)
+                    return HeadSample(vc0=vc0, wcoul0=vc0, source=f"bare_vc0({sample.source})", omega=0.0j)
+        from gw.vcoul import compute_q0_averages
+        vc0 = complex(compute_q0_averages(
+            self._wfn, jnp.asarray(1.0, dtype=jnp.complex128), self._meta,
+            S_cart=None, analytic_sphere=_analytic_q0_sphere(self._params),
+            certificate_fn=self._params.get("_q0_certificate_fn"))[0])
+        return HeadSample(vc0=vc0, wcoul0=vc0, source="bare_vc0", omega=0.0j)
+
     def direct_at(self, omega) -> HeadSample:
         """Return the direct (unfolded) head sample at ``omega``."""
         key = self._cache_key(omega)

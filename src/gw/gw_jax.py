@@ -83,36 +83,6 @@ from typing import TYPE_CHECKING
 
 RUNTIME = None
 _DEPS_LOADED = False
-_DEFERRED_EXPORTS = frozenset({
-	"np", "jax", "jnp",
-	"load_kin_ion_submatrix", "load_centroid_basis", "refuse_lattice_rows",
-	"WfnLoader", "get_enk_bandrange",
-	"ComputeMode", "HeadCorrection", "LorraxConfig", "QPSolver",
-	"ScreeningDiagrams", "coerce_screening_diagrams",
-	"incumbent_bispinor_head_record", "packed_bare_transverse_route",
-	"packed_photon_replaces_charge_sigma", "packed_photon_screens_current",
-	"refuse_unimplemented_compute_mode", "uses_dynamic_packed_photon_route",
-	"folds_scalar_head", "uses_direct_bispinor_tangential_head",
-	"uses_full_bispinor_tangential", "uses_bare_transverse_tangential",
-	"uses_static_photon_response", "infer_material_class",
-	"resolve_mpa_sampling_alpha", "resolve_optical_config",
-	"require_deck_keys", "validate_material_inputs",
-	"prepare_isdf_and_wavefunctions", "prepare_band_metadata",
-	"zeta_fit_band_ranges", "build_bgw_v_grid_fn", "build_static_quadrature",
-	"solve_oneshot_occupations", "compute_screening_model",
-	"driver_persists_w0", "screening_requests_for",
-	"SIGMA_KSET_FULL_BZ", "SIGMA_KSET_STAR_WEDGE", "compute_sigma_xc",
-	"sigma_result_on_kset", "validate_band_extrapolation",
-	"solve_qp", "extract_sigma_diag_logical", "average_within_degenerate_sets",
-	"HeadResolver", "compute_static_head_terms_from_sample",
-	"format_head_sample_diagnostics", "format_static_head_diagnostics",
-	"EQP0_FILE_ROLE", "EQP1_FILE_ROLE", "QP_ROTATIONS_FILE_ROLE",
-	"QP_WFN_FILE_ROLE", "GWProductionReport", "head_detail",
-	"log_stage_row", "v_q_detail", "w_roles_detail",
-	"GWResults", "print_system_summary", "write_freq_debug",
-	"write_qp_wfn_oneshot", "write_oneshot_sigma_lorentz",
-	"write_qsgw_qp_ladders", "write_results",
-})
 
 if TYPE_CHECKING:
 	from typing import Any
@@ -212,9 +182,9 @@ def _load_deps():
 		write_qsgw_qp_ladders,
 		write_results,
 	)
-	_ns = locals()
-	for _k in _DEFERRED_EXPORTS:
-		globals().setdefault(_k, _ns[_k])
+	for _k, _v in locals().items():
+		if not _k.startswith("_"):
+			globals().setdefault(_k, _v)
 	_DEPS_LOADED = True
 
 
@@ -227,16 +197,16 @@ def _ensure_runtime():
 
 
 def __getattr__(name: str):
-	if name in _DEFERRED_EXPORTS:
+	if not _DEPS_LOADED and not name.startswith("__"):
 		_load_deps()
-		return globals()[name]
+		if name in globals():
+			return globals()[name]
 	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 def _stage_count(qp_solver) -> int:
 	"""How many manual stages the main log numbers: ISDF, Screening,
 	Self-energy and Quasiparticle bands for a one-shot run; ISDF, the
 	self-consistent driver and Quasiparticle bands for QSGW."""
-	_load_deps()
 	return 3 if qp_solver is QPSolver.SELF_CONSISTENT else 4
 
 
@@ -255,7 +225,6 @@ class _GWStages:
 	"""
 
 	def __init__(self, qp_solver):
-		_load_deps()
 		self.total = _stage_count(qp_solver)
 		self.one_shot = qp_solver is not QPSolver.SELF_CONSISTENT
 		self._stack = None
@@ -325,58 +294,6 @@ def _setup_runtime(mesh_xy=None) -> None:
 			pass
 
 
-def _resolve_bare_vc0_head(head_resolver, meta):
-	"""Resolve bare ``v_c(q->0)`` without re-reading ``dipole.h5`` or solving ``S(0)``.
-
-	When ``require_screened=False`` (pole routes, bare exchange, direct
-	bispinor tangential), only the frequency-independent bare exchange head
-	``vc0`` enters ``sigma_x_diag``.  Reuses any cached ``HeadSample`` already
-	resolved on ``head_resolver`` (exact same ``vc0``), or evaluates the bare
-	mini-BZ average directly from ``vcoul`` without touching ``dipole.h5``.
-	"""
-	_load_deps()
-	from .head_correction import (
-		HeadResponseKind, HeadSample, _analytic_q0_sphere, resolve_head_override,
-	)
-	cache = getattr(head_resolver, "_cache", None)
-	direct_cache = getattr(head_resolver, "_direct_cache", None)
-	params = getattr(head_resolver, "_params", None)
-	key0 = (0.0, 0.0)
-	if (isinstance(cache, dict) and key0 in cache
-			and cache[key0].response_kind is not HeadResponseKind.OFF):
-		return cache[key0]
-	if isinstance(direct_cache, dict) and key0 in direct_cache:
-		return direct_cache[key0]
-	if isinstance(params, dict):
-		override = resolve_head_override(params, 0.0 + 0.0j)
-		if override is not None:
-			return override
-		for store in (cache, direct_cache):
-			if not isinstance(store, dict):
-				continue
-			for sample in store.values():
-				if (isinstance(sample, HeadSample)
-						and sample.response_kind not in (
-							HeadResponseKind.OFF, HeadResponseKind.OVERRIDE)):
-					vc0 = complex(sample.vc0)
-					return HeadSample(
-						vc0=vc0, wcoul0=vc0,
-						source=f"bare_vc0({sample.source})", omega=0.0 + 0.0j)
-		wfn = getattr(head_resolver, "_wfn", None)
-		if wfn is not None:
-			from .vcoul import compute_q0_averages
-			vc0_mean, _ = compute_q0_averages(
-				wfn, jnp.asarray(1.0, dtype=jnp.complex128), meta,
-				S_cart=None,
-				analytic_sphere=_analytic_q0_sphere(params),
-				certificate_fn=params.get("_q0_certificate_fn"),
-			)
-			vc0 = complex(vc0_mean)
-			return HeadSample(
-				vc0=vc0, wcoul0=vc0, source="bare_vc0", omega=0.0 + 0.0j)
-	return head_resolver.direct_at(0.0 + 0.0j)
-
-
 def _compute_static_head(
 		head_resolver, meta, do_screened, *,
 		require_screened=True, occupation_state=None):
@@ -385,9 +302,9 @@ def _compute_static_head(
 	Used by every mode: the bare-X head piece applies to static and
 	dynamic Σ alike (the SX/COH pieces additionally apply when screened).
 	"""
-	_load_deps()
 	head = (head_resolver.at(0.0 + 0.0j) if require_screened
-	        else _resolve_bare_vc0_head(head_resolver, meta))
+	        else head_resolver.bare_vc0() if hasattr(head_resolver, "bare_vc0")
+	        else head_resolver.direct_at(0.0 + 0.0j))
 	log.debug(format_head_sample_diagnostics(
 		head, include_screened=bool(do_screened and require_screened)))
 	occ_mask = (np.arange(meta.nb_sigma, dtype=np.int32) < meta.nelec
@@ -456,7 +373,6 @@ def _open_production_report(args):
 
 def _report_head_and_photon_policy(config, report):
     """Report the resolved head and photon policies."""
-    _load_deps()
     direct_photon = uses_direct_bispinor_tangential_head(config)
     log.info(
         f"  Head policy: head_correction={config.head.correction.value}; "
@@ -687,7 +603,6 @@ def _expand_q_grid_only(sym):
     and irreducible parent k-points (``nk_red``, ``irr_idx_k``,
     ``kirr_fullids``, ``sym_idx_k``, ``parent_k_domain``) intact.
     """
-    _load_deps()
     from copy import copy
     identity = np.flatnonzero(
         np.all(np.asarray(sym.sym_matrices) == np.eye(3, dtype=int), axis=(1, 2))
@@ -798,7 +713,6 @@ def _report_sampling_and_bands(
         band_slices, centroid_basis, config, material_class, mesh_xy, meta, mode,
         report, sym, wfn, zeta_fit_edge):
     """Produce DFT band energies and report the sampled system."""
-    _load_deps()
     _p_x = int(mesh_xy.devices.shape[0])
     _p_y = int(mesh_xy.devices.shape[1])
     _nbs = int(meta.nb_sigma)
@@ -837,7 +751,6 @@ def _prepare_isdf_carriers(
         mode, print0, qp_solver, sym, tensors_filename, tmp_dir, wfn, enk_dft, *,
         centroid_basis=None):
     """Produce the fitted ISDF operators and wavefunction views."""
-    _load_deps()
     from .tangential_screening import compile_w_model_ahead
     compile_w_model_ahead(config, meta, sym, mesh_xy)
     with _manual_stage(1, _stage_count(qp_solver), "ISDF basis and Coulomb metric",
@@ -933,7 +846,6 @@ def _prepare_oneshot_response(
 
     On a metal ``occupation_state`` is the one fixed-N state the body and
     Sigma consume; the head takes it too, with its intraband term."""
-    _load_deps()
     quad, e_ref = None, None
     if stages.one_shot:
         # Stage 2 is the ``gw_jax.screening`` section: the minimax rule, the
@@ -1005,7 +917,6 @@ def _prepare_oneshot_response(
 
 def _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_response, report):
     """Report the resolved packed screening and Gamma completion."""
-    _load_deps()
     log.info(
         "  static photon route: "
         + ("full_static_cohsex (sixteen chi blocks, one packed "
@@ -1069,7 +980,6 @@ def _run_oneshot_screening(
         oneshot_mpa_plan, oneshot_occupation_state, print0, qp_solver, quad, report, sym,
         tensors_filename, tmp_dir, wfn, wfns_screening, wfns_transverse, *, stages):
     """Produce the one-shot screening roles and packed response."""
-    _load_deps()
     photon_response = None
     if qp_solver is QPSolver.SELF_CONSISTENT:
         W_by_role = {}
@@ -1142,13 +1052,11 @@ def _run_oneshot_screening(
 
 def _n_q_of(V):
 	"""Leading (q) extent of V: a QirrOperator on the wedge, or a plain array."""
-	_load_deps()
 	return int(np.shape(getattr(V, "values", V))[0])
 
 
 def _screening_roles(W_by_role, config, mode):
 	"""The screened W roles this run built, ``(role, omega_ry or None)``."""
-	_load_deps()
 	requested = [(r.role, r.omega_ry) for r in screening_requests_for(mode, config)
 	             if r.role in W_by_role]
 	return requested or [(str(role), None) for role, value in W_by_role.items()
@@ -1158,7 +1066,6 @@ def _screening_roles(W_by_role, config, mode):
 
 def _log_screening_rows(W_by_role, V_q, config, mode, sym):
 	"""The Screening stage's ``W roles`` and ``q->0 head`` rows."""
-	_load_deps()
 	roles = _screening_roles(W_by_role, config, mode)
 	if not roles:
 		return
@@ -1184,7 +1091,6 @@ def _install_oneshot_head(
         W_by_role, config, head_resolver, mesh_xy, meta, mode, oneshot_head_requests,
         oneshot_head_response, wfn):
     """Install the finalized one-shot head samples in their resolver."""
-    _load_deps()
     if (oneshot_head_response is not None
             and not packed_photon_replaces_charge_sigma(config)):
         from .sc_iteration import finalize_screening_head
@@ -1245,7 +1151,6 @@ def _persist_screening(
 def _prepare_static_head(config, do_screened, head_resolver, meta, mode,
                          qp_solver, occupation_state):
     """Produce the static head terms required by the selected QP solver."""
-    _load_deps()
     static_head_terms = None
     if (config.do_G0
             and not packed_photon_replaces_charge_sigma(config)):
@@ -1270,7 +1175,6 @@ def _oneshot_requested(config, enk_dft, wfn, occupation_state, material_class):
     source for the sampled Sigma support and W's line sites
     (``qp_support.requested_reads_ev``).
     """
-    _load_deps()
     from .efermi import sigma_frame_mu_ev
     from .qp_support import requested_states
     from .tangential_recipe import active_band_mask
@@ -1301,7 +1205,6 @@ def _oneshot_sampled_support(config, enk_dft, wfn, meta, occupation_state,
     requested set reads its own Sigma(E) on SC map 0's coarse windows
     (``qp_support.oneshot_support_ev``).
     """
-    _load_deps()
     from dataclasses import replace
 
     from .qp_support import coarse_identities, oneshot_support_ev
@@ -1378,7 +1281,6 @@ def _run_oneshot_sigma(
 
 def _degen_avg(arr, config, enk_dft, *, head: bool = False, dtype=None):
     """Average a reporting diagonal within degenerate sets when enabled."""
-    _load_deps()
     if arr is None or config.no_degen_averaging:
         return arr
     val = np.asarray(arr) if dtype is None else np.asarray(arr, dtype=dtype)
@@ -1394,7 +1296,6 @@ def _degen_avg(arr, config, enk_dft, *, head: bool = False, dtype=None):
 
 def _fast_host_array(arr):
     """Zero-copy for NumPy, local-shard read for replicated JAX arrays, else gather_to_host."""
-    _load_deps()
     if isinstance(arr, np.ndarray):
         return arr
     sh = getattr(arr, "sharding", None)
@@ -1415,7 +1316,6 @@ def _batched_static_diags_to_host(arrays, mesh_xy):
     instead of N sequential ``cuStreamSynchronize`` stalls; sharded or large
     stacks delegate to ``static_sigma_diag_to_host``.
     """
-    _load_deps()
     from gw.qsgw_utils import static_sigma_diag_to_host
 
     out = [None] * len(arrays)
@@ -1444,7 +1344,6 @@ def _batched_static_diags_to_host(arrays, mesh_xy):
 
 def _sigma_result_text(mode, band_slices, sym):
 	"""The Self-energy stage's ``=>`` line: what was built, on which states."""
-	_load_deps()
 	parts = {ComputeMode.X_ONLY: "Sigma_x", ComputeMode.COHSEX: "Sigma_x, Sigma_SX + Sigma_COH"}
 	n_bands = int(band_slices.b3) - int(band_slices.b0)
 	return (f"{parts.get(mode, 'Sigma_x, Sigma_c')} on {n_bands} bands x "
@@ -1454,7 +1353,6 @@ def _sigma_result_text(mode, band_slices, sym):
 def _load_kinetic_ionic_hamiltonian(band_slices, config, mesh_xy, meta, print0, wfn, *,
                                    sigma_result=None, static_head=None):
     """Produce the authenticated kinetic and ionic band matrix."""
-    _load_deps()
     from file_io import validate_kin_ion_against_run
     from file_io.qe_save_reader import dft_sys_dim
     _t_kin = time.perf_counter()
@@ -1487,7 +1385,6 @@ def _solve_qp_stage(
 
     ``kin_ion`` ``None`` loads it here (the mean-field load opens one-shot
     stage 4, Quasiparticle bands)."""
-    _load_deps()
     if stages.one_shot:
         stages.open(4, "Quasiparticle bands", name="gw_jax.qp_bands")
     if kin_ion is None:
@@ -1550,7 +1447,6 @@ def _sigma_output_fields(
         config, enk_dft, final_static_head_terms, mesh_xy, qp_solver, sc_result,
         sigma_result, sigma_total):
     """Produce the existing Sigma fields and degenerate-state output averages."""
-    _load_deps()
     sig_h   = sigma_result.v_h_kij_ry
     sig_h_scalar = sigma_result.v_h_scalar_kij_ry
     h_transverse = sigma_result.h_transverse_kij_ry
@@ -1724,7 +1620,6 @@ def _sigma_diagnostic_fields(
         sigma_c_odd_at_dft_ev=None):
     """Produce the existing host diagnostic diagonals and head-sector split
     (and, under sigma_omega_grid_debug, the grid's: :func:`_grid_debug_diagonals`)."""
-    _load_deps()
     sigma_c_omega_diag_ev, omega_rel_ev, sigma_c_odd_at_dft_ev = _grid_debug_diagonals(
         grid_debug, config, enk_dft, mesh_xy, sigma_result, sigma_c_odd_at_dft_ev)
     sigma_c_diag_at_dft_ry = (
@@ -1796,7 +1691,6 @@ def _grid_debug_diagonals(grid_debug, config, enk_dft, mesh_xy, sigma_result,
     curve, its grid, and the odd diagonal averaged within degenerate sets as
     the curve is.  ``(None, None, sigma_c_odd_at_dft_ev)`` on shell.
     """
-    _load_deps()
     if grid_debug is None:
         return None, None, sigma_c_odd_at_dft_ev
     # The (n_omega, nk, nb) diagonal is read only by the writers, which
@@ -1817,7 +1711,6 @@ def _attach_raw_sigma(results, config, enk_dft, sigma_result):
     Same degenerate-set averaging as ``_sigma_output_fields`` applies to the
     extrapolated diagonals, so the raw columns equal an extrapolation-off run's.
     """
-    _load_deps()
     import dataclasses
     if sigma_result.sigma_c_omega_kij_ry is not None:
         # The omega grid (sigma_omega_grid_debug): the raw C(omega) curve and
@@ -1847,7 +1740,6 @@ def _averaged_on_shell(operand, config, enk_dft):
     are averaged, so Z is formed from the averaged derivative; the coverage
     row is a per-state fact.
     """
-    _load_deps()
     if operand is None or config.no_degen_averaging:
         return operand
     rows = [_degen_avg(row, config, enk_dft, dtype=np.complex128) for row in operand[:3]]
@@ -1870,7 +1762,6 @@ def _assemble_gw_results(
         sigma_xc_at_dft_ev, tensors_filename, sigma_c_omega_diag_ev=None, omega_rel_ev=None,
         mesh_xy=None):
     """Produce the existing GW result record from resolved output fields."""
-    _load_deps()
     _kin_mesh = (mesh_xy if mesh_xy is not None
                  else getattr(getattr(kin_ion, "sharding", None), "mesh", None))
     if _is_sharded_operator(kin_ion) and _kin_mesh is not None:
@@ -2036,7 +1927,6 @@ def _report_final_observables(
         sigma_lorentz_diag_skn_ry, sigma_result, *, sym=None, wfn=None):
     """Report the sector summaries, any quadrature or Sigma coverage no stage
     showed, and RESULTS (the band edges and the gap correction)."""
-    _load_deps()
     def _fmt_sectors(parts_ry):
         return "; ".join(
             f"{label} max|diag|={np.max(np.abs(part)):.6e} eV, "
@@ -2158,7 +2048,6 @@ def _published_artifacts(rows):
 def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tensors_filename,
                       sigma_result=None):
     """Produce the report rows for consumed and generated files."""
-    _load_deps()
     raw_columns = getattr(
         sigma_result, "sigma_c_at_dft_diag_unextrap_ev", None) is not None
     _file_rows = [
@@ -2212,18 +2101,11 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
     return (_file_rows)
 
 
-def _parse_args_with_runtime(argv=None):
-	"""Parse CLI flags first, then initialize runtime before ``_t_main`` / ``_pre_main``."""
-	args = build_parser().parse_args(argv)
-	_ensure_runtime()
-	return args
-
-
 def main(argv=None):
 	"""Run the GW stages; see docs/dev/gw_config_contracts.md."""
-	args = _parse_args_with_runtime(argv)
-	_t_main = time.perf_counter()
-	_pre_main = timing.process_elapsed_s()
+	args = build_parser().parse_args(argv)
+	_ensure_runtime()
+	_t_main, _pre_main = time.perf_counter(), timing.process_elapsed_s()
 	timing.reset()
 	quadrature_log.reset()
 	opened = _open_production_report(args)

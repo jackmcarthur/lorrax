@@ -259,8 +259,10 @@ def _es_weights_1d(u_1d, n_grid: int, w: int, beta: float, need_grad: bool):
     ker = jnp.where(inside, jnp.exp(beta * (sq - 1.0)), 0.0)
     if not need_grad:
         return idx, ker, None
+    inside_d = jnp.abs(z) < (1.0 - 1e-9)
+    sq_d = jnp.where(inside_d, sq, 1.0)
     scale = float(n_grid) / float(w)
-    dker = jnp.where(inside, (-beta * z_safe / sq) * ker * scale, 0.0)
+    dker = jnp.where(inside_d, (-beta * z_safe / sq_d) * ker * scale, 0.0)
     return idx, ker, dker
 
 

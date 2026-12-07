@@ -5,6 +5,36 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-07 — `kmeans_cli`: refinement and the rule's count by default; seeds are scored by an estimate of the exchange error
+
+With nothing but `-i <input file>` on the command line, `kmeans_cli` now counts the points itself
+and refines them. An explicit count with `--refine none` runs the selection of the entry of
+2026-12-05 below; its rows differ because the k-means seeding changed (last item).
+
+- **Defaults.** `n_centroids` defaults to `auto` (the POINT COUNT RULE's number for
+  `--tolerance`, any value from 1 to 10 meV, default 5) and `--refine` defaults to `auto`: the
+  Coulomb refinement runs where the run qualifies (an input file, the charge channel, an
+  insulator, the full uniform k grid, a memory estimate under 85 % of a card), and otherwise the
+  pool start is written with the reason in the `refinement` row of `kmeans.out`. `auto` writes
+  the predicted count as it is.
+- **What the tolerance means.** The RMS error of the bare exchange of the bands within 10 eV of
+  the gap. The levels of kept semicore shells converge later (1 to 45 meV at the count); give a
+  larger count as a number for them.
+- **Seeds.** The refinement now estimates, from the probes it already holds, the signed error of
+  the fitted exchange of every band at every k, and reports its RMS over the bands within 10 eV
+  of the gap: a new row `exchange error` in the refinement stage, and the estimate in the
+  `refinement` row of RESULTS. Seeds (`--seed`, `--seed` + 1, ...) are refined one after another
+  until that estimate meets `--tolerance`, at most 10 for a set of fewer than 12 orbits and at
+  most 3 otherwise, and the lowest estimate is written. `--starts K` tries exactly K. Against the
+  exact exchange on 82 refined sets of eleven cells the estimate is within 0.88 to 1.19 times
+  (10th to 90th percentile) and ranks the seeds of a cell (rank correlation 0.77 to 1.00); the
+  fit error J does not (-0.54 to 0.89). At the predicted count, 5 meV asked, fifteen cells end
+  at 1.0 to 6.0 meV, fourteen at or under 5.
+- **Files that change.** The k-means++ seeding changed with the refinement's speed rewrite, so
+  the files of the 2026-12-05 entry are not reproduced row for row, refined or not (NiO,
+  unrefined: 120 of 2112 rows in common). A refined table can also come from a later seed than
+  the first.
+
 ## 2026-12-05 — Retired legacy drivers/shims (`psp.get_DFT_mtxels`, `solvers.pseudobands` v1, `psp.finite_q_head_interp`, `gw.experimental`, `symmetry_maps._compat`) and added `python -m runtime.chain`
 
 Cleanup and consolidation pass with zero physics or numerical changes.
