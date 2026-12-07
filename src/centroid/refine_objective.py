@@ -841,16 +841,14 @@ def _bucket_m(m: int) -> int:
 
     Small ``m <= 64`` (synthetic unit-test sizes) stays unpadded so ill-conditioned ``ridge=1e-9``
     BLAS/LAPACK rounding matches unpadded direct programs bit-for-bit; production sizes ``m > 64``
-    bucket in steps of 64 / 128 / 256 (e.g. 392 and 408 both -> 448).
+    bucket in steps of 64 up to 2560 (e.g. 392 and 408 -> 448; 2187 -> 2240) and 128 above 2560.
     """
     m = int(m)
     if m <= 64:
         return m
-    if m <= 512:
+    if m <= 2560:
         return -(-m // 64) * 64
-    if m <= 1536:
-        return -(-m // 128) * 128
-    return -(-m // 256) * 256
+    return -(-m // 128) * 128
 
 
 def _slice_tree(tree, start: int, stop: int):
@@ -876,7 +874,12 @@ def _map_chunks(chunk_fn, arrays, n: int, blk: int):
 
 
 def _vmap_or_scan_tiles(fn, arrays, n: int, blk: int):
-    """Apply ``jax.vmap(fn)`` across leading axis ``n`` in static tiles of size ``blk`` (O(1) HLO)."""
+    """Apply ``fn`` across leading axis ``n`` via ``lax.map`` (``blk <= 1``) or tiled ``jax.vmap`` (O(1) HLO)."""
+    if blk <= 1:
+        if n == 1:
+            out = fn(jax.tree_util.tree_map(lambda a: a[0], arrays))
+            return jax.tree_util.tree_map(lambda a: a[None], out)
+        return lax.map(fn, arrays)
     return _map_chunks(jax.vmap(fn), arrays, n, blk)
 
 
@@ -1007,22 +1010,13 @@ def _spinor_sandwich_2x2(a, d_left, d_right_conj):
 
 
 def _gather_last_3d(x, idx):
-    """Gather ``x (B, ns, M)`` along axis -1 by ``idx (M,)`` with ZERO transpose under ``jax.vmap``."""
-    b = jnp.arange(x.shape[0], dtype=jnp.int32)[:, None, None]
-    s = jnp.arange(x.shape[1], dtype=jnp.int32)[None, :, None]
-    return x[b, s, idx[None, None, :]]
+    """Gather ``x (B, ns, M)`` along axis -1 by ``idx (M,)`` via compact 1D gather (zero 3D index / 4D transpose)."""
+    return jnp.take(x.reshape(-1, x.shape[-1]), idx, axis=-1, mode="clip").reshape(x.shape)
 
 
 def _gather_2d_5d(a, idx):
-    """Separable 1D row+col gather of ``a (nw, ns, ns, M, M)`` by ``idx (M,)`` with ZERO transpose under ``jax.vmap``."""
-    nw, ns0, ns1, m0, _ = a.shape
-    w = jnp.arange(nw, dtype=jnp.int32)[:, None, None, None]
-    s0 = jnp.arange(ns0, dtype=jnp.int32)[None, :, None, None]
-    s1 = jnp.arange(ns1, dtype=jnp.int32)[None, None, :, None]
-    a = a[w, s0, s1, idx[None, None, None, :]]
-    m_i = jnp.arange(m0, dtype=jnp.int32)
-    return a[w[:, :, :, :, None], s0[:, :, :, :, None], s1[:, :, :, :, None],
-             m_i[None, None, None, :, None], idx[None, None, None, None, :]]
+    """Separable 1D row+col gather of ``a (nw, ns, ns, M, M)`` by ``idx (M,)`` (zero 5D index tensor)."""
+    return jnp.take(jnp.take(a, idx, axis=-2, mode="clip"), idx, axis=-1, mode="clip")
 
 
 def _unfold_gram_stack(g_par, perm, phase, d_spin, is_trs, ns: int, m: int):
@@ -1107,8 +1101,9 @@ def _eval_psi_all(psi_pack, rows, lattice, g_bounds: tuple[int, int, int], budge
     tables = _phase_tables_1d(rows, lattice, g_bounds)
     ek = jnp.exp((2j * jnp.pi) * (kpts @ u.T))
     m = rows.shape[0]
+    saturates_gemm = (nb * ns * m >= 512 * 512) or (nb * ns * ng * m >= 10**10)
     per_k = max(1, (ng * m + nb * ns * m) * 16)
-    k_blk = max(1, min(nk_loc, int(0.10 * int(budget)) // per_k))
+    k_blk = 1 if saturates_gemm else max(1, min(nk_loc, int(0.10 * int(budget)) // per_k))
 
     def one_k(a):
         cg, gk, lv, ek_k = a
@@ -1265,17 +1260,21 @@ def _q_forward(x_src, g_src, kq_row, c_q, plan: _WindowPlan, stream_k: bool = Fa
                 (((1,), (1,)), ((0,), (0,)))).reshape(b_k, nl, npr, ns, m)
             bd_blk = jnp.sum(cxl_blk[:, :, None, :, :] * t_occ, axis=(0, 1, 3))
             b_blk = bd_blk
-        else:
-            if no > 0:
-                t_occ = lax.dot_general(
-                    c_blk[:, :no].reshape(b_k, no, nl * npr), fr_blk[:, :no],
-                    (((1,), (1,)), ((0,), (0,)))).reshape(b_k, nl, npr, ns, m)
-                bd_blk = jnp.sum(cxl_blk[:, :, None, :, :] * t_occ, axis=(0, 1, 3))
-            else:
-                bd_blk = jnp.zeros((npr, m), x_src.dtype)
+        elif no == 0:
             t_all = lax.dot_general(
                 c_blk.reshape(b_k, nb_r, nl * npr), fr_blk,
                 (((1,), (1,)), ((0,), (0,)))).reshape(b_k, nl, npr, ns, m)
+            bd_blk = jnp.zeros((npr, m), x_src.dtype)
+            b_blk = jnp.sum(cxl_blk[:, :, None, :, :] * t_all, axis=(0, 1, 3))
+        else:
+            t_occ = lax.dot_general(
+                c_blk[:, :no].reshape(b_k, no, nl * npr), fr_blk[:, :no],
+                (((1,), (1,)), ((0,), (0,)))).reshape(b_k, nl, npr, ns, m)
+            t_vir = lax.dot_general(
+                c_blk[:, no:].reshape(b_k, nb_r - no, nl * npr), fr_blk[:, no:],
+                (((1,), (1,)), ((0,), (0,)))).reshape(b_k, nl, npr, ns, m)
+            t_all = t_occ + t_vir
+            bd_blk = jnp.sum(cxl_blk[:, :, None, :, :] * t_occ, axis=(0, 1, 3))
             b_blk = jnp.sum(cxl_blk[:, :, None, :, :] * t_all, axis=(0, 1, 3))
         g2, b, bd = acc
         g2_blk = _pair_blk(x_src, g_src, ik_blk, kp_blk, g_l_pre, plan, ns, m, stream_k, ibz_x, ibz_g)
@@ -1413,16 +1412,20 @@ def _b_adjoint(xb_l, xb_r, x_src, kq_row, kinv_row, c_q, bb, bdb, plan: _WindowP
                 c_blk.reshape(b_k, nb_r, nl * npr), fr_blk,
                 (((1,), (1,)), ((0,), (0,)))).reshape(b_k, nl, npr, ns, m)
             bl_blk = jnp.sum(to_blk * cbb_occ_t[None, None, :, None, :], axis=2)
-        else:
+        elif no == 0:
             ta_blk = lax.dot_general(
                 c_blk.reshape(b_k, nb_r, nl * npr), fr_blk,
                 (((1,), (1,)), ((0,), (0,)))).reshape(b_k, nl, npr, ns, m)
             bl_blk = jnp.sum(ta_blk * cbb_t[None, None, :, None, :], axis=2)
-            if no > 0:
-                to_blk = lax.dot_general(
-                    c_blk[:, :no].reshape(b_k, no, nl * npr), fr_blk[:, :no],
-                    (((1,), (1,)), ((0,), (0,)))).reshape(b_k, nl, npr, ns, m)
-                bl_blk = bl_blk + jnp.sum(to_blk * cbdb_t[None, None, :, None, :], axis=2)
+        else:
+            to_blk = lax.dot_general(
+                c_blk[:, :no].reshape(b_k, no, nl * npr), fr_blk[:, :no],
+                (((1,), (1,)), ((0,), (0,)))).reshape(b_k, nl, npr, ns, m)
+            tv_blk = lax.dot_general(
+                c_blk[:, no:].reshape(b_k, nb_r - no, nl * npr), fr_blk[:, no:],
+                (((1,), (1,)), ((0,), (0,)))).reshape(b_k, nl, npr, ns, m)
+            bl_blk = (jnp.sum(to_blk * cbdb_t[None, None, :, None, :], axis=2)
+                      + jnp.sum((to_blk + tv_blk) * cbb_t[None, None, :, None, :], axis=2))
         return bl_blk, _bar_r_tile(c_blk, x_l_blk)
 
     bar_l, bar_r_k = _map_chunks(_tile_both, (k_range, kq_row, c_q, x_l_all), nk, k_blk)
@@ -1555,21 +1558,22 @@ def _gram_adjoint_pull(u, psi_pack, x_pull, x_gram, g_gram, xb_pull, qqd_all, kq
     gram_bytes = plan.n_u * (ns * m) ** 2 * 16
     x_bytes = nb * ns * m * 16
     pull_bytes = (2 * ng * m + nb * ns * m) * 16 + (ns * m) ** 2 * 16
+    pull_saturates = (nb * ns * m >= 512 * 512) or (nb * ns * ng * m >= 10**10)
 
     if ibz is None:
         k_pull_range = jnp.arange(nk_pull, dtype=jnp.int32)
-        if not stream_k and not use_nufft:
+        if not stream_k and not use_nufft and not pull_saturates:
             k_blk_f = max(1, min(nk_pull, int(0.10 * bud) // max(1, gram_bytes + pull_bytes)))
+            if k_blk_f > 1:
+                def _one_full(a):
+                    ik, kq_col, kinv_col = a
+                    bars = _child_bars(kq_col, kinv_col)
+                    bar_x = _apply_gram_bars(bars, x_pull[ik], plan, xb_k=xb_pull[ik], canonical=True)
+                    return _pull_one(ik, bar_x)
 
-            def _one_full(a):
-                ik, kq_col, kinv_col = a
-                bars = _child_bars(kq_col, kinv_col)
-                bar_x = _apply_gram_bars(bars, x_pull[ik], plan, xb_k=xb_pull[ik], canonical=True)
-                return _pull_one(ik, bar_x)
-
-            return _scan_tiles_reduce(
-                lambda g, ch: g + jnp.sum(jax.vmap(_one_full)(ch), axis=0),
-                z_grad, (k_pull_range, kq_t, kinv_t), nk_pull, k_blk_f)
+                return _scan_tiles_reduce(
+                    lambda g, ch: g + jnp.sum(jax.vmap(_one_full)(ch), axis=0),
+                    z_grad, (k_pull_range, kq_t, kinv_t), nk_pull, k_blk_f)
 
         def step_full(grad, a):
             ik, kq_col, kinv_col = a
@@ -1601,17 +1605,19 @@ def _gram_adjoint_pull(u, psi_pack, x_pull, x_gram, g_gram, xb_pull, qqd_all, kq
                     _apply_gram_bars(bars_p, x_pull[p_idx], plan, xb_k=bx_p, canonical=True)), None
 
             bx_tot, _ = lax.scan(accum_stream, jnp.zeros_like(x_pull), (k_range, kq_t, kinv_t))
-            if not use_nufft:
+            if not use_nufft and not pull_saturates:
                 p_blk = max(1, min(nk_pull, int(0.10 * bud) // max(1, pull_bytes)))
-                return _scan_tiles_reduce(
-                    lambda g, ch: g + jnp.sum(jax.vmap(lambda p: _pull_one(p, bx_tot[p]))(ch), axis=0),
-                    z_grad, p_range, nk_pull, p_blk)
+                if p_blk > 1:
+                    return _scan_tiles_reduce(
+                        lambda g, ch: g + jnp.sum(jax.vmap(lambda p: _pull_one(p, bx_tot[p]))(ch), axis=0),
+                        z_grad, p_range, nk_pull, p_blk)
             grad, _ = lax.scan(lambda g, p: (g + _pull_one(p, bx_tot[p]), None), z_grad, p_range)
             return grad
 
         per_child = max(1, ((1 + nq_local * (1 + plan.n_u)) * gram_bytes + x_bytes
-                            if (ibz_g is not None and nq_local <= 8) else (gram_bytes + x_bytes)))
-        k_blk_pull = max(1, min(nk, int(0.12 * bud) // per_child))
+                            if (ibz_g is not None and nq_local <= 8)
+                            else (2 + (nq_local if nq_local <= 8 else 1)) * gram_bytes + x_bytes))
+        k_blk_pull = min(nk, max(1, min(8, int(0.06 * bud) // per_child)))
         z_bg = jnp.zeros((nk_pull, plan.n_u, ns, ns, m, m), x_pull.dtype)
 
         def _tile_fold(carry, ch):
@@ -1634,28 +1640,29 @@ def _gram_adjoint_pull(u, psi_pack, x_pull, x_gram, g_gram, xb_pull, qqd_all, kq
         def _pull_parent(p):
             return _pull_one(p, _apply_gram_bars(bg_tot[p], x_pull[p], plan, xb_k=bx_tot[p], canonical=True))
 
-        if not use_nufft:
+        if not use_nufft and not pull_saturates:
             p_blk = max(1, min(nk_pull, int(0.10 * bud) // max(1, pull_bytes)))
-            return _scan_tiles_reduce(
-                lambda g, ch: g + jnp.sum(jax.vmap(_pull_parent)(ch), axis=0),
-                z_grad, p_range, nk_pull, p_blk)
+            if p_blk > 1:
+                return _scan_tiles_reduce(
+                    lambda g, ch: g + jnp.sum(jax.vmap(_pull_parent)(ch), axis=0),
+                    z_grad, p_range, nk_pull, p_blk)
         grad, _ = lax.scan(lambda g, p: (g + _pull_parent(p), None), z_grad, p_range)
         return grad
 
-    if not stream_k and not use_nufft:
+    if not stream_k and not use_nufft and not pull_saturates:
         per_c = max(1, gram_bytes + pull_bytes)
         k_blk_c = max(1, min(nk, int(0.10 * bud) // per_c))
+        if k_blk_c > 1:
+            def _one_child(a):
+                ik, kq_col, kinv_col = a
+                p_idx = k_to_ibz[ik]
+                bars_p, bx_p = _folded_child(ik, kq_col, kinv_col)
+                g_par = _pull_one(p_idx, _apply_gram_bars(bars_p, x_pull[p_idx], plan, xb_k=bx_p, canonical=True))
+                return g_par[perm_k[ik]] @ R_k[ik]
 
-        def _one_child(a):
-            ik, kq_col, kinv_col = a
-            p_idx = k_to_ibz[ik]
-            bars_p, bx_p = _folded_child(ik, kq_col, kinv_col)
-            g_par = _pull_one(p_idx, _apply_gram_bars(bars_p, x_pull[p_idx], plan, xb_k=bx_p, canonical=True))
-            return g_par[perm_k[ik]] @ R_k[ik]
-
-        return _scan_tiles_reduce(
-            lambda g, ch: g + jnp.sum(jax.vmap(_one_child)(ch), axis=0),
-            z_grad, (k_range, kq_t, kinv_t), nk, k_blk_c)
+            return _scan_tiles_reduce(
+                lambda g, ch: g + jnp.sum(jax.vmap(_one_child)(ch), axis=0),
+                z_grad, (k_range, kq_t, kinv_t), nk, k_blk_c)
 
     def step_child(grad, a):
         ik, kq_col, kinv_col = a
@@ -1683,7 +1690,7 @@ def _assemble_xb(xb_l, xb_r, nb: int, plan: _WindowPlan):
 
 def _fast_q_loop(x_src, g_src, kq, c, w, wv, wx, plan: _WindowPlan, ridge_rel: float,
                  stream_k: bool = False, ibz_x=None, ibz_g=None, m_logical=None, budget: int = 1 << 34):
-    """Vectorized per-q pipeline: tiled forward Gram/b, batched Cholesky solve, zero-scatter b-adjoint."""
+    """Fused per-q pipeline: tiled forward Gram/b -> Cholesky solve -> zero-scatter b-adjoint (1 q live at a time)."""
     nq_loc, nk = kq.shape
     nb, ns, m = x_src.shape[1], x_src.shape[2], x_src.shape[3]
     (l0, l1), (r0, r1) = plan.left, plan.right
@@ -1691,36 +1698,30 @@ def _fast_q_loop(x_src, g_src, kq, c, w, wv, wx, plan: _WindowPlan, ridge_rel: f
     npr = c.shape[4]
     kinv_q = jnp.argsort(kq, axis=1).astype(jnp.int32)
     t_parts = (1 if no > 0 else 0) + (1 if nb_r > no else 0)
-    cache_t = (int(nq_loc) * int(nk) * int(nl) * int(npr) * int(ns) * int(m) * 16 * t_parts) <= int(0.10 * int(budget))
+    one_q_t_bytes = int(nk) * int(nl) * int(npr) * int(ns) * int(m) * 16 * t_parts
+    cache_t = one_q_t_bytes <= int(0.12 * int(budget))
     z_xbl = jnp.zeros((nk, nl, ns, m), x_src.dtype)
     z_xbr = jnp.zeros((nk, nb_r, ns, m), x_src.dtype)
 
-    if nq_loc == 1:
-        g0, gd0, bm0, bdm0, to0, tv0 = _q_forward(
-            x_src, g_src, kq[0], c[0], plan, stream_k=stream_k, ibz_x=ibz_x, ibz_g=ibz_g,
+    def _one_q_step(acc, a):
+        xb_l, xb_r = acc
+        kq_r, kinv_r, c_q, w_q = a
+        g_q, gd_q, bm_q, bdm_q, to_q, ta_q = _q_forward(
+            x_src, g_src, kq_r, c_q, plan, stream_k=stream_k, ibz_x=ibz_x, ibz_g=ibz_g,
             cache_t=cache_t, budget=budget)
-        cv0, cx0, q0, qd0, bb0, bdb0 = _solve_adjoint(
-            g0, gd0, bm0, bdm0, w[0] * wv, w[0] * wx, ridge_rel, m_logical=m_logical)
+        cv_q, cx_q, q_q, qd_q, bb_q, bdb_q = _solve_adjoint(
+            g_q, gd_q, bm_q, bdm_q, w_q * wv, w_q * wx, ridge_rel, m_logical=m_logical)
         xb_l, xb_r = _b_adjoint(
-            z_xbl, z_xbr, x_src, kq[0], kinv_q[0], c[0], bb0, bdb0, plan,
-            ibz_x=ibz_x, t_occ=to0, t_all=tv0, budget=budget)
-        xb = _assemble_xb(xb_l, xb_r, nb, plan)
-        return xb, ((w[0] * cv0)[None], (w[0] * cx0)[None], jnp.stack([q0, qd0], axis=0)[None])
+            xb_l, xb_r, x_src, kq_r, kinv_r, c_q, bb_q, bdb_q, plan,
+            ibz_x=ibz_x, t_occ=to_q, t_all=ta_q, budget=budget)
+        return (xb_l, xb_r), (w_q * cv_q, w_q * cx_q, jnp.stack([q_q, qd_q], axis=0))
 
-    g_all, gd_all, bm_all, bdm_all, to_all, ta_all = lax.map(
-        lambda a: _q_forward(
-            x_src, g_src, a[0], a[1], plan, stream_k=stream_k, ibz_x=ibz_x, ibz_g=ibz_g,
-            cache_t=cache_t, budget=budget),
-        (kq, c))
-    cv_all, cx_all, q_all, qd_all, bb_all, bdb_all = _solve_adjoint(
-        g_all, gd_all, bm_all, bdm_all, w * wv, w * wx, ridge_rel, m_logical=m_logical)
-    (xb_l, xb_r), _ = lax.scan(
-        lambda acc, a: (_b_adjoint(
-            acc[0], acc[1], x_src, a[0], a[1], a[2], a[3], a[4], plan,
-            ibz_x=ibz_x, t_occ=a[5], t_all=a[6], budget=budget), None),
-        (z_xbl, z_xbr), (kq, kinv_q, c, bb_all, bdb_all, to_all, ta_all))
-    xb = _assemble_xb(xb_l, xb_r, nb, plan)
-    return xb, (w * cv_all, w * cx_all, jnp.stack([q_all, qd_all], axis=1))
+    if nq_loc == 1:
+        (xb_l, xb_r), (cv0, cx0, qqd0) = _one_q_step((z_xbl, z_xbr), (kq[0], kinv_q[0], c[0], w[0]))
+        return _assemble_xb(xb_l, xb_r, nb, plan), (cv0[None], cx0[None], qqd0[None])
+
+    (xb_l, xb_r), (cv_all, cx_all, qqd_all) = lax.scan(_one_q_step, (z_xbl, z_xbr), (kq, kinv_q, c, w))
+    return _assemble_xb(xb_l, xb_r, nb, plan), (cv_all, cx_all, qqd_all)
 
 
 def _pack_ordered_psum(cv_s, cx_s, grad, axes):
@@ -2086,7 +2087,8 @@ def _objective_body(rows, lattice, psi_pack, kq, kq_t, kinv_t, c_kf, w, *,
     if stream_k:
         g_loc = None
     else:
-        g_blk = max(1, min(nk_loc, int(0.12 * bud) // max(1, (1 + plan.n_u) * (ns * m) ** 2 * 16)))
+        g_blk = (1 if (ns * m >= 2048)
+                 else max(1, min(nk_loc, int(0.12 * bud) // max(1, (1 + plan.n_u) * (ns * m) ** 2 * 16))))
         g_loc = _vmap_or_scan_tiles(
             lambda x_k: _to_canon_gram(_gram_windows_stack(x_k, plan), ns, m), x_loc, nk_loc, g_blk)
 
@@ -2097,13 +2099,13 @@ def _objective_body(rows, lattice, psi_pack, kq, kq_t, kinv_t, c_kf, w, *,
         ibz_full = (k_to_ibz, R_k, perm_k, inv_perm_k, phase_k, d_spin_k, is_trs_k)
         ibz_short = (k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k)
         if hoist_x:
-            x_blk = max(1, min(nk_full, int(0.10 * bud) // max(1, 2 * nb * ns * m * 16)))
+            x_blk = min(nk_full, max(1, min(16, int(0.08 * bud) // max(1, 2 * nb * ns * m * 16))))
             x_full = _vmap_or_scan_tiles(
                 lambda a: _unfold_x_one(x_loc[a[0]], a[1], a[2], a[3], a[4]), ibz_short, nk_full, x_blk)
         else:
             x_full = None
         if hoist_grams and not stream_k:
-            ug_blk = max(1, min(nk_full, int(0.12 * bud) // max(1, 2 * plan.n_u * (ns * m) ** 2 * 16)))
+            ug_blk = min(nk_full, max(1, min(16, int(0.08 * bud) // max(1, 2 * plan.n_u * (ns * m) ** 2 * 16))))
             g_full = _vmap_or_scan_tiles(
                 lambda a: _unfold_gram_stack(g_loc[a[0]], a[1], a[2], a[3], a[4], ns, m), ibz_short, nk_full, ug_blk)
         else:

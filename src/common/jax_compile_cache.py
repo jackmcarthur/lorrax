@@ -472,13 +472,37 @@ def _install_node_local_cache_writer_patch() -> None:
 _CACHE_SCOPE_KV = "lorrax/compile_cache/scope/v1"
 
 
+def _is_single_node_job(n_proc: int) -> bool:
+    """True when launcher env proves all ``n_proc`` processes share one node."""
+    step_nodes = os.environ.get("SLURM_STEP_NUM_NODES", "").strip()
+    job_nodes = os.environ.get("SLURM_NNODES", "").strip()
+    if (step_nodes or job_nodes) == "1":
+        ntasks = (os.environ.get("SLURM_STEP_NUM_TASKS", "").strip()
+                  or os.environ.get("SLURM_NTASKS", "").strip()
+                  or os.environ.get("SLURM_NPROCS", "").strip())
+        if ntasks.isdigit() and int(ntasks) == int(n_proc):
+            return True
+    for local_var, world_var in (
+            ("OMPI_COMM_WORLD_LOCAL_SIZE", "OMPI_COMM_WORLD_SIZE"),
+            ("PMI_LOCAL_SIZE", "PMI_SIZE")):
+        loc = os.environ.get(local_var, "").strip()
+        wld = os.environ.get(world_var, "").strip()
+        if loc.isdigit() and wld.isdigit() and int(loc) == int(wld) == int(n_proc):
+            return True
+    return False
+
+
 def _detect_cache_writer(cache_path: Path, proc_idx: int, n_proc: int,
                          client) -> tuple[bool, bool]:
     """Detect whether ``cache_path`` is shared across nodes or node-local.
 
     Returns ``(is_cache_writer, is_node_local)``.
 
-    Rank 0 creates one unique probe file in ``cache_path`` and publishes its
+    On a single-node job (``n_proc <= 1`` or launcher reports 1 node for all
+    ``n_proc`` ranks), every rank shares the same filesystem so rank 0 is the
+    sole writer with zero KV-store barriers or probe files.
+
+    Otherwise rank 0 creates one unique probe file in ``cache_path`` and publishes its
     nonce over the JAX coordination KV store.  Every other rank checks whether
     it sees rank 0's probe file:
     * On a shared filesystem (Lustre / GPFS / shared NFS / single-node ``/tmp``),
@@ -489,7 +513,7 @@ def _detect_cache_writer(cache_path: Path, proc_idx: int, n_proc: int,
       exchange the lowest global rank visible in each local directory becomes
       that node's sole writer.  All marker files are removed after cleanup sync.
     """
-    if n_proc <= 1 or client is None:
+    if n_proc <= 1 or client is None or _is_single_node_job(n_proc):
         return (proc_idx == 0), False
     from ffi.common.broadcast import (
         _arrive, publish_rank_record, rank_records, wait_for_key,
@@ -1520,6 +1544,9 @@ def default_cache_root() -> Path:
     return user_cache_dir("jax_compile")
 
 
+_FFI_IDENTITY_CACHE: dict[tuple, str] = {}
+
+
 def _ffi_identity() -> str:
     """``ffi-<12 hex>``: the location-free native closure identity of the FFI legs
     this process opened, or would open first
@@ -1528,17 +1555,50 @@ def _ffi_identity() -> str:
     libraries, the engine-private providers -- is in it by content hash, so a
     different library set is a different namespace and can never reuse an entry,
     while the same sealed bundle installed at two paths (an acceptance candidate
-    and its published release) is one namespace.  ``noffi`` where no leg exists."""
+    and its published release) is one namespace.  ``noffi`` where no leg exists.
+
+    On GPU runs, skips hashing an unloaded ``cpu`` (host) leg, and memoizes the
+    computed tag across repeated startup queries (Steps 6, 7b, 8).
+    """
     try:
         from ffi.common import ffi_loader
     except Exception:                                      # noqa: BLE001
         return "noffi"
     from lxkit import LEGS
     from lxkit import native_provider as _np
+
+    active_backend = ""
+    if "jax" in sys.modules:
+        try:
+            import jax as _jax
+            active_backend = str(_jax.default_backend()).lower()
+        except Exception:                                  # noqa: BLE001
+            active_backend = ""
+    on_gpu = active_backend not in ("", "cpu")
+    platforms = tuple(sorted(LEGS))
+
+    def _state_key() -> tuple:
+        return (
+            on_gpu,
+            tuple(
+                (p, ffi_loader.loaded_lib_path(p), os.environ.get(LEGS[p].so_env),
+                 id(_np._ENFORCED.get(_np._PLATFORM_LEG.get(p))))
+                for p in platforms
+            ),
+            bool(_np._REVERIFIED[0]),
+        )
+
+    pre_key = _state_key()
+    cached = _FFI_IDENTITY_CACHE.get(pre_key)
+    if cached is not None:
+        return cached
+
     ids = []
-    for platform in sorted(LEGS):
-        cands = [Path(p) for p in ([ffi_loader.loaded_lib_path(platform)]
-                                   if ffi_loader.loaded_lib_path(platform) else [])]
+    for platform in platforms:
+        loaded = ffi_loader.loaded_lib_path(platform)
+        if on_gpu and platform == "cpu" and not loaded:
+            continue
+        cands = [Path(loaded)] if loaded else []
         cands += [c for c in ffi_loader._candidate_paths(platform) if c.is_file()]
         try:
             ids.append(f"{platform}:{_np.native_closure_content_identity_or_expected(platform, cands)}")
@@ -1546,9 +1606,11 @@ def _ffi_identity() -> str:
             continue                                       # no such leg here
         except OSError as exc:                             # a leg that cannot load
             ids.append(f"{platform}:unrecorded:{type(exc).__name__}")
-    if not ids:
-        return "noffi"
-    return "ffi-" + hashlib.sha256("|".join(ids).encode()).hexdigest()[:12]
+    result = "noffi" if not ids else "ffi-" + hashlib.sha256("|".join(ids).encode()).hexdigest()[:12]
+    if len(_FFI_IDENTITY_CACHE) >= 16:
+        _FFI_IDENTITY_CACHE.clear()
+    _FFI_IDENTITY_CACHE[_state_key()] = result
+    return result
 
 
 def native_cache_tag() -> str:

@@ -227,7 +227,7 @@ _SECTOR_NODES = {}
 
 
 def sector_node(left, right, keys, meta, mesh_xy, w_tables, band_axis, *, static=False,
-                brackets=None):
+                brackets=None, defer_finish=False):
     """One endpoint class's Σ node on the sub-tile engine (``gw.subtile_stream``), row pass by row pass.
 
         Σ_mn(k) = Σ_{μ ∈ passes} Σ_ν ψ*_m(μ) [Σ_AB γ̃_A G γ̃_B† ⋆ W_AB](k)_{μν} ψ_n(ν)
@@ -277,8 +277,9 @@ def sector_node(left, right, keys, meta, mesh_xy, w_tables, band_axis, *, static
     from common.fft_helpers import make_kconv_lorentz_unfold
     from common.gamma_matrices import gamma_perm_phase_host
     from gw.cohsex_sigma import lorentz_class_vertices
-    from gw.greens_function_kernel import build_G_tau, has_antiunitary_rows
-    from gw.ppm_tau_kernel import bracket_selectors
+    from gw.greens_function_kernel import build_G_parents, has_antiunitary_rows
+    from gw.ppm_tau_kernel import (_compact_bracket_intervals, _finish_brackets,
+                                   _tau_bracket_phases)
     from symmetry_maps import device_load_tables
     from gw.subtile_stream import (orbit_cuts, plan_windows, scan_passes, window_green_rows,
                                    window_load, window_rows, window_tables)
@@ -293,8 +294,10 @@ def sector_node(left, right, keys, meta, mesh_xy, w_tables, band_axis, *, static
     w_tables = tuple(w_tables)
     selectors = None if brackets is None else tuple(
         (int(lo), None if hi is None else int(hi)) for lo, hi in brackets)
+    defer_finish = bool(defer_finish) and not bool(static)
     key = (mesh_xy, id(plans[0]), id(plans[1]), (n_parent, nb, m, n, ns), nb_sig, tuple(keys),
-           kgrid, int(meta.nk_tot), tuple(map(id, w_tables)), bool(static), selectors)
+           kgrid, int(meta.nk_tot), tuple(map(id, w_tables)), bool(static), selectors,
+           defer_finish)
     hit = _SECTOR_NODES.get(key)
     if hit is not None:
         return hit[1]
@@ -351,14 +354,18 @@ def sector_node(left, right, keys, meta, mesh_xy, w_tables, band_axis, *, static
     partial_spec = NamedSharding(mesh_xy, P(None, ('x', 'y')))
     w_spec = P(None, 'x', None, 'y', None)
 
+    norm_selectors = (None,) if selectors is None else selectors
+    n_br = len(norm_selectors)
+
     def spatial(xn, yr, xr, yn, energies, weight, reference, time, interactions, loads):
         # xn, xr: the left band-complete ψ rows and projection rows; yr, yn: the
         # right Green operand and projection operand; ``loads`` the placed tables.
-        if selectors is not None:
-            bracketed = bracket_selectors(weight, selectors)
         g_load, w_load = loads
-        zero = jax.lax.with_sharding_constraint(
-            jnp.zeros((1, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
+        n_live, live_idx, live_lo, live_hi = _compact_bracket_intervals(
+            energies, weight, norm_selectors)
+        phases_all = _tau_bracket_phases(energies, weight, reference, time)
+        accs = jax.lax.with_sharding_constraint(
+            jnp.zeros((n_br, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
 
         def contract(acc, green, W, Wt, left_p, g_pass, w_pass, rows_live):
             # ``rows_live``: a padded window's live rows [lo, hi), skipped outside.
@@ -368,29 +375,34 @@ def sector_node(left, right, keys, meta, mesh_xy, w_tables, band_axis, *, static
             return project.accumulate((jnp.conj(left_p), yn), sigma, acc=acc)
 
         def one_pass(acc, W, Wt, rows, left_p, g_pass, w_pass, rows_live=None):
-            if selectors is None:
-                green = build_G_tau(rows, None, energies, 1j*time, e_ref=reference,
-                                    band_weight=weight, layout='axis', gemm=gemm,
-                                    k_unfold_plan=plans[0], trim_zero_bands=True, unfold=False,
-                                    real_weights=False, right=yr)
-                return contract(acc, green, W, Wt, left_p, g_pass, w_pass, rows_live)
-            out = []
-            for b, (sel, band_range, live) in enumerate(zip(*bracketed)):
-                if b:
-                    # One bracket's Green at a time.
-                    prev, rows = jax.lax.optimization_barrier((tuple(out), rows))
-                    out = list(prev)
+            def _eval_bracket(acc_b, bounds_b):
+                green = build_G_parents(
+                    rows, None, phases=phases_all, layout='axis', gemm=gemm,
+                    k_unfold_plan=plans[0], band_range=bounds_b, real_weights=False, right=yr)
+                return contract(acc_b, green, W, Wt, left_p, g_pass, w_pass, rows_live)
 
-                def add(acc, sel=sel, band_range=band_range, rows=rows):
-                    green = build_G_tau(rows, None, energies, 1j*time, e_ref=reference,
-                                        band_weight=sel, layout='axis', gemm=gemm,
-                                        k_unfold_plan=plans[0], band_range=band_range,
-                                        trim_zero_bands=True, unfold=False, real_weights=False,
-                                        right=yr)
-                    return contract(acc, green, W, Wt, left_p, g_pass, w_pass, rows_live)
-                out.append(jax.lax.cond(live, add, lambda a: a, acc[b]))
-            return tuple(out)
-        accs = zero if selectors is None else (zero,) * len(selectors)
+            if n_br == 1:
+                bounds_0 = (live_lo[0], live_hi[0])
+                if selectors is None:
+                    return _eval_bracket(acc, bounds_0)
+                return jax.lax.cond(
+                    n_live > 0, lambda a: _eval_bracket(a, bounds_0), lambda a: a, acc)
+
+            def _bracket_step(j, accs_cur):
+                b_id, lo_b, hi_b = jax.lax.optimization_barrier((
+                    jax.lax.dynamic_index_in_dim(live_idx, j, axis=0, keepdims=False),
+                    jax.lax.dynamic_index_in_dim(live_lo, j, axis=0, keepdims=False),
+                    jax.lax.dynamic_index_in_dim(live_hi, j, axis=0, keepdims=False),
+                ))
+                acc_b = jax.lax.with_sharding_constraint(
+                    jax.lax.dynamic_slice_in_dim(accs_cur, b_id, 1, axis=0), partial_spec)
+                acc_b = _eval_bracket(acc_b, (lo_b, hi_b))
+                return jax.lax.with_sharding_constraint(
+                    jax.lax.dynamic_update_slice_in_dim(accs_cur, acc_b, b_id, axis=0),
+                    partial_spec)
+
+            return jax.lax.fori_loop(0, n_live, _bracket_step, acc)
+
         W, Wt = interactions.W, interactions.partner
         if whole:
             accs = one_pass(accs, W, Wt, window_green_rows(xn, mesh_xy), xr, g_load, w_load)
@@ -406,12 +418,15 @@ def sector_node(left, right, keys, meta, mesh_xy, w_tables, band_axis, *, static
                                 window_load(w_load, mesh_xy, s, lo, hi, R, n_a),
                                 jnp.stack([lo, hi]).astype(jnp.int32))
             accs = scan_passes(windows, step, accs)
+        if defer_finish:
+            if selectors is None:
+                return jax.lax.with_sharding_constraint(
+                    accs[0], NamedSharding(mesh_xy, P(('x', 'y'), None, None)))
+            return jax.lax.with_sharding_constraint(
+                accs, NamedSharding(mesh_xy, P(None, ('x', 'y'), None, None)))
         if selectors is None:
             return finish(accs)
-        # Every bracket's partial in one reduce-scatter (stacked on the channel axis).
-        return jax.lax.with_sharding_constraint(
-            project.finish(jnp.concatenate(accs, axis=0), stacked=True),
-            NamedSharding(mesh_xy, P(None, None, 'x', 'y')))
+        return _finish_brackets(finish, accs, n_live, live_idx, n_br, n_parent, nb_sig, mesh_xy)
     spatial.price = price
     node = SimpleNamespace(spatial=spatial, loads=loads, key=key + (tuple(windows),), plans=plans)
     while len(_SECTOR_NODES) >= 16:
@@ -466,14 +481,15 @@ def sector_tau_factory(left, right, keys, meta, mesh_xy, brackets=None):
     reading W(t)'s particle and hole branches.  The caller places the left operands
     band-complete once per Σ call (``subtile_stream.green_operand_program``); the right
     ones are placed here.  ``brackets``: the Σ call's band brackets (the executor's own)."""
-    def factory(synthesis, band_axis):
+    def factory(synthesis, band_axis, *, defer_finish=False):
         w_tables = tuple(synthesis.w_tables)
         node = sector_node(left, right, keys, meta, mesh_xy, w_tables, band_axis,
-                           brackets=brackets)
+                           brackets=brackets, defer_finish=defer_finish)
         right_g, right_p = sector_right_operands(right, band_axis, mesh_xy)
         return SynthesisTau(node.spatial, synthesis, right_g, right_p, synthesis.native,
                             f'sigma.sector.tau.{keys[0]}', meta, node.key, (*node.plans, *w_tables),
                             kconv_tables=node.loads)
+    factory._supports_defer_finish = True
     return factory
 
 
@@ -499,10 +515,12 @@ def fused_mixed_tau_factory(families, headers, bases, meta, mesh_xy):
     perm = (0, 3, 4, 1, 2)
     spec = NamedSharding(mesh_xy, P(None, 'x', None, 'y', None))
 
-    def factory(synthesis, band_axis):
+    def factory(synthesis, band_axis, *, defer_finish=False):
         tables_ct = tuple(synthesis.w_tables)
-        node_ct = sector_node(c, t, keys_ct, meta, mesh_xy, tables_ct, band_axis)
-        node_tc = sector_node(t, c, keys_tc, meta, mesh_xy, tuple(tables_tc), band_axis)
+        node_ct = sector_node(c, t, keys_ct, meta, mesh_xy, tables_ct, band_axis,
+                              defer_finish=defer_finish)
+        node_tc = sector_node(t, c, keys_tc, meta, mesh_xy, tuple(tables_tc), band_axis,
+                              defer_finish=defer_finish)
         yr_t, yn_t = sector_right_operands(t, band_axis, mesh_xy)
         xn_t, xr_t = sector_left_operands(t, band_axis, mesh_xy)
         yr_c, yn_c = sector_right_operands(c, band_axis, mesh_xy)
@@ -523,6 +541,7 @@ def fused_mixed_tau_factory(families, headers, bases, meta, mesh_xy):
                             'sigma.sector.tau.(0, 1)+(1, 0)', meta, (node_ct.key, node_tc.key, 'fused'),
                             (*node_ct.plans, *node_tc.plans, *tables_ct, *tables_tc),
                             kconv_tables=lambda space: (node_ct.loads(space), node_tc.loads(space)))
+    factory._supports_defer_finish = True
     return factory
 
 

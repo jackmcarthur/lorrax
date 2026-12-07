@@ -2528,6 +2528,7 @@ class _SigmaWindowSpec:
 def _sigma_window_spec(
     wfns, plan, request, omega_grid_ry, mesh_xy, *,
     brackets=None, matrix_counts=None, scalar_subtile: bool = True, tau_capacity=None,
+    defer_ok: bool | None = None,
 ) -> _SigmaWindowSpec:
     """Single source of truth for Sigma window setup (shared by compile-ahead and sweep)."""
     sigma_axis = sigma_band_axis(int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic")
@@ -2586,7 +2587,8 @@ def _sigma_window_spec(
         local_win_bytes = 16 * n_parent * (
             2 * n_matrix * sigma_axis.carrier * sigma_axis.carrier
             + n_counts * int(request.n_slot) * sigma_axis.carrier)
-        defer_finish = (scalar_subtile and px == py and px * py > 1
+        can_defer = scalar_subtile if defer_ok is None else bool(defer_ok)
+        defer_finish = (can_defer and px == py and px * py > 1
                         and local_win_bytes <= TILE_BYTES)
         n_br_key = len(brackets) if bracketed else None
         reduce_fn = _on_shell_reduce(mesh_xy, n_br_key, keep)
@@ -2616,12 +2618,12 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
     from common.fft_helpers import (kconv_backend, klead_unfold_scratch_bytes,
                                     make_kconv_klead_unfold, make_kfft_klead_unfold, x_block_rows)
     from distrib_la import gemm_plan
-    from runtime.tiles import TILE_BYTES
     from gw.greens_function_kernel import (build_G_parents, has_antiunitary_rows,
-                                           sigma_kconv_scratch, windowed_exp_iEt)
+                                           sigma_kconv_scratch)
     from gw.ppm_accumulators import window_pairing
-    from gw.ppm_tau_kernel import (_sigma_row_bytes, _support_band_interval,
-                                   bracket_selectors, sigma_kconv_tables, sigma_pass_bytes)
+    from gw.ppm_tau_kernel import (_compact_bracket_intervals, _finish_brackets,
+                                   _sigma_row_bytes, _tau_bracket_phases,
+                                   sigma_kconv_tables, sigma_pass_bytes)
     from gw.subtile_stream import (GREEN_ROWS_SPEC, _window_table, orbit_cuts, plan_windows,
                                    projection_complete, scan_passes, window_green_rows,
                                    window_load, window_rows, window_tables)
@@ -2671,9 +2673,7 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
     mult = -1.0 / np.sqrt(float(nk))
     tables = window_tables(g_tables, R, px, ns)
     w_win_tables = window_tables(w_tables, R, px, 1)
-    multi_br_bytes = n_br * (2 + partner) * 16 * n_parent * ns * ns * R * nu
-    can_stack_brackets = (n_br > 1 and multi_br_bytes <= TILE_BYTES)
-    use_fused_w = (backend == "mathdx") or (n_br == 1) or can_stack_brackets
+    use_fused_w = (backend == "mathdx") or (n_br == 1)
     kconv9 = None if use_fused_w else make_kfft_klead_unfold(mesh_xy, kgrid, w_tables, norm="ortho")
     g_gemm = gemm_plan(mesh_xy, m=px * R * ns, k=nb, n=n_rmu * ns, nq=n_parent,
                        dtype=jnp.complex128, layout=sum_layout, enable_active_range=True,
@@ -2693,13 +2693,6 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
             else sigma_kconv_scratch(kgrid=kgrid, ns=ns, rows=rows, n_right=nu, mesh=mesh_xy)))
     output_blocks, stored_rows = price.pop("blocks"), price["stored_rows"]
     price["new"] = float(price["new"]) + float(R * row_w_extra)
-    fuse_brackets = can_stack_brackets and (output_blocks == (None,))
-    if not fuse_brackets and not use_fused_w_plan and n_br > 1 and use_fused_w:
-        use_fused_w = False
-        kconv9 = make_kfft_klead_unfold(mesh_xy, kgrid, w_tables, norm="ortho")
-        conv = make_kconv_klead_unfold(mesh_xy, kgrid, tables,
-                                       store_rows=spec.k_unfold_plan.parent_full_rows,
-                                       norm="ortho", mult=mult)
     project = contract_bands_block_reshard(
         mesh_xy, channels="none", layout="axis", face_shape=(n_parent, nb, px * R, ns),
         right_face_shape=(n_parent, nb, n_rmu, ns), face_band_extent=nb_sig,
@@ -2767,21 +2760,6 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
                     pair_w = tuple(b.at[lo_q:hi_q].add(v) for b, v in zip(base, part))
             return pair_w
 
-        def _bracket_phases(E, sel, ref, t):
-            phases = windowed_exp_iEt(E, 1j * t, None, None, e_ref=ref)
-            sel_r = jnp.reshape(sel, E.shape)
-            if sel_r.dtype == jnp.bool_:
-                return jnp.where(sel_r, phases, jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
-            weight = sel_r.astype(jnp.result_type(phases, sel_r))
-            return jnp.where(weight != 0.0, phases * weight, jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
-
-        def _green(psi_p, g_right, E, sel, ref, t, bounds, phases):
-            return build_G_parents(
-                psi_p, g_right if sum_layout == "face" else None,
-                phases=phases, layout=sum_layout, gemm=g_gemm,
-                k_unfold_plan=spec.k_unfold_plan, real_weights=False,
-                band_range=bounds, right=g_right if sum_layout == "axis" else None)
-
         @jax.jit
         def _kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                     E_A, mask_A, E_ref_A, E_ref_B, t_node, w_operands, kconv_tables):
@@ -2792,15 +2770,11 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
             rows_all = jax.lax.with_sharding_constraint(psi_coh_xn, NamedSharding(mesh_xy, rows_spec))
             g_right = jax.lax.with_sharding_constraint(psi_coh_yr, NamedSharding(mesh_xy, right_spec))
             left_all, right_all = projection_complete(psi_proj_xr, psi_proj_yn, mesh_xy)
-            bracket_masks, bracket_ranges, live = bracket_selectors(mask_A, selectors)
-            bracket_bounds = tuple(
-                _support_band_interval(E_A, sel, energy_windows=energy_windows, band_range=br)
-                for sel, br in zip(bracket_masks, bracket_ranges))
-            if spec.brackets is not None:
-                live = [jnp.any(hi > lo) for lo, hi in bracket_bounds]
-            bracket_phases = tuple(_bracket_phases(E_A, sel, E_ref_A, t_node) for sel in bracket_masks)
-            zero = jax.lax.with_sharding_constraint(
-                jnp.zeros((1, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
+            n_live, live_idx, live_lo, live_hi = _compact_bracket_intervals(
+                E_A, mask_A, selectors, energy_windows=energy_windows)
+            phases_all = _tau_bracket_phases(E_A, mask_A, E_ref_A, t_node)
+            accs = jax.lax.with_sharding_constraint(
+                jnp.zeros((n_br, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
             left = jnp.conj(left_all)
             output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
                 (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
@@ -2821,67 +2795,56 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
                     return conv(G_in, Gt_in, w_prep, conj_partner=conj_partner,
                                 rows=block_rows, load=g_pass, live=live_in)
 
-                if fuse_brackets:
-                    g_sharding = NamedSharding(mesh_xy, P(None, "x", None, "y", None))
-                    g_zero = jax.lax.with_sharding_constraint(
-                        jnp.zeros((n_parent, px * R, ns, n_rmu, ns), jnp.complex128), g_sharding)
-                    gs, gts = [], []
-                    for sel, bounds_b, phases_b, live_b in zip(
-                            bracket_masks, bracket_bounds, bracket_phases, live):
-                        def _do(_=None, sel=sel, bounds_b=bounds_b, phases_b=phases_b):
-                            G = _green(g_rows, g_right, E_A, sel, E_ref_A, t_node, bounds_b, phases_b)
-                            return G.G, (G.G if G.transpose is None else G.transpose)
-                        gb, gtb = _do() if live_b is None else jax.lax.cond(live_b, _do, lambda _: (g_zero, g_zero), None)
-                        gs.append(gb)
-                        gts.append(gtb)
-                    sigma_all = _call_conv(jnp.stack(gs, axis=0), jnp.stack(gts, axis=0),
-                                           conj_partner=False, live_in=rows_live)
-                    out = []
-                    for b_i, live_b in enumerate(live):
-                        sig_b = sigma_all[b_i]
-                        out.append(project.accumulate(faces, sig_b, acc=accs[b_i]) if live_b is None
-                                   else jax.lax.cond(live_b, lambda a, s=sig_b: project.accumulate(faces, s, acc=a),
-                                                     lambda a: a, accs[b_i]))
-                    return tuple(out)
+                def _eval_bracket(acc, bounds_b):
+                    G = build_G_parents(
+                        g_rows, g_right if sum_layout == "face" else None,
+                        phases=phases_all, layout=sum_layout, gemm=g_gemm,
+                        k_unfold_plan=spec.k_unfold_plan, real_weights=False,
+                        band_range=bounds_b, right=g_right if sum_layout == "axis" else None)
+                    if output_blocks == (None,):
+                        sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
+                                           live_in=rows_live)
+                        return project.accumulate(faces, sigma, acc=acc)
 
-                out = []
-                for b_i, (sel, bounds_b, phases_b) in enumerate(
-                        zip(bracket_masks, bracket_bounds, bracket_phases)):
-                    if b_i:
-                        if use_fused_w:
-                            prev, Wp, g_rows = jax.lax.optimization_barrier((tuple(out), Wp, g_rows))
-                        else:
-                            prev, w_prep, g_rows = jax.lax.optimization_barrier((tuple(out), w_prep, g_rows))
-                        out = list(prev)
+                    def _obody(total, j):
+                        bounds = jax.lax.optimization_barrier(jax.lax.dynamic_index_in_dim(
+                            output_bounds, j, 0, keepdims=False))
+                        lo_b = jnp.maximum(bounds[0], rows_live[0])
+                        live_r = jnp.stack((lo_b, jnp.maximum(lo_b, jnp.minimum(bounds[1], rows_live[1]))))
 
-                    def _add(acc, sel=sel, bounds_b=bounds_b, phases_b=phases_b,
-                             w_prep=w_prep, Wp=Wp, g_rows=g_rows):
-                        G = _green(g_rows, g_right, E_A, sel, E_ref_A, t_node, bounds_b, phases_b)
-                        if output_blocks == (None,):
+                        def _blk(total, block_rows):
+                            source_rows = jnp.asarray(x_block_rows(block_rows))
+                            stored_live = jnp.stack((jnp.sum(source_rows < live_r[0]),
+                                                     jnp.sum(source_rows < live_r[1]))).astype(jnp.int32)
                             sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
-                                               live_in=rows_live)
-                            return project.accumulate(faces, sigma, acc=acc)
+                                               block_rows=block_rows, live_in=stored_live)
+                            return project.accumulate(faces, sigma, rows=block_rows, acc=total)
+                        branches = tuple(partial(_blk, block_rows=blk) for blk in output_blocks)
+                        return jax.lax.switch(j, branches, total), None
+                    return jax.lax.scan(_obody, acc, jnp.arange(len(output_blocks), dtype=jnp.int32),
+                                        unroll=1)[0]
 
-                        def _obody(total, j):
-                            bounds = jax.lax.optimization_barrier(jax.lax.dynamic_index_in_dim(
-                                output_bounds, j, 0, keepdims=False))
-                            lo_b = jnp.maximum(bounds[0], rows_live[0])
-                            live_r = jnp.stack((lo_b, jnp.maximum(lo_b, jnp.minimum(bounds[1], rows_live[1]))))
+                if n_br == 1:
+                    bounds_0 = (live_lo[0], live_hi[0])
+                    if spec.brackets is None:
+                        return _eval_bracket(accs, bounds_0)
+                    return jax.lax.cond(
+                        n_live > 0, lambda a: _eval_bracket(a, bounds_0), lambda a: a, accs)
 
-                            def _blk(total, block_rows):
-                                source_rows = jnp.asarray(x_block_rows(block_rows))
-                                stored_live = jnp.stack((jnp.sum(source_rows < live_r[0]),
-                                                         jnp.sum(source_rows < live_r[1]))).astype(jnp.int32)
-                                sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
-                                                   block_rows=block_rows, live_in=stored_live)
-                                return project.accumulate(faces, sigma, rows=block_rows, acc=total)
-                            branches = tuple(partial(_blk, block_rows=blk) for blk in output_blocks)
-                            return jax.lax.switch(j, branches, total), None
-                        return jax.lax.scan(_obody, acc, jnp.arange(len(output_blocks), dtype=jnp.int32),
-                                            unroll=1)[0]
-                    out.append(_add(accs[b_i]) if live[b_i] is None
-                               else jax.lax.cond(live[b_i], _add, lambda a: a, accs[b_i]))
-                return tuple(out)
+                def _bracket_step(j, accs_cur):
+                    b_id, lo_b, hi_b = jax.lax.optimization_barrier((
+                        jax.lax.dynamic_index_in_dim(live_idx, j, axis=0, keepdims=False),
+                        jax.lax.dynamic_index_in_dim(live_lo, j, axis=0, keepdims=False),
+                        jax.lax.dynamic_index_in_dim(live_hi, j, axis=0, keepdims=False),
+                    ))
+                    acc_b = jax.lax.with_sharding_constraint(
+                        jax.lax.dynamic_slice_in_dim(accs_cur, b_id, 1, axis=0), partial_spec)
+                    acc_b = _eval_bracket(acc_b, (lo_b, hi_b))
+                    return jax.lax.with_sharding_constraint(
+                        jax.lax.dynamic_update_slice_in_dim(accs_cur, acc_b, b_id, axis=0),
+                        partial_spec)
+
+                return jax.lax.fori_loop(0, n_live, _bracket_step, accs)
 
             def _step(s, lo, hi, accs):
                 Wp, Wtp = _synth_window(
@@ -2893,19 +2856,16 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
                                  window_load(g_load, mesh_xy, s, lo, hi, R, ns),
                                  jnp.stack([lo, hi]).astype(jnp.int32))
 
-            accs = scan_passes(windows, _step, (zero,) * len(selectors))
+            accs = scan_passes(windows, _step, accs)
             if defer_finish:
                 if spec.brackets is None:
                     return jax.lax.with_sharding_constraint(
-                        accs[0][0], NamedSharding(mesh_xy, P(("x", "y"), None, None)))
+                        accs[0], NamedSharding(mesh_xy, P(("x", "y"), None, None)))
                 return jax.lax.with_sharding_constraint(
-                    jnp.concatenate(accs, axis=0),
-                    NamedSharding(mesh_xy, P(None, ("x", "y"), None, None)))
+                    accs, NamedSharding(mesh_xy, P(None, ("x", "y"), None, None)))
             if spec.brackets is None:
-                return finish(accs[0])
-            return jax.lax.with_sharding_constraint(
-                finish(jnp.concatenate(accs, axis=0), stacked=True),
-                NamedSharding(mesh_xy, P(None, None, "x", "y")))
+                return finish(accs)
+            return _finish_brackets(finish, accs, n_live, live_idx, n_br, n_parent, nb_sig, mesh_xy)
 
         _kernel.price = price
         return _kernel
@@ -3048,10 +3008,11 @@ def _integrate_sigma_batches(
     fence('tau.setup', sync_ranks=timing.stage_sync())
     with timing.section('tau.setup'):
         scalar_subtile = tau_kernel_factory is None
+        can_defer = scalar_subtile or bool(getattr(tau_kernel_factory, "_supports_defer_finish", False))
         spec = _sigma_window_spec(
             wfns, plan, request, omega_grid_ry, mesh_xy, brackets=brackets,
             matrix_counts=matrix_counts, scalar_subtile=scalar_subtile,
-            tau_capacity=tau_capacity)
+            tau_capacity=tau_capacity, defer_ok=can_defer)
         sigma_axis, brackets, bracketed = spec.sigma_axis, spec.brackets, spec.bracketed
         face_kwargs, k_unfold_plan = spec.face_kwargs, spec.k_unfold_plan
         spatial_shape, output_sharding = spec.spatial_shape, spec.output_sharding
@@ -3102,7 +3063,11 @@ def _integrate_sigma_batches(
                     defer_finish=defer_finish, **face_kwargs)
             return _build_scalar_synthesis_tau(spec, w_synthesis, prepared, sum_layout, meta, mesh_xy)
 
-        tau_kernel = None if scalar_subtile else tau_kernel_factory(w_synthesis, sigma_axis)
+        tau_kernel = (
+            None if scalar_subtile else
+            (tau_kernel_factory(w_synthesis, sigma_axis, defer_finish=defer_finish)
+             if getattr(tau_kernel_factory, "_supports_defer_finish", False)
+             else tau_kernel_factory(w_synthesis, sigma_axis)))
         q_pair = (None if q_wedge is None else dataclasses.replace(
             q_wedge, values=None, load=None, trs_rule="pair_transpose").with_load(mesh_xy))
         g_load = None

@@ -93,8 +93,6 @@ import argparse
 import math
 from dataclasses import dataclass, replace
 
-import numpy as np
-
 #: The positional count of ``kmeans_cli`` that asks for the rule's number.
 AUTO_COUNT = "auto"
 
@@ -304,6 +302,7 @@ def count_rule(*, L: float, B: float, n_occ: float, n_atoms: int,
 
 def _lens(k, r, R):
     """Overlap volume of two balls of radii ``r <= R`` at separation ``k``."""
+    import numpy as np
     full = 4.0 * np.pi / 3.0 * r ** 3
     kk = np.maximum(k, 1e-12)
     part = (np.pi * (R + r - kk) ** 2
@@ -345,6 +344,7 @@ def phase_space_floor(rho_left, rho_right, cell_volume: float, *,
     plus 30 tail lengths; phase-space cells are then sorted by their
     Coulomb-weighted overlap.
     """
+    import numpy as np
     rl = np.maximum(np.asarray(rho_left, dtype=np.float64).ravel(), 0.0)
     rb = np.maximum(np.asarray(rho_right, dtype=np.float64).ravel(), 0.0)
     if rl.size != rb.size or rl.size == 0:

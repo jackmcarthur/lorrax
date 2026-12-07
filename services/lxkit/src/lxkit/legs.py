@@ -399,16 +399,27 @@ def process_accelerator_leg(*, environ: Mapping[str, str] | None = None,
     return None
 
 
+_PLUGIN_NAMES_CACHE: dict[tuple[str, ...], tuple[str, ...]] = {}
+
+
 def installed_plugin_names(*, path=None) -> tuple[str, ...]:
     """Installed ``jax_plugins`` namespace entries, without importing a plugin."""
     import sys
+    roots = tuple(sys.path if path is None else path)
+    cached = _PLUGIN_NAMES_CACHE.get(roots)
+    if cached is not None:
+        return cached
     names = set()
-    for root in (sys.path if path is None else path):
+    for root in roots:
         try:
             names.update(os.listdir(os.path.join(root or ".", "jax_plugins")))
         except OSError:
             continue
-    return tuple(sorted(names))
+    out = tuple(sorted(names))
+    if len(_PLUGIN_NAMES_CACHE) >= 32:
+        _PLUGIN_NAMES_CACHE.clear()
+    _PLUGIN_NAMES_CACHE[roots] = out
+    return out
 
 
 def installed_plugin_leg(*, path=None, environ: Mapping[str, str] | None = None,

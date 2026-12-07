@@ -260,8 +260,15 @@ def _nvrtc_cuda_include() -> str:
 _NVRTC_STAGE: list = []
 
 
+def _is_node_local_path(p: str) -> bool:
+    import os
+    rp = os.path.realpath(p)
+    return (rp == "/tmp" or rp.startswith("/tmp/")
+            or rp == "/dev/shm" or rp.startswith("/dev/shm/"))
+
+
 def stage_nvrtc_headers() -> str:
-    """Copy NVRTC's header trees to node-local ``/tmp`` once per node; returns stage path or ""."""
+    """Copy NVRTC's header trees to node-local ``/tmp`` once per node (non-blocking); returns stage path or ""."""
     import os
     import threading
     if _NVRTC_STAGE:
@@ -273,14 +280,15 @@ def stage_nvrtc_headers() -> str:
     cinc = _nvrtc_cuda_include()
     if not cinc:
         return ""                                  # no libnvrtc mapped yet: try again later
+    if _is_node_local_path(cinc):
+        _NVRTC_STAGE.append("")
+        return ""                                  # headers already on local tmpfs
     user = os.environ.get("USER") or str(os.getuid())
     base = f"/tmp/lorrax-{user}/nvrtc-include/{_nvrtc_stage_key(src, cinc)}"
     _NVRTC_STAGE.append(base)
     if not os.path.exists(os.path.join(base, ".complete")):
-        ready = threading.Event()
-        threading.Thread(target=_copy_nvrtc_headers, args=(src, cinc, base, ready),
+        threading.Thread(target=_copy_nvrtc_headers, args=(src, cinc, base),
                          name="lorrax-nvrtc-headers", daemon=True).start()
-        ready.wait(timeout=1.0)
     return base
 
 
@@ -368,7 +376,8 @@ def _copy_nvrtc_headers(src: str, cinc: str, base: str, ready=None) -> None:
                 if ready is not None:
                     ready.set()  # another rank already holds the lock
                 fcntl.flock(lock, fcntl.LOCK_EX)
-            with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+            workers = min(8, max(2, os.cpu_count() or 4))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 if not (os.path.exists(os.path.join(base, ".complete"))
                         or os.path.exists(os.path.join(base, ".complete_cufftdx"))):
                     tmp = f"{base}.tmp.{socket.gethostname()}.{os.getpid()}"
@@ -887,17 +896,77 @@ def _probe_kdft_jit(x, cubin_dir: str):
       forward=np.int64(1), cubin_dir=cubin_dir)
 
 
+def _kdft_hiprtc_version() -> str:
+    """Content identity of the active hipRTC/HIP runtime on ROCm."""
+    parts: list[str] = []
+    try:
+        import ctypes
+        from ffi.common import ffi_loader
+        lib_path = ffi_loader.loaded_lib_path("ROCM")
+        if lib_path:
+            noload = getattr(ctypes, "RTLD_NOLOAD", 0)
+            lib = ctypes.CDLL(lib_path, mode=noload)
+            if hasattr(lib, "hiprtcVersion"):
+                maj, minor = ctypes.c_int(0), ctypes.c_int(0)
+                lib.hiprtcVersion.argtypes = [ctypes.POINTER(ctypes.c_int),
+                                              ctypes.POINTER(ctypes.c_int)]
+                lib.hiprtcVersion.restype = ctypes.c_int
+                if lib.hiprtcVersion(ctypes.byref(maj), ctypes.byref(minor)) == 0:
+                    parts.append(f"hiprtc={maj.value}.{minor.value}")
+    except Exception:                                               # noqa: BLE001
+        pass
+    try:
+        from lxkit import native_provider
+        for p, soname in native_provider._mapped_sonames().items():
+            if soname.startswith(("libhiprtc.so", "libamdhip64.so")):
+                parts.append(f"{soname}={native_provider._sha256(p)[:16]}")
+    except Exception:                                               # noqa: BLE001
+        pass
+    return "|".join(sorted(set(parts)))
+
+
+def _kdft_ready_stamp_payload(dev) -> dict | None:
+    """Content key ``(device_kind, hiprtc_version, liblorrax_ffi_rocm_sha256)`` or None."""
+    from ffi.common import ffi_loader
+
+    device_kind = str(getattr(dev, "device_kind", "") or "").strip()
+    if not device_kind:
+        return None
+    lib_path = ffi_loader.loaded_lib_path("ROCM")
+    if not lib_path:
+        for cand in ffi_loader._candidate_paths("ROCM"):
+            if cand.is_file():
+                lib_path = str(cand)
+                break
+    lib_sha = _file_sha256_cached(lib_path or "")
+    hiprtc_ver = _kdft_hiprtc_version()
+    if not lib_sha or not hiprtc_ver:
+        return None
+    return {
+        "schema": 1,
+        "kind": "rocm_kdft",
+        "device_kind": device_kind,
+        "hiprtc_version": hiprtc_ver,
+        "liblorrax_ffi_rocm_sha256": lib_sha,
+    }
+
+
 def _probe_kdft(mesh: Mesh) -> None:
     dev = _local_mesh_dev(mesh)
+    cubin_dir = cubin_cache_dir()
+    stamp_payload = _kdft_ready_stamp_payload(dev)
+    if _has_valid_kconv_ready_stamp(cubin_dir, stamp_payload):
+        return
     try:
         with jax.default_device(dev):
-            y = np.asarray(_probe_kdft_jit(jnp.asarray([[1.0], [0.0]], jnp.complex128), cubin_cache_dir()))
+            y = np.asarray(_probe_kdft_jit(jnp.asarray([[1.0], [0.0]], jnp.complex128), cubin_dir))
         err = "" if np.allclose(y.ravel(), [1.0, 1.0]) else f"wrong result: FFT [1, 0] -> {y.ravel().tolist()}"
     except Exception as e:  # noqa: BLE001
         err = f"{type(e).__name__}: {e}"
     if err:
         raise RuntimeError(f"GATE kdft-probe: got a kdft probe failure on {dev.device_kind}; want the "
                            f"hipRTC-built k-leading transform to compile and run; cause: {err}")
+    _write_kconv_ready_stamp(cubin_dir, stamp_payload)
 
 
 def _demote_if_any_failed(probe_fn, mesh: Mesh, down_slot: list,
@@ -907,8 +976,8 @@ def _demote_if_any_failed(probe_fn, mesh: Mesh, down_slot: list,
         why = ""
     except RuntimeError as e:
         why = str(e)
-    from jax.experimental import multihost_utils
-    if not int(np.max(multihost_utils.process_allgather(np.int32(bool(why))))):
+    from common.collectives import all_gather_processes
+    if not int(np.max(all_gather_processes(np.asarray([int(bool(why))], dtype=np.int32)))):
         return False
     down_slot[:] = [why or peer_msg]
     from common.jax_compile_cache import record_demotion
@@ -929,7 +998,6 @@ def require_kconv(mesh: Mesh, *, announce: bool = True) -> str:
         root = mathdx_root()
         for target in KCONV_TARGETS:
             _require_target(target, "CUDA")
-        stage_nvrtc_headers()
         if _demote_if_any_failed(
                 _probe_kconv_compile, mesh, _MATHDX_DOWN, "nvidia-mathdx",
                 "a peer process failed the mathdx probe compile",
@@ -1030,6 +1098,7 @@ def _probe_kconv_jit(root: str, cubin_dir: str):
     lib = ffi_loader.get_lib("CUDA")
     fn = getattr(lib, "lrx_kconv_probe_toolchain", None)
     if fn is None:
+        stage_nvrtc_headers()
         return _probe_kconv_jit_legacy(root, cubin_dir)
     dev_obj = jax.config.jax_default_device or jax.local_devices()[0]
     dev_id = int(getattr(dev_obj, "local_hardware_id", 0) or 0)
@@ -1042,46 +1111,44 @@ def _probe_kconv_jit(root: str, cubin_dir: str):
     return None
 
 
-_FFI_FILE_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_PKG_VERSION_CACHE: dict[tuple[str, int], str | None] = {}
+
+
+def _pkg_version_cached(name: str) -> str | None:
+    """Memoized ``importlib.metadata.version(name)`` (returns ``None`` when absent)."""
+    from importlib import metadata
+    key = (name, id(metadata.version))
+    if key in _PKG_VERSION_CACHE:
+        return _PKG_VERSION_CACHE[key]
+    try:
+        ver = metadata.version(name)
+    except metadata.PackageNotFoundError:
+        ver = None
+    if len(_PKG_VERSION_CACHE) >= 32:
+        _PKG_VERSION_CACHE.clear()
+    _PKG_VERSION_CACHE[key] = ver
+    return ver
 
 
 def _file_sha256_cached(path: str) -> str:
-    """SHA-256 hex digest of ``path``, memoized by ``(realpath, mtime_ns, size)``."""
-    import hashlib
-    import os
+    """SHA-256 hex digest of ``path``, sharing ``lxkit.native_provider``'s verified cache."""
     if not path:
         return ""
     try:
-        real = os.path.realpath(path)
-        st = os.stat(real)
+        from lxkit import native_provider
+        return native_provider._sha256(Path(path))
     except OSError:
         return ""
-    key = (real, int(st.st_mtime_ns), int(st.st_size))
-    hit = _FFI_FILE_SHA256_CACHE.get(key)
-    if hit is not None:
-        return hit
-    h = hashlib.sha256()
-    try:
-        with open(real, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-    except OSError:
-        return ""
-    digest = h.hexdigest()
-    _FFI_FILE_SHA256_CACHE[key] = digest
-    return digest
 
 
 def _kconv_nvrtc_version() -> str:
     """Content identity of the active NVRTC toolchain (wheel version + runtime major.minor)."""
     parts = []
     try:
-        from importlib import metadata
         for pkg in ("nvidia-cuda-nvrtc", "nvidia-cuda-nvrtc-cu13", "nvidia-cuda-nvrtc-cu12"):
-            try:
-                parts.append(f"{pkg}={metadata.version(pkg)}")
-            except metadata.PackageNotFoundError:
-                pass
+            ver = _pkg_version_cached(pkg)
+            if ver is not None:
+                parts.append(f"{pkg}={ver}")
     except Exception:                                               # noqa: BLE001
         pass
     try:
@@ -1110,7 +1177,6 @@ def _kconv_ready_stamp_payload(dev) -> dict | None:
     so the probe runs fail-safe whenever the toolchain identity is incomplete.
     """
     import os
-    from importlib import metadata
     from ffi.common import ffi_loader
 
     sm_arch = str(getattr(dev, "compute_capability", "") or "").strip()
@@ -1125,10 +1191,7 @@ def _kconv_ready_stamp_payload(dev) -> dict | None:
     lib_sha = _file_sha256_cached(lib_path or "")
     if not lib_sha:
         return None
-    try:
-        wheel = metadata.version("nvidia-mathdx")
-    except metadata.PackageNotFoundError:
-        wheel = ""
+    wheel = _pkg_version_cached("nvidia-mathdx") or ""
     hdr_sha = ""
     try:
         hdr = os.path.join(mathdx_root(), "include", "cufftdx", "cufftdx_version.hpp")
@@ -1203,11 +1266,7 @@ def _probe_kconv_compile(mesh: Mesh) -> None:
             if res is not None:
                 jax.block_until_ready(res)
     except Exception as e:  # noqa: BLE001
-        from importlib import metadata
-        try:
-            wheel = metadata.version("nvidia-mathdx")
-        except metadata.PackageNotFoundError:
-            wheel = "?"
+        wheel = _pkg_version_cached("nvidia-mathdx") or "?"
         cc = getattr(dev, "compute_capability", "?")
         raise RuntimeError(
             f"GATE mathdx-probe: got a probe compile failure on {dev.device_kind} (compute "

@@ -218,7 +218,8 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
     refs = (problem.miller, problem.live, problem.kpts, problem.kq, qpts, probe_miller)
     axes = tuple(mesh.axis_names)
     n_dev = int(mesh.devices.size)
-    key = tuple(id(r) for r in refs) + (tuple(int(x) for x in fft_grid), mesh, int(nk_pad), int(nq_pad), left, right)
+    key = tuple(id(r) for r in refs) + (
+        tuple(int(x) for x in fft_grid), mesh, int(nk_pad), int(nq), int(nq_pad), left, right)
     hit = _PROBE_TBL_CACHE.get(key)
     if hit is not None and all(a is b for a, b in zip(hit[0], refs)):
         return hit[1]
@@ -243,8 +244,6 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
     a_r = np.transpose(_flat(miller[None] - g0[:, :, None, :], grid), (1, 0, 2))  # (nk, nq, n_G)
     kps = np.arange(nk_pad, dtype=np.int32) % nk
     q_pad_idx = np.concatenate([np.arange(nq, dtype=np.int32), np.zeros(nq_pad - nq, dtype=np.int32)])
-    kinv_pad = kinv[q_pad_idx]                                      # (nq_pad, nk)
-    a_r_pad = a_r[:, q_pad_idx, :]                                  # (nk, nq_pad, n_G)
     kq_pad = np.asarray(problem.kq, np.int32)[q_pad_idx]            # (nq_pad, nk)
 
     sh = NamedSharding(mesh, PartitionSpec(axes))
@@ -255,7 +254,7 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
     il_sh = put_sh(a_l[kps]) if (dev_cl and n_dev > 1) else il_rep
     entry = (
         grid, dev_cr, dev_cl, hoist_ul,
-        kps, put_sh(kps), put_sh(kinv_pad.T[kps]), put_sh(a_r_pad[kps]),
+        kps, put_sh(kps), put_sh(kinv.T[kps]), put_sh(a_r[kps]),
         put_sh(kq_pad), put_rep(i_s), il_sh, il_rep,
     )
     _PROBE_TBL_CACHE.clear()                                        # 1-slot cache: bound HBM
@@ -264,15 +263,15 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
 
 
 # ── the sharded mesh program ─────────────────────────────────────────────────────────────────────────────────────────
-def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, pb: int, n_p: int,
+def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, nbt: int, pb: int, n_p: int,
             lb: int, nlb: int, hoist_w: bool, hoist_ul: bool, dev_cr: bool, dev_cl: bool,
             hoist_ul_blk: bool = False):
     """Jitted ``shard_map`` computing ``c_pad (nq_pad, n_p, nk, L, B)`` sharded ``by_q`` via ``lax.all_to_all``.
 
-    When ``nlb > 1`` (:func:`_blocks`), left bands are streamed in ``nlb`` blocks of ``lb`` bands so
-    large real-space boxes (e.g. CrI3 80x80x250, 144 left bands) stay strictly within device HBM.
-    When ``hoist_ul_blk`` is set, the left-band block loop sits outside ``(kp, q)`` so every left band
-    is 3D-IFFT'd once per run instead of ``nq_pad`` times.
+    Loops strictly over the ``nq`` real q-points (zero wasted FFTs/GEMMs on ``nq_pad - nq`` dummy slots),
+    padding ``out_loc`` to ``nq_pad`` along axis 1 right before ``lax.all_to_all``.  When ``nlb > 1``
+    (:func:`_blocks`), left bands are streamed in ``nlb`` blocks of ``lb`` bands so large real-space boxes
+    stay strictly within device HBM.
     """
     n_k, _, ns, ng = shapes
     (l0, l1), (r0, r1) = left, right
@@ -281,7 +280,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
     axes = tuple(mesh.axis_names)
     n_dev = int(mesh.devices.size)
     key = (id(read_psi_G), mesh, tuple(grid), tuple(shapes), tuple(left), tuple(right),
-           int(nq_pad), int(nbt), int(pb), int(n_p), int(lb), int(nlb),
+           int(nq), int(nq_pad), int(nbt), int(pb), int(n_p), int(lb), int(nlb),
            bool(hoist_w), bool(hoist_ul), bool(dev_cr), bool(dev_cl), bool(hoist_ul_blk))
     hit = _KERNEL.get(key)
     if hit is not None and hit[0] is read_psi_G:
@@ -305,7 +304,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
                     wb = jnp.zeros((pb, m_r), xi_q.dtype).at[:, i_s].add(xi_q)
                     return local_ifftn3(wb.reshape(pb, n1, n2, n3))
 
-                w_all = lax.map(_make_w_q1, xi[:, 0])               # (nq_pad, pb, n1, n2, n3)
+                w_all = lax.map(_make_w_q1, xi[:, 0])               # (nq, pb, n1, n2, n3)
             else:
                 def _make_w_q(xi_q):
                     def _make_w_b(xi_b):
@@ -314,7 +313,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
 
                     return lax.map(_make_w_b, xi_q)
 
-                w_all = lax.map(_make_w_q, xi)                      # (nq_pad, nbt, pb, n1, n2, n3)
+                w_all = lax.map(_make_w_q, xi)                      # (nq, nbt, pb, n1, n2, n3)
         else:
             w_all = None
 
@@ -322,7 +321,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
             if hoist_w:
                 def one_batch_w(w_b):
                     f = local_fftn3(w_b[:, None, None] * u_blk[None]).reshape(pb * n_blk, ns, m_r)
-                    t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * n_blk, ns * ng)
+                    t_g = jnp.take(f, ir_j, axis=-1, mode="clip").reshape(pb * n_blk, ns * ng)
                     out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
                     return (m_r * out).reshape(pb, n_blk, nb)
 
@@ -334,7 +333,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
                 wb = jnp.zeros((pb, m_r), u_blk.dtype).at[:, i_s].add(xi_jb)
                 w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
                 f = local_fftn3(w[:, None, None] * u_blk[None]).reshape(pb * n_blk, ns, m_r)
-                t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * n_blk, ns * ng)
+                t_g = jnp.take(f, ir_j, axis=-1, mode="clip").reshape(pb * n_blk, ns * ng)
                 out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
                 return (m_r * out).reshape(pb, n_blk, nb)
 
@@ -347,7 +346,7 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
 
         if hoist_ul_blk:
             # 2a. Hoist left-window IFFTs one block at a time OUTSIDE (kp, q):
-            # every left band is 3D-IFFT'd once across all q instead of nq_pad times.
+            # every left band is 3D-IFFT'd once across all q instead of nq times.
             cl_pad = (jnp.pad(cl_arg, ((0, 0), (0, nl_pad - nl), (0, 0), (0, 0)))
                       if nl_pad > nl else cl_arg)
 
@@ -379,13 +378,13 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
 
                     return lax.map(one_q_blk, (ks, ir, probe_all))
 
-                out_b = lax.map(one_kp_blk, kp_in)                  # (nk_loc, nq_pad, nbt, pb, lb, nb)
+                out_b = lax.map(one_kp_blk, kp_in)                  # (nk_loc, nq, nbt, pb, lb, nb)
                 nk_loc = out_b.shape[0]
-                return out_b.reshape(nk_loc, nq_pad, nbt * pb, lb, nb)[:, :, :n_p]
+                return out_b.reshape(nk_loc, nq, nbt * pb, lb, nb)[:, :, :n_p]
 
-            out_blks = lax.map(one_blk, jnp.arange(nlb, dtype=jnp.int32))  # (nlb, nk_loc, nq_pad, n_p, lb, nb)
+            out_blks = lax.map(one_blk, jnp.arange(nlb, dtype=jnp.int32))  # (nlb, nk_loc, nq, n_p, lb, nb)
             nk_loc = out_blks.shape[1]
-            out_loc = jnp.moveaxis(out_blks, 0, 3).reshape(nk_loc, nq_pad, n_p, nl_pad, nb)[:, :, :, :nl]
+            out_loc = jnp.moveaxis(out_blks, 0, 3).reshape(nk_loc, nq, n_p, nl_pad, nb)[:, :, :, :nl]
         else:
             # 2b. Hoist full left-window IFFTs u_l(k, L, ns, n1, n2, n3) ONCE across all q, or stream
             if hoist_ul:
@@ -435,11 +434,13 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
 
                 return lax.map(one_q, (ks, ir, probe_all))
 
-            out_loc = lax.map(one_kp, kp_in)                        # (nk_loc, nq_pad, nbt, pb, L, B)
+            out_loc = lax.map(one_kp, kp_in)                        # (nk_loc, nq, nbt, pb, L, B)
             nk_loc = out_loc.shape[0]
-            out_loc = out_loc.reshape(nk_loc, nq_pad, nbt * pb, nl, nb)[:, :, :n_p]
+            out_loc = out_loc.reshape(nk_loc, nq, nbt * pb, nl, nb)[:, :, :n_p]
 
-        # 3. Mesh all_to_all directly into by_q sharding (zero GPU-0 gather); fused k-perm + transpose
+        # 3. Pad q axis to nq_pad right before all_to_all (zero wasted FFTs/GEMMs on dummy q slots)
+        if nq_pad > nq:
+            out_loc = jnp.pad(out_loc, ((0, 0), (0, nq_pad - nq), (0, 0), (0, 0), (0, 0)))
         if n_dev > 1:
             by_q_loc = lax.all_to_all(out_loc, axes, split_axis=1, concat_axis=0, tiled=True)
         else:
@@ -507,38 +508,38 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
 
     hoist_ul = bool(hoist_ul_raw and nlb == 1)
     hoist_ul_blk = False
-    if (not hoist_ul) and dev_cl and nq_pad > 1:
+    if (not hoist_ul) and dev_cr and dev_cl and nq > 1 and n_p <= 8:
         one_blk_band_bytes = n_k * n_s * m_r * 16
         lb_h = int((_UL_BLK_HOIST_HBM_FRACTION * budget) // max(1, one_blk_band_bytes))
         if lb_h >= 1:
-            hoist_ul_blk = True
-            if lb_h < lb:
-                lb = lb_h
-                nlb = -(-nl // lb)
-                lb = -(-nl // nlb)
-                if batch is None and nbt > 1:
-                    pb_cap = max(1, int(prod_budget // max(1, lb * n_s * m_r * 16)))
-                    nbt = -(-n_p // min(pb_cap, n_p))
-                    pb = -(-n_p // nbt)
+            lb_cand = min(lb, lb_h)
+            nlb_cand = -(-nl // lb_cand)
+            if nlb_cand <= 2:
+                hoist_ul_blk = True
+                if lb_cand < lb:
+                    lb = -(-nl // nlb_cand)
+                    nlb = nlb_cand
+                    if batch is None and nbt > 1:
+                        pb_cap = max(1, int(prod_budget // max(1, lb * n_s * m_r * 16)))
+                        nbt = -(-n_p // min(pb_cap, n_p))
+                        pb = -(-n_p // nbt)
 
     shard_cl = bool((hoist_ul or hoist_ul_blk) and dev_cl)
     il_arg = il_sh if (shard_cl and n_dev > 1) else il_rep
 
-    xi_b = np.zeros((nq_pad, nbt * pb, ng), np.complex128)
-    xi_b[:nq, :n_p] = xi
-    if nq_pad > nq:
-        xi_b[nq:] = xi_b[0:1]
+    xi_b = np.zeros((nq, nbt * pb, ng), np.complex128)
+    xi_b[:, :n_p] = xi
 
-    w_bytes = nq_pad * nbt * pb * m_r * 16
+    w_bytes = nq * nbt * pb * m_r * 16
     hoist_w = w_bytes <= int(_W_HOIST_HBM_FRACTION * budget)
 
     rep = NamedSharding(mesh, PartitionSpec())
-    xi_d = device_put_process_local(xi_b.reshape(nq_pad, nbt, pb, ng), rep)
+    xi_d = device_put_process_local(xi_b.reshape(nq, nbt, pb, ng), rep)
     cr_arg, cl_arg = _get_probe_c_dev(
         problem, mesh, kps, kps_d, n_k, nk_pad, left, right, n_s, n_g_sph, dev_cr, shard_cl, dev_cl)
 
     f = _kernel(problem.read_psi_G, mesh, grid, (n_k, n_band, n_s, n_g_sph), left, right,
-                nq_pad, nbt, pb, n_p, lb, nlb, hoist_w, hoist_ul, dev_cr, dev_cl,
+                nq, nq_pad, nbt, pb, n_p, lb, nlb, hoist_w, hoist_ul, dev_cr, dev_cl,
                 hoist_ul_blk=hoist_ul_blk)
     c_pad = f(kps_d, kinv_d, ar_d, kq_d, xi_d, is_d, il_arg, cr_arg, cl_arg)
     if nq_pad == nq:

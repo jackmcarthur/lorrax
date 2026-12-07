@@ -99,62 +99,82 @@ WHO CALLS WHAT
 
 from __future__ import annotations
 
-from vcoul.base import (
-    CoulombKernel,
-    HeadSlotTable,
-    SysDim,
-    get_kernel,
-    head_slot_table,
-    v_qG_single,
-    v_qG_table,
-)
-from vcoul.bgw_parity import BGWVcoulTable, fill_v_grid_for_q, read_bgw_vcoul
-from vcoul.box_0d import Box0D
-from vcoul.box_fft import compute_vcoul_box
-from vcoul.bulk_3d import Bulk3D
-from vcoul.geometry import CoulombGeometry
-from vcoul.resolvent_head import scalar_resolvent_head
-from vcoul.long_range import (LRChannels, inscribed_radius, lr_channels,
-                              lr_kernel, ws_shift)
-from vcoul.quadrature import (
-    GAUSS_LEGENDRE_INTERVAL_PROVENANCE,
-    gauss_legendre_interval,
-)
-from vcoul.minibz import (
-    COULOMB_GAUGE_TT_SIGN,
-    SlabMinibzPhotonReceipt,
-    apply_transverse_projector,
-    transverse_projector,
-    build_miniBZ_dq_cart,
-    build_v_head_miniBZ_fn_3d,
-    minibz_average,
-    minibz_cell_affine,
-    minibz_frac_to_cart,
-    minibz_inscribed_sphere_r2,
-    minibz_moment_tensor,
-    minibz_voronoi_batches,
-    minibz_coulomb_moment,
-    iter_minibz_photon_samples,
-    bulk_photon_D_raw,
-    slab_minibz_graded_photon_cubature,
-    slab_minibz_photon_cubature,
-    validate_slab_minibz_photon_receipt,
-    sample_minibz_qpoints,
-    wrap_points_to_voronoi,
-)
-from vcoul.slab_2d import Q0_RULE_EXACT, Slab2D, SlabQ0Certificate
-from vcoul.sphere import (
-    bare_coulomb_sphere_indices,
-    bare_coulomb_sphere_mask,
-    fft_box_miller,
-)
+import importlib
 
-#: The bare-3D mini-BZ kernel.  Underscore-private by history (it is
-#: ``Common/minibzaverage.f90``'s inner expression, not a public formula)
-#: but it has a real cross-package consumer — ``bse.vq_interp`` builds the
-#: 2D slab per-Q exchange head with ``kind="slab_lr"`` — so it is on the
-#: public API rather than reached for through a submodule.
-from vcoul.minibz import _minibz_kernel_bare
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # geometry
+    "CoulombGeometry": ("vcoul.geometry", "CoulombGeometry"),
+    # dispatch + the v(q+G) driver
+    "SysDim": ("vcoul.base", "SysDim"),
+    "CoulombKernel": ("vcoul.base", "CoulombKernel"),
+    "get_kernel": ("vcoul.base", "get_kernel"),
+    "v_qG_table": ("vcoul.base", "v_qG_table"),
+    "v_qG_single": ("vcoul.base", "v_qG_single"),
+    "HeadSlotTable": ("vcoul.base", "HeadSlotTable"),
+    "head_slot_table": ("vcoul.base", "head_slot_table"),
+    # long-range channels (W densification)
+    "LRChannels": ("vcoul.long_range", "LRChannels"),
+    "lr_channels": ("vcoul.long_range", "lr_channels"),
+    "lr_kernel": ("vcoul.long_range", "lr_kernel"),
+    "ws_shift": ("vcoul.long_range", "ws_shift"),
+    "inscribed_radius": ("vcoul.long_range", "inscribed_radius"),
+    "Bulk3D": ("vcoul.bulk_3d", "Bulk3D"),
+    "Slab2D": ("vcoul.slab_2d", "Slab2D"),
+    "Box0D": ("vcoul.box_0d", "Box0D"),
+    # the slab q->0 cell-average rule
+    "Q0_RULE_EXACT": ("vcoul.slab_2d", "Q0_RULE_EXACT"),
+    "SlabQ0Certificate": ("vcoul.slab_2d", "SlabQ0Certificate"),
+    # standalone host quadrature owner
+    "GAUSS_LEGENDRE_INTERVAL_PROVENANCE": ("vcoul.quadrature", "GAUSS_LEGENDRE_INTERVAL_PROVENANCE"),
+    "gauss_legendre_interval": ("vcoul.quadrature", "gauss_legendre_interval"),
+    # mini-BZ sampling / averaging (includes _minibz_kernel_bare for bse.vq_interp)
+    "COULOMB_GAUGE_TT_SIGN": ("vcoul.minibz", "COULOMB_GAUGE_TT_SIGN"),
+    "SlabMinibzPhotonReceipt": ("vcoul.minibz", "SlabMinibzPhotonReceipt"),
+    "apply_transverse_projector": ("vcoul.minibz", "apply_transverse_projector"),
+    "transverse_projector": ("vcoul.minibz", "transverse_projector"),
+    "wrap_points_to_voronoi": ("vcoul.minibz", "wrap_points_to_voronoi"),
+    "minibz_voronoi_batches": ("vcoul.minibz", "minibz_voronoi_batches"),
+    "sample_minibz_qpoints": ("vcoul.minibz", "sample_minibz_qpoints"),
+    "minibz_inscribed_sphere_r2": ("vcoul.minibz", "minibz_inscribed_sphere_r2"),
+    "minibz_coulomb_moment": ("vcoul.minibz", "minibz_coulomb_moment"),
+    "minibz_average": ("vcoul.minibz", "minibz_average"),
+    "minibz_moment_tensor": ("vcoul.minibz", "minibz_moment_tensor"),
+    "_minibz_kernel_bare": ("vcoul.minibz", "_minibz_kernel_bare"),
+    "iter_minibz_photon_samples": ("vcoul.minibz", "iter_minibz_photon_samples"),
+    "scalar_resolvent_head": ("vcoul.resolvent_head", "scalar_resolvent_head"),
+    "bulk_photon_D_raw": ("vcoul.minibz", "bulk_photon_D_raw"),
+    "slab_minibz_photon_cubature": ("vcoul.minibz", "slab_minibz_photon_cubature"),
+    "slab_minibz_graded_photon_cubature": ("vcoul.minibz", "slab_minibz_graded_photon_cubature"),
+    "validate_slab_minibz_photon_receipt": ("vcoul.minibz", "validate_slab_minibz_photon_receipt"),
+    "build_miniBZ_dq_cart": ("vcoul.minibz", "build_miniBZ_dq_cart"),
+    "build_v_head_miniBZ_fn_3d": ("vcoul.minibz", "build_v_head_miniBZ_fn_3d"),
+    "minibz_frac_to_cart": ("vcoul.minibz", "minibz_frac_to_cart"),
+    "minibz_cell_affine": ("vcoul.minibz", "minibz_cell_affine"),
+    # the sphere predicate
+    "fft_box_miller": ("vcoul.sphere", "fft_box_miller"),
+    "bare_coulomb_sphere_mask": ("vcoul.sphere", "bare_coulomb_sphere_mask"),
+    "bare_coulomb_sphere_indices": ("vcoul.sphere", "bare_coulomb_sphere_indices"),
+    # 0-D cell box
+    "compute_vcoul_box": ("vcoul.box_fft", "compute_vcoul_box"),
+    # BGW parity
+    "BGWVcoulTable": ("vcoul.bgw_parity", "BGWVcoulTable"),
+    "read_bgw_vcoul": ("vcoul.bgw_parity", "read_bgw_vcoul"),
+    "fill_v_grid_for_q": ("vcoul.bgw_parity", "fill_v_grid_for_q"),
+}
+
+
+def __getattr__(name: str):
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is not None:
+        mod_name, attr_name = spec
+        val = getattr(importlib.import_module(mod_name), attr_name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 __all__ = [
     # geometry

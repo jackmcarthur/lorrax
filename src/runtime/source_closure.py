@@ -345,8 +345,10 @@ def _refuse_loaded_stale_service(
 
 
 def _find_origin(module: str, search_path: MutableSequence[str]) -> Path:
-    importlib.invalidate_caches()
     found = machinery.PathFinder.find_spec(module, list(search_path))
+    if found is None:
+        importlib.invalidate_caches()
+        found = machinery.PathFinder.find_spec(module, list(search_path))
     if found is None:
         raise SourceClosureError(
             f"declared service import package {module!r} cannot be found")
@@ -392,7 +394,10 @@ def _seal_source(
         # roots, then insert each selected lexical path once at the front.
         if real not in selected_real:
             retained.append(item)
-    search_path[:] = [str(spec.source_dir) for spec in specs] + retained
+    new_path = [str(spec.source_dir) for spec in specs] + retained
+    if list(search_path) != new_path:
+        search_path[:] = new_path
+        importlib.invalidate_caches()
 
     accepted = []
     for spec in specs:
@@ -486,7 +491,6 @@ def _seal_installed(
     search_path: MutableSequence[str],
 ) -> SourceClosureReceipt:
     specs = _installed_service_specs()
-    providers = metadata.packages_distributions()
     accepted = []
     for spec in specs:
         try:
@@ -497,15 +501,14 @@ def _seal_installed(
                 f"{spec.distribution!r}, but it is not installed") from exc
         origin = _find_origin(spec.module, search_path)
         top_level = spec.module.split(".", 1)[0]
-        named_providers = {
-            _canonical_distribution(item)
-            for item in providers.get(top_level, ())
-        }
-        if named_providers and spec.distribution not in named_providers:
-            raise SourceClosureError(
-                f"installed service package {spec.module!r} is provided by "
-                f"{sorted(named_providers)}, not declared distribution "
-                f"{spec.distribution!r}; actual={origin}")
+        raw_top = service_dist.read_text("top_level.txt")
+        if raw_top:
+            declared_top = {line.strip() for line in raw_top.splitlines() if line.strip()}
+            if declared_top and top_level not in declared_top:
+                raise SourceClosureError(
+                    f"installed service distribution {spec.distribution!r} "
+                    f"declares top-level packages {sorted(declared_top)}, not "
+                    f"{spec.module!r}; actual={origin}")
         if not _distribution_owns_origin(service_dist, origin):
             raise SourceClosureError(
                 f"installed service package {spec.module!r} resolved to "

@@ -1296,11 +1296,48 @@ def _mask_band_sigma_sharded(sigma_kij, wfns, mesh_xy: Mesh):
     return _mask_band_sigma_program(mesh_xy, nb)(sigma_kij)
 
 
-def _band_sigma_host(sigma_kij, wfns):
-    """A static Σ ``(nk, carrier, carrier)`` on the host, cut to the QP window."""
-    from common.collectives import gather_to_host
+@lru_cache(maxsize=16)
+def _band_diag_extract_program(mesh_xy: Mesh, nb_sigma: int):
+    """Extract only the ``(nk, nb_sigma)`` band diagonal on device (zero O(nk*nb^2) gather)."""
+    from jax import shard_map
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    nb = int(nb_sigma)
+    if px == py:
+        diag_slots = band_diagonal_slots(mesh_xy, 3)
+
+        def _extract(op):
+            return jnp.sum(diag_slots(op), axis=-1)[:, :nb]
+    else:
+        def _extract_local(tile):
+            ix = jax.lax.axis_index("x")
+            iy = jax.lax.axis_index("y")
+            lm, ln = tile.shape[1], tile.shape[2]
+            r = ix * lm + jnp.arange(lm)
+            c = iy * ln + jnp.arange(ln)
+            diag_piece = jnp.sum(
+                jnp.where((r[:, None] == c[None, :])[None, :, :], tile,
+                          jnp.zeros((), tile.dtype)),
+                axis=-1)
+            return jax.lax.psum(diag_piece, "y")  # exact-reduce: one y owner per diagonal element
+        _sm = shard_map(_extract_local, mesh=mesh_xy,
+                        in_specs=P(None, "x", "y"), out_specs=P(None, "x"),
+                        check_vma=False)
+
+        def _extract(op):
+            return _sm(op)[:, :nb]
+    return jax.jit(_extract, out_shardings=NamedSharding(mesh_xy, P()))
+
+
+def _band_sigma_diag_host(op, wfns, mesh_xy: Mesh) -> np.ndarray:
+    """Transfer only the ``(nk, nb_sigma)`` band diagonal of a 2-D sharded static Σ to host."""
     nb = int(wfns.slices.nb_sigma)
-    return np.asarray(gather_to_host(sigma_kij), dtype=np.complex128)[:, :nb, :nb]
+    return np.asarray(jax.device_get(_band_diag_extract_program(mesh_xy, nb)(op)),
+                      dtype=np.complex128)
+
+
+def _diag_to_compat_cube(diags: np.ndarray) -> np.ndarray:
+    """Zero-copy ``(n_br, nk, nb, nb)`` view whose diagonal ``bkii->bki`` is ``diags``."""
+    return np.broadcast_to(diags[..., None], (*diags.shape, diags.shape[-1]))
 
 
 def _invalid_static_coh_by_bracket(
@@ -1311,7 +1348,9 @@ def _invalid_static_coh_by_bracket(
     mesh_xy: Mesh,
     brackets,
     q_wedge=None,
-) -> np.ndarray:
+    *,
+    return_total: bool = False,
+):
     """The static-limit term's OWN band-count series, one point per bracket.
 
     WHY THIS EXISTS — THE ONE PLACE THE PPM-ONLY GUARD CANNOT REACH.
@@ -1339,21 +1378,30 @@ def _invalid_static_coh_by_bracket(
 
     IT IS FREE, WHICH IS WHY IT CAN BE ON BY DEFAULT.  ``G_RI`` is a plain band
     sum, so the brackets PARTITION it the same way they partition Σ_c, and
-    ``n_brk`` contractions over disjoint sub-ranges cost the same total flops
-    as the one contraction over the whole range that runs anyway.  The price is
-    one extra pass of the COH channel, not ``n_brk`` extra passes.
+    ``n_brk`` contractions over disjoint sub-ranges sum on device to the full
+    COH matrix (zero redundant full-COH pass!) while transferring only the
+    ``(n_brk, nk, nb_sigma)`` band diagonals to host (zero full-cube gather).
 
-    Returns the replicated host tensor ``(n_brk, nk, nb_sigma, nb_sigma)`` in
-    Ry, holding the DISJOINT per-bracket contributions — the caller cumulates
-    them to get Σ_COH at each of the plan's band counts, in the same order and
-    by the same rule that turns the Σ_c brackets into band counts.
+    With ``return_total=True``, returns ``(diags_host, coh_total_sharded)`` where
+    ``diags_host`` has shape ``(n_brk, nk, nb_sigma)`` in Ry and ``coh_total_sharded``
+    is the 2-D sharded sum of all disjoint brackets on device.  Otherwise returns
+    a zero-copy ``(n_brk, nk, nb_sigma, nb_sigma)`` diagonal-compatible view in Ry.
     """
     _, sigma_coh, W_static = _invalid_static_kernels(
         wfns, Wc0_q, invalid_mask, meta, mesh_xy, q_wedge)
-    out = [_band_sigma_host(sigma_coh(wfns, W_static, None,
-                                      ri_bands=(int(lo), int(hi))), wfns)
-           for lo, hi in brackets]
-    return np.stack(out, axis=0)
+    diags = []
+    coh_total = None
+    for lo, hi in brackets:
+        coh_b = _mask_band_sigma_sharded(
+            sigma_coh(wfns, W_static, None, ri_bands=(int(lo), int(hi))),
+            wfns, mesh_xy)
+        diags.append(_band_sigma_diag_host(coh_b, wfns, mesh_xy))
+        if return_total:
+            coh_total = coh_b if coh_total is None else (coh_total + coh_b)
+    diags_arr = np.stack(diags, axis=0)
+    if return_total:
+        return diags_arr, coh_total
+    return _diag_to_compat_cube(diags_arr)
 
 
 # ---------------------------------------------------------------------------
@@ -1642,20 +1690,40 @@ def compute_sigma_c_ppm_omega_grid(
             populations if internal is None else internal.weights(populations),
             meta, enk_full.shape)
     if invalid_static and n_invalid:
-        sigma_static_host = _compute_invalid_static_sigma(
-            wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
-            occupation_state=occupation_state, q_wedge=ppm.q_wedge,
-            coulomb_hole=internal is None or internal.coulomb_hole)
+        want_coh = internal is None or internal.coulomb_hole
+        if plan.n_brackets > 1 and want_coh:
+            # Compute SX once and the disjoint bracket COHs once: sum brackets on
+            # device for sigma_static = sx + sum_b coh_b (1x COH instead of 4x!) and
+            # transfer only the (n_br, nk, nb_sig) band diagonals to host.
+            sx = _compute_invalid_static_sigma(
+                wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
+                occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                coulomb_hole=False)
+            coh_out = _invalid_static_coh_by_bracket(
+                wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
+                plan.bounds, q_wedge=ppm.q_wedge, return_total=True)
+            if isinstance(coh_out, tuple):
+                coh_diags, coh_total = coh_out
+                sigma_static_host = sx + coh_total
+                static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+            else:
+                sigma_static_host = sx
+                static_coh_at_counts = np.cumsum(coh_out, axis=0)
+        else:
+            sigma_static_host = _compute_invalid_static_sigma(
+                wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
+                occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                coulomb_hole=want_coh)
+            if plan.n_brackets > 1:
+                static_coh_at_counts = np.cumsum(
+                    _invalid_static_coh_by_bracket(
+                        wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
+                        plan.bounds, q_wedge=ppm.q_wedge),
+                    axis=0)
         max_static_ry = float(jax.device_get(jnp.max(jnp.abs(sigma_static_host))))
         log.debug(
             "  PPM invalid modes -> static COHSEX: max|Sigma_static| = "
             f"{max_static_ry * RYD_TO_EV:.4f} eV")
-        if plan.n_brackets > 1:
-            static_coh_at_counts = np.cumsum(
-                _invalid_static_coh_by_bracket(
-                    wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
-                    plan.bounds, q_wedge=ppm.q_wedge),
-                axis=0)
 
     if consume_ppm:
         # All invalid-static/bracket readers have completed before Wc0 dies.

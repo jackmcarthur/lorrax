@@ -589,3 +589,95 @@ def test_refine_default_is_auto_and_none_is_main():
     top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
     names = [a.name for n in top for a in n.names] + [n.module or "" for n in top if isinstance(n, ast.ImportFrom)]
     assert not any("refine" in name for name in names)          # the stage is imported only inside its branch
+
+
+def test_w19_roofline_gather_bucket_fused_q_and_nondiv_probes(monkeypatch):
+    """Regression guard for Wave 19.6 roofline fixes:
+      1. ``_gather_2d_5d`` under ``jax.vmap`` uses compact 1D ``(B, M, 1)`` gather indices (zero 5D index tensor).
+      2. ``_bucket_m`` maps 392/408 -> 448 and 2187 -> 2240; CrI3 40/80 GB gets ``stream_k=False``, ``cache_t=True``,
+         and ``k_blk=1`` pure 2D ``zgemm`` in ``_eval_psi_all``.
+      3. Single-q fused ``_fast_q_loop`` with disjoint ``t_occ``/``t_vir`` matches ``cache_t=False`` to < 1e-13.
+      4. ``project_probes`` with ``nq % n_dev != 0`` (3 on 2 devs, 5 on 4 devs) matches ``brute_couplings`` and
+         never enables ``hoist_ul_blk`` when ``not dev_cr`` (reads each ``kp`` once, not ``nlb`` times).
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec
+    from centroid import refine_objective as ro
+    from centroid import refine_probes as rp
+
+    jax.config.update("jax_enable_x64", True)
+
+    # (1) Zero 5D index tensor in vmap(_gather_2d_5d)
+    g_sds = jax.ShapeDtypeStruct((64, 3, 2, 2, 448, 448), jnp.complex128)
+    p_sds = jax.ShapeDtypeStruct((64, 448), jnp.int32)
+    hlo_g = jax.jit(jax.vmap(ro._gather_2d_5d)).lower(g_sds, p_sds).as_text()
+    assert "iota" not in hlo_g and "448x448x5" not in hlo_g and "tensor<64x448x1xi32>" in hlo_g
+
+    # (2) _bucket_m + CrI3 40GB/80GB policy + k_blk=1 pure 2D zgemm
+    assert ro._bucket_m(392) == 448 and ro._bucket_m(408) == 448
+    assert ro._bucket_m(2187) == 2240 and ro._bucket_m(4224) == 4224
+    bud_40, bud_80 = int(35.2e9), int(70.4e9)
+    plan_c = ro._window_plan((0, 144), (0, 1018), 130)
+    assert not ro._should_stream_k(9, plan_c.n_u, 2, 2240, bud_40, "auto")
+    assert 9 * 144 * 16 * 2 * 2240 * 16 * 2 <= int(0.12 * bud_40)
+    psi_c = (
+        jax.ShapeDtypeStruct((3, 1018, 2, 76533), jnp.complex128),
+        jax.ShapeDtypeStruct((3, 76533, 3), jnp.int32),
+        jax.ShapeDtypeStruct((3, 76533), jnp.bool_),
+        jax.ShapeDtypeStruct((3, 3), jnp.float64),
+    )
+    hlo_eval = jax.jit(lambda p, r, l: ro._eval_psi_all(p, r, l, (20, 20, 60), budget=bud_80)[0]).lower(
+        psi_c, jax.ShapeDtypeStruct((2240, 3), jnp.int32), jax.ShapeDtypeStruct((3,), jnp.int32)).as_text()
+    assert "tensor<2036x2240xcomplex<f64>>" in hlo_eval and "tensor<2x2036x2240xcomplex<f64>>" not in hlo_eval
+
+    # (3) Single-q fused scan cache_t=True vs cache_t=False parity (< 1e-13)
+    four = _mesh((2, 2))
+    two = _mesh((1, 2))
+    s = _system()
+    probe_miller, xi = complete_probes()
+    c_exact = brute_couplings(xi, probe_miller)
+    rows = _general_rows(n_points=18, seed=17)
+    rep = NamedSharding(four, PartitionSpec())
+    r_d = ro.device_put_process_local(rows.astype(np.int32), rep)
+    l_d = ro.device_put_process_local(np.asarray(FINE, np.int32), rep)
+    prob = _problem(c_exact)._replace(ridge_rel=1e-4)
+    plan = ro._window_plan(prob.left, prob.right, prob.n_occ)
+    psi_pack, g_bounds, (nb_i, ns_i, _) = ro._resident(prob, four)
+    kq_d, kinv_d, _, _, c_kf_d, w_d, _ = ro._q_side(prob, four)
+    p_t = ro._program_full(four, 8, 8, plan, 1e-4, g_bounds, "q", False, False, nb_i, ns_i, 8, 2.0, 16 << 20, budget=1 << 34)
+    p_f = ro._program_full(four, 8, 8, plan, 1e-4, g_bounds, "q", False, False, nb_i, ns_i, 8, 2.0, 16 << 20, budget=1)
+    o_t = [np.asarray(a.addressable_data(0)) for a in p_t(r_d, l_d, psi_pack, kq_d, kinv_d, c_kf_d, w_d)]
+    o_f = [np.asarray(a.addressable_data(0)) for a in p_f(r_d, l_d, psi_pack, kq_d, kinv_d, c_kf_d, w_d)]
+    for k_i in range(3):
+        assert abs(float(o_t[k_i]) - float(o_f[k_i])) < 1e-13
+    np.testing.assert_allclose(o_t[3], o_f[3], rtol=1e-13, atol=1e-13)
+
+    # (4) project_probes nq % n_dev != 0 (nq=3 on 2 devs, nq=5 on 4 devs) & dev_cr=False reads once per kp
+    flat = np.ravel_multi_index((probe_miller % np.array(BOX)).T, BOX)
+    sqrt_v = np.sqrt(np.stack(s.vq)[:, flat])
+    for nq_t, m_t in ((3, two), (5, four)):
+        qs = list(range(nq_t))
+        xi_q = rp.draw_probes(sqrt_v[qs], n_random=7, n_det=1, seed=5)
+        want = brute_couplings(xi_q, probe_miller, qs)
+        got = rp.project_probes(_problem(None, qs), s.kpts[qs], probe_miller, xi_q, fft_grid=BOX, mesh=m_t)
+        assert got.shape == want.shape
+        np.testing.assert_allclose(np.asarray(got), want, atol=1e-12 * np.abs(want).max())
+
+    reads: list[int] = []
+    prob_r = _problem(None, [0, 1, 2, 3, 4])._replace(read_psi_G=lambda k: (reads.append(int(k)), s.psi[int(k)])[1])
+    xi_5 = rp.draw_probes(sqrt_v[:5], n_random=7, n_det=1, seed=9)
+    want_5 = brute_couplings(xi_5, probe_miller, [0, 1, 2, 3, 4])
+    monkeypatch.setattr(rp, "_CR_DEV_HBM_FRACTION", 0.0)
+    monkeypatch.setattr(rp, "_blocks", lambda nl_, nq_, ns_, m_r_, n_p_: (2, -(-nl_ // 2), 4, -(-n_p_ // 4)))
+    rp._KERNEL.clear()
+    rp._PROBE_TBL_CACHE.clear()
+    rp._PROBE_C_CACHE.clear()
+    jax.block_until_ready(rp.project_probes(prob_r, s.kpts[:5], probe_miller, xi_5, fft_grid=BOX, mesh=four))
+    reads.clear()
+    got_5 = rp.project_probes(prob_r, s.kpts[:5], probe_miller, xi_5, fft_grid=BOX, mesh=four)
+    np.testing.assert_allclose(np.asarray(got_5), want_5, atol=1e-12 * np.abs(want_5).max())
+    assert len(reads) == len(s.kpts)
+    rp._KERNEL.clear()
+    rp._PROBE_TBL_CACHE.clear()
+    rp._PROBE_C_CACHE.clear()

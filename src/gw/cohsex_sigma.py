@@ -581,12 +581,17 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         layout=layout, gemm=g_plan)
         return _project_bands(wfns, _convolve(G_occ, W_q, 1.0))
 
-    @partial(jax.jit, static_argnames=("ri_bands",))
-    def sigma_coh(wfns, W_q, V_q, *, ri_bands=None):
-        s = wfns.slices
-        bands = (s.sigma_sum if ri_bands is None
-                 else slice(int(ri_bands[0]), int(ri_bands[1])))
-        G_ri = build_G(wfns.psi_mun, wfns.psi_nmu, phases=wfns.band_mask(bands),
+    from common.collectives import device_put_process_local_cached
+    _rep_sh = NamedSharding(mesh_xy, P())
+
+    @jax.jit
+    def sigma_coh(wfns, W_q, V_q, band_lo, band_hi):
+        nb_e = int(wfns.enk.shape[1])
+        idx = jnp.arange(nb_e, dtype=jnp.int32)
+        mask = jnp.broadcast_to(((idx >= band_lo) & (idx < band_hi))[None, :],
+                                wfns.enk.shape)
+        G_ri = build_G(wfns.psi_mun, wfns.psi_nmu, phases=mask,
+                       band_range=(band_lo, band_hi),
                        real_weights=True, layout=layout, gemm=g_plan)
         return _project_bands(wfns, _convolve(G_ri, _hole_interaction(W_q, V_q), -0.5))
 
@@ -597,7 +602,15 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         return sigma_sx(wfns, Gij, _convolve.warmed(W_q))
 
     def warmed_coh(wfns, W_q, V_q, *, ri_bands=None):
-        return sigma_coh(wfns, _convolve.warmed(W_q), V_q, ri_bands=ri_bands)
+        s = wfns.slices
+        bands = (s.sigma_sum if ri_bands is None
+                 else slice(int(ri_bands[0]), int(ri_bands[1])))
+        nb_e = int(wfns.enk.shape[1])
+        lo_i = max(0, min(nb_e, int(bands.start or 0)))
+        hi_i = max(lo_i, min(nb_e, nb_e if bands.stop is None else int(bands.stop)))
+        lo = device_put_process_local_cached(np.int32(lo_i), _rep_sh)
+        hi = device_put_process_local_cached(np.int32(hi_i), _rep_sh)
+        return sigma_coh(wfns, _convolve.warmed(W_q), V_q, lo, hi)
 
     return warmed_sx, warmed_coh
 

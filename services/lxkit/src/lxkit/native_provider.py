@@ -53,6 +53,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,12 +119,18 @@ class BundleAttestation:
 
 
 _RACY_NS = 50_000_000  # 50 ms: wider than Linux coarse timer tick (~4-10 ms)
+_DISK_SHA_MIN_BYTES = 1 << 20  # 1 MiB: cache large native .so libs, skip tiny test files
+_DISK_SHA_MAX_ENTRIES = 512
+_SHA_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SHA_LOCK = threading.Lock()
 _SHA256_CACHE: dict[tuple[str, int, int, int, int, int], str] = {}
+_DISK_SHA_CACHE: dict[str, str] = {}
+_DISK_SHA_LOADED = False
 _BUNDLE_CACHE: dict[tuple[str, int], tuple[tuple[tuple[Path, tuple], ...], BundleAttestation]] = {}
 
 
 def _stat_sig(path: Path) -> tuple[str, int, int, int, int, int] | None:
-    """Non-racy stat identity for in-process file digest/manifest caches.
+    """Non-racy stat identity for in-process and node-local file digest/manifest caches.
 
     Returns ``None`` inside the racy window after a write/chmod so rapid
     same-size in-place overwrites within a single kernel timer tick never
@@ -136,26 +143,171 @@ def _stat_sig(path: Path) -> tuple[str, int, int, int, int, int] | None:
             st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def _sha256(path: Path) -> str:
+def _sig_key(sig: tuple[str, int, int, int, int, int]) -> str:
+    return f"{sig[0]}\0{sig[1]}\0{sig[2]}\0{sig[3]}\0{sig[4]}\0{sig[5]}"
+
+
+def _disk_sha_cache_path() -> Path | None:
+    """User-private node-local SHA-256 cache under ``/tmp/lorrax-<uid>/``, or None."""
+    if not sys.platform.startswith("linux") or not hasattr(os, "getuid"):
+        return None
+    try:
+        uid = os.getuid()
+        base = Path(f"/tmp/lorrax-{uid}")
+        if base.is_symlink():
+            return None
+        if not base.exists():
+            base.mkdir(mode=0o700, exist_ok=True)
+        st = base.lstat()
+        if st.st_uid != uid or not os.path.isdir(base):
+            return None
+        return base / "native_sha256_v1.json"
+    except OSError:
+        return None
+
+
+def _read_disk_sha_file(path: Path) -> dict[str, str]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(doc, dict) or doc.get("schema") != 1:
+            return {}
+        entries = doc.get("entries")
+        if not isinstance(entries, dict):
+            return {}
+        return {k: v for k, v in entries.items()
+                if isinstance(k, str) and isinstance(v, str) and _SHA_HEX_RE.match(v)}
+    except (OSError, ValueError):
+        return {}
+
+
+def _ensure_disk_sha_loaded() -> None:
+    global _DISK_SHA_LOADED
+    if _DISK_SHA_LOADED:
+        return
+    cache_path = _disk_sha_cache_path()
+    data = _read_disk_sha_file(cache_path) if cache_path is not None else {}
+    with _SHA_LOCK:
+        if not _DISK_SHA_LOADED:
+            _DISK_SHA_CACHE.update(data)
+            _DISK_SHA_LOADED = True
+
+
+def _flush_disk_sha_entries(updates: Mapping[str, str]) -> None:
+    if not updates:
+        return
+    cache_path = _disk_sha_cache_path()
+    if cache_path is None:
+        return
+    try:
+        import fcntl
+        lock_path = cache_path.with_suffix(".lock")
+        with open(lock_path, "a", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX)
+            merged = _read_disk_sha_file(cache_path)
+            merged.update(updates)
+            if len(merged) > _DISK_SHA_MAX_ENTRIES:
+                items = list(merged.items())[-_DISK_SHA_MAX_ENTRIES:]
+                merged = dict(items)
+            tmp = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            try:
+                tmp.write_text(
+                    json.dumps({"schema": 1, "entries": merged}, separators=(",", ":")),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, cache_path)
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    except (ImportError, OSError):
+        pass
+
+
+def _digest_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+        h = hashlib.sha256()
+        for block in iter(lambda: fh.read(4 * 1024 * 1024), b""):
+            h.update(block)
+        return h.hexdigest()
+
+
+def _sha256(path: Path, *, _persist: bool = True) -> str:
     try:
         sig = _stat_sig(path)
     except OSError:
         sig = None
     if sig is not None:
-        hit = _SHA256_CACHE.get(sig)
+        with _SHA_LOCK:
+            hit = _SHA256_CACHE.get(sig)
         if hit is not None:
             return hit
-    with path.open("rb") as fh:
-        if hasattr(hashlib, "file_digest"):
-            digest = hashlib.file_digest(fh, "sha256").hexdigest()
-        else:
-            h = hashlib.sha256()
-            for block in iter(lambda: fh.read(4 * 1024 * 1024), b""):
-                h.update(block)
-            digest = h.hexdigest()
+        if sig[3] >= _DISK_SHA_MIN_BYTES:
+            _ensure_disk_sha_loaded()
+            skey = _sig_key(sig)
+            with _SHA_LOCK:
+                dhit = _DISK_SHA_CACHE.get(skey)
+                if dhit is not None:
+                    _SHA256_CACHE[sig] = dhit
+                    return dhit
+    digest = _digest_file(path)
     if sig is not None:
-        _SHA256_CACHE[sig] = digest
+        with _SHA_LOCK:
+            _SHA256_CACHE[sig] = digest
+            if sig[3] >= _DISK_SHA_MIN_BYTES:
+                _DISK_SHA_CACHE[_sig_key(sig)] = digest
+        if _persist and sig[3] >= _DISK_SHA_MIN_BYTES:
+            _flush_disk_sha_entries({_sig_key(sig): digest})
     return digest
+
+
+def _prefetch_sha256(paths: Sequence[Path]) -> None:
+    """Parallel-hash >= 2 uncached large (>= 1 MiB) files across up to 4 threads."""
+    _ensure_disk_sha_loaded()
+    misses: list[tuple[Path, tuple[str, int, int, int, int, int]]] = []
+    seen: set[str] = set()
+    for p in paths:
+        try:
+            sig = _stat_sig(p)
+        except OSError:
+            continue
+        if sig is None or sig[3] < _DISK_SHA_MIN_BYTES or sig[0] in seen:
+            continue
+        seen.add(sig[0])
+        skey = _sig_key(sig)
+        with _SHA_LOCK:
+            if sig in _SHA256_CACHE:
+                continue
+            dhit = _DISK_SHA_CACHE.get(skey)
+            if dhit is not None:
+                _SHA256_CACHE[sig] = dhit
+                continue
+        misses.append((p, sig))
+    if len(misses) < 2:
+        return
+    import concurrent.futures
+
+    def _work(item: tuple[Path, tuple[str, int, int, int, int, int]]):
+        p, sig = item
+        try:
+            return sig, _digest_file(p)
+        except OSError:
+            return sig, None
+
+    updates: dict[str, str] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(misses))) as pool:
+        for sig, digest in pool.map(_work, misses):
+            if digest is None:
+                continue
+            skey = _sig_key(sig)
+            with _SHA_LOCK:
+                _SHA256_CACHE[sig] = digest
+                _DISK_SHA_CACHE[skey] = digest
+            updates[skey] = digest
+    if updates:
+        _flush_disk_sha_entries(updates)
 
 
 def _canonical_manifest_id(doc: Mapping[str, object]) -> str:
@@ -356,6 +508,21 @@ def _read_bundle(manifest: Path, *, expected_abi: int,
             f"and one device leg (CUDA or ROCM); got "
             f"{sorted(records) if isinstance(records, dict) else records}")
     root = manifest.parent.resolve()
+    private_records = doc.get("private_libraries", [])
+    if not isinstance(private_records, list):
+        raise unusable_cls(
+            f"native bundle manifest {manifest} private_libraries must be a list")
+    # Pre-hash >= 2 uncached large bundle files in parallel before exact validation.
+    prefetch_paths: list[Path] = []
+    for entry in (*records.values(), *private_records):
+        if isinstance(entry, dict):
+            try:
+                prefetch_paths.append(
+                    _inside(root, entry.get("path"), field="prefetch",
+                            unusable_cls=unusable_cls))
+            except OSError:
+                pass
+    _prefetch_sha256(prefetch_paths)
     paths: dict[str, Path] = {}
     hashes: dict[str, str] = {}
     for platform in sorted(records):
@@ -363,10 +530,6 @@ def _read_bundle(manifest: Path, *, expected_abi: int,
             records[platform], root, field=f"libraries.{platform}",
             unusable_cls=unusable_cls)
 
-    private_records = doc.get("private_libraries", [])
-    if not isinstance(private_records, list):
-        raise unusable_cls(
-            f"native bundle manifest {manifest} private_libraries must be a list")
     private: list[Path] = []
     seen_names: set[str] = set()
     for i, entry in enumerate(private_records):
@@ -619,9 +782,11 @@ def _mapped_paths() -> set[Path]:
 
 
 def assert_one_mapped_mpi_runtime(*,
-                                  unusable_cls: Type[OSError] = LibraryUnusable
+                                  unusable_cls: Type[OSError] = LibraryUnusable,
+                                  mapped_paths: set[Path] | None = None,
                                   ) -> None:
-    paths = {path for path in _mapped_paths()
+    mapped = _mapped_paths() if mapped_paths is None else mapped_paths
+    paths = {path for path in mapped
              if _MPI_RUNTIME_BASENAME.match(path.name)}
     if len(paths) > 1:
         raise unusable_cls(
@@ -638,7 +803,8 @@ def assert_one_mapped_mpi_runtime(*,
 
 def _attest_private_mapping(att: BundleAttestation,
                             unusable_cls: Type[OSError],
-                            opened: Sequence[str] = ()) -> None:
+                            opened: Sequence[str] = (),
+                            mapped_sonames: Mapping[Path, str] | None = None) -> None:
     """Every private provider the OPENED legs' closures record is mapped once,
     from the bundle; no other provider of a recorded family is mapped.
 
@@ -646,7 +812,7 @@ def _attest_private_mapping(att: BundleAttestation,
     opened included).  A leg preloads only its own closure, so the host leg's
     private providers are not mapped while only the device leg is open.  Empty: all legs.
     """
-    mapped = _mapped_paths()
+    mapped = set(mapped_sonames) if mapped_sonames is not None else _mapped_paths()
     if not mapped:  # non-Linux diagnostic environment
         return
     by_name: dict[str, set[Path]] = {}
@@ -669,10 +835,13 @@ def _attest_private_mapping(att: BundleAttestation,
     # CUDA wheels) cannot, and a second copy of a recorded family is refused by
     # the closure gate already.
     recorded = {e.family for rec in att.closures.values() for e in rec.entries}
+    candidates = [path for path in mapped
+                  if is_private_redistributable(path) and path not in expected_private]
+    sonames = (mapped_sonames if mapped_sonames is not None
+               else (_mapped_sonames(mapped) if candidates else {}))
     unlisted = sorted(
-        str(path) for path in mapped
-        if is_private_redistributable(path) and path not in expected_private
-        and library_family(_mapped_sonames().get(path, path.name)) in recorded)
+        str(path) for path in candidates
+        if library_family(sonames.get(path, path.name)) in recorded)
     if unlisted:
         raise unusable_cls(
             "sealed native bundle has an engine-private provider mapped "
@@ -943,7 +1112,7 @@ def check_record_files(record: ClosureRecord, *,
     """Every recorded file is still the recorded one: present, same size, and
     (when its mtime is unknown or moved) the same SHA-256.  Otherwise the
     record is stale."""
-    hasher = hasher or _sha256
+    to_hash: list[ClosureEntry] = []
     for e in record.entries:
         try:
             st = e.path.stat()
@@ -957,7 +1126,13 @@ def check_record_files(record: ClosureRecord, *,
                         f"{e.path} is {st.st_size} bytes, recorded {e.bytes}",
                         "the recorded file unchanged",
                         _rebuild_fix(record.leg, build_hint))
-        if (not e.mtime_ns or st.st_mtime_ns != e.mtime_ns) and hasher(e.path) != e.sha256:
+        if not e.mtime_ns or st.st_mtime_ns != e.mtime_ns:
+            to_hash.append(e)
+    if hasher is None and len(to_hash) >= 2:
+        _prefetch_sha256([e.path for e in to_hash])
+    hash_fn = hasher or _sha256
+    for e in to_hash:
+        if hash_fn(e.path) != e.sha256:
             raise _gate(unusable_cls, f"stale closure record {record.origin}: "
                         f"{e.path} changed content since the build",
                         f"SHA-256 {e.sha256[:16]}",
@@ -996,21 +1171,132 @@ def _same_path(a: Path, b: Path) -> bool:
 
 _SONAME_CACHE: dict[str, str] = {}
 
+_PT_LOAD, _PT_DYNAMIC, _DT_STRTAB = 1, 2, 5
 
-def _mapped_sonames() -> dict[Path, str]:
-    """realpath -> DT_SONAME (file name when it has none) of every mapped object."""
-    out: dict[Path, str] = {}
-    for path in _mapped_paths():
-        key = str(path)
-        name = _SONAME_CACHE.get(key)
-        if name is None:
-            try:
-                name = (_elf_dynamic(path).get(_DT_SONAME) or [path.name])[0]
-            except (OSError, ValueError, struct.error, IndexError):
-                name = path.name
-            _SONAME_CACHE[key] = name
-        out[path] = name
+
+class _Elf64Phdr(ctypes.Structure):
+    _fields_ = [
+        ("p_type", ctypes.c_uint32),
+        ("p_flags", ctypes.c_uint32),
+        ("p_offset", ctypes.c_uint64),
+        ("p_vaddr", ctypes.c_uint64),
+        ("p_paddr", ctypes.c_uint64),
+        ("p_filesz", ctypes.c_uint64),
+        ("p_memsz", ctypes.c_uint64),
+        ("p_align", ctypes.c_uint64),
+    ]
+
+
+class _DlPhdrInfo(ctypes.Structure):
+    _fields_ = [
+        ("dlpi_addr", ctypes.c_uint64),
+        ("dlpi_name", ctypes.c_char_p),
+        ("dlpi_phdr", ctypes.POINTER(_Elf64Phdr)),
+        ("dlpi_phnum", ctypes.c_uint16),
+    ]
+
+
+class _Elf64Dyn(ctypes.Structure):
+    _fields_ = [("d_tag", ctypes.c_int64), ("d_val", ctypes.c_uint64)]
+
+
+_DL_ITERATE_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int, ctypes.POINTER(_DlPhdrInfo), ctypes.c_size_t, ctypes.c_void_p)
+
+
+def _dl_sonames() -> dict[str, str]:
+    """Read ``realpath -> DT_SONAME`` (or basename) from live memory via ``dl_iterate_phdr``.
+
+    Zero filesystem opens, zero ``mmap``s, zero EOF page faults on shared filesystems.
+    Returns empty dict if unavailable (non-Linux or non-64-bit little-endian).
+    """
+    if (not sys.platform.startswith("linux")
+            or struct.calcsize("P") != 8 or sys.byteorder != "little"):
+        return {}
+    try:
+        libc = ctypes.CDLL(None)
+        iterate = libc.dl_iterate_phdr
+        iterate.argtypes = [_DL_ITERATE_CB, ctypes.c_void_p]
+        iterate.restype = ctypes.c_int
+    except (AttributeError, OSError):
+        return {}
+    out: dict[str, str] = {}
+
+    def _cb(info_p, _size, _data) -> int:
+        try:
+            info = info_p.contents
+            raw = info.dlpi_name
+            if not raw:
+                path_str = os.path.realpath("/proc/self/exe")
+            else:
+                decoded = os.fsdecode(raw)
+                if "/" not in decoded and not os.path.exists(decoded):
+                    return 0
+                path_str = os.path.realpath(decoded)
+            base = int(info.dlpi_addr)
+            loads: list[tuple[int, int]] = []
+            dyn_phdr = None
+            for i in range(int(info.dlpi_phnum)):
+                ph = info.dlpi_phdr[i]
+                if ph.p_type == _PT_LOAD:
+                    lo = base + int(ph.p_vaddr)
+                    loads.append((lo, lo + int(ph.p_memsz)))
+                elif ph.p_type == _PT_DYNAMIC:
+                    dyn_phdr = ph
+            soname = None
+            if dyn_phdr is not None and dyn_phdr.p_memsz >= 16:
+                dyn_addr = base + int(dyn_phdr.p_vaddr)
+                n_dyn = int(dyn_phdr.p_memsz) // 16
+                dyn_arr = (_Elf64Dyn * n_dyn).from_address(dyn_addr)
+                strtab = None
+                soname_off = None
+                for d in dyn_arr:
+                    tag = d.d_tag
+                    if tag == 0:
+                        break
+                    if tag == _DT_STRTAB:
+                        strtab = int(d.d_val)
+                    elif tag == _DT_SONAME:
+                        soname_off = int(d.d_val)
+                if strtab is not None and soname_off is not None:
+                    # Handle both relocated (glibc) and unrelocated (RO .dynamic) DT_STRTAB.
+                    st_addr = (strtab if any(lo <= strtab < hi for lo, hi in loads)
+                               else (base + strtab if any(lo <= base + strtab < hi for lo, hi in loads)
+                                     else None))
+                    if st_addr is not None:
+                        target = st_addr + soname_off
+                        if any(lo <= target < hi for lo, hi in loads):
+                            val = ctypes.c_char_p(target).value
+                            if val is not None:
+                                soname = val.decode("utf-8", "replace") or None
+            out[path_str] = soname or os.path.basename(path_str)
+        except Exception:                                     # noqa: BLE001
+            pass
+        return 0
+
+    try:
+        iterate(_DL_ITERATE_CB(_cb), None)
+    except Exception:                                         # noqa: BLE001
+        return {}
     return out
+
+
+def _mapped_sonames(mapped: set[Path] | None = None) -> dict[Path, str]:
+    """realpath -> DT_SONAME (file name when it has none) of every mapped object."""
+    paths = _mapped_paths() if mapped is None else mapped
+    missing = [p for p in paths if str(p) not in _SONAME_CACHE]
+    if missing:
+        dl_map = _dl_sonames()
+        for path in missing:
+            key = str(path)
+            name = dl_map.get(key)
+            if name is None:
+                try:
+                    name = (_elf_dynamic(path).get(_DT_SONAME) or [path.name])[0]
+                except (OSError, ValueError, struct.error, IndexError):
+                    name = path.name
+            _SONAME_CACHE[key] = name
+    return {path: _SONAME_CACHE[str(path)] for path in paths}
 
 
 def check_closure_mapping(records: Sequence[ClosureRecord],
@@ -1226,12 +1512,13 @@ def _preload_closure(record: ClosureRecord, unusable_cls: Type[OSError]) -> None
 
 
 def _enforce(record: ClosureRecord, unusable_cls: Type[OSError],
-             build_hint: str) -> _Enforced:
+             build_hint: str,
+             mapped: Mapping[Path, str] | None = None) -> _Enforced:
     """The gate over every enforced leg plus ``record``, on the live maps."""
     if not sys.platform.startswith("linux"):
         raise _gate(unusable_cls, f"platform {sys.platform}",
                     "Linux (/proc/self/maps)", "LORRAX native legs run on Linux")
-    mapped = _mapped_sonames()
+    mapped = _mapped_sonames() if mapped is None else mapped
     if not mapped:
         raise _gate(unusable_cls, "an unreadable /proc/self/maps",
                     "the process's mapped objects", "run on a Linux kernel with /proc")
@@ -1564,8 +1851,11 @@ def open_and_attest(
             f"{selected} exists but could not be loaded: {exc}.  This is a "
             "BROKEN BUILD OR ENVIRONMENT, not an absent library; inspect its "
             "runtime dependency closure.") from exc
-    enforced = _enforce(record, unusable_cls, build_hint)
-    assert_one_mapped_mpi_runtime(unusable_cls=unusable_cls)
+    live_sonames = _mapped_sonames() if sys.platform.startswith("linux") else None
+    enforced = _enforce(record, unusable_cls, build_hint, mapped=live_sonames)
+    assert_one_mapped_mpi_runtime(
+        unusable_cls=unusable_cls,
+        mapped_paths=set(live_sonames) if live_sonames is not None else None)
     check_abi(lib, platform, str(selected), expected_abi=expected_abi,
               abi_symbols=abi_symbols, build_hint=build_hint,
               strict_unstamped=strict_unstamped or att is not None,
@@ -1585,7 +1875,8 @@ def open_and_attest(
     if att is not None:
         opened = {platform} | {p for p, leg in _PLATFORM_LEG.items()
                                if p in att.libraries and _same_path(leg, att.libraries[p])}
-        _attest_private_mapping(att, unusable_cls, sorted(opened))
+        _attest_private_mapping(att, unusable_cls, sorted(opened),
+                                mapped_sonames=live_sonames)
     watched_paths = [selected, record.origin]
     if att is not None:
         watched_paths.extend(att.libraries.values())

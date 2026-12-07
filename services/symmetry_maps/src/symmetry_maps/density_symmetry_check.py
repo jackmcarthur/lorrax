@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -301,11 +302,68 @@ def _evidence_partition(loader) -> tuple[int, int]:
     return int(jax.process_index()), world
 
 
+_TRS_KV_SEQ = itertools.count()
+
+
+def _kv_wait(client, key: str) -> bytes:
+    """Wait without a short deadline on a JAX coordination KV key."""
+    while True:
+        try:
+            return client.blocking_key_value_get_bytes(key, 60_000)
+        except Exception as exc:                              # noqa: BLE001
+            text = str(exc).upper()
+            if (isinstance(exc, TimeoutError) or "DEADLINE" in text
+                    or "TIMED OUT" in text or "TIMEOUT" in text):
+                continue
+            raise
+
+
+def _kv_gather_process_rows(row: np.ndarray, world: int) -> np.ndarray | None:
+    """Gather tiny float64 rows via JAX's host KV store (zero XLA compile / GPU clique)."""
+    import jax
+    from jax._src.distributed import global_state
+
+    client = getattr(global_state, "client", None)
+    if client is None or not hasattr(client, "key_value_dir_get_bytes"):
+        return None
+    rank = int(jax.process_index())
+    prefix = f"lorrax/symmetry_maps/trs_gather/v1/{next(_TRS_KV_SEQ)}"
+    payload = np.ascontiguousarray(row, dtype=np.float64).tobytes()
+    client.key_value_set_bytes(f"{prefix}/rank/{rank}", payload)
+    if client.key_value_increment(f"{prefix}/arrived", 1) == world:
+        client.key_value_set_bytes(f"{prefix}/complete", b"1")
+    if rank == 0:
+        _kv_wait(client, f"{prefix}/complete")
+        recs: list[bytes | None] = [None] * world
+        for name, val in client.key_value_dir_get_bytes(f"{prefix}/rank"):
+            tail = name.rsplit("/", 1)[-1]
+            if tail.isdigit() and int(tail) < world:
+                recs[int(tail)] = val
+        if any(r is None for r in recs):
+            raise RuntimeError(
+                f"2c-TRS host gather missing rank record(s) under {prefix}")
+        combined = b"".join(recs)                             # type: ignore[arg-type]
+        client.key_value_set_bytes(f"{prefix}/result", combined)
+        _kv_wait(client, f"{prefix}/read/complete")
+        try:
+            client.key_value_delete(prefix)
+        except Exception:                                     # noqa: BLE001
+            pass
+    else:
+        combined = _kv_wait(client, f"{prefix}/result")
+        if client.key_value_increment(f"{prefix}/read/arrived", 1) == world - 1:
+            client.key_value_set_bytes(f"{prefix}/read/complete", b"1")
+    return np.frombuffer(combined, dtype=np.float64).copy().reshape(world, row.size)
+
+
 def _gather_process_rows(row: np.ndarray, world: int) -> np.ndarray:
-    """``(world, n)`` float64 rows, one per process (one all-gather)."""
+    """``(world, n)`` float64 rows, one per process (host KV store at P > 1)."""
     row = np.asarray(row, dtype=np.float64).reshape(-1)
     if world <= 1:
         return row[None, :]
+    gathered = _kv_gather_process_rows(row, world)
+    if gathered is not None:
+        return gathered
     import jax
     from jax.experimental import multihost_utils
     local = jax.device_put(row, jax.local_devices()[0])

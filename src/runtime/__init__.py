@@ -841,6 +841,28 @@ def pool_fraction(total_bytes: float | None) -> str:
 
 _PREALLOCATE_ENV = "XLA_PYTHON_CLIENT_PREALLOCATE"
 _FRACTION_ENVS = ("XLA_CLIENT_MEM_FRACTION", "XLA_PYTHON_CLIENT_MEM_FRACTION")
+_DEVICE_TOTAL_CACHE: dict[tuple, int] = {}
+
+
+def _cached_device_total_bytes(ordinal: int = 0) -> int | None:
+    """Memoized ``runtime.xla_memory.device_total_bytes`` (avoids repeated ``libcuda`` queries)."""
+    from .xla_memory import device_total_bytes
+    key = (
+        int(ordinal),
+        id(device_total_bytes),
+        os.environ.get("CUDA_VISIBLE_DEVICES"),
+        os.environ.get("ROCR_VISIBLE_DEVICES"),
+        os.environ.get("HIP_VISIBLE_DEVICES"),
+    )
+    hit = _DEVICE_TOTAL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    val = device_total_bytes(ordinal)
+    if val is not None:
+        if len(_DEVICE_TOTAL_CACHE) >= 16:
+            _DEVICE_TOTAL_CACHE.clear()
+        _DEVICE_TOTAL_CACHE[key] = int(val)
+    return val
 
 
 def set_default_gpu_pool() -> None:
@@ -904,8 +926,7 @@ def set_default_gpu_pool() -> None:
         os.environ[_ALLOCATOR_ENV] = leg.xla_allocator
         os.environ[_PREALLOCATE_ENV] = "true"
         if not any(os.environ.get(k) for k in _FRACTION_ENVS):
-            from runtime.xla_memory import device_total_bytes
-            os.environ[_FRACTION_ENVS[0]] = pool_fraction(device_total_bytes(0))
+            os.environ[_FRACTION_ENVS[0]] = pool_fraction(_cached_device_total_bytes(0))
         return
     if allocator is None and prealloc not in ("false", "False", "0"):
         raise ValueError(
@@ -1559,10 +1580,12 @@ def nccl_warmup(mesh_xy) -> None:
       * ``'x'``-axis            — ``{{0,1},{2,3}}``
       * ``'y'``-axis            — ``{{0,2},{1,3}}``
 
-    Firing tiny dummy ``psum``, ``all_to_all``, ``all_gather``, and
-    ``psum_scatter`` ops across all three patterns in ONE fused
-    ``jit(shard_map(...))`` at driver init moves the multi-second first-call
-    cost off timed stages (1 compile + 1 sync).  No-op in single-process mode.
+    Firing tiny dummy ``psum`` and ``all_to_all`` ops across all three
+    patterns in ONE fused ``jit(shard_map(...))`` at driver init warms every
+    NCCL ring/tree and P2P channel (``all_gather``/``psum_scatter`` reuse the
+    same ``ncclComm_t`` channels as ``psum``) and moves the multi-second
+    first-call cost off timed stages (1 cached program + 1 sync).  No-op in
+    single-process mode.
     """
     import jax
     import jax.numpy as jnp
@@ -1586,20 +1609,11 @@ def nccl_warmup(mesh_xy) -> None:
         acc = jax.lax.psum(a, ax_names)  # exact-reduce: nccl warmup of zeros
         acc = acc + jax.lax.all_to_all(
             a, ax_names, split_axis=last, concat_axis=last, tiled=True)
-        acc = acc + jax.lax.all_gather(a[..., :1], ax_names, axis=last, tiled=True)
-        sc_full = jax.lax.psum_scatter(  # exact-reduce: nccl warmup of zeros
-            a, ax_names, scatter_dimension=last, tiled=True)
-        acc = acc + jnp.sum(sc_full, axis=-1, keepdims=True)
         for ax in ax_names:
             if int(mesh_xy.shape[ax]) > 1:
                 acc = acc + jax.lax.psum(a, ax)  # exact-reduce: nccl warmup of zeros
                 acc = acc + jax.lax.all_to_all(
                     a, ax, split_axis=last, concat_axis=last, tiled=True)
-                g_ax = jax.lax.all_gather(a[..., :1], ax, axis=last, tiled=True)
-                acc = acc + jnp.sum(g_ax, axis=-1, keepdims=True)
-                s_ax = jax.lax.psum_scatter(  # exact-reduce: nccl warmup of zeros
-                    a, ax, scatter_dimension=last, tiled=True)
-                acc = acc + jnp.sum(s_ax, axis=-1, keepdims=True)
         return jnp.sum(acc)
 
     mapped = shard_map(
@@ -1996,18 +2010,18 @@ def initialize_communicator_stack(*, platform: str = "gpu",
        ``LD_LIBRARY_PATH`` offers (a second runtime the closure gate refuses).
        Then preload the leg's native BLAS code objects synchronously, before
        any collective or GEMM can create a lazy Tensile adapter.
-    6. :func:`common.collectives.prepare_mesh` -- the run's mesh, then
-       ``warm_mesh_cliques`` (CPU/MPI) and ``nccl_warmup`` (GPU/NCCL).
-       Collective: every rank must reach it.  Needs (4) and (5).
-    7. ``ensure_jax_compile_cache`` -- needs ``jax.process_count()`` from
-       (4)/(5), and its P>1 agreement layer rides the coordination service
-       that (4) started.  Deliberately AFTER (6): the clique warm-up's jit
-       must stay the small, sequentially-executed program that makes the
-       warm-up work at all, and running it before the cache layer is
-       installed keeps that measured behaviour byte-identical.
+    6. ``ensure_jax_compile_cache`` -- needs ``jax.process_count()`` from
+       (4)/(5), the coordination service from (4), and the device FFI leg from
+       (5e); does not depend on the mesh.  Armed BEFORE (7) so ``nccl_warmup``
+       and ``warm_mesh_cliques`` hit the persistent compile cache on every warm
+       run instead of cold-compiling on every invocation.
        The exact-line PJRT stderr filter is installed immediately afterward:
        it removes only OpenXLA's upstream-deleted executable-version notice,
        while the compile cache and all compatibility checks remain live.
+    7. :func:`common.collectives.prepare_mesh` -- the run's mesh, then
+       ``warm_mesh_cliques`` (CPU/MPI) and ``nccl_warmup`` (GPU/NCCL).
+       Collective: every rank must reach it.  Needs (4) and (5), and now rides
+       the persistent compile cache armed at (6).
     7a. :func:`_enforce_required_ffi` -- each gate's :meth:`ffi.gate.Gate.enforce`
        runs against the fresh mesh AFTER ``ensure_jax_compile_cache`` so any
        startup FFI probe JIT rides the persistent compile cache instead of
@@ -2084,10 +2098,9 @@ def initialize_communicator_stack(*, platform: str = "gpu",
     _open_device_leg_before_collectives()
     _t_boot = time.perf_counter()
     # -- 6 ------------------------------------------------------------------
-    from common.collectives import prepare_mesh
-    mesh = prepare_mesh(axis_names=tuple(axis_names), print_fn=say)
-    _t_mesh = time.perf_counter()
-    # -- 7 ------------------------------------------------------------------
+    # Arm the persistent compile cache BEFORE prepare_mesh() / nccl_warmup()
+    # so the warmup JIT hits disk on warm runs instead of cold-compiling every
+    # invocation (ensure_jax_compile_cache needs only Steps 4, 5, and 5e).
     cache_error = None
     try:
         from common.jax_compile_cache import (
@@ -2111,6 +2124,11 @@ def initialize_communicator_stack(*, platform: str = "gpu",
         # the failure and leave fd 2 completely unmodified.
         say(f"  [runtime] exact PJRT notice filter unavailable "
             f"({type(exc).__name__}: {exc}); stderr is unfiltered")
+    _t_cache_arm = time.perf_counter()
+    # -- 7 ------------------------------------------------------------------
+    from common.collectives import prepare_mesh
+    mesh = prepare_mesh(axis_names=tuple(axis_names), print_fn=say)
+    _t_mesh = time.perf_counter()
     # -- 7a -----------------------------------------------------------------
     # Run FFI gate enforcement AFTER ensure_jax_compile_cache() so startup
     # probe JITs ride the persistent compile cache (and before step 7b freezes
@@ -2147,8 +2165,8 @@ def initialize_communicator_stack(*, platform: str = "gpu",
     facts["elapsed"] = {
         "jax_import": _jax_import,
         "env_and_distributed": (_t_boot - _t0) - _jax_import,
-        "mesh_and_warmup": _t_mesh - _t_boot,
-        "compile_cache": _t_cache - _t_mesh,
+        "mesh_and_warmup": _t_mesh - _t_cache_arm,
+        "compile_cache": (_t_cache_arm - _t_boot) + (_t_cache - _t_mesh),
         "measurement": time.perf_counter() - _t_cache,
         "total": time.perf_counter() - _t0,
     }
@@ -2820,7 +2838,7 @@ def _enforce_required_ffi(mesh, *, announce: bool = True) -> None:
     log.  An import failure of the gate modules themselves is a broken
     build and propagates for the same reason.
     """
-    from ffi.fft import require_fourier_plan, require_kconv
+    from ffi.fft import require_fourier_plan, require_kconv, stage_nvrtc_headers
     from ffi.gemm import GATE as _GEMM_GATE
 
     _GEMM_GATE.enforce(mesh, announce=announce)
@@ -2828,7 +2846,16 @@ def _enforce_required_ffi(mesh, *, announce: bool = True) -> None:
     # CUDA a missing nvidia-mathdx wheel or family target refuses here, and a
     # probe compile that fails on any rank sends every rank to the XLA
     # backend (docs/architecture/kconv.md#router).
-    require_kconv(mesh, announce=announce)
+    backend = require_kconv(mesh, announce=announce)
+    # Kick off non-blocking NVRTC header staging only for GW/BSE drivers that
+    # actually run cuFFTDx; other drivers (kmeans_cli, kin_ion, dipole, ...)
+    # avoid staging 5,000+ headers unless they lazily enter a mathdx factory.
+    if backend == "mathdx":
+        import sys
+        spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+        main_name = spec.name if spec is not None else ""
+        if main_name.startswith(("gw.", "bse.")):
+            stage_nvrtc_headers()
     # LocalFourierPlan's CUDA leg is one custom call in the same library.
     require_fourier_plan(mesh, announce=announce)
 
@@ -3097,8 +3124,7 @@ def collect_startup_facts(mesh, *, cache_error: str | None = None,
         pool["disagreement"] = reading.disagreement
         pool["accounting_present"] = reading.accounting_present
         if local:
-            from .xla_memory import device_total_bytes
-            pool["device_total_bytes"] = device_total_bytes(
+            pool["device_total_bytes"] = _cached_device_total_bytes(
                 getattr(local[0], "local_hardware_id", 0) or 0)
     except Exception as exc:                                  # noqa: BLE001
         pool["corroboration"] = "unavailable"
@@ -3113,14 +3139,19 @@ def collect_startup_facts(mesh, *, cache_error: str | None = None,
 
     # -- FFI ---------------------------------------------------------------
     plat_key = f["ffi_platform"]
-    from lxkit import LEGS
-    f["ffi_library"] = (_ffi_library_facts(plat_key) if plat_key in LEGS
-                        else {"platform": plat_key, "path": None, "loaded": False,
-                              "no_library": True,
-                              "reason": "LORRAX has no leg for this platform"})
+
+    def _ffi_lib_resolve(pk=plat_key):
+        from lxkit import LEGS
+        return (_ffi_library_facts(pk) if pk in LEGS
+                else {"platform": pk, "path": None, "loaded": False,
+                      "no_library": True,
+                      "reason": "LORRAX has no leg for this platform"})
+
     if verbose:
+        f["ffi_library"] = _ffi_lib_resolve()
         f["ffi_dials"] = _ffi_dial_facts()
     else:
+        f.set_lazy("ffi_library", _ffi_lib_resolve)
         f.set_lazy("ffi_dials", _ffi_dial_facts)
     f.set_lazy("linalg", lambda m=mesh: _linalg_facts(m))
 
