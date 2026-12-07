@@ -85,6 +85,21 @@ the material) needed 1720 to 1840 refined points for 5 meV: the band-count
 form gives 3100, the count from the densities 2185.  A factor for the cell
 size in J_v (errors of the occupied partners adding incoherently) was tried
 and over-corrects: CrI3 reaches 5 meV at 1.9 times the J_v above, not 16.
+
+**What the tolerance covers** (measured 2026-12-06, refined points at the
+predicted count, 5 meV asked).  The bands within 10 eV of the gap: 1.0 to
+12.9 meV on sixteen cells, ten light ones and six whose pseudopotentials
+keep deep shells (Hf with 4f among them: 5.1 meV).  With the error falling
+as N^-5, the count each cell needs is 0.73 to 1.21 of the prediction, and
+the six heavy cells sit at 0.80 to 1.00: no term for the pseudopotential is
+needed, the two densities carry it.  The levels of the kept shells
+themselves, 10 to 100 eV below the gap, converge later and shell by shell
+(1 to 45 meV at that count; under 9 meV at 1.15 times it, the Hf 4f levels
+16 meV); an RMS over all left bands counts them, which is what made these
+cells look 1.05 to 1.74 times short.  The fit residual J_v does not order
+the near-gap error across materials (NaBr and hBN at their J_v: 7 to 9 meV;
+heavy cells at 2 to 4 times theirs: 3 to 5 meV), so the selector writes the
+predicted count and does not grow a set on J_v.
 """
 
 from __future__ import annotations
@@ -209,7 +224,8 @@ def outer_shell_electrons(z: int) -> int:
 
 def hard_shell_atoms(n_semicore: float, atomic_numbers) -> tuple[int, ...]:
     """Atomic numbers from :data:`HARD_SHELL_Z` on in a cell whose pseudopotentials keep semicore electrons
-    (``n_semicore > 0``): the cells where the count runs short.  Flags the cell, not the atom that keeps them."""
+    (``n_semicore > 0``): the cells whose kept shells' own levels need more points than the count gives (the count
+    holds for their bands near the gap).  Flags the cell, not the atom that keeps them."""
     if float(n_semicore) <= 0:
         return ()
     return tuple(sorted({int(z) for z in atomic_numbers if int(z) >= HARD_SHELL_Z}))

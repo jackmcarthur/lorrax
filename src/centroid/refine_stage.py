@@ -32,15 +32,6 @@ TAU_DENOMINATOR = 48            # largest denominator a fractional translation i
 TAU_SNAP_TOL = 1e-6             # ... when it is this close: the space-group finder's own tolerance
 DEVICE_FRACTION = 0.85          # share of a card the memory estimate may fill
 DESCENT_OVERHEAD = 1.3          # NiO, 4224 points: 36.4 GB measured over 29 GB of the arrays below (one case)
-#: ``n_centroids auto`` with the refinement: the set grows while the residual J_v the refinement reaches exceeds
-#: ``GROW_SLACK`` times the J_v of the tolerance, at most ``GROW_ROUNDS`` times, each by the ratio of the
-#: phase-space floors at the two residuals, kept between ``GROW_STEP``.  The map J_v(eps) held on every class
-#: measured, also where the count did not (cells with deep kept shells: HfO2, LaAlO3, CsAu, MoS2, 1.05 to 1.74
-#: times short at 5 meV), and the refinement's J_v is the exact one (exact / refined J_v 1.01 to 1.16 on seven sets,
-#: Si on 3x3x3 and the MoS2 slab among them).  The check costs one evaluation, a growth round one selection and
-#: refinement.  The floor ratio understates the step for hard shells (HfO2 with 4f: 1.18, 1.10, 1.10 per round, still
-#: 8.5 meV after three), hence at least 1.15 per round and five rounds.
-GROW_SLACK, GROW_ROUNDS, GROW_STEP = 1.15, 5, (1.15, 1.60)
 
 
 def _refuse(name: str, got: str, want: str, why: str, fix: str):
@@ -258,43 +249,6 @@ def _probe_sphere(fft_grid):
     return np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
 
 
-def grow_to_tolerance(args, rule, densities, wfn, sym, receipt, n_written, row, *, place, refine):
-    """``n_centroids auto`` with the refinement: grow the set while the refinement's J_v exceeds ``GROW_SLACK``
-    times the tolerance's J_v (``rule.residual``), bulk and slab alike (a MoS2 monolayer kept at 3.2 times its target
-    residual gave 8.3 meV).  Each round places the density start at ``N`` times the ratio
-    of the phase-space floors at the two residuals (kept within ``GROW_STEP``) and refines it: ``place(n)`` returns
-    ``(start, n)`` and ``start`` goes to ``refine`` as it is, one set of rows or the rows of several seeds of which
-    ``refine`` keeps the lowest J (so a round ranks its seeds as the first placement did).  Returns the last
-    refined namespace (``rows``, ``lattice``, ``receipt``, with ``grown_from`` and ``rounds`` in the receipt), or
-    ``None`` when the first set already meets the tolerance."""
-    from .count_rule import phase_space_floor
-    target = float(rule.residual)
-    j_v = float(receipt.get("j_v_end", 0.0))
-    if not densities or j_v <= GROW_SLACK * target:
-        row("count check", f"J_v {j_v:.2e} after the refinement; {target:.2e} needed for "
-                           f"{rule.tolerance_mev:g} meV: kept")
-        return None
-    n0, n_now, best, rounds = int(n_written), int(n_written), None, 0
-    while j_v > GROW_SLACK * target and rounds < GROW_ROUNDS:
-        floors = phase_space_floor(densities["left"], densities["right"], float(wfn.cell_volume),
-                                   left_bands=rule.L, right_bands=rule.B, n_atoms=rule.n_atoms,
-                                   residuals=[target, j_v]).floors
-        step = min(max(floors[0] / max(floors[1], 1.0), GROW_STEP[0]), GROW_STEP[1])
-        n_new = int(np.ceil(n_now * step))
-        row("count check", f"J_v {j_v:.2e} after the refinement; {target:.2e} needed for "
-                           f"{rule.tolerance_mev:g} meV: {n_now} -> {n_new} points")
-        rows_in, _ = place(n_new)
-        best = refine(rows_in)
-        rounds += 1
-        n_now = int(np.asarray(best.rows).shape[0])
-        j_v = float(best.receipt.get("j_v_end", 0.0))
-    best.receipt.update(grown_from=n0, rounds=rounds)
-    row("count check", f"J_v {j_v:.2e} at {n_now} points after {rounds} growth round"
-                       f"{'s' if rounds > 1 else ''}"
-                       + ("" if j_v <= GROW_SLACK * target else "; still above the tolerance's J_v"))
-    return best
-
-
 def device_bytes_estimate(*, n_k: int, n_band: int, n_s: int, n_g: int, n_points: int, n_q: int,
                           n_probes: int, n_left: int, n_right: int, n_dev: int,
                           limit_bytes: float | None = None) -> float:
@@ -437,7 +391,7 @@ def preflight(args, wfn, deck, windows) -> None:
 
 @dataclass
 class RefineContext:
-    """Shared host tables, wavefunction reader, and per-q-set probe cache across starts and growth rounds."""
+    """Shared host tables, wavefunction reader, and per-q-set probe cache across starts."""
     Rinv: np.ndarray
     tau: np.ndarray
     kpts: np.ndarray
@@ -467,7 +421,7 @@ class RefineContext:
 
 
 def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, mesh, log) -> RefineContext:
-    """Build a reusable :class:`RefineContext` shared across all ``n_starts`` and ``grow_to_tolerance`` rounds.
+    """Build a reusable :class:`RefineContext` shared across all ``n_starts``.
 
     Loads ``psi(G)`` once with a stable ``read_psi_G`` function identity so every 1-slot cache in
     ``refine_objective`` and ``refine_probes`` hits across repeated :func:`refine_selection` calls.
@@ -548,7 +502,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     deck : the GW deck (:func:`coulomb_table`).  mesh : the run's ``('x', 'y')`` mesh.  log : rank-0 logger.
     accept_cap : keep the last iterate when the iteration cap comes first (``--refine auto``).
     context : optional :class:`RefineContext` built by :func:`prepare_refine_context` to share wavefunctions,
-        probe projections, and device caches across starts and growth rounds.
+        probe projections, and device caches across starts.
 
     Returns ``SimpleNamespace(rows (N, 3) int64, lattice (M1, M2, M3), receipt dict)``; ``rows`` keep the input
     order and N.  Refuses (B_DESIGN section 8): ``refine_density_mode``, ``refine_wfn_kgrid``,

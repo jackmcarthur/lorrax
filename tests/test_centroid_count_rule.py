@@ -312,7 +312,8 @@ def test_rule_from_densities_and_its_block():
     assert f"N_floor(J_v) = {rule.floor:.0f}, phase-space count of the window densities" in text
     assert "with B -> 90, N_sc = 13" in text
     assert "volume " not in text and "semicore " not in text
-    assert "deep shells kept (Mo): 5-13 % more points needed at 5 meV" in text   # MoS2 needed 13 % more
+    assert "own levels of the kept shells (Mo) converge later" in text
+    assert "bands within 10 eV of the gap" in " ".join(text.split())
     tight, _ = count_rule_for_windows(
         left=(0, 34), right=(0, int(round(B))), nspinor=2, n_occ_bands=26,
         n_electrons=26.0, atomic_numbers=[42, 16, 16], tolerance_mev=1,

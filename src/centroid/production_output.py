@@ -231,13 +231,14 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
         ("other tolerances", others),
         ("this run", f"{int(written)} written, {kind}: {ratio:.2f} x predicted"
                      + (" (n_centroids = auto)" if auto else "") + short),
-        ("scope", "Sigma_x RMS over the left window; QP energies needed up to 1.8 x (W pole model)"),
+        ("scope", "Sigma_x RMS of the bands within 10 eV of the gap (1-13 meV at 5 asked on 16 cells); "
+                  "QP energies needed up to 1.8 x (W pole model)"),
     ]
     heavy = hard_shell_atoms(n_sc, [z for z, n, _ in species] if species else [])
     if heavy:
         names = _species_text(tuple((z, 1, 0) for z in heavy)).replace(" x 0", "").replace("1 ", "")
-        rows.append(("hard shells", f"deep shells kept ({names}): 5-13 % more points needed at "
-                                    "5 meV, up to 2 x at 1 meV"))
+        rows.append(("hard shells", f"own levels of the kept shells ({names}) converge later: 1-45 meV "
+                                    "at this count, under 9 meV at 1.15 x (Hf 4f: 16 meV)"))
     elif rule.residual < HARD_SHELL_RESIDUAL:
         rows.append(("hard shells", f"J_v below {_sci(HARD_SHELL_RESIDUAL, 0)}: "
                                     "semicore and 2p shells can need up to twice "
