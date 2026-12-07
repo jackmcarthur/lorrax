@@ -262,7 +262,9 @@ def grow_to_tolerance(args, rule, densities, wfn, sym, receipt, n_written, row, 
     """``n_centroids auto`` with the refinement: grow the set while the refinement's J_v exceeds ``GROW_SLACK``
     times the tolerance's J_v (``rule.residual``), bulk and slab alike (a MoS2 monolayer kept at 3.2 times its target
     residual gave 8.3 meV).  Each round places the density start at ``N`` times the ratio
-    of the phase-space floors at the two residuals (kept within ``GROW_STEP``) and refines it.  Returns the last
+    of the phase-space floors at the two residuals (kept within ``GROW_STEP``) and refines it: ``place(n)`` returns
+    ``(start, n)`` and ``start`` goes to ``refine`` as it is, one set of rows or the rows of several seeds of which
+    ``refine`` keeps the lowest J (so a round ranks its seeds as the first placement did).  Returns the last
     refined namespace (``rows``, ``lattice``, ``receipt``, with ``grown_from`` and ``rounds`` in the receipt), or
     ``None`` when the first set already meets the tolerance."""
     from .count_rule import phase_space_floor

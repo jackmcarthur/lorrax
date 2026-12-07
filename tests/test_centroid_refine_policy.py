@@ -139,3 +139,38 @@ def test_auto_count_grows_until_the_tolerances_residual():
     steps = [b / a for a, b in zip([272] + placed[:-1], placed)]
     assert all(GROW_STEP[0] - 0.01 <= s <= GROW_STEP[1] + 0.01 for s in steps)
     assert got.receipt["j_v_end"] <= GROW_SLACK * rule.residual
+
+
+def test_growth_hands_every_start_to_the_refinement():
+    """A growth round passes what ``place`` returns to ``refine`` unchanged, so a caller that places several seeds
+    has all of them refined at the grown count (a round that kept seed 0 alone wrote CsAu at 8.0 meV where the
+    lowest J of three seeds gave 2.4 meV)."""
+    from centroid.refine_stage import grow_to_tolerance
+    rule = SimpleNamespace(residual=1e-5, L=16.0, B=52.0, n_atoms=2, tolerance_mev=5.0)
+    dens = {"left": np.ones((12, 12, 12)), "right": np.ones((12, 12, 12))}
+    wfn = SimpleNamespace(cell_volume=270.0)
+    seen = []
+
+    def place(n):
+        return [np.full((n, 3), seed, dtype=np.int64) for seed in (0, 1, 2)], n
+
+    def refine(starts):                        # seed 1 is the deepest minimum
+        seen.append(len(starts))
+        j_v = {0: 4e-5, 1: 8e-6, 2: 2e-5}
+        best = min(starts, key=lambda rows: j_v[int(rows[0, 0])])
+        return SimpleNamespace(rows=best, lattice=(1, 1, 1), receipt={"j_v_end": j_v[int(best[0, 0])]})
+
+    got = grow_to_tolerance(None, rule, dens, wfn, None, {"j_v_end": 6e-5}, 272, lambda *a: None,
+                            place=place, refine=refine)
+    assert seen == [3] and int(got.rows[0, 0]) == 1 and got.receipt["rounds"] == 1
+
+
+def test_deep_shell_cells_get_three_starts():
+    """The density start of a cell that keeps deep shells is placed from three seeds by default; NiO and Si keep
+    one (their sets did not depend on the seed)."""
+    from centroid.count_rule import deep_shell_cell as _deep_shell_cell
+    rule = SimpleNamespace(n_semicore=16.0)
+    assert _deep_shell_cell((rule, ((55, 1, 1), (79, 1, 1))))                     # CsAu, Cs 5s5p and Au 5s5p kept
+    assert not _deep_shell_cell((rule, ((28, 2, 2), (8, 2, 6))))                  # NiO: semicore, no atom from Rb on
+    assert not _deep_shell_cell((SimpleNamespace(n_semicore=0.0), ((42, 1, 6), (16, 2, 6))))
+    assert not _deep_shell_cell(None) and not _deep_shell_cell((rule, ()))

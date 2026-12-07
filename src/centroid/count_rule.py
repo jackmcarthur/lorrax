@@ -215,6 +215,19 @@ def hard_shell_atoms(n_semicore: float, atomic_numbers) -> tuple[int, ...]:
     return tuple(sorted({int(z) for z in atomic_numbers if int(z) >= HARD_SHELL_Z}))
 
 
+def deep_shell_cell(counted) -> bool:
+    """Whether the cell of ``counted = (rule, species)`` (:func:`count_rule_for_windows`) keeps deep shells
+    (:func:`hard_shell_atoms`, the count block's ``hard shells`` row).  The selector places and refines such a
+    cell from three k-means seeds: the descent never moves a point from one shell to another, so the draw fixes
+    each shell's share of the points.  In CsAu and LaAlO3 three seeds ended up to 3 times apart in J at one
+    count and 2.2 to 8.0 meV apart in the exchange, the excess in the semicore bands; the lowest J was the
+    best set."""
+    if not counted:
+        return False
+    rule, species = counted
+    return bool(hard_shell_atoms(rule.n_semicore, [z for z, _atoms, _outer in species] if species else []))
+
+
 def semicore_bands(n_electrons: float, atomic_numbers):
     """``(N_sc, species)``: the electrons the pseudopotentials keep below the
     atoms' outermost s shells, as ``n_electrons`` minus the outer-shell
@@ -468,5 +481,5 @@ __all__ = [
     "J_STAR", "SEMICORE", "TESTED", "TOLERANCES", "TOLERANCE_RANGE", "UNREFINED", "count_rule",
     "residual_coefficients", "same_tolerance", "tolerance_argument", "J5", "Q_EPS", "P_BAND", "HARD_SHELL_Z",
     "hard_shell_atoms",
-    "count_rule_for_windows", "outer_shell_electrons", "semicore_bands",
+    "count_rule_for_windows", "deep_shell_cell", "outer_shell_electrons", "semicore_bands",
 ]
