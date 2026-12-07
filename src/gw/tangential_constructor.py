@@ -363,7 +363,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
     _q_tag = "q" if ordered else "IBZ q"
     _tprog = LoopProgress(
         max(1, 4 * _n_rounds),
-        title="tangential W pole fit",
+        title="tangential pole fit of W(q, omega)",
         item_name="phase",
         max_updates=min(max(1, 4 * _n_rounds), 12),
     ).start()

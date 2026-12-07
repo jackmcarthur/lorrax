@@ -411,6 +411,9 @@ def test_gw_report_redesign_contracts(tmp_path):
     rep.finish(wall=10.0)
     txt = out.read_text()
     assert "RESOURCES" in txt and "CPU threads" in txt and "  mesh " not in txt
+    assert "NUMERICAL PARAMETERS" in txt and "linear algebra" in txt
+    assert "zeta rcond" in txt and "broadening" in txt and "Sigma window" in txt
+    assert "degeneracy avg" in txt and "artifact store" in txt
     assert "MPA sampling" not in txt
     assert txt.index("ELECTRONIC STRUCTURE") < txt.index("AUXILIARY INPUT FILES")
     assert "shift (0.50, 0.50, 0.50)" in txt
@@ -424,6 +427,131 @@ def test_gw_report_redesign_contracts(tmp_path):
     assert "[1:30] x [1:100]" in txt and "protected x summed" in txt and "5 meV rule ~" in txt
     assert "VBM (ik, band)" not in txt and "d_gap (eV)" in txt and "gap character" in txt
     for ln in txt.splitlines():
+        if set(ln) == {"-"}:
+            assert len(ln) == blocks.WIDTH
+        if str(tmp_path) not in ln:
+            assert len(ln) <= blocks.WIDTH
+
+
+def test_htransform_report_redesign_contracts(tmp_path):
+    """End-to-end contract test for the redesigned htransform.out report."""
+    from common import report_blocks as blocks, timing
+    from runtime.run_session import RunSession
+    from bandstructure.production_report import (
+        HTransformProductionReport,
+        clean_energy_source_text,
+    )
+
+    deck = tmp_path / "ht.in"
+    deck.write_text("[cohsex]\nsys_dim = 2\nwfn_file = WFN.h5\ncentroids_file = c.txt\n"
+                    "nval = 4\nncond = 4\nlinalg = auto\n")
+    (tmp_path / "c.txt").write_text("0.0 0.0 0.0\n")
+    gal = tmp_path / "galerkin_dft.h5"
+    gal.write_bytes(b"0" * 4096)
+    ns = types.SimpleNamespace
+    runtime = ns(process_index=0, process_count=4, facts={
+        "process_count": 4, "n_nodes": 1, "n_devices": 4, "n_local_devices": 1,
+        "device_kind": "NVIDIA A100-SXM4-40GB", "backend": "gpu",
+        "device_memory": {"total": 42.4e9, "reservation": 35e9, "headroom": 7.4e9,
+                          "budget": 31.47e9, "outside_max": 0.5e9},
+        "threads": {"affinity": 16, "physical_cores": 16,
+                    "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
+    })
+    sym = ns(Rinv_grid=np.array([np.eye(3, dtype=np.int32), -np.eye(3, dtype=np.int32)]),
+             translations=np.zeros((2, 3)), active_symmetry_rows=np.arange(2, dtype=np.int32),
+             trs_allowed=True, nk_tot=16, nk_red=4)
+    e_wfn = np.tile(np.linspace(-10.0, 10.0, 20) / 13.605693, (4, 1))
+    e_wfn[:, 3] = 0.0
+    e_wfn[:, 4] = 1.5 / 13.605693
+    wfn = ns(kgrid=(4, 4, 1), kgrid_shift=(0.0, 0.0, 0.0), kpoints=np.zeros((4, 3)),
+             kweights=np.full(4, 0.25), energies=e_wfn, nspinor=2, nspin=1,
+             fft_grid=(32, 32, 96), num_electrons=4.0, nelec=4, ngkmax=2000,
+             trs_reference=None, density_symmetry=None)
+    kpath = np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.5, 0.0, 0.0]])
+    kpath_data = (kpath, np.array([0.0, 0.5, 1.0]), [0, 2], ["G", "M"], [0])
+    args = ns(wfn_file=None, qp_rotations=None, eqp_file=None, guard_bands=4,
+              a_band=None, color=[], velocity=None, moments_grid=None,
+              output_file="bandstructure.dat")
+    params = {"sys_dim": 2, "nval": 4, "ncond": 4, "htransform_qr_eps": 1e-3}
+    esrc = clean_energy_source_text(wfn_path=str(tmp_path / "WFN.h5"))
+
+    out = tmp_path / "htransform.out"
+    with RunSession(runtime, "htransform", HTransformProductionReport, str(out), stages=()) as run:
+        rep = run.report
+        rep.begin(input_file=str(deck), output_file=str(tmp_path / "bandstructure.dat"),
+                  energy_source=esrc)
+        rep.devices(mesh_role="basis axes X x Y")
+        rep.intro(
+            input_file=str(deck), args=args, params=params, wfn=wfn, sym=sym,
+            wfn_path=str(tmp_path / "WFN.h5"), energy_source=esrc,
+            eigh_backend="auto", batched_route="auto", linalg_layout="auto",
+            n_return_bands=8, guard_bands=4, kpath_data=kpath_data,
+            fine_enabled=False, centroid_path=str(tmp_path / "c.txt"),
+            basis_cache_path=str(gal), material_class="insulator",
+        )
+        with timing.manual_stage(1, 3, "Wavefunctions and nodal Galerkin basis", name="htransform.setup") as st1:
+            rep.setup_rows(
+                centroid_file=str(tmp_path / "c.txt"),
+                centroids=ns(n_rmu=200, source_n_rmu=200,
+                             closure=ns(n_sym=2, n_violating=0, n_centroids=200, closed=True)),
+                n_rmu=200,
+                rank_record={"method": "kmeans_nodes", "nodes": 120, "centroids": 200,
+                             "retained_rank": 240, "carried_rank": 240, "null_padding": 0,
+                             "orbits": 60, "stacked_states": 192, "fit_seconds": 3.4,
+                             "metric_eps": 1.2e-2, "zero_weight_nodes": 8},
+                basis_state="written", basis_path=str(gal), elapsed_s=3.4,
+            )
+            st1.result("Nodal Galerkin basis (rank 240) ready on 16 coarse k")
+        with timing.manual_stage(2, 3, "Hamiltonian interpolation f(H) along k path", name="htransform.transform") as st2:
+            e_path = np.array([
+                [-5.0, -3.0, -1.0, -1e-9, 1.5, 2.5, 3.5, 4.5],
+                [-4.8, -2.8, -0.9, -0.2,  1.7, 2.6, 3.6, 4.6],
+                [-4.5, -2.5, -0.8, -0.4,  1.9, 2.8, 3.8, 4.8],
+            ]) / 13.605693
+            res = {
+                "band_start": 0, "nb_keep": 8, "nb_fit": 12,
+                "energies_sorted": e_path, "kpath_data": kpath_data,
+                "f_transform": {"scale_band_local": 11, "shoulder_band_local": 11,
+                                "a_ry": 1.0, "n": 3.0, "shift_ry": 0.9},
+                "coincident_path_indices": np.array([0, 2]),
+                "coincident_max_abs_ry": 1e-7, "coincident_rms_ry": 5e-8,
+                "energy_zero": "VBM",
+            }
+            rep.transform_rows(
+                result=res,
+                quality_record={"outer_shell_l2_fraction": 0.012, "outer_shell_max_over_r0": 0.004,
+                                "row_isometry_max": 1.5e-14, "locality_wall_seconds": 0.05},
+                fH_elapsed_s=0.9, path_elapsed_s=1.4,
+            )
+            st2.result("8 bands interpolated along 3 k-path points")
+        rep.results(result=res, enk_sigma_ry=e_wfn[:, :12].T, n_val=4,
+                    energy_source=esrc, written="bandstructure.dat")
+        rep.timings([
+            {"name": "htransform.imports", "inclusive": 1.0},
+            {"name": "initialize_wfns", "inclusive": 3.4, "peak_self": 1.2e9},
+            {"name": "ht.build_fH_R", "inclusive": 0.9, "peak_self": 0.8e9},
+            {"name": "ht.ws_code_table", "inclusive": 0.4, "peak_self": 0.5e9},
+            {"name": "ht.kpath_prep", "inclusive": 0.6, "peak_self": 1.5e9},
+            {"name": "ht.kpath_loop", "inclusive": 0.4, "peak_self": 1.1e9},
+        ], wall=7.0)
+        rep.finish(wall=7.0)
+
+    ht_txt = out.read_text()
+    for must in (
+        "RESOURCES", "INPUT FLAGS", "METHOD", "NUMERICAL PARAMETERS",
+        "ELECTRONIC STRUCTURE (WFN.h5)", "SYMMETRY", "K POINTS (IBZ, crystal coordinates)",
+        "BAND WINDOWS", "AUXILIARY INPUT FILES",
+        "Built and wrote galerkin_dft.h5", "Built real-space transformed Hamiltonian f(H)_R",
+        "Interpolated 8 bands along 3 k-path points",
+        "path band gap    1.5000 eV", "[1:8] returned, [1:12] fitted (4 guard)",
+        "Hamiltonian f(H) interpolation", "real-space f(H)_R transform",
+        "Wigner-Seitz pair table", "k-path setup & Fourier transform",
+        "k-path eigensolve & Newton inv",
+    ):
+        assert must in ht_txt, f"missing {must!r} in:\n{ht_txt}"
+    assert "-0.0000" not in ht_txt
+    assert "  mesh " not in ht_txt
+    for ln in ht_txt.splitlines():
         if set(ln) == {"-"}:
             assert len(ln) == blocks.WIDTH
         if str(tmp_path) not in ln:

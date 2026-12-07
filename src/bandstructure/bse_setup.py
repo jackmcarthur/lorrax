@@ -718,6 +718,12 @@ def compute_wfns_fi(
 
     lam_chunks, e_chunks, psi_chunks, c_chunks = [], [], [], []
     block_stats, inv_res_list = [], []
+    from common.progress import LoopProgress
+    _n_chunks = max(1, (q_pad.shape[0] + bs - 1) // bs)
+    _fi_prog = LoopProgress(
+        _n_chunks, title="fine-grid f(H) interpolation",
+        item_name="k-chunk", max_updates=min(_n_chunks, 10),
+        quiet_single=True).start()
     t_loop, logged = time.time(), 0
     for i in range(0, q_pad.shape[0], bs):
         if use_grid_fft:
@@ -744,12 +750,14 @@ def compute_wfns_fi(
         # (bs, rank, rank) fH_q (q-batched) inside it, and N chunks in flight
         # would hold N such transients (two OOMs in this module's history).
         jax.block_until_ready(psi_s)
+        _fi_prog.step()
         done = min(i + bs, nq)
         if done - logged >= max(32, bs) or done >= nq:
             logged = done
             dt = time.time() - t_loop
             log(f"    fH_q top-block {done}/{nq} q  {dt:.0f}s  "
                 f"{1e3 * dt / max(done, 1):.0f} ms/q")
+    _fi_prog.finish()
     _stats_host = jax.device_get(block_stats)
     log_top_block(log, f"fine-grid fH_q, returned bands [{b_min}, {b_max})",
                   nb_co,

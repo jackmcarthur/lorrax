@@ -1298,20 +1298,32 @@ def _static_sigma_channels(
             "it is refused rather than approximated; see "
             "gw_config.PACKED_PHOTON_COMPUTE_MODES.")
     elif builds_static_screened:
-        cohsex = compute_cohsex_sigma(
-            wfns, V_q, W_static, meta, mesh_xy,
-            Gij=Gij,
-            do_screened=True,
-            static_head_terms=static_head_terms,
-            compute_bare_x=True,
-            wfns_transverse=wfns_transverse,
-            bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
-            occupation_state=occupation_state,
-        )
+        with timing.section("sigma.cohsex") as _sec_csx:
+            cohsex = compute_cohsex_sigma(
+                wfns, V_q, W_static, meta, mesh_xy,
+                Gij=Gij,
+                do_screened=True,
+                static_head_terms=static_head_terms,
+                compute_bare_x=True,
+                wfns_transverse=wfns_transverse,
+                bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
+                occupation_state=occupation_state,
+            )
+            _sec_csx.watch(cohsex["sig_sx"], cohsex["sig_coh"])
         sig_x = cohsex["sig_x"]
         sig_sx = cohsex["sig_sx"]
         sig_coh = cohsex["sig_coh"]
         sig_x_b = cohsex["sig_x_b"]
+        if Gij is None:
+            from common.production_report import emit_milestone
+            _csx_shape = tuple(int(d) for d in np.shape(sig_sx))
+            _nb_s = int(getattr(meta, "nb_sigma", _csx_shape[-1] if _csx_shape else 0))
+            _nk_s = _csx_shape[0] if _csx_shape else int(getattr(meta, "nk_tot", 0))
+            emit_milestone(
+                "Computed static SX + COH (COHSEX)",
+                elapsed_s=_sec_csx.elapsed,
+                details=(("matrix", f"{_nb_s} x {_nb_s} bands on {_nk_s} k"),),
+            )
         if sig_x_b is not None:
             sigma_xc_incumbent = sig_sx + sig_coh
             sigma_lorentz = jnp.stack((
@@ -1643,10 +1655,11 @@ def _compute_mpa_sigma(
         # (OnShellSigma, gw.cd.sigma.cd_on_shell_body), never an omega-grid
         # cube on the deck's grid; its derivative slot is the CD derivative
         # accumulators' exact dSigma/domega on the pair table.
-        body = compute_sigma_c_cd_omega_grid(
-            wfns, cd_handle, meta, mesh_xy, sym=sym, config=config, run_dir=input_dir,
-            sig_x=sig_x, on_shell_request=request, **dict(body_options, omega_grid_ry=(
-                config.omega_grid_ry if request is None else request.frequencies_ry)))
+        with timing.section("sigma.cd_integrate"):
+            body = compute_sigma_c_cd_omega_grid(
+                wfns, cd_handle, meta, mesh_xy, sym=sym, config=config, run_dir=input_dir,
+                sig_x=sig_x, on_shell_request=request, **dict(body_options, omega_grid_ry=(
+                    config.omega_grid_ry if request is None else request.frequencies_ry)))
     else:
         body = compute_sigma_c_mpa_omega_grid(
             wfns, fit_path, meta, mesh_xy, sigma_w_model=sigma_w_model,

@@ -610,7 +610,7 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
         log.debug(head_moment_report(head))
         from common.production_report import emit_milestone
         emit_milestone(
-            "Computed q -> 0 head and wings",
+            "Computed q -> 0 head-wing corrections",
             elapsed_s=time.perf_counter() - _t_head0,
             details=_head_details,
         )

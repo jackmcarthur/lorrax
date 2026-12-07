@@ -1689,7 +1689,7 @@ class ZetaG:
         _admit_finalize(mesh, carry, max(peak, _new_bytes(zeros) - _local_bytes(carry)),
                         f"zeta face finalize G tile {st.g_tile}")
         from common.progress import LoopProgress
-        _v_title = ("bare Coulomb V(q) contraction" if with_v else "zeta G-tile write")
+        _v_title = ("Coulomb matrix elements <zeta|V_q|zeta>" if with_v else "zeta G-tile write")
         _vprog = LoopProgress(
             st.n_Gt, title=_v_title, item_name="G-tile",
             max_updates=min(st.n_Gt, 10)).start()
@@ -1964,7 +1964,7 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0):
                     f"zeta grouped face finalize ({len(zetas)} channels, {len(pairs)} V tiles)")
     from common.progress import LoopProgress
     _gprog = LoopProgress(
-        st0.n_Gt, title="bare Coulomb V(q) contraction", item_name="G-tile",
+        st0.n_Gt, title="Coulomb matrix elements <zeta|V_q|zeta>", item_name="G-tile",
         max_updates=min(st0.n_Gt, 10)).start()
     V, S = zeros()
     for t in range(st0.n_Gt):

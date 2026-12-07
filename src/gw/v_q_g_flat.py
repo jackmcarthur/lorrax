@@ -1219,7 +1219,7 @@ def _compute_V_q_g_flat_tiles(
         _read_total = 0.0
         _kernel_total = 0.0
         _vprog = LoopProgress(
-            n_tiles, title="bare Coulomb V(q) contraction", item_name="q-tile",
+            n_tiles, title="Coulomb matrix elements <zeta|V_q|zeta>", item_name="q-tile",
             max_updates=min(n_tiles, 10)).start()
         for t in range(n_tiles):
             q0 = t * q_tile

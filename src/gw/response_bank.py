@@ -4942,7 +4942,7 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                 device_bytes_per_rank=max(stream_bank.in_flight*pass_carry, 3*carry_per_sample))
     # The group accumulator is all-P sharded. Dense work and slab I/O batch
     # the irreducible parents of one frequency, with their own admission.
-    progress = LoopProgress(len(z), title="response frequency sweep",
+    progress = LoopProgress(len(z), title="polarizability chi0(z) and W(q, z) sweep",
                             item_name="frequency",
                             max_updates=min(len(z), 10)).start()
 

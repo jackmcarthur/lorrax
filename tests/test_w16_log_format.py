@@ -124,8 +124,11 @@ def test_gw_timing_table_default_clean_physics_vs_verbose_breakdown(tmp_path):
         rec("spole.screening_finalize", ("gw_jax.screening", "spole.screening_finalize"), 3.0, 5e9),
         rec("gw_jax.static_head", ("gw_jax.screening", "gw_jax.static_head"), 1.0, 4e9),
         rec("gw_jax.sigma", ("gw_jax.sigma",), 30.0, 4e9),
+        rec("sigma.exchange", ("gw_jax.sigma", "sigma.exchange"), 2.0, 6e9),
+        rec("sigma.hartree", ("gw_jax.sigma", "sigma.hartree"), 1.0, 5e9),
         rec("sigma.rule_plan", ("gw_jax.sigma", "sigma.rule_plan"), 2.0, 4e9),
         rec("sigma.tau_sweep", ("gw_jax.sigma", "sigma.tau_sweep"), 24.0, 35e9),
+        rec("tau.synthesis_setup", ("gw_jax.sigma", "sigma.tau_sweep", "tau.synthesis_setup"), 3.0, 12e9),
         rec("sigma.census", ("gw_jax.sigma", "sigma.census"), 1.0, 4e9),
         rec("gw_jax.kin_ion_load", ("gw_jax.kin_ion_load",), 1.0, 2e9),
         rec("gw_jax.qp_eigh", ("gw_jax.qp_eigh",), 5.0, 6e9),
@@ -133,26 +136,33 @@ def test_gw_timing_table_default_clean_physics_vs_verbose_breakdown(tmp_path):
     ]
     runtime = types.SimpleNamespace(process_index=0, facts={})
 
-    def render_timings(debug: bool) -> str:
-        out = tmp_path / f"t_{int(debug)}.out"
+    def render_timings(debug: bool, *, config=None, recs=records, wall=100.0) -> str:
+        out = tmp_path / f"t_{int(debug)}_{id(config)}.out"
         rep = GWProductionReport(str(out), runtime=runtime, debug=debug, stdout=lambda *a: None)
         with patch("lxkit.memory.run", return_value={"budget": 60e9}):
-            rep.timings(records, wall=100.0)
+            rep.timings(recs, wall=wall, config=config)
         rep.close()
         return out.read_text()
 
     default_txt, verbose_txt = render_timings(False), render_timings(True)
 
-    # Default TIMING: crisp physics stages only, zero internal sub-timer jargon.
+    # Default TIMING: crisp, physics-informed stages (wavefunction I/O before zeta,
+    # separate Hartree & exchange, broken-out mode-distinct correlation, head-wing corrections).
     for expected in (
-        "  setup ", "  ISDF basis and bare Coulomb ", "    zeta fit ",
-        "    bare Coulomb V(q) ", "    wavefunctions + I/O ",
-        "  Screening ", "    Dyson / W ", "    tangential model ", "    head / wing ",
-        "  Self-energy ", "    quadrature rules ", "    correlation (tau sweep) ",
+        "  setup ", "  ISDF basis and bare Coulomb ",
+        "    wavefunction I/O ", "    fit ISDF basis zeta_q,mu(G) ",
+        "    Coulomb matrix <zeta|V_q|zeta> ",
+        "  Screening ", "    polarizability chi0(z) & W(q,z) ",
+        "    pole fit of W(q, omega) ", "    head-wing corrections ",
+        "  Self-energy ", "    bare exchange Sigma_x ", "    Hartree potential V_H ",
+        "    Sigma_c quadrature rules ", "    W(tau) pole synthesis setup ",
+        "    Sigma_c full-freq integration ",
         "  QP eigensolve + output ", "  total run ",
-        "35.00 GB in correlation (tau sweep)",
+        "35.00 GB in Sigma_c full-freq integration",
     ):
         assert expected in default_txt, f"missing {expected!r} in:\n{default_txt}"
+    assert default_txt.index("wavefunction I/O") < default_txt.index("fit ISDF basis zeta_q,mu(G)")
+    assert "Dyson / W" not in default_txt and "Hartree + exchange" not in default_txt
     # Uniform 92-col heading rule and blank-line group separation.
     default_lines = default_txt.splitlines()
     assert "-" * blocks.WIDTH in default_lines
@@ -164,6 +174,49 @@ def test_gw_timing_table_default_clean_physics_vs_verbose_breakdown(tmp_path):
     ):
         assert plumbing not in default_txt
     assert all(len(ln) <= blocks.WIDTH for ln in default_lines)
+
+    # Mode-distinct timing labels: GN-PPM and COHSEX must differ clearly from full-frequency.
+    ppm_cfg = types.SimpleNamespace(compute_mode=types.SimpleNamespace(value="gn_ppm"))
+    ppm_recs = [
+        rec("gw_jax.screening", ("gw_jax.screening",), 10.0, 8e9),
+        rec("chi.exec", ("gw_jax.screening", "chi.exec"), 4.0, 7e9),
+        rec("W.exec", ("gw_jax.screening", "W.exec"), 6.0, 8e9),
+        rec("gw_jax.sigma", ("gw_jax.sigma",), 15.0, 9e9),
+        rec("sigma.exchange", ("gw_jax.sigma", "sigma.exchange"), 2.0, 4e9),
+        rec("sigma.hartree", ("gw_jax.sigma", "sigma.hartree"), 1.0, 3e9),
+        rec("sigma.tau_sweep", ("gw_jax.sigma", "sigma.tau_sweep"), 12.0, 9e9),
+    ]
+    ppm_txt = render_timings(False, config=ppm_cfg, recs=ppm_recs, wall=25.0)
+    assert "polarizability chi0 (GN-PPM)" in ppm_txt
+    assert "screened W (GN-PPM)" in ppm_txt
+    assert "Sigma_c GN-PPM freq integration" in ppm_txt
+
+    cohsex_cfg = types.SimpleNamespace(compute_mode=types.SimpleNamespace(value="cohsex"))
+    cohsex_recs = [
+        rec("gw_jax.screening", ("gw_jax.screening",), 10.0, 8e9),
+        rec("chi.exec", ("gw_jax.screening", "chi.exec"), 4.0, 7e9),
+        rec("W.exec", ("gw_jax.screening", "W.exec"), 6.0, 8e9),
+        rec("gw_jax.sigma", ("gw_jax.sigma",), 8.0, 6e9),
+        rec("sigma.hartree", ("gw_jax.sigma", "sigma.hartree"), 2.0, 4e9),
+        rec("sigma.cohsex", ("gw_jax.sigma", "sigma.cohsex"), 6.0, 6e9),
+    ]
+    cohsex_txt = render_timings(False, config=cohsex_cfg, recs=cohsex_recs, wall=18.0)
+    assert "static polarizability chi0(0)" in cohsex_txt
+    assert "static screened W(q, 0)" in cohsex_txt
+    assert "static SX + COH (COHSEX)" in cohsex_txt
+
+    # Lazy static W(0) solve nested under gw_jax.persist_w0 must not double-count Screening wall.
+    p_recs = [
+        rec("gw_jax.screening", ("gw_jax.screening",), 20.0, 10e9),
+        rec("spole.bank", ("gw_jax.screening", "spole.bank"), 10.0, 10e9),
+        rec("spole.constructor", ("gw_jax.screening", "spole.constructor"), 5.0, 8e9),
+        rec("gw_jax.persist_w0", ("gw_jax.screening", "gw_jax.persist_w0"), 5.0, 6e9),
+        rec("chi.exec", ("gw_jax.screening", "gw_jax.persist_w0", "chi.exec"), 2.0, 6e9),
+        rec("W.exec", ("gw_jax.screening", "gw_jax.persist_w0", "W.exec"), 2.0, 6e9),
+    ]
+    p_txt = render_timings(False, recs=p_recs, wall=20.0)
+    assert "  Screening                                 20.00    100.00%" in p_txt
+    assert "static W(0) persist (BSE)" in p_txt
 
     # Verbose TIMING: retains full developer sub-timers.
     for detailed in ("spole bank_setup", "bank dispatch.sample_dyson", "bank other",

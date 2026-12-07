@@ -651,8 +651,11 @@ def time_reversal_lines(receipt, sym, *, consequence: str | None = None,
     note = None
     method = getattr(receipt, "method", "real-space-density") if receipt is not None else None
     if receipt is None:
-        value = ("used" if allowed else "not used") + (
-            " (no density check retained)" if verbose else "")
+        if not allowed and n_anti > 0:
+            value = "broken (magnetic)"
+        else:
+            value = ("used" if allowed else "not used") + (
+                " (no density check retained)" if verbose else "")
     elif method == "occupied-density-subspace" and receipt.trs_basis == "not-2c":
         value = ("used" if allowed else "not used") + (
             f" (nspin {int(receipt.nspin)}, nspinor {int(receipt.nspinor)}: no 2-component check)"

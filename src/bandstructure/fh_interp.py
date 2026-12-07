@@ -1379,6 +1379,17 @@ def log_top_block(log_fn, where: str, n_fit: int, steps, residual) -> None:
            f"{residual:.2e} (tol {TOP_BLOCK_TOL:.0e})"
            + ("" if residual <= TOP_BLOCK_TOL else
               f"  NOT CONVERGED in {TOP_BLOCK_MAX_ITER} iterations"))
+    if np.isfinite(residual) and TOP_BLOCK_TOL < residual <= TOP_BLOCK_REFUSE:
+        from common.log import message
+        logger.warning(
+            f"subspace eigensolve did not reach tolerance on {where}",
+            extra=message(
+                id="htransform_top_block_unconverged",
+                found=("max window residual", f"{residual:.2e} after {steps} iter"),
+                needs=f"<= {TOP_BLOCK_TOL:.0e} (refusal threshold {TOP_BLOCK_REFUSE:.0e})",
+                fix="check guard bands, nodal metric, and band-window separation",
+            ),
+        )
     if not np.isfinite(residual) or residual > TOP_BLOCK_REFUSE:
         raise RuntimeError(
             f"GATE top_block_not_converged: got: {where} window residual "
@@ -3446,7 +3457,8 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                 qp_corrected_band_range: tuple[int, int] | None = None,
                 progress_fn=None, quality_record_fn=None, sym=None,
                 return_coeffs: bool = False, B_at_mu=None,
-                metal_efermi_ry: float | None = None):
+                metal_efermi_ry: float | None = None,
+                on_fH_built=None):
     """Band energies on ``kpath_data`` from the nodal fH (module docstring).
 
     ``B_at_mu`` (:class:`isdf.galerkin.NodalInterp`) supplies the node
@@ -3528,13 +3540,35 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
 
     _t0 = _perf()                                          # instrument:
     coeffs = ctilde.reshape(nk, states, rank)
+    _captured_q: list = []
+
+    def _capture_quality(rec):
+        _captured_q.append(rec)
+        if quality_record_fn is not None:
+            quality_record_fn(rec)
+
     fH_R, (a_f, n_f, shift), f_eps, active_R_handle = build_fH_R(
         coeffs, enk_sigma, kgrid, mesh_xy,
         a_band_index=a_band_index,
         active_band_range=active_band_range, log_fn=log_fn,
-        quality_record_fn=quality_record_fn)
+        quality_record_fn=_capture_quality)
     jax.block_until_ready((fH_R, f_eps))                   # instrument:
-    timing.record("ht.build_fH_R", _perf() - _t0)          # instrument:
+    _t_fh = _perf() - _t0
+    timing.record("ht.build_fH_R", _t_fh)                  # instrument:
+    if on_fH_built is not None:
+        _scale_b = states - 1 if a_band_index is None else int(a_band_index)
+        on_fH_built(
+            band_start=fit_start,
+            f_transform={
+                "scale_band_local": _scale_b,
+                "shoulder_band_local": states - 1,
+                "a_ry": float(a_f),
+                "n": float(n_f),
+                "shift_ry": float(shift),
+            },
+            quality_record=_captured_q[-1] if _captured_q else None,
+            elapsed_s=_t_fh,
+        )
     use_active = active_R_handle is not None
     active_on_device = isinstance(active_R_handle, jax.Array)
 
@@ -3664,9 +3698,9 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
         _n_batches = int(nq_padded // batch_size)
         _path_progress = LoopProgress(
             _n_batches, progress_fn or (lambda *_: None),
-            title="Hamiltonian interpolation along k path",
+            title="k-path f(H) eigensolve & inversion",
             item_name="k batch", max_updates=min(_n_batches, 12),
-            enabled=progress_fn is not None).start()
+            enabled=progress_fn is not None, quiet_single=True).start()
         block_stats = []
         for i in range(0, nq_padded, batch_size):
             bk = wrapped_k[i:i + batch_size]

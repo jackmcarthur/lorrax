@@ -124,26 +124,37 @@ def _legacy_message(text: str) -> tuple[Message, bool]:
     if match:
         fname = os.path.basename(match.group(1))
         gaps_raw = match.group(2)
-        train_raw = _bands(match.group(3))
+        train_raw = match.group(3)
         sel_pairs = re.findall(r"(left|right)=\((\d+),\s*(\d+)\)", gaps_raw)
-        if sel_pairs:
-            sel_desc = " x ".join(
+        sel_desc = (
+            " x ".join(
                 f"{'protected' if k == 'left' else 'summed'} [{int(lo) + 1}:{hi}]"
                 for k, lo, hi in sel_pairs
             )
-        else:
-            sel_desc = _bands(gaps_raw)
+            if sel_pairs else _bands(gaps_raw)
+        )
+        tr_pairs = re.findall(r"(left|right)=\((\d+),\s*(\d+)\)", train_raw)
+        train_desc = (
+            " x ".join(
+                f"{'protected' if k == 'left' else 'summed'} [{int(lo) + 1}:{hi}]"
+                for k, lo, hi in tr_pairs
+            )
+            if tr_pairs else _bands(train_raw)
+        )
+        fix_cmd = match.group(4).strip()
+        if not fix_cmd.startswith("python"):
+            fix_cmd = f"python -m {fix_cmd}"
         return Message(
             "WARNING",
             "centroid_window_short",
             "centroid window is smaller than this run's zeta fit",
             found=(fname, f"trained on {sel_desc}"),
-            needs=train_raw,
+            needs=train_desc,
             lines=(
-                f"the zeta fit still trains on {train_raw}, "
+                f"the zeta fit still trains on {train_desc}, "
                 "but centroid placement was not optimized for the upper bands",
             ),
-            fix=f"python -m {match.group(4)}",
+            fix=fix_cmd,
         ), False
     match = re.search(
         r"H0 = kin_ion \+ V_H.*? is UNPHYSICAL\s*-\s*(\d+) of (\d+) \(k,n\) have an "
@@ -633,26 +644,51 @@ class ProductionReport:
     def timings(self, stages: Iterable[tuple], *, wall: float) -> None:
         """The timing table and the memory summary.
 
-        ``stages`` are ``(label, seconds)`` or ``(label, seconds, device peak
-        bytes)`` rows (``RunSession.stage_rows``).  The peaks, the host mark and
-        the budget are this rank's (process zero's); no collective is entered,
-        so a refusal can print the table too.
+        ``stages`` are ``TimingRow`` instances or tuples ``(label, seconds)``,
+        ``(label, seconds, device_peak_bytes)``, or
+        ``(label, seconds, device_peak_bytes, depth)`` (``RunSession.stage_rows``).
+        The peaks, the host mark and the budget are this rank's (process zero's);
+        no collective is entered, so a refusal can print the table too.
         """
         from common import timing
-        rows = []
+        rows: list[blocks.TimingRow] = []
         for stage in stages:
+            if isinstance(stage, blocks.TimingRow):
+                rows.append(stage)
+                continue
             label, seconds = stage[0], float(stage[1])
             peak = stage[2] if len(stage) > 2 else None
-            rows.append(blocks.TimingRow(str(label), seconds, 0,
-                                         None if peak is None else float(peak) / 1e9))
-        peaked = [row for row in rows if row.device_gb is not None]
-        top = max(peaked, key=lambda row: row.device_gb, default=None)
+            depth = int(stage[3]) if len(stage) > 3 else 0
+            rows.append(blocks.TimingRow(
+                str(label), seconds, depth,
+                None if peak is None else float(peak) / 1e9))
+        # Pick device_peak from leaf rows so group parents do not shadow the
+        # specific stage that set the high-water mark.
+        leaves = [
+            row for i, row in enumerate(rows)
+            if row.device_gb is not None
+            and not (row.depth == 0 and i + 1 < len(rows) and rows[i + 1].depth > 0)
+        ]
+        if not leaves:
+            leaves = [row for row in rows if row.device_gb is not None]
+        top = max(leaves, key=lambda row: row.device_gb, default=None)
         hosts = [float(r["host"]) for r in timing.records() if r.get("host") is not None]
         facts = getattr(self.runtime, "facts", None) or {}
         budget = float((facts.get("device_memory") or {}).get("budget") or 0.0) / 1e9
+        compile_str = None
+        try:
+            from common.jax_compile_cache import compile_cache_stats
+            cs = compile_cache_stats()
+            n_comp = int(cs.get("compiles", 0) or 0)
+            n_hits = int(cs.get("hits", 0) or 0)
+            t_comp = float(cs.get("compile_secs", 0.0) or 0.0)
+            if n_comp > 0 or n_hits > 0:
+                compile_str = f"{t_comp:.2f} s ({n_comp} compiled, {n_hits} cached)"
+        except Exception:  # noqa: BLE001
+            compile_str = None
         self.heading("Timing")
         self.emit_lines(blocks.timing_lines(
-            rows, wall=float(wall), budget_gb=budget or None,
+            rows, wall=float(wall), compile=compile_str, budget_gb=budget or None,
             device_peak=(top.device_gb, top.label) if top is not None else None,
             host_peak=(max(hosts) / 1e9, max(hosts) / 1e9) if hosts else None))
         if top is not None:

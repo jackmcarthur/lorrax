@@ -664,7 +664,7 @@ def _prepare_isdf_carriers(
     """Produce the fitted ISDF operators and wavefunction views."""
     from .tangential_screening import compile_w_model_ahead
     compile_w_model_ahead(config, meta, sym, mesh_xy)
-    with _manual_stage(1, _stage_count(qp_solver), "ISDF basis and bare Coulomb V(q)",
+    with _manual_stage(1, _stage_count(qp_solver), "ISDF basis zeta_q,mu(G) and Coulomb V_q",
                        name="gw_jax.isdf") as _stage:
         isdf = prepare_isdf_and_wavefunctions(
             cfg=config,
@@ -683,7 +683,7 @@ def _prepare_isdf_carriers(
         _v_shape = np.shape(getattr(isdf.V_qmunu, "values", isdf.V_qmunu))
         _n_q, _n_mu = (int(v) for v in _v_shape[:2])
         _q_tag = "IBZ q" if _n_q < int(sym.nk_tot) else "q"
-        _stage.result(f"ISDF basis and V(q) ready on {_n_mu} centroids, {_n_q} {_q_tag}")
+        _stage.result(f"ISDF basis zeta_q,mu(G) and V_q ready ({_n_mu} sites, {_n_q} {_q_tag})")
     V_qmunu = isdf.V_qmunu
     wfns = isdf.wf_bundle
     green_parent_carrier = getattr(isdf, 'green_parent_carrier', None)
@@ -747,7 +747,12 @@ def _prepare_oneshot_response(
     if stages.one_shot:
         # Stage 2 is the ``gw_jax.screening`` section: the minimax rule, the
         # head response, chi0 -> W, the head fold and the W persist.
-        stages.open(2, "Screened interaction W(q, omega)", name="gw_jax.screening")
+        stages.open(
+            2,
+            ("Static screened interaction W(q, 0)"
+             if mode is ComputeMode.COHSEX else "Screened interaction W(q, omega)"),
+            name="gw_jax.screening",
+        )
     if do_screened:
         with timing.section("gw_jax.minimax_quadrature", announce=True,
                             label="minimax tau-axis") as _sec_mm:

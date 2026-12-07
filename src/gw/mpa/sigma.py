@@ -3102,9 +3102,14 @@ def _integrate_sigma_batches(
                 for _row in plan:
                     if _batch_rows(_row, _batch) is not None:
                         total_tau += len(np.asarray(_row.window.nodes.t))
+        _sweep_title = (
+            "Sigma_c(omega) PPM frequency integration"
+            if (not synthesis and int(n_poles) == 1)
+            else "Sigma_c(omega) full-frequency integration"
+        )
         progress = LoopProgress(
-            max(1, total_tau), title="correlation Sigma_c tau sweep",
-            item_name="tau node", max_updates=10)
+            max(1, total_tau), title=_sweep_title,
+            item_name="quadrature node", max_updates=10)
         progress.start()
     for lo, Omega, B, B_odd in batches:
         if not synthesis and getattr(meta, 'mu_basis', None) is not None:
