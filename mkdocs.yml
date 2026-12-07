@@ -119,6 +119,7 @@ nav:
       - Design decisions: architecture/decisions.md
       - Layers: architecture/layers.md
       - Codebase: codebase.md
+      - Support-module index & recipes: architecture/support_modules_index.md
       - The FFI layer: architecture/ffi_layout.md
       - k-convolution: architecture/kconv.md
       - Compilation: architecture/compilation.md

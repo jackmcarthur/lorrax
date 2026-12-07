@@ -273,7 +273,9 @@ with `N_k N_b` eigenvalues; there is no host `N_orbit²` or `N_k N_b²` matrix.
 - **Route completeness.** No whole N_μ-scale matrix (side ≥ N_μ/2) is held on a
   rank without a mesh route beside it: a stage whose only candidates do so
   refuses (`GATE nmu2_no_backup`; `LORRAX_NMU2_BACKUP=report` makes it a
-  finding for a census).
+  finding for a census). Statically, `tools/lint/test_no_replicated_nb2.py`
+  forbids replicated `O(N_k N_b²)` / `O(N_μ²)` shardings, whole-matrix host
+  gathers, and pickling sharded arrays across `src/` and `services/*/src/`.
 
 ### Pricing coverage limits {#pricing-coverage}
 
@@ -741,6 +743,16 @@ The spatial callable owns its pass-price metadata. Resident-pole τ wrappers
 reuse that callable's geometry/provider identity; caller-supplied spatial
 programs are not cached, and no raw-object-id price registry remains.
 
+**Band-extrapolation compaction (`use_band_extrapolation`, Wave 19.5).**
+`gw.ppm_tau_kernel`, `gw.mpa.sigma`, and `gw.mpa.sector_sigma` compact each
+τ node's live brackets into a single `jax.lax.fori_loop(0, n_live, ...)` over
+the same spatial tile carry (`1.00×` spatial HBM, `1.13–1.26×` HLO, zero
+mode-7 convolutions on empty brackets, and deferred band-block reduce-scatters
+on square meshes). `gw.ppm_sigma` computes the `static_limit` COH term once
+across disjoint brackets (`1×` instead of `4×`) and extracts only diagonals to
+host, while `gw.cohsex_sigma` passes traced `band_lo`/`band_hi` scalars
+(`1` compile vs `4`).
+
 **Row passes run as one scan.** The passes of the Σ τ node, the static
 τ = 0 node, the sector node and the charge and four-current χ streams are
 equal windows of `R` rows (`subtile_stream.plan_windows`, through
@@ -784,6 +796,8 @@ the static Σ channels read it, before Hartree and the τ sweep.
 | matrix-element sweep (V_H, four-current) | the step's slabs, and FFT boxes `(2 + 2·n_comp)·n_s·N_r·16` per band of a band-layout operator | `mtxel_sweep.plan_sweep`: bands in the fewest chunks whose boxes fit the fixed tile | — |
 | ψ loader off the fit plan (ζ reuse, current faces) | one band tile of G-flat rows, samples and faces | `gflat_memory_model.loader_band_chunk`: the fixed tile, at least the automatic 16 | warns; one scan row |
 | kmeans candidate sketch | the sketch `16·R·M/P` (`R` = r′ rounded up to `P`) on the flattened-mesh candidate face; the k batch's one `faces='cand'` WFN face `16·N_k·N_b·n_s·M/P` (no `'y'` gather, no X face); a transposed right face and a fixed row tile; per select block the gather buffer `16·R·m_b`, the row slabs and their CholQR copies `3·16·R·t/P`, the replicated block basis `16·R·t` (`m_b` ≤ 1024 columns and one fixed tile of `R` rows, `t` = `m_b` rounded to the 128-column deflation chunk), and one streamed column panel of at most a fixed tile (the deflation and the column norms, `distrib_la.project_out` and `column_norms`; a whole-block update would hold a second sketch) | `centroid.sketch_select`: a closed-form proposal admitted first, then each executable (build per k batch, select block, one-pass chunked deflation) at its compiled price | warns and admits |
+| centroid Coulomb refinement (`--refine coulomb`, Wave 19–19.6) | canonical `(n_u, n_s, n_s, M_pad, M_pad)` Gram with separable 1D `jnp.take` unfold/fold (`_gather_2d_5d`, `_gather_last_3d` — drops Si 4³ gather `start_indices` from 3.08 GB to 114 KB), capped HBM/L2 block widths (`k_blk_pull ≤ 8`, `ug_blk ≤ 16`, `x_blk ≤ 16`), single-q fused forward/adjoint/backward pass with disjoint `t_occ`/`t_vir` (enabling `cache_t=True` on 40 GB cards), and `M_pad` bucketing (step 64 ≤ 2560, step 128 above) | `centroid.refine_objective` / `refine_probes` (adaptive 40 GB probe blocking, real `nq` loop) | streams k/q blocks |
+| Hartree occupied `psi_G` reuse | single-slot bounded host-spill (`gw.hartree.retain_occupied_psi_G`) holding `[0, nb)` band-sharded `psi_G` when agreed per-rank bytes fit `min(host_share/16, dev_room/8)` (`can_retain_occupied_psi_G`), avoiding a redundant `WFN.h5` read | `gw.hartree._book_density_price` / `_book_sweep_price` | skips spill; re-reads WFN |
 | moment bank, sample and line q spans | `(per_q·w + 16)` faces for a batch of `w` q parents; a streamed sample's span holds its value and slope rows, unpack and prefetch, `6·w` faces | `response_bank.parent_span`: under `linalg = local` (one whole matrix per rank) at least P parents per round, else the most within the fixed tile; rounds balanced | the ledger warns |
 | sector Σ(τ) sweep (bispinor) | band-complete ψ, then one row pass: the four-spinor parent Green and partner, the kconv call's Σ rows, W(t)'s pass rows | `subtile_stream.plan_windows` (`mpa.sector_sigma.sector_tau_factory`): equal windows within the fixed tile | — |
 | direct Γ head (bulk metals) | the compiled per-sample footprint × samples per call, split over every rank | `photon_direct_head.direct_gamma_chunk_plan`: the fixed tile, at least 2¹⁰ samples per rank, at most one 2¹⁷ replicate per call | — |
@@ -1207,6 +1221,7 @@ which latency is 20 % of the call, and the all-to-all floor at `β`.
    `gw.stage_inventory.host_bytes` estimates host memory before the run: the Z
    store on the host plus a measured 9 GB/rank.
 
+<a id="receipts"></a>
 ## The per-stage receipt
 
 Every `common.timing` section is a tracker of `lxkit.memory`. A planner books its

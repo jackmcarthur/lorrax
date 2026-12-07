@@ -6,7 +6,7 @@ work starts: JAX all-gathers the whole array to assert that every process
 passed the same value. Place process-replicated host data with
 `common.collectives.device_put_process_local` instead.
 
-## Mechanism (jax 0.9.1)
+## Mechanism (jax 0.9 / 0.12)
 
 `jax._src.dispatch._device_put_sharding_impl` enters its multi-process branch
 when the target sharding is not fully addressable, the operand is numpy, a
@@ -39,19 +39,26 @@ the staging.
 
 | the process holds | use |
 |---|---|
-| the whole global array, identical on every rank, inside `src/` | `common.collectives.device_put_process_local(host, sharding)` |
+| the whole global array, identical on every rank, inside `src/` | `common.collectives.device_put_process_local(host, sharding)` (or `replicate_to_mesh(host, mesh)` for `P()`) |
+| a small (≤ 64 KiB) repeated host control table | `common.collectives.device_put_process_local_cached(host, sharding)` (bounded 8 MiB/device LRU; never donate) |
+| a replicated non-negative `int32` index/offset scalar | `common.device_index.device_index(mesh, i)` (cached once per `(mesh, i)`, 0 XLA compiles) |
+| a generator `tile(idx)` that builds only this rank's shard | `common.collectives.device_put_process_tiles(shape, sharding, tile)` |
 | the whole global array, in a harness | `jax.make_array_from_callback(shape, sharding, lambda idx: host[idx])` |
 | only its own slice | `jax.make_array_from_process_local_data(sharding, local, global_shape)` |
 
 `device_put_process_local` (owned by `lxkit.placement`, re-exported from
 `common.collectives`) slices only the shards of this process's addressable
-devices and assembles them with `make_array_from_single_device_arrays`. It
-falls back to plain `device_put` at P = 1, on a fully addressable target, and
+devices and assembles them with `make_array_from_single_device_arrays`
+(for a process-local `jax.Array`, it slices on device without pulling to host).
+It falls back to plain `device_put` at P = 1, on a fully addressable target, and
 when the process owns no device in the sharding; a tracer or an already
 globally sharded array is resharded, never pulled to host.
 `LORRAX_CHECK_REPLICA=1` (or `check=True`) re-arms JAX's assertion for a
 debugging run. Precondition, the one `device_put` spends `2P × |x|` to check:
 **the host array must be bit-identical on every process.**
+`tools/lint/test_no_raw_device_put.py` statically forbids new raw
+`jax.device_put` calls outside `lxkit.placement` and `common.collectives`
+across `src/` and `services/*/src/`.
 
 ## Where `device_put` is correct
 

@@ -3,9 +3,13 @@
 This page says where each part of LORRAX lives: every package under `src/`
 and `services/`, what it owns, how it is entered, and who imports it, then
 one line per module. It is for a developer or agent about to read or change
-the source. What a module may import is a rule, owned by
-[the three levels](architecture/layers.md); contracts, equations and run
-policy live on the owner pages of the [documentation register](index.md#register).
+the source. To find the canonical 2D-mesh routine to reuse for a given task
+(WFN load + charge density, FFTs, collectives, dense LA, I/O, symmetry,
+Coulomb, quadrature, memory), see the
+[support-module index & recipes](architecture/support_modules_index.md). What a
+module may import is a rule, owned by [the three levels](architecture/layers.md);
+contracts, equations and run policy live on the owner pages of the
+[documentation register](index.md#register).
 
 ## The tree
 
@@ -40,12 +44,12 @@ else.
 | `common` | mixed: L1 physics helpers, L2 `rank_criterion`, `spectral_closure`, `pivoted_cholesky`, L3 collectives and glue | shared helpers: collectives, sharding and FFT glue, timing, units, WFN transforms, parallel-transport kernels | library | every package |
 | `solvers` | L2 | iterative eigensolvers and spectral methods with no physics: Davidson, simple Lanczos, KPM, pseudobands, Sternheimer CG | library | `bse`, `psp` |
 | `mixing` | L2 | fixed-point acceleration: Anderson | library | `gw.sc_iteration` (the SC loop) |
-| `runtime` | L3, except two modules (below the table) | process bootstrap, the driver session and report stream, padding receipts, compiled-memory checks, environment grammar, source closure, the fixed streaming tile | library; every driver calls `runtime.initialize_communicator_stack()` first | every driver |
+| `runtime` | L3, except three modules (below the table) | process bootstrap, the driver session and report stream, padding receipts, compiled-memory checks, environment grammar & freeze, source closure, in-process chain runner, the fixed streaming tile | library; every driver calls `runtime.initialize_communicator_stack()` first (`python -m runtime.chain` for in-process chains) | every driver |
 | `ffi` | L3 | the bridge to native libraries: loading and attestation, capability gates, FFT and k-convolution router, GEMM, parallel HDF5, the contour accumulator; the C++ sources | library; `ffi/cpp/stage/seal_bundle.py` seals a native bundle | `gw`, `bse`, `common`, `file_io`, `psp`, `bandstructure` |
 
-`runtime.cli_seam` and `runtime.tiles` are not named in the layer map
-(`tools/lint/test_layering.py`), so they take the L1 default; the rest of
-`runtime` is L3.
+`runtime.chain`, `runtime.cli_seam`, and `runtime.tiles` are not named in the
+layer map (`tools/lint/test_layering.py`), so they take the L1 default; the
+rest of `runtime` is L3.
 
 ## `src/gw`
 
@@ -54,6 +58,11 @@ else.
 | `__init__.py` | Package marker for GW and COHSEX drivers. |
 | `band_extrapolation.py` | Plans and evaluates self-energy band-window extrapolations. |
 | `band_partition.py` | Builds the three-way QSGW band partition. |
+| `cd/__init__.py` | Contour-deformation frequency integration for the GW driver (production route). |
+| `cd/chi0_rules.py` | χ₀ rules of the contour-deformation route (bank quadrature on the CD axis). |
+| `cd/laws.py` | Contour-deformation laws for Σ_c in the full-matrix layout. |
+| `cd/rule.py` | Imaginary-axis quadrature of the CD route: two-panel tan-mapped Gauss–Legendre rule. |
+| `cd/sigma.py` | Σ_c(ω) by contour deformation on the ISDF W(z). |
 | `centroid_k_unfold.py` | Contracts raw-parent k blocks on the orbit-packed centroid basis. |
 | `cohsex_sigma.py` | Orchestrates the static self-energy path. |
 | `comm_model.py` | O(1) collective cost model used by the planners. |
@@ -75,8 +84,6 @@ else.
 | `epsmat_config.py` | Parses and validates the `[epsmat]` input file. |
 | `epsmat_export.py` | The ζ-space W ↔ BerkeleyGW ε⁻¹(G, G′) maps, one q at a time: Coulomb whitening, the eps-sphere block, the reverse projection. |
 | `eqp_bgw.py` | Writes BerkeleyGW-compatible quasiparticle tables. |
-| `experimental/__init__.py` | Package for staged GW features not yet wired into `gw_jax`. |
-| `experimental/head_wing_schur.py` | Sharded head/wing/body Schur decomposition of W; the head-channel specs are live. |
 | `fermi_surface.py` | Builds finite-occupation Fermi-surface quadrature. |
 | `gflat_memory_model.py` | The route-G ζ-fit planner and the centroid-load tile rule. |
 | `greens_function_kernel.py` | Builds the parent Green operators (`build_G_parents`, `build_G_tau`, the `face_green_product` SUMMA) and moves them with symmetry actions. |
@@ -90,6 +97,9 @@ else.
 | `head_densify.py` | Densifies arrays whose divergent head is stored separately. |
 | `isdf_fitting.py` | Runs the route-G ζ fit and writes `zeta_q.h5` (`fit_zeta_to_h5`). |
 | `kin_ion_io.py` | Produces and reads kinetic-plus-ionic matrices. |
+| `ladder_head_fit.py` | Certified scalar head for the tangential physical density ladder. |
+| `ladder_tangential.py` | Feeds physical R/A ladder samples, exact slopes/moments and a matched Γ head into the common tangential constructor and Σ path. |
+| `lr_channels.py` | Dressed long-range channels of the static W at every coarse q. |
 | `minimax_config.py` | Defines shared minimax and sigma-quadrature settings. |
 | `minimax_screening.py` | Adapts certified minimax rules to screening windows and fitted kernels. |
 | `mixed_basis_pair_convolution.py` | Pair convolution of two plane-wave-sphere operators onto a response sphere; real-space path only. |
@@ -127,29 +137,37 @@ else.
 | `response_pencil.py` | Device-side Hankel shift pencils (`batched_chol_qr2` + Hermitian dilation `eigh_local`) for tangential rule construction. |
 | `restart_q_storage.py` | Stores the producer's q parents and the record that authenticates their unfold. |
 | `sc_iteration.py` | Runs one self-consistent iteration map. |
+| `sc_report.py` | Self-consistent loop main-log formatting: map rows and convergence table. |
 | `sc_state_identity.py` | Map-0 QP identities from multiplet-projector overlaps. |
 | `scissor.py` | Applies and reports scissor corrections. |
 | `screening.py` | Plans and executes screening calculations. |
 | `screening_bse.py` | The GW-side stage of `screening_diagrams = w_bse` / `w_rpa_resolvent`. |
-| `ladder_tangential.py` | Feeds physical R/A ladder samples, exact slopes/moments and a matched Γ head into the common tangential constructor and Σ path. |
+| `sigma_box_plan.py` | Denominator-box quadrature plan for dynamic Σ(ω). |
+| `sigma_dispatch.py` | Dispatches one self-energy call per resolved compute mode. |
+| `sigma_x_bispinor.py` | Implements bare-current exchange routes for spinor inputs. |
+| `stage_inventory.py` | Pre-run GN-PPM / shared GW stage memory inventory from deck sizes. |
+| `static_gauge_response.py` | Builds packed static-gauge response inputs. |
+| `static_screening.py` | Static W(0) and its q→0 head: an RPA Dyson solve for a BSE restart without W0, or the retained tangential model at ω = 0 for the W0 persist. |
+| `subtile_stream.py` | A node rule evaluated sub-tile by sub-tile: the loop of the direct χ₀ stream and of Σ τ, with orbit-cut row passes. |
 | `tangential_capacity.py` | Device-byte accounting for one tangential construction. |
 | `tangential_constructor.py` | Constructs the physical tangential W (Hermite/Ritz). |
 | `tangential_directions.py` | Selects directions and builds the per-parent state panels. |
 | `tangential_execution.py` | Runs tangential equations on the full x/y mesh. |
 | `tangential_gates.py` | Measured gates and diagnostics of a constructed tangential model. |
 | `tangential_head.py` | Evaluates current Gamma tangential W and routes its scalar head through the common head and MPA owners. |
+| `tangential_head_scalar.py` | Scalar-port head adapter to the common Hermite/Ritz construction. |
+| `tangential_incident.py` | Resolves the two-eV incident screening weight for the ordered optical parent. |
 | `tangential_local.py` | Runs tangential parent rounds, one parent per rank. |
+| `tangential_ordered_batch.py` | Projects complete ordered positive branches on their q-owning devices. |
+| `tangential_ordered_delivery.py` | Constructs and checks positive ordered optical branches before native publication. |
+| `tangential_ordered_support.py` | Finite passive-RPA spectral support from the first two bare FFT moments. |
+| `tangential_ordered_tail.py` | Nested optical and exterior projection of one stored positive ordered-GW branch. |
 | `tangential_pencil.py` | Builds resolvent-identity pencil columns for the tangential construction. |
 | `tangential_recipe.py` | Tangential-model input recipe and gate table. |
 | `tangential_reduction.py` | Ritz reduction of the tangential pencils. |
 | `tangential_screening.py` | Deck-driven tangential screening stage. |
 | `tangential_sectors.py` | Charge/current cross pencils on parent-local stacks. |
-| `sigma_box_plan.py` | Denominator-box quadrature plan for dynamic Σ(ω). |
-| `sigma_dispatch.py` | Dispatches one self-energy call per resolved compute mode. |
-| `sigma_x_bispinor.py` | Implements bare-current exchange routes for spinor inputs. |
-| `static_gauge_response.py` | Builds packed static-gauge response inputs. |
-| `static_screening.py` | Static W(0) and its q→0 head: an RPA Dyson solve for a BSE restart without W0, or the retained tangential model at ω = 0 for the W0 persist. |
-| `subtile_stream.py` | A node rule evaluated sub-tile by sub-tile: the loop of the direct χ₀ stream and of Σ τ, with orbit-cut row passes. |
+| `tangential_tail.py` | Positive high-frequency resolvent reduction for the reciprocal charge response. |
 | `v_q_bispinor.py` | Builds the packed bare-current interaction operator. |
 | `v_q_g_flat.py` | Builds Coulomb matrices from flattened reciprocal-space data. |
 | `vcoul.py` | Compatibility shim: the deck-facing q = 0 mini-BZ averages and Voronoi point wrapping over the `vcoul` service. |
@@ -160,16 +178,18 @@ else.
 
 | Module | Role |
 |---|---|
-| `__init__.py` | Package marker for shared LORRAX utilities. |
+| `__init__.py` | PEP 562 lazy top-level re-exports (`Meta`, `get_enk_bandrange`, `RYD_TO_EV`, `EV_TO_RYD`). |
 | `async_io.py` | A single-worker host dispatcher with bounded back-pressure. |
 | `band_degeneracy.py` | Finds degeneracy blocks and validates band-window boundaries. |
+| `bispinor_diag.py` | The one diagnostic environment switch of the bispinor (four-current) path. |
 | `bispinor_init.py` | The two bispinor carriers: the raw kinetic-balance lift (current vertices) and the large-block carrier $[\psi_L;0]$ (charge vertices). |
 | `centroid_basis.py` | The in-memory centroid order: whole symmetry orbits per shard. |
 | `chi_from_dipole.py` | Builds response data from dipole matrix elements. |
-| `collectives.py` | Wraps process collectives and communicator warm-up. |
-| `contract_bands.py` | Contracts band axes under explicit chunking. |
+| `collectives.py` | Wraps process collectives, KV-store metadata gathers, host spills, and communicator warm-up. |
+| `contract_bands.py` | Contracts band axes under explicit chunking with `ordered_psum_scatter`. |
 | `coulomb_sphere.py` | The per-q bare-Coulomb G-sphere in the padded WFN layout. |
-| `fft_helpers.py` | Provides the canonical sharded real/reciprocal FFT factories. |
+| `device_index.py` | Replicated `int32` device scalars placed once per `(mesh, i)` with 0 XLA compiles. |
+| `fft_helpers.py` | Provides the canonical sharded real/reciprocal FFT factories and re-exports the k-conv router. |
 | `four_current_model.py` | Defines shared packed-current model vocabulary and validation. |
 | `fourier_plan.py` | `LocalFourierPlan`: one local separable DFT with restricted per-axis supports. |
 | `gamma_matrices.py` | Supplies spinor gamma-matrix conventions. |
@@ -177,7 +197,8 @@ else.
 | `gpu_utils.py` | The run budget from this card's readers (`lxkit.memory.resolve`), the room, and host memory detection. |
 | `grouped_layout.py` | Describes grouped array layouts and transformations. |
 | `gvec_fft_box.py` | Maps reciprocal-vector spheres to and from FFT boxes. |
-| `jax_compile_cache.py` | Configures and audits JAX compilation caches. |
+| `host_read.py` | `host_tree`: one bit-exact device-to-host read of a pytree of small replicated device arrays. |
+| `jax_compile_cache.py` | Configures and audits JAX compilation caches, compile agreement, and `compile_ahead`. |
 | `jax_profile.py` | Controls bounded JAX profiling captures. |
 | `kq_mapping.py` | Builds k/q index mappings. |
 | `log.py` | The `lorrax.*` loggers, their structured extras, and the three handlers a driver session installs (main log, rank stream, JSON sidecar). |
@@ -201,6 +222,7 @@ else.
 | `units.py` | Defines unit conversions. |
 | `wfn_layout.py` | Describes wavefunction shardings and layout conversions. |
 | `wfn_transforms.py` | Loads and transforms wavefunctions in band chunks. |
+| `ws_images.py` | Per-pair Wigner–Seitz images of a coarse k-grid supercell. |
 | `zeta_projection.py` | Projects zeta data between basis layouts. |
 
 ## `src/centroid`
@@ -210,7 +232,9 @@ else.
 | `__init__.py` | Package marker for centroid selection. |
 | `candidates.py` | The prune's candidate plumbing: WFN faces at the candidates, k batches, orbit emission and the select refusal. |
 | `charge_density.py` | Averages a grid field over the space group (`symmetrize_on_grid`). |
+| `count_rule.py` | Charge ISDF centroid count rule from density overlap tolerance. |
 | `distribution.py` | Distributes centroid work and selected points. |
+| `es_nufft.py` | Native JAX Barnett Exponential-of-Semicircle (ES) Type-2 3D NUFFT. |
 | `kmeans_cli.py` | Command-line entry point for centroid generation. |
 | `kmeans_isdf.py` | Density-weighted periodic k-means (Lloyd) of the selection. |
 | `kmeans_plot.py` | Produces centroid diagnostics and plots. |
@@ -226,10 +250,11 @@ else.
 
 | Module | Role |
 |---|---|
-| `__init__.py` | Exposes the supported file-I/O surface. |
+| `__init__.py` | PEP 562 lazy top-level file-I/O re-exports. |
 | `_slab_io_ffi.py` | Implements the native SlabIO transport binding. |
 | `_slab_io_rank.py` | SlabIO's per-rank streamed tier: an operator written segment by segment and read back by output. |
 | `_slab_io_serial.py` | Implements serial SlabIO transport. |
+| `bgw_bsemat.py` | BerkeleyGW 4.0 `bsemat.h5`: schema, header, and matrix datasets. |
 | `bgw_epsmat.py` | The BerkeleyGW 4.0 `epsmat.h5` / `eps0mat.h5` format: schema, G order, writer. |
 | `centroids.py` | Loads centroid tables through one format and symmetry entry point. |
 | `commit_state.py` | Persistent completion receipt for collective artifact writes. |
@@ -266,6 +291,7 @@ The BSE contract is [BSE](architecture/bse.md); this table only says where each 
 | `absorption_common.py` | Shared absorption helpers: dipole slicing to the window, the ⟨0\|r̂\|S⟩ contraction, Lorentzian, JDOS, Kramers–Kronig, `.dat`/`.h5` writers. |
 | `absorption_haydock.py` | ε₂(ω) by the Haydock continued fraction on the TDA BSE; library code that `bse.bse_jax` calls with `haydock = true`. |
 | `bse_davidson_helpers.py` | Start subspace and diagonal preconditioners for `solvers.davidson.davidson` on the BSE vector layout. |
+| `bse_deck.py` | BSE deck keys: BerkeleyGW `absorption.x` and `kernel.x` names, read from the deck. |
 | `bse_densify.py` | Coarse-to-fine densification of the BSE bundle under `kgrid_fine`, its window dipoles included. |
 | `bse_gmres.py` | Shared matvec operands, the GMRES resolvent solve with the spectral deflation the W_BSE ladder reuses, and the diagonal preconditioner. The FEAST eigensolver was retired 2026-11-27; the file name is historical. |
 | `bse_head.py` | The q = 0 Coulomb head: its scalars and their rank-one injection. |
@@ -275,13 +301,19 @@ The BSE contract is [BSE](architecture/bse.md); this table only says where each 
 | `bse_loading.py` | Reads a GW restart into a BSE bundle: window, padding and q = 0 head; builds a missing static W(0) through `gw.static_screening` when the restart has none. |
 | `bse_nontda.py` | Structure-preserving full (non-TDA) eigensolver: the Davidson route (`full_bse_solver = davidson`, the default) and the dense build (`full_bse_solver = dense`, the reference). At a finite pair momentum (`data['partner']`) it builds the two operand sets of $\mathcal K$ (`operand_sets`), measures all four dense blocks and runs the Davidson's unpaired form. |
 | `bse_preconditioner.py` | Transition energies, the exchange pair amplitude and the exchange spin weight. |
+| `bse_qp_rotation.py` | Quasiparticle-rotated BSE transition basis (`bse_jax qp_rotations_file`). |
 | `bse_ring_comm.py` | The BSE mesh, shardings, folded RPA control, and physical R/A density-response matvec with one shared direct-rung field for both bra decodes. |
 | `bse_stack_matvec.py` | The trial-stack TDA matvec, the non-TDA pair applier (with `partner` an independent antiresonant input and second exchange vertex; with `head_tensor` the exchange head in both blocks), and the full-BSE matvec built on it. |
 | `bse_w_exact.py` | Finite-q physical pair payloads and the shared shifted solves, exact slopes/moments, density sources/readouts; also the folded RPA control. |
 | `bse_window.py` | The band window, its padding, the `--eqp` re-slice and the `eigenvectors.h5` writer. |
+| `bsemat_algebra.py` | BerkeleyGW head/wing/body of the static W from stored ISDF tensors. |
+| `bsemat_cli.py` | Driver (`python -m bse.bsemat_cli`): LORRAX static W → BerkeleyGW 4.0 `bsemat.h5`. |
+| `bsemat_export.py` | LORRAX static W → BerkeleyGW 4.0 `bsemat.h5` (TDA or extended). |
+| `dump_window_dipoles.py` | Driver (`python -m bse.dump_window_dipoles`): fine-grid window dipoles to HDF5. |
 | `exchange_path.py` | Exchange tiles V_Q along an exciton momentum path. |
 | `exciton_bands.py` | Finite-momentum exciton bands E_S(Q), Tamm–Dancoff or, with `full_bse = true`, the full BSE; `python -m bse.exciton_bands`. |
 | `head_resolvent.py` | The ladder's q = 0 micro-reducible tensor Ξ_ij(z), with matched physical velocity source/readout. |
+| `report_lines.py` | Pure text blocks of the BSE and exciton-band main logs: facts in, lines out. |
 | `vq_interp.py` | Arbitrary-Q bare-exchange tile V_Q. |
 | `w_ladder.py` | Ladder-corrected W_BSE(z) for `screening_diagrams = w_bse`. |
 | `w_omega_chain.py` | W_q(ω) from one block-Lanczos chain; called by `bse_w_exact`. |
@@ -318,8 +350,7 @@ A namespace package (no `__init__.py`).
 |---|---|
 | `dft_operators.py` | The plane-wave DFT Hamiltonian: build, apply, differentiate (kinetic velocity included). |
 | `dft_precond.py` | Davidson preconditioner and initial guess for the DFT Hamiltonian. |
-| `finite_q_head_interp.py` | Finite-q head and wing interpolation of the screened W; a proof of concept. |
-| `get_DFT_mtxels.py` | DFT Hamiltonian matrix elements; spin-degeneracy helpers. |
+| `dft_scalars.py` | Scalar DFT matrix-element normalization, kinetic diagonal, and spin degeneracy. |
 | `get_dipole_mtxels.py` | The dipole driver: the q → 0 velocity matrix `dipole.h5` and the parallel-transport artifact. |
 | `gvec_utils.py` | G-vector bookkeeping. |
 | `h_dft.py` | $H\psi$ as a black box for Davidson. |
@@ -356,7 +387,7 @@ Level L2: none of these modules knows what a band or a k point is.
 | `subspace_numerics.py` | Scale-relative rank discovery shared by the eigensolvers. |
 | `chebyshev.py` | Chebyshev expansion and KPM utilities. |
 | `dos.py` | Matrix-free density of states by KPM. |
-| `pseudobands.py`, `pseudobands_v2.py` | Pseudobands: stochastic plus Ritz, and Galerkin–Ritz with Gauss-quadrature energies. |
+| `pseudobands_v2.py` | Galerkin–Ritz pseudobands with Gauss-quadrature energies. |
 | `projectors.py` | Jitted subspace projectors for the Sternheimer solve. |
 | `sternheimer_precond.py` | Teter–Payne–Allan preconditioner. |
 | `sternheimer_solve.py` | The level-shifted CG Sternheimer solve; it applies `psp.dft_operators` (a registered layer exception). |
@@ -394,7 +425,9 @@ modules meet at one contract, ΔΣ = `apply(params, rho, t)`.
 
 | Module | Role |
 |---|---|
+| `mixing/__init__.py` | Package marker for fixed-point acceleration. |
 | `mixing/acceleration.py` | Anderson acceleration (the SC loop). |
+| `postprocess/__init__.py` | Package marker for postprocessing utilities. |
 | `postprocess/rotate_wfn_to_qp.py` | `WFN.h5` + `qp_wfn_rotations.h5` → `WFN_qp.h5`, on the WFN's own k wedge. |
 
 ## `src/runtime`
@@ -402,17 +435,23 @@ modules meet at one contract, ΔΣ = `apply(params, rho, t)`.
 | Module | Role |
 |---|---|
 | `__init__.py` | `initialize_communicator_stack()`: the one startup call every driver makes before importing JAX. |
-| `aot_memory.py` | The compiled per-rank peak memory of a kernel, cuFFT scratch included. |
+| `aot_memory.py` | The compiled per-rank peak memory of a kernel, cuFFT/hipFFT/kminor scratch included. |
+| `blas_env.py` | OpenBLAS spin tuning (`OPENBLAS_THREAD_TIMEOUT`) and CPU malloc arena cap (`M_ARENA_MAX=2`), verified per library (`GATE blas_spin`). |
+| `chain.py` | In-process multi-stage LORRAX driver chain (`python -m runtime.chain`). |
 | `cli_seam.py` | Answers `--help` and refuses bad arguments before the runtime starts. |
-| `env_flags.py` | The boolean environment-variable grammar. |
-| `jax_support.py` | Refuses a JAX stack outside the supported series. |
+| `env_flags.py` | The canonical boolean environment-variable grammar. |
+| `env_guard.py` | Freezes process-environment key additions at startup step 7b (`GATE env-frozen`). |
+| `jax_support.py` | Refuses a JAX/JAXLIB stack outside the supported leg windows (0.12 series; 0.9.1 also accepted on ROCm). |
 | `network_env.py` | Launch topology, Slurm host lists and the site profile (`config/<site>/site.toml`) applied before JAX and NCCL start. |
+| `ordered_exit.py` | Ordered collective process teardown for every `P > 1` entry point. |
 | `padding.py` | Mesh-padded axes: logical-to-carrier receipts, zero padding, masks ([padding](architecture/padding.md)). |
 | `pjrt_log_filter.py` | Removes known benign runtime notices from stderr. |
 | `production_stream.py` | One production stdout stream per driver invocation. |
+| `renames.py` | Single table of renamed deck keys, values, CLI flags, and HDF5 names. |
 | `run_session.py` | One driver invocation: report, stdout, timing, refusal, file table. |
-| `source_closure.py` | Seals one coherent source tree of the application and its services. |
-| `tiles.py` | The fixed 1 GiB tile every streamed loop sizes against. |
+| `source_closure.py` | Seals one coherent source tree of the application and its services (stdlib-only). |
+| `tiles.py` | The fixed 1 GiB tile (`TILE_BYTES`) every streamed loop sizes against. |
+| `vendor_kernels.py` | Vendor first-use policy: persistent kernel stores (rocFFT) and synchronous ROCm `rocblas_initialize` preload. |
 | `xla_memory.py` | XLA's GPU memory pool: its configuration and whether its numbers are real. |
 
 ## `src/ffi`
@@ -440,10 +479,32 @@ caller contracts ([substrate services](architecture/services.md)).
 
 | service | level | owns | extras |
 |---|---|---|---|
-| `distrib_la` | L3 | distributed dense linear algebra on the `('x','y')` mesh: plans, GEMM and SUMMA panels, eigh, Cholesky, LU, polar factor, with cuSOLVERMp/cuBLASMp, ScaLAPACK, ELPA and pure-JAX backends ([contract](services/distrib_la/api.md)) | `bench/` |
+| `distrib_la` | L3 | distributed dense linear algebra on the `('x','y')` mesh: plans, GEMM and SUMMA panels, eigh, Cholesky, LU, polar factor, with cuSOLVERMp, rocSOLVER, ScaLAPACK, ELPA and pure-JAX (`native2d`) backends ([contract](services/distrib_la/api.md)) | `bench/` |
 | `lxkit` | L3 (`deck_doctor` L1) | the foundation the services share: capability gates, the absent-versus-broken probe vocabulary, loop-carry marking (`mark_varying`), process-local placement, native-provider attestation, the cache root; `python -m lxkit.deck_doctor` preflights a deck | |
 | `minimax` | L1 | runtime quadrature rules: screening, Σ box rules, response-bank rules, their certificates ([contract](services/minimax.md)) | |
 | `symmetry_maps` | L1 | the space group of a deck: k-grid reduction, IBZ ⇄ full-BZ tables, unfolds, q-grid time-reversal policy, the QE-schema binding ([contract](services/symmetry_maps.md)) | |
 | `vcoul` | L1 | the bare and truncated Coulomb interaction, mini-BZ averages, the Coulomb sphere, BerkeleyGW `vcoul` parsing ([contract](services/vcoul.md)) | |
 | `wfn_loader` | L1 | ψ(G) from `WFN.h5`, by host read or collective MPI-IO ([contract](services/wfn_loader.md)) | |
 | `zeta_loader` | L1 | the `zeta_q.h5` reader and format contract ([contract](services/zeta_loader.md)) | `bench/` |
+
+## Static AST lint gates (`tools/lint/`)
+
+All 15 gates are auto-discovered by `bash tools/release_check.sh` (no GPU required):
+
+| gate | enforces |
+|---|---|
+| `test_layering.py` | L1 → L2 → L3 import direction and service top-level-only boundaries |
+| `test_startup_hygiene_lint.py` | blocks startup latency regressions: no import-time `initialize_communicator_stack()` in libraries/new CLIs, PEP 562 lazy `__init__.py` hubs (zero top-level JAX/NumPy/SciPy/h5py), no `multihost_utils.process_allgather` in startup/FFI, no `invalidate_caches()` in loops or `packages_distributions()`, no blocking `.wait()` in NVRTC staging/runtime, `ensure_jax_compile_cache()` before `prepare_mesh()`, no top-level NumPy in CLI pre-runtimes |
+| `test_compile_hygiene_lint.py` | blocks compile-time/HLO regressions: no `jax.jit` inside runtime loops, no banned dynamic `static_argnames`/`static_argnums`, no Python-unrolled bracket loops in Sigma kernels, no multi-axis `>= 4`-index `jnp.arange` fancy indexing, no `> 4`-operand `jnp.einsum` |
+| `test_reduction_lint.py` | no raw `lax.psum` / `psum_scatter` / `pmean` outside `lxkit.collectives` (must use `ordered_psum` / `ordered_psum_scatter` or `# exact-reduce:`) |
+| `test_no_raw_device_put.py` | no new raw `jax.device_put` outside `lxkit.placement` / `common.collectives` |
+| `test_no_replicated_nb2.py` | Invariant #8: no replicated `O(N_k N_b²)` / `O(N_μ²)` shardings, whole-matrix host gathers, or pickling sharded arrays |
+| `test_eigh_owner.py` | no direct `jnp.linalg.eigh` in `src/` (must call `distrib_la.eigh_local`) |
+| `test_fft_shardmap_context.py` | `local_{i,}fftn3` called only inside a `shard_map` builder (or ratcheted exception) |
+| `test_runtime_first.py` | `runtime` (and `blas_env.tune_at_import`) imported before `numpy`/`scipy`/`jax`/`h5py` |
+| `test_runtime_cli_imports.py` | runtime library modules never import standalone CLI drivers |
+| `test_env_grammar.py` | single boolean env-var grammar (`runtime.env_flags`) |
+| `test_env_registry.py` | every `LORRAX_*` env read has a `docs/reference/env_vars.md` row |
+| `test_nested_call_arity.py` | every call to a nested `def` supplies all required parameters |
+| `test_crossfile_requests.py` | single `initialize_communicator_stack()` per driver and cross-file contracts |
+| `test_docs_register.py` | every published doc is in `mkdocs.yml` `nav:` and every `docs/index.md` register link/anchor resolves |

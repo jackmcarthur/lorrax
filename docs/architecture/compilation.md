@@ -15,7 +15,7 @@ Code is cited as `file:line`; every measurement names its deck, $P$ and claim.
 | lowering | tracing a function to a jaxpr, then lowering the jaxpr to a StableHLO module |
 | request | one call of JAX's `compile_or_get_cached` on one rank: a persistent-cache read, or a compile |
 | real compile | one XLA backend compile (`backend_compile_and_load`) |
-| cubin cache | the per-user, writable image directory, `ffi.fft.cubin_cache_dir()` (`src/ffi/fft.py:424`): `kconv_mathdx/images` in the per-user cache tree (`lxkit.user_cache_root`: `$SCRATCH/.cache/lorrax`, else `~/.cache/lorrax`), one directory for every build and install |
+| cubin cache | the per-user, writable image directory, `ffi.fft.cubin_cache_dir()` (`src/ffi/fft.py:1444`): `kconv_mathdx/images` in the per-user cache tree (`lxkit.user_cache_root`: `$SCRATCH/.cache/lorrax`, else `~/.cache/lorrax`), one directory for every build and install |
 | store | a release's read-only image directory, `ffi.fft.CUBIN_STORE`: `cubin_store/` at the source root. A checkout has none unless one is built into it |
 | fully cold, release cold, warm | no store and both caches empty; the release's store present and the JAX cache empty (a release's first run); both caches hold every key the run needs |
 | hsuite | `tests/hsuite`, its 15 default driver stages at P4 on one A100-80 node (Na reads its fixed kinetic/ionic fixture), with the run directory, `TMPDIR`, `SCRATCH` and both caches node-local |
@@ -62,14 +62,15 @@ and serves every world size.
 | write | to a unique temporary, renamed into place (`rtc_build.cc`, `disk_store`), so concurrent ranks each publish a whole file |
 | read | a torn, foreign or non-ELF file is recompiled over the entry; one the driver refuses to load is unlinked first (`:251`) |
 | cost | about 7 s per image (claim 4129), on every rank that misses: nothing is shared until a file lands |
-| store | a process's first `cubin_cache_dir()` call links every store image the cache lacks into it (`ffi.fft.seed_cubin_cache`, `src/ffi/fft.py:451`) under a temporary name, renamed into place; a present entry is kept, a dangling link replaced. A bad store image is rebuilt into the cache over the link; the store file is never written. With the hsuite's 25-image store a cold run builds no image (claim 4126) |
+| store | a process's first `cubin_cache_dir()` call links every store image the cache lacks into it (`ffi.fft.seed_cubin_cache`, `src/ffi/fft.py:1456`) under a temporary name, renamed into place; a present entry is kept, a dangling link replaced. A bad store image is rebuilt into the cache over the link; the store file is never written. With the hsuite's 25-image store a cold run builds no image (claim 4126) |
+| prewarm pool & header staging | `rtc::PrewarmPool` (`src/ffi/cpp/common/rtc_build.{h,cc}`, 4 workers/rank + `urgent` queue) overlaps cold NVRTC builds with WFN/centroid setup: `gw.gw_jax._prewarm_gw_kgrid` calls `ffi.fft.prewarm_gw_kgrid` right after opening `WFN.h5`, enqueuing urgent ζ-fit mode=6, mode=10 (`prewarm_plane_fft`), and `LocalFourierPlan` fused pair (`prewarm_fourier_pair`) ahead of screening/Σ kconv modes. Startup step 7a launches non-blocking `ffi.fft.stage_nvrtc_headers()` to `/tmp/lorrax-<user>/nvrtc-include/<key>` only for `gw.*`/`bse.*` drivers (skipped when headers are already node-local). Warm startup probes are bypassed by content-keyed ready stamps on both CUDA (`_kconv_ready_stamp_payload` + ctypes `lrx_kconv_probe_toolchain`) and ROCm (`_kdft_ready_stamp_payload`: `device_kind`, `hiprtc_version`, `liblorrax_ffi_rocm.so` SHA-256) |
 | building a store | After a successful P4 hsuite, module acceptance snapshots its native-identity cache into the candidate's `cubin_store/`; publication verifies and copies the regular files and hashes into the clean source archive. The cache may also contain images from earlier runs; each native request still checks its own image key. No extra grids are compiled. For a larger store, `scripts/build_cubin_store.py` builds the 330 k-grid-keyed images of its `GRIDS` table with a fresh `SCRATCH`; smoke decks add the system-keyed ones: 392 images, 3.33 GB (claim 4127) |
 | another architecture | the `sm<XY>` in each name makes a store per-architecture: an A100 store gives an H100 run nothing. A device the installed cuFFTDx cannot target fails the startup probe, and every factory takes the XLA backend, announced on rank 0 and recorded as a demotion in every compile receipt and in the startup facts (`GATE mathdx-probe`, [k-convolution §13](kconv.md#refusals)) |
 
 **How the two caches meet.** Every mathdx custom call (the k-convolution
 family and the Fourier pair) carries two string attributes: `cubin_dir`, and
 `mathdx_root`, the wheel's install directory (`_mathdx_common`,
-`src/ffi/fft.py:418`). Both are in the HLO, so both enter the JAX key and the
+`src/ffi/fft.py:1321`). Both are in the HLO, so both enter the JAX key and the
 agreement fingerprint (§3) of every program holding such a call: a new
 `SCRATCH` or a moved venv misses every such program, and ranks whose strings
 differ are refused. A store changes neither string, so it changes no JAX key
@@ -97,25 +98,28 @@ A jit built inside a function is a new object on every call, so it lowers on
 every call; `jnp.zeros(..., device=sharding)` lowers once per (shard shape,
 dtype) instead (claim 4153). A `with mesh:` block would put its mesh into the
 trace context and re-trace held programs, so the runtime sets
-`jax_disallow_mesh_context_manager` (`src/runtime/__init__.py:262`), so a
+`jax_disallow_mesh_context_manager` (`src/runtime/__init__.py:287`), so a
 `with mesh:` block raises (claim 4194).
 
 **Every process lowers.** In production each driver is its own process, and
 the in-process cache dies with it. A warm persistent cache saves the XLA
-compile only: JAX needs the module to compute its key. The mesh warm-up
-compiles before the cache is armed and is never stored. A planner's candidate
-compiles (`runtime.aot_memory.check_chunk`: once, and once more over the room;
-`step_up`: one per step) are ordinary requests.
+compile only: JAX needs the module to compute its key. Because
+`ensure_jax_compile_cache()` is armed at step 6 — **before** `prepare_mesh()` /
+`nccl_warmup()` (step 7, 6 ops in one fused `jit(shard_map)`) and
+`_enforce_required_ffi()` (step 7a) — both mesh warmup and startup FFI probe
+JITs are stored and hit disk on every warm run. A planner's candidate compiles
+(`runtime.aot_memory.check_chunk`: once, and once more over the room; `step_up`:
+one per step) are ordinary requests.
 
 **The persistent cache.** `common.jax_compile_cache` arms JAX's own cache once
-per process (`ensure_jax_compile_cache`, step 7 of
+per process (`ensure_jax_compile_cache`, step 6 of
 `runtime.initialize_communicator_stack`).
 
 | aspect | rule |
 |---|---|
 | key | JAX's: the module, the compile options, `XLA_FLAGS`, jaxlib and the backend |
-| location | `$SCRATCH/.cache/lorrax/jax_compile/<namespace>/np{P}` (or `ISDF_JAX_CACHE_DIR`). The namespace names jax, jaxlib, the FFI bundle and the key schema (`cache_namespace`), never the LORRAX commit, which reaches a program only through its HLO. At multi-node $P > 1$, `common.jax_compile_cache` auto-detects whether the cache path is shared across nodes or node-local (e.g. `/tmp`) |
-| writes | on a shared cache, process 0 writes every program it compiles (threshold 0 s) and every rank reads; on a node-local (`/tmp`) multi-node cache, **local rank 0 per node** is elected writer via `_cache_write` patch so every node populates its own local cache without cross-node races, and `compile_receipt` warns on cross-rank hit divergence |
+| location | `$SCRATCH/.cache/lorrax/jax_compile/<namespace>/np{P}` (or `ISDF_JAX_CACHE_DIR`). The namespace names jax, jaxlib, the FFI bundle (memoized in `_ffi_identity`, skipping unloaded host leg on GPU) and the key schema (`cache_namespace`), never the LORRAX commit, which reaches a program only through its HLO. At multi-node $P > 1$, `common.jax_compile_cache` auto-detects whether the cache path is shared across nodes or node-local (e.g. `/tmp`); single-node jobs (`_is_single_node_job`) short-circuit to rank 0 with zero KV barriers or probe files |
+| writes | on a shared or single-node cache, process 0 writes every program it compiles (threshold 0 s) and every rank reads; on a node-local (`/tmp`) multi-node cache, **local rank 0 per node** is elected writer via `_cache_write` patch so every node populates its own local cache without cross-node races, and `compile_receipt` warns on cross-rank hit divergence |
 | warm-hit agreement & host trim | warm persistent-cache hits defer full MLIR text dump/regex and synchronous KV publish via fast async `ck:<cache_key>` publishing; after real cold compiles on **both CPU and GPU**, glibc `malloc_trim(0)` reclaims free compiler arenas under RSS/free-heap hysteresis (128 MiB default, honoring `LORRAX_MALLOC_TUNE`) |
 | ranks | on a miss every rank compiles the module itself (claim 683). Every rank asks for rank 0's key. JAX strips the device assignment from a GPU key. A CPU key also carries the device assignment and process-local device records. At $P > 1$ `_install_rank_invariant_cpu_key` removes both while retaining platform and target-machine bytes. On XLA 0.12 the CPU records are inside the authenticated `PjRtTopologyDescriptionProto`/`Any` envelope; an unknown or malformed serialization keeps JAX's original identity. JAX's per-fusion XLA caches are off at $P > 1$ |
 | host callbacks | stored like any other program since JAX 0.12 (`compiler._cache_write` refused them through 0.9). A checked dense solve stays callback-free inside [`distrib_la.checked_program`](../services/distrib_la/api.md#dense-factorizations), which spares it a host round trip per call |
@@ -262,19 +266,39 @@ tangential frequency rule, the pole model, the Σ plan). The 1566 real
 compiles under 50 ms (45.5 s) no thread can take; only fewer programs moves
 them (claim 4178).
 
-**`compile_ahead`.** `common.jax_compile_cache.compile_ahead(program, *args)`
-lowers on the calling thread in program order and reserves the agreement's
-request number there. XLA then compiles on one of min(8, physical cores)
-helper threads. Whichever of the helper and the live call reaches the compile
-first compiles under that number, and the other waits, so a program compiles
-once and takes one number on every rank, whatever the timing. Two owners
-submit: the scalar tangential W-model setup, before the ζ fit (V^(1/2) of
-the bare V's parents under a distributed `linalg`, and the MPA scalar head
-fit when a head correction is on), and a streamed bank (all its row passes at
-once). On the P4 hsuite this takes release cold from 336.7 to 326.3 s, with
-requests and compiles unchanged and eqp byte-identical; the CrI3 6×6
-bispinor deck moves by less than 1 s (claim 4210). The LLVM flag shortens
-each large compile; threads overlap whole compiles.
+**`compile_ahead` and `compile_ahead_once`.**
+`common.jax_compile_cache.compile_ahead(program, *args)` (and its
+signature-deduplicated wrapper `compile_ahead_once`) lowers on the calling
+thread in program order and reserves the agreement's request number there. XLA
+then compiles on one of min(8, physical cores) helper threads. Whichever of the
+helper and the live call reaches the compile first compiles under that number,
+and the other waits, so a program compiles once and takes one number on every
+rank, whatever the timing. Two owners submit: the scalar tangential W-model
+setup, before the ζ fit (V^(1/2) of the bare V's parents under a distributed
+`linalg`, and the MPA scalar head fit when a head correction is on), and a
+streamed bank (all its row passes at once). On the P4 hsuite this takes release
+cold from 336.7 to 326.3 s, with requests and compiles unchanged and eqp
+byte-identical; the CrI3 6×6 bispinor deck moves by less than 1 s (claim 4210).
+The LLVM flag shortens each large compile; threads overlap whole compiles.
+
+**Compile-count & HLO discipline (Waves 17–19.6).** Hot paths hold compile counts
+flat across iterations, brackets, and sizes via five shared idioms:
+- *Traced dynamic bounds/indices* (`common.device_index.device_index`,
+  `device_put_process_local_cached`) instead of static-arg recompiles (e.g.
+  `cohsex_sigma` traced `band_lo`/`band_hi`: 1 compile vs 4; `tangential_store`
+  dynamic slice starts; `tangential_directions` traced conjugate/scale).
+- *Compacted `lax.fori_loop` over live brackets* in `ppm_tau_kernel`,
+  `mpa.sigma`, and `mpa.sector_sigma` (1.13–1.26× HLO, zero empty-bracket
+  mode-7 convolutions).
+- *Extent bucketing + 1D `jnp.take`* in `centroid.refine_objective` (`_bucket_m`:
+  step 64 ≤ 2560, step 128 above; compact 1D gather replacing multi-index
+  tuples that blew up HLO/memory).
+- *Traced table operands* (bounded LRU placement) instead of multi-MB inline
+  StableHLO constants in `symmetry_maps.unfold_isdf_operator` /
+  `unfold_isdf_one_leg` (3.4 MB → 18.4 KB HLO).
+- *Pure-NumPy/SciPy host paths* for small scalar/host reductions (`vcoul.bulk_3d`
+  host bare/head reductions, `gw.response_pencil` host SciPy up to 256 on CUDA
+  and 1024 on ROCm).
 
 ## 6 Levers
 

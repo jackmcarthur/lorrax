@@ -1,23 +1,20 @@
 #!/bin/bash
 # release_check.sh — one command reproducing the pre-push bar.
 #
-# Login-node checks (always run; python3 3.7 is enough — the suites are the
-# AST gates, which run via their __main__ runners without jax):
-#   1-7. the seven login AST lint suites (tools/lint): test_layering,
-#        test_crossfile_requests, test_env_registry, test_env_grammar,
-#        test_fft_shardmap_context, test_no_raw_device_put,
-#        test_no_replicated_nb2
-#   8.   pyflakes F821 (undefined name) / F823 (undefined local) / syntax check
+# Login-node checks (always run — pure AST / static gates without jax):
+#   1.   ALL login AST lint suites discovered under tools/lint/test_*.py
+#        (currently 15 suites, including startup & compile hygiene gates)
+#   2.   pyflakes F821 (undefined name) / F823 (undefined local) / syntax check
 #        over all modified/added .py files in $BASE_REF..HEAD (graceful skip
-#        warning if pyflakes is absent on both python3 and .venv/bin/python)
-#   9.   tools/gen_input_reference.py drift check (the tool refuses on key
+#        warning if pyflakes is absent on python3 / .venv)
+#   3.   tools/gen_input_reference.py drift check (the tool refuses on key
 #        drift vs gw_config._DEFAULTS; a content diff vs the committed
 #        docs/input_reference.md also fails — regenerate and commit).
 #        The pre-run file is restored either way: the check never mutates
 #        the tree.
-#   10.  origin-delta blob scan: no blob > 1 MB introduced since $BASE_REF
-#   11.  secrets grep over the added lines of the $BASE_REF..HEAD diff
-#   12.  git status cleanliness (porcelain empty — no uncommitted work)
+#   4.   origin-delta blob scan: no blob > 1 MB introduced since $BASE_REF
+#   5.   secrets grep over the added lines of the $BASE_REF..HEAD diff
+#   6.   git status cleanliness (porcelain empty — no uncommitted work)
 #
 # --with-allocation additionally submits the fastloop mini-deck chain in
 # check mode (sbatch, 1 dev job) and waits for its verdict.  Exit codes of
@@ -27,9 +24,10 @@
 # check summary always prints at the end.
 #
 # Env overrides:
+#   LORRAX_PY            python binary for lint suites & generator (auto-detects venv / python3)
 #   RC_BASE_REF          delta base (default origin/main)
-#   RC_PYFLAKES_PYTHON   python binary to run pyflakes (auto-detects python3 / .venv)
-#   RC_FASTLOOP_SBATCH   fastloop script (default: the sandbox copy)
+#   RC_PYFLAKES_PYTHON   python binary to run pyflakes (auto-detects LORRAX_PY / python3 / .venv)
+#   RC_FASTLOOP_SBATCH   path to fastloop sbatch script (required for --with-allocation)
 #   RC_FASTLOOP_TIMEOUT  seconds to wait for the fastloop job (default 3600)
 
 set -u
@@ -38,13 +36,13 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO" || exit 1
 
 BASE_REF="${RC_BASE_REF:-origin/main}"
-FASTLOOP_SBATCH="${RC_FASTLOOP_SBATCH:-/scratch2/08271/jackmc/lorrax_sandbox/fastloop/run_fastloop.sbatch}"
+FASTLOOP_SBATCH="${RC_FASTLOOP_SBATCH:-}"
 FASTLOOP_TIMEOUT="${RC_FASTLOOP_TIMEOUT:-3600}"
 WITH_ALLOCATION=0
 for arg in "$@"; do
   case "$arg" in
     --with-allocation) WITH_ALLOCATION=1 ;;
-    -h|--help) sed -n '2,33p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    -h|--help) sed -n '2,31p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "unknown argument: $arg (only --with-allocation)"; exit 1 ;;
   esac
 done
@@ -65,11 +63,46 @@ record() {  # record <name> <rc> [detail]
   else VERDICTS+=("FAIL${3:+ — $3}"); FAILED=1; fi
 }
 
-# --- 1-7. the seven login AST lint suites (tools/lint) ---------------------------------------
-for t in test_layering test_crossfile_requests test_env_registry \
-         test_env_grammar test_fft_shardmap_context \
-         test_no_raw_device_put test_no_replicated_nb2; do
-  out=$(python3 "tools/lint/$t.py" 2>&1); rc=$?
+# Resolve Python for AST lint suites & input_reference generator:
+# prefer explicit $LORRAX_PY, then a python3 on PATH with pytest+numpy
+# (e.g. PATH-prepended venv), then $REPO/.venv/bin/python or $VIRTUAL_ENV,
+# falling back cleanly to bare python3.
+LINT_PY=""
+if [ -n "${LORRAX_PY:-}" ]; then
+  LINT_PY="$LORRAX_PY"
+else
+  for cand in python3 "$REPO/.venv/bin/python" "${VIRTUAL_ENV:+${VIRTUAL_ENV}/bin/python}"; do
+    [ -n "$cand" ] || continue
+    if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
+      if "$cand" -c "import pytest, numpy" >/dev/null 2>&1; then
+        LINT_PY="$cand"
+        break
+      fi
+    fi
+  done
+  LINT_PY="${LINT_PY:-python3}"
+fi
+
+# Pin checkout-local src/ and services/*/src ahead of any editable venv install.
+LINT_PYTHONPATH="$REPO/src"
+for svc_src in "$REPO"/services/*/src; do
+  [ -d "$svc_src" ] && LINT_PYTHONPATH="${LINT_PYTHONPATH}:${svc_src}"
+done
+if [ -n "${PYTHONPATH:-}" ]; then
+  LINT_PYTHONPATH="${LINT_PYTHONPATH}:${PYTHONPATH}"
+fi
+
+# --- 1. all login AST lint suites (tools/lint/test_*.py) ------------------------------------
+LINT_SUITES=()
+for f in "$REPO"/tools/lint/test_*.py; do
+  [ -f "$f" ] && LINT_SUITES+=("$f")
+done
+if [ "${#LINT_SUITES[@]}" -eq 0 ]; then
+  record "tools/lint discovery" 1 "no tools/lint/test_*.py suites found"
+fi
+for f in "${LINT_SUITES[@]}"; do
+  t="$(basename "$f" .py)"
+  out=$(PYTHONPATH="$LINT_PYTHONPATH" "$LINT_PY" "$f" 2>&1); rc=$?
   tail_line=$(printf '%s\n' "$out" | tail -1)
   if [ "$rc" -eq 0 ]; then
     record "$t" 0
@@ -79,10 +112,10 @@ for t in test_layering test_crossfile_requests test_env_registry \
   fi
 done
 
-# --- 8. pyflakes F821/F823/syntax check over changed .py files ($BASE_REF..HEAD) -------------
+# --- 2. pyflakes F821/F823/syntax check over changed .py files ($BASE_REF..HEAD) -------------
 PYFLAKES_PY=""
-for cand in "${RC_PYFLAKES_PYTHON:-}" python3 "$REPO/.venv/bin/python" \
-            "${VIRTUAL_ENV:+${VIRTUAL_ENV}/bin/python}"; do
+for cand in "${RC_PYFLAKES_PYTHON:-}" "${LORRAX_PY:-}" "$LINT_PY" python3 \
+            "$REPO/.venv/bin/python" "${VIRTUAL_ENV:+${VIRTUAL_ENV}/bin/python}"; do
   [ -n "$cand" ] || continue
   if command -v "$cand" >/dev/null 2>&1 || [ -x "$cand" ]; then
     if "$cand" -m pyflakes --version >/dev/null 2>&1; then
@@ -175,10 +208,10 @@ PY
   fi
 fi
 
-# --- 9. input-reference drift ---------------------------------------------
+# --- 3. input-reference drift ---------------------------------------------
 REF_DOC="docs/input_reference.md"
 SAVED=$(mktemp); cp "$REF_DOC" "$SAVED"
-gen_out=$(python3 tools/gen_input_reference.py 2>&1); gen_rc=$?
+gen_out=$(PYTHONPATH="$LINT_PYTHONPATH" "$LINT_PY" tools/gen_input_reference.py 2>&1); gen_rc=$?
 if [ "$gen_rc" -ne 0 ]; then
   record "input_reference drift" 1 "generator refused (key drift): ${gen_out}"
 elif ! git diff --quiet -- "$REF_DOC"; then
@@ -190,7 +223,7 @@ else
 fi
 cp "$SAVED" "$REF_DOC"; rm -f "$SAVED"   # never mutate the tree
 
-# --- 10. origin-delta blob scan (> 1 MB) ----------------------------------
+# --- 4. origin-delta blob scan (> 1 MB) -----------------------------------
 big=$(git rev-list --objects "$BASE_REF"..HEAD 2>/dev/null \
       | git cat-file --batch-check='%(objecttype) %(objectname) %(objectsize) %(rest)' \
       | awk '$1=="blob" && $3>1048576 {printf "%.1fMB %s\n", $3/1048576, $4}')
@@ -201,7 +234,7 @@ else
   printf '%s\n' "$big"
 fi
 
-# --- 11. secrets grep over the added lines of the delta -------------------
+# --- 5. secrets grep over the added lines of the delta --------------------
 # Pattern set: private-key blocks, AWS/GitHub/GitLab/Slack/OpenAI-style
 # tokens, and assignment-shaped credentials.
 SECRET_RE='BEGIN (RSA|EC|OPENSSH|DSA|PGP) PRIVATE KEY|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|glpat-[A-Za-z0-9_-]{20}|xox[baprs]-[A-Za-z0-9-]+|sk-[A-Za-z0-9]{40,}|(password|passwd|api_key|apikey|secret_key|auth_token|access_token)[[:space:]]*[=:][[:space:]]*["'"'"'][^"'"'"']{6,}'
@@ -213,7 +246,7 @@ else
   git diff "$BASE_REF"..HEAD | grep -E '^\+[^+]' | grep -Ei "$SECRET_RE" | head -5
 fi
 
-# --- 12. git status cleanliness -------------------------------------------
+# --- 6. git status cleanliness --------------------------------------------
 dirty=$(git status --porcelain)
 if [ -z "$dirty" ]; then
   record "git status clean" 0
@@ -224,7 +257,9 @@ fi
 
 # --- optional: fastloop check-mode on an allocation -----------------------
 if [ "$WITH_ALLOCATION" -eq 1 ]; then
-  if [ ! -f "$FASTLOOP_SBATCH" ]; then
+  if [ -z "$FASTLOOP_SBATCH" ]; then
+    record "fastloop check" 1 "RC_FASTLOOP_SBATCH not set (set path to run_fastloop.sbatch)"
+  elif [ ! -f "$FASTLOOP_SBATCH" ]; then
     record "fastloop check" 1 "sbatch script not found: $FASTLOOP_SBATCH"
   else
     # sbatch --parsable prints the job id as its last line.
