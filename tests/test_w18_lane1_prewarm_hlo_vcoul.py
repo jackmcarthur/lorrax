@@ -225,7 +225,7 @@ def test_prewarm_gating_and_queue_ordering(monkeypatch):
         mesh, wfn, SimpleNamespace(restart=False, sys_dim=0), sym) == (None, None)
     assert wfn._box_calls == []
 
-    # 3. Queue ordering in prewarm_gw_kgrid: fourier_pair -> mode=10 -> kconv run
+    # 3. Queue ordering in prewarm_gw_kgrid: kconv run (mode=1,6 urgent) -> mode=10 (urgent) -> fourier_pair
     order = []
     monkeypatch.setattr(ffi_fft, "prewarm_fourier_pair",
                         lambda m, n1, k1, n2, k2: order.append(("pair", n1, k1, n2, k2)))
@@ -239,19 +239,19 @@ def test_prewarm_gating_and_queue_ordering(monkeypatch):
         plane_spec=(36, 36, 18), fourier_pair=(18, 36, 19, 36))
     sb = ffi_fft.plane_fft_split(36, allow_noncoprime=True)
     assert order == [
-        ("pair", 18, 36, 19, 36),
-        ("plane", 36, 36, sb[0], sb[0], 18),
         ("run", 4, 4, 4, 1, 17, 1 | 2 | 4 | 8),
+        ("plane", 36, 36, sb[0], sb[0], 18),
+        ("pair", 18, 36, 19, 36),
     ]
 
-    # 4. Gamma-only kgrid=(1, 1, 1): still enqueues fourier_pair & mode=10!
+    # 4. Gamma-only kgrid=(1, 1, 1): still enqueues mode=10 & fourier_pair!
     order.clear()
     ffi_fft.prewarm_gw_kgrid(
         mesh, (1, 1, 1), 1,
         pair_variant=17, plane_spec=(36, 36, 18), fourier_pair=(18, 36, 19, 36))
     assert order == [
-        ("pair", 18, 36, 19, 36),
         ("plane", 36, 36, sb[0], sb[0], 18),
+        ("pair", 18, 36, 19, 36),
     ]
 
 

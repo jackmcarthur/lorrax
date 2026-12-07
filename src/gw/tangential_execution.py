@@ -800,6 +800,23 @@ def face_batch_width(meta, resolution, *, mesh, ledger, upstream, side, nq, comp
                 // reduction['aggregate_bytes_per_rank'] <= 1):
             width = 1
             continue
+        if width > 1:
+            # Optimistic lower-bound pre-filter before paying a ~6.5 s conservative_side
+            # XLA compile: compiled temp+outputs is empirically 0.82-1.63x of
+            # phase_dense_temporaries (FACE_PROGRAM_COPIES), so 0.75x never rejects a
+            # feasible width while immediately skipping doomed widths (e.g. w=10, w=6).
+            prior_parents_lb = ((int(nq) - 1) // width) * width
+            prior_outputs_lb = (int(held) * prior_parents_lb + int(nq) - 1) // int(nq)
+            q_price, _ = budget.quote(side, phase='reduction', eigen_side=eigen_side)
+            dense_tmp = int((q_price.get('terms_bytes_per_rank') or {}).get('phase_dense_temporaries', 0))
+            if dense_tmp > 0:
+                budget.program_bytes = int(0.75 * dense_tmp)
+                optimistic_red = row('reduction', extra(width) + prior_outputs_lb, eigen_side=eigen_side)
+                budget.program_bytes = 0
+                if optimistic_red['device_budget_status'] != 'PASS' and optimistic_red['aggregate_bytes_per_rank'] > 0:
+                    width = max(1, min(width - 1, width * optimistic_red['available_device_bytes_per_rank']
+                                       // optimistic_red['aggregate_bytes_per_rank']))
+                    continue
         room = face_eigh_room(reduction, held - int(reduction['workspace_bytes_per_rank']),
                               stage="tangential constructor batch admission")
         program, budget.resharded_eigh_scratch = compiled(width, room)

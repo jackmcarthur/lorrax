@@ -273,31 +273,22 @@ def _close_hermitian_cut(row, count, multiplet_tol):
 
 
 def _subspace_bucket(n: int, max_w: int) -> tuple[int, int] | None:
-    """Bucket ``(cert_width, ell)`` so infinity and imaginary selections share one executable."""
+    """Return ``(cert_width, ell)`` without inflating ``cert_w`` or ``ell`` past native bounds.
+
+    Inflating ``cert_w`` to a coarse ``n // 4`` rung forced extra subspace
+    iterations and cubic ``ell^3`` eigh work on ROCm (+9.9 s on Si 4^3).
+    Keeping ``cert_w = max_w`` and ``ell = max_w + max(32, max_w // 2)``
+    preserves exact native subspace iteration cost while still unifying all
+    ``(B, S, n, n)`` batch shapes and dynamic ``herm_sign`` values onto one
+    canonical ``(P, n, n)`` executable per ``(n, cert_w, ell)``.
+    """
     n, max_w = int(n), int(max_w)
     if n < _SUBSPACE_EIGH_MIN_N or max_w < 1 or max_w > n:
         return None
-    raw_ell = max_w + max(32, max_w // 2)
-    if raw_ell >= n // 2:
+    ell = max_w + max(32, max_w // 2)
+    if ell >= n // 2 or ell <= max_w:
         return None
-    q_rung = max(64, ((n // 4 + 63) // 64) * 64)
-    tiny_rung = max(64, n // 32)
-    if max_w <= tiny_rung and tiny_rung < q_rung // 2:
-        cert_w = ((max_w + 63) // 64) * 64
-    elif max_w <= q_rung:
-        cert_w = q_rung
-    else:
-        cert_w = ((max_w + 63) // 64) * 64
-    ell = ((cert_w + max(32, cert_w // 2) + 63) // 64) * 64
-    if ell >= n // 2:
-        cap_ell = ((n // 2 - 1) // 64) * 64
-        if cap_ell < raw_ell:
-            cap_ell = n // 2 - 1
-        ell = min(ell, cap_ell)
-        cert_w = min(cert_w, max(max_w, ell - max(32, max_w // 2)))
-    if ell >= n // 2 or ell <= cert_w:
-        return None
-    return int(cert_w), int(ell)
+    return int(max_w), int(ell)
 
 
 @lru_cache(maxsize=32)

@@ -1325,27 +1325,25 @@ def prewarm_gw_kgrid(
 ) -> None:
     """Best-effort background NVRTC precompile of GWJAX kconv + zeta cubins at WFN open (CUDA-only)."""
     try:
-        # Enqueue zeta fourier_pair and mode-10 plane FFT before kconv siblings:
-        # route-G ISDF fitting needs them first, and prewarm_fourier_pair uses
-        # urgent=false so queueing it ahead of kconv siblings ensures Rank 0's
-        # PrewarmPool starts it immediately right at WFN.h5 open.
-        if fourier_pair is not None:
-            n1, k1, n2, k2 = (int(v) for v in fourier_pair)
-            prewarm_fourier_pair(mesh, n1, k1, n2, k2)
+        # Enqueue urgent zeta_mubatch kconv kernels (mode=1, mode=6) FIRST, then
+        # mode=10 plane FFT (also urgent), then fourier_pair (needed later in V(q)).
+        # PrewarmPool workers immediately grab mode=1/6 and mode=10 during setup/WFN
+        # load so mode=6 never waits behind a 7 s fourier_pair compile.
+        kg = tuple(int(v) for v in kgrid)
+        if (len(kg) == 3 and min(kg) >= 1 and max(kg) <= KCONV_AXIS_MAX
+                and math.prod(kg) > 2 and kconv_backend(mesh, kg) == "mathdx"):
+            chi_flags = (
+                ((1 | 2) if minimax else 0)
+                | (4 if tangential else 0)
+                | (8 if include_m7 else 0)
+            )
+            _prewarm_mathdx(mesh, "run", *kg, int(ns), int(pair_variant), int(chi_flags))
         if plane_spec is not None:
             nb, nc, rows = (int(v) for v in plane_spec)
             prewarm_plane_fft(mesh, nb, nc, rows)
-        kg = tuple(int(v) for v in kgrid)
-        if len(kg) != 3 or min(kg) < 1 or max(kg) > KCONV_AXIS_MAX or math.prod(kg) <= 2:
-            return
-        if kconv_backend(mesh, kg) != "mathdx":
-            return
-        chi_flags = (
-            ((1 | 2) if minimax else 0)
-            | (4 if tangential else 0)
-            | (8 if include_m7 else 0)
-        )
-        _prewarm_mathdx(mesh, "run", *kg, int(ns), int(pair_variant), int(chi_flags))
+        if fourier_pair is not None:
+            n1, k1, n2, k2 = (int(v) for v in fourier_pair)
+            prewarm_fourier_pair(mesh, n1, k1, n2, k2)
     except Exception:  # noqa: BLE001
         pass
 

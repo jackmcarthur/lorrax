@@ -379,7 +379,8 @@ def test_w18_tangential_directions_unified_dense_and_subspace(mesh2x2, monkeypat
             np.testing.assert_allclose(s3[i], ev, rtol=1e-13, atol=1e-13)
             np.testing.assert_allclose(q3_h[i, :, :6].conj().T @ m8_np[i] @ q3_h[i, :, :6], np.diag(ev), rtol=1e-12, atol=1e-12)
 
-    # 2b. Subspace regime (n=512): inf_w=64 (+1.0, 3D), imag_w=128 (-1.0, 4D), (8,512,512) (0.0) -> 1 compile!
+    # 2b. Subspace regime (n=512): 3D (+1.0), 4D (-1.0), (8,512,512) (0.0) at same native width -> 1 compile
+    #     (no coarse cert_w inflation that would add extra ROCm subspace iterations!).
     td._leading_subspace_batch_kernel.cache_clear()
     n_sub = 512
     ep_sub = distrib_la.plan("eigh", mesh2x2, backend="off", n=n_sub)
@@ -397,7 +398,7 @@ def test_w18_tangential_directions_unified_dense_and_subspace(mesh2x2, monkeypat
         k, wf.put(s_inf_np, mesh2x2, P(("x", "y"), None, None)), 64,
         eigh_plan=ep_sub, column_extent=ce, real_rows=world)
     qs2, ss2 = td.leading_response_directions(
-        wf.put(s_im_np, mesh2x2, P(("x", "y"), None, None, None)), 128,
+        wf.put(s_im_np, mesh2x2, P(("x", "y"), None, None, None)), 64,
         eigh_plan=ep_sub, column_extent=ce, real_rows=world - 1, herm_sign=-1.0)
     qs3, ss3 = td.leading_response_directions(
         wf.put(s_8_np, mesh2x2, P(("x", "y"), None, None)), 64,
@@ -405,6 +406,8 @@ def test_w18_tangential_directions_unified_dense_and_subspace(mesh2x2, monkeypat
 
     heavy_sub = [c for c in compiles if c[1] > 20_000]
     assert len(heavy_sub) == 1, f"expected 1 subspace compile across 3 calls, got {heavy_sub}"
+    assert td._subspace_bucket(1104, 137) == (137, 205)
+    assert td._subspace_bucket(1104, 273) == (273, 409)
     for i in range(world):
         np.testing.assert_allclose(ss1[i], (1.0 + 0.1 * i) * ev_base, rtol=1e-12, atol=1e-12)
     assert len(ss2[world - 1][0]) == 0 and len(ss2[world - 1][1]) == 0
