@@ -138,10 +138,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Density start with --refine coulomb: k-means seeds "
                         "tried (seed, seed + 1, ...); each is refined and the "
                         "lowest J is kept, in the first placement and in "
-                        "every growth round of 'auto'. 0 (default): 3 when "
-                        "the set has fewer than 12 orbits or the cell keeps "
-                        "deep shells (the count block's 'hard shells' row), "
-                        "else 1.")
+                        "every growth round of 'auto'. 0 (default): at the "
+                        "first count 3 when the set has fewer than 12 orbits, "
+                        "else 1; in a growth round 3.")
     p.add_argument("--band-weight", type=float, default=0.0, metavar="GAMMA",
                    help="Experimental, default 0 (off). With --refine coulomb: "
                         "the descent weighs the pair densities of compact "
@@ -629,6 +628,15 @@ def _prune(args, wfn, sym, mesh, cand_idx, orbit_id, n_unique, N_c):
 #: 0.98); NiO at 24 orbits and hBN at 15 do not depend on the seed.
 FEW_ORBITS = 12
 FEW_ORBIT_STARTS = 3
+#: A growth round of ``n_centroids auto`` places and refines ``GROW_STARTS``
+#: seeds and keeps the lowest J (``--starts`` overrides).  A set that fails
+#: the count check is on a cell where the k-means draw matters: the descent
+#: never moves a point from one shell to another, and in CsAu and LaAlO3
+#: three seeds ended up to 3 times apart in J at one count and 2.2 to 8.0
+#: meV apart in the exchange, the excess in the semicore bands.  A set that
+#: passes at the first count is written from one start: CrI3 gave J of
+#: 4.6, 5.3 and 4.8e-6 over three seeds at 2.6 times the cost.
+GROW_STARTS = 3
 
 
 class _NoStages:
@@ -808,10 +816,9 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     # ranks the seeds, so place a few and keep the lowest.
     n_starts = 1
     if density_start and refine:
-        from .count_rule import deep_shell_cell
         n_starts = int(getattr(args, "starts", 0)) or (
-            FEW_ORBIT_STARTS
-            if kmeans_target < FEW_ORBITS or deep_shell_cell(counted) else 1)
+            FEW_ORBIT_STARTS if kmeans_target < FEW_ORBITS else 1)
+    grow_starts = int(getattr(args, "starts", 0)) or max(n_starts, GROW_STARTS)
 
     stages.begin(2, "Weighted k-means", name="centroid.kmeans")
     row("target", f"{M_cand} candidates = {kmeans_target} orbit representatives "
@@ -956,13 +963,12 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                 from .refine_stage import grow_to_tolerance
 
                 def _place_starts(n_new):
-                    # every seed of the first placement again at the grown count:
-                    # a round that kept one seed wrote a worse set than --starts found
+                    # GROW_STARTS seeds (or --starts) at the grown count, the lowest J kept
                     placed = [_place_density_start(
                         args, n_new, avec_ang, weight, mesh, mesh_axis, fft_grid, n_rtot,
                         orbit_aware, R, Rinv, tau, n_sym, seed=int(args.seed) + i,
                         prepared=prepared_grid, prepared_init_method=init_method)
-                        for i in range(n_starts)]
+                        for i in range(grow_starts)]
                     return [rows_i for rows_i, _ in placed], placed[0][1]
 
                 grown = grow_to_tolerance(

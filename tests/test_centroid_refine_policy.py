@@ -165,17 +165,6 @@ def test_growth_hands_every_start_to_the_refinement():
     assert seen == [3] and int(got.rows[0, 0]) == 1 and got.receipt["rounds"] == 1
 
 
-def test_deep_shell_cells_get_three_starts():
-    """The density start of a cell that keeps deep shells is placed from three seeds by default; NiO and Si keep
-    one (their sets did not depend on the seed)."""
-    from centroid.count_rule import deep_shell_cell as _deep_shell_cell
-    rule = SimpleNamespace(n_semicore=16.0)
-    assert _deep_shell_cell((rule, ((55, 1, 1), (79, 1, 1))))                     # CsAu, Cs 5s5p and Au 5s5p kept
-    assert not _deep_shell_cell((rule, ((28, 2, 2), (8, 2, 6))))                  # NiO: semicore, no atom from Rb on
-    assert not _deep_shell_cell((SimpleNamespace(n_semicore=0.0), ((42, 1, 6), (16, 2, 6))))
-    assert not _deep_shell_cell(None) and not _deep_shell_cell((rule, ()))
-
-
 def _toy_context(energies=True):
     """Two k, six bands on five plane waves along x in a 10 bohr cube: two flat deep bands of short waves, a gap,
     three valence bands of long waves, one empty band."""
