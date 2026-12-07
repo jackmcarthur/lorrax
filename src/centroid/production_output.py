@@ -25,7 +25,10 @@ KMEANS_STAGES = (
 
 def validate_mode_policy(args) -> None:
     """Refuse selector switches outside their domain, and current-mode
-    switches that change its physical metric."""
+    switches that change its physical metric.  A left-out ``n_centroids``
+    becomes ``auto`` here (``args.n_centroids_default`` records it)."""
+    if getattr(args, "n_centroids", None) is None:
+        args.n_centroids, args.n_centroids_default = AUTO_COUNT, True
     if float(getattr(args, "weight_power", 5.0 / 6.0)) <= 0.0:
         raise ValueError("--weight-power must be positive")
     semicore = getattr(args, "semicore_bands", None)
@@ -33,7 +36,7 @@ def validate_mode_policy(args) -> None:
         raise ValueError("--semicore-bands must be >= 0")
     start = getattr(args, "start", "auto")
     starts = int(getattr(args, "starts", 0))
-    refined = getattr(args, "refine", "none") == "coulomb"
+    refined = getattr(args, "refine", "none") in ("coulomb", "auto")
     if start == "density" and args.density_mode == "current":
         raise ValueError(
             "--start density places points on the occupied charge density; "
@@ -43,7 +46,7 @@ def validate_mode_policy(args) -> None:
     if starts > 1 and not (refined and start != "pool"):
         raise ValueError(
             "--starts compares starts by the J of their refinement; it needs "
-            "--refine coulomb with the density start")
+            "--refine coulomb or auto with the density start")
     if args.n_centroids == AUTO_COUNT:
         if args.density_mode == "current":
             raise ValueError(
@@ -167,9 +170,10 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
     :func:`centroid_budget`'s safe bound, printed last for comparison.
     """
     from .count_rule import (A_ATOM, A_BAND, BUFFER, GAMMA, J_STAR,
-                             TOLERANCES, UNREFINED, count_rule)
-    tol = int(rule.tolerance_mev)
-    j0, p = TOLERANCES[tol]
+                             TOLERANCES, UNREFINED, count_rule, hard_shell_atoms,
+                             residual_coefficients, same_tolerance)
+    tol = float(rule.tolerance_mev)
+    j0, p = residual_coefficients(tol)
     n_sc = rule.n_semicore
     if species is None:
         semicore = f"N_sc = {n_sc:g} (--semicore-bands)"
@@ -185,15 +189,16 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
         ("windows", f"L = {rule.L:g}, B = {rule.B:g} (window tops, spinor "
                     f"bands); N_occ = {rule.n_occ:g}; N_at = {rule.n_atoms}"),
     ]
-    residual = ("residual", f"J_v = {_sci(j0)} (B/N_occ)^{p:g} = "
-                            f"{_sci(rule.residual)} at {tol} meV RMS on Sigma_x")
+    residual = ("residual", f"J_v = {_sci(j0)} (B/N_occ)^{p:.3g} = "
+                            f"{_sci(rule.residual)} at {tol:g} meV RMS on Sigma_x")
     if rule.edge is None:           # the band-count form, step by step
         others = "; ".join(
-            f"{t} meV: {r.refined} refined, {r.unrefined} unrefined"
+            f"{t:g} meV: {r.refined} refined, {r.unrefined} unrefined"
             for t, r in ((t, count_rule(L=rule.L, B=rule.B, n_occ=rule.n_occ,
                                         n_atoms=rule.n_atoms, n_semicore=n_sc,
                                         tolerance_mev=t))
-                         for t in sorted(TOLERANCES, reverse=True) if t != tol))
+                         for t in sorted(TOLERANCES, reverse=True)
+                         if not same_tolerance(t, tol)))
         rows += [
             ("semicore", semicore),
             ("volume", f"s'^3 = [(L - N_sc)^1/3 + (B - N_sc)^1/3]^3 + 6 N_sc = "
@@ -205,7 +210,7 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
                       f"{rule.floor:.0f}"),
         ]
     else:                           # the count from the two window densities
-        others = "; ".join(f"{t} meV: {r} refined, {u} unrefined"
+        others = "; ".join(f"{t:g} meV: {r} refined, {u} unrefined"
                            for t, r, u in rule.others)
         b_mat = min(rule.B, max(rule.right_material, rule.L))
         hand = count_rule(L=rule.L, B=b_mat, n_occ=rule.n_occ,
@@ -225,9 +230,15 @@ def count_rule_lines(rule, *, species, written: int, refined: bool,
                         f"floor); {rule.unrefined} unrefined (x {UNREFINED:.2f})"),
         ("other tolerances", others),
         ("this run", f"{int(written)} written, {kind}: {ratio:.2f} x predicted"
-                     + (" (n_centroids = auto)" if auto else short)),
+                     + (" (n_centroids = auto)" if auto else "") + short),
+        ("scope", "Sigma_x RMS over the left window; QP energies needed up to 1.8 x (W pole model)"),
     ]
-    if rule.residual < HARD_SHELL_RESIDUAL:
+    heavy = hard_shell_atoms(n_sc, [z for z, n, _ in species] if species else [])
+    if heavy:
+        names = _species_text(tuple((z, 1, 0) for z in heavy)).replace(" x 0", "").replace("1 ", "")
+        rows.append(("hard shells", f"deep shells kept ({names}): 5-13 % more points needed at "
+                                    "5 meV, up to 2 x at 1 meV"))
+    elif rule.residual < HARD_SHELL_RESIDUAL:
         rows.append(("hard shells", f"J_v below {_sci(HARD_SHELL_RESIDUAL, 0)}: "
                                     "semicore and 2p shells can need up to twice "
                                     "the count"))
@@ -291,7 +302,7 @@ def pool_rank_warning(*, pool: int, written: int, unpicked: float | None,
         predicted = rule.predicted(refined)
         law = (f"  The count rule gives {predicted} "
                f"{'refined' if refined else 'unrefined'} points for "
-               f"{rule.tolerance_mev} meV RMS Sigma_x (written/predicted = "
+               f"{rule.tolerance_mev:g} meV RMS Sigma_x (written/predicted = "
                f"{int(written) / predicted:.2f})"
                + ("." if budget is None else
                   f"; the bound for unrefined points is 4 S = {budget[0]:.0f}."))
@@ -381,14 +392,17 @@ def kmeans_settings_rows(args, *, source) -> list:
     n_c = 0 if auto else int(args.n_centroids)
     m_cand = int(math.ceil(n_c * oversample)) if oversample > 1.0 else n_c
     current = args.density_mode == "current"
-    tolerance = int(getattr(args, "tolerance", 5))
+    tolerance = float(getattr(args, "tolerance", 5))
     start = getattr(args, "start", "auto")
-    refined = getattr(args, "refine", "none") == "coulomb"
+    refine = getattr(args, "refine", "none")
+    refined = refine == "coulomb"
     resolved = (start if start != "auto" else
+                "auto" if refine == "auto" and not current else
                 "density" if refined and not current else "pool")
     rows = [
-        Setting("n_centroids", AUTO_COUNT if auto else str(n_c), "cli",
-                f"the count rule's N at {tolerance} meV, set once the "
+        Setting("n_centroids", AUTO_COUNT if auto else str(n_c),
+                "default" if getattr(args, "n_centroids_default", False) else "cli",
+                f"the count rule's N at {tolerance:g} meV, set once the "
                 "windows are read" if auto else
                 "point budget: the centroids requested"),
         Setting("oversample", f"{oversample:g}", source("--oversample"),
@@ -429,15 +443,21 @@ def kmeans_settings_rows(args, *, source) -> list:
                         "max(1, 1024 // largest orbit)"))
     rows.append(Setting("sketch_gamma", f"{float(args.sketch_gamma):g}",
                         source("--sketch-gamma"), "in-block acceptance cut"))
+    rows.append(Setting("refine", refine, source("--refine"),
+                        "coulomb when the run qualifies, else none; RESULTS says which"
+                        if refine == "auto" else
+                        "Coulomb-weighted descent of the orbit-closed set" if refined else
+                        "the selection is written as it is"))
     rows.append(Setting("start", resolved, source("--start"),
                         "k-means on the occupied density at N; no pool, no prune"
                         if resolved == "density" else
+                        "density if the refinement runs, else pool" if resolved == "auto" else
                         "k-means on a pool, pruned by sketched QRCP"))
     if int(getattr(args, "starts", 0)):
         rows.append(Setting("starts", str(int(args.starts)), "cli",
                             "k-means seeds refined; the lowest J is kept"))
     if not current:
-        rows.append(Setting("tolerance", f"{tolerance} meV", source("--tolerance"),
+        rows.append(Setting("tolerance", f"{tolerance:g} meV", source("--tolerance"),
                             "count rule: RMS Sigma_x error of the predicted N"))
         semicore = getattr(args, "semicore_bands", None)
         if semicore is not None:
@@ -475,7 +495,7 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
                          written: int, out_file: str, orbit_aware: bool,
                          n_sym: int, windows, window_label: str,
                          density_mode: str, prune_rank, unpicked,
-                         lattice=None, fft_grid=None) -> list[str]:
+                         lattice=None, fft_grid=None, refinement=None) -> list[str]:
     """The kmeans RESULTS block: what was written, the selection funnel, the
     symmetries, the sampling metric and the measured pair-space rank (the
     count against the rule is the POINT COUNT RULE block above it).
@@ -501,6 +521,8 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
         ("pair-space rank", rank_text(prune_rank=prune_rank, written=written,
                                       pool=pool, unpicked=unpicked)),
     ]
+    if refinement is not None:
+        rows.append(("refinement", str(refinement)))
     return results_lines(rows)
 
 

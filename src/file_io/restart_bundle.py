@@ -1210,7 +1210,12 @@ def _unfold_face_program(mesh_xy, shape, dtype_str, n_sym_spatial: int):
 
 def unfold_parent_faces(faces, restart_file, input_file, mesh_xy, *,
                         family="charge", sym=None, header=None):
-    """Authenticate canonical parent faces and unfold only the selected BSE bands."""
+    """Authenticate canonical parent faces and unfold only the selected BSE bands.
+
+    The deck's centroid rows may lie on any lattice (``LoadedCentroids.lattice``):
+    the digest, the band metadata, the orbit packing and the k-unfold plan all
+    take it, and the faces are read from the restart, not sampled here.
+    """
     from common.centroid_basis import PackedCentroidBasis
     from file_io.centroids import load_centroid_basis
     from file_io.qp_wfn import authenticate_restart_qp_state_source_for_wfn
@@ -4522,20 +4527,22 @@ def read_vq_payload(restart_file: str, zeta_file: str, *,
     # pad centroids are inert (zero ψ and ζ rows).
     zx.update(read_coarse_interactions(restart_file, input_file, mesh,
                                        include_interactions=include_interactions))
-    from file_io.isdf_header import off_box_lattice
-    from zeta_loader import probe_zeta_file
-    probe_lat = probe_zeta_file(zeta_file).centroid_lattice
+    # The deck's centroid rows (the table the parent reader authenticated)
+    # lie on their own lattice; the ζ header must record the same one, and
+    # the centroid positions are rows / lattice.
+    from file_io.centroids import rows_to_frac
+    from file_io.isdf_header import table_lattice
+    from file_io.mf_header import read_mf_header
+    box = tuple(int(v) for v in read_mf_header(zeta_file).fft_grid)
     if input_file is not None:
-        from file_io.centroids import read_centroid_header
-        from file_io.mf_header import read_mf_header
         from gw.gw_config import LorraxConfig
-        _cfg_vq = LorraxConfig.from_input_file(input_file)
-        _, _deck_lat = read_centroid_header(_cfg_vq.paths.centroids_file)
-        zeta_lat = (None if _deck_lat is None
-                    else off_box_lattice(_deck_lat, read_mf_header(zeta_file).fft_grid))
+        zeta_lattice = table_lattice(
+            LorraxConfig.from_input_file(input_file).paths.centroids_file, box)
     else:
-        zeta_lat = probe_lat
-    zl = open_zeta(zeta_file, mesh=mesh, centroid_lattice=zeta_lat)
+        from zeta_loader import probe_zeta_file
+        zeta_lattice = probe_zeta_file(zeta_file).centroid_lattice
+    lattice = zeta_lattice or box
+    zl = open_zeta(zeta_file, mesh=mesh, centroid_lattice=zeta_lattice)
     zx["_zeta_loader"] = zl
     zx["ZG"] = _ZetaGTiles(zl, path=zeta_file,
                            mu_carrier=int(zx["psi"].shape[-1]))
@@ -4632,12 +4639,7 @@ def read_vq_payload(restart_file: str, zeta_file: str, *,
     zx["k_int"] = np.rint(zx["qfr_raw"] * kg[None, :]).astype(int) % kg[None, :]
     zx["k_lookup"] = {tuple(v): i for i, v in enumerate(zx["k_int"])}
     assert len(zx["k_lookup"]) == zx["nq"], "duplicate k labels in rk list"
-    lat_vq = (np.asarray(zeta_lat, dtype=np.float64)
-              if zeta_lat is not None
-              else np.array([zx["nx"], zx["ny"], zx["nz"]], dtype=np.float64))
-    zx["rmu_frac"] = rmu_idx / lat_vq[None, :]     # centroid frac coords s_μ
-    zx["rmu_flat"] = ((rmu_idx[:, 0] * zx["ny"]) + rmu_idx[:, 1]) * zx["nz"] \
-        + rmu_idx[:, 2]
+    zx["rmu_frac"] = rows_to_frac(rmu_idx, lattice)   # centroid frac coords s_μ
     zx["nv"] = int(ifmax.ravel()[0])
     assert np.all(ifmax == zx["nv"]), "ifmax not uniform over k"
     _fix_sphere_wrap(zx)
@@ -5349,6 +5351,10 @@ def read_kin_ion_diagonal(
     return full_diag[np.asarray(rows, dtype=np.int64)]
 
 
+#: ``_read_isdf_group``'s ``centroid_lattice`` for :func:`read_recorded_isdf_header`.
+_RECORDED_LATTICE = object()
+
+
 def _read_isdf_group(f: h5py.File, centroid_lattice=None) -> IsdfHeader:
     from file_io.isdf_header import IsdfHeader, _GROUP, refuse_isdf_lattice
     g = f[_GROUP]
@@ -5358,7 +5364,8 @@ def _read_isdf_group(f: h5py.File, centroid_lattice=None) -> IsdfHeader:
     recorded = g['centroids'].attrs.get('centroid_lattice')
     if recorded is not None:
         recorded = tuple(int(v) for v in np.asarray(recorded).reshape(3))
-    refuse_isdf_lattice(recorded, centroid_lattice, f.filename)
+    if centroid_lattice is not _RECORDED_LATTICE:
+        refuse_isdf_lattice(recorded, centroid_lattice, f.filename)
     # Legacy files predate the ``zeta_is_done`` field; treat as ``True``
     # (they were always written atomically at end-of-fit).  Legacy files
     # also predate ``zeta_layout``; treat as ``'r_space'``.  New files
@@ -5412,6 +5419,21 @@ def read_isdf_header(path: str | Path, *, centroid_lattice=None) -> IsdfHeader:
 def read_isdf_header_from_file(f: h5py.File, *, centroid_lattice=None) -> IsdfHeader:
     """Same as :func:`read_isdf_header` but operates on an open handle."""
     return _read_isdf_group(f, centroid_lattice)
+
+
+def read_recorded_isdf_header(path: str | Path) -> IsdfHeader:
+    """The ``isdf_header`` of ``path`` on the lattice the file itself records.
+
+    For a reader that does not turn the rows into positions: a transport
+    that carries them unchanged onto another file (the downfold's child ζ and
+    centroid table) and authenticates them against a bundle's
+    ``centroids_charge_md5``, which digests the lattice with the rows, or a
+    read of scalar metadata (the ζ fit stamp).  ``header.centroid_lattice``
+    is that lattice (``None``: FFT-box cells).  A reader that turns rows into
+    positions uses :func:`read_isdf_header` with its own lattice instead.
+    """
+    with open_h5_settled(str(path), 'r') as f:
+        return _read_isdf_group(f, _RECORDED_LATTICE)
 
 
 def require_parent_screening_consumer(config):

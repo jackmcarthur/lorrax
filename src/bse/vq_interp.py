@@ -1921,19 +1921,16 @@ def read_zeta_fit_provenance(zeta_file: str) -> dict | None:
     moved, and on a decoupled ``zeta_nband`` run the deck's band window is
     not the ζ-fit window at all.
 
-    Scalar metadata through serial h5py (:func:`file_io.read_isdf_header`),
-    safe on every rank before any tensor moves — same contract as
-    ``read_coulomb_policy_from_h5``.
+    Scalar metadata through serial h5py
+    (:func:`file_io.restart_bundle.read_recorded_isdf_header`: the stamp does
+    not depend on the lattice the centroid rows lie on), safe on every rank
+    before any tensor moves — same contract as ``read_coulomb_policy_from_h5``.
     """
     import json
 
-    from file_io.restart_bundle import read_isdf_header
-    from zeta_loader import probe_zeta_file
+    from file_io.restart_bundle import read_recorded_isdf_header
     try:
-        prov = read_isdf_header(
-            zeta_file,
-            centroid_lattice=probe_zeta_file(zeta_file).centroid_lattice,
-        ).fit_provenance
+        prov = read_recorded_isdf_header(zeta_file).fit_provenance
     except (OSError, KeyError, ValueError):
         return None
     if not prov:

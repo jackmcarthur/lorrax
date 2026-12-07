@@ -16,7 +16,7 @@ import argparse
 
 # The parser is built before the runtime starts (see ``__main__`` below), so
 # what it needs is imported here, from a module without the runtime's imports.
-from .count_rule import AUTO_COUNT, count_argument
+from .count_rule import AUTO_COUNT, count_argument, tolerance_argument
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -27,11 +27,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(allow_abbrev=False,
         description="Weighted k-means for ISDF sampling points.",
     )
-    p.add_argument("n_centroids", type=count_argument,
-                   help="Number of centroids N_c, or 'auto': the count rule's "
-                        "number for --tolerance (refined points with "
-                        "--refine coulomb, unrefined otherwise), from the "
-                        "densities of the two band windows.")
+    p.add_argument("n_centroids", type=count_argument, nargs="?",
+                   default=None,
+                   help="Number of centroids N_c, or 'auto' (default): the "
+                        "count rule's number for --tolerance (refined points "
+                        "when the refinement runs, unrefined otherwise), from "
+                        "the densities of the two band windows.")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--plot", action="store_true",
                    help="Emit a 3D matplotlib plot of centroids over ρ "
@@ -92,30 +93,38 @@ def build_parser() -> argparse.ArgumentParser:
                         "orbit is admitted while its in-block mean residual "
                         "is at least G times the block's leading score "
                         "(0 < G <= 1; default 0.7).")
-    p.add_argument("--refine", choices=("none", "coulomb"), default="none",
-                   help="'coulomb': after the prune, move the orbit-closed "
+    p.add_argument("--refine", choices=("auto", "coulomb", "none"),
+                   default="auto",
+                   help="'auto' (default): 'coulomb' when the run qualifies "
+                        "(charge channel; a scalar or spinor GW input file "
+                        "-i whose Coulomb settings it reproduces; an "
+                        "insulator; the full uniform k grid; an estimate "
+                        "within 85%% of a card), else 'none'; kmeans.out "
+                        "says which and why. 'coulomb': after the selection, "
+                        "move the orbit-closed "
                         "set downhill in the Coulomb-weighted fit residual "
                         "J = (J_v + J_x)/2 of the pair densities of the same "
                         "windows, with the deck's Coulomb kernel (slab "
                         "truncation included; needs -i), and write it on "
                         "the fine invariant centroid lattice, still closed "
-                        "under the crystal's symmetries. 'none' (default): "
-                        "the selection is written as it is.")
-    p.add_argument("--refine-iterations", type=int, default=60, metavar="N",
+                        "under the crystal's symmetries; a failed condition "
+                        "refuses. 'none': the selection is written as it is.")
+    p.add_argument("--refine-iterations", type=int, default=200, metavar="N",
                    help="Cap on L-BFGS iterates of --refine coulomb "
-                        "(default 60). Descent stops when J fell by less "
+                        "(default 200). Descent stops when J fell by less "
                         "than 3%% over 5 iterates; reaching the cap first "
                         "refuses (GATE refine_not_converged).")
     p.add_argument("--refine-probes", type=int, default=16, metavar="P",
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
                         "random, 1 on the largest v_q(G) (default 16). "
                         "--seed seeds them.")
-    p.add_argument("--tolerance", type=int, choices=(1, 5, 10), default=5,
+    p.add_argument("--tolerance", type=tolerance_argument, default=5.0,
                    metavar="MEV",
                    help="RMS error of the bare exchange, in meV, that the "
-                        "count rule aims at: 5 (default), 1 or 10. Sets the "
-                        "predicted N in kmeans.out and the N of 'auto'; an "
-                        "explicit count is used as given.")
+                        "count rule aims at: any value from 1 to 10 (default "
+                        "5; calibrated at 1, 5 and 10). Sets the predicted N "
+                        "in kmeans.out and the N of 'auto'; an explicit count "
+                        "is used as given.")
     p.add_argument("--start", choices=("auto", "density", "pool"),
                    default="auto",
                    help="Start of the selection. 'density': weighted k-means "
@@ -131,10 +140,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "lowest J is kept. 0 (default): 3 when the set has "
                         "fewer than 12 orbits, else 1.")
     p.add_argument("--semicore-bands", type=int, default=None, metavar="N",
-                   help="Count rule: spinor bands of shells below the atoms' "
-                        "outermost s shells (N_sc). Default: the file's "
-                        "electrons minus the atoms' outer-shell electrons; "
-                        "give it for a charged cell.")
+                   help="Semicore count N_sc (spinor bands of shells below "
+                        "the atoms' outermost s shells) of the by-hand row of "
+                        "the count block; the count itself does not use it. "
+                        "Default: the file's electrons minus the atoms' "
+                        "outer-shell electrons.")
     return p
 
 
@@ -372,6 +382,26 @@ def _resolve_symmetry(args, wfn):
     return None, None, None, 1, False
 
 
+#: The TIMING row of the refinement stage (label, timing section).
+REFINE_STAGE = ("Coulomb refinement", "refine")
+
+
+def _stage_total(args) -> int:
+    """``[i/N]`` stages of a run: weight, k-means, the prune of the pool start, the refinement."""
+    return ((3 if _start_mode(args) == "pool" and float(args.oversample) > 1.0 else 2)
+            + (getattr(args, "refine", "none") == "coulomb"))
+
+
+def _points_hint(args, wfn) -> int:
+    """The count the refinement's memory estimate is made for, before the densities are swept: the explicit
+    count, else the band-count form of the rule for refined points (above the count from the densities in a
+    cell with vacuum, so the estimate errs high)."""
+    if args.n_centroids != AUTO_COUNT:
+        return int(args.n_centroids)
+    counted = _count_rule(args, wfn, None)
+    return int(counted[0].refined) if counted else 0
+
+
 def _start_mode(args) -> str:
     """``'density'`` or ``'pool'``: the resolved ``--start``."""
     start = getattr(args, "start", "auto")
@@ -399,7 +429,7 @@ def _count_rule(args, wfn, densities=None):
         n_occ_bands=int(wfn.nelec),
         n_electrons=float(getattr(wfn, "num_electrons", np.nan)),
         atomic_numbers=[int(z) for z in np.asarray(wfn.atom_types)],
-        tolerance_mev=int(args.tolerance),
+        tolerance_mev=float(args.tolerance),
         n_semicore=getattr(args, "semicore_bands", None),
         densities=pair, cell_volume=float(wfn.cell_volume))
 
@@ -621,9 +651,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     row = stage_row if stages is not None else _NoStages.row
     stages = stages if stages is not None else _NoStages()
 
-    refine = getattr(args, "refine", "none") == "coulomb"
-    density_start = _start_mode(args) == "density"
-    oversample = 1.0 if density_start else float(args.oversample)
+    mode = getattr(args, "refine", "none")
     stages.begin(1, "Feature weight", name="centroid.feature_weight")
     with timing.section("setup.wfn_io"):
         wfn = WfnLoader(wfn_path)
@@ -648,9 +676,21 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
 
     R, Rinv, tau, n_sym, orbit_aware = _resolve_symmetry(args, wfn)
     n_val, n_cond = _resolve_sigma_window(args, wfn)
-    if refine:          # the refinement's static refusals, before the selection is spent
-        from .refine_stage import preflight
-        preflight(args, wfn, getattr(args, "sigma_deck", None), prune_band_ranges(args, n_val, n_cond)[:2])
+    reason = None
+    if mode != "none":      # whether the refinement runs, decided before the selection is spent
+        from .refine_stage import refine_policy
+        ok, reason = refine_policy(
+            args, wfn, getattr(args, "sigma_deck", None), prune_band_ranges(args, n_val, n_cond)[:2],
+            fft_grid, (Rinv, tau), _points_hint(args, wfn), mesh, strict=(mode == "coulomb"))
+        args.refine = "coulomb" if ok else "none"
+        if mode == "auto":
+            row("refine", "coulomb (auto)" if ok else f"none (auto): {reason}")
+    args.refine_mode, args.refine_reason = mode, reason
+    refine = args.refine == "coulomb"
+    density_start = _start_mode(args) == "density"
+    oversample = 1.0 if density_start else float(args.oversample)
+    if stages.total:
+        stages.total = _stage_total(args)
 
     # The weight, and from the same sweep the densities of the two
     # pair-density windows, which the count rule reads.
@@ -673,7 +713,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         rule = counted[0]
         args.n_centroids = rule.predicted(refine)
         row("count", f"auto: {args.n_centroids} = the count rule at "
-                     f"{rule.tolerance_mev} meV for "
+                     f"{rule.tolerance_mev:g} meV for "
                      f"{'refined' if refine else 'unrefined'} points")
     N_c = int(args.n_centroids)
     M_cand = int(np.ceil(N_c * oversample)) if oversample > 1.0 else N_c
@@ -826,7 +866,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                 refined = refine_selection(
                     args, wfn, sym, rows_in, fft_grid, group=(Rinv, tau),
                     windows=(left, right), deck=getattr(args, "sigma_deck", None),
-                    mesh=mesh, log=log)
+                    mesh=mesh, log=log, accept_cap=(mode == "auto"))
             tried.append((int(args.seed) + i, int(np.asarray(rows_in).shape[0]),
                           float(refined.receipt["j_start"]),
                           float(refined.receipt["j_end"])))
@@ -845,6 +885,21 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                  f"{receipt['evals']} evaluations, lattice {lattice}"
                  + (f"; the lowest J of {len(candidates)} starts"
                     if len(candidates) > 1 else ""))
+        if auto and density_start and counted is not None:
+            from .refine_stage import grow_to_tolerance
+            grown = grow_to_tolerance(
+                args, counted[0], densities, wfn, sym, receipt, n_unique, row,
+                place=lambda n_new: _place_density_start(
+                    args, n_new, avec_ang, weight, mesh, mesh_axis, fft_grid, n_rtot,
+                    orbit_aware, R, Rinv, tau, n_sym),
+                refine=lambda rows_in: refine_selection(
+                    args, wfn, sym, rows_in, fft_grid, group=(Rinv, tau),
+                    windows=(left, right), deck=getattr(args, "sigma_deck", None),
+                    mesh=mesh, log=log, accept_cap=(mode == "auto")))
+            if grown is not None:
+                centroid_indices, lattice, receipt = grown.rows, grown.lattice, grown.receipt
+                n_unique = int(np.asarray(centroid_indices).shape[0])
+                centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
 
     return SimpleNamespace(
         wfn=wfn, indices=np.asarray(centroid_indices, dtype=np.int64),
@@ -857,6 +912,21 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         start="density" if density_start else "pool", starts=tried)
 
 
+def _place_density_start(args, n_points, avec_ang, weight, mesh, mesh_axis, fft_grid, n_rtot,
+                         orbit_aware, R, Rinv, tau, n_sym):
+    """The density start at ``n_points``: weighted k-means on the occupied-density weight, snap and unfold, no
+    pool and no prune; ``(rows (n, 3) on fft_grid, n_unique)``, as the first placement of :func:`select_points`."""
+    target = int(np.ceil(n_points / n_sym)) if orbit_aware else int(n_points)
+    target = min(max(target, 1), n_rtot)
+    init_method, _ = _decide_init_method(int(n_points), n_rtot)
+    _labels, centroids, _steps, _move = weighted_kmeans_jax(
+        avec_ang, weight, N_c=target, seed=int(args.seed), mesh=mesh, mesh_axis=mesh_axis,
+        init_method=init_method, R=R, Rinv=Rinv, tau=tau, return_labels=False)
+    rows, _snapped, n_unique, _orbit_id = _snap_and_unfold(
+        np.asarray(centroids), fft_grid, weight, orbit_aware, Rinv, tau, n_sym, int(n_points))
+    return rows, int(n_unique)
+
+
 def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
     """FFT-grid indices ``(n, 3)`` of an orbit-closed, charge-density-weighted
     k-means selection of about ``n_points`` points over ``fit_window``
@@ -866,10 +936,24 @@ def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
     (l0, l1), (r0, r1) = fit_window
     args = build_parser().parse_args([
         str(int(n_points)), "--seed",
-        str(int(seed)), "--fit-window", f"{l0}:{l1},{r0}:{r1}"])
+        str(int(seed)), "--fit-window", f"{l0}:{l1},{r0}:{r1}",
+        "--refine", "none", "--start", "pool"])
     validate_mode_policy(args)
     args.sigma_ncond = None
     return select_points(args, str(wfn_path), keep_weight=False).indices
+
+
+def _refinement_text(args, receipt) -> str:
+    """The RESULTS row of the refinement: what ran and, for ``--refine auto``, why."""
+    how = "auto" if getattr(args, "refine_mode", "none") == "auto" else "--refine coulomb"
+    if receipt is not None:
+        grown = (f"; grown from {receipt['grown_from']} points in {receipt['rounds']} round(s) to meet "
+                 f"the tolerance's J_v" if receipt.get("grown_from") else "")
+        return (f"coulomb ({how}): J {receipt['j_start']:.3e} -> {receipt['j_end']:.3e}, "
+                f"J_v {receipt.get('j_v_end', float('nan')):.3e}, stopped by: {receipt['stop']}" + grown)
+    if getattr(args, "refine_mode", "none") == "auto":
+        return f"none (auto): {getattr(args, 'refine_reason', None) or 'not run'}"
+    return "none (--refine none)"
 
 
 def _out_suffix(args) -> str:
@@ -888,14 +972,14 @@ def main():
     # pool and achieved rank.
     from common.preprocessing_output import ScientificProductionReport, StageSequence
     report_path = os.path.abspath(f"kmeans{_out_suffix(args)}.out")
+    # the TIMING rows: a list read when the report closes, which _select_and_report extends by the refinement
+    # stage once select_points has decided that it runs (--refine auto)
+    args.stage_specs = list(KMEANS_STAGES) + ([REFINE_STAGE] if args.refine == "coulomb" else [])
     with RunSession(RUNTIME, "kmeans", ScientificProductionReport, report_path,
-                    stages=KMEANS_STAGES + ((("Coulomb refinement", "refine"),)
-                                            if args.refine == "coulomb" else ()),
+                    stages=args.stage_specs,
                     driver="centroids",
                     purpose="ISDF centroid selection") as run, \
-            StageSequence((3 if _start_mode(args) == "pool"
-                           and float(args.oversample) > 1.0 else 2)
-                          + (args.refine == "coulomb")) as stages:
+            StageSequence(_stage_total(args)) as stages:
         return _select_and_report(args, run, stages)
 
 
@@ -913,6 +997,9 @@ def _select_and_report(args, run, stages):
     args.sigma_deck, wfn_path = _resolve_deck(args)
     report.settings(kmeans_settings_rows(args, source=report.flag_source))
     sel = select_points(args, wfn_path, stages=stages)
+    specs = getattr(args, "stage_specs", None)
+    if specs is not None and args.refine == "coulomb" and REFINE_STAGE not in specs:
+        specs.append(REFINE_STAGE)
     (wfn, indices, centroids_snapped, n_unique, n_pool, pruned,
      prune_rank, unpicked, weight, weight_label, weight_band_ranges, M_cand,
      orbit_aware, n_sym, fft_grid, N_c) = (
@@ -1017,7 +1104,8 @@ def _select_and_report(args, run, stages):
         window_label=("occupied x occupied, the density start"
                       if sel.start == "density" else prune_label),
         density_mode=args.density_mode, prune_rank=prune_rank,
-        unpicked=unpicked, lattice=sel.lattice, fft_grid=fft_grid))
+        unpicked=unpicked, lattice=sel.lattice, fft_grid=fft_grid,
+        refinement=_refinement_text(args, sel.refine)))
 
     if args.plot:
         from .kmeans_plot import plot_density_and_centroids, interpolate_density

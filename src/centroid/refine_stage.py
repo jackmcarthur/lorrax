@@ -23,6 +23,20 @@ import numpy as np
 N_DETERMINISTIC_PROBES = 1      # the largest v_q(G) (the head at q = 0) carried exactly; B_DESIGN section 9
 STOP_RULE = (5, 0.03)           # (iterates, relative decrease of J): speed campaign's default, notes/O.md line 1
 RIDGE_REL = 1e-9                # lambda_q = RIDGE_REL tr(G_q) / N; inherited, tuned by nothing (B_DESIGN 9, 12)
+OCC_TOL = 1e-6                  # an occupation within this of 0 or 1 is filled or empty, as GW's insulator test
+TAU_DENOMINATOR = 48            # largest denominator a fractional translation is snapped to (exact fractions)
+TAU_SNAP_TOL = 1e-6             # ... when it is this close: the space-group finder's own tolerance
+DEVICE_FRACTION = 0.85          # share of a card the memory estimate may fill
+DESCENT_OVERHEAD = 1.3          # NiO, 4224 points: 36.4 GB measured over 29 GB of the arrays below (one case)
+#: ``n_centroids auto`` with the refinement: the set grows while the residual J_v the refinement reaches exceeds
+#: ``GROW_SLACK`` times the J_v of the tolerance, at most ``GROW_ROUNDS`` times, each by the ratio of the
+#: phase-space floors at the two residuals, kept between ``GROW_STEP``.  The map J_v(eps) held on every class
+#: measured, also where the count did not (cells with deep kept shells: HfO2, LaAlO3, CsAu, MoS2, 1.05 to 1.74
+#: times short at 5 meV), and the refinement's J_v is the exact one (exact / refined J_v 1.01 to 1.16 on seven sets,
+#: Si on 3x3x3 and the MoS2 slab among them).  The check costs one evaluation, a growth round one selection and
+#: refinement.  The floor ratio understates the step for hard shells (HfO2 with 4f: 1.18, 1.10, 1.10 per round, still
+#: 8.5 meV after three), hence at least 1.15 per round and five rounds.
+GROW_SLACK, GROW_ROUNDS, GROW_STEP = 1.15, 5, (1.15, 1.60)
 
 
 def _refuse(name: str, got: str, want: str, why: str, fix: str):
@@ -60,20 +74,37 @@ def occupied_count(occupations) -> int:
     """Number of occupied bands, the same at every k: the projector ``D`` of the exchange term ``J_x``.
 
     ``occupations (..., n_k, n_band)`` as the file stores them.  Refuses ``GATE refine_occupations`` unless every
-    entry is 0 or 1 and every k (and spin) fills the same lowest bands: with smeared or k-dependent filling
-    ``D`` is not a projector on a band window and ``J_x`` as defined is not the exchange residual.
+    entry is within ``OCC_TOL`` of 0 or 1 (GW's insulator test) and every k (and spin) fills the same lowest bands:
+    with smeared or k-dependent filling ``D`` is not a projector on a band window and ``J_x`` as defined is not the
+    exchange residual.
     """
     occ = np.asarray(occupations, dtype=np.float64)
     occ = occ.reshape(-1, occ.shape[-1])
     count = int(round(float(occ[0].sum())))
     want = np.arange(occ.shape[-1]) < count
-    bad = np.flatnonzero(np.any(occ != want[None, :], axis=1))
+    bad = np.flatnonzero(np.any(np.abs(occ - want[None, :]) > OCC_TOL, axis=1))
     if bad.size:
         _refuse("refine_occupations", f"k-point {int(bad[0])} with occupations {occ[bad[0]].tolist()}",
-                f"the lowest {count} bands filled (occupation exactly 1) at every k, as at the first",
+                f"the lowest {count} bands filled (occupations within {OCC_TOL:g} of 1 and 0) at every k, as at the first",
                 "J_x is the exchange residual of an occupied band window", "use --refine none for a metal or a "
                 "smeared calculation")
     return count
+
+
+def exact_translations(tau) -> np.ndarray:
+    """``tau (n_sym, 3)`` with every component within ``TAU_SNAP_TOL`` of a fraction of denominator at most
+    ``TAU_DENOMINATOR`` replaced by that fraction (others unchanged).
+
+    The space-group finder accepts translations to 1e-6, the point lattice needs them to a hundredth of a step
+    (2e-8 at 484000 points): a screw axis read as 1/2 + 5e-8 would otherwise refuse the lattice.
+    """
+    from fractions import Fraction
+    t = np.asarray(tau, dtype=np.float64).copy()
+    for idx in np.ndindex(t.shape):
+        frac = Fraction(float(t[idx])).limit_denominator(TAU_DENOMINATOR)
+        if abs(float(frac) - float(t[idx])) <= TAU_SNAP_TOL:
+            t[idx] = float(frac)
+    return t
 
 
 def require_charge_channel(density_mode: str) -> None:
@@ -214,6 +245,138 @@ def _probe_sphere(fft_grid):
     return np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
 
 
+def grow_to_tolerance(args, rule, densities, wfn, sym, receipt, n_written, row, *, place, refine):
+    """``n_centroids auto`` with the refinement: grow the set while the refinement's J_v exceeds ``GROW_SLACK``
+    times the tolerance's J_v (``rule.residual``), bulk and slab alike (a MoS2 monolayer kept at 3.2 times its target
+    residual gave 8.3 meV).  Each round places the density start at ``N`` times the ratio
+    of the phase-space floors at the two residuals (kept within ``GROW_STEP``) and refines it.  Returns the last
+    refined namespace (``rows``, ``lattice``, ``receipt``, with ``grown_from`` and ``rounds`` in the receipt), or
+    ``None`` when the first set already meets the tolerance."""
+    from .count_rule import phase_space_floor
+    target = float(rule.residual)
+    j_v = float(receipt.get("j_v_end", 0.0))
+    if not densities or j_v <= GROW_SLACK * target:
+        row("count check", f"J_v {j_v:.2e} after the refinement; {target:.2e} needed for "
+                           f"{rule.tolerance_mev:g} meV: kept")
+        return None
+    n0, n_now, best, rounds = int(n_written), int(n_written), None, 0
+    while j_v > GROW_SLACK * target and rounds < GROW_ROUNDS:
+        floors = phase_space_floor(densities["left"], densities["right"], float(wfn.cell_volume),
+                                   left_bands=rule.L, right_bands=rule.B, n_atoms=rule.n_atoms,
+                                   residuals=[target, j_v]).floors
+        step = min(max(floors[0] / max(floors[1], 1.0), GROW_STEP[0]), GROW_STEP[1])
+        n_new = int(np.ceil(n_now * step))
+        row("count check", f"J_v {j_v:.2e} after the refinement; {target:.2e} needed for "
+                           f"{rule.tolerance_mev:g} meV: {n_now} -> {n_new} points")
+        rows_in, _ = place(n_new)
+        best = refine(rows_in)
+        rounds += 1
+        n_now = int(np.asarray(best.rows).shape[0])
+        j_v = float(best.receipt.get("j_v_end", 0.0))
+    best.receipt.update(grown_from=n0, rounds=rounds)
+    row("count check", f"J_v {j_v:.2e} at {n_now} points after {rounds} growth round"
+                       f"{'s' if rounds > 1 else ''}"
+                       + ("" if j_v <= GROW_SLACK * target else "; still above the tolerance's J_v"))
+    return best
+
+
+def device_bytes_estimate(*, n_k: int, n_band: int, n_s: int, n_g: int, n_points: int, n_q: int,
+                          n_probes: int, n_left: int, n_right: int, n_dev: int) -> float:
+    """Estimated peak bytes per card of the refinement (complex128 arrays; an estimate, not a bound).
+
+    Descent: three Gram stacks ``3 n_k (n_s N)^2``, psi(G) of the window hull on every card ``n_k n_band n_s n_G``,
+    the wavefunctions at the points and their adjoint ``2 n_k n_band n_s N``, the couplings ``n_q P n_k L B``
+    (divided over the cards when they divide ``n_q``), times ``DESCENT_OVERHEAD``.  Projection: psi(G), the
+    couplings and 1.5 times the block budgets of ``refine_probes``.  The larger of the two.
+    """
+    from .refine_probes import _BATCH_BYTES, _BLOCK_BYTES
+    c16 = 16.0
+    psi = n_k * n_band * n_s * n_g * c16
+    couplings = n_q * n_probes * n_k * n_left * n_right * c16 / (n_dev if n_q % max(n_dev, 1) == 0 else 1)
+    descent = (3 * n_k * (n_s * n_points) ** 2 * c16 + psi + 2 * n_k * n_band * n_s * n_points * c16 + couplings)
+    projection = psi + couplings + 1.5 * (_BLOCK_BYTES + _BATCH_BYTES)
+    return max(DESCENT_OVERHEAD * descent, projection)
+
+
+def _device_limit(deck):
+    """Bytes of one card: the deck's ``memory_per_device_gb`` when set, else the device's own limit, else None."""
+    gb = float((deck or {}).get("memory_per_device_gb", 0.0) or 0.0)
+    if gb > 0:
+        return gb * 1e9
+    try:
+        import jax
+        stats = jax.devices()[0].memory_stats() or {}
+        return float(stats["bytes_limit"]) if "bytes_limit" in stats else None
+    except Exception:                                                  # CPU or no stats: no check
+        return None
+
+
+def is_bispinor(deck) -> bool:
+    """The deck runs the four-current (bispinor) GW, whose every centroid set GW reads as FFT-box cells."""
+    value = (deck or {}).get("bispinor", False)
+    return value is True or str(value).strip().lower() in ("true", "1", "yes", ".true.")
+
+
+def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, strict: bool):
+    """Whether the refinement runs: ``(True, None)``, or ``(False, reason)`` for ``--refine auto``.
+
+    ``strict`` (``--refine coulomb``): a failed condition refuses by name instead.  The conditions, all decided
+    before the selection is spent: the charge channel; a GW input file that is not bispinor; the static refusals
+    of :func:`preflight` (options, occupations, the deck's Coulomb settings); the full uniform k grid; a point
+    lattice the group maps onto itself; and :func:`device_bytes_estimate` for ``n_points`` within
+    ``DEVICE_FRACTION`` of a card.  ``windows`` as :func:`refine_selection`; ``group = (Rinv, tau)`` or ``(None,
+    None)``.
+    """
+    from common.gvec_fft_box import refuse_residue_overflow
+    from symmetry_maps import fine_lattice
+
+    def skip(gate, got, want, why, fix):
+        if strict:
+            _refuse(gate, got, want, why, fix)
+        return False, got
+
+    if args.density_mode != "scalar":
+        if strict:
+            require_charge_channel(args.density_mode)
+        return False, "the current channel is not refined"
+    if deck is None and not strict:
+        return False, "no GW input file (-i): J weighs by its Coulomb kernel"
+    if is_bispinor(deck):
+        return skip("refine_bispinor", "a bispinor input file (bispinor = true)", "a scalar or spinor input file",
+                    "GW reads every centroid set of a bispinor deck as FFT-box cells",
+                    "use --refine none for this deck")
+    try:
+        preflight(args, wfn, deck, windows)
+        kgrid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+        shift = np.asarray(wfn.shift, dtype=np.float64).reshape(-1)[:3]
+        grid_kpoints(wfn.kvecs(k="full_bz"), kgrid, shift)
+        Rinv, tau = group
+        if Rinv is None:
+            Rinv, tau = np.eye(3, dtype=np.int64)[None], np.zeros((1, 3))
+        refuse_residue_overflow(fft_grid, fine_lattice(fft_grid, Rinv, exact_translations(tau)),
+                                "kmeans_cli --refine coulomb")
+    except ValueError as err:
+        text = str(err)
+        if strict or not text.startswith("GATE "):
+            raise
+        return False, text[len("GATE "):].split("; want:")[0][:160]
+    limit = _device_limit(deck)
+    if limit:
+        (l0, l1), (r0, r1) = windows
+        n_k = int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
+        est = device_bytes_estimate(
+            n_k=n_k, n_band=max(l1, r1) - min(l0, r0), n_s=int(wfn.nspinor), n_g=int(wfn.ngkmax),
+            n_points=int(n_points), n_q=n_k, n_probes=int(args.refine_probes), n_left=l1 - l0, n_right=r1 - r0,
+            n_dev=int(mesh.devices.size))
+        if est > DEVICE_FRACTION * limit:
+            return skip("refine_memory", f"about {est / 1e9:.0f} GB per card for {int(n_points)} points on {n_k} k "
+                        f"({limit / 1e9:.0f} GB available)", f"at most {DEVICE_FRACTION:.0%} of a card",
+                        "the Gram stacks grow as N^2 n_k and every card holds them",
+                        "fewer points, or select on a coarser k grid of the same cell (the positions serve the "
+                        "dense grid), or --refine none")
+    return True, None
+
+
 def preflight(args, wfn, deck, windows) -> None:
     """The refusals of ``--refine coulomb`` that need no selection; ``kmeans_cli`` runs them before k-means.
 
@@ -236,7 +399,7 @@ def preflight(args, wfn, deck, windows) -> None:
     coulomb_table(deck, wfn, np.zeros((1, 3)), np.zeros((1, 3), dtype=np.int32))
 
 
-def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, mesh, log):
+def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, mesh, log, accept_cap=False):
     """``kmeans_cli --refine coulomb``: the orbit-closed selection moved downhill in J (module docstring).
 
     Parameters
@@ -248,6 +411,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
         (``u' = Rinv u + tau``), or ``(None, None)`` for a literal set (identity only).
     windows : ``((l0, l1), (r0, r1))`` 0-based half-open band windows (the selection's prune windows).
     deck : the GW deck (:func:`coulomb_table`).  mesh : the run's ``('x', 'y')`` mesh.  log : rank-0 logger.
+    accept_cap : keep the last iterate when the iteration cap comes first (``--refine auto``).
 
     Returns ``SimpleNamespace(rows (N, 3) int64, lattice (M1, M2, M3), receipt dict)``; ``rows`` keep the input
     order and N.  Refuses (B_DESIGN section 8): ``refine_density_mode``, ``refine_wfn_kgrid``,
@@ -259,7 +423,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     from types import SimpleNamespace
 
     from common.gvec_fft_box import box_cells_to_miller, refuse_nyquist_slots, refuse_residue_overflow
-    from symmetry_maps import CLOSURE_TOL_DEFAULT, invariant_lattice, verify_centroid_orbit_closure
+    from symmetry_maps import CLOSURE_TOL_DEFAULT, fine_lattice, verify_centroid_orbit_closure
 
     from .refine_descent import refine_points
     from .refine_objective import RefineProblem, value_and_grad
@@ -270,6 +434,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     Rinv, tau = group
     if Rinv is None:
         Rinv, tau = np.eye(3, dtype=np.int64)[None], np.zeros((1, 3))
+    tau = exact_translations(tau)
     kgrid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
     shift = np.asarray(wfn.shift, dtype=np.float64).reshape(-1)[:3]
     kpts = grid_kpoints(wfn.kvecs(k="full_bz"), kgrid, shift)
@@ -314,8 +479,8 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     problem = problem._replace(couplings=couplings)
     t_probe = time.perf_counter() - t_probe
 
-    # descent on the fine invariant lattice; every evaluation at lattice rows
-    fine = invariant_lattice(tau)
+    # descent on the fine invariant lattice, a multiple of the FFT box on every axis; every evaluation at lattice rows
+    fine = fine_lattice(fft_grid, Rinv, tau)
     refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")              # int32 phase residues
     use_orbit_grad = len(Rinv) > 1
 
@@ -325,7 +490,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
 
     t_desc = time.perf_counter()
     res = refine_points(objective, rows, fft_grid, Rinv, tau, avec, fine_lattice=fine,
-                        max_iters=int(args.refine_iterations), stop=STOP_RULE)
+                        max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap)
     t_desc = time.perf_counter() - t_desc
     # every rank ran the host descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
     import hashlib
@@ -352,7 +517,9 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                 "this is a bug of the refinement: report it; --refine none writes the selection")
     hist = res.history
     last = (hist[-1 - STOP_RULE[0]] - hist[-1]) / hist[-1 - STOP_RULE[0]] if len(hist) > STOP_RULE[0] else 0.0
-    receipt = dict(j_start=res.value_start, j_end=res.value, evals=res.n_evals, iterates=len(hist) - 1,
+    final = value_and_grad(problem, res.rows, res.lattice, mesh=mesh)       # J_v and J_x of the rows written
+    receipt = dict(j_start=res.value_start, j_end=res.value, j_v_end=float(final.j_v), j_x_end=float(final.j_x),
+                   evals=res.n_evals, iterates=len(hist) - 1,
                    last_decrease=float(last), stop=res.stop, probes=(n_probe - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
                    q_eval=len(qs), n_q=len(q_all), use_ibz=use_ibz, seed=int(args.seed), sys_dim=int(deck["sys_dim"]),
                    n_g=int(len(probe_miller)), lattice=tuple(res.lattice), closed_wfn_ops=bool(verdict[1].closed),

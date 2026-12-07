@@ -58,7 +58,8 @@ def reduced_basis(free_projector, avec) -> np.ndarray:
 
 
 def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
-                  stop: tuple[int, float], multiplicity_precond: bool = True) -> RefineResult:
+                  stop: tuple[int, float], multiplicity_precond: bool = True,
+                  accept_cap: bool = False) -> RefineResult:
     """L-BFGS descent of ``objective`` over the reduced variables of an orbit-closed set.
 
     Parameters
@@ -70,14 +71,17 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     fine_lattice : the invariant lattice the result lives on (``symmetry_maps.invariant_lattice``).
     max_iters : cap on accepted L-BFGS iterates (each costs one evaluation or a few: at most the line search's 20).
     stop : ``(window, rel)``: stop at accepted iterate ``i >= window`` when ``J[i - window] - J[i] < rel J[i - window]``.
+    accept_cap : keep the last accepted iterate when the cap comes first (``--refine auto``) instead of refusing.
 
     The rule certifies that descent from this start has slowed below ``rel`` per ``window`` iterates (or stopped:
     the line search found no decrease), nothing more: the landscape is not convex and no global statement is made.
     The cap counts iterates, as the speed campaign's ``lbfgs_sym(maxiter=60)`` whose default was measured (on Si at
     192 points the rule fires at iterate 43 = evaluation 84, so an evaluation cap of 60 would refuse a converging run).
 
-    Refuses ``GATE centroid_orbit_closure`` (service: the input is not closed), ``GATE refine_point_count`` (an orbit
-    shrank or two merged under the move) and ``GATE refine_not_converged`` (cap reached before the rule).
+    A trial step that would make two points coincide is a step the line search must refuse, not a run to stop: the
+    objective there is a large constant and L-BFGS backs off.  Refuses ``GATE centroid_orbit_closure`` (service: the
+    input is not closed), ``GATE refine_point_count`` (an orbit changed its site symmetry under the move) and
+    ``GATE refine_not_converged`` (cap reached before the rule, unless ``accept_cap``).
     """
     from scipy.optimize import minimize
     from symmetry_maps import (lattice_orbit_structure, require_invariant_lattice, rows_on_lattice,
@@ -108,9 +112,7 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
                                                stabilizer=stabilizer)
         new = (np.einsum("iab,ib->ia", A[op], reps[orbit_id]) + t[op]) % m
         if np.unique((new[:, 0] * m[1] + new[:, 1]) * m[2] + new[:, 2]).size != len(new):
-            _refuse("refine_point_count", f"{len(new)} rows of which some coincide after the move",
-                    f"{len(new)} distinct rows", "a representative reached a higher-symmetry element or another orbit, "
-                    "so the set would lose points", "rerun the selection with another --seed, or use --refine none")
+            return None                     # a representative reached another orbit or a symmetry element
         return new
 
     def pull(grad):
@@ -122,7 +124,10 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     iterates: list[tuple[np.ndarray, float]] = []
 
     def fun(x):
-        value, grad = objective(rows_at(x), fine)
+        trial = rows_at(x)
+        if trial is None:                   # merged points: far uphill, so the line search shortens the step
+            return 10.0 * (evals[0][1] if evals else 1.0) + 1.0, np.zeros(x.shape)
+        value, grad = objective(trial, fine)
         evals.append((x.copy(), float(value)))
         if not iterates:
             iterates.append(evals[0])
@@ -154,6 +159,9 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
         fun(x0)                                                              # every point is fixed by symmetry
         reason = ended[3]
     history = np.array([j for _, j in iterates])
+    if reason == "cap" and accept_cap:
+        reason = "cap (kept: --refine auto)"
+        ended = ended + (reason,)
     if reason not in ended:
         last = (history[-1 - window] - history[-1]) / history[-1 - window] if len(history) > window else float("nan")
         _refuse("refine_not_converged",
@@ -163,6 +171,9 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
                 "the set was still moving downhill when the cap was reached",
                 "raise --refine-iterations, or use --refine none (the selection is valid without the refinement)")
     out = rows_at(iterates[-1][0])
+    if out is None:
+        _refuse("refine_point_count", "an accepted iterate with coinciding rows", "distinct rows",
+                "the set would lose points", "rerun the selection with another --seed, or use --refine none")
     if sorted(np.bincount(lattice_orbit_structure(out, fine, Rinv, tau)[0])) != sorted(sizes):
         _refuse("refine_point_count", "orbit sizes that differ from the selection's", f"{sorted(set(sizes))}",
                 "an orbit changed its site symmetry under the move", "rerun with another --seed, or use --refine none")

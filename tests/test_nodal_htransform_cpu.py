@@ -423,16 +423,20 @@ def test_fit_refuses_non_orbit_closed_nodes():
         translations=np.zeros((2, 3)))
     meta = types.SimpleNamespace(nspinor=1, mu_basis=None, fft_grid=(6, 6, 6))
     closed = np.array([[1, 2, 3], [5, 2, 3]])          # x -> -x mod 6
-    labels, n_ops = galerkin._orbit_labels(closed, sym, meta, "nodes")
+    labels, n_ops = galerkin._orbit_labels(closed, meta.fft_grid, sym, "nodes")
     assert n_ops == 2 and np.unique(labels).size == 1
     with pytest.raises(ValueError, match=r"not orbit-closed.*--no-symmetries"):
-        galerkin._orbit_labels(closed[:1], sym, meta, "nodes")
+        galerkin._orbit_labels(closed[:1], meta.fft_grid, sym, "nodes")
+    # The same points on a doubled lattice are one orbit too.
+    labels2, _ = galerkin._orbit_labels(2 * closed, (12, 12, 12), sym, "nodes")
+    assert np.array_equal(labels2, labels)
     fit = lambda **kw: galerkin.fit_galerkin_basis(
-        None, sym, meta, kw.pop("centroids"), None, (0, 2), **kw)
+        None, sym, meta, kw.pop("centroids"), None, (0, 2),
+        centroid_lattice=meta.fft_grid, **kw)
     with pytest.raises(ValueError, match="the nodes are not orbit-closed"):
         fit(centroids=closed[:1])
     with pytest.raises(ValueError, match="ISDF centroids .targets. are not"):
-        fit(centroids=closed[:1], node_indices=closed)
+        fit(centroids=closed[:1], node_indices=closed, node_lattice=meta.fft_grid)
 
 
 def test_top_block_small_gap_refines_beyond_sixteen_steps():

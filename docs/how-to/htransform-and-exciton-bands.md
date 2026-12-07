@@ -48,8 +48,9 @@ Each row is the full Bloch state, phase $e^{ik\cdot r}$ included. The row
 space of $\Psi$ contains every state LORRAX will interpolate, so it is the
 natural space, but it is too large to use directly. `isdf.galerkin.fit_galerkin_basis`
 represents every state by its values at a set of nodes $r_\nu$, sampled once
-through the GW centroid-face path
-(`common.wfn_transforms.load_centroids_band_chunked`):
+through GW's centroid face kernel (`common.psi_G_store.load_parent_psi_G`, a
+direct sum over the G sphere at $r_\nu$ = rows / lattice, so a refined
+centroid table on a finer lattice serves as well as FFT-box cells):
 
 $$\Phi_k[(s,\nu), n] = \psi_{nk}(s, r_\nu).$$
 

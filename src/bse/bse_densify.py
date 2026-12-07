@@ -289,21 +289,23 @@ def pad_W_R_to_grid(W_R_coarse: jax.Array, fine_grid: tuple[int, int, int],
 
 def w_tile_centroid_frac(wfn, centroids_file, keep_idx, n_mu: int, *,
                          restart_file, log_fn=log.debug) -> np.ndarray:
-    """``(n_mu, 3)`` positions ``r_μ = idx/N ∈ [0,1)`` of a W tile's μ axis.
+    """``(n_mu, 3)`` positions ``r_μ = n/M ∈ [0,1)`` of a W tile's μ axis.
 
-    The centroid table's FFT points in tile order (the full-Bloch gauge of
-    every μ-indexed ISDF tile: ``W_μν(R)`` couples ``r_μ + R`` with ``r_ν``):
-    the ordered child rows ``keep_idx`` of a downfolded bundle, else every row
-    (``bse.exciton_bands.resolve_isdf_basis`` resolves both).  Their index
-    digest must match the ``centroids_charge_md5`` receipt ``restart_file``
-    carries (GW and the downfold stamp it over the tile's own rows), so nothing
-    positioned by them can sit on another run's centroids; a restart without a
-    receipt is not checked, and ``log_fn`` says so in one line.  The table must
-    have exactly the tile's logical ``n_mu`` rows.  The ONE source of these
-    positions for the W densifier (:func:`w_pair_embedding`), the c1 head
-    channel's gauge phase (``gw.head_densify.attach_head_channel``) and the
-    srlr model rows (:func:`_srlr_terms`); a run computes them once and hands
-    the same array to all three.
+    The centroid table's rows ``n`` on their lattice ``M`` (the FFT grid for a
+    table of box cells, ``file_io.centroids.rows_to_frac``) in tile order (the
+    full-Bloch gauge of every μ-indexed ISDF tile: ``W_μν(R)`` couples
+    ``r_μ + R`` with ``r_ν``): the ordered child rows ``keep_idx`` of a
+    downfolded bundle, else every row (``bse.exciton_bands.resolve_isdf_basis``
+    resolves both).  Their digest (rows and lattice) must match the
+    ``centroids_charge_md5`` receipt ``restart_file`` carries (GW and the
+    downfold stamp it over the tile's own rows), so nothing positioned by them
+    can sit on another run's centroids; a restart without a receipt is not
+    checked, and ``log_fn`` says so in one line.  The table must have exactly
+    the tile's logical ``n_mu`` rows.  The ONE source of these positions for
+    the W densifier (:func:`w_pair_embedding`), the c1 head channel's gauge
+    phase (``gw.head_densify.attach_head_channel``) and the srlr model rows
+    (:func:`_srlr_terms`); a run computes them once and hands the same array
+    to all three.
     """
     from file_io.commit_state import open_h5_settled
     from file_io.centroids import read_centroid_table, rows_to_frac
@@ -322,13 +324,13 @@ def w_tile_centroid_frac(wfn, centroids_file, keep_idx, n_mu: int, *,
         receipt = f.attrs.get("centroids_charge_md5")
     if receipt is not None:
         receipt = receipt.decode() if isinstance(receipt, bytes) else str(receipt)
-        if receipt != centroid_table_md5(idx, lattice, grid):
+        digest = centroid_table_md5(idx, lattice, grid)
+        if receipt != digest:
             raise ValueError(
                 f"GATE w_pair_centroids: the centroid rows of "
                 f"{centroids_file} are not the μ axis {restart_file} was "
-                f"built on (index digest {centroid_table_md5(idx, lattice, grid)} vs "
-                f"receipt {receipt}); the W densifier would embed the tile "
-                f"on the wrong positions.")
+                f"built on (index digest {digest} vs receipt {receipt}); the "
+                f"W densifier would embed the tile on the wrong positions.")
     else:
         log_fn(f"  w_tile_centroid_frac: {restart_file} carries no "
                f"centroids_charge_md5 receipt; the centroid rows of "
@@ -868,7 +870,7 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
     head's cell average); the model's own error only changes how smooth X is.
 
     The model's Bloch phase sits on ``centroid_frac``
-    (:func:`w_tile_centroid_frac`, the FFT points the tile is collocated on and
+    (:func:`w_tile_centroid_frac`, the points the tile is collocated on and
     the body embedding uses), not on the centroid file's rounded spelling.
 
     Returns ``(A_c, D_c, A_f, D_f)``: per coarse / fine q (flat fft order) the

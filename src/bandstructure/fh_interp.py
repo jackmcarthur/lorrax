@@ -307,16 +307,18 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
                      rho_window: np.ndarray | None = None,
                      sym=None, mesh_xy: Mesh | None = None,
                      n_semicore: float = 0.0,
+                     centroid_lattice=None,
                      return_cache_path: bool = False):
-    """The node set of the nodal basis, ``(n, 3)`` FFT-grid indices.
+    """The node set of the nodal basis, ``(n, 3)`` lattice indices.
 
     Uses Layer-1 :func:`isdf.galerkin.htransform_node_budget` on spinor bands
     ``W = (2 / n_s) * (b1 - b0)`` (fixing the 2x scalar-vs-spinor mismatch)
     with the per-state-normalized L^2 phase-space prior when the window
     density ``rho_window`` is available (or computed on demand from the WFN).
-    Up to ``KMEANS_ABOVE x want`` centroids the nodes are the ISDF centroids;
-    above it an orbit-closed density-weighted k-means selection of ``want``
-    points is built and cached beside ``basis_path``.  Every rank must enter.
+    Up to ``KMEANS_ABOVE x want`` centroids the nodes are the ISDF centroids
+    (rows on their own ``centroid_lattice``); above it an orbit-closed
+    density-weighted k-means selection of ``want`` FFT-box points is built
+    and cached beside ``basis_path``.  Every rank must enter.
     """
     import hashlib
     import json
@@ -433,6 +435,7 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                              centroid_lattice=None):
     """Resolve htransform policy around the reusable nodal fit service.
 
+    ``centroid_indices`` are rows on ``centroid_lattice`` (default: the FFT box).
     The nodes are :func:`htransform_nodes` (``wfn_path`` is the WFN file the
     k-means reads when the bundle has more centroids than the adaptive node
     budget; ``None`` keeps the centroids).  ``basis_path`` is the one
@@ -458,7 +461,7 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
         nodes, node_cache = htransform_nodes(
             wfn, centroid_indices, band_range, wfn_path=wfn_path,
             basis_path=basis_path, log_fn=log_fn, sym=sym, mesh_xy=mesh_xy,
-            return_cache_path=True)
+            centroid_lattice=cent_lat, return_cache_path=True)
         same_as_centroids = (
             nodes.shape == centroids_arr.shape
             and np.array_equal(nodes, centroids_arr))
@@ -2889,6 +2892,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
     centroid_basis = load_centroid_basis(
         centroid_path, tuple(int(x) for x in wfn.fft_grid), sym=sym,
         selection=centroid_subset_idx)
+    # Rows on any lattice: the nodal fit samples psi at rows / lattice.
     centroid_indices = centroid_basis.centroid_indices
     if not centroid_basis.orbit_closed:
         raise ValueError(

@@ -655,7 +655,11 @@ def open_export_source(cfg, mesh, *, print_fn=None, require_w0=True):
         # stores its RPA rung, not its ladder W).
         from file_io.restart_bundle import require_w0_series
         require_w0_series(bundle, "w_rpa", consumer="the epsmat export (an RPA epsilon)")
-    zl = ZetaLoader(zeta_path, mesh=mesh)
+    # ζ is opened on the deck's centroid lattice (FFT-box cells or a finer
+    # lattice); the export reads its G columns only, never a centroid position.
+    from file_io.isdf_header import table_lattice
+    zl = ZetaLoader(zeta_path, mesh=mesh, centroid_lattice=table_lattice(
+        gw.paths.centroids_file, wfn.fft_grid))
     if int(zl.n_q_on_disk) != q_stored.shape[0] or int(zl.n_rmu) != n_mu:
         _refuse("epsmat_zeta_bundle_pair", f"ζ (q {zl.n_q_on_disk}, μ {zl.n_rmu})",
                 f"bundle (q {q_stored.shape[0]}, μ {n_mu})",

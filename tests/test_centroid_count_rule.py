@@ -41,8 +41,34 @@ def test_tolerances_order_the_count():
     counts = [count_rule(**SI, tolerance_mev=t).refined for t in (10, 5, 1)]
     assert counts == sorted(counts) and len(set(counts)) == 3
     assert set(TOLERANCES) == {1, 5, 10}
-    with pytest.raises(ValueError, match="not one of"):
-        count_rule(**SI, tolerance_mev=2)
+    for bad in (0.5, 10.5, 20):
+        with pytest.raises(ValueError, match="outside 1 to 10 meV"):
+            count_rule(**SI, tolerance_mev=bad)
+
+
+def test_any_tolerance_from_1_to_10_meV():
+    """--tolerance takes any value from 1 to 10 meV through one formula, J_v = J5 (eps/5)^1.73 (B/N_occ)^1.34:
+    the 5 meV fit exactly, the earlier 10 and 1 meV fits within 3 % in N (Si), monotone; the parser refuses a
+    number outside the span or a word."""
+    import numpy as np
+    from centroid.count_rule import residual_coefficients, tolerance_argument
+    import argparse
+    assert residual_coefficients(5) == (1.16e-6, 1.34)
+    for t, (j0, p) in ((10, (3.10e-6, 1.43)), (1, (9.4e-8, 1.34))):       # the per-tolerance fits it replaces
+        old = 0.5 * (count_rule(**SI, tolerance_mev=5).volume ** (1 / 3)
+                     + count_rule(**SI, tolerance_mev=5).skin * np.log(1.855e-4 / (j0 * (52 / 8) ** p))) ** 3
+        assert abs(count_rule(**SI, tolerance_mev=t).floor / old - 1) < 0.03
+    grid = np.exp(np.linspace(np.log(1.0), np.log(10.0), 91))
+    counts = [count_rule(**SI, tolerance_mev=t).floor for t in grid]
+    assert all(a >= b for a, b in zip(counts, counts[1:]))          # looser tolerance, fewer points
+    for t in (5.0,):
+        lo = count_rule(**SI, tolerance_mev=t * (1 - 1e-7)).floor
+        hi = count_rule(**SI, tolerance_mev=t * (1 + 1e-7)).floor
+        assert abs(lo - hi) < 1e-3 * hi                                # continuous at a calibrated row
+    assert tolerance_argument("2.5") == 2.5 and tolerance_argument("10") == 10.0
+    for bad in ("0.9", "11", "five"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            tolerance_argument(bad)
 
 
 def test_semicore_count_from_the_atoms():
@@ -54,8 +80,23 @@ def test_semicore_count_from_the_atoms():
     assert n_sc == 86 and species == ((24, 2, 1), (53, 6, 7))
     assert semicore_bands(6, [14, 14])[0] == 0                    # never negative
     assert [outer_shell_electrons(z) for z in (1, 14, 24, 28, 46, 53)] == [1, 4, 1, 2, 0, 7]
-    with pytest.raises(ValueError, match="--semicore-bands"):
-        outer_shell_electrons(92)
+    # every atom to Z = 118 has a count (uranium in UO2 no longer refuses the selection); beyond, a refusal
+    assert [outer_shell_electrons(z) for z in (87, 92, 113, 118)] == [1, 2, 3, 8]
+    assert semicore_bands(14, [92, 8, 8]) == (0, ((92, 1, 2), (8, 2, 6)))
+    for bad in (0, 119):
+        with pytest.raises(ValueError, match="no outer-shell count"):
+            outer_shell_electrons(bad)
+
+
+def test_residual_capped_at_the_tested_top():
+    """Production right windows reach B/N_occ of 100 and more, beyond the fitted 47; the residual map would then
+    exceed the tested 1e-3 (at B/N_occ = 1e4 and 10 meV it exceeds 1, a count of zero).  The count uses at most
+    1e-3, so it errs high, and the out-of-range list says so."""
+    from centroid.count_rule import J_V_MAX
+    wide = count_rule(L=16, B=10000, n_occ=8, n_atoms=2, n_semicore=0, tolerance_mev=10)
+    assert wide.residual == J_V_MAX and wide.refined > count_rule(**SI, tolerance_mev=10).refined
+    assert any("capped at 1e-03" in item for item in wide.outside_tested())
+    assert count_rule(**SI).outside_tested() == ()
 
 
 def test_rule_is_extensive():
@@ -97,7 +138,7 @@ def test_log_block_of_cri3():
     assert "N_sc = 86 = 130 electrons - 44 outer-shell (2 Cr x 1 + 6 I x 7)" in text
     assert "J_v = 1.16e-6 (B/N_occ)^1.34 = 1.88e-5 at 5 meV RMS on Sigma_x" in text
     assert "3084 refined (1.10 x 1.45 x floor); 5089 unrefined (x 1.65)" in text
-    assert "10 meV: 2736 refined" in text and "1 meV: 3930 refined" in text
+    assert "10 meV: 2727 refined" in text and "1 meV: 4030 refined" in text
     assert "3072 written, refined: 1.00 x predicted" in text
     assert "outside the tested range: L = 140 (8 to 72), B = 1040 (40 to 380)" in text
     assert "4 S = 7197" in text
@@ -114,12 +155,12 @@ def test_log_block_states_how_the_count_was_set():
         left=(0, 16), right=(0, 52), nspinor=2, n_occ_bands=8,
         n_electrons=8.0, atomic_numbers=[14, 14], tolerance_mev=1,
         n_semicore=0)
-    text = "\n".join(count_rule_lines(rule, species=species, written=360,
+    text = "\n".join(count_rule_lines(rule, species=species, written=370,
                                       refined=True, auto=True))
     assert "N_sc = 0 (--semicore-bands)" in text
     assert "at 1 meV RMS on Sigma_x" in text
-    assert "360 written, refined: 1.00 x predicted (n_centroids = auto)" in text
-    assert "extrapolated" not in text
+    assert "370 written, refined: 1.00 x predicted (n_centroids = auto)" in text
+    assert "J_v = 8.80e-07 (1e-05 to 0.001; used)" in text      # 1 meV in Si lies below the tested residuals
 
 
 def test_rank_message_is_graded_by_the_rule():
@@ -170,7 +211,7 @@ def test_command_line_starts():
     assert "--start {auto,density,pool}" in shown.stdout and "--starts" in shown.stdout
     bad = _command_line("0")
     assert bad.returncode == 2 and "n_centroids must be positive" in bad.stderr
-    worse = _command_line("auto", "--tolerance", "2")
+    worse = _command_line("auto", "--tolerance", "20")
     assert worse.returncode == 2 and "--tolerance" in worse.stderr
 
 
@@ -271,7 +312,7 @@ def test_rule_from_densities_and_its_block():
     assert f"N_floor(J_v) = {rule.floor:.0f}, phase-space count of the window densities" in text
     assert "with B -> 90, N_sc = 13" in text
     assert "volume " not in text and "semicore " not in text
-    assert "hard shells" not in text                # J_v = 2.3e-5 at 5 meV
+    assert "deep shells kept (Mo): 5-13 % more points needed at 5 meV" in text   # MoS2 needed 13 % more
     tight, _ = count_rule_for_windows(
         left=(0, 34), right=(0, int(round(B))), nspinor=2, n_occ_bands=26,
         n_electrons=26.0, atomic_numbers=[42, 16, 16], tolerance_mev=1,

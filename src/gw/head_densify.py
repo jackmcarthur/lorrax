@@ -111,7 +111,7 @@ THE ONE APPROXIMATION, NAMED
 For fine q-points off the coarse grid the exact projector is
 ``g₀(q)_μ = ζ̃_{q,μ}(G_q)``, and ζ exists only on the coarse grid.  The W tiles
 are in the full-Bloch gauge: ``W_μν(R)`` couples ``r_μ + R`` with ``r_ν``,
-``r_μ = idx/N ∈ [0,1)`` the centroid's FFT point, so ``W_μν(q) =
+``r_μ = n/M ∈ [0,1)`` the centroid's row on its lattice, so ``W_μν(q) =
 Σ_R e^{−2πi q·R} W(r_μ + R, r_ν)`` and its G = 0 channel carries
 ``e^{+2πi q·(r_μ − r_ν)}``.  Accordingly ``ζ_{q,μ}(r) = e^{iq·(r − r_μ)} ζ̄_{q,μ}(r)``
 with ζ̄ lattice-periodic, and ``ζ̃_{q,μ}(0) = e^{−2πi q·r_μ} ζ̄̃_{q,μ}(0)``.  This
@@ -856,7 +856,7 @@ def attach_head_channel(W_q, g0_X, g0_Y, S_grid, cell_volume, *, centroid_frac, 
     the full-Bloch gauge phase of the W tiles (module docstring, THE ONE
     APPROXIMATION), with ``q`` the shortest representative of each fine point
     (:func:`fine_q_cart`, where :func:`build_fine_head_scalars` evaluates S)
-    and ``r_μ`` the tile's centroid positions ``idx/N`` — the same rows
+    and ``r_μ`` the tile's centroid positions ``n/M`` — the same rows
     ``bse.bse_densify.w_pair_embedding`` embeds
     (``bse.bse_densify.w_tile_centroid_frac``).  The same rank-one shape
     ``head_correction.apply_q0_head_rank1_sharded`` applies at the single
@@ -881,7 +881,7 @@ def attach_head_channel(W_q, g0_X, g0_Y, S_grid, cell_volume, *, centroid_frac, 
         Ω in bohr³.  Applied here — once — exactly where
         ``head_correction._head_rank1_scalars`` applies it today.
     centroid_frac : array_like
-        ``(n_logical, 3)`` fractional centroid positions ``idx/N ∈ [0,1)`` of
+        ``(n_logical, 3)`` fractional centroid positions ``n/M ∈ [0,1)`` of
         the tile's μ axis, ``n_logical <= n_μ``; the carrier pad rows beyond it
         hold zero tiles and zero ``g0`` and take position 0.
     bvec : array_like

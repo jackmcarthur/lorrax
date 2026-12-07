@@ -29,6 +29,8 @@ from .refine_objective import _psi_shape_cached, _rank_hbm_budget_bytes, _reside
 
 _STREAM = 777       # offset of the generator seed: the stream of the measured runs of the speed campaign
 _BATCH_BYTES = 5_000_000_000
+_BLOCK_BYTES = 12e9  # left-band boxes held at once per device (box and its transform, every q of the k): CrI3 at
+                     # 80 x 80 x 250, 144 left bands, 9 q (a file without stored operations) needed 119 GB compiled
 _W_HOIST_HBM_FRACTION = 0.15
 _UL_HOIST_HBM_FRACTION = 0.20
 _CL_DEV_HBM_FRACTION = 0.10
@@ -38,6 +40,24 @@ _KERNEL: dict = {}          # 1-slot: projection program of the present reader, 
 _PROBE_C_CACHE: dict = {}   # 1-slot: cached device-resident (cr_arg, cl_arg)
 _PROBE_TBL_CACHE: dict = {} # 1-slot: cached device probe index tables
 _SLICE_Q_CACHE: dict = {}   # jitted slice c_pad[:nq] when nq % n_dev != 0
+
+
+def _blocks(nl: int, nq: int, ns: int, m_r: int, n_p: int):
+    """``(lb, nlb, pb, nbt)``: left bands per block and blocks, probes per batch and batches.
+
+    The left window is cut into ``nlb`` blocks of ``lb`` bands so that the boxes of one block for every q of a k
+    (``2 nq lb ns m_r`` complex numbers: the box and its inverse transform) stay within ``_BLOCK_BYTES``; a probe
+    batch of ``pb`` probes against one block stays within ``_BATCH_BYTES``.  A window that fits is one block, and the
+    arithmetic is then the same as without blocks.
+    """
+    per_band = 2 * nq * ns * m_r * 16
+    lb = int(min(nl, max(1, _BLOCK_BYTES // per_band)))
+    nlb = -(-nl // lb)
+    lb = -(-nl // nlb)                                   # equal blocks, the last padded by at most nlb - 1 bands
+    batch = max(1, int(_BATCH_BYTES // (lb * ns * m_r * 16)))
+    nbt = -(-n_p // min(batch, n_p))
+    pb = -(-n_p // nbt)
+    return lb, nlb, pb, nbt
 
 
 def draw_probes(sqrt_v, *, n_random: int, n_det: int, seed: int) -> np.ndarray:
@@ -213,7 +233,6 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
     dev_cl = cl_bytes <= int(_CL_DEV_HBM_FRACTION * budget)
     ul_bytes = nk * nl * n_s * m_r * 16
     hoist_ul = dev_cl and (ul_bytes <= int(_UL_HOIST_HBM_FRACTION * budget))
-    sh_il = bool(hoist_ul and n_dev > 1)
 
     i_s = _flat(pm, grid)                                           # (n_g,)
     a_l = _flat(miller, grid)                                       # (nk, n_G)
@@ -228,10 +247,12 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
     rep = NamedSharding(mesh, PartitionSpec())
     put_sh = lambda a: device_put_process_local(np.ascontiguousarray(a), sh)
     put_rep = lambda a: device_put_process_local(np.ascontiguousarray(a), rep)
+    il_rep = put_rep(a_l)
+    il_sh = put_sh(a_l[kps]) if (hoist_ul and n_dev > 1) else il_rep
     entry = (
         grid, dev_cr, dev_cl, hoist_ul,
         kps, put_sh(kps), put_sh(kinv_pad.T[kps]), put_sh(a_r_pad[kps]),
-        put_sh(kq_pad), put_rep(i_s), put_sh(a_l[kps]) if sh_il else put_rep(a_l),
+        put_sh(kq_pad), put_rep(i_s), il_sh, il_rep,
     )
     _PROBE_TBL_CACHE.clear()                                        # 1-slot cache: bound HBM
     _PROBE_TBL_CACHE[key] = (refs, entry)
@@ -240,15 +261,21 @@ def _get_probe_tables_dev(problem, qpts, probe_miller, fft_grid, mesh, nk: int, 
 
 # ── the sharded mesh program ─────────────────────────────────────────────────────────────────────────────────────────
 def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, pb: int, n_p: int,
-            hoist_w: bool, hoist_ul: bool, dev_cr: bool, dev_cl: bool):
-    """Jitted ``shard_map`` computing ``c_pad (nq_pad, n_p, nk, L, B)`` sharded ``by_q`` via ``lax.all_to_all``."""
+            lb: int, nlb: int, hoist_w: bool, hoist_ul: bool, dev_cr: bool, dev_cl: bool):
+    """Jitted ``shard_map`` computing ``c_pad (nq_pad, n_p, nk, L, B)`` sharded ``by_q`` via ``lax.all_to_all``.
+
+    When ``nlb > 1`` (:func:`_blocks`), left bands are streamed in ``nlb`` blocks of ``lb`` bands so
+    large real-space boxes (e.g. CrI3 80x80x250, 144 left bands) stay strictly within device HBM.
+    """
     n_k, _, ns, ng = shapes
     (l0, l1), (r0, r1) = left, right
     nl, nb = l1 - l0, r1 - r0
+    nl_pad = lb * nlb
     axes = tuple(mesh.axis_names)
     n_dev = int(mesh.devices.size)
-    key = (id(read_psi_G), mesh, tuple(grid), tuple(shapes), left, right,
-           int(nq_pad), int(nbt), int(pb), int(n_p), bool(hoist_w), bool(hoist_ul), bool(dev_cr), bool(dev_cl))
+    key = (id(read_psi_G), mesh, tuple(grid), tuple(shapes), tuple(left), tuple(right),
+           int(nq_pad), int(nbt), int(pb), int(n_p), int(lb), int(nlb),
+           bool(hoist_w), bool(hoist_ul), bool(dev_cr), bool(dev_cl))
     hit = _KERNEL.get(key)
     if hit is not None and hit[0] is read_psi_G:
         return hit[1]
@@ -305,31 +332,47 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq_pad: int, nbt: int, 
                     k_l, ir_j, w_j = q_args
                 else:
                     k_l, ir_j, xi_j = q_args
-                if hoist_ul:
-                    u_j = u_l_all[k_l]
-                else:
-                    cl = cl_arg[k_l] if dev_cl else io_callback(fetch_l1, sds_l1, k_l, ordered=False)
-                    box = jnp.zeros((nl, ns, m_r), cl.dtype).at[:, :, i_l[k_l]].add(cl)
-                    u_j = local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
 
-                if hoist_w:
-                    def one_batch_w(w_b):
-                        f = local_fftn3(w_b[:, None, None] * u_j[None]).reshape(pb * nl, ns, m_r)
-                        t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * nl, ns * ng)
+                def _eval_u(u_blk, n_blk: int):
+                    if hoist_w:
+                        def one_batch_w(w_b):
+                            f = local_fftn3(w_b[:, None, None] * u_blk[None]).reshape(pb * n_blk, ns, m_r)
+                            t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * n_blk, ns * ng)
+                            out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
+                            return (m_r * out).reshape(pb, n_blk, nb)
+
+                        return lax.map(one_batch_w, w_j)
+
+                    def one_batch(xi_jb):
+                        wb = jnp.zeros((pb, m_r), u_blk.dtype).at[:, i_s].add(xi_jb)
+                        w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
+                        f = local_fftn3(w[:, None, None] * u_blk[None]).reshape(pb * n_blk, ns, m_r)
+                        t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * n_blk, ns * ng)
                         out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
-                        return (m_r * out).reshape(pb, nl, nb)
+                        return (m_r * out).reshape(pb, n_blk, nb)
 
-                    return lax.map(one_batch_w, w_j)
+                    return lax.map(one_batch, xi_j)
 
-                def one_batch(xi_jb):
-                    wb = jnp.zeros((pb, m_r), u_j.dtype).at[:, i_s].add(xi_jb)
-                    w = local_ifftn3(wb.reshape(pb, n1, n2, n3))
-                    f = local_fftn3(w[:, None, None] * u_j[None]).reshape(pb * nl, ns, m_r)
-                    t_g = jnp.take(f, ir_j, axis=-1).reshape(pb * nl, ns * ng)
-                    out = lax.dot_general(t_g, crc, (((1,), (1,)), ((), ())))
-                    return (m_r * out).reshape(pb, nl, nb)
+                if hoist_ul:
+                    return _eval_u(u_l_all[k_l], nl)
 
-                return lax.map(one_batch, xi_j)
+                cl = cl_arg[k_l] if dev_cl else io_callback(fetch_l1, sds_l1, k_l, ordered=False)
+                il_k = i_l[k_l]
+                if nlb == 1:
+                    box = jnp.zeros((nl, ns, m_r), cl.dtype).at[:, :, il_k].add(cl)
+                    u_j = local_ifftn3(box.reshape(nl, ns, n1, n2, n3))
+                    return _eval_u(u_j, nl)
+
+                if nl_pad > nl:                                             # zero bands: zero couplings
+                    cl = jnp.pad(cl, ((0, nl_pad - nl), (0, 0), (0, 0)))
+
+                def one_block(cb):
+                    box = jnp.zeros((lb, ns, m_r), cb.dtype).at[:, :, il_k].add(cb)
+                    u_b = local_ifftn3(box.reshape(lb, ns, n1, n2, n3))
+                    return _eval_u(u_b, lb)                                 # (nbt, pb, lb, nb)
+
+                o = lax.map(one_block, cl.reshape(nlb, lb, ns, ng))         # (nlb, nbt, pb, lb, nb)
+                return jnp.moveaxis(o, 0, 2).reshape(nbt, pb, nl_pad, nb)[:, :, :nl]
 
             q_in = (ks, ir, w_all) if hoist_w else (ks, ir, xi)
             return lax.map(one_q, q_in)
@@ -379,17 +422,26 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
     nk_pad = -(-n_k // n_dev) * n_dev
     nq_pad = -(-nq // n_dev) * n_dev
 
-    (grid, dev_cr, dev_cl, hoist_ul,
-     kps, kps_d, kinv_d, ar_d, kq_d, is_d, il_arg) = _get_probe_tables_dev(
+    (grid, dev_cr, dev_cl, hoist_ul_raw,
+     kps, kps_d, kinv_d, ar_d, kq_d, is_d, il_sh, il_rep) = _get_probe_tables_dev(
         problem, qpts, probe_miller, fft_grid, mesh, n_k, nk_pad, nq, nq_pad,
         left, right, n_s, n_g_sph, budget)
 
     m_r = int(np.prod(grid))
     if batch is None:
-        prod_budget = min(_BATCH_BYTES, max(64 << 20, budget // 4))
-        batch = max(1, int(prod_budget // max(1, nl * n_s * m_r * 16)))
-    nbt = -(-n_p // min(batch, n_p))
-    pb = -(-n_p // nbt)
+        lb, nlb, pb, nbt = _blocks(nl, nq, n_s, m_r, n_p)
+        prod_budget = max(64 << 20, budget // 4)
+        if pb * lb * n_s * m_r * 16 > prod_budget:
+            pb_cap = max(1, int(prod_budget // max(1, lb * n_s * m_r * 16)))
+            nbt = -(-n_p // min(pb_cap, n_p))
+            pb = -(-n_p // nbt)
+    else:
+        lb, nlb = nl, 1
+        nbt = -(-n_p // min(int(batch), n_p))
+        pb = -(-n_p // nbt)
+
+    hoist_ul = bool(hoist_ul_raw and nlb == 1)
+    il_arg = il_sh if (hoist_ul and n_dev > 1) else il_rep
 
     xi_b = np.zeros((nq_pad, nbt * pb, ng), np.complex128)
     xi_b[:nq, :n_p] = xi
@@ -405,7 +457,7 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
         problem, mesh, kps, kps_d, n_k, nk_pad, left, right, n_s, n_g_sph, dev_cr, hoist_ul, dev_cl)
 
     f = _kernel(problem.read_psi_G, mesh, grid, (n_k, n_band, n_s, n_g_sph), left, right,
-                nq_pad, nbt, pb, n_p, hoist_w, hoist_ul, dev_cr, dev_cl)
+                nq_pad, nbt, pb, n_p, lb, nlb, hoist_w, hoist_ul, dev_cr, dev_cl)
     c_pad = f(kps_d, kinv_d, ar_d, kq_d, xi_d, is_d, il_arg, cr_arg, cl_arg)
     if nq_pad == nq:
         return c_pad
