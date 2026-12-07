@@ -518,6 +518,7 @@ class RefineContext:
     by_q_key: dict = field(default_factory=dict)
     trs_allowed: bool = False
     ibz_table: object = None
+    band_sketch: tuple | None = None        # (bands kept exact, bands sketched, combinations) or None
 
     def release(self) -> None:
         """Drop cached problem couplings and host wavefunction references."""
@@ -578,6 +579,36 @@ def _unfold_child_psi_G(psi_ibz: np.ndarray, tbl, ki: int, miller: np.ndarray,
 
 
 _SHARD_HOST_WFN_BYTES = 1 << 30  # > 1 GiB WFN at P > 1 uses rank-local k/ng host slices (O(WFN / P))
+
+
+_SKETCH_STREAM = 4242     # offset of the generator seed of the band sketch
+
+
+def sketch_right_bands(psi, keep: int, n_sketch: int, *, seed: int) -> np.ndarray:
+    """Stochastic orbitals for the top of the band axis (EXPERIMENTAL, ``--refine-band-sketch``).
+
+    ``psi (n_k, n_band, n_s, n_G) complex128``; bands ``[0, keep)`` are returned as they are, bands ``[keep, n_band)``
+    are replaced by ``n_sketch`` combinations ``phi_s = sqrt(n_v / n_sketch) sum_n conj(Q[n, s]) psi_n`` with
+    ``Q (n_v, n_sketch)`` the orthonormal columns of a complex Gaussian matrix (``n_v = n_band - keep``), the same at
+    every k.  ``E[Q Q^dag] = (n_sketch / n_v) 1``, so ``sum_s |phi_s><phi_s|`` is an unbiased estimate of the
+    projector on the replaced bands, and every quantity linear in that projector (the Gram ``C_q``, the right-hand
+    sides) keeps its expectation.  With ``n_sketch == n_v`` the combination is unitary and the objective is exact.
+    Returns ``(n_k, keep + n_sketch, n_s, n_G)``; host numpy, the same on every rank for one seed.
+    """
+    psi = np.asarray(psi)
+    n_k, n_band, n_s, n_g = psi.shape
+    n_v = n_band - int(keep)
+    if not 0 < int(n_sketch) <= n_v:
+        raise ValueError(f"band sketch needs 0 < K <= {n_v} replaced bands; got {n_sketch}")
+    rng = np.random.default_rng(int(seed) + _SKETCH_STREAM)
+    g = rng.standard_normal((n_v, int(n_sketch))) + 1j * rng.standard_normal((n_v, int(n_sketch)))
+    q, _ = np.linalg.qr(g)
+    mix = np.sqrt(n_v / float(n_sketch)) * q.conj().T                    # (n_sketch, n_v)
+    out = np.empty((n_k, int(keep) + int(n_sketch), n_s, n_g), dtype=np.complex128)
+    for k in range(n_k):
+        out[k, :keep] = psi[k, :keep]
+        out[k, keep:] = np.tensordot(mix, psi[k, keep:], axes=(1, 0))
+    return out
 
 
 def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
@@ -761,6 +792,13 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     left_rel = (l0 - h0, l1 - h0)
     right_rel = (r0 - h0, r1 - h0)
     n_occ_rel = n_occ - h0
+    # EXPERIMENTAL band sketch: the right window above the left window and the occupied bands as random combinations
+    n_sketch = int(getattr(args, "refine_band_sketch", 0) or 0)
+    keep = max(l1, n_occ) - h0
+    use_sketch = n_sketch > 0 and r0 == h0 and r1 == h1 and 0 < keep and nb_hull - keep >= n_sketch
+    if n_sketch > 0 and not use_sketch:
+        log.info(f"  [refine] --refine-band-sketch {n_sketch} not applied: the right window must start with the left "
+                 f"one and hold at least {n_sketch} bands above band {keep + h0} (it holds {nb_hull - keep})")
 
     cells = np.asarray(wfn.box_index(k="full_bz"))
     refuse_nyquist_slots(cells, fft_grid, "kmeans_cli --refine coulomb")
@@ -786,7 +824,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     ibz_table = None
     psi = None
     read_psi_G = None
-    if irr_idx_k is not None and sym_idx_k is not None:
+    if irr_idx_k is not None and sym_idx_k is not None and not use_sketch:
         used_irr = np.unique(np.asarray(irr_idx_k, dtype=np.int64))
         if len(used_irr) < len(kpts):
             try:
@@ -843,16 +881,25 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
             and np.all(np.asarray(sym_idx_k, dtype=np.int64) == 0)
             and np.array_equal(np.asarray(preloaded_psi["parents"], dtype=np.int64), np.arange(nk_full))
         )
-        if n_dev > 1 and full_bytes > _SHARD_HOST_WFN_BYTES:
+        if n_dev > 1 and full_bytes > _SHARD_HOST_WFN_BYTES and not use_sketch:
             psi, read_psi_G = _make_sharded_full_reader(
                 wfn, nk_full, h0, h1, mesh, preloaded_psi=preloaded_psi, can_use_stash=can_use_stash)
         else:
-            if (can_use_stash and jax.process_count() == 1
+            if (can_use_stash and jax.process_count() == 1 and not use_sketch
                     and int(preloaded_psi["union_lo"]) <= h0 and h1 <= int(preloaded_psi["union_hi"])):
                 psi = _reshard_stash_to_local_host(preloaded_psi, h0, h1, mesh, "full")
                 preloaded_psi.clear()
             else:
                 psi = _load_host_free_dev(wfn, bands=(h0, h1), k="full_bz")
+            if use_sketch:
+                # every rank holds the whole file once, then only the sketched bands (the same on every rank)
+                n_virt = nb_hull - keep
+                psi = sketch_right_bands(psi, keep, n_sketch, seed=int(args.seed))
+                nb_hull = keep + n_sketch
+                right_rel = (right_rel[0], nb_hull)
+                energies = None
+                log.info(f"  [refine] band sketch: {n_virt} right-window bands above band {keep + h0} replaced by "
+                         f"{n_sketch} random orthogonal combinations; {nb_hull} bands in the descent, every k and q")
 
             def _read_psi_k(k):
                 return psi[int(k)]
@@ -866,14 +913,17 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     probe_miller_all = _probe_sphere(fft_grid)
     avec = np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat)                  # bohr, rows = a_i
     sym_group = None
-    if len(Rinv) > 1:
+    if len(Rinv) > 1 and not use_sketch:
         R_mat = np.rint(np.linalg.inv(np.asarray(Rinv, dtype=np.float64))).astype(np.int64)
         sym_group = (R_mat, np.asarray(Rinv, dtype=np.int64), np.asarray(tau, dtype=np.float64), avec)
     k_hint = (
         (np.asarray(irr_idx_k, dtype=np.int32), np.asarray(sym_idx_k, dtype=np.int32))
-        if irr_idx_k is not None and sym_idx_k is not None
+        if irr_idx_k is not None and sym_idx_k is not None and not use_sketch
         else None
     )
+    if use_sketch:
+        # the combinations do not transform as bands do: no symmetry reduction of k inside the objective
+        trs_allowed, ibz_table = False, None
     fine = fine_lattice(fft_grid, Rinv, tau)
     refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")              # int32 phase residues
     return RefineContext(
@@ -883,6 +933,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
         kq_all=kq_all, q_all=q_all, probe_miller_all=probe_miller_all,
         avec=avec, sym_group=sym_group, energies=energies, k_hint=k_hint, fine=fine,
         trs_allowed=trs_allowed, ibz_table=ibz_table,
+        band_sketch=(keep, (h1 - h0) - keep, n_sketch) if use_sketch else None,
     )
 
 
@@ -925,6 +976,9 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
 
     # q: one per star (service-certified operations) or all; v_q(G) of the GW run on the box sphere
     qs, weights, use_ibz = q_stars(sym, rows, fft_grid)
+    if ctx.band_sketch is not None:
+        # the sketched pair set is not symmetric under the operations: every q, unit weights
+        qs, weights, use_ibz = np.arange(len(ctx.q_all)), np.ones(len(ctx.q_all)), False
     q_key = (bool(use_ibz), tuple(int(x) for x in qs))
     cached = ctx.by_q_key.get(q_key)
     if cached is not None:
