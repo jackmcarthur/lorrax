@@ -681,3 +681,82 @@ def test_w19_roofline_gather_bucket_fused_q_and_nondiv_probes(monkeypatch):
     rp._KERNEL.clear()
     rp._PROBE_TBL_CACHE.clear()
     rp._PROBE_C_CACHE.clear()
+
+
+# ── (g) per-band exchange sums of the fitted couplings (the quality score of a refined set) ─────────────────────────
+def band_referee(u, *, qs=None, weights=None, couplings=None):
+    """Per-left-band exchange sums by dense linear algebra, ``(L, 3)``: over q (weights), k and the occupied right
+    bands ``[sum V_jj, sum (Pi V Pi)_jj, Re sum (Pi V)_jj]`` (the columns of ``RefineValue.band_caps``).  The fitted
+    exchange of left band ``m`` is ``-`` column 1, the exact one ``-`` column 0."""
+    s = _system()
+    qs = range(len(s.kpts)) if qs is None else qs
+    weights = np.ones(len(qs)) if weights is None else weights
+    n_l, n_b = LEFT[1] - LEFT[0], RIGHT[1] - RIGHT[0]
+    occ = _occ_pairs().reshape(len(s.kpts), n_l, n_b)
+    out = np.zeros((n_l, 3))
+    for j, (iq, wq) in enumerate(zip(qs, weights)):
+        if couplings is None:
+            v = s.V[iq]
+        else:
+            cm = couplings[j].reshape(couplings.shape[1], -1).T
+            v = cm @ cm.conj().T
+        pi = _projector(u, iq)
+        diags = (np.diag(v).real, np.diag(pi @ v @ pi.conj().T).real, np.diag(pi @ v).real)
+        for col, d in enumerate(diags):
+            out[:, col] += wq * np.sum(np.where(occ, d.reshape(occ.shape), 0.0), axis=(0, 2))
+    return out
+
+
+def _multiplet_sums(caps):
+    """Partial sums of ``(L, 3)`` band rows between the left-band edges that cut no multiplet at any k."""
+    e = _system().energies
+    cuts = [0] + [m - LEFT[0] for m in range(LEFT[0] + 1, LEFT[1]) if np.min(e[:, m] - e[:, m - 1]) > 1e-6]
+    return np.add.reduceat(np.asarray(caps), cuts, axis=0)
+
+
+def test_band_caps_match_referee_and_are_mesh_invariant():
+    from centroid.refine_objective import value_and_grad
+    one, four = _mesh((1, 1)), _mesh((2, 2))
+    lat = np.asarray(FINE, dtype=np.float64)
+
+    # (g1) complete probes on a set with no symmetry: the dense diagonals, band by band; the J_x identity
+    probe_miller, xi = complete_probes()
+    exact = _problem(brute_couplings(xi, probe_miller))
+    rows = _general_rows()
+    got = value_and_grad(exact, rows, FINE, mesh=one)
+    want = band_referee(rows / lat)
+    assert got.band_caps.shape == (LEFT[1] - LEFT[0], 3)
+    np.testing.assert_allclose(got.band_caps, want, rtol=1e-9, atol=1e-12 * want[:, 0].max())
+    t0, t1, t2 = got.band_caps.T
+    np.testing.assert_allclose(np.sum(t0 - 2 * t2 + t1) / np.sum(t0), got.j_x, rtol=1e-8)
+    assert np.all(t0 > 0) and np.any(np.abs(t1 - t0) > 1e-6 * t0)             # a 20-point fit is not exact
+
+    # (g2) random probes: the estimator of the same couplings
+    rng = np.random.default_rng(11)
+    xi_r = rng.standard_normal((8, 5, len(probe_miller))) + 1j * rng.standard_normal((8, 5, len(probe_miller)))
+    c_r = brute_couplings(xi_r, probe_miller)
+    est = value_and_grad(_problem(c_r), rows, FINE, mesh=one)
+    want_r = band_referee(rows / lat, couplings=c_r)
+    np.testing.assert_allclose(est.band_caps, want_r, rtol=1e-9, atol=1e-12 * want_r[:, 0].max())
+
+    # (g3) a closed set: the symmetry-reduced route and one q per star give the full-grid sums of every multiplet
+    closed, _ = _orbits([tuple(int(x) * (FINE[0] // BOX[0]) + d for x, d in zip(rep, (0, 0, 7))) for rep in REPS_BOX],
+                        FINE)
+    reps, mult = _stars()
+    star = _problem(brute_couplings(xi[reps], probe_miller, reps), reps, mult)
+    want_c = _multiplet_sums(band_referee(closed / lat))
+    assert len(want_c) >= 2
+    full_1 = value_and_grad(exact, closed, FINE, mesh=one)
+    star_1 = value_and_grad(star, closed, FINE, mesh=one)
+    plain_1 = value_and_grad(exact, closed, FINE, mesh=one, ibz=False)
+    for res in (full_1, star_1, plain_1):
+        np.testing.assert_allclose(_multiplet_sums(res.band_caps), want_c, rtol=1e-8, atol=1e-11 * want_c[:, 0].max())
+    np.testing.assert_allclose(plain_1.band_caps, band_referee(closed / lat), rtol=1e-8,
+                               atol=1e-11 * want_c[:, 0].max())            # no gauge rotation without the reduction
+
+    # (g4) the emulated 2x2 mesh computes what one device computes
+    for prob, ref in ((exact, full_1), (star, star_1)):
+        multi = value_and_grad(prob, closed, FINE, mesh=four)
+        np.testing.assert_allclose(multi.band_caps, ref.band_caps, rtol=1e-10, atol=1e-12 * ref.band_caps[:, 0].max())
+    multi_g = value_and_grad(exact, rows, FINE, mesh=four)
+    np.testing.assert_allclose(multi_g.band_caps, got.band_caps, rtol=1e-10, atol=1e-12 * want[:, 0].max())

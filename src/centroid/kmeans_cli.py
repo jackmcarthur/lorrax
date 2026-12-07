@@ -918,11 +918,14 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                         context=refine_ctx)
                 tried.append((int(args.seed) + i, int(np.asarray(rows_in).shape[0]),
                               float(refined.receipt["j_start"]),
-                              float(refined.receipt["j_end"])))
+                              float(refined.receipt["j_end"]),
+                              float(refined.receipt["x_near"])))
                 if len(candidates) > 1:
                     row(f"start {i + 1}", f"seed {tried[-1][0]}, {tried[-1][1]} "
                                           f"points: J {tried[-1][2]:.4e} -> "
-                                          f"{tried[-1][3]:.4e}")
+                                          f"{tried[-1][3]:.4e}; exchange error "
+                                          f"near the gap {tried[-1][4]:.2f} meV "
+                                          f"(probe estimate)")
                 if best is None or (float(refined.receipt["j_end"])
                                     < float(best.receipt["j_end"])):
                     best = refined

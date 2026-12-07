@@ -38,6 +38,56 @@ def _refuse(name: str, got: str, want: str, why: str, fix: str):
     raise ValueError(f"GATE {name}: got: {got}; want: {want}; why: {why}; fix: {fix}")
 
 
+NEAR_GAP_EV = 10.0            # the bands the tolerance speaks for: left bands above VBM - 10 eV (count_rule)
+RY_EV = 13.605693122994
+
+
+def near_gap_bands(energies, left, n_occ):
+    """``(L,) bool``: the left bands whose k-mean energy lies above ``VBM - NEAR_GAP_EV``.
+
+    ``energies (n_k, n_band) float64`` Ry on the band axis of the window hull (``RefineContext.energies``),
+    ``left`` the left window and ``n_occ`` the occupied count on that axis.  ``None`` when the file carries no
+    energies or the hull holds no occupied band (every left band then counts).
+    """
+    if energies is None:
+        return None
+    e = np.asarray(energies, dtype=np.float64)
+    l0, l1 = (int(v) for v in left)
+    if e.ndim != 2 or not 0 < int(n_occ) <= e.shape[1] or l1 > e.shape[1]:
+        return None
+    vbm = float(np.max(e[:, int(n_occ) - 1]))
+    return np.mean(e[:, l0:l1], axis=0) > vbm - NEAR_GAP_EV / RY_EV
+
+
+def exchange_score(band_caps, near, *, n_k: int, q_weight_sum: float) -> dict:
+    """The error of the fitted exchange of a point set, band by band, as the refinement's probes see it (meV).
+
+    ``band_caps (L, 3)`` of ``RefineValue``: per left band ``m`` the sums over q, k, occupied ``n`` and probes of
+    ``|c|^2``, ``|c^|^2`` and ``Re conj(c) c^`` (``c^`` the fitted couplings).  The probes carry ``v_q(G)`` in
+    Ry / Omega, so the k-mean of ``|Sigma_x|`` of band ``m`` is ``col0 / (n_k sum_q w_q)`` Ry and
+
+        signed_m = (col1 - col0) / (n_k sum_q w_q)          k-mean of (fitted - exact) |Sigma_x| of the band
+        resid_m  = (col0 - 2 col2 + col1) / (n_k sum_q w_q) k-mean of the Coulomb norm of the band's fit residual
+
+    ``J_x`` is ``sum_m resid_m / sum_m |Sigma_x|_m``: it holds the residual's size only.  ``signed_m`` also holds
+    the cross term ``-2 Re <fit | v | residual>`` of the band, which the sum over all pairs cancels (so J cannot
+    see it) and one band keeps.  ``near (L,) bool`` picks the bands within ``NEAR_GAP_EV`` of the gap (``None``:
+    all).  Returns ``near_rms``, ``near_max``, ``all_rms`` of ``signed`` and ``near_resid`` (rms of ``resid``), in
+    meV, ``near_sx`` (mean ``|Sigma_x|`` of the near bands, eV), ``near_bands`` and the two per-band arrays (meV).
+    A band is its k-mean here: errors of opposite sign at different k cancel, so this is a floor of the rms over
+    k and bands that a GW run would report.
+    """
+    caps = np.asarray(band_caps, dtype=np.float64)
+    scale = 1e3 * RY_EV / (float(n_k) * float(q_weight_sum))
+    signed = scale * (caps[:, 1] - caps[:, 0])
+    resid = scale * (caps[:, 0] - 2.0 * caps[:, 2] + caps[:, 1])
+    sel = np.ones(len(caps), dtype=bool) if near is None or not np.any(near) else np.asarray(near, dtype=bool)
+    rms = lambda a: float(np.sqrt(np.mean(np.square(a)))) if len(a) else 0.0
+    return dict(near_rms=rms(signed[sel]), near_max=float(np.max(np.abs(signed[sel]))), all_rms=rms(signed),
+                near_resid=rms(resid[sel]), near_sx=float(1e-3 * scale * np.mean(caps[sel, 0])),
+                near_bands=int(np.count_nonzero(sel)), signed=signed, resid=resid)
+
+
 def grid_kpoints(kpts_stored, kgrid, shift) -> np.ndarray:
     """The exact nodes ``(i + shift) / kgrid`` of the uniform grid that the stored k list is, in the stored order.
 
@@ -552,7 +602,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
 
     # descent on the fine invariant lattice, a multiple of the FFT box on every axis; every evaluation at lattice rows
     use_orbit_grad = len(Rinv) > 1
-    last_eval: dict[bytes, tuple[float, float]] = {}
+    last_eval: dict[bytes, tuple] = {}
 
     def objective(trial, lattice):
         out = value_and_grad(problem, trial, lattice, mesh=mesh, orbit_grad=use_orbit_grad)
@@ -561,7 +611,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
             last_eval.pop(key)
         elif len(last_eval) >= 32:
             last_eval.pop(next(iter(last_eval)))
-        last_eval[key] = (float(out.j_v), float(out.j_x))
+        last_eval[key] = (float(out.j_v), float(out.j_x), out.band_caps)
         return out.value, out.grad
 
     t_desc = time.perf_counter()
@@ -595,10 +645,13 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     last = (hist[-1 - STOP_RULE[0]] - hist[-1]) / hist[-1 - STOP_RULE[0]] if len(hist) > STOP_RULE[0] else 0.0
     hit = last_eval.get(np.ascontiguousarray(res.rows, dtype=np.int64).tobytes())
     if hit is not None:
-        j_v_end, j_x_end = hit
+        j_v_end, j_x_end, caps_end = hit
     else:
         final = value_and_grad(problem, res.rows, res.lattice, mesh=mesh, orbit_grad=use_orbit_grad)
-        j_v_end, j_x_end = float(final.j_v), float(final.j_x)
+        j_v_end, j_x_end, caps_end = float(final.j_v), float(final.j_x), final.band_caps
+    # the exchange error of the result, band by band, as the probes see it (forward sums of the last evaluation)
+    score = exchange_score(caps_end, near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel),
+                           n_k=len(ctx.kpts), q_weight_sum=float(np.sum(weights)))
     receipt = dict(j_start=res.value_start, j_end=res.value, j_v_end=j_v_end, j_x_end=j_x_end,
                    evals=res.n_evals, iterates=len(hist) - 1,
                    last_decrease=float(last), stop=res.stop, probes=(n_probe - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
@@ -606,7 +659,10 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                    n_g=n_g, lattice=tuple(res.lattice), closed_wfn_ops=bool(verdict[1].closed),
                    n_wfn_ops=n_tran, n_set_ops=int(len(Rinv)), seconds=time.perf_counter() - t0,
                    seconds_probes=t_probe, seconds_descent=t_desc,
-                   k_node_dev=ctx.k_node_dev)
+                   k_node_dev=ctx.k_node_dev,
+                   x_near=score["near_rms"], x_near_max=score["near_max"], x_all=score["all_rms"],
+                   x_near_resid=score["near_resid"], x_near_sx=score["near_sx"], x_near_bands=score["near_bands"],
+                   x_signed=score["signed"], x_resid=score["resid"])
     log.info(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
              f"({len(hist) - 1} iterates, stopped by: {res.stop}; last {STOP_RULE[0]}-iterate decrease {last:.3g}, "
              f"rule < {STOP_RULE[1]:g}); "
@@ -615,6 +671,10 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
              f"sys_dim {int(deck['sys_dim'])}; lattice {res.lattice}; closed under the {n_tran} wavefunction "
              f"operations: {verdict[1].closed}; {receipt['seconds']:.1f} s (probes {t_probe:.1f} s, "
              f"descent {t_desc:.1f} s); stored k off the grid nodes by at most {receipt['k_node_dev']:.2e}")
+    log.info(f"  [refine] exchange error by the probes: {score['near_rms']:.2f} meV rms (max {score['near_max']:.2f}) "
+             f"over the {score['near_bands']} left bands within {NEAR_GAP_EV:g} eV of the gap (mean |Sigma_x| "
+             f"{score['near_sx']:.2f} eV), {score['all_rms']:.2f} meV over all {len(score['signed'])}; residual "
+             f"norm of the near-gap bands {score['near_resid']:.2f} meV")
     return SimpleNamespace(rows=res.rows, lattice=tuple(res.lattice), receipt=receipt)
 
 

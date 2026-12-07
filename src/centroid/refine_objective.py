@@ -100,11 +100,19 @@ class RefineProblem(NamedTuple):
 
 class RefineValue(NamedTuple):
     """``value`` J (Eq. 5), ``j_v`` (Eq. 3), ``j_x`` (Eq. 4): floats, dimensionless; ``grad (N, 3) float64`` dJ/du
-    (crystal), the same on every rank."""
+    (crystal), the same on every rank.
+
+    ``band_caps (L, 3) float64``: per left band ``m``, summed over q (weights ``q_weight``), k, the occupied right
+    bands ``n`` and the probes, ``[sum |c|^2, sum |c^|^2, Re sum conj(c) c^]`` with ``c^ = C^dag a`` the fitted
+    couplings (:func:`_band_caps`).  With ``Sigma_x`` of band ``m`` proportional to ``-sum |c|^2``, column 1 minus
+    column 0 estimates the signed error of the fitted exchange of the band (summed over k), and
+    ``col0 - 2 col2 + col1`` is the band's share of the numerator of ``J_x``.  Bands of one degenerate multiplet
+    are resolved only as their sum (the IBZ route rotates the couplings inside multiplets)."""
     value: float
     j_v: float
     j_x: float
     grad: np.ndarray
+    band_caps: np.ndarray | None = None
 
 
 class _WindowPlan(NamedTuple):
@@ -1301,8 +1309,9 @@ def _q_forward(x_src, g_src, kq_row, c_q, plan: _WindowPlan, stream_k: bool = Fa
     return g2[0], g2[1], b_pm.T, bd_pm.T, t_occ_full, t_all_full
 
 
-def _solve_adjoint(g, gd, bm, bdm, wv, wx, ridge_rel, m_logical=None):
-    """``cap_v, cap_x`` and cotangents ``(Q, Q_D, Bb, Bd)`` for single ``(M, M)`` or batched ``(B, M, M)`` q."""
+def _solve_adjoint(g, gd, bm, bdm, wv, wx, ridge_rel, m_logical=None, return_a: bool = False):
+    """``cap_v, cap_x`` and cotangents ``(Q, Q_D, Bb, Bd)`` for single ``(M, M)`` or batched ``(B, M, M)`` q;
+    with ``return_a`` also the fit coefficients ``a = (G + lambda)^-1 b``, ``(M, P)`` or ``(B, M, P)``."""
     batched = (g.ndim == 3)
     if not batched:
         g, gd, bm, bdm = g[None], gd[None], bm[None], bdm[None]
@@ -1342,8 +1351,49 @@ def _solve_adjoint(g, gd, bm, bdm, wv, wx, ridge_rel, m_logical=None):
     bb = 2.0 * (wv_b * a + wx_b * z)
     bdb = (2.0 * wx_b) * a
     if not batched:
-        return cap_v[0], cap_x[0], q[0], qd[0], bb[0], bdb[0]
-    return cap_v, cap_x, q, qd, bb, bdb
+        out = (cap_v[0], cap_x[0], q[0], qd[0], bb[0], bdb[0])
+        return out + (a[0],) if return_a else out
+    out = (cap_v, cap_x, q, qd, bb, bdb)
+    return out + (a,) if return_a else out
+
+
+def _band_caps(x_src, kq_row, c_q, a, plan: _WindowPlan, ibz_x=None, budget: int = 1 << 34):
+    """Per-left-band exchange sums of one q -> ``(L, 3) float64`` (forward only, no adjoint).
+
+    ``c_q (n_k, B, L, P)`` the couplings of the q, ``a (M, P)`` the fit coefficients of :func:`_solve_adjoint`.
+    With ``C[mu; k, m, n] = sum_s conj(x_m,k(s, mu)) x_n,k+q(s, mu)`` (so ``b = C c``) the fitted couplings are
+    ``c^[k, m, n, p] = sum_mu conj(C[mu; k, m, n]) a[mu, p]``; the columns are, summed over k, the occupied right
+    bands ``n`` and the probes ``p``: ``sum |c|^2``, ``sum |c^|^2``, ``Re sum conj(c) c^``.  Summed over the left
+    bands, ``col0 - 2 col2 + col1`` is ``norm_x - cap_x`` of the q.  Cost ``n_k P L n_occ n_s M``.
+    """
+    nk = kq_row.shape[0]
+    ns, m = x_src.shape[2], x_src.shape[3]
+    (l0, l1), (r0, _) = plan.left, plan.right
+    nl, no = l1 - l0, plan.no
+    npr = c_q.shape[3]
+    zero = jnp.zeros((nl, 3), jnp.float64)
+    if no == 0:
+        return zero
+    per_k = max(1, (nl * npr + nl + no) * ns * m * 16 + 2 * no * nl * npr * 16)
+    k_blk = max(1, min(nk, int(0.10 * int(budget)) // per_k))
+    a_t = a.T                                                                     # (P, M)
+
+    def tile(acc, ch):
+        ik_blk, kp_blk, c_blk = ch
+        b_k = ik_blk.shape[0]
+        x_l = _get_x_slice_blk(x_src, ik_blk, l0, l1, ibz_x)                     # (b_k, L, ns, M)
+        x_o = _get_x_slice_blk(x_src, kp_blk, r0, r0 + no, ibz_x)                # (b_k, no, ns, M)
+        y = (x_l[:, :, None, :, :] * a_t[None, None, :, None, :]).reshape(b_k, nl * npr, ns * m)
+        c_hat = lax.dot_general(jnp.conj(x_o).reshape(b_k, no, ns * m), y,
+                                (((2,), (2,)), ((0,), (0,)))).reshape(b_k, no, nl, npr)
+        c_o = c_blk[:, :no]                                                       # (b_k, no, L, P)
+        t0 = jnp.sum(jnp.abs(c_o) ** 2, axis=(0, 1, 3))
+        t1 = jnp.sum(jnp.abs(c_hat) ** 2, axis=(0, 1, 3))
+        t2 = jnp.sum(jnp.real(jnp.conj(c_o) * c_hat), axis=(0, 1, 3))
+        return acc + jnp.stack([t0, t1, t2], axis=1)
+
+    arrays = (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q)
+    return _scan_tiles_reduce(tile, zero, arrays, nk, k_blk)
 
 
 def _b_adjoint(xb_l, xb_r, x_src, kq_row, kinv_row, c_q, bb, bdb, plan: _WindowPlan,
@@ -1690,7 +1740,10 @@ def _assemble_xb(xb_l, xb_r, nb: int, plan: _WindowPlan):
 
 def _fast_q_loop(x_src, g_src, kq, c, w, wv, wx, plan: _WindowPlan, ridge_rel: float,
                  stream_k: bool = False, ibz_x=None, ibz_g=None, m_logical=None, budget: int = 1 << 34):
-    """Fused per-q pipeline: tiled forward Gram/b -> Cholesky solve -> zero-scatter b-adjoint (1 q live at a time)."""
+    """Fused per-q pipeline: tiled forward Gram/b -> Cholesky solve -> zero-scatter b-adjoint (1 q live at a time).
+
+    Returns ``xb`` and ``(cv, cx, qqd, caps)`` per local q, each already weighted by ``w_q``; ``caps (n_q, L, 3)``
+    are the per-left-band exchange sums of :func:`_band_caps`."""
     nq_loc, nk = kq.shape
     nb, ns, m = x_src.shape[1], x_src.shape[2], x_src.shape[3]
     (l0, l1), (r0, r1) = plan.left, plan.right
@@ -1709,28 +1762,38 @@ def _fast_q_loop(x_src, g_src, kq, c, w, wv, wx, plan: _WindowPlan, ridge_rel: f
         g_q, gd_q, bm_q, bdm_q, to_q, ta_q = _q_forward(
             x_src, g_src, kq_r, c_q, plan, stream_k=stream_k, ibz_x=ibz_x, ibz_g=ibz_g,
             cache_t=cache_t, budget=budget)
-        cv_q, cx_q, q_q, qd_q, bb_q, bdb_q = _solve_adjoint(
-            g_q, gd_q, bm_q, bdm_q, w_q * wv, w_q * wx, ridge_rel, m_logical=m_logical)
+        cv_q, cx_q, q_q, qd_q, bb_q, bdb_q, a_q = _solve_adjoint(
+            g_q, gd_q, bm_q, bdm_q, w_q * wv, w_q * wx, ridge_rel, m_logical=m_logical, return_a=True)
+        caps_q = _band_caps(x_src, kq_r, c_q, a_q, plan, ibz_x=ibz_x, budget=budget)
         xb_l, xb_r = _b_adjoint(
             xb_l, xb_r, x_src, kq_r, kinv_r, c_q, bb_q, bdb_q, plan,
             ibz_x=ibz_x, t_occ=to_q, t_all=ta_q, budget=budget)
-        return (xb_l, xb_r), (w_q * cv_q, w_q * cx_q, jnp.stack([q_q, qd_q], axis=0))
+        return (xb_l, xb_r), (w_q * cv_q, w_q * cx_q, jnp.stack([q_q, qd_q], axis=0), w_q * caps_q)
 
     if nq_loc == 1:
-        (xb_l, xb_r), (cv0, cx0, qqd0) = _one_q_step((z_xbl, z_xbr), (kq[0], kinv_q[0], c[0], w[0]))
-        return _assemble_xb(xb_l, xb_r, nb, plan), (cv0[None], cx0[None], qqd0[None])
+        (xb_l, xb_r), (cv0, cx0, qqd0, caps0) = _one_q_step((z_xbl, z_xbr), (kq[0], kinv_q[0], c[0], w[0]))
+        return _assemble_xb(xb_l, xb_r, nb, plan), (cv0[None], cx0[None], qqd0[None], caps0[None])
 
-    (xb_l, xb_r), (cv_all, cx_all, qqd_all) = lax.scan(_one_q_step, (z_xbl, z_xbr), (kq, kinv_q, c, w))
-    return _assemble_xb(xb_l, xb_r, nb, plan), (cv_all, cx_all, qqd_all)
+    (xb_l, xb_r), (cv_all, cx_all, qqd_all, caps_all) = lax.scan(
+        _one_q_step, (z_xbl, z_xbr), (kq, kinv_q, c, w))
+    return _assemble_xb(xb_l, xb_r, nb, plan), (cv_all, cx_all, qqd_all, caps_all)
 
 
-def _pack_ordered_psum(cv_s, cx_s, grad, axes):
-    """Single rank-ordered all-reduce over ``axes`` packing ``(cv_s, cx_s, grad)``."""
+def _pack_ordered_psum(cv_s, cx_s, grad, axes, caps=None):
+    """Single rank-ordered all-reduce over ``axes`` packing ``(cv_s, cx_s, grad)`` and, when given, ``caps``."""
+    if caps is None:
+        if not axes:
+            return cv_s, cx_s, grad
+        packed = jnp.concatenate([jnp.stack([cv_s, cx_s]).astype(grad.dtype), grad.reshape(-1)])
+        reduced = ordered_psum(packed, axes)
+        return reduced[0], reduced[1], reduced[2:].reshape(grad.shape)
     if not axes:
-        return cv_s, cx_s, grad
-    packed = jnp.concatenate([jnp.stack([cv_s, cx_s]).astype(grad.dtype), grad.reshape(-1)])
+        return cv_s, cx_s, grad, caps
+    n_c = caps.size
+    packed = jnp.concatenate([jnp.stack([cv_s, cx_s]).astype(grad.dtype), caps.reshape(-1).astype(grad.dtype),
+                              grad.reshape(-1)])
     reduced = ordered_psum(packed, axes)
-    return reduced[0], reduced[1], reduced[2:].reshape(grad.shape)
+    return reduced[0], reduced[1], reduced[2 + n_c:].reshape(grad.shape), reduced[2:2 + n_c].reshape(caps.shape)
 
 
 def _norms_ordered(c_kf, w, no: int, axes):
@@ -2120,7 +2183,7 @@ def _objective_body(rows, lattice, psi_pack, kq, kq_t, kinv_t, c_kf, w, *,
         else:
             x_src, g_src = x_loc, g_loc
 
-    xb, (cv, cx, qqd_loc) = _fast_q_loop(
+    xb, (cv, cx, qqd_loc, caps_loc) = _fast_q_loop(
         x_src, g_src, kq, c_kf, w, wv, wx, plan, ridge_rel, stream_k=stream_k,
         ibz_x=ibz_x, ibz_g=ibz_g, m_logical=m_logical, budget=bud)
     if shard_k and c_axes:
@@ -2136,10 +2199,11 @@ def _objective_body(rows, lattice, psi_pack, kq, kq_t, kinv_t, c_kf, w, *,
         ibz=ibz_full, ibz_x=ibz_x, ibz_g=ibz_g, orbit_grad=orbit_grad,
         u_psi=u_psi, nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes,
         nufft_weights=nufft_weights, budget=bud)
-    cap_v, cap_x, grad = _pack_ordered_psum(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
+    cap_v, cap_x, grad, caps = _pack_ordered_psum(
+        jnp.sum(cv), jnp.sum(cx), grad, c_axes, caps=jnp.sum(caps_loc, axis=0))
     j_v = 1.0 - cap_v / norm_v
     j_x = (1.0 - cap_x / norm_x) if plan.no > 0 else jnp.zeros_like(j_v)
-    return 0.5 * (j_v + j_x), j_v, j_x, grad
+    return 0.5 * (j_v + j_x), j_v, j_x, grad, caps
 
 
 def _program_full(mesh, nk: int, nk_pad: int, plan: _WindowPlan, ridge_rel: float, g_bounds,
@@ -2165,26 +2229,26 @@ def _program_full(mesh, nk: int, nk_pad: int, plan: _WindowPlan, ridge_rel: floa
                 lambda rows, lat, psi, kq, kinv, c, w, ml: _objective_body(
                     rows, lat, psi, kq, kq.T, kinv.T, c, w, m_logical=ml, **kw),
                 mesh=mesh, in_specs=(rep, rep, (rep,) * 4, by_all, by_all, by_all, by_all, rep),
-                out_specs=(rep,) * 4, check_vma=False))
+                out_specs=(rep,) * 5, check_vma=False))
         else:
             fn = jax.jit(shard_map(
                 lambda rows, lat, psi, kq, kinv, c, w: _objective_body(
                     rows, lat, psi, kq, kq.T, kinv.T, c, w, **kw),
                 mesh=mesh, in_specs=(rep, rep, (rep,) * 4, by_all, by_all, by_all, by_all),
-                out_specs=(rep,) * 4, check_vma=False))
+                out_specs=(rep,) * 5, check_vma=False))
     else:
         if padded:
             fn = jax.jit(shard_map(
                 lambda rows, lat, psi, kq, kqt, kinvt, c, w, ml: _objective_body(
                     rows, lat, psi, kq, kqt, kinvt, c, w, shard_k=True, nk=nk, nk_pad=nk_pad, m_logical=ml, **kw),
                 mesh=mesh, in_specs=(rep, rep, (by_all,) * 4, by_all, by_all, by_all, by_all, by_all, rep),
-                out_specs=(rep,) * 4, check_vma=False))
+                out_specs=(rep,) * 5, check_vma=False))
         else:
             fn = jax.jit(shard_map(
                 lambda rows, lat, psi, kq, kqt, kinvt, c, w: _objective_body(
                     rows, lat, psi, kq, kqt, kinvt, c, w, shard_k=True, nk=nk, nk_pad=nk_pad, **kw),
                 mesh=mesh, in_specs=(rep, rep, (by_all,) * 4, by_all, by_all, by_all, by_all, by_all),
-                out_specs=(rep,) * 4, check_vma=False))
+                out_specs=(rep,) * 5, check_vma=False))
     _PROGRAMS[key] = fn
     return fn
 
@@ -2213,13 +2277,13 @@ def _program_ibz(mesh, plan: _WindowPlan, ridge_rel: float, g_bounds,
                 rows, lat, psi, kq, kq.T, kinv.T, c, w, ibz_meta=meta, perm_k=pk, inv_perm_k=ipk,
                 m_logical=ml, **kw),
             mesh=mesh, in_specs=(rep, rep, (rep,) * 4, (rep,) * 6, rep, rep, by_all, by_all, by_all, by_all, rep),
-            out_specs=(rep,) * 4, check_vma=False))
+            out_specs=(rep,) * 5, check_vma=False))
     else:
         fn = jax.jit(shard_map(
             lambda rows, lat, psi, meta, pk, ipk, kq, kinv, c, w: _objective_body(
                 rows, lat, psi, kq, kq.T, kinv.T, c, w, ibz_meta=meta, perm_k=pk, inv_perm_k=ipk, **kw),
             mesh=mesh, in_specs=(rep, rep, (rep,) * 4, (rep,) * 6, rep, rep, by_all, by_all, by_all, by_all),
-            out_specs=(rep,) * 4, check_vma=False))
+            out_specs=(rep,) * 5, check_vma=False))
     _PROGRAMS[key] = fn
     return fn
 
@@ -2293,8 +2357,8 @@ def value_and_grad(problem: RefineProblem, rows, lattice, *, mesh,
             padded=True, budget=budget)
         out = (prog(rows_d, lat_d, psi_pack, kq_d, kinv_d, c_kf_d, w_d, m_logical_d) if mode == "q"
                else prog(rows_d, lat_d, psi_pack, kq_d, kq_t_d, kinv_t_d, c_kf_d, w_d, m_logical_d))
-    j, j_v, j_x, grad = (np.asarray(o.addressable_data(0)) for o in out)
-    return RefineValue(float(j), float(j_v), float(j_x), grad[:m].astype(np.float64))
+    j, j_v, j_x, grad, caps = (np.asarray(o.addressable_data(0)) for o in out)
+    return RefineValue(float(j), float(j_v), float(j_x), grad[:m].astype(np.float64), caps.astype(np.float64))
 
 
 # ── Variable-projection Gauss-Newton Hessian (IBZ + ES-NUFFT, zero 5D transposes, batched 18-GEMM) ────────────────

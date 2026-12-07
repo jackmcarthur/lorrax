@@ -109,3 +109,24 @@ def test_a_step_that_merges_points_is_refused_not_fatal():
     res = refine_points(pull, rows, box, ident, np.zeros((1, 3)), np.eye(3) * 6.0, fine_lattice=fine,
                         max_iters=60, stop=(5, 0.03), accept_cap=True)
     assert len(np.unique(res.rows, axis=0)) == 2 and res.value < res.value_start
+
+
+def test_exchange_score_and_near_gap_bands():
+    """The probe estimate of a set's exchange error: which bands count, the unit, the two parts."""
+    from centroid.refine_stage import RY_EV, exchange_score, near_gap_bands
+
+    ev = np.array([-40.0, -40.0, -12.0, -6.0, -3.0, 0.0, 2.0, 5.0]) / RY_EV
+    e = np.tile(ev, (4, 1))
+    e[1, 5] += 0.3 / RY_EV                                    # the VBM is the maximum over k: threshold -9.7 eV
+    assert near_gap_bands(e, (1, 8), 6).tolist() == [False, False, True, True, True, True, True]
+    assert near_gap_bands(None, (1, 8), 6) is None and near_gap_bands(e, (1, 8), 0) is None
+
+    # 4 k, q weights summing to 4: one unit of a band's sums is RY_EV / 16 eV of its k-mean |Sigma_x|
+    caps = np.array([[16.0, 16.016, 16.0], [16.0, 15.984, 15.99], [32.0, 32.0, 31.9]])
+    got = exchange_score(caps, np.array([True, True, False]), n_k=4, q_weight_sum=4.0)
+    np.testing.assert_allclose(got["signed"], [RY_EV, -RY_EV, 0.0], atol=1e-9)             # meV
+    np.testing.assert_allclose(got["resid"], np.array([0.016, 0.004, 0.2]) * 1e3 * RY_EV / 16, rtol=1e-9)
+    np.testing.assert_allclose([got["near_rms"], got["near_max"], got["near_sx"]], [RY_EV, RY_EV, RY_EV], rtol=1e-9)
+    np.testing.assert_allclose(got["all_rms"], RY_EV * np.sqrt(2.0 / 3.0), rtol=1e-9)
+    assert got["near_bands"] == 2
+    assert exchange_score(caps, None, n_k=4, q_weight_sum=4.0)["near_bands"] == 3      # no energies: every band
