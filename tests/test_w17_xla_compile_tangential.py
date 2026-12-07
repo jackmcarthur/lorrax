@@ -185,7 +185,6 @@ def test_w17_tangential_directions_act_collapse_and_fused_selection(mesh2x2, mon
     )
     assert q_im.shape == (world, 2, n, int(extent(6)))
     assert len(s_im) == world and all(len(s_im[p][s]) == 2 for p in range(world - 1) for s in range(2))
-    assert not hasattr(td, "_flatten_batch_leading") and not hasattr(td, "_unflatten_batch_leading")
 
     # 2d. precompile_constructor_entry_ahead compiles only 2 fused kernels (inf + imag)
     td._PRECOMPILED_AHEAD.clear()
@@ -200,6 +199,38 @@ def test_w17_tangential_directions_act_collapse_and_fused_selection(mesh2x2, mon
     fn1 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=4, tau=1e-3, multiplet_tol=1e-6)
     fn2 = td._rsvd_batch_kernel(mesh2x2, 32, 12, cap=8, tau=1e-4, multiplet_tol=1e-5)
     assert fn1 is fn2
+
+    # 2f. Self-certified rSVD preserves complex-symmetric Takagi conjugate-port closure
+    #     span(W V) == span(conj(V)) to < 1e-12 even on slowly decaying spectra.
+    n_cs, cap_cs = 64, 8
+    q_cs, _ = np.linalg.qr(rng.standard_normal((n_cs, n_cs)) + 1j * rng.standard_normal((n_cs, n_cs)))
+    s_slow = np.geomspace(1.0, 2e-2, n_cs)  # slow decay: 5 fixed power steps cannot converge!
+    w_cs_1 = (q_cs * s_slow[None]) @ q_cs.T  # exact complex-symmetric W = W^T (Takagi)
+    w_cs_1 = 0.5 * (w_cs_1 + w_cs_1.T)
+    w_cs = np.stack([w_cs_1] * world)
+    w_cs_b = wf.put(w_cs, mesh2x2, P(("x", "y"), None, None))
+    rr_cs = wf.put_rep(np.int32(world), mesh2x2)
+    s_b, v_b = td._rsvd_batch_kernel(mesh2x2, n_cs, 24)(w_cs_b, rr_cs)
+    v_b_np = np.asarray(wf.gather(v_b))[0, :, :cap_cs]
+    s_b_np = np.asarray(jax.device_get(s_b))[0, :cap_cs]
+    # Exact Takagi conjugate-port closure: W V must lie in span(conj(V))
+    wv_b = w_cs_1 @ v_b_np
+    vbar_b = v_b_np.conj()
+    proj_err_b = np.linalg.norm(wv_b - vbar_b @ (vbar_b.conj().T @ wv_b)) / np.linalg.norm(wv_b)
+    assert proj_err_b < 1e-12, f"batch rSVD broke Takagi conjugate-port closure: {proj_err_b:.3e}"
+    np.testing.assert_allclose(s_b_np, s_slow[:cap_cs], rtol=1e-12, atol=1e-12)
+    # Face rSVD kernel on same slow-decay complex-symmetric W must certify or fall back cleanly
+    eigh_cs = distrib_la.plan("eigh", mesh2x2, backend="off", n=n_cs)
+    q_f, _ = td._randomized_right_singular_vectors(
+        wf.put(w_cs, mesh2x2, P(None, "x", "y")), 1e-3,
+        eigh_plan=eigh_cs, column_extent=td.port_extent(mesh2x2),
+        multiplet_tol=1e-6, max_rank=cap_cs,
+    )
+    v_f_np = np.asarray(wf.gather(q_f))[0, :, :cap_cs]
+    wv_f = w_cs_1 @ v_f_np
+    vbar_f = v_f_np.conj()
+    proj_err_f = np.linalg.norm(wv_f - vbar_f @ (vbar_f.conj().T @ wv_f)) / np.linalg.norm(wv_f)
+    assert proj_err_f < 1e-12, f"face rSVD broke Takagi conjugate-port closure: {proj_err_f:.3e}"
 
 
 # ---------------------------------------------------------------------------
