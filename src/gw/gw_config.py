@@ -1231,6 +1231,18 @@ _DEFAULTS = {
     # Suppressing the write makes the file ABSENT, which is the loudest of
     # the states those guards distinguish.
     "write_restart_tensors": True,
+    # ``write_zeta_file``: under ``write_restart_tensors = true``, also write
+    # ``tmp/zeta_q.h5``.  DEFAULT true (unchanged).  The file is
+    # 16 N_q N_mu N_G bytes and is read back only by ``restart = true``, by
+    # the BSE on a ``kgrid_fine``, by ``bse.exciton_bands`` and by the
+    # ``bsemat`` / ``epsmat`` exports; a BSE on the GW grid reads
+    # ``isdf_tensors_*.h5`` alone.  On a large cell the zeta file is the
+    # largest thing the run writes (192-atom MoS2, 45,000 centroids, 5 q,
+    # 30 Ry: 598 GB against 324 GB for the tensor file), so a run that
+    # feeds only a same-grid BSE can decline it.  With false, the
+    # consumers above refuse on the absent file, as they do after a
+    # ``write_restart_tensors = false`` run.
+    "write_zeta_file": True,
     # Standalone tangential outputs; internal construction stores remain required.
     #
     # ``write_poles`` is the PRODUCTION export and stays top-level beside
@@ -3175,6 +3187,7 @@ def _assemble_input_config(
         occupation_clamp_tol=float(params["occupation_clamp_tol"]),
         restart=bool(params["restart"]),
         write_restart_tensors=bool(params["write_restart_tensors"]),
+        write_zeta_file=bool(params["write_zeta_file"]),
         write_poles=bool(params["write_poles"]),
         write_qsgw_datasets=bool(params["write_qsgw_datasets"]),
         restart_q_storage_raw=_restart_q_storage,
@@ -5078,6 +5091,9 @@ class LorraxConfig:
     #: behaviour; see ``_DEFAULTS["write_restart_tensors"]`` for why this is
     #: a COMPLEMENT to q_irr storage and not an alternative to it.
     write_restart_tensors: bool
+    #: Under ``write_restart_tensors``, also write ``tmp/zeta_q.h5`` (default
+    #: true).  False keeps the tensor file and skips the zeta file.
+    write_zeta_file: bool
     #: Export the centroid/pole residue factor b and squared poles Lambda.
     #: The production tangential export; complete for a static-W consumer
     #: (``Wc(0) = -b Lambda^-1 b^dagger``).  The frequency-bank dump is the
