@@ -44,10 +44,10 @@ from common.units import RYD_TO_EV
 
 log = get_logger(__name__)
 
-#: Bands the RESULTS band table lists in full; a wider window lists the six
-#: on each side of the VBM.
-BAND_ROWS_MAX = 24
-BAND_ROWS_EDGE = 6
+#: Bands the RESULTS band table lists in full; a wider window lists four
+#: valence and four conduction bands around the VBM.
+BAND_ROWS_MAX = 16
+BAND_ROWS_EDGE = 4
 
 _DECK_SECTION = "cohsex"
 _DECK_KEY = re.compile(r"^\s*([A-Za-z_][\w.\-]*)\s*=\s*(.*?)\s*$")
@@ -200,7 +200,7 @@ def htransform_parameter_rows(*, params, args, eigh_backend: str,
         rows.append(ParameterRow(
             "smearing (FD)", f"{float(occ_w) * RYD_TO_EV:.4f} eV ({float(occ_w):.5f} Ry)", "deck",
         ))
-    rows.append(ParameterRow("subspace eigh", "pad +32, tol 1.0e-10 (max 128 it)", "default"))
+    rows.append(ParameterRow("subspace eigh", "block subspace iteration (pad 32 bands)", "default"))
     rows.append(ParameterRow("Newton inv tol", "1.0e-12 Ry", "default"))
     if "htransform_qr_eps" in params:
         rows.append(ParameterRow(
@@ -324,38 +324,6 @@ def htransform_band_window_lines(*, wfn, params, n_return_bands: int,
     )
 
 
-def htransform_auxiliary_files_lines(*, centroid_path: str,
-                                     qp_rotations_path: str | None = None,
-                                     eqp_path: str | None = None,
-                                     velocity_path: str | None = None,
-                                     basis_cache_path: str | None = None) -> list[str]:
-    """AUXILIARY INPUT FILES table for htransform (verbose mode only)."""
-    rows = []
-    if centroid_path:
-        st = "ok" if os.path.exists(centroid_path) else "MISSING"
-        rows.append((os.path.basename(centroid_path), "ISDF centroids", st))
-    if basis_cache_path:
-        st = "cached" if os.path.exists(basis_cache_path) else "not present (will fit)"
-        rows.append((os.path.basename(basis_cache_path), "Galerkin basis cache", st))
-    if qp_rotations_path:
-        st = "ok" if os.path.exists(qp_rotations_path) else "MISSING"
-        rows.append((os.path.basename(qp_rotations_path), "full QP rotations H_QP", st))
-    if eqp_path:
-        st = "ok" if os.path.exists(eqp_path) else "MISSING"
-        rows.append((os.path.basename(eqp_path), "diagonal QP energies", st))
-    if velocity_path:
-        st = "ok" if os.path.exists(velocity_path) else "MISSING"
-        rows.append((os.path.basename(velocity_path), "velocity / dipole operator", st))
-    if not rows:
-        return []
-    return table_lines(
-        ("file", "role", "status"),
-        rows,
-        widths=(32, 28, 24),
-        align="lll",
-    )
-
-
 # ── pure blocks (public API preserved) ───────────────────────────────────────
 def centroid_orbit_text(verdict) -> str:
     """The ``centroid orbit`` row from a centroid closure verdict."""
@@ -461,10 +429,34 @@ def htransform_results_lines(*, energies_ev, band_start: int, n_val: int,
         rows.append(("energy zero", f"{_zero_text(zero)} = {float(energy_ref_ev):.4f} eV (subtracted in output)"))
     if on_grid is not None and int(on_grid[0]) > 0:
         n_on = int(on_grid[0])
-        rows.append(("on-grid error",
-                     f"max |dE| {float(on_grid[1]) * 1e3:.4f} meV, RMS "
-                     f"{float(on_grid[2]) * 1e3:.4f} meV ({n_on} coarse-grid "
-                     f"point{'' if n_on == 1 else 's'})"))
+        max_mev = float(on_grid[1]) * 1e3
+        rms_mev = float(on_grid[2]) * 1e3
+        worst_b = on_grid[3] if len(on_grid) > 3 else None
+        top_max_mev = (float(on_grid[4]) * 1e3
+                       if (len(on_grid) > 4 and on_grid[4] is not None) else None)
+        top_rms_mev = (float(on_grid[5]) * 1e3
+                       if (len(on_grid) > 5 and on_grid[5] is not None) else None)
+        band_tag = f" (band {int(worst_b)})" if worst_b is not None else ""
+        if top_max_mev is not None and top_rms_mev is not None:
+            top_lo = max(band_start + 1, band_start + n_keep - 3)
+            top_hi = band_start + n_keep
+            if worst_b is not None and top_lo <= int(worst_b) <= top_hi:
+                rows.append((
+                    "on-grid error",
+                    f"RMS {rms_mev:.4f} meV ({n_on} coarse k); "
+                    f"top [{top_lo}:{top_hi}]: max {top_max_mev:.4f}, RMS {top_rms_mev:.4f} meV",
+                ))
+            else:
+                rows.append((
+                    "on-grid error",
+                    f"RMS {rms_mev:.4f}, max {max_mev:.4f} meV{band_tag}; "
+                    f"top [{top_lo}:{top_hi}]: max {top_max_mev:.4f} meV ({n_on} coarse k)",
+                ))
+        else:
+            rows.append((
+                "on-grid error",
+                f"max |dE| {max_mev:.4f} meV{band_tag}, RMS {rms_mev:.4f} meV ({n_on} coarse k)",
+            ))
     else:
         rows.append(("on-grid error", "no path point lies on the coarse grid"))
     rows.append(("bands",
@@ -472,10 +464,6 @@ def htransform_results_lines(*, energies_ev, band_start: int, n_val: int,
                  f"{band_slice(band_start, band_start + n_fit)} fitted "
                  f"({int(n_fit) - int(n_keep)} guard)"))
     rows += list(guard)
-    if energies.size:
-        rows.append(("energy range",
-                     f"{_clean_zero(float(energies.min()), 4):+.4f} .. "
-                     f"{_clean_zero(float(energies.max()), 4):+.4f} eV rel. {_zero_text(zero)}"))
     table = (band_table_lines(energies, band_start=band_start, n_val=n_val, zero=zero)
              if energies.size else [])
     return results_lines(rows, table=table)
@@ -572,6 +560,7 @@ class HTransformProductionReport(ProductionReport):
             params=params, args=args, eigh_backend=eigh_backend,
             batched_route=batched_route, linalg_layout=linalg_layout,
         ))
+        self._coarse_grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
         self.heading("Wavefunctions", f"({os.path.basename(str(wfn_path))})")
         self.emit_lines(htransform_wavefunction_lines(
             wfn=wfn, sym=sym, sys_dim=params.get("sys_dim"),
@@ -737,14 +726,15 @@ class HTransformProductionReport(ProductionReport):
         if quality_record is not None:
             shell = 100.0 * float(quality_record["outer_shell_l2_fraction"])
             shell_max = 100.0 * float(quality_record["outer_shell_max_over_r0"])
+            cg = getattr(self, "_coarse_grid", None)
+            ws_lbl = (f"WS decay ({cg[0]}x{cg[1]}x{cg[2]})" if cg else "WS decay")
             fh_details.append((
-                "locality",
-                f"outer shell {shell:.2f}% of ||f(H)_R||_F (max {shell_max:.2f}% of R=0)",
+                ws_lbl,
+                f"{shell:.2f}% of ||f(H)_R||_F on boundary (max {shell_max:.2f}% of R=0)",
             ))
-            fh_details.append((
-                "orthonorm.",
-                f"max_k ||C C^H - I||_2 = {float(quality_record['row_isometry_max']):.1e}",
-            ))
+            iso = float(quality_record.get("row_isometry_max", 0.0) or 0.0)
+            if iso > 1e-10:
+                fh_details.append(("orthonorm.", f"max_k ||C C^H - I||_2 = {iso:.1e}"))
         emit_milestone(
             "Built real-space transformed Hamiltonian f(H)_R",
             elapsed_s=elapsed_s,
@@ -797,8 +787,16 @@ class HTransformProductionReport(ProductionReport):
         n_on = int(np.size(result.get("coincident_path_indices", ())))
         on_grid = None
         if n_on and result.get("coincident_max_abs_ry") is not None:
-            on_grid = (n_on, float(result["coincident_max_abs_ry"]) * RYD_TO_EV,
-                       float(result["coincident_rms_ry"]) * RYD_TO_EV)
+            on_grid = (
+                n_on,
+                float(result["coincident_max_abs_ry"]) * RYD_TO_EV,
+                float(result["coincident_rms_ry"]) * RYD_TO_EV,
+                result.get("coincident_worst_band"),
+                (float(result["coincident_top_max_abs_ry"]) * RYD_TO_EV
+                 if result.get("coincident_top_max_abs_ry") is not None else None),
+                (float(result["coincident_top_rms_ry"]) * RYD_TO_EV
+                 if result.get("coincident_top_rms_ry") is not None else None),
+            )
         ref_ev = result.get("energy_reference_ev")
         if ref_ev is None and result.get("energy_reference_ry") is not None:
             ref_ev = float(result["energy_reference_ry"]) * RYD_TO_EV
@@ -944,7 +942,6 @@ __all__ = [
     "centroid_orbit_text",
     "clean_energy_source_text",
     "guard_rows",
-    "htransform_auxiliary_files_lines",
     "htransform_band_window_lines",
     "htransform_deck_flags",
     "htransform_method_rows",

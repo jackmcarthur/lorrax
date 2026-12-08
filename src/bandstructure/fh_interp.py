@@ -3620,6 +3620,9 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
     coincident_exact = None
     coincident_max_abs_ry = None
     coincident_rms_ry = None
+    coincident_worst_band = None
+    coincident_top_max_abs_ry = None
+    coincident_top_rms_ry = None
     coeffs_on_path = None
 
     if kpath_frac is not None:
@@ -3948,6 +3951,10 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
             worst_flat = int(np.argmax(np.abs(coincident_delta)))
             worst_match, worst_band = np.unravel_index(
                 worst_flat, coincident_delta.shape)
+            coincident_worst_band = int(band_start) + int(worst_band) + 1
+            top_slice = coincident_delta[:, -min(4, nb_keep):]
+            coincident_top_max_abs_ry = float(np.max(np.abs(top_slice)))
+            coincident_top_rms_ry = float(np.sqrt(np.mean(np.square(top_slice))))
             log_fn(
                 "  [receipt] path/coarse coincidences: "
                 f"{coincident_path_indices.size} path row(s), "
@@ -4011,18 +4018,9 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
         # After shifting, the Fermi level indicator is at 0
         fermi_energy = 0.0
         timing.record("ht.kpath_host_tail", _perf() - _t0)  # instrument:
-        _p_details: list[tuple[str, str]] = [
+        _path_progress.finish(details=(
             ("bands", f"{nb_keep} interpolated ({n_guard_bands} guard)"),
-        ]
-        if coincident_path_indices.size and coincident_max_abs_ry is not None:
-            _n_on = int(coincident_path_indices.size)
-            _p_details.append((
-                "on-grid check",
-                f"max |dE| {float(coincident_max_abs_ry) * RYD_TO_EV * 1e3:.4f} meV, "
-                f"RMS {float(coincident_rms_ry) * RYD_TO_EV * 1e3:.4f} meV "
-                f"({_n_on} coarse-grid point{'' if _n_on == 1 else 's'})",
-            ))
-        _path_progress.finish(details=_p_details)
+        ))
 
     return {
         "nk_total": nk,
@@ -4053,6 +4051,9 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
         "coincident_exact": coincident_exact,
         "coincident_max_abs_ry": coincident_max_abs_ry,
         "coincident_rms_ry": coincident_rms_ry,
+        "coincident_worst_band": coincident_worst_band,
+        "coincident_top_max_abs_ry": coincident_top_max_abs_ry,
+        "coincident_top_rms_ry": coincident_top_rms_ry,
         "coeffs_on_path": coeffs_on_path,
         "coeffs_on_path_count": (
             int(kpath_frac.shape[0])

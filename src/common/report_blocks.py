@@ -823,6 +823,30 @@ def spin_description(nspin: int, nspinor: int, *, bispinor: bool = False) -> str
     return base + (", bispinor" if bispinor else "")
 
 
+def symmetry_inline_text(sym) -> str:
+    """Concise single-line symmetry summary for embedding in WAVEFUNCTIONS."""
+    rotations = np.asarray(sym.Rinv_grid)
+    n_sym = int(rotations.shape[0])
+    qe_tr = _qe_antiunitary(sym, n_sym)
+    parts: list[str] = []
+    if qe_tr is not None and int(np.count_nonzero(qe_tr)):
+        n_anti = int(np.count_nonzero(qe_tr))
+        parts.append(f"{n_sym - n_anti} unitary, {n_anti} magnetic")
+    trs = "time reversal preserved" if bool(getattr(sym, "trs_allowed", True)) else "time reversal broken"
+    core = f"{n_sym} ops ({', '.join(parts)})" if parts else f"{n_sym} ops"
+    return f"{core}; {trs}"
+
+
+def grid_shift_text(grid, shift=(0.0, 0.0, 0.0), *, n_k: int | None = None) -> str:
+    """Format a k-grid always stating shifted/unshifted and explicit 2-decimal shift."""
+    g = tuple(int(v) for v in np.asarray(grid).reshape(-1)[:3])
+    s = _clean(np.asarray(shift, dtype=np.float64).reshape(-1)[:3], 2)
+    kind = "shifted" if np.any(s) else "unshifted"
+    s_txt = f"({s[0]:.2f}, {s[1]:.2f}, {s[2]:.2f})"
+    nk_s = f" ({int(n_k)} k-points)" if n_k is not None else ""
+    return f"{g[0]}x{g[1]}x{g[2]} {kind}, shift {s_txt}{nk_s}"
+
+
 def kgrid_text(wfn, sym=None) -> str:
     """Canonical k-grid line with 2-decimal fractional shift when shifted."""
     grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])

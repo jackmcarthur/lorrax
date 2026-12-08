@@ -1594,45 +1594,38 @@ def fit_galerkin_basis(
     from common import timing
     from common.progress import LoopProgress
 
-    w_nnls = max(1, nb // 5)
-    w_loewdin = max(1, nb // 5)
+    n_chunks = max(1, (nb + int(band_chunk_size) - 1) // int(band_chunk_size))
     _bar = LoopProgress(
-        nb + w_nnls + w_loewdin,
+        n_chunks,
         progress_fn,
-        title="Galerkin basis fit",
-        item_name="step",
+        title="wavefunction sampling",
+        item_name="band chunk",
         max_updates=10,
         enabled=(progress_fn is not None and jax.process_index() == 0),
+        quiet_single=False,
     ).start()
-    _sampled = [0]
+    _done_chunks = [0]
 
-    def _on_chunk(lo, wc, _chunk):
-        lo_i = max(int(lo), b_start)
-        hi_i = min(int(lo) + int(wc), b_end)
-        cnt = max(0, hi_i - lo_i)
-        if cnt > 0 and _sampled[0] < nb:
-            step_n = min(cnt, nb - _sampled[0])
-            _sampled[0] += step_n
-            _bar.step(count=step_n, note=f"read & sample bands {lo_i + 1}-{hi_i} / {b_end}")
+    def _on_chunk(_lo, _wc, _chunk):
+        if _done_chunks[0] < n_chunks:
+            _done_chunks[0] += 1
+            _bar.step()
 
     with timing.section("ht.wfn_read"):
         phi = _sample(wfn, meta, nodes, node_lat, bispinor, mesh_xy,
                       (b_start, b_end), band_chunk_size,
                       on_chunk=_on_chunk)     # (nk, nb, ns, n_mu)
-    if _sampled[0] < nb:
-        _bar.step(count=nb - _sampled[0], note=f"read & sample bands {b_start + 1}-{b_end}")
+    if _done_chunks[0] < n_chunks:
+        _bar.step(count=n_chunks - _done_chunks[0])
+    _bar.finish()
     t_sample = time.perf_counter() - t0
-    nnls_stepped = False
     with timing.section("ht.galerkin_fit"):
         try:
             w, gram = _quadrature_metric(phi, labels, mesh_xy=mesh_xy)
-            _bar.step(count=w_nnls, note="orbit NNLS weights")
-            nnls_stepped = True
             inv_half, eps = _loewdin(gram, mesh_xy=mesh_xy, n_bands=nb)
             del gram
         except ValueError:
             if not can_expand:
-                _bar.finish()
                 raise
             w, inv_half, eps = None, None, float("inf")
 
@@ -1665,7 +1658,6 @@ def fit_galerkin_basis(
                 except ValueError:
                     del exp_phi
                     if inv_half is None:
-                        _bar.finish()
                         raise
                     exp_inv_half, exp_eps = None, float("inf")
                 if exp_inv_half is not None and exp_eps < eps:
@@ -1686,7 +1678,6 @@ def fit_galerkin_basis(
                 else:
                     del exp_phi, exp_inv_half
         if inv_half is None:
-            _bar.finish()
             raise ValueError(
                 "fit_galerkin_basis: the quadrature-metric Gram Phi^H W Phi is "
                 "not positive definite even after Layer-2 node expansion")
@@ -1712,9 +1703,6 @@ def fit_galerkin_basis(
         ctilde = _compact_rows(coeff, nb, mesh_xy)
         nodal = _compact_rows(raw, nb, mesh_xy)
         del coeff, raw, weighted
-    if not nnls_stepped:
-        _bar.step(count=w_nnls, note="orbit NNLS weights")
-    _bar.step(count=w_loewdin, note="Loewdin orthonormalization")
     from_centroids = (node_lat == cent_lat
                       and requested.shape == centroids.shape
                       and np.array_equal(requested, centroids))
@@ -1732,7 +1720,6 @@ def fit_galerkin_basis(
             target = _compact_rows(target_face, nb, mesh_xy)
             del target_phi, target_face
     del phi
-    _bar.finish()
     loewdin = inv_half
     seconds = time.perf_counter() - t0
     log_fn(

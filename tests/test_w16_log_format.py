@@ -394,10 +394,7 @@ def test_bse_exb_kmeans_invariants_and_zero_banned_jargon():
         write_eigs=-1, haydock_iter=0, haydock_eta_ev=0.1,
         dipole=None, qp_rotations=None, eqp="eqp1.dat",
     )
-    bse_lines = (
-        blocks.kv_lines(bse_rl.bse_method_rows(bse_args))
-        + blocks.parameters_lines(bse_rl.bse_parameter_rows(bse_args, source=lambda *_: "deck"))
-    )
+    bse_lines = blocks.kv_lines(bse_rl.bse_method_rows(bse_args))
     bse_text = "\n".join(bse_lines)
     assert "Davidson" not in bse_text
     assert all(len(ln) <= blocks.WIDTH for ln in bse_lines)
@@ -780,7 +777,8 @@ def test_davidson_progress_bar_real_cpu_solve():
     assert any("Starting Davidson iterative diagonalization" in ln for ln in records)
     assert any("Completed Davidson iterative diagonalization" in ln for ln in records)
     assert any("Starting Davidson second pass" in ln for ln in records)
-    assert any("meV" in ln and "|" in ln and "%" in ln for ln in records)
+    assert any("eigenstates converged" in ln and "|" in ln and "%" in ln for ln in records)
+    assert not any("res " in ln for ln in records)
     assert all(len(ln) <= blocks.WIDTH for ln in records), [ln for ln in records if len(ln) > blocks.WIDTH]
 
 
@@ -801,7 +799,10 @@ def test_bse_overhaul_method_six_states_and_shared_htransform_card(capsys):
     assert m["calculation"] == "BSE in the Tamm-Dancoff approximation"
     assert "kernel spinor" not in m["calculation"].lower()
     assert m["interpolation"] == "8x8x1 -> 16x16x1 via H-transform (Wu et al., 2025)"
-    assert "Davidson iterative diagonalization" in m["solver"]
+    assert m["solver"] == "Davidson iterative diagonalization"
+    assert m["band window"] == "8v x 8c"
+    assert m["fine k-grid"] == "16x16x1 unshifted, shift (0.00, 0.00, 0.00)"
+    assert m["eigenvalues"] == "12 (write 12 eigenvectors)"
 
     # RESULTS trim shows only first 6 states.
     res_lines = bse_rl.bse_results_lines(
@@ -817,7 +818,10 @@ def test_bse_overhaul_method_six_states_and_shared_htransform_card(capsys):
     # Shared abbreviated H-transform card matches between BSE and exciton_bands.
     capsys.readouterr()
     bse_rl.emit_bse_htransform_card(
-        target=("grid", "8x8x1 coarse -> 16x16x1 fine (256 k-points)"),
+        coarse_grid=(8, 8, 1),
+        coarse_shift=(0.0, 0.0, 0.0),
+        fine_grid=(16, 16, 1),
+        fine_shift=(0.0, 0.0, 0.0),
         rank_records=({"method": "kmeans_nodes", "nodes": 792, "centroids": 4512,
                        "retained_rank": 1584, "orbits": 66, "stacked_states": 2304,
                        "metric_eps": 2.4e-3, "zero_weight_nodes": 0},),
@@ -828,6 +832,8 @@ def test_bse_overhaul_method_six_states_and_shared_htransform_card(capsys):
     card_txt = capsys.readouterr().out
     emitted = [ln for ln in card_txt.splitlines() if ln]
     assert "Interpolated wavefunctions via H-transform (Wu et al., 2025)" in card_txt
-    assert "point selection" in card_txt and "Galerkin basis" in card_txt
-    assert "99.76% fidelity" in card_txt and "locality" in card_txt
+    assert "coarse grid" in card_txt and "fine grid" in card_txt and "shift (0.00, 0.00, 0.00)" in card_txt
+    assert "point selection" not in card_txt
+    assert "NNLS + Loewdin -> rank 1584" in card_txt
+    assert "99.76% fidelity" in card_txt and "WS decay (8x8x1)" in card_txt
     assert all(len(ln) <= blocks.WIDTH for ln in emitted), [ln for ln in emitted if len(ln) > blocks.WIDTH]

@@ -32,17 +32,16 @@ from common.units import RYD_TO_EV
 from runtime.run_session import RunSession
 
 from .bse_deck import (DeckError, Key, check_dipole_operator, check_fine_grid_keys, deck_params,
-                       deck_source, eqp_file, key_of, note_extended_kernel, omega_count,
+                       eqp_file, key_of, note_extended_kernel, omega_count,
                        read_settings, refuse_retired_keys, refuse_retired_solver,
                        spin_kernel)
 from .bse_preconditioner import bgw_spin_kernel
 from .bse_ring_comm import create_mesh_2d, create_mesh_xy_from_flags
 from file_io.restart_bundle import (_find_restart_file)
 from .bse_io import write_eigenvectors_stream
-from .report_lines import (bse_method_rows, bse_parameter_rows,
-                           bse_results_lines, deck_flag_rows,
-                           emit_bse_htransform_card, galerkin_rows,
-                           locality_rows, spectrum_rows, window_direct_gap)
+from .report_lines import (bse_method_rows, bse_results_lines, deck_flag_rows,
+                           emit_bse_htransform_card, spectrum_rows,
+                           window_direct_gap)
 
 log = get_logger(__name__)
 
@@ -215,23 +214,11 @@ def _preview_lanczos(
             f" [widened from {req_nv}v x {req_nc}c for multiplet closure]"
             if (nv_l != req_nv or nc_l != req_nc) else ""
         )
-        # Card 1: restart tensors & input files read
-        _read_details: list[tuple[str, str]] = [
-            ("restart file", os.path.basename(str(restart_file))),
-            ("centroids", f"{int(data['n_rmu'])} ISDF sites"),
-        ]
-        if eqp_file is not None:
-            _read_details.append(("QP energies", os.path.basename(str(eqp_file))))
-        elif qp_rotation is not None:
-            from .bse_qp_rotation import report_lines, summary_text
+        if qp_rotation is not None:
+            from .bse_qp_rotation import report_lines
             log.debug("QP-rotated basis", extra=record(
                 "bse.qp_rotation", lines=list(report_lines(qp_rotation))))
-            _read_details.append(("QP basis", summary_text(qp_rotation)))
-        emit_milestone(
-            f"Read restart tensors ({os.path.basename(str(restart_file))})",
-            details=_read_details,
-        )
-        # Card 2 (when densified via kgrid_fine): shared abbreviated H-transform card
+        # Shared abbreviated H-transform card (when densified via kgrid_fine)
         from common.scientific_output import (htransform_quality_lines,
                                               spectral_compression_lines)
         for receipt in _htransform_rank_records:
@@ -242,14 +229,17 @@ def _preview_lanczos(
             log.debug("BSE-grid htransform interpolation quality", extra=record(
                 "bse.htransform.quality", lines=htransform_quality_lines(receipt)))
         if _htransform_rank_records or _htransform_quality_records:
-            co_str = (f"{int(kgrid[0])}x{int(kgrid[1])}x{int(kgrid[2])} coarse"
-                      if kgrid is not None else "coarse")
+            co_shift = tuple(float(x) for x in getattr(wfn, "shift", (0.0, 0.0, 0.0))) if wfn is not None else (0.0, 0.0, 0.0)
+            fi_shift = tuple(float(x) for x in data.get("k_shift", (0.0, 0.0, 0.0)))
             emit_bse_htransform_card(
-                target=("grid", f"{co_str} -> {nkx}x{nky}x{nkz} fine ({nk} k-points)"),
+                coarse_grid=kgrid,
+                coarse_shift=co_shift,
+                fine_grid=(nkx, nky, nkz),
+                fine_shift=fi_shift,
                 rank_records=_htransform_rank_records,
                 quality_records=_htransform_quality_records,
             )
-        # Card 3: assembled BSE matvec operator
+        # Assembled BSE matvec operator summary
         if n_occ_bse is not None:
             band_desc = (
                 f"val [{n_occ_bse - nv_l + 1}:{n_occ_bse}] ({nv_l}), "
@@ -321,23 +311,8 @@ def _preview_lanczos(
     with manual_stage(2, n_stages, stage2_title,
                       name="bse.eigensolve") as _sec:
         n_phys_states = n_val_eff * n_cond_eff * nk
-        if tda:
-            stage_row("solver", f"Davidson iterative diagonalization ({davidson_precond} diagonal)")
-            stage_row("problem", f"{int(n_eig)} eigenstates (+ {int(davidson_margin)} margin) "
-                                 f"in {n_phys_states:,}-state space")
-            stage_row("stopping", f"residual < {float(davidson_tol_mev):g} meV, "
-                                  f"capped at {block_max_iter} iterations")
-        elif full_davidson:
-            stage_row("solver", f"structure-preserving Davidson iterative diagonalization "
-                                f"({davidson_precond} diagonal)")
-            stage_row("problem", f"{int(n_eig)} eigenstates (+ {int(davidson_margin)} margin) "
-                                 f"in {n_phys_states:,}-state full BSE")
-            stage_row("stopping", f"residual < {float(davidson_tol_mev):g} meV, "
-                                  f"capped at {block_max_iter} iterations")
-        else:
-            stage_row("solver", "dense structure-preserving full-BSE diagonalization")
-            stage_row("problem", f"{int(n_eig)} of {n_phys_states:,} eigenstates")
-        _t_sol0 = time.perf_counter()
+        if not tda and not full_davidson:
+            stage_row("solver", f"dense structure-preserving full-BSE ({int(n_eig)} of {n_phys_states:,} eigenstates)")
         eigenvalues, eigenvectors, _ = solve_bse_sharded(
             data, mesh_xy, n_eig=n_eig, max_iter=block_max_iter,
             include_W=include_W, tda=tda,
@@ -355,7 +330,6 @@ def _preview_lanczos(
             show_progress=True,
         )
         _sec.watch(eigenvalues, eigenvectors)
-        _sol_s = time.perf_counter() - _t_sol0
         stopped = None
         if tda:
             stopped = _davidson_report(n_eig=n_eig, tol_mev=float(davidson_tol_mev),
@@ -371,29 +345,14 @@ def _preview_lanczos(
                     f"positive definite (dense {_dense_snap['route']}); "
                     f"symplectic residual max|X^H X - Y^H Y - I| = {float(_dense_snap['symplectic_residual']):.2e}",
                 ),)
+        for sk, sv in stability_rows:
+            stage_row(sk, sv)
         eigenvalues_host = jax.device_get(eigenvalues).real
-        if eigenvalues_host.size:
-            s1_ev = float(eigenvalues_host[0]) * RYD_TO_EV
-            s_top_ev = float(eigenvalues_host[min(int(n_eig), eigenvalues_host.size) - 1]) * RYD_TO_EV
-            win_txt = f"{n_val_eff}v x {n_cond_eff}c x {nk} k ({n_phys_states:,} states"
-            win_txt += f", {bse_dim:,} padded)" if bse_dim != n_phys_states else ")"
-            solve_details: list[tuple[str, str]] = [
-                ("window", win_txt),
-                ("lowest states", f"S1 = {s1_ev:.5f} eV .. S{int(n_eig)} = {s_top_ev:.5f} eV"),
-            ]
-            if stopped:
-                solve_details.append(("convergence", stopped))
-            for sk, sv in stability_rows:
-                solve_details.append((sk, sv))
-            emit_milestone(
-                "Converged TDA BSE (Davidson)" if tda else (
-                    "Converged full BSE (structure-preserving Davidson)" if full_davidson
-                    else "Diagonalized full BSE (dense)"),
-                elapsed_s=_sol_s,
-                details=solve_details,
-            )
-        _sec.result(f"{int(n_eig)} eigenstates of the {n_phys_states:,}-state "
-                    + ("TDA" if tda else "full") + " BSE")
+        _sec.result(
+            stopped if stopped else
+            f"{int(n_eig)} eigenstates of the {n_phys_states:,}-state "
+            + ("TDA" if tda else "full") + " BSE"
+        )
     log.debug(f"Lowest {n_eig} eigenvalues (Ry): {eigenvalues_host}")
     log.debug(f"Lowest {n_eig} eigenvalues (eV): {eigenvalues_host * RYD_TO_EV}")
 
@@ -1201,54 +1160,22 @@ def _report_environment(report, args):
             resolve_device_budget_gb(deck_mem_gb)
         except Exception:  # noqa: BLE001
             pass
+    from common.input_preflight import InputFileSpec, validate_input_files
+    from common.report_blocks import symmetry_inline_text
+
     kgrid_fine = params.get("kgrid_fine")
+    kshift_fine = params.get("kgrid_fine_shift", "")
     report.heading("Method")
     report.emit_lines(kv_block_lines(bse_method_rows(
-        args, kgrid_coarse=tuple(int(x) for x in wfn.kgrid), kgrid_fine=kgrid_fine,
+        args, kgrid_coarse=tuple(int(x) for x in wfn.kgrid),
+        kgrid_fine=kgrid_fine, kshift_fine=kshift_fine,
     )))
-    report.parameters(bse_parameter_rows(
-        args, source=deck_source(args.deck_named), kgrid_fine=kgrid_fine,
-    ))
     report.electronic_structure(
         wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_path)),
         sys_dim=params.get("sys_dim"), include_time_reversal=False,
+        extra_rows=(("symmetries", symmetry_inline_text(sym)),),
     )
-    budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
-    n_mu_est = _estimate_bse_n_mu(params, args)
-    nk_bse = int(sym.nk_tot)
-    if kgrid_fine:
-        try:
-            parts = [int(x) for x in str(kgrid_fine).replace(",", " ").split()[:3]]
-            if len(parts) == 3:
-                nk_bse = parts[0] * parts[1] * parts[2]
-        except Exception:  # noqa: BLE001
-            pass
-    m_max_est = int(args.davidson_m_max or max(10 * int(args.n_eig), 2 * (int(args.n_eig) + int(args.davidson_margin))))
-    plan = build_bse_memory_plan(
-        nk_bse=nk_bse, n_val=int(args.n_val), n_cond=int(args.n_cond),
-        n_mu=n_mu_est, nspinor=int(getattr(wfn, "nspinor", 1) or 1),
-        tda=bool(args.tda), n_roots=int(args.n_eig), max_subspace=m_max_est,
-        mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
-        total_bytes=total_b, backend=backend,
-        linalg=str(params.get("linalg") or "auto"),
-    )
-    report.memory_plan(plan)
-    report.environment(wfn=wfn, lines=(
-        "Transition data: distributed band and centroid blocks on X x Y",
-        "Eigensolve path: " + (
-            policy(args.solver, ("davidson",)) if args.tda else
-            "structure-preserving Davidson, full BSE" if args.full_bse_solver == "davidson"
-            else "dense structure-preserving solve, full BSE"),
-        "Eigenvectors   : " + (
-            "written to a separate numerical artifact"
-            + (" with per-state dipoles <0|r|S>" if args.dipole else "")
-            + (" and their in-plane helicity table" if args.helicity_table
-               else "")
-            if args.write_eigs is not None else "not requested"),
-    ))
-    report.sampling(wfn=wfn, sym=sym, show_grid_header=False, show_kpoints=False)
-    # Upfront INPUT FILES preflight: verify every file the BSE run reads before Stage 1.
-    from common.input_preflight import InputFileSpec, validate_input_files
+    # Upfront INPUT FILES preflight right under WAVEFUNCTIONS (before MEMORY PLAN & Stage 1).
     _in_dir = os.path.dirname(os.path.abspath(args.input))
     _n_occ_req = int(args.n_occ) if getattr(args, "n_occ", None) is not None else int(getattr(wfn, "nelec", 0) or 0)
     _min_b = (_n_occ_req + int(args.n_cond)) if _n_occ_req > 0 else None
@@ -1289,6 +1216,39 @@ def _report_environment(report, args):
             expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1),
         ))
     report.input_files_card(validate_input_files(_specs, strict=True, stage="bse.input_preflight"))
+    budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
+    n_mu_est = _estimate_bse_n_mu(params, args)
+    nk_bse = int(sym.nk_tot)
+    if kgrid_fine:
+        try:
+            parts = [int(x) for x in str(kgrid_fine).replace(",", " ").split()[:3]]
+            if len(parts) == 3:
+                nk_bse = parts[0] * parts[1] * parts[2]
+        except Exception:  # noqa: BLE001
+            pass
+    m_max_est = int(args.davidson_m_max or max(10 * int(args.n_eig), 2 * (int(args.n_eig) + int(args.davidson_margin))))
+    plan = build_bse_memory_plan(
+        nk_bse=nk_bse, n_val=int(args.n_val), n_cond=int(args.n_cond),
+        n_mu=n_mu_est, nspinor=int(getattr(wfn, "nspinor", 1) or 1),
+        tda=bool(args.tda), n_roots=int(args.n_eig), max_subspace=m_max_est,
+        mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
+        total_bytes=total_b, backend=backend,
+        linalg=str(params.get("linalg") or "auto"),
+    )
+    report.memory_plan(plan)
+    report.environment(wfn=wfn, lines=(
+        "Transition data: distributed band and centroid blocks on X x Y",
+        "Eigensolve path: " + (
+            policy(args.solver, ("davidson",)) if args.tda else
+            "structure-preserving Davidson, full BSE" if args.full_bse_solver == "davidson"
+            else "dense structure-preserving solve, full BSE"),
+        "Eigenvectors   : " + (
+            "written to a separate numerical artifact"
+            + (" with per-state dipoles <0|r|S>" if args.dipole else "")
+            + (" and their in-plane helicity table" if args.helicity_table
+               else "")
+            if args.write_eigs is not None else "not requested"),
+    ))
     return wfn_path, wfn, sym
 
 

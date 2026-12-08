@@ -278,6 +278,7 @@ class DavidsonProgress:
         title: str = "Davidson iterative diagonalization",
         residual_scale: float = 1.0,
         residual_unit: str = "Ry",
+        show_residual: bool = False,
         max_updates: int = 10,
         bar_width: int = 10,
         enabled: bool | None = None,
@@ -288,6 +289,7 @@ class DavidsonProgress:
         self.title = _clean_item(title)
         self.residual_scale = float(residual_scale)
         self.residual_unit = str(residual_unit)
+        self.show_residual = bool(show_residual)
         self.max_updates = max(2, int(max_updates))
         self.bar_width = int(bar_width)
         self.enabled = (jax.process_index() == 0) if enabled is None else bool(enabled)
@@ -357,16 +359,24 @@ class DavidsonProgress:
         bar = "█" * filled + "░" * (self.bar_width - filled)
         it_w = len(str(self.max_iter))
         ev_w = len(str(self.n_eig))
-        res_scaled = res * self.residual_scale
-        res_txt = f"{res_scaled:.2e} {self.residual_unit}" if np.isfinite(res_scaled) else "inf"
-        body = (
-            f"iter {it:{it_w}d}/{self.max_iter} · "
-            f"{conv:{ev_w}d}/{self.n_eig} conv · res {res_txt}"
-        )
-        line = " " * _DETAIL_INDENT + f"[ {_fmt_time(time.time())} | {bar} | {pct:3d}% ] {body}"
-        if len(line) > 92:
-            body = f"it {it:{it_w}d}/{self.max_iter} · {conv:{ev_w}d}/{self.n_eig} · res {res_txt}"
+        if self.show_residual:
+            res_scaled = res * self.residual_scale
+            res_txt = f"{res_scaled:.2e} {self.residual_unit}" if np.isfinite(res_scaled) else "inf"
+            body = (
+                f"iter {it:{it_w}d}/{self.max_iter} · "
+                f"{conv:{ev_w}d}/{self.n_eig} conv · res {res_txt}"
+            )
             line = " " * _DETAIL_INDENT + f"[ {_fmt_time(time.time())} | {bar} | {pct:3d}% ] {body}"
+            if len(line) > 92:
+                body = f"it {it:{it_w}d}/{self.max_iter} · {conv:{ev_w}d}/{self.n_eig} · res {res_txt}"
+                line = " " * _DETAIL_INDENT + f"[ {_fmt_time(time.time())} | {bar} | {pct:3d}% ] {body}"
+        else:
+            noun = "eigenstate" if self.n_eig == 1 else "eigenstates"
+            body = f"iter {it:{it_w}d}/{self.max_iter} · {conv:{ev_w}d}/{self.n_eig} {noun} converged"
+            line = " " * _DETAIL_INDENT + f"[ {_fmt_time(time.time())} | {bar} | {pct:3d}% ] {body}"
+            if len(line) > 92:
+                body = f"iter {it:{it_w}d}/{self.max_iter} · {conv:{ev_w}d}/{self.n_eig} converged"
+                line = " " * _DETAIL_INDENT + f"[ {_fmt_time(time.time())} | {bar} | {pct:3d}% ] {body}"
         _say(line, phase="bar")
         self._last_iter = it
         self._last_conv = conv

@@ -16,7 +16,7 @@ import numpy as np
 
 from common.preprocessing_output import (galerkin_rows, kv_block_lines,
                                          locality_rows, results_lines)
-from common.report_blocks import ParameterRow
+from common.report_blocks import ParameterRow, grid_shift_text
 from common.units import RYD_TO_EV
 
 #: Path points the exciton-band RESULTS table lists in full; a longer path
@@ -157,8 +157,32 @@ def bse_results_lines(energies_ev, *, gap=None, dipoles=None, n_k: int = 1,
     return results_lines(rows, table=table)
 
 
+def _parse_grid_tuple(raw) -> tuple[int, int, int] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parts = raw.replace(",", " ").split()[:3]
+        return tuple(int(x) for x in parts) if len(parts) == 3 else None
+    seq = tuple(int(x) for x in raw)
+    return seq[:3] if len(seq) >= 3 else None
+
+
+def _parse_shift_tuple(raw) -> tuple[float, float, float]:
+    if raw is None or raw == "":
+        return (0.0, 0.0, 0.0)
+    if isinstance(raw, str):
+        parts = raw.replace(",", " ").split()[:3]
+        return tuple(float(x) for x in parts) if len(parts) == 3 else (0.0, 0.0, 0.0)
+    seq = tuple(float(x) for x in raw)
+    return seq[:3] if len(seq) >= 3 else (0.0, 0.0, 0.0)
+
+
 def bse_htransform_card_details(
     *,
+    coarse_grid=None,
+    coarse_shift=(0.0, 0.0, 0.0),
+    fine_grid=None,
+    fine_shift=(0.0, 0.0, 0.0),
     target: tuple[str, str] | None = None,
     rank_records=(),
     quality_records=(),
@@ -166,12 +190,22 @@ def bse_htransform_card_details(
 ) -> list[tuple[str, str]]:
     """Shared abbreviated H-transform card rows for normal BSE and exciton_bands."""
     details: list[tuple[str, str]] = []
+    cg = _parse_grid_tuple(coarse_grid)
+    fg = _parse_grid_tuple(fine_grid)
+    if cg is not None:
+        details.append(("coarse grid", grid_shift_text(
+            cg, _parse_shift_tuple(coarse_shift), n_k=cg[0] * cg[1] * cg[2],
+        )))
+    if fg is not None:
+        details.append(("fine grid", grid_shift_text(
+            fg, _parse_shift_tuple(fine_shift), n_k=fg[0] * fg[1] * fg[2],
+        )))
     if target is not None:
         details.append((str(target[0]), str(target[1])))
     for receipt in rank_records:
-        details.extend(galerkin_rows(receipt))
+        details.extend(galerkin_rows(receipt, include_selection=False))
     for receipt in quality_records:
-        details.extend(locality_rows(receipt))
+        details.extend(locality_rows(receipt, coarse_grid=cg))
     for k, v in extra:
         details.append((str(k), str(v)))
     return details
@@ -179,6 +213,10 @@ def bse_htransform_card_details(
 
 def emit_bse_htransform_card(
     *,
+    coarse_grid=None,
+    coarse_shift=(0.0, 0.0, 0.0),
+    fine_grid=None,
+    fine_shift=(0.0, 0.0, 0.0),
     target: tuple[str, str] | None = None,
     rank_records=(),
     quality_records=(),
@@ -189,6 +227,8 @@ def emit_bse_htransform_card(
     """Emit the single shared H-transform interpolation card used by BSE & exciton_bands."""
     from common.production_report import emit_milestone
     details = bse_htransform_card_details(
+        coarse_grid=coarse_grid, coarse_shift=coarse_shift,
+        fine_grid=fine_grid, fine_shift=fine_shift,
         target=target, rank_records=rank_records,
         quality_records=quality_records, extra=extra,
     )
@@ -292,8 +332,9 @@ def deck_flag_rows(input_file: str | None) -> list[tuple[str, str]]:
     return rows
 
 
-def bse_method_rows(args, *, kgrid_coarse=None, kgrid_fine=None) -> list[tuple[str, str]]:
-    """Crisp single-line METHOD block for ``bse.bse_jax``."""
+def bse_method_rows(args, *, kgrid_coarse=None, kgrid_fine=None,
+                    kshift_fine=(0.0, 0.0, 0.0)) -> list[tuple[str, str]]:
+    """Combined METHOD block for ``bse.bse_jax`` (physics + essential user settings)."""
     use_tda = bool(getattr(args, "tda", True))
     include_w = not (bool(getattr(args, "rpa", False)) or not bool(getattr(args, "bse", True)))
     full_solver = str(getattr(args, "full_bse_solver", "davidson"))
@@ -305,40 +346,27 @@ def bse_method_rows(args, *, kgrid_coarse=None, kgrid_fine=None) -> list[tuple[s
         )
     else:
         calc = "full BSE (resonant-antiresonant)" if include_w else "full RPA (resonant-antiresonant)"
-    # Only tag spin channel for scalar (singlet/triplet); spinor is stated in WAVEFUNCTIONS.
     if include_w and kernel_name in ("singlet", "triplet"):
         calc = f"{calc} ({kernel_name})"
-    precond = getattr(args, "davidson_precond", "exact")
     if use_tda:
-        solver_desc = f"Davidson iterative diagonalization ({precond} diagonal)"
+        solver_desc = "Davidson iterative diagonalization"
     elif full_solver == "davidson":
-        solver_desc = (
-            f"structure-preserving Davidson iterative diagonalization ({precond} diagonal)"
-        )
+        solver_desc = "structure-preserving Davidson iterative diagonalization"
     else:
         solver_desc = "dense structure-preserving diagonalization"
     qp_rot = getattr(args, "qp_rotations", None)
     eqp = getattr(args, "eqp", None)
-    if qp_rot:
-        energies_desc = f"QP-rotated ({os.path.basename(str(qp_rot))})"
-    elif eqp:
-        energies_desc = f"QP ({os.path.basename(str(eqp))})"
-    else:
-        energies_desc = "DFT"
-    rows: list[tuple[str, str]] = [
-        ("calculation", calc),
-    ]
-    if kgrid_fine:
-        fi_s = (
-            "x".join(str(int(x)) for x in kgrid_fine)
-            if not isinstance(kgrid_fine, str)
-            else "x".join(kgrid_fine.replace(",", " ").split()[:3])
-        )
-        if kgrid_coarse:
-            co_s = "x".join(str(int(x)) for x in kgrid_coarse)
-            rows.append(("interpolation", f"{co_s} -> {fi_s} via H-transform (Wu et al., 2025)"))
-        else:
-            rows.append(("interpolation", f"to {fi_s} fine grid via H-transform (Wu et al., 2025)"))
+    energies_desc = (
+        f"QP-rotated ({os.path.basename(str(qp_rot))})" if qp_rot
+        else f"QP ({os.path.basename(str(eqp))})" if eqp
+        else "DFT"
+    )
+    cg = _parse_grid_tuple(kgrid_coarse)
+    fg = _parse_grid_tuple(kgrid_fine)
+    rows: list[tuple[str, str]] = [("calculation", calc)]
+    if fg is not None:
+        co_s = f"{cg[0]}x{cg[1]}x{cg[2]} -> " if cg is not None else "to "
+        rows.append(("interpolation", f"{co_s}{fg[0]}x{fg[1]}x{fg[2]} via H-transform (Wu et al., 2025)"))
     rows.extend([
         ("solver", solver_desc),
         ("energies", energies_desc),
@@ -352,70 +380,15 @@ def bse_method_rows(args, *, kgrid_coarse=None, kgrid_fine=None) -> list[tuple[s
         optics_parts.append(f"Haydock recursion ({int(args.haydock_iter)} steps)")
     if optics_parts:
         rows.append(("optics", "; ".join(optics_parts)))
-    return rows
-
-
-def bse_parameter_rows(args, *, source, kgrid_fine=None) -> list[ParameterRow]:
-    """Compact 3-column PARAMETERS rows for ``bse.bse_jax`` ordered by user importance."""
-    use_tda = bool(getattr(args, "tda", True))
-    include_w = not (bool(getattr(args, "rpa", False)) or not bool(getattr(args, "bse", True)))
-    full_davidson = (not use_tda) and str(getattr(args, "full_bse_solver", "davidson")) == "davidson"
-    kernel_name = str(getattr(args, "kernel_name", "singlet") if include_w else "local_fields")
-    rows: list[ParameterRow] = [
-        ParameterRow("band_window", f"{int(args.n_val)}v x {int(args.n_cond)}c",
-                     source("number_val_bands_fine", "number_cond_bands_fine")),
-    ]
-    if kgrid_fine:
-        fi_s = (
-            "x".join(str(int(x)) for x in kgrid_fine)
-            if not isinstance(kgrid_fine, str)
-            else "x".join(kgrid_fine.replace(",", " ").split()[:3])
-        )
-        rows.append(ParameterRow("kgrid_fine", fi_s, source("kgrid_fine")))
-    rows.append(ParameterRow("number_eigenvalues", str(int(args.n_eig)), source("number_eigenvalues")))
-    rows.append(ParameterRow("full_bse", "off (TDA)" if use_tda else "on", source("full_bse")))
-    if kernel_name != "spinor":
-        rows.append(ParameterRow(
-            "kernel", kernel_name,
-            source("spin_singlet", "spin_triplet", "local_fields", "spinor"),
-        ))
-    if use_tda or full_davidson:
-        rows.append(ParameterRow(
-            "davidson_tol_mev", f"{float(args.davidson_tol_mev):g} meV",
-            source("davidson_tol_mev"),
-        ))
-        rows.append(ParameterRow(
-            "davidson_precond", str(args.davidson_precond), source("davidson_precond"),
-        ))
-        rows.append(ParameterRow(
-            "davidson_margin", str(int(args.davidson_margin)), source("davidson_margin"),
-        ))
-        if getattr(args, "max_lanczos_iter", None) is not None:
-            rows.append(ParameterRow(
-                "solver_max_iter", str(int(args.max_lanczos_iter)), source("solver_max_iter"),
-            ))
-        if full_davidson:
-            rows.append(ParameterRow(
-                "full_bse_instability", str(args.full_bse_instability),
-                source("full_bse_instability"),
-            ))
-    else:
-        rows.append(ParameterRow("full_bse_solver", "dense", source("full_bse_solver")))
-    tol_mev = float(getattr(args, "degeneracy_tol_ry", 0.0)) * RYD_TO_EV * 1.0e3
-    rows.append(ParameterRow(
-        "band_degeneracy", f"{args.band_degeneracy} ({tol_mev:.2f} meV)",
-        source("band_degeneracy", "degeneracy_check_override"),
-    ))
+    rows.append(("band window", f"{int(args.n_val)}v x {int(args.n_cond)}c"))
+    if fg is not None:
+        rows.append(("fine k-grid", grid_shift_text(fg, _parse_shift_tuple(kshift_fine))))
     write_eigs = getattr(args, "write_eigs", None)
+    w_txt = ""
     if write_eigs is not None:
-        wtxt = "all" if int(write_eigs) < 0 else str(int(write_eigs))
-        rows.append(ParameterRow("write_eigenvectors", wtxt, source("write_eigenvectors")))
-    if int(getattr(args, "haydock_iter", 0) or 0) > 0:
-        rows.append(ParameterRow(
-            "haydock_iterations",
-            f"{int(args.haydock_iter)} (eta {float(args.haydock_eta_ev):g} eV)",
-            source("haydock", "number_iterations"),
-        ))
+        w_n = "all" if int(write_eigs) < 0 else str(int(write_eigs))
+        w_txt = f" (write {w_n} eigenvectors)"
+    rows.append(("eigenvalues", f"{int(args.n_eig)}{w_txt}"))
     return rows
 
 
@@ -606,7 +579,6 @@ __all__ = [
     "brightest_states",
     "bse_htransform_card_details",
     "bse_method_rows",
-    "bse_parameter_rows",
     "bse_results_lines",
     "deck_flag_rows",
     "emit_bse_htransform_card",

@@ -2406,6 +2406,7 @@ def _w_tile_gauge(wfn, centroids_path, keep_idx, n_rmu, restart_file, log):
 
 
 def _record_htransform_receipts(key: str, rank_records=(), quality_records=(), *,
+                                coarse_grid=None, coarse_shift=(0.0, 0.0, 0.0),
                                 target: tuple[str, str] | None = None,
                                 elapsed_s: float | None = None) -> None:
     """Record H-transform receipts to DEBUG sidecar and emit the shared BSE H-transform card."""
@@ -2419,6 +2420,8 @@ def _record_htransform_receipts(key: str, rank_records=(), quality_records=(), *
         _LOGGER.debug("htransform interpolation quality", extra=record(
             f"{key}.quality", lines=htransform_quality_lines(receipt)))
     emit_bse_htransform_card(
+        coarse_grid=coarse_grid,
+        coarse_shift=coarse_shift,
         target=target,
         rank_records=rank_records,
         quality_records=quality_records,
@@ -2508,6 +2511,9 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
             resolve_device_budget_gb(deck_mem_gb, str(linalg_layout))
         except Exception:  # noqa: BLE001
             pass
+    from common.input_preflight import InputFileSpec, validate_input_files
+    from common.report_blocks import symmetry_inline_text
+
     report.flags(deck_flag_rows(args.input))
     report.heading("Method")
     report.emit_lines(kv_block_lines(exb_method_rows(args, qpath_summary=qpath_summary)))
@@ -2515,7 +2521,35 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
     report.electronic_structure(
         wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_name)),
         sys_dim=params.get("sys_dim"), include_time_reversal=False,
+        extra_rows=(("symmetries", symmetry_inline_text(sym)),),
     )
+    _in_dir = os.path.dirname(os.path.abspath(args.input))
+    _grid = tuple(int(v) for v in wfn.kgrid)
+    _nb_wfn = int(np.asarray(wfn.energies).shape[-1])
+    _min_b = int(getattr(wfn, "nelec", 0) or 0) + int(args.n_cond)
+    _specs: list[InputFileSpec] = [
+        InputFileSpec("input deck", args.input, kind="deck", required=True),
+        InputFileSpec("wavefunctions", str(wfn_name), kind="wfn", required=True,
+                      note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb_wfn} bands"),
+        InputFileSpec("GW/BSE restart", str(restart_file), kind="restart", required=True),
+    ]
+    _cent_raw = params.get("centroids_file")
+    if _cent_raw:
+        _cent_p = _cent_raw if os.path.isabs(str(_cent_raw)) else os.path.join(_in_dir, str(_cent_raw))
+        _specs.append(InputFileSpec("ISDF centroids", _cent_p, kind="centroids", required=True))
+    if str(getattr(args, "vq_mode", "interp")) == "interp":
+        _zeta_p = os.path.join(_in_dir, "zeta_q.h5")
+        if os.path.exists(_zeta_p):
+            _specs.append(InputFileSpec("ISDF zeta", _zeta_p, kind="zeta", required=True))
+    if getattr(args, "eqp", None):
+        _specs.append(InputFileSpec("QP corrections", str(args.eqp), kind="eqp", required=True,
+                                    min_bands=_min_b, expected_nk=int(sym.nk_tot)))
+    if getattr(args, "dipole", None):
+        _specs.append(InputFileSpec("dipole matrix elements", str(args.dipole), kind="dipole",
+                                    required=True, min_bands=_min_b,
+                                    expected_nk=int(sym.nk_tot),
+                                    expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1)))
+    report.input_files_card(validate_input_files(_specs, strict=True, stage="exb.input_preflight"))
     budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
     nk_co = int(sym.nk_tot)
     nk_bse = nk_co
@@ -2552,35 +2586,6 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
         "LA alternatives : native JAX; cuSOLVERMp on GPU; "
         "ScaLAPACK on CPU. Batched LA is a schedule, not a backend",
     ))
-    report.sampling(wfn=wfn, sym=sym, show_grid_header=False, show_kpoints=False)
-    from common.input_preflight import InputFileSpec, validate_input_files
-    _in_dir = os.path.dirname(os.path.abspath(args.input))
-    _grid = tuple(int(v) for v in wfn.kgrid)
-    _nb_wfn = int(np.asarray(wfn.energies).shape[-1])
-    _min_b = int(getattr(wfn, "nelec", 0) or 0) + int(args.n_cond)
-    _specs: list[InputFileSpec] = [
-        InputFileSpec("input deck", args.input, kind="deck", required=True),
-        InputFileSpec("wavefunctions", str(wfn_name), kind="wfn", required=True,
-                      note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb_wfn} bands"),
-        InputFileSpec("GW/BSE restart", str(restart_file), kind="restart", required=True),
-    ]
-    _cent_raw = params.get("centroids_file")
-    if _cent_raw:
-        _cent_p = _cent_raw if os.path.isabs(str(_cent_raw)) else os.path.join(_in_dir, str(_cent_raw))
-        _specs.append(InputFileSpec("ISDF centroids", _cent_p, kind="centroids", required=True))
-    if str(getattr(args, "vq_mode", "interp")) == "interp":
-        _zeta_p = os.path.join(_in_dir, "zeta_q.h5")
-        if os.path.exists(_zeta_p):
-            _specs.append(InputFileSpec("ISDF zeta", _zeta_p, kind="zeta", required=True))
-    if getattr(args, "eqp", None):
-        _specs.append(InputFileSpec("QP corrections", str(args.eqp), kind="eqp", required=True,
-                                    min_bands=_min_b, expected_nk=int(sym.nk_tot)))
-    if getattr(args, "dipole", None):
-        _specs.append(InputFileSpec("dipole matrix elements", str(args.dipole), kind="dipole",
-                                    required=True, min_bands=_min_b,
-                                    expected_nk=int(sym.nk_tot),
-                                    expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1)))
-    report.input_files_card(validate_input_files(_specs, strict=True, stage="exb.input_preflight"))
 
 
 def _exb_hermiticity_text(args) -> str:
@@ -2894,7 +2899,9 @@ def main(argv=None):
                 "exciton_bands.path_htransform",
                 rank_records=_path_rank_records,
                 quality_records=_path_quality_records,
-                target=("Q-path", f"{qpath_label_string(node_labels, nQ_path)} x {nk} coarse k"),
+                coarse_grid=(int(meta.nkx), int(meta.nky), int(meta.nkz)),
+                coarse_shift=tuple(float(x) for x in getattr(wfn, "shift", (0.0, 0.0, 0.0))),
+                target=("Q-path", qpath_label_string(node_labels, nQ_path)),
                 elapsed_s=time.time() - t0,
             )
             psi_cQ_X, psi_cQ_Y, eps_cQ, partner = _path_stacks(

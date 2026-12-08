@@ -255,11 +255,11 @@ def test_gw_report_redesign_contracts(tmp_path):
     ordering, physical BAND WINDOWS + 5 meV rule, real-time/imaginary-time
     quadrature table, clean RESULTS without (ik, band), and warning classification."""
     import h5py
+    from common.input_preflight import InputFileSpec, validate_input_files
     from common.production_report import _legacy_message
     from gw.gw_config import LorraxConfig
     from gw.production_report import (
         GWProductionReport,
-        h5_input_cells,
         sigma_rule_detail_lines,
     )
 
@@ -290,25 +290,25 @@ def test_gw_report_redesign_contracts(tmp_path):
     assert ms_lines[0].endswith("2.8 s")
     assert all(len(ln) <= blocks.WIDTH for ln in ms_lines)
 
-    # 2. HDF5 auxiliary file metadata: dipole.h5 reads dipole_cart, parallel_transport.h5 reads links.
+    # 2. HDF5 input preflight metadata: dipole.h5 reads dipole_cart, parallel_transport.h5 reads links.
     dip = tmp_path / "dipole.h5"
     with h5py.File(dip, "w") as f:
         f.attrs["prov_nspinor"] = 2
         f.create_dataset("band_energies", data=np.zeros((64, 1212)))
         ds = f.create_dataset("dipole_cart", data=np.zeros((3, 10, 1212, 1212), dtype=np.uint8))
         ds.attrs["k_storage"] = "ibz"
-    assert h5_input_cells(str(dip), "dipole", grid=(8, 8, 1)) == (
-        "[1:1212]", "10 IBZ (wedge)", "ok (WFN match)",
-    )
     pt = tmp_path / "parallel_transport.h5"
     with h5py.File(pt, "w") as f:
         f.create_dataset("band_start", data=np.int64(0))
         f.create_dataset("band_stop", data=np.int64(330))
         ds = f.create_dataset("links", data=np.zeros((10, 4, 4, 4), dtype=np.uint8))
         ds.attrs["k_storage"] = "ibz_source_edges"
-    assert h5_input_cells(str(pt), "parallel_transport", grid=(8, 8, 1)) == (
-        "[1:330]", "10 IBZ (links)", "ok (WFN match)",
-    )
+    pf_rows = validate_input_files([
+        InputFileSpec("dipole", str(dip), kind="dipole", expected_nk=64, expected_nspinor=2),
+        InputFileSpec("pt", str(pt), kind="parallel_transport"),
+    ], strict=True, collective=False)
+    assert pf_rows[0].details == "10 IBZ k, bands [1:1212], WFN ok"
+    assert pf_rows[1].details == "10 IBZ links, bands [1:330]"
 
     # 3. Quadrature table: real-time / imaginary-time, eta, <= 92 cols at col 13.
     geom = {

@@ -74,31 +74,34 @@ def degeneracy_check_text(check) -> str:
             f"manifolds, worst {worst:.4f} meV (see the WARNING above)")
 
 
-def galerkin_rows(receipt) -> list[tuple[str, str]]:
+def galerkin_rows(receipt, *, include_selection: bool = True) -> list[tuple[str, str]]:
     """The shared htransform Galerkin basis receipt as stage rows (procedure -> output)."""
     from common.report_blocks import galerkin_overlap_text
     if receipt.get("method") == "kmeans_nodes":
-        n_nodes, n_cent = int(receipt["nodes"]), int(receipt["centroids"])
-        n_orb = int(receipt["orbits"])
-        zero_w = int(receipt.get("zero_weight_nodes", 0) or 0)
-        drop_txt = f", {zero_w} zero-weight dropped" if zero_w else ""
-        if n_nodes == n_cent and not zero_w:
-            sel_txt = f"all {n_nodes} orbit-closed ISDF centroids ({n_orb} orbits)"
-        elif n_nodes + zero_w == n_cent:
-            sel_txt = (f"all {n_cent} orbit-closed ISDF centroids -> "
-                       f"{n_nodes} kept ({n_orb} orbits{drop_txt})")
+        rows: list[tuple[str, str]] = []
+        if include_selection:
+            n_nodes, n_cent = int(receipt["nodes"]), int(receipt["centroids"])
+            n_orb = int(receipt["orbits"])
+            zero_w = int(receipt.get("zero_weight_nodes", 0) or 0)
+            drop_txt = f", {zero_w} zero-weight dropped" if zero_w else ""
+            if n_nodes == n_cent and not zero_w:
+                sel_txt = f"all {n_nodes} orbit-closed ISDF centroids ({n_orb} orbits)"
+            elif n_nodes + zero_w == n_cent:
+                sel_txt = (f"all {n_cent} orbit-closed ISDF centroids -> "
+                           f"{n_nodes} kept ({n_orb} orbits{drop_txt})")
+            else:
+                sel_txt = (f"orbit-closed density-weighted k-means -> "
+                           f"{n_nodes} points ({n_orb} orbits{drop_txt}; "
+                           f"from {n_cent} ISDF centroids)")
+            rows.append(("point selection", sel_txt))
+            basis_txt = (f"NNLS weights + Loewdin orthonormalization -> "
+                         f"rank {int(receipt['retained_rank'])} "
+                         f"({int(receipt['stacked_states'])} states fitted)")
         else:
-            sel_txt = (f"orbit-closed density-weighted k-means -> "
-                       f"{n_nodes} points ({n_orb} orbits{drop_txt}; "
-                       f"from {n_cent} ISDF centroids)")
-        return [
-            ("point selection", sel_txt),
-            ("Galerkin basis",
-             f"NNLS weights + Loewdin orthonormalization -> "
-             f"rank {int(receipt['retained_rank'])} "
-             f"({int(receipt['stacked_states'])} states fitted)"),
-            ("basis fit", galerkin_overlap_text(float(receipt["metric_eps"]))),
-        ]
+            basis_txt = f"NNLS + Loewdin -> rank {int(receipt['retained_rank'])}"
+        rows.append(("Galerkin basis", basis_txt))
+        rows.append(("basis fit", galerkin_overlap_text(float(receipt["metric_eps"]))))
+        return rows
     metrics = receipt["compression"]
     return [
         ("Galerkin basis",
@@ -108,14 +111,17 @@ def galerkin_rows(receipt) -> list[tuple[str, str]]:
     ]
 
 
-def locality_rows(receipt) -> list[tuple[str, str]]:
-    """The shared htransform locality receipt as one stage row (the whole
-    receipt is ``common.scientific_output.htransform_quality_lines``)."""
+def locality_rows(receipt, *, coarse_grid=None) -> list[tuple[str, str]]:
+    """Wigner-Seitz real-space decay of f(H)_R tied directly to the coarse k-grid size."""
     shell = 100.0 * float(receipt["outer_shell_l2_fraction"])
     shell_max = 100.0 * float(receipt["outer_shell_max_over_r0"])
-    return [("locality", f"outer shell {shell:.2f}% of ||f(H)_R||_F, largest "
-                         f"shell {shell_max:.2f}% of R=0; row isometry "
-                         f"{float(receipt['row_isometry_max']):.1e}")]
+    iso = float(receipt.get("row_isometry_max", 0.0) or 0.0)
+    lbl = (f"WS decay ({int(coarse_grid[0])}x{int(coarse_grid[1])}x{int(coarse_grid[2])})"
+           if coarse_grid is not None else "WS decay")
+    val = f"{shell:.2f}% of ||f(H)_R||_F on boundary (max {shell_max:.2f}% of R=0)"
+    if iso > 1e-10:
+        val += f"; row isometry {iso:.1e}"
+    return [(lbl, val)]
 
 
 def kin_ion_result_rows(*, out_name: str, bands: str, nk_stored: int,
