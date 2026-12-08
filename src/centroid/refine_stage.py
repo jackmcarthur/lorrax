@@ -581,8 +581,9 @@ def orbital_route(live, miller, n_bands: int, n_s: int, n_dev: int, limit_bytes:
     """Where the face step takes the orbitals at the points from: ``(orbitals, text)``.
 
     Interpolated from grids built once (``FACE_NUFFT``: kernel half-width 4, oversampling 1.5) when a k has at
-    least ``FACE_GRID_MIN_PW`` plane waves and the grids of ``n_bands`` bands (the sketched and the exact ones)
-    fit ``FACE_GRID_FRACTION`` of a card (``limit_bytes``); else the plane-wave sum, sharded over k.
+    least ``FACE_GRID_MIN_PW`` plane waves and the grids of ``n_bands`` bands (the bands of the descent: the
+    exact bands of the estimate are never on grids) fit ``FACE_GRID_FRACTION`` of a card (``limit_bytes``);
+    else the plane-wave sum, sharded over k.
     ``orbitals`` is the argument of ``refine_face.value_and_grad_face``; ``text`` the log line.
     """
     from . import es_nufft as en
@@ -691,12 +692,12 @@ def _face_policy_estimate(args, wfn, windows, fft_grid, n_points, mesh, limit) -
     o1 = min(max(int(n_occ_rel), right_rel[0]), right_rel[1])
     miller, live = box_cells_to_miller(np.asarray(wfn.box_index(k="full_bz")), fft_grid)
     n_s, n_dev = int(wfn.nspinor), int(mesh.devices.size)
-    orbitals, _ = orbital_route(live, miller, n_sketch + n_exact, n_s, n_dev, limit)
+    orbitals, _ = orbital_route(live, miller, n_sketch, n_s, n_dev, limit)
     return face_bytes_estimate(
         n_k=n_k, n_s=n_s, n_g=int(wfn.ngkmax), n_points=int(n_points), n_q=n_k, n_probes=int(args.refine_probes),
         sketch=(left[1] - left[0], right[1] - right[0]), n_sketch=n_sketch, n_exact=n_exact, n_left=l1 - l0,
         n_occ=max(0, o1 - right_rel[0]), mesh_shape=(mesh.shape["x"], mesh.shape["y"]),
-        orbit_bytes=face_orbit_bytes(orbitals, live, miller, n_sketch + n_exact, n_s, int(n_points), n_dev),
+        orbit_bytes=face_orbit_bytes(orbitals, live, miller, n_sketch, n_s, int(n_points), n_dev),
         limit_bytes=limit)
 
 
@@ -882,7 +883,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
         psi, _read_psi_k = face.carried, face.read_sketch
         from .refine_objective import _rank_hbm_budget_bytes
         card = _device_limit(deck) or float(_rank_hbm_budget_bytes(mesh))
-        orbitals, orbitals_text = orbital_route(live, miller, face.n_sketch + face.n_exact, int(wfn.nspinor),
+        orbitals, orbitals_text = orbital_route(live, miller, face.n_sketch, int(wfn.nspinor),
                                                 int(mesh.devices.size), card)
         log.info(face.text())
         log.info(orbitals_text)
@@ -1016,8 +1017,10 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                     read_psi_G=face.read_exact, miller=ctx.miller, live=ctx.live, kpts=ctx.kpts, kq=kq_sel,
                     couplings=None, q_weight=weights, left=face.left_e, right=face.right_e, n_occ=face.n_occ_e,
                     ridge_rel=RIDGE_REL)
-                exact = exact._replace(couplings=project_probes(exact, qpts, probe_miller, xi, fft_grid=fft_grid,
-                                                                mesh=mesh))
+                from .refine_face import _on_this_process
+                # kept on the host: nothing of the exact bands stays on the devices between two estimates
+                exact = exact._replace(couplings=_on_this_process(
+                    project_probes(exact, qpts, probe_miller, xi, fft_grid=fft_grid, mesh=mesh), mesh))
                 ctx.exact_by_q_key[q_key] = exact
             # every start reuses these couplings: the projection's device copies of psi(G) are not needed again
             from . import refine_probes as _probes
@@ -1051,26 +1054,31 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
         from . import refine_face as _face
         face_route = str(getattr(args, "refine_face_route", None) or "auto")
         caps_always = stop_at > 0.0         # the stop rule reads the estimate at every accepted iterate
-        t_face = dict(seconds=0.0, evals=0, first=0.0, estimate=0.0)
+        t_face = dict(seconds=0.0, evals=0, first=0.0, estimate=0.0, estimates=0)
 
-        def face_eval(trial, lattice, with_caps):
-            """One evaluation of the face step; ``with_caps``: also the per-band sums of the exact pairs."""
+        def estimate(trial, lattice):
+            """The per-band sums of the exact pairs at ``trial`` (``refine_face.exchange_sums_face``: one more
+            solve of the size of an evaluation, the exact bands at the points, then nothing of them is kept)."""
             t_e = time.perf_counter()
-            out = _face.value_and_grad_face(problem, trial, lattice, mesh=mesh, orbitals=ctx.orbitals,
-                                            route=face_route, exact=exact if with_caps else None)
-            dt = time.perf_counter() - t_e
-            caps = out.band_caps
-            if with_caps and caps is None:  # no occupied right band: no exchange pair, zeros as the kernel returns
+            if exact is None:               # no occupied right band: no exchange pair, zeros as the kernel returns
                 caps = np.zeros((len(ctx.kpts), ctx.left_rel[1] - ctx.left_rel[0], 3))
-            return out, caps, dt
+            else:
+                caps = _face.exchange_sums_face(problem, exact, trial, lattice, mesh=mesh, orbitals=ctx.orbitals,
+                                                route=face_route).band_caps
+            t_face["estimate"] += time.perf_counter() - t_e
+            t_face["estimates"] += 1
+            return caps
 
         def objective(trial, lattice):
-            out, caps, dt = face_eval(trial, lattice, caps_always)
+            t_e = time.perf_counter()
+            out = _face.value_and_grad_face(problem, trial, lattice, mesh=mesh, orbitals=ctx.orbitals,
+                                            route=face_route)
+            dt = time.perf_counter() - t_e
             if t_face["evals"] == 0:
                 t_face["first"] = dt
             t_face["seconds"] += dt
             t_face["evals"] += 1
-            remember(trial, out.j_v, out.j_x, caps)
+            remember(trial, out.j_v, out.j_x, estimate(trial, lattice) if caps_always else None)
             return out.value, out.grad
 
     met = None
@@ -1123,12 +1131,13 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     last = (hist[-1 - STOP_RULE[0]] - hist[-1]) / hist[-1 - STOP_RULE[0]] if len(hist) > STOP_RULE[0] else 0.0
     hit = last_eval.get(np.ascontiguousarray(res.rows, dtype=np.int64).tobytes())
     if face is not None:
-        if hit is not None and hit[2] is not None:
-            j_v_end, j_x_end, caps_end = hit
-        else:
-            # the estimate of the result: one evaluation with the exact pairs (the descent ran without them)
-            final, caps_end, t_face["estimate"] = face_eval(res.rows, res.lattice, True)
-            j_v_end, j_x_end = float(final.j_v), float(final.j_x)
+        if hit is None:                     # the result's evaluation left the cache: J_v and J_x of the descent
+            final = _face.value_and_grad_face(problem, res.rows, res.lattice, mesh=mesh, orbitals=ctx.orbitals,
+                                              route=face_route)
+            hit = (float(final.j_v), float(final.j_x), None)
+        j_v_end, j_x_end, caps_end = hit
+        if caps_end is None:                # the estimate of the result (the descent ran without it)
+            caps_end = estimate(res.rows, res.lattice)
         later = (t_face["seconds"] - t_face["first"]) / max(1, t_face["evals"] - 1)
         how, streamed = _face._STATE.get("last_route", ("?", False))
         grids = ctx.orbitals != "direct"
@@ -1137,9 +1146,9 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                  f"{'interpolated' if grids else 'plane-wave sum'}; factorization by the "
                  f"{'q owners' if how == 'owners' else 'whole mesh'}"
                  f"{'; Gram tiles rebuilt per q' if streamed else ''}; the estimate on the exact pairs "
-                 + ("at every evaluation" if caps_always or t_face["estimate"] == 0.0 else
-                    f"once, at the result ({t_face['estimate']:.2f} s; the first time with its compile and the "
-                    f"exact bands' {'grids' if grids else 'tables'})"))
+                 + ("at every evaluation" if caps_always else "once, at the result")
+                 + f" ({t_face['estimates']} in {t_face['estimate']:.2f} s, the exact bands summed over their "
+                   "plane waves each time)")
     elif hit is not None:
         j_v_end, j_x_end, caps_end = hit
     else:

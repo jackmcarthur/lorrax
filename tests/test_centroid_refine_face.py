@@ -102,26 +102,29 @@ def _same_score(got_caps, ref_caps, n_q):
     np.testing.assert_allclose(a["signed"], b["signed"], rtol=1e-9, atol=1e-9 * np.abs(b["signed"]).max())
 
 
-def test_band_caps_of_the_face_step_are_the_kernels():
+def _occupied_pairs(problem, t):
+    """The exact pairs of ``problem`` the estimate is made for: its left window against its occupied right bands."""
+    no = t.N_OCC - t.RIGHT[0]
+    return problem._replace(right=(t.RIGHT[0], t.N_OCC), couplings=np.ascontiguousarray(problem.couplings[..., :no]))
+
+
+def test_exchange_sums_of_the_face_step_are_the_kernels():
     from centroid import refine_face
-    from centroid.refine_face import value_and_grad_face
+    from centroid.refine_face import exchange_sums_face
     from centroid.refine_objective import value_and_grad
     t, problem, rows, ref = _reference()
     s = t._system()
-    no = t.N_OCC - t.RIGHT[0]
     tiny = 1e-12 * ref.band_caps[..., 0].max()
     assert ref.band_caps.shape == (len(s.kpts), t.LEFT[1] - t.LEFT[0], 3)
     # the exact pairs as a second problem on the same probes: left window x occupied right bands ...
-    exact = problem._replace(right=(t.RIGHT[0], t.N_OCC),
-                             couplings=np.ascontiguousarray(problem.couplings[..., :no]))
-    # ... behind the reader of the descent, or behind their own (a second orbital source)
+    exact = _occupied_pairs(problem, t)
+    # ... behind the reader of the descent, or behind their own
     own = exact._replace(read_psi_G=lambda k: s.psi[int(k)].copy())
     # one q per star with multiplicities on a closed set: q weights other than one, a padded q on four devices
     probe_miller, xi = t.complete_probes()
     reps, mult = t._stars()
     star = t._problem(t.brute_couplings(xi[reps], probe_miller, reps), reps, mult)
-    star_exact = star._replace(right=(t.RIGHT[0], t.N_OCC),
-                               couplings=np.ascontiguousarray(star.couplings[..., :no]))
+    star_exact = _occupied_pairs(star, t)
     closed, _ = t._orbits([tuple(int(x) * (t.FINE[0] // t.BOX[0]) + d for x, d in zip(rep, (0, 0, 7)))
                            for rep in t.REPS_BOX], t.FINE)
     star_ref = value_and_grad(star, closed, t.FINE, mesh=t._mesh((1, 1)), use_nufft_psi=False, ibz=False)
@@ -129,58 +132,153 @@ def test_band_caps_of_the_face_step_are_the_kernels():
         mesh = t._mesh(shape)
         for orbitals in ("direct", (8, 2.0)):
             for ex in (exact, own):
-                got = value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=orbitals, exact=ex)
-                assert got.band_caps.shape == ref.band_caps.shape
+                got = exchange_sums_face(problem, ex, rows, t.FINE, mesh=mesh, orbitals=orbitals)
+                assert got.band_caps.shape == ref.band_caps.shape and got.grad is None
                 np.testing.assert_allclose(got.band_caps, ref.band_caps, rtol=1e-10, atol=tiny,
                                            err_msg=f"mesh {shape}, orbitals {orbitals}")
                 np.testing.assert_allclose([got.value, got.j_v, got.j_x], [ref.value, ref.j_v, ref.j_x], rtol=1e-11)
                 _same_score(got.band_caps, ref.band_caps, len(problem.kq))
             refine_face.release()
-        got = value_and_grad_face(star, closed, t.FINE, mesh=mesh, exact=star_exact)
+        got = exchange_sums_face(star, star_exact, closed, t.FINE, mesh=mesh)
         np.testing.assert_allclose(got.band_caps, star_ref.band_caps, rtol=1e-10, atol=tiny)
         assert abs(got.value - star_ref.value) < 1e-11 * star_ref.value
         # no occupied right band: zeros, as the kernel
-        none = value_and_grad_face(problem, rows, t.FINE, mesh=mesh, exact=exact._replace(n_occ=t.RIGHT[0]))
+        none = exchange_sums_face(problem, exact._replace(n_occ=t.RIGHT[0]), rows, t.FINE, mesh=mesh)
         assert none.band_caps.shape == ref.band_caps.shape and not np.any(none.band_caps)
         refine_face.release()
     # the columns are the kernel's: col0 - 2 col2 + col1 summed over k and the left bands is the numerator of J_x
     t0, t1, t2 = (ref.band_caps[..., i] for i in range(3))
     np.testing.assert_allclose(np.sum(t0 - 2 * t2 + t1) / np.sum(t0), ref.j_x, rtol=1e-8)
     with pytest.raises(ValueError, match="the exact pairs must use the q and k of the problem"):
-        value_and_grad_face(problem, rows, t.FINE, mesh=t._mesh((1, 1)), exact=star_exact)
+        exchange_sums_face(problem, star_exact, rows, t.FINE, mesh=t._mesh((1, 1)))
+    with pytest.raises(ValueError, match="the exact pairs must carry the probes of the problem"):
+        exchange_sums_face(problem, exact._replace(couplings=exact.couplings[:, :3]), rows, t.FINE,
+                           mesh=t._mesh((1, 1)))
+
+
+def test_estimate_with_validation_probes_against_the_dense_referee():
+    """The estimate as the stage makes it: the points were chosen on one set of probes (here: any points), the
+    fit is judged on ANOTHER set, for the left bands near the gap only.  Reference: the dense referee of
+    ``test_centroid_coulomb_refine`` (``band_referee``: the projector ``Pi`` of the points by dense linear algebra
+    and ``V = sum_p c_p c_p^dag`` of the validation couplings; columns ``V_jj``, ``(Pi V Pi)_jj``, ``Re (Pi V)_jj``
+    summed over the occupied right bands), whose column 1 minus column 0 is the exchange error of the fit."""
+    from centroid import refine_face
+    from centroid.refine_face import exchange_sums_face, value_and_grad_face
+    from centroid.refine_objective import RefineProblem, value_and_grad
+    from centroid.refine_stage import exchange_score
+    t, problem, rows, _ = _reference()                                      # problem: the descent's couplings
+    s = t._system()
+    lat = np.asarray(t.FINE, dtype=np.float64)
+    probe_miller, _ = t.complete_probes()
+    rng = np.random.default_rng(23)
+    xi_val = rng.standard_normal((8, 8, len(probe_miller))) + 1j * rng.standard_normal((8, 8, len(probe_miller)))
+    c_val = t.brute_couplings(xi_val, probe_miller)                        # 8 validation probes per q
+    validation = problem._replace(couplings=c_val)
+    # the bands judged: the upper three of the six left bands, as rows of their own band axis followed by the
+    # occupied right bands (the layout the stage carries)
+    near = np.array([3, 4, 5])
+    bands = np.concatenate([t.LEFT[0] + near, np.arange(t.RIGHT[0], t.N_OCC)])
+    exact = RefineProblem(read_psi_G=lambda k: s.psi[int(k)][bands], miller=s.miller, live=s.live, kpts=s.kpts,
+                          kq=problem.kq, couplings=np.ascontiguousarray(c_val[:, :, :, near, :t.N_OCC - t.RIGHT[0]]),
+                          q_weight=problem.q_weight, left=(0, 3), right=(3, 3 + t.N_OCC - t.RIGHT[0]),
+                          n_occ=3 + t.N_OCC - t.RIGHT[0], ridge_rel=t.RIDGE)
+    dense = t.band_referee(rows / lat, couplings=c_val)[:, near]           # (n_k, 3 bands, 3 columns)
+    kernel = value_and_grad(validation, rows, t.FINE, mesh=t._mesh((1, 1)), use_nufft_psi=False, ibz=False)
+    np.testing.assert_allclose(kernel.band_caps[:, near], dense, rtol=1e-9, atol=1e-12 * dense[..., 0].max())
+    np.testing.assert_allclose(kernel.value, t.referee(rows / lat, couplings=c_val)[0], rtol=1e-9)
+    in_sample = value_and_grad_face(problem, rows, t.FINE, mesh=t._mesh((1, 1)))
+    for shape in ((1, 1), (2, 2), (3, 1)):
+        for orbitals in ("direct", (8, 2.0)):
+            got = exchange_sums_face(validation, exact, rows, t.FINE, mesh=t._mesh(shape), orbitals=orbitals)
+            assert got.band_caps.shape == (len(s.kpts), 3, 3)
+            np.testing.assert_allclose(got.band_caps, dense, rtol=1e-9, atol=1e-12 * dense[..., 0].max(),
+                                       err_msg=f"mesh {shape}, orbitals {orbitals}")
+            # J of the same fit on the validation probes, not the J the descent sees
+            np.testing.assert_allclose([got.value, got.j_v, got.j_x], [kernel.value, kernel.j_v, kernel.j_x],
+                                       rtol=1e-10)
+            assert abs(got.value - in_sample.value) > 1e-3 * in_sample.value
+            want = exchange_score(dense, None, q_weight_sum=8.0)
+            mine = exchange_score(got.band_caps, None, q_weight_sum=8.0)
+            assert abs(mine["near_rms"] - want["near_rms"]) < 1e-9 * want["near_rms"] and mine["near_bands"] == 3
+            # the error itself: fitted minus exact exchange of every (k, band), from the dense columns
+            np.testing.assert_allclose(mine["signed"], 1e3 * 13.605693122994 / 8.0 * (dense[..., 1] - dense[..., 0]),
+                                       rtol=1e-8, atol=1e-8 * np.abs(want["signed"]).max())
+        refine_face.release()
+
+
+def test_a_plain_evaluation_never_reads_the_exact_bands():
+    """An evaluation of the descent reads the bands of the descent and nothing else; the estimate reads the exact
+    bands when it is asked, and nothing of them stays on a device after it."""
+    from centroid import refine_face as rf
+    t, problem, rows, ref = _reference()
+    s = t._system()
+    mesh = t._mesh((2, 2))
+    asked, allowed = [], [False]
+
+    def exact_reader(k):
+        if not allowed[0]:
+            raise AssertionError("an evaluation of the descent read the exact bands")
+        asked.append(int(k))
+        return s.psi[int(k)]
+    exact = _occupied_pairs(problem, t)._replace(read_psi_G=exact_reader)
+    for orbitals in ("direct", (8, 2.0)):
+        for _ in range(2):
+            out = rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=orbitals)
+            assert out.band_caps is None and abs(out.value - ref.value) < 1e-11 * ref.value
+        allowed[0] = True
+        got = rf.exchange_sums_face(problem, exact, rows, t.FINE, mesh=mesh, orbitals=orbitals)
+        allowed[0] = False
+        assert sorted(asked) == list(range(len(s.kpts)))                    # every k once per estimate
+        asked.clear()
+        np.testing.assert_allclose(got.band_caps, ref.band_caps, rtol=1e-10, atol=1e-12 * ref.band_caps.max())
+        # what the step keeps on the devices: the orbital source and the q tables of the descent's bands
+        assert [src["reader"] for src in rf._STATE["sources"].values()] == [problem.read_psi_G]
+        assert set(rf._STATE) <= {"sources", "q_tables", "last_route"}
+        out = rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=orbitals)   # and again without them
+        assert abs(out.value - ref.value) < 1e-11 * ref.value
+        rf.release()
+    import inspect
+    assert "exact" not in inspect.signature(rf.value_and_grad_face).parameters
 
 
 def test_bounded_transients_change_nothing(monkeypatch):
-    """The exchange sums in tiles of left bands and the grids of a k built in channel chunks (the routes taken
-    when one piece would not fit) give the numbers of the single piece."""
+    """The exchange sums in tiles of left bands, the exact bands summed in chunks of points, and the grids of a k
+    built in channel chunks (the routes taken when one piece would not fit) give the numbers of the single piece."""
     from centroid import es_nufft, refine_face as rf
     from centroid.refine_objective import _g_bounds_from_miller
     t, problem, rows, _ = _reference()
     s = t._system()
-    no = t.N_OCC - t.RIGHT[0]
-    exact = problem._replace(right=(t.RIGHT[0], t.N_OCC),
-                             couplings=np.ascontiguousarray(problem.couplings[..., :no]))
+    exact = _occupied_pairs(problem, t)
     mesh = t._mesh((2, 2))
-    whole = rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0), exact=exact)
-    rf.release()
-    for key in [k for k in rf._PROGRAMS if k[0] == "caps"]:
-        del rf._PROGRAMS[key]
-    n_probe, n_left = problem.couplings.shape[1], t.LEFT[1] - t.LEFT[0]
+
+    def both():
+        plain = rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0))
+        return plain, rf.exchange_sums_face(problem, exact, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0))
+
+    def forget():
+        rf.release()
+        for key in [k for k in rf._PROGRAMS if k[0] in ("caps", "x_values")]:
+            del rf._PROGRAMS[key]
+    whole, whole_sums = both()
+    forget()
+    n_probe, n_left, n_g = problem.couplings.shape[1], t.LEFT[1] - t.LEFT[0], s.live.shape[1]
     monkeypatch.setattr(rf, "_CAPS_TILE_BYTES", 4 * n_probe * 1 * len(rows) * 16)    # 4 left bands per tile
     assert n_left == 6                                                               # two tiles, two zero bands
+    monkeypatch.setattr(rf, "_EXACT_PHASE_BYTES", 48 * n_g * 7)                      # 7 points per chunk
+    assert len(rows) == 20                                                           # three chunks, one zero point
     grid = es_nufft.oversampled_grid(_g_bounds_from_miller(s.miller, s.live), w=8, sigma=2.0)
     monkeypatch.setattr(rf, "_GRID_BUILD_BYTES", 3 * int(np.prod(grid)) * 16)        # 3 of the 7 channels per build
     built = []
     real = es_nufft.prepare_sparse
     monkeypatch.setattr(es_nufft, "prepare_sparse", lambda c, *a, **k: (built.append(c.shape[0]), real(c, *a, **k))[1])
-    tiled = rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0), exact=exact)
+    tiled, tiled_sums = both()
     assert built == [3, 3, 1] * 8                                 # 8 k (no padding k on 4 devices), one reader
-    np.testing.assert_allclose(tiled.band_caps, whole.band_caps, rtol=1e-12, atol=1e-13 * whole.band_caps.max())
+    assert ("x_values", mesh, 7) in rf._PROGRAMS
+    np.testing.assert_allclose(tiled_sums.band_caps, whole_sums.band_caps, rtol=1e-12,
+                               atol=1e-13 * whole_sums.band_caps.max())
     np.testing.assert_allclose([tiled.value, tiled.j_v, tiled.j_x], [whole.value, whole.j_v, whole.j_x], rtol=1e-13)
     np.testing.assert_allclose(tiled.grad, whole.grad, rtol=1e-11, atol=1e-13 * np.abs(whole.grad).max())
-    rf.release()
-    for key in [k for k in rf._PROGRAMS if k[0] == "caps"]:
-        del rf._PROGRAMS[key]
+    forget()
 
 
 def test_two_spinor_components_and_arbitrary_couplings():
@@ -189,7 +287,7 @@ def test_two_spinor_components_and_arbitrary_couplings():
     gradient and of the exchange sums is exercised against the kernel."""
     import test_centroid_coulomb_refine as t
     from centroid import refine_face
-    from centroid.refine_face import value_and_grad_face
+    from centroid.refine_face import exchange_sums_face, value_and_grad_face
     from centroid.refine_objective import RefineProblem, value_and_grad
     s = t._system()
     rng = np.random.default_rng(17)
@@ -210,8 +308,10 @@ def test_two_spinor_components_and_arbitrary_couplings():
     tiny = 1e-12 * ref.band_caps[..., 0].max()
     for shape in ((1, 1), (2, 2)):
         for orbitals in ("direct", (8, 2.0)):
-            got = value_and_grad_face(problem, rows, t.FINE, mesh=t._mesh(shape), orbitals=orbitals, exact=exact)
+            got = value_and_grad_face(problem, rows, t.FINE, mesh=t._mesh(shape), orbitals=orbitals)
             np.testing.assert_allclose([got.value, got.j_v, got.j_x], [ref.value, ref.j_v, ref.j_x], rtol=1e-10)
             assert np.linalg.norm(got.grad - ref.grad) < 1e-9 * np.linalg.norm(ref.grad), (shape, orbitals)
-            np.testing.assert_allclose(got.band_caps, ref.band_caps, rtol=1e-9, atol=tiny)
+            sums = exchange_sums_face(problem, exact, rows, t.FINE, mesh=t._mesh(shape), orbitals=orbitals)
+            np.testing.assert_allclose(sums.band_caps, ref.band_caps, rtol=1e-9, atol=tiny)
+            assert abs(sums.value - ref.value) < 1e-10 * ref.value
         refine_face.release()

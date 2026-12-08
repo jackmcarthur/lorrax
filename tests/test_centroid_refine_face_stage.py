@@ -182,7 +182,7 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
 
 def test_face_stage_on_a_sketch_and_the_stop_rule():
     import test_centroid_coulomb_refine as t
-    from centroid.refine_face import value_and_grad_face
+    from centroid.refine_face import exchange_sums_face
     from centroid.refine_stage import exchange_score, near_gap_bands
     args = _args(refine_sketch="3,2,2", seed=1)
     out, ctx, wfn, lines = _run(args)
@@ -197,7 +197,7 @@ def test_face_stage_on_a_sketch_and_the_stop_rule():
     problem, exact = ctx.by_q_key[q_key][4], ctx.exact_by_q_key[q_key]
     assert (problem.left, problem.right, problem.n_occ) == ((0, 3), (3, 7), 5)
     assert np.shape(problem.couplings) == (8, 4, 8, 3, 4) and np.shape(exact.couplings) == (8, 4, 8, 6, 4)
-    got = value_and_grad_face(problem, out.rows, out.lattice, mesh=t._mesh((2, 2)), exact=exact)
+    got = exchange_sums_face(problem, exact, out.rows, out.lattice, mesh=t._mesh((2, 2)))
     assert got.band_caps.shape == (8, 6, 3) and abs(got.value - r["j_end"]) < 1e-12 * r["j_end"]
     want = exchange_score(got.band_caps, near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel), q_weight_sum=8.0)
     assert abs(r["x_near"] - want["near_rms"]) <= 1e-10 * want["near_rms"] and r["x_near"] > 0.0

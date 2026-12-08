@@ -241,10 +241,12 @@ def test_face_step_on_exact_blocks_is_the_kernel():
     tiny = 1e-12 * ref.band_caps[..., 0].max()
     for shape in ((1, 1), (2, 2)):
         for orbitals in ("direct", (8, 2.0)):
-            got = value_and_grad_face(sketched, rows, t.FINE, mesh=t._mesh(shape), orbitals=orbitals, exact=exact)
+            got = value_and_grad_face(sketched, rows, t.FINE, mesh=t._mesh(shape), orbitals=orbitals)
             np.testing.assert_allclose([got.value, got.j_v, got.j_x], [ref.value, ref.j_v, ref.j_x], rtol=1e-11)
             assert np.linalg.norm(got.grad - ref.grad) < 1e-10 * np.linalg.norm(ref.grad)
-            np.testing.assert_allclose(got.band_caps, ref.band_caps, rtol=1e-10, atol=tiny)
+            sums = refine_face.exchange_sums_face(sketched, exact, rows, t.FINE, mesh=t._mesh(shape),
+                                                  orbitals=orbitals)
+            np.testing.assert_allclose(sums.band_caps, ref.band_caps, rtol=1e-10, atol=tiny)
         refine_face.release()
 
 
