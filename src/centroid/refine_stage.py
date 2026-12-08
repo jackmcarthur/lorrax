@@ -608,11 +608,24 @@ def sketch_plan(left, right, n_occ: int, sizes, *, seed: int):
 
     Returns ``(blocks, left', right', n_occ')``: ``blocks`` a list of ``(lo, hi, mix or None)`` in the order left,
     occupied, empty (``mix (K, n) complex128``), and the windows of the new band axis, on which the left block comes
-    first, then the occupied block, then the empty one.  Host numpy; one seed gives one sketch on every rank.
+    first, then the occupied block, then the empty one.  With ``K_L = K_O = 0`` and both windows starting at one
+    band, the exact bands up to the top of the left window and of the occupied bands are held once, as on the
+    unsketched axis, and only the bands above them are replaced (the first block then spans them and the second is
+    empty).  Host numpy; one seed gives one sketch on every rank.
     """
     (l0, l1), (r0, r1) = (int(v) for v in left), (int(v) for v in right)
     o1 = min(max(int(n_occ), r0), r1)
     rng = np.random.default_rng(int(seed) + _SKETCH_STREAM)
+    k_l, k_o, k_v = (int(k) for k in sizes)
+    keep = max(l1, o1)
+    if k_l == 0 and k_o == 0 and l0 == r0 and 0 < k_v < r1 - keep:
+        # only the empty bands above the left window are sketched: the exact bands are held once and serve the
+        # left window and the bottom of the right window, as on the unsketched band axis
+        n = r1 - keep
+        g = rng.standard_normal((n, k_v)) + 1j * rng.standard_normal((n, k_v))
+        q, _ = np.linalg.qr(g)
+        blocks = [(l0, keep, None), (keep, keep, None), (keep, r1, np.sqrt(n / float(k_v)) * q.conj().T)]
+        return blocks, (0, l1 - l0), (0, keep - l0 + k_v), o1 - l0
     blocks, counts = [], []
     for (lo, hi), k in zip(((l0, l1), (r0, o1), (o1, r1)), sizes):
         n = hi - lo
@@ -635,6 +648,19 @@ def apply_sketch(psi_k, blocks) -> np.ndarray:
         if hi > lo:
             parts.append(psi_k[lo:hi] if mix is None else np.tensordot(mix, psi_k[lo:hi], axes=(1, 0)))
     return np.concatenate(parts, axis=0)
+
+
+def descent_options(args) -> dict:
+    """EXPERIMENTAL ``--refine-nufft W,SIGMA,FRACTION``: evaluate the orbitals at the points by the non-uniform FFT
+    from grids computed once (kernel half-width ``W``, oversampling ``SIGMA``), with the wavefunctions sharded over
+    k and the grids allowed ``FRACTION`` of a card.  Returns the keyword arguments for the device descent."""
+    text = getattr(args, "refine_nufft", None)
+    if text is None or str(text).strip() == "":
+        return {}
+    w, sigma, fraction = str(text).split(",")
+    from . import refine_objective as ro
+    ro._STEP1_NUFFT_HBM_FRACTION = float(fraction)
+    return dict(use_nufft_psi=True, nufft_w=int(w), nufft_sigma=float(sigma), shard_mode="k")
 
 
 def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
@@ -911,7 +937,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
                                                                   seed=int(args.seed))
             n_before = [hi - lo for lo, hi, _ in blocks]
             n_after = [n if mix is None else int(mix.shape[0]) for (lo, hi, mix), n in zip(blocks, n_before)]
-            nb_hull = right_rel[1]
+            nb_hull = max(left_rel[1], right_rel[1])
             psi = np.empty((nk_full, nb_hull, ns_wfn, ng_wfn), dtype=np.complex128)
             for ki in range(nk_full):
                 psi[ki] = apply_sketch(_load_host_free_dev(wfn, bands=(h0, h1), k=[ki])[0], blocks)
@@ -1049,7 +1075,8 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     t_desc = time.perf_counter()
     res, j_v_end, j_x_end = refine_points_device_accelerated(
         problem, rows, fft_grid, Rinv, tau, ctx.avec, mesh=mesh, fine_lattice=fine,
-        max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, orbit_grad=use_orbit_grad)
+        max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, orbit_grad=use_orbit_grad,
+        **descent_options(args))
     t_desc = time.perf_counter() - t_desc
     # every rank ran the device descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
     import hashlib

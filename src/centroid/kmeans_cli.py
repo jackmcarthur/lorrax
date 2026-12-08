@@ -124,6 +124,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "descent step then does not depend on the band "
                         "counts. Every k and q is evaluated. Default: every "
                         "band.")
+    p.add_argument("--refine-nufft", default=None, metavar="W,SIGMA,FRACTION",
+                   help="EXPERIMENTAL. Evaluate the orbitals at the points by "
+                        "the non-uniform FFT from grids computed once: kernel "
+                        "half-width W, oversampling SIGMA, grids allowed "
+                        "FRACTION of a card (for example 9,1.5,0.45). The "
+                        "plane-wave count then leaves the descent step.")
     p.add_argument("--refine-probes", type=int, default=16, metavar="P",
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
                         "random, 1 on the largest v_q(G) (default 16). "

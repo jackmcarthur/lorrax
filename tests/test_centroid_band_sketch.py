@@ -53,10 +53,11 @@ def test_block_projectors_are_unbiased():
         phi = out[a:b].reshape(b - a, -1)
         np.testing.assert_allclose(phi @ phi.conj().T, (n / (b - a)) * np.eye(b - a), atol=1e-12)
         np.testing.assert_allclose(np.trace(_projector(out[a:b])).real, n, rtol=1e-12)     # the trace is exact
-    mean = np.mean([_projector(apply_sketch(psi, sketch_plan(left, right, n_occ, (0, 0, 10), seed=s)[0])[22:])
+    # only the empty block: the 12 exact bands are held once and the 28 bands above them are sketched
+    mean = np.mean([_projector(apply_sketch(psi, sketch_plan(left, right, n_occ, (0, 0, 10), seed=s)[0])[12:])
                     for s in range(400)], axis=0)
-    p_true = _projector(psi[10:40])
-    one = _projector(apply_sketch(psi, sketch_plan(left, right, n_occ, (0, 0, 10), seed=0)[0])[22:])
+    p_true = _projector(psi[12:40])
+    one = _projector(apply_sketch(psi, sketch_plan(left, right, n_occ, (0, 0, 10), seed=0)[0])[12:])
     assert np.abs(mean - p_true).max() < 0.05 < np.abs(one - p_true).max()
 
 
@@ -67,3 +68,19 @@ def test_parser():
     for bad in ('64', '1,2', '1,2,3,4', '8,-1,8'):
         with pytest.raises(ValueError):
             parse_sketch(bad)
+
+
+def test_only_the_empty_block_shares_the_exact_bands():
+    from centroid.refine_stage import apply_sketch, sketch_plan
+    psi = _psi(seed=5)
+    blocks, new_left, new_right, new_occ = sketch_plan((0, 12), (0, 40), 10, (0, 0, 8), seed=4)
+    assert (new_left, new_right, new_occ) == ((0, 12), (0, 20), 10)          # 12 exact bands once, then 8
+    out = apply_sketch(psi, blocks)
+    assert out.shape == (20, 2, 64)
+    np.testing.assert_array_equal(out[:12], psi[:12])
+    phi = out[12:].reshape(8, -1)
+    np.testing.assert_allclose(phi @ phi.conj().T, (28 / 8) * np.eye(8), atol=1e-12)
+    np.testing.assert_allclose(phi @ psi[:12].reshape(12, -1).conj().T, 0.0, atol=1e-12)    # above the kept bands
+    # the occupied bands reaching above the left window are kept too
+    _, l2, r2, o2 = sketch_plan((0, 6), (0, 40), 10, (0, 0, 8), seed=4)
+    assert (l2, r2, o2) == ((0, 6), (0, 18), 10)
