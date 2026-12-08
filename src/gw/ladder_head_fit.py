@@ -174,7 +174,7 @@ def fit_ladder_head_actions(evaluate,recipe,legacy_z,*,gap,mesh=None):
                 high_frequency_by_moment=dict(zip(certificate['high_frequency'],map(float,hf))),
                 gram_condition=condition)
             attempts.append(attempt)
-            log.info(f'ladder head: {len(ordered)} fit supports, {len(held)} held, '
+            log.debug(f'ladder head: {len(ordered)} fit supports, {len(held)} held, '
                 f'{len(model["Omega_p"])} poles; max value/slope error {np.max(errors):.2e}, '
                 f'static {static_error:.2e}, inverse moment {inverse_error:.2e}, '
                 f'HF {high:.2e} ({attempt["high_frequency_by_moment"]}), '
@@ -290,7 +290,7 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
     symmetric=lambda a:.5*(np.asarray(a)+np.swapaxes(np.asarray(a),-1,-2))
 
     def evaluate(z):
-        log.info(f'ladder head: solving {len(z)} Gamma frequencies with exact response actions')
+        log.debug(f'ladder head: solving {len(z)} Gamma frequencies with exact response actions')
         result=solve_head_tensor(operator,data,dipole,z,pref=pref,
             max_iter=_GMRES_MAX_ITER,tol=_GMRES_TOL_TIGHT,rhs=rhs,
             arm='micro_reducible_bse',delta_cvk=delta,
@@ -321,8 +321,13 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
             max_iterations=int(np.max(result.iters)),evenness=even))
         return dict(fields,z=np.asarray(z),Xi=xi)
 
-    plan=tangential_head_plan(config,meta.tangential_recipe,material_class='insulator')
-    model,state=fit_ladder_head_actions(evaluate,meta.tangential_recipe,plan_z(plan),gap=gap,mesh=mesh)
+    import time as _time
+    from common import timing as _timing
+    from common.production_report import emit_milestone
+    _t_lh = _time.perf_counter()
+    with _timing.section("gw_jax.ladder_head_fit"):
+        plan=tangential_head_plan(config,meta.tangential_recipe,material_class='insulator')
+        model,state=fit_ladder_head_actions(evaluate,meta.tangential_recipe,plan_z(plan),gap=gap,mesh=mesh)
     cache=state['cache'];bare=state['fields']['vc0']
     samples=tuple(HeadSample(vc0=complex(bare),wcoul0=complex(bare+row['Wc']),
         source='bse_resolvent_micro_shared_hermite',omega=z,S_cart=row['Xi'],
@@ -337,6 +342,49 @@ def build_ladder_head_fit(restart,config,meta,mesh,head_resolver,*,identity):
         model['provenance']['accuracy'],sort_keys=True).encode()).hexdigest()
     model['provenance'].update(head_identity=head_identity,solves=solves,
         response_convention=LADDER_RESPONSE_CONVENTION,quadrature=state['fields']['quadrature'])
+    _last_att = (state.get('attempts') or [{}])[-1]
+    _max_res = max((s['max_residual'] for s in solves), default=0.0)
+    _max_it = max((s['max_iterations'] for s in solves), default=0)
+    _cert = (model.get('diagnostics') or {}).get('certificate') or {}
+    _prov = model.get('provenance') or {}
+    _acc = _prov.get('accuracy') or {}
+    _val_errs = _cert.get('sample_value_relative') or ()
+    _slp_errs = _cert.get('sample_slope_relative') or ()
+    _val_max = float(max(_val_errs)) if _val_errs else float(_last_att.get('max_sample_error', 0.0))
+    _slp_max = float(max(_slp_errs)) if _slp_errs else float(_last_att.get('max_sample_error', 0.0))
+    _hf_by = _last_att.get('high_frequency_by_moment') or {}
+    _m1_err = float(_hf_by.get('M1', _last_att.get('high_frequency', 0.0)))
+    _m3_err = float(_hf_by.get('M3', _last_att.get('high_frequency', 0.0)))
+    _samp_tol = float(_acc.get('sample', 0.0) or 0.0)
+    _stat_tol = float(_acc.get('static', 1e-10) or 1e-10)
+    _m_tol = float(_acc.get('inverse_m1', 0.0) or 0.0)
+    _hf_tol = float(_acc.get('high_frequency', _m_tol) or 0.0)
+    _gl_rule = str(_prov.get('moment_rule') or 'GL')
+    _gl_conv = float(_prov.get('moment_convergence', 0.0) or 0.0)
+    _wc0 = float(complex(cache[0j]['Wc']).real) if 0j in cache else 0.0
+    _vc0 = float(complex(bare).real)
+    emit_milestone(
+        "Certified ladder q->0 scalar head",
+        elapsed_s=_time.perf_counter() - _t_lh,
+        details=(
+            ("poles", f"K = {len(model['Omega_p'])} ({len(_prov.get('fit_z', ()))} fit, "
+                      f"{len(_prov.get('held_z', ()))} held, "
+                      f"{len(_prov.get('promotions', ()))} promoted); "
+                      f"<v> = {_vc0:.1f}, W_h^c(0) = {_wc0:.1f} Ry*bohr^3"),
+            ("value / slope", f"held W_c(z) {_val_max:.2e}, dW_c/ds {_slp_max:.2e}"
+                              + (f" (tol {_samp_tol:.0e}; exciton dispersion)" if _samp_tol else " (exciton dispersion)")),
+            ("static W_h^c(0)", f"rel err {float(_last_att.get('static', 0.0)):.2e} "
+                                f"(tol {_stat_tol:.0e}; on-shell head Sigma)"),
+            ("inverse M_-1", f"rel err {float(_last_att.get('inverse_m1', 0.0)):.2e} "
+                             f"({_gl_rule}, quad {_gl_conv:.1e}; controls dSigma/dw & Z)"),
+            ("high-freq M1/M3", f"M_1 {_m1_err:.2e} (f-sum 1/z^2), M_3 {_m3_err:.2e} (1/z^4)"
+                                + (f" (tol {_hf_tol:.0e})" if _hf_tol else "")),
+            ("Ritz Gram", f"cond {float(_last_att.get('gram_condition', 0.0)):.2e} "
+                          f"(keep {float(_last_att.get('gram_keep', 0.0) or 0.0):.0e}), passive, no PSD repair"),
+            ("GMRES", f"tol {_GMRES_TOL_TIGHT:.0e}, max {_max_it}/{_GMRES_MAX_ITER} iters, "
+                      f"max rel res {_max_res:.2e} [PASS]"),
+        ),
+    )
     return IterationHeadSamples(omegas=tuple(cache),samples=samples,
         sigma_energies_ry=np.empty((0,0)),sigma_occupations=np.empty((0,0)),
         efermi_ry=0.,scalar_model=model)

@@ -2979,6 +2979,7 @@ def _integrate_sigma_batches(
     print_fn,
     consume_poles=False,
     already_packed=False,
+    sector_label=None,
 ):
     """One spatial executor for streamed fit slabs: one executable per window.
 
@@ -3114,9 +3115,15 @@ def _integrate_sigma_batches(
                 for _row in plan:
                     if _batch_rows(_row, _batch) is not None:
                         total_tau += len(np.asarray(_row.window.nodes.t))
+        _sec_tag = f" [{sector_label}]" if sector_label else ""
+        _sweep_title = (
+            f"Sigma_c(omega) PPM frequency integration{_sec_tag}"
+            if (not synthesis and int(n_poles) == 1)
+            else f"Sigma_c(omega) full-frequency integration{_sec_tag}"
+        )
         progress = LoopProgress(
-            max(1, total_tau), title="Sigma tau sweep",
-            item_name="tau node", max_updates=20)
+            max(1, total_tau), title=_sweep_title,
+            item_name="quadrature node", max_updates=10)
         progress.start()
     for lo, Omega, B, B_odd in batches:
         if not synthesis and not already_packed and getattr(meta, 'mu_basis', None) is not None:
@@ -3369,7 +3376,7 @@ def _integrate_sigma_batches(
         # Synthesis dispatches q sectors; elementwise MPA dispatches poles.
         # Every node runs inside its window's executable, so none is left
         # undispatched.
-        log.info(
+        log.debug(
             f"  MPA Sigma: {n_tau} tau dispatches in {n_sweeps} sweeps "
             f"({n_poles} {'q sectors' if synthesis else 'poles'}, batches of {batch_size}); "
             f"0 undispatched logical tau; "
@@ -3378,7 +3385,7 @@ def _integrate_sigma_batches(
         if max_b or max_d:
             ratio = max_d / max_b if max_b else np.inf
             state = "D=0 twin" if odd_residue_off else "enabled"
-            log.info(
+            log.debug(
                 f"  MPA odd Sigma: measured-broken-TR ordered residues; {state}; "
                 f"max|D|/max|B|={ratio:.12e}")
         return SigmaOmegaResult(
@@ -4206,7 +4213,7 @@ def compute_sigma_c_mpa_omega_grid(
         # cold fits took ~180 s of a 194 s "Sigma" stage while the tau
         # sweep took 6 s (2026-09-03, runs/DEV/122), and the table
         # could not tell them apart.
-        with timing.section("sigma.rule_plan"):
+        with timing.section("sigma.rule_plan") as _sec_rp:
             plan, geometry = plan_sigma_windows(
                 summaries, branches, omega_grid_ry,
                 regularization_width_ry,
@@ -4224,7 +4231,12 @@ def compute_sigma_c_mpa_omega_grid(
                 support_window_ry=support_window_ry, support_top_ev=support_top_ev)
         quadrature_log.record_sigma_plan(geometry)
         from gw.production_report import log_sigma_rules
-        log_sigma_rules(geometry, omega_grid_ry=omega_grid_ry)
+        log_sigma_rules(
+            geometry,
+            omega_grid_ry=omega_grid_ry,
+            efermi_ev=float(efermi_ry) * RYD_TO_EV,
+            elapsed_s=_sec_rp.elapsed,
+        )
         log.debug(
             f"  MPA windows [box]: "
             f"eta={geometry['eta_ry'] * RYD_TO_EV:.4f} eV, "
@@ -4417,7 +4429,9 @@ def compute_sigma_c_mpa_omega_grid(
                         tau_kernel_factory=(None if owned else
                                             sector_context["tau_kernel"]),
                         tau_capacity=geometry.get("sc_tau_capacity"), omega_grid_ry=grid_ry,
-                        keep_branches=keep_branches, print_fn=print_fn)
+                        keep_branches=keep_branches, print_fn=print_fn,
+                        sector_label=(sector_context.get("sector_label")
+                                      if isinstance(sector_context, dict) else None))
                 except BaseException:
                     if owned:
                         synthesis.close()

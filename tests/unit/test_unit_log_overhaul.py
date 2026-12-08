@@ -1,0 +1,894 @@
+"""Wave 16 log-format & driver audit tests (CPU, fast).
+
+Covers:
+1. Hyphenated & dotted ``GATE <id>`` parsing in ``report_blocks``,
+   ``production_report._legacy_message``, and ``psp.get_dipole_mtxels``
+   (including the live Frontier 6092108 ``GATE rocsolver-eigh-workspace:`` case).
+2. Zero ``[stage ...]`` / ``[EXC]`` plumbing leaks into ``.out`` files on
+   exception in default mode (while live rank stdout retains ``[EXC]`` for
+   teardown/harness diagnostics).
+3. Default vs verbose ``GWProductionReport.timings``: crisp physics stages
+   without internal ``spole bank_setup`` / ``spole other`` / ``bank other`` /
+   ``Sigma census`` clutter, exact wall accounting, exact peak attribution on
+   depth-0 leaf stages, and ``<= 92``-column formatting.
+4. Uniform ``<= 92``-column log formatting and smoke/import checks across all
+   four drivers: ``gw``, ``bse``, ``htransform``, and ``dipole``.
+"""
+
+from __future__ import annotations
+
+import types
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from common import report_blocks as blocks
+from common import timing
+from common.production_report import ProductionReport, _legacy_message
+
+
+class JaxRuntimeError(RuntimeError):
+    """Stand-in matching JAX's exception class name for Frontier 6092108."""
+
+
+def test_hyphenated_and_dotted_gate_ids():
+    # Live Frontier 6092108 regression: hyphenated GATE id must not truncate at '-'.
+    err = JaxRuntimeError(
+        "INVALID_ARGUMENT: GATE rocsolver-eigh-workspace: "
+        "explicit result has 88946432 B, want 88944640"
+    )
+    msg = blocks.message_from_exception(err)
+    assert msg.kind == "ERROR"
+    assert msg.id == "rocsolver-eigh-workspace"
+    assert msg.text == "explicit result has 88946432 B, want 88944640"
+    rendered = blocks.message_lines(msg)
+    assert rendered[0] == (
+        "ERROR    explicit result has 88946432 B, want 88944640            "
+        "[rocsolver-eigh-workspace]"
+    )
+    assert all(len(ln) <= blocks.WIDTH for ln in rendered)
+
+    # Dotted, uppercase-hyphenated, and trailing-period forms.
+    for raw, want_id, want_text in (
+        ("GATE EM-VERTEX-VNL-SETUP: missing projector", "EM-VERTEX-VNL-SETUP", "missing projector"),
+        ("GATE foo.bar-v2_1: bad shape; got: 4; want: 8; fix: resize", "foo.bar-v2_1", "bad shape"),
+        ("Refused by GATE rocsolver-mapped.", "rocsolver-mapped", ""),
+    ):
+        m = blocks.message_from_exception(ValueError(raw))
+        assert m.id == want_id
+        if want_text:
+            assert m.text == want_text
+
+    # _legacy_message (warnings.warn / legacy_print path).
+    wmsg, quiet = _legacy_message(
+        "RuntimeWarning: GATE rocsolver-eigh-workspace: explicit result has 88946432 B"
+    )
+    assert not quiet and wmsg.id == "rocsolver-eigh-workspace"
+    assert wmsg.text == "explicit result has 88946432 B"
+
+
+def test_exception_in_stage_keeps_out_file_pure_and_streams_exc_to_stdout(tmp_path, capsys):
+    from runtime.run_session import RunSession
+
+    runtime = types.SimpleNamespace(process_index=0, facts={})
+    out = tmp_path / "gwjax.out"
+    with pytest.raises(JaxRuntimeError):
+        with RunSession(runtime, "gw", ProductionReport, str(out), stages=(),
+                        driver="gw", purpose="GW quasiparticles"):
+            with timing.manual_stage(2, 4, "Screening", name="gw_jax.screening"):
+                raise JaxRuntimeError(
+                    "INVALID_ARGUMENT: GATE rocsolver-eigh-workspace: "
+                    "explicit result has 88946432 B, want 88944640"
+                )
+    out_lines = out.read_text().splitlines()
+    # Permanent .out stays pure QE/BGW/VASP style: zero internal [stage ...] [EXC] lines.
+    assert not any("[stage " in ln or "[EXC]" in ln for ln in out_lines)
+    assert any(
+        ln == "ERROR    explicit result has 88946432 B, want 88944640            [rocsolver-eigh-workspace]"
+        for ln in out_lines
+    )
+    assert out_lines[-1].startswith("LORRAX gw ERROR ")
+    assert all(len(ln) <= blocks.WIDTH for ln in out_lines if str(tmp_path) not in ln)
+    # Live rank stdout still receives the [EXC] line for harness/teardown diagnostics.
+    stdout_txt = capsys.readouterr().out
+    assert "[stage " in stdout_txt and "[EXC] JaxRuntimeError:" in stdout_txt
+
+
+def test_gw_timing_table_default_clean_physics_vs_verbose_breakdown(tmp_path):
+    from gw.production_report import GWProductionReport, chi_rule_detail_row, chi_rules_header
+
+    def rec(name, path, inclusive, peak_self=None):
+        p_ranks = None if peak_self is None else [peak_self, peak_self * 0.9]
+        return {
+            "name": name, "path": path, "depth": len(path) - 1, "count": 1,
+            "inclusive": float(inclusive), "exclusive": float(inclusive),
+            "peak": peak_self, "peak_self": peak_self, "peak_ranks": p_ranks,
+            "peak_self_ranks": p_ranks, "host": 4e9, "host_rise": 0,
+            "host_ranks": [4e9, 3.5e9], "host_rise_ranks": None,
+        }
+
+    records = [
+        rec("gw_jax.runtime_stack.mesh", ("gw_jax.runtime_stack.mesh",), 1.5, 1e9),
+        rec("gw_jax.imports", ("gw_jax.imports",), 1.0, 1e9),
+        rec("gw_jax.startup", ("gw_jax.startup",), 0.5, 1e9),
+        rec("gw_jax.isdf", ("gw_jax.isdf",), 20.0, 2e9),
+        rec("gw_jax.zeta_fit_chunked", ("gw_jax.isdf", "gw_jax.zeta_fit_chunked"), 14.0, 18e9),
+        rec("gw_jax.V_q_compute", ("gw_jax.isdf", "gw_jax.V_q_compute"), 5.0, 10e9),
+        rec("gw_jax.screening", ("gw_jax.screening",), 40.0, 3e9),
+        rec("spole.bank_setup", ("gw_jax.screening", "spole.bank_setup"), 1.0, 4e9),
+        rec("spole.bank", ("gw_jax.screening", "spole.bank"), 22.0, 6e9),
+        rec("bank.dispatch.sample_dyson", ("gw_jax.screening", "spole.bank", "bank.dispatch.sample_dyson"), 19.0, 25e9),
+        rec("spole.moments", ("gw_jax.screening", "spole.moments"), 4.0, 12e9),
+        rec("spole.constructor", ("gw_jax.screening", "spole.constructor"), 8.0, 20e9),
+        rec("spole.screening_finalize", ("gw_jax.screening", "spole.screening_finalize"), 3.0, 5e9),
+        rec("gw_jax.static_head", ("gw_jax.screening", "gw_jax.static_head"), 1.0, 4e9),
+        rec("gw_jax.sigma", ("gw_jax.sigma",), 30.0, 4e9),
+        rec("sigma.exchange", ("gw_jax.sigma", "sigma.exchange"), 2.0, 6e9),
+        rec("sigma.hartree", ("gw_jax.sigma", "sigma.hartree"), 1.0, 5e9),
+        rec("sigma.rule_plan", ("gw_jax.sigma", "sigma.rule_plan"), 2.0, 4e9),
+        rec("sigma.tau_sweep", ("gw_jax.sigma", "sigma.tau_sweep"), 24.0, 35e9),
+        rec("tau.synthesis_setup", ("gw_jax.sigma", "sigma.tau_sweep", "tau.synthesis_setup"), 3.0, 12e9),
+        rec("sigma.census", ("gw_jax.sigma", "sigma.census"), 1.0, 4e9),
+        rec("gw_jax.kin_ion_load", ("gw_jax.kin_ion_load",), 1.0, 2e9),
+        rec("gw_jax.qp_eigh", ("gw_jax.qp_eigh",), 5.0, 6e9),
+        rec("gw_jax.output", ("gw_jax.output",), 1.0, 2e9),
+    ]
+    runtime = types.SimpleNamespace(process_index=0, facts={})
+
+    def render_timings(debug: bool, *, config=None, recs=records, wall=100.0) -> str:
+        out = tmp_path / f"t_{int(debug)}_{id(config)}.out"
+        rep = GWProductionReport(str(out), runtime=runtime, debug=debug, stdout=lambda *a: None)
+        with patch("lxkit.memory.run", return_value={"budget": 60e9}):
+            rep.timings(recs, wall=wall, config=config)
+        rep.close()
+        return out.read_text()
+
+    default_txt, verbose_txt = render_timings(False), render_timings(True)
+
+    # Default TIMING: crisp, physics-informed stages (wavefunction I/O before zeta,
+    # separate Hartree & exchange, broken-out mode-distinct correlation, head-wing corrections).
+    for expected in (
+        "  setup ", "  ISDF basis and bare Coulomb ",
+        "    wavefunction I/O ", "    fit ISDF basis zeta_q,mu(G) ",
+        "    Coulomb matrix <zeta|V_q|zeta> ",
+        "  Screening ", "    polarizability chi0(z) ",
+        "    pole fit of W(q, omega) ", "    head-wing corrections ",
+        "  Self-energy ", "    bare exchange Sigma_x ", "    Hartree potential V_H ",
+        "    Sigma_c quadrature rules ", "    W(tau) pole synthesis setup ",
+        "    Sigma_c full-freq integration ",
+        "  QP eigensolve + output ", "  total run ",
+        "35.00 GB in Sigma_c full-freq integration",
+    ):
+        assert expected in default_txt, f"missing {expected!r} in:\n{default_txt}"
+    assert default_txt.index("wavefunction I/O") < default_txt.index("fit ISDF basis zeta_q,mu(G)")
+    assert "Dyson / W" not in default_txt and "Hartree + exchange" not in default_txt
+    # Uniform 92-col heading rule and blank-line group separation.
+    default_lines = default_txt.splitlines()
+    assert "-" * blocks.WIDTH in default_lines
+    assert "" in default_lines[default_lines.index("  setup                                      3.00      3.00%        1.00"):
+                               default_lines.index("  total run                                100.00    100.00%       35.00")]
+    for plumbing in (
+        "spole bank_setup", "spole other", "bank other", "spole constructor",
+        "Sigma census", "Sigma rule plan", "runtime bring-up", "other driver work",
+    ):
+        assert plumbing not in default_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in default_lines)
+
+    # Mode-distinct timing labels: GN-PPM and COHSEX must differ clearly from full-frequency.
+    ppm_cfg = types.SimpleNamespace(compute_mode=types.SimpleNamespace(value="gn_ppm"))
+    ppm_recs = [
+        rec("gw_jax.screening", ("gw_jax.screening",), 10.0, 8e9),
+        rec("chi.exec", ("gw_jax.screening", "chi.exec"), 4.0, 7e9),
+        rec("W.exec", ("gw_jax.screening", "W.exec"), 6.0, 8e9),
+        rec("gw_jax.sigma", ("gw_jax.sigma",), 15.0, 9e9),
+        rec("sigma.exchange", ("gw_jax.sigma", "sigma.exchange"), 2.0, 4e9),
+        rec("sigma.hartree", ("gw_jax.sigma", "sigma.hartree"), 1.0, 3e9),
+        rec("sigma.tau_sweep", ("gw_jax.sigma", "sigma.tau_sweep"), 12.0, 9e9),
+    ]
+    ppm_txt = render_timings(False, config=ppm_cfg, recs=ppm_recs, wall=25.0)
+    assert "polarizability chi0 (GN-PPM)" in ppm_txt
+    assert "screened W (GN-PPM)" in ppm_txt
+    assert "Sigma_c GN-PPM freq integration" in ppm_txt
+
+    cohsex_cfg = types.SimpleNamespace(compute_mode=types.SimpleNamespace(value="cohsex"))
+    cohsex_recs = [
+        rec("gw_jax.screening", ("gw_jax.screening",), 10.0, 8e9),
+        rec("chi.exec", ("gw_jax.screening", "chi.exec"), 4.0, 7e9),
+        rec("W.exec", ("gw_jax.screening", "W.exec"), 6.0, 8e9),
+        rec("gw_jax.sigma", ("gw_jax.sigma",), 8.0, 6e9),
+        rec("sigma.hartree", ("gw_jax.sigma", "sigma.hartree"), 2.0, 4e9),
+        rec("sigma.cohsex", ("gw_jax.sigma", "sigma.cohsex"), 6.0, 6e9),
+    ]
+    cohsex_txt = render_timings(False, config=cohsex_cfg, recs=cohsex_recs, wall=18.0)
+    assert "static polarizability chi0(0)" in cohsex_txt
+    assert "static screened W(q, 0)" in cohsex_txt
+    assert "static SX + COH (COHSEX)" in cohsex_txt
+
+    # Lazy static W(0) solve nested under gw_jax.persist_w0 must not double-count Screening wall.
+    p_recs = [
+        rec("gw_jax.screening", ("gw_jax.screening",), 20.0, 10e9),
+        rec("spole.bank", ("gw_jax.screening", "spole.bank"), 10.0, 10e9),
+        rec("spole.constructor", ("gw_jax.screening", "spole.constructor"), 5.0, 8e9),
+        rec("gw_jax.persist_w0", ("gw_jax.screening", "gw_jax.persist_w0"), 5.0, 6e9),
+        rec("chi.exec", ("gw_jax.screening", "gw_jax.persist_w0", "chi.exec"), 2.0, 6e9),
+        rec("W.exec", ("gw_jax.screening", "gw_jax.persist_w0", "W.exec"), 2.0, 6e9),
+    ]
+    p_txt = render_timings(False, recs=p_recs, wall=20.0)
+    assert "  Screening                                 20.00    100.00%" in p_txt
+    assert "static W(0) persist (BSE)" in p_txt
+
+    # Verbose TIMING: retains full developer sub-timers.
+    for detailed in ("spole bank_setup", "bank dispatch.sample_dyson", "bank other",
+                     "spole constructor", "Sigma census", "runtime bring-up"):
+        assert detailed in verbose_txt
+
+    # chi0 rules table fits <= 92 cols even with Gauss-Legendre under stage indent (6 + 15).
+    line_row = chi_rule_detail_row(
+        {"kind": "line", "varpi_ry": 0.05, "freq_max_ry": 1.5, "points": 12,
+         "nodes": 8, "sweeps": 1, "target": 1e-6}
+    )
+    assert 6 + 15 + len(chi_rules_header()) <= blocks.WIDTH
+    assert 6 + 15 + len(line_row) <= blocks.WIDTH
+
+
+def test_bse_htransform_dipole_smoke_and_width(tmp_path):
+    """Smoke/import + <= 92-column format checks for bse, htransform, and dipole."""
+    import importlib
+    import runtime as rt_mod
+    from bandstructure.production_report import HTransformProductionReport
+    from bse.report_lines import bse_results_lines
+    from common.preprocessing_output import PreprocessingProductionReport, dipole_result_rows
+
+    rt_stub = types.SimpleNamespace(
+        process_index=0, mesh=None,
+        facts={"process_count": 1, "n_devices": 1, "n_local_devices": 1, "backend": "cpu"},
+    )
+    with patch.object(rt_mod, "initialize_communicator_stack", return_value=rt_stub):
+        htransform = importlib.import_module("bandstructure.htransform")
+        bse_jax = importlib.import_module("bse.bse_jax")
+        dipole_mod = importlib.import_module("psp.get_dipole_mtxels")
+
+    # 1. BSE: settings_rows + results table stay <= 92 cols; schema defaults preserved.
+    p = bse_jax._settings_parser()
+    assert p.get_default("solver") == "davidson"
+    assert p.get_default("davidson_precond") == "exact"
+    assert p.get_default("tda") is True and p.get_default("bse") is True
+    args = p.parse_args([])
+    args.kernel_name, args.kernel_label = "singlet", "D + 2 V - W"
+    bse_lines = (
+        blocks.settings_lines(bse_jax.settings_rows(args, source=lambda *_: "default"))
+        + bse_results_lines(
+            np.linspace(1.5, 4.0, 25),
+            gap=(2.2, 1, "QP"),
+            dipoles=np.ones((25, 3), dtype=np.complex128),
+            n_k=8,
+            eigenvectors="eigenvectors.h5, 10 states with <0|r|S>",
+            roots_file="eigenvalues_b1.dat .. _b3.dat",
+            trim=True,
+        )
+    )
+    assert all(len(ln) <= blocks.WIDTH for ln in bse_lines)
+
+    # 2. htransform: report output stays <= 92 cols.
+    ht_out = tmp_path / "ht.out"
+    ht_rep = HTransformProductionReport(str(ht_out), runtime=rt_stub, debug=False, stdout=lambda *a: None)
+    ht_rep.begin(input_file=str(tmp_path / "in"), output_file=str(tmp_path / "b.dat"),
+                 energy_source="the WFN's eigenvalues")
+    ht_rep.devices(mesh_role="basis axes X x Y")
+    ht_rep.results(
+        result={"band_start": 0, "nb_keep": 4, "nb_fit": 6,
+                "energies_sorted": np.linspace(-0.2, 0.3, 12).reshape(3, 4)},
+        enk_sigma_ry=np.linspace(-0.2, 0.4, 18).reshape(6, 3),
+        n_val=2, energy_source="the WFN's eigenvalues", written="bandstructure.dat",
+    )
+    ht_rep.timings([], wall=2.0)
+    ht_rep.finish(wall=2.0)
+    assert all(len(ln) <= blocks.WIDTH for ln in ht_out.read_text().splitlines()
+               if str(tmp_path) not in ln)
+    assert callable(htransform.write_bands_to_file)
+
+    # 3. dipole: hyphenated GATE id in _note_parallel_transport_dropped + <= 92-col report.
+    d_args = types.SimpleNamespace(parallel_transport_gamma_only=False)
+    dipole_mod._note_parallel_transport_dropped(
+        d_args, "GATE pt-collapsed-axis-cut: density too large. Fix: shift origin."
+    )
+    assert d_args.parallel_transport_dropped == "pt-collapsed-axis-cut"
+    dip_out = tmp_path / "dipole.out"
+    dip_rep = PreprocessingProductionReport(str(dip_out), runtime=rt_stub, debug=False,
+                                            stdout=lambda *a: None, driver="dipole",
+                                            purpose="dipole and velocity preprocessing")
+    dip_rep.begin(input_file=str(tmp_path / "in"))
+    dip_rep.devices(mesh_role="band-matrix axes X x Y")
+    dip_rep.settings((
+        blocks.Setting("velocity", "p + i[V_NL, r]", "default",
+                       "q = 0 Cartesian velocity i[H, r] stored in dipole.h5"),
+        blocks.Setting("--vnl-mode", "analytic", "default", "analytic derivative of V_NL"),
+    ))
+    dip_rep.results(dipole_result_rows(
+        out_name="dipole.h5", bands="1-20", nk=8,
+        velocity="p + i[V_NL, r] = i[H, r]; analytic V_NL derivative",
+        vnl="j-resolved, from QE <spinorbit>",
+    ))
+    dip_rep.timings([("q=0 velocity", 1.5, 4e9)], wall=2.0)
+    dip_rep.finish(wall=2.0)
+    assert all(len(ln) <= blocks.WIDTH for ln in dip_out.read_text().splitlines()
+               if str(tmp_path) not in ln)
+
+
+def test_universal_memory_plan_decimal_gb_and_oom_warnings():
+    """All 7 driver MEMORY PLAN builders use decimal GB, honor 3 GiB threshold, and warn on OOM."""
+    from common import memory_plan as mp
+
+    rt = types.SimpleNamespace(facts={
+        "backend": "gpu", "mesh_shape": (2, 2),
+        "device_memory": {"budget": 31.47e9, "reservation": 35.0e9, "total": 42.4e9},
+    })
+    b, lim, tot, bk, mesh = mp.device_memory_limits(rt)
+    assert (b, lim, tot, bk, mesh) == (31.47e9, 35.0e9, 42.4e9, "CUDA", (2, 2))
+    assert mp._single_dist_bytes() >= 3 * (1 << 30) - 1
+
+    plans = [
+        mp.build_gw_memory_plan(
+            nk=16, nq_irr=6, nb_sigma=40, nb_chi=200, n_mu=400, nspinor=2,
+            mesh_shape=(2, 2), budget_bytes=31.47e9, limit_bytes=35.0e9,
+            total_bytes=42.4e9, backend="GPU", linalg="auto",
+        ),
+        mp.build_htransform_memory_plan(
+            nk_coarse=16, nb_fit=24, nspinor=2, n_nodes=256, nk_target=49,
+            fft_points=32 * 32 * 96, mesh_shape=(2, 2), budget_bytes=31.47e9,
+            limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_bse_memory_plan(
+            nk_bse=16, n_val=8, n_cond=8, n_mu=400, nspinor=2,
+            mesh_shape=(2, 2), budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_exciton_bands_memory_plan(
+            nk_bse=16, nk_coarse=16, n_val=8, n_cond=8, n_mu=400, nspinor=2,
+            n_q_path=49, vq_mode="interp", mesh_shape=(2, 2),
+            budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_kmeans_memory_plan(
+            nk_tot=16, nb_window=100, nspinor=2, ngkmax=2000, fft_points=32 * 32 * 96,
+            n_centroids=400, oversample=3.0, refine=True, mesh_shape=(2, 2),
+            budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_kin_ion_memory_plan(
+            nk_irr=6, nb=40, nspinor=2, ngkmax=2000, fft_points=32 * 32 * 96,
+            mesh_shape=(2, 2), budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_dipole_memory_plan(
+            nk_full=16, nk_irr=6, nb_head=100, nspinor=2, ngkmax=2000,
+            with_finite_q=True, with_parallel_transport=True, mesh_shape=(2, 2),
+            budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+    ]
+    for plan in plans:
+        for verbose in (False, True):
+            lines = mp.memory_plan_lines(plan, verbose=verbose)
+            assert lines and all(len(ln) <= blocks.WIDTH for ln in lines), plan.driver
+            assert all("GiB" not in ln for ln in lines), plan.driver
+
+    # Trigger > limit OOM warning with min square P recommendation.
+    huge_plan = mp.build_bse_memory_plan(
+        nk_bse=64, n_val=16, n_cond=16, n_mu=12000, nspinor=2,
+        mesh_shape=(1, 1), budget_bytes=30e9, limit_bytes=36e9, backend="GPU",
+    )
+    warn = mp.memory_plan_warning(huge_plan)
+    assert warn is not None and warn.id == "estimated_memory_over_limit"
+    assert huge_plan.min_square_p is not None and huge_plan.min_square_p >= 4
+    assert f"P = {huge_plan.min_square_p}" in (warn.fix or "")
+
+
+def test_bse_exb_kmeans_invariants_and_zero_banned_jargon():
+    """Verify BSE, exciton_bands, kmeans helpers: <= 92 cols, zero banned jargon."""
+    from bse import report_lines as bse_rl
+    from centroid import production_output as km_po
+
+    bse_args = types.SimpleNamespace(
+        tda=False, rpa=False, bse=True, full_bse_solver="dense",
+        full_bse_instability="refuse", kernel_name="spinor", kernel_label="D + V - W",
+        davidson_precond="exact", davidson_tol_mev=0.01, davidson_margin=8,
+        max_lanczos_iter=None, n_val=8, n_cond=8, n_eig=10,
+        band_degeneracy="strict", degeneracy_tol_ry=7.35e-5,
+        write_eigs=-1, haydock_iter=0, haydock_eta_ev=0.1,
+        dipole=None, qp_rotations=None, eqp="eqp1.dat",
+    )
+    bse_lines = blocks.kv_lines(bse_rl.bse_method_rows(bse_args))
+    bse_text = "\n".join(bse_lines)
+    assert "Davidson" not in bse_text
+    assert all(len(ln) <= blocks.WIDTH for ln in bse_lines)
+
+    q_summary = bse_rl.qpath_label_string(["G", "M", "K", "G"], 49)
+    assert q_summary == "G-M-K-G (49 Q-points)"
+    exb_args = types.SimpleNamespace(
+        full_bse=False, full_solver="davidson", full_instability="refuse",
+        vq_mode="interp", refit_window="zeta", cert_grade="reference",
+        davidson_precond="bare", davidson_tol_mev=0.01, solver="davidson",
+        max_iter=None, w_coarse_grid=None, eqp="eqp1.dat",
+        n_val=6, n_cond=6, n_eig=8, q_per_segment=16,
+        band_degeneracy="strict", degeneracy_tol_ry=7.35e-5,
+    )
+    exb_lines = (
+        blocks.kv_lines(bse_rl.exb_method_rows(exb_args, qpath_summary=q_summary))
+        + blocks.parameters_lines(bse_rl.exb_parameter_rows(exb_args, source=lambda *_: "default"))
+        + bse_rl.path_node_lines(np.zeros((49, 3)), [0, 16, 32, 48], ["G", "M", "K", "G"])
+        + bse_rl.exciton_band_table(np.ones((49, 4)), np.zeros((49, 3)), [0, 16, 32, 48], ["G", "M", "K", "G"])
+    )
+    exb_text = "\n".join(exb_lines)
+    assert "bare diagonal" in exb_text
+    assert "--cert-grade" not in exb_text
+    assert "nodes" not in exb_text.lower()
+    assert "provenance" not in exb_text.lower()
+    assert all(len(ln) <= blocks.WIDTH for ln in exb_lines)
+
+    # kmeans compact parameters + count rule
+    km_args = types.SimpleNamespace(
+        n_centroids="auto", n_centroids_default=True, oversample=3.0,
+        density_mode="scalar", seed=0, fit_window=None, input="gw.in",
+        no_symmetries=False, weight_power=5.0 / 6.0, sketch_rows=0,
+        sketch_block=0, sketch_gamma=0.7, tolerance=5, refine="coulomb", start="density",
+        starts=0,
+    )
+    km_lines = blocks.parameters_lines(km_po.kmeans_parameter_rows(
+        km_args, source=lambda *_: "default", n_centroids_resolved=269,
+        windows=((0, 16), (0, 52)), refine_resolved="coulomb", start_resolved="density",
+    ))
+    km_txt = "\n".join(km_lines)
+    assert "269 (auto)" in km_txt and "sketch_rows" not in km_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in km_lines)
+
+
+def test_gw_modes_quadrature_and_sanity_warning_classification(tmp_path):
+    """Verify GW ladder/SC/metal/bispinor reports, chi0 rule tracking, and sanity warnings."""
+    from common.production_report import _legacy_message
+    from gw import quadrature_log
+    from gw.production_report import GWProductionReport, metal_results_lines
+
+    # 1. Per-key chi0 rule tracking (GN-PPM probe rule after static rule).
+    quadrature_log.reset()
+    q_static = types.SimpleNamespace(x_min=0.05, x_max=50.0, node_count=8, max_error=1e-7,
+                                     provenance="minimax CERTIFIED")
+    quadrature_log.record_minimax("static", q_static, target=1e-6)
+    assert len(quadrature_log.unshown_chi_rules()) == 1
+    quadrature_log.mark_chi_shown([k for k, _ in quadrature_log.unshown_chi_rules()])
+    assert quadrature_log.unshown_chi_rules() == []
+    q_probe = types.SimpleNamespace(x_min=0.05, x_max=50.0, node_count=10, max_error=1e-7,
+                                    provenance="minimax CERTIFIED")
+    quadrature_log.record_minimax("imag", q_probe, target=1e-6, omega_ry=1.0)
+    unshown = quadrature_log.unshown_chi_rules()
+    assert len(unshown) == 1 and unshown[0][1]["kind"] == "imag"
+    quadrature_log.reset()
+
+    # 2. Metal RESULTS table renders cleanly within 92 cols without bogus gap.
+    m_lines = metal_results_lines(
+        [
+            ("DFT (WFN.h5)", np.array([[-1.0, 0.05, 1.2], [-0.8, -0.05, 1.4]]), 0, None),
+            ("G0W0", np.array([[-1.2, 0.02, 1.6], [-0.9, -0.08, 1.8]]), 0, None),
+        ],
+        ef_ev=5.42,
+    )
+    m_txt = "\n".join(m_lines)
+    assert "metal" in m_txt and "E_F = 5.42000 eV" in m_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in m_lines)
+
+    # 3. common.sanity failures map to structured IDs (never WARNING [unclassified]).
+    for raw, expected_id in (
+        ("*** LORRAX SANITY FAILURE: V_q contains 2 non-finite entries of 100 ***", "nonfinite_tensor"),
+        ("*** LORRAX SANITY FAILURE: W_q is NOT Hermitian: max|W-W^H|=1.2e-2 ***", "hermiticity_violation"),
+        ("*** LORRAX SANITY FAILURE: W_q violates q<->-q conjugate reciprocity: err=3e-2 ***", "q_reciprocity_violation"),
+    ):
+        msg, _ = _legacy_message(raw)
+        assert msg.id == expected_id and msg.id != "unclassified"
+
+    # 4. GW ladder & SC timings split cleanly without double-counting persist_w0.
+    def rec(name, path, inc, peak):
+        return {"name": name, "path": path, "inclusive": inc, "self": inc, "peak_self": peak}
+
+    lad_cfg = types.SimpleNamespace(
+        compute_mode=types.SimpleNamespace(value="mpa"),
+        screening_diagrams=types.SimpleNamespace(value="w_bse"),
+    )
+    lad_recs = [
+        rec("gw_jax.screening", ("gw_jax.screening",), 30.0, 12e9),
+        rec("gw_jax.w_ladder", ("gw_jax.screening", "gw_jax.w_ladder"), 18.0, 12e9),
+        rec("gw_jax.ladder_head_fit", ("gw_jax.screening", "gw_jax.ladder_head_fit"), 2.0, 4e9),
+        rec("gw_jax.persist_ladder_w0", ("gw_jax.screening", "gw_jax.persist_ladder_w0"), 1.0, 3e9),
+    ]
+    out = tmp_path / "lad.out"
+    rep = GWProductionReport(str(out), runtime=types.SimpleNamespace(process_index=0, facts={}),
+                             debug=False, stdout=lambda *a: None)
+    with patch("lxkit.memory.run", return_value={"budget": 60e9}):
+        rep.timings(lad_recs, wall=30.0, config=lad_cfg)
+    rep.close()
+    lad_txt = out.read_text()
+    assert "BSE ladder W(q, z) GMRES" in lad_txt
+    assert "ladder head fit" in lad_txt
+    assert "ladder W0_ladder persist" in lad_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in lad_txt.splitlines())
+
+
+def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
+    """Verify Pass 2 upgrades: 3-15 line default MEMORY PLAN, accurate MPA/CD/head METHOD,
+    BAND WINDOWS logical clipping + requested val, BSE bright-dark onset, and clean vocab."""
+    from common import memory_plan as mp
+    from common.preprocessing_output import kin_ion_result_rows
+    from bse import report_lines as bse_rl
+    from gw.production_report import band_window_lines, method_rows
+    from gw import sc_report
+
+    # 1. Every driver default MEMORY PLAN has 3..15 lines with per-stage peak table & <= 92 cols.
+    plans = [
+        mp.build_gw_memory_plan(nk=64, nq_irr=10, nb_sigma=32, nb_chi=200, n_mu=800,
+                                nspinor=2, mesh_shape=(2, 2), budget_bytes=31.47e9,
+                                limit_bytes=35.0e9, total_bytes=42.4e9),
+        mp.build_htransform_memory_plan(nk_coarse=64, nb_fit=24, nspinor=2, n_nodes=200,
+                                        nk_target=49, fft_points=64**3, mesh_shape=(2, 2),
+                                        budget_bytes=31.47e9),
+        mp.build_bse_memory_plan(nk_bse=64, n_val=8, n_cond=8, n_mu=800, nspinor=2,
+                                 mesh_shape=(2, 2), budget_bytes=31.47e9),
+        mp.build_exciton_bands_memory_plan(nk_bse=64, nk_coarse=64, n_val=6, n_cond=6, n_mu=800,
+                                           nspinor=2, n_q_path=49, mesh_shape=(2, 2),
+                                           budget_bytes=31.47e9),
+        mp.build_kmeans_memory_plan(nk_tot=64, nb_window=200, nspinor=2, ngkmax=10000,
+                                    fft_points=64**3, n_centroids=800, refine=True,
+                                    mesh_shape=(2, 2), budget_bytes=31.47e9),
+        mp.build_kin_ion_memory_plan(nk_irr=10, nb=100, nspinor=2, ngkmax=10000,
+                                     fft_points=64**3, mesh_shape=(2, 2), budget_bytes=31.47e9),
+        mp.build_dipole_memory_plan(nk_full=64, nk_irr=10, nb_head=200, nspinor=2, ngkmax=10000,
+                                    with_parallel_transport=True, nb_pt=100,
+                                    mesh_shape=(2, 2), budget_bytes=31.47e9),
+    ]
+    for plan in plans:
+        lines = mp.memory_plan_lines(plan, verbose=False)
+        assert 3 <= len(lines) <= 15, f"{plan.driver}: {len(lines)} lines"
+        txt = "\n".join(lines)
+        assert "Est Peak" in txt and "% Budget" in txt and "Main Allocation" in txt
+        assert "O(1)" not in txt and "O(sqrt(P))" not in txt
+        assert all(len(ln) <= blocks.WIDTH for ln in lines)
+
+    # Streamed scratch disk line appears when tangential bank streams to disk.
+    gw_disk = mp.build_gw_memory_plan(
+        nk=64, nq_irr=10, nb_sigma=32, nb_chi=200, n_mu=4000, nspinor=2,
+        mesh_shape=(2, 2), budget_bytes=31.47e9, streamed_bank_samples=24,
+    )
+    gw_disk_txt = "\n".join(mp.memory_plan_lines(gw_disk, verbose=False))
+    assert "scratch disk" in gw_disk_txt and "streamed chi0/W bank" in gw_disk_txt
+
+    # 2. METHOD is terse QE-style, accurately distinguishes MPA/CD/tangential, and drops CC/TT jargon.
+    def _mk_cfg(mode_v, freq_int="pole_model", sys_dim=3, diagrams="w_rpa"):
+        return types.SimpleNamespace(
+            compute_mode=types.SimpleNamespace(value=mode_v, needs_screening=(mode_v != "x_only"), is_pole_route=True),
+            qp_solver=types.SimpleNamespace(value="one_shot_dft"),
+            screening=types.SimpleNamespace(diagrams=types.SimpleNamespace(value=diagrams), source="compute"),
+            head=types.SimpleNamespace(
+                correction=types.SimpleNamespace(value="full" if freq_int != "contour_deformation" else "off"),
+                wcoul0_source="s_tensor", dense_file="", head_minibz_average=False,
+                mc_average_vcoul_body=True, mc_average_placement="off",
+                vhead=None, whead_0freq=None, whead_imfreq=None,
+            ),
+            sigma=types.SimpleNamespace(frequency_integration=freq_int),
+            ppm=types.SimpleNamespace(omega_p=1.0),
+            sys_dim=sys_dim, bispinor=False, paths=types.SimpleNamespace(hubbard_input=None),
+            write_restart_tensors=False,
+        )
+
+    mpa_m = dict(method_rows(_mk_cfg("mpa")))
+    assert mpa_m["calculation"] == "G0W0 (MPA)"
+    assert mpa_m["QP Hamiltonian"] == "Hermitianized full-matrix H(QP)"
+    assert "double-parallel MPA" in mpa_m["screening"]
+    assert "tangential" not in mpa_m["screening"]
+    assert "3D mini-BZ MC avg" in mpa_m["q!=0 Coulomb"]
+    cd_m = dict(method_rows(_mk_cfg("mpa", freq_int="contour_deformation")))
+    assert cd_m["calculation"] == "G0W0 (contour-deformation)" and "tangential" not in cd_m["screening"]
+    lad_m = dict(method_rows(_mk_cfg("tangential", sys_dim=2, diagrams="w_bse")))
+    assert lad_m["q->0 head"] == "micro-reducible resolvent (dipole.h5)"
+    assert lad_m["q!=0 Coulomb"] == "2D truncated"
+    assert blocks.galerkin_overlap_text(0.0024) == "99.76% fidelity"
+    assert blocks.galerkin_overlap_text(1e-5) == ">99.99% fidelity"
+
+    # Four-current table uses plain physics labels, never CC/CT+TC/TT.
+    from gw.production_report import lorentz_sector_lines
+    lor_txt = "\n".join(lorentz_sector_lines(sigma_lorentz_diag_skn_ry=np.ones((3, 2, 4)) * 0.01))
+    assert "charge" in lor_txt and "charge-current" in lor_txt and "transverse" in lor_txt
+    assert "(CC)" not in lor_txt and "(TT)" not in lor_txt
+
+    # 3. BAND WINDOWS clips padded zeta_ranges to b4_logical and reports requested val when b1 > 0.
+    bs = types.SimpleNamespace(b0=0, b1=10, b2=20, b3=30, b4=104, b4_logical=100, b4_chi=104, b4_sigma=104)
+    bw_txt = "\n".join(band_window_lines(bs, ((0, 30), (0, 104))))
+    assert "[1:30] x [1:100]" in bw_txt and "[1:104]" not in bw_txt
+    assert "requested val" in bw_txt and "[11:20]" in bw_txt and "incl. deep [1:10]" in bw_txt
+
+    # 4. BSE bright-dark optical onset & exciton_bands bandwidth / nonanalytic Q->0.
+    dip = np.ones((4, 3), dtype=np.complex128)
+    dip[0] = 0.0
+    bse_res = "\n".join(bse_rl.bse_results_lines(np.array([1.50, 1.55, 1.60, 1.70]), dipoles=dip, n_k=8))
+    assert "optical onset" in bse_res and "bright-dark split +50.00 meV" in bse_res
+    exb_res = "\n".join(bse_rl.exciton_band_results_lines(
+        np.array([[1.5, 1.6], [1.8, 1.9]]), np.array([[0, 0, 0], [0.5, 0, 0]]),
+        [0, 1], ["G", "M"], hermiticity="ok", certificate="not applicable", files="exb.dat",
+        band_window="6v x 8c (widened from 6v x 6c for multiplet closure)",
+    ))
+    assert "S1 bandwidth" in exb_res and "refit check" not in exb_res and "widened from 6v x 6c" in exb_res
+
+    # 5. SC convergence uses 'protected (QP) bands' + ||f|| meV + map velocity/scissor/gain; kin_ion uses 'IBZ k'.
+    run = sc_report.SCRun()
+    mf = run.map(1)
+    mf.input = "DFT states"; mf.max_abs_ev = 0.01; mf.rms_ev = 0.004; mf.cutoff_ev = 0.005
+    mf.n_bands = 16; mf.gap_ev = 2.5; mf.wall_s = 10.0; mf.matrix_residual_mev = 12.5
+    mf.head_velocity_shares = "p 81.4%, V_NL 14.2%, Sigma 4.4%; link bound 1.18e-03"
+    mf.tail_scissor_summary = "beta = +0.620 eV (alpha = 1.000, 16 bands, RMSE 18.4 meV)"
+    mf.map_gain = 0.214
+    mrows = dict(sc_report.map_result_rows(mf))
+    assert "p 81.4%" in mrows["head velocity"] and "beta = +0.620 eV" in mrows["tail scissor"]
+    assert "contracting" in mrows["map gain"]
+    sc_txt = "\n".join(v for _, v in sc_report.convergence_lines(run))
+    assert "protected (QP) bands" in sc_txt and "non-scissored" not in sc_txt and "||f|| meV" in sc_txt
+    ki_txt = "\n".join(f"{k} {v}" for k, v in kin_ion_result_rows(
+        out_name="kin_ion.h5", bands="1-20", nk_stored=10, nk_full=64, soc="j-resolved",
+        degeneracy=None, hermiticity=1e-15, diag_span_ev=(-20.0, 5.0),
+    ))
+    assert "IBZ k" in ki_txt and "star-wedge" not in ki_txt and "Hermiticity" in ki_txt
+
+
+def test_upfront_input_preflight_fail_fast_and_table(tmp_path):
+    """Verify upfront INPUT FILES preflight catches missing/band-deficient inputs cleanly."""
+    import h5py
+    import pytest
+    from common.input_preflight import (
+        InputFileSpec,
+        input_files_table_lines,
+        validate_input_files,
+    )
+
+    # 1. Missing dipole.h5 fails fast with actionable GATE naming psp.get_dipole_mtxels.
+    with pytest.raises(ValueError, match=r"GATE input_file_missing.*psp\.get_dipole_mtxels"):
+        validate_input_files(
+            [InputFileSpec("dipole matrix elements", str(tmp_path / "dipole.h5"), kind="dipole")],
+            strict=True, collective=False,
+        )
+
+    # 2. Missing eqp1.dat fails fast naming GWJAX.
+    with pytest.raises(ValueError, match=r"GATE input_file_missing.*GWJAX"):
+        validate_input_files(
+            [InputFileSpec("QP corrections", str(tmp_path / "eqp1.dat"), kind="eqp")],
+            strict=True, collective=False,
+        )
+
+    # 3. Band-deficient dipole.h5, kin_ion.h5, and eqp1.dat refuse with GATE input_bands_insufficient.
+    dip = tmp_path / "dipole.h5"
+    with h5py.File(dip, "w") as fh:
+        fh.attrs["prov_nspinor"] = 2
+        fh.create_dataset("band_energies", data=np.zeros((8, 12)))
+        ds = fh.create_dataset("dipole_cart", shape=(3, 4, 12, 12), dtype=np.uint8)
+        ds.attrs["k_storage"] = "ibz"
+    with pytest.raises(ValueError, match=r"GATE input_bands_insufficient.*12 bands.*20"):
+        validate_input_files(
+            [InputFileSpec("dipole matrix elements", str(dip), kind="dipole",
+                           min_bands=20, expected_nk=8, expected_nspinor=2)],
+            strict=True, collective=False,
+        )
+
+    ki = tmp_path / "kin_ion.h5"
+    with h5py.File(ki, "w") as fh:
+        ds = fh.create_dataset("kin_ion", shape=(4, 10, 10), dtype=np.uint8)
+        ds.attrs["nk"] = 8
+        ds.attrs["nrk"] = 4
+        ds.attrs["nb"] = 10
+        ds.attrs["nspinor"] = 2
+    with pytest.raises(ValueError, match=r"GATE input_bands_insufficient.*10 bands.*16"):
+        validate_input_files(
+            [InputFileSpec("mean-field H0", str(ki), kind="kin_ion",
+                           min_bands=16, expected_nk=8, expected_nspinor=2)],
+            strict=True, collective=False,
+        )
+
+    eqp = tmp_path / "eqp1.dat"
+    eqp.write_text("  0.0 0.0 0.0 4\n  1 5 -1.0 -1.2\n  1 6 -0.5 -0.6\n  1 7 0.5 0.9\n  1 8 1.0 1.4\n")
+    with pytest.raises(ValueError, match=r"GATE input_bands_insufficient.*band 8.*12"):
+        validate_input_files(
+            [InputFileSpec("QP corrections", str(eqp), kind="eqp", min_bands=12)],
+            strict=True, collective=False,
+        )
+
+    # 4. Valid inputs return structured rows rendering <= 92 cols with zero truncation.
+    deck = tmp_path / "bse.in"
+    deck.write_text("[cohsex]\n")
+    cent = tmp_path / "centroids.txt"
+    cent.write_text("0.1 0.2 0.3\n" * 24)
+    rows = validate_input_files([
+        InputFileSpec("input deck", str(deck), kind="deck"),
+        InputFileSpec("ISDF centroids", str(cent), kind="centroids"),
+        InputFileSpec("dipole matrix elements", str(dip), kind="dipole",
+                      min_bands=12, expected_nk=8, expected_nspinor=2),
+        InputFileSpec("mean-field H0", str(ki), kind="kin_ion",
+                      min_bands=10, expected_nk=8, expected_nspinor=2),
+        InputFileSpec("QP corrections", str(eqp), kind="eqp", min_bands=8, expected_nk=8),
+    ], strict=True, collective=False)
+    assert len(rows) == 5
+    tbl = input_files_table_lines(rows)
+    assert tbl and all(len(ln) <= blocks.WIDTH for ln in tbl)
+    assert any("24 sites" in ln for ln in tbl)
+    assert any("bands [5:8]" in ln for ln in tbl)
+
+
+def test_davidson_progress_bar_real_cpu_solve():
+    """Real CPU Davidson solve emits framed progress bar <= 92 cols & preserves plan reuse."""
+    import logging
+    import jax.numpy as jnp
+    from solvers.davidson import CONVERGED, LAST_RUN, davidson
+
+    n = 48
+    diag = jnp.linspace(0.5, 4.0, n, dtype=jnp.float64)
+    rng = np.random.default_rng(7)
+    off = 0.05 * (rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))
+    H = jnp.asarray(np.diag(np.asarray(diag)) + 0.5 * (off + off.conj().T), dtype=jnp.complex128)
+
+    def apply_H(data, V):
+        return V @ data["H"].T
+
+    def precond(data, r, evals):
+        denom = data["diag"][None, :] - evals[:, None]
+        denom = jnp.where(jnp.abs(denom) < 1e-2, 1e-2, denom)
+        return r / denom
+
+    X0 = jnp.eye(3, n, dtype=jnp.complex128)
+    payload = {"H": H, "diag": diag}
+
+    records: list[str] = []
+
+    class _Cap(logging.Handler):
+        def emit(self, rec):
+            records.append(rec.getMessage())
+
+    plog = logging.getLogger("lorrax.progress")
+    cap = _Cap()
+    old_level = plog.level
+    plog.setLevel(logging.INFO)
+    plog.addHandler(cap)
+    try:
+        ev1, _ = davidson(
+            apply_H, n_eig=3, precond_fn=precond, X0=X0, data=payload,
+            max_iter=30, tol=1e-6, plan_key=("test_progress_cpu", n, 3),
+            progress_title="Davidson iterative diagonalization",
+            residual_scale=13605.693, residual_unit="meV",
+        )
+        conv1 = (LAST_RUN.get("status") == CONVERGED)
+        # Second call reuses the cached DavidsonPlan with a swapped progress callback.
+        ev2, _ = davidson(
+            apply_H, n_eig=3, precond_fn=precond, X0=X0, data=payload,
+            max_iter=30, tol=1e-6, plan_key=("test_progress_cpu", n, 3),
+            progress_title="Davidson second pass",
+            residual_scale=13605.693, residual_unit="meV",
+        )
+        conv2 = (LAST_RUN.get("status") == CONVERGED)
+        # No-progress call stays identical numerically.
+        ev3, _ = davidson(
+            apply_H, n_eig=3, precond_fn=precond, X0=X0, data=payload,
+            max_iter=30, tol=1e-6,
+        )
+    finally:
+        plog.removeHandler(cap)
+        plog.setLevel(old_level)
+
+    assert conv1 and conv2
+    assert np.allclose(np.asarray(ev1), np.asarray(ev3), atol=1e-10)
+    assert np.allclose(np.asarray(ev2), np.asarray(ev3), atol=1e-10)
+    assert any("Starting Davidson iterative diagonalization" in ln for ln in records)
+    assert any("Completed Davidson iterative diagonalization" in ln for ln in records)
+    assert any("Starting Davidson second pass" in ln for ln in records)
+    assert any("eigenstates converged" in ln and "|" in ln and "%" in ln for ln in records)
+    assert not any("res " in ln for ln in records)
+    assert all(len(ln) <= blocks.WIDTH for ln in records), [ln for ln in records if len(ln) > blocks.WIDTH]
+
+
+def test_bse_overhaul_method_six_states_and_shared_htransform_card(capsys):
+    """Verify BSE METHOD, 6-state RESULTS trim, and shared BSE/exb H-transform card."""
+    from bse import report_lines as bse_rl
+
+    args = types.SimpleNamespace(
+        tda=True, rpa=False, bse=True, full_bse_solver="davidson",
+        full_bse_instability="refuse", kernel_name="spinor", kernel_label="D + V - W",
+        davidson_precond="exact", davidson_tol_mev=0.01, davidson_margin=8,
+        max_lanczos_iter=None, n_val=8, n_cond=8, n_eig=12,
+        band_degeneracy="strict", degeneracy_tol_ry=7.35e-5, write_eigs=12,
+        haydock_iter=0, haydock_eta_ev=0.1, lorentzian_broadening=False,
+        dipole="dipole.h5", qp_rotations=None, eqp="eqp1.dat",
+    )
+    m = dict(bse_rl.bse_method_rows(args, kgrid_coarse=(8, 8, 1), kgrid_fine="16 16 1"))
+    assert m["calculation"] == "BSE in the Tamm-Dancoff approximation"
+    assert "kernel spinor" not in m["calculation"].lower()
+    assert m["interpolation"] == "8x8x1 -> 16x16x1 via H-transform (Wu et al., 2025)"
+    assert m["solver"] == "Davidson iterative diagonalization"
+    assert m["band window"] == "8v x 8c"
+    assert m["fine k-grid"] == "16x16x1 unshifted, shift (0.00, 0.00, 0.00)"
+    assert m["eigenvalues"] == "12 (write 12 eigenvectors)"
+
+    # RESULTS trim shows only first 6 states.
+    res_lines = bse_rl.bse_results_lines(
+        np.linspace(1.5, 2.5, 12), gap=(2.6, 1, "QP"),
+        dipoles=np.ones((12, 3), dtype=np.complex128), n_k=64,
+        roots_file="eigenvalues_b1.dat", trim=True,
+    )
+    res_txt = "\n".join(res_lines)
+    assert "S006" in res_txt and "S007" not in res_txt
+    assert "first 6 of 12 eigenstates" in res_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in res_lines)
+
+    # Shared abbreviated H-transform card matches between BSE and exciton_bands.
+    capsys.readouterr()
+    bse_rl.emit_bse_htransform_card(
+        coarse_grid=(8, 8, 1),
+        coarse_shift=(0.0, 0.0, 0.0),
+        fine_grid=(16, 16, 1),
+        fine_shift=(0.0, 0.0, 0.0),
+        rank_records=({"method": "kmeans_nodes", "nodes": 792, "centroids": 4512,
+                       "retained_rank": 1584, "orbits": 66, "stacked_states": 2304,
+                       "metric_eps": 2.4e-3, "zero_weight_nodes": 0},),
+        quality_records=({"outer_shell_l2_fraction": 0.008, "outer_shell_max_over_r0": 0.002,
+                          "row_isometry_max": 1.1e-14},),
+        elapsed_s=6.4,
+    )
+    card_txt = capsys.readouterr().out
+    emitted = [ln for ln in card_txt.splitlines() if ln]
+    assert "Interpolated wavefunctions via H-transform (Wu et al., 2025)" in card_txt
+    assert "coarse grid" in card_txt and "fine grid" in card_txt and "shift (0.00, 0.00, 0.00)" in card_txt
+    assert "point selection" not in card_txt
+    assert "NNLS + Loewdin -> rank 1584" in card_txt
+    assert "99.76% fidelity" in card_txt and "WS decay (8x8x1)" in card_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in emitted), [ln for ln in emitted if len(ln) > blocks.WIDTH]
+
+
+def test_kin_ion_dipole_upf_and_berry_curvature_formatting(capsys):
+    """Verify compact kin_ion/dipole results, UPF SOC=True/False note, Berry curvature text,
+    and emit_result=False suppression in manual_stage."""
+    from common import timing
+    from common.preprocessing_output import (
+        dipole_result_rows, kin_ion_result_rows, parallel_transport_text,
+    )
+    from psp.pseudos import upf_input_note
+
+    # UPF note: Z_val, SOC = True/False, NLCC = yes/no.
+    fr_p = types.SimpleNamespace(
+        pp_header=types.SimpleNamespace(z_valence=14.0),
+        pp_nonlocal=types.SimpleNamespace(pp_beta=[types.SimpleNamespace(lll=1, jjj=1.5)]),
+        pp_nlcc=[0.1],
+    )
+    sr_p = types.SimpleNamespace(
+        pp_header=types.SimpleNamespace(z_valence=17.0),
+        pp_nonlocal=types.SimpleNamespace(pp_beta=[types.SimpleNamespace(lll=1, jjj=None)]),
+        pp_nlcc=None,
+    )
+    assert upf_input_note(fr_p) == "Z_val = 14, SOC = True, NLCC = yes"
+    assert upf_input_note(sr_p) == "Z_val = 17, SOC = False, NLCC = no"
+
+    # kin_ion_result_rows: no V_H row, clean IBZ k summary.
+    ki = dict(kin_ion_result_rows(
+        out_name="kin_ion.h5", bands="[1:194]", nk_stored=10, nk_full=64,
+        soc="128 projectors (SOC enabled)", degeneracy=None, hermiticity=2.8e-15,
+    ))
+    assert "V_H" not in ki and "10 IBZ k" in ki["kin_ion.h5"]
+    assert "j-resolved" not in ki["V_NL"] and "SOC enabled" in ki["V_NL"]
+
+    # dipole_result_rows + parallel_transport_text: Berry curvature & [A_k, Sigma_k].
+    pt_ok = parallel_transport_text(
+        requested=True, written=True,
+        lines=("Covariant DFT velocity: PASS; Fermi-surface diagonal)=3.1e-05; min_s=0.941",),
+    )
+    assert pt_ok == "parallel_transport.h5 (PASS, eps_link = 3.1e-05, min s = 0.941)"
+    pt_plain = parallel_transport_text(requested=True, written=True)
+    assert "[A_k, Sigma_k]" in pt_plain and "parallel gauge" not in pt_plain.lower()
+    dip = dict(dipole_result_rows(
+        out_name="dipole.h5", bands="[1:1260]", nk=64,
+        velocity="p + i[V_NL, r]", vnl="128 projectors (SOC enabled)",
+        parallel_transport=pt_ok,
+    ))
+    assert "Berry curvature" in dip and "parallel gauge" not in str(dip).lower()
+
+    # manual_stage(..., emit_result=False) omits the redundant => line while recording timing.
+    capsys.readouterr()
+    with timing.manual_stage(1, 2, "Ionic potentials", name="t.pot", emit_result=False):
+        pass
+    out = capsys.readouterr().out
+    assert "[1/2] Ionic potentials" in out
+    assert "=>" not in out

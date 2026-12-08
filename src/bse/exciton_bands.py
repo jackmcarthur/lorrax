@@ -138,7 +138,8 @@ _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
     "np", "jax", "jnp", "lax", "Mesh", "NamedSharding", "P",
     "DEFAULT_MODE", "DEGENERACY_TOL_RY", "MODES",
-    "ScientificProductionReport", "StageSequence", "stage_row",
+    "ScientificProductionReport", "StageSequence", "kv_block_lines", "stage_row",
+    "emit_file_written", "emit_milestone",
     "Setting", "abs_path", "band_range", "policy",
     "payload_w_r", "maybe_real_w_r", "head_shifted_eps_c",
     "load_bse_data_from_restart_sharded", "decimate_W_q_to_subgrid",
@@ -146,8 +147,9 @@ _DEFERRED_EXPORTS = frozenset({
     "_find_restart_file", "create_mesh_xy_from_flags", "make_bse_shardings",
     "compute_pair_amplitude", "exchange_tiles", "exchange_tile_momentum",
     "path_routes", "apply_eqp_to_bse_window", "require_valence_pad_guard",
-    "vq_interp", "exciton_band_results_lines", "galerkin_rows",
-    "locality_rows", "path_node_lines",
+    "vq_interp", "deck_flag_rows", "exb_method_rows", "exb_parameter_rows",
+    "exciton_band_results_lines", "galerkin_rows", "locality_rows",
+    "path_node_lines", "qpath_label_string",
     "device_put_process_local", "eigh_local", "_mesh_key",
 })
 
@@ -156,7 +158,8 @@ if TYPE_CHECKING:
     _LAZY: Any = None
     np = jax = jnp = lax = Mesh = NamedSharding = P = _LAZY
     DEFAULT_MODE = DEGENERACY_TOL_RY = MODES = _LAZY
-    ScientificProductionReport = StageSequence = stage_row = _LAZY
+    ScientificProductionReport = StageSequence = kv_block_lines = stage_row = _LAZY
+    emit_file_written = emit_milestone = _LAZY
     Setting = abs_path = band_range = policy = _LAZY
     payload_w_r = maybe_real_w_r = head_shifted_eps_c = _LAZY
     load_bse_data_from_restart_sharded = decimate_W_q_to_subgrid = _LAZY
@@ -164,8 +167,9 @@ if TYPE_CHECKING:
     _find_restart_file = create_mesh_xy_from_flags = make_bse_shardings = _LAZY
     compute_pair_amplitude = exchange_tiles = exchange_tile_momentum = _LAZY
     path_routes = apply_eqp_to_bse_window = require_valence_pad_guard = _LAZY
-    vq_interp = exciton_band_results_lines = galerkin_rows = _LAZY
-    locality_rows = path_node_lines = _LAZY
+    vq_interp = deck_flag_rows = exb_method_rows = exb_parameter_rows = _LAZY
+    exciton_band_results_lines = galerkin_rows = locality_rows = _LAZY
+    path_node_lines = qpath_label_string = _LAZY
     device_put_process_local = eigh_local = _mesh_key = _LAZY
 
 
@@ -181,7 +185,9 @@ def _load_deps():
     from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES
     from common.collectives import device_put_process_local
     from common.preprocessing_output import (ScientificProductionReport,
-                                             StageSequence, stage_row)
+                                             StageSequence, kv_block_lines,
+                                             stage_row)
+    from common.production_report import emit_file_written, emit_milestone
     from common.report_blocks import Setting
     from common.scientific_output import abs_path, band_range, policy
     from distrib_la import eigh_local, mesh_key as _mesh_key
@@ -196,8 +202,10 @@ def _load_deps():
     from .exchange_path import (exchange_tiles, exchange_tile_momentum, path_routes)
     from .bse_window import (apply_eqp_to_bse_window, require_valence_pad_guard)
     from . import vq_interp
-    from .report_lines import (exciton_band_results_lines, galerkin_rows,
-                               locality_rows, path_node_lines)
+    from .report_lines import (deck_flag_rows, exb_method_rows,
+                               exb_parameter_rows, exciton_band_results_lines,
+                               galerkin_rows, locality_rows, path_node_lines,
+                               qpath_label_string)
 
     _ns = locals()
     for _k in _DEFERRED_EXPORTS:
@@ -242,7 +250,7 @@ def _open_session(report_path, timers):
     _ensure_runtime()
     return RunSession(
         RUNTIME, "exciton_bands", ScientificProductionReport, report_path,
-        stages=lambda: _exciton_stage_rows(timers),
+        stages=lambda: _exb_timing_rows(timers),
         driver="exb", purpose="exciton bandstructure")
 
 
@@ -1109,106 +1117,110 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
                     else np.asarray(Qpath, dtype=np.float64).reshape(-1, 3))
         warm_prev = None
         q_prev = None
-        for iQ in solve_indices:
-            row_tol = (min(tol_mev, cert_tol_mev)
-                       if cert_tol_mev is not None and iQ in cert_rows else tol_mev)
-            if iQ >= n_path:
-                # Certification twin rows always cold-start cleanly.
-                warm_prev = None
-                q_prev = None
-                row_warm = None
-            elif warm_start and warm_prev is not None:
-                if q_coords is not None and iQ < len(q_coords) and q_prev is not None:
-                    row_warm = (
-                        warm_prev
-                        if _periodic_dq_norm(q_coords[iQ], q_prev) <= WARM_START_MAX_DQ
-                        else None)
+        from common.progress import LoopProgress
+        with LoopProgress(len(solve_indices), title="Q-path BSE eigensolve",
+                          item_name="Q-point", quiet_single=True) as q_prog:
+            for iQ in solve_indices:
+                row_tol = (min(tol_mev, cert_tol_mev)
+                           if cert_tol_mev is not None and iQ in cert_rows else tol_mev)
+                if iQ >= n_path:
+                    # Certification twin rows always cold-start cleanly.
+                    warm_prev = None
+                    q_prev = None
+                    row_warm = None
+                elif warm_start and warm_prev is not None:
+                    if q_coords is not None and iQ < len(q_coords) and q_prev is not None:
+                        row_warm = (
+                            warm_prev
+                            if _periodic_dq_norm(q_coords[iQ], q_prev) <= WARM_START_MAX_DQ
+                            else None)
+                    else:
+                        row_warm = warm_prev
                 else:
-                    row_warm = warm_prev
-            else:
-                row_warm = None
-            i = device_put_process_local(np.int32(iQ), rep)
-            sliced = row_kernel(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, psi_v_X, i, *extra_args)
-            c_X, c_Y, eps_c, v_q, M = sliced[:5]
-            payload = dict(static, psi_c_X=c_X, psi_c_Y=c_Y, eps_c=eps_c, V_q0=v_q,
-                           psi_v_X=psi_v_X, psi_v_Y=psi_v_Y, eps_v=eps_v, W_R=W_R,
-                           W_q=None, M=M, _W_q0_for_precond=W_q0)
-            pos = 5
-            if has_head:
-                payload["head_tensor"] = (D_head, sliced[pos])
-                pos += 1
-            if has_partner:
-                # The antiresonant pair (v at k+Q, c at k), bse_nontda.operand_sets.
-                payload["partner"] = dict(
-                    psi_c_X=partner["psi_c_X"], psi_c_Y=partner["psi_c_Y"],
-                    eps_c=partner["eps_c"],
-                    psi_v_X=sliced[pos], psi_v_Y=sliced[pos + 1],
-                    eps_v=sliced[pos + 2])
-            for attempt in range(2):
-                if full is not None:
-                    ev, residual = _solve_full(payload, row_tol, iQ)
-                    if cert_tol_mev is None or iQ not in cert_rows or residual is None:
+                    row_warm = None
+                i = device_put_process_local(np.int32(iQ), rep)
+                sliced = row_kernel(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q, psi_v_X, i, *extra_args)
+                c_X, c_Y, eps_c, v_q, M = sliced[:5]
+                payload = dict(static, psi_c_X=c_X, psi_c_Y=c_Y, eps_c=eps_c, V_q0=v_q,
+                               psi_v_X=psi_v_X, psi_v_Y=psi_v_Y, eps_v=eps_v, W_R=W_R,
+                               W_q=None, M=M, _W_q0_for_precond=W_q0)
+                pos = 5
+                if has_head:
+                    payload["head_tensor"] = (D_head, sliced[pos])
+                    pos += 1
+                if has_partner:
+                    # The antiresonant pair (v at k+Q, c at k), bse_nontda.operand_sets.
+                    payload["partner"] = dict(
+                        psi_c_X=partner["psi_c_X"], psi_c_Y=partner["psi_c_Y"],
+                        eps_c=partner["eps_c"],
+                        psi_v_X=sliced[pos], psi_v_Y=sliced[pos + 1],
+                        eps_v=sliced[pos + 2])
+                for attempt in range(2):
+                    if full is not None:
+                        ev, residual = _solve_full(payload, row_tol, iQ)
+                        if cert_tol_mev is None or iQ not in cert_rows or residual is None:
+                            break
+                        if np.all(np.isfinite(residual)) and np.max(residual) <= cert_tol_mev:
+                            break
+                        scale = max(1.0, float(np.max(np.abs(_gather_host(ev)))))
+                        row_tol = min(row_tol, cert_tol_mev / (2 * scale))
+                        del stability[-1]
+                        continue
+                    if row_warm is not None and attempt == 0:
+                        _a_prev, _c_prev = row_warm
+                        _n_rand = int(tuning.get("davidson_n_random_init", 5))
+
+                        def x0_transform(x0_cold, n_solve_eff, _ap=_a_prev, _cp=_c_prev, _nr=_n_rand):
+                            if tuple(_ap.shape) != tuple(x0_cold.shape):
+                                return x0_cold
+                            return _transport_warm_subspace_kernel(
+                                mesh_xy, int(payload["n_cond"]), int(payload["n_cond_pad"]),
+                                n_eig=n_eig, n_solve=n_solve_eff,
+                                n_random=_nr, out_sharding=x0_cold.sharding,
+                            )(_ap, c_X, _cp, x0_cold)
+                    else:
+                        x0_transform = None
+
+                    ev, evecs, n_it = solve_bse_sharded(
+                        payload, mesh_xy, n_eig=n_eig, max_iter=max_iter,
+                        include_W=payload.get("W_R") is not None,
+                        davidson_tol_Ry=row_tol / RY_TO_MEV,
+                        davidson_plan_key="exciton_bands",
+                        X0_transform=x0_transform,
+                        return_raw_eigenvectors=True,
+                        davidson_margin_lock_default=10.0,
+                        davidson_m_max_use_n_solve=True,
+                        **tuning)
+                    davidson_stop_line(n_eig=n_eig, tol_mev=row_tol, budget=max_iter,
+                                       cap="the cap is solver_max_iter", where=f" at Q row {iQ}",
+                                       refused="No exciton band file was written.",
+                                       fix="raise solver_max_iter, or loosen davidson_tol_mev")
+                    if warm_start and iQ < n_path:
+                        warm_prev = (evecs, c_X)
+                        q_prev = (q_coords[iQ]
+                                  if (q_coords is not None and iQ < len(q_coords))
+                                  else None)
+                    if cert_tol_mev is None or iQ not in cert_rows:
+                        iterations.append(int(n_it))
                         break
+                    residual = np.asarray(LAST_RUN["res"][0])[:n_eig] * RY_TO_MEV
                     if np.all(np.isfinite(residual)) and np.max(residual) <= cert_tol_mev:
+                        iterations.append(int(n_it))
                         break
+                    # The shared solver stops relative to max(1, |E_Ry|). Core
+                    # excitations can therefore need a stricter scalar tolerance
+                    # to meet this comparison's absolute meV error budget.
                     scale = max(1.0, float(np.max(np.abs(_gather_host(ev)))))
                     row_tol = min(row_tol, cert_tol_mev / (2 * scale))
-                    del stability[-1]
-                    continue
-                if row_warm is not None and attempt == 0:
-                    _a_prev, _c_prev = row_warm
-                    _n_rand = int(tuning.get("davidson_n_random_init", 5))
-
-                    def x0_transform(x0_cold, n_solve_eff, _ap=_a_prev, _cp=_c_prev, _nr=_n_rand):
-                        if tuple(_ap.shape) != tuple(x0_cold.shape):
-                            return x0_cold
-                        return _transport_warm_subspace_kernel(
-                            mesh_xy, int(payload["n_cond"]), int(payload["n_cond_pad"]),
-                            n_eig=n_eig, n_solve=n_solve_eff,
-                            n_random=_nr, out_sharding=x0_cold.sharding,
-                        )(_ap, c_X, _cp, x0_cold)
                 else:
-                    x0_transform = None
-
-                ev, evecs, n_it = solve_bse_sharded(
-                    payload, mesh_xy, n_eig=n_eig, max_iter=max_iter,
-                    include_W=payload.get("W_R") is not None,
-                    davidson_tol_Ry=row_tol / RY_TO_MEV,
-                    davidson_plan_key="exciton_bands",
-                    X0_transform=x0_transform,
-                    return_raw_eigenvectors=True,
-                    davidson_margin_lock_default=10.0,
-                    davidson_m_max_use_n_solve=True,
-                    **tuning)
-                davidson_stop_line(n_eig=n_eig, tol_mev=row_tol, budget=max_iter,
-                                   cap="the cap is solver_max_iter", where=f" at Q row {iQ}",
-                                   refused="No exciton band file was written.",
-                                   fix="raise solver_max_iter, or loosen davidson_tol_mev")
-                if warm_start and iQ < n_path:
-                    warm_prev = (evecs, c_X)
-                    q_prev = (q_coords[iQ]
-                              if (q_coords is not None and iQ < len(q_coords))
-                              else None)
-                if cert_tol_mev is None or iQ not in cert_rows:
-                    iterations.append(int(n_it))
-                    break
-                residual = np.asarray(LAST_RUN["res"][0])[:n_eig] * RY_TO_MEV
-                if np.all(np.isfinite(residual)) and np.max(residual) <= cert_tol_mev:
-                    iterations.append(int(n_it))
-                    break
-                # The shared solver stops relative to max(1, |E_Ry|). Core
-                # excitations can therefore need a stricter scalar tolerance
-                # to meet this comparison's absolute meV error budget.
-                scale = max(1.0, float(np.max(np.abs(_gather_host(ev)))))
-                row_tol = min(row_tol, cert_tol_mev / (2 * scale))
-            else:
-                raise RuntimeError(
-                    f"GATE refit_cert_solver_accuracy: Q row {iQ} has absolute "
-                    f"residual {np.max(residual):g} meV; want <= {cert_tol_mev:g} "
-                    "meV before comparing exchange eigenvalues.")
-            solved_rows[iQ] = np.asarray(_gather_host(ev)).real
-            if full is not None and stability:
-                solved_stab[iQ] = stability[-1]
+                    raise RuntimeError(
+                        f"GATE refit_cert_solver_accuracy: Q row {iQ} has absolute "
+                        f"residual {np.max(residual):g} meV; want <= {cert_tol_mev:g} "
+                        "meV before comparing exchange eigenvalues.")
+                solved_rows[iQ] = np.asarray(_gather_host(ev)).real
+                if full is not None and stability:
+                    solved_stab[iQ] = stability[-1]
+                q_prog.step()
 
         if uniq_path is not None:
             rows = [solved_rows[int(uniq_path[int(inv_path[j])])] for j in range(n_path)]
@@ -1718,20 +1730,20 @@ def _certify_refit_against_stored(cert_idx, Qpath, evs_refit_route,
             "    * the refit window may be too narrow to carry the BSE "
             "window's pair densities — widen the deck's nval/ncond and "
             "re-run;\n"
-            "    * or the fitted nodal basis may not represent this "
-            "window — check the [nodes] metric eps line, the "
-            f"build_fH_R receipts and the full-r residual from "
-            f"refit_prepare;\n"
-            f"    * or the BSE window itself cuts a multiplet — check the "
-            f"band-window lines above.\n"
-            f"  Report the number.  Do not raise REFIT_CERT_TOL_MEV, and do "
-            f"not read --cert-grade as a way to: it selects between two "
-            f"NAMED grades that mean different things about the artefact, "
-            f"and neither of them is a number to edit.")
+            "    * or the fitted Galerkin basis may not represent this "
+            "window — check the quadrature fit metric eps, the "
+            "build_fH_R receipts and the full-r residual from "
+            "refit_prepare;\n"
+            "    * or the BSE window itself cuts a multiplet — check the "
+            "band-window lines above.\n"
+            "  Report the number.  Do not raise REFIT_CERT_TOL_MEV, and do "
+            "not read --cert-grade as a way to: it selects between two "
+            "NAMED grades that mean different things about the artefact, "
+            "and neither of them is a number to edit.")
     log(f"  [refit-cert] {cert_grade_stamp(grade, worst)} — stamped into the "
-        f"provenance line, the .dat header and the plot below, so no figure "
-        f"from this run can be separated from the tolerance it was drawn "
-        f"under.")
+        "certificate line, the .dat header and the plot below, so no figure "
+        "from this run can be separated from the tolerance it was drawn "
+        "under.")
     return rows, worst
 
 
@@ -2260,36 +2272,50 @@ def settings_rows(args, *, source) -> tuple:
     ``source(*names)`` says where each came from."""
     from common.report_blocks import Setting
     from common.scientific_output import policy
-    return (
+    full_bse = bool(getattr(args, "full_bse", False))
+    full_solver = str(getattr(args, "full_solver", "davidson"))
+    is_dense = full_bse and full_solver == "dense"
+    precond = str(getattr(args, "davidson_precond", "exact"))
+    rows = [
         Setting("--vq-mode", str(args.vq_mode), source("--vq-mode"),
                 "exchange V_Q of the finite-Q BSE (D_Q + V_Q - W); other "
                 "choices interp, refit, ongrid"),
-        Setting("full_bse", "true" if getattr(args, "full_bse", False) else "false",
+        Setting("full_bse", "true" if full_bse else "false",
                 source("full_bse"),
                 (f"full BSE at every Q, K = [[A(Q), B(Q)], [B(Q)^H, conj A(-Q)]]; "
-                 f"{args.full_solver} solve"
+                 f"{full_solver} solve"
                  + (f", instability: {args.full_instability}"
-                    if args.full_solver == "davidson" else ""))
-                if getattr(args, "full_bse", False) else "Tamm-Dancoff, the resonant block A(Q)"),
+                    if full_solver == "davidson" else ""))
+                if full_bse else "Tamm-Dancoff, the resonant block A(Q)"),
         Setting("--w-coarse-grid", str(args.w_coarse_grid) if args.w_coarse_grid
                 else "none", source("--w-coarse-grid"),
                 "W on a coarse grid, trigonometric densification" if args.w_coarse_grid
                 else "W on the native BSE k grid"),
-        Setting("solver", str(args.solver),
-                source("solver"),
-                f"Davidson per Q, exact diagonal, residual below "
-                f"{float(args.davidson_tol_mev):g} meV"),
-        Setting("solver_max_iter", "auto" if args.max_iter is None else str(int(args.max_iter)),
-                source("solver_max_iter"), "iteration cap"),
-        Setting("eqp_corrections", os.path.basename(str(args.eqp)) if args.eqp else "none",
-                source("eqp_corrections", "eqp_co_corrections"),
-                "quasiparticle corrections from this file" if args.eqp
-                else "DFT eigenvalues from the WFN"),
-        Setting("--cert-grade", str(args.cert_grade), source("--cert-grade"),
-                f"refit certificate gate {CERT_TOL_BY_GRADE[args.cert_grade]:g} meV"
-                if args.cert_grade in CERT_TOL_BY_GRADE else
-                "refit certificate: " + policy(args.cert_grade, tuple(CERT_TOL_BY_GRADE))),
-    )
+        (Setting("full_bse_solver", "dense", source("full_bse_solver"),
+                 "dense structure-preserving eigh per Q; no Davidson iteration")
+         if is_dense else
+         Setting("solver", "sp_davidson" if full_bse else str(args.solver),
+                 source("full_bse_solver") if full_bse else source("solver"),
+                 f"{'structure-preserving ' if full_bse else ''}Davidson per Q, "
+                 f"{precond} diagonal, residual below {float(args.davidson_tol_mev):g} meV")),
+    ]
+    if not is_dense:
+        rows.append(Setting("solver_max_iter",
+                            "auto" if args.max_iter is None else str(int(args.max_iter)),
+                            source("solver_max_iter"), "iteration cap"))
+    rows.append(Setting("eqp_corrections",
+                        os.path.basename(str(args.eqp)) if args.eqp else "none",
+                        source("eqp_corrections", "eqp_co_corrections"),
+                        "quasiparticle corrections from this file" if args.eqp
+                        else "DFT eigenvalues from the WFN"))
+    if str(args.vq_mode) == "refit":
+        rows.append(Setting(
+            "--cert-grade", str(args.cert_grade), source("--cert-grade"),
+            f"refit certificate gate {CERT_TOL_BY_GRADE[args.cert_grade]:g} meV"
+            if args.cert_grade in CERT_TOL_BY_GRADE else
+            "refit certificate: " + policy(args.cert_grade, tuple(CERT_TOL_BY_GRADE)),
+        ))
+    return tuple(rows)
 
 
 def _settings_source(args):
@@ -2645,27 +2671,31 @@ def _w_tile_gauge(wfn, centroids_path, keep_idx, n_rmu, restart_file, log):
             CoulombGeometry.from_wfn(wfn))
 
 
-def _record_htransform_receipts(key: str, rank_records=(), quality_records=()) -> None:
-    """The htransform receipts as one stage row each (``report_lines``); the
-    whole receipt goes to the JSON sidecar under ``key``."""
+def _record_htransform_receipts(key: str, rank_records=(), quality_records=(), *,
+                                coarse_grid=None, coarse_shift=(0.0, 0.0, 0.0),
+                                target: tuple[str, str] | None = None,
+                                elapsed_s: float | None = None) -> None:
+    """Record H-transform receipts to DEBUG sidecar and emit the shared BSE H-transform card."""
     _load_deps()
     from common.scientific_output import (htransform_quality_lines,
                                           spectral_compression_lines)
+    from .report_lines import emit_bse_htransform_card
     for receipt in rank_records:
         _LOGGER.debug("htransform spectral compression", extra=record(
             f"{key}.spectral_compression", lines=spectral_compression_lines(receipt)))
-        for label, value in galerkin_rows(receipt):
-            stage_row(label, value)
     for receipt in quality_records:
         _LOGGER.debug("htransform interpolation quality", extra=record(
             f"{key}.quality", lines=htransform_quality_lines(receipt)))
-        for label, value in locality_rows(receipt):
-            stage_row(label, value)
+    emit_bse_htransform_card(
+        coarse_grid=coarse_grid,
+        coarse_shift=coarse_shift,
+        target=target,
+        rank_records=rank_records,
+        quality_records=quality_records,
+        elapsed_s=elapsed_s,
+    )
 
 
-#: Mapping from legacy exciton_bands timer tokens to ``common.timing`` sections
-#: for attaching per-stage device peak bytes without renaming column-1 tokens
-#: (live campaign harnesses parse ``htransform_psi_cQ`` from column 1/2).
 _EXB_TIMER_SECTIONS = {
     "load_bse": ("exb.load_bse",),
     "htransform_setup": ("exb.htransform",),
@@ -2680,33 +2710,200 @@ _EXB_TIMER_SECTIONS = {
 }
 
 
-def _exciton_stage_rows(timers: dict[str, float]) -> tuple[tuple[str, float, float | None], ...]:
-    """Build 3-tuple TIMING rows ``(label, seconds, device_bytes)`` from
-    ``timers`` and ``common.timing.records()`` so the ``device GB`` column and
-    ``device peak`` appear while keeping ``htransform_psi_cQ`` intact."""
-    _load_deps()
-    import common.timing as _timing
+_EXB_TIMER_LABELS = {
+    "imports_and_runtime": "runtime + imports",
+    "load_bse": "read inputs & restart",
+    "htransform_setup": "H-transform Galerkin setup",
+    "htransform_psi_cQ": "H-transform psi_c(k+Q)",
+    "vq_prepare": "exchange V(Q) setup",
+    "refit_prepare_and_null": "exchange V(Q) refit setup",
+    "vq_eval": "exchange V(Q) eval",
+    "w_r_and_build": "direct W_R & solver setup",
+    "solve_scan_cold": "Q-path Davidson solve",
+    "outputs": "outputs",
+}
 
-    peak_by_name: dict[str, float] = {}
-    for row in _timing.records():
-        name = str(row["name"])
-        ranks = row.get("peak_ranks")
+
+def _exb_timing_rows(timers: dict[str, float]) -> tuple:
+    """Map driver-local timer entries onto 3-tuples ``(label, sec, peak_bytes)``."""
+    _load_deps()
+    from common import timing
+    peak_by_sec: dict[str, float] = {}
+    for rec in timing.records():
+        name = str(rec["name"])
+        ranks = rec.get("peak_ranks")
         val = None
         if ranks is not None:
             vals = [float(v) for v in ranks if v is not None and np.isfinite(float(v))]
             if vals:
                 val = max(vals)
-        if val is None and row.get("peak") is not None and np.isfinite(float(row["peak"])):
-            val = float(row["peak"])
+        if val is None and rec.get("peak") is not None and np.isfinite(float(rec["peak"])):
+            val = float(rec["peak"])
         if val is not None:
-            prev = peak_by_name.get(name)
-            peak_by_name[name] = val if prev is None else max(prev, val)
+            prev = peak_by_sec.get(name)
+            peak_by_sec[name] = val if prev is None else max(prev, val)
     rows = []
-    for name, sec in timers.items():
-        secs = _EXB_TIMER_SECTIONS.get(name, (name,))
-        marks = [peak_by_name[s] for s in secs if s in peak_by_name]
-        rows.append((name, float(sec), max(marks) if marks else None))
+    for label, sec in timers.items():
+        sec_names = _EXB_TIMER_SECTIONS.get(label, (label,))
+        peaks = [peak_by_sec[s] for s in sec_names if s in peak_by_sec]
+        disp = _EXB_TIMER_LABELS.get(label, label)
+        rows.append((disp, float(sec), max(peaks) if peaks else None))
     return tuple(rows)
+
+
+def _estimate_exb_n_mu(params: dict, args) -> int:
+    """Fast host-only estimate of centroid count for top-of-log MEMORY PLAN."""
+    cf = params.get("centroids_file")
+    if cf:
+        path = (str(cf) if os.path.isabs(str(cf))
+                else os.path.join(os.path.dirname(os.path.abspath(args.input)), str(cf)))
+        if os.path.exists(path):
+            try:
+                if path.endswith((".h5", ".hdf5")):
+                    import h5py
+                    with h5py.File(path, "r") as fh:
+                        for key in ("centroids_frac", "centroids", "r_mu"):
+                            if key in fh:
+                                return max(1, int(fh[key].shape[0]))
+                else:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        count = sum(1 for ln in fh if ln.strip() and not ln.lstrip().startswith("#"))
+                    if count > 0:
+                        return count
+            except Exception:  # noqa: BLE001
+                pass
+    return max(64, (int(args.n_val) + int(args.n_cond)) * 16)
+
+
+def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file: str,
+                    fine_plan, qpath_summary: str, n_q_path: int, linalg_layout: str) -> None:
+    """Emit INPUT FLAGS, METHOD, PARAMETERS, ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY."""
+    from bandstructure import fh_interp as ht
+    from common.memory_plan import build_exciton_bands_memory_plan, device_memory_limits
+
+    deck_mem_gb = float(params.get("memory_per_device_gb") or 0.0)
+    if deck_mem_gb > 0.0:
+        try:
+            from common.gpu_utils import resolve_device_budget_gb
+            resolve_device_budget_gb(deck_mem_gb, str(linalg_layout))
+        except Exception:  # noqa: BLE001
+            pass
+    from common.input_preflight import InputFileSpec, validate_input_files
+    from common.report_blocks import symmetry_inline_text
+
+    report.flags(deck_flag_rows(args.input))
+    report.heading("Method")
+    report.emit_lines(kv_block_lines(exb_method_rows(args, qpath_summary=qpath_summary)))
+    report.parameters(exb_parameter_rows(args, source=_settings_source(args)))
+    _in_dir = os.path.dirname(os.path.abspath(args.input))
+    _grid = tuple(int(v) for v in wfn.kgrid)
+    _nb_wfn = int(np.asarray(wfn.energies).shape[-1])
+    _min_b = int(getattr(wfn, "nelec", 0) or 0) + int(args.n_cond)
+    _specs: list[InputFileSpec] = [
+        InputFileSpec("input deck", args.input, kind="deck", required=True),
+        InputFileSpec("wavefunctions", str(wfn_name), kind="wfn", required=True,
+                      note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb_wfn} bands"),
+        InputFileSpec("GW/BSE restart", str(restart_file), kind="restart", required=True),
+    ]
+    _cent_raw = params.get("centroids_file")
+    if _cent_raw:
+        _cent_p = _cent_raw if os.path.isabs(str(_cent_raw)) else os.path.join(_in_dir, str(_cent_raw))
+        _specs.append(InputFileSpec("ISDF centroids", _cent_p, kind="centroids", required=True))
+    if str(getattr(args, "vq_mode", "interp")) == "interp":
+        _zeta_p = os.path.join(_in_dir, "zeta_q.h5")
+        if os.path.exists(_zeta_p):
+            _specs.append(InputFileSpec("ISDF zeta", _zeta_p, kind="zeta", required=True))
+    if getattr(args, "eqp", None):
+        _specs.append(InputFileSpec("QP corrections", str(args.eqp), kind="eqp", required=True,
+                                    min_bands=_min_b, expected_nk=int(sym.nk_tot)))
+    if getattr(args, "dipole", None):
+        _specs.append(InputFileSpec("dipole matrix elements", str(args.dipole), kind="dipole",
+                                    required=True, min_bands=_min_b,
+                                    expected_nk=int(sym.nk_tot),
+                                    expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1)))
+    report.input_files_card(validate_input_files(_specs, strict=True, stage="exb.input_preflight"))
+    report.electronic_structure(
+        wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_name)),
+        sys_dim=params.get("sys_dim"), include_time_reversal=False,
+        extra_rows=(("symmetries", symmetry_inline_text(sym)),),
+    )
+    budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
+    nk_co = int(sym.nk_tot)
+    nk_bse = nk_co
+    kgrid_fine = params.get("kgrid_fine")
+    if kgrid_fine:
+        try:
+            parts = [int(x) for x in str(kgrid_fine).replace(",", " ").split()[:3]]
+            if len(parts) == 3:
+                nk_bse = parts[0] * parts[1] * parts[2]
+        except Exception:  # noqa: BLE001
+            pass
+    n_mu_est = _estimate_exb_n_mu(params, args)
+    m_max_est = int(getattr(args, "davidson_m_max", None) or max(10 * int(args.n_eig), 60))
+    plan = build_exciton_bands_memory_plan(
+        nk_bse=nk_bse, nk_coarse=nk_co, n_val=int(args.n_val), n_cond=int(args.n_cond),
+        n_mu=n_mu_est, nspinor=int(getattr(wfn, "nspinor", 1) or 1),
+        n_q_path=int(n_q_path), vq_mode=str(args.vq_mode),
+        tda=not bool(getattr(args, "full_bse", False)),
+        n_roots=int(args.n_eig), max_subspace=m_max_est,
+        mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
+        total_bytes=total_b, backend=backend, linalg=str(linalg_layout),
+    )
+    report.memory_plan(plan)
+    report.environment(wfn=wfn, lines=(
+        f"Restart tensors: {abs_path(restart_file)}",
+        "Transition data: distributed band and centroid blocks on X x Y",
+        "Galerkin basis: orbit-closed points (up to 1.25 x 22 x fitted bands); "
+        "quadrature metric + Loewdin; no rank search",
+        f"Fine-k eigensolve: top block (fitted bands + "
+        f"{ht.TOP_BLOCK_PAD}) by subspace iteration; operand layout "
+        f"{fine_plan.requested} -> {fine_plan.backend}",
+        f"Batched LA schedule: {fine_plan.requested_batched_route} -> "
+        f"{fine_plan.batched_route}",
+        "LA alternatives : native JAX; cuSOLVERMp on GPU; "
+        "ScaLAPACK on CPU. Batched LA is a schedule, not a backend",
+    ))
+
+
+def _exb_hermiticity_text(args) -> str:
+    """Accurate solver-verification text for exciton-band RESULTS."""
+    full_bse = bool(getattr(args, "full_bse", False))
+    if full_bse and str(getattr(args, "full_solver", "davidson")) == "dense":
+        return "dense structure-preserving eigh per Q (no iterative residual)"
+    precond = str(getattr(args, "davidson_precond", "exact"))
+    kind = "structure-preserving Davidson" if full_bse else f"Davidson ({precond} diagonal)"
+    return f"{kind} per Q (every Q residual < {float(args.davidson_tol_mev):g} meV)"
+
+
+def _build_exb_file_rows(args, *, restart_file: str, wfn_name: str,
+                         centroids_path: str, head_mbz: bool,
+                         zeta_path: str | None) -> list[tuple[str, str, str]]:
+    """Build OUTPUT FILES rows, omitting .png on --no-plot and including zeta when read."""
+    rows: list[tuple[str, str, str]] = [
+        ("exciton bands", "written", os.path.abspath(args.out_prefix + ".dat")),
+        ("QP continuum", "written", os.path.abspath(args.out_prefix + "_continuum.dat")),
+    ]
+    if not args.no_plot:
+        rows.append(("exciton plot", "written", os.path.abspath(args.out_prefix + ".png")))
+    rows.extend([
+        ("GW/BSE restart", "read", restart_file),
+        ("wavefunctions", "read", wfn_name),
+        ("centroid coordinates", "read", centroids_path),
+    ])
+    if zeta_path:
+        rows.append(("ISDF zeta", "read", zeta_path))
+    if args.eqp:
+        rows.append(("QP corrections", "read", args.eqp))
+    if head_mbz:
+        dipole_path = (args.dipole if args.dipole else
+                       os.path.join(os.path.dirname(os.path.abspath(args.input)),
+                                    "dipole.h5"))
+        rows.append(("dipole head tensor", "read", dipole_path))
+    rows.append(("input deck", "read", args.input))
+    return rows
+
+
+_exciton_stage_rows = _exb_timing_rows
 
 
 def main(argv=None):
@@ -2732,7 +2929,6 @@ def main(argv=None):
         log = _LOGGER.debug          # helper chatter: forensic detail
         report.begin(input_file=args.input)
         report.devices(mesh_role="BSE transition axes c x v")
-        report.settings(settings_rows(args, source=_settings_source(args)))
         # ---- Stage timing -----------------------------------------------------
         # DELIBERATELY a driver-local two-column table (``name  seconds``) and NOT
         # ``common.timing.report``: eight live campaign harnesses parse this table
@@ -2796,7 +2992,8 @@ def main(argv=None):
         # The deck's linalg dial selects the eigensolver and the batch route.
         args.eigh_backend = resolve_eigh_backend(params)
         args.distrib_la_batched_route = resolve_distrib_la_batched_route(params)
-        _use_low_mem_eigh = linalg_resolution(params).layout == "distributed"
+        _linalg_res = linalg_resolution(params)
+        _use_low_mem_eigh = _linalg_res.layout == "distributed"
         if not params.get("kpoints_crystal_b"):
             raise ValueError(f"{args.input} has no K_POINTS crystal_b block — "
                              "the exciton Q path comes from it (same format as "
@@ -2808,7 +3005,7 @@ def main(argv=None):
         apply_q_per_segment(params, args.q_per_segment, log=log)
 
         # Resolve and print the numerical environment before either htransform
-        # Galerkin setup can emit progress.  The nodal basis has no rank search;
+        # Galerkin setup can emit progress.  The Galerkin basis has no rank search;
         # the only eigensolver plan here is the fine-k plan executed downstream.
         _wfn_name = str(params["wfn_file"])
         if not os.path.isabs(_wfn_name):
@@ -2823,21 +3020,13 @@ def main(argv=None):
             batched_route=args.distrib_la_batched_route)
         restart_file = _find_restart_file(args.input)
         zeta_path = require_zeta_for_interp(restart_file, args.vq_mode, wfn.kgrid)
-        report.environment(wfn=wfn, lines=(
-            f"Restart tensors: {abs_path(restart_file)}",
-            "Transition data: distributed band and centroid blocks on X x Y",
-            "Galerkin basis: nodal (centroids up to 1.25 x 22 x fitted bands) "
-            "orbit-closed nodes; quadrature metric + Loewdin; no rank search",
-            f"Fine-k eigensolve: top block (fitted bands + "
-            f"{ht.TOP_BLOCK_PAD}) by subspace iteration; operand layout "
-            f"{_fine_plan.requested} -> "
-            f"{_fine_plan.backend}",
-            f"Batched LA schedule: {_fine_plan.requested_batched_route} -> "
-            f"{_fine_plan.batched_route}",
-            "LA alternatives : native JAX; cuSOLVERMp on GPU; "
-            "ScaLAPACK on CPU. Batched LA is a schedule, not a backend",
-        ))
-        report.sampling(wfn=wfn, sym=sym)
+        kpath_frac, x_path, node_idx, node_labels, _gp = ht.initialize_kpath(wfn, params)
+        Qpath = np.asarray(kpath_frac, dtype=np.float64)
+        nQ_path = Qpath.shape[0]
+        _emit_exb_intro(
+            report, args, params, wfn, sym, _wfn_name, restart_file, _fine_plan,
+            qpath_label_string(node_labels, nQ_path), nQ_path, _linalg_res.layout,
+        )
 
         # Everything above — the startup call, jax.distributed, mesh creation and its
         # MPI clique warm-up, the input parse — is the driver prologue.  Named
@@ -2893,7 +3082,10 @@ def main(argv=None):
                                     _bse_grid_rank_records,
                                     _bse_grid_quality_records)
         stage_row("band window", f"{n_val} valence x {n_cond} conduction bands "
-                                 f"on {nkx} x {nky} x {nkz} k; degeneracy "
+                                 + (f"[widened from {int(args.n_val)}v x {int(args.n_cond)}c for multiplet closure] "
+                                    if (args.n_val is not None and args.n_cond is not None
+                                        and (n_val != int(args.n_val) or n_cond != int(args.n_cond))) else "")
+                                 + f"on {nkx} x {nky} x {nkz} k; degeneracy "
                                  f"{args.band_degeneracy}, tolerance "
                                  f"{float(args.degeneracy_tol_ry) * RY2EV * 1.0e3:.3f} meV"
                                  + ("; QP energies from " + os.path.basename(str(args.eqp))
@@ -2924,9 +3116,6 @@ def main(argv=None):
 
         # ── htransform setup + Q path (with early Q-star dedup + on-grid bypass) ─
         t0 = time.time()
-        kpath_frac, x_path, node_idx, node_labels, _gp = ht.initialize_kpath(wfn, params)
-        Qpath = np.asarray(kpath_frac, dtype=np.float64)
-        nQ_path = Qpath.shape[0]
         nQ = nQ_path
         kgrid_bse = np.array([nkx, nky, nkz], dtype=np.int64)
         (Qpath_u, nQ_u, q_star_u, q_star_inv, V_ongrid, kgrid_vq, vq_src,
@@ -2936,7 +3125,7 @@ def main(argv=None):
             centroids_frac=centroids_frac_dedup, fft_grid=fft_grid_dedup)
         _star_reduced = nQ_u < nQ_path
         log(f"Q path: {nQ_path} path points ({nQ_u} star-inequivalent), "
-            f"nodes at {list(map(int, node_idx))} labels {node_labels}")
+            f"ticks at {list(map(int, node_idx))} labels {node_labels}")
         meta = None
         _bypass = _ongrid_bypass_stacks(
             args, wfn, data, Qpath_u, x_path, node_idx, node_labels,
@@ -2961,7 +3150,6 @@ def main(argv=None):
             if len(_path_rank_records) != 1:
                 raise RuntimeError(
                     f"exciton_bands htransform returned {len(_path_rank_records)} spectral receipts; expected one")
-            _record_htransform_receipts("exciton_bands.path_htransform", _path_rank_records)
             stage_row("Q path", "\n".join(
                 [f"{int(nQ_path)} points"] + path_node_lines(Qpath, node_idx, node_labels)))
             t0 = time.time()
@@ -2995,7 +3183,15 @@ def main(argv=None):
             if len(_path_quality_records) != 1:
                 raise RuntimeError(
                     f"exciton_bands htransform returned {len(_path_quality_records)} interpolation-quality receipts; expected one")
-            _record_htransform_receipts("exciton_bands.path_htransform", quality_records=_path_quality_records)
+            _record_htransform_receipts(
+                "exciton_bands.path_htransform",
+                rank_records=_path_rank_records,
+                quality_records=_path_quality_records,
+                coarse_grid=(int(meta.nkx), int(meta.nky), int(meta.nkz)),
+                coarse_shift=tuple(float(x) for x in getattr(wfn, "shift", (0.0, 0.0, 0.0))),
+                target=("Q-path", qpath_label_string(node_labels, nQ_path)),
+                elapsed_s=time.time() - t0,
+            )
             psi_cQ_X, psi_cQ_Y, eps_cQ, partner = _path_stacks(
                 args, bundle, data, nQ_u, nk, n_rmu, mesh_xy, q_inv=_q_inv)
             continuum_ry_u = _continuum_threshold_ry(eps_cQ, data["eps_v"], n_val=n_val, n_cond=n_cond)
@@ -3390,14 +3586,20 @@ def main(argv=None):
                 cert_idx, Qpath, evs_path, evs_all[nQ_u:nQ_u + n_cert],
                 kgrid_vq, log=log, grade=args.cert_grade,
                 window_mode=args.refit_window)
-            # PROVENANCE.  The run's own rank-0 block is what outranks every page
-            # in the register (docs/index.md#register), so the grade and the certified
-            # number are stated there before the first byte of output is written,
-            # in the same words the .dat and the .png will carry.
-            log(f"  [provenance] LORRAX {lorrax_version()}: "
+            # CERTIFICATE.  The run's own rank-0 block states the grade and the
+            # certified number before the first byte of output is written,
+            # matching the .dat and the .png headers.
+            log(f"  [certificate] LORRAX {lorrax_version()}: "
                 f"{cert_grade_stamp(args.cert_grade, cert_worst)}; "
                 f"refit window={args.refit_window}, {len(cert_rows)} on-grid "
                 f"certification Q, out-prefix {args.out_prefix}")
+            emit_milestone(
+                "Certified refit exchange",
+                details=(
+                    ("grade", cert_grade_stamp(args.cert_grade, cert_worst)),
+                    ("coverage", f"{len(cert_rows)} on-grid Q, refit window={args.refit_window}"),
+                ),
+            )
 
         _path_ev = np.asarray(evs_path[:nQ_path], dtype=np.float64) * RY2EV
         _continuum_ev = np.asarray(_gather_host(continuum_ry), dtype=np.float64) * RY2EV
@@ -3485,7 +3687,13 @@ def main(argv=None):
                 header=("Independent-particle QP continuum before the W-head kernel shift\n"
                         + provenance_header().strip("# \n")
                         + "\niQ s_path Qx Qy Qz Econt_eV"))
-            _LOGGER.info(f"Wrote {dat} and {args.out_prefix}_continuum.dat")
+            _LOGGER.debug(f"Wrote {dat} and {args.out_prefix}_continuum.dat")
+            emit_file_written(
+                os.path.basename(dat),
+                os.path.abspath(dat),
+                size_bytes=os.path.getsize(dat) if os.path.exists(dat) else None,
+                dims=f"{int(nQ_path)} Q x {int(args.n_eig)} levels (+ continuum)",
+            )
 
             # plot (Agg; no display — matplotlib pre-imported on rank-0 daemon thread)
             if not args.no_plot:
@@ -3519,22 +3727,17 @@ def main(argv=None):
                 png = args.out_prefix + ".png"
                 fig.savefig(png, dpi=180)
                 plt.close(fig)
-                _LOGGER.info(f"Wrote {png}")
+                _LOGGER.debug(f"Wrote {png}")
+                emit_file_written(
+                    os.path.basename(png),
+                    os.path.abspath(png),
+                    size_bytes=os.path.getsize(png) if os.path.exists(png) else None,
+                    dims="180 dpi figure",
+                )
             else:
-                _LOGGER.info("Skipped plot (--no-plot)")
+                _LOGGER.debug("Skipped plot (--no-plot)")
 
             timers["outputs"] = time.time() - t_out0
-            total = time.time() - t_wall
-            untimed = total - sum(timers.values())
-            _LOGGER.info("\n--- timings (s) ---")
-            for k, v in timers.items():
-                _LOGGER.info(f"  {k:<22s} {v:9.2f}   {100.0*v/max(total,1e-9):5.1f}%")
-            # The residual, ALWAYS printed.  A small number here is the table's own
-            # evidence that it is complete; a large one names the gap instead of
-            # leaving a reader to discover it by subtraction.
-            _LOGGER.info(f"  {'(untimed)':<22s} {untimed:9.2f}   "
-                         f"{100.0*untimed/max(total,1e-9):5.1f}%")
-            _LOGGER.info(f"  {'TOTAL':<22s} {total:9.2f}   100.0%")
 
         stages.result(f"{os.path.basename(args.out_prefix)}.dat"
                       + (" written" if args.no_plot else
@@ -3542,9 +3745,12 @@ def main(argv=None):
         stages.end()
         report.emit_lines(exciton_band_results_lines(
             _path_ev, Qpath[:nQ_path], node_idx, node_labels,
-            hermiticity=(f"not tested (Davidson; every Q's residual below "
-                         f"{float(args.davidson_tol_mev):g} meV)"),
+            hermiticity=_exb_hermiticity_text(args),
             certificate=_cert_text,
+            band_window=(f"{n_val}v x {n_cond}c (widened from {int(args.n_val)}v x {int(args.n_cond)}c "
+                         "for multiplet closure)"
+                         if (args.n_val is not None and args.n_cond is not None
+                             and (n_val != int(args.n_val) or n_cond != int(args.n_cond))) else None),
             files=(f"{os.path.basename(args.out_prefix)}.dat (all levels)"
                    + ("" if args.no_plot else
                       f", {os.path.basename(args.out_prefix)}.png"))))
@@ -3604,22 +3810,10 @@ def main(argv=None):
         # where the SlabIO barrier is already a no-op.
         wfn.close()
 
-        file_rows = [
-            ("exciton bands", "written", os.path.abspath(args.out_prefix + ".dat")),
-            ("QP continuum", "written", os.path.abspath(args.out_prefix + "_continuum.dat")),
-            ("exciton plot", "written", os.path.abspath(args.out_prefix + ".png")),
-            ("GW/BSE restart", "read", restart_file),
-            ("wavefunctions", "read", _wfn_name),
-            ("centroid coordinates", "read", centroids_path),
-        ]
-        if args.eqp:
-            file_rows.append(("QP corrections", "read", args.eqp))
-        if head_mbz:
-            dipole_path = (args.dipole if args.dipole else
-                           os.path.join(os.path.dirname(os.path.abspath(args.input)),
-                                        "dipole.h5"))
-            file_rows.append(("dipole head tensor", "read", dipole_path))
-        file_rows.append(("input deck", "read", args.input))
+        file_rows = _build_exb_file_rows(
+            args, restart_file=restart_file, wfn_name=_wfn_name,
+            centroids_path=centroids_path, head_mbz=head_mbz, zeta_path=zeta_path,
+        )
         run.complete(files=file_rows)
     return 0
 

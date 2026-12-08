@@ -26,13 +26,15 @@ command-line flag ``--verbose``, the deck key ``verbose = true``, or the
 environment alias ``LORRAX_DEBUG_PRINT=1``.  The handlers read it on every
 record, not at install, because a deck may be read after the session opened.
 
-Two blocks are the main log's own cadence and print verbatim at column 0:
+Three blocks are the main log's own cadence and print verbatim at column 0:
 ``stage`` (``common.timing``'s ``[i/N]`` banners and ``=>`` lines, logger
-``lorrax.stage``) and, in verbose mode only, ``progress`` (``LoopProgress``,
-logger ``lorrax.progress``), ``.. still running`` heartbeats, and
-``[stage ...]`` section traces including ``[EXC]`` exits (all of which still
-stream live on rank 0's stdout without littering the permanent ``.out`` file).
-A ``memory`` block is held by the report and printed only in verbose mode.
+``lorrax.stage``), ``progress`` (``LoopProgress`` framed bars, logger
+``lorrax.progress``), and ``card`` (timestamped milestone and file-write
+cards).  In verbose mode only, ``.. still running`` heartbeats and
+``[stage ...]`` section traces including ``[EXC]`` exits also enter the
+permanent ``.out`` file (in default mode they stream live on rank 0's stdout
+without littering ``.out``).  A ``memory`` block is held by the report and
+printed only in verbose mode.
 
 The two handlers are installed once per driver run by
 ``runtime.run_session`` (:func:`install_session`), and only there:
@@ -138,17 +140,20 @@ def message(id: str, *, found: tuple[str, str] | None = None,
     return {"lorrax": fields}
 
 
-def block(name: str, *, label: str | None = None) -> dict:
+def block(name: str, *, label: str | None = None, phase: str | None = None) -> dict:
     """``extra=`` for an INFO line the main log shows.
 
-    ``progress`` and ``stage`` print verbatim; ``memory`` is a MEMORY MODEL
-    row (printed once, after TIMING); any other block is a detail row under
-    the current stage, ``label`` padded to 15 at indent 6 when given
-    (``report_blocks.stage_detail``).
+    ``progress``, ``stage``, and ``card`` print verbatim; ``memory`` is a
+    MEMORY MODEL row (printed once, after TIMING); any other block is a detail
+    row under the current stage, ``label`` padded to 15 at indent 6 when given
+    (``report_blocks.stage_detail``).  ``phase`` carries card-spacing hints
+    (``"start"``, ``"bar"``, ``"finish"``, ``"single"``, ``"detail"``).
     """
-    fields = {"block": str(name)}
+    fields: dict[str, Any] = {"block": str(name)}
     if label is not None:
         fields["label"] = str(label)
+    if phase is not None:
+        fields["phase"] = str(phase)
     return {"lorrax": fields}
 
 
@@ -251,9 +256,10 @@ class MainLogHandler(_QuietHandler):
             blk = fields.get("block")
             if not blk or self.on_detail is None:
                 return False
-            # Live progress bars, heartbeats, and [stage ...] traces (incl. [EXC])
-            # stay on the rank stream (stdout / rank0.log) without cluttering .out.
-            if blk == "progress" or fields.get("heartbeat") or fields.get("trace"):
+            # Heartbeats and [stage ...] traces (incl. [EXC]) stay on the rank
+            # stream (stdout / rank0.log) without cluttering .out; framed
+            # progress bars and cards enter .out directly.
+            if fields.get("heartbeat") or fields.get("trace"):
                 return bool(self.verbose())
             return True
         return self.on_debug is not None and bool(self.verbose())

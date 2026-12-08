@@ -87,7 +87,7 @@ def _announce_read_layout(path: str) -> None:
     _READ_LAYOUT_ANNOUNCED.add(canonical)
     layout = file_stripe_layout(path)
     if layout is None:
-        log.info(
+        log.debug(
             f"  [SlabIO.phdf5_ffi] {os.path.basename(path)} mode=r "
             f"bytes={nbytes if nbytes >= 0 else 'UNKNOWN'} "
             "file stripe layout=UNKNOWN (no plain lustre.lov layout: not "
@@ -97,7 +97,7 @@ def _announce_read_layout(path: str) -> None:
     count, unit = layout
     ranks = int(jax.process_count())
     cb_nodes = min(int(count), ranks)
-    log.info(
+    log.debug(
         f"  [SlabIO.phdf5_ffi] {os.path.basename(path)} mode=r "
         f"bytes={nbytes if nbytes >= 0 else 'UNKNOWN'} "
         f"file stripe_count={count} stripe_size={unit} B "

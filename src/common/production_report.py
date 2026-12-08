@@ -79,9 +79,13 @@ def _ascii(text: str) -> str:
 
 
 def _bands(text: str) -> str:
-    """Code windows ``left=(0, 3)`` as 1-based band ranges ``left 1-3``."""
-    return re.sub(r"(\w+)=\((\d+), (\d+)\)",
-                  lambda m: f"{m.group(1)} {int(m.group(2)) + 1}-{m.group(3)}", text)
+    """Code windows ``left=(0, 3)`` as 1-based physical ranges ``protected [1:3]``."""
+    label = {"left": "protected", "right": "summed"}
+    return re.sub(
+        r"(\w+)=\((\d+),\s*(\d+)\)",
+        lambda m: f"{label.get(m.group(1), m.group(1))} [{int(m.group(2)) + 1}:{m.group(3)}]",
+        text,
+    )
 
 
 def _legacy_message(text: str) -> tuple[Message, bool]:
@@ -113,17 +117,67 @@ def _legacy_message(text: str) -> tuple[Message, bool]:
             "NOTE", "minimax_catalog_uncertified",
             f"{match.group(1)}-node chi0 time rule served from the catalog, not certified",
             lines=(f"max error {match.group(2)}",)), False
-    match = re.match(r"centroid file (\S+?): selection window (.*?) ends below the zeta left "
-                     r"leg's top (\d+)\. The zeta fit still trains on (.*?); for best "
-                     r"placement regenerate the centroids with (.*?)\.?$", body)
+    match = re.match(
+        r"centroid file (\S+?): selection window (.*?)\. The zeta fit still trains on "
+        r"(.*?); for best placement regenerate the centroids with (.*?)\.?$",
+        body,
+    )
     if match:
+        fname = os.path.basename(match.group(1))
+        gaps_raw = match.group(2)
+        train_raw = match.group(3)
+        sel_pairs = re.findall(r"(left|right)=\((\d+),\s*(\d+)\)", gaps_raw)
+        sel_desc = (
+            " x ".join(
+                f"{'protected' if k == 'left' else 'summed'} [{int(lo) + 1}:{hi}]"
+                for k, lo, hi in sel_pairs
+            )
+            if sel_pairs else _bands(gaps_raw)
+        )
+        tr_pairs = re.findall(r"(left|right)=\((\d+),\s*(\d+)\)", train_raw)
+        train_desc = (
+            " x ".join(
+                f"{'protected' if k == 'left' else 'summed'} [{int(lo) + 1}:{hi}]"
+                for k, lo, hi in tr_pairs
+            )
+            if tr_pairs else _bands(train_raw)
+        )
+        fix_cmd = match.group(4).strip()
+        if not fix_cmd.startswith("python"):
+            fix_cmd = f"python -m {fix_cmd}"
         return Message(
-            "WARNING", "centroid_window_short", "centroids not placed for the zeta fit",
-            found=(os.path.basename(match.group(1)),
-                   f"selected on {_bands(match.group(2))}"),
-            needs=f"left window up to band {match.group(3)}",
-            lines=(f"the zeta fit still trains on {_bands(match.group(4))}",),
-            fix=f"python -m {match.group(5)}"), False
+            "WARNING",
+            "centroid_window_short",
+            "centroid window is smaller than this run's zeta fit",
+            found=(fname, f"trained on {sel_desc}"),
+            needs=train_desc,
+            lines=(
+                f"the zeta fit still trains on {train_desc}, "
+                "but centroid placement was not optimized for the upper bands",
+            ),
+            fix=fix_cmd,
+        ), False
+    match = re.search(
+        r"H0 = kin_ion \+ V_H.*? is UNPHYSICAL\s*-\s*(\d+) of (\d+) \(k,n\) have an "
+        r"implied Vxc outside (\[[^\]]+\] eV) \(worst: k=(\d+) n=(\d+), Vxc=([^\)]+eV)\)",
+        body,
+    )
+    if match:
+        n_bad, n_tot, span, k_idx, b_idx, worst_v = match.groups()
+        span_fmt = re.sub(r",\s*(\d)", r", +\1", span)
+        return Message(
+            "WARNING",
+            "implied_vxc_out_of_range",
+            "implied V_xc = E_DFT - (kin_ion + V_H) out of range",
+            found=(f"{n_bad}/{n_tot} states outside {span_fmt}",
+                   f"worst ik = {int(k_idx) + 1}, band {int(b_idx) + 1} (V_xc = {worst_v})"),
+            lines=(
+                "eqp0 / eqp1 / H(QP) may not be trustworthy (mean-field H0 mismatch; "
+                "Sigma itself is unaffected)",
+                "check that kin_ion.h5 matches WFN.h5, sys_dim, and occupied band count",
+            ),
+            fix="verify kin_ion.h5 against WFN.h5 or pw2bgw kih.dat",
+        ), False
     match = re.match(r"Response rule rebuilt at a held map; failed reuse test: (.*)$", body)
     if match:
         return Message("NOTE", "response_rule_rebuilt",
@@ -166,6 +220,75 @@ def _legacy_message(text: str) -> tuple[Message, bool]:
             needs="agreement within 5%; the head keeps the injected scale",
             fix="check vhead/whead_0freq overrides, head_minibz_average and "
                 "wcoul0_source against the GW run"), False
+    # Structured mapping for common.sanity failures (prevents WARNING [unclassified]).
+    sanity_m = re.search(r"\*\*\*\s*LORRAX SANITY FAILURE:\s*(.*?)\s*\*\*\*$", body)
+    if sanity_m:
+        sbody = sanity_m.group(1).strip()
+        m = re.match(r"^(\S+) contains (\d+) non-finite entries of (\d+)", sbody)
+        if m:
+            return Message("WARNING", "nonfinite_tensor",
+                           f"{m.group(1)} contains non-finite entries",
+                           found=(m.group(1), f"{m.group(2)}/{m.group(3)} non-finite"),
+                           lines=(sbody,)), False
+        m = re.match(r"^(\S+) is NOT Hermitian:\s*(.+)$", sbody)
+        if m:
+            return Message("WARNING", "hermiticity_violation",
+                           f"{m.group(1)} failed Hermiticity check",
+                           found=(m.group(1), m.group(2)[:120]),
+                           lines=(sbody,)), False
+        m = re.match(r"^(\S+) violates q<->-q conjugate reciprocity:\s*(.+)$", sbody)
+        if m:
+            return Message("WARNING", "q_reciprocity_violation",
+                           f"{m.group(1)} failed q <-> -q conjugate reciprocity",
+                           lines=(sbody,)), False
+        m = re.match(r"^(\S+) parent tiles are NOT point-group covariant:\s*(.+)$", sbody)
+        if m:
+            return Message("WARNING", "parent_covariance_violation",
+                           f"{m.group(1)} parent tiles failed point-group covariance",
+                           lines=(sbody,)), False
+        m = re.match(r"^(.+?) = (\S+) is not positive", sbody)
+        if m:
+            return Message("WARNING", "positive_invariant_failed",
+                           f"{m.group(1)} is not positive",
+                           found=(m.group(1), m.group(2)),
+                           needs="strictly positive value"), False
+        m = re.match(r"^(.+?):\s*(\d+) of (\d+) entries are not (negative|positive)", sbody)
+        if m:
+            return Message("WARNING", "sign_invariant_failed",
+                           f"{m.group(1)} failed sign check (expected {m.group(4)})",
+                           found=(m.group(1), f"{m.group(2)}/{m.group(3)} wrong sign"),
+                           lines=(sbody,)), False
+        m = re.match(r"^(.+?):\s*(\d+) of (\d+) entries outside the physical window", sbody)
+        if m:
+            return Message("WARNING", "physical_range_violation",
+                           f"{m.group(1)} outside expected physical range",
+                           lines=(sbody,)), False
+        m = re.match(r"^(\S+) max\|.\| = (\S+) exceeds the sanity ceiling", sbody)
+        if m:
+            return Message("WARNING", "tensor_magnitude_ceiling",
+                           f"{m.group(1)} exceeds magnitude sanity ceiling",
+                           lines=(sbody,)), False
+        if "dipole" in sbody.lower() and ("band" in sbody.lower() or "nk" in sbody.lower()):
+            ident = "dipole_nk_mismatch" if "nk" in sbody.lower() else "dipole_band_undercoverage"
+            return Message("WARNING", ident, "dipole.h5 compatibility check failed",
+                           lines=(sbody,)), False
+        if "multiplet" in sbody.lower() or "degenerate" in sbody.lower():
+            return Message("WARNING", "band_window_splits_multiplet",
+                           "band window splits a degenerate multiplet",
+                           lines=(sbody,)), False
+        if "eqp" in sbody.lower() and ("got " in sbody.lower() or "expected " in sbody.lower()):
+            return Message("WARNING", "eqp_file_format_mismatch",
+                           "written eqp file count verification failed",
+                           lines=(sbody,)), False
+        if "trs" in sbody.lower() or "v(-k)" in sbody.lower():
+            return Message("WARNING", "qsgw_velocity_trs_parity",
+                           "QSGW velocity TRS parity residual above tolerance",
+                           lines=(sbody,)), False
+        return Message("WARNING", "sanity_check_failed", sbody), False
+    if "rocsolver" in body.lower() and "jacobi" in body.lower():
+        return Message("WARNING", "rocsolver_jacobi_fallback",
+                       "rocSOLVER eigensolve fell back to Jacobi",
+                       lines=(body,)), False
     gate = blocks.GATE_RE.search(body)
     if gate:
         rest = (body[:gate.start()] + body[gate.end():]).strip(" ;:()")
@@ -205,6 +328,8 @@ class ProductionReport:
         # detail line printed last] (a repeat prints ``again (n)``).
         self._printed: dict[tuple, list] = {}
         self._stage = "setup"
+        self._in_stage = False
+        self._stage_has_body = False
         self._warnings_emitted = False
         # ``memory`` block rows, in order, for the MEMORY MODEL block.
         self._memory_rows: list[tuple[str | None, str]] = []
@@ -279,10 +404,19 @@ class ProductionReport:
 
     @staticmethod
     def _stage_name(label: str) -> str:
-        """The summary's stage column: the stage's name without its detail."""
-        label = str(label).split(" (")[0].split(" + ")[0]
-        label = label.split(" and ")[0].strip()    # "ISDF basis and Coulomb metric"
-        return label[:20].rstrip()
+        """The summary's stage column: short, word-boundary stage title."""
+        text = str(label).split(" (")[0].split(" + ")[0].split(" = ")[0]
+        text = text.split(" and ")[0].strip()
+        if text.startswith("Self-energy"):
+            return "Self-energy"
+        if text.startswith("Quasiparticle Hamiltonian"):
+            return "QP Hamiltonian"
+        if text.startswith("Screened interaction"):
+            return "Screening"
+        if len(text) <= 20:
+            return text
+        cut = text[:20].rsplit(" ", 1)[0]
+        return (cut or text[:20]).rstrip()
 
     def _current_stage(self) -> str:
         """Where a message happening now belongs: this thread's open stage
@@ -344,17 +478,45 @@ class ProductionReport:
     def log_detail(self, text: str, fields) -> None:
         """The main-log handler's entry for a block-tagged INFO line.
 
-        The ``progress`` and ``stage`` blocks are the log's cadence and print
-        verbatim (:meth:`progress`); a ``memory`` block row is held for the
-        MEMORY MODEL block (:meth:`memory_model`); any other block is a detail
-        row under the current stage (``report_blocks.stage_detail``).
+        ``stage``, ``progress``, and ``card`` print verbatim at column 0 with
+        automatic single-blank-line separation between cards and before ``=>``;
+        ``memory`` rows are held for the MEMORY MODEL block; any other block is
+        a detail row under the current stage (``report_blocks.stage_detail``).
         """
-        if fields.get("block") in ("progress", "stage"):
+        blk = fields.get("block")
+        if blk == "stage":
+            if fields.get("stage_index") is not None and not fields.get("stage_result"):
+                self._in_stage = True
+                self._stage_has_body = False
+                self.progress(text)
+            elif fields.get("stage_result"):
+                if self._stage_has_body:
+                    self.emit("")
+                self.progress(text)
+                self._in_stage = False
+                self._stage_has_body = False
+            else:
+                self.progress(text)
+        elif blk == "progress":
+            phase = fields.get("phase")
+            if self._in_stage and phase in ("start", "single") and self._stage_has_body:
+                self.emit("")
             self.progress(text)
-        elif fields.get("block") == "memory":
+            if self._in_stage:
+                self._stage_has_body = True
+        elif blk == "card":
+            if self._in_stage and self._stage_has_body:
+                self.emit("")
+            for line in str(text).splitlines():
+                self.emit(line)
+            if self._in_stage:
+                self._stage_has_body = True
+        elif blk == "memory":
             self._memory_rows.append((fields.get("label"), str(text)))
         else:
             self.emit_lines(blocks.stage_detail(fields.get("label"), text))
+            if self._in_stage:
+                self._stage_has_body = True
 
     def log_debug(self, text: str, fields) -> None:
         """The main-log handler's entry for a DEBUG record, when verbose.
@@ -424,7 +586,11 @@ class ProductionReport:
         if seen is None:
             if message.kind != "ERROR":
                 self._printed[key] = [1, detail]
+            if self._in_stage and self._stage_has_body:
+                self.emit("")
             self.emit_lines(full)
+            if self._in_stage:
+                self._stage_has_body = True
             return
         seen[0] += 1
         shown = detail if detail != seen[1] else None
@@ -432,6 +598,8 @@ class ProductionReport:
             seen[1] = detail
         self.emit_lines(blocks.message_repeat_lines(message, seen[0], indent=indent,
                                                     detail=shown))
+        if self._in_stage:
+            self._stage_has_body = True
         try:
             _LOG.debug("\n".join(line.strip() for line in full), extra=record(
                 "messages.repeats", kind=message.kind, id=message.id, text=message.text,
@@ -490,11 +658,11 @@ class ProductionReport:
     def devices(self, *, mesh_role: str | None = None,
                 extras: Iterable[tuple[str, str]] = (),
                 kernels: Iterable[tuple[str, str]] = ()) -> None:
-        """DEVICES from runtime facts; MATH KERNELS only in verbose mode."""
+        """RESOURCES from runtime facts; MATH KERNELS only in verbose mode."""
         verbose = self._verbose()
         facts = dict(self.runtime.facts)
         facts.setdefault("n_nodes", _node_count())
-        self.heading("Devices")
+        self.heading("Resources")
         self.emit_lines(blocks.devices_lines(facts, mesh_role=mesh_role,
                                              extras=tuple(extras), verbose=verbose))
         memory = facts.get("device_memory") or {}
@@ -511,6 +679,77 @@ class ProductionReport:
         self.heading("Settings")
         self.emit_lines(blocks.settings_lines(list(rows)))
 
+    def parameters(self, rows: Iterable[blocks.ParameterRow | tuple[str, str, str]], *,
+                   title: str = "Parameters") -> None:
+        """PARAMETERS: crisp 3-column table (``parameter | value | source``)."""
+        items = list(rows)
+        if not items:
+            return
+        self.heading(title)
+        self.emit_lines(blocks.parameters_lines(items))
+
+    def electronic_structure(
+        self,
+        *,
+        wfn,
+        sym=None,
+        source_name: str | None = None,
+        sys_dim: int | str | None = None,
+        nelec: float | int | None = None,
+        gap_info: str | None = None,
+        bispinor: bool = False,
+        consequence: str | None = None,
+        extra_rows: Iterable[tuple[str, str]] = (),
+        include_time_reversal: bool = True,
+    ) -> None:
+        """Single-source ELECTRONIC STRUCTURE block shared across all LORRAX drivers."""
+        verbose = self._verbose()
+        tr_lines: list[str] = []
+        note = None
+        if include_time_reversal and sym is not None:
+            receipt = getattr(wfn, "trs_reference", None)
+            if receipt is None:
+                receipt = getattr(wfn, "density_symmetry", None)
+            tr_lines, note = blocks.time_reversal_lines(
+                receipt, sym, consequence=consequence, verbose=verbose)
+            if note is not None:
+                tr_lines = tr_lines + blocks.message_lines(note, indent=2)
+            check = blocks.time_reversal_check(receipt)
+            if check is not None:
+                _LOG.debug(check[0], extra=record("symmetry.trs_check", text=check[0],
+                                                  **check[1]))
+        suffix = f"({source_name})" if source_name else ""
+        self.heading("Wavefunctions", suffix)
+        self.emit_lines(blocks.electronic_structure_lines(
+            wfn, sym, sys_dim=sys_dim, nelec=nelec, gap_info=gap_info,
+            bispinor=bispinor, tr_lines=tr_lines,
+            extra_rows=tuple(extra_rows), verbose=verbose,
+        ))
+        if note is not None:
+            self.count(note)
+
+    def memory_plan(self, plan) -> None:
+        """Top-of-log decimal-GB MEMORY PLAN (+ upfront OOM warning when >= 85% budget)."""
+        from common.memory_plan import memory_plan_lines, memory_plan_warning
+        verbose = self._verbose()
+        title = "Memory & routing plan" if (verbose and plan.routes) else "Memory plan"
+        self.heading(title)
+        self.emit_lines(memory_plan_lines(plan, verbose=verbose))
+        _LOG.debug("memory plan", extra=record("memory.plan", **plan.to_record()))
+        warning = memory_plan_warning(plan)
+        if warning is not None:
+            self.emit("")
+            self.warn(warning, indent=2)
+
+    def input_files_card(self, rows) -> None:
+        """Upfront ``INPUT FILES`` preflight table (verified before Stage 1 compute)."""
+        from common.input_preflight import input_files_table_lines
+        items = list(rows)
+        if not items:
+            return
+        self.heading("Input files")
+        self.emit_lines(input_files_table_lines(items))
+
     def flags(self, rows: Iterable[tuple[str, str]]) -> None:
         """INPUT FLAGS: a plain ``key value`` echo of what the input set."""
         rows = list(rows)
@@ -526,27 +765,35 @@ class ProductionReport:
                     for arg in args for flag in flags)
         return "cli" if named else "default"
 
-    def sampling(self, *, wfn, sym, centroids=None, consequence: str | None = None) -> None:
-        """SYMMETRY (concise summary; full op table in verbose) and K POINTS."""
+    def sampling(self, *, wfn, sym, centroids=None, consequence: str | None = None,
+                 show_grid_header: bool = True, show_kpoints: bool = True,
+                 show_symmetry: bool = True) -> None:
+        """SYMMETRY (concise summary; full op table in verbose) and optional K POINTS."""
         verbose = self._verbose()
-        receipt = getattr(wfn, "trs_reference", None)
-        if receipt is None:
-            receipt = getattr(wfn, "density_symmetry", None)
-        tr_lines, note = blocks.time_reversal_lines(
-            receipt, sym, consequence=consequence, verbose=verbose)
-        if note is not None:
-            tr_lines = tr_lines + blocks.message_lines(note, indent=2)
-        self.heading("Symmetry")
-        self.emit_lines(blocks.symmetry_lines(
-            sym, centroids=centroids, tr_lines=tr_lines, verbose=verbose))
-        if note is not None:                        # printed in the block above
-            self.count(note)
+        if show_symmetry:
+            receipt = getattr(wfn, "trs_reference", None)
+            if receipt is None:
+                receipt = getattr(wfn, "density_symmetry", None)
+            tr_lines, note = blocks.time_reversal_lines(
+                receipt, sym, consequence=consequence, verbose=verbose)
+            if note is not None:
+                tr_lines = tr_lines + blocks.message_lines(note, indent=2)
+            self.heading("Symmetry")
+            self.emit_lines(blocks.symmetry_lines(
+                sym, centroids=centroids, tr_lines=tr_lines, verbose=verbose))
+            if note is not None:                        # printed in the block above
+                self.count(note)
             check = blocks.time_reversal_check(receipt)
-            if check is not None:                   # the NOTE's figures: DEBUG + record
+            if check is not None:                       # density-check figures: DEBUG + record
                 _LOG.debug(check[0], extra=record("symmetry.trs_check", text=check[0],
                                                   **check[1]))
-        self.heading("K points")
-        self.emit_lines(blocks.kpoint_lines(wfn, sym, verbose=verbose))
+        if show_kpoints or verbose:
+            n_full, n_red = int(sym.nk_tot), int(sym.nk_red)
+            k_suffix = ("(IBZ, crystal coordinates)" if n_red < n_full
+                        else "(full BZ, crystal coordinates)")
+            self.heading("K points", k_suffix)
+            self.emit_lines(blocks.kpoint_lines(
+                wfn, sym, verbose=verbose, show_grid_header=show_grid_header))
 
     def spectral_compression(self, receipt, *,
                              title: str = "Htransform spectral compression") -> None:
@@ -598,16 +845,35 @@ class ProductionReport:
                      if r.get("host") is not None and math.isfinite(float(r["host"]))]
             if hosts:
                 host_peak = (max(hosts) / 1e9, max(hosts) / 1e9)
-        top_rows = [row for row in rows if row.depth == 0 and row.device_gb is not None]
-        peaked = top_rows or [row for row in rows if row.device_gb is not None]
-        top = max(peaked, key=lambda row: row.device_gb, default=None)
+        # Pick device_peak from leaf rows so group parents do not shadow the
+        # specific stage that set the high-water mark.
+        leaves = [
+            row for i, row in enumerate(rows)
+            if row.device_gb is not None
+            and not (row.depth == 0 and i + 1 < len(rows) and rows[i + 1].depth > 0)
+        ]
+        if not leaves:
+            leaves = [row for row in rows if row.device_gb is not None]
+        top = max(leaves, key=lambda row: row.device_gb, default=None)
         facts = getattr(self.runtime, "facts", None) or {}
         budget = float((facts.get("device_memory") or {}).get("budget") or 0.0) / 1e9
         eff_hide_zero = bool(hide_zero) and not self._verbose()
-        eff_compile = self._compile_summary() if compile_summary is None else compile_summary
+        compile_str = None
+        if compile_summary is None:
+            try:
+                from common.jax_compile_cache import compile_cache_stats
+                cs = compile_cache_stats()
+                n_comp = int(cs.get("compiles", 0) or 0)
+                n_hits = int(cs.get("hits", 0) or 0)
+                t_comp = float(cs.get("compile_secs", 0.0) or 0.0)
+                if n_comp > 0 or n_hits > 0:
+                    compile_str = f"{t_comp:.2f} s ({n_comp} compiled, {n_hits} cached)"
+            except Exception:  # noqa: BLE001
+                compile_str = None
         self.heading("Timing")
         self.emit_lines(blocks.timing_lines(
-            rows, wall=float(wall), compile_summary=eff_compile,
+            rows, wall=float(wall), compile=compile_str,
+            compile_summary=compile_summary,
             hide_zero=eff_hide_zero, append_other=append_other,
             budget_gb=budget or None,
             device_peak=(top.device_gb, top.label) if top is not None else None,
@@ -654,4 +920,48 @@ class ProductionReport:
         self.close()
 
 
-__all__ = ["ProductionReport"]
+def emit_milestone(
+    title: str,
+    *,
+    elapsed_s: float | None = None,
+    details: Iterable[str | tuple[str, str]] = (),
+    raw_lines: Iterable[str] = (),
+    clock: str | None = None,
+) -> None:
+    """Emit a rank-zero timestamped compute milestone card into the main log."""
+    from common.log import block
+    from common.timing import _rank0
+    if not _rank0():
+        return
+    lines = blocks.milestone_card(
+        title, elapsed_s=elapsed_s, details=tuple(details),
+        raw_lines=tuple(raw_lines), clock=clock,
+    )
+    get_logger("card").info("\n".join(lines), extra=block("card", phase="single"))
+
+
+def emit_file_written(
+    filename: str,
+    path: str | None = None,
+    *,
+    size_bytes: int | float | None = None,
+    elapsed_s: float | None = None,
+    dims: str | None = None,
+    verb: str = "Wrote",
+    note: str | None = None,
+    details: Iterable[str | tuple[str, str]] = (),
+    clock: str | None = None,
+) -> None:
+    """Emit a rank-zero timestamped file-write card into the main log."""
+    from common.log import block
+    from common.timing import _rank0
+    if not _rank0():
+        return
+    lines = blocks.file_write_card(
+        filename, path, size_bytes=size_bytes, elapsed_s=elapsed_s,
+        dims=dims, verb=verb, note=note, details=tuple(details), clock=clock,
+    )
+    get_logger("card").info("\n".join(lines), extra=block("card", phase="single"))
+
+
+__all__ = ["ProductionReport", "emit_file_written", "emit_milestone"]

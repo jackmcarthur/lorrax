@@ -1063,7 +1063,15 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
             f"Gamma exact; skipped (w = 0, interpolant only): {n_c - n_on_c - 1} "
             f"coarse q, {n_f - n_on_f - 1} fine q",
             f"  head kernel {lr['head_kernel']}; S anchor {_prov}"):
-        log.info(line)
+        log.debug(line)
+    from common.log import block as _log_block
+    log.info(
+        f"coarse {grid(coarse_grid)} -> fine {grid(fine_grid)}; "
+        f"n_L = {n_L} LR channel{'s' if n_L != 1 else ''}, "
+        f"fit res F~ {info['relres_F']:.4f} / P {info['relres_P']:.4f}, "
+        f"head {lr['head_kernel']}",
+        extra=_log_block("detail", label="W densify (srlr)"),
+    )
     return A_c, D_c, A_f, D_f
 
 

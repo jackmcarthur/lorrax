@@ -11,6 +11,7 @@ import hashlib
 import math
 import json
 import os
+import time
 from functools import lru_cache
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
@@ -1767,18 +1768,19 @@ def _reuse_zeta_faces(
         band_slices, cfg, mem_est, mesh_xy, print_fn, sym, wfn, zeta_contract, zeta_h5_path,
         preloaded_current=None):
     """Produce the reusable zeta paths and the required transverse wavefunction view."""
-    log.info("")
-    log.info("  " + "=" * 68)
-    log.info(f"  REUSING the existing ζ at {zeta_h5_path} — FIT SKIPPED.")
-    if cfg.bispinor:
-        log.info("  ...and the three transverse ζ at "
-                 "zeta_q_mu{1,2,3}.h5.")
-    log.info("  isdf_header/zeta_is_done is True, the centroid table")
-    log.info("  matches, and fit_provenance is identical to this run's")
-    log.info("  inputs (band windows, cutoffs, solver knobs, source WFN).")
-    log.info("  Delete or move the ISDF tensor file to refit.")
-    log.info("  " + "=" * 68)
-    log.info("")
+    from common.production_report import emit_milestone
+    log.debug(f"  Reusing existing zeta at {zeta_h5_path} (fit skipped).")
+    _reuse_title = (
+        "Reused ISDF basis zeta_q,mu(G) (charge + 3 transverse)"
+        if cfg.bispinor else "Reused ISDF basis zeta_q,mu(G)"
+    )
+    emit_milestone(
+        _reuse_title,
+        details=(
+            ("source", str(zeta_h5_path)),
+            ("status", "cache validated (bands, cutoffs, centroids, WFN match); fit skipped"),
+        ),
+    )
     if not cfg.bispinor:
         return zeta_h5_path, mem_est, None
     pre_faces = (None if preloaded_current is None
@@ -3950,17 +3952,13 @@ def _restart_charge_basis(
     		f"docs/theory/bispinor-gw.md#carrier); fix: restart = false.")
     _have_c = _stamped.get('centroids_charge_md5')
     if _have_c is None:
-    	log.info(
-    		f"  *** LORRAX SANITY: {tensors_filename} carries no "
-    		f"'centroids_charge_md5' attr — it predates the "
-    		f"centroid-content stamp (2026-07-28), so the charge "
-    		f"centroid TABLE cannot be verified against this "
-    		f"run's centroids_file; only counts and band windows "
-    		f"are checked.  If the centroid file may have been "
-    		f"regenerated since these tensors were written, rerun "
-    		f"with restart = false.  This legacy bundle carries NO "
-    		f"WavefunctionBasisReceipt, so authenticated endpoint "
-    		f"consumers will refuse. ***")
+    	from common.log import message as _log_msg
+    	log.warning(
+    		f"legacy restart {os.path.basename(str(tensors_filename))} has no centroid hash stamp",
+    		extra=_log_msg(
+    			"legacy_restart_metadata",
+    			lines=("only counts and band windows are checked; regenerate with restart = false if centroids changed",),
+    		))
     elif _have_c != _centroid_table_md5(
     		centroid_indices, meta.mu_basis.lattice, meta.fft_grid):
     	raise ValueError(
@@ -3972,13 +3970,13 @@ def _restart_charge_basis(
     		f"(silently wrong physics).  Set restart = false, or "
     		f"restore the original centroid file.")
     elif not _restart_wfn_provenance_complete:
-    	log.info(
-    		f"  *** LORRAX SANITY: {tensors_filename} carries a "
-    		f"matching charge centroid stamp but no canonical "
-    		f"qp_state_source_provenance record.  Legacy restart "
-    		f"consumers remain available, but this bundle carries NO "
-    		f"WavefunctionBasisReceipt because its stored psi/E source "
-    		f"cannot be authenticated. ***")
+    	from common.log import message as _log_msg
+    	log.warning(
+    		f"legacy restart {os.path.basename(str(tensors_filename))} lacks WFN fingerprint metadata",
+    		extra=_log_msg(
+    			"legacy_restart_metadata", kind="NOTE",
+    			lines=("stored psi/E source cannot be authenticated for strict endpoint consumers",),
+    		))
     else:
     	charge_basis_receipt = (
     		WavefunctionBasisReceipt.from_bound_source(
@@ -4209,8 +4207,8 @@ def _prepare_restart_isdf(
     _restart_wfn_provenance_complete = (
     	_restart_source_record is not None)
     with timing.section(
-    		"gw_jax.restart_load", announce=True,
-    		label="restart load (metadata, SlabIO tensors, wedge, reshard)"):
+            "gw_jax.restart_load", announce=True,
+            label="restart load (metadata, SlabIO tensors, wedge, reshard)") as _sec_rl:
         (rs, charge_zeta_identity_receipt, V_qmunu) = _read_authenticated_restart(
             _to_run_order, band_slices, cfg, load_restart_state_from_h5, mesh_xy, meta, print0,
             tensors_filename)
@@ -4225,6 +4223,16 @@ def _prepare_restart_isdf(
             WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
             _stamped, _to_run_order, band_slices, basis_T, basis_wfn_fingerprint_binding, cfg,
             mesh_xy, meta, print0, rs, sym, tensors_filename, transverse_basis_receipt, wfn)
+    from common.production_report import emit_milestone
+    _v_sh = tuple(int(d) for d in np.shape(getattr(V_qmunu, "values", V_qmunu)))
+    emit_milestone(
+        f"Loaded {os.path.basename(tensors_filename)} (restart)",
+        elapsed_s=_sec_rl.elapsed,
+        details=(
+            ("read from", os.path.abspath(tensors_filename)),
+            ("dimensions", f"V_q ({' x '.join(str(d) for d in _v_sh)})"),
+        ),
+    )
     _v_path = os.path.join(tmp_dir, "v_q_bispinor.h5")
     from .v_q_bispinor import forget_resident_bispinor_v
     forget_resident_bispinor_v(_v_path)       # a restart reads the file it pairs with
@@ -4325,11 +4333,26 @@ def prepare_isdf_and_wavefunctions(
 		_session_error = _exc
 		raise
 	finally:
+		_t_rc = time.perf_counter()
 		for _sess in _restart_sessions:
 			_sess.close(error=_session_error)
 		from distrib_la import backend_module, mesh_platform
 		if mesh_platform(mesh_xy) == "CUDA":
 			backend_module("cusolvermp").release_cusolvermp_workspace()
+		if _restart_sessions and _session_error is None:
+			from common.production_report import emit_file_written
+			_v_sh = tuple(int(d) for d in np.shape(getattr(V_qmunu, "values", V_qmunu)))
+			_dim_parts = [f"V_q ({' x '.join(str(d) for d in _v_sh)})"]
+			if sigma_parent_carrier is not None and getattr(sigma_parent_carrier, "psi_nmu", None) is not None:
+				_p_sh = tuple(int(d) for d in np.shape(sigma_parent_carrier.psi_nmu))
+				_dim_parts.append(f"psi_mu ({' x '.join(str(d) for d in _p_sh)})")
+			emit_file_written(
+				os.path.basename(tensors_filename),
+				os.path.abspath(tensors_filename),
+				note="V_q, psi_mu",
+				elapsed_s=time.perf_counter() - _t_rc,
+				dims=", ".join(_dim_parts),
+			)
 	return SimpleNamespace(
 		V_qmunu=V_qmunu,
 		wf_bundle=wfns,
@@ -4389,12 +4412,15 @@ def coarse_class_for_deck(config, wfn, print0):
         omega_min_rel_ev=config.sigma.omega_min_ev,
         n_protected=getattr(config, "number_bands_protected", None),
         semicore_gap_ev=SEMICORE_GAP_EV)
-    # Production stdout is /dev/null (runtime.production_stream): rank 0
-    # writes the class to stderr, which reaches the rank-0 log.
-    say = print0 if jax.process_index() else (
-        lambda line: print(line, file=sys.stderr, flush=True))
+    # Production stdout is /dev/null (runtime.production_stream): on SC runs
+    # rank 0 writes the class to stderr for the SC harness contract; on
+    # one-shot runs keep it in DEBUG so stdout stays clean.
     top = n_occ + int(config.ncond)
     sc = config.qp_solver == "self_consistent"
+    say = (
+        (print0 if jax.process_index() else (lambda line: print(line, file=sys.stderr, flush=True)))
+        if sc else log.debug
+    )
     say(f"  QP matrix: bands 1-{top} counted (nval={int(config.nval)}, "
         f"ncond={int(config.ncond)})"
         + ((", rotated among themselves; "

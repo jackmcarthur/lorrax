@@ -203,11 +203,14 @@ def __getattr__(name: str):
 			return globals()[name]
 	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-def _stage_count(qp_solver) -> int:
-	"""How many manual stages the main log numbers: ISDF, Screening,
-	Self-energy and Quasiparticle bands for a one-shot run; ISDF, the
-	self-consistent driver and Quasiparticle bands for QSGW."""
-	return 3 if qp_solver is QPSolver.SELF_CONSISTENT else 4
+def _stage_count(qp_solver, mode=None) -> int:
+	"""How many manual stages the main log numbers: 3 for QSGW or bare-exchange
+	``x_only``, and 4 (ISDF, Screening, Self-energy, QP bands) otherwise."""
+	if qp_solver is QPSolver.SELF_CONSISTENT:
+		return 3
+	if mode is ComputeMode.X_ONLY:
+		return 3
+	return 4
 
 
 def _manual_stage(index, total, title, *, name):
@@ -224,9 +227,10 @@ class _GWStages:
 	stays nested; ``result`` sets the open stage's ``=>`` text.
 	"""
 
-	def __init__(self, qp_solver):
-		self.total = _stage_count(qp_solver)
+	def __init__(self, qp_solver, mode=None):
+		self.total = _stage_count(qp_solver, mode)
 		self.one_shot = qp_solver is not QPSolver.SELF_CONSISTENT
+		self.x_only = self.one_shot and (mode is ComputeMode.X_ONLY)
 		self._stack = None
 		self.current = None
 
@@ -374,7 +378,7 @@ def _open_production_report(args):
 def _report_head_and_photon_policy(config, report):
     """Report the resolved head and photon policies."""
     direct_photon = uses_direct_bispinor_tangential_head(config)
-    log.info(
+    log.debug(
         f"  Head policy: head_correction={config.head.correction.value}; "
         f"screening_diagrams={config.screening.diagrams.value}; "
         f"direct diagnostic source={config.head.wcoul0_source}. "
@@ -396,37 +400,11 @@ def _report_head_and_photon_policy(config, report):
                 " (packed no-pair 4x4 static response; DEBUG: Gamma-cell "
                 "head disabled by head_correction=off)"),
         }.get(config.bispinor_gw.value, "")
-        log.info(
+        log.debug(
             f"  Bispinor GW policy: bispinor_gw={config.bispinor_gw.value}"
             f"{_bispinor_note}")
-        _bare_taken, _bare_reason = packed_bare_transverse_route(config)
-        if uses_full_bispinor_tangential(config):
-            report.progress(
-                "Photon route   : FULL tangential CC/CT/TC/TT screening "
-                "and sector Sigma; four-current Dyson at each bank frequency")
-        elif uses_bare_transverse_tangential(config):
-            report.progress(
-                "Photon route   : four-spinor CC full-frequency tangential "
-                "screening plus bare TT exchange; no CT/TT Dyson solve "
-                "[theory: docs/theory/bispinor-gw.md#bare-transverse]")
-        elif config.bispinor_gw.value == "full_static_cohsex":
-            report.progress(
-                "Photon route   : packed screened static photon operator "
-                "(sixteen response and Sigma blocks; coupled 4x4 Dyson solve; "
-                "Gamma-cell completion carries charge, mixed, and transverse heads)")
-        else:
-            report.progress(
-                "Photon route   : "
-                + ("bare CC + TT exchange (no chi0, W, or Dyson solve)"
-                   if config.compute_mode is ComputeMode.X_ONLY else
-                   "packed static photon operator (chi_TT = chi_CT = 0; scalar "
-                   "Dyson on CC, W_packed = diag(W_00, D_TT); the Gamma-cell "
-                   "completion carries both the charge head and the bare "
-                   f"<D_TT>) -- {_bare_reason}"
-                   if _bare_taken else
-                   "incumbent charge-screened W + Sigma^B "
-                   f"(gw.sigma_x_bispinor) -- {_bare_reason}")
-                + " [theory: docs/theory/bispinor-gw.md#bare-transverse]")
+        # Photon route & head policy now render cleanly under METHOD (never leaked
+        # before RESOURCES); keep only the head_correction=off warning and DEBUG trace.
         if not uses_static_photon_response(config):
             _banner, _head_record = incumbent_bispinor_head_record(config)
             if _banner:
@@ -440,7 +418,7 @@ def _report_head_and_photon_policy(config, report):
                                "a k-grid convergence / debugging setting, NOT a "
                                "production calculation"),
                         fix="head_correction = full"))
-            report.progress(f"Photon head    : {_head_record}")
+            log.debug(f"  Photon head: {_head_record}")
 
 
 def _derive_zeta_prewarm_specs(mesh_xy, wfn, config, sym, *, include_plane: bool = True):
@@ -630,7 +608,7 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     config = resolve_mpa_sampling_alpha(          # its SETTINGS row states it
         config, material_class, print_fn=print0)
     validate_material_inputs(config, material_class)
-    log.info(f"  Material class: {material_class} (inferred from WFN occupations)")
+    log.debug(f"  Material class: {material_class} (inferred from WFN occupations)")
     sym = wfn.symmetry()
     config = resolve_optical_config(config, trs_allowed=sym.trs_allowed)
     _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=sym)
@@ -731,15 +709,21 @@ def _report_sampling_and_bands(
         nspinor=meta.nspinor)
     _zeta_ranges = zeta_fit_band_ranges(
         band_slices, zeta_fit_edge, log=lambda *args, **kwargs: None)
-    report.input_files(config=config, wfn=wfn, sym=sym, centroids=centroid_basis,
-                       zeta_ranges=_zeta_ranges, band_slices=band_slices,
-                       material_class=material_class)
-    report.sampling(wfn=wfn, sym=sym, centroids=centroid_basis,
-                    consequence=report.trs_consequence(
-                        config=config, sym=sym, material_class=material_class))
+    report.auxiliary_files(
+        config=config, wfn=wfn, sym=sym, centroids=centroid_basis,
+        zeta_ranges=_zeta_ranges, band_slices=band_slices, strict=True)
+    report.wavefunctions(
+        config=config, wfn=wfn, sym=sym, band_slices=band_slices,
+        material_class=material_class)
+    report.sampling(
+        wfn=wfn, sym=sym, centroids=centroid_basis,
+        consequence=report.trs_consequence(
+            config=config, sym=sym, material_class=material_class),
+        show_grid_header=False)
     report.bands(
         config=config, wfn=wfn, band_slices=band_slices,
-        zeta_ranges=_zeta_ranges)
+        zeta_ranges=_zeta_ranges, centroids=centroid_basis,
+        meta=meta, material_class=material_class)
     report.memory_and_routing_plan(
         config=config, meta=meta, band_slices=band_slices,
         mesh_xy=mesh_xy, sym=sym, wfn=wfn)
@@ -753,14 +737,8 @@ def _prepare_isdf_carriers(
     """Produce the fitted ISDF operators and wavefunction views."""
     from .tangential_screening import compile_w_model_ahead
     compile_w_model_ahead(config, meta, sym, mesh_xy)
-    with _manual_stage(1, _stage_count(qp_solver), "ISDF basis and Coulomb metric",
+    with _manual_stage(1, _stage_count(qp_solver, mode), "ISDF basis zeta_q,mu(G) and Coulomb V_q",
                        name="gw_jax.isdf") as _stage:
-        _n_sites = int(np.asarray(centroid_indices).shape[0])
-        _n_ops = int(np.asarray(sym.Rinv_grid).shape[0])
-        _closed = bool(getattr(centroid_basis, "orbit_closed", True))
-        log_stage_row("centroids", f"{_n_sites}, " + (
-            f"orbit-closed under the {_n_ops} operations" if _closed else
-            "not orbit-closed: the run uses the unreduced parents"), stage="isdf")
         isdf = prepare_isdf_and_wavefunctions(
             cfg=config,
             wfn=wfn,
@@ -777,16 +755,8 @@ def _prepare_isdf_carriers(
         # V is a QirrOperator on the q wedge (its array in .values) or a plain array.
         _v_shape = np.shape(getattr(isdf.V_qmunu, "values", isdf.V_qmunu))
         _n_q, _n_mu = (int(v) for v in _v_shape[:2])
-        log_stage_row("V(q)", v_q_detail(
-            n_q=_n_q, n_mu=_n_mu,
-            restart_file=tensors_filename if config.restart else None), stage="isdf")
-        if not config.restart and bool(getattr(config, "write_restart_tensors", False)):
-            # The one file this stage's results go to (written after W).
-            log_stage_row("file written", os.path.join(
-                "tmp", os.path.basename(tensors_filename)) + " (after W, for bse)",
-                stage="isdf")
-        _stage.result(f"zeta and V(q) {'read for' if config.restart else 'on'} "
-                      f"{_n_mu} centroids, {_n_q} q")
+        _q_tag = "IBZ q" if _n_q < int(sym.nk_tot) else "q"
+        _stage.result(f"ISDF basis zeta_q,mu(G) and V_q ready ({_n_mu} sites, {_n_q} {_q_tag})")
     V_qmunu = isdf.V_qmunu
     wfns = isdf.wf_bundle
     green_parent_carrier = getattr(isdf, 'green_parent_carrier', None)
@@ -798,11 +768,21 @@ def _prepare_isdf_carriers(
         if (qp_solver is not QPSolver.SELF_CONSISTENT
             and (mode.is_pole_route or mode is ComputeMode.X_ONLY)) else None)
     if oneshot_occupation_state is not None:
-        log.info(
+        from common.production_report import emit_milestone
+        log.debug(
             f"  one-shot occupations: fixed-N {oneshot_occupation_state.smearing_family} state, "
             f"mu={oneshot_occupation_state.mu_ry * RYD_TO_EV:.8f} eV, "
             f"width={oneshot_occupation_state.smearing_width_ry:.10f} Ry, "
             f"occ_hash={oneshot_occupation_state.occ_hash}")
+        if material_class == "metal":
+            emit_milestone(
+                "Solved fixed-N metallic occupations",
+                details=(
+                    ("chemical pot.", f"mu = {oneshot_occupation_state.mu_ry * RYD_TO_EV:.5f} eV "
+                                      f"({oneshot_occupation_state.smearing_family}, "
+                                      f"width {oneshot_occupation_state.smearing_width_ry * RYD_TO_EV:.4f} eV)"),
+                ),
+            )
     if config.sigma.w_model == "tangential" and qp_solver is not QPSolver.SELF_CONSISTENT:
         from .sc_iteration import resolve_map_tangential_recipe
         energy, states, frame_mu_ev = _oneshot_requested(
@@ -847,13 +827,18 @@ def _prepare_oneshot_response(
     On a metal ``occupation_state`` is the one fixed-N state the body and
     Sigma consume; the head takes it too, with its intraband term."""
     quad, e_ref = None, None
-    if stages.one_shot:
+    if stages.one_shot and do_screened:
         # Stage 2 is the ``gw_jax.screening`` section: the minimax rule, the
         # head response, chi0 -> W, the head fold and the W persist.
-        stages.open(2, "Screening", name="gw_jax.screening")
+        stages.open(
+            2,
+            ("Static screened interaction W(q, 0)"
+             if mode is ComputeMode.COHSEX else "Screened interaction W(q, omega)"),
+            name="gw_jax.screening",
+        )
     if do_screened:
         with timing.section("gw_jax.minimax_quadrature", announce=True,
-                            label="minimax tau-axis"):
+                            label="minimax tau-axis") as _sec_mm:
             with warnings.catch_warnings():
                 if jax.process_index() != 0:
                     warnings.simplefilter("ignore", RuntimeWarning)
@@ -866,6 +851,9 @@ def _prepare_oneshot_response(
                     print_fn=print0)
             quadrature_log.record_minimax(
                 "static", quad, target=config.minimax_config.target_error)
+        if stages.one_shot:
+            from .production_report import log_chi_rules
+            log_chi_rules(elapsed_s=_sec_mm.elapsed)
     oneshot_head_response = None
     oneshot_head_requests = None
     oneshot_mpa_plan = None
@@ -900,78 +888,59 @@ def _prepare_oneshot_response(
                     occupation_state=(occupation_state
                                       if material_class == "metal" else None))
             if material_class == "metal":
+                from common.production_report import emit_milestone
                 from .qsgw_head import metal_head_summary
-                log.info("  " + metal_head_summary(
-                    oneshot_head_response, occupation_state))
+                _ms = metal_head_summary(oneshot_head_response, occupation_state)
+                log.info("  " + _ms)
+                emit_milestone("Built metallic Drude q->0 head response", details=(_ms,))
             log.debug(
                 "  head_correction=full: built direct DFT response and "
                 "head/body wings on the chi0 transition manifold; finalizing "
                 "once against the resident W(Gamma).")
         elif oneshot_omegas.size:
+            from common.production_report import emit_milestone
             log.info(
                 "  MPA fit reuse: deferring to the stored finalized full head; "
                 "skipped the redundant direct DFT head/body-wing allocation. "
                 "The live fit and sampling plan will still be authenticated.")
+            emit_milestone(
+                "Reused certified MPA head fit",
+                details=(("source", os.path.basename(str(config.mpa.fit_reuse_file))),),
+            )
     return (quad, e_ref, oneshot_head_response, oneshot_head_requests, oneshot_mpa_plan)
 
 
 def _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_response, report):
-    """Report the resolved packed screening and Gamma completion."""
-    log.info(
-        "  static photon route: "
-        + ("full_static_cohsex (sixteen chi blocks, one packed "
-           "Dyson solve)" if _screens_current else
-           "bare_transverse as the packed path (chi_TT = chi_CT = 0; "
-           "scalar Dyson on CC, W_packed = diag(W_00, D_TT))")
-        + ("" if not _dynamic_packed else
-           "; DYNAMIC packed route: the CC block carries "
-           f"compute_mode = {mode.value} at every omega and the "
-           "fifteen current blocks are frozen at omega = 0"))
+    """Report the resolved packed screening and Gamma completion as a clean 92-col card."""
+    from common.production_report import emit_milestone
+    route_desc = (
+        "full_static_cohsex (4x4 coupled Dyson, 16 blocks)"
+        if _screens_current else
+        "bare_transverse packed (CC Dyson + bare D_TT)"
+    )
+    if _dynamic_packed:
+        route_desc += f"; dynamic CC ({mode.value}), static current"
     log.debug(
-        "  static photon response: "
+        f"  static photon response: route={route_desc}, "
         f"approximation={photon_response.approximation}, "
         f"current_model={photon_response.current_model}, "
         f"current_contact={photon_response.current_contact}, "
         f"packed_extent={photon_response.layout.packed_extent}")
-    if _dynamic_packed:
-        report.progress(
-            "Photon Sigma   : dynamic packed route -- "
-            f"W_packed(omega) = diag(W_00(omega), W_TT, W_CT) with "
-            f"compute_mode = {mode.value} on the CHARGE block and "
-            "the fifteen current blocks STATIC (omega = 0). The "
-            "charge q->0 head is the dynamic model's; the TT/CT "
-            "q->0 head is the packed Gamma-cell completion's. "
-            "Sigma^B is the TT block of the packed operator, not "
-            "a separate term.")
-    else:
-        report.progress(
-            "Photon Sigma   : static packed route -- all sixteen "
-            "Lorentz blocks contracted once; Sigma_xc = Sigma_SX + "
-            "Sigma_COH and the per-state CC / CT+TC / TT split is "
-            "written to sigma_diag.dat.")
     _hc = photon_response.head_completion
-    report.progress(
-        "Photon head    : "
-        + ("DEBUG: Gamma-cell head disabled by head_correction=off "
-           "(headless packed body; NOT a production calculation)"
-           if _hc is None else
-           "Gamma-cell completion applied (bare <D> into V, "
-           "charge S00/wing head into W); "
-           f"hall_source={_hc.hall_source}; "
-           f"sigma_H={np.asarray(_hc.sigma_H).tolist()} bohr^-1; "
-           f"ward={_hc.ward_residual:.3e}; "
-               f"hermiticity={_hc.hermiticity_residual:.3e}; "
-               f"dyson_forward_bound={_hc.max_dyson_forward_error_bound:.3e}; "
-               f"cubature_orders={_hc.cubature_receipt.orders}"))
-    if _hc is not None:
-        report.progress(
-            "Photon WS cert : "
-            f"orders={_hc.cubature_receipt.orders}; "
-            f"nodes={_hc.observed_physical_counts}; "
-            f"final_error_ratio="
-            f"{_hc.mixed_convergence_error_ratios[-1]:.3e}; "
-            f"max_dyson_backward_residual="
-            f"{_hc.max_backward_residual:.3e}")
+    details: list[tuple[str, str]] = [("route", route_desc)]
+    if _hc is None:
+        details.append(("Gamma head", "disabled (head_correction = off, debug only)"))
+    else:
+        sig_h = ", ".join(f"{float(v):.3e}" for v in np.asarray(_hc.sigma_H).reshape(-1))
+        details.extend([
+            ("Gamma head", f"Hall source = {_hc.hall_source}; sigma_H = [{sig_h}] bohr^-1"),
+            ("checks", f"Ward {_hc.ward_residual:.2e}, Herm {_hc.hermiticity_residual:.2e}, "
+                       f"Dyson fwd {_hc.max_dyson_forward_error_bound:.2e}"),
+            ("WS cubature", f"orders {_hc.cubature_receipt.orders}, "
+                            f"err ratio {_hc.mixed_convergence_error_ratios[-1]:.2e}, "
+                            f"bwd {_hc.max_backward_residual:.2e}"),
+        ])
+    emit_milestone("Certified packed 4x4 static photon screening", details=details)
 
 
 def _run_oneshot_screening(
@@ -1042,10 +1011,9 @@ def _run_oneshot_screening(
             _report_packed_screening(_dynamic_packed, _screens_current, mode, photon_response, report)
         else:
             W_by_role = _screen()
-        # The rules this stage used, and what it built, under its banner.
+        # Any screening rules not yet shown (e.g. probe rules) and the stage result.
         from .production_report import log_chi_rules
         log_chi_rules()
-        _log_screening_rows(W_by_role, V_q, config, mode, sym)
         stages.result(_screening_result(W_by_role, V_q, config, mode))
     return (W_by_role, photon_response, green_parent_carrier, wfns_screening)
 
@@ -1077,10 +1045,19 @@ def _log_screening_rows(W_by_role, V_q, config, mode, sym):
 
 def _screening_result(W_by_role, V_q, config, mode):
 	"""The Screening stage's ``=>`` line."""
+	if not mode.needs_screening:
+		return "no screened W (bare exchange)"
+	if mode is ComputeMode.TANGENTIAL or "tangential" in W_by_role:
+		head = " + q->0 head" if config.head.correction is HeadCorrection.FULL else ""
+		return f"W(q, omega) tangential model{head} ready"
+	if "cd_stream" in W_by_role:
+		return f"CD streaming W(q, z) configured on {_n_q_of(V_q)} q (evaluated in Stage 3)"
+	if mode is ComputeMode.MPA or "mpa_fit" in W_by_role:
+		n_p = int(getattr(getattr(config, "mpa", None), "n_poles", 0) or 0)
+		return f"MPA fit ({n_p} poles) ready on {_n_q_of(V_q)} q"
 	roles = _screening_roles(W_by_role, config, mode)
 	if not roles:
-		return ("no screened W (bare exchange)" if not mode.needs_screening
-		        else "screened response built")
+		return "screened response built"
 	names = ["W(0)" if str(role) == "static" else
 	         ("W(i omega_p)" if omega is None or complex(omega).real == 0.0 else "W(omega_p)")
 	         if str(role) == "probe" else str(role) for role, omega in roles]
@@ -1129,9 +1106,14 @@ def _persist_screening(
                         mesh_xy=mesh_xy, sym=sym, centroid_indices=centroid_indices,
                         print_fn=print0)
             else:
+                from common.production_report import emit_milestone
                 log.info("  Ladder W(0) NOT stored: this route holds no static ladder role "
                          "(compute_mode = tangential); a BSE under "
                          "bse_screening_diagrams = w_bse refuses this ISDF tensor file.")
+                emit_milestone(
+                    "Retained RPA W0_qmunu (ladder W(0) not stored on tangential route)",
+                    details=(("note", "tangential route holds no static ladder role; RPA W0_qmunu kept"),),
+                )
         if (driver_persists_w0(mode, config)
                 and qp_solver is not QPSolver.SELF_CONSISTENT):
             from .sc_iteration import persist_static_w0_artifact
@@ -1252,8 +1234,11 @@ def _run_oneshot_sigma(
                 isdf.V_qmunu = None
 
         v_guard = release_v_after_fit(_drop_v) if can_release_v else contextlib.nullcontext()
+        _sig_idx = 2 if stages.x_only else 3
+        _sig_title = ("Bare exchange self-energy Sigma_x"
+                      if stages.x_only else "Self-energy Sigma = Sigma_x + Sigma_c(omega)")
         with contextlib.nullcontext(
-                stages.open(3, "Self-energy", name="gw_jax.sigma")) as _stage:
+                stages.open(_sig_idx, _sig_title, name="gw_jax.sigma")) as _stage:
             with v_guard:
                 sigma_result = compute_sigma_xc(
                     mode,
@@ -1291,8 +1276,8 @@ def _run_oneshot_sigma(
         # fused sharded Sigma sanity checks (never gather full O(nk * nb^2)).
         _sx_diag_ry = _batched_static_diags_to_host((sigma_result.sigma_x_kij_ry,), mesh_xy)[0]
         sig_x_diag = _degen_avg(np.real(_sx_diag_ry) * RYD_TO_EV, config, enk_dft)
-        log.info("  Bare Σ_X diagonal (eV), k=0: "
-               + "  ".join(f"{sig_x_diag[0, i]:.4f}" for i in range(min(8, sig_x_diag.shape[1]))))
+        log.debug("  Bare Σ_X diagonal (eV), k=0: "
+                  + "  ".join(f"{sig_x_diag[0, i]:.4f}" for i in range(min(8, sig_x_diag.shape[1]))))
         from .sc_iteration import _check_sigma_stage
         _check_sigma_stage(sigma_result, print_fn=print0)
     return (V_q, sigma_result, W_by_role, photon_response)
@@ -1364,9 +1349,9 @@ def _batched_static_diags_to_host(arrays, mesh_xy):
 def _sigma_result_text(mode, band_slices, sym):
 	"""The Self-energy stage's ``=>`` line: what was built, on which states."""
 	parts = {ComputeMode.X_ONLY: "Sigma_x", ComputeMode.COHSEX: "Sigma_x, Sigma_SX + Sigma_COH"}
-	n_bands = int(band_slices.b3) - int(band_slices.b0)
-	return (f"{parts.get(mode, 'Sigma_x, Sigma_c')} on {n_bands} bands x "
-	        f"{int(sym.nk_red)} k")
+	k_tag = "IBZ k" if int(sym.nk_red) < int(sym.nk_tot) else "k"
+	return (f"{parts.get(mode, 'Sigma_x and Sigma_c')} computed on "
+	        f"[{int(band_slices.b0) + 1}:{int(band_slices.b3)}] x {int(sym.nk_red)} {k_tag}")
 
 
 def _load_kinetic_ionic_hamiltonian(band_slices, config, mesh_xy, meta, print0, wfn, *,
@@ -1405,7 +1390,8 @@ def _solve_qp_stage(
     ``kin_ion`` ``None`` loads it here (the mean-field load opens one-shot
     stage 4, Quasiparticle bands)."""
     if stages.one_shot:
-        stages.open(4, "Quasiparticle bands", name="gw_jax.qp_bands")
+        stages.open(3 if stages.x_only else 4,
+                    "Quasiparticle Hamiltonian and bands", name="gw_jax.qp_bands")
     if kin_ion is None:
         kin_ion = _load_kinetic_ionic_hamiltonian(
             band_slices, config, mesh_xy, meta, print0, wfn,
@@ -1442,7 +1428,7 @@ def _solve_qp_stage(
             _maps = list(getattr(sc_result, "rms_history_ev", ()) or ())
             from .sc_report import last_run, sc_stage_verdict
             _stage.result(sc_stage_verdict(last_run(), n_fallback=len(_maps)))
-        stages.open(3, "Quasiparticle bands", name="gw_jax.qp_bands")
+        stages.open(3, "Quasiparticle bands and outputs", name="gw_jax.qp_bands")
         sigma_result = sc_result.sigma_result_dft
         sigma_total = sc_result.sigma_total_dft
         rotations_written = sc_result.rotations_written
@@ -1614,9 +1600,20 @@ def _diagonalize_qp_hamiltonian(
     _nk_qp = int(np.shape(E_full)[0])
     _nk_full = int(np.prod(np.asarray(wfn.kgrid).reshape(-1)[:3]))
     _nk_ibz = int(np.shape(np.asarray(wfn.kpoints))[0])
-    _kset = (" (full zone)" if _nk_qp == _nk_full else
-             " (IBZ)" if _nk_qp == _nk_ibz else "")
-    stages.result(f"H(QP) diagonalized on {_nk_qp} k{_kset}")
+    _kset = ("full-BZ k" if _nk_qp == _nk_full else
+             "IBZ k" if _nk_qp == _nk_ibz else "k")
+    _nb_qp = int(np.shape(E_full)[1])
+    _band_span = (f"[{int(band_slices.b0) + 1}:{int(band_slices.b3)}]"
+                  if band_slices is not None else f"[1:{_nb_qp}]")
+    from common.production_report import emit_milestone
+    emit_milestone(
+        f"Diagonalized full-matrix H(QP) on {_nk_qp} {_kset}",
+        elapsed_s=_sec_eigh.elapsed,
+        details=(
+            ("matrix", f"{_nb_qp} x {_nb_qp} Hermitian per k (bands {_band_span})"),
+        ),
+    )
+    stages.result("H(QP) diagonalized and outputs written")
     sanity.refuse_nonfinite(
         "E_qp (eigh of H_QP)", E_full, print_fn=print0,
         detail="LAPACK returns without complaining on a NaN-bearing matrix, "
@@ -1864,8 +1861,10 @@ def _write_gw_results(
         if results.sigma_kset == SIGMA_KSET_STAR_WEDGE:
             rotation_U = _sm.unfold_star_wedge_to_full_bz(sym, rotation_U)
             rotation_E = np.asarray(_sm.unfold_star_wedge_to_full_bz(sym, rotation_E))
+        _t_rot = time.perf_counter()
+        _rot_path = os.path.join(input_dir, "qp_wfn_rotations.h5")
         write_qp_rotations_artifact(
-            os.path.join(input_dir, "qp_wfn_rotations.h5"),
+            _rot_path,
             U_mnk=rotation_U, E_qp_ry=rotation_E,
             band_start=results.band_start, band_stop=results.band_stop,
             sym=sym, wfn=wfn, kgrid=meta.kgrid,
@@ -1874,6 +1873,15 @@ def _write_gw_results(
             qp_solver=getattr(qp_solver, "value", qp_solver),
             qp_energy_definition=semantics.energy_definition,
             sigma_eval_provenance=semantics.sigma_evaluation_provenance)
+        from common.production_report import emit_file_written
+        _u_sh = " x ".join(str(int(d)) for d in np.shape(rotation_U))
+        _e_sh = " x ".join(str(int(d)) for d in np.shape(rotation_E))
+        emit_file_written(
+            "qp_wfn_rotations.h5",
+            os.path.abspath(_rot_path),
+            elapsed_s=time.perf_counter() - _t_rot,
+            dims=f"U_mnk ({_u_sh}), E_qp ({_e_sh})",
+        )
         rotations_written = True
     if meta.rank == 0:
         write_freq_debug(
@@ -1943,54 +1951,12 @@ def _close_timing(_pre_main, _t_main, meta, print0):
 def _report_final_observables(
         E_full, band_slices, config, enk_dft, head_sigma_split_skn_ry,
         q0_certificates, report, sig_x_diag_ry, sigma_c_at_dft_ev, sigma_c_odd_at_dft_ev,
-        sigma_lorentz_diag_skn_ry, sigma_result, *, sym=None, wfn=None):
-    """Report the sector summaries, any quadrature or Sigma coverage no stage
-    showed, and RESULTS (the band edges and the gap correction)."""
-    def _fmt_sectors(parts_ry):
-        return "; ".join(
-            f"{label} max|diag|={np.max(np.abs(part)):.6e} eV, "
-            f"mean|diag|={np.mean(np.abs(part)):.6e} eV"
-            for label, part in zip(("CC", "CT+TC", "TT"), np.asarray(parts_ry) * RYD_TO_EV))
-    if sigma_lorentz_diag_skn_ry is not None:
-        report.progress("Sigma blocks   : " + _fmt_sectors(sigma_lorentz_diag_skn_ry))
-    if head_sigma_split_skn_ry is not None:
-        report.progress("Head Sigma     : Gamma-cell contribution; " + _fmt_sectors(head_sigma_split_skn_ry))
-    if sigma_c_odd_at_dft_ev is not None:
-        _odd_abs = np.abs(np.asarray(sigma_c_odd_at_dft_ev))
-        # An SC run on shell has no DFT-basis Sigma_c(E_DFT): the share is
-        # then of |Sigma_x| (named in the line below).
-        _xc_diag_ev = (
-            np.sum(np.asarray(sigma_lorentz_diag_skn_ry), axis=0) * RYD_TO_EV
-            if sigma_lorentz_diag_skn_ry is not None else
-            np.asarray(sig_x_diag_ry) * RYD_TO_EV
-            + (0.0 if sigma_c_at_dft_ev is None else np.asarray(sigma_c_at_dft_ev)))
-        _xc_abs = np.abs(_xc_diag_ev)
-        _max_share = (np.max(_odd_abs) / np.max(_xc_abs)
-                      if np.max(_xc_abs) > 0.0 else np.max(_odd_abs))
-        _mean_share = (np.mean(_odd_abs) / np.mean(_xc_abs)
-                       if np.mean(_xc_abs) > 0.0 else np.mean(_odd_abs))
-        _odd_prefix = (
-            "MPA odd Sigma  "
-            if config.compute_mode.is_pole_route
-            else "GN odd Sigma   ")
-        _odd_line = (
-            f"{_odd_prefix}: measured-broken-TR ordered residue; "
-            f"max|sigC_odd|={np.max(_odd_abs):.6e} eV; "
-            f"mean|sigC_odd|={np.mean(_odd_abs):.6e} eV; "
-            f"max-share-of-|Sigma_{'xc' if sigma_c_at_dft_ev is not None or sigma_lorentz_diag_skn_ry is not None else 'x'}|={_max_share:.6e}; "
-            f"mean-share-of-|Sigma_{'xc' if sigma_c_at_dft_ev is not None or sigma_lorentz_diag_skn_ry is not None else 'x'}|={_mean_share:.6e}")
-        if sigma_result.ppm_probe_hermiticity_residual is not None:
-            _odd_line += (
-                f"; W(iomega_p)-Hermiticity="
-                f"{sigma_result.ppm_probe_hermiticity_residual:.3e}")
-        if sigma_result.ppm_odd_even_residue_ratio is not None:
-            _odd_line += (
-                f"; max|D|/max|B|="
-                f"{sigma_result.ppm_odd_even_residue_ratio:.3e}")
-        report.progress(_odd_line)
+        sigma_lorentz_diag_skn_ry, sigma_result, *, sym=None, wfn=None, material_class=None):
+    """Emit end-of-run quadrature summary and structured RESULTS (including
+    metal, bispinor Lorentz sector, and TR-odd sub-tables)."""
     if q0_certificates:
         _q0_cert = max(q0_certificates, key=lambda item: item.final_error_ratio)
-        log.info(
+        log.debug(
             "Slab WS cert   : exact q=0 charge-head cubature; "
             f"orders={_q0_cert.orders}; nodes={_q0_cert.physical_counts}; "
             f"polygon_edges={_q0_cert.polygon_edges}; evaluations="
@@ -2007,7 +1973,13 @@ def _report_final_observables(
     report.results(
         band_slices=band_slices, e_dft_ry=enk_dft, e_qp_ry=E_full,
         config=config, sym=sym, wfn=wfn, sigma_result=sigma_result,
-        sc_run=last_run() if _sc else None)
+        sc_run=last_run() if _sc else None,
+        material_class=material_class,
+        sigma_lorentz_diag_skn_ry=sigma_lorentz_diag_skn_ry,
+        head_sigma_split_skn_ry=head_sigma_split_skn_ry,
+        sigma_c_odd_at_dft_ev=sigma_c_odd_at_dft_ev,
+        sig_x_diag_ry=sig_x_diag_ry,
+        sigma_c_at_dft_ev=sigma_c_at_dft_ev)
 
 
 def _published_artifacts(rows):
@@ -2058,9 +2030,9 @@ def _published_artifacts(rows):
 
     key = next((str(path) for _, path, _ in rows if path is not None), "gw_artifacts")
     got = rank0_read(key, stage="gw.published_artifacts", read=manifest)
-    log.info("  published artifacts:")
+    log.debug("  published artifacts:")
     for line in got["lines"]:
-        log.info(line)
+        log.debug(line)
     return bool(got["ok"])
 
 
@@ -2093,12 +2065,42 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
          os.path.join(input_dir, "qp_wfn_rotations.h5")),
     ]
     if os.path.exists(config.paths.parallel_transport_file):
-        _file_rows.insert(5, ("parallel transport", "read",
+        _file_rows.insert(5, ("Berry curvature [A_k, Sigma_k]", "read",
                               config.paths.parallel_transport_file))
     if config.restart or (getattr(config, "write_restart_tensors", True)
                           and os.path.exists(tensors_filename)):
-        _file_rows.insert(5, ("ISDF restart tensors",
+        _file_rows.insert(5, ("ISDF restart tensors (V, W0)",
                               "read" if config.restart else "written", tensors_filename))
+    _tmp_dir = os.path.dirname(tensors_filename)
+    _zeta_h5 = os.path.join(_tmp_dir, "zeta_q.h5")
+    if os.path.exists(_zeta_h5):
+        _file_rows.insert(5, ("ISDF zeta basis",
+                              "read" if config.restart else "written", _zeta_h5))
+    if config.bispinor:
+        for _mu_l in (1, 2, 3):
+            _zt = os.path.join(_tmp_dir, f"zeta_q_mu{_mu_l}.h5")
+            if os.path.exists(_zt):
+                _file_rows.append((f"transverse zeta (mu_L={_mu_l})",
+                                   "read" if config.restart else "written", _zt))
+        _vq_bi = os.path.join(_tmp_dir, "v_q_bispinor.h5")
+        if os.path.exists(_vq_bi):
+            _file_rows.append(("4-current bare Coulomb V_q",
+                               "read" if config.restart else "written", _vq_bi))
+        _hall_f = getattr(config.paths, "static_gauge_hall_file", None)
+        if _hall_f and os.path.exists(_hall_f):
+            _file_rows.insert(5, ("static gauge Hall", "read", str(_hall_f)))
+    _mpa_reuse = getattr(getattr(config, "mpa", None), "fit_reuse_file", None)
+    if _mpa_reuse and os.path.exists(_mpa_reuse):
+        _file_rows.insert(5, ("reused MPA fit", "read", str(_mpa_reuse)))
+    _init_rot = getattr(getattr(config, "sc", None), "initial_qp_rotations_file", None)
+    if _init_rot and os.path.exists(_init_rot):
+        _file_rows.insert(5, ("SC initial QP rotations", "read", str(_init_rot)))
+    _hub_in = getattr(config.paths, "hubbard_input", None)
+    if _hub_in and os.path.exists(_hub_in):
+        _file_rows.insert(5, ("DFT+U Hubbard input", "read", str(_hub_in)))
+    _hub_occ = getattr(config.paths, "hubbard_occupations", None)
+    if _hub_occ and os.path.exists(_hub_occ):
+        _file_rows.insert(5, ("DFT+U occupations", "read", str(_hub_occ)))
     _wfn_qp = os.path.join(input_dir, "WFN_qp.h5")
     # The row is shown when the file was written, or when the deck asked for
     # it (write_wfn_h5 is on by default, and the one-shot writer may skip it).
@@ -2106,6 +2108,26 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
     if bool(config.debug.write_wfn_h5) and (os.path.exists(_wfn_qp) or _wfn_qp_asked):
         _file_rows.append((QP_WFN_FILE_ROLE,
                            "written" if os.path.exists(_wfn_qp) else "absent", _wfn_qp))
+    _dip_qsgw = os.path.join(input_dir, "dipole_qsgw.h5")
+    if os.path.exists(_dip_qsgw):
+        _file_rows.append(("QSGW updated dipoles", "written", _dip_qsgw))
+    _eqp_g0w0 = os.path.join(input_dir, "eqp_g0w0.dat")
+    if os.path.exists(_eqp_g0w0):
+        _file_rows.append(("G0W0 complex energies", "written", _eqp_g0w0))
+    _sig_lor = os.path.join(input_dir, "sigma_lorentz_oneshot.h5")
+    if os.path.exists(_sig_lor):
+        _file_rows.append(("Lorentz sector Sigma", "written", _sig_lor))
+    _sig_dbg = os.path.join(input_dir, "sigma_freq_debug.dat")
+    if os.path.exists(_sig_dbg):
+        _file_rows.append(("Sigma frequency debug", "written", _sig_dbg))
+    for _cd_role, _cd_name in (
+        ("CD Sigma own-energy", "cd_sigma_own_energy.npz"),
+        ("CD Sigma receipt", "cd_sigma_receipt.json"),
+        ("CD leak ledger", "cd_leak_ledger.csv"),
+    ):
+        _cd_p = os.path.join(input_dir, _cd_name)
+        if os.path.exists(_cd_p):
+            _file_rows.append((_cd_role, "written", _cd_p))
     if config.paths.centroids_file_current and (
             os.path.realpath(str(config.paths.centroids_file_current))
             != os.path.realpath(str(config.paths.centroids_file))):
@@ -2190,7 +2212,7 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 	    centroid_basis=centroid_basis)
 	# Stages 2-4 of the main log (one-shot: Screening, Self-energy, QP bands;
 	# QSGW: its driver, QP bands), each opened by the helper that starts it.
-	with _GWStages(qp_solver) as stages:
+	with _GWStages(qp_solver, mode=mode) as stages:
 		(
 		    quad, e_ref, oneshot_head_response, oneshot_head_requests, oneshot_mpa_plan) = _prepare_oneshot_response(
 		    config, do_screened, input_dir, material_class, mesh_xy, meta, mode, print0, qp_solver,
@@ -2273,7 +2295,8 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 	_report_final_observables(
 	    E_full, band_slices, config, enk_dft, head_sigma_split_skn_ry,
 	    q0_certificates, report, sig_x_diag_ry, sigma_c_at_dft_ev, sigma_c_odd_at_dft_ev,
-	    sigma_lorentz_diag_skn_ry, sigma_result, sym=sym, wfn=wfn)
+	    sigma_lorentz_diag_skn_ry, sigma_result, sym=sym, wfn=wfn,
+	    material_class=material_class)
 	(
 	    _file_rows) = _report_file_rows(
 	    args, config, input_dir, report, sigma_omega_h5_path, tensors_filename,

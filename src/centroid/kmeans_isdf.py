@@ -1097,8 +1097,8 @@ def weighted_kmeans_jax(
             lloyd_positions.delete()
             lloyd_rho.delete()
         steps = int(steps)
-        log.info(f"Lloyd: {steps} steps, max movement = "
-                 f"{float(jnp.sqrt(max_mv_sq)):.6f}")
+        log.debug(f"Lloyd: {steps} steps, max movement = "
+                  f"{float(jnp.sqrt(max_mv_sq)):.6f}")
 
         labels = None
         if return_labels:

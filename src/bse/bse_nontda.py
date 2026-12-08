@@ -403,6 +403,7 @@ def _materialize_A_B(pair, args, sh, nc, nv, nk, *, col_chunk=_DENSE_COL_CHUNK):
     ``pair(E, -1) = (A - B) E`` (module docstring); one call takes the chunk
     twice, ``[E; E]`` with signs ``[+1; -1]``, and ``A = (F + G)/2``,
     ``B = (F - G)/2``.  Every operator application is used."""
+    from common.progress import LoopProgress
     from lxkit import device_put_process_local
     N = nc * nv * nk
     if N > _DENSE_N_MAX:
@@ -413,15 +414,19 @@ def _materialize_A_B(pair, args, sh, nc, nv, nk, *, col_chunk=_DENSE_COL_CHUNK):
     to_host = _replicate_jit(sh.X.mesh)
     A_out = np.empty((N, N), dtype=np.complex128)       # [flat, col]
     B_out = np.empty((N, N), dtype=np.complex128)
-    for c0 in range(0, N, int(col_chunk)):
-        b = min(int(col_chunk), N - c0)
-        blk = _eye_chunk(c0, b, N, nc, nv, nk)           # (b, nc, nv, nk)
-        U = device_put_process_local(np.concatenate([blk, blk], axis=0), sh.X)
-        s = jnp.concatenate([jnp.ones((b,)), -jnp.ones((b,))])
-        FG = np.asarray(to_host(pair(U, s, *args)).addressable_data(0)).reshape(2 * b, N)
-        F, G = FG[:b].T, FG[b:].T
-        A_out[:, c0:c0 + b] = 0.5 * (F + G)
-        B_out[:, c0:c0 + b] = 0.5 * (F - G)
+    n_chunks = (N + int(col_chunk) - 1) // int(col_chunk)
+    with LoopProgress(n_chunks, title="dense full-BSE A, B assembly",
+                      item_name="chunk", quiet_single=True) as prog:
+        for c0 in range(0, N, int(col_chunk)):
+            b = min(int(col_chunk), N - c0)
+            blk = _eye_chunk(c0, b, N, nc, nv, nk)           # (b, nc, nv, nk)
+            U = device_put_process_local(np.concatenate([blk, blk], axis=0), sh.X)
+            s = jnp.concatenate([jnp.ones((b,)), -jnp.ones((b,))])
+            FG = np.asarray(to_host(pair(U, s, *args)).addressable_data(0)).reshape(2 * b, N)
+            F, G = FG[:b].T, FG[b:].T
+            A_out[:, c0:c0 + b] = 0.5 * (F + G)
+            B_out[:, c0:c0 + b] = 0.5 * (F - G)
+            prog.step()
     return A_out, B_out
 
 
@@ -435,24 +440,29 @@ def _materialize_K(couple, up, low, sh, nc, nv, nk, *, col_chunk=_DENSE_COL_CHUN
     A_low E]``.  ``B_low`` is MEASURED, not set to ``B^H``: the two rows come
     from different operand sets, and :func:`solve_nontda_definite_pencil`
     refuses when they disagree."""
+    from common.progress import LoopProgress
     from lxkit import device_put_process_local
     N = nc * nv * nk
     if N > _DENSE_N_MAX:
         raise ValueError(_dense_refusal(N))
     to_host = _replicate_jit(sh.X.mesh)
     blocks = [np.empty((N, N), dtype=np.complex128) for _ in range(4)]
-    for c0 in range(0, N, int(col_chunk)):
-        b = min(int(col_chunk), N - c0)
-        blk = _eye_chunk(c0, b, N, nc, nv, nk)
-        zeros = np.zeros_like(blk)
-        E0 = device_put_process_local(np.concatenate([blk, zeros], axis=0), sh.X)
-        Z0 = device_put_process_local(np.concatenate([zeros, blk], axis=0), sh.X)
-        one = jnp.ones((2 * b,))
-        top = np.asarray(to_host(couple(E0, Z0, one, *up)).addressable_data(0)).reshape(2 * b, N)
-        bot = np.conj(np.asarray(to_host(couple(Z0, E0, one, *low)).addressable_data(0))
-                      ).reshape(2 * b, N)
-        blocks[0][:, c0:c0 + b], blocks[1][:, c0:c0 + b] = top[:b].T, top[b:].T
-        blocks[2][:, c0:c0 + b], blocks[3][:, c0:c0 + b] = bot[:b].T, bot[b:].T
+    n_chunks = (N + int(col_chunk) - 1) // int(col_chunk)
+    with LoopProgress(n_chunks, title="dense full-BSE K(Q) assembly",
+                      item_name="chunk", quiet_single=True) as prog:
+        for c0 in range(0, N, int(col_chunk)):
+            b = min(int(col_chunk), N - c0)
+            blk = _eye_chunk(c0, b, N, nc, nv, nk)
+            zeros = np.zeros_like(blk)
+            E0 = device_put_process_local(np.concatenate([blk, zeros], axis=0), sh.X)
+            Z0 = device_put_process_local(np.concatenate([zeros, blk], axis=0), sh.X)
+            one = jnp.ones((2 * b,))
+            top = np.asarray(to_host(couple(E0, Z0, one, *up)).addressable_data(0)).reshape(2 * b, N)
+            bot = np.conj(np.asarray(to_host(couple(Z0, E0, one, *low)).addressable_data(0))
+                          ).reshape(2 * b, N)
+            blocks[0][:, c0:c0 + b], blocks[1][:, c0:c0 + b] = top[:b].T, top[b:].T
+            blocks[2][:, c0:c0 + b], blocks[3][:, c0:c0 + b] = bot[:b].T, bot[b:].T
+            prog.step()
     return tuple(blocks)
 
 
@@ -818,6 +828,8 @@ _DAVIDSON_SIGMA_TOL = 1e-8
 #: nk)`` pairs of those roots on the mesh's transition axes (None when there
 #: are none).
 LAST_DAVIDSON: dict = {}
+#: Snapshot of the last dense full-BSE solve (symplectic residual & route).
+LAST_DENSE: dict = {}
 
 
 def release_last_davidson_vectors() -> None:
@@ -925,12 +937,12 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
             diag_low = build_bse_exact_diagonal(
                 low[4], low[5], low[0], low[3], w_q0, low[8], low[7], nk, sharding=diag_sh,
                 exchange_channel=channel, memo=False, occupation_weights=weights_low)
-    log.info("full-BSE Davidson preconditioner: " + (
+    log.debug("full-BSE Davidson preconditioner: " + (
         f"exact diagonal of A, dE + (V_x{' - W_d' if include_W else ''})/nk" if route == "exact"
         else "bare dE") + (", paired as [D; -D]" if paired else
                            ", with the partner's diagonal as [D; -D_low] (finite pair momentum)"))
     if davidson_olsen:
-        log.info("full-BSE Davidson preconditioner: Olsen correction ON (Sigma metric)")
+        log.debug("full-BSE Davidson preconditioner: Olsen correction ON (Sigma metric)")
     # Occupation weights: folded into exact diagonal above; bare diagonal still applies mask here.
     if weights is not None:
         from .bse_davidson_helpers import occupation_diagonal, occupation_start_block
@@ -956,12 +968,12 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
                                n_random=int(davidson_n_random_init), mesh=mesh_xy, sharding=sh.X)
     cap = basis_capacity(davidson_m_max, n_solve, n_eig, nc * nv * nk, paired=paired)
     stored = (2 if paired else 4) * cap
-    log.info(f"full-BSE Davidson: {n_eig} roots + {n_solve - n_eig} margin"
-             + ("" if davidson_margin_tol_mev is None else
-                f" (locked at {float(davidson_margin_tol_mev):g} meV)")
-             + f", basis capacity {cap} {'real-form' if paired else 'pair'} vectors, storing "
-               f"{stored} trial vectors (basis and images); instability: {on_indefinite}"
-             + ("" if paired else "; finite pair momentum: the unpaired form, K on [X; Y]"))
+    log.debug(f"full-BSE Davidson: {n_eig} roots + {n_solve - n_eig} margin"
+              + ("" if davidson_margin_tol_mev is None else
+                 f" (locked at {float(davidson_margin_tol_mev):g} meV)")
+              + f", basis capacity {cap} {'real-form' if paired else 'pair'} vectors, storing "
+                f"{stored} trial vectors (basis and images); instability: {on_indefinite}"
+              + ("" if paired else "; finite pair momentum: the unpaired form, K on [X; Y]"))
     _price_davidson_basis(stored // 2, X0, mesh_xy)
     tol_ry = float(davidson_tol_mev) / ry_mev
     if paired:
@@ -997,7 +1009,8 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
         tol=tol_ry, lock_converged=True,
         margin_lock=(1.0 if davidson_margin_tol_mev is None else
                      max(1.0, float(davidson_margin_tol_mev) / float(davidson_tol_mev))),
-        on_indefinite=on_indefinite, verbose=False,      # the stop line below is this route's
+        on_indefinite=on_indefinite,
+        verbose=(davidson_plan_key != "exciton_bands"),  # progress bar on single-Q solves only
         refusal_notes={
             "definite": "The energy unit here is Ry.  In bse_jax: full_bse_instability = continue "
                         "(solve_bse_nontda_sharded: on_indefinite='continue').  No eigenpairs "
@@ -1153,26 +1166,42 @@ def solve_bse_nontda_sharded(data, mesh_xy, *, n_eig=5, include_W=True,
         from .bse_davidson_helpers import w_q0_for_precond
         w_q0 = w_q0_for_precond(data)
     pair, args, low = _operator(data, mesh_xy, sh, include_W=include_W)
+    import common.timing as timing
     N = nc * nv * nk
     if solver == "davidson":
         from common.collectives import replicate_to_mesh
-        omega, pairs, info = _solve_nontda_davidson(
-            pair, args, data, mesh_xy, sh, n_eig, include_W=include_W, w_q0=w_q0, low=low, **opts)
+        with timing.section("bse.nontda.davidson"):
+            omega, pairs, info = _solve_nontda_davidson(
+                pair, args, data, mesh_xy, sh, n_eig, include_W=include_W, w_q0=w_q0, low=low, **opts)
         return (replicate_to_mesh(np.asarray(omega), mesh_xy), pairs,
                 jnp.int32(int(info["iterations"])))
     if low is not None:
-        A, B, B_low, A_low = _materialize_K(pair, args, low, sh, nc, nv, nk)
-        omega, Z = solve_nontda_definite_pencil(A, B, n_eig, lower=(B_low, A_low))
-        evecs = np.stack([Z[:N, :].T.reshape(n_eig, nc, nv, nk),
-                          Z[N:, :].T.reshape(n_eig, nc, nv, nk)], axis=1)
+        with timing.section("bse.nontda.assemble"):
+            A, B, B_low, A_low = _materialize_K(pair, args, low, sh, nc, nv, nk)
+        with timing.section("bse.nontda.eigh"):
+            omega, Z = solve_nontda_definite_pencil(A, B, n_eig, lower=(B_low, A_low))
+        _X, _Y = Z[:N, :], Z[N:, :]
+        _symp = float(np.max(np.abs(_X.conj().T @ _X - _Y.conj().T @ _Y - np.eye(n_eig))))
+        LAST_DENSE.clear()
+        LAST_DENSE.update(route="definite_pencil", positive_definite=True, symplectic_residual=_symp, n_eig=int(n_eig))
+        evecs = np.stack([_X.T.reshape(n_eig, nc, nv, nk),
+                          _Y.T.reshape(n_eig, nc, nv, nk)], axis=1)
         return jnp.asarray(omega), _on_mesh(evecs, mesh_xy), jnp.int32(0)
-    A, B = _materialize_A_B(pair, args, sh, nc, nv, nk)
-    if _h_is_real(A, B):
-        omega, Z = solve_nontda_product(A, B, n_eig)           # real / RPA
-    else:
-        omega, Z = solve_nontda_definite_pencil(A, B, n_eig)   # optical spinor
-    evecs = np.stack([Z[:N, :].T.reshape(n_eig, nc, nv, nk),
-                      Z[N:, :].T.reshape(n_eig, nc, nv, nk)], axis=1)
+    with timing.section("bse.nontda.assemble"):
+        A, B = _materialize_A_B(pair, args, sh, nc, nv, nk)
+    with timing.section("bse.nontda.eigh"):
+        if _h_is_real(A, B):
+            _dense_route = "product"
+            omega, Z = solve_nontda_product(A, B, n_eig)           # real / RPA
+        else:
+            _dense_route = "definite_pencil"
+            omega, Z = solve_nontda_definite_pencil(A, B, n_eig)   # optical spinor
+    _X, _Y = Z[:N, :], Z[N:, :]
+    _symp = float(np.max(np.abs(_X.conj().T @ _X - _Y.conj().T @ _Y - np.eye(n_eig))))
+    LAST_DENSE.clear()
+    LAST_DENSE.update(route=_dense_route, positive_definite=True, symplectic_residual=_symp, n_eig=int(n_eig))
+    evecs = np.stack([_X.T.reshape(n_eig, nc, nv, nk),
+                      _Y.T.reshape(n_eig, nc, nv, nk)], axis=1)
     return jnp.asarray(omega), _on_mesh(evecs, mesh_xy), jnp.int32(0)
 
 

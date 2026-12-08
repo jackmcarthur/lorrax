@@ -213,42 +213,47 @@ def exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
     head_scalars = []
     v_gamma = (device_put_process_local(V_q0, grid_xy)
                if mesh_xy is None else _place_xy(V_q0, mesh_xy))
+    from common.progress import LoopProgress
     n_eval_calls = 0
-    for iQ in range(nQ):
-        if is_gamma_q(Qpath[iQ]):
-            V_rows.append(_hermitize(v_gamma, mesh_xy))       # production q=0 tile
-            continue
-        q_tile_np = exchange_tile_momentum(Qpath[iQ])
-        n_eval_calls += 1
-        if route == "ongrid":
-            ix, iy, iz = _tile_index(q_tile_np, kgrid_vq)
-            if mesh_xy is None and not hasattr(V_ongrid, "unfold"):
+    with LoopProgress(nQ, title=f"exchange V_Q tiles ({route})",
+                      item_name="Q-point", quiet_single=True) as vq_prog:
+        for iQ in range(nQ):
+            if is_gamma_q(Qpath[iQ]):
+                V_rows.append(_hermitize(v_gamma, mesh_xy))       # production q=0 tile
+                vq_prog.step()
+                continue
+            q_tile_np = exchange_tile_momentum(Qpath[iQ])
+            n_eval_calls += 1
+            if route == "ongrid":
+                ix, iy, iz = _tile_index(q_tile_np, kgrid_vq)
+                if mesh_xy is None and not hasattr(V_ongrid, "unfold"):
+                    V_rows.append(_hermitize(
+                        device_put_process_local(V_ongrid[:, :, ix, iy, iz], grid_xy), None))
+                else:
+                    V_rows.append(_slice_ongrid_herm(
+                        V_ongrid, ix, iy, iz, mesh_xy, kgrid_vq=kgrid_vq))
+            elif route == "refit":
+                zx_fit, rst = refit
                 V_rows.append(_hermitize(
-                    device_put_process_local(V_ongrid[:, :, ix, iy, iz], grid_xy), None))
+                    vq_interp.refit_vq(zx_fit, rst, q_tile_np, mesh_xy,
+                                       log_fn=log_fn, n_mu_out=n_rmu_pad), mesh_xy))
             else:
-                V_rows.append(_slice_ongrid_herm(
-                    V_ongrid, ix, iy, iz, mesh_xy, kgrid_vq=kgrid_vq))
-        elif route == "refit":
-            zx_fit, rst = refit
-            V_rows.append(_hermitize(
-                vq_interp.refit_vq(zx_fit, rst, q_tile_np, mesh_xy,
-                                   log_fn=log_fn, n_mu_out=n_rmu_pad), mesh_xy))
-        else:
-            zx, prep, eval_vq, pinvF, coeffs_packed = interp
-            q_tile = jnp.asarray(q_tile_np)
-            if head_mbz:
-                gstar, head_val, M_ab = vq_interp.minibz_head_vlr(
-                    zx, prep, q_tile_np, alpha=alpha, moment=True)
-                M_rows[iQ] = M_ab
-                V_rows.append(_hermitize(eval_vq(
-                    q_tile, prep["V_SRc"], pinvF, coeffs_packed,
-                    jnp.asarray(0.0, dtype=jnp.float64),
-                    jnp.asarray(gstar, dtype=jnp.int32)), mesh_xy))
-                head_scalars.append(
-                    (iQ, float(head_val), float(np.trace(M_ab))))
-            else:
-                V_rows.append(_hermitize(eval_vq(
-                    q_tile, prep["V_SRc"], pinvF, coeffs_packed), mesh_xy))
+                zx, prep, eval_vq, pinvF, coeffs_packed = interp
+                q_tile = jnp.asarray(q_tile_np)
+                if head_mbz:
+                    gstar, head_val, M_ab = vq_interp.minibz_head_vlr(
+                        zx, prep, q_tile_np, alpha=alpha, moment=True)
+                    M_rows[iQ] = M_ab
+                    V_rows.append(_hermitize(eval_vq(
+                        q_tile, prep["V_SRc"], pinvF, coeffs_packed,
+                        jnp.asarray(0.0, dtype=jnp.float64),
+                        jnp.asarray(gstar, dtype=jnp.int32)), mesh_xy))
+                    head_scalars.append(
+                        (iQ, float(head_val), float(np.trace(M_ab))))
+                else:
+                    V_rows.append(_hermitize(eval_vq(
+                        q_tile, prep["V_SRc"], pinvF, coeffs_packed), mesh_xy))
+            vq_prog.step()
     # Certification twins: the producer's stored tile at each cert Q, so the
     # eigenvalue difference of the two solve rows is the exchange alone.
     for iQ in cert_idx:

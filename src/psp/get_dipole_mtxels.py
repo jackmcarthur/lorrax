@@ -38,9 +38,10 @@ if TYPE_CHECKING:
 	KStarMap = apply_band_matrix_symmetry = _LAZY
 	star_broadcast = star_tables_of = unfold_vector = _LAZY
 	gather_k_blocks = CapturedBlock = PreprocessingProductionReport = _LAZY
-	StageSequence = dipole_result_rows = parallel_transport_text = _LAZY
+	StageSequence = dipole_result_rows = kv_block_lines = parallel_transport_text = _LAZY
+	emit_file_written = emit_milestone = _LAZY
 	soc_setting = soc_text = spin_text = stage_row = LoopProgress = _LAZY
-	GATE_RE = Setting = band_range = pseudopotential_file_rows = _LAZY
+	GATE_RE = Setting = symmetry_inline_text = band_range = pseudopotential_file_rows = _LAZY
 	SweepGeometry = dipole_operator = sweep_matrix_elements = _LAZY
 	sweep_uniform_current_matrix_elements = vnl_velocity_operator = _LAZY
 	WFN_FINGERPRINT_SCHEME = build_g_table_index = lookup_g_wrap_indexed = _LAZY
@@ -71,11 +72,12 @@ def _load_deps():
 	from common.collectives import gather_k_blocks
 	from common.preprocessing_output import (
 		CapturedBlock, PreprocessingProductionReport, StageSequence,
-		dipole_result_rows, parallel_transport_text, soc_setting, soc_text,
-		spin_text, stage_row,
+		dipole_result_rows, kv_block_lines, parallel_transport_text,
+		soc_setting, soc_text, spin_text, stage_row,
 	)
+	from common.production_report import emit_file_written, emit_milestone
 	from common.progress import LoopProgress
-	from common.report_blocks import GATE_RE, Setting
+	from common.report_blocks import GATE_RE, Setting, symmetry_inline_text
 	from common.scientific_output import band_range, pseudopotential_file_rows
 	from common.mtxel_sweep import (
 		SweepGeometry, dipole_operator, sweep_matrix_elements,
@@ -1142,7 +1144,7 @@ def _publish_dft_velocity(args, H_v, psi_G, *, return_collapsed_position: bool =
         if jax.process_index() == 0 and pt_path.exists():
             os.remove(pt_path)
         _note_parallel_transport_dropped(args, exc)
-        log.info(f"  parallel-transport artifact: not written ({exc})")
+        log.info(f"  Berry curvature (for [A_k, Sigma_k]): not written ({exc})")
         return (None, None) if return_collapsed_position else None
     return (pt_path, pos) if return_collapsed_position else pt_path
 
@@ -1168,7 +1170,7 @@ def _complete_parallel_transport(args, pt_path, **kwargs):
         if jax.process_index() == 0 and Path(pt_path).exists():
             os.remove(pt_path)
         _note_parallel_transport_dropped(args, exc)
-        log.info(f"  parallel-transport artifact: not written ({exc})")
+        log.info(f"  Berry curvature (for [A_k, Sigma_k]): not written ({exc})")
         return None
     if jax.process_index() == 0:
         os.replace(pt_path, final)
@@ -1199,7 +1201,7 @@ def _parallel_transport_outer_bands(args, wfn, head_nbands, parser):
         int(n) == 1 for n in np.asarray(wfn.kgrid).reshape(-1)[:3])
     if getattr(args, "parallel_transport_defaulted", False) and \
             undersampled_link_axes(wfn.kgrid):
-        log.info("  parallel-transport artifact: not written (the k grid "
+        log.info("  Berry curvature (for [A_k, Sigma_k]): not written (the k grid "
                  f"{tuple(int(n) for n in wfn.kgrid)} has no link stencil on "
                  f"{undersampled_link_axes(wfn.kgrid)})")
         args.parallel_transport_dropped = (
@@ -1255,11 +1257,12 @@ def _prov_show(v) -> str:
 
 #: The report's major-stage table: ``(label, timing sections...)``.
 _STAGES = (
+	("wavefunction & V_NL setup", "load_wfn", "vnl_setup"),
 	("psi(G) sphere read", "load_psi_sphere"),
 	("q=0 velocity", "dipole_sweep"),
-	("parallel gauge", "parallel_transport_velocity",
+	("Berry curvature", "parallel_transport_velocity",
 	 "parallel_transport_links"),
-	("gauge validation", "parallel_transport_validation"),
+	("Berry check", "parallel_transport_validation"),
 	("finite-q matrices", "finite_q"),
 	("artifact write", "write_h5"),
 )
@@ -1508,63 +1511,166 @@ def parse_args(argv=None):
 	return parser, args
 
 
-def _report_run_facts(report, *, wfn, sym, meta, pseudos, bispinor, nval,
-                      ncond, nband, nband_eff, head_nbands) -> None:
-    """The numerical environment (JSON), SYSTEM, SYMMETRY, K POINTS and BAND
-    WINDOWS of the q = 0 route (print-only)."""
-    from psp.pseudos import pseudo_summary_rows
+def _report_run_facts(report, *, args, params, wfn, wfn_path, sym, meta, pseudos,
+                      vnl_setup, hubbard_setup, hubbard_in, hubbard_stamp,
+                      bispinor, nval, ncond, nband, nband_eff, head_nbands,
+                      input_file: str | None = None) -> None:
+    """Compact METHOD, INPUT FILES, WAVEFUNCTIONS, MEMORY PLAN (print-only)."""
+    from common.memory_plan import build_dipole_memory_plan, device_memory_limits
+    from psp.pseudos import upf_input_note
+
+    deck_mem_gb = float((params or {}).get("memory_per_device_gb") or 0.0)
+    if deck_mem_gb > 0.0:
+        try:
+            from common.gpu_utils import resolve_device_budget_gb
+            resolve_device_budget_gb(deck_mem_gb)
+        except Exception:  # noqa: BLE001
+            pass
+
     report.environment(wfn=wfn, lines=(
         "Matrix storage : distributed band blocks on the X x Y mesh",
         "Output writer  : SlabIO collective write from the band shards",
     ))
-    report.system(
-        natoms=int(np.asarray(wfn.atom_crys).shape[0]),
-        species=sorted(str(name) for name in pseudos),
-        fft_grid=meta.fft_grid,
-        pseudopotentials=pseudo_summary_rows(pseudos),
-        rows=(("spin", spin_text(nspin=int(getattr(wfn, "nspin", 1)),
-                                 nspinor=int(wfn.nspinor),
-                                 bispinor=bool(bispinor))),))
-    report.sampling(wfn=wfn, sym=sym)
-    nelec = int(wfn.nelec)
-    report.bands((
-        ("occupied", f"{band_range(0, nelec)} "
-                     f"({float(getattr(wfn, 'num_electrons', nelec)):.5f} electrons)"),
-        ("matrix written", band_range(0, head_nbands)),
-        ("deck window", f"valence {band_range(max(0, nelec - nval), nelec)}, "
-                        f"conduction {band_range(nelec, min(nband_eff, nelec + ncond))}"),
-        ("polarizability", band_range(0, min(nband_eff, nband))),
-    ) + ((("link bands", band_range(0, nband_eff)),)
-         if int(nband_eff) != int(head_nbands) else ()))
+    req_nb = (params or {}).get("nband") or (params or {}).get("number_bands")
+    nb_adj = ""
+    if req_nb is not None:
+        req_i = int(req_nb)
+        if int(head_nbands) < req_i:
+            nb_adj = f"; clamped from {req_i}"
+        elif int(head_nbands) > req_i:
+            nb_adj = f"; widened from {req_i} to cover nelec+ncond"
+    op_val = "p (V_NL omitted)" if args.skip_vnl else "p + i[V_NL, r]"
+    if hubbard_setup is not None:
+        op_val += f" + i[V_U, r] ({hubbard_in.card.formulation})"
+    if not args.skip_vnl and str(args.vnl_mode) != "analytic":
+        op_val += f" ({args.vnl_mode} FD)"
+    pt_outer = getattr(args, "parallel_transport_sweep_bands", None)
+    link_nb = (int(pt_outer) if pt_outer is not None else int(nband_eff))
+    if args.parallel_transport_out is not None:
+        berry_val = "enabled (for QSGW commutator [A_k, Sigma_k])"
+        if link_nb != int(head_nbands):
+            berry_val += f", link bands {band_range(0, link_nb)}"
+    else:
+        berry_val = "disabled"
+    method_rows: list[tuple[str, str]] = [
+        ("operator", op_val),
+        ("bands", f"{band_range(0, head_nbands)} ({head_nbands} of {int(wfn.nbands)}{nb_adj})"),
+        ("Berry curvature", berry_val),
+    ]
+    if args.with_finite_q:
+        method_rows.append(("finite-q SOS", "enabled"))
+    if getattr(args, "dipole_band_rows", 0):
+        method_rows.append(("row cap", band_range(0, int(args.dipole_band_rows))))
+    report.heading("Method")
+    report.emit_lines(kv_block_lines(method_rows))
+
+    from common.input_preflight import InputFileSpec, validate_input_files
+    _kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+    _nb = int(np.asarray(wfn.energies).shape[-1])
+    _specs: list[InputFileSpec] = []
+    if input_file:
+        _specs.append(InputFileSpec("input deck", str(input_file), kind="deck", required=True))
+    _specs.append(InputFileSpec(
+        "wavefunctions", str(wfn_path), kind="wfn", required=True,
+        note=f"{_kg[0]}x{_kg[1]}x{_kg[2]} ({int(sym.nk_red)} IBZ), {_nb} bands",
+    ))
+    if not args.skip_vnl:
+        for _el in sorted(pseudos):
+            _p_path = getattr(pseudos[_el], "_source_path", None)
+            if _p_path:
+                _specs.append(InputFileSpec(
+                    f"UPF ({_el})", str(_p_path), kind="upf", required=True,
+                    note=upf_input_note(pseudos[_el]),
+                ))
+    if hubbard_in is not None:
+        for _hr, _hp in (("DFT+U parameters", getattr(hubbard_in, "input_path", None)),
+                         ("DFT+U occupations", getattr(hubbard_in, "occupations_path", None))):
+            if _hp:
+                _specs.append(InputFileSpec(_hr, str(_hp), kind="generic", required=True))
+    report.input_files_card(validate_input_files(
+        _specs, strict=True, stage="dipole.input_preflight",
+    ))
+
+    report.electronic_structure(
+        wfn=wfn, sym=sym, source_name=Path(str(wfn_path)).name,
+        sys_dim=(params or {}).get("sys_dim"), bispinor=bool(bispinor),
+        extra_rows=[("symmetries", symmetry_inline_text(sym))],
+        include_time_reversal=False,
+    )
+    budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
+    plan = build_dipole_memory_plan(
+        nk_full=int(sym.nk_tot), nk_irr=int(sym.nk_red),
+        nb_head=int(head_nbands), nspinor=int(getattr(wfn, "nspinor", 1) or 1),
+        ngkmax=int(getattr(wfn, "ngkmax", 0) or 0),
+        bispinor=bool(bispinor),
+        with_finite_q=bool(args.with_finite_q),
+        with_parallel_transport=args.parallel_transport_out is not None,
+        nb_pt=int(nband_eff),
+        mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
+        total_bytes=total_b, backend=backend,
+        linalg=str((params or {}).get("linalg") or "auto"),
+    )
+    report.memory_plan(plan)
 
 
 def _parallel_transport_outcome(args, pt_path, capture):
-    """The parallel-transport row of stage 1 and RESULTS; the validation
-    block itself goes to the JSON sidecar."""
+    """The Berry curvature outcome text; the validation block goes to the JSON sidecar."""
     if capture.lines:
-        log.debug("parallel-transport validation", extra=record(
+        log.debug("Berry curvature validation", extra=record(
             "dipole.parallel_transport.validation", lines=capture.lines))
     dropped = getattr(args, "parallel_transport_dropped", None)
-    text = parallel_transport_text(
+    return parallel_transport_text(
         requested=args.parallel_transport_out is not None or dropped is not None,
         written=pt_path is not None, lines=capture.lines, dropped=dropped,
         velocity_only=bool(args.parallel_transport_velocity_only))
-    if text is not None:
-        stage_row("gauge", text)
-    return text
 
 
-def _report_results(report, stages, *, args, out_path, bands, nk, operator,
-                    hubbard_setup, vnl_setup, finite_q, parallel_transport) -> None:
-    """Close the write stage, then RESULTS: what dipole.h5 holds and why."""
-    stages.result(f"{out_path.name} written")
+def _emit_q0_velocity_milestones(args, *, operator, sym, nk, head_nbands, vnl_setup, pt_text) -> None:
+    """Emit concise Stage 1 milestones for q=0 velocity and Berry curvature."""
+    vnl_s = ("omitted (--skip-vnl)" if args.skip_vnl else
+             f"{int(vnl_setup.total_R)} projectors "
+             f"({'SOC enabled' if bool(vnl_setup.soc) else 'SOC disabled'})")
+    emit_milestone(
+        f"Formed <mk|{operator}|nk> in G-space",
+        details=(("shape", f"{int(sym.nk_red)} IBZ k -> {nk} full-BZ k x 3 x ({head_nbands} x {head_nbands})"),
+                 ("V_NL", vnl_s)),
+    )
+    if pt_text is not None:
+        emit_milestone(
+            "Computed Berry curvature (for QSGW commutator [A_k, Sigma_k])",
+            details=(("status", pt_text),),
+        )
+
+
+def _report_results(report, stages, *, args, out_path, pt_path=None, bands, nk,
+                    nb_head=None, operator, hubbard_setup, vnl_setup, finite_q,
+                    parallel_transport) -> None:
+    """Close the write stage, emit file cards, then RESULTS: what dipole.h5 holds."""
+    _dim_b = f"({int(nb_head)} x {int(nb_head)})" if nb_head is not None else f"bands {bands}"
+    emit_file_written(
+        out_path.name,
+        str(out_path),
+        size_bytes=out_path.stat().st_size if out_path.exists() else None,
+        dims=f"{int(nk)} full-BZ k x 3 x {_dim_b}",
+    )
+    if pt_path is not None:
+        pt_p = Path(pt_path)
+        emit_file_written(
+            pt_p.name,
+            str(pt_p),
+            size_bytes=pt_p.stat().st_size if pt_p.exists() else None,
+            dims="Berry curvature (for QSGW commutator [A_k, Sigma_k])",
+        )
     stages.end()
+    vnl_desc = ("omitted (--skip-vnl)" if args.skip_vnl else
+                f"{int(vnl_setup.total_R)} projectors "
+                f"({'SOC enabled' if bool(vnl_setup.soc) else 'SOC disabled'})")
+    vel_desc = (operator + ("" if hubbard_setup is None else " + i[V_U, r]")
+                + ("" if (args.skip_vnl or str(args.vnl_mode) == "analytic")
+                   else f"; {args.vnl_mode} FD"))
     report.results(dipole_result_rows(
         out_name=out_path.name, bands=bands, nk=nk,
-        velocity=(operator + ("" if hubbard_setup is None else " + i[V_U, r]")
-                  + ("" if args.skip_vnl else f"; {args.vnl_mode} V_NL derivative")),
-        vnl=("omitted (--skip-vnl)" if args.skip_vnl
-             else soc_text(vnl_setup.soc_provenance)),
+        velocity=vel_desc, vnl=vnl_desc,
         finite_q=finite_q, parallel_transport=parallel_transport))
 
 
@@ -1589,21 +1695,22 @@ def _run_capped_pt_velocity(
         geom_pt, wfn=wfn, vnl_setup=vnl_setup,
         hubbard_setup=hubbard_setup, skip_vnl=args.skip_vnl,
         want_kinetic=True)
-    with timing.section("dipole_sweep"):
+    with timing.section("dipole_sweep") as _pt_sw:
         H_v_pt, H_p_pt = _run_q0_dipole_sweep(
             psi_pt, ops_spec=ops_pt, geom=geom_pt, sym=sym,
             gtab_file=gtab_file, wfn=wfn, k_spec=k_spec, star=star)
-        pt_path, pt_pos = _publish_dft_velocity(
-            args, H_v_pt, psi_pt, wfn=wfn, sym=sym, geom=geom_pt,
-            gtab_file=gtab_file, mesh=mesh, nbands=pt_sweep_bands,
-            effective_nspinor=int(meta.nspinor), bispinor=bispinor,
-            hubbard_provenance=hubbard_stamp, wfn_path=str(wfn_path),
-            vnl_included=not args.skip_vnl,
-            rcond=float(args.parallel_transport_rcond),
-            emit=_sidecar_line("dipole.parallel_transport.collapsed_axis"),
-            velocity_kinetic=H_p_pt,
-            return_collapsed_position=True,
-            k_spec=k_spec, wedge_labels=wedge_labels)
+        _pt_sw.watch(H_v_pt)
+    pt_path, pt_pos = _publish_dft_velocity(
+        args, H_v_pt, psi_pt, wfn=wfn, sym=sym, geom=geom_pt,
+        gtab_file=gtab_file, mesh=mesh, nbands=pt_sweep_bands,
+        effective_nspinor=int(meta.nspinor), bispinor=bispinor,
+        hubbard_provenance=hubbard_stamp, wfn_path=str(wfn_path),
+        vnl_included=not args.skip_vnl,
+        rcond=float(args.parallel_transport_rcond),
+        emit=_sidecar_line("dipole.parallel_transport.collapsed_axis"),
+        velocity_kinetic=H_p_pt,
+        return_collapsed_position=True,
+        k_spec=k_spec, wedge_labels=wedge_labels)
     del H_p_pt, psi_pt
     from common.gpu_utils import device_budget_bytes
     per_rank_v = float(H_v_pt.nbytes) / max(1, int(mesh.size))
@@ -1665,22 +1772,22 @@ def _run_analytic_q0_stage(
                 psi_G, ops_spec=ops, geom=geom, sym=sym,
                 gtab_file=gtab_wedge, wfn=wfn,
                 k_spec=k_spec_wedge, star=star)
-            if args.parallel_transport_out is not None and not pt_capped:
-                pt_path, pt_collapsed_pos = _publish_dft_velocity(
-                    args, H_v, psi_G, wfn=wfn, sym=sym, geom=geom,
-                    gtab_file=gtab_wedge, mesh=mesh, nbands=nb,
-                    effective_nspinor=int(meta.nspinor), bispinor=bispinor,
-                    hubbard_provenance=hubbard_stamp, wfn_path=str(wfn_path),
-                    vnl_included=not args.skip_vnl,
-                    rcond=float(args.parallel_transport_rcond),
-                    emit=_sidecar_line("dipole.parallel_transport.collapsed_axis"),
-                    velocity_kinetic=H_p[0],
-                    return_collapsed_position=True,
-                    k_spec=k_spec_wedge, wedge_labels=wedge_labels)
-                del H_p
-            velocity = H_v
-            pt_velocity = velocity
-            sweep.watch(velocity)
+            sweep.watch(H_v)
+        if args.parallel_transport_out is not None and not pt_capped:
+            pt_path, pt_collapsed_pos = _publish_dft_velocity(
+                args, H_v, psi_G, wfn=wfn, sym=sym, geom=geom,
+                gtab_file=gtab_wedge, mesh=mesh, nbands=nb,
+                effective_nspinor=int(meta.nspinor), bispinor=bispinor,
+                hubbard_provenance=hubbard_stamp, wfn_path=str(wfn_path),
+                vnl_included=not args.skip_vnl,
+                rcond=float(args.parallel_transport_rcond),
+                emit=_sidecar_line("dipole.parallel_transport.collapsed_axis"),
+                velocity_kinetic=H_p[0],
+                return_collapsed_position=True,
+                k_spec=k_spec_wedge, wedge_labels=wedge_labels)
+            del H_p
+        velocity = H_v
+        pt_velocity = velocity
         del H_v, psi_G
         already_written = False
     if pt_capped:
@@ -1773,6 +1880,83 @@ def _reduce_star_wedge_hall(
         operator_stamps=(), mesh=mesh)
 
 
+def _run_static_gauge_hall_only(
+    args, *, report, run, wfn, wfn_path, input_path, sym, meta, nb,
+    vnl_setup, bispinor_gw_mode,
+) -> int:
+    """Execute --static-gauge-hall-only on the star wedge, emit RESULTS + file card, and close run."""
+    lift = resolve_four_current_representation(True, bispinor_gw_mode).current_lift
+    k_spec_w, star_w, w_labels, gtab_w = _wedge_sweep_inputs(wfn, sym)
+    psi_G = wfn.load(
+        bands=(0, nb), k=k_spec_w, sharding=band_sphere_spec(),
+        bispinor=True, bispinor_lift=lift)
+    geom = SweepGeometry(
+        mesh=RUNTIME.mesh, fft_grid=meta.fft_grid,
+        ngkmax=int(psi_G.shape[3]), nb=nb, ns=int(psi_G.shape[2]),
+        nk=int(len(gtab_w.kvecs)), cell_volume=float(wfn.cell_volume))
+    with timing.section("static_gauge_uniform_sweep"):
+        uniform_gauge = sweep_uniform_current_matrix_elements(
+            psi_G, wfn=wfn, band_start=0, band_stop=nb, geom=geom,
+            bvec=wfn.bvec, blat=wfn.blat, vnl_setup=vnl_setup,
+            gvecs=gtab_w.gvecs, gmask=gtab_w.mask,
+            box_index=wfn.box_index(k=k_spec_w),
+            kvecs=np.asarray(gtab_w.kvecs),
+            kinetic_balance_lift=lift)
+    with timing.section("static_gauge_hall_reduce"):
+        hall = _reduce_star_wedge_hall(
+            uniform_gauge, wfn=wfn, sym=sym, nb=nb, mesh=RUNTIME.mesh,
+            vnl_setup=vnl_setup, geom_wedge=geom,
+            current_lift=lift, star=star_w, wedge_labels=w_labels)
+        sigma_H = np.asarray(jax.block_until_ready(hall.sigma_H))
+    if args.static_gauge_hall_out is not None:
+        from file_io.static_gauge_head import (
+            hall_operator_stamps, write_static_gauge_hall_artifact)
+        with timing.section("static_gauge_hall_write") as _sec_h:
+            write_static_gauge_hall_artifact(
+                args.static_gauge_hall_out, hall, mesh_xy=RUNTIME.mesh,
+                operator_stamps=hall_operator_stamps(
+                    skip_vnl=False, vnl_mode="analytic",
+                    kinetic_balance_lift=lift))
+        hp = Path(args.static_gauge_hall_out).resolve()
+        emit_file_written(
+            hp.name, str(hp),
+            size_bytes=hp.stat().st_size if hp.exists() else None,
+            elapsed_s=getattr(_sec_h, "elapsed", None),
+            dims=f"bands {band_range(hall.band_start, hall.band_stop)}, {int(hall.nk_tot)} k",
+        )
+    report.results((
+        ("sigma_H", f"({sigma_H[0]:+.6e}, {sigma_H[1]:+.6e}, {sigma_H[2]:+.6e}) bohr^-1"),
+        ("bands", f"{band_range(hall.band_start, hall.band_stop)} ({int(hall.nk_tot)} full-BZ k)"),
+        ("artifact", str(args.static_gauge_hall_out or "none (printed only)")),
+    ))
+    log.debug(
+        "STATIC_GAUGE_HALL_TRANSACTION "
+        f"producer_id={hall.producer_id} "
+        f"operator_fingerprint={hall.hamiltonian_config_operator_fingerprint} "
+        f"bands=[{hall.band_start},{hall.band_stop}) nk_tot={hall.nk_tot} "
+        f"sigma_H_raw_bohr^-1=[{sigma_H[0]:.17e},{sigma_H[1]:.17e},{sigma_H[2]:.17e}]",
+        extra=record(
+            "dipole.static_gauge_hall",
+            producer_id=hall.producer_id,
+            operator_fingerprint=hall.hamiltonian_config_operator_fingerprint,
+            band_start=hall.band_start, band_stop=hall.band_stop,
+            nk_tot=hall.nk_tot,
+            sigma_H_raw_bohr_inv=[float(v) for v in sigma_H[:3]]))
+    files = []
+    if args.static_gauge_hall_out is not None:
+        files.append(("static-gauge Hall", "written", args.static_gauge_hall_out))
+    files.extend([
+        ("wavefunctions", "read", str(wfn_path)),
+        ("input deck", "read", str(input_path)),
+    ])
+    run.complete(stages=(
+        ("uniform-current sweep", "static_gauge_uniform_sweep"),
+        ("Hall reduction", "static_gauge_hall_reduce"),
+        ("artifact write", "static_gauge_hall_write"),
+    ), files=files)
+    return 0
+
+
 def main(argv=None):
 	parser, args = parse_args(argv)
 	input_path = Path(args.input).resolve()
@@ -1802,11 +1986,9 @@ def main(argv=None):
 		# ``initialize_communicator_stack()``; pass it at construction so
 		# ``backend=auto`` selects collective phdf5 immediately rather than first
 		# opening an unused eager backend and switching it afterwards.
-		wfn = WfnLoader(str(wfn_path), mesh=RUNTIME.mesh)
-		# WfnLoader owns the one cached symmetry service used by its collective
-		# unfold path.  Reuse it here instead of constructing an identical second
-		# table that the first ``wfn.load(...)`` would immediately build again.
-		sym = wfn.symmetry()
+		with timing.section("load_wfn"):
+			wfn = WfnLoader(str(wfn_path), mesh=RUNTIME.mesh)
+			sym = wfn.symmetry()
 
 		# The same request resolver as GW and kin-ion, including the protected
 		# form and its gates. Resolve before extent, finite-q blocks and stamps.
@@ -1878,7 +2060,7 @@ def main(argv=None):
 				searched.append(fallback)
 				pseudos = load_pseudopotentials(fallback)
 				if pseudos:
-					log.info(f"Found pseudopotentials in {fallback}")
+					log.debug(f"Found pseudopotentials in {fallback}")
 					break
 
 
@@ -1938,18 +2120,16 @@ def main(argv=None):
 					"--pseudo-dir DIR, or ask for p̂ only with --skip-vnl."
 				) from exc
 
-		# Structure summary (reuse DFT helper)
-		print_atomic_structure(wfn, pseudos)
-
 		# Build unified VNL setup once; radial tables and custom JAX JVPs stay centralized here.
-		vnl_setup = vnl_ops.build_vnl_setup(
-			wfn,
-			sym,
-			meta,
-			pseudos,
-			nspinor=int(wfn.nspinor),
-			compute_contact=bool(args.static_gauge_hall_only),
-		)
+		with timing.section("vnl_setup"):
+			vnl_setup = vnl_ops.build_vnl_setup(
+				wfn,
+				sym,
+				meta,
+				pseudos,
+				nspinor=int(wfn.nspinor),
+				compute_contact=bool(args.static_gauge_hall_only),
+			)
 		# ── DFT+U: i[r, V_U] joins the velocity, or the run refuses ─────────
 		# ``resolve_hubbard_input`` is the one owner of the rule: the QE schema
 		# that authenticates this WFN declares DFT+U and the deck names no
@@ -1976,103 +2156,22 @@ def main(argv=None):
 					parser.error(
 						f"GATE dftu_velocity_route: {_flag} has no i[r, V_U] term; "
 						"a DFT+U deck runs the analytic q=0 / finite-q velocity only")
-		_operator = ("p (nonlocal commutator intentionally omitted)"
-					 if args.skip_vnl else _arm)
-		report.settings((
-			Setting("velocity", "p" if args.skip_vnl else "p + i[V_NL, r]",
-					report.flag_source("--skip-vnl"),
-					"the nonlocal commutator is omitted (--skip-vnl)" if args.skip_vnl
-					else "q = 0 Cartesian velocity i[H, r] stored in dipole.h5"),
-			Setting("--vnl-mode", str(args.vnl_mode), report.flag_source("--vnl-mode"),
-					"analytic derivative of V_NL" if args.vnl_mode == "analytic"
-					else f"finite-difference V_NL ({args.vnl_num_scheme})"),
-			soc_setting(vnl_setup.soc_provenance),
-			Setting("DFT+U velocity",
-					"none" if hubbard_stamp == hubbard_ops.NO_HUBBARD
-					else "omitted" if hubbard_setup is None else "i[r, V_U]",
-					"QE" if hubbard_stamp != hubbard_ops.NO_HUBBARD else "default",
-					"no Hubbard input; no QE schema declares DFT+U"
-					if hubbard_stamp == hubbard_ops.NO_HUBBARD
-					else "omitted with every nonlocal term (--skip-vnl)" if hubbard_setup is None
-					else hubbard_in.card.formulation + ", " + hubbard_in.card.projector
-					+ "; " + ", ".join(
-						f"{sh.element}-{sh.label.lower()} U={sh.U_eV:g} J={sh.J_eV:g} "
-						f"B={sh.B_eV:.4g} eV" for sh in hubbard_in.shells)),
-			Setting("--with-finite-q", "on" if args.with_finite_q else "off",
-					report.flag_source("--with-finite-q"),
-					"finite-q sum over states as well" if args.with_finite_q
-					else "q = 0 matrix only"),
-			Setting("--parallel-transport-out",
-					"on" if args.parallel_transport_out is not None else "off",
-					report.flag_source("--parallel-transport-out"),
-					"parallel-transport gauge; covariant velocity validated before commit"
-					if args.parallel_transport_out is not None else "no parallel-transport gauge"),
-		))
-		_report_run_facts(report, wfn=wfn, sym=sym, meta=meta, pseudos=pseudos,
-		                  bispinor=bispinor, nval=nval, ncond=ncond, nband=nband,
-		                  nband_eff=nband_eff, head_nbands=head_nbands)
+		_operator = "p (V_NL omitted)" if args.skip_vnl else "p + i[V_NL, r]"
+		_report_run_facts(
+			report, args=args, params=params, wfn=wfn, wfn_path=wfn_path,
+			sym=sym, meta=meta, pseudos=pseudos, vnl_setup=vnl_setup,
+			hubbard_setup=hubbard_setup, hubbard_in=hubbard_in,
+			hubbard_stamp=hubbard_stamp, bispinor=bispinor, nval=nval,
+			ncond=ncond, nband=nband, nband_eff=nband_eff,
+			head_nbands=head_nbands, input_file=str(input_path))
 
 		nk = int(sym.nk_tot)
 		nb = int(nband_eff)
 		if args.static_gauge_hall_only:
-			current_lift = resolve_four_current_representation(
-				True, bispinor_gw_mode).current_lift
-			k_spec_w, star_w, w_labels, gtab_w = _wedge_sweep_inputs(wfn, sym)
-			psi_G = wfn.load(
-				bands=(0, nb), k=k_spec_w, sharding=band_sphere_spec(),
-				bispinor=True, bispinor_lift=current_lift)
-			geom = SweepGeometry(
-				mesh=RUNTIME.mesh, fft_grid=meta.fft_grid,
-				ngkmax=int(psi_G.shape[3]), nb=nb, ns=int(psi_G.shape[2]),
-				nk=int(len(gtab_w.kvecs)), cell_volume=float(wfn.cell_volume))
-			with timing.section("static_gauge_uniform_sweep"):
-				uniform_gauge = sweep_uniform_current_matrix_elements(
-					psi_G, wfn=wfn, band_start=0, band_stop=nb, geom=geom,
-					bvec=wfn.bvec, blat=wfn.blat, vnl_setup=vnl_setup,
-					gvecs=gtab_w.gvecs, gmask=gtab_w.mask,
-					box_index=wfn.box_index(k=k_spec_w),
-					kvecs=np.asarray(gtab_w.kvecs),
-					kinetic_balance_lift=current_lift)
-			with timing.section("static_gauge_hall_reduce"):
-				hall = _reduce_star_wedge_hall(
-					uniform_gauge, wfn=wfn, sym=sym, nb=nb, mesh=RUNTIME.mesh,
-					vnl_setup=vnl_setup, geom_wedge=geom,
-					current_lift=current_lift, star=star_w, wedge_labels=w_labels)
-				sigma_H = np.asarray(jax.block_until_ready(hall.sigma_H))
-			if args.static_gauge_hall_out is not None:
-				from file_io.static_gauge_head import (
-					hall_operator_stamps, write_static_gauge_hall_artifact)
-				with timing.section("static_gauge_hall_write"):
-					write_static_gauge_hall_artifact(
-						args.static_gauge_hall_out, hall, mesh_xy=RUNTIME.mesh,
-						operator_stamps=hall_operator_stamps(
-							skip_vnl=False, vnl_mode="analytic",
-							kinetic_balance_lift=current_lift))
-			log.debug(
-				"STATIC_GAUGE_HALL_TRANSACTION "
-				f"producer_id={hall.producer_id} "
-				f"operator_fingerprint={hall.hamiltonian_config_operator_fingerprint} "
-				f"bands=[{hall.band_start},{hall.band_stop}) "
-				f"nk_tot={hall.nk_tot} "
-				f"sigma_H_raw_bohr^-1="
-				f"[{sigma_H[0]:.17e},{sigma_H[1]:.17e},{sigma_H[2]:.17e}]",
-				extra=record(
-					"dipole.static_gauge_hall",
-					producer_id=hall.producer_id,
-					operator_fingerprint=hall.hamiltonian_config_operator_fingerprint,
-					band_start=hall.band_start, band_stop=hall.band_stop,
-					nk_tot=hall.nk_tot,
-					sigma_H_raw_bohr_inv=[float(v) for v in sigma_H[:3]]))
-			run.complete(stages=(
-				("uniform-current sweep", "static_gauge_uniform_sweep"),
-				("Hall reduction", "static_gauge_hall_reduce"),
-				("artifact write", "static_gauge_hall_write"),
-			), files=(
-				("static-gauge Hall", "written", args.static_gauge_hall_out),
-				("wavefunctions", "read", str(wfn_path)),
-				("input deck", "read", str(input_path)),
-			))
-			return 0
+			return _run_static_gauge_hall_only(
+				args, report=report, run=run, wfn=wfn, wfn_path=wfn_path,
+				input_path=input_path, sym=sym, meta=meta, nb=nb,
+				vnl_setup=vnl_setup, bispinor_gw_mode=bispinor_gw_mode)
 
 		# The eigenvalue each full-BZ k carries (its star parent's row).
 		# ΔE is derived from it on read (file_io.dipole).  dipole.h5 keeps
@@ -2106,7 +2205,7 @@ def main(argv=None):
 
 		# ⟨mk|v|nk⟩: ONE star-wedge scan with THIS k's bands sharded over every process
 		# (``common.mtxel_sweep``), then polar time-odd unfold via ``symmetry_maps``.
-		stages.begin(1, "q = 0 velocity matrix", name="dipole.velocity")
+		stages.begin(1, "q = 0 velocity matrix", name="dipole.velocity", emit_result=False)
 		pt_path = None
 		pt_capture = CapturedBlock()
 		out_path = Path(args.out).resolve()
@@ -2151,7 +2250,9 @@ def main(argv=None):
 				band_energies=band_energies, dipole_attrs=dipole_attrs,
 				params=params, pt_capture=pt_capture)
 		pt_text = _parallel_transport_outcome(args, pt_path, pt_capture)
-		stages.result(f"<mk|v|nk> on bands {band_range(0, nb)}, {nk} k")
+		_emit_q0_velocity_milestones(
+			args, operator=_operator, sym=sym, nk=nk, head_nbands=head_nbands,
+			vnl_setup=vnl_setup, pt_text=pt_text)
 
 		# Optional: finite-q matrix elements for the SOS chi head/wing/S/w pipeline.
 		finite_q = finite_q_text = None
@@ -2180,9 +2281,10 @@ def main(argv=None):
 			finite_q_text = (f"{len(iq_list)} q points (of {int(sym.nk_red)} stored), "
 			                 f"valence {band_range(v_lo, n_occ_eff)}, "
 			                 f"conduction {band_range(n_occ_eff, c_hi)}")
-			stages.result("rho, v and alpha on " + finite_q_text)
+			stages.result(("rho, v and alpha on " if bispinor else "velocity & dipole matrix elements on ")
+			              + finite_q_text)
 
-		stages.begin(stages.total, "Dipole artifact write", name="dipole.write")
+		stages.begin(stages.total, "Artifact write", name="dipole.write", emit_result=False)
 
 		if not already_written:
 			with timing.section("write_h5"):
@@ -2192,12 +2294,13 @@ def main(argv=None):
 					nb_rows=dipole_nb_rows)
 		del velocity, finite_q
 		_report_results(report, stages, args=args, out_path=out_path,
-		                bands=band_range(0, head_nbands), nk=nk, operator=_operator,
-		                hubbard_setup=hubbard_setup, vnl_setup=vnl_setup,
-		                finite_q=finite_q_text, parallel_transport=pt_text)
+		                pt_path=pt_path, bands=band_range(0, head_nbands), nk=nk,
+		                nb_head=head_nbands, operator=_operator, hubbard_setup=hubbard_setup,
+		                vnl_setup=vnl_setup, finite_q=finite_q_text,
+		                parallel_transport=pt_text)
 		file_rows = [("dipole matrices", "written", str(out_path))]
 		if pt_path is not None:
-			file_rows.append(("parallel-transport", "written", str(pt_path)))
+			file_rows.append(("Berry curvature [A_k, Sigma_k]", "written", str(pt_path)))
 		file_rows.append(("wavefunctions", "read", str(wfn_path)))
 		file_rows.extend(pseudopotential_file_rows(
 			pseudos, fallback=searched[-1] if searched else ""))

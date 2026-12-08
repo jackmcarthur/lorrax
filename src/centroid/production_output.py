@@ -7,7 +7,7 @@ import math
 import os
 
 from common.preprocessing_output import kv_block_lines, results_lines
-from common.report_blocks import Setting, heading
+from common.report_blocks import ParameterRow, Setting, heading
 
 from .count_rule import AUTO_COUNT
 from common.scientific_output import band_range
@@ -497,11 +497,95 @@ def rank_text(*, prune_rank, written: int, pool: int, unpicked) -> str:
             f"{int(prune_rank)} kept pivots")
 
 
+def compact_count_rule_rows(rule, *, written: int, refined: bool,
+                            budget=None, auto: bool = False,
+                            occupied_boundary: int | None = None) -> list[tuple[str, str]]:
+    """Compact count-rule receipt for default ``kmeans.out`` RESULTS."""
+    from .count_rule import BUFFER
+    tol = float(rule.tolerance_mev)
+    predicted = int(rule.predicted(refined))
+    ratio = int(written) / float(predicted)
+    kind = "refined" if refined else "unrefined"
+    short = " (below rule)" if ratio * BUFFER < 1.0 else ""
+    auto_txt = ", auto" if auto else ""
+    rows = [
+        ("count rule",
+         f"{int(written)} written vs {predicted} predicted ({ratio:.2f}x at "
+         f"{tol:g} meV RMS Sigma_x, {kind}{auto_txt}){short}"),
+    ]
+    if occupied_boundary is not None:
+        rows.append(("occupied edge", f"band {int(occupied_boundary)} (nelec boundary)"))
+    if budget is not None:
+        n_mu_b, L, B, S = budget
+        rows.append((
+            "safe budget",
+            f"4 S = {n_mu_b:.0f} [S = (L^1/3 + B^1/3)^3 = {S:.4g} at L={L:g}, B={B:g}]",
+        ))
+    return rows
+
+
+def kmeans_parameter_rows(
+    args,
+    *,
+    source,
+    n_centroids_resolved: int | None = None,
+    windows=None,
+    refine_resolved: str | None = None,
+    start_resolved: str | None = None,
+) -> list[ParameterRow]:
+    """Compact 3-column PARAMETERS table emitted after WFN & policy resolution."""
+    auto = args.n_centroids == AUTO_COUNT or getattr(args, "n_centroids_default", False)
+    nc_val = (f"{int(n_centroids_resolved)} (auto)" if (auto and n_centroids_resolved)
+              else AUTO_COUNT if auto else str(int(args.n_centroids)))
+    nc_src = "auto" if auto else "cli"
+    current = args.density_mode == "current"
+    refine_val = str(refine_resolved if refine_resolved is not None else getattr(args, "refine", "none"))
+    start_val = str(start_resolved if start_resolved is not None else getattr(args, "start", "auto"))
+    oversample = float(args.oversample)
+    rows: list[ParameterRow] = [
+        ParameterRow("n_centroids", nc_val, nc_src),
+        ParameterRow("density_mode", "current (gamma^i)" if current else "charge (gamma^0)",
+                     source("--density-mode")),
+        ParameterRow("start", start_val, source("--start")),
+        ParameterRow("refine", refine_val, source("--refine")),
+    ]
+    if start_val != "density":
+        rows.append(ParameterRow(
+            "oversample",
+            f"{oversample:g} (sketched QRCP)" if oversample > 1.0 else "1 (no prune)",
+            source("--oversample"),
+        ))
+    if windows is not None:
+        win_src = "cli" if args.fit_window is not None else ("deck" if args.input else "default")
+        rows.append(ParameterRow("band_windows", _windows_text(windows[0], windows[1]), win_src))
+    rows.append(ParameterRow(
+        "symmetries", "off" if args.no_symmetries else "orbit-closed",
+        source("--no-symmetries"),
+    ))
+    rows.append(ParameterRow("seed", str(int(args.seed)), source("--seed")))
+    if not current:
+        rows.append(ParameterRow("tolerance", f"{float(getattr(args, 'tolerance', 5)):g} meV",
+                                 source("--tolerance")))
+    # Internal sketch/weight knobs only when explicitly overridden on CLI.
+    if source("--weight-power") == "cli":
+        rows.append(ParameterRow("weight_power", f"{float(args.weight_power):.4g}", "cli"))
+    if int(args.sketch_rows) > 0:
+        rows.append(ParameterRow("sketch_rows", str(int(args.sketch_rows)), "cli"))
+    if int(args.sketch_block) > 0:
+        rows.append(ParameterRow("sketch_block", str(int(args.sketch_block)), "cli"))
+    if source("--sketch-gamma") == "cli":
+        rows.append(ParameterRow("sketch_gamma", f"{float(args.sketch_gamma):g}", "cli"))
+    if int(getattr(args, "starts", 0)) > 0:
+        rows.append(ParameterRow("starts", str(int(args.starts)), "cli"))
+    return rows
+
+
 def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
                          written: int, out_file: str, orbit_aware: bool,
                          n_sym: int, windows, window_label: str,
                          density_mode: str, prune_rank, unpicked,
-                         lattice=None, fft_grid=None, refinement=None) -> list[str]:
+                         lattice=None, fft_grid=None, refinement=None,
+                         extra_rows: tuple[tuple[str, str], ...] = ()) -> list[str]:
     """The kmeans RESULTS block: what was written, the selection funnel, the
     symmetries, the sampling metric and the measured pair-space rank (the
     count against the rule is the POINT COUNT RULE block above it).
@@ -529,16 +613,19 @@ def kmeans_results_lines(*, requested: int, candidates: int, pool: int,
     ]
     if refinement is not None:
         rows.append(("refinement", str(refinement)))
+    rows.extend((str(k), str(v)) for k, v in extra_rows)
     return results_lines(rows)
 
 
 __all__ = [
     "below_count_rule",
     "centroid_budget",
+    "compact_count_rule_rows",
     "count_rule_lines",
     "CentroidRankNotEstablished",
     "format_centroid_header",
     "KMEANS_STAGES",
+    "kmeans_parameter_rows",
     "kmeans_results_lines",
     "kmeans_settings_rows",
     "rank_text",

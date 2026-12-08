@@ -1225,111 +1225,127 @@ def sp_davidson(
         np.zeros(nb, bool), np.zeros(5, np.int64), np.zeros(2, float),
     )
     _empty_Q = np.zeros((cap, 2 * nb), kind)
-    while status == RUNNING:
-        if metric_tol is not None and track["metric_asym"] > metric_tol:
-            status = NOT_SYMMETRIC
-            break
-        it += 1
-        # ── the projected problem on the active block, Eq. (3) ───────────
-        A_ = 0.5 * (Mr[:m, :m] + Mr[:m, :m].conj().T)
-        S_ = (0.5 * (S[:m, :m] - S[:m, :m].T) if paired else
-              0.5 * (S[:m, :m] + S[:m, :m].conj().T))
-        need_rot = m + per_root * nb > cap
-        if is_rank0:
-            step_out = _projected_step(
-                A_, S_, nb, cap, solve_indefinite=(on_indefinite == "continue"),
-                paired=paired, compute_rotation=need_rot)
-            if need_rot:
-                om, C, present, Qp, counts, reals = _from_rank0(step_out, mesh)
-            else:
-                om, C, present, counts, reals = _from_rank0(
-                    [step_out[0], step_out[1], step_out[2], step_out[4], step_out[5]], mesh)
-                Qp = None
-        else:
-            if need_rot:
-                om, C, present, Qp, counts, reals = _from_rank0(
-                    [_empty_step_base[0], _empty_step_base[1], _empty_step_base[2],
-                     _empty_Q, _empty_step_base[3], _empty_step_base[4]], mesh)
-            else:
-                om, C, present, counts, reals = _from_rank0(list(_empty_step_base), mesh)
-                Qp = None
-        definite, n_special, n_un, r, general = (int(n) for n in counts)
-        lam_min, pd_floor = (float(x) for x in reals)
-        lam_min_seen = min(lam_min_seen, lam_min)
-        if not definite:
-            if indefinite_at is None:
-                indefinite_at = it
-                if verbose and on_indefinite == "continue":
-                    log.info(f"full-BSE Davidson: the projected stability matrix is not positive "
-                             f"definite at iteration {it} (lam_min = {lam_min:.6e}); continuing "
-                             "with the unstable sector separated", extra=block("sp_davidson"))
-            if on_indefinite == "refuse":
-                status = INDEFINITE
+    from common.progress import DavidsonProgress
+    _show_prog = bool(is_rank0 and verbose and int(max_iter) > 1)
+    _prog = DavidsonProgress(
+        n_eig=int(n_test), max_iter=int(max_iter), tol=float(tol),
+        title="structure-preserving Davidson",
+        residual_scale=13605.693122994, residual_unit="meV",
+        enabled=_show_prog,
+    ).start()
+    try:
+        while status == RUNNING:
+            if metric_tol is not None and track["metric_asym"] > metric_tol:
+                status = NOT_SYMMETRIC
                 break
-        n_general += general
-        n_neg = n_special - n_un
-        n_tested = min(nb, n_special + n_test)
+            it += 1
+            # ── the projected problem on the active block, Eq. (3) ───────────
+            A_ = 0.5 * (Mr[:m, :m] + Mr[:m, :m].conj().T)
+            S_ = (0.5 * (S[:m, :m] - S[:m, :m].T) if paired else
+                  0.5 * (S[:m, :m] + S[:m, :m].conj().T))
+            need_rot = m + per_root * nb > cap
+            if is_rank0:
+                step_out = _projected_step(
+                    A_, S_, nb, cap, solve_indefinite=(on_indefinite == "continue"),
+                    paired=paired, compute_rotation=need_rot)
+                if need_rot:
+                    om, C, present, Qp, counts, reals = _from_rank0(step_out, mesh)
+                else:
+                    om, C, present, counts, reals = _from_rank0(
+                        [step_out[0], step_out[1], step_out[2], step_out[4], step_out[5]], mesh)
+                    Qp = None
+            else:
+                if need_rot:
+                    om, C, present, Qp, counts, reals = _from_rank0(
+                        [_empty_step_base[0], _empty_step_base[1], _empty_step_base[2],
+                         _empty_Q, _empty_step_base[3], _empty_step_base[4]], mesh)
+                else:
+                    om, C, present, counts, reals = _from_rank0(list(_empty_step_base), mesh)
+                    Qp = None
+            definite, n_special, n_un, r, general = (int(n) for n in counts)
+            lam_min, pd_floor = (float(x) for x in reals)
+            lam_min_seen = min(lam_min_seen, lam_min)
+            if not definite:
+                if indefinite_at is None:
+                    indefinite_at = it
+                    if verbose and on_indefinite == "continue":
+                        log.info(f"full-BSE Davidson: the projected stability matrix is not positive "
+                                 f"definite at iteration {it} (lam_min = {lam_min:.6e}); continuing "
+                                 "with the unstable sector separated", extra=block("sp_davidson"))
+                if on_indefinite == "refuse":
+                    status = INDEFINITE
+                    break
+            n_general += general
+            n_neg = n_special - n_un
+            n_tested = min(nb, n_special + n_test)
 
-        # ── Ritz vectors, residuals, the gate, Eqs. (4)-(5) ──────────────
-        # (capacity, 2 n_block): [C, conj C] combine the paired form's rows;
-        # the unpaired Ritz pairs are the first n_block combinations.
-        Cc = np.concatenate([C, np.conj(C) if paired else np.zeros_like(C)], axis=1)
-        X, Y, Pc, res = ops.ritz(data, W, MW, device(Cc), device(om), np.int32(m), Pb)
-        resid = host(res)
-        omega = np.where(present, om, np.inf)
-        if not np.all(np.isfinite(resid[present])):
-            status = NONFINITE
-            break
-        gate = tol * np.maximum(1.0, np.abs(om))
-        passes = present & (resid < gate)
-        if np.all(passes[:n_tested]):
-            status = CONVERGED
-            break
-        if it >= max_iter:
-            status = ITERATION_LIMIT
-            break
-        worst = float(np.max(resid[:n_tested]))
-        if worst < 0.99 * best:
-            best, stalled = worst, 0
-        else:
-            stalled += 1
-        if stall_patience > 0 and stalled >= stall_patience:
-            status = STALLED
-            break
+            # ── Ritz vectors, residuals, the gate, Eqs. (4)-(5) ──────────────
+            # (capacity, 2 n_block): [C, conj C] combine the paired form's rows;
+            # the unpaired Ritz pairs are the first n_block combinations.
+            Cc = np.concatenate([C, np.conj(C) if paired else np.zeros_like(C)], axis=1)
+            X, Y, Pc, res = ops.ritz(data, W, MW, device(Cc), device(om), np.int32(m), Pb)
+            resid = host(res)
+            omega = np.where(present, om, np.inf)
+            if not np.all(np.isfinite(resid[present])):
+                status = NONFINITE
+                break
+            gate = tol * np.maximum(1.0, np.abs(om))
+            passes = present & (resid < gate)
+            _n_conv_now = int(np.sum(passes[:n_tested]))
+            _worst_now = float(np.max(resid[:n_tested])) if n_tested else 0.0
+            _done_status = (CONVERGED if np.all(passes[:n_tested])
+                            else ITERATION_LIMIT if it >= max_iter else RUNNING)
+            _prog.update(it, _n_conv_now, _worst_now, calls, _done_status)
+            if np.all(passes[:n_tested]):
+                status = CONVERGED
+                break
+            if it >= max_iter:
+                status = ITERATION_LIMIT
+                break
+            worst = float(np.max(resid[:n_tested]))
+            if worst < 0.99 * best:
+                best, stalled = worst, 0
+            else:
+                stalled += 1
+            if stall_patience > 0 and stalled >= stall_patience:
+                status = STALLED
+                break
 
-        # ── corrections: the paired direction of every open root, Eq. (6)
-        open_ = present & (~passes if lock_converged else True)
-        if lock_converged and float(margin_lock) != 1.0:
-            open_ &= ~((resid < float(margin_lock) * gate) & (np.arange(nb) >= n_tested))
-        corrections += open_
-        if m + per_root * int(np.sum(open_)) > cap:
-            # Restart on the real form of the Ritz block, Eq. (7) (unpaired:
-            # on the Ritz pairs themselves, a unitary rotation).
-            W, MW = alg.restart(W, MW, device(Qp.astype(complex)), np.int32(m), np.int32(r), Pb)
-            Qm = Qp[:m, :r]
-            Mr_new, S_new = np.zeros_like(Mr), np.zeros_like(S)
-            Mr_new[:r, :r] = Qm.conj().T @ A_ @ Qm
-            S_new[:r, :r] = Qm.conj().T @ S_ @ Qm
-            Mr, S, m = Mr_new, S_new, r
-            restarts += 1
-            if verbose:
-                log.debug(f"full-BSE Davidson: restart {restarts} at iteration {it}, "
-                          f"basis {r} {'real-form' if paired else 'pair'} vectors",
-                          extra=block("sp_davidson"))
-        Pb, rank = alg.ortho(W, Pc, device(np.concatenate(
-            [open_, open_ if paired else np.zeros_like(open_)])), np.int32(m), np.int32(cap - m))
-        Pc = None
-        rank = int(host(rank))
-        if rank == 0:
-            status = NO_DIRECTIONS
-            break
-        MPb = apply_rows(Pb, MPb, rank)
-        calls += call_weight * rank
-        W, MW, pm, ps, po = alg.extend(W, MW, Pb, MPb, np.int32(m), np.int32(rank))
-        if not add_panels(pm, ps, po, m, rank):
-            status = NONFINITE
-            break
-        m += rank
+            # ── corrections: the paired direction of every open root, Eq. (6)
+            open_ = present & (~passes if lock_converged else True)
+            if lock_converged and float(margin_lock) != 1.0:
+                open_ &= ~((resid < float(margin_lock) * gate) & (np.arange(nb) >= n_tested))
+            corrections += open_
+            if m + per_root * int(np.sum(open_)) > cap:
+                # Restart on the real form of the Ritz block, Eq. (7) (unpaired:
+                # on the Ritz pairs themselves, a unitary rotation).
+                W, MW = alg.restart(W, MW, device(Qp.astype(complex)), np.int32(m), np.int32(r), Pb)
+                Qm = Qp[:m, :r]
+                Mr_new, S_new = np.zeros_like(Mr), np.zeros_like(S)
+                Mr_new[:r, :r] = Qm.conj().T @ A_ @ Qm
+                S_new[:r, :r] = Qm.conj().T @ S_ @ Qm
+                Mr, S, m = Mr_new, S_new, r
+                restarts += 1
+                if verbose:
+                    log.debug(f"full-BSE Davidson: restart {restarts} at iteration {it}, "
+                              f"basis {r} {'real-form' if paired else 'pair'} vectors",
+                              extra=block("sp_davidson"))
+            Pb, rank = alg.ortho(W, Pc, device(np.concatenate(
+                [open_, open_ if paired else np.zeros_like(open_)])), np.int32(m), np.int32(cap - m))
+            Pc = None
+            rank = int(host(rank))
+            if rank == 0:
+                status = NO_DIRECTIONS
+                break
+            MPb = apply_rows(Pb, MPb, rank)
+            calls += call_weight * rank
+            W, MW, pm, ps, po = alg.extend(W, MW, Pb, MPb, np.int32(m), np.int32(rank))
+            if not add_panels(pm, ps, po, m, rank):
+                status = NONFINITE
+                break
+            m += rank
+    finally:
+        _prog.finish()
 
     # Release the 2 * capacity subspace buffers before sigma_gram allocates block scratch.
     W = MW = Pb = MPb = Pc = None

@@ -636,7 +636,7 @@ def compute_screening(
                 config.minimax_config, print_fn=print_fn,
                 with_odd_kernel=_tr_odd)
             if _tr_odd:
-                log.info(
+                log.debug(
                     f"  {_w}: measured time-reversal verdict is BROKEN — "
                     "χ₀(iω_p) is built with ORDERED particle-hole "
                     "orientations (TR-odd anti-Hermitian channel kept; "
@@ -648,7 +648,7 @@ def compute_screening(
                 quad, abs(req.omega_ry.real),
                 config.minimax_config, print_fn=print_fn)
             if _tr_odd:
-                log.info(
+                log.debug(
                     f"  {_w}: measured time-reversal verdict is BROKEN, "
                     "but a REAL-axis probe cannot carry the TR-odd "
                     "residue (W^c(z)^H = W^c(conj z) is Hermitian at real "
@@ -988,6 +988,16 @@ def read_imported_screening(requests, V_q, *, config, sym, meta, mesh_xy, tensor
     for smp in samples:
         log.info(f"  head from BerkeleyGW eps0mat at omega = {smp.omega} Ry: "
                  f"v(q->0) = {smp.vc0.real:.4f}, W(q->0) = {smp.wcoul0.real:.4f} a.u.")
+    from common.production_report import emit_milestone
+    _bgw_details = [
+        (f"{role} W", f"{prov[role]['dataset']} at {prov[role]['omega_ry']} Ry "
+                      f"(eps^-1_00 = {heads[role]:.5f}; BGW {prov[role]['bgw_reference']})")
+        for role in roles
+    ]
+    emit_milestone(
+        "Imported BerkeleyGW screening (bgw_epsmat)",
+        details=_bgw_details + [("checks", "finite, Herm, q/-q recip PASS")],
+    )
     return W_by_role
 
 
@@ -1105,8 +1115,13 @@ def restart_static_w(mode, W_by_role, V_q, *, config, meta, mesh_xy,
         why = ("head_correction = full produced no finalized head sample at "
                "omega = 0 on this MPA plan")
     if why is not None:
+        from common.production_report import emit_milestone
         log.info(f"  W0_qmunu NOT persisted: {why}.  A BSE on this restart "
                  "rebuilds the scalar static response.")
+        emit_milestone(
+            "Skipped W0_qmunu persistence",
+            details=(("reason", why),),
+        )
         return None
     if static_solve_inputs is not None and not bool(getattr(config, "bispinor", False)):
         def solve():

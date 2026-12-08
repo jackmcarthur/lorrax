@@ -1450,6 +1450,34 @@ def build_mpa_fit(
             require_head=True)
     barrier("mpa_body_and_head_finalized")
     log.info(fit_driver.format_cost_report(report))
+    from common.production_report import emit_file_written
+    _cert = report.get("certification") or {}
+    _im_vals = sorted({round(float(z.imag) * 13.605693122994, 4) for z in np.asarray(z_all) if abs(z.imag) > 0})
+    _shift_s = (
+        f"; varpi = {', '.join(f'{v:g}' for v in _im_vals[:2])} eV"
+        if _im_vals else ""
+    )
+    _mpa_det = [
+        ("fit", f"{int(n_p)} poles ({config.mpa.pole_solver}) from {len(z_all)} samples{_shift_s}"),
+    ]
+    if isinstance(_cert, dict) and _cert:
+        _c_parts = []
+        _max_r = _cert.get("max_rel_residual") or _cert.get("max_error")
+        if _max_r is not None:
+            _c_parts.append(f"max rel res {float(_max_r):.2e}")
+        _cond = _cert.get("max_condition") or _cert.get("fit_condition")
+        if _cond is not None:
+            _c_parts.append(f"max cond {float(_cond):.2e}")
+        _guard_f = _cert.get("pole_guard_fraction") or _cert.get("repaired_fraction")
+        if _guard_f is not None:
+            _c_parts.append(f"pole guard {100.0 * float(_guard_f):.2f}%")
+        if _c_parts:
+            _mpa_det.append(("quality", "; ".join(_c_parts)))
+    emit_file_written(
+        os.path.basename(str(fit_path)),
+        os.path.abspath(str(fit_path)),
+        details=_mpa_det,
+    )
     return fit_path, iteration_head
 
 

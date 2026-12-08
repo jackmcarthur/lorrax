@@ -645,8 +645,8 @@ def test_report_row_names_both_stored_w(tmp_path):
                         "number_bands = 30\nnval = 4\nncond = 4\n")
         return LorraxConfig.from_input_file(str(path), resolve_hardware=False,
                                            runtime_platform="cpu", print_fn=lambda *_a: None)
-    assert "stored beside it (W0_ladder_qmunu)" in stored_w0_row(config("cohsex"))
-    assert "not stored on this route" in stored_w0_row(config("tangential"))
+    assert "W0_ladder_qmunu" in stored_w0_row(config("cohsex"))
+    assert "not stored on pole route" in stored_w0_row(config("tangential"))
 
 
 # ==========================================================================
@@ -831,12 +831,12 @@ def _config__w0_series_report(tmp_path, diagrams, *, mode="cohsex", extra=""):
 
 def test_stored_w0_row_names_the_rpa_rung(tmp_path):
     rows = dict(method_rows(_config__w0_series_report(tmp_path, "w_bse")))
-    assert "electron-hole ladder" in rows["screening"]
-    assert "RPA W(0) the ladder used as its direct rung" in rows["stored W(0)"]
-    assert "stored beside it (W0_ladder_qmunu)" in rows["stored W(0)"]
+    assert "BSE ladder" in rows["screening"]
+    assert "RPA W(0) in W0_qmunu" in rows["stored W(0)"]
+    assert "W0_ladder_qmunu" in rows["stored W(0)"]
     resolvent = dict(method_rows(_config__w0_series_report(tmp_path, "w_rpa_resolvent")))
-    assert "resolvent route" in resolvent["screening"]
-    assert "Dyson RPA W(0)" in resolvent["stored W(0)"]
+    assert "resolvent" in resolvent["screening"]
+    assert "RPA W(0) in W0_qmunu" in resolvent["stored W(0)"]
     # The default route stores Sigma's own W(0): no extra row.
     assert "stored W(0)" not in dict(method_rows(_config__w0_series_report(tmp_path, "w_rpa")))
     assert stored_w0_row(_config__w0_series_report(tmp_path, "w_bse", extra="write_restart_tensors = false\n")) is None

@@ -1542,6 +1542,10 @@ class ZetaG:
         writer = _write_program(self, zt_shape, q_owned=True) if zeta_io is not None else None
         peak = _single_pass_peak(_local_bytes(tile_shape), read_peak, _new_bytes(solve), 0, writer, zeta_io)
         _admit_finalize(mesh, (), peak, f"zeta q-owner write G tile {st.g_tile}")
+        from common.progress import LoopProgress
+        _zprog = LoopProgress(
+            st.n_Gt, title="zeta G-tile write", item_name="G-tile",
+            max_updates=min(st.n_Gt, 10), quiet_single=True).start()
         nxt = st.read_tile(0)
         for t in range(st.n_Gt):
             Zt = nxt
@@ -1553,7 +1557,9 @@ class ZetaG:
                 if st.placement == 'disk':
                     zeta_io.sync_writes()
             del zt
+            _zprog.step()
             nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
+        _zprog.finish()
         if not with_v:
             self.receipt = (f"  μ-batch ζ pass: {st.n_Gt} G tiles, q-local, "
                             f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s); zeta file written")
@@ -1568,10 +1574,13 @@ class ZetaG:
         or truncated pass cannot advertise a reusable file. The existing tile
         writer drains before the rank-zero metadata update; no ζ stack is kept.
         """
+        import os
         from file_io.slab_io import SlabIO
         from file_io.isdf_header import mark_zeta_done, stamp_fit_provenance
         from common.collectives import barrier, rank0_transaction
+        from common.production_report import emit_file_written
         pending = self.pending_file
+        t_write = time.perf_counter()
         with SlabIO(self.path, mode='a', mesh=self.mesh) as io:
             # Register this fresh handle's logical disk geometry; carrier
             # padding is clipped by SlabIO rather than enlarging the file.
@@ -1587,6 +1596,12 @@ class ZetaG:
             mark_zeta_done(self.path)
         if pending["complete"]:
             rank0_transaction(self.path, stage="zeta_v_provenance", write=complete)
+        emit_file_written(
+            os.path.basename(self.path),
+            os.path.abspath(self.path),
+            elapsed_s=time.perf_counter() - t_write,
+            dims=f"n_q = {self.store.Q}, n_mu = {self.n_rmu}, n_gvec = {self.ngkmax}",
+        )
         self.pending_file = None
         return V
 
@@ -1684,6 +1699,11 @@ class ZetaG:
         peak = _single_pass_peak(_local_bytes(tile_shape), read_peak, step, tail_peak, writer, zeta_io)
         _admit_finalize(mesh, carry, max(peak, _new_bytes(zeros) - _local_bytes(carry)),
                         f"zeta face finalize G tile {st.g_tile}")
+        from common.progress import LoopProgress
+        _v_title = ("Coulomb matrix elements <zeta|V_q|zeta>" if with_v else "zeta G-tile write")
+        _vprog = LoopProgress(
+            st.n_Gt, title=_v_title, item_name="G-tile",
+            max_updates=min(st.n_Gt, 10)).start()
         V, S = zeros()
         nxt = st.read_tile(0)
         for t in range(st.n_Gt):
@@ -1700,10 +1720,12 @@ class ZetaG:
             else:
                 V, S = res
             del res
+            _vprog.step()
             # Dispatch e_step(t) + async write_slab(t) before staging tile t+1
             # so tile t's D2H/H5Dwrite enters the collective lane ahead of t+1's
             # H2D transfer and overlaps with host->device staging of tile t+1.
             nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
+        _vprog.finish()
         where = f"{st.n_Gt} G tiles, on the face, {time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)"
         if consume_fit_factor:
             # Retire B before tail[0](V) unpacks V so B and unpacked V never coexist.
@@ -2025,6 +2047,10 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0):
     peak = max(peak, held + _new_bytes(step), tail_peak, _new_bytes(zeros) - _local_bytes(carries))
     _admit_finalize(mesh, carries, peak,
                     f"zeta grouped face finalize ({len(zetas)} channels, {len(pairs)} V tiles)")
+    from common.progress import LoopProgress
+    _gprog = LoopProgress(
+        st0.n_Gt, title="Coulomb matrix elements <zeta|V_q|zeta>", item_name="G-tile",
+        max_updates=min(st0.n_Gt, 10)).start()
     V, S = zeros()
     for t in range(st0.n_Gt):
         t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
@@ -2037,6 +2063,8 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0):
         zt = tuple(zt)
         V, S = step(zt, v, ngk, sl, t_dev, V, S)
         del zt
+        _gprog.step()
+    _gprog.finish()
     out = [ex(Vp) if ex is not None else Vp for ex, Vp in zip(tails, V)]
     for z, ex, Sa in zip(zetas, tails[len(V):], S):
         z.shell = ex(Sa) if ex is not None else Sa

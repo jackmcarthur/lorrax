@@ -855,8 +855,9 @@ def compute_sector_sigma(handle, families, bases, meta, mesh_xy, *,
             # Only CC's band sum is bracketed (the extrapolated class).
             charge=names==('CC','CC')
             # The mixed pair CT + TC runs as one fused window (fused_mixed_tau_factory).
+            _sec_lbl = "CC" if names == ('CC', 'CC') else ("TT" if names == ('TT', 'TT') else "CT+TC")
             context=dict(schedule=lambda _header:dict(route='sector-panels'),
-                synthesis=synthesis,rule_census=rule_census,
+                synthesis=synthesis,rule_census=rule_census,sector_label=_sec_lbl,
                 tau_kernel=(fused_mixed_tau_factory(families,headers,bases,meta,mesh_xy) if a!=b else
                             sector_tau_factory(families[a],families[b],keys,meta,mesh_xy,
                                                brackets=brackets if charge else None)))

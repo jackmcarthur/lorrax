@@ -121,8 +121,8 @@ spin, band, the DFT energy, the quasiparticle energy. The first block of
 Every output file is listed in [drivers](drivers.md#gw-gwgw_jax).
 
 The fixture is magnetic, so each report lists `TIME-REVERSAL SYMMETRY IS
-BROKEN` notices under `WARNINGS`. Step 2 prints `parallel-transport artifact:
-not written`: the cell has too little vacuum for that optional artifact.
+BROKEN` notices under `WARNINGS`. Step 2 prints `Berry curvature:
+parallel_transport.h5 not written`: the cell has too little vacuum for that optional artifact.
 
 ## 3. Every driver, checked {#chain}
 

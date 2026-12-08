@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 
 from runtime import debug_print, initialize_communicator_stack
 
@@ -11,7 +12,7 @@ from common.units import RYD_TO_EV
 from runtime.run_session import RunSession
 
 from .bse_deck import (DeckError, Key, check_dipole_operator, check_fine_grid_keys, deck_params,
-                       deck_source, eqp_file, key_of, note_extended_kernel, omega_count,
+                       eqp_file, key_of, note_extended_kernel, omega_count,
                        read_settings, refuse_retired_keys, refuse_retired_solver,
                        spin_kernel)
 
@@ -23,20 +24,24 @@ RUNTIME = None
 _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
     "jax", "DEFAULT_MODE", "DEGENERACY_TOL_RY", "MODES",
-    "ScientificProductionReport", "manual_stage", "stage_row", "Setting",
-    "policy", "bgw_spin_kernel", "create_mesh_2d", "create_mesh_xy_from_flags",
-    "_find_restart_file", "write_eigenvectors_stream", "bse_results_lines",
-    "galerkin_rows", "locality_rows", "spectrum_rows", "window_direct_gap",
+    "ScientificProductionReport", "kv_block_lines", "manual_stage", "stage_row",
+    "emit_file_written", "emit_milestone", "Setting", "policy",
+    "bgw_spin_kernel", "create_mesh_2d", "create_mesh_xy_from_flags",
+    "_find_restart_file", "write_eigenvectors_stream",
+    "bse_method_rows", "bse_results_lines", "deck_flag_rows",
+    "emit_bse_htransform_card", "spectrum_rows", "window_direct_gap",
 })
 
 if TYPE_CHECKING:
     from typing import Any
     _LAZY: Any = None
     jax = DEFAULT_MODE = DEGENERACY_TOL_RY = MODES = _LAZY
-    ScientificProductionReport = manual_stage = stage_row = Setting = _LAZY
-    policy = bgw_spin_kernel = create_mesh_2d = create_mesh_xy_from_flags = _LAZY
-    _find_restart_file = write_eigenvectors_stream = bse_results_lines = _LAZY
-    galerkin_rows = locality_rows = spectrum_rows = window_direct_gap = _LAZY
+    ScientificProductionReport = kv_block_lines = manual_stage = stage_row = _LAZY
+    emit_file_written = emit_milestone = Setting = policy = _LAZY
+    bgw_spin_kernel = create_mesh_2d = create_mesh_xy_from_flags = _LAZY
+    _find_restart_file = write_eigenvectors_stream = _LAZY
+    bse_method_rows = bse_results_lines = deck_flag_rows = _LAZY
+    emit_bse_htransform_card = spectrum_rows = window_direct_gap = _LAZY
 
 
 def _load_deps():
@@ -46,15 +51,18 @@ def _load_deps():
     import jax
     from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES
     from common.preprocessing_output import (ScientificProductionReport,
-                                             manual_stage, stage_row)
+                                             kv_block_lines, manual_stage,
+                                             stage_row)
+    from common.production_report import emit_file_written, emit_milestone
     from common.report_blocks import Setting
     from common.scientific_output import policy
     from .bse_preconditioner import bgw_spin_kernel
     from .bse_ring_comm import create_mesh_2d, create_mesh_xy_from_flags
     from file_io.restart_bundle import _find_restart_file
     from .bse_io import write_eigenvectors_stream
-    from .report_lines import (bse_results_lines, galerkin_rows, locality_rows,
-                               spectrum_rows, window_direct_gap)
+    from .report_lines import (bse_method_rows, bse_results_lines, deck_flag_rows,
+                               emit_bse_htransform_card, spectrum_rows,
+                               window_direct_gap)
 
     _ns = locals()
     for _k in _DEFERRED_EXPORTS:
@@ -84,22 +92,51 @@ def __getattr__(name: str):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 #: The report's major-stage table: hierarchical ``(label, parent, children)`` or flat.
+_LOAD_CHILDREN = (
+    ("restart I/O", "bse.load.restart_io"),
+    ("static W(0) build", "bse.load.static_w_build"),
+    ("fine-grid densify", "bse.load.densify"),
+)
+_SOLVE_CHILDREN = (
+    ("matvec build", "bse.solve.matvec_build"),
+    ("W_q -> W_R IFFT", "bse.solve.W_ifft"),
+    ("exact diagonal", "bse.solve.exact_diag"),
+    ("Davidson iterate", "bse.solve.iterate"),
+)
 _STAGES = (
-    ("restart input", "bse.load", (
-        ("restart I/O", "bse.load.restart_io"),
-        ("static W(0) build", "bse.load.static_w_build"),
-        ("fine-grid densify", "bse.load.densify"),
-    )),
-    ("BSE eigensolve", "bse.eigensolve", (
-        ("matvec build", "bse.solve.matvec_build"),
-        ("W_q -> W_R IFFT", "bse.solve.W_ifft"),
-        ("exact diagonal", "bse.solve.exact_diag"),
-        ("Davidson iterate", "bse.solve.iterate"),
-    )),
+    ("read inputs & assemble matvec", "bse.load", _LOAD_CHILDREN),
+    ("Davidson diagonalization", "bse.eigensolve", _SOLVE_CHILDREN),
     ("exciton dipoles", "bse.exciton_dipoles"),
     ("eigenvector write", "bse.write_eigenvectors"),
+    ("eigenvalues & spectra write", "bse.write_roots", "bse.write_spectra"),
     ("Haydock absorption", "bse.haydock"),
 )
+
+
+def _bse_stages(args, *, has_kgrid_fine: bool | None = None):
+    """Stage labels for the TIMING table matching the actual BSE run path."""
+    if has_kgrid_fine is None:
+        try:
+            _dk_params, _ = deck_params(args.input)
+        except Exception:  # noqa: BLE001
+            _dk_params = {}
+        has_kgrid_fine = bool(_dk_params.get("kgrid_fine"))
+    load_lbl = ("inputs, H-transform & matvec" if has_kgrid_fine
+                else "read inputs & assemble matvec")
+    solve_lbl = (
+        "Davidson diagonalization" if getattr(args, "tda", True) else
+        "structure-preserving Davidson"
+        if getattr(args, "full_bse_solver", "davidson") == "davidson"
+        else "dense BSE diagonalization"
+    )
+    return (
+        (load_lbl, "bse.load", _LOAD_CHILDREN),
+        (solve_lbl, "bse.eigensolve", _SOLVE_CHILDREN),
+        ("exciton dipoles", "bse.exciton_dipoles"),
+        ("eigenvector write", "bse.write_eigenvectors"),
+        ("eigenvalues & spectra write", "bse.write_roots", "bse.write_spectra"),
+        ("Haydock absorption", "bse.haydock"),
+    )
 
 
 def _host_replica(array):
@@ -190,9 +227,11 @@ def _preview_lanczos(
     # auto-detects valence by ``mean_enk < fermi_energy``; user-given
     # n_occ replaces that detection identically to _load_ring_subset.
     # We pass fermi_energy=0.0 (default) and rely on enk_full's reference.
-    n_stages = 2 + (write_eigs is not None) + (haydock is not None)
-    with manual_stage(1, n_stages, "BSE window from the restart",
+    has_post_stage = (dipole_file is not None) or (write_eigs is not None)
+    n_stages = 2 + int(has_post_stage) + int(haydock is not None)
+    with manual_stage(1, n_stages, "Reading inputs and assembling BSE matvec",
                       name="bse.load") as stage:
+        _t_load0 = time.perf_counter()
         data = load_bse_data_from_restart_sharded(
             restart_file, n_val=n_val, n_cond=n_cond, mesh_xy=mesh_xy,
             input_file=input_file, n_occ=n_occ,
@@ -229,36 +268,71 @@ def _preview_lanczos(
                 int(data["n_val"]), int(data["n_cond"]), n_occ, grid_x,
                 grid_y, degeneracy_mode=degeneracy_mode,
                 degeneracy_tol_ry=degeneracy_tol_ry, wfn=wfn)
-        # The BSE-grid htransform (kgrid_fine) and QP-rotation receipts: one
-        # row each here, the whole receipt in the JSON sidecar.
+        nkx = data["nkx"]; nky = data["nky"]; nkz = data["nkz"]
+        nk = nkx * nky * nkz
+        nv_l, nc_l = int(data["n_val"]), int(data["n_cond"])
+        n_occ_bse = int(data["n_occ"]) if data.get("n_occ") is not None else None
+        req_nv = int(n_val) if n_val is not None else nv_l
+        req_nc = int(n_cond) if n_cond is not None else nc_l
+        snapped_txt = (
+            f" [widened from {req_nv}v x {req_nc}c for multiplet closure]"
+            if (nv_l != req_nv or nc_l != req_nc) else ""
+        )
+        if qp_rotation is not None:
+            from .bse_qp_rotation import report_lines
+            log.debug("QP-rotated basis", extra=record(
+                "bse.qp_rotation", lines=list(report_lines(qp_rotation))))
+        # Shared abbreviated H-transform card (when densified via kgrid_fine)
         from common.scientific_output import (htransform_quality_lines,
                                               spectral_compression_lines)
         for receipt in _htransform_rank_records:
             log.debug("BSE-grid htransform spectral compression", extra=record(
                 "bse.htransform.spectral_compression",
                 lines=spectral_compression_lines(receipt)))
-            for label, value in galerkin_rows(receipt):
-                stage_row(label, value)
         for receipt in _htransform_quality_records:
             log.debug("BSE-grid htransform interpolation quality", extra=record(
                 "bse.htransform.quality", lines=htransform_quality_lines(receipt)))
-            for label, value in locality_rows(receipt):
-                stage_row(label, value)
-        if qp_rotation is not None:
-            from .bse_qp_rotation import report_lines, summary_text
-            log.debug("QP-rotated basis", extra=record(
-                "bse.qp_rotation", lines=list(report_lines(qp_rotation))))
-            stage_row("QP basis", summary_text(qp_rotation))
-        nkx = data["nkx"]; nky = data["nky"]; nkz = data["nkz"]
-        nk = nkx * nky * nkz
-        stage_row("bands", f"{int(data['n_val'])} valence below the occupied "
-                           f"boundary, {int(data['n_cond'])} conduction above it")
-        stage_row("transitions", f"{int(data['n_val']) * int(data['n_cond']) * nk} "
-                                 f"({int(data['n_val'])} x {int(data['n_cond'])} x "
-                                 f"{nk} k); {int(data['n_cond_pad']) * int(data['n_val_pad']) * nk} "
-                                 "padded")
-        stage.result(f"psi, W and V on {int(data['n_rmu'])} centroids, "
-                     f"{nkx} x {nky} x {nkz} k")
+        if _htransform_rank_records or _htransform_quality_records:
+            co_shift = tuple(float(x) for x in getattr(wfn, "shift", (0.0, 0.0, 0.0))) if wfn is not None else (0.0, 0.0, 0.0)
+            fi_shift = tuple(float(x) for x in data.get("k_shift", (0.0, 0.0, 0.0)))
+            emit_bse_htransform_card(
+                coarse_grid=kgrid,
+                coarse_shift=co_shift,
+                fine_grid=(nkx, nky, nkz),
+                fine_shift=fi_shift,
+                rank_records=_htransform_rank_records,
+                quality_records=_htransform_quality_records,
+            )
+        # Assembled BSE matvec operator summary
+        if n_occ_bse is not None:
+            band_desc = (
+                f"val [{n_occ_bse - nv_l + 1}:{n_occ_bse}] ({nv_l}), "
+                f"cond [{n_occ_bse + 1}:{n_occ_bse + nc_l}] ({nc_l}){snapped_txt}"
+            )
+        else:
+            band_desc = f"{nv_l} valence, {nc_l} conduction{snapped_txt}"
+        n_phys_tr = nv_l * nc_l * nk
+        n_pad_tr = int(data["n_cond_pad"]) * int(data["n_val_pad"]) * nk
+        tr_desc = f"{n_phys_tr:,} ({nv_l}v x {nc_l}c x {nk} k)"
+        if n_pad_tr != n_phys_tr:
+            tr_desc += f"; {n_pad_tr:,} mesh-padded"
+        matvec_details: list[tuple[str, str]] = [
+            ("bands", band_desc),
+            ("transitions", tr_desc),
+        ]
+        if include_W:
+            w_series = str(data.get("w0_series") or data.get("screening_diagrams") or "w_rpa")
+            w_src = f"{w_series} static W(0)"
+            if data.get("q0_head_text"):
+                w_src += f"; {data['q0_head_text']}"
+            matvec_details.append(("direct W(0)", w_src))
+        emit_milestone(
+            "Assembled BSE matvec operator",
+            elapsed_s=time.perf_counter() - _t_load0,
+            details=matvec_details,
+        )
+        stage.result(f"BSE matvec ready ({nv_l}v x {nc_l}c x {nkx}x{nky}x{nkz} k = "
+                     f"{n_phys_tr:,} transitions)")
     nc_pad = int(data["n_cond_pad"])
     nv_pad = int(data["n_val_pad"])
     # The window this run is ACTUALLY solving, read off the loader — which
@@ -293,18 +367,16 @@ def _preview_lanczos(
     # is the number worth comparing across decks, and the only honest way
     # to say "the BSE solve cost X" (the matvec itself runs many times
     # and must NOT be timed per call).
-    with manual_stage(2, n_stages, "BSE eigensolve",
+    stage2_title = (
+        "Davidson iterative diagonalization" if tda else
+        "Structure-preserving Davidson diagonalization" if full_davidson else
+        "Dense full-BSE diagonalization"
+    )
+    with manual_stage(2, n_stages, stage2_title,
                       name="bse.eigensolve") as _sec:
-        if tda:
-            stage_row("solver", f"davidson, {int(n_eig)} roots, at most "
-                                f"{block_max_iter} iterations")
-        elif full_davidson:
-            stage_row("solver", f"structure-preserving Davidson for the full BSE, {int(n_eig)} "
-                                f"roots + up to {int(davidson_margin)} margin, at most "
-                                f"{block_max_iter} iterations")
-        else:
-            stage_row("solver", f"dense structure-preserving full BSE, "
-                                f"{int(n_eig)} of {int(bse_dim)} roots")
+        n_phys_states = n_val_eff * n_cond_eff * nk
+        if not tda and not full_davidson:
+            stage_row("solver", f"dense structure-preserving full-BSE ({int(n_eig)} of {n_phys_states:,} eigenstates)")
         eigenvalues, eigenvectors, _ = solve_bse_sharded(
             data, mesh_xy, n_eig=n_eig, max_iter=block_max_iter,
             include_W=include_W, tda=tda,
@@ -319,94 +391,124 @@ def _preview_lanczos(
                                     float(davidson_margin_tol_mev) / (RYD_TO_EV * 1.0e3)),
             keep_W_R=haydock is not None,
             full_solver=full_bse_solver, full_on_indefinite=full_bse_instability,
+            show_progress=True,
         )
         _sec.watch(eigenvalues, eigenvectors)
-        _sec.result(f"{int(n_eig)} roots of the {int(bse_dim)}-state "
-                    + ("TDA" if tda else "full") + " BSE")
-    stopped = None
-    if tda:
-        stopped = _davidson_report(n_eig=n_eig, tol_mev=float(davidson_tol_mev),
-                                   budget=block_max_iter, dim=bse_dim)
-    stability_rows = ()
-    if full_davidson:
-        stopped, stability_rows = _full_davidson_report()
-    eigenvalues_host = jax.device_get(eigenvalues).real
+        stopped = None
+        if tda:
+            stopped = _davidson_report(n_eig=n_eig, tol_mev=float(davidson_tol_mev),
+                                       budget=block_max_iter, dim=bse_dim)
+        stability_rows = ()
+        if full_davidson:
+            stopped, stability_rows = _full_davidson_report()
+        elif not tda:
+            from .bse_nontda import LAST_DENSE as _dense_snap
+            if _dense_snap:
+                stability_rows = ((
+                    "stability",
+                    f"positive definite (dense {_dense_snap['route']}); "
+                    f"symplectic residual max|X^H X - Y^H Y - I| = {float(_dense_snap['symplectic_residual']):.2e}",
+                ),)
+        for sk, sv in stability_rows:
+            stage_row(sk, sv)
+        eigenvalues_host = jax.device_get(eigenvalues).real
+        _sec.result(
+            stopped if stopped else
+            f"{int(n_eig)} eigenstates of the {n_phys_states:,}-state "
+            + ("TDA" if tda else "full") + " BSE"
+        )
     log.debug(f"Lowest {n_eig} eigenvalues (Ry): {eigenvalues_host}")
     log.debug(f"Lowest {n_eig} eigenvalues (eV): {eigenvalues_host * RYD_TO_EV}")
 
     helicity_lines = ()
     dipoles = d_alpha = de_op = dipole_attrs = None
     n_write = 0
-    if dipole_file is not None:
-        from file_io.restart_bundle import read_metadata
-        from .absorption_common import (build_dipole_vector_bse,
-                                        exciton_dipoles_distributed,
-                                        window_dipoles,
-                                        window_transition_energies)
-        from .bse_io import resolve_n_occ
-        from .bse_window import _parse_wfn_path
-        n_occ_dip = (n_occ_eqp if n_occ_eqp is not None else resolve_n_occ(
-            read_metadata(restart_file)["energies"], n_occ=n_occ,
-            input_file=input_file, wfn=wfn))
-        with timing.section("bse.exciton_dipoles", announce=True):
-            d_alpha, de_cv = window_dipoles(
-                data, dipole_file, n_occ=n_occ_dip,
-                wfn_path=_parse_wfn_path(input_file), wfn=wfn)
-            # The noeh spectra sit at the operator's own (QP) transitions, not at
-            # the velocity's (DFT) energies that divide the dipoles.
-            de_op = window_transition_energies(data)
-            if de_op.shape != tuple(de_cv.shape):
-                raise ValueError(f"window transitions {de_op.shape} vs dipoles {tuple(de_cv.shape)}")
-            if data["densified"]:
-                dipole_attrs = {
-                    "route": data["dipoles"]["route"],
-                    "source": data["dipoles"]["source"],
-                    "velocity": data["dipoles"]["velocity"],
-                    "on_grid_rel": data["dipoles"]["on_grid_rel"]}
-            dipoles = exciton_dipoles_distributed(
-                eigenvectors, build_dipole_vector_bse(
-                    d_alpha, n_cond_pad=nc_pad, n_val_pad=nv_pad),
-                int(n_eig))
-        if write_eigs is None:
-            stage_row("dipoles", f"<0|r|S> for {int(dipoles.shape[0])} states "
-                                 f"from {os.path.basename(str(dipole_file))}")
-        if helicity_table and report is not None:
-            from .absorption_common import helicity_table_lines
-            helicity_lines = tuple(helicity_table_lines(
-                eigenvalues_host[:dipoles.shape[0]] * RYD_TO_EV, dipoles, nk))
-    if write_eigs is not None:
-        with manual_stage(3, n_stages, "Exciton dipoles and eigenvectors",
-                          name="bse.output") as _out:
-            if dipoles is not None:
-                stage_row("dipoles", f"<0|r|S> for {int(dipoles.shape[0])} states "
-                                     f"from {os.path.basename(str(dipole_file))}")
-            n_write = n_eig if write_eigs < 0 else min(write_eigs, n_eig)
-            from .bse_window import _parse_wfn_path
-            with timing.section("bse.write_eigenvectors", announce=True):
-                write_eigenvectors_stream(
-                    "eigenvectors.h5",
-                    eigenvalues,
-                    eigenvectors,
-                    n_val_eff,
-                    n_cond_eff,
-                    nkx,
-                    nky,
-                    nkz,
-                    n_write,
-                    use_tda=tda,
-                    dipoles=None if dipoles is None else dipoles[:n_write],
-                    qp_rotations_file=(None if qp_rotation is None
-                                       else qp_rotation["path"]),
-                    dipole_attrs=dipole_attrs,
-                    k_shift=tuple(data.get("k_shift", (0.0, 0.0, 0.0))),
-                    spin_kernel=bgw_spin_kernel(int(data["psi_c_X"].shape[2]), include_W,
-                                               channel=data.get("exchange_channel", "singlet")),
-                    wfn_path=_parse_wfn_path(input_file),
-                    wfn_grid=not data["densified"],
-                    mesh_xy=mesh_xy,
+    if has_post_stage:
+        with manual_stage(3, n_stages, "Absorption and post-processing", name="bse.output") as _out:
+            if dipole_file is not None:
+                from file_io.restart_bundle import read_metadata
+                from .absorption_common import (build_dipole_vector_bse,
+                                                exciton_dipoles_distributed,
+                                                window_dipoles,
+                                                window_transition_energies)
+                from .bse_io import resolve_n_occ
+                from .bse_window import _parse_wfn_path
+                n_occ_dip = (n_occ_eqp if n_occ_eqp is not None else resolve_n_occ(
+                    read_metadata(restart_file)["energies"], n_occ=n_occ,
+                    input_file=input_file, wfn=wfn))
+                with timing.section("bse.exciton_dipoles", announce=True) as _sec_dip:
+                    d_alpha, de_cv = window_dipoles(
+                        data, dipole_file, n_occ=n_occ_dip,
+                        wfn_path=_parse_wfn_path(input_file), wfn=wfn)
+                    # The noeh spectra sit at the operator's own (QP) transitions, not at
+                    # the velocity's (DFT) energies that divide the dipoles.
+                    de_op = window_transition_energies(data)
+                    if de_op.shape != tuple(de_cv.shape):
+                        raise ValueError(f"window transitions {de_op.shape} vs dipoles {tuple(de_cv.shape)}")
+                    if data["densified"]:
+                        dipole_attrs = {
+                            "route": data["dipoles"]["route"],
+                            "source": data["dipoles"]["source"],
+                            "velocity": data["dipoles"]["velocity"],
+                            "on_grid_rel": data["dipoles"]["on_grid_rel"]}
+                    dipoles = exciton_dipoles_distributed(
+                        eigenvectors, build_dipole_vector_bse(
+                            d_alpha, n_cond_pad=nc_pad, n_val_pad=nv_pad),
+                        int(n_eig))
+                emit_milestone(
+                    "Computed exciton dipoles <0|r|S>",
+                    elapsed_s=getattr(_sec_dip, "elapsed", None),
+                    details=(
+                        ("states", f"{int(dipoles.shape[0])} from {os.path.basename(str(dipole_file))}"),
+                    ),
                 )
-            _out.result(f"eigenvectors.h5: {int(n_write)} states"
-                        + (" with <0|r|S>" if dipoles is not None else ""))
+                if helicity_table and report is not None:
+                    from .absorption_common import helicity_table_lines
+                    helicity_lines = tuple(helicity_table_lines(
+                        eigenvalues_host[:dipoles.shape[0]] * RYD_TO_EV, dipoles, nk))
+            if write_eigs is not None:
+                n_write = n_eig if write_eigs < 0 else min(write_eigs, n_eig)
+                from .bse_window import _parse_wfn_path
+                with timing.section("bse.write_eigenvectors", announce=True) as _sec_w:
+                    write_eigenvectors_stream(
+                        "eigenvectors.h5",
+                        eigenvalues,
+                        eigenvectors,
+                        n_val_eff,
+                        n_cond_eff,
+                        nkx,
+                        nky,
+                        nkz,
+                        n_write,
+                        use_tda=tda,
+                        dipoles=None if dipoles is None else dipoles[:n_write],
+                        qp_rotations_file=(None if qp_rotation is None
+                                           else qp_rotation["path"]),
+                        dipole_attrs=dipole_attrs,
+                        k_shift=tuple(data.get("k_shift", (0.0, 0.0, 0.0))),
+                        spin_kernel=bgw_spin_kernel(int(data["psi_c_X"].shape[2]), include_W,
+                                                   channel=data.get("exchange_channel", "singlet")),
+                        wfn_path=_parse_wfn_path(input_file),
+                        wfn_grid=not data["densified"],
+                        mesh_xy=mesh_xy,
+                    )
+                _evec_size = (os.path.getsize("eigenvectors.h5")
+                              if os.path.exists("eigenvectors.h5") else None)
+                emit_file_written(
+                    "eigenvectors.h5",
+                    os.path.abspath("eigenvectors.h5"),
+                    size_bytes=_evec_size,
+                    elapsed_s=getattr(_sec_w, "elapsed", None),
+                    dims=f"{int(n_write)} states x ({n_cond_eff}c x {n_val_eff}v x {nk} k)",
+                    note=("full (X, Y)" if not tda else "TDA")
+                    + (" + <0|r|S>" if dipoles is not None else ""),
+                )
+            _out.result(
+                f"eigenvectors.h5: {int(n_write)} states"
+                + (" with <0|r|S>" if dipoles is not None else "")
+                if write_eigs is not None else
+                f"<0|r|S> for {int(dipoles.shape[0])} states"
+            )
 
     # Run Haydock BEFORE rank-0 root/spectrum file writes so peer ranks do not
     # sit idle waiting at Haydock's first collective while rank 0 writes .dat files.
@@ -457,28 +559,44 @@ def _preview_lanczos(
         from .absorption_common import window_band_energies
         ec_ry, ev_ry = window_band_energies(data)
         noeh = (ec_ry * RYD_TO_EV, ev_ry * RYD_TO_EV, d_alpha)
-    roots_files = _write_all_roots(
-        input_file, energies_ev, dipoles, nk, noeh=noeh,
-        polarization=(spectrum or haydock or {}).get("polarization"),
-        triplet=bgw_spin_kernel(int(data["psi_c_X"].shape[2]), include_W,
-                               channel=data.get("exchange_channel", "singlet")) == 0,
-        wfn=wfn)
+    with timing.section("bse.write_roots") as _sec_roots:
+        roots_files = _write_all_roots(
+            input_file, energies_ev, dipoles, nk, noeh=noeh,
+            polarization=(spectrum or haydock or {}).get("polarization"),
+            triplet=bgw_spin_kernel(int(data["psi_c_X"].shape[2]), include_W,
+                                   channel=data.get("exchange_channel", "singlet")) == 0,
+            wfn=wfn)
+    if roots_files:
+        emit_file_written(
+            _files_text(roots_files),
+            os.path.abspath(str(roots_files[0])),
+            elapsed_s=getattr(_sec_roots, "elapsed", None),
+            dims=f"{int(n_eig)} roots",
+        )
     spectrum_files = []
     if dipoles is not None and spectrum is not None:
         # BerkeleyGW's absorption_eh.dat / absorption_noeh.dat from the solved
         # states and the window transitions (complete below the highest root).
         from .absorption_common import polarization_directions, write_state_spectra
         from .bse_window import _parse_wfn_path
-        directions, labels = polarization_directions(
-            spectrum["polarization"], _parse_wfn_path(input_file), wfn=wfn)
-        spectrum_files = write_state_spectra(
-            energies_Ry=eigenvalues_host[:n_eig], exciton_dipoles=dipoles,
-            d_alpha=d_alpha, de_cv=de_op, directions=directions, labels=labels,
-            V_cell=float(cell_volume), nk=nk, n_spinor=int(data["psi_c_X"].shape[2]),
-            width_eV=spectrum["width_ev"], kind=spectrum["kind"],
-            omegas_eV=spectrum["omegas_ev"], no_eps1=spectrum["no_eps1"],
-            prefix=spectrum["prefix"])
-        log.info(f"absorption spectra from {int(n_eig)} states: {', '.join(spectrum_files)}")
+        with timing.section("bse.write_spectra") as _sec_spec:
+            directions, labels = polarization_directions(
+                spectrum["polarization"], _parse_wfn_path(input_file), wfn=wfn)
+            spectrum_files = write_state_spectra(
+                energies_Ry=eigenvalues_host[:n_eig], exciton_dipoles=dipoles,
+                d_alpha=d_alpha, de_cv=de_op, directions=directions, labels=labels,
+                V_cell=float(cell_volume), nk=nk, n_spinor=int(data["psi_c_X"].shape[2]),
+                width_eV=spectrum["width_ev"], kind=spectrum["kind"],
+                omegas_eV=spectrum["omegas_ev"], no_eps1=spectrum["no_eps1"],
+                prefix=spectrum["prefix"])
+        if spectrum_files:
+            emit_file_written(
+                _files_text(spectrum_files),
+                os.path.abspath(str(spectrum_files[0])),
+                elapsed_s=getattr(_sec_spec, "elapsed", None),
+                dims=f"{len(spectrum_files)} spectrum files ({spectrum['kind']}, eta {spectrum['width_ev']:g} eV)",
+            )
+        log.debug(f"absorption spectra from {int(n_eig)} states: {', '.join(spectrum_files)}")
 
     if report is not None:
         # RESULTS: the exciton table, the window's lowest direct transition
@@ -496,6 +614,13 @@ def _preview_lanczos(
             haydock_eta_ev=(haydock or {}).get("eta_ev", 0.0),
             haydock_steps=(haydock or {}).get("n_iter", 0))
 
+        _win_extra = (
+            (("band window", f"{n_val_eff}v x {n_cond_eff}c (widened from {int(n_val)}v x {int(n_cond)}c "
+                             "for multiplet closure)"),)
+            if (n_val is not None and n_cond is not None
+                and (n_val_eff != int(n_val) or n_cond_eff != int(n_cond))) else ()
+        )
+
         def results(trim):
             return bse_results_lines(
                 energies_ev,
@@ -505,11 +630,22 @@ def _preview_lanczos(
                               f"eigenvectors.h5, {int(n_write)} states"
                               + (" with <0|r|S>" if dipoles is not None else "")),
                 roots_file=_files_text(roots_files), trim=trim,
-                extra_rows=(() if not data.get("q0_head_text") else
-                            (("q = 0 head", str(data["q0_head_text"])),))
+                extra_rows=_win_extra
+                + (() if not data.get("q0_head_text") else
+                   (("q = 0 head", str(data["q0_head_text"])),))
                 + (() if stopped is None else (("eigensolve", stopped),))
                 + tuple(stability_rows) + tuple(spectra))
         _emit_results(report, results(True), results(False))
+
+    _centroids_file = None
+    try:
+        _p, _ = deck_params(input_file)
+        _cf = _p.get("centroids_file")
+        if _cf:
+            _centroids_file = (_cf if os.path.isabs(str(_cf))
+                               else os.path.join(os.path.dirname(os.path.abspath(input_file)), str(_cf)))
+    except Exception:  # noqa: BLE001
+        _centroids_file = None
 
     return {
         "n_val": int(n_val_eff),
@@ -517,6 +653,7 @@ def _preview_lanczos(
         "nk": int(nk),
         "bse_dim": int(bse_dim),
         "restart_file": str(restart_file),
+        "centroids_file": _centroids_file,
         "eigenvector_file": "eigenvectors.h5" if write_eigs is not None else None,
         "haydock_file": (None if haydock is None
                          else f"{haydock['out_prefix']}.h5"),
@@ -1054,10 +1191,12 @@ def _file_rows(result, wfn_path, args):
     """The OUTPUT FILES rows: what the run read and wrote."""
     rows = [("GW/BSE restart", "read", result["restart_file"]),
             ("wavefunctions", "read", wfn_path)]
+    if result.get("centroids_file"):
+        rows.append(("centroid coordinates", "read", result["centroids_file"]))
     rows += [(label, "written", path) for label, path in (
         ("exciton eigenvectors", result["eigenvector_file"]),
         ("Haydock absorption", result["haydock_file"])) if path]
-    rows += [("exciton energies, all roots", "written", path)
+    rows += [("exciton energies", "written", path)
              for path in result["roots_files"]]
     rows += [("window transitions", "written", path)
              for path in result.get("noeh_files", ())]
@@ -1065,20 +1204,136 @@ def _file_rows(result, wfn_path, args):
              for path in result.get("spectrum_files", ())]
     rows += [("Haydock absorption", "written", path)
              for path in result.get("haydock_files", ())]
+    dipole = getattr(args, "dipole", None)
     rows += [(label, "read", path) for label, path in (
-        ("QP corrections", args.eqp), ("QP rotations", args.qp_rotations)) if path]
+        ("dipole matrix elements", dipole),
+        ("QP corrections", args.eqp),
+        ("QP rotations", args.qp_rotations)) if path]
     rows.append(("input deck", "read", args.input))
     return rows
 
 
+def _estimate_bse_n_mu(params: dict, args) -> int:
+    """Fast host-only estimate of centroid count ``n_mu`` for top-of-log MEMORY PLAN."""
+    cf = params.get("centroids_file")
+    if cf:
+        path = (str(cf) if os.path.isabs(str(cf))
+                else os.path.join(os.path.dirname(os.path.abspath(args.input)), str(cf)))
+        if os.path.exists(path):
+            try:
+                if path.endswith((".h5", ".hdf5")):
+                    import h5py
+                    with h5py.File(path, "r") as fh:
+                        for key in ("centroids_frac", "centroids", "r_mu"):
+                            if key in fh:
+                                return max(1, int(fh[key].shape[0]))
+                else:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        count = sum(1 for ln in fh if ln.strip() and not ln.lstrip().startswith("#"))
+                    if count > 0:
+                        return count
+            except Exception:  # noqa: BLE001
+                pass
+    return max(64, (int(args.n_val) + int(args.n_cond)) * 16)
+
+
 def _report_environment(report, args):
-    """Open the wavefunction and report its operator and sampling context."""
+    """Open the wavefunction and emit METHOD, INPUT FILES, WAVEFUNCTIONS, MEMORY PLAN."""
     _ensure_runtime()
+    import numpy as np
+    from common.memory_plan import build_bse_memory_plan, device_memory_limits
     from wfn_loader import WfnLoader
     wfn_path = _wfn_path_from_deck(args.input)
     wfn = WfnLoader(wfn_path, mesh=RUNTIME.mesh)
     try:
         sym = wfn.symmetry()
+        try:
+            params, _ = deck_params(args.input)
+        except Exception:  # noqa: BLE001
+            params = {}
+        deck_mem_gb = float(params.get("memory_per_device_gb") or 0.0)
+        if deck_mem_gb > 0.0:
+            try:
+                from common.gpu_utils import resolve_device_budget_gb
+                resolve_device_budget_gb(deck_mem_gb)
+            except Exception:  # noqa: BLE001
+                pass
+        from common.input_preflight import InputFileSpec, validate_input_files
+        from common.report_blocks import symmetry_inline_text
+
+        kgrid_fine = params.get("kgrid_fine")
+        kshift_fine = params.get("kgrid_fine_shift", "")
+        report.heading("Method")
+        report.emit_lines(kv_block_lines(bse_method_rows(
+            args, kgrid_coarse=tuple(int(x) for x in wfn.kgrid),
+            kgrid_fine=kgrid_fine, kshift_fine=kshift_fine,
+        )))
+        # Upfront INPUT FILES preflight right before WAVEFUNCTIONS (WFN.h5).
+        _in_dir = os.path.dirname(os.path.abspath(args.input))
+        _n_occ_req = int(args.n_occ) if getattr(args, "n_occ", None) is not None else int(getattr(wfn, "nelec", 0) or 0)
+        _min_b = (_n_occ_req + int(args.n_cond)) if _n_occ_req > 0 else None
+        _grid = tuple(int(x) for x in wfn.kgrid)
+        _nb_wfn = int(np.asarray(wfn.energies).shape[-1])
+        _specs: list[InputFileSpec] = [
+            InputFileSpec("input deck", args.input, kind="deck", required=True),
+            InputFileSpec("wavefunctions", str(wfn_path), kind="wfn", required=True,
+                          note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb_wfn} bands"),
+        ]
+        _rst_path = None
+        try:
+            _rst_path = _find_restart_file(args.input)
+        except Exception:  # noqa: BLE001
+            _rst_path = None
+        _specs.append(InputFileSpec(
+            "GW/BSE restart", _rst_path, kind="restart", required=True,
+            need_W=not (bool(args.rpa) or not bool(args.bse)),
+        ))
+        _cent_raw = params.get("centroids_file")
+        if _cent_raw:
+            _cent_p = _cent_raw if os.path.isabs(str(_cent_raw)) else os.path.join(_in_dir, str(_cent_raw))
+            _specs.append(InputFileSpec("ISDF centroids", _cent_p, kind="centroids", required=True))
+        if args.eqp:
+            _specs.append(InputFileSpec(
+                "QP corrections", str(args.eqp), kind="eqp", required=True,
+                min_bands=_min_b, expected_nk=int(sym.nk_tot),
+            ))
+        if args.qp_rotations:
+            _specs.append(InputFileSpec(
+                "QP rotations", str(args.qp_rotations), kind="qp_rotations", required=True,
+                min_bands=_min_b,
+            ))
+        if args.dipole:
+            _specs.append(InputFileSpec(
+                "dipole matrix elements", str(args.dipole), kind="dipole", required=True,
+                min_bands=_min_b, expected_nk=int(sym.nk_tot),
+                expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1),
+            ))
+        report.input_files_card(validate_input_files(_specs, strict=True, stage="bse.input_preflight"))
+        report.electronic_structure(
+            wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_path)),
+            sys_dim=params.get("sys_dim"), include_time_reversal=False,
+            extra_rows=(("symmetries", symmetry_inline_text(sym)),),
+        )
+        budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
+        n_mu_est = _estimate_bse_n_mu(params, args)
+        nk_bse = int(sym.nk_tot)
+        if kgrid_fine:
+            try:
+                parts = [int(x) for x in str(kgrid_fine).replace(",", " ").split()[:3]]
+                if len(parts) == 3:
+                    nk_bse = parts[0] * parts[1] * parts[2]
+            except Exception:  # noqa: BLE001
+                pass
+        m_max_est = int(args.davidson_m_max or max(10 * int(args.n_eig), 2 * (int(args.n_eig) + int(args.davidson_margin))))
+        plan = build_bse_memory_plan(
+            nk_bse=nk_bse, n_val=int(args.n_val), n_cond=int(args.n_cond),
+            n_mu=n_mu_est, nspinor=int(getattr(wfn, "nspinor", 1) or 1),
+            tda=bool(args.tda), n_roots=int(args.n_eig), max_subspace=m_max_est,
+            mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
+            total_bytes=total_b, backend=backend,
+            linalg=str(params.get("linalg") or "auto"),
+        )
+        report.memory_plan(plan)
         report.environment(wfn=wfn, lines=(
             "Transition data: distributed band and centroid blocks on X x Y",
             "Eigensolve path: " + (
@@ -1092,7 +1347,6 @@ def _report_environment(report, args):
                    else "")
                 if args.write_eigs is not None else "not requested"),
         ))
-        report.sampling(wfn=wfn, sym=sym)
     except BaseException:
         wfn.close()
         raise
@@ -1152,12 +1406,12 @@ def main(argv=None) -> int:
     # preserving definite-pencil / product solve).  TDA stays the default.
     report_path = os.path.abspath(args.report_file or "bse.out")
     with RunSession(RUNTIME, "bse", ScientificProductionReport, report_path,
-                    stages=_STAGES, driver="bse",
+                    stages=_bse_stages(args), driver="bse",
                     purpose="Bethe-Salpeter eigensolve") as run:
         report = run.report
         report.begin(input_file=args.input)
         report.devices(mesh_role="BSE transition axes c x v")
-        report.settings(settings_rows(args, source=deck_source(args.deck_named)))
+        report.flags(deck_flag_rows(args.input))
         wfn_path, wfn, sym = _report_environment(report, args)
         result = _run_bse_with_wfn(report, args, use_tda, wfn, sym)
         files = _file_rows(result, wfn_path, args)

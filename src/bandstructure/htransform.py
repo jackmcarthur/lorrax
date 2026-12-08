@@ -30,10 +30,12 @@ _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
     "np", "jax", "gather_to_host", "infer_material_class", "linalg_resolution",
     "read_cohsex_input", "resolve_distrib_la_batched_route",
-    "resolve_eigh_backend", "StageSequence", "HTransformProductionReport",
+    "resolve_eigh_backend", "StageSequence", "emit_file_written",
+    "emit_milestone", "HTransformProductionReport", "clean_energy_source_text",
     "GALERKIN_BASIS_FILE", "_build_mesh_xy", "band_window",
-    "compact_galerkin_state", "h_transform", "initialize_kpath",
-    "initialize_wfns", "resolve_qp_hamiltonian_state", "setup_wfn_and_sym",
+    "compact_galerkin_state", "galerkin_basis_cache_path", "h_transform",
+    "initialize_kpath", "initialize_wfns", "resolve_qp_hamiltonian_state",
+    "setup_wfn_and_sym",
 })
 
 if TYPE_CHECKING:
@@ -41,10 +43,12 @@ if TYPE_CHECKING:
     _LAZY: Any = None
     np = jax = gather_to_host = infer_material_class = linalg_resolution = _LAZY
     read_cohsex_input = resolve_distrib_la_batched_route = _LAZY
-    resolve_eigh_backend = StageSequence = HTransformProductionReport = _LAZY
+    resolve_eigh_backend = StageSequence = emit_file_written = _LAZY
+    emit_milestone = HTransformProductionReport = clean_energy_source_text = _LAZY
     GALERKIN_BASIS_FILE = _build_mesh_xy = band_window = _LAZY
-    compact_galerkin_state = h_transform = initialize_kpath = _LAZY
-    initialize_wfns = resolve_qp_hamiltonian_state = setup_wfn_and_sym = _LAZY
+    compact_galerkin_state = galerkin_basis_cache_path = h_transform = _LAZY
+    initialize_kpath = initialize_wfns = resolve_qp_hamiltonian_state = _LAZY
+    setup_wfn_and_sym = _LAZY
 
 
 def _load_deps():
@@ -62,10 +66,11 @@ def _load_deps():
         resolve_eigh_backend,
     )
     from common.preprocessing_output import StageSequence
-    from .production_report import HTransformProductionReport
+    from common.production_report import emit_file_written, emit_milestone
+    from .production_report import HTransformProductionReport, clean_energy_source_text
     from .fh_interp import (
         GALERKIN_BASIS_FILE, _build_mesh_xy, band_window, compact_galerkin_state,
-        h_transform, initialize_kpath, initialize_wfns,
+        galerkin_basis_cache_path, h_transform, initialize_kpath, initialize_wfns,
         resolve_qp_hamiltonian_state, setup_wfn_and_sym,
     )
 
@@ -266,9 +271,10 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
     5. Grid: H and sigma_a on ``moments_grid``; m = sum_q w sum_n f <sigma>.
     """
     if not colors and not moments_grid and velocity is None:
-        return []
+        return [], []
     _load_deps()
     from functools import partial
+    import time as _time
     from gw.degen_average import average_within_degenerate_sets
     from psp.pseudos import load_pseudopotentials
     from .fh_interp import build_fH_R, require_newton_converged
@@ -279,8 +285,9 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
 
     from common.preprocessing_output import kv_block_lines
 
-    report.heading("Band character and moments")
-    emit_rows = lambda rows: report.emit_lines(kv_block_lines(rows))
+    _t_bc = _time.perf_counter()
+    summary_lines: list[str] = []
+    emit_rows = lambda rows: summary_lines.extend(kv_block_lines(rows))
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     nk, nb_fit = int(ctilde.shape[0]), int(ctilde.shape[1])
     band_start = int(result["band_start"])
@@ -298,7 +305,9 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
                              "orbital:[EL:]l")
     if "orbital" in colors and velocity is None:
         raise ValueError("--color orbital needs --velocity")
-    if velocity is not None and not energy_source.startswith("the WFN's"):
+    if velocity is not None and energy_source.startswith((
+            "full quasiparticle", "diagonal quasiparticle",
+            "QP-rotated", "QP energies", "QP band")):
         raise ValueError(
             "--velocity is the WFN's own velocity and pairs with its own "
             "energies; for QSGW run on the SC run's WFN_qp.h5 with its "
@@ -434,13 +443,23 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
             *spin_rows(f"grid {grid[0]}x{grid[1]}x{grid[2]}", mu, m),
             ("top band occ", f"{f_top:.2e}"),
         ])
-        report.emit_lines(lines)
+        summary_lines.extend(lines)
         txt = os.path.join(input_dir, "moments.txt")
         if jax.process_index() == 0:
             with open(txt, "w", encoding="utf8") as fh:
                 fh.write("\n".join(lines) + "\n")
+        emit_file_written(
+            os.path.basename(txt),
+            os.path.abspath(txt),
+            note=f"grid moments ({grid[0]}x{grid[1]}x{grid[2]})",
+        )
         files.append(("grid moments", "written", txt))
-    return files
+    emit_milestone(
+        "Computed band character and moments",
+        elapsed_s=_time.perf_counter() - _t_bc,
+        details=(("operators", f"{len(names)} on {nk} coarse k x {nb_fit} bands"),),
+    )
+    return files, summary_lines
 
 
 def write_bands_to_file(output_path: str, energies_on_path, kpath_frac, x_path,
@@ -543,6 +562,8 @@ def write_fine_grid_bands(params, *, ctilde, B_at_mu, enk_sigma, meta, wfn, mesh
                       "arbitrary direction out of fH's null space",
                 fix="raise --guard-bands or ncond (or lower number_cond_bands_fine)"))
     shift = parse_kgrid_shift(params.get("kgrid_fine_shift", ""))
+    import time as _time
+    _t_fi = _time.perf_counter()
     with timing.section("wfns_fi"):
         fine = compute_wfns_fi(
             ctilde=ctilde, B_at_mu=B_at_mu, enk_sigma=enk_sigma,
@@ -553,6 +574,7 @@ def write_fine_grid_bands(params, *, ctilde, B_at_mu, enk_sigma, meta, wfn, mesh
     energies = np.asarray(gather_to_host(fine.enk_full), dtype=np.float64) * RYD_TO_EV
     stem, _ext = os.path.splitext(output_path)
     path = f"{stem}_fine.h5"
+    _t_wr = _time.perf_counter()
     if jax.process_index() == 0:
         band_start = int(wfn.nelec) - nval
         kgrid = [int(n) for n in str(params["kgrid_fine"]).replace(",", " ").split()]
@@ -564,7 +586,88 @@ def write_fine_grid_bands(params, *, ctilde, B_at_mu, enk_sigma, meta, wfn, mesh
             f.attrs["kgrid"] = kgrid
             f.attrs["kgrid_shift"] = list(shift)
             f.attrs["units"] = "eV; kpoints in crystal coordinates of the reciprocal lattice"
+    emit_file_written(
+        os.path.basename(path),
+        os.path.abspath(path),
+        elapsed_s=_time.perf_counter() - _t_wr,
+        dims=f"{int(energies.shape[0])} fine k x {int(energies.shape[1])} bands "
+             f"(total {_time.perf_counter() - _t_fi:.1f} s)",
+    )
     return path
+
+
+def _latest_timing(*names: str) -> float | None:
+    """Sum the most recent recorded durations of ``names`` (or None if unrecorded)."""
+    recs = timing.records()
+    total, found = 0.0, False
+    for name in names:
+        hits = [float(r["inclusive"]) for r in recs if r["name"] == name]
+        if hits:
+            total += hits[-1]
+            found = True
+    return total if found else None
+
+
+def _htransform_file_rows(*, args, wfn_path, centroid_path, input_dir,
+                          basis_state, basis_path, qp_rotations_path, eqp_path,
+                          velocity_path, output_path, wrote_bands, fine_file,
+                          moment_files):
+    """Build the complete OUTPUT FILES AND INPUTS table for htransform."""
+    _load_deps()
+    wfn_role = ("QP wavefunctions" if "qp" in os.path.basename(str(wfn_path)).lower()
+                else "DFT wavefunctions")
+    rows = [
+        ("input deck", "read", args.input),
+        (wfn_role, "read", wfn_path),
+        ("ISDF centroids", "read", centroid_path),
+        ("Galerkin basis", basis_state,
+         basis_path or os.path.join(input_dir, GALERKIN_BASIS_FILE)),
+    ]
+    if qp_rotations_path:
+        rows.append(("QP rotations", "read", qp_rotations_path))
+    if eqp_path:
+        rows.append(("QP energies", "read", eqp_path))
+    if velocity_path:
+        rows.append(("velocity operator", "read", velocity_path))
+    if wrote_bands:
+        rows.append(("interpolated bands", "written", output_path))
+    if fine_file:
+        rows.append(("fine-grid bands", "written", fine_file))
+    return rows + list(moment_files)
+
+
+def _write_path_bands_card(output_path, result, kpath_data, sanity_mod, log) -> bool:
+    """Validate and write bandstructure.dat on rank 0, emitting a file-write card."""
+    if result.get("energies_sorted") is None or kpath_data[0] is None:
+        return False
+    _load_deps()
+    import time as _time
+    sanity_mod.check_finite(f"{os.path.basename(output_path)} energies",
+                            result["energies_sorted"], print_fn=log)
+    _t0 = _time.perf_counter()
+    with timing.section("ht.write_outputs"):
+        if jax.process_index() == 0:
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+            write_bands_to_file(
+                output_path,
+                result["energies_sorted"],
+                kpath_data[0],
+                kpath_data[1],
+                band_start=result["band_start"],
+                nb_fit=result["nb_fit"],
+                energy_reference_ry=result["energy_reference_ry"],
+                energy_zero=result.get("energy_zero"),
+            )
+    nq = int(np.asarray(kpath_data[0]).shape[0])
+    nb_keep = int(result["nb_keep"])
+    zero = str(result.get("energy_zero", "VBM"))
+    emit_file_written(
+        os.path.basename(output_path),
+        os.path.abspath(output_path),
+        elapsed_s=_time.perf_counter() - _t0,
+        dims=f"{nb_keep} bands x {nq} k-points (eV, rel. {zero})",
+    )
+    return True
 
 
 def _fetch_host_enk_and_stats(enk_sigma, c_stats_dev):
@@ -595,6 +698,38 @@ def _report_input_finiteness(ctilde, enk_host: np.ndarray, c_stats_host,
     else:
         sanity_mod.check_finite("htransform ctilde", ctilde, print_fn=log)
     sanity_mod.check_finite("htransform band energies", enk_host, print_fn=log)
+
+
+def _apply_qp_rotations(qp_rotations_path, *, basis, enk_sigma, sym, meta, wfn,
+                        wfn_path, eqp_file, log):
+    """Apply full QP rotations under a dedicated timing section."""
+    if qp_rotations_path is None:
+        return basis.ctilde, enk_sigma, None, None
+    _load_deps()
+    with timing.section("ht.qp_rotations") as sec:
+        ctilde, enk_sigma, qp_range = resolve_qp_hamiltonian_state(
+            basis=basis, enk_sigma=enk_sigma, sym=sym, meta=meta,
+            wfn=wfn, wfn_path=wfn_path, qp_rotations_file=qp_rotations_path,
+            eqp_file=eqp_file, log_fn=log)
+        sec.watch(ctilde)
+    return ctilde, enk_sigma, qp_range, sec.elapsed
+
+
+def _run_band_character_stage(*, colors, moments_grid, velocity, wfn, sym,
+                              wfn_path, params, ctilde, wfn_ctilde, B_at_mu,
+                              enk_sigma, meta, result, mesh, input_dir,
+                              n_return_bands, a_band, energy_source, report):
+    """Run band_character_and_moments under timing section ht.band_character."""
+    if not colors and not moments_grid and velocity is None:
+        return [], []
+    with timing.section("ht.band_character"):
+        return band_character_and_moments(
+            colors=colors, moments_grid=moments_grid, velocity=velocity,
+            wfn=wfn, sym=sym, wfn_path=wfn_path, params=params,
+            ctilde=ctilde, wfn_ctilde=wfn_ctilde, B_at_mu=B_at_mu,
+            enk_sigma=enk_sigma, meta=meta, result=result, mesh=mesh,
+            input_dir=input_dir, n_return_bands=n_return_bands,
+            a_band=a_band, energy_source=energy_source, report=report)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -646,20 +781,6 @@ def main(argv=None):
     with _open_session(report_path) as run, StageSequence(3) as stages:
         report = run.report
         log = report.legacy_print
-        if args.qp_rotations:
-            _energy_source = (
-                "full quasiparticle Hamiltonian from "
-                f"{os.path.basename(args.qp_rotations)}")
-        elif args.eqp_file:
-            _energy_source = (
-                "diagonal quasiparticle energies from "
-                f"{os.path.basename(args.eqp_file)}")
-        else:
-            _energy_source = "the WFN's eigenvalues (QP for a WFN_qp.h5)"
-        report.begin(input_file=args.input, output_file=output_path,
-                     energy_source=_energy_source)
-        report.devices(mesh_role="basis axes X x Y")
-
         params = read_cohsex_input(args.input)
         from gw.gw_config import _DECK_NAMED_KEYS, missing_deck_keys
         _missing = missing_deck_keys(params[_DECK_NAMED_KEYS], "centroids_file",
@@ -673,7 +794,8 @@ def main(argv=None):
         # The deck's linalg dial selects the eigensolver and the batch route.
         eigh_backend = resolve_eigh_backend(params)
         distrib_la_batched_route = resolve_distrib_la_batched_route(params)
-        use_low_mem_eigh = linalg_resolution(params).layout == "distributed"
+        _linalg_layout = linalg_resolution(params).layout
+        use_low_mem_eigh = _linalg_layout == "distributed"
 
         # Override WFN file if provided via CLI
         if args.wfn_file is not None:
@@ -685,17 +807,21 @@ def main(argv=None):
         _qp_rotations_path = (_output_path(args.qp_rotations)
                               if args.qp_rotations else None)
         _eqp_path = _output_path(args.eqp_file) if args.eqp_file else None
+        _velocity_path = _output_path(args.velocity) if args.velocity else None
+        _energy_source = clean_energy_source_text(
+            wfn_path=_wfn_path, qp_rotations=_qp_rotations_path, eqp_file=_eqp_path)
+        report.begin(input_file=args.input, output_file=output_path,
+                     energy_source=_energy_source)
+        report.devices(mesh_role="basis axes X x Y")
+
         from file_io.qp_wfn import refuse_conflicting_qp_state_sources
         refuse_conflicting_qp_state_sources(
             wfn_path=_wfn_path, eqp_file=_eqp_path,
             qp_rotations_file=_qp_rotations_path)
 
         # Resolve the concrete fine-k plan before the first setup/progress line.
-        # The nodal basis is fixed by the node set; the fine-k eigensolves are
-        # admitted per stage (q-batched or face) inside the library.
         mesh_xy = _build_mesh_xy()
         wfn, sym = setup_wfn_and_sym(_wfn_path, mesh_xy=mesh_xy)
-        # The deck's Sigma window: number_bands_protected resolves as in gw.
         from gw.gw_config import resolve_band_request
         resolve_band_request(params, wfn, log)
         n_return_bands, _ = band_window(params, args.guard_bands, log)
@@ -710,12 +836,26 @@ def main(argv=None):
             fine_plan=_fine_plan, fine_enabled=_fine_enabled)
 
         from common import sanity
-
-        report.sampling(wfn=wfn, sym=sym)
-        stages.begin(1, "Wavefunctions and Galerkin basis", name="htransform.setup")
+        kpath_data = initialize_kpath(wfn, params)
+        _centroid_path = _output_path(params.get("centroids_file", "centroids_frac.txt"))
+        _band_start_0 = max(0, int(wfn.nelec) - int(params["nval"]))
+        _basis_cache = galerkin_basis_cache_path(
+            input_dir, (_band_start_0, _band_start_0 + n_return_bands + int(args.guard_bands)))
+        report.intro(
+            input_file=args.input, args=args, params=params, wfn=wfn, sym=sym,
+            wfn_path=_wfn_path, energy_source=_energy_source,
+            eigh_backend=eigh_backend, batched_route=distrib_la_batched_route,
+            linalg_layout=_linalg_layout, n_return_bands=n_return_bands,
+            guard_bands=int(args.guard_bands), kpath_data=kpath_data,
+            fine_enabled=_fine_enabled, centroid_path=_centroid_path,
+            qp_rotations_path=_qp_rotations_path, eqp_path=_eqp_path,
+            velocity_path=_velocity_path, basis_cache_path=_basis_cache,
+            material_class=infer_material_class(wfn.occs),
+            strict_inputs=True)
+        stages.begin(1, "Galerkin basis", name="htransform.setup")
         _centroid_records = []
         _rank_records = []
-        with timing.section("initialize_wfns"):
+        with timing.section("initialize_wfns") as _sec_init:
             wfn, sym, meta, mesh_xy, basis, enk_sigma = initialize_wfns(
                 args.input, params, (_basis_log := _BasisStateLog(log)), args.eqp_file,
                 mesh_xy=mesh_xy, wfn_sym=(wfn, sym),
@@ -725,37 +865,18 @@ def main(argv=None):
                 require_all_occupied=True,
                 basis_path=GALERKIN_BASIS_FILE,
                 need_backmap=bool(_fine_enabled or _qp_rotations_path),
-                compact_ctilde=(_qp_rotations_path is None))
-        ctilde, B_at_mu = basis.ctilde, basis.basis_at_nodes
-        qp_corrected_band_range = None
-        if _qp_rotations_path is not None:
-            (ctilde, enk_sigma,
-             qp_corrected_band_range) = resolve_qp_hamiltonian_state(
-                basis=basis, enk_sigma=enk_sigma, sym=sym, meta=meta,
-                wfn=wfn,
-                wfn_path=_wfn_path, qp_rotations_file=_qp_rotations_path,
-                eqp_file=args.eqp_file, log_fn=log)
-        # ── Galerkin-input gate ───────────────────────────────────────────
-        # ``ctilde`` is the compact Galerkin coefficient table and ``enk_sigma``
-        # is the band energies the whole
-        # interpolation is anchored to — including, when ``--eqp-file`` is
-        # given, energies read from a GW run that may itself have produced
-        # garbage.  A −136 eV QP energy fed into htransform yields a
-        # bandstructure.dat that is numerically finite, plots fine, and is
-        # wrong.  Bracket it here, where the file name is still in scope.
+                compact_ctilde=(_qp_rotations_path is None),
+                progress_fn=report.progress)
+        B_at_mu = basis.basis_at_nodes
+        ctilde, enk_sigma, qp_corrected_band_range, _qp_s = _apply_qp_rotations(
+            _qp_rotations_path, basis=basis, enk_sigma=enk_sigma, sym=sym,
+            meta=meta, wfn=wfn, wfn_path=_wfn_path, eqp_file=args.eqp_file, log=log)
         _c_dev = (
             sanity.finite_stats_program(
                 ctilde.shape, ctilde.dtype, getattr(ctilde, "sharding", None))(ctilde)
             if sanity.sanity_enabled() and isinstance(ctilde, jax.Array) else None)
         _enk, _c_host = _fetch_host_enk_and_stats(enk_sigma, _c_dev)
         _report_input_finiteness(ctilde, _enk, _c_host, sanity, log)
-        # Bandwidth, not absolute energy: the zero of a pseudopotential
-        # eigenvalue is convention-dependent, but the *spread* of a Σ-window
-        # band set is not — 272 eV is far wider than any real
-        # semicore-to-conduction window and so only fires on gross
-        # corruption.  A subtler check (comparing --eqp-file energies against
-        # the DFT ones they replace) is proposed but not implemented here;
-        # see the workstream-O report.
         if _enk.size:
             _spread = float(_enk.max() - _enk.min()) * RYD_TO_EV
             log(f"  E_nk spread: {_spread:.4f} eV over {_enk.size} states")
@@ -763,8 +884,6 @@ def main(argv=None):
                 "htransform E_nk bandwidth", np.array([_spread]),
                 0.0, 20.0 * RYD_TO_EV, unit="eV", print_fn=log)
 
-        # Band operators come from the WFN states, so their Galerkin image
-        # C^T O C^* takes the unrotated rows; only H takes the QP rotation.
         ctilde, wfn_ctilde = (
             (compact_galerkin_state(ctilde, mesh_xy, log_fn=log),
              compact_galerkin_state(basis.ctilde, mesh_xy, log_fn=log))
@@ -773,22 +892,21 @@ def main(argv=None):
             (compact_galerkin_state(ctilde, mesh_xy, log_fn=log),) * 2)
         del basis
 
-        kpath_data = initialize_kpath(wfn, params)
-        if len(_centroid_records) != 1:
+        if len(_centroid_records) != 1 or len(_rank_records) != 1:
             raise RuntimeError(
-                "htransform initialize_wfns did not return exactly one centroid "
-                f"closure record; got {len(_centroid_records)}.")
-        if len(_rank_records) != 1:
-            raise RuntimeError(
-                "htransform initialize_wfns did not return exactly one Galerkin "
-                f"rank record; got {len(_rank_records)}.")
-        _centroid_path = _output_path(params.get("centroids_file", "centroids_frac.txt"))
-        report.setup_rows(centroid_file=_centroid_path,
-                          centroids=_centroid_records[0], n_rmu=int(meta.n_rmu),
-                          rank_record=_rank_records[0])
-        stages.result(f"Galerkin basis of rank {int(ctilde.shape[2])} on "
+                "htransform initialize_wfns returned unexpected receipt counts "
+                f"(centroids={len(_centroid_records)}, rank={len(_rank_records)}).")
+        report.setup_rows(
+            centroid_file=_centroid_path, centroids=_centroid_records[0],
+            n_rmu=int(meta.n_rmu), rank_record=_rank_records[0],
+            basis_state=_basis_log.state,
+            basis_path=_basis_cache or os.path.join(input_dir, GALERKIN_BASIS_FILE),
+            elapsed_s=_sec_init.elapsed,
+            qp_rotations_path=_qp_rotations_path,
+            qp_band_range=qp_corrected_band_range, qp_elapsed_s=_qp_s)
+        stages.result(f"Galerkin basis (rank {int(ctilde.shape[2])}) ready on "
                       f"{int(meta.nkx) * int(meta.nky) * int(meta.nkz)} coarse k")
-        stages.begin(2, "Hamiltonian interpolation along the k path",
+        stages.begin(2, "Hamiltonian interpolation f(H) along k path",
                      name="htransform.transform")
         _quality_records = []
         with timing.section("h_transform"):
@@ -801,117 +919,68 @@ def main(argv=None):
                                  quality_record_fn=_quality_records.append,
                                  sym=sym, return_coeffs=bool(args.color),
                                  B_at_mu=B_at_mu,
-                                 metal_efermi_ry=metal_dft_efermi_ry(wfn))
+                                 metal_efermi_ry=metal_dft_efermi_ry(wfn),
+                                 on_fH_built=report.emit_fH_card)
         if len(_quality_records) != 1:
             raise RuntimeError(
                 "htransform returned "
-                f"{len(_quality_records)} interpolation-quality receipts; "
-                "expected one")
-        report.transform_rows(result=result, quality_record=_quality_records[0])
-        stages.result(f"{int(result['nb_keep'])} bands at "
-                      f"{len(result['kpath_data'][1] if result['kpath_data'][1] is not None else ())}"
-                      " path points")
-        stages.begin(3, "Outputs", name="htransform.outputs")
+                f"{len(_quality_records)} interpolation-quality receipts; expected one")
+        report.transform_rows(
+            result=result, quality_record=_quality_records[0],
+            fH_elapsed_s=_latest_timing("ht.build_fH_R"),
+            path_elapsed_s=_latest_timing(
+                "ht.ws_code_table", "ht.kpath_prep", "ht.kpath_loop",
+                "ht.post_kpath", "ht.kpath_host_tail"),
+            fH_already_emitted=True,
+            path_progress_emitted=bool(result.get("path_progress_emitted", False)))
+        _n_path = len(result["kpath_data"][1]) if result["kpath_data"][1] is not None else 0
+        stages.result(f"{int(result['nb_keep'])} bands interpolated along {_n_path} k-path points"
+                      if _n_path else "real-space f(H)_R built (no k-path)")
+        stages.begin(3, "Outputs and band-structure analysis", name="htransform.outputs")
 
-        # Fine-grid interpolation (``get_centroids_fi``): the bands
-        # number_val_bands_fine below and number_cond_bands_fine above the
-        # occupied boundary, on kgrid_fine shifted by kgrid_fine_shift
-        # (kgrid.x's dk), written to <output stem>_fine.h5.  Contract:
-        # ``bandstructure.bse_setup.compute_wfns_fi``.
-        if params.get("get_centroids_fi", False):
-            fine_file = write_fine_grid_bands(
+        fine_file = (
+            write_fine_grid_bands(
                 params, ctilde=ctilde, B_at_mu=B_at_mu, enk_sigma=enk_sigma,
                 meta=meta, wfn=wfn, mesh_xy=mesh_xy, a_band=args.a_band,
                 use_low_mem_eigh=use_low_mem_eigh, output_path=output_path, log=log)
-            log(f"fine-grid bands written to {fine_file}")
-
-        _moment_files = band_character_and_moments(
-                colors=args.color, moments_grid=args.moments_grid,
-                velocity=args.velocity and _output_path(args.velocity),
-                wfn=wfn, sym=sym, wfn_path=_wfn_path, params=params,
-                ctilde=ctilde, wfn_ctilde=wfn_ctilde, B_at_mu=B_at_mu,
-                enk_sigma=enk_sigma, meta=meta,
-                result=result, mesh=mesh_xy, input_dir=input_dir,
-                n_return_bands=n_return_bands, a_band=args.a_band,
-                energy_source=_energy_source, report=report)
-
+            if params.get("get_centroids_fi", False) else None)
+        _moment_files, _moment_lines = _run_band_character_stage(
+            colors=args.color, moments_grid=args.moments_grid,
+            velocity=_velocity_path, wfn=wfn, sym=sym, wfn_path=_wfn_path,
+            params=params, ctilde=ctilde, wfn_ctilde=wfn_ctilde,
+            B_at_mu=B_at_mu, enk_sigma=enk_sigma, meta=meta,
+            result=result, mesh=mesh_xy, input_dir=input_dir,
+            n_return_bands=n_return_bands, a_band=args.a_band,
+            energy_source=_energy_source, report=report)
         if args.plot:
             plot_bands(result)
-
-        # ── Writer gate ───────────────────────────────────────────────────
-        # bandstructure.dat is the file downstream tooling and the regression
-        # gate diff against ground truth; a NaN row silently changes the file
-        # length rather than the exit code.
-        sanity.check_finite(f"{os.path.basename(output_path)} energies",
-                            result['energies_sorted'], print_fn=log)
-
-        # Rank-0 writer gate: at P>1 every process reaches this line with the
-        # same (replicated) energies and used to write the SAME shared-FS file
-        # concurrently — a race that can interleave partial writes.  Same idiom
-        # as the gw_output/gw_init writers.
-        if jax.process_index() == 0:
-            os.makedirs(os.path.dirname(output_path), exist_ok=True)
-            write_bands_to_file(
-                output_path,
-                result['energies_sorted'],  # sorted & truncated to nb_keep, not raw eigenvalues
-                kpath_data[0],
-                kpath_data[1],
-                band_start=result["band_start"],
-                nb_fit=result["nb_fit"],
-                energy_reference_ry=result["energy_reference_ry"],
-                energy_zero=result.get("energy_zero"),
-            )
-        stages.result(f"{os.path.basename(output_path)} written"
-                      + (f" (+{len(_moment_files)} band-character files)"
-                         if _moment_files else ""))
+        _wrote_bands = _write_path_bands_card(output_path, result, kpath_data, sanity, log)
+        stages.result(
+            (f"Wrote {os.path.basename(output_path)}" if _wrote_bands
+             else f"Wrote {os.path.basename(fine_file)}" if fine_file
+             else "Outputs complete")
+            + (f" (+{len(_moment_files)} analysis files)" if _moment_files else ""))
         stages.end()
-        report.results(result=result, enk_sigma_ry=_enk,
-                       n_val=int(params["nval"]), energy_source=_energy_source,
-                       written=os.path.basename(output_path)
-                       + " (band, k, energy in eV on the path)")
+        if _wrote_bands:
+            report.results(
+                result=result, enk_sigma_ry=_enk, n_val=int(params["nval"]),
+                energy_source=_energy_source,
+                written=f"{os.path.basename(output_path)} (band, k, energy in eV on k-path)")
+        if _moment_lines:
+            report.heading("Band character and moments")
+            report.emit_lines(_moment_lines)
 
-        # ── Outputs barrier, then CLOSE THE LOADER EXPLICITLY ─────────────
-        # The block above is rank-0-only, so without this barrier the other
-        # ranks arrive at the collective close while rank 0 is still writing
-        # ``bandstructure.dat``.  The barrier is what makes every rank enter
-        # the close at the same point; the close is the load-bearing half.
-        #
-        # ``initialize_wfns`` hands back a MESH-AWARE ``WfnLoader``
-        # (``setup_wfn_and_sym`` -> ``WfnLoader(wfn_file, mesh=mesh_xy)``, and
-        # this driver passes ``mesh_xy=None`` so ``initialize_wfns`` builds the
-        # mesh itself), so at P>1 the loader picks the phdf5 backend and owns a
-        # ``SlabIO`` whose ``close()`` runs an UNCONDITIONAL COLLECTIVE barrier
-        # (``file_io/_slab_io_ffi.py``, ``_barrier("slab_io_ffi_close_attrs")``).
-        # Left to ``WfnLoader.__del__``, that collective fires whenever the
-        # garbage collector happens to drop the object during interpreter
-        # shutdown — a moment no two ranks agree on, and rank 0's object graph
-        # differs from the others' because of the writer block above.
-        #
-        # This is the defect measured and cured in ``bse.exciton_bands`` at
-        # ``b3813d8f`` (FIX_exciton_exit_hang.md): three ranks parked in
-        # ``__del__`` -> ``SlabIO.close`` -> ``sync_global_devices`` while the
-        # fourth had already reached ``ffi.io._atexit_close_all`` ->
-        # ``H5Fclose`` -> ``MPI_Barrier``; two disjoint collective domains,
-        # neither ever satisfied, the payload complete and every output written,
-        # and the step holding its GPUs at 4x100% CPU until the allocation died.
-        # That report's §6 named THIS driver as the one remaining sibling with
-        # the identical shape.  ``close()`` is idempotent and nulls the handles,
-        # so the later ``__del__`` becomes a no-op on every rank; at P=1 both
-        # the barrier and the SlabIO collective are already no-ops.
         from common.collectives import barrier
         barrier("htransform.outputs_written")
         wfn.close()
-        _file_rows = [
-            ("input deck", "read", args.input),
-            ("DFT wavefunctions", "read", _wfn_path),
-            ("ISDF centroids", "read", _centroid_path),
-            ("Galerkin basis", _basis_log.state,
-             os.path.join(input_dir, GALERKIN_BASIS_FILE)),
-        ]
-        if args.eqp_file:
-            _file_rows.append(("QP energies", "read", _eqp_path))
-        _file_rows.append(("interpolated bands", "written", output_path))
-        run.complete(files=_file_rows + _moment_files)
+        _file_rows = _htransform_file_rows(
+            args=args, wfn_path=_wfn_path, centroid_path=_centroid_path,
+            input_dir=input_dir, basis_state=_basis_log.state,
+            basis_path=_basis_cache, qp_rotations_path=_qp_rotations_path,
+            eqp_path=_eqp_path, velocity_path=_velocity_path,
+            output_path=output_path, wrote_bands=_wrote_bands,
+            fine_file=fine_file, moment_files=_moment_files)
+        run.complete(files=_file_rows)
     return 0
 
 

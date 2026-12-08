@@ -58,7 +58,7 @@ def _announce_q0_rule(line: str, *, key=None) -> None:
     if dedup_key in _Q0_RULE_ANNOUNCED:
         return
     _Q0_RULE_ANNOUNCED.add(dedup_key)
-    _LOG.info(line)
+    _LOG.debug(line)
 
 
 class Slab2D:

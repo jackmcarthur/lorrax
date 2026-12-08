@@ -404,9 +404,9 @@ def on_shell_z_factor(operand, *, print_fn=None, what="eqp1") -> np.ndarray:
 	n_bad = int(z.size - np.count_nonzero(finite))
 	if (n_outside or n_bad) and print_fn is not None:
 		zf = z[finite]
-		log.info(f"  Z factor ({what}): {n_outside} of {z.size} states outside (0, 1], "
-		         f"{n_bad} non-finite"
-		         + (f"; Z in [{float(zf.min()):.4f}, {float(zf.max()):.4f}]" if zf.size else ""))
+		log.debug(f"  Z factor ({what}): {n_outside} of {z.size} states outside (0, 1], "
+		          f"{n_bad} non-finite"
+		          + (f"; Z in [{float(zf.min()):.4f}, {float(zf.max()):.4f}]" if zf.size else ""))
 	if n_bad:
 		k, n = np.argwhere(~finite)[0]
 		raise ValueError(

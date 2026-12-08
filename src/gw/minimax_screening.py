@@ -1403,7 +1403,7 @@ def build_static_quadrature(wfns, minimax_config, *,
         # R2: this line used to say `nodes=` and `fit_err~` and never say
         # whether that came from a shipped table or four minutes of scipy.
         # It says now.
-        log.info(
+        log.debug(
             "  Minimax static window: "
             f"x=[{quad.x_min:.6e}, {quad.x_max:.6e}] Ry, "
             f"R={R:.2f}, nodes={quad.node_count}, fit_err~{quad.max_error:.3e}"

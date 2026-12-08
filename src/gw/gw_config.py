@@ -3956,7 +3956,7 @@ def incumbent_bispinor_head_record(config) -> tuple[str, str]:
                     "spatial current uses the dipole-velocity approximation")
     if uses_bare_transverse_tangential(config):
         return "", ("frequency-dependent scalar CC Gamma head on the "
-                    "four-spinor charge carrier, local fields folded once "
+                    "four-spinor charge basis, local fields folded once "
                     "through W(Gamma); bare transverse Gamma exchange")
     if (config.compute_mode is ComputeMode.X_ONLY
             and uses_bare_tt_gamma_head(config)):

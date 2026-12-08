@@ -863,7 +863,7 @@ def _resolve_stream_program(state, args, *, ahead=False):
                               spread=need*state["mesh"].size, ranks=state["mesh"].size)
         memory.admit("Response sum-band operands", [(layout, price)], room)
         if state["last_layout"] != layout:
-            log.info(f"Response summed bands: {layout} layout")
+            log.debug(f"Response summed bands: {layout} layout")
             state["last_layout"] = layout
         return kernel
     raise RuntimeError("Response sum-band layout selection produced no route")
@@ -5115,8 +5115,9 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
                 device_bytes_per_rank=max(stream_bank.in_flight*pass_carry, 3*carry_per_sample))
     # The group accumulator is all-P sharded. Dense work and slab I/O batch
     # the irreducible parents of one frequency, with their own admission.
-    progress = LoopProgress(len(z), title="response frequency integration",
-                            item_name="frequency", max_updates=len(z)).start()
+    progress = LoopProgress(len(z), title="polarizability chi0(z) and W(q, z) sweep",
+                            item_name="frequency",
+                            max_updates=min(len(z), 10)).start()
 
     def read_constant(span, bank_handle):
         """The photon W_inf - V of parents ``span`` (0 for charge), read from the bank."""

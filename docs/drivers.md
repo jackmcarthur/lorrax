@@ -163,7 +163,7 @@ Invoke: `python3 -m psp.get_dipole_mtxels -i deck.in [--out dipole.h5]`.
 | `--skip-vnl` | off | write $\hat p$ only (BerkeleyGW `use_momentum`) |
 | `--pseudo-dir` | deck directory | where the `*.upf` live |
 | `--with-finite-q` / `--iq-list` | off / all | also write the `finite_q/` group (`rho_cvkq`, symmetrized `v_cvkq`, `kminq_idx`); its conduction axis is sized by the producer's `ncond` |
-| `--parallel-transport-out` | `parallel_transport.h5` beside `--out` | the link and velocity artifact read by `sc_head_update` ([its schema](theory/qp-velocity.md#9-the-artifact-parallel_transporth5)). `--no-parallel-transport` skips it; `--parallel-transport-velocity-only` writes only the velocity stage |
+| `--parallel-transport-out` | `parallel_transport.h5` beside `--out` | the Berry curvature and velocity artifact for the QSGW commutator $[\mathbf{A}_{\mathbf{k}}, \Sigma_{\mathbf{k}}]$ read by `sc_head_update` ([its schema](theory/qp-velocity.md#9-the-artifact-parallel_transporth5)). `--no-parallel-transport` skips it; `--parallel-transport-velocity-only` writes only the velocity stage |
 | `--parallel-transport-bands` | `0`: min(WFN bands, ⌈1.25 × deck bands⌉) | outer band set of the links ([why](theory/qp-velocity.md#4-links-and-the-covariant-derivative)) |
 | `--parallel-transport-validation-rtol`, `--parallel-transport-rcond` | 5e-3, 1e-10 | the link-error warning threshold and the polar-factor cutoff ([link error](theory/qp-velocity.md#6-the-link-error-and-what-it-means)) |
 

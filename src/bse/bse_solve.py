@@ -52,15 +52,17 @@ def davidson_stop_line(*, n_eig, tol_mev, budget, cap, refused, fix, where=""):
     word = ("converged" if status == CONVERGED else
             "STALLED" if status == STALLED else "NOT converged")
     it, worst = int(run["iter"][0]), float(np.max(res_mev))
-    line = (f"Davidson {word}{where}: {n_conv}/{n_eig} roots with residual < "
+    r_cnt = int(run["restarts"])
+    r_txt = f", {r_cnt} restart{'' if r_cnt == 1 else 's'}" if r_cnt else ""
+    line = (f"Davidson {word}{where}: {n_conv}/{n_eig} eigenstates < "
             f"{tol_mev:g} meV in {it}/{int(budget)} iterations, "
-            f"{int(run['mv'][0])} matvecs, {int(run['restarts'])} restarts; "
+            f"{int(run['mv'][0])} matvecs{r_txt}; "
             f"max residual {worst:.3e} meV")
     log.info(line)
     if status != CONVERGED:
         raise RuntimeError(
             f"GATE davidson_converged: Davidson stopped {word}{where} with {n_conv}/{n_eig} "
-            f"roots below the {tol_mev:g} meV residual after {it}/{int(budget)} iterations "
+            f"eigenstates below the {tol_mev:g} meV residual after {it}/{int(budget)} iterations "
             f"({cap}); max residual {worst:.3e} meV.  {refused}  Fix: {fix}")
     return line
 
@@ -135,6 +137,7 @@ def solve_bse_sharded(
     return_raw_eigenvectors: bool = False,
     davidson_margin_lock_default: float = 1.0,
     davidson_m_max_use_n_solve: bool = False,
+    show_progress: bool = True,
 ) -> Tuple[jax.Array, jax.Array]:
     """The BSE eigensolve (the Tamm-Dancoff Davidson, or the full BSE) on any mesh.
 
@@ -263,8 +266,8 @@ def solve_bse_sharded(
     if davidson_precond == "auto":
         from .bse_davidson_helpers import resolve_precond_route
         _resolved = resolve_precond_route("auto", n_flat)
-        log.info(f"Davidson preconditioner: auto -> {_resolved} "
-                 f"(bse_dim={n_flat})")
+        log.debug(f"Davidson preconditioner: auto -> {_resolved} "
+                  f"(bse_dim={n_flat})")
         davidson_precond = _resolved
 
     # The q=0 slice of W_q, kept for the exact-diagonal preconditioner.  It
@@ -352,18 +355,18 @@ def solve_bse_sharded(
                 occupation_weights=occupation_weights)
             _sec_diag.watch(_diag_H)
         _memoised = exact_diagonal_memo_stats()["hits"] > _memo_before
-        log.info(f"Davidson preconditioner: EXACT diag(H) "
-                 f"(dE + (V_x{' - W_d' if include_W else ''})/nk), "
-                 f"{'from memo (same payload)' if _memoised else 'assembled'}")
+        log.debug(f"Davidson preconditioner: EXACT diag(H) "
+                  f"(dE + (V_x{' - W_d' if include_W else ''})/nk), "
+                  f"{'from memo (same payload)' if _memoised else 'assembled'}")
     else:
-        log.info("Davidson preconditioner: bare dE")
+        log.debug("Davidson preconditioner: bare dE")
         if occupation_weights is not None:
             # Bare dE with finite-T/metallic occupations: masked pairs parked far above roots.
             from .bse_davidson_helpers import occupation_diagonal
             _diag_H = occupation_diagonal(None, eps_c, eps_v, occupation_weights,
                                           sharding=NamedSharding(mesh_xy, P("x", "y", None)))
     if davidson_olsen:
-        log.info("Davidson preconditioner: Olsen correction ON")
+        log.debug("Davidson preconditioner: Olsen correction ON")
 
     precond_fn = bse_diagonal_precond(
         eps_c, eps_v, sharding=NamedSharding(mesh_xy, P("x", "y", None)),
@@ -405,10 +408,10 @@ def solve_bse_sharded(
     m_max_warm = max(int(davidson_m_max) if davidson_m_max
                      else DEFAULT_M_MAX_FACTOR * m_max_base, 2 * n_solve)
     m_max_warm = min(m_max_warm, int(np.prod(X0.shape[1:])))
-    log.info(f"Davidson: {n_eig} roots + {n_solve - n_eig} margin"
-             + ("" if davidson_margin_tol_Ry is None else
-                f" (locked at {float(davidson_margin_tol_Ry) * RY_TO_MEV:g} meV)") + ", "
-             f"m_max={m_max_warm}, storing 2*m_max = {2 * m_max_warm} trial vectors")
+    log.debug(f"Davidson: {n_eig} roots + {n_solve - n_eig} margin"
+              + ("" if davidson_margin_tol_Ry is None else
+                 f" (locked at {float(davidson_margin_tol_Ry) * RY_TO_MEV:g} meV)") + ", "
+              f"m_max={m_max_warm}, storing 2*m_max = {2 * m_max_warm} trial vectors")
     _price_davidson_basis(m_max_warm, X0, mesh_xy)
     from . import bse_stack_matvec as _bsm
     _canonical_builder = _bsm.build_bse_stack_matvec is _CANONICAL_TDA_BUILDER
@@ -452,6 +455,9 @@ def solve_bse_sharded(
             lock_converged=True,
             margin_lock=(float(davidson_margin_lock_default) if davidson_margin_tol_Ry is None else
                          max(1.0, float(davidson_margin_tol_Ry) / float(davidson_tol_Ry))),
+            progress_title=("Davidson iterative diagonalization" if show_progress else None),
+            residual_scale=RY_TO_MEV,
+            residual_unit="meV",
         )
         _sec_iter.watch(eigenvectors)
 

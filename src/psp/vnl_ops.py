@@ -658,14 +658,14 @@ def resolve_soc_mode(pseudos, wfn=None, *, nspinor,
                 f"operator (QE average_pp) with nspinor=1; "
                 f"fix: use an nspinor=2 WFN, or a scalar-relativistic "
                 f"pseudopotential.")
-        say = print_fn if print_fn is not None else log.info
+        say = print_fn if print_fn is not None else log.debug
         say(f"{tag}V_NL: j-RESOLVED (spin-orbit ON), from {source}.  "
             f"FR pseudos {sorted(j_pseudos)}, "
             f"ΔD = {worst_ry:.6f} Ry = {worst_ev:.4f} eV.")
         return True
 
     # declared False, and the pseudos DO resolve j → the averaged path
-    say = print_fn if print_fn is not None else log.info
+    say = print_fn if print_fn is not None else log.debug
     say(f"{tag}V_NL: j-AVERAGED (scalar-relativistic, QE average_pp), "
         f"from {source}.  FR pseudos {sorted(j_pseudos)}, "
         f"discarding ΔD = {worst_ry:.6f} Ry = {worst_ev:.4f} eV of "

@@ -63,7 +63,7 @@ from functools import lru_cache, partial
 
 
 import jax
-import sys
+import time
 import jax.numpy as jnp
 import dataclasses
 
@@ -568,6 +568,7 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
             del b, poles, counts, factored_s_by_idx
             if args is not None:
                 del args, evaluate_compiled
+    _t_head0 = time.perf_counter()
     if terms:
         rows = [t for t in terms if isinstance(t, dict)]
         with timing.section("head.cell_average", announce=True,
@@ -576,16 +577,53 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
                 response, rows, wfn=wfn, meta=meta, config=config))
             samples = [next(averaged) if isinstance(t, dict) else t for t in terms]
     ledger.live_stages = ambient
+    _head_details: list[tuple[str, str]] = []
     if jax.process_index() == 0 and samples:
         origin = min(range(len(points)), key=lambda i: abs(points[i]))
         s0 = samples[origin]
-        log.info(f"  tangential head: origin sample z={complex(points[origin]):.6g} Ry, "
-                 f"W^c={complex(s0.wcoul0) - complex(s0.vc0):.9g} Ry bohr^3 "
-                 f"(<v>={complex(s0.vc0).real:.9g})")
+        vc0_r = float(complex(s0.vc0).real)
+        wc0_r = float((complex(s0.wcoul0) - complex(s0.vc0)).real)
+        log.debug(f"  tangential head: origin sample z={complex(points[origin]):.6g} Ry, "
+                  f"W^c={complex(s0.wcoul0) - complex(s0.vc0):.9g} Ry bohr^3 "
+                  f"(<v>={vc0_r:.9g})")
+        _head_details.append(("bare <v>", f"{vc0_r:.1f} Ry*bohr^3"))
+        _head_details.append(("screened W^c(0)", f"{wc0_r:.1f} Ry*bohr^3"))
         if getattr(s0, "S_cart", None) is not None:
             _S = np.real(np.asarray(s0.S_cart))
-            log.info("  tangential head: origin interband 8 pi qhat.S.qhat principal = "
-                     + "/".join(f"{x:.6g}" for x in 8.0 * np.pi * np.linalg.eigvalsh(0.5 * (_S + _S.T))))
+            _eigs = 8.0 * np.pi * np.linalg.eigvalsh(0.5 * (_S + _S.T))
+            log.debug("  tangential head: origin interband 8 pi qhat.S.qhat principal = "
+                      + "/".join(f"{x:.6g}" for x in _eigs))
+            if material_class != "metal":
+                _eps_m = 1.0 - _eigs
+                _head_details.append((
+                    "eps_M(0)",
+                    "(" + ", ".join(f"{x:.2f}" for x in _eps_m) + ")  [1 - 8*pi*eig(S_eff)]",
+                ))
+            else:
+                _head_details.append((
+                    "S interband",
+                    "(" + ", ".join(f"{x:.2f}" for x in _eigs) + ")  [8*pi*qhat.S.qhat]",
+                ))
+        if material_class == "metal" and response is not None:
+            from .qsgw_head import plasma_frequencies_ev
+            _fs = getattr(response, "fermi_surface", None)
+            if _fs is not None and getattr(_fs, "physical_drude", None) is not None:
+                _wp_phys = plasma_frequencies_ev(_fs.physical_drude)
+                _wp_cell = plasma_frequencies_ev(_fs.drude_tensor)
+                _head_details.append((
+                    "physical omega_p",
+                    "/".join(f"{x:.2f}" for x in _wp_phys) + " eV (exact multiplets)",
+                ))
+                _head_details.append((
+                    "cell omega_p_C",
+                    "/".join(f"{x:.2f}" for x in _wp_cell) + " eV (incl. 2-band Pade share)",
+                ))
+            elif getattr(response, "drude_tensor", None) is not None:
+                _wp = plasma_frequencies_ev(response.drude_tensor)
+                _head_details.append(("omega_p", "/".join(f"{x:.2f}" for x in _wp) + " eV"))
+            _kap = getattr(response, "static_kappa2_bohr2", None)
+            if _kap is not None:
+                _head_details.append(("Thomas-Fermi", f"kappa_TF^2 = {float(_kap):.4f} bohr^-2"))
     with timing.section("head.mpa_fit", announce=True,
                         label="tangential head pole fit"):
         # The rows past the fit nodes include the imaginary-axis moment rule,
@@ -596,7 +634,21 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
             solve=config.mpa.pole_solver, occupation_state=occupation_state,
             moment_m1=head_moment_m1(samples, points, metal=material_class == "metal"))
     if jax.process_index() == 0:
-        print(head_moment_report(head), file=sys.stderr, flush=True)
+        log.debug(head_moment_report(head))
+        _hprov = head.get("provenance") or {}
+        if _hprov.get("moment_m1") is not None:
+            _m1 = float(np.real(_hprov["moment_m1"]))
+            _mrule = str(_hprov.get("moment_rule") or "24-pt GL")
+            _head_details.append((
+                "head M_-1 pin",
+                f"{_m1:.4g} ({_mrule}; controls dSigma/dw & Z)",
+            ))
+        from common.production_report import emit_milestone
+        emit_milestone(
+            "Computed q -> 0 head-wing corrections",
+            elapsed_s=time.perf_counter() - _t_head0,
+            details=_head_details,
+        )
     head.update(identity=handle["identity"], body_digest=handle["digest"], completion=True)
     iteration = IterationHeadSamples(omegas=points, samples=tuple(samples),
         sigma_energies_ry=np.asarray(wfns.enk[:, wfns.slices.sigma]),

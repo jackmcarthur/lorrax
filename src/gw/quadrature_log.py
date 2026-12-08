@@ -14,21 +14,42 @@ _CHI: dict[tuple, dict] = {}
 _SIGMA: dict = {"geometry": None, "plans": 0}
 #: The tables a stage already printed in the main log (``chi``, ``sigma``).
 _SHOWN: set = set()
+#: Individual chi0 rule keys already printed in the main log.
+_SHOWN_CHI_KEYS: set[tuple] = set()
 
 
 def reset() -> None:
     _CHI.clear()
     _SIGMA.update(geometry=None, plans=0)
     _SHOWN.clear()
+    _SHOWN_CHI_KEYS.clear()
 
 
 def mark_shown(table: str) -> None:
     """``table`` (``chi`` or ``sigma``) was printed under its stage."""
-    _SHOWN.add(str(table))
+    key = str(table)
+    _SHOWN.add(key)
+    if key == "chi":
+        _SHOWN_CHI_KEYS.update(_CHI.keys())
 
 
 def shown(table: str) -> bool:
-    return str(table) in _SHOWN
+    key = str(table)
+    if key == "chi":
+        return bool(_CHI) and set(_CHI.keys()).issubset(_SHOWN_CHI_KEYS)
+    return key in _SHOWN
+
+
+def unshown_chi_rules() -> list[tuple[tuple, dict]]:
+    """Chi0 rules recorded since the last :func:`mark_chi_shown` call."""
+    return [(k, v) for k, v in _CHI.items() if k not in _SHOWN_CHI_KEYS]
+
+
+def mark_chi_shown(keys) -> None:
+    """Mark specific chi0 rule keys as shown under stage 2."""
+    _SHOWN_CHI_KEYS.update(keys)
+    if set(_CHI.keys()).issubset(_SHOWN_CHI_KEYS):
+        _SHOWN.add("chi")
 
 
 def record_minimax(kind, quad, *, target, omega_ry=0.0, nodes=None,

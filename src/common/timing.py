@@ -798,10 +798,10 @@ def stage_banner(index: int, total: int, title: str, clock: str) -> str:
 
 def stage_result(text: str, *, wall_s: float, device_gb: float | None = None) -> str:
 	"""A manual stage's closing line: ``=> text`` at the row indent, then
-	``<wall> · <device peak> GB`` ending at column 92; the wall alone when no
+	``<device peak> GB · <wall>`` ending at column 92; the wall alone when no
 	device peak was measured."""
-	right = fmt_wall(wall_s) + (f" · {float(device_gb):.2f} GB"
-	                           if device_gb is not None else "")
+	right = ((f"{float(device_gb):.2f} GB · " if device_gb is not None else "")
+	         + fmt_wall(wall_s))
 	return _right_align(" " * STAGE_INDENT + "=> " + str(text), right)
 
 
@@ -847,7 +847,7 @@ def _say_stage(text: str, **fields: Any) -> None:
 
 @contextmanager
 def manual_stage(index: int, total: int, title: str, *, name: str | None = None,
-                 announce: bool = True):
+                 announce: bool = True, emit_result: bool = True):
 	"""Open the ``[index/total] title`` stage of a driver's main log (module docstring).
 
 	A :func:`section` named ``name`` (default ``title``) with the banner before
@@ -875,6 +875,8 @@ def manual_stage(index: int, total: int, title: str, *, name: str | None = None,
 			if _OPEN_MANUAL[i] is stage:
 				del _OPEN_MANUAL[i]
 				break
+	if not emit_result:
+		return
 	try:
 		peak = sec.peak_whole
 		line = stage_result(stage.text or "done", wall_s=sec.elapsed,

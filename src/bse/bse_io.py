@@ -351,22 +351,26 @@ def _write_eigenvectors_serial(
         return
 
     def _write_states(evec_dset, left_dset, deex_dset, deex_left_dset):
-        for i in range(n_write):
-            if i == 0:
-                packed_x, packed_y = v0_x, v0_y
-            else:
-                vec = gather_to_host(eigenvectors[i])
-                if use_tda:
-                    packed_x = _to_bgw(vec[0] if vec.ndim == 4 else vec, f"{i} (resonant X)")
-                    packed_y = None
+        from common.progress import LoopProgress
+        with LoopProgress(n_write, title=f"writing {os.path.basename(str(output_file))}",
+                          item_name="state", quiet_single=True) as prog:
+            for i in range(n_write):
+                if i == 0:
+                    packed_x, packed_y = v0_x, v0_y
                 else:
-                    packed_x = _to_bgw(vec[0], f"{i} (resonant X)")
-                    packed_y = _to_bgw(vec[1], f"{i} (coupling Y)")
-            evec_dset[0, i] = packed_x
-            if packed_y is not None:
-                left_dset[0, i] = packed_x
-                deex_dset[0, i] = packed_y
-                deex_left_dset[0, i] = -packed_y
+                    vec = gather_to_host(eigenvectors[i])
+                    if use_tda:
+                        packed_x = _to_bgw(vec[0] if vec.ndim == 4 else vec, f"{i} (resonant X)")
+                        packed_y = None
+                    else:
+                        packed_x = _to_bgw(vec[0], f"{i} (resonant X)")
+                        packed_y = _to_bgw(vec[1], f"{i} (coupling Y)")
+                evec_dset[0, i] = packed_x
+                if packed_y is not None:
+                    left_dset[0, i] = packed_x
+                    deex_dset[0, i] = packed_y
+                    deex_left_dset[0, i] = -packed_y
+                prog.step()
 
     _write_eigenvectors_skeleton(
         output_file, evals_ev,
@@ -376,9 +380,9 @@ def _write_eigenvectors_serial(
         wfn_path=wfn_path, wfn_grid=wfn_grid, write_body=_write_states,
         atomic=True,
     )
-    log.info(f"Wrote {n_write} eigenvectors to {output_file}"
-             + ("" if use_tda else " (+ coupling Y)")
-             + ("" if dipoles is None else " (+ per-state dipoles)"))
+    log.debug(f"Wrote {n_write} eigenvectors to {output_file}"
+              + ("" if use_tda else " (+ coupling Y)")
+              + ("" if dipoles is None else " (+ per-state dipoles)"))
 
 
 def _can_use_slab_io(eigenvectors, mesh_xy) -> tuple[bool, object]:
@@ -520,6 +524,8 @@ def write_eigenvectors_stream(
     to_bgw_pos = _bgw_slab_fn(mesh, n_val, nv_pad, negate=False)
     to_bgw_pair = _bgw_slab_pair_fn(mesh, n_val, nv_pad) if Y_all is not None else None
 
+    from common.progress import LoopProgress
+
     def _write_staged(staging_path):
         if process_rank() == 0:
             _write_eigenvectors_skeleton(
@@ -539,16 +545,19 @@ def write_eigenvectors_stream(
                               "exciton_data/eigenvectors_deexcitation_left"):
                     io.create_dataset(dname, shape=shape, dtype=np.float64)
 
-            for s0 in range(0, n_write, state_chunk):
-                s1 = min(s0 + state_chunk, n_write)
-                x_slab = to_bgw_pos(X_all[s0:s1])
-                off = (0, s0, 0, 0, 0, 0, 0)
-                io.write_slab("exciton_data/eigenvectors", x_slab, offset=off)
-                if Y_all is not None:
-                    io.write_slab("exciton_data/eigenvectors_left", x_slab, offset=off)
-                    y_pos, y_neg = to_bgw_pair(Y_all[s0:s1])
-                    io.write_slab("exciton_data/eigenvectors_deexcitation", y_pos, offset=off)
-                    io.write_slab("exciton_data/eigenvectors_deexcitation_left", y_neg, offset=off)
+            with LoopProgress(n_write, title=f"writing {os.path.basename(str(output_file))}",
+                              item_name="state", quiet_single=True) as prog:
+                for s0 in range(0, n_write, state_chunk):
+                    s1 = min(s0 + state_chunk, n_write)
+                    x_slab = to_bgw_pos(X_all[s0:s1])
+                    off = (0, s0, 0, 0, 0, 0, 0)
+                    io.write_slab("exciton_data/eigenvectors", x_slab, offset=off)
+                    if Y_all is not None:
+                        io.write_slab("exciton_data/eigenvectors_left", x_slab, offset=off)
+                        y_pos, y_neg = to_bgw_pair(Y_all[s0:s1])
+                        io.write_slab("exciton_data/eigenvectors_deexcitation", y_pos, offset=off)
+                        io.write_slab("exciton_data/eigenvectors_deexcitation_left", y_neg, offset=off)
+                    prog.step(count=s1 - s0)
             io.sync_writes()
 
     def _validate_staged(staging_path):
@@ -563,9 +572,9 @@ def write_eigenvectors_stream(
     )
 
     if process_rank() == 0:
-        log.info(f"Wrote {n_write} eigenvectors to {output_file} (SlabIO/PHDF5)"
-                 + ("" if use_tda else " (+ coupling Y)")
-                 + ("" if dipoles is None else " (+ per-state dipoles)"))
+        log.debug(f"Wrote {n_write} eigenvectors to {output_file} (SlabIO/PHDF5)"
+                  + ("" if use_tda else " (+ coupling Y)")
+                  + ("" if dipoles is None else " (+ per-state dipoles)"))
 
 __all__ = [
     "DEFAULT_MODE",

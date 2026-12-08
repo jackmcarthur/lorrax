@@ -1273,9 +1273,9 @@ def sketch_block_select(Y, mesh: Mesh, *, group_id, n_groups: int,
                       f"delivered={sum(p.size for p in piv_parts)}/{int(point_budget)} "
                       f"lead_score={float(s0):.3e} "
                       f"elapsed_s={time.perf_counter() - started:.3f}")
-    log.info(f"[centroid-sketch] select phases: blocks={n_blocks} directions={t_done} "
-             f"block_s={wall['block']:.3f} deflate_s={wall['deflate']:.3f} "
-             f"block_columns={n_slots * s_max} basis_width={t_pad}")
+    log.debug(f"[centroid-sketch] select phases: blocks={n_blocks} directions={t_done} "
+              f"block_s={wall['block']:.3f} deflate_s={wall['deflate']:.3f} "
+              f"block_columns={n_slots * s_max} basis_width={t_pad}")
     unbias = float(r_true) / max(float(r_true - t_done), 1.0)
     d_final = unbias * np.asarray(_mh.process_allgather(
         jnp.where(active, d, 0.0), tiled=True))[:M]
@@ -1431,14 +1431,14 @@ def prune_candidates_by_sketch(
     memory.admit("kmeans candidate sketch (proposal)", proposal,
                  memory.room(bucketed=False))
     terms = proposal.terms()
-    log.info(f"[centroid-sketch] state=start candidates={M} groups={n_groups} "
-             f"point_budget={budget} rows={n_rows} row_carrier={n_rows_pad} "
-             f"block_orbits={n_slots} block_columns={m_b} gamma={float(sketch_gamma):g} "
-             f"channel={mode} "
-             f"seed={int(seed)} proposal_GiB/rank: operands="
-             f"{terms['operands'] / 2**30:.2f} "
-             f"(sketch {_C128 * n_rows_pad * m_pad / mesh.size / 2**30:.2f}) "
-             f"workspace={terms['xla'] / 2**30:.2f}")
+    log.debug(f"[centroid-sketch] state=start candidates={M} groups={n_groups} "
+              f"point_budget={budget} rows={n_rows} row_carrier={n_rows_pad} "
+              f"block_orbits={n_slots} block_columns={m_b} gamma={float(sketch_gamma):g} "
+              f"channel={mode} "
+              f"seed={int(seed)} proposal_GiB/rank: operands="
+              f"{terms['operands'] / 2**30:.2f} "
+              f"(sketch {_C128 * n_rows_pad * m_pad / mesh.size / 2**30:.2f}) "
+              f"workspace={terms['xla'] / 2**30:.2f}")
 
     t0 = time.perf_counter()
     with timing.section("prune.sketch"):
@@ -1448,8 +1448,8 @@ def prune_candidates_by_sketch(
             k_weights=k_weights, bispinor=bispinor, gamma_mode=mode,
             verbose=verbose)
     t1 = time.perf_counter()
-    log.info(f"[centroid-sketch] phase=build state=done rows={n_rows} "
-             f"candidates={M} carrier={m_pad} wall_s={t1 - t0:.3f}")
+    log.debug(f"[centroid-sketch] phase=build state=done rows={n_rows} "
+              f"candidates={M} carrier={m_pad} wall_s={t1 - t0:.3f}")
     with timing.section("prune.select"):
         (piv, rank, d_final, d_taken, trR_over_trG, psd_info, n_blocks,
          d0max) = sketch_block_select(
@@ -1467,15 +1467,15 @@ def prune_candidates_by_sketch(
         M_pad=m_pad, orbit_id=None, d0max=d0max, tol_rel=tol_rel)
     peak = _device_peak_bytes()
     host_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
-    log.info(f"[centroid-sketch] phase=select state=done blocks={n_blocks} "
-             f"orbits={len(order)} points={int(keep_idx.shape[0])}/{budget} "
-             f"rank={rank} wall_s={t2 - t1:.3f}")
-    log.info("[centroid-sketch] sketch: PSD by construction "
-             "(d = ||Y[:,a]||^2 >= 0); the rank and residuals are read on the "
-             f"sketch as d r'/(r'-t) (r'={n_rows} >= budget {budget})")
-    log.info(f"[centroid-sketch] totals wall_s={t2 - t0:.3f} "
-             f"device_peak_GiB={'n/a' if peak is None else f'{peak / 2**30:.2f}'} "
-             f"host_peak_GiB={host_peak / 2**30:.2f}")
+    log.debug(f"[centroid-sketch] phase=select state=done blocks={n_blocks} "
+              f"orbits={len(order)} points={int(keep_idx.shape[0])}/{budget} "
+              f"rank={rank} wall_s={t2 - t1:.3f}")
+    log.debug("[centroid-sketch] sketch: PSD by construction "
+              "(d = ||Y[:,a]||^2 >= 0); the rank and residuals are read on the "
+              f"sketch as d r'/(r'-t) (r'={n_rows} >= budget {budget})")
+    log.debug(f"[centroid-sketch] totals wall_s={t2 - t0:.3f} "
+              f"device_peak_GiB={'n/a' if peak is None else f'{peak / 2**30:.2f}'} "
+              f"host_peak_GiB={host_peak / 2**30:.2f}")
     return (keep_idx, int(rank), d_final, d_taken, trR_over_trG, psd_info,
             unpicked_over_floor(d_final, d0max, tol_rel))
 

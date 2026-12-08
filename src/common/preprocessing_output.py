@@ -74,100 +74,117 @@ def degeneracy_check_text(check) -> str:
             f"manifolds, worst {worst:.4f} meV (see the WARNING above)")
 
 
-def galerkin_rows(receipt) -> list[tuple[str, str]]:
-    """The shared htransform Galerkin compression receipt as stage rows (the
-    whole receipt is ``common.scientific_output.spectral_compression_lines``)."""
+def galerkin_rows(receipt, *, include_selection: bool = True) -> list[tuple[str, str]]:
+    """The shared htransform Galerkin basis receipt as stage rows (procedure -> output)."""
+    from common.report_blocks import galerkin_overlap_text
     if receipt.get("method") == "kmeans_nodes":
-        n_nodes, n_cent = int(receipt["nodes"]), int(receipt["centroids"])
-        source = ("the ISDF centroids" if n_nodes == n_cent
-                  else f"k-means nodes for {n_cent} centroids")
-        return [
-            ("Galerkin basis", f"nodal rank {int(receipt['retained_rank'])} on "
-                               f"{n_nodes} orbit-closed nodes ({int(receipt['orbits'])} "
-                               f"orbits, {source}); "
-                               f"{int(receipt['stacked_states'])} states fitted"),
-            ("node metric", f"eps {float(receipt['metric_eps']):.2e} "
-                            f"(max_k ||Phi^H W Phi - 1||_2), "
-                            f"{int(receipt['zero_weight_nodes'])} zero-weight nodes"),
-        ]
+        rows: list[tuple[str, str]] = []
+        if include_selection:
+            n_nodes, n_cent = int(receipt["nodes"]), int(receipt["centroids"])
+            n_orb = int(receipt["orbits"])
+            zero_w = int(receipt.get("zero_weight_nodes", 0) or 0)
+            drop_txt = f", {zero_w} zero-weight dropped" if zero_w else ""
+            if n_nodes == n_cent and not zero_w:
+                sel_txt = f"all {n_nodes} orbit-closed ISDF centroids ({n_orb} orbits)"
+            elif n_nodes + zero_w == n_cent:
+                sel_txt = (f"all {n_cent} orbit-closed ISDF centroids -> "
+                           f"{n_nodes} kept ({n_orb} orbits{drop_txt})")
+            else:
+                sel_txt = (f"orbit-closed density-weighted k-means -> "
+                           f"{n_nodes} points ({n_orb} orbits{drop_txt}; "
+                           f"from {n_cent} ISDF centroids)")
+            rows.append(("point selection", sel_txt))
+            basis_txt = (f"NNLS weights + Loewdin orthonormalization -> "
+                         f"rank {int(receipt['retained_rank'])} "
+                         f"({int(receipt['stacked_states'])} states fitted)")
+        else:
+            basis_txt = f"NNLS + Loewdin -> rank {int(receipt['retained_rank'])}"
+        rows.append(("Galerkin basis", basis_txt))
+        rows.append(("basis fit", galerkin_overlap_text(float(receipt["metric_eps"]))))
+        return rows
     metrics = receipt["compression"]
     return [
-        ("Galerkin basis", f"rank {int(receipt['retained_rank'])} of numerical rank "
-                           f"{int(receipt['numerical_rank'])} (ceiling "
-                           f"{int(receipt['structural_ceiling'])}); retained weight "
-                           f"{100.0 * float(metrics.retained_frobenius_weight):.2f}%"),
+        ("Galerkin basis",
+         f"SVD compression -> rank {int(receipt['retained_rank'])} of "
+         f"{int(receipt['numerical_rank'])} "
+         f"(retained weight {100.0 * float(metrics.retained_frobenius_weight):.2f}%)"),
     ]
 
 
-def locality_rows(receipt) -> list[tuple[str, str]]:
-    """The shared htransform locality receipt as one stage row (the whole
-    receipt is ``common.scientific_output.htransform_quality_lines``)."""
+def locality_rows(receipt, *, coarse_grid=None) -> list[tuple[str, str]]:
+    """Wigner-Seitz real-space decay of f(H)_R tied directly to the coarse k-grid size."""
     shell = 100.0 * float(receipt["outer_shell_l2_fraction"])
     shell_max = 100.0 * float(receipt["outer_shell_max_over_r0"])
-    return [("locality", f"outer shell {shell:.2f}% of ||f(H)_R||_F, largest "
-                         f"shell {shell_max:.2f}% of R=0; row isometry "
-                         f"{float(receipt['row_isometry_max']):.1e}")]
+    iso = float(receipt.get("row_isometry_max", 0.0) or 0.0)
+    lbl = (f"WS decay ({int(coarse_grid[0])}x{int(coarse_grid[1])}x{int(coarse_grid[2])})"
+           if coarse_grid is not None else "WS decay")
+    val = f"{shell:.2f}% of ||f(H)_R||_F on boundary (max {shell_max:.2f}% of R=0)"
+    if iso > 1e-10:
+        val += f"; row isometry {iso:.1e}"
+    return [(lbl, val)]
 
 
 def kin_ion_result_rows(*, out_name: str, bands: str, nk_stored: int,
-                        nk_full: int, soc: str, degeneracy) -> list[tuple[str, str]]:
-    """The kin-ion RESULTS rows: what ``kin_ion.h5`` holds and the operator
-    check (``degeneracy`` is the check's dict, ``None`` when it did not run)."""
-    return [
-        (out_name, f"T + V_loc + V_NL on bands {bands}, {int(nk_stored)} "
-                   f"star-wedge k (the {int(nk_full)} full-BZ k are rebuilt on read)"),
-        ("V_H", "not stored; gw_jax builds it live in G-space"),
+                        nk_full: int, soc: str, degeneracy,
+                        hermiticity: float | None = None,
+                        diag_span_ev: tuple[float, float] | None = None) -> list[tuple[str, str]]:
+    """Compact kin-ion RESULTS rows."""
+    rows = [
+        (out_name, f"bands {bands}, {int(nk_stored)} IBZ k"),
         ("V_NL", soc),
         ("degeneracy test", degeneracy_check_text(degeneracy)),
     ]
+    if hermiticity is not None:
+        rows.append(("Hermiticity", f"max||H - H^dagger|| = {float(hermiticity):.2e} Ry"))
+    if diag_span_ev is not None:
+        rows.append(("diagonal span", f"[{float(diag_span_ev[0]):+.2f}, {float(diag_span_ev[1]):+.2f}] eV"))
+    return rows
 
 
 def dipole_result_rows(*, out_name: str, bands: str, nk: int, velocity: str,
                        vnl: str, finite_q: str | None = None,
                        parallel_transport: str | None = None) -> list[tuple[str, str]]:
-    """The dipole RESULTS rows: what ``dipole.h5`` holds, the velocity's
-    source terms, and the optional finite-q and parallel-transport outcomes."""
+    """Compact dipole RESULTS rows."""
     rows = [
-        (out_name, f"q = 0 velocity <mk|v|nk> on bands {bands}, {int(nk)} k "
-                   "(full BZ), with the band energies"),
-        ("velocity", velocity),
+        (out_name, f"<mk|v|nk> on bands {bands}, {int(nk)} k"),
+        ("operator", velocity),
         ("V_NL", vnl),
     ]
     if finite_q is not None:
         rows.append(("finite q", finite_q))
     if parallel_transport is not None:
-        rows.append(("parallel gauge", parallel_transport))
+        rows.append(("Berry curvature", parallel_transport))
     return rows
 
 
 def parallel_transport_text(*, requested: bool, written: bool,
                             lines: Sequence[str] = (), dropped: str | None = None,
                             velocity_only: bool = False) -> str | None:
-    """The dipole driver's parallel-transport outcome in one row value.
-
-    ``lines`` are the validation block ``file_io.parallel_transport`` writes
-    (kept whole as a DEBUG receipt); its verdict and the head's relative L2
-    are read back from the ``Covariant DFT velocity:`` line.  ``None`` when
-    the run asked for no parallel-transport artifact.
-    """
+    """Compact Berry curvature / [A_k, Sigma_k] outcome row for dipole.out."""
     import re
     if not requested:
         return None
     if not written:
         reason = str(dropped or "the link stage refused")
         if re.fullmatch(r"\w+", reason):
-            return f"parallel_transport.h5 not written [{reason}]; see the NOTE above"
+            return f"parallel_transport.h5 not written [{reason}] (QSGW [A_k, Sigma_k] unavailable)"
         return f"parallel_transport.h5 not written: {reason}"
     if velocity_only:
-        return "parallel_transport.h5 written: DFT velocity only, no links"
+        return "parallel_transport.h5 written: DFT velocity only (no [A_k, Sigma_k] links)"
     for line in lines:
         if line.startswith("Covariant DFT velocity: "):
             body = line[len("Covariant DFT velocity: "):]
             verdict = body.split(";")[0].strip()
             match = re.search(r"Fermi-surface diagonal\)=([0-9.eE+-]+)", body)
-            return ("parallel_transport.h5 written; covariant velocity " + verdict
-                    + (f", head relative L2 {match.group(1)}" if match else ""))
-    return "parallel_transport.h5 written"
+            min_s = re.search(r"min_s=([0-9.eE+-]+)", body)
+            extra = []
+            if match:
+                extra.append(f"eps_link = {match.group(1)}")
+            if min_s:
+                extra.append(f"min s = {min_s.group(1)}")
+            summary = f"{verdict}, {', '.join(extra)}" if extra else verdict
+            return f"parallel_transport.h5 ({summary})"
+    return "parallel_transport.h5 (for [A_k, Sigma_k])"
 
 
 # ── stages ───────────────────────────────────────────────────────────────────
@@ -192,15 +209,16 @@ def _plain_stage(name: str):
         yield _PlainStage(section)
 
 
-def manual_stage(index: int, total: int, title: str, *, name: str | None = None):
-    """``common.timing.manual_stage`` (the ``[i/N]`` banner and its ``=>``
+def manual_stage(index: int, total: int, title: str, *, name: str | None = None,
+                 emit_result: bool = True):
+    """``common.timing.manual_stage`` (the ``[i/N]`` banner and optional ``=>``
     line); a plain announced timing section of the same name where that API
     is absent, so the TIMING table keeps its rows either way."""
     from common import timing
     manual = getattr(timing, "manual_stage", None)
     if manual is None:
         return _plain_stage(str(name or title))
-    return manual(int(index), int(total), str(title), name=name)
+    return manual(int(index), int(total), str(title), name=name, emit_result=emit_result)
 
 
 class StageSequence(contextlib.AbstractContextManager):
@@ -220,9 +238,9 @@ class StageSequence(contextlib.AbstractContextManager):
         self.current = None
 
     def begin(self, index: int, title: str, *, name: str | None = None,
-              total: int | None = None):
+              total: int | None = None, emit_result: bool = True):
         self.end()
-        self._cm = manual_stage(index, total or self.total, title, name=name)
+        self._cm = manual_stage(index, total or self.total, title, name=name, emit_result=emit_result)
         self.current = self._cm.__enter__()
         return self.current
 

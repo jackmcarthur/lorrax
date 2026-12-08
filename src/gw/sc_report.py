@@ -91,6 +91,13 @@ class MapFacts:
     #: What moved this map, by key (a later note of a key replaces it).
     changes: dict = field(default_factory=dict)
     matrix_residual_mev: float | None = None
+    mu_ev: float | None = None
+    dmu_ev: float | None = None
+    head_summary: str | None = None
+    head_velocity_shares: str | None = None
+    tail_scissor_summary: str | None = None
+    map_gain: float | None = None
+    vh_rebuilt: bool = False
 
 
 @dataclass
@@ -214,11 +221,28 @@ def map_result_rows(facts: MapFacts) -> list[tuple[str, str]]:
                                 f"{_verdict_word(facts)}"))
     if facts.rms_ev is not None:
         over = "" if facts.n_bands is None else f" over {facts.n_bands} bands"
-        rows.append(("RMS |dE|", f"{_ev(facts.rms_ev)} eV{over}"))
+        mat_s = (f"; max||f_k||_2 = {float(facts.matrix_residual_mev):.3f} meV"
+                 if facts.matrix_residual_mev is not None else "")
+        rows.append(("RMS |dE|", f"{_ev(facts.rms_ev)} eV{over}{mat_s}"))
     if facts.metal:
-        rows.append(("gap", "none (metal)"))
+        mu_s = ""
+        if facts.mu_ev is not None:
+            mu_s = f", mu = {float(facts.mu_ev):.5f} eV"
+            if facts.dmu_ev is not None:
+                mu_s += f" (|dmu| {abs(float(facts.dmu_ev)) * 1e3:.2f} meV)"
+        rows.append(("gap", "none (metal)" + mu_s))
     elif facts.gap_ev is not None:
         rows.append(("gap", f"{_ev(facts.gap_ev)} eV"))
+    if facts.head_summary:
+        rows.append(("q->0 head", str(facts.head_summary)))
+    if facts.head_velocity_shares:
+        rows.append(("head velocity", str(facts.head_velocity_shares)))
+    if facts.tail_scissor_summary:
+        rows.append(("tail scissor", str(facts.tail_scissor_summary)))
+    if facts.map_gain is not None:
+        g_val = float(facts.map_gain)
+        g_tag = "contracting" if g_val < 1.0 else "amplifying"
+        rows.append(("map gain", f"{g_val:.3f} (max|dSigma|/max|dE_in|; {g_tag})"))
     if facts.changes:
         rows.append(("changes", "; ".join(facts.changes.values())))
     if facts.wall_s is not None:
@@ -226,11 +250,15 @@ def map_result_rows(facts: MapFacts) -> list[tuple[str, str]]:
     return rows
 
 
-def _table_row(facts: MapFacts) -> str:
+def _table_row(facts: MapFacts, *, show_mat: bool = False) -> str:
     where = ("-" if facts.worst_k is None else f"{facts.worst_k}, {facts.worst_band}")
     gap = "metal" if facts.metal else _ev(facts.gap_ev)
     wall = "-" if facts.wall_s is None else f"{float(facts.wall_s):.1f}"
     inp = "Anderson" if facts.input == "Anderson iterate" else (facts.input or "-")
+    if show_mat:
+        f_col = "-" if facts.matrix_residual_mev is None else f"{float(facts.matrix_residual_mev):.2f}"
+        return (f"  {facts.call:>3d}  {inp:<12}{_ev(facts.max_abs_ev):>11}  {where:>8}  "
+                f"{_ev(facts.rms_ev):>9}  {f_col:>9}  {gap:>9}  {wall:>6}")
     return (f"  {facts.call:>3d}  {inp:<14}{_ev(facts.max_abs_ev):>12}  {where:>10}  "
             f"{_ev(facts.rms_ev):>10}  {gap:>10}  {wall:>7}")
 
@@ -239,20 +267,25 @@ def convergence_lines(run: SCRun) -> list[tuple[str | None, str]]:
     """The closing table as ``(label, value)`` rows; a ``None`` label is a table line.
 
     One table row per map with a verdict: map, input, max|dE| (the
-    criterion, eV), the state attaining it, RMS |dE| (a diagnostic), the
-    output gap and the map's wall.
+    criterion, eV), the state attaining it, RMS |dE|, Weyl matrix residual
+    ``max||f_k||_2`` (meV, when available), output gap, and map wall.
     """
     maps = [m for m in run.maps if m.max_abs_ev is not None]
     if not maps:
         return []
     last = maps[-1]
+    show_mat = any(m.matrix_residual_mev is not None for m in maps)
     head = ("max|dE|" + ("" if last.n_bands is None else
-                         f" over {last.n_bands} non-scissored bands")
+                         f" over {last.n_bands} protected (QP) bands")
             + ("" if last.cutoff_ev is None else f", cutoff {_ev(last.cutoff_ev)} eV"))
     rows: list[tuple[str | None, str]] = [("SC convergence", head)]
-    rows.append((None, f"  {'map':>3}  {'input':<14}{'max|dE| eV':>12}  {'at k, band':>10}  "
-                       f"{'RMS eV':>10}  {'gap eV':>10}  {'wall s':>7}"))
-    rows += [(None, _table_row(m)) for m in maps]
+    if show_mat:
+        rows.append((None, f"  {'map':>3}  {'input':<12}{'max|dE| eV':>11}  {'k, band':>8}  "
+                           f"{'RMS eV':>9}  {'||f|| meV':>9}  {'gap eV':>9}  {'wall s':>6}"))
+    else:
+        rows.append((None, f"  {'map':>3}  {'input':<14}{'max|dE| eV':>12}  {'at k, band':>10}  "
+                           f"{'RMS eV':>10}  {'gap eV':>10}  {'wall s':>7}"))
+    rows += [(None, _table_row(m, show_mat=show_mat)) for m in maps]
     if run.verdict:
         rows.append(("verdict", run.verdict))
     return rows

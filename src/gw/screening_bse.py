@@ -576,6 +576,9 @@ def prepare_ladder_restart(
                              tensors_filename, include_w=include_w,
                              print_fn=print_fn)
 
+    import time as _time
+    from common.production_report import emit_milestone
+    _t_rung = _time.perf_counter()
     # The ladder kernel reads the RPA W over the full zone from the bundle;
     # the ladder's own W is assembled on the wedge (_assemble_wedge_w).
     W0_rpa = compute_static_w(
@@ -620,6 +623,14 @@ def prepare_ladder_restart(
             static_head_only=True, print_fn=print_fn)
     _assert_restart_is_loadable(tensors_filename, include_w=include_w,
                                 print_fn=print_fn)
+    emit_milestone(
+        f"Prepared RPA static W(0) rung for {diagram_name}",
+        elapsed_s=_time.perf_counter() - _t_rung,
+        details=(
+            ("tensors", f"{int(W0_rpa.shape[0])} q, n_mu = {int(meta.n_rmu)}; W0_qmunu persisted"),
+            ("checks", "finite, Herm, q/-q recip PASS"),
+        ),
+    )
     return W0_rpa
 
 
@@ -696,6 +707,11 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                if probe_chunk != _pc_deck else "")
             + f" — probe columns solved {probe_chunk} per block instead "
               f"of the whole padded basis in one allocation")
+    import time as _time
+    from common.production_report import emit_milestone
+    from common.progress import LoopProgress
+    _t_lad = _time.perf_counter()
+    _diag_name = _resolvent_diagram_name(include_w)
     with timing.section("gw_jax.w_ladder", announce=True,
                         label=f"W ladder resolvent ({z.size} z, "
                               f"include_w={include_w})"):
@@ -719,25 +735,30 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                 }
         stream = None
         if on_z is not None:
-            import time
             from lxkit import memory
-            clock = {"t": time.perf_counter()}
+            clock = {"t": _time.perf_counter()}
+            _lprog = LoopProgress(
+                int(z.size), None,
+                title=f"BSE ladder W(q, z) GMRES ({_diag_name})",
+                item_name="freq",
+            )
+            _lprog.__enter__()
 
             def stream(iz, zz, wc_z, resid_z, iters_z):
-                wall = time.perf_counter() - clock["t"]
+                wall = _time.perf_counter() - clock["t"]
                 it_arr = np.asarray(iters_z)
                 live = it_arr[it_arr > 0]
                 worst_z = float(np.max(resid_z)) if resid_z.size else 0.0
                 hot_z = int(np.max(it_arr)) if it_arr.size else 0
                 peak = memory.boundary()
                 log.debug(
-                    f"  Ladder W(z) {_resolvent_diagram_name(include_w)} "
+                    f"  Ladder W(z) {_diag_name} "
                     f"z[{iz}] = "
                     f"{complex(zz)!r} Ry: wall {wall:.1f} s, GMRES iters "
                     f"mean {float(live.mean()) if live.size else 0.0:.1f} "
                     f"max {hot_z}/{_GMRES_MAX_ITER}, max residual "
                     f"{worst_z:.2e}, rank-0 device high-water "
-                    + (f"{peak / 2**30:.2f} GiB" if peak is not None
+                    + (f"{peak / 1e9:.2f} GB" if peak is not None
                        else "n/a")
                     + " (psi 2-D at rest)")
                 if not (worst_z <= ceiling) or hot_z >= _GMRES_MAX_ITER:
@@ -749,13 +770,24 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                         f"column returns a finite, plausible tile; it is "
                         f"refused here rather than handed on.")
                 on_z(iz, complex(zz), wc_z)
-                clock["t"] = time.perf_counter()
-        wedge = compute_wc_qwedge(
-            tensors_filename, z, mesh_xy, include_w=include_w,
-            gmres_tol=tol, gmres_max_iter=_GMRES_MAX_ITER,
-            probe_chunk=probe_chunk,
-            input_file=input_file, on_z=stream,
-            **head_kwargs)
+                _lprog.step(note=f"max res {worst_z:.1e}, {hot_z} it")
+                clock["t"] = _time.perf_counter()
+            try:
+                wedge = compute_wc_qwedge(
+                    tensors_filename, z, mesh_xy, include_w=include_w,
+                    gmres_tol=tol, gmres_max_iter=_GMRES_MAX_ITER,
+                    probe_chunk=probe_chunk,
+                    input_file=input_file, on_z=stream,
+                    **head_kwargs)
+            finally:
+                _lprog.__exit__(None, None, None)
+        else:
+            wedge = compute_wc_qwedge(
+                tensors_filename, z, mesh_xy, include_w=include_w,
+                gmres_tol=tol, gmres_max_iter=_GMRES_MAX_ITER,
+                probe_chunk=probe_chunk,
+                input_file=input_file, on_z=None,
+                **head_kwargs)
     resid = _wedge_field(wedge, _RESIDUAL_FIELDS, np.float64)
     iters = _wedge_field(wedge, _ITERATION_FIELDS, np.int64)
     # AN ABSENT RESIDUAL IS A REFUSAL, NOT A SKIPPED CHECK.  "no residuals
@@ -773,8 +805,9 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
     # An iteration count equal to the cap is truncation, not convergence,
     # and the two are indistinguishable downstream.
     hottest = int(np.max(iters)) if iters is not None and iters.size else -1
+    mean_it = float(np.mean(iters[iters > 0])) if (iters is not None and np.any(iters > 0)) else 0.0
     truncated = hottest >= _GMRES_MAX_ITER
-    log.info(
+    log.debug(
         f"  w_bse: ladder GMRES max residual {worst:.2e} "
         f"(tol {tol:.0e}), max iters {hottest}/{_GMRES_MAX_ITER}"
         + ("  TRUNCATED AT THE CAP" if truncated else ""))
@@ -787,11 +820,20 @@ def _ladder_wedge(tensors_filename, z_list_ry, mesh_xy, *, input_file,
                f"{_GMRES_MAX_ITER}-iteration cap" if truncated else "")
             + ".  A truncated column returns a finite, plausible tile; "
               "it is refused here rather than fitted downstream.")
+    emit_milestone(
+        f"Solved {_diag_name} ladder resolvent ({int(z.size)} frequencies)",
+        elapsed_s=_time.perf_counter() - _t_lad,
+        details=(
+            ("GMRES", f"tol {tol:.0e}, mean {mean_it:.1f} / max {hottest}/{_GMRES_MAX_ITER} iters, "
+                      f"max rel res {worst:.2e} [PASS]"),
+        ),
+    )
     return wedge
 
 
 def _finalize_ladder_head(wedge, *, config, meta, head_resolver, print_fn=print):
     """Install the micro-reducible resolvent head without a second fold."""
+    from common.production_report import emit_milestone
     from .gw_config import HeadCorrection
     if config.head.correction is not HeadCorrection.FULL:
         return None
@@ -808,11 +850,21 @@ def _finalize_ladder_head(wedge, *, config, meta, head_resolver, print_fn=print)
             f"{worst:.3e}, iterations {hottest}/{_GMRES_MAX_ITER}")
     xi = np.asarray(result.xi, dtype=np.complex128)
     xi_long = 0.5 * (xi + np.swapaxes(xi, -1, -2))
-    log.info(
+    asym_max = float(np.max(result.asym))
+    delta_mm = float(result.delta_mismatch)
+    log.debug(
         "  w_bse head: using micro-reducible BSE resolvent exactly once "
         f"(max residual {worst:.2e}, max |Xi-Xi^T|/|Xi| "
-        f"{float(np.max(result.asym)):.2e}, dipole/operator Delta mismatch "
-        f"{float(result.delta_mismatch):.2e}); no Schur refold.")
+        f"{asym_max:.2e}, dipole/operator Delta mismatch "
+        f"{delta_mm:.2e}); no Schur refold.")
+    emit_milestone(
+        "Assembled micro-reducible ladder q->0 head",
+        details=(
+            ("checks", f"GMRES res {worst:.2e}, |Xi-Xi^T|/|Xi| {asym_max:.2e}, "
+                       f"dipole/op Delta {delta_mm:.2e}"),
+            ("route", "micro-reducible BSE resolvent (no RPA refold)"),
+        ),
+    )
     from .qsgw_head import IterationHeadSamples, head_samples_from_s
     samples = head_samples_from_s(
         xi_long, result.z, wfn=head_resolver.wfn,

@@ -8,6 +8,7 @@ The full htransform receipts behind :func:`galerkin_rows` and
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Sequence
 
@@ -15,20 +16,20 @@ import numpy as np
 
 from common.preprocessing_output import (galerkin_rows, kv_block_lines,
                                          locality_rows, results_lines)
+from common.report_blocks import ParameterRow, grid_shift_text
+from common.units import RYD_TO_EV
 
 #: Path points the exciton-band RESULTS table lists in full; a longer path
-#: lists its labelled nodes and points to the ``.dat`` file.
+#: lists its high-symmetry points and points to the ``.dat`` file.
 PATH_ROWS_MAX = 40
 #: Levels per row of the exciton-band table.
 PATH_LEVELS_SHOWN = 4
 
 
 # ── BSE ──────────────────────────────────────────────────────────────────────
-#: The main log lists every root up to this many.  Past it, the first
-#: ``BSE_ROOTS_FIRST`` and the ``BSE_ROOTS_BRIGHT`` brightest; every root is
-#: in BerkeleyGW's ``eigenvalues*.dat`` and on the rank-0 stdout.
-BSE_ROOTS_LISTED = 20
-BSE_ROOTS_FIRST = 16
+#: The main log lists the first 6 eigenstates by default (full list is in eigenvalues*.dat).
+BSE_ROOTS_LISTED = 6
+BSE_ROOTS_FIRST = 6
 BSE_ROOTS_BRIGHT = 5
 
 _STATE_ROW = re.compile(r"^  S(\d{3,})  ")
@@ -105,10 +106,12 @@ def bse_results_lines(energies_ev, *, gap=None, dipoles=None, n_k: int = 1,
     if trim and n_roots > BSE_ROOTS_LISTED:
         states = range(BSE_ROOTS_FIRST)
         if dipoles is not None:
-            bright = brightest_states(dipoles)
+            cand_bright = brightest_states(dipoles)
+            if any(i >= BSE_ROOTS_FIRST for i in cand_bright):
+                bright = cand_bright
     table = exciton_energy_lines(energies_ev, states)
     if states is not None:
-        table.append(f"  [the first {BSE_ROOTS_FIRST} of {n_roots} roots; all are in "
+        table.append(f"  [first {BSE_ROOTS_FIRST} of {n_roots} eigenstates; all are in "
                      f"{roots_file or 'the rank-0 stdout'}"
                      + ("" if dipoles is not None else
                         "; the brightest need dipole_file") + "]")
@@ -131,11 +134,112 @@ def bse_results_lines(energies_ev, *, gap=None, dipoles=None, n_k: int = 1,
         if energies_ev.size:
             rows.append(("binding (S1)", f"{float(gap_ev) - float(energies_ev[0]):.5f} eV "
                                          f"below the {kind} gap"))
+    if dipoles is not None and energies_ev.size:
+        strength = np.sum(np.abs(np.asarray(dipoles, dtype=np.complex128)) ** 2, axis=1)
+        if strength.size == energies_ev.size and float(np.max(strength)) > 0.0:
+            s_max = float(np.max(strength))
+            bright_idx = [i for i, val in enumerate(strength) if float(val) > 1e-3 * s_max]
+            if bright_idx:
+                i_b = bright_idx[0]
+                if i_b == 0:
+                    rows.append(("optical onset", f"S001 ({float(energies_ev[0]):.5f} eV, bright)"))
+                else:
+                    split_mev = (float(energies_ev[i_b]) - float(energies_ev[0])) * 1e3
+                    rows.append((
+                        "optical onset",
+                        f"S{i_b + 1:03d} ({float(energies_ev[i_b]):.5f} eV; "
+                        f"bright-dark split +{split_mev:.2f} meV above dark S001)",
+                    ))
     rows.append(("eigenvectors", eigenvectors or "not written (write_eigenvectors)"))
     if roots_file:
-        rows.append(("all roots", f"{n_roots} in {roots_file}, BerkeleyGW's layout"))
+        rows.append(("all states", f"{n_roots} in {roots_file} (BerkeleyGW format)"))
     rows += [(str(label), str(value)) for label, value in extra_rows]
     return results_lines(rows, table=table)
+
+
+def _parse_grid_tuple(raw) -> tuple[int, int, int] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        parts = raw.replace(",", " ").split()[:3]
+        return tuple(int(x) for x in parts) if len(parts) == 3 else None
+    seq = tuple(int(x) for x in raw)
+    return seq[:3] if len(seq) >= 3 else None
+
+
+def _parse_shift_tuple(raw) -> tuple[float, float, float]:
+    if raw is None or raw == "":
+        return (0.0, 0.0, 0.0)
+    if isinstance(raw, str):
+        parts = raw.replace(",", " ").split()[:3]
+        return tuple(float(x) for x in parts) if len(parts) == 3 else (0.0, 0.0, 0.0)
+    seq = tuple(float(x) for x in raw)
+    return seq[:3] if len(seq) >= 3 else (0.0, 0.0, 0.0)
+
+
+def bse_htransform_card_details(
+    *,
+    coarse_grid=None,
+    coarse_shift=(0.0, 0.0, 0.0),
+    fine_grid=None,
+    fine_shift=(0.0, 0.0, 0.0),
+    target: tuple[str, str] | None = None,
+    rank_records=(),
+    quality_records=(),
+    extra: Sequence[tuple[str, str]] = (),
+) -> list[tuple[str, str]]:
+    """Shared abbreviated H-transform card rows for normal BSE and exciton_bands."""
+    details: list[tuple[str, str]] = []
+    cg = _parse_grid_tuple(coarse_grid)
+    fg = _parse_grid_tuple(fine_grid)
+    if cg is not None:
+        details.append(("coarse grid", grid_shift_text(
+            cg, _parse_shift_tuple(coarse_shift), n_k=cg[0] * cg[1] * cg[2],
+        )))
+    if fg is not None:
+        details.append(("fine grid", grid_shift_text(
+            fg, _parse_shift_tuple(fine_shift), n_k=fg[0] * fg[1] * fg[2],
+        )))
+    if target is not None:
+        details.append((str(target[0]), str(target[1])))
+    for receipt in rank_records:
+        details.extend(galerkin_rows(receipt, include_selection=False))
+    for receipt in quality_records:
+        details.extend(locality_rows(receipt, coarse_grid=cg))
+    for k, v in extra:
+        details.append((str(k), str(v)))
+    return details
+
+
+def emit_bse_htransform_card(
+    *,
+    coarse_grid=None,
+    coarse_shift=(0.0, 0.0, 0.0),
+    fine_grid=None,
+    fine_shift=(0.0, 0.0, 0.0),
+    target: tuple[str, str] | None = None,
+    rank_records=(),
+    quality_records=(),
+    extra: Sequence[tuple[str, str]] = (),
+    elapsed_s: float | None = None,
+    clock: str | None = None,
+) -> None:
+    """Emit the single shared H-transform interpolation card used by BSE & exciton_bands."""
+    from common.production_report import emit_milestone
+    details = bse_htransform_card_details(
+        coarse_grid=coarse_grid, coarse_shift=coarse_shift,
+        fine_grid=fine_grid, fine_shift=fine_shift,
+        target=target, rank_records=rank_records,
+        quality_records=quality_records, extra=extra,
+    )
+    if not details:
+        return
+    emit_milestone(
+        "Interpolated wavefunctions via H-transform (Wu et al., 2025)",
+        elapsed_s=elapsed_s,
+        details=details,
+        clock=clock,
+    )
 
 
 def broadening_text(kind: str, width_ev: float) -> str:
@@ -189,23 +293,225 @@ def window_direct_gap(eps_v, eps_c, *, n_val: int, n_cond: int):
     return float(direct[ik]), ik + 1
 
 
+# ── shared deck / method / parameter helpers ─────────────────────────────────
+_DECK_HEAD = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+_DECK_KEY = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\s)\s*(.*?)\s*$")
+
+
+def deck_flag_rows(input_file: str | None) -> list[tuple[str, str]]:
+    """Non-comment key-value pairs from the input deck for INPUT FLAGS."""
+    if not input_file:
+        return []
+    try:
+        with open(str(input_file), encoding="utf-8", errors="replace") as stream:
+            lines = stream.read().splitlines()
+    except OSError:
+        return []
+    rows: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    in_kpoints = False
+    for line in lines:
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        upper = body.upper()
+        if upper.startswith("K_POINTS"):
+            in_kpoints = True
+            continue
+        if in_kpoints:
+            # Skip numeric lines inside a K_POINTS crystal_b block.
+            if re.match(r"^[+-]?\d", body):
+                continue
+            in_kpoints = False
+        if _DECK_HEAD.match(body):
+            continue
+        m = _DECK_KEY.match(body)
+        if m and m.group(1) not in seen:
+            seen.add(m.group(1))
+            rows.append((m.group(1), m.group(2)))
+    return rows
+
+
+def bse_method_rows(args, *, kgrid_coarse=None, kgrid_fine=None,
+                    kshift_fine=(0.0, 0.0, 0.0)) -> list[tuple[str, str]]:
+    """Combined METHOD block for ``bse.bse_jax`` (physics + essential user settings)."""
+    use_tda = bool(getattr(args, "tda", True))
+    include_w = not (bool(getattr(args, "rpa", False)) or not bool(getattr(args, "bse", True)))
+    full_solver = str(getattr(args, "full_bse_solver", "davidson"))
+    kernel_name = str(getattr(args, "kernel_name", "singlet") if include_w else "local_fields")
+    if use_tda:
+        calc = (
+            "BSE in the Tamm-Dancoff approximation"
+            if include_w else "RPA in the Tamm-Dancoff approximation"
+        )
+    else:
+        calc = "full BSE (resonant-antiresonant)" if include_w else "full RPA (resonant-antiresonant)"
+    if include_w and kernel_name in ("singlet", "triplet"):
+        calc = f"{calc} ({kernel_name})"
+    if use_tda:
+        solver_desc = "Davidson iterative diagonalization"
+    elif full_solver == "davidson":
+        solver_desc = "structure-preserving Davidson iterative diagonalization"
+    else:
+        solver_desc = "dense structure-preserving diagonalization"
+    qp_rot = getattr(args, "qp_rotations", None)
+    eqp = getattr(args, "eqp", None)
+    energies_desc = (
+        f"QP-rotated ({os.path.basename(str(qp_rot))})" if qp_rot
+        else f"QP ({os.path.basename(str(eqp))})" if eqp
+        else "DFT"
+    )
+    cg = _parse_grid_tuple(kgrid_coarse)
+    fg = _parse_grid_tuple(kgrid_fine)
+    rows: list[tuple[str, str]] = [("calculation", calc)]
+    if fg is not None:
+        co_s = f"{cg[0]}x{cg[1]}x{cg[2]} -> " if cg is not None else "to "
+        rows.append(("interpolation", f"{co_s}{fg[0]}x{fg[1]}x{fg[2]} via H-transform (Wu et al., 2025)"))
+    rows.extend([
+        ("solver", solver_desc),
+        ("energies", energies_desc),
+    ])
+    optics_parts: list[str] = []
+    if getattr(args, "dipole", None):
+        bkind = "Lorentzian" if getattr(args, "lorentzian_broadening", False) else "Gaussian"
+        eta = float(getattr(args, "haydock_eta_ev", 0.1))
+        optics_parts.append(f"<0|r|S> dipoles + {bkind} spectrum (eta {eta:g} eV)")
+    if int(getattr(args, "haydock_iter", 0) or 0) > 0:
+        optics_parts.append(f"Haydock recursion ({int(args.haydock_iter)} steps)")
+    if optics_parts:
+        rows.append(("optics", "; ".join(optics_parts)))
+    rows.append(("band window", f"{int(args.n_val)}v x {int(args.n_cond)}c"))
+    if fg is not None:
+        rows.append(("fine k-grid", grid_shift_text(fg, _parse_shift_tuple(kshift_fine))))
+    write_eigs = getattr(args, "write_eigs", None)
+    w_txt = ""
+    if write_eigs is not None:
+        w_n = "all" if int(write_eigs) < 0 else str(int(write_eigs))
+        w_txt = f" (write {w_n} eigenvectors)"
+    rows.append(("eigenvalues", f"{int(args.n_eig)}{w_txt}"))
+    return rows
+
+
+def qpath_label_string(node_labels: Sequence[str], n_q: int) -> str:
+    """Format a Q-path as ``G-M-K-G (49 Q-points)`` (never saying 'nodes')."""
+    labels = [str(lbl).strip() for lbl in (node_labels or ()) if str(lbl).strip()]
+    if labels:
+        return f"{'-'.join(labels)} ({int(n_q)} Q-points)"
+    return f"{int(n_q)} Q-points (crystal_b)"
+
+
+def exb_method_rows(args, *, qpath_summary: str) -> list[tuple[str, str]]:
+    """Crisp single-line METHOD block for ``bse.exciton_bands``."""
+    full_bse = bool(getattr(args, "full_bse", False))
+    full_solver = str(getattr(args, "full_solver", "davidson"))
+    formalism = (
+        "finite-Q full BSE (nonanalytic Q->0)"
+        if full_bse else "finite-Q BSE in the Tamm-Dancoff approximation"
+    )
+    vq_mode = str(getattr(args, "vq_mode", "interp"))
+    exch_desc = {
+        "interp": "arbitrary-Q interpolation (exact Gamma)",
+        "refit": f"per-Q ISDF refit ({getattr(args, 'refit_window', 'zeta')} window)",
+        "ongrid": "stored coarse-grid V_q",
+    }.get(vq_mode, vq_mode)
+    if full_bse and full_solver == "dense":
+        solver_desc = "dense structure-preserving diagonalization per Q"
+    elif full_bse:
+        solver_desc = (
+            f"structure-preserving Davidson iterative diagonalization per Q "
+            f"({getattr(args, 'davidson_precond', 'exact')} diagonal, tol {float(args.davidson_tol_mev):g} meV)"
+        )
+    else:
+        solver_desc = (
+            f"Davidson iterative diagonalization per Q "
+            f"({getattr(args, 'davidson_precond', 'exact')} diagonal, tol {float(args.davidson_tol_mev):g} meV)"
+        )
+    w_coarse = getattr(args, "w_coarse_grid", None)
+    direct_desc = (f"densified from coarse {w_coarse}" if w_coarse else "native k-grid W_R")
+    eqp = getattr(args, "eqp", None)
+    energies_desc = (f"QP ({os.path.basename(str(eqp))})" if eqp else "DFT")
+    return [
+        ("calculation", formalism),
+        ("Q-path", qpath_summary),
+        ("exchange V_Q", exch_desc),
+        ("direct W", direct_desc),
+        ("solver", solver_desc),
+        ("energies", energies_desc),
+    ]
+
+
+def exb_parameter_rows(args, *, source) -> list[ParameterRow]:
+    """Compact 3-column PARAMETERS rows for ``bse.exciton_bands``."""
+    full_bse = bool(getattr(args, "full_bse", False))
+    full_solver = str(getattr(args, "full_solver", "davidson"))
+    is_dense = full_bse and full_solver == "dense"
+    vq_mode = str(getattr(args, "vq_mode", "interp"))
+    rows: list[ParameterRow] = [
+        ParameterRow("band_window", f"{int(args.n_val)}v x {int(args.n_cond)}c",
+                     source("number_val_bands_fine", "number_cond_bands_fine")),
+        ParameterRow("number_eigenvalues", str(int(args.n_eig)), source("number_eigenvalues")),
+        ParameterRow("--vq-mode", vq_mode, source("--vq-mode")),
+        ParameterRow("full_bse", "on" if full_bse else "off (TDA)", source("full_bse")),
+    ]
+    if is_dense:
+        rows.append(ParameterRow("full_bse_solver", "dense", source("full_bse_solver")))
+    else:
+        rows.append(ParameterRow(
+            "solver", "sp_davidson" if full_bse else str(args.solver),
+            source("full_bse_solver") if full_bse else source("solver"),
+        ))
+        rows.append(ParameterRow(
+            "davidson_tol_mev", f"{float(args.davidson_tol_mev):g} meV",
+            source("davidson_tol_mev"),
+        ))
+        rows.append(ParameterRow(
+            "davidson_precond", str(getattr(args, "davidson_precond", "exact")),
+            source("davidson_precond"),
+        ))
+        if getattr(args, "max_iter", None) is not None:
+            rows.append(ParameterRow(
+                "solver_max_iter", str(int(args.max_iter)), source("solver_max_iter"),
+            ))
+        if full_bse:
+            rows.append(ParameterRow(
+                "full_bse_instability", str(args.full_instability),
+                source("full_bse_instability"),
+            ))
+    if getattr(args, "w_coarse_grid", None):
+        rows.append(ParameterRow("--w-coarse-grid", str(args.w_coarse_grid),
+                                 source("--w-coarse-grid")))
+    rows.append(ParameterRow("--q-per-segment", str(int(args.q_per_segment)),
+                             source("--q-per-segment")))
+    tol_mev = float(getattr(args, "degeneracy_tol_ry", 0.0)) * RYD_TO_EV * 1.0e3
+    rows.append(ParameterRow(
+        "band_degeneracy", f"{args.band_degeneracy} ({tol_mev:.2f} meV)",
+        source("band_degeneracy", "degeneracy_check_override"),
+    ))
+    if vq_mode == "refit":
+        rows.append(ParameterRow("--refit-window", str(args.refit_window),
+                                 source("--refit-window")))
+        rows.append(ParameterRow("--cert-grade", str(args.cert_grade),
+                                 source("--cert-grade")))
+    return rows
+
+
 # ── exciton bands ────────────────────────────────────────────────────────────
 def path_node_lines(Qpath, node_idx, node_labels) -> list[str]:
-    """The labelled Q-path nodes, one line each (a stage row's table)."""
+    """The high-symmetry Q-path points, one line each (a stage row's table)."""
     points = np.asarray(Qpath, dtype=np.float64)
     lines = []
-    for inode, (idx, label) in enumerate(zip(node_idx, node_labels), start=1):
+    for ipoint, (idx, label) in enumerate(zip(node_idx, node_labels), start=1):
         q = points[int(idx)] + 0.0
         q[np.abs(q) < 5e-6] = 0.0
-        lines.append(f"N{inode:02d}  {label or '-':>3}  Q = ({q[0]: .5f} {q[1]: .5f} "
-                     f"{q[2]: .5f})  path index {int(idx) + 1}")
+        lines.append(f"Q{ipoint:02d}  {label or '-':>3}  Q = ({q[0]: .5f} {q[1]: .5f} "
+                     f"{q[2]: .5f})  index {int(idx) + 1}")
     return lines
 
 
 def exciton_band_table(path_ev, Qpath, node_idx, node_labels, *,
                        max_rows: int = PATH_ROWS_MAX,
                        shown: int = PATH_LEVELS_SHOWN) -> list[str]:
-    """One row per path point (or per labelled node on a long path): the
+    """One row per path point (or per high-symmetry point on a long path): the
     point, its label and its lowest exciton levels in eV."""
     levels = np.atleast_2d(np.asarray(path_ev, dtype=np.float64))
     points = np.asarray(Qpath, dtype=np.float64)
@@ -214,40 +520,50 @@ def exciton_band_table(path_ev, Qpath, node_idx, node_labels, *,
     rows = (range(n_q) if n_q <= max_rows
             else sorted(labels) or range(min(n_q, max_rows)))
     width = min(n_eig, shown)
-    head = (f"  {'iQ':>4}  {'':>3}  {'Qx':>8} {'Qy':>8} {'Qz':>8}   "
+    head = (f"  {'iQ':>4} {'':>3} {'Qx':>8} {'Qy':>8} {'Qz':>8}  "
             + "".join(f"{'E_' + str(j + 1):>10}" for j in range(width))
-            + ("   ..." if n_eig > width else "") + "   (eV)")
+            + (" .." if n_eig > width else "") + " (eV)")
     lines = [head]
     for iq in rows:
         q = points[iq] + 0.0
         q[np.abs(q) < 5e-6] = 0.0
-        lines.append(f"  {iq + 1:>4}  {labels.get(iq, ''):>3}  {q[0]:8.5f} {q[1]:8.5f} "
-                     f"{q[2]:8.5f}   " + "".join(f"{v:10.5f}" for v in levels[iq, :width]))
+        lines.append(f"  {iq + 1:>4} {labels.get(iq, ''):>3} {q[0]:8.5f} {q[1]:8.5f} "
+                     f"{q[2]:8.5f}  " + "".join(f"{v:10.5f}" for v in levels[iq, :width]))
     if n_q > max_rows:
-        lines.append(f"  [labelled nodes only; all {n_q} path points are in the .dat file]")
+        lines.append(f"  [high-symmetry points only; all {n_q} path points are in the .dat file]")
     return lines
 
 
 def exciton_band_results_lines(path_ev, Qpath, node_idx, node_labels, *,
                                hermiticity: str,
-                               certificate: str, files: str) -> list[str]:
-    """The exciton-band RESULTS block: the per-Q table, then the lowest level,
-    the energy range, the alpha-Hermiticity verdict, the refit certificate
-    and the files written."""
+                               certificate: str | None, files: str,
+                               band_window: str | None = None) -> list[str]:
+    """The exciton-band RESULTS block: the per-Q table, lowest level,
+    dispersion bandwidth, Hermiticity, optional refit check, and outputs."""
     levels = np.atleast_2d(np.asarray(path_ev, dtype=np.float64))
     n_q, n_eig = levels.shape
     labels = {int(i): (lbl or "") for i, lbl in zip(node_idx, node_labels)}
     iq, _ = np.unravel_index(int(np.argmin(levels)), levels.shape)
     where = labels.get(int(iq)) or f"iQ {int(iq) + 1}"
+    e1 = levels[:, 0]
+    iq_max = int(np.argmax(e1))
+    where_max = labels.get(iq_max) or f"iQ {iq_max + 1}"
+    bw_ev = float(e1[iq_max] - e1[int(np.argmin(e1))])
     rows = [
         ("levels", f"{n_eig} per Q at {n_q} path points"),
+    ]
+    if band_window:
+        rows.append(("band window", band_window))
+    rows.extend([
         ("lowest E_S", f"{float(levels.min()):.5f} eV at {where}"
                        + (f" (iQ {int(iq) + 1})" if labels.get(int(iq)) else "")),
+        ("S1 bandwidth", f"{bw_ev:.5f} eV (max {float(e1[iq_max]):.5f} eV at {where_max})"),
         ("energy range", f"{float(levels.min()):.5f} .. {float(levels.max()):.5f} eV"),
         ("Hermiticity", hermiticity),
-        ("refit check", certificate),
-        ("written", files),
-    ]
+    ])
+    if certificate and not str(certificate).strip().lower().startswith("not applicable"):
+        rows.append(("refit check", str(certificate)))
+    rows.append(("written", files))
     return results_lines(rows, table=exciton_band_table(
         levels, Qpath, node_idx, node_labels))
 
@@ -261,7 +577,13 @@ __all__ = [
     "broadening_text",
     "brightest_lines",
     "brightest_states",
+    "bse_htransform_card_details",
+    "bse_method_rows",
     "bse_results_lines",
+    "deck_flag_rows",
+    "emit_bse_htransform_card",
+    "exb_method_rows",
+    "exb_parameter_rows",
     "exciton_band_results_lines",
     "exciton_band_table",
     "exciton_energy_lines",
@@ -270,6 +592,7 @@ __all__ = [
     "locality_rows",
     "oscillator_lines",
     "path_node_lines",
+    "qpath_label_string",
     "spectrum_rows",
     "window_direct_gap",
 ]

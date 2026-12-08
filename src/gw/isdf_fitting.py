@@ -12,7 +12,7 @@ import jax.experimental.multihost_utils  # noqa: F401  (sync_global_devices)
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from common import Meta
-from common.log import block, get_logger, message
+from common.log import get_logger, message
 
 log = get_logger(__name__)
 
@@ -149,6 +149,7 @@ def _fit_mubatch(
     mu_basis, gvec_components, scratch_dir, print_fn, defer_zeta_write=False,
     precompiled_route_g=None, precomputed_tables=None,
     precompile_n_keep=None, precompile_sym=None,
+    charge_rank_text=None,
 ):
     """The μ-batch fit: Z^{μ_L}_q(G) of every channel by batches, C⁻¹ on the sphere.
 
@@ -413,9 +414,14 @@ def _fit_mubatch(
 
     log.debug(_host_mem("fit start"))
     from common.progress import LoopProgress
-    progress = LoopProgress(n_batch, title="zeta fitting",
-                            item_name="μ-batch",
-                            max_updates=min(n_batch, 20)).start()
+    _fit_title = (
+        "ISDF basis fit zeta_q,mu(G)"
+        if tuple(vertices) == (0,) else
+        f"ISDF transverse basis fit zeta_q,mu(G) (mu_L={','.join(str(v) for v in vertices)})"
+    )
+    progress = LoopProgress(n_batch, title=_fit_title,
+                            item_name="mu-batch",
+                            max_updates=min(n_batch, 10)).start()
     t_batch = 0.0
     n_run = 0
 
@@ -495,7 +501,8 @@ def _fit_mubatch(
                 log.debug(f"[mubatch_dbg] batch={beta + 1}/{n_batch} "
                          f"{1e3 * (time.perf_counter() - t0):.0f}ms "
                          f"write_total={sum(st.t_write for st in stores):.2f}s")
-    progress.finish()
+    _fit_details = (("effective rank", charge_rank_text),) if charge_rank_text else ()
+    progress.finish(details=_fit_details)
     cbar = None
     log.debug(_host_mem("pre-V_q (Z store full)"))
     log.debug(f"  μ-batch timing: {n_run} batches {t_batch:.2f}s (store write incl. "
@@ -526,6 +533,14 @@ def _fit_mubatch(
                 # Persist the very ζ tiles that the first V pass contracts;
                 # a separately compiled C+ application need not round alike.
                 zeta_g.pending_file = {"complete": False, "provenance": None}
+            else:
+                from common.production_report import emit_file_written
+                emit_file_written(
+                    os.path.basename(ch.output_file),
+                    os.path.abspath(ch.output_file),
+                    elapsed_s=time.perf_counter() - t_w,
+                    dims=f"n_q = {Q}, n_mu = {int(meta.n_rmu)}, n_gvec = {ngkmax}",
+                )
             log.debug(f"  μ-batch ζ file (μ_L={ch.vertex}) prepared in "
                      f"{time.perf_counter() - t_w:.2f}s")
         log.debug(store.receipt())
@@ -1004,6 +1019,10 @@ def fit_zeta_to_h5(
         from .gw_init import check_zstore_host_ram
         check_zstore_host_ram(float(mubatch_plan.store_bytes))
 
+    _charge_rank_text = None
+    if _charge_rank is not None:
+        from isdf import cplus
+        _charge_rank_text = cplus.rank_text(_charge_rank)
     t_mb0 = time.perf_counter()
     zetas, n_run, n_total = _fit_mubatch(
         wfn=wfn, meta=meta, centroid_indices=centroid_indices,
@@ -1023,10 +1042,8 @@ def fit_zeta_to_h5(
         precompiled_route_g=_precompiled_route_g,
         precomputed_tables=_precomputed_tables,
         precompile_n_keep=_precompile_n_keep,
-        precompile_sym=sym)
-    if _charge_rank is not None:
-        from isdf import cplus
-        log.info(cplus.rank_text(_charge_rank), extra=block("isdf", label="zeta rank"))
+        precompile_sym=sym,
+        charge_rank_text=_charge_rank_text)
     # ``isdf_header/zeta_is_done`` is the file's own claim that the writer
     # finished.
     for ch in channels:

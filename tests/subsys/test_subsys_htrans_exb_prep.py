@@ -277,7 +277,8 @@ def test_htransform_svqb_ws_fft_q_local_parseval_and_galerkin_cache(mesh2x2, tmp
     recs = [{"name": n_, "inclusive": v_} for n_, v_ in [("ht.ws_code_table", 0.15), ("ht.kpath_prep", 0.12), ("ht.kpath_loop", 0.50)]]
     with patch("common.production_report.ProductionReport.timings", lambda self, st, wall: buf.extend(st)):
         rep_h.timings(recs, wall=0.77)
-    assert dict(buf)["WS code table"] == pytest.approx(0.15) and dict(buf)["path prep"] == pytest.approx(0.12)
+    by_label = {r[0]: r[1] for r in buf}
+    assert by_label["Wigner-Seitz pair table"] == pytest.approx(0.15) and by_label["k-path route setup"] == pytest.approx(0.12)
 
 
 # ---------------------------------------------------------------------------
