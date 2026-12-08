@@ -885,7 +885,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                 args, wfn, sym, mesh,
                 windows=prune_band_ranges(args, n_val, n_cond)[:2],
                 deck=getattr(args, "sigma_deck", None))
-            if kept_bands is not None:
+            if kept_bands is not None and kept_bands.mixer is not None:
                 weight_kw["band_sink"] = kept_bands.mixer
     with timing.section("setup.weight"):
         if density_start:

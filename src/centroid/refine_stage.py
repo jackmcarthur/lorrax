@@ -706,25 +706,76 @@ class FaceBands:
                 f"occupied right bands, exact; read as {self.intake}")
 
 
-def file_holds_full_grid(wfn, sym, kvecs_full, cells_full) -> bool:
-    """Whether the file stores every k of the full grid as the refinement uses it, so that raw rows can be read
-    band-sharded without unfolding: as many rows as full-zone k, every full-zone k its own row under the first
-    (identity) operation, and the raw rows' k and G lists equal to the full-zone ones slot by slot.
+FULL_GRID_K_TOL = 1e-6          # a file row is a k of the grid when they agree to this, up to a reciprocal vector
 
-    ``kvecs_full (n_k, 3)`` and ``cells_full (n_k, n_G)``: ``wfn.kvecs`` and ``wfn.box_index`` of ``"full_bz"``.
+
+def full_grid_rows(wfn, sym, kvecs_full, cells_full, fft_grid=None):
+    """The file row that holds each k of the full grid, when the file stores the whole grid: ``(rows (n_k,)
+    int64, None)``; otherwise ``(None, why)`` with the condition that failed (one phrase, for the log).
+
+    Raw rows can be read band-sharded, without unfolding, when
+    * the file has as many k rows as the grid has k;
+    * the symmetry maps reach every k of the grid from one row by the first (identity) operation:
+      ``sym.sym_idx_k`` all 0 and ``sym.irr_idx_k`` a permutation of the rows.  The symmetry service lists the
+      grid in its own order (the last index fastest) whatever the order of the file, so the permutation is
+      the identity only for a file written in that order;
+    * row ``rows[i]`` is k ``i`` up to a reciprocal vector (a file may write 2/3 as -1/3), within
+      ``FULL_GRID_K_TOL``;
+    * its coefficients are those of k ``i`` slot by slot: the same live slots, and plane-wave lists that are
+      equal, or that differ by that one reciprocal vector (the loader then relabels the cells of the row and
+      keeps its slots, so the coefficients of the row serve unchanged with the grid's tables).
+
+    ``kvecs_full (n_k, 3)`` and ``cells_full (n_k, n_G)``: ``wfn.kvecs`` and ``wfn.box_index`` of ``"full_bz"``;
+    ``fft_grid``: the FFT box (``wfn.fft_grid`` when not given), read only for a row written outside the zone.
+    Host tables only: the same answer on every process.
     """
     irr, op = getattr(sym, "irr_idx_k", None), getattr(sym, "sym_idx_k", None)
     nk = int(len(kvecs_full))
-    if irr is None or op is None or int(getattr(wfn, "nkpts", -1)) != nk:
-        return False
-    if not (np.array_equal(np.asarray(irr, dtype=np.int64), np.arange(nk))
-            and np.all(np.asarray(op, dtype=np.int64) == 0)):
-        return False
+    n_file = int(getattr(wfn, "nkpts", -1))
+    if irr is None or op is None:
+        return None, "the symmetry maps name no file row for the k of the grid"
+    if n_file != nk:
+        return None, f"the file stores {n_file} k for the {nk} k of the grid"
+    rows = np.asarray(irr, dtype=np.int64).reshape(-1)
+    if (len(rows) != nk or not np.array_equal(np.sort(rows), np.arange(nk))
+            or np.any(np.asarray(op, dtype=np.int64) != 0)):
+        return None, (f"the symmetry maps reach the {nk} k of the grid from {len(np.unique(rows))} rows of the "
+                      "file by operations of the crystal")
     from wfn_loader import IBZRows
     raw = IBZRows(tuple(range(nk)))
     k_raw = np.asarray(wfn.kvecs(k=raw), dtype=np.float64)
-    return bool(k_raw.shape == np.shape(kvecs_full) and np.allclose(k_raw, kvecs_full, rtol=0.0, atol=1e-9)
-                and np.array_equal(np.asarray(wfn.box_index(k=raw)), np.asarray(cells_full)))
+    cells_raw = np.asarray(wfn.box_index(k=raw))
+    cells_full = np.asarray(cells_full)
+    if k_raw.shape != np.shape(kvecs_full) or cells_raw.shape != cells_full.shape:
+        return None, "the file's k and plane-wave tables have other shapes than the grid's"
+    off = k_raw[rows] - np.asarray(kvecs_full, dtype=np.float64)
+    shift = np.rint(off)
+    miss = np.abs(off - shift).max(axis=1)
+    if miss.max() > FULL_GRID_K_TOL:
+        i = int(np.argmax(miss))
+        return None, (f"row {int(rows[i])} of the file is not k {i} of the grid (they differ by {miss[i]:.1e} "
+                      "of a reciprocal vector)")
+    cells_raw = cells_raw[rows]
+    if not np.array_equal(cells_raw, cells_full):
+        grid = fft_grid if fft_grid is not None else getattr(wfn, "fft_grid", None)
+        same = False
+        if grid is not None and np.any(shift != 0.0):
+            from common.gvec_fft_box import box_cells_to_miller
+            n = np.asarray([int(v) for v in np.asarray(grid).reshape(-1)[:3]], dtype=np.int64)
+            m_full, live_full = box_cells_to_miller(cells_full, tuple(int(v) for v in n))
+            m_raw, live_raw = box_cells_to_miller(cells_raw, tuple(int(v) for v in n))
+            if np.array_equal(live_full, live_raw):
+                moved = (np.asarray(m_full, dtype=np.int64) - np.asarray(m_raw, dtype=np.int64)
+                         - shift.astype(np.int64)[:, None, :]) % n
+                same = not np.any(moved[np.asarray(live_full, dtype=bool)])
+        if not same:
+            return None, "the plane-wave lists of the file's rows are not those of the grid's k slot by slot"
+    return rows, None
+
+
+def file_holds_full_grid(wfn, sym, kvecs_full, cells_full) -> bool:
+    """Whether the file stores every k of the full grid as raw rows (:func:`full_grid_rows` finds them)."""
+    return full_grid_rows(wfn, sym, kvecs_full, cells_full)[0] is not None
 
 
 @dataclass
@@ -754,6 +805,7 @@ class KeptBands:
     right_rel: tuple
     n_occ_rel: int
     seed: int
+    declined: str | None = None         # why nothing is kept (``mixer`` is then ``None`` from the start)
 
     def take(self, *, hull, left_rel, right_rel, n_occ_rel, seed, blocks, bands):
         """``(carried, n_sketch, exact_at, text)`` for the sketch ``blocks`` (``refine_sketch.sketch_plan``) and
@@ -768,7 +820,7 @@ class KeptBands:
 
         mixer, self.mixer = self.mixer, None
         if mixer is None:
-            return None, 0, 0, "they were taken before"
+            return None, 0, 0, (self.declined or "they were taken before")
         mine = (self.hull, self.left_rel, self.right_rel, self.n_occ_rel, self.seed)
         theirs = (tuple(int(v) for v in hull), tuple(int(v) for v in left_rel), tuple(int(v) for v in right_rel),
                   int(n_occ_rel), int(seed))
@@ -804,12 +856,15 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck) -> KeptBands | None:
     refinement then reads the file itself, as before).
 
     ``None``, with no device program and nothing else done, unless ``--refine-step face``; and on the face
-    step when the file does not hold the full grid as raw rows (:func:`file_holds_full_grid`: the intake then
-    reads each process its own k, unfolded), or when the kept bands would pass
-    ``refine_sketch.KEEP_HOST_BYTES`` on a process's host.  A k chunk of the sweep whose kept bands pass
-    ``min(refine_sketch.KEEP_DEVICE_BYTES, FACE_KEEP_FRACTION of a card)`` on a device makes the mixer decline
-    during the sweep.  ``windows`` as :func:`refine_selection`.  Host tables only: the same answer on every
-    process, so every process runs the same device programs in the sweep.
+    step when the file does not hold the full grid as raw rows (:func:`full_grid_rows`: the intake then reads
+    each process its own k, unfolded, and the ``band sketch`` line says which condition failed).  When the
+    kept bands would pass ``refine_sketch.KEEP_HOST_BYTES`` on a process's host, a :class:`KeptBands` without
+    a mixer is returned: nothing is kept, and its ``declined`` is the reason the line gives.  A k chunk of the
+    sweep whose kept bands pass ``min(refine_sketch.KEEP_DEVICE_BYTES, FACE_KEEP_FRACTION of a card)`` on a
+    device makes the mixer decline during the sweep.  The sweep shows the mixer FILE rows; the mixer files
+    them under the k of the grid each one holds (``row_slots``).  ``windows`` as :func:`refine_selection`.
+    Host tables only: the same answer on every process, so every process runs the same device programs in
+    the sweep.
     """
     if refine_step(args) != "face":
         return None
@@ -821,7 +876,8 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck) -> KeptBands | None:
     n_occ = occupied_count(wfn.occs)
     left_rel, right_rel, n_occ_rel = (l0 - h0, l1 - h0), (r0 - h0, r1 - h0), n_occ - h0
     kvecs_full = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
-    if not file_holds_full_grid(wfn, sym, kvecs_full, np.asarray(wfn.box_index(k="full_bz"))):
+    rows, _ = full_grid_rows(wfn, sym, kvecs_full, np.asarray(wfn.box_index(k="full_bz")))
+    if rows is None:
         return None
     asked = parse_sketch(getattr(args, "refine_sketch", None))
     sizes = (SKETCH_KEPT, SKETCH_KEPT, 2 * SKETCH_KEPT) if asked is None else asked
@@ -831,12 +887,18 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck) -> KeptBands | None:
     bands = np.concatenate([judged, occupied])
     limit = _device_limit(deck)
     on_device = float(KEEP_DEVICE_BYTES) if not limit else min(float(KEEP_DEVICE_BYTES), FACE_KEEP_FRACTION * limit)
+    slot_of_row = np.empty(len(rows), dtype=np.int64)
+    slot_of_row[rows] = np.arange(len(rows))                # the k of the grid that each file row holds
     mixer = ChunkMixer(carried_rows(blocks, h1 - h0, bands), h0, len(kvecs_full), int(wfn.nspinor),
-                       int(wfn.ngkmax), mesh, device_bytes=on_device)
-    if mixer.host_bytes > KEEP_HOST_BYTES:
-        return None
-    return KeptBands(mixer=mixer, blocks=blocks, sizes=tuple(int(v) for v in sizes), bands=bands, hull=(h0, h1),
+                       int(wfn.ngkmax), mesh, device_bytes=on_device,
+                       row_slots=None if np.array_equal(slot_of_row, np.arange(len(rows))) else slot_of_row)
+    kept = KeptBands(mixer=mixer, blocks=blocks, sizes=tuple(int(v) for v in sizes), bands=bands, hull=(h0, h1),
                      left_rel=left_rel, right_rel=right_rel, n_occ_rel=int(n_occ_rel), seed=int(args.seed))
+    if mixer.host_bytes > KEEP_HOST_BYTES:
+        kept.mixer = None
+        kept.declined = (f"they would take {mixer.host_bytes / 2.0 ** 30:.1f} GiB on the host of every process, "
+                         f"above the {KEEP_HOST_BYTES / 2.0 ** 30:.0f} GiB kept")
+    return kept
 
 
 def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kvecs_full, cells, n_points,
@@ -854,11 +916,13 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     Intake, never the whole window on a process:
     * ``kept`` (:class:`KeptBands`, from :func:`keep_face_bands`) when the weight sweep mixed the bands and
       the sketch wanted is a part of the kept one: nothing is read;
-    * a file that holds the full grid: band chunks read band-sharded on the devices
-      (``wfn.load(..., sharding=band_sphere_spec())`` of raw rows) and mixed there (``mix_band_chunks``);
+    * a file that holds the full grid (:func:`full_grid_rows`, in any row order): band chunks read
+      band-sharded on the devices (``wfn.load(..., sharding=band_sphere_spec())`` of raw rows) and mixed there
+      (``mix_band_chunks``);
     * a file that needs unfolding: each process reads the window of its own k, one k at a time
       (``wfn.load_process_local``, unfolded by the loader), mixes it on its device, and the carried bands cross
-      between processes on the devices (``spread_mixed``).
+      between processes on the devices (``spread_mixed``); the line says which condition of the full grid
+      the file misses.
     """
     from .refine_sketch import (carried_rows, default_sketch, exact_bands, mix_band_chunks, parse_sketch,
                                 sketch_plan, spread_mixed)
@@ -887,9 +951,10 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
             raise ValueError(f"the kept bands were narrowed to {n_narrow} rows for a band axis of {n_sk}")
         else:
             intake = text
+    file_rows, why_unfolded = (None, None) if carried is not None else full_grid_rows(wfn, sym, kvecs_full, cells)
     if carried is not None:
         pass
-    elif file_holds_full_grid(wfn, sym, kvecs_full, cells):
+    elif file_rows is not None:
         from common.wfn_layout import band_sphere_spec
         from wfn_loader import IBZRows
         spec = band_sphere_spec()
@@ -897,14 +962,15 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
         def load(lo, hi, rows):
             return wfn.load(bands=(int(lo), int(hi)), k=IBZRows(tuple(int(r) for r in rows)), sharding=spec)
 
-        carried = mix_band_chunks(load, carried_rows(blocks, h1 - h0, bands), h0, range(nk), ns, ng, mesh)
+        carried = mix_band_chunks(load, carried_rows(blocks, h1 - h0, bands), h0, file_rows, ns, ng, mesh)
         intake = "band-sharded chunks of the file, mixed on the devices" + not_kept
     else:
         def load_k(k):
             return _load_host_free_dev(wfn, bands=(h0, h1), k=[int(k)])[0]
 
         carried = spread_mixed(load_k, blocks, bands, nk, (h1 - h0, ns, ng), mesh)
-        intake = "each process the window of its own k (unfolded by the loader), mixed on its device" + not_kept
+        intake = ("each process the window of its own k (unfolded by the loader), mixed on its device"
+                  + f" ({why_unfolded})" + not_kept)
 
     def read_sketch(k):
         return carried[int(k), :n_sk]

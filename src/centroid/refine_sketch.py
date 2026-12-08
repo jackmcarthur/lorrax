@@ -364,7 +364,9 @@ class ChunkMixer:
     process.  Every process runs the same calls with the same shapes.
 
     ``m_rows (n_rows, n_band)`` complex128 (:func:`carried_rows`); ``band0`` the file band of its first column;
-    ``n_k`` the k of the output.  ``strict`` (the intake): a chunk of the wrong shape raises.  Otherwise (a
+    ``n_k`` the k of the output.  ``row_slots (n_k,)`` (a foreign loop that names FILE rows, whose order is not
+    the grid's): the output k of each file row; :meth:`begin` then takes file rows.  ``strict`` (the intake): a
+    chunk of the wrong shape raises.  Otherwise (a
     foreign loop) anything that would leave the sums wrong or too large sets :attr:`declined` (a phrase), frees
     what was held and turns every later call into nothing, and :meth:`result` is ``None``: a chunk of the wrong
     shape; a k or a band shown twice; a band of the window never shown; a k never shown; a k chunk whose kept
@@ -373,7 +375,8 @@ class ChunkMixer:
     """
 
     def __init__(self, m_rows, band0: int, n_k: int, n_s: int, n_g: int, mesh, *, strict: bool = False,
-                 device_bytes: float | None = None):
+                 device_bytes: float | None = None, row_slots=None):
+        self.row_slots = None if row_slots is None else np.asarray(row_slots, dtype=np.int64)
         self.m_rows = np.asarray(m_rows, dtype=np.complex128)
         self.n_rows, self.n_band = (int(v) for v in self.m_rows.shape)
         self.band0, self.n_k, self.n_s, self.n_g = int(band0), int(n_k), int(n_s), int(n_g)
@@ -397,13 +400,18 @@ class ChunkMixer:
         self._open, self.out, self.declined = None, None, str(why)
 
     def begin(self, slots) -> None:
-        """Start a k chunk; ``slots``: the output k of each of its rows, in the order the chunks will hold them."""
+        """Start a k chunk; ``slots``: the output k of each of its rows, in the order the chunks will hold them
+        (with ``row_slots``: the file rows of the chunk, filed under the k each one holds)."""
         if self.declined is not None:
             return
         t0 = time.perf_counter()
         slots = [int(s) for s in slots]
         if self._open is not None:
             return self._decline("a k chunk was started before the last one ended")
+        if self.row_slots is not None:
+            if not slots or min(slots) < 0 or max(slots) >= len(self.row_slots):
+                return self._decline(f"file rows {slots} are outside the {len(self.row_slots)} rows of the file")
+            slots = [int(self.row_slots[s]) for s in slots]
         if not slots or len(set(slots)) != len(slots) or min(slots) < 0 or max(slots) >= self.n_k \
                 or self._done[slots].any():
             return self._decline(f"k rows {slots} are outside the {self.n_k} k of the grid or were read twice")
