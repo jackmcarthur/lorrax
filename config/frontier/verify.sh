@@ -57,5 +57,5 @@ srun -N1 -n1 -c7 --threads-per-core=1 --cpu-bind=cores --exclusive \
 # The GPU request supplies Slurm's per_task binding, one GCD per rank.
 srun -N1 -n4 -c7 --threads-per-core=1 --cpu-bind=cores --exclusive \
     --gpus-per-task=1 env JAX_PLATFORMS=rocm \
-    "$VIRTUAL_ENV/bin/python" -u "$LORRAX_ROOT/tests/test_fourier_plan_xla_gate.py"
+    "$VIRTUAL_ENV/bin/python" -u "$LORRAX_ROOT/tests/gates/test_fourier_plan_xla_gate.py"
 echo "[frontier verify] PASS: artifact checks, pinned host FFTW and P4 GPU transforms."

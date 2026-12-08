@@ -456,3 +456,66 @@ def test_contract_v_face_releases_fit_factor_before_tail_unpack(monkeypatch):
     assert V_out.shape == (Q, basis.n_canonical, basis.n_canonical)
     assert observed_l_q_during_tail == [None], (
         "Expected self.L_q to be retired (None) BEFORE tail[0](V) unpack executes")
+
+
+def test_gslot_face_kernel_balanced_tiles_avoid_prime_cliff():
+    """Balanced centroid tiling avoids prime-factor mu_t collapse and matches un-tiled DFT to 1e-12."""
+    from common import psi_G_store as pgs
+    from common.wfn_layout import PSI_MUNT_ACC_SPEC, PSI_NMU_ACC_SPEC
+
+    # 1. Analytic check on CrI3 b3100 U1 dimensions: mu_pad = 14408 = 8 * 1801 (1801 prime).
+    mu_pad_big, ngk_l_big, tile_bytes = 14408, 19134, 256 * 2**20
+    mu_t_max = max(1, min(mu_pad_big, int(tile_bytes) // (16 * ngk_l_big)))
+    n_t = (mu_pad_big + mu_t_max - 1) // mu_t_max
+    mu_t_bal = (mu_pad_big + n_t - 1) // n_t
+    assert mu_t_max == 876 and n_t == 17 and mu_t_bal == 848, (mu_t_max, n_t, mu_t_bal)
+
+    # 2. Live virtual-P4 execution parity: prime-factored mu_pad = 44 (= 4 * 11) with mu_t = 16
+    #    (3 tiles -> mu_tile_pad = 48, 4 inert zero-weight tail cols) vs single-tile mu_t = 44.
+    mesh = _mesh(2)
+    fft_grid = (8, 8, 8)
+    nk, bc_w, ns, ngk_c = 2, 4, 1, 16
+    mu_pad, n_rmu = 44, 42
+    rng = np.random.default_rng(2026)
+    psi_np = (rng.standard_normal((nk, bc_w, ns, ngk_c))
+              + 1j * rng.standard_normal((nk, bc_w, ns, ngk_c))).astype(np.complex128)
+    sidx_np = np.stack([rng.choice(512, size=ngk_c, replace=False).astype(np.int32)
+                        for _ in range(nk)], axis=0)
+    kvecs_np = np.array([[0.0, 0.0, 0.0], [0.25, -0.25, 0.0]], dtype=np.float64)
+    cidx_np = np.stack([
+        rng.integers(0, 8, size=n_rmu, dtype=np.int32),
+        rng.integers(0, 8, size=n_rmu, dtype=np.int32),
+        rng.integers(0, 8, size=n_rmu, dtype=np.int32),
+    ], axis=1)
+
+    rep = NamedSharding(mesh, P())
+    psi_d = jax.device_put(psi_np, NamedSharding(mesh, P(None, ("x", "y"), None, None)))
+    sidx_d = jax.device_put(sidx_np, rep)
+    kvecs_d = jax.device_put(kvecs_np, rep)
+    b0_d = jax.device_put(np.int32(0), rep)
+
+    def _run(mu_t: int):
+        n_tiles = (mu_pad + mu_t - 1) // mu_t
+        tile_pad = n_tiles * mu_t
+        r_mu = np.zeros((tile_pad, 3), dtype=np.int32)
+        r_mu[:n_rmu] = cidx_np
+        w_mu = np.zeros((tile_pad,), dtype=np.float64)
+        w_mu[:n_rmu] = 1.0
+        ay = jax.device_put(
+            np.zeros((nk, bc_w, ns, mu_pad), np.complex128), NamedSharding(mesh, PSI_NMU_ACC_SPEC))
+        ax = jax.device_put(
+            np.zeros((nk, bc_w, ns, mu_pad), np.complex128), NamedSharding(mesh, PSI_MUNT_ACC_SPEC))
+        kern = pgs._gslot_face_kernel(
+            mesh, fft_grid, nk, bc_w, ns, ngk_c,
+            families=((mu_pad, mu_t, ns, ns, fft_grid),), ngk_in=ngk_c)
+        g_out, ay_out, ax_out = kern(
+            psi_d, sidx_d, kvecs_d, b0_d,
+            jax.device_put(r_mu, rep), jax.device_put(w_mu, rep), ay, ax)
+        return np.asarray(g_out), np.asarray(ay_out), np.asarray(ax_out)
+
+    g_ref, ay_ref, ax_ref = _run(mu_pad)
+    g_bal, ay_bal, ax_bal = _run(16)
+    np.testing.assert_allclose(g_bal, g_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ay_bal, ay_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(ax_bal, ax_ref, rtol=1e-12, atol=1e-12)
+

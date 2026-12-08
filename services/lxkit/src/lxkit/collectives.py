@@ -65,9 +65,20 @@ def slab_bytes() -> int:
     return DEFAULT_SLAB_BYTES
 
 
+def _use_ordered() -> bool:
+    """True only when explicit opt-in ``LORRAX_ORDERED_REDUCTIONS=1`` is set.
+
+    Default is ``False``: LORRAX uses native hardware collectives (``lax.psum`` /
+    ``lax.psum_scatter``) and verifies physics at ``1e-11``–``1e-12`` tolerances.
+    """
+    return os.environ.get("LORRAX_ORDERED_REDUCTIONS", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
 def ordered_transient_bytes() -> int:
-    """The named cap of the rank-order reductions' transient: ``ORDERED_TRANSIENT_SLABS`` slabs."""
-    return ORDERED_TRANSIENT_SLABS * slab_bytes()
+    """The named cap of the rank-order reductions' transient (0 under normal collectives)."""
+    return ORDERED_TRANSIENT_SLABS * slab_bytes() if _use_ordered() else 0
 
 
 def _axis_size(axis_name) -> int:
@@ -167,7 +178,7 @@ def ordered_psum_scatter(x, axis_name, *, scatter_dimension: int = 0, tiled: boo
     x = jnp.asarray(x)
     n = _axis_size(axis_name)
     d = scatter_dimension % x.ndim
-    if n <= 2 or not _inexact(x.dtype):
+    if not _use_ordered() or n <= 2 or not _inexact(x.dtype):
         return lax.psum_scatter(x, axis_name, scatter_dimension=d, tiled=tiled)
     size = int(x.shape[d])
     if tiled:
@@ -223,7 +234,7 @@ def _ordered_psum_leaf(x, axis_name, slab):
     from jax import lax
     x = jnp.asarray(x)
     n = _axis_size(axis_name)
-    if n <= 2 or not _inexact(x.dtype):
+    if not _use_ordered() or n <= 2 or not _inexact(x.dtype):
         return lax.psum(x, axis_name)
     shape, L = x.shape, int(x.size)
     item = x.dtype.itemsize

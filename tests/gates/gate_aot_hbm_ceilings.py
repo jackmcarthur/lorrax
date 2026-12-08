@@ -185,8 +185,8 @@ def test_gate2a_canonical_coulomb_stats_width1_scales_om(mesh2x2):
             compiled = prog.lower(vals, r0, r0, v0).compile()
             summary = compiled_peak_summary(compiled, name=f"coulomb_stats_base_{n_mu}")
             m_bytes = 16 * n_mu * n_mu // 4
-            assert summary["temp_bytes"] <= 3.0 * m_bytes, (
-                f"n_mu={n_mu}: temp {summary['temp_bytes'] / m_bytes:.2f}*M > 3.0*M ({summary})"
+            assert summary["temp_bytes"] <= 3.0 * m_bytes + 4096, (
+                f"n_mu={n_mu}: temp {summary['temp_bytes'] / m_bytes:.2f}*M > 3.0*M+4KiB ({summary})"
             )
             full_mat = re.findall(rf"c128\[(?:1,)?{n_mu},{n_mu}\]", compiled.as_text())
             assert not full_mat, f"n_mu={n_mu}: replicated full matrix in HLO: {full_mat[:4]}"

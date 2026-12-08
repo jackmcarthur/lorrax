@@ -1528,6 +1528,8 @@ def test_cusolvermp_batched_solve_lu_caches_cap_agreement():
 
 def test_lxkit_ordered_psum_zero_dummy_allreduce_and_64mib_default():
     """Slabbed ordered_psum must emit ZERO trailing all-reduce and stay bit-exact on 4 devices."""
+    import os
+    from unittest.mock import patch
     from lxkit.collectives import DEFAULT_SLAB_BYTES, ordered_psum
 
     assert DEFAULT_SLAB_BYTES == 64 << 20
@@ -1546,33 +1548,34 @@ def test_lxkit_ordered_psum_zero_dummy_allreduce_and_64mib_default():
     raw_1x4 = raw_c.reshape(1, 4, 53)
     arr_1x4 = jax.device_put(raw_1x4, NamedSharding(mesh_1x4, P("x", "y")))
 
-    @jax.jit
-    def full_sum(a):
-        return jax.shard_map(
-            lambda x: ordered_psum(x, ("x", "y"), slab_bytes=128),
-            mesh=mesh, in_specs=P("x", "y"), out_specs=P(), check_vma=True,
-        )(a)
+    with patch.dict(os.environ, {"LORRAX_ORDERED_REDUCTIONS": "1"}):
+        @jax.jit
+        def full_sum(a):
+            return jax.shard_map(
+                lambda x: ordered_psum(x, ("x", "y"), slab_bytes=128),
+                mesh=mesh, in_specs=P("x", "y"), out_specs=P(), check_vma=True,
+            )(a)
 
-    @jax.jit
-    def partial_sum(a):
-        return jax.shard_map(
-            lambda x: ordered_psum(x, "y", slab_bytes=128),
-            mesh=mesh_1x4, in_specs=P("x", "y"), out_specs=P("x"), check_vma=True,
-        )(a)
+        @jax.jit
+        def partial_sum(a):
+            return jax.shard_map(
+                lambda x: ordered_psum(x, "y", slab_bytes=128),
+                mesh=mesh_1x4, in_specs=P("x", "y"), out_specs=P("x"), check_vma=True,
+            )(a)
 
-    hlo_full = full_sum.lower(arr_c).as_text("hlo")
-    hlo_part = partial_sum.lower(arr_1x4).as_text("hlo")
-    assert "all-reduce(" not in hlo_full, f"Unexpected trailing all-reduce in full HLO:\n{hlo_full}"
-    assert "all-reduce(" not in hlo_part, f"Unexpected trailing all-reduce in partial HLO:\n{hlo_part}"
-    assert "all_reduce" not in full_sum.lower(arr_c).as_text()
-    assert "all_reduce" not in partial_sum.lower(arr_1x4).as_text()
+        hlo_full = full_sum.lower(arr_c).as_text("hlo")
+        hlo_part = partial_sum.lower(arr_1x4).as_text("hlo")
+        assert "all-reduce(" not in hlo_full, f"Unexpected trailing all-reduce in full HLO:\n{hlo_full}"
+        assert "all-reduce(" not in hlo_part, f"Unexpected trailing all-reduce in partial HLO:\n{hlo_part}"
+        assert "all_reduce" not in full_sum.lower(arr_c).as_text()
+        assert "all_reduce" not in partial_sum.lower(arr_1x4).as_text()
 
-    got_full = np.asarray(full_sum(arr_c))[0, 0]
-    flat = raw_c.reshape(4, 53)
-    want_full = flat[0] + flat[1] + flat[2] + flat[3]
-    assert got_full.tobytes() == want_full.tobytes()
+        got_full = np.asarray(full_sum(arr_c))[0, 0]
+        flat = raw_c.reshape(4, 53)
+        want_full = flat[0] + flat[1] + flat[2] + flat[3]
+        assert got_full.tobytes() == want_full.tobytes()
 
-    got_part = np.asarray(partial_sum(arr_1x4))[0, 0]
+        got_part = np.asarray(partial_sum(arr_1x4))[0, 0]
     want_part = raw_1x4[0, 0] + raw_1x4[0, 1] + raw_1x4[0, 2] + raw_1x4[0, 3]
     assert got_part.tobytes() == want_part.tobytes()
 

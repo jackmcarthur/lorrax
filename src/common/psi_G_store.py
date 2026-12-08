@@ -38,7 +38,6 @@ import jax
 import jax.numpy as jnp
 from jax.experimental import io_callback
 from common.collectives import to_transpose_partner
-from lxkit import ordered_psum_scatter
 from jax import shard_map
 from common.wfn_layout import (band_sphere_spec, PSI_NMU_SPEC, PSI_MUNT_SPEC,
                                PSI_NMU_ACC_SPEC, PSI_MUNT_ACC_SPEC)
@@ -1046,8 +1045,8 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                 twiddles[lat] = (mx, my, mz, grid_i, tw)
         fam_tiles = []
         for i, (mu_pad, mu_t, _, _, lat) in enumerate(families):
-            n_t = mu_pad // mu_t
             r_mu, w_mu = rw[2 * i], rw[2 * i + 1]
+            n_t = int(r_mu.shape[0]) // mu_t
             _, _, _, grid_i, _ = twiddles[lat]
             fam_tiles.append((
                 r_mu.reshape(n_t, mu_t, 3),
@@ -1080,9 +1079,8 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                     return (_a @ E) * bloch[None, :]
 
                 X = jax.lax.map(one_tile, (r_t, r_frac_t, w_t))
-                X = jnp.moveaxis(X, 0, 1).reshape(bc_w, ns_s, mu_pad)
-                # Rank-order sum (lxkit.collectives): deterministic across GCD topologies.
-                Xs = ordered_psum_scatter(X, XY, scatter_dimension=2, tiled=True)
+                X = jnp.moveaxis(X, 0, 1).reshape(bc_w, ns_s, -1)[:, :, :mu_pad]
+                Xs = jax.lax.psum_scatter(X, XY, scatter_dimension=2, tiled=True)
                 Xy = to_transpose_partner(Xs, px)
                 Xx = jnp.conj(Xs)
                 if ns_o > ns_s:
@@ -1268,12 +1266,16 @@ def load_parent_psi_G(
             raise ValueError(
                 f"load_parent_psi_G: the centroid carrier {mu_pad} does not "
                 f"divide over the {P_} ranks the face accumulators reduce onto")
-        mu_t = max(1, min(mu_pad, int(mu_tile_bytes) // (16 * max(ngk_l, 1))))
-        while mu_pad % mu_t:
-            mu_t -= 1
-        r_mu = np.zeros((mu_pad, 3), dtype=np.int32)
+        # Balanced tile width with inert zero-padding on the tail tile: avoids
+        # divisor-only prime-factor cliffs (e.g. mu_pad=14408=8*1801 collapsing
+        # mu_t from 877 -> 8 and causing a ~100x slowdown).
+        mu_t_max = max(1, min(mu_pad, int(mu_tile_bytes) // (16 * max(ngk_l, 1))))
+        n_t = (mu_pad + mu_t_max - 1) // mu_t_max
+        mu_t = (mu_pad + n_t - 1) // n_t
+        mu_tile_pad = n_t * mu_t
+        r_mu = np.zeros((mu_tile_pad, 3), dtype=np.int32)
         r_mu[:n_rmu] = cidx_np
-        w_mu = np.zeros((mu_pad,), dtype=np.float64)
+        w_mu = np.zeros((mu_tile_pad,), dtype=np.float64)
         w_mu[:n_rmu] = 1.0 if mu_active_mask is None else mu_active_mask
         rw_args.extend((
             device_put_process_local(r_mu, rep),

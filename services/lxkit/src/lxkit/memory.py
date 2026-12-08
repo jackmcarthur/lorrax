@@ -657,7 +657,8 @@ def contexts(layouts: int = 1) -> Term:
     size, src = getattr(leg, "distributed_context", (0.0, "")) if leg.accelerator else (0.0, "")
     more, more_src = getattr(leg, "second_context", (0.0, "")) if leg.accelerator else (0.0, "")
     first = size if _RUN.get("linalg", "local") in ("local", "auto") else 0.0
-    extra = max(0, int(layouts) - 1) * float(more)
+    already_withheld = float(_RUN.get("second_context", 0.0)) > 0.0
+    extra = 0.0 if already_withheld else max(0, int(layouts) - 1) * float(more)
     if not extra:
         return Term(first, source=src)
     return Term(first + extra, source=(f"{src} + " if first else "") + f"{int(layouts) - 1} x {more_src}")

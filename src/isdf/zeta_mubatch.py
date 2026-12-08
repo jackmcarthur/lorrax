@@ -1838,14 +1838,13 @@ def _b_bh(mesh, B, Z):
     (Q, mu/p, g); flops are unchanged; the moved bytes are two thin collectives per tile.
     """
     from jax import shard_map
-    from lxkit import ordered_psum, ordered_psum_scatter
 
     def local(b, z):
         zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
         y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                      # (Q, g, mu/p)
-        y = ordered_psum(y, 'x')
+        y = jax.lax.psum(y, 'x')
         out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                     # (Q, mu/p, g)
-        return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
+        return jax.lax.psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
     face = P(None, 'x', 'y')
     return shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
@@ -1856,14 +1855,13 @@ def _f_apply(mesh, F, Z):
     """``F Z`` on the face with ``F`` stationary: only the thin (mu, g) operand moves."""
     from jax import shard_map
     from common.collectives import to_transpose_partner
-    from lxkit import ordered_psum_scatter
     p = int(mesh.shape['x'])
 
     def local(f, z):
         zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
         zy = to_transpose_partner(zx, p)                                    # (Q, mu/p, g), k in y
         out = jnp.einsum('qmk,qkg->qmg', f, zy)                             # (Q, mu/p, g)
-        return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
+        return jax.lax.psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
     face = P(None, 'x', 'y')
     return shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
