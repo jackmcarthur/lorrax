@@ -18,9 +18,15 @@ EXPERIMENT, ``--refine-step face`` (default ``kernel``, the path above): the sam
 the step of ``refine_face``, for sizes the kernel cannot hold.  What changes: step 3 (every q with unit weight,
 no symmetry reduction: random band combinations do not transform as bands do); the wavefunction intake (the
 sketched bands and the exact bands of the estimate are formed on the devices, :func:`face_bands`; no process
-loads a band window); step 4 runs twice with one set of probes (the sketched pairs of the descent, the exact
-pairs of the exchange-error estimate); step 5 evaluates ``refine_face.value_and_grad_face``.  The memory gate
-is :func:`face_bytes_estimate`.  Receipt, log lines and the ``exchange error`` row are those of the kernel path.
+loads a band window); step 4 draws two probe sets: the descent's (``FACE_PROBES`` per q unless
+``--refine-probes`` is given) on the sketched pairs, and ``VALIDATION_PROBES`` independent ones, never descended
+on, on the sketched pairs and on the exact pairs of the estimate (left bands within ``NEAR_GAP_EV`` of the gap
+against the occupied right bands); step 5 evaluates ``refine_face.value_and_grad_face``, which reads the sketched
+bands only.  The exchange-error estimate is ``refine_face.exchange_sums_face`` with the validation probes: one
+more solve of the size of an evaluation and the exact bands summed over their plane waves, once per start at the
+result (and at every ``STOP_CHECK_EVERY``-th accepted iterate under ``--refine-stop-at``); it speaks for the
+near-gap bands only.  The memory gate is :func:`face_bytes_estimate`.  Receipt and log lines are those of the
+kernel path, with the near-gap figure alone.
 
 Host side (L1): no ``jax.sharding`` here; the mesh programs are ``refine_objective``, ``refine_probes``,
 ``refine_face`` and ``refine_sketch``.
@@ -401,6 +407,10 @@ REFINE_STEPS = ("kernel", "face")   # --refine-step: the kernel of refine_object
 FACE_NUFFT = (4, 1.5)           # orbital interpolation: kernel half-width (8 points per axis) and oversampling
 FACE_GRID_FRACTION = 0.45       # share of a card the interpolation grids may fill
 FACE_GRID_MIN_PW = 20000        # grids only when a k has at least this many plane waves
+FACE_PROBES = 4                 # probes per q of the descent on the face step, unless --refine-probes is given
+VALIDATION_PROBES = 8           # probes per q of the face step's estimate, independent of the descent's
+VALIDATION_SEED = 104729        # offset of their seed: another stream than the descent's probes
+STOP_CHECK_EVERY = 5            # --refine-stop-at on the face step: the estimate at every 5th accepted iterate
 
 
 def refine_step(args) -> str:
@@ -411,6 +421,16 @@ def refine_step(args) -> str:
         _refuse("refine_options", f"--refine-step {step}", " or ".join(REFINE_STEPS),
                 "these are the two steps the descent can evaluate", "name one of them")
     return step
+
+
+def probe_count(args) -> int:
+    """Probes per q of the descent: ``--refine-probes`` when it was given; otherwise the parser's default (16)
+    on the kernel step and ``FACE_PROBES`` (4, the setting of the measured prototype runs) on the face step,
+    whose estimate has ``VALIDATION_PROBES`` further probes of its own.  A namespace without
+    ``refine_probes_given`` (a library caller) is taken at its word."""
+    if getattr(args, "refine_probes_given", True) or refine_step(args) != "face":
+        return int(args.refine_probes)
+    return FACE_PROBES
 
 
 def step_options(args) -> None:
@@ -704,7 +724,7 @@ def _face_policy_estimate(args, wfn, windows, fft_grid, n_points, mesh, limit) -
     n_s, n_dev = int(wfn.nspinor), int(mesh.devices.size)
     orbitals, _ = orbital_route(live, miller, n_sketch, n_s, n_dev, limit)
     return face_bytes_estimate(
-        n_k=n_k, n_s=n_s, n_g=int(wfn.ngkmax), n_points=int(n_points), n_q=n_k, n_probes=int(args.refine_probes),
+        n_k=n_k, n_s=n_s, n_g=int(wfn.ngkmax), n_points=int(n_points), n_q=n_k, n_probes=probe_count(args),
         sketch=(left[1] - left[0], right[1] - right[0]), n_sketch=n_sketch, n_exact=n_exact, n_left=l1 - l0,
         n_occ=max(0, o1 - right_rel[0]), mesh_shape=(mesh.shape["x"], mesh.shape["y"]),
         orbit_bytes=face_orbit_bytes(orbitals, live, miller, n_sketch, n_s, int(n_points), n_dev),
@@ -790,8 +810,8 @@ def preflight(args, wfn, deck, windows) -> None:
     ``refine_occupations``, ``refine_coulomb_settings`` (the deck, and the Coulomb service on this cell: the
     kernel is built once at q = 0, G = 0, the slot that also exercises the head).
     """
-    if int(args.refine_probes) < 2 or int(args.refine_iterations) < 1:
-        _refuse("refine_options", f"--refine-probes {args.refine_probes}, --refine-iterations {args.refine_iterations}",
+    if probe_count(args) < 2 or int(args.refine_iterations) < 1:
+        _refuse("refine_options", f"--refine-probes {probe_count(args)}, --refine-iterations {args.refine_iterations}",
                 "probes >= 2 (one deterministic plus at least one random) and iterations >= 1",
                 "the probe estimate needs a random probe and the descent an iterate", "raise the value")
     step_options(args)
@@ -834,12 +854,13 @@ class RefineContext:
     # of the sketched axis are in ``face``.
     face: FaceBands | None = None
     orbitals: object = "direct"             # refine_face's ``orbitals``: "direct" or (w, sigma)
-    exact_by_q_key: dict = field(default_factory=dict)      # the exact pairs of the estimate, per q set
+    # per q set: (the pairs of the descent with the VALIDATION couplings, the exact pairs with them or None)
+    validation_by_q_key: dict = field(default_factory=dict)
 
     def release(self) -> None:
         """Drop cached problem couplings and host wavefunction references."""
         self.by_q_key.clear()
-        self.exact_by_q_key.clear()
+        self.validation_by_q_key.clear()
         self.psi = None
         self.read_psi_G = None
         if self.face is not None:
@@ -988,7 +1009,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                                   n_points=int(np.asarray(rows).shape[0]))
            if context is None else context)
     Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine
-    n_probe = int(args.refine_probes)
+    n_probe = probe_count(args)
     face = ctx.face                         # EXPERIMENT --refine-step face: the band sketch on refine_face's step
 
     # q: one per star (service-certified operations) or all; v_q(G) of the GW run on the box sphere
@@ -999,7 +1020,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
         qs, weights, use_ibz = np.arange(len(ctx.q_all)), np.ones(len(ctx.q_all)), False
     q_key = (bool(use_ibz), tuple(int(x) for x in qs))
     cached = ctx.by_q_key.get(q_key)
-    exact = ctx.exact_by_q_key.get(q_key)
+    validation, exact = ctx.validation_by_q_key.get(q_key, (None, None))
     if cached is not None:
         qs, weights, use_ibz, n_g, problem, _ = cached
         t_probe = 0.0
@@ -1021,16 +1042,22 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
             couplings = project_probes(problem, qpts, probe_miller, xi, fft_grid=fft_grid, mesh=mesh)
             problem = problem._replace(couplings=couplings)
         else:
-            # one set of probes, projected twice: on the sketched pairs of the descent and on the exact pairs
-            # (left window x occupied right bands) of the exchange-error estimate
+            # Two sets of probes.  The descent's (``xi``) on the sketched pairs: what J and its gradient see.  A
+            # VALIDATION set of another seed stream, which the points are never moved on, for the estimate: on
+            # the sketched pairs (the right-hand sides of the estimate's solve) and on the exact pairs (judged
+            # left bands x occupied right bands).  An estimate made with the descent's own probes is in-sample
+            # and reads low (CrI3, first GPU run: 0.81 to 0.88 of the measured error at 16 probes, 0.52 at 4).
             kq_sel = ctx.kq_all[qs]
+            xi_val = draw_probes(np.sqrt(v), n_random=VALIDATION_PROBES - N_DETERMINISTIC_PROBES,
+                                 n_det=N_DETERMINISTIC_PROBES, seed=int(args.seed) + VALIDATION_SEED)
             problem = RefineProblem(
                 read_psi_G=face.read_sketch, miller=ctx.miller, live=ctx.live, kpts=ctx.kpts, kq=kq_sel,
                 couplings=None, q_weight=weights, left=face.left, right=face.right, n_occ=face.n_occ,
                 ridge_rel=RIDGE_REL)
             t_p0 = time.perf_counter()
-            couplings = project_probes(problem, qpts, probe_miller, xi, fft_grid=fft_grid, mesh=mesh)
-            problem = problem._replace(couplings=couplings)
+            validation = problem._replace(
+                couplings=project_probes(problem, qpts, probe_miller, xi_val, fft_grid=fft_grid, mesh=mesh))
+            exact = None
             if face.n_exact > face.n_judged:            # some right band is occupied: there are exchange pairs
                 exact = RefineProblem(
                     read_psi_G=face.read_exact, miller=ctx.miller, live=ctx.live, kpts=ctx.kpts, kq=kq_sel,
@@ -1039,8 +1066,10 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                 from .refine_face import _on_this_process
                 # kept on the host: nothing of the exact bands stays on the devices between two estimates
                 exact = exact._replace(couplings=_on_this_process(
-                    project_probes(exact, qpts, probe_miller, xi, fft_grid=fft_grid, mesh=mesh), mesh))
-                ctx.exact_by_q_key[q_key] = exact
+                    project_probes(exact, qpts, probe_miller, xi_val, fft_grid=fft_grid, mesh=mesh), mesh))
+            couplings = project_probes(problem, qpts, probe_miller, xi, fft_grid=fft_grid, mesh=mesh)
+            problem = problem._replace(couplings=couplings)
+            ctx.validation_by_q_key[q_key] = (validation, exact)
             # every start reuses these couplings: the projection's device copies of psi(G) are not needed again
             from . import refine_probes as _probes
             for cache in (_probes._PROBE_C_CACHE, _probes._PROBE_TBL_CACHE, _probes._KERNEL):
@@ -1072,23 +1101,31 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     else:
         from . import refine_face as _face
         face_route = str(getattr(args, "refine_face_route", None) or "auto")
-        caps_always = stop_at > 0.0         # the stop rule reads the estimate at every accepted iterate
         t_face = dict(seconds=0.0, evals=0, first=0.0, estimate=0.0, estimates=0)
+        estimated: dict[bytes, tuple] = {}
 
         def estimate(trial, lattice):
-            """The per-band sums of the exact pairs at ``trial`` (``refine_face.exchange_sums_face``: one more
-            solve of the size of an evaluation, the exact bands at the points, then nothing of them is kept)."""
-            t_e = time.perf_counter()
-            if exact is None:               # no occupied right band: no exchange pair, zeros as the kernel returns
-                caps = np.zeros((len(ctx.kpts), face.n_judged, 3))
-            else:
-                caps = _face.exchange_sums_face(problem, exact, trial, lattice, mesh=mesh, orbitals=ctx.orbitals,
-                                                route=face_route).band_caps
-            t_face["estimate"] += time.perf_counter() - t_e
-            t_face["estimates"] += 1
-            return caps
+            """``(band_caps (n_k, judged, 3), J_v, J_x)`` of the fit at ``trial`` on the VALIDATION probes
+            (``refine_face.exchange_sums_face``: one solve of the size of an evaluation with the validation
+            right-hand sides, the exact bands at the points by their plane-wave sum, their sums; nothing of the
+            exact bands is kept on a device).  Remembered per row set."""
+            key = np.ascontiguousarray(trial, dtype=np.int64).tobytes()
+            if key not in estimated:
+                t_e = time.perf_counter()
+                if exact is None:           # no occupied right band: no exchange pair, zeros as the kernel returns
+                    got = (np.zeros((len(ctx.kpts), face.n_judged, 3)), float("nan"), float("nan"))
+                else:
+                    out = _face.exchange_sums_face(validation, exact, trial, lattice, mesh=mesh,
+                                                   orbitals=ctx.orbitals, route=face_route)
+                    got = (out.band_caps, float(out.j_v), float(out.j_x))
+                t_face["estimate"] += time.perf_counter() - t_e
+                t_face["estimates"] += 1
+                if len(estimated) >= 4:
+                    estimated.pop(next(iter(estimated)))
+                estimated[key] = got
+            return estimated[key]
 
-        def objective(trial, lattice):
+        def objective(trial, lattice):      # an evaluation of the descent: the sketched bands and nothing else
             t_e = time.perf_counter()
             out = _face.value_and_grad_face(problem, trial, lattice, mesh=mesh, orbitals=ctx.orbitals,
                                             route=face_route)
@@ -1097,11 +1134,24 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                 t_face["first"] = dt
             t_face["seconds"] += dt
             t_face["evals"] += 1
-            remember(trial, out.j_v, out.j_x, estimate(trial, lattice) if caps_always else None)
+            remember(trial, out.j_v, out.j_x, None)
             return out.value, out.grad
 
     met = None
-    if stop_at > 0.0:
+    if stop_at > 0.0 and face is not None:
+        # the estimate costs an evaluation and the exact bands' sum: at every STOP_CHECK_EVERY-th accepted iterate
+        accepted = [0]
+        w_sum_stop = float(np.sum(weights))
+
+        def met(trial):
+            if trial is None:
+                return False
+            accepted[0] += 1
+            if accepted[0] % STOP_CHECK_EVERY:
+                return False
+            return float(exchange_score(estimate(trial, fine)[0], None,
+                                        q_weight_sum=w_sum_stop)["near_rms"]) <= stop_at
+    elif stop_at > 0.0:
         near_stop = near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel)
         k_class_stop = None
         if use_ibz:
@@ -1154,9 +1204,9 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
             final = _face.value_and_grad_face(problem, res.rows, res.lattice, mesh=mesh, orbitals=ctx.orbitals,
                                               route=face_route)
             hit = (float(final.j_v), float(final.j_x), None)
-        j_v_end, j_x_end, caps_end = hit
-        if caps_end is None:                # the estimate of the result (the descent ran without it)
-            caps_end = estimate(res.rows, res.lattice)
+        j_v_end, j_x_end, _ = hit
+        # the estimate of the result (computed already when the stop rule ended the descent on these rows)
+        caps_end, j_v_val, j_x_val = estimate(res.rows, res.lattice)
         later = (t_face["seconds"] - t_face["first"]) / max(1, t_face["evals"] - 1)
         how, streamed = _face._STATE.get("last_route", ("?", False))
         grids = ctx.orbitals != "direct"
@@ -1164,10 +1214,11 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                  f"compile and the {'grids' if grids else 'tables'}), then {later:.3f} s each; orbitals "
                  f"{'interpolated' if grids else 'plane-wave sum'}; factorization by the "
                  f"{'q owners' if how == 'owners' else 'whole mesh'}"
-                 f"{'; Gram tiles rebuilt per q' if streamed else ''}; the estimate on the exact pairs "
-                 + ("at every evaluation" if caps_always else "once, at the result")
-                 + f" ({t_face['estimates']} in {t_face['estimate']:.2f} s, the exact bands summed over their "
-                   "plane waves each time)")
+                 f"{'; Gram tiles rebuilt per q' if streamed else ''}; the estimate "
+                 + (f"at every {STOP_CHECK_EVERY}th accepted iterate and at the result" if stop_at > 0.0
+                    else "once, at the result")
+                 + f": {t_face['estimates']} in {t_face['estimate']:.2f} s (one solve with the validation "
+                   "right-hand sides and the exact bands summed over their plane waves, each)")
     elif hit is not None:
         j_v_end, j_x_end, caps_end = hit
     else:
@@ -1199,7 +1250,9 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                    x_near_bands=score["near_bands"], x_signed=score["signed"])
     if face is not None:
         receipt.update(step="face", sketch=tuple(face.sizes), sketch_bands=int(face.n_sketch),
-                       exact_bands=int(face.n_exact), x_bands=np.asarray(face.judged, dtype=np.int64))
+                       exact_bands=int(face.n_exact), x_bands=np.asarray(face.judged, dtype=np.int64),
+                       validation_probes=(VALIDATION_PROBES - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
+                       j_v_validation=j_v_val, j_x_validation=j_x_val, estimates=int(t_face["estimates"]))
     log.info(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
              f"({len(hist) - 1} iterates, stopped by: {res.stop}; last {STOP_RULE[0]}-iterate decrease {last:.3g}, "
              f"rule < {STOP_RULE[1]:g}); "
@@ -1208,12 +1261,14 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
              f"sys_dim {int(deck['sys_dim'])}; lattice {res.lattice}; closed under the {n_tran} wavefunction "
              f"operations: {verdict[1].closed}; {receipt['seconds']:.1f} s (probes {t_probe:.1f} s, "
              f"descent {t_desc:.1f} s); stored k off the grid nodes by at most {receipt['k_node_dev']:.2e}")
-    over_all = (f"{score['all_rms']:.2f} meV over all {score['signed'].shape[1]}" if face is None
-                else "near-gap bands only")
-    log.info(f"  [refine] exchange error by the probes: {score['near_rms']:.2f} meV rms (max {score['near_max']:.2f}) "
+    by, over_all, tail = "the probes", f"{score['all_rms']:.2f} meV over all {score['signed'].shape[1]}", ""
+    if face is not None:
+        by, over_all = f"{VALIDATION_PROBES} validation probes (not the descent's)", "near-gap bands only"
+        tail = f"; J_v {j_v_val:.3e}, J_x {j_x_val:.3e} of this fit on the validation probes"
+    log.info(f"  [refine] exchange error by {by}: {score['near_rms']:.2f} meV rms (max {score['near_max']:.2f}) "
              f"over k and the {score['near_bands']} left bands within {NEAR_GAP_EV:g} eV of the gap (mean |Sigma_x| "
              f"{score['near_sx']:.2f} eV; rms of the k-means {score['near_kmean']:.2f}), {over_all}; "
-             f"residual norm of the near-gap bands {score['near_resid']:.3f} meV")
+             f"residual norm of the near-gap bands {score['near_resid']:.3f} meV{tail}")
     return SimpleNamespace(rows=res.rows, lattice=tuple(res.lattice), receipt=receipt)
 
 

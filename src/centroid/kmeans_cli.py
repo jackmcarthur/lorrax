@@ -23,6 +23,16 @@ from .count_rule import AUTO_COUNT, count_argument, tolerance_argument
 # Arg parser
 # ─────────────────────────────────────────────────────────────────────────
 
+class _StoreGiven(argparse.Action):
+    """Store the value and record that the option was on the command line
+    (``<dest>_given``): a default that depends on another option is then
+    applied only where the user said nothing."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, self.dest + "_given", True)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(allow_abbrev=False,
         description="Weighted k-means for ISDF sampling points.",
@@ -147,9 +157,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "2187 points and wrong from 4374 up on its first GPU "
                         "runs, so it runs only when named here).")
     p.add_argument("--refine-probes", type=int, default=16, metavar="P",
+                   action=_StoreGiven,
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
-                        "random, 1 on the largest v_q(G) (default 16). "
-                        "--seed seeds them.")
+                        "random, 1 on the largest v_q(G) (default 16; with "
+                        "--refine-step face the descent uses 4 unless this "
+                        "option is given, and its exchange-error estimate "
+                        "8 further probes of its own). --seed seeds them.")
+    p.set_defaults(refine_probes_given=False)
     p.add_argument("--tolerance", type=tolerance_argument, default=5.0,
                    metavar="MEV",
                    help="RMS error of the bare exchange of the bands within "
