@@ -755,15 +755,15 @@ def test_face_sigma_panel_matmul_4d_conj_b_parity_and_no_full_face_temp():
 
     def _win(x, s):
         return shard_map(
-            lambda a, idx: jax.lax.dynamic_slice_in_dim(a, idx, R, axis=2),
+            lambda a, idx: jax.lax.dynamic_slice_in_dim(
+                with_layout_constraint(a, Layout(major_to_minor=(0, 1, 2, 3))),
+                idx, R, axis=2),
             mesh=mesh, in_specs=(P(None, None, "x", "y"), P()),
             out_specs=P(None, None, "x", "y"), check_vma=False,
         )(x, s)
 
     @jax.jit
     def _scan_face(psi_l, psi_r, bnd, w):
-        psi_l = with_layout_constraint(psi_l, Layout(major_to_minor=(0, 1, 2, 3)))
-        psi_r = with_layout_constraint(psi_r, Layout(major_to_minor=(0, 1, 2, 3)))
         def body(acc, s):
             A = merge_spin_centroid(_win(psi_l, s), 1, 2)
             G = panel_matmul(A, psi_r, mesh=mesh, panel_bytes=65536, bounds=bnd,

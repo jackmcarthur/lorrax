@@ -237,6 +237,11 @@ def window_rows(a, mesh, s, R, axis, spec=None, live=None):
         spec = P(*spec)
 
     def cut(t, s, lo, hi):
+        # Pin the rank-local shard row-major INSIDE shard_map (never outside, where
+        # bare Layout constraints drop sharding on JAX 0.9.1) so XLA slices R rows
+        # directly instead of hoisting a full-operand transpose out of scan_passes.
+        from jax.experimental.layout import Layout, with_layout_constraint
+        t = with_layout_constraint(t, Layout(major_to_minor=tuple(range(t.ndim))))
         t = jax.lax.dynamic_slice_in_dim(t, s, int(R), axis=axis)
         if live is None:
             return t
