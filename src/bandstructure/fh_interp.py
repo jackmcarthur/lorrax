@@ -432,7 +432,8 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                              wfn_path: str | None = None,
                              need_backmap: bool = True,
                              ctilde_spec: P | None = None,
-                             centroid_lattice=None):
+                             centroid_lattice=None,
+                             progress_fn=None):
     """Resolve htransform policy around the reusable nodal fit service.
 
     ``centroid_indices`` are rows on ``centroid_lattice`` (default: the FFT box).
@@ -470,15 +471,16 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
     if basis_path is not None and not publish:
         _prewarm_mesh_cliques(mesh_xy)
         try:
-            basis = read_galerkin_basis(
-                os.fspath(basis_path), wfn=wfn, meta=meta,
-                centroid_indices=centroid_indices, node_indices=nodes,
-                band_range=band_range, bispinor=bispinor, refit_rcond=qr_eps,
-                mesh_xy=mesh_xy,
-                need_backmap=bool(need_backmap),
-                ctilde_spec=ctilde_spec,
-                centroid_lattice=cent_lat,
-                node_lattice=node_lat)
+            with timing.section("ht.galerkin_load"):
+                basis = read_galerkin_basis(
+                    os.fspath(basis_path), wfn=wfn, meta=meta,
+                    centroid_indices=centroid_indices, node_indices=nodes,
+                    band_range=band_range, bispinor=bispinor, refit_rcond=qr_eps,
+                    mesh_xy=mesh_xy,
+                    need_backmap=bool(need_backmap),
+                    ctilde_spec=ctilde_spec,
+                    centroid_lattice=cent_lat,
+                    node_lattice=node_lat)
         except GalerkinBasisMismatch as exc:
             log_fn(f"  [galerkin-basis] REFIT: {basis_path} was fitted for "
                    f"other inputs ({exc}); fitting in memory, the file is "
@@ -504,6 +506,7 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
         bispinor=bispinor,
         refit_rcond=qr_eps,
         rank_record_fn=rank_record_fn,
+        progress_fn=progress_fn,
     )
     if publish:
         if basis.expanded_from and node_cache is not None:
@@ -526,11 +529,12 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                            f"{basis.expanded_from} to {expanded_rows.shape[0]} "
                            f"orbit-closed nodes (eps={basis.metric_eps:.3e})"),
                 validate_file=_check_expanded)
-        write_galerkin_basis(
-            os.fspath(basis_path), basis, wfn=wfn, meta=meta,
-            centroid_indices=centroid_indices, bispinor=bispinor,
-            refit_rcond=qr_eps, mesh_xy=mesh_xy,
-            centroid_lattice=cent_lat, node_lattice=node_lat)
+        with timing.section("ht.galerkin_write"):
+            write_galerkin_basis(
+                os.fspath(basis_path), basis, wfn=wfn, meta=meta,
+                centroid_indices=centroid_indices, bispinor=bispinor,
+                refit_rcond=qr_eps, mesh_xy=mesh_xy,
+                centroid_lattice=cent_lat, node_lattice=node_lat)
         log_fn(
             f"  [galerkin-basis] FITTED and published physical rank "
             f"{basis.rank_physical} to {basis_path}")
@@ -2806,7 +2810,8 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
                     require_all_occupied: bool = False,
                     basis_path: str | None = None,
                     need_backmap: bool = True,
-                    compact_ctilde: bool = False):
+                    compact_ctilde: bool = False,
+                    progress_fn=None):
     """Load ψ, build the Galerkin ``ctilde``/``B_at_mu`` over the deck's window.
 
     ``n_guard_bands`` widens the htransform window ABOVE the deck's
@@ -3049,6 +3054,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
         need_backmap=bool(need_backmap),
         ctilde_spec=(P(None, None, 'x') if compact_ctilde else None),
         centroid_lattice=centroid_basis.lattice,
+        progress_fn=progress_fn,
     )
     log_fn(f"Loaded wavefunctions: nk={sym.nk_tot}, "
            f"nb={band_range[1]-band_range[0]}, rank={basis.rank_carrier}")
@@ -3695,12 +3701,14 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
         fused_diag_list = []
         fused_inv_res_list = []
         from common.progress import LoopProgress
-        _n_batches = int(nq_padded // batch_size)
+        _lbls = [str(lbl).strip() for lbl in (node_labels or ()) if str(lbl).strip()]
+        _path_tag = "-".join(_lbls) if _lbls else f"{nq} k-points"
         _path_progress = LoopProgress(
-            _n_batches, progress_fn or (lambda *_: None),
-            title="k-path f(H) eigensolve & inversion",
-            item_name="k batch", max_updates=min(_n_batches, 12),
-            enabled=progress_fn is not None, quiet_single=True).start()
+            nq, progress_fn or (lambda *_: None),
+            title=f"band interpolation along {_path_tag}",
+            item_name="k-point", max_updates=min(nq, 12),
+            enabled=(progress_fn is not None and jax.process_index() == 0),
+            quiet_single=False).start()
         block_stats = []
         for i in range(0, nq_padded, batch_size):
             bk = wrapped_k[i:i + batch_size]
@@ -3757,8 +3765,9 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
                 batch_pair = tuple(batch_out)
                 physical_eigenpairs.append(batch_pair)
                 jax.block_until_ready(batch_pair)
-            _path_progress.step()
-        _path_progress.finish()
+            _batch_valid = max(0, min(batch_size, nq - i))
+            if _batch_valid > 0:
+                _path_progress.step(count=_batch_valid)
         _stats_host = jax.device_get(block_stats)
         log_top_block(log_fn, "htransform path", states,
                       [s for s, _ in _stats_host],
@@ -4002,6 +4011,18 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
         # After shifting, the Fermi level indicator is at 0
         fermi_energy = 0.0
         timing.record("ht.kpath_host_tail", _perf() - _t0)  # instrument:
+        _p_details: list[tuple[str, str]] = [
+            ("bands", f"{nb_keep} interpolated ({n_guard_bands} guard)"),
+        ]
+        if coincident_path_indices.size and coincident_max_abs_ry is not None:
+            _n_on = int(coincident_path_indices.size)
+            _p_details.append((
+                "on-grid check",
+                f"max |dE| {float(coincident_max_abs_ry) * RYD_TO_EV * 1e3:.4f} meV, "
+                f"RMS {float(coincident_rms_ry) * RYD_TO_EV * 1e3:.4f} meV "
+                f"({_n_on} coarse-grid point{'' if _n_on == 1 else 's'})",
+            ))
+        _path_progress.finish(details=_p_details)
 
     return {
         "nk_total": nk,
@@ -4009,6 +4030,7 @@ def h_transform(meta, ctilde, enk_sigma, wfn, kpath_data, log_fn, mesh_xy: Mesh,
         "nb_fit": int(states),
         "band_start": int(band_start),
         "n_guard_bands": n_guard_bands,
+        "path_progress_emitted": bool(progress_fn is not None and kpath_frac is not None),
         # Ry.  The exact pre-shift path VBM subtracted from every returned
         # path-energy carrier, or None when no path was requested.
         "energy_reference_ry": energy_reference_ry,

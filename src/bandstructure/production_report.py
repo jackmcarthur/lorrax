@@ -123,15 +123,15 @@ def htransform_deck_flags(input_file: str, *, args=None) -> list[tuple[str, str]
 
 def clean_energy_source_text(*, wfn_path: str, qp_rotations: str | None = None,
                              eqp_file: str | None = None) -> str:
-    """Plain, terse description of where the interpolated eigenvalues come from."""
+    """Plain, terse energy-source label for METHOD and analysis tables."""
     if qp_rotations:
-        return f"QP-rotated H(QP) ({os.path.basename(str(qp_rotations))})"
+        return f"QP-rotated ({os.path.basename(str(qp_rotations))})"
     if eqp_file:
-        return f"QP energies ({os.path.basename(str(eqp_file))})"
+        return f"QP ({os.path.basename(str(eqp_file))}, diagonal)"
     base = os.path.basename(str(wfn_path or "WFN.h5"))
     if "qp" in base.lower():
-        return f"QP eigenvalues ({base})"
-    return f"DFT eigenvalues ({base})"
+        return f"QP ({base})"
+    return "DFT"
 
 
 def _kpath_label_string(kpath_data) -> str:
@@ -147,18 +147,27 @@ def _kpath_label_string(kpath_data) -> str:
 
 def htransform_method_rows(*, params, args, energy_source: str,
                            kpath_data=None, fine_enabled: bool = False) -> list[tuple[str, str]]:
-    """The METHOD block: crisp single-line physics & interpolation route summary."""
+    """The METHOD block: crisp statement of what calculation is running."""
+    has_path = kpath_data is not None and kpath_data[0] is not None
+    kind = "band interpolation" if has_path else "fine-grid interpolation"
+    esrc = str(energy_source or "DFT").strip()
+    if esrc.lower().startswith("dft"):
+        prefix = "DFT"
+    elif esrc.lower().startswith("qp"):
+        prefix = esrc
+    else:
+        prefix = "DFT"
     rows: list[tuple[str, str]] = [
-        ("energy source", energy_source),
-        ("interpolation", "spectral f(H), Galerkin basis, Wigner-Seitz FT"),
-        ("k-point path", _kpath_label_string(kpath_data)),
+        ("calculation", f"{prefix} {kind}, H-transform (Wu et al., 2025)"),
     ]
+    if has_path or not fine_enabled:
+        rows.append(("k-point path", _kpath_label_string(kpath_data)))
     if fine_enabled:
         raw_grid = str(params.get("kgrid_fine", "") or "").strip()
         grid_s = " x ".join(raw_grid.replace(",", " ").split()) if raw_grid else "unset"
         raw_shift = str(params.get("kgrid_fine_shift", "") or "").strip()
         shift_s = raw_shift if raw_shift else "unshifted"
-        rows.append(("fine k-grid", f"{grid_s} ({shift_s}; BSE / DOS fine-grid output)"))
+        rows.append(("fine k-grid", f"{grid_s} ({shift_s})"))
     colors = list(getattr(args, "color", None) or ()) if args is not None else []
     vel = getattr(args, "velocity", None) if args is not None else None
     mg = getattr(args, "moments_grid", None) if args is not None else None
@@ -176,19 +185,8 @@ def htransform_method_rows(*, params, args, energy_source: str,
 
 def htransform_parameter_rows(*, params, args, eigh_backend: str,
                               batched_route: str, linalg_layout: str) -> list[ParameterRow]:
-    """Compact 3-column PARAMETERS table (``parameter | value | source``)."""
-    rows: list[ParameterRow] = [
-        ParameterRow(
-            "linalg",
-            f"{linalg_layout} (eigh {eigh_backend}, batched {batched_route})",
-            "deck" if "linalg" in params else "default",
-        ),
-        ParameterRow(
-            "Galerkin rcond",
-            f"{float(params.get('htransform_qr_eps', 1.0e-3) or 1.0e-3):.1e}",
-            "deck" if "htransform_qr_eps" in params else "default",
-        ),
-    ]
+    """Compact 3-column PARAMETERS table ordered from most important to least."""
+    rows: list[ParameterRow] = []
     guard = int(getattr(args, "guard_bands", 4)) if args is not None else 4
     rows.append(ParameterRow("guard_bands", str(guard), "CLI" if guard != 4 else "default"))
     a_band = getattr(args, "a_band", None) if args is not None else None
@@ -197,13 +195,24 @@ def htransform_parameter_rows(*, params, args, eigh_backend: str,
         "f-transform", f"n = 3.00, a = 4 x BW({a_ref})",
         "CLI" if a_band is not None else "default",
     ))
-    rows.append(ParameterRow("subspace eigh", "pad +32, tol 1.0e-10 (max 128 it)", "default"))
-    rows.append(ParameterRow("Newton inv tol", "1.0e-12 Ry", "default"))
     occ_w = params.get("occ_smearing_width_ry")
     if occ_w is not None:
         rows.append(ParameterRow(
             "smearing (FD)", f"{float(occ_w) * RYD_TO_EV:.4f} eV ({float(occ_w):.5f} Ry)", "deck",
         ))
+    rows.append(ParameterRow("subspace eigh", "pad +32, tol 1.0e-10 (max 128 it)", "default"))
+    rows.append(ParameterRow("Newton inv tol", "1.0e-12 Ry", "default"))
+    if "htransform_qr_eps" in params:
+        rows.append(ParameterRow(
+            "Galerkin rcond",
+            f"{float(params.get('htransform_qr_eps', 1.0e-3) or 1.0e-3):.1e}",
+            "deck",
+        ))
+    rows.append(ParameterRow(
+        "linalg",
+        f"{linalg_layout} (eigh {eigh_backend}, batched {batched_route})",
+        "deck" if "linalg" in params else "default",
+    ))
     return rows
 
 
@@ -375,22 +384,24 @@ def path_text(kpath, node_indices, node_labels) -> str:
     return "\n".join(lines)
 
 
-def guard_rows(energies_ry, *, start: int, keep: int, fit: int) -> list[tuple[str, str]]:
-    """The guard-band rows: the guard block's range and its separation from
-    the top returned band, on the coarse-grid energies ``(nb, nk)`` in Ry."""
+def guard_rows(energies_ry, *, start: int, keep: int, fit: int,
+               energy_ref_ev: float | None = None) -> list[tuple[str, str]]:
+    """The guard-band row: range (rel. VBM/E_F when ``energy_ref_ev`` is given)
+    and vertical separation from the top returned band."""
     energies = np.asarray(energies_ry, dtype=np.float64)
     if not (fit > keep and energies.ndim == 2 and energies.shape[0] >= fit):
         return []
-    guard_ev = energies[keep:fit] * RYD_TO_EV
+    ref = float(energy_ref_ev) if (energy_ref_ev is not None and np.isfinite(float(energy_ref_ev))) else 0.0
+    guard_ev = energies[keep:fit] * RYD_TO_EV - ref
     requested_top, fitted_top = energies[keep - 1], energies[fit - 1]
     overlap_ev = (float(np.min(fitted_top)) - float(np.max(requested_top))) * RYD_TO_EV
     vertical_ev = float(np.min(fitted_top - requested_top)) * RYD_TO_EV
+    lo_s = f"{float(np.min(guard_ev)):+.2f}" if energy_ref_ev is not None else f"{float(np.min(guard_ev)):.2f}"
+    hi_s = f"{float(np.max(guard_ev)):+.2f}" if energy_ref_ev is not None else f"{float(np.max(guard_ev)):.2f}"
+    extra = f"; overlap {-overlap_ev:.2f} eV" if overlap_ev < 0.0 else ""
     return [("guard bands",
-             f"{band_slice(start + keep, start + fit)}: {float(np.min(guard_ev)):.4f} .. "
-             f"{float(np.max(guard_ev)):.4f} eV on coarse grid; >= "
-             f"{vertical_ev:.4f} eV above band {start + keep} at same k"
-             + ("" if overlap_ev >= 0.0 else
-                f" (global range overlap {-overlap_ev:.4f} eV)"))]
+             f"{band_slice(start + keep, start + fit)}: {lo_s} .. {hi_s} eV "
+             f"(>= {vertical_ev:.2f} eV above band {start + keep}{extra})")]
 
 
 def _zero_text(zero: str) -> str:
@@ -452,8 +463,8 @@ def htransform_results_lines(*, energies_ev, band_start: int, n_val: int,
         n_on = int(on_grid[0])
         rows.append(("on-grid error",
                      f"max |dE| {float(on_grid[1]) * 1e3:.4f} meV, RMS "
-                     f"{float(on_grid[2]) * 1e3:.4f} meV over {n_on} coarse-grid "
-                     f"point{'' if n_on == 1 else 's'} (exact by construction; WS shell governs off-grid)"))
+                     f"{float(on_grid[2]) * 1e3:.4f} meV ({n_on} coarse-grid "
+                     f"point{'' if n_on == 1 else 's'})"))
     else:
         rows.append(("on-grid error", "no path point lies on the coarse grid"))
     rows.append(("bands",
@@ -465,8 +476,6 @@ def htransform_results_lines(*, energies_ev, band_start: int, n_val: int,
         rows.append(("energy range",
                      f"{_clean_zero(float(energies.min()), 4):+.4f} .. "
                      f"{_clean_zero(float(energies.max()), 4):+.4f} eV rel. {_zero_text(zero)}"))
-    if written:
-        rows.append(("written", written))
     table = (band_table_lines(energies, band_start=band_start, n_val=n_val, zero=zero)
              if energies.size else [])
     return results_lines(rows, table=table)
@@ -484,42 +493,42 @@ def record_receipts(key: str, *, rank=None, quality=None) -> None:
 
 def _galerkin_card_details(*, centroid_file: str, centroids, n_rmu: int,
                            rank_record, verbose: bool = False) -> list[tuple[str, str]]:
-    """Breathable detail rows for the Stage 1 Galerkin basis card."""
+    """Procedure -> output detail rows for the Stage 1 Galerkin basis card."""
     details: list[tuple[str, str]] = []
-    if centroids is None:
-        c_text = f"{int(n_rmu)} sites ({os.path.basename(str(centroid_file))})"
-    elif int(centroids.source_n_rmu) == int(centroids.n_rmu):
-        c_text = f"{int(centroids.n_rmu)} sites ({os.path.basename(str(centroid_file))})"
-    else:
-        c_text = (f"subset {int(centroids.n_rmu)} of {int(centroids.source_n_rmu)} "
-                  f"({os.path.basename(str(centroid_file))})")
     closure = getattr(centroids, "closure", None) if centroids is not None else None
-    if closure is not None and not bool(closure.closed):
-        c_text += " [orbit NOT closed]"
-    details.append(("centroids", c_text))
     if closure is not None and (verbose or not bool(closure.closed)):
         details.append(("centroid orbit", centroid_orbit_text(closure)))
     if rank_record.get("method") == "kmeans_nodes":
         n_nodes, n_cent = int(rank_record["nodes"]), int(rank_record["centroids"])
-        src = ("all ISDF centroids" if n_nodes == n_cent
-               else f"k-means subset of {n_cent} centroids")
+        n_orb = int(rank_record["orbits"])
+        zero_w = int(rank_record.get("zero_weight_nodes", 0) or 0)
+        drop_txt = f", {zero_w} zero-weight dropped" if zero_w else ""
+        if n_nodes == n_cent and not zero_w:
+            sel_txt = f"all {n_nodes} orbit-closed ISDF centroids ({n_orb} orbits)"
+        elif n_nodes + zero_w == n_cent:
+            sel_txt = (f"all {n_cent} orbit-closed ISDF centroids -> "
+                       f"{n_nodes} kept ({n_orb} orbits{drop_txt})")
+        else:
+            sel_txt = (f"orbit-closed density-weighted k-means -> "
+                       f"{n_nodes} points ({n_orb} orbits{drop_txt}; "
+                       f"from {n_cent} ISDF centroids)")
+        details.append(("point selection", sel_txt))
         details.append((
             "Galerkin basis",
-            f"rank {int(rank_record['retained_rank'])} on {n_nodes} orbit-closed "
-            f"points ({int(rank_record['orbits'])} orbits, {src}; "
-            f"{int(rank_record['stacked_states'])} states fitted)",
+            f"NNLS weights + Loewdin orthonormalization -> "
+            f"rank {int(rank_record['retained_rank'])} "
+            f"({int(rank_record['stacked_states'])} states fitted)",
         ))
-        zero_w = int(rank_record.get("zero_weight_nodes", 0) or 0)
-        z_txt = f"; {zero_w} zero-weight dropped" if zero_w else ""
         details.append((
-            "quadrature fit",
-            galerkin_overlap_text(float(rank_record["metric_eps"])) + z_txt,
+            "basis fit",
+            galerkin_overlap_text(float(rank_record["metric_eps"])),
         ))
     else:
         metrics = rank_record["compression"]
         details.append((
             "Galerkin basis",
-            f"rank {int(rank_record['retained_rank'])} of {int(rank_record['numerical_rank'])} "
+            f"SVD compression -> rank {int(rank_record['retained_rank'])} of "
+            f"{int(rank_record['numerical_rank'])} "
             f"(retained weight {100.0 * float(metrics.retained_frobenius_weight):.2f}%)",
         ))
     return details
@@ -544,7 +553,8 @@ class HTransformProductionReport(ProductionReport):
               centroid_path: str = "", qp_rotations_path: str | None = None,
               eqp_path: str | None = None, velocity_path: str | None = None,
               basis_cache_path: str | None = None,
-              material_class: str | None = None) -> None:
+              material_class: str | None = None,
+              strict_inputs: bool = False) -> None:
         """Emit concise intro narrative: INPUT FLAGS, METHOD, 3-col PARAMETERS,
         ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY (no coarse IBZ K POINTS in
         default mode), and concise BANDS (interpolated + guard only)."""
@@ -562,7 +572,7 @@ class HTransformProductionReport(ProductionReport):
             params=params, args=args, eigh_backend=eigh_backend,
             batched_route=batched_route, linalg_layout=linalg_layout,
         ))
-        self.heading("Electronic structure", f"({os.path.basename(str(wfn_path))})")
+        self.heading("Wavefunctions", f"({os.path.basename(str(wfn_path))})")
         self.emit_lines(htransform_wavefunction_lines(
             wfn=wfn, sym=sym, sys_dim=params.get("sys_dim"),
             material_class=material_class))
@@ -597,17 +607,38 @@ class HTransformProductionReport(ProductionReport):
             wfn=wfn, params=params, n_return_bands=n_return_bands,
             guard_bands=guard_bands, fine_enabled=fine_enabled,
             material_class=material_class))
-        if self._verbose():
-            aux = htransform_auxiliary_files_lines(
-                centroid_path=centroid_path,
-                qp_rotations_path=qp_rotations_path,
-                eqp_path=eqp_path,
-                velocity_path=velocity_path,
-                basis_cache_path=basis_cache_path,
-            )
-            if aux:
-                self.heading("Auxiliary input files")
-                self.emit_lines(aux)
+        from common.input_preflight import InputFileSpec, validate_input_files
+        _grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+        _nb = int(np.asarray(wfn.energies).shape[-1])
+        _occ = int(getattr(wfn, "nelec", 0) or 0)
+        _b_top = max(0, _occ - int(params["nval"])) + int(n_return_bands)
+        _specs: list[InputFileSpec] = [
+            InputFileSpec("input deck", input_file, kind="deck", required=strict_inputs),
+            InputFileSpec("wavefunctions", str(wfn_path), kind="wfn", required=strict_inputs,
+                          note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb} bands"),
+        ]
+        if centroid_path:
+            _specs.append(InputFileSpec("ISDF centroids", str(centroid_path), kind="centroids", required=strict_inputs))
+        if basis_cache_path:
+            _specs.append(InputFileSpec(
+                "Galerkin basis cache", str(basis_cache_path), kind="galerkin_cache",
+                required=False, note=("cached" if os.path.exists(basis_cache_path) else "not cached (will fit)"),
+            ))
+        if qp_rotations_path:
+            _specs.append(InputFileSpec("QP rotations", str(qp_rotations_path), kind="qp_rotations",
+                                        required=True, min_bands=_b_top))
+        if eqp_path:
+            _specs.append(InputFileSpec("QP energies", str(eqp_path), kind="eqp",
+                                        required=True, expected_nk=int(sym.nk_tot)))
+        if velocity_path:
+            _specs.append(InputFileSpec("velocity operator", str(velocity_path), kind="dipole",
+                                        required=True, min_bands=_b_top,
+                                        expected_nk=int(sym.nk_tot),
+                                        expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1)))
+        self.input_files_card(validate_input_files(
+            _specs, strict=bool(strict_inputs), collective=bool(strict_inputs),
+            stage="htransform.input_preflight",
+        ))
 
     def environment(self, *, params, wfn, fine_plan,
                     fine_enabled: bool) -> None:
@@ -656,7 +687,7 @@ class HTransformProductionReport(ProductionReport):
             emit_file_written(
                 base_name,
                 os.path.abspath(basis_path),
-                verb="Built and wrote",
+                verb="Wrote",
                 note="Galerkin basis",
                 elapsed_s=elapsed_s,
                 details=details,
@@ -723,7 +754,8 @@ class HTransformProductionReport(ProductionReport):
     def transform_rows(self, *, result, quality_record,
                        fH_elapsed_s: float | None = None,
                        path_elapsed_s: float | None = None,
-                       fH_already_emitted: bool = False) -> None:
+                       fH_already_emitted: bool = False,
+                       path_progress_emitted: bool = False) -> None:
         """Stage 2 cards: real-space f(H)_R construction and k-path interpolation."""
         if not fH_already_emitted:
             self.emit_fH_card(
@@ -734,7 +766,7 @@ class HTransformProductionReport(ProductionReport):
             )
 
         kpath, _, node_indices, node_labels, _ = result["kpath_data"]
-        if kpath is not None:
+        if kpath is not None and not path_progress_emitted:
             nb_keep = int(result["nb_keep"])
             p_details: list[tuple[str, str]] = []
             n_on = int(np.size(result.get("coincident_path_indices", ())))
@@ -773,7 +805,8 @@ class HTransformProductionReport(ProductionReport):
         self.emit_lines(htransform_results_lines(
             energies_ev=energies_ev, band_start=start, n_val=int(n_val),
             n_keep=keep, n_fit=fit, on_grid=on_grid,
-            guard=guard_rows(enk_sigma_ry, start=start, keep=keep, fit=fit),
+            guard=guard_rows(enk_sigma_ry, start=start, keep=keep, fit=fit,
+                             energy_ref_ev=ref_ev),
             energy_source=energy_source, written=written,
             zero=str(result.get("energy_zero", "VBM")),
             energy_ref_ev=ref_ev))
@@ -803,10 +836,15 @@ class HTransformProductionReport(ProductionReport):
         imp_s = total("htransform.imports")
         setup_s = rt_s + imp_s
         gal_s = total("initialize_wfns")
+        wfn_read_s = total("ht.wfn_read")
+        gal_fit_s = total("ht.galerkin_fit", "ht.galerkin_write")
+        gal_load_s = total("ht.galerkin_load")
         qp_rot_s = total("ht.qp_rotations")
         fh_s = total("ht.build_fH_R")
         ws_s = total("ht.ws_code_table")
         prep_s = total("ht.kpath_prep")
+        fourier_s = total("ht.kpath_fourier")
+        eigh_s = total("ht.kpath_eigh")
         loop_s = total("ht.kpath_loop")
         recov_s = total("ht.post_kpath", "ht.kpath_host_tail")
         fi_s = total("wfns_fi")
@@ -817,17 +855,21 @@ class HTransformProductionReport(ProductionReport):
             stages: list[tuple] = [
                 ("runtime bring-up", rt_s, None, 0),
                 ("pre-main + imports", imp_s, None, 0),
-                ("input + Galerkin", gal_s, peak("initialize_wfns", "htransform.setup"), 0),
+                ("read wavefunctions", wfn_read_s, peak("ht.wfn_read"), 0),
+                ("Galerkin basis fit", gal_fit_s, peak("ht.galerkin_fit", "ht.galerkin_write"), 0),
+                ("load Galerkin basis", gal_load_s, peak("ht.galerkin_load"), 0),
                 ("QP rotations", qp_rot_s, peak("ht.qp_rotations"), 0),
                 ("fH construction", fh_s, peak("ht.build_fH_R"), 0),
                 ("WS code table", ws_s, peak("ht.ws_code_table"), 0),
-                ("path prep", prep_s, peak("ht.kpath_prep"), 0),
-                ("path eigensolve", loop_s, peak("ht.kpath_loop"), 0),
-                ("path recovery", recov_s, peak("ht.post_kpath", "ht.kpath_host_tail"), 0),
+                ("path route setup", prep_s, peak("ht.kpath_prep"), 0),
+                ("path Fourier & eigensolve", loop_s, peak("ht.kpath_loop"), 0),
+                ("Newton inversion", recov_s, peak("ht.post_kpath", "ht.kpath_host_tail"), 0),
                 ("fine-k wavefunctions", fi_s, peak("wfns_fi"), 0),
                 ("band character & moments", char_s, peak("ht.band_character"), 0),
                 ("output writes", out_s, peak("ht.write_outputs"), 0),
             ]
+            if wfn_read_s < 0.005 and gal_fit_s < 0.005 and gal_load_s < 0.005 and gal_s >= 0.005:
+                stages.insert(2, ("read wavefunctions", gal_s, peak("initialize_wfns", "htransform.setup"), 0))
             stages = [s for s in stages if s[1] >= 0.005]
             accounted = sum(s[1] for s in stages)
             stages.append(("other driver work", max(float(wall) - accounted, 0.0), None, 0))
@@ -838,28 +880,41 @@ class HTransformProductionReport(ProductionReport):
         if setup_s >= 0.005:
             stages.append(("setup", setup_s, None, 0))
 
-        # Group 1: Wavefunctions & nodal Galerkin basis
-        gal_tot = gal_s + qp_rot_s
-        if gal_tot >= 0.005:
-            gal_pk = peak("initialize_wfns", "ht.qp_rotations", "htransform.setup")
-            if qp_rot_s >= 0.005 and gal_s >= 0.005:
-                stages.append(("Wavefunctions & Galerkin basis", gal_tot, gal_pk, 0))
-                stages.append(("Galerkin basis fit / load", gal_s,
-                               peak("initialize_wfns", "htransform.setup"), 1))
-                stages.append(("full QP rotation U E_QP U^H", qp_rot_s,
-                               peak("ht.qp_rotations"), 1))
-            else:
-                stages.append(("Wavefunctions & Galerkin basis", gal_tot, gal_pk, 0))
+        # Stage 1: wavefunction read and Galerkin basis construction (broken out)
+        has_gal_sub = (wfn_read_s >= 0.005 or gal_fit_s >= 0.005 or gal_load_s >= 0.005)
+        if has_gal_sub:
+            if wfn_read_s >= 0.005:
+                stages.append(("read wavefunctions", wfn_read_s, peak("ht.wfn_read"), 0))
+            if gal_fit_s >= 0.005:
+                stages.append(("Galerkin basis fit", gal_fit_s,
+                               peak("ht.galerkin_fit", "ht.galerkin_write"), 0))
+            if gal_load_s >= 0.005:
+                stages.append(("load Galerkin basis", gal_load_s, peak("ht.galerkin_load"), 0))
+        elif gal_s >= 0.005:
+            stages.append(("read wavefunctions", gal_s,
+                           peak("initialize_wfns", "htransform.setup"), 0))
+        if qp_rot_s >= 0.005:
+            stages.append(("QP rotations", qp_rot_s, peak("ht.qp_rotations"), 0))
 
-        # Group 2: Hamiltonian f(H) interpolation
-        interp_children = [
-            ("real-space f(H)_R transform", fh_s, peak("ht.build_fH_R")),
-            ("Wigner-Seitz pair table", ws_s, peak("ht.ws_code_table")),
-            ("k-path setup & Fourier transform", prep_s, peak("ht.kpath_prep")),
-            ("k-path eigensolve & Newton inv", loop_s + recov_s,
-             peak("ht.kpath_loop", "ht.post_kpath", "ht.kpath_host_tail")),
-        ]
-        interp_children = [c for c in interp_children if c[1] >= 0.005]
+        # Stage 2: Hamiltonian f(H) interpolation (broken out accurately)
+        interp_children: list[tuple[str, float, float | None]] = []
+        if fh_s >= 0.005:
+            interp_children.append(("real-space f(H)_R", fh_s, peak("ht.build_fH_R")))
+        if ws_s >= 0.005:
+            interp_children.append(("Wigner-Seitz pair table", ws_s, peak("ht.ws_code_table")))
+        # Quick k-point placement (< 0.05 s) is omitted; show only when route compile/setup is material.
+        if prep_s >= 0.05:
+            interp_children.append(("k-path route setup", prep_s, peak("ht.kpath_prep")))
+        if fourier_s >= 0.005 or eigh_s >= 0.005:
+            if fourier_s >= 0.005:
+                interp_children.append(("Fourier interpolation", fourier_s, peak("ht.kpath_fourier")))
+            if eigh_s >= 0.005:
+                interp_children.append(("k-path eigensolve", eigh_s, peak("ht.kpath_eigh")))
+        elif loop_s >= 0.005:
+            interp_children.append(("Fourier interp. & eigensolve", loop_s, peak("ht.kpath_loop")))
+        if recov_s >= 0.005:
+            interp_children.append(("Newton inversion", recov_s,
+                                    peak("ht.post_kpath", "ht.kpath_host_tail")))
         if interp_children:
             interp_tot = sum(c[1] for c in interp_children)
             interp_pks = [c[2] for c in interp_children if c[2] is not None]

@@ -114,6 +114,12 @@ class DavidsonPlan:
     subspace: object
     normalizer: object
     solve: object
+    _progress_holder: tuple = ()
+
+    def set_progress(self, callback) -> None:
+        """Swap the live per-iteration progress callback without retracing."""
+        if self._progress_holder:
+            self._progress_holder[0][0] = callback
 
     @property
     def workspace_specs(self):
@@ -148,7 +154,7 @@ def _whiten(p, normalizer):
 
 
 def _make_step(apply_h, precondition, subspace, normalizer, block, capacity, data, tolerance, budget, stall_patience,
-               lock_converged=False, n_converge=None, margin_lock=1.0):
+               lock_converged=False, n_converge=None, margin_lock=1.0, progress_holder=None):
     """Only small correction blocks cross conditionals; capacity buffers alias.
 
     ``lock_converged``: a root whose residual already passes the test adds no
@@ -235,13 +241,23 @@ def _make_step(apply_h, precondition, subspace, normalizer, block, capacity, dat
         )
         status = jnp.where((status == RUNNING) & (rank == 0), NO_DIRECTIONS, status)
         status = jnp.where(finite_correction, status, NONFINITE).astype(jnp.int32)
-        return _State(v, hv, h, base+rank, st.iterations+1, status, x, e, norms,
-                      st.matvecs+rank, st.restarts+restart.astype(jnp.int32), best, stalled)
+        it_next = st.iterations + 1
+        mv_next = st.matvecs + rank
+        if progress_holder is not None:
+            n_conv = jnp.sum(passes[:n_test]).astype(jnp.int32)
+            def _emit_progress(it_v, nc_v, wr_v, mv_v, st_v):
+                fn = progress_holder[0]
+                if fn is not None:
+                    fn(it_v, nc_v, wr_v, mv_v, st_v)
+            jax.debug.callback(_emit_progress, it_next, n_conv, worst, mv_next, status)
+        return _State(v, hv, h, base+rank, it_next, status, x, e, norms,
+                      mv_next, st.restarts+restart.astype(jnp.int32), best, stalled)
     return step
 
 
 def plan_davidson(apply_h, precondition, *, n_eig, capacity, vector_shape, vector_sharding=None,
-                  lock_converged=False, n_converge=None, margin_lock=1.0):
+                  lock_converged=False, n_converge=None, margin_lock=1.0,
+                  enable_progress: bool = False):
     """Plan a complex128 local solver before solver compilation.
 
     ``apply_h(data, vectors)`` preserves ``(rows, *vector_shape)`` and must
@@ -274,6 +290,7 @@ def plan_davidson(apply_h, precondition, *, n_eig, capacity, vector_shape, vecto
     subspace = plan_subspace(capacity=capacity, n_eig=n_eig, vector_sharding=vector_sharding)
     normalizer = plan_subspace(capacity=n_eig, n_eig=n_eig, vector_sharding=vector_sharding)
     block = n_eig
+    progress_holder = [None] if enable_progress else None
 
     def solve(data, initial, tolerance=1e-8, max_iterations=100, stall_patience=0):
         if initial.shape != (block,)+vector_shape or initial.dtype != jnp.complex128:
@@ -304,7 +321,7 @@ def plan_davidson(apply_h, precondition, *, n_eig, capacity, vector_shape, vecto
             lambda st: (st.status == RUNNING) & (st.iterations < max_iterations),
             _make_step(apply_h, precondition, subspace, normalizer, block, capacity, data, tolerance, max_iterations, stall_patience,
                        lock_converged=lock_converged, n_converge=n_converge,
-                       margin_lock=margin_lock), state)
+                       margin_lock=margin_lock, progress_holder=progress_holder), state)
         info = DavidsonInfo(result.status, result.iterations, result.matvecs,
                             result.restarts, result.size, result.residuals)
         return result.values, result.vectors, info
@@ -315,10 +332,15 @@ def plan_davidson(apply_h, precondition, *, n_eig, capacity, vector_shape, vecto
         solve = jax.jit(solve)
     else:
         solve = jax.jit(solve, in_shardings=jax.sharding.SingleDeviceSharding(jax.local_devices()[0]))
-    return DavidsonPlan(n_eig, capacity, vector_shape, subspace, normalizer, solve)
+    return DavidsonPlan(
+        n_eig, capacity, vector_shape, subspace, normalizer, solve,
+        _progress_holder=((progress_holder,) if progress_holder is not None else ()),
+    )
 
 
-def plan_local_davidson(apply_h, precondition, *, n_eig, capacity, vector_shape):
+def plan_local_davidson(apply_h, precondition, *, n_eig, capacity, vector_shape,
+                        enable_progress: bool = False):
     """One-device specialization of :func:`plan_davidson` (same algorithm)."""
     return plan_davidson(apply_h, precondition, n_eig=n_eig,
-                         capacity=capacity, vector_shape=vector_shape)
+                         capacity=capacity, vector_shape=vector_shape,
+                         enable_progress=enable_progress)

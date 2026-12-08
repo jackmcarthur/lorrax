@@ -2405,21 +2405,25 @@ def _w_tile_gauge(wfn, centroids_path, keep_idx, n_rmu, restart_file, log):
             CoulombGeometry.from_wfn(wfn))
 
 
-def _record_htransform_receipts(key: str, rank_records=(), quality_records=()) -> None:
-    """The htransform receipts as one stage row each (``report_lines``); the
-    whole receipt goes to the JSON sidecar under ``key``."""
+def _record_htransform_receipts(key: str, rank_records=(), quality_records=(), *,
+                                target: tuple[str, str] | None = None,
+                                elapsed_s: float | None = None) -> None:
+    """Record H-transform receipts to DEBUG sidecar and emit the shared BSE H-transform card."""
     from common.scientific_output import (htransform_quality_lines,
                                           spectral_compression_lines)
+    from .report_lines import emit_bse_htransform_card
     for receipt in rank_records:
         _LOGGER.debug("htransform spectral compression", extra=record(
             f"{key}.spectral_compression", lines=spectral_compression_lines(receipt)))
-        for label, value in galerkin_rows(receipt):
-            stage_row(label, value)
     for receipt in quality_records:
         _LOGGER.debug("htransform interpolation quality", extra=record(
             f"{key}.quality", lines=htransform_quality_lines(receipt)))
-        for label, value in locality_rows(receipt):
-            stage_row(label, value)
+    emit_bse_htransform_card(
+        target=target,
+        rank_records=rank_records,
+        quality_records=quality_records,
+        elapsed_s=elapsed_s,
+    )
 
 
 _EXB_TIMER_SECTIONS = {
@@ -2432,6 +2436,20 @@ _EXB_TIMER_SECTIONS = {
     "w_r_and_build": ("exb.direct_kernel",),
     "solve_scan_cold": ("exb.solve",),
     "outputs": ("exb.outputs",),
+}
+
+
+_EXB_TIMER_LABELS = {
+    "imports_and_runtime": "runtime + imports",
+    "load_bse": "read inputs & restart",
+    "htransform_setup": "H-transform Galerkin setup",
+    "htransform_psi_cQ": "H-transform psi_c(k+Q)",
+    "vq_prepare": "exchange V(Q) setup",
+    "refit_prepare_and_null": "exchange V(Q) refit setup",
+    "vq_eval": "exchange V(Q) eval",
+    "w_r_and_build": "direct W_R & solver setup",
+    "solve_scan_cold": "Q-path Davidson solve",
+    "outputs": "outputs",
 }
 
 
@@ -2448,7 +2466,8 @@ def _exb_timing_rows(timers: dict[str, float]) -> tuple:
     for label, sec in timers.items():
         sec_names = _EXB_TIMER_SECTIONS.get(label, ())
         peaks = [peak_by_sec[s] for s in sec_names if s in peak_by_sec]
-        rows.append((label, float(sec), max(peaks) if peaks else None))
+        disp = _EXB_TIMER_LABELS.get(label, label)
+        rows.append((disp, float(sec), max(peaks) if peaks else None))
     return tuple(rows)
 
 
@@ -2534,6 +2553,34 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
         "ScaLAPACK on CPU. Batched LA is a schedule, not a backend",
     ))
     report.sampling(wfn=wfn, sym=sym, show_grid_header=False, show_kpoints=False)
+    from common.input_preflight import InputFileSpec, validate_input_files
+    _in_dir = os.path.dirname(os.path.abspath(args.input))
+    _grid = tuple(int(v) for v in wfn.kgrid)
+    _nb_wfn = int(np.asarray(wfn.energies).shape[-1])
+    _min_b = int(getattr(wfn, "nelec", 0) or 0) + int(args.n_cond)
+    _specs: list[InputFileSpec] = [
+        InputFileSpec("input deck", args.input, kind="deck", required=True),
+        InputFileSpec("wavefunctions", str(wfn_name), kind="wfn", required=True,
+                      note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb_wfn} bands"),
+        InputFileSpec("GW/BSE restart", str(restart_file), kind="restart", required=True),
+    ]
+    _cent_raw = params.get("centroids_file")
+    if _cent_raw:
+        _cent_p = _cent_raw if os.path.isabs(str(_cent_raw)) else os.path.join(_in_dir, str(_cent_raw))
+        _specs.append(InputFileSpec("ISDF centroids", _cent_p, kind="centroids", required=True))
+    if str(getattr(args, "vq_mode", "interp")) == "interp":
+        _zeta_p = os.path.join(_in_dir, "zeta_q.h5")
+        if os.path.exists(_zeta_p):
+            _specs.append(InputFileSpec("ISDF zeta", _zeta_p, kind="zeta", required=True))
+    if getattr(args, "eqp", None):
+        _specs.append(InputFileSpec("QP corrections", str(args.eqp), kind="eqp", required=True,
+                                    min_bands=_min_b, expected_nk=int(sym.nk_tot)))
+    if getattr(args, "dipole", None):
+        _specs.append(InputFileSpec("dipole matrix elements", str(args.dipole), kind="dipole",
+                                    required=True, min_bands=_min_b,
+                                    expected_nk=int(sym.nk_tot),
+                                    expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1)))
+    report.input_files_card(validate_input_files(_specs, strict=True, stage="exb.input_preflight"))
 
 
 def _exb_hermiticity_text(args) -> str:
@@ -2810,7 +2857,6 @@ def main(argv=None):
             if len(_path_rank_records) != 1:
                 raise RuntimeError(
                     f"exciton_bands htransform returned {len(_path_rank_records)} spectral receipts; expected one")
-            _record_htransform_receipts("exciton_bands.path_htransform", _path_rank_records)
             stage_row("Q path", "\n".join(
                 [f"{int(nQ_path)} points"] + path_node_lines(Qpath, node_idx, node_labels)))
             t0 = time.time()
@@ -2844,7 +2890,13 @@ def main(argv=None):
             if len(_path_quality_records) != 1:
                 raise RuntimeError(
                     f"exciton_bands htransform returned {len(_path_quality_records)} interpolation-quality receipts; expected one")
-            _record_htransform_receipts("exciton_bands.path_htransform", quality_records=_path_quality_records)
+            _record_htransform_receipts(
+                "exciton_bands.path_htransform",
+                rank_records=_path_rank_records,
+                quality_records=_path_quality_records,
+                target=("Q-path", f"{qpath_label_string(node_labels, nQ_path)} x {nk} coarse k"),
+                elapsed_s=time.time() - t0,
+            )
             psi_cQ_X, psi_cQ_Y, eps_cQ, partner = _path_stacks(
                 args, bundle, data, nQ, nk, n_rmu, mesh_xy, q_inv=_q_inv)
             continuum_ry = _continuum_threshold_ry(eps_cQ, data["eps_v"], n_val=n_val, n_cond=n_cond)

@@ -1311,7 +1311,8 @@ def parse_args(argv=None):
 
 def _report_run_facts(report, *, args, params, wfn, wfn_path, sym, meta, pseudos,
                       vnl_setup, hubbard_setup, hubbard_in, hubbard_stamp,
-                      bispinor, nval, ncond, nband, nband_eff, head_nbands) -> None:
+                      bispinor, nval, ncond, nband, nband_eff, head_nbands,
+                      input_file: str | None = None) -> None:
     """Compact PARAMETERS, ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY (print-only)."""
     from common.memory_plan import build_dipole_memory_plan, device_memory_limits
     from psp import hubbard_ops
@@ -1390,6 +1391,37 @@ def _report_run_facts(report, *, args, params, wfn, wfn_path, sym, meta, pseudos
     )
     report.memory_plan(plan)
     report.sampling(wfn=wfn, sym=sym, show_grid_header=False, show_kpoints=False)
+    from common.input_preflight import InputFileSpec, validate_input_files
+    _kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+    _nb = int(np.asarray(wfn.energies).shape[-1])
+    _specs: list[InputFileSpec] = []
+    if input_file:
+        _specs.append(InputFileSpec("input deck", str(input_file), kind="deck", required=True))
+    _specs.append(InputFileSpec(
+        "wavefunctions", str(wfn_path), kind="wfn", required=True,
+        note=f"{_kg[0]}x{_kg[1]}x{_kg[2]} ({int(sym.nk_red)} IBZ), {_nb} bands",
+    ))
+    if not args.skip_vnl:
+        _u_note = dict(upf_rows)
+        for _el in sorted(pseudos):
+            _p_path = getattr(pseudos[_el], "_source_path", None)
+            if _p_path:
+                _raw_n = _u_note.get(_el, "ok")
+                _bn = Path(str(_p_path)).name
+                if _raw_n.startswith(f"{_bn}, "):
+                    _raw_n = _raw_n[len(_bn) + 2:]
+                _specs.append(InputFileSpec(
+                    f"UPF ({_el})", str(_p_path), kind="upf", required=True,
+                    note=_raw_n,
+                ))
+    if hubbard_in is not None:
+        for _hr, _hp in (("DFT+U parameters", getattr(hubbard_in, "input_path", None)),
+                         ("DFT+U occupations", getattr(hubbard_in, "occupations_path", None))):
+            if _hp:
+                _specs.append(InputFileSpec(_hr, str(_hp), kind="generic", required=True))
+    report.input_files_card(validate_input_files(
+        _specs, strict=True, stage="dipole.input_preflight",
+    ))
 
 
 def _parallel_transport_outcome(args, pt_path, capture):
@@ -1868,7 +1900,7 @@ def main(argv=None):
 			hubbard_setup=hubbard_setup, hubbard_in=hubbard_in,
 			hubbard_stamp=hubbard_stamp, bispinor=bispinor, nval=nval,
 			ncond=ncond, nband=nband, nband_eff=nband_eff,
-			head_nbands=head_nbands)
+			head_nbands=head_nbands, input_file=str(input_path))
 
 		nk = int(sym.nk_tot)
 		nb = int(nband_eff)

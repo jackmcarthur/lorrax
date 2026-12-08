@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import os
+import time
+
+import numpy as np
 
 # THE startup call (runtime module docstring) before any jax-collective
 # code: env defaults (x64), jax.distributed (the ring matvec uses
@@ -37,20 +40,47 @@ from .bse_ring_comm import create_mesh_2d, create_mesh_xy_from_flags
 from file_io.restart_bundle import (_find_restart_file)
 from .bse_io import write_eigenvectors_stream
 from .report_lines import (bse_method_rows, bse_parameter_rows,
-                           bse_results_lines, deck_flag_rows, galerkin_rows,
+                           bse_results_lines, deck_flag_rows,
+                           emit_bse_htransform_card, galerkin_rows,
                            locality_rows, spectrum_rows, window_direct_gap)
 
 log = get_logger(__name__)
 
 #: The report's major-stage table: ``(label, timing sections...)``.
 _STAGES = (
-    ("restart & window load", "bse.load"),
-    ("BSE eigensolve", "bse.eigensolve"),
+    ("read inputs & assemble matvec", "bse.load"),
+    ("Davidson diagonalization", "bse.eigensolve"),
     ("exciton dipoles", "bse.exciton_dipoles"),
     ("eigenvector write", "bse.write_eigenvectors"),
-    ("roots & spectra write", "bse.write_roots", "bse.write_spectra"),
+    ("eigenvalues & spectra write", "bse.write_roots", "bse.write_spectra"),
     ("Haydock absorption", "bse.haydock"),
 )
+
+
+def _bse_stages(args, *, has_kgrid_fine: bool | None = None):
+    """Stage labels for the TIMING table matching the actual BSE run path."""
+    if has_kgrid_fine is None:
+        try:
+            _dk_params, _ = deck_params(args.input)
+        except Exception:  # noqa: BLE001
+            _dk_params = {}
+        has_kgrid_fine = bool(_dk_params.get("kgrid_fine"))
+    load_lbl = ("inputs, H-transform & matvec" if has_kgrid_fine
+                else "read inputs & assemble matvec")
+    solve_lbl = (
+        "Davidson diagonalization" if getattr(args, "tda", True) else
+        "structure-preserving Davidson"
+        if getattr(args, "full_bse_solver", "davidson") == "davidson"
+        else "dense BSE diagonalization"
+    )
+    return (
+        (load_lbl, "bse.load"),
+        (solve_lbl, "bse.eigensolve"),
+        ("exciton dipoles", "bse.exciton_dipoles"),
+        ("eigenvector write", "bse.write_eigenvectors"),
+        ("eigenvalues & spectra write", "bse.write_roots", "bse.write_spectra"),
+        ("Haydock absorption", "bse.haydock"),
+    )
 
 
 def _host_replica(array):
@@ -136,8 +166,9 @@ def _preview_lanczos(
     # We pass fermi_energy=0.0 (default) and rely on enk_full's reference.
     has_post_stage = (dipole_file is not None) or (write_eigs is not None)
     n_stages = 2 + int(has_post_stage) + int(haydock is not None)
-    with manual_stage(1, n_stages, "BSE window from the restart",
+    with manual_stage(1, n_stages, "Reading inputs and assembling BSE matvec",
                       name="bse.load") as stage:
+        _t_load0 = time.perf_counter()
         data = load_bse_data_from_restart_sharded(
             restart_file, n_val=n_val, n_cond=n_cond, mesh_xy=mesh_xy,
             input_file=input_file, n_occ=n_occ,
@@ -174,26 +205,6 @@ def _preview_lanczos(
                 int(data["n_val"]), int(data["n_cond"]), n_occ, grid_x,
                 grid_y, degeneracy_mode=degeneracy_mode,
                 degeneracy_tol_ry=degeneracy_tol_ry, wfn=wfn)
-        # The BSE-grid htransform (kgrid_fine) and QP-rotation receipts: one
-        # row each here, the whole receipt in the JSON sidecar.
-        from common.scientific_output import (htransform_quality_lines,
-                                              spectral_compression_lines)
-        for receipt in _htransform_rank_records:
-            log.debug("BSE-grid htransform spectral compression", extra=record(
-                "bse.htransform.spectral_compression",
-                lines=spectral_compression_lines(receipt)))
-            for label, value in galerkin_rows(receipt):
-                stage_row(label, value)
-        for receipt in _htransform_quality_records:
-            log.debug("BSE-grid htransform interpolation quality", extra=record(
-                "bse.htransform.quality", lines=htransform_quality_lines(receipt)))
-            for label, value in locality_rows(receipt):
-                stage_row(label, value)
-        if qp_rotation is not None:
-            from .bse_qp_rotation import report_lines, summary_text
-            log.debug("QP-rotated basis", extra=record(
-                "bse.qp_rotation", lines=list(report_lines(qp_rotation))))
-            stage_row("QP basis", summary_text(qp_rotation))
         nkx = data["nkx"]; nky = data["nky"]; nkz = data["nkz"]
         nk = nkx * nky * nkz
         nv_l, nc_l = int(data["n_val"]), int(data["n_cond"])
@@ -204,6 +215,41 @@ def _preview_lanczos(
             f" [widened from {req_nv}v x {req_nc}c for multiplet closure]"
             if (nv_l != req_nv or nc_l != req_nc) else ""
         )
+        # Card 1: restart tensors & input files read
+        _read_details: list[tuple[str, str]] = [
+            ("restart file", os.path.basename(str(restart_file))),
+            ("centroids", f"{int(data['n_rmu'])} ISDF sites"),
+        ]
+        if eqp_file is not None:
+            _read_details.append(("QP energies", os.path.basename(str(eqp_file))))
+        elif qp_rotation is not None:
+            from .bse_qp_rotation import report_lines, summary_text
+            log.debug("QP-rotated basis", extra=record(
+                "bse.qp_rotation", lines=list(report_lines(qp_rotation))))
+            _read_details.append(("QP basis", summary_text(qp_rotation)))
+        emit_milestone(
+            f"Read restart tensors ({os.path.basename(str(restart_file))})",
+            details=_read_details,
+        )
+        # Card 2 (when densified via kgrid_fine): shared abbreviated H-transform card
+        from common.scientific_output import (htransform_quality_lines,
+                                              spectral_compression_lines)
+        for receipt in _htransform_rank_records:
+            log.debug("BSE-grid htransform spectral compression", extra=record(
+                "bse.htransform.spectral_compression",
+                lines=spectral_compression_lines(receipt)))
+        for receipt in _htransform_quality_records:
+            log.debug("BSE-grid htransform interpolation quality", extra=record(
+                "bse.htransform.quality", lines=htransform_quality_lines(receipt)))
+        if _htransform_rank_records or _htransform_quality_records:
+            co_str = (f"{int(kgrid[0])}x{int(kgrid[1])}x{int(kgrid[2])} coarse"
+                      if kgrid is not None else "coarse")
+            emit_bse_htransform_card(
+                target=("grid", f"{co_str} -> {nkx}x{nky}x{nkz} fine ({nk} k-points)"),
+                rank_records=_htransform_rank_records,
+                quality_records=_htransform_quality_records,
+            )
+        # Card 3: assembled BSE matvec operator
         if n_occ_bse is not None:
             band_desc = (
                 f"val [{n_occ_bse - nv_l + 1}:{n_occ_bse}] ({nv_l}), "
@@ -211,21 +257,28 @@ def _preview_lanczos(
             )
         else:
             band_desc = f"{nv_l} valence, {nc_l} conduction{snapped_txt}"
-        stage_row("bands", band_desc)
         n_phys_tr = nv_l * nc_l * nk
         n_pad_tr = int(data["n_cond_pad"]) * int(data["n_val_pad"]) * nk
-        tr_desc = f"{n_phys_tr} ({nv_l}v x {nc_l}c x {nk} k)"
+        tr_desc = f"{n_phys_tr:,} ({nv_l}v x {nc_l}c x {nk} k)"
         if n_pad_tr != n_phys_tr:
-            tr_desc += f"; {n_pad_tr} mesh-padded"
-        stage_row("transitions", tr_desc)
+            tr_desc += f"; {n_pad_tr:,} mesh-padded"
+        matvec_details: list[tuple[str, str]] = [
+            ("bands", band_desc),
+            ("transitions", tr_desc),
+        ]
         if include_W:
             w_series = str(data.get("w0_series") or data.get("screening_diagrams") or "w_rpa")
             w_src = f"{w_series} static W(0)"
             if data.get("q0_head_text"):
                 w_src += f"; {data['q0_head_text']}"
-            stage_row("direct W(0)", w_src)
-        stage.result(f"psi, W and V on {int(data['n_rmu'])} centroids, "
-                     f"{nkx} x {nky} x {nkz} k")
+            matvec_details.append(("direct W(0)", w_src))
+        emit_milestone(
+            "Assembled BSE matvec operator",
+            elapsed_s=time.perf_counter() - _t_load0,
+            details=matvec_details,
+        )
+        stage.result(f"BSE matvec ready ({nv_l}v x {nc_l}c x {nkx}x{nky}x{nkz} k = "
+                     f"{n_phys_tr:,} transitions)")
     nc_pad = int(data["n_cond_pad"])
     nv_pad = int(data["n_val_pad"])
     # The window this run is ACTUALLY solving, read off the loader — which
@@ -260,18 +313,31 @@ def _preview_lanczos(
     # is the number worth comparing across decks, and the only honest way
     # to say "the BSE solve cost X" (the matvec itself runs many times
     # and must NOT be timed per call).
-    with manual_stage(2, n_stages, "BSE eigensolve",
+    stage2_title = (
+        "Davidson iterative diagonalization" if tda else
+        "Structure-preserving Davidson diagonalization" if full_davidson else
+        "Dense full-BSE diagonalization"
+    )
+    with manual_stage(2, n_stages, stage2_title,
                       name="bse.eigensolve") as _sec:
+        n_phys_states = n_val_eff * n_cond_eff * nk
         if tda:
-            stage_row("solver", f"davidson, {int(n_eig)} roots, at most "
-                                f"{block_max_iter} iterations")
+            stage_row("solver", f"Davidson iterative diagonalization ({davidson_precond} diagonal)")
+            stage_row("problem", f"{int(n_eig)} eigenstates (+ {int(davidson_margin)} margin) "
+                                 f"in {n_phys_states:,}-state space")
+            stage_row("stopping", f"residual < {float(davidson_tol_mev):g} meV, "
+                                  f"capped at {block_max_iter} iterations")
         elif full_davidson:
-            stage_row("solver", f"structure-preserving Davidson for the full BSE, {int(n_eig)} "
-                                f"roots + up to {int(davidson_margin)} margin, at most "
-                                f"{block_max_iter} iterations")
+            stage_row("solver", f"structure-preserving Davidson iterative diagonalization "
+                                f"({davidson_precond} diagonal)")
+            stage_row("problem", f"{int(n_eig)} eigenstates (+ {int(davidson_margin)} margin) "
+                                 f"in {n_phys_states:,}-state full BSE")
+            stage_row("stopping", f"residual < {float(davidson_tol_mev):g} meV, "
+                                  f"capped at {block_max_iter} iterations")
         else:
-            stage_row("solver", f"dense structure-preserving full BSE, "
-                                f"{int(n_eig)} of {int(bse_dim)} roots")
+            stage_row("solver", "dense structure-preserving full-BSE diagonalization")
+            stage_row("problem", f"{int(n_eig)} of {n_phys_states:,} eigenstates")
+        _t_sol0 = time.perf_counter()
         eigenvalues, eigenvectors, _ = solve_bse_sharded(
             data, mesh_xy, n_eig=n_eig, max_iter=block_max_iter,
             include_W=include_W, tda=tda,
@@ -286,44 +352,48 @@ def _preview_lanczos(
                                     float(davidson_margin_tol_mev) / (RYD_TO_EV * 1.0e3)),
             keep_W_R=haydock is not None,
             full_solver=full_bse_solver, full_on_indefinite=full_bse_instability,
+            show_progress=True,
         )
         _sec.watch(eigenvalues, eigenvectors)
-        _sec.result(f"{int(n_eig)} roots of the {int(bse_dim)}-state "
+        _sol_s = time.perf_counter() - _t_sol0
+        stopped = None
+        if tda:
+            stopped = _davidson_report(n_eig=n_eig, tol_mev=float(davidson_tol_mev),
+                                       budget=block_max_iter, dim=bse_dim)
+        stability_rows = ()
+        if full_davidson:
+            stopped, stability_rows = _full_davidson_report()
+        elif not tda:
+            from .bse_nontda import LAST_DENSE as _dense_snap
+            if _dense_snap:
+                stability_rows = ((
+                    "stability",
+                    f"positive definite (dense {_dense_snap['route']}); "
+                    f"symplectic residual max|X^H X - Y^H Y - I| = {float(_dense_snap['symplectic_residual']):.2e}",
+                ),)
+        eigenvalues_host = jax.device_get(eigenvalues).real
+        if eigenvalues_host.size:
+            s1_ev = float(eigenvalues_host[0]) * RYD_TO_EV
+            s_top_ev = float(eigenvalues_host[min(int(n_eig), eigenvalues_host.size) - 1]) * RYD_TO_EV
+            win_txt = f"{n_val_eff}v x {n_cond_eff}c x {nk} k ({n_phys_states:,} states"
+            win_txt += f", {bse_dim:,} padded)" if bse_dim != n_phys_states else ")"
+            solve_details: list[tuple[str, str]] = [
+                ("window", win_txt),
+                ("lowest states", f"S1 = {s1_ev:.5f} eV .. S{int(n_eig)} = {s_top_ev:.5f} eV"),
+            ]
+            if stopped:
+                solve_details.append(("convergence", stopped))
+            for sk, sv in stability_rows:
+                solve_details.append((sk, sv))
+            emit_milestone(
+                "Converged TDA BSE (Davidson)" if tda else (
+                    "Converged full BSE (structure-preserving Davidson)" if full_davidson
+                    else "Diagonalized full BSE (dense)"),
+                elapsed_s=_sol_s,
+                details=solve_details,
+            )
+        _sec.result(f"{int(n_eig)} eigenstates of the {n_phys_states:,}-state "
                     + ("TDA" if tda else "full") + " BSE")
-    stopped = None
-    if tda:
-        stopped = _davidson_report(n_eig=n_eig, tol_mev=float(davidson_tol_mev),
-                                   budget=block_max_iter, dim=bse_dim)
-    stability_rows = ()
-    if full_davidson:
-        stopped, stability_rows = _full_davidson_report()
-    elif not tda:
-        from .bse_nontda import LAST_DENSE as _dense_snap
-        if _dense_snap:
-            stability_rows = ((
-                "stability",
-                f"positive definite (dense {_dense_snap['route']}); "
-                f"symplectic residual max|X^H X - Y^H Y - I| = {float(_dense_snap['symplectic_residual']):.2e}",
-            ),)
-    eigenvalues_host = jax.device_get(eigenvalues).real
-    if eigenvalues_host.size:
-        s1_ev = float(eigenvalues_host[0]) * RYD_TO_EV
-        s_top_ev = float(eigenvalues_host[min(int(n_eig), eigenvalues_host.size) - 1]) * RYD_TO_EV
-        n_phys_states = n_val_eff * n_cond_eff * nk
-        win_txt = f"{n_val_eff}v x {n_cond_eff}c x {nk} k ({n_phys_states} states"
-        win_txt += f", {bse_dim} padded)" if bse_dim != n_phys_states else ")"
-        solve_details: list[tuple[str, str]] = [
-            ("window", win_txt),
-            ("lowest roots", f"S1 = {s1_ev:.5f} eV .. S{int(n_eig)} = {s_top_ev:.5f} eV"),
-        ]
-        if stopped:
-            solve_details.append(("status", stopped))
-        emit_milestone(
-            "Solved TDA BSE" if tda else (
-                "Solved full BSE (structure-preserving)" if full_davidson
-                else "Solved full BSE (dense eigh)"),
-            details=solve_details,
-        )
     log.debug(f"Lowest {n_eig} eigenvalues (Ry): {eigenvalues_host}")
     log.debug(f"Lowest {n_eig} eigenvalues (eV): {eigenvalues_host * RYD_TO_EV}")
 
@@ -331,13 +401,7 @@ def _preview_lanczos(
     dipoles = d_alpha = de_op = dipole_attrs = None
     n_write = 0
     if has_post_stage:
-        post_title = (
-            "Exciton dipoles & eigenvectors"
-            if (dipole_file is not None and write_eigs is not None)
-            else "Exciton dipoles" if dipole_file is not None
-            else "Exciton eigenvectors"
-        )
-        with manual_stage(3, n_stages, post_title, name="bse.output") as _out:
+        with manual_stage(3, n_stages, "Absorption and post-processing", name="bse.output") as _out:
             if dipole_file is not None:
                 from file_io.restart_bundle import read_metadata
                 from .absorption_common import (build_dipole_vector_bse,
@@ -1077,7 +1141,7 @@ def _file_rows(result, wfn_path, args):
     rows += [(label, "written", path) for label, path in (
         ("exciton eigenvectors", result["eigenvector_file"]),
         ("Haydock absorption", result["haydock_file"])) if path]
-    rows += [("exciton energies, all roots", "written", path)
+    rows += [("exciton energies", "written", path)
              for path in result["roots_files"]]
     rows += [("window transitions", "written", path)
              for path in result.get("noeh_files", ())]
@@ -1137,16 +1201,20 @@ def _report_environment(report, args):
             resolve_device_budget_gb(deck_mem_gb)
         except Exception:  # noqa: BLE001
             pass
+    kgrid_fine = params.get("kgrid_fine")
     report.heading("Method")
-    report.emit_lines(kv_block_lines(bse_method_rows(args)))
-    report.parameters(bse_parameter_rows(args, source=deck_source(args.deck_named)))
+    report.emit_lines(kv_block_lines(bse_method_rows(
+        args, kgrid_coarse=tuple(int(x) for x in wfn.kgrid), kgrid_fine=kgrid_fine,
+    )))
+    report.parameters(bse_parameter_rows(
+        args, source=deck_source(args.deck_named), kgrid_fine=kgrid_fine,
+    ))
     report.electronic_structure(
         wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_path)),
         sys_dim=params.get("sys_dim"), include_time_reversal=False,
     )
     budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
     n_mu_est = _estimate_bse_n_mu(params, args)
-    kgrid_fine = params.get("kgrid_fine")
     nk_bse = int(sym.nk_tot)
     if kgrid_fine:
         try:
@@ -1179,6 +1247,48 @@ def _report_environment(report, args):
             if args.write_eigs is not None else "not requested"),
     ))
     report.sampling(wfn=wfn, sym=sym, show_grid_header=False, show_kpoints=False)
+    # Upfront INPUT FILES preflight: verify every file the BSE run reads before Stage 1.
+    from common.input_preflight import InputFileSpec, validate_input_files
+    _in_dir = os.path.dirname(os.path.abspath(args.input))
+    _n_occ_req = int(args.n_occ) if getattr(args, "n_occ", None) is not None else int(getattr(wfn, "nelec", 0) or 0)
+    _min_b = (_n_occ_req + int(args.n_cond)) if _n_occ_req > 0 else None
+    _grid = tuple(int(x) for x in wfn.kgrid)
+    _nb_wfn = int(np.asarray(wfn.energies).shape[-1])
+    _specs: list[InputFileSpec] = [
+        InputFileSpec("input deck", args.input, kind="deck", required=True),
+        InputFileSpec("wavefunctions", str(wfn_path), kind="wfn", required=True,
+                      note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb_wfn} bands"),
+    ]
+    _rst_path = None
+    try:
+        _rst_path = _find_restart_file(args.input)
+    except Exception:  # noqa: BLE001
+        _rst_path = None
+    _specs.append(InputFileSpec(
+        "GW/BSE restart", _rst_path, kind="restart", required=True,
+        need_W=not (bool(args.rpa) or not bool(args.bse)),
+    ))
+    _cent_raw = params.get("centroids_file")
+    if _cent_raw:
+        _cent_p = _cent_raw if os.path.isabs(str(_cent_raw)) else os.path.join(_in_dir, str(_cent_raw))
+        _specs.append(InputFileSpec("ISDF centroids", _cent_p, kind="centroids", required=True))
+    if args.eqp:
+        _specs.append(InputFileSpec(
+            "QP corrections", str(args.eqp), kind="eqp", required=True,
+            min_bands=_min_b, expected_nk=int(sym.nk_tot),
+        ))
+    if args.qp_rotations:
+        _specs.append(InputFileSpec(
+            "QP rotations", str(args.qp_rotations), kind="qp_rotations", required=True,
+            min_bands=_min_b,
+        ))
+    if args.dipole:
+        _specs.append(InputFileSpec(
+            "dipole matrix elements", str(args.dipole), kind="dipole", required=True,
+            min_bands=_min_b, expected_nk=int(sym.nk_tot),
+            expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1),
+        ))
+    report.input_files_card(validate_input_files(_specs, strict=True, stage="bse.input_preflight"))
     return wfn_path, wfn, sym
 
 
@@ -1196,7 +1306,7 @@ def main(argv=None) -> int:
     # preserving definite-pencil / product solve).  TDA stays the default.
     report_path = os.path.abspath(args.report_file or "bse.out")
     with RunSession(RUNTIME, "bse", ScientificProductionReport, report_path,
-                    stages=_STAGES, driver="bse",
+                    stages=_bse_stages(args), driver="bse",
                     purpose="Bethe-Salpeter eigensolve") as run:
         report = run.report
         report.begin(input_file=args.input)

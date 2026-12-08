@@ -1160,7 +1160,7 @@ def _orbit_labels(indices, lattice, sym, what: str):
 
 
 def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
-            band_chunk_size):
+            band_chunk_size, *, on_chunk=None):
     """Mesh-legal ``(nk,nb,ns,n_pad)`` y-face samples, without a host gather.
 
     ``psi_{nk,s}(rows / lattice)`` at every full-zone k through GW's face
@@ -1177,7 +1177,7 @@ def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
         centroid_indices=np.asarray(indices, dtype=np.int64),
         centroid_lattice=tuple(int(v) for v in lattice), placement="none",
         bispinor=bool(bispinor), k_domain="full_bz",
-        print_fn=log.debug).faces
+        on_chunk=on_chunk, print_fn=log.debug).faces
     del psi_x
     psi_y = jax.jit(lambda a: a, out_shardings=NamedSharding(
         mesh_xy, P(None, None, None, 'y')))(psi_y)
@@ -1530,6 +1530,7 @@ def fit_galerkin_basis(
         refit_rcond: float = 1.0e-3,
         extra_rank_pad: int = 0,
         rank_record_fn=None,
+        progress_fn=None,
 ) -> GalerkinBasis:
     """Sample the fitted window at the nodes (module docstring).
 
@@ -1590,104 +1591,148 @@ def fit_galerkin_basis(
         and ((pool is not None and pool.shape[0] > nodes.shape[0])
              or expand_nodes_fn is not None)
     )
-    phi = _sample(wfn, meta, nodes, node_lat, bispinor, mesh_xy,
-                  (b_start, b_end), band_chunk_size)     # (nk, nb, ns, n_mu)
+    from common import timing
+    from common.progress import LoopProgress
+
+    w_nnls = max(1, nb // 5)
+    w_loewdin = max(1, nb // 5)
+    _bar = LoopProgress(
+        nb + w_nnls + w_loewdin,
+        progress_fn,
+        title="Galerkin basis fit",
+        item_name="step",
+        max_updates=10,
+        enabled=(progress_fn is not None and jax.process_index() == 0),
+    ).start()
+    _sampled = [0]
+
+    def _on_chunk(lo, wc, _chunk):
+        lo_i = max(int(lo), b_start)
+        hi_i = min(int(lo) + int(wc), b_end)
+        cnt = max(0, hi_i - lo_i)
+        if cnt > 0 and _sampled[0] < nb:
+            step_n = min(cnt, nb - _sampled[0])
+            _sampled[0] += step_n
+            _bar.step(count=step_n, note=f"read & sample bands {lo_i + 1}-{hi_i} / {b_end}")
+
+    with timing.section("ht.wfn_read"):
+        phi = _sample(wfn, meta, nodes, node_lat, bispinor, mesh_xy,
+                      (b_start, b_end), band_chunk_size,
+                      on_chunk=_on_chunk)     # (nk, nb, ns, n_mu)
+    if _sampled[0] < nb:
+        _bar.step(count=nb - _sampled[0], note=f"read & sample bands {b_start + 1}-{b_end}")
     t_sample = time.perf_counter() - t0
-    try:
-        w, gram = _quadrature_metric(phi, labels, mesh_xy=mesh_xy)
-        inv_half, eps = _loewdin(gram, mesh_xy=mesh_xy, n_bands=nb)
-        del gram
-    except ValueError:
-        if not can_expand:
-            raise
-        w, inv_half, eps = None, None, float("inf")
+    nnls_stepped = False
+    with timing.section("ht.galerkin_fit"):
+        try:
+            w, gram = _quadrature_metric(phi, labels, mesh_xy=mesh_xy)
+            _bar.step(count=w_nnls, note="orbit NNLS weights")
+            nnls_stepped = True
+            inv_half, eps = _loewdin(gram, mesh_xy=mesh_xy, n_bands=nb)
+            del gram
+        except ValueError:
+            if not can_expand:
+                _bar.finish()
+                raise
+            w, inv_half, eps = None, None, float("inf")
 
-    expanded_from = 0
-    if can_expand and eps > float(eps_target):
-        n0 = int(nodes.shape[0])
-        target_n = int(math.ceil(float(expansion_factor) * n0))
-        expanded = None
-        if pool is not None and pool.shape[0] > n0:
-            expanded = _expand_orbit_closed_nodes(
-                nodes, pool, sym, meta,
-                target_n=min(target_n, int(pool.shape[0])),
-                lattice=node_lat)
-        elif expand_nodes_fn is not None:
-            cand = np.asarray(expand_nodes_fn(target_n), dtype=np.int64).reshape(-1, 3)
-            if cand.shape[0] > n0:
-                expanded = cand
-        if expanded is not None and expanded.shape[0] > n0:
-            exp_labels, _ = _orbit_labels(
-                expanded, node_lat, sym, "expanded nodes")
-            exp_phi = _sample(
-                wfn, meta, expanded, node_lat, bispinor, mesh_xy,
-                (b_start, b_end), band_chunk_size)
-            try:
-                exp_w, exp_gram = _quadrature_metric(
-                    exp_phi, exp_labels, mesh_xy=mesh_xy)
-                exp_inv_half, exp_eps = _loewdin(
-                    exp_gram, mesh_xy=mesh_xy, n_bands=nb)
-                del exp_gram
-            except ValueError:
-                del exp_phi
-                if inv_half is None:
-                    raise
-                exp_inv_half, exp_eps = None, float("inf")
-            if exp_inv_half is not None and exp_eps < eps:
-                log_fn(
-                    f"  [nodes/layer2] metric eps {eps:.3e} > target "
-                    f"{float(eps_target):.3e}; expanded {n0} -> "
-                    f"{expanded.shape[0]} orbit-closed nodes, eps -> {exp_eps:.3e}")
-                del phi
-                if inv_half is not None:
-                    del inv_half
-                nodes, labels, phi, w, inv_half, eps = (
-                    expanded, exp_labels, exp_phi, exp_w, exp_inv_half, exp_eps)
-                same = (node_lat == cent_lat and nodes.shape == centroids.shape
-                        and np.array_equal(nodes, centroids))
-                n_mu = int(nodes.shape[0])
-                n_orbits = int(labels.max()) + 1
-                expanded_from = n0
-            else:
-                del exp_phi, exp_inv_half
-    if inv_half is None:
-        raise ValueError(
-            "fit_galerkin_basis: the quadrature-metric Gram Phi^H W Phi is "
-            "not positive definite even after Layer-2 node expansion")
+        expanded_from = 0
+        if can_expand and eps > float(eps_target):
+            n0 = int(nodes.shape[0])
+            target_n = int(math.ceil(float(expansion_factor) * n0))
+            expanded = None
+            if pool is not None and pool.shape[0] > n0:
+                expanded = _expand_orbit_closed_nodes(
+                    nodes, pool, sym, meta,
+                    target_n=min(target_n, int(pool.shape[0])),
+                    lattice=node_lat)
+            elif expand_nodes_fn is not None:
+                cand = np.asarray(expand_nodes_fn(target_n), dtype=np.int64).reshape(-1, 3)
+                if cand.shape[0] > n0:
+                    expanded = cand
+            if expanded is not None and expanded.shape[0] > n0:
+                exp_labels, _ = _orbit_labels(
+                    expanded, node_lat, sym, "expanded nodes")
+                exp_phi = _sample(
+                    wfn, meta, expanded, node_lat, bispinor, mesh_xy,
+                    (b_start, b_end), band_chunk_size)
+                try:
+                    exp_w, exp_gram = _quadrature_metric(
+                        exp_phi, exp_labels, mesh_xy=mesh_xy)
+                    exp_inv_half, exp_eps = _loewdin(
+                        exp_gram, mesh_xy=mesh_xy, n_bands=nb)
+                    del exp_gram
+                except ValueError:
+                    del exp_phi
+                    if inv_half is None:
+                        _bar.finish()
+                        raise
+                    exp_inv_half, exp_eps = None, float("inf")
+                if exp_inv_half is not None and exp_eps < eps:
+                    log_fn(
+                        f"  [nodes/layer2] metric eps {eps:.3e} > target "
+                        f"{float(eps_target):.3e}; expanded {n0} -> "
+                        f"{expanded.shape[0]} orbit-closed nodes, eps -> {exp_eps:.3e}")
+                    del phi
+                    if inv_half is not None:
+                        del inv_half
+                    nodes, labels, phi, w, inv_half, eps = (
+                        expanded, exp_labels, exp_phi, exp_w, exp_inv_half, exp_eps)
+                    same = (node_lat == cent_lat and nodes.shape == centroids.shape
+                            and np.array_equal(nodes, centroids))
+                    n_mu = int(nodes.shape[0])
+                    n_orbits = int(labels.max()) + 1
+                    expanded_from = n0
+                else:
+                    del exp_phi, exp_inv_half
+        if inv_half is None:
+            _bar.finish()
+            raise ValueError(
+                "fit_galerkin_basis: the quadrature-metric Gram Phi^H W Phi is "
+                "not positive definite even after Layer-2 node expansion")
 
-    # Zero-weight rows are exactly null. Select them on the distributed
-    # rank; even pre-drop centroid targets stay on the mesh throughout.
-    requested, keep = nodes, w > 0.0
-    kept_indices = np.flatnonzero(keep)
-    n_zero = int(np.count_nonzero(~keep))
-    nodes, w, labels = nodes[keep], w[keep], labels[keep]
-    n_mu = int(nodes.shape[0])
-    n_orbits = int(np.unique(labels).size)
-    if n_zero:
-        same = False
-    raw = _nodal_face(phi, kept_indices, mesh_xy, extra_rank_pad)
-    rank_phys = nspinor * n_mu
-    carrier = int(raw.shape[2])
-    weights = np.pad(np.tile(np.sqrt(w), nspinor), (0, carrier - rank_phys))
-    weighted = _mul_last_axis(mesh_xy, P(None, 'x', 'y'))(raw, jnp.asarray(weights))
-    coeff = _run_priced('nodal orthonormal coefficients',
-                        _panel_matmul_kernel(mesh_xy, transa='T'),
-                        (inv_half, weighted), mesh_xy)
-    ctilde = _compact_rows(coeff, nb, mesh_xy)
-    nodal = _compact_rows(raw, nb, mesh_xy)
-    del coeff, raw, weighted
+        # Zero-weight rows are exactly null. Select them on the distributed
+        # rank; even pre-drop centroid targets stay on the mesh throughout.
+        requested, keep = nodes, w > 0.0
+        kept_indices = np.flatnonzero(keep)
+        n_zero = int(np.count_nonzero(~keep))
+        nodes, w, labels = nodes[keep], w[keep], labels[keep]
+        n_mu = int(nodes.shape[0])
+        n_orbits = int(np.unique(labels).size)
+        if n_zero:
+            same = False
+        raw = _nodal_face(phi, kept_indices, mesh_xy, extra_rank_pad)
+        rank_phys = nspinor * n_mu
+        carrier = int(raw.shape[2])
+        weights = np.pad(np.tile(np.sqrt(w), nspinor), (0, carrier - rank_phys))
+        weighted = _mul_last_axis(mesh_xy, P(None, 'x', 'y'))(raw, jnp.asarray(weights))
+        coeff = _run_priced('nodal orthonormal coefficients',
+                            _panel_matmul_kernel(mesh_xy, transa='T'),
+                            (inv_half, weighted), mesh_xy)
+        ctilde = _compact_rows(coeff, nb, mesh_xy)
+        nodal = _compact_rows(raw, nb, mesh_xy)
+        del coeff, raw, weighted
+    if not nnls_stepped:
+        _bar.step(count=w_nnls, note="orbit NNLS weights")
+    _bar.step(count=w_loewdin, note="Loewdin orthonormalization")
     from_centroids = (node_lat == cent_lat
                       and requested.shape == centroids.shape
                       and np.array_equal(requested, centroids))
     target = None
     if not same:
-        target_phi = phi if from_centroids else _sample(
-            wfn, meta, centroids, cent_lat, bispinor, mesh_xy,
-            (b_start, b_end), band_chunk_size)
-        target_face = _nodal_face(target_phi, np.arange(len(centroids)), mesh_xy)
-        target = _compact_rows(target_face, nb, mesh_xy)
-        del target_phi, target_face
+        if from_centroids:
+            target_phi = phi
+        else:
+            with timing.section("ht.wfn_read"):
+                target_phi = _sample(
+                    wfn, meta, centroids, cent_lat, bispinor, mesh_xy,
+                    (b_start, b_end), band_chunk_size)
+        with timing.section("ht.galerkin_fit"):
+            target_face = _nodal_face(target_phi, np.arange(len(centroids)), mesh_xy)
+            target = _compact_rows(target_face, nb, mesh_xy)
+            del target_phi, target_face
     del phi
+    _bar.finish()
     loewdin = inv_half
     seconds = time.perf_counter() - t0
     log_fn(

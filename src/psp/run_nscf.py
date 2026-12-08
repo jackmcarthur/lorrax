@@ -310,10 +310,12 @@ def run_nscf(
         def precondition_davidson(data, residual, values, vectors):
             return make_dft_preconditioner(data[8])(residual, values)
 
+        _dav_single_k = (nk == 1 and verbose)
         plan = plan_local_davidson(
             apply_davidson_H, precondition_davidson,
             n_eig=nbnd, capacity=DEFAULT_M_MAX_FACTOR * nbnd,
-            vector_shape=(nspinor, ngkmax))
+            vector_shape=(nspinor, ngkmax),
+            enable_progress=_dav_single_k)
         executable = None
 
         rank = jax.process_index()
@@ -327,6 +329,12 @@ def run_nscf(
         if do_pseudobands:
             all_evecs = np.zeros((nk, nbnd, nspinor, ngkmax), dtype=np.complex128)
 
+        from common.progress import DavidsonProgress, LoopProgress
+        _k_prog = LoopProgress(
+            nk, title="NSCF Davidson diagonalization", item_name="k-point",
+            max_updates=min(nk, 12), enabled=(verbose and rank == 0 and nk > 1),
+            quiet_single=True,
+        ).start()
         t_dav = time.perf_counter()
         # Setup contains host-selected G-sphere shapes. Stage each round in
         # the same order on every rank so compile agreement is respected;
@@ -355,7 +363,21 @@ def run_nscf(
                 continue
             ik, H_k, data, initial = owned
             tk = time.perf_counter()
-            evals, evecs, info = executable(data, initial, tol, 100, 20)
+            _k_dav = None
+            if _dav_single_k and rank == 0:
+                _k_dav = DavidsonProgress(
+                    n_eig=nbnd, max_iter=100, tol=float(tol),
+                    title="NSCF Davidson iterative diagonalization",
+                    residual_scale=1.0, residual_unit="Ry", enabled=True,
+                ).start()
+                plan.set_progress(_k_dav.update)
+            try:
+                evals, evecs, info = executable(data, initial, tol, 100, 20)
+            finally:
+                if _k_dav is not None:
+                    plan.set_progress(None)
+                    _k_dav.finish()
+            _k_prog.step(count=min(n_proc, nk - first))
             evals = np.asarray(evals)
             if int(info.status) != CONVERGED:
                 raise RuntimeError(
@@ -371,6 +393,7 @@ def run_nscf(
             if verbose and (ik < 3 or ik == nk - 1 or (ik + 1) % 16 == 0):
                 log.info(f"  [rank {rank}] k={ik:3d}/{nk}: "
                          f"{time.perf_counter()-tk:.3f}s  evals[0]={evals[0]:.6f} Ry")
+        _k_prog.finish()
 
         # Gather evals + evecs across processes.  Each ik has exactly one
         # owner and every other rank left that slot zero, so the cross-rank

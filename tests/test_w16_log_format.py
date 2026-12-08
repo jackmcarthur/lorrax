@@ -577,15 +577,18 @@ def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
         )
 
     mpa_m = dict(method_rows(_mk_cfg("mpa")))
+    assert mpa_m["calculation"] == "G0W0 (MPA)"
     assert mpa_m["QP Hamiltonian"] == "Hermitianized full-matrix H(QP)"
     assert "double-parallel MPA" in mpa_m["screening"]
     assert "tangential" not in mpa_m["screening"]
     assert "3D mini-BZ MC avg" in mpa_m["q!=0 Coulomb"]
     cd_m = dict(method_rows(_mk_cfg("mpa", freq_int="contour_deformation")))
-    assert "contour-deformation" in cd_m["calculation"] and "tangential" not in cd_m["screening"]
+    assert cd_m["calculation"] == "G0W0 (contour-deformation)" and "tangential" not in cd_m["screening"]
     lad_m = dict(method_rows(_mk_cfg("tangential", sys_dim=2, diagrams="w_bse")))
-    assert "micro-reducible resolvent" in lad_m["q->0 head"]
-    assert "WS polygon" in lad_m["q->0 head"]
+    assert lad_m["q->0 head"] == "micro-reducible resolvent (dipole.h5)"
+    assert lad_m["q!=0 Coulomb"] == "2D truncated"
+    assert blocks.galerkin_overlap_text(0.0024) == "99.76% fidelity"
+    assert blocks.galerkin_overlap_text(1e-5) == ">99.99% fidelity"
 
     # Four-current table uses plain physics labels, never CC/CT+TC/TT.
     from gw.production_report import lorentz_sector_lines
@@ -629,3 +632,202 @@ def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
         degeneracy=None, hermiticity=1e-15, diag_span_ev=(-20.0, 5.0),
     ))
     assert "IBZ k" in ki_txt and "star-wedge" not in ki_txt and "Hermiticity" in ki_txt
+
+
+def test_upfront_input_preflight_fail_fast_and_table(tmp_path):
+    """Verify upfront INPUT FILES preflight catches missing/band-deficient inputs cleanly."""
+    import h5py
+    import pytest
+    from common.input_preflight import (
+        InputFileSpec,
+        input_files_table_lines,
+        validate_input_files,
+    )
+
+    # 1. Missing dipole.h5 fails fast with actionable GATE naming psp.get_dipole_mtxels.
+    with pytest.raises(ValueError, match=r"GATE input_file_missing.*psp\.get_dipole_mtxels"):
+        validate_input_files(
+            [InputFileSpec("dipole matrix elements", str(tmp_path / "dipole.h5"), kind="dipole")],
+            strict=True, collective=False,
+        )
+
+    # 2. Missing eqp1.dat fails fast naming GWJAX.
+    with pytest.raises(ValueError, match=r"GATE input_file_missing.*GWJAX"):
+        validate_input_files(
+            [InputFileSpec("QP corrections", str(tmp_path / "eqp1.dat"), kind="eqp")],
+            strict=True, collective=False,
+        )
+
+    # 3. Band-deficient dipole.h5, kin_ion.h5, and eqp1.dat refuse with GATE input_bands_insufficient.
+    dip = tmp_path / "dipole.h5"
+    with h5py.File(dip, "w") as fh:
+        fh.attrs["prov_nspinor"] = 2
+        fh.create_dataset("band_energies", data=np.zeros((8, 12)))
+        ds = fh.create_dataset("dipole_cart", shape=(3, 4, 12, 12), dtype=np.uint8)
+        ds.attrs["k_storage"] = "ibz"
+    with pytest.raises(ValueError, match=r"GATE input_bands_insufficient.*12 bands.*20"):
+        validate_input_files(
+            [InputFileSpec("dipole matrix elements", str(dip), kind="dipole",
+                           min_bands=20, expected_nk=8, expected_nspinor=2)],
+            strict=True, collective=False,
+        )
+
+    ki = tmp_path / "kin_ion.h5"
+    with h5py.File(ki, "w") as fh:
+        ds = fh.create_dataset("kin_ion", shape=(4, 10, 10), dtype=np.uint8)
+        ds.attrs["nk"] = 8
+        ds.attrs["nrk"] = 4
+        ds.attrs["nb"] = 10
+        ds.attrs["nspinor"] = 2
+    with pytest.raises(ValueError, match=r"GATE input_bands_insufficient.*10 bands.*16"):
+        validate_input_files(
+            [InputFileSpec("mean-field H0", str(ki), kind="kin_ion",
+                           min_bands=16, expected_nk=8, expected_nspinor=2)],
+            strict=True, collective=False,
+        )
+
+    eqp = tmp_path / "eqp1.dat"
+    eqp.write_text("  0.0 0.0 0.0 4\n  1 5 -1.0 -1.2\n  1 6 -0.5 -0.6\n  1 7 0.5 0.9\n  1 8 1.0 1.4\n")
+    with pytest.raises(ValueError, match=r"GATE input_bands_insufficient.*band 8.*12"):
+        validate_input_files(
+            [InputFileSpec("QP corrections", str(eqp), kind="eqp", min_bands=12)],
+            strict=True, collective=False,
+        )
+
+    # 4. Valid inputs return structured rows rendering <= 92 cols with zero truncation.
+    deck = tmp_path / "bse.in"
+    deck.write_text("[cohsex]\n")
+    cent = tmp_path / "centroids.txt"
+    cent.write_text("0.1 0.2 0.3\n" * 24)
+    rows = validate_input_files([
+        InputFileSpec("input deck", str(deck), kind="deck"),
+        InputFileSpec("ISDF centroids", str(cent), kind="centroids"),
+        InputFileSpec("dipole matrix elements", str(dip), kind="dipole",
+                      min_bands=12, expected_nk=8, expected_nspinor=2),
+        InputFileSpec("mean-field H0", str(ki), kind="kin_ion",
+                      min_bands=10, expected_nk=8, expected_nspinor=2),
+        InputFileSpec("QP corrections", str(eqp), kind="eqp", min_bands=8, expected_nk=8),
+    ], strict=True, collective=False)
+    assert len(rows) == 5
+    tbl = input_files_table_lines(rows)
+    assert tbl and all(len(ln) <= blocks.WIDTH for ln in tbl)
+    assert any("24 sites" in ln for ln in tbl)
+    assert any("bands [5:8]" in ln for ln in tbl)
+
+
+def test_davidson_progress_bar_real_cpu_solve():
+    """Real CPU Davidson solve emits framed progress bar <= 92 cols & preserves plan reuse."""
+    import logging
+    import jax.numpy as jnp
+    from solvers.davidson import CONVERGED, LAST_RUN, davidson
+
+    n = 48
+    diag = jnp.linspace(0.5, 4.0, n, dtype=jnp.float64)
+    rng = np.random.default_rng(7)
+    off = 0.05 * (rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))
+    H = jnp.asarray(np.diag(np.asarray(diag)) + 0.5 * (off + off.conj().T), dtype=jnp.complex128)
+
+    def apply_H(data, V):
+        return V @ data["H"].T
+
+    def precond(data, r, evals):
+        denom = data["diag"][None, :] - evals[:, None]
+        denom = jnp.where(jnp.abs(denom) < 1e-2, 1e-2, denom)
+        return r / denom
+
+    X0 = jnp.eye(3, n, dtype=jnp.complex128)
+    payload = {"H": H, "diag": diag}
+
+    records: list[str] = []
+
+    class _Cap(logging.Handler):
+        def emit(self, rec):
+            records.append(rec.getMessage())
+
+    plog = logging.getLogger("lorrax.progress")
+    cap = _Cap()
+    old_level = plog.level
+    plog.setLevel(logging.INFO)
+    plog.addHandler(cap)
+    try:
+        ev1, _ = davidson(
+            apply_H, n_eig=3, precond_fn=precond, X0=X0, data=payload,
+            max_iter=30, tol=1e-6, plan_key=("test_progress_cpu", n, 3),
+            progress_title="Davidson iterative diagonalization",
+            residual_scale=13605.693, residual_unit="meV",
+        )
+        conv1 = (LAST_RUN.get("status") == CONVERGED)
+        # Second call reuses the cached DavidsonPlan with a swapped progress callback.
+        ev2, _ = davidson(
+            apply_H, n_eig=3, precond_fn=precond, X0=X0, data=payload,
+            max_iter=30, tol=1e-6, plan_key=("test_progress_cpu", n, 3),
+            progress_title="Davidson second pass",
+            residual_scale=13605.693, residual_unit="meV",
+        )
+        conv2 = (LAST_RUN.get("status") == CONVERGED)
+        # No-progress call stays identical numerically.
+        ev3, _ = davidson(
+            apply_H, n_eig=3, precond_fn=precond, X0=X0, data=payload,
+            max_iter=30, tol=1e-6,
+        )
+    finally:
+        plog.removeHandler(cap)
+        plog.setLevel(old_level)
+
+    assert conv1 and conv2
+    assert np.allclose(np.asarray(ev1), np.asarray(ev3), atol=1e-10)
+    assert np.allclose(np.asarray(ev2), np.asarray(ev3), atol=1e-10)
+    assert any("Starting Davidson iterative diagonalization" in ln for ln in records)
+    assert any("Completed Davidson iterative diagonalization" in ln for ln in records)
+    assert any("Starting Davidson second pass" in ln for ln in records)
+    assert any("meV" in ln and "|" in ln and "%" in ln for ln in records)
+    assert all(len(ln) <= blocks.WIDTH for ln in records), [ln for ln in records if len(ln) > blocks.WIDTH]
+
+
+def test_bse_overhaul_method_six_states_and_shared_htransform_card(capsys):
+    """Verify BSE METHOD, 6-state RESULTS trim, and shared BSE/exb H-transform card."""
+    from bse import report_lines as bse_rl
+
+    args = types.SimpleNamespace(
+        tda=True, rpa=False, bse=True, full_bse_solver="davidson",
+        full_bse_instability="refuse", kernel_name="spinor", kernel_label="D + V - W",
+        davidson_precond="exact", davidson_tol_mev=0.01, davidson_margin=8,
+        max_lanczos_iter=None, n_val=8, n_cond=8, n_eig=12,
+        band_degeneracy="strict", degeneracy_tol_ry=7.35e-5, write_eigs=12,
+        haydock_iter=0, haydock_eta_ev=0.1, lorentzian_broadening=False,
+        dipole="dipole.h5", qp_rotations=None, eqp="eqp1.dat",
+    )
+    m = dict(bse_rl.bse_method_rows(args, kgrid_coarse=(8, 8, 1), kgrid_fine="16 16 1"))
+    assert m["calculation"] == "BSE in the Tamm-Dancoff approximation"
+    assert "kernel spinor" not in m["calculation"].lower()
+    assert m["interpolation"] == "8x8x1 -> 16x16x1 via H-transform (Wu et al., 2025)"
+    assert "Davidson iterative diagonalization" in m["solver"]
+
+    # RESULTS trim shows only first 6 states.
+    res_lines = bse_rl.bse_results_lines(
+        np.linspace(1.5, 2.5, 12), gap=(2.6, 1, "QP"),
+        dipoles=np.ones((12, 3), dtype=np.complex128), n_k=64,
+        roots_file="eigenvalues_b1.dat", trim=True,
+    )
+    res_txt = "\n".join(res_lines)
+    assert "S006" in res_txt and "S007" not in res_txt
+    assert "first 6 of 12 eigenstates" in res_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in res_lines)
+
+    # Shared abbreviated H-transform card matches between BSE and exciton_bands.
+    capsys.readouterr()
+    bse_rl.emit_bse_htransform_card(
+        target=("grid", "8x8x1 coarse -> 16x16x1 fine (256 k-points)"),
+        rank_records=({"method": "kmeans_nodes", "nodes": 792, "centroids": 4512,
+                       "retained_rank": 1584, "orbits": 66, "stacked_states": 2304,
+                       "metric_eps": 2.4e-3, "zero_weight_nodes": 0},),
+        quality_records=({"outer_shell_l2_fraction": 0.008, "outer_shell_max_over_r0": 0.002,
+                          "row_isometry_max": 1.1e-14},),
+        elapsed_s=6.4,
+    )
+    card_txt = capsys.readouterr().out
+    emitted = [ln for ln in card_txt.splitlines() if ln]
+    assert "Interpolated wavefunctions via H-transform (Wu et al., 2025)" in card_txt
+    assert "point selection" in card_txt and "Galerkin basis" in card_txt
+    assert "99.76% fidelity" in card_txt and "locality" in card_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in emitted), [ln for ln in emitted if len(ln) > blocks.WIDTH]

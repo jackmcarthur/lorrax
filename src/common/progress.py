@@ -254,3 +254,133 @@ class LoopProgress:
                     _say(line, phase="detail")
         self._start = None
         self._bar_shown = False
+
+
+class DavidsonProgress:
+    """Framed progress bar for iterative Davidson eigensolvers (BSE & NSCF).
+
+    Emits the same ``Starting`` / ``[ HH:MM:SS | ████░░░░░░ |  XX% ]`` /
+    ``Completed`` card style as :class:`LoopProgress`, driven safely from a
+    Python loop (``solvers.bse_sp_davidson``) or an unordered
+    ``jax.debug.callback`` inside ``lax.while_loop`` (``solvers.davidson_fixed``).
+
+    Progress combines converged eigenstate fraction ``n_conv / n_eig`` with
+    log-residual decay before the first eigenstate crosses ``tol``, rate-limited
+    so the permanent ``.out`` log receives at most ~10-12 concise lines.
+    """
+
+    def __init__(
+        self,
+        *,
+        n_eig: int,
+        max_iter: int,
+        tol: float,
+        title: str = "Davidson iterative diagonalization",
+        residual_scale: float = 1.0,
+        residual_unit: str = "Ry",
+        max_updates: int = 10,
+        bar_width: int = 10,
+        enabled: bool | None = None,
+    ):
+        self.n_eig = max(1, int(n_eig))
+        self.max_iter = max(1, int(max_iter))
+        self.tol = max(float(tol), 1e-30)
+        self.title = _clean_item(title)
+        self.residual_scale = float(residual_scale)
+        self.residual_unit = str(residual_unit)
+        self.max_updates = max(2, int(max_updates))
+        self.bar_width = int(bar_width)
+        self.enabled = (jax.process_index() == 0) if enabled is None else bool(enabled)
+        self._start: float | None = None
+        self._initial_res: float | None = None
+        self._last_iter: int = 0
+        self._last_conv: int = -1
+        self._emitted: int = 0
+        self._stride = max(2, self.max_iter // self.max_updates)
+        self._bar_shown = False
+
+    def start(self):
+        """Emit the opening ``Starting`` line."""
+        if self._start is None:
+            self._start = time.time()
+            if self.enabled:
+                self._bar_shown = True
+                noun = "eigenstate" if self.n_eig == 1 else "eigenstates"
+                _say(
+                    f"{' ' * _CARD_INDENT}[{_fmt_time(self._start)}] "
+                    f"Starting {self.title} ({self.n_eig} {noun}, cap {self.max_iter} iters)",
+                    phase="start",
+                )
+        return self
+
+    def _fraction(self, n_conv: int, max_res: float, done: bool) -> float:
+        if done or n_conv >= self.n_eig:
+            return 1.0
+        conv_f = min(1.0, max(0.0, float(n_conv) / float(self.n_eig)))
+        if not np.isfinite(max_res) or max_res <= 0.0:
+            return conv_f
+        if self._initial_res is None:
+            self._initial_res = max(max_res, self.tol * 10.0)
+        log_f = 0.0
+        if self._initial_res > self.tol:
+            import math
+            denom = math.log(self._initial_res / self.tol)
+            if denom > 0.0:
+                log_f = max(0.0, min(0.95, math.log(self._initial_res / max(max_res, self.tol)) / denom))
+        return min(0.95, max(conv_f, 0.90 * log_f))
+
+    def update(self, iteration, n_conv, max_res, matvecs=None, status=None) -> None:
+        """Record one Davidson iteration (safe to invoke from ``jax.debug.callback``)."""
+        if not self.enabled:
+            return
+        if self._start is None:
+            self.start()
+        it = int(np.asarray(iteration))
+        conv = int(np.asarray(n_conv))
+        res = float(np.asarray(max_res))
+        st = None if status is None else int(np.asarray(status))
+        if it <= self._last_iter:
+            return
+        done = (conv >= self.n_eig) or (it >= self.max_iter) or (st is not None and st != 0)
+        # Emit on iter 1, completion, milestone convergence jumps, or stride.
+        should_emit = (
+            it == 1
+            or done
+            or (conv > self._last_conv and self._emitted < self.max_updates)
+            or (it - self._last_iter >= self._stride and self._emitted < self.max_updates + 2)
+        )
+        if not should_emit:
+            return
+        frac = self._fraction(conv, res, done)
+        pct = int(round(100.0 * frac))
+        filled = min(max(int(round(self.bar_width * frac)), 0), self.bar_width)
+        bar = "█" * filled + "░" * (self.bar_width - filled)
+        it_w = len(str(self.max_iter))
+        ev_w = len(str(self.n_eig))
+        res_scaled = res * self.residual_scale
+        res_txt = f"{res_scaled:.2e} {self.residual_unit}" if np.isfinite(res_scaled) else "inf"
+        body = (
+            f"iter {it:{it_w}d}/{self.max_iter} · "
+            f"{conv:{ev_w}d}/{self.n_eig} conv · res {res_txt}"
+        )
+        line = " " * _DETAIL_INDENT + f"[ {_fmt_time(time.time())} | {bar} | {pct:3d}% ] {body}"
+        if len(line) > 92:
+            body = f"it {it:{it_w}d}/{self.max_iter} · {conv:{ev_w}d}/{self.n_eig} · res {res_txt}"
+            line = " " * _DETAIL_INDENT + f"[ {_fmt_time(time.time())} | {bar} | {pct:3d}% ] {body}"
+        _say(line, phase="bar")
+        self._last_iter = it
+        self._last_conv = conv
+        self._emitted += 1
+
+    def finish(self, *, details: Sequence[str | tuple[str, str]] = ()):
+        """Emit the closing ``Completed`` milestone and optional aligned details."""
+        if self._start is not None and self.enabled:
+            now = time.time()
+            elapsed = max(0.0, now - self._start)
+            left = f"{' ' * _CARD_INDENT}[{_fmt_time(now)}] Completed {self.title}"
+            phase = "finish" if self._bar_shown else "single"
+            _say(_right_align(left, fmt_wall(elapsed)), phase=phase)
+            for line in _format_detail_lines(details):
+                _say(line, phase="detail")
+        self._start = None
+        self._bar_shown = False

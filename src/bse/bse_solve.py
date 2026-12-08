@@ -52,15 +52,17 @@ def davidson_stop_line(*, n_eig, tol_mev, budget, cap, refused, fix, where=""):
     word = ("converged" if status == CONVERGED else
             "STALLED" if status == STALLED else "NOT converged")
     it, worst = int(run["iter"][0]), float(np.max(res_mev))
-    line = (f"Davidson {word}{where}: {n_conv}/{n_eig} roots with residual < "
+    r_cnt = int(run["restarts"])
+    r_txt = f", {r_cnt} restart{'' if r_cnt == 1 else 's'}" if r_cnt else ""
+    line = (f"Davidson {word}{where}: {n_conv}/{n_eig} eigenstates < "
             f"{tol_mev:g} meV in {it}/{int(budget)} iterations, "
-            f"{int(run['mv'][0])} matvecs, {int(run['restarts'])} restarts; "
+            f"{int(run['mv'][0])} matvecs{r_txt}; "
             f"max residual {worst:.3e} meV")
     log.info(line)
     if status != CONVERGED:
         raise RuntimeError(
             f"GATE davidson_converged: Davidson stopped {word}{where} with {n_conv}/{n_eig} "
-            f"roots below the {tol_mev:g} meV residual after {it}/{int(budget)} iterations "
+            f"eigenstates below the {tol_mev:g} meV residual after {it}/{int(budget)} iterations "
             f"({cap}); max residual {worst:.3e} meV.  {refused}  Fix: {fix}")
     return line
 
@@ -135,6 +137,7 @@ def solve_bse_sharded(
     return_raw_eigenvectors: bool = False,
     davidson_margin_lock_default: float = 1.0,
     davidson_m_max_use_n_solve: bool = False,
+    show_progress: bool = True,
 ) -> Tuple[jax.Array, jax.Array]:
     """The BSE eigensolve (the Tamm-Dancoff Davidson, or the full BSE) on any mesh.
 
@@ -451,6 +454,9 @@ def solve_bse_sharded(
         lock_converged=True,
         margin_lock=(float(davidson_margin_lock_default) if davidson_margin_tol_Ry is None else
                      max(1.0, float(davidson_margin_tol_Ry) / float(davidson_tol_Ry))),
+        progress_title=("Davidson iterative diagonalization" if show_progress else None),
+        residual_scale=RY_TO_MEV,
+        residual_unit="meV",
     )
 
     from solvers.davidson import (

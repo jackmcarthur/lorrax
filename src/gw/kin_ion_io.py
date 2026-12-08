@@ -274,7 +274,8 @@ _STAGES = (
 
 
 def _report_run_facts(report, *, wfn, wfn_path, sym, meta, ctx, params, bispinor,
-                      sys_dim, sys_dim_source, nb_eff, nval, nb_window) -> None:
+                      sys_dim, sys_dim_source, nb_eff, nval, nb_window,
+                      input_file: str | None = None) -> None:
     """Compact PARAMETERS, ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY (print-only)."""
     from common.memory_plan import build_kin_ion_memory_plan, device_memory_limits
     from psp.pseudos import pseudo_summary_rows
@@ -323,6 +324,31 @@ def _report_run_facts(report, *, wfn, wfn_path, sym, meta, ctx, params, bispinor
     )
     report.memory_plan(plan)
     report.sampling(wfn=wfn, sym=sym, show_grid_header=False, show_kpoints=False)
+    from common.input_preflight import InputFileSpec, validate_input_files
+    _kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+    _nb = int(np.asarray(wfn.energies).shape[-1])
+    _specs: list[InputFileSpec] = []
+    if input_file:
+        _specs.append(InputFileSpec("input deck", str(input_file), kind="deck", required=True))
+    _specs.append(InputFileSpec(
+        "wavefunctions", str(wfn_path), kind="wfn", required=True,
+        note=f"{_kg[0]}x{_kg[1]}x{_kg[2]} ({int(sym.nk_red)} IBZ), {_nb} bands",
+    ))
+    _p_note = dict(p_rows)
+    for _el in sorted(ctx.pseudos):
+        _p_path = getattr(ctx.pseudos[_el], "_source_path", None)
+        if _p_path:
+            _raw_n = _p_note.get(_el, "ok")
+            _bn = os.path.basename(str(_p_path))
+            if _raw_n.startswith(f"{_bn}, "):
+                _raw_n = _raw_n[len(_bn) + 2:]
+            _specs.append(InputFileSpec(
+                f"UPF ({_el})", str(_p_path), kind="upf", required=True,
+                note=_raw_n,
+            ))
+    report.input_files_card(validate_input_files(
+        _specs, strict=True, stage="kin_ion.input_preflight",
+    ))
 
 
 def _degeneracy_check(out_path, wfn, sym, nb_eff) -> dict:
@@ -458,7 +484,8 @@ def main(argv=None):
                 "QE" if wfn.resolve_qe_symmetry() is not None else
                 "deck" if sys_dim_file is not None else
                 "cli" if args.sys_dim is not None else "default"),
-            nb_eff=nb_eff, nval=nval, nb_window=nb_window)
+            nb_eff=nb_eff, nval=nval, nb_window=nb_window,
+            input_file=args.input)
 
         # ---- build V_loc on the FFT grid (k-independent) ----
         # Use GPU-accelerated ``psp.ionic_gspace.build_ionic_and_core`` on rank 0

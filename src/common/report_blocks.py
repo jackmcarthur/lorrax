@@ -844,14 +844,12 @@ def kgrid_text(wfn, sym=None) -> str:
 
 
 def galerkin_overlap_text(metric_eps: float) -> str:
-    """Interpretable quadrature overlap quality from ``eps = max_k ||G_k - I||_2``."""
+    """Interpretable basis-fit fidelity from ``eps = max_k ||G_k - I||_2``."""
     eps = max(0.0, float(metric_eps))
-    pct = 100.0 * eps
-    fidelity = max(0.0, 100.0 - pct)
-    verdict = "good" if eps < 0.01 else ("acceptable" if eps < 0.05 else "poor")
     if eps < 1e-4:
-        return f"eps = max_k ||G_k - I||_2 = {eps:.2e} (>99.99% fidelity, {verdict})"
-    return f"eps = max_k ||G_k - I||_2 = {eps:.4f} ({pct:.2f}%, {fidelity:.2f}% fidelity, {verdict})"
+        return ">99.99% fidelity"
+    fidelity = max(0.0, 100.0 * (1.0 - eps))
+    return f"{fidelity:.2f}% fidelity"
 
 
 def electronic_structure_lines(

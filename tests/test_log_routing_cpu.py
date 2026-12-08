@@ -415,7 +415,10 @@ def test_gw_report_redesign_contracts(tmp_path):
     assert "zeta_rcond" in txt and "broadening eta" in txt and "Sigma omega grid" in txt
     assert "degeneracy avg" in txt and "artifact store" in txt
     assert "MPA sampling" not in txt
-    assert txt.index("ELECTRONIC STRUCTURE") < txt.index("AUXILIARY INPUT FILES")
+    assert txt.index("WAVEFUNCTIONS") < txt.index("INPUT FILES")
+    assert "AUXILIARY INPUT FILES" not in txt
+    param_pos = txt.index("PARAMETERS")
+    assert txt.index("broadening eta", param_pos) < txt.index("linalg", param_pos)
     assert "shifted (0.50, 0.50, 0.50)" in txt
     assert "  bands            100\n" in txt
     assert "non-collinear two-component" in txt
@@ -529,29 +532,42 @@ def test_htransform_report_redesign_contracts(tmp_path):
                     energy_source=esrc, written="bandstructure.dat")
         rep.timings([
             {"name": "htransform.imports", "inclusive": 1.0},
-            {"name": "initialize_wfns", "inclusive": 3.4, "peak_self": 1.2e9},
+            {"name": "ht.wfn_read", "inclusive": 2.1, "peak_self": 1.2e9},
+            {"name": "ht.galerkin_fit", "inclusive": 1.3, "peak_self": 1.0e9},
             {"name": "ht.build_fH_R", "inclusive": 0.9, "peak_self": 0.8e9},
             {"name": "ht.ws_code_table", "inclusive": 0.4, "peak_self": 0.5e9},
             {"name": "ht.kpath_prep", "inclusive": 0.6, "peak_self": 1.5e9},
             {"name": "ht.kpath_loop", "inclusive": 0.4, "peak_self": 1.1e9},
+            {"name": "ht.post_kpath", "inclusive": 0.1, "peak_self": 0.4e9},
         ], wall=7.0)
         rep.finish(wall=7.0)
 
     ht_txt = out.read_text()
     for must in (
         "RESOURCES", "INPUT FLAGS", "METHOD", "PARAMETERS",
-        "ELECTRONIC STRUCTURE (WFN.h5)", "MEMORY PLAN", "SYMMETRY", "BANDS",
+        "WAVEFUNCTIONS (WFN.h5)", "MEMORY PLAN", "SYMMETRY", "BANDS",
+        "DFT band interpolation, H-transform (Wu et al., 2025)",
         "dimensionality   2D slab", "G-M (3 k-points)",
-        "Built and wrote galerkin_dft.h5", "Built real-space transformed Hamiltonian f(H)_R",
+        "Wrote galerkin_dft.h5", "point selection", "basis fit", "98.80% fidelity",
+        "Built real-space transformed Hamiltonian f(H)_R",
         "Interpolated 8 bands along G-M (3 k-points)",
         "path band gap    1.5000 eV", "[1:8] returned, [1:12] fitted (4 guard)",
-        "Hamiltonian f(H) interpolation", "real-space f(H)_R transform",
-        "Wigner-Seitz pair table", "k-path setup & Fourier transform",
-        "k-path eigensolve & Newton inv",
+        "read wavefunctions", "Galerkin basis fit",
+        "Hamiltonian f(H) interpolation", "real-space f(H)_R",
+        "Wigner-Seitz pair table", "k-path route setup",
+        "Fourier interp. & eigensolve", "Newton inversion",
     ):
         assert must in ht_txt, f"missing {must!r} in:\n{ht_txt}"
+    param_pos = ht_txt.index("PARAMETERS")
+    assert ht_txt.index("guard_bands", param_pos) < ht_txt.index("  linalg ", param_pos)
+    assert "INPUT FILES" in ht_txt
     assert "K POINTS (IBZ" not in ht_txt
     assert "AUXILIARY INPUT FILES" not in ht_txt
+    assert "ELECTRONIC STRUCTURE" not in ht_txt
+    assert "energy source" not in ht_txt.lower()
+    assert "quadrature fit" not in ht_txt.lower()
+    assert "good)" not in ht_txt and "acceptable)" not in ht_txt
+    assert "Wavefunctions & Galerkin" not in ht_txt
     assert "nodal" not in ht_txt.lower()
     assert "provenance" not in ht_txt.lower()
     assert "nodes" not in ht_txt.lower()

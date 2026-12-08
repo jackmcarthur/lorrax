@@ -725,9 +725,9 @@ def build_bse_memory_plan(
         matvec_m = min(tile, c128 * nk * nv * nc * mu / p)
         s_solve = w_r + v_0 + psi_legs + dav_basis + matvec_m
         return (
-            StageEstimate("1. Kernel & WFN load", s_load, "O(sqrt(P))" if p > 1 and psi_legs > w_r else "O(1)",
+            StageEstimate("1. Inputs & matvec", s_load, "O(sqrt(P))" if p > 1 and psi_legs > w_r else "O(1)",
                           "W_R/P + psi_vc(k,b,mu)/sqrt(P)"),
-            StageEstimate("2. BSE eigensolve", s_solve, "O(1)",
+            StageEstimate("2. Davidson solve", s_solve, "O(1)",
                           f"W_R + Davidson ({m_max} vecs) + W_blk"),
         )
 

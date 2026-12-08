@@ -733,6 +733,19 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             backend=backend, linalg=str(deck.get("linalg") or "auto"),
         )
         report.memory_plan(plan)
+        from common.input_preflight import InputFileSpec, validate_input_files
+        _kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+        _nb = int(np.asarray(wfn.energies).shape[-1])
+        _specs: list[InputFileSpec] = []
+        if getattr(args, "input", None):
+            _specs.append(InputFileSpec("input deck", str(args.input), kind="deck", required=True))
+        _specs.append(InputFileSpec(
+            "wavefunctions", str(wfn_path), kind="wfn", required=True,
+            note=f"{_kg[0]}x{_kg[1]}x{_kg[2]} ({int(sym.nk_red)} IBZ), {_nb} bands",
+        ))
+        report.input_files_card(validate_input_files(
+            _specs, strict=True, stage="kmeans.input_preflight",
+        ))
 
     stages.begin(1, "Feature weight", name="centroid.feature_weight")
     if mode == "auto":

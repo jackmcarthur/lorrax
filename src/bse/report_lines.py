@@ -27,11 +27,9 @@ PATH_LEVELS_SHOWN = 4
 
 
 # ── BSE ──────────────────────────────────────────────────────────────────────
-#: The main log lists every root up to this many.  Past it, the first
-#: ``BSE_ROOTS_FIRST`` and the ``BSE_ROOTS_BRIGHT`` brightest; every root is
-#: in BerkeleyGW's ``eigenvalues*.dat`` and on the rank-0 stdout.
-BSE_ROOTS_LISTED = 20
-BSE_ROOTS_FIRST = 16
+#: The main log lists the first 6 eigenstates by default (full list is in eigenvalues*.dat).
+BSE_ROOTS_LISTED = 6
+BSE_ROOTS_FIRST = 6
 BSE_ROOTS_BRIGHT = 5
 
 _STATE_ROW = re.compile(r"^  S(\d{3,})  ")
@@ -108,10 +106,12 @@ def bse_results_lines(energies_ev, *, gap=None, dipoles=None, n_k: int = 1,
     if trim and n_roots > BSE_ROOTS_LISTED:
         states = range(BSE_ROOTS_FIRST)
         if dipoles is not None:
-            bright = brightest_states(dipoles)
+            cand_bright = brightest_states(dipoles)
+            if any(i >= BSE_ROOTS_FIRST for i in cand_bright):
+                bright = cand_bright
     table = exciton_energy_lines(energies_ev, states)
     if states is not None:
-        table.append(f"  [the first {BSE_ROOTS_FIRST} of {n_roots} roots; all are in "
+        table.append(f"  [first {BSE_ROOTS_FIRST} of {n_roots} eigenstates; all are in "
                      f"{roots_file or 'the rank-0 stdout'}"
                      + ("" if dipoles is not None else
                         "; the brightest need dipole_file") + "]")
@@ -152,9 +152,54 @@ def bse_results_lines(energies_ev, *, gap=None, dipoles=None, n_k: int = 1,
                     ))
     rows.append(("eigenvectors", eigenvectors or "not written (write_eigenvectors)"))
     if roots_file:
-        rows.append(("all roots", f"{n_roots} in {roots_file}, BerkeleyGW's layout"))
+        rows.append(("all states", f"{n_roots} in {roots_file} (BerkeleyGW format)"))
     rows += [(str(label), str(value)) for label, value in extra_rows]
     return results_lines(rows, table=table)
+
+
+def bse_htransform_card_details(
+    *,
+    target: tuple[str, str] | None = None,
+    rank_records=(),
+    quality_records=(),
+    extra: Sequence[tuple[str, str]] = (),
+) -> list[tuple[str, str]]:
+    """Shared abbreviated H-transform card rows for normal BSE and exciton_bands."""
+    details: list[tuple[str, str]] = []
+    if target is not None:
+        details.append((str(target[0]), str(target[1])))
+    for receipt in rank_records:
+        details.extend(galerkin_rows(receipt))
+    for receipt in quality_records:
+        details.extend(locality_rows(receipt))
+    for k, v in extra:
+        details.append((str(k), str(v)))
+    return details
+
+
+def emit_bse_htransform_card(
+    *,
+    target: tuple[str, str] | None = None,
+    rank_records=(),
+    quality_records=(),
+    extra: Sequence[tuple[str, str]] = (),
+    elapsed_s: float | None = None,
+    clock: str | None = None,
+) -> None:
+    """Emit the single shared H-transform interpolation card used by BSE & exciton_bands."""
+    from common.production_report import emit_milestone
+    details = bse_htransform_card_details(
+        target=target, rank_records=rank_records,
+        quality_records=quality_records, extra=extra,
+    )
+    if not details:
+        return
+    emit_milestone(
+        "Interpolated wavefunctions via H-transform (Wu et al., 2025)",
+        elapsed_s=elapsed_s,
+        details=details,
+        clock=clock,
+    )
 
 
 def broadening_text(kind: str, width_ev: float) -> str:
@@ -247,41 +292,57 @@ def deck_flag_rows(input_file: str | None) -> list[tuple[str, str]]:
     return rows
 
 
-def bse_method_rows(args) -> list[tuple[str, str]]:
+def bse_method_rows(args, *, kgrid_coarse=None, kgrid_fine=None) -> list[tuple[str, str]]:
     """Crisp single-line METHOD block for ``bse.bse_jax``."""
     use_tda = bool(getattr(args, "tda", True))
     include_w = not (bool(getattr(args, "rpa", False)) or not bool(getattr(args, "bse", True)))
     full_solver = str(getattr(args, "full_bse_solver", "davidson"))
-    kernel_name = getattr(args, "kernel_name", "singlet") if include_w else "local_fields"
-    kernel_label = str(getattr(args, "kernel_label", "") or "").strip()
-    formalism = (
-        ("Tamm-Dancoff BSE" if include_w else "Tamm-Dancoff RPA")
-        if use_tda else
-        ("full resonant-antiresonant BSE" if include_w else "full RPA")
-    )
-    kernel_desc = kernel_name
+    kernel_name = str(getattr(args, "kernel_name", "singlet") if include_w else "local_fields")
     if use_tda:
-        solver_desc = f"Davidson ({getattr(args, 'davidson_precond', 'exact')} diagonal)"
-    elif full_solver == "davidson":
-        solver_desc = (
-            f"structure-preserving Davidson ({getattr(args, 'davidson_precond', 'exact')} diagonal)"
+        calc = (
+            "BSE in the Tamm-Dancoff approximation"
+            if include_w else "RPA in the Tamm-Dancoff approximation"
         )
     else:
-        solver_desc = "dense structure-preserving eigh"
+        calc = "full BSE (resonant-antiresonant)" if include_w else "full RPA (resonant-antiresonant)"
+    # Only tag spin channel for scalar (singlet/triplet); spinor is stated in WAVEFUNCTIONS.
+    if include_w and kernel_name in ("singlet", "triplet"):
+        calc = f"{calc} ({kernel_name})"
+    precond = getattr(args, "davidson_precond", "exact")
+    if use_tda:
+        solver_desc = f"Davidson iterative diagonalization ({precond} diagonal)"
+    elif full_solver == "davidson":
+        solver_desc = (
+            f"structure-preserving Davidson iterative diagonalization ({precond} diagonal)"
+        )
+    else:
+        solver_desc = "dense structure-preserving diagonalization"
     qp_rot = getattr(args, "qp_rotations", None)
     eqp = getattr(args, "eqp", None)
     if qp_rot:
-        energies_desc = f"QP-rotated basis ({os.path.basename(str(qp_rot))})"
+        energies_desc = f"QP-rotated ({os.path.basename(str(qp_rot))})"
     elif eqp:
-        energies_desc = f"QP energies ({os.path.basename(str(eqp))})"
+        energies_desc = f"QP ({os.path.basename(str(eqp))})"
     else:
-        energies_desc = "DFT eigenvalues"
-    rows = [
-        ("formalism", formalism),
-        ("kernel", kernel_desc),
+        energies_desc = "DFT"
+    rows: list[tuple[str, str]] = [
+        ("calculation", calc),
+    ]
+    if kgrid_fine:
+        fi_s = (
+            "x".join(str(int(x)) for x in kgrid_fine)
+            if not isinstance(kgrid_fine, str)
+            else "x".join(kgrid_fine.replace(",", " ").split()[:3])
+        )
+        if kgrid_coarse:
+            co_s = "x".join(str(int(x)) for x in kgrid_coarse)
+            rows.append(("interpolation", f"{co_s} -> {fi_s} via H-transform (Wu et al., 2025)"))
+        else:
+            rows.append(("interpolation", f"to {fi_s} fine grid via H-transform (Wu et al., 2025)"))
+    rows.extend([
         ("solver", solver_desc),
         ("energies", energies_desc),
-    ]
+    ])
     optics_parts: list[str] = []
     if getattr(args, "dipole", None):
         bkind = "Lorentzian" if getattr(args, "lorentzian_broadening", False) else "Gaussian"
@@ -294,25 +355,31 @@ def bse_method_rows(args) -> list[tuple[str, str]]:
     return rows
 
 
-def bse_parameter_rows(args, *, source) -> list[ParameterRow]:
-    """Compact 3-column PARAMETERS rows for ``bse.bse_jax``."""
+def bse_parameter_rows(args, *, source, kgrid_fine=None) -> list[ParameterRow]:
+    """Compact 3-column PARAMETERS rows for ``bse.bse_jax`` ordered by user importance."""
     use_tda = bool(getattr(args, "tda", True))
     include_w = not (bool(getattr(args, "rpa", False)) or not bool(getattr(args, "bse", True)))
     full_davidson = (not use_tda) and str(getattr(args, "full_bse_solver", "davidson")) == "davidson"
+    kernel_name = str(getattr(args, "kernel_name", "singlet") if include_w else "local_fields")
     rows: list[ParameterRow] = [
         ParameterRow("band_window", f"{int(args.n_val)}v x {int(args.n_cond)}c",
                      source("number_val_bands_fine", "number_cond_bands_fine")),
-        ParameterRow("number_eigenvalues", str(int(args.n_eig)), source("number_eigenvalues")),
-        ParameterRow("full_bse", "off (TDA)" if use_tda else "on", source("full_bse")),
-        ParameterRow("kernel", getattr(args, "kernel_name", "singlet") if include_w else "local_fields",
-                     source("spin_singlet", "spin_triplet", "local_fields", "spinor")),
     ]
-    if use_tda or full_davidson:
+    if kgrid_fine:
+        fi_s = (
+            "x".join(str(int(x)) for x in kgrid_fine)
+            if not isinstance(kgrid_fine, str)
+            else "x".join(kgrid_fine.replace(",", " ").split()[:3])
+        )
+        rows.append(ParameterRow("kgrid_fine", fi_s, source("kgrid_fine")))
+    rows.append(ParameterRow("number_eigenvalues", str(int(args.n_eig)), source("number_eigenvalues")))
+    rows.append(ParameterRow("full_bse", "off (TDA)" if use_tda else "on", source("full_bse")))
+    if kernel_name != "spinor":
         rows.append(ParameterRow(
-            "solver",
-            "davidson" if use_tda else "sp_davidson",
-            source("solver") if use_tda else source("full_bse_solver"),
+            "kernel", kernel_name,
+            source("spin_singlet", "spin_triplet", "local_fields", "spinor"),
         ))
+    if use_tda or full_davidson:
         rows.append(ParameterRow(
             "davidson_tol_mev", f"{float(args.davidson_tol_mev):g} meV",
             source("davidson_tol_mev"),
@@ -366,7 +433,7 @@ def exb_method_rows(args, *, qpath_summary: str) -> list[tuple[str, str]]:
     full_solver = str(getattr(args, "full_solver", "davidson"))
     formalism = (
         "finite-Q full BSE (nonanalytic Q->0)"
-        if full_bse else "finite-Q Tamm-Dancoff BSE (nonanalytic Q->0)"
+        if full_bse else "finite-Q BSE in the Tamm-Dancoff approximation"
     )
     vq_mode = str(getattr(args, "vq_mode", "interp"))
     exch_desc = {
@@ -375,24 +442,23 @@ def exb_method_rows(args, *, qpath_summary: str) -> list[tuple[str, str]]:
         "ongrid": "stored coarse-grid V_q",
     }.get(vq_mode, vq_mode)
     if full_bse and full_solver == "dense":
-        solver_desc = "dense structure-preserving eigh per Q"
+        solver_desc = "dense structure-preserving diagonalization per Q"
     elif full_bse:
         solver_desc = (
-            f"structure-preserving Davidson per Q ({getattr(args, 'davidson_precond', 'exact')} "
-            f"diagonal, tol {float(args.davidson_tol_mev):g} meV)"
+            f"structure-preserving Davidson iterative diagonalization per Q "
+            f"({getattr(args, 'davidson_precond', 'exact')} diagonal, tol {float(args.davidson_tol_mev):g} meV)"
         )
     else:
         solver_desc = (
-            f"Davidson per Q ({getattr(args, 'davidson_precond', 'exact')} diagonal, "
-            f"tol {float(args.davidson_tol_mev):g} meV)"
+            f"Davidson iterative diagonalization per Q "
+            f"({getattr(args, 'davidson_precond', 'exact')} diagonal, tol {float(args.davidson_tol_mev):g} meV)"
         )
     w_coarse = getattr(args, "w_coarse_grid", None)
     direct_desc = (f"densified from coarse {w_coarse}" if w_coarse else "native k-grid W_R")
     eqp = getattr(args, "eqp", None)
-    energies_desc = (f"QP energies ({os.path.basename(str(eqp))})" if eqp
-                     else "DFT eigenvalues")
+    energies_desc = (f"QP ({os.path.basename(str(eqp))})" if eqp else "DFT")
     return [
-        ("formalism", formalism),
+        ("calculation", formalism),
         ("Q-path", qpath_summary),
         ("exchange V_Q", exch_desc),
         ("direct W", direct_desc),
@@ -538,10 +604,12 @@ __all__ = [
     "broadening_text",
     "brightest_lines",
     "brightest_states",
+    "bse_htransform_card_details",
     "bse_method_rows",
     "bse_parameter_rows",
     "bse_results_lines",
     "deck_flag_rows",
+    "emit_bse_htransform_card",
     "exb_method_rows",
     "exb_parameter_rows",
     "exciton_band_results_lines",

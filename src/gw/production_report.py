@@ -129,14 +129,14 @@ def stored_w0_row(config) -> str | None:
 #: Concise QE-style QP Hamiltonian descriptions (no formulas or mini-essays).
 _QP_HAMILTONIAN_SHORT = {
     "one_shot_dft": "Hermitianized full-matrix H(QP)",
-    "one_shot_diag": "diagonal G0W0 (fixed DFT states)",
-    "diagonal": "diagonal G0W0 (fixed DFT states)",
+    "one_shot_diag": "diagonal (fixed DFT states)",
+    "diagonal": "diagonal (fixed DFT states)",
     "self_consistent": "self-consistent Hermitianized full-matrix H(QP)",
 }
 
 
 def method_rows(config) -> list[tuple[str, str]]:
-    """The METHOD block: terse QE-style summary from resolved config."""
+    """The METHOD block: terse QE-style summary of what calculation is running."""
     mode, solver = config.compute_mode.value, config.qp_solver.value
     short, _what = _MODE_METHOD.get(mode, (mode, mode))
     sig_cfg = getattr(config, "sigma", None)
@@ -145,12 +145,14 @@ def method_rows(config) -> list[tuple[str, str]]:
     if is_cd:
         short = "contour-deformation"
     sc = solver == "self_consistent"
+    diag_only = solver in ("one_shot_diag", "diagonal")
     qp_desc = _QP_HAMILTONIAN_SHORT.get(solver, qp_solver_semantics(solver).description)
     calc_str = (
-        f"self-consistent QSGW ({short})" if sc else
-        "bare exchange (Sigma_x)" if mode == "x_only" else
-        "one-shot COHSEX (partial band sum)" if mode == "cohsex" else
-        f"one-shot {short} GW"
+        f"QSGW ({short})" if sc else
+        "Hartree-Fock exchange (Sigma_x)" if mode == "x_only" else
+        "COHSEX (static)" if mode == "cohsex" else
+        f"G0W0 (diagonal, {short})" if diag_only else
+        f"G0W0 ({short})"
     )
     rows = [
         ("calculation", calc_str),
@@ -187,20 +189,13 @@ def method_rows(config) -> list[tuple[str, str]]:
     if getattr(config.screening, "source", "compute") == "bgw_epsmat":
         source = "bgw_eps0mat"
     sys_dim = int(getattr(config, "sys_dim", 3) or 3)
-    if sys_dim == 2:
-        quad_desc = "WS polygon"
-    elif sys_dim == 0:
-        quad_desc = "WS FFT"
-    else:
-        sphere = bool(getattr(config.head, "head_minibz_average", False))
-        quad_desc = "Sobol mini-BZ + BT sphere" if sphere else "Sobol mini-BZ"
     if head == "off":
         head_text = "off"
     else:
         if diagrams in ("w_bse", "w_rpa_resolvent"):
             fold_desc = "micro-reducible resolvent"
         elif config.bispinor and getattr(getattr(config, "bispinor_gw", None), "value", "") == "full_tangential":
-            fold_desc = "direct 4x4 photon Dyson (no local-field fold)"
+            fold_desc = "direct 4x4 photon Dyson"
         else:
             fold_desc = "local-field folded"
         src_desc = {
@@ -210,17 +205,7 @@ def method_rows(config) -> list[tuple[str, str]]:
         }.get(source, source)
         if getattr(config.head, "dense_file", None):
             src_desc += " + dense-k"
-        if mode == "x_only":
-            fmodel = "bare"
-        elif mode == "cohsex":
-            fmodel = "static"
-        elif mode in ("gn_ppm", "hl_ppm"):
-            fmodel = "1-pole PPM"
-        elif diagrams in ("w_bse", "w_rpa_resolvent"):
-            fmodel = "Hermite-Ritz + GL M_-1"
-        else:
-            fmodel = "MPA + 24-pt GL M_-1 pin"
-        head_text = f"{fold_desc} ({src_desc}; {quad_desc}; {fmodel})"
+        head_text = f"{fold_desc} ({src_desc})"
     overrides = []
     for attr, lbl in (("vhead", "vhead"), ("whead_0freq", "whead(0)"), ("whead_imfreq", "whead(iw)")):
         val = getattr(config.head, attr, None)
@@ -238,7 +223,7 @@ def method_rows(config) -> list[tuple[str, str]]:
             qnz = "3D pointwise (MC avg off)"
         rows.append(("q!=0 Coulomb", qnz))
     elif sys_dim == 2:
-        rows.append(("q!=0 Coulomb", "2D truncated pointwise"))
+        rows.append(("q!=0 Coulomb", "2D truncated"))
     if getattr(getattr(config, "paths", None), "hubbard_input", None):
         rows.append(("DFT+U", "Hubbard velocity included"))
     if config.bispinor:
@@ -273,7 +258,8 @@ def method_rows(config) -> list[tuple[str, str]]:
 
 
 def parameter_rows(config) -> list[ParameterRow]:
-    """Compact 3-column PARAMETERS table (``parameter | value | source``) for GW."""
+    """Compact 3-column PARAMETERS table (``parameter | value | source``),
+    ordered from most physically important to numerical/backend details."""
     raw_keys = {str(k).strip().lower() for k in (getattr(config, "raw_input_keys", ()) or ())}
 
     def src(*keys: str) -> str:
@@ -293,18 +279,24 @@ def parameter_rows(config) -> list[ParameterRow]:
     sig = getattr(config, "sigma", None)
     mpa = getattr(config, "mpa", None)
     ppm = getattr(config, "ppm", None)
+    freq_int = str(getattr(sig, "frequency_integration", "pole_model") or "pole_model") if sig is not None else "pole_model"
 
-    if backend is not None:
-        linalg = str(getattr(backend, "linalg", "auto"))
-        dyson_s = getattr(backend, "w_dyson_solver", None)
-        eigh_s = getattr(backend, "eigh_backend", None)
-        la_val = linalg + (f" (Dyson {dyson_s}, eigh {eigh_s})" if dyson_s and eigh_s else "")
-        rows.append(ParameterRow("linalg", la_val, src("linalg", "w_dyson_solver", "eigh_backend")))
-        rcond = getattr(backend, "zeta_rcond", None)
-        if rcond is not None:
-            ridge = float(getattr(backend, "zeta_ridge", 0.0) or 0.0)
-            rv = f"{float(rcond):.0e}" + (f" (ridge {ridge:.2g})" if ridge > 0 else "")
-            rows.append(ParameterRow("zeta_rcond", rv, src("zeta_rcond", "zeta_ridge")))
+    # 1. Core physical controls (SC loop, cutoffs, broadening, frequency grid, extrapolation)
+    sc_cfg = getattr(config, "sc", None)
+    if sc and sc_cfg is not None:
+        kset_s = "IBZ" if bool(getattr(config, "sc_on_ibz", True)) else "full BZ"
+        rows.append(ParameterRow(
+            "SC loop",
+            f"max {int(getattr(sc_cfg, 'max_iter', 30))}, tol {float(getattr(sc_cfg, 'tol_ev', 1e-4)):.0e} eV, "
+            f"{getattr(sc_cfg, 'accelerator', 'anderson')}(m={int(getattr(sc_cfg, 'history_depth', 20))}), {kset_s}",
+            src("sc_max_iter", "sc_tol_ev", "sc_accelerator", "sc_history_depth", "sc_on_ibz"),
+        ))
+        fc = int(getattr(sc_cfg, "frozen_core_bands", 0) or 0)
+        semi = str(getattr(sc_cfg, "semicore", "dft") or "dft")
+        rows.append(ParameterRow(
+            "SC core/semicore", f"frozen={fc}, semicore={semi}",
+            src("sc_frozen_core_bands", "sc_semicore"),
+        ))
 
     if head is not None:
         z_cut = getattr(head, "zeta_cutoff", None)
@@ -315,31 +307,41 @@ def parameter_rows(config) -> list[ParameterRow]:
             "G cutoffs (zeta / V)", f"{z_s} / {v_s}",
             src("zeta_cutoff", "bare_coulomb_cutoff"),
         ))
-        mc_body = bool(getattr(head, "mc_average_vcoul_body", True))
-        mc_place = str(getattr(head, "mc_average_placement", "off") or "off")
-        mc_v = ("on" if mc_body else "off") + (f", placement={mc_place}" if mc_place != "off" else "")
-        if bool(getattr(head, "head_minibz_average", False)):
-            mc_v += ", head mini-BZ"
+
+    if is_dyn and sig is not None:
+        eta = getattr(sig, "regularization_ev", None)
+        if eta is not None:
+            rows.append(ParameterRow("broadening eta", f"{float(eta):.2f} eV", src("sigma_regularization_ev", "eta")))
+        omin = getattr(sig, "omega_min_ev", None)
+        omax = getattr(sig, "omega_max_ev", None)
+        ostep = getattr(sig, "omega_step_ev", None)
+        if omin is not None or omax is not None:
+            lo_s = f"{float(omin):+.2f}" if omin is not None else "auto"
+            hi_s = f"{float(omax):+.2f}" if omax is not None else "auto"
+            win_s = f"[{lo_s}, {hi_s}] eV"
+        else:
+            win_s = "auto (protected bands)"
+        if ostep is not None:
+            win_s += f", step {float(ostep):.2f} eV"
         rows.append(ParameterRow(
-            "Coulomb MC avg", mc_v,
-            src("mc_average_vcoul_body", "mc_average_placement", "head_minibz_average"),
+            "Sigma omega grid", win_s,
+            src("sigma_omega_min_ev", "sigma_omega_max_ev", "sigma_omega_step_ev", "sigma_out_of_grid"),
+        ))
+        extrap = bool(getattr(sig, "band_extrapolation", False))
+        rows.append(ParameterRow(
+            "band_extrapolation",
+            (f"on ({getattr(sig, 'band_extrapolation_estimator', 'spectral_shell')})" if extrap else "off"),
+            src("use_band_extrapolation", "band_extrapolation"),
         ))
 
-    if needs_scr and scr is not None:
-        mm_err = getattr(scr, "minimax_target_error", None)
-        if mm_err is not None and getattr(scr, "source", "compute") == "compute":
-            mm_max = getattr(scr, "minimax_max_nodes", None)
-            mv = f"{float(mm_err):.0e}" + (f" (max {int(mm_max)} nodes)" if mm_max else "")
-            rows.append(ParameterRow("minimax_target", mv, src("minimax_target_error", "minimax_max_nodes")))
-        diag_val = getattr(getattr(scr, "diagrams", None), "value", "w_rpa")
-        if diag_val in ("w_bse", "w_rpa_resolvent"):
-            lchunk = int(getattr(scr, "ladder_probe_chunk", 0) or 0)
-            rows.append(ParameterRow(
-                "ladder W", f"{diag_val}, probe_chunk={'auto' if lchunk <= 0 else lchunk}",
-                src("screening_diagrams", "ladder_probe_chunk"),
-            ))
+    occ_w = getattr(config, "occ_smearing_width_ry", None)
+    if occ_w is not None:
+        rows.append(ParameterRow(
+            "smearing (FD)", f"{float(occ_w) * RYD_TO_EV:.4f} eV ({float(occ_w):.5f} Ry)",
+            src("occ_smearing_width_ry", "smearing_width_ev"),
+        ))
 
-    freq_int = str(getattr(sig, "frequency_integration", "pole_model") or "pole_model") if sig is not None else "pole_model"
+    # 2. Screening / frequency-model controls
     if mode == "tangential" and sig is not None:
         tier = str(getattr(sig, "w_accuracy", "production") or "production")
         rows.append(ParameterRow("w_accuracy", tier, src("w_accuracy", "w_qp_window_ev", "w_support_sites_ev")))
@@ -369,66 +371,59 @@ def parameter_rows(config) -> list[ParameterRow]:
                 src("ppm_omega_p", "ppm_invalid_mode"),
             ))
 
-    if is_dyn and sig is not None:
-        eta = getattr(sig, "regularization_ev", None)
-        if eta is not None:
-            rows.append(ParameterRow("broadening eta", f"{float(eta):.2f} eV", src("sigma_regularization_ev", "eta")))
-        omin = getattr(sig, "omega_min_ev", None)
-        omax = getattr(sig, "omega_max_ev", None)
-        ostep = getattr(sig, "omega_step_ev", None)
-        if omin is not None or omax is not None:
-            lo_s = f"{float(omin):+.2f}" if omin is not None else "auto"
-            hi_s = f"{float(omax):+.2f}" if omax is not None else "auto"
-            win_s = f"[{lo_s}, {hi_s}] eV"
-        else:
-            win_s = "auto (protected bands)"
-        if ostep is not None:
-            win_s += f", step {float(ostep):.2f} eV"
-        rows.append(ParameterRow(
-            "Sigma omega grid", win_s,
-            src("sigma_omega_min_ev", "sigma_omega_max_ev", "sigma_omega_step_ev", "sigma_out_of_grid"),
-        ))
-        if freq_int == "pole_model" and getattr(sig, "quadrature_eps", None) is not None:
+    if needs_scr and scr is not None:
+        diag_val = getattr(getattr(scr, "diagrams", None), "value", "w_rpa")
+        if diag_val in ("w_bse", "w_rpa_resolvent"):
+            lchunk = int(getattr(scr, "ladder_probe_chunk", 0) or 0)
             rows.append(ParameterRow(
-                "Sigma quad eps", f"{float(sig.quadrature_eps):.0e}",
-                src("sigma_quadrature_eps", "sigma_window_edge_factor"),
+                "ladder W", f"{diag_val}, probe_chunk={'auto' if lchunk <= 0 else lchunk}",
+                src("screening_diagrams", "ladder_probe_chunk"),
             ))
-        extrap = bool(getattr(sig, "band_extrapolation", False))
+
+    if head is not None:
+        mc_body = bool(getattr(head, "mc_average_vcoul_body", True))
+        mc_place = str(getattr(head, "mc_average_placement", "off") or "off")
+        mc_v = ("on" if mc_body else "off") + (f", placement={mc_place}" if mc_place != "off" else "")
+        if bool(getattr(head, "head_minibz_average", False)):
+            mc_v += ", head mini-BZ"
         rows.append(ParameterRow(
-            "band_extrapolation",
-            (f"on ({getattr(sig, 'band_extrapolation_estimator', 'spectral_shell')})" if extrap else "off"),
-            src("use_band_extrapolation", "band_extrapolation"),
+            "Coulomb MC avg", mc_v,
+            src("mc_average_vcoul_body", "mc_average_placement", "head_minibz_average"),
         ))
 
-    occ_w = getattr(config, "occ_smearing_width_ry", None)
-    if occ_w is not None:
+    # 3. Quadrature tolerances, degeneracy, backend LA, and artifact storage
+    if needs_scr and scr is not None:
+        mm_err = getattr(scr, "minimax_target_error", None)
+        if mm_err is not None and getattr(scr, "source", "compute") == "compute":
+            mm_max = getattr(scr, "minimax_max_nodes", None)
+            mv = f"{float(mm_err):.0e}" + (f" (max {int(mm_max)} nodes)" if mm_max else "")
+            rows.append(ParameterRow("minimax_target", mv, src("minimax_target_error", "minimax_max_nodes")))
+
+    if is_dyn and sig is not None and freq_int == "pole_model" and getattr(sig, "quadrature_eps", None) is not None:
         rows.append(ParameterRow(
-            "smearing (FD)", f"{float(occ_w) * RYD_TO_EV:.4f} eV ({float(occ_w):.5f} Ry)",
-            src("occ_smearing_width_ry", "smearing_width_ev"),
+            "Sigma quad eps", f"{float(sig.quadrature_eps):.0e}",
+            src("sigma_quadrature_eps", "sigma_window_edge_factor"),
         ))
 
-    sc_cfg = getattr(config, "sc", None)
-    if sc and sc_cfg is not None:
-        kset_s = "IBZ" if bool(getattr(config, "sc_on_ibz", True)) else "full BZ"
-        rows.append(ParameterRow(
-            "SC loop",
-            f"max {int(getattr(sc_cfg, 'max_iter', 30))}, tol {float(getattr(sc_cfg, 'tol_ev', 1e-4)):.0e} eV, "
-            f"{getattr(sc_cfg, 'accelerator', 'anderson')}(m={int(getattr(sc_cfg, 'history_depth', 20))}), {kset_s}",
-            src("sc_max_iter", "sc_tol_ev", "sc_accelerator", "sc_history_depth", "sc_on_ibz"),
-        ))
-        fc = int(getattr(sc_cfg, "frozen_core_bands", 0) or 0)
-        semi = str(getattr(sc_cfg, "semicore", "dft") or "dft")
-        rows.append(ParameterRow(
-            "SC core/semicore", f"frozen={fc}, semicore={semi}",
-            src("sc_frozen_core_bands", "sc_semicore"),
-        ))
-    elif hasattr(config, "no_degen_averaging"):
+    if not sc and hasattr(config, "no_degen_averaging"):
         tol_ry = float(getattr(config, "degen_avg_tol_ry", 1e-6) or 1e-6)
         rows.append(ParameterRow(
             "degeneracy avg",
             "off" if bool(config.no_degen_averaging) else f"on (tol {tol_ry * RYD_TO_EV:.2g} eV)",
             src("no_degen_averaging", "degen_avg_tol_ry"),
         ))
+
+    if backend is not None:
+        rcond = getattr(backend, "zeta_rcond", None)
+        if rcond is not None:
+            ridge = float(getattr(backend, "zeta_ridge", 0.0) or 0.0)
+            rv = f"{float(rcond):.0e}" + (f" (ridge {ridge:.2g})" if ridge > 0 else "")
+            rows.append(ParameterRow("zeta_rcond", rv, src("zeta_rcond", "zeta_ridge")))
+        linalg = str(getattr(backend, "linalg", "auto"))
+        dyson_s = getattr(backend, "w_dyson_solver", None)
+        eigh_s = getattr(backend, "eigh_backend", None)
+        la_val = linalg + (f" (Dyson {dyson_s}, eigh {eigh_s})" if dyson_s and eigh_s else "")
+        rows.append(ParameterRow("linalg", la_val, src("linalg", "w_dyson_solver", "eigh_backend")))
 
     rst_q = getattr(config, "restart_q_storage_raw", None)
     rot_k = getattr(config, "qp_rotations_k_storage", None)
@@ -1819,97 +1814,135 @@ class GWProductionReport(ProductionReport):
 
     def wavefunctions(self, *, config, wfn, sym, band_slices=None,
                       material_class=None) -> None:
-        """ELECTRONIC STRUCTURE (WFN.h5): dimensionality, k-grid, bands, spin, FFT, state."""
+        """WAVEFUNCTIONS (WFN.h5): dimensionality, k-grid, bands, spin, FFT, state."""
         n_bands = int(np.asarray(wfn.energies).shape[-1])
-        self.heading("Electronic structure", f"({os.path.basename(config.paths.wfn_file)})")
+        self.heading("Wavefunctions", f"({os.path.basename(config.paths.wfn_file)})")
         self.emit_lines(wavefunction_lines(
             wfn=wfn, sym=sym, n_bands=n_bands, band_slices=band_slices,
             material_class=material_class, sys_dim=getattr(config, "sys_dim", None),
             verbose=self._verbose()))
 
     def auxiliary_files(self, *, config, wfn, sym, centroids=None,
-                        zeta_ranges=None) -> None:
-        """AUXILIARY INPUT FILES (centroids, kin_ion, dipole, parallel_transport, extras)."""
+                        zeta_ranges=None, band_slices=None,
+                        strict: bool = False) -> None:
+        """Upfront INPUT FILES preflight table (verifies all inputs before Stage 1)."""
+        from common.input_preflight import InputFileSpec, validate_input_files
+
         grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
-        rows = []
-        header_reads = self.rank == 0          # only rank zero prints the table
+        n_bands = int(np.asarray(wfn.energies).shape[-1])
+        nk_tot = int(getattr(sym, "nk_tot", int(np.prod(grid))))
+        nk_red = int(getattr(sym, "nk_red", nk_tot))
+        nspinor = int(getattr(wfn, "nspinor", 1) or 1)
+        b_prot = int(band_slices.b3) if band_slices is not None else None
+
+        specs: list[InputFileSpec] = []
+        deck_p = getattr(config, "input_file", None)
+        if deck_p:
+            specs.append(InputFileSpec("input deck", str(deck_p), kind="deck", required=False))
+        wfn_p = getattr(config.paths, "wfn_file", None)
+        if wfn_p:
+            specs.append(InputFileSpec(
+                "wavefunctions", str(wfn_p), kind="wfn", required=strict,
+                note=f"{grid[0]}x{grid[1]}x{grid[2]} ({nk_red} IBZ), {n_bands} bands",
+            ))
+
         centroid_file = config.paths.centroids_file
-        if centroids is not None:
-            closed = bool(getattr(centroids, "orbit_closed", True))
-            window = centroid_file_window(centroid_file) if header_reads else None
-            short_w = (
-                window is not None and zeta_ranges is not None
-                and (int(window[0][1]) < int(zeta_ranges[0][1])
-                     or int(window[1][1]) < int(zeta_ranges[1][1]))
-            )
-            if not closed:
-                status = "orbit open (warn)"
-            elif short_w:
-                status = "window short (warn)"
-            else:
-                status = "ok"
-            rows.append((
-                os.path.basename(centroid_file),
-                "-" if window is None else f"{band_slice(*window[0])} x {band_slice(*window[1])}",
-                "-",
-                status,
+        if centroid_file:
+            closed = bool(getattr(centroids, "orbit_closed", True)) if centroids is not None else True
+            c_note = "orbit-closed" if closed else "orbit open"
+            specs.append(InputFileSpec(
+                "ISDF centroids", str(centroid_file), kind="centroids",
+                required=True, note=c_note,
             ))
         current = getattr(config.paths, "centroids_file_current", None)
         if current and not _same_path(current, centroid_file):
             cur_closed = getattr(centroids, "transverse_orbit_closed", None) if centroids is not None else None
-            cur_n = getattr(centroids, "n_rmu_transverse", None) if centroids is not None else None
-            cur_st = ("MISSING" if not os.path.exists(current) else
-                      "orbit open (warn)" if cur_closed is False else
-                      f"ok (n_mu_T={int(cur_n)})" if cur_n else "ok")
-            rows.append((
-                os.path.basename(current),
-                centroid_file_bands(current) if header_reads else "-",
-                "-",
-                cur_st,
+            c_note = "orbit open" if cur_closed is False else "orbit-closed"
+            specs.append(InputFileSpec(
+                "current centroids", str(current), kind="centroids",
+                required=bool(getattr(config, "bispinor", False)), note=c_note,
             ))
-        kin_ion = config.paths.kin_ion_file
-        found_ki = os.path.exists(kin_ion)
-        if found_ki and header_reads:
-            ki_b, ki_k, ki_st = h5_input_cells(kin_ion, "kin_ion", grid=grid, wfn=wfn)
-        else:
-            ki_b, ki_k, ki_st = "-", "-", ("ok" if found_ki else "MISSING")
-        rows.append((os.path.basename(kin_ion), ki_b, ki_k, ki_st))
-        dipole = os.path.join(config.input_dir, "dipole.h5")
-        if os.path.exists(dipole):
-            d_b, d_k, d_st = (h5_input_cells(dipole, "dipole", grid=grid, wfn=wfn)
-                              if header_reads else ("-", "-", "ok"))
-            rows.append(("dipole.h5", d_b, d_k, d_st))
-        transport = config.paths.parallel_transport_file
-        if transport and os.path.exists(transport):
-            pt_b, pt_k, pt_st = (h5_input_cells(transport, "parallel_transport", grid=grid, wfn=wfn)
-                                 if header_reads else ("-", "-", "ok"))
-            if getattr(getattr(config, "qp_solver", None), "value", None) != "self_consistent":
-                pt_st = "unused (one-shot)"
-            rows.append((os.path.basename(transport), pt_b, pt_k, pt_st))
-        # Optional auxiliary inputs (bispinor Hall, MPA reuse, SC warm-start, DFT+U)
+
+        kin_ion = getattr(config.paths, "kin_ion_file", None)
+        if kin_ion:
+            specs.append(InputFileSpec(
+                "mean-field H0", str(kin_ion), kind="kin_ion",
+                required=True, min_bands=b_prot, expected_nk=nk_tot, expected_nspinor=nspinor,
+            ))
+
+        head_cfg = getattr(config, "head", None)
+        scr_cfg = getattr(config, "screening", None)
+        needs_scr = bool(getattr(getattr(config, "compute_mode", None), "needs_screening", True))
+        head_on = (
+            needs_scr
+            and head_cfg is not None
+            and getattr(getattr(head_cfg, "correction", None), "value", "off") != "off"
+        )
+        head_overridden = (
+            head_cfg is not None
+            and getattr(head_cfg, "vhead", None) is not None
+            and getattr(head_cfg, "whead_0freq", None) is not None
+        )
+        wcoul0_src = str(getattr(head_cfg, "wcoul0_source", "s_tensor") or "s_tensor").strip().lower()
+        scr_src = str(getattr(scr_cfg, "source", "compute") or "compute").strip().lower()
+        need_dipole = bool(head_on and not head_overridden and wcoul0_src == "s_tensor" and scr_src != "bgw_epsmat")
+        need_eps0 = bool(head_on and not head_overridden and wcoul0_src == "epshead" and scr_src != "bgw_epsmat")
+        dipole = getattr(config.paths, "dipole_file", None) or os.path.join(config.input_dir, "dipole.h5")
+        if need_dipole or (dipole and os.path.exists(dipole)):
+            specs.append(InputFileSpec(
+                "dipole matrix elements", str(dipole), kind="dipole",
+                required=need_dipole, min_bands=b_prot,
+                expected_nk=nk_tot, expected_nspinor=nspinor,
+            ))
+        if need_eps0:
+            eps0 = os.path.join(config.input_dir, "eps0mat.h5")
+            specs.append(InputFileSpec(
+                "BGW head eps0mat", eps0, kind="generic", required=True,
+                remedy="place eps0mat.h5 in the run directory or set `wcoul0_source = s_tensor`",
+            ))
+
+        is_sc = getattr(getattr(config, "qp_solver", None), "value", None) == "self_consistent"
+        sc_head = str(getattr(getattr(config, "sc", None), "head_update", "off") or "off")
+        need_pt = bool(is_sc and sc_head == "parallel_transport")
+        transport = getattr(config.paths, "parallel_transport_file", None)
+        if need_pt or (transport and os.path.exists(transport)):
+            specs.append(InputFileSpec(
+                "parallel transport", str(transport), kind="parallel_transport",
+                required=need_pt, min_bands=b_prot,
+                note=("" if is_sc else "unused (one-shot)"),
+            ))
+
+        if bool(getattr(config, "restart", False)):
+            rst_f = getattr(config.paths, "restart_file", None)
+            if rst_f:
+                specs.append(InputFileSpec(
+                    "GW restart tensors", str(rst_f), kind="restart", required=True,
+                ))
+
         hall_f = getattr(config.paths, "static_gauge_hall_file", None)
-        if config.bispinor and hall_f:
-            rows.append((os.path.basename(str(hall_f)), "-", "-",
-                         "ok" if os.path.exists(hall_f) else "absent -> sigma_H=0"))
+        if getattr(config, "bispinor", False) and hall_f:
+            specs.append(InputFileSpec(
+                "static Hall gauge", str(hall_f), kind="generic",
+                required=False, note=("ok" if os.path.exists(hall_f) else "absent -> sigma_H=0"),
+            ))
         mpa_reuse = getattr(getattr(config, "mpa", None), "fit_reuse_file", None)
         if mpa_reuse:
-            rows.append((os.path.basename(str(mpa_reuse)), "-", "-",
-                         "reuse" if os.path.exists(mpa_reuse) else "MISSING"))
+            specs.append(InputFileSpec("MPA fit reuse", str(mpa_reuse), kind="generic", required=True))
         init_rot = getattr(getattr(config, "sc", None), "initial_qp_rotations_file", None)
         if init_rot:
-            rows.append((os.path.basename(str(init_rot)), "-", "-",
-                         "warm-start" if os.path.exists(init_rot) else "MISSING"))
+            specs.append(InputFileSpec("SC warm-start", str(init_rot), kind="qp_rotations",
+                                       required=True, min_bands=b_prot))
         hub_in = getattr(config.paths, "hubbard_input", None)
         if hub_in:
-            rows.append((os.path.basename(str(hub_in)), "-", "-",
-                         "DFT+U" if os.path.exists(hub_in) else "MISSING"))
+            specs.append(InputFileSpec("DFT+U parameters", str(hub_in), kind="generic", required=True))
         hub_occ = getattr(config.paths, "hubbard_occupations", None)
         if hub_occ:
-            rows.append((os.path.basename(str(hub_occ)), "-", "-",
-                         "DFT+U occ" if os.path.exists(hub_occ) else "MISSING"))
-        if rows:
-            self.heading("Auxiliary input files")
-            self.emit_lines(input_file_lines(rows))
+            specs.append(InputFileSpec("DFT+U occupations", str(hub_occ), kind="generic", required=True))
+
+        rows = validate_input_files(
+            specs, strict=bool(strict), collective=bool(strict), stage="gw.input_preflight",
+        )
+        self.input_files_card(rows)
 
     def input_files(self, *, config, wfn, sym, centroids=None, zeta_ranges=None,
                     band_slices=None, material_class=None) -> None:

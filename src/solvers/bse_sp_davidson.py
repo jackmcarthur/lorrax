@@ -1225,12 +1225,14 @@ def sp_davidson(
         np.zeros(nb, bool), np.zeros(5, np.int64), np.zeros(2, float),
     )
     _empty_Q = np.zeros((cap, 2 * nb), kind)
-    from common.progress import LoopProgress
+    from common.progress import DavidsonProgress
     _show_prog = bool(is_rank0 and verbose and int(max_iter) > 1)
-    _prog = LoopProgress(
-        int(max_iter), title="full-BSE Davidson", item_name="iteration",
-        enabled=_show_prog, quiet_single=True,
-    )
+    _prog = DavidsonProgress(
+        n_eig=int(n_test), max_iter=int(max_iter), tol=float(tol),
+        title="structure-preserving Davidson",
+        residual_scale=13605.693122994, residual_unit="meV",
+        enabled=_show_prog,
+    ).start()
     try:
         while status == RUNNING:
             if metric_tol is not None and track["metric_asym"] > metric_tol:
@@ -1289,7 +1291,11 @@ def sp_davidson(
                 break
             gate = tol * np.maximum(1.0, np.abs(om))
             passes = present & (resid < gate)
-            _prog.step(note=f"iter {it}/{max_iter}, conv {int(np.sum(passes[:n_tested]))}/{int(n_tested)}")
+            _n_conv_now = int(np.sum(passes[:n_tested]))
+            _worst_now = float(np.max(resid[:n_tested])) if n_tested else 0.0
+            _done_status = (CONVERGED if np.all(passes[:n_tested])
+                            else ITERATION_LIMIT if it >= max_iter else RUNNING)
+            _prog.update(it, _n_conv_now, _worst_now, calls, _done_status)
             if np.all(passes[:n_tested]):
                 status = CONVERGED
                 break

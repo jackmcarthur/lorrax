@@ -75,28 +75,36 @@ def degeneracy_check_text(check) -> str:
 
 
 def galerkin_rows(receipt) -> list[tuple[str, str]]:
-    """The shared htransform Galerkin compression receipt as stage rows (the
-    whole receipt is ``common.scientific_output.spectral_compression_lines``)."""
+    """The shared htransform Galerkin basis receipt as stage rows (procedure -> output)."""
     from common.report_blocks import galerkin_overlap_text
     if receipt.get("method") == "kmeans_nodes":
         n_nodes, n_cent = int(receipt["nodes"]), int(receipt["centroids"])
-        source = ("ISDF centroids" if n_nodes == n_cent
-                  else f"k-means points for {n_cent} centroids")
-        zero_w = int(receipt["zero_weight_nodes"])
-        zero_txt = f"; {zero_w} zero-weight" if zero_w else ""
+        n_orb = int(receipt["orbits"])
+        zero_w = int(receipt.get("zero_weight_nodes", 0) or 0)
+        drop_txt = f", {zero_w} zero-weight dropped" if zero_w else ""
+        if n_nodes == n_cent and not zero_w:
+            sel_txt = f"all {n_nodes} orbit-closed ISDF centroids ({n_orb} orbits)"
+        elif n_nodes + zero_w == n_cent:
+            sel_txt = (f"all {n_cent} orbit-closed ISDF centroids -> "
+                       f"{n_nodes} kept ({n_orb} orbits{drop_txt})")
+        else:
+            sel_txt = (f"orbit-closed density-weighted k-means -> "
+                       f"{n_nodes} points ({n_orb} orbits{drop_txt}; "
+                       f"from {n_cent} ISDF centroids)")
         return [
-            ("Galerkin basis", f"rank {int(receipt['retained_rank'])} on "
-                               f"{n_nodes} orbit-closed points ({int(receipt['orbits'])} "
-                               f"orbits, {source}); "
-                               f"{int(receipt['stacked_states'])} states fitted"),
-            ("quadrature fit", galerkin_overlap_text(float(receipt["metric_eps"])) + zero_txt),
+            ("point selection", sel_txt),
+            ("Galerkin basis",
+             f"NNLS weights + Loewdin orthonormalization -> "
+             f"rank {int(receipt['retained_rank'])} "
+             f"({int(receipt['stacked_states'])} states fitted)"),
+            ("basis fit", galerkin_overlap_text(float(receipt["metric_eps"]))),
         ]
     metrics = receipt["compression"]
     return [
-        ("Galerkin basis", f"rank {int(receipt['retained_rank'])} of numerical rank "
-                           f"{int(receipt['numerical_rank'])} (ceiling "
-                           f"{int(receipt['structural_ceiling'])}); retained weight "
-                           f"{100.0 * float(metrics.retained_frobenius_weight):.2f}%"),
+        ("Galerkin basis",
+         f"SVD compression -> rank {int(receipt['retained_rank'])} of "
+         f"{int(receipt['numerical_rank'])} "
+         f"(retained weight {100.0 * float(metrics.retained_frobenius_weight):.2f}%)"),
     ]
 
 

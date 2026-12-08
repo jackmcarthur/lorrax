@@ -62,7 +62,9 @@ def _default_precond(r, eigenvalues):
 def davidson(apply_H, *, n_eig, precond_fn=None, init_fn=None, X0=None,
              m_max=None, max_iter=100, tol=1e-8, stall_patience=20, verbose=True,
              data=None, lock_converged=False, n_converge=None, plan_key=None,
-             margin_lock=1.0):
+             margin_lock=1.0, progress_title: str | None = None,
+             residual_scale: float = 1.0, residual_unit: str = "Ry",
+             progress_details_fn=None):
     """Lowest Hermitian eigenpairs, using fixed-capacity active-only iteration.
 
     ``X0`` has shape ``(n_eig, *vector_shape)``; vector axes retain their
@@ -114,23 +116,39 @@ def davidson(apply_H, *, n_eig, precond_fn=None, init_fn=None, X0=None,
         TRACE_COUNTS[key] = TRACE_COUNTS.get(key, 0)+1
         return apply_H(payload, v) if explicit_data else apply_H(v)
     sharding = initial.sharding if isinstance(initial.sharding, jax.sharding.NamedSharding) else None
+    use_progress = progress_title is not None
     full_key = None if plan_key is None else (plan_key, n_eig, capacity, initial.shape[1:],
                                               sharding, bool(lock_converged), n_converge,
-                                              float(margin_lock))
+                                              float(margin_lock), use_progress)
     plan = _PLANS.get(full_key) if full_key is not None else None
     if plan is None:
         plan = plan_davidson(apply, precondition, n_eig=n_eig, capacity=capacity,
                              vector_shape=initial.shape[1:], vector_sharding=sharding,
                              lock_converged=lock_converged, n_converge=n_converge,
-                             margin_lock=margin_lock)
+                             margin_lock=margin_lock, enable_progress=use_progress)
         if full_key is not None:
             if len(_PLANS) >= _PLANS_MAX:
                 _PLANS.pop(next(iter(_PLANS)))
             _PLANS[full_key] = plan
+    prog = None
+    if use_progress:
+        from common.progress import DavidsonProgress
+        n_show = n_eig if n_converge is None else int(n_converge)
+        prog = DavidsonProgress(
+            n_eig=n_show, max_iter=int(max_iter), tol=float(tol),
+            title=str(progress_title), residual_scale=float(residual_scale),
+            residual_unit=str(residual_unit),
+        )
+        plan.set_progress(prog.update)
+        prog.start()
     started = time.perf_counter()
-    values, vectors, info = plan.solve(data if explicit_data else (), initial, tol, max_iter, stall_patience)
-    values, (status, iterations, matvecs, restarts, active, residuals) = _gather_replicated_tree(
-        (values, info))
+    try:
+        values, vectors, info = plan.solve(data if explicit_data else (), initial, tol, max_iter, stall_patience)
+        values, (status, iterations, matvecs, restarts, active, residuals) = _gather_replicated_tree(
+            (values, info))
+    finally:
+        if use_progress:
+            plan.set_progress(None)
     status, iterations, matvecs = int(status), int(iterations), int(matvecs)
     MATVEC_APPLICATIONS[0] = matvecs
     LAST_RUN.clear()
@@ -138,6 +156,11 @@ def davidson(apply_H, *, n_eig, precond_fn=None, init_fn=None, X0=None,
                     mv=[matvecs], m=[int(active)], eig=[values.copy()],
                     res=[np.asarray(residuals)], t=[time.perf_counter()-started],
                     restarts=int(restarts))
+    if prog is not None:
+        details = ()
+        if progress_details_fn is not None and status not in (BAD_INITIAL, BAD_TOLERANCE, NONFINITE):
+            details = tuple(progress_details_fn(values, status, iterations, matvecs, int(restarts), residuals))
+        prog.finish(details=details)
     if status == BAD_INITIAL:
         raise ValueError('davidson: initial subspace is rank deficient')
     if status == BAD_TOLERANCE:

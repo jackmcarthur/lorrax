@@ -626,7 +626,7 @@ def _report_sampling_and_bands(
         meta=meta, material_class=material_class)
     report.auxiliary_files(
         config=config, wfn=wfn, sym=sym, centroids=centroid_basis,
-        zeta_ranges=_zeta_ranges)
+        zeta_ranges=_zeta_ranges, band_slices=band_slices, strict=True)
     report.memory_and_routing_plan(
         config=config, meta=meta, band_slices=band_slices,
         mesh_xy=mesh_xy, sym=sym, wfn=wfn)

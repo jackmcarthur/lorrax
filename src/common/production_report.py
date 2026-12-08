@@ -696,7 +696,7 @@ class ProductionReport:
                 _LOG.debug(check[0], extra=record("symmetry.trs_check", text=check[0],
                                                   **check[1]))
         suffix = f"({source_name})" if source_name else ""
-        self.heading("Electronic structure", suffix)
+        self.heading("Wavefunctions", suffix)
         self.emit_lines(blocks.electronic_structure_lines(
             wfn, sym, sys_dim=sys_dim, nelec=nelec, gap_info=gap_info,
             bispinor=bispinor, tr_lines=tr_lines,
@@ -717,6 +717,15 @@ class ProductionReport:
         if warning is not None:
             self.emit("")
             self.warn(warning, indent=2)
+
+    def input_files_card(self, rows) -> None:
+        """Upfront ``INPUT FILES`` preflight table (verified before Stage 1 compute)."""
+        from common.input_preflight import input_files_table_lines
+        items = list(rows)
+        if not items:
+            return
+        self.heading("Input files")
+        self.emit_lines(input_files_table_lines(items))
 
     def flags(self, rows: Iterable[tuple[str, str]]) -> None:
         """INPUT FLAGS: a plain ``key value`` echo of what the input set."""

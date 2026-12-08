@@ -254,7 +254,9 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
                              "orbital:[EL:]l")
     if "orbital" in colors and velocity is None:
         raise ValueError("--color orbital needs --velocity")
-    if velocity is not None and energy_source.startswith(("full quasiparticle", "diagonal quasiparticle")):
+    if velocity is not None and energy_source.startswith((
+            "full quasiparticle", "diagonal quasiparticle",
+            "QP-rotated", "QP energies", "QP band")):
         raise ValueError(
             "--velocity is the WFN's own velocity and pairs with its own "
             "energies; for QSGW run on the SC run's WFN_qp.h5 with its "
@@ -787,8 +789,9 @@ def main(argv=None):
             fine_enabled=_fine_enabled, centroid_path=_centroid_path,
             qp_rotations_path=_qp_rotations_path, eqp_path=_eqp_path,
             velocity_path=_velocity_path, basis_cache_path=_basis_cache,
-            material_class=infer_material_class(wfn.occs))
-        stages.begin(1, "Wavefunctions and Galerkin basis", name="htransform.setup")
+            material_class=infer_material_class(wfn.occs),
+            strict_inputs=True)
+        stages.begin(1, "Galerkin basis", name="htransform.setup")
         _centroid_records = []
         _rank_records = []
         with timing.section("initialize_wfns") as _sec_init:
@@ -801,7 +804,8 @@ def main(argv=None):
                 require_all_occupied=True,
                 basis_path=GALERKIN_BASIS_FILE,
                 need_backmap=bool(_fine_enabled or _qp_rotations_path),
-                compact_ctilde=(_qp_rotations_path is None))
+                compact_ctilde=(_qp_rotations_path is None),
+                progress_fn=report.progress)
         B_at_mu = basis.basis_at_nodes
         ctilde, enk_sigma, qp_corrected_band_range, _qp_s = _apply_qp_rotations(
             _qp_rotations_path, basis=basis, enk_sigma=enk_sigma, sym=sym,
@@ -866,7 +870,8 @@ def main(argv=None):
             path_elapsed_s=_latest_timing(
                 "ht.ws_code_table", "ht.kpath_prep", "ht.kpath_loop",
                 "ht.post_kpath", "ht.kpath_host_tail"),
-            fH_already_emitted=True)
+            fH_already_emitted=True,
+            path_progress_emitted=bool(result.get("path_progress_emitted", False)))
         _n_path = len(result["kpath_data"][1]) if result["kpath_data"][1] is not None else 0
         stages.result(f"{int(result['nb_keep'])} bands interpolated along {_n_path} k-path points"
                       if _n_path else "real-space f(H)_R built (no k-path)")
