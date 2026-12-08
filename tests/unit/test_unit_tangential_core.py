@@ -1166,6 +1166,23 @@ def test_trim_normalized_gram_keep_and_budget_multiplet_closure():
     kept_p = np.asarray(tr._within_budget(gamma_psd, budget=3))
     assert kept_p[0].tolist() == [False, False, False, True, True, True]
 
+    # 2c. Full Weyl 2*||E||_2 split (nosym bcc Na Star 2): a 2-fold degenerate multiplet
+    # at 7.929e-4 split by 1.5 * |gamma_min| (> 1e-6 relative AND > 1 * |gamma_min|)
+    # must still close downward identically to IBZ Reynolds-projected parents, without
+    # bridging the next real spectral gap at 8.596e-4.
+    gamma_star2 = jnp.array([[
+        -7.0e-10, 7.929e-4 - 1.05e-9, 7.929e-4, 8.596e-4, 1.0
+    ]])
+    kept_s2 = np.asarray(tr._within_budget(gamma_star2, budget=3))
+    assert kept_s2[0].tolist() == [False, False, False, True, True]
+    # _close_gram_keep also respects the Weyl floor across the 1e-8 cliff when gamma_min < 0.
+    gamma_cliff_weyl = jnp.array([[
+        -2.0e-11, 0.99999e-8, 1.00001e-8, 0.5, 1.0
+    ]])
+    keep_cw = np.asarray(tr._close_gram_keep(
+        gamma_cliff_weyl, 1.0e-8 * gamma_cliff_weyl[:, -1:], gamma_cliff_weyl[:, -1:]))
+    assert keep_cw[0].tolist() == [False, False, False, True, True]
+
     # 3. Full even_keep_stage closes a conjugate doublet straddling the 1e-8 cliff cleanly.
     rng = np.random.default_rng(1208)
     n = 6

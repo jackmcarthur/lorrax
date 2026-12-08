@@ -1895,6 +1895,81 @@ def _trim_wings_omega(mesh: Mesh, n_omega: int, has_classes: bool):
     return _trim
 
 
+@lru_cache(maxsize=64)
+def _qv_window_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
+                      y0: int, y_len: int, y_pad: int):
+    """Cached 2-D slice+pad of symmetric ``q_v[:, x, y]`` at ``P(None, 'x', 'y')``."""
+    out_sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _slice(qv):
+        sl = jax.lax.slice_in_dim(
+            jax.lax.slice_in_dim(qv, x0, x0 + x_len, axis=1), y0, y0 + y_len, axis=2)
+        if x_pad > x_len or y_pad > y_len:
+            return jnp.pad(sl, ((0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
+        return sl
+
+    return _slice
+
+
+@lru_cache(maxsize=64)
+def _qv_window_slicer_krows(mesh: Mesh, x0: int, x_len: int, x_pad: int,
+                            y0: int, y_len: int, y_pad: int):
+    """Fused k-row gather + 2-D slice+pad of symmetric ``q_v[r, x, y]``."""
+    out_sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _slice(qv, r):
+        sl = jnp.take(jax.lax.slice_in_dim(
+            jax.lax.slice_in_dim(qv, x0, x0 + x_len, axis=1), y0, y0 + y_len, axis=2), r, axis=0)
+        if x_pad > x_len or y_pad > y_len:
+            return jnp.pad(sl, ((0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
+        return sl
+
+    return _slice
+
+
+@lru_cache(maxsize=16)
+def _take_qv_krows(mesh: Mesh):
+    """Cached k-row gather for ``q_v`` at ``P(None, 'x', 'y')``."""
+    return jax.jit(
+        lambda qv, r: jnp.take(qv, r, axis=0),
+        out_shardings=NamedSharding(mesh, P(None, "x", "y")),
+    )
+
+
+@lru_cache(maxsize=16)
+def _fit_qv_width(mesh: Mesh, nb_target: int):
+    """Cached zero-pad or trim of ``q_v (nk, nb, nb)`` to ``(nk, nb_target, nb_target)``."""
+    out_sh = NamedSharding(mesh, P(None, "x", "y"))
+    nt = int(nb_target)
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _fit(qv):
+        cur = int(qv.shape[1])
+        if cur == nt:
+            return qv
+        if cur < nt:
+            pad = nt - cur
+            return jnp.pad(qv, ((0, 0), (0, pad), (0, pad)))
+        return qv[:, :nt, :nt]
+
+    return _fit
+
+
+@lru_cache(maxsize=16)
+def _raw_qv_kernel(mesh: Mesh):
+    """Cached local ``Re(v^H Q v)`` for width-3 velocity tiles at ``P(None, 'x', 'y')``."""
+    def _local(v_local, moment):
+        Q = moment.astype(v_local.dtype)
+        return jnp.real(jnp.einsum("ab,akxy,bkxy->kxy", Q, jnp.conj(v_local), v_local))
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh,
+        in_specs=(P(None, None, "x", "y"), P()),
+        out_specs=P(None, "x", "y"), check_vma=False))
+
+
 @lru_cache(maxsize=16)
 def _take_v_krows(mesh: Mesh):
     """Cached k-row gather for ``v`` at ``P(None, None, 'x', 'y')``."""
@@ -1956,14 +2031,14 @@ def _s_tensor_kernel(mesh: Mesh, *, nb_logical: int,
         keep = keep2 = None
         if metal_split:
             from gw.fermi_surface import intraband_pair_fraction
-            d_x, d_y, w_x, w_y, moment = split
+            d_x, d_y, var_x, var_y, qv_tile, w_x, w_y, moment = split
             keep = 1.0 - intraband_pair_fraction(
                 v_local, dE, d_x, d_y, w_x, w_y, moment, TOL_DEGENERACY_RY,
-                f_diff=f_diff)
+                f_diff=f_diff, var_bra=var_x, var_ket=var_y, q_v_override=qv_tile)
             if dual:
                 keep2 = 1.0 - intraband_pair_fraction(
                     v_rev, -dE, d_x, d_y, w_x, w_y, moment, TOL_DEGENERACY_RY,
-                    f_diff=-f_diff)
+                    f_diff=-f_diff, var_bra=var_x, var_ket=var_y, q_v_override=qv_tile)
 
         n_omega = int(omegas.shape[0])
         block = 16 if pad_om else min(16, max(1, n_omega))
@@ -2034,6 +2109,7 @@ def _s_tensor_kernel(mesh: Mesh, *, nb_logical: int,
         return jnp.swapaxes(total, 1, 2).reshape(n_padded, nv, nv)[:n_omega]
 
     split_specs = ((P(None, None, "x"), P(None, None, "y"), P(None, "x"),
+                    P(None, "y"), P(None, "x", "y"), P(None, "x"),
                     P(None, "y"), P(None, None)) if metal_split else ())
     sm = shard_map(
         _local,
@@ -2167,8 +2243,9 @@ def _head_wing_kernel_face(
         pos = 0
         v_rev = extra[pos] if dual else None
         pos += int(dual)
-        diag, moment = extra[pos:pos + 2] if include_surface else (None, None)
-        pos += 2 * int(include_surface)
+        diag, var, moment, qv_tile = (
+            extra[pos:pos + 4] if include_surface else (None, None, None, None))
+        pos += 4 * int(include_surface)
         class_u, class_a = extra[pos:pos + 2] if classes else (None, None)
         pos += 2 * int(bool(classes))
         t_perm, t_mix = extra[pos:pos + 2] if do_transport else (None, None)
@@ -2220,16 +2297,18 @@ def _head_wing_kernel_face(
             s_y = jnp.take(surface_weight, iy_c, axis=1)
             d_x = jnp.take(diag, ix_c, axis=2)
             d_y = jnp.take(diag, iy_c, axis=2)
+            v_x = jnp.take(var, ix_c, axis=1)
+            v_y = jnp.take(var, iy_c, axis=1)
             s_avg = 0.5 * (s_x[:, :, None] + s_y[:, None, :])
             share = jnp.where(logical2d, intraband_pair_fraction(
                 v_local, dE, d_x, d_y, s_x, s_y, moment, TOL_DEGENERACY_RY,
-                f_diff=f_diff), 0.0)
+                f_diff=f_diff, var_bra=v_x, var_ket=v_y, q_v_override=qv_tile), 0.0)
             keep = 1.0 - share
             surface_pair = share * s_avg
             if dual:
                 share2 = jnp.where(logical2, intraband_pair_fraction(
                     v_rev, -dE, d_x, d_y, s_x, s_y, moment, TOL_DEGENERACY_RY,
-                    f_diff=-f_diff), 0.0)
+                    f_diff=-f_diff, var_bra=v_x, var_ket=v_y, q_v_override=qv_tile), 0.0)
                 keep2 = 1.0 - share2
                 surface_pair2 = share2 * s_avg
             else:
@@ -2526,7 +2605,7 @@ def _head_wing_kernel_face(
             P(),
             P(),
         ) + ((P(None, None, "x", "y"),) if dual else ())
-          + ((P(), P()) if include_surface else ())
+          + ((P(), P(), P(), P(None, "x", "y")) if include_surface else ())
           + ((P(None, None), P(None, None)) if classes else ())
           + ((P(None, None), P()) if do_transport else ())
           + ((P(),) if pad_om else ()),
@@ -2603,9 +2682,17 @@ def head_wings_sharded(
             "head_wings_sharded: a metallic wing takes both the Fermi-surface "
             "table and the metal pair split of its S and D kernels "
             "(metal_intraband_model), an insulating wing neither")
-    split = None if pair_split is None else (
-        np.asarray(pair_split.diag_host, dtype=np.float64),
-        np.asarray(pair_split.moment, dtype=np.float64))
+    if pair_split is None:
+        split = None
+    else:
+        var_h = getattr(pair_split, "var_host", None)
+        qv_dev = getattr(pair_split, "q_v", None)
+        split = (
+            np.asarray(pair_split.diag_host, dtype=np.float64),
+            np.asarray(pair_split.moment, dtype=np.float64),
+            None if var_h is None else np.asarray(var_h, dtype=np.float64),
+            qv_dev,
+        )
     return _head_wings_sharded_face(
         velocity_cart, wfns, energies_kn_ry, occupations_kn, omegas_ry,
         mesh=mesh, nb_logical=nb_logical, nk_tot=nk_tot, nspin=nspin,
@@ -2680,7 +2767,9 @@ def _head_wings_sharded_face(
             _transport=(np.asarray(classes.local_perm, dtype=np.int32), mix),
             _v_k_rows=parent_rows,
             metal_split=None if metal_split is None else (
-                metal_split[0][:, parent_rows], metal_split[1]))
+                metal_split[0][:, parent_rows], metal_split[1],
+                None if len(metal_split) < 3 or metal_split[2] is None else metal_split[2][parent_rows],
+                None if len(metal_split) < 4 else metal_split[3]))
 
     bra_wfns = wfns if body_bra_wfns is None else body_bra_wfns
     ket_wfns = wfns if body_ket_wfns is None else body_ket_wfns
@@ -2767,7 +2856,9 @@ def _head_wings_sharded_face(
     v, e, f, surface = _pad_head_band_manifold(
         v, e, f, surface, mesh=mesh, width=nb_full, place_tables=True)
     replicated = NamedSharding(mesh, P())
-    split_args = ()
+    split_base = ()
+    qv_source = None
+    mom_dev = None
     if include_surface:
         if int(v.shape[0]) != 3:
             raise ValueError(
@@ -2776,8 +2867,18 @@ def _head_wings_sharded_face(
         diag = np.zeros((3, nk_v_eff, nb_full), dtype=np.float64)
         width = min(nb_full, int(metal_split[0].shape[-1]))
         diag[:, :, :width] = metal_split[0][:, :, :width]
-        split_args = (device_put_process_local(diag, replicated),
-                      device_put_process_local_cached(np.asarray(metal_split[1], dtype=np.float64), replicated))
+        var_arr = np.zeros((nk_v_eff, nb_full), dtype=np.float64)
+        if len(metal_split) >= 3 and metal_split[2] is not None:
+            w_v = min(nb_full, int(metal_split[2].shape[-1]))
+            var_arr[:, :w_v] = metal_split[2][:, :w_v]
+        mom_dev = device_put_process_local_cached(
+            np.asarray(metal_split[1], dtype=np.float64), replicated)
+        split_base = (
+            device_put_process_local(diag, replicated),
+            device_put_process_local(var_arr, replicated),
+            mom_dev,
+        )
+        qv_source = metal_split[3] if len(metal_split) >= 4 else None
     spin_denominator = (
         float(max(int(nspin), 1)) * float(max(int(nspinor), 1)))
     pref_inter = 4.0 / (float(nk_tot) * spin_denominator)
@@ -2843,6 +2944,20 @@ def _head_wings_sharded_face(
         else:
             v_ou, v_uo_t = _v_window_pair_slicer(
                 mesh, 0, n_occ_hi, n_occ_pad, n_unocc_lo, n_unocc_len, n_unocc_pad)(v)
+        if include_surface:
+            if qv_source is not None:
+                qv_fit = _fit_qv_width(mesh, nb_full)(qv_source)
+                if _v_k_rows is not None:
+                    qv_tile = _qv_window_slicer_krows(
+                        mesh, 0, n_occ_hi, n_occ_pad, n_unocc_lo, n_unocc_len, n_unocc_pad)(qv_fit, r_dev)
+                else:
+                    qv_tile = _qv_window_slicer(
+                        mesh, 0, n_occ_hi, n_occ_pad, n_unocc_lo, n_unocc_len, n_unocc_pad)(qv_fit)
+            else:
+                qv_tile = _raw_qv_kernel(mesh)(v_ou, mom_dev)
+            split_args = (*split_base, qv_tile)
+        else:
+            split_args = ()
         sl_psi = _psi_ou_slicer(
             mesh, wfns.layout, n_occ_hi, n_occ_pad, n_unocc_lo, n_unocc_len, n_unocc_pad)
         bn_o, bm_u = sl_psi(bra_wfns.psi_nmu, bra_wfns.psi_mun)
@@ -2867,6 +2982,15 @@ def _head_wings_sharded_face(
         if _v_k_rows is not None:
             r_dev = device_put_process_local_cached(_v_k_rows, NamedSharding(mesh, P(None)))
             v = _take_v_krows(mesh)(v, r_dev)
+        if include_surface:
+            if qv_source is not None:
+                qv_fit = _fit_qv_width(mesh, nb_full)(qv_source)
+                qv_tile = _take_qv_krows(mesh)(qv_fit, r_dev) if _v_k_rows is not None else qv_fit
+            else:
+                qv_tile = _raw_qv_kernel(mesh)(v, mom_dev)
+            split_args = (*split_base, qv_tile)
+        else:
+            split_args = ()
         n_ends_ring = 2 if (not with_anti or same_end) else 4
         mu_block = head_wing_mu_block(
             mu_local=mu_loc, nk=int(bra_wfns.psi_mun.shape[0]),
@@ -3561,10 +3685,11 @@ def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
         exact_share = (logical & (jnp.abs(dE) < TOL_DEGENERACY_RY)).astype(jnp.float64)
         if metal_split:
             from gw.fermi_surface import intraband_pair_fraction
-            d_x, d_y, moment = split
+            d_x, d_y, var_x, var_y, qv_tile, moment = split
             share = jnp.where(logical, intraband_pair_fraction(
                 v_local, dE, d_x, d_y,
-                s_x, s_y, moment, TOL_DEGENERACY_RY), 0.0)
+                s_x, s_y, moment, TOL_DEGENERACY_RY,
+                var_bra=var_x, var_ket=var_y, q_v_override=qv_tile), 0.0)
         else:
             share = exact_share
         wbar = 0.5 * (s_x[:, :, None] + s_y[:, None, :])
@@ -3591,7 +3716,8 @@ def _drude_tensor_kernel(mesh: Mesh, *, nb_logical: int,
             partner.astype(v_local.dtype), v_local, optimize=True))
         return tensor, ordered_psum(spread, ax_y)
 
-    split_specs = ((P(None, None, "x"), P(None, None, "y"), P(None, None))
+    split_specs = ((P(None, None, "x"), P(None, None, "y"), P(None, "x"),
+                    P(None, "y"), P(None, "x", "y"), P(None, None))
                    if metal_split else ())
     tensor_spec = P(None, None, None) if include_physical else P(None, None)
     sm = shard_map(
@@ -3704,17 +3830,28 @@ def head_drude_tensor_sharded(
 class MetalPairSplit:
     """Inputs of the metallic head's Taylor-radius pair split.
 
-    ``diag`` is the real diagonal velocity ``(3, nk, nb_storage)`` on the
-    padded head band carrier, replicated (``O(nk nb)`` bytes); ``moment`` the
-    q = 0 cell's Coulomb-weighted second moment ``(3, 3)`` in bohr^-2
-    (``vcoul.minibz_coulomb_moment``).  Every metallic head kernel (``S``,
-    ``D`` and the four-current interband tensor) splits its pairs with
-    ``fermi_surface.intraband_pair_fraction`` on these two objects.
+    ``diag`` is the multiplet-averaged real diagonal velocity
+    ``(3, nk, nb_storage)`` on the padded head band carrier, replicated
+    (``O(nk nb)`` bytes); ``var`` is the intra-multiplet velocity variance
+    ``sigma_M^2 = (1/d_M) Tr_M((V_M - vbar_M I)^H Q (V_M - vbar_M I))``
+    ``(nk, nb_storage)`` (zero for non-degenerate states); ``q_v`` is the
+    multiplet-block-averaged ``Re(v^H Q v)`` ``(nk, nb_storage, nb_storage)``
+    sharded ``P(None, 'x', 'y')``; ``moment`` is the q = 0 cell's
+    Coulomb-weighted second moment ``(3, 3)`` in bohr^-2
+    (``vcoul.minibz_coulomb_moment``).  Making all three depend solely on
+    multiplet projectors guarantees ``phi(m, n)`` is unitary-gauge invariant
+    inside every degenerate subspace (identical between IBZ and nosym runs)
+    while reducing bit-for-bit to ``(v_n - v_m)^T Q (v_n - v_m) + 4 v^H Q v``
+    on non-degenerate pairs.
     """
 
     diag: jax.Array
     moment: np.ndarray
     diag_host: np.ndarray
+    var: jax.Array | None = None
+    var_host: np.ndarray | None = None
+    q_v: jax.Array | None = None
+    diag_raw_host: np.ndarray | None = None
 
     def operands(self, v_padded):
         if int(self.diag.shape[-1]) != int(v_padded.shape[-1]):
@@ -3725,10 +3862,67 @@ class MetalPairSplit:
         mom_np = np.asarray(self.moment, dtype=np.float64)
         mom_dev = (device_put_process_local_cached(mom_np, NamedSharding(sh.mesh, P()))
                    if isinstance(sh, NamedSharding) else mom_np)
-        return (self.diag, self.diag, mom_dev)
+        var_dev = self.var
+        if var_dev is None:
+            zeros = np.zeros(self.diag.shape[1:], dtype=np.float64)
+            var_dev = (device_put_process_local(zeros, NamedSharding(sh.mesh, P()))
+                       if isinstance(sh, NamedSharding) else jnp.asarray(zeros))
+        qv_dev = self.q_v
+        if qv_dev is None:
+            if isinstance(sh, NamedSharding):
+                qv_dev = _raw_qv_kernel(sh.mesh)(v_padded, mom_dev)
+            else:
+                qv_dev = jnp.real(jnp.einsum(
+                    "ab,akxy,bkxy->kxy", jnp.asarray(mom_np, dtype=v_padded.dtype),
+                    jnp.conj(v_padded), v_padded))
+        return (self.diag, self.diag, var_dev, var_dev, qv_dev, mom_dev)
 
     def host_diag(self, nb_logical):
         return self.diag_host[:, :, :int(nb_logical)]
+
+
+def _degenerate_multiplet_groups(energies_kn, nb_storage: int, tol_ry: float):
+    """Exact transitive multiplet IDs ``gid (nk, nb_storage)``, ``inv_cnt``, ``groups``."""
+    e = np.asarray(energies_kn, dtype=np.float64)
+    nk, nb_l = e.shape
+    nb_s = int(nb_storage)
+    gid = np.empty((nk, nb_s), dtype=np.int32)
+    inv_cnt = np.ones((nk, nb_s), dtype=np.float64)
+    all_groups = []
+    max_span = 0
+    for k in range(nk):
+        used = [False] * nb_l
+        k_groups = []
+        g_idx = 0
+        for i in range(nb_l):
+            if used[i]:
+                continue
+            grp = [i]
+            used[i] = True
+            changed = True
+            while changed:
+                changed = False
+                for j in range(nb_l):
+                    if not used[j] and any(abs(e[k, j] - e[k, m]) < tol_ry for m in grp):
+                        grp.append(j)
+                        used[j] = True
+                        changed = True
+            grp.sort()
+            k_groups.append(grp)
+            inv_d = 1.0 / float(len(grp))
+            if len(grp) > 1:
+                span = grp[-1] - grp[0]
+                if span > max_span:
+                    max_span = span
+            for m in grp:
+                gid[k, m] = g_idx
+                inv_cnt[k, m] = inv_d
+            g_idx += 1
+        for b in range(nb_l, nb_s):
+            gid[k, b] = g_idx
+            g_idx += 1
+        all_groups.append(k_groups)
+    return gid, inv_cnt, all_groups, max_span
 
 
 def _velocity_diagonal_kernel(mesh: Mesh) -> Callable:
@@ -3753,21 +3947,184 @@ def _velocity_diagonal_kernel(mesh: Mesh) -> Callable:
     return kernel
 
 
+def _velocity_split_stats_kernel(mesh: Mesh) -> Callable:
+    """Single pass over ``v_local`` returning ``(diag_raw, q_mm_row, q_v_raw)``."""
+    key = ("head_velocity_split_stats", id(mesh))
+    hit = _KERNEL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    ax_x, ax_y = _mesh_xy(mesh)
+
+    def _local(v_local, moment, gid):
+        nx, ny = v_local.shape[-2:]
+        rx = jax.lax.axis_index(ax_x)
+        ry = jax.lax.axis_index(ax_y)
+        ix = rx * nx + jnp.arange(nx)
+        iy = ry * ny + jnp.arange(ny)
+        eq = (ix[:, None] == iy[None, :])[None, None]
+        diag_raw = jax.lax.psum(  # exact-reduce: the diagonal element has one owner on y
+            jnp.real(jnp.sum(jnp.where(eq, v_local, 0.0), axis=-1)), ax_y)
+        Q = moment.astype(v_local.dtype)
+        q_v_raw = jnp.real(jnp.einsum("ab,akxy,bkxy->kxy", Q, jnp.conj(v_local), v_local))
+        gx = jax.lax.dynamic_slice_in_dim(gid, rx * nx, nx, axis=1)
+        gy = jax.lax.dynamic_slice_in_dim(gid, ry * ny, ny, axis=1)
+        same_g = gx[:, :, None] == gy[:, None, :]
+        q_mm_row = ordered_psum(jnp.sum(jnp.where(same_g, q_v_raw, 0.0), axis=-1), ax_y)
+        return diag_raw, q_mm_row, q_v_raw
+
+    kernel = jax.jit(shard_map(
+        _local, mesh=mesh,
+        in_specs=(P(None, None, "x", "y"), P(), P()),
+        out_specs=(P(None, None, "x"), P(None, "x"), P(None, "x", "y")),
+        check_vma=False))
+    _KERNEL_CACHE[key] = kernel
+    return kernel
+
+
+def _multiplet_average_qv_kernel(mesh: Mesh, halo_x: int, halo_y: int) -> Callable:
+    """Average sharded ``q_v (nk, nb, nb)`` over degenerate multiplet blocks on X and Y.
+
+    ``halo_x >= 0`` uses bounded neighbor ``ppermute`` halos of width ``halo_x``
+    (zero O(nb^2) replication); ``halo_x == -1`` falls back to 1-D ``all_gather``
+    for unusually wide or unsorted multiplets.
+    """
+    key = ("head_qv_multiplet_avg", id(mesh), int(halo_x), int(halo_y))
+    hit = _KERNEL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    ax_x, ax_y = _mesh_xy(mesh)
+    px, py = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
+
+    def _avg_one_axis(arr, gid, inv_cnt, *, axis: int, ax_name: str, p_size: int, halo: int):
+        loc = int(arr.shape[axis])
+        nb_s = int(gid.shape[1])
+        r = jax.lax.axis_index(ax_name)
+        g_loc = jax.lax.dynamic_slice_in_dim(gid, r * loc, loc, axis=1)
+        inv_loc = jax.lax.dynamic_slice_in_dim(inv_cnt, r * loc, loc, axis=1)
+        if p_size == 1:
+            W = (g_loc[:, :, None] == gid[:, None, :]).astype(jnp.float64) * inv_loc[:, :, None]
+            return (jnp.einsum("kij,kjy->kiy", W, arr) if axis == 1
+                    else jnp.einsum("kxj,kij->kxi", arr, W))
+        if halo > 0:
+            H = int(halo)
+            down = [(i, (i + 1) % p_size) for i in range(p_size)]
+            up = [(i, (i - 1) % p_size) for i in range(p_size)]
+            if axis == 1:
+                left = jax.lax.ppermute(arr[:, loc - H:, :], ax_name, down)
+                right = jax.lax.ppermute(arr[:, :H, :], ax_name, up)
+                buf = jnp.concatenate((left, arr, right), axis=1)
+            else:
+                left = jax.lax.ppermute(arr[:, :, loc - H:], ax_name, down)
+                right = jax.lax.ppermute(arr[:, :, :H], ax_name, up)
+                buf = jnp.concatenate((left, arr, right), axis=2)
+            idx_buf = r * loc + jnp.arange(-H, loc + H, dtype=jnp.int32)
+            valid = (idx_buf >= 0) & (idx_buf < nb_s)
+            g_buf = jnp.where(
+                valid[None, :],
+                jnp.take(gid, jnp.clip(idx_buf, 0, nb_s - 1), axis=1),
+                jnp.int32(-1),
+            )
+            W = (g_loc[:, :, None] == g_buf[:, None, :]).astype(jnp.float64) * inv_loc[:, :, None]
+            return (jnp.einsum("kij,kjy->kiy", W, buf) if axis == 1
+                    else jnp.einsum("kxj,kij->kxi", buf, W))
+        full = jax.lax.all_gather(arr, ax_name, axis=axis, tiled=True)
+        W = (g_loc[:, :, None] == gid[:, None, :]).astype(jnp.float64) * inv_loc[:, :, None]
+        return (jnp.einsum("kij,kjy->kiy", W, full) if axis == 1
+                else jnp.einsum("kxj,kij->kxi", full, W))
+
+    def _local(qv, gid, inv_cnt):
+        out = _avg_one_axis(qv, gid, inv_cnt, axis=1, ax_name=ax_x, p_size=px, halo=halo_x)
+        out = _avg_one_axis(out, gid, inv_cnt, axis=2, ax_name=ax_y, p_size=py, halo=halo_y)
+        return out
+
+    kernel = jax.jit(shard_map(
+        _local, mesh=mesh,
+        in_specs=(P(None, "x", "y"), P(), P()),
+        out_specs=P(None, "x", "y"), check_vma=False))
+    _KERNEL_CACHE[key] = kernel
+    return kernel
+
+
 def metal_pair_split(velocity_cart, *, mesh: Mesh, bvec_cart, kgrid,
-                     is_2d: bool = False):
+                     is_2d: bool = False, energies_kn_ry=None,
+                     nb_logical: int | None = None):
     """Build the :class:`MetalPairSplit` of one velocity operator.
 
-    ``is_2d`` reads the pair scale on the slab's in-plane polygon cell
-    (cached via :func:`_cached_minibz_coulomb_moment`)."""
+    When ``energies_kn_ry`` is supplied (every metallic production head via
+    :func:`metal_intraband_model`), the diagonal velocity, intra-multiplet
+    velocity variance, and off-diagonal ``Re(v^H Q v)`` are averaged over
+    each degenerate multiplet (``TOL_DEGENERACY_RY``) so the Taylor-radius
+    pair fraction ``phi`` is strictly unitary-gauge invariant across IBZ and
+    no-symmetry runs.  ``is_2d`` reads the pair scale on the slab's in-plane
+    polygon cell (cached via :func:`_cached_minibz_coulomb_moment`)."""
     from common.collectives import gather_to_host
 
     v = jnp.asarray(velocity_cart, dtype=jnp.complex128)
-    e = np.zeros(v.shape[1:3])
-    v, _e, _f, _s = _pad_head_band_manifold(v, e, e, e, mesh=mesh)
-    diag = np.asarray(gather_to_host(_velocity_diagonal_kernel(mesh)(v)))
+    e_zero = np.zeros(v.shape[1:3])
+    v, _e, _f, _s = _pad_head_band_manifold(v, e_zero, e_zero, e_zero, mesh=mesh)
     moment = _cached_minibz_coulomb_moment(bvec_cart, kgrid, is_2d=is_2d)
-    replicated = device_put_process_local(diag, NamedSharding(mesh, P()))
-    return MetalPairSplit(diag=replicated, moment=moment, diag_host=diag)
+    rep = NamedSharding(mesh, P())
+    mom_dev = device_put_process_local_cached(np.asarray(moment, dtype=np.float64), rep)
+    nb_storage = int(v.shape[-1])
+    nk = int(v.shape[1])
+
+    if energies_kn_ry is None:
+        diag = np.asarray(gather_to_host(_velocity_diagonal_kernel(mesh)(v)))
+        var_host = np.zeros((nk, nb_storage), dtype=np.float64)
+        qv_dev = _raw_qv_kernel(mesh)(v, mom_dev)
+        return MetalPairSplit(
+            diag=device_put_process_local(diag, rep),
+            moment=moment,
+            diag_host=diag,
+            var=device_put_process_local(var_host, rep),
+            var_host=var_host,
+            q_v=qv_dev,
+            diag_raw_host=diag,
+        )
+
+    e_host = np.asarray(
+        jax.device_get(energies_kn_ry) if isinstance(energies_kn_ry, jax.Array) else energies_kn_ry,
+        dtype=np.float64)
+    nb_l = int(e_host.shape[1] if nb_logical is None else nb_logical)
+    gid_np, inv_cnt_np, all_groups, max_span = _degenerate_multiplet_groups(
+        e_host[:, :nb_l], nb_storage, TOL_DEGENERACY_RY)
+    gid_dev = device_put_process_local(gid_np, rep)
+    diag_raw_d, q_mm_d, q_v_raw = _velocity_split_stats_kernel(mesh)(v, mom_dev, gid_dev)
+    diag_raw = np.asarray(gather_to_host(diag_raw_d), dtype=np.float64)
+    q_mm_row = np.asarray(gather_to_host(q_mm_d), dtype=np.float64)
+
+    vbar = diag_raw.copy()
+    var_host = np.zeros((nk, nb_storage), dtype=np.float64)
+    if max_span > 0:
+        Q_np = np.asarray(moment, dtype=np.float64)
+        for k, k_groups in enumerate(all_groups):
+            for grp in k_groups:
+                if len(grp) <= 1:
+                    continue
+                vb = np.mean(diag_raw[:, k, grp], axis=1)
+                q_vm = float(np.mean(q_mm_row[k, grp]))
+                sig2 = max(0.0, q_vm - float(vb @ Q_np @ vb))
+                vbar[:, k, grp] = vb[:, None]
+                var_host[k, grp] = sig2
+        ax_x, ax_y = _mesh_xy(mesh)
+        px, py = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
+        nx, ny = nb_storage // px, nb_storage // py
+        hx = 0 if px == 1 else (min(nx, 8) if max_span <= min(nx, 8) else -1)
+        hy = 0 if py == 1 else (min(ny, 8) if max_span <= min(ny, 8) else -1)
+        inv_cnt_dev = device_put_process_local(inv_cnt_np, rep)
+        qv_dev = _multiplet_average_qv_kernel(mesh, hx, hy)(q_v_raw, gid_dev, inv_cnt_dev)
+    else:
+        qv_dev = q_v_raw
+
+    return MetalPairSplit(
+        diag=device_put_process_local(vbar, rep),
+        moment=moment,
+        diag_host=vbar,
+        var=device_put_process_local(var_host, rep),
+        var_host=var_host,
+        q_v=qv_dev,
+        diag_raw_host=diag_raw,
+    )
 
 
 def head_s_tensor_sharded(
@@ -3894,11 +4251,23 @@ def head_s_tensor_sharded(
                 diag_np = (np.asarray(pair_split.diag_host, dtype=np.float64)
                            if hasattr(pair_split, "diag_host")
                            else np.asarray(jax.device_get(pair_split.operands(v)[0]), dtype=np.float64))
+                var_h = getattr(pair_split, "var_host", None)
+                var_np = (np.zeros(diag_np.shape[1:], dtype=np.float64)
+                          if var_h is None else np.asarray(var_h, dtype=np.float64))
                 mom_dev = device_put_process_local_cached(
                     np.asarray(pair_split.moment, dtype=np.float64), replicated)
+                qv_src = getattr(pair_split, "q_v", None)
+                if qv_src is not None:
+                    qv_tile = _qv_window_slicer(
+                        mesh, 0, n_occ_hi, n_occ_pad_x, n_unocc_lo, n_unocc_len, n_unocc_pad_y)(qv_src)
+                else:
+                    qv_tile = _raw_qv_kernel(mesh)(v_ou, mom_dev)
                 sp_r = (
                     _slice_pad_host(diag_np, 2, 0, n_occ_hi, n_occ_pad_x, P(None, None, "x")),
                     _slice_pad_host(diag_np, 2, n_unocc_lo, n_unocc_len, n_unocc_pad_y, P(None, None, "y")),
+                    _slice_pad_host(var_np, 1, 0, n_occ_hi, n_occ_pad_x, P(None, "x")),
+                    _slice_pad_host(var_np, 1, n_unocc_lo, n_unocc_len, n_unocc_pad_y, P(None, "y")),
+                    qv_tile,
                     _slice_pad_host(surface, 1, 0, n_occ_hi, n_occ_pad_x, P(None, "x")),
                     _slice_pad_host(surface, 1, n_unocc_lo, n_unocc_len, n_unocc_pad_y, P(None, "y")),
                     mom_dev,
@@ -3914,8 +4283,8 @@ def head_s_tensor_sharded(
         else:
             split = ()
             if metal_split:
-                d_x, d_y, moment = pair_split.operands(v)
-                split = (d_x, d_y,
+                d_x, d_y, var_x, var_y, qv_tile, moment = pair_split.operands(v)
+                split = (d_x, d_y, var_x, var_y, qv_tile,
                          device_put_process_local(surface, NamedSharding(mesh, P(None, "x"))),
                          device_put_process_local(surface, NamedSharding(mesh, P(None, "y"))),
                          moment)
@@ -4403,7 +4772,9 @@ def metal_intraband_model(velocity_cart, surface_weight_kn, energies_kn_ry, *,
     from gw.fermi_surface import FermiSurfaceIntraband
 
     split = metal_pair_split(velocity_cart, mesh=mesh, bvec_cart=bvec_cart,
-                             kgrid=kgrid, is_2d=is_2d)
+                             kgrid=kgrid, is_2d=is_2d,
+                             energies_kn_ry=energies_kn_ry,
+                             nb_logical=int(nb_logical))
     surface = jnp.asarray(surface_weight_kn, dtype=jnp.float64)
     drude, spread, physical_drude = head_drude_tensor_sharded(
         velocity_cart, surface, energies_kn_ry, mesh=mesh,
@@ -4411,10 +4782,28 @@ def metal_intraband_model(velocity_cart, surface_weight_kn, energies_kn_ry, *,
         nk_tot=int(nk_tot), nspin=int(nspin), nspinor=int(nspinor),
         pair_split=split, with_spread=True, with_physical=True)
     drude = np.asarray(drude)
+    nb_l = int(nb_logical)
+    e_host = np.asarray(
+        jax.device_get(energies_kn_ry) if isinstance(energies_kn_ry, jax.Array) else energies_kn_ry,
+        dtype=np.float64)[:, :nb_l]
+    diag_raw = (split.diag_host if split.diag_raw_host is None
+                else split.diag_raw_host)[:, :, :nb_l]
+    vbar = split.diag_host[:, :, :nb_l]
+    # Gauge-invariant multiplet spread: m2_raw = diag_raw diag_raw^T + spread
+    # sums over each degenerate multiplet M to the exact Drude tensor block
+    # sum_N phi_{MN} Re Tr(P_M v^H P_N v). Averaging m2_raw over M and
+    # subtracting vbar_M vbar_M^T keeps sum W u u^T == D to machine precision
+    # while making every Fermi-surface velocity atom unitary-gauge invariant.
+    m2_raw = np.einsum("akn,bkn->abkn", diag_raw, diag_raw) + np.moveaxis(spread[:, :nb_l], (2, 3), (0, 1))
+    from gw.degen_average import average_within_degenerate_sets
+    m2_avg = average_within_degenerate_sets(m2_raw, e_host)
+    spread_inv = np.moveaxis(m2_avg, (0, 1), (2, 3)) - np.einsum("akn,bkn->knab", vbar, vbar)
+    spread_out = np.array(spread, copy=True)
+    spread_out[:, :nb_l] = spread_inv
     capacity = 2.0 / (float(max(int(nspin), 1)) * float(max(int(nspinor), 1)))
     atoms = FermiSurfaceIntraband(
-        np.asarray(surface_weight_kn, dtype=np.float64)[:, :int(nb_logical)],
-        split.diag_host, spread, drude, capacity=capacity,
+        np.asarray(surface_weight_kn, dtype=np.float64)[:, :nb_l],
+        split.diag_host, spread_out, drude, capacity=capacity,
         cell_volume=float(cell_volume), nk_tot=int(nk_tot))
     atoms.physical_drude = np.asarray(physical_drude)
     return drude, atoms, split

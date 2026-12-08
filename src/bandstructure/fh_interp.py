@@ -2533,11 +2533,11 @@ def qp_window_energies(eqp_path: str, sym, band_window: tuple[int, int],
 
 
 def scissor_above_qp(enk_dft, corrected, *, start: int, nelec: int,
-                     name: str) -> np.ndarray:
+                     name: str, k_weights=None) -> np.ndarray:
     """``enk_dft`` (nb, nk) Ry with its first rows replaced by ``corrected``
     (the QP energies of bands ``[start, start + len(corrected))``) and the rows
-    above shifted by the mean QP-DFT shift of the corrected conduction bands,
-    logged as one ``[QP scissor]`` line.  Shared by ``--eqp-file``
+    above shifted by the k-weighted mean QP-DFT shift of the corrected conduction
+    bands, logged as one ``[QP scissor]`` line.  Shared by ``--eqp-file``
     (:func:`qp_window_energies`) and ``--qp-rotations``
     (:func:`resolve_qp_hamiltonian_state`)."""
     from gw.scissor import fit_scissor
@@ -2549,10 +2549,12 @@ def scissor_above_qp(enk_dft, corrected, *, start: int, nelec: int,
     first_c = max(int(nelec) - start, 0)
     fit_mask = np.zeros((nk, n_corr), dtype=bool)
     fit_mask[:, first_c:] = True
+    kw = (np.ones(nk, dtype=np.float64) if k_weights is None
+          else np.asarray(k_weights, dtype=np.float64))
     fit = fit_scissor(
         dft[:n_corr].T * RYD_TO_EV, corrected.T * RYD_TO_EV,
         np.zeros((nk, n_corr), dtype=bool), fit_mask,
-        k_weights=np.ones(nk), conduction_rigid_mean=True)
+        k_weights=kw, conduction_rigid_mean=True)
     out = dft.copy()
     out[:n_corr] = corrected
     out[n_corr:] = dft[n_corr:] + fit.beta_c_ev / RYD_TO_EV
@@ -2944,7 +2946,9 @@ def resolve_qp_hamiltonian_state(
         E_sc = E if enk_nk == nk_full else E[ibz_unfold.kirr_fullids]
         enk_sigma = scissor_above_qp(
             _dft, np.asarray(E_sc).T, start=q0, nelec=int(wfn.nelec),
-            name=os.path.basename(path)).astype(_dft.dtype)
+            name=os.path.basename(path),
+            k_weights=(None if enk_nk == nk_full else ibz_unfold.star_weights),
+        ).astype(_dft.dtype)
         corrected_range = (fit0, fit1)
         tail = "scissored DFT"
 

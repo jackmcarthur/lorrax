@@ -439,17 +439,56 @@ def test_metals_tetrahedron_deep_pair_gate_efermi_and_single_pass_drude(mesh2x2,
     e4_ = np.array([[0., 0., 0.01, 0.012], [0.02, 0.02, 0.03, 0.035], [-0.01, -0.01, 0., 0.004], [0.05, 0.05, 0.06, 0.061]])
     f4_ = 1.0 / (1.0 + np.exp((e4_ - 0.015) / 0.02)); surf4 = np.full((4, 4), 0.5)
     bvec4 = 2.0 * np.pi / 7.5 * np.eye(3)
-    sp1 = qh.metal_pair_split(v4_sh, mesh=mesh2x2, bvec_cart=bvec4, kgrid=(2, 2, 1), is_2d=False)
-    sp2 = qh.metal_pair_split(v4_sh, mesh=mesh2x2, bvec_cart=bvec4, kgrid=(2, 2, 1), is_2d=False)
+    sp1 = qh.metal_pair_split(v4_sh, mesh=mesh2x2, bvec_cart=bvec4, kgrid=(2, 2, 1), is_2d=False, energies_kn_ry=e4_, nb_logical=4)
+    sp2 = qh.metal_pair_split(v4_sh, mesh=mesh2x2, bvec_cart=bvec4, kgrid=(2, 2, 1), is_2d=False, energies_kn_ry=e4_, nb_logical=4)
     assert qh.minibz_moment_cache_info()["hits"] == 1 and np.array_equal(sp1.moment, sp2.moment)
     om3 = np.array([0j, 0.25j, 1.1j])
     S_ref = qh.head_s_tensor_sharded(v4_sh, e4_, f4_, om3, mesh=mesh2x2, nb_logical=4, cell_volume=100., nk_tot=4, nspin=1, nspinor=1, surface_weight_kn=surf4, pair_split=sp1)
     dc, od_ = [0], qh.head_drude_tensor_sharded
     with monkeypatch.context() as mp:
         mp.setattr(qh, "head_drude_tensor_sharded", lambda *a, **k: (dc.__setitem__(0, dc[0] + 1) or od_(*a, **k)))
-        dm, _, sm = qh.metal_intraband_model(v4_sh, surf4, e4_, mesh=mesh2x2, nb_logical=4, cell_volume=100., nk_tot=4, nspin=1, nspinor=1, bvec_cart=bvec4, kgrid=(2, 2, 1))
+        dm, atoms_ref, sm = qh.metal_intraband_model(v4_sh, surf4, e4_, mesh=mesh2x2, nb_logical=4, cell_volume=100., nk_tot=4, nspin=1, nspinor=1, bvec_cart=bvec4, kgrid=(2, 2, 1))
         S_re = qh.head_s_tensor_sharded(v4_sh, e4_, f4_, om3, mesh=mesh2x2, nb_logical=4, cell_volume=100., nk_tot=4, nspin=1, nspinor=1, surface_weight_kn=surf4, pair_split=sm, drude_tensor=dm)
     assert dc[0] == 1 and np.allclose(np.asarray(S_re), np.asarray(S_ref), rtol=1e-14, atol=1e-14)
+
+    # 3b. Unitary-gauge invariance of MetalPairSplit, Drude, S(omega), and FermiSurfaceIntraband
+    # under random complex unitary rotations inside degenerate multiplets (including one straddling
+    # the 2x2 band-shard boundary between band 2 and band 3 on nb=6, nx=3).
+    e6 = np.array([
+        [-0.05, 0.0, 0.0, 0.0, 0.04, 0.09],
+        [-0.04, -0.04, 0.01, 0.01, 0.06, 0.06],
+    ], dtype=np.float64)
+    f6 = 1.0 / (1.0 + np.exp((e6 - 0.01) / 0.02))
+    surf6 = np.array([[0.1, 0.4, 0.4, 0.4, 0.2, 0.0], [0.2, 0.2, 0.5, 0.5, 0.1, 0.1]], dtype=np.float64)
+    v6 = wf.cgrand(rng, 3, 2, 6, 6); v6 = 0.5 * (v6 + np.conj(np.swapaxes(v6, -1, -2)))
+    v6_rot = v6.copy()
+    for k in range(2):
+        U = np.eye(6, dtype=np.complex128)
+        for grp in ([1, 2, 3] if k == 0 else [0, 1], *([] if k == 0 else [[2, 3], [4, 5]])):
+            Z = rng.standard_normal((len(grp), len(grp))) + 1j * rng.standard_normal((len(grp), len(grp)))
+            Qmat, _ = np.linalg.qr(Z)
+            U[np.ix_(grp, grp)] = Qmat
+        v6_rot[:, k] = np.einsum("mi,amn,nj->aij", U.conj(), v6[:, k], U)
+    v6_sh = wf.put(v6, mesh2x2, P(None, None, "x", "y"))
+    v6r_sh = wf.put(v6_rot, mesh2x2, P(None, None, "x", "y"))
+    d6_a, at6_a, sp6_a = qh.metal_intraband_model(
+        v6_sh, surf6, e6, mesh=mesh2x2, nb_logical=6, cell_volume=100., nk_tot=2,
+        nspin=1, nspinor=1, bvec_cart=bvec4, kgrid=(2, 2, 1))
+    d6_b, at6_b, sp6_b = qh.metal_intraband_model(
+        v6r_sh, surf6, e6, mesh=mesh2x2, nb_logical=6, cell_volume=100., nk_tot=2,
+        nspin=1, nspinor=1, bvec_cart=bvec4, kgrid=(2, 2, 1))
+    S6_a = qh.head_s_tensor_sharded(
+        v6_sh, e6, f6, om3, mesh=mesh2x2, nb_logical=6, cell_volume=100., nk_tot=2,
+        nspin=1, nspinor=1, surface_weight_kn=surf6, pair_split=sp6_a, drude_tensor=d6_a)
+    S6_b = qh.head_s_tensor_sharded(
+        v6r_sh, e6, f6, om3, mesh=mesh2x2, nb_logical=6, cell_volume=100., nk_tot=2,
+        nspin=1, nspinor=1, surface_weight_kn=surf6, pair_split=sp6_b, drude_tensor=d6_b)
+    assert np.allclose(d6_a, d6_b, rtol=1e-13, atol=1e-13)
+    assert np.allclose(at6_a.physical_drude, at6_b.physical_drude, rtol=1e-13, atol=1e-13)
+    assert np.allclose(np.asarray(S6_a), np.asarray(S6_b), rtol=1e-13, atol=1e-13)
+    assert np.allclose(sp6_a.diag_host, sp6_b.diag_host, rtol=1e-13, atol=1e-13)
+    assert np.allclose(sp6_a.var_host, sp6_b.var_host, rtol=1e-13, atol=1e-13)
+    assert at6_a.moment_error < 1e-13 and at6_b.moment_error < 1e-13
 
 
 # ---------------------------------------------------------------------------

@@ -1569,9 +1569,87 @@ def minibz_transverse_head_avg(
     return np.mean(np.stack(per_batch, axis=0), axis=0)
 
 
-#: Bounded cache for centrosymmetric body-head mini-BZ draws (host NumPy).
+#: Bounded cache for centrosymmetric + holohedry-symmetric body-head mini-BZ draws (host NumPy).
 _BODY_DQ_CACHE: "collections.OrderedDict" = collections.OrderedDict()
 _BODY_DQ_CACHE_ENTRIES = 4
+_HOLOHEDRY_MAX_BOX = 100_000
+
+
+def _minibz_holohedry_half_ops(
+    bvec_np: np.ndarray,
+    kgrid: tuple[int, int, int],
+    tol: float = 1.0e-6,
+) -> np.ndarray:
+    """Half-set of Cartesian point-group (holohedry) ops of the mini-BZ lattice ``bvec / kgrid``.
+
+    Returns ``(n_half, 3, 3)`` orthogonal matrices ``O`` such that ``O`` and ``-O``
+    together form the complete Bravais point group ``G(B_mini)`` leaving the mini-BZ
+    Voronoi cell invariant (e.g., 24 half-ops -> 48 cubic ops, 12 -> 24 hexagonal,
+    1 -> 2 inversion-only for triclinic).  Depends purely on ``(bvec, kgrid)`` —
+    never on WFN ``ntran`` — so IBZ and ``nosym`` runs receive bit-identical
+    point-group-symmetric mini-BZ averages ``f(O K) == f(K)``.
+    """
+    B = np.ascontiguousarray(bvec_np, dtype=np.float64) / np.asarray(
+        [int(s) for s in kgrid], dtype=np.float64)[:, None]
+    G = B @ B.T
+    try:
+        Ginv_diag = np.diag(np.linalg.inv(G))
+        Binv = np.linalg.inv(B)
+    except np.linalg.LinAlgError:
+        return np.eye(3, dtype=np.float64)[None, :, :]
+    if not (np.all(np.isfinite(Ginv_diag)) and np.all(Ginv_diag > 0.0)):
+        return np.eye(3, dtype=np.float64)[None, :, :]
+    norms = np.sqrt(np.maximum(np.diag(G), 0.0))
+    cands = []
+    for i in range(3):
+        rmax = np.ceil(norms[i] * np.sqrt(Ginv_diag) + 1.0e-6).astype(np.int64)
+        box_sz = int(np.prod(2 * rmax + 1))
+        if box_sz <= 0 or box_sz > _HOLOHEDRY_MAX_BOX:
+            return np.eye(3, dtype=np.float64)[None, :, :]
+        g0, g1, g2 = np.mgrid[
+            -int(rmax[0]):int(rmax[0]) + 1,
+            -int(rmax[1]):int(rmax[1]) + 1,
+            -int(rmax[2]):int(rmax[2]) + 1,
+        ]
+        pts = np.column_stack((g0.ravel(), g1.ravel(), g2.ravel()))
+        vecs = pts @ B
+        n2 = np.einsum("ij,ij->i", vecs, vecs)
+        keep = np.abs(n2 - G[i, i]) <= tol * max(1.0, float(G[i, i]))
+        cands.append((pts[keep], vecs[keep]))
+
+    p0, v0 = cands[0]
+    p1, v1 = cands[1]
+    p2, v2 = cands[2]
+    tol01 = tol * max(1.0, float(norms[0] * norms[1]))
+    tol02 = tol * max(1.0, float(norms[0] * norms[2]))
+    tol12 = tol * max(1.0, float(norms[1] * norms[2]))
+    ops = []
+    for i0 in range(len(p0)):
+        for i1 in range(len(p1)):
+            if abs(float(np.dot(v0[i0], v1[i1])) - float(G[0, 1])) > tol01:
+                continue
+            for i2 in range(len(p2)):
+                if abs(float(np.dot(v0[i0], v2[i2])) - float(G[0, 2])) > tol02:
+                    continue
+                if abs(float(np.dot(v1[i1], v2[i2])) - float(G[1, 2])) > tol12:
+                    continue
+                M = np.vstack((p0[i0], p1[i1], p2[i2]))
+                det = int(round(float(np.linalg.det(M))))
+                if abs(det) != 1:
+                    continue
+                O_T = Binv @ (M @ B)
+                if np.max(np.abs(O_T @ O_T.T - np.eye(3))) < 1.0e-5:
+                    ops.append(O_T.T)
+    if not ops:
+        return np.eye(3, dtype=np.float64)[None, :, :]
+    # Deduplicate (up to sign): pairing with -dq in build_miniBZ_dq_cart restores the full group.
+    half_ops = []
+    for O in ops:
+        if any(np.allclose(O, H, atol=1.0e-5) or np.allclose(O, -H, atol=1.0e-5)
+               for H in half_ops):
+            continue
+        half_ops.append(O)
+    return np.ascontiguousarray(np.stack(half_ops, axis=0), dtype=np.float64)
 
 
 def build_miniBZ_dq_cart(
@@ -1581,32 +1659,28 @@ def build_miniBZ_dq_cart(
     nmc: int = 2**18,
     seed: int = 42,
 ) -> np.ndarray:
-    """CENTROSYMMETRIC Monte-Carlo sample of the mini-BZ, Cartesian.
+    """POINT-GROUP-SYMMETRIC (holohedry + centrosymmetric) mini-BZ sample, Cartesian.
 
-    Returns ``(2 * nmc, 3)`` offsets δq filling the Voronoi cell of the
-    mini-BZ, as the union of an ``nmc``-point draw with its own negation.
+    Returns ``(2 * n_half, 3)`` offsets δq filling the Voronoi cell of the
+    mini-BZ, closed under the complete Bravais point group ``G(B_mini)``
+    (which always contains ``-I``): the first ``n_half`` rows are orbit-closed
+    under the half-group and the second ``n_half`` rows are their exact
+    negations.
 
-    The centrosymmetry is LOAD-BEARING, not cosmetic.  The head injected
-    at a slot is ``⟨v(K + δq)⟩``, and ``V_q = conj(V_{−q})`` requires the
-    injected value to satisfy ``f(K) = f(−K)``.  Since
-    ``⟨v(−K + δq)⟩ = ⟨v(K − δq)⟩``, that identity holds EXACTLY iff the
-    finite sample set obeys ``{δq} = {−δq}``.  The historical one-sided
-    draw was symmetric only in the ``nmc → ∞`` limit, so it left an
-    MC-noise-sized residual in reciprocity even once the slot selection
-    was right.  The Voronoi cell is centrosymmetric as a SET, so negating
-    the draw keeps every point inside it and the estimator unbiased.
+    Point-group closure is LOAD-BEARING for both reciprocity and IBZ-vs-``nosym``
+    invariance.  The head injected at a slot is ``⟨v(K + δq)⟩``:
+    - ``V_q = conj(V_{-q})`` requires ``f(K) = f(-K)`` (0 ULP via ``±δq``).
+    - IBZ vs ``nosym`` invariance requires ``f(O K) = f(K)`` for every lattice
+      symmetry ``O`` in ``G(B_mini)``; without holohedry closure, an unsymmetrized
+      MC draw introduces ``~0.15%`` directional variance across cubic-equivalent
+      ``q``-vectors in ``nosym`` runs, splitting degenerate bands and amplifying
+      across QSGW maps.  Because ``G(B_mini)`` is derived purely from ``(bvec,
+      kgrid)`` (independent of WFN ``ntran``), IBZ and ``nosym`` receive
+      bit-identical point-group-symmetric mini-BZ averages at the same sample count.
 
     Row convention: ``bvec`` rows are the Cartesian reciprocal vectors, so
-    the draw goes through :func:`minibz_frac_to_cart` (``U @ bvec``) — the
-    single place that convention is decidable.  The transposed spelling
-    (shipped 2026-05-16..2026-08-07, fixed 358bb0b) spans the COLUMN
-    parallelepiped, which is not a fundamental domain of the row lattice:
-    the wrapped cloud double-covers part of the cell and misses part, with
-    the same total volume, so no normalisation check can see it.  Si FCC is
-    provably blind to the difference (``bvec.T = P·bvec``, P cyclic ⇒ pure
-    reseed); on non-cubic cells it is a bias worth ~50 % of the whole
-    mc-average correction.  Pinned by
-    ``tests/test_vcoul_minibz_head_draw.py``.
+    the draw goes through :func:`minibz_frac_to_cart` (``U @ bvec``) with
+    ``nmax = 3`` Voronoi folding.
     """
     bvec_np = np.ascontiguousarray(bvec, dtype=np.float64)
     nkx, nky, nkz = (int(s) for s in kgrid)
@@ -1615,11 +1689,18 @@ def build_miniBZ_dq_cart(
     if cached is not None:
         _BODY_DQ_CACHE.move_to_end(key)
         return cached.copy()
+    half_ops = _minibz_holohedry_half_ops(bvec_np, (nkx, nky, nkz))
+    n_ops = int(half_ops.shape[0])
+    n_base = max(1, (int(nmc) + n_ops - 1) // n_ops)
     rng = np.random.RandomState(seed)
-    randvals = rng.uniform(0, 1, (int(nmc), 3))
+    randvals = rng.uniform(0, 1, (n_base, 3))
     randlims = minibz_cell_affine(bvec_np, (nkx, nky, nkz))
-    dq = _wrap_unit_box_to_minibz_np(
-        randvals, bvec_np, randlims, nmax=1, is_2d=False)
+    dq_base = _wrap_unit_box_to_minibz_np(
+        randvals, bvec_np, randlims, nmax=3, is_2d=False)
+    dq = np.ascontiguousarray(
+        np.einsum("gij,nj->gni", half_ops, dq_base).reshape(-1, 3),
+        dtype=np.float64,
+    )
     out = np.concatenate([dq, -dq], axis=0)
     out.setflags(write=False)
     _BODY_DQ_CACHE[key] = out

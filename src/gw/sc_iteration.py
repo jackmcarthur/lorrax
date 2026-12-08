@@ -3695,7 +3695,8 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         resolve_map_tangential_recipe(
             inputs.config, wfns_qp, inputs.meta, mesh_xy=inputs.mesh_xy,
             sym=inputs.sym, wfn=inputs.wfn,
-            energy_ev=sc_support.energy, states_mask=sc_support.requested,
+            energy_ev=(sc_support.energy if ks.is_identity else ks.broadcast(sc_support.energy)),
+            states_mask=(sc_support.requested if ks.is_identity else ks.broadcast(sc_support.requested)),
             frame_mu_ev=frame_mu_ev, occupation_state=entry_occ_state,
             support_session=_sess_slot("tangential_supports"),
             print_fn=inputs.print_fn)
