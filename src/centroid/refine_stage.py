@@ -444,12 +444,13 @@ class FaceBands:
 
     ``carried (n_k, n_sketch + n_exact, n_s, n_G)`` host complex128 on every process: the sketched bands
     (``refine_sketch.sketch_plan``: left block, occupied block, empty block) followed by the exact bands the
-    exchange-error estimate needs (``refine_sketch.exact_window``: the whole left window and the occupied right
-    bands).  ``read_sketch`` / ``read_exact``: ``k -> (n_band, n_s, n_G)`` views of it.  ``left``, ``right``,
-    ``n_occ``: the windows on the sketched band axis; ``left_e``, ``right_e`` (the occupied right bands),
-    ``n_occ_e``: the windows of the exact pairs on the exact band axis.  ``sizes``: the ``(K_L, K_O, K_V)`` asked
-    and ``by_rule`` whether the rule chose them; ``blocks``: per block ``(bands, kept, exact?)``; ``intake``: how
-    the bands were read (one phrase for the log).
+    exchange-error estimate needs (``refine_sketch.exact_bands``: the JUDGED left bands, those within
+    ``NEAR_GAP_EV`` of the gap, then the occupied right bands).  ``read_sketch`` / ``read_exact``: ``k ->
+    (n_band, n_s, n_G)`` views of it.  ``left``, ``right``, ``n_occ``: the windows on the sketched band axis;
+    ``left_e`` (the judged bands), ``right_e`` (the occupied right bands), ``n_occ_e``: the windows of the exact
+    pairs on the exact band axis; ``judged``: the judged bands as indices into the left window.  ``sizes``: the
+    ``(K_L, K_O, K_V)`` asked and ``by_rule`` whether the rule chose them; ``blocks``: per block ``(bands, kept,
+    exact?)``; ``intake``: how the bands were read (one phrase for the log).
     """
     carried: np.ndarray | None
     read_sketch: object
@@ -464,6 +465,7 @@ class FaceBands:
     by_rule: bool
     blocks: tuple
     intake: str
+    judged: np.ndarray | None = None
 
     @property
     def n_sketch(self) -> int:
@@ -473,6 +475,10 @@ class FaceBands:
     def n_exact(self) -> int:
         return max(int(self.left_e[1]), int(self.right_e[1]))
 
+    @property
+    def n_judged(self) -> int:
+        return int(self.left_e[1]) - int(self.left_e[0])
+
     def text(self) -> str:
         """The ``[refine] band sketch`` line."""
         before, after = [b[0] for b in self.blocks], [b[1] for b in self.blocks]
@@ -481,8 +487,9 @@ class FaceBands:
         return ("  [refine] band sketch: left, occupied and empty blocks of "
                 f"{before[0]}, {before[1]} and {before[2]} bands as {after[0]}, {after[1]} and {after[2]} ({kinds}; "
                 f"sizes {sizes} {'by the rule' if self.by_rule else 'from --refine-sketch'}); {self.n_sketch} bands "
-                f"in the descent, every k and q with unit weight, no symmetry reduction; the estimate on "
-                f"{self.n_exact} exact bands; read as {self.intake}")
+                f"in the descent, every k and q with unit weight, no symmetry reduction; the estimate on the "
+                f"{self.n_judged} left bands within {NEAR_GAP_EV:g} eV of the gap x {self.n_exact - self.n_judged} "
+                f"occupied right bands, exact; read as {self.intake}")
 
 
 def file_holds_full_grid(wfn, sym, kvecs_full, cells_full) -> bool:
@@ -518,13 +525,16 @@ def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
     return out
 
 
-def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kvecs_full, cells, n_points) -> FaceBands:
+def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kvecs_full, cells, n_points,
+               near=None) -> FaceBands:
     """Sketch the band windows and read the carried bands (``refine_sketch``) for the face step.
 
     ``hull = (h0, h1)`` the band hull of the windows in the file; ``left_rel``, ``right_rel``, ``n_occ_rel`` the
     windows and the occupied count relative to ``h0``; ``kvecs_full``, ``cells`` as :func:`file_holds_full_grid`;
     ``n_points`` the point count the rule sizes the sketch for.  The sizes are the rule's
-    (``refine_sketch.default_sketch``) unless ``--refine-sketch L,O,V`` names them.
+    (``refine_sketch.default_sketch``) unless ``--refine-sketch L,O,V`` names them.  ``near (L,) bool``
+    (:func:`near_gap_bands`; ``None``: every left band): the left bands the estimate is made for.  Only they and
+    the occupied right bands are carried exactly.
 
     Intake, never the whole window on a process:
     * a file that holds the full grid: band chunks read band-sharded on the devices
@@ -533,7 +543,7 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
       (``wfn.load_process_local``, unfolded by the loader), mixes it on its device, and the carried bands cross
       between processes on the devices (``spread_mixed``).
     """
-    from .refine_sketch import (carried_rows, default_sketch, exact_window, mix_band_chunks, parse_sketch,
+    from .refine_sketch import (carried_rows, default_sketch, exact_bands, mix_band_chunks, parse_sketch,
                                 sketch_plan, spread_mixed)
 
     h0, h1 = (int(v) for v in hull)
@@ -541,9 +551,8 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     asked = parse_sketch(getattr(args, "refine_sketch", None))
     sizes = default_sketch(int(n_points), nk) if asked is None else asked
     blocks, left, right, n_occ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=int(args.seed))
-    e0, e1 = exact_window(left_rel, right_rel, n_occ_rel)
-    (l0, l1), (r0, r1) = (int(v) for v in left_rel), (int(v) for v in right_rel)
-    o1 = min(max(int(n_occ_rel), r0), r1)
+    judged, occupied = exact_bands(left_rel, right_rel, n_occ_rel, near)
+    bands = np.concatenate([judged, occupied])      # the exact band axis: the judged left bands, then the occupied
     ns, ng = int(wfn.nspinor), int(wfn.ngkmax)
     if file_holds_full_grid(wfn, sym, kvecs_full, cells):
         from common.wfn_layout import band_sphere_spec
@@ -553,13 +562,13 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
         def load(lo, hi, rows):
             return wfn.load(bands=(int(lo), int(hi)), k=IBZRows(tuple(int(r) for r in rows)), sharding=spec)
 
-        carried = mix_band_chunks(load, carried_rows(blocks, h1 - h0, (e0, e1)), h0, range(nk), ns, ng, mesh)
+        carried = mix_band_chunks(load, carried_rows(blocks, h1 - h0, bands), h0, range(nk), ns, ng, mesh)
         intake = "band-sharded chunks of the file, mixed on the devices"
     else:
         def load_k(k):
             return _load_host_free_dev(wfn, bands=(h0, h1), k=[int(k)])[0]
 
-        carried = spread_mixed(load_k, blocks, (e0, e1), nk, (h1 - h0, ns, ng), mesh)
+        carried = spread_mixed(load_k, blocks, bands, nk, (h1 - h0, ns, ng), mesh)
         intake = "each process the window of its own k (unfolded by the loader), mixed on its device"
     n_sk = max(int(left[1]), int(right[1]))
 
@@ -571,10 +580,11 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
 
     summary = tuple((hi - lo, (hi - lo) if mix is None else int(mix.shape[0]), mix is None)
                     for lo, hi, mix in blocks)
+    n_j, n_o = len(judged), len(occupied)
     return FaceBands(carried=carried, read_sketch=read_sketch, read_exact=read_exact, left=left, right=right,
-                     n_occ=int(n_occ), left_e=(l0 - e0, l1 - e0), right_e=(r0 - e0, o1 - e0) if o1 > r0 else (0, 0),
-                     n_occ_e=(o1 - e0) if o1 > r0 else 0, sizes=tuple(int(v) for v in sizes),
-                     by_rule=asked is None, blocks=summary, intake=intake)
+                     n_occ=int(n_occ), left_e=(0, n_j), right_e=(n_j, n_j + n_o), n_occ_e=n_j + n_o,
+                     sizes=tuple(int(v) for v in sizes), by_rule=asked is None, blocks=summary, intake=intake,
+                     judged=judged - int(left_rel[0]))
 
 
 def orbital_route(live, miller, n_bands: int, n_s: int, n_dev: int, limit_bytes: float):
@@ -678,7 +688,7 @@ def _face_policy_estimate(args, wfn, windows, fft_grid, n_points, mesh, limit) -
     sketch the rule (or ``--refine-sketch``) gives at ``n_points``, the G lists and the mesh."""
     from common.gvec_fft_box import box_cells_to_miller
 
-    from .refine_sketch import default_sketch, exact_window, parse_sketch, sketch_plan
+    from .refine_sketch import default_sketch, parse_sketch, sketch_plan
 
     (l0, l1), (r0, r1) = windows
     h0 = min(l0, r0)
@@ -687,9 +697,9 @@ def _face_policy_estimate(args, wfn, windows, fft_grid, n_points, mesh, limit) -
     asked = parse_sketch(getattr(args, "refine_sketch", None))
     sizes = default_sketch(int(n_points), n_k) if asked is None else asked
     _, left, right, _ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=0)
-    e0, e1 = exact_window(left_rel, right_rel, n_occ_rel)
-    n_sketch, n_exact = max(int(left[1]), int(right[1])), e1 - e0
     o1 = min(max(int(n_occ_rel), right_rel[0]), right_rel[1])
+    # the exact bands of the estimate: at most every left band (the near-gap ones are not known here) + the occupied
+    n_sketch, n_exact = max(int(left[1]), int(right[1])), (l1 - l0) + max(0, o1 - right_rel[0])
     miller, live = box_cells_to_miller(np.asarray(wfn.box_index(k="full_bz")), fft_grid)
     n_s, n_dev = int(wfn.nspinor), int(mesh.devices.size)
     orbitals, _ = orbital_route(live, miller, n_sketch, n_s, n_dev, limit)
@@ -838,6 +848,19 @@ class RefineContext:
             refine_face.release()           # the orbital sources and q tables on the devices
 
 
+def _hull_energies(wfn, sym, h0: int, h1: int):
+    """``(n_k, h1 - h0) float64`` band energies (Ry) of the hull at every full-zone k, or ``None`` when the file
+    carries none (or fewer bands)."""
+    energies = None
+    wfn_el = getattr(wfn, "energies", None)
+    if wfn_el is not None:
+        el_np = np.asarray(wfn_el, dtype=np.float64)
+        irr_k = np.asarray(sym.irr_idx_k, dtype=np.int64)
+        if el_np.ndim == 3 and el_np.shape[0] >= 1 and el_np.shape[2] >= h1:
+            energies = np.ascontiguousarray(el_np[0, irr_k, h0:h1])
+    return energies
+
+
 def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, mesh, log,
                            n_points: int | None = None) -> RefineContext:
     """Build a reusable :class:`RefineContext` shared across all ``n_starts``.
@@ -877,9 +900,11 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
         cells = np.asarray(wfn.box_index(k="full_bz"))
         refuse_nyquist_slots(cells, fft_grid, "kmeans_cli --refine coulomb")
         miller, live = box_cells_to_miller(cells, fft_grid)
+        # the estimate is made for the left bands the tolerance speaks of (within NEAR_GAP_EV of the gap)
+        near = near_gap_bands(_hull_energies(wfn, sym, h0, h1), (l0 - h0, l1 - h0), n_occ - h0)
         face = face_bands(args, wfn, sym, mesh, hull=(h0, h1), left_rel=(l0 - h0, l1 - h0),
                           right_rel=(r0 - h0, r1 - h0), n_occ_rel=n_occ - h0, kvecs_full=kvecs_full, cells=cells,
-                          n_points=int(n_points))
+                          n_points=int(n_points), near=near)
         psi, _read_psi_k = face.carried, face.read_sketch
         from .refine_objective import _rank_hbm_budget_bytes
         card = _device_limit(deck) or float(_rank_hbm_budget_bytes(mesh))
@@ -905,13 +930,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     if len(Rinv) > 1 and face is None:      # the face step: random band combinations do not transform as bands do
         R_mat = np.rint(np.linalg.inv(np.asarray(Rinv, dtype=np.float64))).astype(np.int64)
         sym_group = (R_mat, np.asarray(Rinv, dtype=np.int64), np.asarray(tau, dtype=np.float64), avec)
-    energies = None
-    wfn_el = getattr(wfn, "energies", None)
-    if wfn_el is not None:
-        el_np = np.asarray(wfn_el, dtype=np.float64)
-        irr_k = np.asarray(sym.irr_idx_k, dtype=np.int64)
-        if el_np.ndim == 3 and el_np.shape[0] >= 1 and el_np.shape[2] >= h1:
-            energies = np.ascontiguousarray(el_np[0, irr_k, h0:h1])
+    energies = _hull_energies(wfn, sym, h0, h1)
     irr_idx_k = getattr(sym, "irr_idx_k", None)
     sym_idx_k = getattr(sym, "sym_idx_k", None)
     k_hint = (
@@ -1012,7 +1031,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
             t_p0 = time.perf_counter()
             couplings = project_probes(problem, qpts, probe_miller, xi, fft_grid=fft_grid, mesh=mesh)
             problem = problem._replace(couplings=couplings)
-            if face.n_occ_e > 0:
+            if face.n_exact > face.n_judged:            # some right band is occupied: there are exchange pairs
                 exact = RefineProblem(
                     read_psi_G=face.read_exact, miller=ctx.miller, live=ctx.live, kpts=ctx.kpts, kq=kq_sel,
                     couplings=None, q_weight=weights, left=face.left_e, right=face.right_e, n_occ=face.n_occ_e,
@@ -1061,7 +1080,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
             solve of the size of an evaluation, the exact bands at the points, then nothing of them is kept)."""
             t_e = time.perf_counter()
             if exact is None:               # no occupied right band: no exchange pair, zeros as the kernel returns
-                caps = np.zeros((len(ctx.kpts), ctx.left_rel[1] - ctx.left_rel[0], 3))
+                caps = np.zeros((len(ctx.kpts), face.n_judged, 3))
             else:
                 caps = _face.exchange_sums_face(problem, exact, trial, lattice, mesh=mesh, orbitals=ctx.orbitals,
                                                 route=face_route).band_caps
@@ -1160,8 +1179,13 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     if use_ibz:
         k_class = (np.asarray(ctx.k_hint[0]) if ctx.k_hint is not None and len(ctx.k_hint[0]) == len(ctx.kpts)
                    else np.zeros(len(ctx.kpts), dtype=np.int64))
-    score = exchange_score(caps_end, near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel),
-                           q_weight_sum=float(np.sum(weights)), k_class=k_class)
+    if face is None:
+        score = exchange_score(caps_end, near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel),
+                               q_weight_sum=float(np.sum(weights)), k_class=k_class)
+    else:
+        # the sums exist for the judged (near-gap) left bands only: every row counts, there is no all-band figure
+        score = exchange_score(caps_end, None, q_weight_sum=float(np.sum(weights)), k_class=None)
+        score["all_rms"] = float("nan")
     receipt = dict(j_start=res.value_start, j_end=res.value, j_v_end=j_v_end, j_x_end=j_x_end,
                    evals=res.n_evals, iterates=len(hist) - 1,
                    last_decrease=float(last), stop=res.stop, probes=(n_probe - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
@@ -1175,7 +1199,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                    x_near_bands=score["near_bands"], x_signed=score["signed"])
     if face is not None:
         receipt.update(step="face", sketch=tuple(face.sizes), sketch_bands=int(face.n_sketch),
-                       exact_bands=int(face.n_exact))
+                       exact_bands=int(face.n_exact), x_bands=np.asarray(face.judged, dtype=np.int64))
     log.info(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
              f"({len(hist) - 1} iterates, stopped by: {res.stop}; last {STOP_RULE[0]}-iterate decrease {last:.3g}, "
              f"rule < {STOP_RULE[1]:g}); "
@@ -1184,10 +1208,12 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
              f"sys_dim {int(deck['sys_dim'])}; lattice {res.lattice}; closed under the {n_tran} wavefunction "
              f"operations: {verdict[1].closed}; {receipt['seconds']:.1f} s (probes {t_probe:.1f} s, "
              f"descent {t_desc:.1f} s); stored k off the grid nodes by at most {receipt['k_node_dev']:.2e}")
+    over_all = (f"{score['all_rms']:.2f} meV over all {score['signed'].shape[1]}" if face is None
+                else "near-gap bands only")
     log.info(f"  [refine] exchange error by the probes: {score['near_rms']:.2f} meV rms (max {score['near_max']:.2f}) "
              f"over k and the {score['near_bands']} left bands within {NEAR_GAP_EV:g} eV of the gap (mean |Sigma_x| "
-             f"{score['near_sx']:.2f} eV; rms of the k-means {score['near_kmean']:.2f}), {score['all_rms']:.2f} meV "
-             f"over all {score['signed'].shape[1]}; residual norm of the near-gap bands {score['near_resid']:.3f} meV")
+             f"{score['near_sx']:.2f} eV; rms of the k-means {score['near_kmean']:.2f}), {over_all}; "
+             f"residual norm of the near-gap bands {score['near_resid']:.3f} meV")
     return SimpleNamespace(rows=res.rows, lattice=tuple(res.lattice), receipt=receipt)
 
 

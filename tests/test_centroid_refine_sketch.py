@@ -122,20 +122,26 @@ def test_only_the_empty_block_shares_the_exact_bands():
     assert (l2, r2, o2) == ((0, 6), (0, 18), 10)
 
 
-def test_exact_window_and_carried_rows():
-    from centroid.refine_sketch import apply_sketch, carried_rows, exact_window, mix_matrix, sketch_plan
-    assert exact_window((0, 12), (0, 40), 10) == (0, 12)                       # the left window holds the occupied
-    assert exact_window((4, 12), (0, 40), 10) == (0, 12) and exact_window((0, 6), (0, 40), 10) == (0, 10)
-    assert exact_window((4, 8), (2, 40), 20) == (2, 20)
-    assert exact_window((4, 12), (20, 40), 10) == (4, 12)                      # no occupied right band: the left alone
+def test_exact_bands_and_carried_rows():
+    from centroid.refine_sketch import apply_sketch, carried_rows, exact_bands, mix_matrix, sketch_plan
+    both = lambda *a, **k: tuple(v.tolist() for v in exact_bands(*a, **k))
+    assert both((0, 12), (0, 40), 10) == (list(range(12)), list(range(10)))    # every left band, the occupied right
+    near = np.arange(8) >= 5                                                   # the upper three of a window of eight
+    assert both((4, 12), (0, 40), 10, near) == ([9, 10, 11], list(range(10)))
+    assert both((4, 12), (2, 40), 20, near) == ([9, 10, 11], list(range(2, 20)))
+    assert both((4, 12), (20, 40), 10, near) == ([9, 10, 11], [])              # no occupied right band
+    assert both((4, 12), (0, 40), 10, np.zeros(8, dtype=bool)) == (list(range(4, 12)), list(range(10)))   # none marked
+    with pytest.raises(ValueError, match="near-gap mask"):
+        exact_bands((4, 12), (0, 40), 10, np.ones(5, dtype=bool))
     rng = np.random.default_rng(5)
     psi = rng.standard_normal((40, 2, 31)) + 1j * rng.standard_normal((40, 2, 31))
     blocks, _, _, _ = sketch_plan((4, 12), (0, 40), 9, (5, 4, 7), seed=3)
-    rows = carried_rows(blocks, 40, (0, 12))
-    assert rows.shape == (5 + 4 + 7 + 12, 40)
+    bands = np.array([9, 10, 11, 0, 1, 2, 3, 9])                              # judged, then occupied; one twice
+    rows = carried_rows(blocks, 40, bands)
+    assert rows.shape == (5 + 4 + 7 + 8, 40)
     got = np.einsum("sb,bxg->sxg", rows, psi)
     np.testing.assert_allclose(got[:16], apply_sketch(psi, blocks), rtol=1e-12, atol=1e-12)
-    np.testing.assert_array_equal(got[16:], psi[:12])
+    np.testing.assert_array_equal(got[16:], psi[bands])
     np.testing.assert_array_equal(rows[:16], mix_matrix(blocks, 40))
 
 
@@ -175,7 +181,7 @@ def test_mixing_band_sharded_chunks_is_the_host_mixing():
     h0, h1 = 4, 47                            # the window of the refinement inside a file of 50 bands
     psi = rng.standard_normal((nk, 50, ns, ng)) + 1j * rng.standard_normal((nk, 50, ns, ng))
     blocks, _, _, _ = sketch_plan((0, 12), (0, 43), 9, (5, 4, 7), seed=3)      # windows relative to h0
-    rows = carried_rows(blocks, h1 - h0, (0, 12))
+    rows = carried_rows(blocks, h1 - h0, np.arange(12))
     k_rows = [3, 0, 5, 1, 4, 2]                                               # the file row of every k
     want = np.stack([np.concatenate([apply_sketch(psi[r, h0:h1], blocks), psi[r, h0:h0 + 12]]) for r in k_rows])
     per_k = rows.shape[0] * ns * ng * 16                                      # mixed bands of one k; one band: 544
@@ -202,10 +208,11 @@ def test_mixing_each_process_its_own_k_is_the_host_mixing():
     nk, nb, ns, ng = 6, 40, 2, 13                                             # 6 k on 4 devices: two padding k
     psi = rng.standard_normal((nk, nb, ns, ng)) + 1j * rng.standard_normal((nk, nb, ns, ng))
     blocks, _, _, _ = sketch_plan((0, 12), (0, 40), 9, (5, 4, 7), seed=3)
-    want = np.stack([np.concatenate([apply_sketch(psi[k], blocks), psi[k, 0:12]]) for k in range(nk)])
+    bands = np.array([9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7, 8])                  # judged left bands, then occupied
+    want = np.stack([np.concatenate([apply_sketch(psi[k], blocks), psi[k][bands]]) for k in range(nk)])
     for spread in (False, True):                                              # True: the cross-process programs
         read = []
-        got = spread_mixed(lambda k: (read.append(k), psi[k])[1], blocks, (0, 12), nk, (nb, ns, ng), mesh,
+        got = spread_mixed(lambda k: (read.append(k), psi[k])[1], blocks, bands, nk, (nb, ns, ng), mesh,
                            spread=spread)
         assert got.shape == want.shape == (nk, 28, ns, ng) and read == list(range(nk))
         np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)
@@ -218,7 +225,7 @@ def test_face_step_on_exact_blocks_is_the_kernel():
     from centroid import refine_face
     from centroid.refine_face import value_and_grad_face
     from centroid.refine_objective import RefineProblem, value_and_grad
-    from centroid.refine_sketch import apply_sketch, carried_rows, exact_window, sketch_plan
+    from centroid.refine_sketch import apply_sketch, carried_rows, exact_bands, sketch_plan
     s = t._system()
     probe_miller, xi = t.complete_probes()
     c = t.brute_couplings(xi, probe_miller)
@@ -227,17 +234,16 @@ def test_face_step_on_exact_blocks_is_the_kernel():
     ref = value_and_grad(original, rows, t.FINE, mesh=t._mesh((1, 1)), use_nufft_psi=False, ibz=False)
     blocks, left, right, n_occ = sketch_plan(t.LEFT, t.RIGHT, t.N_OCC, (32, 32, 64), seed=0)   # the rule's sizes
     assert all(m is None for _, _, m in blocks) and (left, right, n_occ) == ((0, 6), (6, 13), 10)
-    e0, e1 = exact_window(t.LEFT, t.RIGHT, t.N_OCC)
-    assert (e0, e1) == (0, 7)
-    m_rows = carried_rows(blocks, 7, (e0, e1))
-    carried = np.einsum("sb,kbxg->ksxg", m_rows, s.psi)                        # (n_k, 13 + 7, 1, n_G)
+    judged, occupied = exact_bands(t.LEFT, t.RIGHT, t.N_OCC)                   # every left band: the kernel's rows
+    assert judged.tolist() == list(range(1, 7)) and occupied.tolist() == list(range(4))
+    m_rows = carried_rows(blocks, 7, np.concatenate([judged, occupied]))
+    carried = np.einsum("sb,kbxg->ksxg", m_rows, s.psi)                        # (n_k, 13 + 6 + 4, 1, n_G)
     np.testing.assert_array_equal(carried[:, :13], np.stack([apply_sketch(p, blocks) for p in s.psi]))
     sketched = original._replace(read_psi_G=lambda k: carried[int(k), :13], left=left, right=right, n_occ=n_occ)
     no = t.N_OCC - t.RIGHT[0]
     exact = RefineProblem(read_psi_G=lambda k: carried[int(k), 13:], miller=s.miller, live=s.live, kpts=s.kpts,
                           kq=original.kq, couplings=np.ascontiguousarray(c[..., :no]), q_weight=original.q_weight,
-                          left=(t.LEFT[0] - e0, t.LEFT[1] - e0), right=(t.RIGHT[0] - e0, t.N_OCC - e0),
-                          n_occ=t.N_OCC - e0, ridge_rel=t.RIDGE)
+                          left=(0, 6), right=(6, 10), n_occ=10, ridge_rel=t.RIDGE)
     tiny = 1e-12 * ref.band_caps[..., 0].max()
     for shape in ((1, 1), (2, 2)):
         for orbitals in ("direct", (8, 2.0)):
@@ -318,19 +324,23 @@ def test_stage_intake_reads_band_sharded_chunks_or_each_process_its_own_k():
     args = SimpleNamespace(refine_sketch="5,4,7", seed=3)
     blocks, left, right, n_occ = sketch_plan(left_rel, right_rel, n_occ_rel, (5, 4, 7), seed=3)
     want_sk = np.stack([apply_sketch(psi[k, 4:47], blocks) for k in range(nk)])
+    near = np.arange(10) >= 6                                   # the upper four of the ten left bands are judged
+    exact_file_bands = [4 + 2 + 6, 4 + 2 + 7, 4 + 2 + 8, 4 + 2 + 9] + list(range(4, 13))    # then the 9 occupied
     for kind, kw in (("full", {}), ("reduced", dict(full=False)), ("shuffled", dict(shuffled=True))):
         wfn = _Loader(psi, mesh, **kw)
         sym = wfn.symmetry()
         assert file_holds_full_grid(wfn, sym, wfn.kvecs(), wfn.box_index()) == (kind == "full")
         got = face_bands(args, wfn, sym, mesh, hull=hull, left_rel=left_rel, right_rel=right_rel,
-                         n_occ_rel=n_occ_rel, kvecs_full=wfn.kvecs(), cells=wfn.box_index(), n_points=2187)
+                         n_occ_rel=n_occ_rel, kvecs_full=wfn.kvecs(), cells=wfn.box_index(), n_points=2187,
+                         near=near)
         assert (got.left, got.right, got.n_occ) == (left, right, n_occ) == ((0, 5), (5, 16), 9)
-        assert (got.left_e, got.right_e, got.n_occ_e) == ((2, 12), (0, 9), 9)        # exact bands [0, 12) of the hull
-        assert got.sizes == (5, 4, 7) and not got.by_rule and (got.n_sketch, got.n_exact) == (16, 12)
+        assert (got.left_e, got.right_e, got.n_occ_e) == ((0, 4), (4, 13), 13)       # 4 judged bands, 9 occupied
+        assert got.judged.tolist() == [6, 7, 8, 9] and (got.n_judged, got.n_exact) == (4, 13)
+        assert got.sizes == (5, 4, 7) and not got.by_rule and got.n_sketch == 16
         assert got.blocks == ((10, 5, False), (9, 4, False), (34, 7, False))
-        assert got.carried.shape == (nk, 16 + 12, ns, ng)
+        assert got.carried.shape == (nk, 16 + 13, ns, ng)
         np.testing.assert_allclose(got.carried[:, :16], want_sk, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(got.carried[:, 16:], psi[:, 4:16], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(got.carried[:, 16:], psi[:, exact_file_bands], rtol=1e-12, atol=1e-12)
         np.testing.assert_array_equal(got.read_sketch(3), got.carried[3, :16])
         np.testing.assert_array_equal(got.read_exact(5), got.carried[5, 16:])
         kinds = {c[0] for c in wfn.calls}
@@ -342,7 +352,8 @@ def test_stage_intake_reads_band_sharded_chunks_or_each_process_its_own_k():
             assert sorted(c[3][0] for c in wfn.calls) == list(range(nk)) and "its own k" in got.text()
         assert "blocks of 10, 9 and 34 bands as 5, 4 and 7 (random combinations/random combinations/random " \
                "combinations; sizes 5,4,7 from --refine-sketch); 16 bands in the descent" in got.text()
-        assert "the estimate on 12 exact bands" in got.text() and "no symmetry reduction" in got.text()
+        assert "the estimate on the 4 left bands within 10 eV of the gap x 9 occupied right bands, exact" \
+            in got.text() and "no symmetry reduction" in got.text()
     # the rule: K = 32 at this count; a block with no more bands than its K stays exact
     wfn = _Loader(psi, mesh)
     ruled = face_bands(SimpleNamespace(refine_sketch=None, seed=3), wfn, wfn.symmetry(), mesh, hull=(0, 50),
@@ -350,13 +361,14 @@ def test_stage_intake_reads_band_sharded_chunks_or_each_process_its_own_k():
                        cells=wfn.box_index(), n_points=100)
     assert ruled.sizes == (32, 32, 64) and ruled.by_rule
     assert ruled.blocks == ((40, 32, False), (36, 32, False), (14, 14, True))
-    assert (ruled.left, ruled.right, ruled.n_occ) == ((0, 32), (32, 78), 64) and ruled.n_exact == 40
+    assert (ruled.left, ruled.right, ruled.n_occ) == ((0, 32), (32, 78), 64)
+    assert (ruled.n_judged, ruled.n_exact) == (40, 76)                        # no mask: every left band is judged
     assert "(random combinations/random combinations/exact; sizes 32,32,64 by the rule)" in ruled.text()
     # no occupied band in the right window: the exact set is the left window, with no exact pair
     empty = face_bands(SimpleNamespace(refine_sketch="0,0,0", seed=3), wfn, wfn.symmetry(), mesh, hull=(0, 50),
                        left_rel=(0, 10), right_rel=(20, 50), n_occ_rel=20, kvecs_full=wfn.kvecs(),
                        cells=wfn.box_index(), n_points=100)
-    assert (empty.left_e, empty.right_e, empty.n_occ_e, empty.n_exact) == ((0, 10), (0, 0), 0, 10)
+    assert (empty.left_e, empty.right_e, empty.n_judged, empty.n_exact) == ((0, 10), (10, 10), 10, 10)
     assert all(b[2] for b in empty.blocks) and empty.sizes == (0, 0, 0) and not empty.by_rule
 
 

@@ -8,7 +8,7 @@ keep their expectation and the descent sees the same objective up to sketch nois
 :func:`default_sketch` (a rule in the point count), or the expert override of ``--refine-sketch``.
 
 Host (numpy, the same on every rank): :func:`parse_sketch`, :func:`default_sketch`, :func:`sketch_plan`,
-:func:`apply_sketch`, :func:`mix_matrix`, :func:`carried_rows`.
+:func:`apply_sketch`, :func:`mix_matrix`, :func:`exact_bands`, :func:`carried_rows`.
 
 Mesh (the only places that touch devices; ``refine_stage`` stays host side and hands these the loader calls):
 
@@ -20,7 +20,8 @@ Mesh (the only places that touch devices; ``refine_stage`` stays host side and h
   forms the combinations on its device, and the mixed bands cross between processes on the devices.
 
 Both return, on every process, the host array ``(n_k, n_rows, n_s, n_G)`` of the CARRIED bands: the sketched
-band axis followed by the exact bands the exchange-error estimate needs (:func:`carried_rows`).
+band axis followed by the exact bands the exchange-error estimate needs (:func:`exact_bands`: the left bands
+near the gap and the occupied right bands; :func:`carried_rows`).
 
 Every process runs the same sequence of device programs with the same shapes (the runtime's cross-rank compile
 agreement): chunk sizes depend on shapes alone, and a process that owns a padding k runs the same products on
@@ -153,21 +154,29 @@ def mix_matrix(blocks, n_band: int) -> np.ndarray:
     return np.concatenate(rows, axis=0)
 
 
-def exact_window(left, right, n_occ: int) -> tuple[int, int]:
-    """The bands the exchange-error estimate needs exactly, half-open on the band axis of ``left`` and
-    ``right``: the hull of the left window and of the occupied right bands (the left window alone when the right
-    window holds no occupied band)."""
+def exact_bands(left, right, n_occ: int, near=None) -> tuple[np.ndarray, np.ndarray]:
+    """The bands the exchange-error estimate needs exactly, as indices on the band axis of ``left`` and ``right``:
+    ``(judged, occupied)``.  ``judged``: the left bands the estimate speaks for, ``near (L,) bool`` over the left
+    window (``refine_stage.near_gap_bands``: the bands the tolerance is stated for); every left band when
+    ``near`` is ``None`` or marks none.  ``occupied``: the occupied right bands (empty when the right window
+    holds none).  The estimate's pairs are ``judged x occupied``: its projection costs one FFT per judged band,
+    probe, k and q, which is why the bands far below the gap are left out."""
     (l0, l1), (r0, r1) = (int(v) for v in left), (int(v) for v in right)
     o1 = min(max(int(n_occ), r0), r1)
-    return (min(l0, r0), max(l1, o1)) if o1 > r0 else (l0, l1)
+    mask = None if near is None else np.asarray(near, dtype=bool).reshape(-1)
+    if mask is not None and mask.shape != (l1 - l0,):
+        raise ValueError(f"the near-gap mask has {mask.shape} entries for a left window of {l1 - l0} bands")
+    judged = np.arange(l0, l1) if mask is None or not mask.any() else l0 + np.flatnonzero(mask)
+    return judged.astype(np.int64), np.arange(r0, o1, dtype=np.int64)
 
 
-def carried_rows(blocks, n_band: int, exact) -> np.ndarray:
-    """The bands the refinement carries, as one matrix ``(n_band' + n_exact, n_band)`` on the band axis: the
-    sketch (:func:`mix_matrix`) followed by identity rows for the exact bands ``exact = (e0, e1)``."""
-    e0, e1 = (int(v) for v in exact)
-    keep = np.zeros((e1 - e0, int(n_band)), dtype=np.complex128)
-    keep[np.arange(e1 - e0), np.arange(e0, e1)] = 1.0
+def carried_rows(blocks, n_band: int, bands) -> np.ndarray:
+    """The bands the refinement carries, as one matrix ``(n_band' + len(bands), n_band)`` on the band axis: the
+    sketch (:func:`mix_matrix`) followed by one identity row per exact band of ``bands`` (indices, in order;
+    a band may appear twice: judged left bands, then occupied right bands)."""
+    bands = np.asarray(bands, dtype=np.int64).reshape(-1)
+    keep = np.zeros((len(bands), int(n_band)), dtype=np.complex128)
+    keep[np.arange(len(bands)), bands] = 1.0
     return np.concatenate([mix_matrix(blocks, n_band), keep], axis=0)
 
 
@@ -292,12 +301,13 @@ def _everywhere(mesh):
     return _PROGRAMS[key]
 
 
-def spread_mixed(load_k, blocks, exact, n_k: int, shape, mesh, *, spread: bool | None = None) -> np.ndarray:
+def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool | None = None) -> np.ndarray:
     """The carried bands of every k ``(n_k, n_rows, n_s, n_G)`` on every process, each process reading and mixing
     its own k.
 
     ``load_k(k) -> (n_band, n_s, n_G)`` host complex128: the window of one k (called on the process that owns the
-    k, one k at a time); ``blocks`` of :func:`sketch_plan`, ``exact = (e0, e1)`` on the same band axis; ``shape =
+    k, one k at a time); ``blocks`` of :func:`sketch_plan`, ``bands`` the exact bands carried after the sketch
+    (indices on the same band axis, as :func:`carried_rows`); ``shape =
     (n_band, n_s, n_G)``.  The k are dealt to the devices in the k-sharded layout (device ``i`` owns
     ``[i n_loc, (i + 1) n_loc)``, ``n_loc = ceil(n_k / n_dev)``).  The combinations are formed on the device
     (:func:`apply_sketch`); a padding k takes the same device products on zeros, so every process compiles the
@@ -308,9 +318,9 @@ def spread_mixed(load_k, blocks, exact, n_k: int, shape, mesh, *, spread: bool |
     from jax.sharding import NamedSharding, PartitionSpec
 
     n_band, ns, ng = (int(v) for v in shape)
-    e0, e1 = (int(v) for v in exact)
+    bands = np.asarray(bands, dtype=np.int64).reshape(-1)
     n_sk = sum((hi - lo) if mix is None else int(mix.shape[0]) for lo, hi, mix in blocks if hi > lo)
-    n_rows = n_sk + (e1 - e0)
+    n_rows = n_sk + len(bands)
     n_dev = int(mesh.devices.size)
     nk_pad = -(-int(n_k) // n_dev) * n_dev
     nk_loc = nk_pad // n_dev
@@ -322,7 +332,7 @@ def spread_mixed(load_k, blocks, exact, n_k: int, shape, mesh, *, spread: bool |
             if ki < int(n_k):
                 psi_k = np.asarray(load_k(ki), dtype=np.complex128)
                 local[i * nk_loc + j, :n_sk] = apply_sketch(psi_k, blocks, on_device=True)
-                local[i * nk_loc + j, n_sk:] = psi_k[e0:e1]
+                local[i * nk_loc + j, n_sk:] = psi_k[bands]
                 del psi_k
             else:
                 # a padding k: the same device products on zeros, so every process compiles the same programs

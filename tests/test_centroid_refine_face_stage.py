@@ -31,7 +31,7 @@ class _Loader:
     raw row of the file (read band-sharded); otherwise the file is "symmetry-reduced" and only
     ``load_process_local`` of one full-zone k serves."""
 
-    def __init__(self, mesh, full=True):
+    def __init__(self, mesh, full=True, energy_scale=1.0):
         import test_centroid_coulomb_refine as t
         s = t._system()
         self.s, self.mesh, self.full = s, mesh, full
@@ -46,7 +46,9 @@ class _Loader:
         self.avec, self.alat = t.AVEC, 1.0
         self.blat, self.bvec = 1.0, 2 * np.pi * np.linalg.inv(t.AVEC).T
         self.cell_volume, self.ecutwfc = float(np.linalg.det(t.AVEC)), 30.0
-        self.energies = s.energies[None, :, :7]
+        # one energy per band at every k (the k-mean), so that a "reduced" file gives the same table through
+        # irr_idx_k; energy_scale spreads the bands: at 40 the two lowest left bands leave the 10 eV below the gap
+        self.energies = energy_scale * np.broadcast_to(s.energies[:, :7].mean(axis=0), (n_k, 7))[None]
         self.calls = []
 
     def symmetry(self):
@@ -98,12 +100,12 @@ def _args(**over):
     return SimpleNamespace(**base)
 
 
-def _run(args, *, full=True, context=True):
+def _run(args, *, full=True, context=True, energy_scale=1.0):
     """The stage on the orbit-closed 25-point start: ``(result, context or None, loader, log lines)``."""
     import test_centroid_coulomb_refine as t
     from centroid import refine_stage
     mesh = t._mesh((2, 2))
-    wfn = _Loader(mesh, full=full)
+    wfn = _Loader(mesh, full=full, energy_scale=energy_scale)
     sym = wfn.symmetry()
     W, w = t._group()
     rows0, _ = t._orbits(t.REPS_BOX, t.BOX)
@@ -122,7 +124,7 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     from centroid.refine_objective import value_and_grad
     from centroid.refine_stage import exchange_score, near_gap_bands
     args = _args(refine_sketch="0,0,0")
-    out, ctx, wfn, lines = _run(args)
+    out, ctx, wfn, lines = _run(args, energy_scale=40.0)                     # 4 of the 6 left bands are near the gap
     r = out.receipt
     rows0, _ = t._orbits(t.REPS_BOX, t.BOX)
 
@@ -133,13 +135,17 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
         f"  [refine] J {r['j_start']:.6e} -> {r['j_end']:.6e} in {r['evals']} evaluations ({r['iterates']} iterates, "
         "stopped by", "  [refine] exchange error by the probes"]
     assert "blocks of 6, 4 and 3 bands as 6, 4 and 3 (exact/exact/exact; sizes 0,0,0 from --refine-sketch)" in text
-    assert "every k and q with unit weight, no symmetry reduction; the estimate on 7 exact bands" in text
+    assert "every k and q with unit weight, no symmetry reduction; the estimate on the 4 left bands within 10 eV "            "of the gap x 4 occupied right bands, exact" in text
+    assert "over k and the 4 left bands within 10 eV of the gap" in text and "near-gap bands only" in text
+    assert "over all" not in lines[-1]
     assert "read as band-sharded chunks of the file, mixed on the devices" in text
     assert "orbitals at the points: plane-wave sum at every evaluation, sharded over k (at most 20 plane waves" in text
     assert "factorization by the q owners; the estimate on the exact pairs once, at the result" in text
     assert "q 8/8 (full grid)" in text
     assert {c[0] for c in wfn.calls} == {"load"} and all(c[1:3] == (0, 7) for c in wfn.calls)
-    assert (r["step"], r["sketch"], r["sketch_bands"], r["exact_bands"]) == ("face", (0, 0, 0), 13, 7)
+    assert (r["step"], r["sketch"], r["sketch_bands"], r["exact_bands"]) == ("face", (0, 0, 0), 13, 8)
+    assert r["x_bands"].tolist() == [2, 3, 4, 5] and r["x_near_bands"] == 4 and r["x_signed"].shape == (8, 4)
+    assert np.isnan(r["x_all"])                                             # no all-band figure on this path
     assert (r["q_eval"], r["n_q"], r["use_ibz"]) == (8, 8, False) and r["probes"] == (3, 1)
     assert out.rows.shape == rows0.shape and t._is_closed(out.rows, out.lattice)
     assert r["j_end"] < 0.5 * r["j_start"] and r["evals"] >= r["iterates"] > 5
@@ -149,7 +155,8 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     problem = ctx.by_q_key[q_key][4]
     exact = ctx.exact_by_q_key[q_key]
     assert (problem.left, problem.right, problem.n_occ) == ((0, 6), (6, 13), 10) and problem.sym_group is None
-    assert (exact.left, exact.right, exact.n_occ) == ((1, 7), (0, 4), 4)
+    assert (exact.left, exact.right, exact.n_occ) == ((0, 4), (4, 8), 8)    # 4 judged left bands, 4 occupied right
+    assert isinstance(exact.couplings, np.ndarray) and exact.couplings.shape == (8, 4, 8, 4, 4)
     host = problem._replace(couplings=np.asarray(problem.couplings))
     one = t._mesh((1, 1))
     lattice = np.asarray(out.lattice)
@@ -159,12 +166,14 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     np.testing.assert_allclose([r["j_start"], r["j_end"], r["j_v_end"], r["j_x_end"]],
                                [start.value, end.value, end.j_v, end.j_x], rtol=1e-10)
     near = near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel)
+    assert near.tolist() == [False, False, True, True, True, True]
     assert ctx.left_rel == t.LEFT and ctx.n_occ_rel == t.N_OCC              # the context keeps the original axis
-    want = exchange_score(end.band_caps, near, q_weight_sum=8.0)
-    for mine, theirs in (("x_near", "near_rms"), ("x_near_max", "near_max"), ("x_all", "all_rms"),
+    want = exchange_score(end.band_caps, near, q_weight_sum=8.0)            # the kernel's sums of all six left bands
+    for mine, theirs in (("x_near", "near_rms"), ("x_near_max", "near_max"), ("x_near_kmean", "near_kmean"),
                          ("x_near_resid", "near_resid"), ("x_near_sx", "near_sx")):
         assert abs(r[mine] - want[theirs]) <= 1e-8 * abs(want[theirs]), mine
-    np.testing.assert_allclose(r["x_signed"], want["signed"], rtol=1e-8, atol=1e-8 * np.abs(want["signed"]).max())
+    np.testing.assert_allclose(r["x_signed"], want["signed"][:, near], rtol=1e-8,
+                               atol=1e-8 * np.abs(want["signed"]).max())
 
     # the context releases the device tables of the face step
     assert refine_face._STATE.get("sources")
@@ -172,7 +181,7 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     assert ctx.face is None and not refine_face._STATE and not ctx.by_q_key and not ctx.exact_by_q_key
 
     # each process its own k (a file that needs unfolding): the same bands, the same descent
-    again, _, wfn_b, lines_b = _run(args, full=False, context=False)
+    again, _, wfn_b, lines_b = _run(args, full=False, context=False, energy_scale=40.0)
     assert {c[0] for c in wfn_b.calls} == {"local"} and sorted(c[3][0] for c in wfn_b.calls) == list(range(8))
     assert "read as each process the window of its own k" in "\n".join(lines_b)
     np.testing.assert_allclose([again.receipt["j_start"], again.receipt["j_end"], again.receipt["x_near"]],
@@ -190,7 +199,7 @@ def test_face_stage_on_a_sketch_and_the_stop_rule():
     text = "\n".join(lines)
     assert "blocks of 6, 4 and 3 bands as 3, 2 and 2 (random combinations/random combinations/random combinations; " \
            "sizes 3,2,2 from --refine-sketch); 7 bands in the descent" in text
-    assert (r["sketch"], r["sketch_bands"], r["exact_bands"]) == ((3, 2, 2), 7, 7)
+    assert (r["sketch"], r["sketch_bands"], r["exact_bands"]) == ((3, 2, 2), 7, 10)   # 6 judged + 4 occupied
     assert r["j_end"] < r["j_start"] and t._is_closed(out.rows, out.lattice)
     # the estimate is that of the exact pairs with the sketched fit, at the rows written
     q_key = (False, tuple(range(8)))
@@ -199,7 +208,8 @@ def test_face_stage_on_a_sketch_and_the_stop_rule():
     assert np.shape(problem.couplings) == (8, 4, 8, 3, 4) and np.shape(exact.couplings) == (8, 4, 8, 6, 4)
     got = exchange_sums_face(problem, exact, out.rows, out.lattice, mesh=t._mesh((2, 2)))
     assert got.band_caps.shape == (8, 6, 3) and abs(got.value - r["j_end"]) < 1e-12 * r["j_end"]
-    want = exchange_score(got.band_caps, near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel), q_weight_sum=8.0)
+    assert near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel).all()   # here every left band is near the gap
+    want = exchange_score(got.band_caps, None, q_weight_sum=8.0)
     assert abs(r["x_near"] - want["near_rms"]) <= 1e-10 * want["near_rms"] and r["x_near"] > 0.0
     assert r["x_signed"].shape == (8, 6)
     # the exact pairs' "|c|^2" column does not depend on the sketch or the points: the exact exchange of the probes
