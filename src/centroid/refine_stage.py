@@ -14,7 +14,7 @@ The physics, in order (B_DESIGN sections 1-8; the paper's Eqs. 3-8):
    lattice (``refine_descent.refine_points`` with ``refine_objective.value_and_grad``);
 6. the closure verdict of the RESULT under the wavefunction's operations, by the service, before anything is written.
 
-EXPERIMENT, ``--refine-step face`` (default ``kernel``, the path above): the same stage on a band SKETCH and on
+``--refine-step face`` (the default; ``kernel`` selects the path above): the same stage on a band SKETCH and on
 the step of ``refine_face``, for sizes the kernel cannot hold (:func:`_face_context`,
 :func:`_refine_selection_face`).  What changes: the file's full k grid with every q at unit weight (no k-grid
 downsampling, no IBZ table, no symmetry reduction: random band combinations do not transform as bands do); the
@@ -581,8 +581,9 @@ def is_bispinor(deck) -> bool:
     return value is True or str(value).strip().lower() in ("true", "1", "yes", ".true.")
 
 
-# ── EXPERIMENT, the face step: the band sketch, the wavefunction intake, where the orbitals come from ───────────────
-REFINE_STEPS = ("kernel", "face")   # --refine-step: the kernel of refine_objective (default), or refine_face
+# ── the face step (the default): the band sketch, the wavefunction intake, where the orbitals come from ────────────
+REFINE_STEPS = ("kernel", "face")   # --refine-step: the kernel of refine_objective, or refine_face (default)
+REFINE_STEP_DEFAULT = "face"        # ... also for a caller whose arguments carry no refine_step
 FACE_NUFFT = (4, 1.5)           # orbital interpolation: kernel half-width (8 points per axis) and oversampling
 FACE_GRID_FRACTION = 0.45       # share of a card the interpolation grids may fill
 FACE_GRID_MIN_PW = 20000        # grids only when a k has at least this many plane waves
@@ -594,9 +595,10 @@ FACE_KEEP_FRACTION = 0.25       # share of a card one k chunk of the bands kept 
 
 
 def refine_step(args) -> str:
-    """``--refine-step``: ``"kernel"`` (default: ``refine_objective.value_and_grad`` on every band) or ``"face"``
-    (EXPERIMENT: ``refine_face.value_and_grad_face`` on a band sketch).  Refuses ``GATE refine_options``."""
-    step = str(getattr(args, "refine_step", None) or "kernel")
+    """``--refine-step``: ``"face"`` (default: ``refine_face.value_and_grad_face`` on a band sketch) or
+    ``"kernel"`` (``refine_objective.value_and_grad`` on every band).  Arguments without the attribute get the
+    default, as the parser gives it.  Refuses ``GATE refine_options``."""
+    step = str(getattr(args, "refine_step", None) or REFINE_STEP_DEFAULT)
     if step not in REFINE_STEPS:
         _refuse("refine_options", f"--refine-step {step}", " or ".join(REFINE_STEPS),
                 "these are the two steps the descent can evaluate", "name one of them")
@@ -723,7 +725,7 @@ def file_holds_full_grid(wfn, sym, kvecs_full, cells_full) -> bool:
 
 @dataclass
 class KeptBands:
-    """EXPERIMENT: the face step's bands, formed while the sampling stage sweeps the file for the k-means weight.
+    """The face step's bands, formed while the sampling stage sweeps the file for the k-means weight.
 
     The weight sweep (``sampling_metric.build_feature_metric_diagonal``) loads every band chunk of the windows
     band-sharded on the devices, exactly as the face step's intake would read them again.  ``mixer``
@@ -1175,7 +1177,7 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
                     "and the library solves there; the q owners are the only route on this mesh",
                     "drop the option (auto takes the q owners), or --refine-face-route owners")
     if limit and refine_step(args) == "face":
-        # EXPERIMENT: the face step has its own arrays (band sketch, Gram tiles on the mesh, whole matrices on the
+        # the face step has its own arrays (band sketch, Gram tiles on the mesh, whole matrices on the
         # q owners or the solver's copies on the mesh) on the file's full k grid; the rule's band sketch is
         # lowered as far as 1.5 pairs per point (never below K = 32) before the refinement is given up
         from . import refine_face as _face
@@ -1290,7 +1292,7 @@ class RefineContext:
     kgrid_refine: tuple[int, int, int] = (1, 1, 1)
     coarse_k_idx: np.ndarray | None = None
     k_class: np.ndarray | None = None
-    # EXPERIMENT, --refine-step face (None: the kernel path).  ``left_rel``, ``right_rel``, ``n_occ_rel`` and
+    # the face step (None: --refine-step kernel).  ``left_rel``, ``right_rel``, ``n_occ_rel`` and
     # ``energies`` above stay those of the ORIGINAL band axis (the estimate speaks of its left bands); the windows
     # of the sketched axis are in ``face``.
     face: FaceBands | None = None
@@ -1679,7 +1681,7 @@ def _make_sharded_full_reader(wfn, nk: int, h0: int, h1: int, mesh, *,
 
 def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_full, kpts, k_node_dev, windows,
                   deck, mesh, log, n_points, kept) -> RefineContext:
-    """EXPERIMENT: the :class:`RefineContext` of ``--refine-step face`` (:func:`prepare_refine_context` has run
+    """The :class:`RefineContext` of the face step, the default (:func:`prepare_refine_context` has run
     the preflight and resolved the group and the grid nodes ``kpts`` of the file's full k grid).
 
     The band sketch for ``n_points`` (:func:`face_sketch_sizes`), the sketched bands and the exact bands of the
@@ -1763,7 +1765,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     For large WFNs (``> 1 GiB``) at ``n_dev > 1``, loads only each rank's local ``k``- or ``ng``-slice
     (``O(WFN / P)`` host RAM) and reuses ``preloaded_psi`` from ``sampling_metric`` when available.
 
-    ``--refine-step face`` (EXPERIMENT): none of the above; :func:`_face_context` builds the context of the face
+    ``--refine-step face`` (the default): none of the above; :func:`_face_context` builds the context of the face
     step instead (the file's full k grid, the band sketch of :mod:`centroid.refine_sketch`, no symmetry
     reduction; ``n_points`` sizes the sketch and is required; ``kept``, from :func:`keep_face_bands`, are the
     bands the weight sweep mixed, so that the file is not read here).  ``kept`` is ignored on the kernel step.
@@ -1789,7 +1791,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     k_node_dev = float(np.max(np.abs(kvecs_full - kpts_full)))
 
     if refine_step(args) == "face":
-        # EXPERIMENT: the face step's own context; the kernel's stash, IBZ table, coarse grid and virtual sketch
+        # the face step's own context; the kernel's stash, IBZ table, coarse grid and virtual sketch
         # below are not built
         if preloaded_psi is not None:
             preloaded_psi.clear()
@@ -2062,7 +2064,7 @@ def _kernel_descent_until(stop_at: float, problem, rows, fft_grid, ctx: RefineCo
 
 def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext, deck, mesh, log, accept_cap,
                            t0: float):
-    """EXPERIMENT: :func:`refine_selection` on the face step (``ctx.face`` set; same arguments and return).
+    """:func:`refine_selection` on the face step, the default (``ctx.face`` set; same arguments and return).
 
     Every k and q of the file's grid with unit weight and no symmetry reduction (the sketched pair set is not
     symmetric under the operations).  Two sets of probes: the descent's on the sketched pairs, what J and its
@@ -2311,7 +2313,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     ctx = (prepare_refine_context(args, wfn, sym, fft_grid, group=group, windows=windows, deck=deck, mesh=mesh, log=log,
                                   n_points=int(len(rows)))
            if context is None else context)
-    if ctx.face is not None:                # EXPERIMENT --refine-step face: the band sketch on refine_face's step
+    if ctx.face is not None:                # the face step (default): the band sketch on refine_face's step
         return _refine_selection_face(args, wfn, sym, rows, fft_grid, ctx=ctx, deck=deck, mesh=mesh, log=log,
                                       accept_cap=accept_cap, t0=t0)
     Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine

@@ -1,4 +1,4 @@
-"""EXPERIMENT: the band sketch of the Coulomb refinement and the device programs of its wavefunction intake.
+"""The band sketch of the Coulomb refinement's face step and the device programs of its wavefunction intake.
 
 The refinement's cost per evaluation grows with the band counts of its two windows.  The sketch replaces each of
 three band blocks (the left window, the occupied right bands, the empty right bands) by a few random orthogonal

@@ -1,4 +1,4 @@
-"""EXPERIMENT: the Coulomb objective and its gradient with every mu x mu object sharded over the device mesh.
+"""The face step: the Coulomb objective and its gradient with every mu x mu object sharded over the device mesh.
 
 The objective is the one of :mod:`centroid.refine_objective` (``J = (J_v + J_x) / 2``, Eqs. 3-5 there), to
 round-off.  What changes is where things live, following the ISDF fit:

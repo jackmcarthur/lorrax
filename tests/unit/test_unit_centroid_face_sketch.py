@@ -666,7 +666,9 @@ def test_bands_kept_from_the_weight_sweep_are_the_intakes(monkeypatch):
     wfn = loader()
     keep = lambda args, w=wfn: keep_face_bands(args, w, w.symmetry(), mesh, windows=windows, deck=None)
     assert keep(SimpleNamespace(refine_sketch=None, refine_step="kernel", seed=3)) is None
-    assert keep(SimpleNamespace(seed=3)) is None                               # no --refine-step: the kernel
+    bare = keep(SimpleNamespace(seed=3))                                       # no --refine-step: the face step
+    assert bare is not None and bare.mixer is not None
+    bare.drop()
     assert keep(rule, loader(full=False)) is None                              # each process reads its own k
     assert keep(rule, loader(shuffled=True)) is None
     kept = keep(rule)

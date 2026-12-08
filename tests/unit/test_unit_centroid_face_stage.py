@@ -1,4 +1,5 @@
-"""The refinement stage on the face step (``kmeans_cli --refine coulomb --refine-step face``), end to end.
+"""The refinement stage on the face step (``kmeans_cli --refine coulomb``; ``--refine-step face`` is the default), end
+to end.
 
 ``refine_stage.prepare_refine_context`` and ``refine_selection`` run here on the synthetic crystal of
 ``tests/unit/test_unit_centroid_refine.py`` (8 k, 7 bands, C4v, an orbit-closed start of 25 points) behind a stand-in
@@ -17,8 +18,9 @@ probes on the sketched pairs and on the exact near-gap pairs), the host L-BFGS o
     descent there when it is met; the checks do not move a descent they do not end.
 (c) An evaluation of the descent never reads the exact bands; an estimate reads every k once.
 (d) The options that belong to the face step refuse without it; the memory gate of the face step is its own;
-    the descent's probes default to 4 on the face step and to the parser's 16 on the kernel.
-(e) The flags (needs the runtime: skipped where ``kmeans_cli`` cannot be imported).
+    the descent's probes default to 4 on the face step and to the kernel's adaptive count on the kernel.
+(e) The flags: the face step is the default of the parser and of arguments that carry no ``refine_step``;
+    ``--refine-step kernel`` selects the kernel; the rows of the driver say which probes an estimate was made with.
 (f) The bands kept from the weight sweep (``keep_face_bands``, the sweep's calls on its mixer, ``kept=`` of the
     context) are the intake's; the context and the stage then read nothing from the file.
 """
@@ -485,7 +487,10 @@ def test_face_options_and_its_memory_gate(monkeypatch):
             refine_stage.refine_policy(bad, wfn, _deck(), windows, t.BOX, (None, None), 25, mesh, strict=False)
     refine_stage.preflight(_args(refine_sketch="3,2,2"), wfn, _deck(), windows)
     refine_stage.preflight(_args(refine_step="kernel"), wfn, _deck(), windows)
-    assert refine_stage.refine_step(SimpleNamespace()) == "kernel" and refine_stage.refine_step(_args()) == "face"
+    # the face step is the default, also for arguments that carry no refine_step; the kernel is named
+    assert refine_stage.refine_step(SimpleNamespace()) == "face" and refine_stage.refine_step(_args()) == "face"
+    assert refine_stage.refine_step(SimpleNamespace(refine_step=None)) == "face"
+    assert refine_stage.refine_step(SimpleNamespace(refine_step="kernel")) == "kernel"
     # the descent's probes on the face step: --refine-probes when given (the parser's default is None), else 4;
     # the kernel step keeps its own adaptive count, which the face step does not touch
     count = lambda **kw: refine_stage.probe_count(SimpleNamespace(refine_step="face", **kw))
@@ -545,14 +550,39 @@ def test_face_options_and_its_memory_gate(monkeypatch):
 
 
 def test_refine_step_flags():
-    """The parser (``kmeans_cli`` builds it without starting the runtime): the defaults leave the kernel step and
-    its own probe default alone; the face options parse; unknown values and the prototype's ``--refine-q`` do not."""
+    """The parser (``kmeans_cli`` builds it without starting the runtime): the face step is the default, with
+    the rule's sketch, the route chosen by fit, no early stop and its own probe default; ``--refine-step kernel``
+    selects the kernel; the face options parse; unknown values and the prototype's ``--refine-q`` do not.  The
+    driver's rows name the probes an estimate was made with."""
     from centroid import kmeans_cli
     from centroid.refine_stage import probe_count, refine_step
     p = kmeans_cli.build_parser()
     args = p.parse_args(["16"])
-    assert (args.refine_step, args.refine_sketch, args.refine_face_route) == ("kernel", None, "auto")
-    assert args.refine_probes is None and args.refine_stop_at == 0.0 and refine_step(args) == "kernel"
+    assert (args.refine_step, args.refine_sketch, args.refine_face_route) == ("face", None, "auto")
+    assert args.refine_probes is None and args.refine_stop_at == 0.0 and refine_step(args) == "face"
+    assert probe_count(args) == 4
+    args = p.parse_args(["16", "--refine-step", "kernel"])
+    assert args.refine_step == "kernel" and refine_step(args) == "kernel" and args.refine_stop_at == 0.0
+    # the exchange error row and the start rows: validation probes on the face step, the descent's on the kernel
+    r = dict(x_near=3.21, x_near_max=7.5, x_near_bands=12)
+    face = dict(r, step="face", validation_probes=(7, 1))
+    assert kmeans_cli._estimate_source(face) == "8 validation probes"
+    assert kmeans_cli._estimate_source(r) == "probe estimate"
+    assert kmeans_cli._exchange_text(face, 5.0, 1, 1, True, False) == (
+        "3.21 meV rms (max 7.50) over k and the 12 bands within 10 eV of the gap, estimated with 8 validation "
+        "probes; 5 meV asked")
+    assert kmeans_cli._exchange_text(r, 5.0, 1, 1, True, False) == (
+        "3.21 meV rms (max 7.50) over k and the 12 bands within 10 eV of the gap, estimated from the probes; "
+        "5 meV asked")
+    help_text = p.format_help()
+    assert "at the first checked iterate" in " ".join(help_text.split())
+    assert "'face' (default)" in " ".join(help_text.split())
+    # the TIMING rows of a run whose weight sweep fed the band sink: the feature weight with its two parts
+    assert kmeans_cli.BAND_SINK_STAGES == (
+        ("wavefunction setup", "setup.wfn_io"),
+        ("feature weight", "setup.weight", (("band chunks read", "metric.load"),
+                                            ("band sink: the refinement's bands mixed", "metric.band_sink"))))
+    assert kmeans_cli.KMEANS_STAGES[0][0] == "WFN & feature weight"
     args = p.parse_args(["16", "--refine-step", "face", "--refine-sketch", "32,32,64", "--refine-face-route", "owners"])
     assert (args.refine_step, args.refine_sketch, args.refine_face_route) == ("face", "32,32,64", "owners")
     assert args.refine_probes is None and probe_count(args) == 4
@@ -806,9 +836,9 @@ def test_face_stage_behind_the_real_loader(tmp_path):
 
 
 def test_stop_at_on_the_kernel_step_runs_the_host_descent(tmp_path, monkeypatch):
-    """Without ``--refine-stop-at`` the kernel step is the device descent of the other branch and nothing of the
-    host descent runs.  With it (EXPERIMENT) the same kernel is descended on the host and the descent ends at
-    the first accepted iterate whose estimate holds; the receipt says ``tolerance``."""
+    """``--refine-step kernel``: without ``--refine-stop-at`` it is the device descent of the other branch and
+    nothing of the host descent runs.  With it (EXPERIMENT) the same kernel is descended on the host and the
+    descent ends at the first accepted iterate whose estimate holds; the receipt says ``tolerance``."""
     from centroid import refine_descent, refine_stage
     from centroid.refine_stage import prepare_refine_context, refine_selection
     wfn, sym, deck, fft, mesh, group, rows = _hsuite_h2(tmp_path)
@@ -816,7 +846,8 @@ def test_stop_at_on_the_kernel_step_runs_the_host_descent(tmp_path, monkeypatch)
     log = SimpleNamespace(info=lambda s: None)
     kw = dict(group=group, windows=windows, deck=deck, mesh=mesh, log=log)
     args = lambda **over: SimpleNamespace(**dict(dict(density_mode="scalar", refine="auto", refine_probes=16,
-                                                      refine_iterations=200, seed=42, tolerance=5.0), **over))
+                                                      refine_iterations=200, seed=42, tolerance=5.0,
+                                                      refine_step="kernel"), **over))
     calls = dict(device=0, host=0)
     real_device, real_host = refine_descent.refine_points_device, refine_descent.refine_points
 

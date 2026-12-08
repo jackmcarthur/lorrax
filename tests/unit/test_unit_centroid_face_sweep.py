@@ -1,13 +1,13 @@
 """The weight sweep of the sampling stage shows its band chunks to the face step's mixer, on the real loader.
 
-``sampling_metric.build_feature_metric_diagonal(band_sink=...)`` (EXPERIMENT, ``kmeans_cli --refine-step face``)
+``sampling_metric.build_feature_metric_diagonal(band_sink=...)`` (the face step, the default of ``kmeans_cli``)
 runs here on the hsuite fixture (9 raw k rows, 9 bands, two spinor components) behind a real ``WfnLoader`` (eager
 backend) on an emulated 2 x 2 mesh in one process, with the sweep's own chunk plan (one k chunk, one load per band
 segment: bands [0, 3), [3, 5), [5, 9) on this file) and with a plan of 3 k and 2 bands per load.
 
 (a) The sink changes nothing of the sweep: with and without it the loads are the same calls in the same order,
     and the weight and the two window densities are the same bit for bit.  Without the argument no sink code
-    runs (the function's default), which is every run but ``--refine-step face``.
+    runs (the function's default): every run without refinement, and ``--refine-step kernel``.
 (b) The bands a ``refine_sketch.ChunkMixer`` forms from the sweep's chunks are the bands the intake's own read
     of the file returns (``mix_band_chunks`` on the loader's band-sharded read of the raw rows), and the host
     product of the mixing rows with the bands; the window of the refinement lies inside the sweep's bands.
@@ -16,6 +16,8 @@ segment: bands [0, 3), [3, 5), [5, 9) on this file) and with a plan of 3 k and 2
 (d) The kernel step's stash of the whole window (``retain_psi_out``) and the sink exclude each other; the stash
     alone is made as before.
 (e) The driver's own call of the sweep (``kmeans_cli._resolve_weight``) hands the sink through.
+(f) The TIMING table of such a run shows the feature weight with its two parts, the band chunks read and the band
+    sink (``kmeans_cli.BAND_SINK_STAGES`` on the sweep's own timing sections).
 """
 from __future__ import annotations
 
@@ -141,7 +143,8 @@ def test_the_drivers_weight_call_hands_the_sink_to_the_sweep(tmp_path, monkeypat
     chain.ensure_auto_refine_deck(tmp_path / "h2")
     monkeypatch.chdir(tmp_path / "h2")
     stage = {name: argv for name, _, argv in chain.STAGES}["kmeans_auto_refine"]
-    args = cli.build_parser().parse_args(list(stage) + ["--refine-step", "face"])
+    args = cli.build_parser().parse_args(list(stage))        # the stage's own arguments: the face step by default
+    assert args.refine_step == "face"
     cli._load_deps()
     args.sigma_ncond = None
     args.sigma_deck, wfn_path = cli._resolve_deck(args)
@@ -174,6 +177,21 @@ def test_the_drivers_weight_call_hands_the_sink_to_the_sweep(tmp_path, monkeypat
         assert fed[3] == plain[3] == occupied
         got = mixer.result()
         assert mixer.declined is None and got.shape == (nk, rows.shape[0], ns, ng) and np.abs(got).max() > 1e-3
+        # (f) the sweep timed its reads and the sink under the names the driver's TIMING rows read
+        from common import timing
+        from runtime.run_session import RunSession
+        from types import SimpleNamespace
+        assert {"metric.load", "metric.band_sink"} <= {str(r["name"]) for r in timing.records()}
+        with timing.section("setup.weight"):
+            weight(band_sink=ChunkMixer(rows, h0, nk, ns, ng, mesh))
+        stages = list(cli.BAND_SINK_STAGES) + list(cli.KMEANS_STAGES[1:])
+        table = RunSession.stage_rows(SimpleNamespace(_stages=stages, prefix="kmeans", debug=True))
+        assert [(r[0], r[3]) for r in table[1:5]] == [
+            ("wavefunction setup", 0), ("feature weight", 0), ("band chunks read", 1),
+            ("band sink: the refinement's bands mixed", 1)]
+        seconds = {r[0]: r[1] for r in table}
+        assert seconds["feature weight"] > 0.0 and seconds["band sink: the refinement's bands mixed"] > 0.0
+        assert seconds["band chunks read"] > 0.0
         with pytest.raises(ValueError, match="exclude each other"):
             weight(band_sink=ChunkMixer(rows, h0, nk, ns, ng, mesh), psi_stash={})
         stash = {}
