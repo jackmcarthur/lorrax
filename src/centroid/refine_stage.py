@@ -374,6 +374,180 @@ def is_bispinor(deck) -> bool:
     return value is True or str(value).strip().lower() in ("true", "1", "yes", ".true.")
 
 
+# ── EXPERIMENT, the face step: the band sketch, the wavefunction intake, where the orbitals come from ───────────────
+FACE_NUFFT = (4, 1.5)           # orbital interpolation: kernel half-width (8 points per axis) and oversampling
+FACE_GRID_FRACTION = 0.45       # share of a card the interpolation grids may fill
+FACE_GRID_MIN_PW = 20000        # grids only when a k has at least this many plane waves
+
+
+@dataclass
+class FaceBands:
+    """What the face step runs on: the band axis of the descent and the exact bands of the estimate.
+
+    ``carried (n_k, n_sketch + n_exact, n_s, n_G)`` host complex128 on every process: the sketched bands
+    (``refine_sketch.sketch_plan``: left block, occupied block, empty block) followed by the exact bands the
+    exchange-error estimate needs (``refine_sketch.exact_window``: the whole left window and the occupied right
+    bands).  ``read_sketch`` / ``read_exact``: ``k -> (n_band, n_s, n_G)`` views of it.  ``left``, ``right``,
+    ``n_occ``: the windows on the sketched band axis; ``left_e``, ``right_e`` (the occupied right bands),
+    ``n_occ_e``: the windows of the exact pairs on the exact band axis.  ``sizes``: the ``(K_L, K_O, K_V)`` asked
+    and ``by_rule`` whether the rule chose them; ``blocks``: per block ``(bands, kept, exact?)``; ``intake``: how
+    the bands were read (one phrase for the log).
+    """
+    carried: np.ndarray | None
+    read_sketch: object
+    read_exact: object
+    left: tuple
+    right: tuple
+    n_occ: int
+    left_e: tuple
+    right_e: tuple
+    n_occ_e: int
+    sizes: tuple
+    by_rule: bool
+    blocks: tuple
+    intake: str
+
+    @property
+    def n_sketch(self) -> int:
+        return max(int(self.left[1]), int(self.right[1]))
+
+    @property
+    def n_exact(self) -> int:
+        return max(int(self.left_e[1]), int(self.right_e[1]))
+
+    def text(self) -> str:
+        """The ``[refine] band sketch`` line."""
+        before, after = [b[0] for b in self.blocks], [b[1] for b in self.blocks]
+        kinds = "/".join("exact" if b[2] else "random combinations" for b in self.blocks)
+        sizes = ",".join(str(int(v)) for v in self.sizes)
+        return ("  [refine] band sketch: left, occupied and empty blocks of "
+                f"{before[0]}, {before[1]} and {before[2]} bands as {after[0]}, {after[1]} and {after[2]} ({kinds}; "
+                f"sizes {sizes} {'by the rule' if self.by_rule else 'from --refine-sketch'}); {self.n_sketch} bands "
+                f"in the descent, every k and q with unit weight, no symmetry reduction; the estimate on "
+                f"{self.n_exact} exact bands; read as {self.intake}")
+
+
+def file_holds_full_grid(wfn, sym, kvecs_full, cells_full) -> bool:
+    """Whether the file stores every k of the full grid as the refinement uses it, so that raw rows can be read
+    band-sharded without unfolding: as many rows as full-zone k, every full-zone k its own row under the first
+    (identity) operation, and the raw rows' k and G lists equal to the full-zone ones slot by slot.
+
+    ``kvecs_full (n_k, 3)`` and ``cells_full (n_k, n_G)``: ``wfn.kvecs`` and ``wfn.box_index`` of ``"full_bz"``.
+    """
+    irr, op = getattr(sym, "irr_idx_k", None), getattr(sym, "sym_idx_k", None)
+    nk = int(len(kvecs_full))
+    if irr is None or op is None or int(getattr(wfn, "nkpts", -1)) != nk:
+        return False
+    if not (np.array_equal(np.asarray(irr, dtype=np.int64), np.arange(nk))
+            and np.all(np.asarray(op, dtype=np.int64) == 0)):
+        return False
+    from wfn_loader import IBZRows
+    raw = IBZRows(tuple(range(nk)))
+    return bool(np.array_equal(np.asarray(wfn.kvecs(k=raw)), np.asarray(kvecs_full))
+                and np.array_equal(np.asarray(wfn.box_index(k=raw)), np.asarray(cells_full)))
+
+
+def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
+    """``wfn.load_process_local`` to the host, its single-device copy freed at once."""
+    arr = wfn.load_process_local(bands=bands, k=k)
+    out = np.array(arr, dtype=np.complex128, copy=True)
+    if hasattr(arr, "delete"):
+        try:
+            arr.delete()
+        except Exception:                                                  # an array already freed, or a host array
+            pass
+    return out
+
+
+def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kvecs_full, cells, n_points) -> FaceBands:
+    """Sketch the band windows and read the carried bands (``refine_sketch``) for the face step.
+
+    ``hull = (h0, h1)`` the band hull of the windows in the file; ``left_rel``, ``right_rel``, ``n_occ_rel`` the
+    windows and the occupied count relative to ``h0``; ``kvecs_full``, ``cells`` as :func:`file_holds_full_grid`;
+    ``n_points`` the point count the rule sizes the sketch for.  The sizes are the rule's
+    (``refine_sketch.default_sketch``) unless ``--refine-sketch L,O,V`` names them.
+
+    Intake, never the whole window on a process:
+    * a file that holds the full grid: band chunks read band-sharded on the devices
+      (``wfn.load(..., sharding=band_sphere_spec())`` of raw rows) and mixed there (``mix_band_chunks``);
+    * a file that needs unfolding: each process reads the window of its own k, one k at a time
+      (``wfn.load_process_local``, unfolded by the loader), mixes it on its device, and the carried bands cross
+      between processes on the devices (``spread_mixed``).
+    """
+    from .refine_sketch import (carried_rows, default_sketch, exact_window, mix_band_chunks, parse_sketch,
+                                sketch_plan, spread_mixed)
+
+    h0, h1 = (int(v) for v in hull)
+    nk = int(len(kvecs_full))
+    asked = parse_sketch(getattr(args, "refine_sketch", None))
+    sizes = default_sketch(int(n_points), nk) if asked is None else asked
+    blocks, left, right, n_occ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=int(args.seed))
+    e0, e1 = exact_window(left_rel, right_rel, n_occ_rel)
+    (l0, l1), (r0, r1) = (int(v) for v in left_rel), (int(v) for v in right_rel)
+    o1 = min(max(int(n_occ_rel), r0), r1)
+    ns, ng = int(wfn.nspinor), int(wfn.ngkmax)
+    if file_holds_full_grid(wfn, sym, kvecs_full, cells):
+        from common.wfn_layout import band_sphere_spec
+        from wfn_loader import IBZRows
+        spec = band_sphere_spec()
+
+        def load(lo, hi, rows):
+            return wfn.load(bands=(int(lo), int(hi)), k=IBZRows(tuple(int(r) for r in rows)), sharding=spec)
+
+        carried = mix_band_chunks(load, carried_rows(blocks, h1 - h0, (e0, e1)), h0, range(nk), ns, ng, mesh)
+        intake = "band-sharded chunks of the file, mixed on the devices"
+    else:
+        def load_k(k):
+            return _load_host_free_dev(wfn, bands=(h0, h1), k=[int(k)])[0]
+
+        carried = spread_mixed(load_k, blocks, (e0, e1), nk, (h1 - h0, ns, ng), mesh)
+        intake = "each process the window of its own k (unfolded by the loader), mixed on its device"
+    n_sk = max(int(left[1]), int(right[1]))
+
+    def read_sketch(k):
+        return carried[int(k), :n_sk]
+
+    def read_exact(k):
+        return carried[int(k), n_sk:]
+
+    summary = tuple((hi - lo, (hi - lo) if mix is None else int(mix.shape[0]), mix is None)
+                    for lo, hi, mix in blocks)
+    return FaceBands(carried=carried, read_sketch=read_sketch, read_exact=read_exact, left=left, right=right,
+                     n_occ=int(n_occ), left_e=(l0 - e0, l1 - e0), right_e=(r0 - e0, o1 - e0) if o1 > r0 else (0, 0),
+                     n_occ_e=(o1 - e0) if o1 > r0 else 0, sizes=tuple(int(v) for v in sizes),
+                     by_rule=asked is None, blocks=summary, intake=intake)
+
+
+def orbital_route(live, miller, n_bands: int, n_s: int, n_dev: int, limit_bytes: float):
+    """Where the face step takes the orbitals at the points from: ``(orbitals, text)``.
+
+    Interpolated from grids built once (``FACE_NUFFT``: kernel half-width 4, oversampling 1.5) when a k has at
+    least ``FACE_GRID_MIN_PW`` plane waves and the grids of ``n_bands`` bands (the sketched and the exact ones)
+    fit ``FACE_GRID_FRACTION`` of a card (``limit_bytes``); else the plane-wave sum, sharded over k.
+    ``orbitals`` is the argument of ``refine_face.value_and_grad_face``; ``text`` the log line.
+    """
+    from . import es_nufft as en
+    from .refine_face import grid_bytes_per_device
+    from .refine_objective import _g_bounds_from_miller
+
+    w, sigma = FACE_NUFFT
+    live = np.asarray(live, dtype=bool)
+    safe = np.where(live[..., None], np.asarray(miller, dtype=np.int32), np.int32(0))
+    g_bounds = _g_bounds_from_miller(safe, live)
+    n_pw = int(live.sum(axis=1).max()) if live.size else 0
+    per_dev = grid_bytes_per_device(len(live), int(n_bands) * int(n_s), g_bounds, n_dev, w, sigma)
+    allowed = FACE_GRID_FRACTION * float(limit_bytes)
+    grid = tuple(int(v) for v in en.oversampled_grid(g_bounds, w=w, sigma=sigma))
+    sizes = (f"kernel {2 * w} per axis, oversampling {sigma:g}, grid {grid}, {per_dev / 2.0 ** 30:.1f} GiB per "
+             f"device against {allowed / 2.0 ** 30:.1f} allowed")
+    if n_pw >= FACE_GRID_MIN_PW and per_dev <= allowed:
+        return (int(w), float(sigma)), f"  [refine] orbitals at the points: interpolated from grids built once; {sizes}"
+    why = (f"at most {n_pw} plane waves per k, fewer than {FACE_GRID_MIN_PW}" if n_pw < FACE_GRID_MIN_PW
+           else "the grids do NOT fit")
+    return "direct", (f"  [refine] orbitals at the points: plane-wave sum at every evaluation, sharded over k "
+                      f"({why}); {sizes}")
+
+
 def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, strict: bool):
     """Whether the refinement runs: ``(True, None)``, or ``(False, reason)`` for ``--refine auto``.
 
