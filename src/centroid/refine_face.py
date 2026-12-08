@@ -240,6 +240,18 @@ def _q_program(mesh, left, right, n_occ: int, n_log: int, ridge_rel: float, fact
 
 
 # ── tables of one problem on one mesh ────────────────────────────────────────────────────────────────────────────────
+def _on_this_process(a, mesh) -> np.ndarray:
+    """A host copy of ``a`` on every process: a numpy array as it is; a device array that spans the processes is
+    brought to every device first (one all-gather) unless it is already replicated."""
+    if not isinstance(a, jax.Array):
+        return np.asarray(a)
+    if getattr(a, "is_fully_addressable", True):
+        return np.asarray(a)
+    if not getattr(a.sharding, "is_fully_replicated", False):
+        a = _everywhere(mesh)(a)
+    return np.asarray(a.addressable_data(0))
+
+
 def _tables(problem: RefineProblem, mesh, n_log: int, orbitals):
     from distrib_la import batch_layout
 
@@ -252,7 +264,7 @@ def _tables(problem: RefineProblem, mesh, n_log: int, orbitals):
     (l0, l1), (r0, r1) = (int(v) for v in problem.left), (int(v) for v in problem.right)
     no = max(0, min(int(problem.n_occ), r1) - r0)
     kq = np.asarray(problem.kq, dtype=np.int32)
-    c = np.asarray(jax.device_get(problem.couplings), dtype=np.complex128)           # (n_q, P, n_k, L, B)
+    c = np.asarray(_on_this_process(problem.couplings, mesh), dtype=np.complex128)   # (n_q, P, n_k, L, B)
     w = np.asarray(problem.q_weight, dtype=np.float64)
     norm_v = float(np.sum(w * np.sum(np.abs(c) ** 2, axis=(1, 2, 3, 4))))
     norm_x = float(np.sum(w * np.sum(np.abs(c[..., :no]) ** 2, axis=(1, 2, 3, 4)))) if no > 0 else 0.0
