@@ -11,7 +11,11 @@ comes from low-rank contractions.  On the synthetic crystal of ``tests/test_cent
     and from interpolation grids of 16 points per axis;
 (b) the Gram stack rebuilt per q (the route taken when the tiles of every k do not fit a card) is the stack
     built once;
-(c) the refusals of the step fire by name.
+(c) the refusals of the step fire by name;
+(d) the per-band exchange sums ``RefineValue.band_caps`` of the face step, computed on the q owners for a second
+    set of EXACT pairs with the fit coefficients the step already has, equal the kernel's (1e-10) when the
+    descent's band axis is the original one, with the exact bands behind the same reader or behind their own,
+    with unit q weights and with star multiplicities; ``refine_stage.exchange_score`` of both agrees.
 """
 from __future__ import annotations
 
@@ -44,7 +48,7 @@ def test_face_step_is_the_kernels_objective():
             got = value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=orbitals)
             np.testing.assert_allclose([got.value, got.j_v, got.j_x], [ref.value, ref.j_v, ref.j_x], rtol=1e-11,
                                        err_msg=f"mesh {shape}, orbitals {orbitals}")
-            assert got.grad.shape == rows.shape
+            assert got.grad.shape == rows.shape and got.band_caps is None
             assert np.linalg.norm(got.grad - ref.grad) < 1e-10 * np.linalg.norm(ref.grad), (shape, orbitals)
         assert refine_face._STATE["last_route"] == ("owners", False)
         refine_face.release()
@@ -85,3 +89,62 @@ def test_face_refusals_fire_by_name(monkeypatch):
     with pytest.raises(ValueError, match="GATE refine_face_grids"):
         rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0))
     rf.release()
+
+
+def _same_score(got_caps, ref_caps, n_q):
+    from centroid.refine_stage import exchange_score
+    near = np.arange(ref_caps.shape[1]) >= 2                               # any fixed choice of "near" bands
+    a = exchange_score(got_caps, near, q_weight_sum=float(n_q))
+    b = exchange_score(ref_caps, near, q_weight_sum=float(n_q))
+    for name in ("near_rms", "near_max", "near_kmean", "all_rms", "near_resid", "near_sx"):
+        assert abs(a[name] - b[name]) <= 1e-9 * abs(b[name]) + 1e-12, name
+    assert a["near_bands"] == b["near_bands"]
+    np.testing.assert_allclose(a["signed"], b["signed"], rtol=1e-9, atol=1e-9 * np.abs(b["signed"]).max())
+
+
+def test_band_caps_of_the_face_step_are_the_kernels():
+    from centroid import refine_face
+    from centroid.refine_face import value_and_grad_face
+    from centroid.refine_objective import value_and_grad
+    t, problem, rows, ref = _reference()
+    s = t._system()
+    no = t.N_OCC - t.RIGHT[0]
+    tiny = 1e-12 * ref.band_caps[..., 0].max()
+    assert ref.band_caps.shape == (len(s.kpts), t.LEFT[1] - t.LEFT[0], 3)
+    # the exact pairs as a second problem on the same probes: left window x occupied right bands ...
+    exact = problem._replace(right=(t.RIGHT[0], t.N_OCC),
+                             couplings=np.ascontiguousarray(problem.couplings[..., :no]))
+    # ... behind the reader of the descent, or behind their own (a second orbital source)
+    own = exact._replace(read_psi_G=lambda k: s.psi[int(k)].copy())
+    # one q per star with multiplicities on a closed set: q weights other than one, a padded q on four devices
+    probe_miller, xi = t.complete_probes()
+    reps, mult = t._stars()
+    star = t._problem(t.brute_couplings(xi[reps], probe_miller, reps), reps, mult)
+    star_exact = star._replace(right=(t.RIGHT[0], t.N_OCC),
+                               couplings=np.ascontiguousarray(star.couplings[..., :no]))
+    closed, _ = t._orbits([tuple(int(x) * (t.FINE[0] // t.BOX[0]) + d for x, d in zip(rep, (0, 0, 7)))
+                           for rep in t.REPS_BOX], t.FINE)
+    star_ref = value_and_grad(star, closed, t.FINE, mesh=t._mesh((1, 1)), use_nufft_psi=False, ibz=False)
+    for shape in ((1, 1), (2, 2), (3, 1)):
+        mesh = t._mesh(shape)
+        for orbitals in ("direct", (8, 2.0)):
+            for ex in (exact, own):
+                got = value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=orbitals, exact=ex)
+                assert got.band_caps.shape == ref.band_caps.shape
+                np.testing.assert_allclose(got.band_caps, ref.band_caps, rtol=1e-10, atol=tiny,
+                                           err_msg=f"mesh {shape}, orbitals {orbitals}")
+                np.testing.assert_allclose([got.value, got.j_v, got.j_x], [ref.value, ref.j_v, ref.j_x], rtol=1e-11)
+                _same_score(got.band_caps, ref.band_caps, len(problem.kq))
+            refine_face.release()
+        got = value_and_grad_face(star, closed, t.FINE, mesh=mesh, exact=star_exact)
+        np.testing.assert_allclose(got.band_caps, star_ref.band_caps, rtol=1e-10, atol=tiny)
+        assert abs(got.value - star_ref.value) < 1e-11 * star_ref.value
+        # no occupied right band: zeros, as the kernel
+        none = value_and_grad_face(problem, rows, t.FINE, mesh=mesh, exact=exact._replace(n_occ=t.RIGHT[0]))
+        assert none.band_caps.shape == ref.band_caps.shape and not np.any(none.band_caps)
+        refine_face.release()
+    # the columns are the kernel's: col0 - 2 col2 + col1 summed over k and the left bands is the numerator of J_x
+    t0, t1, t2 = (ref.band_caps[..., i] for i in range(3))
+    np.testing.assert_allclose(np.sum(t0 - 2 * t2 + t1) / np.sum(t0), ref.j_x, rtol=1e-8)
+    with pytest.raises(ValueError, match="the exact pairs must use the q and k of the problem"):
+        value_and_grad_face(problem, rows, t.FINE, mesh=t._mesh((1, 1)), exact=star_exact)

@@ -69,10 +69,10 @@ def _padded_extent(n: int, mesh) -> int:
 
 
 # ── orbitals at the points ───────────────────────────────────────────────────────────────────────────────────────────
-def _x_direct_program(mesh):
+def _x_direct_program(mesh, grad: bool = True):
     """``X (nk_pad, n_b, n_s, N)`` and ``dX/du (nk_pad, 3, n_b, n_s, N)`` by the plane-wave sum, k-sharded: every
-    device sums the plane waves of its own k."""
-    key = ("x_direct", mesh)
+    device sums the plane waves of its own k.  ``grad=False``: the values alone."""
+    key = ("x_direct", mesh, bool(grad))
     if key not in _PROGRAMS:
         axes = tuple(mesh.axis_names)
 
@@ -84,37 +84,42 @@ def _x_direct_program(mesh):
                 nb, ns, ng = c.shape
                 c2 = c.reshape(nb * ns, ng)
                 val = (c2 @ ph).reshape(nb, ns, -1)
+                if not grad:
+                    return val
                 dval = jnp.stack([((c2 * ((2j * jnp.pi) * gk[:, d])[None, :]) @ ph).reshape(nb, ns, -1)
                                   for d in range(3)], axis=0)
                 return val, dval
             return lax.map(one_k, (psi, miller, live, kpts))
         _PROGRAMS[key] = jax.jit(shard_map(local, mesh=mesh, in_specs=(P(axes),) * 4 + (P(),),
-                                           out_specs=(P(axes), P(axes)), check_vma=False))
+                                           out_specs=(P(axes), P(axes)) if grad else P(axes), check_vma=False))
     return _PROGRAMS[key]
 
 
-def _x_grid_program(mesh, w: int, sigma: float, chunk_bytes: int):
+def _x_grid_program(mesh, w: int, sigma: float, chunk_bytes: int, grad: bool = True):
     """The same from grids built once (k-sharded ``U (nk_pad, N1, N2, N3, C)``): k-sharded ``X (nk_pad, C, N)``
-    and ``dX (nk_pad, 3, C, N)``, ``C = n_b n_s``."""
-    key = ("x_grid", mesh, int(w), float(sigma), int(chunk_bytes))
+    and ``dX (nk_pad, 3, C, N)``, ``C = n_b n_s``.  ``grad=False``: the values alone."""
+    key = ("x_grid", mesh, int(w), float(sigma), int(chunk_bytes), bool(grad))
     if key not in _PROGRAMS:
         axes = tuple(mesh.axis_names)
         beta = _en.default_beta(int(w), float(sigma))
 
         def local(u_grid, kpts, u):
-            weights = _en.prepare_eval_weights(u, u_grid.shape[1:4], w=int(w), beta=beta, need_grad=True)
+            weights = _en.prepare_eval_weights(u, u_grid.shape[1:4], w=int(w), beta=beta, need_grad=bool(grad))
 
             def one_k(a):
                 u_k, kv = a
+                ek = jnp.exp((2j * jnp.pi) * (u @ kv))                               # (N,)
+                if not grad:
+                    return _en.eval_nufft(u_k, u, w=int(w), beta=beta, chunk_bytes=chunk_bytes,
+                                          weights=weights) * ek[None, :]             # (C, N)
                 val, dval = _en.eval_and_grad_nufft(u_k, u, w=int(w), beta=beta, chunk_bytes=chunk_bytes,
                                                     weights=weights)                # (C, N), (3, C, N)
-                ek = jnp.exp((2j * jnp.pi) * (u @ kv))                               # (N,)
                 x = val * ek[None, :]
                 dx = dval * ek[None, None, :] + (2j * jnp.pi) * kv[:, None, None] * x[None]
                 return x, dx
             return lax.map(one_k, (u_grid, kpts))
         _PROGRAMS[key] = jax.jit(shard_map(local, mesh=mesh, in_specs=(P(axes), P(axes), P()),
-                                           out_specs=(P(axes), P(axes)), check_vma=False))
+                                           out_specs=(P(axes), P(axes)) if grad else P(axes), check_vma=False))
     return _PROGRAMS[key]
 
 
@@ -227,14 +232,21 @@ def _orbital_source(problem: RefineProblem, mesh, orbitals) -> dict:
     return out
 
 
-def _orbitals_at(src: dict, u, n_log: int, mesh, orbitals, chunk_bytes: int):
-    """``X (n_k, n_b, n_s, N)`` and ``dX/du (n_k, 3, n_b, n_s, N)`` at ``u (N, 3)``, on every device."""
+def _orbitals_at(src: dict, u, n_log: int, mesh, orbitals, chunk_bytes: int, grad: bool = True):
+    """``X (n_k, n_b, n_s, N)`` and ``dX/du (n_k, 3, n_b, n_s, N)`` at ``u (N, 3)``, on every device
+    (``grad=False``: ``X`` and ``None``)."""
     nk, nb, ns = src["nk"], src["nb"], src["ns"]
     if orbitals == "direct":
-        x_k, dx_k = _x_direct_program(mesh)(src["psi"], src["miller"], src["live"], src["kpts"], u)
+        out = _x_direct_program(mesh, grad)(src["psi"], src["miller"], src["live"], src["kpts"], u)
+        if not grad:
+            return _everywhere(mesh)(out)[:nk], None
+        x_k, dx_k = out
         return _everywhere(mesh)(x_k)[:nk], _everywhere(mesh)(dx_k)[:nk]
     w_k, sigma = orbitals
-    x_k, dx_k = _x_grid_program(mesh, int(w_k), float(sigma), int(chunk_bytes))(src["u_grid"], src["kpts"], u)
+    out = _x_grid_program(mesh, int(w_k), float(sigma), int(chunk_bytes), grad)(src["u_grid"], src["kpts"], u)
+    if not grad:
+        return _everywhere(mesh)(out)[:nk].reshape(nk, nb, ns, n_log), None
+    x_k, dx_k = out
     x_k, dx_k = _everywhere(mesh)(x_k), _everywhere(mesh)(dx_k)
     return x_k[:nk].reshape(nk, nb, ns, n_log), dx_k[:nk].reshape(nk, 3, nb, ns, n_log)
 
@@ -358,13 +370,64 @@ def _q_program(mesh, left, right, n_occ: int, n_log: int, ridge_rel: float, fact
         if n_dev > 1:
             gx = ordered_psum(gx, axes)
             caps = ordered_psum(caps, axes)
-        return caps, gx
+        return caps, gx, a_b
 
     by_q = P(axes)
     fn = jax.jit(shard_map(local, mesh=mesh,
                            in_specs=(P(), P(axes, None, None), P(axes, None), P(axes, None, None, None, None),
                                      by_q, by_q, by_q),
-                           out_specs=(P(), P()), check_vma=False))
+                           out_specs=(P(), P(), P(axes, None, None)), check_vma=False))
+    _PROGRAMS[key] = fn
+    return fn
+
+
+def _caps_program(mesh, left, occ):
+    """The exchange sums of the EXACT pairs by k and left band, ``(n_k, L, 3) float64``: the definition, the
+    weights and the shape of ``refine_objective._band_caps`` summed over q (``RefineValue.band_caps``).
+
+    ``x_e (n_k, n_e, n_s, N)`` the exact bands at the points (replicated), ``left`` and ``occ`` the left window
+    and the occupied right bands on its band axis; ``a_b (n_q', N, P)`` the fit coefficients ``a = (G + lam)^-1
+    b`` of the q owners (of the sketched problem when the descent is sketched); ``c_b (n_q', P, n_k, L, n_o)`` the
+    couplings of the exact pairs for the same probes; ``w_b (n_q',)`` the q weights (0 on a padded q).  With
+    ``C[mu; k, m, n] = sum_s conj(x_m,k(s, mu)) x_n,k+q(s, mu)`` the fitted couplings are ``c^[k, m, n, p] =
+    sum_mu conj(C[mu; k, m, n]) a[mu, p]``; the columns are, summed over q (weights), the occupied ``n`` and the
+    probes: ``sum |c|^2``, ``sum |c^|^2``, ``Re sum conj(c) c^``.  Computed on the q owners, k by k (one
+    ``(L P, n_s N)`` product in memory), and summed over the devices in rank order."""
+    key = ("caps", mesh, tuple(left), tuple(occ))
+    if key in _PROGRAMS:
+        return _PROGRAMS[key]
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    (l0, l1), (o0, o1) = left, occ
+    nl, no = l1 - l0, o1 - o0
+
+    def local(x_e, a_b, kq_b, c_b, w_b):
+        ns, n = x_e.shape[2], x_e.shape[3]
+        xl = x_e[:, l0:l1]                                                           # (n_k, L, n_s, N)
+
+        def one_q(args):
+            a, kq_row, c_q, w = args                                                 # (N, P), (n_k,), (P, n_k, L, n_o)
+            a_t = a.T                                                                # (P, N)
+            npr = a_t.shape[0]
+
+            def one_k(kargs):
+                xl_k, kp, c_k = kargs                                                # (L, n_s, N), (), (L, P, n_o)
+                xo = x_e[kp, o0:o1]                                                  # (n_o, n_s, N) at k + q
+                y = (xl_k[:, None, :, :] * a_t[None, :, None, :]).reshape(nl * npr, ns * n)
+                c_hat = (y @ jnp.conj(xo).reshape(no, ns * n).T).reshape(nl, npr, no)
+                t0 = jnp.sum(jnp.abs(c_k) ** 2, axis=(1, 2))
+                t1 = jnp.sum(jnp.abs(c_hat) ** 2, axis=(1, 2))
+                t2 = jnp.sum(jnp.real(jnp.conj(c_k) * c_hat), axis=(1, 2))
+                return jnp.stack([t0, t1, t2], axis=1)                               # (L, 3)
+            return w * lax.map(one_k, (xl, kq_row, jnp.transpose(c_q, (1, 2, 0, 3))))
+
+        caps = jnp.sum(lax.map(one_q, (a_b, kq_b, c_b, w_b)), axis=0)                # (n_k, L, 3)
+        return ordered_psum(caps, axes) if n_dev > 1 else caps
+
+    by_q = P(axes)
+    fn = jax.jit(shard_map(local, mesh=mesh,
+                           in_specs=(P(), P(axes, None, None), P(axes, None), P(axes, None, None, None, None), by_q),
+                           out_specs=P(), check_vma=False))
     _PROGRAMS[key] = fn
     return fn
 
@@ -416,6 +479,45 @@ def _q_tables(problem: RefineProblem, mesh, n_log: int) -> dict:
     return out
 
 
+def _occupied_window(problem: RefineProblem) -> tuple[int, int]:
+    """The occupied right bands of ``problem`` on its band axis, half-open (empty when there is none)."""
+    r0, r1 = (int(v) for v in problem.right)
+    return r0, min(max(int(problem.n_occ), r0), r1)
+
+
+def _caps_tables(exact: RefineProblem, mesh) -> dict:
+    """The exact pairs of the estimate in the batch layout of their q owners (1 slot): ``kq_b``, the couplings
+    of the occupied right bands ``c_b (n_q', P, n_k, L, n_o)`` and the q weights ``w_b``."""
+    from distrib_la import batch_layout
+
+    key = (id(exact.couplings), id(exact.kq), mesh)
+    hit = _STATE.get("caps_tables")
+    if hit is not None and hit[0] == key and hit[1] is exact.couplings:
+        return hit[2]
+    rep = NamedSharding(mesh, P())
+    put = lambda a: device_put_process_local(np.ascontiguousarray(a), rep)
+    o0, o1 = _occupied_window(exact)
+    c = np.asarray(_on_this_process(exact.couplings, mesh), dtype=np.complex128)[..., :o1 - o0]
+    out = dict(kq_b=batch_layout(put(np.asarray(exact.kq, dtype=np.int32)), mesh), c_b=batch_layout(put(c), mesh),
+               w_b=batch_layout(put(np.asarray(exact.q_weight, dtype=np.float64)), mesh))
+    _STATE["caps_tables"] = (key, exact.couplings, out)
+    return out
+
+
+def _band_caps(exact: RefineProblem, a_b, u, n_log: int, mesh, orbitals, chunk_bytes: int) -> np.ndarray:
+    """``RefineValue.band_caps (n_k, L, 3)`` of the exact pairs of ``exact`` for the fit coefficients ``a_b`` of
+    the q owners (:func:`_caps_program`); zeros when the right window holds no occupied band, as the kernel."""
+    l0, l1 = (int(v) for v in exact.left)
+    o0, o1 = _occupied_window(exact)
+    if o1 <= o0:
+        return np.zeros((len(np.asarray(exact.kpts)), l1 - l0, 3), dtype=np.float64)
+    t = _caps_tables(exact, mesh)
+    src = _orbital_source(exact, mesh, orbitals)
+    x_e, _ = _orbitals_at(src, u, n_log, mesh, orbitals, int(chunk_bytes), grad=False)
+    caps = _caps_program(mesh, (l0, l1), (o0, o1))(x_e, a_b, t["kq_b"], t["c_b"], t["w_b"])
+    return np.asarray(caps.addressable_data(0), dtype=np.float64)
+
+
 def device_matrix_fits(n_pad: int, mesh, fraction: float = 0.5, copies: int = 4) -> bool:
     """Whether a q owner can hold ``copies`` matrices of extent ``n_pad`` in ``fraction`` of a card."""
     return copies * 16 * int(n_pad) ** 2 <= fraction * _rank_hbm_budget_bytes(mesh)
@@ -433,16 +535,28 @@ def factor_route(n_pad: int, n_q: int, mesh, route: str = "auto") -> str:
 
 
 def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals="direct",
-                        chunk_bytes: int = 64 << 20, route: str = "auto") -> RefineValue:
+                        chunk_bytes: int = 64 << 20, route: str = "auto",
+                        exact: RefineProblem | None = None) -> RefineValue:
     """``J``, ``J_v``, ``J_x`` and ``dJ/du (N, 3)`` at ``u = rows / lattice``; the same numbers on every rank.
 
     ``orbitals``: ``"direct"`` (plane-wave sum on every device) or ``(w, sigma)`` (interpolation from grids built
     once, k-sharded).  The band axis of ``problem`` is expected to be small (the band sketch): ``X`` is replicated.
+
+    ``exact``: the pairs the exchange-error estimate is made for, as a second problem on the same k, q and
+    probes: its reader holds the EXACT bands (the whole left window and the occupied right bands), ``left`` and
+    ``right`` their windows on that band axis, ``couplings (n_q, P, n_k, L, >= n_o)`` the couplings of those
+    pairs.  When given, ``band_caps (n_k, L, 3)`` of ``RefineValue`` is returned for them with the fit
+    coefficients ``a`` of ``problem`` (:func:`_caps_program`): with ``problem`` unsketched it is the kernel's
+    ``band_caps``; with a sketched ``problem`` the fit is the sketched one and the pairs are exact.  ``None``:
+    ``band_caps`` is ``None`` and no exact band is evaluated.
     """
     from distrib_la import batch_layout
 
     rows = np.asarray(rows, dtype=np.int64)
     n_log = int(rows.shape[0])
+    if exact is not None and np.shape(exact.kq) != np.shape(problem.kq):
+        raise ValueError(f"the exact pairs must use the q and k of the problem: kq {np.shape(exact.kq)} against "
+                         f"{np.shape(problem.kq)}")
     t = _q_tables(problem, mesh, n_log)
     src = _orbital_source(problem, mesh, orbitals)
     n_q = int(np.shape(problem.kq)[0])
@@ -476,7 +590,7 @@ def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals
         g_b = batch_layout(g_face, mesh)
         g_face.delete()
     _STATE["last_route"] = (how, bool(stream))
-    caps, gx = _q_program(mesh, left, right, int(problem.n_occ), n_log, ridge, how == "mesh")(
+    caps, gx, a_b = _q_program(mesh, left, right, int(problem.n_occ), n_log, ridge, how == "mesh")(
         x, g_b, t["kq_b"], t["c_b"], t["wv_b"], t["wx_b"], t["real_b"])
     g_b.delete()
     key = ("pull", mesh)
@@ -494,4 +608,6 @@ def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals
             f"GATE refine_face_value: got J_v = {j_v!r}, J_x = {j_x!r} on the {how!r} route; want J_v between 0 "
             "and 1 (a relative residual); why: the factorization or a solve returned wrong numbers; fix: "
             "--refine-face-route owners, and report it")
-    return RefineValue(0.5 * (j_v + j_x), j_v, j_x, np.asarray(grad.addressable_data(0), dtype=np.float64))
+    band_caps = None if exact is None else _band_caps(exact, a_b, u, n_log, mesh, orbitals, int(chunk_bytes))
+    return RefineValue(0.5 * (j_v + j_x), j_v, j_x, np.asarray(grad.addressable_data(0), dtype=np.float64),
+                       band_caps)
