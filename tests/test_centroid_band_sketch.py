@@ -1,18 +1,19 @@
-"""Band sketch of the refinement's right window (centroid.refine_stage.sketch_right_bands): pure numpy.
+"""Stochastic-orbital sketch of the refinement's band blocks (centroid.refine_stage.sketch_plan / apply_sketch).
 
-The sketch replaces the bands above a kept block by random orthogonal combinations scaled so that their projector is
-an unbiased estimate of the projector on the replaced bands.  Checked here: kept bands untouched, a full-size sketch
-is a unitary mix (the projector is exact), the combinations are orthogonal with the stated norm, the trace is exact
-for any size, the mean over seeds tends to the projector, and one seed gives one sketch.
+Pure numpy.  Each of the three blocks (left window, occupied right bands, empty right bands) is replaced by random
+orthogonal combinations scaled so that the block's projector is unbiased.  Checked: the layout of the new band axis
+and its windows; a block kept exact is copied; a combination count of the block size or zero keeps it; the
+combinations are orthogonal with the stated norm and their projector has the exact trace and the right mean over
+seeds; one seed gives one sketch; the flag's parser.
 """
 import numpy as np
+import pytest
 
 
-def _psi(seed=0, n_k=2, n_band=14, n_s=2, n_g=30):
+def _psi(seed=0, n_band=40, n_s=2, n_g=64):
     rng = np.random.default_rng(seed)
-    a = rng.standard_normal((n_k, n_s * n_g, n_band)) + 1j * rng.standard_normal((n_k, n_s * n_g, n_band))
-    q = np.stack([np.linalg.qr(a[k])[0].T for k in range(n_k)])          # orthonormal bands as rows
-    return np.ascontiguousarray(q.reshape(n_k, n_band, n_s, n_g))
+    a = rng.standard_normal((n_s * n_g, n_band)) + 1j * rng.standard_normal((n_s * n_g, n_band))
+    return np.ascontiguousarray(np.linalg.qr(a)[0].T.reshape(n_band, n_s, n_g))      # orthonormal bands
 
 
 def _projector(rows):
@@ -20,26 +21,49 @@ def _projector(rows):
     return flat.T @ flat.conj()
 
 
-def test_kept_bands_untouched_and_full_sketch_is_unitary():
-    from centroid.refine_stage import sketch_right_bands
-    psi, keep = _psi(), 5
-    out = sketch_right_bands(psi, keep, 9, seed=3)                       # 9 = every replaced band
-    assert out.shape == psi.shape
-    np.testing.assert_array_equal(out[:, :keep], psi[:, :keep])
-    for k in range(psi.shape[0]):
-        np.testing.assert_allclose(_projector(out[k, keep:]), _projector(psi[k, keep:]), atol=1e-12)
-    np.testing.assert_array_equal(out, sketch_right_bands(psi, keep, 9, seed=3))
-    assert np.abs(out - sketch_right_bands(psi, keep, 9, seed=4)).max() > 1e-3
+def test_layout_windows_and_exact_blocks():
+    from centroid.refine_stage import apply_sketch, sketch_plan
+    psi = _psi()
+    left, right, n_occ = (0, 12), (0, 40), 10
+    blocks, new_left, new_right, new_occ = sketch_plan(left, right, n_occ, (0, 4, 8), seed=1)
+    assert [(lo, hi) for lo, hi, _ in blocks] == [(0, 12), (0, 10), (10, 40)]
+    assert blocks[0][2] is None and blocks[1][2].shape == (4, 10) and blocks[2][2].shape == (8, 30)
+    assert (new_left, new_right, new_occ) == ((0, 12), (12, 24), 16)
+    out = apply_sketch(psi, blocks)
+    assert out.shape == (24, 2, 64)
+    np.testing.assert_array_equal(out[:12], psi[:12])                         # the left block, exact
+    # a count of zero or of the block size keeps the block
+    same, l2, r2, o2 = sketch_plan(left, right, n_occ, (12, 0, 30), seed=1)
+    assert all(m is None for _, _, m in same) and (l2, r2, o2) == ((0, 12), (12, 52), 22)
+    np.testing.assert_array_equal(apply_sketch(psi, same), np.concatenate([psi[:12], psi[:10], psi[10:]]))
+    # one seed, one sketch; another seed, another
+    again = sketch_plan(left, right, n_occ, (0, 4, 8), seed=1)[0]
+    np.testing.assert_array_equal(again[2][2], blocks[2][2])
+    assert np.abs(sketch_plan(left, right, n_occ, (0, 4, 8), seed=2)[0][2][2] - blocks[2][2]).max() > 1e-3
 
 
-def test_sketched_projector_is_unbiased():
-    from centroid.refine_stage import sketch_right_bands
-    psi, keep, n_v, n_sk = _psi(seed=1, n_k=1, n_band=40, n_s=1, n_g=64), 8, 32, 8
-    one = sketch_right_bands(psi, keep, n_sk, seed=0)
-    assert one.shape == (1, keep + n_sk, 1, 64)
-    phi = one[0, keep:, 0]
-    np.testing.assert_allclose(phi @ phi.conj().T, (n_v / n_sk) * np.eye(n_sk), atol=1e-12)   # orthogonal, scaled
-    p_true = _projector(psi[0, keep:])
-    np.testing.assert_allclose(np.trace(_projector(one[0, keep:])).real, n_v, rtol=1e-12)     # the trace is exact
-    mean = np.mean([_projector(sketch_right_bands(psi, keep, n_sk, seed=s)[0, keep:]) for s in range(400)], axis=0)
-    assert np.abs(mean - p_true).max() < 0.05 < np.abs(_projector(one[0, keep:]) - p_true).max()
+def test_block_projectors_are_unbiased():
+    from centroid.refine_stage import apply_sketch, sketch_plan
+    psi = _psi(seed=3)
+    left, right, n_occ = (0, 12), (0, 40), 10
+    blocks, new_left, new_right, new_occ = sketch_plan(left, right, n_occ, (6, 5, 10), seed=0)
+    out = apply_sketch(psi, blocks)
+    spans = [(0, 6, psi[0:12], 12), (6, 11, psi[0:10], 10), (11, 21, psi[10:40], 30)]
+    for a, b, exact, n in spans:
+        phi = out[a:b].reshape(b - a, -1)
+        np.testing.assert_allclose(phi @ phi.conj().T, (n / (b - a)) * np.eye(b - a), atol=1e-12)
+        np.testing.assert_allclose(np.trace(_projector(out[a:b])).real, n, rtol=1e-12)     # the trace is exact
+    mean = np.mean([_projector(apply_sketch(psi, sketch_plan(left, right, n_occ, (0, 0, 10), seed=s)[0])[22:])
+                    for s in range(400)], axis=0)
+    p_true = _projector(psi[10:40])
+    one = _projector(apply_sketch(psi, sketch_plan(left, right, n_occ, (0, 0, 10), seed=0)[0])[22:])
+    assert np.abs(mean - p_true).max() < 0.05 < np.abs(one - p_true).max()
+
+
+def test_parser():
+    from centroid.refine_stage import parse_sketch
+    assert parse_sketch(None) is None and parse_sketch('') is None and parse_sketch('0,0,0') is None
+    assert parse_sketch('64,32,128') == (64, 32, 128) and parse_sketch(' 0, 0 ,96') == (0, 0, 96)
+    for bad in ('64', '1,2', '1,2,3,4', '8,-1,8'):
+        with pytest.raises(ValueError):
+            parse_sketch(bad)

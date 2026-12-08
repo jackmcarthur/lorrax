@@ -518,7 +518,7 @@ class RefineContext:
     by_q_key: dict = field(default_factory=dict)
     trs_allowed: bool = False
     ibz_table: object = None
-    band_sketch: tuple | None = None        # (bands kept exact, bands sketched, combinations) or None
+    band_sketch: tuple | None = None        # ((bands, kept) of the left, occupied and empty blocks) or None
 
     def release(self) -> None:
         """Drop cached problem couplings and host wavefunction references."""
@@ -584,31 +584,57 @@ _SHARD_HOST_WFN_BYTES = 1 << 30  # > 1 GiB WFN at P > 1 uses rank-local k/ng hos
 _SKETCH_STREAM = 4242     # offset of the generator seed of the band sketch
 
 
-def sketch_right_bands(psi, keep: int, n_sketch: int, *, seed: int) -> np.ndarray:
-    """Stochastic orbitals for the top of the band axis (EXPERIMENTAL, ``--refine-band-sketch``).
+def parse_sketch(text):
+    """``--refine-sketch L,O,V`` -> ``(L, O, V)`` non-negative ints, or ``None`` when unset or all zero."""
+    if text is None or str(text).strip() == "":
+        return None
+    parts = [int(x) for x in str(text).split(",")]
+    if len(parts) != 3 or min(parts) < 0:
+        raise ValueError(f"--refine-sketch takes three non-negative integers L,O,V; got {text!r}")
+    return tuple(parts) if any(parts) else None
 
-    ``psi (n_k, n_band, n_s, n_G) complex128``; bands ``[0, keep)`` are returned as they are, bands ``[keep, n_band)``
-    are replaced by ``n_sketch`` combinations ``phi_s = sqrt(n_v / n_sketch) sum_n conj(Q[n, s]) psi_n`` with
-    ``Q (n_v, n_sketch)`` the orthonormal columns of a complex Gaussian matrix (``n_v = n_band - keep``), the same at
-    every k.  ``E[Q Q^dag] = (n_sketch / n_v) 1``, so ``sum_s |phi_s><phi_s|`` is an unbiased estimate of the
-    projector on the replaced bands, and every quantity linear in that projector (the Gram ``C_q``, the right-hand
-    sides) keeps its expectation.  With ``n_sketch == n_v`` the combination is unitary and the objective is exact.
-    Returns ``(n_k, keep + n_sketch, n_s, n_G)``; host numpy, the same on every rank for one seed.
+
+def sketch_plan(left, right, n_occ: int, sizes, *, seed: int):
+    """Band blocks and mixing matrices of the stochastic-orbital sketch (EXPERIMENTAL, ``--refine-sketch``).
+
+    ``left``, ``right``: half-open band windows on one band axis; ``n_occ``: right bands below it are occupied;
+    ``sizes = (K_L, K_O, K_V)``.  The three blocks are the left window, the occupied right bands and the empty right
+    bands.  A block of ``n`` bands with ``0 < K < n`` is replaced by ``K`` combinations
+    ``phi_s = sqrt(n / K) sum_b conj(Q[b, s]) psi_b`` with ``Q (n, K)`` the orthonormal columns of a complex
+    Gaussian matrix, the same at every k: ``E[Q Q^dag] = (K / n) 1``, so ``sum_s |phi_s><phi_s|`` is an unbiased
+    estimate of the block's projector.  The pair Gram ``G_q = sum_k A^L_k o A^R_k+q`` is bilinear in the two
+    projectors and the right-hand sides are linear in each, so with independent blocks both keep their expectation.
+    ``K = 0`` or ``K >= n`` keeps the block as it is.
+
+    Returns ``(blocks, left', right', n_occ')``: ``blocks`` a list of ``(lo, hi, mix or None)`` in the order left,
+    occupied, empty (``mix (K, n) complex128``), and the windows of the new band axis, on which the left block comes
+    first, then the occupied block, then the empty one.  Host numpy; one seed gives one sketch on every rank.
     """
-    psi = np.asarray(psi)
-    n_k, n_band, n_s, n_g = psi.shape
-    n_v = n_band - int(keep)
-    if not 0 < int(n_sketch) <= n_v:
-        raise ValueError(f"band sketch needs 0 < K <= {n_v} replaced bands; got {n_sketch}")
+    (l0, l1), (r0, r1) = (int(v) for v in left), (int(v) for v in right)
+    o1 = min(max(int(n_occ), r0), r1)
     rng = np.random.default_rng(int(seed) + _SKETCH_STREAM)
-    g = rng.standard_normal((n_v, int(n_sketch))) + 1j * rng.standard_normal((n_v, int(n_sketch)))
-    q, _ = np.linalg.qr(g)
-    mix = np.sqrt(n_v / float(n_sketch)) * q.conj().T                    # (n_sketch, n_v)
-    out = np.empty((n_k, int(keep) + int(n_sketch), n_s, n_g), dtype=np.complex128)
-    for k in range(n_k):
-        out[k, :keep] = psi[k, :keep]
-        out[k, keep:] = np.tensordot(mix, psi[k, keep:], axes=(1, 0))
-    return out
+    blocks, counts = [], []
+    for (lo, hi), k in zip(((l0, l1), (r0, o1), (o1, r1)), sizes):
+        n = hi - lo
+        if 0 < int(k) < n:
+            g = rng.standard_normal((n, int(k))) + 1j * rng.standard_normal((n, int(k)))
+            q, _ = np.linalg.qr(g)
+            blocks.append((lo, hi, np.sqrt(n / float(k)) * q.conj().T))
+            counts.append(int(k))
+        else:
+            blocks.append((lo, hi, None))
+            counts.append(max(n, 0))
+    n_l, n_o, n_v = counts
+    return blocks, (0, n_l), (n_l, n_l + n_o + n_v), n_l + n_o
+
+
+def apply_sketch(psi_k, blocks) -> np.ndarray:
+    """``psi_k (n_band, n_s, n_G)`` of one k -> the sketched band axis ``(sum of block sizes, n_s, n_G)``."""
+    parts = []
+    for lo, hi, mix in blocks:
+        if hi > lo:
+            parts.append(psi_k[lo:hi] if mix is None else np.tensordot(mix, psi_k[lo:hi], axes=(1, 0)))
+    return np.concatenate(parts, axis=0)
 
 
 def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
@@ -792,13 +818,9 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     left_rel = (l0 - h0, l1 - h0)
     right_rel = (r0 - h0, r1 - h0)
     n_occ_rel = n_occ - h0
-    # EXPERIMENTAL band sketch: the right window above the left window and the occupied bands as random combinations
-    n_sketch = int(getattr(args, "refine_band_sketch", 0) or 0)
-    keep = max(l1, n_occ) - h0
-    use_sketch = n_sketch > 0 and r0 == h0 and r1 == h1 and 0 < keep and nb_hull - keep >= n_sketch
-    if n_sketch > 0 and not use_sketch:
-        log.info(f"  [refine] --refine-band-sketch {n_sketch} not applied: the right window must start with the left "
-                 f"one and hold at least {n_sketch} bands above band {keep + h0} (it holds {nb_hull - keep})")
+    # EXPERIMENTAL: stochastic orbitals for the left, occupied and empty band blocks (--refine-sketch L,O,V)
+    sketch_sizes = parse_sketch(getattr(args, "refine_sketch", None))
+    use_sketch = sketch_sizes is not None
 
     cells = np.asarray(wfn.box_index(k="full_bz"))
     refuse_nyquist_slots(cells, fft_grid, "kmeans_cli --refine coulomb")
@@ -881,25 +903,37 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
             and np.all(np.asarray(sym_idx_k, dtype=np.int64) == 0)
             and np.array_equal(np.asarray(preloaded_psi["parents"], dtype=np.int64), np.arange(nk_full))
         )
-        if n_dev > 1 and full_bytes > _SHARD_HOST_WFN_BYTES and not use_sketch:
+        if use_sketch:
+            # one k at a time: the host holds one k of the full window and the sketched bands of every k
+            blocks, left_rel, right_rel, n_occ_rel = sketch_plan(left_rel, right_rel, n_occ_rel, sketch_sizes,
+                                                                  seed=int(args.seed))
+            n_before = [hi - lo for lo, hi, _ in blocks]
+            n_after = [n if mix is None else int(mix.shape[0]) for (lo, hi, mix), n in zip(blocks, n_before)]
+            nb_hull = right_rel[1]
+            psi = np.empty((nk_full, nb_hull, ns_wfn, ng_wfn), dtype=np.complex128)
+            for ki in range(nk_full):
+                psi[ki] = apply_sketch(_load_host_free_dev(wfn, bands=(h0, h1), k=[ki])[0], blocks)
+            energies = None
+            log.info("  [refine] band sketch: left, occupied and empty blocks of "
+                     f"{n_before[0]}, {n_before[1]} and {n_before[2]} bands as {n_after[0]}, {n_after[1]} and "
+                     f"{n_after[2]} ({'/'.join('exact' if m is None else 'random combinations' for _, _, m in blocks)}); "
+                     f"{nb_hull} bands in the descent, every k and q")
+
+            def _read_psi_k(k):
+                return psi[int(k)]
+
+            _read_psi_k.psi_shape = (nb_hull, ns_wfn, ng_wfn)
+            read_psi_G = _read_psi_k
+        elif n_dev > 1 and full_bytes > _SHARD_HOST_WFN_BYTES:
             psi, read_psi_G = _make_sharded_full_reader(
                 wfn, nk_full, h0, h1, mesh, preloaded_psi=preloaded_psi, can_use_stash=can_use_stash)
         else:
-            if (can_use_stash and jax.process_count() == 1 and not use_sketch
+            if (can_use_stash and jax.process_count() == 1
                     and int(preloaded_psi["union_lo"]) <= h0 and h1 <= int(preloaded_psi["union_hi"])):
                 psi = _reshard_stash_to_local_host(preloaded_psi, h0, h1, mesh, "full")
                 preloaded_psi.clear()
             else:
                 psi = _load_host_free_dev(wfn, bands=(h0, h1), k="full_bz")
-            if use_sketch:
-                # every rank holds the whole file once, then only the sketched bands (the same on every rank)
-                n_virt = nb_hull - keep
-                psi = sketch_right_bands(psi, keep, n_sketch, seed=int(args.seed))
-                nb_hull = keep + n_sketch
-                right_rel = (right_rel[0], nb_hull)
-                energies = None
-                log.info(f"  [refine] band sketch: {n_virt} right-window bands above band {keep + h0} replaced by "
-                         f"{n_sketch} random orthogonal combinations; {nb_hull} bands in the descent, every k and q")
 
             def _read_psi_k(k):
                 return psi[int(k)]
@@ -933,7 +967,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
         kq_all=kq_all, q_all=q_all, probe_miller_all=probe_miller_all,
         avec=avec, sym_group=sym_group, energies=energies, k_hint=k_hint, fine=fine,
         trs_allowed=trs_allowed, ibz_table=ibz_table,
-        band_sketch=(keep, (h1 - h0) - keep, n_sketch) if use_sketch else None,
+        band_sketch=tuple(zip(n_before, n_after)) if use_sketch else None,
     )
 
 

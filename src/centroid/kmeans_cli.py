@@ -114,13 +114,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default 200). Descent stops when J fell by less "
                         "than 3%% over 5 iterates; reaching the cap first "
                         "refuses (GATE refine_not_converged).")
-    p.add_argument("--refine-band-sketch", type=int, default=0, metavar="K",
-                   help="EXPERIMENTAL. --refine coulomb on a sketch of the "
-                        "right window: the bands above the left window and "
-                        "the occupied bands are replaced by K random "
-                        "orthogonal combinations of them, scaled so that "
-                        "their projector is unbiased. 0 (default): every "
-                        "band. Every k and q is evaluated.")
+    p.add_argument("--refine-sketch", default=None, metavar="L,O,V",
+                   help="EXPERIMENTAL. --refine coulomb on stochastic "
+                        "orbitals: the left-window bands, the occupied "
+                        "right-window bands and the empty right-window bands "
+                        "are each replaced by L, O and V random orthogonal "
+                        "combinations, scaled so that each block's projector "
+                        "is unbiased (0 keeps a block exact). The cost of a "
+                        "descent step then does not depend on the band "
+                        "counts. Every k and q is evaluated. Default: every "
+                        "band.")
     p.add_argument("--refine-probes", type=int, default=16, metavar="P",
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
                         "random, 1 on the largest v_q(G) (default 16). "
