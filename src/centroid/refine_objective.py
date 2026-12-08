@@ -4339,11 +4339,14 @@ def _nufft_pack_full(problem: RefineProblem, mesh, mode: str, nk_pad: int, g_bou
             parts = []
             for k in range(k0, k1):
                 if k >= nk:
-                    parts.append(jnp.zeros(grid + (nb * ns,), jnp.complex128))
-                    continue
-                c_k = np.asarray(problem.read_psi_G(k), dtype=np.complex128)
-                c_k = np.where(live_np[k][None, None, :], c_k, 0.0).reshape(nb * ns, -1)
-                g_k = np.where(live_np[k][:, None], miller_np[k], 0)
+                    # a padding k takes the same build on zero coefficients: every process then compiles and
+                    # runs the same sequence of programs (the cross-rank compile check requires it)
+                    c_k = np.zeros((nb * ns, miller_np.shape[1]), dtype=np.complex128)
+                    g_k = np.zeros((miller_np.shape[1], 3), dtype=np.int32)
+                else:
+                    c_k = np.asarray(problem.read_psi_G(k), dtype=np.complex128)
+                    c_k = np.where(live_np[k][None, None, :], c_k, 0.0).reshape(nb * ns, -1)
+                    g_k = np.where(live_np[k][:, None], miller_np[k], 0)
                 parts.append(_en.prepare_sparse(c_k, g_k, g_bounds, w=nufft_w, sigma=nufft_sigma, beta=beta_k))
             piece = parts[0][None] if len(parts) == 1 else jnp.stack(parts)
             del parts

@@ -728,6 +728,41 @@ def descent_options(args) -> dict:
     return dict(use_nufft_psi=True, nufft_w=int(w), nufft_sigma=float(sigma), shard_mode="k")
 
 
+def _logged_descent_options(args, problem, mesh, log) -> dict:
+    opts = descent_options(args)
+    line = orbital_route_text(args, problem, mesh) if opts else ""
+    if line:
+        log.info(line)
+    return opts
+
+
+def orbital_route_text(args, problem, mesh) -> str:
+    """One log line: whether the grids of ``--refine-nufft`` fit (interpolation from grids built once) or the
+    descent falls back to an FFT of every band at every evaluation."""
+    text = getattr(args, "refine_nufft", None)
+    if text is None or str(text).strip() == "":
+        return ""
+    from . import es_nufft as en
+    from . import refine_objective as ro
+    w, sigma, fraction = str(text).split(",")
+    w, sigma = int(w), float(sigma)
+    live = np.asarray(problem.live, dtype=bool)
+    miller = np.where(live[..., None], np.asarray(problem.miller, dtype=np.int32), np.int32(0))
+    g_bounds = ro._g_bounds_from_miller(miller, live)
+    nb, ns, _ = (int(v) for v in np.shape(problem.read_psi_G(0)))
+    nk = int(len(live))
+    n_dev = int(mesh.devices.size)
+    budget = int(ro._rank_hbm_budget_bytes(mesh))
+    fits = ro._nufft_precomp_fits(nk, nb, ns, g_bounds, n_dev, "k", budget, nufft_w=w, nufft_sigma=sigma)
+    grid = en.oversampled_grid(g_bounds, w=w, sigma=sigma)
+    per_dev = -(-nk // n_dev) * en.nufft_grid_bytes(nb * ns, g_bounds, w=w, sigma=sigma) / 2.0 ** 30
+    route = ("interpolated from grids built once" if fits
+             else "grids do NOT fit: an FFT of every band at every evaluation")
+    return (f"  [refine] orbitals at the points: {route}; kernel {2 * w} per axis, oversampling {sigma:g}, grid "
+            f"{tuple(int(v) for v in grid)}, {per_dev:.1f} GiB per device against "
+            f"{float(fraction) * budget / 2.0 ** 30:.1f} allowed")
+
+
 def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
     """Call ``wfn.load_process_local`` and immediately free its single-device JAX copy after host transfer."""
     arr = wfn.load_process_local(bands=bands, k=k)
@@ -1146,7 +1181,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     res, j_v_end, j_x_end = refine_points_device_accelerated(
         problem, rows, fft_grid, Rinv, tau, ctx.avec, mesh=mesh, fine_lattice=fine,
         max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, orbit_grad=use_orbit_grad,
-        **descent_options(args))
+        **_logged_descent_options(args, problem, mesh, log))
     t_desc = time.perf_counter() - t_desc
     # every rank ran the device descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
     import hashlib
