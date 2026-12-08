@@ -1610,6 +1610,26 @@ def plane_wave_band_count(ngk, nspinor: int) -> int:
     return int(np.min(ngk)) * int(max(int(nspinor), 1))
 
 
+def _weighted_quantile_1d(values: np.ndarray, weights: np.ndarray, q: float) -> float:
+    """Exact step-CDF midpoint quantile ``0.5 * (x^- + x^+)``, invariant under IBZ/full-BZ replication."""
+    v = np.asarray(values, dtype=np.float64).ravel()
+    w = np.asarray(weights, dtype=np.float64).ravel()
+    if v.size == 0:
+        raise ValueError("_weighted_quantile_1d: empty input")
+    order = np.argsort(v, kind="mergesort")
+    vs = v[order]
+    ws = w[order]
+    total = float(np.sum(ws))
+    if not (total > 0.0):
+        return float(np.quantile(vs, q))
+    cum = np.cumsum(ws)
+    target = min(max(float(q), 0.0), 1.0) * total
+    tol = 1.0e-12 * total
+    i_lo = min(int(np.searchsorted(cum, target - tol, side="left")), vs.size - 1)
+    i_hi = min(int(np.searchsorted(cum, target + tol, side="left")), vs.size - 1)
+    return 0.5 * (float(vs[i_lo]) + float(vs[i_hi]))
+
+
 def build_band_ladder(
     *,
     enk_ry: np.ndarray,
@@ -1663,7 +1683,7 @@ def build_band_ladder(
             f"build_band_ladder: need {nk} positive k weights, got {w}")
     w = w / w.sum()
 
-    e_mean = e.mean(axis=0)
+    e_mean = w @ e
     if fit_window is None:
         lo = max(b0 + 1, int(round(0.10 * n_dft)), 1)
         fit_window = (min(lo, n_dft - 1), n_dft)
@@ -1676,7 +1696,9 @@ def build_band_ladder(
     if estar_window is None:
         estar_window = (max(1, n_dft // 2), n_dft)
     lo_s, hi_s = int(estar_window[0]), int(estar_window[1])
-    estar = float(np.median(e[:, lo_s - 1:hi_s] - e0))
+    e_sub = e[:, lo_s - 1:hi_s] - e0
+    w_sub = np.broadcast_to(w[:, None], e_sub.shape)
+    estar = _weighted_quantile_1d(e_sub, w_sub, 0.5)
     if not (estar > 0.0):
         raise ValueError(
             f"build_band_ladder: E* came out {estar}; the conditioning "

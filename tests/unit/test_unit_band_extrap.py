@@ -191,3 +191,91 @@ def test_semicore_stencil_boundary_guard_and_head_sigma_eta_consistency():
         plan_sigma_windows(
             summ, branches, omega_ry, base_eta_ry, eps=1.0e-3, scope=None,
             print_fn=lambda *_: None, omega_eta_ry=bad_eta, omega_group=grp)
+
+
+def test_ibz_vs_nosym_invariance_ladder_scissor_efermi_and_sc_reads():
+    """IBZ (weighted k-stars) and nosym (replicated full-BZ, uniform weights) must
+    agree to machine precision across build_band_ladder, scissor_above_qp,
+    _solve_smearing_host_newton_bisect, and SC tangential support reads."""
+    from bandstructure.fh_interp import scissor_above_qp
+    from common.units import RYD_TO_EV
+    from gw.band_extrapolation import build_band_ladder, fit_band_extrapolation_spectral
+    from gw.efermi import _solve_smearing_host_newton_bisect
+    from gw.qp_support import requested_reads_ev
+    from symmetry_maps import KStarMap
+
+    # 3 IBZ stars with unequal multiplicities (1, 4, 7) -> nk_full = 12.
+    mult = np.array([1, 4, 7], dtype=np.int64)
+    irr_idx = np.repeat(np.arange(len(mult), dtype=np.int32), mult)
+    sym_idx = np.zeros_like(irr_idx)
+    ks = KStarMap(irr_idx, sym_idx, n_sym_spatial=1)
+    w_ibz = mult / float(mult.sum())
+    w_full = np.full(int(mult.sum()), 1.0 / float(mult.sum()), dtype=np.float64)
+
+    # 1. build_band_ladder + fit_band_extrapolation_spectral invariance.
+    n_dft = 40
+    ns = np.arange(1, n_dft + 1, dtype=np.float64)
+    e_ibz_ry = np.vstack([
+        (-5.0 + 2.8 * ns ** (2.0 / 3.0)) / RYD_TO_EV,
+        (-4.5 + 3.6 * ns ** (2.0 / 3.0)) / RYD_TO_EV,
+        (-4.0 + 4.4 * ns ** (2.0 / 3.0)) / RYD_TO_EV,
+    ])
+    e_full_ry = ks.broadcast(e_ibz_ry)
+    lad_ibz = build_band_ladder(enk_ry=e_ibz_ry, kweights=w_ibz, n_target=200)
+    lad_full = build_band_ladder(enk_ry=e_full_ry, kweights=w_full, n_target=200)
+    np.testing.assert_allclose(lad_ibz.e0_ev, lad_full.e0_ev, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(lad_ibz.n0, lad_full.n0, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(lad_ibz.c_ev, lad_full.c_ev, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(lad_ibz.r2, lad_full.r2, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(lad_ibz.estar_ev, lad_full.estar_ev, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(lad_ibz.e_weyl_ev, lad_full.e_weyl_ev, rtol=1e-13, atol=1e-13)
+
+    # Same full-BZ sigma brackets evaluated against IBZ ladder vs full-BZ ladder match identically.
+    counts = np.array([20, 30, 40], dtype=np.int64)
+    e_req = e_full_ry[:, :6] * RYD_TO_EV
+    s_at = np.zeros((3,) + e_req.shape, dtype=np.complex128)
+    for j, nj in enumerate(counts):
+        eb, wb = lad_full._terms(20, int(nj))
+        for idx, ei in np.ndenumerate(e_req):
+            s_at[(j,) + idx] = -2.0 - 1e3 * float(np.sum(wb * (eb - ei + 6.0) ** (-3.0)))
+    fit_ibz = fit_band_extrapolation_spectral(counts, s_at, lad_ibz, e_state_ev=e_req)
+    fit_full = fit_band_extrapolation_spectral(counts, s_at, lad_full, e_state_ev=e_req)
+    assert fit_ibz.omega_ev == fit_full.omega_ev
+    np.testing.assert_allclose(fit_ibz.tail_ratio, fit_full.tail_ratio, rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(fit_ibz.s_inf, fit_full.s_inf, rtol=1e-13, atol=1e-14)
+
+    # 2. scissor_above_qp invariance with k_weights.
+    dft_ibz = np.array([
+        [-1.0, -0.9, -0.8],
+        [0.5, 0.7, 0.9],
+        [1.2, 1.5, 1.8],
+        [2.5, 2.7, 3.0],
+    ], dtype=np.float64)
+    qp_ibz = dft_ibz[:3] + np.array([[0.0, 0.0, 0.0], [0.1, 0.2, 0.5], [0.2, 0.3, 0.6]])
+    dft_full = ks.broadcast(dft_ibz.T).T
+    qp_full = ks.broadcast(qp_ibz.T).T
+    out_ibz = scissor_above_qp(
+        dft_ibz, qp_ibz, start=0, nelec=1, name="test", k_weights=mult.astype(np.float64))
+    out_full = scissor_above_qp(dft_full, qp_full, start=0, nelec=1, name="test")
+    np.testing.assert_allclose(ks.broadcast(out_ibz.T).T, out_full, rtol=1e-14, atol=1e-14)
+
+    # 3. _solve_smearing_host_newton_bisect invariance (metal + wide-gap insulator plateau).
+    for e_spec, target, width in [
+        (np.array([[-0.5, 0.1, 0.9], [-0.4, 0.3, 1.1], [-0.3, 0.5, 1.2]]), 1.4, 0.02),
+        (np.array([[-2.0, 4.0], [-1.8, 4.5], [-1.5, 5.0]]), 1.0, 0.005),
+    ]:
+        mu_i, f_i = _solve_smearing_host_newton_bisect(
+            e_spec, w_ibz, target=target, broadening=width, capacity=1.0, clamp_tol=0.0, family="fd")
+        mu_f, f_f = _solve_smearing_host_newton_bisect(
+            ks.broadcast(e_spec), w_full, target=target, broadening=width, capacity=1.0,
+            clamp_tol=0.0, family="fd")
+        np.testing.assert_allclose(mu_i, mu_f, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(ks.broadcast(f_i), f_f, rtol=1e-13, atol=1e-13)
+
+    # 4. SC tangential support reads: KStarMap.broadcast reproduces full-BZ requested reads identically.
+    e_sc_ibz = np.array([[-3.0, 1.0], [-2.5, 1.5], [-2.0, 2.0]], dtype=np.float64)
+    mask_ibz = np.array([[True, True], [True, False], [True, True]], dtype=bool)
+    reads_bcast = requested_reads_ev(ks.broadcast(e_sc_ibz), ks.broadcast(mask_ibz), 0.25)
+    reads_full = requested_reads_ev(
+        np.repeat(e_sc_ibz, mult, axis=0), np.repeat(mask_ibz, mult, axis=0), 0.25)
+    np.testing.assert_array_equal(reads_bcast, reads_full)

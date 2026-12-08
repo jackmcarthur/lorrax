@@ -152,3 +152,39 @@ def test_slab2d_metallic_gate_and_hl_head_3d_guard():
     # Valid 3D HL-PPM still succeeds cleanly.
     hl = fit_head_hl_analytic(vc0=10.0, wcoul0_static=2.0, omega_p_sq_ry=1.5, sys_dim=3)
     assert hl.omega_h > 0.0 and hl.R_h > 0.0 and hl.wc_head_0 < 0.0
+
+
+def test_minibz_body_head_holohedry_point_group_invariance():
+    """build_v_head_miniBZ_fn_3d must be invariant to machine precision under all
+    lattice point-group (holohedry) operations (cubic 48 ops, hexagonal 24 ops)
+    as well as inversion K -> -K, so IBZ and nosym runs get identical V(q)."""
+    from vcoul.minibz import _minibz_holohedry_half_ops, build_v_head_miniBZ_fn_3d
+
+    # 1. BCC primitive cell (FCC reciprocal lattice, 48 cubic ops -> 24 half-ops).
+    a = 8.0
+    avec_bcc = 0.5 * a * np.array([[-1.0, 1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, -1.0]])
+    bvec_fcc = 2.0 * np.pi * np.linalg.inv(avec_bcc).T
+    vol_bcc = abs(float(np.linalg.det(avec_bcc)))
+    half_bcc = _minibz_holohedry_half_ops(bvec_fcc, (3, 3, 3))
+    assert half_bcc.shape == (24, 3, 3)
+
+    fn_bcc = build_v_head_miniBZ_fn_3d((3, 3, 3), bvec_fcc, vol_bcc, nmc=4096)
+    k0 = (np.array([0.0, 0.0, 1.0 / 3.0]) @ bvec_fcc)
+    orbit = np.concatenate([half_bcc @ k0, -(half_bcc @ k0)], axis=0)
+    vals = fn_bcc(orbit)
+    np.testing.assert_allclose(vals, vals[0], rtol=1.0e-13, atol=1.0e-14)
+    # Exact inversion K -> -K
+    np.testing.assert_allclose(fn_bcc(np.vstack([k0, -k0]))[0],
+                               fn_bcc(np.vstack([k0, -k0]))[1], rtol=1.0e-15, atol=0.0)
+
+    # 2. Hexagonal cell (24 holohedry ops -> 12 half-ops).
+    avec_hex = np.array([[6.0, 0.0, 0.0], [-3.0, 3.0 * np.sqrt(3.0), 0.0], [0.0, 0.0, 15.0]])
+    bvec_hex = 2.0 * np.pi * np.linalg.inv(avec_hex).T
+    vol_hex = abs(float(np.linalg.det(avec_hex)))
+    half_hex = _minibz_holohedry_half_ops(bvec_hex, (4, 4, 1))
+    assert half_hex.shape == (12, 3, 3)
+    fn_hex = build_v_head_miniBZ_fn_3d((4, 4, 1), bvec_hex, vol_hex, nmc=4096)
+    kh = (np.array([0.25, 0.0, 0.0]) @ bvec_hex)
+    orbit_h = np.concatenate([half_hex @ kh, -(half_hex @ kh)], axis=0)
+    vals_h = fn_hex(orbit_h)
+    np.testing.assert_allclose(vals_h, vals_h[0], rtol=1.0e-13, atol=1.0e-14)

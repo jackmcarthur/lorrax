@@ -461,9 +461,11 @@ def _close_gram_keep(gamma, thresh, scale_max, *, abs_rel_floor=1.0e-11):
     raw = (gamma > thresh) & (scale_max > 0)
     if side <= 1:
         return raw
+    weyl_noise = 8.0 * jnp.maximum(-gamma[:, :1], 0.0)
     tied = _multiplet_tied(
         gamma[:, :-1], gamma[:, 1:], scale_max, side,
         abs_rel_floor=abs_rel_floor,
+        extra_abs_floor=weyl_noise,
         abs_floor_cap=1.0e-2 * jnp.abs(thresh),
     )
     chain = jnp.concatenate((~raw[:, :1], (~raw[:, 1:]) | tied), axis=-1)
@@ -477,9 +479,9 @@ def _within_budget(gamma, budget):
     """The largest ``budget`` entries of each ascending spectrum row (all when None),
     closed downward over the edge multiplet: an entry tied to its neighbour below
     the cut (the direction selection's relative multiplet tolerance, ``R u gamma_max``,
-    ``1e-11 * gamma_max``, or the Gram's measured non-PSD quadrature noise
-    ``max(-gamma_min, 0)`` capped at ``1e-2`` of the boundary eigenvalue) leaves
-    with it. If that would drop the entire retained range, the index cut stays
+    ``1e-11 * gamma_max``, or the Weyl bound ``8 * max(-gamma_min, 0)`` on the Gram's
+    measured non-PSD quadrature noise, capped at ``1e-2`` of the boundary eigenvalue)
+    leaves with it. If that would drop the entire retained range, the index cut stays
     and the basis inside that unresolved leading multiplet can depend on the
     solver. K <= budget."""
     side = gamma.shape[-1]
@@ -487,12 +489,16 @@ def _within_budget(gamma, budget):
         return True
     edge = side - int(budget)
     lo, hi = gamma[:, edge - 1:-1], gamma[:, edge:]
-    # Weyl perturbation floor: when minimax quadrature noise gives a slightly
-    # negative smallest Gram eigenvalue (e.g. -4e-9 * gamma_max), a genuinely
-    # degenerate symmetry multiplet at the budget boundary (~6e-5 * gamma_max)
-    # can be split by O(|gamma_min|) (> 1e-6 relative). Cap at 1e-2 of the
-    # boundary eigenvalue so real spectral gaps are never bridged.
-    weyl_noise = jnp.maximum(-gamma[:, :1], 0.0)
+    # Weyl perturbation floor: a Hermitian perturbation E with negative
+    # null-space excursion -gamma_min <= ||E||_2 can split a degenerate
+    # symmetry multiplet by up to 2 * ||E||_2 >= 2 * |gamma_min| (and
+    # -gamma_min only probes E restricted to ker(G), which can understate
+    # ||E||_2 by another small factor). Scaling max(-gamma_min, 0) by 8
+    # (capped at 1e-2 of the boundary eigenvalue so real spectral gaps are
+    # never bridged) keeps unprojected (nosym) multiplets closed identically
+    # to little-group Reynolds-projected (IBZ) parents while leaving exact
+    # PSD spectra (gamma_min >= 0) unchanged.
+    weyl_noise = 8.0 * jnp.maximum(-gamma[:, :1], 0.0)
     tied = _multiplet_tied(
         lo, hi, gamma[:, -1:], side,
         extra_abs_floor=weyl_noise,

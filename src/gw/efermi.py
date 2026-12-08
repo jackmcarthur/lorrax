@@ -554,7 +554,20 @@ def _solve_smearing_host_newton_bisect(
             hi = e_max + tail
 
     fill_frac = min(max(target / maximum, 0.0), 1.0)
-    mu = float(np.quantile(E, fill_frac))
+    e_flat = E.ravel()
+    w_flat = np.broadcast_to(w[:, None], E.shape).ravel()
+    order = np.argsort(e_flat, kind="mergesort")
+    e_sorted = e_flat[order]
+    w_cum = np.cumsum(w_flat[order])
+    w_tot = float(w_cum[-1]) if w_cum.size else 0.0
+    if w_tot > 0.0:
+        q_tgt = fill_frac * w_tot
+        q_tol = 1.0e-12 * w_tot
+        i_lo = min(int(np.searchsorted(w_cum, q_tgt - q_tol, side="left")), e_sorted.size - 1)
+        i_hi = min(int(np.searchsorted(w_cum, q_tgt + q_tol, side="left")), e_sorted.size - 1)
+        mu = 0.5 * (float(e_sorted[i_lo]) + float(e_sorted[i_hi]))
+    else:
+        mu = float(np.quantile(E, fill_frac))
     if not (lo < mu < hi):
         mu = 0.5 * (lo + hi)
 
@@ -577,6 +590,15 @@ def _solve_smearing_host_newton_bisect(
             f_cur, _, _ = _eval(mu)
             break
         if g == 0.0 and dg <= 0.0:
+            # Flat integer-fill gap plateau: snap to the exact occupied/empty midgap
+            # so IBZ and full-BZ runs land on the identical chemical potential.
+            occ_m = f_cur >= 0.5
+            emp_m = ~occ_m
+            if occ_m.any() and emp_m.any():
+                mid = 0.5 * (float(np.max(E[occ_m])) + float(np.min(E[emp_m])))
+                f_mid, g_mid, dg_mid = _eval(mid)
+                if g_mid == 0.0 and dg_mid <= 0.0:
+                    mu, f_cur = mid, f_mid
             break
         if dg > 0.0 and math.isfinite(dg):
             step = g / dg

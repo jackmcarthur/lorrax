@@ -514,7 +514,8 @@ _ATOM_BLOCK = 64
 
 def intraband_pair_fraction(v_local, delta_e, diag_bra, diag_ket, w_bra, w_ket,
                             cell_moment, tol_ry, f_diff=None,
-                            f_diff_tol=None):
+                            f_diff_tol=None, *,
+                            var_bra=None, var_ket=None, q_v_override=None):
     r"""Fermi-surface share ``phi`` of each band pair of a metallic head tile.
 
     A pair's first-order long-wavelength vertex is the small-q end of the
@@ -572,8 +573,15 @@ def intraband_pair_fraction(v_local, delta_e, diag_bra, diag_ket, w_bra, w_ket,
     Q = jnp.asarray(cell_moment, jnp.float64)
     dv = diag_ket[:, :, None, :] - diag_bra[:, :, :, None]
     q_dv = jnp.einsum("ab,akxy,bkxy->kxy", Q, dv, dv)
-    q_v = jnp.real(jnp.einsum("ab,akxy,bkxy->kxy", Q.astype(v_local.dtype),
-                              jnp.conj(v_local), v_local))
+    if var_bra is not None:
+        q_dv = q_dv + var_bra[:, :, None]
+    if var_ket is not None:
+        q_dv = q_dv + var_ket[:, None, :]
+    if q_v_override is not None:
+        q_v = q_v_override
+    else:
+        q_v = jnp.real(jnp.einsum("ab,akxy,bkxy->kxy", Q.astype(v_local.dtype),
+                                  jnp.conj(v_local), v_local))
     extent = q_dv + 4.0 * q_v
     delta2 = delta_e * delta_e
     exact = jnp.abs(delta_e) < tol_ry
