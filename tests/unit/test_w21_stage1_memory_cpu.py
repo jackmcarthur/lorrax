@@ -519,3 +519,30 @@ def test_gslot_face_kernel_balanced_tiles_avoid_prime_cliff():
     np.testing.assert_allclose(ay_bal, ay_ref, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(ax_bal, ax_ref, rtol=1e-12, atol=1e-12)
 
+
+def test_gslot_to_band_hartree_kernel_slices_before_all_to_all():
+    """_gslot_to_band_hartree_kernel temp scales O(nb_hartree), never O(nb_total)."""
+    from gw import gw_init
+    from runtime.aot_memory import compiled_peak_summary
+
+    mesh = _mesh(2)
+    nk, nb_total, nb_hartree, nb_pad, ns, ngk_c, ngk_in = 2, 160, 14, 16, 2, 128, 125
+    rng = np.random.default_rng(77)
+    psi_np = _rand_c128(rng, (nk, nb_total, ns, ngk_c))
+    psi_d = jax.device_put(psi_np, NamedSharding(mesh, P(None, None, None, ("x", "y"))))
+
+    kern = gw_init._gslot_to_band_hartree_kernel(mesh, nb_hartree, nb_pad, ngk_in)
+    compiled = kern.lower(psi_d).compile()
+    summary = compiled_peak_summary(compiled, name="gslot_to_band_hartree")
+    # Input is 10x larger than the Hartree slice; temp must be O(nb_pad), NOT O(nb_total).
+    in_local_bytes = 16 * nk * nb_total * ns * (ngk_c // 4)
+    slice_local_bytes = 16 * nk * nb_pad * ns * (ngk_c // 4)
+    assert summary["temp_bytes"] <= 4 * slice_local_bytes + 4096, (summary, slice_local_bytes)
+    assert summary["temp_bytes"] < in_local_bytes // 2, (summary, in_local_bytes)
+
+    out = np.asarray(compiled(psi_d))
+    want = np.zeros((nk, nb_pad, ns, ngk_in), dtype=np.complex128)
+    want[:, :nb_hartree, :, :] = psi_np[:, :nb_hartree, :, :ngk_in]
+    np.testing.assert_allclose(out, want, rtol=1e-12, atol=1e-12)
+
+

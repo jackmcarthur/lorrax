@@ -3200,20 +3200,35 @@ def _hartree_band_insert_kernel(mesh, n_copy: int):
 
 @lru_cache(maxsize=16)
 def _gslot_to_band_hartree_kernel(mesh, nb_hartree: int, nb_pad: int, ngk_in: int):
-    """Reshard retained ``[0, nb_hartree)`` G-slot slice back to ``band_sphere_spec()``."""
-    from functools import partial
-    from jax.sharding import NamedSharding
+    """Reshard retained ``[0, nb_hartree)`` G-slot slice back to ``band_sphere_spec()``.
+
+    Slices ``[:, :nb_pad]`` inside an explicit ``shard_map`` on the G-slot layout BEFORE
+    the ``all_to_all`` so XLA GSPMD never propagates ``band_sphere_spec()`` backward over
+    all ``N_b`` bands (which allocated ``2 * psi_G`` = 33.2 GB temp on CrI3 3009-band).
+    """
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
     from common.wfn_layout import band_sphere_spec
 
-    spec = NamedSharding(mesh, band_sphere_spec())
+    XY = ("x", "y")
+    in_spec = P(None, None, None, XY)
+    out_spec = band_sphere_spec()
+    p_total = int(mesh.size)
+    py = int(mesh.shape["y"])
+    nb_pad_i = int(nb_pad)
+    nb_loc = nb_pad_i // p_total
 
-    @partial(jax.jit, out_shardings=spec)
     def _convert(psi_g):
-        sl = psi_g[:, :nb_pad, :, :ngk_in]
-        mask = (jnp.arange(nb_pad) < nb_hartree)[None, :, None, None]
-        return jnp.where(mask, sl, jnp.zeros((), dtype=sl.dtype))
+        sl = psi_g[:, :nb_pad_i, :, :]
+        gathered = jax.lax.all_to_all(sl, XY, split_axis=1, concat_axis=3, tiled=True)
+        gathered = gathered[:, :, :, :ngk_in]
+        rank = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+        band_idx = rank * nb_loc + jnp.arange(nb_loc, dtype=jnp.int32)
+        mask = (band_idx < nb_hartree)[None, :, None, None]
+        return jnp.where(mask, gathered, jnp.zeros((), dtype=gathered.dtype))
 
-    return _convert
+    return jax.jit(shard_map(_convert, mesh=mesh, in_specs=in_spec,
+                             out_specs=out_spec, check_vma=False))
 
 
 def load_dual_centroid_parent_psi_G(
