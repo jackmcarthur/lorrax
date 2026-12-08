@@ -214,6 +214,16 @@ static ffi::Error BatchedEighImpl(
     FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(nq) * h_ws_stride));
     FFI_RETURN_IF_ERROR(reset_infos(ctx, d_infos_out, nq));
 
+    // Ensure h_workspace is marked async-in-use even if an error aborts mid-batch
+    // after at least one Syevd call was enqueued on ctx->stream.
+    struct AsyncHostWsGuard {
+        LorraxCusolverMpCtx* ctx;
+        bool active = false;
+        ~AsyncHostWsGuard() {
+            if (active) (void)mark_host_workspace_async_locked(ctx);
+        }
+    } h_ws_guard{ctx, false};
+
     for (int64_t q = 0; q < nq; ++q) {
         FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, llda, llda, d_A + q * tile_elems, d_A_col));
         void* h_ws_q = plan->h_ws > 0
@@ -228,6 +238,11 @@ static ffi::Error BatchedEighImpl(
             os << "cusolverMpSyevd (q=" << q << ") failed: status=" << int(mp_st);
             return ffi::Error(ffi::ErrorCode::kInternal, os.str());
         }
+        if (plan->h_ws > 0) h_ws_guard.active = true;
+    }
+    if (h_ws_guard.active) {
+        h_ws_guard.active = false;
+        LORRAX_GPU_CHECK(mark_host_workspace_async_locked(ctx));
     }
 
     return cross_stream_wait_pooled(xla_stream, ctx->stream, ctx->ev_ctx_out);

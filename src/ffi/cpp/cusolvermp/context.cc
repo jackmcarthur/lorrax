@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -24,6 +25,23 @@ static std::mutex live_ctx_mu;
 static std::set<LorraxCusolverMpCtx*> live_ctxs;
 static std::mutex cleanup_hooks_mu;
 static std::vector<CtxCleanupFn> cleanup_hooks;
+
+struct HostWsSync {
+    cudaEvent_t ready_ev = nullptr;
+    bool pending = false;
+};
+static std::mutex h_ws_sync_mu;
+static std::map<LorraxCusolverMpCtx*, HostWsSync> h_ws_syncs;
+
+cudaError_t mark_host_workspace_async_locked(LorraxCusolverMpCtx* ctx) {
+    if (ctx == nullptr || ctx->stream == nullptr) return cudaSuccess;
+    std::lock_guard<std::mutex> lock(h_ws_sync_mu);
+    auto it = h_ws_syncs.find(ctx);
+    if (it == h_ws_syncs.end() || it->second.ready_ev == nullptr) return cudaSuccess;
+    cudaError_t st = cudaEventRecord(it->second.ready_ev, ctx->stream);
+    if (st == cudaSuccess) it->second.pending = true;
+    return st;
+}
 
 void register_ctx_cleanup_hook(CtxCleanupFn fn) {
     if (fn == nullptr) return;
@@ -154,7 +172,14 @@ int64_t create_context(int rank, int world_size,
              std::pair{&ctx->active_subspace_ev_ctx_out, "cudaEventCreate(active_subspace_ev_ctx_out)"}}) {
         throw_if_cuda(cudaEventCreateWithFlags(ev, cudaEventDisableTiming), label);
     }
+    cudaEvent_t h_ws_ready_ev = nullptr;
+    throw_if_cuda(cudaEventCreateWithFlags(&h_ws_ready_ev, cudaEventDisableTiming),
+                  "cudaEventCreate(h_ws_ready_ev)");
     ctx->active_subspace_host_ranges.resize(size_t(2) * size_t(world_size));
+    {
+        std::lock_guard<std::mutex> lock(h_ws_sync_mu);
+        h_ws_syncs[ctx] = HostWsSync{h_ws_ready_ev, false};
+    }
     {
         std::lock_guard<std::mutex> lock(live_ctx_mu);
         live_ctxs.insert(ctx);
@@ -190,6 +215,17 @@ void destroy_context(int64_t ctx_handle) {
         for (cudaEvent_t* ev : {&ctx->ev_xla_in, &ctx->ev_ctx_out,
                                 &ctx->active_subspace_ev_xla_in, &ctx->active_subspace_ev_ctx_out}) {
             if (*ev) { cudaEventDestroy(*ev); *ev = nullptr; }
+        }
+        {
+            cudaEvent_t h_ev = nullptr;
+            {
+                std::lock_guard<std::mutex> lock(h_ws_sync_mu);
+                if (auto it = h_ws_syncs.find(ctx); it != h_ws_syncs.end()) {
+                    h_ev = it->second.ready_ev;
+                    h_ws_syncs.erase(it);
+                }
+            }
+            if (h_ev) (void)cudaEventDestroy(h_ev);
         }
         if (ctx->stream) {
             (void)cudaStreamSynchronize(ctx->stream);
@@ -247,6 +283,27 @@ void ensure_workspace_locked(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_n
         }
         throw_if_cuda(cudaMalloc(&ctx->d_workspace, d_need), "cudaMalloc(d_workspace)");
         ctx->d_workspace_bytes = d_need;
+    }
+    if (h_need > 0) {
+        cudaEvent_t h_ev = nullptr;
+        bool pending = false;
+        {
+            std::lock_guard<std::mutex> lock(h_ws_sync_mu);
+            if (auto it = h_ws_syncs.find(ctx); it != h_ws_syncs.end()) {
+                h_ev = it->second.ready_ev;
+                pending = it->second.pending;
+            }
+        }
+        if (pending && h_ev != nullptr) {
+            // Wait for any prior async host-workspace user (e.g. BatchedEighImpl)
+            // on ctx->stream before reusing or reallocating ctx->h_workspace.
+            // Zero GPU stall when the prior event has already completed.
+            throw_if_cuda(cudaEventSynchronize(h_ev), "cudaEventSynchronize(h_workspace reuse)");
+            std::lock_guard<std::mutex> lock(h_ws_sync_mu);
+            if (auto it = h_ws_syncs.find(ctx); it != h_ws_syncs.end()) {
+                it->second.pending = false;
+            }
+        }
     }
     if (h_need > ctx->h_workspace_bytes) {
         if (ctx->h_workspace) {

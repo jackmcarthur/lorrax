@@ -1984,6 +1984,30 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
             fn = chunk_write_cache[width] = _write
         return fn
 
+    def _post_dyson_chunk_room(eff_qc: int) -> bool:
+        if p.backend != "cusolvermp":
+            return False
+        from distrib_la import lu_workspace_query
+        from lxkit import memory as _mem
+        if room_key is not None:
+            avail_room = int(room_key)
+        elif _mem.run():
+            avail_room = max(0, int(_mem.room()) - 2 * int(eff_qc) * tile_bytes)
+        else:
+            return False
+        try:
+            # Mirror gw.response_bank: getrf, its pivots, and one block column
+            # (cap=0) sit beside getrs chunks; post what room leaves past them.
+            p.chunk_room(n_ext, n_ext, 0)
+            base = lu_workspace_query(
+                mesh_xy, n_ext, n_ext, np.complex128, 0, p.budget_bytes)
+            cap = _mem.bucket(max(0, avail_room - int(base)))
+            p.chunk_room(n_ext, n_ext, cap)
+            return True
+        except BaseException:
+            p.chunk_room(n_ext, n_ext, None)
+            raise
+
     def _solve_dist(V_flat: jax.Array, chi_flat: jax.Array, pref: jax.Array) -> jax.Array:
         nb = int(V_flat.shape[0])
         if qc_key is not None:
@@ -1992,22 +2016,27 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
             eff_qc = dyson_q_chunk(n_ext, nb, px * py, allocator_room=room_key)
         else:
             eff_qc = nb
-        if eff_qc >= nb:
-            A, B = _prepare_ab(V_flat, chi_flat, pref)
-            return p.batched(A, B)
-        # q-chunked distributed Dyson: materialize only eff_qc parents in (A, B, A_T, B_T)
-        # simultaneously and update donated chi_flat in place into W.
-        W_acc = chi_flat
-        rep0 = NamedSharding(mesh_xy, P())
-        for q0 in range(0, nb, eff_qc):
-            w = min(eff_qc, nb - q0)
-            q0_i = device_put_process_local_cached(np.int32(q0), rep0)
-            A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
-            W_c = p.batched(A_c, B_c)
-            del A_c, B_c
-            W_acc = _chunk_write(w)(W_acc, W_c, q0_i)
-            del W_c
-        return W_acc
+        posted = _post_dyson_chunk_room(eff_qc)
+        try:
+            if eff_qc >= nb:
+                A, B = _prepare_ab(V_flat, chi_flat, pref)
+                return p.batched(A, B)
+            # q-chunked distributed Dyson: materialize only eff_qc parents in (A, B, A_T, B_T)
+            # simultaneously and update donated chi_flat in place into W.
+            W_acc = chi_flat
+            rep0 = NamedSharding(mesh_xy, P())
+            for q0 in range(0, nb, eff_qc):
+                w = min(eff_qc, nb - q0)
+                q0_i = device_put_process_local_cached(np.int32(q0), rep0)
+                A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
+                W_c = p.batched(A_c, B_c)
+                del A_c, B_c
+                W_acc = _chunk_write(w)(W_acc, W_c, q0_i)
+                del W_c
+            return W_acc
+        finally:
+            if posted:
+                p.chunk_room(n_ext, n_ext, None)
 
     _w_solve_cache[cache_key] = _solve_dist
     return _solve_dist
@@ -2485,9 +2514,9 @@ def compute_chi0_imag_ordered(wfns, quad, meta, mesh_xy, *, q_neg_index,
     args = _chi0_imag_ordered_kernel_args(wfns, quad, energy_reference)
     F_q = _run_minimax_chi(wfns, meta, mesh_xy, args, complex_contour=True)
     # On the imaginary axis -conj(z) = z: the partner is the same sweep.
-    q_neg = _q_negation_operand(
+    qs, ps = _q_negation_pairs(
         q_neg_index, F_q.shape[0], caller="compute_chi0_imag_ordered")
-    return _complete_ordered(F_q, F_q, q_neg)
+    return _complete_ordered_self(F_q, qs, ps)
 
 
 def precompile_chi0_imag_ordered(wfns, quad, meta, mesh_xy, *,
@@ -2513,10 +2542,57 @@ def _q_negation_operand(q_neg_index, nq, *, caller):
     return jnp.asarray(q_neg, dtype=jnp.int32)
 
 
-@jax.jit
+def _q_negation_pairs(q_neg_index, nq, *, caller):
+    """Validate the flat-q involution and return disjoint ``(qs, ps)`` pairs with ``qs <= ps``."""
+    q_neg = np.asarray(q_neg_index)
+    nq = int(nq)
+    if (q_neg.shape != (nq,)
+            or np.any(q_neg < 0) or np.any(q_neg >= nq)
+            or not np.array_equal(q_neg[q_neg], np.arange(nq))):
+        raise ValueError(
+            f"{caller}: q_neg_index must be an involution over the full "
+            f"flat-q axis [0, {nq}); got shape {q_neg.shape}.")
+    qs = np.nonzero(np.arange(nq) <= q_neg)[0].astype(np.int32)
+    ps = q_neg[qs].astype(np.int32)
+    return jnp.asarray(qs, dtype=jnp.int32), jnp.asarray(ps, dtype=jnp.int32)
+
+
+@partial(jax.jit, donate_argnums=(0,))
 def _complete_ordered(F_q_z, F_q_reflected, q_neg):
-    """``F_q(z) + conj(F_{-q}(-conj(z)))``; a leading-axis gather, sharding-preserving."""
+    """``F_q(z) + conj(F_{-q}(-conj(z)))``; donates ``F_q_z`` in place (distinct buffers)."""
     return F_q_z + jnp.conj(jnp.take(F_q_reflected, q_neg, axis=0))
+
+
+@partial(jax.jit, donate_argnums=(0,))
+def _complete_ordered_self(F_q, qs, ps):
+    """In-place ``F_q + conj(F_{-q})`` over disjoint involution pairs ``(qs, ps)`` (1× peak)."""
+    def _step(i, arr):
+        q, p = qs[i], ps[i]
+        fq = jax.lax.dynamic_slice_in_dim(arr, q, 1, axis=0)
+        fp = jax.lax.dynamic_slice_in_dim(arr, p, 1, axis=0)
+        nq_val = fq + jnp.conj(fp)
+        np_val = fp + jnp.conj(fq)
+        arr = jax.lax.dynamic_update_slice_in_dim(arr, nq_val, q, axis=0)
+        return jax.lax.dynamic_update_slice_in_dim(arr, np_val, p, axis=0)
+    return jax.lax.fori_loop(0, qs.shape[0], _step, F_q)
+
+
+@partial(jax.jit, donate_argnums=(0, 1))
+def _complete_ordered_pair(F_q_z, F_q_reflected, qs, ps):
+    """In-place paired completion of ``(F_q(z), F_q(-conj(z)))`` over disjoint ``(qs, ps)``."""
+    def _step(i, carry):
+        a, b = carry
+        q, p = qs[i], ps[i]
+        aq = jax.lax.dynamic_slice_in_dim(a, q, 1, axis=0)
+        ap = jax.lax.dynamic_slice_in_dim(a, p, 1, axis=0)
+        bq = jax.lax.dynamic_slice_in_dim(b, q, 1, axis=0)
+        bp = jax.lax.dynamic_slice_in_dim(b, p, 1, axis=0)
+        a = jax.lax.dynamic_update_slice_in_dim(a, aq + jnp.conj(bp), q, axis=0)
+        a = jax.lax.dynamic_update_slice_in_dim(a, ap + jnp.conj(bq), p, axis=0)
+        b = jax.lax.dynamic_update_slice_in_dim(b, bq + jnp.conj(ap), q, axis=0)
+        b = jax.lax.dynamic_update_slice_in_dim(b, bp + jnp.conj(aq), p, axis=0)
+        return a, b
+    return jax.lax.fori_loop(0, qs.shape[0], _step, (F_q_z, F_q_reflected))
 
 
 def _chi0_contour_alpha_rows(tau, weight_rows, frequency_sign, z_values,
@@ -2612,24 +2688,33 @@ def compute_chi0_contour_ordered(
     if not isinstance(orientations, tuple):  # n_out == 2*n_z >= 2
         orientations = (orientations,)
 
-    q_neg_jax = _q_negation_operand(
-        q_neg_index, orientations[0].shape[0],
-        caller="compute_chi0_contour_ordered")
-    completed = tuple(
-        _complete_ordered(
-            orientations[i], orientations[z.size + i], q_neg_jax)
-        for i in range(z.size)
-    )
-    primary = completed[0] if z.size == 1 else completed
+    ori = list(orientations)
+    del orientations
     if not return_reflected:
-        return primary
-    reflected = tuple(
-        _complete_ordered(
-            orientations[z.size + i], orientations[i], q_neg_jax)
-        for i in range(z.size)
-    )
-    reflected = reflected[0] if z.size == 1 else reflected
-    return primary, reflected
+        q_neg_jax = _q_negation_operand(
+            q_neg_index, ori[0].shape[0],
+            caller="compute_chi0_contour_ordered")
+        completed = []
+        for i in range(z.size):
+            a, b = ori[i], ori[z.size + i]
+            ori[i] = ori[z.size + i] = None
+            completed.append(_complete_ordered(a, b, q_neg_jax))
+            del a, b
+        return completed[0] if z.size == 1 else tuple(completed)
+    qs, ps = _q_negation_pairs(
+        q_neg_index, ori[0].shape[0],
+        caller="compute_chi0_contour_ordered")
+    completed, reflected = [], []
+    for i in range(z.size):
+        a, b = ori[i], ori[z.size + i]
+        ori[i] = ori[z.size + i] = None
+        p_i, r_i = _complete_ordered_pair(a, b, qs, ps)
+        completed.append(p_i)
+        reflected.append(r_i)
+        del a, b
+    primary = completed[0] if z.size == 1 else tuple(completed)
+    reflected_out = reflected[0] if z.size == 1 else tuple(reflected)
+    return primary, reflected_out
 
 
 # ----------------------------------------------------------------------------

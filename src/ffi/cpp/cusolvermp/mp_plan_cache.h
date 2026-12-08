@@ -120,6 +120,41 @@ inline ::xla::ffi::Error agree(LorraxCusolverMpCtx* ctx, uint64_t* d, uint64_t* 
 // Shared posted-room query implemented in batched_solve_lu_ffi.cc (backed by lrx_lu_getrs_room).
 void rhs_chunk_cap_and_epoch(int64_t n, int64_t nrhs, uint64_t* cap_out, uint64_t* epoch_out);
 
+// Record ctx->stream completion event after an async host-workspace user (e.g.
+// BatchedEighImpl) so ensure_workspace_locked waits before reusing ctx->h_workspace.
+// Implemented in context.cc.
+cudaError_t mark_host_workspace_async_locked(LorraxCusolverMpCtx* ctx);
+
+// Grid-agreed RHS chunk cap via ncclMin whenever blk > 1 on a multi-rank grid
+// and either room_epoch changed, cap was never agreed, or force_agree is set.
+inline ::xla::ffi::Error agree_rhs_cap(
+    LorraxCusolverMpCtx* ctx, std::mutex& mu, uint64_t* d_agree,
+    uint64_t& agreed_cap_epoch, uint64_t& agreed_cap,
+    int64_t n, int64_t nrhs, int64_t blk, const char* who, uint64_t* cap_out,
+    bool force_agree = false)
+{
+    uint64_t cap = 0, cap_epoch = 0;
+    rhs_chunk_cap_and_epoch(n, nrhs, &cap, &cap_epoch);
+    if (blk > 1 && ctx->world_size > 1) {
+        bool cap_hit = false;
+        if (!force_agree) {
+            std::lock_guard<std::mutex> lock(mu);
+            if (agreed_cap_epoch != 0 && agreed_cap_epoch == cap_epoch) {
+                cap = agreed_cap;
+                cap_hit = true;
+            }
+        }
+        if (!cap_hit) {
+            if (auto e = agree(ctx, d_agree, &cap, 1, ncclMin, who); !e.success()) return e;
+            std::lock_guard<std::mutex> lock(mu);
+            agreed_cap = cap;
+            agreed_cap_epoch = cap_epoch;
+        }
+    }
+    *cap_out = cap;
+    return ::xla::ffi::Error::Success();
+}
+
 struct RhsChunk {
     cusolverMpMatrixDescriptor_t descB = nullptr;  // n x (k * nb_b * Py)
     size_t d_ws = 0, h_ws = 0;                     // rank-local queried workspace
@@ -130,16 +165,18 @@ struct RhsChunkCache {
     std::map<uint64_t, int64_t> by_cap;            // grid-agreed cap -> grid-agreed k
 };
 
-// Bisect divisors k of local RHS column blocks locally to pick each rank's
-// widest chunk fitting `cap`, then perform ONE ncclMin agreement across the
-// grid (zero collective syncs on warm hits or single-divisor shapes).
+// Bisect k in [1, blk] (arbitrary width, not restricted to exact divisors of blk
+// so prime blk such as 47 never collapses to k = 1) locally to pick each rank's
+// widest chunk fitting `cap`, perform ONE ncclMin agreement across the grid, and
+// also cache the trailing remainder chunk `rem_k = blk % chosen` when non-zero.
 template <typename QueryFn>
 inline ::xla::ffi::Error select_rhs_chunk(
     LorraxCusolverMpCtx* ctx, std::mutex& mu, RhsChunkCache& cache,
     uint64_t* d_agree, cudaDataType dtype, int64_t n, int64_t nrhs,
     int64_t mb_b, int64_t nb_b, uint64_t cap, const char* who,
     const char* query_name, const char* nvtx_tag, QueryFn&& query_ws,
-    int64_t* k_out, const RhsChunk** out)
+    int64_t* k_out, const RhsChunk** out,
+    int64_t* rem_k_out = nullptr, const RhsChunk** rem_out = nullptr)
 {
     const int Py = ctx->q;
     const int64_t lld = (n + ctx->p - 1) / ctx->p;
@@ -149,11 +186,13 @@ inline ::xla::ffi::Error select_rhs_chunk(
                                  std::string(who) + ": nb_b must divide the local RHS columns");
     }
     std::lock_guard<std::mutex> lock(mu);
-    if (auto it = cache.by_cap.find(cap); it != cache.by_cap.end()) {
-        *k_out = it->second;
-        *out = &cache.chunks.at(it->second);
-        return ::xla::ffi::Error::Success();
-    }
+    auto set_outputs = [&](int64_t chosen) {
+        *k_out = chosen;
+        *out = &cache.chunks.at(chosen);
+        const int64_t rk = blk % chosen;
+        if (rem_k_out) *rem_k_out = rk;
+        if (rem_out) *rem_out = rk > 0 ? &cache.chunks.at(rk) : nullptr;
+    };
     auto query_local = [&](int64_t k) -> ::xla::ffi::Error {
         if (cache.chunks.count(k)) return ::xla::ffi::Error::Success();
         if (nvtx_tag) nvtxRangePushA(nvtx_tag);
@@ -177,26 +216,43 @@ inline ::xla::ffi::Error select_rhs_chunk(
         cache.chunks[k] = RhsChunk{dB, d, h};
         return ::xla::ffi::Error::Success();
     };
-    std::vector<int64_t> ks;
-    for (int64_t k = 1; k <= blk; ++k)
-        if (blk % k == 0) ks.push_back(k);
-    size_t lo = 0, hi = ks.size();
-    while (hi - lo > 1) {
-        const size_t mid = (lo + hi) / 2;
-        if (auto e = query_local(ks[mid]); !e.success()) return e;
-        (cache.chunks[ks[mid]].d_ws <= cap ? lo : hi) = mid;
+    if (auto it = cache.by_cap.find(cap); it != cache.by_cap.end()) {
+        const int64_t chosen = it->second;
+        const int64_t rk = blk % chosen;
+        if (rk > 0 && !cache.chunks.count(rk)) {
+            if (auto e = query_local(rk); !e.success()) return e;
+        }
+        set_outputs(chosen);
+        return ::xla::ffi::Error::Success();
     }
-    if (auto e = query_local(ks[lo]); !e.success()) return e;
-    int64_t chosen = ks[lo];
-    if (ks.size() > 1 && ctx->world_size > 1) {
+    // Check full width k = blk first (1 query on the fits-in-one-shot path);
+    // otherwise bisect [1, blk - 1] for the widest chunk fitting `cap`.
+    int64_t chosen = blk;
+    if (auto e = query_local(blk); !e.success()) return e;
+    if (blk > 1 && cache.chunks[blk].d_ws > cap) {
+        int64_t lo = 1, hi = blk;
+        while (hi - lo > 1) {
+            const int64_t mid = lo + (hi - lo) / 2;
+            if (auto e = query_local(mid); !e.success()) return e;
+            (cache.chunks[mid].d_ws <= cap ? lo : hi) = mid;
+        }
+        if (auto e = query_local(lo); !e.success()) return e;
+        chosen = lo;
+    }
+    if (blk > 1 && ctx->world_size > 1) {
         uint64_t k_agreed = static_cast<uint64_t>(chosen);
         if (auto e = agree(ctx, d_agree, &k_agreed, 1, ncclMin, who); !e.success()) return e;
         chosen = static_cast<int64_t>(k_agreed);
+        if (chosen < 1) chosen = 1;
+        if (chosen > blk) chosen = blk;
         if (auto e = query_local(chosen); !e.success()) return e;
     }
+    const int64_t rk = blk % chosen;
+    if (rk > 0) {
+        if (auto e = query_local(rk); !e.success()) return e;
+    }
     cache.by_cap[cap] = chosen;
-    *k_out = chosen;
-    *out = &cache.chunks.at(chosen);
+    set_outputs(chosen);
     return ::xla::ffi::Error::Success();
 }
 

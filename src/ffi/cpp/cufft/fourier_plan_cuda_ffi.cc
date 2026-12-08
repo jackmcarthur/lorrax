@@ -603,6 +603,33 @@ static bool step0_is_pair(int dev, const fpc::PlanAttrs& a, std::string_view mat
     return fpc::pair_fits_smem(a.kout[d - 2], a.kin[d - 2], a.kout[d - 1], a.kin[d - 1], optin);
 }
 
+struct DeviceCublasHandle {
+    cublasHandle_t h = nullptr;
+    std::mutex m;
+};
+
+// One mutex-protected cuBLAS handle per device (no thread_local leaks across
+// XLA worker threads; workspace is bound per call from XLA's ScratchAllocator).
+static constexpr size_t kCublasWorkspaceBytes = size_t(32) << 20;
+
+static ffi::Error device_cublas_handle(int dev, DeviceCublasHandle** out) {
+    static std::mutex mu;
+    static std::map<int, std::unique_ptr<DeviceCublasHandle>> handles;
+    std::lock_guard<std::mutex> lk(mu);
+    auto& slot = handles[dev];
+    if (!slot) {
+        auto dh = std::make_unique<DeviceCublasHandle>();
+        if (cublasCreate(&dh->h) != CUBLAS_STATUS_SUCCESS) return err("cublasCreate");
+        if (cublasSetWorkspace(dh->h, nullptr, 0) != CUBLAS_STATUS_SUCCESS) {
+            cublasDestroy(dh->h);
+            return err("cublasSetWorkspace (initialize)");
+        }
+        slot = std::move(dh);
+    }
+    *out = slot.get();
+    return ffi::Error::Success();
+}
+
 static ffi::Error run_impl(cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer x,
                            const fpc::PhaseArgs& ph, ffi::Result<ffi::AnyBuffer> y,
                            const fpc::PlanAttrs& a, int64_t sign,
@@ -689,22 +716,14 @@ static ffi::Error run_impl(cudaStream_t stream, ffi::ScratchAllocator scratch, f
         }
     }
 
-    thread_local int last_dev = -1;
-    thread_local cublasHandle_t last_hb = nullptr;
-    thread_local std::map<int, cublasHandle_t> handles;
-    cublasHandle_t hb = (dev == last_dev && last_hb != nullptr) ? last_hb : handles[dev];
-    if (hb == nullptr) {
-        if (cublasCreate(&hb) != CUBLAS_STATUS_SUCCESS) return err("cublasCreate");
-        handles[dev] = hb;
-    }
-    last_dev = dev;
-    last_hb = hb;
-    if (cublasSetStream(hb, stream) != CUBLAS_STATUS_SUCCESS) return err("cublasSetStream");
+    bool any_gemm = false;
+    for (const Step& st : p->steps) any_gemm |= (st.kind == Step::kGemm);
 
     void* work = nullptr;
-    if (p->max_work > 0) {
-        auto w = scratch.Allocate(p->max_work);
-        if (!w.has_value()) return err("scratch allocation (cuFFT work area)");
+    const size_t work_bytes = std::max(p->max_work, any_gemm ? kCublasWorkspaceBytes : size_t(0));
+    if (work_bytes > 0) {
+        auto w = scratch.Allocate(work_bytes);
+        if (!w.has_value()) return err("scratch allocation (cuFFT/cuBLAS work area)");
         work = *w;
     }
     void* buf[2] = {nullptr, nullptr};
@@ -715,6 +734,18 @@ static ffi::Error run_impl(cudaStream_t stream, ffi::ScratchAllocator scratch, f
             if (!s.has_value()) return err("scratch allocation");
             buf[k] = *s;
         }
+    }
+
+    DeviceCublasHandle* dh = nullptr;
+    std::unique_lock<std::mutex> blas_lk;
+    cublasHandle_t hb = nullptr;
+    if (any_gemm) {
+        if (auto e = device_cublas_handle(dev, &dh); e.failure()) return e;
+        blas_lk = std::unique_lock<std::mutex>(dh->m);
+        hb = dh->h;
+        if (cublasSetStream(hb, stream) != CUBLAS_STATUS_SUCCESS) return err("cublasSetStream");
+        if (cublasSetWorkspace(hb, work, work_bytes) != CUBLAS_STATUS_SUCCESS)
+            return err("cublasSetWorkspace");
     }
 
     const bool fuse_pre = (ph.pre_k != nullptr && !p->steps.empty() &&
@@ -872,6 +903,11 @@ static ffi::Error run_impl(cudaStream_t stream, ffi::ScratchAllocator scratch, f
             p->has_last_use = true;
             p->last_use_stream = stream;
         }
+    }
+    if (any_gemm) {
+        const cublasStatus_t detach_st = cublasSetWorkspace(hb, nullptr, 0);
+        if (result.failure()) return result;
+        if (detach_st != CUBLAS_STATUS_SUCCESS) return err("cublasSetWorkspace (detach)");
     }
     return result;
 }

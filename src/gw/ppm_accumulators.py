@@ -224,7 +224,25 @@ def _on_shell_fold(acc, parts, c):
     return matrices, diagonals
 
 
-def _on_shell_antihermitian_delta(Z):
+def _transpose_band_matrix(z, sharding):
+    """Swap the trailing band axes of ``z`` without GSPMD replication on ``(..., 'x', 'y')``."""
+    spec = getattr(sharding, "spec", None)
+    mesh = getattr(sharding, "mesh", None)
+    if (mesh is not None and spec is not None and len(spec) >= 2
+            and tuple(spec[-2:]) == ("x", "y")
+            and int(mesh.shape["x"]) == int(mesh.shape["y"])):
+        from common.collectives import transpose_xy
+        out = transpose_xy(z, mesh)
+        sub_spec = P(*spec[len(spec) - z.ndim:]) if len(spec) >= z.ndim else P(*((None,) * (z.ndim - 2)), "x", "y")
+        return jax.lax.with_sharding_constraint(out, NamedSharding(mesh, sub_spec))
+    out = jnp.swapaxes(z, -1, -2)
+    if mesh is not None and spec is not None and len(spec) >= z.ndim:
+        return jax.lax.with_sharding_constraint(
+            out, NamedSharding(mesh, P(*spec[len(spec) - z.ndim:])))
+    return out
+
+
+def _on_shell_antihermitian_delta(Z, sharding=None):
     """``(Z - Z†)/(2i)`` for on-shell slots.
 
     ``Z†`` at the frequency carried by the ROW index is ``conj(Z[n, m])`` at
@@ -233,7 +251,7 @@ def _on_shell_antihermitian_delta(Z):
     for the derivative slot: ω is real).
     """
     def dag(z):
-        return jnp.conj(jnp.swapaxes(z, -1, -2))
+        return jnp.conj(_transpose_band_matrix(z, sharding))
     z_m, z_d = Z
     matrices = tuple(
         jnp.stack([(z[0] - dag(z[1])) / 2j, (z[1] - dag(z[0])) / 2j])
@@ -432,7 +450,7 @@ def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
             Z = nodes(pinned(jax.tree.map(jnp.zeros_like, total)))
         delta = jax.lax.cond(
             anti,
-            lambda z: pinned(_on_shell_antihermitian_delta(z)),
+            lambda z: pinned(_on_shell_antihermitian_delta(z, sharding)),
             lambda z: pinned(z),
             Z,
         )
@@ -451,8 +469,10 @@ def _grid_window_tail(total, nodes, anti, reduce, sharding, pinned):
         Z = nodes(jax.lax.with_sharding_constraint(jnp.zeros_like(total), sharding))
         delta = jax.lax.cond(
             anti,
-            lambda z: (z - jnp.conj(jnp.swapaxes(z, -1, -2))) / 2j,
-            lambda z: z,
+            lambda z: jax.lax.with_sharding_constraint(
+                (z - jnp.conj(_transpose_band_matrix(z, sharding))) / 2j,
+                sharding),
+            lambda z: jax.lax.with_sharding_constraint(z, sharding),
             Z,
         )
         return total + delta
@@ -460,7 +480,7 @@ def _grid_window_tail(total, nodes, anti, reduce, sharding, pinned):
     delta = jax.lax.cond(
         anti,
         lambda z: pinned((
-            tuple((m - jnp.conj(jnp.swapaxes(m, -1, -2))) / 2j for m in z[0]),
+            tuple((m - jnp.conj(_transpose_band_matrix(m, sharding))) / 2j for m in z[0]),
             tuple((d - jnp.conj(d)) / 2j for d in z[1]),
         )),
         lambda z: pinned(z),
