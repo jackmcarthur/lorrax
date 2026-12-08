@@ -122,14 +122,21 @@ def _zeros(shape, dtype, sharding):
         jnp.zeros(shape, dtype=dtype), sharding)
 
 
-def _panel(mesh, A, B, C, *, alpha, beta, transa, transb):
+def _panel(mesh, A, B, C, *, alpha, beta, transa, transb, out_shape=None):
     """The face GEMM: :func:`distrib_la.panel_matmul`, ``alpha·op(A)·op(B) + beta·C``.
     Transposed operands ride the square-mesh panel route (one ``ppermute`` per
-    operand); the panel budget is one output tile per rank."""
+    operand); the panel budget is one output tile per rank.  With ``beta != 0``
+    and ``alpha == 1`` the panels accumulate into ``beta·C`` (C consumed), so
+    no output-sized product is held beside C.  ``C`` may be ``None`` when
+    ``beta == 0``; ``out_shape`` then gives the output shape."""
     from distrib_la._panel_matmul import panel_matmul
     px, py = _mesh_shape(mesh)
-    nq, m, n = (int(v) for v in C.shape)
+    nq, m, n = (int(v) for v in (C.shape if C is not None else out_shape))
     tile = int(A.dtype.itemsize) * nq * (m // px) * (n // py)
+    if beta != 0 and alpha == 1:
+        c0 = C if beta == 1 else jnp.asarray(beta, A.dtype) * C
+        return panel_matmul(A, B, mesh=mesh, panel_bytes=tile, transa=transa,
+                            transb=transb, c=c0)
     d = panel_matmul(A, B, mesh=mesh, panel_bytes=tile, transa=transa, transb=transb)
     if alpha != 1:
         d = jnp.asarray(alpha, A.dtype) * d
@@ -386,8 +393,9 @@ def matmul(
             alpha=alpha_arg, beta=beta_arg,
             transa=transa, transb=transb)
     else:
-        if C is None:
-            C = _zeros(out_shape, A.dtype, sharding)
-        out = _panel(mesh, A, B, C, alpha=alpha_arg, beta=beta_arg,
-                     transa=transa, transb=transb)
+        # No zero C for beta == 0: _panel takes the output shape instead (an
+        # eager call would otherwise allocate an output-sized zero tile).
+        out = _panel(mesh, A, B, C if beta_c != 0 else None, alpha=alpha_arg,
+                     beta=beta_arg, transa=transa, transb=transb,
+                     out_shape=out_shape)
     return out[0] if single else out
