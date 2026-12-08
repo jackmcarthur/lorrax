@@ -102,3 +102,14 @@ def test_q_sample_keeps_zero_and_the_expectation():
         i, ww = sample_q(q_all, 4, seed=seed)
         acc[i] += ww
     assert np.all(np.abs(acc / 2000 - 1.0) < 0.15)
+
+
+def test_device_mixing_is_the_host_mixing():
+    from centroid.refine_stage import apply_sketch, sketch_plan
+    rng = np.random.default_rng(5)
+    blocks, _, _, _ = sketch_plan((0, 12), (0, 40), 9, (5, 4, 7), seed=3)
+    psi = rng.standard_normal((40, 2, 31)) + 1j * rng.standard_normal((40, 2, 31))
+    host = apply_sketch(psi, blocks)
+    dev = apply_sketch(psi, blocks, on_device=True)
+    assert host.shape == dev.shape == (5 + 4 + 7, 2, 31)
+    np.testing.assert_allclose(dev, host, rtol=1e-12, atol=1e-12)

@@ -641,12 +641,25 @@ def sketch_plan(left, right, n_occ: int, sizes, *, seed: int):
     return blocks, (0, n_l), (n_l, n_l + n_o + n_v), n_l + n_o
 
 
-def apply_sketch(psi_k, blocks) -> np.ndarray:
-    """``psi_k (n_band, n_s, n_G)`` of one k -> the sketched band axis ``(sum of block sizes, n_s, n_G)``."""
+def apply_sketch(psi_k, blocks, *, on_device: bool = False) -> np.ndarray:
+    """``psi_k (n_band, n_s, n_G)`` of one k -> the sketched band axis ``(sum of block sizes, n_s, n_G)``.
+
+    ``on_device``: form the combinations on this process's device (the product is ``K n n_s n_G`` operations per
+    block; on the host it took seconds per k on CrI3)."""
     parts = []
     for lo, hi, mix in blocks:
-        if hi > lo:
-            parts.append(psi_k[lo:hi] if mix is None else np.tensordot(mix, psi_k[lo:hi], axes=(1, 0)))
+        if hi <= lo:
+            continue
+        if mix is None:
+            parts.append(psi_k[lo:hi])
+        elif on_device:
+            import jax.numpy as jnp
+            n, ns, ng = psi_k[lo:hi].shape
+            out = jnp.asarray(mix) @ jnp.asarray(np.ascontiguousarray(psi_k[lo:hi]).reshape(n, ns * ng))
+            parts.append(np.asarray(out).reshape(mix.shape[0], ns, ng))
+            del out
+        else:
+            parts.append(np.tensordot(mix, psi_k[lo:hi], axes=(1, 0)))
     return np.concatenate(parts, axis=0)
 
 
@@ -669,11 +682,15 @@ def _spread_sketched(local_full: dict, blocks, nk: int, shape, mesh) -> np.ndarr
     nk_loc = nk_pad // n_dev
     local_ords = _process_local_device_ordinals(mesh)
     local = np.zeros((len(local_ords) * nk_loc, nb, ns, ng), dtype=np.complex128)
+    n_full = max(hi for _, hi, _ in blocks)
     for i, oi in enumerate(local_ords):
         for j in range(nk_loc):
             ki = oi * nk_loc + j
             if ki < int(nk):
-                local[i * nk_loc + j] = apply_sketch(local_full.pop(ki), blocks)
+                local[i * nk_loc + j] = apply_sketch(local_full.pop(ki), blocks, on_device=True)
+            else:
+                # a padding k: the same device products on zeros, so every process compiles the same programs
+                apply_sketch(np.zeros((n_full, ns, ng), dtype=np.complex128), blocks, on_device=True)
     if jax.process_count() == 1:
         return np.ascontiguousarray(local[:int(nk)])
     axes = tuple(mesh.axis_names)
