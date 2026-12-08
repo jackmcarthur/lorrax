@@ -1801,6 +1801,14 @@ def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *, need_zt: 
     return (V, S, jax.lax.with_sharding_constraint(zeta, mush)) if need_zt else (V, S)
 
 
+def _b_bh(gemm, B, Z):
+    """``B (B^H Z)`` as ``B (Z^H B)^H``: the same product, with the conjugate transposes on the
+    thin (mu, g) operands.  The panel GEMM moves a transposed operand's whole local tile
+    across the grid diagonal and transposes it; taking ``B^H`` that way held copies of B's
+    (Q, mu/p, mu/p) block in every G-tile step of the face finalize."""
+    return gemm(B, gemm(Z, B, transa="C"), transb="C")
+
+
 def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
     """Face-channel per-tile ``(to_face, apply, acc)`` programs."""
     room = _face_room()
@@ -1813,7 +1821,7 @@ def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
     from distrib_la import cuda_lhs_jit, matmul
     gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=room)
     apply = cuda_lhs_jit(mesh, (lambda F, Z: gemm(F, Z)) if inverse else
-                         (lambda B, Z: gemm(B, gemm(B, Z, transa="C"))), out_shardings=face)
+                         (lambda B, Z: _b_bh(gemm, B, Z)), out_shardings=face)
     acc = cuda_lhs_jit(
         mesh, lambda zeta, v, ngk, sl, t, V, S: _face_acc_body(
             mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=True),
@@ -1839,7 +1847,7 @@ def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
 
     def step(F, Z_in, v, ngk, sl, t, V, S):
         Z_face = Z_in if to_face is None else to_face(Z_in)
-        zeta = gemm(F, Z_face) if inverse else gemm(F, gemm(F, Z_face, transa="C"))
+        zeta = gemm(F, Z_face) if inverse else _b_bh(gemm, F, Z_face)
         zeta = jax.lax.with_sharding_constraint(zeta, face)
         return _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=need_zt)
 
