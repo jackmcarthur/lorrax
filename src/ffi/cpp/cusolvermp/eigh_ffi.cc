@@ -229,6 +229,7 @@ static ffi::Error BatchedEighImpl(
         void* h_ws_q = plan->h_ws > 0
             ? (static_cast<char*>(ctx->h_workspace) + static_cast<size_t>(q) * h_ws_stride)
             : nullptr;
+        if (plan->h_ws > 0) h_ws_guard.active = true;
         const cusolverStatus_t mp_st = mp::Syevd<T>(
             ctx->handle, jobz, CUBLAS_FILL_MODE_LOWER, n,
             d_A_col, 1, 1, plan->desc[0], d_W + q * n, d_Q + q * tile_elems, 1, 1, plan->desc[1],
@@ -238,7 +239,6 @@ static ffi::Error BatchedEighImpl(
             os << "cusolverMpSyevd (q=" << q << ") failed: status=" << int(mp_st);
             return ffi::Error(ffi::ErrorCode::kInternal, os.str());
         }
-        if (plan->h_ws > 0) h_ws_guard.active = true;
     }
     if (h_ws_guard.active) {
         h_ws_guard.active = false;

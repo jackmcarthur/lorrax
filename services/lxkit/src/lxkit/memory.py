@@ -788,8 +788,12 @@ def routes() -> list:
 
 
 def _is_module_does_not_fit(exc: BaseException) -> bool:
-    """True when ``exc`` is ``runtime.aot_memory.ModuleDoesNotFit`` (matched without upward import)."""
-    return any(cls.__name__ == "ModuleDoesNotFit" for cls in type(exc).__mro__)
+    """True when ``exc`` is ``ModuleDoesNotFit`` or an XLA compile-time ``RESOURCE_EXHAUSTED``."""
+    if any(cls.__name__ == "ModuleDoesNotFit" for cls in type(exc).__mro__):
+        return True
+    if isinstance(exc, RuntimeError) and "RESOURCE_EXHAUSTED" in str(exc):
+        return True
+    return False
 
 
 def admit(stage: str, routes, room_bytes: float, *, probe=None, runs_in: Optional[str] = None,

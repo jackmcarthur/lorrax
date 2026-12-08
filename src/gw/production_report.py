@@ -265,6 +265,7 @@ def memory_budget_table_lines(
     trs_allowed: bool = True,
     n_pole: int = 0,
     persist_w0: bool = True,
+    include_hartree: bool = False,
 ) -> tuple[list[str], list[dict]]:
     """Build quantum-chemistry-style MEMORY & ROUTING PLAN ASCII tables (<= 92 cols).
 
@@ -320,10 +321,13 @@ def memory_budget_table_lines(
     s1_tensor = f"2*psi(npar={n_par},b,mu)/P + {nV}*V(q)"
 
     # 2. Stage 1: ISDF load, zeta C, zeta factor B (eigh), zeta mu-batch, V(q)
+    # When linalg="distributed", budget already withholds distributed_context (ctx1),
+    # while second_context (ctx2) is charged inside memory.room() at runtime.
+    ctx1_pending = 0.0 if layout == "distributed" else ctx1
     load_b = 4.0 * PsiG + F
     cct_b = PsiG + F + QM + (nk + n_par) * (ns ** 2) * M + F
     factor_loc_b = PsiG + F + 2.0 * QM + 5.5 * q_per_rank * n2
-    factor_dist_b = PsiG + F + 2.0 * QM + (3 * nq + 2) * M + ctx1
+    factor_dist_b = PsiG + F + 2.0 * QM + (3 * nq + 2) * M + ctx1_pending
     if layout == "distributed":
         factor_b, factor_scale, factor_lbl = factor_dist_b, "O(1)", "zeta B eigh (dist + ctx)"
     elif layout == "local":
@@ -385,7 +389,7 @@ def memory_budget_table_lines(
     from .w_isdf import dyson_lu_workspace, dyson_q_chunk, dyson_room, dyson_route_prices
     from lxkit import memory as _lx_mem
 
-    dyson_contexts = ctx1 + ctx2
+    dyson_contexts = ctx1_pending + ctx2
     alloc_room_est = max(0.0, budget - 3.0 * QM - F)
     qc = dyson_q_chunk(mu, nq, ranks, budget, contexts=dyson_contexts,
                        allocator_room=alloc_room_est)
@@ -426,7 +430,8 @@ def memory_budget_table_lines(
         w_dyson_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
         w_dyson_lbl = f"local Dyson 1-round (5*n2+3QM)"
         dyson_route = "local-batch"
-        dyson_reason = f"fits <= {_fmt_mem_gib(room)}"
+        dyson_reason = (f"fits <= {_fmt_mem_gib(room)}" if dyson_local_ok
+                        else f"no dist LU; local ws {_fmt_mem_gib(dyson_local_ws)} > room")
     else:
         w_dyson_b = dyson_dist_total
         w_dyson_scale = "O(1)"
@@ -490,7 +495,7 @@ def memory_budget_table_lines(
     ]
     if is_ppm:
         sig_candidates.append((fit_ppm_b, "O(1)", "fit_ppm (W pair + 3*QM)"))
-    if fft_ok:
+    if include_hartree and fft_ok:
         from .qsgw_density import DENSITY_BOX_COPIES, density_band_chunk
         from runtime.tiles import tile_units
         n_r = int(fft_t[0] * fft_t[1] * fft_t[2])
@@ -1524,6 +1529,9 @@ class GWProductionReport(ProductionReport):
                  if kg_raw is not None and len(kg_raw) == 3 else None)
         trs_allowed = bool(getattr(sym, "trs_allowed", True))
         persist_w0 = bool(getattr(config, "write_restart_tensors", True))
+        qp_solver = getattr(config, "qp_solver", None)
+        qp_solver_val = str(getattr(qp_solver, "value", qp_solver) or "").strip().lower()
+        include_hartree = qp_solver_val == "self_consistent"
         lines, planned = memory_budget_table_lines(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
@@ -1532,7 +1540,7 @@ class GWProductionReport(ProductionReport):
             force_distributed_qp=force_dist_qp,
             n_parent=n_parent, sys_dim=sys_dim, compute_mode=compute_mode,
             fft_grid=fft_grid, kgrid=kgrid, trs_allowed=trs_allowed,
-            persist_w0=persist_w0,
+            persist_w0=persist_w0, include_hartree=include_hartree,
         )
         if self._verbose():
             self.heading("Memory & routing plan")

@@ -127,19 +127,30 @@ def _extract_card_metrics(card: dict[str, Any]) -> dict[str, float | None]:
 def parse_telemetry_line(record: dict[str, Any]) -> tuple[float, str, dict[str, dict[str, float | None]]] | None:
     """Parse one telemetry JSONL record into ``(ts, host, {gcd_id: metrics})``.
 
-    Accepts both nested ``{"ts": ..., "host": ..., "cards": {"card0": {...}}}``
-    and flat ``{"ts": ..., "host": ..., "card0": {...}}`` layouts.
+    Accepts nested ``{"ts": ..., "host": ..., "cards": {"card0": {...}}}``,
+    Frontier sidecar ``{"t": ..., "smi": {"card0": {...}}}``, and flat
+    ``{"ts": ..., "host": ..., "card0": {...}}`` layouts.  Skips ``"system"``
+    metadata blocks and any entry with no recognized GPU telemetry fields.
     """
-    ts = _parse_float(record.get("ts"))
+    ts = _parse_float(record.get("ts") if "ts" in record else record.get("t"))
     if ts is None:
         return None
     host = str(record.get("host", ""))
-    cards_raw = record.get("cards") if isinstance(record.get("cards"), dict) else record
+    if isinstance(record.get("cards"), dict):
+        cards_raw = record["cards"]
+    elif isinstance(record.get("smi"), dict):
+        cards_raw = record["smi"]
+    else:
+        cards_raw = record
     parsed: dict[str, dict[str, float | None]] = {}
     for k, v in cards_raw.items():
-        if k in ("ts", "host", "cards", "error") or not isinstance(v, dict):
+        ks = str(k)
+        if ks in ("ts", "t", "host", "cards", "smi", "error", "system") or not isinstance(v, dict):
             continue
-        parsed[str(k)] = _extract_card_metrics(v)
+        metrics = _extract_card_metrics(v)
+        if all(val is None for val in metrics.values()):
+            continue
+        parsed[ks] = metrics
     return ts, host, parsed
 
 
@@ -359,7 +370,7 @@ def analyze_telemetry(
     idle_min_ms: float = 50.0,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Analyze a ``rocm-smi --json`` JSONL trace, optionally aligned to ``memtrace.jsonl``."""
-    by_gcd: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    by_host_gcd: dict[tuple[str, str], list[dict[str, Any]]] = collections.defaultdict(list)
     hosts: set[str] = set()
     ts_min = math.inf
     ts_max = -math.inf
@@ -384,7 +395,13 @@ def analyze_telemetry(
             ts_min = min(ts_min, ts)
             ts_max = max(ts_max, ts)
             for gcd, metrics in cards.items():
-                by_gcd[gcd].append(dict(ts=ts, **metrics))
+                by_host_gcd[(host, gcd)].append(dict(ts=ts, **metrics))
+
+    multi_host = len(hosts) > 1
+    by_gcd: dict[str, list[dict[str, Any]]] = {}
+    for (host, gcd), rows in by_host_gcd.items():
+        key = f"{host}:{gcd}" if (multi_host and host) else gcd
+        by_gcd.setdefault(key, []).extend(rows)
 
     for rows in by_gcd.values():
         rows.sort(key=lambda r: r["ts"])
@@ -430,9 +447,24 @@ def analyze_telemetry(
             st_summary = _summarize_series(st_rows)
             st_summary["wall_s"] = round(sum(w["t_close"] - w["t_open"] for w in wins), 4)
             st_summary["calls"] = len(wins)
-            st_summary["idle_total_s"] = round(
-                sum(iv["duration_ms"] for iv in all_idle if iv["stage"] == st) / 1000.0, 4
-            )
+            # Clip every idle bubble against this stage's windows so both leaf and
+            # parent stages report exact idle-bubble overlap (no double-counting if
+            # multiple windows overlap, by taking per-interval merged window overlap).
+            stage_idle_s = 0.0
+            merged_wins: list[tuple[float, float]] = []
+            for w in sorted(wins, key=lambda x: (x["t_open"], x["t_close"])):
+                if merged_wins and w["t_open"] <= merged_wins[-1][1]:
+                    merged_wins[-1] = (merged_wins[-1][0], max(merged_wins[-1][1], w["t_close"]))
+                else:
+                    merged_wins.append((w["t_open"], w["t_close"]))
+            for iv in all_idle:
+                a0, a1 = iv["t_start"], iv["t_end"]
+                for w0, w1 in merged_wins:
+                    lo = max(a0, w0)
+                    hi = min(a1, w1)
+                    if hi > lo:
+                        stage_idle_s += (hi - lo)
+            st_summary["idle_total_s"] = round(stage_idle_s, 4)
             st_summary["per_gcd"] = st_per_gcd
             per_stage[st] = st_summary
 

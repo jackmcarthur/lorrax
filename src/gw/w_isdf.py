@@ -1987,12 +1987,23 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     def _post_dyson_chunk_room(eff_qc: int) -> bool:
         if p.backend != "cusolvermp":
             return False
-        from distrib_la import lu_workspace_query
+        from distrib_la import ROUTE_BATCH_RESHARD, lu_workspace_query
         from lxkit import memory as _mem
+        route_for = getattr(p, "route_for", None)
+        if route_for is not None and route_for((eff_qc, n_ext, n_ext), np.complex128) == ROUTE_BATCH_RESHARD:
+            return False
+        # Account for row-major C++ transpose scratch (d_A_col + d_B_col = 2 * tile_bytes)
+        # beside the (A_c, B_c) live tiles and cuSOLVERMp LU workspace.
+        rm_scratch = 2 * tile_bytes
+        live_avail = (
+            max(0, int(_mem.room()) - 2 * int(eff_qc) * tile_bytes - rm_scratch)
+            if _mem.run() else None
+        )
         if room_key is not None:
-            avail_room = int(room_key)
-        elif _mem.run():
-            avail_room = max(0, int(_mem.room()) - 2 * int(eff_qc) * tile_bytes)
+            key_avail = max(0, int(room_key) - rm_scratch)
+            avail_room = key_avail if live_avail is None else min(key_avail, live_avail)
+        elif live_avail is not None:
+            avail_room = live_avail
         else:
             return False
         try:
@@ -2017,10 +2028,12 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         else:
             eff_qc = nb
         posted = _post_dyson_chunk_room(eff_qc)
+        out_arr = None
         try:
             if eff_qc >= nb:
                 A, B = _prepare_ab(V_flat, chi_flat, pref)
-                return p.batched(A, B)
+                out_arr = p.batched(A, B)
+                return out_arr
             # q-chunked distributed Dyson: materialize only eff_qc parents in (A, B, A_T, B_T)
             # simultaneously and update donated chi_flat in place into W.
             W_acc = chi_flat
@@ -2033,9 +2046,12 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 del A_c, B_c
                 W_acc = _chunk_write(w)(W_acc, W_c, q0_i)
                 del W_c
-            return W_acc
+            out_arr = W_acc
+            return out_arr
         finally:
             if posted:
+                if out_arr is not None and not isinstance(out_arr, jax.core.Tracer):
+                    jax.block_until_ready(out_arr)
                 p.chunk_room(n_ext, n_ext, None)
 
     _w_solve_cache[cache_key] = _solve_dist
@@ -2169,7 +2185,12 @@ def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *, q_
           if q_chunk is None else max(1, min(int(stack), int(q_chunk))))
     faces = 16.0 * n * n * (2 * int(stack) + 4 * qc - 2) / int(ranks)
     room = max(0, int(budget - faces - float(contexts)))
-    return room if allocator_room is None else min(room, int(allocator_room))
+    if allocator_room is None:
+        return room
+    # allocator_room is measured while V and chi are already live, before (A, B, A_T, B_T)
+    # for qc parents are allocated (lu_one_tile prices one q's transposed pair itself).
+    work_faces = 16.0 * n * n * max(0, 4 * qc - 2) / int(ranks)
+    return min(room, max(0, int(allocator_room - work_faces)))
 
 
 def _dyson_route(dyson, n, stack, mesh_xy):
@@ -2197,9 +2218,14 @@ def _dyson_route(dyson, n, stack, mesh_xy):
         return ("distributed", None) if dyson == "distributed" else ("local", None)
     platform = mesh_platform(mesh_xy)
     contexts = dyson_contexts(platform)
+    # memory.resolve(..., linalg="distributed") holds second_context outside room(),
+    # not inside budget; account for it against budget when contexts(layouts=2) withheld 0.
+    sec_ctx = float(memory.run().get("second_context", 0.0)) if (
+        platform == "CUDA" and contexts.fixed == 0.0) else 0.0
+    dyson_budget = max(0.0, budget - sec_ctx)
     alloc_room = memory.room()
-    qc = dyson_q_chunk(n, stack, ranks, budget, contexts=contexts.fixed, allocator_room=alloc_room)
-    room = dyson_room(n, stack, ranks, budget, contexts.fixed, alloc_room, q_chunk=qc)
+    qc = dyson_q_chunk(n, stack, ranks, dyson_budget, contexts=contexts.fixed, allocator_room=alloc_room)
+    room = dyson_room(n, stack, ranks, dyson_budget, contexts.fixed, alloc_room, q_chunk=qc)
     try:
         lu_ws, refused = dyson_lu_workspace(n, mesh_xy.shape['x'], mesh_xy.shape['y'],
                                             platform, room), None
@@ -2515,7 +2541,7 @@ def compute_chi0_imag_ordered(wfns, quad, meta, mesh_xy, *, q_neg_index,
     F_q = _run_minimax_chi(wfns, meta, mesh_xy, args, complex_contour=True)
     # On the imaginary axis -conj(z) = z: the partner is the same sweep.
     qs, ps = _q_negation_pairs(
-        q_neg_index, F_q.shape[0], caller="compute_chi0_imag_ordered")
+        q_neg_index, F_q.shape[0], caller="compute_chi0_imag_ordered", carrier_ref=F_q)
     return _complete_ordered_self(F_q, qs, ps)
 
 
@@ -2529,7 +2555,7 @@ def precompile_chi0_imag_ordered(wfns, quad, meta, mesh_xy, *,
     _run_minimax_chi(wfns, meta, mesh_xy, args, complex_contour=True, compile_only=True)
 
 
-def _q_negation_operand(q_neg_index, nq, *, caller):
+def _q_negation_operand(q_neg_index, nq, *, caller, carrier_ref=None):
     """Authenticate the full flat-q negation involution and place it as int32."""
     q_neg = np.asarray(q_neg_index)
     nq = int(nq)
@@ -2539,10 +2565,11 @@ def _q_negation_operand(q_neg_index, nq, *, caller):
         raise ValueError(
             f"{caller}: q_neg_index must be an involution over the full "
             f"flat-q axis [0, {nq}); got shape {q_neg.shape}.")
-    return jnp.asarray(q_neg, dtype=jnp.int32)
+    arr = np.asarray(q_neg, dtype=np.int32)
+    return _place_on_carrier(arr, carrier_ref) if carrier_ref is not None else jnp.asarray(arr)
 
 
-def _q_negation_pairs(q_neg_index, nq, *, caller):
+def _q_negation_pairs(q_neg_index, nq, *, caller, carrier_ref=None):
     """Validate the flat-q involution and return disjoint ``(qs, ps)`` pairs with ``qs <= ps``."""
     q_neg = np.asarray(q_neg_index)
     nq = int(nq)
@@ -2554,6 +2581,8 @@ def _q_negation_pairs(q_neg_index, nq, *, caller):
             f"flat-q axis [0, {nq}); got shape {q_neg.shape}.")
     qs = np.nonzero(np.arange(nq) <= q_neg)[0].astype(np.int32)
     ps = q_neg[qs].astype(np.int32)
+    if carrier_ref is not None:
+        return _place_on_carrier(qs, carrier_ref), _place_on_carrier(ps, carrier_ref)
     return jnp.asarray(qs, dtype=jnp.int32), jnp.asarray(ps, dtype=jnp.int32)
 
 
@@ -2693,7 +2722,7 @@ def compute_chi0_contour_ordered(
     if not return_reflected:
         q_neg_jax = _q_negation_operand(
             q_neg_index, ori[0].shape[0],
-            caller="compute_chi0_contour_ordered")
+            caller="compute_chi0_contour_ordered", carrier_ref=ori[0])
         completed = []
         for i in range(z.size):
             a, b = ori[i], ori[z.size + i]
@@ -2703,7 +2732,7 @@ def compute_chi0_contour_ordered(
         return completed[0] if z.size == 1 else tuple(completed)
     qs, ps = _q_negation_pairs(
         q_neg_index, ori[0].shape[0],
-        caller="compute_chi0_contour_ordered")
+        caller="compute_chi0_contour_ordered", carrier_ref=ori[0])
     completed, reflected = [], []
     for i in range(z.size):
         a, b = ori[i], ori[z.size + i]

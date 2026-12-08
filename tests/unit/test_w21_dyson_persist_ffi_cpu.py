@@ -965,10 +965,13 @@ def test_w_isdf_dyson_posts_chunk_room_and_cleans_up(monkeypatch):
             mesh, 1, n_ext, n_ext, mode="distributed", room=20 << 30)
         out = solve_fn(V, chi, pref)
         out.block_until_ready()
+        tile_bytes = (n_ext * n_ext * 16) // 4
+        rm_scratch = 2 * tile_bytes
+        expected_cap = (((17 << 30) - rm_scratch) >> 30) << 30
         assert events == [
             ("chunk_room", 8, 8, 0),
             ("query", 8, 8, 0),
-            ("chunk_room", 8, 8, 17 << 30),
+            ("chunk_room", 8, 8, expected_cap),
             ("batched", (1, 8, 8)),
             ("chunk_room", 8, 8, None),
         ]

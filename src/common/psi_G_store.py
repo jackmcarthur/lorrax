@@ -1078,9 +1078,10 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                         kv[None, :] * r_frac, axis=-1)) * w * inv_sqrt_n
                     return (_a @ E) * bloch[None, :]
 
+                from lxkit import ordered_psum_scatter
                 X = jax.lax.map(one_tile, (r_t, r_frac_t, w_t))
                 X = jnp.moveaxis(X, 0, 1).reshape(bc_w, ns_s, -1)[:, :, :mu_pad]
-                Xs = jax.lax.psum_scatter(X, XY, scatter_dimension=2, tiled=True)
+                Xs = ordered_psum_scatter(X, XY, scatter_dimension=2, tiled=True)
                 Xy = to_transpose_partner(Xs, px)
                 Xx = jnp.conj(Xs)
                 if ns_o > ns_s:

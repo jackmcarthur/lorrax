@@ -440,3 +440,52 @@ def test_rocm_telemetry_analyze_per_gcd_stage_alignment_and_idle_bubbles(tmp_pat
     # Only the 500ms bubble on card0 & card1 (> 50ms); the 20ms dip on card0 was filtered out!
     assert len(idle) == 2, idle
     assert all(float(r["duration_ms"]) > 50.0 and r["stage"] == "gw_jax.isdf" for r in idle)
+
+
+def test_rocm_telemetry_handles_frontier_t_smi_system_multinode_and_parent_idle(tmp_path):
+    rt = _load_tool("tools/rocm_telemetry_analyze.py", "rocm_telemetry_test_mod2")
+
+    tel_path = tmp_path / "frontier_multi.jsonl"
+    mem_path = tmp_path / "memtrace_nested.jsonl"
+    out_path = tmp_path / "summary.json"
+
+    rows = [
+        {"t": 100.0, "host": "frontier01", "smi": {
+            "system": {"Driver version": "6.10"},
+            "card0": {"GPU use (%)": "90", "VRAM Total Used Memory (B)": "20000000000"},
+        }},
+        {"t": 100.5, "host": "frontier01", "smi": {
+            "system": {"Driver version": "6.10"},
+            "card0": {"GPU use (%)": "0", "VRAM Total Used Memory (B)": "20000000000"},
+        }},
+        {"t": 101.0, "host": "frontier01", "smi": {
+            "system": {"Driver version": "6.10"},
+            "card0": {"GPU use (%)": "95", "VRAM Total Used Memory (B)": "30000000000"},
+        }},
+        {"t": 100.0, "host": "frontier02", "smi": {
+            "card0": {"GPU use (%)": "80", "VRAM Total Used Memory (B)": "25000000000"},
+        }},
+        {"t": 101.0, "host": "frontier02", "smi": {
+            "card0": {"GPU use (%)": "85", "VRAM Total Used Memory (B)": "28000000000"},
+        }},
+    ]
+    tel_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    mem_path.write_text(
+        "\n".join([
+            json.dumps({"name": "gw_jax.sigma", "depth": 0, "t_open": 99.9, "t_close": 101.2}),
+            json.dumps({"name": "sigma.tau_sweep", "depth": 1, "t_open": 100.2, "t_close": 100.8}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    assert rt.main([
+        "analyze", "--telemetry", str(tel_path), "--memtrace", str(mem_path), "--out", str(out_path)
+    ]) == 0
+    summary = json.loads(out_path.read_text())
+    assert "system" not in summary["per_gcd"]
+    assert set(summary["per_gcd"]) == {"frontier01:card0", "frontier02:card0"}
+    # Parent stage gw_jax.sigma must inherit the clipped idle bubble from child sigma.tau_sweep.
+    assert summary["per_stage"]["sigma.tau_sweep"]["idle_total_s"] > 0.4
+    assert summary["per_stage"]["gw_jax.sigma"]["idle_total_s"] >= (
+        summary["per_stage"]["sigma.tau_sweep"]["idle_total_s"]
+    )
+

@@ -2985,7 +2985,7 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
         kbox_wparent = rocm_kbox_wparent_target(mesh, kg, ns, 1, 1) if fused_w else None
         kbox = rocm_kbox_target(mesh, kg, "kconv_klead_unfold", ns)
         if kbox is not None or kbox_wparent is not None:
-            stores_rows_in_kernel = True
+            stores_rows_in_kernel = (kbox is not None)
             attrs = _kgrid_attrs(kg, scale=np.float64(si * sf * float(mult)), cubin_dir=cubin_cache_dir())
             empty_i64 = np.empty((0,), dtype=np.int64)
             wparent_attrs = _kgrid_attrs(
@@ -2994,9 +2994,10 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
                 perm_r=empty_i64, phase_r=empty_i64, cubin_dir=cubin_cache_dir())
             w_prep_local = make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm) if fused_w else None
         else:
-            _, conv_local = _klead_locals(mesh, kg, norm, mult)
             w_prep_local = ((lambda o: o) if backend == "plan"
                             else make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm)) if fused_w else None
+        if kbox is None:
+            _, conv_local = _klead_locals(mesh, kg, norm, mult)
 
         def apply_tables(g, gt, v_r, t, conj_src, block, live, wt=None, tw=None):
             if fused_w and kbox_wparent is not None and block is None:

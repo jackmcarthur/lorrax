@@ -297,7 +297,7 @@ def _snap(lo, hi, step):
 
 
 def semicore_patches_ev(energy_rel_ev, semicore_kn, near_lo_ev, *, pad_ev=SUPPORT_PAD_EV,
-                        previous=()):
+                        previous=(), min_eta_ev=SEMICORE_ETA_EV):
     """The held automatic patches, one per coarse manifold: ``((lo, hi, eta), ...)``.
 
     Each masked energy below the near grid is padded by ``pad_ev``; padded
@@ -336,7 +336,7 @@ def semicore_patches_ev(energy_rel_ev, semicore_kn, near_lo_ev, *, pad_ev=SUPPOR
                           default=-np.inf)
             hi_cap = min(hi_cap, max(req_hi, prev_hi))
         if hi_cap > lo:
-            out.append((lo, hi_cap, float(SEMICORE_ETA_EV)))
+            out.append((lo, hi_cap, max(float(SEMICORE_ETA_EV), float(min_eta_ev))))
     return tuple(out)
 
 
@@ -419,7 +419,9 @@ def window_labels(omega_ev, windows, eta_ev):
     group = np.full(w.shape, -1, dtype=np.int64)
     for g, win in enumerate(windows or ()):
         inside = (w >= float(win[0]) - 1e-9) & (w <= float(win[1]) + 1e-9)
-        eta[inside], group[inside] = float(win[2]), g
+        is_fixed = bool(win[3]) if len(win) > 3 else False
+        win_eta = float(win[2]) if is_fixed else max(float(win[2]), float(eta_ev))
+        eta[inside], group[inside] = win_eta, g
     return eta, group
 
 
@@ -487,11 +489,14 @@ def coarse_windows_plan(sigma, energy_rel_ev, semicore_kn, near_lo_ev, held=None
                 "below the coarse floor (or its Sigma is static).")
         return None, "", ()
     auto = semicore & ~_inside_any(energy_rel_ev, users)
+    base_eta_ev = float(getattr(sigma, "regularization_ev", 0.0) or 0.0)
+    min_eta_ev = max(float(SEMICORE_ETA_EV), base_eta_ev)
     if held is None:
-        patch, event = semicore_patches_ev(energy_rel_ev, auto, near_lo_ev), "plan"
+        patch, event = semicore_patches_ev(
+            energy_rel_ev, auto, near_lo_ev, min_eta_ev=min_eta_ev), "plan"
     elif semicore_patch_escapes(energy_rel_ev, semicore, near_lo_ev, held, users).any():
         candidate = semicore_patches_ev(
-            energy_rel_ev, auto, near_lo_ev, previous=held)
+            energy_rel_ev, auto, near_lo_ev, previous=held, min_eta_ev=min_eta_ev)
         if candidate == tuple(held):
             patch, event = held, "hold"
         else:

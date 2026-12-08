@@ -4480,7 +4480,8 @@ def prepare_band_metadata(centroid_indices, config, mesh_xy, n_rmu, print0, sym,
         centroid_indices, sym, lattice, mesh_xy)
     log.debug(f"  {mu_basis.describe()}")
     coarse = None
-    if config.compute_mode.is_dynamic:
+    if (config.compute_mode.is_dynamic
+            and getattr(config.sigma, "frequency_integration", "pole_model") != "contour_deformation"):
         # b3 counts bands as on main; the coarse class is a Sigma read class,
         # the same for the one-shot and every SC map.
         coarse = coarse_class_for_deck(config, wfn, print0)

@@ -1495,7 +1495,7 @@ def _compute_mpa_sigma(
         material_class=material_class,
         print_fn=print_fn)
     patch = getattr(config, "sc_coarse_windows_ev", None) or None
-    if patch is not None:
+    if patch is not None and cd_handle is None:
         # THE COARSE (SEMICORE) WINDOWS (gw.qp_support): their samples sit in
         # the grid below the near support and are evaluated at their own eta,
         # in crossing rule windows grouped by the node law (sigma_box_plan),

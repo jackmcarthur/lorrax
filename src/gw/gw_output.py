@@ -544,8 +544,8 @@ def _stream_write_w0_slab(
         else:
             for q0 in range(0, nq, q_chunk):
                 q1 = min(nq, q0 + q_chunk)
-                slab = W_src[q0:q1]
-                owns_slab = (q1 - q0 < nq) and (slab is not W_src)
+                slab = W_src if (q0 == 0 and q1 == nq) else W_src[q0:q1]
+                owns_slab = isinstance(slab, jax.Array) and (q1 - q0 < nq) and (slab is not W_src)
                 if basis is not None:
                     slab = basis.unpack_operator(slab, consume=owns_slab)
                     owns_slab = True
@@ -650,6 +650,11 @@ def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta
         _stream_write_w0_slab(
             tensors_filename, W_full, n_rmu_logical=int(meta.n_rmu),
             mesh=mesh_xy, mu_basis=unpack_basis, qirr=qirr, name=LADDER_W0)
+    if W_full is not None and W_full is not W_op.values:
+        import jax
+        if isinstance(W_full, jax.Array) and not W_full.is_deleted():
+            W_full.delete()
+    del W_full
 
     def _publish_ladder():
         with open_h5_settled(tensors_filename, "a") as f:

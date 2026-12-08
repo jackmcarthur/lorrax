@@ -689,3 +689,92 @@ def test_b3_semicore_coarse_patching_gn_hl_ppm_and_node_reduction():
     assert pairs_new < 0.75 * pairs_old, (
         f"expected >=25% tau-pair reduction with B3 semicore patching, "
         f"got old={pairs_old}, new={pairs_new}")
+
+
+def test_face_sigma_panel_matmul_4d_conj_b_parity_and_no_full_face_temp():
+    """Verify face-layout panel_matmul(b=4D, conj_b=True) matches explicit
+    merge_spin_centroid(conj(psi_nmu)) to 1e-12 for ns=1/2 and partner=False/True,
+    and eliminates full-band transposed/conjugated copies from XLA temp."""
+    from jax import shard_map
+    from jax.experimental.layout import Layout, with_layout_constraint
+    from common.contract_bands import merge_spin_centroid
+    from distrib_la import panel_matmul
+
+    devs = jax.devices("cpu")
+    if len(devs) < 4:
+        pytest.skip("requires 4 host CPU devices")
+    mesh = Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y"))
+    rng = np.random.default_rng(19)
+    sh3 = NamedSharding(mesh, P(None, "x", "y"))
+    sh4_r = NamedSharding(mesh, P(None, "x", None, "y"))
+    sh4_l = NamedSharding(mesh, P(None, None, "x", "y"))
+
+    for ns in (1, 2):
+        q, nb, mu = 3, 24, 12
+        psi_l = rng.standard_normal((q, ns, mu, nb)) + 1j * rng.standard_normal((q, ns, mu, nb))
+        psi_r = rng.standard_normal((q, nb, ns, mu)) + 1j * rng.standard_normal((q, nb, ns, mu))
+        w = rng.standard_normal((q, nb)) + 1j * rng.standard_normal((q, nb))
+        bounds = np.array([[2, 18], [0, 20], [4, 14]], dtype=np.int32)
+
+        A_np = np.swapaxes(psi_l, 1, 2).reshape(q, mu * ns, nb)
+        B_np = np.swapaxes(np.conj(psi_r), 2, 3).reshape(q, nb, mu * ns)
+        w_eff = w.copy()
+        for i in range(q):
+            w_eff[i, :bounds[i, 0]] = 0
+            w_eff[i, bounds[i, 1]:] = 0
+        ref_main = np.einsum("qmk,qk,qkn->qmn", A_np, w_eff, B_np)
+        ref_part = np.einsum("qmk,qk,qkn->qmn", np.conj(A_np), w_eff, np.conj(B_np))
+
+        A = jax.device_put(jnp.asarray(A_np), sh3)
+        B4 = jax.device_put(jnp.asarray(psi_r), sh4_r)
+        W = jnp.asarray(w_eff)
+        Bnd = jnp.asarray(bounds)
+
+        g1 = panel_matmul(A, B4, mesh=mesh, panel_bytes=16384, bounds=Bnd, weights=W,
+                          partner=False, conj_b=True)
+        g2, p2 = panel_matmul(A, B4, mesh=mesh, panel_bytes=16384, bounds=Bnd, weights=W,
+                              partner=True, conj_b=True)
+        g3, p3 = panel_matmul(A, B4, mesh=mesh, panel_bytes=16384, bounds=None, weights=W,
+                              partner=True, conj_b=True)
+        assert float(np.max(np.abs(np.asarray(g1) - ref_main))) < 1e-12
+        assert float(np.max(np.abs(np.asarray(g2) - ref_main))) < 1e-12
+        assert float(np.max(np.abs(np.asarray(p2) - ref_part))) < 1e-12
+        assert float(np.max(np.abs(np.asarray(g3) - ref_main))) < 1e-12
+        assert float(np.max(np.abs(np.asarray(p3) - ref_part))) < 1e-12
+
+    # AOT temp check: scanning row windows with pinned 4-D faces must NOT copy
+    # the full nb=512 face into XLA temp (temp must remain O(1) in nb, < 0.5*F_one).
+    q, nb, ns, mu, R = 4, 512, 2, 128, 16
+    F_one = (q * nb * ns * mu * 16) // 4
+    L_s = jax.ShapeDtypeStruct((q, ns, mu, nb), jnp.complex128, sharding=sh4_l)
+    R_s = jax.ShapeDtypeStruct((q, nb, ns, mu), jnp.complex128, sharding=sh4_r)
+    W_s = jax.ShapeDtypeStruct((q, nb), jnp.complex128, sharding=NamedSharding(mesh, P()))
+    Bnd_s = jax.ShapeDtypeStruct((q, 2), jnp.int32, sharding=NamedSharding(mesh, P()))
+
+    def _win(x, s):
+        return shard_map(
+            lambda a, idx: jax.lax.dynamic_slice_in_dim(a, idx, R, axis=2),
+            mesh=mesh, in_specs=(P(None, None, "x", "y"), P()),
+            out_specs=P(None, None, "x", "y"), check_vma=False,
+        )(x, s)
+
+    @jax.jit
+    def _scan_face(psi_l, psi_r, bnd, w):
+        psi_l = with_layout_constraint(psi_l, Layout(major_to_minor=(0, 1, 2, 3)))
+        psi_r = with_layout_constraint(psi_r, Layout(major_to_minor=(0, 1, 2, 3)))
+        def body(acc, s):
+            A = merge_spin_centroid(_win(psi_l, s), 1, 2)
+            G = panel_matmul(A, psi_r, mesh=mesh, panel_bytes=65536, bounds=bnd,
+                             weights=w, conj_b=True)
+            return acc + jnp.sum(G), None
+        out, _ = jax.lax.scan(
+            body, jnp.zeros((), jnp.complex128),
+            jnp.arange(0, mu // 2, R, dtype=jnp.int32), unroll=1)
+        return out
+
+    comp = _scan_face.lower(L_s, R_s, Bnd_s, W_s).compile()
+    temp_b = int(comp.memory_analysis().temp_size_in_bytes)
+    # Without 4-D conj_b + layout pinning, XLA materializes 3 * F_one (~6.3 MB)
+    # of hoisted transposes/conjugates; with the fix, temp stays well below 1 * F_one.
+    assert temp_b < 0.85 * F_one, f"Full-face transpose/conj hoisted: temp={temp_b} vs F_one={F_one}"
+

@@ -180,7 +180,12 @@ inline ::xla::ffi::Error select_rhs_chunk(
 {
     const int Py = ctx->q;
     const int64_t lld = (n + ctx->p - 1) / ctx->p;
-    const int64_t local = (nrhs + Py - 1) / Py, blk = local / nb_b;
+    const int64_t local = (nrhs + Py - 1) / Py;
+    if (nb_b < 1) {
+        return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInvalidArgument,
+                                 std::string(who) + ": nb_b must be >= 1");
+    }
+    const int64_t blk = local / nb_b;
     if (blk < 1 || local % nb_b) {
         return ::xla::ffi::Error(::xla::ffi::ErrorCode::kInvalidArgument,
                                  std::string(who) + ": nb_b must divide the local RHS columns");

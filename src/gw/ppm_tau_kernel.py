@@ -420,6 +420,12 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         right_spec = P(None, None, "y") if sum_layout == "axis" else P(None, "x", None, "y")
         rows_all = jax.lax.with_sharding_constraint(psi_coh_xn, NamedSharding(mesh_xy, rows_spec))
         g_right = jax.lax.with_sharding_constraint(psi_coh_yr, NamedSharding(mesh_xy, right_spec))
+        if sum_layout == "face":
+            # Pin both borrowed canonical faces row-major so XLA never hoists
+            # full-band transposed copies (+2*F/P) out of the row/panel scans.
+            from jax.experimental.layout import Layout, with_layout_constraint
+            rows_all = with_layout_constraint(rows_all, Layout(major_to_minor=(0, 1, 2, 3)))
+            g_right = with_layout_constraint(g_right, Layout(major_to_minor=(0, 1, 2, 3)))
         left_all, right_all = projection_complete(psi_proj_xr, psi_proj_yn, mesh_xy)
         # Compute tau-invariant compacted live bracket intervals once before
         # one_pass/scan_passes so XLA LICM hoists them out of the tau loop and row scan.

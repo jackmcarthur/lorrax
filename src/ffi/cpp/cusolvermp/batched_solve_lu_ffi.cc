@@ -176,6 +176,7 @@ static ffi::Error BatchedSolveLuImpl(
     const T* d_A_in, const T* d_B_in, T* d_A_factored_out, T* d_X_out,
     bool row_major = false)
 {
+    if (nq == 0) return ffi::Error::Success();
     std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
 
@@ -333,6 +334,7 @@ static ffi::Error BatchedGetrfImpl(
     cudaStream_t xla_stream, ffi::ScratchAllocator& scratch, LorraxCusolverMpCtx* ctx,
     const T* d_A_in, T* d_LU_out, int64_t* d_ipiv_out)
 {
+    if (nq == 0) return ffi::Error::Success();
     std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
     const int64_t lld_A = (n + ctx->p - 1) / ctx->p;
@@ -390,6 +392,7 @@ static ffi::Error BatchedGetrsImpl(
     LorraxCusolverMpCtx* ctx,
     const T* d_LU, const int64_t* d_ipiv, const T* d_B_in, T* d_X_out)
 {
+    if (nq == 0) return ffi::Error::Success();
     std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
     const int Py = ctx->q;

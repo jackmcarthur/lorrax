@@ -5142,7 +5142,8 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
 
         def chi_rows(fields, *, conjugate=False):
             """The rows of each field (0 χ, 1 dχ/ds), every field through one mirror call."""
-            view = raw if hasattr(raw, "take") else _MemberRows(raw, 0)
+            view = (raw if isinstance(raw, (_MemberRows, _MemberPair, _RowWindow))
+                    else _MemberRows(raw, 0))
             if not mirrored:
                 return tuple(view.take(i, rows, conjugate=conjugate) for i in fields)
             # The partner rows are formed in parent tiles (runtime.tiles): one
@@ -5258,7 +5259,8 @@ def produce_sample_bank(wfns, meta, config, *, mesh_xy, sym, sample_plan, bank_i
         """Batched rank-local (+q, -q) charge Dyson pair for one ordered real-line span [q0, q1)."""
         span = (int(q0), int(q1))
         nb = span[1] - span[0]
-        view = raw if hasattr(raw, "take") else _MemberRows(raw, 0)
+        view = (raw if isinstance(raw, (_MemberRows, _MemberPair, _RowWindow))
+                else _MemberRows(raw, 0))
         rows_p = np.asarray([row_index[int(q)] for q in qids[q0:q1]])
         dchi_p = view.take(1, rows_p, conjugate=False)
         chi_p = view.take(0, rows_p, conjugate=False)

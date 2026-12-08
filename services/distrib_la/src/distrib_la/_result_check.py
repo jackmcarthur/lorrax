@@ -237,8 +237,8 @@ def deflate_zero_rows(eigh, *, constrain=None, shift=False, mesh=None):
             return pin((w, v))
 
         if not shift:
-            if not isinstance(a, jax.core.Tracer) and not bool(has_dead):
-                return _plain(a)
+            if not isinstance(a, jax.core.Tracer):
+                return _deflate_and_solve(a, dead) if bool(has_dead) else _plain(a)
             return pin(jax.lax.cond(
                 has_dead,
                 lambda op: _deflate_and_solve(op[0], op[1]),

@@ -57,7 +57,7 @@ def _normalize_prog_name(name: str) -> str:
     """Canonical key for matching XLA dump filenames to ``memtrace`` program names."""
     s = str(name or "").strip()
     s = re.sub(r"^module_\d+\.", "", s)
-    s = re.sub(r"\.(gpu|cuda|rocm|cpu)_after_optimizations.*$", "", s)
+    s = re.sub(r"\.(?:[a-z0-9_]+_)?(gpu|cuda|rocm|cpu)_after_optimizations.*$", "", s)
     s = re.sub(r"^jit\((.+)\)$", r"\1", s)
     s = re.sub(r"^jit_", "", s)
     return s.strip()

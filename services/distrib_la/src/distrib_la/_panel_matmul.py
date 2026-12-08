@@ -71,12 +71,13 @@ class _CudaLhsJit:
 
 
 def cuda_lhs_jit(mesh, fn=None, **jit_kwargs):
-    """Wrap ``fn`` in ``jax.jit`` with top-level-only CUDA LHS on multi-GPU CUDA."""
+    """Wrap ``fn`` in ``jax.jit`` with top-level-only CUDA LHS and trace-safe donation."""
     def _wrap(target):
         opts = cuda_lhs_compiler_options(mesh)
-        if opts is None:
+        has_donate = "donate_argnums" in jit_kwargs or "donate_argnames" in jit_kwargs
+        if opts is None and not has_donate:
             return jax.jit(target, **jit_kwargs)
-        return _CudaLhsJit(target, opts, jit_kwargs)
+        return _CudaLhsJit(target, opts or {}, jit_kwargs)
 
     return _wrap if fn is None else _wrap(fn)
 
@@ -98,7 +99,7 @@ def cuda_lhs_jit(mesh, fn=None, **jit_kwargs):
 # Decides it: at P16 the band-panel exchange is most of a build (all-gathers 1.2 of 1.85 ms; 2949).
 def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=False,
                  transa="N", transb="N", compiler_options=None, c=None,
-                 alpha=1.0, beta=1.0):
+                 alpha=1.0, beta=1.0, conj_b=False):
     """Multiply face matrices by a batched 2-D SUMMA over bounded contraction panels.
 
     Parameters
@@ -171,14 +172,16 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
     band column live on a rank: refused), cuBLASMp 6.88 / 5.11.
     """
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
-    if a.ndim != 3 or b.ndim != 3 or a.dtype != b.dtype:
-        raise ValueError('panel_matmul requires rank-3 A and B of one dtype')
+    if a.ndim != 3 or b.ndim not in (3, 4) or a.dtype != b.dtype:
+        raise ValueError('panel_matmul requires rank-3 A and rank-3/4 B of one dtype')
+    if b.ndim == 4 and transb != 'N':
+        raise ValueError('panel_matmul: rank-4 spin-centroid B requires transb="N"')
     if px != py:
         raise ValueError('panel_matmul requires a square mesh')
     if transa not in ('N', 'T', 'C') or transb not in ('N', 'T', 'C'):
         raise ValueError('panel_matmul: transa/transb must be N, T or C')
-    if (transa != 'N' or transb != 'N') and (partner or weights is not None):
-        raise ValueError('panel_matmul: transposed operands take no weights or partner')
+    if (transa != 'N' or transb != 'N') and (partner or weights is not None or conj_b):
+        raise ValueError('panel_matmul: transposed operands take no weights, partner, or conj_b')
     if c is not None and partner:
         raise ValueError('panel_matmul: an accumulator c is not taken with partner')
     alpha_c = complex(alpha)
@@ -188,7 +191,14 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
     if c is not None and beta_c == 0:
         c = None
     q, m, k = (a.shape[0], a.shape[2], a.shape[1]) if transa != 'N' else a.shape
-    kb, n = (b.shape[-1], b.shape[-2]) if transb != 'N' else (b.shape[-2], b.shape[-1])
+    if b.ndim == 4:
+        kb, b_spin, b_nu = int(b.shape[1]), int(b.shape[2]), int(b.shape[3])
+        if b_nu % py:
+            raise ValueError('panel_matmul: rank-4 B trailing centroid extent must tile py')
+        n = b_spin * b_nu
+    else:
+        b_spin = 0
+        kb, n = (b.shape[-1], b.shape[-2]) if transb != 'N' else (b.shape[-2], b.shape[-1])
     if b.shape[0] != q or kb != k:
         raise ValueError('panel_matmul batch/contraction extents disagree')
     if m % px or k % px or n % px:
@@ -214,10 +224,14 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
     else:
         eff_opts = tuple(sorted(compiler_options.items()))
     donate = (c is not None) and (not in_trace)
+    fp64 = a.dtype in (jnp.float64, jnp.complex128)
     kernel = _interleaved_kernel(
         mesh, q, m, k, n, width, bounds is not None, weights is not None,
         bool(partner), transa, transb, eff_opts, c is not None,
-        (alpha_c.real, alpha_c.imag), (beta_c.real, beta_c.imag), donate)
+        (alpha_c.real, alpha_c.imag), (beta_c.real, beta_c.imag), donate, fp64,
+        bool(conj_b), b_spin)
+    if c is not None and c.dtype != a.dtype:
+        raise ValueError(f'panel_matmul: c has dtype {c.dtype}, operand dtype {a.dtype}')
     if c is not None and tuple(c.shape) != (q, m, n):
         raise ValueError(f'panel_matmul: c has shape {tuple(c.shape)}, the product {(q, m, n)}')
     args = (a, b) + (() if c is None else (c,))
@@ -364,7 +378,8 @@ def batch_gram(b, weights, bounds, *, mesh, nbatch, right=None, partner=False):
 @lru_cache(maxsize=64)
 def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, partner=False,
                         transa="N", transb="N", compiler_options=None, accumulate=False,
-                        alpha=(1.0, 0.0), beta=(1.0, 0.0), donate=None):
+                        alpha=(1.0, 0.0), beta=(1.0, 0.0), donate=None, fp64=True,
+                        conj_b=False, b_spin=0):
     """Batched SUMMA on a square mesh: K streamed in equal interleaved panels, one prefetched.
 
     Rank ``(x, y)`` holds the K block ``[y·K/p, (y+1)·K/p)`` of A and
@@ -395,8 +410,8 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     beta0_c = complex(*beta) if accumulate else 0j
     do_donate = bool(accumulate) if donate is None else bool(donate)
     # In-place GEMM accumulation whenever active, accumulating into caller C
-    # (including 2x2 meshes where n_panel <= 2), or >= 3 panels.
-    in_place = active or accumulate or n_panel >= 3
+    # (including 2x2 meshes where n_panel <= 2), or >= 3 panels (FP64/C128 for native device FFI).
+    in_place = active or (fp64 and (accumulate or n_panel >= 3))
     contract = _panel_contraction(mesh, active) if in_place else None
     owner = np.arange(p, dtype=np.int32)[None, :]
     position = np.arange(width, dtype=np.int32)
@@ -422,6 +437,12 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             a = transposed(a, transa)
         if transb != 'N':
             b = transposed(b, transb)
+        if b_spin > 0:
+            # Pin 4-D spin-centroid B row-major so XLA slices each width-wide
+            # panel directly instead of hoisting a full-band transpose out of
+            # the panel scan (+F/P per rank on face-layout Sigma).
+            from jax.experimental.layout import Layout, with_layout_constraint
+            b = with_layout_constraint(b, Layout(major_to_minor=(0, 1, 2, 3)))
 
         def gather(j):
             off = first(j)
@@ -436,6 +457,10 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
                 start = lax.axis_index('y') * kl + off
                 left = left * lax.dynamic_slice_in_dim(weights, start, width, axis=1)[:, None, :]
             right = lax.dynamic_slice_in_dim(b, off, width, axis=1)
+            if b_spin > 0:
+                # Merge (ns, nu_loc) -> (nu_loc * ns) centroid-major on the small panel only.
+                right = (jnp.swapaxes(right, 2, 3).reshape(q, width, -1)
+                         if b_spin > 1 else right.reshape(q, width, -1))
             return (lax.all_gather(left, 'y', axis=2, tiled=True),
                     lax.all_gather(right, 'x', axis=1, tiled=True))
 
@@ -459,8 +484,9 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             if partner and weighted:
                 cols = (owner.T * kl + first(j) + position[None, :]).reshape(-1)
                 wc = jnp.take(weights, cols, axis=1)
-            specs = (((left, False), (jnp.conj(left) if left.dtype.kind == "c" else left, True))
-                     if partner else ((left, False),))
+            cb = bool(conj_b) and (right.dtype.kind == "c")
+            specs = (((left, cb), (jnp.conj(left) if left.dtype.kind == "c" else left, not cb))
+                     if partner else ((left, cb),))
             outs = []
             for i, (lhs, cj) in enumerate(specs):
                 c = None if cs is None else cs[i]
@@ -545,6 +571,8 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
         return cs if partner else cs[0]
 
     face = NamedSharding(mesh, P(None, 'x', 'y'))
+    b_p = P(None, 'x', None, 'y') if b_spin > 0 else P(None, 'x', 'y')
+    b_sh = NamedSharding(mesh, b_p)
     rep = NamedSharding(mesh, P())
     extra = (('bounds',) if active else ()) + (('weights',) if weighted else ())
 
@@ -557,8 +585,9 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
 
     n_out = 2 if partner else 1
     out = (P(None, 'x', 'y'),) * 2 if partner else P(None, 'x', 'y')
-    n_face_in = 3 if accumulate else 2
-    kernel = shard_map(local, mesh=mesh, in_specs=(P(None, 'x', 'y'),) * n_face_in + (P(),) * len(extra),
+    face_in_p = (P(None, 'x', 'y'), b_p) + ((P(None, 'x', 'y'),) if accumulate else ())
+    face_in_sh = (face, b_sh) + ((face,) if accumulate else ())
+    kernel = shard_map(local, mesh=mesh, in_specs=face_in_p + (P(),) * len(extra),
                        out_specs=out, check_vma=False)
     if compiler_options is None and n_panel > 1:
         # Overlap the prefetched panel all-gathers with the local GEMMs on CUDA
@@ -570,6 +599,6 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
         options = None
     else:
         options = dict(compiler_options)
-    return jax.jit(kernel, in_shardings=(face,) * n_face_in + (rep,) * len(extra),
+    return jax.jit(kernel, in_shardings=face_in_sh + (rep,) * len(extra),
                    donate_argnums=(2,) if do_donate else (),
                    out_shardings=(face,) * n_out if partner else face, compiler_options=options)

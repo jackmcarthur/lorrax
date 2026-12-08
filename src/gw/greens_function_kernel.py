@@ -10,7 +10,8 @@ import jax.numpy as jnp
 from common.contract_bands import merge_spin_centroid
 
 
-def face_green_product(A, B, mesh, phases, band_range, n_full=None, partner=False):
+def face_green_product(A, B, mesh, phases, band_range, n_full=None, partner=False,
+                       conj_b=False):
     """``A·diag(w)·B`` on band-distributed faces by the 2-D distributed GEMM.
 
     ``A`` ``(nq, M, N_b)`` and ``B`` ``(nq, N_b, N)`` are both
@@ -49,7 +50,7 @@ def face_green_product(A, B, mesh, phases, band_range, n_full=None, partner=Fals
     is most of a build (all-gathers 1.2 of 1.85 ms on CrI3).
     """
     nq, m, nb = (int(v) for v in A.shape)
-    n = int(B.shape[-1])
+    n = int(B.shape[-2]) * int(B.shape[-1]) if B.ndim == 4 else int(B.shape[-1])
     weight = None if phases is None else phases.astype(A.dtype)
     bounds = None
     if band_range is not None:
@@ -64,17 +65,17 @@ def face_green_product(A, B, mesh, phases, band_range, n_full=None, partner=Fals
         hi = jnp.clip(hi, 0, nb)
         bounds = jnp.stack([jnp.clip(lo, 0, hi), hi], axis=1)
     tile_bytes = green_panel_bytes(n_rows=int(n_full or nq), m=m, n=n, mesh=mesh)
-    return _face_green_kernel(mesh, tile_bytes, bool(partner))(A, B, bounds, weight)
+    return _face_green_kernel(mesh, tile_bytes, bool(partner), bool(conj_b))(A, B, bounds, weight)
 
 
 @lru_cache(maxsize=None)
-def _face_green_kernel(mesh, tile_bytes: int, partner: bool):
+def _face_green_kernel(mesh, tile_bytes: int, partner: bool, conj_b: bool = False):
     from distrib_la import cuda_lhs_jit, panel_matmul
     return cuda_lhs_jit(
         mesh,
         lambda a, b, bounds, weights: panel_matmul(
             a, b, mesh=mesh, panel_bytes=tile_bytes,
-            bounds=bounds, weights=weights, partner=partner))
+            bounds=bounds, weights=weights, partner=partner, conj_b=conj_b))
 
 
 def green_panel_bytes(*, n_rows, m, n, mesh, room=None):
@@ -160,11 +161,17 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
     # The active-range local GEMM reads conj(psi_nmu) as it loads B (conj_b): no conjugated
     # copy of the whole face per call.  At Fe P4 that copy was 149 MB per tau node, 0.32 ms of
     # the W(tau) synthesis (528 ms of 6.43 s Sigma GPU time; syn lane 2026-10-16).
+    # On the face route, panel_matmul accepts raw 4-D (nk, nb, ns, mu) directly,
+    # transposing (ns, mu) -> (mu, ns) and conjugating per band panel (conj_b=True)
+    # instead of materializing 2*F (full transposed + conjugated copies) in XLA temp.
+    face_raw_b = (right is None and face and prepared_active_gemm is None)
     conj_on_load = (right is None and band_range is not None and not face
                     and prepared_active_gemm is None
                     and jnp.issubdtype(psi_nmu.dtype, jnp.complexfloating))
     if right is not None:
         B = right
+    elif face_raw_b:
+        B = psi_nmu
     elif conj_on_load:
         B = merge_spin_centroid(psi_nmu, 2, 3)
     else:
@@ -175,7 +182,10 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
     in_sharding_b = getattr(gemm, "in_sharding_b", None)
     if in_sharding_a is not None:
         A = lax.with_sharding_constraint(A, in_sharding_a)
-    if in_sharding_b is not None:
+    if face_raw_b:
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        B = lax.with_sharding_constraint(B, NamedSharding(gemm.mesh, P(None, "x", None, "y")))
+    elif in_sharding_b is not None:
         B = lax.with_sharding_constraint(B, in_sharding_b)
     if prepared_active_gemm is not None:
         if band_range is not None:
@@ -186,12 +196,15 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
         G_flat = prepared_active_gemm(A, B, weights=phases)
     elif face:
         # The phases scale each panel's slice of A on its way into the gather.
+        conj_b_face = bool(face_raw_b and jnp.issubdtype(B.dtype, jnp.complexfloating))
         if pair:
-            G_flat, partner = face_green_product(A, B, gemm.mesh, phases, band_range,
-                                                 n_full=n_full, partner=True)
+            G_flat, partner = face_green_product(
+                A, B, gemm.mesh, phases, band_range,
+                n_full=n_full, partner=True, conj_b=conj_b_face)
             return (G_flat.reshape(nk_, mu_l_, s_, mu_r_, s_),
                     partner.reshape(nk_, mu_l_, s_, mu_r_, s_))
-        G_flat = face_green_product(A, B, gemm.mesh, phases, band_range, n_full=n_full)
+        G_flat = face_green_product(
+            A, B, gemm.mesh, phases, band_range, n_full=n_full, conj_b=conj_b_face)
     else:
         G_flat = (gemm(A, B) if band_range is None
                   else gemm.active_range(A, B, *band_range, weights=phases,
