@@ -3620,12 +3620,15 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     # gate holds; bispinor QSGW config resolution enables the live path.
     exact_hartree_dft = None
     if bool(getattr(inputs.config, "density_self_consistent", False)):
+        from common.production_report import emit_milestone as _emit_ms
+        _t_vh = time.perf_counter()
         # The density owner selects raw-parent U/E, averages the fields
         # by typed actions, and unfolds only the completed band matrices.
-        exact_hartree_dft = rebuild_hartree_dft_basis(
-            inputs, U_full, wfns_qp.occ,
-            (float(entry_occ_state.mu_ry) if entry_occ_state is not None
-             else float(efermi_ry)))
+        with timing.section("vh.rebuild"):
+            exact_hartree_dft = rebuild_hartree_dft_basis(
+                inputs, U_full, wfns_qp.occ,
+                (float(entry_occ_state.mu_ry) if entry_occ_state is not None
+                 else float(efermi_ry)))
         from common import sanity as _sanity
         _sanity.check_finite(
             "V_H[SC] scalar", exact_hartree_dft.scalar_dft,
@@ -3634,11 +3637,19 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             _sanity.check_finite(
                 "H_T[SC] transverse", exact_hartree_dft.transverse_dft,
                 print_fn=inputs.print_fn)
+        _vh_kind = ("V_H(rho_QP) + H_T(J_QP)"
+                    if exact_hartree_dft.transverse_dft is not None else "V_H(rho_QP)")
         log.info(
             f"    density-SC: rebuilt exact scalar"
             f"{' + transverse' if exact_hartree_dft.transverse_dft is not None else ''} "
             f"Hartree from iteration {state.iteration} orbitals "
             f"(E_F = {exact_hartree_dft.efermi_ry:.6f} Ry)")
+        _emit_ms(
+            f"Rebuilt exact {_vh_kind} (SC map {int(state.iteration)})",
+            elapsed_s=time.perf_counter() - _t_vh,
+            details=(("E_F", f"{exact_hartree_dft.efermi_ry * RYD_TO_EV:.5f} eV; finite PASS"),),
+        )
+        _sc_run().map(int(state.iteration)).vh_rebuilt = True
 
     # Bind SC Matsubara bandwidth hold session (+4 eV pad, gw.w_isdf.matsubara_rule)
     # whenever max_iter > 1 (fixed_quadrature_session is not None); one-shot keeps None.
@@ -3886,8 +3897,13 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         if (entry_occ_state is not None
                 and iteration_head_response.drude_tensor is not None):
             from .qsgw_head import metal_head_summary
-            _record_sc(inputs, "    SC " + metal_head_summary(
-                iteration_head_response, entry_occ_state))
+            _ms_sc = metal_head_summary(iteration_head_response, entry_occ_state)
+            _record_sc(inputs, "    SC " + _ms_sc)
+            _sc_run().map(int(state.iteration)).head_summary = f"{velocity_kind}; {_ms_sc}"
+        else:
+            _sc_run().map(int(state.iteration)).head_summary = (
+                f"{velocity_kind} (nb={pt.nb_logical}, {len(head_omegas)} samples)"
+            )
         _record_head_block(inputs, int(state.iteration),
                            iteration_head_response,
                            np.asarray(jax.device_get(wfns_qp.enk[:, :nb_storage])))
@@ -3952,6 +3968,9 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             "    SC head: fixed DFT direct response plus matching wings "
             "on the current screening frequency plan; local fields fold "
             "once through this iteration's W (sc_head_update=off)")
+        _sc_run().map(int(state.iteration)).head_summary = (
+            f"fixed DFT direct response ({len(head_omegas)} samples; sc_head_update=off)"
+        )
 
 
     # Per-mode screening: solve W at every frequency the Sigma scheme needs.
@@ -4979,6 +4998,7 @@ def _write_sc_result_eqp(inputs: SCInputs, state_final: SCState, *,
         "eqp body band indices denote sorted eigenvalues; eqp0 and eqp1 are "
         "the same SC spectrum (no linearization at the fixed point)",
     )
+    _t_sc_eqp = time.perf_counter()
     for path in eqp_paths:
         write_bgw_eqp(path, kpoints, e_dft, e_qp,
                       band_offset=int(inputs.band_slices.sigma.start),
@@ -4986,6 +5006,16 @@ def _write_sc_result_eqp(inputs: SCInputs, state_final: SCState, *,
     _record_sc(inputs, f"  SC eqp files: {', '.join(eqp_paths)} "
                f"(= {snapshot} body)")
     _sc_run().eqp_files = tuple(str(path) for path in eqp_paths)
+    from common.production_report import emit_file_written as _emit_fw
+    _sc_paths = [p for p in eqp_paths if p and os.path.isfile(p)]
+    if _sc_paths:
+        _emit_fw(
+            ", ".join(os.path.basename(p) for p in _sc_paths),
+            os.path.dirname(os.path.abspath(_sc_paths[0])) + os.sep,
+            size_bytes=sum(os.path.getsize(p) for p in _sc_paths),
+            elapsed_s=time.perf_counter() - _t_sc_eqp,
+            details=(("source", f"accepted SC map {int(call_index):04d} (sorted QP eigenvalues)"),),
+        )
 
 
 def _write_sc_eqp_snapshot(
@@ -5151,9 +5181,20 @@ def _write_sc_eqp_snapshot(
     facts.converged, facts.stalled = bool(verdict.converged), bool(verdict.stalled)
     facts.gap_ev = gap_ev
     facts.metal = str(getattr(inputs, "material_class", "")) == "metal"
+    if facts.metal and state_out.occupation_state is not None:
+        _mu_now = float(state_out.occupation_state.mu_ry) * RYD_TO_EV
+        facts.mu_ev = _mu_now
+        _prev_maps = [m for m in _sc_run().maps if m.call < int(call_index) and m.mu_ev is not None]
+        if _prev_maps:
+            facts.dmu_ev = _mu_now - float(_prev_maps[-1].mu_ev)
     if verdict.edge_ambiguous:
         facts.changes["edge"] = (f"fixed point not unique: {int(verdict.edge_ambiguous)} "
                                  "states at a Sigma-grid edge")
+        log.warning(
+            f"SC map {int(call_index)}: {int(verdict.edge_ambiguous)} state(s) lie at a Sigma-grid edge",
+            extra=message("sc_grid_edge_ambiguous", kind="NOTE",
+                          fix="widen sigma_omega_min_ev / sigma_omega_max_ev"),
+        )
     sc_report.emit_rows(sc_report.map_result_rows(facts))
     sc_report.record_map(facts)
     _report_sc(inputs, iteration_line)
@@ -5761,6 +5802,12 @@ def _run_anderson(
                  extra=record("sc.matrix_residual", call=int(call_index),
                               max_k_spectral_mev=_spec, frobenius_mev=_frob))
         _sc_run().map(int(call_index)).matrix_residual_mev = _spec
+        if _verdict.max_abs_ev * 1e3 > 1.000001 * _spec:
+            log.warning(
+                f"SC map {int(call_index)}: max|dE| ({_verdict.max_abs_ev * 1e3:.3f} meV) "
+                f"exceeds matrix residual max_k ||f_k||_2 ({_spec:.3f} meV, Weyl bound)",
+                extra=message("sc_weyl_bound_exceeded"),
+            )
         _iter_idx[0] += 1
         if call_index > 0:
             _floor_history.append(float(_spec))
@@ -5776,6 +5823,12 @@ def _run_anderson(
             _record_sc(inputs, f"    SC STALLED at floor: max_k ||P f_k P||_2 = "
                                f"{min(_floor_history):.6e} meV has not improved by 10% in "
                                f"{_stall_window} maps; NOT converged")
+            log.warning(
+                f"SC loop stalled at matrix residual floor {min(_floor_history):.3e} meV "
+                f"over {_stall_window} maps",
+                extra=message("sc_stalled_at_floor",
+                              fix="check Sigma grid edges, broadening, or Anderson history depth"),
+            )
         # Every call's input is an accelerated iterate, so this is the
         # residual AT the iterate the loop would return.
         if _verdict.converged or _stalled:
@@ -6677,7 +6730,18 @@ def run_sc_driver(
                 depth=int(sc.history_depth))
     sc_report.start_run(**loop)
     log.debug("SC loop", extra=record("sc.loop", **loop))
-    sc_report.emit_row("SC loop", sc_report.loop_value(**loop))
+    _kset_desc = (f"IBZ star wedge ({kstar.nk_wedge}/{int(meta.nk_tot)} k)"
+                  if kstar is not None else f"full BZ ({int(meta.nk_tot)} k)")
+    _sc_details: list[tuple[str, str]] = [
+        ("mixing", sc_report.loop_value(**loop)),
+        ("states", f"k-set {_kset_desc}; frozen core {int(sc.frozen_core_bands)}, "
+                   f"semicore = {sc.semicore}; V_H "
+                   + ("rebuilt/map" if bool(config.density_self_consistent) else "fixed DFT")),
+    ]
+    if seed_path is not None:
+        _sc_details.append(("warm start", os.path.basename(str(seed_path))))
+    from common.production_report import emit_milestone as _emit_ms
+    _emit_ms("Initialized self-consistent QSGW loop", details=_sc_details)
     state_init = (
         make_initial_state_from_qp_rotations(inputs, seed_path)
         if seed_path is not None else make_initial_state_from_dft(inputs))
@@ -6797,13 +6861,20 @@ def run_sc_driver(
         take_pre_unfold("W0_qmunu")
     qsgw_dipole_path = None
     if screening.qsgw_velocity is not None:
+        from common.production_report import emit_file_written as _emit_fw
         from .qsgw_head import QSGW_DIPOLE_FILE, write_qsgw_dipole
         v_qsgw, U_qsgw, e_qsgw, nb_qsgw = screening.qsgw_velocity
         qsgw_dipole_path = os.path.join(input_dir, QSGW_DIPOLE_FILE)
-        with timing.section("sc.write_qsgw_dipole"):
+        _t_dip_qsgw = time.perf_counter()
+        with timing.section("sc.write_artifacts"):
             write_qsgw_dipole(
                 qsgw_dipole_path, v_qsgw, U_qsgw,
                 e_qsgw, nb_logical=nb_qsgw, mesh=mesh_xy, print_fn=print_fn)
+        _emit_fw(
+            QSGW_DIPOLE_FILE, os.path.abspath(qsgw_dipole_path),
+            elapsed_s=time.perf_counter() - _t_dip_qsgw,
+            dims=f"nb = {int(nb_qsgw)} (QSGW accepted-map velocity)",
+        )
         del v_qsgw, U_qsgw, e_qsgw
     # W0 is the only large object in the final-map payload.  Drop it before
     # WFN/sigma artifact construction; the tiny head/term provenance remains.
@@ -6835,17 +6906,33 @@ def run_sc_driver(
     # The small U/E artifact always represents the accepted SC Hamiltonian.
     # Gating it with the optional full-WFN write lets the generic writer
     # replace it with the unpartitioned post-Sigma eigensolve.
-    dump_qp_wfn_artifacts(
-        state_final, n_occ=int(meta.nelec), mesh_xy=mesh_xy,
-        kstar=kstar_io, state_on_ibz=kstar is not None,
-        wfn=wfn, sym=sym, band_slices=band_slices, kgrid=meta.kgrid,
-        logical_band_stop=int(meta.b_id_4_user),
-        output_dir=input_dir,
-        qp_rotations_k_storage=config.qp_rotations_k_storage,
-        write_wfn_h5=bool(config.debug.write_wfn_h5),
-        print_fn=print_fn,
-        clamp_tol=float(config.occupation_clamp_tol),
-    )
+    with timing.section("sc.write_artifacts"):
+        _t_dump = time.perf_counter()
+        dump_qp_wfn_artifacts(
+            state_final, n_occ=int(meta.nelec), mesh_xy=mesh_xy,
+            kstar=kstar_io, state_on_ibz=kstar is not None,
+            wfn=wfn, sym=sym, band_slices=band_slices, kgrid=meta.kgrid,
+            logical_band_stop=int(meta.b_id_4_user),
+            output_dir=input_dir,
+            qp_rotations_k_storage=config.qp_rotations_k_storage,
+            write_wfn_h5=bool(config.debug.write_wfn_h5),
+            print_fn=print_fn,
+            clamp_tol=float(config.occupation_clamp_tol),
+        )
+        from common.production_report import emit_file_written as _emit_fw
+        _rot_p = os.path.join(input_dir, "qp_wfn_rotations.h5")
+        if os.path.isfile(_rot_p):
+            _emit_fw(
+                "qp_wfn_rotations.h5", os.path.abspath(_rot_p),
+                elapsed_s=time.perf_counter() - _t_dump,
+                dims=f"bands [{int(band_slices.b0) + 1}:{int(band_slices.b3)}] (SC accepted map)",
+            )
+        _wfn_qp_p = os.path.join(input_dir, "WFN_qp.h5")
+        if bool(config.debug.write_wfn_h5) and os.path.isfile(_wfn_qp_p):
+            _emit_fw(
+                "WFN_qp.h5", os.path.abspath(_wfn_qp_p),
+                dims=f"bands [1:{int(meta.b_id_4_user)}] (SC quasiparticle wavefunctions)",
+            )
     rotations_written = True
     if qsgw_dipole_path is not None and bool(config.debug.write_wfn_h5):
         # dipole_qsgw.h5 is WFN_qp's velocity: stamp it so a GW run on

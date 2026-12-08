@@ -711,10 +711,10 @@ def test_the_plumbing_scan_does_not_cry_wolf():
 _DRIVER_MAIN_STATEMENTS = {
     "gw.gw_jax": (("main", "_run_gw_stages"), 57),
     "bse.bse_jax": (("main",), 15),
-    "bse.exciton_bands": (("main",), 346),
+    "bse.exciton_bands": (("main",), 335),
     "bandstructure.htransform": (("main",), 106),
-    "gw.kin_ion_io": (("main",), 113),
-    "psp.get_dipole_mtxels": (("main",), 145),
+    "gw.kin_ion_io": (("main",), 106),
+    "psp.get_dipole_mtxels": (("main",), 131),
     "tdagw.tdgw_jax": (("main",), 12),
 }
 

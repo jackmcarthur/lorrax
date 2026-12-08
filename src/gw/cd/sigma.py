@@ -1615,6 +1615,15 @@ def compute_sigma_c_cd_omega_grid(
          f"chunk imag {chunk_i} ({chunk_bytes_per_unit(n, nq_irr, nq_pad, ndev, axis='imag') / 2**20:.1f} MiB/node), "
          f"real {chunk_r} ({chunk_bytes_per_unit(n, nq_irr, nq_pad, ndev, axis='real') / 2**20:.1f} MiB/knot)"
          + (f" [cd_knot_chunk override {override}]" if override else ""))
+    from common.production_report import emit_milestone as _emit_ms
+    _emit_ms(
+        "Configured contour deformation (CD) frequency grid",
+        details=(
+            ("contour", f"{int(n_imag)} imaginary nodes; {int(J)} real knots "
+                        f"(step {h_ry * EV:.4f} eV, reach {real_ry[J - 1] * EV:.2f} eV, eta {eta * EV:.3f} eV)"),
+            ("window", f"bands [{m0 + 1}:{m1}], n_omega = {int(nE)}, mu = {mu * EV:.4f} eV"),
+        ),
+    )
     t_bands = time.monotonic()
     band_tables, band_summary = residue_band_tables(enk_L, f_L, KMQ_pad, qneg_pad, rows_all, omega, eps_own,
                                                     h_ry, chunk_r, J_pad // chunk_r)
@@ -2040,6 +2049,18 @@ def compute_sigma_c_cd_omega_grid(
     ledger.append(ledger_sample("assemble", 0, time.monotonic() - t0))
     finite = bool(np.isfinite(own).all()) and (d_diag is None or bool(np.isfinite(d_diag).all()))
     barrier("cd_sigma_done")
+    from common.production_report import emit_milestone as _emit_ms
+    _cd_details = [
+        ("integration", f"{len(imag_chunks)} imag chunks ({n_imag} nodes), "
+                        f"{len(real_chunks)} real residue chunks ({J} knots)"),
+        ("checks", f"finite {'PASS' if finite else 'FAIL'}"
+                   + (f"; star cert {cert_note['max_abs_meV']:.2f} meV" if cert_note else "")),
+    ]
+    _emit_ms(
+        "Completed contour deformation Sigma_c(omega)",
+        elapsed_s=time.monotonic() - started,
+        details=_cd_details,
+    )
     receipt = dict(recipe=CD_RECIPE, eta_ev=eta * EV, knot_step_ev=h_ry * EV, J=J, J_pad=J_pad,
                    reach_ev=real_ry[J - 1] * EV, need_ev=need * EV, imaginary_nodes=n_imag, n_imag_pad=n_imag_pad,
                    nk=nk, nq_irr=nq_irr, nq_pad=nq_pad, nk_red=nk_red, n_packed=n, window=[m0, m1], l_sum=[l0, l1],

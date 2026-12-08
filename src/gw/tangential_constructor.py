@@ -789,12 +789,55 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
             _tprog.step(note=(f"{nq} {_q_tag} complete" if _r_idx + 1 == _n_rounds
                               else f"{_r_pfx}exported"))
     _all_k = np.concatenate([np.asarray(c, dtype=np.int64).reshape(-1) for c in store_counts]) if store_counts else np.array([], dtype=np.int64)
-    _t_details = ()
+    _t_details: list[tuple[str, str]] = []
     if _all_k.size:
         _k_lo, _k_hi = int(_all_k.min()), int(_all_k.max())
         _k_span = str(_k_lo) if _k_lo == _k_hi else f"{_k_lo}-{_k_hi}"
-        _t_details = (("poles", f"{_k_span} per q on {nq} {_q_tag} (from {len(dense_fit)} frequency samples)"),)
-    _tprog.finish(details=_t_details)
+        _t_details.append(("poles", f"{_k_span} per q on {nq} {_q_tag} (from {len(dense_fit)} frequency samples)"))
+    # Surface passivity, held-out accuracy, reciprocity, and Gram conditioning receipts.
+    if receipts:
+        _wc_errs, _dwc_errs, _g_conds, _recip_vals = [], [], [], []
+        _all_passive = True
+        for _rc in receipts.values():
+            _meas = _rc.get("measurements") or _rc
+            _pass_blk = _meas.get("passive") if isinstance(_meas, dict) else None
+            if isinstance(_pass_blk, dict) and "passivity" in _pass_blk:
+                _all_passive = _all_passive and bool(np.all(_pass_blk["passivity"]))
+            for _h in (_meas.get("held") or ()) if isinstance(_meas, dict) else ():
+                if isinstance(_h, dict):
+                    if "Wc" in _h and np.isfinite(float(_h["Wc"])):
+                        _wc_errs.append(float(_h["Wc"]))
+                    if "dWc_ds" in _h and np.isfinite(float(_h["dWc_ds"])):
+                        _dwc_errs.append(float(_h["dWc_ds"]))
+            _red = _meas.get("reduction") if isinstance(_meas, dict) else None
+            if isinstance(_red, dict):
+                _gc = _red.get("gram_condition")
+                if _gc is not None:
+                    _g_arr = np.asarray(_gc, dtype=np.float64)
+                    if _g_arr.size and np.any(np.isfinite(_g_arr)):
+                        _g_conds.append(float(np.nanmax(_g_arr)))
+            _rec_blk = _meas.get("reciprocity") if isinstance(_meas, dict) else None
+            if isinstance(_rec_blk, dict):
+                for _rk in ("max_defect", "defect", "relative"):
+                    if _rk in _rec_blk:
+                        _rv = np.asarray(_rec_blk[_rk], dtype=np.float64)
+                        if _rv.size and np.any(np.isfinite(_rv)):
+                            _recip_vals.append(float(np.nanmax(_rv)))
+                            break
+        _cert_parts = [f"passivity {'PASS' if _all_passive else 'FAIL'}"]
+        if _wc_errs or _dwc_errs:
+            _h_s = []
+            if _wc_errs:
+                _h_s.append(f"Wc {max(_wc_errs):.2e}")
+            if _dwc_errs:
+                _h_s.append(f"dWc {max(_dwc_errs):.2e}")
+            _cert_parts.append("held-out max " + ", ".join(_h_s))
+        if _recip_vals:
+            _cert_parts.append(f"reciprocity {max(_recip_vals):.2e}")
+        if _g_conds:
+            _cert_parts.append(f"Gram cond {max(_g_conds):.2e}")
+        _t_details.append(("certification", "; ".join(_cert_parts)))
+    _tprog.finish(details=tuple(_t_details))
     if common_tail:
         from gw.tangential_tail import reduce_tail_round, tail_reciprocity_round
         from gw.tangential_recipe import reciprocity_row_verdict, gate_receipt

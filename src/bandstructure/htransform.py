@@ -788,7 +788,7 @@ def main(argv=None):
             qp_rotations_path=_qp_rotations_path, eqp_path=_eqp_path,
             velocity_path=_velocity_path, basis_cache_path=_basis_cache,
             material_class=infer_material_class(wfn.occs))
-        stages.begin(1, "Wavefunctions and nodal Galerkin basis", name="htransform.setup")
+        stages.begin(1, "Wavefunctions and Galerkin basis", name="htransform.setup")
         _centroid_records = []
         _rank_records = []
         with timing.section("initialize_wfns") as _sec_init:
@@ -839,7 +839,7 @@ def main(argv=None):
             elapsed_s=_sec_init.elapsed,
             qp_rotations_path=_qp_rotations_path,
             qp_band_range=qp_corrected_band_range, qp_elapsed_s=_qp_s)
-        stages.result(f"Nodal Galerkin basis (rank {int(ctilde.shape[2])}) ready on "
+        stages.result(f"Galerkin basis (rank {int(ctilde.shape[2])}) ready on "
                       f"{int(meta.nkx) * int(meta.nky) * int(meta.nkz)} coarse k")
         stages.begin(2, "Hamiltonian interpolation f(H) along k path",
                      name="htransform.transform")

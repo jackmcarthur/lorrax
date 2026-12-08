@@ -359,11 +359,11 @@ def devices_lines(facts: Mapping, *, mesh_role: str | None,
         elif physical is None:
             cpu = f"{affinity} logical CPUs per rank (physical cores unknown)"
         else:
-            cpu = f"{physical} physical cores / {affinity} logical CPUs per rank"
+            cpu = f"{physical} physical / {affinity} logical per rank"
         how = threads.get("rank_threads") or "threads not set by select_gpu.sh"
-        rows.append(("CPU threads", cpu + (", " + ", ".join(named) if named else "") + f"; {how}"))
+        rows.append(("CPU cores", cpu + (", " + ", ".join(named) if named else "") + f"; {how}"))
     elif physical is not None or affinity is not None:
-        caps = []
+        raw_caps: dict[str, str] = {}
         for key, short in (("OMP_NUM_THREADS", "OMP"),
                            ("OPENBLAS_NUM_THREADS", "OpenBLAS"),
                            ("MKL_NUM_THREADS", "MKL")):
@@ -371,12 +371,21 @@ def devices_lines(facts: Mapping, *, mesh_role: str | None,
             if val not in (None, ""):
                 m = re.match(r"\s*(\d+)", str(val))
                 if m:
-                    caps.append(f"{short} {m.group(1)}")
-        cpu = (f"{physical} cores/rank" if physical is not None
+                    raw_caps[short] = m.group(1)
+        cpu = (f"{physical}/rank" if physical is not None
                else f"{affinity} CPUs/rank")
-        if caps:
-            cpu += " (" + ", ".join(caps) + ")"
-        rows.append(("CPU threads", cpu))
+        if raw_caps:
+            omp_v = raw_caps.get("OMP")
+            blas_vals = [raw_caps[k] for k in ("OpenBLAS", "MKL") if k in raw_caps]
+            uniq = set(raw_caps.values())
+            if len(uniq) == 1 and omp_v is not None and blas_vals:
+                n_t = int(omp_v)
+                cpu += f" (OMP/BLAS = {n_t} thread{'' if n_t == 1 else 's'})"
+            elif omp_v is not None and blas_vals and len(set(blas_vals)) == 1:
+                cpu += f" (OMP {omp_v}, BLAS {blas_vals[0]})"
+            else:
+                cpu += " (" + ", ".join(f"{k} {v}" for k, v in raw_caps.items()) + ")"
+        rows.append(("CPU cores", cpu))
     rows.append(devices)
     if verbose and mesh_role is not None:
         mesh = tuple(int(v) for v in facts.get("mesh_shape", (1, 1)))
@@ -779,6 +788,171 @@ def symmetry_lines(sym, *, centroids=None, tr_lines: Sequence[str] = (),
     return lines
 
 
+def dimensionality_text(sys_dim: int | str | None) -> str | None:
+    """Canonical short dimensionality string shared across every LORRAX driver."""
+    if sys_dim is None:
+        return None
+    if isinstance(sys_dim, str):
+        s = sys_dim.strip().lower()
+        if s in ("3", "3d", "3d bulk", "bulk"):
+            return "3D bulk"
+        if s in ("2", "2d", "2d slab", "slab"):
+            return "2D slab"
+        if s in ("1", "1d", "1d wire", "wire"):
+            return "1D wire"
+        if s in ("0", "0d", "0d isolated", "isolated", "molecule"):
+            return "0D isolated"
+        return sys_dim.strip()
+    return {
+        3: "3D bulk",
+        2: "2D slab",
+        1: "1D wire",
+        0: "0D isolated",
+    }.get(int(sys_dim), f"{int(sys_dim)}D")
+
+
+def spin_description(nspin: int, nspinor: int, *, bispinor: bool = False) -> str:
+    """Canonical spin row for ELECTRONIC STRUCTURE (concise, physics-standard)."""
+    ns, nsp = int(nspin), int(nspinor)
+    if nsp == 2:
+        base = "non-collinear two-component"
+    elif ns == 2:
+        base = "collinear spin-polarized (2 channels)"
+    else:
+        base = "spin-unpolarized (scalar)"
+    return base + (", bispinor" if bispinor else "")
+
+
+def kgrid_text(wfn, sym=None) -> str:
+    """Canonical k-grid line with 2-decimal fractional shift when shifted."""
+    grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+    shift_raw = getattr(wfn, "shift", (0.0, 0.0, 0.0))
+    shift = _clean(np.asarray(shift_raw, dtype=np.float64).reshape(-1)[:3], 2)
+    shift_str = (
+        "unshifted"
+        if not np.any(shift)
+        else "shifted (" + ", ".join(f"{v:.2f}" for v in shift) + ")"
+    )
+    if sym is not None:
+        n_full, n_red = int(sym.nk_tot), int(sym.nk_red)
+    else:
+        n_full = int(np.prod(grid))
+        n_red = int(len(getattr(wfn, "kpoints", ())) or n_full)
+    bz = (f"{n_full} full BZ, all stored"
+          if n_red == n_full else f"{n_full} full BZ, {n_red} IBZ")
+    return f"{grid[0]}x{grid[1]}x{grid[2]} {shift_str} ({bz})"
+
+
+def galerkin_overlap_text(metric_eps: float) -> str:
+    """Interpretable quadrature overlap quality from ``max_k ||Phi^H W Phi - I||_2``."""
+    eps = max(0.0, float(metric_eps))
+    pct = 100.0 * eps
+    fidelity = max(0.0, 100.0 - pct)
+    verdict = "good" if eps < 0.01 else ("acceptable" if eps < 0.05 else "poor")
+    if eps < 1e-4:
+        return f"max overlap error {eps:.2e} (>99.99% fidelity, {verdict})"
+    return f"max overlap error {pct:.2f}% ({fidelity:.2f}% fidelity, {verdict})"
+
+
+def electronic_structure_lines(
+    wfn,
+    sym=None,
+    *,
+    sys_dim: int | str | None = None,
+    nelec: float | int | None = None,
+    gap_info: str | None = None,
+    bispinor: bool = False,
+    tr_lines: Sequence[str] = (),
+    extra_rows: Sequence[tuple[str, str]] = (),
+    verbose: bool = False,
+) -> list[str]:
+    """Single-source ELECTRONIC STRUCTURE block shared across all LORRAX drivers."""
+    rows: list[tuple[str, str]] = []
+    dim_str = dimensionality_text(sys_dim)
+    if dim_str:
+        rows.append(("dimensionality", dim_str))
+    nband = getattr(wfn, "nband", None)
+    if nband is not None:
+        rows.append(("bands", str(int(nband))))
+    nspin = int(getattr(wfn, "nspin", 1))
+    nspinor = int(getattr(wfn, "nspinor", 1))
+    rows.append(("spin", spin_description(nspin, nspinor, bispinor=bispinor)))
+    if getattr(wfn, "kgrid", None) is not None:
+        rows.append(("k-grid", kgrid_text(wfn, sym)))
+    fft = getattr(wfn, "fft_grid", None)
+    if fft is not None:
+        g = tuple(int(v) for v in np.asarray(fft).reshape(-1)[:3])
+        npts = g[0] * g[1] * g[2]
+        ecut = getattr(wfn, "ecutwfc", None)
+        ecut_str = f"; E_cut = {float(ecut):.1f} Ry" if ecut else ""
+        rows.append(("FFT grid", f"{g[0]} x {g[1]} x {g[2]} ({npts:,} points{ecut_str})"))
+    if gap_info:
+        rows.append(("electronic", str(gap_info)))
+    elif nelec is not None:
+        rows.append(("electrons", fmt_count(float(nelec))))
+    for k, v in extra_rows:
+        rows.append((str(k), str(v)))
+    lines: list[str] = []
+    col = 2 + LABEL
+    for k, v in rows:
+        wrapped = wrap_value(v, first_col=col)
+        lines += kv_lines([(k, wrapped[0])]) + wrapped[1:]
+    if tr_lines:
+        lines.extend(tr_lines)
+    if verbose and getattr(wfn, "cell_volume", None):
+        lines += kv_lines([("cell volume", f"{float(wfn.cell_volume):.2f} Bohr^3")])
+    return lines
+
+
+@dataclass(frozen=True)
+class ParameterRow:
+    """One row of a compact 3-column PARAMETERS table (``parameter | value | source``)."""
+
+    name: str
+    value: str
+    source: str = "default"
+
+
+def _norm_param_source(source: str) -> str:
+    s = str(source).strip()
+    if s.lower() == "cli":
+        return "CLI"
+    return s
+
+
+def parameters_lines(
+    rows: Sequence[ParameterRow | tuple[str, str, str]],
+) -> list[str]:
+    """Compact 3-column PARAMETERS table (``parameter | value | source``), <= 92 cols."""
+    norm: list[tuple[str, str, str]] = []
+    for row in rows:
+        if isinstance(row, ParameterRow):
+            norm.append((str(row.name), str(row.value), _norm_param_source(row.source)))
+        else:
+            norm.append((str(row[0]), str(row[1]), _norm_param_source(row[2])))
+    if not norm:
+        return []
+    name_w = min(max(20, *(len(n) for n, _, _ in norm)), 30)
+    src_w = min(max(7, *(len(s) for _, _, s in norm)), 10)
+    # 2 (indent) + name_w + 2 + val_w + 2 + src_w <= WIDTH
+    val_room = max(16, WIDTH - 2 - name_w - 2 - 2 - src_w)
+    val_w = min(max(12, *(len(v) for _, v, _ in norm)), val_room)
+    header = f"  {'parameter':<{name_w}}  {'value':<{val_w}}  {'source':<{src_w}}".rstrip()
+    rule = f"  {'-' * name_w}  {'-' * val_w}  {'-' * src_w}".rstrip()
+    lines = [header, rule]
+    val_col = 2 + name_w + 2
+    for name, value, src in norm:
+        if len(value) <= val_w:
+            lines.append(f"  {name:<{name_w}}  {value:<{val_w}}  {src:<{src_w}}".rstrip())
+        else:
+            wrapped = wrap_value(value, first_col=val_col, width=val_col + val_w)
+            lines.append(
+                f"  {name:<{name_w}}  {wrapped[0]:<{val_w}}  {src:<{src_w}}".rstrip()
+            )
+            lines.extend(wrapped[1:])
+    return lines
+
+
 def kpoint_lines(wfn, sym, *, extra: Mapping[str, Sequence] = {},
                  verbose: bool = False, show_grid_header: bool = True) -> list[str]:
     """The K POINTS block: optional grid summary and stored k points in crystal
@@ -1054,6 +1228,7 @@ __all__ = [
     "KINDS",
     "LABEL",
     "Message",
+    "ParameterRow",
     "RULE",
     "RunFacts",
     "SOURCES",
@@ -1064,7 +1239,9 @@ __all__ = [
     "closing_lines",
     "device_memory_message",
     "devices_lines",
+    "dimensionality_text",
     "display_path",
+    "electronic_structure_lines",
     "file_write_card",
     "fixed",
     "flag_lines",
@@ -1072,8 +1249,10 @@ __all__ = [
     "fmt_clock",
     "fmt_count",
     "fmt_wall",
+    "galerkin_overlap_text",
     "header_lines",
     "heading",
+    "kgrid_text",
     "kpoint_lines",
     "kv_lines",
     "math_kernel_lines",
@@ -1084,8 +1263,10 @@ __all__ = [
     "message_repeat_lines",
     "milestone_card",
     "output_file_lines",
+    "parameters_lines",
     "right_align",
     "settings_lines",
+    "spin_description",
     "stage_banner",
     "stage_detail",
     "stage_result",

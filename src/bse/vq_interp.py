@@ -2815,113 +2815,117 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
     max_ng = max(int(g.shape[1]) for g in GS_all)
     q_bs = _refit_q_batch_size(n_u, nk, nb, n_mu, rank, max_ng, mesh_xy)
 
+    from common.progress import LoopProgress
     V_uniq = [None] * n_u
-    for b0 in range(0, n_u, q_bs):
-        b1 = min(b0 + q_bs, n_u)
-        b_q = b1 - b0
-        qw_batch = qw_uniq[b0:b1]
+    with LoopProgress(n_u, title="ISDF V_Q refit", item_name="Q-point",
+                      quiet_single=True) as refit_prog:
+        for b0 in range(0, n_u, q_bs):
+            b1 = min(b0 + q_bs, n_u)
+            b_q = b1 - b0
+            qw_batch = qw_uniq[b0:b1]
 
-        if m_leg == "stored":
-            kqs_batch_np = np.stack([
-                np.array([int(rst["sym"].find_qpoint_index(k_frac - qw_batch[j]))
-                          for k_frac in rst["k_frac"]], dtype=np.int32)
-                for j in range(b_q)
-            ], axis=0)
-            kqs_stack_dev = device_put_process_local(kqs_batch_np, rep)
-            psi_m_all = jnp.take(psi_dev, kqs_stack_dev, axis=0)
-            psi_m_batch = [psi_m_all[j] for j in range(b_q)]
-            c_m_stack = None
-            del psi_m_all
-        else:
-            from bandstructure.bse_setup import compute_wfns_fi
-            qm_all = (rst["k_frac"][None, :, :] - qw_batch[:, None, :]).reshape(-1, 3)
-            qm_uniq, qm_inv = _dedup_frac_mod1(qm_all)
-            bundle = compute_wfns_fi(
-                ctilde=rst["ctilde"], B_at_mu=rst["B_at_mu"],
-                enk_sigma=rst["enk_sigma"], kgrid_co=rst["kgrid_co"],
-                band_window_fi=(0, nb), mesh_xy=mesh_xy, q_list=qm_uniq,
-                return_coeffs=True, n_mu_out=n_mu)
-            psi_u = jnp.asarray(bundle.psi_rmu_Y)
-            c_u = jnp.asarray(bundle.coeffs_fi)
-            qm_inv_dev = device_put_process_local(
-                qm_inv.reshape(b_q, nk).astype(np.int32), rep)
-            psi_m_all = jnp.take(psi_u, qm_inv_dev, axis=0)
-            c_m_stack = jnp.take(c_u, qm_inv_dev, axis=0)
-            psi_m_batch = [psi_m_all[j] for j in range(b_q)]
-            del bundle, psi_u, c_u, psi_m_all, qm_inv_dev
-            kqs_stack_dev = None
+            if m_leg == "stored":
+                kqs_batch_np = np.stack([
+                    np.array([int(rst["sym"].find_qpoint_index(k_frac - qw_batch[j]))
+                              for k_frac in rst["k_frac"]], dtype=np.int32)
+                    for j in range(b_q)
+                ], axis=0)
+                kqs_stack_dev = device_put_process_local(kqs_batch_np, rep)
+                psi_m_all = jnp.take(psi_dev, kqs_stack_dev, axis=0)
+                psi_m_batch = [psi_m_all[j] for j in range(b_q)]
+                c_m_stack = None
+                del psi_m_all
+            else:
+                from bandstructure.bse_setup import compute_wfns_fi
+                qm_all = (rst["k_frac"][None, :, :] - qw_batch[:, None, :]).reshape(-1, 3)
+                qm_uniq, qm_inv = _dedup_frac_mod1(qm_all)
+                bundle = compute_wfns_fi(
+                    ctilde=rst["ctilde"], B_at_mu=rst["B_at_mu"],
+                    enk_sigma=rst["enk_sigma"], kgrid_co=rst["kgrid_co"],
+                    band_window_fi=(0, nb), mesh_xy=mesh_xy, q_list=qm_uniq,
+                    return_coeffs=True, n_mu_out=n_mu)
+                psi_u = jnp.asarray(bundle.psi_rmu_Y)
+                c_u = jnp.asarray(bundle.coeffs_fi)
+                qm_inv_dev = device_put_process_local(
+                    qm_inv.reshape(b_q, nk).astype(np.int32), rep)
+                psi_m_all = jnp.take(psi_u, qm_inv_dev, axis=0)
+                c_m_stack = jnp.take(c_u, qm_inv_dev, axis=0)
+                psi_m_batch = [psi_m_all[j] for j in range(b_q)]
+                del bundle, psi_u, c_u, psi_m_all, qm_inv_dev
+                kqs_stack_dev = None
 
-        X4_batch, B_batch, sphere_idx_batch, gflat_batch = [], [], [], []
-        for j in range(b_q):
-            Xf = x_face(psi_m_batch[j], psi_dev)
-            X4_batch.append(Xf[0, :nk * nb * nb, :n_mu].reshape(nk, nb, nb, n_mu))
-            B_batch.append(_factor_c_q_face(
-                gram(Xf), mesh_xy, n_mu_logical, zeta_rcond=float(rcond)))
-            del Xf
-            GS_j = GS_all[b0 + j]
-            sphere_idx_batch.append(flat_idx(zx, GS_j)[None, :])
-            gflat_batch.append(jnp.zeros(
-                (1, n_mu_padded, int(GS_j.shape[1])), jnp.complex128,
-                device=gflat_sh))
-        del psi_m_batch
-        X4_stack = jnp.stack(X4_batch, axis=0)
-        del X4_batch
-
-        # Inverted outer loop: ONE coarse-WFN r-chunk FFT sweep serves all b_q tiles.
-        receipt = {} if not np.isfinite(rst["galerkin_rel"]) else None
-        for r0, r1, basis_chunk, psi_parts in iter_galerkin_rchunks(
-                rst["psi_source"], rst["basis"], rst["meta"], mesh_xy,
-                r_chunk_ranges=rst["r_chunk_ranges"],
-                retained_band_range=rst["window_abs"], receipt=receipt):
-            r_carrier = int(basis_chunk.shape[-1])
-            logical_r = int(r1) - int(r0)
-            psi_zeta_stored = (
-                jnp.concatenate(tuple(p for _, p in psi_parts), axis=1)
-                if m_leg == "stored" else None)
-            Z_acc_stack = None
-            for (b_lo, b_hi), psi_n in psi_parts:
-                n0, n1 = int(b_lo) - zeta_b0, int(b_hi) - zeta_b0
-                z_batch_fn = _refit_batched_z_kernel(
-                    nk, nb, ns, n_mu, rank, n1 - n0, r_carrier,
-                    stored=(m_leg == "stored"))
-                if m_leg == "stored":
-                    contrib = z_batch_fn(
-                        kqs_stack_dev, psi_zeta_stored, psi_n,
-                        X4_stack[:, :, :, n0:n1])
-                else:
-                    contrib = z_batch_fn(
-                        c_m_stack, basis_chunk, psi_n,
-                        X4_stack[:, :, :, n0:n1])
-                Z_acc_stack = contrib if Z_acc_stack is None else Z_acc_stack + contrib
-            if Z_acc_stack is None:
-                raise RuntimeError("refit_vq_batch: empty ζ-window WFN slab")
+            X4_batch, B_batch, sphere_idx_batch, gflat_batch = [], [], [], []
             for j in range(b_q):
-                zeta_chunk = apply_zeta(B_batch[j], Z_acc_stack[j])[0, :, :logical_r]
-                zeta_chunk = _pad_refit_zeta_for_gflat(
-                    zeta_chunk, n_mu_padded=n_mu_padded, mesh_xy=mesh_xy)
-                gflat_batch[j] = accumulate_rchunk_to_gflat(
-                    rchunk=zeta_chunk, gflat_acc=gflat_batch[j], mesh=mesh_xy,
-                    fft_grid=(zx["nx"], zx["ny"], zx["nz"]), r0=r0,
-                    sphere_idx=sphere_idx_batch[j], qvec_frac=qw_batch[j:j + 1],
-                    norm="backward")
-                del zeta_chunk
-            del basis_chunk, psi_parts, psi_zeta_stored, Z_acc_stack
+                Xf = x_face(psi_m_batch[j], psi_dev)
+                X4_batch.append(Xf[0, :nk * nb * nb, :n_mu].reshape(nk, nb, nb, n_mu))
+                B_batch.append(_factor_c_q_face(
+                    gram(Xf), mesh_xy, n_mu_logical, zeta_rcond=float(rcond)))
+                del Xf
+                GS_j = GS_all[b0 + j]
+                sphere_idx_batch.append(flat_idx(zx, GS_j)[None, :])
+                gflat_batch.append(jnp.zeros(
+                    (1, n_mu_padded, int(GS_j.shape[1])), jnp.complex128,
+                    device=gflat_sh))
+            del psi_m_batch
+            X4_stack = jnp.stack(X4_batch, axis=0)
+            del X4_batch
 
-        if receipt:
-            rst["galerkin_rel"], rst["galerkin_rel_zeta"] = (
-                receipt["fh"], receipt["zeta"])
-            log_fn(f"  [refit] Galerkin full-r residual {receipt['fh']:.3e} (fH) "
-                   f"/ {receipt['zeta']:.3e} (zeta window)")
+            # Inverted outer loop: ONE coarse-WFN r-chunk FFT sweep serves all b_q tiles.
+            receipt = {} if not np.isfinite(rst["galerkin_rel"]) else None
+            for r0, r1, basis_chunk, psi_parts in iter_galerkin_rchunks(
+                    rst["psi_source"], rst["basis"], rst["meta"], mesh_xy,
+                    r_chunk_ranges=rst["r_chunk_ranges"],
+                    retained_band_range=rst["window_abs"], receipt=receipt):
+                r_carrier = int(basis_chunk.shape[-1])
+                logical_r = int(r1) - int(r0)
+                psi_zeta_stored = (
+                    jnp.concatenate(tuple(p for _, p in psi_parts), axis=1)
+                    if m_leg == "stored" else None)
+                Z_acc_stack = None
+                for (b_lo, b_hi), psi_n in psi_parts:
+                    n0, n1 = int(b_lo) - zeta_b0, int(b_hi) - zeta_b0
+                    z_batch_fn = _refit_batched_z_kernel(
+                        nk, nb, ns, n_mu, rank, n1 - n0, r_carrier,
+                        stored=(m_leg == "stored"))
+                    if m_leg == "stored":
+                        contrib = z_batch_fn(
+                            kqs_stack_dev, psi_zeta_stored, psi_n,
+                            X4_stack[:, :, :, n0:n1])
+                    else:
+                        contrib = z_batch_fn(
+                            c_m_stack, basis_chunk, psi_n,
+                            X4_stack[:, :, :, n0:n1])
+                    Z_acc_stack = contrib if Z_acc_stack is None else Z_acc_stack + contrib
+                if Z_acc_stack is None:
+                    raise RuntimeError("refit_vq_batch: empty ζ-window WFN slab")
+                for j in range(b_q):
+                    zeta_chunk = apply_zeta(B_batch[j], Z_acc_stack[j])[0, :, :logical_r]
+                    zeta_chunk = _pad_refit_zeta_for_gflat(
+                        zeta_chunk, n_mu_padded=n_mu_padded, mesh_xy=mesh_xy)
+                    gflat_batch[j] = accumulate_rchunk_to_gflat(
+                        rchunk=zeta_chunk, gflat_acc=gflat_batch[j], mesh=mesh_xy,
+                        fft_grid=(zx["nx"], zx["ny"], zx["nz"]), r0=r0,
+                        sphere_idx=sphere_idx_batch[j], qvec_frac=qw_batch[j:j + 1],
+                        norm="backward")
+                    del zeta_chunk
+                del basis_chunk, psi_parts, psi_zeta_stored, Z_acc_stack
 
-        for j in range(b_q):
-            qw_j = qw_batch[j]
-            GS_j = GS_all[b0 + j]
-            v_j = (v_kernel(qw_j, GS_j) if v_kernel is not None
-                   else v_slab_on_set(zx, qw_j, GS_j))
-            V_uniq[b0 + j] = coulomb_gram_gflat(
-                gflat_batch[j], v_j, mesh_xy=mesh_xy,
-                n_mu_logical=n_mu_logical, n_mu_out=n_mu_out)
-        del X4_stack, B_batch, c_m_stack, kqs_stack_dev, gflat_batch
+            if receipt:
+                rst["galerkin_rel"], rst["galerkin_rel_zeta"] = (
+                    receipt["fh"], receipt["zeta"])
+                log_fn(f"  [refit] Galerkin full-r residual {receipt['fh']:.3e} (fH) "
+                       f"/ {receipt['zeta']:.3e} (zeta window)")
+
+            for j in range(b_q):
+                qw_j = qw_batch[j]
+                GS_j = GS_all[b0 + j]
+                v_j = (v_kernel(qw_j, GS_j) if v_kernel is not None
+                       else v_slab_on_set(zx, qw_j, GS_j))
+                V_uniq[b0 + j] = coulomb_gram_gflat(
+                    gflat_batch[j], v_j, mesh_xy=mesh_xy,
+                    n_mu_logical=n_mu_logical, n_mu_out=n_mu_out)
+            del X4_stack, B_batch, c_m_stack, kqs_stack_dev, gflat_batch
+            refit_prog.step(count=b_q)
 
     log_fn(f"  [refit-batch] {len(q_raw)} Q ({n_u} unique, q_batch={q_bs}): "
            f"{_time.time() - t0:.1f}s")

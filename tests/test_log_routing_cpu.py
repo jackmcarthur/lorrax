@@ -410,22 +410,23 @@ def test_gw_report_redesign_contracts(tmp_path):
                 config=cfg, sym=sym, wfn=wfn)
     rep.finish(wall=10.0)
     txt = out.read_text()
-    assert "RESOURCES" in txt and "CPU threads" in txt and "  mesh " not in txt
-    assert "NUMERICAL PARAMETERS" in txt and "linear algebra" in txt
-    assert "zeta rcond" in txt and "broadening" in txt and "Sigma window" in txt
+    assert "RESOURCES" in txt and "CPU cores" in txt and "  mesh " not in txt
+    assert "PARAMETERS" in txt and "linalg" in txt
+    assert "zeta_rcond" in txt and "broadening eta" in txt and "Sigma omega grid" in txt
     assert "degeneracy avg" in txt and "artifact store" in txt
     assert "MPA sampling" not in txt
     assert txt.index("ELECTRONIC STRUCTURE") < txt.index("AUXILIARY INPUT FILES")
-    assert "shift (0.50, 0.50, 0.50)" in txt
+    assert "shifted (0.50, 0.50, 0.50)" in txt
     assert "  bands            100\n" in txt
     assert "non-collinear two-component" in txt
     assert "  magnetic         yes\n" in txt
     assert "  electrons        20\n" in txt
-    assert "insulator (DFT gap 1.000 eV)" in txt
+    assert "insulator, DFT gap 1.000 eV" in txt
     assert "  time reversal    broken (magnetic)\n" in txt
     assert "centroid orbit" not in txt and "not a symmetry alone" not in txt
     assert "[1:30] x [1:100]" in txt and "protected x summed" in txt and "5 meV rule ~" in txt
     assert "VBM (ik, band)" not in txt and "d_gap (eV)" in txt and "gap character" in txt
+    assert "provenance" not in txt.lower()
     for ln in txt.splitlines():
         if set(ln) == {"-"}:
             assert len(ln) == blocks.WIDTH
@@ -489,7 +490,7 @@ def test_htransform_report_redesign_contracts(tmp_path):
             fine_enabled=False, centroid_path=str(tmp_path / "c.txt"),
             basis_cache_path=str(gal), material_class="insulator",
         )
-        with timing.manual_stage(1, 3, "Wavefunctions and nodal Galerkin basis", name="htransform.setup") as st1:
+        with timing.manual_stage(1, 3, "Wavefunctions and Galerkin basis", name="htransform.setup") as st1:
             rep.setup_rows(
                 centroid_file=str(tmp_path / "c.txt"),
                 centroids=ns(n_rmu=200, source_n_rmu=200,
@@ -501,7 +502,7 @@ def test_htransform_report_redesign_contracts(tmp_path):
                              "metric_eps": 1.2e-2, "zero_weight_nodes": 8},
                 basis_state="written", basis_path=str(gal), elapsed_s=3.4,
             )
-            st1.result("Nodal Galerkin basis (rank 240) ready on 16 coarse k")
+            st1.result("Galerkin basis (rank 240) ready on 16 coarse k")
         with timing.manual_stage(2, 3, "Hamiltonian interpolation f(H) along k path", name="htransform.transform") as st2:
             e_path = np.array([
                 [-5.0, -3.0, -1.0, -1e-9, 1.5, 2.5, 3.5, 4.5],
@@ -538,17 +539,22 @@ def test_htransform_report_redesign_contracts(tmp_path):
 
     ht_txt = out.read_text()
     for must in (
-        "RESOURCES", "INPUT FLAGS", "METHOD", "NUMERICAL PARAMETERS",
-        "ELECTRONIC STRUCTURE (WFN.h5)", "SYMMETRY", "K POINTS (IBZ, crystal coordinates)",
-        "BAND WINDOWS", "AUXILIARY INPUT FILES",
+        "RESOURCES", "INPUT FLAGS", "METHOD", "PARAMETERS",
+        "ELECTRONIC STRUCTURE (WFN.h5)", "MEMORY PLAN", "SYMMETRY", "BANDS",
+        "dimensionality   2D slab", "G-M (3 k-points)",
         "Built and wrote galerkin_dft.h5", "Built real-space transformed Hamiltonian f(H)_R",
-        "Interpolated 8 bands along 3 k-path points",
+        "Interpolated 8 bands along G-M (3 k-points)",
         "path band gap    1.5000 eV", "[1:8] returned, [1:12] fitted (4 guard)",
         "Hamiltonian f(H) interpolation", "real-space f(H)_R transform",
         "Wigner-Seitz pair table", "k-path setup & Fourier transform",
         "k-path eigensolve & Newton inv",
     ):
         assert must in ht_txt, f"missing {must!r} in:\n{ht_txt}"
+    assert "K POINTS (IBZ" not in ht_txt
+    assert "AUXILIARY INPUT FILES" not in ht_txt
+    assert "nodal" not in ht_txt.lower()
+    assert "provenance" not in ht_txt.lower()
+    assert "nodes" not in ht_txt.lower()
     assert "-0.0000" not in ht_txt
     assert "  mesh " not in ht_txt
     for ln in ht_txt.splitlines():

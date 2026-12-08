@@ -337,7 +337,7 @@ def report_finite_stats(name, stats, *, print_fn=print, expect_max_abs=None,
         warn(
             f"{name} max|·| = {max_abs:.6e} exceeds the sanity ceiling "
             f"{float(expect_max_abs):.6e} — finite but unphysical "
-            f"(check units, cancellation, and basis provenance).",
+            f"(check units, cancellation, and basis consistency).",
             print_fn=print_fn,
         )
         ok = False

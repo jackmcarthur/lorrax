@@ -651,14 +651,14 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                    n_wfn_ops=n_tran, n_set_ops=int(len(Rinv)), seconds=time.perf_counter() - t0,
                    seconds_probes=t_probe, seconds_descent=t_desc,
                    k_node_dev=ctx.k_node_dev)
-    log.info(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
-             f"({len(hist) - 1} iterates, stopped by: {res.stop}; last {STOP_RULE[0]}-iterate decrease {last:.3g}, "
-             f"rule < {STOP_RULE[1]:g}); "
-             f"probes {n_probe - N_DETERMINISTIC_PROBES}+{N_DETERMINISTIC_PROBES} on {n_g} G, "
-             f"q {len(qs)}/{len(ctx.q_all)} ({'stars of the certified operations' if use_ibz else 'full grid'}), "
-             f"sys_dim {int(deck['sys_dim'])}; lattice {res.lattice}; closed under the {n_tran} wavefunction "
-             f"operations: {verdict[1].closed}; {receipt['seconds']:.1f} s (probes {t_probe:.1f} s, "
-             f"descent {t_desc:.1f} s); stored k off the grid nodes by at most {receipt['k_node_dev']:.2e}")
+    log.debug(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
+              f"({len(hist) - 1} iterates, stopped by: {res.stop}; last {STOP_RULE[0]}-iterate decrease {last:.3g}, "
+              f"rule < {STOP_RULE[1]:g}); "
+              f"probes {n_probe - N_DETERMINISTIC_PROBES}+{N_DETERMINISTIC_PROBES} on {n_g} G, "
+              f"q {len(qs)}/{len(ctx.q_all)} ({'stars of the certified operations' if use_ibz else 'full grid'}), "
+              f"sys_dim {int(deck['sys_dim'])}; lattice {res.lattice}; closed under the {n_tran} wavefunction "
+              f"operations: {verdict[1].closed}; {receipt['seconds']:.1f} s (probes {t_probe:.1f} s, "
+              f"descent {t_desc:.1f} s); stored k off the grid nodes by at most {receipt['k_node_dev']:.2e}")
     return SimpleNamespace(rows=res.rows, lattice=tuple(res.lattice), receipt=receipt)
 
 

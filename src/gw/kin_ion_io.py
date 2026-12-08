@@ -72,10 +72,10 @@ from common.collectives import process_rank_world
 import common.timing as timing
 from common.preprocessing_output import (
     PreprocessingProductionReport, StageSequence, kin_ion_result_rows,
-    soc_text, spin_text, stage_row,
+    soc_text,
 )
-from common.report_blocks import Setting
-from common.progress import LoopProgress
+from common.production_report import emit_file_written, emit_milestone
+from common.report_blocks import ParameterRow
 from common.scientific_output import (
     band_range, pseudopotential_file_rows,
 )
@@ -269,44 +269,58 @@ _STAGES = (
     ("nonlocal projectors", "build_V_NL"),
     ("T + ionic matrix", "kin_ion"),
     ("artifact write", "write_h5"),
+    ("degeneracy check", "degeneracy_check"),
 )
 
 
-def _report_run_facts(report, *, wfn, sym, meta, ctx, bispinor, sys_dim,
-                      sys_dim_source, nb_eff, nval, nb_window, nband) -> None:
-    """SETTINGS, SYSTEM, SYMMETRY, K POINTS and BAND WINDOWS, once the
-    operator inputs are validated (print-only)."""
+def _report_run_facts(report, *, wfn, wfn_path, sym, meta, ctx, params, bispinor,
+                      sys_dim, sys_dim_source, nb_eff, nval, nb_window) -> None:
+    """Compact PARAMETERS, ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY (print-only)."""
+    from common.memory_plan import build_kin_ion_memory_plan, device_memory_limits
     from psp.pseudos import pseudo_summary_rows
+    deck_mem_gb = float((params or {}).get("memory_per_device_gb") or 0.0)
+    if deck_mem_gb > 0.0:
+        try:
+            from common.gpu_utils import resolve_device_budget_gb
+            resolve_device_budget_gb(deck_mem_gb)
+        except Exception:  # noqa: BLE001
+            pass
     report.environment(wfn=wfn, lines=(
         "Matrix storage : distributed band blocks on the X x Y mesh",
         "Output writer  : SlabIO collective write from the band shards",
     ))
-    report.settings((
-        Setting("operator", "T+V_loc+V_NL", "default",
-                "pristine mean field; V_H is built live in G-space by gw_jax"),
-        Setting("sys_dim", str(int(sys_dim)), sys_dim_source,
-                "2D slab: Coulomb truncated along z" if ctx.truncation_2d
-                else "3D bulk: no Coulomb truncation"),
-    ))
-    report.system(
-        natoms=int(np.asarray(wfn.atom_crys).shape[0]),
-        species=sorted(str(name) for name in ctx.pseudos),
-        fft_grid=meta.fft_grid,
-        pseudopotentials=pseudo_summary_rows(ctx.pseudos),
-        rows=(("spin", spin_text(nspin=int(getattr(wfn, "nspin", 1)),
-                                 nspinor=int(wfn.nspinor),
-                                 bispinor=bool(bispinor))),))
-    report.sampling(wfn=wfn, sym=sym)
     nelec = int(wfn.nelec)
-    report.bands((
-        ("occupied", f"{band_range(0, nelec)} "
-                     f"({float(getattr(wfn, 'num_electrons', nelec)):.5f} electrons)"),
-        ("matrix written", band_range(0, nb_eff)),
-        ("protected", f"valence {band_range(max(0, nelec - nval), nelec)}, "
-                      f"conduction {band_range(nelec, nb_window)}"),
-        ("polarizability", band_range(0, min(nb_eff, nband))),
-        ("WFN bands", band_range(0, int(wfn.nbands))),
+    report.parameters((
+        ParameterRow("operator", "T + V_loc + V_NL (V_H live in GW)", "default"),
+        ParameterRow("sys_dim", "2D slab" if ctx.truncation_2d else f"{int(sys_dim)}D", sys_dim_source),
+        ParameterRow("bands_written", f"{band_range(0, nb_eff)} ({nb_eff} of {int(wfn.nbands)})", "deck"),
+        ParameterRow("protected", f"{band_range(max(0, nelec - nval), nelec)}v + {band_range(nelec, nb_window)}c", "deck"),
     ))
+    natoms = int(np.asarray(wfn.atom_crys).shape[0])
+    species = ", ".join(sorted(str(name) for name in ctx.pseudos)) or "none"
+    p_rows = pseudo_summary_rows(ctx.pseudos)
+    extra = [("atoms", f"{natoms} ({species})")] + [
+        ("pseudopotential" if len(p_rows) == 1 else f"UPF {el}", txt)
+        for el, txt in p_rows
+    ]
+    report.electronic_structure(
+        wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_path)),
+        sys_dim=sys_dim, bispinor=bool(bispinor), extra_rows=extra,
+        include_time_reversal=False,
+    )
+    budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
+    fft_g = tuple(int(v) for v in meta.fft_grid)
+    plan = build_kin_ion_memory_plan(
+        nk_irr=int(sym.nk_red), nb=int(nb_eff),
+        nspinor=int(getattr(wfn, "nspinor", 1) or 1),
+        ngkmax=int(getattr(wfn, "ngkmax", 0) or 0),
+        fft_points=fft_g[0] * fft_g[1] * fft_g[2],
+        mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
+        total_bytes=total_b, backend=backend,
+        linalg=str((params or {}).get("linalg") or "auto"),
+    )
+    report.memory_plan(plan)
+    report.sampling(wfn=wfn, sym=sym, show_grid_header=False, show_kpoints=False)
 
 
 def _degeneracy_check(out_path, wfn, sym, nb_eff) -> dict:
@@ -333,7 +347,7 @@ def main(argv=None):
     with RunSession(RUNTIME, "kin_ion", PreprocessingProductionReport,
                     report_path, stages=_STAGES,
                     driver="kin-ion",
-                    purpose="kinetic, ionic, and Hartree preprocessing") as run, \
+                    purpose="kinetic & ionic Hamiltonian matrix elements") as run, \
             StageSequence(3) as stages:
         report = run.report
         report.begin(input_file=args.input)
@@ -409,11 +423,11 @@ def main(argv=None):
             raise SystemExit(
                 f"wfn.grid_rho={tuple(wfn.grid_rho)} != FFT box {tuple(meta.fft_grid)}"
             )
-        log.info(f"Bands: {nb_eff} (deck nband={nband}, sigma window needs {nb_window}), "
-              f"FFT grid: {meta.fft_grid}, k-points: {sym.nk_tot}")
+        log.debug(f"Bands: {nb_eff} (deck nband={nband}, sigma window needs {nb_window}), "
+                  f"FFT grid: {meta.fft_grid}, k-points: {sym.nk_tot}")
         log.debug(f"sys_dim: {sys_dim}   bispinor: {bispinor}   "
-              f"bispinor_gw: {bispinor_gw_mode.value}   "
-              f"nspin/nspinor: {int(getattr(wfn, 'nspin', 1))}/{int(wfn.nspinor)}")
+                  f"bispinor_gw: {bispinor_gw_mode.value}   "
+                  f"nspin/nspinor: {int(getattr(wfn, 'nspin', 1))}/{int(wfn.nspinor)}")
         log.debug(f"nval={nval} ncond={ncond} nelec(bands)={int(wfn.nelec)}")
 
         # ---- load pseudopotentials ----
@@ -427,7 +441,7 @@ def main(argv=None):
                 pseudos = load_pseudopotentials(fallback)
                 if pseudos:
                     pseudo_source = os.path.abspath(fallback)
-                    log.info(f"Found pseudopotentials in {fallback}")
+                    log.debug(f"Found pseudopotentials in {fallback}")
                     break
 
         # ---- validate (will raise if pseudos missing or sys_dim invalid) ----
@@ -437,12 +451,12 @@ def main(argv=None):
         )
         log.debug(f"Coulomb truncation: {'2D slab' if ctx.truncation_2d else '3D bulk'}")
         _report_run_facts(
-            report, wfn=wfn, sym=sym, meta=meta, ctx=ctx, bispinor=bispinor,
-            sys_dim=sys_dim, sys_dim_source=(
+            report, wfn=wfn, wfn_path=wfn_path, sym=sym, meta=meta, ctx=ctx,
+            params=params, bispinor=bispinor, sys_dim=sys_dim, sys_dim_source=(
                 "QE" if wfn.resolve_qe_symmetry() is not None else
                 "deck" if sys_dim_file is not None else
                 "cli" if args.sys_dim is not None else "default"),
-            nb_eff=nb_eff, nval=nval, nb_window=nb_window, nband=nband)
+            nb_eff=nb_eff, nval=nval, nb_window=nb_window)
 
         # ---- build V_loc on the FFT grid (k-independent) ----
         # Use GPU-accelerated ``psp.ionic_gspace.build_ionic_and_core`` on rank 0
@@ -450,11 +464,7 @@ def main(argv=None):
         # eliminating P× replicated CPU SciPy Hankel transforms.
         stages.begin(1, "Ionic potentials", name="kin_ion.potentials")
         log.debug("Building V_loc...")
-        vloc_progress = LoopProgress(
-            1, title="local ionic potential construction",
-            item_name="FFT-grid potential")
-        vloc_progress.start()
-        with timing.section("build_V_loc"):
+        with timing.section("build_V_loc") as _sec_vloc:
             from psp.ionic_gspace import build_ionic_and_core
             from psp.pseudos import symbol_to_Z
             present_Z = {int(z) for z in np.asarray(wfn.atom_types).ravel()}
@@ -474,21 +484,16 @@ def main(argv=None):
                         truncation_2d=ctx.truncation_2d,
                         need_core=False)[0],
                     dtype=jnp.float64)
-        vloc_progress.step()
-        vloc_progress.finish()
 
         vnl_setup = None
+        _sec_vnl_elapsed = 0.0
         if pseudos:
             log.debug("Building unified V_NL setup...")
             # Which PROJECTORS get built — j-resolved (spin-orbit) or j-averaged
             # (scalar-relativistic) — is read from QE's <spinorbit> inside
             # ``build_vnl_setup`` (psp.vnl_ops.resolve_soc_mode).  ``kin_ion``
             # never computes dZ, so ``derivatives=False`` skips H_{l+1}.
-            vnl_progress = LoopProgress(
-                1, title="nonlocal projector construction",
-                item_name="projector setup")
-            vnl_progress.start()
-            with timing.section("build_V_NL"):
+            with timing.section("build_V_NL") as _sec_vnl:
                 vnl_setup = vnl_ops.build_vnl_setup(
                     wfn,
                     sym,
@@ -497,14 +502,20 @@ def main(argv=None):
                     nspinor=int(wfn.nspinor),
                     derivatives=False,
                 )
-            vnl_progress.step()
-            vnl_progress.finish()
+            _sec_vnl_elapsed = float(getattr(_sec_vnl, "elapsed", 0.0) or 0.0)
 
         resolved_soc = (vnl_setup.soc_provenance if vnl_setup is not None
                         else "none (no projector setup)")
-        stage_row("V_NL", soc_text(resolved_soc))
+        emit_milestone(
+            "Built V_loc & V_NL projectors",
+            elapsed_s=float(getattr(_sec_vloc, "elapsed", 0.0) or 0.0) + _sec_vnl_elapsed,
+            details=(
+                ("V_loc grid", f"{nx} x {ny} x {nz}"),
+                ("V_NL", soc_text(resolved_soc)),
+            ),
+        )
         stages.result(
-            f"V_loc on the {nx} x {ny} x {nz} grid; V_NL projectors for "
+            f"V_loc on {nx} x {ny} x {nz}; V_NL for "
             + (", ".join(sorted(str(name) for name in pseudos)) or "no species"))
 
         stages.begin(2, "T + V_loc + V_NL matrix", name="kin_ion.matrix")
@@ -560,10 +571,6 @@ def main(argv=None):
         # ONE ``kin_ion`` timing section around the WHOLE sweep, count 1 — not
         # one per k.  A per-k section would time the dispatch and attribute the
         # compute to whoever happened to block next.
-        matrix_progress = LoopProgress(
-            1, title="kinetic and ionic matrix construction",
-            item_name="distributed band-matrix sweep")
-        matrix_progress.start()
         with timing.section("kin_ion") as sweep:
             H_kin_ion = sweep_matrix_elements(
                 psi_G, operator=sum_operators(*terms), geom=geom,
@@ -573,9 +580,14 @@ def main(argv=None):
                 # for the same reason as the V_H sweep above.
                 kvecs=gtab.kvecs)
             sweep.watch(H_kin_ion)
-        matrix_progress.step()
-        matrix_progress.finish()
         del psi_G
+        emit_milestone(
+            "Swept <mk|T + V_loc + V_NL|nk>",
+            elapsed_s=getattr(sweep, "elapsed", None),
+            details=(
+                ("shape", f"{int(nk_irr)} star-wedge k x ({nb_eff} x {nb_eff}) bands"),
+            ),
+        )
         stages.result(f"<mk|T+V_loc+V_NL|nk> on bands {band_range(0, nb_eff)}, "
                       f"{int(nk_irr)} star-wedge k")
 
@@ -584,7 +596,7 @@ def main(argv=None):
         # (file_io.kin_ion).  No rank gathers the (n_orbits, nb, nb) table.
         stages.begin(3, "Artifact write and operator check", name="kin_ion.write")
         log.debug(f"\nWriting to {out_path}...")
-        with timing.section("write_h5"):
+        with timing.section("write_h5") as _sec_wh5:
             write_kin_ion(
                 out_path, H_kin_ion, mesh=mesh_xy, nb=nb_eff,
                 star=star_tables(sym), kpoints=star_wedge_kpoints(sym),
@@ -594,21 +606,30 @@ def main(argv=None):
                     pseudos=pseudos, nval=nval, ncond=ncond, nband=nband,
                     bispinor=bispinor, vnl_setup=vnl_setup, rank=rank))
         del H_kin_ion
+        emit_file_written(
+            os.path.basename(out_path),
+            os.path.abspath(out_path),
+            size_bytes=os.path.getsize(out_path) if os.path.exists(out_path) else None,
+            elapsed_s=getattr(_sec_wh5, "elapsed", None),
+            dims=f"{int(nk_irr)} star-wedge k x ({nb_eff} x {nb_eff})",
+            note=f"{sym.nk_tot / max(int(nk_irr), 1):.2f}x symmetry compression",
+        )
 
         # ---- DOES THIS OPERATOR HAVE THE SYMMETRY OF THESE WAVEFUNCTIONS? ----
         # The detector that needs no metadata: on every degenerate manifold
         # of the WFN eigenvalues, T+V_loc+V_NL must be a multiple of the
         # identity (psp.operator_checks).  It reads the WRITTEN wedge rows'
         # manifold blocks, paired with the same WFN rows the sweep read.
-        degeneracy = (_degeneracy_check(out_path, wfn, sym, nb_eff)
-                      if rank == 0 else None)
+        with timing.section("degeneracy_check"):
+            degeneracy = (_degeneracy_check(out_path, wfn, sym, nb_eff)
+                          if rank == 0 else None)
         stages.result(f"{os.path.basename(out_path)} written")
         stages.end()
 
-        log.info(f"Wrote {os.path.basename(out_path)}: kin_ion "
-                 f"{(int(nk_irr), nb_eff, nb_eff)} on the star wedge "
-                 f"({sym.nk_tot / max(int(nk_irr), 1):.2f}x compression), "
-                 f"sys_dim={sys_dim}; V_H is not stored.")
+        log.debug(f"Wrote {os.path.basename(out_path)}: kin_ion "
+                  f"{(int(nk_irr), nb_eff, nb_eff)} on the star wedge "
+                  f"({sym.nk_tot / max(int(nk_irr), 1):.2f}x compression), "
+                  f"sys_dim={sys_dim}; V_H is not stored.")
         report.results(kin_ion_result_rows(
             out_name=os.path.basename(out_path), bands=band_range(0, nb_eff),
             nk_stored=int(nk_irr), nk_full=int(sym.nk_tot),

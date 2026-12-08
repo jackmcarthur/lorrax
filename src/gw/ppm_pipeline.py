@@ -357,9 +357,19 @@ def _compute_analytic_head_diag(
         cell_volume=float(meta.cell_volume),
         nk_tot=int(meta.nk_tot),
     ) * RYD_TO_EV
-    log.info(
+    from common.production_report import emit_milestone as _emit_ms
+    log.debug(
         f"  Σ_c head shift: max|Σ^head_diag| = {head_max_ev:.4f} eV "
         f"(on-shell occ band → {on_shell_occ:+.4f} eV)"
+    )
+    _emit_ms(
+        "Evaluated analytic PPM q->0 head self-energy",
+        details=(
+            ("pole", f"omega_h = {float(head_gn.omega_h) * RYD_TO_EV:.3f} eV "
+                     f"({float(head_gn.omega_h):.4f} Ry)"),
+            ("shift", f"max|Sigma_head| = {head_max_ev:.4f} eV "
+                      f"(on-shell occ {on_shell_occ:+.4f} eV)"),
+        ),
     )
     return head_sigma_diag_ry
 
@@ -823,7 +833,24 @@ def _report_band_extrapolation(
         states.append((f"CBM  k={kc} n={nc + n_occ}  "
                        f"E={unocc[kc, nc]:.4f} eV",
                        (int(kc), int(nc + n_occ))))
+    from common.production_report import emit_milestone as _emit_ms
     log.info(format_spectral_report(plan, fit, states=states))
+    _ext_details: list[tuple[str, str]] = [
+        ("brackets", " / ".join(str(int(c)) for c in plan.counts)
+                     + f" ({estimator}, {plan.scheme})"),
+    ]
+    _tail_ev = getattr(fit, "tail_ev", None)
+    if _tail_ev is not None and states:
+        _s_parts = []
+        for _lbl, (_k_i, _b_i) in states[:2]:
+            _tag = _lbl.split()[0]
+            _val_mev = float(np.real(_tail_ev[_k_i, _b_i])) * 1e3
+            _s_parts.append(f"{_tag} {_val_mev:+.1f} meV")
+        if _s_parts:
+            _ext_details.append(("tail shift", ", ".join(_s_parts)))
+    if fit.n_failed:
+        _ext_details.append(("fallbacks", f"{int(fit.n_failed)} state(s) kept S(N3)"))
+    _emit_ms("Fitted spectral-shell band-tail extrapolation", details=_ext_details)
 
     # States without a usable exponent keep S(N3) (``band_extrapolation``,
     # "NO USABLE EXPONENT").  The block above names them; this one line is
@@ -833,52 +860,33 @@ def _report_band_extrapolation(
                     extra=message("band_extrapolation_no_tail",
                                   fix="more bands (number_bands_sigma)"))
 
-    # ── WHAT THIS RUN DOES WITH THE NUMBER ──────────────────────────────
-    # Until 2026-08-16 the fit was reported and then discarded: S(N₃) drove
-    # the Hamiltonian and S_inf lived in a log line and four h5 datasets.  It
-    # now drives E_nk, and a reader of this block must not have to infer that
-    # from the absence of a statement.
     log.debug(
         f"     [driving] E_nk for this iteration is built from the "
-        f"EXTRAPOLATED Sigma_c ({estimator}), not S(N3).  Sigma is "
-        f"extrapolated FIRST and diagonalized SECOND: the estimator is a REAL "
-        f"linear combination of the three cumulative band-bracket sums, "
-        f"symmetrised over the two external states of each matrix element, so "
-        f"the result is exactly Hermitian and is a legitimate static "
-        f"self-energy.  Extrapolating EIGENVALUES instead would produce a "
-        f"spectrum belonging to no Hamiltonian.")
+        f"EXTRAPOLATED Sigma_c ({estimator}), not S(N3).")
 
-    # ── THE TOLERANCE RULING ────────────────────────────────────────────
-    # Printed HERE, beside the fit that sets the bar, and once per SC
-    # iteration because this pipeline runs once per SC iteration.  See
-    # ``band_extrapolation.sc_tolerance_ruling`` for why this warns rather
-    # than refusing — in short, ``sc_tol_ev`` defaults to 0.1 meV against a
-    # bar of tens of meV, so a refusal would fire on the shipped default, and
-    # the two numbers answer different questions anyway.
     tol_ev = getattr(getattr(config, "sc", None), "tol_ev", None)
     if tol_ev is not None:
-        _, ruling = sc_tolerance_ruling(fit, float(tol_ev))
+        _tol_warn, ruling = sc_tolerance_ruling(fit, float(tol_ev))
         log.info(ruling)
+        if _tol_warn:
+            log.warning(
+                "band-tail uncertainty exceeds SC convergence tolerance",
+                extra=message("band_extrapolation_sc_tolerance",
+                              lines=(" ".join(str(ruling).split()),)),
+            )
 
-    # ── THE PER-MODE CONTAMINANT THE PER-compute_mode GUARD CANNOT SEE ───
-    # ``ppm_invalid_mode = "static_limit"`` (the shipping default) puts an
-    # analytic static-COHSEX term inside this Σ_c.  The PPM-only guard in
-    # ``sigma_dispatch`` exists precisely to keep a static Coulomb hole out of
-    # this fit, and it cannot fire here because the ``compute_mode`` genuinely
-    # IS ``gn_ppm`` — the contamination is per-MODE, one logical ISDF mode at a
-    # time, underneath the seam that guard checks.  So the check lives HERE,
-    # beside the fit it qualifies, and triggers on the term rather than on the
-    # mode.  ``static_coh_at_counts`` is None when the run has no invalid poles
-    # or is not extrapolating, and there is then nothing to say.
     static_coh = getattr(sigma_omega, "static_coh_at_counts", None)
     if static_coh is not None:
-        # Same band diagonal, same states, same unit as ``points`` above: the
-        # term is ω-INDEPENDENT, so no interpolation onto ``omega_eval_ev`` is
-        # possible or needed and the diagonal is taken directly.
         static_diag = np.einsum(
             'bkii->bki', np.asarray(static_coh)) * RYD_TO_EV
-        _, static_ruling, _ = static_limit_tail_ruling(fit, static_diag)
+        _st_warn, static_ruling, _ = static_limit_tail_ruling(fit, static_diag)
         log.info(static_ruling)
+        if _st_warn:
+            log.warning(
+                "static-limit PPM modes contaminate band-tail extrapolation",
+                extra=message("band_extrapolation_static_limit_tail",
+                              lines=(" ".join(str(static_ruling).split()),)),
+            )
 
     # The arrays are already in eV on the band diagonal, which is the unit
     # and the layout ``sigma_mnk.h5`` wants, so no scale is applied here.

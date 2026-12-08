@@ -488,6 +488,8 @@ def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta
         W_full = W_op.unfold(mesh_xy)
         if getattr(meta, "mu_basis", None) is not None:
             W_full = meta.mu_basis.unpack_operator(W_full)   # files keep canonical order
+    import time as _time
+    _t_plw = _time.perf_counter()
     with _tmg.section("persist_ladder_w0.write"):
         write_w0_qmunu_to_h5(tensors_filename, W_full, n_rmu_logical=int(meta.n_rmu),
                              mesh=mesh_xy, qirr=qirr, name=LADDER_W0)
@@ -513,10 +515,18 @@ def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta
                 sd.attrs["convention"] = "cartesian_q2_coefficient"
                 sd.attrs["omega_ry"] = 0.0
     barrier("restart_ladder_w0_stamp")
-    log.info(f"  Ladder W(0) stored for the BSE: {LADDER_W0} + {LADDER_WHEAD} "
-             f"(screening_diagrams = w_bse; whead[0] = {complex(head.wcoul0).real:.3f} a.u.), "
-             f"beside the RPA rung W0_qmunu.  A BSE reads it under "
-             f"bse_screening_diagrams = w_bse.")
+    log.debug(f"  Ladder W(0) stored for the BSE: {LADDER_W0} + {LADDER_WHEAD} "
+              f"(screening_diagrams = w_bse; whead[0] = {complex(head.wcoul0).real:.3f} a.u.), "
+              f"beside the RPA rung W0_qmunu.")
+    from common.production_report import emit_file_written
+    emit_file_written(
+        os.path.basename(tensors_filename),
+        os.path.abspath(tensors_filename),
+        verb="Updated",
+        note=f"appended {LADDER_W0} + {LADDER_WHEAD} beside RPA W0_qmunu",
+        elapsed_s=_time.perf_counter() - _t_plw,
+        details=(("whead(0)", f"{complex(head.wcoul0).real:.3f} a.u. (screening_diagrams = w_bse)"),),
+    )
     return True
 
 
@@ -2158,12 +2168,18 @@ def write_results(
         )
         log.debug(f"  G0W0 diag (E_DFT):     {g0w0_path}")
 
+    from common.log import message as _log_msg
     from common.production_report import emit_file_written
-    _written_txt = [p for p in (eqp0_file, eqp1_file, sigma_diag_file)
-                    if p and os.path.isfile(p)]
+    _cand_txt = (
+        (sigma_diag_file,) if results.self_consistent
+        else (eqp0_file, eqp1_file, g0w0_path, sigma_diag_file)
+    )
+    _written_txt = [p for p in _cand_txt if p and os.path.isfile(p)]
     if _written_txt:
         _txt_bytes = sum(os.path.getsize(p) for p in _written_txt)
         _txt_details: list[tuple[str, str]] = []
+        if results.self_consistent:
+            _txt_details.append(("note", "eqp0.dat / eqp1.dat written by SC accepted map"))
         _z = getattr(assembly, "z_factor", None)
         if _z is not None and not results.self_consistent:
             _z_arr = np.asarray(_z, dtype=np.float64)
@@ -2176,6 +2192,23 @@ def write_results(
                     f"[{float(_zf.min()):.2f}, {float(_zf.max()):.2f}] "
                     f"across {_zf.size} states{_out_s}",
                 ))
+                if _n_out > 0:
+                    log.warning(
+                        f"{_n_out}/{_zf.size} states have quasiparticle Z outside (0, 1]",
+                        extra=_log_msg(
+                            "z_factor_outside_unit_interval", kind="NOTE",
+                            found=("Z range", f"[{float(_zf.min()):.2f}, {float(_zf.max()):.2f}]"),
+                        ),
+                    )
+        if _star_spread_ev is not None and _nstar:
+            _sp_mev = float(_star_spread_ev) * 1e3
+            _mp_s = ""
+            if _spread_multiplet is not None and np.isfinite(float(np.max(_spread_multiplet))):
+                _mp_s = f" (multiplet {float(np.max(_spread_multiplet)) * 1e3:.2f} meV)"
+            _txt_details.append((
+                "star spread",
+                f"{_sp_mev:.2f} meV{_mp_s} across {int(_nstar)} k-stars",
+            ))
         emit_file_written(
             ", ".join(os.path.basename(p) for p in _written_txt),
             os.path.abspath(input_dir) + os.sep,
@@ -2285,6 +2318,9 @@ def write_oneshot_sigma_lorentz(config, input_dir, sigma_result, sym, band_slice
             f"are on the full BZ; got kset {sigma_result.kset!r}")
     from common.collectives import gather_to_host
     from file_io.sigma_output import write_sc_sigma_lorentz_h5
+    import time as _time
+    from common.production_report import emit_file_written
+    _t_lor = _time.perf_counter()
     parts = np.asarray(gather_to_host(parts_ry)) * RYD_TO_EV
     nk, nb = int(parts.shape[1]), int(parts.shape[-1])
     rotation = np.broadcast_to(np.eye(nb, dtype=np.complex128), (nk, nb, nb))
@@ -2293,5 +2329,10 @@ def write_oneshot_sigma_lorentz(config, input_dir, sigma_result, sym, band_slice
         path, parts, rotation, np.asarray(sym.unfolded_kpts), call_index=0,
         role="one_shot", kset=sigma_result.kset,
         band_start_1based=int(band_slices.b0) + 1, basis="dft")
-    print_fn(f"  Lorentz sector matrices: {path} (CC, CT+TC, TT; DFT basis, eV)")
+    emit_file_written(
+        "sigma_lorentz_oneshot.h5",
+        os.path.abspath(path),
+        elapsed_s=_time.perf_counter() - _t_lor,
+        dims=f"3 sectors (CC, CT+TC, TT) x {nk} k x {nb}x{nb} bands",
+    )
     return path

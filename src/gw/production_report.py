@@ -15,8 +15,8 @@ import numpy as np
 
 from common.production_report import ProductionReport, emit_milestone
 from common.report_blocks import (
-    LABEL, Message, TimingRow, fixed, fmt_count, kv_lines, table_lines, timing_lines,
-    underline, wrap_value)
+    LABEL, Message, ParameterRow, TimingRow, dimensionality_text, fixed, fmt_count,
+    kv_lines, table_lines, timing_lines, underline, wrap_value)
 from common.scientific_output import band_range as _code_band_range
 from common.units import RYD_TO_EV
 from . import quadrature_log
@@ -133,34 +133,42 @@ def stored_w0_row(config) -> str | None:
     return None
 
 
+#: Concise single-line QP Hamiltonian descriptions (no verbose essays).
+_QP_HAMILTONIAN_SHORT = {
+    "one_shot_dft": "full-matrix H(QP) at E_DFT (Hermitian QSGW symmetrization)",
+    "one_shot_diag": "diagonal G0W0 on fixed DFT states",
+    "diagonal": "diagonal G0W0 on fixed DFT states",
+    "self_consistent": "self-consistent QSGW full-matrix H(QP)",
+}
+
+
 def method_rows(config) -> list[tuple[str, str]]:
-    """The METHOD block: what this run computes, in plain sentences, from the
-    resolved configuration (no key names, no sources)."""
+    """The METHOD block: crisp, single-line physics summary from resolved config."""
     mode, solver = config.compute_mode.value, config.qp_solver.value
     short, what = _MODE_METHOD.get(mode, (mode, mode))
     sc = solver == "self_consistent"
-    rows = [("calculation", f"self-consistent QSGW with {short}: G, W and Sigma rebuilt "
-                            "from each map's states" if sc else
-                            f"one-shot {short} (Sigma at E_DFT), not self-consistent"),
-            ("self-energy", what),
-            ("QP Hamiltonian", qp_solver_semantics(solver).description)]
+    qp_desc = _QP_HAMILTONIAN_SHORT.get(solver, qp_solver_semantics(solver).description)
+    rows = [
+        ("calculation", f"self-consistent QSGW ({short})" if sc else f"one-shot {short} (Sigma at E_DFT)"),
+        ("self-energy", what),
+        ("QP Hamiltonian", qp_desc),
+    ]
     if config.compute_mode.needs_screening:
         diagrams = config.screening.diagrams.value
-        screening = {"w_rpa": "RPA screened Coulomb interaction (Dyson series in chi0)",
-                     "w_bse": "BSE-screened Coulomb interaction (electron-hole ladder in W)",
-                     "w_rpa_resolvent": "RPA screened Coulomb interaction from the "
-                                        "resolvent route (check of the ladder machinery)",
-                     }.get(diagrams, diagrams)
+        screening = {
+            "w_rpa": "RPA screened Coulomb interaction (Dyson in chi0)",
+            "w_bse": "BSE-screened Coulomb (electron-hole ladder in W)",
+            "w_rpa_resolvent": "RPA screened Coulomb via resolvent route",
+        }.get(diagrams, diagrams)
         if getattr(config.screening, "source", "compute") == "bgw_epsmat":
-            screening = ("BerkeleyGW's epsilon projected on zeta, read from the ISDF tensor "
-                         "file (screening_source = bgw_epsmat; no chi0, no Dyson solve)")
+            screening = "imported BerkeleyGW epsilon projected on zeta (bgw_epsmat)"
         omega_p = float(getattr(getattr(config, "ppm", None), "omega_p", 0.0) or 0.0) * RYD_TO_EV
         screening += {
-            "gn_ppm": f"; W at z = 0 and z = i {omega_p:.2f} eV for GN-PPM",
-            "hl_ppm": f"; W at z = 0 and z = {omega_p:.2f} eV for HL-PPM",
-            "cohsex": "; W at z = 0",
-            "mpa": "; W on the tangential frequency samples",
-            "tangential": "; W on the tangential frequency samples",
+            "gn_ppm": f"; z = 0, i {omega_p:.2f} eV",
+            "hl_ppm": f"; z = 0, {omega_p:.2f} eV",
+            "cohsex": "; static z = 0",
+            "mpa": "; tangential frequency samples",
+            "tangential": "; tangential frequency samples",
         }.get(mode, "")
         rows.append(("screening", screening))
         stored = stored_w0_row(config)
@@ -170,25 +178,48 @@ def method_rows(config) -> list[tuple[str, str]]:
     source = str(config.head.wcoul0_source)
     if getattr(config.screening, "source", "compute") == "bgw_epsmat":
         source = "bgw_eps0mat"
-    rows.append(("q->0 head", "off: no q->0 cell term" if head == "off" else
+    head_text = ("off (no q->0 cell term)" if head == "off" else
                  f"{head} ({'local fields' if head == 'full' else 'no local fields'}), "
                  + {"s_tensor": "S tensor from dipole.h5",
-                    "epshead": "from the epsilon head",
-                    "bgw_eps0mat": "BerkeleyGW's eps^-1_00(q0) at each W frequency",
-                    }.get(source, f"source {source}")))
-    dim = int(config.sys_dim)
-    rows.append(("Coulomb", _DIM_EFFECT.get(dim, f"{dim}D")))
+                    "epshead": "from epsilon head",
+                    "bgw_eps0mat": "BerkeleyGW eps^-1_00(q0)",
+                    }.get(source, f"source {source}"))
+    overrides = []
+    for attr, lbl in (("vhead", "vhead"), ("whead_0freq", "whead(0)"), ("whead_imfreq", "whead(iw)")):
+        val = getattr(config.head, attr, None)
+        if val is not None:
+            overrides.append(f"{lbl}={float(val):.4g}")
+    if overrides:
+        head_text += " [override: " + ", ".join(overrides) + "]"
+    rows.append(("q->0 head", head_text))
+    if getattr(getattr(config, "paths", None), "hubbard_input", None):
+        rows.append(("DFT+U", "i[r, V_U] included in velocity & q->0 head"))
     if config.bispinor:
-        from common.four_current_model import (
-            PAULI_FOUR_CURRENT_REPRESENTATION, PAULI_FOUR_CURRENT_SUMMARY)
-        rows.append(("bispinor", "charge + transverse current; bispinor_gw = "
-                     + config.bispinor_gw.value))
-        rows.append(("bispinor carrier",
-                     f"{PAULI_FOUR_CURRENT_REPRESENTATION}: "
-                     f"{PAULI_FOUR_CURRENT_SUMMARY}"))
-        from .gw_config import bispinor_transverse_terms_stamp
-        rows.append(("bispinor transverse terms",
-                     bispinor_transverse_terms_stamp(config)))
+        from .gw_config import (
+            bispinor_transverse_terms_stamp,
+            incumbent_bispinor_head_record,
+            packed_bare_transverse_route,
+            uses_bare_transverse_tangential,
+            uses_full_bispinor_tangential,
+            uses_static_photon_response,
+        )
+        rows.append(("bispinor", f"four-current GW ({config.bispinor_gw.value}); "
+                                 f"{bispinor_transverse_terms_stamp(config)}"))
+        if uses_full_bispinor_tangential(config):
+            pr = "full tangential CC/CT/TC/TT Dyson + sector Sigma"
+        elif uses_bare_transverse_tangential(config):
+            pr = "four-spinor CC tangential W + bare TT exchange"
+        elif config.bispinor_gw.value == "full_static_cohsex":
+            pr = "packed 4x4 static photon Dyson (16 Lorentz blocks)"
+        else:
+            _bare_taken, _ = packed_bare_transverse_route(config)
+            pr = ("bare CC + TT exchange" if mode == "x_only" else
+                  "packed static CC Dyson + bare D_TT" if _bare_taken else
+                  "charge-screened W + bare transverse Sigma^B")
+        rows.append(("photon route", pr))
+        if not uses_static_photon_response(config):
+            _, _head_rec = incumbent_bispinor_head_record(config)
+            rows.append(("photon head", str(_head_rec)))
         from common.bispinor_diag import active_switches
         _diag = active_switches()
         if _diag is not None:
@@ -196,17 +227,20 @@ def method_rows(config) -> list[tuple[str, str]]:
     if sc:
         dsc = bool(config.density_self_consistent)
         rows.append(("Hartree", "V_H rebuilt from each map's density" if dsc else
-                     "V_H fixed at the DFT density: a comparison mode, not production QSGW"))
+                     "V_H fixed at DFT density (non-self-consistent comparison)"))
         head_update = str(config.sc.head_update)
         rows.append(("q->0 head update", _SC_HEAD_EFFECT.get(head_update, head_update)))
     return rows
 
 
-def numerical_parameter_rows(config) -> list[tuple[str, str]]:
-    """NUMERICAL PARAMETERS: self-contained provenance of every active linear-algebra,
-    cutoff, frequency-model, broadening, quadrature, convergence, and storage setting
-    (including resolved defaults) in plain physics-informed phrasing."""
-    rows: list[tuple[str, str]] = []
+def parameter_rows(config) -> list[ParameterRow]:
+    """Compact 3-column PARAMETERS table (``parameter | value | source``) for GW."""
+    raw_keys = {str(k).strip().lower() for k in (getattr(config, "raw_input_keys", ()) or ())}
+
+    def src(*keys: str) -> str:
+        return "deck" if any(k.lower() in raw_keys for k in keys) else "default"
+
+    rows: list[ParameterRow] = []
     mode_obj = getattr(config, "compute_mode", None)
     mode = getattr(mode_obj, "value", str(mode_obj or ""))
     needs_scr = bool(getattr(mode_obj, "needs_screening", mode != "x_only"))
@@ -214,270 +248,180 @@ def numerical_parameter_rows(config) -> list[tuple[str, str]]:
     solver_obj = getattr(config, "qp_solver", None)
     sc = getattr(solver_obj, "value", str(solver_obj or "")) == "self_consistent"
 
-    # 1. Linear algebra & contraction settings
     backend = getattr(config, "backend", None)
-    mem = getattr(config, "memory", None)
-    if backend is not None:
-        linalg = str(getattr(backend, "linalg", "auto"))
-        sub = []
-        dyson_s = getattr(backend, "w_dyson_solver", None)
-        eigh_s = getattr(backend, "eigh_backend", None)
-        zeta_s = getattr(backend, "charge_zeta_solve", None)
-        if dyson_s:
-            sub.append(f"Dyson: {dyson_s}")
-        if eigh_s:
-            sub.append(f"eigh: {eigh_s}")
-        if zeta_s:
-            sub.append(f"zeta: {str(zeta_s).replace('_', '-')}")
-        la_text = f"{linalg} layout" + (f" ({', '.join(sub)})" if sub else "")
-        gamma_m = getattr(backend, "gamma_contract_mode", "take")
-        if gamma_m and str(gamma_m) != "take":
-            la_text += f"; gamma contract = {gamma_m}"
-        vq_chunk = int(getattr(mem, "vq_g_chunk_size", 0) or 0) if mem is not None else 0
-        if vq_chunk > 0:
-            la_text += f"; V_q G-panel = {vq_chunk}"
-        rows.append(("linear algebra", la_text))
-
-    # 2. ISDF truncation & G-space cutoffs
     head = getattr(config, "head", None)
-    rcond = getattr(backend, "zeta_rcond", None) if backend is not None else None
-    ridge = float(getattr(backend, "zeta_ridge", 0.0) or 0.0) if backend is not None else 0.0
-    z_cut = getattr(head, "zeta_cutoff", None) if head is not None else None
-    v_cut = getattr(head, "bare_coulomb_cutoff", None) if head is not None else None
-    isdf_parts = []
-    if rcond is not None:
-        isdf_parts.append(f"zeta rcond = {float(rcond):.0e}")
-    if ridge > 0.0:
-        isdf_parts.append(f"ridge = {ridge:.2g}")
-    z_cut_s = f"{float(z_cut):.1f} Ry" if z_cut is not None else "ecutwfc"
-    v_cut_s = f"{float(v_cut):.1f} Ry" if v_cut is not None else "ecutwfc"
-    isdf_parts.append(f"cutoffs: zeta = {z_cut_s}, bare V_q = {v_cut_s}")
-    rows.append(("ISDF basis fit", "; ".join(isdf_parts)))
-
-    # 3. Coulomb averaging / head overrides
-    if head is not None:
-        mc_body = bool(getattr(head, "mc_average_vcoul_body", True))
-        mc_place = str(getattr(head, "mc_average_placement", "off") or "off")
-        coul_parts = [f"body Monte Carlo {'on' if mc_body else 'off'}",
-                      f"placement = {mc_place}"]
-        if bool(getattr(head, "head_minibz_average", False)):
-            coul_parts.append("head mini-BZ avg on")
-        if bool(getattr(head, "use_bgw_vcoul", False)):
-            coul_parts.append("external BGW vcoul")
-        metal_q0 = str(getattr(head, "bgw_metal_q0_treatment", "exact") or "exact")
-        if metal_q0 != "exact":
-            coul_parts.append(f"3D metal q0 = {metal_q0}")
-        rows.append(("Coulomb average", "; ".join(coul_parts)))
-
-    # 4. Screening & frequency model
     scr = getattr(config, "screening", None)
     sig = getattr(config, "sigma", None)
     mpa = getattr(config, "mpa", None)
     ppm = getattr(config, "ppm", None)
+
+    if backend is not None:
+        linalg = str(getattr(backend, "linalg", "auto"))
+        dyson_s = getattr(backend, "w_dyson_solver", None)
+        eigh_s = getattr(backend, "eigh_backend", None)
+        la_val = linalg + (f" (Dyson {dyson_s}, eigh {eigh_s})" if dyson_s and eigh_s else "")
+        rows.append(ParameterRow("linalg", la_val, src("linalg", "w_dyson_solver", "eigh_backend")))
+        rcond = getattr(backend, "zeta_rcond", None)
+        if rcond is not None:
+            ridge = float(getattr(backend, "zeta_ridge", 0.0) or 0.0)
+            rv = f"{float(rcond):.0e}" + (f" (ridge {ridge:.2g})" if ridge > 0 else "")
+            rows.append(ParameterRow("zeta_rcond", rv, src("zeta_rcond", "zeta_ridge")))
+
+    if head is not None:
+        z_cut = getattr(head, "zeta_cutoff", None)
+        v_cut = getattr(head, "bare_coulomb_cutoff", None)
+        z_s = f"{float(z_cut):.1f} Ry" if z_cut is not None else "ecutwfc"
+        v_s = f"{float(v_cut):.1f} Ry" if v_cut is not None else "ecutwfc"
+        rows.append(ParameterRow(
+            "G cutoffs (zeta / V)", f"{z_s} / {v_s}",
+            src("zeta_cutoff", "bare_coulomb_cutoff"),
+        ))
+        mc_body = bool(getattr(head, "mc_average_vcoul_body", True))
+        mc_place = str(getattr(head, "mc_average_placement", "off") or "off")
+        mc_v = ("on" if mc_body else "off") + (f", placement={mc_place}" if mc_place != "off" else "")
+        if bool(getattr(head, "head_minibz_average", False)):
+            mc_v += ", head mini-BZ"
+        rows.append(ParameterRow(
+            "Coulomb MC avg", mc_v,
+            src("mc_average_vcoul_body", "mc_average_placement", "head_minibz_average"),
+        ))
+
     if needs_scr and scr is not None:
         mm_err = getattr(scr, "minimax_target_error", None)
-        mm_max = getattr(scr, "minimax_max_nodes", None)
         if mm_err is not None and getattr(scr, "source", "compute") == "compute":
-            mm_s = f"minimax target {float(mm_err):.0e}"
-            if mm_max is not None:
-                mm_s += f" (max {int(mm_max)} nodes)"
-            rows.append(("chi0 quadrature", mm_s))
+            mm_max = getattr(scr, "minimax_max_nodes", None)
+            mv = f"{float(mm_err):.0e}" + (f" (max {int(mm_max)} nodes)" if mm_max else "")
+            rows.append(ParameterRow("minimax_target", mv, src("minimax_target_error", "minimax_max_nodes")))
         diag_val = getattr(getattr(scr, "diagrams", None), "value", "w_rpa")
         if diag_val in ("w_bse", "w_rpa_resolvent"):
             lchunk = int(getattr(scr, "ladder_probe_chunk", 0) or 0)
-            rows.append(("ladder W",
-                         f"{diag_val}, probe chunk = {'auto' if lchunk <= 0 else lchunk}"))
+            rows.append(ParameterRow(
+                "ladder W", f"{diag_val}, probe_chunk={'auto' if lchunk <= 0 else lchunk}",
+                src("screening_diagrams", "ladder_probe_chunk"),
+            ))
 
-    head_corr = getattr(getattr(head, "correction", None), "value", "full") if head is not None else "full"
     freq_int = str(getattr(sig, "frequency_integration", "pole_model") or "pole_model") if sig is not None else "pole_model"
     if mode == "tangential" and sig is not None:
         tier = str(getattr(sig, "w_accuracy", "production") or "production")
-        w_text = f"tangential, accuracy tier = {tier}"
-        if tier in ("optical", "ordered_optical"):
-            qp_win = getattr(sig, "w_qp_window_ev", None)
-            if qp_win and len(qp_win) == 2:
-                w_text += f", QP window = [{float(qp_win[0]):+.2f}, {float(qp_win[1]):+.2f}] eV"
-        sup_sites = str(getattr(sig, "w_support_sites_ev", "") or "").strip()
-        if sup_sites:
-            w_text += f", custom support sites ({sup_sites})"
-        rows.append(("W pole model", w_text))
-        if head_corr != "off" and mpa is not None:
-            n_p = getattr(mpa, "n_poles", None)
-            sched = getattr(mpa, "sampling_schedule", None)
-            psolv = getattr(mpa, "pole_solver", None)
-            vn = getattr(mpa, "varpi_near_ry", None)
-            vf = getattr(mpa, "varpi_far_ry", None)
-            alpha = getattr(mpa, "sampling_alpha", None)
-            if n_p is not None:
-                hparts = [p for p in (sched, psolv) if p]
-                if vn is not None and vf is not None:
-                    hparts.append(f"varpi = {float(vn):.2f} / {float(vf):.2f} Ry")
-                if alpha is not None:
-                    hparts.append(f"alpha = {float(alpha):g}")
-                rows.append(("q->0 head fit",
-                             f"MPA, {int(n_p)} poles" + (f" ({', '.join(hparts)})" if hparts else "")))
+        rows.append(ParameterRow("w_accuracy", tier, src("w_accuracy", "w_qp_window_ev", "w_support_sites_ev")))
+        if mpa is not None and getattr(mpa, "n_poles", None) is not None and (head is None or head.correction.value != "off"):
+            rows.append(ParameterRow(
+                "head MPA poles", f"{int(mpa.n_poles)} ({getattr(mpa, 'sampling_schedule', 'auto')})",
+                src("mpa_n_poles", "mpa_sampling_schedule"),
+            ))
     elif mode == "mpa" and mpa is not None:
         if freq_int == "contour_deformation" and sig is not None:
-            rows.append(("freq integration",
-                         f"contour deformation ({int(getattr(sig, 'cd_imaginary_nodes', 96))} imag nodes, "
-                         f"knot step {float(getattr(sig, 'cd_knot_step_ev', 0.0625)):g} eV, "
-                         f"residue reach {getattr(sig, 'cd_residue_reach_ev', 'auto')}, "
-                         f"chi0 tol {float(getattr(sig, 'cd_chi0_rule_tolerance', 1e-8)):.0e})"))
-        else:
-            n_p = getattr(mpa, "n_poles", None)
-            sched = getattr(mpa, "sampling_schedule", None)
-            psolv = getattr(mpa, "pole_solver", None)
-            vn = getattr(mpa, "varpi_near_ry", None)
-            vf = getattr(mpa, "varpi_far_ry", None)
-            alpha = getattr(mpa, "sampling_alpha", None)
-            mparts = [p for p in (sched, psolv) if p]
-            if vn is not None and vf is not None:
-                mparts.append(f"varpi = {float(vn):.2f} / {float(vf):.2f} Ry")
-            if alpha is not None:
-                mparts.append(f"alpha = {float(alpha):g}")
-            if n_p is not None:
-                rows.append(("W pole model",
-                             f"elementwise MPA, {int(n_p)} poles"
-                             + (f" ({', '.join(mparts)})" if mparts else "")))
+            rows.append(ParameterRow(
+                "contour deformation",
+                f"{int(getattr(sig, 'cd_imaginary_nodes', 96))} imag, step {float(getattr(sig, 'cd_knot_step_ev', 0.0625)):g} eV",
+                src("frequency_integration", "cd_imaginary_nodes", "cd_knot_step_ev"),
+            ))
+        elif getattr(mpa, "n_poles", None) is not None:
+            rows.append(ParameterRow(
+                "MPA poles", f"{int(mpa.n_poles)} ({getattr(mpa, 'sampling_schedule', 'auto')})",
+                src("mpa_n_poles", "mpa_sampling_schedule", "mpa_pole_solver"),
+            ))
     elif mode in ("gn_ppm", "hl_ppm") and ppm is not None:
         wp = getattr(ppm, "omega_p", None)
-        fb = getattr(ppm, "fallback_omega", None)
-        inv = getattr(ppm, "invalid_mode", None)
-        pparts = []
+        inv = getattr(ppm, "invalid_mode", "static_cohsex")
         if wp is not None:
-            pparts.append(f"omega_p = {float(wp) * RYD_TO_EV:.2f} eV ({float(wp):.2f} Ry)")
-        if fb is not None:
-            pparts.append(f"fallback = {float(fb) * RYD_TO_EV:.2f} eV")
-        if inv:
-            pparts.append(f"invalid = {inv}")
-        if getattr(ppm, "head_omega_h_ry", None) is not None:
-            pparts.append(f"head omega_h = {float(ppm.head_omega_h_ry):.2f} Ry")
-        if pparts:
-            rows.append(("plasmon-pole", ", ".join(pparts)))
+            rows.append(ParameterRow(
+                "ppm_omega_p", f"{float(wp) * RYD_TO_EV:.2f} eV ({float(wp):.2f} Ry), invalid={inv}",
+                src("ppm_omega_p", "ppm_invalid_mode"),
+            ))
 
-    # 5. Self-energy broadening, energy window, quadrature, band tail
     if is_dyn and sig is not None:
         eta = getattr(sig, "regularization_ev", None)
-        b_parts = []
         if eta is not None:
-            b_parts.append(f"eta = {float(eta):.2f} eV")
-        if head is not None:
-            w_eta = float(getattr(head, "wcoul0_eta", 0.0) or 0.0)
-            if w_eta > 0.0:
-                b_parts.append(f"head eta = {w_eta:.3g}")
-            dg0 = float(getattr(head, "drude_gamma0_ev", 0.0) or 0.0)
-            if dg0 > 0.0:
-                dgw = float(getattr(head, "drude_gamma_width_ev", 1.0) or 1.0)
-                b_parts.append(f"Drude gamma0 = {dg0:.2f} eV (width {dgw:.2f} eV)")
-        if b_parts:
-            rows.append(("broadening", "; ".join(b_parts)))
-
+            rows.append(ParameterRow("broadening eta", f"{float(eta):.2f} eV", src("sigma_regularization_ev", "eta")))
         omin = getattr(sig, "omega_min_ev", None)
         omax = getattr(sig, "omega_max_ev", None)
         ostep = getattr(sig, "omega_step_ev", None)
-        oog = getattr(sig, "out_of_grid", "cover")
-        patches = str(getattr(sig, "omega_patches_ev", "") or "").strip()
         if omin is not None or omax is not None:
             lo_s = f"{float(omin):+.2f}" if omin is not None else "auto"
             hi_s = f"{float(omax):+.2f}" if omax is not None else "auto"
-            win_s = f"[{lo_s}, {hi_s}] eV (rel. E_F)"
+            win_s = f"[{lo_s}, {hi_s}] eV"
         else:
-            win_s = "auto (covering protected bands)"
+            win_s = "auto (protected bands)"
         if ostep is not None:
             win_s += f", step {float(ostep):.2f} eV"
-        if oog:
-            win_s += f", out-of-grid = {oog}"
-        if patches:
-            win_s += f"; patches = {patches}"
-        rows.append(("Sigma window", win_s))
-
-        if freq_int == "pole_model":
-            qeps = getattr(sig, "quadrature_eps", None)
-            efac = getattr(sig, "window_edge_factor", None)
-            qparts = []
-            if qeps is not None:
-                qparts.append(f"target eps = {float(qeps):.0e}")
-            if efac is not None:
-                qparts.append(f"window edge factor = {float(efac):g}")
-            if qparts:
-                rows.append(("Sigma quad.", ", ".join(qparts)))
-
+        rows.append(ParameterRow(
+            "Sigma omega grid", win_s,
+            src("sigma_omega_min_ev", "sigma_omega_max_ev", "sigma_omega_step_ev", "sigma_out_of_grid"),
+        ))
+        if freq_int == "pole_model" and getattr(sig, "quadrature_eps", None) is not None:
+            rows.append(ParameterRow(
+                "Sigma quad eps", f"{float(sig.quadrature_eps):.0e}",
+                src("sigma_quadrature_eps", "sigma_window_edge_factor"),
+            ))
         extrap = bool(getattr(sig, "band_extrapolation", False))
-        if extrap:
-            est = getattr(sig, "band_extrapolation_estimator", "spectral_shell")
-            sch = getattr(sig, "band_extrapolation_bracket_scheme", "total_fractions")
-            ckpts = getattr(sig, "band_extrapolation_checkpoints", ()) or ()
-            t_s = f"on ({est}, {sch})"
-            if ckpts:
-                t_s += ", checkpoints " + "/".join(str(int(c)) for c in ckpts)
-        else:
-            t_s = "off (truncated at Sigma band sum)"
-        rows.append(("band tail", t_s))
+        rows.append(ParameterRow(
+            "band_extrapolation",
+            (f"on ({getattr(sig, 'band_extrapolation_estimator', 'spectral_shell')})" if extrap else "off"),
+            src("use_band_extrapolation", "band_extrapolation"),
+        ))
 
-    # 6. Occupations / metal smearing
     occ_w = getattr(config, "occ_smearing_width_ry", None)
-    occ_b = float(getattr(scr, "occ_broadening_ev", 0.0) or 0.0) if scr is not None else 0.0
     if occ_w is not None:
-        clamp = getattr(config, "occupation_clamp_tol", 1e-8)
-        rows.append(("smearing",
-                     f"Fermi-Dirac, k_B T = {float(occ_w):.5f} Ry "
-                     f"({float(occ_w) * RYD_TO_EV:.4f} eV), clamp tol = {float(clamp):.0e}"))
-    elif occ_b > 0.0:
-        rows.append(("smearing", f"SC head MP1 broadening = {occ_b:.3f} eV"))
+        rows.append(ParameterRow(
+            "smearing (FD)", f"{float(occ_w) * RYD_TO_EV:.4f} eV ({float(occ_w):.5f} Ry)",
+            src("occ_smearing_width_ry", "smearing_width_ev"),
+        ))
 
-    # 7. Self-consistency convergence & core/semicore treatment
     sc_cfg = getattr(config, "sc", None)
     if sc and sc_cfg is not None:
         kset_s = "IBZ" if bool(getattr(config, "sc_on_ibz", True)) else "full BZ"
-        rows.append(("SC convergence",
-                     f"max {int(getattr(sc_cfg, 'max_iter', 30))} iter, "
-                     f"tol {float(getattr(sc_cfg, 'tol_ev', 1e-4)):.0e} eV, "
-                     f"{getattr(sc_cfg, 'accelerator', 'anderson')} "
-                     f"(history {int(getattr(sc_cfg, 'history_depth', 20))}), k-set = {kset_s}"))
+        rows.append(ParameterRow(
+            "SC loop",
+            f"max {int(getattr(sc_cfg, 'max_iter', 30))}, tol {float(getattr(sc_cfg, 'tol_ev', 1e-4)):.0e} eV, "
+            f"{getattr(sc_cfg, 'accelerator', 'anderson')}(m={int(getattr(sc_cfg, 'history_depth', 20))}), {kset_s}",
+            src("sc_max_iter", "sc_tol_ev", "sc_accelerator", "sc_history_depth", "sc_on_ibz"),
+        ))
         fc = int(getattr(sc_cfg, "frozen_core_bands", 0) or 0)
         semi = str(getattr(sc_cfg, "semicore", "dft") or "dft")
-        sc_extra = f"frozen core = {fc} bands, semicore = {semi}"
-        init_rot = getattr(sc_cfg, "initial_qp_rotations_file", None)
-        if init_rot:
-            sc_extra += f", warm-start = {os.path.basename(str(init_rot))}"
-        rows.append(("SC states", sc_extra))
+        rows.append(ParameterRow(
+            "SC core/semicore", f"frozen={fc}, semicore={semi}",
+            src("sc_frozen_core_bands", "sc_semicore"),
+        ))
     elif hasattr(config, "no_degen_averaging"):
-        if bool(config.no_degen_averaging):
-            rows.append(("degeneracy avg", "off"))
-        else:
-            tol_ry = float(getattr(config, "degen_avg_tol_ry", 1e-6) or 1e-6)
-            rows.append(("degeneracy avg", f"on (tol {tol_ry * RYD_TO_EV:.2g} eV)"))
+        tol_ry = float(getattr(config, "degen_avg_tol_ry", 1e-6) or 1e-6)
+        rows.append(ParameterRow(
+            "degeneracy avg",
+            "off" if bool(config.no_degen_averaging) else f"on (tol {tol_ry * RYD_TO_EV:.2g} eV)",
+            src("no_degen_averaging", "degen_avg_tol_ry"),
+        ))
 
-    # 8. Storage & output switches
     rst_q = getattr(config, "restart_q_storage_raw", None)
     rot_k = getattr(config, "qp_rotations_k_storage", None)
     dbg = getattr(config, "debug", None)
     wfn_out = getattr(dbg, "write_wfn_h5", None) if dbg is not None else None
     st_parts = []
     if rst_q is not None:
-        st_parts.append(f"restart q = {rst_q}")
+        st_parts.append(f"restart_q={rst_q}")
     if rot_k is not None:
-        st_parts.append(f"QP rotations k = {rot_k}")
+        st_parts.append(f"rot_k={rot_k}")
     if wfn_out is not None:
-        st_parts.append(f"WFN_qp.h5 = {'write' if wfn_out else 'skip'}")
-    if bool(getattr(config, "write_poles", False)):
-        st_parts.append("write_poles = on")
-    if bool(getattr(config, "write_qsgw_datasets", False)):
-        st_parts.append("write_qsgw_datasets = on")
-    if dbg is not None and bool(getattr(dbg, "sigma_omega_grid_debug", False)):
-        st_parts.append("omega-grid debug = on")
+        st_parts.append(f"WFN_qp={'on' if wfn_out else 'off'}")
     if st_parts:
-        rows.append(("artifact store", ", ".join(st_parts)))
+        rows.append(ParameterRow(
+            "artifact store", ", ".join(st_parts),
+            src("restart_q_storage", "qp_rotations_k_storage", "write_wfn_h5"),
+        ))
     return rows
+
+
+def numerical_parameter_rows(config) -> list[tuple[str, str]]:
+    """Backward-compatible 2-tuple view of :func:`parameter_rows`."""
+    return [(r.name, r.value) for r in parameter_rows(config)]
 
 
 def restart_line(config, tensors_file) -> str:
     """One-line ISDF basis / restart summary for the METHOD block."""
-    name = os.path.join("tmp", os.path.basename(str(tensors_file))) if tensors_file else "-"
+    name = os.path.join("tmp", os.path.basename(str(tensors_file))) if tensors_file else None
     if config.restart:
-        return f"reuse zeta_q,mu(G) and <zeta|V_q|zeta> from {name}"
+        return f"reuse zeta_q,mu(G) and <zeta|V_q|zeta> from {name or 'restart file'}"
     text = "fresh fit of zeta_q,mu(G) and Coulomb matrix <zeta|V_q|zeta>"
-    if bool(getattr(config, "write_restart_tensors", False)):
+    if bool(getattr(config, "write_restart_tensors", False)) and name:
         text += f"; writes {name}"
     return text
 
@@ -510,184 +454,32 @@ def memory_budget_table_lines(
     linalg: str,
     platform: str = "CUDA",
     ngkmax: int = 0,
-    tile_bytes: int = 2 << 30,
+    tile_bytes: int = 1 << 30,
     force_distributed_qp: bool = False,
+    compute_mode: str = "tangential",
+    bispinor: bool = False,
+    n_mu_t: int = 0,
+    sys_dim: int = 3,
+    n_parent: int | None = None,
 ) -> tuple[list[str], list[dict]]:
-    """Build quantum-chemistry-style MEMORY & ROUTING PLAN ASCII tables (<= 92 cols).
+    """Build decimal-GB MEMORY & ROUTING PLAN tables (<= 92 cols) via ``common.memory_plan``."""
+    from common.memory_plan import build_gw_memory_plan, memory_plan_lines
 
-    Pure analytic estimator driven solely by exact byte counts (ZERO hardcoded matrix
-    extents; generalizes cleanly across CUDA, ROCm, and CPU). Returns
-    ``(lines, planned_routes)`` where ``lines`` are ready to emit under the
-    ``MEMORY & ROUTING PLAN`` heading and ``planned_routes`` is the structured list of
-    stage/op routing decisions.
-    """
-    px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
-    ranks = px * py
-    nk = max(1, int(nk))
-    nq = max(1, int(nq_irr))
-    nb_s = max(1, int(nb_sigma))
-    nb_c = max(1, int(nb_chi))
-    mu = max(1, int(n_mu))
-    ns = max(1, int(nspinor))
-    budget = max(1.0, float(budget_bytes))
-    tile = float(tile_bytes)
-    layout = str(linalg).strip().lower()
-    single_dist_thresh = 1.5 * tile  # 3.0 GiB (matches distrib_la.plan)
-    c128 = 16.0
-    q_per_rank = (nq + ranks - 1) // ranks
-    tiles_mesh = (mu % px == 0 and mu % py == 0)
-
-    # 1. WFN & ISDF carriers
-    psi_mun_b = c128 * nk * nb_c * (mu / px) * ns
-    vq_b = c128 * nq * mu * mu / ranks
-    s1_bytes = psi_mun_b + vq_b
-    s1_scale = "O(sqrt(P))" if (ranks > 1 and psi_mun_b > vq_b) else "O(1)"
-    s1_tensor = "psi(k,b,mu/Px) + V(q,mu/Px,mu/Py)"
-
-    # 2. Zeta fit (route G): strictly capped at resident floor + 2*TILE_BYTES
-    ng = max(int(ngkmax), mu * 4)
-    zeta_res = c128 * nk * nb_c * ns * (ng / ranks) + vq_b
-    s2_bytes = min(budget, zeta_res + 2.0 * tile) if zeta_res < budget else zeta_res + tile
-    s2_scale = "O(1)"
-    s2_tensor = "D cylinder + k-conv (2*TILE cap)"
-
-    # Room beside ambient carriers for screening / Dyson / Ritz
-    room = max(0.0, budget - s1_bytes)
-
-    # 3. Chi0 & Dyson bank (whole-parent local-batch vs face-sharded distributed)
-    dyson_local_ws = float(q_per_rank * 13 * 16 * mu * mu)
-    dyson_face_ws = float((nq + 4) * 16 * mu * mu) / ranks
-    single_eigh_ws = float(8 * 16 * mu * mu)
-    coul_local_ws = float(max(1, q_per_rank) * 8 * 16 * mu * mu)
-    dyson_local_ok = (
-        (layout == "local" or tiles_mesh)
-        and dyson_local_ws <= room
-        and not (nq < ranks and single_eigh_ws > single_dist_thresh and layout != "local")
+    plan = build_gw_memory_plan(
+        nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
+        n_mu=n_mu, nspinor=nspinor, mesh_shape=mesh_shape,
+        budget_bytes=budget_bytes, linalg=linalg, backend=platform,
+        ngkmax=ngkmax, tile_bytes=tile_bytes,
+        force_distributed_qp=force_distributed_qp,
+        compute_mode=compute_mode, bispinor=bispinor, n_mu_t=n_mu_t,
+        sys_dim=sys_dim, n_parent=n_parent,
     )
-    coul_local_ok = (
-        (layout == "local" or tiles_mesh)
-        and coul_local_ws <= room
-        and not (nq < ranks and single_eigh_ws > single_dist_thresh and layout != "local")
-    )
-    if dyson_local_ok:
-        s3_bytes = s1_bytes + dyson_local_ws
-        s3_scale = "O(1)"
-        s3_tensor = f"local Dyson [{q_per_rank},mu,mu] (0 AllGather)"
-        dyson_route = "local-batch"
-        dyson_reason = f"fits room (<= {_fmt_mem_gib(room)})"
-    else:
-        s3_bytes = s1_bytes + dyson_face_ws
-        s3_scale = "O(1)"
-        s3_tensor = "face SUMMA + LU [q,mu/Px,mu/Py]"
-        dyson_route = "distributed-face"
-        dyson_reason = (f"ws {_fmt_mem_gib(dyson_local_ws)} > room"
-                        if dyson_local_ws > room else "nq < P, ws > 3 GiB")
-    coul_route = "local-batch" if coul_local_ok else "distributed-face"
-    coul_reason = (f"fits room (<= {_fmt_mem_gib(room)})" if coul_local_ok
-                   else f"ws {_fmt_mem_gib(coul_local_ws)} > room")
-
-    # 4. Tangential Gram/Ritz reduction
-    r_est = mu if mu <= 256 else min(mu, max(64, (mu // 4 // max(px, py)) * max(px, py)))
-    r_est = max(1, r_est)
-    ritz_local_ws = float(q_per_rank * (10 * r_est * r_est + 4 * mu * r_est) * 16 + (32 << 20))
-    ritz_face_ws = float(nq * (4 * r_est * r_est + 2 * mu * r_est) * 16) / ranks + (32 << 20)
-    ritz_local_ok = (
-        (layout == "local" or tiles_mesh)
-        and ritz_local_ws <= room
-        and not (nq < ranks and (8 * 16 * r_est * r_est) > single_dist_thresh and layout != "local")
-    )
-    if ritz_local_ok:
-        s4_bytes = s1_bytes + ritz_local_ws
-        s4_scale = "O(1)"
-        s4_tensor = f"local Gram/Ritz [{q_per_rank},R,R]"
-        ritz_route = "local-batch"
-        ritz_reason = "fits room (1 a2a in/out)"
-    else:
-        s4_bytes = s1_bytes + ritz_face_ws
-        s4_scale = "O(1)"
-        s4_tensor = "face Gram/Ritz [q,R/Px,R/Py]"
-        ritz_route = "distributed-face"
-        ritz_reason = f"ws {_fmt_mem_gib(ritz_local_ws)} > room"
-
-    # 5. Sigma (tau sweep)
-    sigma_tile_ws = min(tile, c128 * nk * nb_s * mu * ns / ranks)
-    sigma_out_b = c128 * nk * nb_s * nb_s / ranks
-    s5_bytes = s1_bytes + sigma_tile_ws + sigma_out_b
-    s5_scale = "O(1)"
-    s5_tensor = "G(tau) + W(tau) tile (TILE cap)"
-
-    # 6. QP Hamiltonian diagonalization
-    qp_rep_ws = 3.0 * c128 * nk * nb_s * nb_s
-    qp_small_host = (nb_s <= 128 and qp_rep_ws <= float(32 << 20) and not force_distributed_qp)
-    if qp_small_host:
-        s6_bytes = qp_rep_ws
-        s6_scale = "O(P)" if nb_s > 128 else "O(1)"
-        s6_tensor = f"replicated H_QP [{nk},{nb_s},{nb_s}] (host)"
-        qp_route = "replicated"
-        qp_reason = "nb <= 128 host LAPACK"
-    else:
-        s6_bytes = qp_rep_ws / ranks
-        s6_scale = "O(1)"
-        s6_tensor = f"face H_QP [{nk},{nb_s}/Px,{nb_s}/Py]"
-        qp_route = "distributed-face"
-        qp_reason = ("forced distributed eigh" if force_distributed_qp
-                     else f"nb={nb_s} > 128 distributed")
-
-    stage_rows = [
-        ("1. WFN & ISDF carriers", s1_bytes, s1_scale, s1_tensor),
-        ("2. ISDF basis fit (route G)", s2_bytes, s2_scale, s2_tensor),
-        ("3. Screening chi0 & W", s3_bytes, s3_scale, s3_tensor),
-        ("4. Tangential pole fit", s4_bytes, s4_scale, s4_tensor),
-        ("5. Sigma freq integ.", s5_bytes, s5_scale, s5_tensor),
-        ("6. QP Hamiltonian", s6_bytes, s6_scale, s6_tensor),
-    ]
-    peak_stage, peak_bytes, _, _ = max(stage_rows, key=lambda r: r[1])
-    peak_pct = 100.0 * peak_bytes / budget
-    peak_headroom = budget - peak_bytes
-
+    lines = memory_plan_lines(plan, verbose=True)
     planned_routes = [
-        dict(stage="coulomb_sqrt (eigh)", shape=f"({nq},{mu},{mu})",
-             workspace_bytes=int(coul_local_ws), route=coul_route, reason=coul_reason),
-        dict(stage="sample_dyson (LU)", shape=f"({nq},{mu},{mu})",
-             workspace_bytes=int(dyson_local_ws), route=dyson_route, reason=dyson_reason),
-        dict(stage="gram_reduction (Ritz)", shape=f"({nq},{r_est},{r_est})",
-             workspace_bytes=int(ritz_local_ws), route=ritz_route, reason=ritz_reason),
-        dict(stage="qp_bands (eigh)", shape=f"({nk},{nb_s},{nb_s})",
-             workspace_bytes=int(qp_rep_ws if qp_small_host else s6_bytes),
-             route=qp_route, reason=qp_reason),
+        dict(stage=r.op, shape=r.shape, workspace_bytes=int(r.workspace_bytes),
+             route=r.route, reason=r.reason)
+        for r in plan.routes
     ]
-
-    lines: list[str] = []
-    lines.extend(kv_lines([
-        ("device budget",
-         f"{_fmt_mem_gib(budget)}/rank ({px}x{py} {platform}, P={ranks}, "
-         f"linalg={layout}, tile={_fmt_mem_gib(tile)})"),
-        ("peak bottleneck",
-         f"{peak_stage.split('. ', 1)[-1]} ({_fmt_mem_gib(peak_bytes)}/rank, "
-         f"{peak_pct:.0f}%, {_fmt_headroom_gib(peak_headroom)} free)"),
-    ]))
-    lines.append("")
-    stage_table = [
-        (name, _fmt_mem_gib(est), _fmt_headroom_gib(budget - est), scale, tensor)
-        for name, est, scale, tensor in stage_rows
-    ]
-    lines.extend(table_lines(
-        ("Stage", "Est Peak", "Headroom", "Scaling", "Bottleneck Tensor"),
-        stage_table,
-        widths=(22, 9, 10, 10, 35),
-        align="lrrll",
-    ))
-    lines.append("")
-    route_table = [
-        (r["stage"], r["shape"], _fmt_mem_gib(r["workspace_bytes"]), r["route"], r["reason"])
-        for r in planned_routes
-    ]
-    lines.extend(table_lines(
-        ("Stage / Op", "Shape", "Worksp", "Route", "Reason"),
-        route_table,
-        widths=(21, 16, 9, 16, 24),
-        align="llrll",
-    ))
     return lines, planned_routes
 
 
@@ -790,11 +582,13 @@ def chi_rule_rows(rules) -> list[str]:
 
 
 def log_chi_rules(*, elapsed_s: float | None = None) -> None:
-    """The screening rules under stage 2 as a timestamped milestone card."""
+    """Emit newly recorded screening quadrature rules under stage 2 as a milestone card."""
     from common.log import get_logger, record
-    rules = quadrature_log.chi_rules()
-    if not rules or quadrature_log.shown("chi"):
+    new_items = quadrature_log.unshown_chi_rules()
+    if not new_items:
         return
+    keys = [k for k, _ in new_items]
+    rules = [v for _, v in new_items]
     log = get_logger(__name__)
     log.debug("chi0 rules", extra=record("screening.chi0_rules", rules=rules))
     if len(rules) == 1 and rules[0].get("kind") == "static":
@@ -818,7 +612,7 @@ def log_chi_rules(*, elapsed_s: float | None = None) -> None:
             elapsed_s=elapsed_s,
             raw_lines=tbl,
         )
-    quadrature_log.mark_shown("chi")
+    quadrature_log.mark_chi_shown(keys)
 
 
 #: A Sigma window's physical contour type as the table names it.
@@ -1239,13 +1033,14 @@ def _dft_gap_ev(wfn, band_slices) -> float | None:
 
 def wavefunction_lines(*, wfn, sym, n_bands: int, band_slices=None,
                        material_class: str | None = None,
+                       sys_dim: int | None = None,
                        verbose: bool = False) -> list[str]:
-    """The ELECTRONIC STRUCTURE (WFN.h5) block: k-point grid, bands, spinor,
-    magnetism, FFT grid, electrons, and electronic state (with DFT gap)."""
+    """The ELECTRONIC STRUCTURE (WFN.h5) block: dimensionality, k-grid, bands,
+    spinor, magnetism, FFT grid, electrons, and electronic state (with DFT gap)."""
     grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
     shift = np.asarray(getattr(wfn, "shift", (0, 0, 0)), dtype=np.float64).reshape(-1)[:3]
     shift_text = ("unshifted" if not np.any(np.abs(shift) > 1e-12) else
-                  "shift (" + ", ".join(f"{v:.2f}" for v in shift) + ")")
+                  "shifted (" + ", ".join(f"{v:.2f}" for v in shift) + ")")
     n_full, n_red = int(sym.nk_tot), int(sym.nk_red)
     stored = (f"{n_full} full BZ, {n_red} IBZ" if n_red != n_full
               else f"{n_full} full BZ, all stored")
@@ -1264,16 +1059,22 @@ def wavefunction_lines(*, wfn, sym, n_bands: int, band_slices=None,
     elif nspinor == 2:
         spinor = "non-collinear two-component"
     elif nspin == 2:
-        spinor = "spin-polarized scalar"
+        spinor = "collinear spin-polarized"
     else:
-        spinor = "scalar"
+        spinor = "spin-unpolarized (scalar)"
     magnetic = (not bool(getattr(sym, "trs_allowed", True))) or (nspin == 2)
-    rows = ([("reader", str(getattr(wfn, "backend", "unknown")))] if verbose else []) + [
-        ("k-point grid", f"{grid[0]} x {grid[1]} x {grid[2]}, {shift_text} ({stored})"),
+    rows: list[tuple[str, str]] = []
+    if verbose:
+        rows.append(("reader", str(getattr(wfn, "backend", "unknown"))))
+    dim_str = dimensionality_text(sys_dim)
+    if dim_str:
+        rows.append(("dimensionality", dim_str))
+    rows.extend([
+        ("k-grid", f"{grid[0]}x{grid[1]}x{grid[2]} {shift_text} ({stored})"),
         ("bands", bands),
-        ("spinor", spinor),
+        ("spin", spinor),
         ("magnetic", "yes" if magnetic else "no"),
-    ]
+    ])
     fft = getattr(wfn, "fft_grid", None)
     if fft is not None:
         fft_str = " x ".join(str(int(v)) for v in np.asarray(fft).reshape(-1)[:3])
@@ -1286,12 +1087,14 @@ def wavefunction_lines(*, wfn, sym, n_bands: int, band_slices=None,
         rows.append(("electrons", fmt_count(electrons)))
     if material_class:
         if material_class == "metal":
-            state = "metal"
+            ef = getattr(wfn, "efermi", None)
+            state = (f"metal (E_F = {float(ef) * RYD_TO_EV:.3f} eV)"
+                     if ef is not None and np.isfinite(float(ef)) else "metal")
         else:
             gap = _dft_gap_ev(wfn, band_slices)
-            state = (f"{material_class} (DFT gap {gap:.3f} eV)"
+            state = (f"{material_class}, DFT gap {gap:.3f} eV"
                      if gap is not None else str(material_class))
-        rows.append(("state", state))
+        rows.append(("electronic", state))
     return kv_lines(rows)
 
 
@@ -1348,7 +1151,7 @@ def _centroid_count_rule_summary(*, wfn, band_slices, zeta_ranges,
 
 def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
                       meta=None, material_class: str | None = None,
-                      n_electrons: float | None = None,
+                      n_electrons: float | None = None, config=None,
                       verbose: bool = False) -> list[str]:
     """The BAND WINDOWS block: concise 3-column table with 1-based slice
     notation and energy spans, followed by a single ISDF centroid / 5 meV rule
@@ -1388,6 +1191,13 @@ def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
         ("zeta fit", f"{band_slice(*zeta_ranges[0])} x {band_slice(*zeta_ranges[1])}",
          "protected x summed"),
     ]
+    sc_cfg = getattr(config, "sc", None) if config is not None else None
+    fc = int(getattr(sc_cfg, "frozen_core_bands", 0) or 0) if sc_cfg is not None else 0
+    if fc > 0 and getattr(getattr(config, "qp_solver", None), "value", None) == "self_consistent":
+        table_rows.insert(
+            0, ("frozen core", band_slice(0, fc),
+                _window_energy_span(energies_ev, ref_ev, 0, fc)),
+        )
     w_role = max(16, *(len(r[0]) for r in table_rows))
     w_band = max(19, *(len(r[1]) for r in table_rows))
     lines = table_lines(
@@ -1401,6 +1211,9 @@ def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
         centroids=centroids, meta=meta,
     )
     if centroid_line:
+        n_rmu_t = int(getattr(meta, "n_rmu_transverse", 0) or getattr(meta, "n_rmu_T", 0) or 0) if meta is not None else 0
+        if n_rmu_t > 0:
+            centroid_line += f"; transverse n_mu_T = {n_rmu_t}"
         lines.append("")
         lines.extend(kv_lines([("ISDF centroids", centroid_line)]))
     if verbose:
@@ -1548,6 +1361,94 @@ def results_lines(rows, *, valence_band: int,
         summary_rows.append(("gap character", char_wrapped[0]))
         lines += kv_lines(summary_rows) + char_wrapped[1:]
     return lines
+
+
+def metal_results_lines(rows, *, ef_ev: float | None = None,
+                        reference: str | None = None) -> list[str]:
+    """RESULTS of a one-shot metallic calculation (no bogus VBM/CBM/band gap)."""
+    ref_e = np.asarray(rows[0][1], dtype=np.float64) if rows else np.zeros((0, 0))
+    width = max(36, *(len(label) + 2 for label, _, _, _ in rows))
+    header = f"  {'method':<{width}}{'state':>8}{'min dE (eV)':>13}{'max dE (eV)':>13}{'RMS dE (eV)':>13}"
+    lines = [header, underline(header)]
+    for idx, (label, energies, _first, _labels) in enumerate(rows):
+        arr = np.asarray(energies, dtype=np.float64)
+        if idx == 0 or arr.shape != ref_e.shape or arr.size == 0:
+            lines.append(f"  {label:<{width}}{'metal':>8}{'-':>13}{'-':>13}{'-':>13}")
+        else:
+            diff = arr - ref_e
+            finite = diff[np.isfinite(diff)]
+            if finite.size == 0:
+                lines.append(f"  {label:<{width}}{'metal':>8}{'n/a':>13}{'n/a':>13}{'n/a':>13}")
+            else:
+                rms = float(np.sqrt(np.mean(finite * finite)))
+                lines.append(
+                    f"  {label:<{width}}{'metal':>8}"
+                    f"{float(np.min(finite)):>+13.3f}{float(np.max(finite)):>+13.3f}{rms:>13.3f}"
+                )
+    where = ("" if ef_ev is None else
+             f"; E_F = {float(ef_ev):.5f} eV" + (f", {reference}" if reference else ""))
+    lines.append("")
+    lines += kv_lines([("band edges", f"none (metal{where})")])
+    return lines
+
+
+def lorentz_sector_lines(sigma_lorentz_diag_skn_ry=None,
+                         head_sigma_split_skn_ry=None) -> list[str]:
+    """Structured <= 92-col Lorentz sector table (CC / CT+TC / TT) inside RESULTS."""
+    if sigma_lorentz_diag_skn_ry is None and head_sigma_split_skn_ry is None:
+        return []
+    rows = []
+    for title, arr in (("Sigma_xc body+head", sigma_lorentz_diag_skn_ry),
+                       ("Gamma-cell head", head_sigma_split_skn_ry)):
+        if arr is None:
+            continue
+        ev = np.asarray(arr) * RYD_TO_EV
+        for label, part in zip(("CC", "CT+TC", "TT"), ev):
+            a = np.abs(part)
+            rows.append((
+                f"{title} ({label})",
+                f"{float(np.max(a)):.4e}",
+                f"{float(np.mean(a)):.4e}",
+            ))
+    if not rows:
+        return []
+    return ["", *table_lines(
+        ("Lorentz sector", "max|diag| (eV)", "mean|diag| (eV)"),
+        rows,
+        widths=(32, 16, 16),
+        align="lrr",
+    )]
+
+
+def tr_odd_sigma_lines(sigma_c_odd_at_dft_ev, *, xc_diag_ev=None,
+                       is_pole_route: bool = True,
+                       probe_herm: float | None = None,
+                       odd_even_ratio: float | None = None,
+                       has_sigma_c: bool = True) -> list[str]:
+    """Structured <= 92-col broken-TR odd self-energy block inside RESULTS."""
+    if sigma_c_odd_at_dft_ev is None:
+        return []
+    odd_abs = np.abs(np.asarray(sigma_c_odd_at_dft_ev))
+    max_odd, mean_odd = float(np.max(odd_abs)), float(np.mean(odd_abs))
+    denom = "Sigma_xc" if has_sigma_c else "Sigma_x"
+    kv = [
+        ("TR-odd Sigma_c",
+         f"max {max_odd:.4e} eV, mean {mean_odd:.4e} eV "
+         f"({'MPA/tangential' if is_pole_route else 'GN-PPM'} ordered residue)"),
+    ]
+    if xc_diag_ev is not None:
+        xc_abs = np.abs(np.asarray(xc_diag_ev))
+        max_s = max_odd / float(np.max(xc_abs)) if float(np.max(xc_abs)) > 0 else max_odd
+        mean_s = mean_odd / float(np.mean(xc_abs)) if float(np.mean(xc_abs)) > 0 else mean_odd
+        kv.append((f"|odd|/|{denom}|", f"max {max_s:.3e}, mean {mean_s:.3e}"))
+    extra = []
+    if probe_herm is not None:
+        extra.append(f"W(i omega_p) Herm = {float(probe_herm):.2e}")
+    if odd_even_ratio is not None:
+        extra.append(f"max|D|/max|B| = {float(odd_even_ratio):.2e}")
+    if extra:
+        kv.append(("probe symmetry", "; ".join(extra)))
+    return [""] + kv_lines(kv)
 
 
 def sc_loop_line(run) -> str:
@@ -1700,6 +1601,9 @@ _STAGE_OF = (
         "static polarizability chi0(0)",
         "W", "screened W(q, z) & MPA fit", "screened W (GN-PPM)", "screened W (HL-PPM)",
         "static screened W(q, 0)", "screened interaction W(q, z)",
+        "import BerkeleyGW epsmat",
+        "RPA static W(0) rung", "BSE ladder W(q, z) GMRES", "ladder head fit",
+        "RPA W0 persist", "ladder W0_ladder persist",
         "pole fit of W(q, omega)", "head-wing corrections",
         "static W(0) persist (BSE)", "screening setup",
         "spole ", "bank", "bank ", "screening support", "W persist + q0 head",
@@ -1713,6 +1617,8 @@ _STAGE_OF = (
         "Sigma_c full-freq integration", "Sigma_c contour deformation",
         "Sigma_c GN-PPM freq integration", "Sigma_c HL-PPM freq integration",
         "Sigma_c head, at-DFT & I/O", "Sigma finalize & I/O",
+        "SC V_H density rebuild", "SC q->0 head update",
+        "SC map assembly & mixing", "SC QP artifacts I/O",
         "Sigma ", "SC Sigma ",
     )),
     ("QP eigensolve", ("mean-field load", "QP solve + diagonalize", "result writes")),
@@ -1792,7 +1698,7 @@ class GWProductionReport(ProductionReport):
 
     def settings_block(self, *, config, n_mu: int, n_q_irr: int, processes: int,
                        resolved=(), tensors_file=None) -> None:
-        """INPUT FLAGS (deck echo), METHOD (physics + ISDF basis), and NUMERICAL PARAMETERS."""
+        """INPUT FLAGS (deck echo), METHOD (physics + ISDF basis), and 3-col PARAMETERS."""
         from common.log import block, get_logger
         log = get_logger(__name__)
         self._config = config
@@ -1801,12 +1707,7 @@ class GWProductionReport(ProductionReport):
         for label, value in list(method_rows(config)) + [("ISDF basis", restart_line(config, tensors_file))]:
             wrapped = wrap_value(value, first_col=LABEL + 2)
             self.emit_lines(kv_lines([(label, wrapped[0])]) + wrapped[1:])
-        num_rows = numerical_parameter_rows(config)
-        if num_rows:
-            self.heading("Numerical parameters")
-            for label, value in num_rows:
-                wrapped = wrap_value(value, first_col=LABEL + 2)
-                self.emit_lines(kv_lines([(label, wrapped[0])]) + wrapped[1:])
+        self.parameters(parameter_rows(config))
         log.info(linalg_memory_line(config, n_mu=n_mu, n_q_irr=n_q_irr, processes=processes),
                  extra=block("memory", label="dense linalg"))
         for line in resolved:
@@ -1849,16 +1750,17 @@ class GWProductionReport(ProductionReport):
 
     def wavefunctions(self, *, config, wfn, sym, band_slices=None,
                       material_class=None) -> None:
-        """ELECTRONIC STRUCTURE (WFN.h5): k grid, bands, spinor, magnetism, FFT, state."""
+        """ELECTRONIC STRUCTURE (WFN.h5): dimensionality, k-grid, bands, spin, FFT, state."""
         n_bands = int(np.asarray(wfn.energies).shape[-1])
         self.heading("Electronic structure", f"({os.path.basename(config.paths.wfn_file)})")
         self.emit_lines(wavefunction_lines(
             wfn=wfn, sym=sym, n_bands=n_bands, band_slices=band_slices,
-            material_class=material_class, verbose=self._verbose()))
+            material_class=material_class, sys_dim=getattr(config, "sys_dim", None),
+            verbose=self._verbose()))
 
     def auxiliary_files(self, *, config, wfn, sym, centroids=None,
                         zeta_ranges=None) -> None:
-        """AUXILIARY INPUT FILES (centroids, kin_ion, dipole, parallel_transport)."""
+        """AUXILIARY INPUT FILES (centroids, kin_ion, dipole, parallel_transport, extras)."""
         grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
         rows = []
         header_reads = self.rank == 0          # only rank zero prints the table
@@ -1885,11 +1787,16 @@ class GWProductionReport(ProductionReport):
             ))
         current = getattr(config.paths, "centroids_file_current", None)
         if current and not _same_path(current, centroid_file):
+            cur_closed = getattr(centroids, "transverse_orbit_closed", None) if centroids is not None else None
+            cur_n = getattr(centroids, "n_rmu_transverse", None) if centroids is not None else None
+            cur_st = ("MISSING" if not os.path.exists(current) else
+                      "orbit open (warn)" if cur_closed is False else
+                      f"ok (n_mu_T={int(cur_n)})" if cur_n else "ok")
             rows.append((
                 os.path.basename(current),
                 centroid_file_bands(current) if header_reads else "-",
                 "-",
-                "ok" if os.path.exists(current) else "MISSING",
+                cur_st,
             ))
         kin_ion = config.paths.kin_ion_file
         found_ki = os.path.exists(kin_ion)
@@ -1910,6 +1817,27 @@ class GWProductionReport(ProductionReport):
             if getattr(getattr(config, "qp_solver", None), "value", None) != "self_consistent":
                 pt_st = "unused (one-shot)"
             rows.append((os.path.basename(transport), pt_b, pt_k, pt_st))
+        # Optional auxiliary inputs (bispinor Hall, MPA reuse, SC warm-start, DFT+U)
+        hall_f = getattr(config.paths, "static_gauge_hall_file", None)
+        if config.bispinor and hall_f:
+            rows.append((os.path.basename(str(hall_f)), "-", "-",
+                         "ok" if os.path.exists(hall_f) else "absent -> sigma_H=0"))
+        mpa_reuse = getattr(getattr(config, "mpa", None), "fit_reuse_file", None)
+        if mpa_reuse:
+            rows.append((os.path.basename(str(mpa_reuse)), "-", "-",
+                         "reuse" if os.path.exists(mpa_reuse) else "MISSING"))
+        init_rot = getattr(getattr(config, "sc", None), "initial_qp_rotations_file", None)
+        if init_rot:
+            rows.append((os.path.basename(str(init_rot)), "-", "-",
+                         "warm-start" if os.path.exists(init_rot) else "MISSING"))
+        hub_in = getattr(config.paths, "hubbard_input", None)
+        if hub_in:
+            rows.append((os.path.basename(str(hub_in)), "-", "-",
+                         "DFT+U" if os.path.exists(hub_in) else "MISSING"))
+        hub_occ = getattr(config.paths, "hubbard_occupations", None)
+        if hub_occ:
+            rows.append((os.path.basename(str(hub_occ)), "-", "-",
+                         "DFT+U occ" if os.path.exists(hub_occ) else "MISSING"))
         if rows:
             self.heading("Auxiliary input files")
             self.emit_lines(input_file_lines(rows))
@@ -1948,47 +1876,52 @@ class GWProductionReport(ProductionReport):
         self.heading("Band windows")
         self.emit_lines(band_window_lines(
             band_slices, zeta_ranges, wfn=wfn, centroids=centroids, meta=meta,
-            material_class=material_class, verbose=self._verbose()))
+            material_class=material_class, config=config, verbose=self._verbose()))
 
     def memory_and_routing_plan(self, *, config, meta, band_slices, mesh_xy, sym, wfn) -> None:
-        """MEMORY PLAN summary by default; full MEMORY & ROUTING PLAN tables in verbose mode."""
+        """Universal decimal-GB MEMORY PLAN (+ upfront OOM warnings; full tables in verbose)."""
         from common.gpu_utils import device_budget_bytes
         from common.log import get_logger, record
+        from common.memory_plan import build_gw_memory_plan, device_memory_limits
         from distrib_la import mesh_platform
         from runtime.tiles import TILE_BYTES
 
         px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
         nk = int(getattr(meta, "nk_tot", 1) or 1)
+        n_par = int(getattr(sym, "nk_red", nk) or nk)
         nq_irr = int(len(getattr(sym, "q_irr_full_idx", (1,))) or 1)
         nb_sigma = max(1, int(band_slices.b3) - int(band_slices.b0))
         nb_chi = max(1, int(getattr(meta, "b_id_4_chi_user", band_slices.b4_logical)) - int(band_slices.b0))
         n_mu = int(getattr(meta, "n_rmu_padded", None) or getattr(meta, "n_rmu", 1) or 1)
+        n_mu_t = int(getattr(meta, "n_rmu_transverse", 0) or getattr(meta, "n_rmu_T", 0) or 0)
         nspinor = int(getattr(meta, "nspinor", 1) or 1)
         ngkmax = int(getattr(wfn, "ngkmax", 0) or 0)
         budget = float(device_budget_bytes())
+        _, limit_b, total_b, _, _ = device_memory_limits(self.runtime, budget_bytes=budget)
         platform = mesh_platform(mesh_xy)
         sc_eigh = str(getattr(getattr(config, "sc", None), "eigh", "auto")).strip().lower()
         force_dist_qp = bool(
             sc_eigh in ("cusolvermp", "scalapack", "elpa")
             or getattr(getattr(config, "sc", None), "force_distributed_eigh", False)
         )
-        lines, planned = memory_budget_table_lines(
+        mode_val = getattr(getattr(config, "compute_mode", None), "value", "tangential")
+        plan = build_gw_memory_plan(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
-            budget_bytes=budget, linalg=str(config.backend.linalg),
-            platform=platform, ngkmax=ngkmax, tile_bytes=int(TILE_BYTES),
-            force_distributed_qp=force_dist_qp,
+            budget_bytes=budget, limit_bytes=limit_b, total_bytes=total_b,
+            linalg=str(config.backend.linalg), backend=platform,
+            ngkmax=ngkmax, tile_bytes=float(TILE_BYTES),
+            force_distributed_qp=force_dist_qp, compute_mode=str(mode_val),
+            bispinor=bool(getattr(config, "bispinor", False)),
+            n_mu_t=n_mu_t, sys_dim=int(getattr(config, "sys_dim", 3) or 3),
+            n_parent=n_par,
         )
-        if self._verbose():
-            self.heading("Memory & routing plan")
-            self.emit_lines(lines)
-        else:
-            peak_summary = lines[1][LABEL + 2:].replace(" (route G)", "")
-            self.heading("Memory plan")
-            self.emit_lines(kv_lines([
-                ("device budget", f"{_fmt_mem_gib(budget)}/rank (linalg: {config.backend.linalg})"),
-                ("estimated peak", peak_summary),
-            ]))
+        self.memory_plan(plan)
+        planned = [
+            dict(stage=r.op, shape=r.shape, workspace_bytes=int(r.workspace_bytes),
+                 route=r.route, reason=r.reason)
+            for r in plan.routes
+        ]
         get_logger(__name__).debug(
             "memory and routing plan",
             extra=record("memory.routing_plan", budget_bytes=int(budget),
@@ -2182,19 +2115,13 @@ class GWProductionReport(ProductionReport):
             self.emit_lines("  " + row for row in rows)
 
     def results(self, *, band_slices, e_dft_ry, e_qp_ry, config, sym, wfn,
-                sigma_result=None, sc_run=None) -> None:
-        """RESULTS: the band edges of DFT, eqp0, eqp1 and the full-matrix H(QP),
-        each relative to the DFT VBM, and the gap correction.
-
-        The eqp0 / eqp1 rows are read back from the files this run wrote (rank
-        zero, which wrote them); the DFT row is those files' DFT column, and
-        the full-matrix row is ``e_qp_ry`` (the eigenvalues already in hand).
-        ``sc_run`` (``gw.sc_report.last_run()``, a self-consistent run only)
-        replaces the three QP rows with the accepted map's QSGW row
-        (:func:`sc_results_lines`).
-        """
-        # Every rank reads its arrays to the host, as the gap block did; only
-        # rank zero (which wrote the eqp files) reads them back and prints.
+                sigma_result=None, sc_run=None, material_class: str | None = None,
+                sigma_lorentz_diag_skn_ry=None, head_sigma_split_skn_ry=None,
+                sigma_c_odd_at_dft_ev=None, sig_x_diag_ry=None,
+                sigma_c_at_dft_ev=None) -> None:
+        """RESULTS: the band edges of DFT, eqp0, eqp1 and the full-matrix H(QP)
+        (or metallic E_F + QP shifts for metals), plus optional bispinor Lorentz
+        sector and TR-odd self-energy tables."""
         dft = np.asarray(e_dft_ry, dtype=np.float64) * RYD_TO_EV
         qp = np.asarray(e_qp_ry, dtype=np.float64) * RYD_TO_EV
         if self.rank != 0:
@@ -2220,16 +2147,44 @@ class GWProductionReport(ProductionReport):
         rows.insert(0, dft_row)
         ef = getattr(sigma_result, "efermi_dft_ev", None)
         reference = getattr(sigma_result, "omega_reference_provenance", None)
+        is_metal = (
+            str(material_class or "").strip().lower() == "metal"
+            or str(getattr(sigma_result, "material_class", "") or "").strip().lower() == "metal"
+            or (reference is not None and "metal" in str(reference).lower())
+        )
         self.heading("Results")
         if sc_run is not None and sc_run.final is not None:
-            # SC: eqp0 = eqp1 = the accepted map's spectrum (and e_qp_ry is the
-            # same numbers), so one QSGW row against DFT.
             self.emit_lines(sc_results_lines(
                 rows[0], rows[1], sc_run, valence_band=valence,
                 ef_ev=None if ef is None else float(ef),
                 reference=str(reference) if reference else None))
-            return
-        self.emit_lines(results_lines(rows, valence_band=valence))
+        elif is_metal:
+            self.emit_lines(metal_results_lines(
+                rows, ef_ev=None if ef is None else float(ef),
+                reference=str(reference) if reference else None))
+        else:
+            self.emit_lines(results_lines(rows, valence_band=valence))
+        extra_lorentz = lorentz_sector_lines(
+            sigma_lorentz_diag_skn_ry=sigma_lorentz_diag_skn_ry,
+            head_sigma_split_skn_ry=head_sigma_split_skn_ry,
+        )
+        if extra_lorentz:
+            self.emit_lines(extra_lorentz)
+        if sigma_c_odd_at_dft_ev is not None:
+            xc_ev = None
+            if sigma_lorentz_diag_skn_ry is not None:
+                xc_ev = np.sum(np.asarray(sigma_lorentz_diag_skn_ry), axis=0) * RYD_TO_EV
+            elif sig_x_diag_ry is not None:
+                xc_ev = (np.asarray(sig_x_diag_ry) * RYD_TO_EV
+                         + (0.0 if sigma_c_at_dft_ev is None else np.asarray(sigma_c_at_dft_ev)))
+            self.emit_lines(tr_odd_sigma_lines(
+                sigma_c_odd_at_dft_ev,
+                xc_diag_ev=xc_ev,
+                is_pole_route=bool(getattr(config.compute_mode, "is_pole_route", True)),
+                probe_herm=getattr(sigma_result, "ppm_probe_hermiticity_residual", None),
+                odd_even_ratio=getattr(sigma_result, "ppm_odd_even_residue_ratio", None),
+                has_sigma_c=(sigma_c_at_dft_ev is not None or sigma_lorentz_diag_skn_ry is not None),
+            ))
 
     def timings(self, records, *, wall: float, config=None) -> None:
         """Print accumulated, non-overlapping major scientific stages.
@@ -2422,23 +2377,38 @@ class GWProductionReport(ProductionReport):
             mode_val = getattr(getattr(cfg, "compute_mode", None), "value", None)
             if mode_val is None and spole_rows:
                 mode_val = "tangential"
+            diagrams_val = getattr(getattr(getattr(cfg, "screening", None), "diagrams", None), "value", "w_rpa")
+            is_ladder = diagrams_val in ("w_bse", "w_rpa_resolvent") or any(
+                r["name"] in ("gw_jax.w_ladder", "gw_jax.persist_ladder_w0", "gw_jax.ladder_head_fit")
+                for r in rows
+            )
 
             bank_names = ("spole.bank", "spole.bank_setup", "spole.screening_setup")
             spole_bank = total(lambda r: r in spole_rows and r["name"] in bank_names)
             spole_head = total(lambda r: r in spole_rows and r["name"] == "spole.screening_finalize")
             spole_model = total(lambda r: r in spole_rows
                                 and r["name"] not in (*bank_names, "spole.screening_finalize"))
+            bgw_import = outer("W.read_bgw_epsmat")
+            w_ladder = outer("gw_jax.w_ladder")
+            ladder_head = outer("gw_jax.ladder_head_fit")
+            rpa_persist = outer("gw_jax.persist_w0")
+            ladder_persist = outer("gw_jax.persist_ladder_w0")
+            w0_persist_band = rpa_persist + ladder_persist
+
             chi0_band = chi0 + minimax
             head_corr_band = spole_head + outer("gw_jax.static_head")
-            w0_persist_band = outer("gw_jax.persist_w0", "gw_jax.persist_ladder_w0")
             dyson_band = (screening_total - chi0 - inside(minimax)
                           - inside(head_corr_band) - inside(w0_persist_band)
+                          - inside(w_ladder) - inside(ladder_head) - inside(bgw_import)
                           - spole_model).floor()
             has_dyson = float(w_screen) >= 0.005 or float(spole_bank) >= 0.005
             has_other_scr = any(float(b) >= 0.005
                                 for b in (chi0_band, spole_model, head_corr_band,
-                                          w0_persist_band, sc_w_response))
-            if mode_val == "cohsex":
+                                          w0_persist_band, sc_w_response, w_ladder, bgw_import))
+            if is_ladder:
+                chi0_label = "chi0(z) quadrature"
+                dyson_label = "RPA static W(0) rung"
+            elif mode_val == "cohsex":
                 chi0_label = "static polarizability chi0(0)"
                 dyson_label = ("static screened W(q, 0)" if has_dyson else
                                "screening setup" if has_other_scr else "Screening")
@@ -2457,16 +2427,28 @@ class GWProductionReport(ProductionReport):
             elif mode_val == "tangential":
                 chi0_label = ("chi0(z) quadrature" if float(chi0) < 0.005
                               else "polarizability chi0(z)")
-                dyson_label = ("polarizability chi0(z) & W(q,z)" if has_dyson else
+                # Concise: no redundant W(q, z) alongside polarizability chi0(z).
+                dyson_label = ("polarizability chi0(z)" if has_dyson else
                                "screening setup" if has_other_scr else "Screening")
             else:
                 chi0_label = "polarizability chi0(z)"
                 dyson_label = ("screened interaction W(q, z)" if has_dyson else
                                "screening setup" if has_other_scr else "Screening")
 
-            sigma_net = (sigma_total - sc_w_response).floor()
+            # Exclude persist_w0 / persist_ladder_w0 when nested inside gw_jax.sc_driver
+            # so SC runs never double-count static W(0) persistence!
+            inside_sc = lambda band: _Band(sum(
+                float(r["inclusive"]) for r in rows
+                if tuple(r.get("path", ()))[:1] == ("gw_jax.sc_driver",)
+                and tuple(r.get("path", ())) in band.plus), plus=[
+                    p for p in band.plus if p[:1] == ("gw_jax.sc_driver",)])
+            sigma_net = (sigma_total - sc_w_response - inside_sc(w0_persist_band)).floor()
             sig_x = outer_prefixed("sigma.exchange")
-            sig_h = outer_prefixed("sigma.hartree") + outer_prefixed("vh.rebuild")
+            sig_h = outer_prefixed("sigma.hartree")
+            sc_vh = outer_prefixed("vh.rebuild")
+            sc_head = outer_prefixed("sc.head_update")
+            sc_mix = outer_prefixed("sc.map_assemble") + outer_prefixed("sc.anderson")
+            sc_io = outer_prefixed("sc.write_artifacts")
             sig_cohsex = outer_prefixed("sigma.cohsex")
             sig_cd = outer_prefixed("sigma.cd_integrate")
             sig_quad = outer_prefixed("sigma.rule_plan")
@@ -2474,8 +2456,8 @@ class GWProductionReport(ProductionReport):
             sig_tau_total = outer_prefixed("sigma.tau_sweep")
             sig_tau_prep = outer_prefixed("tau.synthesis_setup")
             sig_tau_int = (sig_tau_total - sig_tau_prep).floor()
-            sig_named = (sig_x + sig_h + sig_cohsex + sig_cd + sig_quad
-                         + sig_ppm_fit + sig_tau_total)
+            sig_named = (sig_x + sig_h + sc_vh + sc_head + sc_mix + sc_io
+                         + sig_cohsex + sig_cd + sig_quad + sig_ppm_fit + sig_tau_total)
             use_sig_children = float(sig_named) >= 0.005 and float(sigma_net) >= 0.005
             sig_rest = (sigma_net - sig_named).floor() if use_sig_children else _Band()
             ppm_fit_label = "HL-PPM pole fit" if mode_val == "hl_ppm" else "GN-PPM pole fit"
@@ -2489,6 +2471,12 @@ class GWProductionReport(ProductionReport):
                               if (is_dyn_mode and float(sig_tau_total + sig_cd) >= 0.005)
                               else "Sigma finalize & I/O")
 
+            persist_rows = (
+                [("RPA W0 persist", rpa_persist),
+                 ("ladder W0_ladder persist", ladder_persist)]
+                if is_ladder else
+                [("static W(0) persist (BSE)", w0_persist_band)]
+            )
             stages = [
                 ("setup", setup_rt + setup_imp + setup_in),
                 ("restart load", restart_load),
@@ -2496,22 +2484,29 @@ class GWProductionReport(ProductionReport):
                 ("fit ISDF basis zeta_q,mu(G)", zeta),
                 ("fit transverse zeta_q,mu(G)", zeta_transverse),
                 ("Coulomb matrix <zeta|V_q|zeta>", v_q),
+                ("import BerkeleyGW epsmat", bgw_import),
                 (chi0_label, chi0_band),
                 (dyson_label, dyson_band),
+                ("BSE ladder W(q, z) GMRES", w_ladder),
+                ("ladder head fit", ladder_head),
                 ("pole fit of W(q, omega)", spole_model),
                 ("head-wing corrections", head_corr_band),
-                ("static W(0) persist (BSE)", w0_persist_band),
+                *persist_rows,
                 ("SC screening W(q, omega)", sc_w_response),
                 *(
                     [
                         ("bare exchange Sigma_x", sig_x),
                         ("Hartree potential V_H", sig_h),
+                        ("SC V_H density rebuild", sc_vh),
+                        ("SC q->0 head update", sc_head),
                         ("static SX + COH (COHSEX)", sig_cohsex),
                         ("Sigma_c quadrature rules", sig_quad),
                         (ppm_fit_label, sig_ppm_fit),
                         ("W(tau) pole synthesis setup", sig_tau_prep),
                         (corr_int_label, sig_tau_int),
                         ("Sigma_c contour deformation", sig_cd),
+                        ("SC map assembly & mixing", sc_mix),
+                        ("SC QP artifacts I/O", sc_io),
                         (sig_rest_label, sig_rest),
                     ] if use_sig_children else [("Self-energy", sigma_net)]
                 ),

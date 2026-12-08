@@ -152,7 +152,7 @@ def test_gw_timing_table_default_clean_physics_vs_verbose_breakdown(tmp_path):
         "  setup ", "  ISDF basis and bare Coulomb ",
         "    wavefunction I/O ", "    fit ISDF basis zeta_q,mu(G) ",
         "    Coulomb matrix <zeta|V_q|zeta> ",
-        "  Screening ", "    polarizability chi0(z) & W(q,z) ",
+        "  Screening ", "    polarizability chi0(z) ",
         "    pole fit of W(q, omega) ", "    head-wing corrections ",
         "  Self-energy ", "    bare exchange Sigma_x ", "    Hartree potential V_H ",
         "    Sigma_c quadrature rules ", "    W(tau) pole synthesis setup ",
@@ -314,3 +314,198 @@ def test_bse_htransform_dipole_smoke_and_width(tmp_path):
     dip_rep.finish(wall=2.0)
     assert all(len(ln) <= blocks.WIDTH for ln in dip_out.read_text().splitlines()
                if str(tmp_path) not in ln)
+
+
+def test_universal_memory_plan_decimal_gb_and_oom_warnings():
+    """All 7 driver MEMORY PLAN builders use decimal GB, honor 3 GiB threshold, and warn on OOM."""
+    from common import memory_plan as mp
+
+    rt = types.SimpleNamespace(facts={
+        "backend": "gpu", "mesh_shape": (2, 2),
+        "device_memory": {"budget": 31.47e9, "reservation": 35.0e9, "total": 42.4e9},
+    })
+    b, lim, tot, bk, mesh = mp.device_memory_limits(rt)
+    assert (b, lim, tot, bk, mesh) == (31.47e9, 35.0e9, 42.4e9, "CUDA", (2, 2))
+    assert mp._single_dist_bytes() >= 3 * (1 << 30) - 1
+
+    plans = [
+        mp.build_gw_memory_plan(
+            nk=16, nq_irr=6, nb_sigma=40, nb_chi=200, n_mu=400, nspinor=2,
+            mesh_shape=(2, 2), budget_bytes=31.47e9, limit_bytes=35.0e9,
+            total_bytes=42.4e9, backend="GPU", linalg="auto",
+        ),
+        mp.build_htransform_memory_plan(
+            nk_coarse=16, nb_fit=24, nspinor=2, n_nodes=256, nk_target=49,
+            fft_points=32 * 32 * 96, mesh_shape=(2, 2), budget_bytes=31.47e9,
+            limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_bse_memory_plan(
+            nk_bse=16, n_val=8, n_cond=8, n_mu=400, nspinor=2,
+            mesh_shape=(2, 2), budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_exciton_bands_memory_plan(
+            nk_bse=16, nk_coarse=16, n_val=8, n_cond=8, n_mu=400, nspinor=2,
+            n_q_path=49, vq_mode="interp", mesh_shape=(2, 2),
+            budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_kmeans_memory_plan(
+            nk_tot=16, nb_window=100, nspinor=2, ngkmax=2000, fft_points=32 * 32 * 96,
+            n_centroids=400, oversample=3.0, refine=True, mesh_shape=(2, 2),
+            budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_kin_ion_memory_plan(
+            nk_irr=6, nb=40, nspinor=2, ngkmax=2000, fft_points=32 * 32 * 96,
+            mesh_shape=(2, 2), budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_dipole_memory_plan(
+            nk_full=16, nk_irr=6, nb_head=100, nspinor=2, ngkmax=2000,
+            with_finite_q=True, with_parallel_transport=True, mesh_shape=(2, 2),
+            budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+    ]
+    for plan in plans:
+        for verbose in (False, True):
+            lines = mp.memory_plan_lines(plan, verbose=verbose)
+            assert lines and all(len(ln) <= blocks.WIDTH for ln in lines), plan.driver
+            assert all("GiB" not in ln for ln in lines), plan.driver
+
+    # Trigger > limit OOM warning with min square P recommendation.
+    huge_plan = mp.build_bse_memory_plan(
+        nk_bse=64, n_val=16, n_cond=16, n_mu=12000, nspinor=2,
+        mesh_shape=(1, 1), budget_bytes=30e9, limit_bytes=36e9, backend="GPU",
+    )
+    warn = mp.memory_plan_warning(huge_plan)
+    assert warn is not None and warn.id == "estimated_memory_over_limit"
+    assert huge_plan.min_square_p is not None and huge_plan.min_square_p >= 4
+    assert f"P = {huge_plan.min_square_p}" in (warn.fix or "")
+
+
+def test_bse_exb_kmeans_invariants_and_zero_banned_jargon():
+    """Verify BSE, exciton_bands, kmeans helpers: <= 92 cols, zero banned jargon."""
+    from bse import report_lines as bse_rl
+    from centroid import production_output as km_po
+
+    bse_args = types.SimpleNamespace(
+        tda=False, rpa=False, bse=True, full_bse_solver="dense",
+        full_bse_instability="refuse", kernel_name="spinor", kernel_label="D + V - W",
+        davidson_precond="exact", davidson_tol_mev=0.01, davidson_margin=8,
+        max_lanczos_iter=None, n_val=8, n_cond=8, n_eig=10,
+        band_degeneracy="strict", degeneracy_tol_ry=7.35e-5,
+        write_eigs=-1, haydock_iter=0, haydock_eta_ev=0.1,
+        dipole=None, qp_rotations=None, eqp="eqp1.dat",
+    )
+    bse_lines = (
+        blocks.kv_lines(bse_rl.bse_method_rows(bse_args))
+        + blocks.parameters_lines(bse_rl.bse_parameter_rows(bse_args, source=lambda *_: "deck"))
+    )
+    bse_text = "\n".join(bse_lines)
+    assert "Davidson" not in bse_text
+    assert all(len(ln) <= blocks.WIDTH for ln in bse_lines)
+
+    q_summary = bse_rl.qpath_label_string(["G", "M", "K", "G"], 49)
+    assert q_summary == "G-M-K-G (49 Q-points)"
+    exb_args = types.SimpleNamespace(
+        full_bse=False, full_solver="davidson", full_instability="refuse",
+        vq_mode="interp", refit_window="zeta", cert_grade="reference",
+        davidson_precond="bare", davidson_tol_mev=0.01, solver="davidson",
+        max_iter=None, w_coarse_grid=None, eqp="eqp1.dat",
+        n_val=6, n_cond=6, n_eig=8, q_per_segment=16,
+        band_degeneracy="strict", degeneracy_tol_ry=7.35e-5,
+    )
+    exb_lines = (
+        blocks.kv_lines(bse_rl.exb_method_rows(exb_args, qpath_summary=q_summary))
+        + blocks.parameters_lines(bse_rl.exb_parameter_rows(exb_args, source=lambda *_: "default"))
+        + bse_rl.path_node_lines(np.zeros((49, 3)), [0, 16, 32, 48], ["G", "M", "K", "G"])
+        + bse_rl.exciton_band_table(np.ones((49, 4)), np.zeros((49, 3)), [0, 16, 32, 48], ["G", "M", "K", "G"])
+    )
+    exb_text = "\n".join(exb_lines)
+    assert "bare diagonal" in exb_text
+    assert "--cert-grade" not in exb_text
+    assert "nodes" not in exb_text.lower()
+    assert "provenance" not in exb_text.lower()
+    assert all(len(ln) <= blocks.WIDTH for ln in exb_lines)
+
+    # kmeans compact parameters + count rule
+    km_args = types.SimpleNamespace(
+        n_centroids="auto", n_centroids_default=True, oversample=3.0,
+        density_mode="scalar", seed=0, fit_window=None, input="gw.in",
+        no_symmetries=False, weight_power=5.0 / 6.0, sketch_rows=0,
+        sketch_block=0, sketch_gamma=0.7, tolerance=5, refine="coulomb", start="density",
+        starts=0,
+    )
+    km_lines = blocks.parameters_lines(km_po.kmeans_parameter_rows(
+        km_args, source=lambda *_: "default", n_centroids_resolved=269,
+        windows=((0, 16), (0, 52)), refine_resolved="coulomb", start_resolved="density",
+    ))
+    km_txt = "\n".join(km_lines)
+    assert "269 (auto)" in km_txt and "sketch_rows" not in km_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in km_lines)
+
+
+def test_gw_modes_quadrature_and_sanity_warning_classification(tmp_path):
+    """Verify GW ladder/SC/metal/bispinor reports, chi0 rule tracking, and sanity warnings."""
+    from common.production_report import _legacy_message
+    from gw import quadrature_log
+    from gw.production_report import GWProductionReport, metal_results_lines
+
+    # 1. Per-key chi0 rule tracking (GN-PPM probe rule after static rule).
+    quadrature_log.reset()
+    q_static = types.SimpleNamespace(x_min=0.05, x_max=50.0, node_count=8, max_error=1e-7,
+                                     provenance="minimax CERTIFIED")
+    quadrature_log.record_minimax("static", q_static, target=1e-6)
+    assert len(quadrature_log.unshown_chi_rules()) == 1
+    quadrature_log.mark_chi_shown([k for k, _ in quadrature_log.unshown_chi_rules()])
+    assert quadrature_log.unshown_chi_rules() == []
+    q_probe = types.SimpleNamespace(x_min=0.05, x_max=50.0, node_count=10, max_error=1e-7,
+                                    provenance="minimax CERTIFIED")
+    quadrature_log.record_minimax("imag", q_probe, target=1e-6, omega_ry=1.0)
+    unshown = quadrature_log.unshown_chi_rules()
+    assert len(unshown) == 1 and unshown[0][1]["kind"] == "imag"
+    quadrature_log.reset()
+
+    # 2. Metal RESULTS table renders cleanly within 92 cols without bogus gap.
+    m_lines = metal_results_lines(
+        [
+            ("DFT (WFN.h5)", np.array([[-1.0, 0.05, 1.2], [-0.8, -0.05, 1.4]]), 0, None),
+            ("G0W0", np.array([[-1.2, 0.02, 1.6], [-0.9, -0.08, 1.8]]), 0, None),
+        ],
+        ef_ev=5.42,
+    )
+    m_txt = "\n".join(m_lines)
+    assert "metal" in m_txt and "E_F = 5.42000 eV" in m_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in m_lines)
+
+    # 3. common.sanity failures map to structured IDs (never WARNING [unclassified]).
+    for raw, expected_id in (
+        ("*** LORRAX SANITY FAILURE: V_q contains 2 non-finite entries of 100 ***", "nonfinite_tensor"),
+        ("*** LORRAX SANITY FAILURE: W_q is NOT Hermitian: max|W-W^H|=1.2e-2 ***", "hermiticity_violation"),
+        ("*** LORRAX SANITY FAILURE: W_q violates q<->-q conjugate reciprocity: err=3e-2 ***", "q_reciprocity_violation"),
+    ):
+        msg, _ = _legacy_message(raw)
+        assert msg.id == expected_id and msg.id != "unclassified"
+
+    # 4. GW ladder & SC timings split cleanly without double-counting persist_w0.
+    def rec(name, path, inc, peak):
+        return {"name": name, "path": path, "inclusive": inc, "self": inc, "peak_self": peak}
+
+    lad_cfg = types.SimpleNamespace(
+        compute_mode=types.SimpleNamespace(value="mpa"),
+        screening_diagrams=types.SimpleNamespace(value="w_bse"),
+    )
+    lad_recs = [
+        rec("gw_jax.screening", ("gw_jax.screening",), 30.0, 12e9),
+        rec("gw_jax.w_ladder", ("gw_jax.screening", "gw_jax.w_ladder"), 18.0, 12e9),
+        rec("gw_jax.ladder_head_fit", ("gw_jax.screening", "gw_jax.ladder_head_fit"), 2.0, 4e9),
+        rec("gw_jax.persist_ladder_w0", ("gw_jax.screening", "gw_jax.persist_ladder_w0"), 1.0, 3e9),
+    ]
+    out = tmp_path / "lad.out"
+    rep = GWProductionReport(str(out), runtime=types.SimpleNamespace(process_index=0, facts={}),
+                             debug=False, stdout=lambda *a: None)
+    with patch("lxkit.memory.run", return_value={"budget": 60e9}):
+        rep.timings(lad_recs, wall=30.0, config=lad_cfg)
+    rep.close()
+    lad_txt = out.read_text()
+    assert "BSE ladder W(q, z) GMRES" in lad_txt
+    assert "ladder head fit" in lad_txt
+    assert "ladder W0_ladder persist" in lad_txt
+    assert all(len(ln) <= blocks.WIDTH for ln in lad_txt.splitlines())

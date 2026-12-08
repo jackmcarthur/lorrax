@@ -91,6 +91,10 @@ class MapFacts:
     #: What moved this map, by key (a later note of a key replaces it).
     changes: dict = field(default_factory=dict)
     matrix_residual_mev: float | None = None
+    mu_ev: float | None = None
+    dmu_ev: float | None = None
+    head_summary: str | None = None
+    vh_rebuilt: bool = False
 
 
 @dataclass
@@ -214,11 +218,20 @@ def map_result_rows(facts: MapFacts) -> list[tuple[str, str]]:
                                 f"{_verdict_word(facts)}"))
     if facts.rms_ev is not None:
         over = "" if facts.n_bands is None else f" over {facts.n_bands} bands"
-        rows.append(("RMS |dE|", f"{_ev(facts.rms_ev)} eV{over}"))
+        mat_s = (f"; max||f_k||_2 = {float(facts.matrix_residual_mev):.3f} meV"
+                 if facts.matrix_residual_mev is not None else "")
+        rows.append(("RMS |dE|", f"{_ev(facts.rms_ev)} eV{over}{mat_s}"))
     if facts.metal:
-        rows.append(("gap", "none (metal)"))
+        mu_s = ""
+        if facts.mu_ev is not None:
+            mu_s = f", mu = {float(facts.mu_ev):.5f} eV"
+            if facts.dmu_ev is not None:
+                mu_s += f" (|dmu| {abs(float(facts.dmu_ev)) * 1e3:.2f} meV)"
+        rows.append(("gap", "none (metal)" + mu_s))
     elif facts.gap_ev is not None:
         rows.append(("gap", f"{_ev(facts.gap_ev)} eV"))
+    if facts.head_summary:
+        rows.append(("q->0 head", str(facts.head_summary)))
     if facts.changes:
         rows.append(("changes", "; ".join(facts.changes.values())))
     if facts.wall_s is not None:

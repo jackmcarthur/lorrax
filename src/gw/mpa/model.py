@@ -1434,6 +1434,18 @@ def build_mpa_fit(
             require_head=True)
     barrier("mpa_body_and_head_finalized")
     log.info(fit_driver.format_cost_report(report))
+    from common.production_report import emit_file_written
+    _cert = report.get("certification") or {}
+    _mpa_det = [("fit", f"{int(n_p)} poles from {len(z_all)} frequency samples")]
+    if isinstance(_cert, dict) and _cert:
+        _max_r = _cert.get("max_rel_residual") or _cert.get("max_error")
+        if _max_r is not None:
+            _mpa_det.append(("certification", f"max rel residual {float(_max_r):.2e}"))
+    emit_file_written(
+        os.path.basename(str(fit_path)),
+        os.path.abspath(str(fit_path)),
+        details=_mpa_det,
+    )
     return fit_path, iteration_head
 
 

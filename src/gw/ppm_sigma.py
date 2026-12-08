@@ -1033,10 +1033,26 @@ def fit_ppm(
     probe_mag = float(abs(z))
 
     if print_fn is not None:
-        kind = "iωp" if abs(z.real) < 1.0e-12 else "Ω"
-        log.info(
+        from common.production_report import emit_milestone
+        kind = "i omega_p" if abs(z.real) < 1.0e-12 else "Omega"
+        log.debug(
             f"  {model_label} fit: {t1-t0:.2f}s, {kind}={probe_mag:.4f} Ry, "
             f"unfulfilled={100.0 * fit.unfulfilled_fraction:.2f}%")
+        _ppm_details: list[tuple[str, str]] = [
+            ("probe", f"{kind} = {probe_mag * RYD_TO_EV:.3f} eV ({probe_mag:.4f} Ry)"),
+            ("modes", f"valid {int(fit.n_valid)}, unfulfilled {100.0 * fit.unfulfilled_fraction:.2f}%"),
+        ]
+        if odd_even_residue_ratio is not None:
+            _ppm_details.append((
+                "broken-TR",
+                f"max|D|/max|B| = {odd_even_residue_ratio:.2e}, "
+                f"probe Herm = {probe_hermiticity_residual:.2e}",
+            ))
+        emit_milestone(
+            f"Fitted {model_label} plasmon-pole model",
+            elapsed_s=t1 - t0,
+            details=_ppm_details,
+        )
         log.debug(
             f"  {model_label} pole census: valid={fit.n_valid}, "
             f"Omega=[{fit.omega_min_raw:.8e}, {fit.omega_max_raw:.8e}] Ry, "

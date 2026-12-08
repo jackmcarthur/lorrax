@@ -477,14 +477,16 @@ def resolve_head_sample(params, input_dir, wfn, sym, meta, print_fn, omega) -> H
             and params.get("vhead") is not None
             and params.get("whead_0freq") is not None
             and params.get("whead_imfreq") is None):
-        log.info(
-            f"  [head] MIXED HEAD: 'vhead'/'whead_0freq' override W(q→0) at "
-            f"omega=0, but 'whead_imfreq' is unset, so W(q→0) at the PPM "
-            f"probe omega={complex(omega)} Ry is COMPUTED from "
-            f"wcoul0_source="
-            f"{str(params.get('wcoul0_source', 's_tensor')).strip().lower()}. "
-            f"The two-point pole fit therefore mixes an overridden head "
-            f"with a computed one; set 'whead_imfreq' to override both."
+        from common.log import message as _log_msg
+        _src = str(params.get("wcoul0_source", "s_tensor")).strip().lower()
+        log.warning(
+            "mixed q->0 head: static override combined with computed probe head",
+            extra=_log_msg(
+                "mixed_head_override",
+                found=("vhead / whead_0freq", "overridden at omega = 0; whead_imfreq unset"),
+                lines=(f"PPM probe head at omega = {complex(omega)} Ry computed from wcoul0_source = {_src}",),
+                fix="set whead_imfreq to override both frequencies, or clear vhead/whead_0freq",
+            ),
         )
 
     want_source = str(params.get("wcoul0_source", "s_tensor")).strip().lower()

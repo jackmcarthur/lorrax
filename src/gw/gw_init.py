@@ -1768,18 +1768,19 @@ def _reuse_zeta_faces(
         band_slices, cfg, mem_est, mesh_xy, print_fn, sym, wfn, zeta_contract, zeta_h5_path,
         preloaded_current=None):
     """Produce the reusable zeta paths and the required transverse wavefunction view."""
-    log.info("")
-    log.info("  " + "=" * 68)
-    log.info(f"  REUSING the existing ζ at {zeta_h5_path} — FIT SKIPPED.")
-    if cfg.bispinor:
-        log.info("  ...and the three transverse ζ at "
-                 "zeta_q_mu{1,2,3}.h5.")
-    log.info("  isdf_header/zeta_is_done is True, the centroid table")
-    log.info("  matches, and fit_provenance is identical to this run's")
-    log.info("  inputs (band windows, cutoffs, solver knobs, source WFN).")
-    log.info("  Delete or move the ISDF tensor file to refit.")
-    log.info("  " + "=" * 68)
-    log.info("")
+    from common.production_report import emit_milestone
+    log.debug(f"  Reusing existing zeta at {zeta_h5_path} (fit skipped).")
+    _reuse_title = (
+        "Reused ISDF basis zeta_q,mu(G) (charge + 3 transverse)"
+        if cfg.bispinor else "Reused ISDF basis zeta_q,mu(G)"
+    )
+    emit_milestone(
+        _reuse_title,
+        details=(
+            ("source", str(zeta_h5_path)),
+            ("status", "cache validated (bands, cutoffs, centroids, WFN match); fit skipped"),
+        ),
+    )
     if not cfg.bispinor:
         return zeta_h5_path, mem_est, None
     pre_faces = (None if preloaded_current is None
@@ -3819,17 +3820,13 @@ def _restart_charge_basis(
     		f"docs/theory/bispinor-gw.md#carrier); fix: restart = false.")
     _have_c = _stamped.get('centroids_charge_md5')
     if _have_c is None:
-    	log.info(
-    		f"  *** LORRAX SANITY: {tensors_filename} carries no "
-    		f"'centroids_charge_md5' attr — it predates the "
-    		f"centroid-content stamp (2026-07-28), so the charge "
-    		f"centroid TABLE cannot be verified against this "
-    		f"run's centroids_file; only counts and band windows "
-    		f"are checked.  If the centroid file may have been "
-    		f"regenerated since these tensors were written, rerun "
-    		f"with restart = false.  This legacy bundle carries NO "
-    		f"WavefunctionBasisReceipt, so authenticated endpoint "
-    		f"consumers will refuse. ***")
+    	from common.log import message as _log_msg
+    	log.warning(
+    		f"legacy restart {os.path.basename(str(tensors_filename))} has no centroid hash stamp",
+    		extra=_log_msg(
+    			"legacy_restart_metadata",
+    			lines=("only counts and band windows are checked; regenerate with restart = false if centroids changed",),
+    		))
     elif _have_c != _centroid_table_md5(
     		centroid_indices, meta.mu_basis.lattice, meta.fft_grid):
     	raise ValueError(
@@ -3841,13 +3838,13 @@ def _restart_charge_basis(
     		f"(silently wrong physics).  Set restart = false, or "
     		f"restore the original centroid file.")
     elif not _restart_wfn_provenance_complete:
-    	log.info(
-    		f"  *** LORRAX SANITY: {tensors_filename} carries a "
-    		f"matching charge centroid stamp but no canonical "
-    		f"qp_state_source_provenance record.  Legacy restart "
-    		f"consumers remain available, but this bundle carries NO "
-    		f"WavefunctionBasisReceipt because its stored psi/E source "
-    		f"cannot be authenticated. ***")
+    	from common.log import message as _log_msg
+    	log.warning(
+    		f"legacy restart {os.path.basename(str(tensors_filename))} lacks WFN fingerprint metadata",
+    		extra=_log_msg(
+    			"legacy_restart_metadata", kind="NOTE",
+    			lines=("stored psi/E source cannot be authenticated for strict endpoint consumers",),
+    		))
     else:
     	charge_basis_receipt = (
     		WavefunctionBasisReceipt.from_bound_source(

@@ -15,7 +15,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from common.collectives import gather_to_host
-from common.log import block, get_logger
+from common.log import get_logger
 from solvers.davidson_fixed import (
     BAD_INITIAL, BAD_TOLERANCE, NONFINITE, CONVERGED, STALLED, plan_davidson,
 )
@@ -148,7 +148,6 @@ def davidson(apply_H, *, n_eig, precond_fn=None, init_fn=None, X0=None,
         n_test = n_eig if n_converge is None else int(n_converge)
         count = _count_converged(residuals < tol*np.maximum(1., np.abs(values)), n_test)
         label = 'Converged' if status == CONVERGED else 'STALLED' if status == STALLED else 'NOT CONVERGED'
-        log.info(f'Davidson: {label}; {count}/{n_test} roots, {iterations} iterations, '
-                 f'{matvecs} matvecs, {int(restarts)} restarts; max residual={np.max(residuals[:n_test]):.3e}',
-                 extra=block("davidson"))
+        log.debug(f'Davidson: {label}; {count}/{n_test} roots, {iterations} iterations, '
+                  f'{matvecs} matvecs, {int(restarts)} restarts; max residual={np.max(residuals[:n_test]):.3e}')
     return values, vectors

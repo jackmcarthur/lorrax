@@ -219,6 +219,75 @@ def _legacy_message(text: str) -> tuple[Message, bool]:
             needs="agreement within 5%; the head keeps the injected scale",
             fix="check vhead/whead_0freq overrides, head_minibz_average and "
                 "wcoul0_source against the GW run"), False
+    # Structured mapping for common.sanity failures (prevents WARNING [unclassified]).
+    sanity_m = re.search(r"\*\*\*\s*LORRAX SANITY FAILURE:\s*(.*?)\s*\*\*\*$", body)
+    if sanity_m:
+        sbody = sanity_m.group(1).strip()
+        m = re.match(r"^(\S+) contains (\d+) non-finite entries of (\d+)", sbody)
+        if m:
+            return Message("WARNING", "nonfinite_tensor",
+                           f"{m.group(1)} contains non-finite entries",
+                           found=(m.group(1), f"{m.group(2)}/{m.group(3)} non-finite"),
+                           lines=(sbody,)), False
+        m = re.match(r"^(\S+) is NOT Hermitian:\s*(.+)$", sbody)
+        if m:
+            return Message("WARNING", "hermiticity_violation",
+                           f"{m.group(1)} failed Hermiticity check",
+                           found=(m.group(1), m.group(2)[:120]),
+                           lines=(sbody,)), False
+        m = re.match(r"^(\S+) violates q<->-q conjugate reciprocity:\s*(.+)$", sbody)
+        if m:
+            return Message("WARNING", "q_reciprocity_violation",
+                           f"{m.group(1)} failed q <-> -q conjugate reciprocity",
+                           lines=(sbody,)), False
+        m = re.match(r"^(\S+) parent tiles are NOT point-group covariant:\s*(.+)$", sbody)
+        if m:
+            return Message("WARNING", "parent_covariance_violation",
+                           f"{m.group(1)} parent tiles failed point-group covariance",
+                           lines=(sbody,)), False
+        m = re.match(r"^(.+?) = (\S+) is not positive", sbody)
+        if m:
+            return Message("WARNING", "positive_invariant_failed",
+                           f"{m.group(1)} is not positive",
+                           found=(m.group(1), m.group(2)),
+                           needs="strictly positive value"), False
+        m = re.match(r"^(.+?):\s*(\d+) of (\d+) entries are not (negative|positive)", sbody)
+        if m:
+            return Message("WARNING", "sign_invariant_failed",
+                           f"{m.group(1)} failed sign check (expected {m.group(4)})",
+                           found=(m.group(1), f"{m.group(2)}/{m.group(3)} wrong sign"),
+                           lines=(sbody,)), False
+        m = re.match(r"^(.+?):\s*(\d+) of (\d+) entries outside the physical window", sbody)
+        if m:
+            return Message("WARNING", "physical_range_violation",
+                           f"{m.group(1)} outside expected physical range",
+                           lines=(sbody,)), False
+        m = re.match(r"^(\S+) max\|.\| = (\S+) exceeds the sanity ceiling", sbody)
+        if m:
+            return Message("WARNING", "tensor_magnitude_ceiling",
+                           f"{m.group(1)} exceeds magnitude sanity ceiling",
+                           lines=(sbody,)), False
+        if "dipole" in sbody.lower() and ("band" in sbody.lower() or "nk" in sbody.lower()):
+            ident = "dipole_nk_mismatch" if "nk" in sbody.lower() else "dipole_band_undercoverage"
+            return Message("WARNING", ident, "dipole.h5 compatibility check failed",
+                           lines=(sbody,)), False
+        if "multiplet" in sbody.lower() or "degenerate" in sbody.lower():
+            return Message("WARNING", "band_window_splits_multiplet",
+                           "band window splits a degenerate multiplet",
+                           lines=(sbody,)), False
+        if "eqp" in sbody.lower() and ("got " in sbody.lower() or "expected " in sbody.lower()):
+            return Message("WARNING", "eqp_file_format_mismatch",
+                           "written eqp file count verification failed",
+                           lines=(sbody,)), False
+        if "trs" in sbody.lower() or "v(-k)" in sbody.lower():
+            return Message("WARNING", "qsgw_velocity_trs_parity",
+                           "QSGW velocity TRS parity residual above tolerance",
+                           lines=(sbody,)), False
+        return Message("WARNING", "sanity_check_failed", sbody), False
+    if "rocsolver" in body.lower() and "jacobi" in body.lower():
+        return Message("WARNING", "rocsolver_jacobi_fallback",
+                       "rocSOLVER eigensolve fell back to Jacobi",
+                       lines=(body,)), False
     gate = blocks.GATE_RE.search(body)
     if gate:
         rest = (body[:gate.start()] + body[gate.end():]).strip(" ;:()")
@@ -587,6 +656,67 @@ class ProductionReport:
         self.heading("Settings")
         self.emit_lines(blocks.settings_lines(list(rows)))
 
+    def parameters(self, rows: Iterable[blocks.ParameterRow | tuple[str, str, str]], *,
+                   title: str = "Parameters") -> None:
+        """PARAMETERS: crisp 3-column table (``parameter | value | source``)."""
+        items = list(rows)
+        if not items:
+            return
+        self.heading(title)
+        self.emit_lines(blocks.parameters_lines(items))
+
+    def electronic_structure(
+        self,
+        *,
+        wfn,
+        sym=None,
+        source_name: str | None = None,
+        sys_dim: int | str | None = None,
+        nelec: float | int | None = None,
+        gap_info: str | None = None,
+        bispinor: bool = False,
+        consequence: str | None = None,
+        extra_rows: Iterable[tuple[str, str]] = (),
+        include_time_reversal: bool = True,
+    ) -> None:
+        """Single-source ELECTRONIC STRUCTURE block shared across all LORRAX drivers."""
+        verbose = self._verbose()
+        tr_lines: list[str] = []
+        note = None
+        if include_time_reversal and sym is not None:
+            receipt = getattr(wfn, "trs_reference", None)
+            if receipt is None:
+                receipt = getattr(wfn, "density_symmetry", None)
+            tr_lines, note = blocks.time_reversal_lines(
+                receipt, sym, consequence=consequence, verbose=verbose)
+            if note is not None:
+                tr_lines = tr_lines + blocks.message_lines(note, indent=2)
+            check = blocks.time_reversal_check(receipt)
+            if check is not None:
+                _LOG.debug(check[0], extra=record("symmetry.trs_check", text=check[0],
+                                                  **check[1]))
+        suffix = f"({source_name})" if source_name else ""
+        self.heading("Electronic structure", suffix)
+        self.emit_lines(blocks.electronic_structure_lines(
+            wfn, sym, sys_dim=sys_dim, nelec=nelec, gap_info=gap_info,
+            bispinor=bispinor, tr_lines=tr_lines,
+            extra_rows=tuple(extra_rows), verbose=verbose,
+        ))
+        if note is not None:
+            self.count(note)
+
+    def memory_plan(self, plan) -> None:
+        """Top-of-log decimal-GB MEMORY PLAN (+ upfront OOM warning when >= 85% budget)."""
+        from common.memory_plan import memory_plan_lines, memory_plan_warning
+        verbose = self._verbose()
+        title = "Memory & routing plan" if (verbose and plan.routes) else "Memory plan"
+        self.heading(title)
+        self.emit_lines(memory_plan_lines(plan, verbose=verbose))
+        _LOG.debug("memory plan", extra=record("memory.plan", **plan.to_record()))
+        warning = memory_plan_warning(plan)
+        if warning is not None:
+            self.warn(warning, indent=2)
+
     def flags(self, rows: Iterable[tuple[str, str]]) -> None:
         """INPUT FLAGS: a plain ``key value`` echo of what the input set."""
         rows = list(rows)
@@ -603,31 +733,34 @@ class ProductionReport:
         return "cli" if named else "default"
 
     def sampling(self, *, wfn, sym, centroids=None, consequence: str | None = None,
-                 show_grid_header: bool = True) -> None:
-        """SYMMETRY (concise summary; full op table in verbose) and K POINTS."""
+                 show_grid_header: bool = True, show_kpoints: bool = True,
+                 show_symmetry: bool = True) -> None:
+        """SYMMETRY (concise summary; full op table in verbose) and optional K POINTS."""
         verbose = self._verbose()
-        receipt = getattr(wfn, "trs_reference", None)
-        if receipt is None:
-            receipt = getattr(wfn, "density_symmetry", None)
-        tr_lines, note = blocks.time_reversal_lines(
-            receipt, sym, consequence=consequence, verbose=verbose)
-        if note is not None:
-            tr_lines = tr_lines + blocks.message_lines(note, indent=2)
-        self.heading("Symmetry")
-        self.emit_lines(blocks.symmetry_lines(
-            sym, centroids=centroids, tr_lines=tr_lines, verbose=verbose))
-        if note is not None:                        # printed in the block above
-            self.count(note)
-        check = blocks.time_reversal_check(receipt)
-        if check is not None:                       # density-check figures: DEBUG + record
-            _LOG.debug(check[0], extra=record("symmetry.trs_check", text=check[0],
-                                              **check[1]))
-        n_full, n_red = int(sym.nk_tot), int(sym.nk_red)
-        k_suffix = ("(IBZ, crystal coordinates)" if n_red < n_full
-                    else "(full BZ, crystal coordinates)")
-        self.heading("K points", k_suffix)
-        self.emit_lines(blocks.kpoint_lines(
-            wfn, sym, verbose=verbose, show_grid_header=show_grid_header))
+        if show_symmetry:
+            receipt = getattr(wfn, "trs_reference", None)
+            if receipt is None:
+                receipt = getattr(wfn, "density_symmetry", None)
+            tr_lines, note = blocks.time_reversal_lines(
+                receipt, sym, consequence=consequence, verbose=verbose)
+            if note is not None:
+                tr_lines = tr_lines + blocks.message_lines(note, indent=2)
+            self.heading("Symmetry")
+            self.emit_lines(blocks.symmetry_lines(
+                sym, centroids=centroids, tr_lines=tr_lines, verbose=verbose))
+            if note is not None:                        # printed in the block above
+                self.count(note)
+            check = blocks.time_reversal_check(receipt)
+            if check is not None:                       # density-check figures: DEBUG + record
+                _LOG.debug(check[0], extra=record("symmetry.trs_check", text=check[0],
+                                                  **check[1]))
+        if show_kpoints or verbose:
+            n_full, n_red = int(sym.nk_tot), int(sym.nk_red)
+            k_suffix = ("(IBZ, crystal coordinates)" if n_red < n_full
+                        else "(full BZ, crystal coordinates)")
+            self.heading("K points", k_suffix)
+            self.emit_lines(blocks.kpoint_lines(
+                wfn, sym, verbose=verbose, show_grid_header=show_grid_header))
 
     def spectral_compression(self, receipt, *,
                              title: str = "Htransform spectral compression") -> None:

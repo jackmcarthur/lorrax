@@ -251,9 +251,14 @@ class RunSession:
                      if str(row["name"]) in names and row.get("peak") is not None]
             return max(marks) if marks else None
 
-        return ((RUNTIME_ROW, runtime_s),) + tuple(
-            (label, timing.total(records, *names), peak(set(names)))
-            for label, *names in self._stages)
+        recorded = {str(row["name"]) for row in records}
+        rows = [(RUNTIME_ROW, runtime_s)]
+        for label, *names in self._stages:
+            name_set = set(names)
+            if not (recorded & name_set):
+                continue
+            rows.append((label, timing.total(records, *names), peak(name_set)))
+        return tuple(rows)
 
     # ── output ───────────────────────────────────────────────────────────
     def emit(self, text: str = "", *, end: str = "\n") -> None:

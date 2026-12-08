@@ -197,10 +197,11 @@ from .production_output import (
     KMEANS_STAGES,
     below_count_rule,
     centroid_budget,
+    compact_count_rule_rows,
     count_rule_lines,
     format_centroid_header,
+    kmeans_parameter_rows,
     kmeans_results_lines,
-    kmeans_settings_rows,
     pool_rank_warning,
     prune_band_ranges,
     resolve_sigma_ncond,
@@ -545,8 +546,8 @@ def _snap_and_unfold(centroids_frac, lattice, weight, orbit_aware,
             # grouped pruning.
             indices, orbit_id = symmetry_maps.unfold_orbits_on_lattice(
                 indices, lattice, Rinv, tau)
-            log.info(f"Restored snapped candidate pool: {before} → "
-                     f"{len(indices)} unique points in complete spatial orbits")
+            log.debug(f"Restored snapped candidate pool: {before} → "
+                      f"{len(indices)} unique points in complete spatial orbits")
         return (indices, indices.astype(float) / np.asarray(lattice),
                 indices.shape[0], orbit_id)
 
@@ -637,7 +638,7 @@ class _NoStages:
         pass
 
 
-def select_points(args, wfn_path, *, keep_weight=None, stages=None):
+def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None):
     """THE selection, as :func:`main` runs it.
 
     Two starts (``--start``, :func:`_start_mode`).  ``pool``: weight on the
@@ -665,7 +666,6 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     stages = stages if stages is not None else _NoStages()
 
     mode = getattr(args, "refine", "none")
-    stages.begin(1, "Feature weight", name="centroid.feature_weight")
     with timing.section("setup.wfn_io"):
         wfn = WfnLoader(wfn_path)
         sym = wfn.symmetry()
@@ -690,21 +690,53 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     R, Rinv, tau, n_sym, orbit_aware = _resolve_symmetry(args, wfn)
     n_val, n_cond = _resolve_sigma_window(args, wfn)
     resolve_sigma_ncond(args, wfn, log.debug)
+    prune_left_init, prune_right_init, _ = prune_band_ranges(args, n_val, n_cond)
     reason = None
     if mode != "none":      # whether the refinement runs, decided before the selection is spent
         from .refine_stage import refine_policy
         ok, reason = refine_policy(
-            args, wfn, getattr(args, "sigma_deck", None), prune_band_ranges(args, n_val, n_cond)[:2],
+            args, wfn, getattr(args, "sigma_deck", None), (prune_left_init, prune_right_init),
             fft_grid, (Rinv, tau), _points_hint(args, wfn), mesh, strict=(mode == "coulomb"))
         args.refine = "coulomb" if ok else "none"
-        if mode == "auto":
-            row("refine", "coulomb (auto)" if ok else f"none (auto): {reason}")
     args.refine_mode, args.refine_reason = mode, reason
     refine = args.refine == "coulomb"
     density_start = _start_mode(args) == "density"
     oversample = 1.0 if density_start else float(args.oversample)
     if stages.total:
         stages.total = _stage_total(args)
+    if report is not None:
+        from common.memory_plan import build_kmeans_memory_plan, device_memory_limits
+        deck = getattr(args, "sigma_deck", None) or {}
+        n_est = (_points_hint(args, wfn) or 128)
+        report.parameters(kmeans_parameter_rows(
+            args, source=report.flag_source,
+            n_centroids_resolved=n_est if args.n_centroids == AUTO_COUNT else int(args.n_centroids),
+            windows=(prune_left_init, prune_right_init),
+            refine_resolved=args.refine,
+            start_resolved="density" if density_start else "pool",
+        ))
+        report.electronic_structure(
+            wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_path)),
+            sys_dim=deck.get("sys_dim"), include_time_reversal=False,
+        )
+        budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
+        plan = build_kmeans_memory_plan(
+            nk_tot=int(sym.nk_tot),
+            nb_window=int(prune_right_init[1]) - int(prune_right_init[0]),
+            nspinor=int(getattr(wfn, "nspinor", 1) or 1),
+            ngkmax=int(getattr(wfn, "ngkmax", 0) or 0),
+            fft_points=n_rtot, n_centroids=int(n_est),
+            oversample=oversample, refine=refine,
+            n_windows=2 if args.density_mode == "scalar" else 3,
+            mesh_shape=mesh_shape, budget_bytes=budget_b,
+            limit_bytes=limit_b, total_bytes=total_b,
+            backend=backend, linalg=str(deck.get("linalg") or "auto"),
+        )
+        report.memory_plan(plan)
+
+    stages.begin(1, "Feature weight", name="centroid.feature_weight")
+    if mode == "auto":
+        row("refine", "coulomb (auto)" if refine else f"none (auto): {reason}")
 
     # The weight, and from the same sweep the densities of the two
     # pair-density windows, which the count rule reads.
@@ -788,7 +820,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     # after converting the candidate point budget to orbit representatives;
     # an already-valid representative count must keep its existing seeds.
     if kmeans_target > n_rtot:
-        log.info(
+        log.debug(
             f"Capping k-means initialization from {kmeans_target} to "
             f"{n_rtot} logical FFT-grid points")
         kmeans_target = n_rtot
@@ -879,12 +911,14 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
             pruned = True
             prune_rank = int(rank)
 
-            log.info(f"  [point rank] {rank}/{n_unique} delivered centroid "
-                     "directions certified; rank deficiency is reported")
+            log.debug(f"  [point rank] {rank}/{n_unique} delivered centroid "
+                      "directions certified; rank deficiency is reported")
             row("pivots", f"{int(rank)} independent of {n_unique} kept, from the "
                           f"{n_pool}-point pool")
+            stages.result(f"{n_unique} centroids pruned from {n_pool}-point pool (rank {int(rank)})")
         elif stages.total - refine == 3:
             row("pruning", f"not needed: the pool holds {n_pool} <= {N_c} points")
+            stages.result(f"{n_unique} centroids kept without pruning")
 
         lattice, receipt = fft_grid, None
         tried = []
@@ -946,6 +980,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                     centroid_indices, lattice, receipt = grown.rows, grown.lattice, grown.receipt
                     n_unique = int(np.asarray(centroid_indices).shape[0])
                     centroids_snapped = centroid_indices / np.asarray(lattice, dtype=float)
+            stages.result(f"refined {n_unique} centroids (J {receipt['j_start']:.3e} -> {receipt['j_end']:.3e})")
     finally:
         if refine_ctx is not None:
             refine_ctx.release()
@@ -1048,16 +1083,16 @@ def _select_and_report(args, run, stages):
     """Select, write the centroid table, and close ``kmeans<suffix>.out``."""
     # (the compile cache was armed at import, by step 7 of
     # initialize_communicator_stack)
+    from common.production_report import emit_file_written
     report = run.report
     report.begin(input_file=args.input)
     report.devices(mesh_role="centroid selection")
-    log.info(f"✓ JAX initialized: {dist.device_summary()}")
+    log.debug(f"JAX initialized: {dist.device_summary()}")
 
     selection_start = time.perf_counter()
     args.sigma_ncond = None
     args.sigma_deck, wfn_path = _resolve_deck(args)
-    report.settings(kmeans_settings_rows(args, source=report.flag_source))
-    sel = select_points(args, wfn_path, stages=stages)
+    sel = select_points(args, wfn_path, stages=stages, report=report)
     specs = getattr(args, "stage_specs", None)
     if specs is not None and args.refine == "coulomb" and REFINE_STAGE not in specs:
         specs.append(REFINE_STAGE)
@@ -1139,13 +1174,17 @@ def _select_and_report(args, run, stages):
         from file_io.centroids import write_centroid_file
         write_centroid_file(out_file, indices, sel.lattice, fft_grid,
                             header=header)
-        log.info(f"Saved centroids to {out_file}")
+        log.debug(f"Saved centroids to {out_file}")
+        emit_file_written(
+            os.path.basename(out_file),
+            os.path.abspath(out_file),
+            size_bytes=os.path.getsize(out_file) if os.path.exists(out_file) else None,
+            dims=f"{n_unique} centroids on {tuple(int(m) for m in sel.lattice)}",
+            note="orbit-closed" if orbit_aware else "literal points",
+        )
         # The table's own header is the selection's full record.
         log.debug("centroid table header", extra=record(
             "centroids.header", file=out_file, lines=header.splitlines()))
-    stages.result(f"{n_unique} centroids written to {out_file}"
-                  + (" closed under the crystal's symmetries" if orbit_aware
-                     else ""))
     stages.end()
 
     selection_wall = time.perf_counter() - selection_start
@@ -1153,10 +1192,16 @@ def _select_and_report(args, run, stages):
         timing.report(title="--- kmeans_cli timing (s) ---",
                       wall=selection_wall)
 
+    rule_extra: tuple[tuple[str, str], ...] = ()
     if counted is not None:
-        report.emit_lines(count_rule_lines(
-            counted[0], species=counted[1], written=n_unique,
-            refined=refined, budget=budget, auto=sel.auto))
+        if report._verbose():
+            report.emit_lines(count_rule_lines(
+                counted[0], species=counted[1], written=n_unique,
+                refined=refined, budget=budget, auto=sel.auto))
+        else:
+            rule_extra = tuple(compact_count_rule_rows(
+                counted[0], written=n_unique, refined=refined,
+                budget=budget, auto=sel.auto))
     report.emit_lines(kmeans_results_lines(
         requested=N_c, candidates=M_cand, pool=n_pool, written=n_unique,
         out_file=out_file, orbit_aware=orbit_aware, n_sym=n_sym,
@@ -1166,7 +1211,8 @@ def _select_and_report(args, run, stages):
                       if sel.start == "density" else prune_label),
         density_mode=args.density_mode, prune_rank=prune_rank,
         unpicked=unpicked, lattice=sel.lattice, fft_grid=fft_grid,
-        refinement=_refinement_text(args, sel.refine)))
+        refinement=_refinement_text(args, sel.refine),
+        extra_rows=rule_extra))
 
     if args.plot:
         from .kmeans_plot import plot_density_and_centroids, interpolate_density

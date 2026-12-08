@@ -77,18 +77,19 @@ def degeneracy_check_text(check) -> str:
 def galerkin_rows(receipt) -> list[tuple[str, str]]:
     """The shared htransform Galerkin compression receipt as stage rows (the
     whole receipt is ``common.scientific_output.spectral_compression_lines``)."""
+    from common.report_blocks import galerkin_overlap_text
     if receipt.get("method") == "kmeans_nodes":
         n_nodes, n_cent = int(receipt["nodes"]), int(receipt["centroids"])
-        source = ("the ISDF centroids" if n_nodes == n_cent
-                  else f"k-means nodes for {n_cent} centroids")
+        source = ("ISDF centroids" if n_nodes == n_cent
+                  else f"k-means points for {n_cent} centroids")
+        zero_w = int(receipt["zero_weight_nodes"])
+        zero_txt = f"; {zero_w} zero-weight" if zero_w else ""
         return [
-            ("Galerkin basis", f"nodal rank {int(receipt['retained_rank'])} on "
-                               f"{n_nodes} orbit-closed nodes ({int(receipt['orbits'])} "
+            ("Galerkin basis", f"rank {int(receipt['retained_rank'])} on "
+                               f"{n_nodes} orbit-closed points ({int(receipt['orbits'])} "
                                f"orbits, {source}); "
                                f"{int(receipt['stacked_states'])} states fitted"),
-            ("node metric", f"eps {float(receipt['metric_eps']):.2e} "
-                            f"(max_k ||Phi^H W Phi - 1||_2), "
-                            f"{int(receipt['zero_weight_nodes'])} zero-weight nodes"),
+            ("quadrature fit", galerkin_overlap_text(float(receipt["metric_eps"])) + zero_txt),
         ]
     metrics = receipt["compression"]
     return [

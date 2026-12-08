@@ -2967,6 +2967,7 @@ def _integrate_sigma_batches(
     matrix_counts=None,
     print_fn,
     consume_poles=False,
+    sector_label=None,
 ):
     """One spatial executor for streamed fit slabs: one executable per window.
 
@@ -3102,10 +3103,11 @@ def _integrate_sigma_batches(
                 for _row in plan:
                     if _batch_rows(_row, _batch) is not None:
                         total_tau += len(np.asarray(_row.window.nodes.t))
+        _sec_tag = f" [{sector_label}]" if sector_label else ""
         _sweep_title = (
-            "Sigma_c(omega) PPM frequency integration"
+            f"Sigma_c(omega) PPM frequency integration{_sec_tag}"
             if (not synthesis and int(n_poles) == 1)
-            else "Sigma_c(omega) full-frequency integration"
+            else f"Sigma_c(omega) full-frequency integration{_sec_tag}"
         )
         progress = LoopProgress(
             max(1, total_tau), title=_sweep_title,
@@ -4333,7 +4335,9 @@ def compute_sigma_c_mpa_omega_grid(
                         tau_kernel_factory=(None if owned else
                                             sector_context["tau_kernel"]),
                         tau_capacity=geometry.get("sc_tau_capacity"), omega_grid_ry=grid_ry,
-                        keep_branches=keep_branches, print_fn=print_fn)
+                        keep_branches=keep_branches, print_fn=print_fn,
+                        sector_label=(sector_context.get("sector_label")
+                                      if isinstance(sector_context, dict) else None))
                 except BaseException:
                     if owned:
                         synthesis.close()

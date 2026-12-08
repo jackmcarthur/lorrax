@@ -263,8 +263,8 @@ def solve_bse_sharded(
     if davidson_precond == "auto":
         from .bse_davidson_helpers import resolve_precond_route
         _resolved = resolve_precond_route("auto", n_flat)
-        log.info(f"Davidson preconditioner: auto -> {_resolved} "
-                 f"(bse_dim={n_flat})")
+        log.debug(f"Davidson preconditioner: auto -> {_resolved} "
+                  f"(bse_dim={n_flat})")
         davidson_precond = _resolved
 
     # The q=0 slice of W_q, kept for the exact-diagonal preconditioner.  It
@@ -352,18 +352,18 @@ def solve_bse_sharded(
                 occupation_weights=occupation_weights)
             _sec_diag.watch(_diag_H)
         _memoised = exact_diagonal_memo_stats()["hits"] > _memo_before
-        log.info(f"Davidson preconditioner: EXACT diag(H) "
-                 f"(dE + (V_x{' - W_d' if include_W else ''})/nk), "
-                 f"{'from memo (same payload)' if _memoised else 'assembled'}")
+        log.debug(f"Davidson preconditioner: EXACT diag(H) "
+                  f"(dE + (V_x{' - W_d' if include_W else ''})/nk), "
+                  f"{'from memo (same payload)' if _memoised else 'assembled'}")
     else:
-        log.info("Davidson preconditioner: bare dE")
+        log.debug("Davidson preconditioner: bare dE")
         if occupation_weights is not None:
             # Bare dE with finite-T/metallic occupations: masked pairs parked far above roots.
             from .bse_davidson_helpers import occupation_diagonal
             _diag_H = occupation_diagonal(None, eps_c, eps_v, occupation_weights,
                                           sharding=NamedSharding(mesh_xy, P("x", "y", None)))
     if davidson_olsen:
-        log.info("Davidson preconditioner: Olsen correction ON")
+        log.debug("Davidson preconditioner: Olsen correction ON")
 
     precond_fn = bse_diagonal_precond(
         eps_c, eps_v, sharding=NamedSharding(mesh_xy, P("x", "y", None)),
@@ -405,10 +405,10 @@ def solve_bse_sharded(
     m_max_warm = max(int(davidson_m_max) if davidson_m_max
                      else DEFAULT_M_MAX_FACTOR * m_max_base, 2 * n_solve)
     m_max_warm = min(m_max_warm, int(np.prod(X0.shape[1:])))
-    log.info(f"Davidson: {n_eig} roots + {n_solve - n_eig} margin"
-             + ("" if davidson_margin_tol_Ry is None else
-                f" (locked at {float(davidson_margin_tol_Ry) * RY_TO_MEV:g} meV)") + ", "
-             f"m_max={m_max_warm}, storing 2*m_max = {2 * m_max_warm} trial vectors")
+    log.debug(f"Davidson: {n_eig} roots + {n_solve - n_eig} margin"
+              + ("" if davidson_margin_tol_Ry is None else
+                 f" (locked at {float(davidson_margin_tol_Ry) * RY_TO_MEV:g} meV)") + ", "
+              f"m_max={m_max_warm}, storing 2*m_max = {2 * m_max_warm} trial vectors")
     _price_davidson_basis(m_max_warm, X0, mesh_xy)
     from . import bse_stack_matvec as _bsm
     _canonical_builder = _bsm.build_bse_stack_matvec is _CANONICAL_TDA_BUILDER

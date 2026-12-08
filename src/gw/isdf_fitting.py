@@ -414,7 +414,12 @@ def _fit_mubatch(
 
     log.debug(_host_mem("fit start"))
     from common.progress import LoopProgress
-    progress = LoopProgress(n_batch, title="ISDF basis fit zeta_q,mu(G)",
+    _fit_title = (
+        "ISDF basis fit zeta_q,mu(G)"
+        if tuple(vertices) == (0,) else
+        f"ISDF transverse basis fit zeta_q,mu(G) (mu_L={','.join(str(v) for v in vertices)})"
+    )
+    progress = LoopProgress(n_batch, title=_fit_title,
                             item_name="mu-batch",
                             max_updates=min(n_batch, 10)).start()
     t_batch = 0.0

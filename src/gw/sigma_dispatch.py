@@ -1365,12 +1365,19 @@ def _static_sigma_channels(
             _sx_shape = tuple(int(d) for d in np.shape(sig_x))
             _nb_s = int(getattr(meta, "nb_sigma", _sx_shape[-1] if _sx_shape else 0))
             _nk_s = _sx_shape[0] if _sx_shape else int(getattr(meta, "nk_tot", 0))
+            _sx_details: list[tuple[str, str]] = [
+                ("matrix", f"{_nb_s} x {_nb_s} bands on {_nk_s} k"),
+            ]
+            if bool(getattr(config, "bispinor", False)):
+                _sb_on = bool(getattr(config, "bispinor_transverse_exchange", True))
+                _sb_skip = int(getattr(config, "bispinor_transverse_exchange_skip_bands", 0) or 0)
+                _sb_txt = ("active" + (f" (skip {_sb_skip} core bands)" if _sb_skip > 0 else "")
+                           if _sb_on else "disabled (bispinor_transverse_exchange = false)")
+                _sx_details.append(("transverse Sigma^B", _sb_txt))
             emit_milestone(
                 "Computed bare exchange Sigma_x",
                 elapsed_s=sec.elapsed,
-                details=(
-                    ("matrix", f"{_nb_s} x {_nb_s} bands on {_nk_s} k"),
-                ),
+                details=_sx_details,
             )
     return W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis
 
@@ -1404,6 +1411,10 @@ def _sigma_hartree_fields(
                     "Hartree energy",
                     f"{_hstats['hartree_energy_ry']:.2f} Ry ({_coul})",
                 ))
+            if bool(getattr(config, "bispinor", False)):
+                _ht_txt = ("active (alpha.A)" if h_transverse is not None
+                           else "disabled (scalar V_H only)")
+                _hdetails.append(("transverse H_T", _ht_txt))
             emit_milestone(
                 "Computed valence density and Hartree potential",
                 elapsed_s=sec.elapsed,

@@ -1149,9 +1149,15 @@ def compute_V_q_bispinor_g_flat_to_h5(
     if any(vector is None for vector in g0_by_channel):
         raise RuntimeError("bispinor literal-G=0 projection did not produce four channels")
     if held is not None:
+        from common.production_report import emit_milestone
         # The Gamma vectors are returned below; only a restart reads them
         # from the file (restart_bundle.read_photon_gamma).
         held.seal(policy)
+        emit_milestone(
+            "Assembled 4-current bare Coulomb V_q (in-memory)",
+            details=(("tiles", f"7 tiles (CC + 6 TT), n_q = {int(nq_total)}, "
+                               f"n_mu_C = {int(n_rmu_C)}, n_mu_T = {int(n_rmu_T)}"),),
+        )
         return held, tuple(g0_by_channel)
     with SlabIO(output_h5_path, mode="a", mesh=mesh_xy) as head_io:
         for channel, vector in enumerate(g0_by_channel):
@@ -1177,6 +1183,13 @@ def compute_V_q_bispinor_g_flat_to_h5(
                 f, filename=output_h5_path, n_q_total=nq_total,
                 n_rmu_C=n_rmu_C, n_rmu_T=n_rmu_T)
     barrier("v_q_bispinor_g_flat_tile_layout_meta")
+    from common.production_report import emit_file_written
+    emit_file_written(
+        os.path.basename(str(output_h5_path)),
+        os.path.abspath(str(output_h5_path)),
+        dims=f"7 tiles (CC + 6 TT), n_q = {int(nq_total)}, "
+             f"n_mu_C = {int(n_rmu_C)}, n_mu_T = {int(n_rmu_T)}",
+    )
     return output_h5_path, tuple(g0_by_channel)
 
 
