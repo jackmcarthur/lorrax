@@ -90,10 +90,11 @@ def sketch_plan(left, right, n_occ: int, sizes, *, seed: int):
     ``sizes = (K_L, K_O, K_V)``.  The three blocks are the left window, the occupied right bands and the empty right
     bands.  A block of ``n`` bands with ``0 < K < n`` is replaced by ``K`` combinations
     ``phi_s = sqrt(n / K) sum_b conj(Q[b, s]) psi_b`` with ``Q (n, K)`` the orthonormal columns of a complex
-    Gaussian matrix, the same at every k: ``E[Q Q^dag] = (K / n) 1``, so ``sum_s |phi_s><phi_s|`` is an unbiased
-    estimate of the block's projector.  The pair Gram ``G_q = sum_k A^L_k o A^R_k+q`` is bilinear in the two
-    projectors and the right-hand sides are linear in each, so with independent blocks both keep their expectation.
-    ``K = 0`` or ``K >= n`` keeps the block as it is.
+    Gaussian matrix (:func:`block_mix`), the same at every k: ``E[Q Q^dag] = (K / n) 1``, so
+    ``sum_s |phi_s><phi_s|`` is an unbiased estimate of the block's projector.  The pair Gram
+    ``G_q = sum_k A^L_k o A^R_k+q`` is bilinear in the two projectors and the right-hand sides are linear in
+    each, so with independent blocks both keep their expectation.  ``K = 0`` or ``K >= n`` keeps the block as
+    it is.
 
     Returns ``(blocks, left', right', n_occ')``: ``blocks`` a list of ``(lo, hi, mix or None)`` in the order left,
     occupied, empty (``mix (K, n) complex128``), and the windows of the new band axis, on which the left block comes
@@ -104,30 +105,42 @@ def sketch_plan(left, right, n_occ: int, sizes, *, seed: int):
     """
     (l0, l1), (r0, r1) = (int(v) for v in left), (int(v) for v in right)
     o1 = min(max(int(n_occ), r0), r1)
-    rng = np.random.default_rng(int(seed) + SKETCH_STREAM)
     k_l, k_o, k_v = (int(k) for k in sizes)
     keep = max(l1, o1)
     if k_l == 0 and k_o == 0 and l0 == r0 and 0 < k_v < r1 - keep:
         # only the empty bands above the left window are sketched: the exact bands are held once and serve the
         # left window and the bottom of the right window, as on the unsketched band axis
-        n = r1 - keep
-        g = rng.standard_normal((n, k_v)) + 1j * rng.standard_normal((n, k_v))
-        q, _ = np.linalg.qr(g)
-        blocks = [(l0, keep, None), (keep, keep, None), (keep, r1, np.sqrt(n / float(k_v)) * q.conj().T)]
+        blocks = [(l0, keep, None), (keep, keep, None), (keep, r1, block_mix(seed, 2, r1 - keep, k_v))]
         return blocks, (0, l1 - l0), (0, keep - l0 + k_v), o1 - l0
     blocks, counts = [], []
-    for (lo, hi), k in zip(((l0, l1), (r0, o1), (o1, r1)), sizes):
+    for i, ((lo, hi), k) in enumerate(zip(((l0, l1), (r0, o1), (o1, r1)), sizes)):
         n = hi - lo
         if 0 < int(k) < n:
-            g = rng.standard_normal((n, int(k))) + 1j * rng.standard_normal((n, int(k)))
-            q, _ = np.linalg.qr(g)
-            blocks.append((lo, hi, np.sqrt(n / float(k)) * q.conj().T))
+            blocks.append((lo, hi, block_mix(seed, i, n, int(k))))
             counts.append(int(k))
         else:
             blocks.append((lo, hi, None))
             counts.append(max(n, 0))
     n_l, n_o, n_v = counts
     return blocks, (0, n_l), (n_l, n_l + n_o + n_v), n_l + n_o
+
+
+def block_mix(seed: int, block: int, n: int, k: int) -> np.ndarray:
+    """The mixing rows ``(k, n) complex128`` of block ``block`` (0 left, 1 occupied, 2 empty) of ``n`` bands:
+    ``sqrt(n / k) Q^dag`` with ``Q (n, k)`` the orthonormal columns of a complex Gaussian matrix.
+
+    Each block has its own generator (``[seed + SKETCH_STREAM, block]``) and the Gaussian matrix is drawn column
+    by column, so the draw of one block does not depend on the sizes of the others, and the first ``k`` columns
+    of a wider draw ARE the draw at ``k``.  Gram-Schmidt takes its columns in order, so ``Q`` at ``k`` is the
+    first ``k`` columns of ``Q`` at any ``k' > k`` (to rounding: the two come from separate factorizations):
+    ``block_mix(seed, b, n, k) = sqrt(k' / k) block_mix(seed, b, n, k')[:k]``.  That is what lets bands mixed
+    once with ``k'`` combinations serve any smaller sketch (:func:`narrow_kept`); a subset of the columns of a
+    random orthonormal basis is again one, so the smaller sketch is as unbiased as one drawn for itself.
+    """
+    rng = np.random.default_rng([int(seed) + SKETCH_STREAM, int(block)])
+    g = rng.standard_normal((int(k), int(n), 2))
+    q, _ = np.linalg.qr((g[..., 0] + 1j * g[..., 1]).T)
+    return np.sqrt(int(n) / float(k)) * q.conj().T
 
 
 def apply_sketch(psi_k, blocks, *, on_device: bool = False) -> np.ndarray:

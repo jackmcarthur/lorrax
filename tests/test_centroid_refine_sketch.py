@@ -87,6 +87,22 @@ def test_block_projectors_are_unbiased():
     assert np.abs(mean - p_true).max() < 0.05 < np.abs(one - p_true).max()
 
 
+def test_first_columns_of_a_wider_sketch_are_the_sketch():
+    """The draw of a block is made column by column from the block's own generator, so the mixing rows at K are
+    the first K of those at any K' > K, rescaled by sqrt(K' / K), and do not depend on the other blocks' sizes."""
+    from centroid.refine_sketch import block_mix, sketch_plan
+    for n, k, wide in ((30, 10, 20), (144, 32, 64), (300, 96, 128), (12, 5, 11)):
+        np.testing.assert_allclose(block_mix(7, 2, n, k), np.sqrt(wide / k) * block_mix(7, 2, n, wide)[:k],
+                                   rtol=0.0, atol=1e-12)
+    # a block's draw does not depend on the sizes of the other blocks, nor on which block came before
+    left, right, n_occ = (0, 12), (0, 40), 10
+    a = sketch_plan(left, right, n_occ, (6, 5, 10), seed=4)[0]
+    b = sketch_plan(left, right, n_occ, (3, 0, 10), seed=4)[0]
+    np.testing.assert_array_equal(a[2][2], b[2][2])
+    np.testing.assert_allclose(b[0][2], np.sqrt(6 / 3) * a[0][2][:3], rtol=0.0, atol=1e-12)
+    assert np.abs(a[0][2][:5, :10] - a[1][2]).max() > 1e-3                     # blocks draw from other streams
+
+
 def test_parser_and_the_rule():
     from centroid.refine_sketch import default_sketch, fitted_sketch, parse_sketch
     assert parse_sketch(None) is None and parse_sketch('') is None
