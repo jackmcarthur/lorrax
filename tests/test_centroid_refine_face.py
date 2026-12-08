@@ -148,3 +148,36 @@ def test_band_caps_of_the_face_step_are_the_kernels():
     np.testing.assert_allclose(np.sum(t0 - 2 * t2 + t1) / np.sum(t0), ref.j_x, rtol=1e-8)
     with pytest.raises(ValueError, match="the exact pairs must use the q and k of the problem"):
         value_and_grad_face(problem, rows, t.FINE, mesh=t._mesh((1, 1)), exact=star_exact)
+
+
+def test_bounded_transients_change_nothing(monkeypatch):
+    """The exchange sums in tiles of left bands and the grids of a k built in channel chunks (the routes taken
+    when one piece would not fit) give the numbers of the single piece."""
+    from centroid import es_nufft, refine_face as rf
+    from centroid.refine_objective import _g_bounds_from_miller
+    t, problem, rows, _ = _reference()
+    s = t._system()
+    no = t.N_OCC - t.RIGHT[0]
+    exact = problem._replace(right=(t.RIGHT[0], t.N_OCC),
+                             couplings=np.ascontiguousarray(problem.couplings[..., :no]))
+    mesh = t._mesh((2, 2))
+    whole = rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0), exact=exact)
+    rf.release()
+    for key in [k for k in rf._PROGRAMS if k[0] == "caps"]:
+        del rf._PROGRAMS[key]
+    n_probe, n_left = problem.couplings.shape[1], t.LEFT[1] - t.LEFT[0]
+    monkeypatch.setattr(rf, "_CAPS_TILE_BYTES", 4 * n_probe * 1 * len(rows) * 16)    # 4 left bands per tile
+    assert n_left == 6                                                               # two tiles, two zero bands
+    grid = es_nufft.oversampled_grid(_g_bounds_from_miller(s.miller, s.live), w=8, sigma=2.0)
+    monkeypatch.setattr(rf, "_GRID_BUILD_BYTES", 3 * int(np.prod(grid)) * 16)        # 3 of the 7 channels per build
+    built = []
+    real = es_nufft.prepare_sparse
+    monkeypatch.setattr(es_nufft, "prepare_sparse", lambda c, *a, **k: (built.append(c.shape[0]), real(c, *a, **k))[1])
+    tiled = rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0), exact=exact)
+    assert built == [3, 3, 1] * 8                                 # 8 k (no padding k on 4 devices), one reader
+    np.testing.assert_allclose(tiled.band_caps, whole.band_caps, rtol=1e-12, atol=1e-13 * whole.band_caps.max())
+    np.testing.assert_allclose([tiled.value, tiled.j_v, tiled.j_x], [whole.value, whole.j_v, whole.j_x], rtol=1e-13)
+    np.testing.assert_allclose(tiled.grad, whole.grad, rtol=1e-11, atol=1e-13 * np.abs(whole.grad).max())
+    rf.release()
+    for key in [k for k in rf._PROGRAMS if k[0] == "caps"]:
+        del rf._PROGRAMS[key]

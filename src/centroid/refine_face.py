@@ -60,6 +60,8 @@ from .refine_objective import RefineProblem, RefineValue, _g_bounds_from_miller,
 _PROGRAMS: dict = {}
 _STATE: dict = {}          # device tables of the present problem on the present mesh (:func:`release` empties it)
 _MAX_SOURCES = 2           # orbital sources kept: the band axis of the descent and one more reader
+_GRID_BUILD_BYTES = 4 << 30    # the grids of one k above this are built in channel chunks (its transients: 2 more)
+_CAPS_TILE_BYTES = 1 << 30     # the (left bands x probes, n_s N) product of one tile of the exchange sums
 
 
 def release() -> None:
@@ -174,7 +176,18 @@ def _grids_k_sharded(read_psi_G, miller, live, shape, nk: int, nk_pad: int, g_bo
     grid = tuple(int(v) for v in _en.oversampled_grid(g_bounds, w=w, sigma=sigma))
     beta = _en.default_beta(w, sigma)
     n_g = int(miller.shape[1])
-    shape_u = (int(nk_pad),) + grid + (nb * ns,)
+    n_ch = nb * ns
+    shape_u = (int(nk_pad),) + grid + (n_ch,)
+    # channels per build: all at once (the prototype's build) unless one k's grids pass _GRID_BUILD_BYTES
+    per_ch = int(np.prod(grid)) * 16
+    ch_step = n_ch if n_ch * per_ch <= _GRID_BUILD_BYTES else max(1, int(_GRID_BUILD_BYTES // per_ch))
+
+    def build(c_k, g_k):
+        if ch_step >= n_ch:
+            return _en.prepare_sparse(c_k, g_k, g_bounds, w=w, sigma=sigma, beta=beta)
+        return jnp.concatenate([_en.prepare_sparse(c_k[c0:c0 + ch_step], g_k, g_bounds, w=w, sigma=sigma, beta=beta)
+                                for c0 in range(0, n_ch, ch_step)], axis=-1)
+
     shards = []
     for dev, idx in by_k.addressable_devices_indices_map(shape_u).items():
         k_sl = idx[0]
@@ -190,7 +203,7 @@ def _grids_k_sharded(read_psi_G, miller, live, shape, nk: int, nk_pad: int, g_bo
                     c_k = np.asarray(read_psi_G(k), dtype=np.complex128)
                     c_k = np.where(live[k][None, None, :], c_k, 0.0).reshape(nb * ns, n_g)
                     g_k = np.where(live[k][:, None], miller[k], 0).astype(np.int32)
-                parts.append(_en.prepare_sparse(c_k, g_k, g_bounds, w=w, sigma=sigma, beta=beta))
+                parts.append(build(c_k, g_k))
             piece = parts[0][None] if len(parts) == 1 else jnp.stack(parts)
             del parts
             # committed to its device, as jax.device_put(piece, dev) of the prototype (the piece is already there)
@@ -399,8 +412,9 @@ def _caps_program(mesh, left, occ):
     couplings of the exact pairs for the same probes; ``w_b (n_q',)`` the q weights (0 on a padded q).  With
     ``C[mu; k, m, n] = sum_s conj(x_m,k(s, mu)) x_n,k+q(s, mu)`` the fitted couplings are ``c^[k, m, n, p] =
     sum_mu conj(C[mu; k, m, n]) a[mu, p]``; the columns are, summed over q (weights), the occupied ``n`` and the
-    probes: ``sum |c|^2``, ``sum |c^|^2``, ``Re sum conj(c) c^``.  Computed on the q owners, k by k (one
-    ``(L P, n_s N)`` product in memory), and summed over the devices in rank order."""
+    probes: ``sum |c|^2``, ``sum |c^|^2``, ``Re sum conj(c) c^``.  Computed on the q owners, k by k and in tiles
+    of left bands (one ``(tile x P, n_s N)`` product of at most ``_CAPS_TILE_BYTES`` in memory; one tile when the
+    window fits), and summed over the devices in rank order."""
     key = ("caps", mesh, tuple(left), tuple(occ))
     if key in _PROGRAMS:
         return _PROGRAMS[key]
@@ -411,18 +425,27 @@ def _caps_program(mesh, left, occ):
 
     def local(x_e, a_b, kq_b, c_b, w_b):
         ns, n = x_e.shape[2], x_e.shape[3]
+        npr = a_b.shape[2]
+        # left bands per tile: the (tile x probes, n_s N) product stays within _CAPS_TILE_BYTES
+        lb = max(1, min(nl, _CAPS_TILE_BYTES // max(1, npr * ns * n * 16)))
+        nt = -(-nl // lb)
         xl = x_e[:, l0:l1]                                                           # (n_k, L, n_s, N)
+        if nt * lb > nl:
+            xl = jnp.pad(xl, ((0, 0), (0, nt * lb - nl), (0, 0), (0, 0)))            # zero bands fill the last tile
 
         def one_q(args):
             a, kq_row, c_q, w = args                                                 # (N, P), (n_k,), (P, n_k, L, n_o)
             a_t = a.T                                                                # (P, N)
-            npr = a_t.shape[0]
 
             def one_k(kargs):
-                xl_k, kp, c_k = kargs                                                # (L, n_s, N), (), (L, P, n_o)
-                xo = x_e[kp, o0:o1]                                                  # (n_o, n_s, N) at k + q
-                y = (xl_k[:, None, :, :] * a_t[None, :, None, :]).reshape(nl * npr, ns * n)
-                c_hat = (y @ jnp.conj(xo).reshape(no, ns * n).T).reshape(nl, npr, no)
+                xl_k, kp, c_k = kargs                                                # (nt lb, n_s, N), (), (L, P, n_o)
+                xo_t = jnp.conj(x_e[kp, o0:o1]).reshape(no, ns * n).T                # (n_s N, n_o) at k + q
+
+                def one_tile(xl_t):                                                  # (lb, n_s, N) -> (lb, P, n_o)
+                    y = (xl_t[:, None, :, :] * a_t[None, :, None, :]).reshape(lb * npr, ns * n)
+                    return (y @ xo_t).reshape(lb, npr, no)
+                c_hat = (one_tile(xl_k) if nt == 1 else
+                         lax.map(one_tile, xl_k.reshape(nt, lb, ns, n)).reshape(nt * lb, npr, no)[:nl])
                 t0 = jnp.sum(jnp.abs(c_k) ** 2, axis=(1, 2))
                 t1 = jnp.sum(jnp.abs(c_hat) ** 2, axis=(1, 2))
                 t2 = jnp.sum(jnp.real(jnp.conj(c_k) * c_hat), axis=(1, 2))
