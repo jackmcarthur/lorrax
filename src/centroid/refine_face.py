@@ -59,9 +59,11 @@ def _padded_extent(n: int, mesh) -> int:
 
 # ── orbitals at the points ───────────────────────────────────────────────────────────────────────────────────────────
 def _x_direct_program(mesh):
-    """``X (n_k, n_b, n_s, N)`` and ``dX/du (n_k, 3, n_b, n_s, N)`` by the plane-wave sum, on every device."""
+    """``X (nk_pad, n_b, n_s, N)`` and ``dX/du (nk_pad, 3, n_b, n_s, N)`` by the plane-wave sum, k-sharded: every
+    device sums the plane waves of its own k."""
     key = ("x_direct", mesh)
     if key not in _PROGRAMS:
+        axes = tuple(mesh.axis_names)
         def local(psi, miller, live, kpts, u):
             def one_k(a):
                 c, g, lv, kv = a
@@ -74,8 +76,8 @@ def _x_direct_program(mesh):
                                   for d in range(3)], axis=0)
                 return val, dval
             return lax.map(one_k, (psi, miller, live, kpts))
-        _PROGRAMS[key] = jax.jit(shard_map(local, mesh=mesh, in_specs=(P(),) * 5, out_specs=(P(), P()),
-                                           check_vma=False))
+        _PROGRAMS[key] = jax.jit(shard_map(local, mesh=mesh, in_specs=(P(axes),) * 4 + (P(),),
+                                           out_specs=(P(axes), P(axes)), check_vma=False))
     return _PROGRAMS[key]
 
 
@@ -287,8 +289,13 @@ def _tables(problem: RefineProblem, mesh, n_log: int, orbitals):
     kpts = np.asarray(problem.kpts, dtype=np.float64)
     nk = len(kpts)
     if orbitals == "direct":
+        n_dev = int(mesh.devices.size)
+        kpad = (-nk) % n_dev
+        by_k = NamedSharding(mesh, P(tuple(mesh.axis_names)))
+        put_k = lambda a: device_put_process_local(
+            np.ascontiguousarray(np.pad(a, ((0, kpad),) + ((0, 0),) * (a.ndim - 1))), by_k)
         psi = np.stack([np.asarray(problem.read_psi_G(k), dtype=np.complex128) for k in range(nk)])
-        out.update(psi=put(psi), miller=put(miller), live=put(live), kpts=put(kpts))
+        out.update(psi=put_k(psi), miller=put_k(miller), live=put_k(live), kpts=put_k(kpts), nk=nk)
     else:
         from . import refine_objective as ro
         w_k, sigma = orbitals
@@ -346,8 +353,8 @@ def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals
     rep = NamedSharding(mesh, P())
     u = device_put_process_local(rows.astype(np.float64) / np.asarray(lattice, dtype=np.float64)[None, :], rep)
     if orbitals == "direct":
-        x, dx = _x_direct_program(mesh)(t["psi"], t["miller"], t["live"], t["kpts"], u)
-        dx_rep = dx
+        x_k, dx_k = _x_direct_program(mesh)(t["psi"], t["miller"], t["live"], t["kpts"], u)
+        x, dx_rep = _everywhere(mesh)(x_k)[:t["nk"]], _everywhere(mesh)(dx_k)[:t["nk"]]
     else:
         w_k, sigma = orbitals
         x_k, dx_k = _x_grid_program(mesh, int(w_k), float(sigma), int(chunk_bytes))(t["u_grid"], t["kpts_k"], u)
