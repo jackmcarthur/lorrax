@@ -828,6 +828,8 @@ _DAVIDSON_SIGMA_TOL = 1e-8
 #: nk)`` pairs of those roots on the mesh's transition axes (None when there
 #: are none).
 LAST_DAVIDSON: dict = {}
+#: Snapshot of the last dense full-BSE solve (symplectic residual & route).
+LAST_DENSE: dict = {}
 
 
 def refuse_unconverged_davidson(info, *, n_eig, tol_mev, budget) -> str:
@@ -1166,18 +1168,28 @@ def solve_bse_nontda_sharded(data, mesh_xy, *, n_eig=5, include_W=True,
             A, B, B_low, A_low = _materialize_K(pair, args, low, sh, nc, nv, nk)
         with timing.section("bse.nontda.eigh"):
             omega, Z = solve_nontda_definite_pencil(A, B, n_eig, lower=(B_low, A_low))
-        evecs = np.stack([Z[:N, :].T.reshape(n_eig, nc, nv, nk),
-                          Z[N:, :].T.reshape(n_eig, nc, nv, nk)], axis=1)
+        _X, _Y = Z[:N, :], Z[N:, :]
+        _symp = float(np.max(np.abs(_X.conj().T @ _X - _Y.conj().T @ _Y - np.eye(n_eig))))
+        LAST_DENSE.clear()
+        LAST_DENSE.update(route="definite_pencil", positive_definite=True, symplectic_residual=_symp, n_eig=int(n_eig))
+        evecs = np.stack([_X.T.reshape(n_eig, nc, nv, nk),
+                          _Y.T.reshape(n_eig, nc, nv, nk)], axis=1)
         return jnp.asarray(omega), _on_mesh(evecs, mesh_xy), jnp.int32(0)
     with timing.section("bse.nontda.assemble"):
         A, B = _materialize_A_B(pair, args, sh, nc, nv, nk)
     with timing.section("bse.nontda.eigh"):
         if _h_is_real(A, B):
+            _dense_route = "product"
             omega, Z = solve_nontda_product(A, B, n_eig)           # real / RPA
         else:
+            _dense_route = "definite_pencil"
             omega, Z = solve_nontda_definite_pencil(A, B, n_eig)   # optical spinor
-    evecs = np.stack([Z[:N, :].T.reshape(n_eig, nc, nv, nk),
-                      Z[N:, :].T.reshape(n_eig, nc, nv, nk)], axis=1)
+    _X, _Y = Z[:N, :], Z[N:, :]
+    _symp = float(np.max(np.abs(_X.conj().T @ _X - _Y.conj().T @ _Y - np.eye(n_eig))))
+    LAST_DENSE.clear()
+    LAST_DENSE.update(route=_dense_route, positive_definite=True, symplectic_residual=_symp, n_eig=int(n_eig))
+    evecs = np.stack([_X.T.reshape(n_eig, nc, nv, nk),
+                      _Y.T.reshape(n_eig, nc, nv, nk)], axis=1)
     return jnp.asarray(omega), _on_mesh(evecs, mesh_xy), jnp.int32(0)
 
 

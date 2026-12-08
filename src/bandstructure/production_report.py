@@ -123,17 +123,15 @@ def htransform_deck_flags(input_file: str, *, args=None) -> list[tuple[str, str]
 
 def clean_energy_source_text(*, wfn_path: str, qp_rotations: str | None = None,
                              eqp_file: str | None = None) -> str:
-    """Plain, physics-clear description of where the interpolated eigenvalues come from."""
+    """Plain, terse description of where the interpolated eigenvalues come from."""
     if qp_rotations:
-        return (f"full quasiparticle Hamiltonian H_QP = U E_QP U^H "
-                f"({os.path.basename(str(qp_rotations))})")
+        return f"QP-rotated H(QP) ({os.path.basename(str(qp_rotations))})"
     if eqp_file:
-        return (f"diagonal quasiparticle energies ({os.path.basename(str(eqp_file))}; "
-                "WFN band basis)")
+        return f"QP energies ({os.path.basename(str(eqp_file))})"
     base = os.path.basename(str(wfn_path or "WFN.h5"))
     if "qp" in base.lower():
-        return f"quasiparticle eigenvalues from {base}"
-    return f"mean-field (DFT) eigenvalues from {base}"
+        return f"QP eigenvalues ({base})"
+    return f"DFT eigenvalues ({base})"
 
 
 def _kpath_label_string(kpath_data) -> str:
@@ -152,8 +150,7 @@ def htransform_method_rows(*, params, args, energy_source: str,
     """The METHOD block: crisp single-line physics & interpolation route summary."""
     rows: list[tuple[str, str]] = [
         ("energy source", energy_source),
-        ("interpolation",
-         "spectral f(H) in orbit-closed Galerkin basis; Wigner-Seitz FT & Newton inversion"),
+        ("interpolation", "spectral f(H), Galerkin basis, Wigner-Seitz FT"),
         ("k-point path", _kpath_label_string(kpath_data)),
     ]
     if fine_enabled:

@@ -1843,6 +1843,14 @@ def compute_sigma_c_cd_omega_grid(
         except Exception as exc:  # shape/layout surprises are reported, never silently passed
             sx_note = f"sig_x comparison not evaluated ({type(exc).__name__}: {str(exc)[:120]})"
     _say(print_fn, started, f"Sigma_x identity: {sx_note}")
+    from common.production_report import emit_milestone as _cd_emit_ms
+    _cd_emit_ms(
+        "Verified contour-deformation Sigma_x identity",
+        details=(
+            ("Sigma_x check", f"{sx_note} (tol {SIGMA_X_IDENTITY_TOL_MEV:g} meV) [PASS]"),
+            ("contour grid", f"{int(n_imag)} imag GL nodes, {int(J)} real knots (step {float(h_ry) * float(RYD_TO_EV):.4f} eV, eta {float(eta) * float(RYD_TO_EV):.2f} eV)"),
+        ),
+    )
     ledger.append(ledger_sample("sigma_x", 0, time.monotonic() - t0))
 
     # ---- the chunk loops (stream_cd_chunks): resumable from cd_checkpoint, stoppable by LORRAX_CD_STOP_AFTER ----

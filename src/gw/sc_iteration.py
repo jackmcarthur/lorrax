@@ -4483,6 +4483,11 @@ def _record_head_block(inputs, iteration, response, energies_qp_kn_ry) -> None:
             f"term D_k dH set to 0 ({zeroed}); v = U^dagger v_DFT U")
     for line in lines:
         _record_sc(inputs, line)
+    _hv_parts = [f"{name} {float(np.mean(row)):.1f}{unit}" for name, row in zip(names, values)]
+    _hv_txt = ", ".join(_hv_parts)
+    if bound is not None:
+        _hv_txt += f"; link bound {float(bound[2]):.2e}"
+    _sc_run().map(int(iteration)).head_velocity_shares = _hv_txt
 
 
 def _record_sc(inputs: SCInputs, line: str) -> None:
@@ -5195,6 +5200,14 @@ def _write_sc_eqp_snapshot(
             extra=message("sc_grid_edge_ambiguous", kind="NOTE",
                           fix="widen sigma_omega_min_ev / sigma_omega_max_ev"),
         )
+    if tail_fit is not None:
+        facts.tail_scissor_summary = (
+            f"beta = {float(tail_fit.beta_c_ev):+.3f} eV "
+            f"(alpha = {float(tail_fit.alpha_c):.3f}, {int(tail_fit.n_fit_c)} bands, "
+            f"RMSE {float(tail_fit.rmse_c_ev) * 1e3:.1f} meV)"
+        )
+    if map_gain is not None and np.isfinite(float(map_gain.gain)):
+        facts.map_gain = float(map_gain.gain)
     sc_report.emit_rows(sc_report.map_result_rows(facts))
     sc_report.record_map(facts)
     _report_sc(inputs, iteration_line)

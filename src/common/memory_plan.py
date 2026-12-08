@@ -94,6 +94,7 @@ class MemoryPlan:
     routes: tuple[RouteEstimate, ...] = ()
     min_square_p: int | None = None
     host_peak_bytes: float | None = None
+    scratch_disk_bytes: float | None = None
     tile_bytes: float = DEFAULT_TILE_BYTES
 
     @property
@@ -245,10 +246,9 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
         )
         pct = 100.0 * ps.peak_bytes / budget
         free_str = fmt_headroom_gb(budget - ps.peak_bytes)
-        scale_note = f"; {ps.scaling}" if ps.scaling else ""
         peak_val = (
             f"{fmt_gb(ps.peak_bytes)}/rank in {peak_name} "
-            f"({pct:.0f}% of budget, {free_str} free{scale_note})"
+            f"({pct:.0f}% of budget, {free_str} free)"
         )
         rows = [
             ("device budget", f"{fmt_gb(budget)}/rank ({budget_tail})"),
@@ -257,7 +257,7 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
     else:
         rows = [
             ("device mesh", f"{px}x{py} {plan.backend}, P={ranks}, linalg={plan.linalg}"),
-            ("estimated peak", f"{fmt_gb(ps.peak_bytes)}/rank in {peak_name} ({ps.scaling})"),
+            ("estimated peak", f"{fmt_gb(ps.peak_bytes)}/rank in {peak_name}"),
         ]
     if plan.routes and not verbose:
         route_summary = "; ".join(
@@ -266,6 +266,12 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
         rows.append(("dense LA routes", route_summary))
     if plan.host_peak_bytes and plan.host_peak_bytes >= 0.5 * GB:
         rows.append(("host peak est.", f"{fmt_gb(plan.host_peak_bytes)}/rank"))
+    if plan.scratch_disk_bytes and plan.scratch_disk_bytes >= 0.5 * GB:
+        per_r = float(plan.scratch_disk_bytes) / max(1, ranks)
+        rows.append((
+            "scratch disk",
+            f"~{fmt_gb(plan.scratch_disk_bytes)} total ({fmt_gb(per_r)}/rank, streamed chi0/W bank)",
+        ))
 
     lines: list[str] = []
     col = 2 + blocks.LABEL
@@ -279,17 +285,17 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
             (
                 s.name[:24],
                 fmt_gb(s.peak_bytes),
+                f"{100.0 * s.peak_bytes / budget:.0f}%" if budget > 0 else "-",
                 fmt_headroom_gb(budget - s.peak_bytes) if budget > 0 else "-",
-                s.scaling[:10],
-                s.bottleneck[:33],
+                s.bottleneck[:34],
             )
             for s in plan.stages
         ]
         lines.extend(blocks.table_lines(
-            ("Stage", "Est Peak", "Headroom", "Scaling", "Bottleneck Tensor"),
+            ("Stage", "Est Peak", "% Budget", "Headroom", "Main Allocation"),
             stage_table,
-            widths=(24, 9, 10, 10, 33),
-            align="lrrll",
+            widths=(24, 9, 8, 10, 34),
+            align="lrrrl",
         ))
 
     if not verbose:
@@ -561,6 +567,7 @@ def build_gw_memory_plan(
     n_mu_t: int = 0,
     sys_dim: int = 3,
     n_parent: int | None = None,
+    streamed_bank_samples: int = 0,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
     tile = _tile_bytes_default() if tile_bytes is None else float(tile_bytes)
@@ -573,6 +580,11 @@ def build_gw_memory_plan(
     )
     ranks = max(1, int(mesh_shape[0])) * max(1, int(mesh_shape[1]))
     peak = max((s.peak_bytes for s in stages), default=0.0)
+    scratch_disk = None
+    if int(streamed_bank_samples) > 0:
+        mu_d = max(1, int(n_mu))
+        n_rows = max(1, int(nq_irr)) * (4 if bispinor else 1)
+        scratch_disk = float(2 * int(streamed_bank_samples) * n_rows * 16 * mu_d * mu_d)
     min_p = None
     if budget_bytes > 0.0 and peak >= 0.85 * budget_bytes:
         def _peak_p(p: int) -> float:
@@ -597,6 +609,7 @@ def build_gw_memory_plan(
         stages=stages,
         routes=routes,
         min_square_p=min_p,
+        scratch_disk_bytes=scratch_disk,
         tile_bytes=tile,
     )
 

@@ -47,12 +47,12 @@ def band_slice(lo: int, hi: int) -> str:
 
 #: What each self-energy ansatz is: its short name and its METHOD sentence.
 _MODE_METHOD = {
-    "x_only": ("bare exchange", "bare exchange only (Sigma_x): no screening"),
-    "cohsex": ("COHSEX", "static COHSEX (partial band sum; matches BGW CH'/Sig')"),
-    "gn_ppm": ("GN-PPM", "Godby-Needs plasmon-pole GW, one pole per element"),
+    "x_only": ("bare exchange", "bare exchange (Sigma_x)"),
+    "cohsex": ("COHSEX", "static COHSEX (partial band sum)"),
+    "gn_ppm": ("GN-PPM", "Godby-Needs plasmon-pole GW"),
     "hl_ppm": ("HL-PPM", "Hybertsen-Louie plasmon-pole GW"),
-    "mpa": ("MPA", "full-frequency GW, elementwise multipole model of W"),
-    "tangential": ("tangential", "full-frequency GW, tangential pole model of W"),
+    "mpa": ("MPA", "multipole GW (MPA)"),
+    "tangential": ("tangential", "tangential GW"),
 }
 _DIM_EFFECT = {
     3: "3D bulk: no Coulomb truncation",
@@ -118,67 +118,66 @@ def stored_w0_row(config) -> str | None:
         return None
     diagrams = config.screening.diagrams.value
     if diagrams == "w_bse":
-        rung = ("W0_qmunu is the RPA W(0) the ladder used as its direct rung "
-                "(screening_diagrams = w_rpa), the default of every reader")
         if config.compute_mode.is_pole_route:
-            return rung + ("; the ladder W of this Sigma is not stored on this "
-                           "route, so a BSE, TD-aGW or export from this ISDF "
-                           "tensor file reads the RPA W(0)")
-        return rung + ("; the ladder W(0) of this Sigma is stored beside it "
-                       "(W0_ladder_qmunu), read by a BSE or TD-aGW run under "
-                       "bse_screening_diagrams = w_bse")
+            return "RPA W(0) in W0_qmunu (ladder W not stored on pole route)"
+        return "RPA W(0) in W0_qmunu; ladder W(0) in W0_ladder_qmunu"
     if diagrams == "w_rpa_resolvent":
-        return ("the Dyson RPA W(0) (W0_qmunu screening_diagrams = w_rpa); the "
-                "resolvent's W is not stored")
+        return "RPA W(0) in W0_qmunu (resolvent W not stored)"
     return None
 
 
-#: Concise single-line QP Hamiltonian descriptions (no verbose essays).
+#: Concise QE-style QP Hamiltonian descriptions (no formulas or mini-essays).
 _QP_HAMILTONIAN_SHORT = {
-    "one_shot_dft": "full-matrix H(QP) at E_DFT (Hermitian 1/2[Sigma(E_i)+Sigma(E_j)]^h)",
-    "one_shot_diag": "diagonal G0W0 on fixed DFT states",
-    "diagonal": "diagonal G0W0 on fixed DFT states",
-    "self_consistent": "self-consistent QSGW full-matrix 1/2[Sigma(E_i)+Sigma(E_j)]^h",
+    "one_shot_dft": "Hermitianized full-matrix H(QP)",
+    "one_shot_diag": "diagonal G0W0 (fixed DFT states)",
+    "diagonal": "diagonal G0W0 (fixed DFT states)",
+    "self_consistent": "self-consistent Hermitianized full-matrix H(QP)",
 }
 
 
 def method_rows(config) -> list[tuple[str, str]]:
-    """The METHOD block: crisp, physics-informed summary from resolved config."""
+    """The METHOD block: terse QE-style summary from resolved config."""
     mode, solver = config.compute_mode.value, config.qp_solver.value
-    short, what = _MODE_METHOD.get(mode, (mode, mode))
+    short, _what = _MODE_METHOD.get(mode, (mode, mode))
     sig_cfg = getattr(config, "sigma", None)
     freq_int = str(getattr(sig_cfg, "frequency_integration", "pole_model") or "pole_model")
     is_cd = (mode == "mpa" and freq_int == "contour_deformation")
     if is_cd:
-        short = "CD"
-        what = "full-frequency GW, contour deformation (no pole model)"
+        short = "contour-deformation"
     sc = solver == "self_consistent"
     qp_desc = _QP_HAMILTONIAN_SHORT.get(solver, qp_solver_semantics(solver).description)
+    calc_str = (
+        f"self-consistent QSGW ({short})" if sc else
+        "bare exchange (Sigma_x)" if mode == "x_only" else
+        "one-shot COHSEX (partial band sum)" if mode == "cohsex" else
+        f"one-shot {short} GW"
+    )
     rows = [
-        ("calculation", f"self-consistent QSGW ({short})" if sc else f"one-shot {short} (Sigma at E_DFT)"),
-        ("self-energy", what),
+        ("calculation", calc_str),
         ("QP Hamiltonian", qp_desc),
     ]
     diagrams = getattr(getattr(getattr(config, "screening", None), "diagrams", None), "value", "w_rpa")
     if config.compute_mode.needs_screening:
-        screening = {
-            "w_rpa": "RPA screened Coulomb interaction (Dyson in chi0)",
-            "w_bse": "BSE-screened Coulomb (electron-hole ladder in W)",
-            "w_rpa_resolvent": "RPA screened Coulomb via resolvent route",
+        diag_tag = {
+            "w_rpa": "RPA",
+            "w_bse": "BSE ladder",
+            "w_rpa_resolvent": "RPA resolvent",
         }.get(diagrams, diagrams)
         if getattr(config.screening, "source", "compute") == "bgw_epsmat":
-            screening = "imported BerkeleyGW epsilon projected on zeta (bgw_epsmat)"
-        omega_p = float(getattr(getattr(config, "ppm", None), "omega_p", 0.0) or 0.0) * RYD_TO_EV
-        if is_cd:
-            screening += "; imaginary-axis GL + real-axis residues"
+            screening = "imported BerkeleyGW epsmat"
         else:
-            screening += {
-                "gn_ppm": f"; z = 0, i {omega_p:.2f} eV",
-                "hl_ppm": f"; z = 0, {omega_p:.2f} eV",
-                "cohsex": "; static z = 0",
-                "mpa": "; double-parallel complex MPA grid",
-                "tangential": "; tangential frequency supports & moments M_1, M_3",
-            }.get(mode, "")
+            omega_p = float(getattr(getattr(config, "ppm", None), "omega_p", 0.0) or 0.0) * RYD_TO_EV
+            if is_cd:
+                screening = f"{diag_tag} (contour deformation)"
+            else:
+                suffix = {
+                    "gn_ppm": f"GN-PPM; z = 0, i {omega_p:.2f} eV",
+                    "hl_ppm": f"HL-PPM; z = 0, {omega_p:.2f} eV",
+                    "cohsex": "static z = 0",
+                    "mpa": "double-parallel MPA",
+                    "tangential": "tangential pole model",
+                }.get(mode, mode)
+                screening = f"{diag_tag} ({suffix})"
         rows.append(("screening", screening))
         stored = stored_w0_row(config)
         if stored is not None:
@@ -189,39 +188,39 @@ def method_rows(config) -> list[tuple[str, str]]:
         source = "bgw_eps0mat"
     sys_dim = int(getattr(config, "sys_dim", 3) or 3)
     if sys_dim == 2:
-        quad_desc = "WS polygon Duffy-Gauss (16,24,32)"
+        quad_desc = "WS polygon"
     elif sys_dim == 0:
-        quad_desc = "WS real-space FFT (finite G=0)"
+        quad_desc = "WS FFT"
     else:
         sphere = bool(getattr(config.head, "head_minibz_average", False))
         quad_desc = "Sobol mini-BZ + BT sphere" if sphere else "Sobol mini-BZ"
     if head == "off":
-        head_text = "off (no q->0 cell term; brute-force k-grid convergence)"
+        head_text = "off"
     else:
         if diagrams in ("w_bse", "w_rpa_resolvent"):
-            fold_desc = "micro-reducible resolvent (wings + ladder in H_Gamma)"
+            fold_desc = "micro-reducible resolvent"
         elif config.bispinor and getattr(getattr(config, "bispinor_gw", None), "value", "") == "full_tangential":
-            fold_desc = "direct 4x4 photon Dyson (no local-field wing fold)"
+            fold_desc = "direct 4x4 photon Dyson (no local-field fold)"
         else:
-            fold_desc = "folded local-field wings Y W(Gamma,z) Z/Omega"
+            fold_desc = "local-field folded"
         src_desc = {
-            "s_tensor": "S tensor from dipole.h5",
-            "epshead": "static eps_00 (Ismail-Beigi)",
-            "bgw_eps0mat": "BerkeleyGW eps^-1_00(q0)",
-        }.get(source, f"source {source}")
+            "s_tensor": "dipole.h5",
+            "epshead": "eps0mat",
+            "bgw_eps0mat": "bgw_eps0mat",
+        }.get(source, source)
         if getattr(config.head, "dense_file", None):
-            src_desc += " + dense-k head"
+            src_desc += " + dense-k"
         if mode == "x_only":
-            fmodel = "bare <v>"
+            fmodel = "bare"
         elif mode == "cohsex":
-            fmodel = "static z = 0"
+            fmodel = "static"
         elif mode in ("gn_ppm", "hl_ppm"):
-            fmodel = "1-pole plasmon fit"
+            fmodel = "1-pole PPM"
         elif diagrams in ("w_bse", "w_rpa_resolvent"):
-            fmodel = "certified Hermite-Ritz + GL M_-1"
+            fmodel = "Hermite-Ritz + GL M_-1"
         else:
-            fmodel = "MPA pole fit + 24-pt GL M_-1 pin"
-        head_text = f"{fold_desc}; {src_desc}; {quad_desc}; {fmodel}"
+            fmodel = "MPA + 24-pt GL M_-1 pin"
+        head_text = f"{fold_desc} ({src_desc}; {quad_desc}; {fmodel})"
     overrides = []
     for attr, lbl in (("vhead", "vhead"), ("whead_0freq", "whead(0)"), ("whead_imfreq", "whead(iw)")):
         val = getattr(config.head, attr, None)
@@ -234,50 +233,40 @@ def method_rows(config) -> list[tuple[str, str]]:
         mc_body = bool(getattr(config.head, "mc_average_vcoul_body", True))
         mc_place = str(getattr(config.head, "mc_average_placement", "off") or "off")
         if mc_body:
-            qnz = "3D Sobol mini-BZ avg on argmin|q+G|^2"
-            if mc_place == "bgw":
-                qnz += "; post-Dyson Schur head+wing rescale (BGW parity)"
+            qnz = "3D mini-BZ MC avg" + (", BGW post-Dyson rescale" if mc_place == "bgw" else "")
         else:
-            qnz = "pointwise 3D 8pi/|q+G|^2 (MC body avg off)"
+            qnz = "3D pointwise (MC avg off)"
         rows.append(("q!=0 Coulomb", qnz))
     elif sys_dim == 2:
-        rows.append(("q!=0 Coulomb", "2D Ismail-Beigi truncated pointwise (no q!=0 MC avg)"))
+        rows.append(("q!=0 Coulomb", "2D truncated pointwise"))
     if getattr(getattr(config, "paths", None), "hubbard_input", None):
-        rows.append(("DFT+U", "i[r, V_U] included in velocity & q->0 head"))
+        rows.append(("DFT+U", "Hubbard velocity included"))
     if config.bispinor:
         from .gw_config import (
             bispinor_transverse_terms_stamp,
-            incumbent_bispinor_head_record,
             packed_bare_transverse_route,
             uses_bare_transverse_tangential,
             uses_full_bispinor_tangential,
-            uses_static_photon_response,
         )
-        rows.append(("bispinor", f"four-current GW ({config.bispinor_gw.value}); "
-                                 f"{bispinor_transverse_terms_stamp(config)}"))
         if uses_full_bispinor_tangential(config):
-            pr = "full tangential CC/CT/TC/TT Dyson + sector Sigma"
+            pr = "coupled charge & transverse tangential Dyson"
         elif uses_bare_transverse_tangential(config):
-            pr = "four-spinor CC tangential W + bare TT exchange"
+            pr = "charge-screened W + bare transverse exchange"
         elif config.bispinor_gw.value == "full_static_cohsex":
-            pr = "packed 4x4 static photon Dyson (16 Lorentz blocks)"
+            pr = "coupled 4x4 static photon Dyson"
         else:
             _bare_taken, _ = packed_bare_transverse_route(config)
-            pr = ("bare CC + TT exchange" if mode == "x_only" else
-                  "packed static CC Dyson + bare D_TT" if _bare_taken else
-                  "charge-screened W + bare transverse Sigma^B")
-        rows.append(("photon route", pr))
-        if not uses_static_photon_response(config):
-            _, _head_rec = incumbent_bispinor_head_record(config)
-            rows.append(("photon head", str(_head_rec)))
+            pr = ("bare charge + transverse exchange" if mode == "x_only" else
+                  "static charge Dyson + bare transverse" if _bare_taken else
+                  "charge-screened W + bare transverse exchange")
+        rows.append(("four-current", f"{pr} ({bispinor_transverse_terms_stamp(config)})"))
         from common.bispinor_diag import active_switches
         _diag = active_switches()
         if _diag is not None:
-            rows.append(("bispinor DIAG", _diag + " (not a production run)"))
+            rows.append(("bispinor DIAG", _diag + " (not production)"))
     if sc:
         dsc = bool(config.density_self_consistent)
-        rows.append(("Hartree", "V_H rebuilt from each map's density" if dsc else
-                     "V_H fixed at DFT density (non-self-consistent comparison)"))
+        rows.append(("Hartree", "V_H rebuilt each map" if dsc else "V_H fixed at DFT density"))
         head_update = str(config.sc.head_update)
         rows.append(("q->0 head update", _SC_HEAD_EFFECT.get(head_update, head_update)))
     return rows
@@ -469,11 +458,10 @@ def restart_line(config, tensors_file) -> str:
     """One-line ISDF basis / restart summary for the METHOD block."""
     name = os.path.join("tmp", os.path.basename(str(tensors_file))) if tensors_file else None
     if config.restart:
-        return f"reuse zeta_q,mu(G) and <zeta|V_q|zeta> from {name or 'restart file'}"
-    text = "fresh fit of zeta_q,mu(G) and Coulomb matrix <zeta|V_q|zeta>"
+        return f"reused from {name or 'restart file'}"
     if bool(getattr(config, "write_restart_tensors", False)) and name:
-        text += f"; writes {name}"
-    return text
+        return f"fresh fit (writes {name})"
+    return "fresh fit"
 
 
 def _fmt_mem_gib(n_bytes: float) -> str:
@@ -1273,7 +1261,7 @@ def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
         table_rows.append(("semicore", band_slice(0, n_coarse), c_span))
     tx_skip = int(getattr(meta, "transverse_exchange_skip_bands", 0) or 0) if meta is not None else 0
     if tx_skip > 0:
-        table_rows.append(("TT exch skip", band_slice(0, tx_skip),
+        table_rows.append(("transverse skip", band_slice(0, tx_skip),
                            _window_energy_span(energies_ev, ref_ev, 0, tx_skip)))
     dens_stop = int(getattr(wfn, "physical_density_band_stop", 0) or 0) if wfn is not None else 0
     if material_class == "metal" and dens_stop > int(b.b2):
@@ -1484,7 +1472,7 @@ def lorentz_sector_lines(sigma_lorentz_diag_skn_ry=None,
         if arr is None:
             continue
         ev = np.asarray(arr) * RYD_TO_EV
-        for label, part in zip(("CC", "CT+TC", "TT"), ev):
+        for label, part in zip(("charge", "charge-current", "transverse"), ev):
             a = np.abs(part)
             rows.append((
                 f"{title} ({label})",
@@ -1494,9 +1482,9 @@ def lorentz_sector_lines(sigma_lorentz_diag_skn_ry=None,
     if not rows:
         return []
     return ["", *table_lines(
-        ("Lorentz sector", "max|diag| (eV)", "mean|diag| (eV)"),
+        ("Four-current channel", "max|diag| (eV)", "mean|diag| (eV)"),
         rows,
-        widths=(32, 16, 16),
+        widths=(36, 16, 16),
         align="lrr",
     )]
 
@@ -1986,6 +1974,16 @@ class GWProductionReport(ProductionReport):
             or getattr(getattr(config, "sc", None), "force_distributed_eigh", False)
         )
         mode_val = getattr(getattr(config, "compute_mode", None), "value", "tangential")
+        stream_samples = 0
+        if str(mode_val) == "tangential":
+            rec = getattr(meta, "tangential_recipe", None) or {}
+            n_s_est = len(rec.get("fit_ids", ())) + len(rec.get("held_ids", ()))
+            if n_s_est <= 0:
+                n_s_est = 24
+            # Disk bank streams whenever the whole sample bank does not comfortably fit in device memory.
+            bank_per_rank = float(2 * n_s_est * nq_irr * 16 * n_mu * n_mu) / max(1, px * py)
+            if budget > 0.0 and bank_per_rank > 0.35 * budget:
+                stream_samples = int(n_s_est)
         plan = build_gw_memory_plan(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
@@ -1995,7 +1993,7 @@ class GWProductionReport(ProductionReport):
             force_distributed_qp=force_dist_qp, compute_mode=str(mode_val),
             bispinor=bool(getattr(config, "bispinor", False)),
             n_mu_t=n_mu_t, sys_dim=int(getattr(config, "sys_dim", 3) or 3),
-            n_parent=n_par,
+            n_parent=n_par, streamed_bank_samples=stream_samples,
         )
         self.memory_plan(plan)
         planned = [

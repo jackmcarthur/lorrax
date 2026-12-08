@@ -255,29 +255,27 @@ def bse_method_rows(args) -> list[tuple[str, str]]:
     kernel_name = getattr(args, "kernel_name", "singlet") if include_w else "local_fields"
     kernel_label = str(getattr(args, "kernel_label", "") or "").strip()
     formalism = (
-        ("Tamm-Dancoff BSE (H = D + V - W)" if include_w else "Tamm-Dancoff RPA / local fields (D + V)")
+        ("Tamm-Dancoff BSE" if include_w else "Tamm-Dancoff RPA")
         if use_tda else
-        ("full resonant-antiresonant BSE (K = [[A, B], [B*, A*]])"
-         if include_w else "full RPA / local fields (K without W)")
+        ("full resonant-antiresonant BSE" if include_w else "full RPA")
     )
-    kernel_desc = kernel_name if not kernel_label else f"{kernel_name} ({kernel_label})"
+    kernel_desc = kernel_name
     if use_tda:
-        solver_desc = f"Davidson ({getattr(args, 'davidson_precond', 'exact')} diagonal, trial-stack matvec)"
+        solver_desc = f"Davidson ({getattr(args, 'davidson_precond', 'exact')} diagonal)"
     elif full_solver == "davidson":
         solver_desc = (
-            f"structure-preserving Davidson ({getattr(args, 'davidson_precond', 'exact')} "
-            "paired diagonal)"
+            f"structure-preserving Davidson ({getattr(args, 'davidson_precond', 'exact')} diagonal)"
         )
     else:
-        solver_desc = "dense structure-preserving eigh (assembled A, B)"
+        solver_desc = "dense structure-preserving eigh"
     qp_rot = getattr(args, "qp_rotations", None)
     eqp = getattr(args, "eqp", None)
     if qp_rot:
         energies_desc = f"QP-rotated basis ({os.path.basename(str(qp_rot))})"
     elif eqp:
-        energies_desc = f"diagonal QP energies ({os.path.basename(str(eqp))})"
+        energies_desc = f"QP energies ({os.path.basename(str(eqp))})"
     else:
-        energies_desc = "mean-field (DFT) eigenvalues"
+        energies_desc = "DFT eigenvalues"
     rows = [
         ("formalism", formalism),
         ("kernel", kernel_desc),
@@ -367,14 +365,14 @@ def exb_method_rows(args, *, qpath_summary: str) -> list[tuple[str, str]]:
     full_bse = bool(getattr(args, "full_bse", False))
     full_solver = str(getattr(args, "full_solver", "davidson"))
     formalism = (
-        "finite-Q full BSE (K(Q) = [[A(Q), B(Q)], [B(Q)^H, A(-Q)*]]; nonanalytic Q->0)"
-        if full_bse else "finite-Q Tamm-Dancoff BSE (H(Q) = D_Q + V_Q - W; nonanalytic Q->0)"
+        "finite-Q full BSE (nonanalytic Q->0)"
+        if full_bse else "finite-Q Tamm-Dancoff BSE (nonanalytic Q->0)"
     )
     vq_mode = str(getattr(args, "vq_mode", "interp"))
     exch_desc = {
-        "interp": "arbitrary-Q interpolation (exact Gamma tile)",
-        "refit": f"per-Q ISDF refit (window: {getattr(args, 'refit_window', 'zeta')})",
-        "ongrid": "exact stored V_qmunu tiles on coarse grid",
+        "interp": "arbitrary-Q interpolation (exact Gamma)",
+        "refit": f"per-Q ISDF refit ({getattr(args, 'refit_window', 'zeta')} window)",
+        "ongrid": "stored coarse-grid V_q",
     }.get(vq_mode, vq_mode)
     if full_bse and full_solver == "dense":
         solver_desc = "dense structure-preserving eigh per Q"
@@ -389,10 +387,10 @@ def exb_method_rows(args, *, qpath_summary: str) -> list[tuple[str, str]]:
             f"tol {float(args.davidson_tol_mev):g} meV)"
         )
     w_coarse = getattr(args, "w_coarse_grid", None)
-    direct_desc = (f"coarse {w_coarse} -> densified W_R" if w_coarse else "native BSE k-grid W_R")
+    direct_desc = (f"densified from coarse {w_coarse}" if w_coarse else "native k-grid W_R")
     eqp = getattr(args, "eqp", None)
-    energies_desc = (f"diagonal QP energies ({os.path.basename(str(eqp))})" if eqp
-                     else "mean-field (DFT) eigenvalues")
+    energies_desc = (f"QP energies ({os.path.basename(str(eqp))})" if eqp
+                     else "DFT eigenvalues")
     return [
         ("formalism", formalism),
         ("Q-path", qpath_summary),

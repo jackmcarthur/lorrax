@@ -94,6 +94,9 @@ class MapFacts:
     mu_ev: float | None = None
     dmu_ev: float | None = None
     head_summary: str | None = None
+    head_velocity_shares: str | None = None
+    tail_scissor_summary: str | None = None
+    map_gain: float | None = None
     vh_rebuilt: bool = False
 
 
@@ -232,6 +235,14 @@ def map_result_rows(facts: MapFacts) -> list[tuple[str, str]]:
         rows.append(("gap", f"{_ev(facts.gap_ev)} eV"))
     if facts.head_summary:
         rows.append(("q->0 head", str(facts.head_summary)))
+    if facts.head_velocity_shares:
+        rows.append(("head velocity", str(facts.head_velocity_shares)))
+    if facts.tail_scissor_summary:
+        rows.append(("tail scissor", str(facts.tail_scissor_summary)))
+    if facts.map_gain is not None:
+        g_val = float(facts.map_gain)
+        g_tag = "contracting" if g_val < 1.0 else "amplifying"
+        rows.append(("map gain", f"{g_val:.3f} (max|dSigma|/max|dE_in|; {g_tag})"))
     if facts.changes:
         rows.append(("changes", "; ".join(facts.changes.values())))
     if facts.wall_s is not None:

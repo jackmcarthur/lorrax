@@ -113,5 +113,5 @@ def test_report_row_names_both_stored_w(tmp_path):
                         "number_bands = 30\nnval = 4\nncond = 4\n")
         return LorraxConfig.from_input_file(str(path), resolve_hardware=False,
                                            runtime_platform="cpu", print_fn=lambda *_a: None)
-    assert "stored beside it (W0_ladder_qmunu)" in stored_w0_row(config("cohsex"))
-    assert "not stored on this route" in stored_w0_row(config("tangential"))
+    assert "W0_ladder_qmunu" in stored_w0_row(config("cohsex"))
+    assert "not stored on pole route" in stored_w0_row(config("tangential"))

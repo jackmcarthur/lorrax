@@ -297,6 +297,14 @@ def _preview_lanczos(
     stability_rows = ()
     if full_davidson:
         stopped, stability_rows = _full_davidson_report()
+    elif not tda:
+        from .bse_nontda import LAST_DENSE as _dense_snap
+        if _dense_snap:
+            stability_rows = ((
+                "stability",
+                f"positive definite (dense {_dense_snap['route']}); "
+                f"symplectic residual max|X^H X - Y^H Y - I| = {float(_dense_snap['symplectic_residual']):.2e}",
+            ),)
     eigenvalues_host = jax.device_get(eigenvalues).real
     if eigenvalues_host.size:
         s1_ev = float(eigenvalues_host[0]) * RYD_TO_EV

@@ -545,10 +545,20 @@ def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
     for plan in plans:
         lines = mp.memory_plan_lines(plan, verbose=False)
         assert 3 <= len(lines) <= 15, f"{plan.driver}: {len(lines)} lines"
-        assert any("Est Peak" in ln for ln in lines)
+        txt = "\n".join(lines)
+        assert "Est Peak" in txt and "% Budget" in txt and "Main Allocation" in txt
+        assert "O(1)" not in txt and "O(sqrt(P))" not in txt
         assert all(len(ln) <= blocks.WIDTH for ln in lines)
 
-    # 2. METHOD accurately distinguishes MPA, CD, and tangential + describes head & q!=0.
+    # Streamed scratch disk line appears when tangential bank streams to disk.
+    gw_disk = mp.build_gw_memory_plan(
+        nk=64, nq_irr=10, nb_sigma=32, nb_chi=200, n_mu=4000, nspinor=2,
+        mesh_shape=(2, 2), budget_bytes=31.47e9, streamed_bank_samples=24,
+    )
+    gw_disk_txt = "\n".join(mp.memory_plan_lines(gw_disk, verbose=False))
+    assert "scratch disk" in gw_disk_txt and "streamed chi0/W bank" in gw_disk_txt
+
+    # 2. METHOD is terse QE-style, accurately distinguishes MPA/CD/tangential, and drops CC/TT jargon.
     def _mk_cfg(mode_v, freq_int="pole_model", sys_dim=3, diagrams="w_rpa"):
         return types.SimpleNamespace(
             compute_mode=types.SimpleNamespace(value=mode_v, needs_screening=(mode_v != "x_only"), is_pole_route=True),
@@ -567,14 +577,21 @@ def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
         )
 
     mpa_m = dict(method_rows(_mk_cfg("mpa")))
-    assert "double-parallel complex MPA grid" in mpa_m["screening"]
+    assert mpa_m["QP Hamiltonian"] == "Hermitianized full-matrix H(QP)"
+    assert "double-parallel MPA" in mpa_m["screening"]
     assert "tangential" not in mpa_m["screening"]
-    assert "3D Sobol mini-BZ avg" in mpa_m["q!=0 Coulomb"]
+    assert "3D mini-BZ MC avg" in mpa_m["q!=0 Coulomb"]
     cd_m = dict(method_rows(_mk_cfg("mpa", freq_int="contour_deformation")))
-    assert "contour deformation" in cd_m["self-energy"] and "tangential" not in cd_m["screening"]
+    assert "contour-deformation" in cd_m["calculation"] and "tangential" not in cd_m["screening"]
     lad_m = dict(method_rows(_mk_cfg("tangential", sys_dim=2, diagrams="w_bse")))
     assert "micro-reducible resolvent" in lad_m["q->0 head"]
-    assert "WS polygon Duffy-Gauss" in lad_m["q->0 head"]
+    assert "WS polygon" in lad_m["q->0 head"]
+
+    # Four-current table uses plain physics labels, never CC/CT+TC/TT.
+    from gw.production_report import lorentz_sector_lines
+    lor_txt = "\n".join(lorentz_sector_lines(sigma_lorentz_diag_skn_ry=np.ones((3, 2, 4)) * 0.01))
+    assert "charge" in lor_txt and "charge-current" in lor_txt and "transverse" in lor_txt
+    assert "(CC)" not in lor_txt and "(TT)" not in lor_txt
 
     # 3. BAND WINDOWS clips padded zeta_ranges to b4_logical and reports requested val when b1 > 0.
     bs = types.SimpleNamespace(b0=0, b1=10, b2=20, b3=30, b4=104, b4_logical=100, b4_chi=104, b4_sigma=104)
@@ -594,11 +611,17 @@ def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
     ))
     assert "S1 bandwidth" in exb_res and "refit check" not in exb_res and "widened from 6v x 6c" in exb_res
 
-    # 5. SC convergence uses 'protected (QP) bands' + ||f|| meV; kin_ion uses 'IBZ k' (no 'star-wedge').
+    # 5. SC convergence uses 'protected (QP) bands' + ||f|| meV + map velocity/scissor/gain; kin_ion uses 'IBZ k'.
     run = sc_report.SCRun()
     mf = run.map(1)
     mf.input = "DFT states"; mf.max_abs_ev = 0.01; mf.rms_ev = 0.004; mf.cutoff_ev = 0.005
     mf.n_bands = 16; mf.gap_ev = 2.5; mf.wall_s = 10.0; mf.matrix_residual_mev = 12.5
+    mf.head_velocity_shares = "p 81.4%, V_NL 14.2%, Sigma 4.4%; link bound 1.18e-03"
+    mf.tail_scissor_summary = "beta = +0.620 eV (alpha = 1.000, 16 bands, RMSE 18.4 meV)"
+    mf.map_gain = 0.214
+    mrows = dict(sc_report.map_result_rows(mf))
+    assert "p 81.4%" in mrows["head velocity"] and "beta = +0.620 eV" in mrows["tail scissor"]
+    assert "contracting" in mrows["map gain"]
     sc_txt = "\n".join(v for _, v in sc_report.convergence_lines(run))
     assert "protected (QP) bands" in sc_txt and "non-scissored" not in sc_txt and "||f|| meV" in sc_txt
     ki_txt = "\n".join(f"{k} {v}" for k, v in kin_ion_result_rows(

@@ -11,7 +11,7 @@ from jax import shard_map
 
 from common import rank_criterion
 from common import spectral_closure
-from common.log import get_logger, message as log_message, record
+from common.log import block, get_logger, message as log_message, record
 from runtime.padding import solve_at_logical
 # Face-layout CCT: the (s,mu) GEMM-seam merge/split the
 # two-face carrier and the face G-build already use.  ``common/`` layer,
@@ -1108,6 +1108,18 @@ def _report_the_cut(figures, *, where: str, kappa_certified, rcond: float) -> No
                     found=("retained rank/q", f"{n_pre} closes at {n_post}")))
     if "certify" in figures:
         kappa, n_drop, dropped_w, over = figures["certify"]
+        k_arr = np.asarray(kappa, dtype=np.float64)
+        d_arr = np.asarray(n_drop, dtype=np.int64)
+        w_arr = np.asarray(dropped_w, dtype=np.float64)
+        k_max = float(np.nanmax(k_arr)) if k_arr.size else 0.0
+        d_max = int(np.max(d_arr)) if d_arr.size else 0
+        w_max = float(np.nanmax(w_arr)) if w_arr.size else 0.0
+        status = "WARN" if np.any(over) else "PASS"
+        log.info(
+            f"max kappa_eff = {k_max:.2e}, discarded weight = {w_max:.2e}, "
+            f"max dropped = {d_max}/q (rcond {float(rcond):.1e}) [{status}]",
+            extra=block("detail", label="zeta Gram"),
+        )
         if np.any(over):
             kcert = ("uncertified" if kappa_certified is None
                      else f"{float(kappa_certified):.3e}")
