@@ -327,13 +327,16 @@ def read_kchunk_union_sharded(
     """Return ``reader(dst, offsets, counts_local) -> (array, done)`` for a
     disjoint ascending-order union read via ``H5S_SELECT_OR``.
     """
-    ds_id = _open_dataset_memo(int(fh), str(ds_name), mesh)
     n, ndim = int(n_kchunk), len(per_rank_file_shape)
+    if len(file_global_shape) != ndim:
+        raise ValueError(
+            f"file_global_shape ndim {len(file_global_shape)} != "
+            f"per_rank_file_shape ndim {ndim}")
+    del dtype
+    ds_id = _open_dataset_memo(int(fh), str(ds_name), mesh)
     inner = _read_kchunk_union_sharded_cached(
         n_kchunk=n, kchunk_axis=int(kchunk_axis),
-        file_global_shape=tuple(int(s) for s in file_global_shape),
         per_rank_file_shape=tuple(int(s) for s in per_rank_file_shape),
-        dtype=jnp.dtype(dtype),
         mesh=mesh, file_partition_spec=file_partition_spec,
     )
     platform = _platform_for_mesh(mesh)
@@ -370,20 +373,13 @@ def _read_kchunk_union_sharded_cached(
     *,
     n_kchunk: int,
     kchunk_axis: int,
-    file_global_shape: tuple,
     per_rank_file_shape: tuple,
-    dtype,
     mesh: Mesh,
     file_partition_spec: P,
 ) -> Callable[[jax.Array], tuple[jax.Array, jax.Array]]:
     ndim_file = len(per_rank_file_shape)
-    if len(file_global_shape) != ndim_file:
-        raise ValueError(
-            f"file_global_shape ndim {len(file_global_shape)} != "
-            f"per_rank_file_shape ndim {ndim_file}")
     if not (0 <= kchunk_axis <= ndim_file):
         raise ValueError(f"kchunk_axis {kchunk_axis} must be in [0, {ndim_file}]")
-    del dtype
     p, q = int(mesh.shape["x"]), int(mesh.shape["y"])
     axis_count_per_dim, axis_flat = _encode_sharding_axes(
         mesh, file_partition_spec, ndim_file)

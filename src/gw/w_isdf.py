@@ -203,8 +203,16 @@ def _charge_window_kconv(mesh_xy, kgrid, plan, rows, *, n_out=1, complete=False)
             from symmetry_maps import device_load_tables
             arrays = tuple(device_load_tables(base, mesh_xy))
         hit = kconv, arrays
-        while len(_CHARGE_KCONV) >= 4:
-            _CHARGE_KCONV.pop(next(iter(_CHARGE_KCONV)))
+        # Up to 4 (rows, n_out, complete) variants for one active (mesh, plan)
+        # share one set of placed tables; cross-plan turnover caps at 2 entries
+        # so retired plans promptly release device tables.
+        same_plan = all(k[0] is mesh_xy and k[1] is plan for k in _CHARGE_KCONV)
+        if same_plan:
+            while len(_CHARGE_KCONV) >= 4:
+                _CHARGE_KCONV.pop(next(iter(_CHARGE_KCONV)))
+        else:
+            while len(_CHARGE_KCONV) >= 2:
+                _CHARGE_KCONV.pop(next(iter(_CHARGE_KCONV)))
         _CHARGE_KCONV[key] = hit
         _release_evicted_programs()
     return hit
@@ -2757,17 +2765,6 @@ def compute_chi0_matsubara(wfns, meta, mesh_xy, *, occupation_state, nu_indices,
         device_put_process_local_cached(np.asarray(beta, dtype=np.float64), rep),
         device_put_process_local_cached(np.asarray(mu, dtype=np.float64), rep))
     return values[0] if n_out == 1 else values
-
-
-def compute_no_pair_dirac_current_block(
-    wfns_left, wfns_right, quad, meta, mesh_xy, *,
-    vertex_left: int, vertex_right: int, energy_reference=0.0,
-):
-    """Return one paramagnetic no-pair block without a Ward contact."""
-    return compute_no_pair_dirac_current_blocks(
-        wfns_left, wfns_right, quad, meta, mesh_xy,
-        vertex_pairs=((vertex_left, vertex_right),),
-        energy_reference=energy_reference)[0]
 
 
 def _require_current_chi_endpoints(wfns_left, wfns_right):

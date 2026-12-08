@@ -368,6 +368,20 @@ def _cd_jit(fn, mesh_xy, spec, static_argnums=(), donate_argnums=()):
 def _fn_place(a): return a
 def _fn_zeros(shape, dtype): return jnp.zeros(shape, dtype)
 def _fn_slice_axis(a, lo, w, axis): return jax.lax.dynamic_slice_in_dim(a, lo, w, axis=axis)
+def _fn_slice_pad_band(a, lo, length, pad):
+    sl = jax.lax.dynamic_slice_in_dim(a, lo, length, axis=1)
+    return jnp.pad(sl, ((0, 0), (0, pad), (0, 0), (0, 0))) if pad else sl
+def _fn_to_qz_face(chi4, nq_irr_, n_):
+    return jnp.swapaxes(chi4, 0, 1).reshape((nq_irr_ * chi4.shape[0], n_, n_))
+def _fn_roots_qz_face(h, nz_, nq_irr_, n_):
+    return jnp.broadcast_to(h[:, None, :, :], (nq_irr_, nz_, n_, n_)).reshape((nq_irr_ * nz_, n_, n_))
+def _fn_wedge_from_face4(flat, slot_idx, nz_, nq_irr_, n_, mesh_xy):
+    face4 = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    mid4 = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+    w = jnp.swapaxes(flat.reshape((nq_irr_, nz_, n_, n_)), 0, 1)
+    w = jnp.take(w, slot_idx, axis=1)
+    w = jax.lax.with_sharding_constraint(w, face4)
+    return jax.lax.with_sharding_constraint(w, mid4)
 def _fn_slice_bounds(a, axis, start, stop): return a[(slice(None),) * axis + (slice(start, stop),)]
 def _fn_concat0(a, b): return jnp.concatenate([a, b], axis=0)
 def _fn_stack0(*arrays): return jnp.stack(arrays)
@@ -431,6 +445,59 @@ def _fn_take_z(flat, nz_, iz, nq_irr, n):
     return jax.lax.dynamic_index_in_dim(live.reshape((nq_irr, nz_, n, n)), iz, axis=1, keepdims=False)
 
 
+def _fn_wedge_from_flat(flat, slot_idx, nz_, nq_irr, n):
+    live = flat if int(flat.shape[0]) == nq_irr * nz_ else flat[:nq_irr * nz_]
+    w = jnp.swapaxes(live.reshape((nq_irr, nz_, n, n)), 0, 1)
+    return jnp.take(w, slot_idx, axis=1)
+
+
+def _fn_wedge_from_face3(a, slot_idx, mesh_xy):
+    face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
+    mid3 = NamedSharding(mesh_xy, P("x", None, "y"))
+    a = jnp.take(a, slot_idx, axis=0)
+    a = jax.lax.with_sharding_constraint(a, face3)
+    return jax.lax.with_sharding_constraint(a, mid3)
+
+
+def _build_wedge_star_schedule(irr_idx_q, sym_idx_q, nq_irr, nk, ndev):
+    """LPT-balance irreducible q-wedge stars across ``ndev`` ranks.
+
+    Each wedge parent ``p`` is owned by one rank (stored at local index
+    ``ip in [0, n_p_loc)`` of ``W_irr``); that rank contracts every full-BZ
+    ``q`` in ``star(p)`` directly against ``W_irr[:, ip]`` using the exact
+    adjoint pullback of ``rho``, with zero per-frequency ``W`` unfolding.
+    """
+    irr = np.asarray(irr_idx_q, dtype=np.int64)
+    sym_q = np.asarray(sym_idx_q, dtype=np.int64)
+    stars = [np.flatnonzero(irr == p) for p in range(int(nq_irr))]
+    order = sorted(range(int(nq_irr)), key=lambda p: (-int(stars[p].size), p))
+    rank_parents = [[] for _ in range(int(ndev))]
+    load = [0] * int(ndev)
+    for p in order:
+        r = min(range(int(ndev)), key=lambda idx: (load[idx], len(rank_parents[idx]), idx))
+        rank_parents[r].append(p)
+        load[r] += int(stars[p].size)
+    n_p_loc = max(1, max(len(rp) for rp in rank_parents))
+    nq_irr_pad = int(ndev) * n_p_loc
+    slot_to_pirr = np.zeros(nq_irr_pad, dtype=np.int32)
+    m_loc = max(1, max(load))
+    star_q = np.zeros((int(ndev), m_loc), dtype=np.int32)
+    star_ip = np.zeros((int(ndev), m_loc), dtype=np.int32)
+    star_sym = np.zeros((int(ndev), m_loc), dtype=np.int32)
+    star_valid = np.zeros((int(ndev), m_loc), dtype=np.float64)
+    for r in range(int(ndev)):
+        j = 0
+        for ip, p in enumerate(rank_parents[r]):
+            slot_to_pirr[r * n_p_loc + ip] = p
+            for q in stars[p]:
+                star_q[r, j] = int(q)
+                star_ip[r, j] = ip
+                star_sym[r, j] = int(sym_q[q])
+                star_valid[r, j] = 1.0
+                j += 1
+    return slot_to_pirr, star_q, star_ip, star_sym, star_valid, n_p_loc, m_loc
+
+
 def _fn_fd9_slope(chi_e, z_core, h_ry):
     nz_ = chi_e.shape[0] - 2 * GH
     dz = sum(FD9[m + 4] * chi_e[GH + m: GH + m + nz_] for m in (-4, -3, -2, -1, 1, 2, 3, 4)) / h_ry
@@ -482,12 +549,20 @@ def _write_ledger_csv(path, ledger):
 # ------------------------------------------------------------------------------- pair-basis kernels
 #: Keys of the per-rank pair slabs in the table dict T (:func:`pair_psi_slabs`): q-sharded like W.
 #: Every other table is replicated.
-PAIR_SLAB_KEYS = ("psi_q", "psi_nq")
+PAIR_SLAB_KEYS = ("psi_q", "psi_nq", "star_q", "star_ip", "star_sym", "star_valid")
 
 
-def table_specs(T, axes=("x", "y")):
-    """shard_map specs of the table dict T: the pair slabs on the q axis, every other table replicated."""
-    return {key: (P(axes) if key in PAIR_SLAB_KEYS else P()) for key in T}
+def table_specs(T, axes=("x", "y"), *, psi_par_sharded: bool = False):
+    """shard_map specs of the table dict T: pair slabs on q, optional 2D-sharded psi_par, rest replicated."""
+    out = {}
+    for key in T:
+        if key in PAIR_SLAB_KEYS:
+            out[key] = P(axes)
+        elif key == "psi_par" and psi_par_sharded:
+            out[key] = P(None, "x", None, "y")
+        else:
+            out[key] = P()
+    return out
 
 
 def pair_rows(T, q, psi_rows, lo=0, width=None, bands=None):
@@ -556,13 +631,19 @@ def derivative_x(T, x):
 
 
 def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile=None, own0=0,
-                              shard_acc=False, acc_pad=0):
-    """The four q-parallel CD kernels (jitted shard_maps; pair slabs q-sharded).
+                              shard_acc=False, acc_pad=0, wedge=False,
+                              k_unfold=False, n_k_spatial=0, q_unfold=False, n_q_spatial=0,
+                              psi_par_sharded=False):
+    """The four q-parallel CD kernels (jitted shard_maps; pair slabs or wedge stars q-sharded).
 
     sigma_x(V [nq_pad, n, n] q-par, acc [kw, m, m], T)                     -> acc + Sigma_x
     imag(W [nz, nq_pad, n, n] q-par, u [nz], w [nz], acc [E,kw,m,m], own [kw,m], T) -> (acc', own')
     real(W, dW, z [nz], node0, acc, own, T, bands, negative)                -> (acc', own')
     anchor(W0, dW0 [nq_pad, n, n] at z = i eta, acc, own, T)                -> (acc', own')
+    When ``wedge=True``, ``W`` / ``dW`` / ``V`` stay on the irreducible q-wedge
+    (``nq_irr_pad``), ``T["psi_par"]`` stays on irreducible parent k
+    (``n_src``), and each rank contracts its LPT-balanced star entries directly
+    via on-the-fly ``kw``-row WFN unfolding and exact adjoint pullback of ``rho``.
     When ``shard_acc=True``, the 4-D ``acc`` accumulator lives at
     ``P(None, None, 'x', 'y')`` (padded on the last two band axes by ``acc_pad``
     so each axis divides ``px``/``py``) and optional 3-D ``dacc`` lives at
@@ -575,8 +656,15 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
     tile = int(band_tile) if band_tile else None
     shard_acc = bool(shard_acc)
     acc_pad = int(acc_pad) if shard_acc else 0
+    wedge = bool(wedge)
+    k_unfold = bool(k_unfold) if wedge else False
+    n_k_spatial = int(n_k_spatial) if k_unfold else 0
+    q_unfold = bool(q_unfold) if wedge else False
+    n_q_spatial = int(n_q_spatial) if q_unfold else 0
+    psi_par_sharded = bool(psi_par_sharded) if wedge else False
     key = (mesh_xy, int(nk), int(nq_loc), float(eta), float(h_ry),
-           tuple(float(b) for b in beta), tile, int(own0), shard_acc, acc_pad)
+           tuple(float(b) for b in beta), tile, int(own0), shard_acc, acc_pad,
+           wedge, k_unfold, n_k_spatial, q_unfold, n_q_spatial, psi_par_sharded)
     hit = _CONTRACTION_KERNELS.get(key)
     if hit is not None:
         return hit
@@ -625,30 +713,206 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
     def masked(accs, v):
         return tuple(v * a for a in accs)
 
+    def _gather_psi_par(T, k_rows, lo=0, width=None, bands=None):
+        """Fetch ``psi_par`` rows for one tile or residue table without replicating all of ``psi_par``.
+
+        When ``psi_par_sharded=True``, ``T["psi_par"]`` lives at ``P(None, 'x', None, 'y')``
+        (``O(1/P)`` per rank).  Because each rank processes distinct ``q`` (hence distinct
+        ``k_rows`` and ``bands``), ``'y'`` centroids are gathered via a ``py``-step ``ppermute``
+        ring (never mixing distinct ranks' rows), and residue band tables use a ``px x py``
+        systolic ``ppermute`` ring so rank HBM stays ``O(1/P)`` for ``psi_par``.
+        """
+        psi_loc = T["psi_par"]
+        if not psi_par_sharded:
+            if bands is None:
+                src_b = psi_loc if width is None else jax.lax.dynamic_slice_in_dim(psi_loc, lo, width, axis=1)
+                return src_b[k_rows]
+            return psi_loc[k_rows[:, None], bands]
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        rx, ry = jax.lax.axis_index("x"), jax.lax.axis_index("y")
+        L_loc, ns, M_loc = psi_loc.shape[1], psi_loc.shape[2], psi_loc.shape[3]
+        perm_x = tuple((i, (i + 1) % px) for i in range(px))
+        perm_y = tuple((i, (i + 1) % py) for i in range(py))
+        if bands is None:
+            w_eff = int(T["enk"].shape[1]) if width is None else int(width)
+            b_idx = lo + jnp.arange(w_eff, dtype=jnp.int32)
+            lo_own = rx * L_loc
+            mine = (b_idx >= lo_own) & (b_idx < lo_own + L_loc)
+            loc_b = jnp.where(mine, b_idx - lo_own, jnp.int32(0))
+            part = jnp.where(mine[None, :, None, None], psi_loc[:, loc_b, :, :],
+                             jnp.zeros((), dtype=psi_loc.dtype))
+            src_b_y = ordered_psum(part, "x") if px > 1 else part
+            if py == 1:
+                return src_b_y[k_rows]
+            out0 = jnp.zeros((k_rows.shape[0], w_eff, ns, py * M_loc), dtype=psi_loc.dtype)
+
+            def _ring_y(carry, sy):
+                cur_y, out = carry
+                owner_y = (ry - sy) % py
+                out = jax.lax.dynamic_update_slice_in_dim(
+                    out, cur_y[k_rows], owner_y * M_loc, axis=3)
+                return (jax.lax.ppermute(cur_y, "y", perm_y), out), None
+
+            (_, out), _ = jax.lax.scan(
+                _ring_y, (src_b_y, out0), jnp.arange(py, dtype=jnp.int32), unroll=1)
+            return out
+
+        def _gather_x_slice(cur_par):
+            if px == 1:
+                return cur_par, cur_par[k_rows[:, None], bands]
+            acc0 = jnp.zeros((k_rows.shape[0], bands.shape[1], ns, M_loc), dtype=psi_loc.dtype)
+
+            def _ring_x(carry, sx):
+                cur, acc_y = carry
+                owner_x = (rx - sx) % px
+                lo_own = owner_x * L_loc
+                mine = (bands >= lo_own) & (bands < lo_own + L_loc)
+                loc_b = jnp.where(mine, bands - lo_own, jnp.int32(0))
+                picked = cur[k_rows[:, None], loc_b]
+                acc_y = jnp.where(mine[:, :, None, None], picked, acc_y)
+                return (jax.lax.ppermute(cur, "x", perm_x), acc_y), None
+
+            (cur_back, raw_y), _ = jax.lax.scan(
+                _ring_x, (cur_par, acc0), jnp.arange(px, dtype=jnp.int32), unroll=1)
+            return cur_back, raw_y
+
+        if py == 1:
+            return _gather_x_slice(psi_loc)[1]
+        out0 = jnp.zeros((k_rows.shape[0], bands.shape[1], ns, py * M_loc), dtype=psi_loc.dtype)
+
+        def _ring_xy(carry, sy):
+            cur_par, out = carry
+            owner_y = (ry - sy) % py
+            cur_back, raw_y = _gather_x_slice(cur_par)
+            out = jax.lax.dynamic_update_slice_in_dim(out, raw_y, owner_y * M_loc, axis=3)
+            return (jax.lax.ppermute(cur_back, "y", perm_y), out), None
+
+        (_, out), _ = jax.lax.scan(
+            _ring_xy, (psi_loc, out0), jnp.arange(py, dtype=jnp.int32), unroll=1)
+        return out
+
+    def pair_rows_wedge(T, q, lo=0, width=None, bands=None):
+        rows = T["KMQ"][q][T["kw"]]
+        if k_unfold:
+            irr_r = T["k_irr_idx"][rows]
+            sym_r = T["k_sym_idx"][rows]
+            raw_l = _gather_psi_par(T, irr_r, lo=lo, width=width, bands=bands)
+            if bands is None:
+                e, f = T["enk"][rows], T["f"][rows]
+                if width is not None:
+                    e, f = (jax.lax.dynamic_slice_in_dim(a, lo, width, axis=1) for a in (e, f))
+            else:
+                e, f = (T[k][rows[:, None], bands] for k in ("enk", "f"))
+            perm_r = T["k_sym_perm"][sym_r]
+            L_r = T["k_L_table"][sym_r]
+            k_r = T["k_parent_frac"][irr_r]
+            phase_r = jnp.exp(2j * jnp.pi * jnp.einsum(
+                "ki,kmi->km", k_r, L_r).astype(jnp.complex128))
+            psi_l = jnp.take_along_axis(raw_l, perm_r[:, None, None, :], axis=3)
+            psi_l = psi_l * phase_r[:, None, None, :]
+            trs_r = (sym_r >= n_k_spatial)[:, None, None, None]
+            psi_l = jnp.where(trs_r, jnp.conj(psi_l), psi_l)
+            U_r = T["k_spin_full"][rows]
+            if int(psi_l.shape[2]) == 1:
+                psi_l = psi_l * U_r[:, 0, 0][:, None, None, None]
+            else:
+                psi_l = jnp.einsum("kac,klcu->klau", U_r, psi_l)
+        else:
+            psi_l = _gather_psi_par(T, rows, lo=lo, width=width, bands=bands)
+            if bands is None:
+                e, f = T["enk"][rows], T["f"][rows]
+                if width is not None:
+                    e, f = (jax.lax.dynamic_slice_in_dim(a, lo, width, axis=1) for a in (e, f))
+            else:
+                e, f = (T[k][rows[:, None], bands] for k in ("enk", "f"))
+        rho = jnp.einsum("klsu,kmsu->kmlu", jnp.conj(psi_l), T["psi_M"])
+        x = T["omega"][None, :, None] - e[:, None, :]
+        x_own = T["eps_own"][:, :, None] - e[:, None, :]
+        return rho, x, x_own, f
+
+    def pullback_rho(T, rho, g, s, neg):
+        if not q_unfold:
+            return rho, jnp.bool_(neg)
+        trs = s >= n_q_spatial
+        use_T = trs ^ jnp.bool_(neg)
+        alpha_inv = T["q_perm_inv"][s]
+        q_p = T["q_irr_frac"][T["q_irr_idx"][g]]
+        L_inv = T["q_L_inv"][s]
+        phi_inv = jnp.exp(2j * jnp.pi * jnp.einsum(
+            "i,ai->a", q_p, L_inv).astype(jnp.complex128))
+        phase_use = jnp.where(use_T, phi_inv, jnp.conj(phi_inv))
+        rho_tilde = jnp.take(rho, alpha_inv, axis=-1) * phase_use[None, None, None, :]
+        return rho_tilde, use_T
+
+    def contract_op(rho_t, op, use_T):
+        return contract(rho_t, jnp.where(use_T, op.T, op), nk)
+
     def cd_sigma_x(V, acc, T):
-        def over_q(s, iq):
-            g = q0() + iq
+        if not wedge:
+            def over_q(s, iq):
+                g = q0() + iq
+
+                def band_tile_(lo, width):
+                    rho, _, _, f = pair_rows(T, g, T["psi_q"][iq], lo, width)
+                    return jnp.einsum("kmnl,kl->kmn", contract(rho, V[iq], nk), f)
+                part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, jnp.zeros_like(acc))
+                return s + T["qvalid"][g] * part, None
+            inc, _ = jax.lax.scan(over_q, jnp.zeros_like(acc), jnp.arange(nq_loc), unroll=1)
+            return psum_add(acc, inc)
+
+        sq, sip, ss, sv = T["star_q"][0], T["star_ip"][0], T["star_sym"][0], T["star_valid"][0]
+
+        def over_star(s_acc, item):
+            g, ip, sym_q, valid = item
 
             def band_tile_(lo, width):
-                rho, _, _, f = pair_rows(T, g, T["psi_q"][iq], lo, width)
-                return jnp.einsum("kmnl,kl->kmn", contract(rho, V[iq], nk), f)
-            part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, jnp.zeros_like(acc))
-            return s + T["qvalid"][g] * part, None
-        inc, _ = jax.lax.scan(over_q, jnp.zeros_like(acc), jnp.arange(nq_loc), unroll=1)
+                rho, _, _, f = pair_rows_wedge(T, g, lo, width)
+                rho_t, use_T = pullback_rho(T, rho, g, sym_q, False)
+                return jnp.einsum("kmnl,kl->kmn", contract_op(rho_t, V[ip], use_T), f)
+            part = tile_sum(band_tile_, T["enk"].shape[1], tile, jnp.zeros_like(acc))
+            return s_acc + valid * part, None
+        inc, _ = jax.lax.scan(over_star, jnp.zeros_like(acc), (sq, sip, ss, sv), unroll=1)
         return psum_add(acc, inc)
 
     def cd_imag_contract(W, u_c, w_c, accs, T):
         deriv = len(accs) == 3
+        if not wedge:
+            def over_q(carry, iq):
+                g = q0() + iq
 
-        def over_q(carry, iq):
-            g = q0() + iq
+                def band_tile_(lo, width):
+                    rho, x, x_own, f = pair_rows(T, g, T["psi_q"][iq], lo, width)
+                    x_d = derivative_x(T, x) if deriv else None
+
+                    def over_z(c2, iz):
+                        a = contract(rho, W[iz, iq], nk)
+                        ops, wts = laws.imag_node_terms(a, u_c[iz], w_c[iz], x, f, eta)
+                        _, wts_own = laws.imag_node_terms(a, u_c[iz], w_c[iz], x_own, f, eta)
+                        inc = (laws.apply(ops, wts), own_apply(ops, wts_own))
+                        if deriv:
+                            _, wts_d = laws.imag_node_terms(a, u_c[iz], w_c[iz], x_d, f, eta,
+                                                            kernel=laws.imag_node_kernels_dx)
+                            inc = inc + (laws.row_apply(ops, wts_d),)
+                        return add(c2, inc), None
+                    out, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
+                    return out
+                part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, zeros(accs, T))
+                return add(carry, masked(part, T["qvalid"][g])), None
+            inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
+            return reduce_accs(accs, inc)
+
+        sq, sip, ss, sv = T["star_q"][0], T["star_ip"][0], T["star_sym"][0], T["star_valid"][0]
+
+        def over_star(carry, item):
+            g, ip, sym_q, valid = item
 
             def band_tile_(lo, width):
-                rho, x, x_own, f = pair_rows(T, g, T["psi_q"][iq], lo, width)
+                rho, x, x_own, f = pair_rows_wedge(T, g, lo, width)
+                rho_t, use_T = pullback_rho(T, rho, g, sym_q, False)
                 x_d = derivative_x(T, x) if deriv else None
 
                 def over_z(c2, iz):
-                    a = contract(rho, W[iz, iq], nk)
+                    a = contract_op(rho_t, W[iz, ip], use_T)
                     ops, wts = laws.imag_node_terms(a, u_c[iz], w_c[iz], x, f, eta)
                     _, wts_own = laws.imag_node_terms(a, u_c[iz], w_c[iz], x_own, f, eta)
                     inc = (laws.apply(ops, wts), own_apply(ops, wts_own))
@@ -659,9 +923,9 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
                     return add(c2, inc), None
                 out, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
                 return out
-            part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, zeros(accs, T))
-            return add(carry, masked(part, T["qvalid"][g])), None
-        inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
+            part = tile_sum(band_tile_, T["enk"].shape[1], tile, zeros(accs, T))
+            return add(carry, masked(part, valid)), None
+        inc, _ = jax.lax.scan(over_star, zeros(accs, T), (sq, sip, ss, sv), unroll=1)
         return reduce_accs(accs, inc)
 
     def cd_real_contract(W, dW, z_c, node0, accs, T, bands, negative):
@@ -689,22 +953,72 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
                 inc = inc + (laws.row_apply(op, laws.real_knot_select(node, coeffs[2])),)
             return inc
 
-        def over_q(carry, iq):
-            g = q0() + iq
+        if not wedge:
+            def over_q(carry, iq):
+                g = q0() + iq
+                if single:
+                    sides = []
+                    for table, neg in zip(bands, negative):
+                        rho, x, x_own, f = pair_rows(T, T["qneg"][g] if neg else g, T["psi_nq" if neg else "psi_q"][iq],
+                                                     bands=table[g])
+                        sides.append((rho, branch_coefficients(x, x_own, f, neg), neg))
+
+                    def over_z(c2, iz):
+                        node, z = node0 + iz, z_c[iz]
+                        Wz, dWz = W[iz, iq], dW[iz, iq]
+                        ops, wts, inc_rest = [], [], (0,) * (len(accs) - 1)
+                        for rho, coeffs, neg in sides:
+                            op = laws.real_knot_operators(z, contract(rho, Wz.T if neg else Wz, nk),
+                                                          contract(rho, dWz.T if neg else dWz, nk))
+                            ops.append(op)
+                            wts.append(laws.real_knot_select(node, coeffs[0]))
+                            inc_rest = add(inc_rest, knot_increment(op, node, coeffs))
+                        inc = laws.apply(jnp.concatenate(ops, -1), jnp.concatenate(wts, -1))
+                        return add(c2, (inc,) + inc_rest), None
+                    part, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
+                else:
+                    part = zeros(accs, T)
+                    for table, neg in zip(bands, negative):
+                        tab, psi_rows, pair = table[g], T["psi_nq" if neg else "psi_q"][iq], T["qneg"][g] if neg else g
+
+                        def column_tile(lo, width, tab=tab, psi_rows=psi_rows, pair=pair, neg=neg):
+                            cols = tab if width is None else jax.lax.dynamic_slice_in_dim(tab, lo, width, axis=1)
+                            rho, x, x_own, f = pair_rows(T, pair, psi_rows, bands=cols)
+                            coeffs = branch_coefficients(x, x_own, f, neg)
+
+                            def over_z(c2, iz):
+                                node, z = node0 + iz, z_c[iz]
+                                Wz, dWz = W[iz, iq], dW[iz, iq]
+                                op = laws.real_knot_operators(z, contract(rho, Wz.T if neg else Wz, nk),
+                                                              contract(rho, dWz.T if neg else dWz, nk))
+                                inc = (laws.apply(op, laws.real_knot_select(node, coeffs[0])),)
+                                return add(c2, inc + knot_increment(op, node, coeffs)), None
+                            out, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
+                            return out
+                        part = add(part, tile_sum(column_tile, tab.shape[-1], tile, zeros(accs, T)))
+                return add(carry, masked(part, T["qvalid"][g])), None
+            inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
+            return reduce_accs(accs, inc)
+
+        sq, sip, ss, sv = T["star_q"][0], T["star_ip"][0], T["star_sym"][0], T["star_valid"][0]
+
+        def over_star(carry, item):
+            g, ip, sym_q, valid = item
             if single:
                 sides = []
                 for table, neg in zip(bands, negative):
-                    rho, x, x_own, f = pair_rows(T, T["qneg"][g] if neg else g, T["psi_nq" if neg else "psi_q"][iq],
-                                                 bands=table[g])
-                    sides.append((rho, branch_coefficients(x, x_own, f, neg), neg))
+                    pair = T["qneg"][g] if neg else g
+                    rho, x, x_own, f = pair_rows_wedge(T, pair, bands=table[g])
+                    rho_t, use_T = pullback_rho(T, rho, g, sym_q, neg)
+                    sides.append((rho_t, use_T, branch_coefficients(x, x_own, f, neg)))
 
                 def over_z(c2, iz):
                     node, z = node0 + iz, z_c[iz]
-                    Wz, dWz = W[iz, iq], dW[iz, iq]
+                    Wz, dWz = W[iz, ip], dW[iz, ip]
                     ops, wts, inc_rest = [], [], (0,) * (len(accs) - 1)
-                    for rho, coeffs, neg in sides:
-                        op = laws.real_knot_operators(z, contract(rho, Wz.T if neg else Wz, nk),
-                                                      contract(rho, dWz.T if neg else dWz, nk))
+                    for rho_t, use_T, coeffs in sides:
+                        op = laws.real_knot_operators(z, contract_op(rho_t, Wz, use_T),
+                                                      contract_op(rho_t, dWz, use_T))
                         ops.append(op)
                         wts.append(laws.real_knot_select(node, coeffs[0]))
                         inc_rest = add(inc_rest, knot_increment(op, node, coeffs))
@@ -714,36 +1028,64 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
             else:
                 part = zeros(accs, T)
                 for table, neg in zip(bands, negative):
-                    tab, psi_rows, pair = table[g], T["psi_nq" if neg else "psi_q"][iq], T["qneg"][g] if neg else g
+                    tab, pair = table[g], T["qneg"][g] if neg else g
 
-                    def column_tile(lo, width, tab=tab, psi_rows=psi_rows, pair=pair, neg=neg):
+                    def column_tile(lo, width, tab=tab, pair=pair, neg=neg):
                         cols = tab if width is None else jax.lax.dynamic_slice_in_dim(tab, lo, width, axis=1)
-                        rho, x, x_own, f = pair_rows(T, pair, psi_rows, bands=cols)
+                        rho, x, x_own, f = pair_rows_wedge(T, pair, bands=cols)
+                        rho_t, use_T = pullback_rho(T, rho, g, sym_q, neg)
                         coeffs = branch_coefficients(x, x_own, f, neg)
 
                         def over_z(c2, iz):
                             node, z = node0 + iz, z_c[iz]
-                            Wz, dWz = W[iz, iq], dW[iz, iq]
-                            op = laws.real_knot_operators(z, contract(rho, Wz.T if neg else Wz, nk),
-                                                          contract(rho, dWz.T if neg else dWz, nk))
+                            Wz, dWz = W[iz, ip], dW[iz, ip]
+                            op = laws.real_knot_operators(z, contract_op(rho_t, Wz, use_T),
+                                                          contract_op(rho_t, dWz, use_T))
                             inc = (laws.apply(op, laws.real_knot_select(node, coeffs[0])),)
                             return add(c2, inc + knot_increment(op, node, coeffs)), None
                         out, _ = jax.lax.scan(over_z, zeros(accs, T), jnp.arange(W.shape[0]), unroll=1)
                         return out
                     part = add(part, tile_sum(column_tile, tab.shape[-1], tile, zeros(accs, T)))
-            return add(carry, masked(part, T["qvalid"][g])), None
-        inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
+            return add(carry, masked(part, valid)), None
+        inc, _ = jax.lax.scan(over_star, zeros(accs, T), (sq, sip, ss, sv), unroll=1)
         return reduce_accs(accs, inc)
 
     def cd_anchor(W0, dW0, accs, T):
         deriv = len(accs) == 3
+        if not wedge:
+            def over_q(carry, iq):
+                g = q0() + iq
 
-        def over_q(carry, iq):
-            g = q0() + iq
+                def band_tile_(lo, width):
+                    rho, x, x_own, f = pair_rows(T, g, T["psi_q"][iq], lo, width)
+                    a0, d0 = contract(rho, W0[iq], nk), contract(rho, dW0[iq], nk)
+                    total, cp, cm = laws.anchor_part(a0, d0, x, f, eta, beta)
+                    sub = laws.anchor_subtraction(cp, cm, laws.imag_anchor_sums(T["u_all"], T["w_all"], x, f, eta, beta))
+                    total_o, _, _ = laws.anchor_part(a0, d0, x_own, f, eta, beta, apply_fn=own_apply)
+                    sub_o = laws.anchor_subtraction(cp, cm, laws.imag_anchor_sums(T["u_all"], T["w_all"], x_own, f, eta, beta),
+                                                    apply_fn=own_apply)
+                    out = (total - sub, total_o - sub_o)
+                    if deriv:
+                        x_d = derivative_x(T, x)
+                        sums_d = laws.imag_anchor_sums(T["u_all"], T["w_all"], x_d, f, eta, beta,
+                                                       kernel=laws.imag_node_kernels_dx)
+                        out = out + (laws.anchor_part_dx(cp, cm, x_d, f, eta, beta, apply_fn=laws.row_apply)
+                                     - laws.anchor_subtraction(cp, cm, sums_d, apply_fn=laws.row_apply),)
+                    return out
+                part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, zeros(accs, T))
+                return add(carry, masked(part, T["qvalid"][g])), None
+            inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
+            return reduce_accs(accs, inc)
+
+        sq, sip, ss, sv = T["star_q"][0], T["star_ip"][0], T["star_sym"][0], T["star_valid"][0]
+
+        def over_star(carry, item):
+            g, ip, sym_q, valid = item
 
             def band_tile_(lo, width):
-                rho, x, x_own, f = pair_rows(T, g, T["psi_q"][iq], lo, width)
-                a0, d0 = contract(rho, W0[iq], nk), contract(rho, dW0[iq], nk)
+                rho, x, x_own, f = pair_rows_wedge(T, g, lo, width)
+                rho_t, use_T = pullback_rho(T, rho, g, sym_q, False)
+                a0, d0 = contract_op(rho_t, W0[ip], use_T), contract_op(rho_t, dW0[ip], use_T)
                 total, cp, cm = laws.anchor_part(a0, d0, x, f, eta, beta)
                 sub = laws.anchor_subtraction(cp, cm, laws.imag_anchor_sums(T["u_all"], T["w_all"], x, f, eta, beta))
                 total_o, _, _ = laws.anchor_part(a0, d0, x_own, f, eta, beta, apply_fn=own_apply)
@@ -757,9 +1099,9 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
                     out = out + (laws.anchor_part_dx(cp, cm, x_d, f, eta, beta, apply_fn=laws.row_apply)
                                  - laws.anchor_subtraction(cp, cm, sums_d, apply_fn=laws.row_apply),)
                 return out
-            part = tile_sum(band_tile_, T["psi_q"].shape[2], tile, zeros(accs, T))
-            return add(carry, masked(part, T["qvalid"][g])), None
-        inc, _ = jax.lax.scan(over_q, zeros(accs, T), jnp.arange(nq_loc), unroll=1)
+            part = tile_sum(band_tile_, T["enk"].shape[1], tile, zeros(accs, T))
+            return add(carry, masked(part, valid)), None
+        inc, _ = jax.lax.scan(over_star, zeros(accs, T), (sq, sip, ss, sv), unroll=1)
         return reduce_accs(accs, inc)
 
     q3, q4 = P(axes), P(None, axes)
@@ -775,7 +1117,8 @@ def build_contraction_kernels(mesh_xy, *, nk, nq_loc, eta, h_ry, beta, band_tile
         """jit(shard_map(fn)); 'T' takes :func:`table_specs`, 'A' takes :func:`accs_spec`."""
         def named(*args):
             specs = tuple(
-                table_specs(a, axes) if s == "T" else (accs_spec(a) if s == "A" else s)
+                table_specs(a, axes, psi_par_sharded=psi_par_sharded) if s == "T"
+                else (accs_spec(a) if s == "A" else s)
                 for s, a in zip(in_specs, args)
             )
             ospec = accs_spec(args[in_specs.index("A")]) if out_specs == "A" else out_specs
@@ -849,24 +1192,45 @@ def build_dyson_kernels(mesh_xy, *, n, pref):
     ))
 
 
-def build_dyson_kernels_face(mesh_xy, *, n, pref):
-    """Face-sharded Dyson on ``P(None, 'x', 'y')`` via shared :func:`gw.w_isdf.dyson_sym_wc` + ``distrib_la``."""
-    from distrib_la import matmul as dla_matmul, plan as dla_plan
+def build_dyson_kernels_face(
+    mesh_xy, *, n, pref, backend: str = "auto", batched_route: str = "auto"
+):
+    """Face-sharded Dyson on ``P(None, 'x', 'y')`` via shared :func:`gw.w_isdf.dyson_sym_wc` + ``distrib_la``.
+
+    ``backend='distributed'`` requests the platform's distributed LU directly
+    (``cusolvermp`` on CUDA, ``native2d`` on ROCm, ``scalapack`` on CPU).
+    ``backend='auto'`` requests the same distributed LU and falls back to pure-JAX
+    2-D ``native2d`` on CPU meshes where ``liblorrax_ffi_host.so`` is not built,
+    so face-sharded Dyson never silently degrades to whole-matrix ``batch_reshard``
+    or raises ``NotImplementedError`` on ``native``.
+    """
+    from distrib_la import matmul as dla_matmul, mesh_platform, plan as dla_plan
     from gw.w_isdf import dyson_sym_pair, dyson_sym_wc
 
     n_i, pref_f = int(n), float(pref)
-    key = ("face", mesh_xy, n_i, pref_f)
+    backend_s = str(backend).strip().lower()
+    route_s = str(batched_route).strip().lower()
+    key = ("face", mesh_xy, n_i, pref_f, backend_s, route_s)
     hit = _DYSON_KERNELS.get(key)
     if hit is not None:
         return hit
-    lu_plan = dla_plan("solve_lu", mesh_xy, n=n_i)
+    if backend_s == "auto":
+        try:
+            lu_plan = dla_plan("solve_lu", mesh_xy, backend="distributed", n=n_i, batched_route=route_s)
+        except RuntimeError:
+            if mesh_platform(mesh_xy) != "cpu":
+                raise
+            lu_plan = dla_plan("solve_lu", mesh_xy, backend="native2d", n=n_i, batched_route=route_s)
+    else:
+        lu_plan = dla_plan("solve_lu", mesh_xy, backend=backend_s, n=n_i, batched_route=route_s)
     face3 = NamedSharding(mesh_xy, P(None, "x", "y"))
 
     def _eye_face():
         return jnp.eye(n_i, dtype=jnp.complex128)[None, :, :]
 
     eye_face = jax.jit(_eye_face, out_shardings=face3)()
-    mm = partial(dla_matmul, mesh=mesh_xy)
+    mm_backend = "distributed"
+    mm = partial(dla_matmul, mesh=mesh_xy, backend=mm_backend, batched_route=route_s)
 
     def face_value(hs, chis):
         return dyson_sym_wc(hs, chis, n=n_i, pref=pref_f, mm=mm, solve=lu_plan.batched, eye=eye_face)
@@ -874,6 +1238,8 @@ def build_dyson_kernels_face(mesh_xy, *, n, pref):
     def face_pair(hs, chis, dchis):
         return dyson_sym_pair(hs, chis, dchis, n=n_i, pref=pref_f, mm=mm, solve=lu_plan.batched, eye=eye_face)
 
+    face_pair.lu_plan = lu_plan
+    face_value.lu_plan = lu_plan
     return _cache_put(_DYSON_KERNELS, key, (face_pair, face_value))
 
 
@@ -1476,7 +1842,7 @@ def compute_sigma_c_cd_omega_grid(
     (write | resume) keeps ``tmp/cd_checkpoint.h5`` after every chunk (:class:`CdCheckpoint`);
     ``LORRAX_CD_STOP_AFTER`` ends an instrument run with ``cd_stop_receipt.json`` and :class:`CdStopAfter`.
     """
-    from common.collectives import barrier, gather_to_host, replicate_to_mesh
+    from common.collectives import barrier, device_put_process_local, gather_to_host, replicate_to_mesh
     from gw import response_bank as rb
     from gw.ppm_sigma import SigmaOmegaResult, sigma_band_axis
     from gw.w_isdf import _w_solve_pref_scalar
@@ -1522,9 +1888,10 @@ def compute_sigma_c_cd_omega_grid(
     probe_q = min(1, nk - 1)
     if not np.array_equal(KMQ[probe_q], np.asarray(kgrid_shift_map(*grid, -ijk[probe_q].astype(np.int32))[0])):
         raise ValueError("GATE cd_kq_map: the vectorized k - q table disagrees with symmetry_maps.kgrid_shift_map")
-    kq_sym = np.asarray(sym.kq_map, dtype=np.int64)             # [nk_full, nq_red]
+    kq_full = getattr(sym, "kqfull_map", None)
+    kq_sym = np.asarray(kq_full if kq_full is not None else sym.kq_map, dtype=np.int64)
     if kq_sym.shape == (nk, nk) and int(np.sum(KMQ != kq_sym.T)):
-        raise ValueError("GATE cd_kq_map: kgrid_shift_map vs SymMaps.kq_map differ")
+        raise ValueError("GATE cd_kq_map: kgrid_shift_map vs SymMaps.kqfull_map differ")
     irr_k, sidx_k, _nsp = star_tables_of(sym)
     nk_red = int(sym.nk_red)
     idx0 = np.flatnonzero(np.asarray(sidx_k) == 0)
@@ -1621,32 +1988,20 @@ def compute_sigma_c_cd_omega_grid(
     band_summary["build_s"] = round(time.monotonic() - t_bands, 3)
     _say(print_fn, started, "residue band tables (the rows each knot chunk contracts): " + json.dumps(band_summary))
 
-    # ---- wavefunctions: per-rank pair slabs, streamed from the carrier one band block at a time ---------
+    # ---- wavefunctions: parent-only carrier (no full-BZ unfold or O(nk*nk_red) pair-slab duplication) ---
     carrier = wfns.green_parent
-    unfold = None
+    k_plan = None
     if wfns.psi_nmu is not None and (carrier is None or int(wfns.psi_nmu.shape[0]) == nk):
         src = wfns.psi_nmu                                                           # [nk, nb, s, n]
     else:
-        plan = carrier.plan
+        k_plan = carrier.plan
         src = carrier.psi_nmu                                                        # [n_parent, nb, s, n]
-        if int(plan.n_parent) != nk:                 # parents unfolded per block by the typed centroid action
-            unfold_fn = _cd_jit(_fn_unfold_psi, mesh_xy, P(), static_argnums=7)
-            u_args = (
-                _rep(np.asarray(plan.irr_idx, dtype=np.int32)),
-                _rep(np.asarray(plan.sym_idx, dtype=np.int32)),
-                _rep(np.asarray(plan.k_parent_frac, dtype=np.float64)),
-                _rep(np.asarray(plan.sym_perm, dtype=np.int32)),
-                _rep(np.asarray(plan.L_table, dtype=np.float64)),
-                _rep(np.asarray(plan.spin_action_full)),
-                int(plan.n_sym_spatial),
-            )
-
-            def unfold(a):
-                return unfold_fn(a, *u_args)
+        if int(k_plan.n_parent) == nk:
+            k_plan = None
     if int(src.shape[1]) != nb_full or int(src.shape[-1]) != n:
         raise ValueError(f"GATE cd_psi_shape: {tuple(src.shape)} vs (k, nb_full={nb_full}, s, n={n})")
     ns = int(src.shape[2])
-    L_neg = max(1, int(band_summary["extent_pos_neg"][1]))          # the x < 0 tables read bands [0, L_neg) only
+    L_neg = max(1, int(band_summary["extent_pos_neg"][1]))          # retained for memory-plan reporting
     # The derivative rows add one weight row per window band (x_d [kw, m, l]) beside the E grid's.
     n_weight_rows = nE + (0 if d_idx is None else nb_s)
     band_tile = int(cd_handle.get("band_tile") or 0) or tile_units(
@@ -1656,24 +2011,119 @@ def compute_sigma_c_cd_omega_grid(
                               n_rows=n_rows, nb_s=nb_s, L=L, L_neg=L_neg, ns=ns, n_omega=nE, ndev=ndev,
                               mesh_y=int(mesh_xy.shape["y"]), chunk_imag=chunk_i, chunk_real=chunk_r,
                               band_tile=min(band_tile, L), slab_block=slab_block, wedge=nq_irr != nk)
-    _say(print_fn, started, f"band tile {min(band_tile, L)} of L={L} (x < 0 slab {L_neg} bands), slab block "
-         f"{slab_block}; memory plan per rank (GB, cd_memory_plan): "
+    _say(print_fn, started, f"band tile {min(band_tile, L)} of L={L} (parent k={int(src.shape[0])}, wedge q={nq_irr}); "
+         f"memory plan per rank (GB, cd_memory_plan): "
          + json.dumps({k: round(v / 1e9, 2) for k, v in mem_plan["phases"].items()})
          + f" peak {mem_plan['peak_bytes'] / 1e9:.2f} ({mem_plan['peak_phase']})")
-    block = carrier_band_blocks(src, mesh_xy, unfold=unfold)
-    psi_m_full = block(m0, nb_s)                                                     # [nk, nb_s, s, n] replicated
-    if int(psi_m_full.shape[0]) != nk:
-        raise ValueError(f"GATE cd_psi_shape: unfolded carrier has {int(psi_m_full.shape[0])} k rows vs nk={nk}")
-    psi_M = _cd_jit(_fn_take0, mesh_xy, P())(psi_m_full, _rep(rows_all.astype(np.int32)))
-    del psi_m_full
-    psi_q, psi_nq = pair_psi_slabs(block, mesh_xy, rows_q=KMQ_pad[:, rows_all], rows_nq=KMQ_pad[qneg_pad][:, rows_all],
-                                   l0=l0, L=L, L_neg=L_neg, block_bands=slab_block)
-    del block
+    block_raw = carrier_band_blocks(src, mesh_xy, unfold=None)
+    raw_m = block_raw(m0, nb_s)                                                      # [n_src, nb_s, s, n]
+    if k_plan is None:
+        if int(raw_m.shape[0]) != nk:
+            raise ValueError(f"GATE cd_psi_shape: carrier has {int(raw_m.shape[0])} k rows vs nk={nk}")
+        psi_M = _cd_jit(_fn_take0, mesh_xy, P())(raw_m, _rep(rows_all.astype(np.int32)))
+    else:
+        irr_rows = np.asarray(k_plan.irr_idx, dtype=np.int32)[rows_all]
+        sym_rows = np.asarray(k_plan.sym_idx, dtype=np.int32)[rows_all]
+        k_perm_arr = np.asarray(k_plan.sym_perm, dtype=np.int32)
+        k_L_arr = np.asarray(k_plan.L_table, dtype=np.float64)
+        k_spin_arr = np.asarray(k_plan.spin_action_full, dtype=np.complex128)
+        id_rows_ok = bool(
+            np.all(sym_rows == 0)
+            and np.array_equal(k_perm_arr[0], np.arange(n, dtype=np.int32))
+            and np.all(k_L_arr[0] == 0.0)
+            and np.allclose(k_spin_arr[rows_all], np.eye(ns, dtype=np.complex128)[None], rtol=0, atol=1e-14)
+        )
+        if id_rows_ok:
+            psi_M = _cd_jit(_fn_take0, mesh_xy, P())(raw_m, _rep(irr_rows))
+        else:
+            unfold_rows_fn = _cd_jit(_fn_unfold_psi, mesh_xy, P(), static_argnums=7)
+            psi_M = unfold_rows_fn(
+                raw_m, _rep(irr_rows), _rep(sym_rows),
+                _rep(np.asarray(k_plan.k_parent_frac, dtype=np.float64)),
+                _rep(k_perm_arr), _rep(k_L_arr),
+                _rep(np.ascontiguousarray(k_spin_arr[rows_all])),
+                int(k_plan.n_sym_spatial),
+            )
+    del raw_m
+    del block_raw
+    # Keep psi_par 2D-sharded P(None, 'x', None, 'y') (O(1/P) per rank) instead
+    # of replicating [n_src, L, ns, n] onto every rank.
+    px_mesh = int(mesh_xy.shape["x"])
+    l_pad = (-L) % px_mesh
+    psi_par = _cd_jit(_fn_slice_pad_band, mesh_xy, P(None, "x", None, "y"),
+                      static_argnums=(1, 2, 3))(src, l0, L, l_pad)
 
-    tabs = dict(psi_q=psi_q, psi_nq=psi_nq, psi_M=psi_M, KMQ=_rep(KMQ_pad.astype(np.int32)),
-                kw=_rep(rows_all.astype(np.int32)), enk=_rep(enk_L), f=_rep(f_L), omega=_rep(omega),
-                eps_own=_rep(eps_own), qneg=_rep(qneg_pad.astype(np.int32)), qvalid=_rep(qvalid), u_all=_rep(u_ry_all),
-                w_all=_rep(w_ry_all))
+    # ---- Coulomb: wedge operator, roots, and LPT star schedule (no per-frequency full-zone W unfold) ----
+    V_q = cd_handle["V_q"]
+    q_unfold = False
+    n_q_spatial = 0
+    if hasattr(V_q, "unfold"):
+        v_irr = V_q.values
+        if not np.array_equal(np.asarray(V_q.full_rows), q_irr):
+            raise ValueError(f"GATE cd_vq_wedge: V_q.full_rows {np.asarray(V_q.full_rows).tolist()} differ from "
+                             f"sym.q_irr_full_idx {q_irr.tolist()}")
+        q_unfold = not V_q.is_whole_zone()
+    else:
+        v_irr = V_q
+        if nq_irr != nk:
+            raise ValueError("GATE cd_vq_wedge: V_q carries no unfold but the q wedge is reduced")
+    if not q_unfold and not np.array_equal(q_irr, np.arange(nk)):
+        raise ValueError("GATE cd_vq_wedge: whole-zone V_q but sym.q_irr_full_idx is not 0..nk-1")
+    if int(v_irr.shape[-1]) != n:
+        v_irr = meta.mu_basis.pack_operator(v_irr, spec=P(None, "x", "y"))
+
+    if q_unfold:
+        q_irr_idx_arr = np.asarray(V_q.irr_idx, dtype=np.int32)
+        q_sym_idx_arr = np.asarray(V_q.sym_idx, dtype=np.int32)
+        q_irr_frac_arr = np.asarray(V_q.q_irr_frac, dtype=np.float64)
+        q_perm_arr = np.asarray(V_q.sym_perm, dtype=np.int32)
+        q_L_arr = np.asarray(V_q.L_table, dtype=np.float64)
+        if int(q_perm_arr.shape[-1]) != n:
+            q_perm_arr, q_L_arr = meta.mu_basis.pack_tables(q_perm_arr, q_L_arr)
+            q_perm_arr = np.asarray(q_perm_arr, dtype=np.int32)
+            q_L_arr = np.asarray(q_L_arr, dtype=np.float64)
+        n_q_spatial = int(V_q.n_sym_spatial)
+        q_perm_inv = np.empty_like(q_perm_arr)
+        q_L_inv = np.zeros_like(q_L_arr)
+        for s_op in range(q_perm_arr.shape[0]):
+            if np.all(q_perm_arr[s_op] >= 0):
+                inv = np.argsort(q_perm_arr[s_op]).astype(np.int32)
+                q_perm_inv[s_op] = inv
+                q_L_inv[s_op] = q_L_arr[s_op, inv]
+            else:
+                q_perm_inv[s_op] = np.arange(n, dtype=np.int32)
+    else:
+        q_irr_idx_arr = np.arange(nk, dtype=np.int32)
+        q_sym_idx_arr = np.zeros(nk, dtype=np.int32)
+        q_irr_frac_arr = None
+        q_perm_inv = None
+        q_L_inv = None
+
+    slot_to_pirr, star_q, star_ip, star_sym, star_valid, n_p_loc, m_loc = _build_wedge_star_schedule(
+        q_irr_idx_arr, q_sym_idx_arr, nq_irr, nk, ndev)
+    star_sh = NamedSharding(mesh_xy, P(("x", "y")))
+    tabs = dict(
+        psi_par=psi_par, psi_M=psi_M,
+        star_q=device_put_process_local(np.ascontiguousarray(star_q), star_sh),
+        star_ip=device_put_process_local(np.ascontiguousarray(star_ip), star_sh),
+        star_sym=device_put_process_local(np.ascontiguousarray(star_sym), star_sh),
+        star_valid=device_put_process_local(np.ascontiguousarray(star_valid), star_sh),
+        KMQ=_rep(KMQ_pad.astype(np.int32)), kw=_rep(rows_all.astype(np.int32)),
+        enk=_rep(enk_L), f=_rep(f_L), omega=_rep(omega), eps_own=_rep(eps_own),
+        qneg=_rep(qneg_pad.astype(np.int32)), u_all=_rep(u_ry_all), w_all=_rep(w_ry_all),
+    )
+    if k_plan is not None:
+        tabs["k_irr_idx"] = _rep(np.asarray(k_plan.irr_idx, dtype=np.int32))
+        tabs["k_sym_idx"] = _rep(np.asarray(k_plan.sym_idx, dtype=np.int32))
+        tabs["k_parent_frac"] = _rep(np.asarray(k_plan.k_parent_frac, dtype=np.float64))
+        tabs["k_sym_perm"] = _rep(np.asarray(k_plan.sym_perm, dtype=np.int32))
+        tabs["k_L_table"] = _rep(np.asarray(k_plan.L_table, dtype=np.float64))
+        tabs["k_spin_full"] = _rep(np.asarray(k_plan.spin_action_full, dtype=np.complex128))
+    if q_unfold:
+        tabs["q_irr_idx"] = _rep(q_irr_idx_arr)
+        tabs["q_irr_frac"] = _rep(q_irr_frac_arr)
+        tabs["q_perm_inv"] = _rep(q_perm_inv)
+        tabs["q_L_inv"] = _rep(q_L_inv)
     if d_idx is not None:
         tabs["d_idx"] = _rep(d_idx)
     u_dev, w_dev = _rep(u_ry), _rep(w_ry)
@@ -1681,46 +2131,65 @@ def compute_sigma_c_cd_omega_grid(
     axis = sigma_band_axis(nb_s, mesh_xy, ansatz="cd")
     nbc = int(axis.carrier)
     padw = nbc - nb_s
-    K = build_contraction_kernels(mesh_xy, nk=nk, nq_loc=nq_loc, eta=eta, h_ry=h_ry, beta=beta, band_tile=band_tile,
-                                  own0=o0, shard_acc=True, acc_pad=padw)
+    K = build_contraction_kernels(
+        mesh_xy, nk=nk, nq_loc=m_loc, eta=eta, h_ry=h_ry, beta=beta, band_tile=band_tile,
+        own0=o0, shard_acc=True, acc_pad=padw, wedge=True,
+        k_unfold=(k_plan is not None), n_k_spatial=(0 if k_plan is None else int(k_plan.n_sym_spatial)),
+        q_unfold=q_unfold, n_q_spatial=n_q_spatial, psi_par_sharded=True)
 
-    # ---- Coulomb: wedge operator, roots -----------------------------------------------------------------
-    V_q = cd_handle["V_q"]
-    if hasattr(V_q, "unfold"):
-        v_irr = V_q.values
-        if not np.array_equal(np.asarray(V_q.full_rows), q_irr):
-            raise ValueError(f"GATE cd_vq_wedge: V_q.full_rows {np.asarray(V_q.full_rows).tolist()} differ from "
-                             f"sym.q_irr_full_idx {q_irr.tolist()}")
-        unfold_w = None if V_q.is_whole_zone() else (
-            lambda w_irr: dataclasses.replace(V_q, values=w_irr, trs_rule="pair_transpose").unfold(mesh_xy))
+    dyson_backend, dyson_route = "auto", "auto"
+    if cd_handle.get("dyson_layout"):
+        _raw_dl = str(cd_handle["dyson_layout"]).strip().lower()
+        if _raw_dl == "distributed":
+            cd_layout, use_face_dyson, dyson_backend = "distributed", True, "distributed"
+        elif _raw_dl == "face":
+            cd_layout, use_face_dyson, dyson_backend = "auto", True, "distributed"
+        elif _raw_dl == "auto":
+            cd_layout, use_face_dyson, dyson_backend = "auto", True, "auto"
+        else:
+            cd_layout, use_face_dyson = "local", False
+    elif getattr(meta, "tangential_capacity", None) is not None:
+        cd_layout = rb.dense_layout(meta, config, mesh_xy, n)
+        use_face_dyson = (cd_layout != "local")
+        dyson_backend = "distributed" if cd_layout == "distributed" else "auto"
     else:
-        v_irr, unfold_w = V_q, None
-        if nq_irr != nk:
-            raise ValueError("GATE cd_vq_wedge: V_q carries no unfold but the q wedge is reduced")
-    if unfold_w is None and not np.array_equal(q_irr, np.arange(nk)):
-        raise ValueError("GATE cd_vq_wedge: whole-zone V_q but sym.q_irr_full_idx is not 0..nk-1")
-    if int(v_irr.shape[-1]) != n:
-        v_irr = meta.mu_basis.pack_operator(v_irr, spec=P(None, "x", "y"))
-    sqrt_v = rb._coulomb_algebra(mesh_xy, n, int(meta.mu_basis.n_logical), "local")
+        from gw.gw_config import linalg_resolution
+        _linalg_val = (config.get("linalg", "local") if hasattr(config, "get")
+                       else getattr(getattr(config, "backend", None), "linalg", "local"))
+        cd_layout = linalg_resolution({"linalg": _linalg_val}).layout
+        use_face_dyson = (cd_layout != "local")
+        dyson_backend = "distributed" if cd_layout == "distributed" else "auto"
+
+    sqrt_v = rb._coulomb_algebra(mesh_xy, n, int(meta.mu_basis.n_logical), cd_layout)
     h_irr, _, negative, support = sqrt_v(v_irr)
     if bool(np.any(host(negative))):
         raise ValueError("GATE cd_coulomb_psd: negative eigenvalue in V_q")
-    # The roots stay on the face; roots_qz lays them on the (q, z) flat rows as chi is laid (no replicated copy).
-    dyson_pair, dyson_value = build_dyson_kernels(mesh_xy, n=n, pref=pref)
     QZ = qz_flat_programs(mesh_xy, nq_irr=nq_irr, n=n)
-    to_qz, roots_qz = QZ.to_qz, QZ.roots_qz
+    slot_idx_dev = _rep(slot_to_pirr)
+    face3_spec = P(None, "x", "y")
+    wedge_from_face3 = _cd_jit(_fn_wedge_from_face3, mesh_xy, P(("x", "y"), None, None), static_argnums=2)
 
-    pad_rows = nq_pad - nk
-    full_zone_direct = _cd_jit(_fn_full_zone_direct, mesh_xy, qpar4_spec, static_argnums=(1, 2, 3, 4))
-    take_z = _cd_jit(_fn_take_z, mesh_xy, P(None, "x", "y"), static_argnums=(1, 3, 4))
-    to_qpar = cd_to_qpar_program(mesh_xy, pad_rows)
-    stack_q = _cd_jit(_fn_stack0, mesh_xy, qpar4_spec)
+    if use_face_dyson:
+        dyson_pair, dyson_value = build_dyson_kernels_face(
+            mesh_xy, n=n, pref=pref, backend=dyson_backend, batched_route=dyson_route)
+        _to_face3 = _cd_jit(_fn_to_qz_face, mesh_xy, face3_spec, static_argnums=(1, 2))
+        _roots_face3 = _cd_jit(_fn_roots_qz_face, mesh_xy, face3_spec, static_argnums=(1, 2, 3))
+        _wedge_from_face4 = _cd_jit(_fn_wedge_from_face4, mesh_xy, qpar4_spec, static_argnums=(2, 3, 4, 5))
+        to_qz = lambda chi4: _to_face3(chi4, nq_irr, n)
+        roots_qz = lambda h, nz_: _roots_face3(h, nz_, nq_irr, n)
 
-    def full_zone(flat, nz_):
-        """[(q, z) flat] -> [nz, nq_pad, n, n] q-parallel (zero rows dropped; unfold per z on wedge decks)."""
-        if unfold_w is None:
-            return full_zone_direct(flat, nz_, nq_irr, n, pad_rows)
-        return stack_q(*[to_qpar(unfold_w(take_z(flat, nz_, jnp.int32(iz), nq_irr, n))) for iz in range(nz_)])
+        def to_wedge(flat, nz_):
+            """[(q_irr, z) face] -> [nz, nq_irr_pad, n, n] wedge-parallel without replicating N_mu^2."""
+            return _wedge_from_face4(flat, slot_idx_dev, nz_, nq_irr, n, mesh_xy)
+    else:
+        # The roots stay on the face; roots_qz lays them on the (q, z) flat rows as chi is laid (no replicated copy).
+        dyson_pair, dyson_value = build_dyson_kernels(mesh_xy, n=n, pref=pref)
+        to_qz, roots_qz = QZ.to_qz, QZ.roots_qz
+        wedge_from_flat = _cd_jit(_fn_wedge_from_flat, mesh_xy, qpar4_spec, static_argnums=(2, 3, 4))
+
+        def to_wedge(flat, nz_):
+            """[(q_irr, z) flat] -> [nz, nq_irr_pad, n, n] wedge-parallel (zero per-frequency full-zone unfold)."""
+            return wedge_from_flat(flat, slot_idx_dev, nz_, nq_irr, n)
 
     slope_fn = _cd_jit(_fn_fd9_slope, mesh_xy, face4_spec)
     slice_f4 = _cd_jit(_fn_slice_bounds, mesh_xy, face4_spec, static_argnums=(1, 2, 3))
@@ -1730,7 +2199,6 @@ def compute_sigma_c_cd_omega_grid(
     h_ry_dev = _rep(np.float64(h_ry))
     z_rep = _cd_jit(_fn_zeros, mesh_xy, P(), static_argnums=(0, 1))
     z_face4 = _cd_jit(_fn_zeros, mesh_xy, face4_spec, static_argnums=(0, 1))
-    face3_spec = P(None, "x", "y")
     z_face3 = _cd_jit(_fn_zeros, mesh_xy, face3_spec, static_argnums=(0, 1))
 
     def zeros(*shape):
@@ -1808,12 +2276,10 @@ def compute_sigma_c_cd_omega_grid(
         sx_cd_h = np.asarray(host(sx_full))[kw_rows][:, m0:m1, m0:m1]
         del sx_full
     else:
-        v_full = V_q.unfold(mesh_xy) if hasattr(V_q, "unfold") else V_q
-        if int(v_full.shape[-1]) != n:
-            v_full = meta.mu_basis.pack_operator(v_full, spec=P(None, "x", "y"))
-        sx_cd = K.sigma_x(to_qpar(v_full), zeros(n_rows, nb_s, nb_s), tabs)
+        v_wedge = wedge_from_face3(v_irr, slot_idx_dev, mesh_xy)
+        sx_cd = K.sigma_x(v_wedge, zeros(n_rows, nb_s, nb_s), tabs)
         sx_cd = sx_cd[:nk_red] if cert else sx_cd
-        del v_full
+        del v_wedge
         sx_cd_h = host(sx_cd)
     clock("sigma_x", t0)
     sx_note = "sig_x not comparable (shape)"
@@ -1886,7 +2352,7 @@ def compute_sigma_c_cd_omega_grid(
         del chi
         clock("dyson", t0)
         t0 = time.monotonic()
-        W = full_zone(w_flat, chunk_i)
+        W = to_wedge(w_flat, chunk_i)
         del w_flat
         clock("unfold", t0)
         t0 = time.monotonic()
@@ -1931,7 +2397,7 @@ def compute_sigma_c_cd_omega_grid(
         del chi_c, dchi
         clock("dyson", t0)
         t0 = time.monotonic()
-        W, dW = full_zone(wc_flat, chunk_r), full_zone(dw_flat, chunk_r)
+        W, dW = to_wedge(wc_flat, chunk_r), to_wedge(dw_flat, chunk_r)
         del wc_flat, dw_flat
         clock("unfold", t0)
         if j0 == 0:

@@ -1594,11 +1594,13 @@ def _read_sm_cached(mesh, partition_spec, *, mesh_shape, axis_count_per_dim,
     from ffi.io import ffi_read_call
 
     def _per_rank(dst_local):
-        return ffi_read_call(
+        out = ffi_read_call(
             dst_local, mesh_shape=mesh_shape,
             axis_count_per_dim=axis_count_per_dim, axis_flat=axis_flat)
+        return out, out.reshape(-1)[:1]
     sm_bare = shard_map(
-        _per_rank, mesh=mesh, in_specs=(partition_spec,), out_specs=partition_spec,
+        _per_rank, mesh=mesh, in_specs=(partition_spec,),
+        out_specs=(partition_spec, P(tuple(mesh.axis_names))),
         check_vma=False)
     return jax.jit(sm_bare, donate_argnums=(0,))
 
@@ -2745,15 +2747,15 @@ class _FfiBackend(_DatasetGeometry):
         with _large_read_progress(
                 self.path, name, global_bytes=_global_bytes,
                 local_bytes=_local_bytes) as watch:
-            result = _posted(self._platform(), _local_address(dst), "read",
-                             (ctx_handle, ds_id, *off, *vshape), lambda: sm(dst))
-            watch(result)
+            result, done = _posted(self._platform(), _local_address(dst), "read",
+                                   (ctx_handle, ds_id, *off, *vshape), lambda: sm(dst))
+            watch(done)
         # No wait here: the read handler runs on the XLA thread after this returns, and
         # the next HDF5 entry point of ANY handle waits for it (_CollectiveLane, as the
         # union reads), which closes the three hazards the entry drain above names
         # (read-after-write, the shared pinned buffer, two threads in HDF5).  The lane
-        # holds ``result`` until that entry point or until it is ready.
-        _LANE.track_read(self._dispatcher, result)
+        # holds only the 1-element ``done`` token (never the multi-GB ``result``).
+        _LANE.track_read(self._dispatcher, done)
         return result
 
     def _read_file_rows(self, name, shape, dtype, off, vshape, mesh, spec, plan):
@@ -2783,8 +2785,8 @@ class _FfiBackend(_DatasetGeometry):
         with _large_read_progress(self.path, name,
                 global_bytes=math.prod(shape) * jnp.dtype(dtype).itemsize,
                 local_bytes=math.prod(shape) * jnp.dtype(dtype).itemsize // p) as watch:
-            landed = None
-            prev_piece = None
+            last_done = None
+            prev_done = None
             for idx in itertools.product(*(range(0, vshape[a], steps[a]) for a in range(k))):
                 idx = tuple(min(i, vshape[a] - steps[a]) for a, i in enumerate(idx))
                 for c0 in range(0, vshape[k], rows):
@@ -2803,25 +2805,25 @@ class _FfiBackend(_DatasetGeometry):
                         out_struct=jax.ShapeDtypeStruct(tuple(local), jnp.dtype(dtype)))
                     p_off = tuple(off[a] + idx[a] for a in range(k)) + (off[k] + c0_eff,) + tuple(off[k + 1:])
                     valid = tuple(steps) + (real,) + tuple(vshape[k + 1:])
-                    if prev_piece is not None:
+                    if prev_done is not None:
                         # The next piece's ReadImpl rewrites ctx->read_buf at
-                        # launch: wait only for the previous H2D (piece), not
+                        # launch: wait only for the previous H2D completion token, not
                         # the downstream all_to_all/insert, so exchange overlaps
                         # with the next piece's H5Dread.
-                        prev_piece.block_until_ready()
+                        prev_done.block_until_ready()
                     dst, = _get_destinations(mesh, (file_spec,), (tuple(compact),),
                                              (jnp.dtype(dtype),))()
-                    piece = _posted(platform, _local_address(dst), "read",
-                                    (*ctl, *p_off, *valid), lambda: read(dst))
+                    piece, piece_done = _posted(platform, _local_address(dst), "read",
+                                                (*ctl, *p_off, *valid), lambda: read(dst))
                     insert = _file_order_read_insert(mesh, shape, jnp.dtype(dtype),
                         spec, k, compact, carrier, real, schedule)
                     result, j = insert(result, piece, j)
-                    prev_piece = piece
-                    landed = result
-            if landed is not None:
-                watch(landed)
-        if landed is not None:
-            _LANE.track_read(self._dispatcher, landed)
+                    prev_done = piece_done
+                    last_done = piece_done
+            if last_done is not None:
+                watch(last_done)
+        if last_done is not None:
+            _LANE.track_read(self._dispatcher, last_done)
         return result
 
     # ------------------------------------------------------------------

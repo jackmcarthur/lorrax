@@ -223,6 +223,7 @@ from symmetry_maps.maps import (
     unfold_file_wedge_band_operator,
     unfold_wavefunction_local,
     unfold_star_wedge_to_full_bz,
+    unfold_vector,
     star_select,
     star_spread,
     tau_phase_row,
@@ -298,6 +299,7 @@ from symmetry_maps.orbit_syms import (
     centroid_source_map_and_wrap,
     fft_grid_pullback_perm,
     project_polar_fft_field,
+    symmetrize_scalar_fft_field,
     grid_point_image_perm,
     orbit_images,
     permutation_orbit_labels,
@@ -349,9 +351,10 @@ __all__ = [
     # directed band-matrix edges: pure table + the one symmetry action
     "directed_edge_orbit_table", "q_stencil_orbit_table",
     "apply_band_matrix_symmetry",
-    # the two named unfolds (file wedge vs star wedge)
+    # the two named unfolds (file wedge vs star wedge) + canonical flat-IBZ primitives
     "unfold_file_wedge_to_full_bz", "unfold_star_wedge_to_full_bz",
     "unfold_file_wedge_polar_matrix", "unfold_file_wedge_band_operator",
+    "unfold_vector",
     "unfold_wavefunction_local",
     "reduce_full_bz_to_file_wedge", "star_tables_of",
     "star_wedge_rows", "star_wedge_tables",
@@ -376,6 +379,7 @@ __all__ = [
     "permutation_orbit_labels",
     "fft_grid_pullback_perm", "grid_point_image_perm",
     "PolarFFTFieldProjection", "project_polar_fft_field",
+    "symmetrize_scalar_fft_field",
     "r_action_forward", "r_action_forward_one",
     "snap_to_grid_and_split_wrap",
     "recover_atomic_space_group",

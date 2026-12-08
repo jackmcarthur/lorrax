@@ -18,7 +18,7 @@ page: files
 | `isdf_tensors_<N_mu>.h5` | — | gw | Exactly one, beside the input file or in its `tmp/`. ψ at the centroids, energies, $V_\bq$ tiles, static $W_\bq$, heads. |
 | `zeta_q.h5` | — | gw | Beside the ISDF tensor file. Read by `interp`, which needs it on the full BZ, and by `refit`. `ongrid` does not read it. |
 | `WFN.h5` | `wfn_file` | DFT + pw2bgw | The H-transform input; also gives the occupied count. |
-| `centroids_frac_<N>.txt` | `centroids_file` | centroids | Required. On a downfolded ISDF tensor file, the parent table recorded in the file. A table with a `centroid lattice` line (from `--refine coulomb`) refuses (`GATE centroid_lattice_unported`); select without `--refine` for this driver. |
+| `centroids_frac_<N>.txt` | `centroids_file` | centroids | Required. On a downfolded ISDF tensor file, the parent table recorded in the file. Rows on the FFT grid or on the centroid lattice its header names (a refined table). |
 | `eqp1.dat` | `eqp_corrections` | gw | Diagonal QP energies on the wedge, unfolded on load. |
 | `dipole.h5` | `dipole_file` | dipole | Only with the mini-BZ head average. Default: beside the input file. |
 

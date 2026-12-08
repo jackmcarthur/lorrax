@@ -840,55 +840,64 @@ def _pruned_1d_fft(arr, axis: int, n_out: int, active_idx, is_identity: bool):
     """Exact 1D backward-norm FFT expanding sparse ``active_idx`` support to ``n_out``."""
     if n_out == 1:
         return arr
+    if arr.dtype == jnp.complex128:
+        from common.fourier_plan import LocalFourierPlan
+        in_sup = None if is_identity else {axis: np.asarray(active_idx, dtype=np.int64)}
+        return LocalFourierPlan(
+            (int(n_out),), (axis,), sign=-1, norm="backward", in_support=in_sup)(arr)
+    from common.fft_helpers import local_fftn3
     if is_identity:
-        return jnp.fft.fft(arr, axis=axis, norm="backward")
+        return local_fftn3(arr, axes=(axis,), norm="backward")
     shape = list(arr.shape)
     shape[axis] = int(n_out)
     padded = jnp.zeros(tuple(shape), dtype=arr.dtype)
     idx = [slice(None)] * arr.ndim
     idx[axis] = jnp.asarray(active_idx, dtype=jnp.int32)
     padded = padded.at[tuple(idx)].set(arr)
-    return jnp.fft.fft(padded, axis=axis, norm="backward")
+    return local_fftn3(padded, axes=(axis,), norm="backward")
+
+
+def _pruned_multi_fft(arr, axes_src: tuple[int, ...], axes_plan: tuple[int, ...], plan: dict):
+    """Run one multi-axis ``LocalFourierPlan`` on c128 (omitting ``Nf == 1`` axes)."""
+    Nf = plan["fine_grid"]
+    active = plan["active"]
+    is_id = plan["is_identity"]
+    live = [(ax, pa) for ax, pa in zip(axes_src, axes_plan) if int(Nf[pa]) > 1]
+    if not live:
+        return arr
+    if arr.dtype == jnp.complex128:
+        from common.fourier_plan import LocalFourierPlan
+        extents = tuple(int(Nf[pa]) for _, pa in live)
+        axes = tuple(ax for ax, _ in live)
+        in_sup = {
+            ax: np.asarray(active[pa], dtype=np.int64)
+            for ax, pa in live if not is_id[pa]
+        }
+        return LocalFourierPlan(
+            extents, axes, sign=-1, norm="backward", in_support=in_sup or None)(arr)
+    box_shape = plan["box_shape"]
+    ordered = sorted(
+        live, key=lambda pair: (Nf[pair[1]] / max(box_shape[pair[1]], 1), Nf[pair[1]], pair[1]))
+    out = arr
+    for ax, pa in ordered:
+        out = _pruned_1d_fft(out, axis=ax, n_out=Nf[pa],
+                             active_idx=active[pa], is_identity=is_id[pa])
+    return out
 
 
 def _pruned_3d_fft_box(box, plan: dict):
-    """Run 3-stage WS-box-pruned 3D FFT on ``box (S0, S1, S2, *tail)`` -> ``(Nf0, Nf1, Nf2, *tail)``."""
-    Nf = plan["fine_grid"]
-    active = plan["active"]
-    is_id = plan["is_identity"]
-    arr = box
-    for a in plan["fft_order"]:
-        arr = _pruned_1d_fft(arr, axis=a, n_out=Nf[a],
-                             active_idx=active[a], is_identity=is_id[a])
-    return arr
+    """Run WS-box-pruned 3D FFT on ``box (S0, S1, S2, *tail)`` -> ``(Nf0, Nf1, Nf2, *tail)``."""
+    return _pruned_multi_fft(box, (0, 1, 2), (0, 1, 2), plan)
 
 
 def _pruned_2d_fft_yz(slab, plan: dict):
-    """Run 2-stage WS-box-pruned 2D FFT on ``slab (mx, S1, S2, *tail)`` -> ``(mx, Nf1, Nf2, *tail)``."""
-    Nf = plan["fine_grid"]
-    active = plan["active"]
-    is_id = plan["is_identity"]
-    box_shape = plan["box_shape"]
-    order_yz = sorted((1, 2), key=lambda a: (Nf[a] / max(box_shape[a], 1), Nf[a], a))
-    arr = slab
-    for a in order_yz:
-        arr = _pruned_1d_fft(arr, axis=a, n_out=Nf[a],
-                             active_idx=active[a], is_identity=is_id[a])
-    return arr
+    """Run WS-box-pruned 2D FFT on ``slab (mx, S1, S2, *tail)`` -> ``(mx, Nf1, Nf2, *tail)``."""
+    return _pruned_multi_fft(slab, (1, 2), (1, 2), plan)
 
 
 def _pruned_2d_fft_xy(slab, plan: dict):
-    """Run 2-stage WS-box-pruned 2D FFT on ``slab (S0, S1, *tail)`` -> ``(Nf0, Nf1, *tail)``."""
-    Nf = plan["fine_grid"]
-    active = plan["active"]
-    is_id = plan["is_identity"]
-    box_shape = plan["box_shape"]
-    order_xy = sorted((0, 1), key=lambda a: (Nf[a] / max(box_shape[a], 1), Nf[a], a))
-    arr = slab
-    for a in order_xy:
-        arr = _pruned_1d_fft(arr, axis=a, n_out=Nf[a],
-                             active_idx=active[a], is_identity=is_id[a])
-    return arr
+    """Run WS-box-pruned 2D FFT on ``slab (S0, S1, *tail)`` -> ``(Nf0, Nf1, *tail)``."""
+    return _pruned_multi_fft(slab, (0, 1), (0, 1), plan)
 
 
 def pair_ws_box_fft_grid(box, plan: dict, *, q_start=None,

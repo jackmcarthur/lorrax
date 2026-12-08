@@ -40,13 +40,48 @@ if __name__ == "__main__":
     refuse_bad_argv(build_parser())
 
 from runtime import debug_print, initialize_communicator_stack
-RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+from runtime.run_session import RunSession
+from tdagw.td_config import read_td_deck
 
-from runtime.run_session import RunSession                       # noqa: E402
-from tdagw import stages                                           # noqa: E402
-from tdagw.td_config import read_td_deck                           # noqa: E402
-from tdagw.td_log import TdReport, log_path                        # noqa: E402
-from tdagw.tdgw_io import efield_function                          # noqa: E402
+from typing import TYPE_CHECKING
+
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({"stages", "TdReport", "log_path", "efield_function"})
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    stages = TdReport = log_path = efield_function = _LAZY
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    from tdagw import stages
+    from tdagw.td_log import TdReport, log_path
+    from tdagw.tdgw_io import efield_function
+
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+    _load_deps()
+    return RUNTIME
+
+
+def __getattr__(name: str):
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 STAGES = (("TD system", "tdagw.system"), ("self-energy model", "tdagw.self_energy"),
           ("outputs", "tdagw.outputs"), ("stiff basis", "tdagw.stiff_basis"),
@@ -62,6 +97,7 @@ def _deck_and_source(path):
     The source is the GN-PPM GW run's own poles: the GW driver runs here, in
     this process, before the TD run's session (``stages.collision_source``).
     """
+    _ensure_runtime()
     deck = read_td_deck(path)
     return deck, stages.collision_source(deck, RUNTIME.mesh)
 

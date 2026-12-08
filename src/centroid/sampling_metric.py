@@ -23,6 +23,7 @@ from common.log import get_logger
 log = get_logger(__name__)
 
 _GAMMA_MODES = ("charge", "transverse")
+_PSI_STASH_MAX_BYTES_PER_RANK = 12 << 30  # deterministic O(WFN / P) host stash cap for --refine coulomb reuse
 
 
 @jax.jit
@@ -324,6 +325,7 @@ def build_feature_metric_diagonal(
     verbose: bool = True,
     return_densities: bool = False,
     density_windows: tuple[tuple[int, int], tuple[int, int]] | None = None,
+    retain_psi_out: dict | None = None,
 ):
     """Build the q=0 feature-Gram diagonal on the WFN FFT grid.
 
@@ -474,6 +476,23 @@ def build_feature_metric_diagonal(
     current_lift = resolve_four_current_representation(
         mode == "transverse", None).current_lift
     t0 = time.perf_counter()
+    contiguous_segs = (
+        bool(segments)
+        and segments[0][0] == union_lo
+        and segments[-1][1] == union_hi
+        and all(a[1] == b[0] for a, b in zip(segments[:-1], segments[1:]))
+    )
+    per_proc_bytes = (int(parents_used.size) * (union_hi - union_lo) * int(ns)
+                      * int(wfn.ngkmax) * 16) // max(1, int(world))
+    do_stash = (retain_psi_out is not None and mode == "charge" and contiguous_segs
+                and per_proc_bytes <= _PSI_STASH_MAX_BYTES_PER_RANK)
+    stash_chunks: list = []
+    stash_shards: dict = {}
+    band_subchunks = [
+        (lo, min(lo + band_chunk, s1), m_slots, s_slots)
+        for s0, s1, m_slots, s_slots in segments
+        for lo in range(s0, s1, band_chunk)
+    ]
     row_fields = jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
     rho_rows = [jnp.zeros((sym_rows.size, n_grid), dtype=jnp.float64)
                 for _ in rho_windows]
@@ -483,48 +502,48 @@ def build_feature_metric_diagonal(
         box_index = wfn.box_index(k=k_spec, cache=False)
         metric_density = [None] * len(metric_windows)
         scalar_density = [None] * len(extra_rho_tuple)
-        for lo in range(union_lo, union_hi, band_chunk):
-            hi = min(lo + band_chunk, union_hi)
-            active_segs = [seg for seg in segments
-                           if seg[0] < hi and seg[1] > lo]
-            if not active_segs:
-                continue
-            bands = np.arange(lo, hi)
+        for lo, hi, m_slots, s_slots in band_subchunks:
             with timing.section("metric.load"):
                 psi_g = wfn.load(bands=(lo, hi), k=k_spec,
                                  sharding=band_sphere_spec(),
                                  bispinor=(mode == "transverse"),
                                  bispinor_lift=current_lift)
                 psi_g.block_until_ready()
-            for s0, s1, m_slots, s_slots in active_segs:
-                unit = ((bands >= s0) & (bands < s1)).astype(np.float64)
-                if not unit.any():
-                    continue
-                need_matrix = bool(m_slots) and (ns > 1)
-                part = rho_from_wfns(
-                    psi_g, np.broadcast_to(unit, (len(chunk), unit.size)),
-                    np.ones(len(chunk)), mesh=mesh, box_index=box_index,
-                    fft_grid=fft_grid, cell_volume=cell_volume,
-                    spin_degeneracy=1.0,
-                    return_spin_density_matrix=need_matrix,
-                    per_k=True, memory_budget_bytes=budget)
-                if m_slots:
-                    part_mat = (part[:, None, None].astype(jnp.complex128)
-                                if ns == 1 else part)
-                    _add_to_slots(metric_density, m_slots, part_mat)
-                    if s_slots:
-                        scalar_part = (_spin_trace(part) if ns > 1 else part)
-                        _add_to_slots(scalar_density, s_slots, scalar_part)
-                        del scalar_part
-                    del part_mat
-                else:
-                    # Extra scalar-only window segment: rho_from_wfns returns
-                    # (K, nx, ny, nz) float64 directly (4x less HBM for ns=2).
-                    _add_to_slots(scalar_density, s_slots, part)
-                # The first part may be the running density itself. Drop only
-                # this Python reference, never delete its device buffer.
-                del part
-            del psi_g
+            if do_stash:
+                b_slices = []
+                parts = []
+                for sh in psi_g.addressable_shards:
+                    idx_b = sh.index[1]
+                    bs = 0 if idx_b.start is None else int(idx_b.start)
+                    be = int(psi_g.shape[1]) if idx_b.stop is None else int(idx_b.stop)
+                    b_slices.append((bs, be))
+                    parts.append(np.array(sh.data, dtype=np.complex128, copy=True))
+                stash_chunks.append((c0, c0 + len(chunk), lo, hi, tuple(b_slices), int(psi_g.shape[1])))
+                stash_shards[(c0, lo)] = parts
+            need_matrix = bool(m_slots) and (ns > 1)
+            part = rho_from_wfns(
+                psi_g, np.ones((len(chunk), hi - lo), dtype=np.float64),
+                np.ones(len(chunk)), mesh=mesh, box_index=box_index,
+                fft_grid=fft_grid, cell_volume=cell_volume,
+                spin_degeneracy=1.0,
+                return_spin_density_matrix=need_matrix,
+                per_k=True, memory_budget_bytes=budget)
+            if m_slots:
+                part_mat = (part[:, None, None].astype(jnp.complex128)
+                            if ns == 1 else part)
+                _add_to_slots(metric_density, m_slots, part_mat)
+                if s_slots:
+                    scalar_part = (_spin_trace(part) if ns > 1 else part)
+                    _add_to_slots(scalar_density, s_slots, scalar_part)
+                    del scalar_part
+                del part_mat
+            else:
+                # Extra scalar-only window segment: rho_from_wfns returns
+                # (K, nx, ny, nz) float64 directly (4x less HBM for ns=2).
+                _add_to_slots(scalar_density, s_slots, part)
+            # The first part may be the running density itself. Drop only
+            # this Python reference, never delete its device buffer.
+            del part, psi_g
         chunk_weights = jnp.asarray(row_weights[c0:c0 + k_chunk])
         for w, (kind, slot) in enumerate(rho_sources):
             if kind == "metric":
@@ -579,6 +598,14 @@ def build_feature_metric_diagonal(
             f"parents over {int(mesh.devices.size)} band shard(s), "
             f"{sym_rows.size} pullback row(s)) built in "
             f"{time.perf_counter() - t0:.2f}s")
+    if do_stash:
+        retain_psi_out.clear()
+        retain_psi_out.update(
+            parents=np.asarray(parents_used, dtype=np.int64),
+            union_lo=int(union_lo), union_hi=int(union_hi),
+            nspinor=int(ns), ngkmax=int(wfn.ngkmax),
+            chunks=stash_chunks, shards=stash_shards,
+        )
     if not return_densities:
         return metric
     rho = [np.maximum(np.asarray(gather_to_host(field), dtype=np.float64), 0.0)

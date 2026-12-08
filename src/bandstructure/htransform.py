@@ -8,48 +8,91 @@ Reads the deck's WFN and centroids, fits or reuses the Galerkin basis, runs
 the interpolated bands; with ``get_centroids_fi`` it also builds the fine-k
 BSE handoff (``bse_setup.compute_wfns_fi``).
 """
+from __future__ import annotations
+
 import os
 import argparse
 
-# THE startup call (runtime module docstring): env defaults, fail-fast
-# hook, jax.distributed, CPU fallback, the run's clique-warmed ('x','y')
-# mesh, compile cache, rank-0 report.  MUST run before this module's own
-# `import jax` AND before `import numpy`: importing runtime is what sets
-# OPENBLAS_THREAD_TIMEOUT, and OpenBLAS reads it in the constructor that
-# runs with numpy (runtime.tune_blas_threading; tests/test_runtime_blas_env.py
-# enforces this order).  This module is the CLI only; the library half is
-# ``bandstructure.fh_interp``, which starts no runtime.
 from runtime import debug_print, initialize_communicator_stack
-
-import numpy as np                                                  # noqa: E402
-RUNTIME = initialize_communicator_stack(print_fn=debug_print)
-
-import jax
 
 from common import timing
 from common.units import RYD_TO_EV
-from common.collectives import gather_to_host
-# This driver reads a raw params dict rather than ``LorraxConfig``; use the
-# parser-cached linalg profile rather than interpreting its public dial here.
-from gw.gw_config import (
-    infer_material_class,
-    linalg_resolution,
-    read_cohsex_input,
-    resolve_distrib_la_batched_route,
-    resolve_eigh_backend,
-)
 from common.log import get_logger, message
-from common.preprocessing_output import StageSequence
 from runtime.run_session import RunSession
-from .production_report import HTransformProductionReport
-from .fh_interp import (
-    GALERKIN_BASIS_FILE, _build_mesh_xy, band_window, compact_galerkin_state,
-    h_transform, initialize_kpath, initialize_wfns,
-    resolve_qp_hamiltonian_state, setup_wfn_and_sym,
-)
 
 # ``logger``, not ``log``: the functions below name their report sink ``log``.
 logger = get_logger(__name__)
+
+from typing import TYPE_CHECKING
+
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({
+    "np", "jax", "gather_to_host", "infer_material_class", "linalg_resolution",
+    "read_cohsex_input", "resolve_distrib_la_batched_route",
+    "resolve_eigh_backend", "StageSequence", "HTransformProductionReport",
+    "GALERKIN_BASIS_FILE", "_build_mesh_xy", "band_window",
+    "compact_galerkin_state", "h_transform", "initialize_kpath",
+    "initialize_wfns", "resolve_qp_hamiltonian_state", "setup_wfn_and_sym",
+})
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    np = jax = gather_to_host = infer_material_class = linalg_resolution = _LAZY
+    read_cohsex_input = resolve_distrib_la_batched_route = _LAZY
+    resolve_eigh_backend = StageSequence = HTransformProductionReport = _LAZY
+    GALERKIN_BASIS_FILE = _build_mesh_xy = band_window = _LAZY
+    compact_galerkin_state = h_transform = initialize_kpath = _LAZY
+    initialize_wfns = resolve_qp_hamiltonian_state = setup_wfn_and_sym = _LAZY
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    import numpy as np
+    import jax
+    from common.collectives import gather_to_host
+    from gw.gw_config import (
+        infer_material_class,
+        linalg_resolution,
+        read_cohsex_input,
+        resolve_distrib_la_batched_route,
+        resolve_eigh_backend,
+    )
+    from common.preprocessing_output import StageSequence
+    from .production_report import HTransformProductionReport
+    from .fh_interp import (
+        GALERKIN_BASIS_FILE, _build_mesh_xy, band_window, compact_galerkin_state,
+        h_transform, initialize_kpath, initialize_wfns,
+        resolve_qp_hamiltonian_state, setup_wfn_and_sym,
+    )
+
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+    _load_deps()
+    return RUNTIME
+
+
+def _open_session(report_path):
+    _ensure_runtime()
+    return RunSession(RUNTIME, "htransform", HTransformProductionReport, report_path)
+
+
+def __getattr__(name: str):
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def metal_dft_efermi_ry(wfn):
@@ -62,6 +105,7 @@ def metal_dft_efermi_ry(wfn):
     authenticates the WFN.  E_F never moves: nothing is refilled or re-found
     on the path.
     """
+    _load_deps()
     import xml.etree.ElementTree as ET
     if infer_material_class(wfn.occs) != "metal":
         return None
@@ -83,6 +127,7 @@ def metal_dft_efermi_ry(wfn):
 
 
 def plot_bands(result):
+    _load_deps()
     kpath_frac, x_path, node_indices, node_labels, gamma_positions = result["kpath_data"]
     energies_sorted = result["energies_sorted"]
     gamma_exact = result["gamma_exact"]
@@ -144,6 +189,7 @@ def _energy_axis_label(result):
 
 def plot_colored_bands(result, values, *, label, path, signed, clip=1.0):
     """Path bands colored by one band value on a linear scale clipped at ``clip``."""
+    _load_deps()
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -221,6 +267,7 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
     """
     if not colors and not moments_grid and velocity is None:
         return []
+    _load_deps()
     from functools import partial
     from gw.degen_average import average_within_degenerate_sets
     from psp.pseudos import load_pseudopotentials
@@ -402,6 +449,7 @@ def write_bands_to_file(output_path: str, energies_on_path, kpath_frac, x_path,
                         energy_zero: str | None = None):
     if energies_on_path is None or kpath_frac is None or x_path is None:
         return
+    _load_deps()
     # Same family as ``bse_io.write_eigenvectors_stream``: a WRITER must not
     # assume the layout of what it is handed.  ``energies_on_path`` comes
     # straight out of ``_post_kpath`` with the q axis tiled over the mesh.
@@ -455,6 +503,7 @@ def write_fine_grid_bands(params, *, ctilde, B_at_mu, enk_sigma, meta, wfn, mesh
     ((nk, nb)), ``bands`` (1-based); attributes ``kgrid``, ``kgrid_shift``.
     Returns the file's path.
     """
+    _load_deps()
     import h5py
 
     from .bse_setup import compute_wfns_fi, parse_kgrid_shift
@@ -520,6 +569,7 @@ def write_fine_grid_bands(params, *, ctilde, B_at_mu, enk_sigma, meta, wfn, mesh
 
 def _fetch_host_enk_and_stats(enk_sigma, c_stats_dev):
     """Fetch optional device ``ctilde`` finite-stats and host ``enk_sigma`` in one sync."""
+    _load_deps()
     if isinstance(enk_sigma, np.ndarray):
         c_host = (None if c_stats_dev is None
                   else np.asarray(jax.device_get(c_stats_dev), dtype=np.float64))
@@ -547,7 +597,8 @@ def _report_input_finiteness(ctilde, enk_host: np.ndarray, c_stats_host,
     sanity_mod.check_finite("htransform band energies", enk_host, print_fn=log)
 
 
-def main(argv=None):
+def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser (JAX-free, shared with ``refuse_bad_argv``)."""
     parser = add_band_character_arguments(argparse.ArgumentParser(
         allow_abbrev=False, description="Hamiltonian interpolation driver"))
     parser.add_argument("-i", "--input", required=True, help="Input file")
@@ -580,7 +631,11 @@ def main(argv=None):
              "window, so standalone output requires interior returned bands. "
              "Default: 4 (the measured shoulder depth). Zero is retained only "
              "as a red/reproduction arm and will normally refuse.")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
     input_dir = os.path.dirname(os.path.abspath(args.input))
 
     def _output_path(value: str) -> str:
@@ -588,8 +643,7 @@ def main(argv=None):
 
     output_path = _output_path(args.output_file)
     report_path = _output_path(args.report_file)
-    with RunSession(RUNTIME, "htransform", HTransformProductionReport,
-                    report_path) as run, StageSequence(3) as stages:
+    with _open_session(report_path) as run, StageSequence(3) as stages:
         report = run.report
         log = report.legacy_print
         if args.qp_rotations:
@@ -615,7 +669,7 @@ def main(argv=None):
                 or args.moments_grid):
             _missing.append("K_POINTS crystal_b is required")
         if _missing:
-            parser.error("\n".join(_missing))
+            build_parser().error("\n".join(_missing))
         # The deck's linalg dial selects the eigensolver and the batch route.
         eigh_backend = resolve_eigh_backend(params)
         distrib_la_batched_route = resolve_distrib_la_batched_route(params)
@@ -862,6 +916,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from runtime.cli_seam import refuse_bad_argv
+    refuse_bad_argv(build_parser())
     # ``runtime.finalize_process``, not a bare ``SystemExit``: the explicit
     # ``wfn.close()`` above removes the collective from ``__del__``, and this
     # removes the SECOND unordered collective — ``ffi.io._atexit_close_all``,

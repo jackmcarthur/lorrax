@@ -628,29 +628,47 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
         C_R(R, μ, ν)      = Σ_{a,b} |P_R(R; a,b,μ,ν)|²
         C_q(q, μ, ν)      = (1/N_k) · FFT_R(C_R)[q]
 
-    Supports arbitrary row ordering of ``zx['qfr']`` and arbitrary uniform
-    grid shifts (falling back to the direct DFT only for non-uniform ``qfr``).
+    Supports both full-BZ (``nq == nk``) and IBZ (``nq < nk``) stored ζ tables,
+    arbitrary row ordering of ``zx['qfr']``, and arbitrary uniform grid shifts
+    (falling back to the direct DFT only for non-uniform ``qfr``).
     Returns ``C_q`` sharded on the ``(μ, ν)`` face ``P(None, 'x', 'y')``.
     """
     from common.fft_helpers import make_flat_k_fftn, make_flat_k_ifftn
 
-    nq, nb, ns, n_mu = int(zx["nq"]), int(zx["nb"]), int(zx["ns"]), int(zx["n_mu"])
+    nq = int(zx["nq"])
+    nk, nb, ns, n_mu = int(zx.get("nk", nq)), int(zx["nb"]), int(zx["ns"]), int(zx["n_mu"])
     psi = _coarse_device_psi(zx, mesh_xy)
     kg = np.asarray(zx["kgrid"], dtype=np.int64)
     kg_t = (int(kg[0]), int(kg[1]), int(kg[2]))
     rep = NamedSharding(mesh_xy, P())
-    face3 = _ns(mesh_xy, P(None, "x", "y"), (nq, n_mu, n_mu), "build_cq.C_q")
+    face3_out = _ns(mesh_xy, P(None, "x", "y"), (nq, n_mu, n_mu), "build_cq.C_q")
+    face3_k = _ns(mesh_xy, P(None, "x", "y"), (nk, n_mu, n_mu), "build_cq.C_q_full")
 
-    grid_map = _uniform_qfr_grid_map(zx["qfr"], kg)
+    qfr_for_grid = zx["qfr"] if nq == nk else zx.get("qfr_full")
+    grid_map = (_uniform_qfr_grid_map(qfr_for_grid, kg)
+                if qfr_for_grid is not None else None)
+    if grid_map is None and nq < nk and nk == int(np.prod(kg)):
+        # IBZ ζ with canonical C-order full-BZ psi.
+        perm_to_grid = np.arange(nk, dtype=np.int32)
+        k_int = np.rint(np.asarray(zx["qfr"], dtype=np.float64) * kg[None, :]).astype(np.int64) % kg[None, :]
+        flat_coord = ((k_int[:, 0] * kg[1] + k_int[:, 1]) * kg[2] + k_int[:, 2]).astype(np.int32)
+        grid_map = (perm_to_grid, flat_coord, np.zeros(3, dtype=np.float64), False)
+    elif grid_map is not None and nq < nk:
+        perm_to_grid, _, q0, has_shift = grid_map
+        k_int = np.rint(np.asarray(zx["qfr"], dtype=np.float64) * kg[None, :]).astype(np.int64) % kg[None, :]
+        flat_coord = ((k_int[:, 0] * kg[1] + k_int[:, 1]) * kg[2] + k_int[:, 2]).astype(np.int32)
+        grid_map = (perm_to_grid, flat_coord, q0, has_shift)
+
     if grid_map is not None:
         perm_to_grid, flat_coord, q0, has_shift = grid_map
-        is_c_order = bool(np.array_equal(perm_to_grid, np.arange(nq, dtype=np.int32)))
-        spec_5d = P(None, None, None, face3.spec[1], face3.spec[2])
+        is_c_order_psi = bool(np.array_equal(perm_to_grid, np.arange(nk, dtype=np.int32)))
+        is_c_order_out = bool(nq == nk and np.array_equal(flat_coord, np.arange(nk, dtype=np.int32)))
+        spec_5d = P(None, None, None, face3_k.spec[1], face3_k.spec[2])
         flat_ifftn = make_flat_k_ifftn(mesh_xy, kg_t, spec_5d, norm="backward")
         flat_fftn = make_flat_k_fftn(mesh_xy, kg_t, spec_5d, norm="backward")
-        psi_x_sh = _ns(mesh_xy, P(None, None, face3.spec[1]), (nq, nb, n_mu), "build_cq.psi_x")
-        psi_y_sh = _ns(mesh_xy, P(None, None, face3.spec[2]), (nq, nb, n_mu), "build_cq.psi_y")
-        face3_real = _ns(mesh_xy, face3.spec, (nq, n_mu, n_mu), "build_cq.C_R")
+        psi_x_sh = _ns(mesh_xy, P(None, None, face3_k.spec[1]), (nk, nb, n_mu), "build_cq.psi_x")
+        psi_y_sh = _ns(mesh_xy, P(None, None, face3_k.spec[2]), (nk, nb, n_mu), "build_cq.psi_y")
+        face3_real = _ns(mesh_xy, face3_k.spec, (nk, n_mu, n_mu), "build_cq.C_R")
 
         phase_q0 = None
         if has_shift:
@@ -661,16 +679,16 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
             phase_q0 = device_put_process_local(
                 np.exp(-2j * np.pi * (Rw @ q0)), rep)
 
-        perm_dev = (None if is_c_order else
+        perm_dev = (None if is_c_order_psi else
                     device_put_process_local(perm_to_grid, rep))
-        coord_dev = (None if is_c_order else
+        coord_dev = (None if is_c_order_out else
                      device_put_process_local(flat_coord, rep))
 
-        @partial(jax.jit, out_shardings=face3)
+        @partial(jax.jit, out_shardings=face3_out)
         def _cq_fft(psi_in, perm_in, coord_in, phase_in):
             psi_g = psi_in if perm_in is None else jnp.take(psi_in, perm_in, axis=0)
             c_r0 = jax.lax.with_sharding_constraint(
-                jnp.zeros((nq, n_mu, n_mu), dtype=jnp.float64), face3_real)
+                jnp.zeros((nk, n_mu, n_mu), dtype=jnp.float64), face3_real)
 
             def _spin_pair(idx, c_r_acc):
                 a = idx // ns
@@ -681,8 +699,8 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
                     psi_g[:, :, b, :], psi_y_sh)
                 pk = jax.lax.with_sharding_constraint(
                     jnp.einsum("knm,knr->kmr", jnp.conj(pa), pb, optimize=True),
-                    face3)
-                p_r = flat_ifftn(pk) * float(nq)
+                    face3_k)
+                p_r = flat_ifftn(pk) * float(nk)
                 return jax.lax.with_sharding_constraint(
                     c_r_acc + (p_r.real * p_r.real + p_r.imag * p_r.imag),
                     face3_real)
@@ -692,7 +710,7 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
             if phase_in is not None:
                 c_r_c = c_r_c * phase_in[:, None, None]
             c_q_grid = flat_fftn(
-                jax.lax.with_sharding_constraint(c_r_c, face3)) * (1.0 / float(nq))
+                jax.lax.with_sharding_constraint(c_r_c, face3_k)) * (1.0 / float(nk))
             return c_q_grid if coord_in is None else jnp.take(c_q_grid, coord_in, axis=0)
 
         return _cq_fft(psi, perm_dev, coord_dev, phase_q0)
@@ -707,8 +725,8 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
                                    mesh_xy=mesh_xy)
     EqR_np = np.exp(2j * np.pi * (zx["qfr"] @ Rw.T))
     face3_R = _ns(mesh_xy, P(None, "x", "y"), (nR, n_mu, n_mu), "build_cq.C_R")
-    psi_x_sh = _ns(mesh_xy, P(None, None, face3.spec[1]), (q_chunk, nb, n_mu), "build_cq.psi_x")
-    psi_y_sh = _ns(mesh_xy, P(None, None, face3.spec[2]), (q_chunk, nb, n_mu), "build_cq.psi_y")
+    psi_x_sh = _ns(mesh_xy, P(None, None, face3_out.spec[1]), (q_chunk, nb, n_mu), "build_cq.psi_x")
+    psi_y_sh = _ns(mesh_xy, P(None, None, face3_out.spec[2]), (q_chunk, nb, n_mu), "build_cq.psi_y")
 
     @partial(jax.jit, donate_argnums=(0,), out_shardings=face3_R)
     def _pr_ab_acc(p_r, psi_c, eqr_c, a_idx, b_idx):
@@ -717,7 +735,7 @@ def build_cq(zx, mesh_xy: Mesh, q_chunk=None):
         pk = jnp.einsum("knm,knr->kmr", jnp.conj(pa), pb, optimize=True)
         return p_r + jnp.einsum("kR,kmr->Rmr", eqr_c, pk)
 
-    @partial(jax.jit, out_shardings=face3)
+    @partial(jax.jit, out_shardings=face3_out)
     def _cq_dft_final(c_r, eqr):
         return jnp.einsum("qr,rmv->qmv", jnp.conj(eqr) / nq, c_r)
 
@@ -771,14 +789,21 @@ def run_gates(zx, C_q):
                 for q in range(zx["nq"]))
     log("sphere_max|q+G|^2_minus_cutoff", max(0.0, k2max - zx["zeta_cutoff"]),
         1e-9)
-    vd = _batched_vq_relF(zx["ZG"], v_sphere_padded(zx), zx["Vqmunu"])
+    vd_ref = zx["Vqmunu"]
+    if int(zx["nq"]) < int(zx["nk"]) and int(vd_ref.shape[0]) == int(zx["nk"]):
+        kg_g = np.asarray(zx["kgrid"], dtype=np.int64)
+        ki_g = np.rint(zx["qfr"] * kg_g[None, :]).astype(np.int64) % kg_g[None, :]
+        rows_g = (ki_g[:, 0] * kg_g[1] + ki_g[:, 1]) * kg_g[2] + ki_g[:, 2]
+        vd_ref = vd_ref[rows_g]
+    vd = _batched_vq_relF(zx["ZG"], v_sphere_padded(zx), vd_ref)
     log("makeVq_vs_disk_Vqmunu_allq_max", float(np.max(vd)), 5e-6)
     # X^H X == C_q (torus convention) at q=0 — device Gram, k-CHUNK
     # accumulated (the host loop + serial-BLAS zgemm cost 13.7 s at 12×12;
     # the un-chunked X tensor would be nk·nb²·n_μ·16 B ≈ 14.7 GB at the
     # nb=80 fit window — never materialized)
     q = 0
-    kqs = np.array([kq_index(zx, k, q) for k in range(zx["nk"])])
+    kqs = (np.arange(zx["nk"]) if int(zx["nq"]) < int(zx["nk"])
+           else np.array([kq_index(zx, k, q) for k in range(zx["nk"])]))
 
     G = jnp.zeros((zx["n_mu"], zx["n_mu"]), dtype=jnp.complex128)
     for k0 in range(0, zx["nk"], 16):
@@ -791,7 +816,7 @@ def run_gates(zx, C_q):
     C_q0 = _to_host(C_q[0]) if isinstance(C_q, jax.Array) else C_q[0]
     log("XHX_vs_Cq_torus_q0",
         relF(np.asarray(jax.device_get(G)), C_q0), 1e-8)
-    for q in range(2):
+    for q in range(min(2, int(zx["nq"]))):
         v, n = v_sphere(zx, q)
         vs, _ = v_sphere(zx, q, kind="slab_sr", alpha=0.63)
         vl, _ = v_sphere(zx, q, kind="slab_lr", alpha=0.63)
@@ -966,6 +991,197 @@ def _to_host(x):
     return gather_to_host(x)
 
 
+@lru_cache(maxsize=8)
+def _unfold_fch_select_fn(mesh_xy: Mesh):
+    """Select parent rows, target G-slots, and apply TRS conjugation on ``P(None, ('x','y'), None)``."""
+    in_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
+    rep = NamedSharding(mesh_xy, P())
+
+    def _op(f_irr, irr_b, slot_b, trs_b):
+        f_sel = jnp.take(f_irr, irr_b, axis=0)
+        f_g = jnp.take_along_axis(f_sel, slot_b[:, None, :], axis=2)
+        return jnp.where(trs_b[:, None, None], jnp.conj(f_g), f_g)
+
+    return jax.jit(_op, in_shardings=(in_sh, rep, rep, rep), out_shardings=in_sh)
+
+
+@lru_cache(maxsize=8)
+def _take_axis0_sharded_fn(mesh_xy: Mesh, spec):
+    """Cached JIT ``jnp.take(x, idx, axis=0)`` preserving ``spec``."""
+    sh = NamedSharding(mesh_xy, spec)
+    rep = NamedSharding(mesh_xy, P())
+
+    def _op(x, idx):
+        return jnp.take(x, idx, axis=0)
+
+    return jax.jit(_op, in_shardings=(sh, rep), out_shardings=sh)
+
+
+@lru_cache(maxsize=8)
+def _stack_xy_faces_fn(mesh_xy: Mesh):
+    """Cached JIT stack of ``P('x', 'y')`` tiles onto ``P(None, 'x', 'y')``."""
+    out_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    def _op(rows):
+        return jnp.stack(rows, axis=0)
+
+    return jax.jit(_op, out_shardings=out_sh)
+
+
+@lru_cache(maxsize=8)
+def _unstack_xy_row_fn(mesh_xy: Mesh):
+    """Cached JIT row slice ``x[i]`` from ``P(None, 'x', 'y')`` onto ``P('x', 'y')``."""
+    in_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+    out_sh = NamedSharding(mesh_xy, P("x", "y"))
+    rep = NamedSharding(mesh_xy, P())
+
+    def _op(x, idx):
+        return x[idx]
+
+    return jax.jit(_op, in_shardings=(in_sh, rep), out_shardings=out_sh)
+
+
+def _prepare_ibz_plan(zx, GS):
+    """Build exact IBZ -> full-BZ unfold plan for ``prepare_coarse``, or ``None``.
+
+    Because ``F_μ(q; G) = exp(+2πi (q+G)·r_μ) (S_q ζ̃)_μ(q+G)`` is centroid-centered,
+    under any crystal space-group op ``{S | τ}`` (even nonsymmorphic) both the
+    translation phase ``exp(-i (S K_p)·τ)`` and lattice-wrap phase ``exp(-2πi q_p·L_μ)``
+    cancel identically, leaving:
+        F[q, μ, G] = C_s( F[p, α_s(μ), G_p] ),   q_p + G_p = S_s^{-1}(q + G).
+    And ``V_SRc`` transforms directly via ``symmetry_maps.unfold_isdf_operator(..., trs_rule='conj')``.
+    """
+    nq_stored = int(zx["nq"])
+    nk_full = int(zx.get("nk", nq_stored))
+    is_ibz_zeta = nq_stored < nk_full
+    tables = zx.get("qirr_tables")
+    sym_matrices = zx.get("sym_matrices")
+    if tables is None or sym_matrices is None:
+        if is_ibz_zeta:
+            raise ValueError(
+                "prepare_coarse: IBZ zeta_q.h5 requires authenticated paired V "
+                "qirr_tables and mf_header sym_matrices.")
+        return None
+    n_sp = int(tables.n_sym_spatial)
+    sym_mats = np.asarray(sym_matrices, dtype=np.int64)
+    if sym_mats.ndim != 3 or sym_mats.shape[0] < n_sp or sym_mats.shape[1:] != (3, 3):
+        if is_ibz_zeta:
+            raise ValueError(
+                f"prepare_coarse: sym_matrices shape {sym_mats.shape} cannot serve "
+                f"n_sym_spatial={n_sp}.")
+        return None
+    irr_idx = np.asarray(tables.irr_idx_q, dtype=np.int32)
+    sym_idx = np.asarray(tables.sym_idx_q, dtype=np.int32)
+    q_irr_tbl = np.asarray(tables.q_irr_frac, dtype=np.float64)
+    nq_irr = int(q_irr_tbl.shape[0])
+    nq_full = int(irr_idx.shape[0])
+    if nq_full != nk_full or nq_irr >= nq_full:
+        return None
+
+    S_sp = sym_mats[:n_sp].transpose(0, 2, 1)
+    S_all = np.concatenate([S_sp, -S_sp], axis=0)
+    S_all_inv = np.rint(np.linalg.inv(S_all.astype(np.float64))).astype(np.int64)
+    eye3 = np.eye(3, dtype=np.int64)
+    if not np.all(np.einsum("sij,sjk->sik", S_all, S_all_inv) == eye3[None]):
+        if is_ibz_zeta:
+            raise ValueError("prepare_coarse: non-unimodular symmetry matrix in zeta_q.h5")
+        return None
+
+    kg = np.asarray(zx["kgrid"], dtype=np.int64)
+    if is_ibz_zeta:
+        if nq_stored != nq_irr:
+            raise ValueError(
+                f"prepare_coarse: IBZ zeta nq={nq_stored} != qirr_tables n_q_irr={nq_irr}")
+        parent_src_rows = np.arange(nq_irr, dtype=np.int32)
+        q_irr_use = np.asarray(zx["qfr"], dtype=np.float64)
+    else:
+        parent_src_rows = np.empty(nq_irr, dtype=np.int32)
+        for p in range(nq_irr):
+            ki = tuple(int(v) for v in (np.rint(q_irr_tbl[p] * kg).astype(np.int64) % kg))
+            if ki not in zx["k_lookup"]:
+                return None
+            parent_src_rows[p] = int(zx["k_lookup"][ki])
+        q_irr_use = np.asarray(zx["qfr"], dtype=np.float64)[parent_src_rows]
+
+    qfr_full = np.asarray(zx.get("qfr_full", zx["qfr"]), dtype=np.float64)
+    if qfr_full.shape != (nq_full, 3):
+        if is_ibz_zeta:
+            raise ValueError(f"prepare_coarse: qfr_full shape {qfr_full.shape} != ({nq_full}, 3)")
+        return None
+
+    # Verify S_all[s] @ q_irr[p] == qfr_full[q] (mod Z^3) and build exact G_p lookup.
+    nG = int(GS.shape[1])
+    GS_f = GS.astype(np.float64)
+    g_lut = {tuple(int(x) for x in GS[:, g]): g for g in range(nG)}
+    g_list = [GS[:, g].astype(np.int64) for g in range(nG)]
+    slot_map = np.empty((nq_full, nG), dtype=np.int32)
+    for q in range(nq_full):
+        p = int(irr_idx[q])
+        s = int(sym_idx[q])
+        if s < 0 or s >= S_all.shape[0]:
+            if is_ibz_zeta:
+                raise ValueError(f"prepare_coarse: sym_idx[{q}]={s} out of range")
+            return None
+        diff = S_all[s] @ q_irr_use[p] - qfr_full[q]
+        if np.max(np.abs(diff - np.rint(diff))) > 1e-10:
+            if is_ibz_zeta:
+                raise ValueError(
+                    f"prepare_coarse: symmetry map mismatch at full q={q} "
+                    f"(p={p}, s={s}, diff={diff.tolist()}).")
+            return None
+        Gp_f = (S_all_inv[s] @ (qfr_full[q][:, None] + GS_f)) - q_irr_use[p][:, None]
+        Gp = np.rint(Gp_f).astype(np.int64)
+        if np.max(np.abs(Gp_f - Gp)) > 1e-10:
+            if is_ibz_zeta:
+                raise ValueError(f"prepare_coarse: non-integer G_p at q={q}")
+            return None
+        for g in range(nG):
+            gt = (int(Gp[0, g]), int(Gp[1, g]), int(Gp[2, g]))
+            idx_g = g_lut.get(gt)
+            if idx_g is None:
+                idx_g = len(g_list)
+                g_lut[gt] = idx_g
+                g_list.append(Gp[:, g])
+            slot_map[q, g] = idx_g
+
+    GS_ext = np.ascontiguousarray(np.stack(g_list, axis=1), dtype=np.int64)
+    parent_full_rows = np.empty(nq_irr, dtype=np.int32)
+    for p in range(nq_irr):
+        hits = np.flatnonzero((irr_idx == p) & (sym_idx == 0))
+        if hits.size != 1:
+            if is_ibz_zeta:
+                raise ValueError(f"prepare_coarse: parent {p} missing identity row")
+            return None
+        parent_full_rows[p] = int(hits[0])
+
+    return {
+        "tables": tables,
+        "irr_idx": irr_idx,
+        "sym_idx": sym_idx,
+        "q_irr": q_irr_use,
+        "qfr_full": qfr_full,
+        "parent_src_rows": parent_src_rows,
+        "parent_full_rows": parent_full_rows,
+        "GS_ext": GS_ext,
+        "slot_map": slot_map,
+        "n_sym_spatial": n_sp,
+        "nq_irr": nq_irr,
+        "nq_full": nq_full,
+    }
+
+
+def _read_zg_rows(zg_tiles, rows_np, sharding, mesh_xy: Mesh):
+    """Read a contiguous or scattered list of q rows from ``zx['ZG']``."""
+    rows = np.asarray(rows_np, dtype=np.int64).ravel()
+    nb = int(rows.size)
+    if nb == 0:
+        raise ValueError("_read_zg_rows: empty row selection")
+    if np.array_equal(rows, np.arange(int(rows[0]), int(rows[0]) + nb)):
+        return zg_tiles.read_q_slab(int(rows[0]), nb, sharding=sharding)
+    chunks = [zg_tiles.read_q_slab(int(r), 1, sharding=sharding) for r in rows]
+    return _concat_axis0_fn(sharding)(*chunks)
+
+
 def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                    eigh_backend: str = "auto", q_chunk: int = 48,
                    distrib_la_batched_route: str = "batch_reshard",
@@ -984,35 +1200,16 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
                                host blocks owned by this process only
       W        (nq, nG)        LSQ weights v_LR(q+G) (head slot → 0)
       gz_cols  {gz: cols}      per-G_z column index into GS
+      qfr      (nq_full, 3)    full-BZ coarse q grid matching V_SRc/Fch/W
 
-    The per-coarse-q linear algebra is q-BATCHED on device in chunks of
-    ``q_chunk``, sharded ``P(('x','y'))`` on the q axis (each device owns its
-    q-shard end to end — eigh, S_q = R g_ε(Λ) R^H, V_c = conj(S)(V_ref −
-    V_LR)conj(S), ζ̃-cleaning, and the phase-factored superset gather all
-    run without collectives), followed by a reshard to all-rank centroid columns for the local fit. The
-    per-q sphere is zero-padded to ``ngkmax`` (pad channels carry v = 0, so
-    they contribute exact zeros — same arithmetic as the per-q truncation)
-    which keeps the whole stage at ≤2 XLA compiles instead of one per
-    distinct sphere size (15 at MoS2 12×12; the ``_clean_split`` census
-    finding).  ``eigh_backend='auto'`` resolves to the batched native path —
-    see ``distrib_la.Plan`` for when the FFI backends win;
-    they are honored per-q if explicitly requested.  n_μ is used at its
-    LOGICAL extent here; the jitted evaluator pads on output.
-
-    ``q_chunk`` bounds the distributed ζ slab. No full q slab or global
-    form-factor stack is read by a host: each process copies only its own
-    centroid columns after the cleaning program completes.
-
-    ``keep_host_mirrors=False`` drops ``S`` and ``V_SRc_np``.  They are read
-    ONLY by ``run_nulls`` and ``eval_vq_host`` (the LOO ladders), so with the
-    diagnostics off they are 2 × nq·n_μ²·16 B of dead weight — 26.8 GB per
-    process at the converged reference, which is 107 GB of a 251 GB node once
-    four ranks share it, and it is what OOM-kills the node.  ``V_SRc`` is then
-    assembled straight from the per-chunk device shards, never via a host
-    round-trip.
+    When ``zx`` carries authenticated ``qirr_tables`` + ``sym_matrices``
+    (whether ``zeta_q.h5`` itself is IBZ or full-BZ), ``eigh(C_q)``, ``S_q``,
+    ``V_SRc``, and ``Fch`` execute strictly on ``q_irr`` (``|G|×`` faster and
+    ``|G|×`` less ζ I/O), unfolding the derived ``V_SRc`` and ``Fch`` on device
+    via the canonical symmetry service.
     """
-    nq, n_mu = zx["nq"], zx["n_mu"]
-    ngkmax = zx["ngkmax"]
+    n_mu = int(zx["n_mu"])
+    ngkmax = int(zx["ngkmax"])
     ndev = int(mesh_xy.devices.size)
     if n_mu % ndev:
         raise ValueError('prepare_coarse needs the canonical all-rank centroid carrier')
@@ -1020,13 +1217,33 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     if not 0 <= n_mu_logical <= n_mu:
         raise ValueError('prepare_coarse: invalid logical centroid count')
     if keep_host_mirrors:
-        _diagnostic_host_bound('prepare_coarse host mirrors', 32*nq*n_mu*n_mu)
-    q_chunk = int(min(q_chunk, nq,
-                      max(ndev, ndev * (5e9 // (n_mu * ngkmax * 16 * ndev)))))
+        _diagnostic_host_bound('prepare_coarse host mirrors',
+                               32 * int(zx["nq"]) * n_mu * n_mu)
     assert np.max(np.abs(zx["qfr"][:, 2])) < 1e-12, "slab pipeline needs q_z=0"
     degrees = lr_fit_degrees(zx, e_cut=fit_ecut) if degrees is None else degrees
     GS = lr_gset(zx, alpha)
-    nG = GS.shape[1]
+    nG = int(GS.shape[1])
+
+    ibz_plan = _prepare_ibz_plan(zx, GS)
+    if ibz_plan is not None:
+        nq_work = int(ibz_plan["nq_irr"])
+        nq_full = int(ibz_plan["nq_full"])
+        qfr_work = ibz_plan["q_irr"]
+        qfr_full = ibz_plan["qfr_full"]
+        src_rows = ibz_plan["parent_src_rows"]
+        GS_work = ibz_plan["GS_ext"]
+    else:
+        nq_work = int(zx["nq"])
+        nq_full = nq_work
+        qfr_work = zx["qfr"]
+        qfr_full = zx["qfr"]
+        src_rows = np.arange(nq_work, dtype=np.int32)
+        GS_work = GS
+
+    if keep_host_mirrors and nq_full > int(zx["nq"]):
+        _diagnostic_host_bound('prepare_coarse host mirrors', 32 * nq_full * n_mu * n_mu)
+    q_chunk_work = int(min(q_chunk, nq_work,
+                           max(ndev, ndev * (5e9 // (n_mu * ngkmax * 16 * ndev)))))
 
     # ── host geometry/kernel prep (cheap per-q numpy vector math) ────────
     # v rows zero-padded to ngkmax (``v_sphere_padded``): pad channels
@@ -1035,22 +1252,25 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     # column (slot ngkmax).
     v_ref_all = v_sphere_padded(zx)
     v_lr_all = v_sphere_padded(zx, kind="slab_lr", alpha=alpha)
-    idx_all = np.empty((nq, nG), dtype=np.int64)
-    W = np.empty((nq, nG))
+    if ibz_plan is not None and int(v_ref_all.shape[0]) != nq_work:
+        v_ref_all = v_ref_all[src_rows]
+        v_lr_all = v_lr_all[src_rows]
+    idx_all = np.empty((nq_work, int(GS_work.shape[1])), dtype=np.int64)
     n_out = 0
-    for q in range(nq):
-        idx = _sphere_slot(zx, q, GS)
+    for j in range(nq_work):
+        sq = int(src_rows[j])
+        idx = _sphere_slot(zx, sq, GS_work)
         n_out += int(np.sum(idx < 0))
-        idx_all[q] = np.where(idx < 0, ngkmax, idx)
-        W[q] = v_slab_on_set(zx, zx["qfr"][q], GS, kind="slab_lr", alpha=alpha)
+        idx_all[j] = np.where(idx < 0, ngkmax, idx)
+
+    W = np.empty((nq_full, nG), dtype=np.float64)
+    for q in range(nq_full):
+        W[q] = v_slab_on_set(zx, qfr_full[q], GS, kind="slab_lr", alpha=alpha)
 
     rmu = jnp.where(jnp.arange(n_mu)[:, None] < n_mu_logical,
                     jnp.asarray(zx["rmu_frac"]), 0)        # (n_μ, 3) trace const
-    GS_f = jnp.asarray(GS.T.astype(np.float64))          # (nG, 3) trace const
+    GS_f = jnp.asarray(GS_work.T.astype(np.float64))     # (nG_work, 3) trace const
 
-    # Single unified execution path via distrib_la.plan("eigh", batched_route=...)
-    # and distrib_la.matmul(..., batched_route="auto"): no manual 3-way route
-    # split and no dual-compile AOT probe.
     from lxkit import memory
     from distrib_la import cuda_lhs_jit, matmul as _face_mm
     from common.gpu_utils import shared_device_room
@@ -1103,16 +1323,18 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
             _chunk_programs[key] = (fplan, herm, split)
         return _chunk_programs[key]
 
-    S_np = (np.empty((nq, n_mu, n_mu), dtype=np.complex128)
+    S_np = (np.empty((nq_full, n_mu, n_mu), dtype=np.complex128)
             if keep_host_mirrors else None)
-    V_SRc_np = (np.empty((nq, n_mu, n_mu), dtype=np.complex128)
+    V_SRc_np = (np.empty((nq_full, n_mu, n_mu), dtype=np.complex128)
                 if keep_host_mirrors else None)
     V_dev_chunks = []
+    S_dev_chunks = []
+    F_irr_chunks = []
     mu3 = NamedSharding(mesh_xy, P(None, None, ('x', 'y')))
     mu2 = NamedSharding(mesh_xy, P(None, ('x', 'y')))
     mu_slices = {((idx[-1].start or 0), (idx[-1].stop or n_mu))
-                 for idx in mu3.addressable_devices_indices_map((nq, nG, n_mu)).values()}
-    Fch = {(lo, hi): np.empty((nq, nG, hi-lo), dtype=np.complex128)
+                 for idx in mu3.addressable_devices_indices_map((nq_full, nG, n_mu)).values()}
+    Fch = {(lo, hi): np.empty((nq_full, nG, hi - lo), dtype=np.complex128)
            for lo, hi in sorted(mu_slices)}
 
     @partial(jax.jit, out_shardings=mu3)
@@ -1124,8 +1346,6 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
     _fit_col_cache: dict = {}
 
     def save_fit_columns(sl, f):
-        # A reshard, followed only by reads of this process's local μ blocks.
-        # No process ever obtains another process's polynomial RHS columns.
         from runtime.aot_memory import compiled_price
         sig = (f.shape, f.dtype, f.sharding)
         hit = _fit_col_cache.get(sig)
@@ -1150,44 +1370,116 @@ def prepare_coarse(zx, C_q, mesh_xy: Mesh, *, alpha=ALPHA, eps_tik=EPS_TIK,
         agree_io_error(error, path='VQ local fit',
                        stage=f'vq_interp.fit_columns.{sl.start}.{sl.stop}')
 
-    for q0 in range(0, nq, q_chunk):
-        sl = slice(q0, min(q0 + q_chunk, nq))
+    # Slice C_q down to nq_work parent rows if caller supplied full-BZ C_q with IBZ plan.
+    if ibz_plan is not None and int(C_q.shape[0]) != nq_work:
+        if isinstance(C_q, jax.Array):
+            C_q_work = _take_axis0_sharded_fn(mesh_xy, P(None, "x", "y"))(
+                C_q, device_put_process_local(src_rows, rep))
+        else:
+            C_q_work = C_q[src_rows]
+    else:
+        C_q_work = C_q
+
+    for q0 in range(0, nq_work, q_chunk_work):
+        sl = slice(q0, min(q0 + q_chunk_work, nq_work))
         nb_lead = sl.stop - sl.start
         fplan, herm, split = _chunk_parts(nb_lead)
-        c_in = C_q[sl]
+        c_in = C_q_work[sl]
         if not isinstance(c_in, jax.Array):
             c_in = device_put_process_local(np.asarray(c_in), face3)
         lam, R = fplan.batched(herm(c_in))
         S_b, V_b, F_b = split(
-            lam, R, zx["ZG"].read_q_slab(sl.start, nb_lead, sharding=zg_sh),
+            lam, R, _read_zg_rows(zx["ZG"], src_rows[sl], zg_sh, mesh_xy),
             device_put_process_local(v_ref_all[sl], rep),
             device_put_process_local(v_lr_all[sl], rep),
             device_put_process_local(idx_all[sl], rep),
-            device_put_process_local(zx["qfr"][sl], rep))
-        if keep_host_mirrors:
-            S_np[sl], V_SRc_np[sl] = _to_host(S_b), _to_host(V_b)
-        else:
+            device_put_process_local(qfr_work[sl], rep))
+        if ibz_plan is not None:
             V_dev_chunks.append(V_b)
-        save_fit_columns(sl, F_b)
+            F_irr_chunks.append(F_b)
+            if keep_host_mirrors:
+                S_dev_chunks.append(S_b)
+        else:
+            if keep_host_mirrors:
+                S_np[sl], V_SRc_np[sl] = _to_host(S_b), _to_host(V_b)
+            else:
+                V_dev_chunks.append(V_b)
+            save_fit_columns(sl, F_b)
+
+    stencil_sh = _ns(mesh_xy, P(None, "x", "y"), (nq_full, n_mu, n_mu),
+                     "prepare_coarse.V_SRc")
+    if ibz_plan is not None:
+        import symmetry_maps
+        from common.staged_reshard import permute_sharded_axis
+
+        t_pad = ibz_plan["tables"].padded(int(n_mu))
+        irr_sh = _ns(mesh_xy, P(None, "x", "y"), (nq_work, n_mu, n_mu),
+                     "prepare_coarse.V_SRc_irr")
+        V_irr_dev = (V_dev_chunks[0] if len(V_dev_chunks) == 1
+                     else _concat_axis0_fn(irr_sh)(*V_dev_chunks))
+        del V_dev_chunks
+        V_SRc_dev = symmetry_maps.unfold_isdf_operator(
+            V_irr_dev, irr_idx=t_pad.irr_idx_q, sym_idx=t_pad.sym_idx_q,
+            sym_perm=t_pad.sym_perm, L_table=t_pad.L_table,
+            q_irr_frac=t_pad.q_irr_frac, mesh_xy=mesh_xy,
+            n_sym_spatial=int(t_pad.n_sym_spatial), trs_rule="conj")
+        del V_irr_dev
+        if keep_host_mirrors:
+            S_irr_dev = (S_dev_chunks[0] if len(S_dev_chunks) == 1
+                         else _concat_axis0_fn(irr_sh)(*S_dev_chunks))
+            del S_dev_chunks
+            # S_q = f(C_q) carries the conjugate Bloch wrap exp(-2πi q_p·(L_μ − L_ν)).
+            S_full_dev = symmetry_maps.unfold_isdf_operator(
+                S_irr_dev, irr_idx=t_pad.irr_idx_q, sym_idx=t_pad.sym_idx_q,
+                sym_perm=t_pad.sym_perm, L_table=-np.asarray(t_pad.L_table),
+                q_irr_frac=t_pad.q_irr_frac, mesh_xy=mesh_xy,
+                n_sym_spatial=int(t_pad.n_sym_spatial), trs_rule="conj")
+            S_np[:] = _to_host(S_full_dev)
+            V_SRc_np[:] = _to_host(V_SRc_dev)
+            del S_irr_dev, S_full_dev
+
+        F_irr_dev = (F_irr_chunks[0] if len(F_irr_chunks) == 1
+                     else _concat_axis0_fn(zg_sh)(*F_irr_chunks))
+        del F_irr_chunks
+        select_fch = _unfold_fch_select_fn(mesh_xy)
+        irr_all = ibz_plan["irr_idx"]
+        sym_all = ibz_plan["sym_idx"]
+        slot_all = ibz_plan["slot_map"]
+        trs_all = (sym_all >= int(ibz_plan["n_sym_spatial"]))
+        perm_table = np.asarray(t_pad.sym_perm, dtype=np.int32)
+        q_chunk_unfold = int(min(q_chunk, nq_full))
+        for q0 in range(0, nq_full, q_chunk_unfold):
+            sl = slice(q0, min(q0 + q_chunk_unfold, nq_full))
+            f_sel = select_fch(
+                F_irr_dev,
+                device_put_process_local(irr_all[sl], rep),
+                device_put_process_local(slot_all[sl], rep),
+                device_put_process_local(trs_all[sl], rep))
+            perm_b = perm_table[sym_all[sl]]
+            f_unfolded = permute_sharded_axis(
+                f_sel, axis=1, source_map=perm_b, mesh=mesh_xy,
+                spec=P(None, ("x", "y"), None))
+            save_fit_columns(sl, f_unfolded)
+            del f_sel, f_unfolded
+        del F_irr_dev
+        log.debug(f"  [prep] IBZ q-reduction active: {nq_work}/{nq_full} q solved "
+                  f"on device, V_SRc & Fch unfolded via SymMaps.")
+    else:
+        V_SRc_dev = (device_put_process_local(V_SRc_np, stencil_sh)
+                     if keep_host_mirrors
+                     else _concat_axis0_fn(stencil_sh)(*V_dev_chunks))
+        del V_dev_chunks
+
     tail = float(np.exp(-zx["zeta_cutoff"] / (4.0 * alpha ** 2)))
     log.debug(f"  [prep] gset({alpha}) = {nG} G; {n_out} out-of-sphere (q,G) "
               f"channels zero-filled; sphere-tail bound {tail:.1e}"
               f"{'' if keep_host_mirrors else '; host mirrors dropped'}")
-    stencil_sh = _ns(mesh_xy, P(None, "x", "y"), (nq, n_mu, n_mu),
-                     "prepare_coarse.V_SRc")
-    # Host-mirror branch: process-local placement (AA.1; the mirror was
-    # assembled identically on every rank from gathered chunks).
-    V_SRc_dev = (device_put_process_local(V_SRc_np, stencil_sh)
-                 if keep_host_mirrors
-                 else _concat_axis0_fn(stencil_sh)(*V_dev_chunks))
-    del V_dev_chunks
     return {"alpha": alpha, "eps_tik": eps_tik, "GS": GS, "S": S_np,
             "V_SRc": V_SRc_dev, "V_SRc_np": V_SRc_np, "Fch": Fch, "W": W,
+            "qfr": qfr_full,
+            "parent_full_rows": (ibz_plan["parent_full_rows"]
+                                 if ibz_plan is not None else None),
             "mu_sharding": mu2, "n_mu": n_mu,
-            # THE fitted channel set (:func:`lr_fit_degrees`), always present.
-            # Every consumer of "which |G_z| does the model fit?" reads this —
-            # the fit itself and the mini-BZ head-slot guard — so the criterion
-            # is applied once, here, and never re-derived downstream.
             "fit_degrees": dict(degrees),
             "gz_cols": {int(g): np.where(GS[2] == g)[0]
                         for g in np.unique(GS[2])}}
@@ -1219,7 +1511,8 @@ def lr_design_blocks(zx, prep, degrees=None):
     honest (target's samples excluded) at O(nb²) cost."""
     if degrees is None:
         degrees = prep.get("fit_degrees") or DEG_B26P
-    nq = zx["nq"]
+    qfr = prep.get("qfr", zx["qfr"])
+    nq = int(qfr.shape[0])
     des = {"specs": {}, "AtA": {}, "AtY": {}, "alpha": prep["alpha"],
            "mu_sharding": prep["mu_sharding"], "n_mu": prep["n_mu"]}
     for g, cols in prep["gz_cols"].items():
@@ -1232,7 +1525,7 @@ def lr_design_blocks(zx, prep, degrees=None):
         AtY = {key: np.empty((nq, nb, block.shape[-1]), dtype=np.complex128)
                for key, block in prep["Fch"].items()}
         for q in range(nq):
-            qG = zx["qfr"][q][:, None] + prep["GS"][:, cols].astype(np.float64)
+            qG = qfr[q][:, None] + prep["GS"][:, cols].astype(np.float64)
             Kpar = (zx["bvec"].T @ qG)[:2]
             Phi = _eval_basis_np(Kpar, spec, prep["alpha"])
             w = prep["W"][q][cols]
@@ -1743,7 +2036,9 @@ def build_vq_evaluator(restart_file, mesh_xy: Mesh, n_rmu_pad: int | None = None
     # read is a per-rank SlabIO hyperslab rather than a whole-chunk host
     # read on every rank. An unavailable sharded transport refuses.
     zx = read_vq_payload(restart_file, zeta_file, mesh=mesh_xy,
-                          log_fn=log_fn, input_file=input_file, require_slab=False)
+                          log_fn=log_fn, input_file=input_file, require_slab=False,
+                          require_full_bz_zeta=False,
+                          include_interactions=run_diagnostics)
     # THE ONE SITE, moved here from the loader: this function is the b26p
     # model build, and the model is what is slab-only.  Still before anything
     # expensive — ``build_cq`` is the next line.
@@ -1769,7 +2064,7 @@ def build_vq_evaluator(restart_file, mesh_xy: Mesh, n_rmu_pad: int | None = None
         run_nulls(zx, prep, des, coeffs)
     eval_vq = make_eval_vq(zx, prep, des, mesh_xy, n_rmu_pad,
                            head_minibz_average=head_minibz_average)
-    pinvF = jnp.asarray(stencil_pinv(zx["qfr"], stencil_r7(zx)))
+    pinvF = jnp.asarray(stencil_pinv(prep.get("qfr", zx["qfr"]), stencil_r7(zx)))
     coeffs_packed = pack_coeffs(des, coeffs)
     if not run_diagnostics:
         # These local fit inputs are dead once the runtime coefficient tuple exists.
@@ -1783,15 +2078,17 @@ def build_vq_evaluator(restart_file, mesh_xy: Mesh, n_rmu_pad: int | None = None
 def eval_vq_host(zx, prep, des, coeffs, qfrac, train=None):
     """Host-side reference evaluation (LOO ladders, nulls, tests) — the
     same arithmetic as the jitted evaluator, numpy throughout."""
+    qfr_fit = prep.get("qfr", zx["qfr"])
+    nq_fit = int(qfr_fit.shape[0])
     _diagnostic_host_bound('eval_vq_host',
-        32*int(zx['nq'])*int(zx['n_mu'])**2
+        32*nq_fit*int(zx['n_mu'])**2
         + 48*int(zx['n_mu'])*int(prep['GS'].shape[1]))
     # This explicit, bounded reference is the only global coefficient host copy.
     coefficients = dict(zip(des['specs'], map(_to_host, pack_coeffs(des, coeffs))))
     if train is None:
-        train = list(range(zx["nq"]))
+        train = list(range(nq_fit))
     R7 = stencil_r7(zx)
-    pinvF = stencil_pinv(zx["qfr"][train], R7)
+    pinvF = stencil_pinv(qfr_fit[train], R7)
     f0 = np.exp(-2j * np.pi * (np.asarray(qfrac) @ R7.T))
     w = f0 @ pinvF
     V_SR = np.tensordot(w, prep["V_SRc_np"][train], axes=(0, 0))
@@ -1814,13 +2111,15 @@ def eval_vq_host(zx, prep, des, coeffs, qfrac, train=None):
 # nulls (must hold at machine level before any accuracy number is read)
 # ===========================================================================
 def run_nulls(zx, prep, des, coeffs):
+    qfr_fit = prep.get("qfr", zx["qfr"])
+    nq_fit = int(qfr_fit.shape[0])
     _diagnostic_host_bound('run_nulls',
-        64*int(zx['nq'])*int(zx['n_mu'])**2
-        + 32*int(zx['nq'])*int(zx['n_mu'])*int(prep['GS'].shape[1])
+        64*nq_fit*int(zx['n_mu'])**2
+        + 32*nq_fit*int(zx['n_mu'])*int(prep['GS'].shape[1])
         + 32*min(48, int(zx['nq']))*int(zx['n_mu'])*int(zx['ngkmax']))
     # The production fit owns local μ columns. Only this bounded reference
     # materializes the global form factors used by the literal null equations.
-    shape = (int(zx['nq']), int(prep['GS'].shape[1]), int(zx['n_mu']))
+    shape = (nq_fit, int(prep['GS'].shape[1]), int(zx['n_mu']))
     form_factors = _to_host(_put_mu_tiles(prep['Fch'], shape,
         NamedSharding(des['mu_sharding'].mesh, P(None, None, ('x', 'y'))))).transpose(0, 2, 1)
     ok = True
@@ -1838,8 +2137,8 @@ def run_nulls(zx, prep, des, coeffs):
     Rfull = np.array([[i - kg[0] // 2, j - kg[1] // 2, 0]
                       for i in range(kg[0]) for j in range(kg[1])])
     q0 = 1
-    F = np.exp(-2j * np.pi * (zx["qfr"] @ Rfull.T))
-    f0 = np.exp(-2j * np.pi * (zx["qfr"][q0] @ Rfull.T))
+    F = np.exp(-2j * np.pi * (qfr_fit @ Rfull.T))
+    f0 = np.exp(-2j * np.pi * (qfr_fit[q0] @ Rfull.T))
     w = f0 @ np.linalg.pinv(F)
     log("exact_stencil_VSRc_train_point",
         relF(np.tensordot(w, prep["V_SRc_np"], axes=(0, 0)),
@@ -1871,12 +2170,16 @@ def run_nulls(zx, prep, des, coeffs):
         return (jnp.linalg.norm(d, axis=1)
                 / jnp.linalg.norm(VLRc.reshape(VLRc.shape[0], -1), axis=1))
 
+    full_idx = (prep.get("parent_full_rows")
+                if int(zx["nq"]) < nq_fit and prep.get("parent_full_rows") is not None
+                else np.arange(int(zx["nq"]), dtype=np.int32))
     for q0 in range(0, zx["nq"], 48):
         sl = slice(q0, min(q0 + 48, zx["nq"]))
+        fsl = full_idx[sl]
         rr.extend(np.asarray(jax.device_get(_rebuild_chunk(
             jnp.asarray(zx["ZG"][sl]), jnp.asarray(v_lr_all[sl]),
-            jnp.asarray(prep["S"][sl]), jnp.asarray(form_factors[sl]),
-            jnp.asarray(prep["W"][sl]), jnp.asarray(zx["qfr"][sl])))))
+            jnp.asarray(prep["S"][fsl]), jnp.asarray(form_factors[fsl]),
+            jnp.asarray(prep["W"][fsl]), jnp.asarray(zx["qfr"][sl])))))
     log("F_own_rebuild_vs_cleaned_LR_tile_max", float(np.max(rr)), 1e-6)
     assert ok, "vq_interp null battery FAILED — stop"
 
@@ -2249,9 +2552,9 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
     (wfn, sym, meta, _, basis, enk_sigma) = initialize_wfns(
         input_file, params, log_fn, mesh_xy=mesh_xy,
         n_guard_bands=n_guard, centroid_subset_idx=keep_idx,
-        basis_path="auto")
+        basis_path="auto", k_storage="ibz")
     ctilde, B_at_mu = basis.ctilde, basis.basis_at_nodes
-    nk, nb_wide, rank = (int(ctilde.shape[0]), int(ctilde.shape[1]),
+    nk, nb_wide, rank = (int(basis.nk_full), int(ctilde.shape[1]),
                          int(ctilde.shape[2]))
     # ``nb`` is, everywhere below and in every ``refit_vq`` call, the ζ-FIT
     # window's band count — the window ζ' is fitted on and the window the
@@ -2510,8 +2813,14 @@ def refit_ongrid_null(zx, rst, V_stored, kgrid_vq, mesh_xy, log_fn=log.debug,
         # host gather here would die on exactly the geometry this driver runs
         # at.  jnp reductions over the (x, y) face give the same number and
         # need no gather.
-        V_ref = jax.device_put(
-            V_stored[:, :, ix % kg[0], iy % kg[1], iz % kg[2]], sh)
+        if hasattr(V_stored, "unfold"):
+            q_flat = ((ix % int(kg[0])) * int(kg[1]) + (iy % int(kg[1]))) * int(kg[2]) + (iz % int(kg[2]))
+            V_ref = _unstack_xy_row_fn(mesh_xy)(
+                V_stored.unfold(mesh_xy, rows=np.asarray([q_flat], dtype=np.int32)),
+                device_put_process_local(np.int32(0), NamedSharding(mesh_xy, P())))
+        else:
+            V_ref = jax.device_put(
+                V_stored[:, :, ix % kg[0], iy % kg[1], iz % kg[2]], sh)
         V_new = refit_vq(zx, rst, qfr, mesh_xy, log_fn=lambda *_: None,
                         n_mu_out=int(V_ref.shape[0]))
         rel = float(jnp.linalg.norm(V_new - V_ref)
@@ -2752,18 +3061,148 @@ def _refit_q_batch_size(n_u: int, nk: int, nb: int, n_mu: int, rank: int,
     return max(1, min(int(n_u), int(tile_units(bytes_per_q_dev, int(n_u)))))
 
 
+def _dedup_refit_q_stars(qw_uniq: np.ndarray, zx, rst):
+    """Deduplicate refit tile momenta by crystal star ``S q_rep == q (mod 1)``.
+
+    Returns ``(qw_star, star_plan)`` where ``star_plan`` is ``None`` when no
+    star collapse applies, else a dict carrying ``(irr_idx, sym_idx, sym_perm,
+    L_table, n_sym_spatial)`` for exact device-side ``unfold_isdf_operator``.
+    """
+    n_u = int(qw_uniq.shape[0])
+    if n_u <= 1:
+        return qw_uniq, None
+    sym = rst.get("sym")
+    if sym is None:
+        return qw_uniq, None
+    sym_mats = getattr(sym, "sym_matrices", None)
+    translations = getattr(sym, "translations", None)
+    sym_mats_k = getattr(sym, "sym_mats_k", None)
+    active_rows = getattr(sym, "active_symmetry_rows", None)
+    if (sym_mats is None or translations is None
+            or sym_mats_k is None or active_rows is None):
+        return qw_uniq, None
+    sym_mats = np.asarray(sym_mats, dtype=np.int64)
+    translations = np.asarray(translations, dtype=np.float64)
+    S_all = np.asarray(sym_mats_k, dtype=np.int64)
+    n_sp = int(sym_mats.shape[0])
+    if n_sp < 1 or S_all.shape[0] < 2 * n_sp:
+        return qw_uniq, None
+
+    n_mu_log = int(zx.get("n_mu_logical", zx["n_mu"]))
+    sym_perm = L_table = None
+    tables = zx.get("qirr_tables")
+    if (tables is not None and int(tables.n_sym_spatial) == n_sp
+            and int(tables.sym_perm.shape[1]) == n_mu_log
+            and int(tables.sym_perm.shape[0]) == 2 * n_sp):
+        sym_perm = np.asarray(tables.sym_perm, dtype=np.int32)
+        L_table = np.asarray(tables.L_table, dtype=np.int64)
+    else:
+        rmu_frac = zx.get("rmu_frac")
+        if rmu_frac is None:
+            return qw_uniq, None
+        rmu_log = np.asarray(rmu_frac[:n_mu_log], dtype=np.float64)
+        cand_lats = []
+        basis = rst.get("basis")
+        if basis is not None and getattr(basis, "node_lattice", None) is not None:
+            cand_lats.append(tuple(int(v) for v in basis.node_lattice))
+        meta = rst.get("meta")
+        if meta is not None and getattr(meta, "fft_grid", None) is not None:
+            cand_lats.append(tuple(int(v) for v in meta.fft_grid))
+        if all(k in zx for k in ("nx", "ny", "nz")):
+            cand_lats.append((int(zx["nx"]), int(zx["ny"]), int(zx["nz"])))
+        chosen_lat = None
+        for lat in cand_lats:
+            scaled = rmu_log * np.asarray(lat, dtype=np.float64)[None, :]
+            if np.allclose(scaled, np.rint(scaled), atol=1e-9):
+                chosen_lat = lat
+                break
+        if chosen_lat is None:
+            return qw_uniq, None
+        import symmetry_maps
+        rows_int = np.rint(
+            rmu_log * np.asarray(chosen_lat, dtype=np.float64)[None, :]
+        ).astype(np.int64) % np.asarray(chosen_lat, dtype=np.int64)[None, :]
+        sym_perm, L_table = symmetry_maps.centroid_source_map_and_wrap(
+            rows_int, sym_mats, translations, chosen_lat,
+            validate=False, extend_trs=True)
+        sym_perm = np.asarray(sym_perm, dtype=np.int32)
+        L_table = np.asarray(L_table, dtype=np.int64)
+
+    # Filter active symmetry rows to operations preserving k_frac, slab z-axis
+    # (when 2D), and centroid orbit bijection.
+    k_frac = np.asarray(rst["k_frac"], dtype=np.float64)
+    k_mod = np.mod(k_frac, 1.0)
+    k_mod = np.where(np.abs(k_mod - 1.0) <= 1e-9, 0.0, k_mod)
+    k_set = {tuple(int(v) for v in np.rint(k * 1e6).astype(np.int64)) for k in k_mod}
+    is_slab = (str((zx.get("policy") or {}).get("sys_dim", "")).strip() == "2")
+    ident_range = np.arange(n_mu_log, dtype=np.int32)
+    usable_rows = []
+    for s_raw in np.asarray(active_rows, dtype=np.int64).ravel():
+        s = int(s_raw)
+        if s < 0 or s >= sym_perm.shape[0]:
+            continue
+        if not np.array_equal(np.sort(sym_perm[s]), ident_range):
+            continue
+        S = S_all[s]
+        if is_slab and (abs(int(S[2, 2])) != 1 or np.any(S[2, :2] != 0) or np.any(S[:2, 2] != 0)):
+            continue
+        rot_k = np.mod((S @ k_frac.T).T, 1.0)
+        rot_k = np.where(np.abs(rot_k - 1.0) <= 1e-9, 0.0, rot_k)
+        if all(tuple(int(v) for v in np.rint(k * 1e6).astype(np.int64)) in k_set
+               for k in rot_k):
+            usable_rows.append(s)
+    if len(usable_rows) <= 1:
+        return qw_uniq, None
+
+    rep_list = []
+    star_irr = np.empty(n_u, dtype=np.int32)
+    star_sym = np.empty(n_u, dtype=np.int32)
+    for i in range(n_u):
+        qi = qw_uniq[i]
+        found = False
+        for r_idx, qr in enumerate(rep_list):
+            for s in usable_rows:
+                diff = S_all[s] @ qr - qi
+                if np.max(np.abs(diff - np.rint(diff))) <= 1e-10:
+                    star_irr[i] = r_idx
+                    star_sym[i] = s
+                    found = True
+                    break
+            if found:
+                break
+        if not found:
+            star_irr[i] = len(rep_list)
+            star_sym[i] = 0
+            rep_list.append(qi)
+
+    n_star = len(rep_list)
+    if n_star >= n_u:
+        return qw_uniq, None
+    return np.stack(rep_list, axis=0), {
+        "irr_idx": star_irr,
+        "sym_idx": star_sym,
+        "sym_perm": sym_perm,
+        "L_table": L_table,
+        "n_sym_spatial": n_sp,
+        "n_mu_logical": n_mu_log,
+    }
+
+
 def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                    m_leg: str = "htransform", *, n_mu_out=None):
     """Loop-inverted batched ζ refit for a sequence of tile momenta ``q_tile_list``.
 
     Eliminates redundant ``build_fH_R`` and ``iter_galerkin_rchunks`` WFN FFTs
     across a Q-path:
-      1. Deduplicates identical wrapped tile momenta ``q_tile`` and all
-         ``(k - q) mod 1`` htransform points across each byte-bounded Q-batch.
+      1. Deduplicates identical wrapped tile momenta ``q_tile``, collapses
+         crystal-star equivalents ``S q_rep == q (mod 1)``, and deduplicates
+         all ``(k - q) mod 1`` htransform points across each byte-bounded Q-batch.
       2. Runs ONE ``compute_wfns_fi`` call per Q-batch.
       3. Inverts the loop order so ``iter_galerkin_rchunks`` streams and FFTs
          the coarse WFN ONCE per Q-batch instead of once per Q (10-40x fewer
          WFN FFTs on a typical path).
+      4. Expands star-partner ``V(Q)`` tiles on device via exact
+         ``symmetry_maps.unfold_isdf_operator(..., trs_rule='conj')``.
 
     Returns a list of ``len(q_tile_list)`` complex128 device faces ``(n_μ, n_μ)``
     on ``P('x', 'y')`` matching single-Q :func:`refit_vq` verbatim.
@@ -2796,6 +3235,8 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
     qw_all = np.stack([q - np.round(q) for q in q_raw], axis=0)
     qw_uniq, q_inv = _dedup_frac_mod1(qw_all)
     n_u = int(qw_uniq.shape[0])
+    qw_star, star_plan = _dedup_refit_q_stars(qw_uniq, zx, rst)
+    n_star = int(qw_star.shape[0])
 
     x_face, gram, apply_zeta = _refit_kernels(nk, nb, ns, n_mu, mesh_xy)
     from common.wfn_transforms import accumulate_rchunk_to_gflat
@@ -2811,15 +3252,15 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
     gflat_sh = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
     v_kernel = rst.get("v_on_set", None)
 
-    GS_all = [_sphere_millers(zx, qw_uniq[i]) for i in range(n_u)]
+    GS_all = [_sphere_millers(zx, qw_star[i]) for i in range(n_star)]
     max_ng = max(int(g.shape[1]) for g in GS_all)
-    q_bs = _refit_q_batch_size(n_u, nk, nb, n_mu, rank, max_ng, mesh_xy)
+    q_bs = _refit_q_batch_size(n_star, nk, nb, n_mu, rank, max_ng, mesh_xy)
 
-    V_uniq = [None] * n_u
-    for b0 in range(0, n_u, q_bs):
-        b1 = min(b0 + q_bs, n_u)
+    V_star = [None] * n_star
+    for b0 in range(0, n_star, q_bs):
+        b1 = min(b0 + q_bs, n_star)
         b_q = b1 - b0
-        qw_batch = qw_uniq[b0:b1]
+        qw_batch = qw_star[b0:b1]
 
         if m_leg == "stored":
             kqs_batch_np = np.stack([
@@ -2918,13 +3359,45 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
             GS_j = GS_all[b0 + j]
             v_j = (v_kernel(qw_j, GS_j) if v_kernel is not None
                    else v_slab_on_set(zx, qw_j, GS_j))
-            V_uniq[b0 + j] = coulomb_gram_gflat(
+            V_star[b0 + j] = coulomb_gram_gflat(
                 gflat_batch[j], v_j, mesh_xy=mesh_xy,
                 n_mu_logical=n_mu_logical, n_mu_out=n_mu_out)
         del X4_stack, B_batch, c_m_stack, kqs_stack_dev, gflat_batch
 
-    log_fn(f"  [refit-batch] {len(q_raw)} Q ({n_u} unique, q_batch={q_bs}): "
-           f"{_time.time() - t0:.1f}s")
+    if star_plan is not None:
+        import symmetry_maps
+        n_tile = int(V_star[0].shape[0])
+        n_log = int(star_plan["n_mu_logical"])
+        pad_n = n_tile - n_log
+        if pad_n > 0:
+            perm_pad = np.concatenate([
+                star_plan["sym_perm"],
+                np.broadcast_to(
+                    np.arange(n_log, n_tile, dtype=np.int32)[None, :],
+                    (star_plan["sym_perm"].shape[0], pad_n)),
+            ], axis=1)
+            L_pad = np.pad(star_plan["L_table"], ((0, 0), (0, pad_n), (0, 0)))
+        else:
+            perm_pad = star_plan["sym_perm"]
+            L_pad = star_plan["L_table"]
+        V_star_stack = _stack_xy_faces_fn(mesh_xy)(tuple(V_star))
+        V_unfolded = symmetry_maps.unfold_isdf_operator(
+            V_star_stack,
+            irr_idx=star_plan["irr_idx"], sym_idx=star_plan["sym_idx"],
+            sym_perm=perm_pad, L_table=L_pad, q_irr_frac=qw_star,
+            mesh_xy=mesh_xy, n_sym_spatial=int(star_plan["n_sym_spatial"]),
+            trs_rule="conj")
+        unstack_fn = _unstack_xy_row_fn(mesh_xy)
+        V_uniq = [
+            unstack_fn(V_unfolded, device_put_process_local(np.int32(i), rep))
+            for i in range(n_u)
+        ]
+        del V_star_stack, V_unfolded
+    else:
+        V_uniq = V_star
+
+    log_fn(f"  [refit-batch] {len(q_raw)} Q ({n_u} unique, {n_star} star-unique, "
+           f"q_batch={q_bs}): {_time.time() - t0:.1f}s")
     return [V_uniq[int(idx)] for idx in q_inv]
 
 

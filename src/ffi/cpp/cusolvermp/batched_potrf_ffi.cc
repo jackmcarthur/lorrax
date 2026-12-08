@@ -49,6 +49,7 @@ static ffi::Error BatchedPotrfImpl(
     cudaStream_t xla_stream, LorraxCusolverMpCtx* ctx,
     ffi::ScratchAllocator& scratch, const T* d_A_in, T* d_L_out)
 {
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(
         ctx->stream, xla_stream, ctx->ev_xla_in, "potrf.cross_stream_wait"));
 
@@ -88,23 +89,27 @@ static ffi::Error BatchedPotrfImpl(
     }
     debug_potrf_layout(n, mb, mb_eff, nb_eff, plan->d_ws);
 
+    const size_t h_ws_stride = align256(plan->h_ws);
     {
         NvtxRange range("potrf.ensure_workspace");
-        FFI_RETURN_IF_ERROR(ensure_host_workspace(ctx, plan->h_ws));
+        FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(nq) * h_ws_stride));
     }
     void* d_work = nullptr;
     int* d_infos = nullptr;
-    FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos(
+    FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos_locked(
         ctx, scratch, plan->d_ws, nq, "cuSOLVERMp potrf", &d_work, &d_infos));
 
     for (int64_t q = 0; q < nq; ++q) {
         char tag[64];
         std::snprintf(tag, sizeof(tag), "potrf.Potrf[q=%lld]", static_cast<long long>(q));
         NvtxRange range(tag);
+        void* h_ws_q = plan->h_ws > 0
+            ? (static_cast<char*>(ctx->h_workspace) + static_cast<size_t>(q) * h_ws_stride)
+            : nullptr;
         cusolverStatus_t mp_st = mp::Potrf<T>(
             ctx->handle, CUBLAS_FILL_MODE_LOWER, n, d_L_out + q * slice_elems, 1, 1,
             plan->desc[0], d_work, plan->d_ws,
-            ctx->h_workspace, ctx->h_workspace_bytes, d_infos + q);
+            h_ws_q, plan->h_ws, d_infos + q);
         if (mp_st != CUSOLVER_STATUS_SUCCESS) {
             std::ostringstream os;
             os << "cusolverMpPotrf (q=" << q << ") failed: status=" << int(mp_st);

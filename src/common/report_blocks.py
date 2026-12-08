@@ -705,33 +705,95 @@ def stage_detail(label: str | None, value: str) -> list[str]:
 
 
 # ── timing and memory ───────────────────────────────────────────────────────
+#: Minimum displayed wall time in TIMING tables (the two-decimal print floor).
+TIMING_DISPLAY_FLOOR_S = 0.005
+
+
 @dataclass(frozen=True)
 class TimingRow:
-    """One row of the timing table: a stage (depth 0) or one of its parts (depth 1)."""
+    """One row of the timing table: a stage (depth 0) or one of its parts (depth >= 1)."""
 
     label: str
     seconds: float
     depth: int = 0
     device_gb: float | None = None
 
+    def __iter__(self):
+        """Allow ``dict(rows)`` / ``label, seconds = row`` unpacking."""
+        yield self.label
+        yield self.seconds
 
-def timing_lines(rows: Sequence[TimingRow], *, wall: float, compile: str | None = None,
+
+def _coerce_timing_row(item) -> TimingRow:
+    """Accept a :class:`TimingRow` or tuple ``(label, seconds[, device_bytes[, depth]])``."""
+    if isinstance(item, TimingRow):
+        return item
+    label = str(item[0])
+    seconds = float(item[1])
+    peak = item[2] if len(item) > 2 else None
+    depth = int(item[3]) if len(item) > 3 else 0
+    gb = None if peak is None else float(peak) / 1e9
+    return TimingRow(label, seconds, depth, gb)
+
+
+def _debug_timing_env() -> bool:
+    raw = os.environ.get("LORRAX_DEBUG_PRINT", "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _filter_zero_rows(rows: Sequence[TimingRow]) -> list[TimingRow]:
+    """Drop rows below :data:`TIMING_DISPLAY_FLOOR_S` and any children of dropped parents."""
+    kept: list[TimingRow] = []
+    dropped_depth: int | None = None
+    for row in rows:
+        if dropped_depth is not None:
+            if row.depth > dropped_depth:
+                continue
+            dropped_depth = None
+        if float(row.seconds) < TIMING_DISPLAY_FLOOR_S:
+            dropped_depth = row.depth
+            continue
+        kept.append(row)
+    return kept
+
+
+def timing_lines(rows: Sequence[TimingRow | tuple], *, wall: float,
+                 compile: str | None = None,
+                 compile_summary: tuple[float, int, int] | None = None,
+                 hide_zero: bool = True,
+                 append_other: bool = True,
                  notes: Sequence[str] = (), budget_gb: float | None = None,
                  device_peak: tuple[float, str] | None = None,
                  host_peak: tuple[float, float] | None = None,
                  n_ranks: int | None = None) -> list[str]:
     """The timing table with its device-peak column, then the memory summary.
 
-    ``rows`` close against ``wall`` (the caller adds the ``other`` row); a
-    ``total run`` row closes the table.  ``device_gb`` is the row's pool
+    ``rows`` accepts :class:`TimingRow` instances or tuples
+    ``(label, seconds[, device_bytes[, depth]])`` (``depth=0`` parent rows and
+    2-space-indented ``depth>=1`` child rows).  When ``hide_zero=True`` (the
+    default unless ``LORRAX_DEBUG_PRINT=1``), rows under ``0.005 s`` are
+    omitted.  When ``append_other=True``, a closing ``other`` row is appended
+    for ``max(wall - sum(depth0_seconds), 0.0)`` whenever ``>= 0.005 s`` so
+    top-level rows close to ``100.00%``.  ``device_gb`` is the row's pool
     high-water, the largest over ranks when they were gathered (``n_ranks``).
-    Below the table: the compile line, the driver's ``notes`` (each wrapped at
-    92 columns), then ``budget``, ``device peak`` (GB and
-    the row that set it) and ``host peak`` (largest and smallest GB per rank),
-    each only when given.  Fractions are of ``wall``.
+    Below the table: the optional ``compile`` summary, driver ``notes``, then
+    ``budget``, ``device peak`` (GB and the row that set it) and ``host peak``
+    (largest and smallest GB per rank), each only when given.
     """
-    width = max([36] + [len(row.label) + 2 * row.depth for row in rows])
-    peaks = [row.device_gb for row in rows if row.device_gb is not None]
+    coerced = [_coerce_timing_row(r) for r in rows]
+    if hide_zero and not _debug_timing_env():
+        coerced = _filter_zero_rows(coerced)
+    if append_other:
+        has_other = any(
+            r.depth == 0 and r.label in ("other", "other driver work", "(untimed)")
+            for r in coerced)
+        if not has_other:
+            depth0_s = sum(float(r.seconds) for r in coerced if r.depth == 0)
+            other_s = max(float(wall) - depth0_s, 0.0)
+            if other_s >= TIMING_DISPLAY_FLOOR_S:
+                coerced.append(TimingRow("other", other_s, 0, None))
+    width = max([36] + [len(row.label) + 2 * row.depth for row in coerced])
+    peaks = [row.device_gb for row in coerced if row.device_gb is not None]
 
     def line(label: str, depth: int, seconds: float, gb: float | None) -> str:
         fraction = 100.0 * float(seconds) / wall if wall else 0.0
@@ -742,7 +804,7 @@ def timing_lines(rows: Sequence[TimingRow], *, wall: float, compile: str | None 
     header = (f"  {'stage':<{width}}{'wall (s)':>11}{'fraction':>11}"
               + (f"{'device GB':>12}" if peaks else ""))
     lines = [header, underline(header)]
-    lines += [line(row.label, row.depth, row.seconds, row.device_gb) for row in rows]
+    lines += [line(row.label, row.depth, row.seconds, row.device_gb) for row in coerced]
     lines.append(f"  {'total run':<{width}}{float(wall):>11.2f}{100.0:>10.2f}%"
                  + (f"{max(peaks):>12.2f}" if peaks else ""))
     if compile:
@@ -750,6 +812,13 @@ def timing_lines(rows: Sequence[TimingRow], *, wall: float, compile: str | None 
     for note in notes:
         wrapped = wrap_value(note, first_col=4)
         lines += ["  " + wrapped[0]] + wrapped[1:]
+    if compile_summary is not None:
+        fg_wall, misses, hits = compile_summary
+        if float(fg_wall) >= 0.05 or (int(misses) + int(hits)) > 0:
+            lines += kv_lines([(
+                "compile",
+                f"{float(fg_wall):.2f} s FG wall ({int(misses)} misses, {int(hits)} hits)",
+            )])
     over = f", max over {n_ranks} ranks" if n_ranks and n_ranks > 1 else ""
     if budget_gb:
         lines += kv_lines([("budget", f"{budget_gb:.2f} GB per device")])

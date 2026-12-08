@@ -8,19 +8,27 @@ the source. It says where the code and its owner pages are, how to run the
 drivers and the test suite, and the coding conventions a change must follow.
 Read it before editing code.
 
-## Where things are
+## Read first (where things are)
 
-The module map is [`docs/codebase.md`](docs/codebase.md). The drivers, in chain
-order, are [`docs/drivers.md`](docs/drivers.md). The standalone services are
-listed in [`docs/architecture/services.md`](docs/architecture/services.md). The
-register at the top of [`docs/index.md`](docs/index.md#register) names the page
-that owns each fact.
+1. **[`docs/master_index.md`](docs/master_index.md)** — the single-page Master
+   "Index of Indexes" (six top-level maps, 20-row "I need to…" jump table,
+   services × capabilities matrix, and known-gaps / invariants pointers).
+2. **[`docs/architecture/support_modules_index.md`](docs/architecture/support_modules_index.md)**
+   — canonical 2-D square-mesh routines & copy-ready recipes ("Copy, Don't
+   Re-Implement") plus the implemented-vs-not-yet-implemented boundary.
+3. **[`docs/index.md`](docs/index.md#register)** — the documentation register
+   mapping every fact to its single authoritative page.
+4. **[`docs/codebase.md`](docs/codebase.md)** — full source tree and module map
+   across `src/` and all 7 standalone services ([`docs/architecture/services.md`](docs/architecture/services.md)).
+5. **[`docs/drivers.md`](docs/drivers.md)** — all drivers in chain order, their
+   flags, outputs, and refusals.
 
 ## Key documentation
 
 The register at the top of [`docs/index.md`](docs/index.md#register) lists
 every documentation page with the facts it owns, grouped for users, theory,
-architecture, services and developers. Start there.
+architecture, services and developers; [`docs/master_index.md`](docs/master_index.md)
+is the fast cross-index jump table into all of them.
 
 ## How to run
 
@@ -31,6 +39,7 @@ with `python -m` (`centroid.kmeans_cli`, `psp.get_dipole_mtxels`,
 `gw.kin_ion_io`, `gw.gw_jax`, `bse.bse_jax`, …) under `srun` on a compute node,
 one rank per GPU. The launch contract and the per-machine settings are on the
 machine pages: [Perlmutter](docs/environment/machines/perlmutter.md),
+[Frontier](docs/installation/frontier.md),
 [Frontera](docs/environment/machines/frontera.md). Installation:
 [`docs/installation/index.md`](docs/installation/index.md).
 
@@ -45,10 +54,18 @@ and a small unit layer:
   with stored references and every rank's log scanned for failure signatures.
   It is the verdict for a driver or physics change, and only a compute-node run
   counts.
-- Lint, `tools/lint/`: the five static AST suites (`test_layering.py`,
-  `test_crossfile_requests.py`, `test_env_registry.py`, `test_env_grammar.py`,
-  `test_fft_shardmap_context.py`), which run on a login node and are not part
-  of the pytest set.
+- Lint, `tools/lint/`: **15 auto-discovered static AST lint suites**
+  (`test_layering.py`, `test_startup_hygiene_lint.py`,
+  `test_compile_hygiene_lint.py`, `test_reduction_lint.py`,
+  `test_no_raw_device_put.py`, `test_no_replicated_nb2.py`,
+  `test_eigh_owner.py`, `test_fft_shardmap_context.py`,
+  `test_runtime_first.py`, `test_runtime_cli_imports.py`,
+  `test_env_grammar.py`, `test_env_registry.py`,
+  `test_nested_call_arity.py`, `test_crossfile_requests.py`,
+  `test_docs_register.py`), run on any login node or CPU host via
+  `bash tools/release_check.sh` (which also runs `pyflakes` F821/F823,
+  `input_reference.md` drift, `> 1 MB` blob, secrets, and `git status` checks).
+  They are not part of the default pytest set.
 - A small unit layer, `tests/test_*.py`: only important checks the hsuite
   cannot reach (an exact identity against an independent reference, a refusal
   that must fire, two routes that must agree, an output format). Several

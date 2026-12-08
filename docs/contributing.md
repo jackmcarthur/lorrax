@@ -100,7 +100,7 @@ change:
   scripts on a login node (`tools/release_check.sh`). They are not in the
   pytest set (`testpaths = ["tests"]`), though each also collects under pytest
   if named.
-- **A small unit layer**, `tests/test_*.py`: only checks the hsuite cannot
+- **A small unit layer**, `tests/{unit,subsys,gates}/`: only checks the hsuite cannot
   reach, each one protecting a physical or contractual invariant: an exact
   identity against an independent reference, a refusal that must fire, two
   routes that must agree, or an output format another tool parses. A check

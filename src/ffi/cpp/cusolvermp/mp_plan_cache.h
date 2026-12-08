@@ -35,12 +35,38 @@ struct MpPlan {
 using MpPlanKey = std::array<int64_t, 11>;
 enum MpSite : int64_t { kMpEigh = 1, kMpPotrf = 2, kMpPotrs = 3 };
 
+inline std::mutex& mp_plan_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+inline std::map<MpPlanKey, MpPlan>& mp_plans() {
+    static std::map<MpPlanKey, MpPlan> plans;  // node-based: addresses stay stable
+    return plans;
+}
+
+inline void purge_mp_plans_for_ctx(LorraxCusolverMpCtx* ctx) {
+    const int64_t ctx_id = reinterpret_cast<int64_t>(ctx);
+    std::lock_guard<std::mutex> lock(mp_plan_mu());
+    auto& plans = mp_plans();
+    for (auto it = plans.begin(); it != plans.end(); ) {
+        if (it->first[1] == ctx_id) {
+            for (auto& d : it->second.desc) {
+                if (d) { cusolverMpDestroyMatrixDesc(d); d = nullptr; }
+            }
+            it = plans.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 inline int mp_plan(const MpPlanKey& key, const MpPlan** out,
                    const std::function<int(MpPlan&)>& build) {
-    static std::mutex mu;
-    static std::map<MpPlanKey, MpPlan> plans;  // node-based: addresses stay stable
-    std::lock_guard<std::mutex> lock(mu);
-    MpPlan& p = plans[key];
+    static std::once_flag reg_flag;
+    std::call_once(reg_flag, [] { register_ctx_cleanup_hook(&purge_mp_plans_for_ctx); });
+    std::lock_guard<std::mutex> lock(mp_plan_mu());
+    MpPlan& p = mp_plans()[key];
     if (!p.built) {
         if (const int rc = build(p)) {
             for (auto& d : p.desc)

@@ -1,0 +1,707 @@
+"""Consolidated LORRAX test suite: ``tests/unit/test_unit_dipole_and_psp.py``.
+
+Covers: test_dipole_bispinor_stamp, test_dipole_iq_list_cpu, test_dipole_owned_windows_cpu, test_gaunt_upf_gate, test_upf_bare_ampersand_cpu, test_dft_boundary_cpu, test_trs_qe_decides.
+"""
+
+# ==========================================================================
+# Source: tests/test_dipole_bispinor_stamp.py
+# ==========================================================================
+import h5py
+
+
+def _dipole(path, **attrs):
+    from file_io.dipole import DIPOLE_FORMAT_ATTR, DIPOLE_FORMAT_VERSION
+    with h5py.File(path, "w") as h5:
+        h5.attrs[DIPOLE_FORMAT_ATTR] = DIPOLE_FORMAT_VERSION
+        h5.attrs["prov_skip_vnl"] = False
+        h5.attrs["prov_vnl_mode"] = "analytic"
+        for key, value in attrs.items():
+            h5.attrs[key] = value
+    return path
+
+
+def test_absent_bispinor_stamp_refuses_only_on_a_bispinor_run(tmp_path):
+    from file_io.restart_bundle import dipole_operator_mismatches
+    op = dict(skip_vnl=False, vnl_mode="analytic")
+    legacy = _dipole(tmp_path / "legacy.h5")
+    two = _dipole(tmp_path / "two.h5", prov_bispinor=False)
+    four = _dipole(tmp_path / "four.h5", prov_bispinor=True)
+    # Two-component run: a legacy file still reads (no stamp to compare).
+    assert dipole_operator_mismatches(legacy, bispinor=False, **op) == []
+    # Bispinor run (charge head = two-spinor dipole).
+    run = dict(bispinor=False, bispinor_run=True, **op)
+    assert dipole_operator_mismatches(two, **run) == []
+    assert dipole_operator_mismatches(legacy, **run) == [
+        ("prov_bispinor", "<absent>", False)]
+    assert [k for k, _g, _w in dipole_operator_mismatches(four, **run)] == [
+        "prov_bispinor"]
+
+
+# ==========================================================================
+# Source: tests/test_dipole_iq_list_cpu.py
+# ==========================================================================
+import pytest
+
+
+def test_default_is_every_stored_q_and_past_them_refuses():
+    from tests._wave_fixtures import _lazy_import_driver
+    gd = _lazy_import_driver("psp.get_dipole_mtxels")
+    assert gd.finite_q_iq_list(None, 9) == list(range(9))
+    assert gd.finite_q_iq_list([0, 4, 8], 9) == [0, 4, 8]
+    for bad in ([9], [-1], [3, 25]):
+        with pytest.raises(ValueError, match="dipole_finite_q_iq_list"):
+            gd.finite_q_iq_list(bad, 9)
+
+
+# ==========================================================================
+# Source: tests/test_dipole_owned_windows_cpu.py
+# ==========================================================================
+from pathlib import Path
+from unittest.mock import patch
+
+import runtime
+import h5py
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+from file_io.restart_bundle import load_dipole_h5, read_dipole_cv_block
+from file_io.slab_io import SlabIO
+from file_io.commit_state import set_commit_state
+
+jax.config.update("jax_enable_x64", True)
+
+
+def write_dipole_fixture(path, *, legacy=False):
+    """A valid full file; selected carrier ghosts lie inside other bands."""
+    nk, nb = 2, 23
+    rng = np.random.default_rng(714)
+    a = rng.normal(size=(3,nk,nb,nb)) + 1j*rng.normal(size=(3,nk,nb,nb))
+    v = a + a.swapaxes(-1,-2).conj()
+    energies = np.stack([np.linspace(-4,5,nb) + .03*k for k in range(nk)])
+    with h5py.File(path,"w") as f:
+        f.attrs.update(format_version=2, band_min=0, band_max=nb, nbands=nb, nk=nk, basis="dft", prov_wfn_sha256="fixture")
+        f["dipole_cart"] = v
+        if legacy:
+            f["deltaE"] = energies[:,:,None]-energies[:,None,:]
+        else:
+            f["band_energies"] = energies
+        set_commit_state(f, True)
+    return v, energies
+
+
+def mesh_for(side):
+    if jax.device_count() < side*side:
+        pytest.skip("requires nine virtual CPU devices")
+    return Mesh(np.array(jax.devices()[:side*side]).reshape(side,side),("x","y"))
+
+
+def no_global_host(a,*args,**kwargs):
+    if isinstance(a,jax.Array) and isinstance(a.sharding,NamedSharding) and a.ndim>=3:
+        raise AssertionError("optical field converted to a global host tensor")
+    return _ASARRAY(a,*args,**kwargs)
+
+
+_ASARRAY = np.asarray
+
+
+@pytest.mark.parametrize("side,legacy",[(2,False),(3,False),(3,True)])
+def test_real_window_reader_padding_and_optical_outputs(tmp_path,side,legacy):
+    from bse import absorption_common as AC
+    from bse.absorption_common import (build_dipole_vector_bse, _transition_spectrum,
+        project_dipoles, write_bgw_eigenvalues_noeh, bgw_noeh_lines)
+    from bse.head_resolvent import build_head_dipole, build_head_rhs
+    from bse.bse_ring_comm import make_bse_shardings
+    from common.chi_from_dipole import compute_S_omega_cv
+    mesh = mesh_for(side)
+    path = tmp_path/"dipole.h5"
+    v,e = write_dipole_fixture(path,legacy=legacy)
+    wfn = tmp_path/"WFN.h5"
+    with h5py.File(wfn,"w"):
+        pass
+    rows,cols=(11,16),(4,11)
+    rp,cp=-(-5//side)*side,-(-7//side)*side
+    rep=NamedSharding(mesh,P())
+    data=dict(psi_c_X=jax.device_put(np.zeros((2,rp,1,side*side),complex),
+        NamedSharding(mesh,P(None,None,None,("x","y")))),
+        n_cond=5,n_val=7,n_cond_pad=rp,n_val_pad=cp,nkx=2,nky=1,nkz=1,
+        eps_c=jax.device_put(np.pad(e[:,11:16],((0,0),(0,rp-5)),constant_values=1000),rep),
+        eps_v=jax.device_put(np.pad(e[:,4:11],((0,0),(0,cp-7)),constant_values=-1000),rep))
+    seen=[]
+    real_read=SlabIO.read_slab
+    def read(self,name,**kw):
+        seen.append((name,kw.copy()))
+        return real_read(self,name,**kw)
+    with patch.object(SlabIO,"read_slab",read),patch.object(np,"asarray",side_effect=no_global_host):
+        velocity,delta,attrs=load_dipole_h5(path,wfn_path=wfn,mesh_xy=mesh,
+            band_rows=rows,band_cols=cols)
+        with patch.object(AC,"_deck_wfn_fingerprint",return_value="fixture"):
+            d,public_delta=AC.window_dipoles(data,path,n_occ=11,wfn_path=wfn)
+        operator_delta=AC.window_transition_energies(data)
+        ec,ev=AC.window_band_energies(data)
+        pair=build_head_dipole(velocity,delta,n_cond_pad=rp,n_val_pad=cp)
+        rhs=build_head_rhs(pair,make_bse_shardings(mesh),physical_branches=True)
+        directions=np.array([[1.,0.,0.],[0.,.6,.8]])
+        pol=project_dipoles(d,directions)
+        omega=np.linspace(.1,4.,9)
+        spectra={kind:_transition_spectrum(pol,delta,omega,.13,kind)
+                 for kind in ("lorentzian","gaussian")}
+        text=write_bgw_eigenvalues_noeh(tmp_path,e[:,11:16],e[:,4:11],d,
+            n_spin=1,n_spinor=2,vol_supercell=28.,directions=directions,labels=("a","b"))
+    assert attrs["band_rows"]==rows and attrs["band_cols"]==cols
+    request=next(kw for name,kw in seen if name=="dipole_cart")
+    assert request["partition_spec"]==P(None,None,"x","y")
+    assert request["shape"]==(3,2,rp,cp) and request["valid_shape"]==(3,2,5,7)
+    de=e[:,11:16,None]-e[:,None,4:11]
+    dv=v[:,:,11:16,4:11]/de[None]
+    vp=np.pad(v[:,:,11:16,4:11],((0,0),(0,0),(0,rp-5),(0,cp-7)))
+    np.testing.assert_array_equal(np.asarray(velocity),vp)
+    np.testing.assert_allclose(np.asarray(delta)[:,:5,:7],de,rtol=0,atol=0)
+    assert np.isinf(np.asarray(delta)[:,5:]).all() and np.isinf(np.asarray(delta)[:,:,7:]).all()
+    np.testing.assert_array_equal(np.asarray(public_delta),np.asarray(delta))
+    np.testing.assert_array_equal(np.asarray(operator_delta),np.asarray(delta))
+    np.testing.assert_array_equal(ec,e[:,11:16])
+    np.testing.assert_array_equal(ev,e[:,4:11])
+    expected=np.pad(dv.transpose(0,2,3,1),((0,0),(0,rp-5),(0,cp-7),(0,0)))
+    np.testing.assert_allclose(np.asarray(pair),expected,rtol=3e-15,atol=3e-15)
+    np.testing.assert_allclose(np.asarray(rhs),np.stack([expected,expected.conj()]),rtol=3e-15,atol=3e-15)
+    assert not velocity.sharding.is_fully_replicated and not pair.sharding.is_fully_replicated
+    assert not pol.sharding.is_fully_replicated
+    assert max(x.data.nbytes for x in pol.addressable_shards)==pol.nbytes//(side*side)
+    assert max(x.data.nbytes for x in velocity.addressable_shards)==velocity.nbytes//(side*side)
+    dp=np.einsum("pa,akcv->pkcv",directions,dv)
+    for kind,got in spectra.items():
+        distance=omega[:,None,None,None]-de[None]
+        kernel=(.13/(np.pi*(distance**2+.13**2)) if kind=="lorentzian" else
+                np.exp(-.5*(distance/.13)**2)/(np.sqrt(2*np.pi)*.13))
+        want=np.column_stack([np.einsum("wkcv,pkcv->wp",kernel,np.abs(dp)**2),kernel.sum(axis=(1,2,3))])
+        np.testing.assert_allclose(got,want,rtol=3e-14,atol=3e-14)
+    for file,dpol in zip(text,dp):
+        expected_text="\n".join(bgw_noeh_lines(e[:,11:16],e[:,4:11],dpol,
+            n_spin=1,n_spinor=2,vol_supercell=28.))+"\n"
+        assert Path(file).read_text()==expected_text
+    with patch.object(np,"asarray",side_effect=no_global_host):
+        all_v,all_de=read_dipole_cv_block(path,nelec=11,mesh=mesh,wfn_path=wfn)
+        tensor=compute_S_omega_cv(all_v,all_de,14.,2,1,2,jnp.array([.2+.3j]))
+    de_all=e[:,11:,None]-e[:,None,:11]
+    weight=4/(14*2*1*2)/(de_all*((.2+.3j)**2-de_all**2))
+    reference=np.einsum("akcv,kcv,bkcv->ab",v[:,:,11:,:11].conj(),weight,v[:,:,11:,:11])
+    np.testing.assert_allclose(np.asarray(tensor)[0],reference,rtol=3e-14,atol=3e-14)
+
+
+@pytest.mark.parametrize("side",[2,3])
+def test_qp_full_active_square_includes_same_class_commutator(tmp_path,side):
+    from bse.bse_qp_rotation import qp_window_dipoles
+    mesh=mesh_for(side)
+    path=tmp_path/"dipole.h5"
+    v,e=write_dipole_fixture(path)
+    wfn=tmp_path/"WFN.h5"
+    with h5py.File(wfn,"w"):
+        pass
+    q0,q1,nocc=2,9,4
+    n=7
+    rng=np.random.default_rng(602+side)
+    u=np.stack([np.linalg.qr(rng.normal(size=(n,n))+1j*rng.normal(size=(n,n)))[0] for _ in range(2)])
+    eqp=np.tile(np.array([-2.,-1.,.6,1.2,2.,2.7,3.]),(2,1))
+    qp=dict(band_range=(q0,q1),n_occ=nocc,n_val=2,n_cond=3,
+        U_val=u[:,:,:2],U_cond=u[:,:,2:5],eps_v=eqp[:,:2],eps_c=eqp[:,2:5])
+    shape=(-(-3//side)*side,-(-2//side)*side)
+    with patch.object(np,"asarray",side_effect=no_global_host):
+        velocity,de,_=load_dipole_h5(path,wfn_path=wfn,mesh_xy=mesh,
+            band_rows=(q0,q1),band_cols=(q0,q1))
+        got,delta=qp_window_dipoles(velocity,de,qp,mesh_xy=mesh,output_shape=shape)
+    active=v[:,:,q0:q1,q0:q1]
+    energies=e[:,q0:q1]
+    cross=(np.arange(n)[:,None]<2)!=(np.arange(n)[None,:]<2)
+    denom=energies[:,:,None]-energies[:,None,:]
+    w=np.zeros_like(active)
+    np.divide(active,denom[None],out=w,where=cross[None,None])
+    dh=np.einsum("kij,kj,klj->kil",u,eqp,u.conj())-np.array([np.diag(row) for row in energies])
+    corrected=active+dh[None]@w-w@dh[None]
+    uc=u[:,:,2:5].conj().swapaxes(-1,-2)[None]
+    uv=u[:,:,:2][None]
+    gap=eqp[:,2:5,None]-eqp[:,None,:2]
+    reference=(uc@corrected@uv)/gap[None]
+    bare_rotation=uc@w@uv
+    assert np.max(np.abs(reference-bare_rotation))>1e-3
+    np.testing.assert_allclose(np.asarray(got)[:,:,:3,:2],reference,rtol=5e-13,atol=5e-13)
+    assert np.isfinite(np.asarray(got)).all()
+    assert np.count_nonzero(np.asarray(got)[:,:,3:])==0
+    assert np.count_nonzero(np.asarray(got)[:,:,:,2:])==0
+    np.testing.assert_array_equal(np.asarray(delta)[:,:3,:2],gap)
+    assert not got.sharding.is_fully_replicated
+
+
+def test_window_admission_refuses_before_payload_io(tmp_path):
+    mesh=mesh_for(2)
+    path=tmp_path/"dipole.h5"
+    write_dipole_fixture(path)
+    wfn=tmp_path/"WFN.h5"
+    with h5py.File(wfn,"w"):
+        pass
+    def request(**kw):
+        return load_dipole_h5(path,wfn_path=wfn,mesh_xy=mesh,
+            band_rows=(11,16),band_cols=(4,11),**kw)
+    with patch.object(SlabIO,"read_slab",side_effect=AssertionError("invalid window reached I/O")):
+        with pytest.raises(ValueError,match="band_shape"):
+            request(band_shape=(4,8))
+        with pytest.raises(ValueError,match="pairs of integers"):
+            request(band_shape=(6.5,8))
+        with pytest.raises(ValueError,match="pairs of integers"):
+            load_dipole_h5(path,wfn_path=wfn,mesh_xy=mesh,
+                band_rows=(11.5,16),band_cols=(4,11))
+        for key,value,gate in (("band_min",1,"dipole_band_window"),
+                               ("basis","qp","dipole_basis"),
+                               ("format_version",1,"dipole_format_version")):
+            with h5py.File(path,"a") as f:
+                old=f.attrs[key]
+                f.attrs[key]=value
+            with pytest.raises(ValueError,match=gate):
+                request()
+            with h5py.File(path,"a") as f:
+                f.attrs[key]=old
+
+
+def test_text_and_spectrum_programs_keep_only_owned_input_tiles():
+    """Large abstract CV banks expose implicit all-gathers hidden by value tests."""
+    import math
+    import re
+    from bse.absorption_common import _noeh_block_program, _transition_spectrum_program
+    mesh=mesh_for(2)
+    shape=(3,2,514,518)
+    sh=NamedSharding(mesh,P(None,None,"x","y"))
+    de_sh=NamedSharding(mesh,P(None,"x","y"))
+    field=jax.ShapeDtypeStruct(shape,np.complex128,sharding=sh)
+    delta=jax.ShapeDtypeStruct(shape[1:],np.float64,sharding=de_sh)
+    programs=[_noeh_block_program(mesh,513,517).lower(field,np.arange(1024,dtype=np.int32)).compile(),
+              _transition_spectrum_program(mesh,"lorentzian").lower(
+                  field,delta,np.linspace(.1,2.,7),np.asarray(.1)).compile()]
+    local_elements=math.prod(shape)//4
+    for executable in programs:
+        hlo=executable.as_text()
+        complex_shapes=re.findall(r'c128\[([0-9,]+)\]',hlo)
+        assert complex_shapes, "expected actual optimized complex HLO"
+        assert max(math.prod(map(int,dims.split(','))) for dims in complex_shapes)<=local_elements
+    # The local frequency scan contains no communication. Its small completed
+    # spectrum is reduced once, independently of the number of frequencies.
+    before_entry,entry=programs[-1].as_text().split("\nENTRY ",1)
+    collective=r"(?m)^.* = .*(?:all-reduce|all-gather)(?:-start)?\("
+    assert not re.findall(collective,before_entry)
+    assert len(re.findall(collective,entry))==1
+
+
+def test_text_writer_agrees_root_io_failure_before_next_block(tmp_path):
+    """The collective writer cannot leave peers starting its next gather."""
+    import builtins
+    from bse.absorption_common import write_bgw_eigenvalues_noeh
+    with patch.object(builtins,"open",side_effect=OSError("noeh disk-full fixture")):
+        with pytest.raises(RuntimeError,match="bse.noeh.open.*disk-full"):
+            write_bgw_eigenvalues_noeh(tmp_path,np.ones((1,1)),np.zeros((1,1)),
+                np.ones((3,1,1,1),complex),n_spin=1,n_spinor=1,vol_supercell=1.)
+
+
+def test_static_head_uses_the_physical_wfn_basis_before_io(tmp_path):
+    from file_io.qp_wfn import QP_WFN_ATTR, QP_WFN_SCHEME
+    mesh=mesh_for(2)
+    path=tmp_path/"dipole.h5"
+    write_dipole_fixture(path)
+    dft,qp=tmp_path/"DFT.h5",tmp_path/"QP.h5"
+    with h5py.File(dft,"w"):
+        pass
+    with h5py.File(qp,"w") as f:
+        f.attrs[QP_WFN_ATTR]=QP_WFN_SCHEME
+    with patch.object(SlabIO,"read_slab",side_effect=AssertionError("basis mismatch reached I/O")):
+        with pytest.raises(ValueError,match="dipole_basis"):
+            read_dipole_cv_block(path,nelec=11,mesh=mesh,wfn_path=qp)
+        with pytest.raises(ValueError,match="WFN reference path"):
+            load_dipole_h5(path,wfn_path=None,mesh_xy=mesh)
+    dft_v,dft_de=read_dipole_cv_block(path,nelec=11,mesh=mesh,wfn_path=dft)
+    with h5py.File(path,"a") as f:
+        f.attrs['basis']='qp'
+    qp_v,qp_de=read_dipole_cv_block(path,nelec=11,mesh=mesh,wfn_path=qp)
+    np.testing.assert_array_equal(np.asarray(dft_v),np.asarray(qp_v))
+    np.testing.assert_array_equal(np.asarray(dft_de),np.asarray(qp_de))
+
+
+def test_transition_spectrum_refuses_mixed_host_device_fields():
+    from bse.absorption_common import _transition_spectrum
+    mesh=mesh_for(2)
+    d=np.ones((3,1,2,2),complex)
+    de=np.ones((1,2,2))
+    dd=jax.device_put(d,NamedSharding(mesh,P(None,None,"x","y")))
+    ed=jax.device_put(de,NamedSharding(mesh,P(None,"x","y")))
+    for args in ((dd,de),(d,ed)):
+        with pytest.raises(ValueError,match="both host arrays or both distributed"):
+            _transition_spectrum(*args,np.array([.2]),.1,"lorentzian")
+
+
+# ==========================================================================
+# Source: tests/test_gaunt_upf_gate.py
+# ==========================================================================
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from psp import vnl_ops
+from psp.pseudos import gaunt_stamp, load_pseudopotentials
+
+FIXTURE = Path(__file__).parents[1] / "hsuite/fixture/H.upf"
+STAMP = "Modified by gaunt_pp on 2026-11-10: variant 'gaunt_core_so'.\n"
+
+
+def _pseudos(tmp_path, stamped):
+    d = tmp_path / ("stamped" if stamped else "plain")
+    d.mkdir()
+    shutil.copy(FIXTURE, d / "H.upf")
+    if stamped:
+        text = (d / "H.upf").read_text()
+        assert text.count("<PP_INFO>\n") == 1
+        (d / "H.upf").write_text(text.replace("<PP_INFO>\n", "<PP_INFO>\n" + STAMP))
+    return load_pseudopotentials(str(d))
+
+
+def _wfn(*, spinorbit, nspinor):
+    a = 10.0
+    return SimpleNamespace(
+        spinorbit=spinorbit, nspinor=nspinor, blat=2 * np.pi / a,
+        bvec=np.eye(3), cell_volume=a ** 3, ecutwfc=4.0,
+        atom_types=np.array([1]), atom_crys=np.zeros((1, 3)))
+
+
+def test_gaunt_upf_gate(tmp_path):
+    stamped = _pseudos(tmp_path, stamped=True)
+    plain = _pseudos(tmp_path, stamped=False)
+
+    # Detector: the variant from the retained PP_INFO, and from the file when
+    # the parsed object holds no PP_INFO; None for an unstamped file.
+    assert gaunt_stamp(stamped["H"]) == "gaunt_core_so"
+    assert gaunt_stamp(plain["H"]) is None
+    bare = SimpleNamespace(pp_info=None, _source_path=stamped["H"]._source_path)
+    assert gaunt_stamp(bare) == "gaunt_core_so"
+
+    # The real predicate fires: a j-averaged verdict from QE <spinorbit>=false
+    # and one forced by nspinor=1, both through build_vnl_setup.
+    for wfn in (_wfn(spinorbit=False, nspinor=2), _wfn(spinorbit=None, nspinor=1)):
+        with pytest.raises(ValueError) as err:
+            vnl_ops.build_vnl_setup(wfn, pseudos=stamped, q_max=2.0,
+                                    print_fn=lambda s: None)
+        text = str(err.value)
+        assert text.startswith("GATE gaunt_upf_j_averaged:")
+        for field in ("got:", "want:", "why:", "fix:", "gaunt_core_so"):
+            assert field in text
+
+    # j-resolved: passes, announces the variant, and stamps the provenance.
+    said = []
+    setup = vnl_ops.build_vnl_setup(_wfn(spinorbit=True, nspinor=2),
+                                    pseudos=stamped, q_max=2.0,
+                                    print_fn=said.append)
+    assert setup.soc
+    assert any("Gaunt" in s and "gaunt_core_so" in s for s in said)
+    assert "gaunt_core_so" in setup.soc_provenance
+
+    # An unstamped file passes both verdicts and announces nothing.
+    for spinorbit in (True, False):
+        said = []
+        setup = vnl_ops.build_vnl_setup(_wfn(spinorbit=spinorbit, nspinor=2),
+                                        pseudos=plain, q_max=2.0,
+                                        print_fn=said.append)
+        assert setup.soc is spinorbit
+        assert not any("Gaunt" in s for s in said)
+
+    # A species absent from the cell is not checked.
+    assert vnl_ops.gaunt_upf_gate(
+        stamped, SimpleNamespace(atom_types=np.array([26]), spinorbit=False),
+        soc=False, nspinor=2) == {}
+
+
+# ==========================================================================
+# Source: tests/test_upf_bare_ampersand_cpu.py
+# ==========================================================================
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import numpy as np
+import pytest
+
+pytest.importorskip("xsdata")
+
+from psp.upf.load_upf import (detect_version, load_upf, load_upf_pswfc,  # noqa: E402
+                              parse_upf_xml)
+
+FIXTURE__upf_bare_ampersand = Path(__file__).parents[1] / "hsuite/fixture/H.upf"
+LD1_INPUT = (" &INPUT\n   title='H',\n   zed=1.,\n   config='1s1',\n   iswitch=3,\n /\n"
+             " &INPUTP\n   pseudotype=2,\n /\n Fe &amp; Co &#38; &lt;r&gt; R&D\n")
+
+
+def test_ld1_input_namelist_in_pp_info(tmp_path):
+    text = FIXTURE__upf_bare_ampersand.read_text()
+    upf = tmp_path / "H_ld1.upf"
+    upf.write_text(text.replace("<PP_INPUTFILE>\n", "<PP_INPUTFILE>\n" + LD1_INPUT, 1))
+    with pytest.raises(ET.ParseError, match="not well-formed"):
+        ET.parse(str(upf))
+    assert detect_version(upf) == detect_version(FIXTURE__upf_bare_ampersand) == "2.0.1"
+    info = parse_upf_xml(upf).find("PP_INFO/PP_INPUTFILE").text
+    assert "&INPUT" in info and "&INPUTP" in info and "Fe & Co & <r> R&D" in info
+    got, want = load_upf_pswfc(upf), load_upf_pswfc(FIXTURE__upf_bare_ampersand)
+    assert np.array_equal(got["r"], want["r"])
+    assert [c["label"] for c in got["chi"]] == [c["label"] for c in want["chi"]]
+    pseudo = load_upf(upf)
+    assert pseudo.pp_header.z_valence == load_upf(FIXTURE__upf_bare_ampersand).pp_header.z_valence
+
+
+# ==========================================================================
+# Source: tests/test_dft_boundary_cpu.py
+# ==========================================================================
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import h5py
+import numpy as np
+import pytest
+
+from file_io.qe_save_reader import CrystalData, dft_sys_dim
+from file_io import validate_kin_ion_against_run
+from symmetry_maps import resolve_qe_symmetry_binding
+
+
+def _xml(folder, boundary):
+    folder.mkdir()
+    path = folder / 'data-file-schema.xml'
+    isolated = '' if boundary is None else f'<assume_isolated>{boundary}</assume_isolated>'
+    path.write_text(f'''<root>
+      <input><control_variables><calculation>bands</calculation></control_variables>
+        <starting_k_points><monkhorst_pack nk1="1" nk2="1" nk3="1"/></starting_k_points>
+        {isolated}</input>
+      <atomic_structure nat="1" alat="8"><cell>
+        <a1>8 0 0</a1><a2>0 8 0</a2><a3>0 0 8</a3></cell>
+        <atomic_positions><atom name="H">0 0 0</atom></atomic_positions>
+      </atomic_structure>
+      <reciprocal_lattice><b1>1 0 0</b1><b2>0 1 0</b2><b3>0 0 1</b3></reciprocal_lattice>
+      <symmetries><nsym>1</nsym><symmetry>
+        <info time_reversal="false">crystal_symmetry</info>
+        <rotation>1 0 0 0 1 0 0 0 1</rotation>
+        <fractional_translation>0 0 0</fractional_translation>
+      </symmetry></symmetries>
+      <band_structure><noncolin>false</noncolin><lsda>false</lsda>
+        <spinorbit>false</spinorbit><nelec>1</nelec><nbnd>2</nbnd>
+        <ks_energies><k_point>0 0 0</k_point></ks_energies></band_structure>
+      <ecutwfc>5</ecutwfc><ecutrho>20</ecutrho><fft_grid nr1="4" nr2="4" nr3="4"/>
+    </root>''')
+    return path
+
+
+def _loader(schema):
+    wfn = SimpleNamespace(kgrid=np.ones(3, dtype=int), nspinor=1, nkpts=1,
+                          kpoints=np.zeros((1, 3)), ntran=1,
+                          sym_matrices=np.eye(3, dtype=int)[None],
+                          translations=np.zeros((1, 3)), qe_symmetry_binding=None)
+    def resolve():
+        if wfn.qe_symmetry_binding is None:
+            wfn.qe_symmetry_binding, _ = resolve_qe_symmetry_binding(
+                wfn, wfn_path=Path(schema).parent / 'WFN.h5', schema=schema)
+        return wfn.qe_symmetry_binding
+    wfn.resolve_qe_symmetry = resolve
+    return wfn
+
+
+def test_bound_qe_boundary_overrides_screening_and_legacy_absence(tmp_path):
+    for index, (value, expected) in enumerate(((None, 3), ('none', 3), ('2D', 2))):
+        path = _xml(tmp_path / str(index), value)
+        crystal = CrystalData.from_qe_save(path.parent)
+        assert (2 if crystal.assume_isolated == '2D' else 3) == expected
+        # Explicit custom filenames must use the authenticated file, not a
+        # reconstructed *.save/data-file-schema.xml path.
+        custom = path.with_name('source-nscf.xml')
+        path.rename(custom)
+        loader = _loader(custom)
+        assert loader.qe_symmetry_binding is None
+        assert dft_sys_dim(loader, fallback=5 - expected) == expected
+        assert loader.qe_symmetry_binding.schema_path == str(custom)
+    assert dft_sys_dim(SimpleNamespace(), fallback=2) == 2
+    assert dft_sys_dim(SimpleNamespace(resolve_qe_symmetry=lambda: None), fallback=3) == 3
+
+    unsupported = _xml(tmp_path / 'unsupported', 'mt')
+    with pytest.raises(ValueError, match="Unsupported assume_isolated='mt'"):
+        dft_sys_dim(_loader(unsupported), fallback=3)
+    with pytest.raises(ValueError, match="Unsupported assume_isolated='mt'"):
+        CrystalData.from_qe_save(unsupported.parent)
+    mismatch = _loader(custom)
+    mismatch.kgrid = np.array([2, 1, 1])
+    with pytest.raises(ValueError, match='does not authenticate this WFN'):
+        dft_sys_dim(mismatch, fallback=3)
+
+
+def test_old_boundary_binding_recovers_fact_and_rejects_changed_source(tmp_path):
+    path = _xml(tmp_path / 'old', '2D')
+    loader = _loader(path)
+    binding = replace(loader.resolve_qe_symmetry(), assume_isolated=None)
+    loader.resolve_qe_symmetry = lambda: binding
+    assert dft_sys_dim(loader, fallback=3) == 2
+    path.write_text(path.read_text().replace('<assume_isolated>2D', '<assume_isolated>none'))
+    with pytest.raises(ValueError, match='changed after WFN authentication'):
+        dft_sys_dim(loader, fallback=3)
+
+
+def test_wrong_ionic_boundary_is_refused_before_operator_read(tmp_path):
+    path = _xml(tmp_path / 'periodic', None)
+    loader = _loader(path)
+    expected = dft_sys_dim(loader, fallback=2)
+    operator = tmp_path / 'kin_ion.h5'
+    with h5py.File(operator, 'w') as file:
+        matrix = file.create_dataset('kin_ion', data=np.zeros((1, 2, 2), complex))
+        matrix.attrs.update(bispinor=False, sys_dim=2, nspinor=1)
+    options = dict(expected_bispinor=False, sys_dim=expected, nk=1,
+                   band_stop=2, nspinor=1, print_fn=lambda *_: None)
+    with pytest.raises(ValueError, match='has sys_dim=2.*uses sys_dim=3'):
+        validate_kin_ion_against_run(operator, **options)
+    with h5py.File(operator, 'r+') as file:
+        file['kin_ion'].attrs['sys_dim'] = 3
+    validate_kin_ion_against_run(operator, **options)
+
+
+# ==========================================================================
+# Source: tests/test_trs_qe_decides.py
+# ==========================================================================
+import numpy as np
+
+from ffi import _services
+
+_services.ensure_on_path()
+
+from symmetry_maps import QESymmetryBinding, check_spinor_reference_trs  # noqa: E402
+from symmetry_maps.qe_schema import scf_absolute_magnetization  # noqa: E402
+
+_G = np.indices((3, 3, 3)).reshape(3, -1).T - 1      # G and -G both present
+_IDX = {tuple(g): i for i, g in enumerate(_G)}
+_K = [0.1, 0.2, 0.3]                                 # not a TRIM
+
+
+def _theta(psi):
+    """Theta = i sigma_y K on (band, 2, G) rows: the -k partner on the G list -G."""
+    out = np.empty_like(psi)
+    for i, g in enumerate(_G):
+        j = _IDX[tuple(-g)]
+        out[:, 0, j] = np.conj(psi[:, 1, i])
+        out[:, 1, j] = -np.conj(psi[:, 0, i])
+    return out
+
+
+def _orthonormal(rng, nb):
+    a = rng.standard_normal((2 * len(_G), nb)) + 1j * rng.standard_normal((2 * len(_G), nb))
+    q, _ = np.linalg.qr(a)
+    return q.T.reshape(nb, 2, len(_G))
+
+
+def _binding(antiunitary, m):
+    return QESymmetryBinding(
+        schema_path="toy/data-file-schema.xml", schema_sha256="0" * 64,
+        antiunitary=np.asarray(antiunitary, bool),
+        qe_permitted_pure_time_reversal=False, scf_absolute_magnetization=m)
+
+
+class _ToyLoader:
+    """The loader surface ``check_spinor_reference_trs`` reads."""
+
+    nspin, nspinor = 1, 2
+    avec = np.eye(3)
+    kgrid = np.array([4, 4, 4])
+    shift = np.zeros(3)
+    fft_grid = (6, 6, 6)
+    path = "toy/WFN.h5"
+
+    def __init__(self, kpoints, psi_by_k, sym_matrices, binding):
+        self.kpoints = np.asarray(kpoints, float)
+        self.nkpts = len(self.kpoints)
+        self.kweights = np.full(self.nkpts, 1.0 / self.nkpts)
+        self.nbands = psi_by_k[0].shape[0]
+        self.physical_density_band_stop = self.nbands
+        self.num_electrons = float(self.nbands)
+        self.sym_matrices = np.asarray(sym_matrices, np.int64)
+        self.ntran = len(self.sym_matrices)
+        self.translations = np.zeros((self.ntran, 3))
+        self.ngk = np.full(self.nkpts, len(_G))
+        self.kpt_starts = np.arange(self.nkpts) * len(_G)
+        self._gvecs_raw = np.concatenate([_G] * self.nkpts)
+        coeffs = np.concatenate(psi_by_k, axis=-1)
+        self._file = {"wfns/coeffs": np.stack([coeffs.real, coeffs.imag], -1)}
+        self._binding = binding
+
+    def physical_density_occupations(self, *, k, unit_as_none):
+        return np.ones((self.nkpts, self.nbands))
+
+    def resolve_qe_symmetry(self):
+        return self._binding
+
+
+def _pt_magnet(binding):
+    """Occupied space at k closed under Theta*I (row -I); -k not stored."""
+    psi1 = _orthonormal(np.random.default_rng(0), 1)
+    psi2 = np.stack([np.conj(psi1[:, 1]), -np.conj(psi1[:, 0])], axis=1)
+    return _ToyLoader([_K], [np.concatenate([psi1, psi2])],
+                      [np.eye(3), -np.eye(3)], binding)
+
+
+def test_qe_data_decides_the_trs_verdict():
+    """TRS verdict from QE data: no schema, a t_rev row, or a magnetization without t_rev rows is off; a nonmagnetic SOC cell without inversion is on."""
+    # --- no_schema_is_off
+    report = check_spinor_reference_trs(_pt_magnet(None))
+    assert report.trs_basis == "qe-magnetic" and not report.trs_holds
+
+    # --- t_rev_row_is_off
+    # Theta*I typed t_rev = 1; the WFN would pass a test through -I as unitary.
+    report = check_spinor_reference_trs(_pt_magnet(_binding([False, True], 0.0)))
+    assert report.trs_basis == "qe-magnetic" and not report.trs_holds
+
+    # --- magnetization_without_t_rev_rows_is_off
+    # A type-I magnetic group: every row unitary, m != 0.
+    report = check_spinor_reference_trs(_pt_magnet(_binding([False, False], 6.66)))
+    assert report.trs_basis == "qe-magnetic" and not report.trs_holds
+    report = check_spinor_reference_trs(_pt_magnet(_binding([False, False], None)))
+    assert not report.trs_holds                       # no SCF magnetization found
+
+    # --- nonmagnetic_soc_without_inversion_is_on
+    # P1 with SOC, m = 0: no unitary k -> -k, -k not stored. The guard has
+    #     only the Gamma Kramers pair, and QE's data turns TRS on.
+    rng = np.random.default_rng(1)
+    gamma = _orthonormal(rng, 1)
+    gamma = np.concatenate([gamma, _theta(gamma)])
+    loader = _ToyLoader([[0, 0, 0], _K], [gamma, _orthonormal(rng, 2)],
+                        [np.eye(3)], _binding([False], 0.0))
+    report = check_spinor_reference_trs(loader)
+    assert dict(report.evidence_counts) == {"raw-pair": 0, "spatial-pair": 0, "trim": 1}
+    assert report.trs_holds and report.subspace_residual < report.tol_trs
+
+
+def test_dipole_slab_writer_exception_does_not_commit(tmp_path):
+    """An exception inside ``with DipoleSlabWriter(...)`` must NOT stamp COMMIT_STATE=1."""
+    import h5py
+    import jax
+    from jax.sharding import Mesh
+    from file_io.commit_state import assert_committed, read_commit_state
+    from file_io.dipole import DipoleSlabWriter
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    bad_path = tmp_path / "dipole_aborted.h5"
+    with pytest.raises(RuntimeError, match="mid-write abort"):
+        with DipoleSlabWriter(bad_path, nk=2, nb=4, mesh=mesh) as writer:
+            assert writer.nb == 4
+            raise RuntimeError("mid-write abort")
+    assert read_commit_state(bad_path) == 0
+    with h5py.File(bad_path, "r") as f:
+        with pytest.raises(ValueError, match="io_global_commit"):
+            assert_committed(f, path=str(bad_path))
+
+    ok_path = tmp_path / "dipole_committed.h5"
+    vel = np.zeros((2, 3, 4, 4), dtype=np.complex128)
+    with DipoleSlabWriter(ok_path, nk=2, nb=4, mesh=mesh) as writer:
+        writer.write_k_slab(vel, k_offset=0)
+        writer.finalize(np.zeros((2, 4), dtype=np.float64), attrs={"source": "unit-test"})
+    assert read_commit_state(ok_path) == 1
+    with h5py.File(ok_path, "r") as f:
+        assert_committed(f, path=str(ok_path))

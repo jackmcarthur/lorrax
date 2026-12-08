@@ -81,6 +81,7 @@ from __future__ import annotations
 import functools
 import logging
 import sys
+import warnings
 from dataclasses import dataclass
 import types
 from pathlib import Path
@@ -91,7 +92,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import shard_map
-from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from jax.sharding import Mesh, NamedSharding, PartitionSpec, PartitionSpec as P
 
 from ._collectives import device_put_process_local
 
@@ -278,10 +279,24 @@ class WfnLoader:
         backend: Literal["auto", "eager", "phdf5"] = "auto",
         qe_schema: str | Path | None = None,
     ) -> None:
-        from file_io.commit_state import assert_committed, open_h5_settled
+        from file_io.commit_state import (
+            assert_committed, open_h5_settled, rank0_read_payload)
         self._path = str(path)
         self._filename = self._path  # legacy WFNReader compat
         self._mesh = mesh
+        self._file_handle = None
+        self._gvecs_raw_override = None
+        self._closed = False
+        self._slab_io = None
+        self._phdf5_static_dev: dict | None = None
+        self._coeffs_ds = None
+        self._sym = None
+        self._gvecs_cache: dict[tuple, np.ndarray] = {}
+        self._ngk_valid_cache: dict[tuple, np.ndarray] = {}
+        self._gvecs_dev_cache: dict[tuple, "jax.Array"] = {}
+        self._parent_unfold_g_cache: tuple[int, "jax.Array"] | None = None
+        self._parent_g_host_cache: tuple[int, np.ndarray] | None = None
+        self._qp_wfn_source: str | None = None
         self._backend_was_auto = (backend == "auto")
         # ``None`` means bounded WFN-anchored discovery, not "disabled".
         # Resolution is lazy at symmetry initialization so header-only users
@@ -319,122 +334,136 @@ class WfnLoader:
         self.backend = backend
 
         self.sync_read_staging()
-        self._file = open_h5_settled(self._path, "r")
+        from file_io.mf_header import (
+            MfHeader, bind_mf_attrs, kpt_starts, read_mf_header_from_file)
+        broadcast_header = mesh is not None and int(jax.process_count()) > 1
         try:
-            assert_committed(self._file, path=self._path)
+            if broadcast_header:
+                def _read_header():
+                    with open_h5_settled(self._path, "r") as handle:
+                        assert_committed(handle, path=self._path)
+                        hdr_local = read_mf_header_from_file(handle)
+                        src = handle.attrs.get("qp_wfn_source", "")
+                        src = src.decode() if isinstance(src, bytes) else str(src)
+                    return hdr_local._asdict(), src
+
+                hdr_dict, self._qp_wfn_source = rank0_read_payload(
+                    self._path, stage="wfn_loader.init/header",
+                    read=_read_header, mesh=mesh)
+                hdr = MfHeader(**hdr_dict)
+            else:
+                self._file_handle = open_h5_settled(self._path, "r")
+                assert_committed(self._file_handle, path=self._path)
+                hdr = read_mf_header_from_file(self._file_handle)
+                src = self._file_handle.attrs.get("qp_wfn_source", "")
+                self._qp_wfn_source = (
+                    src.decode() if isinstance(src, bytes) else str(src))
+                self._coeffs_ds = (
+                    self._file_handle["wfns/coeffs"]
+                    if self.backend == "eager" else None)
+                self._gvecs_raw_override = self._file_handle["wfns/gvecs"]
+
+            # mf_header surface — same names WFNReader exposes (drop-in compat).
+            bind_mf_attrs(self, hdr)
+            # Layout refusals, before ANYTHING slices wfns/coeffs — including
+            # ``_run_density_symmetry_check`` at the end of ``__init__``, whose
+            # ``_raw_ibz_psi_k`` reads ``loader._file["wfns/coeffs"]`` directly.
+            if int(self.flavor) != 2:
+                raise ValueError(
+                    "WfnLoader: real-flavor WFN unsupported: got mf_header/"
+                    f"flavor={int(self.flavor)}, want 2 (complex).  BGW sizes "
+                    "the trailing axis of wfns/coeffs by iflavor (Common/"
+                    "wfn_io_hdf5.F90 setup_hdf5_wfn_file: a3(1)=iflavor); this "
+                    "loader hardcodes that re/im axis extent as 2 at every "
+                    "coeffs slice, so a flavor=1 file dies as an opaque "
+                    "IndexError / FFI over-request instead of here.  Fix: "
+                    "convert with BGW's wfn utilities, or write complex "
+                    "wavefunctions (pw2bgw real_or_complex=2).")
+            if int(self.nspin) != 1:
+                # ``symmetry_maps/density_symmetry_check.py`` (nspin==2 arm,
+                # ~:870) documents the same layout gap but stays permissive;
+                # this refusal supersedes it upstream.
+                raise ValueError(
+                    "WfnLoader: spin-polarized WFN unsupported: got mf_header/"
+                    f"kpoints/nspin={int(self.nspin)}, want 1 (nspinor may be "
+                    "1 or 2).  BGW packs coeffs axis 1 as nspin*nspinor "
+                    "(Common/wfn_io_hdf5.F90 setup_hdf5_wfn_file: "
+                    "a3(3)=nspin*nspinor) and this loader treats that axis as "
+                    "the SPINOR axis alone, so an nspin=2 file would silently "
+                    "read only the spin-up channel.  Fix: produce an nspin=1 "
+                    "WFN (non-spin-polarized, or noncollinear for magnetism).")
+            # Cartesian-→-crystal: same expression legacy WFNReader exposed.
+            self.atom_crys = np.einsum(
+                'ij,kj->ki', np.linalg.inv(self.avec).T, self.atom_positions)
+
+            # Immutable occupation metadata is derived by the same bounded header
+            # helper used by the lightweight post-hoc provenance reader.
+            occupation = _occupation_summary(hdr)
+            self.nelec = occupation.nelec
+            self._occupation_state_capacity = occupation.state_capacity
+            self.num_electrons = occupation.num_electrons
+            self._occupations_are_exact_integer = occupation.exact_integer
+            self._physical_density_band_stop = occupation.density_band_stop
+            _nb = int(self.energies.shape[-1])
+            _occ_idx = max(0, min(self.nelec - 1, _nb - 1))
+            self.vbm = float(np.max(self.energies[:, :, _occ_idx]))
+            if _occ_idx + 1 < _nb:
+                self.cbm = float(np.min(self.energies[:, :, _occ_idx + 1]))
+                self.efermi = 0.5 * (self.vbm + self.cbm)
+            else:
+                self.cbm = float(self.vbm)
+                self.efermi = float(self.vbm)
+
+            # kpt_starts = cumulative (exclusive prefix) sum of ngk.
+            self._kpt_starts = kpt_starts(self.ngk)
+
+            # Two-component DFT-reference TRS check (default on).  It compares
+            # occupied one-particle density operators in G space, using only raw
+            # k/-k pairs, spatial-only unfolding, or TRIM closure.  A state made
+            # with an antiunitary row is never evidence.  SymMaps consumes the
+            # verdict before selecting any time-reversal row.
+            self.trs_reference = None
+            # Compatibility name retained while report consumers migrate.
+            self.density_symmetry = None
+            self.trs_holds = None
+            self._run_density_symmetry_check()
         except BaseException:
-            self._file.close()
+            self._close_local_file()
             raise
 
-        # The collective read handle (lazy on first load).  Held here so
-        # the file is kept open for the loader's lifetime.
-        self._slab_io = None
-        self._phdf5_static_dev: dict | None = None
+    @property
+    def _file(self):
+        if self._file_handle is None and not getattr(self, "_closed", False):
+            from file_io.commit_state import open_h5_settled
+            self.sync_read_staging()
+            self._file_handle = open_h5_settled(self._path, "r")
+        return self._file_handle
 
-        # mf_header surface — same names WFNReader exposes (drop-in compat).
-        from file_io.mf_header import (
-            bind_mf_attrs, kpt_starts, read_mf_header_from_file)
-        hdr = read_mf_header_from_file(self._file)
-        bind_mf_attrs(self, hdr)
-        # Layout refusals, before ANYTHING slices wfns/coeffs — including
-        # ``_run_density_symmetry_check`` at the end of ``__init__``, whose
-        # ``_raw_ibz_psi_k`` reads ``loader._file["wfns/coeffs"]`` directly.
-        if int(self.flavor) != 2:
-            raise ValueError(
-                "WfnLoader: real-flavor WFN unsupported: got mf_header/"
-                f"flavor={int(self.flavor)}, want 2 (complex).  BGW sizes "
-                "the trailing axis of wfns/coeffs by iflavor (Common/"
-                "wfn_io_hdf5.F90 setup_hdf5_wfn_file: a3(1)=iflavor); this "
-                "loader hardcodes that re/im axis extent as 2 at every "
-                "coeffs slice, so a flavor=1 file dies as an opaque "
-                "IndexError / FFI over-request instead of here.  Fix: "
-                "convert with BGW's wfn utilities, or write complex "
-                "wavefunctions (pw2bgw real_or_complex=2).")
-        if int(self.nspin) != 1:
-            # ``symmetry_maps/density_symmetry_check.py`` (nspin==2 arm,
-            # ~:870) documents the same layout gap but stays permissive;
-            # this refusal supersedes it upstream.
-            raise ValueError(
-                "WfnLoader: spin-polarized WFN unsupported: got mf_header/"
-                f"kpoints/nspin={int(self.nspin)}, want 1 (nspinor may be "
-                "1 or 2).  BGW packs coeffs axis 1 as nspin*nspinor "
-                "(Common/wfn_io_hdf5.F90 setup_hdf5_wfn_file: "
-                "a3(3)=nspin*nspinor) and this loader treats that axis as "
-                "the SPINOR axis alone, so an nspin=2 file would silently "
-                "read only the spin-up channel.  Fix: produce an nspin=1 "
-                "WFN (non-spin-polarized, or noncollinear for magnetism).")
-        # Cartesian-→-crystal: same expression legacy WFNReader exposed.
-        self.atom_crys = np.einsum(
-            'ij,kj->ki', np.linalg.inv(self.avec).T, self.atom_positions)
+    @_file.setter
+    def _file(self, value) -> None:
+        self._file_handle = value
 
-        # Immutable occupation metadata is derived by the same bounded header
-        # helper used by the lightweight post-hoc provenance reader.
-        occupation = _occupation_summary(hdr)
-        self.nelec = occupation.nelec
-        self._occupation_state_capacity = occupation.state_capacity
-        self.num_electrons = occupation.num_electrons
-        self._occupations_are_exact_integer = occupation.exact_integer
-        self._physical_density_band_stop = occupation.density_band_stop
-        _nb = int(self.energies.shape[-1])
-        _occ_idx = max(0, min(self.nelec - 1, _nb - 1))
-        self.vbm = float(np.max(self.energies[:, :, _occ_idx]))
-        if _occ_idx + 1 < _nb:
-            self.cbm = float(np.min(self.energies[:, :, _occ_idx + 1]))
-            self.efermi = 0.5 * (self.vbm + self.cbm)
-        else:
-            self.cbm = float(self.vbm)
-            self.efermi = float(self.vbm)
+    @property
+    def _gvecs_raw(self):
+        if self._gvecs_raw_override is not None:
+            return self._gvecs_raw_override
+        handle = self._file
+        if handle is None:
+            return None
+        self._gvecs_raw_override = handle["wfns/gvecs"]
+        return self._gvecs_raw_override
 
-        # Eager-backend state.  Only the eager path reads coeffs host-side;
-        # keep the dataset HANDLE (no read) and hyperslab the requested
-        # ``[b_lo:b_hi, :, start:end, :]`` block per-call in ``_eager_build``.
-        # The phdf5 backend reads coeffs collectively via the FFI, so it
-        # never touches this — slurping the whole ``(nb, ns, ngktot, 2)`` f64
-        # array unconditionally was pure waste + a latent OOM (a second,
-        # whole-array read on the exact multi-rank path where memory is
-        # tightest). Raw G vectors can also be large at dense k grids;
-        # consumers slice one parent row from the file-backed dataset.
-        self._coeffs_ds = (
-            self._file["wfns/coeffs"] if self.backend == "eager" else None)
-        self._gvecs_raw = self._file["wfns/gvecs"]       # (ngktot, 3) int
-        # kpt_starts = cumulative (exclusive prefix) sum of ngk.
-        self._kpt_starts = kpt_starts(self.ngk)
+    @_gvecs_raw.setter
+    def _gvecs_raw(self, value) -> None:
+        self._gvecs_raw_override = value
 
-        # Lazy state.
-        self._sym = None
-        self._gvecs_cache: dict[tuple, np.ndarray] = {}
-        self._ngk_valid_cache: dict[tuple, np.ndarray] = {}
-        # Device-resident g_index cache.  Sphere/g_index is a function of
-        # ``(k_set, fft_grid)`` only — identical across charge + transverse
-        # bispinor channels and across V_q tiles.  Caching the device copy
-        # here (not in ``psi_G_store._g_index_dev``, which dies with each
-        # ``fit_zeta_to_h5`` instance) deduplicates the (nk, ngkmax) sphere
-        # int32 buffer across the full GW pipeline.  Pre-fix:
-        # ``jax.device_put`` allocated a fresh REPLICATED buffer per
-        # ``psi_G_store`` construction → 1 buffer/channel × 4 channels =
-        # 4-8 leaked buffers ≈ 1.3 GB/rank wasted (agent_h §3 Finding 3).
-        # Post-fix: single shared device buffer per ``(k_cache_key, mesh)``.
-        # Keyed by ``(k_cache_key, id(mesh))`` so two ``WfnLoader``s on
-        # different meshes (rare) get distinct buffers; same loader+mesh
-        # always returns the same ``jax.Array``.
-        self._gvecs_dev_cache: dict[tuple, "jax.Array"] = {}
-        # One parent-G row for the streamed symmetry action.  Parent-major
-        # consumers reuse it across band tiles and every child in that star;
-        # replacing the single slot at the next parent keeps residency O(1)
-        # in k even for extremely large reciprocal spheres.
-        self._parent_unfold_g_cache: tuple[int, "jax.Array"] | None = None
-        self._parent_g_host_cache: tuple[int, np.ndarray] | None = None
-
-        # Two-component DFT-reference TRS check (default on).  It compares
-        # occupied one-particle density operators in G space, using only raw
-        # k/-k pairs, spatial-only unfolding, or TRIM closure.  A state made
-        # with an antiunitary row is never evidence.  SymMaps consumes the
-        # verdict before selecting any time-reversal row.
-        self.trs_reference = None
-        # Compatibility name retained while report consumers migrate.
-        self.density_symmetry = None
-        self.trs_holds = None
-        self._run_density_symmetry_check()
+    def _close_local_file(self) -> None:
+        handle = getattr(self, "_file_handle", None)
+        self._file_handle = None
+        self._gvecs_raw_override = None
+        self._coeffs_ds = None
+        if handle is not None:
+            handle.close()
 
     # ------------------------------------------------------------------
     # Public identity (DESIGN DECISION 3)
@@ -579,19 +608,24 @@ class WfnLoader:
             transport.quiesce_pending_io()
 
     def close(self) -> None:
-        """Release both handles, propagating the first cleanup failure.
+        """Release both handles and caches, propagating the first cleanup failure.
 
         Detach before closing so destructor cleanup cannot repeat a failed
         collective close.  Still close the SlabIO handle if h5py close fails.
         """
         error = None
+        self._closed = True
         try:
             self.sync_read_staging()
         except BaseException as exc:
             error = exc
-        for name in ("_file", "_slab_io"):
-            handle = getattr(self, name, None)
-            setattr(self, name, None)
+        file_handle = getattr(self, "_file_handle", None)
+        self._file_handle = None
+        self._gvecs_raw_override = None
+        self._coeffs_ds = None
+        slab_io = getattr(self, "_slab_io", None)
+        self._slab_io = None
+        for handle in (file_handle, slab_io):
             if handle is not None:
                 try:
                     handle.close()
@@ -600,6 +634,13 @@ class WfnLoader:
                         error = exc
         self._parent_unfold_g_cache = None
         self._parent_g_host_cache = None
+        if getattr(self, "_gvecs_cache", None) is not None:
+            self._gvecs_cache.clear()
+        if getattr(self, "_ngk_valid_cache", None) is not None:
+            self._ngk_valid_cache.clear()
+        if getattr(self, "_gvecs_dev_cache", None) is not None:
+            self._gvecs_dev_cache.clear()
+        self._phdf5_static_dev = None
         if error is not None:
             raise error
 
@@ -610,13 +651,25 @@ class WfnLoader:
         self.close()
 
     def __del__(self) -> None:
+        # NEVER invoke collective ``_slab_io.close()`` inside GC finalization:
+        # ranks garbage-collect asynchronously, so a collective MPI-IO close in
+        # ``__del__`` can deadlock MPI_COMM_WORLD.  Close only the rank-local
+        # h5py handle and warn if a collective SlabIO handle was leaked.
         try:
-            self.close()
+            self._closed = True
+            slab_io = getattr(self, "_slab_io", None)
+            self._slab_io = None
+            if slab_io is not None:
+                warnings.warn(
+                    f"WfnLoader({getattr(self, '_path', '?')!r}) was garbage-collected "
+                    "with an open collective SlabIO handle; call .close() or use "
+                    "'with WfnLoader(...)' explicitly.",
+                    ResourceWarning,
+                    stacklevel=2,
+                )
+            self._close_local_file()
         except BaseException as exc:
-            # Interpreter teardown must be best effort; explicit close above
-            # is the deterministic API and must never suppress a failure.
             try:
-                import sys
                 print(f"WfnLoader destructor cleanup failed: "
                       f"{type(exc).__name__}: {exc}", file=sys.stderr)
             except BaseException:
@@ -800,9 +853,11 @@ class WfnLoader:
         """
         if not self._qe_symmetry_checked:
             from symmetry_maps import resolve_qe_symmetry_binding
-            self.sync_read_staging()
-            source = self._file.attrs.get("qp_wfn_source", "")
-            source = source.decode() if isinstance(source, bytes) else str(source)
+            source = getattr(self, "_qp_wfn_source", None)
+            if source is None:
+                self.sync_read_staging()
+                source = self._file.attrs.get("qp_wfn_source", "")
+                source = source.decode() if isinstance(source, bytes) else str(source)
             self.qe_symmetry_binding, self.qe_symmetry_diagnostic = (
                 resolve_qe_symmetry_binding(
                     self, wfn_path=(self._path, *((source,) if source else ())),
@@ -1968,34 +2023,31 @@ class WfnLoader:
                     representation=bispinor_lift)
             return psi
 
-        if bispinor:
-            # Bispinor lift path (rarer): full build.  Process-local bispinor
-            # is future work (the lift appends per-band small components).
-            psi_np = self._eager_build(
-                b_lo=b_lo, b_hi=b_hi, k_idxs=k_idxs, unfold=unfold,
-                nb_padded=nb_padded)
-            psi_j = jnp.asarray(psi_np)
-            psi_j = self._apply_bispinor_lift(
-                psi_j, k=k, sharding=None,
-                representation=bispinor_lift)
-            if named_sharding is None:
-                return psi_j
-            # Process-local shard-out.  ``jax.device_put`` of an
-            # UNCOMMITTED array onto a multi-process sharding takes the
-            # same hidden ``assert_equal`` branch as the numpy case — and
-            # here the operand is the whole ψ window, so the assertion
-            # would gather ``P × nk·nb·ns·ngkmax·16``.
-            return device_put_process_local(psi_j, named_sharding)
-
         if named_sharding is not None and int(jax.process_count()) > 1:
             # (§5b) Build ONLY this process's band shard and assemble via the
             # slab-io process-local idiom -- no rank materialises the full
             # (n_k, nb_padded, ns, ngkmax) host array, which grows with
-            # world_size and OOMs past ~16 nodes.  Byte-identical to the full
-            # build + device_put below.
-            return self._eager_build_process_local(
+            # world_size and OOMs past ~16 nodes.  When ``bispinor=True``, the
+            # lift runs sharded on device so O(WFN) is never replicated in host
+            # RAM or HBM.
+            psi = self._eager_build_process_local(
                 b_lo=b_lo, b_hi=b_hi, k_idxs=k_idxs, unfold=unfold,
                 nb_padded=nb_padded, named_sharding=named_sharding)
+            if bispinor:
+                psi = self._apply_bispinor_lift(
+                    psi, k=k, sharding=named_sharding,
+                    representation=bispinor_lift)
+            return psi
+
+        if bispinor:
+            psi_np = self._eager_build(
+                b_lo=b_lo, b_hi=b_hi, k_idxs=k_idxs, unfold=unfold,
+                nb_padded=nb_padded)
+            psi_j = (jnp.asarray(psi_np) if named_sharding is None
+                     else device_put_process_local(psi_np, named_sharding))
+            return self._apply_bispinor_lift(
+                psi_j, k=k, sharding=named_sharding,
+                representation=bispinor_lift)
 
         # Single-process / replicated: the full host build is fine (no OOM).
         psi_np = self._eager_build(
@@ -2175,18 +2227,30 @@ class WfnLoader:
         ``k`` is resolved once by :meth:`kvecs`, the same public loader entry point
         whose representatives are paired with :meth:`gvecs`.
         """
-        gvecs = np.asarray(self.gvecs(k=k, cache=False))     # (n_k, ngkmax, 3) int
-        kvecs_np = self.kvecs(k=k)
+        gvecs = np.asarray(self.gvecs(k=k, cache=False), dtype=np.float64)
+        kvecs_np = np.asarray(self.kvecs(k=k), dtype=np.float64)
         # WFN stores bvec in reciprocal-lattice units and blat=2π/alat in
         # bohr⁻¹.  This file-format boundary is the one place the bispinor
         # lift converts to the Cartesian momentum its API requires.
         bvec_cart_bohr = (
             float(self.blat) * np.asarray(self.bvec, dtype=np.float64))
+        if sharding is not None:
+            mesh = sharding.mesh
+            gvecs_dev = device_put_process_local(
+                gvecs, NamedSharding(mesh, P(None, None, None)))
+            kvecs_dev = device_put_process_local(
+                kvecs_np, NamedSharding(mesh, P(None, None)))
+            bvec_dev = device_put_process_local(
+                bvec_cart_bohr, NamedSharding(mesh, P(None, None)))
+        else:
+            gvecs_dev = jnp.asarray(gvecs)
+            kvecs_dev = jnp.asarray(kvecs_np)
+            bvec_dev = jnp.asarray(bvec_cart_bohr)
         return _bispinor_lift_kernel(
             psi_2,
-            jnp.asarray(gvecs, dtype=jnp.float64),
-            jnp.asarray(kvecs_np),
-            jnp.asarray(bvec_cart_bohr),
+            gvecs_dev,
+            kvecs_dev,
+            bvec_dev,
             sharding=sharding, representation=representation,
         )
 
@@ -2214,6 +2278,8 @@ class WfnLoader:
           5. Place into output at ``[j, :nb_logical, :, :ngk]``; rest zero.
         """
         self.sync_read_staging()
+        if self._coeffs_ds is None:
+            self._coeffs_ds = self._file["wfns/coeffs"]
         nb_logical = b_hi - b_lo
         ns = int(self.nspinor)
         ngkmax = int(self.ngkmax)

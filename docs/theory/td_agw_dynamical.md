@@ -298,7 +298,7 @@ share the one compiled direct stream (union band bounds; each block's masked wei
 and gauge references as operands) and add into one carry. Dyson, the exact moments
 and the constructor are unchanged. A must end at band gaps (FA, AF strictly
 positive) and F must stay 0/1, else `GATE response_blocks_*` refuses. On CPU
-(`tests/test_response_bank_blocks_cpu.py`) the four blocks match the exact
+(`tests/unit/test_unit_response_and_minimax.py`) the four blocks match the exact
 ordered-pair scan (`compute_chi0_direct_fractional`) to 8.7×10⁻¹⁰ down to
 Im z = 0.1 eV with fractional populations.
 Holding the equilibrium poles and refitting only one real residue scale per
@@ -455,7 +455,7 @@ baselines, not validation of the corrected column-sampled Eq. (8):
   slices the window blocks on the device.
 * **Hole conversion.** The sweep's hole branch is time ordered
   ($E-\epsilon+\Omega-i\eta$). Its sign convention is pinned by
-  `tests/test_tdagw_dynsig_sigma.py` G7, twin R5. For the column-sampled
+  `tests/gates/gate_tdagw_dynsig_sigma.py` G7, twin R5. For the column-sampled
   collision the required conversion is the adjoint of slot 0, as above;
   changing the sign of an averaged hole width alone is insufficient.
 * **Positivity is measured, not assumed.** Each refresh must report the
@@ -632,7 +632,7 @@ definition in Eq. (8).
 * **Earlier trace benchmark.** The symmetric arithmetic-pair reference
   cancels its in/out traces on reciprocal synthetic poles. This is not proof
   of the corrected column split or its held propagation. CPU measurements
-  (`tests/test_tdagw_collision_fullrho.py`, GN-PPM synthetic magnet, 2v2c
+  (`tests/gates/gate_tdagw_collision_fullrho.py`, GN-PPM synthetic magnet, 2v2c
   window, random Hermitian ρ with spectrum in [0, 1]): diagonal ρ == populations
   to 2.8×10⁻¹⁶; both branches == the dense full-ρ reference to 1.1×10⁻⁸;
   covariance $U^\dagger\tilde\Gamma[\rho]U=\tilde\Gamma'[U^\dagger\rho U]$ at a unitary
@@ -728,7 +728,7 @@ flux, and separately the accumulated trace drift per unit time over the
 preceding held interval. The first checks the snapshot collision algebra;
 the second measures the finite-refresh-cadence approximation.
 
-Current column-sampled CPU gates (`tests/test_tdagw_collision_instbasis.py`, the same fixture;
+Current column-sampled CPU gates (`tests/gates/gate_tdagw_collision_instbasis.py`, the same fixture;
 random Hermitian ρ with spectrum in [0, 1]): diagonal ρ' == populations for both line
 builders to 4.0×10⁻¹⁶; vertex branch tables equal the dense vertex reference to
 9.5×10⁻⁹; covariance at a unitary mixing degenerate states to 1.6×10⁻¹⁵; the
@@ -1819,7 +1819,7 @@ requires the response/noise and convergence gates in §1.5's
 corrected column split and do not by themselves satisfy these acceptance
 criteria.
 
-`tests/test_tdagw_dynsig.py` (synthetic 3×2×1 k, 9 bands = 3 frozen occupied +
+`tests/gates/gate_tdagw_dynsig.py` (synthetic 3×2×1 k, 9 bands = 3 frozen occupied +
 2v2c + 2 frozen empty, two spinor components, a NumPy reference sharing no code
 with `tdagw.dynsig`; CPU, 2×2 mesh of host devices):
 $\chi_0^{ff}+\chi_0^{fa}+\chi_0^{aa}$ = dense $1.4\times10^{-12}$ (twin without

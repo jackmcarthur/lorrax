@@ -496,7 +496,7 @@ def _fit_mubatch(
                          f"{1e3 * (time.perf_counter() - t0):.0f}ms "
                          f"write_total={sum(st.t_write for st in stores):.2f}s")
     progress.finish()
-    del cbar
+    cbar = None
     log.debug(_host_mem("pre-V_q (Z store full)"))
     log.debug(f"  μ-batch timing: {n_run} batches {t_batch:.2f}s (store write incl. "
              f"the wait on the in-flight batch {sum(st.t_write for st in stores):.2f}s, "

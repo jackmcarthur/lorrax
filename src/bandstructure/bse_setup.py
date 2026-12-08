@@ -134,6 +134,70 @@ def uniform_kgrid_frac(kgrid: tuple[int, int, int],
     return (grid + 0.5) % 1.0 - 0.5
 
 
+def uniform_kgrid_ibz_frac(kgrid: tuple[int, int, int], sym,
+                           shift=(0.0, 0.0, 0.0), *, tol: float = 1e-8):
+    """Reduce a uniform fine grid ``kgrid`` (with ``shift``) to its crystal IBZ.
+
+    Uses only active symmetries of ``sym`` that map the shifted grid onto
+    itself.  Returns ``(q_irr_frac, irr_idx, sym_idx, kirr_fullids)`` where
+    ``S[sym_idx[q]] @ q_irr_frac[irr_idx[q]] == q_full[q] (mod 1)``.
+    """
+    q_full = uniform_kgrid_frac(kgrid, shift)
+    nq = int(q_full.shape[0])
+    if sym is None or nq == 0:
+        idx = np.arange(nq, dtype=np.int32)
+        return q_full, idx, np.zeros(nq, dtype=np.int32), idx
+    sym_mats_k = np.asarray(getattr(sym, "sym_mats_k", ()), dtype=np.int64)
+    if sym_mats_k.ndim != 3 or sym_mats_k.shape[0] == 0:
+        idx = np.arange(nq, dtype=np.int32)
+        return q_full, idx, np.zeros(nq, dtype=np.int32), idx
+    active = getattr(sym, "active_symmetry_rows", None)
+    active_rows = (np.arange(sym_mats_k.shape[0], dtype=np.int32)
+                   if active is None else np.asarray(active, dtype=np.int32))
+    kg = np.asarray(kgrid, dtype=np.float64).reshape(3)
+    sh = np.asarray(shift, dtype=np.float64).reshape(3)
+    # Build integer key map for O(1) lookup of S @ q on the shifted grid.
+    key_of = {}
+    for i in range(nq):
+        coords = np.rint(q_full[i] * kg - sh).astype(np.int64) % np.asarray(kgrid, dtype=np.int64)
+        key_of[(int(coords[0]), int(coords[1]), int(coords[2]))] = i
+    # Keep only active ops preserving the shifted fine grid.
+    valid_rows = []
+    for r in active_rows:
+        S = sym_mats_k[int(r)]
+        if np.any((np.asarray(kgrid, dtype=np.int64)[:, None] * S) % np.asarray(kgrid, dtype=np.int64)[None, :] != 0):
+            continue
+        q0_rot = S @ (sh / kg)
+        d0 = q0_rot * kg - sh
+        if float(np.max(np.abs(d0 - np.rint(d0)))) <= tol:
+            valid_rows.append(int(r))
+    if not valid_rows:
+        idx = np.arange(nq, dtype=np.int32)
+        return q_full, idx, np.zeros(nq, dtype=np.int32), idx
+
+    irr_idx = np.full(nq, -1, dtype=np.int32)
+    sym_idx = np.full(nq, -1, dtype=np.int32)
+    kirr_list: list[int] = []
+    kg_i = np.asarray(kgrid, dtype=np.int64)
+    for i in range(nq):
+        if irr_idx[i] >= 0:
+            continue
+        r_id = len(kirr_list)
+        kirr_list.append(i)
+        qi = q_full[i]
+        irr_idx[i] = r_id
+        sym_idx[i] = valid_rows[0]
+        for s_row in valid_rows:
+            q_rot = sym_mats_k[s_row].astype(np.float64) @ qi
+            c = np.rint(q_rot * kg - sh).astype(np.int64) % kg_i
+            j = key_of.get((int(c[0]), int(c[1]), int(c[2])), -1)
+            if j >= 0 and irr_idx[j] < 0:
+                irr_idx[j] = r_id
+                sym_idx[j] = s_row
+    kirr = np.asarray(kirr_list, dtype=np.int32)
+    return q_full[kirr], irr_idx, sym_idx, kirr
+
+
 #: The f-shoulder tripwire's floor on ``min_k |f(ε_b)| / max|f|``, over the
 #: bands ``compute_wfns_fi`` RETURNS.  Default 0.0 — refuse only when a
 #: returned band's f is EXACTLY zero somewhere in the zone, which is the
@@ -343,6 +407,8 @@ def compute_wfns_fi(
     use_low_mem_eigh: bool = False,
     htransform_quality_record_fn=None,
     log_fn=None,
+    sym=None,
+    ibz_fine: bool = False,
 ):
     """Recover ψ at the ISDF centroids on a finer uniform k-grid — or on an
     EXPLICIT list of arbitrary q (the arbitrary-Q generalization,
@@ -440,11 +506,17 @@ def compute_wfns_fi(
             f"{nb_co} fitted bands")
 
     nk_co = int(kgrid_co[0]) * int(kgrid_co[1]) * int(kgrid_co[2])
-    if int(ctilde.shape[0]) != nk_co:
+    ibz_unfold = getattr(B_at_mu, "ibz_unfold", None)
+    nk_ctilde = int(ctilde.shape[0])
+    ctilde_is_ibz = (ibz_unfold is not None
+                     and nk_ctilde == int(ibz_unfold.nk_irr) < nk_co
+                     and int(ibz_unfold.nk_tot) == nk_co)
+    if nk_ctilde != nk_co and not ctilde_is_ibz:
         raise ValueError(
             f"kgrid_co {tuple(kgrid_co)} implies N_q_co={nk_co} but ctilde has "
-            f"{int(ctilde.shape[0])} k-points; the q-chunk default and "
+            f"{nk_ctilde} k-points; the q-chunk default and "
             f"build_fH_R's ifft-reshape both read this extent.")
+    ibz_for_start = ibz_unfold if ctilde_is_ibz else None
     if batch_size is None or int(batch_size) <= 0:
         batch_size, _bs_origin = nk_co, f"default N_q_co={nk_co}"
     else:
@@ -463,14 +535,37 @@ def compute_wfns_fi(
                    f"q-chunk={bs} ({_bs_origin}, padded to a multiple of "
                    f"ndev={_ndev} so the q axis splits)")
 
+    ibz_fine_map = None
     if q_list is None:
         kgrid_fine = _parse_kgrid_fine(kgrid_fine)
-        nq = kgrid_fine[0] * kgrid_fine[1] * kgrid_fine[2]
+        nq_full = kgrid_fine[0] * kgrid_fine[1] * kgrid_fine[2]
         kgrid_shift = parse_kgrid_shift(kgrid_shift)
-        log(f"  bse_setup: {kgrid_co} → {kgrid_fine} ({nq} q-pts"
-            + (f", shift {kgrid_shift}" if any(kgrid_shift) else "") + "), "
-            f"bands [{b_min}, {b_max}) of {nb_co} fitted, rank {rank}, "
-            f"{_batch_note}")
+        if ibz_fine and sym is not None:
+            q_irr_fi, irr_fi, sym_fi, kirr_fi = uniform_kgrid_ibz_frac(
+                kgrid_fine, sym, kgrid_shift)
+            if int(q_irr_fi.shape[0]) < nq_full:
+                q_list = q_irr_fi
+                nq = int(q_irr_fi.shape[0])
+                ibz_fine_map = SimpleNamespace(
+                    kgrid_fine=kgrid_fine, kgrid_shift=kgrid_shift,
+                    nq_full=nq_full, q_irr_frac=q_irr_fi,
+                    irr_idx=irr_fi, sym_idx=sym_fi, kirr_fullids=kirr_fi)
+                log(f"  bse_setup: {kgrid_co} → {kgrid_fine} IBZ ({nq}/{nq_full} q-pts"
+                    + (f", shift {kgrid_shift}" if any(kgrid_shift) else "") + "), "
+                    f"bands [{b_min}, {b_max}) of {nb_co} fitted, rank {rank}, "
+                    f"{_batch_note}")
+            else:
+                nq = nq_full
+                log(f"  bse_setup: {kgrid_co} → {kgrid_fine} ({nq} q-pts"
+                    + (f", shift {kgrid_shift}" if any(kgrid_shift) else "") + "), "
+                    f"bands [{b_min}, {b_max}) of {nb_co} fitted, rank {rank}, "
+                    f"{_batch_note}")
+        else:
+            nq = nq_full
+            log(f"  bse_setup: {kgrid_co} → {kgrid_fine} ({nq} q-pts"
+                + (f", shift {kgrid_shift}" if any(kgrid_shift) else "") + "), "
+                f"bands [{b_min}, {b_max}) of {nb_co} fitted, rank {rank}, "
+                f"{_batch_note}")
     else:
         q_list = np.asarray(q_list, dtype=np.float64).reshape(-1, 3)
         nq = q_list.shape[0]
@@ -479,17 +574,12 @@ def compute_wfns_fi(
             f"{_batch_note}")
 
     # ── fH_R and the back-map L_R: one admitted program ───────────────────
-    # Both stay SHARDED P(None, 'x', 'y'): the q-Fourier sum contracts ONLY
-    # over R, so every device builds its own tile of fH_q / L_q with no
-    # communication.  (A replicated fH_R was nk_co·rank²·16 B on EVERY device
-    # and a host gather of the same size per process: the reason a converged
-    # k-grid could not run the htransform, gw_converged_12x12_80ry_2026-07-21
-    # §5.)
     fH_R, (a_f, n_f, shift), _f_eps, _active_R, L_R = build_fH_R(
         ctilde, enk_sigma, kgrid_co, mesh_xy,
         a_band_index=a_band_index, log_fn=log,
         quality_record_fn=htransform_quality_record_fn,
-        backmap=B_at_mu.target_values)
+        backmap=B_at_mu.target_values,
+        ibz_unfold=ibz_unfold)
     _f_shoulder_gate(_f_eps, b_min, b_max, shift, log, rank=rank)
     ws_table = node_pair_table(B_at_mu, kgrid_co, mesh_xy)
     ws_code, ws_target = ws_table["code"], ws_table["target_code"]
@@ -593,7 +683,8 @@ def compute_wfns_fi(
                 def _chunk_q(q_batch, q_start, box_fH_in, box_L_in, ctilde_in,
                              columns_in, f_params_in):
                     x0 = jax.lax.with_sharding_constraint(
-                        coarse_start_block(ctilde_in, kgrid_co, q_batch, columns_in),
+                        coarse_start_block(ctilde_in, kgrid_co, q_batch, columns_in,
+                                           ibz_unfold=ibz_for_start),
                         q_batch_x0)
                     fH_q_raw = node_fourier_grid(
                         box_fH_in, grid_plan, ws_table, mesh_xy, route="q-batched",
@@ -611,7 +702,8 @@ def compute_wfns_fi(
             def _chunk_face(q_batch, q_start, box_fH_in, box_L_in, ctilde_in,
                             columns_in, _f_params_in):
                 def one(q, q_idx):
-                    x0 = coarse_start_block(ctilde_in, kgrid_co, q, columns_in)
+                    x0 = coarse_start_block(ctilde_in, kgrid_co, q, columns_in,
+                                            ibz_unfold=ibz_for_start)
                     fH_q = node_fourier_grid(
                         box_fH_in, grid_plan, ws_table, mesh_xy, route="face",
                         hermitian=True, q_start=q_idx[0], q_count=1)
@@ -631,7 +723,7 @@ def compute_wfns_fi(
         _ckey = ("bse_setup_grid_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
                  grid_plan["cache_key"], int(bs), int(rank), int(nb_co),
                  int(b_min), int(b_max), int(nspinor), int(n_mu), int(mu_out),
-                 bool(return_coeffs))
+                 bool(return_coeffs), None if ibz_for_start is None else id(ibz_for_start))
 
         def _cached_program(route):
             k = (_ckey, route)
@@ -658,7 +750,8 @@ def compute_wfns_fi(
                 def _chunk_q(q_batch, fH_R, L_R, code, target_code, ctilde,
                              columns, f_params_in):
                     x0 = jax.lax.with_sharding_constraint(
-                        coarse_start_block(ctilde, kgrid_co, q_batch, columns),
+                        coarse_start_block(ctilde, kgrid_co, q_batch, columns,
+                                           ibz_unfold=ibz_for_start),
                         q_batch_x0)
                     fH_q_raw = node_fourier(
                         q_batch, fH_R, code, ws_table, mesh_xy,
@@ -676,7 +769,8 @@ def compute_wfns_fi(
             def _chunk_face(q_batch, fH_R, L_R, code, target_code, ctilde,
                             columns, _f_params_in):
                 def one(q):
-                    x0 = coarse_start_block(ctilde, kgrid_co, q, columns)
+                    x0 = coarse_start_block(ctilde, kgrid_co, q, columns,
+                                            ibz_unfold=ibz_for_start)
                     lam, U, steps, res = top_block_eigh(
                         node_fourier(q, fH_R, code, ws_table, mesh_xy, route="face"),
                         x0, (b_min, b_max))
@@ -691,7 +785,7 @@ def compute_wfns_fi(
         _ckey = ("bse_setup_chunk", _mesh_id, tuple(int(v) for v in kgrid_co),
                  int(bs), int(rank), int(nb_co), int(b_min), int(b_max),
                  int(nspinor), int(n_mu), int(mu_out), bool(return_coeffs),
-                 ws_table["_cache_key"])
+                 ws_table["_cache_key"], None if ibz_for_start is None else id(ibz_for_start))
 
         def _cached_program(route):
             k = (_ckey, route)
@@ -859,4 +953,6 @@ def compute_wfns_fi(
     if return_coeffs:
         out.coeffs_fi = coeffs_fi
     out.q_frac = q_all_np
+    if ibz_fine_map is not None:
+        out.ibz_fine_map = ibz_fine_map
     return out

@@ -103,7 +103,7 @@ and the ladder W itself is in no file a BSE reads. Every W0 reader logs one
 Σ used (`file_io.restart_bundle.describe_w0_provenance`): the BSE loader
 (direct term, TD-aGW, the ladder's own reload), the downfold, the bsemat
 export and a GW run with `screening_source = bgw_epsmat`
-(`gw.screening.read_imported_screening`). `tests/test_w0_reader_census_cpu.py`
+(`gw.screening.read_imported_screening`). `tests/unit/test_unit_bsemat_and_w0.py`
 lists the readers and fails when one loses its line. Consumers that
 need one series refuse another (`GATE w0_series`,
 `restart_bundle.require_w0_series`): the ladder's rung (`bse.w_ladder.
@@ -810,7 +810,7 @@ on the native and the `kgrid_fine` routes alike, which no modulus sees; the
 conjugated spelling $\langle S|\hat r|0\rangle$ would swap $I_+$ and $I_-$. On a
 C3-symmetric toy the transitions into $p_\pm = (p_x \pm i p_y)/\sqrt2$ come out
 pure σ± ($\langle L_z\rangle = \pm1$), and the two routes agree to 1e-14 at
-shared k (`tests/test_bse_helicity_cpu.py`). Within a degenerate multiplet only
+shared k (`tests/unit/test_unit_bse_dipoles_and_helicity.py`). Within a degenerate multiplet only
 the multiplet sums of $I_\pm$ are basis independent. A TD-aGW σ± drive uses the
 same field ([TD-aGW end to end](../how-to/td-agw-workflow.md#circular-drives)).
 

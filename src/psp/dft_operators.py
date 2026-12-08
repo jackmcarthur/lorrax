@@ -822,8 +822,54 @@ def setup_H_k_from_kvec(
 #  Core fused JIT kernels
 # ═══════════════════════════════════════════════════════════════════════
 
-@functools.partial(jax.jit, donate_argnums=(0,))
-def apply_H_k(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask):
+def _resolve_dft_sphere_tx(V_scf, Gx, Gy, Gz, mask, *, dtype, sphere_tx=None):
+    """Resolve explicit, scoped-context, or concrete per-k ``CompactSphereTransform``."""
+    if dtype != jnp.complex128:
+        return None
+    from common.wfn_transforms import CompactSphereTransform, active_sphere_transform
+    grid = tuple(int(v) for v in V_scf.shape[-3:])
+    tx = sphere_tx if sphere_tx is not None else active_sphere_transform(grid)
+    if tx is None:
+        tx = CompactSphereTransform.from_gvecs(Gx, Gy, Gz, grid, mask=mask)
+    return tx
+
+
+@functools.partial(jax.jit, donate_argnums=(0,), static_argnames=('sphere_tx',))
+def _apply_H_k_jit(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+                   *, sphere_tx=None):
+    grid = tuple(int(v) for v in V_scf.shape[-3:])
+    mask_f = mask[None, None, :].astype(psi_box.dtype)
+    psi_G = psi_box[:, :, Gx, Gy, Gz] * mask_f
+
+    # ── T: kinetic energy (diagonal in G-space) ──────────────────────
+    H_G = T_diag[None, None, :] * psi_G
+
+    # ── V_scf: self-consistent local potential (real-space multiply) ─
+    if psi_box.dtype == jnp.complex128:
+        from common.fourier_plan import LocalFourierPlan
+        psi_r = LocalFourierPlan(grid, (-3, -2, -1), sign=+1, norm='ortho')(psi_box)
+        Vpsi_r = local_potential(psi_r, V_scf)
+        if sphere_tx is not None and not sphere_tx.is_full:
+            Vpsi_c = sphere_tx.plan_to_gsphere(norm='ortho')(Vpsi_r)
+            H_G = H_G + sphere_tx.gather_gvecs(Vpsi_c, Gx, Gy, Gz, mask=mask)
+        else:
+            Vpsi_box = LocalFourierPlan(grid, (-3, -2, -1), sign=-1, norm='ortho')(Vpsi_r)
+            H_G = H_G + Vpsi_box[:, :, Gx, Gy, Gz] * mask_f
+    else:
+        psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
+        H_G = H_G + local_fftn3(
+            local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho'
+        )[:, :, Gx, Gy, Gz] * mask_f
+
+    # ── V_NL: Kleinman–Bylander (transpose-free project → D → unproject) ──
+    from psp.vnl_ops import _apply_vnl_impl
+    H_G = H_G + _apply_vnl_impl(psi_G, vnl_Z, vnl_E) * mask_f
+
+    return H_G
+
+
+def apply_H_k(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+              *, sphere_tx=None):
     """H|ψ⟩ = (T + V_scf + V_NL)|ψ⟩.  Single fused JIT dispatch.
 
     The input psi_box is **donated** (its buffer is reused by XLA).
@@ -845,23 +891,10 @@ def apply_H_k(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask):
     -------
     H_psi : (nvec, nspinor, nG_padded) complex128 — sparse-G (padding zeroed)
     """
-    mask_f = mask[None, None, :].astype(psi_box.dtype)
-    psi_G = psi_box[:, :, Gx, Gy, Gz] * mask_f
-
-    # ── T: kinetic energy (diagonal in G-space) ──────────────────────
-    H_G = T_diag[None, None, :] * psi_G
-
-    # ── V_scf: self-consistent local potential (real-space multiply) ─
-    psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
-    H_G = H_G + local_fftn3(
-       local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho'
-   )[:, :, Gx, Gy, Gz] * mask_f
-
-    # ── V_NL: Kleinman–Bylander (transpose-free project → D → unproject) ──
-    from psp.vnl_ops import _apply_vnl_impl
-    H_G = H_G + _apply_vnl_impl(psi_G, vnl_Z, vnl_E) * mask_f
-
-    return H_G
+    tx = _resolve_dft_sphere_tx(V_scf, Gx, Gy, Gz, mask, dtype=psi_box.dtype,
+                                sphere_tx=sphere_tx)
+    return _apply_H_k_jit(
+        psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, sphere_tx=tx)
 
 
 def apply(psi_box: jax.Array, H_k: HamiltonianK) -> jax.Array:
@@ -873,41 +906,39 @@ def apply(psi_box: jax.Array, H_k: HamiltonianK) -> jax.Array:
     )
 
 
-@jax.jit
-def apply_H_k_from_G(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask):
-    """H|ψ⟩ where the input is the **G-sphere** representation (not the FFT
-    box).  Skips the redundant ``scatter→gather`` round trip used by
-    ``_apply_A_inline``: callers that already have ψ in G-form (e.g. CG
-    iterates) can use this directly, paying for ONE scatter (only for the
-    FFT path) and ONE gather (only after the FFT path), instead of one
-    scatter (caller-side) plus two gathers (apply_H_k internal).
-
-    Saves one O(nG) operation per Sternheimer matvec — ~5–10 % of the inner
-    CG body cost on A100 with the MoS2 3×3 batch shapes.
-
-    Parameters
-    ----------
-    psi_G : (nvec, nspinor, nG_padded) complex128
-    All other args as in ``apply_H_k``.
-    """
-    nx, ny, nz = V_scf.shape[-3:]
+@functools.partial(jax.jit, static_argnames=('sphere_tx',))
+def _apply_H_k_from_G_jit(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+                          *, sphere_tx=None):
+    nx, ny, nz = (int(v) for v in V_scf.shape[-3:])
+    grid = (nx, ny, nz)
     mask_f = mask[None, None, :].astype(psi_G.dtype)
     psi_G_m = psi_G * mask_f
 
     # T·ψ on the G-sphere directly — no scatter/gather needed.
     H_G = T_diag[None, None, :] * psi_G_m
 
-    # V_scf path: scatter ψ_G → box, FFT, multiply by V_scf, FFT back, gather.
-    # NOTE: must use ``.add()``, not ``.set()`` — under ngkmax padding, all
-    # padded G-indices map to (0,0,0) which collides with the real G=0
-    # entry.  ``.set()`` overwrites in undefined order and zeros out the
-    # physical G=0 coefficient; ``.add()`` accumulates (padded values are
-    # already masked to 0 above) so the real entry survives.
-    psi_box = jnp.zeros((*psi_G.shape[:2], nx, ny, nz), dtype=psi_G.dtype)
-    psi_box = psi_box.at[:, :, Gx, Gy, Gz].add(psi_G_m)
-    psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
-    Vpsi_box = local_fftn3(local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho')
-    H_G = H_G + Vpsi_box[:, :, Gx, Gy, Gz] * mask_f
+    # V_scf path: compact G-bbox scatter → pruned IFFT → V_scf → pruned FFT → gather.
+    # Uses ``.add()`` (not ``.set()``) so ngkmax-padded (0,0,0) slots cannot clobber G=0.
+    if psi_G.dtype == jnp.complex128:
+        if sphere_tx is not None and not sphere_tx.is_full:
+            psi_c = sphere_tx.scatter_gvecs(psi_G_m, Gx, Gy, Gz, mask=mask)
+            psi_r = sphere_tx.plan_to_rbox(norm='ortho')(psi_c)
+            Vpsi_c = sphere_tx.plan_to_gsphere(norm='ortho')(local_potential(psi_r, V_scf))
+            H_G = H_G + sphere_tx.gather_gvecs(Vpsi_c, Gx, Gy, Gz, mask=mask)
+        else:
+            from common.fourier_plan import LocalFourierPlan
+            psi_box = jnp.zeros((*psi_G.shape[:2], nx, ny, nz), dtype=psi_G.dtype)
+            psi_box = psi_box.at[:, :, Gx, Gy, Gz].add(psi_G_m)
+            psi_r = LocalFourierPlan(grid, (-3, -2, -1), sign=+1, norm='ortho')(psi_box)
+            Vpsi_box = LocalFourierPlan(grid, (-3, -2, -1), sign=-1, norm='ortho')(
+                local_potential(psi_r, V_scf))
+            H_G = H_G + Vpsi_box[:, :, Gx, Gy, Gz] * mask_f
+    else:
+        psi_box = jnp.zeros((*psi_G.shape[:2], nx, ny, nz), dtype=psi_G.dtype)
+        psi_box = psi_box.at[:, :, Gx, Gy, Gz].add(psi_G_m)
+        psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
+        Vpsi_box = local_fftn3(local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho')
+        H_G = H_G + Vpsi_box[:, :, Gx, Gy, Gz] * mask_f
 
     # V_NL on the G-sphere directly (transpose-free).
     from psp.vnl_ops import _apply_vnl_impl
@@ -916,19 +947,33 @@ def apply_H_k_from_G(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask):
     return H_G
 
 
-@functools.partial(jax.jit, static_argnames=('vector_batch',))
-def apply_H_k_batched(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E,
-                      mask, *, vector_batch=32):
-    """Bound FFT producer memory while applying the ordinary sparse-G H.
+def apply_H_k_from_G(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+                     *, sphere_tx=None):
+    """H|ψ⟩ where the input is the **G-sphere** representation (not the FFT
+    box).  Skips the redundant ``scatter→gather`` round trip used by
+    ``_apply_A_inline``: callers that already have ψ in G-form (e.g. CG
+    iterates) can use this directly, paying for ONE compact-bbox scatter
+    (only for the FFT path) and ONE compact gather (only after the FFT path).
 
-    Complete vector blocks run in a fixed-shape map; an exact-width tail
-    avoids evaluating H on zero vectors. The output retains input ordering.
+    Parameters
+    ----------
+    psi_G : (nvec, nspinor, nG_padded) complex128
+    All other args as in ``apply_H_k``.
     """
+    tx = _resolve_dft_sphere_tx(V_scf, Gx, Gy, Gz, mask, dtype=psi_G.dtype,
+                                sphere_tx=sphere_tx)
+    return _apply_H_k_from_G_jit(
+        psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, sphere_tx=tx)
+
+
+@functools.partial(jax.jit, static_argnames=('vector_batch', 'sphere_tx'))
+def _apply_H_k_batched_jit(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E,
+                           mask, *, vector_batch=32, sphere_tx=None):
     if vector_batch <= 0:
         raise ValueError('vector_batch must be positive')
     def one(block):
-        return apply_H_k_from_G(block, T_diag, V_scf, Gx, Gy, Gz,
-                               vnl_Z, vnl_E, mask)
+        return _apply_H_k_from_G_jit(block, T_diag, V_scf, Gx, Gy, Gz,
+                                     vnl_Z, vnl_E, mask, sphere_tx=sphere_tx)
     count, tail = divmod(psi_G.shape[0], vector_batch)
     parts = []
     if count:
@@ -943,11 +988,26 @@ def apply_H_k_batched(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E,
     return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
 
 
-@jax.jit
-def build_matrix_k(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask):
-    """Full ⟨m|H|n⟩ matrix at one k-point.  Returns (nb, nb) complex128."""
+def apply_H_k_batched(psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E,
+                      mask, *, vector_batch=32, sphere_tx=None):
+    """Bound FFT producer memory while applying the ordinary sparse-G H.
+
+    Complete vector blocks run in a fixed-shape map; an exact-width tail
+    avoids evaluating H on zero vectors. The output retains input ordering.
+    """
+    tx = _resolve_dft_sphere_tx(V_scf, Gx, Gy, Gz, mask, dtype=psi_G.dtype,
+                                sphere_tx=sphere_tx)
+    return _apply_H_k_batched_jit(
+        psi_G, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+        vector_batch=vector_batch, sphere_tx=tx)
+
+
+@functools.partial(jax.jit, static_argnames=('sphere_tx',))
+def _build_matrix_k_jit(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+                        *, sphere_tx=None):
     import psp.vnl_ops as vnl_ops
 
+    grid = tuple(int(v) for v in V_scf.shape[-3:])
     mask_f = mask[None, None, :].astype(psi_box.dtype)
     psi_G = psi_box[:, :, Gx, Gy, Gz] * mask_f
 
@@ -958,10 +1018,21 @@ def build_matrix_k(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask):
     )
 
     # V_scf
-    psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
-    Vpsi_G = local_fftn3(
-       local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho'
-   )[:, :, Gx, Gy, Gz] * mask_f
+    if psi_box.dtype == jnp.complex128:
+        from common.fourier_plan import LocalFourierPlan
+        psi_r = LocalFourierPlan(grid, (-3, -2, -1), sign=+1, norm='ortho')(psi_box)
+        Vpsi_r = local_potential(psi_r, V_scf)
+        if sphere_tx is not None and not sphere_tx.is_full:
+            Vpsi_c = sphere_tx.plan_to_gsphere(norm='ortho')(Vpsi_r)
+            Vpsi_G = sphere_tx.gather_gvecs(Vpsi_c, Gx, Gy, Gz, mask=mask)
+        else:
+            Vpsi_G = LocalFourierPlan(grid, (-3, -2, -1), sign=-1, norm='ortho')(
+                Vpsi_r)[:, :, Gx, Gy, Gz] * mask_f
+    else:
+        psi_r = local_ifftn3(psi_box, axes=(-3, -2, -1), norm='ortho')
+        Vpsi_G = local_fftn3(
+            local_potential(psi_r, V_scf), axes=(-3, -2, -1), norm='ortho'
+        )[:, :, Gx, Gy, Gz] * mask_f
     H_mn = H_mn + jnp.einsum(
         'msG,nsG->mn', jnp.conj(psi_G), Vpsi_G, optimize=True,
     )
@@ -970,6 +1041,15 @@ def build_matrix_k(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask):
     H_mn = H_mn + vnl_ops.vnl_matrix(psi_G, vnl_Z, vnl_E)
 
     return H_mn
+
+
+def build_matrix_k(psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask,
+                   *, sphere_tx=None):
+    """Full ⟨m|H|n⟩ matrix at one k-point.  Returns (nb, nb) complex128."""
+    tx = _resolve_dft_sphere_tx(V_scf, Gx, Gy, Gz, mask, dtype=psi_box.dtype,
+                                sphere_tx=sphere_tx)
+    return _build_matrix_k_jit(
+        psi_box, T_diag, V_scf, Gx, Gy, Gz, vnl_Z, vnl_E, mask, sphere_tx=tx)
 
 
 @functools.partial(jax.jit, static_argnames=("nspinor",))

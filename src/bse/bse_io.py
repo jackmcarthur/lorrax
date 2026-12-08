@@ -200,9 +200,11 @@ def _write_eigenvectors_skeleton(
     wfn_path,
     wfn_grid: bool,
     write_body=None,
+    atomic: bool = False,
 ):
     """Create the BGW ``eigenvectors.h5`` header + zero-initialized datasets on rank 0."""
     import h5py
+    from common.collectives import _reserve_staging_path, _unlink_if_present
     from file_io.commit_state import prestripe_new_file
 
     nk = int(nkx) * int(nky) * int(nkz)
@@ -212,58 +214,67 @@ def _write_eigenvectors_skeleton(
     evec_sz = bse_hamiltonian_size if use_tda else 2 * bse_hamiltonian_size
     shape = (nQ, int(n_write), nk, int(n_cond), int(n_val), ns, 2)
     expected_bytes = 4 * int(np.prod(shape)) * 8
-    prestripe_new_file(output_file, expected_bytes=expected_bytes)
+    destination = os.fspath(output_file)
+    staging = _reserve_staging_path(destination) if atomic else destination
+    try:
+        prestripe_new_file(staging, expected_bytes=expected_bytes)
 
-    kpts = _generate_kpts_grid(nkx, nky, nkz, k_shift)
-    exciton_Q_shifts = np.zeros((1, 3), dtype=np.float64)
+        kpts = _generate_kpts_grid(nkx, nky, nkz, k_shift)
+        exciton_Q_shifts = np.zeros((1, 3), dtype=np.float64)
 
-    def _int(grp, name, val):
-        grp.create_dataset(name, data=np.int32(val))
+        def _int(grp, name, val):
+            grp.create_dataset(name, data=np.int32(val))
 
-    with h5py.File(output_file, "w") as f:
-        exciton_header = f.create_group("exciton_header")
-        _int(exciton_header, "versionnumber", 1)
-        _int(exciton_header, "flavor", 2)
-        if qp_rotations_file is not None:
-            exciton_header.attrs["transition_basis"] = "qp_rotations"
-            exciton_header.attrs["qp_rotations_file"] = os.path.abspath(qp_rotations_file)
+        with h5py.File(staging, "w") as f:
+            exciton_header = f.create_group("exciton_header")
+            _int(exciton_header, "versionnumber", 1)
+            _int(exciton_header, "flavor", 2)
+            if qp_rotations_file is not None:
+                exciton_header.attrs["transition_basis"] = "qp_rotations"
+                exciton_header.attrs["qp_rotations_file"] = os.path.abspath(qp_rotations_file)
 
-        params = exciton_header.create_group("params")
-        _int(params, "bse_hamiltonian_size", bse_hamiltonian_size)
-        _int(params, "evec_sz", evec_sz)
-        _int(params, "nevecs", n_write)
-        _int(params, "ns", ns)
-        _int(params, "nc", n_cond)
-        _int(params, "nv", n_val)
-        _int(params, "spin_kernel", spin_kernel)
-        _int(params, "use_tda", 1 if use_tda else 0)
+            params = exciton_header.create_group("params")
+            _int(params, "bse_hamiltonian_size", bse_hamiltonian_size)
+            _int(params, "evec_sz", evec_sz)
+            _int(params, "nevecs", n_write)
+            _int(params, "ns", ns)
+            _int(params, "nc", n_cond)
+            _int(params, "nv", n_val)
+            _int(params, "spin_kernel", spin_kernel)
+            _int(params, "use_tda", 1 if use_tda else 0)
 
-        kpoints = exciton_header.create_group("kpoints")
-        _int(kpoints, "nk", nk)
-        _int(kpoints, "nQ", nQ)
-        kpoints.create_dataset("kpts", data=kpts)
-        kpoints.create_dataset("exciton_Q_shifts", data=exciton_Q_shifts)
+            kpoints = exciton_header.create_group("kpoints")
+            _int(kpoints, "nk", nk)
+            _int(kpoints, "nQ", nQ)
+            kpoints.create_dataset("kpts", data=kpts)
+            kpoints.create_dataset("exciton_Q_shifts", data=exciton_Q_shifts)
 
-        exciton_data = f.create_group("exciton_data")
-        exciton_data.create_dataset("eigenvalues", data=np.asarray(eigenvalues_ev, np.float64))
-        dsets = tuple(
-            exciton_data.create_dataset(name, shape=shape, dtype=np.float64)
-            for name in ("eigenvectors", "eigenvectors_left",
-                         "eigenvectors_deexcitation", "eigenvectors_deexcitation_left")
-        )
+            exciton_data = f.create_group("exciton_data")
+            exciton_data.create_dataset("eigenvalues", data=np.asarray(eigenvalues_ev, np.float64))
+            dsets = tuple(
+                exciton_data.create_dataset(name, shape=shape, dtype=np.float64)
+                for name in ("eigenvectors", "eigenvectors_left",
+                             "eigenvectors_deexcitation", "eigenvectors_deexcitation_left")
+            )
 
-        if wfn_path is not None:
-            _copy_mf_header(f, wfn_path, None if wfn_grid else (kpts, (nkx, nky, nkz), k_shift))
+            if wfn_path is not None:
+                _copy_mf_header(f, wfn_path, None if wfn_grid else (kpts, (nkx, nky, nkz), k_shift))
 
-        if write_body is not None:
-            write_body(*dsets)
+            if write_body is not None:
+                write_body(*dsets)
 
-        if dipoles is not None:
-            dset = exciton_data.create_dataset(
-                "dipoles",
-                data=np.stack([dipoles.real, dipoles.imag], axis=-1)[None])
-            for key, value in (dipole_attrs or {}).items():
-                dset.attrs[key] = value
+            if dipoles is not None:
+                dset = exciton_data.create_dataset(
+                    "dipoles",
+                    data=np.stack([dipoles.real, dipoles.imag], axis=-1)[None])
+                for key, value in (dipole_attrs or {}).items():
+                    dset.attrs[key] = value
+        if atomic:
+            os.replace(staging, destination)
+            staging = None
+    finally:
+        if atomic and staging is not None:
+            _unlink_if_present(staging)
 
 
 def _write_eigenvectors_serial(
@@ -363,6 +374,7 @@ def _write_eigenvectors_serial(
         use_tda=use_tda, dipoles=dipoles, qp_rotations_file=qp_rotations_file,
         dipole_attrs=dipole_attrs, k_shift=k_shift, spin_kernel=spin_kernel,
         wfn_path=wfn_path, wfn_grid=wfn_grid, write_body=_write_states,
+        atomic=True,
     )
     log.info(f"Wrote {n_write} eigenvectors to {output_file}"
              + ("" if use_tda else " (+ coupling Y)")
@@ -495,17 +507,8 @@ def write_eigenvectors_stream(
         if dip_host.shape != (n_write, 3):
             raise ValueError(f"dipoles must have shape ({n_write}, 3), got {dip_host.shape}")
 
-    if process_rank() == 0:
-        _write_eigenvectors_skeleton(
-            output_file, evals_ev,
-            n_val=n_val, n_cond=n_cond, nkx=nkx, nky=nky, nkz=nkz, n_write=n_write,
-            use_tda=use_tda, dipoles=dip_host, qp_rotations_file=qp_rotations_file,
-            dipole_attrs=dipole_attrs, k_shift=k_shift, spin_kernel=spin_kernel,
-            wfn_path=wfn_path, wfn_grid=wfn_grid,
-        )
-    if process_count() > 1:
-        all_gather_processes(np.int32(1))
-
+    from common.collectives import collective_atomic_file_transaction
+    from file_io.commit_state import assert_committed, open_h5_settled
     from file_io.slab_io import SlabIO
     from runtime import tiles
 
@@ -517,25 +520,47 @@ def write_eigenvectors_stream(
     to_bgw_pos = _bgw_slab_fn(mesh, n_val, nv_pad, negate=False)
     to_bgw_pair = _bgw_slab_pair_fn(mesh, n_val, nv_pad) if Y_all is not None else None
 
-    with SlabIO(output_file, mode="a", mesh=mesh) as io:
-        io.create_dataset("exciton_data/eigenvectors", shape=shape, dtype=np.float64)
-        if Y_all is not None:
-            for dname in ("exciton_data/eigenvectors_left",
-                          "exciton_data/eigenvectors_deexcitation",
-                          "exciton_data/eigenvectors_deexcitation_left"):
-                io.create_dataset(dname, shape=shape, dtype=np.float64)
-
-        for s0 in range(0, n_write, state_chunk):
-            s1 = min(s0 + state_chunk, n_write)
-            x_slab = to_bgw_pos(X_all[s0:s1])
-            off = (0, s0, 0, 0, 0, 0, 0)
-            io.write_slab("exciton_data/eigenvectors", x_slab, offset=off)
+    def _write_staged(staging_path):
+        if process_rank() == 0:
+            _write_eigenvectors_skeleton(
+                staging_path, evals_ev,
+                n_val=n_val, n_cond=n_cond, nkx=nkx, nky=nky, nkz=nkz, n_write=n_write,
+                use_tda=use_tda, dipoles=dip_host, qp_rotations_file=qp_rotations_file,
+                dipole_attrs=dipole_attrs, k_shift=k_shift, spin_kernel=spin_kernel,
+                wfn_path=wfn_path, wfn_grid=wfn_grid, atomic=False,
+            )
+        if process_count() > 1:
+            all_gather_processes(np.int32(1))
+        with SlabIO(staging_path, mode="a", mesh=mesh) as io:
+            io.create_dataset("exciton_data/eigenvectors", shape=shape, dtype=np.float64)
             if Y_all is not None:
-                io.write_slab("exciton_data/eigenvectors_left", x_slab, offset=off)
-                y_pos, y_neg = to_bgw_pair(Y_all[s0:s1])
-                io.write_slab("exciton_data/eigenvectors_deexcitation", y_pos, offset=off)
-                io.write_slab("exciton_data/eigenvectors_deexcitation_left", y_neg, offset=off)
-        io.sync_writes()
+                for dname in ("exciton_data/eigenvectors_left",
+                              "exciton_data/eigenvectors_deexcitation",
+                              "exciton_data/eigenvectors_deexcitation_left"):
+                    io.create_dataset(dname, shape=shape, dtype=np.float64)
+
+            for s0 in range(0, n_write, state_chunk):
+                s1 = min(s0 + state_chunk, n_write)
+                x_slab = to_bgw_pos(X_all[s0:s1])
+                off = (0, s0, 0, 0, 0, 0, 0)
+                io.write_slab("exciton_data/eigenvectors", x_slab, offset=off)
+                if Y_all is not None:
+                    io.write_slab("exciton_data/eigenvectors_left", x_slab, offset=off)
+                    y_pos, y_neg = to_bgw_pair(Y_all[s0:s1])
+                    io.write_slab("exciton_data/eigenvectors_deexcitation", y_pos, offset=off)
+                    io.write_slab("exciton_data/eigenvectors_deexcitation_left", y_neg, offset=off)
+            io.sync_writes()
+
+    def _validate_staged(staging_path):
+        with open_h5_settled(staging_path, "r") as h5:
+            assert_committed(h5, path=staging_path)
+            if "exciton_data/eigenvectors" not in h5:
+                raise ValueError(f"{staging_path}: missing exciton_data/eigenvectors")
+
+    collective_atomic_file_transaction(
+        output_file, stage="bse.write_eigenvectors",
+        write=_write_staged, validate_file=_validate_staged,
+    )
 
     if process_rank() == 0:
         log.info(f"Wrote {n_write} eigenvectors to {output_file} (SlabIO/PHDF5)"

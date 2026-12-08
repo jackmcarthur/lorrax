@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import functools
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import enum
 import os
 
@@ -60,6 +60,7 @@ class HeadSample:
     #: ``file_io.write_head_scalars_to_h5`` so the BSE need not rebuild it.
     S_cart: np.ndarray | None = None
     response_kind: HeadResponseKind = HeadResponseKind.DIRECT_IRREDUCIBLE
+    sys_dim: int | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -531,6 +532,7 @@ def resolve_head_sample(params, input_dir, wfn, sym, meta, print_fn, omega) -> H
             wcoul0=complex(wcoul0),
             source=source,
             omega=omega_val,
+            sys_dim=int(getattr(meta, "sys_dim", 3)),
         )
 
     def from_s_tensor() -> HeadSample:
@@ -560,6 +562,7 @@ def resolve_head_sample(params, input_dir, wfn, sym, meta, print_fn, omega) -> H
             source=source,
             omega=omega_val,
             S_cart=np.asarray(S_cart_omega, dtype=np.complex128),
+            sys_dim=int(getattr(meta, "sys_dim", 3)),
         )
 
     return from_epshead() if want_source == "epshead" else from_s_tensor()
@@ -1506,6 +1509,28 @@ class HeadResolver:
         """The WFN whose transition manifold this provider validates."""
         return self._wfn
 
+    def bare_vc0(self) -> HeadSample:
+        """Return bare ``v_c(q->0)`` without re-reading ``dipole.h5`` or solving ``S(0)``."""
+        key0 = self._cache_key(0.0)
+        if key0 in self._cache and self._cache[key0].response_kind is not HeadResponseKind.OFF:
+            return self._cache[key0]
+        if key0 in self._direct_cache:
+            return self._direct_cache[key0]
+        override = resolve_head_override(self._params, 0.0 + 0.0j)
+        if override is not None:
+            return override
+        for store in (self._cache, self._direct_cache):
+            for sample in store.values():
+                if sample.response_kind not in (HeadResponseKind.OFF, HeadResponseKind.OVERRIDE):
+                    vc0 = complex(sample.vc0)
+                    return HeadSample(vc0=vc0, wcoul0=vc0, source=f"bare_vc0({sample.source})", omega=0.0j)
+        from gw.vcoul import compute_q0_averages
+        vc0 = complex(compute_q0_averages(
+            self._wfn, jnp.asarray(1.0, dtype=jnp.complex128), self._meta,
+            S_cart=None, analytic_sphere=_analytic_q0_sphere(self._params),
+            certificate_fn=self._params.get("_q0_certificate_fn"))[0])
+        return HeadSample(vc0=vc0, wcoul0=vc0, source="bare_vc0", omega=0.0j)
+
     def direct_at(self, omega) -> HeadSample:
         """Return the direct (unfolded) head sample at ``omega``."""
         key = self._cache_key(omega)
@@ -1564,7 +1589,8 @@ class HeadResolver:
                 certificate_fn=self._params.get("_q0_certificate_fn"))
             samples.append(HeadSample(
                 vc0=complex(vc0), wcoul0=complex(wcoul0), source=str(source),
-                omega=complex(omega), response_kind=HeadResponseKind.FULL_LOCAL_FIELDS))
+                omega=complex(omega), response_kind=HeadResponseKind.FULL_LOCAL_FIELDS,
+                sys_dim=int(getattr(self._meta, "sys_dim", 3))))
         self.install_samples(samples)
         return samples
 
@@ -1708,20 +1734,41 @@ def fit_head_hl_analytic(
     vc0: float,
     wcoul0_static: float,
     omega_p_sq_ry: float,
+    *,
+    sys_dim: int | None = None,
 ) -> HeadGNParams:
     """Set the HL-PPM head pole analytically from the bulk plasmon, BGW-style; see docs/theory/four-current-head-corrections.md#ppm-head."""
-    w1 = wcoul0_static - vc0  # W^c(0) head, in a.u.
+    if sys_dim is not None and int(sys_dim) != 3:
+        raise ValueError(
+            "GATE hl_head_3d_only: analytic Hybertsen-Louie bulk-plasmon head "
+            f"fit requires sys_dim=3, got sys_dim={int(sys_dim)}.  The 3D bulk "
+            "plasmon relation omega_h^2 = omega_p^2 / (1 - eps_head^-1) is "
+            "undefined for truncated 2D/0D cells (omega_p^2 ~ 1/L_z and "
+            "1 - W(0)/v(0) depends on vacuum height).  Fix: use compute_mode = "
+            "gn_ppm, set head_omega_h_ry explicitly, or use real-axis GW."
+        )
+    if not np.isfinite(omega_p_sq_ry) or float(omega_p_sq_ry) <= 0.0:
+        raise ValueError(
+            "GATE hl_head_omega_p_invalid: omega_p_sq_ry must be finite and "
+            f"positive, got {omega_p_sq_ry!r}."
+        )
+    w1 = float(wcoul0_static) - float(vc0)  # W^c(0) head, in a.u.
     if abs(w1) < 1.0e-30 or abs(vc0) < 1.0e-30:
         return HeadGNParams(
             omega_h_sq=1.0, omega_h=1.0, B_h=0.0, R_h=0.0,
-            wc_head_0=w1, wc_head_iwp=0.0, vc0=vc0,
-            omega_p=float(omega_p_sq_ry) ** 0.5 if omega_p_sq_ry > 0 else 1.0,
+            wc_head_0=w1, wc_head_iwp=0.0, vc0=float(vc0),
+            omega_p=float(omega_p_sq_ry) ** 0.5,
         )
 
     # I_ε_head = 1 − ε⁻¹(0,0) = 1 − W(0)/v(0) = (v − W)/v = −W^c/v.
     I_eps_head = -w1 / float(vc0)
-    if I_eps_head <= 0.0:
-        I_eps_head = 1.0  # graceful fallback; prevents sqrt of negative
+    if not np.isfinite(I_eps_head) or I_eps_head <= 0.0:
+        raise ValueError(
+            "GATE hl_head_antiscreened: HL-PPM analytic head requires "
+            f"0 < 1 - W(0)/v(0); got I_eps_head={I_eps_head!r} "
+            f"(vc0={vc0!r}, wcoul0_static={wcoul0_static!r}).  Fix: check "
+            "static head screening or use gn_ppm / real-axis GW."
+        )
 
     omega_h_sq = float(omega_p_sq_ry) / I_eps_head
     omega_h = omega_h_sq ** 0.5
@@ -1734,7 +1781,7 @@ def fit_head_hl_analytic(
         R_h=R_h,
         wc_head_0=w1,
         wc_head_iwp=0.0,  # not used in this analytic path
-        vc0=vc0,
+        vc0=float(vc0),
         omega_p=float(omega_p_sq_ry) ** 0.5,
     )
 
@@ -1743,12 +1790,15 @@ def fit_head_hl_analytic_from_sample(
     head_static: HeadSample,
     *,
     omega_p_sq_ry: float,
+    sys_dim: int | None = None,
 ) -> HeadGNParams:
     """Wrapper for :func:`fit_head_hl_analytic` using a resolved head sample."""
+    dim = head_static.sys_dim if sys_dim is None else sys_dim
     return fit_head_hl_analytic(
         vc0=float(head_static.vc0.real),
         wcoul0_static=float(head_static.wcoul0.real),
         omega_p_sq_ry=omega_p_sq_ry,
+        sys_dim=dim,
     )
 
 
@@ -2122,6 +2172,7 @@ class HeadSigmaDiag:
     @classmethod
     def build(cls, *, omega_grid_ry, enk_ry, efermi_ry, occupations, poles_ry,
               residues_ry, cell_volume, nk_tot) -> "HeadSigmaDiag":
+        omega_grid = np.asarray(omega_grid_ry, dtype=np.float64).reshape(-1)
         enk = np.asarray(enk_ry, dtype=np.float64)
         if enk.ndim != 2:
             raise ValueError("enk_ry must be 2D (nk, nb)")
@@ -2137,7 +2188,7 @@ class HeadSigmaDiag:
         if residues.shape != poles.shape:
             raise ValueError("poles_ry and residues_ry must have the same length")
         return cls(
-            omega_grid_ry=np.asarray(omega_grid_ry, dtype=np.float64).reshape(-1),
+            omega_grid_ry=omega_grid,
             enk_ry=enk, occupations=occ, efermi_ry=float(efermi_ry),
             poles_ry=poles, residues_ry=residues,
             cell_volume=float(cell_volume), nk_tot=int(nk_tot))

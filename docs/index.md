@@ -11,7 +11,9 @@ full-frequency QSGW with the [tangential W](theory/tangential-w-model.md).
 To use it, go in order: [install](installation/index.md), run the
 [Quickstart](quickstart.md), then set up [production QSGW](how-to/production-qsgw.md);
 the [drivers](drivers.md) and the [input reference](input_reference.md) are
-the reference for every step.
+the reference for every step. For a single-page jump table across all six
+indexes, drivers, services, and static gates, start at the
+**[Master index](master_index.md)**.
 
 ## Try it
 
@@ -132,9 +134,10 @@ this table resolves and that every published page is in the site navigation.
 
 | If you want to know… | The owner is | It is authoritative for |
 |---|---|---|
+| **where to jump to the right index, driver, service, or recipe in 5 seconds** | [Master index](master_index.md) | single-page index of indexes: the six top-level navigation maps, the 20-row "I need to…" fast jump table, the services × capabilities matrix, and pointers to known gaps and active invariants. |
 | **why the code does something the way it does** | [Design decisions](architecture/decisions.md) | dated, binding rulings of the project lead. Overrides older prose *anywhere* in the tree, including this table's other rows. |
 | **where a module may live, and what it may import** | [The three levels](architecture/layers.md) | L1/L2/L3 assignment, the import direction, the sanctioned exceptions, and what deliberately is *not* unified. |
-| **where a source module or service package lives** | [Codebase](codebase.md) | every `src/` package and service: what it owns, its entry points, its level and its importers, one line per module, and the 13 static AST lint gates (`tools/lint/`). |
+| **where a source module or service package lives** | [Codebase](codebase.md) | every `src/` package and service: what it owns, its entry points, its level and its importers, one line per module, and the 15 static AST lint gates (`tools/lint/`). |
 | **which canonical 2D-mesh support routine to reuse instead of re-implementing** | [Support-module index & recipes](architecture/support_modules_index.md) | quick-lookup task → routine matrix (`WfnLoader` + `rho_from_wfns`/`rho_r_to_G`, `SlabIO`, `local_fftn3`/`LocalFourierPlan`/`kconv`, `distrib_la`, `ordered_psum`/`device_put_process_local`/`staged_reshard`, `symmetry_maps`, `vcoul`, `minimax`, `runtime`/`lxkit.memory`), copy-ready recipes with verified `file:line`, and the implemented-vs-not-yet-implemented boundary table. |
 | **how LORRAX reaches a vendor library** | [The FFI layer](architecture/ffi_layout.md) | every native target (the kernel catalog), the five layers, the one C++ tree and its two legs, which library serves each engine on each machine (**§3a is the dependency matrix**), which cuSOLVERMp selects which communication path, which FFT engine the host library binds, the C++ phdf5 defaults, the native failure modes and hard invariants, and the Local Fourier plan's CUDA leg. The `LocalFourierPlan` contract is its [service page](dev/fourier_plan.md). |
 | **which kernel computes an operation, on which hardware** | [Kernel operations](architecture/ffi_layout.md#kernel-operations) | every core kernel operation (the χ₀ and Σ k-convolutions, the W/V wedge transform, the ζ-fit and route-G kernels, the k-axis and spatial FFTs, the Green build and band-projection GEMMs, eigh, the Dyson solve, the active subspace, the contour accumulator, spin rotation, slab I/O): where the physics uses it, its NVIDIA and CPU engines with their limits, whether a plain-XLA route exists, its gate and its code. |
@@ -148,6 +151,7 @@ this table resolves and that every published page is in the site navigation.
 | **how a logical array axis becomes a mesh-legal carrier** | [Mesh-padded axes](architecture/padding.md) | the `PaddedAxis` receipt, producer pad / consumer strip rule, spec-derived divisors, restart metadata, axis-family inventory, and the complete remaining-refusal register. |
 | **how much memory a stage needs** | [Memory model](architecture/memory-model.md) | the per-rank budget, the per-stage closed forms (route-G charge fit, current-channel tiles, V_q, W, Σ), invisible allocations, and the communication model. |
 | **when a rank/spectrum may be truncated, and what refuses if it may not** | [Rank truncation](architecture/rank_truncation_policy.md) | the one criterion (`common/rank_criterion`), the degeneracy closure (`common/spectral_closure`) and its band-axis twin (`common/band_degeneracy`); the certified κ ceiling and its measurements; **what gates nothing**; the site register with each site's certification status; and the two dials. |
+| **how Coulomb centroid refinement works (`--refine auto\|coulomb`, ES-NUFFT, fine lattice)** | [Coulomb centroid refinement](architecture/coulomb_refinement.md) | the Coulomb-weighted objective and probe estimator ([physics](architecture/coulomb_refinement.md#physics)), the auto-count / density-start / L-BFGS pipeline ([pipeline](architecture/coulomb_refinement.md#pipeline)), bounded device caches & native JAX ES-NUFFT evaluation ([caches](architecture/coulomb_refinement.md#caches)), and exact fine-lattice orbit closure & downstream gates ([symmetry](architecture/coulomb_refinement.md#symmetry)). |
 | **how the charge ζ fit runs** | [μ-batch fit (route G)](architecture/zeta_fit_mubatch.md) | the μ batches, the G-space pair GEMM, the planes and their k-convolution, the Z store, the finalize, and the planner's per-batch and per-rank costs. |
 | **how the face-layout ζ fit moves and shards data** | [Face-ψ ζ fitting](architecture/zeta_fit_face_psi_cct.md) | the `C_q` normal equations, factor tiers, the current-channel tile loop and coupled schedule, and local/distributed solve boundaries. |
 | **how exact finite-occupation response uses the two-face carrier** | [Fractional χ₀ response face](architecture/fractional_chi0_response_face.md) | the contour kernel and ordered-pair scan, carrier layouts, band-weight supports, schedule, communication, cost and refusals. |
@@ -180,7 +184,7 @@ this table resolves and that every published page is in the site navigation.
 |---|---|---|
 | **how to run the test suite and what a change must pass** | [Contributing](contributing.md) | the suite command, the static gates and the pre-push checklist. |
 | **what each test file checks, and how a test process seals the source closure** | `tests/README.md` (repository) | the `conftest.py` source-closure seal, the static AST suites, the hsuite fixture and one line per focused CPU test. |
-| **how to judge whether a claim or a check is any good** | [`docs/dev/QUALITY_PATTERNS.md`](dev/QUALITY_PATTERNS.md) | the ten failure classes and the assessment rubric. Cited by number (`#8`) from other pages. |
+| **how to judge whether a claim or a check is any good** | [`docs/dev/QUALITY_PATTERNS.md`](dev/QUALITY_PATTERNS.md) | the eleven failure classes (incl. §11 GPU data movement) and the assessment rubric. Cited by number (`#8`) from other pages. |
 | **what the GW driver and `gw.gw_config` guarantee to their callers** | [GW driver and configuration contracts](dev/gw_config_contracts.md) | the driver invariants of `gw.gw_jax` and the parsing, self-energy, screening, layout, band-count, four-current and head contracts of `gw.gw_config`. Deck keys and their defaults are the input reference. |
 | **how GW fixed-shape kernels avoid unused work** | [`GW kernels`](dev/gw_fixed_shape_kernels.md) | bracket scan, active pole counts and reusable postprocessing. |
 | **how to rename a deck key, flag, identifier or HDF5 name** | [Renaming](dev/renaming.md) | the rule (the table `src/runtime/renames.py` plus the sweep; an old deck key, value or flag refuses with "`old` is now `new`", old HDF5 names stay readable), the table's rows and converters, the procedure, its checks and how it lands on a moved main. |

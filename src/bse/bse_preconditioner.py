@@ -18,6 +18,46 @@ def compute_pair_amplitude(psi_c: jax.Array, psi_v: jax.Array) -> jax.Array:
     return jnp.einsum("kcsm,kvsm->kcvm", jnp.conj(psi_c), psi_v)
 
 
+def compute_pair_amplitude_sharded(
+    psi_c_x: jax.Array,
+    psi_v_y: jax.Array,
+    mesh_xy,
+) -> jax.Array:
+    """Compute ``M(k,c,v,μ)`` directly at ``P(None,'x','y',None)`` inside ``shard_map``.
+
+    Reshards only the single-particle states ``psi_c_x`` (``P(None,None,None,'x') ->
+    P(None,'x',None,None)``) and ``psi_v_y`` (``P(None,None,None,'y') ->
+    P(None,'y',None,None)``) via 1-D ``all_to_all`` before contracting locally,
+    eliminating the ``sqrt(P)x`` intermediate ``(k,c,v,μ/sqrt(P))`` from bare
+    GSPMD einsum.
+    """
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    if (px * py > 1
+            and int(psi_c_x.shape[1]) % px == 0 and int(psi_c_x.shape[3]) % px == 0
+            and int(psi_v_y.shape[1]) % py == 0 and int(psi_v_y.shape[3]) % py == 0):
+        def _local(pc_loc, pv_loc):
+            pc_c = (jax.lax.all_to_all(pc_loc, "x", split_axis=1, concat_axis=3, tiled=True)
+                    if px > 1 else pc_loc)
+            pv_v = (jax.lax.all_to_all(pv_loc, "y", split_axis=1, concat_axis=3, tiled=True)
+                    if py > 1 else pv_loc)
+            return compute_pair_amplitude(pc_c, pv_v)
+
+        return shard_map(
+            _local,
+            mesh=mesh_xy,
+            in_specs=(P(None, None, None, "x"), P(None, None, None, "y")),
+            out_specs=P(None, "x", "y", None),
+            check_vma=False,
+        )(psi_c_x, psi_v_y)
+    return jax.lax.with_sharding_constraint(
+        compute_pair_amplitude(psi_c_x, psi_v_y),
+        NamedSharding(mesh_xy, P(None, "x", "y", None)),
+    )
+
+
 def bgw_spin_kernel(nspinor: int, include_w: bool = True, *, channel="singlet") -> int:
     """BerkeleyGW's ``spin_kernel`` (``Common/nrtype.f90`` ``BSE_KERNEL_*``) of this
     run: 3 spinor (whatever the kernel, as ``BSE/input_fi.f90`` forces it),

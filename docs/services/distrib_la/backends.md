@@ -260,7 +260,7 @@ for `panel_matmul`.
 | `prepared` (internal) | CUDA, ROCm (`panel_matmul`, `active=False`, $\ge 3$ panels) | `lorrax_cublas_local_prepared_active_range_gemm` (`cublas/local_active_gemm_ffi.cc`) | Compile-time bounds attribute (`[0, K]`), 4 MiB XLA-owned scratch, in-place `beta=1` cuBLAS/rocBLAS accumulation (zero host read, zero sync) |
 | `interval` | CPU (and reference) | `_active_local.active_local_matmul` | `lax.while_loop` + `lax.switch` over disjoint power-of-two column slices up to 256; equal intervals stay batched, mixed intervals scan rows |
 
-`tests/test_active_local_native_gate.py` gates the device kernel against the
+`tests/gates/test_active_local_native_gate.py` gates the device kernel against the
 XLA `interval` reference on the same device.
 
 ## Local SVD and least squares

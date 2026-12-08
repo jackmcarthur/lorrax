@@ -697,7 +697,7 @@ def _density_components_from_psi_r(
 def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
                        nb_carrier: int, ns: int, ngkmax: int, grid, scale,
                        f_spin, include_current, charge_ns,
-                       return_spin_matrix, per_k=False):
+                       return_spin_matrix, per_k=False, sphere_tx=None):
     """The per-rank body: scan k tiles, accumulate MY bands, psum once.
 
     ``per_k`` (``local`` route only, where a tile is one k) emits each k's
@@ -729,6 +729,10 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
     field_shape = ((ns, ns, *grid) if return_spin_matrix else
                    ((4, *grid) if include_current else tuple(grid)))
     field_dtype = jnp.complex128 if return_spin_matrix else jnp.float64
+    use_compact = (sphere_tx is not None and not sphere_tx.is_full)
+    ifft_plan = (sphere_tx.plan_to_rbox(norm="ortho", mesh=mesh)
+                 if use_compact else None)
+    box_grid = sphere_tx.bbox_shape if use_compact else grid
 
     def my_bands(psi_t, U_t):
         """This rank's rotated bands of one k tile, and the first index."""
@@ -763,14 +767,20 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
         return b[..., :ngkmax], jax.lax.axis_index(band_axes) * n_loc
 
     def body(psi_l, U_l, occ, w, bidx):
+        bidx_use = sphere_tx.compact_box_index(bidx) if use_compact else bidx
+
         def tiles(a):
             return None if a is None else a.reshape(n_tiles, K, *a.shape[1:])
 
         def bands_density(phi_c, f_c, bidx_t):
-            """One band chunk's field: box → ifft → weighted contraction."""
+            """One band chunk's field: compact G-bbox → pruned ifft → weighted contraction."""
             n_c = int(phi_c.shape[1])
-            box = _box_kernel(phi_c, bidx_t, fft_grid=grid)
-            psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm="ortho") * scale
+            if ifft_plan is not None and phi_c.dtype == jnp.complex128:
+                box = _box_kernel(phi_c, bidx_t, fft_grid=box_grid)
+                psi_r = ifft_plan(box) * scale
+            else:
+                box = _box_kernel(phi_c, bidx_t, fft_grid=grid)
+                psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm="ortho") * scale
             return density_components_from_psi_r(
                 psi_r.reshape(K * n_c, ns, *grid), f_c.reshape(K * n_c),
                 include_dirac_current=include_current,
@@ -811,7 +821,7 @@ def _density_scan_body(mesh: Mesh, plan: DensityScanPlan, *, n_k: int,
         acc0 = jnp.zeros(() if per_k else field_shape, dtype=field_dtype)
         acc, per_k_fields = jax.lax.scan(
             step, acc0, (tiles(psi_l), tiles(U_l), tiles(occ), tiles(w),
-                         tiles(bidx)), unroll=1)
+                         tiles(bidx_use)), unroll=1)
         # THE ONE REDUCTION.  Every rank holds the density of its own bands
         # summed over every k (or, per_k, stacked by k); nothing crossed the
         # mesh for the field before this line.
@@ -1022,6 +1032,10 @@ def rho_from_wfns(psi_G, occ, kweights, *, mesh: Mesh, box_index,
             f"symmetry_maps.fft_grid_pullback_perm(...).")
     w_j = jnp.asarray(kweights, dtype=jnp.float64)
     bidx_j = jnp.asarray(box_index, dtype=jnp.int32)
+    from common.wfn_transforms import CompactSphereTransform
+    sphere_tx = CompactSphereTransform.from_box_index(box_index, grid)
+    sphere_key = (sphere_tx.cache_key
+                  if (sphere_tx is not None and not sphere_tx.is_full) else None)
 
     plan = plan_density_scan(
         mesh=mesh, n_k=nk, nb_carrier=nb_pad,
@@ -1040,7 +1054,8 @@ def rho_from_wfns(psi_G, occ, kweights, *, mesh: Mesh, box_index,
             mesh, plan, n_k=nk, nb_carrier=nb_pad, ns=ns, ngkmax=ngkmax,
             grid=grid, scale=scale, f_spin=f_spin,
             include_current=include_current, charge_ns=charge_ns,
-            return_spin_matrix=return_spin_matrix, per_k=per_k)
+            return_spin_matrix=return_spin_matrix, per_k=per_k,
+            sphere_tx=sphere_tx)
         rep = P()
         per_rank = shard_map(
             body if have_U else (lambda p, o, w, b: body(p, None, o, w, b)),
@@ -1066,7 +1081,7 @@ def rho_from_wfns(psi_G, occ, kweights, *, mesh: Mesh, box_index,
         (psi.shape, grid, float(cell_volume), f_spin, have_U,
          include_current, charge_ns, return_spin_matrix, per_k,
          None if sym_perm is None else tuple(np.shape(sym_perm)),
-         tuple(plan), mesh, _sharding_key(psi)[1]),
+         tuple(plan), mesh, _sharding_key(psi)[1], sphere_key),
         build)
     # sym_perm is an OPERAND, not a closure.  The cache key can only carry
     # its SHAPE, so two different permutation tables of the same

@@ -436,22 +436,24 @@ def solve_bse_sharded(
             float(davidson_eps_shift_Ry),
             _op_sig,
         )
-    eigenvalues, eigenvectors = davidson(
-        apply_H, n_eig=n_solve, n_converge=n_eig, precond_fn=apply_precond, X0=X0,
-        # Auto structural plan_key reuses the compiled DavidsonPlan across same-shape
-        # solves (0 ms re-trace); pass davidson_plan_key=False to opt out explicitly.
-        plan_key=_plan_key,
-        data=solver_data,
-        m_max=m_max_warm,
-        max_iter=max_iter, tol=float(davidson_tol_Ry),
-        verbose=True,
-        # Soft locking: a root under the tolerance adds no correction, so H
-        # is applied only to the open roots' directions.  Si 8^3 lowest 40
-        # at 0.01 meV (dense CPU count): 265 H applications, 800 without.
-        lock_converged=True,
-        margin_lock=(float(davidson_margin_lock_default) if davidson_margin_tol_Ry is None else
-                     max(1.0, float(davidson_margin_tol_Ry) / float(davidson_tol_Ry))),
-    )
+    with timing.section("bse.solve.iterate") as _sec_iter:
+        eigenvalues, eigenvectors = davidson(
+            apply_H, n_eig=n_solve, n_converge=n_eig, precond_fn=apply_precond, X0=X0,
+            # Auto structural plan_key reuses the compiled DavidsonPlan across same-shape
+            # solves (0 ms re-trace); pass davidson_plan_key=False to opt out explicitly.
+            plan_key=_plan_key,
+            data=solver_data,
+            m_max=m_max_warm,
+            max_iter=max_iter, tol=float(davidson_tol_Ry),
+            verbose=True,
+            # Soft locking: a root under the tolerance adds no correction, so H
+            # is applied only to the open roots' directions.  Si 8^3 lowest 40
+            # at 0.01 meV (dense CPU count): 265 H applications, 800 without.
+            lock_converged=True,
+            margin_lock=(float(davidson_margin_lock_default) if davidson_margin_tol_Ry is None else
+                         max(1.0, float(davidson_margin_tol_Ry) / float(davidson_tol_Ry))),
+        )
+        _sec_iter.watch(eigenvectors)
 
     from solvers.davidson import (
         LAST_RUN as _DAV_HIST, instrumentation_summary as _dav_summary)

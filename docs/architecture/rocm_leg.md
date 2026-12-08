@@ -14,17 +14,17 @@ MFMA path by the target-id rule, but it has not been measured.
 
 | operation | Python entry point | ROCm native target(s) | gate |
 |---|---|---|---|
-| Device-bounds active-range GEMM | `distrib_la.panel_matmul` / `_active_local_device` | `lorrax_active_gemm_device[_out]` (hipRTC MFMA) | `tests/test_active_local_native_gate.py` |
-| k-leading / k-minor FFT & conv (modes 2–5) | `common.fft_helpers.make_[local_]k{conv,fft}_{klead,kminor}` | `lorrax_kdft_k{conv,fft}_{klead,kminor}` (hipRTC) | `tests/test_subsys_kconv_rocm.py` |
-| Unfolded Σ / W / χ₀ k-box (modes 7, 9, 11) | `common.fft_helpers.make_{kconv_klead_unfold,kfft_klead_unfold,kconv_chi_unfold,kconv_chi_vertex}` | `lorrax_kdft_{kconv_klead_unfold,kfft_klead_unfold,kconv_chi_unfold,kconv_chi_vertex}` | `tests/test_kdft_kbox_gate.py`, `tests/test_subsys_kconv_rocm.py` |
-| ISDF pair & plane FFT (modes 1, 6, 10) | `common.fft_helpers.make_fused_conv_{kparent,kplane}`, `ffi.fft.make_plane_fft_gather` | `lorrax_kdft_{kconv_parent,kconv_plane,plane_fft_gather}` | `tests/test_kdft_parent_gate.py`, `tests/test_kdft_plane_gate.py` |
-| BSE outer-product load / decode | `common.fft_helpers.make_local_kconv_klead_outer[_decode]` | `lorrax_kdft_kconv_klead_outer[_decode]` | `tests/test_kdft_outer_gate.py` |
-| Little-group Reynolds projector | `ffi.lg_project.lg_project_local` | `lorrax_lg_project` (hipRTC) | `tests/test_subsys_gw_sigma.py` |
-| Local separable DFT (`LocalFourierPlan`) | `common.fourier_plan.LocalFourierPlan` | `lorrax_fourier_plan_rocm` (rocBLAS + hipFFT + hipRTC remap) | `tests/test_fourier_plan_xla_gate.py` |
-| Batched local eigh & > 2 GiB local LU | `distrib_la.local_eigh.eigh_local`, `distrib_la.local_lu.solve_local` | `lorrax_rocsolver_{batched_eigh,lu_solve,tri_solve}` | `tests/test_rocsolver_eigh_gate.py`, `tests/test_rocsolver_lu_gate.py` |
-| Distributed eigh (single & batched) | `distrib_la.plan('eigh')` | `lorrax_elpa_eigh`, `lorrax_elpa_batched_eigh` | `tests/test_distrib_la_elpa_gate.py`, `tests/test_w17_batched_eigh_and_pipeline.py` |
-| Device-descriptor active subspace | `distrib_la.plan_subspace`, `plan_orthogonalization` | `lorrax_active_subspace_{store,project,reconstruct,gram,ortho,subtract,subtract_gram}` (`devsize`) | `tests/test_subspace_native_gate.py` |
-| Parallel HDF5 slab/union I/O | `file_io.slab_io` over `ffi.io` | `lorrax_phdf5_{read,read_multi,read_kchunk_union,write,write_independent}` | `tests/test_subsys_io_phdf5_slab.py` |
+| Device-bounds active-range GEMM | `distrib_la.panel_matmul` / `_active_local_device` | `lorrax_active_gemm_device[_out]` (hipRTC MFMA) | `tests/gates/test_active_local_native_gate.py` |
+| k-leading / k-minor FFT & conv (modes 2–5) | `common.fft_helpers.make_[local_]k{conv,fft}_{klead,kminor}` | `lorrax_kdft_k{conv,fft}_{klead,kminor}` (hipRTC) | `tests/subsys/test_subsys_kconv_rocm.py` |
+| Unfolded Σ / W / χ₀ k-box (modes 7, 9, 11) | `common.fft_helpers.make_{kconv_klead_unfold,kfft_klead_unfold,kconv_chi_unfold,kconv_chi_vertex}` | `lorrax_kdft_{kconv_klead_unfold,kfft_klead_unfold,kconv_chi_unfold,kconv_chi_vertex}` | `tests/gates/test_kdft_kbox_gate.py`, `tests/subsys/test_subsys_kconv_rocm.py` |
+| ISDF pair & plane FFT (modes 1, 6, 10) | `common.fft_helpers.make_fused_conv_{kparent,kplane}`, `ffi.fft.make_plane_fft_gather` | `lorrax_kdft_{kconv_parent,kconv_plane,plane_fft_gather}` | `tests/gates/test_kdft_parent_gate.py`, `tests/gates/test_kdft_plane_gate.py` |
+| BSE outer-product load / decode | `common.fft_helpers.make_local_kconv_klead_outer[_decode]` | `lorrax_kdft_kconv_klead_outer[_decode]` | `tests/gates/test_kdft_outer_gate.py` |
+| Little-group Reynolds projector | `ffi.lg_project.lg_project_local` | `lorrax_lg_project` (hipRTC) | `tests/subsys/test_subsys_gw_sigma.py` |
+| Local separable DFT (`LocalFourierPlan`) | `common.fourier_plan.LocalFourierPlan` | `lorrax_fourier_plan_rocm` (rocBLAS + hipFFT + hipRTC remap) | `tests/gates/test_fourier_plan_xla_gate.py` |
+| Batched local eigh & > 2 GiB local LU | `distrib_la.local_eigh.eigh_local`, `distrib_la.local_lu.solve_local` | `lorrax_rocsolver_{batched_eigh,lu_solve,tri_solve}` | `tests/gates/test_rocsolver_eigh_gate.py`, `tests/gates/test_rocsolver_lu_gate.py` |
+| Distributed eigh (single & batched) | `distrib_la.plan('eigh')` | `lorrax_elpa_eigh`, `lorrax_elpa_batched_eigh` | `tests/gates/test_distrib_la_elpa_gate.py`, `tests/subsys/test_subsys_distrib_la.py` |
+| Device-descriptor active subspace | `distrib_la.plan_subspace`, `plan_orthogonalization` | `lorrax_active_subspace_{store,project,reconstruct,gram,ortho,subtract,subtract_gram}` (`devsize`) | `tests/gates/test_subspace_native_gate.py` |
+| Parallel HDF5 slab/union I/O | `file_io.slab_io` over `ffi.io` | `lorrax_phdf5_{read,read_multi,read_kchunk_union,write,write_independent}` | `tests/subsys/test_subsys_io_phdf5_slab.py` |
 
 **Rules for a leg kernel.**
 - **Parallel legs.** One leg-neutral source where the operation allows it
@@ -83,7 +83,7 @@ calls 0.625 and 0.503). At partial bounds the kernel beats rocBLAS 1.9–3.5×.
 Fe V2 P=4 Σ τ other went 8.13 → 7.07 / 7.02 s with MFMA (w8), then 7.00 → 6.67 s
 with the w9 tile and prefetch (mean of 2 runs each); A100 `native` is 7.54 s.
 eqp was within 2.1e-8 eV (w8) and 4.8e-8 eV (w9) of the reference, at run-to-run
-level. Gate: `tests/test_active_local_native_gate.py` (against masked, interval
+level. Gate: `tests/gates/test_active_local_native_gate.py` (against masked, interval
 and dense, same device, 1e-13), at P=1 and on every rank at P=4.
 
 **Rejected on ROCm.**
@@ -156,9 +156,9 @@ in [k-convolution](kconv.md).
 - Per call, one GCD, XLA → kdft: mode 1 on the Fe tile 4.21 → 1.71 ms (2.45×);
   mode 10 on the Fe 25² slab 20.00 → 15.16 ms (1.32×), and 1.07–3.26× elsewhere.
   Fe V2 P=4: ζ 3.14 → 3.00 s, **ζ device peak per rank 10.70 → 6.77 GB**.
-- Gates: `tests/test_kdft_kbox_gate.py`, `tests/test_kdft_parent_gate.py`,
-  `tests/test_kdft_plane_gate.py`, `tests/test_kdft_outer_gate.py`,
-  `tests/test_subsys_kconv_rocm.py` against `xla_reference` / FP64 reference,
+- Gates: `tests/gates/test_kdft_kbox_gate.py`, `tests/gates/test_kdft_parent_gate.py`,
+  `tests/gates/test_kdft_plane_gate.py`, `tests/gates/test_kdft_outer_gate.py`,
+  `tests/subsys/test_subsys_kconv_rocm.py` against `xla_reference` / FP64 reference,
   1e-12.
 
 **CUDA twin.** The mathdx originals (`lorrax_mathdx_kconv_*`,
@@ -189,15 +189,15 @@ measured allowance.
 - A matrix rocSOLVER leaves non-finite with `info = 0` (its silent failure) is
   NaN in both outputs on device, so the checked solve refuses it by name.
 - `COMPLEX_EIGH_ROUTE` ROCm `reflector` fences the wave-1 `zheevd` defect.
-- Gate: `tests/test_rocsolver_eigh_gate.py` (residual, orthogonality,
+- Gate: `tests/gates/test_rocsolver_eigh_gate.py` (residual, orthogonality,
   eigenvalues and eigenspaces against `jnp.linalg.eigh` on the same GCD, 1e-12).
 
 **Distributed eigh (`lorrax_elpa_eigh`, `lorrax_elpa_batched_eigh`,
 `elpa/eigh_ffi.cc`).** One-stage GPU ELPA 2026.02.001 over the MPI mesh context
 (`cpp/mesh/`), using XLA-owned workspace buffers for ELPA's device pool and
 rocBLAS regions, with batched multi-matrix dispatch (`ElpaBatchedEighFfi`, Wave
-17). Gate: `tests/test_distrib_la_elpa_gate.py`,
-`tests/test_w17_batched_eigh_and_pipeline.py`.
+17). Gate: `tests/gates/test_distrib_la_elpa_gate.py`,
+`tests/subsys/test_subsys_distrib_la.py`.
 
 **Local > 2 GiB LU & distributed LU (`lorrax_rocsolver_lu_solve`,
 `lorrax_rocsolver_tri_solve`, `rocsolver/lu_solve_ffi.cc`).** Whole-matrix LU
@@ -208,7 +208,7 @@ more than $2^{31}$ bytes, `distrib_la.local_lu` routes to rocSOLVER `getrf` +
 a 64-bit-offset blocked rocBLAS triangular solve to avoid rocBLAS's unblocked
 offset defect, with queried workspace + pivot buffer exposed as an explicit
 `uint8` FFI result (ABI 14, `lrx_rocsolver_lu_workspace_bytes`). Gate:
-`tests/test_rocsolver_lu_gate.py`. Above device room, `distributed` uses the
+`tests/gates/test_rocsolver_lu_gate.py`. Above device room, `distributed` uses the
 face-distributed `native2d` owner (blocked partial-pivot LU).
 
 **CUDA twin.** Local eigensolves and LU solves use jaxlib's cuSOLVER
@@ -226,7 +226,7 @@ shifted, reflected capacity eigensolve goes through
 `lorrax_rocsolver_batched_eigh`. `lorrax_active_subspace_distributed_ortho`
 needs cuSOLVERMp's NCCL communicator (`active_ops.cc`, CUDA-only); on ROCm the
 JAX `psum` route serves it and native collectives refuse by
-`GATE subspace_native_collectives`. Gate: `tests/test_subspace_native_gate.py`.
+`GATE subspace_native_collectives`. Gate: `tests/gates/test_subspace_native_gate.py`.
 
 **CUDA twin.** The **same** `active_devsize.cc` / `active_dev_kernel.h` source,
 compiled with NVRTC using 4-warp FP64 DMMA (`mma.sync.m8n8k4` + `cp.async`) on

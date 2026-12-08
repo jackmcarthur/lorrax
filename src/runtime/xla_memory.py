@@ -78,7 +78,49 @@ from . import _FALSY_TOKENS as _ENV_FALSE
 _XLA_ALLOCATORS = ("default", "platform", "bfc", "cuda_async")
 
 
-def cuda_device_total_bytes(ordinal: int = 0) -> int | None:
+def _resolve_local_device_ordinal(ordinal: int | None = None, *,
+                                  visible_envs: tuple[str, ...] = ("CUDA_VISIBLE_DEVICES",)) -> int:
+    """Resolve this rank's local device ordinal in the process's visible device space.
+
+    Respects ``jax.local_devices()[0].local_hardware_id`` once the backend is
+    initialized (without forcing premature JAX init), and otherwise honors the
+    process visibility list + local-rank environment variables.
+    """
+    if ordinal is not None:
+        return int(ordinal)
+    import sys
+    bridge = sys.modules.get("jax._src.xla_bridge")
+    if bridge and getattr(bridge, "_backends", None):
+        try:
+            import jax
+            local = jax.local_devices()
+            if local and getattr(local[0], "platform", "cpu") != "cpu":
+                hw_id = getattr(local[0], "local_hardware_id", None)
+                if hw_id is not None:
+                    return int(hw_id)
+        except Exception:                                     # noqa: BLE001
+            pass
+    for env_name in visible_envs:
+        raw_vis = os.environ.get(env_name, "").strip()
+        if raw_vis:
+            entries = [e.strip() for e in raw_vis.split(",") if e.strip()]
+            if len(entries) == 1:
+                return 0
+            for var in ("SLURM_LOCALID", "OMPI_COMM_WORLD_LOCAL_RANK", "PMI_LOCAL_RANK", "LOCAL_RANK"):
+                val = os.environ.get(var, "").strip()
+                if val.isdigit():
+                    idx = int(val)
+                    if 0 <= idx < len(entries):
+                        return idx
+            return 0
+    for var in ("SLURM_LOCALID", "OMPI_COMM_WORLD_LOCAL_RANK", "PMI_LOCAL_RANK", "LOCAL_RANK"):
+        val = os.environ.get(var, "").strip()
+        if val.isdigit():
+            return int(val)
+    return 0
+
+
+def cuda_device_total_bytes(ordinal: int | None = None) -> int | None:
     """The device's total memory as XLA sizes its pool from it (libcuda
     ``cuDeviceTotalMem``; creates no context).  None where there is no
     CUDA driver.  The startup report checks ``bytes_limit`` against
@@ -88,7 +130,15 @@ def cuda_device_total_bytes(ordinal: int = 0) -> int | None:
         import ctypes
         cu = ctypes.CDLL("libcuda.so.1")
         dev, total = ctypes.c_int(), ctypes.c_size_t()
-        if (cu.cuInit(0) or cu.cuDeviceGet(ctypes.byref(dev), int(ordinal))
+        if cu.cuInit(0):
+            return None
+        ord_val = _resolve_local_device_ordinal(ordinal, visible_envs=("CUDA_VISIBLE_DEVICES",))
+        if ordinal is None:
+            count = ctypes.c_int()
+            if not cu.cuDeviceGetCount(ctypes.byref(count)) and count.value > 0:
+                if ord_val < 0 or ord_val >= count.value:
+                    ord_val = ord_val % count.value
+        if (cu.cuDeviceGet(ctypes.byref(dev), ord_val)
                 or cu.cuDeviceTotalMem_v2(ctypes.byref(total), dev)):
             return None
         return int(total.value)
@@ -96,7 +146,7 @@ def cuda_device_total_bytes(ordinal: int = 0) -> int | None:
         return None
 
 
-def _kfd_device_total_bytes(ordinal: int = 0) -> int | None:
+def _kfd_device_total_bytes(ordinal: int | None = None) -> int | None:
     """The ``ordinal``-th visible GPU's local memory from the KFD topology
     (``/sys/class/kfd/kfd/topology/nodes/<n>/mem_banks/0/properties``
     ``size_in_bytes``), before any HIP runtime exists.  GPU nodes are the
@@ -116,7 +166,11 @@ def _kfd_device_total_bytes(ordinal: int = 0) -> int | None:
         if visible:
             idx = [int(v) for v in visible.split(",")]
             nodes = [nodes[i] for i in idx]
-        bank = os.path.join(nodes[int(ordinal)], "mem_banks", "0", "properties")
+        ord_val = _resolve_local_device_ordinal(
+            ordinal, visible_envs=("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"))
+        if ordinal is None and nodes and (ord_val < 0 or ord_val >= len(nodes)):
+            ord_val = ord_val % len(nodes)
+        bank = os.path.join(nodes[ord_val], "mem_banks", "0", "properties")
         with open(bank, encoding="utf-8") as fh:
             props = dict(line.split()[:2] for line in fh if len(line.split()) >= 2)
         return int(props["size_in_bytes"]) or None
@@ -124,7 +178,7 @@ def _kfd_device_total_bytes(ordinal: int = 0) -> int | None:
         return None
 
 
-def hip_device_total_bytes(ordinal: int = 0) -> int | None:
+def hip_device_total_bytes(ordinal: int | None = None) -> int | None:
     """The device's total memory from the HIP runtime the ROCm PJRT plugin
     already mapped (``hipDeviceTotalMem``).  Where no ``libamdhip64`` is
     mapped into this process yet (before the ROCm client exists, when the
@@ -141,8 +195,15 @@ def hip_device_total_bytes(ordinal: int = 0) -> int | None:
         if not paths:
             return _kfd_device_total_bytes(ordinal)
         hip = ctypes.CDLL(paths[0], mode=os.RTLD_NOLOAD | os.RTLD_GLOBAL)
+        ord_val = _resolve_local_device_ordinal(
+            ordinal, visible_envs=("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"))
+        if ordinal is None:
+            count = ctypes.c_int()
+            if hasattr(hip, "hipGetDeviceCount") and not hip.hipGetDeviceCount(ctypes.byref(count)):
+                if count.value > 0 and (ord_val < 0 or ord_val >= count.value):
+                    ord_val = ord_val % count.value
         total = ctypes.c_size_t()
-        if hip.hipDeviceTotalMem(ctypes.byref(total), ctypes.c_int(int(ordinal))):
+        if hip.hipDeviceTotalMem(ctypes.byref(total), ctypes.c_int(ord_val)):
             return None
         return int(total.value) or None
     except Exception:                                         # noqa: BLE001
@@ -170,7 +231,7 @@ def _process_gpu_leg():
     return process_accelerator_leg()
 
 
-def device_total_bytes(ordinal: int = 0) -> int | None:
+def device_total_bytes(ordinal: int | None = None) -> int | None:
     """The card's total memory through this process's leg's
     ``device_memory_api`` (:data:`lxkit.LEGS`); None on CPU, on a leg that
     declares no reader, or where the reader cannot answer (it says why in its
@@ -183,7 +244,7 @@ def device_total_bytes(ordinal: int = 0) -> int | None:
     return reader(ordinal) if reader is not None else None
 
 
-def outside_pool_bytes(ordinal: int = 0) -> int | None:
+def outside_pool_bytes(ordinal: int | None = None) -> int | None:
     """Device bytes this process holds outside the XLA pool, through this
     process's leg's ``outside_pool_api`` (:data:`lxkit.LEGS`): the default
     mempool on CUDA (:func:`_cuda_outside_pool_bytes`), the BFC arena on ROCm
@@ -197,7 +258,7 @@ def outside_pool_bytes(ordinal: int = 0) -> int | None:
     return reader(ordinal) if reader is not None else None
 
 
-def _cuda_outside_pool_bytes(ordinal: int = 0) -> int | None:
+def _cuda_outside_pool_bytes(ordinal: int | None = None) -> int | None:
     """Device bytes this process holds outside the default mempool:
     ``total - free - reserved`` (the CUDA context and modules, NCCL and
     library communicators, cuFFT plans, raw ``cudaMalloc`` workspaces).
@@ -209,6 +270,7 @@ def _cuda_outside_pool_bytes(ordinal: int = 0) -> int | None:
     """
     import ctypes
     import threading
+    ord_val = _resolve_local_device_ordinal(ordinal, visible_envs=("CUDA_VISIBLE_DEVICES",))
     out: list = []
 
     def read():
@@ -216,7 +278,15 @@ def _cuda_outside_pool_bytes(ordinal: int = 0) -> int | None:
             cu = ctypes.CDLL("libcuda.so.1")
             dev, ctx, pool = ctypes.c_int(), ctypes.c_void_p(), ctypes.c_void_p()
             flags, active = ctypes.c_uint(), ctypes.c_int()
-            if (cu.cuInit(0) or cu.cuDeviceGet(ctypes.byref(dev), int(ordinal))
+            if cu.cuInit(0):
+                return
+            eff_ord = ord_val
+            if ordinal is None:
+                count = ctypes.c_int()
+                if not cu.cuDeviceGetCount(ctypes.byref(count)) and count.value > 0:
+                    if eff_ord < 0 or eff_ord >= count.value:
+                        eff_ord = eff_ord % count.value
+            if (cu.cuDeviceGet(ctypes.byref(dev), eff_ord)
                     or cu.cuDevicePrimaryCtxGetState(dev, ctypes.byref(flags),
                                                      ctypes.byref(active))
                     or not active.value
@@ -289,7 +359,7 @@ def _local_device_with_hardware_id(ordinal: int):
                  if int(getattr(d, "local_hardware_id", 0) or 0) == int(ordinal)), None)
 
 
-def _hip_outside_arena_bytes(ordinal: int = 0) -> int | None:
+def _hip_outside_arena_bytes(ordinal: int | None = None) -> int | None:
     """Device bytes outside the XLA arena on ROCm: ``total - free - pool``,
     with ``pool`` the BFC arena's ``pool_bytes`` (the bytes it holds from the
     device, preallocated or grown), read before and after the free-memory
@@ -298,11 +368,13 @@ def _hip_outside_arena_bytes(ordinal: int = 0) -> int | None:
     ``hipMalloc``.  None where the client keeps no arena accounting (the
     ``platform`` allocator) or no HIP runtime is mapped."""
     try:
-        device = _local_device_with_hardware_id(ordinal)
+        ord_val = _resolve_local_device_ordinal(
+            ordinal, visible_envs=("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"))
+        device = _local_device_with_hardware_id(ord_val)
         if device is None:
             return None
         before = (device.memory_stats() or {}).get("pool_bytes")
-        info = _hip_mem_info(ordinal)
+        info = _hip_mem_info(ord_val)
         after = (device.memory_stats() or {}).get("pool_bytes")
         if info is None or before is None or after is None:
             return None

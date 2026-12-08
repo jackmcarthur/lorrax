@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Callable, Mapping, Optional
@@ -66,8 +67,82 @@ from typing import Callable, Mapping, Optional
 __all__ = [
     "PlatformLeg", "LEGS", "HOST", "accelerator_legs", "leg_for_vendor", "leg_for_jax_platform",
     "leg_device_present", "process_accelerator_leg", "accelerator_leg_to_open_first",
-    "installed_plugin_names", "installed_plugin_leg", "startup_gpu_leg",
+    "installed_plugin_names", "installed_plugin_leg", "startup_gpu_leg", "detect_node_devices",
 ]
+
+
+def _parse_slurm_gpu_count(raw: str) -> Optional[int]:
+    """Parse Slurm GPU count specs (e.g. '4', '8', 'gpu:8', 'gpu:h100:8(x2)')."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    # Strip trailing parenthetical multiplier e.g. 'gpu:h100:8(x4)' -> 'gpu:h100:8'
+    head = text.split("(", 1)[0].strip()
+    tail = head.rsplit(":", 1)[-1].strip()
+    if tail.isdigit():
+        val = int(tail)
+        return val if val > 0 else None
+    return None
+
+
+def _parse_slurm_gpu_list(raw: str) -> Optional[int]:
+    """Parse Slurm comma-separated GPU ID lists (e.g. '0', '3', '0,1,2,3')."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    parts = [p.strip() for p in text.split(",") if p.strip()]
+    return len(parts) if parts else None
+
+
+def detect_node_devices(leg: Optional[PlatformLeg | str] = None, *,
+                        environ: Mapping[str, str] | None = None,
+                        default: Optional[int] = None) -> int:
+    """Detect GPU devices per node dynamically from Slurm / local devices, with leg fallback.
+
+    Stdlib-only: checks Slurm GPU environment variables first, then initialized
+    JAX local device count (> 1) on an accelerator backend and local
+    ``/dev/nvidia[0-9]+`` device nodes for CUDA without ever triggering
+    premature JAX backend initialization.
+    """
+    if isinstance(leg, str):
+        key_up = leg.upper()
+        if key_up == "CPU":
+            return 1
+        leg = globals().get("LEGS", {}).get(leg) or globals().get("LEGS", {}).get(key_up) or leg
+    if leg is not None and not isinstance(leg, str) and not getattr(leg, "accelerator", True):
+        return 1
+    env = os.environ if environ is None else environ
+    for var in ("SLURM_GPUS_ON_NODE", "SLURM_GPUS_PER_NODE"):
+        n = _parse_slurm_gpu_count(env.get(var, ""))
+        if n is not None and n > 0:
+            return n
+    for var in ("SLURM_JOB_GPUS", "SLURM_STEP_GPUS"):
+        n = _parse_slurm_gpu_list(env.get(var, ""))
+        if n is not None and n > 0:
+            return n
+    leg_key = leg.upper() if isinstance(leg, str) else (
+        getattr(leg, "key", "CUDA") if leg is not None else "CUDA")
+    if environ is None:
+        import sys
+        bridge = sys.modules.get("jax._src.xla_bridge")
+        if bridge and getattr(bridge, "_backends", None):
+            try:
+                import jax
+                local = jax.local_devices()
+                if len(local) > 1 and getattr(local[0], "platform", "cpu") != "cpu":
+                    return len(local)
+            except Exception:                                     # noqa: BLE001
+                pass
+        if leg_key == "CUDA":
+            devs = [p for p in glob.glob("/dev/nvidia[0-9]*")
+                    if re.fullmatch(r"/dev/nvidia\d+", p)]
+            if devs:
+                return len(devs)
+    if default is not None:
+        return int(default)
+    if leg is not None and not isinstance(leg, str):
+        return int(getattr(leg, "node_devices", 4 if leg_key == "CUDA" else 1))
+    return 4 if leg_key == "CUDA" else 1
 
 
 @dataclass(frozen=True)
@@ -207,7 +282,7 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
         # as a share of the limit (0.228 / 1.228), so the budget is the rule's until
         # the gate legs measure max(peak - priced) over passing stages.
         memory_reserve=0.18567,
-        node_devices=4,                  # Perlmutter GPU node: 4 A100
+        node_devices=4,                # Perlmutter default; memory.resolve() uses detect_node_devices()
         peak_reader="pool",
         second_context=(1.98e9, "the second cuSOLVERMp context (row-major grid: LU, potrf; "
                                 "eigh's is column-major): 1.65 GB/rank outside the pool, 2x2 "

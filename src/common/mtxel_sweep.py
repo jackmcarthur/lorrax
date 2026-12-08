@@ -136,7 +136,10 @@ from common import timing
 # deleted on 2026-09-02; this module now spells only the band-sphere
 # layout, still through the wfn_layout owner.
 from common.wfn_layout import band_sphere_spec
-from common.wfn_transforms import _box_kernel, _cached_jit, _sharding_key
+from common.wfn_transforms import (
+    CompactSphereTransform, _box_kernel, _cached_jit, _sharding_key,
+    active_sphere_transform, compact_sphere_context,
+)
 from runtime.padding import pad_axis
 
 
@@ -418,12 +421,22 @@ def local_potential_operator(
             f"{tuple(int(s) for s in V_r_j.shape)}")
 
     def op(psi_n, gvec, gmask, bidx, kvec, V_r_j):
-        # sphere → box.  ``_box_kernel`` is reused verbatim: it is pure
-        # jax, band sharding rides through (the gather is over the G
-        # axis, no cross-rank op), and its ngkmax zero-slot makes the
-        # sentinel index gather exact zero.
-        box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
-        psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm='ortho') * scale
+        del kvec
+        tx = active_sphere_transform(geom.fft_grid)
+        use_compact = (psi_n.dtype == jnp.complex128
+                       and tx is not None and not tx.is_full)
+        if use_compact:
+            box = tx.scatter_to_compact(psi_n, bidx)
+            psi_r = tx.plan_to_rbox(norm='ortho', mesh=geom.mesh)(box) * scale
+        elif psi_n.dtype == jnp.complex128:
+            from common.fourier_plan import LocalFourierPlan
+            box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
+            psi_r = LocalFourierPlan(
+                geom.fft_grid, (-3, -2, -1), sign=+1, norm='ortho',
+                mesh=geom.mesh)(box) * scale
+        else:
+            box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
+            psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm='ortho') * scale
         if vector:
             phi_r = jnp.zeros_like(psi_r)
             for i, (perm, phase) in enumerate(alpha_vertices):
@@ -431,13 +444,20 @@ def local_potential_operator(
                     psi_r, perm, phase, axis=2)
         else:
             phi_r = psi_r * V_r_j
-        phi_G = local_fftn3(phi_r, axes=(-3, -2, -1), norm='ortho') \
-            * (deltaV * fft_norm)
-        # box → sphere.  Advanced indexing on the three FFT axes only.
-        gx = gvec[:, 0]
-        gy = gvec[:, 1]
-        gz = gvec[:, 2]
-        out = phi_G[..., gx, gy, gz]
+        if use_compact:
+            phi_G = (tx.plan_to_gsphere(norm='ortho', mesh=geom.mesh)(phi_r)
+                     * (deltaV * fft_norm))
+            out = tx.gather_gvecs(phi_G, gvec[:, 0], gvec[:, 1], gvec[:, 2])
+        elif psi_n.dtype == jnp.complex128:
+            from common.fourier_plan import LocalFourierPlan
+            phi_G = LocalFourierPlan(
+                geom.fft_grid, (-3, -2, -1), sign=-1, norm='ortho',
+                mesh=geom.mesh)(phi_r) * (deltaV * fft_norm)
+            out = phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]]
+        else:
+            phi_G = local_fftn3(phi_r, axes=(-3, -2, -1), norm='ortho') \
+                * (deltaV * fft_norm)
+            out = phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]]
         return out * gmask[None, None, None, :].astype(out.dtype)
 
     # V(r) rides in as an OPERAND, not as a closed-over constant.  It is the
@@ -509,18 +529,40 @@ def four_current_potential_operator(
 
     def op(psi_n, gvec, gmask, bidx, kvec, V0, V1):
         del kvec
-        box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
-        psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm="ortho") * scale
+        tx = active_sphere_transform(geom.fft_grid)
+        use_compact = (psi_n.dtype == jnp.complex128
+                       and tx is not None and not tx.is_full)
+        if use_compact:
+            box = tx.scatter_to_compact(psi_n, bidx)
+            psi_r = tx.plan_to_rbox(norm="ortho", mesh=geom.mesh)(box) * scale
+        elif psi_n.dtype == jnp.complex128:
+            from common.fourier_plan import LocalFourierPlan
+            box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
+            psi_r = LocalFourierPlan(
+                geom.fft_grid, (-3, -2, -1), sign=+1, norm="ortho",
+                mesh=geom.mesh)(box) * scale
+        else:
+            box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
+            psi_r = local_ifftn3(box, axes=(-3, -2, -1), norm="ortho") * scale
         phi_scalar = psi_r * charge_mask * V0
         phi_vector = jnp.zeros_like(psi_r)
         for i, (perm, phase) in enumerate(alpha_vertices):
             phi_vector = phi_vector + V1[i] * gamma_apply(
                 psi_r, perm, phase, axis=2)
         # (component, k, band, spinor, x, y, z): one batched forward FFT.
-        phi_G = local_fftn3(jnp.stack((phi_scalar, phi_vector), axis=0),
-                            axes=(-3, -2, -1), norm="ortho") * fft_scale
-        gx, gy, gz = gvec[:, 0], gvec[:, 1], gvec[:, 2]
-        out = phi_G[..., gx, gy, gz]
+        stacked = jnp.stack((phi_scalar, phi_vector), axis=0)
+        if use_compact:
+            phi_G = tx.plan_to_gsphere(norm="ortho", mesh=geom.mesh)(stacked) * fft_scale
+            out = tx.gather_gvecs(phi_G, gvec[:, 0], gvec[:, 1], gvec[:, 2])
+        elif psi_n.dtype == jnp.complex128:
+            from common.fourier_plan import LocalFourierPlan
+            phi_G = LocalFourierPlan(
+                geom.fft_grid, (-3, -2, -1), sign=-1, norm="ortho",
+                mesh=geom.mesh)(stacked) * fft_scale
+            out = phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]]
+        else:
+            phi_G = local_fftn3(stacked, axes=(-3, -2, -1), norm="ortho") * fft_scale
+            out = phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]]
         out = jnp.moveaxis(out, 0, -1)
         return out * gmask[None, None, None, :, None].astype(out.dtype)
 
@@ -1728,6 +1770,13 @@ def sweep_matrix_elements(
     # The box index is the largest table here (nk·N_r int32, replicated —
     # 759 MiB at VI3 12x12) and only a transforming operator reads it.
     bidx_j = jnp.asarray(box_index, dtype=jnp.int32) if band else None
+    sphere_tx = None
+    if band:
+        tx_b = CompactSphereTransform.from_box_index(box_index, geom.fft_grid)
+        tx_g = CompactSphereTransform.from_gvecs_3d(gvecs, geom.fft_grid, mask=gmask)
+        sphere_tx = CompactSphereTransform.union(tx_b, tx_g)
+    sphere_key = (sphere_tx.cache_key
+                  if (sphere_tx is not None and not sphere_tx.is_full) else None)
     # The operator's runtime operands.  They are jit ARGUMENTS, so one
     # executable serves every value of them; anything the operator closes
     # over instead is a jaxpr constant and forces a lowering per value.
@@ -1769,9 +1818,11 @@ def sweep_matrix_elements(
          geom.fft_grid, tuple(plan), mesh, _sharding_key(psi)[1],
          None if bidx_j is None else tuple(bidx_j.shape),
          tuple((tuple(int(d) for d in c.shape), str(c.dtype))
-               for c in op_consts)),
+               for c in op_consts),
+         sphere_key),
         lambda: cuda_lhs_jit(mesh, _run))
-    blocks = fn(psi, gvecs_j, gmask_j, kvecs_j, bidx_j, *op_consts)
+    with compact_sphere_context(sphere_tx):
+        blocks = fn(psi, gvecs_j, gmask_j, kvecs_j, bidx_j, *op_consts)
     return blocks[0] if single else blocks
 
 

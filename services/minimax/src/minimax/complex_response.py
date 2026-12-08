@@ -81,13 +81,19 @@ def _project(lo, hi, pole, times, decay_rate=0., *, shared=None, tol=None, max_k
         return None
     a_scaled = a / scale
     rhs = (weight * inv_abs_f)[:, None] * np.column_stack((f, f * f))
-    # Fast QR + solve_triangular when well-conditioned; gelsd SVD fallback otherwise.
+    # Factor tall basis via economic QR. Estimate the true 1-norm reciprocal
+    # condition number of R via O(n^2) LAPACK ztrcon (unlike diag(R) ratio, this
+    # catches ill-conditioned triangular matrices like Kahan forms). For
+    # rcond > 1e-9 every singular value lies far above gelsd's 1e-14 cutoff, so
+    # solve_triangular and gelsd agree smoothly with no cliff; otherwise solve
+    # the compact n x n triangular system R x = Q^H rhs with gelsd SVD.
     q, r = la.qr(a_scaled, mode="economic", check_finite=False)
-    diag_r = np.abs(np.diag(r))
-    if diag_r.size and diag_r.max() > 0.0 and diag_r.min() > 1e-12 * diag_r.max():
-        coeff = la.solve_triangular(r, q.conj().T @ rhs, check_finite=False) / scale[:, None]
+    qtr = q.conj().T @ rhs
+    rcond, info = la.lapack.ztrcon(r, norm="1", uplo="U")
+    if info == 0 and rcond > 1.0e-9:
+        coeff = la.solve_triangular(r, qtr, check_finite=False) / scale[:, None]
     else:
-        coeff = la.lstsq(a_scaled, rhs, cond=1e-14, lapack_driver='gelsd',
+        coeff = la.lstsq(r, qtr, cond=1e-14, lapack_driver='gelsd',
                          check_finite=False)[0] / scale[:, None]
 
     mass = np.sum(np.abs(coeff), axis=0)
@@ -242,20 +248,19 @@ def _shared_times(lo, hi, poles, tol, previous=None, decay_rate=0., patience=Non
     return None
 
 
-#: A pencil source's acceptance stands when its declared singular-value error
-#: (``pencil.sigma_error``, in units of sigma_max) resolves the accepted count's
-#: smallest singular value to this relative accuracy; otherwise the reference
-#: decides that geometry. Fe V2 (device dilation, sigma_error 8 eps): the
-#: accepted counts' bounds are 2.5e-2 for group [0:22] (sigma_80/sigma_1 =
-#: 8.9e-15, nodes off by 4e-3) and <= 4.7e-5 for every other group (nodes
-#: within 3e-7 of the reference), pool logs rcgpu_ab4, rcgpu_ab6.
-_SOURCE_SIGMA_RTOL = 1e-3
+#: Relative singular-value threshold for skipping host pencil finalization.
+#: Set to ``0.0`` so any nonzero-error source (including GPU ``DevicePencils``
+#: with ``sigma_error = 8 eps``) always finalizes accepted geometries on
+#: deterministic CPU :func:`host_pencils` under pinned BLAS threads. That
+#: eliminates 1e-15 -> 1e-5 GPU perturbation amplification when ``s[n-1]/s[0]``
+#: sits near ``1e-12`` and guarantees bit-identical ``coefficient_mass``.
+_SOURCE_SIGMA_RTOL = 0.0
 
 
 def _resolved(pencil, s, n):
-    """True when the source resolves sigma_n of its accepted count n (see _SOURCE_SIGMA_RTOL)."""
+    """True only when ``pencil`` declares zero singular-value error (exact reference)."""
     error = getattr(pencil, "sigma_error", None)
-    return error is not None and error*s[0] <= _SOURCE_SIGMA_RTOL*s[n - 1]
+    return error is not None and error == 0.0 and error * s[0] <= _SOURCE_SIGMA_RTOL * s[n - 1]
 
 
 #: (padding, flattening) of the proposal geometries, scanned in order.

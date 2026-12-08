@@ -170,8 +170,8 @@ def _interband_program(mesh: Mesh, nb_logical: int, metal: bool = False):
 
     ax_x, ax_y = _mesh_xy(mesh)
 
-    def local(v, e_x, e_y, f_x, f_y, frequencies, scale, d_x, d_y, w_x, w_y,
-              moment):
+    def local(v, e_x, e_y, f_x, f_y, frequencies, scale, d_x, d_y, var_x, var_y,
+              q_v, w_x, w_y, moment):
         nx, ny = v.shape[-2:]
         ix = jax.lax.axis_index(ax_x) * nx + jnp.arange(nx)
         iy = jax.lax.axis_index(ax_y) * ny + jnp.arange(ny)
@@ -185,7 +185,9 @@ def _interband_program(mesh: Mesh, nb_logical: int, metal: bool = False):
         # Hall (antisymmetric) part here; exact multiplets leave entirely.
         share = intraband_pair_fraction(v, delta, d_x, d_y, w_x, w_y, moment,
                                         TOL_DEGENERACY_RY,
-                                        f_diff=occupation if metal else None)
+                                        f_diff=occupation if metal else None,
+                                        var_bra=var_x, var_ket=var_y,
+                                        q_v_override=q_v)
         exact = jnp.abs(delta) < TOL_DEGENERACY_RY
         jet = offdiag & ~exact
         regular = jnp.where(jet, 1.0 - share, 0.0)
@@ -227,7 +229,7 @@ def _interband_program(mesh: Mesh, nb_logical: int, metal: bool = False):
         in_specs=(P(None,None,"x","y"), P(None,"x"), P(None,"y"),
                   P(None,"x"), P(None,"y"), P(None), P(),
                   P(None,None,"x"), P(None,None,"y"), P(None,"x"), P(None,"y"),
-                  P(None,None)),
+                  P(None,"x","y"), P(None,"x"), P(None,"y"), P(None,None)),
         out_specs=(P(None,None,None), P(None,None,None),
                    P(None,None,None)), check_vma=False))
 
@@ -266,12 +268,12 @@ def direct_photon_interband_tensors(velocity_cart, energies_kn_ry,
               ((np.imag(points) == 0) & (np.real(points) != 0))):
         raise ValueError("direct photon head samples must be causal or exactly static")
     v, e, f, w = _pad_head_band_manifold(v, e, f, w, mesh=mesh)
-    d_x, d_y, moment = pair_split.operands(v)
+    d_x, d_y, var_x, var_y, q_v, moment = pair_split.operands(v)
     # Match the incumbent S_ab normalization for its charge-charge block.
     scale = 2.0 / (cell_volume * nk_tot * nspin * nspinor_wfn)
     return _interband_program(mesh, int(nb_logical), bool(metal))(
         v, e, e, f, f, z, jnp.asarray(scale, dtype=jnp.complex128),
-        d_x, d_y, w, w, moment)
+        d_x, d_y, var_x, var_y, q_v, w, w, moment)
 
 
 @jax.jit

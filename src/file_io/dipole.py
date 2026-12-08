@@ -375,20 +375,27 @@ class DipoleSlabWriter:
                 f"DipoleSlabWriter: nb_rows={self.nb_rows} must lie in [1, {self.nb}]")
         self.mesh = mesh
         self._io = SlabIO(self.path, mode="w", mesh=mesh)
-        self._io.create_dataset(
-            DIPOLE_DATASET, shape=(3, self.nk, self.nb_rows, self.nb),
-            dtype=np.complex128)
+        try:
+            self._io.create_dataset(
+                DIPOLE_DATASET, shape=(3, self.nk, self.nb_rows, self.nb),
+                dtype=np.complex128)
+        except BaseException as exc:
+            self._io._backend._context_error = exc
+            self.close()
+            raise
         self._finalized = False
 
     def __enter__(self) -> "DipoleSlabWriter":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        if self._io is not None:
+            self._io._backend._context_error = exc
         self.close()
 
     def write_k_slab(self, velocity_kmajor, *, k_offset: int,
                      sync: bool = False) -> None:
-        """Write a contiguous full-BZ k-slab ``(nk_slab, 3, >=nb_rows, >=nb)`` at ``k_offset``."""
+        """Write a contiguous k-slab ``(nk_slab, 3, >=nb_rows, >=nb)`` at ``k_offset``."""
         import jax
 
         k0 = int(k_offset)
@@ -440,8 +447,8 @@ class DipoleSlabWriter:
 
     def close(self) -> None:
         if self._io is not None:
-            self._io.close()
-            self._io = None
+            io, self._io = self._io, None
+            io.close()
 
 
 def energy_extent(h5) -> tuple[int, ...] | None:

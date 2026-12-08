@@ -52,6 +52,9 @@ struct LorraxCusolverMpCtx {
     size_t h_workspace_bytes = 0;
     int*   d_info            = nullptr;
 
+    // Guards mutable workspace, stream submission, and lazy handle state on this ctx.
+    mutable std::mutex ws_mu;
+
     // Lazily initialised cuBLASMp handle + grid sharing nccl_comm and stream.
     cublasMpHandle_t cublasmp_handle   = nullptr;
     cublasHandle_t   local_blas_handle = nullptr;
@@ -68,6 +71,13 @@ struct LorraxCusolverMpCtx {
 // (2 GiB; keeps stable addresses for NCCL VMM window caching without pinning
 // multi-GB memory permanently outside XLA's pool).
 inline constexpr size_t kMaxPersistentDeviceWorkspaceBytes = size_t(2) << 30;
+
+using CtxCleanupFn = void (*)(LorraxCusolverMpCtx*);
+void register_ctx_cleanup_hook(CtxCleanupFn fn);
+
+void ensure_workspace_locked(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need);
+bool try_ensure_device_workspace_locked(LorraxCusolverMpCtx* ctx, size_t d_need, void** d_out);
+bool release_device_workspace_locked(LorraxCusolverMpCtx* ctx);
 
 void ensure_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need);
 bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, void** d_out);
@@ -177,23 +187,29 @@ inline ::xla::ffi::Error resolve_ctx(int64_t ctx_key, const char* who,
     return ::xla::ffi::Error::Success();
 }
 
-inline ::xla::ffi::Error ensure_host_workspace(LorraxCusolverMpCtx* ctx, size_t h_need)
+inline ::xla::ffi::Error ensure_host_workspace_locked(LorraxCusolverMpCtx* ctx, size_t h_need)
 {
     try {
-        ensure_workspace(ctx, 0, h_need);
+        ensure_workspace_locked(ctx, 0, h_need);
     } catch (const std::exception& ex) {
         return ::xla::ffi::Error(::xla::ffi::ErrorCode::kResourceExhausted, ex.what());
     }
     return ::xla::ffi::Error::Success();
 }
 
-inline ::xla::ffi::Error acquire_device_workspace(
+inline ::xla::ffi::Error ensure_host_workspace(LorraxCusolverMpCtx* ctx, size_t h_need)
+{
+    std::lock_guard<std::mutex> lock(ctx->ws_mu);
+    return ensure_host_workspace_locked(ctx, h_need);
+}
+
+inline ::xla::ffi::Error acquire_device_workspace_locked(
     LorraxCusolverMpCtx* ctx, ::xla::ffi::ScratchAllocator& scratch,
     size_t total_bytes, const char* who, void** d_out)
 {
     *d_out = nullptr;
     if (total_bytes == 0) return ::xla::ffi::Error::Success();
-    if (!try_ensure_device_workspace(ctx, total_bytes, d_out)) {
+    if (!try_ensure_device_workspace_locked(ctx, total_bytes, d_out)) {
         auto ws_opt = scratch.Allocate(total_bytes);
         if (!ws_opt.has_value()) {
             std::ostringstream os;
@@ -206,8 +222,16 @@ inline ::xla::ffi::Error acquire_device_workspace(
     return ::xla::ffi::Error::Success();
 }
 
+inline ::xla::ffi::Error acquire_device_workspace(
+    LorraxCusolverMpCtx* ctx, ::xla::ffi::ScratchAllocator& scratch,
+    size_t total_bytes, const char* who, void** d_out)
+{
+    std::lock_guard<std::mutex> lock(ctx->ws_mu);
+    return acquire_device_workspace_locked(ctx, scratch, total_bytes, who, d_out);
+}
+
 // Acquire device workspace + 2*n_slots device int info buffer (zeroed on ctx->stream).
-inline ::xla::ffi::Error acquire_device_workspace_and_infos(
+inline ::xla::ffi::Error acquire_device_workspace_and_infos_locked(
     LorraxCusolverMpCtx* ctx, ::xla::ffi::ScratchAllocator& scratch,
     size_t d_ws, int64_t n_slots, const char* who,
     void** d_work_out, int** d_infos_out)
@@ -219,7 +243,7 @@ inline ::xla::ffi::Error acquire_device_workspace_and_infos(
     const size_t total = work_aligned + info_bytes;
     if (total == 0) return ::xla::ffi::Error::Success();
     void* dev_buf = nullptr;
-    if (auto err = acquire_device_workspace(ctx, scratch, total, who, &dev_buf); !err.success())
+    if (auto err = acquire_device_workspace_locked(ctx, scratch, total, who, &dev_buf); !err.success())
         return err;
     char* base = static_cast<char*>(dev_buf);
     if (d_ws > 0) *d_work_out = base;
@@ -230,6 +254,16 @@ inline ::xla::ffi::Error acquire_device_workspace_and_infos(
             return cuda_err("cudaMemsetAsync(d_infos)", st);
     }
     return ::xla::ffi::Error::Success();
+}
+
+inline ::xla::ffi::Error acquire_device_workspace_and_infos(
+    LorraxCusolverMpCtx* ctx, ::xla::ffi::ScratchAllocator& scratch,
+    size_t d_ws, int64_t n_slots, const char* who,
+    void** d_work_out, int** d_infos_out)
+{
+    std::lock_guard<std::mutex> lock(ctx->ws_mu);
+    return acquire_device_workspace_and_infos_locked(
+        ctx, scratch, d_ws, n_slots, who, d_work_out, d_infos_out);
 }
 
 template <typename Fn>

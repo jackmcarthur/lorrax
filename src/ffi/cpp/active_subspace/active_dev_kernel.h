@@ -28,7 +28,7 @@ struct alignas(16) lz { double x, y; };
 #define LRX_CN 32          // output cols (k) per combine tile
 
 #ifndef LRX_AS_DMMA
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800) && !defined(__HIP_PLATFORM_AMD__)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900) && !defined(__HIP_PLATFORM_AMD__)
 #define LRX_AS_DMMA 1
 #else
 #define LRX_AS_DMMA 0

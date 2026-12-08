@@ -210,6 +210,19 @@ static bool ensure_staging(void** slot, std::atomic<size_t>* capacity,
 
 static constexpr size_t kMaxRetainedPinnedStaging = size_t{64} << 20;
 
+void wait_writer_idle(PhdfCtx* ctx)
+{
+    if (!ctx) return;
+    if (ctx->writer_thread.joinable() &&
+        ctx->writer_thread.get_id() == std::this_thread::get_id()) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(ctx->queue_mu);
+    ctx->idle_cv.wait(lk, [ctx] {
+        return !ctx->worker_busy && ctx->task_queue.empty();
+    });
+}
+
 bool ensure_pinned(PhdfCtx* ctx, size_t need_bytes)
 {
 #if !LRX_LEG_DEVICE
@@ -226,7 +239,13 @@ bool ensure_pinned(PhdfCtx* ctx, size_t need_bytes)
         std::fflush(stderr);
         return false;
     }
+#else
+    // On device legs WriteDispatchImpl stages D2H from the XLA thread into
+    // ctx->pinned_buf; drain any in-flight/queued writer_thread job first so
+    // pinned_buf is never freed, reallocated, or overwritten under the worker.
+    wait_writer_idle(ctx);
 #endif
+    std::lock_guard<std::mutex> plk(ctx->pinned_mu);
     const size_t cap = ctx->pinned_capacity.load(std::memory_order_acquire);
     const size_t floor_bytes = std::max(need_bytes, kMaxRetainedPinnedStaging);
     if (cap > (size_t{256} << 20) && cap >= 4 * floor_bytes) {
@@ -240,7 +259,9 @@ bool ensure_pinned(PhdfCtx* ctx, size_t need_bytes)
 
 void settle_pinned_buf(PhdfCtx* ctx)
 {
-    if (!ctx || !ctx->pinned_buf) return;
+    if (!ctx) return;
+    std::lock_guard<std::mutex> plk(ctx->pinned_mu);
+    if (!ctx->pinned_buf) return;
     if (ctx->pinned_capacity.load(std::memory_order_acquire) <= kMaxRetainedPinnedStaging)
         return;
     staging_free(ctx->pinned_buf);
@@ -566,7 +587,20 @@ static PhdfCtx* open_ctx_impl(const std::string& path, int p, int q,
                 if (ctx->task_queue.empty()) return;
                 task = std::move(ctx->task_queue.front());
                 ctx->task_queue.pop_front();
+                ctx->worker_busy = true;
             }
+            struct IdleGuard {
+                PhdfCtx* c;
+                ~IdleGuard() {
+                    bool notify = false;
+                    {
+                        std::lock_guard<std::mutex> lk(c->queue_mu);
+                        c->worker_busy = false;
+                        notify = c->task_queue.empty();
+                    }
+                    if (notify) c->idle_cv.notify_all();
+                }
+            } idle_guard{ctx};
             try {
                 task();
             } catch (const std::exception& e) {

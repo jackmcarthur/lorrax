@@ -66,10 +66,18 @@ struct Api {
 inline const Api& api() {
     static const Api a = [] {
         Api r;
-        constexpr const char* kSoname = "librocblas.so.5";
-        void* h = dlopen(kSoname, RTLD_NOW | RTLD_NOLOAD);
+        static constexpr const char* kCandidates[] = {
+            "librocblas.so.5", "librocblas.so.4", "librocblas.so"};
+        void* h = nullptr;
+        const char* matched = kCandidates[0];
+        for (const char* cand : kCandidates) {
+            if ((h = dlopen(cand, RTLD_NOW | RTLD_NOLOAD)) != nullptr) {
+                matched = cand;
+                break;
+            }
+        }
         if (h == nullptr) {
-            r.err = std::string("GATE rocblas-mapped: ") + kSoname + " is not mapped in this "
+            r.err = "GATE rocblas-mapped: librocblas.so.5 (or librocblas.so) is not mapped in this "
                     "process; want the copy the JAX ROCm plugin maps (one ROCm per process); "
                     "fix: import jax with the rocm plugin before the first call";
             return r;
@@ -92,7 +100,7 @@ inline const Api& api() {
         LRX_BLAS_BIND(zscal, "rocblas_zscal");
 #undef LRX_BLAS_BIND
         if (!missing.empty())
-            r.err = "GATE rocblas-symbols: dlsym found no " + missing + " in " + kSoname;
+            r.err = std::string("GATE rocblas-symbols: dlsym found no ") + missing + " in " + matched;
         return r;
     }();
     return a;

@@ -465,36 +465,38 @@ def htransform_window(input_file, kpts, *, n_val, n_cond, n_rmu, mesh_xy, n_rmu_
     params["centroids_file"] = absp(str(params["centroids_file"]))
     route = resolve_distrib_la_batched_route(params)
     wfn, sym = ht.setup_wfn_and_sym(absp(str(params["wfn_file"])), mesh_xy=mesh_xy)
-    receipts = []
-    wfn, sym, meta, _, basis, enk_sigma = ht.initialize_wfns(
-        input_file, params, _log, mesh_xy=mesh_xy, centroid_subset_idx=None, wfn_sym=(wfn, sym),
-        rank_record_fn=receipts.append, distrib_la_batched_route=route)
-    nval_in = int(params["nval"])
-    if n_rmu_pad is None:
-        from runtime.padding import padded_mu_extent
-        n_rmu_pad = int(padded_mu_extent(n_rmu,mesh_xy))
-    if nval_in < int(n_val):
-        raise ValueError(f"GATE bsemat_finite_q_window: the deck's nval {nval_in} < n_val {n_val}; the "
-                         "htransform window must hold the BSE valence bands")
-    _, b_max, _ = resolve_conduction_window(
-        enk_sigma, nb_window=int(basis.ctilde.shape[1]), nval_in=nval_in, n_cond=int(n_cond),
-        tol_ry=DEGENERACY_TOL_RY, mode=DEFAULT_MODE, input_file=input_file, log_fn=_log)
-    bundle = compute_wfns_fi(
-        ctilde=basis.ctilde, B_at_mu=basis.basis_at_nodes, enk_sigma=enk_sigma,
-        kgrid_co=(int(meta.nkx), int(meta.nky), int(meta.nkz)),
-        band_window_fi=(nval_in - int(n_val), b_max), mesh_xy=mesh_xy,
-        q_list=np.asarray(kpts, dtype=np.float64),
-        n_mu_out=int(n_rmu_pad),
-        batch_size=int(params.get("wfn_fi_q_chunk", 0)),
-        use_low_mem_eigh=linalg_resolution(params).layout == "distributed", log_fn=_log,
-        htransform_quality_record_fn=receipts.append)
-    rep = _j(mesh_xy, (), _id_op)
-    psi, enk = bundle.psi_rmu_Y, np.asarray(rep(bundle.enk_full))
-    if int(bundle.n_mu_logical) != int(n_rmu):
-        raise ValueError(f"GATE bsemat_finite_q_basis: the htransform fitted ψ at {psi.shape[-1]} "
-                         f"centroids, the restart stores μ = {n_rmu} (a downfolded bundle needs its "
-                         "parent's table)")
-    wfn.close()
+    try:
+        receipts = []
+        wfn, sym, meta, _, basis, enk_sigma = ht.initialize_wfns(
+            input_file, params, _log, mesh_xy=mesh_xy, centroid_subset_idx=None, wfn_sym=(wfn, sym),
+            rank_record_fn=receipts.append, distrib_la_batched_route=route)
+        nval_in = int(params["nval"])
+        if n_rmu_pad is None:
+            from runtime.padding import padded_mu_extent
+            n_rmu_pad = int(padded_mu_extent(n_rmu,mesh_xy))
+        if nval_in < int(n_val):
+            raise ValueError(f"GATE bsemat_finite_q_window: the deck's nval {nval_in} < n_val {n_val}; the "
+                             "htransform window must hold the BSE valence bands")
+        _, b_max, _ = resolve_conduction_window(
+            enk_sigma, nb_window=int(basis.ctilde.shape[1]), nval_in=nval_in, n_cond=int(n_cond),
+            tol_ry=DEGENERACY_TOL_RY, mode=DEFAULT_MODE, input_file=input_file, log_fn=_log)
+        bundle = compute_wfns_fi(
+            ctilde=basis.ctilde, B_at_mu=basis.basis_at_nodes, enk_sigma=enk_sigma,
+            kgrid_co=(int(meta.nkx), int(meta.nky), int(meta.nkz)),
+            band_window_fi=(nval_in - int(n_val), b_max), mesh_xy=mesh_xy,
+            q_list=np.asarray(kpts, dtype=np.float64),
+            n_mu_out=int(n_rmu_pad),
+            batch_size=int(params.get("wfn_fi_q_chunk", 0)),
+            use_low_mem_eigh=linalg_resolution(params).layout == "distributed", log_fn=_log,
+            htransform_quality_record_fn=receipts.append)
+        rep = _j(mesh_xy, (), _id_op)
+        psi, enk = bundle.psi_rmu_Y, np.asarray(rep(bundle.enk_full))
+        if int(bundle.n_mu_logical) != int(n_rmu):
+            raise ValueError(f"GATE bsemat_finite_q_basis: the htransform fitted ψ at {psi.shape[-1]} "
+                             f"centroids, the restart stores μ = {n_rmu} (a downfolded bundle needs its "
+                             "parent's table)")
+    finally:
+        wfn.close()
     return psi, enk, receipts
 
 
@@ -1288,23 +1290,25 @@ def run_bsemat_exports(*, input_file, wfn_co, n_val, n_cond, outputs, rcond=A.RC
     except BaseException as exc:
         _stage(None, error=exc)
         raise
-    if all(o["mu_small"] is None for o in outputs):
-        ctx["V_flat"] = None                         # past the split only the downfold reads V
-        ctx["psi_win"] = None                        # likewise its unrotated band window
-    w1, t_shared = _stage_walls(), time.time() - t0
-    shared = {n: w1[f"bsemat.{n}"] - w0.get(f"bsemat.{n}", 0.0)
-              for n in SHARED_STAGES if f"bsemat.{n}" in w1}
-    summaries = []
-    for i, out in enumerate(outputs):
-        before = _stage_walls(("bsemat.output",))
-        s = _write_output(ctx, out, release=i == len(outputs) - 1)
-        after = _stage_walls(("bsemat.output",))
-        s["stages"] = {"shared": shared, "output": {n: after[n] - before.get(n, 0.0)
-                                                    for n in OUTPUT_STAGES if n in after}}
-        s["wall_shared_s"] = t_shared
-        s["wall_total_s"] = time.time() - t0
-        summaries.append(s)
-    ctx["wfn"].close()
+    try:
+        if all(o["mu_small"] is None for o in outputs):
+            ctx["V_flat"] = None                         # past the split only the downfold reads V
+            ctx["psi_win"] = None                        # likewise its unrotated band window
+        w1, t_shared = _stage_walls(), time.time() - t0
+        shared = {n: w1[f"bsemat.{n}"] - w0.get(f"bsemat.{n}", 0.0)
+                  for n in SHARED_STAGES if f"bsemat.{n}" in w1}
+        summaries = []
+        for i, out in enumerate(outputs):
+            before = _stage_walls(("bsemat.output",))
+            s = _write_output(ctx, out, release=i == len(outputs) - 1)
+            after = _stage_walls(("bsemat.output",))
+            s["stages"] = {"shared": shared, "output": {n: after[n] - before.get(n, 0.0)
+                                                        for n in OUTPUT_STAGES if n in after}}
+            s["wall_shared_s"] = t_shared
+            s["wall_total_s"] = time.time() - t0
+            summaries.append(s)
+    finally:
+        ctx["wfn"].close()
     return summaries
 
 
@@ -1372,8 +1376,11 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
                          "v(q+G1) that BerkeleyGW's kernel uses. fix: a deck with it false.")
     wfn_path = params["wfn_file"] if os.path.isabs(params["wfn_file"]) else os.path.join(
         os.path.dirname(os.path.abspath(input_file)), params["wfn_file"])
-    wfn = WfnLoader(wfn_path)
-    sym = wfn.symmetry()
+    from vcoul import CoulombGeometry
+    with WfnLoader(wfn_path) as wfn:
+        sym = wfn.symmetry()
+        wfn_fft_grid = tuple(int(x) for x in wfn.fft_grid)
+        bvec = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
     header = read_metadata(restart)
     # The deck's centroid rows on their lattice (the FFT grid for box cells):
     # the ζ columns are read on it and the gauge map samples the file there.
@@ -1381,8 +1388,8 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
                       else os.path.join(os.path.dirname(os.path.abspath(input_file)),
                                         params["centroids_file"]))
     _, cent_rows, cent_lattice, _ = read_centroid_table(
-        centroids_path, tuple(int(x) for x in wfn.fft_grid))
-    zeta_lattice = off_box_lattice(cent_lattice, wfn.fft_grid)
+        centroids_path, wfn_fft_grid)
+    zeta_lattice = off_box_lattice(cent_lattice, wfn_fft_grid)
 
     # ── 1. the bundle at full q ───────────────────────────────────────────
     data = load_bse_data_from_restart_sharded(
@@ -1477,8 +1484,6 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
          f"kernel q list of {len(q_list)} from the {q_src}); Ω = {omega:.4f} bohr³")
 
     # v(q + G₁) as V carries it: the point kernel of the head channel.
-    from vcoul import CoulombGeometry
-    bvec = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
     n_z = slab_shells(bvec) if sys_dim == 2 else 0
     ch = vc_lr_channels(q_full_L, bvec=bvec, sys_dim=sys_dim, n_z=n_z, head_fn=None)
     c0 = n_z if sys_dim == 2 else 0
@@ -1515,7 +1520,7 @@ def _export_context(*, input_file, wfn_co, n_val, n_cond, rcond, bgw_eps, use_ga
     eye = lambda: _identity_gauge(nk, nb, mesh_xy)
     gmap = lambda psi, wfile, rows, e: gauge_map(
         psi, wfn_co=wfile, k_rows=rows, bands_abs=bands_abs, centroid_rows=cent_rows,
-        centroid_lattice=cent_lattice, fft_grid=wfn.fft_grid, nv=n_val, enk_win=e,
+        centroid_lattice=cent_lattice, fft_grid=wfn_fft_grid, nv=n_val, enk_win=e,
         mesh_xy=mesh_xy)
     if use_gauge_map:
         U_file, gfig = gmap(psi_win, wfn_v, kv_rows, enk_win)

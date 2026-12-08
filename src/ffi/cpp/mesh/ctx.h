@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <vector>
 #include <mpi.h>
 
 namespace lorrax_ffi::mesh {
@@ -36,6 +37,38 @@ struct MeshCtx {
 inline std::mutex& host_collective_mutex() {
     static std::mutex m;
     return m;
+}
+
+using MeshCleanupFn = void (*)(MeshCtx*);
+
+inline std::mutex& mesh_cleanup_mu() {
+    static std::mutex m;
+    return m;
+}
+
+inline std::vector<MeshCleanupFn>& mesh_cleanup_hooks() {
+    static std::vector<MeshCleanupFn> hooks;
+    return hooks;
+}
+
+inline void register_mesh_cleanup_hook(MeshCleanupFn fn) {
+    if (fn == nullptr) return;
+    std::lock_guard<std::mutex> lk(mesh_cleanup_mu());
+    auto& hooks = mesh_cleanup_hooks();
+    for (MeshCleanupFn existing : hooks) {
+        if (existing == fn) return;
+    }
+    hooks.push_back(fn);
+}
+
+inline void run_mesh_cleanup_hooks(MeshCtx* ctx) {
+    if (ctx == nullptr) return;
+    std::vector<MeshCleanupFn> hooks;
+    {
+        std::lock_guard<std::mutex> lk(mesh_cleanup_mu());
+        hooks = mesh_cleanup_hooks();
+    }
+    for (MeshCleanupFn fn : hooks) fn(ctx);
 }
 
 }  // namespace lorrax_ffi::mesh

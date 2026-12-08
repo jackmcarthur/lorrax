@@ -61,7 +61,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "read_downfold_provenance": ("file_io.restart_bundle", "read_downfold_provenance"),
     "assert_restart_window_matches": ("file_io.restart_bundle", "assert_restart_window_matches"),
     "describe_coulomb_policy_match": ("file_io.restart_bundle", "describe_coulomb_policy_match"),
-    "describe_coulomb_policy_stamp": ("file_io.restart_bundle", "describe_coulomb_policy_stamp"),
     "read_coulomb_policy_from_h5": ("file_io.restart_bundle", "read_coulomb_policy_from_h5"),
     "read_restart_state_from_h5": ("file_io.restart_bundle", "read_restart_state_from_h5"),
     "read_munu_tensor_from_h5": ("file_io.restart_bundle", "read_munu_tensor_from_h5"),

@@ -145,9 +145,10 @@ def _photon_class_kernel(node):
 def _photon_head_class_kernel(mesh_xy, nk_tot, wfns_left, wfns_right):
     """``jit``: the q -> 0 head diagnostic of one Lorentz class (``sigma_freq_debug_output``).
 
-    The head is a pointwise product on the unfolded full-k Green
-    (``cohsex_sigma.make_lorentz_q0_product``), so this debug path alone builds
-    the class's whole parent Green and projects every band.
+    The head is a pointwise product in ``k`` at ``q = 0``
+    (``cohsex_sigma.make_lorentz_q0_product``), so this debug path evaluates it
+    directly on the class's irreducible parent Green (``N_kir``) and projects
+    every band without unfolding to the full Brillouin zone.
     """
     from ffi import ffi_dial_key
     from common.contract_bands import contract_bands_block_reshard
@@ -168,18 +169,14 @@ def _photon_head_class_kernel(mesh_xy, nk_tot, wfns_left, wfns_right):
         g_plan = gemm_plan(mesh_xy, m=shapes[0][2]*shapes[0][3], k=shapes[0][1],
             n=shapes[1][2]*shapes[1][3], nq=shapes[0][0], dtype=jnp.complex128, layout=layout)
         head_product = make_lorentz_q0_product(nk_tot)
-        rows = jnp.asarray(np.asarray(plans[0].parent_full_rows))
 
         @jax.jit
         def head_class(left, right, weights, factor, head_interaction, head_vertices):
             weights = plans[0].parent_rows(weights)
             green = build_G_parents(left.psi_mun, right.psi_nmu, phases=jnp.real(weights),
                                     layout=layout, gemm=g_plan, k_unfold_plan=plans[0])
-            G = plans[0].unfold_operator(green.G, operator_transpose=green.partner(),
-                                         right_plan=plans[1])
-            head_sigma = head_product(G, head_interaction, factor, head_vertices)
-            return project(left.projection_faces()[0], jnp.take(head_sigma, rows, axis=0),
-                           right.projection_faces()[1])
+            head_sigma = head_product(green.G, head_interaction, factor, head_vertices)
+            return project(left.projection_faces()[0], head_sigma, right.projection_faces()[1])
         # The entry keeps the plans alive, so their ids in the key cannot be reused.
         hit = _photon_sigma_kernel_cache[key] = (plans, head_class)
     return hit[1]

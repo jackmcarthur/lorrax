@@ -61,17 +61,29 @@ static ffi::Error EighImpl(
     LorraxCusolverMpCtx* ctx,
     const T* d_A, T* d_operand, mp::RealOf_t<T>* d_W, T* d_Q)
 {
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     const bool prof = profile_enabled();
-    cudaEvent_t ev[6];
+    struct EventGuard {
+        cudaEvent_t ev[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        ~EventGuard() {
+            for (cudaEvent_t& e : ev) {
+                if (e != nullptr) {
+                    (void)cudaEventDestroy(e);
+                    e = nullptr;
+                }
+            }
+        }
+    } prof_ev;
     if (prof) {
-        for (int i = 0; i < 6; ++i) LORRAX_GPU_CHECK(cudaEventCreate(&ev[i]));
-        LORRAX_GPU_CHECK(cudaEventRecord(ev[0], ctx->stream));
+        for (int i = 0; i < 6; ++i) LORRAX_GPU_CHECK(cudaEventCreate(&prof_ev.ev[i]));
+        LORRAX_GPU_CHECK(cudaEventRecord(prof_ev.ev[0], ctx->stream));
     }
 
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
-    if (prof) LORRAX_GPU_CHECK(cudaEventRecord(ev[1], ctx->stream));
+    if (prof) LORRAX_GPU_CHECK(cudaEventRecord(prof_ev.ev[1], ctx->stream));
 
     const int64_t llda = (n + ctx->p - 1) / ctx->p;
+    const int64_t lldc = (n + ctx->q - 1) / ctx->q;
     const char jobz = compute_evecs ? 'V' : 'N';
     const MpPlan* plan = nullptr;
     if (const int rc = get_eigh_plan<T>(ctx, n, mb, nb, llda, jobz, d_A, d_W, d_Q, &plan)) {
@@ -80,26 +92,26 @@ static ffi::Error EighImpl(
                           std::to_string(rc));
     }
     if (prof) {
-        LORRAX_GPU_CHECK(cudaEventRecord(ev[2], ctx->stream));
-        LORRAX_GPU_CHECK(cudaEventRecord(ev[3], ctx->stream));
+        LORRAX_GPU_CHECK(cudaEventRecord(prof_ev.ev[2], ctx->stream));
+        LORRAX_GPU_CHECK(cudaEventRecord(prof_ev.ev[3], ctx->stream));
     }
 
     void* d_workspace = nullptr;
-    FFI_RETURN_IF_ERROR(acquire_device_workspace(
+    FFI_RETURN_IF_ERROR(acquire_device_workspace_locked(
         ctx, scratch, align256(plan->d_ws), "eigh", &d_workspace));
     if (static_cast<const void*>(d_operand) != static_cast<const void*>(d_A)) {
-        const size_t operand_bytes = size_t(n / ctx->p) * (n / ctx->q) * sizeof(T);
+        const size_t operand_bytes = static_cast<size_t>(llda) * static_cast<size_t>(lldc) * sizeof(T);
         LORRAX_GPU_CHECK(cudaMemcpyAsync(d_operand, d_A, operand_bytes,
                                          cudaMemcpyDeviceToDevice, ctx->stream));
     }
-    FFI_RETURN_IF_ERROR(ensure_host_workspace(ctx, plan->h_ws));
+    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, plan->h_ws));
     FFI_RETURN_IF_ERROR(reset_info(ctx));
 
     const cusolverStatus_t mp_st = mp::Syevd<T>(
         ctx->handle, jobz, CUBLAS_FILL_MODE_LOWER, n,
         d_operand, 1, 1, plan->desc[0], d_W, d_Q, 1, 1, plan->desc[1],
         d_workspace, plan->d_ws, ctx->h_workspace, plan->h_ws, ctx->d_info);
-    if (prof) LORRAX_GPU_CHECK(cudaEventRecord(ev[4], ctx->stream));
+    if (prof) LORRAX_GPU_CHECK(cudaEventRecord(prof_ev.ev[4], ctx->stream));
     if (mp_st != CUSOLVER_STATUS_SUCCESS)
         return ffi::Error(ffi::ErrorCode::kInternal,
                           "cusolverMpSyevd failed: status=" + std::to_string(int(mp_st)));
@@ -109,10 +121,10 @@ static ffi::Error EighImpl(
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(xla_stream, ctx->stream, ctx->ev_ctx_out));
 
     if (prof) {
-        LORRAX_GPU_CHECK(cudaEventRecord(ev[5], ctx->stream));
-        LORRAX_GPU_CHECK(cudaEventSynchronize(ev[5]));
+        LORRAX_GPU_CHECK(cudaEventRecord(prof_ev.ev[5], ctx->stream));
+        LORRAX_GPU_CHECK(cudaEventSynchronize(prof_ev.ev[5]));
         float ts[5];
-        for (int i = 0; i < 5; ++i) cudaEventElapsedTime(&ts[i], ev[i], ev[i + 1]);
+        for (int i = 0; i < 5; ++i) cudaEventElapsedTime(&ts[i], prof_ev.ev[i], prof_ev.ev[i + 1]);
         if (ctx->rank == 0) {
             std::fprintf(stderr,
                 "[lorrax.ffi.prof] eigh n=%ld mb=%ld nb=%ld  "
@@ -121,7 +133,6 @@ static ffi::Error EighImpl(
                 (long)n, (long)mb, (long)nb, ts[0], ts[1], ts[2], ts[3], ts[4],
                 ts[0] + ts[1] + ts[2] + ts[3] + ts[4]);
         }
-        for (int i = 0; i < 6; ++i) cudaEventDestroy(ev[i]);
     }
     return ffi::Error::Success();
 }
@@ -178,6 +189,7 @@ static ffi::Error BatchedEighImpl(
                           "batched_eigh: mb == nb must divide n / p");
     if (nq == 0) return ffi::Error::Success();
 
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
     FFI_RETURN_IF_ERROR(ensure_local_blas(ctx));
 
@@ -193,13 +205,13 @@ static ffi::Error BatchedEighImpl(
     const size_t tile_bytes = static_cast<size_t>(tile_elems) * sizeof(T);
     const size_t ws_aligned = align256(plan->d_ws);
     void* dev_buf = nullptr;
-    FFI_RETURN_IF_ERROR(acquire_device_workspace(
+    FFI_RETURN_IF_ERROR(acquire_device_workspace_locked(
         ctx, scratch, ws_aligned + tile_bytes, "batched_eigh", &dev_buf));
     void* d_workspace = plan->d_ws > 0 ? dev_buf : nullptr;
     T* d_A_col = reinterpret_cast<T*>(static_cast<char*>(dev_buf) + ws_aligned);
 
     const size_t h_ws_stride = align64(plan->h_ws);
-    FFI_RETURN_IF_ERROR(ensure_host_workspace(ctx, static_cast<size_t>(nq) * h_ws_stride));
+    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(nq) * h_ws_stride));
     FFI_RETURN_IF_ERROR(reset_infos(ctx, d_infos_out, nq));
 
     for (int64_t q = 0; q < nq; ++q) {
@@ -347,6 +359,7 @@ extern "C" int lrx_eigh_workspace_bytes_block(
     }
     using namespace lorrax_ffi::cusolvermp;
     auto* ctx = reinterpret_cast<LorraxCusolverMpCtx*>(ctx_handle);
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     if (ctx->p != ctx->q || n % ctx->p || n % ctx->q || mb < 1 || (n / ctx->p) % mb)
         return -2;
     const int64_t llda = n / ctx->p;

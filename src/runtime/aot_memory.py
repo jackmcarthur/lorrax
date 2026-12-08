@@ -61,7 +61,9 @@ again.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import ctypes
+import threading
 import weakref
 import functools
 import os
@@ -651,17 +653,76 @@ def compiled_new_bytes(compiled, *, extra: int = 0, platform: str | None = None)
     return int(aot_kernel_peak_bytes(compiled, platform=platform).resident_increment) + int(extra)
 
 
-# Weak-keyed executable and jit-wrapper caches for :func:`cached_compile` /
-# :func:`cached_jit` / :func:`compile_program` / :func:`compiled_price`:
-# compiling for memory pricing or repeated execution never wraps an already
-# lowerable callable in a second ``jax.jit`` and never discards an executable
-# that a subsequent pricing or execution call can reuse.
+# Bounded LRU jit-wrapper caches + weak-keyed executable cache for
+# :func:`cached_compile` / :func:`cached_jit` / :func:`compile_program` /
+# :func:`compiled_price`.
+#
+# ``jax.jit(fn)`` holds a strong reference back to ``fn`` (and for bound methods
+# to ``__self__``, for partials to ``fn.func``), so a ``WeakKeyDictionary``
+# mapping ``fn -> jax.jit(fn)`` pins ``fn`` via a rooted strong reference from
+# module globals and leaks closures/objects forever.  Bounded LRU caches cap
+# retained wrappers and purge evicted targets from ``_COMPILED_CACHE``.
 _COMPILED_CACHE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
-_JIT_WRAPPERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
-_BOUND_METHOD_WRAPPERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
-_PARTIAL_WRAPPERS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_COMPILED_CACHE_LOCK = threading.RLock()
+_WRAPPER_CACHE_MAX = 256
 _COMPILED_CACHE_PER_FN = 64
 _COMPILED_CACHE_STATS = {"hits": 0, "misses": 0}
+
+
+class _BoundedWrapperCache:
+    """Thread-safe bounded LRU wrapper cache that cleans ``_COMPILED_CACHE`` on eviction."""
+
+    def __init__(self, maxsize: int = _WRAPPER_CACHE_MAX):
+        self.maxsize = int(maxsize)
+        self._data: OrderedDict = OrderedDict()
+        self._lock = threading.RLock()
+
+    def get(self, key):
+        with self._lock:
+            val = self._data.get(key)
+            if val is not None:
+                self._data.move_to_end(key)
+            return val
+
+    def put(self, key, target):
+        evicted = []
+        with self._lock:
+            if key in self._data:
+                self._data.move_to_end(key)
+                return self._data[key]
+            self._data[key] = target
+            while len(self._data) > self.maxsize:
+                _, old = self._data.popitem(last=False)
+                evicted.append(old)
+        if evicted:
+            with _COMPILED_CACHE_LOCK:
+                for old in evicted:
+                    try:
+                        _COMPILED_CACHE.pop(old, None)
+                    except TypeError:
+                        pass
+        return target
+
+    def clear(self) -> None:
+        with self._lock:
+            targets = list(self._data.values())
+            self._data.clear()
+        if targets:
+            with _COMPILED_CACHE_LOCK:
+                for t in targets:
+                    try:
+                        _COMPILED_CACHE.pop(t, None)
+                    except TypeError:
+                        pass
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._data)
+
+
+_JIT_WRAPPERS = _BoundedWrapperCache(_WRAPPER_CACHE_MAX)
+_BOUND_METHOD_WRAPPERS = _BoundedWrapperCache(_WRAPPER_CACHE_MAX)
+_PARTIAL_WRAPPERS = _BoundedWrapperCache(_WRAPPER_CACHE_MAX)
 
 
 def _normalize_jit_kwargs(jit_kwargs: dict | None) -> tuple:
@@ -695,11 +756,11 @@ def _operand_signature(args, kwargs=None):
 
 
 def _lookup_jit_wrapper(fn, jit_kwargs: dict | None = None):
-    """Resolve or create a weakly-cached ``jax.jit`` wrapper for ``fn``.
+    """Resolve or create a bounded-LRU ``jax.jit`` wrapper for ``fn``.
 
-    Supports plain functions, bound methods (keyed weakly on ``__self__`` +
-    ``__func__`` so ephemeral bound-method objects still hit the cache), and
-    ``functools.partial`` (keyed weakly on ``fn.func`` + bound args/kwargs).
+    Supports plain functions, bound methods (keyed on ``(__self__, __func__)``
+    so ephemeral bound-method objects still hit the cache), and
+    ``functools.partial`` (keyed on ``fn.func`` + bound args/kwargs).
     """
     import functools
     import inspect
@@ -711,53 +772,51 @@ def _lookup_jit_wrapper(fn, jit_kwargs: dict | None = None):
     if hasattr(fn, "lower") and not opts:
         return fn
 
-    # Bound method: key weakly on instance so repeated `obj.method` lookups hit.
+    # Bound method: key on (instance, func, opt_key) so repeated `obj.method` lookups hit.
     if inspect.ismethod(fn):
         owner, func = fn.__self__, fn.__func__
-        subkey = (func, opt_key)
+        key = (owner, func, opt_key)
         try:
-            bucket = _BOUND_METHOD_WRAPPERS.get(owner)
-            if bucket is not None and subkey in bucket:
-                return bucket[subkey]
+            hit = _BOUND_METHOD_WRAPPERS.get(key)
+            if hit is not None:
+                return hit
             target = jax.jit(fn, **opts)
-            _BOUND_METHOD_WRAPPERS.setdefault(owner, {})[subkey] = target
-            return target
+            return _BOUND_METHOD_WRAPPERS.put(key, target)
         except TypeError:
             return jax.jit(fn, **opts)
 
-    # functools.partial: key weakly on underlying func + bound arguments.
+    # functools.partial: key on (underlying func, bound arguments, opt_key).
     if isinstance(fn, functools.partial):
         base = fn.func
         try:
             p_args = _operand_signature(fn.args, fn.keywords or None)
-            subkey = (p_args, opt_key)
-            bucket = _PARTIAL_WRAPPERS.get(base)
-            if bucket is not None and subkey in bucket:
-                return bucket[subkey]
+            key = (base, p_args, opt_key)
+            hit = _PARTIAL_WRAPPERS.get(key)
+            if hit is not None:
+                return hit
             target = jax.jit(fn, **opts)
-            _PARTIAL_WRAPPERS.setdefault(base, {})[subkey] = target
-            return target
+            return _PARTIAL_WRAPPERS.put(key, target)
         except TypeError:
             return jax.jit(fn, **opts)
 
+    key = (fn, opt_key)
     try:
-        bucket = _JIT_WRAPPERS.get(fn)
-        if bucket is not None and opt_key in bucket:
-            return bucket[opt_key]
+        hit = _JIT_WRAPPERS.get(key)
+        if hit is not None:
+            return hit
         target = jax.jit(fn, **opts)
-        _JIT_WRAPPERS.setdefault(fn, {})[opt_key] = target
-        return target
+        return _JIT_WRAPPERS.put(key, target)
     except TypeError:
         return jax.jit(fn, **opts)
 
 
 def cached_jit(fn, **jit_kwargs):
-    """Return a weakly-cached ``jax.jit(fn, **jit_kwargs)`` wrapper.
+    """Return a bounded-LRU ``jax.jit(fn, **jit_kwargs)`` wrapper.
 
     Reuses the same jitted wrapper across repeated call sites for functions,
-    bound methods, and ``functools.partial`` callables without leaking dead
-    closures or wrapping already-lowerable callables when no extra options are
-    requested.
+    bound methods, and ``functools.partial`` callables while evicting stale
+    wrappers (and their compiled executables) rather than pinning dead closures
+    unboundedly.
     """
     return _lookup_jit_wrapper(fn, jit_kwargs or None)
 
@@ -768,26 +827,29 @@ def cached_compile(fn, *args, **kwargs):
     If ``fn`` already exposes ``.lower`` (``jax.jit``, ``checked_program``,
     ``local_batch``), it is lowered directly instead of wrapping it in a fresh
     ``jax.jit(fn)``.  Plain functions, bound methods, and ``functools.partial``
-    callables are wrapped once via :func:`cached_jit` and weakly cached so the
-    cache never retains dead closures or executables.
+    callables are wrapped once via :func:`cached_jit` in bounded LRU caches so
+    ephemeral closures and executables cannot leak unboundedly.
     """
     target = _lookup_jit_wrapper(fn, None)
     try:
         sig = _operand_signature(args, kwargs)
-        bucket = _COMPILED_CACHE.get(target)
-        if bucket is not None and sig in bucket:
-            _COMPILED_CACHE_STATS["hits"] += 1
-            return bucket[sig]
+        with _COMPILED_CACHE_LOCK:
+            bucket = _COMPILED_CACHE.get(target)
+            if bucket is not None and sig in bucket:
+                _COMPILED_CACHE_STATS["hits"] += 1
+                return bucket[sig]
     except TypeError:
         sig = None
-    _COMPILED_CACHE_STATS["misses"] += 1
+    with _COMPILED_CACHE_LOCK:
+        _COMPILED_CACHE_STATS["misses"] += 1
     ex = target.lower(*args, **kwargs).compile()
     if sig is not None:
         try:
-            bucket = _COMPILED_CACHE.setdefault(target, {})
-            if len(bucket) >= _COMPILED_CACHE_PER_FN:
-                bucket.pop(next(iter(bucket)))
-            bucket[sig] = ex
+            with _COMPILED_CACHE_LOCK:
+                bucket = _COMPILED_CACHE.setdefault(target, {})
+                if len(bucket) >= _COMPILED_CACHE_PER_FN:
+                    bucket.pop(next(iter(bucket)))
+                bucket[sig] = ex
         except TypeError:
             pass
     return ex
@@ -806,26 +868,31 @@ def compile_program(fn, *args, jit_kwargs: dict | None = None, **kwargs):
 
 def compiled_cache_stats() -> dict:
     """Return cache hit/miss counts and live entry counts for :func:`cached_compile`."""
+    with _COMPILED_CACHE_LOCK:
+        hits = int(_COMPILED_CACHE_STATS["hits"])
+        misses = int(_COMPILED_CACHE_STATS["misses"])
+        executables = sum(len(b) for b in _COMPILED_CACHE.values())
     return {
-        "hits": int(_COMPILED_CACHE_STATS["hits"]),
-        "misses": int(_COMPILED_CACHE_STATS["misses"]),
-        "executables": sum(len(b) for b in _COMPILED_CACHE.values()),
+        "hits": hits,
+        "misses": misses,
+        "executables": executables,
         "jit_wrappers": (
-            sum(len(b) for b in _JIT_WRAPPERS.values())
-            + sum(len(b) for b in _BOUND_METHOD_WRAPPERS.values())
-            + sum(len(b) for b in _PARTIAL_WRAPPERS.values())
+            len(_JIT_WRAPPERS)
+            + len(_BOUND_METHOD_WRAPPERS)
+            + len(_PARTIAL_WRAPPERS)
         ),
     }
 
 
 def clear_compiled_cache() -> None:
-    """Clear the weak executable and jit-wrapper caches and reset counters."""
-    _COMPILED_CACHE.clear()
+    """Clear the executable and jit-wrapper caches and reset counters."""
     _JIT_WRAPPERS.clear()
     _BOUND_METHOD_WRAPPERS.clear()
     _PARTIAL_WRAPPERS.clear()
-    _COMPILED_CACHE_STATS["hits"] = 0
-    _COMPILED_CACHE_STATS["misses"] = 0
+    with _COMPILED_CACHE_LOCK:
+        _COMPILED_CACHE.clear()
+        _COMPILED_CACHE_STATS["hits"] = 0
+        _COMPILED_CACHE_STATS["misses"] = 0
 
 
 def compiled_price(fn=None, *abstract, ranks: int, face: bool, source: str,

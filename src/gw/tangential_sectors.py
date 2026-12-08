@@ -184,7 +184,7 @@ def construct_sector_poles(bank, meta, config, *, mesh_xy, output, print_fn=prin
     from common import timing
     from common.collectives import (device_put_process_local, gather_to_host,
                                     rank0_transaction)
-    from file_io.tangential_store import (validate_tangential_bank, _metadata, open_tangential_bank,
+    from file_io.tangential_store import (validate_tangential_bank, _metadata, RoundReader,
         read_line_panel_round,write_tangential_model,write_tangential_sector_manifest)
     from gw.tangential_local import batch_to_face,canonical_factors,carrier_history,face_rows,parent_rounds
     from gw.tangential_screening import _json
@@ -218,9 +218,9 @@ def construct_sector_poles(bank, meta, config, *, mesh_xy, output, print_fn=prin
                                      samples=range(line_lo,line_hi),cross=cross,q_ids=ids,
                                      partition_spec=spec)
 
-    def read_diagonal(family,ids,real,layout='face',retained=()):
+    def read_diagonal(reader,family,ids,real,layout='face',retained=()):
         # One sector's moments, dense samples and line panels for ``ids``.
-        with open_tangential_bank(bank['path'],mesh_xy=mesh_xy) as io:
+        with reader.phase() as io:
             exact=read_sector_round(io,meta,bank,header,ids,(family,family),
                 fields=('M0','M1','M2','M3'),retained=retained,execution=layout)
             refuse_nonfinite_moment(('CC','TT')[family],exact['M1'],real,mesh_xy=mesh_xy)
@@ -228,9 +228,9 @@ def construct_sector_poles(bank, meta, config, *, mesh_xy, output, print_fn=prin
             line=read_line(io,family,ids,layout)
         return samples,exact,line
 
-    def read_cross(ids,real,layout='face',retained=()):
+    def read_cross(reader,ids,real,layout='face',retained=()):
         # CT and TC at the dense samples, the CT moments and both families' cross panels.
-        with open_tangential_bank(bank['path'],mesh_xy=mesh_xy) as io:
+        with reader.phase() as io:
             ct=read_samples(io,(0,1),retained,ids,layout)
             tc=read_samples(io,(1,0),(*retained,*ct.values()),ids,layout)
             cm=read_sector_round(io,meta,bank,header,ids,(0,1),fields=('M0','M1','M2','M3'),
@@ -261,161 +261,165 @@ def construct_sector_poles(bank, meta, config, *, mesh_xy, output, print_fn=prin
             gram_min_relative=np.asarray(reduction['gram_min_relative'])[:real].tolist(),
             zero_policy=np.asarray(zero['zero_policy'])[:real].tolist()))
     staged_line=None
-    for ids,real,slots in parent_rounds(int(header['n_q_irr']),route['width']):
-        if execution=='face':
-            sectors,cross=staged_round(read_diagonal,read_cross,ids,real,meta,config,geometry,
-                mesh_xy=mesh_xy,sample_ids=dense_fit,receipt=diagonal_receipt,rows=execution_rows)
-            line="; ".join(f"{name} side {r['side']}, stages of {r['stage']}, eighs {'/'.join(r['eigh_routes'])}"
-                           for name,r in (('TT',sectors[1]['staged']),('CC',sectors[0]['staged']),('CT',cross['staged'])))
-            if line!=staged_line:
-                staged_line=line
-                log.debug(f"Tangential sector constructor: round of parents {ids[0]}..{ids[real-1]}: {line}")
-        else:
-            sectors=[];retained=[]
-            for family,name in enumerate(('CC','TT')):
-                with timing.section('spole.sector.'+name, announce=True):
-                    samples,exact,line=read_diagonal(family,ids,real,'local',tuple(retained))
-                    model=construct_diagonal_sector_round(samples,exact,meta,config,
-                        dict(geometry(family),ids=ids,real=real),mesh_xy=mesh_xy,retained=retained,line=line)
-                    del samples,exact,line
-                    sectors.append(model)
-                    retained.extend(jax.tree.leaves((model['model'],model['signed'],
-                        model['coefficients'],model['infinity'],tuple(s[1:] for s in model['states']))))
-                    diagonal_receipt(name,model,ids,real)
-            with timing.section('spole.sector.CT', announce=True):
-                samples,cm,line_cross=read_cross(ids,real,'local',tuple(retained))
-                cross=construct_cross_sector_round(sectors,samples,cm,meta,config,mesh_xy=mesh_xy,
-                    sample_ids=dense_fit,line_cross=line_cross,real=real)
-                del samples,cm,line_cross,retained
-        path=Path(output).with_name('sector_diagonal_receipt.json')
-        rank0_transaction(path,stage='sector.diagonal_receipt',
-            write=lambda:path.write_text(_json(dict(identity=bank['identity'],
-                status='DIAGONAL_SPANS_ONLY',rounds=receipts))+'\n'))
-        models=(sectors[0]['model'],sectors[1]['model'],*cross['models'])
-        treatment_policy=recipe.get('sector_pole_treatment')
-        treatment=None
-        treatment_masks=(models[0][2],models[1][2],models[2][2],models[3][2])
-        if treatment_policy is not None:
-            from gw.tangential_gates import tangential_treatment_mask
-            cc_mask,cc_row=tangential_treatment_mask(
-                models[0][1],models[0][2],ceiling_ry=treatment_policy['ceiling_ry'])
-            tt_mask,tt_row=tangential_treatment_mask(
-                models[1][1],models[1][2],ceiling_ry=treatment_policy['ceiling_ry'])
-            ct_common=(jnp.all(models[2][1]==models[3][1],axis=-1)
-                       &jnp.all(models[2][2]==models[3][2],axis=-1))
-            ct_mask,ct_row=tangential_treatment_mask(
-                models[2][1],models[2][2],ceiling_ry=treatment_policy['ceiling_ry'])
-            treatment=dict(CC=dict(cc_row,common_census=jnp.ones_like(ct_common)),
-                           TT=dict(tt_row,common_census=jnp.ones_like(ct_common)),
-                           CT=dict(ct_row,common_census=ct_common))
-            treatment_masks=(cc_mask,tt_mask,ct_mask,ct_mask)
-            for name in treatment:
-                if not bool(jnp.all(treatment[name]['common_census'][:real])):
-                    raise ValueError(f'GATE tangential_sector_treatment_census: sector={name}')
-                if not bool(jnp.all(treatment[name]['active_prefix'][:real])):
-                    raise ValueError(f'GATE tangential_sector_treatment_order: sector={name}')
-                if not bool(jnp.all(treatment[name]['retained_nonempty'][:real])):
-                    raise ValueError(
-                        f'GATE tangential_sector_treatment_empty: sector={name}')
-        signed=(tuple((s['signed'][0],s['signed'][0],*s['signed'][1:]) for s in sectors)
-                +(cross['signed'],))
-        budget=cross['budget']
-        # Every array this round holds beside its upstream: its sector and CT outputs (models,
-        # signed factors, vectors, diagnostics) and the treatment masks.
-        budget.retained_panels=tuple(a for a in jax.tree.leaves((sectors,cross,models,signed,treatment_masks))
-                                     if hasattr(a,'sharding'))
-        budget.live(())
-        # Each held tile is read, scored, and released before the next support.
-        held_rows={name:[] for name in ('CC','TT','CT')}
-        with timing.section('spole.sector.held', announce=True):
-            for name,endpoint_pair,model in zip(held_rows,((0,0),(1,1),(0,1)),signed):
-                with open_tangential_bank(bank['path'],mesh_xy=mesh_xy) as io:
-                    for sample_id in recipe['held_ids']:
-                        sample_id=int(sample_id)
-                        held=read_sector_round(io,meta,bank,header,ids,endpoint_pair,
-                                               sample_span=(sample_id,sample_id+1),execution="face" if is_face(model[0]) else "local")
-                        errors=sector_held_errors(model,held,_sample_point(recipe,sample_id),mesh_xy=mesh_xy)
-                        held_rows[name].append(dict(sample_id=sample_id,
-                            Wc=np.asarray(errors)[:real,0].tolist(),dWc_ds=np.asarray(errors)[:real,1].tolist()))
-                        del held
-        treatment_receipt=None
-        if treatment is not None:
-            treatment_receipt=dict(
-                policy=dict(treatment_policy),
-                scope='stored positive-pole models; held rows below score the pre-treatment signed fit',
-                sigma_accuracy='NOT_MEASURED_BY_CONSTRUCTOR',
-                sectors={name:{key:np.asarray(gather_to_host(value))[:real].tolist()
-                    for key,value in values.items()}
-                    for name,values in treatment.items()})
-        row_receipt=dict(parents=ids[:real],execution=execution,
-            mesh_shape=dict(mesh_xy.shape),held=held_rows,
-            held_scope='pre-treatment signed fit; not stored-model or Sigma accuracy',
-            pole_treatment=treatment_receipt,
-            CT_gram_min_relative=np.asarray(cross['diagnostics']['gram_min_relative'])[:real].tolist(),
-            CT_retained_metric_positive=np.asarray(cross['diagnostics']['retained_metric_positive'])[:real].tolist(),
-            CT_zero_policy=np.asarray(cross['zero']['zero_policy'])[:real].tolist(),
-            scalar_upper_passivity='NOT_APPLICABLE_SIGNED_V',
-            stability_scope='retained ordered H; exact full-space stability not established',
-            sigma_accuracy='NOT_MEASURED')
-        receipts.append(row_receipt)
-        # Stage each canonical parent once. One round of face factors is live;
-        # no all-parent factor stack or full photon operator is materialized.
-        with timing.section('spole.sector.write', announce=True):
-            ct_host_census=None
-            # One writer carrier per model (CC, TT, CT) held across rounds and
-            # maps (held_writer_width); CT_C and CT_T share the CT census.
-            writer_history=carrier_history(meta)
-            writer_capacity=getattr(meta,'tangential_rank_capacity',None)
-            writer_events=None if writer_capacity is None else writer_capacity.setdefault('_events',[])
-            for name,family,model,active_mask in zip(
-                    ('CC','TT','CT_C','CT_T'),(0,1,0,1),models,treatment_masks):
-                ambient=ledger.live_stages
-                if treatment_policy is None:
-                    treated_factor,treated_poles=model[:2]
-                else:
-                    local_factor_bytes=model[0].size*model[0].dtype.itemsize//mesh_xy.size
-                    local_pole_bytes=model[1].size*model[1].dtype.itemsize//mesh_xy.size
-                    treatment_stage=ledger.reserve(
-                        f'sector.treatment.{name}.{ids[0]}',
-                        resident_bytes_per_rank=local_factor_bytes+local_pole_bytes,
-                        workspace_bytes_per_rank=local_factor_bytes+local_pole_bytes,
-                        concurrent_with=ambient)
-                    ledger.live_stages=(*ambient,treatment_stage['stage'])
+    with RoundReader(bank['path'],mesh_xy=mesh_xy) as bank_reader:
+        for ids,real,slots in parent_rounds(int(header['n_q_irr']),route['width']):
+            if execution=='face':
+                sectors,cross=staged_round(
+                    lambda *a,**kw:read_diagonal(bank_reader,*a,**kw),
+                    lambda *a,**kw:read_cross(bank_reader,*a,**kw),
+                    ids,real,meta,config,geometry,
+                    mesh_xy=mesh_xy,sample_ids=dense_fit,receipt=diagonal_receipt,rows=execution_rows)
+                line="; ".join(f"{name} side {r['side']}, stages of {r['stage']}, eighs {'/'.join(r['eigh_routes'])}"
+                               for name,r in (('TT',sectors[1]['staged']),('CC',sectors[0]['staged']),('CT',cross['staged'])))
+                if line!=staged_line:
+                    staged_line=line
+                    log.debug(f"Tangential sector constructor: round of parents {ids[0]}..{ids[real-1]}: {line}")
+            else:
+                sectors=[];retained=[]
+                for family,name in enumerate(('CC','TT')):
+                    with timing.section('spole.sector.'+name, announce=True):
+                        samples,exact,line=read_diagonal(bank_reader,family,ids,real,'local',tuple(retained))
+                        model=construct_diagonal_sector_round(samples,exact,meta,config,
+                            dict(geometry(family),ids=ids,real=real),mesh_xy=mesh_xy,retained=retained,line=line)
+                        del samples,exact,line
+                        sectors.append(model)
+                        retained.extend(jax.tree.leaves((model['model'],model['signed'],
+                            model['coefficients'],model['infinity'],tuple(s[1:] for s in model['states']))))
+                        diagonal_receipt(name,model,ids,real)
+                with timing.section('spole.sector.CT', announce=True):
+                    samples,cm,line_cross=read_cross(bank_reader,ids,real,'local',tuple(retained))
+                    cross=construct_cross_sector_round(sectors,samples,cm,meta,config,mesh_xy=mesh_xy,
+                        sample_ids=dense_fit,line_cross=line_cross,real=real)
+                    del samples,cm,line_cross,retained
+            path=Path(output).with_name('sector_diagonal_receipt.json')
+            rank0_transaction(path,stage='sector.diagonal_receipt',
+                write=lambda:path.write_text(_json(dict(identity=bank['identity'],
+                    status='DIAGONAL_SPANS_ONLY',rounds=receipts))+'\n'))
+            models=(sectors[0]['model'],sectors[1]['model'],*cross['models'])
+            treatment_policy=recipe.get('sector_pole_treatment')
+            treatment=None
+            treatment_masks=(models[0][2],models[1][2],models[2][2],models[3][2])
+            if treatment_policy is not None:
+                from gw.tangential_gates import tangential_treatment_mask
+                cc_mask,cc_row=tangential_treatment_mask(
+                    models[0][1],models[0][2],ceiling_ry=treatment_policy['ceiling_ry'])
+                tt_mask,tt_row=tangential_treatment_mask(
+                    models[1][1],models[1][2],ceiling_ry=treatment_policy['ceiling_ry'])
+                ct_common=(jnp.all(models[2][1]==models[3][1],axis=-1)
+                           &jnp.all(models[2][2]==models[3][2],axis=-1))
+                ct_mask,ct_row=tangential_treatment_mask(
+                    models[2][1],models[2][2],ceiling_ry=treatment_policy['ceiling_ry'])
+                treatment=dict(CC=dict(cc_row,common_census=jnp.ones_like(ct_common)),
+                               TT=dict(tt_row,common_census=jnp.ones_like(ct_common)),
+                               CT=dict(ct_row,common_census=ct_common))
+                treatment_masks=(cc_mask,tt_mask,ct_mask,ct_mask)
+                for name in treatment:
+                    if not bool(jnp.all(treatment[name]['common_census'][:real])):
+                        raise ValueError(f'GATE tangential_sector_treatment_census: sector={name}')
+                    if not bool(jnp.all(treatment[name]['active_prefix'][:real])):
+                        raise ValueError(f'GATE tangential_sector_treatment_order: sector={name}')
+                    if not bool(jnp.all(treatment[name]['retained_nonempty'][:real])):
+                        raise ValueError(
+                            f'GATE tangential_sector_treatment_empty: sector={name}')
+            signed=(tuple((s['signed'][0],s['signed'][0],*s['signed'][1:]) for s in sectors)
+                    +(cross['signed'],))
+            budget=cross['budget']
+            # Every array this round holds beside its upstream: its sector and CT outputs (models,
+            # signed factors, vectors, diagnostics) and the treatment masks.
+            budget.retained_panels=tuple(a for a in jax.tree.leaves((sectors,cross,models,signed,treatment_masks))
+                                         if hasattr(a,'sharding'))
+            budget.live(())
+            # Each held tile is read, scored, and released before the next support.
+            held_rows={name:[] for name in ('CC','TT','CT')}
+            with timing.section('spole.sector.held', announce=True):
+                for name,endpoint_pair,model in zip(held_rows,((0,0),(1,1),(0,1)),signed):
+                    with bank_reader.phase() as io:
+                        for sample_id in recipe['held_ids']:
+                            sample_id=int(sample_id)
+                            held=read_sector_round(io,meta,bank,header,ids,endpoint_pair,
+                                                   sample_span=(sample_id,sample_id+1),execution="face" if is_face(model[0]) else "local")
+                            errors=sector_held_errors(model,held,_sample_point(recipe,sample_id),mesh_xy=mesh_xy)
+                            held_rows[name].append(dict(sample_id=sample_id,
+                                Wc=np.asarray(errors)[:real,0].tolist(),dWc_ds=np.asarray(errors)[:real,1].tolist()))
+                            del held
+            treatment_receipt=None
+            if treatment is not None:
+                treatment_receipt=dict(
+                    policy=dict(treatment_policy),
+                    scope='stored positive-pole models; held rows below score the pre-treatment signed fit',
+                    sigma_accuracy='NOT_MEASURED_BY_CONSTRUCTOR',
+                    sectors={name:{key:np.asarray(gather_to_host(value))[:real].tolist()
+                        for key,value in values.items()}
+                        for name,values in treatment.items()})
+            row_receipt=dict(parents=ids[:real],execution=execution,
+                mesh_shape=dict(mesh_xy.shape),held=held_rows,
+                held_scope='pre-treatment signed fit; not stored-model or Sigma accuracy',
+                pole_treatment=treatment_receipt,
+                CT_gram_min_relative=np.asarray(cross['diagnostics']['gram_min_relative'])[:real].tolist(),
+                CT_retained_metric_positive=np.asarray(cross['diagnostics']['retained_metric_positive'])[:real].tolist(),
+                CT_zero_policy=np.asarray(cross['zero']['zero_policy'])[:real].tolist(),
+                scalar_upper_passivity='NOT_APPLICABLE_SIGNED_V',
+                stability_scope='retained ordered H; exact full-space stability not established',
+                sigma_accuracy='NOT_MEASURED')
+            receipts.append(row_receipt)
+            # Stage each canonical parent once. One round of face factors is live;
+            # no all-parent factor stack or full photon operator is materialized.
+            with timing.section('spole.sector.write', announce=True):
+                ct_host_census=None
+                # One writer carrier per model (CC, TT, CT) held across rounds and
+                # maps (held_writer_width); CT_C and CT_T share the CT census.
+                writer_history=carrier_history(meta)
+                writer_capacity=getattr(meta,'tangential_rank_capacity',None)
+                writer_events=None if writer_capacity is None else writer_capacity.setdefault('_events',[])
+                for name,family,model,active_mask in zip(
+                        ('CC','TT','CT_C','CT_T'),(0,1,0,1),models,treatment_masks):
+                    ambient=ledger.live_stages
+                    if treatment_policy is None:
+                        treated_factor,treated_poles=model[:2]
+                    else:
+                        local_factor_bytes=model[0].size*model[0].dtype.itemsize//mesh_xy.size
+                        local_pole_bytes=model[1].size*model[1].dtype.itemsize//mesh_xy.size
+                        treatment_stage=ledger.reserve(
+                            f'sector.treatment.{name}.{ids[0]}',
+                            resident_bytes_per_rank=local_factor_bytes+local_pole_bytes,
+                            workspace_bytes_per_rank=local_factor_bytes+local_pole_bytes,
+                            concurrent_with=ambient)
+                        ledger.live_stages=(*ambient,treatment_stage['stage'])
+                        try:
+                            treated_factor=jnp.where(active_mask[:,None,:],model[0],0)
+                            treated_poles=jnp.where(active_mask,model[1],1)
+                        except Exception:
+                            ledger.live_stages=ambient
+                            raise
                     try:
-                        treated_factor=jnp.where(active_mask[:,None,:],model[0],0)
-                        treated_poles=jnp.where(active_mask,model[1],1)
-                    except Exception:
-                        ledger.live_stages=ambient
-                        raise
-                try:
-                    # CT_C and CT_T have one physical eigenproblem. Reuse the
-                    # exact host pole bytes and mask at the writer boundary;
-                    # their endpoint factors still travel independently.
-                    census=_host_sector_census(treated_poles,active_mask,mesh_xy,real,
-                        common=ct_host_census if name=='CT_T' else None,
-                        hold=(writer_history,('writer',name[:2]),writer_events))
-                    if name=='CT_C':
-                        ct_host_census=census
-                    poles,active,counts,width=census
-                    factor=face_rows(mesh_xy,tuple(range(real)),width)(treated_factor if is_face(treated_factor) else to_face(treated_factor))
-                    for q0,q1,slots in _contiguous_q_spans(ids,real):
-                        public=canonical_factors(mesh_xy,slots,components=3 if family else 1)(factor)
-                        filename=root/(name+'.h5') if sector_models is None else sector_models[name]
-                        store_header=write_tangential_model(filename,public,
-                            device_put_process_local(poles[list(slots),:width],NamedSharding(mesh_xy,P())),
-                            counts[list(slots)],q_span=(q0,q1),meta=meta,tables=bank['sector_tables'][family],
-                            recipe=recipe,receipts=dict(identity=bank['identity'],constructor=row_receipt),
-                            ordered=True,basis=bank['mu_bases'][family],sector=name)
-                        stores[name]=(str(filename) if sector_models is None else filename,store_header)
-                        del public
-                    del factor,treated_factor,treated_poles
-                finally:
-                    if treatment_policy is not None:
-                        ledger.live_stages=ambient
-        placed.extend(ids[:real])
-        budget.retained_panels=()
-        ledger.live_stages=upstream
-        del sectors,cross,models,signed
+                        # CT_C and CT_T have one physical eigenproblem. Reuse the
+                        # exact host pole bytes and mask at the writer boundary;
+                        # their endpoint factors still travel independently.
+                        census=_host_sector_census(treated_poles,active_mask,mesh_xy,real,
+                            common=ct_host_census if name=='CT_T' else None,
+                            hold=(writer_history,('writer',name[:2]),writer_events))
+                        if name=='CT_C':
+                            ct_host_census=census
+                        poles,active,counts,width=census
+                        factor=face_rows(mesh_xy,tuple(range(real)),width)(treated_factor if is_face(treated_factor) else to_face(treated_factor))
+                        for q0,q1,slots in _contiguous_q_spans(ids,real):
+                            public=canonical_factors(mesh_xy,slots,components=3 if family else 1)(factor)
+                            filename=root/(name+'.h5') if sector_models is None else sector_models[name]
+                            store_header=write_tangential_model(filename,public,
+                                device_put_process_local(poles[list(slots),:width],NamedSharding(mesh_xy,P())),
+                                counts[list(slots)],q_span=(q0,q1),meta=meta,tables=bank['sector_tables'][family],
+                                recipe=recipe,receipts=dict(identity=bank['identity'],constructor=row_receipt),
+                                ordered=True,basis=bank['mu_bases'][family],sector=name)
+                            stores[name]=(str(filename) if sector_models is None else filename,store_header)
+                            del public
+                        del factor,treated_factor,treated_poles
+                    finally:
+                        if treatment_policy is not None:
+                            ledger.live_stages=ambient
+            placed.extend(ids[:real])
+            budget.retained_panels=()
+            ledger.live_stages=upstream
+            del sectors,cross,models,signed
     ledger.live_stages=upstream
     if sorted(placed)!=list(range(header['n_q_irr'])):
         raise ValueError('GATE tangential_sector_rounds: each parent must be written once')

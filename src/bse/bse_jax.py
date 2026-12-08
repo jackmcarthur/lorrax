@@ -3,26 +3,10 @@ from __future__ import annotations
 
 import os
 
-# THE startup call (runtime module docstring) before any jax-collective
-# code: env defaults (x64), jax.distributed (the ring matvec uses
-# lax.psum/ppermute on the 2D mesh, which is silent-wrong if processes
-# don't agree on a shared distributed runtime), CPU fallback, the run's
-# clique-warmed square ('x','y') mesh, compile cache, rank-0 report.
-# MUST run before this module's own `import jax`.  ``create_mesh_2d()``
-# below returns this same startup mesh (plus the BSE-specific
-# process_allgather warm-up bse_ring_comm documents).
 from runtime import debug_print, initialize_communicator_stack
-RUNTIME = initialize_communicator_stack(print_fn=debug_print)
-
-import jax
 
 import common.timing as timing
-from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES
 from common.log import get_logger, record
-from common.preprocessing_output import (ScientificProductionReport,
-                                         manual_stage, stage_row)
-from common.report_blocks import Setting
-from common.scientific_output import policy
 from common.units import RYD_TO_EV
 from runtime.run_session import RunSession
 
@@ -30,19 +14,88 @@ from .bse_deck import (DeckError, Key, check_dipole_operator, check_fine_grid_ke
                        deck_source, eqp_file, key_of, note_extended_kernel, omega_count,
                        read_settings, refuse_retired_keys, refuse_retired_solver,
                        spin_kernel)
-from .bse_preconditioner import bgw_spin_kernel
-from .bse_ring_comm import create_mesh_2d, create_mesh_xy_from_flags
-from file_io.restart_bundle import (_find_restart_file)
-from .bse_io import write_eigenvectors_stream
-from .report_lines import (bse_results_lines, galerkin_rows, locality_rows,
-                           spectrum_rows, window_direct_gap)
 
 log = get_logger(__name__)
 
-#: The report's major-stage table: ``(label, timing sections...)``.
+from typing import TYPE_CHECKING
+
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({
+    "jax", "DEFAULT_MODE", "DEGENERACY_TOL_RY", "MODES",
+    "ScientificProductionReport", "manual_stage", "stage_row", "Setting",
+    "policy", "bgw_spin_kernel", "create_mesh_2d", "create_mesh_xy_from_flags",
+    "_find_restart_file", "write_eigenvectors_stream", "bse_results_lines",
+    "galerkin_rows", "locality_rows", "spectrum_rows", "window_direct_gap",
+})
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    jax = DEFAULT_MODE = DEGENERACY_TOL_RY = MODES = _LAZY
+    ScientificProductionReport = manual_stage = stage_row = Setting = _LAZY
+    policy = bgw_spin_kernel = create_mesh_2d = create_mesh_xy_from_flags = _LAZY
+    _find_restart_file = write_eigenvectors_stream = bse_results_lines = _LAZY
+    galerkin_rows = locality_rows = spectrum_rows = window_direct_gap = _LAZY
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    import jax
+    from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES
+    from common.preprocessing_output import (ScientificProductionReport,
+                                             manual_stage, stage_row)
+    from common.report_blocks import Setting
+    from common.scientific_output import policy
+    from .bse_preconditioner import bgw_spin_kernel
+    from .bse_ring_comm import create_mesh_2d, create_mesh_xy_from_flags
+    from file_io.restart_bundle import _find_restart_file
+    from .bse_io import write_eigenvectors_stream
+    from .report_lines import (bse_results_lines, galerkin_rows, locality_rows,
+                               spectrum_rows, window_direct_gap)
+
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+    _load_deps()
+    return RUNTIME
+
+
+def _resolve_mesh(px, py):
+    _ensure_runtime()
+    return create_mesh_xy_from_flags(px, py)
+
+
+def __getattr__(name: str):
+    if name == "BSE_KEYS":
+        return _bse_keys()
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+#: The report's major-stage table: hierarchical ``(label, parent, children)`` or flat.
 _STAGES = (
-    ("restart input", "bse.load"),
-    ("BSE eigensolve", "bse.eigensolve"),
+    ("restart input", "bse.load", (
+        ("restart I/O", "bse.load.restart_io"),
+        ("static W(0) build", "bse.load.static_w_build"),
+        ("fine-grid densify", "bse.load.densify"),
+    )),
+    ("BSE eigensolve", "bse.eigensolve", (
+        ("matvec build", "bse.solve.matvec_build"),
+        ("W_q -> W_R IFFT", "bse.solve.W_ifft"),
+        ("exact diagonal", "bse.solve.exact_diag"),
+        ("Davidson iterate", "bse.solve.iterate"),
+    )),
     ("exciton dipoles", "bse.exciton_dipoles"),
     ("eigenvector write", "bse.write_eigenvectors"),
     ("Haydock absorption", "bse.haydock"),
@@ -52,6 +105,7 @@ _STAGES = (
 def _host_replica(array):
     """A replicated or process-local energy table as a host array, read from
     this process's own buffer (no collective); ``None`` for a sharded one."""
+    _load_deps()
     import numpy as np
     try:
         if getattr(array, "is_fully_addressable", True):
@@ -65,6 +119,7 @@ def _host_replica(array):
 
 def _window_gap(data, n_val: int, n_cond: int):
     """``(E_gap Ry, k 1-based)`` of the solved window, for RESULTS only."""
+    _load_deps()
     eps_v, eps_c = _host_replica(data["eps_v"]), _host_replica(data["eps_c"])
     if eps_v is None or eps_c is None:
         return None
@@ -93,8 +148,8 @@ def _preview_lanczos(
     davidson_olsen: bool = False,
     davidson_eps_shift: float | None = None,
     tda: bool = True,
-    degeneracy_mode: str = DEFAULT_MODE,
-    degeneracy_tol_ry: float = DEGENERACY_TOL_RY,
+    degeneracy_mode: str | None = None,
+    degeneracy_tol_ry: float | None = None,
     haydock: dict | None = None,
     spectrum: dict | None = None,
     cell_volume: float | None = None,
@@ -106,6 +161,11 @@ def _preview_lanczos(
     sym=None,
     wfn=None,
 ) -> dict:
+    _load_deps()
+    if degeneracy_mode is None:
+        degeneracy_mode = DEFAULT_MODE
+    if degeneracy_tol_ry is None:
+        degeneracy_tol_ry = DEGENERACY_TOL_RY
     full_davidson = not tda and full_bse_solver == "davidson"
     if not tda and not full_davidson and kgrid is not None:
         # GATE nontda_dense_size before the restart load and the W transform.
@@ -493,7 +553,7 @@ def _full_davidson_report():
     ``K = [[A, B], [B*, A*]]`` in meV and every unstable (complex) or
     non-positive root the solve found; those are not among the roots written."""
     import numpy as np
-    from .bse_nontda import LAST_DAVIDSON as run
+    from .bse_nontda import LAST_DAVIDSON as run, release_last_davidson_vectors
     ry_mev = RYD_TO_EV * 1.0e3
     lam, n_special = float(run["lam_min_ry"]) * ry_mev, int(run["n_special"])
     rows = [("stability", f"lam_min(K) = {lam:.6g} meV: " + (
@@ -504,7 +564,9 @@ def _full_davidson_report():
         w = complex(w) * ry_mev
         rows.append((f"unstable root {j + 1}", f"omega = {w.real:+.6f} {w.imag:+.6f} i meV; "
                      "not written to the eigenvalue or eigenvector files"))
-    return run["line"], tuple(rows)
+    line = run["line"]
+    release_last_davidson_vectors()
+    return line, tuple(rows)
 
 
 def _files_text(paths) -> str:
@@ -524,6 +586,7 @@ def _write_all_roots(input_file, energies_ev, dipoles, nk: int, *, noeh=None,
     writes the window transitions to ``eigenvalues*_noeh.dat``
     (``absorption_common.write_bgw_eigenvalues_noeh``); those paths are not
     returned.  Returns the paths (on every rank)."""
+    _load_deps()
     from file_io.commit_state import open_h5_settled
     from .absorption_common import (eigenvalue_file_names, polarization_directions,
                                     write_bgw_eigenvalues, write_bgw_eigenvalues_noeh)
@@ -599,6 +662,7 @@ def build_parser():
 def _settings_parser():
     """The BSE deck-settings schema and defaults (never parsed from CLI)."""
     import argparse
+    from common.band_degeneracy import DEFAULT_MODE, DEGENERACY_TOL_RY, MODES
 
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--n-val", type=int, default=4)
@@ -655,46 +719,54 @@ def _write_eigenvectors(n: int):
     return None if n == 0 else -1 if n < 0 else n
 
 
-#: Deck key -> settings attribute.  BerkeleyGW absorption.x names where the
-#: meaning matches (``number_val_bands_fine``, ``number_eigenvalues``,
-#: ``energy_resolution`` ...); LORRAX's own solver keys keep LORRAX names.
-BSE_KEYS = {
-    "number_val_bands_fine": Key("n_val", "int"),
-    "number_cond_bands_fine": Key("n_cond", "int"),
-    "highest_occupied_band": Key("n_occ", "int"),
-    "band_degeneracy": Key("band_degeneracy", choices=tuple(MODES)),
-    "degeneracy_check_override": Key("degeneracy_check_override", "bool"),
-    "degeneracy_tol_ry": Key("degeneracy_tol_ry", "float"),
-    "qp_rotations_file": Key("qp_rotations", "path"),
-    "dipole_file": Key("dipole", "path"),
-    "dipole_position_fix": Key("dipole_position_fix", "bool"),
-    "full_bse": Key("tda", "bool", convert=lambda full: not full),
-    "full_bse_solver": Key("full_bse_solver", choices=("dense", "davidson")),
-    "full_bse_instability": Key("full_bse_instability", choices=("refuse", "continue")),
-    "local_fields": Key("rpa", "bool"),
-    "number_eigenvalues": Key("n_eig", "int"),
-    "write_eigenvectors": Key("write_eigs", "int", convert=_write_eigenvectors),
-    "helicity_table": Key("helicity_table", "bool"),
-    "solver": Key("solver", choices=("davidson",)),
-    "solver_max_iter": Key("max_lanczos_iter", "int"),
-    "davidson_precond": Key("davidson_precond", choices=("bare", "exact", "auto")),
-    "davidson_tol_mev": Key("davidson_tol_mev", "float"),
-    "davidson_margin": Key("davidson_margin", "int"),
-    "davidson_margin_tol_mev": Key("davidson_margin_tol_mev", "float"),
-    "davidson_olsen": Key("davidson_olsen", "bool"),
-    "davidson_eps_shift": Key("davidson_eps_shift", "float"),
-    "davidson_m_max": Key("davidson_m_max", "int"),
-    "haydock": Key("haydock", "bool"),
-    "number_iterations": Key("number_iterations", "int"),
-    "energy_resolution": Key("haydock_eta_ev", "float"),
-    "omega_min_ev": Key("haydock_omega_min_ev", "float"),
-    "omega_max_ev": Key("haydock_omega_max_ev", "float"),
-    "delta_frequency": Key("delta_frequency", "float"),
-    "no_eps1": Key("haydock_no_eps1", "bool"),
-    "lorentzian_broadening": Key("lorentzian_broadening", "bool"),
-    "gaussian_broadening": Key("gaussian_broadening", "bool"),
-    "polarization": Key("polarization", "floats"),
-}
+_BSE_KEYS_CACHE = None
+
+
+def _bse_keys() -> dict:
+    """Deck key -> settings attribute (built lazily so ``common.band_degeneracy`` stays off import)."""
+    if "BSE_KEYS" in globals():
+        return globals()["BSE_KEYS"]
+    global _BSE_KEYS_CACHE
+    if _BSE_KEYS_CACHE is None:
+        from common.band_degeneracy import MODES
+        _BSE_KEYS_CACHE = {
+            "number_val_bands_fine": Key("n_val", "int"),
+            "number_cond_bands_fine": Key("n_cond", "int"),
+            "highest_occupied_band": Key("n_occ", "int"),
+            "band_degeneracy": Key("band_degeneracy", choices=tuple(MODES)),
+            "degeneracy_check_override": Key("degeneracy_check_override", "bool"),
+            "degeneracy_tol_ry": Key("degeneracy_tol_ry", "float"),
+            "qp_rotations_file": Key("qp_rotations", "path"),
+            "dipole_file": Key("dipole", "path"),
+            "dipole_position_fix": Key("dipole_position_fix", "bool"),
+            "full_bse": Key("tda", "bool", convert=lambda full: not full),
+            "full_bse_solver": Key("full_bse_solver", choices=("dense", "davidson")),
+            "full_bse_instability": Key("full_bse_instability", choices=("refuse", "continue")),
+            "local_fields": Key("rpa", "bool"),
+            "number_eigenvalues": Key("n_eig", "int"),
+            "write_eigenvectors": Key("write_eigs", "int", convert=_write_eigenvectors),
+            "helicity_table": Key("helicity_table", "bool"),
+            "solver": Key("solver", choices=("davidson",)),
+            "solver_max_iter": Key("max_lanczos_iter", "int"),
+            "davidson_precond": Key("davidson_precond", choices=("bare", "exact", "auto")),
+            "davidson_tol_mev": Key("davidson_tol_mev", "float"),
+            "davidson_margin": Key("davidson_margin", "int"),
+            "davidson_margin_tol_mev": Key("davidson_margin_tol_mev", "float"),
+            "davidson_olsen": Key("davidson_olsen", "bool"),
+            "davidson_eps_shift": Key("davidson_eps_shift", "float"),
+            "davidson_m_max": Key("davidson_m_max", "int"),
+            "haydock": Key("haydock", "bool"),
+            "number_iterations": Key("number_iterations", "int"),
+            "energy_resolution": Key("haydock_eta_ev", "float"),
+            "omega_min_ev": Key("haydock_omega_min_ev", "float"),
+            "omega_max_ev": Key("haydock_omega_max_ev", "float"),
+            "delta_frequency": Key("delta_frequency", "float"),
+            "no_eps1": Key("haydock_no_eps1", "bool"),
+            "lorentzian_broadening": Key("lorentzian_broadening", "bool"),
+            "gaussian_broadening": Key("gaussian_broadening", "bool"),
+            "polarization": Key("polarization", "floats"),
+        }
+    return _BSE_KEYS_CACHE
 
 #: Deck keys the other BSE drivers also read (bse.exciton_bands, bse.bsemat_cli).  One deck serves them all, so a route of
 #: this driver that does not read one of these leaves it alone.
@@ -726,7 +798,7 @@ def _deck_settings(input_file, parser):
         refuse_retired_keys(params, named)
         refuse_retired_solver(params, named)
         args, named = read_settings(
-            input_file, schema.parse_args([]), BSE_KEYS,
+            input_file, schema.parse_args([]), _bse_keys(),
             required=("number_val_bands_fine", "number_cond_bands_fine"),
             params=params, named=named)
         from gw.gw_config import require_deck_keys
@@ -748,8 +820,7 @@ def _deck_settings(input_file, parser):
                                                float(args.delta_frequency))
         check_dipole_operator(params, named, args.dipole)
         check_fine_grid_keys(params, named)
-        from .bse_window import _parse_wfn_path
-        kernel = spin_kernel(params, named, _parse_wfn_path(input_file))
+        kernel = spin_kernel(params, named, _wfn_path_from_deck(input_file, params))
         args.rpa, args.spin_channel = not kernel["include_w"], kernel["channel"]
         args.kernel_label = kernel["label"]
         args.kernel_name = "spinor" if kernel["nspinor"] == 2 else kernel["channel"]
@@ -757,6 +828,26 @@ def _deck_settings(input_file, parser):
     except DeckError as exc:
         parser.error(str(exc))
     return schema, args, named
+
+
+def _wfn_path_from_deck(input_file: str, params=None) -> str:
+    """Resolve ``wfn_file`` beside ``input_file`` without importing ``bse_window`` (JAX)."""
+    input_dir = os.path.dirname(os.path.abspath(input_file))
+    raw = params if params is not None else deck_params(input_file)[0]
+    wfn_file = str(raw.get("wfn_file", "WFN.h5") or "WFN.h5").strip()
+    return wfn_file if os.path.isabs(wfn_file) else os.path.join(input_dir, wfn_file)
+
+
+def _parse_args_with_runtime(argv=None):
+    """Parse CLI flags first (JAX-free ``--help``), start runtime, then read deck/HDF5."""
+    import sys
+    parser = build_parser()
+    raw = list(sys.argv[1:] if argv is None else argv)
+    cli = parser.parse_args(raw)
+    if cli.input is None:
+        parser.error("Default run requires -i/--input.")
+    _ensure_runtime()
+    return parse_args(raw)
 
 
 #: Haydock steps when ``haydock = true`` names no ``number_iterations``
@@ -779,7 +870,7 @@ def parse_args(argv=None):
         # --out-prefix P names the spectra P_*.dat and the Haydock files P_haydock*
         args.haydock_out_prefix = f"{cli.out_prefix}_haydock"
     args.deck_named = frozenset(named)
-    by_key = key_of(BSE_KEYS)
+    by_key = key_of(_bse_keys())
     name = lambda dest: "eqp_corrections" if dest == "eqp" else by_key(dest)  # noqa: E731
     route = "lanczos"
     if args.eqp is not None and args.qp_rotations is not None:
@@ -875,6 +966,7 @@ def parse_args(argv=None):
 def settings_rows(args, *, source) -> tuple:
     """The BSE SETTINGS rows from the deck's BSE keys; ``source(*keys)`` says
     whether the deck names a key (``bse_deck.deck_source``)."""
+    from common.report_blocks import Setting
     use_tda = args.tda
     include_w = not (args.rpa or not args.bse)
     basis_file = args.qp_rotations or args.eqp
@@ -981,52 +1073,35 @@ def _file_rows(result, wfn_path, args):
 
 def _report_environment(report, args):
     """Open the wavefunction and report its operator and sampling context."""
-    from .bse_window import _parse_wfn_path
+    _ensure_runtime()
     from wfn_loader import WfnLoader
-    wfn_path = _parse_wfn_path(args.input)
+    wfn_path = _wfn_path_from_deck(args.input)
     wfn = WfnLoader(wfn_path, mesh=RUNTIME.mesh)
-    sym = wfn.symmetry()
-    report.environment(wfn=wfn, lines=(
-        "Transition data: distributed band and centroid blocks on X x Y",
-        "Eigensolve path: " + (
-            policy(args.solver, ("davidson",)) if args.tda else
-            "structure-preserving Davidson, full BSE" if args.full_bse_solver == "davidson"
-            else "dense structure-preserving solve, full BSE"),
-        "Eigenvectors   : " + (
-            "written to a separate numerical artifact"
-            + (" with per-state dipoles <0|r|S>" if args.dipole else "")
-            + (" and their in-plane helicity table" if args.helicity_table
-               else "")
-            if args.write_eigs is not None else "not requested"),
-    ))
-    report.sampling(wfn=wfn, sym=sym)
+    try:
+        sym = wfn.symmetry()
+        report.environment(wfn=wfn, lines=(
+            "Transition data: distributed band and centroid blocks on X x Y",
+            "Eigensolve path: " + (
+                policy(args.solver, ("davidson",)) if args.tda else
+                "structure-preserving Davidson, full BSE" if args.full_bse_solver == "davidson"
+                else "dense structure-preserving solve, full BSE"),
+            "Eigenvectors   : " + (
+                "written to a separate numerical artifact"
+                + (" with per-state dipoles <0|r|S>" if args.dipole else "")
+                + (" and their in-plane helicity table" if args.helicity_table
+                   else "")
+                if args.write_eigs is not None else "not requested"),
+        ))
+        report.sampling(wfn=wfn, sym=sym)
+    except BaseException:
+        wfn.close()
+        raise
     return wfn_path, wfn, sym
 
 
-def main(argv=None) -> int:
-    _, args = parse_args(argv)
-
-    # Omitted --px/--py = the run's canonical square mesh, not 1x1.  A shape
-    # that is not the job's refuses here, above the solve.
-    mesh_xy = create_mesh_xy_from_flags(args.px, args.py)
-    args.px, args.py = tuple(int(n) for n in mesh_xy.devices.shape)
-    use_tda = args.tda
-
-    # Non-TDA (full BSE) now flows through the same preview via the
-    # ``solve_bse_sharded(tda=False)`` dispatch -> ``bse_nontda`` (structure-
-    # preserving definite-pencil / product solve).  TDA stays the default.
-    report_path = os.path.abspath(args.report_file or "bse.out")
-    with RunSession(RUNTIME, "bse", ScientificProductionReport, report_path,
-                    stages=_STAGES, driver="bse",
-                    purpose="Bethe-Salpeter eigensolve") as run:
-        report = run.report
-        report.begin(input_file=args.input)
-        report.devices(mesh_role="BSE transition axes c x v")
-        report.settings(settings_rows(args, source=deck_source(args.deck_named)))
-
-        wfn_path, wfn, sym = _report_environment(report, args)
-
-        result = _preview_lanczos(
+def _run_bse_with_wfn(report, args, use_tda, wfn, sym):
+    with wfn:
+        return _preview_lanczos(
             args.input,
             args.n_val,
             args.n_cond,
@@ -1062,11 +1137,36 @@ def main(argv=None) -> int:
             wfn=wfn,
         )
 
-        wfn.close()
-        run.complete(files=_file_rows(result, wfn_path, args))
+
+def main(argv=None) -> int:
+    _, args = _parse_args_with_runtime(argv)
+
+    # Omitted --px/--py = the run's canonical square mesh, not 1x1.  A shape
+    # that is not the job's refuses here, above the solve.
+    mesh_xy = _resolve_mesh(args.px, args.py)
+    args.px, args.py = tuple(int(n) for n in mesh_xy.devices.shape)
+    use_tda = args.tda
+
+    # Non-TDA (full BSE) now flows through the same preview via the
+    # ``solve_bse_sharded(tda=False)`` dispatch -> ``bse_nontda`` (structure-
+    # preserving definite-pencil / product solve).  TDA stays the default.
+    report_path = os.path.abspath(args.report_file or "bse.out")
+    with RunSession(RUNTIME, "bse", ScientificProductionReport, report_path,
+                    stages=_STAGES, driver="bse",
+                    purpose="Bethe-Salpeter eigensolve") as run:
+        report = run.report
+        report.begin(input_file=args.input)
+        report.devices(mesh_role="BSE transition axes c x v")
+        report.settings(settings_rows(args, source=deck_source(args.deck_named)))
+        wfn_path, wfn, sym = _report_environment(report, args)
+        result = _run_bse_with_wfn(report, args, use_tda, wfn, sym)
+        files = _file_rows(result, wfn_path, args)
+        run.complete(files=files)
     return 0
 
 
 if __name__ == "__main__":
+    from runtime.cli_seam import refuse_bad_argv
+    refuse_bad_argv(build_parser())
     from runtime import run_main_and_finalize
     run_main_and_finalize(main)

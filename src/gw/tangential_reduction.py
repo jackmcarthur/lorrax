@@ -424,22 +424,86 @@ def gram_rounding_floor(scale, rounding, output_norm, *, finite, matrix_sharding
     return gamma_n * _frobenius_by_rows(lambda idx: _entry_rows(scale, x, d, o, idx), side)
 
 
+def _multiplet_tied(
+    lo, hi, gamma_max, side, *, abs_rel_floor=1.0e-11, abs_floor_cap=None, extra_abs_floor=0.0,
+):
+    """Whether adjacent ascending eigenvalues ``(lo, hi)`` belong to one multiplet.
+
+    Pairs the direction-selection relative multiplet tolerance with an absolute
+    floor ``max(side * u * |gamma_max|, min(max(abs_rel_floor * |gamma_max|,
+    extra_abs_floor), abs_floor_cap))`` so conjugate/degenerate pairs split by
+    roundoff or measured non-PSD Gram quadrature noise (``max(-gamma_min, 0)``)
+    stay closed together (preserving TRIM reciprocity ``W(q) = W(q)^T``), while
+    tight callers like ``gram_keep=1e-12`` never swallow legitimate eigenvalues
+    between ``thresh`` and ``1e-11 * gamma_max``.
+    """
+    from gw.tangential_recipe import shared_real_pole_v1_r3b
+    rel_tol = float(shared_real_pole_v1_r3b["multiplet_relative_tolerance"])
+    non_roundoff = jnp.maximum(float(abs_rel_floor) * jnp.abs(gamma_max), extra_abs_floor)
+    if abs_floor_cap is not None:
+        non_roundoff = jnp.minimum(non_roundoff, abs_floor_cap)
+    abs_floor = jnp.maximum(side * _UNIT_ROUNDOFF * jnp.abs(gamma_max), non_roundoff)
+    return jnp.abs(hi - lo) <= jnp.maximum(
+        rel_tol * jnp.maximum(jnp.abs(hi), jnp.abs(lo)),
+        abs_floor,
+    )
+
+
+def _close_gram_keep(gamma, thresh, scale_max, *, abs_rel_floor=1.0e-11):
+    """Threshold ``gamma > thresh`` closed downward over degenerate edge multiplets.
+
+    Prevents a conjugate pair ``(u, conj(u))`` or degenerate multiplet sitting
+    across the ``normalized_gram_keep`` cliff from being split in half. If
+    closing downward would empty a nonempty raw keep set, the raw threshold
+    mask is retained.
+    """
+    side = int(gamma.shape[-1])
+    raw = (gamma > thresh) & (scale_max > 0)
+    if side <= 1:
+        return raw
+    weyl_noise = 8.0 * jnp.maximum(-gamma[:, :1], 0.0)
+    tied = _multiplet_tied(
+        gamma[:, :-1], gamma[:, 1:], scale_max, side,
+        abs_rel_floor=abs_rel_floor,
+        extra_abs_floor=weyl_noise,
+        abs_floor_cap=1.0e-2 * jnp.abs(thresh),
+    )
+    chain = jnp.concatenate((~raw[:, :1], (~raw[:, 1:]) | tied), axis=-1)
+    closed_drop = jnp.cumprod(chain, axis=-1).astype(jnp.bool_)
+    closed = ~closed_drop
+    any_kept = jnp.any(closed, axis=-1, keepdims=True)
+    return jnp.where(any_kept, closed, raw)
+
+
 def _within_budget(gamma, budget):
     """The largest ``budget`` entries of each ascending spectrum row (all when None),
     closed downward over the edge multiplet: an entry tied to its neighbour below
-    the cut (the direction selection's relative multiplet tolerance, or within
-    the eigensolver's R u gamma_max) leaves with it. If that would drop the
-    entire retained range, the index cut stays and the basis inside that
-    unresolved leading multiplet can depend on the solver. K <= budget."""
+    the cut (the direction selection's relative multiplet tolerance, ``R u gamma_max``,
+    ``1e-11 * gamma_max``, or the Weyl bound ``8 * max(-gamma_min, 0)`` on the Gram's
+    measured non-PSD quadrature noise, capped at ``1e-2`` of the boundary eigenvalue)
+    leaves with it. If that would drop the entire retained range, the index cut stays
+    and the basis inside that unresolved leading multiplet can depend on the
+    solver. K <= budget."""
     side = gamma.shape[-1]
     if budget is None or int(budget) >= side:
         return True
-    from gw.tangential_recipe import shared_real_pole_v1_r3b
     edge = side - int(budget)
     lo, hi = gamma[:, edge - 1:-1], gamma[:, edge:]
-    tied = jnp.abs(hi - lo) <= jnp.maximum(
-        shared_real_pole_v1_r3b["multiplet_relative_tolerance"] * jnp.maximum(jnp.abs(hi), jnp.abs(lo)),
-        side * _UNIT_ROUNDOFF * jnp.abs(gamma[:, -1:]))
+    # Weyl perturbation floor: a Hermitian perturbation E with negative
+    # null-space excursion -gamma_min <= ||E||_2 can split a degenerate
+    # symmetry multiplet by up to 2 * ||E||_2 >= 2 * |gamma_min| (and
+    # -gamma_min only probes E restricted to ker(G), which can understate
+    # ||E||_2 by another small factor). Scaling max(-gamma_min, 0) by 8
+    # (capped at 1e-2 of the boundary eigenvalue so real spectral gaps are
+    # never bridged) keeps unprojected (nosym) multiplets closed identically
+    # to little-group Reynolds-projected (IBZ) parents while leaving exact
+    # PSD spectra (gamma_min >= 0) unchanged.
+    weyl_noise = 8.0 * jnp.maximum(-gamma[:, :1], 0.0)
+    tied = _multiplet_tied(
+        lo, hi, gamma[:, -1:], side,
+        extra_abs_floor=weyl_noise,
+        abs_floor_cap=1.0e-2 * jnp.abs(gamma[:, edge:edge + 1]),
+    )
     dropped = jnp.sum(jnp.cumprod(tied, axis=-1), axis=-1)
     # One tied run over the whole kept set has no multiplet edge: the index cut stays.
     dropped = jnp.where(dropped < int(budget), dropped, 0)
@@ -662,8 +726,9 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
                             matrix_sharding=matrix_sharding)
     gram_ok = ((largest > 0) & jnp.all(jnp.isfinite(gamma), axis=-1)
                & (gamma[:, 0] >= -floor))
-    keep = gamma > gates["normalized_gram_keep"]["threshold"] * largest[:, None]
-    keep = keep & (largest[:, None] > 0) & _within_budget(gamma, keep_budget)
+    keep = _close_gram_keep(
+        gamma, gates["normalized_gram_keep"]["threshold"] * largest[:, None], largest[:, None]
+    ) & _within_budget(gamma, keep_budget)
     count = jnp.sum(keep, axis=-1, dtype=jnp.int64)
     # The keep cut and multiplet decision use the entire ascending spectrum.
     # Only its suffix can carry weight, and every parent uses the same width.
@@ -731,6 +796,154 @@ def reduce_tangential_pencil(pencil, active_columns, *, eigh, matmul, gates, kee
     }
     # Undo equilibration in the coefficient map used by retained-space checks.
     return (b, poles, active), diagnostics, scale[:, :, None] * coefficients
+
+
+def even_members(pencil, active_columns, *, rounding=None, matrix_sharding=None,
+                 density_gram=False, r_inf=0):
+    """Stage 1 (TRS-even): equilibrate (G, H, O); ``g_eq`` goes to the first eigh."""
+    g, h, output = pencil
+    output_norm = None if rounding is None else jnp.linalg.norm(output, axis=-2)
+    diagonal = _face_diagonal_real(g, matrix_sharding)
+    diagonal_ok = jnp.all(jnp.where(active_columns,
+                                    jnp.isfinite(diagonal) & (diagonal > 0),
+                                    diagonal == 0), axis=-1)
+    scale = jnp.where(active_columns,
+                      1 / jnp.sqrt(jnp.where(diagonal > 0, diagonal, 1)), 0)
+    if density_gram:
+        scale = _density_gram_scale(g, h, diagonal, output_norm, rounding["points"], active_columns)
+    rounding_bound = (
+        jnp.zeros(diagonal.shape[:1], dtype=diagonal.dtype) if rounding is None
+        else gram_rounding_floor(scale, rounding, output_norm,
+                                 finite=int(rounding["points"].shape[-1]),
+                                 matrix_sharding=matrix_sharding)
+    )
+    out = dict(
+        g_eq=_matrix_layout(scale[:, :, None] * g * scale[:, None, :], matrix_sharding),
+        h_eq=_matrix_layout(scale[:, :, None] * h * scale[:, None, :], matrix_sharding),
+        output_eq=_matrix_layout(output * scale[:, None, :], matrix_sharding),
+        scale=scale,
+        diagonal_ok=diagonal_ok,
+        rounding_bound=rounding_bound,
+    )
+    if int(r_inf) > 0:
+        out["g_inf"] = _matrix_layout(g[..., -int(r_inf):], matrix_sharding)
+    return out
+
+
+def even_keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None,
+                    matrix_sharding=None, carrier=None):
+    """Stage 2 (TRS-even): normalized-Gram keep cut, metric correction, and Ritz matrix ``t``."""
+    g_eq, h_eq, output_eq = stage["g_eq"], stage["h_eq"], stage["output_eq"]
+    scale = stage["scale"]
+    gram_eigh_finite = jnp.all(jnp.isfinite(gamma), axis=-1) & jnp.all(jnp.isfinite(u), axis=(-2, -1))
+    largest = gamma[:, -1]
+    ratio = gamma[:, 0] / jnp.where(largest > 0, largest, 1)
+    side = int(gamma.shape[-1])
+    fixed = -gates["normalized_gram_validity"]["threshold"] * jnp.maximum(largest, 0)
+    factor = float(gates["gram_rounding_validity"]["threshold"]["bound_factor"])
+    floor = jnp.maximum(fixed, factor * stage["rounding_bound"] + side * _UNIT_ROUNDOFF * jnp.maximum(largest, 0))
+    gram_ok = ((largest > 0) & jnp.all(jnp.isfinite(gamma), axis=-1)
+               & (gamma[:, 0] >= -floor))
+    keep = _close_gram_keep(
+        gamma, gates["normalized_gram_keep"]["threshold"] * largest[:, None], largest[:, None]
+    ) & _within_budget(gamma, keep_budget)
+    count = jnp.sum(keep, axis=-1, dtype=jnp.int64)
+    width = side
+    if keep_budget is not None:
+        if int(keep_budget) < 0:
+            raise ValueError("a tangential pole budget must be nonnegative")
+        if carrier is None:
+            carrier = (keep_budget if matrix_sharding is None else
+                       face_ritz_carrier(matrix_sharding.mesh, keep_budget))
+        width = min(side, max(1, int(carrier)))
+        if width < min(side, int(keep_budget)):
+            raise ValueError("the reciprocal Ritz carrier must hold the full pole budget")
+    kept, values = keep[:, -width:], gamma[:, -width:]
+    z = _matrix_layout(u[..., -width:] * (kept / jnp.sqrt(jnp.where(kept, values, 1)))[:, None, :],
+                       matrix_sharding)
+    del u
+    metric = matmul(z, matmul(g_eq, z), transa="C")
+    null_identity = diagonal_like(~kept, metric)
+    correction, metric_ok, metric_diagnostics = _metric_inverse_root(
+        hermitian_part(metric) + null_identity, matmul=matmul, matrix_sharding=matrix_sharding,
+        tolerance=gates["retained_subspace_moments"]["threshold"], reference_side=side)
+    z = matmul(z, correction) * kept[:, None, :]
+    del correction
+    metric = matmul(z, matmul(g_eq, z), transa="C")
+    h_z = matmul(z, matmul(h_eq, z), transa="C")
+    t_phys = hermitian_part(h_z)
+    sentinel = -(jnp.linalg.norm(t_phys, axis=(-2, -1)) + 1)
+    spread = 1 + jnp.arange(side - width, side, dtype=sentinel.dtype) / side
+    t = _matrix_layout(t_phys + null_identity * (sentinel[:, None] * spread[None, :])[:, None, :],
+                       matrix_sharding)
+    del null_identity
+    o_z = _matrix_layout(matmul(output_eq, z), matrix_sharding)
+    wanted_metric = diagonal_like(kept, metric)
+    retained_metric_relative = (jnp.linalg.norm(metric - wanted_metric, axis=(-2, -1))
+                                / jnp.sqrt(jnp.maximum(count, 1)))
+    out = dict(
+        t=t, metric=_matrix_layout(metric, matrix_sharding), h_z=_matrix_layout(h_z, matrix_sharding),
+        o_z=o_z,
+        gram_eigh_finite=gram_eigh_finite,
+        diagonal_ok=stage["diagonal_ok"],
+        gram_ok=gram_ok, ratio=ratio,
+        gram_floor_relative=floor / jnp.where(largest > 0, largest, 1),
+        gram_spectrum_relative=gamma / jnp.where(largest > 0, largest, 1)[:, None],
+        count=count,
+        gram_condition=largest / jnp.min(jnp.where(keep, gamma, jnp.inf), axis=-1),
+        metric_ok=metric_ok,
+        retained_metric_relative=retained_metric_relative,
+    )
+    if "g_inf" in stage:
+        out["z_g_inf"] = _matrix_layout(matmul(scale[:, :, None] * z, stage["g_inf"], transa="C"),
+                                        matrix_sharding)
+    for k, v in metric_diagnostics.items():
+        out["m_" + k] = v
+    return out
+
+
+def even_output_stage(stage, poles, rotation, *, matmul, gates, matrix_sharding=None):
+    """Stage 3 (TRS-even): Ritz model, zero policy, Z-projected retained moments, and sorted columns."""
+    from gw.tangential_gates import apply_tangential_zero_policy, sort_tangential_columns
+
+    o_z, metric, h_z = stage["o_z"], stage["metric"], stage["h_z"]
+    count = stage["count"]
+    width = int(poles.shape[-1])
+    ritz_eigh_finite = (stage["gram_eigh_finite"] & jnp.all(jnp.isfinite(poles), axis=-1)
+                        & jnp.all(jnp.isfinite(rotation), axis=(-2, -1)))
+    active = jnp.arange(width)[None, :] >= width - count[:, None]
+    b = matmul(o_z, rotation * active[:, None, :]) * active[:, None, :]
+    poles = jnp.where(active, poles, 1.0)
+    model = (b, poles, active)
+    reduction = {k[2:]: v for k, v in stage.items() if k.startswith("m_")}
+    reduction.update({
+        "gram_diagonal_positive": stage["diagonal_ok"],
+        "gram_valid": stage["gram_ok"],
+        "gram_min_relative": stage["ratio"],
+        "gram_floor_relative": stage["gram_floor_relative"],
+        "gram_spectrum_relative": stage["gram_spectrum_relative"],
+        "retained_rank": count,
+        "gram_condition": stage["gram_condition"],
+        "retained_metric_positive": stage["metric_ok"],
+        "retained_metric_relative": stage["retained_metric_relative"],
+        "ritz_eigh_finite": ritz_eigh_finite,
+    })
+    model, zero = apply_tangential_zero_policy(model, gates=gates)
+    retained = {}
+    if "z_g_inf" in stage:
+        _, poles_z, active_z = model
+        rot_act = rotation * active_z[:, None, :]
+        a = matmul(rot_act, stage["z_g_inf"], transa="C")
+        u_proj = matmul(rot_act, a)
+        for name, operator, weight in (("M1", metric, jnp.ones_like(poles_z)), ("M3", h_z, poles_z)):
+            exact = matmul(u_proj, matmul(operator, u_proj), transa="C") / 2
+            reconstructed = matmul(a, a * weight[:, :, None], transa="C") / 2
+            norm = jnp.linalg.norm(exact, axis=(-2, -1))
+            defect = jnp.linalg.norm(reconstructed - exact, axis=(-2, -1))
+            retained[name] = jnp.where(norm > 0, defect / jnp.where(norm > 0, norm, 1),
+                                       jnp.where(defect == 0, 0, jnp.inf))
+    model, permutation = sort_tangential_columns(model, matrix_sharding=matrix_sharding)
+    return model, (), (reduction, zero, retained, permutation)
 
 
 ORIENTATION_PAIR_REFUSAL = ("GATE tangential_orientation_pair: got: finite columns not in mirrored halves; want: [X(z); X(-z)] on one direction set and paired k0/k1 columns; why: the ordered cut acts in the paired basis")
@@ -1002,8 +1215,9 @@ def keep_stage(stage, gamma, u, *, matmul, gates, keep_budget=None, retain_span=
     largest = gamma[:, -1]
     ratio = gamma[:, 0] / jnp.where(largest > 0, largest, 1)
     floor = _validity_floor(scale, None, None, largest, gates=gates)
-    keep = ((gamma > keep_cut * largest[:, None]) & (largest[:, None] > 0)
-            & _within_budget(gamma, keep_budget))
+    keep = _close_gram_keep(
+        gamma, keep_cut * largest[:, None], largest[:, None]
+    ) & _within_budget(gamma, keep_budget)
     count = jnp.sum(keep, axis=-1, dtype=jnp.int64)
     # Budget-excluded columns are exactly zero; omit them from the dense work
     # below. A rank-local pencil keeps ``carrier`` columns (default
@@ -1070,7 +1284,30 @@ def paired_stage(stage, gamma_r, u_r, *, matmul, gates, matrix_sharding=None, gr
     # round-off) would keep round-off modes and fail the Gram validity gate.
     top_r = jnp.maximum(gamma_r[:, -1], 1.0)
     ratio_r = gamma_r[:, 0] / top_r
-    keep_s = gamma_r > keep_cut * top_r[:, None]
+    # Schur eigenvalues gamma_r have units of Ry^2 (omega^2). Capping the
+    # relative cut at zero_ritz_policy's physical floor (lambda_cutoff_ry2,
+    # ~13.6 meV) while staying above float64 Schur roundoff preserves physical
+    # 15-50 meV metallic/narrow-gap modes even when omega_max is large, and
+    # still excludes redundant w in span(v) roundoff directions.
+    phys_floor = float(gates["zero_ritz_policy"]["threshold"]["lambda_cutoff_ry2"])
+    side_s = int(gamma_r.shape[-1])
+    roundoff_floor = jnp.maximum(side_s * _UNIT_ROUNDOFF * 100.0, 1.0e-12) * top_r
+    schur_cut = jnp.maximum(jnp.minimum(keep_cut * top_r, phys_floor), roundoff_floor)
+    keep_s = _close_gram_keep(gamma_r, schur_cut[:, None], top_r[:, None], abs_rel_floor=0.0)
+    # Measure stored output weight lost to dropped Schur modes via O_r P = [O_rw - O_rv B^H, O_rv].
+    # Redundant w in span(v) satisfies O_rw = O_rv B^H (zero lost weight), while in the
+    # TRS-even limit (B=0, O_rv=0) this equals ||O_w Z u_drop||_F^2 / ||O_w Z||_F^2 exactly.
+    width = int(stage["width"])
+    o_rw, o_rv = tile_split(stage["o_r"], (width, width), -1, matrix_sharding)
+    o_schur = _matrix_layout(o_rw - matmul(o_rv, b_r, transb="C"), matrix_sharding)
+    u_drop = _matrix_layout(u_r * (~keep_s)[:, None, :], matrix_sharding)
+    schur_dropped = jnp.sum(jnp.abs(matmul(o_schur, u_drop)) ** 2, axis=(-2, -1))
+    schur_total = jnp.maximum(
+        jnp.sum(jnp.abs(o_schur) ** 2, axis=(-2, -1)),
+        jnp.sum(jnp.abs(o_rw) ** 2, axis=(-2, -1)),
+    )
+    schur_dropped_fraction = schur_dropped / jnp.where(schur_total > 0, schur_total, 1.0)
+    del o_rw, o_rv, o_schur, u_drop
     y_s = u_r * (keep_s / jnp.sqrt(jnp.where(keep_s, gamma_r, 1)))[:, None, :]
     del u_r
     # Y = P diag(Y_S, I_kept): Schur modes, then the kept v directions.
@@ -1091,6 +1328,7 @@ def paired_stage(stage, gamma_r, u_r, *, matmul, gates, matrix_sharding=None, gr
     out = {k: v for k, v in stage.items() if k not in ("schur", "h_r", "b_r", "g_r")}
     out.update(reduced=reduced, y=y, keep_r=keep_r, count_r=count_r, gamma_r=gamma_r, ratio_r=ratio_r,
                metric_r_ok=metric_r_ok,
+               schur_dropped_weight_fraction=schur_dropped_fraction,
                paired_metric_residual_relative=paired_metric_diagnostics["metric_inverse_root_residual_relative"],
                paired_metric_iterations=paired_metric_diagnostics["metric_inverse_root_iterations"])
     return out
@@ -1122,7 +1360,9 @@ def output_stage(stage, mu, rotation, *, matmul, gates, retain_span=False, matri
     positive = retained & (mu > 0)
     weight = jnp.sum(jnp.abs(c) ** 2, axis=-2)
     total = jnp.sum(weight, axis=-1)
-    infinite = jnp.sum(jnp.where(retained, 0, weight), axis=-1) / jnp.where(total > 0, total, 1)
+    infinite_mu = jnp.sum(jnp.where(retained, 0, weight), axis=-1) / jnp.where(total > 0, total, 1)
+    schur_dropped = stage.get("schur_dropped_weight_fraction", jnp.zeros_like(infinite_mu))
+    infinite = infinite_mu + schur_dropped
     safe = jnp.where(positive, mu, 1)
     b = c * (jnp.sqrt(2.0) / safe * positive)[:, None, :]
     poles2 = jnp.where(positive, 1 / safe**2, 1.0)

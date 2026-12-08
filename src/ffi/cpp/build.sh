@@ -49,6 +49,10 @@ BUILD_DIR="${LORRAX_FFI_BUILD_DIR:-${SCRIPT_DIR}/build}"
 NVHPC_ROOT="${LORRAX_NVHPC_ROOT:-}"
 NVHPC_CUDA="${LORRAX_NVHPC_CUDA:-12.9}"
 NVHPC_MOUNT="${LORRAX_NVHPC_MOUNT:-/lorrax_nvhpc}"
+case "$(uname -m)" in
+    aarch64|arm64) CUDA_TARGET_ARCH="sbsa-linux" ;;
+    *)             CUDA_TARGET_ARCH="x86_64-linux" ;;
+esac
 
 if [[ -z "${NVHPC_ROOT}" ]]; then
     # Second source of truth, same fact: the runtime subpath.  Its first
@@ -76,8 +80,8 @@ if [[ -z "${NVHPC_ROOT}" ]]; then
                 [[ -d "$_s" ]] || continue
                 _s="$(basename "$_s")"
                 # Only real stages: a dir with the cuSOLVERMp header tree.
-                [[ -f "${NVHPC_MOUNT}/${_s}/math_libs/${NVHPC_CUDA}/targets/x86_64-linux/include/cusolverMp.h" ]] || continue
-                if [[ -f "${NVHPC_MOUNT}/${_s}/math_libs/${NVHPC_CUDA}/targets/x86_64-linux/include/cal.h" ]]; then
+                [[ -f "${NVHPC_MOUNT}/${_s}/math_libs/${NVHPC_CUDA}/targets/${CUDA_TARGET_ARCH}/include/cusolverMp.h" ]] || continue
+                if [[ -f "${NVHPC_MOUNT}/${_s}/math_libs/${NVHPC_CUDA}/targets/${CUDA_TARGET_ARCH}/include/cal.h" ]]; then
                     echo "           ${_s}  (has cal.h -> LORRAX_FFI_HAVE_CAL=ON)" >&2
                 else
                     echo "           ${_s}  (no cal.h -> needs -DLORRAX_FFI_HAVE_CAL=OFF)" >&2
@@ -140,7 +144,7 @@ PYTHON_EXE="${LORRAX_FFI_PYTHON:-/usr/bin/python3}"
 # fails deep inside the compile on a missing cal.h — a confusing error for
 # a decision that is fully determined by the tree we just chose.  Check it
 # here, where the tree is in hand, and name the flag.
-CAL_INC="${NVHPC_ROOT}/math_libs/${NVHPC_CUDA}/targets/x86_64-linux/include/cal.h"
+CAL_INC="${NVHPC_ROOT}/math_libs/${NVHPC_CUDA}/targets/${CUDA_TARGET_ARCH}/include/cal.h"
 CAL_ARGS=()
 if [[ -n "${LORRAX_FFI_HAVE_CAL:-}" ]]; then
     # Explicit wins, unexamined: a port may know something this check does not.

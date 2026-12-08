@@ -423,6 +423,16 @@ def _announce_lu(kind, mesh, nq, n, side, nrhs, mb_a, nb_a, mb_b=None, nb_b=None
                f"({'one tile per rank' if one else 'relabeled block-cyclic'}{pad}){rhs}.")
 
 
+_POSTED_GETRS_ROOMS_LOCK = threading.Lock()
+_POSTED_GETRS_ROOMS: dict[tuple[int, int], int] = {}
+
+
+def current_getrs_room(side: int, cols: int) -> int | None:
+    """Last room posted via :func:`post_getrs_room` for padded ``(side, cols)``, or ``None``."""
+    with _POSTED_GETRS_ROOMS_LOCK:
+        return _POSTED_GETRS_ROOMS.get((int(side), int(cols)))
+
+
 def post_getrs_room(n: int, nrhs: int, nbytes, *, mesh: Mesh, room=None) -> bool:
     """Post ``nbytes`` per rank (``None`` withdraws it) as the room the getrs chunks of a fused
     ``n x nrhs`` solve on ``mesh`` may take beside everything else its program holds: the handler
@@ -438,7 +448,15 @@ def post_getrs_room(n: int, nrhs: int, nbytes, *, mesh: Mesh, room=None) -> bool
     side, mb, _ = lu_layout(int(n), Px, Py, room)
     cols, _ = rhs_layout(int(nrhs), Py, mb != side // Px)
     fn.argtypes, fn.restype = (ctypes.c_int64,) * 3, ctypes.c_int
-    return fn(side, cols, -1 if nbytes is None else max(0, int(nbytes))) == 0
+    val = -1 if nbytes is None else max(0, int(nbytes))
+    ok = fn(side, cols, val) == 0
+    if ok:
+        with _POSTED_GETRS_ROOMS_LOCK:
+            if val < 0:
+                _POSTED_GETRS_ROOMS.pop((int(side), int(cols)), None)
+            else:
+                _POSTED_GETRS_ROOMS[(int(side), int(cols))] = val
+    return ok
 
 
 def _largest_block(local: int) -> int:

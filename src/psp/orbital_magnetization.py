@@ -79,21 +79,19 @@ MU_B_PREFACTOR = 0.5  # |m_e/hbar^2| in Ry-a0^2 units (magnitude; sign handled b
 VELOCITY_ARTIFACT = "velocity_only.h5"
 
 
-def dft_velocity_full_bz(wfn, sym, *, nbnd, mesh, artifact, pseudos):
-    """Return ``(v, source)``: host ``(nk_full, 3, nbnd, nbnd)`` velocity.
+def dft_velocity_star_wedge(wfn, sym, *, nbnd, mesh, artifact, pseudos):
+    """Return ``(v_wedge, wedge_kind, wedge_labels, source)`` on the star wedge.
 
-    ``v[k, a, m, n] = <u_mk| dH_k/dk_a |u_nk>`` (Ry*Bohr) on the full BZ in
-    ``sym`` order.  ``artifact`` (the dipole producer's ``velocity_only.h5``)
-    is read through SlabIO when it exists; its WFN fingerprint, k grid,
-    reciprocal lattice and band manifold are authenticated by
-    :func:`gw.qsgw_head.load_dft_velocity_head`, and its operator (including
-    the DFT+U stamp) is the producer's.  Without it the band-sharded q=0
-    sweep runs here on the file wedge and is unfolded with the typed polar
-    action.  The band matrices are gathered to every rank: the formula below
-    is host algebra that every process executes.
+    Sweeps or gathers only the ``n_orbits`` star-wedge k-points instead of the
+    full BZ (``r_k×`` smaller host memory and sweep work). ``wedge_kind`` is
+    ``"ibz_star"`` (untransformed WFN IBZ rows ``wedge_labels``), ``"star_rows"``
+    (rows at ``KStarMap.rows`` sliced from a full-BZ artifact), or ``"full"``
+    (when ``sym.parent_k_domain == "full_bz"``).
     """
     from common.mtxel_sweep import blocks_to_host
+    from symmetry_maps import KStarMap, star_tables_of, star_wedge_rows
 
+    is_full = getattr(sym, "parent_k_domain", "ibz") == "full_bz"
     artifact = Path(artifact)
     if artifact.exists():
         from file_io.parallel_transport import HUBBARD_PROVENANCE_ATTR
@@ -117,18 +115,24 @@ def dft_velocity_full_bz(wfn, sym, *, nbnd, mesh, artifact, pseudos):
             nb_file, 0, False)
         head = load_dft_velocity_head(
             str(artifact), mesh=mesh, wfn=wfn, meta=meta_file, config=None)
-        v = blocks_to_host(head.velocity_dft_cart, nb=nb_file)   # (3,nk,nb,nb)
-        v = np.moveaxis(v, 0, 1)[:, :, :nbnd, :nbnd]
         source = (f"{artifact} (bands [0,{nb_file}) stored, [0,{nbnd}) used;"
                   f" DFT+U stamp {hubbard})")
-        return np.ascontiguousarray(v), source
+        if is_full:
+            v = blocks_to_host(head.velocity_dft_cart, nb=nb_file)   # (3,nk,nb,nb)
+            v = np.moveaxis(v, 0, 1)[:, :, :nbnd, :nbnd]
+            return np.ascontiguousarray(v), "full", None, source
+        star = KStarMap(*star_tables_of(sym))
+        v_sel = head.velocity_dft_cart[:, star.rows]
+        v = blocks_to_host(v_sel, nb=nb_file)                        # (3,n_orb,nb,nb)
+        v = np.moveaxis(v, 0, 1)[:, :, :nbnd, :nbnd]
+        return np.ascontiguousarray(v), "star_rows", star.labels.astype(np.int32), source
 
     from common.mtxel_sweep import (SweepGeometry, dipole_operator,
                                     sweep_matrix_elements)
     from common.wfn_layout import band_sphere_spec
     from psp.dft_operators import padded_gvectors
     from psp.hubbard_ops import resolve_hubbard_input
-    from symmetry_maps import unfold_file_wedge_polar_matrix
+    from wfn_loader import IBZRows
 
     # This route has no deck, so it has no Hubbard input: a DFT+U mean field
     # refuses through the one resolver.  Produce velocity_only.h5 with the
@@ -143,21 +147,105 @@ def dft_velocity_full_bz(wfn, sym, *, nbnd, mesh, artifact, pseudos):
             "--pseudo-dir")
     vnl_setup = vnl_ops.build_vnl_setup(
         wfn, sym, None, pseudos, nspinor=int(wfn.nspinor))
-    gtab = padded_gvectors(wfn, k="ibz")
-    psi_G = wfn.load(bands=(0, nbnd), k="ibz", sharding=band_sphere_spec())
+    if is_full:
+        k_spec = "full_bz"
+        wedge_labels = None
+        nk_sweep = int(sym.nk_tot)
+        wedge_kind = "full"
+    else:
+        wedge_labels, _ = star_wedge_rows(sym)
+        n_red = int(wfn.nkpts)
+        k_spec = ("ibz" if (int(wedge_labels.size) == n_red
+                            and np.array_equal(wedge_labels, np.arange(n_red)))
+                  else IBZRows(tuple(int(r) for r in wedge_labels)))
+        nk_sweep = int(wedge_labels.size)
+        wedge_kind = "ibz_star"
+    gtab = padded_gvectors(wfn, k=k_spec)
+    psi_G = wfn.load(bands=(0, nbnd), k=k_spec, sharding=band_sphere_spec())
     geom = SweepGeometry(
         mesh=mesh, fft_grid=np.asarray(wfn.fft_grid),
         ngkmax=int(psi_G.shape[3]), nb=nbnd, ns=int(psi_G.shape[2]),
-        nk=int(sym.nk_red), cell_volume=float(wfn.cell_volume))
+        nk=nk_sweep, cell_volume=float(wfn.cell_volume))
     op = dipole_operator(geom, bvec=wfn.bvec, blat=wfn.blat,
                          vnl_setup=vnl_setup)
     H = sweep_matrix_elements(
         psi_G, operator=op, geom=geom, gvecs=gtab.gvecs, gmask=gtab.mask,
-        box_index=wfn.box_index(k="ibz"), kvecs=np.asarray(gtab.kvecs))
+        box_index=wfn.box_index(k=k_spec), kvecs=np.asarray(gtab.kvecs))
     del psi_G
-    v = blocks_to_host(unfold_file_wedge_polar_matrix(sym, H), nb=nbnd)
-    return v, (f"q=0 dipole sweep over bands [0,{nbnd}) "
-               f"(no {VELOCITY_ARTIFACT} beside the WFN)")
+    v = np.ascontiguousarray(blocks_to_host(H, nb=nbnd))
+    return v, wedge_kind, wedge_labels, (
+        f"q=0 dipole sweep over bands [0,{nbnd}) on {nk_sweep} star-wedge k "
+        f"(no {VELOCITY_ARTIFACT} beside the WFN)")
+
+
+def dft_velocity_full_bz(wfn, sym, *, nbnd, mesh, artifact, pseudos):
+    """Return ``(v, source)``: host ``(nk_full, 3, nbnd, nbnd)`` velocity.
+
+    ``v[k, a, m, n] = <u_mk| dH_k/dk_a |u_nk>`` (Ry*Bohr) on the full BZ in
+    ``sym`` order.  Sweeps on the star wedge and unfolds with ``unfold_vector``
+    (polar, time-odd).
+    """
+    from symmetry_maps import unfold_vector
+
+    v_wedge, wedge_kind, _, source = dft_velocity_star_wedge(
+        wfn, sym, nbnd=nbnd, mesh=mesh, artifact=artifact, pseudos=pseudos)
+    if wedge_kind == "full":
+        return v_wedge, source
+    v_full = unfold_vector(
+        sym, v_wedge,
+        wedge=("ibz_star" if wedge_kind == "ibz_star" else "star"),
+        axial=False, time_odd=True, component_axis=1)
+    return np.ascontiguousarray(v_full), source
+
+
+def orbital_pieces_star_sum(V_wedge, E_wedge, sym, *, nocc, deps_tol,
+                            wedge_kind: str = "ibz_star"):
+    """Evaluate ``(PA, PB)`` on the star wedge and average over the full BZ.
+
+    Each per-k orbital cross-product pseudovector transforms with the axial
+    time-odd action ``(-1)^{theta_s} det(R_cart) R_cart`` on its imaginary part
+    (the physical orbital moment) and axial time-even ``det(R_cart) R_cart`` on
+    its real part, matching the full-BZ sum to machine precision in ``1/r_k``
+    work and memory.
+    """
+    from symmetry_maps import KStarMap, star_tables_of
+
+    n_wedge, _, nbnd, _ = V_wedge.shape
+    nk_tot = int(sym.nk_tot)
+    PA = np.zeros((3, nbnd, nbnd), dtype=np.complex128)
+    PB = np.zeros((3, nbnd, nbnd), dtype=np.complex128)
+    if wedge_kind == "full":
+        w_k = 1.0 / nk_tot
+        for ik in range(n_wedge):
+            pa, pb = orbital_pieces_at_k(V_wedge[ik], E_wedge[ik], nocc, deps_tol)
+            PA += w_k * pa
+            PB += w_k * pb
+        return PA, PB
+
+    irr, sidx, nss = star_tables_of(sym)
+    star = KStarMap(irr, sidx, nss)
+    R_odd = np.asarray(
+        sym.cartesian_action(sidx, axial=True, time_odd=True), dtype=np.float64)
+    R_even = np.asarray(
+        sym.cartesian_action(sidx, axial=True, time_odd=False), dtype=np.float64)
+    if wedge_kind == "star_rows":
+        ref = star.rows[star.take]
+        R_odd = np.einsum("kij,klj->kil", R_odd, R_odd[ref])
+        R_even = np.einsum("kij,klj->kil", R_even, R_even[ref])
+    W_odd = np.zeros((n_wedge, 3, 3), dtype=np.float64)
+    W_even = np.zeros((n_wedge, 3, 3), dtype=np.float64)
+    np.add.at(W_odd, star.take, R_odd)
+    np.add.at(W_even, star.take, R_even)
+    W_odd /= float(nk_tot)
+    W_even /= float(nk_tot)
+
+    for i in range(n_wedge):
+        pa, pb = orbital_pieces_at_k(V_wedge[i], E_wedge[i], nocc, deps_tol)
+        PA += (np.einsum("gh,hnm->gnm", W_even[i], pa.real)
+               + 1j * np.einsum("gh,hnm->gnm", W_odd[i], pa.imag))
+        PB += (np.einsum("gh,hnm->gnm", W_even[i], pb.real)
+               + 1j * np.einsum("gh,hnm->gnm", W_odd[i], pb.imag))
+    return PA, PB
 
 
 def spin_moment_ibz(wfn, sym, *, nocc):
@@ -240,7 +328,8 @@ def hf_group_velocity_check(V, eps_grid, kcrys_grid, B, kgrid):
             gc = grad_cart(ik, n)
             if gc is None or np.linalg.norm(gc[:2]) < 0.02:
                 continue
-            mismatch.append(np.abs(V[ik][:, n, n].real[:2] - gc[:2]))
+            v_diag = V[ik][:, n, n].real if V.ndim == 4 else V[ik][:, n].real
+            mismatch.append(np.abs(v_diag[:2] - gc[:2]))
             slopes.append(np.abs(gc[:2]))
     if not mismatch:
         return {"rms": float("nan"), "slope_rms": float("nan"), "nsamples": 0}
@@ -321,16 +410,26 @@ def main(argv=None):
                          f"{list(pseudos)}")
                 break
 
-    V, source = dft_velocity_full_bz(
+    V_wedge, wedge_kind, wedge_labels, source = dft_velocity_star_wedge(
         wfn, sym, nbnd=nbnd, mesh=runtime.mesh,
         artifact=wfn_dir / VELOCITY_ARTIFACT, pseudos=pseudos)
     log.info(f"[orbmag] velocity: {source}")
     nk = int(sym.nk_tot)
-    w_k = 1.0 / nk                                   # uniform full-BZ weight
-    E = np.asarray(wfn.energies[0], dtype=np.float64)[
-        np.asarray(sym.irr_idx_k, dtype=np.int64), :nbnd]
+    energies_file = np.asarray(wfn.energies[0], dtype=np.float64)[:, :nbnd]
+    E = energies_file[np.asarray(sym.irr_idx_k, dtype=np.int64)]
+    E_wedge = E if wedge_kind == "full" else energies_file[wedge_labels]
+    # Unfold only the O(nk * nb) diagonal for the Hellmann-Feynman check.
+    v_diag_wedge = np.diagonal(V_wedge, axis1=-2, axis2=-1)   # (n_wedge, 3, nb)
+    if wedge_kind == "full":
+        v_diag_full = v_diag_wedge
+    else:
+        from symmetry_maps import unfold_vector
+        v_diag_full = unfold_vector(
+            sym, v_diag_wedge,
+            wedge=("ibz_star" if wedge_kind == "ibz_star" else "star"),
+            axial=False, time_odd=True, component_axis=1)
     hf = hf_group_velocity_check(
-        V, E, np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64),
+        v_diag_full, E, np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64),
         np.asarray(wfn.bvec, dtype=np.float64) * float(wfn.blat),
         wfn.kgrid)
     log.info(
@@ -340,13 +439,10 @@ def main(argv=None):
         "Diagnostic only: the central difference spans two grid steps "
         "and follows band index, so crossings on a coarse or flat-band "
         "grid inflate it, and it is blind to the off-diagonal nonlocal term")
-    PA = np.zeros((3, nbnd, nbnd), dtype=np.complex128)
-    PB = np.zeros((3, nbnd, nbnd), dtype=np.complex128)
-    for ik in range(nk):
-        pa, pb = orbital_pieces_at_k(V[ik], E[ik], nocc, deps_tol)
-        PA += w_k * pa
-        PB += w_k * pb
-    del V
+    PA, PB = orbital_pieces_star_sum(
+        V_wedge, E_wedge, sym, nocc=nocc, deps_tol=deps_tol,
+        wedge_kind=wedge_kind)
+    del V_wedge
     cA, cB = PA.sum(axis=(1, 2)), PB.sum(axis=(1, 2))
     # The physical spin moment -mu_B sum_occ <sigma> fixes the reporting axis.
     m_spin = -spin_moment_ibz(wfn, sym, nocc=nocc)

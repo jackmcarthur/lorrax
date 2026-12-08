@@ -151,7 +151,7 @@ Optional
 ### `parent_centroids_file` {: .kw data-type="path" data-default="empty" }
 The parent run's centroid table, overriding the one rebuilt from the parent's `zeta_q.h5` header.
 
-The default table is checked against the bundle's `centroids_charge_md5`; a named table is used as given. A table with a `centroid lattice` line (from `--refine coulomb`) refuses (`GATE centroid_lattice_unported`); select without `--refine` for this driver. Needed by `bse.exciton_bands`, which refits ψ in the parent basis.
+The default table is checked against the bundle's `centroids_charge_md5`; a named table is used as given. A refined table (a `centroid lattice` line) is read on its lattice, and the kept table is written on it. Needed by `bse.exciton_bands`, which refits ψ in the parent basis.
 {: .kw-details }
 
 **Residual check**

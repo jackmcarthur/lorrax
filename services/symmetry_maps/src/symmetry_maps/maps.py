@@ -2263,7 +2263,7 @@ def spinor_rotation_for_sym_row(U_spinor_spatial, sym_idx, n_sym_spatial, *,
 
 
 def apply_spinor_rotation(U, coeff_last):
-    """Apply a scalar or Pauli-spinor rotation without a general GEMM; see docs/architecture/symmetry_register.md."""
+    """Apply a scalar, Pauli (2c), or block-diagonal Dirac bispinor (4c) rotation without a general GEMM; see docs/architecture/symmetry_register.md."""
     u_shape = np.shape(U)
     coeff_shape = np.shape(coeff_last)
     if len(u_shape) < 2 or len(coeff_shape) < 1:
@@ -2271,10 +2271,10 @@ def apply_spinor_rotation(U, coeff_last):
             "apply_spinor_rotation: expected U(...,a,c) and "
             f"coeff_last(...,c); got shapes {u_shape} and {coeff_shape}")
     ns = int(coeff_shape[-1])
-    if ns not in (1, 2):
+    if ns not in (1, 2, 4):
         raise ValueError(
-            "apply_spinor_rotation: spinor extent must be 1 (scalar/non-SOC) "
-            f"or 2 (SOC); got {ns}")
+            "apply_spinor_rotation: spinor extent must be 1 (scalar/non-SOC), "
+            f"2 (SOC/Pauli), or 4 (Dirac bispinor); got {ns}")
     if tuple(int(x) for x in u_shape[-2:]) != (ns, ns):
         raise ValueError(
             "apply_spinor_rotation: U's final axes must match the "
@@ -2291,7 +2291,15 @@ def apply_spinor_rotation(U, coeff_last):
             + U_x[..., 0, 1] * coeff_x[..., 1])
     out1 = (U_x[..., 1, 0] * coeff_x[..., 0]
             + U_x[..., 1, 1] * coeff_x[..., 1])
-    return xp.stack((out0, out1), axis=-1)
+    if ns == 2:
+        return xp.stack((out0, out1), axis=-1)
+    # ns == 4: parity-graded Dirac bispinor block-diagonal 2x2 (+) 2x2 action
+    # diag(D_spin(s), det(R_cart(s_bar)) * D_spin(s)) — two 2-component FMA blocks, zero GEMM.
+    out2 = (U_x[..., 2, 2] * coeff_x[..., 2]
+            + U_x[..., 2, 3] * coeff_x[..., 3])
+    out3 = (U_x[..., 3, 2] * coeff_x[..., 2]
+            + U_x[..., 3, 3] * coeff_x[..., 3])
+    return xp.stack((out0, out1, out2, out3), axis=-1)
 
 
 def tau_phase_row(sym_mat_k, tau, g_kbar):
@@ -2336,6 +2344,7 @@ def unfold_psi(
     sym_mats_k,
     translations,
     U_spinor_spatial,
+    R_cart=None,
 ):
     """ψ at one full-BZ k from ψ at its IBZ representative ``kbar``; see docs/architecture/symmetry_register.md."""
     sym_idx = int(sym_idx)
@@ -2379,8 +2388,14 @@ def unfold_psi(
     # the static service application below contracts, so the array itself is
     # the only source that cannot disagree with what is about to be applied.
     ns = int(np.shape(cnk)[1])
+    # For ns=4 bispinors, det(R_cart[s_spatial]) == det(sym_mats_k[s_spatial]) by
+    # similarity invariance of the determinant; use caller-supplied R_cart when given.
+    R_for_parity = (R_cart if R_cart is not None
+                    else (np.asarray(sym_mats_k[:n_sym_spatial], dtype=np.float64)
+                          if ns == 4 else None))
     U_eff = spinor_rotation_for_sym_row(
-        U_spinor_spatial, sym_idx, n_sym_spatial, nspinor=ns)
+        U_spinor_spatial, sym_idx, n_sym_spatial, nspinor=ns,
+        R_cart=R_for_parity)
 
     # Spinor rotation.  For ns=1 (non-SOC) ``U_eff`` genuinely IS the 1x1
     # identity — the helper is told ``ns`` and returns it — so this
@@ -2561,11 +2576,17 @@ class SymMaps:
 
     def _build_kq_map(self, *, reduced):
         if self._q_map_identity:
-            # Preserve the identity branch's integer-difference convention,
-            # including shifted grids and arbitrary stored full-row order.
+            # Preserve the unified SymMaps contract: kq_map[:, iq_red] indexes
+            # stored WFN order (unshifted integer coords of wfn.kpoints[iq_red]),
+            # while kqfull_map[:, iq_full] indexes canonical C-order unfolded_kpts.
             lookup = _integer_grid_lookup(self._q_map_integer_coords, self._q_map_grid)
+            q_coords = (
+                self._q_map_reduced_integer_coords
+                if reduced and getattr(self, "_q_map_reduced_integer_coords", None) is not None
+                else self._q_map_integer_coords
+            )
             return _integer_kminusq_index_map(
-                self._q_map_integer_coords, self._q_map_integer_coords, self._q_map_grid, lookup)
+                self._q_map_integer_coords, q_coords, self._q_map_grid, lookup)
         qpts = self._q_map_reduced_points if reduced else self._q_map_full_points
         return self._get_kminusq_index_map(
             self._q_map_full_points, qpts,
@@ -2785,18 +2806,48 @@ class SymMaps:
             self._sym_row_ids_search]
         self.translations = np.zeros((1, 3), dtype=np.float64)
 
-        # In no-symmetry case, unfolded grid equals irreducible grid
-        self.unfolded_kpts = np.asarray(wfn.kpoints, dtype=float)
+        # Canonicalize the full-BZ grid to C-order (ix*nky + iy)*nkz + iz,
+        # matching the general (_initialize_k_maps / _initialize_q_maps) branch,
+        # so downstream k-FFTs and q -> -q maps always see a canonical mesh
+        # even when a nosym WFN stores k-points in a non-C-order sequence.
+        kgrid = np.asarray(wfn.kgrid, dtype=np.int32)
+        shift = np.asarray(getattr(wfn, "shift", (0.0, 0.0, 0.0)), dtype=np.float64)
+        shift_frac = shift / kgrid.astype(np.float64)
+        self.unfolded_kpts = self._generate_uniform_full_kpoints(wfn)
+        kx_i, ky_i, kz_i = np.meshgrid(
+            np.arange(int(kgrid[0]), dtype=np.int32),
+            np.arange(int(kgrid[1]), dtype=np.int32),
+            np.arange(int(kgrid[2]), dtype=np.int32),
+            indexing='ij',
+        )
+        self.kvecs_asints = np.stack(
+            [kx_i.ravel(), ky_i.ravel(), kz_i.ravel()], axis=1
+        ).astype(np.int32, copy=False)
 
-        # Maps: each full k maps to itself; only identity symmetry
-        self.irr_idx_k = np.arange(self.unfolded_kpts.shape[0], dtype=np.int32)
+        stored_kpts = np.asarray(wfn.kpoints, dtype=np.float64)
+        stored_wrapped = np.mod(stored_kpts - shift_frac[None, :], 1.0)
+        stored_ints = np.mod(
+            np.rint(stored_wrapped * kgrid[None, :]).astype(np.int32),
+            kgrid[None, :],
+        )
+        stored_lookup = _integer_grid_lookup(stored_ints, kgrid)
+        if stored_lookup is None:
+            raise ValueError('identity k-grid is not a complete integer grid')
+
+        # Maps: irr_idx_k[i_full] = stored WFN row index matching canonical
+        # full-BZ row i_full; kirr_fullids[i_stored] = canonical full-BZ row
+        # matching wfn.kpoints[i_stored]; only identity symmetry.
+        self.irr_idx_k = stored_lookup.astype(np.int32, copy=False)
         self.sym_idx_k = np.zeros(self.unfolded_kpts.shape[0], dtype=np.int32)
 
         self.nk_tot = int(self.unfolded_kpts.shape[0])
         self.nk_red = int(getattr(wfn, 'nkpts', self.nk_tot))
 
-        # kirr_fullids: identity mapping
-        self.kirr_fullids = np.arange(self.nk_red, dtype=np.int32)
+        self.kirr_fullids = (
+            (stored_ints[:, 0].astype(np.int64) * int(kgrid[1])
+             + stored_ints[:, 1].astype(np.int64)) * int(kgrid[2])
+            + stored_ints[:, 2].astype(np.int64)
+        ).astype(np.int32, copy=False)
 
         # Rotation matrices and spinor (identity)
         self.R_grid = np.eye(3, dtype=np.int32)[None, :, :]
@@ -2811,24 +2862,13 @@ class SymMaps:
         self.R_cart = np.concatenate(
             [_R_identity, -_R_identity], axis=0)
         self.U_spinor = np.eye(2, dtype=complex)[None, :, :]
-        # Build direct integer-grid lookup for the identity/no-symmetry case.
-        kgrid = np.asarray(wfn.kgrid, dtype=np.int32)
-        shift = np.asarray(getattr(wfn, "shift", (0.0, 0.0, 0.0)), dtype=np.float64)
-        shift_frac = shift / kgrid.astype(np.float64)
-        kpts_wrapped = np.mod(self.unfolded_kpts - shift_frac[None, :], 1.0)
-        self.kvecs_asints = np.mod(
-            np.rint(kpts_wrapped * kgrid[None, :]).astype(np.int32),
-            kgrid[None, :],
-        )
 
-        lookup = _integer_grid_lookup(self.kvecs_asints, kgrid)
-        if lookup is None:
-            raise ValueError('identity k-grid is not a complete integer grid')
         self._q_map_grid = kgrid.copy()
         self._q_map_identity = True
         self._q_map_reduced_points = None
         self._q_map_full_points = self.unfolded_kpts.copy()
         self._q_map_integer_coords = self.kvecs_asints.copy()
+        self._q_map_reduced_integer_coords = stored_ints.copy()
 
         # Integer q enumerations for k' - k outside the first BZ.
         self.all_unfolded_qpts, _ = _unwrapped_grid_q_tables(
@@ -3036,13 +3076,14 @@ class SymMaps:
 
     def _generate_uniform_full_kpoints(self, wfn):
         """Return the full uniform crystal-coordinate k-grid implied by the WFN metadata."""
+        shift = np.asarray(getattr(wfn, "shift", (0.0, 0.0, 0.0)), dtype=np.float64)
         kx = np.linspace(0, 1, wfn.kgrid[0], endpoint=False)
         ky = np.linspace(0, 1, wfn.kgrid[1], endpoint=False)
         kz = np.linspace(0, 1, wfn.kgrid[2], endpoint=False)
 
-        kx += wfn.shift[0] / wfn.kgrid[0]
-        ky += wfn.shift[1] / wfn.kgrid[1]
-        kz += wfn.shift[2] / wfn.kgrid[2]
+        kx += shift[0] / wfn.kgrid[0]
+        ky += shift[1] / wfn.kgrid[1]
+        kz += shift[2] / wfn.kgrid[2]
 
         kpts_mesh = np.meshgrid(kx, ky, kz, indexing='ij')
         return self._wrap_to_bz(np.stack([k.flatten() for k in kpts_mesh]).T)
@@ -3299,7 +3340,7 @@ class SymMaps:
         return unfold_psi(
             coefficients, sym_idx=row, g_kbar=g_parent,
             sym_mats_k=self.sym_mats_k, translations=self.translations,
-            U_spinor_spatial=self.U_spinor)
+            U_spinor_spatial=self.U_spinor, R_cart=self.R_cart)
 
     @staticmethod
     def get_spinor_rotations(wfn, sym_matrices_cart):
@@ -3344,12 +3385,13 @@ class SymMaps:
             
             # Quaternion components
             q0, q1, q2, q3 = q
-            
+            q0 = float(np.clip(q0, -1.0, 1.0))
+
             # Compute the angle
             theta = 2 * np.arccos(q0)
-            
+
             # Handle axis calculation
-            sin_theta_over_2 = np.sqrt(1 - q0**2)
+            sin_theta_over_2 = np.sqrt(max(0.0, 1.0 - q0**2))
             if sin_theta_over_2 < 1e-8 or np.isclose(theta, 0) or np.isclose(theta, 2 * np.pi):
                 theta = 0.0
                 n = np.array([1.0, 0.0, 0.0])
@@ -3433,9 +3475,19 @@ class SymMaps:
         """Return BGW's kg0 for the selected full-zone k-point; see docs/architecture/symmetry_register.md."""
         if sym_idx >= len(self.sym_matrices):
             q_full = np.asarray(sym_krep @ wfn.kpoints[kbar_idx], dtype=np.float64)
-            q_inzone = q_full % 1.0
+            unfolded = getattr(self, "unfolded_kpts", None)
+            if unfolded is not None and nk is not None and 0 <= int(nk) < len(unfolded):
+                k_full = np.asarray(unfolded[nk], dtype=np.float64)
+                kg0 = np.rint(k_full - q_full).astype(np.int32)
+                if not np.allclose(q_full + kg0, k_full, atol=1e-6):
+                    raise ValueError(
+                        f"Failed to determine symmetry umklapp for nk={nk}: "
+                        f"k_full={k_full}, S*kbar={q_full}, kg0={kg0}"
+                    )
+                return kg0
+            q_inzone = np.mod(q_full, 1.0)
             q_inzone[q_inzone > 0.9999] = 0.0
-            return (q_inzone - q_full).astype(np.int32)
+            return np.rint(q_inzone - q_full).astype(np.int32)
 
         k_full = np.asarray(self.unfolded_kpts[nk], dtype=np.float64)
         skbar = np.asarray(sym_krep @ wfn.kpoints[kbar_idx], dtype=np.float64)
@@ -3838,26 +3890,14 @@ def unfold_file_wedge_band_operator(sym, data, *, trs_rule):
 def unfold_file_wedge_polar_matrix(sym, data, *, component_axis=-3,
                                    time_odd=True, rows=None):
     """FILE-wedge polar band matrix → full BZ, on the input's backend; ``time_odd=False`` for a time-even vector (position); ``rows`` returns only those full-BZ rows; see docs/architecture/symmetry_register.md."""
-    out = unfold_file_wedge_to_full_bz(sym, data, rows=rows)
-    sym_rows = np.asarray(sym.sym_idx_k, dtype=np.int32)
-    rotations = np.asarray(sym.cartesian_action(
-        sym_rows, axial=False, time_odd=bool(time_odd)), dtype=np.float64)
-    if sym_rows.shape != (int(sym.nk_tot),):
-        raise ValueError(
-            "unfold_file_wedge_polar_matrix: sym.sym_idx_k must have one "
-            f"row per full k-point; got {sym_rows.shape}, expected "
-            f"({int(sym.nk_tot)},).")
-    if (rotations.ndim != 3 or rotations.shape[1:] != (3, 3)
-            or rotations.shape[0] != sym_rows.shape[0]):
-        raise ValueError(
-            "unfold_file_wedge_polar_matrix: invalid canonical symmetry-row "
-            f"map {sym_rows.shape} for Cartesian actions {rotations.shape}.")
-    if rows is not None:
-        rotations = rotations[np.asarray(rows, dtype=np.int64)]
-    return apply_band_matrix_symmetry(
-        out,
-        component_mix=rotations,
+    return unfold_vector(
+        sym,
+        data,
+        wedge="file",
+        axial=False,
+        time_odd=bool(time_odd),
         component_axis=component_axis,
+        rows=rows,
     )
 
 
@@ -3867,11 +3907,97 @@ def reduce_full_bz_to_file_wedge(sym, data):
     return _take_rows(data, rows)
 
 
-def unfold_star_wedge_to_full_bz(sym, data):
-    """STAR wedge → full BZ; see docs/architecture/symmetry_register.md."""
+def unfold_star_wedge_to_full_bz(sym, data, *, rows=None):
+    """STAR wedge → full BZ (``rows``: only those full-BZ rows); see docs/architecture/symmetry_register.md."""
     irr, sidx, nss = _star_tables_of(sym)
-    return star_broadcast(data, irr, sidx, nss, trs_reference="star_row")
+    return star_broadcast(data, irr, sidx, nss, trs_reference="star_row",
+                          rows=rows)
 
+
+
+def unfold_vector(
+    sym,
+    data_wedge,
+    *,
+    wedge: str = "star",
+    axial: bool = False,
+    time_odd: bool = True,
+    component_axis: int = -3,
+    rows=None,
+):
+    """Unfold a Cartesian vector (polar/axial, time-even/time-odd) from IBZ to full BZ.
+
+    Supports ``"star"`` (evaluated on ``star_rows``), ``"ibz_star"`` (evaluated on
+    untransformed ``IBZRows(star_labels)``), and ``"file"`` (``sym.nk_red`` rows),
+    on NumPy or JAX (preserving sharding).
+    """
+    if wedge not in ("star", "ibz_star", "file"):
+        raise ValueError(
+            f"wedge must be 'star', 'ibz_star', or 'file'; got {wedge!r}."
+        )
+    irr, sidx, nss = _star_tables_of(sym)
+    nk_tot = int(sym.nk_tot)
+    if sidx.shape != (nk_tot,):
+        raise ValueError(
+            f"sym.sym_idx_k must have shape ({nk_tot},); got {sidx.shape}."
+        )
+    if wedge == "file":
+        out = unfold_file_wedge_to_full_bz(sym, data_wedge, rows=rows)
+        ref_rows = None
+    else:
+        n_rows = int(np.shape(data_wedge)[0])
+        _, star_labels = _star_row_order(irr)
+        if n_rows != int(star_labels.size):
+            raise ValueError(
+                f"unfold with wedge={wedge!r}: operand has {n_rows} rows but "
+                f"the STAR wedge has {int(star_labels.size)} orbits "
+                f"(file wedge sym.nk_red={int(sym.nk_red)})."
+            )
+        if wedge == "ibz_star":
+            out = star_broadcast(
+                data_wedge, irr, sidx, nss,
+                irr_labels=star_labels, trs_reference="ibz_slab", rows=rows,
+            )
+            ref_rows = None
+        else:
+            out = unfold_star_wedge_to_full_bz(sym, data_wedge, rows=rows)
+            ref_rows, _ = _star_conj_flags(irr, sidx, nss)
+
+    rot = np.asarray(
+        sym.cartesian_action(sidx, axial=bool(axial), time_odd=bool(time_odd)),
+        dtype=np.float64,
+    )
+    if rot.ndim != 3 or rot.shape[1:] != (3, 3) or rot.shape[0] != sidx.shape[0]:
+        raise ValueError(
+            f"invalid Cartesian action table shape {rot.shape} for sym_rows {sidx.shape}."
+        )
+    if ref_rows is not None:
+        # For a star wedge, V[ref] = R(s_ref) C_{s_ref}(V_ibz), so
+        # V[k] = (R(s_k) R(s_ref)^T) C_{s_k XOR s_ref}(V[ref]).
+        rot = np.einsum("kij,klj->kil", rot, rot[ref_rows])
+    if rows is not None:
+        rot = rot[np.asarray(rows, dtype=np.int64)]
+
+    ndim = int(np.ndim(out))
+    ax = int(component_axis)
+    if ax < 0:
+        ax += ndim
+    if ndim >= 3 and 0 < ax < ndim - 2:
+        return apply_band_matrix_symmetry(
+            out, component_mix=rot, component_axis=ax)
+    if ax <= 0 or ax >= ndim:
+        raise ValueError(
+            f"component axis {component_axis} resolves to {ax}, which must be in [1, {ndim})."
+        )
+    if int(np.shape(out)[ax]) != 3:
+        raise ValueError(
+            f"Cartesian component axis {component_axis} (resolved {ax}) must have extent 3; "
+            f"got shape {np.shape(out)}."
+        )
+    xp = jnp if isinstance(out, (jax.Array, jax.core.Tracer)) else np
+    x = xp.asarray(out)
+    R = xp.asarray(rot, dtype=xp.result_type(x.dtype, xp.float64))
+    return xp.moveaxis(xp.einsum("koi,ki...->ko...", R, xp.moveaxis(x, ax, 1)), 1, ax)
 
 def star_spread(A_full, irr_idx_k, sym_idx_k, n_sym_spatial):
     """max residual of ``A_full`` against its own star, by the right rule; see docs/architecture/symmetry_register.md."""

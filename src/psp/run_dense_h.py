@@ -28,8 +28,7 @@ Usage (one rank per GPU):
 """
 from __future__ import annotations
 
-from runtime import debug_print, initialize_communicator_stack
-RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+from runtime import debug_print, initialize_communicator_stack, read_verbose_switches
 
 import argparse
 import functools
@@ -37,28 +36,78 @@ import math
 import os
 import time
 
-import numpy as np
-import jax
-import jax.numpy as jnp
-from jax import shard_map
-from jax.sharding import PartitionSpec as P
-
-import distrib_la
-from common.collectives import (gather_to_host, process_count, process_rank,
-                                psum_replicate, single_device_mesh)
 from common.log import get_logger
-from common.gpu_utils import device_budget_bytes, resolve_device_budget_gb
-from file_io import CrystalData
-from file_io.qp_wfn import write_complete_wfn_h5
-from psp.dft_operators import (dense_matrix_k, dense_matrix_k_sharded,
-                               setup_H_k_from_kvec)
-from psp.gvec_utils import reorder_to_qe
-from psp.operator_checks import dense_h_bytes, validate_dense_h_inputs
-from psp.pseudos import load_pseudopotentials
-from psp.scf_potential import build_dft_potentials
-from wfn_loader import WfnLoader
 
 log = get_logger(__name__)
+
+from typing import TYPE_CHECKING
+
+RUNTIME = None
+_DEPS_LOADED = False
+_DEFERRED_EXPORTS = frozenset({
+    "np", "jax", "jnp", "shard_map", "P", "distrib_la",
+    "gather_to_host", "process_count", "process_rank", "psum_replicate",
+    "single_device_mesh", "device_budget_bytes", "resolve_device_budget_gb",
+    "CrystalData", "write_complete_wfn_h5", "dense_matrix_k",
+    "dense_matrix_k_sharded", "setup_H_k_from_kvec", "reorder_to_qe",
+    "dense_h_bytes", "validate_dense_h_inputs", "load_pseudopotentials",
+    "build_dft_potentials", "WfnLoader",
+})
+
+if TYPE_CHECKING:
+    from typing import Any
+    _LAZY: Any = None
+    np = jax = jnp = shard_map = P = distrib_la = _LAZY
+    gather_to_host = process_count = process_rank = psum_replicate = _LAZY
+    single_device_mesh = device_budget_bytes = resolve_device_budget_gb = _LAZY
+    CrystalData = write_complete_wfn_h5 = dense_matrix_k = _LAZY
+    dense_matrix_k_sharded = setup_H_k_from_kvec = reorder_to_qe = _LAZY
+    dense_h_bytes = validate_dense_h_inputs = load_pseudopotentials = _LAZY
+    build_dft_potentials = WfnLoader = _LAZY
+
+
+def _load_deps():
+    global _DEPS_LOADED
+    if _DEPS_LOADED:
+        return
+    import numpy as np
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    import distrib_la
+    from common.collectives import (gather_to_host, process_count, process_rank,
+                                    psum_replicate, single_device_mesh)
+    from common.gpu_utils import device_budget_bytes, resolve_device_budget_gb
+    from file_io import CrystalData
+    from file_io.qp_wfn import write_complete_wfn_h5
+    from psp.dft_operators import (dense_matrix_k, dense_matrix_k_sharded,
+                                   setup_H_k_from_kvec)
+    from psp.gvec_utils import reorder_to_qe
+    from psp.operator_checks import dense_h_bytes, validate_dense_h_inputs
+    from psp.pseudos import load_pseudopotentials
+    from psp.scf_potential import build_dft_potentials
+    from wfn_loader import WfnLoader
+
+    _ns = locals()
+    for _k in _DEFERRED_EXPORTS:
+        globals().setdefault(_k, _ns[_k])
+    _DEPS_LOADED = True
+
+
+def _ensure_runtime():
+    global RUNTIME
+    if RUNTIME is None:
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+    _load_deps()
+    return RUNTIME
+
+
+def __getattr__(name: str):
+    if name in _DEFERRED_EXPORTS:
+        _load_deps()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def padded_ngkmax_for_mesh(ngkmax: int, nspinor: int, mesh) -> int:
@@ -96,6 +145,7 @@ def resolve_dense_h_eigh(
       ``eigh`` (zero inter-rank overhead when k-points saturate the ranks and
       fit on one device).
     """
+    _load_deps()
     choice = str(eigh_backend or "auto").strip().lower()
     if mesh is None or int(mesh.size) <= 1 or choice == "off":
         return (
@@ -138,6 +188,7 @@ def resolve_dense_h_eigh(
 
 @functools.lru_cache(maxsize=16)
 def _sharded_hermitian_skew_kernel(mesh):
+    _load_deps()
     px = int(mesh.shape["x"])
     py = int(mesh.shape["y"])
     if px != py:
@@ -159,6 +210,7 @@ def _sharded_hermitian_skew_kernel(mesh):
 
 
 def _sharded_hermitian_skew(H_sharded, h_pad, mesh) -> float:
+    _load_deps()
     kernel = _sharded_hermitian_skew_kernel(mesh)
     if kernel is not None:
         return float(gather_to_host(kernel(H_sharded, h_pad)))
@@ -169,6 +221,7 @@ def _sharded_hermitian_skew(H_sharded, h_pad, mesh) -> float:
 
 @functools.lru_cache(maxsize=16)
 def _sharded_pad_leak_kernel(mesh, nG: int, ngkmax: int, nbands: int):
+    _load_deps()
     def _leak(V_tile):
         r_len = int(V_tile.shape[0])
         c_len = int(V_tile.shape[1])
@@ -192,6 +245,7 @@ def _sharded_pad_leak_kernel(mesh, nG: int, ngkmax: int, nbands: int):
 
 def solve_k(H_k, gvecs_file, nspinor, eigh, nbands, *, mesh=None, distributed: bool = False):
     """ε and c for one k: the dense H on its (padded) sphere, one full eigh, source G order."""
+    _load_deps()
     if H_k.nG != gvecs_file.shape[0]:
         raise ValueError(
             f"the ecutwfc sphere holds {H_k.nG} G but the source WFN holds "
@@ -262,6 +316,7 @@ def solve_k(H_k, gvecs_file, nspinor, eigh, nbands, *, mesh=None, distributed: b
 
 def run_dense_h(save_dir, wfn_path, output_path, *, sys_dim, pseudo_dir=None,
                 nbands=None, nc_gga_branch=None, eigh_backend: str = "auto"):
+    _ensure_runtime()
     rank, nproc = process_rank(), process_count()
     verbose = rank == 0
     mesh = RUNTIME.mesh
@@ -360,7 +415,9 @@ def run_dense_h(save_dir, wfn_path, output_path, *, sys_dim, pseudo_dir=None,
     return energies
 
 
-def main():
+def main(argv=None):
+    raw_argv = None if argv is None else list(argv)
+    read_verbose_switches(raw_argv)
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
         description="Dense H_k on the full G-sphere, complete eigh -> WFN.h5")
@@ -378,12 +435,14 @@ def main():
                         help="QE's noncollinear GGA branch (magnetic runs; "
                              "the .save does not record it)")
     parser.add_argument("--eigh-backend",
-                        choices=distrib_la.EIGH_BACKENDS,
+                        choices=("auto", "off", "distributed", "cusolvermp",
+                                 "elpa", "scalapack", "one_device"),
                         default="auto",
                         help="eigh backend policy ('auto' engages distributed "
                              "eigh when over budget or nk=1 and available; "
                              "'off' forces k-parallel local eigh)")
-    args = parser.parse_args()
+    args = parser.parse_args(raw_argv)
+    _ensure_runtime()
     resolve_device_budget_gb(args.memory_per_device_gb or 0.0)
     run_dense_h(args.save, args.wfn, args.output, sys_dim=args.sys_dim,
                 pseudo_dir=args.pseudo_dir, nbands=args.nbands,

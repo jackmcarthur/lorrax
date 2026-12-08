@@ -9,13 +9,14 @@ using zero external NUFFT dependencies (100% CUDA / ROCm / CPU portable).
 
 Design (two halves):
   Half A (one-time setup, NEVER called inside L-BFGS):
-    - 20-point 1D Gauss-Legendre quadrature on ``[0, 1]`` computes the exact 1D Fourier transform
+    - 48-point 1D Gauss-Legendre quadrature on ``[0, 1]`` computes the exact 1D Fourier transform
       ``hat_phi_ES(g)`` of Barnett's ES kernel ``phi_ES(z) = exp(beta * (sqrt(1 - z^2) - 1))``, ``|z| <= 1``,
       where the 1D stencil spans ``2*w`` oversampled grid cells (half-width ``w``: ``w=6`` -> 12 pts, ``~1e-11``;
       ``w=8`` -> 16 pts, ``~3e-14`` at ``sigma=2.0`` with Barnett's optimal ``beta = pi * (2*w) * (1 - 1/(2*sigma))``).
     - Deconvolve Fourier modes by ``1 / (hat_phi_x(g_x) hat_phi_y(g_y) hat_phi_z(g_z))``.
-    - Run ONE 3D IFFT via ``common.fft_helpers.local_ifftn3`` onto a smooth oversampled grid
-      ``(N1, N2, N3)``, storing ``U`` channels-last ``(N1, N2, N3, C)`` for coalesced GPU stencil gathers.
+    - Run ONE 3D IFFT via ``common.fourier_plan.LocalFourierPlan`` (falling back to
+      ``common.fft_helpers.local_ifftn3`` when a monolithic full-box FFT is faster) onto a smooth
+      oversampled grid ``(N1, N2, N3)``, storing ``U`` channels-last ``(N1, N2, N3, C)`` for coalesced GPU stencil gathers.
 
   Half B (inside L-BFGS, pure JAX, ZERO 3D FFTs):
     - Separable 3D gather-contract along z, y, x scanning over the outer x-stencil index and
@@ -38,8 +39,38 @@ import jax.numpy as jnp
 from jax import lax
 
 from common.fft_helpers import local_ifftn3
+from common.fourier_plan import LocalFourierPlan
 
 _DEFAULT_CHUNK_BYTES = 16 << 20   # 16 MiB virtual 4D stencil target (<= 2 MiB L2-resident 3D intermediate)
+_PLAN_CACHE: dict = {}            # bounded (max 8) LocalFourierPlan cache keyed by (device_kind, n1, n2, n3, h0, h1, h2)
+_PLAN_CACHE_MAX = 8
+
+
+def _axis_support(h: int, n_len: int) -> np.ndarray:
+    """Sorted compact frequency indices ``[0..h, n_len-h..n_len-1]`` for ``|g| <= h`` on grid ``n_len``."""
+    if h <= 0:
+        return np.zeros(1, dtype=np.int32)
+    return np.concatenate([
+        np.arange(0, h + 1, dtype=np.int32),
+        np.arange(n_len - h, n_len, dtype=np.int32),
+    ])
+
+
+def _nufft_fourier_plan(grid_shape: tuple[int, int, int], bounds: tuple[int, int, int]) -> LocalFourierPlan:
+    """Cached ``LocalFourierPlan`` embedding ``(2*h0+1, 2*h1+1, 2*h2+1) -> (N1, N2, N3)`` with ``sign=+1, norm='forward'``."""
+    device_kind = str(jax.devices()[0].device_kind)
+    key = (device_kind,) + grid_shape + bounds
+    plan = _PLAN_CACHE.get(key)
+    if plan is None:
+        if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
+            _PLAN_CACHE.clear()
+        in_sup = {-3 + d: _axis_support(bounds[d], grid_shape[d]) for d in range(3)}
+        plan = LocalFourierPlan(
+            grid_shape, (-3, -2, -1), sign=+1, norm="forward",
+            in_support=in_sup, device_kind=device_kind,
+        )
+        _PLAN_CACHE[key] = plan
+    return plan
 
 
 def _smooth_even(n: int) -> int:
@@ -83,7 +114,7 @@ def nufft_grid_bytes(n_channels: int, bounds, w: int = 8, sigma: float = 2.0, it
     return int(n_channels) * int(n1) * int(n2) * int(n3) * int(itemsize)
 
 
-def es_hat_1d(g_1d, n_grid: int, w: int = 8, beta: float | None = None, sigma: float = 2.0, n_gl: int = 20):
+def es_hat_1d(g_1d, n_grid: int, w: int = 8, beta: float | None = None, sigma: float = 2.0, n_gl: int = 48):
     """Exact 1D Fourier transform ``hat_phi_ES(g)`` via ``n_gl``-point Gauss-Legendre quadrature on ``[0, 1]``."""
     w_i = int(w)
     b = default_beta(w_i, sigma) if beta is None else float(beta)
@@ -97,7 +128,7 @@ def es_hat_1d(g_1d, n_grid: int, w: int = 8, beta: float | None = None, sigma: f
 
 
 def prepare_sparse(coeffs, g_int, bounds, w: int = 8, sigma: float = 2.0, beta: float | None = None,
-                   n_gl: int = 20):
+                   n_gl: int = 48):
     """Half A (sparse modes): deconvolve and 3D IFFT ``(..., C, n_G) -> (..., N1, N2, N3, C)``.
 
     Parameters
@@ -121,18 +152,29 @@ def prepare_sparse(coeffs, g_int, bounds, w: int = 8, sigma: float = 2.0, beta: 
     c_arr = jnp.asarray(coeffs)
     c_dec = c_arr * deconv
 
-    flat_idx = ((g_arr[:, 0] % n1) * n2 + (g_arr[:, 1] % n2)) * n3 + (g_arr[:, 2] % n3)
     lead = c_arr.shape[:-2]
     nc = c_arr.shape[-2]
-    box = jnp.zeros(lead + (nc, n_tot), c_arr.dtype).at[..., flat_idx].add(c_dec)
-    grid = local_ifftn3(box.reshape(lead + (nc, n1, n2, n3))) * float(n_tot)
+    k0, k1, k2 = 2 * h0 + 1, 2 * h1 + 1, 2 * h2 + 1
+    plan = (
+        _nufft_fourier_plan((n1, n2, n3), (h0, h1, h2))
+        if (c_arr.dtype == jnp.complex128 and k0 < n1 and k1 < n2 and k2 < n3)
+        else None
+    )
+    if plan is not None and plan.leg != "xla":
+        flat_idx = ((g_arr[:, 0] % k0) * k1 + (g_arr[:, 1] % k1)) * k2 + (g_arr[:, 2] % k2)
+        c_box = jnp.zeros(lead + (nc, k0 * k1 * k2), c_arr.dtype).at[..., flat_idx].add(c_dec)
+        grid = plan(c_box.reshape(lead + (nc, k0, k1, k2)))
+    else:
+        flat_idx = ((g_arr[:, 0] % n1) * n2 + (g_arr[:, 1] % n2)) * n3 + (g_arr[:, 2] % n3)
+        box = jnp.zeros(lead + (nc, n_tot), c_arr.dtype).at[..., flat_idx].add(c_dec)
+        grid = local_ifftn3(box.reshape(lead + (nc, n1, n2, n3))) * float(n_tot)
     n_lead = len(lead)
     perm = tuple(range(n_lead)) + (n_lead + 1, n_lead + 2, n_lead + 3, n_lead)
     return jnp.transpose(grid, perm)
 
 
 def prepare_box(f_box, box, w: int = 8, sigma: float = 2.0, beta: float | None = None,
-                n_gl: int = 20, mode_bounds=None):
+                n_gl: int = 48, mode_bounds=None):
     """Half A (dense FFT box): deconvolve, zero-pad, and 3D IFFT ``(..., C, B1, B2, B3) -> (..., N1, N2, N3, C)``."""
     b1, b2, b3 = (int(x) for x in box)
     if mode_bounds is None:
@@ -143,7 +185,7 @@ def prepare_box(f_box, box, w: int = 8, sigma: float = 2.0, beta: float | None =
     b = default_beta(w_i, sigma) if beta is None else float(beta)
     n1, n2, n3 = oversampled_grid((h0, h1, h2), w=w_i, sigma=sigma)
 
-    def _pad_deconv_1d(arr, axis, b_len, n_len, h_max):
+    def _deconv_1d(arr, axis, b_len, n_len, h_max, *, compact: bool):
         pos_g = np.arange(0, h_max + 1, dtype=np.float64)
         neg_g = np.arange(-h_max, 0, dtype=np.float64)
         inv_pos = jnp.asarray(1.0 / es_hat_1d(pos_g, n_len, w=w_i, beta=b, n_gl=n_gl))
@@ -152,9 +194,17 @@ def prepare_box(f_box, box, w: int = 8, sigma: float = 2.0, beta: float | None =
         ax = axis % ndim
         bshape_pos = [1] * ndim
         bshape_pos[ax] = h_max + 1
+        if compact and h_max == 0:
+            sl_pos = [slice(None)] * ndim
+            sl_pos[ax] = slice(0, 1)
+            return arr[tuple(sl_pos)] * inv_pos.reshape(bshape_pos)
+        if compact and (2 * h_max + 1 == b_len):
+            bshape_full = [1] * ndim
+            bshape_full[ax] = b_len
+            return arr * jnp.concatenate([inv_pos, inv_neg], axis=0).reshape(bshape_full)
+
         bshape_neg = [1] * ndim
         bshape_neg[ax] = h_max
-
         sl_pos = [slice(None)] * ndim
         sl_pos[ax] = slice(0, h_max + 1)
         sl_neg = [slice(None)] * ndim
@@ -162,6 +212,8 @@ def prepare_box(f_box, box, w: int = 8, sigma: float = 2.0, beta: float | None =
 
         hi_part = arr[tuple(sl_pos)] * inv_pos.reshape(bshape_pos)
         lo_part = arr[tuple(sl_neg)] * inv_neg.reshape(bshape_neg)
+        if compact:
+            return jnp.concatenate([hi_part, lo_part], axis=ax)
         pad_len = n_len - (2 * h_max + 1)
         if pad_len > 0:
             z_shape = list(arr.shape)
@@ -171,10 +223,20 @@ def prepare_box(f_box, box, w: int = 8, sigma: float = 2.0, beta: float | None =
         return jnp.concatenate([hi_part, lo_part], axis=ax)
 
     x = jnp.asarray(f_box)
-    x = _pad_deconv_1d(x, -3, b1, n1, h0)
-    x = _pad_deconv_1d(x, -2, b2, n2, h1)
-    x = _pad_deconv_1d(x, -1, b3, n3, h2)
-    grid = local_ifftn3(x) * float(n1 * n2 * n3)
+    plan = (
+        _nufft_fourier_plan((n1, n2, n3), (h0, h1, h2))
+        if (x.dtype == jnp.complex128
+            and (2 * h0 + 1 < n1) and (2 * h1 + 1 < n2) and (2 * h2 + 1 < n3))
+        else None
+    )
+    use_plan = plan is not None and plan.leg != "xla"
+    x = _deconv_1d(x, -3, b1, n1, h0, compact=use_plan)
+    x = _deconv_1d(x, -2, b2, n2, h1, compact=use_plan)
+    x = _deconv_1d(x, -1, b3, n3, h2, compact=use_plan)
+    if use_plan:
+        grid = plan(x)
+    else:
+        grid = local_ifftn3(x) * float(n1 * n2 * n3)
     n_lead = x.ndim - 4
     perm = tuple(range(n_lead)) + (n_lead + 1, n_lead + 2, n_lead + 3, n_lead)
     return jnp.transpose(grid, perm)
@@ -197,8 +259,10 @@ def _es_weights_1d(u_1d, n_grid: int, w: int, beta: float, need_grad: bool):
     ker = jnp.where(inside, jnp.exp(beta * (sq - 1.0)), 0.0)
     if not need_grad:
         return idx, ker, None
+    inside_d = jnp.abs(z) < (1.0 - 1e-9)
+    sq_d = jnp.where(inside_d, sq, 1.0)
     scale = float(n_grid) / float(w)
-    dker = jnp.where(inside, (-beta * z_safe / sq) * ker * scale, 0.0)
+    dker = jnp.where(inside_d, (-beta * z_safe / sq_d) * ker * scale, 0.0)
     return idx, ker, dker
 
 
@@ -224,10 +288,6 @@ def _add2(x, y):
     return (x[0] + y[0], x[1] + y[1])
 
 
-def _add3(x, y):
-    return (x[0] + y[0], x[1] + y[1], x[2] + y[2])
-
-
 def _contract_block_val(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz):
     """Zero-transpose coalesced separable 3D gather-contract -> ``(m_blk, C)``, scanning over x-stencil."""
     m_blk, k_len = ix.shape
@@ -245,15 +305,18 @@ def _contract_block_val(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz):
 
 
 def _contract_block_grad(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, dwx, dwy, dwz, *, want_val: bool):
-    """Fused zero-4D-materialization gather-contract via variadic z/y ``lax.reduce``.
+    """Fused zero-4D-materialization gather-contract via variadic z-reduce + single stacked y-reduce.
 
-    Variadic ``lax.reduce`` over the z-axis fuses ``gather`` directly with both ``wz`` and ``dwz``,
-    never materializing the 4D ``(m_blk, K, K, C)`` buffer in HBM (peak intermediate drops 8-16x
-    to the L2-resident 3D ``(m_blk, K, C)`` z-contracted pair).
+    Variadic 2-tuple ``lax.reduce`` over the z-axis fuses ``gather`` directly with both ``wz`` and
+    ``dwz`` (<= 33 KiB static SMEM), never materializing the 4D ``(m_blk, K, K, C)`` buffer in HBM.
+    The y-contraction concatenates the three L2-resident terms into one single-output ``complex128``
+    reduction (<= 16.5 KiB static SMEM), avoiding XLA GPU's 3-output ``complex128`` column-reduction
+    static SMEM overflow (``3 * 0x4200 = 0xc600 > 0xc000`` on sm_80).
     """
     m_blk, k_len = ix.shape
     nc = u_flat.shape[-1]
     yz_off = iy[:, :, None] * n3 + iz[:, None, :]
+    w_cat = jnp.concatenate((wy, dwy, wy), axis=0)[:, :, None]
     z_sc = jnp.zeros((), u_flat.dtype)
 
     def step_x(acc, a):
@@ -261,8 +324,8 @@ def _contract_block_grad(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, dwx, 
         g_a = u_flat.at[idx_a].get(mode="promise_in_bounds").reshape(m_blk, k_len, k_len, nc)
         az, adz = lax.reduce(
             (g_a * wz[:, None, :, None], g_a * dwz[:, None, :, None]), (z_sc, z_sc), _add2, (2,))
-        b0, by, bz = lax.reduce(
-            (az * wy[:, :, None], az * dwy[:, :, None], adz * wy[:, :, None]), (z_sc, z_sc, z_sc), _add3, (1,))
+        b_all = jnp.sum(jnp.concatenate((az, az, adz), axis=0) * w_cat, axis=1)
+        b0, by, bz = b_all[:m_blk], b_all[m_blk:2 * m_blk], b_all[2 * m_blk:]
         wxa, dwxa = wx[:, a][:, None], dwx[:, a][:, None]
         if want_val:
             v0, vx, vy, vz = acc
@@ -281,11 +344,15 @@ def _contract_block_val_grad(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, d
 
 
 def _contract_block_pull(u_flat, n2: int, n3: int, ix, iy, iz, wx, wy, wz, dwx, dwy, dwz, cb_b):
-    """Zero-4D-materialization exact pullback -> ``(m_blk, 3)`` float64 with zero 4D transposes."""
+    """Zero-4D-materialization exact pullback -> ``(m_blk, 3)`` float64 with zero 4D transposes.
+
+    Takes the real part before channel reduction into a single ``float64`` reduction output
+    ``(3, m_blk)`` (<= 8.25 KiB static SMEM and 2x fewer FLOPs vs a 3-tuple ``complex128`` reduce).
+    """
     vx, vy, vz = _contract_block_grad(u_flat, n2, n3, ix, iy, iz, wx, wy, wz, dwx, dwy, dwz, want_val=False)
-    z_sc = jnp.zeros((), u_flat.dtype)
-    gx, gy, gz = lax.reduce((vx * cb_b, vy * cb_b, vz * cb_b), (z_sc, z_sc, z_sc), _add3, (1,))
-    return jnp.stack([jnp.real(gx), jnp.real(gy), jnp.real(gz)], axis=1)
+    v3 = jnp.stack((vx, vy, vz), axis=0)
+    cr, ci = jnp.real(cb_b), jnp.imag(cb_b)
+    return jnp.sum(jnp.real(v3) * cr[None] - jnp.imag(v3) * ci[None], axis=2).T
 
 
 def _scan_point_chunks(m: int, m_blk: int, arrays, block_fn):
@@ -414,5 +481,7 @@ def pull_bloch_nufft(u_grid, kvec, pts, bar, x_val=None, scale: float = 1.0, w: 
     grad_g = pull_nufft(u_grid, pts, bar_g, w=w, beta=beta, sigma=sigma, chunk_bytes=chunk_bytes, weights=weights)
     if x_val is None:
         x_val = eval_nufft(u_grid, pts, w=w, beta=beta, sigma=sigma, chunk_bytes=chunk_bytes, weights=weights) * ek_v[None, :]
-    grad_k = (-2.0 * jnp.pi) * jnp.imag(jnp.sum(jnp.conj(bar) * x_val, axis=0))[:, None] * kvec[None, :]
+    grad_k = (-2.0 * jnp.pi) * jnp.sum(
+        jnp.real(bar) * jnp.imag(x_val) - jnp.imag(bar) * jnp.real(x_val), axis=0,
+    )[:, None] * kvec[None, :]
     return grad_g + grad_k

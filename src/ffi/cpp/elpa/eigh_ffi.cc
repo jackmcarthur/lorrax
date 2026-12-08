@@ -115,6 +115,8 @@ struct Pool {
     char* base = nullptr;
     std::size_t size = 0;
     std::map<std::size_t, std::size_t> free_;      // offset -> length
+    // Freed pooled spans awaiting one device sync before reuse (avoids per-free DeviceSynchronize).
+    std::vector<std::pair<std::size_t, std::size_t>> pending_free_;
     std::map<void*, std::pair<std::size_t, bool>> live;   // ptr -> (bytes, pooled)
     std::size_t used = 0, hw = 0, fb_bytes = 0, fb_hw = 0, small = 0, small_hw = 0;
     long fallbacks = 0, allocs = 0;
@@ -125,6 +127,31 @@ struct Pool {
         if (n) free_[0] = n;
     }
 };
+
+static void coalesce_free_locked(Pool* P, std::size_t off, std::size_t sz) {
+    auto nx = P->free_.lower_bound(off);
+    if (nx != P->free_.end() && off + sz == nx->first) { sz += nx->second; nx = P->free_.erase(nx); }
+    if (nx != P->free_.begin()) {
+        auto pv = std::prev(nx);
+        if (pv->first + pv->second == off) { pv->second += sz; return; }
+    }
+    P->free_[off] = sz;
+}
+
+static void* take_free_locked(Pool* P, std::size_t want) {
+    for (auto it = P->free_.begin(); it != P->free_.end(); ++it) {
+        if (it->second < want) continue;
+        const std::size_t off = it->first, len = it->second;
+        P->free_.erase(it);
+        if (len > want) P->free_[off + want] = len - want;
+        void* p = P->base + off;
+        P->live[p] = {want, true};
+        P->used += want;
+        P->hw = std::max(P->hw, P->used);
+        return p;
+    }
+    return nullptr;
+}
 
 static int pool_alloc(void** out, std::size_t bytes, void* vp) {
     auto* P = static_cast<Pool*>(vp);
@@ -141,17 +168,19 @@ static int pool_alloc(void** out, std::size_t bytes, void* vp) {
         *out = p;
         return 1;
     }
-    for (auto it = P->free_.begin(); it != P->free_.end(); ++it) {
-        if (it->second < want) continue;
-        const std::size_t off = it->first, len = it->second;
-        P->free_.erase(it);
-        if (len > want) P->free_[off + want] = len - want;
-        void* p = P->base + off;
-        P->live[p] = {want, true};
-        P->used += want;
-        P->hw = std::max(P->hw, P->used);
+    if (void* p = take_free_locked(P, want)) {
         *out = p;
         return 1;
+    }
+    // Only synchronize once when reclaiming quarantined pooled frees is needed to satisfy `want`.
+    if (!P->pending_free_.empty()) {
+        if (LRX_GPU_SYM(DeviceSynchronize)() != lrx::gpu::kSuccess) return 0;
+        for (const auto& span : P->pending_free_) coalesce_free_locked(P, span.first, span.second);
+        P->pending_free_.clear();
+        if (void* p = take_free_locked(P, want)) {
+            *out = p;
+            return 1;
+        }
     }
     void* p = nullptr;
     if (lrx::gpu::device_malloc(&p, want) != lrx::gpu::kSuccess) return 0;
@@ -166,28 +195,27 @@ static int pool_alloc(void** out, std::size_t bytes, void* vp) {
 static int pool_free(void* p, void* vp) {
     if (p == nullptr) return 1;
     auto* P = static_cast<Pool*>(vp);
-    // hipFree's implicit device synchronization, kept (ELPA reuses buffers after it).
-    if (LRX_GPU_SYM(DeviceSynchronize)() != lrx::gpu::kSuccess) return 0;
-    std::lock_guard<std::mutex> lk(P->mu);
-    auto it = P->live.find(p);
-    if (it == P->live.end())                       // not ours: an allocation from before the hook
-        return LRX_GPU_SYM(Free)(p) == lrx::gpu::kSuccess;
-    const auto [len, pooled] = it->second;
-    P->live.erase(it);
-    if (!pooled) {
-        if (len < P->small_cap) P->small -= len; else P->fb_bytes -= len;
-        return LRX_GPU_SYM(Free)(p) == lrx::gpu::kSuccess;
+    bool do_gpu_free = false;
+    {
+        std::lock_guard<std::mutex> lk(P->mu);
+        auto it = P->live.find(p);
+        if (it == P->live.end()) {
+            do_gpu_free = true;             // not ours: an allocation from before the hook
+        } else {
+            const auto [len, pooled] = it->second;
+            P->live.erase(it);
+            if (!pooled) {
+                if (len < P->small_cap) P->small -= len; else P->fb_bytes -= len;
+                do_gpu_free = true;
+            } else {
+                P->used -= len;
+                const std::size_t off = static_cast<std::size_t>(static_cast<char*>(p) - P->base);
+                P->pending_free_.emplace_back(off, len);
+                return 1;
+            }
+        }
     }
-    P->used -= len;
-    std::size_t off = static_cast<char*>(p) - P->base, sz = len;
-    auto nx = P->free_.lower_bound(off);
-    if (nx != P->free_.end() && off + sz == nx->first) { sz += nx->second; nx = P->free_.erase(nx); }
-    if (nx != P->free_.begin()) {
-        auto pv = std::prev(nx);
-        if (pv->first + pv->second == off) { pv->second += sz; return 1; }
-    }
-    P->free_[off] = sz;
-    return 1;
+    return do_gpu_free ? (LRX_GPU_SYM(Free)(p) == lrx::gpu::kSuccess) : 1;
 }
 
 // Installs the pool for one solve; always uninstalls.
@@ -208,19 +236,31 @@ struct Handle {
     std::vector<int> rb_kind;           // 0 BLAS, 1 solver (rocsolverCreateFromC)
 };
 
-constexpr int kMaxRb = 512;
-
-// The registry's handles (creation order) and kinds.
+// The registry's handles (creation order) and kinds, dynamically sized (no fixed cap).
 static int rb_registry(std::vector<rocblas_handle>* hs, std::vector<int>* kinds) {
-    std::vector<void*> h(kMaxRb);
-    std::vector<int> k(kMaxRb);
-    const int n = lorrax_elpa_rocblas_handles(h.data(), k.data(), kMaxRb);
-    hs->clear(); kinds->clear();
-    for (int i = 0; i < n && i < kMaxRb; ++i) {
-        hs->push_back(static_cast<rocblas_handle>(h[i]));
-        kinds->push_back(k[i]);
+    constexpr int kMaxGrowthCap = 1 << 20;
+    int cap = 64;
+    std::vector<void*> h;
+    std::vector<int> k;
+    int n = 0;
+    for (;;) {
+        h.resize(static_cast<std::size_t>(cap));
+        k.resize(static_cast<std::size_t>(cap));
+        n = lorrax_elpa_rocblas_handles(h.data(), k.data(), cap);
+        if (n < 0) { n = 0; break; }
+        if (n < cap || cap >= kMaxGrowthCap) break;
+        cap = (n > cap) ? std::min(n + 1, kMaxGrowthCap) : std::min(cap * 2, kMaxGrowthCap);
     }
-    return n;
+    const int take = std::min(n, cap);
+    hs->clear();
+    kinds->clear();
+    hs->reserve(static_cast<std::size_t>(take));
+    kinds->reserve(static_cast<std::size_t>(take));
+    for (int i = 0; i < take; ++i) {
+        hs->push_back(static_cast<rocblas_handle>(h[static_cast<std::size_t>(i)]));
+        kinds->push_back(k[static_cast<std::size_t>(i)]);
+    }
+    return take;
 }
 
 // Returns a handle to rocBLAS management with no memory (its managed buffer is freed).
@@ -233,6 +273,42 @@ static std::map<rocblas_handle, bool> g_rb_owned;   // every rocBLAS handle some
 static std::map<const void*, MPI_Comm> g_comms;
 static std::once_flag g_init;
 static int g_init_status = ELPA_ERROR;
+
+static void purge_elpa_for_ctx(lorrax_ffi::mesh::MeshCtx* ctx) {
+    using finalized_fn = int (*)(int*);
+    using comm_free_fn = int (*)(MPI_Comm*);
+    static const auto fn_finalized = reinterpret_cast<finalized_fn>(
+        lorrax_ffi::mklpin::resolve_sym("MPI_Finalized"));
+    static const auto fn_comm_free = reinterpret_cast<comm_free_fn>(
+        lorrax_ffi::mklpin::resolve_sym("MPI_Comm_free"));
+    int finalized = 0;
+    if (fn_finalized) (void)fn_finalized(&finalized);
+
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto it = g_handles.begin(); it != g_handles.end(); ) {
+        if (std::get<0>(it->first) == static_cast<const void*>(ctx)) {
+            for (rocblas_handle rh : it->second.rb) {
+                (void)rb_detach(rh);
+                g_rb_owned.erase(rh);
+            }
+            if (!finalized && it->second.h != nullptr) {
+                int e2 = 0;
+                elpa_deallocate(it->second.h, &e2);
+            }
+            it->second.h = nullptr;
+            it = g_handles.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    auto cit = g_comms.find(static_cast<const void*>(ctx));
+    if (cit != g_comms.end()) {
+        if (!finalized && cit->second != MPI_COMM_NULL && fn_comm_free) {
+            (void)fn_comm_free(&cit->second);
+        }
+        g_comms.erase(cit);
+    }
+}
 
 static int affinity_threads() {
     using max_threads_fn = int (*)();
@@ -268,6 +344,10 @@ static std::string forced_option() {
 
 static ffi::Error get_handle(lorrax_ffi::mesh::MeshCtx* ctx, int64_t n, int64_t nb,
                              bool cplx, Handle** out) {
+    static std::once_flag g_cleanup_reg;
+    std::call_once(g_cleanup_reg, [] {
+        lorrax_ffi::mesh::register_mesh_cleanup_hook(&purge_elpa_for_ctx);
+    });
     std::lock_guard<std::mutex> lk(g_mu);
     const auto key = std::make_tuple(static_cast<const void*>(ctx), n, nb, cplx);
     auto it = g_handles.find(key);

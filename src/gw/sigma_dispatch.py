@@ -1501,10 +1501,22 @@ def _compute_mpa_sigma(
         # in crossing rule windows grouped by the node law (sigma_box_plan),
         # at max(sigma_quadrature_eps, qp_support.SEMICORE_EPS).  The scalar
         # body and every sector call (mpa.sector_sigma) read the same labels.
-        from .qp_support import window_labels
-        omega_ev = (np.asarray(config.omega_grid_ev, dtype=np.float64) if request is None
-                    else np.asarray(request.frequencies_ry, dtype=np.float64) * RYD_TO_EV)
-        eta_ev, group = window_labels(omega_ev, patch, _xi.resolved_ry * RYD_TO_EV)
+        from .qp_support import stencil_eta_uniform, window_labels
+        base_eta_ev = _xi.resolved_ry * RYD_TO_EV
+        grid_omega_ev = np.asarray(config.omega_grid_ev, dtype=np.float64)
+        grid_eta_ev, grid_group = window_labels(grid_omega_ev, patch, base_eta_ev)
+        if request is None:
+            eta_ev, group = grid_eta_ev, grid_group
+            e_rel_ev = np.asarray(e_qp_ev, dtype=np.float64) - sigma_efermi_ry * RYD_TO_EV
+            covered = (e_rel_ev >= float(grid_omega_ev[0])) & (e_rel_ev <= float(grid_omega_ev[-1]))
+            mixed = covered & ~stencil_eta_uniform(grid_omega_ev, e_rel_ev, patch, base_eta_ev)
+            if mixed.any():
+                log.warning(
+                    f"  WARNING Sigma omega-grid Z stencil straddles a coarse/near eta jump "
+                    f"for {int(np.count_nonzero(mixed))} state(s)")
+        else:
+            omega_ev = np.asarray(request.frequencies_ry, dtype=np.float64) * RYD_TO_EV
+            eta_ev, group = window_labels(omega_ev, patch, base_eta_ev)
         body_options.update(omega_eta_ry=eta_ev / RYD_TO_EV, omega_group=group,
                             group_fixed=tuple(bool(w[3]) for w in patch))
     lorentz_output = bool(config.debug.sigma_lorentz_debug_output)

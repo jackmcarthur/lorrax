@@ -391,7 +391,7 @@ with the exchange $V_Q$ weighted as in `bse.bse_jax`
   $\mathrm{wrap}(+Q)$ ([bsemat E12](../theory/bgw-bsemat-export.md#finite-q)).
   The native path and BerkeleyGW exporter use the same momentum owner;
   a complete-centroid plane-wave identity checks its sign, all three native
-  routes and the exporter (`tests/test_exciton_exchange_momentum_cpu.py`). At finite $Q$ the
+  routes and the exporter (`tests/unit/test_unit_exciton_bands.py`). At finite $Q$ the
   $G = 0$ term of $v(Q+G)$ is kept (BerkeleyGW's `energy_loss` convention):
   this is the nonanalytic long-range exchange, so $E_S(Q\to0)$ need not equal
   $E_S(\Gamma)$ for longitudinal excitons. At exactly $\Gamma$ the production

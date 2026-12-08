@@ -99,10 +99,14 @@ static std::string loaded_path(void* sym) {
 static const Api& api() {
     static const Api a = [] {
         Api r;
-        constexpr const char* kSoname = "librocsolver.so.0";
-        void* h = dlopen(kSoname, RTLD_NOW | RTLD_NOLOAD);
+        static constexpr const char* kCandidates[] = {
+            "librocsolver.so.0", "librocsolver.so.1", "librocsolver.so"};
+        void* h = nullptr;
+        for (const char* cand : kCandidates) {
+            if ((h = dlopen(cand, RTLD_NOW | RTLD_NOLOAD)) != nullptr) break;
+        }
         if (h == nullptr) {
-            r.err = std::string("GATE rocsolver-mapped: ") + kSoname + " is not mapped in this "
+            r.err = "GATE rocsolver-mapped: librocsolver.so.0 (or librocsolver.so) is not mapped in this "
                     "process; want the copy the JAX ROCm plugin maps (one ROCm per process); "
                     "fix: import jax with the rocm plugin before the first call";
             return r;

@@ -40,16 +40,38 @@ struct PotrsPlan {
     uint64_t agreed_cap = 0;
 };
 
+using PotrsPlanKey = std::tuple<const void*, int, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>;
 static std::mutex plan_mu;
+static std::map<PotrsPlanKey, PotrsPlan> potrs_plans;
+
+static void purge_potrs_plans_for_ctx(LorraxCusolverMpCtx* ctx) {
+    std::lock_guard<std::mutex> lock(plan_mu);
+    for (auto it = potrs_plans.begin(); it != potrs_plans.end(); ) {
+        if (std::get<0>(it->first) == static_cast<const void*>(ctx)) {
+            PotrsPlan& p = it->second;
+            for (auto& kv : p.rhs_chunks.chunks) {
+                if (kv.second.descB) {
+                    cusolverMpDestroyMatrixDesc(kv.second.descB);
+                    kv.second.descB = nullptr;
+                }
+            }
+            if (p.descA) { cusolverMpDestroyMatrixDesc(p.descA); p.descA = nullptr; }
+            if (p.d_agree) { (void)cudaFree(p.d_agree); p.d_agree = nullptr; }
+            it = potrs_plans.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 template <typename T>
 static ffi::Error potrs_plan(LorraxCusolverMpCtx* ctx, int64_t n, int64_t mrhs,
                              int64_t mb_a, int64_t nb_a, int64_t mb_b, int64_t nb_b,
                              PotrsPlan** out) {
-    using Key = std::tuple<const void*, int, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>;
-    static std::map<Key, PotrsPlan> plans;
+    static std::once_flag reg_flag;
+    std::call_once(reg_flag, [] { register_ctx_cleanup_hook(&purge_potrs_plans_for_ctx); });
     std::lock_guard<std::mutex> lock(plan_mu);
-    PotrsPlan& p = plans[Key{ctx, int(mp::CudaDataTypeOf<T>::value), n, mrhs, mb_a, nb_a, mb_b, nb_b}];
+    PotrsPlan& p = potrs_plans[PotrsPlanKey{ctx, int(mp::CudaDataTypeOf<T>::value), n, mrhs, mb_a, nb_a, mb_b, nb_b}];
     const int64_t lld_A = (n + ctx->p - 1) / ctx->p;
     if (!p.descA) {
         NvtxRange range("potrs.plan");
@@ -57,7 +79,11 @@ static ffi::Error potrs_plan(LorraxCusolverMpCtx* ctx, int64_t n, int64_t mrhs,
         if (cusolverMpCreateMatrixDesc(&d, ctx->grid, mp::CudaDataTypeOf<T>::value,
                                        n, n, mb_a, nb_a, 0, 0, lld_A) != CUSOLVER_STATUS_SUCCESS)
             return ffi::Error(ffi::ErrorCode::kInternal, "cusolverMpCreateMatrixDesc(A)");
-        LORRAX_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&p.d_agree), 2 * sizeof(uint64_t)));
+        cudaError_t ce = cudaMalloc(reinterpret_cast<void**>(&p.d_agree), 2 * sizeof(uint64_t));
+        if (ce != cudaSuccess) {
+            cusolverMpDestroyMatrixDesc(d);
+            return cuda_err("cudaMalloc(d_agree)", ce);
+        }
         p.descA = d;
     }
     *out = &p;
@@ -87,6 +113,7 @@ static ffi::Error BatchedPotrsImpl(
     cudaStream_t xla_stream, LorraxCusolverMpCtx* ctx,
     ffi::ScratchAllocator& scratch, const T* d_L, const T* d_B_in, T* d_X_out)
 {
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(
         ctx->stream, xla_stream, ctx->ev_xla_in, "potrs.cross_stream_wait"));
 
@@ -147,14 +174,15 @@ static ffi::Error BatchedPotrsImpl(
     const int64_t n_chunks = (B_local_cols / nb_b_eff) / kc;
     debug_potrs_layout(n, mrhs, mb_a_eff, nb_a_eff, mb_b_eff, nb_b_eff, n_chunks, chunk_cols, chunk->d_ws);
 
+    const int64_t n_slots = nq * n_chunks;
+    const size_t h_ws_stride = align256(chunk->h_ws);
     {
         NvtxRange range("potrs.ensure_workspace");
-        FFI_RETURN_IF_ERROR(ensure_host_workspace(ctx, chunk->h_ws));
+        FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(n_slots) * h_ws_stride));
     }
-    const int64_t n_slots = nq * n_chunks;
     void* d_work = nullptr;
     int* d_infos = nullptr;
-    FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos(
+    FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos_locked(
         ctx, scratch, chunk->d_ws, n_slots, "cuSOLVERMp potrs", &d_work, &d_infos));
 
     for (int64_t q = 0; q < nq; ++q) {
@@ -165,10 +193,14 @@ static ffi::Error BatchedPotrsImpl(
         T* X_q = d_X_out + q * B_slice;
         int* info_q = d_infos + q * n_chunks;
         for (int64_t c = 0; c < n_chunks; ++c) {
+            const size_t slot = static_cast<size_t>(q * n_chunks + c);
+            void* h_ws_qc = chunk->h_ws > 0
+                ? (static_cast<char*>(ctx->h_workspace) + slot * h_ws_stride)
+                : nullptr;
             cusolverStatus_t mp_st = mp::Potrs<T>(
                 ctx->handle, CUBLAS_FILL_MODE_LOWER, n, chunk_cols * Py,
                 A_q, 1, 1, plan->descA, X_q + c * chunk_cols * lld_A, 1, 1, chunk->descB,
-                d_work, chunk->d_ws, ctx->h_workspace, ctx->h_workspace_bytes, info_q + c);
+                d_work, chunk->d_ws, h_ws_qc, chunk->h_ws, info_q + c);
             if (mp_st != CUSOLVER_STATUS_SUCCESS) {
                 std::ostringstream os;
                 os << "cusolverMpPotrs (q=" << q << ", chunk " << c << ") failed: status=" << int(mp_st);

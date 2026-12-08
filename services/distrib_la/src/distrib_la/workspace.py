@@ -31,8 +31,11 @@ def _shapes(shapes):
     return result
 
 
-@lru_cache(maxsize=None)      # one native call per (context, op, sizes, dtype) for the process
-def _vendor_query(ctx, op, sizes, dtype):
+_LU_QUERY_LOCK = threading.Lock()
+_LU_QUERY_CACHE: dict[tuple, tuple[int, int]] = {}
+
+
+def _vendor_query_uncached(ctx, op, sizes, dtype):
     from distrib_la.loader import get_lib
     lib = get_lib('CUDA')
     name = 'lrx_lu_workspace_bytes' if op == 'solve_lu' else 'lrx_eigh_workspace_bytes'
@@ -56,6 +59,48 @@ def _vendor_query(ctx, op, sizes, dtype):
     if rc:
         raise RuntimeError(f'{name} failed with status={rc}, sizes={sizes}, local={ctx == 0}')
     return int(device.value), int(host.value)
+
+
+@lru_cache(maxsize=None)      # non-collective eigh size queries only (solve_lu is collective)
+def _vendor_query_eigh_cached(ctx, op, sizes, dtype_str):
+    return _vendor_query_uncached(ctx, op, sizes, dtype_str)
+
+
+def _clear_vendor_query_caches() -> None:
+    _vendor_query_eigh_cached.cache_clear()
+    with _LU_QUERY_LOCK:
+        _LU_QUERY_CACHE.clear()
+
+
+def _vendor_query(ctx, op, sizes, dtype):
+    """Query native CUDA workspace sizes.
+
+    ``eigh`` queries are rank-local and memoized via ``@lru_cache``.
+    ``solve_lu`` queries enter C++ ``agree()`` (an NCCL collective), so they are
+    NEVER cached unilaterally per-rank here; collective cache coordination lives
+    in :func:`lu_workspace_query`.
+    """
+    dtype_str = np.dtype(dtype).str
+    if op == 'solve_lu':
+        return _vendor_query_uncached(ctx, op, sizes, dtype_str)
+    return _vendor_query_eigh_cached(ctx, op, sizes, dtype_str)
+
+
+_vendor_query.cache_clear = _clear_vendor_query_caches
+
+
+def _agree_min_int(value: int, *, tag: str = 'lu_query') -> int:
+    """Minimum integer across all JAX processes via host coordination (no-op at ``process_count <= 1``)."""
+    import jax
+    val = int(value)
+    if int(jax.process_count()) <= 1:
+        return val
+    from lxkit import memory
+    if val >= 0 and memory._HOOK.get('agree') is not None:
+        return int(round(memory._agree(float(val))))
+    from distrib_la.plan import _exchange
+    rows = _exchange(tag, {'v': val})
+    return min(int(r['v']) for r in rows)
 
 
 @lru_cache(maxsize=16)
@@ -137,7 +182,6 @@ def local_eigh_workspace(mesh, share, n, dtype, *, batched=False) -> int:
 
 def _workspace_details(plan, op, shapes, dtype):
     """Internal receipt producer; the public contract returns device bytes."""
-    import jax
     from distrib_la.plan import Plan, ROUTE_BATCH_RESHARD
     from distrib_la.matmul_plan import GemmPlan
     if not isinstance(plan, (Plan, GemmPlan)):
@@ -456,13 +500,42 @@ def lu_workspace_query(mesh, n, nrhs, dtype, cap, room=None) -> int:
     operands with ``cap`` posted (``Plan.chunk_room``): the native size query
     (``lrx_lu_workspace_bytes``: getrf, the getrs chunk ``cap`` admits, pivots) on the solve's own
     context and descriptors (its layout in the solve plan's ``room``), which sizes and caches
-    the plan the solve then runs; cached per cap.  Collective: every rank asks at the same point."""
-    from distrib_la._cusolvermp import get_or_init_context, lu_layout, rhs_layout
+    the plan the solve then runs; cached per grid-agreed cap so ranks never diverge on C++
+    ``agree()``.  Collective: every rank asks at the same point."""
+    from distrib_la._cusolvermp import (
+        current_getrs_room, get_or_init_context, lu_layout, post_getrs_room, rhs_layout,
+    )
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
     side, mb, nb = lu_layout(int(n), px, py, room)
     cols, nb_b = rhs_layout(int(nrhs), py, mb != side // px)
     sizes = (side, cols, mb, nb, mb, nb_b)
-    return _vendor_query(get_or_init_context(mesh, col_major=False), 'solve_lu', sizes + (int(cap),), dtype)[0]
+    dtype_str = np.dtype(dtype).str
+    ctx = get_or_init_context(mesh, col_major=False)
+    agreed_cap = _agree_min_int(max(0, int(cap)))
+    key = (ctx, sizes, agreed_cap, dtype_str)
+    with _LU_QUERY_LOCK:
+        cached = _LU_QUERY_CACHE.get(key)
+    # Collective cache-hit agreement: if ANY rank missed, ALL ranks enter the
+    # native query together so C++ select_rhs_chunk / agree() can never deadlock.
+    if _agree_min_int(1 if cached is not None else 0) and cached is not None:
+        return cached[0]
+    prev_room = current_getrs_room(side, cols)
+    need_post = prev_room != agreed_cap
+    # Agree whether ANY rank differs using nonnegative {0, 1} (production
+    # memory._agree rejects negative inputs) so every rank calls post_getrs_room
+    # (and increments C++ lu::room_epoch) in lockstep — prevents NCCL epoch desync.
+    any_need_post = (1 - _agree_min_int(1 - int(need_post), tag='lu_post')) != 0
+    posted = False
+    if any_need_post:
+        posted = post_getrs_room(n, nrhs, agreed_cap, mesh=mesh, room=room)
+    try:
+        res = _vendor_query(ctx, 'solve_lu', sizes + (agreed_cap,), dtype_str)
+    finally:
+        if posted:
+            post_getrs_room(n, nrhs, prev_room, mesh=mesh, room=room)
+    with _LU_QUERY_LOCK:
+        _LU_QUERY_CACHE[key] = res
+    return res[0]
 
 
 def eigh_stack_proposal(mesh, shape, dtype) -> int:

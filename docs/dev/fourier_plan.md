@@ -78,7 +78,7 @@ Device projection (FP64 tensor throughput / HBM bandwidth):
 - For `in_gather`: `GATE plane-fft-dtype`, and `plane_from_col` entries outside `[0, n_col]`.
 - The fused pair's `nvidia-mathdx` wheel is checked at construction (`ffi.fft.pair_build_attrs`, `PAIR_MATHDX_WHEELS = ("25.6.0",)`). An unvalidated wheel announces `fused pair off` and runs GEMM pairs via the cuBLAS chain without refusing.
 - Device-leg refusals (`GATE fourier-plan-int32`, `GATE mathdx-headers`): [`ffi_layout.md`](../architecture/ffi_layout.md#local-fourier-plan-localfourierplan).
-- Gates: `tests/test_fourier_plan_xla_gate.py` (CUDA & ROCm vs XLA, 1e-12), `tests/test_rocm_fourier_workspace_cpu.py`, `tests/test_w18_lane1_prewarm_hlo_vcoul.py`.
+- Gates: `tests/gates/test_fourier_plan_xla_gate.py` (CUDA & ROCm vs XLA, 1e-12), `tests/unit/test_unit_rocm_cpu.py`, `tests/subsys/test_subsys_kconv_rocm.py`.
 
 ## Reference patterns (NVIDIA)
 

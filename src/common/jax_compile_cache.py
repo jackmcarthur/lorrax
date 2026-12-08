@@ -119,6 +119,7 @@ class _CacheState:
         self.hits = 0          # lookups served from disk
         self.compiles = 0      # actual XLA compiles (backend_compile_and_load)
         self.compile_secs = 0.0
+        self.fg_compile_secs = 0.0
         self.cpu_heap_rss = None  # RSS after the last compile heap release
         self.cpu_heap_trims = 0
         self.cpu_heap_trim_bytes = 0
@@ -127,6 +128,7 @@ class _CacheState:
         self._receipt_seq = 0
         self.hit_divergence_events: list[dict] = []
         self.read_secs = 0.0   # time spent loading executables from disk
+        self.fg_read_secs = 0.0
         self.namespace = ""    # default-policy namespace ("" when explicit/off)
         self.vendor_caches: list = []   # runtime_kernel_caches variables this process set
         self.compile_agreement_configured = False
@@ -409,7 +411,10 @@ def _install_observation_patch() -> None:
         try:
             executable, compile_time = _orig_get(cache_key, *passthrough)
         finally:
-            _STATE.read_secs += time.monotonic() - t0
+            dt = time.monotonic() - t0
+            _STATE.read_secs += dt
+            if threading.current_thread() is threading.main_thread():
+                _STATE.fg_read_secs += dt
         if executable is not None:
             _STATE.hits += 1
             if _STATE.is_cache_writer and _STATE.namespace:
@@ -1258,9 +1263,12 @@ def _install_compile_counter() -> None:
             return _orig(*args, **kwargs)
         finally:
             _cpu_compile_heap(backend, after=True)
+            dt = time.monotonic() - t0
             with _STATE._compile_event_lock:
                 _STATE.compiles += 1
-                _STATE.compile_secs += time.monotonic() - t0
+                _STATE.compile_secs += dt
+                if threading.current_thread() is threading.main_thread():
+                    _STATE.fg_compile_secs += dt
 
     setattr(_compiler, _COMPILE_REQUEST_POINT, _requested)
     setattr(_compiler, _COMPILE_ENTRY_POINT, _counting)
@@ -1336,7 +1344,15 @@ def compile_ahead(program, *args) -> Future:
     Helper threads never dispatch an executable.
     """
     lowered = program.lower(*args)
-    module = lowered.compiler_ir("stablehlo")       # the object JAX compiles
+    compiler_ir = getattr(lowered, "compiler_ir", None)
+    module = None
+    if callable(compiler_ir):
+        try:
+            module = compiler_ir("stablehlo")       # the object JAX compiles
+        except (TypeError, ValueError):
+            module = compiler_ir()
+    if module is None:
+        return _pool().submit(lowered.compile)
     s = _STATE
     with s._compile_event_lock:
         # A number is reserved on every call, so the count does not depend on
@@ -1481,6 +1497,7 @@ def compile_cache_stats() -> dict:
         "enabled": s.enabled, "dir": s.dir, "n_proc": s.n_proc,
         "proc_idx": s.proc_idx, "probes": s.probes, "hits": s.hits,
         "compiles": s.compiles, "compile_secs": s.compile_secs,
+        "fg_compile_secs": s.fg_compile_secs, "fg_read_secs": s.fg_read_secs,
         "cpu_heap_trims": s.cpu_heap_trims,
         "cpu_heap_trim_bytes": s.cpu_heap_trim_bytes,
         "cpu_heap_trim_secs": s.cpu_heap_trim_secs,

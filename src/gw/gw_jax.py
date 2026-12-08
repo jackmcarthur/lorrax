@@ -30,6 +30,8 @@ the q→0 Coulomb head is a scalar channel threaded through every stage,
 not a stage; W is evaluated at exactly the two frequencies {0, iω_p} a
 one-pole model is determined by.  See ``docs/theory/physics.md``.
 """
+from __future__ import annotations
+
 import argparse
 import contextlib
 
@@ -64,92 +66,142 @@ from runtime import (
 	debug_print, debug_print_enabled, initialize_communicator_stack, rank0_print,
 )
 
-#: THE startup call.  One line brings up everything below the physics: the
-#: JAX env defaults, the fail-fast excepthook, the CPU-collectives
-#: announcement, the CPU-only GPU-plugin skip, ``jax.distributed``, the
-#: GPU-or-CPU resolution, the device mesh with every MPI/NCCL communicator it
-#: needs already created, the persistent compile cache, and the rank-0 block
-#: stating everything it resolved.  It MUST stay above this module's own
-#: ``import jax``: the env defaults only bind before jax reads them.
-#:
-#: Idempotent so a library or harness that imports more than one entry point
-#: in one process gets the same stack rather than a second mesh.
-RUNTIME = initialize_communicator_stack(print_fn=debug_print)
-
 import gc
 import os
 import time
 import warnings
 
-import numpy as np
-import jax
-import jax.numpy as jnp
-
-from file_io import (
-    load_kin_ion_submatrix, load_centroid_basis, refuse_lattice_rows,
-)
-from wfn_loader import WfnLoader                                    # noqa: E402
 from common import RYD_TO_EV
 from common.log import get_logger, message
-from common.wfn_transforms import get_enk_bandrange
 import common.timing as timing
+from runtime.run_session import RunStreams
+from . import quadrature_log
 
 log = get_logger(__name__)
 
-from .gw_config import (
-	ComputeMode, HeadCorrection, LorraxConfig, QPSolver,
-	ScreeningDiagrams, coerce_screening_diagrams, incumbent_bispinor_head_record,
-	packed_bare_transverse_route,
-	packed_photon_replaces_charge_sigma, packed_photon_screens_current,
-	refuse_unimplemented_compute_mode, uses_dynamic_packed_photon_route,
-	folds_scalar_head, uses_direct_bispinor_tangential_head,
-	uses_full_bispinor_tangential, uses_bare_transverse_tangential,
-	uses_static_photon_response,
-	infer_material_class, resolve_mpa_sampling_alpha, resolve_optical_config,
-	require_deck_keys, validate_material_inputs)
-from .gw_init import (prepare_isdf_and_wavefunctions,
-                      prepare_band_metadata, zeta_fit_band_ranges)
-from .compute_vcoul import build_bgw_v_grid_fn
-from .minimax_screening import build_static_quadrature
-from .efermi import solve_oneshot_occupations
-from . import quadrature_log
-from .screening import (
-	compute_screening_model, driver_persists_w0, screening_requests_for)
-from .sigma_dispatch import (
-	SIGMA_KSET_FULL_BZ, SIGMA_KSET_STAR_WEDGE, compute_sigma_xc,
-	sigma_result_on_kset, validate_band_extrapolation)
-from .qsgw_utils import solve_qp
-from .dynamic_sigma import extract_sigma_diag_logical
-from .degen_average import (
-	average_within_degenerate_sets,
-)
-from .head_correction import (
-	HeadResolver,
-	compute_static_head_terms_from_sample,
-	format_head_sample_diagnostics,
-	format_static_head_diagnostics,
-)
-from .production_report import (
-	EQP0_FILE_ROLE,
-	EQP1_FILE_ROLE,
-	QP_ROTATIONS_FILE_ROLE,
-	QP_WFN_FILE_ROLE,
-	GWProductionReport,
-	head_detail,
-	log_stage_row,
-	v_q_detail,
-	w_roles_detail,
-)
-from runtime.run_session import RunStreams
-from .gw_output import (
-	GWResults,
-	print_system_summary,
-	write_freq_debug,
-	write_qp_wfn_oneshot,
-	write_oneshot_sigma_lorentz,
-	write_qsgw_qp_ladders,
-	write_results,
-)
+from typing import TYPE_CHECKING
+
+RUNTIME = None
+_DEPS_LOADED = False
+
+if TYPE_CHECKING:
+	from typing import Any
+	_LAZY: Any = None
+	np = jax = jnp = _LAZY
+	load_kin_ion_submatrix = load_centroid_basis = refuse_lattice_rows = _LAZY
+	WfnLoader = get_enk_bandrange = _LAZY
+	ComputeMode = HeadCorrection = LorraxConfig = QPSolver = _LAZY
+	ScreeningDiagrams = coerce_screening_diagrams = _LAZY
+	incumbent_bispinor_head_record = packed_bare_transverse_route = _LAZY
+	packed_photon_replaces_charge_sigma = packed_photon_screens_current = _LAZY
+	refuse_unimplemented_compute_mode = uses_dynamic_packed_photon_route = _LAZY
+	folds_scalar_head = uses_direct_bispinor_tangential_head = _LAZY
+	uses_full_bispinor_tangential = uses_bare_transverse_tangential = _LAZY
+	uses_static_photon_response = infer_material_class = _LAZY
+	resolve_mpa_sampling_alpha = resolve_optical_config = _LAZY
+	require_deck_keys = validate_material_inputs = _LAZY
+	prepare_isdf_and_wavefunctions = prepare_band_metadata = _LAZY
+	zeta_fit_band_ranges = build_bgw_v_grid_fn = build_static_quadrature = _LAZY
+	solve_oneshot_occupations = compute_screening_model = _LAZY
+	driver_persists_w0 = screening_requests_for = _LAZY
+	SIGMA_KSET_FULL_BZ = SIGMA_KSET_STAR_WEDGE = compute_sigma_xc = _LAZY
+	sigma_result_on_kset = validate_band_extrapolation = _LAZY
+	solve_qp = extract_sigma_diag_logical = average_within_degenerate_sets = _LAZY
+	HeadResolver = compute_static_head_terms_from_sample = _LAZY
+	format_head_sample_diagnostics = format_static_head_diagnostics = _LAZY
+	EQP0_FILE_ROLE = EQP1_FILE_ROLE = QP_ROTATIONS_FILE_ROLE = _LAZY
+	QP_WFN_FILE_ROLE = GWProductionReport = head_detail = _LAZY
+	log_stage_row = v_q_detail = w_roles_detail = _LAZY
+	GWResults = print_system_summary = write_freq_debug = _LAZY
+	write_qp_wfn_oneshot = write_oneshot_sigma_lorentz = _LAZY
+	write_qsgw_qp_ladders = write_results = _LAZY
+
+
+def _load_deps():
+	global _DEPS_LOADED
+	if _DEPS_LOADED:
+		return
+	import numpy as np
+	import jax
+	import jax.numpy as jnp
+	from file_io import (
+	    load_kin_ion_submatrix, load_centroid_basis, refuse_lattice_rows,
+	)
+	from wfn_loader import WfnLoader
+	from common.wfn_transforms import get_enk_bandrange
+	from .gw_config import (
+		ComputeMode, HeadCorrection, LorraxConfig, QPSolver,
+		ScreeningDiagrams, coerce_screening_diagrams, incumbent_bispinor_head_record,
+		packed_bare_transverse_route,
+		packed_photon_replaces_charge_sigma, packed_photon_screens_current,
+		refuse_unimplemented_compute_mode, uses_dynamic_packed_photon_route,
+		folds_scalar_head, uses_direct_bispinor_tangential_head,
+		uses_full_bispinor_tangential, uses_bare_transverse_tangential,
+		uses_static_photon_response,
+		infer_material_class, resolve_mpa_sampling_alpha, resolve_optical_config,
+		require_deck_keys, validate_material_inputs,
+	)
+	from .gw_init import (prepare_isdf_and_wavefunctions,
+	                      prepare_band_metadata, zeta_fit_band_ranges)
+	from .compute_vcoul import build_bgw_v_grid_fn
+	from .minimax_screening import build_static_quadrature
+	from .efermi import solve_oneshot_occupations
+	from .screening import (
+		compute_screening_model, driver_persists_w0, screening_requests_for,
+	)
+	from .sigma_dispatch import (
+		SIGMA_KSET_FULL_BZ, SIGMA_KSET_STAR_WEDGE, compute_sigma_xc,
+		sigma_result_on_kset, validate_band_extrapolation,
+	)
+	from .qsgw_utils import solve_qp
+	from .dynamic_sigma import extract_sigma_diag_logical
+	from .degen_average import average_within_degenerate_sets
+	from .head_correction import (
+		HeadResolver,
+		compute_static_head_terms_from_sample,
+		format_head_sample_diagnostics,
+		format_static_head_diagnostics,
+	)
+	from .production_report import (
+		EQP0_FILE_ROLE,
+		EQP1_FILE_ROLE,
+		QP_ROTATIONS_FILE_ROLE,
+		QP_WFN_FILE_ROLE,
+		GWProductionReport,
+		head_detail,
+		log_stage_row,
+		v_q_detail,
+		w_roles_detail,
+	)
+	from .gw_output import (
+		GWResults,
+		print_system_summary,
+		write_freq_debug,
+		write_qp_wfn_oneshot,
+		write_oneshot_sigma_lorentz,
+		write_qsgw_qp_ladders,
+		write_results,
+	)
+	for _k, _v in locals().items():
+		if not _k.startswith("_"):
+			globals().setdefault(_k, _v)
+	_DEPS_LOADED = True
+
+
+def _ensure_runtime():
+	global RUNTIME
+	if RUNTIME is None:
+		RUNTIME = initialize_communicator_stack(print_fn=debug_print)
+	_load_deps()
+	return RUNTIME
+
+
+def __getattr__(name: str):
+	if not _DEPS_LOADED and not name.startswith("__"):
+		_load_deps()
+		if name in globals():
+			return globals()[name]
+	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 def _stage_count(qp_solver) -> int:
 	"""How many manual stages the main log numbers: ISDF, Screening,
@@ -251,8 +303,10 @@ def _compute_static_head(
 	dynamic Σ alike (the SX/COH pieces additionally apply when screened).
 	"""
 	head = (head_resolver.at(0.0 + 0.0j) if require_screened
+	        else head_resolver.bare_vc0() if hasattr(head_resolver, "bare_vc0")
 	        else head_resolver.direct_at(0.0 + 0.0j))
-	log.debug(format_head_sample_diagnostics(head, include_screened=do_screened))
+	log.debug(format_head_sample_diagnostics(
+		head, include_screened=bool(do_screened and require_screened)))
 	occ_mask = (np.arange(meta.nb_sigma, dtype=np.int32) < meta.nelec
 	            if occupation_state is None else
 	            np.asarray(occupation_state.f_kn)[:, :meta.nb_sigma])
@@ -266,6 +320,7 @@ def _compute_static_head(
 
 def _open_production_report(args):
     """Produce the resolved configuration and its scientific report."""
+    _ensure_runtime()
     _config_provenance = []
     def _config_print(*values, sep=" ", **kwargs):
         text = sep.join(str(value) for value in values)
@@ -394,6 +449,7 @@ def _derive_zeta_prewarm_specs(mesh_xy, wfn, config, sym, *, include_plane: bool
     CUDA-only (returns ``(None, None)`` immediately on ROCm/CPU, restart runs, or 0-D boxes).
     Matches ``isdf_fitting.fit_zeta_to_h5`` + ``zeta_mubatch.make_route_g_kernel`` keys bit-for-bit.
     """
+    _load_deps()
     if bool(getattr(config, "restart", False)) or int(getattr(config, "sys_dim", 3)) == 0:
         return None, None
     from ffi import fft as ffi_fft
@@ -472,13 +528,17 @@ def _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym):
         _, fourier_pair = _derive_zeta_prewarm_specs(
             mesh_xy, wfn, config, sym, include_plane=False)
         if fourier_pair is not None:
-            prewarm_pair(mesh_xy, *fourier_pair)
+            try:
+                prewarm_pair(mesh_xy, *fourier_pair, has_pre_k=True)
+            except TypeError:
+                prewarm_pair(mesh_xy, *fourier_pair)
     except Exception:  # noqa: BLE001
         pass
 
 
 def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None):
     """Best-effort NVRTC k-grid + zeta prewarm right after WFN open (overlaps centroid/V_q setup)."""
+    _load_deps()
     try:
         import math
         from ffi import fft as ffi_fft
@@ -534,8 +594,37 @@ def _prewarm_gw_kgrid(mesh_xy, wfn, config, sym=None):
         pass
 
 
+def _expand_q_grid_only(sym):
+    """Expand q-grid tables to all physical q while preserving k-space symmetry.
+
+    ``w_accuracy = ordered_optical`` requires measured ``+q`` and ``-q``
+    factors on every physical q (``tangential_ordered_delivery.ordered_partners``).
+    Unlike ``sym.trivial_view()``, this keeps the full k-space symmetry group
+    and irreducible parent k-points (``nk_red``, ``irr_idx_k``,
+    ``kirr_fullids``, ``sym_idx_k``, ``parent_k_domain``) intact.
+    """
+    from copy import copy
+    identity = np.flatnonzero(
+        np.all(np.asarray(sym.sym_matrices) == np.eye(3, dtype=int), axis=(1, 2))
+        & np.all(np.isclose(np.asarray(sym.translations), 0, atol=1e-12), axis=1))
+    if identity.size != 1:
+        raise ValueError(
+            "ordered_optical q-grid expansion requires one authenticated identity row")
+    id_row = int(identity[0])
+    _ = sym.kqfull_map, sym.all_unfolded_qpt_ids
+    view = copy(sym)
+    rows = np.arange(int(sym.nk_tot), dtype=np.int32)
+    view.irr_idx_q = rows.copy()
+    view.q_irr_full_idx = rows.copy()
+    view.sym_idx_q = np.full_like(rows, id_row)
+    view.q_irr_kgrid_int = np.asarray(sym.kvecs_asints).copy()
+    view.kq_map = np.asarray(sym.kqfull_map).copy()
+    return view
+
+
 def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_provenance):
     """Produce wavefunctions, symmetry, centroid basis and output paths."""
+    _load_deps()
     wfn = WfnLoader(config.paths.wfn_file, mesh=mesh_xy)
     material_class = infer_material_class(wfn.occs)
     config = resolve_mpa_sampling_alpha(          # its SETTINGS row states it
@@ -578,11 +667,13 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     elif (config.sigma.w_accuracy == "ordered_optical"
           and len(sym.q_irr_full_idx) < sym.nk_tot):
         # The signed delivery gate needs measured +q and −q factors in their
-        # physical frames. Unfold the WFN with its original measured group,
-        # then compute every q using the identity computational group.
+        # physical frames. Expand only the q-grid tables to all physical q
+        # while keeping k-space symmetry and irreducible parent k-points intact.
         log.info(f"  Ordered optical screening expands {len(sym.q_irr_full_idx)} "
-                 f"irreducible q to {sym.nk_tot} physical q for the signed pole pairs.")
-        sym = sym.trivial_view()
+                 f"irreducible q to {sym.nk_tot} physical q for the signed pole pairs "
+                 f"(preserving {sym.nk_red} irreducible parent k).")
+        sym = _expand_q_grid_only(sym)
+        _prewarm_zeta_fourier_pair(mesh_xy, wfn, config, sym)
     # Before any basis, bank or constructor: the w_bse ladder and HL-PPM
     # refuse an ordered store, and full_tangential a store with time
     # reversal, here, on the final symmetry verdict.
@@ -604,9 +695,12 @@ def _load_system_inputs(config, input_dir, mesh_xy, report, print0, _config_prov
     )
     report.devices(config=config)
     # The deck's resolved keys, with the deck-resolution notes the parse printed.
+    _q_irr_idx = getattr(sym, "q_irr_full_idx", None)
+    _n_q_irr = int(len(_q_irr_idx)) if _q_irr_idx is not None else int(sym.nk_red)
     report.settings_block(
-        config=config, n_mu=n_rmu, n_q_irr=int(sym.nk_red),
-        processes=RUNTIME.process_count, resolved=_config_provenance,
+        config=config, n_mu=n_rmu, n_q_irr=_n_q_irr,
+        processes=(RUNTIME if RUNTIME is not None else _ensure_runtime()).process_count,
+        resolved=_config_provenance,
         tensors_file=tensors_filename)
     # The QP request (number_bands_protected) resolves against the WFN here.
     config = config.with_band_request(wfn, print0)
@@ -798,12 +892,13 @@ def _prepare_oneshot_response(
             mode.is_pole_route
             and config.mpa.fit_reuse_file is not None)
         if oneshot_omegas.size and not reused_mpa_fit_owns_head:
-            oneshot_head_response = build_dft_head_response(
-                wfns_sigma, oneshot_omegas,
-                input_dir=input_dir, mesh=mesh_xy,
-                wfn=wfn, meta=meta, config=config,
-                occupation_state=(occupation_state
-                                  if material_class == "metal" else None))
+            with timing.section("gw.head_dft"):
+                oneshot_head_response = build_dft_head_response(
+                    wfns_sigma, oneshot_omegas,
+                    input_dir=input_dir, mesh=mesh_xy,
+                    wfn=wfn, meta=meta, config=config,
+                    occupation_state=(occupation_state
+                                      if material_class == "metal" else None))
             if material_class == "metal":
                 from .qsgw_head import metal_head_summary
                 log.info("  " + metal_head_summary(
@@ -1017,6 +1112,7 @@ def _persist_screening(
 
     ``static_solve_inputs`` (pole routes) lets ``restart_static_w`` run the
     one static Dyson solve whose W0 and srlr channels share one χ₀(0)."""
+    _load_deps()
     try:
         from .gw_output import stamp_w0_route
         stamp_w0_route(tensors_filename, config)        # read by the BSE's GATE bse_mpa_w0
@@ -1133,6 +1229,7 @@ def _run_oneshot_sigma(
         photon_response, print0, qp_solver, quad, static_head_terms, sym, wfn, wfns_sigma,
         wfns_transverse, *, report=None, stages):
     """Produce one-shot Sigma and release its consumed screening bodies."""
+    _load_deps()
     gc.collect()   # drop ISDF-stage temporaries before the Σ build
     sigma_result = None
     if qp_solver is not QPSolver.SELF_CONSISTENT:
@@ -1438,6 +1535,7 @@ def _diagonalize_qp_hamiltonian(
     (WFN_qp and the rotations are the SC driver's too); no second,
     unpartitioned eigh of kin_ion + Sigma_final, and no U.
     """
+    _load_deps()
     if sc_result is not None:
         stages.result("QP bands of the accepted map")
         return (sc_result.qp_energies_ry, None, time.perf_counter())
@@ -1728,6 +1826,7 @@ def _write_gw_results(
     ``qp_wfn_rotations.h5`` collectively through ``SlabIO`` across all ranks
     before the rank-0 text writers so ``U_qp`` is never gathered to host.
     """
+    _load_deps()
     _collective_rot = (
         not rotations_written
         and results.U_qp is not None
@@ -1872,7 +1971,7 @@ def _report_final_observables(
         report.progress(_odd_line)
     if q0_certificates:
         _q0_cert = max(q0_certificates, key=lambda item: item.final_error_ratio)
-        report.progress(
+        log.info(
             "Slab WS cert   : exact q=0 charge-head cubature; "
             f"orders={_q0_cert.orders}; nodes={_q0_cert.physical_counts}; "
             f"polygon_edges={_q0_cert.polygon_edges}; evaluations="
@@ -1909,6 +2008,7 @@ def _published_artifacts(rows):
     gate while rank 0's manifest, the only one logged, was clean, the
     concurrent-reopen race ``rank0_read`` documents.
     """
+    _load_deps()
     from common.collectives import rank0_read
 
     def manifest():
@@ -2004,8 +2104,8 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
 def main(argv=None):
 	"""Run the GW stages; see docs/dev/gw_config_contracts.md."""
 	args = build_parser().parse_args(argv)
-	_t_main = time.perf_counter()
-	_pre_main = timing.process_elapsed_s()
+	_ensure_runtime()
+	_t_main, _pre_main = time.perf_counter(), timing.process_elapsed_s()
 	timing.reset()
 	quadrature_log.reset()
 	opened = _open_production_report(args)

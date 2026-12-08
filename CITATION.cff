@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+title: "LORRAX: Low-scaling Real-space Real-Axis eXcited state package"
+message: "If you use LORRAX in published research, please cite it using the metadata from this file."
+type: software
+authors:
+  - given-names: Jack
+    family-names: McArthur
+    affiliation: "University of California, Berkeley"
+  # TODO(v1.0.0): add ORCIDs and co-authors as finalized for the 1.0 release.
+abstract: >-
+  LORRAX (Low-scaling Real-space Real-Axis eXcited state package) is a multi-GPU
+  and multi-CPU JAX package with portable CUDA, ROCm, and host C++ FFI kernels
+  for O(N^3) real-frequency-axis GW/QSGW and O(N^4) Bethe-Salpeter equation
+  calculations from plane-wave DFT wavefunctions using interpolative separable
+  density fitting (ISDF).
+keywords:
+  - GW
+  - QSGW
+  - Bethe-Salpeter equation
+  - ISDF
+  - many-body perturbation theory
+  - electronic structure
+  - JAX
+  - BerkeleyGW
+repository-code: "https://github.com/jackmcarthur/lorrax"
+doi: "10.5281/zenodo.PENDING-1.0" # Placeholder DOI — replace with minted DOI on v1.0.0 tag
+version: "0.1.0" # Bump to 1.0.0 alongside pyproject.toml on final v1.0.0 tag sign-off
+# license: TBD  # Set once LICENSE is confirmed (BSD-3-Clause / MIT / Apache-2.0)

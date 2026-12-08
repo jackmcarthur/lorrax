@@ -49,7 +49,7 @@ def resolve_device_budget_gb(deck_gb: float = 0.0, linalg: str = "local") -> flo
         total, outside = device_total_bytes(ordinal), outside_pool_bytes(ordinal)
     return memory.resolve(float(deck_gb or 0.0) * 1e9, str(linalg), total=total,
                           outside=outside, available=available,
-                          agree=lambda v: minimum_process_budget_gb(v / 1e9) * 1e9) / 1e9
+                          agree=minimum_process_budget_gb) / 1e9
 
 
 def device_budget_bytes() -> float:

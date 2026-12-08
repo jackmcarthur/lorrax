@@ -96,7 +96,21 @@ static void async_worker(
     auto t0 = now();
 
 #if LRX_LEG_DEVICE
-    if (wait_for_d2h) (void)lrx::gpu::event_synchronize(ctx->d2h_event);
+    bool d2h_synced = !wait_for_d2h;
+    struct WritePinnedSettler {
+        PhdfCtx* ctx;
+        bool active;
+        bool* synced;
+        ~WritePinnedSettler() {
+            if (!active) return;
+            if (!*synced) (void)lrx::gpu::event_synchronize(ctx->d2h_event);
+            settle_pinned_buf(ctx);
+        }
+    } pinned_settler{ctx, wait_for_d2h, &d2h_synced};
+    if (wait_for_d2h) {
+        (void)lrx::gpu::event_synchronize(ctx->d2h_event);
+        d2h_synced = true;
+    }
 #else
     (void)wait_for_d2h;
 #endif

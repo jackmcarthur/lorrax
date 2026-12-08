@@ -50,7 +50,7 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 from common.fft_helpers import make_kfft_kminor, make_local_kfft_kminor
 from common.ws_images import lattice_bohr, pair_ws_embed, pair_ws_images
 
-from .bse_preconditioner import compute_pair_amplitude
+from .bse_preconditioner import compute_pair_amplitude_sharded
 from .bse_window import PAD_EPS_GUARD_RY
 from common.log import get_logger, message
 
@@ -2255,13 +2255,16 @@ def _coefficients_by_q(coeffs, carrier, mesh_xy):
 
 @lru_cache(maxsize=16)
 def _split_pad_kernel(mesh_xy: Mesh, n_val: int, n_cond: int,
-                      nv_pad: int, nc_pad: int, n_rmu_pad: int):
+                      nv_pad: int, nc_pad: int, n_rmu_pad: int,
+                      with_M: bool = False):
     """Module-level cached JIT splitting fine ``(psi, enk)`` into BSE carriers."""
     x4 = NamedSharding(mesh_xy, P(None, None, None, "x"))
     y4 = NamedSharding(mesh_xy, P(None, None, None, "y"))
     rep = NamedSharding(mesh_xy, P())
+    sh_m = NamedSharding(mesh_xy, P(None, "x", "y", None))
+    out_sh = (x4, y4, x4, y4, rep, rep, sh_m) if with_M else (x4, y4, x4, y4, rep, rep)
 
-    @partial(jax.jit, out_shardings=(x4, y4, x4, y4, rep, rep))
+    @partial(jax.jit, out_shardings=out_sh)
     def _split_pad(psi, enk):
         # psi (nk_f, n_val+n_cond, ns, n_mu); enk (nk_f, n_val+n_cond).
         psi_v = psi[:, :n_val]
@@ -2277,11 +2280,14 @@ def _split_pad_kernel(mesh_xy: Mesh, n_val: int, n_cond: int,
         eps_c = jnp.pad(enk[:, n_val:n_val + n_cond],
                         ((0, 0), (0, nc_pad - n_cond)),
                         constant_values=PAD_EPS_GUARD_RY)
-        return (jax.lax.with_sharding_constraint(psi_v, x4),
-                jax.lax.with_sharding_constraint(psi_v, y4),
-                jax.lax.with_sharding_constraint(psi_c, x4),
-                jax.lax.with_sharding_constraint(psi_c, y4),
-                eps_v, eps_c)
+        psi_v_x = jax.lax.with_sharding_constraint(psi_v, x4)
+        psi_v_y = jax.lax.with_sharding_constraint(psi_v, y4)
+        psi_c_x = jax.lax.with_sharding_constraint(psi_c, x4)
+        psi_c_y = jax.lax.with_sharding_constraint(psi_c, y4)
+        if with_M:
+            M = compute_pair_amplitude_sharded(psi_c_x, psi_v_y, mesh_xy)
+            return psi_v_x, psi_v_y, psi_c_x, psi_c_y, eps_v, eps_c, M
+        return psi_v_x, psi_v_y, psi_c_x, psi_c_y, eps_v, eps_c
 
     return _split_pad
 
@@ -2566,12 +2572,10 @@ def _interpolate_bse_data_to_grid(
         del probe
         del bundle.coeffs_fi, velocity
 
-    psi_v_X, psi_v_Y, psi_c_X, psi_c_Y, eps_v, eps_c = _split_pad_kernel(
-        mesh_xy, int(n_val), int(n_cond), int(nv_pad), int(nc_pad), int(n_rmu_pad)
+    psi_v_X, psi_v_Y, psi_c_X, psi_c_Y, eps_v, eps_c, M = _split_pad_kernel(
+        mesh_xy, int(n_val), int(n_cond), int(nv_pad), int(nc_pad), int(n_rmu_pad),
+        with_M=True,
     )(bundle.psi_rmu_Y, bundle.enk_full)
-    M = jax.lax.with_sharding_constraint(
-        compute_pair_amplitude(psi_c_X, psi_v_X),
-        NamedSharding(mesh_xy, P(None, "x", "y", None)))
     # Fine states, M and optional dipoles retain the interpolation results.
     # Drop the fitted basis and unsplit bundle
     # before the V/W interpolation allocates its outputs and scratch.

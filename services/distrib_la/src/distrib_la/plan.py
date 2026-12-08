@@ -83,6 +83,7 @@ from typing import Any, Callable, NamedTuple
 import jax
 import jax.numpy as jnp
 import math
+import threading
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
@@ -487,15 +488,19 @@ def _executable(program, args):
 
 
 _STACK_CLASSES: dict = {}     # stack decisions by room class (Plan.stack_route)
-_ROOM_TESTS: list = []          # open recorders: [(test, outcome, room), ...] per build
+_ROOM_TESTS_LOCK = threading.RLock()
+_ROOM_TESTS: dict[int, list] = {}   # thread_id -> open recorders: [[(test, outcome, room), ...], ...]
 
 
 def room_test(test, room):
-    """``test(room)``, recorded for every open :func:`room_class` build: a room enters a
-    program or a price only through such tests (each a compiled figure against the room)."""
+    """``test(room)``, recorded for every open :func:`room_class` build on this thread:
+    a room enters a program or a price only through such tests (each a compiled figure
+    against the room)."""
     out = test(room)
-    for rec in _ROOM_TESTS:
-        rec.append((test, out, room))
+    tid = threading.get_ident()
+    with _ROOM_TESTS_LOCK:
+        for rec in _ROOM_TESTS.get(tid, ()):
+            rec.append((test, out, room))
     return out
 
 
@@ -505,21 +510,32 @@ def room_class(cache, key, room, build):
     test of another room: r == r0 only).  A hit replays its tests to any enclosing build.  The
     programs and prices it caches carry the room only through those decisions, so rounds that
     repeat a shape in another room reuse them (decided, as response_bank's ``_Decided``)."""
-    for r0, tests, value in cache.setdefault(key, []):
+    tid = threading.get_ident()
+    with _ROOM_TESTS_LOCK:
+        entries = tuple(cache.setdefault(key, []))
+    for r0, tests, value in entries:
         if all(test(room) == out if r == r0 else room == r0 for test, out, r in tests):
-            for rec in _ROOM_TESTS:
-                rec.extend(tests)
+            with _ROOM_TESTS_LOCK:
+                for rec in _ROOM_TESTS.get(tid, ()):
+                    rec.extend(tests)
             return value
     rec = []
-    _ROOM_TESTS.append(rec)
+    with _ROOM_TESTS_LOCK:
+        _ROOM_TESTS.setdefault(tid, []).append(rec)
     try:
         value = build()
     finally:
         # By identity: nested builds' recorders compare equal while empty.
-        del _ROOM_TESTS[next(i for i, r in enumerate(_ROOM_TESTS) if r is rec)]
-    for outer in _ROOM_TESTS:
-        outer.extend(rec)
-    cache[key].append((room, tuple(rec), value))
+        with _ROOM_TESTS_LOCK:
+            stack = _ROOM_TESTS.get(tid)
+            if stack is not None:
+                del stack[next(i for i, r in enumerate(stack) if r is rec)]
+                if not stack:
+                    del _ROOM_TESTS[tid]
+    with _ROOM_TESTS_LOCK:
+        for outer in _ROOM_TESTS.get(tid, ()):
+            outer.extend(rec)
+        cache.setdefault(key, []).append((room, tuple(rec), value))
     return value
 
 
@@ -2082,7 +2098,9 @@ class Plan:
         chosen = memory.admit(f"distrib_la route (c) stack {nb} x {n}^2",
                               tuple((f"{r} round(s)", lambda r=r: price(r)) for r in tries),
                               memory.room(bucketed=False), device=False)
-        i = -int(memory._agree(-float([f"{t} round(s)" for t in tries].index(chosen))))
+        idx = [f"{t} round(s)" for t in tries].index(chosen)
+        hi = len(tries) - 1
+        i = hi - int(round(memory._agree(float(hi - idx))))
         return tries[i], run(tries[i])
 
     def _reshard_options(self, kwargs: dict):

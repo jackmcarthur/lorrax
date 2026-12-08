@@ -341,8 +341,8 @@ bank's consumer ([four-current heads §5](four-current-head-corrections.md#direc
   $|z|\lesssim q_{\rm cell}u_F$, i.e. to $Z$). The static row's fold takes a
   Γ body that contains the static intraband block (section 3), on every route
   through `qsgw_head.metal_static_gamma_body`. Certified by
-  `tests/test_tangential_head_ordered_fold.py` and
-  `tests/test_metal_static_fold.py`.
+  `tests/unit/test_unit_tangential_core.py` and
+  `tests/unit/test_unit_metals_and_vcoul.py`.
 - **Damping and the wings.** $r(z)$ multiplies the $D/z^2$ term of $S$. The
   ordered metal's intraband wing ($\propto1/z$) keeps the undamped Drude
   form at $\gamma_0>0$; time reversal cancels it on a non-magnetic metal.

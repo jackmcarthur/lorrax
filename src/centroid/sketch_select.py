@@ -102,6 +102,7 @@ from . import distribution as dist                              # noqa: E402
 from .candidates import (                                       # noqa: E402
     candidate_band_carrier,
     candidate_k_schedule,
+    candidate_star_wedge_plan,
     check_pair_space_window,
     emit_complete_groups,
     left_band_slice,
@@ -434,6 +435,309 @@ def sketch_from_faces(Y, psi_r, psi_l, mesh: Mesh, *, n_rows: int, sqrt_w,
     return exe(*args)
 
 
+def _qpsk_rows(key_k, rows):
+    """Circularly symmetric 4-phase Rademacher ``{+1, -1, +i, -i}`` per global row ``j``.
+
+    Satisfies ``|xi|^2 == 1`` deterministically (zero modulus variance),
+    ``E[xi] = 0``, and ``E[xi^2] = 0`` (halving cross-term variance vs real
+    ``+-1``).  Drawn via ``fold_in(key_k, j)`` so values are independent of
+    device mesh, row tiling, and parent batching.
+    """
+    table = jnp.asarray((1.0 + 0.0j, -1.0 + 0.0j, 0.0 + 1.0j, 0.0 - 1.0j),
+                        dtype=jnp.complex128)
+    return jax.vmap(lambda j: table[jax.random.randint(
+        jax.random.fold_in(key_k, j), (), 0, 4)])(rows)
+
+
+def _star_row_tile_plan(per_row: float, n_rows: int, n_rows_pad: int,
+                        mesh: Mesh, is_identity_perm: bool):
+    """Fixed-tile row windows ``(width, starts, valid_from)`` for star-wedge sketching.
+
+    When cross-rank candidate permutation is active (``not is_identity_perm``
+    and ``mesh.size > 1``), ``width`` is a positive multiple of ``mesh.size``
+    within ``n_rows_pad`` so ``all_to_all`` splits rows evenly with zero pad
+    waste while rows ``>= n_rows`` stay masked to exact zero.
+    """
+    from runtime.tiles import tile_plan, tile_units
+    p = int(mesh.size)
+    if is_identity_perm or p == 1:
+        width, starts = tile_plan(per_row, int(n_rows))
+        valid_from = np.asarray([j * width for j in range(len(starts))], dtype=np.int32)
+        return int(width), np.asarray(starts, dtype=np.int32), valid_from
+    raw = int(tile_units(per_row, int(n_rows_pad)))
+    width = min(int(n_rows_pad), max(p, (raw // p) * p))
+    n_tiles = -(-int(n_rows) // width)
+    starts = np.asarray([min(j * width, int(n_rows_pad) - width)
+                         for j in range(n_tiles)], dtype=np.int32)
+    valid_from = np.asarray([j * width for j in range(n_tiles)], dtype=np.int32)
+    return int(width), starts, valid_from
+
+
+@lru_cache(maxsize=None)
+def _sketch_star_kernel(mesh: Mesh, nb_r: int, ns: int, m_pad: int, n_rows_pad: int,
+                        n_rows: int, width: int, left: tuple | None, nb_l: int,
+                        factors: str, vertices: tuple = ((None, None),),
+                        is_identity_perm: bool = False, n_k: int = 1):
+    """One star-wedge parent batch's ``q=0`` sketch accumulation (Y donated).
+
+    Runs the two band-factor GEMMs ONCE per star parent ``p``, then expands the
+    parent's sketch across every member ``k in star(p)`` via candidate
+    permutation ``sym_perm`` and antiunitary conjugation ``is_trs`` with
+    independent circularly symmetric QPSK mixing (``factors='gaussian'``) or
+    exact per-``k`` row placement (``factors='exhaustive'``).  Cross-rank
+    permutations use a volume-preserving ``all_to_all`` on the active row tile
+    (``width // P x M_pad == width x M_loc`` per rank — zero ``O(P)``
+    replication and zero collectives inside the star loop).
+    """
+    cand = NamedSharding(mesh, P(None, None, CAND))
+    p_size = int(mesh.size)
+    m_loc = int(m_pad) // p_size
+    nested = left is not None
+
+    if factors == "exhaustive":
+        n_pair = int(nb_l) * int(nb_r)
+        need_a2a = (not is_identity_perm) and (p_size > 1)
+        pair_pad = -(-n_pair // p_size) * p_size if need_a2a else n_pair
+
+        def _exh_shard(Y, psi_r, psi_l, sym_perm, star_len, star_slot,
+                       star_trs, star_sw, star_kpos):
+            def one_parent(Y, xs):
+                face_r, face_l, s_len, s_slot, s_trs, s_sw, s_kpos = xs
+                fl = face_r[left[0]:left[1]] if nested else face_l
+                for v, (perm_v, phase_v) in enumerate(vertices):
+                    if perm_v is None:
+                        z_pv = jnp.einsum("lsm,bsm->lbm", jnp.conj(fl), face_r)
+                    else:
+                        ph = jnp.asarray(phase_v, jnp.complex128)[None, :, None]
+                        z_pv = jnp.einsum(
+                            "lsm,bsm->lbm", ph * jnp.conj(fl),
+                            face_r[:, jnp.asarray(perm_v, jnp.int32), :])
+                    z_pv = z_pv.reshape(n_pair, m_loc)
+                    if need_a2a:
+                        z_pad = (jnp.pad(z_pv, ((0, pair_pad - n_pair), (0, 0)))
+                                 if pair_pad > n_pair else z_pv)
+                        z_slab = lax.all_to_all(
+                            z_pad, CAND, split_axis=0, concat_axis=1, tiled=True)
+                    else:
+                        z_slab = z_pv
+
+                    v_base = jnp.int32(v * int(n_k))
+
+                    def one_member(m_i, Y_cur):
+                        if is_identity_perm:
+                            img_slab = z_slab
+                        else:
+                            img_slab = jnp.take(
+                                z_slab, sym_perm[s_slot[m_i]], axis=1,
+                                mode="clip")
+                        img_slab = jnp.where(
+                            s_trs[m_i], jnp.conj(img_slab), img_slab)
+                        img_slab = s_sw[m_i] * img_slab
+                        if need_a2a:
+                            img = lax.all_to_all(
+                                img_slab, CAND, split_axis=1, concat_axis=0,
+                                tiled=True)[:n_pair]
+                        else:
+                            img = img_slab
+                        row0 = (v_base + s_kpos[m_i]) * jnp.int32(n_pair)
+                        return lax.dynamic_update_slice(
+                            Y_cur, img[None], (jnp.int32(0), row0, jnp.int32(0)))
+
+                    Y = lax.fori_loop(jnp.int32(0), s_len, one_member, Y)
+                return Y, None
+
+            xs = (psi_r, psi_r if nested else psi_l, star_len, star_slot,
+                  star_trs, star_sw, star_kpos)
+            Y, _ = lax.scan(one_parent, Y, xs, unroll=1)
+            return Y
+
+        in_specs = (P(None, None, CAND), P(None, None, None, CAND),
+                    P(None, None, None, CAND), P(), P(), P(), P(), P(), P())
+        exh_sm = shard_map(_exh_shard, mesh=mesh, in_specs=in_specs,
+                           out_specs=P(None, None, CAND), check_vma=False)
+
+        def build_exh(Y, psi_r, psi_l, sym_perm, parent_ids, star_len,
+                      star_slot, star_trs, star_sw, star_kids, star_kpos,
+                      key_data, starts, valid_from):
+            del parent_ids, star_kids, key_data, starts, valid_from
+            return exh_sm(Y, psi_r, psi_r if nested else psi_l, sym_perm,
+                          star_len, star_slot, star_trs, star_sw, star_kpos)
+
+        return jax.jit(build_exh, donate_argnums=(0,), out_shardings=cand)
+
+    # Gaussian star-wedge kernel: 2 band GEMMs per parent + volume-preserving
+    # star permutation and QPSK mixing.
+    plan_l = distrib_la.local_gemm_plan(
+        mesh, m=width, k=nb_l, n=m_pad, nq=ns, dtype=jnp.complex128,
+        out_spec=P(None, None, CAND), warmup=False)
+    plan_r = distrib_la.local_gemm_plan(
+        mesh, m=width, k=nb_r, n=m_pad, nq=ns, dtype=jnp.complex128,
+        out_spec=P(None, None, CAND), warmup=False)
+    scale = 1.0 / math.sqrt(float(n_rows))
+    need_a2a = (not is_identity_perm) and (p_size > 1)
+    width_loc = int(width) // p_size if need_a2a else int(width)
+
+    def _star_mix(u_p, sym_perm, s_len, s_slot, s_trs, s_sw, s_kids, start,
+                  key_mix_data):
+        key_mix = jax.random.wrap_key_data(key_mix_data)
+        if need_a2a:
+            u_slab = lax.all_to_all(
+                u_p, CAND, split_axis=0, concat_axis=1, tiled=True)
+            my_rows = (start + lax.axis_index(CAND) * jnp.int32(width_loc)
+                       + jnp.arange(width_loc, dtype=jnp.int32))
+        else:
+            u_slab = u_p
+            my_rows = start + jnp.arange(width_loc, dtype=jnp.int32)
+
+        def one_member(m_i, acc):
+            if is_identity_perm:
+                u_img = u_slab
+            else:
+                u_img = jnp.take(
+                    u_slab, sym_perm[s_slot[m_i]], axis=1, mode="clip")
+            u_img = jnp.where(s_trs[m_i], jnp.conj(u_img), u_img)
+            xi = _qpsk_rows(jax.random.fold_in(key_mix, s_kids[m_i]), my_rows)
+            return acc + (s_sw[m_i] * xi)[:, None] * u_img
+
+        acc_slab = lax.fori_loop(
+            jnp.int32(0), s_len, one_member, jnp.zeros_like(u_slab))
+        if need_a2a:
+            return lax.all_to_all(
+                acc_slab, CAND, split_axis=1, concat_axis=0, tiled=True)
+        return acc_slab
+
+    star_mix_sm = shard_map(
+        _star_mix, mesh=mesh,
+        in_specs=(P(None, CAND), P(), P(), P(), P(), P(), P(), P(), P()),
+        out_specs=P(None, CAND), check_vma=False)
+
+    def build_gauss(Y, psi_r, psi_l, sym_perm, parent_ids, star_len, star_slot,
+                    star_trs, star_sw, star_kids, star_kpos, key_data, starts,
+                    valid_from):
+        del star_kpos
+        root_key = jax.random.wrap_key_data(key_data)
+        key_fac = jax.random.fold_in(root_key, jnp.int32(0))
+        key_mix_data = jax.random.key_data(
+            jax.random.fold_in(root_key, jnp.int32(1)))
+
+        def one_parent(Y, xs):
+            face_r, face_l, pid, s_len, s_slot, s_trs, s_sw, s_kids = xs
+            B_op = jnp.transpose(face_r, (1, 0, 2))            # (ns, nb_r, M)
+            A_op = (B_op[:, left[0]:left[1], :] if nested
+                    else jnp.transpose(face_l, (1, 0, 2)))     # (ns, nb_l, M)
+            key_p = jax.random.fold_in(key_fac, pid)
+
+            def one_tile(Y, tile):
+                start, first_new = tile
+                rows = start + jnp.arange(width, dtype=jnp.int32)
+                u_p = jnp.zeros((width, int(m_pad)), jnp.complex128)
+                for v, (perm_v, phase_v) in enumerate(vertices):
+                    key_l = jax.random.fold_in(key_p, 2 * v)
+                    key_b = jax.random.fold_in(key_p, 2 * v + 1)
+                    g_l = _factor_rows(key_l, rows, nb_l, "gaussian")
+                    g_b = _factor_rows(key_b, rows, nb_r, "gaussian")
+                    a_l = jnp.conj(plan_l(jnp.broadcast_to(
+                        jnp.conj(g_l)[None], (ns, width, nb_l)), A_op))
+                    a_b = plan_r(jnp.broadcast_to(g_b[None], (ns, width, nb_r)), B_op)
+                    if perm_v is None:
+                        u_p = u_p + jnp.sum(a_l * a_b, axis=0)
+                    else:
+                        ph = jnp.asarray(phase_v, jnp.complex128)[:, None, None]
+                        u_p = u_p + jnp.sum(
+                            ph * a_l * a_b[jnp.asarray(perm_v, jnp.int32)], axis=0)
+                contrib = scale * star_mix_sm(
+                    u_p, sym_perm, s_len, s_slot, s_trs, s_sw, s_kids, start,
+                    key_mix_data)
+                active_row = (rows >= first_new) & (rows < int(n_rows))
+                contrib = jnp.where(active_row[:, None], contrib,
+                                    jnp.zeros((), contrib.dtype))
+                zero = jnp.int32(0)
+                cur = lax.dynamic_slice(Y, (zero, start, zero), (1, width, int(m_pad)))
+                return lax.dynamic_update_slice(
+                    Y, cur + contrib[None], (zero, start, zero)), None
+
+            Y, _ = lax.scan(one_tile, Y, (starts, valid_from), unroll=1)
+            return Y, None
+
+        xs = (psi_r, psi_r if nested else psi_l, parent_ids, star_len,
+              star_slot, star_trs, star_sw, star_kids)
+        Y, _ = lax.scan(one_parent, Y, xs, unroll=1)
+        return jax.lax.with_sharding_constraint(Y, cand)
+
+    return jax.jit(build_gauss, donate_argnums=(0,), out_shardings=cand)
+
+
+def sketch_from_parent_faces(
+    Y,
+    psi_r,
+    psi_l,
+    mesh: Mesh,
+    *,
+    n_rows: int,
+    sym_perm_pad,
+    is_identity_perm: bool,
+    parent_ids,
+    star_len,
+    star_perm_slot,
+    star_is_trs,
+    star_sqrt_w,
+    star_k_ids,
+    star_k_pos,
+    key_data,
+    left_slice,
+    factors: str = "gaussian",
+    gamma_mode: str = "charge",
+    n_k: int = 1,
+):
+    """Add one star-wedge parent batch's contribution to ``Y`` (donated).
+
+    Computes the Khatri-Rao band contractions ONCE per IBZ star parent and
+    expands them across every star member via ``sym_perm_pad`` and
+    antiunitary conjugation ``star_is_trs`` with independent circularly
+    symmetric QPSK mixing (``factors='gaussian'``) or exact deterministic
+    row placement (``factors='exhaustive'``).  Preserves ``E[Y^H Y] = G_{q=0}``
+    identically for both ``gamma_mode='charge'`` and ``'transverse'``.
+    """
+    _, n_rows_pad, m_pad = (int(v) for v in Y.shape)
+    _, nb_r, ns, _ = (int(v) for v in psi_r.shape)
+    vertices = sketch_vertices(gamma_mode)
+    if vertices[0][0] is not None and ns != 4:
+        raise ValueError(f"the transverse sketch needs four-component faces; got ns={ns}")
+    if left_slice is not None:
+        left = (int(left_slice[0]), int(left_slice[1]))
+        nb_l = left[1] - left[0]
+    else:
+        left, nb_l = None, int(psi_l.shape[1])
+    if m_pad % int(mesh.size):
+        raise ValueError(f"sketch candidate carrier {m_pad} does not tile {mesh.size} ranks")
+    if not 0 < int(n_rows) <= n_rows_pad:
+        raise ValueError(f"sketch rows {n_rows} exceed the row carrier {n_rows_pad}")
+    m_loc = m_pad // int(mesh.size)
+    extra_slabs = 2 if (not is_identity_perm and int(mesh.size) > 1) else 0
+    per_row = _C128 * ((2 * ns + 1 + extra_slabs) * m_loc + (1 + ns) * (nb_l + nb_r))
+    if factors == "exhaustive":
+        width, starts, valid_from = 1, np.zeros((1,), np.int32), np.zeros((1,), np.int32)
+    else:
+        width, starts, valid_from = _star_row_tile_plan(
+            per_row, int(n_rows), n_rows_pad, mesh, bool(is_identity_perm))
+    rep = NamedSharding(mesh, P())
+    put = lambda a, dt: device_put_process_local(np.asarray(a, dtype=dt), rep)  # noqa: E731
+    kernel = _sketch_star_kernel(
+        mesh, nb_r, ns, m_pad, n_rows_pad, int(n_rows), int(width), left, nb_l,
+        str(factors), vertices, bool(is_identity_perm), int(n_k))
+    args = (
+        Y, psi_r, psi_l, put(sym_perm_pad, np.int32),
+        put(parent_ids, np.int32), put(star_len, np.int32),
+        put(star_perm_slot, np.int32), put(star_is_trs, bool),
+        put(star_sqrt_w, np.float64), put(star_k_ids, np.int32),
+        put(star_k_pos, np.int32), put(key_data, np.uint32),
+        put(starts, np.int32), put(valid_from, np.int32),
+    )
+    exe = _admitted(kernel, args, "kmeans candidate star-wedge sketch build (one parent batch)",
+                    mesh, face=True)
+    return exe(*args)
+
+
 def _batch_bytes_per_k(mesh: Mesh, *, ns: int, m_pad: int, left, right,
                        ngkmax: int) -> float:
     """Per-rank bytes one k row of a batch keeps live: its faces and its share of the loader's transfer tile.
@@ -525,14 +829,64 @@ def build_sketch_q0_via_loadwfns(
     ns = 4 if bispinor else int(wfn.nspinor)
     per_k = _batch_bytes_per_k(mesh_xy, ns=ns, m_pad=m_pad, left=left, right=right,
                                ngkmax=int(wfn.ngkmax))
+    n_v = len(sketch_vertices(gamma_mode))
+    key_data = np.asarray(jax.random.key_data(jax.random.key(int(seed))))
+    Y = _zero_kernel(mesh_xy, sketch_row_carrier(n_rows, mesh_xy), int(m_pad))()
+
+    star_plan = candidate_star_wedge_plan(wfn, sym, cand_idx, k_weights, per_k)
+    if star_plan is not None:
+        if factors == "exhaustive" and int(n_rows) != n_v * star_plan.nk * nb_l * nb_r:
+            raise ValueError(f"the exhaustive sketch needs r' = n_v N_k n_L n_B = "
+                             f"{n_v * star_plan.nk * nb_l * nb_r}; got {int(n_rows)}")
+        if m_pad > M:
+            tail = np.broadcast_to(
+                np.arange(M, m_pad, dtype=np.int32),
+                (star_plan.sym_perm.shape[0], m_pad - M))
+            sym_perm_pad = np.ascontiguousarray(
+                np.concatenate([star_plan.sym_perm, tail], axis=1))
+        else:
+            sym_perm_pad = np.ascontiguousarray(star_plan.sym_perm, dtype=np.int32)
+        for p0 in range(0, star_plan.n_parents, star_plan.k_batch):
+            p1 = min(star_plan.n_parents, p0 + star_plan.k_batch)
+            _, left_slice, psi_l, psi_r = load_candidate_faces(
+                wfn, sym, cand_idx, mesh_xy, left_range=left, right_range=right,
+                bispinor=bispinor, band_norms=band_norms,
+                band_chunk_size=band_chunk_size,
+                memory_per_device_gb=memory_per_device_gb,
+                full_k_rows=tuple(int(k) for k in star_plan.parent_full_rows[p0:p1]),
+                verbose=verbose)
+            with timing.section("sketch.kron"):
+                Y = sketch_from_parent_faces(
+                    Y, psi_r, psi_l, mesh_xy, n_rows=int(n_rows),
+                    sym_perm_pad=sym_perm_pad,
+                    is_identity_perm=star_plan.is_identity_perm,
+                    parent_ids=star_plan.parent_wfn_rows[p0:p1],
+                    star_len=star_plan.star_len[p0:p1],
+                    star_perm_slot=star_plan.star_perm_slot[p0:p1],
+                    star_is_trs=star_plan.star_is_trs[p0:p1],
+                    star_sqrt_w=star_plan.star_sqrt_w[p0:p1],
+                    star_k_ids=star_plan.star_k_ids[p0:p1],
+                    star_k_pos=star_plan.star_k_pos[p0:p1],
+                    key_data=key_data, left_slice=left_slice,
+                    factors=factors, gamma_mode=gamma_mode, n_k=star_plan.nk)
+                Y.block_until_ready()
+            for face in (psi_l, psi_r):
+                if face is not None and not face.is_deleted():
+                    face.delete()
+            del psi_l, psi_r
+        if verbose:
+            log.debug(f"[centroid-sketch] star-wedge k batches: "
+                      f"parents={star_plan.n_parents}/{star_plan.nk} "
+                      f"(r_k={star_plan.nk / star_plan.n_parents:.2f}x), "
+                      f"batch={star_plan.k_batch}, chunks={star_plan.n_chunks}, "
+                      f"faces<={per_k * star_plan.k_batch / 2**30:.2f} GiB/device")
+        return Y
+
     rows_sel, weights, nk, _, k_batch, n_chunks = candidate_k_schedule(
         wfn, sym, k_weights, per_k)
-    n_v = len(sketch_vertices(gamma_mode))
     if factors == "exhaustive" and int(n_rows) != n_v * nk * nb_l * nb_r:
         raise ValueError(f"the exhaustive sketch needs r' = n_v N_k n_L n_B = "
                          f"{n_v * nk * nb_l * nb_r}; got {int(n_rows)}")
-    key_data = np.asarray(jax.random.key_data(jax.random.key(int(seed))))
-    Y = _zero_kernel(mesh_xy, sketch_row_carrier(n_rows, mesh_xy), int(m_pad))()
     for k0 in range(0, nk, k_batch):
         k1 = min(nk, k0 + k_batch)
         _, left_slice, psi_l, psi_r = load_candidate_faces(
@@ -1066,7 +1420,9 @@ def prune_candidates_by_sketch(
     ns = 4 if bispinor else int(wfn.nspinor)
     per_k = _batch_bytes_per_k(mesh, ns=ns, m_pad=m_pad, left=left, right=right,
                                ngkmax=int(wfn.ngkmax))
-    k_batch = candidate_k_schedule(wfn, sym, k_weights, per_k)[4]
+    star_plan = candidate_star_wedge_plan(wfn, sym, cand_idx, k_weights, per_k)
+    k_batch = (star_plan.k_batch if star_plan is not None
+               else candidate_k_schedule(wfn, sym, k_weights, per_k)[4])
     m_b = n_slots * s_max
     proposal = _memory_proposal(mesh, n_rows_pad=n_rows_pad, m_pad=m_pad, ns=ns,
                                 nb_r=right[1] - right[0],
@@ -1134,6 +1490,7 @@ __all__ = [
     "sketch_block_default",
     "sketch_block_select",
     "sketch_from_faces",
+    "sketch_from_parent_faces",
     "sketch_row_carrier",
     "sketch_rows_default",
 ]

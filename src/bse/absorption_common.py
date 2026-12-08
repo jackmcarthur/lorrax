@@ -554,7 +554,8 @@ def _deck_wfn_fingerprint(wfn_path, *, wfn=None):
     if wfn is not None:
         return wfn_fingerprint(wfn)
     from wfn_loader import WfnLoader
-    return wfn_fingerprint(WfnLoader(str(wfn_path)))
+    with WfnLoader(str(wfn_path)) as _wfn:
+        return wfn_fingerprint(_wfn)
 
 
 def window_dipoles(data, dipole_file, *, n_occ, wfn_path, wfn=None):

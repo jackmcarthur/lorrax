@@ -1169,7 +1169,7 @@ which latency is 20 % of the call, and the all-to-all floor at `β`.
    runs (MoS₂/hBN N_μ 8160 and 16320, Al₂O₃ 4³ N_μ 6000 GN-PPM, and tangential on both Σ
    factor routes) prices within 0.80–1.22 of its measured peak, tangential Σ(τ) within
    5 %, and the nine-node MoS₂/hBN N_μ 60012 run at P = 36 within 0.83–1.07 on ζ C, V(q),
-   ISDF setup and χ₀ (`tests/test_stage_inventory_calibration.py`). Three terms grow
+   ISDF setup and χ₀ (`tests/unit/test_unit_env_and_launch.py`). Three terms grow
    with the mesh or fill the room, so P = 4 alone does not fix them. χ₀'s axis
    layout holds band-complete ψ banks of `(p_x + p_y)/2 · F` per rank (6 F on 6×6),
    beside its `[N_k, μ, μ]` accumulator and one row window
@@ -1178,7 +1178,7 @@ which latency is 20 % of the call, and the all-to-all floor at `β`.
    `stage_inventory.validation_width`). The distributed W Dyson holds six face
    stacks (V, χ, A, B and the LU jit's transposed A_T, B_T) beside cuSOLVERMp's
    workspace, or the A-build's q block where that is larger (`w_isdf.dyson_route_prices`;
-   a 2×2 run at the 60k tile measured 0.92–0.98 of it, `tests/test_w_dyson_price_cpu.py`). At large N_μ the
+   a 2×2 run at the 60k tile measured 0.92–0.98 of it, `tests/unit/test_unit_response_and_minimax.py`). At large N_μ the
    first wall on a 2×2×1 slab is the ζ fit's C_q assembly, `(N_k + n_par)·n_s²·16μ²/P`
    of pair products beside C (1.5 G/P), not Σ(τ): the GN-PPM Σ(τ) node streams rows
    within the fixed tile, its band-complete ψ falling as `1/sqrt(P)`. Tangential Σ(τ)

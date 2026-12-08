@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Sequence
 
@@ -198,7 +199,8 @@ class ZetaLoader:
         rows on, in the ``file_io.isdf_header.off_box_lattice`` spelling
         (``None``: FFT-box cells); a file recording another lattice is
         refused (``GATE isdf_centroid_lattice``)."""
-        from file_io.commit_state import open_h5_settled, rank0_read_payload
+        from file_io.commit_state import (
+            assert_committed, open_h5_settled, rank0_read_payload)
         from file_io.isdf_header import IsdfHeader
         from file_io.mf_header import MfHeader
         self._path = str(path)
@@ -212,6 +214,8 @@ class ZetaLoader:
         # avoid a P-way Lustre MDS storm on just-committed zeta_q.h5 files.
         def _read_headers():
             with open_h5_settled(self._path, "r") as f:
+                if mode == "r":
+                    assert_committed(f, path=self._path)
                 mf_h = read_mf_header_from_file(f)
                 isdf_h = read_isdf_header_from_file(f, centroid_lattice=centroid_lattice)
                 ds_n = ('zeta_q_G' if isdf_h.zeta_layout == 'G_flat'
@@ -335,9 +339,14 @@ class ZetaLoader:
         # probes the FFI and every data read refuses instead (see the
         # module docstring and :attr:`slab_io`).
         self._mode = mode
-        self._slab_io: "SlabIO | None" = (
-            None if mesh is None
-            else _slab_io_class()(self._path, mode=mode, mesh=mesh))
+        if mesh is None:
+            self._slab_io: "SlabIO | None" = None
+        elif mode == "r":
+            from file_io._slab_io_ffi import prechecked_ro_open
+            with prechecked_ro_open(self._path):
+                self._slab_io = _slab_io_class()(self._path, mode=mode, mesh=mesh)
+        else:
+            self._slab_io = _slab_io_class()(self._path, mode=mode, mesh=mesh)
         self._header_only = mesh is None
 
     # ------------------------------------------------------------------
@@ -348,14 +357,16 @@ class ZetaLoader:
         the loader owns them, so dropping the loader is what closes them,
         rather than the convention that nobody drops the wrapper.
         """
-        if self._slab_io is not None:
-            self._slab_io.close()
-            self._slab_io = None
-        if self._local_h5 is not None:
-            self._local_h5.close()
-            self._local_h5 = None
-            self._local_ds = None
         self._closed = True
+        slab_io, self._slab_io = self._slab_io, None
+        local_h5, self._local_h5 = self._local_h5, None
+        self._local_ds = None
+        try:
+            if slab_io is not None:
+                slab_io.close()
+        finally:
+            if local_h5 is not None:
+                local_h5.close()
 
     def __enter__(self) -> "ZetaLoader":
         return self
@@ -591,9 +602,18 @@ class ZetaLoader:
                 f"are no longer serviceable.  The serial h5py handle went "
                 f"with close() — re-open the loader if you still need "
                 f"tiles.")
+        transport = sys.modules.get("file_io.slab_io")
+        if transport is not None:
+            transport.quiesce_pending_io()
         if self._local_ds is None:
-            self._local_h5 = open_h5_settled(self._path, "r")
-            self._local_ds = self._local_h5["zeta_q_G"]
+            handle = open_h5_settled(self._path, "r")
+            try:
+                ds = handle["zeta_q_G"]
+            except BaseException:
+                handle.close()
+                raise
+            self._local_h5 = handle
+            self._local_ds = ds
         return self._local_ds[key]
 
     # ------------------------------------------------------------------

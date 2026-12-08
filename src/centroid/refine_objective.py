@@ -1,4 +1,4 @@
-"""Value, gradient, and Gauss-Newton Hessian of the Coulomb placement objective ``J``.
+"""Value, gradient, and probe exchange score of the Coulomb placement objective ``J``.
 
 For points ``u_mu = rows_mu / lattice`` (crystal, dimensionless), ``mu < N``, and the probe couplings
 ``c[q, p, k, m, n]`` of ``centroid.refine_probes`` (Eq. 6: ``sum_p c_p c_p^dag`` estimates ``V_q = Z_q^dag v_q Z_q``)
@@ -10,30 +10,27 @@ this module computes, per call,
     lambda_q = ridge_rel tr(G_q) / N
 
 and ``dJ/du (N, 3)``, with (spin index ``s`` summed wherever it appears):
-  - Exact 1D factored modular-residue phase tables (or native Barnett ES Type-2 3D NUFFT via
-    :mod:`centroid.es_nufft` when past the HBM/DMMA crossover or explicitly requested).
+  - Exact 1D factored modular-residue phase tables (FP64 DMMA Direct DFT for Step 1/6; native
+    Barnett ES Type-2 3D NUFFT via :mod:`centroid.es_nufft` for ``U_b`` probe channels).
   - Exact IBZ k-point symmetry reduction (:func:`build_ibz_k_table`, with Wave 11 compact multiplet
     pre-screen and packed int64 G-vector ``searchsorted``) when wavefunctions and points respect
     crystal symmetry, with automatic exact fallback to full BZ otherwise.
-  - Wave 19 vectorized roofline closure:
-      1. Canonical ``(n_u, ns, ns, M, M)`` Gram layout with separable 1D ``jnp.take`` IBZ unfold/fold
-         and byte-bounded batched ``k_blk`` ``jax.vmap`` across wavefunction eval, Gram build, and unfold.
+  - Vectorized roofline closure:
+      1. Canonical ``(n_u, ns, ns, M, M)`` Gram layout with separable 1D ``jnp.take`` IBZ unfold/fold,
+         parent-axis Gram sharding in IBZ mode, and byte-bounded batched ``k_blk`` ``jax.vmap``.
       2. Vectorized wide-batched-GEMM ``_q_forward`` (optional HBM-admitted ``t_occ/t_vir`` reuse) and
          zero-``w_all``, zero-scatter ``_b_adjoint`` via coalesced ``kinv_row`` gather.
-      3. Vectorized ``_gram_adjoint_pull`` replacing serial per-k scatters with tiled ``jax.vmap`` +
-         ``jax.ops.segment_sum`` and batched parent pullbacks.
-      4. Bucketed ``M_pad`` padding in :func:`value_and_grad` (zero XLA recompiles across starts/growth
-         rounds) with exact zero-drift ridge/Cholesky masking, plus ``k_hint``-accelerated
-         :func:`build_ibz_k_table`.
-  - Strict 1-slot device caches shared with :mod:`centroid.refine_probes` and :func:`gn_hessian`
-    (zero per-call D2H/H2D bounce), byte-driven ``stream_k`` fallback for large ``M``, ``q`` and
-    ``k+q`` mesh sharding, and rank-ordered reductions via ``common.collectives.ordered_psum`` /
-    ``ordered_psum_scatter``.
+      3. Bucketed ``M_pad`` padding in :func:`value_and_grad` (zero XLA recompiles across starts)
+         with exact zero-drift ridge/Cholesky masking, plus ``k_hint``-accelerated :func:`build_ibz_k_table`.
+  - Strict 1-slot device caches shared with :mod:`centroid.refine_probes` (zero per-call D2H/H2D bounce),
+    byte-driven ``stream_k`` fallback for large ``M``, ``q`` and ``k+q`` mesh sharding, and rank-ordered
+    reductions via ``common.collectives.ordered_psum`` / ``ordered_psum_scatter``.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import sys
 from typing import Callable, NamedTuple
 
 import numpy as np
@@ -50,18 +47,21 @@ except ImportError:
     _with_layout_constraint = None
 
 from common.collectives import device_put_process_local, ordered_psum, ordered_psum_scatter
+from common.fft_helpers import local_fftn3
+from common.fourier_plan import LocalFourierPlan
 from . import es_nufft as _en
 
 RIDGE_REL = 1e-9    # lambda_q = RIDGE_REL tr(G_q) / N
 
 _PSI_G_HBM_FRACTION = 0.15
-_GRAM_HBM_FRACTION = 0.25
+_GRAM_HBM_FRACTION = 0.32
 _X_HOIST_HBM_FRACTION = 0.20
-_STEP1_NUFFT_HBM_FRACTION = 0.20
-_GN_GRAM4_HBM_FRACTION = 0.15
+_UB_HBM_FRACTION = 0.20
+_KCONV_HBM_FRACTION = 0.20
+_UB_W_DEFAULT = 9
+_UB_SIGMA_DEFAULT = 1.5
 _K_SHARD_NVLINK_MIN_BYTES = 64 << 20
 _G_PACK_OFF = np.int64(1 << 20)
-_UPPER_PAIRS = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
 
 
 class RefineProblem(NamedTuple):
@@ -81,6 +81,8 @@ class RefineProblem(NamedTuple):
         ``R = Rinv^-1``, ``avec (3, 3)`` bohr).
     energies : optional ``(n_k, n_band) float64`` band eigenvalues (Ry) for multiplet subslabs & fast IBZ pre-screen.
     k_hint : optional ``(irr_idx_k, sym_idx_k)`` hint from ``SymMaps`` to try hinted parent/op first (still verified).
+    trs_allowed : whether time-reversal symmetry is authorized for ``build_ibz_k_table`` (from ``SymMaps.trs_allowed``).
+    ibz_table : optional pre-built verified :class:`IBZKTable` (e.g. built directly from ``SymMaps`` in ``refine_stage``).
     """
     read_psi_G: Callable[[int], np.ndarray]
     miller: np.ndarray
@@ -96,15 +98,27 @@ class RefineProblem(NamedTuple):
     sym_group: tuple | None = None
     energies: np.ndarray | None = None
     k_hint: tuple | None = None
+    trs_allowed: bool = False
+    ibz_table: IBZKTable | None = None
 
 
 class RefineValue(NamedTuple):
     """``value`` J (Eq. 5), ``j_v`` (Eq. 3), ``j_x`` (Eq. 4): floats, dimensionless; ``grad (N, 3) float64`` dJ/du
-    (crystal), the same on every rank."""
+    (crystal), the same on every rank.
+
+    ``band_caps (n_k, L, 3) float64``: per k and left band ``m``, summed over q (weights ``q_weight``), the
+    occupied right bands ``n`` and the probes, ``[sum |c|^2, sum |c^|^2, Re sum conj(c) c^]`` with
+    ``c^ = C^dag a`` the fitted couplings (:func:`_band_caps`).  With ``Sigma_x`` of ``(m, k)`` proportional to
+    ``-sum |c|^2``, column 1 minus column 0 estimates the signed error of its fitted exchange, and
+    ``col0 - 2 col2 + col1`` summed over k and m is the numerator of ``J_x``.  With one q per star the rows are
+    the exchange sums of ``(m, k)`` only after their mean over the k of each orbit (the sum over a star of q at k
+    is the sum over the orbit of k at the representative q).  Bands of one degenerate multiplet are resolved only
+    as their sum (the IBZ route rotates the couplings inside multiplets)."""
     value: float
     j_v: float
     j_x: float
     grad: np.ndarray
+    band_caps: np.ndarray | None = None
 
 
 class _WindowPlan(NamedTuple):
@@ -220,6 +234,52 @@ def _spinor_su2_from_rot(r_inv_frac, avec):
     return np.array([[qw - 1j * qz, -qy - 1j * qx], [qy - 1j * qx, qw + 1j * qz]], dtype=np.complex128)
 
 
+def _g_map_indices(g0_vec: np.ndarray, g_tbl_c, ng_c: int, Rs: np.ndarray, sign: int,
+                   gs_shift: np.ndarray, use_packed: bool):
+    """Map parent active G-vectors ``g0_vec`` to child active G-slots without touching wavefunction data."""
+    ng_0 = len(g0_vec)
+    g_prime = sign * (g0_vec @ Rs) - gs_shift[None, :]
+    miss = None
+    if use_packed and ng_c > 0 and ng_0 > 0:
+        c_keys_sorted, c_order = g_tbl_c
+        gp_keys = _pack_g_int64(g_prime)
+        pos = np.searchsorted(c_keys_sorted, gp_keys, side="right") - 1
+        in_b = pos >= 0
+        safe_pos = np.where(in_b, pos, 0)
+        hit_g = in_b & (c_keys_sorted[safe_pos] == gp_keys)
+        dst_idx = np.where(hit_g, c_order[safe_pos], -1)
+        if not np.all(hit_g):
+            miss = np.flatnonzero(~hit_g)
+    else:
+        gmap_c = g_tbl_c if isinstance(g_tbl_c, dict) else {}
+        dst_idx = np.array([gmap_c.get((int(gp[0]), int(gp[1]), int(gp[2])), -1) for gp in g_prime], dtype=np.int64)
+        miss_arr = np.flatnonzero(dst_idx < 0)
+        if miss_arr.size > 0:
+            miss = miss_arr
+    inv_dst = None
+    if miss is None and ng_0 == ng_c and ng_c > 0:
+        inv_dst = np.empty(ng_c, dtype=np.intp)
+        inv_dst[dst_idx] = np.arange(ng_c, dtype=np.intp)
+    return g_prime, dst_idx, miss, inv_dst
+
+
+def _apply_g_map(c_in: np.ndarray, dst_idx: np.ndarray, miss, inv_dst, ph_tau, trs_flag: bool,
+                 ng_c: int, ns: int) -> np.ndarray:
+    """Apply TRS conjugation, fractional translation phase, and G-index scatter/gather to ``c_in``."""
+    c_src = np.conj(c_in) if trs_flag else c_in
+    if ph_tau is not None:
+        c_src = c_src * ph_tau[None, None, :]
+    if inv_dst is not None:
+        return np.take(c_src, inv_dst, axis=-1)
+    out = np.zeros((c_in.shape[0], ns, ng_c), dtype=np.complex128)
+    if miss is None:
+        out[:, :, dst_idx] = c_src
+    else:
+        valid = dst_idx >= 0
+        out[:, :, dst_idx[valid]] = c_src[:, :, valid]
+    return out
+
+
 def _pack_g_int64(g_arr):
     """Pack integer 3D G-vectors ``(ng, 3)`` into signed int64 keys (valid for ``|g_a| < 2^20``)."""
     g = np.asarray(g_arr, dtype=np.int64)
@@ -245,6 +305,14 @@ class IBZKTable:
     tau_uniq: np.ndarray        # (n_uniq, 3) float64
     k_to_uniq: np.ndarray       # (nk,) int32
     k_parent_vec: np.ndarray    # (nk, 3) float64
+    R_grp: np.ndarray | None = None         # (n_grp, 3, 3) float64 verified electronic group
+    tau_grp: np.ndarray | None = None       # (n_grp, 3) float64 fractional translations
+    trs_grp: np.ndarray | None = None       # (n_grp,) bool TRS flags of electronic group
+    k_perm_grp: np.ndarray | None = None    # (n_grp, nk) int32 k -> g . k permutation
+    grp_to_uniq: np.ndarray | None = None   # (n_grp,) int32 index into (R_uniq, tau_uniq)
+    D_spin_grp: np.ndarray | None = None    # (n_grp, ns, ns) complex128 spinor action of electronic group
+    is_sym_exact: bool = False              # True when constructed directly from SymMaps (WfnLoader unfold)
+    ibz_kg0_phase: np.ndarray | None = None # (nk,) complex128 scalar phase for SymMaps real-space u_l unfold
 
     @property
     def U_band(self) -> np.ndarray:
@@ -478,7 +546,7 @@ def build_ibz_k_table(problem: RefineProblem, *, time_reversal: bool = False, to
             su2_cache[s_idx] = _spinor_su2_from_rot(Rinv_all[s_idx], avec)
         d_su2 = su2_cache[s_idx]
         raw = ([d_su2, np.conj(d_su2.T), eye_s] if not trs_flag
-               else [t_mat @ d_su2, t_mat @ np.conj(d_su2.T), t_mat, eye_s])
+               else [t_mat @ d_su2, t_mat @ np.conj(d_su2), t_mat @ np.conj(d_su2.T), t_mat, eye_s])
         cands = list(enumerate(raw))
         pref = preferred_spin_idx.get(trs_flag)
         if pref is not None and 0 < pref < len(cands):
@@ -541,7 +609,6 @@ def build_ibz_k_table(problem: RefineProblem, *, time_reversal: bool = False, to
                     continue
             k0 = kpts[p_ik]
             g0_vec = g_active[p_ik]
-            ng_0 = len(g0_vec)
 
             for trs_flag in trs_modes:
                 sign = -1.0 if trs_flag else 1.0
@@ -562,58 +629,10 @@ def build_ibz_k_table(problem: RefineProblem, *, time_reversal: bool = False, to
                     Rs = R_all[s_idx]
                     taus = tau_all[s_idx]
                     gs_shift = np.rint(kc - sign * (k0 @ R_all_f64[s_idx])).astype(np.int64)
-                    g_prime = int(sign) * (g0_vec @ Rs) - gs_shift[None, :]
-                    miss = None
-                    if use_packed and ng_c > 0 and ng_0 > 0:
-                        c_keys_sorted, c_order = g_tbl_c
-                        gp_keys = _pack_g_int64(g_prime)
-                        pos = np.searchsorted(c_keys_sorted, gp_keys, side="right") - 1
-                        in_b = pos >= 0
-                        safe_pos = np.where(in_b, pos, 0)
-                        hit_g = in_b & (c_keys_sorted[safe_pos] == gp_keys)
-                        dst_idx = np.where(hit_g, c_order[safe_pos], -1)
-                        if not np.all(hit_g):
-                            miss = np.flatnonzero(~hit_g)
-                    else:
-                        c0_full = _get_live_k(p_ik)
-                        gmap_c = g_tbl_c if isinstance(g_tbl_c, dict) else {}
-                        dst_idx = np.empty(ng_0, dtype=np.int64)
-                        all_found = True
-                        for j in range(ng_0):
-                            gp = g_prime[j]
-                            slot = gmap_c.get((int(gp[0]), int(gp[1]), int(gp[2])), -1)
-                            if slot < 0:
-                                if np.max(np.abs(c0_full[:, :, j])) > tol:
-                                    all_found = False
-                                    break
-                                dst_idx[j] = -1
-                            else:
-                                dst_idx[j] = slot
-                        if not all_found:
-                            continue
-
-                    all_valid = (miss is None)
-                    valid = None if all_valid else (dst_idx >= 0)
-                    dst_valid = dst_idx if all_valid else dst_idx[valid]
-                    inv_dst = None
-                    if all_valid and ng_0 == ng_c and ng_c > 0:
-                        inv_dst = np.empty(ng_c, dtype=np.intp)
-                        inv_dst[dst_valid] = np.arange(ng_c, dtype=np.intp)
-                    if np.any(np.abs(taus) > 1e-14):
-                        kg_dot_tau = (kc[None, :] + g_prime.astype(np.float64)) @ taus
-                        ph_tau = np.exp((-2j * np.pi) * kg_dot_tau)
-                    else:
-                        ph_tau = None
-
-                    def _map_bands(c_in):
-                        c_src = np.conj(c_in) if trs_flag else c_in
-                        if ph_tau is not None:
-                            c_src = c_src * ph_tau[None, None, :]
-                        if inv_dst is not None:
-                            return np.take(c_src, inv_dst, axis=-1)
-                        out = np.zeros((c_in.shape[0], ns, ng_c), dtype=np.complex128)
-                        out[:, :, dst_valid] = c_src if all_valid else c_src[:, :, valid]
-                        return out
+                    g_prime, dst_idx, miss, inv_dst = _g_map_indices(
+                        g0_vec, g_tbl_c, ng_c, Rs, int(sign), gs_shift, use_packed)
+                    ph_tau = (np.exp((-2j * np.pi) * ((kc[None, :] + g_prime.astype(np.float64)) @ taus))
+                              if np.any(np.abs(taus) > 1e-14) else None)
 
                     pre_pairs = None
                     if pre_slabs_c:
@@ -624,7 +643,11 @@ def build_ibz_k_table(problem: RefineProblem, *, time_reversal: bool = False, to
                             if miss is not None and float(np.max(np.abs(c0_sub[:, :, miss]))) > tol:
                                 miss_fail = True
                                 break
-                            pre_pairs.append((_get_sub_bands(ik, b0, b1), _map_bands(c0_sub), b1 - b0))
+                            pre_pairs.append((
+                                _get_sub_bands(ik, b0, b1),
+                                _apply_g_map(c0_sub, dst_idx, miss, inv_dst, ph_tau, trs_flag, ng_c, ns),
+                                b1 - b0,
+                            ))
                         if miss_fail:
                             continue
 
@@ -648,7 +671,7 @@ def build_ibz_k_table(problem: RefineProblem, *, time_reversal: bool = False, to
                                 full_miss_fail = True
                                 break
                             c_c = _get_live_k(ik)
-                            c_mapped = _map_bands(c0)
+                            c_mapped = _apply_g_map(c0, dst_idx, miss, inv_dst, ph_tau, trs_flag, ng_c, ns)
 
                         blks = _check_slab_unitary_match(c_c, _apply_spin(d_cand, c_mapped), subslabs_c, tol)
                         if blks is not None:
@@ -689,14 +712,346 @@ def build_ibz_k_table(problem: RefineProblem, *, time_reversal: bool = False, to
     if nk_ibz >= nk:
         return None
 
+    parent_arr = np.asarray(parent_k, dtype=np.int32)
+    # Verify full electronic symmetry group (for exact G_q little-group orbit folding)
+    R_grp = tau_grp = trs_grp = k_perm_grp = grp_to_uniq = D_spin_grp = None
+    if nk_ibz * nb * ngmax <= 50_000_000:
+        cand_R, cand_tau, cand_trs, cand_kp, cand_u, cand_d = [], [], [], [], [], []
+        # Identity first
+        id_u = _register_op(id_op if id_op >= 0 else -1)
+        cand_R.append(np.eye(3, dtype=np.float64))
+        cand_tau.append(np.zeros(3, dtype=np.float64))
+        cand_trs.append(False)
+        cand_kp.append(np.arange(nk, dtype=np.int32))
+        cand_u.append(id_u)
+        cand_d.append(eye_s)
+        for trs_flag in trs_modes:
+            sign = -1.0 if trs_flag else 1.0
+            for s_idx in range(n_sym):
+                if (not trs_flag) and s_idx == id_op:
+                    continue
+                Rs = R_all[s_idx]
+                Rs_f = R_all_f64[s_idx]
+                taus = tau_all[s_idx]
+                kp_op = _k_perm_for_op(kpts, Rs_f, trs_flag)
+                if kp_op is None:
+                    continue
+                if el_arr is not None:
+                    p_imgs = kp_op[parent_arr]
+                    if float(np.max(np.abs(el_arr[p_imgs, :nb] - el_arr[parent_arr, :nb]))) > max(1e-4, 100.0 * tol):
+                        continue
+                # Try each spinor candidate consistently across all nk_ibz parents
+                spin_cands = _spin_candidates(int(s_idx), trs_flag)
+                # Pre-build G-mapped parent wavefunctions once per s_idx/trs_flag
+                mapped_parents = []
+                g_ok = True
+                for p_slot in range(nk_ibz):
+                    p_ik = int(parent_arr[p_slot])
+                    k_img = int(kp_op[p_ik])
+                    # Fast skip if this exact (s_idx, trs_flag) already matched k_img -> p_slot
+                    if (int(k_to_ibz[k_img]) == p_slot
+                            and bool(is_trs[k_img]) == trs_flag
+                            and np.allclose(R_k[k_img], Rs_f, atol=1e-12)
+                            and np.allclose((tau_k[k_img] - taus) - np.rint(tau_k[k_img] - taus), 0.0, atol=1e-9)):
+                        mapped_parents.append((k_img, None, D_spin[k_img]))
+                        continue
+                    k0 = kpts[p_ik]
+                    kc = kpts[k_img]
+                    g0_vec = g_active[p_ik]
+                    ng_c = len(live_idx[k_img])
+                    gs_shift = np.rint(kc - sign * (k0 @ Rs_f)).astype(np.int64)
+                    g_prime, dst_idx, miss_p, inv_dst = _g_map_indices(
+                        g0_vec, g_sorted_tables[k_img], ng_c, Rs, int(sign), gs_shift, use_packed)
+                    c0 = _get_live_k(p_ik)
+                    if miss_p is not None and float(np.max(np.abs(c0[:, :, miss_p]))) > tol:
+                        g_ok = False
+                        break
+                    ph_tau = (np.exp((-2j * np.pi) * ((kc[None, :] + g_prime.astype(np.float64)) @ taus))
+                              if np.any(np.abs(taus) > 1e-14) else None)
+                    c_map = _apply_g_map(c0, dst_idx, miss_p, inv_dst, ph_tau, trs_flag, ng_c, ns)
+                    mapped_parents.append((k_img, c_map, None))
+                if not g_ok:
+                    continue
+                for _, d_cand in spin_cands:
+                    all_p_ok = True
+                    for k_img, c_map, pre_d in mapped_parents:
+                        if c_map is None:
+                            if ns > 1 and not (np.allclose(pre_d, d_cand, atol=1e-7) or np.allclose(pre_d, -d_cand, atol=1e-7)):
+                                d_rel = d_cand @ pre_d.conj().T
+                                if _check_slab_unitary_match(_get_live_k(k_img), _apply_spin(d_rel, _get_live_k(k_img)), subslabs_all[k_img], tol) is None:
+                                    all_p_ok = False
+                                    break
+                            continue
+                        if _check_slab_unitary_match(_get_live_k(k_img), _apply_spin(d_cand, c_map),
+                                                     subslabs_all[k_img], tol) is None:
+                            all_p_ok = False
+                            break
+                    if all_p_ok:
+                        cand_R.append(Rs_f)
+                        cand_tau.append(taus)
+                        cand_trs.append(trs_flag)
+                        cand_kp.append(kp_op)
+                        cand_u.append(_register_op(int(s_idx)))
+                        cand_d.append(d_cand)
+                        break
+        closed = _close_group_ops(cand_R, cand_tau, cand_trs, cand_kp, cand_u, cand_d)
+        if closed is not None:
+            R_grp, tau_grp, trs_grp, k_perm_grp, grp_to_uniq, D_spin_grp = closed
+
     R_uniq = np.array([np.eye(3, dtype=np.float64) if s < 0 else R_all_f64[s] for s in op_key_list])
     tau_uniq = np.array([np.zeros(3, dtype=np.float64) if s < 0 else tau_all[s].astype(np.float64) for s in op_key_list])
-    parent_arr = np.asarray(parent_k, dtype=np.int32)
     return IBZKTable(
         nk=nk, nk_ibz=nk_ibz, nb=nb, parent_k=parent_arr, k_to_ibz=k_to_ibz,
         R_k=R_k, tau_k=tau_k, is_trs=is_trs, D_spin=D_spin, u_blocks=u_blocks,
         R_uniq=R_uniq, tau_uniq=tau_uniq, k_to_uniq=k_to_uniq,
         k_parent_vec=kpts[parent_arr[k_to_ibz]],
+        R_grp=R_grp, tau_grp=tau_grp, trs_grp=trs_grp, k_perm_grp=k_perm_grp,
+        grp_to_uniq=grp_to_uniq, D_spin_grp=D_spin_grp,
+    )
+
+
+def _k_perm_for_op(kpts: np.ndarray, r_f64: np.ndarray, is_trs: bool) -> np.ndarray | None:
+    """Return ``(nk,) int32`` bijection ``k -> sign * (k @ R) mod 1`` or ``None`` if not a bijection."""
+    nk = len(kpts)
+    sign = -1.0 if is_trs else 1.0
+    k_img = sign * (kpts @ r_f64)
+    if nk <= 256:
+        dk = k_img[:, None, :] - kpts[None, :, :]
+        errs = np.abs(dk - np.rint(dk)).max(axis=2)
+        perm = np.argmin(errs, axis=1)
+        if float(errs[np.arange(nk), perm].max()) > 1e-6 or len(np.unique(perm)) != nk:
+            return None
+        return perm.astype(np.int32)
+    scale = 1000000
+    k_mod = np.mod(kpts, 1.0)
+    k_mod[k_mod >= 1.0 - 1e-9] = 0.0
+    lookup = {tuple(int(v) % scale for v in np.rint(row * scale)): i for i, row in enumerate(k_mod)}
+    img_mod = np.mod(k_img, 1.0)
+    img_mod[img_mod >= 1.0 - 1e-9] = 0.0
+    perm = np.empty(nk, dtype=np.int32)
+    seen = np.zeros(nk, dtype=bool)
+    for i, row in enumerate(img_mod):
+        key = tuple(int(v) % scale for v in np.rint(row * scale))
+        j = lookup.get(key, -1)
+        if j < 0 or seen[j]:
+            return None
+        dk = k_img[i] - kpts[j]
+        if float(np.abs(dk - np.rint(dk)).max()) > 1e-6:
+            return None
+        seen[j] = True
+        perm[i] = j
+    return perm
+
+
+def _close_group_ops(R_list, tau_list, trs_list, kp_list, uniq_list, d_list):
+    """Filter candidate electronic ops to a verified closed group (with identity at slot 0)."""
+    n = len(R_list)
+    if n <= 1:
+        return None
+    R_int = [np.rint(r).astype(np.int64) for r in R_list]
+    Rinv_int = [np.rint(np.linalg.inv(r)).astype(np.int64) for r in R_list]
+
+    def _prune(seed: list[int]) -> list[int]:
+        keep = list(seed)
+        while len(keep) > 1:
+            by_key: dict[tuple[bytes, bool], list[int]] = {}
+            for idx in keep:
+                by_key.setdefault((R_int[idx].tobytes(), bool(trs_list[idx])), []).append(idx)
+
+            def _has(r_m, tau_v, tr_b):
+                for c_idx in by_key.get((r_m.tobytes(), bool(tr_b)), ()):
+                    dt = tau_v - tau_list[c_idx]
+                    if float(np.abs(dt - np.rint(dt)).max()) <= 1e-5:
+                        return True
+                return False
+
+            bad = set()
+            for i in keep:
+                if i == 0:
+                    continue
+                if not _has(Rinv_int[i], -(R_int[i] @ tau_list[i]), trs_list[i]):
+                    bad.add(i)
+                    continue
+                for j in keep:
+                    r_ij = R_int[j] @ R_int[i]
+                    t_ij = Rinv_int[i] @ tau_list[j] + tau_list[i]
+                    if not _has(r_ij, t_ij, bool(trs_list[i]) ^ bool(trs_list[j])):
+                        bad.add(i)
+                        bad.add(j)
+            bad.discard(0)
+            if not bad:
+                break
+            keep = [i for i in keep if i not in bad]
+        return keep
+
+    keep = _prune(list(range(n)))
+    if any(trs_list):
+        keep_notrs = _prune([i for i in range(n) if not trs_list[i]])
+        if len(keep_notrs) > len(keep):
+            keep = keep_notrs
+    if len(keep) <= 1:
+        return None
+    return (
+        np.asarray([R_list[i] for i in keep], dtype=np.float64),
+        np.asarray([tau_list[i] for i in keep], dtype=np.float64),
+        np.asarray([trs_list[i] for i in keep], dtype=bool),
+        np.asarray([kp_list[i] for i in keep], dtype=np.int32),
+        np.asarray([uniq_list[i] for i in keep], dtype=np.int32),
+        np.asarray([d_list[i] for i in keep], dtype=np.complex128),
+    )
+
+
+def build_ibz_k_table_from_sym(sym, kpts, left: tuple[int, int], right: tuple[int, int], n_occ: int,
+                               nb: int, *, nspinor: int = 1, k_raw_exact: np.ndarray | None = None,
+                               energies_full: np.ndarray | None = None, h0: int = 0) -> IBZKTable | None:
+    """Build exact :class:`IBZKTable` directly from ``SymMaps`` in < 1 ms (zero full-BZ WFN scan).
+
+    Matches ``WfnLoader``'s ``unfold_psi`` convention identically:
+      - ``R_k[ik] = sym.sym_matrices[s]``, ``tau_k[ik] = exact(sym.translations[s] / 2pi)``,
+        ``is_trs[ik] = sym_idx_k[ik] >= n_tran``, ``D_spin[ik] = sym.spinor_action(sym_idx_k[ik])``.
+      - Exact global scalar phase ``alpha_k = exp(2 pi i sign_k (k_bar @ R_k) . tau_k)`` in
+        ``u_blocks[ik]`` (``None`` when ``|alpha_k - 1| <= 1e-13`` -> zero gauge rotation!).
+      - Verified electronic group ``(R_grp, tau_grp, trs_grp, k_perm_grp)`` from
+        ``sym.active_symmetry_rows`` whenever window boundaries do not cut a degenerate multiplet.
+    """
+    from fractions import Fraction
+
+    if sym is None or not all(
+        hasattr(sym, a) for a in ("irr_idx_k", "sym_idx_k", "kirr_fullids", "sym_matrices", "translations", "spinor_action")
+    ):
+        return None
+    irr_idx_k = np.asarray(sym.irr_idx_k, dtype=np.int64)
+    sym_idx_k = np.asarray(sym.sym_idx_k, dtype=np.int64)
+    kirr_fullids = np.asarray(sym.kirr_fullids, dtype=np.int64)
+    kpts = np.asarray(kpts, dtype=np.float64)
+    nk = len(kpts)
+    if nk <= 1 or len(irr_idx_k) != nk or len(sym_idx_k) != nk:
+        return None
+    used_irr, k_to_ibz = np.unique(irr_idx_k, return_inverse=True)
+    nk_ibz = len(used_irr)
+    if nk_ibz >= nk:
+        return None
+
+    R_sym_raw = np.asarray(sym.sym_matrices, dtype=np.int64)
+    n_tran = len(R_sym_raw)
+    if n_tran <= 0:
+        return None
+    R_sym = R_sym_raw.astype(np.float64)
+    tau_raw = np.asarray(sym.translations[:n_tran], dtype=np.float64) / (2.0 * np.pi)
+    tau_sym = tau_raw.copy()
+    for idx in np.ndindex(tau_sym.shape):
+        frac = Fraction(float(tau_sym[idx])).limit_denominator(48)
+        if abs(float(frac) - float(tau_sym[idx])) <= 1e-6:
+            tau_sym[idx] = float(frac)
+
+    eye3 = np.eye(3, dtype=np.float64)
+    parent_k = np.empty(nk_ibz, dtype=np.int32)
+    for p_slot, kbar in enumerate(used_irr):
+        full_id = int(kirr_fullids[int(kbar)])
+        if not (0 <= full_id < nk) or int(irr_idx_k[full_id]) != int(kbar):
+            return None
+        sr = int(sym_idx_k[full_id])
+        if sr >= n_tran:
+            return None
+        if not (np.allclose(R_sym[sr], eye3, atol=1e-12) and np.allclose(tau_sym[sr] % 1.0, 0.0, atol=1e-12)):
+            return None
+        parent_k[p_slot] = full_id
+
+    ns = int(nspinor)
+    D_spin = np.asarray(sym.spinor_action(sym_idx_k.astype(np.int32), nspinor=ns), dtype=np.complex128)
+    k_to_ibz_i32 = k_to_ibz.astype(np.int32)
+    k_parent_vec = kpts[parent_k[k_to_ibz_i32]]
+    k_bar_per_p = (kpts[parent_k] if k_raw_exact is None
+                   else np.asarray(k_raw_exact, dtype=np.float64))
+
+    op_key_list: list[int] = []
+    op_key_to_uniq: dict[int, int] = {}
+
+    def _reg(s_i: int) -> int:
+        if s_i not in op_key_to_uniq:
+            op_key_to_uniq[s_i] = len(op_key_list)
+            op_key_list.append(s_i)
+        return op_key_to_uniq[s_i]
+
+    R_k = np.zeros((nk, 3, 3), dtype=np.float64)
+    tau_k = np.zeros((nk, 3), dtype=np.float64)
+    is_trs = np.zeros(nk, dtype=bool)
+    k_to_uniq = np.zeros(nk, dtype=np.int32)
+    ibz_kg0_phase = np.ones(nk, dtype=np.complex128)
+    u_blocks: list = [None] * nk
+    for ik in range(nk):
+        sr = int(sym_idx_k[ik])
+        tr = sr >= n_tran
+        s = sr % n_tran
+        R_k[ik] = R_sym[s]
+        tau_k[ik] = tau_sym[s]
+        is_trs[ik] = tr
+        k_to_uniq[ik] = _reg(s)
+        if np.any(np.abs(tau_sym[s]) > 1e-14):
+            sign = -1.0 if tr else 1.0
+            p_slot = int(k_to_ibz_i32[ik])
+            phi_g = 2.0 * np.pi * sign * float((k_bar_per_p[p_slot] @ R_sym[s]) @ tau_sym[s])
+            alpha = complex(np.exp(1j * phi_g))
+            if abs(alpha - 1.0) > 1e-13:
+                blk1 = np.array([[alpha]], dtype=np.complex128)
+                u_blocks[ik] = [(b, b + 1, blk1) for b in range(nb)]
+            dk_p = k_parent_vec[ik] - k_bar_per_p[p_slot]
+            if np.any(np.abs(dk_p) > 1e-14):
+                ibz_kg0_phase[ik] = complex(np.exp((-2j * np.pi) * sign * float((dk_p @ R_sym[s]) @ tau_sym[s])))
+
+    # Build verified electronic symmetry group from SymMaps.active_symmetry_rows when window edges are multiplet-clean
+    edges_clean = True
+    if energies_full is not None:
+        el_f = np.asarray(energies_full, dtype=np.float64)
+        nb_tot = int(el_f.shape[-1])
+        (l0, l1), (r0, r1) = (int(left[0]) + h0, int(left[1]) + h0), (int(right[0]) + h0, int(right[1]) + h0)
+        o1 = min(max(int(n_occ) + h0, r0), r1)
+        for edge in {l0, l1, r0, r1, o1}:
+            if 0 < edge < nb_tot:
+                if float(np.min(np.abs(el_f[:, edge] - el_f[:, edge - 1]))) <= 1e-4:
+                    edges_clean = False
+                    break
+
+    R_grp = tau_grp = trs_grp = k_perm_grp = grp_to_uniq = D_spin_grp = None
+    if edges_clean:
+        active = np.asarray(getattr(sym, "active_symmetry_rows", np.arange(n_tran)), dtype=np.int64)
+        id_row = next(
+            (int(r) for r in active
+             if r < n_tran and np.allclose(R_sym[int(r)], eye3, atol=1e-12)
+             and np.allclose(tau_sym[int(r)] % 1.0, 0.0, atol=1e-12)),
+            -1,
+        )
+        if id_row >= 0:
+            ordered_rows = [id_row] + [int(r) for r in active if int(r) != id_row]
+            d_active = np.asarray(sym.spinor_action(np.asarray(ordered_rows, dtype=np.int32), nspinor=ns),
+                                  dtype=np.complex128)
+            cand_R, cand_tau, cand_trs, cand_kp, cand_u, cand_d = [], [], [], [], [], []
+            for idx_r, r in enumerate(ordered_rows):
+                tr = r >= n_tran
+                s = r % n_tran
+                kp_op = _k_perm_for_op(kpts, R_sym[s], tr)
+                if kp_op is None:
+                    continue
+                cand_R.append(R_sym[s])
+                cand_tau.append(tau_sym[s])
+                cand_trs.append(tr)
+                cand_kp.append(kp_op)
+                cand_u.append(_reg(s))
+                cand_d.append(d_active[idx_r])
+            closed = _close_group_ops(cand_R, cand_tau, cand_trs, cand_kp, cand_u, cand_d)
+            if closed is not None:
+                R_grp, tau_grp, trs_grp, k_perm_grp, grp_to_uniq, D_spin_grp = closed
+
+    R_uniq = np.array([R_sym[s] for s in op_key_list], dtype=np.float64)
+    tau_uniq = np.array([tau_sym[s] for s in op_key_list], dtype=np.float64)
+    return IBZKTable(
+        nk=nk, nk_ibz=nk_ibz, nb=nb, parent_k=parent_k, k_to_ibz=k_to_ibz_i32,
+        R_k=R_k, tau_k=tau_k, is_trs=is_trs, D_spin=D_spin, u_blocks=u_blocks,
+        R_uniq=R_uniq, tau_uniq=tau_uniq, k_to_uniq=k_to_uniq,
+        k_parent_vec=k_parent_vec,
+        R_grp=R_grp, tau_grp=tau_grp, trs_grp=trs_grp, k_perm_grp=k_perm_grp,
+        grp_to_uniq=grp_to_uniq, D_spin_grp=D_spin_grp, is_sym_exact=True,
+        ibz_kg0_phase=ibz_kg0_phase,
     )
 
 
@@ -923,6 +1278,38 @@ def _gram_windows_stack(x_k, plan: _WindowPlan):
     return jnp.concatenate([(z if o is None else o)[None] for o in out], axis=0)
 
 
+def _rank_index_and_size(c_axes):
+    """Flat rank index ``0 .. P-1`` and total size ``P`` across ``c_axes``."""
+    r = lax.axis_index(c_axes[0])
+    n = int(lax.axis_size(c_axes[0]))
+    for ax in c_axes[1:]:
+        sz = int(lax.axis_size(ax))
+        r = r * sz + lax.axis_index(ax)
+        n *= sz
+    return r, n
+
+
+def _gram_windows_stack_sharded(x_k, plan: _WindowPlan, r_idx, n_dev: int):
+    """Rank-local partial Gram stack ``(n_u, ns*M, ns*M)`` contracting this rank's ``1/P`` band slice per segment."""
+    nb, ns, m = x_k.shape
+    nsm = ns * m
+    x_mat = x_k.reshape(nb, nsm)
+    out = [None] * plan.n_u
+    for lo, hi, slots in plan.segs:
+        w = hi - lo
+        chunk = -(-w // n_dev)
+        w_pad = chunk * n_dev
+        a = x_mat[lo:hi]
+        if w_pad > w:
+            a = jnp.pad(a, ((0, w_pad - w), (0, 0)))
+        a_loc = lax.dynamic_slice_in_dim(a, r_idx * chunk, chunk, axis=0)
+        s = jnp.conj(_pin_rm(jnp.conj(a_loc).T @ a_loc))
+        for slot in slots:
+            out[slot] = s if out[slot] is None else (out[slot] + s)
+    z = jnp.zeros((nsm, nsm), x_k.dtype)
+    return jnp.concatenate([(z if o is None else o)[None] for o in out], axis=0)
+
+
 def _gram_l_only(x_k, plan: _WindowPlan):
     """Canonical ``A^L (ns, ns, M, M)`` of one k (used by ``stream_k=True``)."""
     nb, ns, m = x_k.shape
@@ -944,11 +1331,6 @@ def _gram_ro_only(x_k, plan: _WindowPlan):
 def _pair(a, b):
     """``pair(a, b)[..., mu, nu] = sum_ss' conj(a[..., s, s', mu, nu]) b[..., s, s', mu, nu]`` -> ``(..., M, M)``."""
     return jnp.sum(jnp.conj(a) * b, axis=(-4, -3))
-
-
-def _pair_both(g_l, g_ro):
-    """Fused ``(pair(g_l, g_ro[0]), pair(g_l, g_ro[1])) -> (2, M, M)`` reading ``g_l (ns, ns, M, M)`` once."""
-    return jnp.sum(jnp.conj(g_l)[None] * g_ro, axis=(-4, -3))
 
 
 def _pair_blk_sum(a, b):
@@ -987,6 +1369,119 @@ def _ibz_phases(u, R_k, tau_k, k_parent_vec, is_trs, perm_k):
     return jnp.exp((2j * jnp.pi) * (sign[:, None] * dots))
 
 
+def _l_wrap_uniq(u, R_uniq, tau_uniq, perm_u):
+    """Exact integer lattice wraps ``L_{s, mu} = rint(R_s (u_mu - tau_s) - u_{perm_u[s, mu]}) -> (n_uniq, M, 3)``."""
+    v = jnp.einsum("umi,uji->umj", u[None, :, :] - tau_uniq[:, None, :], R_uniq)
+    return jnp.rint(v - u[perm_u])
+
+
+def _is_id_k_mask(tbl: IBZKTable) -> np.ndarray:
+    """Boolean ``(nk,)`` mask: True where child ``k`` is an identity unfold of its IBZ parent."""
+    eye_r = np.eye(3, dtype=np.float64)
+    eye_s = np.eye(tbl.D_spin.shape[1], dtype=np.complex128)
+    mask = np.zeros(tbl.nk, dtype=bool)
+    for ik in range(tbl.nk):
+        if (not tbl.is_trs[ik]
+                and np.allclose(tbl.R_k[ik], eye_r, atol=1e-12)
+                and np.allclose(tbl.tau_k[ik] % 1.0, 0.0, atol=1e-12)
+                and np.allclose(tbl.D_spin[ik], eye_s, atol=1e-12)):
+            mask[ik] = True
+    return mask
+
+
+def _ibz_has_scalar_gauge(tbl: IBZKTable | None) -> bool:
+    """True when ``tbl`` maps every child ``k`` from its IBZ parent with a band-independent scalar phase."""
+    if tbl is None or tbl.nk_ibz >= tbl.nk:
+        return False
+    for blks in tbl.u_blocks:
+        if blks is None:
+            continue
+        if len(blks) != tbl.nb:
+            return False
+        a0 = complex(blks[0][2][0, 0])
+        if not all((b1 - b0 == 1) and (b0 == i) and abs(complex(u[0, 0]) - a0) <= 1e-13
+                   for i, (b0, b1, u) in enumerate(blks)):
+            return False
+    return True
+
+
+def _ibz_g_unfold_tables(tbl: IBZKTable, miller_np: np.ndarray, live_np: np.ndarray,
+                         kpts_np: np.ndarray, nk_pad: int, *, include_alpha: bool = True):
+    """Build padded ``(nk_pad,)`` G-space IBZ unfold tables ``(p_slot, src_idx, src_ph, d_spin, is_trs)``.
+
+    Dead G-slots and padded ``k >= nk`` slots carry ``src_ph = 0`` so GPU unfold yields exact zeros.
+    """
+    nk = int(tbl.nk)
+    ng = int(miller_np.shape[1])
+    ns = int(tbl.D_spin.shape[1])
+    p_slot = np.zeros(nk_pad, dtype=np.int32)
+    src_idx = np.zeros((nk_pad, ng), dtype=np.int32)
+    src_ph = np.zeros((nk_pad, ng), dtype=np.complex128)
+    d_spin = np.broadcast_to(np.eye(ns, dtype=np.complex128), (nk_pad, ns, ns)).copy()
+    is_trs = np.zeros(nk_pad, dtype=bool)
+
+    live_pos = [np.flatnonzero(live_np[k]) for k in range(nk)]
+    g_act = [miller_np[k, live_pos[k]].astype(np.int64) for k in range(nk)]
+    max_g = max((int(np.max(np.abs(g))) for g in g_act if g.size > 0), default=0)
+    use_packed = max_g < (1 << 19)
+
+    for ki in range(nk):
+        ps = int(tbl.k_to_ibz[ki])
+        p_ik = int(tbl.parent_k[ps])
+        p_slot[ki] = ps
+        d_spin[ki] = tbl.D_spin[ki]
+        is_trs[ki] = bool(tbl.is_trs[ki])
+        alpha = complex(tbl.u_blocks[ki][0][2][0, 0]) if (include_alpha and tbl.u_blocks[ki] is not None) else 1.0
+        if ki == p_ik:
+            lvc = live_pos[ki]
+            src_idx[ki, lvc] = lvc.astype(np.int32)
+            src_ph[ki, lvc] = alpha
+            continue
+        lv0, lvc = live_pos[p_ik], live_pos[ki]
+        g0, gc = g_act[p_ik], g_act[ki]
+        ngc = len(gc)
+        if len(g0) == 0 or ngc == 0:
+            continue
+        if use_packed:
+            c_keys = _pack_g_int64(gc)
+            c_ord = np.argsort(c_keys, kind="stable")
+            g_tbl_c = (c_keys[c_ord], c_ord)
+        else:
+            g_tbl_c = {(int(v[0]), int(v[1]), int(v[2])): j for j, v in enumerate(gc)}
+        tr = bool(tbl.is_trs[ki])
+        sign = -1 if tr else 1
+        Rs = np.rint(tbl.R_k[ki]).astype(np.int64)
+        taus = tbl.tau_k[ki]
+        gs = np.rint(kpts_np[ki] - float(sign) * (kpts_np[p_ik] @ tbl.R_k[ki])).astype(np.int64)
+        gp, dst, _, _ = _g_map_indices(g0, g_tbl_c, ngc, Rs, sign, gs, use_packed)
+        valid = dst >= 0
+        if not np.any(valid):
+            continue
+        dst_slot = lvc[dst[valid]]
+        src_idx[ki, dst_slot] = lv0[valid].astype(np.int32)
+        if np.any(np.abs(taus) > 1e-14):
+            ph = alpha * np.exp((-2j * np.pi) * ((kpts_np[ki][None, :] + gp[valid].astype(np.float64)) @ taus))
+        else:
+            ph = np.full(int(np.count_nonzero(valid)), alpha, dtype=np.complex128)
+        src_ph[ki, dst_slot] = ph
+    return p_slot, src_idx, src_ph, d_spin, is_trs
+
+
+def _reynolds_forward(h2, q_vec, n_g_q, g_uniq_q, g_trs_q, perm_u, l_wrap_u):
+    """Exact ``G_q`` Reynolds projection of ``h2 (2, M, M)`` over ``n_g_q`` little-group operations."""
+    def body(i, acc):
+        s = g_uniq_q[i]
+        tr = g_trs_q[i]
+        pg = perm_u[s]
+        sign = jnp.where(tr, -1.0, 1.0)
+        ph = jnp.exp((2j * jnp.pi) * (sign * jnp.einsum("mi,i->m", l_wrap_u[s], q_vec)))
+        a = jnp.take(jnp.take(h2, pg, axis=-2, mode="clip"), pg, axis=-1, mode="clip")
+        a = jnp.where(tr, jnp.conj(a), a)
+        return acc + a * (ph[None, :, None] * jnp.conj(ph)[None, None, :])
+
+    return lax.fori_loop(0, n_g_q, body, jnp.zeros_like(h2))
+
+
 def _spinor_matvec_2x2(x, d_mat):
     """Explicit 2x2 spinor rotation ``sum_b d_mat[a, b] x[..., b, :]``."""
     x0, x1 = x[..., 0, :], x[..., 1, :]
@@ -1010,8 +1505,8 @@ def _spinor_sandwich_2x2(a, d_left, d_right_conj):
 
 
 def _gather_last_3d(x, idx):
-    """Gather ``x (B, ns, M)`` along axis -1 by ``idx (M,)`` via compact 1D gather (zero 3D index / 4D transpose)."""
-    return jnp.take(x.reshape(-1, x.shape[-1]), idx, axis=-1, mode="clip").reshape(x.shape)
+    """Gather ``x (B, ns, M_in)`` along axis -1 by ``idx (M_out,)`` via compact 1D gather (zero 3D index / 4D transpose)."""
+    return jnp.take(x.reshape(-1, x.shape[-1]), idx, axis=-1, mode="clip").reshape(x.shape[:-1] + (idx.shape[0],))
 
 
 def _gather_2d_5d(a, idx):
@@ -1050,6 +1545,26 @@ def _unfold_x_one(x_par, perm, phase, d_spin, is_trs):
     elif ns > 2:
         x = jnp.einsum("ab,mbu->mau", d_spin, x)
     return x * phase[None, None, :]
+
+
+def _unfold_g_one(c_p, s_idx, s_ph, d_spin, is_trs):
+    """Unfold one IBZ parent G-sphere ``c_p (B, ns, ng)`` to child ``k`` via 1D gather + phase + spinor."""
+    c = _gather_last_3d(jnp.where(is_trs, jnp.conj(c_p), c_p), s_idx) * s_ph[None, None, :]
+    ns = c.shape[1]
+    if ns == 2:
+        return _spinor_matvec_2x2(c, d_spin)
+    if ns > 2:
+        return jnp.einsum("ab,mbg->mag", d_spin, c)
+    return c
+
+
+def _fetch_ibz_parent_gpu(psi_p_loc, p_j, b0: int, b1: int, ng: int, do_ng: bool, axes):
+    """Reconstruct one IBZ parent ``psi[p_j, b0:b1, :, :ng]`` on GPU from replicated or ``ng``-sharded ``psi_p_loc``."""
+    if not do_ng:
+        return psi_p_loc[p_j, b0:b1]
+    p_all = lax.all_gather(p_j[None], axes, axis=0, tiled=True)
+    send = psi_p_loc[p_all, b0:b1]
+    return lax.all_to_all(send, axes, split_axis=0, concat_axis=3, tiled=True)[0, ..., :ng]
 
 
 def _fold_x_bar_one(bar_c, inv_perm, phase, d_spin, is_trs):
@@ -1114,35 +1629,6 @@ def _eval_psi_all(psi_pack, rows, lattice, g_bounds: tuple[int, int, int], budge
     return _vmap_or_scan_tiles(one_k, (psi_c, miller, live, ek), nk_loc, k_blk), tables, ek
 
 
-def _eval_psi_nufft_all(u_psi, kpts, u, nb: int, ns: int, nufft_w: int, nufft_beta: float, chunk_bytes: int):
-    """Evaluate psi at ``u (M, 3)`` for all k with hoisted 1D ES stencil tables and Bloch phases."""
-    m = u.shape[0]
-    weights = _en.prepare_eval_weights(u, u_psi.shape[1:4], w=nufft_w, beta=nufft_beta, need_grad=True)
-    ek = jnp.exp((2j * jnp.pi) * (kpts @ u.T))
-
-    def one_k(a):
-        u_k, kvec, ek_k = a
-        y = _en.eval_bloch_nufft(
-            u_k, kvec, u, scale=1.0, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes,
-            weights=weights, ek=ek_k)
-        return y.reshape(nb, ns, m)
-
-    return lax.map(one_k, (u_psi, kpts, ek)), weights, ek
-
-
-def _prepare_psi_nufft_grids(c_arr, miller_arr, live_arr, bounds, w: int = 8, sigma: float = 2.0):
-    """One-time Half A setup: build oversampled ES NUFFT grids ``(nk, N1, N2, N3, B*ns)``."""
-    nk, nb, ns, ng = c_arr.shape
-    beta = _en.default_beta(w, sigma)
-    grids = []
-    for ik in range(nk):
-        c_live = np.where(live_arr[ik][None, None, :], c_arr[ik], 0.0).reshape(nb * ns, ng)
-        g_live = np.where(live_arr[ik][:, None], miller_arr[ik], 0)
-        u_k = _en.prepare_sparse(c_live, g_live, bounds, w=w, sigma=sigma, beta=beta)
-        grids.append(np.asarray(u_k))
-    return np.stack(grids, axis=0)
-
-
 def _pull_psi_one(psi_k, miller_k, kvec, ph, bar):
     """``grad[mu, j] = Re sum_ns conj(bar[n, s, mu]) dX[n, s, mu] / du_mu_j`` of one k -> ``(M, 3)``."""
     gk = miller_k.astype(jnp.float64) + kvec[None, :]
@@ -1181,17 +1667,22 @@ def _get_gram_ro(x_src, g_src, kp, plan: _WindowPlan, ns: int, m: int, stream_k:
             gro = _gram_ro_only(x_src[kp], plan)
         else:
             k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k = ibz_x
-            gro = _unfold_gram_stack(
-                _gram_ro_only(x_src[k_to_ibz[kp]], plan),
-                perm_k[kp], phase_k[kp], d_spin_k[kp], is_trs_k[kp], ns, m)
+            gro_p = _gram_ro_only(x_src[k_to_ibz[kp]], plan)
+            gro = _unfold_gram_stack(gro_p, perm_k[kp], phase_k[kp], d_spin_k[kp], is_trs_k[kp], ns, m)
         return gro[0], gro[1]
     if ibz_g is None:
         g_kp = g_src[kp]
-    else:
-        k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k = ibz_g
-        g_kp = _unfold_gram_stack(
-            g_src[k_to_ibz[kp]], perm_k[kp], phase_k[kp], d_spin_k[kp], is_trs_k[kp], ns, m)
-    return g_kp[plan.idx_r], (g_kp[plan.idx_o] if plan.idx_o >= 0 else None)
+        return g_kp[plan.idx_r], (g_kp[plan.idx_o] if plan.idx_o >= 0 else None)
+    k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k = ibz_g
+    g_par = g_src[k_to_ibz[kp]]
+    ir, io = plan.idx_r, plan.idx_o
+    if io < 0 or io == ir:
+        gr_p = g_par[ir:ir + 1]
+        gr = _unfold_gram_stack(gr_p, perm_k[kp], phase_k[kp], d_spin_k[kp], is_trs_k[kp], ns, m)[0]
+        return gr, (gr if io == ir else None)
+    gro_p = jnp.stack([g_par[ir], g_par[io]], axis=0)
+    gro = _unfold_gram_stack(gro_p, perm_k[kp], phase_k[kp], d_spin_k[kp], is_trs_k[kp], ns, m)
+    return gro[0], gro[1]
 
 
 def _pair_blk(x_src, g_src, ik_blk, kp_blk, g_l_pre, plan: _WindowPlan, ns: int, m: int,
@@ -1225,8 +1716,23 @@ def _pair_blk(x_src, g_src, ik_blk, kp_blk, g_l_pre, plan: _WindowPlan, ns: int,
     return _pair_from_stack_blk(g_l_blk, g_kp_blk, plan)
 
 
+def _q_gram_only(x_src, g_src, kq_row, plan: _WindowPlan, ns: int, m: int, dtype,
+                 stream_k: bool = False, ibz_x=None, ibz_g=None, budget: int = 1 << 34):
+    """Compute ``(G_q, G_D)`` for one q WITHOUT ``b_q`` (used when ``U_b`` supplies ``b_q`` and Mode 1 is off)."""
+    z2 = jnp.zeros((2, m, m), dtype)
+    nk = kq_row.shape[0]
+    g_mult = (1 + max(plan.n_u, 2)) if (stream_k or ibz_g is not None) else plan.n_u
+    per_k = max(1, g_mult * (ns * m) ** 2 * 16)
+    k_blk = max(1, min(nk, int(0.10 * int(budget)) // per_k))
+    g_l_all = g_src[:, plan.idx_l] if ((not stream_k) and ibz_g is None) else None
+    g2 = _scan_tiles_reduce(
+        lambda acc, ch: acc + _pair_blk(x_src, g_src, ch[0], ch[1], ch[2], plan, ns, m, stream_k, ibz_x, ibz_g),
+        z2, (jnp.arange(nk, dtype=jnp.int32), kq_row, g_l_all), nk, k_blk)
+    return g2[0], g2[1]
+
+
 def _q_forward(x_src, g_src, kq_row, c_q, plan: _WindowPlan, stream_k: bool = False, ibz_x=None, ibz_g=None,
-               cache_t: bool = False, budget: int = 1 << 34):
+               cache_t: bool = False, budget: int = 1 << 34, skip_gram: bool = False):
     """Vectorized ``G_q, G_D (M, M)``, ``b, b_D (M, P)``, and optional ``(t_occ, t_vir)`` for one q."""
     nk = kq_row.shape[0]
     ns, m = x_src.shape[2], x_src.shape[3]
@@ -1236,13 +1742,13 @@ def _q_forward(x_src, g_src, kq_row, c_q, plan: _WindowPlan, stream_k: bool = Fa
     t_parts = (1 if no > 0 else 0) + (1 if nb_r > no else 0)
     t_bytes = nl * npr * ns * m * 16 * max(1, t_parts)
     x_bytes = (nl + nb_r) * ns * m * 16
-    g_mult = (1 + max(plan.n_u, 2)) if (stream_k or ibz_g is not None) else plan.n_u
+    g_mult = 0 if skip_gram else ((1 + max(plan.n_u, 2)) if (stream_k or ibz_g is not None) else plan.n_u)
     g_bytes = g_mult * (ns * m) ** 2 * 16
     per_k = max(1, t_bytes + x_bytes + g_bytes)
     k_blk = max(1, min(nk, int(0.10 * int(budget)) // per_k))
 
     x_l_all = x_src[:, l0:l1] if ibz_x is None else None
-    g_l_all = g_src[:, plan.idx_l] if (not stream_k and ibz_g is None) else None
+    g_l_all = g_src[:, plan.idx_l] if ((not skip_gram) and (not stream_k) and ibz_g is None) else None
     arrays = (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q, x_l_all, g_l_all)
 
     def tile_step(acc, ch):
@@ -1277,9 +1783,10 @@ def _q_forward(x_src, g_src, kq_row, c_q, plan: _WindowPlan, stream_k: bool = Fa
             bd_blk = jnp.sum(cxl_blk[:, :, None, :, :] * t_occ, axis=(0, 1, 3))
             b_blk = jnp.sum(cxl_blk[:, :, None, :, :] * t_all, axis=(0, 1, 3))
         g2, b, bd = acc
-        g2_blk = _pair_blk(x_src, g_src, ik_blk, kp_blk, g_l_pre, plan, ns, m, stream_k, ibz_x, ibz_g)
+        if not skip_gram:
+            g2 = g2 + _pair_blk(x_src, g_src, ik_blk, kp_blk, g_l_pre, plan, ns, m, stream_k, ibz_x, ibz_g)
         ys = (t_occ, t_all) if cache_t else None
-        return (g2 + g2_blk, b + b_blk, bd + bd_blk), ys
+        return (g2, b + b_blk, bd + bd_blk), ys
 
     z2, zb = jnp.zeros((2, m, m), x_src.dtype), jnp.zeros((npr, m), x_src.dtype)
     if k_blk >= nk:
@@ -1301,8 +1808,8 @@ def _q_forward(x_src, g_src, kq_row, c_q, plan: _WindowPlan, stream_k: bool = Fa
     return g2[0], g2[1], b_pm.T, bd_pm.T, t_occ_full, t_all_full
 
 
-def _solve_adjoint(g, gd, bm, bdm, wv, wx, ridge_rel, m_logical=None):
-    """``cap_v, cap_x`` and cotangents ``(Q, Q_D, Bb, Bd)`` for single ``(M, M)`` or batched ``(B, M, M)`` q."""
+def _solve_adjoint(g, gd, bm, bdm, wv, wx, ridge_rel, m_logical=None, *, return_factors: bool = False):
+    """``cap_v, cap_x`` and cotangents ``(Q, Q_D, Bb, Bd)`` (or low-rank factors ``(a, u, q_tr, Bb, Bd)``)."""
     batched = (g.ndim == 3)
     if not batched:
         g, gd, bm, bdm = g[None], gd[None], bm[None], bdm[None]
@@ -1332,6 +1839,13 @@ def _solve_adjoint(g, gd, bm, bdm, wv, wx, ridge_rel, m_logical=None):
     z = upper(lower(bdm - ga))
     wv_b, wx_b = wv[:, None, None], wx[:, None, None]
     u = (-0.5 * wv_b) * a - wx_b * z
+    bb = 2.0 * (wv_b * a + wx_b * z)
+    bdb = (2.0 * wx_b) * a
+    if return_factors:
+        q_tr = (ridge_rel / m_eff) * 2.0 * jnp.sum(jnp.real(jnp.conj(a) * u), axis=(-2, -1))
+        if not batched:
+            return cap_v[0], cap_x[0], a[0], u[0], q_tr[0], bb[0], bdb[0]
+        return cap_v, cap_x, a, u, q_tr, bb, bdb
     au_a = lax.dot_general(jnp.concatenate([a, u], axis=1), jnp.conj(a), (((2,), (2,)), ((0,), (0,))))
     aa, ua = au_a[:, :m], au_a[:, m:]
     q0 = ua + jnp.conj(jnp.swapaxes(ua, -2, -1))
@@ -1339,11 +1853,60 @@ def _solve_adjoint(g, gd, bm, bdm, wv, wx, ridge_rel, m_logical=None):
     q_diag = jnp.where(valid[None, :], q_tr[:, None], 0.0) if valid is not None else q_tr[:, None]
     q = q0.at[:, idx, idx].add(q_diag)
     qd = -wx_b * aa
-    bb = 2.0 * (wv_b * a + wx_b * z)
-    bdb = (2.0 * wx_b) * a
     if not batched:
         return cap_v[0], cap_x[0], q[0], qd[0], bb[0], bdb[0]
     return cap_v, cap_x, q, qd, bb, bdb
+
+
+def _solve_a_only(g, bm, ridge_rel, m_logical=None):
+    """Fit coefficients ``a = (G + lambda)^-1 b`` matching :func:`_solve_adjoint` bit-for-bit."""
+    m = g.shape[-1]
+    idx = jnp.arange(m)
+    g = 0.5 * (g + jnp.conj(g.T))
+    m_eff = jnp.asarray(m, dtype=jnp.float64) if m_logical is None else m_logical.astype(jnp.float64)
+    lam = (ridge_rel / m_eff) * jnp.real(jnp.trace(g))
+    diag_add = (jnp.where(jnp.arange(m, dtype=jnp.int32) < m_logical, lam, 1.0)
+                if m_logical is not None else jnp.full((m,), lam))
+    chol = jnp.linalg.cholesky(g.at[idx, idx].add(diag_add))
+    y = jax.scipy.linalg.solve_triangular(chol, bm, lower=True)
+    return jax.scipy.linalg.solve_triangular(chol, y, lower=True, trans="C")
+
+
+def _band_caps(x_src, kq_row, c_q, a, plan: _WindowPlan, ibz_x=None, budget: int = 1 << 34):
+    """Exchange sums of one q per k and left band -> ``(n_k, L, 3) float64`` (forward only, no adjoint).
+
+    ``c_q (n_k, B, L, P)`` the couplings of the q, ``a (M, P)`` the fit coefficients of :func:`_solve_a_only`.
+    With ``C[mu; k, m, n] = sum_s conj(x_m,k(s, mu)) x_n,k+q(s, mu)`` (so ``b = C c``) the fitted couplings are
+    ``c^[k, m, n, p] = sum_mu conj(C[mu; k, m, n]) a[mu, p]``; the columns are, summed over the occupied right
+    bands ``n`` and the probes ``p``: ``sum |c|^2``, ``sum |c^|^2``, ``Re sum conj(c) c^``.  Summed over k and the
+    left bands, ``col0 - 2 col2 + col1`` is ``norm_x - cap_x`` of the q.  Cost ``n_k P L n_occ n_s M``.
+    """
+    nk = kq_row.shape[0]
+    ns, m = x_src.shape[2], x_src.shape[3]
+    (l0, l1), (r0, _) = plan.left, plan.right
+    nl, no = l1 - l0, plan.no
+    npr = c_q.shape[3]
+    if no == 0:
+        return jnp.zeros((nk, nl, 3), jnp.float64)
+    per_k = max(1, (nl * npr + nl + no) * ns * m * 16 + 2 * no * nl * npr * 16)
+    k_blk = max(1, min(nk, int(0.10 * int(budget)) // per_k))
+    a_t = a.T                                                                     # (P, M)
+
+    def tile(ch):
+        ik_blk, kp_blk, c_blk = ch
+        b_k = ik_blk.shape[0]
+        x_l = _get_x_slice_blk(x_src, ik_blk, l0, l1, ibz_x)                      # (b_k, L, ns, M)
+        x_o = _get_x_slice_blk(x_src, kp_blk, r0, r0 + no, ibz_x)                 # (b_k, no, ns, M)
+        y = (x_l[:, :, None, :, :] * a_t[None, None, :, None, :]).reshape(b_k, nl * npr, ns * m)
+        c_hat = lax.dot_general(jnp.conj(x_o).reshape(b_k, no, ns * m), y,
+                                (((2,), (2,)), ((0,), (0,)))).reshape(b_k, no, nl, npr)
+        c_o = c_blk[:, :no]                                                       # (b_k, no, L, P)
+        t0 = jnp.sum(jnp.abs(c_o) ** 2, axis=(1, 3))
+        t1 = jnp.sum(jnp.abs(c_hat) ** 2, axis=(1, 3))
+        t2 = jnp.sum(jnp.real(jnp.conj(c_o) * c_hat), axis=(1, 3))
+        return jnp.stack([t0, t1, t2], axis=2)                                    # (b_k, L, 3)
+
+    return _map_chunks(tile, (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q), nk, k_blk)
 
 
 def _b_adjoint(xb_l, xb_r, x_src, kq_row, kinv_row, c_q, bb, bdb, plan: _WindowPlan,
@@ -1488,19 +2051,59 @@ def _apply_gram_bars(bars, x_k, plan: _WindowPlan, xb_k=None, *, canonical: bool
     return bar_x
 
 
+def _pull_psi_batch(bar_x_arr, psi_pack, tables, ek, g_bounds, pull_saturates: bool, pull_bytes: int, bud: int,
+                    z_grad):
+    """Pull back ``bar_x_arr (nk_pull, B, ns, M)`` through ``psi_pack`` using tiled ``vmap`` or ``lax.scan``."""
+    nk_pull = int(bar_x_arr.shape[0])
+    p_range = jnp.arange(nk_pull, dtype=jnp.int32)
+
+    def _pull_one(idx, bar_x):
+        psi_k, miller_k, live_k, kvec = psi_pack[0][idx], psi_pack[1][idx], psi_pack[2][idx], psi_pack[3][idx]
+        ph = _phases_from_tables(miller_k, live_k, ek[idx], tables, g_bounds)
+        return _pull_psi_one(psi_k, miller_k, kvec, ph, bar_x)
+
+    if not pull_saturates:
+        p_blk = max(1, min(nk_pull, int(0.10 * bud) // max(1, pull_bytes)))
+        if p_blk > 1:
+            return _scan_tiles_reduce(
+                lambda g, ch: g + jnp.sum(jax.vmap(lambda p: _pull_one(p, bar_x_arr[p]))(ch), axis=0),
+                z_grad, p_range, nk_pull, p_blk)
+    grad, _ = lax.scan(lambda g, p: (g + _pull_one(p, bar_x_arr[p]), None), z_grad, p_range)
+    return grad
+
+
+def _fold_xb_to_parents(xb_pull, x_loc, k_to_ibz, inv_perm_k, phase_k, d_spin_k, is_trs_k, bud: int):
+    """Fold child ``xb_pull (nk, B, ns, M)`` onto IBZ parents ``(nk_ibz, B, ns, M)``."""
+    if xb_pull is None:
+        return None
+    nk_full = int(k_to_ibz.shape[0])
+    nk_par, nb, ns, m = x_loc.shape
+    x_bytes = nb * ns * m * 16
+    xb_blk = min(nk_full, max(1, min(16, int(0.08 * bud) // max(1, 2 * x_bytes))))
+    k_range = jnp.arange(nk_full, dtype=jnp.int32)
+
+    def _fold_tile(bx_acc, ch):
+        ik_t, p_t = ch
+        bx_t = jax.vmap(
+            lambda ik: _fold_x_bar_one(xb_pull[ik], inv_perm_k[ik], phase_k[ik], d_spin_k[ik], is_trs_k[ik])
+        )(ik_t)
+        return bx_acc + jax.ops.segment_sum(bx_t, p_t, num_segments=nk_par)
+
+    return _scan_tiles_reduce(_fold_tile, jnp.zeros_like(x_loc), (k_range, k_to_ibz), nk_full, xb_blk)
+
+
 def _gram_adjoint_pull(u, psi_pack, x_pull, x_gram, g_gram, xb_pull, qqd_all, kq_t, kinv_t, plan: _WindowPlan,
                        tables=None, ek=None, g_bounds=None, stream_k: bool = False,
                        ibz=None, ibz_x=None, ibz_g=None, orbit_grad: bool = False,
-                       u_psi=None, nufft_w: int = 8, nufft_beta: float | None = None,
-                       chunk_bytes: int = _en._DEFAULT_CHUNK_BYTES, nufft_weights=None,
-                       budget: int = 1 << 34):
+                       budget: int = 1 << 34, shard_ng: bool = False, c_axes=()):
     """Unified vectorized full-BZ and IBZ canonical Gram-adjoint pullback -> ``(M, 3)`` float64."""
     nk_pull, nb, ns, m = x_pull.shape
-    z_bars = jnp.zeros((plan.n_u, ns, ns, m, m), x_pull.dtype)
-    use_nufft = u_psi is not None
-    ng = 0 if use_nufft else int(psi_pack[0].shape[3])
+    dtype = x_pull.dtype
+    z_bars = jnp.zeros((plan.n_u, ns, ns, m, m), dtype)
+    ng = int(psi_pack[0].shape[3])
     nq_local = qqd_all.shape[0]
     bud = int(budget)
+    need_ng_sync = bool(shard_ng and c_axes)
 
     def _child_bars(kq_col, kinv_col):
         if nq_local == 1:
@@ -1544,12 +2147,6 @@ def _gram_adjoint_pull(u, psi_pack, x_pull, x_gram, g_gram, xb_pull, qqd_all, kq
         return bars
 
     def _pull_one(idx, bar_x):
-        if use_nufft:
-            return _en.pull_bloch_nufft(
-                u_psi[idx], psi_pack[3][idx], u,
-                bar_x.reshape(nb * ns, m), x_val=x_pull[idx].reshape(nb * ns, m),
-                scale=1.0, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes,
-                weights=nufft_weights, ek=ek[idx])
         psi_k, miller_k, live_k, kvec = psi_pack[0][idx], psi_pack[1][idx], psi_pack[2][idx], psi_pack[3][idx]
         ph = _phases_from_tables(miller_k, live_k, ek[idx], tables, g_bounds)
         return _pull_psi_one(psi_k, miller_k, kvec, ph, bar_x)
@@ -1562,13 +2159,14 @@ def _gram_adjoint_pull(u, psi_pack, x_pull, x_gram, g_gram, xb_pull, qqd_all, kq
 
     if ibz is None:
         k_pull_range = jnp.arange(nk_pull, dtype=jnp.int32)
-        if not stream_k and not use_nufft and not pull_saturates:
+        if not stream_k and not pull_saturates:
             k_blk_f = max(1, min(nk_pull, int(0.10 * bud) // max(1, gram_bytes + pull_bytes)))
             if k_blk_f > 1:
                 def _one_full(a):
                     ik, kq_col, kinv_col = a
                     bars = _child_bars(kq_col, kinv_col)
-                    bar_x = _apply_gram_bars(bars, x_pull[ik], plan, xb_k=xb_pull[ik], canonical=True)
+                    xb_k = None if xb_pull is None else xb_pull[ik]
+                    bar_x = _apply_gram_bars(bars, x_pull[ik], plan, xb_k=xb_k, canonical=True)
                     return _pull_one(ik, bar_x)
 
                 return _scan_tiles_reduce(
@@ -1578,7 +2176,8 @@ def _gram_adjoint_pull(u, psi_pack, x_pull, x_gram, g_gram, xb_pull, qqd_all, kq
         def step_full(grad, a):
             ik, kq_col, kinv_col = a
             bars = _child_bars(kq_col, kinv_col)
-            bar_x = _apply_gram_bars(bars, x_pull[ik], plan, xb_k=xb_pull[ik], canonical=True)
+            xb_k = None if xb_pull is None else xb_pull[ik]
+            bar_x = _apply_gram_bars(bars, x_pull[ik], plan, xb_k=xb_k, canonical=True)
             return grad + _pull_one(ik, bar_x), None
 
         grad, _ = lax.scan(step_full, z_grad, (k_pull_range, kq_t, kinv_t))
@@ -1589,11 +2188,16 @@ def _gram_adjoint_pull(u, psi_pack, x_pull, x_gram, g_gram, xb_pull, qqd_all, kq
     k_range = jnp.arange(nk, dtype=jnp.int32)
     p_range = jnp.arange(nk_pull, dtype=jnp.int32)
 
+    def _pull_parents_all(bar_x_parents):
+        bx_use = ordered_psum(bar_x_parents, c_axes) if need_ng_sync else bar_x_parents
+        return _pull_psi_batch(bx_use, psi_pack, tables, ek, g_bounds, pull_saturates, pull_bytes, bud, z_grad)
+
     def _folded_child(ik, kq_col, kinv_col):
         bars = _child_bars(kq_col, kinv_col)
         inv_p, ph_k, ds_k, tr_k = inv_perm_k[ik], phase_k[ik], d_spin_k[ik], is_trs_k[ik]
-        return (_fold_gram_bars(bars, inv_p, ph_k, ds_k, tr_k, ns, m),
-                _fold_x_bar_one(xb_pull[ik], inv_p, ph_k, ds_k, tr_k))
+        bg_f = _fold_gram_bars(bars, inv_p, ph_k, ds_k, tr_k, ns, m)
+        bx_f = None if xb_pull is None else _fold_x_bar_one(xb_pull[ik], inv_p, ph_k, ds_k, tr_k)
+        return bg_f, bx_f
 
     if orbit_grad:
         if stream_k:
@@ -1605,51 +2209,51 @@ def _gram_adjoint_pull(u, psi_pack, x_pull, x_gram, g_gram, xb_pull, qqd_all, kq
                     _apply_gram_bars(bars_p, x_pull[p_idx], plan, xb_k=bx_p, canonical=True)), None
 
             bx_tot, _ = lax.scan(accum_stream, jnp.zeros_like(x_pull), (k_range, kq_t, kinv_t))
-            if not use_nufft and not pull_saturates:
-                p_blk = max(1, min(nk_pull, int(0.10 * bud) // max(1, pull_bytes)))
-                if p_blk > 1:
-                    return _scan_tiles_reduce(
-                        lambda g, ch: g + jnp.sum(jax.vmap(lambda p: _pull_one(p, bx_tot[p]))(ch), axis=0),
-                        z_grad, p_range, nk_pull, p_blk)
-            grad, _ = lax.scan(lambda g, p: (g + _pull_one(p, bx_tot[p]), None), z_grad, p_range)
-            return grad
+            return _pull_parents_all(bx_tot)
 
-        per_child = max(1, ((1 + nq_local * (1 + plan.n_u)) * gram_bytes + x_bytes
+        per_child = max(1, ((1 + nq_local * (1 + plan.n_u)) * gram_bytes + (0 if xb_pull is None else x_bytes)
                             if (ibz_g is not None and nq_local <= 8)
-                            else (2 + (nq_local if nq_local <= 8 else 1)) * gram_bytes + x_bytes))
+                            else (2 + (nq_local if nq_local <= 8 else 1)) * gram_bytes + (0 if xb_pull is None else x_bytes)))
         k_blk_pull = min(nk, max(1, min(8, int(0.06 * bud) // per_child)))
-        z_bg = jnp.zeros((nk_pull, plan.n_u, ns, ns, m, m), x_pull.dtype)
+        z_bg = jnp.zeros((nk_pull, plan.n_u, ns, ns, m, m), dtype)
 
-        def _tile_fold(carry, ch):
-            bg_acc, bx_acc = carry
-            ik_t, kq_t_b, kinv_t_b, p_t = ch
-            bars_t, bx_t = jax.vmap(_folded_child)(ik_t, kq_t_b, kinv_t_b)
-            bg_d = jax.ops.segment_sum(bars_t, p_t, num_segments=nk_pull)
-            bx_d = jax.ops.segment_sum(bx_t, p_t, num_segments=nk_pull)
-            return bg_acc + bg_d, bx_acc + bx_d
+        if xb_pull is None:
+            def _tile_fold_g(bg_acc, ch):
+                ik_t, kq_t_b, kinv_t_b, p_t = ch
+                bars_t = jax.vmap(lambda i, kqc, kic: _folded_child(i, kqc, kic)[0])(ik_t, kq_t_b, kinv_t_b)
+                return bg_acc + jax.ops.segment_sum(bars_t, p_t, num_segments=nk_pull)
 
-        if k_blk_pull >= nk:
-            bars_t, bx_t = jax.vmap(_folded_child)(k_range, kq_t, kinv_t)
-            bg_tot = jax.ops.segment_sum(bars_t, k_to_ibz, num_segments=nk_pull)
-            bx_tot = jax.ops.segment_sum(bx_t, k_to_ibz, num_segments=nk_pull)
+            if k_blk_pull >= nk:
+                bars_t = jax.vmap(lambda i, kqc, kic: _folded_child(i, kqc, kic)[0])(k_range, kq_t, kinv_t)
+                bg_tot = jax.ops.segment_sum(bars_t, k_to_ibz, num_segments=nk_pull)
+            else:
+                bg_tot = _scan_tiles_reduce(_tile_fold_g, z_bg, (k_range, kq_t, kinv_t, k_to_ibz), nk, k_blk_pull)
+            bx_tot = None
         else:
-            bg_tot, bx_tot = _scan_tiles_reduce(
-                _tile_fold, (z_bg, jnp.zeros_like(x_pull)),
-                (k_range, kq_t, kinv_t, k_to_ibz), nk, k_blk_pull)
+            def _tile_fold(carry, ch):
+                bg_acc, bx_acc = carry
+                ik_t, kq_t_b, kinv_t_b, p_t = ch
+                bars_t, bx_t = jax.vmap(_folded_child)(ik_t, kq_t_b, kinv_t_b)
+                bg_d = jax.ops.segment_sum(bars_t, p_t, num_segments=nk_pull)
+                bx_d = jax.ops.segment_sum(bx_t, p_t, num_segments=nk_pull)
+                return bg_acc + bg_d, bx_acc + bx_d
 
-        def _pull_parent(p):
-            return _pull_one(p, _apply_gram_bars(bg_tot[p], x_pull[p], plan, xb_k=bx_tot[p], canonical=True))
+            if k_blk_pull >= nk:
+                bars_t, bx_t = jax.vmap(_folded_child)(k_range, kq_t, kinv_t)
+                bg_tot = jax.ops.segment_sum(bars_t, k_to_ibz, num_segments=nk_pull)
+                bx_tot = jax.ops.segment_sum(bx_t, k_to_ibz, num_segments=nk_pull)
+            else:
+                bg_tot, bx_tot = _scan_tiles_reduce(
+                    _tile_fold, (z_bg, jnp.zeros_like(x_pull)),
+                    (k_range, kq_t, kinv_t, k_to_ibz), nk, k_blk_pull)
 
-        if not use_nufft and not pull_saturates:
-            p_blk = max(1, min(nk_pull, int(0.10 * bud) // max(1, pull_bytes)))
-            if p_blk > 1:
-                return _scan_tiles_reduce(
-                    lambda g, ch: g + jnp.sum(jax.vmap(_pull_parent)(ch), axis=0),
-                    z_grad, p_range, nk_pull, p_blk)
-        grad, _ = lax.scan(lambda g, p: (g + _pull_parent(p), None), z_grad, p_range)
-        return grad
+        bar_x_parents = lax.map(
+            lambda p: _apply_gram_bars(bg_tot[p], x_pull[p], plan,
+                                       xb_k=(None if bx_tot is None else bx_tot[p]), canonical=True),
+            p_range)
+        return _pull_parents_all(bar_x_parents)
 
-    if not stream_k and not use_nufft and not pull_saturates:
+    if not stream_k and not pull_saturates and not need_ng_sync:
         per_c = max(1, gram_bytes + pull_bytes)
         k_blk_c = max(1, min(nk, int(0.10 * bud) // per_c))
         if k_blk_c > 1:
@@ -1668,7 +2272,10 @@ def _gram_adjoint_pull(u, psi_pack, x_pull, x_gram, g_gram, xb_pull, qqd_all, kq
         ik, kq_col, kinv_col = a
         p_idx = k_to_ibz[ik]
         bars_p, bx_p = _folded_child(ik, kq_col, kinv_col)
-        g_par = _pull_one(p_idx, _apply_gram_bars(bars_p, x_pull[p_idx], plan, xb_k=bx_p, canonical=True))
+        bar_x = _apply_gram_bars(bars_p, x_pull[p_idx], plan, xb_k=bx_p, canonical=True)
+        if need_ng_sync:
+            bar_x = ordered_psum(bar_x, c_axes)
+        g_par = _pull_one(p_idx, bar_x)
         return grad + g_par[perm_k[ik]] @ R_k[ik], None
 
     grad, _ = lax.scan(step_child, z_grad, (k_range, kq_t, kinv_t))
@@ -1689,7 +2296,8 @@ def _assemble_xb(xb_l, xb_r, nb: int, plan: _WindowPlan):
 
 
 def _fast_q_loop(x_src, g_src, kq, c, w, wv, wx, plan: _WindowPlan, ridge_rel: float,
-                 stream_k: bool = False, ibz_x=None, ibz_g=None, m_logical=None, budget: int = 1 << 34):
+                 stream_k: bool = False, ibz_x=None, ibz_g=None, m_logical=None, budget: int = 1 << 34,
+                 pre_g=None, return_factors: bool = False):
     """Fused per-q pipeline: tiled forward Gram/b -> Cholesky solve -> zero-scatter b-adjoint (1 q live at a time)."""
     nq_loc, nk = kq.shape
     nb, ns, m = x_src.shape[1], x_src.shape[2], x_src.shape[3]
@@ -1702,26 +2310,42 @@ def _fast_q_loop(x_src, g_src, kq, c, w, wv, wx, plan: _WindowPlan, ridge_rel: f
     cache_t = one_q_t_bytes <= int(0.12 * int(budget))
     z_xbl = jnp.zeros((nk, nl, ns, m), x_src.dtype)
     z_xbr = jnp.zeros((nk, nb_r, ns, m), x_src.dtype)
+    has_pre = pre_g is not None
 
     def _one_q_step(acc, a):
         xb_l, xb_r = acc
-        kq_r, kinv_r, c_q, w_q = a
+        if has_pre:
+            kq_r, kinv_r, c_q, w_q, g_p, gd_p = a
+        else:
+            kq_r, kinv_r, c_q, w_q = a
+            g_p = gd_p = None
         g_q, gd_q, bm_q, bdm_q, to_q, ta_q = _q_forward(
             x_src, g_src, kq_r, c_q, plan, stream_k=stream_k, ibz_x=ibz_x, ibz_g=ibz_g,
-            cache_t=cache_t, budget=budget)
-        cv_q, cx_q, q_q, qd_q, bb_q, bdb_q = _solve_adjoint(
-            g_q, gd_q, bm_q, bdm_q, w_q * wv, w_q * wx, ridge_rel, m_logical=m_logical)
+            cache_t=cache_t, budget=budget, skip_gram=has_pre)
+        if has_pre:
+            g_q, gd_q = g_p, gd_p
+        if return_factors:
+            cv_q, cx_q, a_q, u_q, qtr_q, bb_q, bdb_q = _solve_adjoint(
+                g_q, gd_q, bm_q, bdm_q, w_q * wv, w_q * wx, ridge_rel, m_logical=m_logical, return_factors=True)
+            q_out = (a_q, u_q, qtr_q)
+        else:
+            cv_q, cx_q, q_q, qd_q, bb_q, bdb_q = _solve_adjoint(
+                g_q, gd_q, bm_q, bdm_q, w_q * wv, w_q * wx, ridge_rel, m_logical=m_logical)
+            q_out = jnp.stack([q_q, qd_q], axis=0)
         xb_l, xb_r = _b_adjoint(
             xb_l, xb_r, x_src, kq_r, kinv_r, c_q, bb_q, bdb_q, plan,
             ibz_x=ibz_x, t_occ=to_q, t_all=ta_q, budget=budget)
-        return (xb_l, xb_r), (w_q * cv_q, w_q * cx_q, jnp.stack([q_q, qd_q], axis=0))
+        return (xb_l, xb_r), (w_q * cv_q, w_q * cx_q, q_out)
 
+    scan_in = (kq, kinv_q, c, w, pre_g[0], pre_g[1]) if has_pre else (kq, kinv_q, c, w)
     if nq_loc == 1:
-        (xb_l, xb_r), (cv0, cx0, qqd0) = _one_q_step((z_xbl, z_xbr), (kq[0], kinv_q[0], c[0], w[0]))
-        return _assemble_xb(xb_l, xb_r, nb, plan), (cv0[None], cx0[None], qqd0[None])
+        item0 = jax.tree_util.tree_map(lambda a: a[0], scan_in)
+        (xb_l, xb_r), (cv0, cx0, q0) = _one_q_step((z_xbl, z_xbr), item0)
+        q_all = jax.tree_util.tree_map(lambda a: a[None], q0)
+        return _assemble_xb(xb_l, xb_r, nb, plan), (cv0[None], cx0[None], q_all)
 
-    (xb_l, xb_r), (cv_all, cx_all, qqd_all) = lax.scan(_one_q_step, (z_xbl, z_xbr), (kq, kinv_q, c, w))
-    return _assemble_xb(xb_l, xb_r, nb, plan), (cv_all, cx_all, qqd_all)
+    (xb_l, xb_r), (cv_all, cx_all, q_all) = lax.scan(_one_q_step, (z_xbl, z_xbr), scan_in)
+    return _assemble_xb(xb_l, xb_r, nb, plan), (cv_all, cx_all, q_all)
 
 
 def _pack_ordered_psum(cv_s, cx_s, grad, axes):
@@ -1753,32 +2377,841 @@ def _should_stream_k(nk_eff: int, n_u: int, ns: int, m: int, budget: int, stream
     return int(nk_eff) * int(n_u) * (int(ns) * int(m)) ** 2 * 16 > int(_GRAM_HBM_FRACTION * int(budget))
 
 
-def _should_use_nufft_psi(nk_eff: int, nb: int, ns: int, ng_max: int, g_bounds, n_dev: int, shard_mode: str,
-                          budget: int, use_nufft_psi="auto", nufft_w: int = 8, nufft_sigma: float = 2.0) -> bool:
-    if use_nufft_psi is False:
+# ── Precomputed F_{q,p}(r) + es_nufft (U_b, sigma=1.5, w=9) helpers ──────────────────────────────────────────────
+def _smooth_box(n: int) -> int:
+    """Smallest integer ``>= max(1, n)`` with prime factors in ``{2, 3, 5, 7}``."""
+    n = max(1, int(n))
+    while True:
+        m = n
+        for p in (2, 3, 5, 7):
+            while m % p == 0:
+                m //= p
+        if m == 1:
+            return n
+        n += 1
+
+
+def _ub_q_meta(kpts, kq_sel, miller, live):
+    """Exact ``(q_vecs, m_jk, h_bounds, b_box)`` for ``F_{q,p}(r)`` band-limited 3D fields, or ``None``."""
+    kpts_np = np.asarray(kpts, dtype=np.float64)
+    kq_np = np.asarray(kq_sel, dtype=np.int32)
+    mil_np = np.asarray(miller, dtype=np.int64)
+    liv_np = np.asarray(live, dtype=bool)
+    nq_pad, nk = kq_np.shape
+    q_vecs = np.zeros((nq_pad, 3), dtype=np.float64)
+    m_jk = np.zeros((nq_pad, nk, 3), dtype=np.int32)
+    for j in range(nq_pad):
+        qv = kpts_np[int(kq_np[j, 0])] - kpts_np[0]
+        dk = (kpts_np[kq_np[j]] - kpts_np) - qv[None, :]
+        mj = np.rint(dk)
+        if float(np.max(np.abs(dk - mj))) > 1e-8:
+            return None
+        q_vecs[j] = qv
+        m_jk[j] = mj.astype(np.int32)
+
+    big = np.iinfo(np.int64).max
+    has_any = np.any(liv_np, axis=1)
+    lo = np.where(has_any[:, None], np.where(liv_np[..., None], mil_np, big).min(axis=1), 0)
+    hi = np.where(has_any[:, None], np.where(liv_np[..., None], mil_np, -big).max(axis=1), 0)
+    h_max = np.zeros(3, dtype=np.int64)
+    for j in range(nq_pad):
+        kp_j = kq_np[j]
+        mj64 = m_jk[j].astype(np.int64)
+        cand = np.maximum(np.abs(hi[kp_j] + mj64 - lo), np.abs(lo[kp_j] + mj64 - hi)).max(axis=0)
+        h_max = np.maximum(h_max, cand)
+    h_bounds = tuple(int(x) for x in h_max)
+    b_box = tuple(_smooth_box(2 * h + 1) for h in h_bounds)
+    return q_vecs, m_jk, h_bounds, b_box
+
+
+def _should_use_ub(nk: int, n_q: int, n_dev: int, nb_r: int, nl: int, ns: int, ng: int, n_p: int,
+                   no: int, m: int, h_bounds, budget: int, *,
+                   use_ub="auto", ub_w: int = _UB_W_DEFAULT, ub_sigma: float = _UB_SIGMA_DEFAULT,
+                   expected_evals: int = 1) -> bool:
+    """Auto roofline + setup-amortization gate for precomputed ``U_b`` (``sigma=1.5, w=9``)."""
+    if use_ub is False or h_bounds is None or int(n_p) <= 0 or int(n_q) <= 0:
         return False
-    nc = int(nb) * int(ns)
-    nk_per_dev = int(nk_eff) if shard_mode == "q" else -(-int(nk_eff) // max(1, int(n_dev)))
-    bytes_per_dev = nk_per_dev * _en.nufft_grid_bytes(nc, g_bounds, w=nufft_w, sigma=nufft_sigma, itemsize=16)
-    fits = bytes_per_dev <= int(_STEP1_NUFFT_HBM_FRACTION * int(budget))
-    if use_nufft_psi is True:
+    n_ch = int(n_p) if (int(no) == 0 or int(no) == int(nb_r)) else 2 * int(n_p)
+    nq_loc = -(-int(n_q) // max(1, int(n_dev)))
+    ub_bytes = nq_loc * _en.nufft_grid_bytes(n_ch, h_bounds, w=ub_w, sigma=ub_sigma, itemsize=16)
+    fits = ub_bytes <= int(_UB_HBM_FRACTION * int(budget))
+    if use_ub is True:
         return fits
-    k_len = 2 * int(nufft_w)
-    nufft_fmas = k_len ** 3 + k_len ** 2 + k_len
-    return fits and (int(ng_max) >= max(60_000, 12 * nufft_fmas))
+    if not fits:
+        return False
+    t_parts = (1 if int(no) > 0 else 0) + (1 if int(nb_r) > int(no) else 0)
+    t_1q_bytes = int(nk) * int(nl) * int(n_p) * int(ns) * int(m) * 16 * max(1, t_parts)
+    cache_mult = 1.5 if t_1q_bytes > int(0.12 * int(budget)) else 1.0
+    direct_ops = (float(nk) * float(nl) * float(nb_r) * float(ns)
+                  * (float(n_p) / float(max(n_ch, 1))) * cache_mult)
+    ub_ops = 300.0 * float((2 * int(ub_w)) ** 3)
+    if direct_ops <= ub_ops:
+        return False
+    n_r = int(np.prod([_smooth_box(2 * int(h) + 1) for h in h_bounds]))
+    m_scale = 2.0 * float(max(int(m), 1)) * float(max(n_ch, 1))
+    t_direct_q = m_scale * direct_ops
+    t_ub_q = m_scale * ub_ops
+    t_setup_q = float(nk) * float(nl) * float(ns) * (
+        float(nb_r) * float(n_p) * float(ng) + 20.0 * float(n_ch) * float(n_r)
+    )
+    return (t_setup_q / float(max(int(expected_evals), 1))) < 0.5 * (t_direct_q - t_ub_q)
 
 
-def _choose_shard_mode(shard_mode_req: str, n_dev: int, n_q: int, nk: int, psi_bytes: int, budget: int) -> str:
-    if shard_mode_req in ("q", "k"):
-        return shard_mode_req
+_UB_BUILD_KERNELS: dict = {}
+_UB_CACHE: dict = {}  # 1-slot: (ids, plan, mesh, w, sigma) -> (refs, ub_entry)
+
+
+def _ub_grids_cached(problem: RefineProblem, c_kf_d, kq_d, w_d, plan: _WindowPlan, mesh, budget: int,
+                     *, ub_w: int = _UB_W_DEFAULT, ub_sigma: float = _UB_SIGMA_DEFAULT,
+                     tbl: IBZKTable | None = None):
+    """1-slot cached q-sharded ``U_b`` NUFFT grids ``(u_b_sh, q_vecs_sh, norm_v_d, norm_x_d, ub_static)``.
+
+    Reuses already-resident GPU wavefunctions (``_RESIDENT``, ``_IBZ_PSI_CACHE``, or ``_RESIDENT_K``) so
+    ``WFN.h5`` is NEVER re-read when called after staging ``psi_pack``.
+    """
+    refs = (problem.read_psi_G, problem.couplings, problem.kq, problem.q_weight)
+    key = tuple(id(r) for r in refs) + (plan, mesh, int(ub_w), float(ub_sigma))
+    hit = _UB_CACHE.get(key)
+    if hit is not None and all(a is b for a, b in zip(hit[0], refs)):
+        return hit[1]
+
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    c_axes = axes if n_dev > 1 else ()
+    kq_np = np.asarray(problem.kq, dtype=np.int32)
+    n_q, nk = kq_np.shape
+    nk_pad = -(-nk // n_dev) * n_dev
+    sel = np.concatenate([np.arange(n_q), np.zeros((-n_q) % n_dev, np.int64)])
+    kq_sel = kq_np[sel]
+    live_np = np.asarray(problem.live, dtype=bool)
+    miller_np = np.where(live_np[..., None], np.asarray(problem.miller, dtype=np.int32), np.int32(0))
+    meta = _ub_q_meta(problem.kpts, kq_sel, miller_np, live_np)
+    if meta is None:
+        return None
+    q_vecs_np, m_jk_np, h_bounds, b_box = meta
+    g_bounds = _g_bounds_from_miller(miller_np, live_np)
+    nb, ns, ng = _psi_shape_cached(problem)
+    (l0, l1), (r0, r1) = plan.left, plan.right
+    nl, nb_r, no = l1 - l0, r1 - r0, plan.no
+    npr = int(c_kf_d.shape[4])
+    n_ch = npr if (no == 0 or no == nb_r) else (2 * npr)
+    ub_mode = 0 if no == 0 else (1 if no == nb_r else 2)
+
+    b0, b1, b2 = b_box
+    n_r = b0 * b1 * b2
+    max_ch_r = max(1, int(0.08 * int(budget)) // max(1, ns * n_r * 16))
+    pb = n_ch
+    if pb > max_ch_r:
+        divs = [d for d in range(1, min(n_ch, max_ch_r) + 1) if n_ch % d == 0]
+        pb = divs[-1] if divs else max(1, max_ch_r)
+    n_pb = -(-n_ch // pb)
+    n_ch_pad = n_pb * pb
+    lb = min(nl, max(1, max_ch_r // max(1, pb)))
+    n_lb = -(-nl // lb)
+    nl_pad = n_lb * lb
+
+    k0, k1, k2 = 2 * g_bounds[0] + 1, 2 * g_bounds[1] + 1, 2 * g_bounds[2] + 1
+    k_tot = k0 * k1 * k2
+    flat_k_np = ((((miller_np[:, :, 0] % k0) * k1 + (miller_np[:, :, 1] % k1)) * k2 + (miller_np[:, :, 2] % k2))
+                 .astype(np.int32))
+    rep = NamedSharding(mesh, PartitionSpec())
+    by_q = NamedSharding(mesh, PartitionSpec(axes))
+    flat_k_d = device_put_process_local(np.ascontiguousarray(flat_k_np), rep)
+    live_d = device_put_process_local(np.ascontiguousarray(live_np), rep)
+    m_jk_d = device_put_process_local(np.ascontiguousarray(m_jk_np), by_q)
+    q_vecs_d = device_put_process_local(np.ascontiguousarray(q_vecs_np), by_q)
+
+    # Pick zero-re-read GPU wavefunction source: replicated > IBZ parent cache > full-BZ k-sharded > host fallback
+    psi_rep = _resident_psi_cached(problem, mesh)
+    ibz_hit = None if psi_rep is not None else (_ibz_psi_cached(problem, mesh) if tbl is not None else None)
+    psi_k_sh = (None if (psi_rep is not None or ibz_hit is not None or n_dev <= 1)
+                else _resident_k_psi_cached(problem, mesh, nk_pad))
+
+    c_in = c_kf_d
+    ibz_do_ng = False
+    if psi_rep is not None:
+        src_mode = "rep"
+        src_extra_args = (psi_rep,)
+        src_extra_specs = (PartitionSpec(),)
+    elif ibz_hit is not None:
+        psi_p, ibz_do_ng = ibz_hit
+        src_mode = "ibz_ng" if ibz_do_ng else "ibz_rep"
+        c_in = _ibz_c_rotated(problem, tbl, c_kf_d, kq_d, mesh)
+        ibz_g_host = _ibz_g_unfold_tables(
+            tbl, miller_np, live_np, np.asarray(problem.kpts, dtype=np.float64), nk, include_alpha=False)
+        ibz_g_rep = tuple(device_put_process_local(np.ascontiguousarray(a), rep) for a in ibz_g_host)
+        psi_p_spec = PartitionSpec(None, None, None, axes) if ibz_do_ng else PartitionSpec()
+        src_extra_args = (psi_p,) + ibz_g_rep
+        src_extra_specs = (psi_p_spec,) + (PartitionSpec(),) * 5
+    elif psi_k_sh is not None:
+        src_mode = "k"
+        src_extra_args = (psi_k_sh,)
+        src_extra_specs = (PartitionSpec(axes),)
+    else:
+        src_mode = "io"
+        src_extra_args = ()
+        src_extra_specs = ()
+
+    in_sup = {-3 + d: _en._axis_support(g_bounds[d], b_box[d])
+              for d in range(3) if 2 * g_bounds[d] + 1 < b_box[d]}
+    fplan = LocalFourierPlan(b_box, (-3, -2, -1), sign=+1, norm="forward", in_support=in_sup, mesh=mesh)
+    ub_beta = _en.default_beta(ub_w, ub_sigma)
+
+    read_fn = problem.read_psi_G
+    use_tmp_cache = (src_mode == "io") and (nk * nb * ns * ng * 16 <= (2 << 30))
+    tmp_k_cache: dict[int, np.ndarray] = {}
+
+    def _get_k_host(ki: int) -> np.ndarray:
+        if use_tmp_cache:
+            arr = tmp_k_cache.get(ki)
+            if arr is None:
+                arr = np.asarray(read_fn(ki), dtype=np.complex128)
+                tmp_k_cache[ki] = arr
+            return arr
+        return np.asarray(read_fn(ki), dtype=np.complex128)
+
+    sds_l = jax.ShapeDtypeStruct((nl, ns, ng), jnp.complex128)
+    sds_r = jax.ShapeDtypeStruct((nb_r, ns, ng), jnp.complex128)
+    fetch_l = lambda k: np.ascontiguousarray(_get_k_host(int(k))[l0:l1])
+    fetch_r = lambda k: np.ascontiguousarray(_get_k_host(int(k))[r0:r1])
+    nk_loc_k = nk_pad // n_dev
+
+    def _build_body(c_loc, kq_loc, w_loc, mjk_loc, flat_k_r, live_r, *src_args):
+        norm_v, norm_x = _norms_ordered(c_loc, w_loc, no, c_axes)
+        px_grid = jnp.arange(b0, dtype=jnp.float64) / float(b0)
+        py_grid = jnp.arange(b1, dtype=jnp.float64) / float(b1)
+        pz_grid = jnp.arange(b2, dtype=jnp.float64) / float(b2)
+        k_range = jnp.arange(nk, dtype=jnp.int32)
+        pad_l = nl_pad - nl
+        pad_p = n_ch_pad - n_ch
+        r_idx_k = _rank_index_and_size(axes)[0] if src_mode == "k" else None
+
+        def one_q(qa):
+            c_q, kq_q, mjk_q = qa                                           # (nk, nb_r, nl, npr), (nk,), (nk, 3)
+
+            def one_k(f_acc, ka):
+                ik, kp, c_k, mjk_k = ka
+                if src_mode == "rep":
+                    psi_r = src_args[0]
+                    c_l = psi_r[ik, l0:l1]
+                    c_r = psi_r[kp, r0:r1]
+                elif src_mode in ("ibz_rep", "ibz_ng"):
+                    psi_p_loc, p_sl, s_idx, s_ph, d_sp, tr_f = src_args
+                    c_l = _unfold_g_one(
+                        _fetch_ibz_parent_gpu(psi_p_loc, p_sl[ik], l0, l1, ng, ibz_do_ng, axes),
+                        s_idx[ik], s_ph[ik], d_sp[ik], tr_f[ik])
+                    c_r = _unfold_g_one(
+                        _fetch_ibz_parent_gpu(psi_p_loc, p_sl[kp], r0, r1, ng, ibz_do_ng, axes),
+                        s_idx[kp], s_ph[kp], d_sp[kp], tr_f[kp])
+                elif src_mode == "k":
+                    psi_k_loc = src_args[0]
+                    c_l = ordered_psum(
+                        jnp.where(r_idx_k == (ik // nk_loc_k), psi_k_loc[ik % nk_loc_k, l0:l1], 0.0), axes)
+                    kp_all = lax.all_gather(kp[None], axes, axis=0, tiled=True)
+                    in_r = (kp_all >= r_idx_k * nk_loc_k) & (kp_all < (r_idx_k + 1) * nk_loc_k)
+                    loc_i = jnp.clip(kp_all - r_idx_k * nk_loc_k, 0, nk_loc_k - 1)
+                    send = jnp.where(in_r[:, None, None, None], psi_k_loc[loc_i, r0:r1], 0.0)
+                    c_r = jnp.sum(lax.all_to_all(send, axes, split_axis=0, concat_axis=0, tiled=True), axis=0)
+                else:
+                    c_l = io_callback(fetch_l, sds_l, ik, ordered=False)
+                    c_r = io_callback(fetch_r, sds_r, kp, ordered=False)
+                c_l = jnp.where(live_r[ik][None, None, :], c_l, 0.0)
+                c_r = jnp.where(live_r[kp][None, None, :], c_r, 0.0)
+                c_r_mat = c_r.reshape(nb_r, ns * ng)
+                c_l_p = c_l if pad_l == 0 else jnp.pad(c_l, ((0, pad_l), (0, 0), (0, 0)))
+                c_l_blks = c_l_p.reshape(n_lb, lb, ns, ng)
+                c_k_p = c_k if pad_l == 0 else jnp.pad(c_k, ((0, 0), (0, pad_l), (0, 0)))
+                c_k_blks = jnp.swapaxes(c_k_p.reshape(nb_r, n_lb, lb, npr), 0, 1)
+                fl_k = flat_k_r[ik]
+                fl_kp = flat_k_r[kp]
+
+                def one_lblk(fk_acc, lb_a):
+                    cl_b, ck_b = lb_a                                       # (lb, ns, ng), (nb_r, lb, npr)
+                    ul_box = (jnp.zeros((lb, ns, k_tot), jnp.complex128)
+                              .at[:, :, fl_k].add(cl_b).reshape(lb, ns, k0, k1, k2))
+                    ul_r = fplan(ul_box)                                    # (lb, ns, b0, b1, b2)
+                    if ub_mode != 2:
+                        d_g = _pin_rm(ck_b.reshape(nb_r, lb * npr).T @ c_r_mat).reshape(lb, npr, ns, ng)
+                    else:
+                        d_occ = _pin_rm(ck_b[:no].reshape(no, lb * npr).T @ c_r_mat[:no]).reshape(lb, npr, ns, ng)
+                        d_vir = _pin_rm(ck_b[no:].reshape(nb_r - no, lb * npr).T @ c_r_mat[no:]).reshape(lb, npr, ns, ng)
+                        d_g = jnp.concatenate([d_occ + d_vir, d_occ], axis=1)
+                    if pad_p > 0:
+                        d_g = jnp.pad(d_g, ((0, 0), (0, pad_p), (0, 0), (0, 0)))
+                    d_blks = jnp.swapaxes(d_g.reshape(lb, n_pb, pb, ns, ng), 0, 1)
+
+                    def one_pblk(dg_p):
+                        vr_box = (jnp.zeros((lb, pb, ns, k_tot), jnp.complex128)
+                                  .at[:, :, :, fl_kp].add(dg_p).reshape(lb, pb, ns, k0, k1, k2))
+                        vr_r = fplan(vr_box)                                # (lb, pb, ns, b0, b1, b2)
+                        return jnp.sum(jnp.conj(ul_r)[:, None, :, :, :, :] * vr_r, axis=(0, 2))
+
+                    fp = lax.map(one_pblk, d_blks).reshape(n_ch_pad, b0, b1, b2)
+                    return fk_acc + fp, None
+
+                f_k, _ = lax.scan(one_lblk, jnp.zeros((n_ch_pad, b0, b1, b2), jnp.complex128), (c_l_blks, c_k_blks))
+                px = jnp.exp((2j * jnp.pi) * (mjk_k[0].astype(jnp.float64) * px_grid))
+                py = jnp.exp((2j * jnp.pi) * (mjk_k[1].astype(jnp.float64) * py_grid))
+                pz = jnp.exp((2j * jnp.pi) * (mjk_k[2].astype(jnp.float64) * pz_grid))
+                ph_m = px[:, None, None] * py[None, :, None] * pz[None, None, :]
+                return f_acc + f_k * ph_m[None, :, :, :], None
+
+            f_r_q, _ = lax.scan(one_k, jnp.zeros((n_ch_pad, b0, b1, b2), jnp.complex128), (k_range, kq_q, c_q, mjk_q))
+            hat_f = local_fftn3(f_r_q[:n_ch], axes=(-3, -2, -1), norm="forward")
+            return _en.prepare_box(hat_f, b_box, w=ub_w, sigma=ub_sigma, beta=ub_beta, mode_bounds=h_bounds)
+
+        return lax.map(one_q, (c_loc, kq_loc, mjk_loc)), norm_v, norm_x
+
+    rep_s, by_q_s = PartitionSpec(), PartitionSpec(axes)
+    base_specs = (by_q_s, by_q_s, by_q_s, by_q_s, rep_s, rep_s)
+    if src_mode != "io":
+        kkey = (mesh, b_box, g_bounds, h_bounds, int(ub_w), float(ub_sigma), nl, nb_r, no, npr, ns, ng,
+                lb, pb, src_mode, int(nk), int(nk_pad))
+        fn = _UB_BUILD_KERNELS.get(kkey)
+        if fn is None:
+            _UB_BUILD_KERNELS.clear()
+            fn = jax.jit(shard_map(
+                _build_body, mesh=mesh,
+                in_specs=base_specs + src_extra_specs,
+                out_specs=(by_q_s, rep_s, rep_s), check_vma=False))
+            _UB_BUILD_KERNELS[kkey] = fn
+        u_b_sh, nv_d, nx_d = fn(c_in, kq_d, w_d, m_jk_d, flat_k_d, live_d, *src_extra_args)
+    else:
+        fn = jax.jit(shard_map(
+            _build_body, mesh=mesh, in_specs=base_specs,
+            out_specs=(by_q_s, rep_s, rep_s), check_vma=False))
+        u_b_sh, nv_d, nx_d = fn(c_in, kq_d, w_d, m_jk_d, flat_k_d, live_d)
+        tmp_k_cache.clear()
+
+    ub_static = (int(ub_mode), int(ub_w), float(ub_sigma), float(ub_beta), int(npr))
+    entry = ((u_b_sh, q_vecs_d, nv_d, nx_d), ub_static)
+    _UB_CACHE.clear()
+    _UB_CACHE[key] = (refs, entry)
+    return entry
+
+
+# ── GWJAX Mode 1 (make_fused_conv_kparent) + Mode 7 (KCONV_KLEAD_UNFOLD + Reynolds) adapter ──────────────────────
+def _detect_regular_kgrid(kpts, kq):
+    """Detect regular C-order 3D k-grid ``(kgrid, k_from_c, c_from_k, q_c_rows)`` or return ``None``."""
+    kpts_np = np.asarray(kpts, dtype=np.float64)
+    kq_np = np.asarray(kq, dtype=np.int32)
+    nk = int(kpts_np.shape[0])
+    if nk <= 1:
+        return None
+    k_rel = np.mod(kpts_np - kpts_np[0], 1.0)
+    k_rel = np.where(np.abs(k_rel - 1.0) < 1e-7, 0.0, k_rel)
+    k_rel = np.where(np.abs(k_rel) < 1e-7, 0.0, k_rel)
+    kg = []
+    nodes = np.zeros((nk, 3), dtype=np.int64)
+    for a in range(3):
+        vals = np.unique(np.round(k_rel[:, a], 7))
+        n_a = int(vals.size)
+        if n_a < 1:
+            return None
+        scaled = k_rel[:, a] * float(n_a)
+        idx = np.rint(scaled).astype(np.int64)
+        if float(np.max(np.abs(scaled - idx))) > 1e-5:
+            return None
+        kg.append(n_a)
+        nodes[:, a] = idx % n_a
+    if kg[0] * kg[1] * kg[2] != nk:
+        return None
+    c_from_k = ((nodes[:, 0] * kg[1] + nodes[:, 1]) * kg[2] + nodes[:, 2]).astype(np.int32)
+    if np.unique(c_from_k).size != nk:
+        return None
+    k_from_c = np.empty(nk, dtype=np.int32)
+    k_from_c[c_from_k] = np.arange(nk, dtype=np.int32)
+
+    nq = int(kq_np.shape[0])
+    q_c_rows = np.empty(nq, dtype=np.int32)
+    kg_arr = np.asarray(kg, dtype=np.int64)
+    for j in range(nq):
+        qv = np.mod(kpts_np[int(kq_np[j, 0])] - kpts_np[0], 1.0)
+        q_scaled = qv * kg_arr.astype(np.float64)
+        q_node = np.rint(q_scaled).astype(np.int64)
+        if float(np.max(np.abs(q_scaled - q_node))) > 1e-5:
+            return None
+        q_node = q_node % kg_arr
+        exp_nodes = (nodes + q_node[None, :]) % kg_arr
+        exp_c = (exp_nodes[:, 0] * kg[1] + exp_nodes[:, 1]) * kg[2] + exp_nodes[:, 2]
+        if not np.array_equal(c_from_k[kq_np[j]], exp_c):
+            return None
+        q_c_rows[j] = int((q_node[0] * kg[1] + q_node[1]) * kg[2] + q_node[2])
+    return (int(kg[0]), int(kg[1]), int(kg[2])), k_from_c, c_from_k, q_c_rows
+
+
+def _should_use_kconv(kgrid_info, n_q: int, nk: int, nk_pad: int, n_u: int, ns: int, m_pad: int,
+                      stream_k: bool, shard_k: bool, is_ibz: bool, gq_ok: bool, orbit_grad: bool,
+                      budget: int, *, use_kconv="auto", n_dev: int = 1, nk_par: int | None = None) -> bool:
+    """Gate for GWJAX Mode 1 + Mode 7/2 adapter."""
+    if use_kconv is False or stream_k or kgrid_info is None or int(nk) <= 1:
+        return False
+    if is_ibz and not (gq_ok and bool(orbit_grad)):
+        return False
+    nq_loc = -(-int(n_q) // max(1, int(n_dev)))
+    nk_bg = int(nk_par) if (is_ibz and nk_par is not None) else int(nk_pad)
+    nk_scr = int(nk_par) if (is_ibz and nk_par is not None) else int(nk)
+    bg_bytes = nk_bg * int(n_u) * (int(ns) * int(m_pad)) ** 2 * 16
+    q_buf_bytes = 4 * int(nk) * int(m_pad) * int(m_pad) * 16
+    scratch_bytes = (2 * nk_scr * (int(ns) * int(m_pad)) ** 2 + 2 * nq_loc * int(m_pad) ** 2) * 16
+    if (bg_bytes + q_buf_bytes + scratch_bytes) > int(_KCONV_HBM_FRACTION * int(budget)):
+        return False
+    if use_kconv is True:
+        return True
+    if is_ibz:
+        return (int(nk) >= 16) and (int(n_q) >= 4)
+    if shard_k:
+        return False
+    return nq_loc >= 12 * int(ns)
+
+
+_KCONV_CACHE: dict = {}     # 1-slot: (ids, mesh, is_ibz, orbit_grad) -> (refs, kc_entry)
+
+
+def _make_local_mode7_fn(mesh, kgrid: tuple[int, int, int], ns: int, store_rows: np.ndarray,
+                         spin_host: np.ndarray, is_ibz: bool):
+    """Rank-local Mode 7 (IBZ unfold conv) or Mode 2 (full-BZ conv) callable on canonical Grams."""
+    from ffi.fft import (
+        KCONV_KLEAD_UNFOLD_TARGET, _kgrid_attrs, _mathdx_common, _require_target, _store_row_map,
+        cubin_cache_dir, ffi_fft_scale, kconv_backend, klead_unfold_kf, klead_unfold_scratch_bytes,
+        make_local_kconv_klead, rocm_kbox_target,
+    )
+    from symmetry_maps import apply_unfold_load_tables_local
+
+    kg = tuple(int(v) for v in kgrid)
+    nk = kg[0] * kg[1] * kg[2]
+    if not is_ibz:
+        conv_local = make_local_kconv_klead(mesh, kg, norm="ortho", mult=1.0)
+
+        def _full_m2(g_canon, v_r, _t_dev):
+            m = int(g_canon.shape[-1])
+            t_in = g_canon.reshape(nk, 1, m, 1, m) if ns == 1 else jnp.transpose(g_canon, (0, 1, 3, 2, 4))
+            u = conv_local(t_in, v_r)
+            return u.reshape(nk, 1, 1, m, m) if ns == 1 else jnp.transpose(u, (0, 1, 3, 2, 4))
+
+        return _full_m2
+
+    rows, kout = _store_row_map(store_rows, nk, "refine Mode 7")
+    n_out = int(rows.size)
+    backend = kconv_backend(mesh, kg)
+    si, sf = ffi_fft_scale("ifftn", "ortho", nk), ffi_fft_scale("fftn", "ortho", nk)
+    eff_scale = float(si * sf)
+    kout_np = np.asarray(kout, dtype=np.int32)
+
+    if backend == "mathdx":
+        use_kf = ns <= 2 and klead_unfold_scratch_bytes(kg, ns, 1, fused_w=False) == 0
+        target = KCONV_KLEAD_UNFOLD_TARGET if use_kf else "lorrax_mathdx_kconv_klead_unfold_xblock"
+        _require_target(target, "CUDA")
+        attrs = _kgrid_attrs(kg, scale=np.float64(eff_scale), **_mathdx_common())
+
+        def _cuda_m7(g_canon, v_r, t_dev):
+            n_par, m = int(g_canon.shape[0]), int(g_canon.shape[-1])
+            g_flat = (g_canon.reshape(n_par, m, m) if ns == 1
+                      else jnp.transpose(g_canon, (0, 3, 1, 4, 2)).reshape(n_par, m * ns, m * ns))
+            kf_args = (klead_unfold_kf(t_dev.lsrc, ns), klead_unfold_kf(t_dev.rsrc, ns)) if use_kf else ()
+            u = jax.ffi.ffi_call(target, jax.ShapeDtypeStruct((n_out, ns, m, ns, m), g_canon.dtype))(
+                g_flat, g_flat, t_dev.row, t_dev.trs, t_dev.lsrc, t_dev.rsrc, t_dev.mph, t_dev.nph,
+                t_dev.spin, jnp.asarray(kout_np), v_r, *kf_args,
+                conj_src=np.int64(1), x0=np.int64(0), bx=np.int64(0), xs=np.int64(0), xn=np.int64(0), **attrs)
+            return u.reshape(n_out, 1, 1, m, m) if ns == 1 else jnp.transpose(u, (0, 1, 3, 2, 4))
+
+        return _cuda_m7
+
+    kbox = rocm_kbox_target(mesh, kg, "kconv_klead_unfold", ns)
+    if kbox is not None:
+        attrs = _kgrid_attrs(kg, scale=np.float64(eff_scale), cubin_dir=cubin_cache_dir())
+
+        def _rocm_m7(g_canon, v_r, t_dev):
+            n_par, m = int(g_canon.shape[0]), int(g_canon.shape[-1])
+            g_flat = (g_canon.reshape(n_par, m, m) if ns == 1
+                      else jnp.transpose(g_canon, (0, 3, 1, 4, 2)).reshape(n_par, m * ns, m * ns))
+            u = jax.ffi.ffi_call(kbox, jax.ShapeDtypeStruct((n_out, ns, m, ns, m), g_canon.dtype))(
+                g_flat, g_flat, t_dev.row, t_dev.trs, t_dev.lsrc, t_dev.rsrc, t_dev.mph, t_dev.nph,
+                t_dev.spin, jnp.asarray(kout_np), v_r,
+                conj_src=np.int64(1), x0=np.int64(0), bx=np.int64(0), xs=np.int64(0), xn=np.int64(0), **attrs)
+            return u.reshape(n_out, 1, 1, m, m) if ns == 1 else jnp.transpose(u, (0, 1, 3, 2, 4))
+
+        return _rocm_m7
+
+    conv_local = make_local_kconv_klead(mesh, kg, norm="ortho", mult=1.0)
+    rows_np = np.asarray(rows, dtype=np.int32)
+
+    def _xla_m7(g_canon, v_r, t_dev):
+        n_par, m = int(g_canon.shape[0]), int(g_canon.shape[-1])
+        g_flat = (g_canon.reshape(n_par, m, m) if ns == 1
+                  else jnp.transpose(g_canon, (0, 3, 1, 4, 2)).reshape(n_par, m * ns, m * ns))
+        o = apply_unfold_load_tables_local(g_flat, jnp.conj(g_flat), t_dev, spin_host)
+        u = jnp.take(conv_local(jnp.transpose(o, (0, 2, 1, 4, 3)), v_r), jnp.asarray(rows_np), axis=0)
+        return u.reshape(n_out, 1, 1, m, m) if ns == 1 else jnp.transpose(u, (0, 1, 3, 2, 4))
+
+    return _xla_m7
+
+
+def _kconv_plan_cached(problem: RefineProblem, tbl: IBZKTable | None, mesh, plan: _WindowPlan,
+                       ns: int, m_pad: int, n_pr: int, orbit_grad: bool, gq_ok: bool,
+                       budget: int | None = None):
+    """1-slot cached Mode 1 + Mode 7 host/device plan ``(kc_dev, kc_static)`` or ``None``."""
+    is_ibz = tbl is not None
+    bud = _rank_hbm_budget_bytes(mesh) if budget is None else int(budget)
+    refs = (tbl, problem.kq, problem.kpts)
+    key = tuple(id(r) for r in refs) + (mesh, plan, int(ns), int(m_pad), int(n_pr), bool(orbit_grad), bool(gq_ok), bud)
+    hit = _KCONV_CACHE.get(key)
+    if hit is not None and all(a is b for a, b in zip(hit[0], refs)):
+        return hit[1]
+
+    kq_np = np.asarray(problem.kq, dtype=np.int32)
+    kpts_np = np.asarray(problem.kpts, dtype=np.float64)
+    grid_info = _detect_regular_kgrid(kpts_np, kq_np)
+    if grid_info is None:
+        return None
+    kgrid, k_from_c, c_from_k, q_c_rows_raw = grid_info
+    nk = int(kpts_np.shape[0])
+    n_q = int(kq_np.shape[0])
+
+    from contextlib import nullcontext
+    from ffi.common import ffi_loader
+    from ffi.fft import (
+        HOST_KCONV_KLEAD_TARGET, kconv_backend, make_fused_conv_kparent,
+        make_local_kfft_klead, rocm_parent_target, xla_reference,
+    )
+    try:
+        backend = kconv_backend(mesh, kgrid)
+        if max(kgrid) > 64:
+            return None
+    except ValueError:
+        return None
+    use_cpu_xla = (backend == "plan") and (not ffi_loader.probe_target(HOST_KCONV_KLEAD_TARGET, "cpu")[0])
+
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    sel = np.concatenate([np.arange(n_q), np.zeros((-n_q) % n_dev, np.int64)])
+    kq_sel = kq_np[sel]
+    q_c_rows_pad = q_c_rows_raw[sel].astype(np.int32)
+    nq_pad = int(sel.size)
+    rep = NamedSharding(mesh, PartitionSpec())
+    by_q = NamedSharding(mesh, PartitionSpec(axes))
+
+    if is_ibz:
+        if (not gq_ok) or (not orbit_grad) or (tbl.k_perm_grp is None) or (tbl.grp_to_uniq is None):
+            return None
+        k_perm = np.asarray(tbl.k_perm_grp, dtype=np.int32)
+        grp_u = np.asarray(tbl.grp_to_uniq, dtype=np.int32)
+        grp_tr = np.asarray(tbl.trs_grp, dtype=bool)
+        n_grp = int(k_perm.shape[0])
+        kg_arr = np.asarray(kgrid, dtype=np.int64)
+        # Map every (q_j, g) -> image q_c in C-order and verify disjoint stars across real q's
+        q_vecs_pad = np.zeros((nq_pad, 3), dtype=np.float64)
+        g_lists: list[list[int]] = []
+        star_lists: list[list[tuple[int, int]]] = []
+        seen_real_q: set[int] = set()
+        for j in range(nq_pad):
+            kq_r = kq_sel[j]
+            qv = kpts_np[int(kq_r[0])] - kpts_np[0]
+            dk = (kpts_np[kq_r] - kpts_np) - qv[None, :]
+            if float(np.max(np.abs(dk - np.rint(dk)))) > 1e-8:
+                return None
+            q_vecs_pad[j] = qv
+            q_self = int(q_c_rows_pad[j])
+            gq_ops: list[int] = []
+            star_map: dict[int, int] = {}
+            for g in range(n_grp):
+                k1 = int(k_perm[g, 0])
+                kp1 = int(k_perm[g, int(kq_r[0])])
+                dq = np.mod(kpts_np[kp1] - kpts_np[k1], 1.0) * kg_arr.astype(np.float64)
+                qn = np.rint(dq).astype(np.int64)
+                if float(np.max(np.abs(dq - qn))) > 1e-5:
+                    return None
+                qn = qn % kg_arr
+                qc_img = int((qn[0] * kgrid[1] + qn[1]) * kgrid[2] + qn[2])
+                if qc_img == q_self:
+                    if not np.array_equal(k_perm[g, kq_r], kq_r[k_perm[g]]):
+                        return None
+                    gq_ops.append(g)
+                if qc_img not in star_map:
+                    star_map[qc_img] = g
+            if (not gq_ops) or (len(gq_ops) * len(star_map) != n_grp):
+                return None
+            if j < n_q:
+                if any(qc in seen_real_q for qc in star_map):
+                    return None
+                seen_real_q.update(star_map.keys())
+            g_lists.append(gq_ops)
+            star_lists.append(list(star_map.items()))
+
+        max_g = max(len(gl) for gl in g_lists)
+        max_star = max(len(sl) for sl in star_lists)
+        n_g_arr = np.array([len(gl) for gl in g_lists], dtype=np.int32)
+        g_uniq_arr = np.zeros((nq_pad, max_g), dtype=np.int32)
+        g_trs_arr = np.zeros((nq_pad, max_g), dtype=bool)
+        star_len_arr = np.array([len(sl) for sl in star_lists], dtype=np.int32)
+        star_qc_arr = np.zeros((nq_pad, max_star), dtype=np.int32)
+        star_u_arr = np.zeros((nq_pad, max_star), dtype=np.int32)
+        star_tr_arr = np.zeros((nq_pad, max_star), dtype=bool)
+        for j in range(nq_pad):
+            gl = g_lists[j]
+            g_uniq_arr[j, :len(gl)] = grp_u[gl]
+            g_trs_arr[j, :len(gl)] = grp_tr[gl]
+            for t, (qc_img, g_rep) in enumerate(star_lists[j]):
+                star_qc_arr[j, t] = qc_img
+                star_u_arr[j, t] = grp_u[g_rep]
+                star_tr_arr[j, t] = grp_tr[g_rep]
+
+        irr_c = np.ascontiguousarray(tbl.k_to_ibz[k_from_c], dtype=np.int32)
+        sym_c = np.ascontiguousarray(tbl.k_to_uniq[k_from_c], dtype=np.int32)
+        trs_c = np.ascontiguousarray(tbl.is_trs[k_from_c], dtype=np.int32)
+        k_par_c = np.ascontiguousarray(kpts_np[tbl.parent_k], dtype=np.float64)
+        d_spin_c = np.ascontiguousarray(tbl.D_spin[k_from_c], dtype=np.complex128)
+        coef_c = np.ascontiguousarray(
+            np.einsum("kac,kbe->kabce", d_spin_c, np.conj(d_spin_c)).reshape(nk, ns * ns, ns * ns),
+            dtype=np.complex128)
+        store_rows = np.ascontiguousarray(c_from_k[tbl.parent_k], dtype=np.int32)
+        star_mult_p = np.ascontiguousarray(np.bincount(tbl.k_to_ibz, minlength=tbl.nk_ibz), dtype=np.float64)
+        use_lr_reynolds = bool(
+            int(n_pr) <= 128
+            and 2 * int(max_g) * int(m_pad) * int(n_pr) * 16 <= int(0.05 * int(bud))
+        )
+        kc_q_sh = tuple(device_put_process_local(np.ascontiguousarray(a), by_q) for a in (
+            q_c_rows_pad, q_vecs_pad, n_g_arr, g_uniq_arr, g_trs_arr,
+            star_len_arr, star_qc_arr, star_u_arr, star_tr_arr,
+        ))
+        kc_rep_d = tuple(device_put_process_local(np.ascontiguousarray(a), rep) for a in (
+            irr_c, sym_c, trs_c, k_par_c, d_spin_c, coef_c, star_mult_p,
+            k_from_c.astype(np.int32), c_from_k.astype(np.int32),
+            np.ascontiguousarray(tbl.R_uniq, dtype=np.float64),
+            np.ascontiguousarray(tbl.tau_uniq, dtype=np.float64),
+        ))
+        n_par = int(tbl.nk_ibz)
+    else:
+        irr_c = np.ascontiguousarray(k_from_c, dtype=np.int32)
+        sym_c = np.zeros(nk, dtype=np.int32)
+        trs_c = np.zeros(nk, dtype=np.int32)
+        k_par_c = np.zeros((nk, 3), dtype=np.float64)
+        d_spin_c = np.broadcast_to(np.eye(ns, dtype=np.complex128), (nk, ns, ns)).copy()
+        coef_c = np.broadcast_to(np.eye(ns * ns, dtype=np.complex128), (nk, ns * ns, ns * ns)).copy()
+        store_rows = np.arange(nk, dtype=np.int32)
+        star_mult_p = np.ones(nk, dtype=np.float64)
+        use_lr_reynolds = False
+        kc_q_sh = (device_put_process_local(np.ascontiguousarray(q_c_rows_pad), by_q),)
+        kc_rep_d = tuple(device_put_process_local(np.ascontiguousarray(a), rep) for a in (
+            irr_c, sym_c, trs_c, k_par_c, d_spin_c, coef_c, star_mult_p,
+            k_from_c.astype(np.int32), c_from_k.astype(np.int32),
+        ))
+        n_par = nk
+
+    is_rocm = (backend != "mathdx") and (rocm_parent_target(mesh, kgrid, ns) is not None)
+    pl_id = np.arange(ns, dtype=np.int32)
+    ph_id = np.ones(ns, dtype=np.complex128)
+    eq_lr = (plan.idx_r == plan.idx_l) and (not is_rocm)
+    eq_lo = (plan.idx_o == plan.idx_l) and (not is_rocm)
+    q_sel_kw = None if is_rocm else q_c_rows_raw
+    with (xla_reference() if use_cpu_xla else nullcontext()):
+        pair_lr = make_fused_conv_kparent(
+            mesh, kgrid, ns, (m_pad, m_pad),
+            perm_l=pl_id, phase_l=ph_id, perm_r=pl_id, phase_r=ph_id,
+            centroid_major=True, close_conj=False, equal_windows=eq_lr, q_sel=q_sel_kw)
+        if plan.idx_o < 0 or plan.idx_o == plan.idx_r:
+            pair_lo = None
+        elif eq_lo == eq_lr:
+            pair_lo = pair_lr
+        else:
+            pair_lo = make_fused_conv_kparent(
+                mesh, kgrid, ns, (m_pad, m_pad),
+                perm_l=pl_id, phase_l=ph_id, perm_r=pl_id, phase_r=ph_id,
+                centroid_major=True, close_conj=False, equal_windows=eq_lo, q_sel=q_sel_kw)
+
+        kfft_ifft_fwd = make_local_kfft_klead(mesh, kgrid, kind="ifftn", norm="forward")
+        m7_fn = _make_local_mode7_fn(mesh, kgrid, ns, store_rows, d_spin_c, is_ibz)
+
+    kc_static = (
+        kgrid, int(nk), int(n_par), bool(is_ibz), bool(use_lr_reynolds),
+        pair_lr, pair_lo, kfft_ifft_fwd, m7_fn,
+    )
+    entry = ((kc_q_sh, kc_rep_d), kc_static)
+    _KCONV_CACHE.clear()
+    _KCONV_CACHE[key] = (refs, entry)
+    return entry
+
+
+def _reynolds_low_rank(a_q, u_q, q_tr_q, wx_q, q_vec, n_g_q, g_uniq_q, g_trs_q, perm_u, l_wrap_u, valid, idx):
+    """Low-rank ``O(|G_q| M P + M^2 |G_q| P)`` Reynolds projection of ``(Q, Q_D)`` over ``G_q``."""
+    m, npr = int(a_q.shape[0]), int(a_q.shape[1])
+    max_g = int(g_uniq_q.shape[0])
+    i_arr = jnp.arange(max_g, dtype=jnp.int32)
+
+    def one_g(a):
+        i, s, tr = a
+        pg = perm_u[s]
+        msk = (i < n_g_q).astype(jnp.float64)
+        sign = jnp.where(tr, -1.0, 1.0)
+        ph = jnp.exp((2j * jnp.pi) * (sign * jnp.einsum("mi,i->m", l_wrap_u[s], q_vec))) * msk
+        ag = jnp.take(a_q, pg, axis=0, mode="clip")
+        ug = jnp.take(u_q, pg, axis=0, mode="clip")
+        ag = jnp.where(tr, jnp.conj(ag), ag) * ph[:, None]
+        ug = jnp.where(tr, jnp.conj(ug), ug) * ph[:, None]
+        return ag, ug
+
+    a_all, u_all = jax.vmap(one_g)((i_arr, g_uniq_q, g_trs_q))              # (max_g, M, P)
+    a_mat = jnp.swapaxes(a_all, 0, 1).reshape(m, max_g * npr)
+    u_mat = jnp.swapaxes(u_all, 0, 1).reshape(m, max_g * npr)
+    inv_ng = 1.0 / jnp.maximum(n_g_q.astype(jnp.float64), 1.0)
+    au = _pin_rm(jnp.concatenate([a_mat, u_mat], axis=0) @ jnp.conj(a_mat).T) * inv_ng
+    aa_bar, ua_bar = au[:m], au[m:]
+    q0_bar = ua_bar + jnp.conj(ua_bar.T)
+    q_tr_eff = jnp.where(n_g_q > 0, q_tr_q, 0.0) if max_g > 0 else jnp.zeros_like(q_tr_q)
+    q_diag = jnp.where(valid, q_tr_eff, 0.0) if valid is not None else jnp.full((m,), q_tr_eff)
+    q_bar = q0_bar.at[idx, idx].add(q_diag)
+    qd_bar = (-wx_q) * aa_bar
+    return q_bar, qd_bar
+
+
+def _kconv_mode1_forward(g_loc, plan: _WindowPlan, ns: int, m: int, perm_u, l_wrap_u, kc_pack, kc_static):
+    """Exact Mode 1 forward ``(G_q, G_D)`` of shape ``(nq_loc, M, M)`` each from parent/full Grams."""
+    kc_q_sh, kc_rep_d = kc_pack
+    _, _, n_par, is_ibz, _, pair_lr, pair_lo, _, _ = kc_static
+    q_c_rows_loc = kc_q_sh[0]
+    irr_c, sym_c, trs_c, k_par_c, _, coef_c = kc_rep_d[:6]
+    if is_ibz:
+        left_p = right_p = perm_u
+        l_arr = r_arr = l_wrap_u
+    else:
+        left_p = right_p = jnp.arange(m, dtype=jnp.int32)[None, :]
+        l_arr = r_arr = jnp.zeros((1, m, 3), jnp.float64)
+    tables = (irr_c, sym_c, left_p, right_p, l_arr, r_arr, k_par_c, trs_c, coef_c, coef_c)
+    to_m1 = (lambda g4: g4.reshape(n_par, 1, m, 1, m)) if ns == 1 else (lambda g4: jnp.transpose(g4, (0, 1, 3, 2, 4)))
+    d_l = to_m1(g_loc[:, plan.idx_l])
+    d_r = d_l if plan.idx_r == plan.idx_l else to_m1(g_loc[:, plan.idx_r])
+    g_q = jnp.conj(pair_lr(d_l, d_r, tables, q_rows=q_c_rows_loc))
+    if plan.idx_o < 0:
+        gd_q = jnp.zeros_like(g_q)
+    elif plan.idx_o == plan.idx_r:
+        gd_q = g_q
+    else:
+        d_o = d_l if plan.idx_o == plan.idx_l else to_m1(g_loc[:, plan.idx_o])
+        gd_q = jnp.conj(pair_lo(d_l, d_o, tables, q_rows=q_c_rows_loc))
+    return g_q, gd_q
+
+
+def _kconv_mode7_backward(g_loc, plan: _WindowPlan, ns: int, m: int, qqd_or_factors, w_loc, wx,
+                          perm_u, l_wrap_u, perm_k, phase_k, kc_pack, kc_static, m_logical=None):
+    """Exact Mode 7 (IBZ) / Mode 2 (full-BZ) Gram adjoint -> ``bg_tot (n_out, n_u, ns, ns, M, M)``."""
+    from symmetry_maps import UnfoldLoadTables
+
+    kc_q_sh, kc_rep_d = kc_pack
+    _, nk, n_par, is_ibz, use_lr_reynolds, _, _, kfft_ifft_fwd, m7_fn = kc_static
+    irr_c, _, trs_c, _, d_spin_c, _, star_mult_p, k_from_c, c_from_k = kc_rep_d[:9]
+    need_d = plan.idx_o >= 0
+    z_q = jnp.zeros((nk, m, m), g_loc.dtype)
+    z_qt = (z_q, z_q) if need_d else (z_q,)
+
+    if is_ibz:
+        _, q_vecs_l, n_g_l, g_uniq_l, g_trs_l, star_len_l, star_qc_l, star_u_l, star_tr_l = kc_q_sh
+        idx = jnp.arange(m, dtype=jnp.int32)
+        valid = (idx < m_logical) if m_logical is not None else None
+
+        def _scatter_q(qt_acc, qa):
+            if use_lr_reynolds:
+                a_q, u_q, qtr_q, w_q, qv, ng_q, gu_q, gt_q, sl_q, sqc_q, su_q, str_q = qa
+                qb, qdb = _reynolds_low_rank(
+                    a_q, u_q, qtr_q, w_q * wx, qv, ng_q, gu_q, gt_q, perm_u, l_wrap_u, valid, idx)
+                q2_bar = jnp.stack([qb, qdb], axis=0) if need_d else qb[None]
+            else:
+                qqd_q, qv, ng_q, gu_q, gt_q, sl_q, sqc_q, su_q, str_q = qa
+                q2_in = qqd_q if need_d else qqd_q[0:1]
+                inv_ng = 1.0 / jnp.maximum(ng_q.astype(jnp.float64), 1.0)
+                q2_bar = _reynolds_forward(q2_in, qv, ng_q, gu_q, gt_q, perm_u, l_wrap_u) * inv_ng
+            q2_bar = q2_bar / jnp.maximum(sl_q.astype(jnp.float64), 1.0)
+
+            def _star_step(t, acc):
+                qc = sqc_q[t]
+                s = su_q[t]
+                tr = str_q[t]
+                pg = perm_u[s]
+                sign = jnp.where(tr, -1.0, 1.0)
+                ph = jnp.exp((2j * jnp.pi) * (sign * jnp.einsum("mi,i->m", l_wrap_u[s], qv)))
+                val = jnp.take(jnp.take(q2_bar, pg, axis=-2, mode="clip"), pg, axis=-1, mode="clip")
+                val = jnp.where(tr, jnp.conj(val), val) * (ph[None, :, None] * jnp.conj(ph)[None, None, :])
+                cur0 = lax.dynamic_slice_in_dim(acc[0], qc, 1, axis=0)
+                nxt0 = lax.dynamic_update_slice_in_dim(acc[0], (cur0 + val[0:1]).astype(acc[0].dtype), qc, axis=0)
+                if not need_d:
+                    return (nxt0,)
+                cur1 = lax.dynamic_slice_in_dim(acc[1], qc, 1, axis=0)
+                nxt1 = lax.dynamic_update_slice_in_dim(acc[1], (cur1 + val[1:2]).astype(acc[1].dtype), qc, axis=0)
+                return (nxt0, nxt1)
+
+            return lax.fori_loop(0, sl_q, _star_step, qt_acc), None
+
+        if use_lr_reynolds:
+            a_all, u_all, qtr_all = qqd_or_factors
+            scan_in = (a_all, u_all, qtr_all, w_loc, q_vecs_l, n_g_l, g_uniq_l, g_trs_l,
+                       star_len_l, star_qc_l, star_u_l, star_tr_l)
+        else:
+            scan_in = (qqd_or_factors, q_vecs_l, n_g_l, g_uniq_l, g_trs_l,
+                       star_len_l, star_qc_l, star_u_l, star_tr_l)
+        q_tildes, _ = lax.scan(_scatter_q, z_qt, scan_in)
+        perm_c = perm_k[k_from_c]
+        phase_c = phase_k[k_from_c]
+        mph = jnp.repeat(phase_c, ns, axis=1)
+        lsrc = (perm_c[:, :, None] * ns + jnp.arange(ns, dtype=jnp.int32)[None, None, :]).reshape(nk, m * ns)
+        t_dev = UnfoldLoadTables(
+            row=irr_c, trs=trs_c, lsrc=lsrc, rsrc=lsrc, mph=mph, nph=jnp.conj(mph),
+            spin=d_spin_c, n_parent=n_par, mesh_shape=(1, 1), conj_trs=0, spin_r=d_spin_c)
+        g_in = g_loc
+    else:
+        q_c_rows_loc = kc_q_sh[0]
+        qt0 = z_q.at[q_c_rows_loc].add(qqd_or_factors[:, 0])
+        q_tildes = (qt0, z_q.at[q_c_rows_loc].add(qqd_or_factors[:, 1])) if need_d else (qt0,)
+        t_dev = None
+        g_in = g_loc[k_from_c]
+
+    w_r = kfft_ifft_fwd(q_tildes[0])
+    wd_r = kfft_ifft_fwd(q_tildes[1]) if need_d else None
+
+    g_l = g_in[:, plan.idx_l]
+    g_r = g_in[:, plan.idx_r]
+    g_o = g_in[:, plan.idx_o] if need_d else None
+    if plan.n_u == 1:
+        v_tot = (2.0 * jnp.real(w_r) if not need_d else 2.0 * jnp.real(w_r + wd_r)).astype(w_r.dtype)
+        bg = m7_fn(g_l, v_tot, t_dev)[:, None]
+    elif plan.idx_r == plan.idx_l:
+        b_0 = m7_fn(g_l, (2.0 * jnp.real(w_r)).astype(w_r.dtype), t_dev) + m7_fn(g_o, jnp.conj(wd_r), t_dev)
+        b_1 = m7_fn(g_l, wd_r, t_dev)
+        bg = jnp.stack([b_0, b_1], axis=1)
+    elif not need_d:
+        b_l = m7_fn(g_r, jnp.conj(w_r), t_dev)
+        b_r = m7_fn(g_l, w_r, t_dev)
+        bg = jnp.stack([b_l, b_r], axis=1)
+    elif plan.idx_o == plan.idx_r:
+        w_sum = w_r + wd_r
+        b_l = m7_fn(g_r, jnp.conj(w_sum), t_dev)
+        b_r = m7_fn(g_l, w_sum, t_dev)
+        bg = jnp.stack([b_l, b_r], axis=1)
+    elif plan.idx_o == plan.idx_l:
+        b_l = m7_fn(g_r, jnp.conj(w_r), t_dev) + m7_fn(g_l, (2.0 * jnp.real(wd_r)).astype(wd_r.dtype), t_dev)
+        b_r = m7_fn(g_l, w_r, t_dev)
+        bg = jnp.stack([b_l, b_r], axis=1)
+    else:
+        b_l = m7_fn(g_r, jnp.conj(w_r), t_dev) + m7_fn(g_o, jnp.conj(wd_r), t_dev)
+        b_r = m7_fn(g_l, w_r, t_dev)
+        b_o = m7_fn(g_l, wd_r, t_dev)
+        bg = jnp.stack([b_l, b_r, b_o], axis=1)
+
+    if is_ibz:
+        return bg * star_mult_p[:, None, None, None, None, None]
+    return bg[c_from_k]
+
+
+def _choose_shard_mode(shard_mode_req: str, n_dev: int, n_q: int, nk: int, psi_bytes: int, budget: int,
+                       ng: int = 0) -> str:
+    del ng
     if n_dev <= 1:
         return "q"
+    if shard_mode_req in ("q", "k"):
+        return shard_mode_req
     fits_psi = psi_bytes <= int(_PSI_G_HBM_FRACTION * budget)
-    if not (n_q >= n_dev and fits_psi):
-        return "k"
-    if jax.process_count() == 1 and nk >= n_dev and psi_bytes >= _K_SHARD_NVLINK_MIN_BYTES:
-        return "k"
-    return "q"
+    want_shard = (not (n_q >= n_dev and fits_psi)) or (
+        nk >= n_dev and psi_bytes >= _K_SHARD_NVLINK_MIN_BYTES
+    )
+    return "k" if want_shard else "q"
 
 
 def _pad0_np(a: np.ndarray, pad: int) -> np.ndarray:
@@ -1802,16 +3235,15 @@ def k_minus_q(kq) -> np.ndarray:
 
 # ── Strict 1-slot device caches & compiled mesh programs ──────────────────────────────────────────────────────────
 _PROGRAMS: dict = {}
+_BAND_CAPS_PROGRAMS: dict = {}
 _PSI_SHAPE_CACHE: dict = {}  # 1-slot: id(read_psi_G) -> (read_psi_G, (n_band, n_s, n_G))
 _RESIDENT: dict = {}         # 1-slot: (id(read_psi_G), mesh) -> (read_psi_G, (psi, miller, live, kpts), g_bounds, shape)
-_RESIDENT_K: dict = {}     # 1-slot: (id(read_psi_G), mesh, nk_pad) -> (read_psi_G, k-sharded psi_pack)
-_NUFFT_FULL: dict = {}     # 1-slot: (id(read_psi_G), mesh, mode, w, sigma) -> (read_psi_G, nufft_pack)
+_RESIDENT_K: dict = {}     # 1-slot: (id(read_psi_G), mesh, nk_pad) -> (read_psi_G, k-sharded psi_pack, g_bounds, shape)
 _Q_SIDE: dict = {}         # 1-slot: (ids, mesh) -> (refs, (kq_d, kinv_d, kq_t_d, kinv_t_d, c_kf_d, w_d, n_q))
 _IBZ_TBL_CACHE: dict = {}  # 1-slot: (id(read_psi_G), left, right, n_occ, tol) -> (read_psi_G, IBZKTable | None)
-_IBZ_PSI_CACHE: dict = {}  # 1-slot: (id(read_psi_G), mesh, use_nufft, w, sigma) -> (read_psi_G, psi_ibz, meta_dev)
+_IBZ_PSI_CACHE: dict = {}  # 1-slot: (id(read_psi_G), mesh, shard_ng) -> (read_psi_G, psi_ibz, meta_dev)
 _IBZ_Q_CACHE: dict = {}    # 1-slot: (id(c), id(kq), id(tbl), mesh) -> (refs, c_rot_d)
-_IBZ_PERM_CACHE: dict = {} # 1-slot: (id(tbl), mesh, m_pad) -> (tbl, perm_u_np, (perm_k_d, inv_perm_k_d))
-_GN_KERNELS: dict = {}
+_IBZ_PERM_CACHE: dict = {} # 1-slot: (id(tbl), mesh, m_pad) -> (tbl, perm_u_np, (pk, ipk), (pu, gq_ok))
 
 
 def _load_psi_indices(read_psi_G, idx_np: np.ndarray, nk: int, shape, mesh, spec: PartitionSpec):
@@ -1819,11 +3251,79 @@ def _load_psi_indices(read_psi_G, idx_np: np.ndarray, nk: int, shape, mesh, spec
     shape_t = tuple(int(a) for a in shape)
     sds = jax.ShapeDtypeStruct(shape_t, jnp.complex128)
     zero_k = np.zeros(shape_t, dtype=np.complex128)
-    fetch = lambda k: (np.asarray(read_psi_G(int(k)), dtype=np.complex128) if int(k) < nk else zero_k)
+    local_cache: dict[int, np.ndarray] = {}
+
+    def fetch(k):
+        ki = int(k)
+        if ki >= nk:
+            return zero_k
+        arr = local_cache.get(ki)
+        if arr is None:
+            arr = np.asarray(read_psi_G(ki), dtype=np.complex128)
+            local_cache[ki] = arr
+        return arr
+
     idx_d = device_put_process_local(np.asarray(idx_np, dtype=np.int32), NamedSharding(mesh, spec))
-    return jax.jit(shard_map(
+    out = jax.jit(shard_map(
         lambda ks_loc: lax.map(lambda k: io_callback(fetch, sds, k, ordered=False), ks_loc),
         mesh=mesh, in_specs=(spec,), out_specs=spec, check_vma=False))(idx_d)
+    local_cache.clear()
+    return out
+
+
+def _load_psi_indices_ng_sharded(read_psi_G, idx_np: np.ndarray, nk: int, shape, mesh):
+    """Pull IBZ parent ``psi(G)`` sharded along plane-wave axis ``ng`` across all devices of ``mesh``."""
+    nb, ns, ng = (int(a) for a in shape)
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    ng_pad = -(-ng // n_dev) * n_dev
+    ng_loc = ng_pad // n_dev
+    sds_loc = jax.ShapeDtypeStruct((nb, ns, ng_loc), jnp.complex128)
+    zero_loc = np.zeros((nb, ns, ng_loc), dtype=np.complex128)
+    local_cache: dict[int, np.ndarray] = {}
+
+    slice_fn = getattr(read_psi_G, "read_slice", None)
+    if slice_fn is not None:
+        def fetch_slice(k, r):
+            ki, ri = int(k), int(r)
+            g0 = ri * ng_loc
+            g1 = g0 + ng_loc
+            if ki >= nk or g0 >= ng:
+                return zero_loc
+            sub = np.asarray(slice_fn(ki, g0, min(g1, ng)), dtype=np.complex128)
+            if sub.shape[2] == ng_loc:
+                return np.ascontiguousarray(sub)
+            out_s = np.zeros((nb, ns, ng_loc), dtype=np.complex128)
+            out_s[:, :, :sub.shape[2]] = sub
+            return out_s
+    else:
+        def fetch_slice(k, r):
+            ki, ri = int(k), int(r)
+            g0 = ri * ng_loc
+            g1 = g0 + ng_loc
+            if ki >= nk or g0 >= ng:
+                return zero_loc
+            arr = local_cache.get(ki)
+            if arr is None:
+                arr = np.asarray(read_psi_G(ki), dtype=np.complex128)
+                local_cache[ki] = arr
+            if g1 <= ng:
+                return np.ascontiguousarray(arr[:, :, g0:g1])
+            out_s = np.zeros((nb, ns, ng_loc), dtype=np.complex128)
+            out_s[:, :, :ng - g0] = arr[:, :, g0:ng]
+            return out_s
+
+    idx_d = device_put_process_local(np.asarray(idx_np, dtype=np.int32), NamedSharding(mesh, PartitionSpec()))
+    out_spec = PartitionSpec(None, None, None, axes)
+
+    def _load_body(ks_rep):
+        r_idx, _ = _rank_index_and_size(axes)
+        return lax.map(lambda k: io_callback(fetch_slice, sds_loc, k, r_idx, ordered=False), ks_rep)
+
+    out = jax.jit(shard_map(
+        _load_body, mesh=mesh, in_specs=(PartitionSpec(),), out_specs=out_spec, check_vma=False))(idx_d)
+    local_cache.clear()
+    return out
 
 
 def load_psi_resident(read_psi_G, n_k: int, shape, mesh):
@@ -1838,6 +3338,12 @@ def _psi_shape_cached(problem: RefineProblem) -> tuple[int, int, int]:
     hit = _PSI_SHAPE_CACHE.get(key)
     if hit is not None and hit[0] is fn:
         return hit[1]
+    preset = getattr(fn, "psi_shape", None)
+    if preset is not None:
+        shape = tuple(int(a) for a in preset)
+        _PSI_SHAPE_CACHE.clear()
+        _PSI_SHAPE_CACHE[key] = (fn, shape)
+        return shape
     for cache in (_RESIDENT, _RESIDENT_K):
         for entry in cache.values():
             if entry[0] is fn:
@@ -1851,10 +3357,399 @@ def _psi_shape_cached(problem: RefineProblem) -> tuple[int, int, int]:
     return shape
 
 
+_STASH_RESHARD_CACHE: dict = {}
+_SKETCH_LOAD_CACHE: dict = {}
+
+
+def release_refine_caches() -> None:
+    """Release all module-level GPU/host refinement caches (objective, probes, and descent)."""
+    for cache in (
+        _RESIDENT, _RESIDENT_K, _IBZ_PSI_CACHE, _UB_CACHE, _UB_BUILD_KERNELS,
+        _KCONV_CACHE, _Q_SIDE, _IBZ_Q_CACHE, _IBZ_PERM_CACHE, _IBZ_TBL_CACHE,
+        _PSI_SHAPE_CACHE, _PROGRAMS, _BAND_CAPS_PROGRAMS,
+        _SKETCH_LOAD_CACHE, _STASH_RESHARD_CACHE,
+    ):
+        cache.clear()
+    pkg = __package__ or "centroid"
+    rp = sys.modules.get(f"{pkg}.refine_probes")
+    if rp is not None and hasattr(rp, "release_probe_caches"):
+        rp.release_probe_caches()
+    rd = sys.modules.get(f"{pkg}.refine_descent")
+    if rd is not None and hasattr(rd, "release_descent_caches"):
+        rd.release_descent_caches()
+
+
+def _get_exact_reshard_fn(mesh, mode: str, nk_logical: int, nb_p: int, nb_log: int,
+                          ns: int, ng: int, gpad: int, kpad: int):
+    """Bounded cache factory for band-to-(ng/k/full) reshard during collective WFN load."""
+    ekey = ("exact", mesh, mode, int(nk_logical), int(nb_p), int(nb_log), int(ns), int(ng))
+    fn = _SKETCH_LOAD_CACHE.get(ekey)
+    if fn is not None:
+        return fn
+    if len(_SKETCH_LOAD_CACHE) >= 8:
+        _SKETCH_LOAD_CACHE.clear()
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    sh_band_spec = PartitionSpec(None, axes, None, None) if n_dev > 1 else PartitionSpec()
+    out_spec = (PartitionSpec(None, None, None, axes) if mode == "ng"
+                else (PartitionSpec(axes, None, None, None) if mode == "k" else PartitionSpec()))
+    if n_dev <= 1:
+        out_spec = PartitionSpec()
+
+    def _reshard_exact(x):
+        if n_dev <= 1:
+            return x[:, :nb_log]
+        if mode == "ng":
+            xp = jnp.pad(x, ((0, 0), (0, 0), (0, 0), (0, gpad))) if gpad > 0 else x
+            return lax.all_to_all(xp, axes, split_axis=3, concat_axis=1, tiled=True)[:, :nb_log]
+        if mode == "k":
+            xp = jnp.pad(x, ((0, kpad), (0, 0), (0, 0), (0, 0))) if kpad > 0 else x
+            return lax.all_to_all(xp, axes, split_axis=0, concat_axis=1, tiled=True)[:, :nb_log]
+        return lax.all_gather(x, axes, axis=1, tiled=True)[:, :nb_log]
+
+    fn = jax.jit(shard_map(
+        _reshard_exact, mesh=mesh, in_specs=(sh_band_spec,), out_specs=out_spec, check_vma=False))
+    _SKETCH_LOAD_CACHE[ekey] = fn
+    return fn
+
+
+def _get_sketch_step_fn(mesh, mode: str, nk_logical: int, nb_p: int, ns: int, ng: int,
+                        r_v: int, gpad: int, kpad: int):
+    """Bounded cache factory for GPU FP64 real-matrix sketch + rank-ordered reduction."""
+    skey = ("sketch", mesh, mode, int(nk_logical), int(nb_p), int(ns), int(ng), int(r_v))
+    sfn = _SKETCH_LOAD_CACHE.get(skey)
+    if sfn is not None:
+        return sfn
+    if len(_SKETCH_LOAD_CACHE) >= 8:
+        _SKETCH_LOAD_CACHE.clear()
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    sh_band_spec = PartitionSpec(None, axes, None, None) if n_dev > 1 else PartitionSpec()
+    sh_s_spec = PartitionSpec(None, axes) if n_dev > 1 else PartitionSpec()
+    out_spec = (PartitionSpec(None, None, None, axes) if mode == "ng"
+                else (PartitionSpec(axes, None, None, None) if mode == "k" else PartitionSpec()))
+    if n_dev <= 1:
+        out_spec = PartitionSpec()
+
+    def _sketch_step(x_loc, s_loc, acc_loc):
+        pr = lax.dot_general(s_loc, jnp.real(x_loc), (((1,), (1,)), ((), ())))
+        pi = lax.dot_general(s_loc, jnp.imag(x_loc), (((1,), (1,)), ((), ())))
+        part = jnp.transpose(lax.complex(pr, pi), (1, 0, 2, 3))
+        if n_dev <= 1:
+            return acc_loc + part
+        if mode == "ng":
+            pp = jnp.pad(part, ((0, 0), (0, 0), (0, 0), (0, gpad))) if gpad > 0 else part
+            return acc_loc + ordered_psum_scatter(pp, axes, scatter_dimension=3, tiled=True)
+        if mode == "k":
+            pp = jnp.pad(part, ((0, kpad), (0, 0), (0, 0), (0, 0))) if kpad > 0 else part
+            return acc_loc + ordered_psum_scatter(pp, axes, scatter_dimension=0, tiled=True)
+        return acc_loc + ordered_psum(part, axes)
+
+    sfn = jax.jit(shard_map(
+        _sketch_step, mesh=mesh, in_specs=(sh_band_spec, sh_s_spec, out_spec),
+        out_specs=out_spec, check_vma=False))
+    _SKETCH_LOAD_CACHE[skey] = sfn
+    return sfn
+
+
+def _load_sketched_sharded_gpu(wfn, h0: int, h1: int, k_spec, nk_logical: int,
+                               l_top: int, s_vir: np.ndarray | None, mesh, mode: str):
+    """Collective ``WfnLoader.load`` + GPU FP64 real-matrix virtual-band sketch directly into host ``ng``/``k``/``full``.
+
+    Eliminates multi-rank redundant HDF5 reads and single-threaded CPU sketch GEMMs: every rank reads ``1/P`` of
+    each band chunk via collective ``phdf5`` / sharded eager load, computes its local partial sketch on GPU, and
+    exchanges via ``lax.all_to_all`` / ``ordered_psum_scatter`` directly into the process-local host output.
+    """
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    ns = int(wfn.nspinor)
+    ng = int(wfn.ngkmax)
+    nb_hull = int(h1) - int(h0)
+    r_v = int(s_vir.shape[0]) if s_vir is not None else 0
+    nb_eff = (int(l_top) + r_v) if s_vir is not None else nb_hull
+    exact_hi = (int(h0) + int(l_top)) if s_vir is not None else int(h1)
+    sh_band_spec = PartitionSpec(None, axes, None, None) if n_dev > 1 else PartitionSpec()
+    sh_s = NamedSharding(mesh, PartitionSpec(None, axes) if n_dev > 1 else PartitionSpec())
+    ng_pad = -(-ng // n_dev) * n_dev
+    ng_loc = ng_pad // n_dev
+    nk_pad = -(-int(nk_logical) // n_dev) * n_dev
+    nk_loc = nk_pad // n_dev
+    gpad = ng_pad - ng
+    kpad = nk_pad - int(nk_logical)
+    local_ords = sorted(i for i, d in enumerate(mesh.devices.flat) if d.process_index == jax.process_index())
+    if not local_ords:
+        local_ords = [0]
+
+    if mode == "ng":
+        out_spec = PartitionSpec(None, None, None, axes) if n_dev > 1 else PartitionSpec()
+        g_lo = local_ords[0] * ng_loc
+        g_hi = min(ng, (local_ords[-1] + 1) * ng_loc)
+        out = np.zeros((int(nk_logical), nb_eff, ns, max(0, g_hi - g_lo)), dtype=np.complex128)
+    elif mode == "k":
+        out_spec = PartitionSpec(axes, None, None, None) if n_dev > 1 else PartitionSpec()
+        local_ks = sorted({k for oi in local_ords for k in range(oi * nk_loc, min(int(nk_logical), (oi + 1) * nk_loc))})
+        out = {ki: np.zeros((nb_eff, ns, ng), dtype=np.complex128) for ki in local_ks}
+    else:
+        out_spec = PartitionSpec()
+        out = np.zeros((int(nk_logical), nb_eff, ns, ng), dtype=np.complex128)
+
+    per_band_bytes = max(1, int(nk_logical) * ns * ng * 16)
+    b_per_dev = max(1, (512 << 20) // per_band_bytes)
+    b_chunk = max(n_dev, b_per_dev * n_dev)
+
+    def _copy_out_block(arr, b_dst0: int, b_dst1: int):
+        nb_take = b_dst1 - b_dst0
+        if mode == "ng":
+            for sh in arr.addressable_shards:
+                s_idx = sh.index[3]
+                s0 = 0 if s_idx.start is None else int(s_idx.start)
+                s1 = min(ng, ng_pad if s_idx.stop is None else int(s_idx.stop))
+                if s1 > s0:
+                    out[:, b_dst0:b_dst1, :, s0 - g_lo:s1 - g_lo] = np.asarray(sh.data)[:, :nb_take, :, :s1 - s0]
+        elif mode == "k":
+            for sh in arr.addressable_shards:
+                k_idx = sh.index[0]
+                k0 = 0 if k_idx.start is None else int(k_idx.start)
+                k1 = min(int(nk_logical), nk_pad if k_idx.stop is None else int(k_idx.stop))
+                if k1 > k0:
+                    host_sh = np.asarray(sh.data)
+                    for ki in range(k0, k1):
+                        if ki in out:
+                            out[ki][b_dst0:b_dst1] = host_sh[ki - k0, :nb_take]
+        else:
+            out[:, b_dst0:b_dst1] = np.asarray(arr.addressable_data(0))[:, :nb_take]
+
+    for b0 in range(int(h0), exact_hi, b_chunk):
+        b1 = min(b0 + b_chunk, exact_hi)
+        nb_log = b1 - b0
+        slab = wfn.load(bands=(b0, b1), k=k_spec, sharding=sh_band_spec)
+        fn = _get_exact_reshard_fn(mesh, mode, int(nk_logical), int(slab.shape[1]), nb_log, ns, ng, gpad, kpad)
+        arr_e = fn(slab)
+        slab.delete()
+        _copy_out_block(arr_e, b0 - int(h0), b1 - int(h0))
+        arr_e.delete()
+
+    if s_vir is not None and exact_hi < int(h1):
+        out_sh = NamedSharding(mesh, out_spec)
+        acc_shape = ((int(nk_logical), r_v, ns, ng_pad) if mode == "ng"
+                     else ((nk_pad, r_v, ns, ng) if mode == "k" else (int(nk_logical), r_v, ns, ng)))
+        acc = jax.jit(lambda: jnp.zeros(acc_shape, jnp.complex128), out_shardings=out_sh)()
+        for b0 in range(exact_hi, int(h1), b_chunk):
+            b1 = min(b0 + b_chunk, int(h1))
+            nb_log = b1 - b0
+            slab = wfn.load(bands=(b0, b1), k=k_spec, sharding=sh_band_spec)
+            nb_p = int(slab.shape[1])
+            s_ch = s_vir[:, b0 - exact_hi:b1 - exact_hi]
+            if nb_p > nb_log:
+                s_ch = np.pad(s_ch, ((0, 0), (0, nb_p - nb_log)))
+            s_d = device_put_process_local(np.ascontiguousarray(s_ch, dtype=np.float64), sh_s)
+            sfn = _get_sketch_step_fn(mesh, mode, int(nk_logical), nb_p, ns, ng, r_v, gpad, kpad)
+            acc = sfn(slab, s_d, acc)
+            slab.delete()
+            s_d.delete()
+        _copy_out_block(acc, int(l_top), nb_eff)
+        acc.delete()
+
+    return (out, g_lo, g_hi) if mode == "ng" else out
+
+
+def _reshard_stash_to_local_host(stash: dict, h0: int, h1: int, mesh, target_kind: str, *,
+                                  parent_slots=None):
+    """Redistribute a band-sharded ``sampling_metric`` host stash into process-local ``full``, ``k``, or ``ng`` slices.
+
+    Supports selecting an arbitrary parent subset/order via ``parent_slots`` (e.g. under ``downsample_k=True``)
+    and keeps peak HBM/host RAM strictly ``O(WFN / P)`` on multi-process runs without replicating ``k``-sharded chunks.
+    """
+    n_parents = int(len(stash["parents"]))
+    slots = (np.arange(n_parents, dtype=np.int64) if parent_slots is None
+             else np.asarray(parent_slots, dtype=np.int64).reshape(-1))
+    n_out = int(slots.size)
+    ns = int(stash["nspinor"])
+    ng = int(stash["ngkmax"])
+    nb_hull = int(h1) - int(h0)
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    band_spec = PartitionSpec(None, axes, None, None) if n_dev > 1 else PartitionSpec()
+    band_sh = NamedSharding(mesh, band_spec)
+    chunks = stash["chunks"]
+    shards_map = stash["shards"]
+
+    def _chunk_sel(c0: int, c1: int):
+        mask = (slots >= c0) & (slots < c1)
+        dst_idxs = np.flatnonzero(mask)
+        src_rel = (slots[dst_idxs] - c0).astype(np.int64)
+        return dst_idxs, src_rel
+
+    if target_kind == "full":
+        out = np.zeros((n_out, nb_hull, ns, ng), dtype=np.complex128)
+        reshard_fn = None
+        if jax.process_count() > 1:
+            rep_sh = NamedSharding(mesh, PartitionSpec())
+            rkey = ("full_rep", mesh)
+            reshard_fn = _STASH_RESHARD_CACHE.get(rkey)
+            if reshard_fn is None:
+                if len(_STASH_RESHARD_CACHE) >= 8:
+                    _STASH_RESHARD_CACHE.clear()
+                reshard_fn = jax.jit(lambda x: x, out_shardings=rep_sh)
+                _STASH_RESHARD_CACHE[rkey] = reshard_fn
+        for c0, c1, lo, hi, b_sl, _ in chunks:
+            b_clip0 = max(lo, int(h0))
+            b_clip1 = min(hi, int(h1))
+            local_parts = shards_map.pop((c0, lo), None)
+            dst_idxs, src_rel = _chunk_sel(c0, c1)
+            if local_parts is None or b_clip1 <= b_clip0 or dst_idxs.size == 0:
+                continue
+            if reshard_fn is None:
+                for arr, (bs, be) in zip(local_parts, b_sl):
+                    g_lo_b = lo + bs
+                    g_hi_b = min(lo + be, hi)
+                    ov0 = max(g_lo_b, b_clip0)
+                    ov1 = min(g_hi_b, b_clip1)
+                    if ov1 > ov0:
+                        out[dst_idxs, ov0 - h0:ov1 - h0] = arr[src_rel, ov0 - g_lo_b:ov1 - g_lo_b]
+            else:
+                parts_sel = [np.ascontiguousarray(p[src_rel]) for p in local_parts]
+                loc_cat = parts_sel[0] if len(parts_sel) == 1 else np.concatenate(parts_sel, axis=1)
+                arr_b = jax.make_array_from_process_local_data(band_sh, loc_cat)
+                arr_r = reshard_fn(arr_b)
+                arr_b.delete()
+                host_chunk = np.asarray(arr_r.addressable_data(0))
+                out[dst_idxs, b_clip0 - h0:b_clip1 - h0] = host_chunk[:, b_clip0 - lo:b_clip1 - lo]
+                arr_r.delete()
+        return out
+
+    if target_kind == "ng":
+        ng_pad = -(-ng // n_dev) * n_dev
+        ng_loc = ng_pad // n_dev
+        target_sh = NamedSharding(mesh, PartitionSpec(None, None, None, axes) if n_dev > 1 else PartitionSpec())
+        local_ords = sorted(i for i, d in enumerate(mesh.devices.flat) if d.process_index == jax.process_index())
+        if not local_ords:
+            local_ords = [0]
+        g_lo = local_ords[0] * ng_loc
+        g_hi = min(ng, (local_ords[-1] + 1) * ng_loc)
+        out = np.zeros((n_out, nb_hull, ns, max(0, g_hi - g_lo)), dtype=np.complex128)
+        gpad = ng_pad - ng
+        rkey = ("ng", mesh, gpad)
+        reshard_fn = _STASH_RESHARD_CACHE.get(rkey)
+        if reshard_fn is None:
+            if len(_STASH_RESHARD_CACHE) >= 8:
+                _STASH_RESHARD_CACHE.clear()
+            reshard_fn = jax.jit(
+                lambda x: x if gpad == 0 else jnp.pad(x, ((0, 0), (0, 0), (0, 0), (0, gpad))),
+                out_shardings=target_sh)
+            _STASH_RESHARD_CACHE[rkey] = reshard_fn
+        for c0, c1, lo, hi, _, _ in chunks:
+            b_clip0 = max(lo, int(h0))
+            b_clip1 = min(hi, int(h1))
+            local_parts = shards_map.pop((c0, lo), None)
+            dst_idxs, src_rel = _chunk_sel(c0, c1)
+            if local_parts is None or b_clip1 <= b_clip0 or dst_idxs.size == 0:
+                continue
+            parts_sel = [np.ascontiguousarray(p[src_rel]) for p in local_parts]
+            loc_cat = parts_sel[0] if len(parts_sel) == 1 else np.concatenate(parts_sel, axis=1)
+            arr_b = jax.make_array_from_process_local_data(band_sh, loc_cat)
+            arr_g = reshard_fn(arr_b)
+            arr_b.delete()
+            for sh in arr_g.addressable_shards:
+                s_idx = sh.index[3]
+                s0 = 0 if s_idx.start is None else int(s_idx.start)
+                s1 = min(ng, ng_pad if s_idx.stop is None else int(s_idx.stop))
+                if s1 > s0:
+                    host_sh = np.asarray(sh.data)
+                    out[dst_idxs, b_clip0 - h0:b_clip1 - h0, :, s0 - g_lo:s1 - g_lo] = (
+                        host_sh[:, b_clip0 - lo:b_clip1 - lo, :, :s1 - s0])
+            arr_g.delete()
+        return out, g_lo, g_hi
+
+    # target_kind == "k": reshard directly to PartitionSpec(axes, None, None, None) via all_to_all (no replication!)
+    if n_out == 0:
+        for c0, _, lo, _, _, _ in chunks:
+            shards_map.pop((c0, lo), None)
+        return {}
+    nk_pad = -(-n_out // n_dev) * n_dev
+    nk_loc = nk_pad // n_dev
+    local_ords = sorted(i for i, d in enumerate(mesh.devices.flat) if d.process_index == jax.process_index())
+    if not local_ords:
+        local_ords = [0]
+    local_ks = sorted({k for oi in local_ords for k in range(oi * nk_loc, min(n_out, (oi + 1) * nk_loc))})
+    k_cache = {ki: np.zeros((nb_hull, ns, ng), dtype=np.complex128) for ki in local_ks}
+    rep_spec = PartitionSpec()
+    rep_sh = NamedSharding(mesh, rep_spec)
+    k_spec = PartitionSpec(axes, None, None, None) if n_dev > 1 else rep_spec
+    rkey = ("k_sharded", mesh)
+    reshard_fn = _STASH_RESHARD_CACHE.get(rkey)
+    if reshard_fn is None:
+        if len(_STASH_RESHARD_CACHE) >= 8:
+            _STASH_RESHARD_CACHE.clear()
+        if n_dev <= 1:
+            def _reshard_k_body(x_loc, idx, mask):
+                return jnp.where(mask[:, None, None, None], x_loc[idx], 0)
+        else:
+            def _reshard_k_body(x_loc, idx, mask):
+                y_loc = jnp.where(mask[:, None, None, None], x_loc[idx], 0)
+                return lax.all_to_all(y_loc, axes, split_axis=0, concat_axis=1, tiled=True)
+
+        reshard_fn = jax.jit(shard_map(
+            _reshard_k_body, mesh=mesh, in_specs=(band_spec, rep_spec, rep_spec),
+            out_specs=k_spec, check_vma=False))
+        _STASH_RESHARD_CACHE[rkey] = reshard_fn
+    for c0, c1, lo, hi, _, _ in chunks:
+        b_clip0 = max(lo, int(h0))
+        b_clip1 = min(hi, int(h1))
+        local_parts = shards_map.pop((c0, lo), None)
+        dst_idxs, src_rel = _chunk_sel(c0, c1)
+        if local_parts is None or b_clip1 <= b_clip0 or dst_idxs.size == 0:
+            continue
+        bins: list[list[tuple[int, int]]] = [[] for _ in range(n_dev)]
+        for loc_i, dst_k in enumerate(dst_idxs.tolist()):
+            bins[int(dst_k) // nk_loc].append((int(dst_k), loc_i))
+        per_dev = max(len(b) for b in bins)
+        idx_np = np.zeros(n_dev * per_dev, dtype=np.int32)
+        mask_np = np.zeros(n_dev * per_dev, dtype=bool)
+        for d_ord, b_list in enumerate(bins):
+            base = d_ord * per_dev
+            for j, (_, loc_i) in enumerate(b_list):
+                idx_np[base + j] = loc_i
+                mask_np[base + j] = True
+        parts_sel = [np.ascontiguousarray(p[src_rel]) for p in local_parts]
+        loc_cat = parts_sel[0] if len(parts_sel) == 1 else np.concatenate(parts_sel, axis=1)
+        arr_b = jax.make_array_from_process_local_data(band_sh, loc_cat)
+        idx_d = device_put_process_local(idx_np, rep_sh)
+        mask_d = device_put_process_local(mask_np, rep_sh)
+        arr_k = reshard_fn(arr_b, idx_d, mask_d)
+        arr_b.delete()
+        idx_d.delete()
+        mask_d.delete()
+        for sh in arr_k.addressable_shards:
+            k_idx = sh.index[0]
+            d_ord = (0 if k_idx.start is None else int(k_idx.start)) // per_dev
+            if bins[d_ord]:
+                host_sh = np.asarray(sh.data)
+                for j, (dst_k, _) in enumerate(bins[d_ord]):
+                    k_cache[dst_k][b_clip0 - h0:b_clip1 - h0] = host_sh[j, b_clip0 - lo:b_clip1 - lo]
+        arr_k.delete()
+    return k_cache
+
+
 def _resident_psi_cached(problem: RefineProblem, mesh):
     """Return already-cached replicated device ``psi`` for ``(problem.read_psi_G, mesh)`` if hot, else ``None``."""
     hit = _RESIDENT.get((id(problem.read_psi_G), mesh))
     return hit[1][0] if (hit is not None and hit[0] is problem.read_psi_G) else None
+
+
+def _resident_k_psi_cached(problem: RefineProblem, mesh, nk_pad: int):
+    """Return already-cached k-sharded device ``psi`` for ``(problem.read_psi_G, mesh, nk_pad)`` if hot."""
+    hit = _RESIDENT_K.get((id(problem.read_psi_G), mesh, int(nk_pad)))
+    return hit[1][0] if (hit is not None and hit[0] is problem.read_psi_G) else None
+
+
+def _ibz_psi_cached(problem: RefineProblem, mesh):
+    """Return ``(psi_ibz_p, do_ng)`` if ``_IBZ_PSI_CACHE`` is hot for ``(problem.read_psi_G, mesh)``, else ``None``."""
+    for do_ng in (True, False):
+        hit = _IBZ_PSI_CACHE.get((id(problem.read_psi_G), mesh, do_ng))
+        if hit is not None and hit[0] is problem.read_psi_G:
+            return hit[1][0], do_ng
+    return None
 
 
 def _resident(problem: RefineProblem, mesh):
@@ -1864,8 +3759,16 @@ def _resident(problem: RefineProblem, mesh):
     if hit is None or hit[0] is not problem.read_psi_G:
         _RESIDENT.clear()
         rep = NamedSharding(mesh, PartitionSpec())
+        nk = len(problem.live)
         shape = _psi_shape_cached(problem)
-        psi = load_psi_resident(problem.read_psi_G, len(problem.live), shape, mesh)
+        n_dev = int(mesh.devices.size)
+        nk_pad = -(-nk // n_dev) * n_dev
+        psi_k = _resident_k_psi_cached(problem, mesh, nk_pad)
+        if psi_k is not None:
+            psi = jax.jit(lambda a: a[:nk], out_shardings=rep)(psi_k)
+            _RESIDENT_K.clear()
+        else:
+            psi = load_psi_resident(problem.read_psi_G, nk, shape, mesh)
         live_np = np.asarray(problem.live, dtype=bool)
         miller_safe = np.where(live_np[..., None], np.asarray(problem.miller, dtype=np.int32), np.int32(0))
         g_bounds = _g_bounds_from_miller(miller_safe, live_np)
@@ -1905,30 +3808,6 @@ def _resident_k_sharded(problem: RefineProblem, mesh, nk_pad: int):
     return pack, g_bounds, shape
 
 
-def _nufft_pack_full(problem: RefineProblem, mesh, mode: str, nk_pad: int, g_bounds, nufft_w: int, nufft_sigma: float):
-    """1-slot oversampled ES NUFFT grids for full-BZ Step 1 (``q`` replicated or ``k`` sharded)."""
-    key = (id(problem.read_psi_G), mesh, mode, int(nk_pad), int(nufft_w), float(nufft_sigma))
-    hit = _NUFFT_FULL.get(key)
-    if hit is not None and hit[0] is problem.read_psi_G:
-        return hit[1]
-    _NUFFT_FULL.clear()
-    nk = len(problem.live)
-    psi_rep = _resident_psi_cached(problem, mesh)
-    c_all = (np.asarray(psi_rep.addressable_data(0)) if psi_rep is not None
-             else np.stack([np.asarray(problem.read_psi_G(ik), dtype=np.complex128) for ik in range(nk)], axis=0))
-    u_all = _prepare_psi_nufft_grids(
-        c_all, np.asarray(problem.miller, dtype=np.int32), np.asarray(problem.live, dtype=bool),
-        g_bounds, w=nufft_w, sigma=nufft_sigma)
-    axes = tuple(mesh.axis_names)
-    sh = NamedSharding(mesh, PartitionSpec() if mode == "q" else PartitionSpec(axes))
-    kpad = 0 if mode == "q" else (int(nk_pad) - nk)
-    pack = tuple(device_put_process_local(np.ascontiguousarray(_pad0_np(a, kpad)), sh)
-                 for a in (u_all, np.zeros((nk, 1, 3), np.int32), np.ones((nk, 1), bool),
-                           np.asarray(problem.kpts, np.float64)))
-    _NUFFT_FULL[key] = (problem.read_psi_G, pack)
-    return pack
-
-
 def _q_side(problem: RefineProblem, mesh):
     """1-slot ``(kq, kinv, kq_t, kinv_t, c_kf, w, n_q)`` sharded on q with ``c_kf`` in ``(nq_pad, nk, B, L, P)``."""
     refs = (problem.couplings, problem.kq, problem.q_weight)
@@ -1952,10 +3831,16 @@ def _q_side(problem: RefineProblem, mesh):
     c = problem.couplings
     # Store c_kf in (nq_pad, nk, B, L, P) layout: [:no]/[no:] are zero-copy leading slices & c @ conj(bb) is 2D GEMM!
     if isinstance(c, jax.Array) and getattr(c.sharding, "mesh", None) == mesh:
-        if ("pad_q_kf_blp", mesh) not in _PROGRAMS:
-            _PROGRAMS["pad_q_kf_blp", mesh] = jax.jit(
-                lambda a, i: jnp.transpose(a[i], (0, 2, 4, 3, 1)), out_shardings=by_q)
-        c_kf = _PROGRAMS["pad_q_kf_blp", mesh](c, device_put_process_local(sel.astype(np.int32), rep))
+        if int(c.shape[0]) == len(sel):
+            if ("tr_q_kf_blp", mesh) not in _PROGRAMS:
+                _PROGRAMS["tr_q_kf_blp", mesh] = jax.jit(
+                    lambda a: jnp.transpose(a, (0, 2, 4, 3, 1)), out_shardings=by_q)
+            c_kf = _PROGRAMS["tr_q_kf_blp", mesh](c)
+        else:
+            if ("pad_q_kf_blp", mesh) not in _PROGRAMS:
+                _PROGRAMS["pad_q_kf_blp", mesh] = jax.jit(
+                    lambda a, i: jnp.transpose(a[i], (0, 2, 4, 3, 1)), out_shardings=by_q)
+            c_kf = _PROGRAMS["pad_q_kf_blp", mesh](c, device_put_process_local(sel.astype(np.int32), rep))
     else:
         c_kf = put(np.transpose(np.asarray(c, np.complex128)[sel], (0, 2, 4, 3, 1)))
     entry = (put(kq_sel), put(kinv_sel),
@@ -1967,44 +3852,71 @@ def _q_side(problem: RefineProblem, mesh):
 
 
 def _get_ibz_table(problem: RefineProblem, tol: float) -> IBZKTable | None:
+    if problem.ibz_table is not None:
+        return problem.ibz_table
     if problem.sym_group is None:
         return None
-    key = (id(problem.read_psi_G), tuple(problem.left), tuple(problem.right), int(problem.n_occ), float(tol))
+    trs_flag = bool(problem.trs_allowed)
+    key = (id(problem.read_psi_G), tuple(problem.left), tuple(problem.right), int(problem.n_occ), float(tol), trs_flag)
     hit = _IBZ_TBL_CACHE.get(key)
     if hit is not None and hit[0] is problem.read_psi_G:
         return hit[1]
     _IBZ_TBL_CACHE.clear()
-    tbl = build_ibz_k_table(problem, time_reversal=False, tol=tol)
+    tbl = build_ibz_k_table(problem, time_reversal=trs_flag, tol=tol)
     _IBZ_TBL_CACHE[key] = (problem.read_psi_G, tbl)
     return tbl
 
 
-def _ibz_psi_resident(problem: RefineProblem, tbl: IBZKTable, mesh, g_bounds,
-                      use_nufft: bool, nufft_w: int, nufft_sigma: float):
-    """1-slot IBZ parent wavefunctions (or ES NUFFT grids) + IBZ metadata on ``mesh``."""
-    key = (id(problem.read_psi_G), mesh, bool(use_nufft), int(nufft_w), float(nufft_sigma))
+def _ibz_psi_resident(problem: RefineProblem, tbl: IBZKTable, mesh, g_bounds, *,
+                      shard_ng: bool = False, ibz_tol: float = 1e-10):
+    """1-slot IBZ parent wavefunctions (replicated or ``ng``-sharded) + IBZ metadata."""
+    del g_bounds, ibz_tol
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    shape = _psi_shape_cached(problem)
+    _, _, ng = (int(a) for a in shape)
+    do_ng = bool(shard_ng and n_dev > 1 and ng >= 4 * n_dev)
+    key = (id(problem.read_psi_G), mesh, do_ng)
     hit = _IBZ_PSI_CACHE.get(key)
     if hit is not None and hit[0] is problem.read_psi_G:
         return hit[1], hit[2]
     _IBZ_PSI_CACHE.clear()
     rep = NamedSharding(mesh, PartitionSpec())
+    nk = len(problem.live)
     p_idx = tbl.parent_k
     live_p = np.asarray(problem.live, dtype=bool)[p_idx]
     miller_p = np.where(live_p[..., None], np.asarray(problem.miller, dtype=np.int32)[p_idx], np.int32(0))
     kpts_p = np.asarray(problem.kpts, dtype=np.float64)[p_idx]
-    psi_rep = _resident_psi_cached(problem, mesh)
-    if use_nufft:
-        c_p = (np.asarray(psi_rep.addressable_data(0))[p_idx] if psi_rep is not None
-               else np.stack([np.asarray(problem.read_psi_G(int(ik)), dtype=np.complex128) for ik in p_idx], axis=0))
-        u_p = _prepare_psi_nufft_grids(c_p, miller_p, live_p, g_bounds, w=nufft_w, sigma=nufft_sigma)
-        psi_ibz = tuple(device_put_process_local(a, rep) for a in (
-            u_p, np.zeros((tbl.nk_ibz, 1, 3), np.int32), np.ones((tbl.nk_ibz, 1), bool), kpts_p))
-    else:
-        if psi_rep is not None:
-            psi_p = jax.jit(lambda a, i: a[i], out_shardings=rep)(psi_rep, device_put_process_local(p_idx, rep))
+    psi_src = _resident_psi_cached(problem, mesh)
+    if psi_src is None and n_dev > 1:
+        psi_src = _resident_k_psi_cached(problem, mesh, -(-nk // n_dev) * n_dev)
+    if do_ng:
+        ng_pad = -(-ng // n_dev) * n_dev
+        gpad = ng_pad - ng
+        sh_psi = NamedSharding(mesh, PartitionSpec(None, None, None, axes))
+        sh_mil = NamedSharding(mesh, PartitionSpec(None, axes, None))
+        sh_liv = NamedSharding(mesh, PartitionSpec(None, axes))
+        if psi_src is not None:
+            p_idx_d = device_put_process_local(p_idx, rep)
+            psi_p = (jax.jit(lambda a, i: jnp.pad(a[i], ((0, 0), (0, 0), (0, 0), (0, gpad))),
+                             out_shardings=sh_psi)(psi_src, p_idx_d)
+                     if gpad > 0 else jax.jit(lambda a, i: a[i], out_shardings=sh_psi)(psi_src, p_idx_d))
         else:
-            psi_p = _load_psi_indices(
-                problem.read_psi_G, p_idx, len(problem.live), _psi_shape_cached(problem), mesh, PartitionSpec())
+            psi_p = _load_psi_indices_ng_sharded(problem.read_psi_G, p_idx, nk, shape, mesh)
+        if gpad > 0:
+            miller_p = np.ascontiguousarray(np.pad(miller_p, ((0, 0), (0, gpad), (0, 0))))
+            live_p = np.ascontiguousarray(np.pad(live_p, ((0, 0), (0, gpad)), constant_values=False))
+        psi_ibz = (
+            psi_p,
+            device_put_process_local(miller_p, sh_mil),
+            device_put_process_local(live_p, sh_liv),
+            device_put_process_local(kpts_p, rep),
+        )
+    else:
+        if psi_src is not None:
+            psi_p = jax.jit(lambda a, i: a[i], out_shardings=rep)(psi_src, device_put_process_local(p_idx, rep))
+        else:
+            psi_p = _load_psi_indices(problem.read_psi_G, p_idx, nk, shape, mesh, PartitionSpec())
         psi_ibz = (psi_p,) + tuple(device_put_process_local(a, rep) for a in (miller_p, live_p, kpts_p))
     meta_dev = tuple(
         device_put_process_local(a, rep)
@@ -2014,7 +3926,9 @@ def _ibz_psi_resident(problem: RefineProblem, tbl: IBZKTable, mesh, g_bounds,
 
 
 def _ibz_c_rotated(problem: RefineProblem, tbl: IBZKTable, c_kf_d, kq_d, mesh):
-    """1-slot gauge-rotated sharded probe couplings ``c_rot`` for IBZ mode."""
+    """1-slot gauge-rotated sharded probe couplings ``c_rot`` for IBZ mode (zero-copy when ``u_blocks`` all None)."""
+    if all(b is None for b in tbl.u_blocks):
+        return c_kf_d
     refs = (problem.couplings, problem.kq, tbl)
     key = tuple(id(r) for r in refs) + (mesh,)
     hit = _IBZ_Q_CACHE.get(key)
@@ -2027,84 +3941,112 @@ def _ibz_c_rotated(problem: RefineProblem, tbl: IBZKTable, c_kf_d, kq_d, mesh):
     return c_rot
 
 
-def _ibz_perms_dev(tbl: IBZKTable, u_np: np.ndarray, mesh, m_pad: int | None = None):
-    """Return cached device ``(perm_k, inv_perm_k)`` if ``u_np`` is orbit-closed under ``tbl`` ops, else ``None``."""
+def _ibz_perms_and_uniq_dev(tbl: IBZKTable, u_np: np.ndarray, mesh, m_pad: int | None = None):
+    """Return cached device ``((perm_k, inv_perm_k), (perm_u, gq_ok))`` if closed, else ``None``."""
     m = int(u_np.shape[0])
     m_p = m if m_pad is None else int(m_pad)
     key = (id(tbl), mesh, m_p)
     hit = _IBZ_PERM_CACHE.get(key)
     prev_perm = hit[1] if (hit is not None and hit[0] is tbl) else None
     perm_u, ok = match_point_permutations(u_np, tbl.R_uniq, tbl.tau_uniq, cached_perm=prev_perm)
-    if not ok:
-        return None
-    if prev_perm is perm_u and hit is not None:
-        return hit[2]
-    _IBZ_PERM_CACHE.clear()
-    rep = NamedSharding(mesh, PartitionSpec())
-    perm_k = perm_u[tbl.k_to_uniq]
-    inv_perm_k = np.argsort(perm_k, axis=1).astype(np.int32)
-    if m_p > m:
-        tail = np.broadcast_to(np.arange(m, m_p, dtype=np.int32), (tbl.nk, m_p - m))
-        perm_k = np.ascontiguousarray(np.concatenate([perm_k, tail], axis=1))
-        inv_perm_k = np.ascontiguousarray(np.concatenate([inv_perm_k, tail], axis=1))
-    dev_pair = (device_put_process_local(perm_k, rep), device_put_process_local(inv_perm_k, rep))
-    _IBZ_PERM_CACHE[key] = (tbl, perm_u, dev_pair)
-    return dev_pair
+    if ok:
+        if prev_perm is perm_u and hit is not None:
+            return hit[2], hit[3]
+        _IBZ_PERM_CACHE.clear()
+        rep = NamedSharding(mesh, PartitionSpec())
+        if m_p > m:
+            tail_u = np.broadcast_to(np.arange(m, m_p, dtype=np.int32), (len(tbl.R_uniq), m_p - m))
+            perm_u_p = np.ascontiguousarray(np.concatenate([perm_u, tail_u], axis=1))
+        else:
+            perm_u_p = np.ascontiguousarray(perm_u)
+        inv_perm_u_p = np.ascontiguousarray(np.argsort(perm_u_p, axis=1).astype(np.int32))
+        perm_k = np.ascontiguousarray(perm_u_p[tbl.k_to_uniq])
+        inv_perm_k = np.ascontiguousarray(inv_perm_u_p[tbl.k_to_uniq])
+        dev_pair = (device_put_process_local(perm_k, rep), device_put_process_local(inv_perm_k, rep))
+        dev_uniq = (device_put_process_local(perm_u_p, rep), True)
+        _IBZ_PERM_CACHE[key] = (tbl, perm_u, dev_pair, dev_uniq)
+        return dev_pair, dev_uniq
+
+    # Fallback: u_np may be closed under k_to_uniq ops even if not under every extra stabilizer op in R_uniq
+    used_ops, inv_map = np.unique(tbl.k_to_uniq, return_inverse=True)
+    if len(used_ops) < len(tbl.R_uniq):
+        perm_sub, ok_sub = match_point_permutations(u_np, tbl.R_uniq[used_ops], tbl.tau_uniq[used_ops])
+        if ok_sub:
+            rep = NamedSharding(mesh, PartitionSpec())
+            perm_k = perm_sub[inv_map]
+            inv_perm_k = np.argsort(perm_k, axis=1).astype(np.int32)
+            if m_p > m:
+                tail = np.broadcast_to(np.arange(m, m_p, dtype=np.int32), (tbl.nk, m_p - m))
+                perm_k = np.ascontiguousarray(np.concatenate([perm_k, tail], axis=1))
+                inv_perm_k = np.ascontiguousarray(np.concatenate([inv_perm_k, tail], axis=1))
+            dev_pair = (device_put_process_local(perm_k, rep), device_put_process_local(inv_perm_k, rep))
+            return dev_pair, (None, False)
+    return None
 
 
-def _eval_psi(psi_pack, rows, lattice, u, g_bounds, use_nufft: bool, nb: int, ns: int,
-              nufft_w: int, nufft_beta: float, chunk_bytes: int, budget: int = 1 << 34):
-    """Unified Step 1 wavefunction evaluation (exact 1D phase tables or ES Type-2 3D NUFFT)."""
-    if use_nufft:
-        u_psi = psi_pack[0]
-        x, nufft_weights, ek = _eval_psi_nufft_all(
-            u_psi, psi_pack[3], u, nb, ns, nufft_w, nufft_beta, chunk_bytes)
-        return x, None, ek, u_psi, nufft_weights
-    x, tables, ek = _eval_psi_all(psi_pack, rows, lattice, g_bounds, budget=budget)
-    return x, tables, ek, None, None
+def _ibz_perms_dev(tbl: IBZKTable, u_np: np.ndarray, mesh, m_pad: int | None = None):
+    """Return cached device ``(perm_k, inv_perm_k)`` if ``u_np`` is orbit-closed under ``tbl`` ops, else ``None``."""
+    res = _ibz_perms_and_uniq_dev(tbl, u_np, mesh, m_pad=m_pad)
+    return None if res is None else res[0]
 
 
-def _objective_body(rows, lattice, psi_pack, kq, kq_t, kinv_t, c_kf, w, *,
-                    plan: _WindowPlan, ridge_rel: float, g_bounds, c_axes, stream_k: bool,
-                    use_nufft: bool, nb: int, ns: int, nufft_w: int, nufft_beta: float, chunk_bytes: int,
-                    shard_k: bool = False, nk: int = 0, nk_pad: int = 0,
-                    ibz_meta=None, perm_k=None, inv_perm_k=None,
-                    hoist_x: bool = True, hoist_grams: bool = True, orbit_grad: bool = False,
-                    m_logical=None, budget: int = 1 << 34):
-    """Unified mesh-sharded objective & gradient body for full-BZ (q/k sharded) and IBZ modes."""
-    u = rows.astype(jnp.float64) / lattice.astype(jnp.float64)[None, :]
+def _eval_x_and_grams(rows, lattice, u, psi_pack, *, plan: _WindowPlan, g_bounds, c_axes,
+                      stream_k: bool, nb: int, ns: int, shard_k: bool, nk: int,
+                      ibz_meta, perm_k, inv_perm_k, hoist_x: bool, hoist_grams: bool,
+                      m_logical, bud: int, shard_ng: bool, use_ub: bool, use_kc: bool):
+    """Evaluate ``psi`` at ``u``, build parent/full Grams (with IBZ parent-axis sharding), and unfold."""
     m = rows.shape[0]
-    bud = int(budget)
-    norm_v, norm_x = _norms_ordered(c_kf, w, plan.no, c_axes)
-    wv = -0.5 / norm_v
-    wx = (-0.5 / norm_x) if plan.no > 0 else jnp.zeros_like(wv)
-    x_loc, tables, ek, u_psi, nufft_weights = _eval_psi(
-        psi_pack, rows, lattice, u, g_bounds, use_nufft, nb, ns, nufft_w, nufft_beta, chunk_bytes, budget=bud)
+    nk_loc = int(psi_pack[0].shape[0])
+    x_loc, tables, ek = _eval_psi_all(psi_pack, rows, lattice, g_bounds, budget=bud)
+    if shard_ng and c_axes:
+        x_loc = ordered_psum(x_loc, c_axes)
     if m_logical is not None:
         valid = jnp.arange(m, dtype=jnp.int32) < m_logical
         x_loc = jnp.where(valid[None, None, None, :], x_loc, 0.0)
-    nk_loc = x_loc.shape[0]
+
     if stream_k:
         g_loc = None
     else:
         g_blk = (1 if (ns * m >= 2048)
                  else max(1, min(nk_loc, int(0.12 * bud) // max(1, (1 + plan.n_u) * (ns * m) ** 2 * 16))))
-        g_loc = _vmap_or_scan_tiles(
-            lambda x_k: _to_canon_gram(_gram_windows_stack(x_k, plan), ns, m), x_loc, nk_loc, g_blk)
+        if ibz_meta is not None and c_axes:
+            r_idx, n_dev_c = _rank_index_and_size(c_axes)
+            if nk_loc >= n_dev_c:
+                nk_p_pad = -(-nk_loc // n_dev_c) * n_dev_c
+                p_chunk = nk_p_pad // n_dev_c
+                x_pad = (x_loc if nk_p_pad == nk_loc
+                         else jnp.pad(x_loc, ((0, nk_p_pad - nk_loc), (0, 0), (0, 0), (0, 0))))
+                x_p_loc = lax.dynamic_slice_in_dim(x_pad, r_idx * p_chunk, p_chunk, axis=0)
+                g_p_loc = _vmap_or_scan_tiles(
+                    lambda x_k: _to_canon_gram(_gram_windows_stack(x_k, plan), ns, m),
+                    x_p_loc, p_chunk, min(g_blk, p_chunk))
+                g_loc = lax.all_gather(g_p_loc, c_axes, axis=0, tiled=True)[:nk_loc]
+            elif (int(nb) * (1.0 - 1.0 / max(n_dev_c, 1))) > (800.0 * max(int(plan.n_u), 1)):
+                g_partial = _vmap_or_scan_tiles(
+                    lambda x_k: _to_canon_gram(_gram_windows_stack_sharded(x_k, plan, r_idx, n_dev_c), ns, m),
+                    x_loc, nk_loc, g_blk)
+                g_loc = ordered_psum(g_partial, c_axes)
+            else:
+                g_loc = _vmap_or_scan_tiles(
+                    lambda x_k: _to_canon_gram(_gram_windows_stack(x_k, plan), ns, m), x_loc, nk_loc, g_blk)
+        else:
+            g_loc = _vmap_or_scan_tiles(
+                lambda x_k: _to_canon_gram(_gram_windows_stack(x_k, plan), ns, m), x_loc, nk_loc, g_blk)
 
+    phase_k = None
     if ibz_meta is not None:
         k_to_ibz, R_k, tau_k, k_parent_vec, is_trs_k, d_spin_k = ibz_meta
         nk_full = k_to_ibz.shape[0]
         phase_k = _ibz_phases(u, R_k, tau_k, k_parent_vec, is_trs_k, perm_k)
         ibz_full = (k_to_ibz, R_k, perm_k, inv_perm_k, phase_k, d_spin_k, is_trs_k)
         ibz_short = (k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k)
-        if hoist_x:
+        if hoist_x and (not use_ub):
             x_blk = min(nk_full, max(1, min(16, int(0.08 * bud) // max(1, 2 * nb * ns * m * 16))))
             x_full = _vmap_or_scan_tiles(
                 lambda a: _unfold_x_one(x_loc[a[0]], a[1], a[2], a[3], a[4]), ibz_short, nk_full, x_blk)
         else:
             x_full = None
-        if hoist_grams and not stream_k:
+        if hoist_grams and (not stream_k) and (not use_kc):
             ug_blk = min(nk_full, max(1, min(16, int(0.08 * bud) // max(1, 2 * plan.n_u * (ns * m) ** 2 * 16))))
             g_full = _vmap_or_scan_tiles(
                 lambda a: _unfold_gram_stack(g_loc[a[0]], a[1], a[2], a[3], a[4], ns, m), ibz_short, nk_full, ug_blk)
@@ -2115,120 +4057,514 @@ def _objective_body(rows, lattice, psi_pack, kq, kq_t, kinv_t, c_kf, w, *,
     else:
         ibz_full = ibz_x = ibz_g = None
         if shard_k and c_axes:
-            x_src = lax.all_gather(x_loc, c_axes, axis=0, tiled=True)[:nk]
+            x_src = None if (use_ub and (not stream_k)) else lax.all_gather(x_loc, c_axes, axis=0, tiled=True)[:nk]
             g_src = None if stream_k else lax.all_gather(g_loc, c_axes, axis=0, tiled=True)[:nk]
         else:
             x_src, g_src = x_loc, g_loc
+    return x_loc, g_loc, x_src, g_src, tables, ek, ibz_full, ibz_x, ibz_g, phase_k
 
-    xb, (cv, cx, qqd_loc) = _fast_q_loop(
-        x_src, g_src, kq, c_kf, w, wv, wx, plan, ridge_rel, stream_k=stream_k,
-        ibz_x=ibz_x, ibz_g=ibz_g, m_logical=m_logical, budget=bud)
-    if shard_k and c_axes:
-        qqd_use = lax.all_gather(qqd_loc, c_axes, axis=0, tiled=True)
-        xb_pad = xb if nk_pad == nk else jnp.pad(xb, ((0, nk_pad - nk), (0, 0), (0, 0), (0, 0)))
-        xb_pull = ordered_psum_scatter(xb_pad, c_axes, scatter_dimension=0, tiled=True)
+
+def _objective_body(rows, lattice, psi_pack, kq, kq_t, kinv_t, c_kf, w, *,
+                    plan: _WindowPlan, ridge_rel: float, g_bounds, c_axes, stream_k: bool,
+                    nb: int, ns: int, chunk_bytes: int = _en._DEFAULT_CHUNK_BYTES,
+                    shard_k: bool = False, nk: int = 0, nk_pad: int = 0,
+                    ibz_meta=None, perm_k=None, inv_perm_k=None,
+                    hoist_x: bool = True, hoist_grams: bool = True, orbit_grad: bool = False,
+                    m_logical=None, budget: int = 1 << 34, shard_ng: bool = False,
+                    ub_pack=None, ub_static=None, kc_pack=None, kc_static=None):
+    """Unified mesh-sharded objective & gradient body for full-BZ (q/k sharded) and IBZ modes."""
+    u = rows.astype(jnp.float64) / lattice.astype(jnp.float64)[None, :]
+    m = rows.shape[0]
+    bud = int(budget)
+    use_ub = ub_pack is not None
+    use_kc = kc_pack is not None
+    if use_ub:
+        u_b_loc, q_vecs_ub, norm_v, norm_x = ub_pack
     else:
-        qqd_use, xb_pull = qqd_loc, xb
+        u_b_loc = q_vecs_ub = None
+        norm_v, norm_x = _norms_ordered(c_kf, w, plan.no, c_axes)
+    wv = -0.5 / norm_v
+    wx = (-0.5 / norm_x) if plan.no > 0 else jnp.zeros_like(wv)
 
-    grad = _gram_adjoint_pull(
-        u, psi_pack, x_loc, x_src, g_src, xb_pull, qqd_use, kq_t, kinv_t, plan,
-        tables=tables, ek=ek, g_bounds=g_bounds, stream_k=stream_k,
-        ibz=ibz_full, ibz_x=ibz_x, ibz_g=ibz_g, orbit_grad=orbit_grad,
-        u_psi=u_psi, nufft_w=nufft_w, nufft_beta=nufft_beta, chunk_bytes=chunk_bytes,
-        nufft_weights=nufft_weights, budget=bud)
+    l_wrap_u = perm_u = None
+    if use_kc and kc_static[3]:
+        perm_u = kc_pack[2]
+        l_wrap_u = _l_wrap_uniq(u, kc_pack[1][9], kc_pack[1][10], perm_u)
+
+    (x_loc, g_loc, x_src, g_src, tables, ek,
+     ibz_full, ibz_x, ibz_g, phase_k) = _eval_x_and_grams(
+        rows, lattice, u, psi_pack, plan=plan, g_bounds=g_bounds, c_axes=c_axes,
+        stream_k=stream_k, nb=nb, ns=ns, shard_k=shard_k, nk=nk,
+        ibz_meta=ibz_meta, perm_k=perm_k, inv_perm_k=inv_perm_k,
+        hoist_x=hoist_x, hoist_grams=hoist_grams, m_logical=m_logical, bud=bud,
+        shard_ng=shard_ng, use_ub=use_ub, use_kc=use_kc)
+
+    pre_g = (_kconv_mode1_forward(g_loc if ibz_meta is not None else g_src, plan, ns, m, perm_u, l_wrap_u,
+                                  kc_pack[:2], kc_static)
+             if use_kc else None)
+    use_lr_reynolds = bool(use_kc and kc_static[4])
+
+    if use_ub:
+        ub_mode, ub_w, _, ub_beta, ub_npr = ub_static
+        ub_weights = _en.prepare_eval_weights(u, u_b_loc.shape[1:4], w=ub_w, beta=ub_beta, need_grad=True)
+        eq_ub = jnp.exp((2j * jnp.pi) * (q_vecs_ub @ u.T))
+        valid_m = (jnp.arange(m, dtype=jnp.int32) < m_logical) if m_logical is not None else None
+        nq_loc = int(w.shape[0])
+        g_dt = g_loc.dtype if g_loc is not None else x_loc.dtype
+
+        def _ub_q_step(gb_acc, a):
+            if use_kc:
+                ub_q, qv_q, eq_q, w_q, g_q, gd_q = a
+            else:
+                ub_q, qv_q, eq_q, w_q, kq_r = a
+                g_q, gd_q = _q_gram_only(
+                    x_src, g_src, kq_r, plan, ns, m, g_dt, stream_k=stream_k, ibz_x=ibz_x, ibz_g=ibz_g,
+                    budget=bud)
+            y_q = _en.eval_bloch_nufft(
+                ub_q, qv_q, u, scale=1.0, w=ub_w, beta=ub_beta, chunk_bytes=chunk_bytes,
+                weights=ub_weights, ek=eq_q)
+            if valid_m is not None:
+                y_q = jnp.where(valid_m[None, :], y_q, 0.0)
+            if ub_mode == 0:
+                bm_q, bdm_q = y_q.T, jnp.zeros_like(y_q.T)
+            elif ub_mode == 1:
+                bm_q = bdm_q = y_q.T
+            else:
+                bm_q, bdm_q = y_q[:ub_npr].T, y_q[ub_npr:].T
+            if use_lr_reynolds:
+                cv_q, cx_q, a_q, u_q, qtr_q, bb_q, bdb_q = _solve_adjoint(
+                    g_q, gd_q, bm_q, bdm_q, w_q * wv, w_q * wx, ridge_rel, m_logical=m_logical, return_factors=True)
+                q_out = (a_q, u_q, qtr_q)
+            else:
+                cv_q, cx_q, q_q, qd_q, bb_q, bdb_q = _solve_adjoint(
+                    g_q, gd_q, bm_q, bdm_q, w_q * wv, w_q * wx, ridge_rel, m_logical=m_logical)
+                q_out = jnp.stack([q_q, qd_q], axis=0)
+            bar_ch = (bb_q.T if ub_mode == 0
+                      else ((bb_q + bdb_q).T if ub_mode == 1 else jnp.concatenate([bb_q.T, bdb_q.T], axis=0)))
+            gb_q = _en.pull_bloch_nufft(
+                ub_q, qv_q, u, bar_ch, x_val=y_q, scale=1.0, w=ub_w, beta=ub_beta, chunk_bytes=chunk_bytes,
+                weights=ub_weights, ek=eq_q)
+            return gb_acc + gb_q, (w_q * cv_q, w_q * cx_q, q_out)
+
+        ub_in = ((u_b_loc, q_vecs_ub, eq_ub, w, pre_g[0], pre_g[1])
+                 if use_kc else (u_b_loc, q_vecs_ub, eq_ub, w, kq))
+        z_gb = jnp.zeros((m, 3), jnp.float64)
+        if nq_loc == 1:
+            grad_b, (cv0, cx0, q0) = _ub_q_step(z_gb, jax.tree_util.tree_map(lambda a: a[0], ub_in))
+            cv, cx = cv0[None], cx0[None]
+            qqd_loc = jax.tree_util.tree_map(lambda a: a[None], q0)
+        else:
+            grad_b, (cv, cx, qqd_loc) = lax.scan(_ub_q_step, z_gb, ub_in)
+        xb_pull = None
+        qqd_use = (lax.all_gather(qqd_loc, c_axes, axis=0, tiled=True)
+                   if (shard_k and c_axes and (not use_kc)) else qqd_loc)
+    else:
+        grad_b = None
+        xb, (cv, cx, qqd_loc) = _fast_q_loop(
+            x_src, g_src, kq, c_kf, w, wv, wx, plan, ridge_rel, stream_k=stream_k,
+            ibz_x=ibz_x, ibz_g=ibz_g, m_logical=m_logical, budget=bud,
+            pre_g=pre_g, return_factors=use_lr_reynolds)
+        if shard_k and c_axes:
+            qqd_use = qqd_loc if use_kc else lax.all_gather(qqd_loc, c_axes, axis=0, tiled=True)
+            xb_pad = xb if nk_pad == nk else jnp.pad(xb, ((0, nk_pad - nk), (0, 0), (0, 0), (0, 0)))
+            xb_pull = ordered_psum_scatter(xb_pad, c_axes, scatter_dimension=0, tiled=True)
+        else:
+            qqd_use, xb_pull = qqd_loc, xb
+
+    if use_kc:
+        bg_tot = _kconv_mode7_backward(
+            g_loc if ibz_meta is not None else g_src, plan, ns, m, qqd_use, w, wx,
+            perm_u, l_wrap_u, perm_k, phase_k, kc_pack[:2], kc_static, m_logical=m_logical)
+        nk_loc = int(x_loc.shape[0])
+        need_ng_sync = bool(shard_ng and c_axes)
+        z_grad = jnp.zeros((m, 3), jnp.float64)
+        ng_l = int(psi_pack[0].shape[3])
+        pull_bytes = (2 * ng_l * m + nb * ns * m) * 16 + (ns * m) ** 2 * 16
+        pull_saturates = (nb * ns * m >= 512 * 512) or (nb * ns * ng_l * m >= 10**10)
+        ag_blk = (1 if (ns * m >= 2048)
+                  else max(1, min(nk_loc, int(0.08 * bud) // max(1, ((ns * m) ** 2 + nb * ns * m) * 16))))
+        if ibz_meta is not None:
+            k_to_ibz, _, _, _, is_trs_k, d_spin_k = ibz_meta
+            bx_tot = _fold_xb_to_parents(
+                xb_pull, x_loc, k_to_ibz, inv_perm_k, phase_k, d_spin_k, is_trs_k, bud)
+            bar_x = _vmap_or_scan_tiles(
+                lambda a: _apply_gram_bars(a[0], a[1], plan, xb_k=a[2], canonical=True),
+                (bg_tot, x_loc, bx_tot), nk_loc, ag_blk)
+            if need_ng_sync:
+                bar_x = ordered_psum(bar_x, c_axes)
+        else:
+            if shard_k and c_axes:
+                bg_pad = bg_tot if nk_pad == nk else jnp.pad(bg_tot, ((0, nk_pad - nk),) + ((0, 0),) * (bg_tot.ndim - 1))
+                bg_loc = ordered_psum_scatter(bg_pad, c_axes, scatter_dimension=0, tiled=True)
+            else:
+                bg_loc = bg_tot
+            bar_x = _vmap_or_scan_tiles(
+                lambda a: _apply_gram_bars(a[0], a[1], plan, xb_k=a[2], canonical=True),
+                (bg_loc, x_loc, xb_pull), nk_loc, ag_blk)
+        grad_g = _pull_psi_batch(bar_x, psi_pack, tables, ek, g_bounds, pull_saturates, pull_bytes, bud, z_grad)
+    else:
+        grad_g = _gram_adjoint_pull(
+            u, psi_pack, x_loc, x_src, g_src, xb_pull, qqd_use, kq_t, kinv_t, plan,
+            tables=tables, ek=ek, g_bounds=g_bounds, stream_k=stream_k,
+            ibz=ibz_full, ibz_x=ibz_x, ibz_g=ibz_g, orbit_grad=orbit_grad,
+            budget=bud, shard_ng=shard_ng, c_axes=c_axes)
+
+    grad = grad_g if grad_b is None else (grad_g + grad_b)
     cap_v, cap_x, grad = _pack_ordered_psum(jnp.sum(cv), jnp.sum(cx), grad, c_axes)
     j_v = 1.0 - cap_v / norm_v
     j_x = (1.0 - cap_x / norm_x) if plan.no > 0 else jnp.zeros_like(j_v)
     return 0.5 * (j_v + j_x), j_v, j_x, grad
 
 
+def _band_caps_body(rows, lattice, psi_pack, kq, c_kf, w, *,
+                    plan: _WindowPlan, ridge_rel: float, g_bounds, c_axes, stream_k: bool,
+                    nb: int, ns: int, shard_k: bool = False, nk: int = 0,
+                    ibz_meta=None, perm_k=None, inv_perm_k=None,
+                    hoist_x: bool = True, hoist_grams: bool = True,
+                    m_logical=None, budget: int = 1 << 34, shard_ng: bool = False):
+    """Forward-only mesh-sharded exchange sums ``(n_k, L, 3) float64`` (zero backward/adjoint overhead)."""
+    u = rows.astype(jnp.float64) / lattice.astype(jnp.float64)[None, :]
+    bud = int(budget)
+    _, _, x_src, g_src, _, _, _, ibz_x, ibz_g, _ = _eval_x_and_grams(
+        rows, lattice, u, psi_pack, plan=plan, g_bounds=g_bounds, c_axes=c_axes,
+        stream_k=stream_k, nb=nb, ns=ns, shard_k=shard_k, nk=nk,
+        ibz_meta=ibz_meta, perm_k=perm_k, inv_perm_k=inv_perm_k,
+        hoist_x=hoist_x, hoist_grams=hoist_grams, m_logical=m_logical, bud=bud,
+        shard_ng=shard_ng, use_ub=False, use_kc=False)
+    nq_loc, nk_q = kq.shape
+    nl = plan.left[1] - plan.left[0]
+    if plan.no == 0:
+        return jnp.zeros((nk_q, nl, 3), jnp.float64)
+
+    def _one_q(acc, qa):
+        kq_r, c_q, w_q = qa
+        g_q, _, bm_q, _, _, _ = _q_forward(
+            x_src, g_src, kq_r, c_q, plan, stream_k=stream_k, ibz_x=ibz_x, ibz_g=ibz_g,
+            cache_t=False, budget=bud, skip_gram=False)
+        a_q = _solve_a_only(g_q, bm_q, ridge_rel, m_logical=m_logical)
+        return acc + w_q * _band_caps(x_src, kq_r, c_q, a_q, plan, ibz_x=ibz_x, budget=bud), None
+
+    z_caps = jnp.zeros((nk_q, nl, 3), jnp.float64)
+    if nq_loc == 1:
+        caps_loc, _ = _one_q(z_caps, (kq[0], c_kf[0], w[0]))
+    else:
+        caps_loc, _ = lax.scan(_one_q, z_caps, (kq, c_kf, w))
+    return ordered_psum(caps_loc, c_axes) if c_axes else caps_loc
+
+
+def _prepare_objective(problem: RefineProblem, tbl: IBZKTable | None, perm_res, m_pad: int,
+                       mesh, plan: _WindowPlan, kq_d, c_kf_d, w_d,
+                       n_q: int, nk: int, nk_pad: int, nb: int, ns: int, ng: int, budget: int, *,
+                       shard_mode: str, stream_k, orbit_grad: bool,
+                       use_ub, use_kconv, expected_evals: int):
+    """Resolve full-BZ/IBZ/U_b/kconv policy and stage device packs once (zero WFN re-reads)."""
+    n_dev = int(mesh.devices.size)
+    use_ibz = (tbl is not None) and (perm_res is not None)
+    live_np = np.asarray(problem.live, dtype=bool)
+    miller_np = np.asarray(problem.miller, dtype=np.int32)
+    g_bounds = _g_bounds_from_miller(miller_np, live_np)
+    npr = int(c_kf_d.shape[4])
+    nl = plan.left[1] - plan.left[0]
+    nb_r = plan.right[1] - plan.right[0]
+
+    # 1. Stage psi_pack FIRST so _IBZ_PSI_CACHE / _RESIDENT / _RESIDENT_K is hot before _ub_grids_cached!
+    if use_ibz:
+        perms, (perm_u_d, gq_ok) = perm_res
+        mode = "q"
+        shard_ng = (n_dev > 1) and (ng >= 4 * n_dev)
+        psi_pack, meta_dev = _ibz_psi_resident(problem, tbl, mesh, g_bounds, shard_ng=shard_ng)
+        stream_now = _should_stream_k(tbl.nk_ibz, plan.n_u, ns, m_pad, budget, stream_k=stream_k)
+    else:
+        perms = meta_dev = perm_u_d = None
+        gq_ok = False
+        psi_bytes = nk * nb * ns * ng * 16 + int(miller_np.nbytes)
+        mode = _choose_shard_mode(shard_mode, n_dev, n_q, nk, psi_bytes, budget, ng=ng)
+        shard_ng = False
+        if mode == "q":
+            psi_pack, g_bounds, _ = _resident(problem, mesh)
+        else:
+            psi_pack, g_bounds, _ = _resident_k_sharded(problem, mesh, nk_pad)
+        stream_now = _should_stream_k(nk, plan.n_u, ns, m_pad, budget, stream_k=stream_k)
+
+    # 2. Check U_b eligibility (reuses hot GPU psi cache: zero WFN re-reads!)
+    ub_entry = None
+    if use_ub is not False:
+        kq_np = np.asarray(problem.kq, dtype=np.int32)
+        sel = np.concatenate([np.arange(n_q), np.zeros((-n_q) % n_dev, np.int64)])
+        ub_meta = _ub_q_meta(problem.kpts, kq_np[sel], miller_np, live_np)
+        if ub_meta is not None and _should_use_ub(
+                nk, n_q, n_dev, nb_r, nl, ns, ng, npr, plan.no, m_pad, ub_meta[2], budget,
+                use_ub=use_ub, expected_evals=expected_evals):
+            ub_entry = _ub_grids_cached(
+                problem, c_kf_d, kq_d, w_d, plan, mesh, budget, tbl=(tbl if use_ibz else None))
+
+    # 3. Check Mode 1+7/2 kconv eligibility
+    kgrid_info = _detect_regular_kgrid(problem.kpts, problem.kq) if use_kconv is not False else None
+    kc_entry = None
+    if _should_use_kconv(
+            kgrid_info, n_q, nk, nk_pad, plan.n_u, ns, m_pad, stream_now, (mode == "k"),
+            use_ibz, gq_ok, bool(orbit_grad), budget, use_kconv=use_kconv, n_dev=n_dev,
+            nk_par=(tbl.nk_ibz if use_ibz else None)):
+        kc_entry = _kconv_plan_cached(
+            problem, (tbl if use_ibz else None), mesh, plan, ns, m_pad, npr,
+            bool(orbit_grad) if use_ibz else False, gq_ok, budget=budget)
+
+    if use_ibz:
+        c_use = None if ub_entry is not None else _ibz_c_rotated(problem, tbl, c_kf_d, kq_d, mesh)
+        hoist_x = (ub_entry is None) and ((nk * nb * ns * m_pad * 16) <= int(_X_HOIST_HBM_FRACTION * budget))
+        hoist_grams = ((kc_entry is None) and (not stream_now)
+                       and ((nk * plan.n_u * (ns * m_pad) ** 2 * 16) <= int(_GRAM_HBM_FRACTION * budget)))
+        kc_pack = (kc_entry[0][0], kc_entry[0][1], perm_u_d) if kc_entry is not None else None
+    else:
+        c_use = None if ub_entry is not None else c_kf_d
+        hoist_x = hoist_grams = False
+        kc_pack = None if kc_entry is None else kc_entry[0]
+
+    return dict(
+        use_ibz=use_ibz, mode=mode, g_bounds=g_bounds, shard_ng=shard_ng,
+        psi_pack=psi_pack, meta_dev=meta_dev, perms=perms, c_use=c_use,
+        ub_pack=(None if ub_entry is None else ub_entry[0]),
+        ub_static=(None if ub_entry is None else ub_entry[1]),
+        kc_pack=kc_pack,
+        kc_static=(None if kc_entry is None else kc_entry[1]),
+        stream_now=stream_now, hoist_x=hoist_x, hoist_grams=hoist_grams,
+    )
+
+
+def _layer2_specs(mesh, st: dict):
+    """Build ``shard_map`` input specs & dynamic argument tuple for optional ``(c, ub, kc)`` packs."""
+    axes = tuple(mesh.axis_names)
+    rep, by_all = PartitionSpec(), PartitionSpec(axes)
+    has_c = st["c_use"] is not None
+    has_ub = st["ub_pack"] is not None
+    has_kc = st["kc_pack"] is not None
+    specs: list = []
+    args: list = []
+    if has_c:
+        specs.append(by_all)
+        args.append(st["c_use"])
+    if has_ub:
+        specs.append((by_all, by_all, rep, rep))
+        args.append(st["ub_pack"])
+    if has_kc:
+        specs.append(((by_all,) * 9, (rep,) * 11, rep) if st["use_ibz"] else ((by_all,), (rep,) * 9))
+        args.append(st["kc_pack"])
+    return (has_c, has_ub, has_kc), tuple(specs), tuple(args)
+
+
+def _unpack_layer2(extra, flags):
+    has_c, has_ub, has_kc = flags
+    pos = 0
+    c_val = extra[pos] if has_c else None
+    pos += int(has_c)
+    ub_val = extra[pos] if has_ub else None
+    pos += int(has_ub)
+    kc_val = extra[pos] if has_kc else None
+    return c_val, ub_val, kc_val
+
+
+def _program_objective(mesh, nk: int, nk_pad: int, plan: _WindowPlan, ridge_rel: float,
+                       nb: int, ns: int, chunk_bytes: int, budget: int, orbit_grad: bool,
+                       st: dict, flags, ex_specs):
+    """Unified cached jitted mesh program for :func:`value_and_grad` (IBZ / full-BZ, q/k, U_b, Mode 1+7/2)."""
+    axes = tuple(mesh.axis_names)
+    c_axes = axes if int(mesh.devices.size) > 1 else ()
+    rep, by_all = PartitionSpec(), PartitionSpec(axes)
+    use_ibz = bool(st["use_ibz"])
+    do_ng = bool(use_ibz and st["shard_ng"] and c_axes)
+    kc_key = None if st["kc_static"] is None else st["kc_static"][:5]
+    key = (
+        "obj", use_ibz, st["mode"], mesh, int(nk), int(nk_pad), plan, float(ridge_rel),
+        tuple(st["g_bounds"]), bool(st["stream_now"]), bool(st["hoist_x"]), bool(st["hoist_grams"]),
+        bool(orbit_grad), int(nb), int(ns), int(chunk_bytes), int(budget), do_ng,
+        st["ub_static"], kc_key, flags,
+    )
+    fn = _PROGRAMS.get(key)
+    if fn is not None:
+        return fn
+    if len(_PROGRAMS) >= 16:
+        _PROGRAMS.clear()
+    kw = dict(
+        plan=plan, ridge_rel=ridge_rel, g_bounds=st["g_bounds"], c_axes=c_axes,
+        stream_k=st["stream_now"], nb=nb, ns=ns, chunk_bytes=chunk_bytes, budget=budget,
+        ub_static=st["ub_static"], kc_static=st["kc_static"],
+    )
+    if use_ibz:
+        psi_spec = ((PartitionSpec(None, None, None, axes), PartitionSpec(None, axes, None),
+                     PartitionSpec(None, axes), rep) if do_ng else (rep,) * 4)
+        kw.update(hoist_x=st["hoist_x"], hoist_grams=st["hoist_grams"], orbit_grad=bool(orbit_grad),
+                  shard_ng=do_ng)
+
+        def _body_ibz(rows, lat, psi, meta, pk, ipk, kq, kinv, w, ml, *extra):
+            c_v, ub_v, kc_v = _unpack_layer2(extra, flags)
+            return _objective_body(
+                rows, lat, psi, kq, kq.T, kinv.T, c_v, w, ibz_meta=meta, perm_k=pk, inv_perm_k=ipk,
+                m_logical=ml, ub_pack=ub_v, kc_pack=kc_v, **kw)
+
+        base_specs = (rep, rep, psi_spec, (rep,) * 6, rep, rep, by_all, by_all, by_all, rep)
+        fn = jax.jit(shard_map(
+            _body_ibz, mesh=mesh, in_specs=base_specs + ex_specs, out_specs=(rep,) * 4, check_vma=False))
+    elif st["mode"] == "q":
+        def _body_q(rows, lat, psi, kq, kinv, w, ml, *extra):
+            c_v, ub_v, kc_v = _unpack_layer2(extra, flags)
+            return _objective_body(
+                rows, lat, psi, kq, kq.T, kinv.T, c_v, w, m_logical=ml, ub_pack=ub_v, kc_pack=kc_v, **kw)
+
+        base_specs = (rep, rep, (rep,) * 4, by_all, by_all, by_all, rep)
+        fn = jax.jit(shard_map(
+            _body_q, mesh=mesh, in_specs=base_specs + ex_specs, out_specs=(rep,) * 4, check_vma=False))
+    else:
+        def _body_k(rows, lat, psi, kq, kqt, kinvt, w, ml, *extra):
+            c_v, ub_v, kc_v = _unpack_layer2(extra, flags)
+            return _objective_body(
+                rows, lat, psi, kq, kqt, kinvt, c_v, w, shard_k=True, nk=nk, nk_pad=nk_pad,
+                m_logical=ml, ub_pack=ub_v, kc_pack=kc_v, **kw)
+
+        base_specs = (rep, rep, (by_all,) * 4, by_all, by_all, by_all, by_all, rep)
+        fn = jax.jit(shard_map(
+            _body_k, mesh=mesh, in_specs=base_specs + ex_specs, out_specs=(rep,) * 4, check_vma=False))
+    _PROGRAMS[key] = fn
+    return fn
+
+
 def _program_full(mesh, nk: int, nk_pad: int, plan: _WindowPlan, ridge_rel: float, g_bounds,
-                  shard_mode: str, stream_k: bool, use_nufft: bool, nb: int, ns: int,
-                  nufft_w: int, nufft_sigma: float, chunk_bytes: int, *,
+                  shard_mode: str, stream_k: bool, nb: int, ns: int, *,
                   padded: bool = False, budget: int | None = None):
-    """Cached full-BZ jitted mesh program for ``shard_mode`` in ``('q', 'k')``."""
+    """Thin test-compatibility shim for direct full-BZ ``(rows, lat, psi, ..., c, w[, ml])`` calls."""
     bud = _rank_hbm_budget_bytes(mesh) if budget is None else int(budget)
-    key = ("full", mesh, int(nk), int(nk_pad), plan, float(ridge_rel), tuple(g_bounds),
-           shard_mode, bool(stream_k), bool(use_nufft), int(nb), int(ns),
-           int(nufft_w), float(nufft_sigma), int(chunk_bytes), bool(padded), bud)
-    if key in _PROGRAMS:
-        return _PROGRAMS[key]
     axes = tuple(mesh.axis_names)
     c_axes = axes if int(mesh.devices.size) > 1 else ()
     rep, by_all = PartitionSpec(), PartitionSpec(axes)
     kw = dict(plan=plan, ridge_rel=ridge_rel, g_bounds=g_bounds, c_axes=c_axes, stream_k=stream_k,
-              use_nufft=use_nufft, nb=nb, ns=ns, nufft_w=nufft_w,
-              nufft_beta=_en.default_beta(nufft_w, nufft_sigma), chunk_bytes=chunk_bytes, budget=bud)
+              nb=nb, ns=ns, budget=bud)
     if shard_mode == "q":
-        if padded:
-            fn = jax.jit(shard_map(
-                lambda rows, lat, psi, kq, kinv, c, w, ml: _objective_body(
-                    rows, lat, psi, kq, kq.T, kinv.T, c, w, m_logical=ml, **kw),
-                mesh=mesh, in_specs=(rep, rep, (rep,) * 4, by_all, by_all, by_all, by_all, rep),
-                out_specs=(rep,) * 4, check_vma=False))
-        else:
-            fn = jax.jit(shard_map(
-                lambda rows, lat, psi, kq, kinv, c, w: _objective_body(
-                    rows, lat, psi, kq, kq.T, kinv.T, c, w, **kw),
-                mesh=mesh, in_specs=(rep, rep, (rep,) * 4, by_all, by_all, by_all, by_all),
-                out_specs=(rep,) * 4, check_vma=False))
+        fn = lambda r, l, p, kq, ki, c, w, *ml: _objective_body(
+            r, l, p, kq, kq.T, ki.T, c, w, m_logical=(ml[0] if ml else None), **kw)
+        specs = (rep, rep, (rep,) * 4, by_all, by_all, by_all, by_all) + ((rep,) if padded else ())
     else:
-        if padded:
-            fn = jax.jit(shard_map(
-                lambda rows, lat, psi, kq, kqt, kinvt, c, w, ml: _objective_body(
-                    rows, lat, psi, kq, kqt, kinvt, c, w, shard_k=True, nk=nk, nk_pad=nk_pad, m_logical=ml, **kw),
-                mesh=mesh, in_specs=(rep, rep, (by_all,) * 4, by_all, by_all, by_all, by_all, by_all, rep),
-                out_specs=(rep,) * 4, check_vma=False))
-        else:
-            fn = jax.jit(shard_map(
-                lambda rows, lat, psi, kq, kqt, kinvt, c, w: _objective_body(
-                    rows, lat, psi, kq, kqt, kinvt, c, w, shard_k=True, nk=nk, nk_pad=nk_pad, **kw),
-                mesh=mesh, in_specs=(rep, rep, (by_all,) * 4, by_all, by_all, by_all, by_all, by_all),
-                out_specs=(rep,) * 4, check_vma=False))
-    _PROGRAMS[key] = fn
-    return fn
+        fn = lambda r, l, p, kq, kqt, kit, c, w, *ml: _objective_body(
+            r, l, p, kq, kqt, kit, c, w, shard_k=True, nk=nk, nk_pad=nk_pad,
+            m_logical=(ml[0] if ml else None), **kw)
+        specs = (rep, rep, (by_all,) * 4, by_all, by_all, by_all, by_all, by_all) + ((rep,) if padded else ())
+    return jax.jit(shard_map(fn, mesh=mesh, in_specs=specs, out_specs=(rep,) * 4, check_vma=False))
 
 
 def _program_ibz(mesh, plan: _WindowPlan, ridge_rel: float, g_bounds,
                  stream_k: bool, hoist_x: bool, hoist_grams: bool, orbit_grad: bool,
-                 use_nufft: bool, nb: int, ns: int, nufft_w: int, nufft_sigma: float, chunk_bytes: int, *,
-                 padded: bool = False, budget: int | None = None):
-    """Cached IBZ-reduced jitted mesh program backed by unified :func:`_objective_body`."""
+                 nb: int, ns: int, *, padded: bool = False, budget: int | None = None,
+                 shard_ng: bool = False):
+    """Thin test-compatibility shim for direct IBZ ``(rows, lat, psi, meta, pk, ipk, kq, kinv, c, w[, ml])`` calls."""
     bud = _rank_hbm_budget_bytes(mesh) if budget is None else int(budget)
-    key = ("ibz", mesh, plan, float(ridge_rel), tuple(g_bounds), bool(stream_k), bool(hoist_x),
-           bool(hoist_grams), bool(orbit_grad), bool(use_nufft), int(nb), int(ns),
-           int(nufft_w), float(nufft_sigma), int(chunk_bytes), bool(padded), bud)
-    if key in _PROGRAMS:
-        return _PROGRAMS[key]
+    axes = tuple(mesh.axis_names)
+    c_axes = axes if int(mesh.devices.size) > 1 else ()
+    do_ng = bool(shard_ng and c_axes)
+    rep, by_all = PartitionSpec(), PartitionSpec(axes)
+    psi_spec = ((PartitionSpec(None, None, None, axes), PartitionSpec(None, axes, None), PartitionSpec(None, axes), rep)
+                if do_ng else (rep,) * 4)
+    kw = dict(plan=plan, ridge_rel=ridge_rel, g_bounds=g_bounds, c_axes=c_axes, stream_k=stream_k,
+              nb=nb, ns=ns, hoist_x=hoist_x, hoist_grams=hoist_grams, orbit_grad=orbit_grad,
+              budget=bud, shard_ng=do_ng)
+    fn = lambda r, l, p, mt, pk, ipk, kq, ki, c, w, *ml: _objective_body(
+        r, l, p, kq, kq.T, ki.T, c, w, ibz_meta=mt, perm_k=pk, inv_perm_k=ipk,
+        m_logical=(ml[0] if ml else None), **kw)
+    specs = (rep, rep, psi_spec, (rep,) * 6, rep, rep, by_all, by_all, by_all, by_all) + ((rep,) if padded else ())
+    return jax.jit(shard_map(fn, mesh=mesh, in_specs=specs, out_specs=(rep,) * 4, check_vma=False))
+
+
+def _eval_band_caps(problem: RefineProblem, tbl: IBZKTable | None, st: dict, rows_d, lat_d, m_logical_d,
+                    kq_d, c_kf_d, w_d, *, mesh, plan: _WindowPlan, nk: int, nb: int, ns: int, m_pad: int,
+                    budget: int) -> np.ndarray:
+    """Evaluate forward-only ``band_caps (n_k, L, 3)`` reusing staged ``st`` and cached ``_q_side``."""
     axes = tuple(mesh.axis_names)
     c_axes = axes if int(mesh.devices.size) > 1 else ()
     rep, by_all = PartitionSpec(), PartitionSpec(axes)
-    kw = dict(plan=plan, ridge_rel=ridge_rel, g_bounds=g_bounds, c_axes=c_axes, stream_k=stream_k,
-              use_nufft=use_nufft, nb=nb, ns=ns, nufft_w=nufft_w,
-              nufft_beta=_en.default_beta(nufft_w, nufft_sigma), chunk_bytes=chunk_bytes,
-              hoist_x=hoist_x, hoist_grams=hoist_grams, orbit_grad=orbit_grad, budget=bud)
-    if padded:
-        fn = jax.jit(shard_map(
-            lambda rows, lat, psi, meta, pk, ipk, kq, kinv, c, w, ml: _objective_body(
-                rows, lat, psi, kq, kq.T, kinv.T, c, w, ibz_meta=meta, perm_k=pk, inv_perm_k=ipk,
-                m_logical=ml, **kw),
-            mesh=mesh, in_specs=(rep, rep, (rep,) * 4, (rep,) * 6, rep, rep, by_all, by_all, by_all, by_all, rep),
-            out_specs=(rep,) * 4, check_vma=False))
+    use_ibz = bool(st["use_ibz"])
+    do_ng = bool(use_ibz and st["shard_ng"] and c_axes)
+    hoist_x = use_ibz and ((nk * nb * ns * m_pad * 16) <= int(_X_HOIST_HBM_FRACTION * budget))
+    hoist_g = (use_ibz and (not st["stream_now"])
+               and ((nk * plan.n_u * (ns * m_pad) ** 2 * 16) <= int(_GRAM_HBM_FRACTION * budget)))
+    c_caps = _ibz_c_rotated(problem, tbl, c_kf_d, kq_d, mesh) if use_ibz else c_kf_d
+    key = (
+        use_ibz, st["mode"], mesh, int(nk), plan, float(problem.ridge_rel),
+        tuple(st["g_bounds"]), bool(st["stream_now"]), bool(hoist_x), bool(hoist_g),
+        int(nb), int(ns), int(budget), do_ng,
+    )
+    prog = _BAND_CAPS_PROGRAMS.get(key)
+    if prog is None:
+        if len(_BAND_CAPS_PROGRAMS) >= 8:
+            _BAND_CAPS_PROGRAMS.clear()
+        kw = dict(plan=plan, ridge_rel=float(problem.ridge_rel), g_bounds=st["g_bounds"], c_axes=c_axes,
+                  stream_k=st["stream_now"], nb=nb, ns=ns, budget=budget)
+        if use_ibz:
+            psi_spec = ((PartitionSpec(None, None, None, axes), PartitionSpec(None, axes, None),
+                         PartitionSpec(None, axes), rep) if do_ng else (rep,) * 4)
+            prog = jax.jit(shard_map(
+                lambda r, l, p, mt, pk, ipk, kq, c, w, ml: _band_caps_body(
+                    r, l, p, kq, c, w, ibz_meta=mt, perm_k=pk, inv_perm_k=ipk,
+                    hoist_x=hoist_x, hoist_grams=hoist_g, m_logical=ml, shard_ng=do_ng, **kw),
+                mesh=mesh, in_specs=(rep, rep, psi_spec, (rep,) * 6, rep, rep, by_all, by_all, by_all, rep),
+                out_specs=rep, check_vma=False))
+        else:
+            is_k = st["mode"] == "k"
+            psi_spec = (by_all,) * 4 if is_k else (rep,) * 4
+            prog = jax.jit(shard_map(
+                lambda r, l, p, kq, c, w, ml: _band_caps_body(
+                    r, l, p, kq, c, w, shard_k=is_k, nk=nk, m_logical=ml, **kw),
+                mesh=mesh, in_specs=(rep, rep, psi_spec, by_all, by_all, by_all, rep),
+                out_specs=rep, check_vma=False))
+        _BAND_CAPS_PROGRAMS[key] = prog
+
+    if use_ibz:
+        out_d = prog(rows_d, lat_d, st["psi_pack"], st["meta_dev"], st["perms"][0], st["perms"][1],
+                     kq_d, c_caps, w_d, m_logical_d)
     else:
-        fn = jax.jit(shard_map(
-            lambda rows, lat, psi, meta, pk, ipk, kq, kinv, c, w: _objective_body(
-                rows, lat, psi, kq, kq.T, kinv.T, c, w, ibz_meta=meta, perm_k=pk, inv_perm_k=ipk, **kw),
-            mesh=mesh, in_specs=(rep, rep, (rep,) * 4, (rep,) * 6, rep, rep, by_all, by_all, by_all, by_all),
-            out_specs=(rep,) * 4, check_vma=False))
-    _PROGRAMS[key] = fn
-    return fn
+        out_d = prog(rows_d, lat_d, st["psi_pack"], kq_d, c_caps, w_d, m_logical_d)
+    return np.asarray(out_d.addressable_data(0), dtype=np.float64)
+
+
+def band_caps(problem: RefineProblem, rows, lattice, *, mesh,
+              shard_mode: str = "auto", ibz: bool = True, ibz_tol: float = 1e-10,
+              stream_k="auto") -> np.ndarray:
+    """Forward-only exchange sums ``(n_k, L, 3) float64`` at ``u = rows / lattice`` (zero backward/adjoint work)."""
+    if shard_mode not in ("auto", "q", "k"):
+        raise ValueError(f"shard_mode must be 'auto', 'q', or 'k'; got {shard_mode!r}")
+    if stream_k not in ("auto", True, False):
+        raise ValueError(f"stream_k must be 'auto', True, or False; got {stream_k!r}")
+    rep = NamedSharding(mesh, PartitionSpec())
+    n_dev = int(mesh.devices.size)
+    budget = _rank_hbm_budget_bytes(mesh)
+    rows_np = np.asarray(rows, np.int32)
+    lat_np = np.asarray(lattice, np.int32).reshape(3)
+    m = int(rows_np.shape[0])
+    m_pad = _bucket_m(m)
+    rows_pad = rows_np if m_pad == m else np.ascontiguousarray(np.pad(rows_np, ((0, m_pad - m), (0, 0))))
+    nk = len(problem.live)
+    nk_pad = -(-nk // n_dev) * n_dev
+    plan = _window_plan(problem.left, problem.right, problem.n_occ)
+    kq_d, _, _, _, c_kf_d, w_d, n_q = _q_side(problem, mesh)
+    rows_d = device_put_process_local(rows_pad, rep)
+    lat_d = device_put_process_local(lat_np, rep)
+    m_logical_d = device_put_process_local(np.int32(m), rep)
+    nb, ns, ng = _psi_shape_cached(problem)
+    tbl = _get_ibz_table(problem, ibz_tol) if ibz else None
+    perm_res = (_ibz_perms_and_uniq_dev(tbl, rows_np.astype(np.float64) / lat_np.astype(np.float64)[None, :],
+                                        mesh, m_pad=m_pad)
+                if tbl is not None else None)
+    st = _prepare_objective(
+        problem, tbl, perm_res, m_pad, mesh, plan, kq_d, c_kf_d, w_d,
+        n_q, nk, nk_pad, nb, ns, ng, budget, shard_mode=shard_mode,
+        stream_k=stream_k, orbit_grad=False, use_ub=False, use_kconv=False, expected_evals=1)
+    return _eval_band_caps(
+        problem, tbl, st, rows_d, lat_d, m_logical_d, kq_d, c_kf_d, w_d,
+        mesh=mesh, plan=plan, nk=nk, nb=nb, ns=ns, m_pad=m_pad, budget=budget)
 
 
 def value_and_grad(problem: RefineProblem, rows, lattice, *, mesh,
                    shard_mode: str = "auto", ibz: bool = True, ibz_tol: float = 1e-10,
-                   use_nufft_psi="auto", nufft_w: int = 8, nufft_sigma: float = 2.0,
-                   stream_k="auto", orbit_grad: bool = False) -> RefineValue:
-    """``J`` (Eq. 5), ``J_v``, ``J_x`` and ``dJ/du (N, 3)`` at ``u = rows / lattice``.
+                   stream_k="auto", orbit_grad: bool = False,
+                   use_ub="auto", use_kconv="auto",
+                   expected_evals: int = 1) -> RefineValue:
+    """``J`` (Eq. 5), ``J_v``, ``J_x``, ``dJ/du (N, 3)``, and ``band_caps (n_k, L, 3)`` at ``u = rows / lattice``.
 
     ``rows (N, 3)`` integers in ``[0, lattice_a)``; ``lattice`` the 3 extents; ``mesh`` the runtime's
     mesh (q sharded over all of its axes by name).  Every rank gets bitwise the same numbers.
@@ -2237,8 +4573,10 @@ def value_and_grad(problem: RefineProblem, rows, lattice, *, mesh,
         raise ValueError(f"shard_mode must be 'auto', 'q', or 'k'; got {shard_mode!r}")
     if stream_k not in ("auto", True, False):
         raise ValueError(f"stream_k must be 'auto', True, or False; got {stream_k!r}")
-    if use_nufft_psi not in ("auto", True, False):
-        raise ValueError(f"use_nufft_psi must be 'auto', True, or False; got {use_nufft_psi!r}")
+    if use_ub not in ("auto", True, False):
+        raise ValueError(f"use_ub must be 'auto', True, or False; got {use_ub!r}")
+    if use_kconv not in ("auto", True, False):
+        raise ValueError(f"use_kconv must be 'auto', True, or False; got {use_kconv!r}")
 
     rep = NamedSharding(mesh, PartitionSpec())
     n_dev = int(mesh.devices.size)
@@ -2259,366 +4597,43 @@ def value_and_grad(problem: RefineProblem, rows, lattice, *, mesh,
     nb, ns, ng = _psi_shape_cached(problem)
 
     tbl = _get_ibz_table(problem, ibz_tol) if ibz else None
-    perms = (_ibz_perms_dev(tbl, rows_np.astype(np.float64) / lat_np.astype(np.float64)[None, :], mesh, m_pad=m_pad)
-             if tbl is not None else None)
-    if tbl is not None and perms is not None:
-        g_bounds = _g_bounds_from_miller(problem.miller, np.asarray(problem.live, dtype=bool))
-        use_nufft = _should_use_nufft_psi(
-            tbl.nk_ibz, nb, ns, ng, g_bounds, n_dev, "q", budget,
-            use_nufft_psi=use_nufft_psi, nufft_w=nufft_w, nufft_sigma=nufft_sigma)
-        psi_ibz, meta_dev = _ibz_psi_resident(problem, tbl, mesh, g_bounds, use_nufft, nufft_w, nufft_sigma)
-        c_rot_d = _ibz_c_rotated(problem, tbl, c_kf_d, kq_d, mesh)
-        stream_now = _should_stream_k(tbl.nk_ibz, plan.n_u, ns, m_pad, budget, stream_k=stream_k)
-        hoist_x = (nk * nb * ns * m_pad * 16) <= int(_X_HOIST_HBM_FRACTION * budget)
-        hoist_grams = (not stream_now) and ((nk * plan.n_u * (ns * m_pad) ** 2 * 16) <= int(_GRAM_HBM_FRACTION * budget))
-        prog = _program_ibz(
-            mesh, plan, float(problem.ridge_rel), g_bounds, stream_now, hoist_x, hoist_grams,
-            bool(orbit_grad), use_nufft, nb, ns, nufft_w, nufft_sigma, chunk_bytes,
-            padded=True, budget=budget)
-        out = prog(rows_d, lat_d, psi_ibz, meta_dev, perms[0], perms[1], kq_d, kinv_d, c_rot_d, w_d, m_logical_d)
+    perm_res = (_ibz_perms_and_uniq_dev(tbl, rows_np.astype(np.float64) / lat_np.astype(np.float64)[None, :],
+                                        mesh, m_pad=m_pad)
+                if tbl is not None else None)
+    st = _prepare_objective(
+        problem, tbl, perm_res, m_pad, mesh, plan, kq_d, c_kf_d, w_d,
+        n_q, nk, nk_pad, nb, ns, ng, budget, shard_mode=shard_mode,
+        stream_k=stream_k, orbit_grad=bool(orbit_grad),
+        use_ub=use_ub, use_kconv=use_kconv, expected_evals=int(expected_evals))
+
+    flags, ex_specs, ex_args = _layer2_specs(mesh, st)
+    prog = _program_objective(
+        mesh, nk, nk_pad, plan, float(problem.ridge_rel), nb, ns,
+        chunk_bytes, budget, bool(orbit_grad), st, flags, ex_specs)
+    if st["use_ibz"]:
+        out = prog(rows_d, lat_d, st["psi_pack"], st["meta_dev"], st["perms"][0], st["perms"][1],
+                   kq_d, kinv_d, w_d, m_logical_d, *ex_args)
+    elif st["mode"] == "q":
+        out = prog(rows_d, lat_d, st["psi_pack"], kq_d, kinv_d, w_d, m_logical_d, *ex_args)
     else:
-        psi_bytes = nk * nb * ns * ng * 16 + int(np.asarray(problem.miller).nbytes)
-        mode = _choose_shard_mode(shard_mode, n_dev, n_q, nk, psi_bytes, budget)
-        psi_pack, g_bounds, _ = (_resident(problem, mesh) if mode == "q"
-                                 else _resident_k_sharded(problem, mesh, nk_pad))
-        use_nufft = _should_use_nufft_psi(
-            nk, nb, ns, ng, g_bounds, n_dev, mode, budget,
-            use_nufft_psi=use_nufft_psi, nufft_w=nufft_w, nufft_sigma=nufft_sigma)
-        if use_nufft:
-            psi_pack = _nufft_pack_full(problem, mesh, mode, nk_pad, g_bounds, nufft_w, nufft_sigma)
-        stream_now = _should_stream_k(nk, plan.n_u, ns, m_pad, budget, stream_k=stream_k)
-        prog = _program_full(
-            mesh, nk, nk_pad, plan, float(problem.ridge_rel), g_bounds,
-            mode, stream_now, use_nufft, nb, ns, nufft_w, nufft_sigma, chunk_bytes,
-            padded=True, budget=budget)
-        out = (prog(rows_d, lat_d, psi_pack, kq_d, kinv_d, c_kf_d, w_d, m_logical_d) if mode == "q"
-               else prog(rows_d, lat_d, psi_pack, kq_d, kq_t_d, kinv_t_d, c_kf_d, w_d, m_logical_d))
+        out = prog(rows_d, lat_d, st["psi_pack"], kq_d, kq_t_d, kinv_t_d, w_d, m_logical_d, *ex_args)
     j, j_v, j_x, grad = (np.asarray(o.addressable_data(0)) for o in out)
-    return RefineValue(float(j), float(j_v), float(j_x), grad[:m].astype(np.float64))
+    caps = _eval_band_caps(
+        problem, tbl, st, rows_d, lat_d, m_logical_d, kq_d, c_kf_d, w_d,
+        mesh=mesh, plan=plan, nk=nk, nb=nb, ns=ns, m_pad=m_pad, budget=budget)
+    return RefineValue(float(j), float(j_v), float(j_x), grad[:m].astype(np.float64), caps)
 
 
-# ── Variable-projection Gauss-Newton Hessian (IBZ + ES-NUFFT, zero 5D transposes, batched 18-GEMM) ────────────────
-def _pull_hess_blocks_all(h6_pair, k_jac, orbit_idx, var_pos, n_rep: int):
-    """Exact block-sparse ``sum_{a,b} J_a^T H_{ab} J_b`` for BOTH ``(Hv, Hx)`` in 6 ``segment_sum``s total."""
-    h00, h01, h02, h11, h12, h22 = (h6_pair[:, i] for i in range(6))
-    h_full = jnp.stack([
-        jnp.stack([h00, h01, h02], axis=1),
-        jnp.stack([jnp.swapaxes(h01, -2, -1), h11, h12], axis=1),
-        jnp.stack([jnp.swapaxes(h02, -2, -1), jnp.swapaxes(h12, -2, -1), h22], axis=1),
-    ], axis=1)                                                                  # (2, 3, 3, M, M)
-    s_cols = [
-        jax.ops.segment_sum(jnp.einsum("ma,tabmn->mtbn", k_jac[:, :, k1], h_full),
-                            orbit_idx, num_segments=n_rep, indices_are_sorted=True)
-        for k1 in (0, 1, 2)
-    ]
-    s_mat = jnp.stack(s_cols, axis=1).reshape(3 * n_rep, 2, 3, -1)[var_pos]     # (nf, 2, 3, M)
-    b_cols = [
-        jax.ops.segment_sum(jnp.einsum("nb,ftbn->ntf", k_jac[:, :, k2], s_mat),
-                            orbit_idx, num_segments=n_rep, indices_are_sorted=True)
-        for k2 in (0, 1, 2)
-    ]
-    h_red = jnp.stack(b_cols, axis=1).reshape(3 * n_rep, 2, -1)[var_pos]
-    return jnp.transpose(h_red, (1, 2, 0))                                      # (2, nf, nf)
-
-
-def _gn_10blocks_seg(y4_seg):
-    """Compute all 10 unique Hermitian Gram blocks ``((0..3,0), (1,1..3), (2,2..3), (3,3))`` in 4 wide GEMMs."""
-    b0 = jnp.conj(lax.dot_general(jnp.conj(y4_seg), y4_seg[0], (((1,), (0,)), ((), ()))))
-    b1 = jnp.moveaxis(
-        jnp.conj(lax.dot_general(jnp.conj(y4_seg[1]), y4_seg[1:4], (((0,), (1,)), ((), ())))), 1, 0)
-    b2 = jnp.moveaxis(
-        jnp.conj(lax.dot_general(jnp.conj(y4_seg[2]), y4_seg[2:4], (((0,), (1,)), ((), ())))), 1, 0)
-    b3 = jnp.conj(_pin_rm(jnp.conj(y4_seg[3]).T @ y4_seg[3]))[None]
-    return jnp.concatenate([b0, b1, b2, b3], axis=0)
-
-
-def _gn_10blocks_stack(y4, plan: _WindowPlan):
-    """Deduplicated 10-block Gram stack ``(10, n_u, ns, M, ns, M)`` for one k via 4 wide GEMMs per segment."""
-    _, nb, ns, m = y4.shape
-    nsm = ns * m
-    y4_m = y4.reshape(4, nb, nsm)
-    out = [None] * plan.n_u
-    for lo, hi, slots in plan.segs:
-        s10 = _gn_10blocks_seg(y4_m[:, lo:hi])
-        for slot in slots:
-            out[slot] = s10 if out[slot] is None else (out[slot] + s10)
-    z = jnp.zeros((10, nsm, nsm), y4.dtype)
-    return jnp.stack([z if o is None else o for o in out], axis=1).reshape(10, plan.n_u, ns, m, ns, m)
-
-
-def _gn_d6(gl, gx):
-    """Exact 6-pair ``Dm_u`` / ``Dd_u`` ``(6, M, M)`` contracting swapped axes directly (ZERO 5D transposes)."""
-    ns = gl.shape[1]
-    base = (jnp.sum(jnp.conj(gl[4:10]) * gx[0:1], axis=(1, 3))
-            + jnp.sum(jnp.conj(gl[0:1]) * gx[4:10], axis=(1, 3)))
-    cross = []
-    for a, b in _UPPER_PAIRS:
-        s1 = sum(gl[1 + a, s, :, t, :] * gx[1 + b, t, :, s, :].T for s in range(ns) for t in range(ns))
-        if a == b:
-            cross.append(jnp.conj(s1) + s1.T)
-        else:
-            s2 = sum(gl[1 + b, t, :, s, :].T * gx[1 + a, s, :, t, :] for s in range(ns) for t in range(ns))
-            cross.append(jnp.conj(s1) + s2)
-    return base + jnp.stack(cross, axis=0)
-
-
-def _unfold_x4_one(x4_par, perm, phase, d_spin, is_trs, r_k):
-    """Unfold IBZ parent ``(4, B, ns, M)`` (value + 3 spatial gradients) to child k in parent band gauge."""
-    y = jnp.where(is_trs, jnp.conj(x4_par), x4_par)[:, :, :, perm]
-    ns = x4_par.shape[2]
-    if ns == 2:
-        y = _spinor_matvec_2x2(y, d_spin)
-    elif ns > 2:
-        y = jnp.einsum("ab,cmbu->cmau", d_spin, y)
-    y = y * phase[None, None, None, :]
-    dy = jnp.einsum("ja,jbsm->absm", r_k, y[1:4])
-    return jnp.concatenate([y[0:1], dy], axis=0)
-
-
-def _eval_psi4_all(psi_pack, rows, lattice, u, g_bounds, use_nufft: bool, nb: int, ns: int,
-                   nufft_w: int, nufft_beta: float, chunk_bytes: int):
-    """Evaluate ``(psi, d_x psi, d_y psi, d_z psi) -> (nk_eff, 4, B, ns, M)`` via ES-NUFFT or 1D phase tables."""
-    m = rows.shape[0]
-    kpts = psi_pack[3]
-    ek = jnp.exp((2j * jnp.pi) * (kpts @ u.T))
-    if use_nufft:
-        u_psi = psi_pack[0]
-        weights = _en.prepare_eval_weights(u, u_psi.shape[1:4], w=nufft_w, beta=nufft_beta, need_grad=True)
-
-        def one_k_nufft(a):
-            u_k, kvec, ek_k = a
-            val, dval = _en.eval_and_grad_nufft(
-                u_k, u, w=nufft_w, beta=nufft_beta, chunk_bytes=chunk_bytes, weights=weights)
-            psi0 = val * ek_k[None, :]
-            dpsi = dval * ek_k[None, None, :] + (2j * jnp.pi) * kvec[:, None, None] * psi0[None, :, :]
-            return jnp.concatenate([psi0[None], dpsi], axis=0).reshape(4, nb, ns, m)
-
-        return lax.map(one_k_nufft, (u_psi, kpts, ek))
-
-    tables = _phase_tables_1d(rows, lattice, g_bounds)
-
-    def one_k_dft(a):
-        cg, gk, lv, kv, ekk = a
-        ph = _phases_from_tables(gk, lv, ekk, tables, g_bounds)
-        gvec_k = gk.astype(jnp.float64) + kv[None, :]
-        dph = (2j * jnp.pi) * (gvec_k[:, :, None] * ph[:, None, :])
-        ph4 = jnp.concatenate([ph[:, None, :], dph], axis=1).reshape(cg.shape[-1], 4 * m)
-        out = _pin_rm(cg.reshape(-1, cg.shape[-1]) @ ph4).reshape(nb, ns, 4, m)
-        return jnp.transpose(out, (2, 0, 1, 3))
-
-    return lax.map(one_k_dft, (psi_pack[0], psi_pack[1], psi_pack[2], kpts, ek))
-
-
-def _gn_kernel(mesh, plan: _WindowPlan, ridge_rel: float, g_bounds, stream_k: bool, n_rep: int,
-               use_ibz: bool, use_nufft: bool, nb: int, ns: int,
-               nufft_w: int, nufft_sigma: float, chunk_bytes: int):
-    """Cached mesh-sharded Gauss-Newton Hessian kernel (IBZ + ES-NUFFT, zero 5D transposes, batched 18-GEMM)."""
-    axes = tuple(mesh.axis_names)
-    c_axes = axes if int(mesh.devices.size) > 1 else ()
-    key = (mesh, plan, float(ridge_rel), tuple(g_bounds), bool(stream_k), int(n_rep),
-           bool(use_ibz), bool(use_nufft), int(nb), int(ns), int(nufft_w), float(nufft_sigma), int(chunk_bytes))
-    if key in _GN_KERNELS:
-        return _GN_KERNELS[key]
-
-    (l0, l1), (r0, r1) = plan.left, plan.right
-    nl, nb_r = l1 - l0, r1 - r0
-    ua_np = np.array([a for a, _ in _UPPER_PAIRS], dtype=np.int32)
-    ub_np = np.array([b for _, b in _UPPER_PAIRS], dtype=np.int32)
-    nufft_beta = _en.default_beta(nufft_w, nufft_sigma)
-
-    def _run_gn(rows, lattice, psi_pack, k_jac, orbit_idx, var_pos, kq_loc, c_kf_loc, w_loc,
-                ibz_meta=None, perm_k=None):
-        nk = kq_loc.shape[1]
-        m = rows.shape[0]
-        nsm = ns * m
-        norm_v, norm_x = _norms_ordered(c_kf_loc, w_loc, plan.no, c_axes)
-        u = rows.astype(jnp.float64) / lattice.astype(jnp.float64)[None, :]
-        x4_src = _eval_psi4_all(
-            psi_pack, rows, lattice, u, g_bounds, use_nufft, nb, ns, nufft_w, nufft_beta, chunk_bytes)
-        if ibz_meta is not None:
-            k_to_ibz, R_k, tau_k, k_parent_vec, is_trs_k, d_spin_k = ibz_meta
-            phase_k = _ibz_phases(u, R_k, tau_k, k_parent_vec, is_trs_k, perm_k)
-            x4 = lax.map(
-                lambda a: _unfold_x4_one(x4_src[a[0]], a[1], a[2], a[3], a[4], a[5]),
-                (k_to_ibz, perm_k, phase_k, d_spin_k, is_trs_k, R_k))
-        else:
-            x4 = x4_src
-        g10 = None if stream_k else lax.map(lambda y4: _gn_10blocks_stack(y4, plan), x4)
-
-        idx = jnp.arange(m)
-        ua_j, ub_j = jnp.asarray(ua_np), jnp.asarray(ub_np)
-        P4 = lambda a, b: jnp.sum(jnp.conj(a) * b, axis=(-4, -2))
-        npr = c_kf_loc.shape[4]
-        dt = x4.dtype
-        z_g, z_e, z_d, z_b = (jnp.zeros((m, m), dt), jnp.zeros((3, m, m), dt),
-                              jnp.zeros((6, m, m), dt), jnp.zeros((npr, m), dt))
-
-        def one_q(acc_h, qa):
-            kq_row, c_q, w_q = qa
-
-            def one_k(acc, ka):
-                ik, kp, c_k = ka
-                if stream_k:
-                    gl = _gn_10blocks_seg(x4[ik].reshape(4, nb, nsm)[:, l0:l1]).reshape(10, ns, m, ns, m)
-                    gro = _gn_10blocks_stack(x4[kp], plan)
-                    gr = gro[:, plan.idx_r]
-                    go = gro[:, plan.idx_o] if plan.idx_o >= 0 else None
-                else:
-                    gl = g10[ik, :, plan.idx_l]
-                    gr = g10[kp, :, plan.idx_r]
-                    go = g10[kp, :, plan.idx_o] if plan.idx_o >= 0 else None
-
-                G = P4(gl[0], gr[0])
-                E = P4(gl[1:4], gr[0:1]) + P4(gl[0:1], gr[1:4])
-                Dm_u = _gn_d6(gl, gr)
-                if plan.idx_o < 0:
-                    Gd, Ed, Dd_u = z_g, z_e, z_d
-                elif plan.idx_o == plan.idx_r:
-                    Gd, Ed, Dd_u = G, E, Dm_u
-                else:
-                    Gd = P4(gl[0], go[0])
-                    Ed = P4(gl[1:4], go[0:1]) + P4(gl[0:1], go[1:4])
-                    Dd_u = _gn_d6(gl, go)
-
-                fr = x4[kp, 0, r0:r1].reshape(nb_r, nsm)
-                t = _pin_rm(lax.dot_general(
-                    c_k.reshape(nb_r, nl * npr), fr, (((0,), (0,)), ((), ())))).reshape(nl, npr, ns, m)
-                bk = jnp.sum(jnp.conj(x4[ik, 0, l0:l1])[:, None, :, :] * t, axis=(0, 2))
-                return (acc[0] + G, acc[1] + E, acc[2] + Dm_u,
-                        acc[3] + Gd, acc[4] + Ed, acc[5] + Dd_u, acc[6] + bk), None
-
-            (G, E, Dm_u, Gd, Ed, Dd_u, bm_pm), _ = lax.scan(
-                one_k, (z_g, z_e, z_d, z_g, z_e, z_d, z_b), (jnp.arange(nk, dtype=jnp.int32), kq_row, c_q))
-            bm = bm_pm.T
-            g = 0.5 * (G + jnp.conj(G.T))
-            gd = 0.5 * (Gd + jnp.conj(Gd.T))
-            lam = ridge_rel * jnp.real(jnp.trace(g)) / m
-            chol = jnp.linalg.cholesky(g.at[idx, idx].add(lam))
-            cs = lambda rhs: jax.scipy.linalg.solve_triangular(
-                chol, jax.scipy.linalg.solve_triangular(chol, rhs, lower=True), lower=True, trans="C")
-            e_rhs = jnp.conj(jnp.transpose(E, (2, 0, 1))).reshape(m, 3 * m)
-            sol_all = cs(jnp.concatenate([bm, e_rhs], axis=1))
-            a_sol = sol_all[:, :npr]
-            F = jnp.conj(jnp.transpose(sol_all[:, npr:].reshape(m, 3, m), (1, 2, 0)))
-            W = _pin_rm(jnp.conj(a_sol) @ a_sol.T)
-            Eh = jnp.conj(jnp.transpose(E, (0, 2, 1)))
-            Edh = jnp.conj(jnp.transpose(Ed, (0, 2, 1)))
-            Fh = jnp.conj(jnp.transpose(F, (0, 2, 1)))
-            Mh = jnp.einsum("ij,bjk->bik", gd, Fh) - Edh
-            prod18 = lax.dot_general(
-                jnp.concatenate([F[ua_j], Ed[ua_j], F[ua_j]], axis=0),
-                jnp.concatenate([Eh[ub_j], Fh[ub_j], Mh[ub_j]], axis=0),
-                (((2,), (1,)), ((0,), (0,))))
-            hv_all = 2.0 * jnp.real(W[None] * (Dm_u - prod18[0:6]))
-            hx_all = 2.0 * jnp.real(W[None] * (Dd_u - prod18[6:12] + prod18[12:18]))
-            return (acc_h[0] + w_q * hv_all, acc_h[1] + w_q * hx_all), None
-
-        zh6 = jnp.zeros((6, m, m), jnp.float64)
-        (hv6, hx6), _ = lax.scan(one_q, (zh6, zh6), (kq_loc, c_kf_loc, w_loc))
-        stacked = _pull_hess_blocks_all(jnp.stack([hv6, hx6], axis=0), k_jac, orbit_idx, var_pos, n_rep)
-        if c_axes:
-            stacked = ordered_psum(stacked, c_axes)
-        return stacked[0] / norm_v, (stacked[1] / norm_x if plan.no > 0 else jnp.zeros_like(stacked[1]))
-
-    rep, by_all = PartitionSpec(), PartitionSpec(axes)
-    if use_ibz:
-        fn = jax.jit(shard_map(
-            lambda rows, lat, psi, meta, pk, kj, oi, vp, kq, c, w: _run_gn(
-                rows, lat, psi, kj, oi, vp, kq, c, w, ibz_meta=meta, perm_k=pk),
-            mesh=mesh,
-            in_specs=(rep, rep, (rep,) * 4, (rep,) * 6, rep, rep, rep, rep, by_all, by_all, by_all),
-            out_specs=(rep, rep), check_vma=False))
-    else:
-        fn = jax.jit(shard_map(
-            lambda rows, lat, psi, kj, oi, vp, kq, c, w: _run_gn(
-                rows, lat, psi, kj, oi, vp, kq, c, w),
-            mesh=mesh,
-            in_specs=(rep, rep, (rep,) * 4, rep, rep, rep, by_all, by_all, by_all),
-            out_specs=(rep, rep), check_vma=False))
-    _GN_KERNELS[key] = fn
-    return fn
-
-
-def gn_hessian(problem: RefineProblem, rows, lattice, Rinv, tau, avec, *, mesh,
-               stream_k="auto", parts: bool = False, ibz: bool = True, ibz_tol: float = 1e-10,
-               use_nufft_psi="auto", nufft_w: int = 8, nufft_sigma: float = 2.0):
-    """Variable-projection Gauss-Newton Hessian of ``J = 0.5 (J_v + J_x)`` in the reduced orbit variables.
-
-    Reuses cached IBZ / full-BZ ``psi`` (and ES Type-2 3D NUFFT grids when active), eliminates 5D transpose
-    copies via :func:`_gn_d6`, batches triangular solves and 18-GEMM contractions, and pulls back orbit
-    Jacobians once outside the ``q``-scan via block-sparse ``segment_sum``.
-    """
-    if stream_k not in ("auto", True, False):
-        raise ValueError(f"stream_k must be 'auto', True, or False; got {stream_k!r}")
-    if use_nufft_psi not in ("auto", True, False):
-        raise ValueError(f"use_nufft_psi must be 'auto', True, or False; got {use_nufft_psi!r}")
-    from symmetry_maps import lattice_orbit_structure, require_invariant_lattice
-    from .refine_descent import reduced_basis
-
-    lat = tuple(int(v) for v in np.asarray(lattice).reshape(3))
-    m_arr = np.asarray(lat, dtype=np.int64)
-    rows_np = np.asarray(rows, dtype=np.int64)
-    Rinv_np = np.asarray(Rinv, dtype=np.int64)
-    tau_np = np.asarray(tau, dtype=np.float64)
-    orbit_id, rep_index, _, projector = lattice_orbit_structure(rows_np, lat, Rinv_np, tau_np)
-    A, t = require_invariant_lattice(lat, Rinv_np, tau_np)
-    images = (np.einsum("sab,ob->soa", A, rows_np[rep_index]) + t[:, None, :]) % m_arr
-    op = np.argmax(np.all(images[:, orbit_id, :] == rows_np[None], axis=-1), axis=0)
-    basis = reduced_basis(projector, avec)
-    active = np.any(basis != 0.0, axis=1)
-    n_rep = int(len(rep_index))
-    var_pos = np.flatnonzero(active.reshape(-1)).astype(np.int32)
-    order = np.argsort(orbit_id, kind="stable")
-    rows_ord = rows_np[order].astype(np.int32)
-    orbit_ord = orbit_id[order].astype(np.int32)
-    k_jac = np.einsum("iab,ibc->iac", Rinv_np[op[order]].astype(np.float64), basis[orbit_ord])
-
-    n_dev = int(mesh.devices.size)
-    budget = _rank_hbm_budget_bytes(mesh)
-    chunk_bytes = min(_en._DEFAULT_CHUNK_BYTES, max(4 << 20, budget // 1024))
-    kq_d, _, _, _, c_kf_d, w_d, _ = _q_side(problem, mesh)
-    nk = len(problem.live)
-    m = len(rows_ord)
-    nb, ns, ng = _psi_shape_cached(problem)
-    plan = _window_plan(problem.left, problem.right, problem.n_occ)
-    stream_now = (int(nk) * 10 * int(plan.n_u) * (int(ns) * m) ** 2 * 16 > int(_GN_GRAM4_HBM_FRACTION * budget)
-                  if stream_k == "auto" else bool(stream_k))
-
-    rep = NamedSharding(mesh, PartitionSpec())
-    rows_d = device_put_process_local(rows_ord, rep)
-    lat_d = device_put_process_local(np.asarray(lat, dtype=np.int32), rep)
-    kj_d = device_put_process_local(np.ascontiguousarray(k_jac), rep)
-    oi_d = device_put_process_local(orbit_ord, rep)
-    vp_d = device_put_process_local(var_pos, rep)
-
-    tbl = _get_ibz_table(problem, ibz_tol) if ibz else None
-    perms = (_ibz_perms_dev(tbl, rows_ord.astype(np.float64) / m_arr.astype(np.float64)[None, :], mesh)
-             if tbl is not None else None)
-    if tbl is not None and perms is not None:
-        g_bounds = _g_bounds_from_miller(problem.miller, np.asarray(problem.live, dtype=bool))
-        use_nufft = _should_use_nufft_psi(
-            tbl.nk_ibz, nb, ns, ng, g_bounds, n_dev, "q", budget,
-            use_nufft_psi=use_nufft_psi, nufft_w=nufft_w, nufft_sigma=nufft_sigma)
-        psi_ibz, meta_dev = _ibz_psi_resident(problem, tbl, mesh, g_bounds, use_nufft, nufft_w, nufft_sigma)
-        c_rot_d = _ibz_c_rotated(problem, tbl, c_kf_d, kq_d, mesh)
-        kernel = _gn_kernel(
-            mesh, plan, float(problem.ridge_rel), g_bounds, stream_now, n_rep,
-            True, use_nufft, nb, ns, nufft_w, nufft_sigma, chunk_bytes)
-        Hv_d, Hx_d = kernel(rows_d, lat_d, psi_ibz, meta_dev, perms[0], kj_d, oi_d, vp_d, kq_d, c_rot_d, w_d)
-    else:
-        g_bounds = _g_bounds_from_miller(problem.miller, np.asarray(problem.live, dtype=bool))
-        use_nufft = _should_use_nufft_psi(
-            nk, nb, ns, ng, g_bounds, n_dev, "q", budget,
-            use_nufft_psi=use_nufft_psi, nufft_w=nufft_w, nufft_sigma=nufft_sigma)
-        psi_pack = (_nufft_pack_full(problem, mesh, "q", nk, g_bounds, nufft_w, nufft_sigma)
-                    if use_nufft else _resident(problem, mesh)[0])
-        kernel = _gn_kernel(
-            mesh, plan, float(problem.ridge_rel), g_bounds, stream_now, n_rep,
-            False, use_nufft, nb, ns, nufft_w, nufft_sigma, chunk_bytes)
-        Hv_d, Hx_d = kernel(rows_d, lat_d, psi_pack, kj_d, oi_d, vp_d, kq_d, c_kf_d, w_d)
-
-    Hv = np.asarray(Hv_d.addressable_data(0))
-    Hx = np.asarray(Hx_d.addressable_data(0))
-    Hv, Hx = 0.5 * (Hv + Hv.T), 0.5 * (Hx + Hx.T)
-    H = 0.5 * (Hv + Hx)
-    return (H, Hv, Hx) if parts else H
+def refine_points_device_accelerated(problem: RefineProblem, rows, lattice, Rinv, tau, avec, *, mesh,
+                                     fine_lattice, max_iters: int, stop: tuple[int, float],
+                                     multiplicity_precond: bool = True, accept_cap: bool = False,
+                                     orbit_grad: bool = True, shard_mode: str = "auto", ibz: bool = True,
+                                     ibz_tol: float = 1e-10, stream_k="auto",
+                                     use_ub="auto", use_kconv="auto"):
+    """Compatibility alias delegating to unified :func:`centroid.refine_descent.refine_points_device`."""
+    from .refine_descent import refine_points_device
+    return refine_points_device(
+        problem, rows, lattice, Rinv, tau, avec, mesh=mesh, fine_lattice=fine_lattice,
+        max_iters=max_iters, stop=stop, multiplicity_precond=multiplicity_precond,
+        accept_cap=accept_cap, orbit_grad=orbit_grad, shard_mode=shard_mode, ibz=ibz,
+        ibz_tol=ibz_tol, stream_k=stream_k, use_ub=use_ub, use_kconv=use_kconv)

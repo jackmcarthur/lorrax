@@ -110,6 +110,7 @@ void LRX_C_ENTRY(lrx_mesh_context_destroy)(int64_t handle) {
     lorrax_ffi::ctx_registry::forget_handle(handle);
     auto* ctx = reinterpret_cast<lorrax_ffi::mesh::MeshCtx*>(handle);
     if (ctx == nullptr) return;
+    lorrax_ffi::mesh::run_mesh_cleanup_hooks(ctx);
     if (ctx->owns_comm && ctx->comm != MPI_COMM_NULL) {
         int finalized = 0;
         MPI_Finalized(&finalized);

@@ -39,7 +39,7 @@ namespace lorrax_ffi::phdf5 {
 
 namespace ffi = ::xla::ffi;
 
-void settle_pinned_buf(PhdfCtx* ctx);
+// Declared in ctx.h (settle_pinned_buf).
 
 static inline bool selection_fills(hid_t memspace,
                                    const std::vector<hsize_t>& mem_dims)

@@ -817,6 +817,111 @@ def _one_leg_take(mesh_xy: Mesh):
     return take, stack
 
 
+_Q0_ONE_LEG_CACHE: dict = {}
+
+
+def _q0_one_leg_extract(mesh_xy: Mesh, polar: bool):
+    """Cached jit extracting only the literal ``q = 0, G = 0`` one-leg row.
+
+    Avoids unfolding all ``N_k`` q-points when only ``q = 0`` is consumed.
+    """
+    key = (id(mesh_xy), bool(polar))
+    hit = _Q0_ONE_LEG_CACHE.get(key)
+    if hit is not None:
+        return hit
+    in_z = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
+    rep_sh = NamedSharding(mesh_xy, P())
+    if not polar:
+        out_sh = NamedSharding(mesh_xy, P(None, 'x'))
+
+        @partial(jax.jit, in_shardings=(in_z, rep_sh, rep_sh), out_shardings=out_sh)
+        def extract(zeta_cols, p0, slot0):
+            row = jax.lax.dynamic_slice_in_dim(zeta_cols, p0, 1, axis=0)
+            return jax.lax.dynamic_index_in_dim(row, slot0, axis=2, keepdims=False)
+    else:
+        r_sh = NamedSharding(mesh_xy, P(None))
+        out_sh = NamedSharding(mesh_xy, P(None, None, 'x'))
+
+        @partial(jax.jit, in_shardings=(in_z, rep_sh, rep_sh, r_sh), out_shardings=out_sh)
+        def extract(zeta_cols, p0, slot0, r_col):
+            row = jax.lax.dynamic_slice_in_dim(zeta_cols, p0, 1, axis=0)
+            scalar = jax.lax.dynamic_index_in_dim(row, slot0, axis=2, keepdims=False)
+            return r_col[:, None, None] * scalar[None, :, :]
+
+    _Q0_ONE_LEG_CACHE[key] = extract
+    return extract
+
+
+def _try_q0_one_leg_direct(
+    parts, *, s, mesh_xy, one_leg_gvec, sym, unfold_sym,
+    sym_perm, q_irr_frac, full_to_irr_idx,
+):
+    """Extract only the ``q = 0, G = 0`` row from IBZ one-leg parts when identity-mapped.
+
+    Returns ``None`` if ``q = 0`` is not identity-mapped or lacks a unique
+    ``G = (0, 0, 0)`` parent slot, in which case the caller falls back to
+    ``unfold_isdf_one_leg``.
+    """
+    if (one_leg_gvec is None or sym is None or full_to_irr_idx is None
+            or unfold_sym is None or sym_perm is None or q_irr_frac is None):
+        return None
+    q_full_int = getattr(sym, 'kvecs_asints', None)
+    sym_mats = getattr(sym, 'sym_matrices', None)
+    if q_full_int is None or sym_mats is None:
+        return None
+    q_full_arr = np.asarray(q_full_int, dtype=np.int64)
+    if q_full_arr.ndim != 2 or q_full_arr.shape[0] < 1 or not np.all(q_full_arr[0] == 0):
+        return None
+    p0 = int(np.asarray(full_to_irr_idx, dtype=np.int64)[0])
+    s0 = int(np.asarray(unfold_sym, dtype=np.int64)[0])
+    n_spatial = int(np.asarray(sym_mats).shape[0])
+    q_irr_arr = np.asarray(q_irr_frac, dtype=np.float64)
+    if not (0 <= p0 < q_irr_arr.shape[0] and np.allclose(q_irr_arr[p0], 0.0, atol=1e-12)):
+        return None
+    if not (0 <= s0 < n_spatial):
+        return None
+    perm0 = np.asarray(sym_perm[s0], dtype=np.int32)
+    if perm0.ndim != 1 or not np.array_equal(perm0, np.arange(perm0.shape[0], dtype=np.int32)):
+        return None
+    g0_arr = np.asarray(one_leg_gvec[p0], dtype=np.int32)
+    if g0_arr.ndim != 2 or g0_arr.shape[0] != 3:
+        return None
+    g0_hits = np.flatnonzero(np.all(g0_arr == 0, axis=0))
+    if g0_hits.size != 1:
+        return None
+    slot0 = int(g0_hits[0])
+    target_part = None
+    local_p0 = 0
+    offset = 0
+    for part in parts:
+        qn = int(part.shape[0])
+        if p0 < offset + qn:
+            target_part = part
+            local_p0 = p0 - offset
+            break
+        offset += qn
+    if target_part is None or int(target_part.shape[1]) != int(perm0.shape[0]):
+        return None
+    from common.collectives import device_put_process_local
+    rep_sh = NamedSharding(mesh_xy, P())
+    p0_dev = device_put_process_local(np.int32(local_p0), rep_sh)
+    slot0_dev = device_put_process_local(np.int32(slot0), rep_sh)
+    action = str(s['one_leg_action']).strip().lower()
+    if action == 'scalar':
+        return _q0_one_leg_extract(mesh_xy, False)(target_part, p0_dev, slot0_dev)
+    if action == 'polar':
+        from symmetry_maps import current_component_action
+        r_col = np.asarray(
+            current_component_action(
+                sym, np.array([s0], dtype=np.int32), s['component_basis']
+            )[0, :, int(s['source_component'])],
+            dtype=np.complex128,
+        )
+        r_dev = device_put_process_local(r_col, NamedSharding(mesh_xy, P(None)))
+        return _q0_one_leg_extract(mesh_xy, True)(target_part, p0_dev, slot0_dev, r_dev)
+    return None
+
+
 _HEAD_PREPARE_CACHE: dict = {}
 
 
@@ -1273,14 +1378,14 @@ def _compute_V_q_g_flat_tiles(
             sym=sym, unfold_sym=unfold_sym,
             sym_perm=sym_perm, L_table=L_table, q_irr_frac=q_irr_frac,
             kgrid=kgrid, use_ibz=use_ibz, policy=policy,
-            full_to_irr_idx=full_to_irr_idx))
+            full_to_irr_idx=full_to_irr_idx, g0_q0_only=True))
     return out
 
 
 def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
                     one_leg_gvec, sym, unfold_sym, sym_perm,
                     L_table, q_irr_frac, kgrid, use_ibz, policy,
-                    full_to_irr_idx):
+                    full_to_irr_idx, g0_q0_only: bool = False):
     """One contracted tile → ``(V_q, g0 or None)``: the one-leg unfold of its
     literal G=0 columns and, on the charge tile, the IBZ covariance report and
     the restart capture."""
@@ -1288,24 +1393,34 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
     is_charge_cc = bool(s['is_charge_cc'])
     if s['one_leg']:
         parts = s.pop('parts')
-        zeta_cols = parts[0] if len(parts) == 1 else stack_cols(parts)
-        del parts
-        g0_acc = unfold_isdf_one_leg(
-            zeta_cols,
-            gvec_components=one_leg_gvec,
-            sym=sym,
-            sym_idx=unfold_sym,
-            sym_perm=sym_perm,
-            L_table=L_table,
-            q_irr_frac=q_irr_frac,
-            kgrid=kgrid,
-            mesh_xy=mesh_xy,
-            component_action=s['one_leg_action'],
-            source_component=s['source_component'],
-            **({} if s['one_leg_action'] == 'scalar'
-               else dict(component_basis=s['component_basis'])),
-        )
-        del zeta_cols
+        g0_direct = (
+            _try_q0_one_leg_direct(
+                parts, s=s, mesh_xy=mesh_xy, one_leg_gvec=one_leg_gvec,
+                sym=sym, unfold_sym=unfold_sym, sym_perm=sym_perm,
+                q_irr_frac=q_irr_frac, full_to_irr_idx=full_to_irr_idx)
+            if g0_q0_only else None)
+        if g0_direct is not None:
+            g0_acc = g0_direct
+            del parts
+        else:
+            zeta_cols = parts[0] if len(parts) == 1 else stack_cols(parts)
+            del parts
+            g0_acc = unfold_isdf_one_leg(
+                zeta_cols,
+                gvec_components=one_leg_gvec,
+                sym=sym,
+                sym_idx=unfold_sym,
+                sym_perm=sym_perm,
+                L_table=L_table,
+                q_irr_frac=q_irr_frac,
+                kgrid=kgrid,
+                mesh_xy=mesh_xy,
+                component_action=s['one_leg_action'],
+                source_component=s['source_component'],
+                **({} if s['one_leg_action'] == 'scalar'
+                   else dict(component_basis=s['component_basis'])),
+            )
+            del zeta_cols
 
     # ---- IBZ → full-BZ unfold (centroid double-permute) -------------
     if use_ibz:
@@ -1565,11 +1680,13 @@ def compute_head_channel_zeta(
     centroid_indices: np.ndarray | None = None,
     centroid_lattice=None,
     verbose: bool = True,
+    return_wedge: bool = False,
 ):
-    """The q != 0 Coulomb head channel, in the centroid basis, on the full BZ.
+    """The q != 0 Coulomb head channel, in the centroid basis, on the full BZ or IBZ wedge.
 
-    Returns ``(g_head, table)`` where ``g_head`` is
-    ``(n_q_full, k, n_rmu_padded)`` complex128 at ``P(None, None, 'x')`` and
+    Returns ``(g_head, table, full_to_irr_idx)`` where ``g_head`` is
+    ``(n_q, k, n_rmu_padded)`` complex128 at ``P(None, None, 'x')`` (with
+    ``n_q = n_q_ibz`` when ``return_wedge=True``, else ``n_q_full``) and
     ``table`` is the :class:`vcoul.HeadSlotTable` on the IBZ q-list.
     ``g_head[q, j, :]`` is ``zeta(q, mu, G_j)`` for the j-th slot attaining
     ``argmin |q+G|``, already multiplied by the tie mask — so padding
@@ -1657,7 +1774,7 @@ def compute_head_channel_zeta(
         take_sel = np.asarray(table.sel)
 
     policy = None
-    if use_ibz:
+    if use_ibz and not return_wedge:
         from .qgrid_symmetry import qgrid_trs_policy_for
         policy = qgrid_trs_policy_for(
             sym=sym, irr_idx_q=full_to_irr_idx,
@@ -1676,7 +1793,7 @@ def compute_head_channel_zeta(
     masked = _head_cols_prepare(mesh_xy)(gathered, mask_dev)   # (n_q_ibz, k, mu)
     del gathered
 
-    if use_ibz:
+    if use_ibz and not return_wedge:
         sel_arr = np.asarray(table.sel, dtype=np.int32)        # (n_q_ibz, k)
         source_g_all = np.take_along_axis(
             gvec_components, sel_arr[:, None, :], axis=2)      # (n_q_ibz, 3, k)

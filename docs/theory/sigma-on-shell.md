@@ -56,7 +56,7 @@ ownership or quadrature nodes.
 The derivative row inherits the value's quadrature certificate in the squared
 currency: on one pole through the production rule (`sigma_quadrature_eps =
 1e-4`, η = 0.25 eV), the derivative's error is 1.3 ε·η⁻² on a crossing box and
-0.18 ε·|d|⁻² on a sign-definite one (`tests/test_sigma_on_shell_cpu.py`,
+0.18 ε·|d|⁻² on a sign-definite one (`tests/unit/test_unit_sigma_and_ppm.py`,
 `test_single_pole_derivative_at_production_eps_eta`).
 
 ## The evaluation tables {#tables}
@@ -166,9 +166,9 @@ The Z the grid gives is the smoothed stencil Z, not the exact derivative,
 so eqp1 under the grid differs from the default by up to the amounts the
 on-shell entry reported (UPGRADE_NOTES, "Sigma_c on shell only"). The Z
 guard (`GATE z_factor_finite`) applies on shell only. The grid path has a
-CPU test (`tests/test_sigma_on_shell_cpu.py::test_grid_fold_matches_closed_form`,
+CPU test (`tests/unit/test_unit_sigma_and_ppm.py::test_grid_fold_matches_closed_form`,
 `::test_grid_cube_diagonal_at_on_shell_energies_is_the_on_shell_slots`,
-`tests/test_sigma_window_table_cpu.py::test_window_pick_matches_host_coefficient`).
+`tests/unit/test_unit_sigma_and_ppm.py::test_window_pick_matches_host_coefficient`).
 
 ## Retired {#retired}
 

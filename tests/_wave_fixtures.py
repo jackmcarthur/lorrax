@@ -137,15 +137,52 @@ def hlo_text(jitted_fn, *args, **kwargs) -> str:
 
 def disable_cpu_gemm_ffi(monkeypatch) -> None:
     """Fallback to XLA matmul on CPU hosts lacking compiled ``liblorrax_ffi_host.so``."""
-    import distrib_la.active_gemm as _ag
-    import distrib_la.local_active_gemm as _lag
+    if jax.default_backend() == "cpu":
+        monkeypatch.setenv("LORRAX_BANDS_GEMM_FFI", "0")
 
-    if not getattr(_ag, "active_gemm_host_available", lambda: False)():
-        monkeypatch.setattr(_ag, "active_gemm_available", lambda *a, **k: False, raising=False)
-    if not getattr(_lag, "local_active_gemm_available", lambda *a, **k: False)():
-        monkeypatch.setattr(
-            _lag, "local_active_gemm_available", lambda *a, **k: False, raising=False
-        )
+
+def _lazy_import_driver(mod_name: str):
+    """Lazily import a driver module whose import may trigger FFI runtime checks."""
+    import importlib
+
+    try:
+        return importlib.import_module(mod_name)
+    except Exception as exc:
+        msg = str(exc)
+        if any(tok in msg for tok in (
+            "liblorrax_ffi_host.so",
+            "FfiLibraryNotBuilt",
+            "GATE kconv-target",
+            "xla_cuda",
+            "jax-support.version",
+        )):
+            pytest.skip(f"{mod_name} import requires native runtime/FFI stack: {msg.splitlines()[0]}")
+        raise
+
+
+def import_bse_jax():
+    """Lazily import ``bse.bse_jax`` so pytest collection never aborts without host FFI."""
+    return _lazy_import_driver("bse.bse_jax")
+
+
+def import_exciton_bands():
+    """Lazily import ``bse.exciton_bands`` so pytest collection never aborts without host FFI."""
+    return _lazy_import_driver("bse.exciton_bands")
+
+
+def toy_bse_deck(lines: list[str] | tuple[str, ...] = ()) -> str:
+    """Write a temporary minimal BSE input deck matching ``_toy_deck`` and return its path."""
+    import tempfile
+
+    fd = tempfile.NamedTemporaryFile("w", suffix=".in", delete=False)
+    fd.write(
+        "[cohsex]\nsys_dim = 3\nnval = 5\nncond = 5\nnumber_bands = 100\n"
+        "centroids_file = centroids_frac.txt\n"
+        "number_val_bands_fine = 4\nnumber_cond_bands_fine = 4\n"
+        + "".join(f"{line}\n" for line in lines)
+    )
+    fd.close()
+    return fd.name
 
 
 def make_mat_with_svals(

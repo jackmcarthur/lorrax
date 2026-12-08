@@ -151,7 +151,8 @@ def _resolve_head_params(
             from ffi import _services
             _services.ensure_on_path()
             from wfn_loader import WfnLoader
-            cell_volume = float(WfnLoader(_parse_wfn_path(input_file)).cell_volume)
+            with WfnLoader(_parse_wfn_path(input_file)) as _wfn:
+                cell_volume = float(_wfn.cell_volume)
         except Exception as exc:
             log.warning(f"BSE head: cell_volume unresolved ({exc}); skipping head",
                         extra=message(

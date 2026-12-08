@@ -77,7 +77,7 @@ compiled via NVRTC/hipRTC and cached under `user_cache_dir('active_subspace')`):
   one-device native plan directly, refusing CPU (`GATE subspace_native`) or any
   missing handler with no silent fallback.
 
-`tests/test_subspace_native_gate.py` gates the native CUDA/ROCm plans against
+`tests/gates/test_subspace_native_gate.py` gates the native CUDA/ROCm plans against
 `XlaSubspacePlan` to `1e-12` relative on the same device.
 
 ## The operations
