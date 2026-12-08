@@ -905,6 +905,8 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
         )
         if use_sketch:
             # one k at a time: the host holds one k of the full window and the sketched bands of every k
+            if preloaded_psi is not None:
+                preloaded_psi.clear()                      # the k-means stash of the window is not used here
             blocks, left_rel, right_rel, n_occ_rel = sketch_plan(left_rel, right_rel, n_occ_rel, sketch_sizes,
                                                                   seed=int(args.seed))
             n_before = [hi - lo for lo, hi, _ in blocks]
