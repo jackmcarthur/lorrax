@@ -363,6 +363,20 @@ def restart_tensor_writes_enabled(config, tensors_filename: str) -> bool:
     return False
 
 
+def _stamp_screening_diagrams_on_open_h5(f, config, *, members=None) -> None:
+    """Stamp ``screening_diagrams`` onto an already-open writable HDF5 handle."""
+    from file_io.restart_bundle import W_SERIES_MEMBERS
+
+    diagrams = getattr(
+        getattr(config, "screening", None), "diagrams", None)
+    if diagrams is None:
+        return
+    label = str(getattr(diagrams, "value", diagrams))
+    for name in (W_SERIES_MEMBERS if members is None else members):
+        if name in f:
+            f[name].attrs["screening_diagrams"] = label
+
+
 def _stamp_screening_diagrams(tensors_filename: str, config, *, members=None) -> None:
     """Stamp which diagram set produced this ``W0_qmunu`` (QUALITY_PATTERNS #10).
 
@@ -389,9 +403,7 @@ def _stamp_screening_diagrams(tensors_filename: str, config, *, members=None) ->
     this persist wrote (default: every member present).
     """
     from file_io.commit_state import open_h5_settled
-    import h5py
     from common.collectives import barrier, process_rank
-    from file_io.restart_bundle import W_SERIES_MEMBERS
 
     diagrams = getattr(
         getattr(config, "screening", None), "diagrams", None)
@@ -399,11 +411,157 @@ def _stamp_screening_diagrams(tensors_filename: str, config, *, members=None) ->
         return
     if process_rank() == 0:
         with open_h5_settled(tensors_filename, "a") as f:
-            for name in (W_SERIES_MEMBERS if members is None else members):
-                if name in f:
-                    f[name].attrs["screening_diagrams"] = str(
-                        getattr(diagrams, "value", diagrams))
+            _stamp_screening_diagrams_on_open_h5(f, config, members=members)
     barrier("restart_screening_diagrams_stamp")
+
+
+def _canonicalize_capture_meta(capture):
+    """Unpack only ``capture``'s host unfold tables (``sym_perm``, ``L_table``).
+
+    Returns ``(capture_meta, mu_basis)`` with ``capture_meta.mu_basis = None``
+    so ``RestartQStorage.with_capture`` never allocates a full unpacked
+    ``X_ibz`` on device; the caller streams ``X_ibz`` through ``mu_basis``
+    chunk-by-chunk directly into ``SlabIO``.
+    """
+    import dataclasses as _dc
+
+    if capture is None or capture.mu_basis is None:
+        return capture, None
+    basis = capture.mu_basis
+    if basis.is_identity:
+        return _dc.replace(capture, mu_basis=None), None
+    perm, L = basis.unpack_tables(capture.sym_perm, capture.L_table)
+    n_pad = int(basis.n_canonical) - int(basis.n_logical)
+    if n_pad:
+        tail = np.broadcast_to(
+            np.arange(basis.n_logical, basis.n_canonical, dtype=perm.dtype),
+            (perm.shape[0], n_pad))
+        perm = np.concatenate([perm, tail], axis=-1)
+        L = np.concatenate(
+            [L, np.zeros((L.shape[0], n_pad, 3), dtype=L.dtype)], axis=1)
+    return _dc.replace(capture, sym_perm=perm, L_table=L, mu_basis=None), basis
+
+
+def _stream_write_w0_slab(
+    filename: str,
+    W_src,
+    *,
+    n_rmu_logical: int,
+    mesh,
+    mu_basis=None,
+    qirr=None,
+    name: str = "W0_qmunu",
+    chunk_bytes: int = 256 << 20,
+) -> None:
+    """Collectively write ``W_src`` into ``SlabIO``, streaming unpack over q.
+
+    Streams at most ``chunk_bytes`` per rank (minimum 1 q-slice) through
+    ``mu_basis.unpack_operator`` directly into ``SlabIO.write_slab`` with
+    ``offset=(q0, 0, 0)``, avoiding a full ``(nq, mu_X, mu_Y)`` unpacked
+    device copy alongside live screening roles.  Does NOT publish rank-0
+    metadata (the caller coalesces all rank-0 attrs into one transaction).
+    """
+    import time
+    import jax
+    from file_io.slab_io import SlabIO
+    from file_io.tagged_arrays import (
+        _log_restart_write,
+        _mu_logical_shape,
+        _shape_receipt_attrs,
+    )
+    from runtime.padding import authenticate_axis, padded_mu_axis
+
+    if W_src is None and not (qirr is not None and qirr.store_wedge):
+        raise ValueError(
+            "write_w0_qmunu_to_h5: no W0 array and no q-parent capture; a "
+            "full-zone file needs the full-zone W0")
+    if qirr is not None and qirr.store_wedge:
+        if qirr.capture is None:
+            raise ValueError(
+                "write_w0_qmunu_to_h5: restart_q_storage resolved to 'ibz' "
+                "but no pre-unfold W capture reached the writer.  W's wedge "
+                "is the array the Dyson solve produced, one statement before "
+                "screening unfolds it; slicing the unfolded W instead would "
+                "make the stored block depend on an op-selection policy "
+                "nobody froze for this purpose.")
+        from .restart_q_storage import assert_capture_matches
+        assert_capture_matches(
+            qirr.capture, qirr.resolution,
+            context="write_w0_qmunu_to_h5 preflight")
+        capture_n_rmu = int(qirr.capture.n_rmu_logical)
+        if capture_n_rmu != int(n_rmu_logical):
+            raise ValueError(
+                "write_w0_qmunu_to_h5 preflight: captured wedge declares "
+                f"n_rmu_logical={capture_n_rmu}, writer was told "
+                f"{int(n_rmu_logical)}; refusing before W0 mutation.")
+        W_src = qirr.capture.X_ibz
+
+    basis = None if (mu_basis is None or mu_basis.is_identity) else mu_basis
+    nq = int(W_src.shape[0])
+    ndim = int(W_src.ndim)
+    if basis is not None:
+        if ndim != 3 or int(W_src.shape[1]) != int(basis.n_packed) or int(W_src.shape[2]) != int(basis.n_packed):
+            raise ValueError(
+                f"_stream_write_w0_slab({name!r}): packed W shape {W_src.shape} "
+                f"does not match basis n_packed={basis.n_packed}")
+        n_can = int(basis.n_canonical)
+        padded_shape = (nq, n_can, n_can)
+    else:
+        padded_shape = tuple(int(s) for s in W_src.shape)
+
+    shape = _mu_logical_shape(
+        padded_shape, (-2, -1), n_rmu_logical,
+        where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+    mu_tag = padded_mu_axis(
+        int(n_rmu_logical),
+        mesh if mesh is not None else int(jax.device_count()))
+    if basis is None:
+        authenticate_axis(
+            W_src, mu_tag, axis=-2,
+            where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+        authenticate_axis(
+            W_src, mu_tag, axis=-1,
+            where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+    elif padded_shape[-2] != int(mu_tag.carrier) or padded_shape[-1] != int(mu_tag.carrier):
+        raise ValueError(
+            f"write_w0_qmunu_to_h5 dataset {name!r}: canonical extent "
+            f"{padded_shape[-2:]} disagrees with padded_mu_axis {mu_tag.carrier}")
+    shape_attrs = _shape_receipt_attrs(
+        padded_shape, shape,
+        axis_receipts=((ndim - 2, mu_tag), (ndim - 1, mu_tag)))
+
+    ranks = int(mesh.size) if mesh is not None else max(1, int(jax.device_count()))
+    q_bytes_per_rank = (
+        int(padded_shape[-2]) * int(padded_shape[-1]) * int(np.dtype(W_src.dtype).itemsize)
+    ) // max(1, ranks)
+    q_chunk = max(1, min(nq, int(chunk_bytes) // max(1, q_bytes_per_rank))) if nq > 0 else 1
+
+    with SlabIO(filename, mode="a", mesh=mesh) as io:
+        _t0 = time.time()
+        io.create_dataset(name, shape=shape, dtype=W_src.dtype, attrs=shape_attrs)
+        if basis is None and q_chunk >= nq:
+            io.write_slab(name, W_src)
+        else:
+            for q0 in range(0, nq, q_chunk):
+                q1 = min(nq, q0 + q_chunk)
+                slab = W_src[q0:q1]
+                owns_slab = (q1 - q0 < nq) and (slab is not W_src)
+                if basis is not None:
+                    slab = basis.unpack_operator(slab, consume=owns_slab)
+                    owns_slab = True
+                if q0 == 0 and basis is not None:
+                    authenticate_axis(
+                        slab, mu_tag, axis=-2,
+                        where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+                    authenticate_axis(
+                        slab, mu_tag, axis=-1,
+                        where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+                io.write_slab(name, slab, offset=(q0, 0, 0))
+                io.sync_writes()
+                if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
+                    slab.delete()
+                del slab
+        _log_restart_write(name, shape, W_src.dtype, time.time() - _t0)
 
 
 def stamp_w0_route(tensors_filename: str, config) -> None:
@@ -452,12 +610,11 @@ def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta
     datasets were written; ``False`` under the same write policy that skips
     ``W0_qmunu`` (``write_restart_tensors = false``, or no file).
     """
-    from file_io.commit_state import open_h5_settled
-    import h5py
+    from file_io.commit_state import open_h5_settled, set_commit_state
     from common import timing as _tmg
-    from common.collectives import barrier, process_rank
-    from file_io import write_w0_qmunu_to_h5
+    from common.collectives import rank0_transaction
     from file_io.restart_bundle import LADDER_S_CART, LADDER_W0, LADDER_WHEAD
+    from file_io.tagged_arrays import _stamp_qirr
     from .cohsex_sigma import interaction_operator
     from .restart_q_storage import (deposit_pre_unfold, resolve_restart_q_storage_for_run,
                                     take_pre_unfold)
@@ -482,17 +639,25 @@ def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta
             sym_perm=W_op.sym_perm, L_table=W_op.L_table,
             n_sym_spatial=W_op.n_sym_spatial, mu_basis=getattr(meta, "mu_basis", None))
         capture = take_pre_unfold(LADDER_W0)
-    qirr = resolution.with_capture(capture)
+    capture_meta, capture_basis = _canonicalize_capture_meta(capture)
+    qirr = resolution.with_capture(capture_meta)
     W_full = None
+    unpack_basis = capture_basis
     if not qirr.store_wedge:
         W_full = W_op.unfold(mesh_xy)
-        if getattr(meta, "mu_basis", None) is not None:
-            W_full = meta.mu_basis.unpack_operator(W_full)   # files keep canonical order
+        unpack_basis = getattr(meta, "mu_basis", None)
     with _tmg.section("persist_ladder_w0.write"):
-        write_w0_qmunu_to_h5(tensors_filename, W_full, n_rmu_logical=int(meta.n_rmu),
-                             mesh=mesh_xy, qirr=qirr, name=LADDER_W0)
-    if process_rank() == 0:
+        _stream_write_w0_slab(
+            tensors_filename, W_full, n_rmu_logical=int(meta.n_rmu),
+            mesh=mesh_xy, mu_basis=unpack_basis, qirr=qirr, name=LADDER_W0)
+
+    def _publish_ladder():
         with open_h5_settled(tensors_filename, "a") as f:
+            set_commit_state(f, False)
+            if qirr is not None and qirr.store_wedge:
+                _stamp_qirr(f, qirr, int(meta.n_rmu), v_touched=False,
+                            w0_placeholder=False, w0_data=True, w0_name=LADDER_W0)
+            f[LADDER_W0].attrs["W0_ready"] = True
             f[LADDER_W0].attrs["screening_diagrams"] = "w_bse"
             for name in (LADDER_WHEAD, LADDER_S_CART):
                 if name in f:
@@ -512,7 +677,8 @@ def persist_ladder_w0(W_q, *, tensors_filename: str, head_resolver, config, meta
                     head.S_cart, dtype=np.complex128).reshape(3, 3))
                 sd.attrs["convention"] = "cartesian_q2_coefficient"
                 sd.attrs["omega_ry"] = 0.0
-    barrier("restart_ladder_w0_stamp")
+            set_commit_state(f, True)
+    rank0_transaction(tensors_filename, stage="restart.ladder_W0_and_head", write=_publish_ladder)
     log.info(f"  Ladder W(0) stored for the BSE: {LADDER_W0} + {LADDER_WHEAD} "
              f"(screening_diagrams = w_bse; whead[0] = {complex(head.wcoul0).real:.3f} a.u.), "
              f"beside the RPA rung W0_qmunu.  A BSE reads it under "
@@ -722,16 +888,6 @@ def persist_w0_and_head(
         whead_arr = np.array([head_static.wcoul0], dtype=np.complex128)
         omega_grid = np.array([0.0], dtype=np.float64)
 
-    from file_io import write_w0_qmunu_to_h5, write_head_scalars_to_h5
-    # W0_qmunu is rank 3, flat q: (q parents or full q, μ, μ), as the
-    # placeholder ``write_restart_state_to_h5(init_W0=True)`` sized from V.
-    # THE SAME DECISION V TOOK, taken the same way, on W's OWN capture.
-    # ``sym``/``centroid_indices`` reach here through the resolver rather
-    # than through this function's signature because the head/W0 persist
-    # path has never carried them; passing the RUN's config and the
-    # producer's tables is what keeps the two writers on one answer.
-    # ``take_pre_unfold`` REMOVES, so a second persist in a
-    # self-consistency loop cannot re-store the first iteration's W.
     from .restart_q_storage import (resolve_restart_q_storage_for_run,
                                     take_pre_unfold)
     with _tmg.section("persist_w0.resolve"):
@@ -751,6 +907,7 @@ def persist_w0_and_head(
         # not reduce, or no wedge resolution) takes the unfold.
         from .cohsex_sigma import interaction_operator
         W_op = None if W_q is None else interaction_operator(W_q)
+        W_orig_values = None if W_op is None else W_op.values
         capture = take_pre_unfold("W0_qmunu")
         if capture is not None and W_op is not None and not W_op.is_whole_zone():
             # The captured block IS the wedge W's buffer.  A role spilled to
@@ -758,17 +915,24 @@ def persist_w0_and_head(
             # new buffer, so the capture takes the live one (the same bits).
             import dataclasses as _dc
             capture = _dc.replace(capture, X_ibz=W_op.values)
-        qirr = _qirr.with_capture(capture)
+        capture_meta, capture_basis = _canonicalize_capture_meta(capture)
+        qirr = _qirr.with_capture(capture_meta)
         W_full = None
+        unpack_basis = capture_basis
         if not qirr.store_wedge:
             W_full = full_zone() if W_op is None else W_op.unfold(mesh_xy)
-            if getattr(meta, "mu_basis", None) is not None:
-                # Files keep the canonical centroid order.
-                W_full = meta.mu_basis.unpack_operator(W_full)
+            unpack_basis = getattr(meta, "mu_basis", None)
         del W_q, W_op
-        write_w0_qmunu_to_h5(tensors_filename, W_full,
-                             n_rmu_logical=int(meta.n_rmu),
-                             mesh=mesh_xy, qirr=qirr)
+        _stream_write_w0_slab(
+            tensors_filename, W_full,
+            n_rmu_logical=int(meta.n_rmu),
+            mesh=mesh_xy, mu_basis=unpack_basis, qirr=qirr, name="W0_qmunu")
+        if (not qirr.store_wedge and W_full is not None
+                and W_full is not W_orig_values):
+            import jax
+            if isinstance(W_full, jax.Array) and not W_full.is_deleted():
+                W_full.delete()
+        del W_full, W_orig_values
         # The static Dyson route's dressed long-range channels of this W0
         # (gw.lr_channels), read by the SR/LR densifier; none on other routes.
         from .restart_q_storage import take_lr_channels
@@ -776,43 +940,94 @@ def persist_w0_and_head(
         if _lr is not None:
             from file_io import write_lr_channels_to_h5
             write_lr_channels_to_h5(tensors_filename, **_lr)
-    with _tmg.section("persist_w0.write_head"):
-        write_head_scalars_to_h5(
-            tensors_filename,
-            vhead=complex(head_static.vc0),
-            whead=whead_arr,
-            omega_grid=omega_grid,
-            # The integrand behind whead[ω=0], not just its cell average, so a
-            # coarse→fine consumer can re-attach the head per fine q without
-            # rebuilding S(ω) from dipole.h5 (gw.head_densify).  None on the
-            # epshead branch, which has no tensor; the writer skips it then.
-            S_cart=head_static.S_cart,
-            head_correction=getattr(
-                getattr(getattr(config, "head", None), "correction", None),
-                "value",
-                getattr(getattr(config, "head", None), "correction", None)),
-            response_kind=getattr(
-                getattr(head_static, "response_kind", None), "value",
-                getattr(head_static, "response_kind", None)),
-            head_source=head_static.source,
-        )
-    # Body, head and (when written now) long-range channels carry one series
-    # label; a W0_lr left from an earlier run keeps its own stamp.
-    _stamp_screening_diagrams(
-        tensors_filename, config,
-        members=("W0_qmunu", "whead") + (("W0_lr",) if _lr is not None else ()))
+
+    # Prepare host metadata for the single coalesced rank-0 HDF5 commit
+    # (W0 readiness + q_irr tables + head scalars + diagram stamps + optional wings).
+    wings_payload = None
     if head_wings is not None and iteration_head is None and static_head_sample is None:
-        from file_io import write_head_wings_to_h5
+        n_mu_log = int(meta.n_rmu)
         L, R = head_wings["L"], head_wings["R"]
         mu_basis = getattr(meta, "mu_basis", None)
         if mu_basis is not None:
             # Files keep the canonical centroid order (as W0 above).
             L, R = mu_basis.unpack_host(L, axis=1), mu_basis.unpack_host(R, axis=0)
-        with _tmg.section("persist_w0.write_head_wings"):
-            write_head_wings_to_h5(tensors_filename, S_direct=head_wings["S_direct"],
-                                   L=L, R=R, n_mu_logical=int(meta.n_rmu))
+        S_direct_arr = np.asarray(head_wings["S_direct"], dtype=np.complex128).reshape(3, 3)
+        L_arr = np.asarray(L, dtype=np.complex128)[:, :n_mu_log]
+        R_arr = np.asarray(R, dtype=np.complex128)[:n_mu_log, :]
+        if L_arr.shape != (3, n_mu_log) or R_arr.shape != (n_mu_log, 3):
+            raise ValueError(
+                f"GATE restart_head_wings_shape: got L {L_arr.shape}, R {R_arr.shape}; want "
+                f"(3, {n_mu_log}) and ({n_mu_log}, 3); why: the wings "
+                f"index the restart's logical centroids; fix: pass the ω = 0 wings")
+        wings_payload = (S_direct_arr, L_arr, R_arr)
+
+    vhead_val = np.complex128(head_static.vc0)
+    whead_host = np.asarray(whead_arr, dtype=np.complex128).reshape(-1)
+    omega_host = np.asarray(omega_grid, dtype=np.float64).reshape(-1)
+    s_cart_host = (None if head_static.S_cart is None
+                   else np.asarray(head_static.S_cart, dtype=np.complex128).reshape(3, 3))
+    head_corr_attr = getattr(
+        getattr(getattr(config, "head", None), "correction", None),
+        "value",
+        getattr(getattr(config, "head", None), "correction", None))
+    resp_kind_attr = getattr(
+        getattr(head_static, "response_kind", None), "value",
+        getattr(head_static, "response_kind", None))
+    head_src_attr = head_static.source
+    stamp_members = ("W0_qmunu", "whead") + (("W0_lr",) if _lr is not None else ())
+
+    with _tmg.section("persist_w0.write_head"):
+        from common.collectives import rank0_transaction
+        from file_io.commit_state import open_h5_settled, set_commit_state
+        from file_io.tagged_arrays import _stamp_qirr
+
+        def _publish_w0_and_head():
+            with open_h5_settled(tensors_filename, "a") as f:
+                set_commit_state(f, False)
+                if qirr is not None and qirr.store_wedge:
+                    _stamp_qirr(f, qirr, int(meta.n_rmu), v_touched=False,
+                                w0_placeholder=False, w0_data=True, w0_name="W0_qmunu")
+                f["W0_qmunu"].attrs["W0_ready"] = True
+                if "vhead" in f:
+                    del f["vhead"]
+                f.create_dataset("vhead", data=vhead_val)
+                if "whead" in f:
+                    del f["whead"]
+                ds = f.create_dataset("whead", data=whead_host)
+                ds.attrs["omega_grid"] = omega_host
+                if head_corr_attr is not None:
+                    ds.attrs["head_correction"] = str(head_corr_attr)
+                if resp_kind_attr is not None:
+                    ds.attrs["response_kind"] = str(resp_kind_attr)
+                if head_src_attr is not None:
+                    ds.attrs["head_source"] = str(head_src_attr)
+                if s_cart_host is not None:
+                    if "S_cart_head" in f:
+                        del f["S_cart_head"]
+                    sd = f.create_dataset("S_cart_head", data=s_cart_host)
+                    sd.attrs["convention"] = "cartesian_q2_coefficient"
+                    sd.attrs["omega_ry"] = 0.0
+                _stamp_screening_diagrams_on_open_h5(f, config, members=stamp_members)
+                if wings_payload is not None:
+                    S_direct_arr, L_arr, R_arr = wings_payload
+                    for wname, wdata in (("S_cart_head_direct", S_direct_arr),
+                                         ("head_wing_L", L_arr), ("head_wing_R", R_arr)):
+                        if wname in f:
+                            del f[wname]
+                        wds = f.create_dataset(wname, data=wdata)
+                        wds.attrs["omega_ry"] = 0.0
+                    f["S_cart_head_direct"].attrs["convention"] = "cartesian_q2_coefficient_direct"
+                    f["head_wing_L"].attrs["convention"] = (
+                        "chi0(0,G) = -sum_mu (q.L)_mu conj(zeta_mu(G)); q Cartesian 1/bohr; "
+                        "V = Z^H diag(v/Omega) Z in Ry; S_cart_head = S_direct + L W(Gamma) R / Omega")
+                    f["head_wing_R"].attrs["convention"] = "chi0(G,0) = -sum_mu zeta_mu(G) (R q)_mu"
+                set_commit_state(f, True)
+
+        rank0_transaction(tensors_filename, stage="restart.W0_and_head",
+                          write=_publish_w0_and_head)
+    if wings_payload is not None:
         log.debug(f"  Persisted q=0 head wings: head_wing_L/R (3 x {int(meta.n_rmu)}), "
-                 f"S_cart_head_direct (docs/theory/bgw_epsmat_export.md E9)")
+                  f"S_cart_head_direct (docs/theory/bgw_epsmat_export.md E9)")
     log.debug(
         f"  Persisted W0_qmunu + q=0 head scalars: "
         f"vhead={head_static.vc0.real:.3f} a.u.,  "

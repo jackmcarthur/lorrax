@@ -42,6 +42,7 @@ using lorrax_ffi::cusolvermp::RhsChunkCache;
 using lorrax_ffi::cusolvermp::acquire_device_workspace_locked;
 using lorrax_ffi::cusolvermp::acquire_device_workspace_and_infos_locked;
 using lorrax_ffi::cusolvermp::agree;
+using lorrax_ffi::cusolvermp::agree_rhs_cap;
 using lorrax_ffi::cusolvermp::align256;
 using lorrax_ffi::cusolvermp::cross_stream_wait_pooled;
 using lorrax_ffi::cusolvermp::dispatch_f64_c128;
@@ -58,12 +59,6 @@ using lorrax_ffi::cusolvermp::transpose_tile;
 static std::mutex room_mu;
 static std::map<std::pair<int64_t, int64_t>, uint64_t> posted_rooms;
 static uint64_t room_epoch = 1;
-
-static uint64_t getrs_cap(int64_t n, int64_t nrhs) {
-    std::lock_guard<std::mutex> lock(room_mu);
-    auto it = posted_rooms.find({n, nrhs});
-    return it == posted_rooms.end() ? uint64_t(kRhsChunkDefaultCap) : it->second;
-}
 
 static void getrs_cap_and_epoch(int64_t n, int64_t nrhs, uint64_t* cap_out, uint64_t* epoch_out) {
     std::lock_guard<std::mutex> lock(room_mu);
@@ -144,7 +139,8 @@ static ffi::Error lu_plan(LorraxCusolverMpCtx* ctx, int64_t n, int64_t nrhs, int
 template <typename T>
 static ffi::Error getrs_chunk(LorraxCusolverMpCtx* ctx, LuPlan& p, int64_t n, int64_t nrhs,
                               int64_t mb_b, int64_t nb_b, T* d_A, int64_t* d_ipiv, T* d_X,
-                              uint64_t cap, int64_t* k_out, const RhsChunk** out) {
+                              uint64_t cap, int64_t* k_out, const RhsChunk** out,
+                              int64_t* rem_k_out, const RhsChunk** rem_out) {
     return select_rhs_chunk(
         ctx, plan_mu, p.rhs_chunks, p.d_agree, mp::CudaDataTypeOf<T>::value,
         n, nrhs, mb_b, nb_b, cap, "cusolvermp getrs", "cusolverMpGetrs_bufferSize", nullptr,
@@ -152,7 +148,7 @@ static ffi::Error getrs_chunk(LorraxCusolverMpCtx* ctx, LuPlan& p, int64_t n, in
             return mp::GetrsBufferSize<T>(ctx->handle, CUBLAS_OP_N, n, chunk_nrhs,
                                           d_A, 1, 1, p.descA, d_ipiv, d_X, 1, 1, dB, d, h);
         },
-        k_out, out);
+        k_out, out, rem_k_out, rem_out);
 }
 
 static void debug_lu_layout(const char* kind, int64_t n, int64_t nrhs, int64_t mb_a, int64_t nb_a,
@@ -208,32 +204,24 @@ static ffi::Error BatchedSolveLuImpl(
     T* d_A_tok = row_major ? const_cast<T*>(d_A_in) : d_A_factored_out;
     LuPlan* plan = nullptr;
     const int64_t blk = B_local_cols / std::max<int64_t>(1, nb_b);
-    uint64_t cap = 0, cap_epoch = 0;
-    getrs_cap_and_epoch(n, nrhs, &cap, &cap_epoch);
-    int64_t kc = 1;
+    uint64_t cap = 0;
+    int64_t kc = 1, rem_k = 0;
     const RhsChunk* chunk = nullptr;
+    const RhsChunk* rem_chunk = nullptr;
     FFI_RETURN_IF_ERROR(lu_plan<T>(ctx, n, nrhs, mb_a, nb_a, mb_b, nb_b, true, true,
                                    d_A_tok, piv_tok, &plan));
-    if (blk > 1) {
-        bool cap_hit = false;
-        {
-            std::lock_guard<std::mutex> lock(plan_mu);
-            if (plan->agreed_cap_epoch == cap_epoch) { cap = plan->agreed_cap; cap_hit = true; }
-        }
-        if (!cap_hit) {
-            FFI_RETURN_IF_ERROR(agree(ctx, plan->d_agree, &cap, 1, ncclMin, "cusolvermp LU"));
-            std::lock_guard<std::mutex> lock(plan_mu);
-            plan->agreed_cap = cap;
-            plan->agreed_cap_epoch = cap_epoch;
-        }
-    }
+    FFI_RETURN_IF_ERROR(agree_rhs_cap(
+        ctx, plan_mu, plan->d_agree, plan->agreed_cap_epoch, plan->agreed_cap,
+        n, nrhs, blk, "cusolvermp LU", &cap));
     FFI_RETURN_IF_ERROR(getrs_chunk<T>(ctx, *plan, n, nrhs, mb_b, nb_b, d_A_tok,
-                                       piv_tok, d_X_out, cap, &kc, &chunk));
-    cusolverMpMatrixDescriptor_t descA = plan->descA, descB = chunk->descB;
+                                       piv_tok, d_X_out, cap, &kc, &chunk, &rem_k, &rem_chunk));
+    cusolverMpMatrixDescriptor_t descA = plan->descA;
     const size_t d_ws_f = plan->d_ws_f, h_ws_f = plan->h_ws_f;
-    const size_t d_ws_s = chunk->d_ws, h_ws_s = chunk->h_ws;
+    const size_t d_ws_s = std::max(chunk->d_ws, rem_chunk ? rem_chunk->d_ws : size_t(0));
+    const size_t h_ws_s = std::max(chunk->h_ws, rem_chunk ? rem_chunk->h_ws : size_t(0));
     const int64_t chunk_cols = kc * nb_b;
-    const int64_t n_chunks = blk / kc;
+    const int64_t n_full = blk / kc;
+    const int64_t n_chunks = n_full + (rem_k > 0 ? 1 : 0);
     debug_lu_layout(row_major ? "solve_lu_rm" : "solve_lu", n, nrhs, mb_a, nb_a, mb_b, nb_b,
                     n_chunks, chunk_cols, double(d_ws_f), double(d_ws_s));
 
@@ -302,13 +290,18 @@ static ffi::Error BatchedSolveLuImpl(
             return ffi::Error(ffi::ErrorCode::kInternal, os.str());
         }
         for (int64_t c = 0; c < n_chunks; ++c) {
-            void* h_ws_s_buf = h_ws_s > 0
+            const bool is_rem = (rem_k > 0 && c == n_full);
+            const RhsChunk* cur_chunk = is_rem ? rem_chunk : chunk;
+            const int64_t cur_cols = (is_rem ? rem_k : kc) * nb_b;
+            const int64_t col_off = c * chunk_cols;
+            void* h_ws_s_buf = cur_chunk->h_ws > 0
                 ? (h_q_base + hwsf_stride + static_cast<size_t>(c) * hwss_stride)
                 : nullptr;
             mp_st = mp::Getrs<T>(
-                ctx->handle, CUBLAS_OP_N, n, chunk_cols * Py,
-                A_q, 1, 1, descA, d_ipiv, X_q + c * chunk_cols * lld_A, 1, 1, descB,
-                d_ws_s_buf, d_ws_s, h_ws_s_buf, h_ws_s, info_q + 1 + c);
+                ctx->handle, CUBLAS_OP_N, n, cur_cols * Py,
+                A_q, 1, 1, descA, d_ipiv, X_q + col_off * lld_A, 1, 1, cur_chunk->descB,
+                cur_chunk->d_ws > 0 ? d_ws_s_buf : nullptr, cur_chunk->d_ws,
+                h_ws_s_buf, cur_chunk->h_ws, info_q + 1 + c);
             if (mp_st != CUSOLVER_STATUS_SUCCESS) {
                 std::ostringstream os;
                 os << "cusolverMpGetrs (q=" << q << ", chunk " << c << ") failed: status=" << int(mp_st);
@@ -417,38 +410,31 @@ static ffi::Error BatchedGetrsImpl(
     int64_t* piv0 = const_cast<int64_t*>(d_ipiv);
     LuPlan* plan = nullptr;
     const int64_t blk = B_local_cols / std::max<int64_t>(1, nb_b);
-    uint64_t cap = 0, cap_epoch = 0;
-    getrs_cap_and_epoch(n, nrhs, &cap, &cap_epoch);
-    int64_t kc = 1;
+    uint64_t cap = 0;
+    int64_t kc = 1, rem_k = 0;
     const RhsChunk* chunk = nullptr;
+    const RhsChunk* rem_chunk = nullptr;
     FFI_RETURN_IF_ERROR(lu_plan<T>(ctx, n, nrhs, mb_a, nb_a, mb_b, nb_b, false, true,
                                    const_cast<T*>(d_LU), piv0, &plan));
-    if (blk > 1) {
-        bool cap_hit = false;
-        {
-            std::lock_guard<std::mutex> lock(plan_mu);
-            if (plan->agreed_cap_epoch == cap_epoch) { cap = plan->agreed_cap; cap_hit = true; }
-        }
-        if (!cap_hit) {
-            FFI_RETURN_IF_ERROR(agree(ctx, plan->d_agree, &cap, 1, ncclMin, "cusolvermp getrs"));
-            std::lock_guard<std::mutex> lock(plan_mu);
-            plan->agreed_cap = cap;
-            plan->agreed_cap_epoch = cap_epoch;
-        }
-    }
+    FFI_RETURN_IF_ERROR(agree_rhs_cap(
+        ctx, plan_mu, plan->d_agree, plan->agreed_cap_epoch, plan->agreed_cap,
+        n, nrhs, blk, "cusolvermp getrs", &cap));
     FFI_RETURN_IF_ERROR(getrs_chunk<T>(ctx, *plan, n, nrhs, mb_b, nb_b, const_cast<T*>(d_LU),
-                                       piv0, d_X_out, cap, &kc, &chunk));
+                                       piv0, d_X_out, cap, &kc, &chunk, &rem_k, &rem_chunk));
+    const size_t d_ws_s = std::max(chunk->d_ws, rem_chunk ? rem_chunk->d_ws : size_t(0));
+    const size_t h_ws_s = std::max(chunk->h_ws, rem_chunk ? rem_chunk->h_ws : size_t(0));
     const int64_t chunk_cols = kc * nb_b;
-    const int64_t n_chunks = (B_local_cols / nb_b) / kc;
-    debug_lu_layout("getrs", n, nrhs, mb_a, nb_a, mb_b, nb_b, n_chunks, chunk_cols, -1.0, double(chunk->d_ws));
+    const int64_t n_full = blk / kc;
+    const int64_t n_chunks = n_full + (rem_k > 0 ? 1 : 0);
+    debug_lu_layout("getrs", n, nrhs, mb_a, nb_a, mb_b, nb_b, n_chunks, chunk_cols, -1.0, double(d_ws_s));
 
     const int64_t n_slots = nq * n_chunks;
-    const size_t h_ws_stride = align256(chunk->h_ws);
+    const size_t h_ws_stride = align256(h_ws_s);
     FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(n_slots) * h_ws_stride));
     void* d_work = nullptr;
     int* d_infos = nullptr;
     FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos_locked(
-        ctx, scratch, chunk->d_ws, n_slots, "cuSOLVERMp getrs", &d_work, &d_infos));
+        ctx, scratch, d_ws_s, n_slots, "cuSOLVERMp getrs", &d_work, &d_infos));
 
     for (int64_t q = 0; q < nq; ++q) {
         T* LU_q = const_cast<T*>(d_LU) + q * A_slice;
@@ -456,14 +442,19 @@ static ffi::Error BatchedGetrsImpl(
         int64_t* piv_q = const_cast<int64_t*>(d_ipiv) + q * ipiv_len;
         int* info_q = d_infos + q * n_chunks;
         for (int64_t c = 0; c < n_chunks; ++c) {
+            const bool is_rem = (rem_k > 0 && c == n_full);
+            const RhsChunk* cur_chunk = is_rem ? rem_chunk : chunk;
+            const int64_t cur_cols = (is_rem ? rem_k : kc) * nb_b;
+            const int64_t col_off = c * chunk_cols;
             const size_t slot = static_cast<size_t>(q * n_chunks + c);
-            void* h_ws_qc = chunk->h_ws > 0
+            void* h_ws_qc = cur_chunk->h_ws > 0
                 ? (static_cast<char*>(ctx->h_workspace) + slot * h_ws_stride)
                 : nullptr;
             cusolverStatus_t mp_st = mp::Getrs<T>(
-                ctx->handle, CUBLAS_OP_N, n, chunk_cols * Py, LU_q, 1, 1, plan->descA, piv_q,
-                X_q + c * chunk_cols * lld_A, 1, 1, chunk->descB,
-                d_work, chunk->d_ws, h_ws_qc, chunk->h_ws, info_q + c);
+                ctx->handle, CUBLAS_OP_N, n, cur_cols * Py, LU_q, 1, 1, plan->descA, piv_q,
+                X_q + col_off * lld_A, 1, 1, cur_chunk->descB,
+                cur_chunk->d_ws > 0 ? d_work : nullptr, cur_chunk->d_ws,
+                h_ws_qc, cur_chunk->h_ws, info_q + c);
             if (mp_st != CUSOLVER_STATUS_SUCCESS) {
                 std::ostringstream os;
                 os << "cusolverMpGetrs (q=" << q << ", chunk " << c << ") failed: status=" << int(mp_st);
@@ -612,15 +603,23 @@ static int lu_workspace(LorraxCusolverMpCtx* ctx, int64_t n, int64_t nrhs, int64
     T* token = reinterpret_cast<T*>(ctx->d_info);
     int64_t* piv = reinterpret_cast<int64_t*>(ctx->d_info);
     LuPlan* plan = nullptr;
-    int64_t k = 1;
+    const int64_t B_local_cols = (nrhs + ctx->q - 1) / ctx->q;
+    const int64_t blk = B_local_cols / std::max<int64_t>(1, nb_b);
+    uint64_t cap = 0;
+    int64_t k = 1, rem_k = 0;
     const RhsChunk* chunk = nullptr;
+    const RhsChunk* rem_chunk = nullptr;
     if (!lu_plan<T>(ctx, n, nrhs, mb_a, nb_a, mb_b, nb_b, true, true, token, piv, &plan).success()
-        || !getrs_chunk<T>(ctx, *plan, n, nrhs, mb_b, nb_b, token, piv, token, getrs_cap(n, nrhs),
-                           &k, &chunk).success())
+        || !agree_rhs_cap(ctx, plan_mu, plan->d_agree, plan->agreed_cap_epoch, plan->agreed_cap,
+                          n, nrhs, blk, "cusolvermp LU workspace", &cap, /*force_agree=*/true).success()
+        || !getrs_chunk<T>(ctx, *plan, n, nrhs, mb_b, nb_b, token, piv, token, cap,
+                           &k, &chunk, &rem_k, &rem_chunk).success())
         return -3;
     const int64_t lld_A = (n + ctx->p - 1) / ctx->p;
-    *device_bytes = uint64_t(plan->d_ws_f + chunk->d_ws) + uint64_t(lld_A + mb_a) * sizeof(int64_t);
-    *host_bytes = uint64_t(plan->h_ws_f + chunk->h_ws);
+    const size_t d_ws_s = std::max(chunk->d_ws, rem_chunk ? rem_chunk->d_ws : size_t(0));
+    const size_t h_ws_s = std::max(chunk->h_ws, rem_chunk ? rem_chunk->h_ws : size_t(0));
+    *device_bytes = uint64_t(plan->d_ws_f + d_ws_s) + uint64_t(lld_A + mb_a) * sizeof(int64_t);
+    *host_bytes = uint64_t(plan->h_ws_f + h_ws_s);
     return 0;
 }
 

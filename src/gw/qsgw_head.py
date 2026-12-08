@@ -1106,14 +1106,24 @@ def _active_rotation_kernel(mesh: Mesh, nb_active: int) -> Callable:
 
     multiply = make_distributed_band_matmul(mesh, n_batch_axes=2)
     na = int(nb_active)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    sharded_change = (px == py and px > 1 and na % px == 0)
+    change_sharding = NamedSharding(mesh, P(None, None, "x", "y"))
 
     @jax.jit
     def _kernel(v, U):
         change = U - jnp.eye(na, dtype=U.dtype)[None]
         change = jnp.broadcast_to(change[None], (3,) + change.shape)
+        if sharded_change:
+            change = jax.lax.with_sharding_constraint(change, change_sharding)
         right = multiply(v[:, :, :, :na], change)
         tmp = v.at[:, :, :, :na].add(right)
-        change_h = jnp.swapaxes(jnp.conj(change), -1, -2)
+        if sharded_change:
+            from common.collectives import transpose_xy
+            change_h = jax.lax.with_sharding_constraint(
+                jnp.conj(transpose_xy(change, mesh)), change_sharding)
+        else:
+            change_h = jnp.swapaxes(jnp.conj(change), -1, -2)
         left = multiply(change_h, tmp[:, :, :na, :])
         return tmp.at[:, :, :na, :].add(left)
 

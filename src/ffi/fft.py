@@ -97,12 +97,16 @@ KDFT_KMINOR_NK_MAX = 10240
 KDFT_KMINOR_AXIS_MAX = 128
 
 KDFT_KCONV_KLEAD_UNFOLD_TARGET = "lorrax_kdft_kconv_klead_unfold"
+KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET = "lorrax_kdft_kconv_klead_unfold_wparent"
 KDFT_KFFT_KLEAD_UNFOLD_TARGET = "lorrax_kdft_kfft_klead_unfold"
 KDFT_KCONV_CHI_UNFOLD_TARGET = "lorrax_kdft_kconv_chi_unfold"
+KDFT_KCONV_CHI_UNFOLD_Q_TARGET = "lorrax_kdft_kconv_chi_unfold_q"
 KDFT_KCONV_CHI_VERTEX_TARGET = "lorrax_kdft_kconv_chi_vertex"
 _ROCM_KBOX_TARGETS = {"kconv_klead_unfold": KDFT_KCONV_KLEAD_UNFOLD_TARGET,
+                      "kconv_klead_unfold_wparent": KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET,
                       "kfft_klead_unfold": KDFT_KFFT_KLEAD_UNFOLD_TARGET,
                       "kconv_chi_unfold": KDFT_KCONV_CHI_UNFOLD_TARGET,
+                      "kconv_chi_unfold_q": KDFT_KCONV_CHI_UNFOLD_Q_TARGET,
                       "kconv_chi_vertex": KDFT_KCONV_CHI_VERTEX_TARGET}
 KDFT_KBOX_LDS = 64 * 1024
 KDFT_KBOX_AXIS_MAX = 40
@@ -125,10 +129,14 @@ KDFT_OUTER_ACC_MAX = 32
 KDFT_OUTER_BOX_COLS = 64
 
 KDFT_KCONV_PLANE_TARGET = "lorrax_kdft_kconv_plane"
+KDFT_KCONV_PLANE_CONJ_TARGET = "lorrax_kdft_kconv_plane_conj"
 KDFT_KCONV_PARENT_TARGET = "lorrax_kdft_kconv_parent"
+KDFT_KCONV_PARENT_CONJ_TARGET = "lorrax_kdft_kconv_parent_conj"
 KDFT_PLANE_FFT_GATHER_TARGET = "lorrax_kdft_plane_fft_gather"
 _ROCM_PAIR_TARGETS = {"kconv_plane": KDFT_KCONV_PLANE_TARGET,
+                      "kconv_plane_conj": KDFT_KCONV_PLANE_CONJ_TARGET,
                       "kconv_parent": KDFT_KCONV_PARENT_TARGET,
+                      "kconv_parent_conj": KDFT_KCONV_PARENT_CONJ_TARGET,
                       "plane_fft_gather": KDFT_PLANE_FFT_GATHER_TARGET}
 KDFT_PLANE_AXIS_MAX = 40
 
@@ -679,10 +687,35 @@ def kdft_kbox_chi_scratch_bytes(kgrid, ns: int, tile_bytes: int, lds: int = KDFT
     return max(nk * 2 * int(ns) * int(ns) * 16, min(int(tile_bytes), 1 << 30))
 
 
+def kdft_kbox_wparent_refusal(kgrid, ns: int, wa: int = 1, wb: int = 1,
+                              lds: int = KDFT_KBOX_LDS) -> str:
+    """Why ROCM mode-7 fused W-parent cannot serve ``kgrid`` at ``(ns, wa, wb)`` ("" when it can)."""
+    kg = tuple(int(v) for v in kgrid)
+    if max(kg) > KDFT_KBOX_AXIS_MAX:
+        return (f"GATE kdft-axis: got k-grid {kg}; want every axis <= "
+                f"{KDFT_KBOX_AXIS_MAX} (the k-box stage's direct-DFT line transform)")
+    why = kdft_refusal(kg)
+    if why:
+        return why
+    if int(ns) not in (1, 2, 4) or not (1 <= int(wa) <= 4) or not (1 <= int(wb) <= 4):
+        return (f"GATE kdft-kbox-operands: got ns={ns}, W=({wa},{wb}); "
+                "want ns in (1, 2, 4) and 1 <= wa, wb <= 4")
+    nx, ny, nz = kg
+    tgrp = int(ns) * int(ns) + int(wa) * int(wb)
+    prune_static = ((2 * ny * nz + 15) // 16) * 16 + ((2 * nz + 15) // 16) * 16 + 32
+    avail = int(lds) - prune_static
+    tr, per_col = _kbox_single_arm(kg, tgrp, 1, avail) if avail > 0 else (0, 0)
+    if avail > 0 and tr >= 1 and tr * per_col <= avail:
+        return ""
+    return (f"GATE kdft-kbox-residency: got k-grid {kg} ns={ns} W=({wa},{wb}), whose (G+W) group of "
+            f"{tgrp} padded columns needs {per_col} B; want it in a block's {max(0, avail) // 1024} KiB of LDS")
+
+
 _KBOX_REFUSAL = {
     "kconv_klead_unfold": lambda kg, ns, nsr: kdft_kbox_refusal(kg, ns),
     "kfft_klead_unfold": kdft_kbox_wedge_refusal,
     "kconv_chi_unfold": lambda kg, ns, nsr: kdft_kbox_chi_refusal(kg, ns),
+    "kconv_chi_unfold_q": lambda kg, ns, nsr: kdft_kbox_chi_refusal(kg, ns),
     "kconv_chi_vertex": lambda kg, ns, nsr: kdft_kbox_chi_refusal(kg, ns),
 }
 
@@ -690,10 +723,21 @@ _KBOX_REFUSAL = {
 def rocm_kbox_target(mesh: Mesh, kgrid, factory: str, ns: int, nsr: int | None = None) -> str | None:
     """The ROCM k-box target serving ``factory`` on ``mesh``, or ``None`` (XLA route)."""
     kg = tuple(int(v) for v in kgrid)
+    probe = factory == "kconv_chi_unfold_q"
     return _rocm_target(mesh, _ROCM_KBOX_TARGETS.get(factory),
                         lambda: _KBOX_REFUSAL[factory](kg, ns, nsr),
                         ("kconv", "kbox", factory, kg, int(ns), int(ns if nsr is None else nsr)),
-                        factory, fallback="XLA unfold + kdft, not the k-box stage", probe=False, stacklevel=3)
+                        factory, fallback="XLA unfold + kdft, not the k-box stage", probe=probe, stacklevel=3)
+
+
+def rocm_kbox_wparent_target(mesh: Mesh, kgrid, ns: int, wa: int = 1, wb: int = 1) -> str | None:
+    """The ROCM mode-7 fused W-parent target on ``mesh``, or ``None``."""
+    kg = tuple(int(v) for v in kgrid)
+    return _rocm_target(mesh, KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET,
+                        lambda: kdft_kbox_wparent_refusal(kg, ns, wa, wb),
+                        ("kconv", "kbox_wparent", kg, int(ns), int(wa), int(wb)),
+                        "kconv_klead_unfold_wparent",
+                        fallback="XLA / split unfold + kdft, not fused W-parent", probe=True, stacklevel=3)
 
 
 def kdft_outer_tile(kgrid, lds: int = KDFT_KBOX_LDS) -> tuple[int, int]:
@@ -767,11 +811,13 @@ def kdft_plane_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
     return ""
 
 
-def rocm_plane_target(mesh: Mesh, kgrid, ns: int) -> str | None:
+def rocm_plane_target(mesh: Mesh, kgrid, ns: int, *, close_conj: bool = False) -> str | None:
     """The ROCM mode-6 target for :func:`make_fused_conv_kplane`, or ``None``."""
     kg = tuple(int(v) for v in kgrid)
-    return _rocm_target(mesh, KDFT_KCONV_PLANE_TARGET, lambda: kdft_plane_refusal(kg, ns),
-                        ("kconv", "plane", kg, int(ns)), "kconv_plane",
+    target = KDFT_KCONV_PLANE_CONJ_TARGET if close_conj else KDFT_KCONV_PLANE_TARGET
+    name = "kconv_plane_conj" if close_conj else "kconv_plane"
+    return _rocm_target(mesh, target, lambda: kdft_plane_refusal(kg, ns),
+                        ("kconv", name, kg, int(ns)), name,
                         fallback="XLA (the plane composition), not kdft", stacklevel=3)
 
 
@@ -781,11 +827,13 @@ def kdft_parent_refusal(kgrid, ns: int, lds: int = KDFT_KBOX_LDS) -> str:
     return why.replace("kdft-kconv-plane-tile", "kdft-kconv-parent-tile").replace("k-box mode 6", "k-box mode 1")
 
 
-def rocm_parent_target(mesh: Mesh, kgrid, ns: int) -> str | None:
+def rocm_parent_target(mesh: Mesh, kgrid, ns: int, *, close_conj: bool = False) -> str | None:
     """The ROCM mode-1 target for :func:`make_fused_conv_kparent`, or ``None``."""
     kg = tuple(int(v) for v in kgrid)
-    return _rocm_target(mesh, KDFT_KCONV_PARENT_TARGET, lambda: kdft_parent_refusal(kg, ns),
-                        ("kconv", "parent", kg, int(ns)), "kconv_parent (the typed parent load + pair tail)")
+    target = KDFT_KCONV_PARENT_CONJ_TARGET if close_conj else KDFT_KCONV_PARENT_TARGET
+    name = "kconv_parent_conj" if close_conj else "kconv_parent"
+    return _rocm_target(mesh, target, lambda: kdft_parent_refusal(kg, ns),
+                        ("kconv", name, kg, int(ns)), f"{name} (the typed parent load + pair tail)")
 
 
 KDFT_PLANE_FFT_FACTOR_MAX = 40
@@ -883,8 +931,16 @@ def _kbox_prebuild(mesh: Mesh, mode: int, kg, ns: int, nsr: int, variant: int, l
     _KBOX_PREBUILT.add(key)
 
 
+_ROCM_KBOX_OPTIONAL_TARGETS = frozenset({
+    KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET,
+    KDFT_KCONV_CHI_UNFOLD_Q_TARGET,
+})
+
+
 def _require_kdft_targets() -> None:
     for target in (*_ROCM_KLEAD_TARGETS.values(), *_ROCM_KBOX_TARGETS.values()):
+        if target in _ROCM_KBOX_OPTIONAL_TARGETS:
+            continue
         _require_target(target, "ROCM")
 
 
@@ -1911,10 +1967,11 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
             )(D_l, D_r, *tables, *extra, **attrs)
         return _mathdx
 
-    if not close_conj and not equal_windows and q_static is None and not stacked:
-        target = rocm_parent_target(mesh, kgrid, ns)
+    if not equal_windows and q_static is None and not stacked:
+        target = rocm_parent_target(mesh, kgrid, ns, close_conj=close_conj)
         if target is not None:
-            fn_rocm = _kdft_parent_fn(target, kgrid, ns, *vlist[0], scale, centroid_major)
+            fn_rocm = _kdft_parent_fn(target, kgrid, ns, *vlist[0], scale, centroid_major,
+                                      close_conj=close_conj)
 
             def _rocm_wrap(D_l, D_r, tables, q_rows=None):
                 u = fn_rocm(D_l, D_r, tables)
@@ -1931,13 +1988,15 @@ def make_fused_conv_kparent(mesh, kgrid, ns, trailing_shape, *,
     return _xla
 
 
-def _kdft_parent_fn(target, kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale, centroid_major) -> Callable:
+def _kdft_parent_fn(target, kgrid, ns, perm_l, phase_l, perm_r, phase_r, scale, centroid_major,
+                    *, close_conj: bool = False) -> Callable:
     """ROCM mode-1 call of :func:`make_fused_conv_kparent`."""
     kg = tuple(int(v) for v in kgrid)
     nk = kg[0] * kg[1] * kg[2]
     _, _, pl, phl, pr, phr = _pack_pair_vertices(ns, perm_l, phase_l, perm_r, phase_r)
+    extra = dict(conj_close=np.int64(1)) if close_conj else {}
     attrs = _pair_ffi_attrs(kg, scale, pl, phl, pr, phr, dict(cubin_dir=cubin_cache_dir()),
-                            centroid_major=np.int64(bool(centroid_major)))
+                            centroid_major=np.int64(bool(centroid_major)), **extra)
     layout = (0, 4, 3, 2, 1) if centroid_major else None
 
     def _kdft(D_l, D_r, tables):
@@ -1988,16 +2047,20 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r
         return _staged
 
     native_target = None
+    is_rocm_plane = False
     if backend == "mathdx":
         _require_target(KCONV_PLANE_TARGET, "CUDA")
         pair_variant = (int(close_conj) | (2 if equal_windows else 0)
                         | ((n_vtx - 1) << 2) | (16 if (q_static is not None or close_conj) else 0))
         _prewarm_mathdx(mesh, "grid", 6, *kg, ns, pair_variant)
         native_target, build_attrs = KCONV_PLANE_TARGET, _mathdx_common()
-    elif not close_conj and not equal_windows and q_static is None and not stacked:
-        target = rocm_plane_target(mesh, kgrid, ns)
+    elif not equal_windows and q_static is None and not stacked:
+        target = rocm_plane_target(mesh, kgrid, ns, close_conj=close_conj)
         if target is not None:
-            native_target, build_attrs = target, dict(cubin_dir=cubin_cache_dir())
+            native_target = target
+            build_attrs = dict(cubin_dir=cubin_cache_dir(),
+                               **({"conj_close": np.int64(1)} if close_conj else {}))
+            is_rocm_plane = True
     if native_target is not None:
         attrs = _pair_ffi_attrs(kg, scale, pl_all, phl_all, pr_all, phr_all, build_attrs)
 
@@ -2005,7 +2068,9 @@ def make_fused_conv_kplane(mesh, kgrid, ns, *, perm_l=None, phase_l=None, perm_r
             c = _check_plane_operands(D, F, nk, ns, equal_windows=equal_windows)
             shape = ((n_vtx, n_q, c, D.shape[1] * D.shape[5]) if stacked
                      else (n_q, c, D.shape[1] * D.shape[5]))
-            if close_conj:
+            if is_rocm_plane:
+                extra = ()
+            elif close_conj:
                 q_buf = jnp.empty((0,), jnp.int32) if q_static is None else jnp.asarray(q_static, dtype=jnp.int32)
                 extra = (q_buf, jnp.ones((1,), jnp.int32))
             elif q_static is not None:
@@ -2917,10 +2982,16 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
                 w_args, conj_attr = (), int(bool(conj_src))
             return _call_m7(target, g, gt, t, v_r, block, live, (*kf_args, *w_args), conj_attr, attrs)
     else:
+        kbox_wparent = rocm_kbox_wparent_target(mesh, kg, ns, 1, 1) if fused_w else None
         kbox = rocm_kbox_target(mesh, kg, "kconv_klead_unfold", ns)
-        if kbox is not None:
+        if kbox is not None or kbox_wparent is not None:
             stores_rows_in_kernel = True
             attrs = _kgrid_attrs(kg, scale=np.float64(si * sf * float(mult)), cubin_dir=cubin_cache_dir())
+            empty_i64 = np.empty((0,), dtype=np.int64)
+            wparent_attrs = _kgrid_attrs(
+                kg, scale=np.float64(si * sf * float(mult)), scale_w=np.float64(si),
+                w_conj_trs=np.int64(w_conj), perm_l=empty_i64, phase_l=empty_i64,
+                perm_r=empty_i64, phase_r=empty_i64, cubin_dir=cubin_cache_dir())
             w_prep_local = make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm) if fused_w else None
         else:
             _, conv_local = _klead_locals(mesh, kg, norm, mult)
@@ -2928,6 +2999,21 @@ def make_kconv_klead_unfold(mesh: Mesh, kgrid, tables, *, store_rows, norm: str 
                             else make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm)) if fused_w else None
 
         def apply_tables(g, gt, v_r, t, conj_src, block, live, wt=None, tw=None):
+            if fused_w and kbox_wparent is not None and block is None:
+                wspin_r_arr = tw.spin if tw.spin_r is None else tw.spin_r
+
+                def _one_wp(g1, gt1):
+                    n_par, mx, _, my, _ = (int(v) for v in g1.shape)
+                    flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
+                    out = jax.ShapeDtypeStruct((n_out, ns, mx, ns, my), g1.dtype)
+                    return jax.ffi.ffi_call(kbox_wparent, out)(
+                        flat(g1), flat(gt1), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
+                        jnp.asarray(kout), v_r, wt, tw.row, tw.trs, tw.lsrc, tw.rsrc,
+                        tw.mph, tw.nph, tw.spin, wspin_r_arr,
+                        *(() if live is None else (live,)),
+                        conj_src=np.int64(bool(conj_src)), **wparent_attrs)
+
+                return jnp.stack([_one_wp(g[b], gt[b]) for b in range(int(g.shape[0]))], axis=0) if g.ndim == 6 else _one_wp(g, gt)
             if fused_w:
                 Ow = apply_unfold_load_tables_local(
                     v_r, wt, tw, w_spin_l, None if w_tables.spin_r is None else w_spin_r)
@@ -3068,6 +3154,15 @@ def make_kconv_lorentz_unfold(mesh: Mesh, kgrid, tables, *, w_tables, left_verti
         return (live, _resolve_load_tables(tables, loads[:n_fields]),
                 _resolve_load_tables(w_tables, loads[n_fields:]))
 
+    rocm_lorentz_target = None
+    if backend != "mathdx":
+        # kbox_unfold_kernel.h's WA==1 && WB==1 arm assumes identity vertices.
+        scalar_id = (na == 1 and nb == 1
+                     and np.array_equal(perm_l, np.arange(ns)) and not np.any(phase_l)
+                     and np.array_equal(perm_r, np.arange(ns)) and not np.any(phase_r))
+        if na > 1 or nb > 1 or scalar_id:
+            rocm_lorentz_target = rocm_kbox_wparent_target(mesh, kg, ns, na, nb)
+
     if backend == "mathdx":
         _require_target(KCONV_KLEAD_LORENTZ_TARGET, "CUDA")
         attrs = _kgrid_attrs(kg, scale_g=np.float64(si), scale_f=np.float64(sf), mult=np.float64(mult),
@@ -3083,6 +3178,23 @@ def make_kconv_lorentz_unfold(mesh: Mesh, kgrid, tables, *, w_tables, left_verti
                 flat(g), flat(gt), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
                 jnp.asarray(kout), wflat(w), wflat(wt), tw.row, tw.trs, tw.lsrc, tw.rsrc,
                 tw.mph, tw.nph, tw.spin, tw.spin_r, *(() if live is None else (live,)),
+                conj_src=np.int64(bool(conj_src)), **attrs)
+    elif rocm_lorentz_target is not None:
+        attrs = _kgrid_attrs(
+            kg, scale=np.float64(si * sf * float(mult)), scale_w=np.float64(si),
+            w_conj_trs=np.int64(0), perm_l=perm_l, phase_l=phase_l, perm_r=perm_r,
+            phase_r=phase_r, cubin_dir=cubin_cache_dir())
+
+        def local(g, gt, w, wt, *rest, conj_src=False, has_live=False):
+            live, t, tw = _unpack(rest, has_live)
+            n_par, mx, _, my, _ = (int(d) for d in g.shape)
+            flat = lambda a: a.reshape(n_par, mx * ns, my * ns)
+            wflat = lambda a: a.reshape(int(w.shape[0]), mx * na, my * nb)
+            wspin_r_arr = tw.spin if tw.spin_r is None else tw.spin_r
+            return jax.ffi.ffi_call(rocm_lorentz_target, jax.ShapeDtypeStruct((n_out, ns, mx, ns, my), g.dtype))(
+                flat(g), flat(gt), t.row, t.trs, t.lsrc, t.rsrc, t.mph, t.nph, t.spin,
+                jnp.asarray(kout), wflat(w), wflat(wt), tw.row, tw.trs, tw.lsrc, tw.rsrc,
+                tw.mph, tw.nph, tw.spin, wspin_r_arr, *(() if live is None else (live,)),
                 conj_src=np.int64(bool(conj_src)), **attrs)
     else:
         prep_local = make_local_kfft_klead(mesh, kg, kind="ifftn", norm=norm)
@@ -3248,8 +3360,12 @@ _CHI_WRITE_PLACEHOLDER = (1,)
 
 
 def chi_q_store_ok(mesh: Mesh, kgrid, ns: int, n_out: int) -> bool:
-    """True when universal CUDA q-row store (``KCONV_CHI_UNFOLD_Q_TARGET``) serves this grid."""
-    return kconv_backend(mesh, kgrid) == "mathdx" and int(ns) in (1, 2, 4) and int(n_out) == 1
+    """True when universal q-row store (CUDA or ROCM) serves this grid."""
+    if int(ns) not in (1, 2, 4) or int(n_out) != 1:
+        return False
+    if kconv_backend(mesh, kgrid) == "mathdx":
+        return True
+    return rocm_kbox_target(mesh, kgrid, "kconv_chi_unfold_q", ns) is not None
 
 
 def _make_chi_unfold_impl(mesh: Mesh, kgrid, tables, *, label: str, norm: str | None,
@@ -3300,12 +3416,22 @@ def _make_chi_unfold_impl(mesh: Mesh, kgrid, tables, *, label: str, norm: str | 
                             perm_r=perm_r, phase_r=phase_r, na=np.int64(na), nb=np.int64(nb))
                        if is_vertex else dict(complete=np.int64(complete)))
 
-        if not is_vertex and not is_rocm:
+        q_target = None
+        if not is_vertex and q_store:
+            q_target = KDFT_KCONV_CHI_UNFOLD_Q_TARGET if is_rocm else KCONV_CHI_UNFOLD_Q_TARGET
+        if q_target is not None:
             def _apply_q(gv, gc, alpha, gvt, gct, conj_src, t, live, qsel):
+                alpha_in = alpha
+                if is_rocm:
+                    if alpha_in.dtype == jnp.float64 and not complete:
+                        alpha_in = alpha_in.astype(jnp.complex128)
+                    _kbox_prebuild(mesh, 11, kg, ns, ns,
+                                   int(complete) + 4 + (8 if alpha_in.dtype == jnp.float64 else 0),
+                                   live is not None)
                 out = jax.ShapeDtypeStruct((1, int(qsel.shape[0]), int(gv.shape[1]), int(gv.shape[3])), jnp.complex128)
-                return jax.ffi.ffi_call(KCONV_CHI_UNFOLD_Q_TARGET, out)(
+                return jax.ffi.ffi_call(q_target, out)(
                     flat(gv), flat(gvt), flat(gc), flat(gct), t.row, t.trs, t.lsrc, t.rsrc,
-                    t.mph, t.nph, t.spin, alpha, qsel, *(() if live is None else (live,)), *_chi_kf_args(t),
+                    t.mph, t.nph, t.spin, alpha_in, qsel, *(() if live is None else (live,)), *_chi_kf_args(t),
                     **_kgrid_attrs(kg, si=np.float64(si), sf=np.float64(sf),
                                    conj_trs=np.int64(2 if conj_src else 0), complete=np.int64(complete), **build_attrs))
             apply_q = _apply_q
@@ -3761,6 +3887,15 @@ def _rocm_route_name(factory_name: str) -> str:
             "fused_conv_kplane": "kconv_plane"}.get(n, n)
 
 
+_ROCM_OWN_EXTRA_TARGETS = {
+    "kconv_parent": (KDFT_KCONV_PARENT_CONJ_TARGET,),
+    "kconv_plane": (KDFT_KCONV_PLANE_CONJ_TARGET,),
+    "kconv_chi_unfold": (KDFT_KCONV_CHI_UNFOLD_Q_TARGET,),
+    "kconv_klead_unfold": (KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET,),
+    "kconv_lorentz_unfold": (KDFT_KCONV_KLEAD_UNFOLD_WPARENT_TARGET,),
+}
+
+
 def _rocm_route_receipt(factory: Callable) -> Callable:
     import inspect
     sig = inspect.signature(factory)
@@ -3783,8 +3918,10 @@ def _rocm_route_receipt(factory: Callable) -> Callable:
         if _ROUTE_TRACE:                                  # nested: the outer factory announces
             _ROUTE_TRACE[-1].extend(used)
             return fn
-        own = _ROCM_KLEAD_TARGETS.get(name) or _ROCM_KBOX_TARGETS.get(name) or _ROCM_OUTER_TARGETS.get(name) or _ROCM_PAIR_TARGETS.get(name)
-        if own is not None and own in used:
+        own_primary = (_ROCM_KLEAD_TARGETS.get(name) or _ROCM_KBOX_TARGETS.get(name)
+                       or _ROCM_OUTER_TARGETS.get(name) or _ROCM_PAIR_TARGETS.get(name))
+        own_set = ({own_primary} if own_primary is not None else set()) | set(_ROCM_OWN_EXTRA_TARGETS.get(name, ()))
+        if own_set and any(t in used for t in own_set):
             route = " + ".join(used)
         else:
             route = "XLA" + (f" around {' + '.join(used)}" if used else " (no native ROCM target)")

@@ -142,24 +142,14 @@ static ffi::Error BatchedPotrsImpl(
 
     PotrsPlan* plan = nullptr;
     const int64_t blk = B_local_cols / std::max<int64_t>(1, nb_b_eff);
-    uint64_t cap = 0, cap_epoch = 0;
-    rhs_chunk_cap_and_epoch(n, mrhs, &cap, &cap_epoch);
-    int64_t kc = 1;
+    uint64_t cap = 0;
+    int64_t kc = 1, rem_k = 0;
     const RhsChunk* chunk = nullptr;
+    const RhsChunk* rem_chunk = nullptr;
     FFI_RETURN_IF_ERROR(potrs_plan<T>(ctx, n, mrhs, mb_a_eff, nb_a_eff, mb_b_eff, nb_b_eff, &plan));
-    if (blk > 1) {
-        bool cap_hit = false;
-        {
-            std::lock_guard<std::mutex> lock(plan_mu);
-            if (plan->agreed_cap_epoch == cap_epoch) { cap = plan->agreed_cap; cap_hit = true; }
-        }
-        if (!cap_hit) {
-            FFI_RETURN_IF_ERROR(agree(ctx, plan->d_agree, &cap, 1, ncclMin, "cusolvermp potrs"));
-            std::lock_guard<std::mutex> lock(plan_mu);
-            plan->agreed_cap = cap;
-            plan->agreed_cap_epoch = cap_epoch;
-        }
-    }
+    FFI_RETURN_IF_ERROR(agree_rhs_cap(
+        ctx, plan_mu, plan->d_agree, plan->agreed_cap_epoch, plan->agreed_cap,
+        n, mrhs, blk, "cusolvermp potrs", &cap));
     FFI_RETURN_IF_ERROR(select_rhs_chunk(
         ctx, plan_mu, plan->rhs_chunks, plan->d_agree, mp::CudaDataTypeOf<T>::value,
         n, mrhs, mb_b_eff, nb_b_eff, cap,
@@ -169,13 +159,16 @@ static ffi::Error BatchedPotrsImpl(
                 ctx->handle, CUBLAS_FILL_MODE_LOWER, n, chunk_nrhs,
                 const_cast<T*>(d_L), 1, 1, plan->descA, d_X_out, 1, 1, dB, d, h);
         },
-        &kc, &chunk));
+        &kc, &chunk, &rem_k, &rem_chunk));
+    const size_t d_ws_s = std::max(chunk->d_ws, rem_chunk ? rem_chunk->d_ws : size_t(0));
+    const size_t h_ws_s = std::max(chunk->h_ws, rem_chunk ? rem_chunk->h_ws : size_t(0));
     const int64_t chunk_cols = kc * nb_b_eff;
-    const int64_t n_chunks = (B_local_cols / nb_b_eff) / kc;
-    debug_potrs_layout(n, mrhs, mb_a_eff, nb_a_eff, mb_b_eff, nb_b_eff, n_chunks, chunk_cols, chunk->d_ws);
+    const int64_t n_full = blk / kc;
+    const int64_t n_chunks = n_full + (rem_k > 0 ? 1 : 0);
+    debug_potrs_layout(n, mrhs, mb_a_eff, nb_a_eff, mb_b_eff, nb_b_eff, n_chunks, chunk_cols, d_ws_s);
 
     const int64_t n_slots = nq * n_chunks;
-    const size_t h_ws_stride = align256(chunk->h_ws);
+    const size_t h_ws_stride = align256(h_ws_s);
     {
         NvtxRange range("potrs.ensure_workspace");
         FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(n_slots) * h_ws_stride));
@@ -183,7 +176,7 @@ static ffi::Error BatchedPotrsImpl(
     void* d_work = nullptr;
     int* d_infos = nullptr;
     FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos_locked(
-        ctx, scratch, chunk->d_ws, n_slots, "cuSOLVERMp potrs", &d_work, &d_infos));
+        ctx, scratch, d_ws_s, n_slots, "cuSOLVERMp potrs", &d_work, &d_infos));
 
     for (int64_t q = 0; q < nq; ++q) {
         char tag[64];
@@ -193,14 +186,19 @@ static ffi::Error BatchedPotrsImpl(
         T* X_q = d_X_out + q * B_slice;
         int* info_q = d_infos + q * n_chunks;
         for (int64_t c = 0; c < n_chunks; ++c) {
+            const bool is_rem = (rem_k > 0 && c == n_full);
+            const RhsChunk* cur_chunk = is_rem ? rem_chunk : chunk;
+            const int64_t cur_cols = (is_rem ? rem_k : kc) * nb_b_eff;
+            const int64_t col_off = c * chunk_cols;
             const size_t slot = static_cast<size_t>(q * n_chunks + c);
-            void* h_ws_qc = chunk->h_ws > 0
+            void* h_ws_qc = cur_chunk->h_ws > 0
                 ? (static_cast<char*>(ctx->h_workspace) + slot * h_ws_stride)
                 : nullptr;
             cusolverStatus_t mp_st = mp::Potrs<T>(
-                ctx->handle, CUBLAS_FILL_MODE_LOWER, n, chunk_cols * Py,
-                A_q, 1, 1, plan->descA, X_q + c * chunk_cols * lld_A, 1, 1, chunk->descB,
-                d_work, chunk->d_ws, h_ws_qc, chunk->h_ws, info_q + c);
+                ctx->handle, CUBLAS_FILL_MODE_LOWER, n, cur_cols * Py,
+                A_q, 1, 1, plan->descA, X_q + col_off * lld_A, 1, 1, cur_chunk->descB,
+                cur_chunk->d_ws > 0 ? d_work : nullptr, cur_chunk->d_ws,
+                h_ws_qc, cur_chunk->h_ws, info_q + c);
             if (mp_st != CUSOLVER_STATUS_SUCCESS) {
                 std::ostringstream os;
                 os << "cusolverMpPotrs (q=" << q << ", chunk " << c << ") failed: status=" << int(mp_st);
