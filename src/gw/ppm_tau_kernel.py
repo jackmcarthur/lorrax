@@ -408,9 +408,9 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     partial_spec = NamedSharding(mesh_xy, P(None, ("x", "y")))
     w_spec = P(None, "x", "y")
 
-    def _kernel_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                     E_A, mask_A, E_min, E_max, E_ref_A, t_node, W_q, W_pt=None, load=None,
-                     g_load=None):
+    def _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                    E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load,
+                    pass_w_fn):
         if load is None or g_load is None:
             raise ValueError("Sigma tau: W on the q wedge and the Green kconv call need their device "
                              "load tables (load, g_load = sigma_kconv_tables)")
@@ -436,7 +436,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         accs = jax.lax.with_sharding_constraint(
             jnp.zeros((n_br, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
 
-        W, Wt, rows, left = W_q, W_pt, rows_all, jnp.conj(left_all)
+        rows, left = rows_all, jnp.conj(left_all)
         faces_right = right_all
         output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
             (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
@@ -521,13 +521,13 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             return rows if s is None else window_rows(rows, mesh_xy, s, R, axis=2, spec=rows_spec)
 
         if whole:
-            accs = one_pass(accs, W, Wt, green_window(), left, load, g_load)
+            Wp, Wtp = pass_w_fn(None)
+            accs = one_pass(accs, Wp, Wtp, green_window(), left, load, g_load)
         else:
             def step(s, lo, hi, accs):
                 # The pass's window: W's and the ψ rows, the projection rows
                 # zeroed outside the live rows, and both tables cut there.
-                Wp, Wtp = (None if a is None else window_rows(a, mesh_xy, s, R, axis=1, spec=w_spec)
-                           for a in (W, Wt))
+                Wp, Wtp = pass_w_fn(s)
                 return one_pass(accs, Wp, Wtp, green_window(s),
                                 window_rows(left, mesh_xy, s, R, axis=3, live=(lo, hi)),
                                 window_load(load, mesh_xy, s, lo, hi, R),
@@ -544,6 +544,19 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             return finish(accs)
         return _finish_brackets(finish, accs, n_live, live_idx, n_br, n_parent, nb_sig, mesh_xy)
 
+    def _kernel_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                     E_A, mask_A, E_min, E_max, E_ref_A, t_node, W_q, W_pt=None, load=None,
+                     g_load=None):
+        def _pass_w(s):
+            if s is None:
+                return W_q, W_pt
+            return (
+                window_rows(W_q, mesh_xy, s, R, axis=1, spec=w_spec),
+                None if W_pt is None else window_rows(W_pt, mesh_xy, s, R, axis=1, spec=w_spec),
+            )
+        return _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                           E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load, _pass_w)
+
     if energy_windows:
         kernel = partial(jax.jit, donate_argnums=(10,))(_kernel_impl)
     else:
@@ -553,6 +566,32 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             return _kernel_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                                 E_A, mask_A, None, None, E_ref_A, t_node, W_q, W_pt, load,
                                 g_load)
+    if not static and not energy_windows:
+        w_partner_needed = bool(np.any(np.asarray(w_tables.trs)))
+        w_out_sharding = NamedSharding(mesh_xy, w_spec)
+
+        def _pole_tau_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                           E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
+                           phase_real, E_ref_A, E_ref_B, load, g_load, t_node,
+                           active_count=None):
+            def _pass_w(s):
+                rw = None if s is None else (s, R, mesh_xy)
+                if w_partner_needed:
+                    Wp, Wtp = build_shared_w_tau(
+                        B_poles, Omega_poles, pole_indices, bounds,
+                        phase_real, E_ref_B, t_node, active_count,
+                        with_partner=True, row_window=rw)
+                    return (jax.lax.with_sharding_constraint(Wp, w_out_sharding),
+                            jax.lax.with_sharding_constraint(Wtp, w_out_sharding))
+                Wp = build_shared_w_tau(
+                    B_poles, Omega_poles, pole_indices, bounds,
+                    phase_real, E_ref_B, t_node, active_count,
+                    row_window=rw)
+                return jax.lax.with_sharding_constraint(Wp, w_out_sharding), None
+            return _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                               E_A, mask_A, None, None, E_ref_A, t_node, load, g_load, _pass_w)
+
+        kernel._pole_tau_kernel = _pole_tau_impl
     return kernel, price
 
 
@@ -615,19 +654,105 @@ def _wedge_residues(B_poles):
     return B_poles, None
 
 
+def _pole_exp_selected(omega, b, use_real, e_ref, minus_it, is_complex_omega):
+    """Per-pole selection predicate and ``exp(-i*(phase - e_ref)*t)`` factor."""
+    if is_complex_omega:
+        a = jnp.real(omega)
+        gamma = -jnp.imag(omega)
+        selected = ((a > b[0]) & (a <= b[1])
+                    & (gamma >= b[2]) & (gamma > b[3])
+                    & (gamma < b[4]) & (gamma <= b[5]))
+        phase = jnp.where(use_real, a + 0.0j, omega)
+    else:
+        a = omega
+        selected = ((a > b[0]) & (a <= b[1])
+                    & (0.0 >= b[2]) & (0.0 > b[3])
+                    & (0.0 < b[4]) & (0.0 <= b[5]))
+        phase = a
+    return selected, jnp.exp(minus_it * (phase - e_ref))
+
+
 def build_shared_w_tau(B_poles, Omega_poles, pole_indices, bounds,
-                       phase_real, E_ref_B, t_node, active_count=None):
-    """Build one W(tau) tile from selected multipole fields.
+                       phase_real, E_ref_B, t_node, active_count=None,
+                       *, conj_b: bool = False, with_partner: bool = False,
+                       row_window: tuple | None = None):
+    """Build one W(tau) tile (or ``(W_t, W_pt)`` pair) from selected multipole fields.
 
     ``bounds`` rows are ``(a_gt, a_le, gamma_ge, gamma_gt, gamma_lt,
     gamma_le)``.  Each row selects one pole field; ``phase_real`` chooses
     the accepted near-axis functional ``Re(Omega)`` for that row, otherwise
-    the fitted complex pole is used.  The pole axis is never materialized in
-    W: the loop carries one ``(q, mu, nu)`` tile. ``active_count`` is a
-    replicated dynamic scalar naming the occupied selector prefix; omitted
-    counts evaluate every selector row.
+    the fitted complex pole is used.  Real ``float64`` ``Omega_poles`` (GN/HL-PPM)
+    is handled natively with ``gamma = 0`` and no complex cast.  ``conj_b=True``
+    fuses ``jnp.conj(residue)`` elementwise without materializing ``conj(B_poles)``;
+    ``with_partner=True`` builds ``(W_t, W_pt)`` in a single pass over poles.
+    ``row_window=(s, R, mesh_xy)`` dynamically slices each X shard's ``R`` local
+    rows ``[s, s + R)`` inside the pole loop so full-face ``W(tau)`` is never
+    materialized.  ``active_count`` is a replicated dynamic scalar naming the
+    occupied selector prefix; omitted counts evaluate every selector row.
     """
-    def _add(index, W_t):
+    if row_window is not None:
+        s_row, R, mesh_xy = row_window
+        R_int = int(R)
+        n_q = int(B_poles.shape[1])
+        slice_omega = (Omega_poles.ndim == 4
+                       and int(Omega_poles.shape[2]) == int(B_poles.shape[2]))
+        pole_spec = P(None, None, "x", "y")
+        om_spec = pole_spec if slice_omega else P(*((None,) * Omega_poles.ndim))
+        out_spec = ((P(None, "x", "y"), P(None, "x", "y"))
+                    if with_partner else P(None, "x", "y"))
+        n_act = (jnp.asarray(pole_indices.shape[0], dtype=jnp.int32)
+                 if active_count is None
+                 else jnp.asarray(active_count, dtype=jnp.int32))
+
+        def _local_w(b_loc, om_loc, p_idx, bnds, p_real, e_ref, t_n, n_a, s_in):
+            nu_loc = int(b_loc.shape[3])
+            is_c = jnp.iscomplexobj(om_loc)
+            minus_it = jnp.asarray(-1j, dtype=jnp.complex128) * t_n
+            zero = jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128)
+            z_tile = jnp.zeros((n_q, R_int, nu_loc), dtype=jnp.complex128)
+            s_i32 = s_in.astype(jnp.int32)
+            z0 = jnp.int32(0)
+
+            def _add(index, carry):
+                pole, b, use_real = jax.lax.optimization_barrier(tuple(
+                    jax.lax.dynamic_index_in_dim(a, index, axis=0, keepdims=False)
+                    for a in (p_idx, bnds, p_real)))
+                p_i32 = pole.astype(jnp.int32)
+                residue = jax.lax.dynamic_slice(
+                    b_loc, (p_i32, z0, s_i32, z0), (1, n_q, R_int, nu_loc))[0]
+                if slice_omega:
+                    omega = jax.lax.dynamic_slice(
+                        om_loc, (p_i32, z0, s_i32, z0), (1, n_q, R_int, nu_loc))[0]
+                else:
+                    omega = jax.lax.dynamic_index_in_dim(
+                        om_loc, p_i32, axis=0, keepdims=False)
+                selected, exp_fac = _pole_exp_selected(
+                    omega, b, use_real, e_ref, minus_it, is_c)
+                if with_partner:
+                    W_t, W_pt = carry
+                    return (
+                        W_t + jnp.where(selected, residue * exp_fac, zero),
+                        W_pt + jnp.where(selected, jnp.conj(residue) * exp_fac, zero),
+                    )
+                if conj_b:
+                    residue = jnp.conj(residue)
+                return carry + jnp.where(selected, residue * exp_fac, zero)
+
+            init = (z_tile, z_tile) if with_partner else z_tile
+            return jax.lax.fori_loop(0, n_a, _add, init)
+
+        return jax.shard_map(
+            _local_w, mesh=mesh_xy,
+            in_specs=(pole_spec, om_spec, P(), P(), P(), P(), P(), P(), P()),
+            out_specs=out_spec, check_vma=False,
+        )(B_poles, Omega_poles, pole_indices, bounds, phase_real,
+          E_ref_B, t_node, n_act, s_row)
+
+    is_c = jnp.iscomplexobj(Omega_poles)
+    minus_it = jnp.asarray(-1j, dtype=jnp.complex128) * t_node
+    zero = jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128)
+
+    def _add(index, carry):
         # The counter-indexed rows are read once, behind a barrier: remat may
         # otherwise clone one after the counter's in-place increment (R82).
         pole, b, use_real = jax.lax.optimization_barrier(tuple(
@@ -637,20 +762,23 @@ def build_shared_w_tau(B_poles, Omega_poles, pole_indices, bounds,
             Omega_poles, pole, axis=0, keepdims=False)
         residue = jax.lax.dynamic_index_in_dim(
             B_poles, pole, axis=0, keepdims=False)
-        a = jnp.real(omega)
-        gamma = -jnp.imag(omega)
-        selected = ((a > b[0]) & (a <= b[1])
-                    & (gamma >= b[2]) & (gamma > b[3])
-                    & (gamma < b[4]) & (gamma <= b[5]))
-        phase = jnp.where(use_real, a + 0.0j, omega)
-        return W_t + jnp.where(
-            selected,
-            residue * jnp.exp(-1j * (phase - E_ref_B) * t_node),
-            jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
+        selected, exp_fac = _pole_exp_selected(
+            omega, b, use_real, E_ref_B, minus_it, is_c)
+        if with_partner:
+            W_t, W_pt = carry
+            return (
+                W_t + jnp.where(selected, residue * exp_fac, zero),
+                W_pt + jnp.where(selected, jnp.conj(residue) * exp_fac, zero),
+            )
+        if conj_b:
+            residue = jnp.conj(residue)
+        return carry + jnp.where(selected, residue * exp_fac, zero)
 
+    z_tile = jnp.zeros_like(B_poles[0], dtype=jnp.complex128)
+    init = (z_tile, z_tile) if with_partner else z_tile
     return jax.lax.fori_loop(
         0, (pole_indices.shape[0] if active_count is None else active_count),
-        _add, jnp.zeros_like(B_poles[0]))
+        _add, init)
 
 
 def get_shared_sigma_tau_kernel(
@@ -665,11 +793,14 @@ def get_shared_sigma_tau_kernel(
     """Build selected multipole W(tau) tiles for the shared complex Sigma contraction.
 
     The resident pole route's τ body: W(τ) from the resident residues
-    (:func:`build_shared_w_tau`) contracted by the cached ``sigma_kij``. A
-    tangential model supplies its own W synthesis through
-    ``gw.mpa.sigma.SynthesisTau`` instead, over the same ``sigma_kij``.
-    Scalar ISDF calls supply typed ``q_wedge`` metadata; a custom spatial
-    ``_sigma_kij`` (the plane-wave owner) retains its own load contract.
+    (:func:`build_shared_w_tau`) contracted by the cached ``sigma_kij``.  For
+    the scalar ISDF spatial kernel, W(τ) (and its conjugated antiunitary partner
+    when required by ``q_wedge``) is synthesized per ``R``-row pass inside
+    ``sigma_kij``'s ``scan_passes``, avoiding full-face ``W_t``/``W_pt`` and
+    ``conj(B_poles)`` materialization.  A tangential model supplies its own W
+    synthesis through ``gw.mpa.sigma.SynthesisTau`` instead, over the same
+    ``sigma_kij``.  A custom spatial ``_sigma_kij`` (the plane-wave owner)
+    retains its own load contract.
     """
     kgrid = tuple(int(x) for x in kgrid)
     if brackets is not None:
@@ -684,41 +815,57 @@ def get_shared_sigma_tau_kernel(
         defer_finish=defer_finish)
     if _sigma_kij is None and sigma_kij in _sigma_shared_tau_kernel_cache:
         return _sigma_shared_tau_kernel_cache[sigma_kij]
-    q_mu_sharding = NamedSharding(mesh_xy, P(None, "x", "y"))
-    # On the q wedge W(τ) is read by the pair-transpose rule: an antiunitary
-    # row takes the tile built from the conjugated residues (the fitted
-    # fields are Hermitian; the time factor is not conjugated).
-    partner_needed = False
-    if q_wedge is not None:
-        _pair = dataclasses.replace(q_wedge, values=None, load=None, trs_rule="pair_transpose")
-        partner_needed = bool(np.any(np.asarray(_pair.load_tables(mesh_xy).trs)))
-
-    @jax.jit
-    def _build(B_poles, Omega_poles, pole_indices, bounds,
-               phase_real, E_ref_B, t_node, active_count=None):
-        W_t = build_shared_w_tau(
-            B_poles, Omega_poles, pole_indices, bounds,
-            phase_real, E_ref_B, t_node, active_count)
-        return jax.lax.with_sharding_constraint(W_t, q_mu_sharding)
-
-    @jax.jit
-    def _tau(
-        psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-        E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
-        phase_real, E_ref_A, E_ref_B, g_load, t_node, active_count=None,
-    ):
-        # ``g_load``: the Green kconv call's placed tables on the q wedge
-        # (:func:`sigma_kconv_tables`), ``None`` otherwise.
-        B_poles, load = _wedge_residues(B_poles)
-        W_t = _build(B_poles, Omega_poles, pole_indices, bounds,
-                     phase_real, E_ref_B, t_node, active_count)
-        W_pt = (_build(jnp.conj(B_poles), Omega_poles, pole_indices, bounds,
-                       phase_real, E_ref_B, t_node, active_count)
-                if partner_needed else None)
-        return sigma_kij(
+    stream_tau = getattr(sigma_kij, "_pole_tau_kernel", None)
+    if stream_tau is not None:
+        @jax.jit
+        def _tau(
             psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-            E_A, mask_A, E_ref_A, t_node, W_t, W_pt, load,
-            *(() if g_load is None else (g_load,)))
+            E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
+            phase_real, E_ref_A, E_ref_B, g_load, t_node, active_count=None,
+        ):
+            # ``g_load``: the Green kconv call's placed tables on the q wedge
+            # (:func:`sigma_kconv_tables`).
+            B_vals, load = _wedge_residues(B_poles)
+            return stream_tau(
+                psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                E_A, mask_A, B_vals, Omega_poles, pole_indices, bounds,
+                phase_real, E_ref_A, E_ref_B, load, g_load, t_node, active_count)
+    else:
+        q_mu_sharding = NamedSharding(mesh_xy, P(None, "x", "y"))
+        # On the q wedge W(τ) is read by the pair-transpose rule: an antiunitary
+        # row takes the tile built from the conjugated residues (the fitted
+        # fields are Hermitian; the time factor is not conjugated).
+        partner_needed = False
+        if q_wedge is not None:
+            _pair = dataclasses.replace(q_wedge, values=None, load=None, trs_rule="pair_transpose")
+            partner_needed = bool(np.any(np.asarray(_pair.load_tables(mesh_xy).trs)))
+
+        @jax.jit
+        def _tau(
+            psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+            E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
+            phase_real, E_ref_A, E_ref_B, g_load, t_node, active_count=None,
+        ):
+            # ``g_load``: the Green kconv call's placed tables on the q wedge
+            # (:func:`sigma_kconv_tables`), ``None`` otherwise.
+            B_vals, load = _wedge_residues(B_poles)
+            if partner_needed:
+                W_t, W_pt = build_shared_w_tau(
+                    B_vals, Omega_poles, pole_indices, bounds,
+                    phase_real, E_ref_B, t_node, active_count, with_partner=True)
+                W_t = jax.lax.with_sharding_constraint(W_t, q_mu_sharding)
+                W_pt = jax.lax.with_sharding_constraint(W_pt, q_mu_sharding)
+            else:
+                W_t = jax.lax.with_sharding_constraint(
+                    build_shared_w_tau(
+                        B_vals, Omega_poles, pole_indices, bounds,
+                        phase_real, E_ref_B, t_node, active_count),
+                    q_mu_sharding)
+                W_pt = None
+            return sigma_kij(
+                psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                E_A, mask_A, E_ref_A, t_node, W_t, W_pt, load,
+                *(() if g_load is None else (g_load,)))
 
     _tau.price = sigma_pass_price(sigma_kij)
     # The resolved spatial program owns all geometry/provider identity.

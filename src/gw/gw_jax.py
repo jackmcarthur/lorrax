@@ -806,7 +806,7 @@ def _prepare_isdf_carriers(
     if config.sigma.w_model == "tangential" and qp_solver is not QPSolver.SELF_CONSISTENT:
         from .sc_iteration import resolve_map_tangential_recipe
         energy, states, frame_mu_ev = _oneshot_requested(
-            config, enk_dft, wfn, oneshot_occupation_state, material_class)
+            config, enk_dft, wfn, oneshot_occupation_state, material_class, meta=meta)
         _, census_inputs, support_reads_ev, required_reads_ev = resolve_map_tangential_recipe(
             config, wfns, meta, mesh_xy=mesh_xy, sym=sym, wfn=wfn,
             energy_ev=energy, states_mask=states, frame_mu_ev=frame_mu_ev,
@@ -1146,6 +1146,10 @@ def _persist_screening(
         if qp_solver is not QPSolver.SELF_CONSISTENT:
             from .tangential_screening import release_coulomb_cache
             release_coulomb_cache()
+            from .restart_q_storage import take_pre_unfold
+            take_pre_unfold("W0_qmunu")
+            from .ppm_pipeline import release_cusolvermp_workspace
+            release_cusolvermp_workspace(mesh_xy)
 
 
 def _prepare_static_head(config, do_screened, head_resolver, meta, mode,
@@ -1167,16 +1171,17 @@ def _prepare_static_head(config, do_screened, head_resolver, meta, mode,
     return (static_head_terms)
 
 
-def _oneshot_requested(config, enk_dft, wfn, occupation_state, material_class):
+def _oneshot_requested(config, enk_dft, wfn, occupation_state, material_class, meta=None):
     """The one-shot's requested states: ``(E - mu [k, band] eV, mask, mu eV)``.
 
     The Sigma window's identities the W model treats as active, judged in the
-    frame the Sigma build measures from (``efermi.sigma_frame_mu_ev``).  One
-    source for the sampled Sigma support and W's line sites
-    (``qp_support.requested_reads_ev``).
+    frame the Sigma build measures from (``efermi.sigma_frame_mu_ev``), minus
+    the run's coarse (semicore) class just as SC map 0 builds ``R``
+    (``sc_iteration._sc_sampled_support``).  One source for the sampled Sigma
+    support and W's line sites (``qp_support.requested_reads_ev``).
     """
     from .efermi import sigma_frame_mu_ev
-    from .qp_support import requested_states
+    from .qp_support import coarse_identities, requested_states
     from .tangential_recipe import active_band_mask
     e_ry = np.asarray(enk_dft, dtype=np.float64)
     metal = material_class == "metal" and occupation_state is not None
@@ -1188,6 +1193,10 @@ def _oneshot_requested(config, enk_dft, wfn, occupation_state, material_class):
     states = requested_states(
         config.sigma, config.sc.frozen_core_bands, energy,
         np.ones(e_ry.shape, dtype=bool), active_band_mask(e_ry, float(wfn.efermi)))
+    if meta is not None:
+        coarse = coarse_identities(
+            getattr(meta, "coarse_class", None), e_ry, config.compute_mode)
+        states = states & ~coarse
     return energy, states, mu_ev
 
 
@@ -1210,7 +1219,7 @@ def _oneshot_sampled_support(config, enk_dft, wfn, meta, occupation_state,
     from .qp_support import coarse_identities, oneshot_support_ev
     requested = np.asarray(config.omega_grid_ev, dtype=np.float64)
     energy, states, _ = _oneshot_requested(
-        config, enk_dft, wfn, occupation_state, material_class)
+        config, enk_dft, wfn, occupation_state, material_class, meta=meta)
     coarse = coarse_identities(
         getattr(meta, "coarse_class", None), enk_dft, config.compute_mode)
     grid, windows = oneshot_support_ev(config.sigma, requested, energy, states, coarse)
@@ -1237,26 +1246,38 @@ def _run_oneshot_sigma(
             config = _oneshot_sampled_support(
                 config, enk_dft, wfn, meta, oneshot_occupation_state,
                 material_class)
+        from .ppm_pipeline import observing_window_source, release_v_after_fit
+        can_release_v = not observing_window_source()
+
+        def _drop_v():
+            arr = getattr(V_q, "values", V_q)
+            if isinstance(arr, jax.Array) and not arr.is_deleted():
+                arr.delete()
+            if hasattr(isdf, "V_qmunu"):
+                isdf.V_qmunu = None
+
+        v_guard = release_v_after_fit(_drop_v) if can_release_v else contextlib.nullcontext()
         with contextlib.nullcontext(
                 stages.open(3, "Self-energy", name="gw_jax.sigma")) as _stage:
-            sigma_result = compute_sigma_xc(
-                mode,
-                consume_screening=True,
-                wfns=wfns_sigma, V_q=V_q, W_by_role=W_by_role,
-                e_qp_ev=np.asarray(enk_dft, dtype=np.float64) * RYD_TO_EV,
-                static_head_terms=static_head_terms,
-                head_resolver=head_resolver,
-                quad=quad,
-                config=config, meta=meta, mesh_xy=mesh_xy,
-                sym=sym, wfn=wfn, band_slices=band_slices,
-                input_dir=input_dir,
-                wfns_transverse=wfns_transverse,
-                bispinor_v_q_path=bispinor_v_q_path, mu_bases=isdf.mu_bases,
-                photon_response=photon_response,
-                occupation_state=oneshot_occupation_state,
-                material_class=material_class,
-                print_fn=print0,
-            )
+            with v_guard:
+                sigma_result = compute_sigma_xc(
+                    mode,
+                    consume_screening=True,
+                    wfns=wfns_sigma, V_q=V_q, W_by_role=W_by_role,
+                    e_qp_ev=np.asarray(enk_dft, dtype=np.float64) * RYD_TO_EV,
+                    static_head_terms=static_head_terms,
+                    head_resolver=head_resolver,
+                    quad=quad,
+                    config=config, meta=meta, mesh_xy=mesh_xy,
+                    sym=sym, wfn=wfn, band_slices=band_slices,
+                    input_dir=input_dir,
+                    wfns_transverse=wfns_transverse,
+                    bispinor_v_q_path=bispinor_v_q_path, mu_bases=isdf.mu_bases,
+                    photon_response=photon_response,
+                    occupation_state=oneshot_occupation_state,
+                    material_class=material_class,
+                    print_fn=print0,
+                )
             if report is not None:
                 # The grid, its coverage and the band tail, under this stage.
                 report.sigma_coverage(
@@ -1265,6 +1286,9 @@ def _run_oneshot_sigma(
             _stage.result(_sigma_result_text(mode, band_slices, sym))
         sigma_result = sigma_result_on_kset(
             sigma_result, kset=SIGMA_KSET_FULL_BZ, nk=int(meta.nk_tot))
+        if can_release_v:
+            _drop_v()
+            V_q = None
         W_by_role = {}
         photon_response = None
         gc.collect()
@@ -1276,7 +1300,7 @@ def _run_oneshot_sigma(
                + "  ".join(f"{sig_x_diag[0, i]:.4f}" for i in range(min(8, sig_x_diag.shape[1]))))
         from .sc_iteration import _check_sigma_stage
         _check_sigma_stage(sigma_result, print_fn=print0)
-    return (sigma_result, W_by_role, photon_response)
+    return (V_q, sigma_result, W_by_role, photon_response)
 
 
 def _degen_avg(arr, config, enk_dft, *, head: bool = False, dtype=None):
@@ -2164,12 +2188,11 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		config, wfn=wfn, sym=sym, input_dir=input_dir, print_fn=print0)
 	timing.record("gw_jax.startup", time.perf_counter() - _t_main)
 	(
-	    V_qmunu, bispinor_v_q_path, green_parent_carrier, isdf, oneshot_occupation_state, wfns,
+	    V_q, bispinor_v_q_path, green_parent_carrier, isdf, oneshot_occupation_state, wfns,
 	    wfns_screening, wfns_sigma, wfns_transverse) = _prepare_isdf_carriers(
 	    band_slices, bgw_v_grid_fn, centroid_indices, config, material_class, mesh_xy, meta,
 	    mode, print0, qp_solver, sym, tensors_filename, tmp_dir, wfn, enk_dft,
 	    centroid_basis=centroid_basis)
-	V_q = V_qmunu              # flat-q (nq, μ, μ) — compute and restart alike
 	# Stages 2-4 of the main log (one-shot: Screening, Self-energy, QP bands;
 	# QSGW: its driver, QP bands), each opened by the helper that starts it.
 	with _GWStages(qp_solver) as stages:
@@ -2195,12 +2218,13 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		        centroid_indices=centroid_indices,
 		        occupation_state=oneshot_occupation_state)
 		        if mode.is_pole_route and quad is not None else None))
+		del wfns, wfns_screening
 		(
 		    static_head_terms) = _prepare_static_head(
 		    config, do_screened, head_resolver, meta, mode, qp_solver,
 		    oneshot_occupation_state)
 		(
-		    sigma_result, W_by_role, photon_response) = _run_oneshot_sigma(
+		    V_q, sigma_result, W_by_role, photon_response) = _run_oneshot_sigma(
 		    V_q, W_by_role, band_slices, bispinor_v_q_path, config, enk_dft, head_resolver,
 		    input_dir, isdf, material_class, mesh_xy, meta, mode, oneshot_occupation_state,
 		    photon_response, print0, qp_solver, quad, static_head_terms, sym, wfn, wfns_sigma,

@@ -482,9 +482,9 @@ def coarse_windows_plan(sigma, energy_rel_ev, semicore_kn, near_lo_ev, held=None
         if users:
             raise ValueError(
                 "GATE sigma_coarse_window: sigma_omega_patches_ev lo:hi:eta windows serve "
-                "the coarse (semicore) class of the MPA/tangential Sigma (scalar or "
-                "sector), and no occupied state of this run lies below the coarse floor "
-                "(or its Sigma is PPM/static).")
+                "the coarse (semicore) class of dynamic Sigma (MPA/tangential or "
+                "GN/HL-PPM, scalar or sector), and no occupied state of this run lies "
+                "below the coarse floor (or its Sigma is static).")
         return None, "", ()
     auto = semicore & ~_inside_any(energy_rel_ev, users)
     if held is None:
@@ -543,11 +543,12 @@ def oneshot_support_ev(sigma, deck_grid_ev, energy_rel_ev, requested_kn, coarse_
 def semicore_patch_route(compute_mode):
     """THE one predicate for a Sigma route that reads the semicore patch.
 
-    The MPA/tangential Sigma, scalar or sector (bispinor): both run the one
-    pole executor and window planner (``mpa.sigma.compute_sigma_c_mpa_omega_grid``;
-    ``mpa.sector_sigma`` calls it once per sector pair with the same options),
-    so the coarse class (``meta.coarse_class``, built once in
-    ``gw_init.coarse_class_for_deck``) and its windows are route-independent.
+    Every dynamic Sigma route (MPA/tangential, scalar or sector, and GN/HL-PPM)
+    runs the one pole executor and window planner
+    (``mpa.sigma.compute_sigma_c_mpa_omega_grid``; ``mpa.sector_sigma`` calls
+    it once per sector pair with the same options), so the coarse class
+    (``meta.coarse_class``, built once in ``gw_init.coarse_class_for_deck``)
+    and its windows are route-independent.
     """
     from .gw_config import ComputeMode
-    return ComputeMode(getattr(compute_mode, 'value', compute_mode)).is_pole_route
+    return ComputeMode(getattr(compute_mode, 'value', compute_mode)).is_dynamic

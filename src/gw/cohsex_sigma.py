@@ -201,18 +201,31 @@ class StaticConvolution(NamedTuple):
         return op
 
 
-def screened_minus_bare(W_q, V_q):
+@lru_cache(maxsize=2)
+def _subtract_interaction_program(consume: bool):
+    """``W - V``, donating ``W`` in place when owned."""
+    def _sub(w, v):
+        return w - v
+    return jax.jit(_sub, donate_argnums=(0,) if consume else ())
+
+
+def screened_minus_bare(W_q, V_q, *, consume_w: bool = False):
     """``W - V`` on W's wedge: V (a full-zone array or an operator on the same
-    wedge) is read at the wedge rows, where its unfold is the identity."""
+    wedge) is read at the wedge rows, where its unfold is the identity.
+
+    ``consume_w=True`` donates ``W_q``'s buffer in place when it does not alias
+    ``V_q``; callers must not read ``W_q`` afterward (``V_q`` stays borrowed).
+    """
     W = interaction_operator(W_q)
     V = interaction_operator(V_q).restrict(W)
-    return W.with_values(W.values - V.values)
+    donate = bool(consume_w) and (W.values is not V.values)
+    return W.with_values(_subtract_interaction_program(donate)(W.values, V.values))
 
 
-def _hole_interaction(W_q, V_q):
+def _hole_interaction(W_q, V_q, *, consume_w: bool = False):
     """The Coulomb hole's interaction: ``W - V``, or ``W`` itself when ``V_q`` is None
     (GN-PPM's invalid-pole static limit, whose ``W^c(0)`` is already ``W - V``)."""
-    return W_q if V_q is None else screened_minus_bare(W_q, V_q)
+    return W_q if V_q is None else screened_minus_bare(W_q, V_q, consume_w=consume_w)
 
 
 def interaction_operator(interaction):
@@ -445,13 +458,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         static_compiled = {}
 
         def _parent_sigma(wfns, weights, interaction, prefactor, g_load, *,
-                          finalize_nb=None, head_diag=None):
+                          finalize_nb=None, head_diag=None, green_cache=None):
             """One admitted static node, sharing the dynamic sum-band layout chooser."""
             from .wavefunction_bundle import parent_sigma_operands
             from .ppm_tau_kernel import sigma_pass_price
             from .subtile_stream import prepare_green_operands
-            g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
-            faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
             nb_fin = None if finalize_nb is None else int(finalize_nb)
             pref_dev = device_put_process_local_cached(np.float64(prefactor), _rep_sh)
             if nb_fin is None:
@@ -511,7 +522,17 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     compiled = static_compiled[ckey] = node.lower(*args).compile()
                 return compiled, [compiled], native
 
-            _, prepared, compiled = prepare_green_operands(faces, mesh_xy, build, label="Sigma")
+            if green_cache is not None and "layout" in green_cache:
+                compiled, _, _ = build(green_cache["layout"], green_cache["prepared"])
+                prepared = green_cache["prepared"]
+            else:
+                g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
+                faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
+                chosen_layout, prepared, compiled = prepare_green_operands(
+                    faces, mesh_xy, build, label="Sigma")
+                if green_cache is not None:
+                    green_cache["layout"] = chosen_layout
+                    green_cache["prepared"] = prepared
             return compiled(prepared, weights, interaction, g_load, pref_dev, diag_dev)
 
         def _with_tables(op):
@@ -545,16 +566,19 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             mask = np.broadcast_to(row[None, :], (n_par, nb_p)).copy()
             return device_put_process_local_cached(mask, _rep_sh)
 
-        def warmed_sx(wfns, Gij, W_q, *, finalize_nb=None, head_diag=None):
+        def warmed_sx(wfns, Gij, W_q, *, finalize_nb=None, head_diag=None, green_cache=None):
             W, g_load = _with_tables(interaction_operator(W_q))
             return _parent_sigma(wfns, occupied_weights(wfns, Gij), W, 1.0, g_load,
-                                 finalize_nb=finalize_nb, head_diag=head_diag)
+                                 finalize_nb=finalize_nb, head_diag=head_diag,
+                                 green_cache=green_cache)
 
-        def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, finalize_nb=None, head_diag=None):
+        def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, finalize_nb=None, head_diag=None,
+                       green_cache=None, consume_w: bool = False):
             W, g_load = _with_tables(interaction_operator(W_q))
             return _parent_sigma(wfns, coh_weights(wfns, ri_bands=ri_bands),
-                                 _hole_interaction(W, V_q), -0.5, g_load,
-                                 finalize_nb=finalize_nb, head_diag=head_diag)
+                                 _hole_interaction(W, V_q, consume_w=consume_w), -0.5, g_load,
+                                 finalize_nb=finalize_nb, head_diag=head_diag,
+                                 green_cache=green_cache)
 
         warmed_sx._supports_fused_finalize = True
         warmed_coh._supports_fused_finalize = True
@@ -598,10 +622,12 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
     # The interaction's wedge kconv call is built before the jit traces (see
     # StaticConvolution.warmed); W - V unfolds by W's tables, so one kconv call
     # serves COH.
-    def warmed_sx(wfns, Gij, W_q):
+    def warmed_sx(wfns, Gij, W_q, *, green_cache=None):
+        del green_cache
         return sigma_sx(wfns, Gij, _convolve.warmed(W_q))
 
-    def warmed_coh(wfns, W_q, V_q, *, ri_bands=None):
+    def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, green_cache=None, consume_w: bool = False):
+        del green_cache, consume_w
         s = wfns.slices
         bands = (s.sigma_sum if ri_bands is None
                  else slice(int(ri_bands[0]), int(ri_bands[1])))
@@ -790,41 +816,50 @@ def compute_cohsex_sigma(
     fused = bool(getattr(sigma_sx_k, "_supports_fused_finalize", False))
     occ = _resolve_Gij(Gij, meta, mesh_xy, occupation_state, compact=True, host=fused)
     nb_sigma = wfns.slices.nb_sigma
-    if fused:
-        sx_diag = (None if static_head_terms is None else
-                   (static_head_terms.sigma_sx_diag if do_screened
-                    else static_head_terms.sigma_x_diag))
-        coh_diag = (None if (static_head_terms is None or not do_screened)
-                    else static_head_terms.sigma_coh_diag)
-        sig_sx = sigma_sx_k(wfns, occ, W_q, finalize_nb=nb_sigma, head_diag=sx_diag)
-        sig_coh = sigma_coh_k(wfns, W_q, V_q, finalize_nb=nb_sigma, head_diag=coh_diag)
-    else:
-        sig_sx  = sigma_sx_k(wfns, occ, W_q)
-        sig_coh = sigma_coh_k(wfns, W_q, V_q)
-        sig_sx  = _finalize_band_sigma(sig_sx, nb_sigma, mesh_xy)
-        sig_coh = _finalize_band_sigma(sig_coh, nb_sigma, mesh_xy)
-        sig_sx, sig_coh = _add_static_head(
-            sig_sx, sig_coh,
-            static_head_terms=static_head_terms,
-            meta=meta, mesh_xy=mesh_xy, do_screened=do_screened)
-    from common.timing import stage_wait
-    stage_wait(sig_sx, sig_coh)
-
-    sig_x = None
-    sig_x_b = None
-    if compute_bare_x:
+    green_cache = {} if fused else None
+    try:
         if fused:
-            x_diag = None if static_head_terms is None else static_head_terms.sigma_x_diag
-            sig_x = sigma_sx_k(wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag)
+            sx_diag = (None if static_head_terms is None else
+                       (static_head_terms.sigma_sx_diag if do_screened
+                        else static_head_terms.sigma_x_diag))
+            coh_diag = (None if (static_head_terms is None or not do_screened)
+                        else static_head_terms.sigma_coh_diag)
+            sig_sx = sigma_sx_k(wfns, occ, W_q, finalize_nb=nb_sigma, head_diag=sx_diag,
+                                green_cache=green_cache)
+            sig_coh = sigma_coh_k(wfns, W_q, V_q, finalize_nb=nb_sigma, head_diag=coh_diag,
+                                  green_cache=green_cache)
         else:
-            sig_x = sigma_sx_k(wfns, occ, V_q)
-            sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
-            if static_head_terms is not None:
-                sig_x = _add_diag_head(
-                    sig_x, static_head_terms.sigma_x_diag,
-                    nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
-        stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
+            sig_sx  = sigma_sx_k(wfns, occ, W_q)
+            sig_coh = sigma_coh_k(wfns, W_q, V_q)
+            sig_sx  = _finalize_band_sigma(sig_sx, nb_sigma, mesh_xy)
+            sig_coh = _finalize_band_sigma(sig_coh, nb_sigma, mesh_xy)
+            sig_sx, sig_coh = _add_static_head(
+                sig_sx, sig_coh,
+                static_head_terms=static_head_terms,
+                meta=meta, mesh_xy=mesh_xy, do_screened=do_screened)
+        from common.timing import stage_wait
+        stage_wait(sig_sx, sig_coh)
 
+        sig_x = None
+        sig_x_b = None
+        if compute_bare_x:
+            if fused:
+                x_diag = None if static_head_terms is None else static_head_terms.sigma_x_diag
+                sig_x = sigma_sx_k(wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag,
+                                   green_cache=green_cache)
+            else:
+                sig_x = sigma_sx_k(wfns, occ, V_q)
+                sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
+                if static_head_terms is not None:
+                    sig_x = _add_diag_head(
+                        sig_x, static_head_terms.sigma_x_diag,
+                        nk_tot=meta.nk_tot, mesh_xy=mesh_xy)
+            stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
+    finally:
+        if green_cache is not None:
+            green_cache.clear()
+
+    if compute_bare_x:
         # Bispinor bare exchange: add Σ^B (transverse-only sum over
         # (i, j) ∈ {1, 2, 3}²) to the bare-X diagnostic AND to the
         # physical occupied/SX component.

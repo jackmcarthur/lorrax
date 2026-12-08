@@ -1044,11 +1044,13 @@ def test_owned_and_borrowed_source_fields_and_static_readers(monkeypatch,side,id
     monkeypatch.setattr(S,'_add_static_ppm_term',lambda body,term,*a:body+term.sum())
 
     def executor(wfns,poles,meta,mesh,**kwargs):
+        assert poles.already_packed is True
+        assert poles.Omega.dtype == jnp.float64
         fields=tuple(None if a is None else np.asarray(a).copy()
                      for a in (poles.Omega,poles.B,poles.B_odd))
         source_calls.append(fields)
         # Independent one-pole resolvent, sensitive to masked frequencies,
-        # both ordered residues, canonical permutation and exact pad zeros.
+        # both ordered residues, packed active mask and exact pad zeros.
         o,b,d=fields; d=0 if d is None else d
         z=.2+.7j
         body=np.array([np.sum((b+d)/(z-o)+(b-d)/(z+o))])
@@ -1074,16 +1076,17 @@ def test_owned_and_borrowed_source_fields_and_static_readers(monkeypatch,side,id
                 omega_grid_ry=np.array([.2]),plan=plan,consume_ppm=consume)
             np.testing.assert_array_equal(np.asarray(V),beforeV)
             inv=basis.layout.axis.canonical_to_packed
+            active2d=basis.active_mask[:,None]&basis.active_mask[None,:]
             o,b,valid,d,_=model
             live=(o>1e-14)&(valid|(mode=='2ry'))
             for got,raw in zip(source_calls[-1],(o,b,d)):
                 if raw is None:
                     assert got is None
                     continue
+                expected_packed=np.where(live&active2d,raw,0)[None]
+                np.testing.assert_array_equal(got,expected_packed)
                 canonical=np.where(live,raw,0)[:,inv][:,:,inv]
-                pad=basis.n_canonical-basis.n_logical
-                expected=np.pad(canonical,((0,0),(0,pad),(0,pad)))[None]
-                np.testing.assert_array_equal(got,expected)
+                np.testing.assert_array_equal(got[0][:,inv][:,:,inv],canonical)
             if consume:
                 assert W0.is_deleted() and Wp.is_deleted()
                 assert all(a is None or a.is_deleted() for a in
