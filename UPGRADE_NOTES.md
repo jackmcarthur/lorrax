@@ -14,13 +14,15 @@ else does.
 - **Results that move.** Every refined set written without `--refine-step` (`--refine coulomb`,
   and `--refine auto` where it refines). Both steps descend the same objective J; the face step
   does it on a band sketch with its own probes, on every k and q of the file, so the positions
-  are other numbers. Fifteen cells at the count rule's N, 5 meV asked, one A100 each, on the
-  merged tree before this entry (ADAPT_INT: `--refine-step face` against that tree's default, the
-  kernel): the near-gap exchange error is above 5 meV on 3 cells with either step, above 6 meV
-  on 1 cell with the face step (hBN, 6.53) and on none with the kernel; its median is 3.59 meV
-  against 2.88; the estimate printed reads 0.81 to 1.69 of the exact figure (median 1.07)
-  against 0.70 to 1.57 (0.98). Files without refinement (`--refine none`, the current channel,
-  metals, bispinor input files, runs without `-i`) do not move.
+  are other numbers. Fifteen cells at the count rule's N, 5 meV asked, one A100 each. The kernel
+  step, which was the default (ADAPT_INT): near-gap exchange error above 5 meV on 3 cells, none
+  above 6, median 2.88 meV, the estimate printed 0.70 to 1.57 of the exact figure (median 0.98).
+  The face step as this entry leaves it has not been run on them. Its two measured states: before
+  the merge with the Wave 20 kernel (ADAPT_ASM3) 2 cells above 5 meV, 1 above 6 (hBN 6.09),
+  median 2.63, estimate 0.86 to 1.46 (median 1.20); on the merged tree before the two repairs
+  below (ADAPT_INT) 3 cells, 1 (hBN 6.53), median 3.59, estimate 0.81 to 1.69 (median 1.07).
+  Files without refinement (`--refine none`, the current channel, metals, bispinor input files,
+  runs without `-i`) do not move.
 - **What to change.** Nothing. `--refine-step kernel` gives the previous default: with the
   arguments of the hsuite stage on its H2- fixture it writes the rows of the commit before this
   entry (checked on CPU, through the driver).
@@ -30,12 +32,30 @@ else does.
   arrays) grows with the number of k. On dense k grids `--refine auto` can therefore write the
   unrefined set, with the reason in `kmeans.out`, where `--refine-step kernel` would refine on
   its coarser grid. This follows from the memory estimate; no run measured it.
-- **Cost.** On those fifteen cells the refinement stages sum to 488.7 s on the face step and
-  437.9 s on the kernel step of the same tree (ADAPT_INT); on the branch before the merge the
-  face step summed to 219.9 s on the same cells (ADAPT_ASM3). The reports do not say where the
-  difference comes from. CrI3 144/1018 on 9 k at 2187 points, four A100, before the merge
-  (CRI3_ASM3): `kmeans_cli` takes 55.7 to 70.2 s on the face step against 171.8 s on the kernel
-  step.
+- **Two repairs of the face step after the merge with the Wave 20 kernel.** The landing runs of
+  the merged tree (CRI3_INT, GATE_INT, ADAPT_INT) showed the face step behind its state before
+  the merge, for two reasons, both repaired here.
+  *The file was read a second time.* Files that hold the full k grid with their k written between
+  -1/2 and 1/2, as Quantum ESPRESSO's automatic grids are, were taken for files that need
+  unfolding: the symmetry service of the merged tree lists the grid in [0, 1), and the test for
+  "the file holds the grid" compared the two lists. The band sketch line then read "read as each
+  process the window of its own k" and the stage read the file again: CrI3 at 2187 points 35.5
+  to 38.3 s against 23.5 to 24.5 s (CRI3_INT, CRI3_ASM3). The rows are now recognised up to a
+  reciprocal vector and in any order, the weight sweep feeds the band sink again, and the line
+  says "read as the bands the weight sweep kept"; where a file cannot be read that way, the line
+  ends with the condition it misses.
+  *The descent.* On the merged tree the face step ran the log-J L-BFGS of the Wave 20 kernel in
+  place of SciPy's L-BFGS-B on J: CrI3 took 80 evaluations at 8748 points and 89 at 13122
+  against 60 and 81 (CRI3_INT, CRI3_ASM3); Si 94 against 47 (GATE_INT, GATE_ASM3); NiO measured
+  by GW 2.79, 2.62 and 2.31 meV on three seeds against 1.96, 1.93 and 1.88 (GATE_INT,
+  GATE_ASM3). The face step descends with SciPy's L-BFGS-B again; the kernel step keeps its own
+  descent, on the devices and, with `--refine-stop-at`, on the host.
+  Neither repair has run on GPUs.
+- **Cost.** On the fifteen cells the refinement stages sum to 488.7 s on the face step and
+  437.9 s on the kernel step of the merged tree, before the two repairs above (ADAPT_INT); on
+  the branch before the merge the face step summed to 219.9 s on the same cells (ADAPT_ASM3).
+  CrI3 144/1018 on 9 k at 2187 points, four A100, before the merge (CRI3_ASM3): `kmeans_cli`
+  takes 55.7 to 70.2 s on the face step against 171.8 s on the kernel step.
 - **The sketch is never lowered below 1.5 pairs per point.** When the memory estimate does not
   fit at the rule's K (4 pairs per point: K x 3K x n_k >= 4 N), K goes down in steps of 16 as
   before, now no further than K x 3K x n_k >= 1.5 N (and never below 32). Where that K does not

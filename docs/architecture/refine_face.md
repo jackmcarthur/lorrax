@@ -41,7 +41,8 @@ descent, 8 validation probes.
 | `centroid/refine_face.py` | mesh | the evaluation (`value_and_grad_face`), the estimate (`exchange_sums_face`), the route of the solves (`route_verdict`), the agreed card (`card_bytes`) and the programs |
 
 Unchanged collaborators: `refine_probes.project_probes` (called three times),
-`refine_descent.refine_points` (the host L-BFGS, with its `met` hook),
+`refine_descent.refine_points_scipy` (SciPy's L-BFGS-B on the host, with its
+`met` hook; see "The descent"),
 `es_nufft` (the interpolation), `sampling_metric.build_feature_metric_diagonal`
 (the weight sweep, which takes a `band_sink`), `distrib_la.batch_layout`
 and, on the whole-mesh route, `distrib_la.plan("solve_lu", ...)`.
@@ -166,8 +167,8 @@ The `band sketch` line of the log says which of three ways ran.
 1. **Kept from the weight sweep.** `keep_face_bands` hands a `ChunkMixer` to
    `build_feature_metric_diagonal(band_sink=...)`, which calls `begin`, `add`
    and `end` around the band chunks it loads anyway. Conditions: the file
-   holds the full k grid as raw rows with identity maps
-   (`file_holds_full_grid`); the kept bands stay within `KEEP_HOST_BYTES`
+   holds the full k grid as raw rows (`full_grid_rows`, below); the kept
+   bands stay within `KEEP_HOST_BYTES`
    (16 GiB per process); and a k chunk's three live arrays stay within
    `min(KEEP_DEVICE_BYTES, FACE_KEEP_FRACTION of a card)` (12 GiB, a quarter
    of a card). The count is not known during the sweep, so `SKETCH_KEPT = 64`
@@ -179,6 +180,30 @@ The `band sketch` line of the log says which of three ways ran.
    holds the full grid and nothing usable was kept.
 3. **Each process its own k** (`spread_mixed`), when the file needs
    unfolding. The mixed bands then cross between processes on the devices.
+
+Every fallback says why at the end of the line: which condition of the full
+grid the file misses (way 3), or why the kept bands were not used (way 2).
+
+**Which files hold the full grid** (`refine_stage.full_grid_rows`). As many
+rows as the grid has k; every k of the grid reached from one row by the
+identity operation (`sym.sym_idx_k` all 0, `sym.irr_idx_k` a permutation);
+that row equal to the k up to a reciprocal vector; and its plane-wave list
+equal to the k's, or shifted by that vector with the same slots. The last
+two conditions matter because the symmetry service lists the grid in
+[0, 1) with the last index fastest, whatever the file wrote. Quantum
+ESPRESSO's automatic grids write k between -1/2 and 1/2: the loader then
+relabels the cells of such a row and keeps its slots, so the coefficients
+of the row serve unchanged with the grid's tables (checked: equal bit for
+bit to the loader's unfolded read). The first version of the test compared
+the file's k list with the grid's and so sent every such file to way 3 on
+the merged tree: CrI3 and NiO read "each process the window of its own k"
+there and the stage read the file again (CRI3_INT: 35.5 to 38.3 s against
+23.5 to 24.5 s). Reproduced on CPU through the driver with a synthetic
+3 x 3 x 1 file written that way, on the landed tree and on this one. A
+file whose rows are in another order than the grid's is recognised too
+(the mixer files each row under its k, `row_slots`), but the weight sweep
+of this tree refuses such a file before any of this runs
+(`sampling_metric._quadrature_tables`, for either step).
 
 What makes way 1 possible is the draw of `block_mix`. Each block has its own
 generator, `[seed + 4242, block]`, and its Gaussian matrix is drawn column by
@@ -201,6 +226,56 @@ stage rows only; now, when the sweep fed the sink, the table shows
 `feature weight` with its two parts, `band chunks read` and `band sink: the
 refinement's bands mixed` (`kmeans_cli.BAND_SINK_STAGES`), in place of the
 `WFN & feature weight` block. The `band sketch` line carries the seconds too.
+
+## The descent
+
+The face step descends with `refine_descent.refine_points_scipy`: SciPy's
+L-BFGS-B on J itself, in the reduced orbit variables of `_orbit_setup`, with
+the stop rule (a decrease below 3 % over 5 accepted iterates), the cap and
+the refusals of the kernel step's host descent. The kernel step keeps
+`refine_points_device`, and under `--refine-stop-at` the host
+`refine_points`, a two-loop L-BFGS on log J with its own line search.
+`refine_stage.FACE_DESCENT` selects between the two for a comparison.
+
+Why not one descent for both. On the merged tree the face step ran
+`refine_points` and came out behind its state before the merge (same step
+time per evaluation):
+
+| case | SciPy L-BFGS-B on J (436602c79) | log-J L-BFGS (e49712782) | reports |
+|---|---|---|---|
+| CrI3, 8748 points, evaluations | 60 | 80 | CRI3_ASM3, CRI3_INT |
+| CrI3, 13122 points, evaluations | 81 | 89 | CRI3_ASM3, CRI3_INT |
+| Si, 240 points | 47 evaluations, J 1.009314e-03 -> 2.478070e-06 | 94 evaluations (58 iterates), J 1.009321e-03 -> 2.300291e-06 | GATE_ASM3, GATE_INT |
+| NiO, 1618 points, seeds 0 to 2: evaluations | 52, 60, 59 | 84, 58, 62 | GATE_ASM3, GATE_INT |
+| NiO, the same: near-gap error measured by GW (meV) | 1.96, 1.93, 1.88 | 2.79, 2.62, 2.31 | GATE_ASM3, GATE_INT |
+| fifteen cells: above 5 meV, median (meV) | 2 cells, 2.63 | 3 cells, 3.59 | ADAPT_ASM3, ADAPT_INT |
+
+The two trees also differ in the Coulomb table and the probe projections
+under the face step, so the causes were separated on CPU, on the merged
+tree, from the same start sets with the same couplings (one process, an
+emulated 2 x 2 mesh; J at the start, then J at the end / evaluations):
+
+| case | start | SciPy on J | log J |
+|---|---|---|---|
+| H2- fixture, 70 points | 3.028694e-03 | 8.134e-06 / 46 | 7.566e-06 / 34 |
+| H2- fixture, 78 points | 2.178526e-04 | 5.886e-06 / 43 | 6.340e-06 / 31 |
+| H2- fixture, 74 points | 7.387440e-05 | 7.005e-06 / 29 | 7.240e-06 / 23 |
+| H2- fixture, 200 points, seeds 0 to 2 | 4.977e-06, 4.241e-06, 3.820e-06 | 2.571e-07 / 46, 2.421e-07 / 49, 2.203e-07 / 64 | 2.728e-07 / 47, 2.377e-07 / 47, 2.447e-07 / 53 |
+| synthetic crystal, 25 points, six sketches and seeds | 0.36 to 0.49 | 17 to 22 evaluations | 22 to 41 evaluations, J at the end higher in 5 of 6 (by 0.5 to 17 %) |
+
+The same three start sets of the first rows on the branch before the merge
+(its own couplings, SciPy): J at the start 3.028873e-03, 2.178568e-04 and
+7.388091e-05, at the end 8.154e-06, 5.899e-06 and 7.004e-06 in 44, 43 and 29
+evaluations. So the couplings of the two trees differ by 2 to 9 parts in
+100000 of J and are not the cause, and with SciPy's descent the merged face
+step repeats the descents of the branch before the merge to 0.3 % of the
+final J and two evaluations. On this small fixture, with every band exact,
+the log-J descent is not clearly worse: over the six fixture cases above it
+ends from 7 % below to 11 % above SciPy's J (above in four) and spends fewer
+evaluations in five. The loss shows on the sketched test crystal and on the
+GPU cases above. The face step therefore takes the descent it was measured
+with; whether the log-J descent can be made as good on sketched problems is
+open.
 
 ## Memory estimate
 
@@ -433,6 +508,9 @@ not run on GPUs.
 
 ## Open items
 
+0. **Nothing of this page's last changes has run on GPUs**: the rows of a
+   file written between -1/2 and 1/2 (the band sink on CrI3 and NiO), and
+   SciPy's descent back under the face step.
 1. **The whole-mesh route has not run on GPUs.** It equals the owners on
    CPU with a stand-in solver. It needs cuSOLVERMp's solve against the
    owners at 2187, 4374 and 8748 points, the counts where the first
@@ -464,8 +542,9 @@ not run on GPUs.
    78 GB cards. A contraction in chunks of k would remove them; not done.
 8. **The stage time on the merged tree.** Over the fifteen cells the
    refinement stages sum to 488.7 s (ADAPT_INT) against 219.9 s before the
-   merge (ADAPT_ASM3), with 2143 against 1968 evaluations. The report does
-   not say where the time goes.
+   merge (ADAPT_ASM3), with 2143 against 1968 evaluations. Two causes were
+   found and repaired since (the second read of the file, the descent);
+   whether they account for all of it is not measured.
 9. **The estimate's fitted counts** (three pair-value arrays, two matrices
    beside the stack) rest on one peak each; the mesh route's lines on none.
 10. **The Si recipe of the manual** (*centroids*, the first recipe) shows
