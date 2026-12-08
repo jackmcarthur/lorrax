@@ -15,8 +15,7 @@ round-off.  What changes is where things live, following the ISDF fit:
 * the factorization, two routes (:func:`factor_route`).  ``owners``: ``distrib_la.batch_layout`` moves whole
   ``G_q`` to their q owners (route (c) of the service), where one Cholesky and two solves per q run.  ``mesh``:
   the whole mesh factors each ``G_q`` (distrib_la's cuSOLVERMp potrf on the face) and the owners receive the
-  factor for the two solves; taken when a matrix with its working copies does not fit an owner, or when there
-  are fewer q than devices.
+  factor for the two solves; only when forced (``auto`` is ``owners``), see :func:`factor_route`.
 * everything else is a contraction of ``X`` with ``(N, P)`` fields.  With ``C_mu;kmn = sum_s conj(X_L[k,m,s,mu])
   X_R[k+q,n,s,mu]`` and ``T^v[p,k,m,n] = sum_mu conj(v[mu,p]) C_mu;kmn``:
 
@@ -123,8 +122,9 @@ def _trace_g(x, kq, left, right):
 def _gram_program(mesh, left, right, n_log: int, ridge_rel: float, stream: bool = False):
     """``G + lam (n_q, N_pad, N_pad)`` at ``P(None, 'x', 'y')``: identity on the padding, the ridge on the rest.
 
-    ``stream``: the Gram tiles of every k do not fit a card beside the stack, so the right Gram of each (q, k)
-    is rebuilt (``n_q`` times the Gram products, one tile of memory)."""
+    The right Gram tiles of every k are kept and the left one is built k by k.  ``stream``: even the right tiles
+    of every k do not fit a card beside the stack, so the right Gram of each (q, k) is rebuilt (``n_q`` times
+    the Gram products, one tile of memory)."""
     key = ("gram", mesh, tuple(left), tuple(right), int(n_log), float(ridge_rel), bool(stream))
     if key not in _PROGRAMS:
         (l0, l1), (r0, r1) = left, right
@@ -147,14 +147,15 @@ def _gram_program(mesh, left, right, n_log: int, ridge_rel: float, stream: bool 
                     return g_acc + lax.map(one_q, kp), None
                 g, _ = lax.scan(one_k, lax.map(diag, lam), (xi[:, l0:l1], xj[:, l0:l1], kq.T))
                 return g
-            al = jnp.einsum("kmsi,kmtj->ksitj", jnp.conj(xi[:, l0:l1]), xj[:, l0:l1])
-            ar = jnp.einsum("knsi,kntj->ksitj", jnp.conj(xi[:, r0:r1]), xj[:, r0:r1])
+            ar = lax.map(lambda a: jnp.einsum("nsi,ntj->sitj", jnp.conj(a[0]), a[1]),
+                         (xi[:, r0:r1], xj[:, r0:r1]))                               # (n_k, s, I, t, J)
 
-            def one_q(a):
-                kq_row, lam_q = a
-                g = jnp.einsum("ksitj,ksitj->ij", al, jnp.conj(ar[kq_row]))
-                return g + diag(lam_q)
-            return lax.map(one_q, (kq, lam))
+            def one_k_kept(g_acc, a):
+                xi_l, xj_l, kp = a
+                al_k = jnp.einsum("msi,mtj->sitj", jnp.conj(xi_l), xj_l)
+                return g_acc + lax.map(lambda kp_q: jnp.einsum("sitj,sitj->ij", al_k, jnp.conj(ar[kp_q])), kp), None
+            g, _ = lax.scan(one_k_kept, lax.map(diag, lam), (xi[:, l0:l1], xj[:, l0:l1], kq.T))
+            return g
         _PROGRAMS[key] = jax.jit(shard_map(local, mesh=mesh, in_specs=(P(), P(), P("x"), P("y")),
                                            out_specs=P(None, "x", "y"), check_vma=False))
     return _PROGRAMS[key]
@@ -314,20 +315,12 @@ def device_matrix_fits(n_pad: int, mesh, fraction: float = 0.5, copies: int = 4)
 def factor_route(n_pad: int, n_q: int, mesh, route: str = "auto") -> str:
     """``"owners"``: whole ``G_q`` go to their q owners (distrib_la batch layout), one local Cholesky each.
     ``"mesh"``: the whole mesh factors each ``G_q`` (distrib_la's cuSOLVERMp potrf) and the owners get the
-    factor.  ``auto`` takes the mesh when the library resolves there and either a matrix with its working
-    copies does not fit an owner or there are fewer q than devices (owners would leave devices idle)."""
+    factor.  ``auto`` is ``owners``: on its first GPU run (CrI3, four A100, cuSOLVERMp 0.9.1) the mesh route
+    reproduced the objective with 9 q at 2187 points and returned J = 8.5e+64 with one q at 8748 and 13122
+    points, so it runs only when forced, until that is understood."""
     if route not in ("auto", "owners", "mesh"):
         raise ValueError(f"face route must be auto, owners or mesh; got {route!r}")
-    if route != "auto":
-        return route
-    try:
-        from distrib_la import resolve_backend
-        library = resolve_backend("cholesky", "auto", mesh) == "cusolvermp"
-    except (ValueError, RuntimeError):
-        library = False
-    if library and (not device_matrix_fits(n_pad, mesh) or int(n_q) < int(mesh.devices.size)):
-        return "mesh"
-    return "owners"
+    return "owners" if route == "auto" else route
 
 
 def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals="direct",
@@ -368,8 +361,8 @@ def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     nk, ns = int(x.shape[0]), int(x.shape[2])
     tile = (t["n_pad"] // px) * (t["n_pad"] // py)
-    gram_bytes = 3 * nk * ns * ns * tile * 16                      # left and right Grams of every k and a product
-    stream = gram_bytes + n_q * tile * 16 > 0.4 * _rank_hbm_budget_bytes(mesh)
+    gram_bytes = (nk + 2) * ns * ns * tile * 16                    # right tiles of every k, one left, a product
+    stream = gram_bytes + 2 * n_q * tile * 16 > 0.6 * _rank_hbm_budget_bytes(mesh)
     g_face = _gram_program(mesh, left, right, n_log, ridge, stream)(x, t["kq"], t["idx_x"], t["idx_y"])
     if how == "mesh":
         from distrib_la import backend_module
@@ -394,4 +387,9 @@ def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals
     # caps_h = (sum_q wv cap_v, sum_q wx cap_x) with wv = w / (2 norm_v), wx = w / (2 norm_x)
     j_v = 1.0 - 2.0 * float(caps_h[0])
     j_x = (1.0 - 2.0 * float(caps_h[1])) if t["no"] > 0 else 0.0
+    if not (np.isfinite(j_v) and np.isfinite(j_x) and -1e-6 <= j_v <= 1.0 + 1e-6):
+        raise ValueError(
+            f"GATE refine_face_value: got J_v = {j_v!r}, J_x = {j_x!r} on the {how!r} route; want J_v between 0 "
+            "and 1 (a relative residual); why: the factorization or a solve returned wrong numbers; fix: "
+            "--refine-face-route owners, and report it")
     return RefineValue(0.5 * (j_v + j_x), j_v, j_x, np.asarray(grad.addressable_data(0), dtype=np.float64))
