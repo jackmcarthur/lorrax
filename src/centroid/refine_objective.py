@@ -4322,6 +4322,35 @@ def _nufft_pack_full(problem: RefineProblem, mesh, mode: str, nk_pad: int, g_bou
     if hit is not None and hit[0] is problem.read_psi_G:
         return hit[1]
     _NUFFT_FULL.clear()
+    if mode != "q":
+        # k-sharded grids: each process builds the grids of its own k only
+        from common.collectives import device_put_process_tiles
+        axes_k = tuple(mesh.axis_names)
+        sh_k = NamedSharding(mesh, PartitionSpec(axes_k))
+        grid = tuple(int(v) for v in _en.oversampled_grid(g_bounds, w=nufft_w, sigma=nufft_sigma))
+        miller_np = np.asarray(problem.miller, dtype=np.int32)
+        live_np = np.asarray(problem.live, dtype=bool)
+
+        def _own_grids(idx):
+            k_sl = idx[0]
+            k0 = 0 if k_sl.start is None else int(k_sl.start)
+            k1 = int(nk_pad) if k_sl.stop is None else int(k_sl.stop)
+            ks = [k for k in range(k0, k1) if k < nk]
+            out = np.zeros((k1 - k0,) + grid + (nb * ns,), dtype=np.complex128)
+            for i, k in enumerate(ks):
+                c_k = np.asarray(problem.read_psi_G(k), dtype=np.complex128)[None]
+                out[i] = _prepare_psi_nufft_grids(
+                    c_k, miller_np[k:k + 1], live_np[k:k + 1], g_bounds, w=nufft_w, sigma=nufft_sigma)[0]
+            return out
+
+        u_dev = device_put_process_tiles((int(nk_pad),) + grid + (nb * ns,), sh_k, _own_grids)
+        kpad_k = int(nk_pad) - nk
+        rest = tuple(device_put_process_local(np.ascontiguousarray(_pad0_np(a, kpad_k)), sh_k)
+                     for a in (np.zeros((nk, 1, 3), np.int32), np.ones((nk, 1), bool),
+                               np.asarray(problem.kpts, np.float64)))
+        pack = (u_dev,) + rest
+        _NUFFT_FULL[key] = (problem.read_psi_G, pack)
+        return pack
     psi_rep = _resident_psi_cached(problem, mesh)
     c_all = (np.asarray(psi_rep.addressable_data(0)) if psi_rep is not None
              else np.stack([np.asarray(problem.read_psi_G(ik), dtype=np.complex128) for ik in range(nk)], axis=0))

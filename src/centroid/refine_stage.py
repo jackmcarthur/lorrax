@@ -650,6 +650,47 @@ def apply_sketch(psi_k, blocks) -> np.ndarray:
     return np.concatenate(parts, axis=0)
 
 
+_SPREAD_CHUNK_BYTES = 4 << 30
+
+
+def _spread_sketched(local_full: dict, blocks, nk: int, shape, mesh) -> np.ndarray:
+    """Sketch this process's k and give every process the sketched bands of every k.
+
+    ``local_full`` maps each k of this process to its full window ``(n_band, n_s, n_G)`` (emptied here); returns
+    the host array ``(nk, n_band', n_s, n_G)`` on every process.  The sketched bands cross between processes on
+    the devices, a few GiB at a time, so no process reads another's k from the file.
+    """
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    nb, ns, ng = (int(v) for v in shape)
+    n_dev = int(mesh.devices.size)
+    nk_pad = -(-int(nk) // n_dev) * n_dev
+    nk_loc = nk_pad // n_dev
+    local_ords = _process_local_device_ordinals(mesh)
+    local = np.zeros((len(local_ords) * nk_loc, nb, ns, ng), dtype=np.complex128)
+    for i, oi in enumerate(local_ords):
+        for j in range(nk_loc):
+            ki = oi * nk_loc + j
+            if ki < int(nk):
+                local[i * nk_loc + j] = apply_sketch(local_full.pop(ki), blocks)
+    if jax.process_count() == 1:
+        return np.ascontiguousarray(local[:int(nk)])
+    axes = tuple(mesh.axis_names)
+    by_k = NamedSharding(mesh, PartitionSpec(axes))
+    everywhere = jax.jit(lambda x: x, out_shardings=NamedSharding(mesh, PartitionSpec()))
+    out = np.empty((int(nk), nb, ns, ng), dtype=np.complex128)
+    step = max(1, int(_SPREAD_CHUNK_BYTES // max(1, nk_pad * ns * ng * 16)))
+    for b0 in range(0, nb, step):
+        b1 = min(nb, b0 + step)
+        arr = jax.make_array_from_process_local_data(by_k, np.ascontiguousarray(local[:, b0:b1]))
+        rep = everywhere(arr)
+        arr.delete()
+        out[:, b0:b1] = np.asarray(rep.addressable_data(0))[:int(nk)]
+        rep.delete()
+    return out
+
+
 def descent_options(args) -> dict:
     """EXPERIMENTAL ``--refine-nufft W,SIGMA,FRACTION``: evaluate the orbitals at the points by the non-uniform FFT
     from grids computed once (kernel half-width ``W``, oversampling ``SIGMA``), with the wavefunctions sharded over
@@ -930,17 +971,17 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
             and np.array_equal(np.asarray(preloaded_psi["parents"], dtype=np.int64), np.arange(nk_full))
         )
         if use_sketch:
-            # one k at a time: the host holds one k of the full window and the sketched bands of every k
-            if preloaded_psi is not None:
-                preloaded_psi.clear()                      # the k-means stash of the window is not used here
+            # each process sketches the full window of its own k (from the k-means stash when it serves, else read
+            # from the file) and receives the sketched bands of the other k through the devices
             blocks, left_rel, right_rel, n_occ_rel = sketch_plan(left_rel, right_rel, n_occ_rel, sketch_sizes,
                                                                   seed=int(args.seed))
             n_before = [hi - lo for lo, hi, _ in blocks]
             n_after = [n if mix is None else int(mix.shape[0]) for (lo, hi, mix), n in zip(blocks, n_before)]
             nb_hull = max(left_rel[1], right_rel[1])
-            psi = np.empty((nk_full, nb_hull, ns_wfn, ng_wfn), dtype=np.complex128)
-            for ki in range(nk_full):
-                psi[ki] = apply_sketch(_load_host_free_dev(wfn, bands=(h0, h1), k=[ki])[0], blocks)
+            local_full, _ = _make_sharded_full_reader(
+                wfn, nk_full, h0, h1, mesh, preloaded_psi=preloaded_psi, can_use_stash=can_use_stash)
+            psi = _spread_sketched(local_full, blocks, nk_full, (nb_hull, ns_wfn, ng_wfn), mesh)
+            del local_full
             energies = None
             log.info("  [refine] band sketch: left, occupied and empty blocks of "
                      f"{n_before[0]}, {n_before[1]} and {n_before[2]} bands as {n_after[0]}, {n_after[1]} and "
