@@ -1,15 +1,17 @@
 # The face step of the Coulomb refinement
 
-`kmeans_cli --refine-step face` evaluates the objective of the Coulomb
-refinement and its gradient on a sketch of the bands, with every
-point-by-point matrix sharded over the device mesh. This page owns the
+The face step, the default `--refine-step` of `kmeans_cli`, evaluates the
+objective of the Coulomb refinement and its gradient on a sketch of the bands,
+with every point-by-point matrix sharded over the device mesh
+(`--refine-step kernel` selects the earlier step,
+[Coulomb refinement](coulomb_refinement.md)). This page owns the
 implementation side:
 
 - where each object lives, on which device, and why;
 - the device programs, and the rule that every process runs the same
   sequence of them;
 - the memory estimate and the measured peaks behind it;
-- the two factorization routes, and why one is disabled;
+- the two routes of the solves: the q owners, and the whole mesh;
 - the tests, and the open items.
 
 The equations, the derivations and the measured accuracy are in the manual:
@@ -18,7 +20,9 @@ The user's view (flags, log lines, what to do when memory is short) is the
 *centroids* utility page (`manual/docs/utilities/centroids.md`). Numbers on
 this page are from the run reports named beside them (branch
 `claude/isdf-refine-face-main-20261207`, head 436602c79, one node with four
-A100 unless said otherwise).
+A100 unless said otherwise). The text follows the code as merged with the
+Wave 20 kernel; of that code the reports hold one run, ADAPT_INT (fifteen
+cells, one A100 each).
 
 Notation: `N` points, `N'` the point count padded to the mesh, `n_k` k-points
 of the full grid, `n_q` q-points (all of them on this step), `n_s` spinor
@@ -34,24 +38,29 @@ descent, 8 validation probes.
 |---|---|---|
 | `centroid/refine_stage.py` | host (no `jax.sharding`) | the policy (`refine_policy`, `face_sketch_sizes`, `face_bytes_estimate`), the band intake (`keep_face_bands`, `face_bands`), the orbital route (`orbital_route`), the stage (`prepare_refine_context`, `refine_selection`) |
 | `centroid/refine_sketch.py` | host and mesh | the plan (`default_sketch`, `fitted_sketch`, `sketch_plan`, `block_mix`, `narrow_reason`, `narrow_kept`) and the device mixing (`ChunkMixer`, `mix_band_chunks`, `spread_mixed`) |
-| `centroid/refine_face.py` | mesh | the evaluation (`value_and_grad_face`), the estimate (`exchange_sums_face`) and their programs |
+| `centroid/refine_face.py` | mesh | the evaluation (`value_and_grad_face`), the estimate (`exchange_sums_face`), the route of the solves (`route_verdict`), the agreed card (`card_bytes`) and the programs |
 
 Unchanged collaborators: `refine_probes.project_probes` (called three times),
 `refine_descent.refine_points` (the host L-BFGS, with its `met` hook),
 `es_nufft` (the interpolation), `sampling_metric.build_feature_metric_diagonal`
-(the weight sweep, which takes a `band_sink`) and `distrib_la.batch_layout`.
+(the weight sweep, which takes a `band_sink`), `distrib_la.batch_layout`
+and, on the whole-mesh route, `distrib_la.plan("solve_lu", ...)`.
 
 `kmeans_cli.select_points` calls, in this order:
 
-1. `refine_policy`, before anything is selected. On this step it calls
-   `face_sketch_sizes`, which lowers the rule's K until `face_bytes_estimate`
-   fits 85 % of a card. It works from a point-count hint and takes the whole
-   left window as judged.
+1. `refine_policy`, before anything is selected. On this step it asks
+   `refine_face.route_verdict` which route the solves would take, declines
+   when none can run, and calls `face_sketch_sizes`, which lowers the rule's
+   K, no further than 1.5 pairs per point, until `face_bytes_estimate` of
+   that route fits 85 % of a card. It works from a point-count hint and
+   takes the whole left window as judged.
 2. `keep_face_bands`, before the weight sweep. It returns the `ChunkMixer`
    that the sweep feeds as `band_sink`, or `None`.
-3. `prepare_refine_context`, after the k-means. It calls `face_sketch_sizes`
-   again with the real count and the near-gap bands, then `face_bands`
-   (which takes the kept bands or reads the file) and `orbital_route`.
+3. `prepare_refine_context`, after the k-means. It asks the route again
+   with the real count and the agreed card, before any band is read (a
+   route that cannot run refuses there), calls `face_sketch_sizes` with the
+   real count and the near-gap bands, then `face_bands` (which takes the
+   kept bands or reads the file) and `orbital_route`.
 4. `refine_selection`, once per seed. The three probe projections run once
    and are cached per q set. Then `refine_points` descends on
    `value_and_grad_face`, one `exchange_sums_face` is made at the result, the
@@ -69,9 +78,11 @@ Unchanged collaborators: `refine_probes.project_probes` (called three times),
 | orbitals at the points `X`, `dX/du` | `(n_k, n_b, n_s, N)`, `(n_k, 3, n_b, n_s, N)` | replicated (one all-gather from k-sharded) | one evaluation | `n_b` is the sketch, so they are small; every device needs every k for its Gram tile and every q owner for its contractions |
 | `idx_x`, `idx_y` | `(N',)` | `P('x')`, `P('y')` | with the q tables | pick a device's rows and columns; a padded row gets the identity on the diagonal |
 | pair Gram stack `G + lam` | `(n_q, N', N')` | face, `P(None, 'x', 'y')` | built, moved and deleted inside one evaluation | each device builds its own tile from the replicated `X`: nothing is communicated |
-| whole matrices `g_b` | `ceil(n_q / P)` of `(N', N')` per owner | batch layout (q owners) | until the q program returns | one local Cholesky and two solves per q run on the owner (route (c) of [distrib_la](dense_linear_algebra.md)) |
+| whole matrices `g_b` (owners route) | `ceil(n_q / P)` of `(N', N')` per owner | batch layout (q owners) | until the q program returns | one local Cholesky and two solves per q run on the owner (route (c) of [distrib_la](dense_linear_algebra.md)) |
+| Gram faces of a q group and their copy (mesh route) | `w` of `(N', N')` each | face, `P(None, 'x', 'y')` | one group of one evaluation | the distributed LU solve runs on the face and consumes its operands: the first solve takes a copy, the second the stack |
+| right-hand sides and solutions (mesh route) | `(w, N', P')` on the face, `(w, N, n_p)` elsewhere | q owners, every device, face | one solve | `N x n_p` arrays: built on the owners, laid on the face with zero rows and columns on the padding, and back |
 | couplings and q tables `c_b`, `kq_b`, `wv_b`, `wx_b`, `real_b` | `(n_q, n_p, n_k, K_L, K_R)` and `(n_q, ...)` | batch layout (q owners) | `_STATE["q_tables"]`, at most 2: the descent's and the validation probes' | an owner reads the couplings of its own q only |
-| fit coefficients `a`, adjoint `z` | `(N, n_p)` per q | on the owner, inside the q program | one evaluation | they never leave the owner; the estimate's `a_b` is returned in batch layout |
+| fit coefficients `a`, adjoint `z` | `(N, n_p)` per q | on the owner (owners route: inside the q program) | one evaluation | the owners contract them with `X`; the estimate's `a_b` is returned in batch layout |
 | cotangent `dS/dX` | shape of `X` | replicated, after a rank-ordered sum | one evaluation | each owner adds the part of its q; `ordered_psum` gives the same bits on every process ([Determinism](determinism.md)) |
 | gradient `dJ/du` | `(N, 3)` | host of every process | one evaluation | L-BFGS runs on the host of every process on the same numbers |
 | exact bands: coefficients | `(nk_pad, n_e, n_s, n_G)` | k-sharded | inside `_exact_values` only | put on the devices for one estimate and released before it returns |
@@ -83,7 +94,9 @@ An evaluation of the descent never reads the exact bands
 
 ## Device programs
 
-All are built once per key and kept in `_PROGRAMS` of their module.
+All are built once per key and kept in `_PROGRAMS` of their module. The sums
+and the surrogate behind `q` and `mesh_q` are the same functions
+(`_after_first`, `_surrogate`).
 
 | key | builder | from | to | called |
 |---|---|---|---|---|
@@ -93,8 +106,11 @@ All are built once per key and kept in `_PROGRAMS` of their module.
 | `everywhere` | `_everywhere` | any sharding | replicated | after the three programs above |
 | `gram` | `_gram_program` | replicated `X` and `kq`; `idx_x` on `x`, `idx_y` on `y` | face stack | every evaluation and estimate; one variant keeps the right tiles of every k, the other (`stream`) rebuilds them per q |
 | `as_face` | `_as_face` | a stack whose spec lost a mesh axis of extent 1 | the same array declared `P(None, 'x', 'y')` | only on a `P x 1` mesh, where a jitted program returns `P(None, 'x')` and `batch_layout` does not recognise the face |
-| `q` | `_q_program` | replicated `X`; `g_b` and the q tables in batch layout | replicated sums and `dS/dX` (descent), or the sums and `a_b` in batch layout (estimate) | every evaluation; once more per estimate, without the second solve and the gradient |
-| `pull` | in `_evaluate` | replicated `dS/dX` and `dX/du` | replicated `dJ/du` | every evaluation |
+| `q` | `_q_program` | replicated `X`; `g_b` and the q tables in batch layout | replicated sums and `dS/dX` (descent), or the sums and `a_b` in batch layout (estimate) | owners route: every evaluation; once more per estimate, without the second solve and the gradient |
+| `mesh_q` | `_mesh_programs` | replicated `X`; the q tables, `a_b`, `z_b` in batch layout | four programs on the q owners: `rhs` (the right-hand sides `b`), `mid` (the sums of `a` and `b_D - G_D a`), `caps` (the sums alone), `grad` (`dS/dX`) | mesh route, per q group |
+| `face_exchange` | `_face_exchange_programs` | a replicated `(w, N, n_p)` array; a face stack | the face stack `(w, N', P')` the solver takes; the replicated solution | mesh route, around each solve |
+| `copy_face`, `join_q` | `_copy_face`, `_join_q` | a face stack; replicated per-group arrays | a second buffer of it; their concatenation along q | mesh route |
+| `pull` | `_pull_program` | replicated `dS/dX` and `dX/du` | replicated `dJ/du` | every evaluation (per q group on the mesh route) |
 | `caps` | `_caps_program` | replicated `x_e`; `a_b` and the exact couplings in batch layout | per-band sums `(n_k, n_j, 3)`, replicated | each estimate; left bands in tiles of at most 1 GiB |
 | `mix` | `refine_sketch._mix_programs` | band-sharded chunk, its columns of the mixing matrix | per-device partial sums, then one rank-ordered sum per k chunk | the weight sweep (`ChunkMixer`) or the intake (`mix_band_chunks`) |
 
@@ -134,10 +150,14 @@ After the descent every process has run L-BFGS on its own host. The SHA-256
 of the rows is gathered and compared, and a difference refuses
 (`GATE refine_rank_agreement`).
 
-One exception is on the open list: inside `refine_face._evaluate` the choice
-between the two `gram` variants and the route gate read
-`_rank_hbm_budget_bytes(mesh)`, the smallest card of this process, not the
-agreed limit.
+Inside the step the same number decides: the choice between the two `gram`
+variants, the route of the solves and its q groups, and the gate of the
+grids read `refine_face.card_bytes(mesh, budget)`. `budget` is the stage's
+limit of item 3 (`RefineContext.card_bytes`); without it, the smallest of the
+processes' own budgets, agreed once per mesh through the host control store.
+So `memory_per_device_gb` moves the step as it moves the estimate
+(`test_memory_decisions_read_the_card_every_process_agreed_on`,
+`test_the_input_files_memory_key_moves_the_step`).
 
 ## The band intake
 
@@ -175,9 +195,12 @@ Measured (CRI3_ASM3, GATE_ASM3): the mixing takes 7.7 to 8.9 s on CrI3
 the weight stage of the kernel step; the refinement stage is 24.5 s against
 38.5 s with a second read of the file, and the whole selector run 70.2 s
 against 80.6 s. On NiO the mixing takes 0.4 to 0.7 s and on Si 0.1 s. The
-sweep opens a timing section `metric.band_sink`, but the TIMING table of
-`kmeans.out` lists the stage rows only and does not print it; the
-`band sketch` line carries the seconds.
+sweep times it in the section `metric.band_sink` and its reads in
+`metric.load`. In those runs the TIMING table of `kmeans.out` listed the
+stage rows only; now, when the sweep fed the sink, the table shows
+`feature weight` with its two parts, `band chunks read` and `band sink: the
+refinement's bands mixed` (`kmeans_cli.BAND_SINK_STAGES`), in place of the
+`WFN & feature weight` block. The `band sketch` line carries the seconds too.
 
 ## Memory estimate
 
@@ -203,7 +226,17 @@ projection(bands, n_l, n_r, probes)
           = psi(G) of the bands (of the card's k only, when the replicated copy passes 15 % of a card)
             + 16 ceil(n_q / P) probes n_k n_l n_r
             + 1.25 (block budget + batch budget of refine_probes)
+
+route = mesh, w q solved together (refine_face.mesh_group_width):
+gram      = [(n_k + 2) n_s^2 + 2 w] tile, or [3 n_s^2 + 2 w] tile when rebuilt per q
+owner     = max(3 w tile + the solver's workspace,  w tile + 3 x 16 n_k K_L K_R N)
 ```
+
+The lines of the mesh route are derived from the arrays of
+`refine_face._evaluate_on_mesh` (the stack, the copy the first solve
+consumes and the solver's working copy; then the stack beside the owners'
+contractions). No run has measured them. The solver's workspace is
+cuSOLVERMp's, from the service's model (`distrib_la.lu_workspace_model`).
 
 The three transients inside `max(...)` never coexist. In `owner`, the pair
 values at the points are derived: the contractions of the right-hand sides
@@ -237,41 +270,112 @@ Its first use as a gate, on head 436602c79 (CRI3_ASM3). The allowance is
 | 15309 | 32, 32, 64, lowered from 48 | 44.3 | 49.3 |
 | 17496 | 32, 32, 64, lowered from 64 | 51.4 | 58.3 |
 
-On this head the estimate sits 0.3 to 7 GB above the measured peak. By the
-estimate, 21870 points do not fit these cards at K = 32 (78.7 GB); that count
-has not been run.
+On this head the estimate sits 0.3 to 7 GB above the measured peak. The
+lowering now stops at 1.5 pairs per point (`refine_sketch.floor_sketch`:
+K x 3K x n_k >= 1.5 N, and K >= 32), which the runs above keep (2.1, 1.8 and
+1.6 pairs per point at 13122, 15309 and 17496 points). By the estimate, 21870
+points do not fit these cards: K = 32 (78.7 GB on the owners route) is below
+the floor, and at the floor's K = 48 the pair values at the points alone are
+65 GB, on either route. That count has not been run.
 
 Three more gates fire inside an evaluation, not in the policy:
 
-- `GATE refine_face_route`: the whole matrices of an owner do not fit. The
-  test is `copies x 16 N'^2 <= half a card`, with 4 copies on the owners
-  route (matrix, factor, working copies) and 2 on the mesh route: about 24600
-  points on a card of 77.7 GB.
+- `GATE refine_face_route`: no route can run the solves
+  (`route_verdict`). The matrices do not fit an owner (4 x 16 N'^2 in half a
+  card: about 24600 points on a card of 77.7 GB) and the mesh has no
+  distributed LU solve; or `--refine-face-route mesh` was given on such a
+  mesh; or not one q has its three Gram faces in half a card; or cuSOLVERMp
+  refuses a non-square mesh in its room. The policy asks the same verdict
+  before the selection, so with a card limit known `--refine auto` declines
+  there (`refine_memory`) instead of stopping here.
 - `GATE refine_face_grids`: the grids of one device pass a whole card. The
   stage does not reach it, because `orbital_route` takes the plane-wave sum
   above 0.45 of a card.
-- `GATE refine_face_value`: `J_v` is not finite or lies outside
-  `[-1e-6, 1 + 1e-6]`, or `J_x` is not finite.
+- `GATE refine_face_value` (`check_values`): `J_v` or `J_x` is not finite,
+  `J_v` lies outside `[0, 1]`, or `J_x` lies outside `[0, J_v norm_v /
+  norm_x]` (the occupied pairs' residual is part of the whole; `J_x` has no
+  bound of 1), each bound with a slack of 1e-6.
 
-## The two factorization routes
+## The two routes of the solves
 
-`refine_face.factor_route` returns `owners` for `auto`.
+Every evaluation needs `a = (G + lam)^-1 b` and `z = (G + lam)^-1 (b_D - G_D
+a)` for every q. `refine_face.route_verdict(n_points, n_q, mesh, route,
+card)` returns `(how, width, refusal)` from shapes, the agreed card and the
+presence of the library, so every process, the policy before the selection
+and the step get the same answer.
 
 **owners.** `distrib_la.batch_layout` moves whole `G_q` to their q owners.
 The q program adds the identity for a padded q, factors with
 `jnp.linalg.cholesky` and solves twice, under `lax.map` over the owner's q.
-One matrix must fit one card with its factor and copies.
+One matrix must fit one card with its factor and copies: four in half a card.
 
-**mesh.** `backend_module("cusolvermp").batched_distributed_cholesky` factors
-each `G_q` over the whole mesh, `cholesky_handle_to_natural_L` returns the
-factor as a face, `batch_layout` moves it to the owners, and the q program
-takes it as given (`factored=True`). It runs only under
-`--refine-face-route mesh`.
+**mesh.** `G_q + lam` never leaves the face. Per group of `width` q
+(`_evaluate_on_mesh`):
 
-The mesh route is disabled because of what it returned on its first GPU runs
-(CrI3, four A100 as a 2 x 2 mesh, cuSOLVERMp 0.9.1; CRI3_FACE3):
+1. the Gram stack of the group on the face (the same `gram` program);
+2. the right-hand sides `b` on the q owners (`mesh_q.rhs`), brought to every
+   device and laid on the face: zero rows on the padding points, columns
+   padded to a multiple of the mesh axes;
+3. `a` by `Plan.batched(copy of the stack, b)`;
+4. on the owners, the sums of `a` and the right-hand side `b_D - G_D a` of
+   the second solve, by the low-rank contraction (`mesh_q.mid`);
+5. `z` by a second `Plan.batched`, which consumes the stack;
+6. on the owners, `dS/dX` from `a` and `z` (`mesh_q.grad`).
 
-| points | matrix extent | q | mesh route |
+The estimate takes steps 1 to 3 (its one solve consumes the stack) and the
+sums. The plan is the call W's Dyson equation makes in production
+(`gw/w_isdf.py`, `_get_w_solve_fn` and `dyson_room`), made once per descent:
+
+```text
+plan("solve_lu", mesh, backend=<the leg's library>, n=N', batched_route="auto", budget_bytes=room)
+```
+
+- **The library** is the leg's own, whatever the size
+  (`resolve_backend("solve_lu", "distributed", mesh, n=N', size_route=False)`:
+  cuSOLVERMp on CUDA, ScaLAPACK on a CPU mesh whose library holds it, the 2-D
+  pivoted LU `native2d` on ROCm). The size route of `distributed` would put
+  small matrices whole on one device, which is the owners route, and a route
+  named `mesh` must run the solver it names.
+- **The room** is the card less the orbitals and their source, the
+  providers' contexts (both cuSOLVERMp grids on CUDA) and the Gram faces of a
+  group except the two tiles of one q that the provider prices itself;
+  capped by the allocator's room (`lxkit.memory.room`); in 256 MiB steps. It
+  decides cuSOLVERMp's layout, one tile per rank or relabeled blocks, and
+  nothing else.
+- **The group width** is the number of q whose three Gram faces each (the
+  stack, the copy, the solver's working copy) fit half a card
+  (`mesh_group_width`), at most `n_q`.
+
+**auto** is the owners whenever a matrix with its factor and working copies
+fits one, and the mesh only when it does not: two LU solves cost about four
+Cholesky factorizations. The library is not even looked for while the owners
+serve. `--refine-face-route owners | mesh` force a route. Where the
+distributed solve does not resolve, the owners are the only route: a named
+`mesh` refuses (`GATE refine_face_route`, in the policy, under `--refine
+auto` as well), and `auto` declines with both reasons when a matrix does not
+fit an owner either. The log line `[refine] factorization: ...` names the
+route, its library and its q groups.
+
+What the mesh route does not remove: the pair values at the points of the
+owners' contractions stay on every card (see the estimate).
+
+**Tested** on CPU only, where this build holds no distributed LU solve (no
+ScaLAPACK): the refusals by name as they are, and the plumbing with
+`native2d` standing in through the same `plan` call (value, `J_v`, `J_x` to
+1e-11 and the gradient to 1e-10 against the kernel on 1 x 1, 2 x 2 and 3 x 1
+meshes, with every q together, three at a time and one at a time; the
+estimate's sums equal to the owners'). cuSOLVERMp's solve has not run in
+this step.
+
+### The first whole-mesh route (removed)
+
+`backend_module("cusolvermp").batched_distributed_cholesky` factored each
+`G_q` over the whole mesh, the factor went to the owners as a face
+(`cholesky_handle_to_natural_L`, `batch_layout`), and the q program took it
+as given. On its first GPU runs (CrI3, four A100 as a 2 x 2 mesh, cuSOLVERMp
+0.9.1; CRI3_FACE3):
+
+| points | matrix extent | q | that route |
 |---|---|---|---|
 | 2187 | 2188 | 9 | right |
 | 2187 | 2188 | 1 | right: J at the end 2.659184e-05, owners 2.659188e-05; 0.068 s per evaluation, owners 0.066 s |
@@ -280,35 +384,40 @@ The mesh route is disabled because of what it returned on its first GPU runs
 | 8748 | 8748 | 1 | wrong J, exit code 0 (job c3_x13) |
 | 13122 | 13122 | 1 | wrong J, exit code 0 (job c3_x13) |
 
-It is right only at 2187 points and wrong from 4374 points up, whatever the
-number of q. The cause is not known. In the same job the owners route
+It was right only at 2187 points and wrong from 4374 points up, whatever the
+number of q; the cause was not found. In the same job the owners route
 reproduced the J of earlier heads at 8748 and 13122 points to the printed
-digits.
+digits. The two runs with exit code 0 passed the guard of that time (`J_v`
+in [0, 1], both parts finite); the guard now bounds `J_x` as well.
 
 ## Tests
 
 All run on CPU in one process, on one device and on emulated 2 x 2 and 3 x 1
 meshes. The synthetic crystal is that of
-`tests/test_centroid_coulomb_refine.py` (8 k, 7 bands, C4v).
+`tests/unit/test_unit_centroid_refine.py` (8 k, 7 bands, C4v), whose own
+tests are the kernel step's and name `refine_step="kernel"`.
 
 | file | what it proves |
 |---|---|
-| `tests/test_centroid_refine_face.py` | The step is the kernel's objective: J, J_v, J_x to 1e-11 and the gradient to 1e-10, with the plane-wave sum and with grids of 16 values per axis; the 3 x 1 mesh pads k, q and points. The Gram rebuilt per q is the Gram built once. The refusals fire by name. The per-band sums equal the kernel's (1e-10), with unit weights and with star multiplicities. The estimate on validation couplings and a subset of bands equals a dense reference of the fit's exchange error (1e-9) and is not the in-sample figure. An evaluation never reads the exact bands, and nothing of them stays on a device. Tiles, point chunks and channel chunks change nothing. Two spinor components. |
-| `tests/test_centroid_refine_sketch.py` | Host: the layout of the sketched band axis, exact blocks, orthogonality, the exact trace and the mean of the projector over 400 seeds, the prefix property of `block_mix`, the parser and the rule. Mesh: the mixing from band-sharded chunks under any chunking, the own-k mixing with the spread between processes, `ChunkMixer` under a foreign loop and every way it declines, kept bands equal to the intake's for first-column sketches, lowered sizes and named sizes, and where the orbitals come from. |
-| `tests/test_centroid_refine_face_stage.py` | The stage end to end behind a stand-in loader. With every block exact its numbers are the kernel's, and the estimate is the kernel's for the validation probes. On a real sketch the descent lowers J, and `--refine-stop-at` reads the estimate at every 5th accepted iterate. Kept bands serve the stage and nothing is read after the sweep. The options refuse without the step; the refusal for memory names the smallest sketch. |
-| `tests/test_centroid_refine_policy.py` | The estimate against the four peaks (within 2 GB) and the K each CrI3 count gets; `face_sketch_sizes` with every outcome; `_device_limit` with two stand-in processes. |
-| `tests/test_centroid_refine_weight_sweep.py` | The real weight sweep on the real loader (hsuite fixture): with and without the sink the loads are the same calls, and the weight and both densities are equal bit for bit; the mixer's bands are those of the intake's own read; a sweep that misses bands leaves the mixer declined. |
+| `tests/unit/test_unit_centroid_face_step.py` | The step is the kernel's objective: J, J_v, J_x to 1e-11 and the gradient to 1e-10, with the plane-wave sum and with grids of 16 values per axis; the 3 x 1 mesh pads k, q and points. The Gram rebuilt per q is the Gram built once. The refusals fire by name. The value guard bounds both parts. The memory decisions read the agreed card. The whole-mesh route equals the owners' with a stand-in solver, in groups too, with one plan per descent built with W's keywords; the route verdict and its refusals, cuSOLVERMp's workspace from the service's model. The per-band sums equal the kernel's (1e-10), with unit weights and with star multiplicities. The estimate on validation couplings and a subset of bands equals a dense reference of the fit's exchange error (1e-9) and is not the in-sample figure. An evaluation never reads the exact bands, and nothing of them stays on a device. Tiles, point chunks and channel chunks change nothing. Two spinor components. |
+| `tests/unit/test_unit_centroid_face_sketch.py` | Host: the layout of the sketched band axis, exact blocks, orthogonality, the exact trace and the mean of the projector over 400 seeds, the prefix property of `block_mix`, the parser, the rule and the floor under its lowering. Mesh: the mixing from band-sharded chunks under any chunking, the own-k mixing with the spread between processes, `ChunkMixer` under a foreign loop and every way it declines, kept bands equal to the intake's for first-column sketches, lowered sizes and named sizes, and where the orbitals come from. |
+| `tests/unit/test_unit_centroid_face_stage.py` | The stage end to end behind a stand-in loader. With every block exact its numbers are the kernel's, and the estimate is the kernel's for the validation probes. On a real sketch the descent lowers J, and `--refine-stop-at` reads the estimate at every 5th accepted iterate. Kept bands serve the stage and nothing is read after the sweep. `memory_per_device_gb` moves the step. The stage on the whole-mesh route (named, and by `auto` on a small card) descends to the owners' rows. The options, the policy with the route's verdict and estimate, and the refusal for memory naming the smallest sketch. The defaults of the parser and the rows of the driver. The estimate against the four peaks (within 2 GB), the K each CrI3 count gets, and the mesh route's figures; `face_sketch_sizes` with every outcome; `_device_limit` with two stand-in processes. The stage behind the real loader (hsuite fixture), and the kernel step with `--refine-stop-at`. |
+| `tests/unit/test_unit_centroid_face_sweep.py` | The real weight sweep on the real loader (hsuite fixture): with and without the sink the loads are the same calls, and the weight and both densities are equal bit for bit; the mixer's bands are those of the intake's own read; a sweep that misses bands leaves the mixer declined. The driver's weight call with the hsuite stage's own arguments (the default step) hands the sink through, and the TIMING rows of such a run. |
 
-On GPUs the step has gates, not tests: the default path writes main's files
-(Si and NiO, GATE_ASM3; fifteen cells of fifteen, ADAPT_ASM3), the hsuite
-passes with the branch, and the runs of CRI3_ASM3, GATE_ASM3 and ADAPT_ASM3
-ended without a refusal or a traceback.
+On GPUs the step has gates, not tests. Before the merge and with the kernel
+as the default: that default path wrote main's files (Si and NiO, GATE_ASM3;
+fifteen cells of fifteen, ADAPT_ASM3), the hsuite passed with the branch, and
+the runs of CRI3_ASM3, GATE_ASM3 and ADAPT_ASM3 ended without a refusal or a
+traceback. On the merged tree: ADAPT_INT, fifteen cells on both steps, no
+refusal. The hsuite stage `kmeans_auto_refine` now runs the face step (its
+`REQUIRED_LINES` ask for the `band sketch` line). The whole-mesh route has
+not run on GPUs.
 
 ## Constants
 
 | name | value | module |
 |---|---|---|
-| `SKETCH_MIN`, `SKETCH_STEP`, `SKETCH_PAIRS_PER_POINT` | 32, 16, 4 | `refine_sketch` |
+| `SKETCH_MIN`, `SKETCH_STEP`, `SKETCH_PAIRS_PER_POINT`, `SKETCH_FLOOR_PAIRS` | 32, 16, 4, 1.5 | `refine_sketch` |
 | `SKETCH_KEPT`, `SKETCH_STREAM` | 64, 4242 | `refine_sketch` |
 | `MIX_CHUNK_BYTES`, `SPREAD_CHUNK_BYTES` | 1 GiB, 4 GiB | `refine_sketch` |
 | `KEEP_HOST_BYTES`, `KEEP_DEVICE_BYTES` | 16 GiB, 12 GiB | `refine_sketch` |
@@ -318,40 +427,49 @@ ended without a refusal or a traceback.
 | `NEAR_GAP_EV`, `RIDGE_REL` | 10 eV, 1e-9 | `refine_stage` |
 | `_GRID_BUILD_BYTES`, `_CAPS_TILE_BYTES`, `_EXACT_PHASE_BYTES` | 4 GiB, 1 GiB, 4 GiB | `refine_face` |
 | `_MAX_SOURCES`, `_MAX_Q_TABLES` | 2, 2 | `refine_face` |
+| `MESH_SOLVER`, `MESH_FACE_FRACTION`, `MESH_FACE_COPIES` | `"distributed"`, 0.5, 3 | `refine_face` |
+| `_VALUE_SLACK` | 1e-6 | `refine_face` |
+| `REFINE_STEP_DEFAULT` | `"face"` | `refine_stage` |
 
 ## Open items
 
-1. **The mesh route.** Wrong from 4374 points up with cuSOLVERMp 0.9.1 on a
-   2 x 2 mesh, cause unknown. Until it is understood each `G_q` must fit one
-   card.
+1. **The whole-mesh route has not run on GPUs.** It equals the owners on
+   CPU with a stand-in solver. It needs cuSOLVERMp's solve against the
+   owners at 2187, 4374 and 8748 points, the counts where the first
+   whole-mesh route was right, refused and wrong.
 2. **Scaling.** One evaluation grows as N^1.45 from 2187 to 13122 points and
    as N^1.65 to 17496 on CrI3, against N^1.15 for the fit: one dense
    factorization per q per evaluation, and the Gram tiles. No count above
    17496 has run, and no series of growing cells.
-3. **No symmetry reduction.** Every q, the full zone: the sketched pairs have
-   no stars.
+3. **No symmetry reduction, no coarser k grid.** Every q, the full zone: the
+   sketched pairs have no stars. The pair values at the points grow with
+   n_k, so on dense k grids `--refine auto` can decline where the kernel
+   step refines on its coarse grid. Not measured.
 4. **The estimate reads low on CrI3**: 0.64 to 0.76 of the difference against
    a 2400-point reference set (CRI3_ASM3). On fifteen small cells it is 0.86
-   to 1.46 of the exact error (ADAPT_ASM3).
+   to 1.46 of the exact error (ADAPT_ASM3), and 0.81 to 1.69 on the merged
+   tree (ADAPT_INT).
 5. **The lowered sketch.** At 13122, 15309 and 17496 points the runs took
    2.1, 1.8 and 1.6 sketched pairs per point, below the 4 of the rule. The
-   descents ran; no reference checked their sets.
+   descents ran; no reference checked their sets. The floor of 1.5 pairs per
+   point was set just under them.
 6. **Hardware.** Not run on more than four GPUs, nor on AMD cards. In the
    reports of the third gate every run took its bands from the weight sweep
    or from band-sharded chunks; the own-k intake (`spread_mixed`) appears in
    none.
-7. **Decisions on this process's card.** `refine_face._evaluate` picks the
-   `gram` variant and tests the route against `_rank_hbm_budget_bytes(mesh)`,
-   not against the limit of `_device_limit`. On cards with different limits
-   the processes would build different programs, and `memory_per_device_gb`
-   moves the estimate's tile rule but not the step's.
-8. **The value gate** bounds `J_v` only. `J_x` is a residual too and is only
-   tested for finiteness.
+7. **The pair values at the points** stay on every card on either route:
+   three arrays of n_k K_L K_R N numbers, 72 N^2 bytes at 1.5 pairs per
+   point, more than the four matrices the owners route asks for. By the
+   estimate they stop the step between about 20000 and 30000 points on
+   78 GB cards. A contraction in chunks of k would remove them; not done.
+8. **The stage time on the merged tree.** Over the fifteen cells the
+   refinement stages sum to 488.7 s (ADAPT_INT) against 219.9 s before the
+   merge (ADAPT_ASM3), with 2143 against 1968 evaluations. The report does
+   not say where the time goes.
 9. **The estimate's fitted counts** (three pair-value arrays, two matrices
-   beside the stack) rest on one peak each.
-10. **Wording.** The `exchange error` row and the `start` rows of the main
-    log say `estimated from the probes` and `probe estimate` on both steps;
-    only the `[refine] exchange error by 8 validation probes` line names the
-    validation probes. The `metric.band_sink` timing is not printed.
+   beside the stack) rest on one peak each; the mesh route's lines on none.
+10. **The Si recipe of the manual** (*centroids*, the first recipe) shows
+    rows assembled from earlier runs; a TODO comment there asks for a real
+    log of the present code.
 11. **The stop rule** on this step has no fifteen-cell measurement at the
     final head; ADAPT_STOP measured it on the kernel step.
