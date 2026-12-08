@@ -4323,27 +4323,34 @@ def _nufft_pack_full(problem: RefineProblem, mesh, mode: str, nk_pad: int, g_bou
         return hit[1]
     _NUFFT_FULL.clear()
     if mode != "q":
-        # k-sharded grids: each process builds the grids of its own k only
-        from common.collectives import device_put_process_tiles
+        # k-sharded grids: each process builds the grids of its own k only, on its device (no host copy)
         axes_k = tuple(mesh.axis_names)
         sh_k = NamedSharding(mesh, PartitionSpec(axes_k))
         grid = tuple(int(v) for v in _en.oversampled_grid(g_bounds, w=nufft_w, sigma=nufft_sigma))
         miller_np = np.asarray(problem.miller, dtype=np.int32)
         live_np = np.asarray(problem.live, dtype=bool)
-
-        def _own_grids(idx):
+        beta_k = _en.default_beta(nufft_w, nufft_sigma)
+        shape_u = (int(nk_pad),) + grid + (nb * ns,)
+        shards = []
+        for dev, idx in sh_k.addressable_devices_indices_map(shape_u).items():
             k_sl = idx[0]
             k0 = 0 if k_sl.start is None else int(k_sl.start)
             k1 = int(nk_pad) if k_sl.stop is None else int(k_sl.stop)
-            ks = [k for k in range(k0, k1) if k < nk]
-            out = np.zeros((k1 - k0,) + grid + (nb * ns,), dtype=np.complex128)
-            for i, k in enumerate(ks):
-                c_k = np.asarray(problem.read_psi_G(k), dtype=np.complex128)[None]
-                out[i] = _prepare_psi_nufft_grids(
-                    c_k, miller_np[k:k + 1], live_np[k:k + 1], g_bounds, w=nufft_w, sigma=nufft_sigma)[0]
-            return out
-
-        u_dev = device_put_process_tiles((int(nk_pad),) + grid + (nb * ns,), sh_k, _own_grids)
+            parts = []
+            for k in range(k0, k1):
+                if k >= nk:
+                    parts.append(jnp.zeros(grid + (nb * ns,), jnp.complex128))
+                    continue
+                c_k = np.asarray(problem.read_psi_G(k), dtype=np.complex128)
+                c_k = np.where(live_np[k][None, None, :], c_k, 0.0).reshape(nb * ns, -1)
+                g_k = np.where(live_np[k][:, None], miller_np[k], 0)
+                parts.append(_en.prepare_sparse(c_k, g_k, g_bounds, w=nufft_w, sigma=nufft_sigma, beta=beta_k))
+            piece = parts[0][None] if len(parts) == 1 else jnp.stack(parts)
+            del parts
+            shards.append(jax.device_put(piece, dev))
+            del piece
+        u_dev = jax.make_array_from_single_device_arrays(shape_u, sh_k, shards)
+        del shards
         kpad_k = int(nk_pad) - nk
         rest = tuple(device_put_process_local(np.ascontiguousarray(_pad0_np(a, kpad_k)), sh_k)
                      for a in (np.zeros((nk, 1, 3), np.int32), np.ones((nk, 1), bool),
