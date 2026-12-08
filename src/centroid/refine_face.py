@@ -81,6 +81,28 @@ def release() -> None:
     _STATE.clear()
 
 
+_CARD: dict = {}           # per mesh: the bytes of one card that every process agreed on (card_bytes)
+
+
+def card_bytes(mesh, limit: float | None = None) -> float:
+    """Bytes of one card as EVERY process takes them, for the decisions of this module that choose a device
+    program (the Gram tiles kept or rebuilt per q, the route, its gate).
+
+    ``limit``: the stage's agreed limit (``refine_stage._device_limit``: the input file's
+    ``memory_per_device_gb`` when set, else the smallest card of the run), used as it is.  Without it: the
+    smallest of the processes' own budgets (``refine_objective._rank_hbm_budget_bytes``), agreed once per mesh
+    through the host control store.  A process deciding from its own card alone could compile another program
+    than its peers.
+    """
+    if limit:
+        return float(limit)
+    if mesh not in _CARD:
+        from common.collectives import all_gather_processes
+        mine = np.array([float(_rank_hbm_budget_bytes(mesh))], dtype=np.float64)
+        _CARD[mesh] = float(np.min(np.asarray(all_gather_processes(mine), dtype=np.float64)))
+    return _CARD[mesh]
+
+
 def _padded_extent(n: int, mesh) -> int:
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     m = px * py // math.gcd(px, py)
@@ -194,20 +216,22 @@ def grid_bytes_per_device(n_k: int, n_channels: int, g_bounds, n_dev: int, w: in
                                                                     sigma=float(sigma))
 
 
-def _grids_k_sharded(read_psi_G, miller, live, shape, nk: int, nk_pad: int, g_bounds, mesh, w: int, sigma: float):
+def _grids_k_sharded(read_psi_G, miller, live, shape, nk: int, nk_pad: int, g_bounds, mesh, w: int, sigma: float,
+                     card: float | None = None):
     """Interpolation grids ``U (nk_pad, N1, N2, N3, n_b n_s)`` sharded over k on all mesh axes.
 
     Each process builds the grids of its own k only, on the device that keeps them (no host copy of a grid, no
     transfer between devices).  A padding k takes the same build on zero coefficients: every process then
     compiles and runs the same sequence of programs.  ``read_psi_G(k) -> (n_b, n_s, n_G)`` host; ``miller
-    (n_k, n_G, 3)`` with zeros on dead slots; ``live (n_k, n_G)``; ``shape = (n_b, n_s)``.
+    (n_k, n_G, 3)`` with zeros on dead slots; ``live (n_k, n_G)``; ``shape = (n_b, n_s)``; ``card``: the
+    agreed bytes of one card (:func:`card_bytes`), which the grids of a device must fit.
     """
     nb, ns = (int(v) for v in shape)
     axes = tuple(mesh.axis_names)
     by_k = NamedSharding(mesh, P(axes))
     n_dev = int(mesh.devices.size)
     per_dev = grid_bytes_per_device(nk, nb * ns, g_bounds, n_dev, w, sigma)
-    card = int(_rank_hbm_budget_bytes(mesh))
+    card = int(card_bytes(mesh, card))
     if per_dev > card:
         raise ValueError(
             f"GATE refine_face_grids: got orbital grids of {per_dev / 2.0 ** 30:.1f} GiB per device against "
@@ -254,7 +278,7 @@ def _grids_k_sharded(read_psi_G, miller, live, shape, nk: int, nk_pad: int, g_bo
     return out
 
 
-def _orbital_source(problem: RefineProblem, mesh, orbitals) -> dict:
+def _orbital_source(problem: RefineProblem, mesh, orbitals, card: float | None = None) -> dict:
     """The k-sharded source of the orbitals of ``problem.read_psi_G``, built once per reader, mesh and route.
 
     ``"direct"``: ``psi (nk_pad, n_b, n_s, n_G)``, ``miller``, ``live``; ``(w, sigma)``: ``u_grid``.  Both with
@@ -288,7 +312,7 @@ def _orbital_source(problem: RefineProblem, mesh, orbitals) -> dict:
         w_k, sigma = orbitals
         g_bounds = _g_bounds_from_miller(miller, live)
         out.update(u_grid=_grids_k_sharded(reader, miller, live, (nb, ns), nk, nk_pad, g_bounds, mesh,
-                                           int(w_k), float(sigma)))
+                                           int(w_k), float(sigma), card))
     sources[key] = out
     return out
 
@@ -614,9 +638,10 @@ def _band_caps(exact: RefineProblem, a_b, u, n_log: int, mesh) -> np.ndarray:
     return out
 
 
-def device_matrix_fits(n_pad: int, mesh, fraction: float = 0.5, copies: int = 4) -> bool:
-    """Whether a q owner can hold ``copies`` matrices of extent ``n_pad`` in ``fraction`` of a card."""
-    return copies * 16 * int(n_pad) ** 2 <= fraction * _rank_hbm_budget_bytes(mesh)
+def device_matrix_fits(n_pad: int, card: float, fraction: float = 0.5, copies: int = 4) -> bool:
+    """Whether a q owner can hold ``copies`` matrices of extent ``n_pad`` in ``fraction`` of a card of ``card``
+    bytes (:func:`card_bytes`: one number on every process)."""
+    return copies * 16 * int(n_pad) ** 2 <= fraction * float(card)
 
 
 def factor_route(n_pad: int, n_q: int, mesh, route: str = "auto") -> str:
@@ -630,19 +655,22 @@ def factor_route(n_pad: int, n_q: int, mesh, route: str = "auto") -> str:
     return "owners" if route == "auto" else route
 
 
-def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes: int, route: str, grad: bool):
+def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes: int, route: str, grad: bool,
+              budget: float | None = None):
     """The step at ``u = rows / lattice`` for the couplings of ``problem``: ``(j_v, j_x, dJ/du or None, a_b or
     None, u, n_log)``.  ``grad=True``: an evaluation of the descent (the gradient, no ``a_b``).  ``grad=False``:
-    the solve of the estimate (no gradient; ``a_b (n_q', N, P)`` the fit coefficients on the q owners)."""
+    the solve of the estimate (no gradient; ``a_b (n_q', N, P)`` the fit coefficients on the q owners).
+    ``budget``: the agreed bytes of one card (:func:`card_bytes`); every memory decision here reads it."""
     from distrib_la import batch_layout
 
     rows = np.asarray(rows, dtype=np.int64)
     n_log = int(rows.shape[0])
     t = _q_tables(problem, mesh, n_log)
-    src = _orbital_source(problem, mesh, orbitals)
     n_q = int(np.shape(problem.kq)[0])
+    card = card_bytes(mesh, budget)
+    src = _orbital_source(problem, mesh, orbitals, card)
     how = factor_route(t["n_pad"], n_q, mesh, route)
-    if not device_matrix_fits(t["n_pad"], mesh, copies=4 if how == "owners" else 2):
+    if not device_matrix_fits(t["n_pad"], card, copies=4 if how == "owners" else 2):
         raise ValueError(
             f"GATE refine_face_route: got {n_log} points on the {how!r} route, whose matrices do not fit a q "
             "owner's card; want a pair Gram (owners: with its factor and working copies; mesh: its factor and one "
@@ -657,7 +685,7 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
     nk, ns = int(x.shape[0]), int(x.shape[2])
     tile = (t["n_pad"] // px) * (t["n_pad"] // py)
     gram_bytes = (nk + 2) * ns * ns * tile * 16                    # right tiles of every k, one left, a product
-    stream = gram_bytes + 2 * n_q * tile * 16 > 0.6 * _rank_hbm_budget_bytes(mesh)
+    stream = gram_bytes + 2 * n_q * tile * 16 > 0.6 * card
     g_face = _gram_program(mesh, left, right, n_log, ridge, stream)(x, t["kq"], t["idx_x"], t["idx_y"])
     if int(mesh.devices.size) > 1 and tuple(g_face.sharding.spec) != (None, "x", "y"):
         g_face = _as_face(mesh)(g_face)             # a mesh axis of extent 1: see _as_face
@@ -700,20 +728,24 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
 
 
 def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals="direct",
-                        chunk_bytes: int = 64 << 20, route: str = "auto") -> RefineValue:
+                        chunk_bytes: int = 64 << 20, route: str = "auto",
+                        budget: float | None = None) -> RefineValue:
     """``J``, ``J_v``, ``J_x`` and ``dJ/du (N, 3)`` at ``u = rows / lattice``; the same numbers on every rank.
 
     The evaluation of the descent.  ``orbitals``: ``"direct"`` (plane-wave sum on every device) or ``(w, sigma)``
     (interpolation from grids built once, k-sharded).  The band axis of ``problem`` is expected to be small (the
     band sketch): ``X`` is replicated.  ``band_caps`` of the result is ``None``: the estimate is
-    :func:`exchange_sums_face`, and nothing here reads any other band.
+    :func:`exchange_sums_face`, and nothing here reads any other band.  ``budget``: the bytes of one card that
+    every process agreed on (:func:`card_bytes`; ``None``: agreed here from the processes' own cards).
     """
-    j_v, j_x, grad, _, _, _ = _evaluate(problem, rows, lattice, mesh, orbitals, int(chunk_bytes), route, True)
+    j_v, j_x, grad, _, _, _ = _evaluate(problem, rows, lattice, mesh, orbitals, int(chunk_bytes), route, True,
+                                        budget)
     return RefineValue(0.5 * (j_v + j_x), j_v, j_x, grad)
 
 
 def exchange_sums_face(problem: RefineProblem, exact: RefineProblem, rows, lattice, *, mesh, orbitals="direct",
-                       chunk_bytes: int = 64 << 20, route: str = "auto") -> RefineValue:
+                       chunk_bytes: int = 64 << 20, route: str = "auto",
+                       budget: float | None = None) -> RefineValue:
     """The per-band exchange sums of the pairs of ``exact`` under the fit of ``problem`` at ``u = rows /
     lattice``: ``RefineValue.band_caps (n_k, L_exact, 3)`` (the definition and weights of
     ``refine_objective._band_caps`` summed over q), with ``value``, ``j_v``, ``j_x`` the objective of
@@ -737,7 +769,8 @@ def exchange_sums_face(problem: RefineProblem, exact: RefineProblem, rows, latti
     if int(np.shape(exact.couplings)[1]) != int(np.shape(problem.couplings)[1]):
         raise ValueError(f"the exact pairs must carry the probes of the problem: {np.shape(exact.couplings)[1]} "
                          f"probes against {np.shape(problem.couplings)[1]}")
-    j_v, j_x, _, a_b, u, n_log = _evaluate(problem, rows, lattice, mesh, orbitals, int(chunk_bytes), route, False)
+    j_v, j_x, _, a_b, u, n_log = _evaluate(problem, rows, lattice, mesh, orbitals, int(chunk_bytes), route, False,
+                                           budget)
     band_caps = _band_caps(exact, a_b, u, n_log, mesh)
     del a_b
     return RefineValue(0.5 * (j_v + j_x), j_v, j_x, None, band_caps)

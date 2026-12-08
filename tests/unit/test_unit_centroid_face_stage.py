@@ -119,7 +119,7 @@ def _weight_sweep(wfn, sink, *, k_chunk=4, band_chunk=3):
         sink.end()
 
 
-def _run(args, *, full=True, context=True, energy_scale=1.0, sweep=False):
+def _run(args, *, full=True, context=True, energy_scale=1.0, sweep=False, deck=None):
     """The stage on the orbit-closed 25-point start: ``(result, context or None, loader, log lines)``.
 
     ``sweep``: as ``kmeans_cli`` does on the face step, ask ``keep_face_bands`` before the weight sweep, let
@@ -134,9 +134,10 @@ def _run(args, *, full=True, context=True, energy_scale=1.0, sweep=False):
     rows0, _ = t._orbits(t.REPS_BOX, t.BOX)
     lines = []
     log = SimpleNamespace(info=lines.append)
-    kw = dict(group=(W, w), windows=(t.LEFT, t.RIGHT), deck=_deck(), mesh=mesh, log=log)
+    deck = _deck() if deck is None else deck
+    kw = dict(group=(W, w), windows=(t.LEFT, t.RIGHT), deck=deck, mesh=mesh, log=log)
     if sweep:
-        kept = refine_stage.keep_face_bands(args, wfn, sym, mesh, windows=(t.LEFT, t.RIGHT), deck=_deck())
+        kept = refine_stage.keep_face_bands(args, wfn, sym, mesh, windows=(t.LEFT, t.RIGHT), deck=deck)
         if kept is not None:
             _weight_sweep(wfn, kept.mixer)
         wfn.calls.append(("context",))
@@ -386,6 +387,26 @@ def test_bands_kept_from_the_weight_sweep_serve_the_stage():
     wfn = _Loader(mesh)
     assert refine_stage.keep_face_bands(_args(refine_step="kernel"), wfn, wfn.symmetry(), mesh,
                                         windows=(t.LEFT, t.RIGHT), deck=_deck()) is None and not wfn.calls
+
+
+def test_the_input_files_memory_key_moves_the_step():
+    """``memory_per_device_gb`` of the GW input file is the card of the step as it is the card of the estimate:
+    with a card on which the Gram tiles of every k do not fit beside the stack (26 padded points on the 2 x 2
+    mesh: 70304 bytes against 0.6 of the card) the tiles are rebuilt per q, on every process alike, and the
+    descent is the one of the roomy card to round-off."""
+    from centroid import refine_face
+    args = _args(refine_sketch="3,2,2", seed=1)
+    refine_face.release()
+    roomy, ctx, _, lines = _run(args)
+    assert ctx.card_bytes > 1e9 and refine_face._STATE["last_route"] == ("owners", False)
+    assert not any("Gram tiles rebuilt per q" in line for line in lines)
+    ctx.release()
+    tight, ctx, _, lines = _run(args, deck=dict(_deck(), memory_per_device_gb=1.0e-4))
+    assert ctx.card_bytes == 1.0e5 and refine_face._STATE["last_route"] == ("owners", True)
+    assert any("factorization by the q owners; Gram tiles rebuilt per q" in line for line in lines)
+    np.testing.assert_array_equal(tight.rows, roomy.rows)
+    assert abs(tight.receipt["j_end"] - roomy.receipt["j_end"]) <= 1e-9 * roomy.receipt["j_end"]
+    ctx.release()
 
 
 def test_face_options_and_its_memory_gate(monkeypatch):

@@ -78,14 +78,50 @@ def test_face_refusals_fire_by_name(monkeypatch):
     with pytest.raises(ValueError, match="face route must be auto, owners or mesh"):
         rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, route="rows")
     assert rf.factor_route(20, 8, mesh) == "owners" and rf.factor_route(20, 8, mesh, "mesh") == "mesh"
-    monkeypatch.setattr(rf, "_rank_hbm_budget_bytes", lambda mesh: 1 << 10)          # a card of one kibibyte
-    with pytest.raises(ValueError, match="GATE refine_face_route"):
-        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh)
+    with pytest.raises(ValueError, match="GATE refine_face_route"):        # a card of one kibibyte
+        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, budget=1 << 10)
     rf.release()
     monkeypatch.setattr(rf, "device_matrix_fits", lambda *a, **k: True)
-    with pytest.raises(ValueError, match="GATE refine_face_grids"):
-        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0))
+    with pytest.raises(ValueError, match="GATE refine_face_grids"):        # the grids against the same card
+        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0), budget=1 << 10)
     rf.release()
+
+
+def test_memory_decisions_read_the_card_every_process_agreed_on(monkeypatch):
+    """The Gram tiles kept or rebuilt per q and the gate of the route follow the card the caller passes (the
+    stage's agreed limit, which the input file's ``memory_per_device_gb`` moves), never this process's own
+    card; without one, the smallest card over the processes, agreed once per mesh."""
+    import common.collectives as collectives
+    from centroid import refine_face as rf
+    t, problem, rows, ref = _reference()
+    mesh = t._mesh((2, 2))
+
+    def own_card(m):
+        raise AssertionError("a memory decision read this process's own card")
+    monkeypatch.setattr(rf, "_rank_hbm_budget_bytes", own_card)
+    rf.release()
+    # 20 points on the 2 x 2 mesh: tiles of 10 x 10, eight k and q.  Kept tiles and the stack: 41600 bytes
+    # (rebuilt per q above 0.6 of the card); four whole matrices on an owner: 25600 (the gate at half a card)
+    for card, streamed in ((80e9, False), (60000.0, True)):
+        got = rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, budget=card)
+        assert rf._STATE["last_route"] == ("owners", streamed), card
+        np.testing.assert_allclose([got.value, got.j_v, got.j_x], [ref.value, ref.j_v, ref.j_x], rtol=1e-11)
+        assert np.linalg.norm(got.grad - ref.grad) < 1e-10 * np.linalg.norm(ref.grad)
+    with pytest.raises(ValueError, match="GATE refine_face_route"):
+        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, budget=40000.0)
+    assert rf.device_matrix_fits(20, 51200.0) and not rf.device_matrix_fits(20, 51199.0)
+    rf.release()
+    # no card passed: this process's budget and the others', the smallest, asked once per mesh
+    monkeypatch.setattr(rf, "_rank_hbm_budget_bytes", lambda m: 80e9)
+    asked = []
+
+    def two_processes(x, **kw):
+        asked.append(float(np.asarray(x)[0]))
+        return np.stack([np.asarray(x), np.array([77e9])])
+    monkeypatch.setattr(collectives, "all_gather_processes", two_processes)
+    monkeypatch.setattr(rf, "_CARD", {})
+    assert rf.card_bytes(mesh) == 77e9 and rf.card_bytes(mesh) == 77e9 and asked == [80e9]
+    assert rf.card_bytes(mesh, 40e9) == 40e9 and asked == [80e9]            # a limit given is used as it is
 
 
 def _same_score(got_caps, ref_caps, n_q):

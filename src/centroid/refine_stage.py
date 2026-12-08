@@ -1243,6 +1243,7 @@ class RefineContext:
     # of the sketched axis are in ``face``.
     face: FaceBands | None = None
     orbitals: object = "direct"             # refine_face's ``orbitals``: "direct" or (w, sigma)
+    card_bytes: float | None = None         # the bytes of one card every process agreed on (refine_face.card_bytes)
     # per q set: (the pairs of the descent with the VALIDATION couplings, the exact pairs with them or None)
     validation_by_q_key: dict = field(default_factory=dict)
 
@@ -1639,7 +1640,7 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     from common.gvec_fft_box import box_cells_to_miller, refuse_nyquist_slots, refuse_residue_overflow
     from symmetry_maps import fine_lattice
 
-    from .refine_objective import _rank_hbm_budget_bytes
+    from .refine_face import card_bytes
 
     if n_points is None:
         _refuse("refine_options", "--refine-step face without the point count", "n_points of the selection",
@@ -1662,7 +1663,9 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     face = face_bands(args, wfn, sym, mesh, hull=(h0, h1), left_rel=left_rel, right_rel=right_rel,
                       n_occ_rel=n_occ_rel, kvecs_full=kvecs_full, cells=cells, n_points=int(n_points), near=near,
                       sizes=sizes, lowered_from=lowered_from, kept=kept)
-    card = limit or float(_rank_hbm_budget_bytes(mesh))
+    # one card, the same number on every process: every choice of a device program on this step reads it (the
+    # orbital source here; in refine_face the Gram tiles kept or rebuilt per q, the route and its gate)
+    card = card_bytes(mesh, limit)
     orbitals, orbitals_text = orbital_route(live, miller, face.n_sketch, int(wfn.nspinor), int(mesh.devices.size),
                                             card)
     if log is not None:
@@ -1678,7 +1681,7 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
         kq_all=kq_all, q_all=q_all, probe_miller_all=_probe_sphere(fft_grid),
         avec=np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat),                # bohr, rows = a_i
         sym_group=None, energies=energies, k_hint=None, fine=fine,
-        kgrid_full=kgrid, kgrid_refine=kgrid, face=face, orbitals=orbitals,
+        kgrid_full=kgrid, kgrid_refine=kgrid, face=face, orbitals=orbitals, card_bytes=card,
     )
 
 
@@ -2088,7 +2091,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
                 got = (np.zeros((len(ctx.kpts), face.n_judged, 3)), float("nan"), float("nan"))
             else:
                 out = _face.exchange_sums_face(validation, exact, trial, lattice, mesh=mesh,
-                                               orbitals=ctx.orbitals, route=face_route)
+                                               orbitals=ctx.orbitals, route=face_route, budget=ctx.card_bytes)
                 got = (out.band_caps, float(out.j_v), float(out.j_x))
             t_face["estimate"] += time.perf_counter() - t_e
             t_face["estimates"] += 1
@@ -2100,7 +2103,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     def objective(trial, lattice):          # an evaluation of the descent: the sketched bands and nothing else
         t_e = time.perf_counter()
         out = _face.value_and_grad_face(problem, trial, lattice, mesh=mesh, orbitals=ctx.orbitals,
-                                        route=face_route)
+                                        route=face_route, budget=ctx.card_bytes)
         dt = time.perf_counter() - t_e
         if t_face["evals"] == 0:
             t_face["first"] = dt
@@ -2152,7 +2155,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     hit = last_eval.get(key_of(res.rows))
     if hit is None:                         # the result's evaluation left the cache: J_v and J_x of the descent
         final = _face.value_and_grad_face(problem, res.rows, res.lattice, mesh=mesh, orbitals=ctx.orbitals,
-                                          route=face_route)
+                                          route=face_route, budget=ctx.card_bytes)
         hit = (float(final.j_v), float(final.j_x))
     j_v_end, j_x_end = hit
     # the estimate of the result (computed already when the stop rule ended the descent on these rows)
