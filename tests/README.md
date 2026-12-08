@@ -5,7 +5,7 @@ AST suites in `tools/lint/`:
 
 | Tier | Path | Files | Role & Where It Runs |
 |---|---|---:|---|
-| **Unit** | `tests/unit/test_unit_*.py` | 33 | Domain-grouped CPU physics, algebra, config/deck gates, I/O, symmetry, runtime, and `hsuite` comparator unit suites. Runs on login nodes and Linux CPU CI (`P=4` emulated `2x2` host mesh). |
+| **Unit** | `tests/unit/test_unit_*.py` | 39 | Domain-grouped CPU physics, algebra, config/deck gates, I/O, symmetry, runtime, and `hsuite` comparator unit suites. Runs on login nodes and Linux CPU CI (`P=4` emulated `2x2` host mesh). |
 | **Subsystem** | `tests/subsys/test_subsys_*.py` | 9 | Consolidated domain regression suites (absorbing Wave 1–18 tests across ISDF/k-means, `distrib_la`, `kconv`/ROCm, GW/Σ, screening/minimax, `htransform`/exciton-bands, QSGW/metals/runtime, BSE roofline, and I/O/PHDF5/`SlabIO`). Runs on CPU CI and compute nodes. |
 | **Gates** | `tests/gates/` | 74 | Compute-node native GPU/ROCm/CPU-FFI gates (`12` `test_*_gate.py`, `2` `phdf5_*_gate.py`) and `60` standalone P=4/MPI/TD-aGW scripts (`gate_*.py`). Excluded from default CPU `pytest tests/unit tests/subsys`; runnable on compute nodes via `pytest tests/gates` or `python -m tests.gates.<name>`. |
 | **End-to-End (`hsuite`)** | `tests/hsuite/` | 1 (`22` stages) | Production drivers run end-to-end at `P=4` on magnetic H₂⁻ and bcc Na 3³ ([hsuite/README.md](hsuite/README.md)): 21 reference-compared stages plus the self-verified `kmeans_auto_refine` stage (`n_centroids auto` + `--refine auto`). The canonical verdict for driver/physics changes. |
@@ -59,9 +59,9 @@ python -m tests.gates.test_rocsolver_lu_gate
 
 ## Domain Module Map
 
-### `tests/unit/` (33 modules)
+### `tests/unit/` (39 modules)
 
-- **Centroids & ISDF:** `test_unit_centroid_refine.py` (includes `hsuite` `--refine auto` + `n_centroids auto` live check), `test_unit_centroid_lattice.py`, `test_unit_centroid_selection.py`, `test_unit_zeta_store.py`, `test_unit_vq_and_isdf.py`
+- **Centroids & ISDF:** `test_unit_centroid_refine.py` (includes `hsuite` `--refine auto` + `n_centroids auto` live check), `test_unit_centroid_lattice.py`, `test_unit_centroid_selection.py`, `test_unit_centroid_face_step.py`, `test_unit_centroid_face_sketch.py`, `test_unit_centroid_face_stage.py` and `test_unit_centroid_face_sweep.py` (the experimental `--refine-step face`: the step against the kernel, the band sketch and its intake, the stage, the weight sweep's band sink), `test_unit_zeta_store.py`, `test_unit_vq_and_isdf.py`
 - **BSE & Excitons:** `test_unit_bse_deck_and_gates.py`, `test_unit_bse_full_davidson.py`, `test_unit_bse_sp_davidson.py`, `test_unit_bse_finite_q.py`, `test_unit_bse_dipoles_and_helicity.py`, `test_unit_bsemat_and_w0.py`, `test_unit_exciton_bands.py`
 - **Band Structure & BGW Export:** `test_unit_htransform.py`, `test_unit_bgw_export.py`
 - **GW, Tangential, Ladder & Screening:** `test_unit_sigma_and_ppm.py`, `test_unit_tangential_core.py`, `test_unit_tangential_tails.py`, `test_unit_ladder_screening.py`, `test_unit_ladder_heads.py`, `test_unit_response_and_minimax.py`, `test_unit_metals_and_vcoul.py`, `test_unit_cd.py`, `test_unit_bispinor.py`, `test_unit_dipole_and_psp.py`

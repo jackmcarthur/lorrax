@@ -7,9 +7,10 @@ The binding rulings behind breaking changes are in
 
 ## 2026-12-07 — `kmeans_cli --refine-step face` (experimental): the refinement on a band sketch, for point counts the kernel cannot hold
 
-Nothing changes unless the flag is given: `--refine-step` defaults to `kernel`, the refinement of
-the entry below, and no file moves (checked on four GPUs: the Si file of the default path is
-identical to main's). `--refine-step face` runs the same stage on a different step, for band
+Nothing changes unless a flag of this entry is given: `--refine-step` defaults to `kernel`, the
+refinement as it is without this entry, and no file moves (checked on four GPUs before this
+entry met the Wave 20 kernel: the default files of Si, NiO, CrI3 and 15 cells were identical to
+those without it). `--refine-step face` runs the same stage on a different step, for band
 windows and point counts at which the kernel's Gram stacks no longer fit a card.
 
 - **What the face step does.** The left-window bands, the occupied right-window bands and the
@@ -35,9 +36,12 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   The pair Gram is built tile by tile on the 2-D device mesh, whole
   matrices go to their q owners for one Cholesky and two solves, and the orbitals at the points
   are interpolated from grids (kernel half-width 4, oversampling 1.5) when a k has at least 20000
-  plane waves and the grids fit 0.45 of a card. Every q is used with unit weight and there is no
-  symmetry reduction, since random combinations do not transform as bands do. The descent uses 4
-  probes per q unless `--refine-probes` is given (the kernel keeps 16).
+  plane waves and the grids fit 0.45 of a card. Every k and q of the file's grid is used with
+  unit weight: there is no symmetry reduction, since random combinations do not transform as
+  bands do, and none of the kernel step's k-grid downsampling, wedge tables or virtual-band
+  sketch. The kernel step's whole-window stash from the weight sweep is not made on this step.
+  The descent is the host L-BFGS, with 4 probes per q unless `--refine-probes` is given (the
+  kernel step keeps its own adaptive default).
 - **The estimate on this step.** The exchange-error estimate that picks the start is made for
   the left bands within 10 eV of the gap only (the kernel's row also prints an all-band number;
   this path says "near-gap bands only"), on the exact bands (those left bands against the
@@ -76,23 +80,30 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   evaluation and 71.2 GB per card, against 0.913 s and 29.2 GB at 32,32,64; 13122 and 15309
   points were not refined, the memory estimate reading 77 and 104 GB at the sizes of that rule.
   The rule of this entry (4 pairs per point, lowered for memory) answers that.
-- **Experimental, not yet measured.** The rule with its lowering and the memory estimate behind
-  it (`refine_stage.face_bytes_estimate`) have gated no run. The estimate reproduces the four
-  recorded device peaks within 2 GB (29.2 GB at 8748 points, 53.0 at 13122 and 48.2 at 15309 with
-  32,32,64; 71.2 at 8748 with 64,64,128); one of its terms (three arrays of the pair values at
-  the points, n_k K_L K_R N numbers each) has its count fitted to the last of them alone. No run
-  has used K = 48 (what 8748 points now get, 46 GB by the estimate), and 17496 points at K = 32
-  (58 GB by the estimate) have never been refined on this step. On CPU (an emulated 2 x 2 mesh,
-  one process) the face step equals the kernel in J (1e-11) and its gradient (1e-10), and the
+- **Measured on this code, third GPU run** (four A100, four processes; the rule of this entry,
+  the bands from the weight sweep; before the merge with the Wave 20 branch): no refusal, and
+  the default files of Si, NiO, CrI3 and fifteen cells identical to those without this entry.
+  CrI3 at 2187 points with the bands from the weight sweep: stages of 23.5 to 24.5 s against
+  38.5 s with the second read; the mixing at 64,64,128 takes 7.7 to 8.9 s of the weight stage
+  (19 to 26 s against 14 s on the kernel step); `kmeans_cli` in all 70.2 s against 80.6 s. The
+  estimate read 0.73 to 0.76 of the measured near-gap error. Complete descents at 8748 points
+  (K = 48: 1.33 s per evaluation, 45.5 GB per card; the estimate said 45.8), 13122 and 15309
+  (K lowered from 48 to 32: 1.85 and 3.19 s, 49.5 and 44.3 GB; 52.5 and 49.3); 17496 points ran
+  at K = 32 (lowered from 64: 4.31 s per evaluation, 51.4 GB; 58.3). On the fifteen cells the
+  face step leaves 2 cells above 5 meV against the kernel's 1 (median near-gap error 2.63 meV
+  against 2.27); its estimate read 0.86 to 1.46 of the measured error (median 1.20). The timing
+  table has no row for the mixing; the `band sketch` line carries its seconds.
+- **After the merge with the Wave 20 branch: not yet measured.** Nothing of the face step has
+  run on GPUs on the merged code. Its host descent is now that branch's L-BFGS (log J scaling,
+  cubic line search) instead of SciPy's, so its path and evaluation counts will differ from the
+  runs above; its Coulomb table and probe projections are that branch's; `--refine-stop-at` on
+  the kernel step runs that branch's kernel under the host descent, which no GPU run has done.
+  The memory estimate's pair term (three arrays of the pair values at the points, n_k K_L K_R N
+  numbers each) has its count fitted to one measurement. On CPU (an emulated 2 x 2 mesh, one
+  process) the face step equals the merged kernel in J (1e-11) and its gradient (1e-10), the
   estimate equals the kernel's sums for the validation probes and a dense reference of the fit's
-  exchange error (1e-9). The bands kept from the weight sweep have not run on GPUs either: on
-  CPU they equal the bands the refinement reads from the file (1e-12), and the weight and the
-  window densities are the same bit for bit with and without them. Expected on CrI3, not
-  measured: the second read of 23.8 GB goes (a guess of 4 to 7 s of the 12 s of preparation),
-  and 2 to 4 s are added in the weight stage (442 rows mixed instead of 314, in 60 band chunks
-  instead of 9, and 3 GB more brought to each host), so about 3 s saved, between 0 and 5. The
-  `band sketch` line reports the seconds the mixing took and the timing table has
-  `metric.band_sink`.
+  exchange error (1e-9), and the bands from the weight sweep equal those read from the file
+  (1e-12) with the weight and the window densities unchanged bit for bit.
 - **Sketched runs of this step move from the first two GPU runs.** A seed now draws each band
   block from its own generator, column by column, so that the first K combinations of a wider
   sketch are the sketch at K. The combinations of a given seed are therefore other numbers than
@@ -102,7 +113,9 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   `--refine-face-route mesh` factors each pair Gram on the whole mesh (cuSOLVERMp) instead of
   on its q owner: right at 2187 points and wrong from 4374 up on its first runs, so it runs only
   when named, and a wrong factor refuses (`GATE refine_face_value`). `--refine-stop-at` works on
-  both steps. The random subset of q of the prototype (`--refine-q`) is not offered.
+  both steps; on the kernel step the descent then runs on the host (the check is made between
+  iterates), not on the devices. The random subset of q of the prototype (`--refine-q`) is not
+  offered.
 - **Fixed on the way, for every path.** With `--refine auto` at more than one process, a memory
   estimate that did not fit was seen by process 0 alone (the limit was read from the first device
   of the run), so process 0 wrote "refine none (auto)" and took the pool start while the others
