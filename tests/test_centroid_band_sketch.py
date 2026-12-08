@@ -147,3 +147,24 @@ def test_sketch_from_a_band_sharded_stash_is_the_host_sketch():
     got = _sketch_from_stash(stash, blocks, h0, h1, nk, mesh)
     assert got.shape == want.shape and not shards
     np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)
+
+
+def test_face_step_is_the_kernels_objective():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parent / "unit"))
+    import test_unit_centroid_refine as t
+    from centroid.refine_face import value_and_grad_face
+    from centroid.refine_objective import value_and_grad
+    probe_miller, xi = t.complete_probes()
+    exact = t._problem(t.brute_couplings(xi, probe_miller))
+    rows = t._general_rows()
+    ref = value_and_grad(exact, rows, t.FINE, mesh=t._mesh((1, 1)), use_nufft_psi=False, ibz=False)
+    for shape in ((1, 1), (2, 2)):
+        mesh = t._mesh(shape)
+        got = value_and_grad_face(exact, rows, t.FINE, mesh=mesh, orbitals="direct")
+        np.testing.assert_allclose([got.value, got.j_v, got.j_x], [ref.value, ref.j_v, ref.j_x], rtol=1e-11)
+        assert np.linalg.norm(got.grad - ref.grad) < 1e-10 * np.linalg.norm(ref.grad)
+        grid = value_and_grad_face(exact, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0))
+        assert abs(grid.value - ref.value) < 1e-11 * ref.value
+        assert np.linalg.norm(grid.grad - ref.grad) < 1e-10 * np.linalg.norm(ref.grad)

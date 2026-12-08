@@ -1290,10 +1290,48 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     # GPU-resident L-BFGS descent on the fine invariant lattice (zero per-iteration host syncs, zero trailing eval)
     use_orbit_grad = len(Rinv) > 1
     t_desc = time.perf_counter()
-    res, j_v_end, j_x_end = refine_points_device_accelerated(
-        problem, rows, fft_grid, Rinv, tau, ctx.avec, mesh=mesh, fine_lattice=fine,
-        max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, orbit_grad=use_orbit_grad,
-        **_logged_descent_options(args, problem, mesh, log))
+    if bool(getattr(args, "refine_face", False)):
+        # EXPERIMENT --refine-face: the step of refine_face (mu x mu objects on the 2-D mesh, q owners by
+        # distrib_la's batch layout) under the host L-BFGS
+        from .refine_descent import refine_points
+        from .refine_face import value_and_grad_face
+        if ctx.band_sketch is None:
+            _refuse("refine_face_sketch", "--refine-face without --refine-sketch", "a band sketch",
+                    "the step keeps the orbitals of every band at the points on every device",
+                    "add --refine-sketch L,O,V")
+        opts = _logged_descent_options(args, problem, mesh, log)
+        orbitals = (int(opts["nufft_w"]), float(opts["nufft_sigma"])) if opts else "direct"
+        seen: dict[bytes, tuple] = {}
+        t_eval = [0.0, 0]
+
+        def objective(trial, lattice):
+            t_e = time.perf_counter()
+            out = value_and_grad_face(problem, trial, lattice, mesh=mesh, orbitals=orbitals)
+            t_eval[0] += time.perf_counter() - t_e
+            t_eval[1] += 1
+            if t_eval[1] == 1:
+                t_eval.append(t_eval[0])
+            if len(seen) >= 32:
+                seen.pop(next(iter(seen)))
+            seen[np.ascontiguousarray(trial, dtype=np.int64).tobytes()] = (float(out.j_v), float(out.j_x))
+            return out.value, out.grad
+
+        res = refine_points(objective, rows, fft_grid, Rinv, tau, ctx.avec, fine_lattice=fine,
+                            max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap)
+        hit = seen.get(np.ascontiguousarray(res.rows, dtype=np.int64).tobytes())
+        if hit is None:
+            final = value_and_grad_face(problem, res.rows, res.lattice, mesh=mesh, orbitals=orbitals)
+            hit = (float(final.j_v), float(final.j_x))
+        j_v_end, j_x_end = hit
+        first = t_eval[2] if len(t_eval) > 2 else 0.0
+        later = (t_eval[0] - first) / max(1, t_eval[1] - 1)
+        log.info(f"  [refine] face step: {t_eval[1]} evaluations, first {first:.2f} s (with its compile and the "
+                 f"grids), then {later:.3f} s each; orbitals {'interpolated' if opts else 'plane-wave sum'}")
+    else:
+        res, j_v_end, j_x_end = refine_points_device_accelerated(
+            problem, rows, fft_grid, Rinv, tau, ctx.avec, mesh=mesh, fine_lattice=fine,
+            max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, orbit_grad=use_orbit_grad,
+            **_logged_descent_options(args, problem, mesh, log))
     t_desc = time.perf_counter() - t_desc
     # every rank ran the device descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
     import hashlib

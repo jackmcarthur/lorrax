@@ -124,6 +124,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "descent step then does not depend on the band "
                         "counts. Every k and q is evaluated. Default: every "
                         "band.")
+    p.add_argument("--refine-face", action="store_true",
+                   help="EXPERIMENTAL, with --refine-sketch. Run the descent "
+                        "on the step that builds the pair Gram tile by tile "
+                        "on the 2-D device mesh and hands whole matrices to "
+                        "their q owners (distrib_la batch layout).")
     p.add_argument("--refine-q", type=int, default=0, metavar="N",
                    help="EXPERIMENTAL, with --refine-sketch. Use N of the q "
                         "points in the descent (q = 0 and N - 1 random others, "
