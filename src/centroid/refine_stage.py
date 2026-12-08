@@ -400,6 +400,31 @@ def refine_step(args) -> str:
     return step
 
 
+def step_options(args) -> None:
+    """Refuse (``GATE refine_options``) an option of the face step that cannot be honoured: ``--refine-sketch``
+    or ``--refine-face-route`` without ``--refine-step face``, a malformed sketch, an unknown step or route.
+    :func:`refine_policy` calls this outside its ``auto`` handling, so ``--refine auto`` refuses too instead of
+    writing the unrefined selection with the option ignored."""
+    step = refine_step(args)
+    sketch_text = getattr(args, "refine_sketch", None)
+    route = str(getattr(args, "refine_face_route", None) or "auto")
+    if step != "face" and (sketch_text not in (None, "") or route != "auto"):
+        _refuse("refine_options", f"--refine-sketch {sketch_text} / --refine-face-route {route} with --refine-step "
+                f"{step}", "--refine-step face", "the band sketch and the factorization route belong to the face "
+                "step", "add --refine-step face, or drop the option")
+    if step == "face":
+        from .refine_sketch import parse_sketch
+        try:
+            parse_sketch(sketch_text)
+        except ValueError as err:
+            _refuse("refine_options", str(err), "three non-negative integers L,O,V (0 keeps a block exact)",
+                    "they are the numbers of random band combinations of the left, occupied and empty blocks",
+                    "fix the value, or drop --refine-sketch for the rule")
+        if route not in ("auto", "owners", "mesh"):
+            _refuse("refine_options", f"--refine-face-route {route}", "auto, owners or mesh",
+                    "these are the two places the pair Gram can be factored", "name one of them")
+
+
 @dataclass
 class FaceBands:
     """What the face step runs on: the band axis of the descent and the exact bands of the estimate.
@@ -680,6 +705,7 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
             _refuse(gate, got, want, why, fix)
         return False, got
 
+    step_options(args)                      # a misused option of the face step refuses under auto as well
     if args.density_mode != "scalar":
         if strict:
             require_charge_channel(args.density_mode)
@@ -744,24 +770,7 @@ def preflight(args, wfn, deck, windows) -> None:
         _refuse("refine_options", f"--refine-probes {args.refine_probes}, --refine-iterations {args.refine_iterations}",
                 "probes >= 2 (one deterministic plus at least one random) and iterations >= 1",
                 "the probe estimate needs a random probe and the descent an iterate", "raise the value")
-    step = refine_step(args)
-    sketch_text = getattr(args, "refine_sketch", None)
-    route = str(getattr(args, "refine_face_route", None) or "auto")
-    if step != "face" and (sketch_text not in (None, "") or route != "auto"):
-        _refuse("refine_options", f"--refine-sketch {sketch_text} / --refine-face-route {route} with --refine-step "
-                f"{step}", "--refine-step face", "the band sketch and the factorization route belong to the face "
-                "step", "add --refine-step face, or drop the option")
-    if step == "face":
-        from .refine_sketch import parse_sketch
-        try:
-            parse_sketch(sketch_text)
-        except ValueError as err:
-            _refuse("refine_options", str(err), "three non-negative integers L,O,V (0 keeps a block exact)",
-                    "they are the numbers of random band combinations of the left, occupied and empty blocks",
-                    "fix the value, or drop --refine-sketch for the rule")
-        if route not in ("auto", "owners", "mesh"):
-            _refuse("refine_options", f"--refine-face-route {route}", "auto, owners or mesh",
-                    "these are the two places the pair Gram can be factored", "name one of them")
+    step_options(args)
     require_charge_channel(args.density_mode)
     n_occ = occupied_count(wfn.occs)
     (l0, l1), (r0, r1) = windows

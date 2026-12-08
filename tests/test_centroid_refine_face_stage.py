@@ -228,6 +228,8 @@ def test_face_options_and_its_memory_gate(monkeypatch):
                 _args(refine_sketch="3,2"), _args(refine_step="tiles"), _args(refine_face_route="rows")):
         with pytest.raises(ValueError, match="GATE refine_options"):
             refine_stage.preflight(bad, wfn, _deck(), windows)
+        with pytest.raises(ValueError, match="GATE refine_options"):       # under --refine auto as well: no silent skip
+            refine_stage.refine_policy(bad, wfn, _deck(), windows, t.BOX, (None, None), 25, mesh, strict=False)
     refine_stage.preflight(_args(refine_sketch="3,2,2"), wfn, _deck(), windows)
     refine_stage.preflight(_args(refine_step="kernel"), wfn, _deck(), windows)
     assert refine_stage.refine_step(SimpleNamespace()) == "kernel" and refine_stage.refine_step(_args()) == "face"
