@@ -1512,10 +1512,14 @@ class GWProductionReport(ProductionReport):
         cm = getattr(config, "compute_mode", "gn_ppm")
         compute_mode = str(getattr(cm, "value", cm) or "gn_ppm").strip().lower()
         sys_dim = int(getattr(config, "sys_dim", 3) or 3)
-        fft_raw = getattr(wfn, "fft_grid", None) or getattr(meta, "fft_grid", None)
+        fft_raw = getattr(wfn, "fft_grid", None)
+        if fft_raw is None:
+            fft_raw = getattr(meta, "fft_grid", None)
         fft_grid = (tuple(int(v) for v in fft_raw)
                     if fft_raw is not None and len(fft_raw) == 3 else None)
-        kg_raw = getattr(wfn, "kgrid", None) or getattr(meta, "kgrid", None)
+        kg_raw = getattr(wfn, "kgrid", None)
+        if kg_raw is None:
+            kg_raw = getattr(meta, "kgrid", None)
         kgrid = (tuple(int(v) for v in kg_raw)
                  if kg_raw is not None and len(kg_raw) == 3 else None)
         trs_allowed = bool(getattr(sym, "trs_allowed", True))
