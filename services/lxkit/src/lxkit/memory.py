@@ -257,13 +257,18 @@ def _bfc_contiguous_cap() -> Optional[float]:
             continue
         lfb = stats.get("largest_free_block_bytes")
         limit_b = int(stats.get("bytes_limit", 0) or 0)
-        pool_b = int(stats.get("pool_bytes", stats.get("bytes_reserved", 0)) or 0)
-        if lfb is None or limit_b <= 0:
+        in_use_b = int(stats.get("bytes_in_use", 0) or 0)
+        pool_raw = stats.get("pool_bytes", stats.get("bytes_reserved"))
+        pool_b = int(pool_raw or 0) if pool_raw is not None else 0
+        if lfb is None or limit_b <= 0 or pool_b <= 0:
             continue
         lfb_i = int(lfb)
-        if pool_b <= 0 and lfb_i <= 0:
+        # PJRT BFC backends (e.g. ROCm JAX 0.9.1) may report largest_free_block_bytes == 0
+        # even when pool_bytes >> bytes_in_use; a genuine 0-byte largest free block is only
+        # physically possible when the mapped pool is full (pool_b - in_use_b <= 0).
+        if lfb_i <= 0 and (pool_b - in_use_b) > 0:
             continue
-        unmapped = max(0, limit_b - pool_b) if pool_b > 0 else 0
+        unmapped = max(0, limit_b - pool_b)
         caps.append(float(max(lfb_i, unmapped)))
     return min(caps) if caps else None
 

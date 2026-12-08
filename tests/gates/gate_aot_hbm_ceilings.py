@@ -453,13 +453,14 @@ def test_gate4b_sigma_nbr3_vs_nbr1_temp_ceiling(mesh2x2):
 
 def test_gate4c_sigma_row_streamed_w_tau_ceiling(mesh2x2):
     """Row-streamed W(tau) eliminates full-face (W_t, W_pt, conj(B)) AOT temp on all backends."""
+    import dataclasses
     from gw import ppm_tau_kernel, subtile_stream
     from runtime import tiles
 
-    fx = _sigma_fixture(mesh2x2, mu=64, nb=32, ns=1, nb_sig=8)
+    fx = _sigma_fixture(mesh2x2, mu=128, nb=32, ns=1, nb_sig=8)
     qm_bytes = 16 * fx["nk"] * fx["mu"] * fx["mu"] // 4
     old_tile = tiles.TILE_BYTES
-    tiles.TILE_BYTES = 16 * 1024  # force multi-pass row scan
+    tiles.TILE_BYTES = 32 * 1024  # force multi-pass row scan
     try:
         with _kconv_context(mesh2x2), warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -477,7 +478,6 @@ def test_gate4c_sigma_row_streamed_w_tau_ceiling(mesh2x2):
             )
             e_s = _sds(mesh2x2, (fx["nk"], fx["nb"]), P(), jnp.float64)
             m_s = _sds(mesh2x2, (fx["nk"], fx["nb"]), P(), jnp.float64)
-            import dataclasses
             B_op = dataclasses.replace(
                 fx["w_op"],
                 values=_sds(mesh2x2, (1, fx["nk"], fx["mu"], fx["mu"]), P(None, None, "x", "y")),

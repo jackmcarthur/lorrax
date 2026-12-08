@@ -212,6 +212,16 @@ def test_memory_room_accounts_for_second_context_and_bfc_fragmentation(monkeypat
         bfc_stats["largest_free_block_bytes"] = 40_000_000_000
         expected_unfrag = int(round(memory.run()["budget"] - 20_000_000_000))
         assert abs(memory.room(bucketed=False) - expected_unfrag) <= 2
+
+        # ROCm JAX 0.9.1 PJRT BFC reports largest_free_block_bytes=0 even when
+        # pool_bytes >> bytes_in_use; room() must NOT collapse to 0.
+        bfc_stats["largest_free_block_bytes"] = 0
+        assert abs(memory.room(bucketed=False) - expected_unfrag) <= 2
+
+        # Missing pool_bytes must also skip the BFC cap (never fabricate unmapped=0).
+        bfc_stats["pool_bytes"] = 0
+        bfc_stats["largest_free_block_bytes"] = 1024
+        assert abs(memory.room(bucketed=False) - expected_unfrag) <= 2
     finally:
         memory._RUN.clear()
         memory._RUN.update(saved_run)
