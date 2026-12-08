@@ -66,7 +66,7 @@ _HEAD_SOURCE = {
     "epshead": "from the epsilon head",
 }
 _SC_HEAD_EFFECT = {
-    "parallel_transport": "head velocity with Sigma from the links",
+    "parallel_transport": "Berry curvature [A_k, Sigma_k] velocity update",
     "dft_velocity": "head on the QP-rotated DFT velocity (dipole.h5)",
     "off": "the q->0 head is not updated between maps",
 }
@@ -1787,11 +1787,10 @@ class GWProductionReport(ProductionReport):
         sc_head = str(getattr(getattr(config, "sc", None), "head_update", "off") or "off")
         need_pt = bool(is_sc and sc_head == "parallel_transport")
         transport = getattr(config.paths, "parallel_transport_file", None)
-        if need_pt or (transport and os.path.exists(transport)):
+        if need_pt or (is_sc and transport and os.path.exists(transport)):
             specs.append(InputFileSpec(
-                "parallel transport", str(transport), kind="parallel_transport",
+                "Berry curvature", str(transport), kind="parallel_transport",
                 required=need_pt, min_bands=b_prot,
-                note=("" if is_sc else "unused (one-shot)"),
             ))
 
         if bool(getattr(config, "restart", False)):

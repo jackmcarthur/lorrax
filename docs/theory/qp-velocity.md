@@ -1,11 +1,13 @@
-# The velocity operator and parallel-transport links
+# The velocity operator and Berry curvature (`[A_k, Sigma_k]`)
 
 This page builds up the velocity operator that LORRAX uses for the $q \to 0$
 head of the screened interaction and for optical dipoles: the DFT velocity
-with its nonlocal pseudopotential term, the extra term a quasiparticle (QSGW)
-Hamiltonian adds, why that term needs parallel-transport links on a discrete
-k grid, how the links and their stencil are built, and what their error
-means. It is for a reader running or changing self-consistent GW. The head
+with its nonlocal pseudopotential term, the extra Berry-curvature commutator
+term $[\mathbf{A}_{\mathbf{k}}, \Sigma_{\mathbf{k}}]$ a quasiparticle (QSGW)
+Hamiltonian adds, why that covariant derivative needs discrete overlap links on
+a k grid (stored on disk in `parallel_transport.h5`), how the links and their
+stencil are built, and what their error means. It is for a reader running or
+changing self-consistent GW. The head
 that consumes the velocity is on [four-current heads §3](four-current-head-corrections.md#charge-head)
 and, for metals, [the metallic q→0 head](metal-q0-head.md); the
 self-consistent loop is [self-consistency](../self_consistency.md).
@@ -103,6 +105,8 @@ $$\big(i[\Delta H, \hat r]\big)_{mn} = (D_k \Delta H)_{mn}
 \qquad A_{mn} = i\langle u_{mk}|\nabla_k u_{nk}\rangle ,$$
 
 with $u_{nk}$ the cell-periodic states and $A$ the Berry connection. The
+commutator term $-i[A_k, \Sigma_k]$ (carried in the Berry-curvature artifact
+`parallel_transport.h5`) is essential whenever $\Sigma$ is nonlocal. The
 velocity of the quasiparticle states is then
 $v^\mathrm{QP} = U^\dagger(v_\mathrm{DFT} + D_k\Delta H)\,U$, with $U$ the
 rotation from DFT to QP states (`gw.qsgw_head.qp_velocity`, the one owner of

@@ -308,7 +308,7 @@ def test_gw_report_redesign_contracts(tmp_path):
         InputFileSpec("pt", str(pt), kind="parallel_transport"),
     ], strict=True, collective=False)
     assert pf_rows[0].details == "10 IBZ k, bands [1:1212], WFN ok"
-    assert pf_rows[1].details == "10 IBZ links, bands [1:330]"
+    assert pf_rows[1].details == "10 IBZ k, bands [1:330]"
 
     # 3. Quadrature table: real-time / imaginary-time, eta, <= 92 cols at col 13.
     geom = {
@@ -398,13 +398,13 @@ def test_gw_report_redesign_contracts(tmp_path):
     rep.devices(config=cfg)
     rep.settings_block(config=cfg, n_mu=200, n_q_irr=4, processes=16,
                        tensors_file=str(tmp_path / "tmp/isdf_tensors_200.h5"))
+    rep.auxiliary_files(config=cfg, wfn=wfn, sym=sym, centroids=centroids,
+                        zeta_ranges=((0, 30), (0, 100)))
     rep.wavefunctions(config=cfg, wfn=wfn, sym=sym, band_slices=bs, material_class="insulator")
     rep.sampling(wfn=wfn, sym=sym, centroids=centroids,
                  consequence="MPA chi0: ordered", show_grid_header=False)
     rep.bands(config=cfg, wfn=wfn, band_slices=bs, zeta_ranges=((0, 30), (0, 100)),
               centroids=centroids, meta=meta, material_class="insulator")
-    rep.auxiliary_files(config=cfg, wfn=wfn, sym=sym, centroids=centroids,
-                        zeta_ranges=((0, 30), (0, 100)))
     rep.results(band_slices=bs, e_dft_ry=e_wfn[:, :30],
                 e_qp_ry=e_wfn[:, :30] + np.where(np.arange(30) >= 20, 0.1, 0.0),
                 config=cfg, sym=sym, wfn=wfn)
@@ -415,7 +415,7 @@ def test_gw_report_redesign_contracts(tmp_path):
     assert "zeta_rcond" in txt and "broadening eta" in txt and "Sigma omega grid" in txt
     assert "degeneracy avg" in txt and "artifact store" in txt
     assert "MPA sampling" not in txt
-    assert txt.index("WAVEFUNCTIONS") < txt.index("INPUT FILES")
+    assert txt.index("INPUT FILES") < txt.index("WAVEFUNCTIONS")
     assert "AUXILIARY INPUT FILES" not in txt
     param_pos = txt.index("PARAMETERS")
     assert txt.index("broadening eta", param_pos) < txt.index("linalg", param_pos)
@@ -561,6 +561,7 @@ def test_htransform_report_redesign_contracts(tmp_path):
     param_pos = ht_txt.index("PARAMETERS")
     assert ht_txt.index("guard_bands", param_pos) < ht_txt.index("  linalg ", param_pos)
     assert "INPUT FILES" in ht_txt
+    assert ht_txt.index("INPUT FILES") < ht_txt.index("WAVEFUNCTIONS")
     assert "K POINTS (IBZ" not in ht_txt
     assert "AUXILIARY INPUT FILES" not in ht_txt
     assert "ELECTRONIC STRUCTURE" not in ht_txt

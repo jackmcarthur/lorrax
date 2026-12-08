@@ -837,3 +837,58 @@ def test_bse_overhaul_method_six_states_and_shared_htransform_card(capsys):
     assert "NNLS + Loewdin -> rank 1584" in card_txt
     assert "99.76% fidelity" in card_txt and "WS decay (8x8x1)" in card_txt
     assert all(len(ln) <= blocks.WIDTH for ln in emitted), [ln for ln in emitted if len(ln) > blocks.WIDTH]
+
+
+def test_kin_ion_dipole_upf_and_berry_curvature_formatting(capsys):
+    """Verify compact kin_ion/dipole results, UPF SOC=True/False note, Berry curvature text,
+    and emit_result=False suppression in manual_stage."""
+    from common import timing
+    from common.preprocessing_output import (
+        dipole_result_rows, kin_ion_result_rows, parallel_transport_text,
+    )
+    from psp.pseudos import upf_input_note
+
+    # UPF note: Z_val, SOC = True/False, NLCC = yes/no.
+    fr_p = types.SimpleNamespace(
+        pp_header=types.SimpleNamespace(z_valence=14.0),
+        pp_nonlocal=types.SimpleNamespace(pp_beta=[types.SimpleNamespace(lll=1, jjj=1.5)]),
+        pp_nlcc=[0.1],
+    )
+    sr_p = types.SimpleNamespace(
+        pp_header=types.SimpleNamespace(z_valence=17.0),
+        pp_nonlocal=types.SimpleNamespace(pp_beta=[types.SimpleNamespace(lll=1, jjj=None)]),
+        pp_nlcc=None,
+    )
+    assert upf_input_note(fr_p) == "Z_val = 14, SOC = True, NLCC = yes"
+    assert upf_input_note(sr_p) == "Z_val = 17, SOC = False, NLCC = no"
+
+    # kin_ion_result_rows: no V_H row, clean IBZ k summary.
+    ki = dict(kin_ion_result_rows(
+        out_name="kin_ion.h5", bands="[1:194]", nk_stored=10, nk_full=64,
+        soc="128 projectors (SOC enabled)", degeneracy=None, hermiticity=2.8e-15,
+    ))
+    assert "V_H" not in ki and "10 IBZ k" in ki["kin_ion.h5"]
+    assert "j-resolved" not in ki["V_NL"] and "SOC enabled" in ki["V_NL"]
+
+    # dipole_result_rows + parallel_transport_text: Berry curvature & [A_k, Sigma_k].
+    pt_ok = parallel_transport_text(
+        requested=True, written=True,
+        lines=("Covariant DFT velocity: PASS; Fermi-surface diagonal)=3.1e-05; min_s=0.941",),
+    )
+    assert pt_ok == "parallel_transport.h5 (PASS, eps_link = 3.1e-05, min s = 0.941)"
+    pt_plain = parallel_transport_text(requested=True, written=True)
+    assert "[A_k, Sigma_k]" in pt_plain and "parallel gauge" not in pt_plain.lower()
+    dip = dict(dipole_result_rows(
+        out_name="dipole.h5", bands="[1:1260]", nk=64,
+        velocity="p + i[V_NL, r]", vnl="128 projectors (SOC enabled)",
+        parallel_transport=pt_ok,
+    ))
+    assert "Berry curvature" in dip and "parallel gauge" not in str(dip).lower()
+
+    # manual_stage(..., emit_result=False) omits the redundant => line while recording timing.
+    capsys.readouterr()
+    with timing.manual_stage(1, 2, "Ionic potentials", name="t.pot", emit_result=False):
+        pass
+    out = capsys.readouterr().out
+    assert "[1/2] Ionic potentials" in out
+    assert "=>" not in out

@@ -2518,11 +2518,6 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
     report.heading("Method")
     report.emit_lines(kv_block_lines(exb_method_rows(args, qpath_summary=qpath_summary)))
     report.parameters(exb_parameter_rows(args, source=_settings_source(args)))
-    report.electronic_structure(
-        wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_name)),
-        sys_dim=params.get("sys_dim"), include_time_reversal=False,
-        extra_rows=(("symmetries", symmetry_inline_text(sym)),),
-    )
     _in_dir = os.path.dirname(os.path.abspath(args.input))
     _grid = tuple(int(v) for v in wfn.kgrid)
     _nb_wfn = int(np.asarray(wfn.energies).shape[-1])
@@ -2550,6 +2545,11 @@ def _emit_exb_intro(report, args, params, wfn, sym, wfn_name: str, restart_file:
                                     expected_nk=int(sym.nk_tot),
                                     expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1)))
     report.input_files_card(validate_input_files(_specs, strict=True, stage="exb.input_preflight"))
+    report.electronic_structure(
+        wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_name)),
+        sys_dim=params.get("sys_dim"), include_time_reversal=False,
+        extra_rows=(("symmetries", symmetry_inline_text(sym)),),
+    )
     budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
     nk_co = int(sym.nk_tot)
     nk_bse = nk_co

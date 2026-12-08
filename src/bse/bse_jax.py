@@ -1170,12 +1170,7 @@ def _report_environment(report, args):
         args, kgrid_coarse=tuple(int(x) for x in wfn.kgrid),
         kgrid_fine=kgrid_fine, kshift_fine=kshift_fine,
     )))
-    report.electronic_structure(
-        wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_path)),
-        sys_dim=params.get("sys_dim"), include_time_reversal=False,
-        extra_rows=(("symmetries", symmetry_inline_text(sym)),),
-    )
-    # Upfront INPUT FILES preflight right under WAVEFUNCTIONS (before MEMORY PLAN & Stage 1).
+    # Upfront INPUT FILES preflight right before WAVEFUNCTIONS (WFN.h5).
     _in_dir = os.path.dirname(os.path.abspath(args.input))
     _n_occ_req = int(args.n_occ) if getattr(args, "n_occ", None) is not None else int(getattr(wfn, "nelec", 0) or 0)
     _min_b = (_n_occ_req + int(args.n_cond)) if _n_occ_req > 0 else None
@@ -1216,6 +1211,11 @@ def _report_environment(report, args):
             expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1),
         ))
     report.input_files_card(validate_input_files(_specs, strict=True, stage="bse.input_preflight"))
+    report.electronic_structure(
+        wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_path)),
+        sys_dim=params.get("sys_dim"), include_time_reversal=False,
+        extra_rows=(("symmetries", symmetry_inline_text(sym)),),
+    )
     budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
     n_mu_est = _estimate_bse_n_mu(params, args)
     nk_bse = int(sym.nk_tot)

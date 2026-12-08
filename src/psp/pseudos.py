@@ -246,3 +246,12 @@ def pseudo_summary_rows(pseudos: dict) -> list[tuple[str, str]]:
                      f"{fname}, {kind}, z_val {float(hdr.z_valence):g}, "
                      f"NLCC {nlcc}" + (f" ({tag})" if tag else "")))
     return rows
+
+
+def upf_input_note(pseudo) -> str:
+    """Compact UPF summary for the upfront INPUT FILES card: ``Z_val = 14, SOC = True, NLCC = yes``."""
+    from psp.radial.build_projectors_qe import pseudo_has_j_channels
+    hdr = pseudo.pp_header
+    has_soc = bool(pseudo_has_j_channels(pseudo))
+    nlcc = "yes" if getattr(pseudo, "pp_nlcc", None) is not None else "no"
+    return f"Z_val = {float(hdr.z_valence):g}, SOC = {has_soc}, NLCC = {nlcc}"

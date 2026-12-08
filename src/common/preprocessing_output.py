@@ -128,12 +128,9 @@ def kin_ion_result_rows(*, out_name: str, bands: str, nk_stored: int,
                         nk_full: int, soc: str, degeneracy,
                         hermiticity: float | None = None,
                         diag_span_ev: tuple[float, float] | None = None) -> list[tuple[str, str]]:
-    """The kin-ion RESULTS rows: what ``kin_ion.h5`` holds and the operator
-    check (``degeneracy`` is the check's dict, ``None`` when it did not run)."""
+    """Compact kin-ion RESULTS rows."""
     rows = [
-        (out_name, f"T + V_loc + V_NL on bands {bands}, {int(nk_stored)} "
-                   f"IBZ k ({int(nk_full)} full-BZ k rebuilt on read)"),
-        ("V_H", "not stored; gw_jax builds it live in G-space"),
+        (out_name, f"bands {bands}, {int(nk_stored)} IBZ k"),
         ("V_NL", soc),
         ("degeneracy test", degeneracy_check_text(degeneracy)),
     ]
@@ -147,41 +144,33 @@ def kin_ion_result_rows(*, out_name: str, bands: str, nk_stored: int,
 def dipole_result_rows(*, out_name: str, bands: str, nk: int, velocity: str,
                        vnl: str, finite_q: str | None = None,
                        parallel_transport: str | None = None) -> list[tuple[str, str]]:
-    """The dipole RESULTS rows: what ``dipole.h5`` holds, the velocity's
-    source terms, and the optional finite-q and parallel-transport outcomes."""
+    """Compact dipole RESULTS rows."""
     rows = [
-        (out_name, f"q = 0 velocity <mk|v|nk> on bands {bands}, {int(nk)} k "
-                   "(full BZ), with the band energies"),
-        ("velocity", velocity),
+        (out_name, f"<mk|v|nk> on bands {bands}, {int(nk)} k"),
+        ("operator", velocity),
         ("V_NL", vnl),
     ]
     if finite_q is not None:
         rows.append(("finite q", finite_q))
     if parallel_transport is not None:
-        rows.append(("parallel gauge", parallel_transport))
+        rows.append(("Berry curvature", parallel_transport))
     return rows
 
 
 def parallel_transport_text(*, requested: bool, written: bool,
                             lines: Sequence[str] = (), dropped: str | None = None,
                             velocity_only: bool = False) -> str | None:
-    """The dipole driver's parallel-transport outcome in one row value.
-
-    ``lines`` are the validation block ``file_io.parallel_transport`` writes
-    (kept whole as a DEBUG receipt); its verdict and the head's relative L2
-    are read back from the ``Covariant DFT velocity:`` line.  ``None`` when
-    the run asked for no parallel-transport artifact.
-    """
+    """Compact Berry curvature / [A_k, Sigma_k] outcome row for dipole.out."""
     import re
     if not requested:
         return None
     if not written:
         reason = str(dropped or "the link stage refused")
         if re.fullmatch(r"\w+", reason):
-            return f"parallel_transport.h5 not written [{reason}]; see the NOTE above"
+            return f"parallel_transport.h5 not written [{reason}] (QSGW [A_k, Sigma_k] unavailable)"
         return f"parallel_transport.h5 not written: {reason}"
     if velocity_only:
-        return "parallel_transport.h5 written: DFT velocity only, no links"
+        return "parallel_transport.h5 written: DFT velocity only (no [A_k, Sigma_k] links)"
     for line in lines:
         if line.startswith("Covariant DFT velocity: "):
             body = line[len("Covariant DFT velocity: "):]
@@ -190,12 +179,12 @@ def parallel_transport_text(*, requested: bool, written: bool,
             min_s = re.search(r"min_s=([0-9.eE+-]+)", body)
             extra = []
             if match:
-                extra.append(f"eps_link = {match.group(1)} (tol 5.0e-3)")
+                extra.append(f"eps_link = {match.group(1)}")
             if min_s:
-                extra.append(f"min s_i = {min_s.group(1)}")
-            return ("parallel_transport.h5 written; covariant velocity " + verdict
-                    + (", " + ", ".join(extra) if extra else ""))
-    return "parallel_transport.h5 written"
+                extra.append(f"min s = {min_s.group(1)}")
+            summary = f"{verdict}, {', '.join(extra)}" if extra else verdict
+            return f"parallel_transport.h5 ({summary})"
+    return "parallel_transport.h5 (for [A_k, Sigma_k])"
 
 
 # ── stages ───────────────────────────────────────────────────────────────────
@@ -220,15 +209,16 @@ def _plain_stage(name: str):
         yield _PlainStage(section)
 
 
-def manual_stage(index: int, total: int, title: str, *, name: str | None = None):
-    """``common.timing.manual_stage`` (the ``[i/N]`` banner and its ``=>``
+def manual_stage(index: int, total: int, title: str, *, name: str | None = None,
+                 emit_result: bool = True):
+    """``common.timing.manual_stage`` (the ``[i/N]`` banner and optional ``=>``
     line); a plain announced timing section of the same name where that API
     is absent, so the TIMING table keeps its rows either way."""
     from common import timing
     manual = getattr(timing, "manual_stage", None)
     if manual is None:
         return _plain_stage(str(name or title))
-    return manual(int(index), int(total), str(title), name=name)
+    return manual(int(index), int(total), str(title), name=name, emit_result=emit_result)
 
 
 class StageSequence(contextlib.AbstractContextManager):
@@ -248,9 +238,9 @@ class StageSequence(contextlib.AbstractContextManager):
         self.current = None
 
     def begin(self, index: int, title: str, *, name: str | None = None,
-              total: int | None = None):
+              total: int | None = None, emit_result: bool = True):
         self.end()
-        self._cm = manual_stage(index, total or self.total, title, name=name)
+        self._cm = manual_stage(index, total or self.total, title, name=name, emit_result=emit_result)
         self.current = self._cm.__enter__()
         return self.current
 

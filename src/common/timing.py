@@ -847,7 +847,7 @@ def _say_stage(text: str, **fields: Any) -> None:
 
 @contextmanager
 def manual_stage(index: int, total: int, title: str, *, name: str | None = None,
-                 announce: bool = True):
+                 announce: bool = True, emit_result: bool = True):
 	"""Open the ``[index/total] title`` stage of a driver's main log (module docstring).
 
 	A :func:`section` named ``name`` (default ``title``) with the banner before
@@ -875,6 +875,8 @@ def manual_stage(index: int, total: int, title: str, *, name: str | None = None,
 			if _OPEN_MANUAL[i] is stage:
 				del _OPEN_MANUAL[i]
 				break
+	if not emit_result:
+		return
 	try:
 		peak = sec.peak_whole
 		line = stage_result(stage.text or "done", wall_s=sec.elapsed,

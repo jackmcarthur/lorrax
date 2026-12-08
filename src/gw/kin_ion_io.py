@@ -72,10 +72,10 @@ from common.collectives import process_rank_world
 import common.timing as timing
 from common.preprocessing_output import (
     PreprocessingProductionReport, StageSequence, kin_ion_result_rows,
-    soc_text,
+    kv_block_lines,
 )
 from common.production_report import emit_file_written, emit_milestone
-from common.report_blocks import ParameterRow
+from common.report_blocks import symmetry_inline_text
 from common.scientific_output import (
     band_range, pseudopotential_file_rows,
 )
@@ -276,9 +276,10 @@ _STAGES = (
 def _report_run_facts(report, *, wfn, wfn_path, sym, meta, ctx, params, bispinor,
                       sys_dim, sys_dim_source, nb_eff, nval, nb_window,
                       input_file: str | None = None) -> None:
-    """Compact PARAMETERS, ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY (print-only)."""
+    """Compact METHOD, INPUT FILES, WAVEFUNCTIONS, MEMORY PLAN (print-only)."""
+    from common.input_preflight import InputFileSpec, validate_input_files
     from common.memory_plan import build_kin_ion_memory_plan, device_memory_limits
-    from psp.pseudos import pseudo_summary_rows
+    from psp.pseudos import upf_input_note
     deck_mem_gb = float((params or {}).get("memory_per_device_gb") or 0.0)
     if deck_mem_gb > 0.0:
         try:
@@ -290,25 +291,34 @@ def _report_run_facts(report, *, wfn, wfn_path, sym, meta, ctx, params, bispinor
         "Matrix storage : distributed band blocks on the X x Y mesh",
         "Output writer  : SlabIO collective write from the band shards",
     ))
-    nelec = int(wfn.nelec)
-    deep_note = (f"; incl. deep {band_range(0, nelec - nval)}"
-                 if nval < nelec else "")
-    report.parameters((
-        ParameterRow("operator", "T + V_loc + V_NL (V_H live in GW)", "default"),
-        ParameterRow("sys_dim", "2D slab" if ctx.truncation_2d else f"{int(sys_dim)}D", sys_dim_source),
-        ParameterRow("bands_written", f"{band_range(0, nb_eff)} ({nb_eff} of {int(wfn.nbands)}{deep_note})", "deck"),
-        ParameterRow("protected", f"{band_range(max(0, nelec - nval), nelec)}v + {band_range(nelec, nb_window)}c", "deck"),
+    report.heading("Method")
+    report.emit_lines(kv_block_lines((
+        ("operator", "T + V_loc + V_NL"),
+        ("bands", f"[1:{nb_eff}] ({nb_eff} of {int(wfn.nbands)})"),
+    )))
+    _kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+    _nb = int(np.asarray(wfn.energies).shape[-1])
+    _specs: list[InputFileSpec] = []
+    if input_file:
+        _specs.append(InputFileSpec("input deck", str(input_file), kind="deck", required=True))
+    _specs.append(InputFileSpec(
+        "wavefunctions", str(wfn_path), kind="wfn", required=True,
+        note=f"{_kg[0]}x{_kg[1]}x{_kg[2]} ({int(sym.nk_red)} IBZ), {_nb} bands",
     ))
-    natoms = int(np.asarray(wfn.atom_crys).shape[0])
-    species = ", ".join(sorted(str(name) for name in ctx.pseudos)) or "none"
-    p_rows = pseudo_summary_rows(ctx.pseudos)
-    extra = [("atoms", f"{natoms} ({species})")] + [
-        ("pseudopotential" if len(p_rows) == 1 else f"UPF {el}", txt)
-        for el, txt in p_rows
-    ]
+    for _el in sorted(ctx.pseudos):
+        _p_path = getattr(ctx.pseudos[_el], "_source_path", None)
+        if _p_path:
+            _specs.append(InputFileSpec(
+                f"UPF ({_el})", str(_p_path), kind="upf", required=True,
+                note=upf_input_note(ctx.pseudos[_el]),
+            ))
+    report.input_files_card(validate_input_files(
+        _specs, strict=True, stage="kin_ion.input_preflight",
+    ))
     report.electronic_structure(
         wfn=wfn, sym=sym, source_name=os.path.basename(str(wfn_path)),
-        sys_dim=sys_dim, bispinor=bool(bispinor), extra_rows=extra,
+        sys_dim=sys_dim, bispinor=bool(bispinor),
+        extra_rows=(("symmetries", symmetry_inline_text(sym)),),
         include_time_reversal=False,
     )
     budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
@@ -323,32 +333,6 @@ def _report_run_facts(report, *, wfn, wfn_path, sym, meta, ctx, params, bispinor
         linalg=str((params or {}).get("linalg") or "auto"),
     )
     report.memory_plan(plan)
-    report.sampling(wfn=wfn, sym=sym, show_grid_header=False, show_kpoints=False)
-    from common.input_preflight import InputFileSpec, validate_input_files
-    _kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
-    _nb = int(np.asarray(wfn.energies).shape[-1])
-    _specs: list[InputFileSpec] = []
-    if input_file:
-        _specs.append(InputFileSpec("input deck", str(input_file), kind="deck", required=True))
-    _specs.append(InputFileSpec(
-        "wavefunctions", str(wfn_path), kind="wfn", required=True,
-        note=f"{_kg[0]}x{_kg[1]}x{_kg[2]} ({int(sym.nk_red)} IBZ), {_nb} bands",
-    ))
-    _p_note = dict(p_rows)
-    for _el in sorted(ctx.pseudos):
-        _p_path = getattr(ctx.pseudos[_el], "_source_path", None)
-        if _p_path:
-            _raw_n = _p_note.get(_el, "ok")
-            _bn = os.path.basename(str(_p_path))
-            if _raw_n.startswith(f"{_bn}, "):
-                _raw_n = _raw_n[len(_bn) + 2:]
-            _specs.append(InputFileSpec(
-                f"UPF ({_el})", str(_p_path), kind="upf", required=True,
-                note=_raw_n,
-            ))
-    report.input_files_card(validate_input_files(
-        _specs, strict=True, stage="kin_ion.input_preflight",
-    ))
 
 
 def _degeneracy_check(out_path, wfn, sym, nb_eff) -> dict:
@@ -491,7 +475,7 @@ def main(argv=None):
         # Use GPU-accelerated ``psp.ionic_gspace.build_ionic_and_core`` on rank 0
         # and broadcast across ranks via ``psum_replicate`` when world > 1,
         # eliminating P× replicated CPU SciPy Hankel transforms.
-        stages.begin(1, "Ionic potentials", name="kin_ion.potentials")
+        stages.begin(1, "Ionic potentials", name="kin_ion.potentials", emit_result=False)
         log.debug("Building V_loc...")
         with timing.section("build_V_loc") as _sec_vloc:
             from psp.ionic_gspace import build_ionic_and_core
@@ -533,21 +517,20 @@ def main(argv=None):
                 )
             _sec_vnl_elapsed = float(getattr(_sec_vnl, "elapsed", 0.0) or 0.0)
 
-        resolved_soc = (vnl_setup.soc_provenance if vnl_setup is not None
-                        else "none (no projector setup)")
+        soc_lbl = ("SOC enabled" if (vnl_setup is not None and bool(vnl_setup.soc))
+                   else "SOC disabled" if vnl_setup is not None else "none")
+        n_proj = int(getattr(vnl_setup, "total_R", 0) or 0) if vnl_setup is not None else 0
+        vnl_desc = (f"{n_proj} projectors ({soc_lbl})" if n_proj else soc_lbl)
         emit_milestone(
-            "Built V_loc & V_NL projectors",
+            "Built V_loc and V_NL projectors",
             elapsed_s=float(getattr(_sec_vloc, "elapsed", 0.0) or 0.0) + _sec_vnl_elapsed,
             details=(
-                ("V_loc grid", f"{nx} x {ny} x {nz}"),
-                ("V_NL", soc_text(resolved_soc)),
+                ("grid", f"{nx} x {ny} x {nz}"),
+                ("V_NL", vnl_desc),
             ),
         )
-        stages.result(
-            f"V_loc on {nx} x {ny} x {nz}; V_NL for "
-            + (", ".join(sorted(str(name) for name in pseudos)) or "no species"))
 
-        stages.begin(2, "T + V_loc + V_NL matrix", name="kin_ion.matrix")
+        stages.begin(2, "T + V_loc + V_NL matrix", name="kin_ion.matrix", emit_result=False)
         k_spec, _, nk_irr = _wedge_sweep_kspec(wfn, sym)
 
         # ---- compute kin+ion: ONE k-scan, bands sharded over every rank -----
@@ -611,19 +594,17 @@ def main(argv=None):
             sweep.watch(H_kin_ion)
         del psi_G
         emit_milestone(
-            "Swept <mk|T + V_loc + V_NL|nk>",
+            "Formed T + V_loc + V_NL matrix elements in G-space",
             elapsed_s=getattr(sweep, "elapsed", None),
             details=(
                 ("shape", f"{int(nk_irr)} IBZ k x ({nb_eff} x {nb_eff}) bands"),
             ),
         )
-        stages.result(f"<mk|T+V_loc+V_NL|nk> on bands {band_range(0, nb_eff)}, "
-                      f"{int(nk_irr)} IBZ k")
 
         # ---- write: SlabIO from the sweep's shards --------------------------
         # The star-wedge slab, not its full-BZ broadcast: the reader unfolds
         # (file_io.kin_ion).  No rank gathers the (n_orbits, nb, nb) table.
-        stages.begin(3, "Artifact write and operator check", name="kin_ion.write")
+        stages.begin(3, "Artifact write and operator check", name="kin_ion.write", emit_result=False)
         log.debug(f"\nWriting to {out_path}...")
         with timing.section("write_h5") as _sec_wh5:
             write_kin_ion(
@@ -641,7 +622,6 @@ def main(argv=None):
             size_bytes=os.path.getsize(out_path) if os.path.exists(out_path) else None,
             elapsed_s=getattr(_sec_wh5, "elapsed", None),
             dims=f"{int(nk_irr)} IBZ k x ({nb_eff} x {nb_eff})",
-            note=f"{sym.nk_tot / max(int(nk_irr), 1):.2f}x symmetry compression",
         )
 
         # ---- DOES THIS OPERATOR HAVE THE SYMMETRY OF THESE WAVEFUNCTIONS? ----
@@ -652,7 +632,6 @@ def main(argv=None):
         with timing.section("degeneracy_check"):
             degeneracy = (_degeneracy_check(out_path, wfn, sym, nb_eff)
                           if rank == 0 else None)
-        stages.result(f"{os.path.basename(out_path)} written")
         stages.end()
 
         log.debug(f"Wrote {os.path.basename(out_path)}: kin_ion "
@@ -660,9 +639,9 @@ def main(argv=None):
                   f"({sym.nk_tot / max(int(nk_irr), 1):.2f}x compression), "
                   f"sys_dim={sys_dim}; V_H is not stored.")
         report.results(kin_ion_result_rows(
-            out_name=os.path.basename(out_path), bands=band_range(0, nb_eff),
+            out_name=os.path.basename(out_path), bands=f"[1:{nb_eff}]",
             nk_stored=int(nk_irr), nk_full=int(sym.nk_tot),
-            soc=soc_text(resolved_soc), degeneracy=degeneracy))
+            soc=vnl_desc, degeneracy=degeneracy))
         run.complete(files=[
             ("mean-field matrices", "written", out_path),
             ("wavefunctions", "read", wfn_path),

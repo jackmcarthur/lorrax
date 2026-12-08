@@ -561,6 +561,38 @@ class HTransformProductionReport(ProductionReport):
             batched_route=batched_route, linalg_layout=linalg_layout,
         ))
         self._coarse_grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+        from common.input_preflight import InputFileSpec, validate_input_files
+        _grid = self._coarse_grid
+        _nb = int(np.asarray(wfn.energies).shape[-1])
+        _occ = int(getattr(wfn, "nelec", 0) or 0)
+        _b_top = max(0, _occ - int(params["nval"])) + int(n_return_bands)
+        _specs: list[InputFileSpec] = [
+            InputFileSpec("input deck", input_file, kind="deck", required=strict_inputs),
+            InputFileSpec("wavefunctions", str(wfn_path), kind="wfn", required=strict_inputs,
+                          note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb} bands"),
+        ]
+        if centroid_path:
+            _specs.append(InputFileSpec("ISDF centroids", str(centroid_path), kind="centroids", required=strict_inputs))
+        if basis_cache_path:
+            _specs.append(InputFileSpec(
+                "Galerkin basis cache", str(basis_cache_path), kind="galerkin_cache",
+                required=False, note=("cached" if os.path.exists(basis_cache_path) else "not cached (will fit)"),
+            ))
+        if qp_rotations_path:
+            _specs.append(InputFileSpec("QP rotations", str(qp_rotations_path), kind="qp_rotations",
+                                        required=True, min_bands=_b_top))
+        if eqp_path:
+            _specs.append(InputFileSpec("QP energies", str(eqp_path), kind="eqp",
+                                        required=True, expected_nk=int(sym.nk_tot)))
+        if velocity_path:
+            _specs.append(InputFileSpec("velocity operator", str(velocity_path), kind="dipole",
+                                        required=True, min_bands=_b_top,
+                                        expected_nk=int(sym.nk_tot),
+                                        expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1)))
+        self.input_files_card(validate_input_files(
+            _specs, strict=bool(strict_inputs), collective=bool(strict_inputs),
+            stage="htransform.input_preflight",
+        ))
         self.heading("Wavefunctions", f"({os.path.basename(str(wfn_path))})")
         self.emit_lines(htransform_wavefunction_lines(
             wfn=wfn, sym=sym, sys_dim=params.get("sys_dim"),
@@ -596,38 +628,6 @@ class HTransformProductionReport(ProductionReport):
             wfn=wfn, params=params, n_return_bands=n_return_bands,
             guard_bands=guard_bands, fine_enabled=fine_enabled,
             material_class=material_class))
-        from common.input_preflight import InputFileSpec, validate_input_files
-        _grid = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
-        _nb = int(np.asarray(wfn.energies).shape[-1])
-        _occ = int(getattr(wfn, "nelec", 0) or 0)
-        _b_top = max(0, _occ - int(params["nval"])) + int(n_return_bands)
-        _specs: list[InputFileSpec] = [
-            InputFileSpec("input deck", input_file, kind="deck", required=strict_inputs),
-            InputFileSpec("wavefunctions", str(wfn_path), kind="wfn", required=strict_inputs,
-                          note=f"{_grid[0]}x{_grid[1]}x{_grid[2]} ({int(sym.nk_red)} IBZ), {_nb} bands"),
-        ]
-        if centroid_path:
-            _specs.append(InputFileSpec("ISDF centroids", str(centroid_path), kind="centroids", required=strict_inputs))
-        if basis_cache_path:
-            _specs.append(InputFileSpec(
-                "Galerkin basis cache", str(basis_cache_path), kind="galerkin_cache",
-                required=False, note=("cached" if os.path.exists(basis_cache_path) else "not cached (will fit)"),
-            ))
-        if qp_rotations_path:
-            _specs.append(InputFileSpec("QP rotations", str(qp_rotations_path), kind="qp_rotations",
-                                        required=True, min_bands=_b_top))
-        if eqp_path:
-            _specs.append(InputFileSpec("QP energies", str(eqp_path), kind="eqp",
-                                        required=True, expected_nk=int(sym.nk_tot)))
-        if velocity_path:
-            _specs.append(InputFileSpec("velocity operator", str(velocity_path), kind="dipole",
-                                        required=True, min_bands=_b_top,
-                                        expected_nk=int(sym.nk_tot),
-                                        expected_nspinor=int(getattr(wfn, "nspinor", 1) or 1)))
-        self.input_files_card(validate_input_files(
-            _specs, strict=bool(strict_inputs), collective=bool(strict_inputs),
-            stage="htransform.input_preflight",
-        ))
 
     def environment(self, *, params, wfn, fine_plan,
                     fine_enabled: bool) -> None:

@@ -158,7 +158,7 @@ def _inspect_h5(path: str, sp: InputFileSpec) -> tuple[str, str | None]:
                 if sp.min_bands is not None and nb is not None and nb < int(sp.min_bands):
                     return f"bands [1:{nb}]", _gate("input_bands_insufficient", f"{name} covers band {nb}; want >= {sp.min_bands}", sp)
                 b_txt = f"[{int(b0) + 1}:{int(b1)}]" if (b0 is not None and b1 is not None) else (f"[1:{nb}]" if nb else "")
-                k_txt = f"{int(h5['links'].shape[0])} IBZ links" if "links" in h5 else (f"{int(h5['velocity_dft'].shape[1])} k vel" if "velocity_dft" in h5 else "")
+                k_txt = f"{int(h5['links'].shape[0])} IBZ k" if "links" in h5 else (f"{int(h5['velocity_dft'].shape[1])} k vel" if "velocity_dft" in h5 else "")
                 parts = [p for p in (k_txt, f"bands {b_txt}" if b_txt else "") if p]
                 note = f" ({sp.note})" if sp.note else ""
                 return (", ".join(parts) + note) if parts else (sp.note or "ok"), None

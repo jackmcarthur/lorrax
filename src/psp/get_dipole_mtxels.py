@@ -40,11 +40,11 @@ from common import timing
 from common.collectives import gather_k_blocks
 from common.preprocessing_output import (
     CapturedBlock, PreprocessingProductionReport, StageSequence,
-    dipole_result_rows, parallel_transport_text, soc_text, stage_row,
+    dipole_result_rows, kv_block_lines, parallel_transport_text,
 )
-from common.production_report import emit_file_written
+from common.production_report import emit_file_written, emit_milestone
 from common.progress import LoopProgress
-from common.report_blocks import GATE_RE, ParameterRow
+from common.report_blocks import GATE_RE, symmetry_inline_text
 from common.scientific_output import band_range, pseudopotential_file_rows
 from common.mtxel_sweep import (SweepGeometry,
                                 dipole_operator,
@@ -943,7 +943,7 @@ def _publish_dft_velocity(args, H_v, psi_G, *, return_collapsed_position: bool =
         if jax.process_index() == 0 and pt_path.exists():
             os.remove(pt_path)
         _note_parallel_transport_dropped(args, exc)
-        log.info(f"  parallel-transport artifact: not written ({exc})")
+        log.info(f"  Berry curvature (for [A_k, Sigma_k]): not written ({exc})")
         return (None, None) if return_collapsed_position else None
     return (pt_path, pos) if return_collapsed_position else pt_path
 
@@ -969,7 +969,7 @@ def _complete_parallel_transport(args, pt_path, **kwargs):
         if jax.process_index() == 0 and Path(pt_path).exists():
             os.remove(pt_path)
         _note_parallel_transport_dropped(args, exc)
-        log.info(f"  parallel-transport artifact: not written ({exc})")
+        log.info(f"  Berry curvature (for [A_k, Sigma_k]): not written ({exc})")
         return None
     if jax.process_index() == 0:
         os.replace(pt_path, final)
@@ -999,7 +999,7 @@ def _parallel_transport_outer_bands(args, wfn, head_nbands, parser):
         int(n) == 1 for n in np.asarray(wfn.kgrid).reshape(-1)[:3])
     if getattr(args, "parallel_transport_defaulted", False) and \
             undersampled_link_axes(wfn.kgrid):
-        log.info("  parallel-transport artifact: not written (the k grid "
+        log.info("  Berry curvature (for [A_k, Sigma_k]): not written (the k grid "
                  f"{tuple(int(n) for n in wfn.kgrid)} has no link stencil on "
                  f"{undersampled_link_axes(wfn.kgrid)})")
         args.parallel_transport_dropped = (
@@ -1058,9 +1058,9 @@ _STAGES = (
 	("wavefunction & V_NL setup", "load_wfn", "vnl_setup"),
 	("psi(G) sphere read", "load_psi_sphere"),
 	("q=0 velocity", "dipole_sweep"),
-	("parallel gauge", "parallel_transport_velocity",
+	("Berry curvature", "parallel_transport_velocity",
 	 "parallel_transport_links"),
-	("gauge validation", "parallel_transport_validation"),
+	("Berry check", "parallel_transport_validation"),
 	("finite-q matrices", "finite_q"),
 	("artifact write", "write_h5"),
 )
@@ -1313,10 +1313,9 @@ def _report_run_facts(report, *, args, params, wfn, wfn_path, sym, meta, pseudos
                       vnl_setup, hubbard_setup, hubbard_in, hubbard_stamp,
                       bispinor, nval, ncond, nband, nband_eff, head_nbands,
                       input_file: str | None = None) -> None:
-    """Compact PARAMETERS, ELECTRONIC STRUCTURE, MEMORY PLAN, SYMMETRY (print-only)."""
+    """Compact METHOD, INPUT FILES, WAVEFUNCTIONS, MEMORY PLAN (print-only)."""
     from common.memory_plan import build_dipole_memory_plan, device_memory_limits
-    from psp import hubbard_ops
-    from psp.pseudos import pseudo_summary_rows
+    from psp.pseudos import upf_input_note
 
     deck_mem_gb = float((params or {}).get("memory_per_device_gb") or 0.0)
     if deck_mem_gb > 0.0:
@@ -1338,43 +1337,63 @@ def _report_run_facts(report, *, args, params, wfn, wfn_path, sym, meta, pseudos
             nb_adj = f"; clamped from {req_i}"
         elif int(head_nbands) > req_i:
             nb_adj = f"; widened from {req_i} to cover nelec+ncond"
-    p_rows: list[ParameterRow] = [
-        ParameterRow("velocity", "p (skip V_NL)" if args.skip_vnl else "p + i[V_NL, r]",
-                     report.flag_source("--skip-vnl")),
-        ParameterRow("--vnl-mode", str(args.vnl_mode), report.flag_source("--vnl-mode")),
-        ParameterRow("spin_orbit_V_NL", soc_text(vnl_setup.soc_provenance),
-                     "QE" if "QE" in str(vnl_setup.soc_provenance) else "derived"),
-        ParameterRow("bands_written", f"{band_range(0, head_nbands)} ({head_nbands} of {int(wfn.nbands)}{nb_adj})", "deck"),
-        ParameterRow("--with-finite-q", "on" if args.with_finite_q else "off",
-                     report.flag_source("--with-finite-q")),
-        ParameterRow("parallel_gauge", "on" if args.parallel_transport_out is not None else "off",
-                     report.flag_source("--parallel-transport-out", "--no-parallel-transport")),
-    ]
-    if getattr(args, "dipole_band_rows", None) is not None:
-        p_rows.append(ParameterRow("--dipole-band-rows", band_range(0, int(args.dipole_band_rows)), "cli"))
-    if hubbard_stamp != hubbard_ops.NO_HUBBARD:
-        h_val = ("omitted (--skip-vnl)" if hubbard_setup is None else
-                 f"i[r, V_U] ({hubbard_in.card.formulation})")
-        p_rows.append(ParameterRow("DFT+U", h_val, "QE"))
+    op_val = "p (V_NL omitted)" if args.skip_vnl else "p + i[V_NL, r]"
+    if hubbard_setup is not None:
+        op_val += f" + i[V_U, r] ({hubbard_in.card.formulation})"
+    if not args.skip_vnl and str(args.vnl_mode) != "analytic":
+        op_val += f" ({args.vnl_mode} FD)"
     pt_outer = getattr(args, "parallel_transport_sweep_bands", None)
-    if pt_outer is not None and int(pt_outer) != int(head_nbands):
-        p_rows.append(ParameterRow("link_bands", band_range(0, int(pt_outer)),
-                                   report.flag_source("--parallel-transport-bands")))
-    elif int(nband_eff) != int(head_nbands):
-        p_rows.append(ParameterRow("link_bands", band_range(0, nband_eff), "derived"))
-    report.parameters(p_rows)
-
-    natoms = int(np.asarray(wfn.atom_crys).shape[0])
-    species = ", ".join(sorted(str(name) for name in pseudos)) or "none"
-    upf_rows = pseudo_summary_rows(pseudos)
-    extra = [("atoms", f"{natoms} ({species})")] + [
-        ("pseudopotential" if len(upf_rows) == 1 else f"UPF {el}", txt)
-        for el, txt in upf_rows
+    link_nb = (int(pt_outer) if pt_outer is not None else int(nband_eff))
+    if args.parallel_transport_out is not None:
+        berry_val = "enabled (for QSGW commutator [A_k, Sigma_k])"
+        if link_nb != int(head_nbands):
+            berry_val += f", link bands {band_range(0, link_nb)}"
+    else:
+        berry_val = "disabled"
+    method_rows: list[tuple[str, str]] = [
+        ("operator", op_val),
+        ("bands", f"{band_range(0, head_nbands)} ({head_nbands} of {int(wfn.nbands)}{nb_adj})"),
+        ("Berry curvature", berry_val),
     ]
+    if args.with_finite_q:
+        method_rows.append(("finite-q SOS", "enabled"))
+    if getattr(args, "dipole_band_rows", 0):
+        method_rows.append(("row cap", band_range(0, int(args.dipole_band_rows))))
+    report.heading("Method")
+    report.emit_lines(kv_block_lines(method_rows))
+
+    from common.input_preflight import InputFileSpec, validate_input_files
+    _kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
+    _nb = int(np.asarray(wfn.energies).shape[-1])
+    _specs: list[InputFileSpec] = []
+    if input_file:
+        _specs.append(InputFileSpec("input deck", str(input_file), kind="deck", required=True))
+    _specs.append(InputFileSpec(
+        "wavefunctions", str(wfn_path), kind="wfn", required=True,
+        note=f"{_kg[0]}x{_kg[1]}x{_kg[2]} ({int(sym.nk_red)} IBZ), {_nb} bands",
+    ))
+    if not args.skip_vnl:
+        for _el in sorted(pseudos):
+            _p_path = getattr(pseudos[_el], "_source_path", None)
+            if _p_path:
+                _specs.append(InputFileSpec(
+                    f"UPF ({_el})", str(_p_path), kind="upf", required=True,
+                    note=upf_input_note(pseudos[_el]),
+                ))
+    if hubbard_in is not None:
+        for _hr, _hp in (("DFT+U parameters", getattr(hubbard_in, "input_path", None)),
+                         ("DFT+U occupations", getattr(hubbard_in, "occupations_path", None))):
+            if _hp:
+                _specs.append(InputFileSpec(_hr, str(_hp), kind="generic", required=True))
+    report.input_files_card(validate_input_files(
+        _specs, strict=True, stage="dipole.input_preflight",
+    ))
+
     report.electronic_structure(
         wfn=wfn, sym=sym, source_name=Path(str(wfn_path)).name,
         sys_dim=(params or {}).get("sys_dim"), bispinor=bool(bispinor),
-        extra_rows=extra, include_time_reversal=False,
+        extra_rows=[("symmetries", symmetry_inline_text(sym))],
+        include_time_reversal=False,
     )
     budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
     plan = build_dipole_memory_plan(
@@ -1390,65 +1409,47 @@ def _report_run_facts(report, *, args, params, wfn, wfn_path, sym, meta, pseudos
         linalg=str((params or {}).get("linalg") or "auto"),
     )
     report.memory_plan(plan)
-    report.sampling(wfn=wfn, sym=sym, show_grid_header=False, show_kpoints=False)
-    from common.input_preflight import InputFileSpec, validate_input_files
-    _kg = tuple(int(v) for v in np.asarray(wfn.kgrid).reshape(-1)[:3])
-    _nb = int(np.asarray(wfn.energies).shape[-1])
-    _specs: list[InputFileSpec] = []
-    if input_file:
-        _specs.append(InputFileSpec("input deck", str(input_file), kind="deck", required=True))
-    _specs.append(InputFileSpec(
-        "wavefunctions", str(wfn_path), kind="wfn", required=True,
-        note=f"{_kg[0]}x{_kg[1]}x{_kg[2]} ({int(sym.nk_red)} IBZ), {_nb} bands",
-    ))
-    if not args.skip_vnl:
-        _u_note = dict(upf_rows)
-        for _el in sorted(pseudos):
-            _p_path = getattr(pseudos[_el], "_source_path", None)
-            if _p_path:
-                _raw_n = _u_note.get(_el, "ok")
-                _bn = Path(str(_p_path)).name
-                if _raw_n.startswith(f"{_bn}, "):
-                    _raw_n = _raw_n[len(_bn) + 2:]
-                _specs.append(InputFileSpec(
-                    f"UPF ({_el})", str(_p_path), kind="upf", required=True,
-                    note=_raw_n,
-                ))
-    if hubbard_in is not None:
-        for _hr, _hp in (("DFT+U parameters", getattr(hubbard_in, "input_path", None)),
-                         ("DFT+U occupations", getattr(hubbard_in, "occupations_path", None))):
-            if _hp:
-                _specs.append(InputFileSpec(_hr, str(_hp), kind="generic", required=True))
-    report.input_files_card(validate_input_files(
-        _specs, strict=True, stage="dipole.input_preflight",
-    ))
 
 
 def _parallel_transport_outcome(args, pt_path, capture):
-    """The parallel-transport row of stage 1 and RESULTS; the validation
-    block itself goes to the JSON sidecar."""
+    """The Berry curvature outcome text; the validation block goes to the JSON sidecar."""
     if capture.lines:
-        log.debug("parallel-transport validation", extra=record(
+        log.debug("Berry curvature validation", extra=record(
             "dipole.parallel_transport.validation", lines=capture.lines))
     dropped = getattr(args, "parallel_transport_dropped", None)
-    text = parallel_transport_text(
+    return parallel_transport_text(
         requested=args.parallel_transport_out is not None or dropped is not None,
         written=pt_path is not None, lines=capture.lines, dropped=dropped,
         velocity_only=bool(args.parallel_transport_velocity_only))
-    if text is not None:
-        stage_row("gauge", text)
-    return text
+
+
+def _emit_q0_velocity_milestones(args, *, operator, sym, nk, head_nbands, vnl_setup, pt_text) -> None:
+    """Emit concise Stage 1 milestones for q=0 velocity and Berry curvature."""
+    vnl_s = ("omitted (--skip-vnl)" if args.skip_vnl else
+             f"{int(vnl_setup.total_R)} projectors "
+             f"({'SOC enabled' if bool(vnl_setup.soc) else 'SOC disabled'})")
+    emit_milestone(
+        f"Formed <mk|{operator}|nk> in G-space",
+        (("shape", f"{int(sym.nk_red)} IBZ k -> {nk} full-BZ k x 3 x ({head_nbands} x {head_nbands})"),
+         ("V_NL", vnl_s)),
+    )
+    if pt_text is not None:
+        emit_milestone(
+            "Computed Berry curvature (for QSGW commutator [A_k, Sigma_k])",
+            (("status", pt_text),),
+        )
 
 
 def _report_results(report, stages, *, args, out_path, pt_path=None, bands, nk,
-                    operator, hubbard_setup, vnl_setup, finite_q,
+                    nb_head=None, operator, hubbard_setup, vnl_setup, finite_q,
                     parallel_transport) -> None:
     """Close the write stage, emit file cards, then RESULTS: what dipole.h5 holds."""
+    _dim_b = f"({int(nb_head)} x {int(nb_head)})" if nb_head is not None else f"bands {bands}"
     emit_file_written(
         out_path.name,
         str(out_path),
         size_bytes=out_path.stat().st_size if out_path.exists() else None,
-        dims=f"{int(nk)} k x bands {bands}",
+        dims=f"{int(nk)} full-BZ k x 3 x {_dim_b}",
     )
     if pt_path is not None:
         pt_p = Path(pt_path)
@@ -1456,16 +1457,18 @@ def _report_results(report, stages, *, args, out_path, pt_path=None, bands, nk,
             pt_p.name,
             str(pt_p),
             size_bytes=pt_p.stat().st_size if pt_p.exists() else None,
-            dims="parallel-transport gauge",
+            dims="Berry curvature (for QSGW commutator [A_k, Sigma_k])",
         )
-    stages.result(f"{out_path.name} written")
     stages.end()
+    vnl_desc = ("omitted (--skip-vnl)" if args.skip_vnl else
+                f"{int(vnl_setup.total_R)} projectors "
+                f"({'SOC enabled' if bool(vnl_setup.soc) else 'SOC disabled'})")
+    vel_desc = (operator + ("" if hubbard_setup is None else " + i[V_U, r]")
+                + ("" if (args.skip_vnl or str(args.vnl_mode) == "analytic")
+                   else f"; {args.vnl_mode} FD"))
     report.results(dipole_result_rows(
         out_name=out_path.name, bands=bands, nk=nk,
-        velocity=(operator + ("" if hubbard_setup is None else " + i[V_U, r]")
-                  + ("" if args.skip_vnl else f"; {args.vnl_mode} V_NL derivative")),
-        vnl=("omitted (--skip-vnl)" if args.skip_vnl
-             else soc_text(vnl_setup.soc_provenance)),
+        velocity=vel_desc, vnl=vnl_desc,
         finite_q=finite_q, parallel_transport=parallel_transport))
 
 
@@ -1892,8 +1895,7 @@ def main(argv=None):
 					parser.error(
 						f"GATE dftu_velocity_route: {_flag} has no i[r, V_U] term; "
 						"a DFT+U deck runs the analytic q=0 / finite-q velocity only")
-		_operator = ("p (nonlocal commutator intentionally omitted)"
-					 if args.skip_vnl else _arm)
+		_operator = "p (V_NL omitted)" if args.skip_vnl else "p + i[V_NL, r]"
 		_report_run_facts(
 			report, args=args, params=params, wfn=wfn, wfn_path=wfn_path,
 			sym=sym, meta=meta, pseudos=pseudos, vnl_setup=vnl_setup,
@@ -1946,7 +1948,7 @@ def main(argv=None):
 		# ⟨mk|v|nk⟩: ONE STORED-k scan with THIS k's bands sharded over every process
 		# (``common.mtxel_sweep``).  Sweep only the WFN file wedge, then let the
 		# symmetry service apply antiunitary conjugation and the forward polar rotation.
-		stages.begin(1, "q = 0 velocity matrix", name="dipole.velocity")
+		stages.begin(1, "q = 0 velocity matrix", name="dipole.velocity", emit_result=False)
 		pt_path = None
 		pt_capture = CapturedBlock()
 		out_path = Path(args.out).resolve()
@@ -1986,7 +1988,9 @@ def main(argv=None):
 				band_energies=band_energies, dipole_attrs=dipole_attrs,
 				params=params, pt_capture=pt_capture)
 		pt_text = _parallel_transport_outcome(args, pt_path, pt_capture)
-		stages.result(f"<mk|v|nk> on bands {band_range(0, nb)}, {nk} k")
+		_emit_q0_velocity_milestones(
+			args, operator=_operator, sym=sym, nk=nk, head_nbands=head_nbands,
+			vnl_setup=vnl_setup, pt_text=pt_text)
 
 		# Optional: finite-q matrix elements for the SOS chi head/wing/S/w pipeline.
 		finite_q = finite_q_text = None
@@ -2018,7 +2022,7 @@ def main(argv=None):
 			stages.result(("rho, v and alpha on " if bispinor else "velocity & dipole matrix elements on ")
 			              + finite_q_text)
 
-		stages.begin(stages.total, "Dipole artifact write", name="dipole.write")
+		stages.begin(stages.total, "Artifact write", name="dipole.write", emit_result=False)
 
 		if not already_written:
 			with timing.section("write_h5"):
@@ -2029,12 +2033,12 @@ def main(argv=None):
 		del velocity, finite_q
 		_report_results(report, stages, args=args, out_path=out_path,
 		                pt_path=pt_path, bands=band_range(0, head_nbands), nk=nk,
-		                operator=_operator, hubbard_setup=hubbard_setup,
+		                nb_head=head_nbands, operator=_operator, hubbard_setup=hubbard_setup,
 		                vnl_setup=vnl_setup, finite_q=finite_q_text,
 		                parallel_transport=pt_text)
 		file_rows = [("dipole matrices", "written", str(out_path))]
 		if pt_path is not None:
-			file_rows.append(("parallel-transport", "written", str(pt_path)))
+			file_rows.append(("Berry curvature [A_k, Sigma_k]", "written", str(pt_path)))
 		file_rows.append(("wavefunctions", "read", str(wfn_path)))
 		file_rows.extend(pseudopotential_file_rows(
 			pseudos, fallback=searched[-1] if searched else ""))

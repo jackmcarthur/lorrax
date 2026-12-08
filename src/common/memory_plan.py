@@ -1008,8 +1008,8 @@ def build_dipole_memory_plan(
         if with_parallel_transport:
             npt = max(1, int(nb_pt or nb))
             pt_ws = min(2.0 * tile, 6.0 * c128 * npt * npt / p + k_tile)
-            out.append(StageEstimate(f"{len(out) + 1}. Parallel transport", pt_ws, "O(1)",
-                                     f"link overlaps U_k [{npt},{npt}]"))
+            out.append(StageEstimate(f"{len(out) + 1}. Berry curvature", pt_ws, "O(1)",
+                                     f"Berry overlaps U_k [{npt},{npt}]"))
         return tuple(out)
 
     stages = _stages_for_p(ranks)

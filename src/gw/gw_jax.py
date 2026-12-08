@@ -612,6 +612,9 @@ def _report_sampling_and_bands(
         nspinor=meta.nspinor)
     _zeta_ranges = zeta_fit_band_ranges(
         band_slices, zeta_fit_edge, log=lambda *args, **kwargs: None)
+    report.auxiliary_files(
+        config=config, wfn=wfn, sym=sym, centroids=centroid_basis,
+        zeta_ranges=_zeta_ranges, band_slices=band_slices, strict=True)
     report.wavefunctions(
         config=config, wfn=wfn, sym=sym, band_slices=band_slices,
         material_class=material_class)
@@ -624,9 +627,6 @@ def _report_sampling_and_bands(
         config=config, wfn=wfn, band_slices=band_slices,
         zeta_ranges=_zeta_ranges, centroids=centroid_basis,
         meta=meta, material_class=material_class)
-    report.auxiliary_files(
-        config=config, wfn=wfn, sym=sym, centroids=centroid_basis,
-        zeta_ranges=_zeta_ranges, band_slices=band_slices, strict=True)
     report.memory_and_routing_plan(
         config=config, meta=meta, band_slices=band_slices,
         mesh_xy=mesh_xy, sym=sym, wfn=wfn)
@@ -1943,7 +1943,7 @@ def _report_file_rows(args, config, input_dir, report, sigma_omega_h5_path, tens
          os.path.join(input_dir, "qp_wfn_rotations.h5")),
     ]
     if os.path.exists(config.paths.parallel_transport_file):
-        _file_rows.insert(5, ("parallel transport", "read",
+        _file_rows.insert(5, ("Berry curvature [A_k, Sigma_k]", "read",
                               config.paths.parallel_transport_file))
     if config.restart or (getattr(config, "write_restart_tensors", True)
                           and os.path.exists(tensors_filename)):
