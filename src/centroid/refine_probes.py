@@ -46,7 +46,15 @@ _CR_DEV_HBM_FRACTION = 0.15
 _KERNEL: dict = {}          # 1-slot: projection program of the present reader, mesh and shapes
 _PROBE_C_CACHE: dict = {}   # 1-slot: cached device-resident (cr_arg, cl_arg)
 _PROBE_TBL_CACHE: dict = {} # 1-slot: cached device probe index tables
-_SLICE_Q_CACHE: dict = {}   # jitted slice c_pad[:nq] when nq % n_dev != 0
+_SLICE_Q_CACHE: dict = {}   # bounded jitted slice c_pad[:nq] when nq % n_dev != 0 and keep_padded=False
+
+
+def release_probe_caches() -> None:
+    """Release all module-level probe projection GPU caches and compiled kernels."""
+    _KERNEL.clear()
+    _PROBE_C_CACHE.clear()
+    _PROBE_TBL_CACHE.clear()
+    _SLICE_Q_CACHE.clear()
 
 
 def _blocks(nl: int, nq: int, ns: int, m_r: int, n_p: int, *,
@@ -701,14 +709,17 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
     return f
 
 
-def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=None):
+def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=None, keep_padded: bool = False):
     """Couplings ``c (n_q, P, n_k, L, B) complex128`` of the probes ``xi (n_q, P, n_g)`` (Eq. 6).
 
     ``c[q, p, k, m, n] = (1 / N_r) sum_r psi_mk(r) conj(psi_n,k+q(r)) w_p(r)``,
     ``w_p(r) = sum_G xi[q, p, G] exp(2 pi i (q + G) . r)``, evaluated on the exact ``3h + |g0| + 1``
     alias-free box via GWJAX's :class:`common.fourier_plan.LocalFourierPlan` with tight G-sphere supports,
     IBZ-parent ``u_l`` pullback, and zero-WFN-re-read GPU reconstruction from ``_RESIDENT_K`` / ``_IBZ_PSI_CACHE``.
-    Sharded on q over all mesh axes when the device count divides ``n_q``, else replicated; never gathered to host.
+    When ``keep_padded=True`` (used by ``refine_stage`` -> ``refine_objective._q_side``), returns the
+    zero-padded ``(nq_pad, P, n_k, L, B)`` array sharded ``by_q`` directly with zero copy or replication.
+    Otherwise trims to ``n_q`` while preserving sharding across ``n_k`` or ``P`` whenever divisible (releasing
+    the padded buffer immediately so two copies never coexist in HBM); never gathered to host.
     """
     left = tuple(int(a) for a in problem.left)
     right = tuple(int(a) for a in problem.right)
@@ -804,9 +815,20 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
         ((ibz_psi_p,) + ibz_g_dev,) if need_ibz_stream else ()
     )
     c_pad = f(kps_d, kinv_d, ar_d, kq_d, xi_d, is_d, il_arg, cr_arg, cl_arg, *extra)
-    if nq_pad == nq:
+    if nq_pad == nq or keep_padded:
         return c_pad
-    slice_key = (mesh, int(nq))
+    axes = tuple(mesh.axis_names)
+    if n_dev > 1 and n_k % n_dev == 0:
+        out_spec = PartitionSpec(None, None, axes)
+    elif n_dev > 1 and n_p % n_dev == 0:
+        out_spec = PartitionSpec(None, axes)
+    else:
+        out_spec = PartitionSpec()
+    slice_key = (mesh, int(nq), out_spec)
     if slice_key not in _SLICE_Q_CACHE:
-        _SLICE_Q_CACHE[slice_key] = jax.jit(lambda a: a[:nq], out_shardings=rep)
-    return _SLICE_Q_CACHE[slice_key](c_pad)
+        if len(_SLICE_Q_CACHE) >= 8:
+            _SLICE_Q_CACHE.clear()
+        _SLICE_Q_CACHE[slice_key] = jax.jit(lambda a: a[:nq], out_shardings=NamedSharding(mesh, out_spec))
+    c_out = _SLICE_Q_CACHE[slice_key](c_pad)
+    c_pad.delete()
+    return c_out

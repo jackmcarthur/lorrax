@@ -975,12 +975,25 @@ def test_choose_refine_kgrid_and_coarse_q_stars():
     assert _choose_refine_kgrid((8, 8, 8), sym_cub) == ((4, 4, 4), (2, 2, 2))
     assert _choose_refine_kgrid((4, 4, 4), sym_cub) == ((4, 4, 4), (1, 1, 1))
 
-    # Mixed-stride symmetry-breaking fallback: (8, 4, 4) gives stride (2, 1, 1), broken by swap_xy
-    assert _choose_refine_kgrid((8, 4, 4), sym_cub) == ((8, 4, 4), (1, 1, 1))
+    # Anisotropic sublattice invariance: (target_a * S_{ab}) % target_b == 0
+    # (8, 4, 4) -> (4, 4, 4) IS swap_xy-invariant; (6, 4, 4) -> (3, 4, 4) and (10, 8, 8) -> (5, 4, 4) are NOT
+    assert _choose_refine_kgrid((8, 4, 4), sym_cub) == ((4, 4, 4), (2, 1, 1))
+    assert _choose_refine_kgrid((6, 4, 4), sym_cub) == ((6, 4, 4), (1, 1, 1))
+    assert _choose_refine_kgrid((10, 8, 8), sym_cub) == ((10, 8, 8), (1, 1, 1))
+    # Shear S = [[1, 2, 0], [0, 1, 0], [0, 0, 1]]: preserves (18, 12, 1) and stride (6, 3, 1), but breaks (3, 4, 1);
+    # preserves both (12, 8, 1) and (4, 4, 1) despite stride (3, 2, 1).
+    shear = np.array([[1, 2, 0], [0, 1, 0], [0, 0, 1]], dtype=np.int64)
+    sym_shear = SimpleNamespace(sym_mats_k=np.stack([np.eye(3, dtype=np.int64), shear]))
+    assert _choose_refine_kgrid((18, 12, 1), sym_shear) == ((18, 12, 1), (1, 1, 1))
+    assert _choose_refine_kgrid((12, 8, 1), sym_shear) == ((4, 4, 1), (3, 2, 1))
+    # active_symmetry_rows filters inactive ops
+    sym_inactive = SimpleNamespace(sym_mats_k=sym_shear.sym_mats_k, active_symmetry_rows=np.array([0]))
+    assert _choose_refine_kgrid((18, 12, 1), sym_inactive) == ((3, 4, 1), (6, 3, 1))
 
     # Shifted grid symmetry guard: (0.5, 0.5, 0.5) on 8x8x8 breaks -I under stride (2,2,2),
-    # whereas shift only along un-downsampled z=(0,0,0.5) on 8x8x1 still downsamples cleanly
+    # (0.5, 0, 0) on 8x8x1 breaks swap_xy under stride (2,2,1), whereas shift along z=(0,0,0.5) still downsamples
     assert _choose_refine_kgrid((8, 8, 8), sym_cub, shift=(0.5, 0.5, 0.5)) == ((8, 8, 8), (1, 1, 1))
+    assert _choose_refine_kgrid((8, 8, 1), sym_cub, shift=(0.5, 0.0, 0.0)) == ((8, 8, 1), (1, 1, 1))
     assert _choose_refine_kgrid((8, 8, 1), sym_hex, shift=(0.0, 0.0, 0.5)) == ((4, 4, 1), (2, 2, 1))
 
     # Coarse q_stars_for_context on hex 8x8x1 -> 4x4x1
@@ -1035,6 +1048,35 @@ def test_coulomb_table_kgrid_override_scales_head_cleanly():
     assert v_override[0, 0] > 0.0 and v_full[0, 0] > v_override[0, 0]
     np.testing.assert_allclose(v_full[0, 0] / v_override[0, 0], 4.0, rtol=1e-2)  # 3D head scales as N_q^(2/3)
     np.testing.assert_allclose(v_override[:, 1:], v_full[:, 1:], rtol=1e-13)
+
+    # Explicit vhead + whead_0freq override rescales by exact q0_average(kgrid) / q0_average(kgrid_full)
+    from vcoul import CoulombGeometry, get_kernel
+    geom_3d = CoulombGeometry.from_wfn(wfn_full)
+    q0_3d_full = float(np.real(complex(get_kernel(3).q0_average(geom_3d, (8, 8, 8), epshead=1.0, analytic_sphere=True)[0])))
+    q0_3d_coarse = float(np.real(complex(get_kernel(3).q0_average(geom_3d, (4, 4, 4), epshead=1.0, analytic_sphere=True)[0])))
+    deck_ov = dict(deck_3d, vhead=12.0, whead_0freq=1.0)
+    v_ov_full = coulomb_table(deck_ov, wfn_full, qpts, miller)
+    v_ov_coarse = coulomb_table(deck_ov, wfn_full, qpts, miller, kgrid=(4, 4, 4))
+    np.testing.assert_allclose(v_ov_full[0, 0], 12.0 / omega_3d, rtol=1e-13)
+    np.testing.assert_allclose(v_ov_coarse[0, 0], (12.0 / omega_3d) * (q0_3d_coarse / q0_3d_full), rtol=1e-13)
+    np.testing.assert_allclose(v_ov_coarse[0, 0] / v_ov_full[0, 0], 0.25, rtol=1e-2)  # 3D: N_k^(2/3) -> 1/4, not 1/8
+    np.testing.assert_allclose(v_ov_coarse[:, 1:], v_ov_full[:, 1:], rtol=1e-13)
+    # Exact parity with unset vhead when explicit vhead == q0_average(full)
+    v_ov_parity = coulomb_table(dict(deck_3d, vhead=q0_3d_full, whead_0freq=1.0), wfn_full, qpts, miller, kgrid=(4, 4, 4))
+    np.testing.assert_allclose(v_ov_parity, v_override, rtol=1e-13, atol=1e-15)
+
+    wfn_2d = SimpleNamespace(blat=1.0, bvec=bvec_3d, cell_volume=omega_3d, ecutwfc=20.0, kgrid=np.array([8, 8, 1]))
+    geom_2d = CoulombGeometry.from_wfn(wfn_2d)
+    q0_2d_full = float(np.real(complex(get_kernel(2).q0_average(geom_2d, (8, 8, 1), epshead=1.0)[0])))
+    q0_2d_coarse = float(np.real(complex(get_kernel(2).q0_average(geom_2d, (4, 4, 1), epshead=1.0)[0])))
+    deck_2d_unset = dict(deck_3d, sys_dim=2, head_minibz_average=False)
+    deck_2d_ov = dict(deck_2d_unset, vhead=12.0, whead_0freq=1.0)
+    v_2d_full = coulomb_table(deck_2d_ov, wfn_2d, qpts, miller)
+    v_2d_coarse = coulomb_table(deck_2d_ov, wfn_2d, qpts, miller, kgrid=(4, 4, 1))
+    np.testing.assert_allclose(v_2d_coarse[0, 0], v_2d_full[0, 0] * (q0_2d_coarse / q0_2d_full), rtol=1e-13)
+    v_2d_unset_c = coulomb_table(deck_2d_unset, wfn_2d, qpts, miller, kgrid=(4, 4, 1))
+    v_2d_parity = coulomb_table(dict(deck_2d_unset, vhead=q0_2d_full, whead_0freq=1.0), wfn_2d, qpts, miller, kgrid=(4, 4, 1))
+    np.testing.assert_allclose(v_2d_parity, v_2d_unset_c, rtol=1e-13, atol=1e-15)
 
 
 def test_virtual_band_sketch_exactness_and_ibz_invariance():
@@ -1504,3 +1546,239 @@ def test_ibz_sharded_reader_zero_wfn_rereads_and_context_metadata(monkeypatch, t
     o_k = ro._load_sketched_sharded_gpu(wfn_col, 0, nb_s, "full_bz", nk_s, 7, s_vir_t, four, "k")
     for ki in range(nk_s):
         np.testing.assert_allclose(o_k[ki], ref_sk[ki], atol=1e-13, rtol=1e-13)
+
+
+def test_w20_centroid_hardening_guards_stash_sharding_and_cache_release(monkeypatch, tmp_path):
+    """Verify Wave 20 centroid hardening:
+      1. Virtual-sketch safety guards (``right_rel[0] > l_top`` and pair-space rank collapse ``< 4 * n_points``)
+         in both ``prepare_refine_context`` and ``refine_policy`` (plus ``sym`` passed into ``refine_policy``).
+      2. Subset ``preloaded_psi`` stash reuse across ``downsample_k=True`` and ``process_count() > 1``, plus
+         direct ``PartitionSpec(axes, None, None, None)`` ``all_to_all`` resharding in ``target_kind='k'``.
+      3. Multi-process ``_choose_shard_mode`` enables ``'k'`` sharding when ``jax.process_count() > 1``.
+      4. ``release_refine_caches()`` / ``RefineContext.release()``, ``_resident()`` clearing ``_RESIDENT_K``,
+         and ``project_probes(..., keep_padded=True/False)`` avoiding full replication.
+    """
+    import logging
+    import shutil
+    import jax
+    import symmetry_maps
+    from gw.gw_config import read_lorrax_input
+    from tests.hsuite import chain
+    from wfn_loader import WfnLoader
+    from centroid import refine_descent as rd
+    from centroid import refine_objective as ro
+    from centroid import refine_probes as rp
+    from centroid import refine_stage as rs
+
+    four = _mesh((2, 2))
+    h2_dir = tmp_path / "h2_w20"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "hsuite" / "fixture", h2_dir)
+    chain.ensure_auto_refine_deck(h2_dir)
+    deck_h2 = read_lorrax_input(str(h2_dir / "gnppm.in"))
+    wfn_h2 = WfnLoader(str(h2_dir / "WFN.h5"))
+    wfn_h2.adopt_mesh(four)
+    sym_h2 = wfn_h2.symmetry()
+    fft_h2 = tuple(int(v) for v in wfn_h2.fft_grid)
+    _, Rinv, tau = symmetry_maps.recover_atomic_space_group(
+        np.asarray(wfn_h2.avec), np.asarray(wfn_h2.atom_crys), np.asarray(wfn_h2.atom_types))
+    args = SimpleNamespace(
+        density_mode="scalar", refine="auto", refine_probes=8, refine_iterations=10,
+        seed=42, fit_window=None, sigma_ncond=2, tolerance=5.0,
+    )
+    orig_sk = rs._build_virtual_sketch
+    log = logging.getLogger("test_w20_hardening")
+
+    # (1a) Virtual-sketch guards in prepare_refine_context: r0 > l_top AND pair_dim < 4 * n_points
+    with monkeypatch.context() as mp:
+        mp.setattr(rs, "_build_virtual_sketch", lambda nb_h, lt, seed=0: orig_sk(nb_h, lt, target=1, seed=seed))
+        # right=(4, 7) with left=(0, 3), n_occ=3 -> l_top=3 < right_rel[0]=4: MUST skip sketching
+        ctx_gap = rs.prepare_refine_context(
+            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=((0, 3), (4, 7)),
+            deck=deck_h2, mesh=four, log=log,
+        )
+        assert ctx_gap.right_rel == (4, 7)
+        assert ctx_gap.read_psi_G.psi_shape[0] == 7
+        ctx_gap.release()
+
+        # n_k=25, left=(0, 5), right=(0, 7), l_top=5, target=1 -> pair_dim = 25 * 5 * 6 = 750
+        ctx_ok = rs.prepare_refine_context(
+            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=((0, 5), (0, 7)),
+            deck=deck_h2, mesh=four, log=log, n_points=100,
+        )
+        assert ctx_ok.right_rel == (0, 6)
+        ctx_ok.release()
+
+        ctx_rank = rs.prepare_refine_context(
+            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=((0, 5), (0, 7)),
+            deck=deck_h2, mesh=four, log=log, n_points=200,
+        )
+        assert ctx_rank.right_rel == (0, 7)
+        ctx_rank.release()
+
+        # Valence/conduction split right_rel[0] == l_top: n_k=25, left=(0, 3), right=(3, 7), l_top=3, target=1
+        # -> n_r_eff = 1, pair_dim = 25 * 3 * 1 = 75 (NOT 25 * 3 * 4 = 300!)
+        ctx_vc_skip = rs.prepare_refine_context(
+            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=((0, 3), (3, 7)),
+            deck=deck_h2, mesh=four, log=log, n_points=50,
+        )
+        assert ctx_vc_skip.right_rel == (3, 7)
+        ctx_vc_skip.release()
+
+        ctx_vc_ok = rs.prepare_refine_context(
+            args, wfn_h2, sym_h2, fft_h2, group=(Rinv, tau), windows=((0, 3), (3, 7)),
+            deck=deck_h2, mesh=four, log=log, n_points=18,
+        )
+        assert ctx_vc_ok.right_rel == (3, 4)
+        ctx_vc_ok.release()
+
+    # (1b) refine_policy uses sym for _choose_refine_kgrid and honors both virtual-sketch guards
+    wfn_pol = SimpleNamespace(
+        occs=np.repeat([[1.0] * 16 + [0.0] * 584], 18 * 12, axis=0),
+        kgrid=(18, 12, 1), shift=(0.0, 0.0, 0.0),
+        kvecs=lambda k: np.array(list(np.ndindex(18, 12, 1)), dtype=np.float64) / np.array([18.0, 12.0, 1.0]),
+        nspinor=1, ngkmax=2000,
+    )
+    shear = np.array([[1, 2, 0], [0, 1, 0], [0, 0, 1]], dtype=np.int64)
+    sym_veto = SimpleNamespace(sym_mats_k=np.stack([np.eye(3, dtype=np.int64), shear]))
+    seen_est: list[dict] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(rs, "preflight", lambda *a, **k: None)
+        mp.setattr(rs, "_device_limit", lambda deck: 80e9)
+        orig_est = rs.device_bytes_estimate
+
+        def _spy_est(**kw):
+            seen_est.append(kw)
+            return orig_est(**kw)
+
+        mp.setattr(rs, "device_bytes_estimate", _spy_est)
+        # With sym_veto: (18, 12, 1) cannot downsample -> n_k = 216 (not 12!)
+        rs.refine_policy(args, wfn_pol, {"sys_dim": 3}, ((0, 16), (0, 600)), (24, 24, 24),
+                         (None, None), 500, four, strict=False, sym=sym_veto)
+        assert seen_est[-1]["n_k"] == 216 and seen_est[-1]["n_band"] == 16 + rs.VIRTUAL_SKETCH_TARGET
+        # r0 > l_top in refine_policy disables sketching in memory estimate (n_band stays 600)
+        rs.refine_policy(args, wfn_pol, {"sys_dim": 3}, ((0, 16), (20, 600)), (24, 24, 24),
+                         (None, None), 500, four, strict=False, sym=sym_veto)
+        assert seen_est[-1]["n_band"] == 600 and seen_est[-1]["n_right"] == 580
+        # Gamma-only rank collapse: n_k=1, n_l=16, l_top+256=272 -> 4352 < 4*2000=8000 -> no sketch (n_band=600)
+        wfn_gam = SimpleNamespace(
+            occs=np.array([[1.0] * 16 + [0.0] * 584]), kgrid=(1, 1, 1), shift=(0.0, 0.0, 0.0),
+            kvecs=lambda k: np.zeros((1, 3)), nspinor=1, ngkmax=2000,
+        )
+        rs.refine_policy(args, wfn_gam, {"sys_dim": 3}, ((0, 16), (0, 600)), (24, 24, 24),
+                         (None, None), 2000, four, strict=False)
+        assert seen_est[-1]["n_band"] == 600 and seen_est[-1]["n_right"] == 600
+        # Valence/conduction split right_rel[0] == l_top on Gamma-only: n_r_eff = 256 -> pair_dim = 4096 (not 4352)
+        rs.refine_policy(args, wfn_gam, {"sys_dim": 3}, ((0, 16), (16, 600)), (24, 24, 24),
+                         (None, None), 1050, four, strict=False)
+        assert seen_est[-1]["n_band"] == 600 and seen_est[-1]["n_right"] == 584
+        rs.refine_policy(args, wfn_gam, {"sys_dim": 3}, ((0, 16), (16, 600)), (24, 24, 24),
+                         (None, None), 1000, four, strict=False)
+        assert seen_est[-1]["n_band"] == 16 + rs.VIRTUAL_SKETCH_TARGET and seen_est[-1]["n_right"] == rs.VIRTUAL_SKETCH_TARGET
+
+    # (2) Subset preloaded_psi stash reuse across full/ng/k, multi-k-chunk, and simulated process_count() > 1
+    rng = np.random.default_rng(123)
+    n_par, nb_tot, ns_t, ng_t = 6, 12, 2, 15
+    psi_all = rng.standard_normal((n_par, nb_tot, ns_t, ng_t)) + 1j * rng.standard_normal((n_par, nb_tot, ns_t, ng_t))
+    parents_raw = np.array([0, 2, 5, 7, 11, 13], dtype=np.int64)
+
+    def _make_stash():
+        # 2 k-chunks (0..3, 3..6) x 2 band-chunks (0..8, 8..12) sharded across 4 devices on axis 1
+        chunks = []
+        shards = {}
+        for c0, c1 in ((0, 3), (3, 6)):
+            for lo, hi in ((0, 8), (8, 12)):
+                nb_c = hi - lo
+                nb_loc = nb_c // 4
+                b_sl = tuple((d * nb_loc, (d + 1) * nb_loc) for d in range(4))
+                parts = [np.ascontiguousarray(psi_all[c0:c1, lo + bs:lo + be]) for bs, be in b_sl]
+                chunks.append((c0, c1, lo, hi, b_sl, nb_c))
+                shards[(c0, lo)] = parts
+        return dict(parents=parents_raw.copy(), union_lo=0, union_hi=nb_tot,
+                    nspinor=ns_t, ngkmax=ng_t, chunks=chunks, shards=shards)
+
+    sub_slots = np.array([1, 3, 5], dtype=np.int64)
+    want_sub = psi_all[sub_slots, 2:10]
+    # full at P=1 and simulated P=2
+    got_f1 = ro._reshard_stash_to_local_host(_make_stash(), 2, 10, four, "full", parent_slots=sub_slots)
+    np.testing.assert_allclose(got_f1, want_sub, atol=1e-14, rtol=1e-14)
+    with monkeypatch.context() as mp:
+        mp.setattr(jax, "process_count", lambda: 2)
+        got_f2 = ro._reshard_stash_to_local_host(_make_stash(), 2, 10, four, "full", parent_slots=sub_slots)
+    np.testing.assert_allclose(got_f2, want_sub, atol=1e-14, rtol=1e-14)
+    # ng with subset parents
+    got_ng, g0, g1 = ro._reshard_stash_to_local_host(_make_stash(), 2, 10, four, "ng", parent_slots=sub_slots)
+    np.testing.assert_allclose(got_ng, want_sub[:, :, :, g0:g1], atol=1e-14, rtol=1e-14)
+    # k with both full (multi-k-chunk bins routing) and subset parents -> direct all_to_all (no replication!)
+    got_k_all = ro._reshard_stash_to_local_host(_make_stash(), 2, 10, four, "k")
+    for ki in range(n_par):
+        np.testing.assert_allclose(got_k_all[ki], psi_all[ki, 2:10], atol=1e-14, rtol=1e-14)
+    got_k_sub = ro._reshard_stash_to_local_host(_make_stash(), 2, 10, four, "k", parent_slots=sub_slots)
+    for ki in range(len(sub_slots)):
+        np.testing.assert_allclose(got_k_sub[ki], want_sub[ki], atol=1e-14, rtol=1e-14)
+    assert ("k_sharded", four) in ro._STASH_RESHARD_CACHE
+
+    # _make_sharded_ibz_reader reuses subset stash with ZERO WFN reads at both P=1 and simulated P=2
+    class _ForbidReadWfn:
+        nspinor, ngkmax = ns_t, ng_t
+
+        def load_process_local(self, **kw):
+            raise AssertionError(f"stash should avoid WFN read: {kw}")
+
+        def load(self, **kw):
+            raise AssertionError(f"stash should avoid collective WFN read: {kw}")
+
+    tbl_sub = SimpleNamespace(nk_ibz=3, parent_k=np.array([0, 1, 2], dtype=np.int32))
+    dummy_m = np.zeros((3, ng_t, 3), dtype=np.int32)
+    dummy_l = np.ones((3, ng_t), dtype=bool)
+    dummy_k = np.zeros((3, 3), dtype=np.float64)
+    for pc in (1, 2):
+        with monkeypatch.context() as mp:
+            mp.setattr(jax, "process_count", lambda pc=pc: pc)
+            psi_r, reader = rs._make_sharded_ibz_reader(
+                _ForbidReadWfn(), np.array([2, 7, 13], dtype=np.int64), tbl_sub, 2, 10,
+                dummy_m, dummy_l, dummy_k, four, preloaded_psi=_make_stash())
+        np.testing.assert_allclose(psi_r, want_sub, atol=1e-14, rtol=1e-14)
+        np.testing.assert_allclose(reader(1), want_sub[1], atol=1e-14, rtol=1e-14)
+
+    # (3) _choose_shard_mode multi-process k-sharding
+    bud_80 = int(70.4e9)
+    with monkeypatch.context() as mp:
+        mp.setattr(jax, "process_count", lambda: 4)
+        assert ro._choose_shard_mode("auto", 4, 9, 9, 5 << 30, bud_80) == "k"
+        assert ro._choose_shard_mode("auto", 4, 8, 8, 1 << 20, bud_80) == "q"
+        assert ro._choose_shard_mode("q", 4, 9, 9, 5 << 30, bud_80) == "q"
+
+    # (4) project_probes keep_padded=True/False sharding, _resident clearing _RESIDENT_K, and release_refine_caches()
+    s = _system()
+    probe_miller, _ = complete_probes()
+    flat = np.ravel_multi_index((probe_miller % np.array(BOX)).T, BOX)
+    sqrt_v = np.sqrt(np.stack(s.vq)[:5, flat])
+    xi_5 = rp.draw_probes(sqrt_v, n_random=7, n_det=1, seed=11)
+    want_5 = brute_couplings(xi_5, probe_miller, list(range(5)))
+    prob_5 = _problem(None, list(range(5)))
+    ro.release_refine_caches()
+    c_pad = rp.project_probes(prob_5, s.kpts[:5], probe_miller, xi_5, fft_grid=BOX, mesh=four, keep_padded=True)
+    assert c_pad.shape[0] == 8 and not c_pad.sharding.is_fully_replicated
+    assert len(ro._RESIDENT_K) == 1
+    c_trim = rp.project_probes(prob_5, s.kpts[:5], probe_miller, xi_5, fft_grid=BOX, mesh=four, keep_padded=False)
+    assert c_trim.shape == want_5.shape and not c_trim.sharding.is_fully_replicated
+    np.testing.assert_allclose(np.asarray(c_trim), want_5, atol=1e-12 * np.abs(want_5).max())
+    rows = _general_rows(n_points=18, seed=3)
+    v_pad = ro.value_and_grad(prob_5._replace(couplings=c_pad), rows, FINE, mesh=four, shard_mode="q", ibz=False)
+    # _resident() promoted _RESIDENT_K into _RESIDENT and cleared _RESIDENT_K so both never coexist!
+    assert len(ro._RESIDENT) == 1 and len(ro._RESIDENT_K) == 0
+    v_ref = ro.value_and_grad(prob_5._replace(couplings=want_5), rows, FINE, mesh=four, shard_mode="q", ibz=False)
+    assert abs(v_pad.value - v_ref.value) < 1e-13 * max(1.0, abs(v_ref.value))
+    np.testing.assert_allclose(v_pad.grad, v_ref.grad, rtol=1e-12, atol=1e-12 * np.abs(v_ref.grad).max())
+
+    # Populate descent cache too, then verify release_refine_caches() clears ALL 18 module caches
+    rd._DEVICE_LBFGS_CACHE[("sentinel",)] = True
+    ro.release_refine_caches()
+    for cache in (
+        ro._RESIDENT, ro._RESIDENT_K, ro._IBZ_PSI_CACHE, ro._UB_CACHE, ro._KCONV_CACHE,
+        ro._Q_SIDE, ro._IBZ_Q_CACHE, ro._IBZ_PERM_CACHE, ro._IBZ_TBL_CACHE, ro._PROGRAMS,
+        ro._BAND_CAPS_PROGRAMS, ro._SKETCH_LOAD_CACHE, ro._STASH_RESHARD_CACHE,
+        rp._PROBE_C_CACHE, rp._PROBE_TBL_CACHE, rp._KERNEL, rp._SLICE_Q_CACHE,
+        rd._DEVICE_LBFGS_CACHE,
+    ):
+        assert len(cache) == 0

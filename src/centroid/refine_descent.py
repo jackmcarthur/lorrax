@@ -42,6 +42,11 @@ _NEIGHBOURS_NP = np.array(
 _DEVICE_LBFGS_CACHE: dict = {}      # 1-slot cached jitted GPU-resident L-BFGS program
 
 
+def release_descent_caches() -> None:
+    """Release compiled GPU-resident L-BFGS programs cached by :mod:`centroid.refine_descent`."""
+    _DEVICE_LBFGS_CACHE.clear()
+
+
 class RefineResult(NamedTuple):
     rows: np.ndarray                    # (N, 3) int64 on ``lattice``; row i is the moved row i of the input
     lattice: tuple[int, int, int]
@@ -186,7 +191,7 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     stop : ``(window, rel)``: stop at accepted iterate ``i >= window`` when ``J[i - window] - J[i] < rel J[i - window]``.
     accept_cap : keep the last accepted iterate when the cap comes first (``--refine auto``) instead of refusing.
 
-    Uses ``log(J)`` scaling when ``J(x0) > 0`` (with ``stop`` checked on raw ``J``) and safeguarded cubic strong-Wolfe
+    Uses ``log(J)`` scaling when ``J(x0) > 0`` (with ``stop`` checked on raw ``J``) and safeguarded cubic weak-Wolfe
     line search.  Refuses ``GATE centroid_orbit_closure``, ``GATE refine_point_count``, and ``GATE refine_not_converged``.
     """
     from symmetry_maps import snap_representatives_to_lattice

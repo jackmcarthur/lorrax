@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import os
+import sys
 from typing import Callable, NamedTuple
 
 import numpy as np
@@ -3208,7 +3209,7 @@ def _choose_shard_mode(shard_mode_req: str, n_dev: int, n_q: int, nk: int, psi_b
         return shard_mode_req
     fits_psi = psi_bytes <= int(_PSI_G_HBM_FRACTION * budget)
     want_shard = (not (n_q >= n_dev and fits_psi)) or (
-        jax.process_count() == 1 and nk >= n_dev and psi_bytes >= _K_SHARD_NVLINK_MIN_BYTES
+        nk >= n_dev and psi_bytes >= _K_SHARD_NVLINK_MIN_BYTES
     )
     return "k" if want_shard else "q"
 
@@ -3358,6 +3359,24 @@ def _psi_shape_cached(problem: RefineProblem) -> tuple[int, int, int]:
 
 _STASH_RESHARD_CACHE: dict = {}
 _SKETCH_LOAD_CACHE: dict = {}
+
+
+def release_refine_caches() -> None:
+    """Release all module-level GPU/host refinement caches (objective, probes, and descent)."""
+    for cache in (
+        _RESIDENT, _RESIDENT_K, _IBZ_PSI_CACHE, _UB_CACHE, _UB_BUILD_KERNELS,
+        _KCONV_CACHE, _Q_SIDE, _IBZ_Q_CACHE, _IBZ_PERM_CACHE, _IBZ_TBL_CACHE,
+        _PSI_SHAPE_CACHE, _PROGRAMS, _BAND_CAPS_PROGRAMS,
+        _SKETCH_LOAD_CACHE, _STASH_RESHARD_CACHE,
+    ):
+        cache.clear()
+    pkg = __package__ or "centroid"
+    rp = sys.modules.get(f"{pkg}.refine_probes")
+    if rp is not None and hasattr(rp, "release_probe_caches"):
+        rp.release_probe_caches()
+    rd = sys.modules.get(f"{pkg}.refine_descent")
+    if rd is not None and hasattr(rd, "release_descent_caches"):
+        rd.release_descent_caches()
 
 
 def _get_exact_reshard_fn(mesh, mode: str, nk_logical: int, nb_p: int, nb_log: int,
@@ -3534,53 +3553,87 @@ def _load_sketched_sharded_gpu(wfn, h0: int, h1: int, k_spec, nk_logical: int,
     return (out, g_lo, g_hi) if mode == "ng" else out
 
 
-def _reshard_stash_to_local_host(stash: dict, h0: int, h1: int, mesh, target_kind: str):
-    """Redistribute a band-sharded ``sampling_metric`` host stash into process-local ``k`` or ``ng`` host slices.
+def _reshard_stash_to_local_host(stash: dict, h0: int, h1: int, mesh, target_kind: str, *,
+                                  parent_slots=None):
+    """Redistribute a band-sharded ``sampling_metric`` host stash into process-local ``full``, ``k``, or ``ng`` slices.
 
-    Eliminates redundant WFN re-reads between ``_resolve_weight`` and ``prepare_refine_context`` while
-    keeping peak host RAM strictly ``O(WFN / P)`` on multi-process runs.
+    Supports selecting an arbitrary parent subset/order via ``parent_slots`` (e.g. under ``downsample_k=True``)
+    and keeps peak HBM/host RAM strictly ``O(WFN / P)`` on multi-process runs without replicating ``k``-sharded chunks.
     """
     n_parents = int(len(stash["parents"]))
+    slots = (np.arange(n_parents, dtype=np.int64) if parent_slots is None
+             else np.asarray(parent_slots, dtype=np.int64).reshape(-1))
+    n_out = int(slots.size)
     ns = int(stash["nspinor"])
     ng = int(stash["ngkmax"])
     nb_hull = int(h1) - int(h0)
     axes = tuple(mesh.axis_names)
     n_dev = int(mesh.devices.size)
-    band_sh = NamedSharding(mesh, PartitionSpec(None, axes, None, None))
+    band_spec = PartitionSpec(None, axes, None, None) if n_dev > 1 else PartitionSpec()
+    band_sh = NamedSharding(mesh, band_spec)
     chunks = stash["chunks"]
     shards_map = stash["shards"]
 
+    def _chunk_sel(c0: int, c1: int):
+        mask = (slots >= c0) & (slots < c1)
+        dst_idxs = np.flatnonzero(mask)
+        src_rel = (slots[dst_idxs] - c0).astype(np.int64)
+        return dst_idxs, src_rel
+
     if target_kind == "full":
-        out = np.zeros((n_parents, nb_hull, ns, ng), dtype=np.complex128)
+        out = np.zeros((n_out, nb_hull, ns, ng), dtype=np.complex128)
+        reshard_fn = None
+        if jax.process_count() > 1:
+            rep_sh = NamedSharding(mesh, PartitionSpec())
+            rkey = ("full_rep", mesh)
+            reshard_fn = _STASH_RESHARD_CACHE.get(rkey)
+            if reshard_fn is None:
+                if len(_STASH_RESHARD_CACHE) >= 8:
+                    _STASH_RESHARD_CACHE.clear()
+                reshard_fn = jax.jit(lambda x: x, out_shardings=rep_sh)
+                _STASH_RESHARD_CACHE[rkey] = reshard_fn
         for c0, c1, lo, hi, b_sl, _ in chunks:
             b_clip0 = max(lo, int(h0))
             b_clip1 = min(hi, int(h1))
-            if b_clip1 <= b_clip0:
-                shards_map.pop((c0, lo), None)
+            local_parts = shards_map.pop((c0, lo), None)
+            dst_idxs, src_rel = _chunk_sel(c0, c1)
+            if local_parts is None or b_clip1 <= b_clip0 or dst_idxs.size == 0:
                 continue
-            local_parts = shards_map.pop((c0, lo))
-            for arr, (bs, be) in zip(local_parts, b_sl):
-                g_lo = lo + bs
-                g_hi = min(lo + be, hi)
-                ov0 = max(g_lo, b_clip0)
-                ov1 = min(g_hi, b_clip1)
-                if ov1 > ov0:
-                    out[c0:c1, ov0 - h0:ov1 - h0] = arr[:, ov0 - g_lo:ov1 - g_lo]
+            if reshard_fn is None:
+                for arr, (bs, be) in zip(local_parts, b_sl):
+                    g_lo_b = lo + bs
+                    g_hi_b = min(lo + be, hi)
+                    ov0 = max(g_lo_b, b_clip0)
+                    ov1 = min(g_hi_b, b_clip1)
+                    if ov1 > ov0:
+                        out[dst_idxs, ov0 - h0:ov1 - h0] = arr[src_rel, ov0 - g_lo_b:ov1 - g_lo_b]
+            else:
+                parts_sel = [np.ascontiguousarray(p[src_rel]) for p in local_parts]
+                loc_cat = parts_sel[0] if len(parts_sel) == 1 else np.concatenate(parts_sel, axis=1)
+                arr_b = jax.make_array_from_process_local_data(band_sh, loc_cat)
+                arr_r = reshard_fn(arr_b)
+                arr_b.delete()
+                host_chunk = np.asarray(arr_r.addressable_data(0))
+                out[dst_idxs, b_clip0 - h0:b_clip1 - h0] = host_chunk[:, b_clip0 - lo:b_clip1 - lo]
+                arr_r.delete()
         return out
 
     if target_kind == "ng":
         ng_pad = -(-ng // n_dev) * n_dev
         ng_loc = ng_pad // n_dev
-        target_sh = NamedSharding(mesh, PartitionSpec(None, None, None, axes))
+        target_sh = NamedSharding(mesh, PartitionSpec(None, None, None, axes) if n_dev > 1 else PartitionSpec())
         local_ords = sorted(i for i, d in enumerate(mesh.devices.flat) if d.process_index == jax.process_index())
+        if not local_ords:
+            local_ords = [0]
         g_lo = local_ords[0] * ng_loc
         g_hi = min(ng, (local_ords[-1] + 1) * ng_loc)
-        out = np.zeros((n_parents, nb_hull, ns, max(0, g_hi - g_lo)), dtype=np.complex128)
+        out = np.zeros((n_out, nb_hull, ns, max(0, g_hi - g_lo)), dtype=np.complex128)
         gpad = ng_pad - ng
         rkey = ("ng", mesh, gpad)
         reshard_fn = _STASH_RESHARD_CACHE.get(rkey)
         if reshard_fn is None:
-            _STASH_RESHARD_CACHE.clear()
+            if len(_STASH_RESHARD_CACHE) >= 8:
+                _STASH_RESHARD_CACHE.clear()
             reshard_fn = jax.jit(
                 lambda x: x if gpad == 0 else jnp.pad(x, ((0, 0), (0, 0), (0, 0), (0, gpad))),
                 out_shardings=target_sh)
@@ -3588,10 +3641,12 @@ def _reshard_stash_to_local_host(stash: dict, h0: int, h1: int, mesh, target_kin
         for c0, c1, lo, hi, _, _ in chunks:
             b_clip0 = max(lo, int(h0))
             b_clip1 = min(hi, int(h1))
-            local_parts = shards_map.pop((c0, lo))
-            if b_clip1 <= b_clip0:
+            local_parts = shards_map.pop((c0, lo), None)
+            dst_idxs, src_rel = _chunk_sel(c0, c1)
+            if local_parts is None or b_clip1 <= b_clip0 or dst_idxs.size == 0:
                 continue
-            loc_cat = local_parts[0] if len(local_parts) == 1 else np.concatenate(local_parts, axis=1)
+            parts_sel = [np.ascontiguousarray(p[src_rel]) for p in local_parts]
+            loc_cat = parts_sel[0] if len(parts_sel) == 1 else np.concatenate(parts_sel, axis=1)
             arr_b = jax.make_array_from_process_local_data(band_sh, loc_cat)
             arr_g = reshard_fn(arr_b)
             arr_b.delete()
@@ -3601,40 +3656,78 @@ def _reshard_stash_to_local_host(stash: dict, h0: int, h1: int, mesh, target_kin
                 s1 = min(ng, ng_pad if s_idx.stop is None else int(s_idx.stop))
                 if s1 > s0:
                     host_sh = np.asarray(sh.data)
-                    out[c0:c1, b_clip0 - h0:b_clip1 - h0, :, s0 - g_lo:s1 - g_lo] = (
+                    out[dst_idxs, b_clip0 - h0:b_clip1 - h0, :, s0 - g_lo:s1 - g_lo] = (
                         host_sh[:, b_clip0 - lo:b_clip1 - lo, :, :s1 - s0])
             arr_g.delete()
         return out, g_lo, g_hi
 
-    # target_kind == "k": redistribute chunk-by-chunk into process-local k dictionary
-    nk_pad = -(-n_parents // n_dev) * n_dev
+    # target_kind == "k": reshard directly to PartitionSpec(axes, None, None, None) via all_to_all (no replication!)
+    if n_out == 0:
+        for c0, _, lo, _, _, _ in chunks:
+            shards_map.pop((c0, lo), None)
+        return {}
+    nk_pad = -(-n_out // n_dev) * n_dev
     nk_loc = nk_pad // n_dev
     local_ords = sorted(i for i, d in enumerate(mesh.devices.flat) if d.process_index == jax.process_index())
-    local_ks = sorted({k for oi in local_ords for k in range(oi * nk_loc, min(n_parents, (oi + 1) * nk_loc))})
+    if not local_ords:
+        local_ords = [0]
+    local_ks = sorted({k for oi in local_ords for k in range(oi * nk_loc, min(n_out, (oi + 1) * nk_loc))})
     k_cache = {ki: np.zeros((nb_hull, ns, ng), dtype=np.complex128) for ki in local_ks}
-    target_sh = NamedSharding(mesh, PartitionSpec(None, None, None, None))
-    rkey = ("k_rep", mesh)
+    rep_spec = PartitionSpec()
+    rep_sh = NamedSharding(mesh, rep_spec)
+    k_spec = PartitionSpec(axes, None, None, None) if n_dev > 1 else rep_spec
+    rkey = ("k_sharded", mesh)
     reshard_fn = _STASH_RESHARD_CACHE.get(rkey)
     if reshard_fn is None:
-        _STASH_RESHARD_CACHE.clear()
-        reshard_fn = jax.jit(lambda x: x, out_shardings=target_sh)
+        if len(_STASH_RESHARD_CACHE) >= 8:
+            _STASH_RESHARD_CACHE.clear()
+        if n_dev <= 1:
+            def _reshard_k_body(x_loc, idx, mask):
+                return jnp.where(mask[:, None, None, None], x_loc[idx], 0)
+        else:
+            def _reshard_k_body(x_loc, idx, mask):
+                y_loc = jnp.where(mask[:, None, None, None], x_loc[idx], 0)
+                return lax.all_to_all(y_loc, axes, split_axis=0, concat_axis=1, tiled=True)
+
+        reshard_fn = jax.jit(shard_map(
+            _reshard_k_body, mesh=mesh, in_specs=(band_spec, rep_spec, rep_spec),
+            out_specs=k_spec, check_vma=False))
         _STASH_RESHARD_CACHE[rkey] = reshard_fn
     for c0, c1, lo, hi, _, _ in chunks:
         b_clip0 = max(lo, int(h0))
         b_clip1 = min(hi, int(h1))
-        local_parts = shards_map.pop((c0, lo))
-        if b_clip1 <= b_clip0:
+        local_parts = shards_map.pop((c0, lo), None)
+        dst_idxs, src_rel = _chunk_sel(c0, c1)
+        if local_parts is None or b_clip1 <= b_clip0 or dst_idxs.size == 0:
             continue
-        loc_cat = local_parts[0] if len(local_parts) == 1 else np.concatenate(local_parts, axis=1)
+        bins: list[list[tuple[int, int]]] = [[] for _ in range(n_dev)]
+        for loc_i, dst_k in enumerate(dst_idxs.tolist()):
+            bins[int(dst_k) // nk_loc].append((int(dst_k), loc_i))
+        per_dev = max(len(b) for b in bins)
+        idx_np = np.zeros(n_dev * per_dev, dtype=np.int32)
+        mask_np = np.zeros(n_dev * per_dev, dtype=bool)
+        for d_ord, b_list in enumerate(bins):
+            base = d_ord * per_dev
+            for j, (_, loc_i) in enumerate(b_list):
+                idx_np[base + j] = loc_i
+                mask_np[base + j] = True
+        parts_sel = [np.ascontiguousarray(p[src_rel]) for p in local_parts]
+        loc_cat = parts_sel[0] if len(parts_sel) == 1 else np.concatenate(parts_sel, axis=1)
         arr_b = jax.make_array_from_process_local_data(band_sh, loc_cat)
-        arr_r = reshard_fn(arr_b)
+        idx_d = device_put_process_local(idx_np, rep_sh)
+        mask_d = device_put_process_local(mask_np, rep_sh)
+        arr_k = reshard_fn(arr_b, idx_d, mask_d)
         arr_b.delete()
-        if any(c0 <= ki < c1 for ki in local_ks):
-            host_chunk = np.asarray(arr_r.addressable_data(0))
-            for ki in local_ks:
-                if c0 <= ki < c1:
-                    k_cache[ki][b_clip0 - h0:b_clip1 - h0] = host_chunk[ki - c0, b_clip0 - lo:b_clip1 - lo]
-        arr_r.delete()
+        idx_d.delete()
+        mask_d.delete()
+        for sh in arr_k.addressable_shards:
+            k_idx = sh.index[0]
+            d_ord = (0 if k_idx.start is None else int(k_idx.start)) // per_dev
+            if bins[d_ord]:
+                host_sh = np.asarray(sh.data)
+                for j, (dst_k, _) in enumerate(bins[d_ord]):
+                    k_cache[dst_k][b_clip0 - h0:b_clip1 - h0] = host_sh[j, b_clip0 - lo:b_clip1 - lo]
+        arr_k.delete()
     return k_cache
 
 
@@ -3673,6 +3766,7 @@ def _resident(problem: RefineProblem, mesh):
         psi_k = _resident_k_psi_cached(problem, mesh, nk_pad)
         if psi_k is not None:
             psi = jax.jit(lambda a: a[:nk], out_shardings=rep)(psi_k)
+            _RESIDENT_K.clear()
         else:
             psi = load_psi_resident(problem.read_psi_G, nk, shape, mesh)
         live_np = np.asarray(problem.live, dtype=bool)
@@ -3737,10 +3831,16 @@ def _q_side(problem: RefineProblem, mesh):
     c = problem.couplings
     # Store c_kf in (nq_pad, nk, B, L, P) layout: [:no]/[no:] are zero-copy leading slices & c @ conj(bb) is 2D GEMM!
     if isinstance(c, jax.Array) and getattr(c.sharding, "mesh", None) == mesh:
-        if ("pad_q_kf_blp", mesh) not in _PROGRAMS:
-            _PROGRAMS["pad_q_kf_blp", mesh] = jax.jit(
-                lambda a, i: jnp.transpose(a[i], (0, 2, 4, 3, 1)), out_shardings=by_q)
-        c_kf = _PROGRAMS["pad_q_kf_blp", mesh](c, device_put_process_local(sel.astype(np.int32), rep))
+        if int(c.shape[0]) == len(sel):
+            if ("tr_q_kf_blp", mesh) not in _PROGRAMS:
+                _PROGRAMS["tr_q_kf_blp", mesh] = jax.jit(
+                    lambda a: jnp.transpose(a, (0, 2, 4, 3, 1)), out_shardings=by_q)
+            c_kf = _PROGRAMS["tr_q_kf_blp", mesh](c)
+        else:
+            if ("pad_q_kf_blp", mesh) not in _PROGRAMS:
+                _PROGRAMS["pad_q_kf_blp", mesh] = jax.jit(
+                    lambda a, i: jnp.transpose(a[i], (0, 2, 4, 3, 1)), out_shardings=by_q)
+            c_kf = _PROGRAMS["pad_q_kf_blp", mesh](c, device_put_process_local(sel.astype(np.int32), rep))
     else:
         c_kf = put(np.transpose(np.asarray(c, np.complex128)[sel], (0, 2, 4, 3, 1)))
     entry = (put(kq_sel), put(kinv_sel),

@@ -773,7 +773,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         from .refine_stage import refine_policy
         ok, reason = refine_policy(
             args, wfn, getattr(args, "sigma_deck", None), prune_band_ranges(args, n_val, n_cond)[:2],
-            fft_grid, (Rinv, tau), _points_hint(args, wfn), mesh, strict=(mode == "coulomb"))
+            fft_grid, (Rinv, tau), _points_hint(args, wfn), mesh, strict=(mode == "coulomb"), sym=sym)
         args.refine = "coulomb" if ok else "none"
         if mode == "auto":
             row("refine", "coulomb (auto)" if ok else f"none (auto): {reason}")
@@ -975,9 +975,12 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
             left, right, _ = prune_band_ranges(args, n_val, n_cond)
             with timing.section("refine"):
                 import inspect
-                ctx_kw = ({"preloaded_psi": psi_stash}
-                          if (psi_stash is not None and "preloaded_psi" in inspect.signature(prepare_refine_context).parameters)
-                          else {})
+                ctx_params = inspect.signature(prepare_refine_context).parameters
+                ctx_kw = {}
+                if psi_stash is not None and "preloaded_psi" in ctx_params:
+                    ctx_kw["preloaded_psi"] = psi_stash
+                if "n_points" in ctx_params:
+                    ctx_kw["n_points"] = int(n_unique)
                 refine_ctx = prepare_refine_context(
                     args, wfn, sym, fft_grid, group=(Rinv, tau),
                     windows=(left, right), deck=getattr(args, "sigma_deck", None),
@@ -1033,6 +1036,9 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         if refine_ctx is not None:
             refine_ctx.release()
             refine_ctx = None
+        if refine:
+            from .refine_objective import release_refine_caches
+            release_refine_caches()
         if prepared_grid is not None:
             prepared_grid.release()
             prepared_grid = None
