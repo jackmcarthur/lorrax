@@ -117,7 +117,7 @@ POINT COUNT RULE
 
 One seed takes some tens of evaluations of the objective $J$ and its gradient, 26 to 139 on the cells measured. `--refine-step` chooses how an evaluation is made.
 
-`face`, the default, works on a sketch of the bands. The left-window bands, the occupied bands and the empty bands are each replaced by random combinations, 32, 32 and 64 of them or more by a rule in the point count, which keep the matrices of the fit right on average. A block with no more bands than its number stays exact, so a small cell is not sketched at all. Each point-by-point matrix is built in tiles over the devices and factored on one of them. Every $\bq$ and every $\bk$ of the grid is evaluated: this step has no symmetry reduction, though the points still move in whole orbits and the written set is closed. The exchange error is estimated once per seed, on the exact bands within 10 eV of the gap and with 8 probes that the points were never moved on ([Centroid selection §6.8](../theory/centroid-selection.md#cs-face-sketch)).
+`face`, the default, works on a sketch of the bands. The left-window bands, the occupied bands and the empty bands are each replaced by random combinations, 32, 32 and 64 of them or more by a rule in the point count, which keep the matrices of the fit right on average. A block with no more bands than its number stays exact, so a small cell is not sketched at all. Each point-by-point matrix is built in tiles over the devices and factored on one of them, or solved across all of them where one cannot hold it ([When memory is short](#refine-memory)). Every $\bq$ and every $\bk$ of the grid is evaluated: this step has no symmetry reduction, though the points still move in whole orbits and the written set is closed. The exchange error is estimated once per seed, on the exact bands within 10 eV of the gap and with 8 probes that the points were never moved on ([Centroid selection §6.8](../theory/centroid-selection.md#cs-face-sketch)).
 
 `kernel` is the earlier step. It works on every band of the two windows, with one $\bq$ per star, and holds whole Gram stacks on every card, which grow as $N_\mu^2 N_k$ ([Centroid selection §6.5](../theory/centroid-selection.md#cs-refine-cost)). Its estimate also covers the deeper left bands. Use it to compare, or where a figure for all left bands is wanted.
 
@@ -136,7 +136,7 @@ The face step writes lines of its own to the run's log, one line each, wrapped h
          oversampling 1.5, grid (56, 56, 192), 6.9 GiB per device against 32.6 allowed
 ```
 
-The `band sketch` line gives each block before and after (`exact` for a block that is kept), who set the sizes (`by the rule`, `from --refine-sketch`, or `by the rule, lowered from 48 to 32 for memory`), the pairs the estimate is made for, and where the bands came from. `read as the bands the weight sweep kept` means the file was read once. `read as band-sharded chunks of the file` and `read as each process the window of its own k` mean that the refinement read it again; when bands of the sweep were declined, the reason follows in parentheses. The `orbitals at the points` line says whether the orbitals are interpolated from grids or summed over their plane waves at every evaluation, which is the route of a cell with fewer than 20000 plane waves per $\bk$.
+The `band sketch` line gives each block before and after (`exact` for a block that is kept), who set the sizes (`by the rule`, `from --refine-sketch`, or `by the rule, lowered from 48 to 32 for memory`), the pairs the estimate is made for, and where the bands came from. `read as the bands the weight sweep kept` means the file was read once. `read as band-sharded chunks of the file` and `read as each process the window of its own k` mean that the refinement read it again; when bands of the sweep were declined, the reason follows in parentheses. The `orbitals at the points` line says whether the orbitals are interpolated from grids or summed over their plane waves at every evaluation, which is the route of a cell with fewer than 20000 plane waves per $\bk$. The present code prints a third line there: `[refine] factorization: by the q owners, one Cholesky and two solves per q: …`, or `by the whole mesh, two LU solves per q (distrib_la solve_lu: …); … q in … groups of at most …` where a matrix does not fit a $\bq$ owner.
 
 After the descent of each seed, the `face step` line gives the evaluations, the seconds of the first (with the compilation and the grids) and of each later one, the two routes taken, and `Gram tiles rebuilt per q` where the kept tiles did not fit a card. Two such lines, from earlier versions of the step at 8748 and at 15309 points:
 
@@ -147,7 +147,7 @@ After the descent of each seed, the `face step` line gives the evaluations, the 
          each; orbitals interpolated; factorization by the q owners; Gram tiles rebuilt per q
 ```
 
-The present code ends this line with the estimates it made and their seconds (`; the estimate once, at the result: …`). The estimate itself is the line that begins `[refine] exchange error by 8 validation probes (not the descent's):`. It gives the RMS and the maximum over $\bk$ and the near-gap left bands, says `near-gap bands only` where the kernel step prints a figure for all left bands, and ends with $J_v$ and $J_x$ of the same fit on the validation probes. The `exchange error` row of the stage and the `start` rows keep their wording on both steps (`estimated from the probes`, `probe estimate`).
+The present code ends this line with the estimates it made and their seconds (`; the estimate once, at the result: …`). The estimate itself is the line that begins `[refine] exchange error by 8 validation probes (not the descent's):`. It gives the RMS and the maximum over $\bk$ and the near-gap left bands, says `near-gap bands only` where the kernel step prints a figure for all left bands, and ends with $J_v$ and $J_x$ of the same fit on the validation probes. The `exchange error` row of the stage and the `start` rows name the probes of the estimate: `estimated with 8 validation probes` and `(8 validation probes)` on the face step, `estimated from the probes` and `(probe estimate)` on the kernel step.
 
 ### Time against the fit {: #refine-time }
 
@@ -167,9 +167,9 @@ On CrI₃ the stage is 1.06 to 1.23 times the fit over a sevenfold range of coun
 
 Before any point is selected, the stage estimates its peak memory per card and compares it with 85 % of a card: `memory_per_device_gb` of the input file when it is set, otherwise the smallest card of the run.
 
-When the sketch of the rule does not fit, its sizes are lowered in steps of 16, never below 32, 32 and 64, and the `band sketch` line reads `sizes 32,32,64 by the rule, lowered from 48 to 32 for memory`. Nothing needs doing: the run goes on with fewer combinations per point than the rule asks. On CrI₃ with four 80 GB cards this happened at 13122, 15309 and 17496 points. The first two descents ran to their stop rule, with estimates of 0.15 and 0.14 meV that were not checked against a reference.
+When the sketch of the rule does not fit, its sizes are lowered in steps of 16, never below 32, 32 and 64 nor below 1.5 pairs of bands per point ($3K^2N_k \ge 1.5\,N_\mu$), and the `band sketch` line reads `sizes 32,32,64 by the rule, lowered from 48 to 32 for memory` and gives the pairs per point of the run. Nothing needs doing: the run goes on with fewer combinations per point than the rule asks. On CrI₃ with four 80 GB cards this happened at 13122, 15309 and 17496 points (2.1, 1.8 and 1.6 pairs per point). The first two descents ran to their stop rule, with estimates of 0.15 and 0.14 meV that were not checked against a reference.
 
-When 32, 32 and 64 do not fit either, `--refine auto` writes the unrefined selection (at the count for unrefined points when the count is `auto`), and the `refinement` row of `kmeans.out` begins `none (auto): about … GB per card for … points on … k with the face step`. `--refine coulomb` refuses with the same text (`GATE refine_memory`). The remedies are the ones the message names: fewer points, more devices, or `--refine none`. More devices divide the tiles of the matrices and the $\bq$ that each device owns, but the matrix of one $\bq$ must still fit one card with its factor, about 24600 points on an 80 GB A100, whose limit reads 77.7 GB (`GATE refine_face_route` beyond). Sizes named with `--refine-sketch` are never lowered: the run declines or refuses at the named sizes.
+When the smallest sizes allowed do not fit either, `--refine auto` writes the unrefined selection (at the count for unrefined points when the count is `auto`), and the `refinement` row of `kmeans.out` begins `none (auto): about … GB per card for … points on … k with the face step`. `--refine coulomb` refuses with the same text (`GATE refine_memory`). The remedies are the ones the message names: fewer points, more devices, or `--refine none`. More devices divide the tiles of the matrices and the $\bq$ that each device owns. A matrix of one $\bq$ that does not fit one card with its factor and working copies, from about 24600 points on an 80 GB A100 (whose limit reads 77.7 GB), stays spread over the devices, and the distributed LU solve of the linear-algebra service solves there at about four times the factorization work ([`--refine-face-route`](#-refine-face-route)); that route has not run on GPUs. What every card holds on either route is the values of the band pairs at the points, which grow as $N_k K_L K_R N_\mu$ and decide the count that fits. Sizes named with `--refine-sketch` are never lowered: the run declines or refuses at the named sizes.
 
 Each process also holds the mixed bands on its host from the weight stage to the end of the refinement. The processes of the CrI₃ runs peaked at 10 to 20 GB of host memory.
 
@@ -216,6 +216,8 @@ Each line below is one calculation. Open it to see the input file and the comman
 
     With nothing else on the command line the count is `auto` at 5 meV and the refinement is `auto`. Here the run qualifies (the charge channel of a spinor input file, an insulator on the full $2\times2\times2$ grid), so the points start from k-means on the occupied charge density and are refined in whole orbits of the crystal's 48 operations, down the Coulomb-weighted fit error $J$ of [Centroid selection §6](../theory/centroid-selection.md#cs-refine). The set has 5 orbits, fewer than 12, so up to ten k-means seeds are tried, until one meets the tolerance. The refinement needs `-i`: its kernel is the one the GW run builds from the same input file, and the three keys above are the least it needs. The run prints
 
+    <!-- TODO (owner): replace the block below, and the figures of the two paragraphs after it, with the log of a real run of this recipe on the present code. The rows were assembled from earlier runs; only the wording of the two estimate rows (validation probes) follows the present code. -->
+
     ```text
     [2/3] Weighted k-means
           target         240 candidates = 5 orbit representatives x 48 operations
@@ -226,11 +228,11 @@ Each line below is one calculation. Open it to see the input file and the comman
           => 10 starts of about 240 grid points after orbit unfold and FFT snap  3.6 s
     [3/3] Coulomb refinement
           start 1        seed 0, 240 points: J 1.0093e-03 -> 2.4781e-06; exchange error near the
-                         gap 2.63 meV (probe estimate)
+                         gap 2.63 meV (8 validation probes)
           J              1.0093e-03 -> 2.4781e-06 in 47 evaluations, lattice (483840, 483840,
                          483840)
           exchange error 2.63 meV rms (max 4.51) over k and the 8 bands within 10 eV of the gap,
-                         estimated from the probes; 5 meV asked
+                         estimated with 8 validation probes; 5 meV asked
           => 240 centroids written to centroids_frac_240.txt closed under the crystal's symmetries
     ```
 
@@ -392,7 +394,7 @@ Left out, the face step descends on 4 and the kernel step on 16. The estimate of
 {: .kw-details }
 
 ### `--refine-stop-at` {: .kw data-type="float" data-default="0 (off)" }
-End the descent of a seed at the first accepted iterate whose estimated exchange error near the gap is at or below this fraction of `--tolerance`, for example `0.8`; the log then reads `stopped by: tolerance`. `0` descends until $J$ stalls.
+End the descent of a seed at the first checked iterate whose estimated exchange error near the gap is at or below this fraction of `--tolerance`, for example `0.8`; the log then reads `stopped by: tolerance`. `0` descends until $J$ stalls.
 
 The face step reads the estimate at every fifth accepted iterate, the kernel step at every one. Measured on the kernel step, fifteen cells, 5 meV asked: with `0.8` the descents take 1015 evaluations instead of 1707 and the exact near-gap error has median 3.61 meV instead of 2.27, with no further cell above 5 ([Centroid selection §6.14](../theory/centroid-selection.md#cs-face-stop)).
 {: .kw-details }
@@ -402,13 +404,13 @@ The face step reads the estimate at every fifth accepted iterate, the kernel ste
 ### `--refine-sketch` {: .kw data-type="L,O,V" data-default="the rule" }
 Numbers of random combinations that stand for the left-window bands, the occupied right-window bands and the empty right-window bands on the face step, in place of the rule. `0` keeps a block exact, and `0,0,0` is the problem on every band.
 
-The rule is $K, K, 2K$ with $K$ the smallest multiple of 16, at least 32, such that $3K^2 N_k \ge 4 N_\mu$, lowered for memory ([When memory is short](#refine-memory)). Named sizes are never lowered. Refuses with `--refine-step kernel`.
+The rule is $K, K, 2K$ with $K$ the smallest multiple of 16, at least 32, such that $3K^2 N_k \ge 4 N_\mu$, lowered for memory but never below $3K^2 N_k \ge 1.5\,N_\mu$ ([When memory is short](#refine-memory)). Named sizes are never lowered. Refuses with `--refine-step kernel`.
 {: .kw-details }
 
 ### `--refine-face-route` {: .kw data-type="enum" data-default="auto" }
-Where the face step factors the matrix of each $\bq$. `auto` and `owners` factor it on the device that owns the $\bq$. `mesh` factors it over all devices (cuSOLVERMp).
+Where the face step solves with the matrix of each $\bq$. `owners` moves whole matrices to the devices that own the $\bq$, one Cholesky factorization each. `mesh` leaves the matrices spread over all devices and runs the distributed LU solve of the linear-algebra service twice per $\bq$, about four times the factorization work. `auto` takes the owners whenever a matrix fits one with its factor and working copies, and the mesh only when it does not.
 
-Leave it at `auto`. On its first GPU runs `mesh` was right at 2187 points and wrong from 4374 points up; a run that gets an impossible objective from it refuses (`GATE refine_face_value`). Refuses with `--refine-step kernel`.
+Leave it at `auto`. `mesh` has not run on GPUs yet; on CPU, with a stand-in for the library, it reproduces the owners' numbers. A run that gets an impossible objective from either route refuses (`GATE refine_face_value`). A device mesh without a distributed LU solve (a CPU build without ScaLAPACK) has the owners only, and `mesh` refuses there (`GATE refine_face_route`). The earlier whole-mesh factorization (cuSOLVERMp potrf), right at 2187 points and wrong from 4374 points up, is removed. Refuses with `--refine-step kernel`.
 {: .kw-details }
 
 `auto` `owners` `mesh`
@@ -463,10 +465,10 @@ The GW run hashes the table's contents. A new table, even with the same count, i
     - No `n_centroids` on the command line, or one that is neither a positive integer nor `auto`.
     - `auto` with `--density-mode current` (also when `n_centroids` is left out) or with an explicit `--sketch-rows`; a negative `--semicore-bands`; a `--tolerance` outside 1 to 10 meV.
     - `--start density` with `--density-mode current`; `--starts` above 1 with `--refine none` or `--start pool`; a negative `--starts`.
-    - `--refine coulomb` with a bispinor input file (`GATE refine_bispinor`), with a memory estimate above 85 % of a card (`GATE refine_memory`; on the face step after its sketch was lowered to 32, 32 and 64), without `-i`, with `sys_dim` other than 2 or 3, with `use_bgw_vcoul`, with an `mc_average_placement` other than `off` or a `bgw_metal_q0_treatment` other than `exact` (`GATE refine_coulomb_settings`); on the current channel (`GATE refine_density_mode`); with smeared or $\bk$-dependent occupations (`GATE refine_occupations`); or on a WFN whose $\bk$ points are not each node of the regular grid once (`GATE refine_wfn_kgrid`).
+    - `--refine coulomb` with a bispinor input file (`GATE refine_bispinor`), with a memory estimate above 85 % of a card (`GATE refine_memory`; on the face step after its sketch was lowered as far as 1.5 pairs per point allow), without `-i`, with `sys_dim` other than 2 or 3, with `use_bgw_vcoul`, with an `mc_average_placement` other than `off` or a `bgw_metal_q0_treatment` other than `exact` (`GATE refine_coulomb_settings`); on the current channel (`GATE refine_density_mode`); with smeared or $\bk$-dependent occupations (`GATE refine_occupations`); or on a WFN whose $\bk$ points are not each node of the regular grid once (`GATE refine_wfn_kgrid`).
     - With `--refine coulomb`, a descent that reaches `--refine-iterations` (`GATE refine_not_converged`: no table is written; `auto` keeps the last iterate instead), an orbit that changes its site symmetry under the move (`GATE refine_point_count`), or a refined set that is no longer closed under the crystal's operations (`GATE centroid_orbit_closure`).
     - `--refine-sketch` or `--refine-face-route` with `--refine-step kernel`, or a `--refine-sketch` that is not three non-negative integers (`GATE refine_options`). This refuses under `--refine auto` as well.
-    - On the face step, under `--refine auto` as well: the matrix of one $\bq$ that does not fit a card with its factor and working copies (`GATE refine_face_route`), or a factorization that returns an impossible objective (`GATE refine_face_value`, seen only with `--refine-face-route mesh`).
+    - On the face step, under `--refine auto` as well: `--refine-face-route mesh` on a device mesh without a distributed LU solve, or, where no card limit is known, a matrix of one $\bq$ that neither route can hold (`GATE refine_face_route`); a solve that returns an impossible objective (`GATE refine_face_value`, seen only with the earlier whole-mesh factorization, now removed).
     - An input file (`-i`) without `sys_dim`, or with an unknown key, or without `ncond` or `number_bands_protected` (`ncond is required (or number_bands_protected)`).
 
 A pool that is numerically flat (fewer certified directions than points) is reported, not refused: the extra points are kept as quadrature points.
