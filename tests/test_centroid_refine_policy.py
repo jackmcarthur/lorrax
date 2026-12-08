@@ -51,6 +51,32 @@ def test_memory_estimate_against_the_measured_cases():
     assert si > 80e9
 
 
+def test_face_memory_estimate_against_the_measured_cases():
+    """The face step (``--refine-step face``) on CrI3 144/1018, 3 x 3 x 1 k, four 80 GB cards as a 2 x 2 mesh,
+    sketch 32,32,64 (128 bands in the descent), orbital grids (56, 56, 192): 6.9 GiB of grids per card.  Measured
+    with the prototype (no exact bands held): 29.2 GB per card at 8748 points, 53.0 at 13122, the Gram tiles built
+    once at both.  With the 144 exact bands of the estimate held beside the sketch, 13122 and 15309 points still
+    fit 85 % of a card (at 15309 the tiles are rebuilt per q)."""
+    from centroid.refine_stage import DEVICE_FRACTION, face_bytes_estimate
+    card = 77.7e9                                                              # the device's limit in those runs
+    grid = 3 * 56 * 56 * 192 * 2 * 16.0                                        # bytes of one band's grids on a card
+    assert abs(128 * grid / 2 ** 30 - 6.9) < 0.05
+    kw = dict(n_k=9, n_s=2, n_g=76500, n_q=9, n_probes=4, sketch=(32, 96), n_sketch=128, n_left=144, n_occ=130,
+              mesh_shape=(2, 2), limit_bytes=card)
+    proto = dict(kw, n_exact=0, orbit_bytes=128 * grid)
+    assert abs(face_bytes_estimate(n_points=8748, **proto) / 1e9 - 28.0) < 0.1
+    assert abs(face_bytes_estimate(n_points=13122, **proto) / 1e9 - 52.5) < 0.1
+    main = dict(kw, n_exact=144, orbit_bytes=(128 + 144) * grid)
+    at_13122, at_15309 = (face_bytes_estimate(n_points=n, **main) / 1e9 for n in (13122, 15309))
+    assert abs(at_13122 - 61.4) < 0.2 and at_15309 < at_13122 < DEVICE_FRACTION * card / 1e9
+    # a small case is the probe projection's block budgets, as in the kernel's estimate
+    small = face_bytes_estimate(n_points=200, **dict(main, orbit_bytes=1e8))
+    assert 20e9 < small < 26e9
+    # one card: the tile is the whole matrix, and its right tiles are rebuilt per q
+    one = face_bytes_estimate(n_points=8748, **dict(proto, mesh_shape=(1, 1)))
+    assert abs(one / 1e9 - 45.7) < 0.2
+
+
 def _args(**over):
     base = dict(density_mode="scalar", refine_probes=16, refine_iterations=60)
     base.update(over)

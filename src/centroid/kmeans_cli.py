@@ -119,6 +119,33 @@ def build_parser() -> argparse.ArgumentParser:
                         "iterate whose estimated exchange error near the gap "
                         "is at or below F x --tolerance (for example 0.8). "
                         "0 (default): descend until J stalls.")
+    p.add_argument("--refine-step", choices=("kernel", "face"),
+                   default="kernel",
+                   help="How --refine coulomb evaluates J and its gradient. "
+                        "'kernel' (default): on every band of the windows. "
+                        "'face' (EXPERIMENTAL): on a band sketch (random "
+                        "combinations of the left, occupied and empty bands, "
+                        "sized by the point count), with the pair Gram built "
+                        "tile by tile on the 2-D device mesh and whole "
+                        "matrices handed to their q owners; every q, no "
+                        "symmetry reduction; the exchange-error estimate is "
+                        "made on the exact bands. For point counts and band "
+                        "windows the kernel cannot hold.")
+    p.add_argument("--refine-sketch", default=None, metavar="L,O,V",
+                   help="EXPERIMENTAL, expert override, with --refine-step "
+                        "face: the numbers of random combinations that "
+                        "replace the left-window bands, the occupied "
+                        "right-window bands and the empty right-window bands "
+                        "(0 keeps a block exact). Default: the rule K,K,2K "
+                        "with K the smallest multiple of 16, at least 32, "
+                        "such that K x 3K x n_k >= 12 x the point count.")
+    p.add_argument("--refine-face-route", default="auto",
+                   choices=("auto", "owners", "mesh"),
+                   help="EXPERIMENTAL, with --refine-step face. Where the "
+                        "pair Gram of each q is factored: on its q owner "
+                        "(auto), or by the whole mesh (cuSOLVERMp: right at "
+                        "2187 points and wrong from 4374 up on its first GPU "
+                        "runs, so it runs only when named here).")
     p.add_argument("--refine-probes", type=int, default=16, metavar="P",
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
                         "random, 1 on the largest v_q(G) (default 16). "
@@ -929,7 +956,8 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                 refine_ctx = prepare_refine_context(
                     args, wfn, sym, fft_grid, group=(Rinv, tau),
                     windows=(left, right), deck=getattr(args, "sigma_deck", None),
-                    mesh=mesh, log=log)
+                    mesh=mesh, log=log,
+                    n_points=int(np.asarray(centroid_indices).shape[0]))
             best, met = None, False
             asked = float(getattr(args, "tolerance", 5.0))
             for i in range(len(candidates)):
