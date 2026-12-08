@@ -24,7 +24,15 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   `--refine-sketch` are never changed.
   The combinations are formed on the devices: band chunks are read band-sharded when the file
   holds the full k grid, and otherwise each process reads the window of its own k; no process
-  loads the whole window. The pair Gram is built tile by tile on the 2-D device mesh, whole
+  loads the whole window. With the full k grid in the file the bands are not read a second time:
+  the weight sweep of the sampling stage loads the same band chunks for the k-means weight, and
+  the combinations are formed there (the `band sketch` line then ends "read as the bands the
+  weight sweep kept"). The point count is not known at that time, so the bands are mixed with
+  64, 64 and 128 combinations and the sketch of the run is the first K, K and 2K of them; each
+  process holds these on its host until the refinement ends (CrI3 144/1018 on 9 k: 10.4 GB,
+  against 7.4 GB for the bands of K = 32 alone). Above 16 GiB per process, or when more than 64
+  combinations are wanted, the refinement reads the file as before and the line says why.
+  The pair Gram is built tile by tile on the 2-D device mesh, whole
   matrices go to their q owners for one Cholesky and two solves, and the orbitals at the points
   are interpolated from grids (kernel half-width 4, oversampling 1.5) when a k has at least 20000
   plane waves and the grids fit 0.45 of a card. Every q is used with unit weight and there is no
@@ -77,7 +85,17 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   (58 GB by the estimate) have never been refined on this step. On CPU (an emulated 2 x 2 mesh,
   one process) the face step equals the kernel in J (1e-11) and its gradient (1e-10), and the
   estimate equals the kernel's sums for the validation probes and a dense reference of the fit's
-  exchange error (1e-9).
+  exchange error (1e-9). The bands kept from the weight sweep have not run on GPUs either: on
+  CPU they equal the bands the refinement reads from the file (1e-12), and the weight and the
+  window densities are the same bit for bit with and without them. Expected on CrI3: about 5 s
+  of the 12 s of band preparation (the second read of 23.8 GB, less about 2 s for mixing and
+  holding 64, 64 and 128 combinations instead of 32, 32 and 64); the line reports the seconds
+  the mixing took.
+- **Sketched runs of this step move from the first two GPU runs.** A seed now draws each band
+  block from its own generator, column by column, so that the first K combinations of a wider
+  sketch are the sketch at K. The combinations of a given seed are therefore other numbers than
+  before: J and the files of sketched runs agree with the earlier runs only to sketch noise.
+  Runs with every block exact (Si) and the kernel step are unchanged.
 - **Flags.** `--refine-sketch L,O,V` overrides the rule (0 keeps a block exact).
   `--refine-face-route mesh` factors each pair Gram on the whole mesh (cuSOLVERMp) instead of
   on its q owner: right at 2187 points and wrong from 4374 up on its first runs, so it runs only
