@@ -455,7 +455,7 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
             raise
         return False, text[len("GATE "):].split("; want:")[0][:160]
     limit = _device_limit(deck)
-    if limit:
+    if limit and not bool(getattr(args, "refine_face", False)):     # the face step prices itself (refine_face)
         (l0, l1), (r0, r1) = windows
         n_k = int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
         est = device_bytes_estimate(
