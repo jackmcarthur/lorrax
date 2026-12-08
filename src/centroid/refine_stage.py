@@ -631,9 +631,31 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
         last_eval[key] = (float(out.j_v), float(out.j_x), out.band_caps)
         return out.value, out.grad
 
+    # EXPERIMENT --refine-stop-at F: end the descent at the first accepted iterate whose probe estimate of the
+    # near-gap exchange error is at or below F x --tolerance (the sums are those of the evaluation at that iterate)
+    stop_at = float(getattr(args, "refine_stop_at", 0.0) or 0.0) * float(getattr(args, "tolerance", 5.0))
+    met = None
+    if stop_at > 0.0:
+        near_stop = near_gap_bands(ctx.energies, ctx.left_rel, ctx.n_occ_rel)
+        k_class_stop = None
+        if use_ibz:
+            k_class_stop = (np.asarray(ctx.k_hint[0])
+                            if ctx.k_hint is not None and len(ctx.k_hint[0]) == len(ctx.kpts)
+                            else np.zeros(len(ctx.kpts), dtype=np.int64))
+        w_sum_stop = float(np.sum(weights))
+
+        def met(trial):
+            if trial is None:
+                return False
+            hit = last_eval.get(np.ascontiguousarray(trial, dtype=np.int64).tobytes())
+            if hit is None:
+                return False
+            return float(exchange_score(hit[2], near_stop, q_weight_sum=w_sum_stop,
+                                        k_class=k_class_stop)["near_rms"]) <= stop_at
+
     t_desc = time.perf_counter()
     res = refine_points(objective, rows, fft_grid, Rinv, tau, ctx.avec, fine_lattice=fine,
-                        max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap)
+                        max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, met=met)
     t_desc = time.perf_counter() - t_desc
     # every rank ran the host descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
     import hashlib
