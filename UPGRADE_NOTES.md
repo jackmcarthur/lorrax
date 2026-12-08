@@ -8,9 +8,9 @@ The binding rulings behind breaking changes are in
 ## 2026-12-07 — `kmeans_cli --refine-step face` (experimental): the refinement on a band sketch, for point counts the kernel cannot hold
 
 Nothing changes unless the flag is given: `--refine-step` defaults to `kernel`, the refinement of
-the entry below, and no file moves. `--refine-step face` runs the same stage (same J, same
-receipt, same `exchange error` row) on a different step, for band windows and point counts at
-which the kernel's Gram stacks no longer fit a card.
+the entry below, and no file moves (checked on four GPUs: the Si file of the default path is
+identical to main's). `--refine-step face` runs the same stage on a different step, for band
+windows and point counts at which the kernel's Gram stacks no longer fit a card.
 
 - **What the face step does.** The left-window bands, the occupied right-window bands and the
   empty right-window bands are each replaced by random orthogonal combinations that keep each
@@ -22,10 +22,17 @@ which the kernel's Gram stacks no longer fit a card.
   matrices go to their q owners for one Cholesky and two solves, and the orbitals at the points
   are interpolated from grids (kernel half-width 4, oversampling 1.5) when a k has at least 20000
   plane waves and the grids fit 0.45 of a card. Every q is used with unit weight and there is no
-  symmetry reduction, since random combinations do not transform as bands do. The estimate of the
-  exchange error, which picks the start, is made on the exact bands (the whole left window against
-  the occupied right bands) with the fit of the sketched problem.
-- **Measured, on the prototype branch** (`claude/isdf-stochastic-bands-20261207`, four A100):
+  symmetry reduction, since random combinations do not transform as bands do. The descent uses 4
+  probes per q unless `--refine-probes` is given (the kernel keeps 16).
+- **The estimate on this step.** The exchange-error estimate that picks the start is made for
+  the left bands within 10 eV of the gap only (the kernel's row also prints an all-band number;
+  this path says "near-gap bands only"), on the exact bands (those left bands against the
+  occupied right bands), with 8 validation probes of their own: probes the points were never
+  moved on, projected on the sketched pairs for one more solve with the same matrix and on the
+  exact pairs. It is made once per start, at the result; with `--refine-stop-at` also at every
+  5th accepted iterate. The exact bands are summed over their plane waves when an estimate is
+  made and are not on the devices otherwise.
+- **Measured on the prototype branch** (`claude/isdf-stochastic-bands-20261207`, four A100):
   CrI3 144/1018 bands on 9 k, sketch 32,32,64, 4 probes, interpolated orbitals: 0.13 / 0.29 /
   0.52 / 0.91 / 1.84 s per evaluation at 2187 / 4374 / 6561 / 8748 / 13122 points (the kernel:
   0.43 / 1.29 / 2.71 s at the first three), against 20.7 / 37.1 / 54.1 / 90.0 / 161.0 s for the
@@ -34,23 +41,37 @@ which the kernel's Gram stacks no longer fit a card.
   1.9 meV (1.65 to 1.83 unsketched). Si with every block exact: the identical file. NiO at 1618
   points: a 5.9 s stage (sketch 32,32,64) against a 3.7 to 4.3 s fit. At twice the count, refined
   sets reach 0.07 to 0.14 meV with or without the sketch (exact referee; Na2O, HfO2, WSe2).
-- **Experimental.** The code on this branch is a port of that prototype and has run only on CPU
-  (an emulated 2 x 2 mesh, one process): there the face step equals the kernel in J (1e-11), in
-  its gradient (1e-10) and in the per-band sums of the estimate (1e-10) when every block is
-  exact, and the stage on the face step reproduces the kernel's J and estimate at its result. Not
-  yet measured anywhere: this port on GPUs and on several processes; the estimate when the fit is
-  sketched (the prototype had no estimate on this step); the band-sharded read from the file
-  (the prototype mixed chunks the k-means stage had already read); the default sizes by the rule
-  above 2187 points (the timings above are all at 32,32,64); the memory estimate that gates the
-  face step (`refine_stage.face_bytes_estimate`: it reproduces the two device peaks recorded for
-  the prototype, 29.2 GB at 8748 points and 53.0 at 13122, as 28.0 and 52.5, but the port also
-  holds the grids of the exact bands).
+- **Measured on this code, first GPU run** (four A100, four processes, before the estimate was
+  reworked): no refusal on the stage; Si, J at the end 3.591484e-06 against the kernel's
+  3.591374e-06; NiO at 1618 points with 16 probes, 65 evaluations of 0.064 s, a 10.6 s stage
+  against the kernel's 22.1 s, estimate 1.68 meV against 1.79 measured by GW (3.84 against 3.58
+  with `--refine-stop-at 0.8`, a 5.9 s stage). CrI3 with 16 probes: 0.151 s per evaluation but a
+  64.1 s stage, 33.6 s of it the probe projections; the estimate, then made with the descent's
+  own probes on the whole left window, read 0.81 to 0.88 of the measured near-gap error (0.52
+  with 4 probes); 8748 points took 1.886 s per evaluation and 71.9 GB per card with the exact
+  bands on grids. Those three findings are what the estimate above and the 4 descent probes
+  answer: on CrI3 the probe projections drop from 228,096 to 67,392 (one FFT per left band,
+  probe, k and q).
+- **Experimental, not yet measured.** The reworked estimate (validation probes, near-gap bands,
+  exact bands by plane-wave sum) and the 4-probe default have run only on CPU (an emulated 2 x 2
+  mesh, one process): there the face step equals the kernel in J (1e-11) and its gradient
+  (1e-10), and the estimate equals the kernel's sums for the validation probes and a dense
+  reference of the fit's exchange error (1e-9). Whether the validation estimate tracks the
+  measured error on CrI3 is the open question. Also unmeasured: the sizes by the rule above 2187
+  points (every timing above is at 32,32,64); the memory estimate that gates the face step
+  (`refine_stage.face_bytes_estimate`) reproduces the recorded device peaks (29.2 GB at 8748
+  points, 53.0 at 13122, 48 at 15309, 71.9 with 16 probes) within 2 GB but has gated no run.
 - **Flags.** `--refine-sketch L,O,V` overrides the rule (0 keeps a block exact).
   `--refine-face-route mesh` factors each pair Gram on the whole mesh (cuSOLVERMp) instead of
   on its q owner: right at 2187 points and wrong from 4374 up on its first runs, so it runs only
   when named, and a wrong factor refuses (`GATE refine_face_value`). `--refine-stop-at` works on
-  both steps; on the face step it makes every evaluation carry the estimate. The random subset
-  of q of the prototype (`--refine-q`) is not offered.
+  both steps. The random subset of q of the prototype (`--refine-q`) is not offered.
+- **Fixed on the way, for every path.** With `--refine auto` at more than one process, a memory
+  estimate that did not fit was seen by process 0 alone (the limit was read from the first device
+  of the run), so process 0 wrote "refine none (auto)" and took the pool start while the others
+  went on with the refinement's density start; the run then died in Feature weight on `GATE
+  cross_rank_compile_agreement` (`jit__alloc_device_zeros`). Every process now reads its own
+  card and all use the smallest limit.
 
 ## 2026-12-07 — `kmeans_cli`: refinement and the rule's count by default; seeds are scored by an estimate of the exchange error
 
