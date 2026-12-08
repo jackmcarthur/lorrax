@@ -19,6 +19,8 @@ probes on the sketched pairs and on the exact near-gap pairs), the host L-BFGS o
 (d) The options that belong to the face step refuse without it; the memory gate of the face step is its own;
     the descent's probes default to 4 on the face step and to the parser's 16 on the kernel.
 (e) The flags (needs the runtime: skipped where ``kmeans_cli`` cannot be imported).
+(f) The bands kept from the weight sweep (``keep_face_bands``, the sweep's calls on its mixer, ``kept=`` of the
+    context) are the intake's; the context and the stage then read nothing from the file.
 """
 from __future__ import annotations
 
@@ -106,8 +108,26 @@ def _args(**over):
     return SimpleNamespace(**base)
 
 
-def _run(args, *, full=True, context=True, energy_scale=1.0):
-    """The stage on the orbit-closed 25-point start: ``(result, context or None, loader, log lines)``."""
+def _weight_sweep(wfn, sink, *, k_chunk=4, band_chunk=3):
+    """The calls the weight sweep of the sampling stage makes on its ``band_sink``: per k chunk of raw rows
+    ``begin``, one ``add`` per band chunk it loads (band-sharded, every band of the file), ``end``."""
+    from common.wfn_layout import band_sphere_spec
+    from wfn_loader import IBZRows
+    for c0 in range(0, wfn.nkpts, k_chunk):
+        rows = tuple(range(c0, min(c0 + k_chunk, wfn.nkpts)))
+        sink.begin(rows)
+        for lo in range(0, wfn.nbands, band_chunk):
+            hi = min(lo + band_chunk, wfn.nbands)
+            sink.add(lo, hi, wfn.load(bands=(lo, hi), k=IBZRows(rows), sharding=band_sphere_spec()))
+        sink.end()
+
+
+def _run(args, *, full=True, context=True, energy_scale=1.0, sweep=False):
+    """The stage on the orbit-closed 25-point start: ``(result, context or None, loader, log lines)``.
+
+    ``sweep``: as ``kmeans_cli`` does on the face step, ask ``keep_face_bands`` before the weight sweep, let
+    the sweep feed the mixer, and hand the kept bands to the context (``loader.calls`` then ends with the
+    marker ``("context",)`` followed by whatever the context preparation and the stage still read)."""
     import test_centroid_coulomb_refine as t
     from centroid import refine_stage
     mesh = t._mesh((2, 2))
@@ -118,8 +138,15 @@ def _run(args, *, full=True, context=True, energy_scale=1.0):
     lines = []
     log = SimpleNamespace(info=lines.append)
     kw = dict(group=(W, w), windows=(t.LEFT, t.RIGHT), deck=_deck(), mesh=mesh, log=log)
+    if sweep:
+        kept = refine_stage.keep_face_bands(args, wfn, sym, mesh, windows=(t.LEFT, t.RIGHT), deck=_deck())
+        if kept is not None:
+            _weight_sweep(wfn, kept.mixer)
+        wfn.calls.append(("context",))
+        kw["kept"] = kept
     ctx = (refine_stage.prepare_refine_context(args, wfn, sym, t.BOX, n_points=len(rows0), **kw)
            if context else None)
+    kw.pop("kept", None)
     out = refine_stage.refine_selection(args, wfn, sym, rows0, t.BOX, accept_cap=True, context=ctx, **kw)
     return out, ctx, wfn, lines
 
@@ -318,6 +345,50 @@ def test_descent_evaluations_never_read_the_exact_bands(monkeypatch):
     assert [src["reader"] for src in refine_face._STATE["sources"].values()] == [ctx.face.read_sketch]
     assert set(refine_face._STATE) <= {"sources", "q_tables", "last_route"}
     ctx.release()
+
+
+def test_bands_kept_from_the_weight_sweep_serve_the_stage():
+    """The stage as ``kmeans_cli`` drives it on the face step: ``keep_face_bands`` before the weight sweep, the
+    sweep's band chunks shown to the mixer, the kept bands handed to ``prepare_refine_context``.  The context
+    preparation and the stage then read nothing from the file, the bands are those of the intake, and the
+    descent is the same."""
+    import test_centroid_coulomb_refine as t
+    from centroid import refine_face, refine_stage
+    refine_face.release()
+    for sketch, seed in (("3,2,2", 1), (None, 0)):
+        args = _args(refine_sketch=sketch, seed=seed)
+        read, ctx, wfn_r, lines_r = _run(args)
+        bands = [(ctx.face.read_sketch(k).copy(), ctx.face.read_exact(k).copy()) for k in range(8)]
+        ctx.release()
+        assert {c[0] for c in wfn_r.calls} == {"load"}                      # the intake's own read of the file
+        assert "read as band-sharded chunks of the file, mixed on the devices" in "\n".join(lines_r)
+
+        kept, ctx, wfn_k, lines_k = _run(args, sweep=True)
+        mark = wfn_k.calls.index(("context",))
+        assert mark > 0 and all(c[0] == "load" for c in wfn_k.calls[:mark])  # the sweep's loads ...
+        assert wfn_k.calls[mark + 1:] == []                                 # ... and nothing after them
+        text = "\n".join(lines_k)
+        named = "3,2,2" if sketch else "64,64,128"                          # sizes on the command line, or K = 64
+        assert f"read as the bands the weight sweep kept (its band-sharded chunks, mixed on the devices there " \
+               f"with sketch {named} in about" in text and "the file is not read again)" in text
+        for k in range(8):
+            np.testing.assert_allclose(ctx.face.read_sketch(k), bands[k][0], rtol=1e-12, atol=1e-13)
+            np.testing.assert_allclose(ctx.face.read_exact(k), bands[k][1], rtol=1e-12, atol=1e-13)
+        np.testing.assert_array_equal(kept.rows, read.rows)
+        for name in ("j_start", "j_end", "x_near", "j_v_validation"):
+            assert abs(kept.receipt[name] - read.receipt[name]) <= 1e-9 * abs(read.receipt[name]), name
+        assert kept.receipt["sketch"] == read.receipt["sketch"] and kept.receipt["evals"] == read.receipt["evals"]
+        ctx.release()
+    # a file that needs unfolding: nothing is kept; each process reads the window of its own k, as before
+    out, ctx, wfn, lines = _run(_args(refine_sketch="3,2,2", seed=1), full=False, sweep=True)
+    assert wfn.calls[0] == ("context",) and {c[0] for c in wfn.calls[1:]} == {"local"}
+    assert "read as each process the window of its own k" in "\n".join(lines) and "weight sweep" not in "\n".join(lines)
+    ctx.release()
+    # the kernel step keeps nothing and asks nothing of the file or the devices
+    mesh = t._mesh((2, 2))
+    wfn = _Loader(mesh)
+    assert refine_stage.keep_face_bands(_args(refine_step="kernel"), wfn, wfn.symmetry(), mesh,
+                                        windows=(t.LEFT, t.RIGHT), deck=_deck()) is None and not wfn.calls
 
 
 def test_face_options_and_its_memory_gate(monkeypatch):

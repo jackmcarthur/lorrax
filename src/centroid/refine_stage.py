@@ -18,7 +18,10 @@ EXPERIMENT, ``--refine-step face`` (default ``kernel``, the path above): the sam
 the step of ``refine_face``, for sizes the kernel cannot hold.  What changes: step 3 (every q with unit weight,
 no symmetry reduction: random band combinations do not transform as bands do); the wavefunction intake (the
 sketched bands and the exact bands of the estimate are formed on the devices, :func:`face_bands`; no process
-loads a band window); step 4 draws two probe sets: the descent's (``FACE_PROBES`` per q unless
+loads a band window; with the full k grid in the file they are formed while the sampling stage sweeps the file
+for the k-means weight, :func:`keep_face_bands`, and the file is not read again); the band sketch is sized by
+the point count and lowered until the step fits a card (:func:`face_sketch_sizes`); step 4 draws two probe
+sets: the descent's (``FACE_PROBES`` per q unless
 ``--refine-probes`` is given) on the sketched pairs, and ``VALIDATION_PROBES`` independent ones, never descended
 on, on the sketched pairs and on the exact pairs of the estimate (left bands within ``NEAR_GAP_EV`` of the gap
 against the occupied right bands); step 5 evaluates ``refine_face.value_and_grad_face``, which reads the sketched
@@ -411,6 +414,7 @@ FACE_PROBES = 4                 # probes per q of the descent on the face step, 
 VALIDATION_PROBES = 8           # probes per q of the face step's estimate, independent of the descent's
 VALIDATION_SEED = 104729        # offset of their seed: another stream than the descent's probes
 STOP_CHECK_EVERY = 5            # --refine-stop-at on the face step: the estimate at every 5th accepted iterate
+FACE_KEEP_FRACTION = 0.25       # share of a card one k chunk of the bands kept from the weight sweep may fill
 
 
 def refine_step(args) -> str:
@@ -466,7 +470,10 @@ class FaceBands:
     (``refine_sketch.sketch_plan``: left block, occupied block, empty block) followed by the exact bands the
     exchange-error estimate needs (``refine_sketch.exact_bands``: the JUDGED left bands, those within
     ``NEAR_GAP_EV`` of the gap, then the occupied right bands).  ``read_sketch`` / ``read_exact``: ``k ->
-    (n_band, n_s, n_G)`` views of it.  ``left``, ``right``, ``n_occ``: the windows on the sketched band axis;
+    (n_band, n_s, n_G)`` views of it.  (Bands kept from the weight sweep, :class:`KeptBands`: the array has the
+    rows of the sketch they were kept with; the sketched bands are its first ``n_sketch`` rows, the exact
+    bands its last ``n_exact``, and the rows between are unused.)  ``left``, ``right``, ``n_occ``: the windows
+    on the sketched band axis;
     ``left_e`` (the judged bands), ``right_e`` (the occupied right bands), ``n_occ_e``: the windows of the exact
     pairs on the exact band axis; ``judged``: the judged bands as indices into the left window.  ``sizes``: the
     ``(K_L, K_O, K_V)`` asked and ``by_rule`` whether the rule chose them (``lowered_from``: the rule's K when
@@ -550,8 +557,120 @@ def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
     return out
 
 
+@dataclass
+class KeptBands:
+    """EXPERIMENT: the face step's bands, formed while the sampling stage sweeps the file for the k-means weight.
+
+    The weight sweep (``sampling_metric.build_feature_metric_diagonal``) loads every band chunk of the windows
+    band-sharded on the devices, exactly as the face step's intake would read them again.  ``mixer``
+    (``refine_sketch.ChunkMixer``) is handed to it as ``band_sink`` and mixes the chunks there, with the
+    intake's device programs.  The point count, and with it the K of the rule, is not known yet, so the bands
+    are mixed with ``sizes``: ``SKETCH_KEPT`` (64, 64, 128) combinations, or the sizes of ``--refine-sketch``.
+    :meth:`take` then gives the carried bands of the sketch the stage wants: its combinations are the first of
+    the kept ones (``refine_sketch.block_mix``).  The exact bands of the estimate (``bands``: the judged left
+    bands, then the occupied right bands, relative to the hull) are kept in the same pass.
+
+    What each process holds on its host from the sweep to the end of the refinement: ``n_k (kept sketch rows +
+    exact bands) n_s n_G`` complex128 (CrI3 144/1018 on 9 k: 256 + 186 rows, 10.4 GB against the 7.7 GB of
+    the intake at K = 32).  Above ``refine_sketch.KEEP_HOST_BYTES`` (16 GiB) nothing is kept
+    (:func:`keep_face_bands`) and the intake reads the file.
+    """
+    mixer: object
+    blocks: list
+    sizes: tuple
+    bands: np.ndarray
+    hull: tuple
+    left_rel: tuple
+    right_rel: tuple
+    n_occ_rel: int
+    seed: int
+
+    def take(self, *, hull, left_rel, right_rel, n_occ_rel, seed, blocks, bands):
+        """``(carried, n_sketch, exact_at, text)`` for the sketch ``blocks`` (``refine_sketch.sketch_plan``) and
+        the exact bands ``bands``, or ``(None, 0, 0, why not)``: the kept bands were mixed for other windows,
+        another seed or other exact bands; the sweep did not show the mixer every k and band; or the sketch
+        wanted is not a part of the kept one (more combinations than kept, ``refine_sketch.narrow_reason``).
+
+        ``carried (n_k, rows, n_s, n_G)``: the kept array itself, narrowed in place: its first ``n_sketch``
+        rows are the sketched band axis, the exact bands start at row ``exact_at``.  One taker: afterwards this
+        object holds nothing (on a refusal the kept bands are freed)."""
+        from .refine_sketch import narrow_kept, narrow_reason
+
+        mixer, self.mixer = self.mixer, None
+        if mixer is None:
+            return None, 0, 0, "they were taken before"
+        mine = (self.hull, self.left_rel, self.right_rel, self.n_occ_rel, self.seed)
+        theirs = (tuple(int(v) for v in hull), tuple(int(v) for v in left_rel), tuple(int(v) for v in right_rel),
+                  int(n_occ_rel), int(seed))
+        if mine != theirs:
+            why = "they were kept for other windows or another seed"
+        elif not np.array_equal(np.asarray(bands), self.bands):
+            why = "they were kept with other exact bands"
+        else:
+            why = narrow_reason(self.blocks, blocks)
+        carried = None if why is not None else mixer.result()
+        if why is None and carried is None:
+            why = str(mixer.declined)
+        if why is not None:
+            mixer.drop()
+            return None, 0, 0, why
+        exact_at = int(mixer.n_rows) - len(self.bands)
+        n_sketch = narrow_kept(carried, self.blocks, blocks)
+        mixer.out = None                                # the array now belongs to the caller
+        kept = ",".join(str(int(v)) for v in self.sizes)
+        return carried, n_sketch, exact_at, (f"the bands the weight sweep kept (its band-sharded chunks, mixed on "
+                                             f"the devices there with sketch {kept} in about {mixer.seconds:.1f} "
+                                             f"s; the file is not read again)")
+
+    def drop(self) -> None:
+        """Free what was kept (a run that ends before the refinement)."""
+        mixer, self.mixer = self.mixer, None
+        if mixer is not None:
+            mixer.drop()
+
+
+def keep_face_bands(args, wfn, sym, mesh, *, windows, deck) -> KeptBands | None:
+    """Before the weight sweep: the :class:`KeptBands` whose ``mixer`` the sweep is to feed, or ``None`` (the
+    refinement then reads the file itself, as before).
+
+    ``None``, with no device program and nothing else done, unless ``--refine-step face``; and on the face
+    step when the file does not hold the full grid as raw rows (:func:`file_holds_full_grid`: the intake then
+    reads each process its own k, unfolded), or when the kept bands would pass
+    ``refine_sketch.KEEP_HOST_BYTES`` on a process's host.  A k chunk of the sweep whose kept bands pass
+    ``min(refine_sketch.KEEP_DEVICE_BYTES, FACE_KEEP_FRACTION of a card)`` on a device makes the mixer decline
+    during the sweep.  ``windows`` as :func:`refine_selection`.  Host tables only: the same answer on every
+    process, so every process runs the same device programs in the sweep.
+    """
+    if refine_step(args) != "face":
+        return None
+    from .refine_sketch import (KEEP_DEVICE_BYTES, KEEP_HOST_BYTES, SKETCH_KEPT, ChunkMixer, carried_rows,
+                                exact_bands, parse_sketch, sketch_plan)
+
+    (l0, l1), (r0, r1) = windows
+    h0, h1 = min(l0, r0), max(l1, r1)
+    n_occ = occupied_count(wfn.occs)
+    left_rel, right_rel, n_occ_rel = (l0 - h0, l1 - h0), (r0 - h0, r1 - h0), n_occ - h0
+    kvecs_full = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
+    if not file_holds_full_grid(wfn, sym, kvecs_full, np.asarray(wfn.box_index(k="full_bz"))):
+        return None
+    asked = parse_sketch(getattr(args, "refine_sketch", None))
+    sizes = (SKETCH_KEPT, SKETCH_KEPT, 2 * SKETCH_KEPT) if asked is None else asked
+    near = near_gap_bands(_hull_energies(wfn, sym, h0, h1), left_rel, n_occ_rel)
+    blocks, _, _, _ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=int(args.seed))
+    judged, occupied = exact_bands(left_rel, right_rel, n_occ_rel, near)
+    bands = np.concatenate([judged, occupied])
+    limit = _device_limit(deck)
+    on_device = float(KEEP_DEVICE_BYTES) if not limit else min(float(KEEP_DEVICE_BYTES), FACE_KEEP_FRACTION * limit)
+    mixer = ChunkMixer(carried_rows(blocks, h1 - h0, bands), h0, len(kvecs_full), int(wfn.nspinor),
+                       int(wfn.ngkmax), mesh, device_bytes=on_device)
+    if mixer.host_bytes > KEEP_HOST_BYTES:
+        return None
+    return KeptBands(mixer=mixer, blocks=blocks, sizes=tuple(int(v) for v in sizes), bands=bands, hull=(h0, h1),
+                     left_rel=left_rel, right_rel=right_rel, n_occ_rel=int(n_occ_rel), seed=int(args.seed))
+
+
 def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kvecs_full, cells, n_points,
-               near=None, sizes=None, lowered_from=None) -> FaceBands:
+               near=None, sizes=None, lowered_from=None, kept=None) -> FaceBands:
     """Sketch the band windows and read the carried bands (``refine_sketch``) for the face step.
 
     ``hull = (h0, h1)`` the band hull of the windows in the file; ``left_rel``, ``right_rel``, ``n_occ_rel`` the
@@ -563,6 +682,8 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     Only they and the occupied right bands are carried exactly.
 
     Intake, never the whole window on a process:
+    * ``kept`` (:class:`KeptBands`, from :func:`keep_face_bands`) when the weight sweep mixed the bands and
+      the sketch wanted is a part of the kept one: nothing is read;
     * a file that holds the full grid: band chunks read band-sharded on the devices
       (``wfn.load(..., sharding=band_sphere_spec())`` of raw rows) and mixed there (``mix_band_chunks``);
     * a file that needs unfolding: each process reads the window of its own k, one k at a time
@@ -583,7 +704,22 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     judged, occupied = exact_bands(left_rel, right_rel, n_occ_rel, near)
     bands = np.concatenate([judged, occupied])      # the exact band axis: the judged left bands, then the occupied
     ns, ng = int(wfn.nspinor), int(wfn.ngkmax)
-    if file_holds_full_grid(wfn, sym, kvecs_full, cells):
+    n_sk = max(int(left[1]), int(right[1]))
+    carried, exact_at, not_kept = None, n_sk, ""
+    if kept is not None:
+        # the weight sweep already loaded these bands on the devices and mixed them there
+        carried, n_narrow, exact_at, text = kept.take(hull=(h0, h1), left_rel=left_rel, right_rel=right_rel,
+                                                      n_occ_rel=n_occ_rel, seed=int(args.seed), blocks=blocks,
+                                                      bands=bands)
+        if carried is None:
+            exact_at, not_kept = n_sk, f" (the bands of the weight sweep were not used: {text})"
+        elif n_narrow != n_sk:
+            raise ValueError(f"the kept bands were narrowed to {n_narrow} rows for a band axis of {n_sk}")
+        else:
+            intake = text
+    if carried is not None:
+        pass
+    elif file_holds_full_grid(wfn, sym, kvecs_full, cells):
         from common.wfn_layout import band_sphere_spec
         from wfn_loader import IBZRows
         spec = band_sphere_spec()
@@ -592,20 +728,19 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
             return wfn.load(bands=(int(lo), int(hi)), k=IBZRows(tuple(int(r) for r in rows)), sharding=spec)
 
         carried = mix_band_chunks(load, carried_rows(blocks, h1 - h0, bands), h0, range(nk), ns, ng, mesh)
-        intake = "band-sharded chunks of the file, mixed on the devices"
+        intake = "band-sharded chunks of the file, mixed on the devices" + not_kept
     else:
         def load_k(k):
             return _load_host_free_dev(wfn, bands=(h0, h1), k=[int(k)])[0]
 
         carried = spread_mixed(load_k, blocks, bands, nk, (h1 - h0, ns, ng), mesh)
-        intake = "each process the window of its own k (unfolded by the loader), mixed on its device"
-    n_sk = max(int(left[1]), int(right[1]))
+        intake = "each process the window of its own k (unfolded by the loader), mixed on its device" + not_kept
 
     def read_sketch(k):
         return carried[int(k), :n_sk]
 
     def read_exact(k):
-        return carried[int(k), n_sk:]
+        return carried[int(k), exact_at:]
 
     summary = tuple((hi - lo, (hi - lo) if mix is None else int(mix.shape[0]), mix is None)
                     for lo, hi, mix in blocks)
@@ -935,7 +1070,7 @@ def _hull_energies(wfn, sym, h0: int, h1: int):
 
 
 def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, mesh, log,
-                           n_points: int | None = None) -> RefineContext:
+                           n_points: int | None = None, kept: KeptBands | None = None) -> RefineContext:
     """Build a reusable :class:`RefineContext` shared across all ``n_starts``.
 
     Loads ``psi(G)`` once with a stable ``read_psi_G`` function identity so every 1-slot cache in
@@ -944,6 +1079,8 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     ``--refine-step face`` (EXPERIMENT): instead of the window hull on every process, the sketched bands and the
     exact bands of the estimate (:func:`face_bands`; ``n_points``, the point count of the selection, sizes the
     sketch and is required); the context then carries ``face`` and ``orbitals``, and no symmetry reduction.
+    ``kept`` (:func:`keep_face_bands`): the bands the weight sweep mixed; when they serve the sketch of this
+    count the file is not read here (the ``band sketch`` line says which).  Ignored on the kernel step.
     """
     from common.gvec_fft_box import box_cells_to_miller, refuse_nyquist_slots, refuse_residue_overflow
     from symmetry_maps import fine_lattice
@@ -982,7 +1119,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
                                                       n_judged=n_judged)
         face = face_bands(args, wfn, sym, mesh, hull=(h0, h1), left_rel=(l0 - h0, l1 - h0),
                           right_rel=(r0 - h0, r1 - h0), n_occ_rel=n_occ - h0, kvecs_full=kvecs_full, cells=cells,
-                          n_points=int(n_points), near=near, sizes=sizes, lowered_from=lowered_from)
+                          n_points=int(n_points), near=near, sizes=sizes, lowered_from=lowered_from, kept=kept)
         psi, _read_psi_k = face.carried, face.read_sketch
         from .refine_objective import _rank_hbm_budget_bytes
         card = limit or float(_rank_hbm_budget_bytes(mesh))

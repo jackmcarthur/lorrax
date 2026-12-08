@@ -8,7 +8,8 @@ keep their expectation and the descent sees the same objective up to sketch nois
 :func:`default_sketch` (a rule in the point count), or the expert override of ``--refine-sketch``.
 
 Host (numpy, the same on every rank): :func:`parse_sketch`, :func:`default_sketch`, :func:`fitted_sketch`,
-:func:`sketch_plan`, :func:`apply_sketch`, :func:`mix_matrix`, :func:`exact_bands`, :func:`carried_rows`.
+:func:`sketch_plan`, :func:`block_mix`, :func:`apply_sketch`, :func:`mix_matrix`, :func:`exact_bands`,
+:func:`carried_rows`, :func:`narrow_reason`, :func:`narrow_kept`.
 
 Mesh (the only places that touch devices; ``refine_stage`` stays host side and hands these the loader calls):
 
@@ -16,10 +17,14 @@ Mesh (the only places that touch devices; ``refine_stage`` stays host side and h
   the loader reads them; every device multiplies its bands by its columns of the mixing matrix into its own
   partial sum, and one rank-ordered sum per k chunk gives every process the mixed bands.  No process ever holds
   a band window.
+* :class:`ChunkMixer`: the same sums fed chunk by chunk, by ``mix_band_chunks`` or by the weight sweep of the
+  sampling stage, which reads the same band chunks before the point count is known.  Bands kept there are
+  mixed with ``SKETCH_KEPT`` (64, 64, 128) combinations; any smaller sketch is their first columns
+  (:func:`block_mix`, :func:`narrow_kept`), and the refinement does not read the file again.
 * :func:`spread_mixed`: the file needs unfolding.  Each process reads the window of its own k (one k at a time),
   forms the combinations on its device, and the mixed bands cross between processes on the devices.
 
-Both return, on every process, the host array ``(n_k, n_rows, n_s, n_G)`` of the CARRIED bands: the sketched
+All return, on every process, a host array ``(n_k, n_rows, n_s, n_G)`` of the CARRIED bands: the sketched
 band axis followed by the exact bands the exchange-error estimate needs (:func:`exact_bands`: the left bands
 near the gap and the occupied right bands; :func:`carried_rows`).
 
@@ -29,6 +34,8 @@ zeros.
 """
 from __future__ import annotations
 
+import time
+
 import numpy as np
 
 SKETCH_STREAM = 4242            # offset of the generator seed of the band sketch
@@ -37,6 +44,9 @@ SKETCH_STEP = 16                # K is a multiple of this
 SKETCH_PAIRS_PER_POINT = 4      # the rule: K x 3 K x n_k sketched pairs >= this many per point
 MIX_CHUNK_BYTES = 1 << 30       # mixed bands of one k chunk, and one device's share of one band chunk
 SPREAD_CHUNK_BYTES = 4 << 30    # mixed bands crossing between processes at once
+SKETCH_KEPT = 64                # K of the bands kept from the weight sweep: 64, 64 and 128 combinations
+KEEP_HOST_BYTES = 16 << 30      # the kept bands on the host of one process; above it the file is read again
+KEEP_DEVICE_BYTES = 12 << 30    # one k chunk of them on a device during the sweep (three arrays, ChunkMixer)
 
 _PROGRAMS: dict = {}
 
@@ -208,6 +218,65 @@ def carried_rows(blocks, n_band: int, bands) -> np.ndarray:
     return np.concatenate([mix_matrix(blocks, n_band), keep], axis=0)
 
 
+def narrow_reason(blocks_kept, blocks) -> str | None:
+    """Why bands mixed with ``blocks_kept`` cannot give the band axis of ``blocks`` (``None``: they can).
+
+    They can when, block by block (both from :func:`sketch_plan` of the same windows and seed): the spans are
+    equal, and either the kept block is exact (any combinations of it can be formed), or both are sketched, the
+    wanted one with no more combinations, and its mixing rows are the first of the kept ones rescaled
+    (:func:`block_mix`; checked on the numbers, not assumed)."""
+    for name, (lo_k, hi_k, mix_k), (lo, hi, mix) in zip(("left", "occupied", "empty"), blocks_kept, blocks):
+        if (lo_k, hi_k) != (lo, hi):
+            return f"the {name} block spans bands [{lo}, {hi}), the kept one [{lo_k}, {hi_k})"
+        if hi <= lo or mix_k is None:
+            continue
+        if mix is None:
+            return f"the {name} block is wanted exact and was kept as {int(mix_k.shape[0])} combinations"
+        k_kept, k = int(mix_k.shape[0]), int(mix.shape[0])
+        if k > k_kept:
+            return f"the {name} block wants {k} combinations, more than the {k_kept} kept"
+        first = np.sqrt(k_kept / float(k)) * mix_k[:k]
+        if not np.allclose(mix, first, rtol=0.0, atol=1e-9 * float(np.abs(first).max())):
+            return f"the {name} block's combinations are not the first {k} of the {k_kept} kept"
+    return None
+
+
+def narrow_kept(kept: np.ndarray, blocks_kept, blocks) -> int:
+    """IN PLACE: the rows of ``kept (n_k, rows, n_s, n_G)`` mixed with ``blocks_kept`` become, at the front,
+    the band axis of ``blocks`` (:func:`apply_sketch` of it); returns its length.  Call only when
+    :func:`narrow_reason` is ``None``.
+
+    Per block: the first ``K`` of ``K'`` kept combinations times ``sqrt(K' / K)`` (the scale of
+    :func:`sketch_plan`: a subset of the columns of a random orthonormal basis is again one); the block's
+    combinations of exact bands that were kept (a host product, ``K n n_s n_G`` operations per k: only blocks
+    with no more bands than their kept K); or the exact bands as they are.  Rows only move toward the front and
+    the rows behind the kept sketch (the exact bands of the estimate) are not touched, so nothing is allocated
+    beyond one block of one k."""
+    src = dst = 0
+    for (lo, hi, mix_k), (_, _, mix) in zip(blocks_kept, blocks):
+        n = hi - lo
+        if n <= 0:
+            continue
+        rows_k = n if mix_k is None else int(mix_k.shape[0])
+        rows = n if mix is None else int(mix.shape[0])
+        for i in range(kept.shape[0]):
+            if mix_k is not None:
+                scale = np.sqrt(rows_k / float(rows))
+                if scale != 1.0 or dst != src:
+                    # forward, in pieces no longer than the shift: a piece's target never overlaps its source
+                    # nor any source row still to come
+                    step = rows if dst == src else src - dst
+                    for j in range(0, rows, step):
+                        m = min(step, rows - j)
+                        np.multiply(kept[i, src + j:src + j + m], scale, out=kept[i, dst + j:dst + j + m])
+            elif mix is not None:
+                kept[i, dst:dst + rows] = np.tensordot(mix, kept[i, src:src + n], axes=(1, 0))
+            elif dst != src:
+                kept[i, dst:dst + n] = kept[i, src:src + n].copy()
+        src, dst = src + rows_k, dst + rows
+    return dst
+
+
 # ── mesh: the combinations formed on the devices ─────────────────────────────────────────────────────────────────────
 def chunk_plan(n_k: int, n_band: int, n_rows: int, n_s: int, n_g: int, n_dev: int,
                chunk_bytes: int = MIX_CHUNK_BYTES) -> tuple[int, int]:
@@ -262,6 +331,145 @@ def _mix_programs(mesh, k_chunk: int, n_rows: int, n_s: int, n_g: int):
     return _PROGRAMS[key]
 
 
+class ChunkMixer:
+    """``out[k] = m_rows @ psi[k, band0 : band0 + n_band]`` on the band axis, ``(n_k, n_rows, n_s, n_G)``
+    complex128 on the host of every process, accumulated on the devices from band-sharded chunks as a loop
+    reads them: per k chunk :meth:`begin`, one :meth:`add` per band chunk, :meth:`end`.
+
+    The loop is the intake's own (:func:`mix_band_chunks`) or the weight sweep of the sampling stage
+    (``sampling_metric.build_feature_metric_diagonal(band_sink=...)``), which reads the same band chunks for the
+    k-means weight: mixing them there saves the refinement a second pass over the file.  Either way the device
+    programs are :func:`_mix_programs`: every device multiplies its bands of a chunk by its columns of
+    ``m_rows`` into its own partial sum, and one rank-ordered sum per k chunk brings the mixed bands to every
+    process.  Every process runs the same calls with the same shapes.
+
+    ``m_rows (n_rows, n_band)`` complex128 (:func:`carried_rows`); ``band0`` the file band of its first column;
+    ``n_k`` the k of the output.  ``strict`` (the intake): a chunk of the wrong shape raises.  Otherwise (a
+    foreign loop) anything that would leave the sums wrong or too large sets :attr:`declined` (a phrase), frees
+    what was held and turns every later call into nothing, and :meth:`result` is ``None``: a chunk of the wrong
+    shape; a k or a band shown twice; a band of the window never shown; a k never shown; a k chunk whose kept
+    bands pass ``device_bytes`` on a device (three arrays of ``k_chunk n_rows n_s n_G`` numbers are alive in
+    :meth:`add`: the partial sums, the product and the new sums).  Bands outside the window are ignored.
+    """
+
+    def __init__(self, m_rows, band0: int, n_k: int, n_s: int, n_g: int, mesh, *, strict: bool = False,
+                 device_bytes: float | None = None):
+        self.m_rows = np.asarray(m_rows, dtype=np.complex128)
+        self.n_rows, self.n_band = (int(v) for v in self.m_rows.shape)
+        self.band0, self.n_k, self.n_s, self.n_g = int(band0), int(n_k), int(n_s), int(n_g)
+        self.mesh, self.strict, self.device_bytes = mesh, bool(strict), device_bytes
+        self.declined: str | None = None
+        self.out: np.ndarray | None = None
+        self.seconds = 0.0                      # wall time of begin / add / end, device work and host copy included
+        self._done = np.zeros(self.n_k, dtype=bool)
+        self._open: dict | None = None
+
+    @property
+    def host_bytes(self) -> int:
+        """Bytes of the result on the host of one process."""
+        return self.n_k * self.n_rows * self.n_s * self.n_g * 16
+
+    def _decline(self, why: str) -> None:
+        if self.strict:
+            raise ValueError(why)
+        if self._open is not None:
+            self._open["acc"].delete()
+        self._open, self.out, self.declined = None, None, str(why)
+
+    def begin(self, slots) -> None:
+        """Start a k chunk; ``slots``: the output k of each of its rows, in the order the chunks will hold them."""
+        if self.declined is not None:
+            return
+        t0 = time.perf_counter()
+        slots = [int(s) for s in slots]
+        if self._open is not None:
+            return self._decline("a k chunk was started before the last one ended")
+        if not slots or len(set(slots)) != len(slots) or min(slots) < 0 or max(slots) >= self.n_k \
+                or self._done[slots].any():
+            return self._decline(f"k rows {slots} are outside the {self.n_k} k of the grid or were read twice")
+        on_device = 3 * len(slots) * self.n_rows * self.n_s * self.n_g * 16
+        if self.device_bytes is not None and on_device > float(self.device_bytes):
+            return self._decline(f"a k chunk of {len(slots)} k needs {on_device / 2.0 ** 30:.1f} GiB per device "
+                                 f"for the kept bands, above the {float(self.device_bytes) / 2.0 ** 30:.1f} allowed")
+        zeros, add, total = _mix_programs(self.mesh, len(slots), self.n_rows, self.n_s, self.n_g)
+        self._open = dict(slots=slots, acc=zeros(), add=add, total=total,
+                          seen=np.zeros(self.n_band, dtype=bool))
+        self.seconds += time.perf_counter() - t0
+
+    def add(self, lo: int, hi: int, arr) -> None:
+        """Bands ``[lo, hi)`` (file bands) of the open k chunk: ``arr (k_chunk, nb_padded, n_s, n_G)`` at
+        ``P(None, mesh axes, None, None)``, its first ``hi - lo`` bands real and the rest zero.  ``arr`` is
+        only read."""
+        from jax.sharding import NamedSharding, PartitionSpec
+
+        from common.collectives import device_put_process_local
+
+        if self.declined is not None:
+            return
+        t0 = time.perf_counter()
+        lo, hi = int(lo), int(hi)
+        a, b = max(lo, self.band0), min(hi, self.band0 + self.n_band)
+        if a >= b:
+            return                                  # no band of the window in this chunk
+        cur = self._open
+        if cur is None:
+            return self._decline("a band chunk was shown outside a k chunk")
+        shape = tuple(int(v) for v in arr.shape)
+        n_dev = int(self.mesh.devices.size)
+        if (len(shape) != 4 or shape[0] != len(cur["slots"]) or shape[1] < hi - lo or shape[1] % n_dev
+                or shape[2:] != (self.n_s, self.n_g)):
+            return self._decline(f"band-sharded load of bands [{lo}, {hi}) returned {shape}: want "
+                                 f"({len(cur['slots'])}, at least {hi - lo} bands in a multiple of the {n_dev} "
+                                 f"devices, {self.n_s}, {self.n_g})")
+        if cur["seen"][a - self.band0:b - self.band0].any():
+            return self._decline(f"bands [{a}, {b}) were shown twice for one k chunk")
+        mix_chunk = np.zeros((self.n_rows, shape[1]), dtype=np.complex128)
+        mix_chunk[:, a - lo:b - lo] = self.m_rows[:, a - self.band0:b - self.band0]
+        mix_sh = NamedSharding(self.mesh, PartitionSpec(None, tuple(self.mesh.axis_names)))
+        new = cur["add"](cur["acc"], device_put_process_local(mix_chunk, mix_sh), arr)
+        cur["acc"].delete()
+        cur["acc"] = new
+        cur["seen"][a - self.band0:b - self.band0] = True
+        new.block_until_ready()                     # so that ``seconds`` holds the products, not their dispatch
+        self.seconds += time.perf_counter() - t0
+
+    def end(self) -> None:
+        """Close the k chunk: one ordered sum over the devices, then the mixed bands to this process's host."""
+        if self.declined is not None:
+            return
+        t0 = time.perf_counter()
+        cur = self._open
+        if cur is None:
+            return self._decline("a k chunk was ended that was never started")
+        if not cur["seen"].all():
+            missing = np.flatnonzero(~cur["seen"]) + self.band0
+            return self._decline(f"bands [{int(missing[0])}, {int(missing[-1]) + 1}) of the window were never "
+                                 f"shown for k rows {cur['slots']}")
+        self._open = None
+        res = cur["total"](cur["acc"])
+        if self.out is None:
+            self.out = np.zeros((self.n_k, self.n_rows, self.n_s, self.n_g), dtype=np.complex128)
+        self.out[cur["slots"]] = np.asarray(res.addressable_data(0))
+        res.delete()
+        cur["acc"].delete()
+        self._done[cur["slots"]] = True
+        self.seconds += time.perf_counter() - t0
+
+    def result(self) -> np.ndarray | None:
+        """The mixed bands, or ``None`` (then :attr:`declined` says why)."""
+        if self.declined is None and (self._open is not None or not self._done.all()):
+            self._decline(f"{int((~self._done).sum())} of the {self.n_k} k were never read to the end")
+        return None if self.declined is not None else self.out
+
+    def drop(self) -> None:
+        """Forget the result (its host memory) and anything still on the devices."""
+        if self._open is not None:
+            self._open["acc"].delete()
+        self._open, self.out = None, None
+        if self.declined is None:
+            self.declined = "dropped"
+
+
 def mix_band_chunks(load, m_rows, band0: int, k_rows, n_s: int, n_g: int, mesh, *,
                     chunk_bytes: int = MIX_CHUNK_BYTES) -> np.ndarray:
     """``out[k] = m_rows @ psi[k_rows[k], band0 : band0 + n_band]`` on the band axis, ``(n_k, n_rows, n_s, n_G)``
@@ -274,42 +482,24 @@ def mix_band_chunks(load, m_rows, band0: int, k_rows, n_s: int, n_g: int, mesh, 
 
     Each chunk stays band-sharded as it was read: every device multiplies its bands by its columns of
     ``m_rows`` into its own partial sum, and one rank-ordered sum per k chunk brings the mixed bands to every
-    process.  Chunks follow :func:`chunk_plan`.
+    process (:class:`ChunkMixer`).  Chunks follow :func:`chunk_plan`.
     """
-    from jax.sharding import NamedSharding, PartitionSpec
-
-    from common.collectives import device_put_process_local
-
     m_rows = np.asarray(m_rows, dtype=np.complex128)
     n_rows, n_band = (int(v) for v in m_rows.shape)
     k_rows = [int(v) for v in k_rows]
     nk = len(k_rows)
-    n_dev = int(mesh.devices.size)
-    k_chunk, band_chunk = chunk_plan(nk, n_band, n_rows, n_s, n_g, n_dev, chunk_bytes)
-    zeros, add, total = _mix_programs(mesh, k_chunk, n_rows, n_s, n_g)
-    mix_sh = NamedSharding(mesh, PartitionSpec(None, tuple(mesh.axis_names)))
+    k_chunk, band_chunk = chunk_plan(nk, n_band, n_rows, n_s, n_g, int(mesh.devices.size), chunk_bytes)
     band0 = int(band0)
-    out = np.zeros((nk, n_rows, int(n_s), int(n_g)), dtype=np.complex128)
+    mixer = ChunkMixer(m_rows, band0, nk, n_s, n_g, mesh, strict=True)
     for c0 in range(0, nk, k_chunk):
-        rows = tuple(k_rows[c0:c0 + k_chunk])
-        acc = zeros()
+        mixer.begin(range(c0, c0 + k_chunk))
         for lo in range(band0, band0 + n_band, band_chunk):
             hi = min(lo + band_chunk, band0 + n_band)
-            arr = load(lo, hi, rows)
-            if int(arr.shape[1]) < hi - lo or int(arr.shape[1]) % n_dev:
-                raise ValueError(f"band-sharded load of bands [{lo}, {hi}) returned {tuple(arr.shape)}: want at "
-                                 f"least {hi - lo} bands in a multiple of the {n_dev} devices")
-            mix_chunk = np.zeros((n_rows, int(arr.shape[1])), dtype=np.complex128)
-            mix_chunk[:, :hi - lo] = m_rows[:, lo - band0:hi - band0]
-            new = add(acc, device_put_process_local(mix_chunk, mix_sh), arr)
+            arr = load(lo, hi, tuple(k_rows[c0:c0 + k_chunk]))
+            mixer.add(lo, hi, arr)
             del arr
-            acc.delete()
-            acc = new
-        res = total(acc)
-        out[c0:c0 + k_chunk] = np.asarray(res.addressable_data(0))
-        res.delete()
-        acc.delete()
-    return out
+        mixer.end()
+    return mixer.result()
 
 
 def process_local_device_ordinals(mesh) -> list[int]:

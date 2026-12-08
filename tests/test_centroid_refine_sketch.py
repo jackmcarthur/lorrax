@@ -88,9 +88,11 @@ def test_block_projectors_are_unbiased():
 
 
 def test_first_columns_of_a_wider_sketch_are_the_sketch():
-    """The draw of a block is made column by column from the block's own generator, so the mixing rows at K are
-    the first K of those at any K' > K, rescaled by sqrt(K' / K), and do not depend on the other blocks' sizes."""
-    from centroid.refine_sketch import block_mix, sketch_plan
+    """Bands mixed once with K' combinations per block serve any sketch with K <= K': the draw of a block is
+    made column by column from its own generator, so the mixing rows at K are the first K of those at K',
+    rescaled by sqrt(K' / K); the projector of the first K combinations is unbiased exactly as that of a sketch
+    drawn at K (the checks of ``test_block_projectors_are_unbiased``, on the narrowed bands)."""
+    from centroid.refine_sketch import apply_sketch, block_mix, narrow_kept, narrow_reason, sketch_plan
     for n, k, wide in ((30, 10, 20), (144, 32, 64), (300, 96, 128), (12, 5, 11)):
         np.testing.assert_allclose(block_mix(7, 2, n, k), np.sqrt(wide / k) * block_mix(7, 2, n, wide)[:k],
                                    rtol=0.0, atol=1e-12)
@@ -101,6 +103,53 @@ def test_first_columns_of_a_wider_sketch_are_the_sketch():
     np.testing.assert_array_equal(a[2][2], b[2][2])
     np.testing.assert_allclose(b[0][2], np.sqrt(6 / 3) * a[0][2][:3], rtol=0.0, atol=1e-12)
     assert np.abs(a[0][2][:5, :10] - a[1][2]).max() > 1e-3                     # blocks draw from other streams
+
+    # kept with (8, 8, 20) combinations; wanted (6, 5, 10): the first columns of every block
+    psi = _psi(seed=3)
+    kept_blocks = sketch_plan(left, right, n_occ, (8, 8, 20), seed=0)[0]
+    blocks, new_left, new_right, new_occ = sketch_plan(left, right, n_occ, (6, 5, 10), seed=0)
+    assert narrow_reason(kept_blocks, blocks) is None
+    exact = psi[[9, 10, 11, 0, 1]]                                             # rows behind the sketch: not touched
+    kept = np.concatenate([apply_sketch(psi, kept_blocks), exact])[None].copy()
+    assert narrow_kept(kept, kept_blocks, blocks) == 21
+    out = kept[0, :21]
+    np.testing.assert_allclose(out, apply_sketch(psi, blocks), rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(kept[0, 36:], exact)
+    for lo, hi, n in ((0, 6, 12), (6, 11, 10), (11, 21, 30)):
+        phi = out[lo:hi].reshape(hi - lo, -1)
+        np.testing.assert_allclose(phi @ phi.conj().T, (n / (hi - lo)) * np.eye(hi - lo), atol=1e-12)
+        np.testing.assert_allclose(np.trace(_projector(out[lo:hi])).real, n, rtol=1e-12)   # the trace is exact
+    # ... and the mean over seeds of the projector of the first 10 of 20 combinations is the block's projector
+    def first_ten(seed):
+        wide = sketch_plan(left, right, n_occ, (0, 0, 20), seed=seed)[0]
+        want = sketch_plan(left, right, n_occ, (0, 0, 10), seed=seed)[0]
+        rows = apply_sketch(psi, wide)[None].copy()
+        assert narrow_reason(wide, want) is None and narrow_kept(rows, wide, want) == 22
+        return _projector(rows[0, 12:22])
+    p_true = _projector(psi[12:40])
+    mean = np.mean([first_ten(s) for s in range(400)], axis=0)
+    assert np.abs(mean - p_true).max() < 0.05 < np.abs(first_ten(0) - p_true).max()
+
+    # a kept block that is exact serves any sketch of it (a host product); exact stays exact, moved forward
+    kept_blocks = sketch_plan(left, right, n_occ, (12, 10, 20), seed=0)[0]     # left and occupied exact, empty 20
+    assert [m is None for _, _, m in kept_blocks] == [True, True, False]
+    for sizes in ((6, 5, 10), (6, 0, 20), (0, 5, 3)):
+        blocks = sketch_plan(left, right, n_occ, sizes, seed=0)[0]
+        kept = apply_sketch(psi, kept_blocks)[None].copy()
+        assert narrow_reason(kept_blocks, blocks) is None
+        n_rows = narrow_kept(kept, kept_blocks, blocks)
+        np.testing.assert_allclose(kept[0, :n_rows], apply_sketch(psi, blocks), rtol=1e-12, atol=1e-12)
+    # what the kept bands cannot give
+    kept_blocks = sketch_plan(left, right, n_occ, (8, 8, 20), seed=0)[0]
+    why = lambda sizes, seed=0, l=left: narrow_reason(kept_blocks, sketch_plan(l, right, n_occ, sizes, seed=seed)[0])
+    assert why((8, 8, 20)) is None and why((1, 1, 1)) is None
+    assert why((9, 5, 10)) == "the left block wants 9 combinations, more than the 8 kept"
+    assert why((6, 5, 24)) == "the empty block wants 24 combinations, more than the 20 kept"
+    assert why((6, 0, 10)) == "the occupied block is wanted exact and was kept as 8 combinations"
+    assert why((6, 5, 10), seed=1) == "the left block's combinations are not the first 6 of the 8 kept"
+    assert why((6, 5, 10), l=(0, 11)) == "the left block spans bands [0, 11), the kept one [0, 12)"
+    # the layout that holds the exact bands once (0,0,V) wants the left block exact
+    assert why((0, 0, 10)) == "the left block is wanted exact and was kept as 8 combinations"
 
 
 def test_parser_and_the_rule():
@@ -226,6 +275,87 @@ def test_mixing_band_sharded_chunks_is_the_host_mixing():
         import jax
         mix_band_chunks(lambda lo, hi, r: jax.numpy.zeros((len(r), hi - lo - 1, ns, ng)), rows, h0, k_rows, ns, ng,
                         mesh)
+
+
+def _sweep(load, sink, k_rows, lo, hi, k_chunk, band_chunk, skip=()):
+    """The calls the weight sweep of the sampling stage makes on its ``band_sink``
+    (``sampling_metric.build_feature_metric_diagonal``): per k chunk ``begin(rows)``, one ``add`` per band chunk
+    of ``[lo, hi)`` right after its load, ``end()``."""
+    for c0 in range(0, len(k_rows), k_chunk):
+        rows = tuple(k_rows[c0:c0 + k_chunk])
+        sink.begin(rows)
+        for b0 in range(lo, hi, band_chunk):
+            b1 = min(b0 + band_chunk, hi)
+            if (b0, b1) not in skip:
+                sink.add(b0, b1, load(b0, b1, rows))
+        sink.end()
+
+
+def test_chunks_of_a_foreign_loop_give_the_intakes_bands():
+    """``ChunkMixer`` fed by another loop's band chunks (other k chunks, other band chunks, bands outside the
+    window, k chunks in another order) returns what the intake's own read of the file returns; whatever would
+    leave the sums wrong makes it decline with a phrase and hold nothing."""
+    import jax.numpy as jnp
+    from centroid.refine_sketch import ChunkMixer, carried_rows, mix_band_chunks, sketch_plan
+    mesh = _mesh22()
+    rng = np.random.default_rng(9)
+    nk, ns, ng = 6, 2, 17
+    h0, h1 = 4, 47
+    psi = rng.standard_normal((nk, 50, ns, ng)) + 1j * rng.standard_normal((nk, 50, ns, ng))
+    blocks, _, _, _ = sketch_plan((0, 12), (0, 43), 9, (5, 4, 7), seed=3)
+    rows = carried_rows(blocks, h1 - h0, np.arange(12))
+    load = _band_sharded_loader(psi, mesh, [])
+    every_k = list(range(nk))
+    want = mix_band_chunks(load, rows, h0, every_k, ns, ng, mesh)             # the intake's read of the file
+    for k_chunk, band_chunk in ((3, 7), (2, 50), (6, 16), (1, 3)):            # the sweep reads bands [0, 50)
+        mixer = ChunkMixer(rows, h0, nk, ns, ng, mesh)
+        _sweep(load, mixer, every_k, 0, 50, k_chunk, band_chunk)
+        got = mixer.result()
+        assert mixer.declined is None and got.shape == want.shape == (nk, 28, ns, ng)
+        np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)
+        assert mixer.host_bytes == got.nbytes and mixer.seconds > 0.0
+    mixer = ChunkMixer(rows, h0, nk, ns, ng, mesh)
+    _sweep(load, mixer, [4, 5, 0, 1, 2, 3], 0, 50, 2, 16)                     # begin names the output k
+    np.testing.assert_allclose(mixer.result(), want, rtol=1e-12, atol=1e-12)
+    mixer.drop()
+    assert mixer.result() is None and mixer.out is None
+
+    def declined(run, **kw):
+        mixer = ChunkMixer(rows, h0, nk, ns, ng, mesh, **kw)
+        run(mixer)
+        assert mixer.result() is None and mixer.out is None and mixer._open is None
+        mixer.begin((0,)), mixer.add(0, 50, None), mixer.end()                # every later call is nothing
+        return mixer.declined
+    assert declined(lambda m: _sweep(load, m, every_k, 0, 50, 3, 7, skip=((21, 28),))) == \
+        "bands [21, 28) of the window were never shown for k rows [0, 1, 2]"
+    assert declined(lambda m: _sweep(load, m, every_k, 0, 40, 3, 7)) == \
+        "bands [40, 47) of the window were never shown for k rows [0, 1, 2]"
+    assert declined(lambda m: _sweep(load, m, [0, 1, 2, 3], 0, 50, 2, 16)) == "2 of the 6 k were never read to the end"
+    assert declined(lambda m: _sweep(load, m, [0, 1, 2, 0, 1, 2], 0, 50, 3, 16)) == \
+        "k rows [0, 1, 2] are outside the 6 k of the grid or were read twice"
+
+    def twice(m):
+        m.begin((0, 1, 2))
+        m.add(0, 16, load(0, 16, (0, 1, 2)))
+        m.add(8, 24, load(8, 24, (0, 1, 2)))
+    assert declined(twice) == "bands [8, 24) were shown twice for one k chunk"
+
+    def short(m):
+        m.begin((0, 1))
+        m.add(4, 20, jnp.zeros((2, 15, ns, ng), dtype=jnp.complex128))
+    assert declined(short).startswith("band-sharded load of bands [4, 20) returned (2, 15, 2, 17): want (2, at "
+                                      "least 16 bands in a multiple of the 4 devices, 2, 17)")
+    assert declined(lambda m: m.add(0, 16, load(0, 16, (0, 1)))) == "a band chunk was shown outside a k chunk"
+    # a device allowance: three arrays of one k chunk's mixed bands
+    per_k = 3 * rows.shape[0] * ns * ng * 16
+    fits = ChunkMixer(rows, h0, nk, ns, ng, mesh, device_bytes=2 * per_k)
+    _sweep(load, fits, every_k, 0, 50, 2, 16)
+    np.testing.assert_allclose(fits.result(), want, rtol=1e-12, atol=1e-12)
+    assert declined(lambda m: _sweep(load, m, every_k, 0, 50, 3, 16), device_bytes=2 * per_k).startswith(
+        "a k chunk of 3 k needs ")
+    # the intake's own mixer is strict: the same faults raise
+    with pytest.raises(ValueError, match="were shown twice"):
+        twice(ChunkMixer(rows, h0, nk, ns, ng, mesh, strict=True))
 
 
 def test_mixing_each_process_its_own_k_is_the_host_mixing():
@@ -411,6 +541,131 @@ def test_stage_intake_reads_band_sharded_chunks_or_each_process_its_own_k():
                        cells=wfn.box_index(), n_points=100)
     assert (empty.left_e, empty.right_e, empty.n_judged, empty.n_exact) == ((0, 10), (10, 10), 10, 10)
     assert all(b[2] for b in empty.blocks) and empty.sizes == (0, 0, 0) and not empty.by_rule
+
+
+def test_bands_kept_from_the_weight_sweep_are_the_intakes(monkeypatch):
+    """``keep_face_bands`` before the weight sweep, the sweep's calls on its mixer, then ``face_bands(kept=...)``:
+    the bands handed over equal those the intake reads from the file, for a sketch whose blocks are the first
+    columns of the kept ones, combinations of kept exact bands, or exact; and the file is not read again.
+    When the kept bands cannot serve (more combinations wanted than kept, a sweep that missed bands, another
+    seed) the intake reads the file and the line says why; nothing is kept on the kernel step, for a file that
+    needs unfolding, or above the host allowance."""
+    from types import SimpleNamespace
+    from centroid import refine_sketch
+    from centroid.refine_stage import face_bands, keep_face_bands
+    mesh = _mesh22()
+    rng = np.random.default_rng(21)
+    nk, nb, ns, ng = 6, 120, 2, 17
+    psi = rng.standard_normal((nk, nb, ns, ng)) + 1j * rng.standard_normal((nk, nb, ns, ng))
+    windows = ((2, 52), (0, 120))                # 50 left bands, 40 occupied and 80 empty right bands
+    geometry = dict(hull=(0, 120), left_rel=(2, 52), right_rel=(0, 120), n_occ_rel=40)
+
+    def loader(**kw):
+        wfn = _Loader(psi, mesh, **kw)
+        wfn.occs = np.repeat([[1.0] * 40 + [0.0] * 80], nk, axis=0)
+        return wfn
+
+    def sweep(wfn, kept, **kw):
+        from common.wfn_layout import band_sphere_spec
+        from wfn_loader import IBZRows
+        load = lambda lo, hi, rows: wfn.load(bands=(lo, hi), k=IBZRows(rows), sharding=band_sphere_spec())
+        _sweep(load, kept.mixer, list(range(nk)), 0, nb, kw.pop("k_chunk", 3), kw.pop("band_chunk", 28), **kw)
+
+    def both(args, kept_args=None, sweep_kw=None, **kw):
+        """The bands by the intake's read; then kept from a sweep: (intake, handed over, loads after the sweep)."""
+        wfn = loader()
+        sym = wfn.symmetry()
+        common = dict(kvecs_full=wfn.kvecs(), cells=wfn.box_index(), n_points=100, **geometry, **kw)
+        ref = face_bands(args, wfn, sym, mesh, **common)
+        kept = keep_face_bands(kept_args or args, wfn, sym, mesh, windows=windows, deck=None)
+        sweep(wfn, kept, **(sweep_kw or {}))
+        before = len(wfn.calls)
+        got = face_bands(args, wfn, sym, mesh, kept=kept, **common)
+        assert kept.mixer is None                                              # one taker
+        return ref, got, len(wfn.calls) - before
+
+    def same_bands(ref, got):
+        for name in ("left", "right", "n_occ", "left_e", "right_e", "n_occ_e", "sizes", "by_rule", "blocks",
+                     "lowered_from", "n_sketch", "n_exact"):
+            assert getattr(got, name) == getattr(ref, name), name
+        np.testing.assert_array_equal(got.judged, ref.judged)
+        for k in range(nk):
+            assert got.read_sketch(k).shape == ref.read_sketch(k).shape == (ref.n_sketch, ns, ng)
+            np.testing.assert_allclose(got.read_sketch(k), ref.read_sketch(k), rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(got.read_exact(k), ref.read_exact(k), rtol=1e-12, atol=1e-12)
+
+    rule = SimpleNamespace(refine_sketch=None, refine_step="face", seed=3)
+    # kept with 36, 36 and 72 combinations: the rule's 32, 32, 64 are the first columns of every block
+    monkeypatch.setattr(refine_sketch, "SKETCH_KEPT", 36)
+    ref, got, reads = both(rule)
+    assert ref.sizes == (32, 32, 64) and ref.blocks == ((50, 32, False), (40, 32, False), (80, 64, False))
+    same_bands(ref, got)
+    assert reads == 0 and got.carried.shape == (nk, 36 + 36 + 72 + 50 + 40, ns, ng)
+    assert "read as band-sharded chunks of the file, mixed on the devices" in ref.text()
+    assert "read as the bands the weight sweep kept (its band-sharded chunks, mixed on the devices there with " \
+           "sketch 36,36,72 in about " in got.text() and got.text().endswith("s; the file is not read again)")
+    # ... and so are sizes the stage lowered for memory
+    ref, got, reads = both(rule, sizes=(16, 16, 32), lowered_from=48)
+    same_bands(ref, got)
+    assert reads == 0 and got.blocks == ((50, 16, False), (40, 16, False), (80, 32, False))
+    # kept with 44, 44 and 88: the left block's first 32 columns; the occupied and empty bands were kept exact
+    # (40 <= 44, 80 <= 88) and their combinations are formed on the host
+    monkeypatch.setattr(refine_sketch, "SKETCH_KEPT", 44)
+    ref, got, reads = both(rule)
+    same_bands(ref, got)
+    assert reads == 0 and got.carried.shape == (nk, 44 + 40 + 80 + 50 + 40, ns, ng)
+    # the real constant: every block of this file is kept exact (64, 64, 128)
+    monkeypatch.undo()
+    assert refine_sketch.SKETCH_KEPT == 64
+    ref, got, reads = both(rule, sweep_kw=dict(k_chunk=2, band_chunk=50))
+    same_bands(ref, got)
+    assert reads == 0 and "with sketch 64,64,128 in about" in got.text()
+    # sizes named on the command line are known before the sweep: kept as they are, nothing to narrow
+    for text in ("5,4,7", "0,0,9", "0,0,0"):
+        named = SimpleNamespace(refine_sketch=text, refine_step="face", seed=3)
+        ref, got, reads = both(named)
+        same_bands(ref, got)
+        assert reads == 0 and f"with sketch {text} in about" in got.text()
+        assert got.carried.shape[1] == ref.carried.shape[1]                    # the same rows: no slack
+
+    # the kept bands cannot serve: the intake reads the file, and the line says why
+    monkeypatch.setattr(refine_sketch, "SKETCH_KEPT", 16)
+    ref, got, reads = both(rule)                                               # the rule wants 32 of 16 kept
+    same_bands(ref, got)
+    assert reads > 0 and got.carried.shape == ref.carried.shape
+    assert got.text().endswith("read as band-sharded chunks of the file, mixed on the devices (the bands of the "
+                               "weight sweep were not used: the left block wants 32 combinations, more than the "
+                               "16 kept)")
+    monkeypatch.undo()
+    ref, got, reads = both(rule, sweep_kw=dict(skip=((28, 56),)))              # a sweep that missed a band chunk
+    same_bands(ref, got)
+    assert reads > 0 and "were not used: bands [28, 56) of the window were never shown for k rows [0, 1, 2])" \
+        in got.text()
+    other_seed = SimpleNamespace(refine_sketch=None, refine_step="face", seed=4)
+    ref, got, reads = both(rule, kept_args=other_seed)
+    same_bands(ref, got)
+    assert reads > 0 and "were not used: they were kept for other windows or another seed)" in got.text()
+    monkeypatch.setattr(refine_sketch, "KEEP_DEVICE_BYTES", 1 << 16)           # a device allowance the sweep passes
+    ref, got, reads = both(rule)
+    same_bands(ref, got)
+    assert reads > 0 and "were not used: a k chunk of 3 k needs " in got.text()
+    monkeypatch.undo()
+
+    # nothing is kept, and nothing runs, where the sweep's chunks cannot serve
+    wfn = loader()
+    keep = lambda args, w=wfn: keep_face_bands(args, w, w.symmetry(), mesh, windows=windows, deck=None)
+    assert keep(SimpleNamespace(refine_sketch=None, refine_step="kernel", seed=3)) is None
+    assert keep(SimpleNamespace(seed=3)) is None                               # no --refine-step: the kernel
+    assert keep(rule, loader(full=False)) is None                              # each process reads its own k
+    assert keep(rule, loader(shuffled=True)) is None
+    kept = keep(rule)
+    assert kept is not None and kept.sizes == (64, 64, 128) and kept.mixer.host_bytes == nk * 260 * ns * ng * 16
+    kept.drop()
+    assert kept.mixer is None and kept.take(blocks=[], bands=kept.bands, seed=3, **geometry)[3] == \
+        "they were taken before"
+    monkeypatch.setattr(refine_sketch, "KEEP_HOST_BYTES", nk * 260 * ns * ng * 16 - 1)
+    assert keep(rule) is None                                                  # above the host allowance
+    assert not wfn.calls                                                       # deciding reads no band
 
 
 def test_where_the_orbitals_come_from():

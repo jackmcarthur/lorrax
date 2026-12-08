@@ -500,8 +500,13 @@ def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
 
 
 def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
-                    densities=None, density_windows=None):
+                    densities=None, density_windows=None, band_sink=None):
     """Build the feature-row norm used by both k-means and pruning.
+
+    ``band_sink`` (EXPERIMENT, ``--refine-step face`` only; ``None``
+    otherwise and the sweep is called as it always was): passed to the
+    sweep, which shows it every band chunk it loads
+    (``refine_stage.keep_face_bands``).
 
     The cheap stage uses ``sqrt(diag(G))`` for the exact left/right windows
     of the final q=0 Gram. Occupations never enter either channel, and the
@@ -543,6 +548,8 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
         else:
             keep = False
             fallback_densities = True
+    if band_sink is not None and mode == "charge":
+        metric_kw["band_sink"] = band_sink
     metric_diagonal = build_feature_metric_diagonal(
         wfn, sym, left_range, right_range, gamma_mode=mode,
         dist_mesh=dist_mesh,
@@ -785,16 +792,30 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     # The weight, and from the same sweep the densities of the two
     # pair-density windows, which the count rule reads.
     densities = {} if args.density_mode == "scalar" else None
+    # EXPERIMENT, --refine-step face: the weight sweep loads the bands the
+    # refinement mixes, so they are mixed there (None on every other run,
+    # and the sweep is then called exactly as before).
+    kept_bands, weight_kw = None, {}
+    if refine:
+        from .refine_stage import keep_face_bands
+        kept_bands = keep_face_bands(
+            args, wfn, sym, mesh,
+            windows=prune_band_ranges(args, n_val, n_cond)[:2],
+            deck=getattr(args, "sigma_deck", None))
+        if kept_bands is not None:
+            weight_kw["band_sink"] = kept_bands.mixer
     with timing.section("setup.weight"):
         if density_start:
             occupied = ((0, int(n_val)), (0, int(n_val)))
             prune_left, prune_right, _ = prune_band_ranges(args, n_val, n_cond)
             weight, weight_label, weight_band_ranges = _resolve_weight(
                 args, wfn, sym, R, tau, dist_mesh=mesh, windows=occupied,
-                densities=densities, density_windows=(prune_left, prune_right))
+                densities=densities, density_windows=(prune_left, prune_right),
+                **weight_kw)
         else:
             weight, weight_label, weight_band_ranges = _resolve_weight(
-                args, wfn, sym, R, tau, dist_mesh=mesh, densities=densities)
+                args, wfn, sym, R, tau, dist_mesh=mesh, densities=densities,
+                **weight_kw)
     counted = _count_rule(args, wfn, densities)
 
     auto = args.n_centroids == AUTO_COUNT
@@ -973,7 +994,9 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                     args, wfn, sym, fft_grid, group=(Rinv, tau),
                     windows=(left, right), deck=getattr(args, "sigma_deck", None),
                     mesh=mesh, log=log,
-                    n_points=int(np.asarray(centroid_indices).shape[0]))
+                    n_points=int(np.asarray(centroid_indices).shape[0]),
+                    kept=kept_bands)
+            kept_bands = None       # the context owns the bands now
             best, met = None, False
             asked = float(getattr(args, "tolerance", 5.0))
             for i in range(len(candidates)):
