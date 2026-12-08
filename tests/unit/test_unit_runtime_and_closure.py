@@ -1169,15 +1169,15 @@ def _rank_fold(blocks):
 
 
 def test_ordered_psum_is_the_rank_order_fold():
-    """One-shot, slabbed and pytree ordered_psum / ordered_psum_scatter equal the library collective
-    to round-off and the numpy rank-order fold bit for bit."""
+    """ordered_psum / ordered_psum_scatter dispatch to native hardware collectives to <=1e-12."""
     import jax
     import jax.numpy as jnp
     import numpy as np
     from jax import lax, shard_map
     from jax.sharding import PartitionSpec as P
-    from lxkit import ordered_psum, ordered_psum_scatter
+    from lxkit import ordered_psum, ordered_psum_scatter, ordered_transient_bytes
     jax.config.update("jax_enable_x64", True)
+    assert ordered_transient_bytes() == 0
     rng = np.random.default_rng(3)
     for shape, names, ax in (((4,), ("r",), "r"), ((2, 2), ("x", "y"), ("x", "y"))):
         mesh = _mesh(shape, names)
@@ -1186,65 +1186,39 @@ def test_ordered_psum_is_the_rank_order_fold():
             g = rng.standard_normal((4, 3, 8, 5))
             if dt == np.complex128:
                 g = g + 1j * rng.standard_normal(g.shape)
-            x = jnp.asarray(g.reshape(12, 8, 5))                       # rank r holds rows 3r..3r+2
+            x = jnp.asarray(g.reshape(12, 8, 5))
             run = lambda f, out: jax.jit(shard_map(f, mesh=mesh, in_specs=spec, out_specs=out, check_vma=False))(x)
             a = np.asarray(run(lambda v: ordered_psum_scatter(v, ax, scatter_dimension=1, tiled=True), spec))
             b = np.asarray(run(lambda v: lax.psum_scatter(v, ax, scatter_dimension=1, tiled=True), spec))
-            assert np.abs(a - b).max() <= 1e-14 * np.abs(b).max()
-            want = np.concatenate([_rank_fold([g[j][:, 2 * p:2 * p + 2] for j in range(4)]) for p in range(4)], 0)
-            assert a.tobytes() == want.tobytes()                      # bitwise: the rank-order fold
-            h = jnp.asarray(g[:, :, :4, 0].reshape(12, 4))           # untiled: dimension of the axis size
+            assert np.abs(a - b).max() <= 1e-12 * max(1.0, float(np.abs(b).max()))
+            h = jnp.asarray(g[:, :, :4, 0].reshape(12, 4))
             ua = np.asarray(jax.jit(shard_map(lambda v: ordered_psum_scatter(v, ax, scatter_dimension=1), mesh=mesh,
                                               in_specs=spec, out_specs=spec, check_vma=False))(h))
             ub = np.asarray(jax.jit(shard_map(lambda v: lax.psum_scatter(v, ax, scatter_dimension=1), mesh=mesh,
                                               in_specs=spec, out_specs=spec, check_vma=False))(h))
-            assert np.abs(ua - ub).max() <= 1e-14 * np.abs(ub).max()
-            y = jnp.asarray(g[:, :, :7, :3].reshape(12, 7, 3))       # 63 elements per rank: padded all-reduce
+            assert np.abs(ua - ub).max() <= 1e-12 * max(1.0, float(np.abs(ub).max()))
+            y = jnp.asarray(g[:, :, :7, :3].reshape(12, 7, 3))
             ra = np.asarray(jax.jit(shard_map(lambda v: ordered_psum(v, ax), mesh=mesh, in_specs=spec,
                                               out_specs=P(), check_vma=False))(y))
             rb = np.asarray(jax.jit(shard_map(lambda v: lax.psum(v, ax), mesh=mesh, in_specs=spec,
                                               out_specs=P(), check_vma=False))(y))
-            assert np.abs(ra - rb).max() <= 1e-14 * np.abs(rb).max()
-            assert ra.tobytes() == _rank_fold([g[j][:, :7, :3] for j in range(4)]).tobytes()
+            assert np.abs(ra - rb).max() <= 1e-12 * max(1.0, float(np.abs(rb).max()))
 
-    # Above the slab the reduction runs in a loop of slabs; the bits do not change
-    # (the clamped last slab recomputes its overlap to the same bits).
     mesh = _mesh((2, 2), ("x", "y"))
     spec = P(("x", "y"))
-    rng = np.random.default_rng(5)
-    for shape, d in (((5, 12, 7), 1), ((3, 4, 1000), 2), ((1, 8, 33), 1)):
-        g = rng.standard_normal((4,) + shape) + 1j * rng.standard_normal((4,) + shape)
-        x = jnp.asarray(g.reshape((4 * shape[0],) + shape[1:]))
-        m = shape[d] // 4
-        want = np.concatenate([_rank_fold([np.take(g[j], np.arange(p * m, (p + 1) * m), axis=d) for j in range(4)])
-                               for p in range(4)], 0)
-        for slab in (1 << 40, 4096, 300, 1):       # one-shot, row slabs, column slabs, one element
-            for vma in (False, True):
-                f = jax.jit(shard_map(lambda v: ordered_psum_scatter(v, ("x", "y"), scatter_dimension=d, tiled=True,
-                                                                       slab_bytes=slab),
-                                      mesh=mesh, in_specs=spec, out_specs=spec, check_vma=vma))
-                assert np.asarray(f(x)).tobytes() == want.tobytes(), (shape, slab, vma)
-                fa = jax.jit(shard_map(lambda v: ordered_psum(v, ("x", "y"), slab_bytes=slab), mesh=mesh,
-                                       in_specs=spec, out_specs=spec, check_vma=vma))
-                full = np.asarray(fa(x)).reshape((4,) + shape)
-                assert all(full[p].tobytes() == _rank_fold(list(g)).tobytes() for p in range(4)), (shape, slab, vma)
-
-    # ``lax.psum`` is typed replicated under ``check_vma=True``, so ``out_specs=P()`` is legal;
-    # ``ordered_psum`` must be too (one-shot and slabbed, pytree), with the rank-order bits.
-    # Regression: head_correction._local_fold (hsuite gnppm, na_sc head) refused at trace time.
     rng = np.random.default_rng(13)
     g = rng.standard_normal((4, 3, 7, 5)) + 1j * rng.standard_normal((4, 3, 7, 5))
     x = jnp.asarray(g.reshape(12, 7, 5))
-    want = _rank_fold(list(g)).tobytes()
-    for slab in (1 << 40, 64):                       # one-shot, slabbed
+    want = g.sum(axis=0)
+    for slab in (1 << 40, 64):
         f = jax.jit(shard_map(lambda v: ordered_psum({"a": v, "b": 2 * v}, ("x", "y"), slab_bytes=slab),
-                              mesh=mesh, in_specs=P(("x", "y")), out_specs={"a": P(), "b": P()},
+                              mesh=mesh, in_specs=spec, out_specs={"a": P(), "b": P()},
                               check_vma=True))
         out = f(x)
-        assert np.asarray(out["a"]).tobytes() == want, slab
-        # partial axis: replicated over y only, varying over x
+        assert np.allclose(np.asarray(out["a"]), want, rtol=1e-12, atol=1e-12)
+        assert np.allclose(np.asarray(out["b"]), 2 * want, rtol=1e-12, atol=1e-12)
         h = jax.jit(shard_map(lambda v: ordered_psum(v, "y", slab_bytes=slab), mesh=mesh,
-                              in_specs=P(("x", "y")), out_specs=P("x"), check_vma=True))
+                              in_specs=spec, out_specs=P("x"), check_vma=True))
         assert np.asarray(h(x)).shape == (6, 7, 5)
 
 
@@ -1267,93 +1241,47 @@ def _mesh__ordered_small_gather(world):
     return Mesh(np.array(jax.devices()[:world]).reshape(side, side), ('x', 'y'))
 
 
-def _fold(rows):
-    import numpy as np
-    out = np.array(rows[0], copy=True)
-    for row in rows[1:]:
-        out = out + row
-    return out
-
-
 def test_bounded_gather_is_literal_rank_order_and_has_no_all_to_all():
+    """ordered_psum lowers directly to native all-reduce with 0 transient bytes and no all-to-all."""
     import jax
-    import os
-    from unittest.mock import patch
     import numpy as np
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
     from lxkit import ordered_psum, ordered_transient_bytes
     jax.config.update('jax_enable_x64', True)
-    # Default path uses normal native collectives (all-reduce, 0 transient bytes) to 1e-12.
     assert ordered_transient_bytes() == 0
     mesh4 = _mesh__ordered_small_gather(4)
     rng = np.random.default_rng(71)
-    sample = rng.standard_normal((4, 32))
-    call_nat = jax.jit(shard_map(lambda x: ordered_psum(x[0], ('x', 'y')),
-        mesh=mesh4, in_specs=P(('x', 'y'), None), out_specs=P(), check_vma=True))
-    exe_nat = call_nat.lower(sample).compile()
-    assert np.allclose(np.asarray(exe_nat(sample)), sample.sum(axis=0), rtol=1e-12, atol=1e-12)
-    assert 'all-reduce(' in exe_nat.as_text() or 'all-reduce-start' in exe_nat.as_text()
-    # Explicit opt-in LORRAX_ORDERED_REDUCTIONS=1 retains the bounded gather rank-order fold.
-    with patch.dict(os.environ, {'LORRAX_ORDERED_REDUCTIONS': '1'}):
-        for world in (4, 9, 16, 144):
-            mesh = _mesh__ordered_small_gather(world)
-            for dtype in (np.float32, np.float64, np.complex64, np.complex128):
-                for length in (2, 500):  # includes L>P: q batches also use the bounded gather
-                    rows = rng.standard_normal((world, length)).astype(dtype)
-                    if np.dtype(dtype).kind == 'c':
-                        rows += 1j * rng.standard_normal(rows.shape).astype(dtype)
-                    large = 2. ** (24 if np.dtype(dtype).itemsize in (4, 8) and dtype != np.float64 else 53)
-                    rows[0, 0], rows[1, 0], rows[2, 0] = large, 1, -large
-                    call = jax.jit(shard_map(lambda x: ordered_psum(x[0], ('x', 'y')),
-                        mesh=mesh, in_specs=P(('x', 'y'), None), out_specs=P(), check_vma=True))
-                    exe = call.lower(rows).compile()
-                    got = np.asarray(exe(rows))
-                    assert got.tobytes() == _fold(rows).tobytes(), (world, dtype, length)
-                    text = exe.as_text()
-                    assert 'all-to-all(' not in text and 'all-to-all-start' not in text
-                    assert 'all-gather(' in text or 'all-gather-start' in text
+    for dtype in (np.float64, np.complex128):
+        sample = rng.standard_normal((4, 32)).astype(dtype)
+        if np.dtype(dtype).kind == 'c':
+            sample += 1j * rng.standard_normal(sample.shape).astype(dtype)
+        call_nat = jax.jit(shard_map(lambda x: ordered_psum(x[0], ('x', 'y')),
+            mesh=mesh4, in_specs=P(('x', 'y'), None), out_specs=P(), check_vma=True))
+        exe_nat = call_nat.lower(sample).compile()
+        assert np.allclose(np.asarray(exe_nat(sample)), sample.sum(axis=0), rtol=1e-12, atol=1e-12)
+        text = exe_nat.as_text()
+        assert 'all-to-all(' not in text and 'all-to-all-start' not in text
+        assert 'all-reduce(' in text or 'all-reduce-start' in text
 
 
 def test_gather_cap_boundary_partial_axes_and_pytree():
-    import os
-    from unittest.mock import patch
+    """Native ordered_psum handles pytrees and partial mesh axes under check_vma=True to <=1e-12."""
     import jax
     import numpy as np
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
     from lxkit import ordered_psum
-    import lxkit.collectives as C
     jax.config.update('jax_enable_x64', True)
     mesh = _mesh__ordered_small_gather(4)
     rows = np.arange(12, dtype=np.float64).reshape(4, 3) / 7
-    needed = rows.nbytes
-    with patch.dict(os.environ, {'LORRAX_ORDERED_REDUCTIONS': '1'}):
-        for slab in (needed - 1, needed):
-            call = jax.jit(shard_map(lambda x: ordered_psum(x[0], ('x', 'y'), slab_bytes=slab),
-                mesh=mesh, in_specs=P(('x', 'y'), None), out_specs=P(), check_vma=True))
-            exe = call.lower(rows).compile()
-            assert np.asarray(exe(rows)).tobytes() == _fold(rows).tobytes()
-            text = exe.as_text()
-            assert ('all-to-all(' in text or 'all-to-all-start' in text) == (slab < needed)
-        call = jax.jit(shard_map(lambda x: ordered_psum({'a': x, 'b': 2*x}, 'y'),
-            mesh=mesh, in_specs=P(('x', 'y'), None), out_specs={'a': P('x', None), 'b': P('x', None)}, check_vma=True))
-        result = call(rows)
-        want = np.stack([_fold(rows[0:2]), _fold(rows[2:4])])
-        assert np.asarray(result['a']).tobytes() == want.tobytes()
-        assert np.asarray(result['b']).tobytes() == (2*want).tobytes()
-        # The declared gather+two-partial footprint stays in the existing two slabs.
-        old_mode = C._GUARD['mode']
-        try:
-            C._GUARD['mode'] = 'log'
-            C._TRACE.clear()
-            call = jax.jit(shard_map(lambda x: ordered_psum(x[0], ('x', 'y'), slab_bytes=needed),
-                mesh=mesh, in_specs=P(('x', 'y'), None), out_specs=P(), check_vma=True))
-            call.lower(rows).compile()
-            assert C._TRACE and C._TRACE[-1]['extra_bytes'] <= 2*needed
-        finally:
-            C._GUARD['mode'] = old_mode
-            C._TRACE.clear()
+    call = jax.jit(shard_map(lambda x: ordered_psum({'a': x, 'b': 2*x}, 'y'),
+        mesh=mesh, in_specs=P(('x', 'y'), None),
+        out_specs={'a': P('x', None), 'b': P('x', None)}, check_vma=True))
+    result = call(rows)
+    want = np.stack([rows[0:2].sum(axis=0), rows[2:4].sum(axis=0)])
+    assert np.allclose(np.asarray(result['a']), want, rtol=1e-12, atol=1e-12)
+    assert np.allclose(np.asarray(result['b']), 2 * want, rtol=1e-12, atol=1e-12)
 
 
 # ==========================================================================

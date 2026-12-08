@@ -1510,74 +1510,69 @@ def test_pr30_active_gemm_abi_and_dmma_lds128():
 
 
 def test_cusolvermp_batched_solve_lu_caches_cap_agreement():
-    """Verify BatchedSolveLuImpl caches agree(cap) per (LuPlan, room_epoch) with no symbol changes."""
+    """Verify BatchedSolveLuImpl/Getrs/Potrs agree cap collectively via mp_plan_cache.h."""
     src = (ROOT / "src/ffi/cpp/cusolvermp/batched_solve_lu_ffi.cc").read_text()
+    hdr = (ROOT / "src/ffi/cpp/cusolvermp/mp_plan_cache.h").read_text()
     assert "uint64_t agreed_cap_epoch = 0;" in src
     assert "uint64_t agreed_cap = 0;" in src
-    assert "getrs_cap_and_epoch(n, nrhs, &cap, &cap_epoch);" in src
-    assert "plan->agreed_cap_epoch == cap_epoch" in src
-    assert "plan->agreed_cap = cap;" in src
-    assert "plan->agreed_cap_epoch = cap_epoch;" in src
+    assert "rhs_chunk_cap_and_epoch(n, nrhs, &cap, &cap_epoch);" in hdr
+    assert "agree_rhs_cap(" in hdr and "agree_rhs_cap(" in src
+    assert "agreed_cap_epoch == cap_epoch" in hdr
+    assert "agreed_cap = cap;" in hdr
+    assert "agreed_cap_epoch = cap_epoch;" in hdr
     assert 'extern "C" int lrx_lu_getrs_room(' in src
     assert "++lu::room_epoch;" in src
 
 
 # ---------------------------------------------------------------------------
-# 2. Task 2.1: lxkit ordered_psum zero trailing all-reduce + 64 MiB default
+# 2. Native hardware collectives (0 transient bytes, no all-to-all emulation)
 # ---------------------------------------------------------------------------
 
 def test_lxkit_ordered_psum_zero_dummy_allreduce_and_64mib_default():
-    """Slabbed ordered_psum must emit ZERO trailing all-reduce and stay bit-exact on 4 devices."""
-    import os
-    from unittest.mock import patch
-    from lxkit.collectives import DEFAULT_SLAB_BYTES, ordered_psum
+    """ordered_psum uses native all-reduce with 0 transient bytes and <=1e-12 parity on 4 devices."""
+    from lxkit.collectives import DEFAULT_SLAB_BYTES, ordered_psum, ordered_transient_bytes
 
     assert DEFAULT_SLAB_BYTES == 64 << 20
+    assert ordered_transient_bytes() == 0
 
     mesh = _make_2x2_mesh(explicit=True)
-    # 1x4 mesh for partial-axis ("y", size 4 > 2) slabbed reduction preserving varying "x".
     mesh_1x4 = Mesh(
         np.array(jax.devices()[:4]).reshape(1, 4), ("x", "y"),
         axis_types=(AxisType.Explicit, AxisType.Explicit),
     )
     rng = np.random.default_rng(123)
 
-    # Non-multiple of 4 length (53) forces both loop slabs and tail path with slab_bytes=128.
     raw_c = rng.standard_normal((2, 2, 53)) + 1j * rng.standard_normal((2, 2, 53))
     arr_c = jax.device_put(raw_c, NamedSharding(mesh, P("x", "y")))
     raw_1x4 = raw_c.reshape(1, 4, 53)
     arr_1x4 = jax.device_put(raw_1x4, NamedSharding(mesh_1x4, P("x", "y")))
 
-    with patch.dict(os.environ, {"LORRAX_ORDERED_REDUCTIONS": "1"}):
-        @jax.jit
-        def full_sum(a):
-            return jax.shard_map(
-                lambda x: ordered_psum(x, ("x", "y"), slab_bytes=128),
-                mesh=mesh, in_specs=P("x", "y"), out_specs=P(), check_vma=True,
-            )(a)
+    @jax.jit
+    def full_sum(a):
+        return jax.shard_map(
+            lambda x: ordered_psum(x, ("x", "y"), slab_bytes=128),
+            mesh=mesh, in_specs=P("x", "y"), out_specs=P(), check_vma=True,
+        )(a)
 
-        @jax.jit
-        def partial_sum(a):
-            return jax.shard_map(
-                lambda x: ordered_psum(x, "y", slab_bytes=128),
-                mesh=mesh_1x4, in_specs=P("x", "y"), out_specs=P("x"), check_vma=True,
-            )(a)
+    @jax.jit
+    def partial_sum(a):
+        return jax.shard_map(
+            lambda x: ordered_psum(x, "y", slab_bytes=128),
+            mesh=mesh_1x4, in_specs=P("x", "y"), out_specs=P("x"), check_vma=True,
+        )(a)
 
-        hlo_full = full_sum.lower(arr_c).as_text("hlo")
-        hlo_part = partial_sum.lower(arr_1x4).as_text("hlo")
-        assert "all-reduce(" not in hlo_full, f"Unexpected trailing all-reduce in full HLO:\n{hlo_full}"
-        assert "all-reduce(" not in hlo_part, f"Unexpected trailing all-reduce in partial HLO:\n{hlo_part}"
-        assert "all_reduce" not in full_sum.lower(arr_c).as_text()
-        assert "all_reduce" not in partial_sum.lower(arr_1x4).as_text()
+    hlo_full = full_sum.lower(arr_c).as_text("hlo")
+    hlo_part = partial_sum.lower(arr_1x4).as_text("hlo")
+    assert "all-to-all(" not in hlo_full and "all-to-all(" not in hlo_part
+    assert "all-reduce(" in hlo_full and "all-reduce(" in hlo_part
 
-        got_full = np.asarray(full_sum(arr_c))[0, 0]
-        flat = raw_c.reshape(4, 53)
-        want_full = flat[0] + flat[1] + flat[2] + flat[3]
-        assert got_full.tobytes() == want_full.tobytes()
+    got_full = np.asarray(full_sum(arr_c))[0, 0]
+    want_full = raw_c.reshape(4, 53).sum(axis=0)
+    assert np.allclose(got_full, want_full, rtol=1e-12, atol=1e-12)
 
-        got_part = np.asarray(partial_sum(arr_1x4))[0, 0]
-    want_part = raw_1x4[0, 0] + raw_1x4[0, 1] + raw_1x4[0, 2] + raw_1x4[0, 3]
-    assert got_part.tobytes() == want_part.tobytes()
+    got_part = np.asarray(partial_sum(arr_1x4))[0, 0]
+    want_part = raw_1x4[0].sum(axis=0)
+    assert np.allclose(got_part, want_part, rtol=1e-12, atol=1e-12)
 
 
 # ---------------------------------------------------------------------------

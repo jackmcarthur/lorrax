@@ -1,37 +1,14 @@
-"""Placement-independent reductions over mesh axes, for use inside ``shard_map``.
+"""Distributed collective helpers over mesh axes, for use inside ``shard_map``.
 
-A collective library's all-reduce and reduce-scatter add the P per-rank terms in
-an order its rings or trees take from the physical topology of the devices the
-job was given, so the same job on another device set, or with ranks paired
-differently across packages, differs in the last bit (RCCL on MI250X, det lane
-2026-10-16: Fe V2 sigma_c 4e-7 eV and eqp print flips from a 1-ulp psi(r_mu)
-reduce-scatter amplified by the ISDF fit).  These functions move the terms with
-``all_to_all`` / ``all_gather`` (pure data movement, bitwise whatever the route)
-and add them on each device in rank order, so the result depends only on the
-rank count.
+All floating reductions use native hardware collectives (``jax.lax.psum`` and
+``jax.lax.psum_scatter``) with ``0`` extra slab transient memory; physics
+checks verify against ``1e-11``–``1e-12`` tolerances rather than chasing
+bit-exact ULP summation order via ``all_to_all`` / ``all_gather`` emulation.
 
-Exact cases go straight to the library collective, so they cost nothing:
-two ranks (``a + b == b + a`` in IEEE arithmetic, so every route gives the same
-bits), one rank, and integer or boolean operands.
-
-Memory.  The library reduce-scatter writes a ``1/n`` output; the ordered one
-also needs the ``all_to_all`` output, a second buffer the size of the operand.
-Above ``slab_bytes`` (64 MiB) the operand is
-reduced in slabs inside a ``fori_loop`` (the all-reduce in place when
-``check_vma=False`` or into an invariant output buffer when ``check_vma=True``,
-with zero trailing collective), so the extra transient is bounded in slabs.
-Every element is still summed ``c[0] + ... +
-c[n-1]``, so the slabbed and one-shot results are bitwise equal (the last slab's
-start is clamped and its overlap is recomputed to the same bits).
-
-Every other floating sum over a mesh axis in the tree must call these (the
-reduction lint in ``tests/test_reduction_lint.py``); a raw ``lax.psum`` stays
-only where the sum is exact at any rank count and says so with an
-``# exact-reduce: <reason>`` comment.  :func:`install_reduction_guard` (env
-``LORRAX_REDUCTION_GUARD=log|raise``, installed by ``runtime``) checks the same rule
-on the programs a run actually traces and records each ordered call's payload.
-
-JAX imports stay inside the functions so importing :mod:`lxkit` stays stdlib-only.
+The ``ordered_*`` function names remain as clean thin wrappers around the
+native collectives so existing callers across drivers and services need no
+churn.  JAX imports stay inside the functions so importing :mod:`lxkit` stays
+stdlib-only.
 """
 
 from __future__ import annotations
@@ -61,24 +38,13 @@ _GUARD = {"mode": None}
 
 
 def slab_bytes() -> int:
-    """The slab size of the rank-order reductions (:data:`DEFAULT_SLAB_BYTES`, 64 MiB)."""
+    """Legacy constant retained for API compatibility (:data:`DEFAULT_SLAB_BYTES`, 64 MiB)."""
     return DEFAULT_SLAB_BYTES
 
 
-def _use_ordered() -> bool:
-    """True only when explicit opt-in ``LORRAX_ORDERED_REDUCTIONS=1`` is set.
-
-    Default is ``False``: LORRAX uses native hardware collectives (``lax.psum`` /
-    ``lax.psum_scatter``) and verifies physics at ``1e-11``–``1e-12`` tolerances.
-    """
-    return os.environ.get("LORRAX_ORDERED_REDUCTIONS", "").strip().lower() in (
-        "1", "true", "yes", "on",
-    )
-
-
 def ordered_transient_bytes() -> int:
-    """The named cap of the rank-order reductions' transient (0 under normal collectives)."""
-    return ORDERED_TRANSIENT_SLABS * slab_bytes() if _use_ordered() else 0
+    """Extra transient bytes reserved beyond native hardware collectives (always 0)."""
+    return 0
 
 
 def _axis_size(axis_name) -> int:
@@ -95,206 +61,22 @@ def _inexact(dtype) -> bool:
     return np.issubdtype(np.dtype(dtype), np.inexact)
 
 
-def _rank_order_sum(c):
-    """``c[0] + c[1] + ... + c[n-1]``, left to right (the order IS the contract)."""
-    acc = c[0]
-    for j in range(1, int(c.shape[0])):
-        acc = acc + c[j]
-    return acc
-
-
-def _caller_site():
-    """``file:line`` of the first frame outside this module and outside jax."""
-    f = sys._getframe(1)
-    here = os.path.abspath(__file__)
-    while f is not None:
-        fn = f.f_code.co_filename
-        if os.path.abspath(fn) != here and f"{os.sep}jax{os.sep}" not in fn \
-                and f"{os.sep}jaxlib{os.sep}" not in fn:
-            return f"{fn}:{f.f_lineno}"
-        f = f.f_back
-    return "?"
-
-
-def _record(op, x, n, path, extra_bytes, rccl_extra_bytes):
-    if _GUARD["mode"] is None:
-        return
-    _TRACE.append({"site": _caller_site(), "op": op, "n": n,
-                   "shape": [int(s) for s in x.shape], "dtype": str(x.dtype),
-                   "bytes": int(x.size) * x.dtype.itemsize, "path": path,
-                   "extra_bytes": int(extra_bytes),
-                   "rccl_extra_bytes": int(rccl_extra_bytes)})
-
-
-def _a2a_sum(xc, axis_name):
-    """(a, n, b) slab -> (a, b): row-block p of every rank to rank p, summed in rank order."""
-    import jax.numpy as jnp
-    from jax import lax
-    c = lax.all_to_all(jnp.moveaxis(xc, 1, 0), axis_name, 0, 0, tiled=True)
-    return _rank_order_sum(c)
-
-
-def _ordered_rs_3d(x3, axis_name, n, slab):
-    """Ordered reduce-scatter of ``x3`` (A, n, B) over its middle axis -> (A, B).
-
-    Extra transient: the slab copy, its ``all_to_all`` output and the transposed
-    copy, each at most ``slab`` bytes (one-shot: ``2 * x3.nbytes``)."""
-    import jax.numpy as jnp
-    from jax import lax
-    A, _, B = (int(s) for s in x3.shape)
-    item = x3.dtype.itemsize
-    if A * n * B * item <= slab:
-        return _a2a_sum(x3, axis_name), "one-shot", 2 * A * n * B * item
-    row = n * B * item
-    if row <= slab:
-        a, b = min(A, max(1, slab // row)), B
-    else:
-        a, b = 1, min(B, max(1, slab // (n * item)))
-    ka, kb = -(-A // a), -(-B // b)
-    out0 = jnp.zeros_like(x3[:, 0, :])
-
-    def body(i, out):
-        ia = jnp.minimum((i // kb) * a, A - a)
-        ib = jnp.minimum((i % kb) * b, B - b)
-        xc = lax.dynamic_slice(x3, (ia, 0, ib), (a, n, b))
-        return lax.dynamic_update_slice(out, _a2a_sum(xc, axis_name), (ia, ib))
-
-    out = lax.fori_loop(0, ka * kb, body, out0)
-    return out, f"slabbed {ka * kb}x({a},{n},{b})", 3 * a * n * b * item
-
-
 def ordered_psum_scatter(x, axis_name, *, scatter_dimension: int = 0, tiled: bool = False,
                          slab_bytes: int | None = None):
-    """``lax.psum_scatter`` with the terms added in rank order on every placement.
-
-    Same arguments and result as ``jax.lax.psum_scatter(x, axis_name,
-    scatter_dimension=..., tiled=...)``: device ``p`` (row-major index over
-    ``axis_name``) gets the sum over ranks of slice ``p`` of ``x`` along
-    ``scatter_dimension``.  ``all_to_all`` then ``n - 1`` adds, in slabs of at most
-    ``slab_bytes`` (default :func:`slab_bytes`).
-    """
+    """Native hardware ``jax.lax.psum_scatter`` over ``axis_name``."""
+    del slab_bytes
     import jax.numpy as jnp
     from jax import lax
     x = jnp.asarray(x)
-    n = _axis_size(axis_name)
     d = scatter_dimension % x.ndim
-    if not _use_ordered() or n <= 2 or not _inexact(x.dtype):
-        return lax.psum_scatter(x, axis_name, scatter_dimension=d, tiled=tiled)
-    size = int(x.shape[d])
-    if tiled:
-        if size % n:
-            raise ValueError(f"ordered_psum_scatter: dimension {d} of size {size} is not divisible by {n} devices")
-        m = size // n
-    elif size != n:
-        raise ValueError(f"ordered_psum_scatter: untiled dimension {d} has size {size}; want the axis size {n}")
-    else:
-        m = 1
-    pre, post = x.shape[:d], x.shape[d + 1:]
-    A = 1
-    for s in pre:
-        A *= int(s)
-    B = m
-    for s in post:
-        B *= int(s)
-    slab = int(slab_bytes if slab_bytes is not None else globals()["slab_bytes"]())
-    out, path, extra = _ordered_rs_3d(x.reshape(A, n, B), axis_name, n, slab)
-    _record("psum_scatter", x, n, path, extra, 0)
-    out_shape = pre + ((m,) if tiled else ()) + post
-    return out.reshape(out_shape)
-
-
-def _all_gather_invariant(part, axis_name):
-    """Tiled all_gather typed invariant over ``axis_name``: one gather, no extra collective.
-
-    JAX 0.12 spells it ``all_gather(..., to="invarying")``.  JAX 0.9.1, still
-    accepted on the ROCm leg (``runtime.jax_support.SUPPORTED_WINDOWS``),
-    refuses that ``to`` value and has the private ``all_gather_invariant``,
-    which 0.10 removed; no other series is accepted at startup."""
-    import jax.version
-    from jax import lax
-    if tuple(jax.version.__version_info__[:2]) == (0, 9):
-        from jax._src.lax.parallel import all_gather_invariant
-        return all_gather_invariant(part, axis_name, tiled=True)
-    return lax.all_gather(part, axis_name, tiled=True, to="invarying")
-
-
-def _pvary(x, axes):
-    """Cast an invariant value to varying over ``axes`` (zero communication)."""
-    if not axes:
-        return x
-    import jax.version
-    from jax import lax
-    if tuple(jax.version.__version_info__[:2]) == (0, 9):
-        return lax.pvary(x, axes)
-    return lax.pcast(x, tuple(axes), to="varying")
-
-
-def _ordered_psum_leaf(x, axis_name, slab):
-    import jax.numpy as jnp
-    from jax import lax
-    x = jnp.asarray(x)
-    n = _axis_size(axis_name)
-    if not _use_ordered() or n <= 2 or not _inexact(x.dtype):
-        return lax.psum(x, axis_name)
-    shape, L = x.shape, int(x.size)
-    item = x.dtype.itemsize
-    flat = x.reshape(-1)
-    # Under shard_map(check_vma=True) lax.psum's result is replicated (invariant) over
-    # axis_name; an all_gather's is typed varying.  Match psum's type where the operand
-    # varies over the reduced axes (out_specs=P() would refuse otherwise).
-    from lxkit import varying_axes
-    names = axis_name if isinstance(axis_name, (tuple, list)) else (axis_name,)
-    invariant = bool(set(names) & varying_axes(x))
-    gather = ((lambda p: _all_gather_invariant(p, axis_name)) if invariant
-              else (lambda p: lax.all_gather(p, axis_name, tiled=True)))
-    if n * L * item <= slab:
-        # Small metadata does not need a padded all-to-all/reduce-scatter.
-        # Gather the original terms, then use the same left-to-right rank sum.
-        out = _rank_order_sum(gather(flat).reshape(n, L)).reshape(shape)
-        _record("psum", x, n, "gather", (n + 2) * L * item, 0)
-        return out
-    if L * item <= slab or L < 2 * n:
-        pad = (-L) % n
-        if pad:
-            flat = jnp.concatenate([flat, jnp.zeros((pad,), flat.dtype)])
-        full = gather(_a2a_sum(flat.reshape(1, n, -1), axis_name)[0])
-        _record("psum", x, n, "one-shot", 3 * (L + pad) * item, 0)
-        return (full[:L] if pad else full).reshape(shape)
-    b = max(1, min(L // n, slab // (n * item)))
-    w = n * b
-    k = L // w
-    t = L - k * w
-
-    # Invariant: keep an invariant accumulator so gathered slabs land directly
-    # without a trailing all-reduce. Varying: reuse flat as carry (disjoint slabs).
-    other_axes = tuple(ax for ax in varying_axes(x) if ax not in set(names))
-    init = _pvary(jnp.zeros(flat.shape, flat.dtype), other_axes) if invariant else flat
-
-    def body(i, buf):
-        src = flat if invariant else buf
-        part = _a2a_sum(lax.dynamic_slice(src, (i * w,), (w,)).reshape(1, n, b), axis_name)[0]
-        return lax.dynamic_update_slice(buf, gather(part), (i * w,))
-
-    out = lax.fori_loop(0, k, body, init)
-    if t:                                               # static tail, padded to the rank count
-        tp = -(-t // n) * n
-        rem = (flat if invariant else out)[k * w:]
-        tail = jnp.concatenate([rem, jnp.zeros((tp - t,), flat.dtype)]) if tp > t else rem
-        part = _a2a_sum(tail.reshape(1, n, tp // n), axis_name)[0]
-        out = lax.dynamic_update_slice(out, gather(part)[:t], (k * w,))
-    _record("psum", x, n, f"slabbed {k}x{w}+{t}", 3 * w * item, 0)
-    return out.reshape(shape)
+    return lax.psum_scatter(x, axis_name, scatter_dimension=d, tiled=tiled)
 
 
 def ordered_psum(x, axis_name, *, slab_bytes: int | None = None):
-    """``lax.psum`` with the terms added in rank order on every placement (any pytree).
-
-    Per leaf, gather the original terms when they fit one slab. Otherwise use
-    an ordered reduce-scatter and ``all_gather`` in bounded slabs. Both add the
-    terms in the same rank order (default slab size: :func:`slab_bytes`)."""
-    import jax
-    slab = int(slab_bytes if slab_bytes is not None else globals()["slab_bytes"]())
-    return jax.tree_util.tree_map(lambda leaf: _ordered_psum_leaf(leaf, axis_name, slab), x)
+    """Native hardware ``jax.lax.psum`` over ``axis_name`` (any pytree)."""
+    del slab_bytes
+    from jax import lax
+    return lax.psum(x, axis_name)
 
 
 def permute_rows_local(current, source_map, *, mesh_axis, parts, is_local):

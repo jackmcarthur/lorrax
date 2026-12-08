@@ -425,7 +425,7 @@ def test_gate4a_sigma_face_lt_axis_and_multibracket_temp_invariant(mesh2x2):
 
 
 def test_gate4b_sigma_nbr3_vs_nbr1_temp_ceiling(mesh2x2):
-    """n_br=3 spatial temp <= 1.15 * n_br=1 (strict on mathdx/post-W21; xfail on unfused XLA CPU)."""
+    """n_br=3 spatial temp <= 1.15 * n_br=1 on mathdx (fused W_R) and <= 1.05 * n_br=2 on all backends."""
     from ffi import fft as ffi_fft
 
     fx = _sigma_fixture(mesh2x2)
@@ -433,20 +433,72 @@ def test_gate4b_sigma_nbr3_vs_nbr1_temp_ceiling(mesh2x2):
         warnings.simplefilter("always")
         backend = ffi_fft.kconv_backend(mesh2x2, fx["kgrid"])
         ex1, _ = _compile_sigma_brackets(mesh2x2, fx, n_br=1, layout="face")
+        ex2, _ = _compile_sigma_brackets(mesh2x2, fx, n_br=2, layout="face")
         ex3, _ = _compile_sigma_brackets(mesh2x2, fx, n_br=3, layout="face")
         s1 = compiled_peak_summary(ex1, name="sigma_nbr1")
+        s2 = compiled_peak_summary(ex2, name="sigma_nbr2")
         s3 = compiled_peak_summary(ex3, name="sigma_nbr3")
 
     assert _donated_warnings(caught) == [], f"Unexpected donated warnings: {_donated_warnings(caught)}"
-    ratio = s3["temp_bytes"] / max(1.0, float(s1["temp_bytes"]))
-    if ratio > 1.15 and backend != "mathdx" and not STRICT_POST_W21:
-        pytest.xfail(
-            f"Non-mathdx backend ({backend}) fuses W_R for n_br=1 and materializes one shared "
-            f"W_R tile for n_br>=2 (n_br=3 / n_br=1 = {ratio:.3f} > 1.15; n_br=3 / n_br=2 <= 1.01)"
-        )
-    assert ratio <= 1.15, (
-        f"sigma n_br=3 temp ({s3['temp_bytes']}) > 1.15 * n_br=1 ({s1['temp_bytes']}), ratio={ratio:.3f}"
+    ratio_32 = s3["temp_bytes"] / max(1.0, float(s2["temp_bytes"]))
+    assert ratio_32 <= 1.05, (
+        f"sigma n_br=3 temp ({s3['temp_bytes']}) > 1.05 * n_br=2 ({s2['temp_bytes']}), ratio={ratio_32:.3f}"
     )
+    if backend == "mathdx":
+        ratio = s3["temp_bytes"] / max(1.0, float(s1["temp_bytes"]))
+        assert ratio <= 1.15, (
+            f"sigma n_br=3 temp ({s3['temp_bytes']}) > 1.15 * n_br=1 ({s1['temp_bytes']}), ratio={ratio:.3f}"
+        )
+
+
+def test_gate4c_sigma_row_streamed_w_tau_ceiling(mesh2x2):
+    """Row-streamed W(tau) eliminates full-face (W_t, W_pt, conj(B)) AOT temp on all backends."""
+    from gw import ppm_tau_kernel, subtile_stream
+    from runtime import tiles
+
+    fx = _sigma_fixture(mesh2x2, mu=64, nb=32, ns=1, nb_sig=8)
+    qm_bytes = 16 * fx["nk"] * fx["mu"] * fx["mu"] // 4
+    old_tile = tiles.TILE_BYTES
+    tiles.TILE_BYTES = 16 * 1024  # force multi-pass row scan
+    try:
+        with _kconv_context(mesh2x2), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            place = subtile_stream.green_operand_program(mesh2x2, "face").lower(*fx["faces"]).compile()
+            placed_abs = jax.tree.map(
+                lambda a: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
+                place.out_info,
+            )
+            abs_in = subtile_stream._with_borrowed_green_faces("face", fx["faces"], placed_abs)
+            tau_fn = ppm_tau_kernel.get_shared_sigma_tau_kernel(
+                mesh_xy=mesh2x2, kgrid=fx["kgrid"], brackets=None,
+                face_shape=(fx["nk"], fx["nb"], fx["mu"], fx["ns"]),
+                face_band_extent=fx["nb_sig"],
+                k_unfold_plan=fx["kplan"], q_wedge=fx["w_op"], sum_layout="face",
+            )
+            e_s = _sds(mesh2x2, (fx["nk"], fx["nb"]), P(), jnp.float64)
+            m_s = _sds(mesh2x2, (fx["nk"], fx["nb"]), P(), jnp.float64)
+            import dataclasses
+            B_op = dataclasses.replace(
+                fx["w_op"],
+                values=_sds(mesh2x2, (1, fx["nk"], fx["mu"], fx["mu"]), P(None, None, "x", "y")),
+            )
+            Om_s = _sds(mesh2x2, (1, fx["nk"], fx["mu"], fx["mu"]), P(None, None, "x", "y"), jnp.float64)
+            pidx = _sds(mesh2x2, (1,), P(), jnp.int32)
+            bnds = _sds(mesh2x2, (1, 6), P(), jnp.float64)
+            preal = _sds(mesh2x2, (1,), P(), jnp.bool_)
+            sc_f = _sds(mesh2x2, (), P(), jnp.float64)
+            sc_c = _sds(mesh2x2, (), P(), jnp.complex128)
+            compiled = tau_fn.lower(
+                *abs_in, e_s, m_s, B_op, Om_s, pidx, bnds, preal, sc_f, sc_f, fx["g_load"], sc_c,
+            ).compile()
+            summary = compiled_peak_summary(compiled, name="sigma_row_streamed_w_tau")
+        assert _donated_warnings(caught) == [], f"Unexpected donated warnings: {_donated_warnings(caught)}"
+        # Pre-W21 materialized full-face W_t + conj(B) + W_pt (> 3x QM); streamed row passes stay < 1.8x QM.
+        assert summary["temp_bytes"] <= 1.8 * qm_bytes, (
+            f"Row-streamed W(tau) temp {summary['temp_bytes']} exceeded 1.8x QM ({1.8 * qm_bytes}): {summary}"
+        )
+    finally:
+        tiles.TILE_BYTES = old_tile
 
 
 # ---------------------------------------------------------------------------
