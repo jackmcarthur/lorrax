@@ -59,7 +59,7 @@ def reduced_basis(free_projector, avec) -> np.ndarray:
 
 def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
                   stop: tuple[int, float], multiplicity_precond: bool = True,
-                  accept_cap: bool = False) -> RefineResult:
+                  accept_cap: bool = False, met: Callable | None = None) -> RefineResult:
     """L-BFGS descent of ``objective`` over the reduced variables of an orbit-closed set.
 
     Parameters
@@ -149,6 +149,8 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
 
     def accepted(xk):
         iterates.append(next(e for e in reversed(evals) if np.array_equal(e[0], xk)))
+        if met is not None and len(iterates) > 1 and met(rows_at(xk)):
+            raise _Stop("tolerance")        # EXPERIMENT: the caller's criterion holds at this iterate
         if len(iterates) > window and iterates[-1 - window][1] - iterates[-1][1] < rel * iterates[-1 - window][1]:
             raise _Stop("rule")
         if len(iterates) - 1 >= max_iters:
@@ -156,7 +158,7 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
 
     x0 = np.zeros(int(active.sum()))
     reason = "rule"
-    ended = ("rule", "zero projected gradient", "line search: no decrease", "no free coordinate")
+    ended = ("rule", "tolerance", "zero projected gradient", "line search: no decrease", "no free coordinate")
     if x0.size:
         try:
             res = minimize(fun, x0, jac=True, method="L-BFGS-B", callback=accepted,

@@ -780,3 +780,25 @@ def test_band_caps_match_referee_and_are_mesh_invariant():
         np.testing.assert_allclose(multi.band_caps, ref.band_caps, rtol=1e-10, atol=tiny)
     multi_g = value_and_grad(exact, rows, FINE, mesh=four)
     np.testing.assert_allclose(multi_g.band_caps, got.band_caps, rtol=1e-10, atol=tiny)
+
+
+def test_the_descent_ends_where_the_callers_criterion_holds():
+    from centroid.refine_descent import refine_points
+    W, w = _group()
+    rows0, _ = _orbits(REPS_BOX, BOX)
+
+    def bowl(rows, lattice):
+        d = np.sin(2 * np.pi * rows / np.asarray(lattice, dtype=np.float64))
+        return float(np.sum(d ** 2)) + 1.0, 2 * np.pi * np.sin(4 * np.pi * rows / np.asarray(lattice, dtype=np.float64))
+
+    seen = []
+
+    def met(rows):
+        seen.append(None if rows is None else rows.copy())
+        return len(seen) == 3
+
+    res = refine_points(bowl, rows0, BOX, W, w, AVEC, fine_lattice=FINE, max_iters=60, stop=(5, 0.03), met=met)
+    assert res.stop == 'tolerance' and len(res.history) - 1 == 3
+    np.testing.assert_array_equal(res.rows, seen[-1])                    # the written set is the iterate that met it
+    free = refine_points(bowl, rows0, BOX, W, w, AVEC, fine_lattice=FINE, max_iters=60, stop=(5, 0.03))
+    assert free.stop != 'tolerance' and len(free.history) - 1 > 3

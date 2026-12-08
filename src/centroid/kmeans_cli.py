@@ -114,6 +114,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default 200). Descent stops when J fell by less "
                         "than 3%% over 5 iterates; reaching the cap first "
                         "refuses (GATE refine_not_converged).")
+    p.add_argument("--refine-stop-at", type=float, default=0.0, metavar="F",
+                   help="EXPERIMENTAL. End the descent of a start at the first "
+                        "iterate whose estimated exchange error near the gap "
+                        "is at or below F x --tolerance (for example 0.8). "
+                        "0 (default): descend until J stalls.")
     p.add_argument("--refine-probes", type=int, default=16, metavar="P",
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
                         "random, 1 on the largest v_q(G) (default 16). "
