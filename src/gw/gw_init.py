@@ -2687,13 +2687,14 @@ def _finalize_vq_views(
         sanity.check_hermitian("V_q[q=0]", gamma, print_fn=print_fn)
     elif sanity.sanity_enabled():
         sanity.report_hermitian_residual("V_q[q=0]", *herm, print_fn=print_fn)
-    if pair is None:
+    if pair is not None:
+        sanity.report_q_conjugate_residual("V_q[all q]", *pair, rtol=1e-5,
+                                          print_fn=print_fn)
+    elif not isinstance(V_q_raw, QirrOperator):
         sanity.check_q_conjugate_reciprocity(
             "V_q[all q]", V_q_raw, tuple(meta.kgrid), rtol=1e-5,
             print_fn=print_fn)
-    else:
-        sanity.report_q_conjugate_residual("V_q[all q]", *pair, rtol=1e-5,
-                                          print_fn=print_fn)
+    # else: the validation's parents route, which said the residual is not checked
     sanity.check_finite("V_q G0 (ζ_μ(G=0) at q=0)", G0, print_fn=print_fn)
     return V_q_raw, G0, head_channel, photon_g0_vectors
 
@@ -2767,6 +2768,27 @@ def _canonical_coulomb_stats_program(key, mesh, width, dtype, finite_check, pair
     return stats
 
 
+@lru_cache(maxsize=8)
+def _parent_coulomb_stats_program(mesh, shape, dtype):
+    """The validation's low-memory program: the irreducible parents' finite totals, the q = 0
+    row (``values[q0_idx]``, an identity-representative row), its real trace and Hermiticity
+    residual -- ``(n_bad, n_nan, max_abs, trace, max|g0 - g0^H|, max|g0|), g0`` -- with no
+    unfold.  An unfold permutes a parent and multiplies it by unit phases, so a parent holds a
+    non-finite entry exactly when its star does, and max|V| is the parents' max."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common import sanity
+    finite = sanity.finite_stats_program(tuple(shape), dtype, NamedSharding(mesh, P(None, 'x', 'y')))
+    gamma_trace = _gamma_trace_fn(mesh, int(shape[-1]))
+
+    @jax.jit
+    def parent_stats(values, q0_idx):
+        g0 = jax.lax.dynamic_index_in_dim(values, q0_idx, axis=0, keepdims=False)
+        herm = jnp.stack((jnp.max(jnp.abs(g0 - jnp.conj(g0.T))), jnp.max(jnp.abs(g0))))
+        return jnp.concatenate((finite(values), jnp.asarray([gamma_trace(g0)], jnp.float64),
+                                herm)), g0
+    return parent_stats
+
+
 def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
                              return_gamma_checks=False):
     """Exact full-zone finite/reciprocity/Gamma totals in one compiled program.
@@ -2778,6 +2800,15 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
     bounded q/−q panel pair is transported by the shared symmetry owner, and
     the ``start == 0`` panel returns ``gamma = forward[0]`` together with its
     trace and Hermiticity residual without a second compilation.
+
+    Routes (``memory.admit``, widest first): all-q programs of ``min(64, n_q)``
+    q, halving to one q; then, unless ``LORRAX_SANITY=strict`` and when the
+    q = 0 row is an identity representative, the low-memory ``parents`` route
+    (:func:`_parent_coulomb_stats_program`): finite totals over the
+    irreducible parents (``size`` is then the parents' element count), the
+    q = 0 row with its trace and Hermiticity residual, and ``pair = None``,
+    the q <-> -q residual not checked (one warning says so).  It runs where
+    one q's unfold does not fit beside V(q), as at N_mu 45120 on 16 A100s.
     """
     from symmetry_maps import QirrTables, QirrOperator, q_negation_index
     from common.collectives import device_put_process_local
@@ -2826,9 +2857,36 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
         return memory.priced(0, "canonical Coulomb all-q validation",
                              spread=need*int(mesh.size), ranks=int(mesh.size))
 
-    chosen = memory.admit("canonical Coulomb all-q validation",
-        [(count, lambda count=count: price(count)) for count in widths],
-        agreed_chunk(int(memory.room())))
+    routes = [(count, lambda count=count: price(count)) for count in widths]
+    if not sanity.sanity_strict() and int(operator.sym_idx[0]) == 0:
+        q0_idx = device_put_process_local(np.int32(int(operator.irr_idx[0])), replicated)
+
+        def price_parents():
+            program = _parent_coulomb_stats_program(
+                mesh, tuple(int(n) for n in values.shape), str(values.dtype))
+            compiled = program.lower(values, q0_idx).compile()
+            programs["parents"] = compiled
+            need = -agreed_chunk(-compiled_new_bytes(compiled))
+            return memory.priced(0, "canonical Coulomb validation on the irreducible parents",
+                                 spread=need*int(mesh.size), ranks=int(mesh.size))
+        routes.append(("parents", price_parents))
+    chosen = memory.admit("canonical Coulomb all-q validation", routes,
+                          agreed_chunk(int(memory.room())))
+    if chosen == "parents":
+        result, gamma = programs["parents"](values, q0_idx)
+        numbers = np.asarray(jax.device_get(result))
+        narrow = programs.get(widths[-1])
+        log.warning(
+            "canonical Coulomb validation: no all-q unfold width fits the room"
+            + (f" (one q needs {compiled_new_bytes(narrow) / 1e9:.3g} GB/rank)"
+               if narrow is not None else "")
+            + "; checked the irreducible parents (finite, max|V|) and q = 0 (trace, "
+            "Hermiticity); the q <-> -q residual is not checked.  LORRAX_SANITY=strict "
+            "keeps the all-q route.")
+        out = ((int(numbers[0]), int(numbers[1]), float(numbers[2]), int(np.prod(values.shape))),
+               None, gamma)
+        return ((*out, float(numbers[3]), (float(numbers[4]), float(numbers[5])))
+                if return_gamma_checks else out)
     totals = np.zeros(5, np.float64)
     gamma = None
     vq0_trace = 0.0

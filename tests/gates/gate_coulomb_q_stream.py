@@ -124,6 +124,40 @@ def main():
             pass
         else:
             raise AssertionError('nonfinite all-q gate did not refuse')
+        # The low-memory route (no all-q width fits the room): offered last, never under
+        # LORRAX_SANITY=strict; the irreducible parents' finite totals, the q = 0 row with its
+        # trace and Hermiticity residual, and pair None (the q <-> -q residual not checked).
+        from lxkit import memory as lx_memory
+        admit, offered = lx_memory.admit, []
+
+        def parents_admit(stage, routes, room, **kw):
+            names = [name for name, *_ in routes]
+            offered.append(names)
+            if names[-1] != "parents":
+                return admit(stage, routes, room, **kw)
+            routes[-1][1]()                     # price (compile) it, as admit would
+            return "parents"
+        lx_memory.admit = parents_admit
+        try:
+            p_stats, p_pair, p_gamma, p_trace, p_herm = _canonical_coulomb_stats(
+                operator, (nq, 1, 1), return_gamma_checks=True)
+            assert offered[-1][-1] == "parents" and all(isinstance(w, int) for w in offered[-1][:-1])
+            b_stats, b_pair, _ = _canonical_coulomb_stats(bad_op, (nq, 1, 1))
+            with sanity.forced_level('strict'):
+                s_stats, s_pair, _ = _canonical_coulomb_stats(operator, (nq, 1, 1))
+            assert "parents" not in offered[-1]
+        finally:
+            lx_memory.admit = admit
+        assert p_pair is None and b_pair is None and p_stats[:2] == (0, 0)
+        assert p_stats[3] == parents.size
+        np.testing.assert_allclose(p_stats[2], np.max(np.abs(parents)), rtol=1e-13)
+        np.testing.assert_array_equal(np.asarray(gather_to_host(p_gamma)), full[0])
+        np.testing.assert_allclose(p_trace, np.trace(full[0]).real, rtol=1e-12)
+        np.testing.assert_allclose(
+            p_herm, (np.max(np.abs(full[0] - full[0].conj().T)), np.max(np.abs(full[0]))),
+            rtol=1e-12, atol=1e-13)
+        assert b_stats[:2] == (1, 1), b_stats
+        assert s_stats == totals and s_pair == pair
         errors.append(float(np.max(np.abs(full-literal))))
         finite_only, no_pair, g0 = _canonical_coulomb_stats(operator, (nq, 1, 1), reciprocity=False)
         assert finite_only == totals and no_pair == (0., 0.)

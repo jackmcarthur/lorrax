@@ -102,7 +102,8 @@ def validation_width(d: Deck, P: int) -> int:
     """q per program of the all-q Coulomb validation: ``d.validation_width``, or under ``"auto"``
     the run's own rule (gw_init._canonical_coulomb_stats' memory.admit): the widest of
     min(64, nk), its halvings, ... 1 whose program fits the room beside V(q) and the faces,
-    floor 1 (the rung that runs where nothing fits)."""
+    floor 1.  Where one q does not fit either, the run checks the irreducible parents
+    instead (the ``parents`` route, no unfold); this inventory still prices width 1."""
     if d.validation_width != "auto":
         return int(d.validation_width)
     u = _units(d, P)
