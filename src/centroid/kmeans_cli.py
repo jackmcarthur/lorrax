@@ -149,10 +149,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--refine-face-route", default="auto",
                    choices=("auto", "owners", "mesh"),
                    help="EXPERIMENTAL, with --refine-step face. Where the "
-                        "pair Gram of each q is factored: on its q owner "
-                        "(auto), or by the whole mesh (cuSOLVERMp: right at "
-                        "2187 points and wrong from 4374 up on its first GPU "
-                        "runs, so it runs only when named here).")
+                        "two solves with the pair Gram of each q run. "
+                        "'owners': whole matrices on their q owners, one "
+                        "Cholesky each. 'mesh': the matrices stay spread "
+                        "over the device mesh and the distributed LU solve "
+                        "of the linear-algebra service runs twice per q "
+                        "(about four Cholesky factorizations' work; the q in "
+                        "groups when all of them do not fit). 'auto' "
+                        "(default): the owners whenever a matrix with its "
+                        "working copies fits one, the mesh only when it does "
+                        "not. A device mesh without a distributed LU solve "
+                        "(a CPU build without ScaLAPACK) has the owners "
+                        "only, and 'mesh' refuses there by name.")
     p.add_argument("--refine-probes", type=int, default=None, metavar="P",
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
                         "random, 1 on the largest v_q(G). Default adaptive: "

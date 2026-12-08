@@ -162,7 +162,8 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     # what ran, as the log says it
     text = "\n".join(lines)
     assert [line.split(":")[0] for line in lines] == [
-        "  [refine] band sketch", "  [refine] orbitals at the points", "  [refine] face step",
+        "  [refine] band sketch", "  [refine] orbitals at the points", "  [refine] factorization",
+        "  [refine] face step",
         f"  [refine] J {r['j_start']:.6e} -> {r['j_end']:.6e} in {r['evals']} evaluations ({r['iterates']} iterates, "
         "stopped by", "  [refine] exchange error by 8 validation probes (not the descent's)"]
     assert "blocks of 6, 4 and 3 bands as 6, 4 and 3 (exact/exact/exact; sizes 0,0,0 from --refine-sketch)" in text
@@ -173,6 +174,8 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     assert "over all" not in lines[-1] and "of this fit on the validation probes" in lines[-1]
     assert "read as band-sharded chunks of the file, mixed on the devices" in text
     assert "orbitals at the points: plane-wave sum at every evaluation, sharded over k (at most 20 plane waves" in text
+    assert ("  [refine] factorization: by the q owners, one Cholesky and two solves per q: a pair Gram with its "
+            "factor and working copies fits an owner") in text
     assert "factorization by the q owners; the estimate once, at the result: 1 in" in text
     assert "q 8/8 (full grid)" in text and "probes 3+1 on" in text
     assert {c[0] for c in wfn.calls} == {"load"} and all(c[1:3] == (0, 7) for c in wfn.calls)
@@ -410,6 +413,62 @@ def test_the_input_files_memory_key_moves_the_step():
     ctx.release()
 
 
+def test_the_stage_on_the_whole_mesh_route(monkeypatch):
+    """``--refine-face-route mesh`` and ``auto`` on a card that holds no whole matrix: the descent of the q
+    owners (the same rows, J to round-off), the log naming the route, its solver and its q groups.  The solver
+    is the stand-in of ``tests/unit/test_unit_centroid_face_step.py`` (this build has no distributed LU solve);
+    without it the route refuses by name before a band is read, under ``--refine auto`` as well."""
+    from tests.unit import test_unit_centroid_refine as t
+    from centroid import refine_face, refine_stage
+    args = _args(refine_sketch="3,2,2", seed=1)
+    refine_face.release()
+    owners, ctx, _, lines = _run(args)
+    assert any(line.startswith("  [refine] factorization: by the q owners, one Cholesky and two solves per q")
+               for line in lines)
+    ctx.release()
+    # this build: no distributed LU solve.  The named route refuses; the policy refuses it under auto too
+    with pytest.raises(ValueError, match="GATE refine_face_route.*does not resolve on this mesh"):
+        _run(_args(refine_sketch="3,2,2", seed=1, refine_face_route="mesh"))
+    mesh = t._mesh((2, 2))
+    wfn = _Loader(mesh)
+    for strict in (False, True):
+        with pytest.raises(ValueError, match="GATE refine_face_route.*--refine-face-route mesh"):
+            refine_stage.refine_policy(_args(refine_face_route="mesh"), wfn, _deck(), (t.LEFT, t.RIGHT), t.BOX,
+                                       (None, None), 25, mesh, strict=strict)
+    # 26 padded points on the 2 x 2 mesh: four matrices are 43264 bytes; a card of 60000 holds them not, and
+    # nothing is read from the file before the refusal
+    tight = dict(_deck(), memory_per_device_gb=6.0e-5)
+    wfn = _Loader(mesh)
+    with pytest.raises(ValueError, match="GATE refine_face_route.*the q owners are the only route here"):
+        refine_stage.prepare_refine_context(args, wfn, wfn.symmetry(), t.BOX, n_points=25, group=t._group(),
+                                            windows=(t.LEFT, t.RIGHT), deck=tight, mesh=mesh,
+                                            log=SimpleNamespace(info=lambda s: None))
+    assert not wfn.calls
+    # with the stand-in solver: the route named, every q together
+    monkeypatch.setattr(refine_face, "MESH_SOLVER", "native2d")
+    named, ctx, _, lines = _run(_args(refine_sketch="3,2,2", seed=1, refine_face_route="mesh"))
+    text = "\n".join(lines)
+    assert ("  [refine] factorization: by the whole mesh, two LU solves per q (distrib_la solve_lu: native2d) "
+            "(--refine-face-route mesh); 8 q in 1 group of at most 8") in text
+    assert "factorization by the whole mesh (two LU solves per q by native2d, the q in 1 group); the estimate" in text
+    assert refine_face._STATE["last_route"][0] == "mesh"
+    np.testing.assert_array_equal(named.rows, owners.rows)
+    for name in ("j_start", "j_end", "x_near", "j_v_validation"):
+        assert abs(named.receipt[name] - owners.receipt[name]) <= 1e-9 * abs(owners.receipt[name]), name
+    assert named.receipt["evals"] == owners.receipt["evals"]
+    ctx.release()
+    # auto on the tight card: the whole mesh, three q at a time (30000 bytes of faces, 8112 per q)
+    auto, ctx, _, lines = _run(args, deck=tight)
+    text = "\n".join(lines)
+    assert ("by the whole mesh, two LU solves per q (distrib_la solve_lu: native2d): a pair Gram with its working "
+            "copies does not fit a q owner; 8 q in 3 groups of at most 3") in text
+    assert "factorization by the whole mesh (two LU solves per q by native2d, the q in 3 groups)" in text
+    np.testing.assert_array_equal(auto.rows, owners.rows)
+    assert abs(auto.receipt["j_end"] - owners.receipt["j_end"]) <= 1e-9 * owners.receipt["j_end"]
+    assert abs(auto.receipt["x_near"] - owners.receipt["x_near"]) <= 1e-8 * owners.receipt["x_near"]
+    ctx.release()
+
+
 def test_face_options_and_its_memory_gate(monkeypatch):
     from tests.unit import test_unit_centroid_refine as t
     from centroid import refine_stage
@@ -445,22 +504,44 @@ def test_face_options_and_its_memory_gate(monkeypatch):
         raise AssertionError("the kernel's estimate judged the face step")
     monkeypatch.setattr(refine_stage, "device_bytes_estimate", never)
     monkeypatch.setattr(refine_stage, "_device_limit", lambda deck: 80e9)
-    call = lambda n, strict=False: refine_stage.refine_policy(_args(), wfn, _deck(), windows, t.BOX, (None, None), n,
-                                                              mesh, strict=strict)
+    call = lambda n, strict=False, **kw: refine_stage.refine_policy(_args(**kw), wfn, _deck(), windows, t.BOX,
+                                                                    (None, None), n, mesh, strict=strict)
     assert call(25) == (True, None)
+    assert call(24000) == (True, None)          # four matrices of 24000 points (36.9 GB) fit a q owner of 80 GB
+
+    # the refusal by the estimate: what the policy says of the sketch it was made with (the lowering itself is
+    # test_face_sketch_is_lowered_until_the_step_fits; this crystal's windows are too narrow to need it)
+    def refused(n, sizes, by_rule, holds):
+        with monkeypatch.context() as m:
+            m.setattr(refine_stage, "face_sketch_sizes", lambda *a, **k: (sizes, by_rule, None, 70e9))
+            ok, why = call(n)
+            with pytest.raises(ValueError, match="GATE refine_memory.*" + holds):
+                call(n, strict=True)
+        assert not ok
+        return why
+    head = "about 70 GB per card for 24000 points on 8 k with the face step (80 GB available) at band sketch "
+    owner = "a q owner whole N x N matrices"
+    assert refused(24000, (48, 48, 96), True, owner) == head + "48,48,96, the smallest with 1.5 pairs per point"
+    assert refused(24000, (32, 32, 64), True, owner) == head + "32,32,64, the smallest of the rule"
+    assert refused(24000, (64, 64, 128), False, owner) == head + "64,64,128, from --refine-sketch"
+    # 200000 points: no whole matrix fits a card, and this build has no solver for the whole mesh.  The reason
+    # names both, and --refine auto writes the unrefined selection
     ok, why = call(200000)
-    assert not ok and "GB per card for 200000 points on 8 k with the face step (80 GB available)" in why
-    # ... and only after the rule's K (K x 3 K x 8 >= 800000: 192) was lowered as far as 1.5 pairs per point
-    # allow (K x 3 K x 8 >= 300000: 112)
-    assert why.endswith("at band sketch 112,112,224, the smallest with 1.5 pairs per point")
-    ok, why = call(1000000 // 100 * 22)                                    # 220000 points: the same floor
-    assert not ok and "band sketch 128,128,256" in why
-    with pytest.raises(ValueError, match="GATE refine_memory"):
+    assert not ok and why.startswith("200000 points on 8 k with the face step (80 GB per card, --refine-face-route "
+                                     "auto): a pair Gram of 200000 points with its factor and working copies")
+    assert "does not fit half of a q owner's card" in why and why.endswith("the q owners are the only route here")
+    with pytest.raises(ValueError, match="GATE refine_memory.*the q owners are the only route here"):
         call(200000, strict=True)
-    # sizes named on the command line are never lowered
-    named = refine_stage.refine_policy(_args(refine_sketch="3,2,2"), wfn, _deck(), windows, t.BOX, (None, None),
-                                       200000, mesh, strict=False)
-    assert not named[0] and named[1].endswith("at band sketch 3,2,2, from --refine-sketch")
+    # with a solver for the whole mesh (the stand-in): 30000 points go to the mesh, three q at a time, and the
+    # step is judged by that route's estimate (no whole matrix on a card); 200000 points have no room for one q
+    from centroid import refine_face
+    monkeypatch.setattr(refine_face, "MESH_SOLVER", "native2d")
+    assert refine_face.route_verdict(30000, 8, mesh, "auto", 80e9) == ("mesh", 3, None)
+    assert call(30000) == (True, None)
+    why = refused(30000, (48, 48, 96), True, "the copies of one q group that the whole-mesh solve needs")
+    assert why.endswith("at band sketch 48,48,96, the smallest with 1.5 pairs per point")
+    ok, why = call(200000)
+    assert not ok and "does not fit 50% of a card" in why
 
 
 def test_refine_step_flags():
@@ -529,9 +610,21 @@ def test_face_memory_estimate_against_the_measured_cases():
     for points, k_rule in ((21870, 64), (30000, 80)):
         assert fitted_sketch(points, 9, lambda s: est(points, s[0]) <= allowed) == ((48, 48, 96), k_rule)
         assert est(points, 48) > allowed
+    # the whole-mesh route (no run has measured it): no whole matrix on a card.  17496 points, nine q together:
+    # the Gram program with its tiles rebuilt per q is the peak (30 tiles of 1.22 GB), where the owners held
+    # five whole matrices; the solver's workspace counts when the solve is the peak; one q at a time needs less
+    on_mesh = lambda n, k=32, group=9, **over: est(n, k, route="mesh", q_group=group, **over)
+    assert abs(est(17496) - 58.3) < 0.1 and abs(on_mesh(17496) - 47.3) < 0.2
+    assert on_mesh(17496, group=1) < on_mesh(17496, group=3) < on_mesh(17496)
+    assert on_mesh(17496, solver_bytes=2.0e9) == on_mesh(17496)                # 33 GB of faces + 2 below the Gram's
+    assert abs(on_mesh(17496, solver_bytes=24.5e9) - on_mesh(17496) - 20.9) < 0.2
+    # ... but the pair values at the points stay with every card (n_k K_L K_R N: 72 N^2 bytes at 1.5 pairs per
+    # point), and they alone pass these cards from about 30000 points
+    assert on_mesh(21870, 48, group=6) > allowed and on_mesh(30000, 48, group=3) > allowed
+    assert on_mesh(21870, 32, group=6) < allowed < est(21870, 32)
 
 
-def test_face_sketch_is_lowered_until_the_step_fits():
+def test_face_sketch_is_lowered_until_the_step_fits(monkeypatch):
     """``face_sketch_sizes`` on a stand-in of 9 k, windows 100 / 300 bands with 60 occupied, 17496 points (the
     rule's K: 64): the K used is the largest of 64, 48, 32 whose estimate fits 85 % of the card, 32 when none
     does (the caller then gives the refinement up); sizes from ``--refine-sketch`` are never changed; without a
@@ -541,7 +634,8 @@ def test_face_sketch_is_lowered_until_the_step_fits():
     wfn = SimpleNamespace(occs=np.repeat([[1.0] * 60 + [0.0] * 240], n_k, axis=0), nspinor=2, ngkmax=n_g,
                           kvecs=lambda k: np.zeros((n_k, 3)),
                           box_index=lambda k: np.tile(np.arange(n_g, dtype=np.int32), (n_k, 1)))
-    mesh = SimpleNamespace(devices=np.zeros(4), shape={"x": 2, "y": 2})
+    from tests.unit import test_unit_centroid_refine as t
+    mesh = t._mesh((2, 2))
     windows, n = ((0, 100), (0, 300)), 17496
     args = lambda sketch=None: SimpleNamespace(refine_sketch=sketch, refine_probes=4, refine_step="face")
     call = lambda limit, sketch=None, **kw: face_sketch_sizes(args(sketch), wfn, windows, box, n, mesh, limit, **kw)
@@ -570,6 +664,15 @@ def test_face_sketch_is_lowered_until_the_step_fits():
     sizes, by_rule, lowered_from, est = far(limit)
     assert (sizes, by_rule, lowered_from) == ((48, 48, 96), True, 64) and est > DEVICE_FRACTION * limit
     assert far(limit, "32,32,64")[3] <= DEVICE_FRACTION * limit         # ... which K = 32 would have met
+    # with a solver for the whole mesh (the stand-in), a card that holds no whole matrix (30 GB: four of 17496
+    # points are 19.6 GB) is judged by the mesh route's estimate, four q at a time, which has no whole matrix
+    # in it; a card that holds them keeps the owners' estimate
+    from centroid import refine_face
+    owners_30, owners_60 = call(30e9, "32,32,64")[3], call(60e9, "32,32,64")[3]
+    monkeypatch.setattr(refine_face, "MESH_SOLVER", "native2d")
+    assert refine_face.route_verdict(n, n_k, mesh, "auto", 30e9) == ("mesh", 4, None)
+    assert refine_face.route_verdict(n, n_k, mesh, "auto", 60e9) == ("owners", 0, None)
+    assert call(30e9, "32,32,64")[3] < owners_30 and call(60e9, "32,32,64")[3] == owners_60
 
 
 # ── shared code the face branch changed: the card limit, the descent's stop hook ──────────────────────────────────────

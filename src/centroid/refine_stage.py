@@ -30,8 +30,10 @@ within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 is t
 ``refine_face.exchange_sums_face`` with the validation probes: one more solve of the size of an evaluation and
 the exact bands summed over their plane waves, once per start at the result (and at every
 ``STOP_CHECK_EVERY``-th accepted iterate under ``--refine-stop-at``); it speaks for the near-gap bands only.
-The memory gate is :func:`face_bytes_estimate`.  Receipt and log lines are those of the kernel path, with the
-near-gap figure alone.
+The two solves per q run on the q owners whenever a pair Gram with its working copies fits one, and on the whole
+mesh (distrib_la's distributed LU solve) only when it does not (``refine_face.route_verdict``, decided before
+any band is read; ``--refine-face-route`` forces one).  The memory gate is :func:`face_bytes_estimate`, for
+the route taken.  Receipt and log lines are those of the kernel path, with the near-gap figure alone.
 
 Host side (L1): no ``jax.sharding`` here; the mesh programs are ``refine_objective``, ``refine_probes``,
 ``refine_face`` and ``refine_sketch``.
@@ -967,7 +969,8 @@ def face_orbit_bytes(orbitals, live, miller, n_bands: int, n_s: int, n_points: i
 
 def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int, n_probes: int, n_validation: int,
                         sketch, n_sketch: int, n_judged: int, n_occ: int, mesh_shape, orbit_bytes: float,
-                        limit_bytes: float) -> float:
+                        limit_bytes: float, route: str = "owners", q_group: int = 0,
+                        solver_bytes: float = 0.0) -> float:
     """Estimated peak bytes per card of the refinement on the face step (complex128; an estimate, not a bound).
 
     The larger of the descent and the three probe projections.
@@ -989,6 +992,13 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
         points with sketch 64,64,128, where two would give 55 and four 86);
       * the estimate's exact bands: psi(G) of the card's k for the ``n_judged + n_occ`` exact bands, their values
         at the points, one point chunk of phase matrices and one tile of the sums (``refine_face``'s 4 and 1 GiB).
+    ``route="mesh"`` (the whole-mesh route of ``refine_face.route_verdict``, ``q_group`` q solved together, at
+    least one): no whole matrix is on any card.  The Gram program holds the stack of one group (``2 q_group``
+    tiles in place of ``2 n_q``), and the owners' transient becomes the larger of the solve (``3 q_group`` tiles:
+    the stack, the copy the first solve consumes, the solver's working copy; plus ``solver_bytes``, the
+    provider's workspace outside the allocator, ``refine_face.mesh_workspace_bytes``) and of the owners'
+    contractions beside the stack (``q_group`` tiles and the pair values).  DERIVED from the arrays of
+    ``refine_face._evaluate_on_mesh``; no run has measured it.
     Projections: psi(G), the couplings and the block budgets of ``refine_probes`` as in
     :func:`device_bytes_estimate`, for the descent's probes on the sketched pairs, for the ``n_validation``
     validation probes on them, and for the validation probes on the exact pairs (``n_judged x n_occ``).
@@ -1010,10 +1020,16 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
     n_pad = -(-int(n_points) // int(np.lcm(px, py))) * int(np.lcm(px, py))
     nq_loc, nk_loc = -(-int(n_q) // nd), -(-int(n_k) // nd)
     tile = (n_pad // px) * (n_pad // py) * c16
-    kept = ((n_k + 2) * n_s ** 2 + 2 * n_q) * tile
-    gram = kept if kept <= 0.6 * lim else (3 * n_s ** 2 + 2 * n_q) * tile
+    on_mesh = route == "mesh"
+    stack = max(1, min(int(q_group or 1), int(n_q))) if on_mesh else int(n_q)       # q whose Gram tiles coexist
+    kept = ((n_k + 2) * n_s ** 2 + 2 * stack) * tile
+    gram = kept if kept <= 0.6 * lim else (3 * n_s ** 2 + 2 * stack) * tile
     pairs = 3 * n_k * int(sketch[0]) * int(sketch[1]) * int(n_points) * c16
-    owner = (nq_loc + 2) * float(n_pad) ** 2 * c16 + pairs
+    if on_mesh:
+        from .refine_face import MESH_FACE_COPIES
+        owner = max(MESH_FACE_COPIES * stack * tile + float(solver_bytes), stack * tile + pairs)
+    else:
+        owner = (nq_loc + 2) * float(n_pad) ** 2 * c16 + pairs
     n_exact = int(n_judged) + int(n_occ)
     exact = (nk_loc * n_exact * n_s * n_g * c16 + n_k * n_exact * n_s * int(n_points) * c16
              + min(48.0 * n_g * int(n_points), float(_EXACT_PHASE_BYTES)) + float(_CAPS_TILE_BYTES))
@@ -1062,6 +1078,13 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
     miller, live = box_cells_to_miller(np.asarray(wfn.box_index(k="full_bz")), fft_grid)
     n_s, n_dev = int(wfn.nspinor), int(mesh.devices.size)
     judged = (l1 - l0) if n_judged is None else int(n_judged)
+    # the route the step will take for this count (the q owners, or the whole mesh where a matrix does not fit
+    # one): the estimate is that route's.  A route that cannot run is the caller's to refuse (refine_policy).
+    from . import refine_face as _face
+    how, q_group, refusal = _face.route_verdict(int(n_points), n_k, mesh,
+                                                str(getattr(args, "refine_face_route", None) or "auto"), limit)
+    solver = (_face.mesh_workspace_bytes(mesh, _face._padded_extent(int(n_points), mesh))
+              if how == "mesh" and refusal is None else 0.0)
 
     def estimate(sizes) -> float:
         _, left, right, _ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=0)
@@ -1072,7 +1095,7 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
             n_validation=VALIDATION_PROBES, sketch=(left[1] - left[0], right[1] - right[0]), n_sketch=n_sketch,
             n_judged=judged, n_occ=max(0, o1 - right_rel[0]), mesh_shape=(mesh.shape["x"], mesh.shape["y"]),
             orbit_bytes=face_orbit_bytes(orbitals, live, miller, n_sketch, n_s, int(n_points), n_dev),
-            limit_bytes=limit)
+            limit_bytes=limit, route=how, q_group=q_group, solver_bytes=solver)
 
     if asked is not None:
         return asked, False, None, estimate(asked)
@@ -1139,22 +1162,45 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
             raise
         return False, text[len("GATE "):].split("; want:")[0][:160]
     limit = _device_limit(deck)
+    face_route = str(getattr(args, "refine_face_route", None) or "auto")
+    if refine_step(args) == "face" and face_route == "mesh":
+        # a route named on the command line that this mesh cannot run is refused under auto as well, as any
+        # option that cannot be honoured: the whole mesh needs distrib_la's distributed LU solve
+        from . import refine_face as _face
+        name, why_not = _face.mesh_provider(mesh, _face._padded_extent(int(n_points or 1), mesh))
+        if name is None:
+            _refuse("refine_face_route", f"--refine-face-route mesh on a device mesh where distrib_la's distributed "
+                    f"solve_lu does not resolve ({why_not})", "a mesh with that solver (CUDA: cuSOLVERMp; CPU: a "
+                    "build with ScaLAPACK)", "on the whole-mesh route the pair Grams stay spread over the devices "
+                    "and the library solves there; the q owners are the only route on this mesh",
+                    "drop the option (auto takes the q owners), or --refine-face-route owners")
     if limit and refine_step(args) == "face":
         # EXPERIMENT: the face step has its own arrays (band sketch, Gram tiles on the mesh, whole matrices on the
-        # q owners) on the file's full k grid; the rule's band sketch is lowered as far as 1.5 pairs per point
-        # (never below K = 32) before the refinement is given up
+        # q owners or the solver's copies on the mesh) on the file's full k grid; the rule's band sketch is
+        # lowered as far as 1.5 pairs per point (never below K = 32) before the refinement is given up
+        from . import refine_face as _face
         from .refine_sketch import SKETCH_FLOOR_PAIRS, SKETCH_MIN
         n_k = int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
+        how, _, refusal = _face.route_verdict(int(n_points), n_k, mesh, face_route, limit)
+        if refusal is not None:
+            return skip("refine_memory", f"{int(n_points)} points on {n_k} k with the face step "
+                        f"({limit / 1e9:.0f} GB per card, --refine-face-route {face_route}): {refusal}",
+                        "the pair Grams of every q solved on their q owners or on the whole mesh",
+                        "the step needs two solves with every pair Gram: whole matrices on a q owner, or the "
+                        "matrices spread over the devices under distrib_la's distributed LU solve",
+                        "fewer points, more devices, or --refine none")
         sizes, by_rule, _, est = face_sketch_sizes(args, wfn, windows, fft_grid, int(n_points), mesh, limit)
         if est > DEVICE_FRACTION * limit:
             sketch = ",".join(str(int(v)) for v in sizes)
             smallest = ("the smallest of the rule" if int(sizes[0]) <= SKETCH_MIN else
                         f"the smallest with {SKETCH_FLOOR_PAIRS:g} pairs per point")
+            holds = ("a q owner whole N x N matrices" if how == "owners" else
+                     "the copies of one q group that the whole-mesh solve needs")
             return skip("refine_memory", f"about {est / 1e9:.0f} GB per card for {int(n_points)} points on {n_k} k "
                         f"with the face step ({limit / 1e9:.0f} GB available) at band sketch {sketch}, "
                         f"{smallest if by_rule else 'from --refine-sketch'}",
                         f"at most {DEVICE_FRACTION:.0%} of a card",
-                        "a card holds its Gram tiles (N^2 n_k over the devices), a q owner whole N x N matrices "
+                        f"a card holds its Gram tiles (N^2 n_k over the devices), {holds} "
                         "and the pair values at the points (n_k K_L K_R N), and every card the orbital grids of "
                         "its k", "fewer points, " + ("" if by_rule else "a smaller --refine-sketch, ")
                         + "more devices, or --refine none")
@@ -1646,7 +1692,7 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     from common.gvec_fft_box import box_cells_to_miller, refuse_nyquist_slots, refuse_residue_overflow
     from symmetry_maps import fine_lattice
 
-    from .refine_face import card_bytes
+    from .refine_face import card_bytes, route_text, route_verdict
 
     if n_points is None:
         _refuse("refine_options", "--refine-step face without the point count", "n_points of the selection",
@@ -1663,6 +1709,18 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     near = near_gap_bands(energies, left_rel, n_occ_rel)
     # the sketch: --refine-sketch, or the rule's K for this count, lowered while the step would not fit a card
     limit = _device_limit(deck)
+    # one card, the same number on every process: every choice of a device program on this step reads it (the
+    # orbital source here; in refine_face the Gram tiles kept or rebuilt per q, the route and its q groups)
+    card = card_bytes(mesh, limit)
+    # where the two solves per q run (the q owners, or the whole mesh when a matrix does not fit one), decided
+    # before any band is read; a route that cannot run refuses here by name
+    face_route = str(getattr(args, "refine_face_route", None) or "auto")
+    how, _, refusal = route_verdict(int(n_points), len(kpts), mesh, face_route, card)
+    if refusal is not None:
+        _refuse("refine_face_route", f"{int(n_points)} points on the {how!r} route (--refine-face-route "
+                f"{face_route}): {refusal}", "the pair Grams of every q solved on their q owners or on the whole "
+                "mesh", "the step needs two solves with every pair Gram",
+                "fewer points, more memory per card, more devices, or --refine none")
     n_judged = int(np.count_nonzero(near)) if near is not None and np.any(near) else l1 - l0
     sizes, _, lowered_from, _ = face_sketch_sizes(args, wfn, windows, fft_grid, int(n_points), mesh, limit,
                                                   n_judged=n_judged)
@@ -1672,14 +1730,12 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     from .refine_sketch import pairs_per_point
     face.pairs_per_point = pairs_per_point(len(kpts), face.left[1] - face.left[0], face.right[1] - face.right[0],
                                            int(n_points))
-    # one card, the same number on every process: every choice of a device program on this step reads it (the
-    # orbital source here; in refine_face the Gram tiles kept or rebuilt per q, the route and its gate)
-    card = card_bytes(mesh, limit)
     orbitals, orbitals_text = orbital_route(live, miller, face.n_sketch, int(wfn.nspinor), int(mesh.devices.size),
                                             card)
     if log is not None:
         log.info(face.text())
         log.info(orbitals_text)
+        log.info(route_text(int(n_points), len(kpts), mesh, face_route, card))
     kq_all, q_all = _pair_q_table(kpts, kgrid, shift)
     fine = fine_lattice(fft_grid, Rinv, tau)
     refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")              # int32 phase residues
@@ -2171,11 +2227,14 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     caps_end, j_v_val, j_x_val = estimate(res.rows, res.lattice)
     later = (t_face["seconds"] - t_face["first"]) / max(1, t_face["evals"] - 1)
     how, streamed = _face._STATE.get("last_route", ("?", False))
+    on_mesh = _face._STATE.get("last_mesh") if how == "mesh" else None
+    solved = ("q owners" if how == "owners" else "whole mesh" if on_mesh is None else
+              f"whole mesh (two LU solves per q by {on_mesh['provider']}, the q in {on_mesh['groups']} "
+              f"group{'s' if on_mesh['groups'] != 1 else ''})")
     grids = ctx.orbitals != "direct"
     log.info(f"  [refine] face step: {t_face['evals']} evaluations, first {t_face['first']:.2f} s (with its "
              f"compile and the {'grids' if grids else 'tables'}), then {later:.3f} s each; orbitals "
-             f"{'interpolated' if grids else 'plane-wave sum'}; factorization by the "
-             f"{'q owners' if how == 'owners' else 'whole mesh'}"
+             f"{'interpolated' if grids else 'plane-wave sum'}; factorization by the {solved}"
              f"{'; Gram tiles rebuilt per q' if streamed else ''}; the estimate "
              + (f"at every {STOP_CHECK_EVERY}th accepted iterate and at the result" if stop_at > 0.0
                 else "once, at the result")
