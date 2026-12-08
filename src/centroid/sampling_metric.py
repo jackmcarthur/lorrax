@@ -326,6 +326,7 @@ def build_feature_metric_diagonal(
     return_densities: bool = False,
     density_windows: tuple[tuple[int, int], tuple[int, int]] | None = None,
     retain_psi_out: dict | None = None,
+    band_sink=None,
 ):
     """Build the q=0 feature-Gram diagonal on the WFN FFT grid.
 
@@ -360,6 +361,19 @@ def build_feature_metric_diagonal(
     (every production deck) build one ``D`` and use it on both sides.  Each
     distinct symmetry row accumulates its weighted parent fields, and the
     FFT-grid pullback of that row is applied once at the end.
+
+    ``band_sink`` (EXPERIMENT, charge mode only; default ``None``: nothing of
+    it runs and the sweep is what it was).  The Coulomb refinement's face
+    step needs random combinations of the same bands this sweep loads
+    (:mod:`centroid.refine_sketch`), so it is shown every band chunk here
+    instead of reading the file a second time: ``band_sink.begin(rows)`` at
+    each k chunk (the raw file rows of the chunk), ``band_sink.add(lo, hi,
+    psi_g)`` after each load (bands ``[lo, hi)``, band-sharded on the devices,
+    only read), ``band_sink.end()`` when the chunk's bands are through.  The
+    sink runs its own device programs between the sweep's, the same on every
+    process; the weight and the densities do not depend on it.  It excludes
+    ``retain_psi_out``: the sink exists so that no process holds the whole
+    band window, which is what the stash is.
     """
     from common import timing
     from common.collectives import (gather_to_host, process_rank_world,
@@ -382,6 +396,10 @@ def build_feature_metric_diagonal(
             f"got nspinor={int(wfn.nspinor)}")
     if density_windows is not None and not return_densities:
         raise ValueError("density_windows requires return_densities=True")
+    if band_sink is not None and mode != "charge":
+        raise ValueError("band_sink is defined for gamma_mode='charge'")
+    if band_sink is not None and retain_psi_out is not None:
+        raise ValueError("band_sink and retain_psi_out exclude each other")
     if return_densities and mode != "charge":
         raise ValueError("return_densities is defined for gamma_mode='charge'")
     left_range = _validated_range(
@@ -502,6 +520,9 @@ def build_feature_metric_diagonal(
         box_index = wfn.box_index(k=k_spec, cache=False)
         metric_density = [None] * len(metric_windows)
         scalar_density = [None] * len(extra_rho_tuple)
+        if band_sink is not None:
+            with timing.section("metric.band_sink"):
+                band_sink.begin(chunk)
         for lo, hi, m_slots, s_slots in band_subchunks:
             with timing.section("metric.load"):
                 psi_g = wfn.load(bands=(lo, hi), k=k_spec,
@@ -509,6 +530,9 @@ def build_feature_metric_diagonal(
                                  bispinor=(mode == "transverse"),
                                  bispinor_lift=current_lift)
                 psi_g.block_until_ready()
+            if band_sink is not None:
+                with timing.section("metric.band_sink"):
+                    band_sink.add(lo, hi, psi_g)
             if do_stash:
                 b_slices = []
                 parts = []
@@ -544,6 +568,9 @@ def build_feature_metric_diagonal(
             # The first part may be the running density itself. Drop only
             # this Python reference, never delete its device buffer.
             del part, psi_g
+        if band_sink is not None:
+            with timing.section("metric.band_sink"):
+                band_sink.end()
         chunk_weights = jnp.asarray(row_weights[c0:c0 + k_chunk])
         for w, (kind, slot) in enumerate(rho_sources):
             if kind == "metric":

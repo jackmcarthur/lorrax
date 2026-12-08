@@ -112,7 +112,7 @@ def _finalize_result(out, fine, Rinv_arr, tau_arr, sizes, history: np.ndarray, n
     """Validate convergence gate & exact orbit preservation and return :class:`RefineResult`."""
     from symmetry_maps import lattice_orbit_structure
 
-    ended = ("rule", "zero projected gradient", "line search: no decrease", "no free coordinate")
+    ended = ("rule", "tolerance", "zero projected gradient", "line search: no decrease", "no free coordinate")
     if reason == "cap" and accept_cap:
         reason = "cap (kept: --refine auto)"
         ended = ended + (reason,)
@@ -177,7 +177,7 @@ def _lbfgs_dir_np(g: np.ndarray, S: np.ndarray, Y: np.ndarray, RHO: np.ndarray, 
 
 def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
                   stop: tuple[int, float], multiplicity_precond: bool = True,
-                  accept_cap: bool = False) -> RefineResult:
+                  accept_cap: bool = False, met: Callable | None = None) -> RefineResult:
     """Zero-SciPy two-loop L-BFGS descent of ``objective`` over the reduced variables of an orbit-closed set.
 
     Parameters
@@ -190,6 +190,8 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     max_iters : cap on accepted L-BFGS iterates (each costs one evaluation or a few: at most 20 in line search).
     stop : ``(window, rel)``: stop at accepted iterate ``i >= window`` when ``J[i - window] - J[i] < rel J[i - window]``.
     accept_cap : keep the last accepted iterate when the cap comes first (``--refine auto``) instead of refusing.
+    met : EXPERIMENT (``--refine-stop-at``; default ``None``: nothing changes): ``rows (N, 3) int64 -> bool``, asked at
+        every accepted iterate, before the rule; the descent ends there with ``stop = "tolerance"`` when it holds.
 
     Uses ``log(J)`` scaling when ``J(x0) > 0`` (with ``stop`` checked on raw ``J``) and safeguarded cubic weak-Wolfe
     line search.  Refuses ``GATE centroid_orbit_closure``, ``GATE refine_point_count``, and ``GATE refine_not_converged``.
@@ -365,6 +367,9 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
 
         if not accepted_step:
             reason = "line search: no decrease"
+            break
+        if met is not None and met(rows_cur):
+            reason = "tolerance"                            # EXPERIMENT: the caller's criterion holds at this iterate
             break
         if len(history_l) > window and history_l[-1 - window] - history_l[-1] < rel * history_l[-1 - window]:
             reason = "rule"

@@ -114,10 +114,51 @@ def build_parser() -> argparse.ArgumentParser:
                         "(default 200). Descent stops when J fell by less "
                         "than 3%% over 5 iterates; reaching the cap first "
                         "refuses (GATE refine_not_converged).")
+    p.add_argument("--refine-stop-at", type=float, default=0.0, metavar="F",
+                   help="EXPERIMENTAL. End the descent of a start at the first "
+                        "iterate whose estimated exchange error near the gap "
+                        "is at or below F x --tolerance (for example 0.8). "
+                        "0 (default): descend until J stalls. With "
+                        "--refine-step kernel the descent then runs on the "
+                        "host (one check per accepted iterate) instead of on "
+                        "the devices.")
+    p.add_argument("--refine-step", choices=("kernel", "face"),
+                   default="kernel",
+                   help="How --refine coulomb evaluates J and its gradient. "
+                        "'kernel' (default): on every band of the windows. "
+                        "'face' (EXPERIMENTAL): on a band sketch (random "
+                        "combinations of the left, occupied and empty bands, "
+                        "sized by the point count), with the pair Gram built "
+                        "tile by tile on the 2-D device mesh and whole "
+                        "matrices handed to their q owners; every k and q of "
+                        "the file's grid, no symmetry reduction; the "
+                        "exchange-error estimate is made on the exact bands. "
+                        "For point counts and band windows the kernel cannot "
+                        "hold.")
+    p.add_argument("--refine-sketch", default=None, metavar="L,O,V",
+                   help="EXPERIMENTAL, expert override, with --refine-step "
+                        "face: the numbers of random combinations that "
+                        "replace the left-window bands, the occupied "
+                        "right-window bands and the empty right-window bands "
+                        "(0 keeps a block exact). Default: the rule K,K,2K "
+                        "with K the smallest multiple of 16, at least 32, "
+                        "such that K x 3K x n_k >= 4 x the point count, "
+                        "lowered in steps of 16 (never below 32) while the "
+                        "step would not fit a card.")
+    p.add_argument("--refine-face-route", default="auto",
+                   choices=("auto", "owners", "mesh"),
+                   help="EXPERIMENTAL, with --refine-step face. Where the "
+                        "pair Gram of each q is factored: on its q owner "
+                        "(auto), or by the whole mesh (cuSOLVERMp: right at "
+                        "2187 points and wrong from 4374 up on its first GPU "
+                        "runs, so it runs only when named here).")
     p.add_argument("--refine-probes", type=int, default=None, metavar="P",
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
                         "random, 1 on the largest v_q(G). Default adaptive: "
-                        "max(8, min(16, ceil(64 / n_q))). --seed seeds them.")
+                        "max(8, min(16, ceil(64 / n_q))); with --refine-step "
+                        "face the descent uses 4 unless this option is given, "
+                        "and its exchange-error estimate 8 further probes of "
+                        "its own. --seed seeds them.")
     p.add_argument("--tolerance", type=tolerance_argument, default=5.0,
                    metavar="MEV",
                    help="RMS error of the bare exchange of the bands within "
@@ -495,8 +536,14 @@ def _window_densities(args, wfn, sym, dist_mesh, out) -> None:
 
 
 def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
-                    densities=None, density_windows=None, psi_stash=None):
+                    densities=None, density_windows=None, psi_stash=None,
+                    band_sink=None):
     """Build the feature-row norm used by both k-means and pruning.
+
+    ``band_sink`` (EXPERIMENT, ``--refine-step face`` only; ``None``
+    otherwise and the sweep is called as it always was): passed to the
+    sweep, which shows it every band chunk it loads
+    (``refine_stage.keep_face_bands``).  Never together with ``psi_stash``.
 
     The cheap stage uses ``sqrt(diag(G))`` for the exact left/right windows
     of the final q=0 Gram. Occupations never enter either channel, and the
@@ -543,6 +590,8 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
                 fallback_densities = True
         if psi_stash is not None and mode == "charge" and "retain_psi_out" in sig_params:
             metric_kw["retain_psi_out"] = psi_stash
+    if band_sink is not None and mode == "charge":
+        metric_kw["band_sink"] = band_sink
     metric_diagonal = build_feature_metric_diagonal(
         wfn, sym, left_range, right_range, gamma_mode=mode,
         dist_mesh=dist_mesh,
@@ -788,6 +837,21 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
     # pair-density windows, which the count rule reads (and sharded psi stash for --refine coulomb).
     densities = {} if args.density_mode == "scalar" else None
     psi_stash = {} if (refine and args.density_mode == "scalar") else None
+    # EXPERIMENT, --refine-step face: the sweep mixes the bands the face step
+    # needs as it loads them (the band sink), and the whole-window stash is
+    # not made: it is the memory that step exists to avoid.  On the kernel
+    # step nothing here changes.
+    kept_bands, weight_kw = None, {}
+    if refine:
+        from .refine_stage import keep_face_bands, refine_step
+        if refine_step(args) == "face":
+            psi_stash = None
+            kept_bands = keep_face_bands(
+                args, wfn, sym, mesh,
+                windows=prune_band_ranges(args, n_val, n_cond)[:2],
+                deck=getattr(args, "sigma_deck", None))
+            if kept_bands is not None:
+                weight_kw["band_sink"] = kept_bands.mixer
     with timing.section("setup.weight"):
         if density_start:
             occupied = ((0, int(n_val)), (0, int(n_val)))
@@ -795,11 +859,11 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
             weight, weight_label, weight_band_ranges = _resolve_weight(
                 args, wfn, sym, R, tau, dist_mesh=mesh, windows=occupied,
                 densities=densities, density_windows=(prune_left, prune_right),
-                psi_stash=psi_stash)
+                psi_stash=psi_stash, **weight_kw)
         else:
             weight, weight_label, weight_band_ranges = _resolve_weight(
                 args, wfn, sym, R, tau, dist_mesh=mesh, densities=densities,
-                psi_stash=psi_stash)
+                psi_stash=psi_stash, **weight_kw)
     counted = _count_rule(args, wfn, densities)
 
     auto = args.n_centroids == AUTO_COUNT
@@ -981,10 +1045,13 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
                     ctx_kw["preloaded_psi"] = psi_stash
                 if "n_points" in ctx_params:
                     ctx_kw["n_points"] = int(n_unique)
+                if kept_bands is not None:      # --refine-step face: the bands the weight sweep mixed
+                    ctx_kw["kept"] = kept_bands
                 refine_ctx = prepare_refine_context(
                     args, wfn, sym, fft_grid, group=(Rinv, tau),
                     windows=(left, right), deck=getattr(args, "sigma_deck", None),
                     mesh=mesh, log=log, **ctx_kw)
+                kept_bands = None               # the context owns them now
                 if psi_stash is not None:
                     psi_stash.clear()
             best, met = None, False
@@ -1033,6 +1100,9 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None):
         if psi_stash is not None:
             psi_stash.clear()
             psi_stash = None
+        if kept_bands is not None:              # a run that ended before the refinement took them
+            kept_bands.drop()
+            kept_bands = None
         if refine_ctx is not None:
             refine_ctx.release()
             refine_ctx = None
