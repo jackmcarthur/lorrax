@@ -2978,6 +2978,7 @@ def _integrate_sigma_batches(
     matrix_counts=None,
     print_fn,
     consume_poles=False,
+    already_packed=False,
 ):
     """One spatial executor for streamed fit slabs: one executable per window.
 
@@ -3118,12 +3119,12 @@ def _integrate_sigma_batches(
             item_name="tau node", max_updates=20)
         progress.start()
     for lo, Omega, B, B_odd in batches:
-        if not synthesis and getattr(meta, 'mu_basis', None) is not None:
+        if not synthesis and not already_packed and getattr(meta, 'mu_basis', None) is not None:
             # The pole store keeps the canonical centroid order; the run
             # computes in its packed order.  Pack every operator-shaped pole
             # field once per batch at this read seam.  GN-PPM's pole frequency
             # is per (q, mu, nu) and follows the residues; MPA's scalar poles
-            # are left alone.
+            # are left alone.  In-memory PPM sources already arrive packed.
             Omega, B, B_odd = _pack_pole_fields(
                 meta.mu_basis, Omega, B, B_odd, consume=consume_poles)
         if B_odd is not None:
@@ -3631,16 +3632,28 @@ def _logical_mu_fn(sharding, n_mu, consume=False):
                    donate_argnums=(0,) if consume else ())
 
 
+@lru_cache(maxsize=8)
+def _active_mu_fn(sharding, consume=False):
+    """Zero inactive packed centroid slots on both trailing (mu, nu) axes."""
+    def keep(x, active):
+        return jnp.where(active[:, None] & active[None, :], x, jnp.zeros((), x.dtype))
+    return jax.jit(keep, out_shardings=sharding,
+                   donate_argnums=(0,) if consume else ())
+
+
 class MemoryPoleSource:
     """Fitted poles handed to the Sigma executor in memory: PoleReader's batch interface, no store.
 
     Fields are ``(n_p, n_q, n_mu_pad, n_mu_pad)`` in Ry on ``P(None, None,
-    'x', 'y')``, with the full-BZ q axis.  Entries past ``n_mu_logical`` are
-    zeroed once here; that is what the store round trip gave, since the
-    store keeps only the logical extent and its reads zero-fill the padding.
-    Batches are device slices of the resident fields.  Nothing is gathered,
-    copied to host, or written. ``consume=True`` transfers the input buffers
-    to the pad-safe fields; callers must not read them afterward.
+    'x', 'y')``, with the full-BZ q axis.  Entries past ``n_mu_logical`` (or
+    inactive slots of ``active_mask`` when ``already_packed=True``) are zeroed
+    once here; that is what the store round trip gave, since the store keeps
+    only the logical extent and its reads zero-fill the padding.  Batches are
+    device slices of the resident fields.  Nothing is gathered, copied to host,
+    or written. ``consume=True`` transfers the input buffers to the pad-safe
+    fields; callers must not read them afterward.  ``already_packed=True``
+    declares that the fields already live in ``meta.mu_basis``'s packed
+    centroid order so the executor skips redundant unpack/repack round trips.
 
     ``axis``: a ``runtime.padding.PaddedAxis`` naming the operator extent
     when it is not the centroid axis -- the plane-wave response sphere
@@ -3653,7 +3666,8 @@ class MemoryPoleSource:
     """
 
     def __init__(self, Omega_p, B_p, B_odd_p=None, *, n_mu_logical=None, mesh_xy,
-                 provenance, q_wedge=None, axis=None, consume=False):
+                 provenance, q_wedge=None, axis=None, consume=False,
+                 already_packed=False, active_mask=None):
         from runtime.padding import padded_mu_extent
         shape = tuple(int(n) for n in Omega_p.shape)
         n_mu = int(axis.logical if n_mu_logical is None else n_mu_logical)
@@ -3663,17 +3677,36 @@ class MemoryPoleSource:
                 "MemoryPoleSource: Omega/B/B_odd must share one "
                 f"(n_p, n_q, mu, nu) shape; got {shape}, {tuple(B_p.shape)}, "
                 f"{None if B_odd_p is None else tuple(B_odd_p.shape)}")
-        n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
-        if shape[2:] != (n_pad, n_pad):
-            raise ValueError(
-                f"MemoryPoleSource: mu extent {shape[2:]} is not the store's "
-                f"read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}")
-        keep = _logical_mu_fn(
-            NamedSharding(mesh_xy, P(None, None, "x", "y")), n_mu, consume)
+        self.already_packed = bool(already_packed)
+        sharding = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+        if self.already_packed and active_mask is not None:
+            mask_np = np.asarray(active_mask, dtype=bool)
+            if mask_np.ndim != 1 or shape[2:] != (mask_np.size, mask_np.size):
+                raise ValueError(
+                    f"MemoryPoleSource: packed mu extent {shape[2:]} does not match "
+                    f"active_mask length {mask_np.size}")
+            if int(np.count_nonzero(mask_np)) != n_mu:
+                raise ValueError(
+                    f"MemoryPoleSource: active_mask has {int(np.count_nonzero(mask_np))} "
+                    f"active slots; expected n_mu = {n_mu}")
+            mask_dev = device_put_process_local_cached(
+                mask_np, NamedSharding(mesh_xy, P()))
+            keep_fn = _active_mu_fn(sharding, consume)
+            keep_extra = (mask_dev,)
+        else:
+            n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
+            if shape[2:] != (n_pad, n_pad):
+                raise ValueError(
+                    f"MemoryPoleSource: mu extent {shape[2:]} is not the store's "
+                    f"read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}")
+            keep_fn = _logical_mu_fn(sharding, n_mu, consume)
+            keep_extra = ()
+
         def field(a):
             if a is None:
                 return None
-            out = _run_priced(keep, a, mesh=mesh_xy, label="Sigma logical pole mask")
+            out = _run_priced(keep_fn, a, *keep_extra, mesh=mesh_xy,
+                              label="Sigma logical pole mask")
             if consume:
                 out.block_until_ready()
                 if not a.is_deleted():
@@ -3695,6 +3728,14 @@ class MemoryPoleSource:
             "energy_unit": "Ry",
             "provenance": dict(provenance),
         }
+
+    def release(self):
+        """Delete resident device pole buffers once their final consumer finishes."""
+        for name in ("Omega", "B", "B_odd"):
+            arr = getattr(self, name, None)
+            if arr is not None and not arr.is_deleted():
+                arr.delete()
+            setattr(self, name, None)
 
     def __enter__(self):
         return self
@@ -3790,7 +3831,8 @@ def integrate_sigma_store(
             q_wedge=q_wedge, tau_capacity=tau_capacity,
             tau_kernel_factory=tau_kernel_factory, omega_grid_ry=omega_grid_ry,
             keep_branches=keep_branches, matrix_counts=matrix_counts,
-            print_fn=print_fn, consume_poles=consume_source)
+            print_fn=print_fn, consume_poles=consume_source,
+            already_packed=bool(getattr(reader, "already_packed", False)))
 
     if isinstance(fit_src, (PoleReader, MemoryPoleSource)):
         return run(fit_src)
@@ -4006,6 +4048,8 @@ def compute_sigma_c_mpa_omega_grid(
     if (request is None) == (omega_grid_ry is None):
         raise ValueError("compute_sigma_c_mpa_omega_grid: pass request (on shell) or "
                          "omega_grid_ry (the grid), not both")
+    from gw.ppm_pipeline import _maybe_release_v_after_fit
+    _maybe_release_v_after_fit()
     # The grid sweep folds onto omega_grid_ry; on shell the windows are
     # planned on the request's frequencies.
     grid_ry = omega_grid_ry if request is None else None

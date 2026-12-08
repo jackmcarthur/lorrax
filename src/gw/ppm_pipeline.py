@@ -14,6 +14,7 @@ only sequences them.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 
 from dataclasses import dataclass
@@ -154,6 +155,39 @@ _SCREENING_FIELDS = ("fit_plan", "W_supports", "screening_inputs", "recipe_input
 def observing_window_source() -> bool:
     """Whether an :class:`observe_window_sigma_source` block is open (the seams' one test)."""
     return bool(_WINDOW_SOURCE_OBSERVERS)
+
+
+#: Active one-shot callbacks authorized to release bare V_q once exchange + PPM fit finish.
+_V_RELEASE_HANDLERS: list = []
+
+
+@contextlib.contextmanager
+def release_v_after_fit(callback):
+    """Authorize a one-shot dynamic Sigma stage to release bare ``V_q`` after fit/exchange."""
+    _V_RELEASE_HANDLERS.append(callback)
+    try:
+        yield
+    finally:
+        _V_RELEASE_HANDLERS.remove(callback)
+
+
+def _maybe_release_v_after_fit() -> None:
+    """Invoke the innermost one-shot ``V_q`` release callback unless an observer is open."""
+    if _V_RELEASE_HANDLERS and not _WINDOW_SOURCE_OBSERVERS:
+        _V_RELEASE_HANDLERS[-1]()
+
+
+def release_cusolvermp_workspace(mesh_xy) -> None:
+    """Release cached cuSOLVERMp device workspaces between Screening and Sigma."""
+    try:
+        from distrib_la import backend_module, mesh_platform
+        if mesh_platform(mesh_xy) != "CUDA":
+            return
+        fn = getattr(backend_module("cusolvermp"), "release_cusolvermp_workspace", None)
+        if fn is not None:
+            fn()
+    except Exception:                                          # noqa: BLE001
+        pass
 
 
 def publish_window_hf_reference(kin_ion, sigma_result, static_head, meta, band_slices):
@@ -1196,13 +1230,20 @@ def compute_ppm_sigma_pipeline(
             solve_extent=int(getattr(meta, 'mu_solve_extent', meta.n_rmu)),
         )
         # A source observer needs the original model/supports after Sigma.
-        consume = bool(consume_screening and not observing_window_source())
+        observing = observing_window_source()
+        consume_ppm = bool(consume_screening) and not observing
+        consume_supports = (
+            False if not consume_ppm else
+            ("probe" if consume_screening == "keep_static" else True)
+        )
         ppm = fit_pole_model(fit_inputs[0], fit_inputs[1], fit_plan,
-                             print_fn=print_fn, consume_supports=consume)
+                             print_fn=print_fn, consume_supports=consume_supports)
         screening_source = {}
         if any(obs.screening for obs in _WINDOW_SOURCE_OBSERVERS):
             screening_source = dict(fit_plan=fit_plan, W_supports=(
                 jnp.copy(fit_inputs[0]), jnp.copy(fit_inputs[1])))
+        del fit_inputs, fit_plan, W0_op, Wp_op, V_op
+        _maybe_release_v_after_fit()
 
         # Step 2: precompile + run Σ^c(ω, k, m, n)
         #
@@ -1218,7 +1259,7 @@ def compute_ppm_sigma_pipeline(
         with timing.section("sigma.exec"):
             sigma_omega = compute_sigma_c_ppm_omega_grid(
                 wfns, ppm, meta, mesh_xy,
-                consume_ppm=consume, ppm_cfg=config.ppm,
+                consume_ppm=consume_ppm, ppm_cfg=config.ppm,
                 sigma_cfg=config.sigma,
                 mpa_cfg=config.mpa,
                 # The omega grid only under sigma_omega_grid_debug; on shell
@@ -1237,6 +1278,8 @@ def compute_ppm_sigma_pipeline(
                     lambda efermi_ry: sigma_on_shell_request(
                         config, e_eval_ev=e_qp_ev, wfn=wfn, sym=sym, meta=meta,
                         band_slices=band_slices, efermi_ry=efermi_ry, print_fn=print_fn)),
+                coarse_windows_ev=(getattr(config, "sc_coarse_windows_ev", None) or None),
+                e_eval_ev=e_qp_ev,
                 print_fn=print_fn,
             )
         # THE BLAST RADIUS STOPS HERE.  ``sigma_omega.sigma_c_kij`` carries

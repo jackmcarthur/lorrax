@@ -865,9 +865,9 @@ def _prepare_sigma_state(
 
 @lru_cache(maxsize=2)
 def _sigma_state_program(consume):
-    # The same state equations; a fresh owner's Omega/valid buffers become
-    # the derived Omega/mask fields instead of surviving beside them.
-    return jax.jit(_prepare_sigma_state, donate_argnums=(3, 4) if consume else ())
+    # The same state equations; a fresh owner's B/Omega/valid buffers become
+    # the derived B_corr/Omega_abs/mask fields instead of surviving beside them.
+    return jax.jit(_prepare_sigma_state, donate_argnums=(2, 3, 4) if consume else ())
 
 
 @lru_cache(maxsize=2)
@@ -878,8 +878,8 @@ def _support_correlation_program(consume):
     return jax.jit(_subtract_bare, donate_argnums=(0,) if consume else ())
 
 
-def _require_owned_ppm_supports(W0, Wprobe, V):
-    """Refuse aliased owned supports before they can invalidate borrowed V."""
+def _require_owned_ppm_supports(W0, Wprobe, V, *, consume_w0=True, consume_wp=True):
+    """Refuse aliased owned supports before they can invalidate borrowed V (or W0)."""
     from common.collectives import all_gather_processes
 
     def spans(a):
@@ -887,8 +887,12 @@ def _require_owned_ppm_supports(W0, Wprobe, V):
                  int(s.data.on_device_size_in_bytes())) for s in a.addressable_shards]
 
     fields = tuple(spans(a) for a in (W0, Wprobe, V))
+    pairs = tuple(
+        (i, j) for i, j in ((0, 1), (0, 2), (1, 2))
+        if (consume_w0 and i == 0) or (consume_wp and (i == 1 or j == 1))
+    )
     overlap = any(d == e and x < y + m and y < x + n
-                  for i, j in ((0, 1), (0, 2), (1, 2))
+                  for i, j in pairs
                   for d, x, n in fields[i] for e, y, m in fields[j])
     if np.any(all_gather_processes(np.asarray(overlap, dtype=np.int32))):
         raise ValueError("GATE ppm_support_ownership: consumed W0/Wprobe overlap each "
@@ -977,15 +981,19 @@ def fit_ppm(
     # The diagnostic reads the original probe before an owned fit transfers it.
     probe_hermiticity_residual = (float(jax.device_get(
         _probe_antihermitian_residual(Wprobe_q))) if ordered_orientations else None)
-    if consume_supports:
-        _require_owned_ppm_supports(W0_q, Wprobe_q, V_q)
-    subtract = _support_correlation_program(bool(consume_supports))
-    Wc0_q = subtract(W0_q, V_q)
-    Wci_q = subtract(Wprobe_q, V_q)
-    if consume_supports:
-        for field in (W0_q, Wprobe_q):
-            if not field.is_deleted():
-                field.delete()
+    if consume_supports not in (False, True, "probe"):
+        raise ValueError(
+            f"fit_ppm: consume_supports must be False, True, or 'probe'; got {consume_supports!r}")
+    consume_w0 = consume_supports is True
+    consume_wp = consume_supports in (True, "probe")
+    if consume_w0 or consume_wp:
+        _require_owned_ppm_supports(
+            W0_q, Wprobe_q, V_q, consume_w0=consume_w0, consume_wp=consume_wp)
+    Wc0_q = _support_correlation_program(consume_w0)(W0_q, V_q)
+    Wci_q = _support_correlation_program(consume_wp)(Wprobe_q, V_q)
+    for flag, field in ((consume_w0, W0_q), (consume_wp, Wprobe_q)):
+        if flag and not field.is_deleted():
+            field.delete()
     fit = fit_gn_ppm_from_wc_pair(
          Wc0_q, Wci_q, z, fallback_omega=float(fallback_omega),
          n_mu_logical=int(n_mu_logical),
@@ -1196,6 +1204,18 @@ def sigma_band_axis(nb_proj: int, mesh_xy, *, ansatz: str):
         ))
 
 
+@lru_cache(maxsize=2)
+def _mask_invalid_wc0_program(consume: bool):
+    """Mask ``Wc0_q`` onto invalid PPM poles, donating ``Wc0_q`` in place when owned."""
+    def _mask(wc0, invalid):
+        return jnp.where(
+            jnp.asarray(invalid, dtype=bool),
+            jnp.asarray(wc0, dtype=jnp.complex128),
+            jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128),
+        )
+    return jax.jit(_mask, donate_argnums=(0,) if consume else ())
+
+
 def _compute_invalid_static_sigma(
     wfns,
     Wc0_q: jax.Array,
@@ -1205,6 +1225,9 @@ def _compute_invalid_static_sigma(
     occupation_state=None,
     q_wedge=None,
     coulomb_hole: bool = True,
+    *,
+    already_masked: bool = False,
+    green_cache=None,
 ) -> np.ndarray:
     """Static-COHSEX Σ for the invalid PPM poles (BGW ``invalid_gpp_mode=3``).
 
@@ -1249,26 +1272,32 @@ def _compute_invalid_static_sigma(
     from .cohsex_sigma import _build_occ_kn
     Gij = _build_occ_kn(meta, mesh_xy, occupation_state)
     sigma_sx, sigma_coh, W_static = _invalid_static_kernels(
-        wfns, Wc0_q, invalid_mask, meta, mesh_xy, q_wedge)
-    sx = _mask_band_sigma_sharded(sigma_sx(wfns, Gij, W_static), wfns, mesh_xy)
-    if not coulomb_hole:
-        return sx
-    coh = _mask_band_sigma_sharded(sigma_coh(wfns, W_static, None), wfns, mesh_xy)
-    return sx + coh
+        wfns, Wc0_q, invalid_mask, meta, mesh_xy, q_wedge,
+        already_masked=already_masked)
+    local_cache = {} if green_cache is None else green_cache
+    try:
+        sx = _mask_band_sigma_sharded(
+            sigma_sx(wfns, Gij, W_static, green_cache=local_cache), wfns, mesh_xy)
+        if not coulomb_hole:
+            return sx
+        coh = _mask_band_sigma_sharded(
+            sigma_coh(wfns, W_static, None, green_cache=local_cache), wfns, mesh_xy)
+        return sx + coh
+    finally:
+        if green_cache is None:
+            local_cache.clear()
 
 
-def _invalid_static_kernels(wfns, Wc0_q, invalid_mask, meta, mesh_xy, q_wedge):
+def _invalid_static_kernels(wfns, Wc0_q, invalid_mask, meta, mesh_xy, q_wedge, *,
+                            already_masked: bool = False):
     """The static Σ kernels (``cohsex_sigma``'s SX and COH) and the masked ``W^c(0)``
     as a Hermitian interaction on the fit's q wedge (conj rule), or the full zone."""
     import dataclasses as _dc
     from .cohsex_sigma import _face_kwargs, _make_cohsex_kernels
     sigma_sx, sigma_coh = _make_cohsex_kernels(
         mesh_xy, meta.kgrid, int(meta.nk_tot), **_face_kwargs(wfns))
-    W_static = jnp.where(
-        jnp.asarray(invalid_mask, dtype=bool),
-        jnp.asarray(Wc0_q, dtype=jnp.complex128),
-        jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128),
-    )
+    W_static = (Wc0_q if already_masked
+                else _mask_invalid_wc0_program(False)(Wc0_q, invalid_mask))
     if q_wedge is not None:
         W_static = _dc.replace(q_wedge, values=W_static, trs_rule="conj")
     return sigma_sx, sigma_coh, W_static
@@ -1350,6 +1379,8 @@ def _invalid_static_coh_by_bracket(
     q_wedge=None,
     *,
     return_total: bool = False,
+    already_masked: bool = False,
+    green_cache=None,
 ):
     """The static-limit term's OWN band-count series, one point per bracket.
 
@@ -1388,16 +1419,23 @@ def _invalid_static_coh_by_bracket(
     a zero-copy ``(n_brk, nk, nb_sigma, nb_sigma)`` diagonal-compatible view in Ry.
     """
     _, sigma_coh, W_static = _invalid_static_kernels(
-        wfns, Wc0_q, invalid_mask, meta, mesh_xy, q_wedge)
+        wfns, Wc0_q, invalid_mask, meta, mesh_xy, q_wedge,
+        already_masked=already_masked)
     diags = []
     coh_total = None
-    for lo, hi in brackets:
-        coh_b = _mask_band_sigma_sharded(
-            sigma_coh(wfns, W_static, None, ri_bands=(int(lo), int(hi))),
-            wfns, mesh_xy)
-        diags.append(_band_sigma_diag_host(coh_b, wfns, mesh_xy))
-        if return_total:
-            coh_total = coh_b if coh_total is None else (coh_total + coh_b)
+    local_cache = {} if green_cache is None else green_cache
+    try:
+        for lo, hi in brackets:
+            coh_b = _mask_band_sigma_sharded(
+                sigma_coh(wfns, W_static, None, ri_bands=(int(lo), int(hi)),
+                          green_cache=local_cache),
+                wfns, mesh_xy)
+            diags.append(_band_sigma_diag_host(coh_b, wfns, mesh_xy))
+            if return_total:
+                coh_total = coh_b if coh_total is None else (coh_total + coh_b)
+    finally:
+        if green_cache is None:
+            local_cache.clear()
     diags_arr = np.stack(diags, axis=0)
     if return_total:
         return diags_arr, coh_total
@@ -1445,7 +1483,7 @@ def _ppm_as_one_pole_store_fields(Omega_abs, B_corr, B_mask, B_odd_q):
         raise ValueError(
             "ordered PPM B_odd_q must match B_q; got "
             f"{tuple(B_odd_q.shape)} and {tuple(B_corr.shape)}")
-    Omega = jnp.where(live, Omega_abs, 0.0).astype(jnp.complex128)
+    Omega = jnp.where(live, Omega_abs, 0.0).astype(jnp.float64)
     B = jnp.where(live, B_corr, 0.0 + 0.0j).astype(jnp.complex128)
     D = (None if B_odd_q is None else
          jnp.where(live, jnp.asarray(B_odd_q), 0.0 + 0.0j)
@@ -1456,7 +1494,7 @@ def _ppm_as_one_pole_store_fields(Omega_abs, B_corr, B_mask, B_odd_q):
 @lru_cache(maxsize=2)
 def _ppm_store_fields_program(consume):
     return jax.jit(_ppm_as_one_pole_store_fields,
-                   donate_argnums=(1, 3) if consume else ())
+                   donate_argnums=(0, 1, 3) if consume else ())
 
 
 @lru_cache(maxsize=1)
@@ -1509,7 +1547,8 @@ def _add_static_term_fn(sharding, donate):
 def _mpa_sweep_kwargs(sigma_cfg, mpa_cfg, screening_diagrams, *,
                       efermi_ry, request, omega_grid_ry, branches,
                       fixed_quadrature_session, keep_branches, print_fn,
-                      regularization_width_ry=None):
+                      regularization_width_ry=None,
+                      omega_eta_ry=None, omega_group=None, group_fixed=None):
     """Shared kwargs for ``compute_sigma_c_mpa_omega_grid`` across PPM and tangential window sweeps."""
     return dict(
         request=request, omega_grid_ry=omega_grid_ry, efermi_ry=efermi_ry,
@@ -1522,6 +1561,9 @@ def _mpa_sweep_kwargs(sigma_cfg, mpa_cfg, screening_diagrams, *,
         expected_screening_diagrams=screening_diagrams,
         sigma_branches=branches,
         fixed_quadrature_session=fixed_quadrature_session,
+        omega_eta_ry=omega_eta_ry,
+        omega_group=omega_group,
+        group_fixed=group_fixed,
         keep_branches=keep_branches, print_fn=print_fn,
     )
 
@@ -1548,6 +1590,8 @@ def compute_sigma_c_ppm_omega_grid(
     print_fn=print,
     particle_weights=None,
     consume_ppm=False,
+    coarse_windows_ev=None,
+    e_eval_ev=None,
 ) -> SigmaOmegaResult:
     """Compute GN/HL-PPM Sigma_c through the shared MPA dynamic route.
 
@@ -1691,44 +1735,54 @@ def compute_sigma_c_ppm_omega_grid(
             meta, enk_full.shape)
     if invalid_static and n_invalid:
         want_coh = internal is None or internal.coulomb_hole
-        if plan.n_brackets > 1 and want_coh:
-            # Compute SX once and the disjoint bracket COHs once: sum brackets on
-            # device for sigma_static = sx + sum_b coh_b (1x COH instead of 4x!) and
-            # transfer only the (n_br, nk, nb_sig) band diagonals to host.
-            sx = _compute_invalid_static_sigma(
-                wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
-                occupation_state=occupation_state, q_wedge=ppm.q_wedge,
-                coulomb_hole=False)
-            coh_out = _invalid_static_coh_by_bracket(
-                wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
-                plan.bounds, q_wedge=ppm.q_wedge, return_total=True)
-            if isinstance(coh_out, tuple):
-                coh_diags, coh_total = coh_out
-                sigma_static_host = sx + coh_total
-                static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+        W_static_arr = _mask_invalid_wc0_program(bool(consume_ppm))(
+            ppm.Wc0_q, state.invalid_mask)
+        green_cache = {}
+        try:
+            if plan.n_brackets > 1 and want_coh:
+                # Compute SX once and the disjoint bracket COHs once: sum brackets on
+                # device for sigma_static = sx + sum_b coh_b (1x COH instead of 4x!) and
+                # transfer only the (n_br, nk, nb_sig) band diagonals to host.
+                sx = _compute_invalid_static_sigma(
+                    wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
+                    occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                    coulomb_hole=False, already_masked=True, green_cache=green_cache)
+                coh_out = _invalid_static_coh_by_bracket(
+                    wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
+                    plan.bounds, q_wedge=ppm.q_wedge, return_total=True,
+                    already_masked=True, green_cache=green_cache)
+                if isinstance(coh_out, tuple):
+                    coh_diags, coh_total = coh_out
+                    sigma_static_host = sx + coh_total
+                    static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+                else:
+                    sigma_static_host = sx
+                    static_coh_at_counts = np.cumsum(coh_out, axis=0)
             else:
-                sigma_static_host = sx
-                static_coh_at_counts = np.cumsum(coh_out, axis=0)
-        else:
-            sigma_static_host = _compute_invalid_static_sigma(
-                wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
-                occupation_state=occupation_state, q_wedge=ppm.q_wedge,
-                coulomb_hole=want_coh)
-            if plan.n_brackets > 1:
-                static_coh_at_counts = np.cumsum(
-                    _invalid_static_coh_by_bracket(
-                        wfns, ppm.Wc0_q, state.invalid_mask, meta, mesh_xy,
-                        plan.bounds, q_wedge=ppm.q_wedge),
-                    axis=0)
-        max_static_ry = float(jax.device_get(jnp.max(jnp.abs(sigma_static_host))))
-        log.debug(
-            "  PPM invalid modes -> static COHSEX: max|Sigma_static| = "
-            f"{max_static_ry * RYD_TO_EV:.4f} eV")
+                sigma_static_host = _compute_invalid_static_sigma(
+                    wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
+                    occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                    coulomb_hole=want_coh, already_masked=True, green_cache=green_cache)
+                if plan.n_brackets > 1:
+                    static_coh_at_counts = np.cumsum(
+                        _invalid_static_coh_by_bracket(
+                            wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
+                            plan.bounds, q_wedge=ppm.q_wedge,
+                            already_masked=True, green_cache=green_cache),
+                        axis=0)
+            max_static_ry = float(jax.device_get(jnp.max(jnp.abs(sigma_static_host))))
+            log.debug(
+                "  PPM invalid modes -> static COHSEX: max|Sigma_static| = "
+                f"{max_static_ry * RYD_TO_EV:.4f} eV")
+        finally:
+            green_cache.clear()
+            if isinstance(W_static_arr, jax.Array) and not W_static_arr.is_deleted():
+                W_static_arr.delete()
+            del W_static_arr
 
     if consume_ppm:
         # All invalid-static/bracket readers have completed before Wc0 dies.
-        ppm.Wc0_q.delete()
-        for field in (ppm.Omega_q, ppm.valid_mask_q):
+        for field in (ppm.Wc0_q, ppm.B_q, ppm.Omega_q, ppm.valid_mask_q):
             if field is not None and not field.is_deleted():
                 field.delete()
     Omega_p, B_p, B_odd_p = _run_priced(_ppm_store_fields_program(bool(consume_ppm)),
@@ -1741,17 +1795,19 @@ def compute_sigma_c_ppm_omega_grid(
                 field.delete()
     _map_opt = lambda fn, xs: tuple(None if a is None else fn(a) for a in xs)
     fields = (Omega_p, B_p, B_odd_p)
-    if getattr(meta, 'mu_basis', None) is not None:
-        # Unpack q-major fields separately so q-tiled permutation bounds scratch.
-        fields = _map_opt(lambda a: meta.mu_basis.unpack_operator(a, consume=consume_ppm), fields)
+    mu_basis = getattr(meta, 'mu_basis', None)
+    already_packed = mu_basis is not None
     diagram_value = str(getattr(screening_diagrams, "value", screening_diagrams))
-    # In memory, no store (owner 2026-09-23): transfer into singleton pole-axis carrier.
+    # In memory, no store (owner 2026-09-23): transfer into singleton pole-axis carrier
+    # without unpacking to canonical order (executor consumes packed order directly).
     pole_axis = _ppm_single_pole_program() if consume_ppm else (lambda a: a[None])
     Omega_p, B_p, B_odd_p = _map_opt(pole_axis, fields)
     del fields
     poles = MemoryPoleSource(
         Omega_p, B_p, B_odd_p,
         consume=consume_ppm, n_mu_logical=int(meta.n_rmu), mesh_xy=mesh_xy, q_wedge=ppm.q_wedge,
+        already_packed=already_packed,
+        active_mask=(mu_basis.active_mask if already_packed else None),
         provenance={
             "fit_protocol": "two_point_ppm",
             "pole_model": ansatz_name,
@@ -1769,6 +1825,23 @@ def compute_sigma_c_ppm_omega_grid(
     # The windows are planned on the states' own energies (on the grid, on it).
     request = None if request_for is None else request_for(efermi_ry)
     omega_req = omega_grid_ry if request is None else request.frequencies_ry
+    omega_eta_ry = omega_group = group_fixed = None
+    if coarse_windows_ev:
+        from .qp_support import stencil_eta_uniform, window_labels
+        base_eta_ev = float(regularization_width_ry) * RYD_TO_EV
+        omega_req_ev = np.asarray(omega_req, dtype=np.float64) * RYD_TO_EV
+        eta_ev, omega_group = window_labels(omega_req_ev, coarse_windows_ev, base_eta_ev)
+        if request is None and e_eval_ev is not None:
+            e_rel_ev = np.asarray(e_eval_ev, dtype=np.float64) - efermi_ry * RYD_TO_EV
+            covered = (e_rel_ev >= float(omega_req_ev[0])) & (e_rel_ev <= float(omega_req_ev[-1]))
+            mixed = covered & ~stencil_eta_uniform(
+                omega_req_ev, e_rel_ev, coarse_windows_ev, base_eta_ev)
+            if mixed.any():
+                log.warning(
+                    f"  WARNING Sigma omega-grid Z stencil straddles a coarse/near eta jump "
+                    f"for {int(np.count_nonzero(mixed))} state(s)")
+        omega_eta_ry = eta_ev / RYD_TO_EV
+        group_fixed = tuple(bool(w[3]) for w in coarse_windows_ev)
     if populations is None:
         branches = branches_for_omega_grid(
             omega_req,
@@ -1781,16 +1854,22 @@ def compute_sigma_c_ppm_omega_grid(
                                         internal=None if internal is None else internal.mask,
                                         particle_weights=particle_weights)
     del state, valid_mask
-    result = compute_sigma_c_mpa_omega_grid(
-        wfns, poles, meta, mesh_xy,
-        **_mpa_sweep_kwargs(
-            sigma_cfg, mpa_cfg, screening_diagrams,
-            efermi_ry=efermi_ry, request=request, omega_grid_ry=omega_grid_ry,
-            branches=branches, fixed_quadrature_session=fixed_quadrature_session,
-            keep_branches=keep_branches, print_fn=print_fn,
-            regularization_width_ry=regularization_width_ry),
-        band_brackets=plan.bounds, band_counts=plan.counts,
-        analytic_line=False, odd_reference=False, consume_source=consume_ppm)
+    try:
+        result = compute_sigma_c_mpa_omega_grid(
+            wfns, poles, meta, mesh_xy,
+            **_mpa_sweep_kwargs(
+                sigma_cfg, mpa_cfg, screening_diagrams,
+                efermi_ry=efermi_ry, request=request, omega_grid_ry=omega_grid_ry,
+                branches=branches, fixed_quadrature_session=fixed_quadrature_session,
+                keep_branches=keep_branches, print_fn=print_fn,
+                regularization_width_ry=regularization_width_ry,
+                omega_eta_ry=omega_eta_ry, omega_group=omega_group,
+                group_fixed=group_fixed),
+            band_brackets=plan.bounds, band_counts=plan.counts,
+            analytic_line=False, odd_reference=False, consume_source=consume_ppm)
+    finally:
+        if consume_ppm:
+            poles.release()
     sigma_c_kij = result.sigma_c_kij
     if sigma_static_host is not None:
         sigma_c_kij = _add_static_ppm_term(

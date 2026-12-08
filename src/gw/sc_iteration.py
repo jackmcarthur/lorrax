@@ -4107,8 +4107,25 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         sigma_config = replace(
             inputs.config, sc_omega_grid_ev=tuple(float(x) for x in sc_support.joined),
             sc_coarse_windows_ev=tuple(sc_support.windows) or None)
+    from .ppm_pipeline import release_cusolvermp_workspace
+    from .restart_q_storage import take_pre_unfold
+    from .screening import driver_persists_w0
+    release_cusolvermp_workspace(inputs.mesh_xy)
+    _fresh_screening = (screening_reuse is None)
+    _keep_static_w = (
+        not inputs.config.compute_mode.is_pole_route
+        and driver_persists_w0(inputs.config.compute_mode, inputs.config)
+        and bool(getattr(inputs.config, "write_restart_tensors", True))
+    )
+    if _fresh_screening and not _keep_static_w:
+        take_pre_unfold("W0_qmunu")
+    _consume_screening = (
+        False if not _fresh_screening else
+        ("keep_static" if _keep_static_w else True)
+    )
     sigma_result = compute_sigma_xc(
         inputs.config.compute_mode,
+        consume_screening=_consume_screening,
         occupation_state=metal_occ_state,
         wfns=wfns_qp, V_q=inputs.V_q, W_by_role=W_by_role,
         wfns_transverse=wfns_transverse_qp,
@@ -4299,7 +4316,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 # Restart owns only static W.  Retaining the full role table
                 # would keep a second large probe-frequency W alive for no
                 # consumer in GN/HL-PPM.
-                static_w=W_by_role.get("static"),
+                static_w=(W_by_role.get("static") if _keep_static_w else None),
                 iteration_head=iteration_head,
                 static_head_terms=iteration_static_head_terms,
                 tangential=W_by_role.get("tangential"),
@@ -6820,8 +6837,12 @@ def run_sc_driver(
     from .restart_q_storage import take_pre_unfold
     from .screening import driver_persists_w0
     mpa = config.compute_mode.is_pole_route
+    persist_w0 = (
+        driver_persists_w0(config.compute_mode, config)
+        and (mpa or bool(getattr(config, "write_restart_tensors", True)))
+    )
     try:
-        if driver_persists_w0(config.compute_mode, config):
+        if persist_w0:
             final_w = screening.tangential if mpa else screening.static_w
             if final_w is None:
                 raise RuntimeError(

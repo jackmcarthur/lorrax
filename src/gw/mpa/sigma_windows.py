@@ -46,29 +46,43 @@ def _selector(a_hi=_INF, gamma_lo=-_INF, gamma_hi=_INF):
 @jax.jit
 def _stats_all_poles(Omega, B, bounds):
     """Per-pole selector bounds without iterating a distributed array."""
-    a, gamma = jnp.real(Omega), -jnp.imag(Omega)
+    is_c = jnp.iscomplexobj(Omega)
+    a = jnp.real(Omega) if is_c else Omega
     b = jnp.asarray(bounds)
-    mask = ((jnp.abs(B) > 0.0) & (a > b[0]) & (a <= b[1])
-            & (gamma >= b[2]) & (gamma > b[3])
-            & (gamma < b[4]) & (gamma <= b[5]))
     axes = tuple(range(1, Omega.ndim))
+    if is_c:
+        gamma = -jnp.imag(Omega)
+        mask = ((jnp.abs(B) > 0.0) & (a > b[0]) & (a <= b[1])
+                & (gamma >= b[2]) & (gamma > b[3])
+                & (gamma < b[4]) & (gamma <= b[5]))
+        g_min = jnp.min(jnp.where(mask, gamma, jnp.inf), axis=axes)
+        g_max = jnp.max(jnp.where(mask, gamma, -jnp.inf), axis=axes)
+    else:
+        mask = ((jnp.abs(B) > 0.0) & (a > b[0]) & (a <= b[1])
+                & (0.0 >= b[2]) & (0.0 > b[3])
+                & (0.0 < b[4]) & (0.0 <= b[5]))
+        has = jnp.any(mask, axis=axes)
+        g_min = jnp.where(has, 0.0, jnp.inf)
+        g_max = jnp.where(has, 0.0, -jnp.inf)
     return (
         jnp.sum(mask, axis=axes, dtype=jnp.int64),
         jnp.min(jnp.where(mask, a, jnp.inf), axis=axes),
         jnp.max(jnp.where(mask, a, -jnp.inf), axis=axes),
-        jnp.min(jnp.where(mask, gamma, jnp.inf), axis=axes),
-        jnp.max(jnp.where(mask, gamma, -jnp.inf), axis=axes),
+        g_min,
+        g_max,
     )
 
 
 @jax.jit
 def _pole_refusal_counts(Omega, B):
-    a, gamma = jnp.real(Omega), -jnp.imag(Omega)
+    is_c = jnp.iscomplexobj(Omega)
+    a = jnp.real(Omega) if is_c else Omega
     finite_B = jnp.isfinite(jnp.real(B)) & jnp.isfinite(jnp.imag(B))
     live = finite_B & (jnp.abs(B) > 0.0)
+    bad = (a <= 0.0) | ((-jnp.imag(Omega)) < 0.0) if is_c else (a <= 0.0)
     return (
         jnp.sum(~finite_B, dtype=jnp.int64),
-        jnp.sum(live & ((a <= 0.0) | (gamma < 0.0)), dtype=jnp.int64),
+        jnp.sum(live & bad, dtype=jnp.int64),
     )
 
 
