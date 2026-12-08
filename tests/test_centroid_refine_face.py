@@ -181,3 +181,37 @@ def test_bounded_transients_change_nothing(monkeypatch):
     rf.release()
     for key in [k for k in rf._PROGRAMS if k[0] == "caps"]:
         del rf._PROGRAMS[key]
+
+
+def test_two_spinor_components_and_arbitrary_couplings():
+    """The crystal above has one spin component.  Here: two components, random bands on its plane waves and
+    random couplings (the estimator is defined for any couplings), so every spin sum of the face step, of its
+    gradient and of the exchange sums is exercised against the kernel."""
+    import test_centroid_coulomb_refine as t
+    from centroid import refine_face
+    from centroid.refine_face import value_and_grad_face
+    from centroid.refine_objective import RefineProblem, value_and_grad
+    s = t._system()
+    rng = np.random.default_rng(17)
+    n_k, n_g = s.live.shape
+    n_b, n_s, n_p = 6, 2, 3
+    psi = rng.standard_normal((n_k, n_b, n_s, n_g)) + 1j * rng.standard_normal((n_k, n_b, n_s, n_g))
+    psi = np.where(s.live[:, None, None, :], psi, 0.0)
+    psi /= np.sqrt(np.sum(np.abs(psi) ** 2, axis=(2, 3), keepdims=True))
+    left, right, n_occ = (1, 5), (0, 6), 3
+    c = rng.standard_normal((n_k, n_p, n_k, 4, 6)) + 1j * rng.standard_normal((n_k, n_p, n_k, 4, 6))
+    problem = RefineProblem(read_psi_G=lambda k: psi[int(k)], miller=s.miller, live=s.live, kpts=s.kpts, kq=s.kq,
+                            couplings=c, q_weight=np.ones(n_k), left=left, right=right, n_occ=n_occ,
+                            ridge_rel=t.RIDGE)
+    exact = problem._replace(right=(0, n_occ), couplings=np.ascontiguousarray(c[..., :n_occ]))
+    rows = t._general_rows(n_points=14, seed=8)
+    ref = value_and_grad(problem, rows, t.FINE, mesh=t._mesh((1, 1)), use_nufft_psi=False, ibz=False)
+    assert 0.0 < ref.j_v < 1.0 and ref.band_caps.shape == (n_k, 4, 3)
+    tiny = 1e-12 * ref.band_caps[..., 0].max()
+    for shape in ((1, 1), (2, 2)):
+        for orbitals in ("direct", (8, 2.0)):
+            got = value_and_grad_face(problem, rows, t.FINE, mesh=t._mesh(shape), orbitals=orbitals, exact=exact)
+            np.testing.assert_allclose([got.value, got.j_v, got.j_x], [ref.value, ref.j_v, ref.j_x], rtol=1e-10)
+            assert np.linalg.norm(got.grad - ref.grad) < 1e-9 * np.linalg.norm(ref.grad), (shape, orbitals)
+            np.testing.assert_allclose(got.band_caps, ref.band_caps, rtol=1e-9, atol=tiny)
+        refine_face.release()
