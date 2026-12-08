@@ -15,6 +15,7 @@ segment: bands [0, 3), [3, 5), [5, 9) on this file) and with a plan of 3 k and 2
     weight unchanged (the stage then reads the file itself); the transverse sweep refuses a sink.
 (d) The kernel step's stash of the whole window (``retain_psi_out``) and the sink exclude each other; the stash
     alone is made as before.
+(e) The driver's own call of the sweep (``kmeans_cli._resolve_weight``) hands the sink through.
 """
 from __future__ import annotations
 
@@ -118,3 +119,64 @@ def test_the_weight_sweep_feeds_the_mixer_and_is_unchanged(monkeypatch):
                 retain_psi_out=stash))
             np.testing.assert_array_equal(s_stash, s_only)
             assert stash["union_lo"] == 0 and stash["union_hi"] == 3 and len(stash["shards"]) > 0
+
+
+def test_the_drivers_weight_call_hands_the_sink_to_the_sweep(tmp_path, monkeypatch):
+    """(e) ``kmeans_cli._resolve_weight(band_sink=...)``, the driver's own call of the sweep (the density start:
+    the weight on the occupied bands, the densities of the two pair windows), with the hsuite stage's arguments
+    behind the real loader: the weight and the densities are those of the call without a sink, the mixer is fed
+    every k and band of the pair windows' hull, and the sink never travels with the kernel step's stash."""
+    import shutil
+
+    from wfn_loader import WfnLoader
+
+    from centroid import kmeans_cli as cli
+    from centroid.refine_sketch import ChunkMixer, carried_rows, sketch_plan
+    from tests.hsuite import chain
+
+    if not FIXTURE.exists():
+        pytest.skip("the hsuite fixture is not in this checkout")
+    mesh = _mesh22()
+    shutil.copytree(FIXTURE.parent, tmp_path / "h2")
+    chain.ensure_auto_refine_deck(tmp_path / "h2")
+    monkeypatch.chdir(tmp_path / "h2")
+    stage = {name: argv for name, _, argv in chain.STAGES}["kmeans_auto_refine"]
+    args = cli.build_parser().parse_args(list(stage) + ["--refine-step", "face"])
+    cli._load_deps()
+    args.sigma_ncond = None
+    args.sigma_deck, wfn_path = cli._resolve_deck(args)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        wfn = WfnLoader(wfn_path)
+        sym = wfn.symmetry()
+        wfn.adopt_mesh(mesh)
+        R, _, tau, _, _ = cli._resolve_symmetry(args, wfn)
+        n_val, n_cond = cli._resolve_sigma_window(args, wfn)
+        left, right, _ = cli.prune_band_ranges(args, n_val, n_cond)
+        h0, h1 = min(left[0], right[0]), max(left[1], right[1])
+        nk, ns, ng = int(wfn.nkpts), int(wfn.nspinor), int(wfn.ngkmax)
+        occupied = ((0, int(n_val)), (0, int(n_val)))
+
+        def weight(**kw):
+            densities = {}
+            w, _, ranges = cli._resolve_weight(args, wfn, sym, R, tau, dist_mesh=mesh, windows=occupied,
+                                              densities=densities, density_windows=(left, right), **kw)
+            return np.asarray(w), np.asarray(densities["left"]), np.asarray(densities["right"]), ranges
+
+        plain = weight()
+        blocks, _, _, _ = sketch_plan((left[0] - h0, left[1] - h0), (right[0] - h0, right[1] - h0), n_val - h0,
+                                      (2, 1, 3), seed=5)
+        rows = carried_rows(blocks, h1 - h0, np.arange(2))
+        mixer = ChunkMixer(rows, h0, nk, ns, ng, mesh)
+        fed = weight(band_sink=mixer)
+        for a, b in zip(fed[:3], plain[:3]):
+            np.testing.assert_array_equal(a, b)
+        assert fed[3] == plain[3] == occupied
+        got = mixer.result()
+        assert mixer.declined is None and got.shape == (nk, rows.shape[0], ns, ng) and np.abs(got).max() > 1e-3
+        with pytest.raises(ValueError, match="exclude each other"):
+            weight(band_sink=ChunkMixer(rows, h0, nk, ns, ng, mesh), psi_stash={})
+        stash = {}
+        stashed = weight(psi_stash=stash)                                     # the kernel step's call, as before
+        np.testing.assert_array_equal(stashed[0], plain[0])
+        assert stash["union_lo"] <= h0 and stash["union_hi"] >= h1
