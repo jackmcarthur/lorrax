@@ -449,6 +449,10 @@ static ffi::Error KleadOuterConvKsum(cudaStream_t stream, ffi::AnyBuffer L, ffi:
 //          small grids): group 0 stages its pair's V tile by cp.async at the start of its step;
 //          group 1 reads it when its pair has the same tile (consecutive pairs share one when
 //          na is even, the BSE spinor case), else from L2;
+//   staged2 (LRX_VSTAGE = 2, two V tiles fit: A100 on the small grids the fused decode serves):
+//          as staged, and where the two groups' pairs have different tiles (the na == 1
+//          single-trial pair on (xb, xb + 1)) each group stages and waits for its own
+//          (WaitVBoth::own);
 //   L2     (LRX_VSTAGE = 0, A100 at 8x8): the Mid reads V[x, y, k] from L2, k fastest (512
 //          contiguous bytes per warp), eight loads in flight per thread (four: 1% slower).
 // The bank column of tile cell (x, y) is x*8 + (y ^ f(x)), f(x) = 3(x&1) + 4((x>>1)&1): the load's
@@ -750,15 +754,23 @@ __device__ __forceinline__ void stage_v(lrx_v_t* vs, const lrx_v_t* __restrict__
     lrx_kbox::cp_async_commit();
 }
 
+// Wait for the staged V tile before the Mid reads it.  Shared tile (own = false): group 0 staged
+// the one tile both groups read; it waits for its copies at its group barrier and, with
+// notify_g1, arrives at VREADY, where group 1 waits (512 threads: group 1's sync + group 0's
+// arrive).  A caller may pass notify_g1 = false only when group 1 does not wait.  Own tile
+// (own = true, LRX_VSTAGE >= 2, the na == 1 single-trial pair on (xb, xb + 1)): each group staged
+// its own tile and waits for its own copies at its own group barrier; nobody touches VREADY.
 struct WaitVBoth {
     bool active;
     bool notify_g1;
+    bool own = false;
     __device__ __forceinline__ void operator()() const {
         if (active) {
-            if ((lrx_tid_fresh() >> 8) == 0) {
+            const int grp = lrx_tid_fresh() >> 8;
+            if (own || grp == 0) {
                 lrx_kbox::cp_async_wait_all();
-                GroupSync{BAR_G}();
-                if (notify_g1) bar_arrive(BAR_VREADY, LRX_THREADS);
+                GroupSync{BAR_G + grp}();
+                if (!own && notify_g1) bar_arrive(BAR_VREADY, LRX_THREADS);
             } else {
                 bar_sync(BAR_VREADY, LRX_THREADS);
             }
@@ -1181,10 +1193,13 @@ __device__ __forceinline__ void run_single_trial(
                 load_t(b_g, lb, rb);
                 gsync();
 #if LRX_VSTAGE
+                // Each group staged its own tile when LRX_VSTAGE >= 2 (group 1 reads L2 otherwise),
+                // so each waits for its own copies; group 1 must not wait at VREADY, where group 0
+                // never arrives on this path (the 3x3x1 k-grid deadlock, 2026-12-08).
                 if (grp == 0) {
-                    conv3_group<true>(b_g, vs, V, xb_g, bs.yb, g, WaitVBoth{true, false});
+                    conv3_group<true>(b_g, vs, V, xb_g, bs.yb, g, WaitVBoth{true, false, true});
                 } else if constexpr (LRX_VSTAGE >= 2) {
-                    conv3_group<true>(b_g, vs + TR * VRS, V, xb_g, bs.yb, g, WaitVBoth{true, false});
+                    conv3_group<true>(b_g, vs + TR * VRS, V, xb_g, bs.yb, g, WaitVBoth{true, false, true});
                 } else {
                     conv3_group<false>(b_g, vs, V, xb_g, bs.yb, g, WaitVBoth{});
                 }
