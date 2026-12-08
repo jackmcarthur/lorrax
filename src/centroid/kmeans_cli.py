@@ -766,13 +766,15 @@ def _prune(args, wfn, sym, mesh, cand_idx, orbit_id, n_unique, N_c):
 #: passes), with 1.8 seeds tried on average.  Each additional seed is placed
 #: lazily only if previous seeds did not meet the tolerance.
 #:
-#: The figures above are those of ``--refine-step kernel``, whose estimate
-#: reads the probes the points were moved on.  The face step (the default)
-#: estimates with 8 validation probes of another seed stream on the exact
-#: bands near the gap: on the same fifteen cells its estimate over the exact
-#: figure is 0.86 / 1.20 / 1.46 (smallest / median / largest), thirteen
-#: cells end at or under 5 meV and one above 6 (hBN 6.09), against fourteen
-#: and none on the kernel step in that comparison (ADAPT_ASM3, arm FB).
+#: The figures above are those of ``--refine-step kernel`` as it landed on
+#: 2026-12-07; its estimate reads the probes the points were moved on.  The
+#: face step (the default) estimates with 8 validation probes of another
+#: seed stream on the exact bands near the gap.  On the same fifteen cells
+#: on the code merged with the Wave 20 kernel (ADAPT_INT): the face step's
+#: estimate over the exact figure is 0.81 / 1.07 / 1.69 (smallest / median /
+#: largest), twelve cells end at or under 5 meV and one above 6 (hBN 6.53);
+#: the kernel step of that code: 0.70 / 0.98 / 1.57, twelve at or under 5,
+#: none above 6.
 FEW_ORBITS, FEW_ORBIT_STARTS = 12, 10
 MORE_STARTS = 3
 
