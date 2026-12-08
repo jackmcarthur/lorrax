@@ -571,7 +571,7 @@ class KeptBands:
     bands, then the occupied right bands, relative to the hull) are kept in the same pass.
 
     What each process holds on its host from the sweep to the end of the refinement: ``n_k (kept sketch rows +
-    exact bands) n_s n_G`` complex128 (CrI3 144/1018 on 9 k: 256 + 186 rows, 10.4 GB against the 7.7 GB of
+    exact bands) n_s n_G`` complex128 (CrI3 144/1018 on 9 k: 256 + 186 rows, 10.4 GB against the 7.4 GB of
     the intake at K = 32).  Above ``refine_sketch.KEEP_HOST_BYTES`` (16 GiB) nothing is kept
     (:func:`keep_face_bands`) and the intake reads the file.
     """

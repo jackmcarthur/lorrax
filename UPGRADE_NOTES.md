@@ -87,10 +87,12 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   estimate equals the kernel's sums for the validation probes and a dense reference of the fit's
   exchange error (1e-9). The bands kept from the weight sweep have not run on GPUs either: on
   CPU they equal the bands the refinement reads from the file (1e-12), and the weight and the
-  window densities are the same bit for bit with and without them. Expected on CrI3: about 5 s
-  of the 12 s of band preparation (the second read of 23.8 GB, less about 2 s for mixing and
-  holding 64, 64 and 128 combinations instead of 32, 32 and 64); the line reports the seconds
-  the mixing took.
+  window densities are the same bit for bit with and without them. Expected on CrI3, not
+  measured: the second read of 23.8 GB goes (a guess of 4 to 7 s of the 12 s of preparation),
+  and 2 to 4 s are added in the weight stage (442 rows mixed instead of 314, in 60 band chunks
+  instead of 9, and 3 GB more brought to each host), so about 3 s saved, between 0 and 5. The
+  `band sketch` line reports the seconds the mixing took and the timing table has
+  `metric.band_sink`.
 - **Sketched runs of this step move from the first two GPU runs.** A seed now draws each band
   block from its own generator, column by column, so that the first K combinations of a wider
   sketch are the sketch at K. The combinations of a given seed are therefore other numbers than
