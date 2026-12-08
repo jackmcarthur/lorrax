@@ -5,9 +5,73 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-08 — `kmeans_cli`: the Coulomb refinement runs on the face step by default; its whole-mesh route rebuilt
+
+`--refine-step` defaults to `face`, the step of the entry of 2026-12-07; `--refine-step kernel`
+selects the refinement as it was. Refined centroid files written without the flag move; nothing
+else does.
+
+- **Results that move.** Every refined set written without `--refine-step` (`--refine coulomb`,
+  and `--refine auto` where it refines). Both steps descend the same objective J; the face step
+  does it on a band sketch with its own probes, on every k and q of the file, so the positions
+  are other numbers. Fifteen cells at the count rule's N, 5 meV asked, one A100 each, on the
+  merged tree before this entry (ADAPT_INT: `--refine-step face` against that tree's default, the
+  kernel): the near-gap exchange error is above 5 meV on 3 cells with either step, above 6 meV
+  on 1 cell with the face step (hBN, 6.53) and on none with the kernel; its median is 3.59 meV
+  against 2.88; the estimate printed reads 0.81 to 1.69 of the exact figure (median 1.07)
+  against 0.70 to 1.57 (0.98). Files without refinement (`--refine none`, the current channel,
+  metals, bispinor input files, runs without `-i`) do not move.
+- **What to change.** Nothing. `--refine-step kernel` gives the previous default: with the
+  arguments of the hsuite stage on its H2- fixture it writes the rows of the commit before this
+  entry (checked on CPU, through the driver).
+- **Where the default can refine less than the kernel did.** The face step keeps every k and q
+  of the file (no coarser k grid, no wedge) and its smallest sketch is 32 combinations per
+  block, so what a card holds of the pair values at the points (n_k K_L K_R N numbers, three
+  arrays) grows with the number of k. On dense k grids `--refine auto` can therefore write the
+  unrefined set, with the reason in `kmeans.out`, where `--refine-step kernel` would refine on
+  its coarser grid. This follows from the memory estimate; no run measured it.
+- **Cost.** On those fifteen cells the refinement stages sum to 488.7 s on the face step and
+  437.9 s on the kernel step of the same tree (ADAPT_INT); on the branch before the merge the
+  face step summed to 219.9 s on the same cells (ADAPT_ASM3). The reports do not say where the
+  difference comes from. CrI3 144/1018 on 9 k at 2187 points, four A100, before the merge
+  (CRI3_ASM3): `kmeans_cli` takes 55.7 to 70.2 s on the face step against 171.8 s on the kernel
+  step.
+- **The sketch is never lowered below 1.5 pairs per point.** When the memory estimate does not
+  fit at the rule's K (4 pairs per point: K x 3K x n_k >= 4 N), K goes down in steps of 16 as
+  before, now no further than K x 3K x n_k >= 1.5 N (and never below 32). Where that K does not
+  fit, `--refine auto` writes the unrefined set and `--refine coulomb` refuses (`GATE
+  refine_memory`). CrI3 on 9 k ran at 2.1, 1.8 and 1.6 pairs per point at 13122, 15309 and 17496
+  points (K = 32; estimates of 0.15, 0.14 and 0.38 meV, the last after 8 iterates; CRI3_ASM3),
+  so nothing that ran is refused; on 9 k the floor is 32 up to 18432 points and 48 above. The
+  `band sketch` line says how many pairs per point the run has.
+- **`--refine-face-route mesh` is another route.** The route of the previous entry (cuSOLVERMp
+  potrf on the whole mesh, the factor sent to the q owners) was right at 2187 points and wrong
+  from 4374 up, and is removed. The new one leaves each pair Gram spread over the device mesh
+  and solves there with the distributed LU solve that W's Dyson equation uses
+  (`distrib_la.plan("solve_lu", ...)`), twice per q, with the right-hand sides built on the q
+  owners; the q are taken in groups when their matrices do not fit together. `auto` takes the q
+  owners whenever a matrix with its factor and working copies fits one (four in half a card)
+  and the whole mesh only when it does not: two LU solves cost about four Cholesky
+  factorizations. On a device mesh without a distributed LU solve (a CPU build without
+  ScaLAPACK) the q owners are the only route and `mesh` refuses by name (`GATE
+  refine_face_route`). **It has not run on GPUs.** On CPU, with the service's own 2-D LU
+  standing in for the library through the same call, it reproduces the q owners' numbers to
+  round-off. What it does not remove: the pair values at the points stay on every card on
+  either route.
+- **Checks added.** `GATE refine_face_value` bounds J_x as well as J_v (finite, not negative, at
+  most J_v times the ratio of the two normalizations). Every memory decision of the step reads
+  the one card all processes agreed on, so `memory_per_device_gb` of the input file moves the
+  step as it moves the estimate.
+- **Output.** On the face step the `exchange error` row of `kmeans.out` says "estimated with 8
+  validation probes"; a log line `[refine] factorization: ...` names the route; when the weight
+  sweep mixed the refinement's bands, TIMING shows `feature weight` with its two parts, `band
+  chunks read` and `band sink: the refinement's bands mixed`, in place of the `WFN & feature
+  weight` block.
+
 ## 2026-12-07 — `kmeans_cli --refine-step face` (experimental): the refinement on a band sketch, for point counts the kernel cannot hold
 
-Nothing changes unless a flag of this entry is given: `--refine-step` defaults to `kernel`, the
+(The default changed on 2026-12-08: see the entry above.) As of this entry nothing changes unless
+one of its flags is given: `--refine-step` defaults to `kernel`, the
 refinement as it is without this entry, and no file moves (checked on four GPUs before this
 entry met the Wave 20 kernel: the default files of Si, NiO, CrI3 and 15 cells were identical to
 those without it). `--refine-step face` runs the same stage on a different step, for band
@@ -18,8 +82,9 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   block's projector unbiased (K, K and 2K of them, K the smallest multiple of 16, at least 32,
   with K x 3K x n_k >= 4 x the point count; a block with no more bands than its K stays exact).
   When the step's memory estimate at that K does not fit 85 % of a card, K is lowered in steps of
-  16, never below 32, and the `band sketch` line says "lowered from K to K' for memory"; only when
-  K = 32 does not fit does `--refine auto` write the unrefined set (`--refine coulomb` refuses).
+  16, never below 32 (since 2026-12-08 nor below 1.5 pairs per point), and the `band sketch` line
+  says "lowered from K to K' for memory"; only when the smallest K allowed does not fit does
+  `--refine auto` write the unrefined set (`--refine coulomb` refuses).
   CrI3 on 9 k: the rule gives 32 up to 6912 points, 48 from 8748 to 15309 and 64 at 17496; on
   four 78 GB cards 13122, 15309 and 17496 points are lowered to 32. Sizes named with
   `--refine-sketch` are never changed.
@@ -58,7 +123,8 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   start equals the kernel's to 7 digits; the near-gap exchange error of the refined set is 1.7 to
   1.9 meV (1.65 to 1.83 unsketched). Si with every block exact: the identical file. NiO at 1618
   points: a 5.9 s stage (sketch 32,32,64) against a 3.7 to 4.3 s fit. At twice the count, refined
-  sets reach 0.07 to 0.14 meV with or without the sketch (exact referee; Na2O, HfO2, WSe2).
+  sets reach 0.07 to 0.14 meV with or without the sketch (exact referee; Na2O, HfO2); WSe2 was
+  run at 1.5 times the count, not twice: 0.14 to 0.15 meV (ADAPT_TIGHT).
 - **Measured on this code, first GPU run** (four A100, four processes, before the estimate was
   reworked): no refusal on the stage; Si, J at the end 3.591484e-06 against the kernel's
   3.591374e-06; NiO at 1618 points with 16 probes, 65 evaluations of 0.064 s, a 10.6 s stage
@@ -85,19 +151,27 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   the default files of Si, NiO, CrI3 and fifteen cells identical to those without this entry.
   CrI3 at 2187 points with the bands from the weight sweep: stages of 23.5 to 24.5 s against
   38.5 s with the second read; the mixing at 64,64,128 takes 7.7 to 8.9 s of the weight stage
-  (19 to 26 s against 14 s on the kernel step); `kmeans_cli` in all 70.2 s against 80.6 s. The
+  (19 to 26 s against 14 s on the kernel step); `kmeans_cli` in all 70.2 s against 80.6 s: 14 s
+  less on the stage and 10 s on the run (the forecast before the run was about 3 s). The
   estimate read 0.73 to 0.76 of the measured near-gap error. Complete descents at 8748 points
   (K = 48: 1.33 s per evaluation, 45.5 GB per card; the estimate said 45.8), 13122 and 15309
   (K lowered from 48 to 32: 1.85 and 3.19 s, 49.5 and 44.3 GB; 52.5 and 49.3); 17496 points ran
   at K = 32 (lowered from 64: 4.31 s per evaluation, 51.4 GB; 58.3). On the fifteen cells the
   face step leaves 2 cells above 5 meV against the kernel's 1 (median near-gap error 2.63 meV
   against 2.27); its estimate read 0.86 to 1.46 of the measured error (median 1.20). The timing
-  table has no row for the mixing; the `band sketch` line carries its seconds.
-- **After the merge with the Wave 20 branch: not yet measured.** Nothing of the face step has
-  run on GPUs on the merged code. Its host descent is now that branch's L-BFGS (log J scaling,
-  cubic line search) instead of SciPy's, so its path and evaluation counts will differ from the
-  runs above; its Coulomb table and probe projections are that branch's; `--refine-stop-at` on
-  the kernel step runs that branch's kernel under the host descent, which no GPU run has done.
+  table has no row for the mixing; the `band sketch` line carries its seconds (since 2026-12-08
+  TIMING shows it as a part of `feature weight`).
+- **After the merge with the Wave 20 branch** (one A100 per cell, the fifteen cells; ADAPT_INT):
+  no refusal on either step. The face step's host descent is now that branch's L-BFGS (log J
+  scaling, cubic line search) instead of SciPy's, and its Coulomb table and probe projections
+  are that branch's, so the path differs from the runs above: 2143 evaluations over the fifteen
+  cells against 1968 before the merge; 3 cells above 5 meV and 1 above 6 (hBN 6.53) against 2
+  and 1 (hBN 6.09); median near-gap error 3.59 meV against 2.63; the estimate reads 0.81 to 1.69
+  of the measured error (median 1.07). The kernel step of the merged tree: 3 cells above 5 meV,
+  none above 6, median 2.88. The refinement stages sum to 488.7 s (face) and 437.9 s (kernel)
+  against 219.9 s for the face step before the merge; the report does not say why. Not in the
+  reports at hand: CrI3 on four processes on the merged code, and `--refine-stop-at` on the
+  kernel step, which runs that branch's kernel under the host descent.
   The memory estimate's pair term (three arrays of the pair values at the points, n_k K_L K_R N
   numbers each) has its count fitted to one measurement. On CPU (an emulated 2 x 2 mesh, one
   process) the face step equals the merged kernel in J (1e-11) and its gradient (1e-10), the
@@ -110,9 +184,10 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   before: J and the files of sketched runs agree with the earlier runs only to sketch noise.
   Runs with every block exact (Si) and the kernel step are unchanged.
 - **Flags.** `--refine-sketch L,O,V` overrides the rule (0 keeps a block exact).
-  `--refine-face-route mesh` factors each pair Gram on the whole mesh (cuSOLVERMp) instead of
-  on its q owner: right at 2187 points and wrong from 4374 up on its first runs, so it runs only
-  when named, and a wrong factor refuses (`GATE refine_face_value`). `--refine-stop-at` works on
+  `--refine-face-route mesh` factored each pair Gram on the whole mesh (cuSOLVERMp potrf) instead
+  of on its q owner: right at 2187 points and wrong from 4374 up on its first runs, so it ran only
+  when named, and a wrong factor refused (`GATE refine_face_value`); that route was removed on
+  2026-12-08 and the flag now names the one of the entry above. `--refine-stop-at` works on
   both steps; on the kernel step the descent then runs on the host (the check is made between
   iterates), not on the devices. The random subset of q of the prototype (`--refine-q`) is not
   offered.
