@@ -224,7 +224,8 @@ def test_face_options_and_its_memory_gate(monkeypatch):
     wfn = _Loader(mesh)
     windows = (t.LEFT, t.RIGHT)
     # options of the face step refuse without it; a malformed sketch, an unknown step or route refuse by name
-    for bad in (_args(refine_step="kernel", refine_sketch="3,2,2"), _args(refine_step="kernel", refine_face_route="mesh"),
+    for bad in (_args(refine_step="kernel", refine_sketch="3,2,2"),
+                _args(refine_step="kernel", refine_face_route="mesh"),
                 _args(refine_sketch="3,2"), _args(refine_step="tiles"), _args(refine_face_route="rows")):
         with pytest.raises(ValueError, match="GATE refine_options"):
             refine_stage.preflight(bad, wfn, _deck(), windows)
@@ -254,8 +255,10 @@ def test_face_options_and_its_memory_gate(monkeypatch):
 def test_refine_step_flags():
     try:
         from centroid import kmeans_cli
-    except Exception as err:                                   # the runtime refuses this interpreter's JAX
-        pytest.skip(f"kmeans_cli cannot be imported here: {type(err).__name__}")
+    except Exception as err:
+        if type(err).__name__ != "JaxSupportError":            # only the runtime's refusal of this interpreter's JAX
+            raise
+        pytest.skip("kmeans_cli starts the runtime, which refuses this JAX")
     p = kmeans_cli.build_parser()
     args = p.parse_args(["16"])
     assert (args.refine_step, args.refine_sketch, args.refine_face_route) == ("kernel", None, "auto")
