@@ -113,3 +113,37 @@ def test_device_mixing_is_the_host_mixing():
     dev = apply_sketch(psi, blocks, on_device=True)
     assert host.shape == dev.shape == (5 + 4 + 7, 2, 31)
     np.testing.assert_allclose(dev, host, rtol=1e-12, atol=1e-12)
+
+
+def test_sketch_from_a_band_sharded_stash_is_the_host_sketch():
+    import jax
+    from jax.sharding import Mesh
+    from centroid.refine_stage import _sketch_from_stash, apply_sketch, mix_matrix, sketch_plan
+    if len(jax.devices()) < 4:
+        pytest.skip("needs 4 virtual CPU devices")
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    rng = np.random.default_rng(9)
+    nk, ns, ng = 3, 2, 17
+    u_lo, u_hi = 2, 45                       # the stash holds bands [2, 45); the refinement hull is [4, 44)
+    h0, h1 = 4, 44
+    psi = rng.standard_normal((nk, u_hi, ns, ng)) + 1j * rng.standard_normal((nk, u_hi, ns, ng))
+    blocks, _, _, _ = sketch_plan((0, 12), (0, 40), 9, (5, 4, 7), seed=3)
+    want = np.stack([apply_sketch(psi[k, h0:h1], blocks) for k in range(nk)])
+    np.testing.assert_allclose(np.einsum("sb,kbxg->ksxg", mix_matrix(blocks, h1 - h0), psi[:, h0:h1]), want,
+                               rtol=1e-12, atol=1e-12)
+    chunks, shards = [], {}
+    for c0 in range(0, nk, 2):                # k in chunks of 2, bands in chunks of 16 padded to a multiple of 4
+        c1 = min(c0 + 2, nk)
+        for lo in range(u_lo, u_hi, 16):
+            hi = min(lo + 16, u_hi)
+            n_pad = -(-(hi - lo) // 4) * 4
+            slab = np.zeros((c1 - c0, n_pad, ns, ng), dtype=np.complex128)
+            slab[:, :hi - lo] = psi[c0:c1, lo:hi]
+            step = n_pad // 4
+            chunks.append((c0, c1, lo, hi, tuple((i * step, (i + 1) * step) for i in range(4)), n_pad))
+            shards[(c0, lo)] = [slab[:, i * step:(i + 1) * step].copy() for i in range(4)]
+    stash = dict(parents=np.arange(nk), union_lo=u_lo, union_hi=u_hi, nspinor=ns, ngkmax=ng,
+                 chunks=chunks, shards=shards)
+    got = _sketch_from_stash(stash, blocks, h0, h1, nk, mesh)
+    assert got.shape == want.shape and not shards
+    np.testing.assert_allclose(got, want, rtol=1e-12, atol=1e-12)

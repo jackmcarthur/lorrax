@@ -666,6 +666,74 @@ def apply_sketch(psi_k, blocks, *, on_device: bool = False) -> np.ndarray:
 _SPREAD_CHUNK_BYTES = 4 << 30
 
 
+def mix_matrix(blocks, n_band: int) -> np.ndarray:
+    """The sketch as one matrix ``(n_band', n_band)``: ``apply_sketch(psi, blocks) = M @ psi`` on the band axis
+    (identity rows for a block kept exact, the block's mixing rows otherwise)."""
+    rows = []
+    for lo, hi, mix in blocks:
+        if hi <= lo:
+            continue
+        if mix is None:
+            m = np.zeros((hi - lo, int(n_band)), dtype=np.complex128)
+            m[np.arange(hi - lo), np.arange(lo, hi)] = 1.0
+        else:
+            m = np.zeros((mix.shape[0], int(n_band)), dtype=np.complex128)
+            m[:, lo:hi] = mix
+        rows.append(m)
+    return np.concatenate(rows, axis=0)
+
+
+def _sketch_from_stash(stash: dict, blocks, h0: int, h1: int, nk: int, mesh) -> np.ndarray:
+    """Sketched bands of every k ``(nk, n_band', n_s, n_G)`` on every process, straight from the k-means stash.
+
+    The stash holds, per chunk of k and of bands, this process's band shards on the host.  Each chunk goes to
+    the devices band-sharded as it was loaded; every device multiplies its bands by its columns of the mixing
+    matrix, and one ordered sum over the devices gives every process the chunk's sketched bands.  Only those
+    come back to the host.  The stash is emptied.
+    """
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec
+    from common.collectives import device_put_process_local, ordered_psum
+
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    ns, ng = int(stash["nspinor"]), int(stash["ngkmax"])
+    h0, h1 = int(h0), int(h1)
+    m_full = mix_matrix(blocks, h1 - h0)
+    nb_new = int(m_full.shape[0])
+    band_sh = NamedSharding(mesh, PartitionSpec(None, axes, None, None))
+    mix_sh = NamedSharding(mesh, PartitionSpec(None, axes))
+
+    def local(mix_loc, x_loc):
+        kc, bl = x_loc.shape[0], x_loc.shape[1]
+        part = jnp.einsum("sb,kbr->ksr", mix_loc, x_loc.reshape(kc, bl, ns * ng)).reshape(kc, nb_new, ns, ng)
+        return ordered_psum(part, axes) if n_dev > 1 else part
+
+    fn = jax.jit(shard_map(
+        local, mesh=mesh, in_specs=(PartitionSpec(None, axes), PartitionSpec(None, axes, None, None)),
+        out_specs=PartitionSpec(), check_vma=False))
+    out = np.zeros((int(nk), nb_new, ns, ng), dtype=np.complex128)
+    shards_map = stash["shards"]
+    for c0, c1, lo, hi, _, _ in stash["chunks"]:
+        local_parts = shards_map.pop((c0, lo))
+        j0, j1 = max(int(lo), h0), min(int(hi), h1)
+        if j1 <= j0:
+            continue
+        loc_cat = local_parts[0] if len(local_parts) == 1 else np.concatenate(local_parts, axis=1)
+        del local_parts
+        arr_b = jax.make_array_from_process_local_data(band_sh, loc_cat)
+        del loc_cat
+        mix_chunk = np.zeros((nb_new, int(arr_b.shape[1])), dtype=np.complex128)
+        mix_chunk[:, j0 - int(lo):j1 - int(lo)] = m_full[:, j0 - h0:j1 - h0]
+        res = fn(device_put_process_local(mix_chunk, mix_sh), arr_b)
+        arr_b.delete()
+        out[int(c0):int(c1)] += np.asarray(res.addressable_data(0))
+        res.delete()
+    return out
+
+
 def _spread_sketched(local_full: dict, blocks, nk: int, shape, mesh) -> np.ndarray:
     """Sketch this process's k and give every process the sketched bands of every k.
 
@@ -1054,10 +1122,14 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
             n_before = [hi - lo for lo, hi, _ in blocks]
             n_after = [n if mix is None else int(mix.shape[0]) for (lo, hi, mix), n in zip(blocks, n_before)]
             nb_hull = max(left_rel[1], right_rel[1])
-            local_full, _ = _make_sharded_full_reader(
-                wfn, nk_full, h0, h1, mesh, preloaded_psi=preloaded_psi, can_use_stash=can_use_stash)
-            psi = _spread_sketched(local_full, blocks, nk_full, (nb_hull, ns_wfn, ng_wfn), mesh)
-            del local_full
+            if (can_use_stash and int(preloaded_psi["union_lo"]) <= h0 and h1 <= int(preloaded_psi["union_hi"])):
+                psi = _sketch_from_stash(preloaded_psi, blocks, h0, h1, nk_full, mesh)
+                preloaded_psi.clear()
+            else:
+                local_full, _ = _make_sharded_full_reader(
+                    wfn, nk_full, h0, h1, mesh, preloaded_psi=preloaded_psi, can_use_stash=False)
+                psi = _spread_sketched(local_full, blocks, nk_full, (nb_hull, ns_wfn, ng_wfn), mesh)
+                del local_full
             energies = None
             log.info("  [refine] band sketch: left, occupied and empty blocks of "
                      f"{n_before[0]}, {n_before[1]} and {n_before[2]} bands as {n_after[0]}, {n_after[1]} and "
