@@ -52,29 +52,33 @@ def test_memory_estimate_against_the_measured_cases():
 
 
 def test_face_memory_estimate_against_the_measured_cases():
-    """The face step (``--refine-step face``) on CrI3 144/1018, 3 x 3 x 1 k, four 80 GB cards as a 2 x 2 mesh,
-    sketch 32,32,64 (128 bands in the descent), orbital grids (56, 56, 192): 6.9 GiB of grids per card.  Measured
-    with the prototype (no exact bands held): 29.2 GB per card at 8748 points, 53.0 at 13122, the Gram tiles built
-    once at both.  With the 144 exact bands of the estimate held beside the sketch, 13122 and 15309 points still
-    fit 85 % of a card (at 15309 the tiles are rebuilt per q)."""
+    """The face step (``--refine-step face``) on CrI3 144/1018, 3 x 3 x 1 k, four 78 GB cards as a 2 x 2 mesh,
+    sketch 32,32,64 (128 bands in the descent), orbital grids (56, 56, 192): 6.9 GiB of grids per card.  Device
+    peaks recorded per card: 29.2 GB at 8748 points, 53.0 at 13122 and 48 at 15309 (tiles rebuilt per q) with 4
+    probes (prototype: CRI3_FACE3, CRI3_FACE4); 71.9 GB at 8748 with 16 probes and 21.5 GiB of grids (the first
+    run of this path, which held the exact bands on grids: CRI3_ASM).  The estimate is within a few GB of each
+    and does not refuse 13122 or 15309 points on these cards."""
     from centroid.refine_stage import DEVICE_FRACTION, face_bytes_estimate
     card = 77.7e9                                                              # the device's limit in those runs
     grid = 3 * 56 * 56 * 192 * 2 * 16.0                                        # bytes of one band's grids on a card
     assert abs(128 * grid / 2 ** 30 - 6.9) < 0.05
-    kw = dict(n_k=9, n_s=2, n_g=76500, n_q=9, n_probes=4, sketch=(32, 96), n_sketch=128, n_left=144, n_occ=130,
-              mesh_shape=(2, 2), limit_bytes=card)
-    proto = dict(kw, n_exact=0, orbit_bytes=128 * grid)
-    assert abs(face_bytes_estimate(n_points=8748, **proto) / 1e9 - 28.0) < 0.1
-    assert abs(face_bytes_estimate(n_points=13122, **proto) / 1e9 - 52.5) < 0.1
-    main = dict(kw, n_exact=144, orbit_bytes=(128 + 144) * grid)
-    at_13122, at_15309 = (face_bytes_estimate(n_points=n, **main) / 1e9 for n in (13122, 15309))
-    assert abs(at_13122 - 61.4) < 0.2 and at_15309 < at_13122 < DEVICE_FRACTION * card / 1e9
+    kw = dict(n_k=9, n_s=2, n_g=76500, n_q=9, n_probes=4, n_validation=8, sketch=(32, 96), n_sketch=128,
+              n_judged=56, n_occ=130, mesh_shape=(2, 2), orbit_bytes=128 * grid, limit_bytes=card)
+    est = lambda n, **over: face_bytes_estimate(n_points=n, **dict(kw, **over)) / 1e9
+    for points, measured, mine in ((8748, 29.2, 28.0), (13122, 53.0, 52.5), (15309, 48.0, 49.6)):
+        assert abs(est(points) - mine) < 0.1 and abs(est(points) - measured) < 2.0, points
+        assert est(points) < DEVICE_FRACTION * card / 1e9                      # --refine auto keeps the refinement
+    assert est(15309) < est(13122)                                             # the tiles are rebuilt per q there
+    # 16 probes: the gradient's residuals per probe pass the Gram tiles at 8748 points
+    first_run = est(8748, n_probes=16, orbit_bytes=21.5 * 2 ** 30)
+    assert abs(first_run - 70.8) < 0.1 and abs(first_run - 71.9) < 2.0
+    assert est(8748, n_probes=16) - est(8748) > 20.0
+    # the whole left window judged instead of the 56 near-gap bands: the descent's peak does not move
+    assert est(13122, n_judged=144) == est(13122)
     # a small case is the probe projection's block budgets, as in the kernel's estimate
-    small = face_bytes_estimate(n_points=200, **dict(main, orbit_bytes=1e8))
-    assert 20e9 < small < 26e9
-    # one card: the tile is the whole matrix, and its right tiles are rebuilt per q
-    one = face_bytes_estimate(n_points=8748, **dict(proto, mesh_shape=(1, 1)))
-    assert abs(one / 1e9 - 45.7) < 0.2
+    assert 20.0 < est(200, orbit_bytes=1e8) < 26.0
+    # one card (no measurement): it owns every q, and the residuals of nine q pass the tiles rebuilt per q
+    assert abs(est(8748, mesh_shape=(1, 1)) - 52.7) < 0.2
 
 
 def test_device_limit_is_one_number_on_every_process(monkeypatch):

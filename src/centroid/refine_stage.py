@@ -654,58 +654,69 @@ def face_orbit_bytes(orbitals, live, miller, n_bands: int, n_s: int, n_points: i
                                        int(orbitals[0]), float(orbitals[1])))
 
 
-def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int, n_probes: int, sketch,
-                        n_sketch: int, n_exact: int, n_left: int, n_occ: int, mesh_shape, orbit_bytes: float,
+def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int, n_probes: int, n_validation: int,
+                        sketch, n_sketch: int, n_judged: int, n_occ: int, mesh_shape, orbit_bytes: float,
                         limit_bytes: float) -> float:
     """Estimated peak bytes per card of the refinement on the face step (complex128; an estimate, not a bound).
 
-    The larger of the descent and the two probe projections.
+    The larger of the descent and the three probe projections.
 
-    Descent: what stays on a card through it, plus the larger of two transients.  Staying: ``orbit_bytes``
-    (:func:`face_orbit_bytes` for the ``n_sketch + n_exact`` carried bands) and the orbitals at the points,
-    replicated (values, three derivatives and the cotangent of the ``n_sketch`` bands, values of the ``n_exact``
-    ones).  Transients, with ``N'`` the point count padded to the mesh ``(px, py) = mesh_shape``:
-      * the Gram tiles of a card, ``(N' / px)(N' / py)`` each: the right tiles of every k, one left tile and a
-        product (``(n_k + 2) n_s^2``) and the stack with its running sum (``2 n_q``); when that passes 0.6 of
-        the card ``refine_face`` rebuilds the right tile per q and ``3 n_s^2 + 2 n_q`` tiles remain;
-      * the q owner's matrices: its ``ceil(n_q / n_dev)`` whole ``N' x N'`` matrices, one factor and two
-        working copies.
-    Projection: psi(G), the couplings and the block budgets of ``refine_probes`` as in
-    :func:`device_bytes_estimate`, for the exact pairs (``n_left x n_occ``) and for the sketched ones
-    (``sketch = (K_L, K_R)``).
+    Descent: what stays on a card through it, plus the largest of three transients that never coexist.  Staying:
+    ``orbit_bytes`` (:func:`face_orbit_bytes` for the ``n_sketch`` bands of the descent; the exact bands of the
+    estimate are never on grids) and the orbitals at the points, replicated (values, three derivatives and the
+    cotangent of the ``n_sketch`` bands).  Transients, with ``N'`` the point count padded to the mesh ``(px, py)
+    = mesh_shape`` and ``n_q' = ceil(n_q / n_dev)`` the q of one owner:
+      * the Gram program: tiles of ``(N' / px)(N' / py)``: the right tiles of every k, one left tile and a product
+        (``(n_k + 2) n_s^2``) and the stack with its running sum (``2 n_q``); when that passes 0.6 of the card
+        ``refine_face`` rebuilds the right tile per q and ``3 n_s^2 + 2 n_q`` tiles remain;
+      * the q owners' program: ``n_q' + 3`` whole ``N' x N'`` matrices (the owner's stack, a factor, two working
+        copies) and the residuals the gradient keeps per q and probe, ``10 n_q' P n_k min(K_L, K_R) n_s N``
+        numbers (``sketch = (K_L, K_R)``, ``P = n_probes``);
+      * the estimate's exact bands: psi(G) of the card's k for the ``n_judged + n_occ`` exact bands, their values
+        at the points, one point chunk of phase matrices and one tile of the sums (``refine_face``'s 4 and 1 GiB).
+    Projections: psi(G), the couplings and the block budgets of ``refine_probes`` as in
+    :func:`device_bytes_estimate`, for the descent's probes on the sketched pairs, for the ``n_validation``
+    validation probes on them, and for the validation probes on the exact pairs (``n_judged x n_occ``).
 
-    The grids are added to the larger transient, not compared with it: they stay on the card.  Measured (the
-    prototype on CrI3 144/1018, 9 k, four 80 GB cards, sketch 32,32,64, 6.9 GiB of grids per card for the 128
-    sketched bands and none for exact bands): 29.2 GB per card at 8748 points and 53.0 at 13122; the descent
-    term gives 28.0 and 52.5 (``tests/test_centroid_refine_policy.py``).
+    Measured on CrI3 144/1018, 9 k, four 78 GB cards, sketch 32,32,64, 6.9 GiB of grids per card (CRI3_FACE3,
+    CRI3_FACE4, CRI3_ASM): 29.2 GB at 8748 points, 53.0 at 13122 and 48 at 15309 (tiles rebuilt per q) with 4
+    probes; 71.9 GB at 8748 with 16 probes and 21.5 GiB of grids (the first run of this path, which held the
+    exact bands on grids).  This gives 28.0, 52.5, 49.6 and 70.8 (``tests/test_centroid_refine_policy.py``).
     """
+    from .refine_face import _CAPS_TILE_BYTES, _EXACT_PHASE_BYTES
     from .refine_probes import _BATCH_BYTES, _BLOCK_BYTES
     c16 = 16.0
     px, py = (max(int(v), 1) for v in mesh_shape)
     nd = px * py
     lim = float(limit_bytes)
     n_pad = -(-int(n_points) // int(np.lcm(px, py))) * int(np.lcm(px, py))
+    nq_loc, nk_loc = -(-int(n_q) // nd), -(-int(n_k) // nd)
     tile = (n_pad // px) * (n_pad // py) * c16
     kept = ((n_k + 2) * n_s ** 2 + 2 * n_q) * tile
     gram = kept if kept <= 0.6 * lim else (3 * n_s ** 2 + 2 * n_q) * tile
-    nq_loc = -(-int(n_q) // nd)
-    owner = (nq_loc + 3) * float(n_pad) ** 2 * c16
-    at_points = (5 * int(n_sketch) + int(n_exact)) * n_k * n_s * int(n_points) * c16
-    descent = float(orbit_bytes) + at_points + max(gram, owner)
+    residuals = 10 * nq_loc * int(n_probes) * n_k * min(int(sketch[0]), int(sketch[1])) * n_s * int(n_points) * c16
+    owner = (nq_loc + 3) * float(n_pad) ** 2 * c16 + residuals
+    n_exact = int(n_judged) + int(n_occ)
+    exact = (nk_loc * n_exact * n_s * n_g * c16 + n_k * n_exact * n_s * int(n_points) * c16
+             + min(48.0 * n_g * int(n_points), float(_EXACT_PHASE_BYTES)) + float(_CAPS_TILE_BYTES))
+    at_points = 5 * int(n_sketch) * n_k * n_s * int(n_points) * c16
+    descent = float(orbit_bytes) + at_points + max(gram, owner, exact)
     budgets = 1.25 * (min(float(_BLOCK_BYTES), 0.15 * lim) + min(float(_BATCH_BYTES), 0.14 * lim))
 
-    def projection(n_band, n_l, n_r):
+    def projection(n_band, n_l, n_r, probes):
         psi_full = n_k * n_band * n_s * n_g * c16
-        psi_dev = (-(-int(n_k) // nd) * n_band * n_s * n_g * c16) if (nd > 1 and psi_full > 0.15 * lim) else psi_full
-        return psi_dev + nq_loc * n_probes * n_k * n_l * n_r * c16 + budgets
+        psi_dev = (nk_loc * n_band * n_s * n_g * c16) if (nd > 1 and psi_full > 0.15 * lim) else psi_full
+        return psi_dev + nq_loc * probes * n_k * n_l * n_r * c16 + budgets
 
-    return max(descent, projection(int(n_exact), int(n_left), int(n_occ)),
-               projection(int(n_sketch), int(sketch[0]), int(sketch[1])))
+    return max(descent,
+               projection(int(n_sketch), int(sketch[0]), int(sketch[1]), max(int(n_probes), int(n_validation))),
+               projection(n_exact, int(n_judged), int(n_occ), int(n_validation)))
 
 
 def _face_policy_estimate(args, wfn, windows, fft_grid, n_points, mesh, limit) -> float:
     """:func:`face_bytes_estimate` of this run, from what is known before the selection: the windows, the
-    sketch the rule (or ``--refine-sketch``) gives at ``n_points``, the G lists and the mesh."""
+    sketch the rule (or ``--refine-sketch``) gives at ``n_points``, the G lists and the mesh.  The judged bands
+    are counted as the whole left window (the near-gap ones need the energies of the symmetry maps)."""
     from common.gvec_fft_box import box_cells_to_miller
 
     from .refine_sketch import default_sketch, parse_sketch, sketch_plan
@@ -718,15 +729,14 @@ def _face_policy_estimate(args, wfn, windows, fft_grid, n_points, mesh, limit) -
     sizes = default_sketch(int(n_points), n_k) if asked is None else asked
     _, left, right, _ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=0)
     o1 = min(max(int(n_occ_rel), right_rel[0]), right_rel[1])
-    # the exact bands of the estimate: at most every left band (the near-gap ones are not known here) + the occupied
-    n_sketch, n_exact = max(int(left[1]), int(right[1])), (l1 - l0) + max(0, o1 - right_rel[0])
+    n_sketch = max(int(left[1]), int(right[1]))
     miller, live = box_cells_to_miller(np.asarray(wfn.box_index(k="full_bz")), fft_grid)
     n_s, n_dev = int(wfn.nspinor), int(mesh.devices.size)
     orbitals, _ = orbital_route(live, miller, n_sketch, n_s, n_dev, limit)
     return face_bytes_estimate(
         n_k=n_k, n_s=n_s, n_g=int(wfn.ngkmax), n_points=int(n_points), n_q=n_k, n_probes=probe_count(args),
-        sketch=(left[1] - left[0], right[1] - right[0]), n_sketch=n_sketch, n_exact=n_exact, n_left=l1 - l0,
-        n_occ=max(0, o1 - right_rel[0]), mesh_shape=(mesh.shape["x"], mesh.shape["y"]),
+        n_validation=VALIDATION_PROBES, sketch=(left[1] - left[0], right[1] - right[0]), n_sketch=n_sketch,
+        n_judged=l1 - l0, n_occ=max(0, o1 - right_rel[0]), mesh_shape=(mesh.shape["x"], mesh.shape["y"]),
         orbit_bytes=face_orbit_bytes(orbitals, live, miller, n_sketch, n_s, int(n_points), n_dev),
         limit_bytes=limit)
 
@@ -784,9 +794,9 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
             return skip("refine_memory", f"about {est / 1e9:.0f} GB per card for {int(n_points)} points on {n_k} k "
                         f"with the face step ({limit / 1e9:.0f} GB available)",
                         f"at most {DEVICE_FRACTION:.0%} of a card",
-                        "a card holds its Gram tiles (N^2 n_k over the devices), a q owner whole N x N matrices, "
-                        "and every card the orbital grids of its k",
-                        "fewer points, more devices, or --refine none")
+                        "a card holds its Gram tiles (N^2 n_k over the devices), a q owner whole N x N matrices "
+                        "and the gradient's residuals (N per probe), and every card the orbital grids of its k",
+                        "fewer points, fewer probes (--refine-probes), more devices, or --refine none")
     elif limit:
         (l0, l1), (r0, r1) = windows
         n_k = int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
