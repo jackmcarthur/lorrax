@@ -236,6 +236,12 @@ def _fmt_headroom_gib(headroom_bytes: float) -> str:
     return f"{sign}{abs(gib):.2f} GiB"
 
 
+def _clip_col(text: str, width: int) -> str:
+    """Clip ``text`` to ``width`` characters with an ASCII ellipsis when needed."""
+    s = str(text)
+    return s if len(s) <= width else s[: max(1, width - 3)] + "..."
+
+
 def memory_budget_table_lines(
     *,
     nk: int,
@@ -251,53 +257,160 @@ def memory_budget_table_lines(
     ngkmax: int = 0,
     tile_bytes: int = 2 << 30,
     force_distributed_qp: bool = False,
+    n_parent: int | None = None,
+    sys_dim: int = 3,
+    compute_mode: str = "gn_ppm",
+    fft_grid: tuple[int, int, int] | None = None,
+    kgrid: tuple[int, int, int] | None = None,
+    trs_allowed: bool = True,
+    n_pole: int = 0,
+    persist_w0: bool = True,
 ) -> tuple[list[str], list[dict]]:
     """Build quantum-chemistry-style MEMORY & ROUTING PLAN ASCII tables (<= 92 cols).
 
-    Pure analytic estimator driven solely by exact byte counts (ZERO hardcoded matrix
-    extents; generalizes cleanly across CUDA, ROCm, and CPU). Returns
-    ``(lines, planned_routes)`` where ``lines`` are ready to emit under the
-    ``MEMORY & ROUTING PLAN`` heading and ``planned_routes`` is the structured list of
-    stage/op routing decisions.
+    Pure analytic estimator reusing :mod:`gw.stage_inventory`'s calibrated per-stage
+    units and routing formulas (``n_parent`` centroid faces, Stage 1 ``zeta C``/``eigh``/
+    ``mu-batch``/``V(q)``, Coulomb all-q validation, Stage 2 ``chi0`` axis/face banks +
+    ``acc0`` + ``W`` Dyson + ``persist_w0``, Stage 3 ``fit_ppm`` + ``axis``/``face`` banks
+    + ``Sigma`` sweep, and QP Hamiltonian).  Generalizes cleanly across CUDA, ROCm, and
+    CPU without clamping stage peaks to ``budget_bytes``.  Returns ``(lines, planned_routes)``.
     """
+    from . import stage_inventory as inv
+
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
     ranks = px * py
     nk = max(1, int(nk))
+    n_par = max(1, int(n_parent)) if n_parent is not None else nk
     nq = max(1, int(nq_irr))
     nb_s = max(1, int(nb_sigma))
     nb_c = max(1, int(nb_chi))
-    mu = max(1, int(n_mu))
+    mu_raw = max(1, int(n_mu))
     ns = max(1, int(nspinor))
     budget = max(1.0, float(budget_bytes))
     tile = float(tile_bytes)
     layout = str(linalg).strip().lower()
+    mode = str(compute_mode or "gn_ppm").strip().lower()
+    is_tangential = mode in ("mpa", "tangential")
+    is_ppm = mode in ("gn_ppm", "hl_ppm")
+    dim = int(sys_dim)
+    nV = 2 if dim == 2 else 1
     single_dist_thresh = 1.5 * tile  # 3.0 GiB (matches distrib_la.plan)
     c128 = 16.0
     q_per_rank = (nq + ranks - 1) // ranks
-    tiles_mesh = (mu % px == 0 and mu % py == 0)
+    ng = int(ngkmax) if int(ngkmax) > 0 else max(mu_raw * 4, 1)
+    fft_ok = bool(fft_grid and len(fft_grid) == 3 and all(int(x) > 0 for x in fft_grid))
+    kgrid_ok = bool(kgrid and len(kgrid) == 3 and all(int(x) > 0 for x in kgrid))
+    fft_t = tuple(int(x) for x in fft_grid) if fft_ok else (1, 1, 1)
+    kgrid_t = tuple(int(x) for x in kgrid) if kgrid_ok else (nk, 1, 1)
 
-    # 1. WFN & ISDF carriers
-    psi_mun_b = c128 * nk * nb_c * (mu / px) * ns
-    vq_b = c128 * nq * mu * mu / ranks
-    s1_bytes = psi_mun_b + vq_b
-    s1_scale = "O(sqrt(P))" if (ranks > 1 and psi_mun_b > vq_b) else "O(1)"
-    s1_tensor = "psi(k,b,mu/Px) + V(q,mu/Px,mu/Py)"
+    deck = inv.Deck(
+        nk=nk, n_parent=n_par, nq=nq, ns=ns, nb=nb_c, nb_qp=nb_s, ng=ng,
+        fft=fft_t, nmu=mu_raw, kgrid=kgrid_t, trs=bool(trs_allowed), sys_dim=dim,
+        n_pole=int(n_pole), compute_mode=mode, persist_w0=bool(persist_w0),
+    )
+    u = inv._units(deck, ranks)
+    mu, nb_pad = int(u["mu"]), int(u["nb"])
+    M, QM, F, PsiG, n2 = u["M"], u["QM"], u["F"], u["PsiG"], u["n2"]
+    ctx1, ctx2 = inv._platform_contexts(platform)
+    tiles_mesh = (mu_raw % px == 0 and mu_raw % py == 0)
 
-    # 2. Zeta fit (route G): strictly capped at resident floor + 2*TILE_BYTES
-    ng = max(int(ngkmax), mu * 4)
-    zeta_res = c128 * nk * nb_c * ns * (ng / ranks) + vq_b
-    s2_bytes = min(budget, zeta_res + 2.0 * tile) if zeta_res < budget else zeta_res + tile
-    s2_scale = "O(1)"
-    s2_tensor = "D cylinder + k-conv (2*TILE cap)"
+    # 1. Resident WFN & ISDF carriers (two face-sharded centroid faces on n_parent + nV * V(q))
+    s1_bytes = nV * QM + F
+    s1_scale = "O(1)"
+    s1_tensor = f"2*psi(npar={n_par},b,mu)/P + {nV}*V(q)"
 
-    # Room beside ambient carriers for screening / Dyson / Ritz
+    # 2. Stage 1: ISDF load, zeta C, zeta factor B (eigh), zeta mu-batch, V(q)
+    load_b = 4.0 * PsiG + F
+    cct_b = PsiG + F + QM + (nk + n_par) * (ns ** 2) * M + F
+    factor_loc_b = PsiG + F + 2.0 * QM + 5.5 * q_per_rank * n2
+    factor_dist_b = PsiG + F + 2.0 * QM + (3 * nq + 2) * M + ctx1
+    if layout == "distributed":
+        factor_b, factor_scale, factor_lbl = factor_dist_b, "O(1)", "zeta B eigh (dist + ctx)"
+    elif layout == "local":
+        factor_b = factor_loc_b
+        factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
+        factor_lbl = "zeta B eigh (local 5.5*n2)"
+    else:
+        if factor_loc_b <= budget:
+            factor_b = factor_loc_b
+            factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
+            factor_lbl = "zeta B eigh (local 5.5*n2)"
+        else:
+            factor_b, factor_scale, factor_lbl = factor_dist_b, "O(1)", "zeta B eigh (dist + ctx)"
+
+    q_pad = inv._pad(nq, ranks)
+    if fft_ok:
+        z_plan = inv.zeta_plan(deck, ranks, budget=budget)
+        mubatch_b = float(z_plan.min_config_bytes)
+        vq_b = 2.0 * QM + F + 6.0 * c128 * q_pad * mu * z_plan.g_tile / ranks
+    else:
+        mubatch_b = PsiG + F + 2.0 * tile
+        g_tile_est = max(1, min(ng, int(tile // max(1.0, 6.0 * c128 * q_pad * mu / ranks))))
+        vq_b = 2.0 * QM + F + 6.0 * c128 * q_pad * mu * g_tile_est / ranks
+
+    s2_bytes, s2_scale, s2_tensor = max(
+        (
+            (load_b, "O(1)", "ISDF psi(G) load (4*PsiG+F)"),
+            (cct_b, "O(1)", "zeta C_q pair products"),
+            (factor_b, factor_scale, factor_lbl),
+            (mubatch_b, "O(1)", "zeta mu-batch (route G)"),
+            (vq_b, "O(1)", "V(q) panel GEMM (B+V+g_tile)"),
+        ),
+        key=lambda row: row[0],
+    )
+
+    # 3. Stage 1b: Canonical Coulomb all-q validation
+    val_w = inv.validation_width(deck, ranks, budget=budget)
+    s3_val_bytes = QM + F + inv.VALIDATION_PER_Q * val_w * M
+    s3_val_scale = "O(1)"
+    s3_val_tensor = f"all-q check ({val_w}q x 4M) + V,psi"
+
+    # Room beside ambient carriers for dense LA route planning
     room = max(0.0, budget - s1_bytes)
 
-    # 3. Chi0 & Dyson bank (whole-parent local-batch vs face-sharded distributed)
-    dyson_local_ws = float(q_per_rank * 13 * 16 * mu * mu)
-    dyson_face_ws = float((nq + 4) * 16 * mu * mu) / ranks
-    single_eigh_ws = float(8 * 16 * mu * mu)
-    coul_local_ws = float(max(1, q_per_rank) * 8 * 16 * mu * mu)
+    # 4. Stage 2a: chi0 (axis/face banks + acc0) & W.slice_to_ibz
+    chi = inv.chi0_route(deck, ranks, budget=budget, tile_bytes=int(tile), mesh_shape=(px, py))
+    chi_b = float(chi["residents"] + chi["xla"])
+    w_slice_b = nV * QM + F + nk * M + QM
+    if chi_b >= w_slice_b:
+        s4_chi_bytes = chi_b
+        s4_chi_scale = "O(sqrt(P))" if (chi["layout"] == "axis" and ranks > 1) else "O(1)"
+        s4_chi_tensor = f"chi0 {chi['layout']} banks + acc0({nk}M)"
+    else:
+        s4_chi_bytes = w_slice_b
+        s4_chi_scale = "O(1)"
+        s4_chi_tensor = f"acc0 [{nk},mu,mu]/P + IBZ slice"
+
+    # 5. Stage 2b: W Dyson (1-round local vs q-chunked distributed + LU ws + ctx) & persist_w0
+    from .w_isdf import dyson_lu_workspace, dyson_q_chunk, dyson_room, dyson_route_prices
+    from lxkit import memory as _lx_mem
+
+    dyson_contexts = ctx1 + ctx2
+    alloc_room_est = max(0.0, budget - 3.0 * QM - F)
+    qc = dyson_q_chunk(mu, nq, ranks, budget, contexts=dyson_contexts,
+                       allocator_room=alloc_room_est)
+    import warnings as _warnings
+    try:
+        d_room = dyson_room(mu, nq, ranks, budget, dyson_contexts, alloc_room_est, q_chunk=qc)
+        with _warnings.catch_warnings():
+            _warnings.simplefilter("ignore", RuntimeWarning)
+            lu_ws = (dyson_lu_workspace(mu, px, py, platform=platform, room=d_room) if ranks > 1
+                     else _lx_mem.Term(source="one rank"))
+    except ValueError:
+        lu_ws = None
+    except RuntimeError:
+        # Under LORRAX_MEMORY_STRICT=1, vendor rows outside their calibrated range raise
+        # GATE memory_unpriced; preflight estimation degrades cleanly to 0 vendor ws.
+        lu_ws = _lx_mem.Term(source="preflight: outside calibrated vendor range")
+    loc_p, dist_p = dyson_route_prices(
+        mu, nq, ranks, _lx_mem.Term(dyson_contexts, source="contexts"), lu_ws, q_chunk=qc)
+    beside_b = F + (nV - 1) * QM
+    dyson_local_total = float(loc_p.bytes()) + beside_b
+    dyson_dist_total = float(dist_p.bytes()) + beside_b if lu_ws is not None else dyson_local_total
+    dyson_local_ws = max(0.0, dyson_local_total - s1_bytes)
+    single_eigh_ws = float(8 * c128 * mu * mu)
+    coul_local_ws = float(max(1, q_per_rank) * 8 * c128 * mu * mu)
+
     dyson_local_ok = (
         (layout == "local" or tiles_mesh)
         and dyson_local_ws <= room
@@ -308,77 +421,124 @@ def memory_budget_table_lines(
         and coul_local_ws <= room
         and not (nq < ranks and single_eigh_ws > single_dist_thresh and layout != "local")
     )
-    if dyson_local_ok:
-        s3_bytes = s1_bytes + dyson_local_ws
-        s3_scale = "O(1)"
-        s3_tensor = f"local Dyson [{q_per_rank},mu,mu] (0 AllGather)"
+    if dyson_local_ok or lu_ws is None:
+        w_dyson_b = dyson_local_total
+        w_dyson_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
+        w_dyson_lbl = f"local Dyson 1-round (5*n2+3QM)"
         dyson_route = "local-batch"
-        dyson_reason = f"fits room (<= {_fmt_mem_gib(room)})"
+        dyson_reason = f"fits <= {_fmt_mem_gib(room)}"
     else:
-        s3_bytes = s1_bytes + dyson_face_ws
-        s3_scale = "O(1)"
-        s3_tensor = "face SUMMA + LU [q,mu/Px,mu/Py]"
+        w_dyson_b = dyson_dist_total
+        w_dyson_scale = "O(1)"
+        w_dyson_lbl = f"dist Dyson qc={qc}/{nq} + LU+ctx"
         dyson_route = "distributed-face"
         dyson_reason = (f"ws {_fmt_mem_gib(dyson_local_ws)} > room"
                         if dyson_local_ws > room else "nq < P, ws > 3 GiB")
     coul_route = "local-batch" if coul_local_ok else "distributed-face"
-    coul_reason = (f"fits room (<= {_fmt_mem_gib(room)})" if coul_local_ok
+    coul_reason = (f"fits <= {_fmt_mem_gib(room)}" if coul_local_ok
                    else f"ws {_fmt_mem_gib(coul_local_ws)} > room")
 
-    # 4. Tangential Gram/Ritz reduction
+    persist_b = (nV * QM + (2 if is_ppm else 1) * QM + F + QM) if persist_w0 else 0.0
+    if persist_b > w_dyson_b:
+        s5_w_bytes, s5_w_scale, s5_w_tensor = persist_b, "O(1)", "persist_w0 (V+W+F+1QM slab)"
+    else:
+        s5_w_bytes, s5_w_scale, s5_w_tensor = w_dyson_b, w_dyson_scale, w_dyson_lbl
+
+    # 6. Tangential Gram/Ritz reduction (route plan always computed; stage row shown for mpa/tangential)
     r_est = mu if mu <= 256 else min(mu, max(64, (mu // 4 // max(px, py)) * max(px, py)))
     r_est = max(1, r_est)
-    ritz_local_ws = float(q_per_rank * (10 * r_est * r_est + 4 * mu * r_est) * 16 + (32 << 20))
-    ritz_face_ws = float(nq * (4 * r_est * r_est + 2 * mu * r_est) * 16) / ranks + (32 << 20)
+    ritz_local_ws = float(q_per_rank * (10 * r_est * r_est + 4 * mu * r_est) * c128 + (32 << 20))
+    ritz_face_ws = float(nq * (4 * r_est * r_est + 2 * mu * r_est) * c128) / ranks + (32 << 20)
     ritz_local_ok = (
         (layout == "local" or tiles_mesh)
         and ritz_local_ws <= room
-        and not (nq < ranks and (8 * 16 * r_est * r_est) > single_dist_thresh and layout != "local")
+        and not (nq < ranks and (8 * c128 * r_est * r_est) > single_dist_thresh and layout != "local")
     )
     if ritz_local_ok:
-        s4_bytes = s1_bytes + ritz_local_ws
-        s4_scale = "O(1)"
-        s4_tensor = f"local Gram/Ritz [{q_per_rank},R,R]"
+        s_ritz_bytes = s1_bytes + ritz_local_ws
+        s_ritz_scale = "O(1)"
+        s_ritz_tensor = f"local Gram/Ritz [{q_per_rank},R,R]"
         ritz_route = "local-batch"
         ritz_reason = "fits room (1 a2a in/out)"
     else:
-        s4_bytes = s1_bytes + ritz_face_ws
-        s4_scale = "O(1)"
-        s4_tensor = "face Gram/Ritz [q,R/Px,R/Py]"
+        s_ritz_bytes = s1_bytes + ritz_face_ws
+        s_ritz_scale = "O(1)"
+        s_ritz_tensor = "face Gram/Ritz [q,R/Px,R/Py]"
         ritz_route = "distributed-face"
         ritz_reason = f"ws {_fmt_mem_gib(ritz_local_ws)} > room"
 
-    # 5. Sigma (tau sweep)
-    sigma_tile_ws = min(tile, c128 * nk * nb_s * mu * ns / ranks)
-    sigma_out_b = c128 * nk * nb_s * nb_s / ranks
-    s5_bytes = s1_bytes + sigma_tile_ws + sigma_out_b
-    s5_scale = "O(1)"
-    s5_tensor = "G(tau) + W(tau) tile (TILE cap)"
+    # 7. Stage 3: Sigma (GN-PPM fit, axis/face psi banks, tau sweep, Hartree)
+    sig_sum = inv.sigma_sum_layout(deck, ranks, budget=budget, mesh_shape=(px, py))
+    sig_res = float(sig_sum["residents"])
+    fit_ppm_b = (sig_res + 3.0 * QM) if is_ppm else 0.0
+    sig_bank_b = sig_res + (3.5 * QM if is_ppm else 0.0) + float(sig_sum["psi_bytes"])
+    sig_bank_scale = sig_sum["scale"]
+    sig_bank_lbl = (f"fit_ppm + {sig_sum['layout']} psi banks" if is_ppm
+                    else f"Sigma {sig_sum['layout']} psi banks")
 
-    # 6. QP Hamiltonian diagonalization
+    if kgrid_ok and fft_ok:
+        sig_new = inv._sigma_new(deck, ranks, static=(mode in ("x_only", "cohsex")))
+        sig_tau_b = sig_res + sig_new + (0.04 * nk * nq * M if is_ppm else 0.0)
+    else:
+        sig_tile_ws = min(tile, c128 * n_par * nb_s * mu * ns / ranks)
+        sig_out_b = c128 * nk * nb_s * nb_s / ranks
+        sig_tau_b = sig_res + sig_tile_ws + sig_out_b + (0.04 * nk * nq * M if is_ppm else 0.0)
+
+    sig_candidates = [
+        (sig_tau_b, "O(1)", "Sigma tau sweep (TILE pass)"),
+        (sig_bank_b, sig_bank_scale, sig_bank_lbl),
+    ]
+    if is_ppm:
+        sig_candidates.append((fit_ppm_b, "O(1)", "fit_ppm (W pair + 3*QM)"))
+    if fft_ok:
+        from .qsgw_density import DENSITY_BOX_COPIES, density_band_chunk
+        from runtime.tiles import tile_units
+        n_r = int(fft_t[0] * fft_t[1] * fft_t[2])
+        nb_h = inv._pad(nb_s, ranks)
+        nb_loc = nb_h // ranks
+        sphere = c128 * n_par * nb_h * ns * ng / ranks
+        d_chunk = density_band_chunk(n_loc=nb_loc, k_tile=1, ns=ns, n_grid=n_r)
+        density_b = DENSITY_BOX_COPIES * c128 * d_chunk * ns * n_r
+        per_band = 4.0 * c128 * ns * n_r
+        sw_chunk = -(-nb_loc // -(-nb_loc // tile_units(per_band, nb_loc)))
+        sweep_b = 4.0 * c128 * nb_loc * ns * inv._pad(ng, ranks) + 2.0 * c128 * nb_h * nb_h + per_band * sw_chunk
+        sig_candidates.append((sig_res + sphere + max(density_b, sweep_b), "O(1)", "Sigma Hartree (sphere+box)"))
+
+    s_sig_bytes, s_sig_scale, s_sig_tensor = max(sig_candidates, key=lambda row: row[0])
+
+    # 8. QP Hamiltonian diagonalization
     qp_rep_ws = 3.0 * c128 * nk * nb_s * nb_s
     qp_small_host = (nb_s <= 128 and qp_rep_ws <= float(32 << 20) and not force_distributed_qp)
     if qp_small_host:
-        s6_bytes = qp_rep_ws
-        s6_scale = "O(P)" if nb_s > 128 else "O(1)"
-        s6_tensor = f"replicated H_QP [{nk},{nb_s},{nb_s}] (host)"
+        s_qp_bytes = qp_rep_ws
+        s_qp_scale = "O(P)" if nb_s > 128 else "O(1)"
+        s_qp_tensor = f"replicated H_QP [{nk},{nb_s},{nb_s}]"
         qp_route = "replicated"
         qp_reason = "nb <= 128 host LAPACK"
     else:
-        s6_bytes = qp_rep_ws / ranks
-        s6_scale = "O(1)"
-        s6_tensor = f"face H_QP [{nk},{nb_s}/Px,{nb_s}/Py]"
+        s_qp_bytes = qp_rep_ws / ranks
+        s_qp_scale = "O(1)"
+        s_qp_tensor = f"face H_QP [{nk},{nb_s}/Px,{nb_s}/Py]"
         qp_route = "distributed-face"
         qp_reason = ("forced distributed eigh" if force_distributed_qp
                      else f"nb={nb_s} > 128 distributed")
 
+    raw_stages = [
+        ("WFN & ISDF carriers", s1_bytes, s1_scale, s1_tensor),
+        ("ISDF zeta & eigh", s2_bytes, s2_scale, s2_tensor),
+        ("Coulomb validation", s3_val_bytes, s3_val_scale, s3_val_tensor),
+    ]
+    if mode != "x_only":
+        raw_stages.append(("Chi0 & acc0", s4_chi_bytes, s4_chi_scale, s4_chi_tensor))
+        raw_stages.append(("W Dyson & persist", s5_w_bytes, s5_w_scale, s5_w_tensor))
+    if is_tangential:
+        raw_stages.append(("Tangential Ritz", s_ritz_bytes, s_ritz_scale, s_ritz_tensor))
+    raw_stages.append(("Sigma (fit & tau)", s_sig_bytes, s_sig_scale, s_sig_tensor))
+    raw_stages.append(("QP Hamiltonian", s_qp_bytes, s_qp_scale, s_qp_tensor))
+
     stage_rows = [
-        ("1. WFN & ISDF carriers", s1_bytes, s1_scale, s1_tensor),
-        ("2. Zeta fit (route G)", s2_bytes, s2_scale, s2_tensor),
-        ("3. Chi0 & Dyson bank", s3_bytes, s3_scale, s3_tensor),
-        ("4. Tangential Ritz", s4_bytes, s4_scale, s4_tensor),
-        ("5. Sigma (tau sweep)", s5_bytes, s5_scale, s5_tensor),
-        ("6. QP Hamiltonian", s6_bytes, s6_scale, s6_tensor),
+        (f"{idx}. {name}", est, scale, tensor)
+        for idx, (name, est, scale, tensor) in enumerate(raw_stages, 1)
     ]
     peak_stage, peak_bytes, _, _ = max(stage_rows, key=lambda r: r[1])
     peak_pct = 100.0 * peak_bytes / budget
@@ -392,7 +552,7 @@ def memory_budget_table_lines(
         dict(stage="gram_reduction (Ritz)", shape=f"({nq},{r_est},{r_est})",
              workspace_bytes=int(ritz_local_ws), route=ritz_route, reason=ritz_reason),
         dict(stage="qp_bands (eigh)", shape=f"({nk},{nb_s},{nb_s})",
-             workspace_bytes=int(qp_rep_ws if qp_small_host else s6_bytes),
+             workspace_bytes=int(qp_rep_ws if qp_small_host else s_qp_bytes),
              route=qp_route, reason=qp_reason),
     ]
 
@@ -407,24 +567,27 @@ def memory_budget_table_lines(
     ]))
     lines.append("")
     stage_table = [
-        (name, _fmt_mem_gib(est), _fmt_headroom_gib(budget - est), scale, tensor)
+        (_clip_col(name, 22), _fmt_mem_gib(est), _fmt_headroom_gib(budget - est),
+         _clip_col(scale, 10), _clip_col(tensor, 33))
         for name, est, scale, tensor in stage_rows
     ]
     lines.extend(table_lines(
         ("Stage", "Est Peak", "Headroom", "Scaling", "Bottleneck Tensor"),
         stage_table,
-        widths=(22, 9, 10, 10, 35),
+        widths=(22, 10, 11, 10, 33),
         align="lrrll",
     ))
     lines.append("")
     route_table = [
-        (r["stage"], r["shape"], _fmt_mem_gib(r["workspace_bytes"]), r["route"], r["reason"])
+        (_clip_col(r["stage"], 21), _clip_col(r["shape"], 16),
+         _fmt_mem_gib(r["workspace_bytes"]), _clip_col(r["route"], 16),
+         _clip_col(r["reason"], 23))
         for r in planned_routes
     ]
     lines.extend(table_lines(
         ("Stage / Op", "Shape", "Worksp", "Route", "Reason"),
         route_table,
-        widths=(21, 16, 9, 16, 24),
+        widths=(21, 16, 10, 16, 23),
         align="llrll",
     ))
     return lines, planned_routes
@@ -1332,6 +1495,7 @@ class GWProductionReport(ProductionReport):
 
         px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
         nk = int(getattr(meta, "nk_tot", 1) or 1)
+        n_parent = int(getattr(sym, "nk_red", None) or getattr(meta, "nk_red", None) or nk)
         nq_irr = int(len(getattr(sym, "q_irr_full_idx", (1,))) or 1)
         nb_sigma = max(1, int(band_slices.b3) - int(band_slices.b0))
         nb_chi = max(1, int(getattr(meta, "b_id_4_chi_user", band_slices.b4_logical)) - int(band_slices.b0))
@@ -1345,12 +1509,26 @@ class GWProductionReport(ProductionReport):
             sc_eigh in ("cusolvermp", "scalapack", "elpa")
             or getattr(getattr(config, "sc", None), "force_distributed_eigh", False)
         )
+        cm = getattr(config, "compute_mode", "gn_ppm")
+        compute_mode = str(getattr(cm, "value", cm) or "gn_ppm").strip().lower()
+        sys_dim = int(getattr(config, "sys_dim", 3) or 3)
+        fft_raw = getattr(wfn, "fft_grid", None) or getattr(meta, "fft_grid", None)
+        fft_grid = (tuple(int(v) for v in fft_raw)
+                    if fft_raw is not None and len(fft_raw) == 3 else None)
+        kg_raw = getattr(wfn, "kgrid", None) or getattr(meta, "kgrid", None)
+        kgrid = (tuple(int(v) for v in kg_raw)
+                 if kg_raw is not None and len(kg_raw) == 3 else None)
+        trs_allowed = bool(getattr(sym, "trs_allowed", True))
+        persist_w0 = bool(getattr(config, "write_restart_tensors", True))
         lines, planned = memory_budget_table_lines(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
             budget_bytes=budget, linalg=str(config.backend.linalg),
             platform=platform, ngkmax=ngkmax, tile_bytes=int(TILE_BYTES),
             force_distributed_qp=force_dist_qp,
+            n_parent=n_parent, sys_dim=sys_dim, compute_mode=compute_mode,
+            fft_grid=fft_grid, kgrid=kgrid, trs_allowed=trs_allowed,
+            persist_w0=persist_w0,
         )
         if self._verbose():
             self.heading("Memory & routing plan")
