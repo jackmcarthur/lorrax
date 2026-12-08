@@ -261,7 +261,7 @@ def project_ordered_branch(
         raise ValueError("Ordered tail input factor must already be on the constructor x/y face")
     if exterior_metric not in ("retarded", "retarded_advanced"):
         raise ValueError("Expected retarded or retarded_advanced exterior metric")
-    from common.collectives import device_put_process_local
+    from common.collectives import device_put_process_local, device_put_process_local_cached
     all_poles = np.asarray(jax.device_get(device_put_process_local(poles2, rep)))[0]
     t2 = all_poles[:count]
     if np.any(~np.isfinite(t2)) or np.any(t2 <= 0) or np.any(t2[1:] < t2[:-1]):
@@ -302,36 +302,39 @@ def project_ordered_branch(
     def device(value):
         return device_put_process_local(np.asarray(value), rep)
 
-    limits = device(
+    def device_static(value):
+        return device_put_process_local_cached(np.asarray(value), rep)
+
+    limits = device_static(
         np.array([window.transfer_ev, window.particle_end_ev, window.hole_end_ev, window.eta_ev])
         / RYD_TO_EV
     )
-    indices = device(np.minimum(low + np.arange(far), count - 1))
+    indices = device_static(np.minimum(low + np.arange(far), count - 1))
     t_all = device(np.sqrt(np.maximum(all_poles, 0.0)))
     a, raw, t, opt_values, v = execute(
-        _optical_metric, eigenplan(far), (b, t_all, indices, device(high), limits[0]), (b, poles2)
+        _optical_metric, eigenplan(far), (b, t_all, indices, device_static(high), limits[0]), (b, poles2)
     )
     spectrum = np.asarray(jax.device_get(device_put_process_local(opt_values, rep)))[0, ::-1][:high]
     optical = _whole_prefix(spectrum, window.n_centroids - low, tolerance=multiplet_tol, far=far)
     physical_comp = high - optical
     comp = extent(physical_comp)
-    ci = device(np.clip(far - 1 - optical - np.arange(comp), 0, far - 1))
+    ci = device_static(np.clip(far - 1 - optical - np.arange(comp), 0, far - 1))
     complement, ext_values, ev = execute(
         _paired_exterior_metric if exterior_metric == "retarded_advanced" else _exterior_metric,
         eigenplan(comp),
-        (raw, t, v, ci, device(physical_comp), limits),
+        (raw, t, v, ci, device_static(physical_comp), limits),
         (b, poles2, a, raw, t, v),
     )
     del raw, opt_values
     spectrum = np.asarray(jax.device_get(device_put_process_local(ext_values, rep)))[0, ::-1][:physical_comp]
     extra = _whole_prefix(spectrum, window.target - window.n_centroids, tolerance=multiplet_tol, far=far)
     kept = extent(optical + extra)
-    oi = device(np.maximum(0, far - 1 - np.arange(kept)))
-    ei = device(np.clip(comp - 1 - (np.arange(kept) - optical), 0, comp - 1))
+    oi = device_static(np.maximum(0, far - 1 - np.arange(kept)))
+    ei = device_static(np.clip(comp - 1 - (np.arange(kept) - optical), 0, comp - 1))
     out, energies = execute(
         _ritz,
         eigenplan(kept),
-        (a, t, v, complement, ev, oi, ei, device(optical), device(extra)),
+        (a, t, v, complement, ev, oi, ei, device_static(optical), device_static(extra)),
         (b, poles2, a, t, v, complement, ev),
     )
     del a, v, complement, ev, ext_values
@@ -339,7 +342,7 @@ def project_ordered_branch(
     new_e = np.asarray(jax.device_get(device_put_process_local(energies, rep)))[: optical + extra]
     if not np.isfinite(new_e).all() or new_e.min() < np.sqrt(t2[low]) * (1.0 - 1.0e-10):
         raise ValueError("Ordered far Ritz frequencies left the physical positive support")
-    (result,) = execute(_splice, None, (b, out, device(low), device(total)), (b, out, poles2))
+    (result,) = execute(_splice, None, (b, out, device_static(low), device_static(total)), (b, out, poles2))
     sentinels = np.ones(poles2.shape, dtype=np.float64)
     sentinels[0, :low] = t2[:low]
     sentinels[0, low:total] = new_e**2

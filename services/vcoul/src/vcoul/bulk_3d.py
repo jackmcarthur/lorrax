@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import collections
+import functools
 
 import jax
 import jax.numpy as jnp
@@ -9,7 +10,8 @@ import numpy as np
 
 from vcoul.base import SysDim, v_qG_single
 from vcoul.geometry import CoulombGeometry
-from vcoul.minibz import (_sample_q0_minibz_qpoints, minibz_average,
+from vcoul.minibz import (_analytic_sphere_bare_head,
+                          _sample_q0_minibz_qpoints, minibz_average,
                           minibz_inscribed_sphere_r2,
                           minibz_transverse_head_avg)
 
@@ -34,28 +36,87 @@ def _isotropic_vq(qcart):
     return 8.0 * jnp.pi / denom
 
 
-def _screened_terms(rq, S, extra):
-    """``v / (1 - v (q.S_z.q + chi_z(q)))`` at every point of ``rq`` for every row z: [Z, n].
+@functools.lru_cache(maxsize=4)
+def _unit_sphere_quadrature(n_mu: int = 48, n_phi: int = 64):
+    """Normalized Gauss-Legendre x trapezoidal quadrature ``(qhat, w)`` on S^2 (``sum(w) = 1``)."""
+    mu, w_mu = np.polynomial.legendre.leggauss(int(n_mu))
+    sin_t = np.sqrt(np.maximum(0.0, 1.0 - mu * mu))
+    phi = (2.0 * np.pi / int(n_phi)) * (np.arange(int(n_phi), dtype=np.float64) + 0.5)
+    qx = (sin_t[:, None] * np.cos(phi)[None, :]).ravel()
+    qy = (sin_t[:, None] * np.sin(phi)[None, :]).ravel()
+    qz = np.broadcast_to(mu[:, None], (int(n_mu), int(n_phi))).ravel()
+    qhat = np.ascontiguousarray(np.column_stack((qx, qy, qz)), dtype=np.float64)
+    w = np.ascontiguousarray(
+        np.broadcast_to(
+            (w_mu[:, None] * 0.5) / float(n_phi), (int(n_mu), int(n_phi))
+        ).ravel(),
+        dtype=np.float64,
+    )
+    return qhat, w
+
+
+def _analytic_sphere_screened_head(
+    S_np: np.ndarray,
+    *,
+    q0sph2: float,
+    celvol: float,
+    n_kpts: int,
+    extra_chi_rows=None,
+) -> np.ndarray:
+    """Analytic radial + S^2 quadrature of ``<v / (1 - v (q.S.q + chi_extra))>`` inside ``|q| <= R_sph``."""
+    bare_head = _analytic_sphere_bare_head(q0sph2, celvol, n_kpts)
+    if extra_chi_rows is None:
+        qhat, w_ang = _unit_sphere_quadrature(48, 64)
+        qSq_hat = np.einsum("qi,zij,qj->zq", qhat, S_np, qhat)
+        return np.asarray(
+            bare_head * np.sum(w_ang[None, :] / (1.0 - 8.0 * np.pi * qSq_hat), axis=-1),
+            dtype=np.complex128,
+        )
+    # With q-dependent extra_chi_rows(rq), r^2 dr cancels 8*pi/r^2 identically:
+    # bare_head * (1/R_sph) int_0^{R_sph} dr <1 / (1 - 8*pi qhat.S.qhat - (8*pi/r^2) chi_extra)>_{S^2}.
+    r_sph = float(np.sqrt(q0sph2))
+    u_r, w_r = np.polynomial.legendre.leggauss(16)
+    r_nodes = 0.5 * r_sph * (u_r + 1.0)
+    w_r_norm = 0.5 * w_r
+    qhat, w_ang = _unit_sphere_quadrature(16, 32)
+    qSq_hat = np.einsum("qi,zij,qj->zq", qhat, S_np, qhat)
+    rq = (r_nodes[:, None, None] * qhat[None, :, :]).reshape(-1, 3)
+    extra = np.asarray(extra_chi_rows(rq), dtype=np.complex128).reshape(
+        S_np.shape[0], r_nodes.size, qhat.shape[0]
+    )
+    inv_r2 = (8.0 * np.pi) / (r_nodes * r_nodes)
+    denom = 1.0 - 8.0 * np.pi * qSq_hat[:, None, :] - inv_r2[None, :, None] * extra
+    w_tot = w_r_norm[:, None] * w_ang[None, :]
+    return np.asarray(
+        bare_head * np.einsum("ra,zra->z", w_tot, 1.0 / denom),
+        dtype=np.complex128,
+    )
+
+
+def _screened_terms(rq, S, extra, q0sph2=0.0):
+    """``v / (1 - v (q.S_z.q + chi_z(q)))`` at every point of ``rq`` outside ``q0sph2``: [Z, n].
 
     ``S`` [Z,3,3]; ``extra`` [Z,n] (the rows' ``chi_extra`` at these points) or None.
     """
-    vq = _isotropic_vq(rq).astype(jnp.complex128)[None]
+    q2 = jnp.einsum("ij,ij->i", rq, rq)
+    vq = (8.0 * jnp.pi / q2).astype(jnp.complex128)[None]
     qSq = jnp.einsum("qi,zij,qj->zq", rq, S, rq)
     if extra is not None:
         qSq = qSq + extra
-    return vq / (1.0 - vq * qSq)
+    terms = vq / (1.0 - vq * qSq)
+    return jnp.where(q2[None, :] > q0sph2, terms, 0.0)
 
 
 @jax.jit
-def _screened_rows(rq, S, extra):
-    """The rows' mean over one draw batch: [Z]. One program per batch serves all rows."""
-    return jnp.mean(_screened_terms(rq, S, extra), axis=-1)
+def _screened_rows(rq, S, extra, q0sph2):
+    """The rows' mean over one draw batch (points outside ``q0sph2``): [Z]."""
+    return jnp.mean(_screened_terms(rq, S, extra, q0sph2), axis=-1)
 
 
 @jax.jit
-def _screened_sums(rq, S, extra, live):
-    """The rows' sum over one process's share of a draw batch, ``live`` points only: [Z]."""
-    return jnp.sum(jnp.where(live, _screened_terms(rq, S, extra), 0.0), axis=-1)
+def _screened_sums(rq, S, extra, live, q0sph2):
+    """The rows' sum over one process's share of a draw batch, ``live`` points outside ``q0sph2``: [Z]."""
+    return jnp.sum(jnp.where(live, _screened_terms(rq, S, extra, q0sph2), 0.0), axis=-1)
 
 
 class Bulk3D:
@@ -154,18 +215,42 @@ class Bulk3D:
             if kappa2.ndim != 0 or float(np.real(kappa2)) <= 0.0:
                 raise ValueError("static_kappa2 must be one positive scalar")
             k2 = complex(kappa2)
+            if analytic_sphere:
+                bvec = np.asarray(geometry.bvec, dtype=np.float64)
+                q0sph2 = minibz_inscribed_sphere_r2(bvec, kg, is_2d=False)
+                r_sph = float(np.sqrt(q0sph2))
+                kappa = np.sqrt(k2)
+                analytic = (
+                    4.0 * float(geometry.cell_volume) * float(nkx * nky * nkz) / np.pi
+                ) * (r_sph - kappa * np.arctan(r_sph / kappa))
+            else:
+                q0sph2 = 0.0
+                analytic = 0.0
             wmeans = []
             for rq in batches:
                 rq_np = np.asarray(rq, dtype=np.float64)
                 q2 = np.einsum("qi,qi->q", rq_np, rq_np)
-                wmeans.append(np.mean(8.0 * np.pi / (q2 + k2)))
+                vals = 8.0 * np.pi / (q2 + k2)
+                if analytic_sphere:
+                    vals = np.where(q2 > q0sph2, vals, 0.0)
+                wmeans.append(np.mean(vals) + analytic)
             wcoul0 = np.complex128(np.mean(wmeans))
             return (jnp.asarray(np.complex128(vc0_mean)),
                     jnp.asarray(wcoul0))
 
         if S_cart is not None:
             rows = None if extra_chi is None else (lambda rq: extra_chi(rq)[None])
-            wcoul0 = np.complex128(self._screened_means(batches, [S_cart], rows)[0])
+            q0sph2 = (
+                minibz_inscribed_sphere_r2(
+                    np.asarray(geometry.bvec, dtype=np.float64), kg, is_2d=False)
+                if analytic_sphere else 0.0
+            )
+            wcoul0 = np.complex128(self._screened_means(
+                batches, [S_cart], rows,
+                q0sph2=q0sph2,
+                celvol=float(geometry.cell_volume),
+                n_kpts=int(nkx * nky * nkz),
+            )[0])
             return (jnp.asarray(np.complex128(vc0_mean)),
                     jnp.asarray(wcoul0))
 
@@ -177,12 +262,16 @@ class Bulk3D:
         vc_q0 = 8.0 * np.pi / q0sq
         eps_real = float(np.real(np.asarray(epshead)))
         gamma = (1.0 / eps_real - 1.0) / (q0sq * vc_q0)
-        # Reuse the last batch's q-points for the screening-fallback estimator.
-        rq_last = np.asarray(batches[-1], dtype=np.float64)
-        qsq = np.einsum("ij,ij->i", rq_last, rq_last)
-        vq = 8.0 * np.pi / qsq
-        wq = vq / (1.0 + vq * qsq * gamma)
-        wcoul0 = np.complex128(np.mean(wq))
+        if analytic_sphere:
+            wcoul0 = np.complex128(vc0_mean / (1.0 + 8.0 * np.pi * gamma))
+        else:
+            wmeans = []
+            for rq in batches:
+                rq_np = np.asarray(rq, dtype=np.float64)
+                qsq = np.einsum("ij,ij->i", rq_np, rq_np)
+                vq = 8.0 * np.pi / qsq
+                wmeans.append(np.mean(vq / (1.0 + vq * qsq * gamma)))
+            wcoul0 = np.complex128(np.mean(wmeans))
         return (jnp.asarray(np.complex128(vc0_mean)),
                 jnp.asarray(wcoul0))
 
@@ -221,27 +310,36 @@ class Bulk3D:
         means = [np.mean(_isotropic_vq_np(rq)) for rq in batches]
         return np.float64(np.mean(means))
 
-    def _screened_means(self, batches, S_carts, extra_chi_rows, *, shared=False):
+    def _screened_means(
+        self, batches, S_carts, extra_chi_rows, *,
+        shared=False, q0sph2: float = 0.0, celvol: float | None = None,
+        n_kpts: int | None = None,
+    ):
         """Anisotropic screened ``w0 = <v / (1 - v (q.S.q + chi_extra(q)))>`` of every row, mean of batch means: [Z].
 
-        ``extra_chi_rows(rq)`` returns every row's ``chi_extra`` [Z, n] on a
-        set of points, or is None. One program per set of points serves all
-        rows. ``shared`` (every process calls, as the head rows' average does):
-        each process evaluates its own share of each batch's points on its
-        device and the shares' sums are gathered once, in process order, so
-        each process gets the same result for 1/P of the work; the metal
-        head's Fermi-surface Lindhard term (velocity atoms x 2^18 points x
-        rows x draws) was 13 s per map, repeated on every rank, at Ni 20^3.
+        When ``q0sph2 > 0`` (``analytic_sphere=True``), integrates the inscribed
+        sphere ``|q| <= sqrt(q0sph2)`` analytically in radius + S^2 quadrature
+        (zero ``1/q^2`` singularity) and averages the Sobol draw strictly outside
+        ``q0sph2``, matching :meth:`_vc0_mean` for exact correlated-sample
+        cancellation in ``W^c(0) = wcoul0 - vc0``.
         """
         S_np = np.ascontiguousarray(
             np.stack([np.asarray(s, dtype=np.complex128) for s in S_carts]))
+        q0sph2_f = float(q0sph2)
+        if q0sph2_f > 0.0:
+            sphere_term = _analytic_sphere_screened_head(
+                S_np, q0sph2=q0sph2_f, celvol=float(celvol), n_kpts=int(n_kpts),
+                extra_chi_rows=extra_chi_rows,
+            )
+        else:
+            sphere_term = 0.0
         if not shared or jax.process_count() == 1:
             means = []
             for rq in batches:
                 extra = None if extra_chi_rows is None else extra_chi_rows(rq)
-                means.append(np.asarray(_screened_rows(rq, S_np, extra),
+                means.append(np.asarray(_screened_rows(rq, S_np, extra, q0sph2_f),
                                         dtype=np.complex128))
-            return np.mean(np.stack(means, axis=0), axis=0)
+            return np.mean(np.stack(means, axis=0), axis=0) + sphere_term
         from jax.experimental import multihost_utils
         rank, ranks = jax.process_index(), jax.process_count()
         sums, counts = [], []
@@ -256,12 +354,12 @@ class Bulk3D:
             live_np = idx < n
             extra = None if extra_chi_rows is None else extra_chi_rows(share_np)
             sums.append(np.asarray(
-                _screened_sums(share_np, S_np, extra, live_np),
+                _screened_sums(share_np, S_np, extra, live_np, q0sph2_f),
                 dtype=np.complex128))
             counts.append(n)
         total = np.asarray(multihost_utils.process_allgather(
             np.stack(sums, axis=0), tiled=False), dtype=np.complex128).sum(axis=0)
-        return np.mean(total / np.asarray(counts, dtype=np.float64)[:, None], axis=0)
+        return np.mean(total / np.asarray(counts, dtype=np.float64)[:, None], axis=0) + sphere_term
 
     def q0_average_screened(
         self, geometry: CoulombGeometry, kgrid, *,
@@ -293,7 +391,17 @@ class Bulk3D:
             nsamples=nsamples, method=method, qmc_reps=qmc_reps,
             analytic_sphere=analytic_sphere,
         )))
-        wcoul0 = self._screened_means(batches, list(S_carts), extra_chi_rows, shared=True)
+        q0sph2 = (
+            minibz_inscribed_sphere_r2(
+                np.asarray(geometry.bvec, dtype=np.float64), kg, is_2d=False)
+            if analytic_sphere else 0.0
+        )
+        wcoul0 = self._screened_means(
+            batches, list(S_carts), extra_chi_rows, shared=True,
+            q0sph2=q0sph2,
+            celvol=float(geometry.cell_volume),
+            n_kpts=int(nkx * nky * nkz),
+        )
         return vc0_mean, list(np.asarray(wcoul0, dtype=np.complex128))
 
     def q0_average_transverse_tensor(

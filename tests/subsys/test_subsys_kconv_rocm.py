@@ -2682,9 +2682,10 @@ def test_bulk3d_compile_count_and_parity(monkeypatch):
     q0_c = np.array([0.001, 0.0, 0.0]) @ geom.bvec
     q0sq = float(q0_c @ q0_c)
     gamma = (1.0 / 11.7 - 1.0) / (8.0 * np.pi)
-    qsq_last = np.sum(batches_np[-1] ** 2, axis=1)
-    vq_last = 8.0 * np.pi / qsq_last
-    ref_wc_e = complex(np.mean(vq_last / (1.0 + vq_last * qsq_last * gamma)))
+    ref_wc_e = complex(np.mean([
+        np.mean((8.0 * np.pi / np.sum(b * b, axis=1)) / (1.0 + 8.0 * np.pi * gamma))
+        for b in batches_np
+    ]))
     assert abs(complex(vc_k) - ref_vc0) / abs(ref_vc0) < 1e-14
     assert abs(complex(wc_k) - ref_wc_k) / abs(ref_wc_k) < 1e-14
     assert abs(complex(vc_e) - ref_vc0) / abs(ref_vc0) < 1e-14
@@ -2717,21 +2718,38 @@ def test_bulk3d_compile_count_and_parity(monkeypatch):
         total = sum(s for _, s in per_rank)
         got_mp = np.mean(total / float(nsamples), axis=0)
         b_ref = batches_sph_np if n_ranks == 3 else batches_np
+        q0sph2 = (
+            minibz_inscribed_sphere_r2(geom.bvec, kgrid, is_2d=False)
+            if n_ranks == 3 else 0.0
+        )
         ref_screened = []
         for S_mat in (S1, S2):
             rm = []
             for b in b_ref:
-                vq = 8.0 * np.pi / np.sum(b * b, axis=1)
+                q2 = np.sum(b * b, axis=1)
+                vq = 8.0 * np.pi / q2
                 qSq = np.einsum("qi,ij,qj->q", b, S_mat, b)
-                rm.append(np.mean(vq / (1.0 - vq * qSq)))
+                terms = vq / (1.0 - vq * qSq)
+                if n_ranks == 3:
+                    terms = np.where(q2 > q0sph2, terms, 0.0)
+                rm.append(np.mean(terms))
             ref_screened.append(complex(np.mean(rm)))
         np.testing.assert_allclose(got_mp, ref_screened, rtol=1e-14, atol=1e-14)
         if n_ranks == 3:
-            q0sph2 = minibz_inscribed_sphere_r2(geom.bvec, kgrid, is_2d=False)
             ref_sph = minibz_average(
                 np.zeros(3), batches_sph_np, kind="bulk_3d",
                 celvol=geom.cell_volume, n_kpts=64, q0sph2=q0sph2, analytic_sphere=True)
             assert abs(per_rank[0][0] - ref_sph) / abs(ref_sph) < 1e-14
+            # Verify full multi-process sphere+outside matches single-process analytic_sphere=True.
+            from vcoul.bulk_3d import _analytic_sphere_screened_head
+            sphere_term = _analytic_sphere_screened_head(
+                np.stack([S1, S2]), q0sph2=q0sph2, celvol=geom.cell_volume, n_kpts=64)
+            monkeypatch.undo()
+            vc_sp, wc_sp = kernel.q0_average_screened(
+                geom, kgrid, S_carts=[S1, S2], nsamples=nsamples, qmc_reps=qmc_reps,
+                analytic_sphere=True)
+            assert abs(complex(vc_sp) - ref_sph) / abs(ref_sph) < 1e-14
+            np.testing.assert_allclose(got_mp + sphere_term, np.asarray(wc_sp), rtol=1e-14, atol=1e-14)
 
     # Restore single-process mocks for 1-proc check + extra_chi_rows check
     monkeypatch.undo()

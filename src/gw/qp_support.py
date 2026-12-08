@@ -304,15 +304,18 @@ def semicore_patches_ev(energy_rel_ev, semicore_kn, near_lo_ev, *, pad_ev=SUPPOR
     intervals that touch merge, so the manifolds are the coarse levels
     separated by global gaps wider than twice the pad.  Each is snapped
     outward to SEMICORE_PATCH_STEP_EV, joined with ``previous`` (a patch only
-    grows) and its top kept SEMICORE_PATCH_EDGE_EV under ``near_lo_ev``.
+    grows) and its top kept below ``near_lo_ev`` with a ``read_halfwidth_ev``
+    buffer whenever the patch's coarse energies allow, so a coarse patch
+    never artificially abuts the near grid by 1 meV.
     How manifolds share Sigma rule windows is the planner's choice
     (``sigma_box_plan.plan_sigma_windows``, the closed-form node law).
     """
     e = np.asarray(energy_rel_ev, float)[np.asarray(semicore_kn, bool)]
     e = np.sort(e[e < float(near_lo_ev)])
     step, pad = SEMICORE_PATCH_STEP_EV, float(pad_ev)
-    spans = [_snap(x - pad, x + pad, step) for x in e] + [
-        (float(p[0]), float(p[1])) for p in (previous or ())]
+    h = read_halfwidth_ev()
+    prev_spans = [(float(p[0]), float(p[1])) for p in (previous or ())]
+    spans = [_snap(x - pad, x + pad, step) for x in e] + prev_spans
     merged = []
     for lo, hi in sorted(spans):
         if merged and lo <= merged[-1][1]:
@@ -320,7 +323,21 @@ def semicore_patches_ev(energy_rel_ev, semicore_kn, near_lo_ev, *, pad_ev=SUPPOR
         else:
             merged.append((lo, hi))
     top = float(near_lo_ev) - SEMICORE_PATCH_EDGE_EV
-    return tuple((lo, min(hi, top), float(SEMICORE_ETA_EV)) for lo, hi in merged if lo < top)
+    guard_top = float(near_lo_ev) - h - SEMICORE_PATCH_EDGE_EV
+    out = []
+    for lo, hi in merged:
+        if lo >= top:
+            continue
+        hi_cap = min(hi, top)
+        if hi_cap > guard_top:
+            e_in = e[(e >= lo) & (e <= hi)]
+            req_hi = max(guard_top, float(e_in[-1]) + h) if e_in.size else guard_top
+            prev_hi = max((p_hi for p_lo, p_hi in prev_spans if p_lo <= hi and p_hi >= lo),
+                          default=-np.inf)
+            hi_cap = min(hi_cap, max(req_hi, prev_hi))
+        if hi_cap > lo:
+            out.append((lo, hi_cap, float(SEMICORE_ETA_EV)))
+    return tuple(out)
 
 
 def _inside_any(e, windows):
@@ -332,16 +349,17 @@ def _inside_any(e, windows):
 
 def semicore_patch_escapes(energy_rel_ev, semicore_kn, near_lo_ev, patches, user_windows=()):
     """Coarse states below the near grid, outside every user window, whose read
-    support [E-h, E+h] leaves the automatic patches.  A patch top that abuts
-    the near grid is open: its stencil reads the near grid."""
+    support [E-h, E+h] leaves the automatic patches.
+
+    A stencil [E-h, E+h] must stay strictly within one uniform-eta patch and
+    never straddle the coarse-to-near broadening jump at ``near_lo_ev``."""
     e = np.asarray(energy_rel_ev, float)
     h = read_halfwidth_ev()
     below = (np.asarray(semicore_kn, bool) & (e < float(near_lo_ev))
              & ~_inside_any(e, user_windows))
     ok = np.zeros(e.shape, bool)
     for lo, hi, _ in patches or ():
-        abuts = float(hi) >= float(near_lo_ev) - 2.0 * SEMICORE_PATCH_EDGE_EV
-        ok |= (e - h >= float(lo)) & ((e + h <= float(hi)) | (abuts & (e <= float(hi))))
+        ok |= (e - h >= float(lo)) & (e + h <= float(hi))
     return below & ~ok
 
 
@@ -405,6 +423,40 @@ def window_labels(omega_ev, windows, eta_ev):
     return eta, group
 
 
+def stencil_eta_uniform(omega_ev, eval_ev, windows, eta_ev, halfwidth_ev=None):
+    """Per evaluation energy, whether its [E-h, E, E+h] interpolation stencil reads one eta.
+
+    Checks every active bracketing grid slot (interpolation weight > 1e-12) at
+    the clamped probes ``E - h``, ``E``, and ``E + h`` so no finite-difference
+    derivative or linear interpolation straddles a broadening jump between a
+    coarse window and the near grid (or between two windows of different eta).
+    """
+    omega = np.asarray(omega_ev, dtype=np.float64).reshape(-1)
+    ev = np.asarray(eval_ev, dtype=np.float64)
+    if omega.size < 2:
+        return np.ones(ev.shape, dtype=bool)
+    h = read_halfwidth_ev() if halfwidth_ev is None else float(halfwidth_ev)
+    grid_eta, _ = window_labels(omega, windows, eta_ev)
+    lo, hi = float(omega[0]), float(omega[-1])
+    probes = (np.clip(ev - h, lo, hi), np.clip(ev, lo, hi), np.clip(ev + h, lo, hi))
+    eta_min = np.full(ev.shape, np.inf, dtype=np.float64)
+    eta_max = np.full(ev.shape, -np.inf, dtype=np.float64)
+    for p in probes:
+        idx_hi = np.clip(np.searchsorted(omega, p, side="left"), 1, omega.size - 1)
+        idx_lo = idx_hi - 1
+        denom = np.where(omega[idx_hi] > omega[idx_lo], omega[idx_hi] - omega[idx_lo], 1.0)
+        w_hi = (p - omega[idx_lo]) / denom
+        use_lo = w_hi < 1.0 - 1.0e-12
+        use_hi = w_hi > 1.0e-12
+        e_lo = grid_eta[idx_lo]
+        e_hi = grid_eta[idx_hi]
+        eta_min = np.where(use_lo, np.minimum(eta_min, e_lo), eta_min)
+        eta_max = np.where(use_lo, np.maximum(eta_max, e_lo), eta_max)
+        eta_min = np.where(use_hi, np.minimum(eta_min, e_hi), eta_min)
+        eta_max = np.where(use_hi, np.maximum(eta_max, e_hi), eta_max)
+    return (eta_max - eta_min) <= 1.0e-9 * np.maximum(1.0, eta_max)
+
+
 def coarse_identities(coarse_class, e_dft_ry, compute_mode):
     """Coarse (semicore) identities: DFT energy below ``meta.coarse_class``'s floor
     on a route that reads the patch (:func:`semicore_patch_route`), a bool mask."""
@@ -438,8 +490,12 @@ def coarse_windows_plan(sigma, energy_rel_ev, semicore_kn, near_lo_ev, held=None
     if held is None:
         patch, event = semicore_patches_ev(energy_rel_ev, auto, near_lo_ev), "plan"
     elif semicore_patch_escapes(energy_rel_ev, semicore, near_lo_ev, held, users).any():
-        patch, event = semicore_patches_ev(
-            energy_rel_ev, auto, near_lo_ev, previous=held), "extend"
+        candidate = semicore_patches_ev(
+            energy_rel_ev, auto, near_lo_ev, previous=held)
+        if candidate == tuple(held):
+            patch, event = held, "hold"
+        else:
+            patch, event = candidate, "extend"
     else:
         patch, event = held, "hold"
     return patch, event, coarse_windows_ev(near_lo_ev, patch, users)
@@ -453,11 +509,25 @@ def oneshot_support_ev(sigma, deck_grid_ev, energy_rel_ev, requested_kn, coarse_
     own eta, so only the coarse states the near grid never reads use one: those
     outside the requested set, which would otherwise take Sigma(omega = 0)
     (``qsgw_utils.sigma_eval_omega``), tens of eV from their own energy.  A
-    requested coarse state keeps its read at the deck eta.
+    requested coarse state keeps its read at the deck eta, and any unrequested
+    coarse state whose [E-h, E+h] read stencil would straddle the near-grid
+    lower edge is absorbed into the near grid so its stencil keeps uniform eta.
     """
-    near, _ = plan_support_ev(sigma, deck_grid_ev, energy_rel_ev, requested_kn)
-    off = np.asarray(coarse_kn, dtype=bool) & ~np.asarray(requested_kn, dtype=bool)
-    if not off.any() and getattr(sigma, "coarse_windows_ev", tuple)():
+    energy = np.asarray(energy_rel_ev, dtype=np.float64)
+    req = np.array(np.broadcast_to(np.asarray(requested_kn, dtype=bool), energy.shape))
+    coarse = np.broadcast_to(np.asarray(coarse_kn, dtype=bool), energy.shape)
+    users = getattr(sigma, "coarse_windows_ev", tuple)()
+    h = read_halfwidth_ev()
+    while True:
+        near, _ = plan_support_ev(sigma, deck_grid_ev, energy, req)
+        off = coarse & ~req
+        straddle = (off & ~_inside_any(energy, users)
+                    & (energy + h > float(near[0]) - SEMICORE_PATCH_EDGE_EV)
+                    & (energy - h < float(near[0])))
+        if not straddle.any():
+            break
+        req |= straddle
+    if not off.any() and users:
         # The deck's lo:hi:eta windows serve coarse reads; a one-shot whose
         # coarse states are all requested reads none, so they are ignored
         # (an SC map still refuses them: sc_iteration._sc_sampled_support).
@@ -466,7 +536,7 @@ def oneshot_support_ev(sigma, deck_grid_ev, energy_rel_ev, requested_kn, coarse_
                       "one-shot (every coarse state is requested); ignored",
                       RuntimeWarning, stacklevel=2)
         return near, ()
-    _, _, windows = coarse_windows_plan(sigma, energy_rel_ev, off, float(near[0]))
+    _, _, windows = coarse_windows_plan(sigma, energy, off, float(near[0]))
     return joined_grid_ev(near, windows), windows
 
 

@@ -1668,6 +1668,10 @@ def build_band_ladder(
         lo = max(b0 + 1, int(round(0.10 * n_dft)), 1)
         fit_window = (min(lo, n_dft - 1), n_dft)
     e0, n0, c, r2 = weyl_ladder_fit(e_mean, *fit_window)
+    if not (np.isfinite(e0) and np.isfinite(n0) and np.isfinite(c) and c > 0.0):
+        raise ValueError(
+            f"build_band_ladder: Weyl continuation requires finite positive slope "
+            f"c > 0, got c = {c} eV (E0 = {e0} eV, n0 = {n0}) over bands {fit_window}")
 
     if estar_window is None:
         estar_window = (max(1, n_dft // 2), n_dft)
@@ -1682,6 +1686,18 @@ def build_band_ladder(
     n_ext = max(0, n_target - n_dft)
     ns_ext = np.arange(n_dft + 1, n_dft + 1 + n_ext, dtype=np.float64)
     e_weyl = e0 + c * (ns_ext + n0) ** (2.0 / 3.0)
+    if n_ext > 0:
+        if not np.isfinite(e_weyl).all() or (
+                n_ext > 1 and not np.all(np.diff(e_weyl) > 0.0)):
+            raise ValueError(
+                f"build_band_ladder: Weyl continuation is not strictly ascending "
+                f"(c = {c} eV, E0 = {e0} eV, n0 = {n0})")
+        e_top_mean = float(e_mean[-1])
+        if float(e_weyl[0]) < e_top_mean:
+            # Keep the k-mean continuation monotonic across finite-shell
+            # steps at the top of the DFT ladder without distorting the
+            # asymptotic Weyl spacing c*((n+n0)^(2/3) - (n_dft+1+n0)^(2/3)).
+            e_weyl = e_weyl + (e_top_mean - float(e_weyl[0]))
 
     return BandLadder(
         e_dft_ev=np.ascontiguousarray(e.T),          # (n_dft, nk)
@@ -1907,9 +1923,19 @@ def fit_band_extrapolation_spectral(
     # Ω's lower bound: every requested state in the model's domain
     # (E_i − Ω < floor) by one grid step, from the current energies.  No
     # state is ever switched to S(N3); the law is continuous in E_i.
-    omega_lo = max(0.0, float(np.max(e)) - floor + SHELL_OMEGA_GRID_EV[2])
+    # Only when unpooled high conduction bands exceed the Ω grid ceiling
+    # (which would collapse the search grid to a single out-of-range point)
+    # fall back to the pooled states' lower bound and locally lift those
+    # high unpooled bands' denominator offset so pooled states stay valid.
+    omega_lo_all = max(0.0, float(np.max(e)) - floor + SHELL_OMEGA_GRID_EV[2])
+    split_unpooled_high = False
     fit = pool
     if fit.any():
+        if omega_lo_all > SHELL_OMEGA_GRID_EV[1] and not bool(fit.all()):
+            omega_lo = max(0.0, float(np.max(e[fit])) - floor + SHELL_OMEGA_GRID_EV[2])
+            split_unpooled_high = True
+        else:
+            omega_lo = omega_lo_all
         beta, omega, rms = _pooled_shell_grid(
             ladder, a1, a2, a3, e[fit], y1[fit], y2[fit], y3[fit],
             omega_lo=omega_lo)
@@ -1920,15 +1946,29 @@ def fit_band_extrapolation_spectral(
     code = np.full(e.size, SHELL_FAIL_NO_FIT, dtype=np.int64)
     if np.isfinite(beta):
         code[:] = SHELL_OK
-        e_ref = float(np.max(e - omega))
-        c = e_ref - e + omega
-        sums = []
-        for lo, hi in ((a1, a3), (a3, ladder.n_target)):
-            de, w = ladder.shell_rule(lo, hi, e_ref)
-            x = (de[None, :] + c[:, None]) / ladder.estar_ev
-            sums.append(np.exp(np.log(w)[None, :]
-                               - beta * np.log(x)).sum(axis=1))
-        r = sums[1] / sums[0]
+
+        def _eval_tail_ratio(e_sub: np.ndarray, om_sub: np.ndarray) -> np.ndarray:
+            e_ref = float(np.max(e_sub - om_sub))
+            c = e_ref - e_sub + om_sub
+            sums = []
+            for lo, hi in ((a1, a3), (a3, ladder.n_target)):
+                de, w = ladder.shell_rule(lo, hi, e_ref)
+                x = (de[None, :] + c[:, None]) / ladder.estar_ev
+                sums.append(np.exp(np.log(w)[None, :]
+                                   - beta * np.log(x)).sum(axis=1))
+            return sums[1] / sums[0]
+
+        if not split_unpooled_high:
+            r[:] = _eval_tail_ratio(e, np.full(e.size, omega))
+        else:
+            e_fit_max = float(np.max(e[fit]))
+            base = e <= e_fit_max
+            if base.any():
+                r[base] = _eval_tail_ratio(e[base], np.full(int(np.count_nonzero(base)), omega))
+            if (~base).any():
+                e_hi = e[~base]
+                om_hi = np.maximum(omega, e_hi - floor + SHELL_OMEGA_GRID_EV[2])
+                r[~base] = _eval_tail_ratio(e_hi, om_hi)
     r = r.reshape(shape)
     code = code.reshape(shape)
 

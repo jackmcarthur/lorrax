@@ -353,7 +353,10 @@ def test_lazy_q_tables_match_literal_and_preserve_view_mutation():
         assert all(name not in vars(sym) for name in lazy)
         assert sym.all_unfolded_qpts.ndim==2
         full = np.asarray(sym.unfolded_kpts)
-        q_reduced = (sym.kvecs_asints/wfn.kgrid if identity else wfn.kpoints)
+        q_reduced = (
+            np.mod(wfn.kpoints - wfn.shift / wfn.kgrid, 1.0)
+            if identity else wfn.kpoints
+        )
         expected_reduced = _literal_map(full,q_reduced)
         expected_full = _literal_map(full,sym.kvecs_asints/wfn.kgrid if identity else full)
         reduced = sym.kq_map
@@ -404,7 +407,10 @@ def test_lazy_q_tables_match_literal_and_preserve_view_mutation():
             frozen = SymMaps(wfn)
         old_full = frozen.unfolded_kpts.copy()
         old_coords = frozen.kvecs_asints.copy()
-        qpoints = old_coords/wfn.kgrid if identity else wfn.kpoints.copy()
+        qpoints = (
+            np.mod(wfn.kpoints - wfn.shift / wfn.kgrid, 1.0)
+            if identity else wfn.kpoints.copy()
+        )
         frozen.unfolded_kpts[:] = 0
         frozen.kvecs_asints[:] = 0
         wfn.kpoints[:] = 0
@@ -648,3 +654,97 @@ def test_complex_factor_prefix_matches_numpy_with_ragged_tail_and_holes():
         np.testing.assert_array_equal(np.asarray(factor_j), factor)
         np.testing.assert_array_equal(np.asarray(pivot_j), pivot)
     print(f'prefix projection normalized maximum error: {worst_scaled_error:.3e}')
+
+
+def test_umklapp_vector_1ulp_boundary_no_truncation():
+    """get_umklapp_vector must round (not truncate) at the 1-ULP BZ boundary."""
+    from symmetry_maps import SymMaps
+
+    wfn = _system(identity=False)
+    sym = SymMaps(wfn)
+    # Time-reversal branch (sym_idx >= len(sym_matrices)):
+    # q_full = (-I) @ (-1 + 1e-15, 0, 0) = (1 - 1e-15, 0, 0).
+    # Truncating (q_inzone - q_full) = (0.0 - (1.0 - 1e-15)) = -0.9999999999999999
+    # via .astype(np.int32) previously returned 0 instead of -1!
+    wfn_boundary = SimpleNamespace(kpoints=np.array([[-1.0 + 1.0e-15, 0.0, 0.0]], dtype=np.float64))
+    sym_krep = -np.eye(3, dtype=np.float64)
+    g_trs = sym.get_umklapp_vector(
+        wfn_boundary, nk=None, sym_idx=len(sym.sym_matrices), kbar_idx=0, sym_krep=sym_krep)
+    np.testing.assert_array_equal(g_trs, np.array([-1, 0, 0], dtype=np.int32))
+    # Also verify consistency when nk selects Gamma (0, 0, 0) on the unfolded grid.
+    nk_gamma = int(np.argmin(np.linalg.norm(sym.unfolded_kpts, axis=1)))
+    g_trs_nk = sym.get_umklapp_vector(
+        wfn_boundary, nk=nk_gamma, sym_idx=len(sym.sym_matrices), kbar_idx=0, sym_krep=sym_krep)
+    np.testing.assert_array_equal(g_trs_nk, np.array([-1, 0, 0], dtype=np.int32))
+
+
+def test_spinor_rotations_clips_q0_overshoot_no_nan(monkeypatch):
+    """get_spinor_rotations must clip 1-ULP |q0| > 1 overshoot without injecting NaN."""
+    from symmetry_maps import SymMaps
+    from symmetry_maps import maps as sym_maps_mod
+
+    wfn = SimpleNamespace(nspinor=2)
+    sym_mats_cart = np.asarray([np.eye(3, dtype=np.float64), -np.eye(3, dtype=np.float64)])
+    orig_sqrt = sym_maps_mod.np.sqrt
+
+    def _overshoot_sqrt(val):
+        res = orig_sqrt(val)
+        # Inject a 2-ULP overshoot on 1 + trace(R_cart) = 4 -> q0 = 1.0 + 2e-16
+        if np.ndim(val) == 0 and np.isclose(float(val), 4.0, rtol=0.0, atol=1e-12):
+            return 2.0 * (1.0 + 2.0e-16)
+        return res
+
+    monkeypatch.setattr(sym_maps_mod.np, "sqrt", _overshoot_sqrt)
+    U = SymMaps.get_spinor_rotations(wfn, sym_mats_cart)
+    assert U.shape == (2, 2, 2)
+    assert np.isfinite(U).all()
+    for isym in range(2):
+        np.testing.assert_allclose(U[isym] @ U[isym].conj().T, np.eye(2), atol=1e-14)
+
+
+def test_nosym_scrambled_kpoints_canonicalized_to_c_order():
+    """Scrambled nosym (ntran == 1) WFNs must canonicalize to C-order k-points."""
+    from symmetry_maps import SymMaps
+    from symmetry_maps.maps import q_negation_index
+
+    grid = np.asarray([3, 2, 4])
+    n_tot = int(np.prod(grid))
+    c_ints = np.indices(tuple(grid)).reshape(3, -1).T
+    perm = np.random.default_rng(2026).permutation(n_tot)
+    scrambled_ints = c_ints[perm]
+    wfn = SimpleNamespace(
+        kgrid=grid,
+        shift=np.zeros(3),
+        kpoints=scrambled_ints / grid,
+        nkpts=n_tot,
+        ntran=1,
+        sym_matrices=np.eye(3, dtype=np.int32)[None],
+        translations=np.zeros((1, 3)),
+        trs_holds=True,
+        avec=np.eye(3),
+        bvec=np.eye(3),
+        nspinor=1,
+    )
+    sym = SymMaps(wfn)
+    # Canonical unfolded grid is strictly C-order (ix*nky + iy)*nkz + iz.
+    np.testing.assert_array_equal(sym.kvecs_asints, c_ints)
+    np.testing.assert_allclose(sym.unfolded_kpts, c_ints / grid, atol=1e-14)
+    # irr_idx_k maps canonical full-BZ index -> stored WFN row, inverse of kirr_fullids.
+    np.testing.assert_allclose(wfn.kpoints[sym.irr_idx_k], sym.unfolded_kpts, atol=1e-14)
+    np.testing.assert_array_equal(sym.irr_idx_k[sym.kirr_fullids], np.arange(n_tot))
+    np.testing.assert_array_equal(sym.kirr_fullids[sym.irr_idx_k], np.arange(n_tot))
+    # q -> -q and k + q maps remain exact on the canonical C-order grid.
+    q_neg = q_negation_index(grid)
+    for iq in range(n_tot):
+        q_sum = sym.unfolded_kpts[iq] + sym.unfolded_kpts[q_neg[iq]]
+        np.testing.assert_allclose(q_sum - np.rint(q_sum), 0.0, atol=1e-13)
+    # kq_map columns follow stored wfn.kpoints order; kqfull_map columns follow canonical C-order.
+    kq_red = sym.kq_map
+    kq_full = sym.kqfull_map
+    for iq in (0, 5, n_tot - 1):
+        for ik in range(n_tot):
+            diff_red = sym.unfolded_kpts[ik] - wfn.kpoints[iq] - sym.unfolded_kpts[kq_red[ik, iq]]
+            np.testing.assert_allclose(diff_red - np.rint(diff_red), 0.0, atol=1e-13)
+            diff_full = sym.unfolded_kpts[ik] - sym.unfolded_kpts[iq] - sym.unfolded_kpts[kq_full[ik, iq]]
+            np.testing.assert_allclose(diff_full - np.rint(diff_full), 0.0, atol=1e-13)
+    np.testing.assert_array_equal(kq_red, kq_full[:, sym.kirr_fullids])

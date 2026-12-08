@@ -217,9 +217,12 @@ class Slab2D:
         """
         del nsamples, method, qmc_reps
         if static_kappa2 is not None:
-            raise NotImplementedError(
-                "static_kappa2 is the 3D Thomas-Fermi model; the 2D metallic "
-                "q->0 form requires its separate |q| kernel")
+            raise ValueError(
+                "GATE slab_q0_metallic_unsupported: static_kappa2 is the 3D "
+                "Thomas-Fermi model; the 2D metallic q->0 head requires its "
+                "separate |q| kernel.  Fix: run a 2D slab only on gapped "
+                "systems (or use sys_dim=3 for bulk metals).  "
+                "doc: docs/services/vcoul.md.")
         if rule != Q0_RULE_EXACT:
             raise ValueError(
                 "GATE slab_q0_rule_unknown: the slab q->0 cell average has "
@@ -257,9 +260,12 @@ class Slab2D:
         """
         del nsamples, method, qmc_reps
         if extra_chi_rows is not None:
-            raise NotImplementedError(
-                "extra_chi_rows (the metallic finite-q intraband response) is "
-                "defined for the 3D bulk head only")
+            raise ValueError(
+                "GATE slab_q0_metallic_unsupported: extra_chi_rows (the "
+                "metallic finite-q intraband response) is defined for the 3D "
+                "bulk head only; the 2D metallic q->0 head is unsupported.  "
+                "Fix: run a 2D slab only on gapped systems (or use sys_dim=3 "
+                "for bulk metals).  doc: docs/services/vcoul.md.")
         if rule != Q0_RULE_EXACT:
             raise ValueError(
                 "GATE slab_q0_rule_unknown: the slab q->0 cell average has "

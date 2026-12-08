@@ -60,13 +60,14 @@ def project_ordered_round(
                 ((face_rows(mesh, (i,))(face), poles[i : i + 1], active[i : i + 1]), r)
                 for i, r in enumerate(info)
             ]
-    from common.collectives import device_put_process_local
+    from common.collectives import device_put_process_local, device_put_process_local_cached
     face = model[0] if is_face(model[0]) else batch_to_face(mesh)(model[0])
+    poles_rep = device_put_process_local(model[1], rep)
     width = column_extent(window.target)
     result = []
     for slot, (q, count) in enumerate(zip(ids, counts, strict=True)):
         b = face_rows(mesh, (slot,))(face)
-        p = device_put_process_local(model[1], rep)[slot : slot + 1]
+        p = poles_rep[slot : slot + 1]
 
         def admit(executable, arrays):
             previous = tuple(a for child, _ in result for a in child)
@@ -89,7 +90,7 @@ def project_ordered_round(
             raise ValueError(
                 f"ordered_optical q={q}: {keep} active poles exceed the common capacity {window.target}"
             )
-        active = device_put_process_local(np.arange(width)[None] < keep, rep)
+        active = device_put_process_local_cached(np.arange(width)[None] < keep, rep)
         # The source carrier of a checked small parent can itself be narrower than the final capacity.
         # Only the logical active prefix survives a replay, even if a parent had nonzero padding.
         take = min(keep, width)

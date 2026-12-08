@@ -602,7 +602,7 @@ def _sample_q0_minibz_qpoints(
     """The one q=0 sampler policy shared by CC, TT, and packed C⊕T."""
     return sample_minibz_qpoints(
         geometry, kgrid, nsamples=nsamples, method=method,
-        qmc_reps=qmc_reps, nmax=3 if analytic_sphere else 1,
+        qmc_reps=qmc_reps, nmax=3,
         is_2d=is_2d, stream_reps=stream_reps)
 
 
@@ -618,10 +618,10 @@ def minibz_inscribed_sphere_r2(bvec, kgrid, *, is_2d: bool = False) -> float:
     """
     bvec = np.asarray(bvec, dtype=np.float64)
     nk = np.asarray([int(s) for s in kgrid], dtype=np.float64)
-    rng3 = range(0, 1) if is_2d else range(-2, 3)
+    rng3 = range(0, 1) if is_2d else range(-3, 4)
     best = np.inf
-    for i in range(-2, 3):
-        for j in range(-2, 3):
+    for i in range(-3, 4):
+        for j in range(-3, 4):
             for k in rng3:
                 if i == 0 and j == 0 and k == 0:
                     continue

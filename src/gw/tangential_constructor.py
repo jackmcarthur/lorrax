@@ -297,8 +297,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                 side=conservative_side, nq=nq, ordered=ordered,
                 carrier=face_carrier, infinity_width=infinity_cap,
                 held=retained_bound,
-                selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces),
-                max_width=1 if ordered_tail else None)
+                selection=dict(sample_batch=len(dense_fit), selection_faces=selection_faces))
             # Keep face_room populated for any face tail-projection eigenplans (common_tail).
             selected = execution_receipt['face_batch']['selection']
             prior_bound = int(execution_receipt['face_batch']['prior_output_bound_per_rank'])
@@ -846,8 +845,8 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         if count == 0:
                             raise ValueError(f'ordered_optical q={q}: no positive poles remain within the physical support')
                         if count < before:
-                            from common.collectives import device_put_process_local
-                            args = (*child, device_put_process_local(np.int32(count), NamedSharding(mesh_xy, P())))
+                            from common.collectives import device_put_process_local_cached
+                            args = (*child, device_put_process_local_cached(np.int32(count), NamedSharding(mesh_xy, P())))
                             program = compiled_for(mask_tail(mesh_xy), args)
                             budget.live((*round_model, *(a for other, _ in children for a in other), *args))
                             price_round(program, mesh_xy, ledger.price(ledger.entries[-1]))

@@ -1831,6 +1831,19 @@ def plan_sigma_windows(
     coarse_eps = max(tolerance, SEMICORE_EPS)
     omega_grp = (np.full(omega_grid.shape, -1, np.int64) if omega_group is None
                  else np.asarray(omega_group, dtype=np.int64).reshape(-1))
+    if omega_grp.shape != omega_grid.shape:
+        raise ValueError("omega_group must have one group index per frequency")
+    if omega_eta is not None:
+        near_samples = omega_grp < 0
+        if near_samples.any() and not np.allclose(
+                omega_eta[near_samples], eta, rtol=1.0e-9, atol=1.0e-12):
+            raise ValueError(
+                "omega_eta_ry on near-grid samples (omega_group < 0) must match eta_ry")
+        for g in np.unique(omega_grp[omega_grp >= 0]):
+            vals = omega_eta[omega_grp == int(g)]
+            if not np.allclose(vals, vals[0], rtol=1.0e-9, atol=1.0e-12):
+                raise ValueError(
+                    f"omega_eta_ry must be uniform within coarse omega_group {int(g)}")
     fixed = tuple(bool(x) for x in (group_fixed or ()))
     split_reports = []
     class_changed = (

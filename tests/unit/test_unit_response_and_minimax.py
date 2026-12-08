@@ -1545,6 +1545,104 @@ def test_cuda_lhs_compiler_options_and_traced_panel_matmul():
     assert float(np.max(np.abs(np.asarray(jax.device_get(C2)) - (A_np @ B_np)))) < 1e-13
 
 
+def test_minimax_deterministic_host_finalization_and_rcond_continuity():
+    """Nonzero-error pencil sources must finalize via deterministic CPU host_pencils
+    and _project must handle ill-conditioned upper-triangular R without a cliff."""
+    from minimax import complex_response as cr
+
+    # 1. _resolved returns False for any nonzero sigma_error (even 1e-16), True only at 0.0.
+    s_test = np.geomspace(1.0, 1.0e-12, 20)
+    assert not cr._resolved(SimpleNamespace(sigma_error=8.0 * np.finfo(float).eps), s_test, 10)
+    assert not cr._resolved(SimpleNamespace(sigma_error=1.0e-30), s_test, 10)
+    assert cr._resolved(SimpleNamespace(sigma_error=0.0), s_test, 10)
+
+    # 2. Two noisy GPU-like pencil sources produce bit-identical times and coefficient mass
+    #    matching deterministic host_pencils.
+    z = np.array([0.64 + 0.19j, 0.85 + 0.22j])
+    poles = cr._poles(z)
+    ref_times, ref_fits = cr._shared_times(0.4, 2.0, poles, tol=1.0e-5, capacity=48)
+    assert ref_times is not None
+
+    class _NoisyPencil:
+        sigma_error = 8.0 * np.finfo(float).eps
+
+        def __init__(self, seed):
+            self._rng = np.random.default_rng(seed)
+
+        def __call__(self, zps, size, columns, steps):
+            for s, shift in cr.host_pencils(zps, size, columns, steps, rank=48):
+                noise_s = s * (1.0 + 1.0e-12 * self._rng.standard_normal(s.shape))
+                noise_sh = shift + 1.0e-12 * (
+                    self._rng.standard_normal(shift.shape)
+                    + 1j * self._rng.standard_normal(shift.shape))
+                yield noise_s, noise_sh
+
+    t1, f1 = cr._shared_times(0.4, 2.0, poles, tol=1.0e-5, pencil=_NoisyPencil(1), capacity=48)
+    t2, f2 = cr._shared_times(0.4, 2.0, poles, tol=1.0e-5, pencil=_NoisyPencil(2), capacity=48)
+    np.testing.assert_array_equal(t1, ref_times)
+    np.testing.assert_array_equal(t2, ref_times)
+    for fa, fb, fr in zip(f1, f2, ref_fits):
+        np.testing.assert_array_equal(fa[2], fr[2])
+        np.testing.assert_array_equal(fb[2], fr[2])
+
+    # 3. _project stays smooth and finite when candidate times are nearly collinear
+    #    (rcond crosses 1e-9 into gelsd fallback).
+    times_near_dup = np.concatenate([ref_times, ref_times[:1] * (1.0 + 1.0e-10)])
+    proj = cr._project(0.4, 2.0, poles[0], times_near_dup)
+    assert proj is not None
+    assert np.isfinite(proj[0]).all() and np.isfinite(proj[1]).all() and np.isfinite(proj[2]).all()
+    assert float(proj[1][0]) < 1.0e-4
+
+
+def test_rsvd_cert_width_odd_cap_and_multiplet_extension():
+    """_rsvd_cert_width must cover full cap for odd caps (e.g. cap=69, ell=103) and
+    certify multiplet extensions cleanly."""
+    from gw import tangential_directions as td
+
+    # Exact bijection k_cert == cap for every cap in 1..200 (including odd cap=69).
+    for cap in range(1, 201):
+        ell = cap + max(32, cap // 2)
+        assert td._rsvd_cert_width(ell) == cap, f"cap={cap}, ell={ell}"
+    assert td._rsvd_cert_width(103) == 69
+    assert td._rsvd_cert_width(101) == 67
+
+    # Direct verification on an odd cap=69 (N=256 > 2*ell) with a degenerate pair straddling cap
+    # in BOTH batch mode (ell=103 exact) and face mode (ell=104 padded to mesh LCM).
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    import distrib_la
+    from unittest.mock import patch
+
+    mesh = _mesh()
+    batch_sh = NamedSharding(mesh, P(("x", "y"), None, None))
+    face_sh = NamedSharding(mesh, P(None, "x", "y"))
+    rng = np.random.default_rng(769)
+    n, cap = 256, 69
+    u, _ = np.linalg.qr(rng.standard_normal((n, n)) + 1j * rng.standard_normal((n, n)))
+    # Place a degenerate doublet at indices 68 and 69 (straddling cap=69) above cutoff,
+    # followed by a sharp drop so randomized SVD must certify k_cert >= 69 without fallback.
+    s = np.concatenate([
+        np.geomspace(1.0, 2.0e-3, cap - 1),
+        np.array([1.0e-3, 1.0e-3 * (1.0 - 1.0e-11)]),
+        np.geomspace(1.0e-6, 1.0e-10, n - cap - 1),
+    ])
+    W_np = np.broadcast_to(((u * s[None, :]) @ u.T)[None, :, :], (4, n, n)).copy()
+    ep = distrib_la.plan("eigh", mesh, n=n, backend="off")
+    with patch.object(distrib_la, "right_singular_vectors", side_effect=AssertionError("Unexpected fallback!")):
+        for sh, r_rows in ((batch_sh, 4), (face_sh, None)):
+            Q, S = td._randomized_right_singular_vectors(
+                jax.device_put(jnp.asarray(W_np), sh), 1.0e-4,
+                eigh_plan=ep, column_extent=lambda c: n, multiplet_tol=1.0e-6,
+                real_rows=r_rows, max_rank=cap)
+            # Doublet straddling cap=69 is kept intact (rank 70, both members within 1e-11 of 1e-3).
+            assert len(S[0]) == cap + 1
+            assert float(np.max(np.abs(S[0] - s[:cap + 1]))) < 1.0e-11
+            Q_h = np.asarray(jax.device_get(Q))[0, :, :cap + 1]
+            V_true = u[:, :cap + 1].conj()
+            assert float(np.linalg.norm(Q_h @ Q_h.conj().T - V_true @ V_true.conj().T)) < 1.0e-11
+
+
 # ==========================================================================
 # Subprocess / CLI entry points
 # ==========================================================================

@@ -760,9 +760,9 @@ _RSVD_SEED = 20261203
 def _rsvd_cert_width(ell: int) -> int:
     """Upper bound on the requested cap implied by ``ell = cap + max(32, cap // 2)``."""
     ell = int(ell)
-    if ell > 34:
-        return max(1, min(ell - 32, (2 * ell) // 3))
-    return max(1, min(ell - 1, (2 * ell) // 3))
+    if ell > 32:
+        return max(1, min(ell - 32, (2 * ell + 1) // 3))
+    return max(1, min(ell - 1, (2 * ell + 1) // 3))
 
 
 def _close_rsvd_cut(row, count, multiplet_tol):
@@ -781,17 +781,18 @@ def _rsvd_max_extra(n: int, ell: int) -> int:
     ))
 
 
-def _rsvd_certify_residuals(s_cur, res_col, *, n: int, ell: int, k_cert: int, live=None):
-    """Per-row rSVD residual certification with backward IEEE-754 rounding floor.
+def _rsvd_certify_residuals(
+    s_cur, res_col, *, n: int, ell: int, k_cert: int, live=None, roundoff_floor: float = 0.0,
+):
+    """Per-row rSVD right-singular residual certification for Takagi closure.
 
-    Adding ``32 * sqrt(n) * eps * s_max`` to the column tolerance prevents chasing
-    sub-epsilon rounding noise on small singular values (e.g. ``s_j ~ 1e-4 * s_0`` at
-    ``n = 4512``) while preserving ``< 1e-12`` subspace accuracy and Takagi closure.
+    Certifies ``||W^H u_j - s_j v_j||_2 <= 1e-13 * max(s_j, 1e-5 * s_max) + roundoff_floor * s_max``
+    across the kept cap, any boundary multiplet, and the guard column so complex-symmetric
+    conjugate-port closure (``span(W V) = span(conj(V))``) survives reduction.
     Returns ``(ok, worst_ratio, rho)``.
     """
+    del n
     tiny = float(np.finfo(np.float64).tiny)
-    eps = float(np.finfo(np.float64).eps)
-    roundoff_floor = 32.0 * math.sqrt(float(n)) * eps
     idx = jnp.arange(ell)[None, :]
     s_max = jnp.max(s_cur, axis=-1, keepdims=True)
     ref_s = s_cur[:, k_cert - 1:k_cert]
@@ -801,7 +802,11 @@ def _rsvd_certify_residuals(s_cur, res_col, *, n: int, ell: int, k_cert: int, li
     last_mult = jnp.max(jnp.where(near_cut, idx, k_cert - 1), axis=-1, keepdims=True)
     guard_end = jnp.minimum(ell - 1, last_mult + 1)
     req = (idx <= guard_end) & ((s_cur > 1e-4 * s_max) | (idx == 0))
-    tol_col = jnp.maximum(_RSVD_RESIDUAL_TOL * s_cur + roundoff_floor * s_max, tiny)
+    s_floor = jnp.maximum(1e-5 * s_max, tiny)
+    tol_col = jnp.maximum(
+        _RSVD_RESIDUAL_TOL * jnp.maximum(s_cur, s_floor) + float(roundoff_floor) * s_max,
+        tiny,
+    )
     worst_ratio = jnp.max(jnp.where(req, res_col / tol_col, 0.0), axis=-1)
     ok = (s_max[:, 0] <= 0.0) | (jnp.isfinite(worst_ratio) & (worst_ratio <= 1.0))
     if live is not None:
@@ -817,13 +822,13 @@ def _rsvd_certify_residuals(s_cur, res_col, *, n: int, ell: int, k_cert: int, li
 
 
 def _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra: int):
-    """True when another subspace-iteration chunk can plausibly certify remaining rows."""
+    """True when another subspace-iteration chunk can plausibly certify at least one unconverged row."""
     rem_steps = jnp.maximum(0, (max_extra - rnd) * _RSVD_EXTRA_CHUNK).astype(jnp.float64)
-    can_reach = ok | (
+    can_reach = (~ok) & (
         jnp.isfinite(worst_ratio)
         & (worst_ratio * jnp.power(jnp.maximum(rho, 1e-30), rem_steps) <= 100.0)
     )
-    return (~jnp.all(ok)) & jnp.all(can_reach) & (rnd < max_extra)
+    return jnp.any(can_reach) & (rnd < max_extra)
 
 
 @lru_cache(maxsize=32)
@@ -846,7 +851,7 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
     out_v = NamedSharding(mesh, batch)
     n_iters = max(0, int(n_power) - 1)
     k_cert = _rsvd_cert_width(ell)
-    max_extra = _rsvd_max_extra(n, ell)
+    max_extra = _RSVD_MAX_EXTRA_ROUNDS
 
     def _local(w_loc, real_rows):
         local_b = int(w_loc.shape[0])
@@ -875,22 +880,23 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             w_d, evec_d = distrib_la.eigh_local(dil)
             s_cur = jnp.where(live[:, None], jnp.maximum(w_d[:, ::-1][:, :ell], 0.0), 0.0)
             top_d = sqrt2 * evec_d[:, :, ::-1][:, :, :ell]
-            # Reuse wh_q = W^H @ q_u both for certification (wh_u = wh_q @ top_u)
-            # and as the first free power step if an extra round is needed.
-            wh_q = jnp.matmul(wh, q_u)
-            wh_u = jnp.matmul(wh_q, top_d[:, :ell, :])
+            # Multiply W^H @ (Q_u @ top_u) rather than (W^H @ Q_u) @ top_u to avoid
+            # O(s_0) -> O(s_j) cancellation on small singular modes; span(wh_u) ==
+            # span(W^H Q_u) since top_u is unitary, so wh_u still gives a free step.
+            u_rot = jnp.matmul(q_u, top_d[:, :ell, :])
+            wh_u = jnp.matmul(wh, u_rot)
             v_rot = jnp.matmul(v_cur, top_d[:, ell:, :])
             res_col = jnp.linalg.norm(wh_u - v_rot * s_cur[:, None, :], axis=-2)
             ok, worst_ratio, rho = _rsvd_certify_residuals(
                 s_cur, res_col, n=n, ell=ell, k_cert=k_cert, live=live)
-            return wh_q, s_cur, v_rot, ok, worst_ratio, rho
+            return wh_u, s_cur, v_rot, ok, worst_ratio, rho
 
         v_start = jax.lax.fori_loop(0, n_iters, _power_step, v_init) if n_iters > 0 else v_init
         wh_q0, s0, v_rot0, ok0, ratio0, rho0 = _extract_and_certify(v_start)
 
         def _need_more(carry):
-            _, _, _, ok, worst_ratio, rho, rnd = carry
-            return _rsvd_need_more(ok, worst_ratio, rho, rnd, max_extra)
+            _, _, _, ok, _, _, rnd = carry
+            return (~jnp.all(ok)) & (rnd < max_extra)
 
         def _extra_round(carry):
             wh_q_cur, _, _, _, _, _, rnd = carry
@@ -912,8 +918,12 @@ def _rsvd_batch_kernel_impl(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_S
             gram = 0.5 * (gram + jnp.conj(jnp.swapaxes(gram, -1, -2)))
             gram_safe = jnp.where(ok_fin[:, None, None], eye_n[None], gram)
             lam_fb, evec_fb = distrib_la.eigh_local(gram_safe)
-            s_fb = jnp.sqrt(jnp.maximum(lam_fb[:, ::-1][:, :ell], 0.0))
-            v_fb = evec_fb[:, :, ::-1][:, :, :ell]
+            v_fb0 = evec_fb[:, :, ::-1][:, :, :ell]
+            # Refine W^H W eigenvectors via one subspace step + Jordan-Wielandt
+            # dilation so condition-number squaring O(eps * kappa^2) drops back to
+            # O(eps * kappa) and Takagi conjugate-port closure holds on fallback too.
+            v_ref_in = _power_step(0, v_fb0)
+            _, s_fb, v_fb, _, _, _ = _extract_and_certify(v_ref_in)
             return (
                 jnp.where(ok_fin[:, None], s_loc, s_fb),
                 jnp.where(ok_fin[:, None, None], v_loc, v_fb),
@@ -1037,7 +1047,7 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
             y = mm(y, t_face)
         return y
 
-    max_extra = _rsvd_max_extra(n, ell)
+    max_extra = _RSVD_MAX_EXTRA_ROUNDS
     sqrt2 = jnp.asarray(math.sqrt(2.0), dtype=jnp.float64)
 
     def _agree_bool(flag):
@@ -1078,8 +1088,8 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
             top_v_face = shard_map(
                 _tile_small, mesh=mesh, in_specs=(P(),),
                 out_specs=P(None, "x", "y"), check_vma=False)(top_d[:, ell:, :])
-            wh_q = mm(w, q_u, transa="C")
-            wh_u = mm(wh_q, top_u_face)
+            u_rot = mm(q_u, top_u_face)
+            wh_u = mm(w, u_rot, transa="C")
             v_right = mm(v_cur, top_v_face)
             v_scaled = shard_map(
                 _scale_face_cols, mesh=mesh, in_specs=(P(None, "x", "y"), P()),
@@ -1088,8 +1098,10 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
                 _col_norms_face, mesh=mesh, in_specs=(P(None, "x", "y"),),
                 out_specs=P(), check_vma=False)(wh_u - v_scaled)
             ok, worst_ratio, rho = _rsvd_certify_residuals(
-                s, res_col, n=n, ell=ell, k_cert=k_cert)
-            return wh_q, s, v_right, ok, worst_ratio, rho
+                s, res_col, n=n, ell=ell, k_cert=k_cert,
+                roundoff_floor=16.0 * float(np.finfo(np.float64).eps),
+            )
+            return wh_u, s, v_right, ok, worst_ratio, rho
 
         v_init = _ortho(omega)
         v = jax.lax.fori_loop(0, max(0, int(n_power) - 1), _power_step, v_init) if int(n_power) > 1 else v_init

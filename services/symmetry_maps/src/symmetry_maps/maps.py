@@ -2576,11 +2576,17 @@ class SymMaps:
 
     def _build_kq_map(self, *, reduced):
         if self._q_map_identity:
-            # Preserve the identity branch's integer-difference convention,
-            # including shifted grids and arbitrary stored full-row order.
+            # Preserve the unified SymMaps contract: kq_map[:, iq_red] indexes
+            # stored WFN order (unshifted integer coords of wfn.kpoints[iq_red]),
+            # while kqfull_map[:, iq_full] indexes canonical C-order unfolded_kpts.
             lookup = _integer_grid_lookup(self._q_map_integer_coords, self._q_map_grid)
+            q_coords = (
+                self._q_map_reduced_integer_coords
+                if reduced and getattr(self, "_q_map_reduced_integer_coords", None) is not None
+                else self._q_map_integer_coords
+            )
             return _integer_kminusq_index_map(
-                self._q_map_integer_coords, self._q_map_integer_coords, self._q_map_grid, lookup)
+                self._q_map_integer_coords, q_coords, self._q_map_grid, lookup)
         qpts = self._q_map_reduced_points if reduced else self._q_map_full_points
         return self._get_kminusq_index_map(
             self._q_map_full_points, qpts,
@@ -2800,18 +2806,48 @@ class SymMaps:
             self._sym_row_ids_search]
         self.translations = np.zeros((1, 3), dtype=np.float64)
 
-        # In no-symmetry case, unfolded grid equals irreducible grid
-        self.unfolded_kpts = np.asarray(wfn.kpoints, dtype=float)
+        # Canonicalize the full-BZ grid to C-order (ix*nky + iy)*nkz + iz,
+        # matching the general (_initialize_k_maps / _initialize_q_maps) branch,
+        # so downstream k-FFTs and q -> -q maps always see a canonical mesh
+        # even when a nosym WFN stores k-points in a non-C-order sequence.
+        kgrid = np.asarray(wfn.kgrid, dtype=np.int32)
+        shift = np.asarray(getattr(wfn, "shift", (0.0, 0.0, 0.0)), dtype=np.float64)
+        shift_frac = shift / kgrid.astype(np.float64)
+        self.unfolded_kpts = self._generate_uniform_full_kpoints(wfn)
+        kx_i, ky_i, kz_i = np.meshgrid(
+            np.arange(int(kgrid[0]), dtype=np.int32),
+            np.arange(int(kgrid[1]), dtype=np.int32),
+            np.arange(int(kgrid[2]), dtype=np.int32),
+            indexing='ij',
+        )
+        self.kvecs_asints = np.stack(
+            [kx_i.ravel(), ky_i.ravel(), kz_i.ravel()], axis=1
+        ).astype(np.int32, copy=False)
 
-        # Maps: each full k maps to itself; only identity symmetry
-        self.irr_idx_k = np.arange(self.unfolded_kpts.shape[0], dtype=np.int32)
+        stored_kpts = np.asarray(wfn.kpoints, dtype=np.float64)
+        stored_wrapped = np.mod(stored_kpts - shift_frac[None, :], 1.0)
+        stored_ints = np.mod(
+            np.rint(stored_wrapped * kgrid[None, :]).astype(np.int32),
+            kgrid[None, :],
+        )
+        stored_lookup = _integer_grid_lookup(stored_ints, kgrid)
+        if stored_lookup is None:
+            raise ValueError('identity k-grid is not a complete integer grid')
+
+        # Maps: irr_idx_k[i_full] = stored WFN row index matching canonical
+        # full-BZ row i_full; kirr_fullids[i_stored] = canonical full-BZ row
+        # matching wfn.kpoints[i_stored]; only identity symmetry.
+        self.irr_idx_k = stored_lookup.astype(np.int32, copy=False)
         self.sym_idx_k = np.zeros(self.unfolded_kpts.shape[0], dtype=np.int32)
 
         self.nk_tot = int(self.unfolded_kpts.shape[0])
         self.nk_red = int(getattr(wfn, 'nkpts', self.nk_tot))
 
-        # kirr_fullids: identity mapping
-        self.kirr_fullids = np.arange(self.nk_red, dtype=np.int32)
+        self.kirr_fullids = (
+            (stored_ints[:, 0].astype(np.int64) * int(kgrid[1])
+             + stored_ints[:, 1].astype(np.int64)) * int(kgrid[2])
+            + stored_ints[:, 2].astype(np.int64)
+        ).astype(np.int32, copy=False)
 
         # Rotation matrices and spinor (identity)
         self.R_grid = np.eye(3, dtype=np.int32)[None, :, :]
@@ -2826,24 +2862,13 @@ class SymMaps:
         self.R_cart = np.concatenate(
             [_R_identity, -_R_identity], axis=0)
         self.U_spinor = np.eye(2, dtype=complex)[None, :, :]
-        # Build direct integer-grid lookup for the identity/no-symmetry case.
-        kgrid = np.asarray(wfn.kgrid, dtype=np.int32)
-        shift = np.asarray(getattr(wfn, "shift", (0.0, 0.0, 0.0)), dtype=np.float64)
-        shift_frac = shift / kgrid.astype(np.float64)
-        kpts_wrapped = np.mod(self.unfolded_kpts - shift_frac[None, :], 1.0)
-        self.kvecs_asints = np.mod(
-            np.rint(kpts_wrapped * kgrid[None, :]).astype(np.int32),
-            kgrid[None, :],
-        )
 
-        lookup = _integer_grid_lookup(self.kvecs_asints, kgrid)
-        if lookup is None:
-            raise ValueError('identity k-grid is not a complete integer grid')
         self._q_map_grid = kgrid.copy()
         self._q_map_identity = True
         self._q_map_reduced_points = None
         self._q_map_full_points = self.unfolded_kpts.copy()
         self._q_map_integer_coords = self.kvecs_asints.copy()
+        self._q_map_reduced_integer_coords = stored_ints.copy()
 
         # Integer q enumerations for k' - k outside the first BZ.
         self.all_unfolded_qpts, _ = _unwrapped_grid_q_tables(
@@ -3051,13 +3076,14 @@ class SymMaps:
 
     def _generate_uniform_full_kpoints(self, wfn):
         """Return the full uniform crystal-coordinate k-grid implied by the WFN metadata."""
+        shift = np.asarray(getattr(wfn, "shift", (0.0, 0.0, 0.0)), dtype=np.float64)
         kx = np.linspace(0, 1, wfn.kgrid[0], endpoint=False)
         ky = np.linspace(0, 1, wfn.kgrid[1], endpoint=False)
         kz = np.linspace(0, 1, wfn.kgrid[2], endpoint=False)
 
-        kx += wfn.shift[0] / wfn.kgrid[0]
-        ky += wfn.shift[1] / wfn.kgrid[1]
-        kz += wfn.shift[2] / wfn.kgrid[2]
+        kx += shift[0] / wfn.kgrid[0]
+        ky += shift[1] / wfn.kgrid[1]
+        kz += shift[2] / wfn.kgrid[2]
 
         kpts_mesh = np.meshgrid(kx, ky, kz, indexing='ij')
         return self._wrap_to_bz(np.stack([k.flatten() for k in kpts_mesh]).T)
@@ -3359,12 +3385,13 @@ class SymMaps:
             
             # Quaternion components
             q0, q1, q2, q3 = q
-            
+            q0 = float(np.clip(q0, -1.0, 1.0))
+
             # Compute the angle
             theta = 2 * np.arccos(q0)
-            
+
             # Handle axis calculation
-            sin_theta_over_2 = np.sqrt(1 - q0**2)
+            sin_theta_over_2 = np.sqrt(max(0.0, 1.0 - q0**2))
             if sin_theta_over_2 < 1e-8 or np.isclose(theta, 0) or np.isclose(theta, 2 * np.pi):
                 theta = 0.0
                 n = np.array([1.0, 0.0, 0.0])
@@ -3448,9 +3475,19 @@ class SymMaps:
         """Return BGW's kg0 for the selected full-zone k-point; see docs/architecture/symmetry_register.md."""
         if sym_idx >= len(self.sym_matrices):
             q_full = np.asarray(sym_krep @ wfn.kpoints[kbar_idx], dtype=np.float64)
-            q_inzone = q_full % 1.0
+            unfolded = getattr(self, "unfolded_kpts", None)
+            if unfolded is not None and nk is not None and 0 <= int(nk) < len(unfolded):
+                k_full = np.asarray(unfolded[nk], dtype=np.float64)
+                kg0 = np.rint(k_full - q_full).astype(np.int32)
+                if not np.allclose(q_full + kg0, k_full, atol=1e-6):
+                    raise ValueError(
+                        f"Failed to determine symmetry umklapp for nk={nk}: "
+                        f"k_full={k_full}, S*kbar={q_full}, kg0={kg0}"
+                    )
+                return kg0
+            q_inzone = np.mod(q_full, 1.0)
             q_inzone[q_inzone > 0.9999] = 0.0
-            return (q_inzone - q_full).astype(np.int32)
+            return np.rint(q_inzone - q_full).astype(np.int32)
 
         k_full = np.asarray(self.unfolded_kpts[nk], dtype=np.float64)
         skbar = np.asarray(sym_krep @ wfn.kpoints[kbar_idx], dtype=np.float64)

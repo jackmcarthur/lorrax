@@ -1128,6 +1128,155 @@ def test_staged_assemble_and_parent_rows_compile_count():
         np.testing.assert_array_equal(np.asarray(jax.device_get(out_w3[k])), np.asarray(jax.device_get(full_tree[k])))
 
 
+def test_trim_normalized_gram_keep_and_budget_multiplet_closure():
+    """TRIM normalized_gram_keep and _within_budget must never split a conjugate/degenerate
+    multiplet straddling the 1e-8 cliff or split by ~1e-12 at the budget boundary."""
+    import jax.numpy as jnp
+    from gw import tangential_reduction as tr
+    from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates_even
+
+    # 1. Ascending eigh spectrum with a conjugate/degenerate pair straddling 1e-8 * gamma_max.
+    gamma = jnp.array([[1.0e-12, 0.9999999e-8, 1.0000001e-8, 0.5, 1.0]])
+    keep = np.asarray(tr._close_gram_keep(gamma, 1.0e-8 * gamma[:, -1:], gamma[:, -1:]))
+    # Both members of the conjugate pair (indices 1 and 2) MUST be closed together (never split!).
+    assert keep[0].tolist() == [False, False, False, True, True]
+    # Tight threshold gram_keep=1e-12 (e.g. scalar_head_ritz) must NOT swallow modes in (1e-12, 1e-11].
+    gamma_tight = jnp.array([[1.0e-15, 2.0e-12, 5.0e-12, 2.0e-11, 1.0]])
+    keep_tight = np.asarray(tr._close_gram_keep(gamma_tight, 1.0e-12 * gamma_tight[:, -1:], gamma_tight[:, -1:]))
+    assert keep_tight[0].tolist() == [False, True, True, True, True]
+
+    # 2. _within_budget must also close a pair split by ~1e-12 across the budget cut.
+    gamma_b = jnp.array([[1.0e-6, 1.0e-3 * (1.0 - 5.0e-12), 1.0e-3, 1.0]])
+    # Budget 2 cuts between index 1 and index 2 (pair split by 5e-12): both must leave
+    # together (keeping only index 3) rather than keeping half of a degenerate pair!
+    kept_b = np.asarray(tr._within_budget(gamma_b, budget=2))
+    assert kept_b[0].tolist() == [False, False, False, True]
+
+    # 2b. Weyl perturbation floor: when minimax quadrature noise makes gamma_min = -4.27e-9,
+    # a 3-fold cubic triplet at ~6.1e-5 split by 1.085e-6 (> 1e-6 relative, < |gamma_min|)
+    # must close downward rather than keeping 1/3 of the triplet, while the 1.2% physical
+    # gap to the next multiplet is never bridged (exact PSD matrices stay unchanged).
+    gamma_weyl = jnp.array([[
+        -4.27e-9, 6.10954115e-5, 6.10954363e-5, 6.10955026e-5, 6.18149840e-5, 1.0
+    ]])
+    kept_w = np.asarray(tr._within_budget(gamma_weyl, budget=3))
+    assert kept_w[0].tolist() == [False, False, False, False, True, True]
+    # Exact PSD (gamma_min >= 0): 1.085e-6 relative gap stays distinct (no false tying).
+    gamma_psd = gamma_weyl.at[0, 0].set(0.0)
+    kept_p = np.asarray(tr._within_budget(gamma_psd, budget=3))
+    assert kept_p[0].tolist() == [False, False, False, True, True, True]
+
+    # 3. Full even_keep_stage closes a conjugate doublet straddling the 1e-8 cliff cleanly.
+    rng = np.random.default_rng(1208)
+    n = 6
+    Q, _ = np.linalg.qr(rng.standard_normal((n, n)))
+    eigs = np.array([1.0e-14, 1.0e-13, 0.9999998e-8, 1.0000002e-8, 0.25, 1.0])
+    H = (Q * eigs[None, :]) @ Q.T
+    g_eq = jnp.asarray(H[None, :, :], dtype=jnp.complex128)
+    stage_ev = dict(
+        g_eq=g_eq, h_eq=g_eq, output_eq=jnp.asarray(np.eye(n)[None, :, :], dtype=jnp.complex128),
+        scale=jnp.ones((1, n), dtype=jnp.float64),
+        diagonal_ok=jnp.ones((1,), dtype=bool),
+        rounding_bound=jnp.zeros((1,), dtype=jnp.float64),
+    )
+    g_vals, g_vecs = jnp.linalg.eigh(g_eq)
+    matmul = lambda a, b, **kw: jnp.matmul(
+        a.conj().swapaxes(-1, -2) if kw.get("transa") == "C" else a,
+        b.conj().swapaxes(-1, -2) if kw.get("transb") == "C" else b,
+    )
+    res_ev = tr.even_keep_stage(
+        stage_ev, g_vals, g_vecs, matmul=matmul, gates=gates_even, keep_budget=None)
+    # Without multiplet closure, 1.0000002e-8 survived alone (count=3, splitting the doublet);
+    # with closure, both members drop together (count=2, preserving TRIM reciprocity).
+    assert int(np.asarray(res_ev["count"])[0]) == 2
+
+
+def test_paired_stage_preserves_low_energy_metal_mode_and_accounts_dropped_schur_weight():
+    """paired_stage must preserve 15-50 meV low-energy modes at high omega_max (e.g. 100 Ry),
+    include dropped physical Schur weight in infinite_weight_fraction, and count zero dropped
+    weight for redundant w in span(v)."""
+    import jax.numpy as jnp
+    from common.units import RYD_TO_EV
+    from gw import tangential_reduction as tr
+    from gw.tangential_recipe import shared_real_pole_gates_v1_r3b as gates
+
+    matmul = lambda a, b, **kw: jnp.matmul(
+        a.conj().swapaxes(-1, -2) if kw.get("transa") == "C" else a,
+        b.conj().swapaxes(-1, -2) if kw.get("transb") == "C" else b,
+    )
+
+    def _run_paired(b_r_np, schur_diag, o_rw_np, o_rv_np):
+        m = len(schur_diag)
+        eye = np.eye(m, dtype=np.complex128)
+        a_r_np = np.diag(schur_diag) + b_r_np @ b_r_np.conj().T
+        h_r_np = np.block([[a_r_np, b_r_np], [b_r_np.conj().T, eye]])
+        g_r_np = np.eye(2 * m, dtype=np.complex128)
+        o_r_np = np.concatenate([o_rw_np, o_rv_np], axis=-1)
+        stage = dict(
+            kept=jnp.ones((1, m), dtype=bool),
+            b_r=jnp.asarray(b_r_np[None, :, :]),
+            h_r=jnp.asarray(h_r_np[None, :, :]),
+            g_r=jnp.asarray(g_r_np[None, :, :]),
+            o_r=jnp.asarray(o_r_np[None, :, :]),
+            width=m,
+            keep=jnp.ones((1, m), dtype=bool),
+            gamma=jnp.ones((1, m), dtype=jnp.float64),
+            largest=jnp.ones((1,), dtype=jnp.float64),
+            ratio=jnp.ones((1,), dtype=jnp.float64),
+            floor=jnp.zeros((1,), dtype=jnp.float64),
+            count=jnp.array([m], dtype=jnp.int32),
+            metric_ok=jnp.ones((1,), dtype=bool),
+            metric_relative=jnp.zeros((1,), dtype=jnp.float64),
+            metric_diagnostics={},
+            scale=jnp.ones((1, m), dtype=jnp.float64),
+            inverse=jnp.asarray(eye[None, :, :]),
+            diagonal_ok=jnp.ones((1,), dtype=bool),
+            paired=jnp.ones((1,), dtype=bool),
+            side=2 * m,
+            half=m,
+        )
+        gamma_r = jnp.asarray(np.asarray(schur_diag, dtype=np.float64)[None, :])
+        u_r = jnp.asarray(eye[None, :, :])
+        return tr.paired_stage(stage, gamma_r, u_r, matmul=matmul, gates=gates)
+
+    # 1. Metal spectrum: high mode at 100 Ry (omega^2 = 1e4) + low mode at 30 meV
+    #    (omega^2 ~ 4.86e-6 Ry^2 > 1e-6 Ry^2) + sub-floor 5 meV mode (omega^2 ~ 1.35e-7 Ry^2).
+    #    Old rule keep_cut * top_r = 1e-8 * 1e4 = 1e-4 Ry^2 silently deleted the 30 meV mode!
+    w_low_ry = 0.030 / RYD_TO_EV
+    w_sub_ry = 0.005 / RYD_TO_EV
+    w_high_ry = 100.0
+    m = 3
+    res = _run_paired(
+        b_r_np=np.zeros((m, m), dtype=np.complex128),
+        schur_diag=[w_sub_ry**2, w_low_ry**2, w_high_ry**2],
+        o_rw_np=np.diag([0.5, 1.0, 1.0]).astype(np.complex128),
+        o_rv_np=np.eye(m, dtype=np.complex128),
+    )
+    # Kept rank in paired space: 2 Schur modes (30 meV + 100 Ry) + 3 v modes = 5 total!
+    assert int(np.sum(np.asarray(res["keep_r"])[0, :m])) == 2
+    assert np.asarray(res["keep_r"])[0, :m].tolist() == [False, True, True]
+    # Dropped Schur weight fraction for 5 meV mode is 0.5^2 / (0.5^2 + 1^2 + 1^2) = 0.25 / 2.25.
+    np.testing.assert_allclose(
+        float(np.asarray(res["schur_dropped_weight_fraction"])[0]), 0.25 / 2.25, rtol=1e-12, atol=1e-14)
+
+    # 2. Redundant w in span(v): O_rw = O_rv @ B^H and Schur S = 0 -> dropped Schur weight is 0.0.
+    eye = np.eye(m, dtype=np.complex128)
+    res_red = _run_paired(
+        b_r_np=eye, schur_diag=[0.0, 0.0, 0.0], o_rw_np=eye, o_rv_np=eye,
+    )
+    assert not np.asarray(res_red["keep_r"])[0, :m].any()
+    assert float(np.asarray(res_red["schur_dropped_weight_fraction"])[0]) == 0.0
+
+
+def test_ordered_tail_allows_multi_parent_batch_width():
+    """tangential_constructor must allow face batch width > 1 when ordered_tail=True."""
+    import inspect
+    from gw import tangential_constructor as tc
+
+    src = inspect.getsource(tc.construct_tangential_poles)
+    assert "max_width=1 if ordered_tail" not in src
+
+
 # ==========================================================================
 # Subprocess / CLI entry points
 # ==========================================================================
