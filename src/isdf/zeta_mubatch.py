@@ -1811,8 +1811,10 @@ def _face_coulomb_gram(mesh, left, weights, right, acc=None, *, budget_bytes=Non
     if acc is None:
         return matmul(a, right, transb="T", mesh=mesh, batched_route="auto",
                       budget_bytes=budget_bytes)
+    # Keep face-resident V stationary on square meshes (never batch_reshard whole V).
+    eff_budget = None if int(mesh.shape['x']) == int(mesh.shape['y']) else budget_bytes
     return matmul(a, right, acc, beta=1.0, transb="T", mesh=mesh, batched_route="auto",
-                  budget_bytes=budget_bytes)
+                  budget_bytes=eff_budget)
 
 
 def _face_room(room_hint: int | None = None) -> int:
@@ -1860,14 +1862,13 @@ def _b_bh(mesh, B, Z):
     (Q, mu/p, g); flops are unchanged; the moved bytes are two thin collectives per tile.
     """
     from jax import shard_map
-    from lxkit import ordered_psum, ordered_psum_scatter
 
     def local(b, z):
         zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
         y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                      # (Q, g, mu/p)
-        y = ordered_psum(y, 'x')
+        y = jax.lax.psum(y, 'x')
         out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                     # (Q, mu/p, g)
-        return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
+        return jax.lax.psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
     face = P(None, 'x', 'y')
     return shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
@@ -1878,14 +1879,13 @@ def _f_apply(mesh, F, Z):
     """``F Z`` on the face with ``F`` stationary: only the thin (mu, g) operand moves."""
     from jax import shard_map
     from common.collectives import to_transpose_partner
-    from lxkit import ordered_psum_scatter
     p = int(mesh.shape['x'])
 
     def local(f, z):
         zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
         zy = to_transpose_partner(zx, p)                                    # (Q, mu/p, g), k in y
         out = jnp.einsum('qmk,qkg->qmg', f, zy)                             # (Q, mu/p, g)
-        return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
+        return jax.lax.psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
     face = P(None, 'x', 'y')
     return shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
@@ -1927,19 +1927,55 @@ def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
     if hit is not None:
         return hit
     face = NamedSharding(mesh, P(None, 'x', 'y'))
+    mush = NamedSharding(mesh, P(None, _XY, None))
     to_face = None if direct_face else _to_mu_owner(mesh, Q, 'xy')
     square = int(mesh.shape['x']) == int(mesh.shape['y'])
     gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=room)
+    n_q = int(Q)
+
+    def _one_q(F_q, Z_q, v_q, ngk_q, sl_q, t, V_q, S_q):
+        if inverse:
+            zeta_q = _f_apply(mesh, F_q, Z_q) if square else gemm(F_q, Z_q)
+        else:
+            zeta_q = _b_bh(mesh, F_q, Z_q)
+        zeta_q = jax.lax.with_sharding_constraint(zeta_q, face)
+        return _face_acc_body(
+            mesh, g_tile, with_v, zeta_q, v_q, ngk_q, sl_q, t, V_q, S_q,
+            need_zt=need_zt, room=room)
 
     def step(F, Z_in, v, ngk, sl, t, V, S):
         Z_face = Z_in if to_face is None else to_face(Z_in)
-        if inverse:
-            zeta = _f_apply(mesh, F, Z_face) if square else gemm(F, Z_face)
-        else:
-            zeta = _b_bh(mesh, F, Z_face)
-        zeta = jax.lax.with_sharding_constraint(zeta, face)
-        return _face_acc_body(
-            mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=need_zt, room=room)
+        if n_q <= 1:
+            return _one_q(F, Z_face, v, ngk, sl, t, V, S)
+
+        def scan_body(carry, q):
+            V_c, S_c = carry
+            F_q = jax.lax.dynamic_slice_in_dim(F, q, 1, axis=0)
+            Z_q = jax.lax.dynamic_slice_in_dim(Z_face, q, 1, axis=0)
+            v_q = jax.lax.dynamic_slice_in_dim(v, q, 1, axis=0) if with_v else None
+            ngk_q = jax.lax.dynamic_slice_in_dim(ngk, q, 1, axis=0)
+            sl_q = jax.lax.dynamic_slice_in_dim(sl, q, 1, axis=0)
+            V_q = jax.lax.dynamic_slice_in_dim(V_c, q, 1, axis=0) if with_v else None
+            S_q = jax.lax.dynamic_slice_in_dim(S_c, q, 1, axis=0)
+            res_q = _one_q(F_q, Z_q, v_q, ngk_q, sl_q, t, V_q, S_q)
+            if need_zt:
+                V_q_new, S_q_new, zt_q = res_q
+                zt_out = zt_q[0]
+            else:
+                V_q_new, S_q_new = res_q
+                zt_out = None
+            if with_v:
+                V_c = jax.lax.with_sharding_constraint(
+                    jax.lax.dynamic_update_slice_in_dim(V_c, V_q_new, q, axis=0), face)
+            S_c = jax.lax.with_sharding_constraint(
+                jax.lax.dynamic_update_slice_in_dim(S_c, S_q_new, q, axis=0), mush)
+            return (V_c, S_c), zt_out
+
+        (V_out, S_out), zt_stack = jax.lax.scan(
+            scan_body, (V, S), jnp.arange(n_q, dtype=jnp.int32), unroll=1)
+        if need_zt:
+            return V_out, S_out, jax.lax.with_sharding_constraint(zt_stack, mush)
+        return V_out, S_out
 
     fn = cuda_lhs_jit(mesh, step, donate_argnums=(6, 7))
     _kernel_cache[key] = fn

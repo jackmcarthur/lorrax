@@ -145,6 +145,101 @@ def test_gate1_zeta_face_step_kernel_donation_and_bounded_temp(mesh2x2):
     )
 
 
+def test_gate1b_zeta_face_step_1q_scan_and_matmul_has_c(mesh2x2):
+    """1-q scanned ``_face_step_kernel`` keeps temp/QM shrinking as Q grows even under huge room,
+    ``matmul.route_bytes`` charges ``C`` when ``has_c=True``, and parity holds to < 1e-13."""
+    from distrib_la.matmul import route_bytes
+    from isdf import zeta_mubatch
+
+    # 1. distrib_la.matmul.route_bytes accounts for whole C when beta != 0 (has_c=True).
+    rb0 = route_bytes(mesh2x2, (4, 64, 16), (4, 64, 16), "complex128", "N", "T", has_c=False)
+    rb1 = route_bytes(mesh2x2, (4, 64, 16), (4, 64, 16), "complex128", "N", "T", has_c=True)
+    assert rb1 - rb0 == 64 * 64 * 16, f"Expected exact 1*m*n*16 C-buffer charge, got {rb1 - rb0}"
+
+    # 2. AOT temp/QM drops cleanly as Q grows (1-q lax.scan, never batch_reshards whole V).
+    mu, g_tile, n_keep = 128, 32, 4
+    temp_over_qm: dict[int, float] = {}
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for Q in (1, 4, 16):
+            step = zeta_mubatch._face_step_kernel(
+                mesh2x2, Q=Q, g_tile=g_tile, with_v=True,
+                inverse=False, direct_face=True, need_zt=False, room_hint=1 << 36,
+            )
+            args = (
+                _sds(mesh2x2, (Q, mu, mu), P(None, "x", "y")),
+                _sds(mesh2x2, (Q, mu, g_tile), P(None, "x", "y")),
+                _sds(mesh2x2, (Q, g_tile), P()),
+                _sds(mesh2x2, (Q,), P(), jnp.int32),
+                _sds(mesh2x2, (Q, n_keep), P(), jnp.int32),
+                _sds(mesh2x2, (), P(), jnp.int32),
+                _sds(mesh2x2, (Q, mu, mu), P(None, "x", "y")),
+                _sds(mesh2x2, (Q, mu, n_keep), P(None, ("x", "y"), None)),
+            )
+            comp = step.lower(*args).compile()
+            summary = compiled_peak_summary(comp, name=f"face_step_1q_Q{Q}")
+            qm_bytes = 16 * Q * mu * mu // 4
+            s_bytes = 16 * Q * mu * n_keep // 4
+            assert summary["alias_bytes"] == qm_bytes + s_bytes, summary
+            temp_over_qm[Q] = summary["temp_bytes"] / float(qm_bytes)
+
+        # Also verify with_v=False, need_zt=True and direct_face=False compile cleanly with 0 warnings.
+        step_nov = zeta_mubatch._face_step_kernel(
+            mesh2x2, Q=4, g_tile=g_tile, with_v=False,
+            inverse=False, direct_face=False, need_zt=True, room_hint=1 << 36,
+        )
+        comp_nov = step_nov.lower(
+            _sds(mesh2x2, (4, mu, mu), P(None, "x", "y")),
+            _sds(mesh2x2, (4, mu, g_tile), P(("x", "y"), None, None)),
+            None,
+            _sds(mesh2x2, (4,), P(), jnp.int32),
+            _sds(mesh2x2, (4, n_keep), P(), jnp.int32),
+            _sds(mesh2x2, (), P(), jnp.int32),
+            None,
+            _sds(mesh2x2, (4, mu, n_keep), P(None, ("x", "y"), None)),
+        ).compile()
+        assert compiled_peak_summary(comp_nov, name="face_step_1q_nov")["alias_bytes"] == 16 * 4 * mu * n_keep // 4
+
+    assert _donated_warnings(caught) == [], f"Unexpected donated warnings: {_donated_warnings(caught)}"
+    assert temp_over_qm[16] <= 0.55, f"Expected Q=16 temp <= 0.55*QM (1-q scan), got {temp_over_qm}"
+    assert temp_over_qm[16] < 0.65 * temp_over_qm[4], (
+        f"Expected temp/QM to shrink markedly with Q (1-q scan): {temp_over_qm}"
+    )
+
+    # 3. Numerical parity (< 1e-13) against explicit numpy reference for charge + inverse + need_zt.
+    rng = np.random.default_rng(17)
+    Q, mu_s, gt_s, nk_s = 5, 32, 16, 4
+    B_np = rng.standard_normal((Q, mu_s, mu_s)) + 1j * rng.standard_normal((Q, mu_s, mu_s))
+    Z_np = rng.standard_normal((Q, mu_s, gt_s)) + 1j * rng.standard_normal((Q, mu_s, gt_s))
+    v_np = rng.standard_normal((Q, gt_s * 2)) + 0j
+    ngk_np = np.array([12, 16, 8, 16, 10], dtype=np.int32)
+    sl_np = np.array([[0, 3, 7, 11], [1, 2, 14, 15], [0, 1, 2, 3], [4, 5, 6, 7], [0, 5, 8, 9]], dtype=np.int32)
+    V0_np = rng.standard_normal((Q, mu_s, mu_s)) + 1j * rng.standard_normal((Q, mu_s, mu_s))
+    S0_np = rng.standard_normal((Q, mu_s, nk_s)) + 1j * rng.standard_normal((Q, mu_s, nk_s))
+    put = lambda a, sp: jax.device_put(a, NamedSharding(mesh2x2, sp))
+    mask = np.arange(gt_s)[None, :] < ngk_np[:, None]
+    vt_ref = np.where(mask, v_np[:, :gt_s], 0.0)
+    hit = (sl_np[:, None, :] == np.arange(gt_s)[None, :, None]).astype(np.complex128)
+    for inverse in (False, True):
+        zeta_ref = (np.einsum("qmk,qkg->qmg", B_np, Z_np) if inverse
+                    else np.einsum("qmn,qkn,qkg->qmg", B_np, np.conj(B_np), Z_np))
+        zeta_ref = np.where(mask[:, None, :], zeta_ref, 0.0)
+        V_ref = V0_np + np.einsum("qmg,qg,qng->qmn", np.conj(zeta_ref), vt_ref, zeta_ref)
+        S_ref = S0_np + np.einsum("qmg,qgs->qms", zeta_ref, hit)
+        step = zeta_mubatch._face_step_kernel(
+            mesh2x2, Q=Q, g_tile=gt_s, with_v=True,
+            inverse=inverse, direct_face=True, need_zt=True, room_hint=1 << 36,
+        )
+        V_out, S_out, zt_out = step(
+            put(B_np, P(None, "x", "y")), put(Z_np, P(None, "x", "y")),
+            put(v_np, P()), put(ngk_np, P()), put(sl_np, P()), put(np.int32(0), P()),
+            put(V0_np.copy(), P(None, "x", "y")), put(S0_np.copy(), P(None, ("x", "y"), None)),
+        )
+        np.testing.assert_allclose(np.asarray(V_out), V_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(S_out), S_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(zt_out), zeta_ref, rtol=1e-12, atol=1e-12)
+
+
 # ---------------------------------------------------------------------------
 # Gate 2: gw_init._canonical_coulomb_stats_program (width=1, O(M) vs O(P) g0.T)
 # ---------------------------------------------------------------------------

@@ -205,12 +205,14 @@ def _batch_reshard_program(mesh, nb, dtype, alpha, beta, transa, transb, has_c):
     return jax.jit(_local)
 
 
-def staged_fits(mesh, a_shape, b_shape, dtype, transa, transb, budget_bytes) -> bool:
+def staged_fits(mesh, a_shape, b_shape, dtype, transa, transb, budget_bytes,
+                *, has_c: bool = False) -> bool:
     """Whether the staged route wins on HBM + 2D comm/utilization via :func:`distrib_la.plan.decide_route`."""
     from distrib_la.plan import decide_route
     ta, tb = str(transa).upper(), str(transb).upper()
     dt_name = jnp.dtype(dtype).name
-    price = int(route_bytes(mesh, tuple(a_shape), tuple(b_shape), dt_name, ta, tb))
+    price = int(route_bytes(mesh, tuple(a_shape), tuple(b_shape), dt_name, ta, tb,
+                            has_c=bool(has_c)))
     nb = int(a_shape[0]) if len(a_shape) == 3 else 1
     m, k = _op_shape((int(a_shape[-2]), int(a_shape[-1])), ta)
     _, n = _op_shape((int(b_shape[-2]), int(b_shape[-1])), tb)
@@ -229,7 +231,7 @@ def staged_fits(mesh, a_shape, b_shape, dtype, transa, transb, budget_bytes) -> 
 
 @lru_cache(maxsize=None)
 def route_bytes(mesh, a_shape, b_shape, dtype, transa="N", transb="N",
-                route=ROUTE_BATCH_RESHARD, backend="off") -> float:
+                route=ROUTE_BATCH_RESHARD, backend="off", has_c: bool = False) -> float:
     """Analytic per-rank bytes :func:`matmul` allocates beside its face operands on ``route``.
 
     Closed-form byte accounting (zero throwaway XLA compiles, exact ``panel_matmul``
@@ -252,9 +254,10 @@ def route_bytes(mesh, a_shape, b_shape, dtype, transa="N", transb="N",
     if route_norm == ROUTE_BATCH_RESHARD:
         share = -(-nb // ranks)
         whole = share * (m * k + k * n + m * n) * item
+        c_whole = share * m * n * item if has_c else 0
         trans = share * ((m * k if ta != "N" else 0) + (k * n if tb != "N" else 0)) * item
         stage = share * max(m * k, k * n, m * n) * item
-        return float(whole + trans + stage + face_out)
+        return float(whole + c_whole + trans + stage + face_out)
     m_loc, n_loc = -(-m // px), -(-n // py)
     per_col = item * nb * (m_loc + n_loc)
     limit = max(1, face_out // max(1, per_col))
@@ -349,7 +352,8 @@ def matmul(
     route = str(batched_route).strip().lower()
     if route == "auto" and budget_bytes is not None:
         stack = lambda x: tuple(int(v) for v in ((1, *x.shape) if x.ndim == 2 else x.shape))
-        if staged_fits(mesh, stack(A), stack(B), A.dtype, transa, transb, budget_bytes):
+        if staged_fits(mesh, stack(A), stack(B), A.dtype, transa, transb,
+                       budget_bytes, has_c=(beta_c != 0)):
             route = ROUTE_BATCH_RESHARD
     provider = resolve_matmul_backend(backend, mesh, batched_route=route)
     px, py = _mesh_shape(mesh)
