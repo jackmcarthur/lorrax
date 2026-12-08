@@ -365,16 +365,29 @@ def device_bytes_estimate(*, n_k: int, n_band: int, n_s: int, n_g: int, n_points
 
 
 def _device_limit(deck):
-    """Bytes of one card: the deck's ``memory_per_device_gb`` when set, else the device's own limit, else None."""
+    """Bytes of one card, ONE number on every process: the deck's ``memory_per_device_gb`` when set, else the
+    smallest limit that any process's own devices report, else None (CPU, or a device without statistics).
+
+    Every process decides :func:`refine_policy` for itself, and under ``--refine auto`` the decision picks the
+    start and the weight of the whole selection, so it must be the same decision everywhere.  It was not:
+    ``jax.devices()[0]`` is the first device of the RUN, which belongs to process 0, so only process 0 read a
+    limit; the others got None, skipped the memory check and went on to the refinement's density start while
+    process 0 took the pool start of ``refine none``.  The next collective read then compiled different programs
+    (``GATE cross_rank_compile_agreement`` on ``jit__alloc_device_zeros`` in Feature weight, seen whenever auto
+    chose none at more than one process).  Each process now reads its own devices and the processes agree on the
+    minimum through the host control store (no device program)."""
     gb = float((deck or {}).get("memory_per_device_gb", 0.0) or 0.0)
     if gb > 0:
         return gb * 1e9
     try:
         import jax
-        stats = jax.devices()[0].memory_stats() or {}
-        return float(stats["bytes_limit"]) if "bytes_limit" in stats else None
+        limits = [float((d.memory_stats() or {}).get("bytes_limit", 0.0) or 0.0) for d in jax.local_devices()]
+        mine = min(limits) if limits else 0.0
     except Exception:                                                  # CPU or no stats: no check
-        return None
+        mine = 0.0
+    from common.collectives import all_gather_processes
+    every = np.asarray(all_gather_processes(np.array([mine], dtype=np.float64)), dtype=np.float64).reshape(-1)
+    return float(every.min()) if every.size and float(every.min()) > 0.0 else None
 
 
 def is_bispinor(deck) -> bool:

@@ -77,6 +77,36 @@ def test_face_memory_estimate_against_the_measured_cases():
     assert abs(one / 1e9 - 45.7) < 0.2
 
 
+def test_device_limit_is_one_number_on_every_process(monkeypatch):
+    """``--refine auto`` picks the start and the weight of the whole selection, so every process must reach the
+    same decision.  ``jax.devices()[0]`` is the first device of the RUN (process 0's): the other processes read
+    no limit there, skipped the memory check and took another start than process 0.  Each process reads its own
+    devices and all agree on the smallest limit."""
+    import jax
+
+    import common.collectives as collectives
+    assert refine_stage._device_limit({"memory_per_device_gb": 40}) == 40e9
+
+    def no_global_device(*a, **k):
+        raise AssertionError("the run's first device was asked for its limit")
+    card = lambda limit: SimpleNamespace(memory_stats=lambda: {"bytes_limit": limit})
+    monkeypatch.setattr(jax, "devices", no_global_device)
+    monkeypatch.setattr(jax, "local_devices", lambda *a, **k: [card(80e9), card(78e9)])
+    sent = []
+
+    def two_processes(x, **kw):                 # this process and one whose card is smaller
+        sent.append(np.asarray(x).copy())
+        return np.stack([np.asarray(x), np.array([77e9])])
+    monkeypatch.setattr(collectives, "all_gather_processes", two_processes)
+    assert refine_stage._device_limit(None) == 77e9 and sent[0].tolist() == [78e9]
+    # one process without statistics: no check on any process (the decision stays one)
+    monkeypatch.setattr(collectives, "all_gather_processes", lambda x, **kw: np.stack([np.asarray(x), np.zeros(1)]))
+    assert refine_stage._device_limit({}) is None
+    monkeypatch.setattr(jax, "local_devices", lambda *a, **k: [SimpleNamespace(memory_stats=lambda: None)])
+    monkeypatch.setattr(collectives, "all_gather_processes", lambda x, **kw: np.asarray(x)[None])
+    assert refine_stage._device_limit(None) is None
+
+
 def _args(**over):
     base = dict(density_mode="scalar", refine_probes=16, refine_iterations=60)
     base.update(over)
