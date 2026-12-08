@@ -124,6 +124,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "descent step then does not depend on the band "
                         "counts. Every k and q is evaluated. Default: every "
                         "band.")
+    p.add_argument("--refine-q", type=int, default=0, metavar="N",
+                   help="EXPERIMENTAL, with --refine-sketch. Use N of the q "
+                        "points in the descent (q = 0 and N - 1 random others, "
+                        "weighted to keep the sum's expectation). 0 = all.")
     p.add_argument("--refine-nufft", default=None, metavar="W,SIGMA,FRACTION",
                    help="EXPERIMENTAL. Evaluate the orbitals at the points by "
                         "the non-uniform FFT from grids computed once: kernel "

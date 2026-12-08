@@ -691,6 +691,30 @@ def _spread_sketched(local_full: dict, blocks, nk: int, shape, mesh) -> np.ndarr
     return out
 
 
+def sample_q(q_all, n_keep: int, *, seed: int):
+    """EXPERIMENTAL ``--refine-q N``: ``N`` of the q points for the sketched descent.
+
+    q = 0 is always kept with weight 1; the other ``N - 1`` are drawn without replacement from the rest and
+    weighted ``(n_q - 1) / (N - 1)``, so the weighted sum over the kept q is an unbiased estimate of the sum
+    over all.  ``N <= 0`` or ``N >= n_q`` keeps every q with unit weight.  Returns ``(indices, weights)``.
+    """
+    q_arr = np.asarray(q_all, dtype=np.float64)
+    nq = int(len(q_arr))
+    n_keep = int(n_keep)
+    if n_keep <= 0 or n_keep >= nq:
+        return np.arange(nq), np.ones(nq)
+    frac = q_arr - np.rint(q_arr)
+    zero = int(np.argmin(np.abs(frac).sum(axis=1)))
+    if n_keep == 1:
+        return np.array([zero]), np.ones(1)
+    rng = np.random.default_rng(int(seed) + _SKETCH_STREAM + 1)
+    rest = np.sort(rng.choice(np.setdiff1d(np.arange(nq), [zero]), size=n_keep - 1, replace=False))
+    idx = np.concatenate([[zero], rest]).astype(np.int64)
+    w = np.concatenate([[1.0], np.full(n_keep - 1, (nq - 1) / float(n_keep - 1))])
+    order = np.argsort(idx)
+    return idx[order], w[order]
+
+
 def descent_options(args) -> dict:
     """EXPERIMENTAL ``--refine-nufft W,SIGMA,FRACTION``: evaluate the orbitals at the points by the non-uniform FFT
     from grids computed once (kernel half-width ``W``, oversampling ``SIGMA``), with the wavefunctions sharded over
@@ -1081,7 +1105,12 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     qs, weights, use_ibz = q_stars(sym, rows, fft_grid)
     if ctx.band_sketch is not None:
         # the sketched pair set is not symmetric under the operations: every q, unit weights
-        qs, weights, use_ibz = np.arange(len(ctx.q_all)), np.ones(len(ctx.q_all)), False
+        # (or the random subset of --refine-q, weighted to the same expectation)
+        qs, weights = sample_q(ctx.q_all, int(getattr(args, "refine_q", 0) or 0), seed=int(args.seed))
+        use_ibz = False
+        if len(qs) < len(ctx.q_all):
+            log.info(f"  [refine] q sample: {len(qs)} of {len(ctx.q_all)} q points, indices "
+                     f"{[int(x) for x in qs]}, weights {[round(float(x), 3) for x in weights]}")
     q_key = (bool(use_ibz), tuple(int(x) for x in qs))
     cached = ctx.by_q_key.get(q_key)
     if cached is not None:

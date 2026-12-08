@@ -84,3 +84,21 @@ def test_only_the_empty_block_shares_the_exact_bands():
     # the occupied bands reaching above the left window are kept too
     _, l2, r2, o2 = sketch_plan((0, 6), (0, 40), 10, (0, 0, 8), seed=4)
     assert (l2, r2, o2) == ((0, 6), (0, 18), 10)
+
+
+def test_q_sample_keeps_zero_and_the_expectation():
+    from centroid.refine_stage import sample_q
+    q_all = np.array([[i / 3.0, j / 3.0, 0.0] for i in range(3) for j in range(3)])[::-1].copy()   # q = 0 is last
+    idx, w = sample_q(q_all, 0, seed=0)
+    assert list(idx) == list(range(9)) and np.all(w == 1.0)
+    idx, w = sample_q(q_all, 4, seed=0)
+    assert len(idx) == 4 and 8 in idx and w[list(idx).index(8)] == 1.0
+    assert abs(w.sum() - 9.0) < 1e-12 and list(idx) == sorted(idx)
+    idx1, _ = sample_q(q_all, 1, seed=0)
+    assert list(idx1) == [8]
+    # expectation over seeds of the weighted indicator is one for every q
+    acc = np.zeros(9)
+    for seed in range(2000):
+        i, ww = sample_q(q_all, 4, seed=seed)
+        acc[i] += ww
+    assert np.all(np.abs(acc / 2000 - 1.0) < 0.15)
