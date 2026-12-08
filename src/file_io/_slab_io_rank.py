@@ -239,6 +239,7 @@ class _Store:
         self.path, self.fd, self.host, self.direct = Path(path), None, None, False
         self.reserved = False
         self._lock = threading.Lock()
+        self._retired_fds = []
         if kind == "host":
             self.host = _aligned(nbytes)
             self.view = np.frombuffer(self.host, dtype=np.uint8)
@@ -268,16 +269,20 @@ class _Store:
             if self.direct and fd == self.fd:
                 os.fsync(self.fd)
                 buffered = os.open(f"/proc/self/fd/{self.fd}", os.O_RDWR)
-                os.close(self.fd)
+                # Keep the old O_DIRECT descriptor open until close() so
+                # concurrent pwrite/pread calls holding ``fd`` never hit EBADF
+                # or a recycled descriptor.
+                self._retired_fds.append(self.fd)
                 self.fd, self.direct = buffered, False
             return self.fd
 
     def _call(self, op):
-        fd = self.fd
+        with self._lock:
+            fd, was_direct = self.fd, self.direct
         try:
             return op(fd)
         except OSError as exc:
-            if exc.errno != errno.EINVAL or not self.direct:
+            if exc.errno != errno.EINVAL or not was_direct:
                 raise
             return op(self._buffered(fd))
 
@@ -305,9 +310,12 @@ class _Store:
             done += got
 
     def close(self):
-        if self.fd is not None:
-            os.close(self.fd)
+        with self._lock:
+            fds = ([self.fd] if self.fd is not None else []) + list(self._retired_fds)
             self.fd = None
+            self._retired_fds.clear()
+        for fd in fds:
+            os.close(fd)
         if self.host is not None:
             self.view = None
             self.host.close()
@@ -343,9 +351,11 @@ class StreamedBank:
         # agrees the alignment (the largest page on any rank), rank 0's free bytes
         # and every process's promised bytes, so the record offsets and the
         # capacity verdict below are the same on every rank.
+        with _PROMISE_LOCK:
+            promised_local = _PROMISED[0]
         probe = (mmap.PAGESIZE,
                  _free_bytes(root) if kind == "file" and jax.process_index() == 0 else 0,
-                 _PROMISED[0])
+                 promised_local)
         agreed = np.asarray(all_gather_processes(np.asarray(probe, np.int64))).reshape(-1, 3)
         self.align = int(agreed[:, 0].max())
         free, promised = int(agreed[0, 1]), int(agreed[:, 2].sum())
@@ -363,8 +373,8 @@ class StreamedBank:
         self.digests = {d: np.zeros((self.n_out, len(self.shapes), self.q), np.uint64) for d in self.devices}
         self.written = np.zeros((self.n_out, len(self.shapes)), bool)
         self.stores, self._inflight, self._error = {}, deque(), None
-        self._pool = ThreadPoolExecutor(IO_THREADS, thread_name_prefix="bank-io")
-        self._drain = ThreadPoolExecutor(1, thread_name_prefix="bank-drain")
+        self._pool = None
+        self._drain = None
         error = None
         try:
             need = self.nbytes * int(mesh.devices.size)
@@ -384,8 +394,13 @@ class StreamedBank:
             self._refused = str(exc)
             self._close_stores()
             self.fits = False
-        self.promised = self.nbytes * sum(not s.reserved for s in self.stores.values()) if kind == "file" else 0
-        _PROMISED[0] += self.promised
+        if self.fits:
+            self._pool = ThreadPoolExecutor(IO_THREADS, thread_name_prefix="bank-io")
+            self._drain = ThreadPoolExecutor(1, thread_name_prefix="bank-drain")
+        with _PROMISE_LOCK:
+            self.promised = (self.nbytes * sum(not s.reserved for s in self.stores.values())
+                             if kind == "file" else 0)
+            _PROMISED[0] += self.promised
 
     def receipt(self):
         return dict(tier=self.kind, bytes_per_rank=self.nbytes, outputs=self.n_out,
@@ -456,6 +471,8 @@ class StreamedBank:
                 if store.direct:
                     staging = getattr(_SCRATCH, "write", None)
                     if staging is None or len(staging) < len(source):
+                        if isinstance(staging, mmap.mmap):
+                            staging.close()
                         staging = _SCRATCH.write = _aligned(len(source))
                     np.copyto(np.frombuffer(staging, np.uint8, count=len(source)), source)
                     source = np.frombuffer(staging, np.uint8, count=len(source))
@@ -632,6 +649,8 @@ class StreamedBank:
         run = getattr(_SCRATCH, "run", None)
         if run is None or len(run) < hi - lo:
             # One aligned scratch per I/O thread, grown, never mapped per read.
+            if isinstance(run, mmap.mmap):
+                run.close()
             run = _SCRATCH.run = _aligned(hi - lo)
         store.read(memoryview(run)[:hi - lo], lo)
         target[:] = memoryview(run)[first - lo:first - lo + len(target)]
@@ -660,9 +679,16 @@ class StreamedBank:
             while self._inflight:
                 self._retire()
             self._drop_ahead()
-            self._free = []
-            self._pool.shutdown(wait=True)
-            self._drain.shutdown(wait=True)
+            pool, self._pool = self._pool, None
+            drain, self._drain = self._drain, None
+            if pool is not None:
+                pool.shutdown(wait=True)
+            if drain is not None:
+                drain.shutdown(wait=True)
+            free, self._free = self._free, []
+            for buf in free:
+                if isinstance(buf, mmap.mmap):
+                    buf.close()
             self._close_stores()
         except BaseException as exc:
             error = exc

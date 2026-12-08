@@ -676,3 +676,32 @@ def test_qe_data_decides_the_trs_verdict():
     report = check_spinor_reference_trs(loader)
     assert dict(report.evidence_counts) == {"raw-pair": 0, "spatial-pair": 0, "trim": 1}
     assert report.trs_holds and report.subspace_residual < report.tol_trs
+
+
+def test_dipole_slab_writer_exception_does_not_commit(tmp_path):
+    """An exception inside ``with DipoleSlabWriter(...)`` must NOT stamp COMMIT_STATE=1."""
+    import h5py
+    import jax
+    from jax.sharding import Mesh
+    from file_io.commit_state import assert_committed, read_commit_state
+    from file_io.dipole import DipoleSlabWriter
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    bad_path = tmp_path / "dipole_aborted.h5"
+    with pytest.raises(RuntimeError, match="mid-write abort"):
+        with DipoleSlabWriter(bad_path, nk=2, nb=4, mesh=mesh) as writer:
+            assert writer.nb == 4
+            raise RuntimeError("mid-write abort")
+    assert read_commit_state(bad_path) == 0
+    with h5py.File(bad_path, "r") as f:
+        with pytest.raises(ValueError, match="io_global_commit"):
+            assert_committed(f, path=str(bad_path))
+
+    ok_path = tmp_path / "dipole_committed.h5"
+    vel = np.zeros((2, 3, 4, 4), dtype=np.complex128)
+    with DipoleSlabWriter(ok_path, nk=2, nb=4, mesh=mesh) as writer:
+        writer.write_k_slab(vel, k_offset=0)
+        writer.finalize(np.zeros((2, 4), dtype=np.float64), attrs={"source": "unit-test"})
+    assert read_commit_state(ok_path) == 1
+    with h5py.File(ok_path, "r") as f:
+        assert_committed(f, path=str(ok_path))

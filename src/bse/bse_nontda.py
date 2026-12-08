@@ -820,6 +820,17 @@ _DAVIDSON_SIGMA_TOL = 1e-8
 LAST_DAVIDSON: dict = {}
 
 
+def release_last_davidson_vectors() -> None:
+    """Drop any GPU ``special_vectors`` pinned in :data:`LAST_DAVIDSON` while keeping host metadata."""
+    if LAST_DAVIDSON.get("special_vectors") is not None:
+        LAST_DAVIDSON["special_vectors"] = None
+
+
+def clear_last_davidson() -> None:
+    """Clear all entries (including device arrays) from :data:`LAST_DAVIDSON`."""
+    LAST_DAVIDSON.clear()
+
+
 def refuse_unconverged_davidson(info, *, n_eig, tol_mev, budget) -> str:
     """``GATE nontda_davidson_converged``: the Davidson stop as one line.
 
@@ -889,6 +900,7 @@ def _solve_nontda_davidson(pair, args, data, mesh_xy, sh, n_eig, *, include_W, w
     from .bse_davidson_helpers import (bse_pair_diagonal_precond, build_bse_exact_diagonal,
                                        init_bse_subspace, resolve_precond_route)
 
+    LAST_DAVIDSON.clear()
     ry_mev = RYD_TO_EV * 1.0e3
     psi_c_X, psi_v_Y, eps_c, eps_v, V_q0, M = (args[i] for i in (0, 3, 4, 5, 7, 8))
     nk = int(data["nkx"]) * int(data["nky"]) * int(data["nkz"])

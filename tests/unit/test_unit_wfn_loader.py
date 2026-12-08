@@ -193,3 +193,30 @@ def test_flat_box_indices_preserve_large_offsets():
         actual = jax.jit(lambda x, i: _box_kernel(x, i, fft_grid=(2, 3, 1)))(
             jnp.asarray(psi), jnp.asarray(sphere))
         np.testing.assert_array_equal(actual, expected.reshape(2, 2, 2, 2, 3, 1))
+
+
+def test_wfn_loader_del_never_calls_collective_slab_io_close():
+    """GC finalizer __del__ must only close rank-local HDF5 and warn if _slab_io was leaked."""
+    import warnings
+
+    path = Path(__file__).parents[1] / 'hsuite' / 'fixture_na' / 'WFN.h5'
+    loader = WfnLoader(path, backend='eager')
+    # Touch _file so a real local handle is open, and attach a sentinel collective _slab_io.
+    _ = loader._file
+    closed = []
+
+    class _CollectiveSentinel:
+        def close(self):
+            closed.append(True)
+            raise AssertionError("collective _slab_io.close() must NEVER be called from __del__")
+
+    loader._slab_io = _CollectiveSentinel()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loader.__del__()
+    assert closed == []
+    assert any(issubclass(w.category, ResourceWarning) and "SlabIO" in str(w.message)
+               for w in caught), [str(w.message) for w in caught]
+    assert loader._file_handle is None
+    assert loader._gvecs_cache == {} and loader._ngk_valid_cache == {}
+    loader._slab_io = None

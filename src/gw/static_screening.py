@@ -102,44 +102,44 @@ def build_static_w_from_restart(filename, input_file, mesh_xy, *, print_fn=print
             "GATE bse_static_w_sc_state: missing final-map W0 on a QSGW "
             "restart; the parent WFN is the DFT state. Supply final-map W0 "
             "or a restart generated from WFN_qp.h5 with matching dipoles.")
-    wfn = WfnLoader(config.paths.wfn_file, mesh=mesh_xy)
-    material_class = infer_material_class(wfn.occs)
-    sym = wfn.symmetry()
-    # Rows on any lattice: GW's own ISDF setup reads them (its face kernel
-    # samples psi at rows / lattice) and the screening's q wedge and long-range
-    # channels take meta.mu_basis.lattice; a bispinor deck refused above.
-    basis = load_centroid_basis(config.paths.centroids_file, wfn.fft_grid, sym=sym)
-    if not basis.orbit_closed:
-        sym = sym.trivial_view()
-    config = dataclasses.replace(config, restart=True, do_screened=True).with_band_request(
-        wfn, print_fn)
-    meta, bands, _ = prepare_band_metadata(
-        basis.centroid_indices, config, mesh_xy, basis.n_rmu, print_fn, sym, wfn,
-        lattice=basis.lattice)
-    isdf = prepare_isdf_and_wavefunctions(
-        cfg=config, wfn=wfn, sym=sym, meta=meta,
-        centroid_indices=basis.centroid_indices, band_slices=bands,
-        mesh_xy=mesh_xy, tmp_dir=os.path.dirname(filename),
-        tensors_filename=filename, print0=print_fn)
-    if isdf.wf_binding_charge is None:
-        raise ValueError(
-            "GATE bse_static_w_provenance: WFN/centroid receipt absent; "
-            "regenerate the ISDF restart before rebuilding screening")
-    from .efermi import solve_oneshot_occupations
-    occupations = solve_oneshot_occupations(
-        config, wfn, isdf.wf_bundle, material_class, mesh_xy=mesh_xy, print_fn=print_fn)
-    resolver = HeadResolver(config, config.input_dir, wfn, sym, meta,
-                            print_fn, mesh=mesh_xy)
-    try:
-        W, head = build_static_screened_w(
-            isdf.wf_bundle, isdf.V_qmunu, config=config, meta=meta,
-            mesh_xy=mesh_xy, sym=sym, centroid_indices=basis.centroid_indices,
-            head_resolver=resolver, occupation_state=occupations, print_fn=print_fn)
-        W = W.unfold(mesh_xy)
-        W = meta.mu_basis.unpack_axis(W, -2)
-        W = meta.mu_basis.unpack_axis(W, -1)
-    finally:
-        take_pre_unfold("W0_qmunu")
+    with WfnLoader(config.paths.wfn_file, mesh=mesh_xy) as wfn:
+        material_class = infer_material_class(wfn.occs)
+        sym = wfn.symmetry()
+        # Rows on any lattice: GW's own ISDF setup reads them (its face kernel
+        # samples psi at rows / lattice) and the screening's q wedge and long-range
+        # channels take meta.mu_basis.lattice; a bispinor deck refused above.
+        basis = load_centroid_basis(config.paths.centroids_file, wfn.fft_grid, sym=sym)
+        if not basis.orbit_closed:
+            sym = sym.trivial_view()
+        config = dataclasses.replace(config, restart=True, do_screened=True).with_band_request(
+            wfn, print_fn)
+        meta, bands, _ = prepare_band_metadata(
+            basis.centroid_indices, config, mesh_xy, basis.n_rmu, print_fn, sym, wfn,
+            lattice=basis.lattice)
+        isdf = prepare_isdf_and_wavefunctions(
+            cfg=config, wfn=wfn, sym=sym, meta=meta,
+            centroid_indices=basis.centroid_indices, band_slices=bands,
+            mesh_xy=mesh_xy, tmp_dir=os.path.dirname(filename),
+            tensors_filename=filename, print0=print_fn)
+        if isdf.wf_binding_charge is None:
+            raise ValueError(
+                "GATE bse_static_w_provenance: WFN/centroid receipt absent; "
+                "regenerate the ISDF restart before rebuilding screening")
+        from .efermi import solve_oneshot_occupations
+        occupations = solve_oneshot_occupations(
+            config, wfn, isdf.wf_bundle, material_class, mesh_xy=mesh_xy, print_fn=print_fn)
+        resolver = HeadResolver(config, config.input_dir, wfn, sym, meta,
+                                print_fn, mesh=mesh_xy)
+        try:
+            W, head = build_static_screened_w(
+                isdf.wf_bundle, isdf.V_qmunu, config=config, meta=meta,
+                mesh_xy=mesh_xy, sym=sym, centroid_indices=basis.centroid_indices,
+                head_resolver=resolver, occupation_state=occupations, print_fn=print_fn)
+            W = W.unfold(mesh_xy)
+            W = meta.mu_basis.unpack_axis(W, -2)
+            W = meta.mu_basis.unpack_axis(W, -1)
+        finally:
+            take_pre_unfold("W0_qmunu")
     log.info("BSE: built static RPA W(0) and q->0 head from authenticated WFN + centroids")
     return W, head, float(meta.cell_volume)
 

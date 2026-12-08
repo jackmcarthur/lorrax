@@ -23,8 +23,10 @@ concatenated along the G axis at offsets ``cumsum(ngk)``; ``wfns/gvecs`` is
 """
 from __future__ import annotations
 
+import os
 import numpy as np
 import h5py
+from common.collectives import _reserve_staging_path, _unlink_if_present
 from .commit_state import prestripe_new_file
 
 
@@ -221,17 +223,24 @@ class WFNWriter:
         # Eigenvalues are filled per k and landed at close().
         self._el = tables["mf_header/kpoints/el"]
 
-        prestripe_new_file(
-            path, expected_bytes=int(nbands) * int(crystal.nspinor) * self.ngktot * 16)
-        self._f = h5py.File(path, "w")
-        for name, value in tables.items():
-            self._f.create_dataset(name, data=value)
-        gvecs_cat = np.concatenate(gvecs_per_k, axis=0).astype(np.int32)
-        self._f.create_dataset("wfns/gvecs", data=gvecs_cat)
-        self._f.create_dataset("wfns/coeffs",
-                               shape=(nbands, crystal.nspinor, self.ngktot, 2),
-                               dtype=np.float64,
-                               fillvalue=0.0)
+        self.path = os.fspath(path)
+        self._tmp_path = _reserve_staging_path(self.path)
+        self._f = None
+        try:
+            prestripe_new_file(
+                self._tmp_path, expected_bytes=int(nbands) * int(crystal.nspinor) * self.ngktot * 16)
+            self._f = h5py.File(self._tmp_path, "w")
+            for name, value in tables.items():
+                self._f.create_dataset(name, data=value)
+            gvecs_cat = np.concatenate(gvecs_per_k, axis=0).astype(np.int32)
+            self._f.create_dataset("wfns/gvecs", data=gvecs_cat)
+            self._f.create_dataset("wfns/coeffs",
+                                   shape=(nbands, crystal.nspinor, self.ngktot, 2),
+                                   dtype=np.float64,
+                                   fillvalue=0.0)
+        except BaseException:
+            self.close(commit=False)
+            raise
 
     def write_k(self, ik: int, eigenvalues: np.ndarray,
                 coeffs: np.ndarray | None = None):
@@ -252,13 +261,31 @@ class WFNWriter:
             ds[:, :, off:off + ng_k, 0] = coeffs.real
             ds[:, :, off:off + ng_k, 1] = coeffs.imag
 
-    def close(self):
-        """Finalize: write eigenvalues/occupations, close file."""
-        self._f["mf_header/kpoints/el"][...] = self._el
-        self._f.close()
+    def close(self, *, commit: bool = True):
+        """Finalize: write eigenvalues/occupations, close staging file, and atomically replace."""
+        f, self._f = self._f, None
+        tmp, self._tmp_path = self._tmp_path, None
+        if f is None:
+            if tmp is not None:
+                _unlink_if_present(tmp)
+            return
+        try:
+            if commit:
+                f["mf_header/kpoints/el"][...] = self._el
+                f.flush()
+            f.close()
+            f = None
+            if commit and tmp is not None:
+                os.replace(tmp, self.path)
+                tmp = None
+        finally:
+            if f is not None:
+                f.close()
+            if tmp is not None:
+                _unlink_if_present(tmp)
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *args):
-        self.close()
+    def __exit__(self, exc_type, exc, tb):
+        self.close(commit=(exc is None))

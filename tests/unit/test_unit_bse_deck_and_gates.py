@@ -725,3 +725,159 @@ def test_gate_is_silent_with_time_reversal_and_for_other_diagrams():
     off = NS(trs_allowed=False, qe_symmetry_binding=None)
     for diagrams in (ScreeningDiagrams.W_RPA, ScreeningDiagrams.W_RPA_RESOLVENT):
         refuse_w_bse_without_trs(_config__w_bse_trs_gate_message(diagrams), off)
+
+
+def test_bse_exact_diagonal_face_vx_and_sharded_pair_amplitude_parity():
+    """2D face-sharded _exact_diagonal_kernel matches dense reference without replicating V_q0,
+    and compute_pair_amplitude_sharded matches compute_pair_amplitude."""
+    import jax
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from bse.bse_davidson_helpers import _exact_diagonal_kernel, build_bse_exact_diagonal
+    from bse.bse_preconditioner import compute_pair_amplitude, compute_pair_amplitude_sharded
+
+    jax.config.update("jax_enable_x64", True)
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    rng = np.random.default_rng(123)
+    nk, nc, nv, ns, nmu = 3, 4, 6, 1, 8
+    c = lambda *sh: rng.normal(size=sh) + 1j * rng.normal(size=sh)
+    eps_c_np = rng.uniform(0.3, 1.2, (nk, nc))
+    eps_v_np = rng.uniform(-0.8, -0.1, (nk, nv))
+    psi_c_np = c(nk, nc, ns, nmu) / 4.0
+    psi_v_np = c(nk, nv, ns, nmu) / 4.0
+    W_np = c(nmu, nmu) / 5.0
+    W_np = 0.5 * (W_np + W_np.conj().T)
+    V_np = c(nmu, nmu) / 5.0
+    V_np = 0.5 * (V_np + V_np.conj().T)
+    occ_np = rng.uniform(0.2, 1.0, (nc, nv, nk))
+
+    psi_c_X = jax.device_put(psi_c_np, NamedSharding(mesh, P(None, None, None, "x")))
+    psi_v_Y = jax.device_put(psi_v_np, NamedSharding(mesh, P(None, None, None, "y")))
+    M_ref = np.asarray(compute_pair_amplitude(psi_c_np, psi_v_np))
+    M_sh = compute_pair_amplitude_sharded(psi_c_X, psi_v_Y, mesh)
+    assert M_sh.sharding.spec == P(None, "x", "y", None), M_sh.sharding.spec
+    np.testing.assert_allclose(np.asarray(M_sh), M_ref, atol=1e-14, rtol=1e-14)
+
+    eps_c_dev = jax.device_put(eps_c_np, NamedSharding(mesh, P(None, "x")))
+    eps_v_dev = jax.device_put(eps_v_np, NamedSharding(mesh, P(None, "y")))
+    W_dev = jax.device_put(W_np, NamedSharding(mesh, P("x", "y")))
+    V_dev = jax.device_put(V_np, NamedSharding(mesh, P("x", "y")))
+    occ_dev = jax.device_put(occ_np, NamedSharding(mesh, P("x", "y", None)))
+    sh_diag = NamedSharding(mesh, P("x", "y", None))
+
+    # Exact NumPy reference for diagonal H_{cvk, cvk}.
+    dE_ref = eps_c_np.T[:, None, :] - eps_v_np.T[None, :, :]
+    a_np = np.sum(np.abs(psi_c_np) ** 2, axis=2)
+    b_np = np.sum(np.abs(psi_v_np) ** 2, axis=2)
+    Wd_ref = np.einsum("kcM,MN,kvN->cvk", a_np, W_np, b_np)
+    Vx_ref = 2.0 * np.einsum("kcvM,MN,kcvN->cvk", M_ref, V_np, np.conj(M_ref))
+
+    for complex_out in (False, True):
+        for use_w in (True, False):
+            for use_occ in (True, False):
+                got = build_bse_exact_diagonal(
+                    eps_c_dev, eps_v_dev, psi_c_X, psi_v_Y,
+                    W_dev if use_w else None, M_sh, V_dev, nk,
+                    sharding=sh_diag,
+                    occupation_weights=occ_dev if use_occ else None,
+                    complex_out=complex_out,
+                )
+                num = (Vx_ref - Wd_ref) if use_w else Vx_ref
+                if not complex_out:
+                    num = np.real(num)
+                expected = dE_ref + (occ_np ** 2 if use_occ else 1.0) * (num / nk)
+                np.testing.assert_allclose(np.asarray(got), expected, atol=1e-13, rtol=1e-13)
+
+    # Compiled HLO must NOT all-gather V_q0 onto every rank (zero c128[nmu, nmu] all-gather).
+    exe = _exact_diagonal_kernel.lower(
+        eps_c_dev, eps_v_dev, psi_c_X, psi_v_Y, W_dev, M_sh, V_dev,
+        nk=nk, sharding=sh_diag, occupation_weights=None,
+        complex_out=False, exchange_channel="singlet",
+    ).compile()
+    hlo = exe.as_text()
+    assert f"c128[{nmu},{nmu}]" not in hlo, "V_q0 must remain face-sharded P('x','y') without replication"
+
+
+def test_dedup_star_qpath_respects_isdf_centroid_orbit_closure():
+    """dedup_star_qpath collapses Q-stars when centroids are orbit-closed under real-space sym_matrices,
+    and preserves all Q when symmetry-broken or when real-space sym_matrices are absent."""
+    import numpy as np
+    from types import SimpleNamespace
+    from bse.exciton_bands import dedup_star_qpath
+
+    rot90 = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]], dtype=np.int32)
+    eye3 = np.eye(3, dtype=np.int32)
+    spatial = np.stack([eye3, rot90, rot90 @ rot90, rot90 @ rot90 @ rot90], axis=0)
+    sym_k = np.concatenate([spatial.transpose(0, 2, 1), -spatial.transpose(0, 2, 1)], axis=0)
+    sym = SimpleNamespace(
+        sym_matrices=spatial,
+        translations=np.zeros((4, 3), dtype=np.float64),
+        sym_mats_k=sym_k,
+        kgrid=np.array([4, 4, 1], dtype=np.int32),
+        use_trs=True,
+    )
+    qpath = np.array([[0.25, 0.0, 0.0], [0.0, 0.25, 0.0]], dtype=np.float64)
+    closed_cent = np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0], [0.0, 0.25, 0.0],
+                            [0.75, 0.0, 0.0], [0.0, 0.75, 0.0]], dtype=np.float64)
+    broken_cent = np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0]], dtype=np.float64)
+
+    u_closed, inv_closed = dedup_star_qpath(qpath, sym=sym, kgrids=((4, 4, 1),),
+                                            centroids_frac=closed_cent, fft_grid=(4, 4, 1))
+    assert u_closed.size == 1 and inv_closed.tolist() == [0, 0]
+
+    u_broken, inv_broken = dedup_star_qpath(qpath, sym=sym, kgrids=((4, 4, 1),),
+                                            centroids_frac=broken_cent, fft_grid=(4, 4, 1))
+    assert u_broken.size == 2 and inv_broken.tolist() == [0, 1]
+
+    # Without real-space sym_matrices (only reciprocal/TRS sym_mats_k), conservatively disable star collapsing.
+    sym_no_real = SimpleNamespace(sym_mats_k=sym_k, kgrid=np.array([4, 4, 1], dtype=np.int32), use_trs=True)
+    u_cons, inv_cons = dedup_star_qpath(qpath, sym=sym_no_real, kgrids=((4, 4, 1),),
+                                        centroids_frac=closed_cent, fft_grid=(4, 4, 1))
+    assert u_cons.size == 2 and inv_cons.tolist() == [0, 1]
+
+
+def test_davidson_photon_and_psi_g_cache_release_hygiene():
+    """LAST_DAVIDSON, _PHOTON_V_HOST, and _PSI_G_CACHE release device/host pins cleanly without id() ABA."""
+    import gc
+    from bse import bse_nontda
+    from gw import response_bank as rb
+    from gw import sc_iteration as sc
+
+    # 1. LAST_DAVIDSON drops special_vectors while keeping host metadata.
+    bse_nontda.LAST_DAVIDSON.clear()
+    bse_nontda.LAST_DAVIDSON.update(line="ok", lam_min_ry=0.1, n_special=0, special_vectors=object())
+    bse_nontda.release_last_davidson_vectors()
+    assert bse_nontda.LAST_DAVIDSON.get("special_vectors") is None
+    assert bse_nontda.LAST_DAVIDSON["line"] == "ok"
+    bse_nontda.clear_last_davidson()
+    assert not bse_nontda.LAST_DAVIDSON
+
+    # 2. release_coulomb_cache clears _PHOTON_V_HOST and _COULOMB_ROOTS.
+    rb._PHOTON_V_HOST[("unit_sentinel",)] = object()
+    rb.release_coulomb_cache()
+    assert ("unit_sentinel",) not in rb._PHOTON_V_HOST
+    assert len(rb._PHOTON_V_HOST) == 0
+
+    # 3. _PSI_G_CACHE weakref identity token + finalize auto-eviction + clear_psi_g_cache().
+    import weakref
+    sc.clear_psi_g_cache()
+
+    class _DummyObj:
+        pass
+
+    w1, m1 = _DummyObj(), _DummyObj()
+    tok_w1, ref_w1 = sc._psi_g_identity_token(w1)
+    tok_m1, ref_m1 = sc._psi_g_identity_token(m1)
+    assert ref_w1 is not None and ref_w1() is w1
+    assert ref_m1 is not None and ref_m1() is m1
+    k1 = (tok_w1, tok_m1, 0, 4, False, None, "ibz")
+    sc._PSI_G_CACHE[k1] = (ref_w1, ref_m1, ("sentinel",))
+    weakref.finalize(w1, sc._PSI_G_CACHE.pop, k1, None)
+    assert k1 in sc._PSI_G_CACHE
+    del w1
+    gc.collect()
+    assert k1 not in sc._PSI_G_CACHE
+    assert ref_w1() is None
+    sc._PSI_G_CACHE[("manual",)] = (None, None, ("sentinel2",))
+    sc.clear_psi_g_cache()
+    assert not sc._PSI_G_CACHE

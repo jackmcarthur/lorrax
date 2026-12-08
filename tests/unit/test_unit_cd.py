@@ -302,3 +302,111 @@ def test_cd_on_shell_derivative_is_the_derivative_of_the_cd_sigma():
     run = subprocess.run([sys.executable, "-c", SCRIPT__cd_on_shell_derivative], env=env, capture_output=True, text=True, timeout=1500)
     print(run.stdout[-1500:])
     assert run.returncode == 0 and "CDDERIV" in run.stdout, run.stdout[-4000:] + run.stderr[-4000:]
+
+
+SCRIPT__cd_face_vs_local_parity = textwrap.dedent(r'''
+    import importlib, os, tempfile
+    from types import SimpleNamespace
+    import numpy as np, jax, jax.numpy as jnp
+    jax.config.update("jax_enable_x64", True)
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from gw.cd import sigma as cd
+    from gw.ppm_sigma import OnShellRequest
+
+    assert jax.device_count() == 4, jax.devices()
+    # Exercise real 2D face-sharded LU on CPU virtual devices (no ScaLAPACK needed).
+    from lxkit import memory
+    memory.set_budget(1 << 30)
+    resolve = importlib.import_module("distrib_la.resolve")
+    resolve._DISTRIBUTED_DEFAULT[("solve_lu", "cpu")] = "native2d"
+
+    mesh = Mesh(np.array(jax.devices()).reshape(2, 2), ("x", "y"))
+    rng = np.random.default_rng(77)
+    grid, nk, nb, s, n = (2, 2, 1), 4, 10, 1, 8
+    c = lambda *sh: rng.normal(size=sh) + 1j * rng.normal(size=sh)
+    enk = np.sort(rng.uniform(-0.4, 0.5, (nk, nb)), axis=1)
+    enk[:, 4:] += 0.15
+    occ = (np.arange(nb)[None, :] < 4).astype(float) * np.ones((nk, 1))
+    efermi = float(0.5 * (enk[:, 3].max() + enk[:, 4].min()))
+    psi = c(nk, nb, s, n) / 4
+    face4 = NamedSharding(mesh, P(None, "x", None, "y"))
+    face3 = NamedSharding(mesh, P(None, "x", "y"))
+    A = c(nk, n, n) / 6
+    Vq = np.einsum("qij,qkj->qik", A, A.conj()) + 0.35 * np.eye(n)[None]
+    kq = np.array([[np.ravel_multi_index(tuple((np.array(np.unravel_index(k, grid)) - np.array(np.unravel_index(q, grid))) % grid), grid)
+                    for k in range(nk)] for q in range(nk)])
+    sym = SimpleNamespace(q_irr_full_idx=np.arange(nk), kq_map=kq.T, irr_idx_k=np.arange(nk), sym_idx_k=np.zeros(nk, int),
+                          sym_mats_k=np.zeros((2, 3, 3)), nk_red=nk)
+    meta = SimpleNamespace(kgrid=grid, nkx=2, nky=2, nkz=1, nk_tot=nk, nspin=1, nspinor_wfnfile=1, b_id_4_chi_user=8,
+                           mu_basis=SimpleNamespace(n_packed=n, n_logical=n, pack_operator=None))
+    m0, m1 = 2, 6
+    slices = SimpleNamespace(sigma=slice(m0, m1), sigma_sum=slice(0, 8), full=slice(0, nb), b0=0, b4_logical=8)
+    wfns = SimpleNamespace(enk=jnp.asarray(enk), occ=jnp.asarray(occ), slices=slices,
+                           psi_nmu=jax.device_put(psi, face4), green_parent=None)
+    B = c(nk, n, n) / 35
+
+    def fake_bank_chi0(wfns_, meta_, mesh_, z_ry, *, q_ids, mu_ry, rule_tolerance, slots, windows=None,
+                       rule_capacity=None, rules_file=None, time_reversal=False, save_path=None, allow_partial=False,
+                       band_windows=False, remote_margin_ry=None, print_fn=print):
+        f4 = NamedSharding(mesh_, P(None, None, "x", "y"))
+        def chi(points):
+            z = np.asarray(points, np.complex128).ravel()[:, None, None, None]
+            return jax.device_put(B[None] / (z - 0.85) - np.conj(np.swapaxes(B, 1, 2))[None] / (z + 0.85), f4)
+        return chi, dict(source="analytic test chi0", points=int(np.asarray(z_ry).size), windows=len(windows or []),
+                         rule_groups=[dict(sampled_error=0.0)], rule_nodes=0, rule_tolerance=float(rule_tolerance),
+                         band_windows=None)
+    cd.bank_chi0 = fake_bank_chi0
+
+    pair = enk[:, m0:m1] - efermi
+    freqs, index = np.unique(pair, return_inverse=True)
+    request = OnShellRequest(tables_ry=pair[None], names=("pair",), aliases={"pair": 0},
+                             parent_ry=pair[None], frequencies_ry=freqs,
+                             parent_index=np.asarray(index, np.int32).reshape((1,) + pair.shape),
+                             covered_kn=np.ones(pair.shape, bool), omega_range_ev=(-8.0, 8.0))
+
+    def run_layout(dyson_layout):
+        d = tempfile.mkdtemp()
+        handle = dict(V_q=jax.device_put(Vq, face3), imaginary_nodes=6, knot_step_ev=0.5,
+                      residue_reach_ev="auto", knot_chunk=2, band_tile=3,
+                      dyson_layout=dyson_layout, run_dir=d)
+        res = cd.compute_sigma_c_cd_omega_grid(
+            wfns, handle, meta, mesh, sym=sym, config=None,
+            omega_grid_ry=request.frequencies_ry, efermi_ry=efermi,
+            regularization_width_ry=0.02, print_fn=lambda *a: None, run_dir=d,
+            on_shell_request=request)
+        npz = np.load(os.path.join(d, "cd_sigma_own_energy.npz"))
+        return np.asarray(res.sigma_c_kij.slots), np.asarray(npz["dsigma_c_domega_pair"])
+
+    seen_face_plans = []
+    real_build_face = cd.build_dyson_kernels_face
+
+    def spy_build_face(*args, **kwargs):
+        pair, val = real_build_face(*args, **kwargs)
+        seen_face_plans.append((kwargs.get("backend"), kwargs.get("batched_route"), pair.lu_plan))
+        return pair, val
+
+    cd.build_dyson_kernels_face = spy_build_face
+
+    slots_loc, deriv_loc = run_layout("local")
+    assert not seen_face_plans
+    slots_face, deriv_face = run_layout("face")
+    assert len(seen_face_plans) == 1
+    req_backend, req_route, lu_plan = seen_face_plans[0]
+    assert req_backend == "distributed" and req_route == "auto", (req_backend, req_route)
+    assert lu_plan.backend == "native2d", f"expected distributed native2d LU, got {lu_plan.backend!r}"
+    actual_route = lu_plan.route_for((nk * 2, n, n), np.complex128)
+    assert actual_route == "backend_batched", f"expected backend_batched (not batch_reshard), got {actual_route!r}"
+    diff_c = float(np.max(np.abs(slots_face - slots_loc)))
+    diff_d = float(np.max(np.abs(deriv_face - deriv_loc)))
+    assert diff_c < 1e-12, f"CD face vs local Sigma_c mismatch: {diff_c}"
+    assert diff_d < 1e-12, f"CD face vs local dSigma/dw mismatch: {diff_d}"
+    print(f"CD_FACE_PARITY_PASS backend={lu_plan.backend} route={actual_route} diff_c={diff_c:.3e} diff_d={diff_d:.3e}")
+''')
+
+
+def test_cd_face_dyson_matches_local_on_four_cpu_devices():
+    env = dict(os.environ, JAX_PLATFORMS="cpu", JAX_ENABLE_X64="1",
+               XLA_FLAGS=(os.environ.get("XLA_FLAGS", "") + " --xla_force_host_platform_device_count=4").strip())
+    run = subprocess.run([sys.executable, "-c", SCRIPT__cd_face_vs_local_parity],
+                         env=env, capture_output=True, text=True, timeout=600)
+    assert run.returncode == 0 and "CD_FACE_PARITY_PASS" in run.stdout, run.stdout[-3000:] + run.stderr[-3000:]

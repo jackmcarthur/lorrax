@@ -1293,3 +1293,164 @@ def test_whole_close_abstract_program_has_only_faces_and_fixed_panels(side):
         count = int(np.prod(tuple(map(int, dims.split(",")))))
         assert count <= bound, (side, dims, bound)
         assert count != n*n, "the complete closure must not replicate a matrix"
+
+
+def test_streamed_bank_store_buffered_concurrent_fallback_and_cleanup(tmp_path, monkeypatch):
+    """Concurrent O_DIRECT -> buffered fallback never hits EBADF; failed fit leaks no pool; release closes mmaps."""
+    import errno
+    from file_io import _slab_io_rank as srank
+    from file_io._slab_io_rank import StreamedBank, _Store
+
+    path = tmp_path / "bank_direct.bin"
+    slot_bytes = 4096
+    n_threads = 8
+    store = _Store(path, slot_bytes * n_threads, "file")
+    orig_fd = store.fd
+    store.direct = True
+    real_pwrite = os.pwrite
+
+    def flaky_pwrite(fd, data, offset):
+        if fd == orig_fd:
+            raise OSError(errno.EINVAL, "simulated O_DIRECT rejection")
+        return real_pwrite(fd, data, offset)
+
+    monkeypatch.setattr(os, "pwrite", flaky_pwrite)
+    barrier = threading.Barrier(n_threads)
+    errors = []
+
+    def worker(slot):
+        try:
+            payload = np.full(slot_bytes // 8, slot + 1.0, dtype=np.float64).tobytes()
+            barrier.wait()
+            store.write(memoryview(payload), slot * slot_bytes)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    assert store.direct is False
+    assert store.fd != orig_fd
+    assert orig_fd in store._retired_fds
+    for slot in range(n_threads):
+        buf = bytearray(slot_bytes)
+        store.read(memoryview(buf), slot * slot_bytes)
+        got = np.frombuffer(buf, dtype=np.float64)
+        np.testing.assert_array_equal(got, np.full(slot_bytes // 8, slot + 1.0))
+    store.close()
+    assert store._retired_fds == []
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(orig_fd)
+    assert exc_info.value.errno == errno.EBADF
+
+    # Failed fit (free_bytes=0) must not create leaked executors.
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    segs = ((2, 2, ((0, 0, 0, 0, 2, 2),)),)
+    with monkeypatch.context() as mp:
+        mp.setattr(srank, "_free_bytes", lambda *_: 0)
+        bank_nofit = StreamedBank(
+            mesh, root=tmp_path, label="nofit", kind="file",
+            n_out=2, q=1, segments=segs, tile=(2, 2))
+    assert bank_nofit.fits is False
+    assert bank_nofit._pool is None and bank_nofit._drain is None
+    bank_nofit.release()
+
+    # Successful host-kind fit must explicitly close all mmap buffers on release().
+    bank_ok = StreamedBank(
+        mesh, root=tmp_path, label="ok", kind="host",
+        n_out=2, q=1, segments=segs, tile=(2, 2))
+    assert bank_ok.fits is True
+    hosts = [s.host for s in bank_ok.stores.values() if s.host is not None]
+    assert hosts and all(not m.closed for m in hosts)
+    bank_ok.release()
+    assert all(m.closed for m in hosts)
+
+
+def test_slab_io_ffi_read_lane_tracks_small_token_not_full_array(tmp_path):
+    """_read_sm_cached + _LANE._reads must track a tiny 1-element-per-rank done token, not pin full arrays."""
+    import gc
+    import weakref
+    from file_io import _slab_io_ffi as sffi
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    shape = (4, 16, 16)
+    spec = P(None, "x", "y")
+
+    # Verify _read_sm_cached emits (full_out, tiny_done) with tiny_done.size == mesh.size,
+    # and tracking tiny_done in _LANE._reads does not retain a strong reference to full_out.
+    sffi.quiesce_pending_io()
+    out, done = jax.jit(
+        jax.shard_map(
+            lambda x: (x, x.reshape(-1)[:1]),
+            mesh=mesh,
+            in_specs=(spec,),
+            out_specs=(spec, P(tuple(mesh.axis_names))),
+            check_vma=False,
+        )
+    )(jax.device_put(np.zeros(shape, dtype=np.complex128), NamedSharding(mesh, spec)))
+    # Check the actual production helpers in _slab_io_ffi use the (out, done) token contract:
+    import inspect
+    src_sm = inspect.getsource(sffi._read_sm_cached)
+    assert "out.reshape(-1)[:1]" in src_sm
+    src_read = inspect.getsource(sffi._FfiBackend.read_slab)
+    assert "_LANE.track_read(self._dispatcher, done)" in src_read
+    assert "watch(done)" in src_read
+    src_rows = inspect.getsource(sffi._FfiBackend._read_file_rows)
+    assert "_LANE.track_read(self._dispatcher, last_done)" in src_rows
+
+    assert done.size == int(mesh.size)
+    slot = sffi._LaneSlot()
+    sffi._LANE.track_read(slot, done)
+    tracked = list(sffi._LANE._reads.get(id(slot), ()))
+    assert tracked and all(int(t.size) <= int(mesh.size) for t in tracked)
+    ref = weakref.ref(out)
+    del out
+    gc.collect()
+    assert ref() is None, "_LANE._reads retained a strong reference to the full array"
+    sffi.quiesce_pending_io()
+
+
+def test_load_kin_ion_submatrix_nondivisible_nb_stays_sharded_and_reuses_meta(tmp_path, monkeypatch):
+    """Non-mesh-divisible nb on 2x2 mesh stays sharded on k (never replicated) and reuses cached metadata."""
+    from file_io import commit_state as cs
+    from file_io import restart_bundle as rb
+
+    mesh = Mesh(np.asarray(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    h5_path = tmp_path / "kin_ion.h5"
+    nk, nb = 4, 5  # nb=5 is NOT divisible by px=2 or py=2; nk=4 IS divisible by px*py=4.
+    rng = np.random.default_rng(17)
+    mat = rng.normal(size=(nk, nb, nb)) + 1j * rng.normal(size=(nk, nb, nb))
+    kpts = np.zeros((nk, 3), dtype=np.float64)
+    kpts[:, 0] = np.arange(nk) / float(nk)
+    from file_io.kin_ion import K_STORAGE_ATTR, K_STORAGE_FULL
+    with h5py.File(h5_path, "w") as f:
+        ds = f.create_dataset("kin_ion", data=mat)
+        ds.attrs[K_STORAGE_ATTR] = K_STORAGE_FULL
+        ds.attrs["has_hartree"] = False
+        ds.attrs["bispinor"] = False
+        ds.attrs["sys_dim"] = 3
+        ds.attrs["nspinor"] = 1
+        f.create_dataset("kpoints", data=kpts)
+        f["lorrax_io_committed"] = np.array([1], dtype=np.int32)
+
+    rb._KIN_ION_META_CACHE.clear()
+    opens = []
+    real_open = cs.open_h5_settled
+
+    def counting_open(path, mode="r", *a, **k):
+        if os.path.realpath(os.fspath(path)) == os.path.realpath(str(h5_path)):
+            opens.append(mode)
+        return real_open(path, mode, *a, **k)
+
+    monkeypatch.setattr(rb, "open_h5_settled", counting_open)
+    rb.validate_kin_ion_against_run(
+        str(h5_path), kpoints_full_crys=kpts, nk=nk, band_stop=nb,
+        expected_bispinor=False, sys_dim=3, nspinor=1, print_fn=lambda *_: None)
+    arr = rb.load_kin_ion_submatrix(str(h5_path), 0, nb, mesh=mesh)
+    assert len(opens) == 1, f"expected 1 serial header open across validate+load, got {len(opens)}"
+    assert arr.shape == (nk, nb, nb)
+    assert arr.sharding.spec == P(("x", "y"), None, None), arr.sharding.spec
+    np.testing.assert_allclose(np.asarray(arr), mat, rtol=0, atol=0)

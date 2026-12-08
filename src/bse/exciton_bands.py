@@ -554,7 +554,21 @@ def _build_ongrid_q_stacks(data: dict, torus_idx: np.ndarray, mesh_xy: Mesh,
     return cX, cY, ec, partner
 
 
-def _prepare_qpath_star_dedup(Qpath, data, sym, *, kgrid_bse, w_coarse_grid, log):
+def _resolve_isdf_and_dedup_centroids(restart_file, params, input_file, *,
+                                      n_rmu_bundle, wfn, log):
+    """Resolve the active ISDF centroid file and return fractional coordinates for star-dedup."""
+    centroids_path, keep_idx = resolve_isdf_basis(
+        restart_file, params, input_file, n_rmu_bundle=n_rmu_bundle, log=log)
+    from file_io.centroids import read_centroid_table, rows_to_frac
+    _, rows, lattice, _ = read_centroid_table(
+        centroids_path, tuple(int(x) for x in wfn.fft_grid))
+    if keep_idx is not None:
+        rows = rows[np.asarray(keep_idx, dtype=np.int64)]
+    return centroids_path, keep_idx, rows_to_frac(rows, lattice), tuple(int(x) for x in lattice)
+
+
+def _prepare_qpath_star_dedup(Qpath, data, sym, *, kgrid_bse, w_coarse_grid, log,
+                              centroids_frac=None, fft_grid=None):
     """Resolve exchange-tile grid and run early Q-star dedup before Stage 2."""
     _load_deps()
     V_ongrid = data.get("V_q_full")
@@ -571,7 +585,9 @@ def _prepare_qpath_star_dedup(Qpath, data, sym, *, kgrid_bse, w_coarse_grid, log
         wcg = tuple(int(s) for s in w_coarse_grid.split(","))
         if len(wcg) == 3:
             dedup_kgrids.append(np.asarray(wcg, dtype=np.int64))
-    q_star_u, q_star_inv = dedup_star_qpath(Qpath, sym=sym, kgrids=tuple(dedup_kgrids))
+    q_star_u, q_star_inv = dedup_star_qpath(
+        Qpath, sym=sym, kgrids=tuple(dedup_kgrids),
+        centroids_frac=centroids_frac, fft_grid=fft_grid)
     Qpath_u = Qpath[q_star_u]
     nQ_path, nQ_u = int(Qpath.shape[0]), int(Qpath_u.shape[0])
     if nQ_u < nQ_path:
@@ -695,15 +711,70 @@ def _grid_invariant_sym_mats(sym, kgrids=()):
     return np.stack(keep, axis=0)
 
 
+def _centroid_closure_allows_stars(sym, centroids_frac, fft_grid=None) -> bool:
+    """True when ``centroids_frac`` is orbit-closed under ``sym``'s space group.
+
+    ISDF breaks space-group equivalence across a Q-star whenever the centroid
+    set is not closed under the crystal operations (e.g. ``--no-symmetries`` or
+    unclosed k-means centroids).  Checking closure via
+    :func:`symmetry_maps.verify_centroid_orbit_closure` prevents silently
+    aliasing inequivalent Q points.
+    """
+    if sym is None or centroids_frac is None:
+        return True
+    sym_matrices = getattr(sym, "sym_matrices", None)
+    if sym_matrices is None:
+        log.info("  [star-dedup] sym lacks real-space sym_matrices; "
+                 "disabling Q-star collapsing (periodic duplicates only)")
+        return False
+    sym_matrices = np.asarray(sym_matrices)
+    n_sym = int(sym_matrices.shape[0])
+    if n_sym <= 1:
+        return True
+    from ffi import _services
+    _services.ensure_on_path()
+    from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
+
+    translations = getattr(sym, "translations", None)
+    if translations is not None and np.asarray(translations).shape[0] >= n_sym:
+        trans_kw = {"tnp": np.asarray(translations, dtype=np.float64)[:n_sym]}
+    else:
+        trans_kw = {"tau": np.zeros((n_sym, 3), dtype=np.float64)}
+    closure_tol = (min(CLOSURE_TOL_DEFAULT, 0.25 / float(max(fft_grid)))
+                   if fft_grid is not None else CLOSURE_TOL_DEFAULT)
+    try:
+        verdict = verify_centroid_orbit_closure(
+            np.asarray(centroids_frac, dtype=np.float64),
+            sym_matrices,
+            **trans_kw,
+            tol=closure_tol,
+        )
+    except ValueError as exc:
+        log.info(f"  [star-dedup] centroid orbit closure check failed ({exc}); "
+                 "disabling Q-star collapsing (periodic duplicates only)")
+        return False
+    if not verdict.closed:
+        log.info(f"  [star-dedup] ISDF centroids are not orbit-closed "
+                 f"(worst_residual={verdict.worst_residual:.3e} > tol={closure_tol:.3e}); "
+                 "disabling Q-star collapsing (periodic duplicates only)")
+        return False
+    return True
+
+
 def dedup_star_qpath(Qpath, *, sym=None, kgrids=(), keep_indices=(),
+                     centroids_frac=None, fft_grid=None,
                      tol: float = 1e-9):
     """Deduplicate periodic-identical and star-equivalent Q rows along ``Qpath``.
 
     Two path rows ``Q_a, Q_b`` are equivalent when ``S @ Q_a == Q_b (mod 1)``
     for an active symmetry ``S`` of ``sym`` that preserves every grid in
     ``kgrids`` (when ``sym is None``, only exact periodic duplicates
-    ``Q_a == Q_b (mod 1)`` are collapsed).  Rows in ``keep_indices`` are
-    always retained as distinct representatives if needed.
+    ``Q_a == Q_b (mod 1)`` are collapsed).  When ``centroids_frac`` is
+    supplied, ISDF centroid orbit closure is verified via
+    :func:`symmetry_maps.verify_centroid_orbit_closure`; symmetry-broken
+    centroid sets fall back to periodic-duplicate-only deduplication so
+    inequivalent Q points are never silently aliased.  Rows in ``keep_indices``
+    are always retained as distinct representatives if needed.
 
     Returns ``(unique_idx, inv_idx)`` as int32 1-D arrays with
     ``len(inv_idx) == len(Qpath)`` and ``unique_idx[inv_idx[i]]`` naming the
@@ -714,7 +785,9 @@ def dedup_star_qpath(Qpath, *, sym=None, kgrids=(), keep_indices=(),
     nQ = int(q_arr.shape[0])
     if nQ == 0:
         return np.empty((0,), dtype=np.int32), np.empty((0,), dtype=np.int32)
-    mats = _grid_invariant_sym_mats(sym, kgrids)
+    sym_eff = (sym if _centroid_closure_allows_stars(sym, centroids_frac, fft_grid)
+               else None)
+    mats = _grid_invariant_sym_mats(sym_eff, kgrids)
     keep_set = {int(i) for i in keep_indices}
     unique_idx: list[int] = []
     unique_stars: list[np.ndarray] = []
@@ -1005,6 +1078,7 @@ def build_path_solver_davidson(mesh_xy: Mesh, nkx: int, nky: int, nkz: int,
         stability.append((float(last["lam_min_ry"]), int(last["n_special"])))
         info = last["info"]
         lo = int(last["n_special"])
+        bse_nontda.release_last_davidson_vectors()
         return ev, np.asarray(info["residuals"])[lo:lo + n_eig] * RY_TO_MEV
 
     def solve_path(psi_cQ_X, psi_cQ_Y, eps_cQ, V_Q,
@@ -1307,7 +1381,8 @@ def _log_stability(solver, nQ, log):
 
 
 def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_q0,
-                 *, cert_rows=(), Qpath=None, sym=None, kgrids=(), head_mbz=False):
+                 *, cert_rows=(), Qpath=None, sym=None, kgrids=(), head_mbz=False,
+                 centroids_frac=None, fft_grid=None):
     """The per-Q lowest-``n_eig`` solver of the band scan: the Davidson (cap
     ``max(30, min(200, n_phys // 2))`` iterations)."""
     _load_deps()
@@ -1322,7 +1397,8 @@ def _band_solver(args, mesh_xy, nkx, nky, nkz, nc_pad, nv_pad, n_cond, n_val, W_
         path_certs = [int(i) for i in cert_rows if int(i) < nQ_path]
         u_idx, inv_idx = dedup_star_qpath(
             Qpath, sym=sym, kgrids=kgrids,
-            keep_indices=path_certs)
+            keep_indices=path_certs,
+            centroids_frac=centroids_frac, fft_grid=fft_grid)
         if u_idx.size < nQ_path:
             q_star_map = (u_idx, inv_idx)
             log.info(f"  [star-dedup] Q-path reduced {nQ_path} -> {u_idx.size} "
@@ -2841,8 +2917,9 @@ def main(argv=None):
         # it returns the PARENT's table and the column slice back to this
         # bundle's basis.  See resolve_isdf_basis for why those are different
         # questions and why the deck alone cannot answer the second.
-        centroids_path, keep_idx = resolve_isdf_basis(
-            restart_file, params, args.input, n_rmu_bundle=n_rmu, log=log)
+        centroids_path, keep_idx, centroids_frac_dedup, fft_grid_dedup = (
+            _resolve_isdf_and_dedup_centroids(
+                restart_file, params, args.input, n_rmu_bundle=n_rmu, wfn=wfn, log=log))
         params["centroids_file"] = centroids_path
 
         # ── htransform setup + Q path (with early Q-star dedup + on-grid bypass) ─
@@ -2855,7 +2932,8 @@ def main(argv=None):
         (Qpath_u, nQ_u, q_star_u, q_star_inv, V_ongrid, kgrid_vq, vq_src,
          dedup_kgrids) = _prepare_qpath_star_dedup(
             Qpath, data, sym, kgrid_bse=kgrid_bse,
-            w_coarse_grid=args.w_coarse_grid, log=log)
+            w_coarse_grid=args.w_coarse_grid, log=log,
+            centroids_frac=centroids_frac_dedup, fft_grid=fft_grid_dedup)
         _star_reduced = nQ_u < nQ_path
         log(f"Q path: {nQ_path} path points ({nQ_u} star-inequivalent), "
             f"nodes at {list(map(int, node_idx))} labels {node_labels}")
@@ -3268,7 +3346,8 @@ def main(argv=None):
                               n_cond, n_val, W_q0,
                               cert_rows=tuple(cert_idx_u) + tuple(range(nQ_u, nQ_u + n_cert)),
                               Qpath=Qpath_u, sym=sym,
-                              kgrids=tuple(dedup_kgrids), head_mbz=head_mbz)
+                              kgrids=tuple(dedup_kgrids), head_mbz=head_mbz,
+                              centroids_frac=centroids_frac_dedup, fft_grid=fft_grid_dedup)
         tick("w_r_and_build", t0)
         stages.result(f"W_R on {nkx} x {nky} x {nkz}; "
                       + (f"full BSE, {args.full_solver} solver, " if partner is not None else

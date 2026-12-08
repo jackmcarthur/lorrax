@@ -50,9 +50,11 @@ Robustness assumptions for the active-space partition:
 from __future__ import annotations
 
 import functools as _functools
+import itertools as _itertools
 import logging
 import os
 import time
+import weakref as _weakref
 from dataclasses import dataclass, replace
 from typing import Callable, NamedTuple
 
@@ -1967,6 +1969,28 @@ def _exact_real_diag_check(H: jax.Array) -> tuple[bool, np.ndarray]:
 # meaningful.
 
 _PSI_G_CACHE: dict = {}
+_PSI_G_TOKEN_SEQ = _itertools.count(1)
+
+
+def clear_psi_g_cache() -> None:
+    """Release all cached DFT ``psi(G)`` / ``box_index`` device buffers."""
+    _PSI_G_CACHE.clear()
+
+
+def _psi_g_identity_token(obj):
+    """Return ``(token, weakref_or_none)`` preventing CPython ``id()`` ABA reuse."""
+    try:
+        ref = _weakref.ref(obj)
+        return ("wref", id(obj)), ref
+    except TypeError:
+        tok = getattr(obj, "_psi_g_cache_token", None)
+        if tok is None:
+            tok = next(_PSI_G_TOKEN_SEQ)
+            try:
+                setattr(obj, "_psi_g_cache_token", tok)
+            except (AttributeError, TypeError):
+                return None, None
+        return ("tok", tok), None
 
 
 @_functools.lru_cache(maxsize=None)
@@ -2011,12 +2035,27 @@ def _dft_psi_sphere(inputs):
         bool(inputs.config.bispinor), inputs.config.bispinor_gw)
     carrier_bispinor = bool(representation.current_bispinor)
     carrier_lift = representation.current_lift
-    # The device placement is mesh-specific.  Keeping the mesh in the key
-    # prevents a later calculation in the same process from reusing a buffer
-    # whose devices belong to an earlier runtime.
-    key = (id(inputs.wfn), id(inputs.mesh_xy), b_lo, b_hi,
-           carrier_bispinor, carrier_lift, inputs.sym.parent_k_domain)
-    hit = _PSI_G_CACHE.get(key)
+    # Key with weakref / monotonic token (never raw id(wfn) alone, avoiding
+    # CPython address-reuse ABA hazards across loaders/meshes in one process).
+    wfn_tok, wfn_ref = _psi_g_identity_token(inputs.wfn)
+    mesh_tok, mesh_ref = _psi_g_identity_token(inputs.mesh_xy)
+    key = (
+        None if (wfn_tok is None or mesh_tok is None) else (
+            wfn_tok, mesh_tok, b_lo, b_hi,
+            carrier_bispinor, carrier_lift, inputs.sym.parent_k_domain)
+    )
+    hit = None
+    if key is not None:
+        entry = _PSI_G_CACHE.get(key)
+        if entry is not None:
+            e_wref, e_mref, e_val = entry
+            wfn_ok = (e_wref is None) or (e_wref() is inputs.wfn)
+            mesh_ok = (e_mref is None) or (e_mref() is inputs.mesh_xy)
+            live_ok = not (isinstance(e_val[0], jax.Array) and e_val[0].is_deleted())
+            if wfn_ok and mesh_ok and live_ok:
+                hit = e_val
+            else:
+                _PSI_G_CACHE.pop(key, None)
     if hit is None:
         # ONE-TIME ROW.  The section is entered every iteration but only
         # the first does work, so ``vh.psi_load``'s count is the iteration
@@ -2037,7 +2076,12 @@ def _dft_psi_sphere(inputs):
             bidx = inputs.wfn.box_index_dev(
                 k=inputs.sym.parent_k_domain, mesh=inputs.mesh_xy)
         hit = (psi, bidx)
-        _PSI_G_CACHE[key] = hit
+        if key is not None:
+            _PSI_G_CACHE[key] = (wfn_ref, mesh_ref, hit)
+            if wfn_ref is not None:
+                _weakref.finalize(inputs.wfn, _PSI_G_CACHE.pop, key, None)
+            if mesh_ref is not None:
+                _weakref.finalize(inputs.mesh_xy, _PSI_G_CACHE.pop, key, None)
     return hit
 
 
@@ -6686,11 +6730,14 @@ def run_sc_driver(
         f"  SC: mode={config.compute_mode.value}, max_iter={sc.max_iter}, "
         f"tol={sc.tol_ev:.1e} eV, accel={sc.accelerator}, "
         f"depth={sc.history_depth}")
-    state_final, rms_history = run_self_consistency(
-        state_init, inputs,
-        max_iter=sc.max_iter, tol_ev=sc.tol_ev,
-        history_depth=sc.history_depth,
-    )
+    try:
+        state_final, rms_history = run_self_consistency(
+            state_init, inputs,
+            max_iter=sc.max_iter, tol_ev=sc.tol_ev,
+            history_depth=sc.history_depth,
+        )
+    finally:
+        clear_psi_g_cache()
     verdict = state_final.convergence_verdict
     if verdict is None:
         raise RuntimeError(

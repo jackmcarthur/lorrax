@@ -2191,7 +2191,7 @@ def _coulomb_algebra_cached(mesh_xy, n_packed, n_logical, layout, room=None, nb=
                 kernel = _build_checked(mesh_eig, "distributed", gemm_route="auto")
                 kernel.eigh_plan = mesh_eig
                 return kernel
-    eig = plan("eigh", mesh_xy, backend="distributed", n=n_packed,
+    eig = plan("eigh", mesh_xy, backend=resolution.eigh_backend, n=n_packed,
                batched_route=resolution.batched_route, budget_bytes=room)
     if room is not None and eig.backend == ONE_DEVICE and n_packed % px == 0 and n_packed % py == 0:
         admitted, reason = eig.admits_local_batch(
@@ -2275,7 +2275,7 @@ _COULOMB_ROOTS: dict = {}
 
 
 def release_coulomb_cache():
-    """Release the bare-operator and root holds after their last screening use.
+    """Release the bare-operator, root, and photon-V host holds after their last screening use.
 
     Ordinary callers keep their arrays; only the cache's references are
     removed. One-shot GW calls this before Sigma, and QSGW after its final
@@ -2284,6 +2284,7 @@ def release_coulomb_cache():
     _COULOMB_ROOTS.clear()
     _COULOMB_OPERATORS.clear()
     _OPERATOR_DIGESTS.clear()
+    _PHOTON_V_HOST.clear()
 
 
 def _coulomb_batch(meta, config, bank_io, mesh_xy, q_span, execute):
@@ -2303,6 +2304,8 @@ def _coulomb_batch(meta, config, bank_io, mesh_xy, q_span, execute):
         return roots is not None and all(not value.is_deleted() and value.sharding == face
                                          for value in roots[:2])
 
+    for stale_dead in [k for k, v in _COULOMB_ROOTS.items() if not usable(v)]:
+        del _COULOMB_ROOTS[stale_dead]
     held = _COULOMB_ROOTS.get(key)
     if usable(held):
         return held
@@ -2317,7 +2320,14 @@ def _coulomb_batch(meta, config, bank_io, mesh_xy, q_span, execute):
                 return _q_span_slice(cover[0], a, b, mesh_xy), _q_span_slice(cover[1], a, b, mesh_xy), list(cover[2][a:b])
     h, hi, ranks = _coulomb_roots(meta, basis, resource, layout, mesh_xy, q_span, execute)
     if key is not None:
-        for stale in [k for k in _COULOMB_ROOTS if k[0] != token]:
+        lo_new, hi_new = key[1]
+        for stale in [
+            k for k, v in _COULOMB_ROOTS.items()
+            if (k[0] != token
+                or k[2:] != key[2:]
+                or not (k[1][1] <= lo_new or hi_new <= k[1][0])
+                or not usable(v))
+        ]:
             del _COULOMB_ROOTS[stale]
         _COULOMB_ROOTS[key] = (h, hi, ranks)
     return h, hi, ranks

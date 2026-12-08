@@ -39,7 +39,7 @@ from .tagged_arrays import (BAND_WINDOW_SCHEMA_DATASET, BAND_WINDOW_SCHEMA_VERSI
     _mu_logical_shape, _restart_write_log_on, _shape_receipt_attrs,
     _stamp_qirr, _validate_shape_receipt, coulomb_policy_from_config,
     compare_coulomb_policy, parse_coulomb_policy, format_coulomb_policy)
-from .commit_state import (GUARD_SETTLE_S, open_h5_settled,
+from .commit_state import (GUARD_SETTLE_S, assert_committed, open_h5_settled,
                            rank0_read_payload, set_commit_state)
 
 log = get_logger(__name__)
@@ -4095,6 +4095,39 @@ def load_kin_ion_submatrix(
 		h5_path, "kin_ion", band_start, band_stop, mesh=mesh)
 
 
+_KIN_ION_META_CACHE: dict[tuple[str, str], tuple[tuple[int, int], tuple]] = {}
+
+
+def _kin_ion_stat_stamp(h5_path) -> tuple[str, tuple[int, int]]:
+	raw_path = os.fspath(h5_path)
+	real = os.path.realpath(os.path.abspath(raw_path))
+	st = os.stat(raw_path)
+	return real, (int(st.st_mtime_ns), int(st.st_size))
+
+
+def _read_kin_ion_provenance_from_handle(h5, *, h5_path) -> dict:
+	from file_io.kin_ion import (K_STORAGE_FULL, K_STORAGE_IBZ)
+	raw_path = os.fspath(h5_path)
+	assert_committed(h5, path=raw_path)
+	if "kin_ion" not in h5:
+		raise KeyError("Dataset 'kin_ion' missing from kin_ion file")
+	star = _read_star_map_from_handle(h5, "kin_ion", path=raw_path)
+	ds = h5["kin_ion"]
+	shape = tuple(int(s) for s in ds.shape)
+	out = {k: v for k, v in ds.attrs.items()}
+	out["_shape"] = shape
+	out["_k_storage"] = (K_STORAGE_FULL if star is None else K_STORAGE_IBZ)
+	out["_nk_logical"] = (int(shape[0]) if star is None else int(star[0].size))
+	try:
+		real, stamp = _kin_ion_stat_stamp(raw_path)
+		if len(shape) == 3:
+			_KIN_ION_META_CACHE[(real, "kin_ion")] = (
+				stamp, (star, shape[0], shape[1], shape[2]))
+	except OSError:
+		pass
+	return out
+
+
 def validate_kin_ion_against_run(
 	h5_path: str,
 	*,
@@ -4112,9 +4145,15 @@ def validate_kin_ion_against_run(
 	``kpoints_full_crys`` (the run's ``(nk, 3)`` full-BZ list, the order it
 	indexes the unfolded slab with) is checked against the file's own
 	(:func:`check_kpoints_against_run`)."""
-	attrs = read_kin_ion_provenance(h5_path)
-	if kpoints_full_crys is not None:
-		check_kpoints_against_run(h5_path, kpoints_full_crys, print_fn=print_fn)
+	raw_path = os.fspath(h5_path)
+	if not os.path.exists(raw_path):
+		raise FileNotFoundError(f"kin_ion file not found: {raw_path}")
+	with open_h5_settled(raw_path, "r") as h5:
+		attrs = _read_kin_ion_provenance_from_handle(h5, h5_path=raw_path)
+		if kpoints_full_crys is not None:
+			_check_kpoints_from_handle(
+				h5, os.path.basename(raw_path), kpoints_full_crys,
+				print_fn=print_fn)
 	if bool(attrs.get("has_hartree", False)):
 		raise ValueError(
 			"kin_ion.h5 has has_hartree=True: this retired format folds V_H "
@@ -4155,6 +4194,40 @@ def validate_kin_ion_against_run(
 	return attrs
 
 
+@functools.lru_cache(maxsize=None)
+def _slice_band_submatrix_fn(mesh: Mesh, out_spec: P, nb: int):
+	"""Trim padded ``(nk, nb_pad_x, nb_pad_y)`` to ``(nk, nb, nb)`` on ``out_spec``."""
+	out_sh = NamedSharding(mesh, out_spec)
+
+	@functools.partial(jax.jit, out_shardings=out_sh)
+	def _trim(x):
+		return x[:, :nb, :nb]
+
+	return _trim
+
+
+def _best_submatrix_spec(nk: int, nb: int, mesh: Mesh) -> P:
+	"""Highest-parallelism valid PartitionSpec for ``(nk, nb, nb)`` on ``('x','y')``."""
+	px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+	if nb % px == 0 and nb % py == 0:
+		return P(None, "x", "y")
+	if nk % (px * py) == 0:
+		return P(("x", "y"), None, None)
+	if nk % px == 0 and nb % py == 0:
+		return P("x", None, "y")
+	if nk % py == 0 and nb % px == 0:
+		return P("y", "x", None)
+	if nk % px == 0:
+		return P("x", None, None)
+	if nk % py == 0:
+		return P("y", None, None)
+	if nb % px == 0:
+		return P(None, "x", None)
+	if nb % py == 0:
+		return P(None, None, "y")
+	return P(None, None, None)
+
+
 def _load_matrix_submatrix(
 	h5_path: str,
 	dataset: str,
@@ -4164,22 +4237,32 @@ def _load_matrix_submatrix(
 	mesh: Mesh | None,
 ) -> jax.Array:
 	"""Format-owned collective slab read plus authenticated star unfold."""
+	from file_io._slab_io_ffi import prechecked_ro_open
 	from file_io.kin_ion import _unfold_if_ibz
 	from file_io.slab_io import SlabIO
 	if band_stop <= band_start:
 		raise ValueError(f"Invalid band slice [{band_start}, {band_stop})")
+	raw_path = os.fspath(h5_path)
 	# Authenticate the dataset's own k-storage stamp and star tables once on
-	# rank 0 before issuing any collective payload read.
+	# rank 0 before issuing any collective payload read (reusing the validated
+	# provenance cache when stat stamp matches to avoid redundant opens).
 	def _read_submatrix_meta():
-		if not os.path.exists(h5_path):
-			raise FileNotFoundError(f"kin_ion file not found: {h5_path}")
-		with open_h5_settled(h5_path, "r") as h5:
-			st = _read_star_map_from_handle(h5, dataset, path=h5_path)
+		if not os.path.exists(raw_path):
+			raise FileNotFoundError(f"kin_ion file not found: {raw_path}")
+		real, stamp = _kin_ion_stat_stamp(raw_path)
+		cached = _KIN_ION_META_CACHE.get((real, dataset))
+		if cached is not None and cached[0] == stamp:
+			return cached[1]
+		with open_h5_settled(raw_path, "r") as h5:
+			assert_committed(h5, path=raw_path)
+			st = _read_star_map_from_handle(h5, dataset, path=raw_path)
 			nk_s, nb_t, nb_t2 = (int(x) for x in h5[dataset].shape)
-		return st, nk_s, nb_t, nb_t2
+		meta = (st, nk_s, nb_t, nb_t2)
+		_KIN_ION_META_CACHE[(real, dataset)] = (stamp, meta)
+		return meta
 
 	star, nk_stored, nb_total, nb_total2 = rank0_read_payload(
-		h5_path, stage=f"restart.load_matrix_submatrix/{dataset}",
+		raw_path, stage=f"restart.load_matrix_submatrix/{dataset}",
 		read=_read_submatrix_meta, mesh=mesh)
 	if nb_total != nb_total2:
 		raise ValueError(
@@ -4191,24 +4274,34 @@ def _load_matrix_submatrix(
 			f"has {nb_total}. Regenerate kin_ion.h5 with at least -n "
 			f"{band_stop}.")
 	nb = band_stop - band_start
-	can_shard = (
+	has_xy = (
 		mesh is not None
 		and "x" in getattr(mesh, "axis_names", ())
 		and "y" in getattr(mesh, "axis_names", ())
-		and nb % int(mesh.shape["x"]) == 0
-		and nb % int(mesh.shape["y"]) == 0
 	)
-	spec = P(None, "x", "y") if can_shard else P(None, None, None)
-	with SlabIO(h5_path, mode="r", mesh=mesh) as io:
+	if has_xy:
+		px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+		nb_pad_x = ((nb + px - 1) // px) * px
+		nb_pad_y = ((nb + py - 1) // py) * py
+		read_spec = P(None, "x", "y")
+	else:
+		nb_pad_x = nb_pad_y = nb
+		read_spec = P(None, None, None)
+	with prechecked_ro_open(raw_path), SlabIO(raw_path, mode="r", mesh=mesh) as io:
 		arr = io.read_slab(
 			dataset,
-			shape=(nk_stored, nb, nb),
+			shape=(nk_stored, nb_pad_x, nb_pad_y),
+			valid_shape=(nk_stored, nb, nb),
 			offset=(0, band_start, band_start),
 			dtype=jnp.complex128,
 			mesh=mesh,
-			partition_spec=spec,
+			partition_spec=read_spec,
 		)
-	return _unfold_if_ibz(arr, star)
+	arr = _unfold_if_ibz(arr, star)
+	if has_xy and (nb_pad_x != nb or nb_pad_y != nb):
+		out_spec = _best_submatrix_spec(int(arr.shape[0]), nb, mesh)
+		arr = _slice_band_submatrix_fn(mesh, out_spec, nb)(arr)
+	return arr
 
 
 def read_kin_ion_provenance(h5_path: str) -> dict:
@@ -4224,21 +4317,11 @@ def read_kin_ion_provenance(h5_path: str) -> dict:
 	the star reduction otherwise, and every check about "does this file
 	match my run" wants the logical one.
 	"""
-	from file_io.kin_ion import (K_STORAGE_FULL, K_STORAGE_IBZ)
-	if not os.path.exists(h5_path):
-		raise FileNotFoundError(f"kin_ion file not found: {h5_path}")
-	with open_h5_settled(h5_path, "r") as h5:
-		if "kin_ion" not in h5:
-			raise KeyError("Dataset 'kin_ion' missing from kin_ion file")
-		star = _read_star_map_from_handle(h5, "kin_ion", path=h5_path)
-		ds = h5["kin_ion"]
-		out = {k: v for k, v in ds.attrs.items()}
-		out["_shape"] = tuple(int(s) for s in ds.shape)
-		out["_k_storage"] = (K_STORAGE_FULL if star is None
-		                     else K_STORAGE_IBZ)
-		out["_nk_logical"] = (int(ds.shape[0]) if star is None
-		                      else int(star[0].size))
-	return out
+	raw_path = os.fspath(h5_path)
+	if not os.path.exists(raw_path):
+		raise FileNotFoundError(f"kin_ion file not found: {raw_path}")
+	with open_h5_settled(raw_path, "r") as h5:
+		return _read_kin_ion_provenance_from_handle(h5, h5_path=raw_path)
 
 
 def read_full_bz_dataset(h5_path: str, dataset: str = "kin_ion"):

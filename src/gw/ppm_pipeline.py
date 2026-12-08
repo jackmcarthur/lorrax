@@ -688,56 +688,71 @@ def write_band_checkpoints(payload, *, directory, print_fn):
     """
     import os
     import h5py
+    from common.collectives import _reserve_staging_path, _unlink_if_present
     h5_path = os.path.join(directory, "sigma_band_checkpoints.h5")
     dat_path = os.path.join(directory, "sigma_band_checkpoints.dat")
     if jax.process_index() != 0:
         return h5_path, dat_path
     rows, b0 = payload["kirr_fullids"], int(payload["b0"])
-    with h5py.File(h5_path, "w") as f:
-        f.attrs["schema"] = "sigma-band-checkpoints-v1"
-        f.attrs["units"] = "eV (Sigma_c), dimensionless (derivative, Z)"
-        f.create_dataset("union_counts", data=np.asarray(payload["union_counts"], np.int64))
-        f.create_dataset("enk_ev", data=payload["enk_ev"])
-        f.create_dataset("omega_eval_ev", data=payload["omega_eval_ev"])
-        f.create_dataset("kirr_fullids", data=rows)
-        f.attrs["b0"] = b0
-        f.attrs["n_target"] = int(payload["n_target"])
-        g = f.create_group("union_raw")
-        for i, tab in enumerate(payload["raw_union"]):
-            gi = g.create_group(f"c{i:02d}_N{payload['union_counts'][i]}")
-            for name, value in tab.items():
-                scale = RYD_TO_EV if name in ("pair", "dft0") else 1.0
-                gi.create_dataset(name, data=np.asarray(value) * scale)
-        for m in payload["members"]:
-            gm = f.create_group(f"N{m['count']}")
-            for key in ("counts", "requested", "union_index"):
-                gm.attrs[key] = np.asarray(m[key], np.int64)
-            for key in ("beta", "omega_ev", "residual_ev", "n_failed", "fit_vs_combination_ev"):
-                gm.attrs[key] = m[key]
-            gm.attrs["notes"] = "\n".join(m["notes"])
-            gm.create_dataset("tail_ratio", data=m["tail_ratio"])
-            gm.create_dataset("s_inf_fit_pair_ev", data=m["s_inf_fit_ev"])
-            for arm in ("raw", "shell"):
-                ga = gm.create_group(arm)
-                for name, value in m[arm].items():
+    tmp_h5 = _reserve_staging_path(h5_path)
+    try:
+        with h5py.File(tmp_h5, "w") as f:
+            f.attrs["schema"] = "sigma-band-checkpoints-v1"
+            f.attrs["units"] = "eV (Sigma_c), dimensionless (derivative, Z)"
+            f.create_dataset("union_counts", data=np.asarray(payload["union_counts"], np.int64))
+            f.create_dataset("enk_ev", data=payload["enk_ev"])
+            f.create_dataset("omega_eval_ev", data=payload["omega_eval_ev"])
+            f.create_dataset("kirr_fullids", data=rows)
+            f.attrs["b0"] = b0
+            f.attrs["n_target"] = int(payload["n_target"])
+            g = f.create_group("union_raw")
+            for i, tab in enumerate(payload["raw_union"]):
+                gi = g.create_group(f"c{i:02d}_N{payload['union_counts'][i]}")
+                for name, value in tab.items():
                     scale = RYD_TO_EV if name in ("pair", "dft0") else 1.0
-                    ga.create_dataset(name, data=np.asarray(value) * scale)
-    with open(dat_path, "w") as f:
-        f.write("# LORRAX band_extrapolation_checkpoints: one-shot on-shell Sigma_c(E_DFT) "
-                "(dft0 table, q->0 head included) and Z, raw S(N) and spectral-shell S_hat(N)\n")
-        f.write("# k_irr band E_DFT_eV N ReSigC_raw_eV ReSigC_shell_eV ImSigC_raw_eV "
-                "ImSigC_shell_eV Z_raw Z_shell\n")
-        enk = payload["enk_ev"]
-        for m in payload["members"]:
-            r, sh = m["raw"], m["shell"]
-            for a, kf in enumerate(rows):
-                for j in range(enk.shape[1]):
-                    f.write(f"{a + 1:4d} {b0 + j + 1:5d} {enk[kf, j]:14.8f} {m['count']:5d} "
-                            f"{np.real(r['dft0'][kf, j]) * RYD_TO_EV:14.8f} "
-                            f"{np.real(sh['dft0'][kf, j]) * RYD_TO_EV:14.8f} "
-                            f"{np.imag(r['dft0'][kf, j]) * RYD_TO_EV:14.8f} "
-                            f"{np.imag(sh['dft0'][kf, j]) * RYD_TO_EV:14.8f} "
-                            f"{r['z'][kf, j]:12.8f} {sh['z'][kf, j]:12.8f}\n")
+                    gi.create_dataset(name, data=np.asarray(value) * scale)
+            for m in payload["members"]:
+                gm = f.create_group(f"N{m['count']}")
+                for key in ("counts", "requested", "union_index"):
+                    gm.attrs[key] = np.asarray(m[key], np.int64)
+                for key in ("beta", "omega_ev", "residual_ev", "n_failed", "fit_vs_combination_ev"):
+                    gm.attrs[key] = m[key]
+                gm.attrs["notes"] = "\n".join(m["notes"])
+                gm.create_dataset("tail_ratio", data=m["tail_ratio"])
+                gm.create_dataset("s_inf_fit_pair_ev", data=m["s_inf_fit_ev"])
+                for arm in ("raw", "shell"):
+                    ga = gm.create_group(arm)
+                    for name, value in m[arm].items():
+                        scale = RYD_TO_EV if name in ("pair", "dft0") else 1.0
+                        ga.create_dataset(name, data=np.asarray(value) * scale)
+        os.replace(tmp_h5, h5_path)
+        tmp_h5 = None
+    finally:
+        if tmp_h5 is not None:
+            _unlink_if_present(tmp_h5)
+    tmp_dat = _reserve_staging_path(dat_path)
+    try:
+        with open(tmp_dat, "w") as f:
+            f.write("# LORRAX band_extrapolation_checkpoints: one-shot on-shell Sigma_c(E_DFT) "
+                    "(dft0 table, q->0 head included) and Z, raw S(N) and spectral-shell S_hat(N)\n")
+            f.write("# k_irr band E_DFT_eV N ReSigC_raw_eV ReSigC_shell_eV ImSigC_raw_eV "
+                    "ImSigC_shell_eV Z_raw Z_shell\n")
+            enk = payload["enk_ev"]
+            for m in payload["members"]:
+                r, sh = m["raw"], m["shell"]
+                for a, kf in enumerate(rows):
+                    for j in range(enk.shape[1]):
+                        f.write(f"{a + 1:4d} {b0 + j + 1:5d} {enk[kf, j]:14.8f} {m['count']:5d} "
+                                f"{np.real(r['dft0'][kf, j]) * RYD_TO_EV:14.8f} "
+                                f"{np.real(sh['dft0'][kf, j]) * RYD_TO_EV:14.8f} "
+                                f"{np.imag(r['dft0'][kf, j]) * RYD_TO_EV:14.8f} "
+                                f"{np.imag(sh['dft0'][kf, j]) * RYD_TO_EV:14.8f} "
+                                f"{r['z'][kf, j]:12.8f} {sh['z'][kf, j]:12.8f}\n")
+        os.replace(tmp_dat, dat_path)
+        tmp_dat = None
+    finally:
+        if tmp_dat is not None:
+            _unlink_if_present(tmp_dat)
     for m in payload["members"]:
         log.debug(f"  Σc band checkpoint N = {m['count']}: counts {m['counts']}, "
                  f"Ω = {m['omega_ev']:.2f} eV, β = {m['beta']:.1f}, "

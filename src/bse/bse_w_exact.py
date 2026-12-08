@@ -362,7 +362,8 @@ def _symmetry_tables(input_file: str, *, wfn=None):
         return wfn.symmetry()
     from wfn_loader import WfnLoader
     from .bse_io import _parse_wfn_path
-    return WfnLoader(_parse_wfn_path(input_file)).symmetry()
+    with WfnLoader(_parse_wfn_path(input_file)) as _wfn:
+        return _wfn.symmetry()
 
 
 def _symmetry_reduced_q_list(input_file: str, *, wfn=None) -> np.ndarray:

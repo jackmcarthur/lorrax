@@ -1031,101 +1031,106 @@ def load_qp_rotation(restart_file, input_file, qp_rotations_file, *, header,
     refuse_conflicting_qp_state_sources(
         wfn_path=wfn_path, qp_rotations_file=path,
         state_artifact_path=restart_file, where="bse qp_rotations_file")
-    if wfn is None:
+    owned_wfn = wfn is None
+    if owned_wfn:
         wfn = WfnLoader(wfn_path)
-    if sym is None:
-        sym = wfn.symmetry()
-    # The BSE's k rows are the C-order grid; the star tables below index
-    # the symmetry service's full-BZ list, so both must be that grid.
-    grid_k = _generate_kpts_grid(*(int(n) for n in header["grid"]))
-    dk = np.asarray(sym.unfolded_kpts, dtype=np.float64) - grid_k
-    if dk.shape != grid_k.shape or np.abs(dk - np.rint(dk)).max() > 1e-8:
-        raise ValueError(
-            f"GATE bse_qp_k_order: got a symmetry-service full-BZ list that "
-            f"is not the BSE's C-order {tuple(header['grid'])} grid; want "
-            f"the same rows.  why: U, E and the star tables are indexed by "
-            f"that list, the restart psi by the grid.")
+    try:
+        if sym is None:
+            sym = wfn.symmetry()
+        # The BSE's k rows are the C-order grid; the star tables below index
+        # the symmetry service's full-BZ list, so both must be that grid.
+        grid_k = _generate_kpts_grid(*(int(n) for n in header["grid"]))
+        dk = np.asarray(sym.unfolded_kpts, dtype=np.float64) - grid_k
+        if dk.shape != grid_k.shape or np.abs(dk - np.rint(dk)).max() > 1e-8:
+            raise ValueError(
+                f"GATE bse_qp_k_order: got a symmetry-service full-BZ list that "
+                f"is not the BSE's C-order {tuple(header['grid'])} grid; want "
+                f"the same rows.  why: U, E and the star tables are indexed by "
+                f"that list, the restart psi by the grid.")
 
-    irr, sidx, nss = symmetry_maps.star_tables_of(sym)
-    kirr = np.asarray(sym.kirr_fullids, dtype=np.int64)
-    stored = read_star_map(path, "U_mnk")
-    parent, anti = star_parents(irr, sidx, nss, kirr)
+        irr, sidx, nss = symmetry_maps.star_tables_of(sym)
+        kirr = np.asarray(sym.kirr_fullids, dtype=np.int64)
+        stored = read_star_map(path, "U_mnk")
+        parent, anti = star_parents(irr, sidx, nss, kirr)
 
-    if mesh_xy is not None:
-        meta_artifact = _read_qp_rotations_metadata(path)
-        authenticate_qp_rotations_source_wfn(meta_artifact, wfn, artifact_path=path)
-        q0, q1 = (int(v) for v in np.asarray(meta_artifact["band_range"], dtype=np.int64))
-        try:
-            assert_bse_window_in_zeta_training(header, q0, q1)
-        except BseWindowOutsideZetaTrainingError as exc:
-            raise ValueError(
-                f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
-                f"{os.path.basename(path)}; want it inside the restart's ζ "
-                f"training.  why: eq. (2) needs every DFT band of the block, and a "
-                f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
-                f"with nval/ncond covering the block.  ({exc})") from exc
-        if int(header["logical_band_count"]) < q1:
-            raise ValueError(
-                f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
-                f"restart stores psi for {int(header['logical_band_count'])} "
-                f"bands only.")
-        if stored is not None and not (
-                np.array_equal(stored[0], irr) and np.array_equal(stored[1], sidx)
-                and int(stored[2]) == int(nss)
-                and np.array_equal(np.asarray(meta_artifact["kirr_to_kfull"]), kirr)):
-            raise ValueError(
-                f"GATE bse_qp_star_tables: got {os.path.basename(path)} unfold "
-                f"tables that differ from the WFN symmetry service's; want the "
-                f"same (irr_idx_k, sym_idx_k, n_sym_spatial, kirr_to_kfull).  "
-                f"why: its off-wedge rows are star images by its own tables.")
-        window, (q0, q1), h_res, h_other = _load_u_sharded_and_window(
-            path, meta_artifact, grid_k=grid_k, header=header, stored_star=stored,
-            parent=parent, anti=anti, n_occ=n_occ, n_val=n_val, n_cond=n_cond,
-            degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
-            mesh_xy=mesh_xy, log=log)
-    else:
-        artifact = read_qp_rotations_artifact(path)
-        authenticate_qp_rotations_source_wfn(artifact, wfn, artifact_path=path)
-        U, E, (q0, q1) = validate_qp_rotations_frame(
-            artifact, kgrid=header["grid"], kpoints_crys=grid_k,
-            artifact_path=path)
-        try:
-            assert_bse_window_in_zeta_training(header, q0, q1)
-        except BseWindowOutsideZetaTrainingError as exc:
-            raise ValueError(
-                f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
-                f"{os.path.basename(path)}; want it inside the restart's ζ "
-                f"training.  why: eq. (2) needs every DFT band of the block, and a "
-                f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
-                f"with nval/ncond covering the block.  ({exc})") from exc
-        if int(header["logical_band_count"]) < q1:
-            raise ValueError(
-                f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
-                f"restart stores psi for {int(header['logical_band_count'])} "
-                f"bands only.")
-        if stored is not None and not (
-                np.array_equal(stored[0], irr) and np.array_equal(stored[1], sidx)
-                and int(stored[2]) == int(nss)
-                and np.array_equal(np.asarray(artifact["kirr_to_kfull"]), kirr)):
-            raise ValueError(
-                f"GATE bse_qp_star_tables: got {os.path.basename(path)} unfold "
-                f"tables that differ from the WFN symmetry service's; want the "
-                f"same (irr_idx_k, sym_idx_k, n_sym_spatial, kirr_to_kfull).  "
-                f"why: its off-wedge rows are star images by its own tables.")
-        H = (U * E[:, None, :]) @ np.swapaxes(U.conj(), -1, -2)
-        h_res, h_other = star_relation_residuals(H, parent, anti)
-        if not float(h_res.max()) <= STAR_RELATION_RTOL:
-            k_bad = int(np.argmax(h_res))
-            raise ValueError(
-                f"GATE bse_qp_star_gauge: got H_QP(k) = U E U^H from "
-                f"{os.path.basename(path)} missing its star image by "
-                f"{h_res.max():.3e} at full-BZ k {k_bad}; want <= "
-                f"{STAR_RELATION_RTOL:.0e}.  why: a star-covariant Σ gives "
-                f"H_QP(gp) = H_QP(p) or H_QP(p)* in the unfolded gauge.")
-        window = qp_window_from_artifact(
-            U, E, (q0, q1), n_occ=n_occ, n_val=n_val, n_cond=n_cond,
-            degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
-            log=log)
+        if mesh_xy is not None:
+            meta_artifact = _read_qp_rotations_metadata(path)
+            authenticate_qp_rotations_source_wfn(meta_artifact, wfn, artifact_path=path)
+            q0, q1 = (int(v) for v in np.asarray(meta_artifact["band_range"], dtype=np.int64))
+            try:
+                assert_bse_window_in_zeta_training(header, q0, q1)
+            except BseWindowOutsideZetaTrainingError as exc:
+                raise ValueError(
+                    f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
+                    f"{os.path.basename(path)}; want it inside the restart's ζ "
+                    f"training.  why: eq. (2) needs every DFT band of the block, and a "
+                    f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
+                    f"with nval/ncond covering the block.  ({exc})") from exc
+            if int(header["logical_band_count"]) < q1:
+                raise ValueError(
+                    f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
+                    f"restart stores psi for {int(header['logical_band_count'])} "
+                    f"bands only.")
+            if stored is not None and not (
+                    np.array_equal(stored[0], irr) and np.array_equal(stored[1], sidx)
+                    and int(stored[2]) == int(nss)
+                    and np.array_equal(np.asarray(meta_artifact["kirr_to_kfull"]), kirr)):
+                raise ValueError(
+                    f"GATE bse_qp_star_tables: got {os.path.basename(path)} unfold "
+                    f"tables that differ from the WFN symmetry service's; want the "
+                    f"same (irr_idx_k, sym_idx_k, n_sym_spatial, kirr_to_kfull).  "
+                    f"why: its off-wedge rows are star images by its own tables.")
+            window, (q0, q1), h_res, h_other = _load_u_sharded_and_window(
+                path, meta_artifact, grid_k=grid_k, header=header, stored_star=stored,
+                parent=parent, anti=anti, n_occ=n_occ, n_val=n_val, n_cond=n_cond,
+                degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
+                mesh_xy=mesh_xy, log=log)
+        else:
+            artifact = read_qp_rotations_artifact(path)
+            authenticate_qp_rotations_source_wfn(artifact, wfn, artifact_path=path)
+            U, E, (q0, q1) = validate_qp_rotations_frame(
+                artifact, kgrid=header["grid"], kpoints_crys=grid_k,
+                artifact_path=path)
+            try:
+                assert_bse_window_in_zeta_training(header, q0, q1)
+            except BseWindowOutsideZetaTrainingError as exc:
+                raise ValueError(
+                    f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}) from "
+                    f"{os.path.basename(path)}; want it inside the restart's ζ "
+                    f"training.  why: eq. (2) needs every DFT band of the block, and a "
+                    f"sliced eigenvector matrix is not unitary.  fix: rerun the GW "
+                    f"with nval/ncond covering the block.  ({exc})") from exc
+            if int(header["logical_band_count"]) < q1:
+                raise ValueError(
+                    f"GATE bse_qp_rotation_block: got QP block [{q0}, {q1}); the "
+                    f"restart stores psi for {int(header['logical_band_count'])} "
+                    f"bands only.")
+            if stored is not None and not (
+                    np.array_equal(stored[0], irr) and np.array_equal(stored[1], sidx)
+                    and int(stored[2]) == int(nss)
+                    and np.array_equal(np.asarray(artifact["kirr_to_kfull"]), kirr)):
+                raise ValueError(
+                    f"GATE bse_qp_star_tables: got {os.path.basename(path)} unfold "
+                    f"tables that differ from the WFN symmetry service's; want the "
+                    f"same (irr_idx_k, sym_idx_k, n_sym_spatial, kirr_to_kfull).  "
+                    f"why: its off-wedge rows are star images by its own tables.")
+            H = (U * E[:, None, :]) @ np.swapaxes(U.conj(), -1, -2)
+            h_res, h_other = star_relation_residuals(H, parent, anti)
+            if not float(h_res.max()) <= STAR_RELATION_RTOL:
+                k_bad = int(np.argmax(h_res))
+                raise ValueError(
+                    f"GATE bse_qp_star_gauge: got H_QP(k) = U E U^H from "
+                    f"{os.path.basename(path)} missing its star image by "
+                    f"{h_res.max():.3e} at full-BZ k {k_bad}; want <= "
+                    f"{STAR_RELATION_RTOL:.0e}.  why: a star-covariant Σ gives "
+                    f"H_QP(gp) = H_QP(p) or H_QP(p)* in the unfolded gauge.")
+            window = qp_window_from_artifact(
+                U, E, (q0, q1), n_occ=n_occ, n_val=n_val, n_cond=n_cond,
+                degeneracy_mode=degeneracy_mode, degeneracy_tol_ry=degeneracy_tol_ry,
+                log=log)
+    finally:
+        if owned_wfn:
+            wfn.close()
     rows = header.get("parent_k_rows")
     polar_action = np.asarray(
         sym.cartesian_action(sidx, axial=False, time_odd=True),

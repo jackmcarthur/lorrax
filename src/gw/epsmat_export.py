@@ -618,55 +618,59 @@ def open_export_source(cfg, mesh, *, print_fn=None, require_w0=True):
                 "LORRAX's own v(q+G) carried by V_q",
                 "the export rebuilds v with gw.compute_vcoul and gates V on it",
                 "export a run without the BGW vcoul overlay or head placement")
-    wfn = WfnLoader(gw.paths.wfn_file)
-    geometry = CoulombGeometry.from_wfn(wfn)
-    with open_h5_settled(bundle, "r") as f:
-        kgrid = tuple(int(k) for k in np.asarray(f["kgrid"][()]))
-        w0_ready = "W0_qmunu" in f and bool(f["W0_qmunu"].attrs.get("W0_ready", False))
-        if require_w0 and not w0_ready:
-            _refuse("epsmat_requires_w0", f"{bundle} without a ready W0_qmunu",
-                    "a GW bundle with persisted static W", "ε⁻¹ is built from W(0)",
-                    "rerun the producer with write_restart_tensors = true")
-        # V, the stored q set and the heads are read with or without W0 (the
-        # projection reads V and ζ only), and inside this block: the handle
-        # closes at its end.
-        storage = str(f["V_qmunu"].attrs.get("q_storage", "full"))
-        q_stored = (np.asarray(f["V_qmunu__qirr/q_irr_frac"][()]) if storage == "ibz"
-                    else bgw_integer_q_to_fractional(
-                        wfn.symmetry().kvecs_asints, np.asarray(kgrid)))
-        n_mu = int(f["V_qmunu"].shape[-1])
-        head = {"S_cart": (np.asarray(f["S_cart_head"][()]) if "S_cart_head" in f else None),
-                "S_direct": (np.asarray(f["S_cart_head_direct"][()])
-                             if "S_cart_head_direct" in f else None),
-                "L": np.asarray(f["head_wing_L"][()]) if "head_wing_L" in f else None,
-                "R": np.asarray(f["head_wing_R"][()]) if "head_wing_R" in f else None,
-                "G0": (np.asarray(f["G0_mu_nu"][()]) if "G0_mu_nu" in f else None),
-                "whead": (np.asarray(f["whead"][()]) if "whead" in f else None),
-                "head_correction": (str(f["whead"].attrs.get("head_correction", ""))
-                                    if "whead" in f else str(gw.head.correction.value))}
-        if (w0_ready and storage == "ibz"
-                and str(f["W0_qmunu"].attrs.get("q_storage", "full")) != "ibz"):
-            _refuse("epsmat_q_storage", "V on the wedge and W0 on the full zone",
-                    "one stored q set", "V and W rows are read pairwise",
-                    "regenerate the bundle")
-    if w0_ready:
-        # epsmat.h5 is BerkeleyGW's RPA epsilon: only an RPA-series W0 may be
-        # written into it, and the log says which W Sigma used (a w_bse run
-        # stores its RPA rung, not its ladder W).
-        from file_io.restart_bundle import require_w0_series
-        require_w0_series(bundle, "w_rpa", consumer="the epsmat export (an RPA epsilon)")
-    # ζ is opened on the deck's centroid lattice (FFT-box cells or a finer
-    # lattice); the export reads its G columns only, never a centroid position.
-    from file_io.isdf_header import table_lattice
-    zl = ZetaLoader(zeta_path, mesh=mesh, centroid_lattice=table_lattice(
-        gw.paths.centroids_file, wfn.fft_grid))
-    if int(zl.n_q_on_disk) != q_stored.shape[0] or int(zl.n_rmu) != n_mu:
-        _refuse("epsmat_zeta_bundle_pair", f"ζ (q {zl.n_q_on_disk}, μ {zl.n_rmu})",
-                f"bundle (q {q_stored.shape[0]}, μ {n_mu})",
-                "V and W are projected on this ζ", "point zeta_file at the bundle's own ζ")
-    mu_pad = int(padded_mu_axis(n_mu, mesh).carrier)
-    sym, q_full, q_tables = export_q_metadata(bundle, wfn, kgrid, storage, with_w0=w0_ready)
-    eigh = eigh_plan(mesh, mu_pad)
+    with WfnLoader(gw.paths.wfn_file) as wfn:
+        geometry = CoulombGeometry.from_wfn(wfn)
+        with open_h5_settled(bundle, "r") as f:
+            kgrid = tuple(int(k) for k in np.asarray(f["kgrid"][()]))
+            w0_ready = "W0_qmunu" in f and bool(f["W0_qmunu"].attrs.get("W0_ready", False))
+            if require_w0 and not w0_ready:
+                _refuse("epsmat_requires_w0", f"{bundle} without a ready W0_qmunu",
+                        "a GW bundle with persisted static W", "ε⁻¹ is built from W(0)",
+                        "rerun the producer with write_restart_tensors = true")
+            # V, the stored q set and the heads are read with or without W0 (the
+            # projection reads V and ζ only), and inside this block: the handle
+            # closes at its end.
+            storage = str(f["V_qmunu"].attrs.get("q_storage", "full"))
+            q_stored = (np.asarray(f["V_qmunu__qirr/q_irr_frac"][()]) if storage == "ibz"
+                        else bgw_integer_q_to_fractional(
+                            wfn.symmetry().kvecs_asints, np.asarray(kgrid)))
+            n_mu = int(f["V_qmunu"].shape[-1])
+            head = {"S_cart": (np.asarray(f["S_cart_head"][()]) if "S_cart_head" in f else None),
+                    "S_direct": (np.asarray(f["S_cart_head_direct"][()])
+                                 if "S_cart_head_direct" in f else None),
+                    "L": np.asarray(f["head_wing_L"][()]) if "head_wing_L" in f else None,
+                    "R": np.asarray(f["head_wing_R"][()]) if "head_wing_R" in f else None,
+                    "G0": (np.asarray(f["G0_mu_nu"][()]) if "G0_mu_nu" in f else None),
+                    "whead": (np.asarray(f["whead"][()]) if "whead" in f else None),
+                    "head_correction": (str(f["whead"].attrs.get("head_correction", ""))
+                                        if "whead" in f else str(gw.head.correction.value))}
+            if (w0_ready and storage == "ibz"
+                    and str(f["W0_qmunu"].attrs.get("q_storage", "full")) != "ibz"):
+                _refuse("epsmat_q_storage", "V on the wedge and W0 on the full zone",
+                        "one stored q set", "V and W rows are read pairwise",
+                        "regenerate the bundle")
+        if w0_ready:
+            # epsmat.h5 is BerkeleyGW's RPA epsilon: only an RPA-series W0 may be
+            # written into it, and the log says which W Sigma used (a w_bse run
+            # stores its RPA rung, not its ladder W).
+            from file_io.restart_bundle import require_w0_series
+            require_w0_series(bundle, "w_rpa", consumer="the epsmat export (an RPA epsilon)")
+        # ζ is opened on the deck's centroid lattice (FFT-box cells or a finer
+        # lattice); the export reads its G columns only, never a centroid position.
+        from file_io.isdf_header import table_lattice
+        zl = ZetaLoader(zeta_path, mesh=mesh, centroid_lattice=table_lattice(
+            gw.paths.centroids_file, wfn.fft_grid))
+        try:
+            if int(zl.n_q_on_disk) != q_stored.shape[0] or int(zl.n_rmu) != n_mu:
+                _refuse("epsmat_zeta_bundle_pair", f"ζ (q {zl.n_q_on_disk}, μ {zl.n_rmu})",
+                        f"bundle (q {q_stored.shape[0]}, μ {n_mu})",
+                        "V and W are projected on this ζ", "point zeta_file at the bundle's own ζ")
+            mu_pad = int(padded_mu_axis(n_mu, mesh).carrier)
+            sym, q_full, q_tables = export_q_metadata(bundle, wfn, kgrid, storage, with_w0=w0_ready)
+            eigh = eigh_plan(mesh, mu_pad)
+        except BaseException:
+            zl.close()
+            raise
     n_dev = int(mesh.devices.size)
     log.info(f"  eigh        {eigh.describe()}")
     log.info(f"  μ faces     {16 * mu_pad**2 / n_dev / 2**30:.3f} GiB per device per matrix "

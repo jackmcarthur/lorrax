@@ -33,6 +33,7 @@ import weakref
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import shard_map
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from lxkit import device_put_process_local
@@ -269,6 +270,60 @@ def resolve_precond_route(route: str, bse_dim: int) -> str:
 # ``include_W=False``, where the direct term is absent rather than zero-valued.
 # Passing ``None`` drops the term at TRACE time, so those routes compile a program
 # with no W contraction in it at all instead of multiplying by a zero tile.
+def _exchange_diagonal_face(M, V_q0, mesh):
+    """2D face-sharded ``V_x[c,v,k] = sum_{M,N} M[k,c,v,M] V_q0[M,N] conj(M[k,c,v,N])``.
+
+    Keeps ``M`` at ``P(None, 'x', 'y', None)`` and ``V_q0`` strictly at
+    ``P('x', 'y')`` via a ``px x py`` systolic ``ppermute`` ring so ``V_q0``
+    (``O(N_mu^2)``) is never replicated on any rank.
+    """
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    perm_x = tuple((i, (i + 1) % px) for i in range(px))
+    perm_y = tuple((i, (i + 1) % py) for i in range(py))
+
+    def _local(M_loc, V_loc):
+        mx, my = V_loc.shape[0], V_loc.shape[1]
+        nk_loc, nc_loc, nv_loc = M_loc.shape[0], M_loc.shape[1], M_loc.shape[2]
+        rx = jax.lax.axis_index("x")
+        ry = jax.lax.axis_index("y")
+        acc0 = jnp.zeros((nc_loc, nv_loc, nk_loc),
+                         dtype=jnp.result_type(M_loc.dtype, V_loc.dtype))
+
+        def _y_step(carry_y, sy):
+            v_cur, acc_y = carry_y
+            by = (ry - sy) % py
+            m_right = jax.lax.dynamic_slice_in_dim(M_loc, by * my, my, axis=3)
+            m_right_conj = jnp.conj(m_right)
+
+            def _x_step(carry_x, sx):
+                v_x, acc_x = carry_x
+                bx = (rx - sx) % px
+                m_left = jax.lax.dynamic_slice_in_dim(M_loc, bx * mx, mx, axis=3)
+                s_tile = jnp.einsum("kcvM,MN->kcvN", m_left, v_x)
+                acc_x = acc_x + jnp.einsum("kcvN,kcvN->cvk", s_tile, m_right_conj)
+                if px > 1:
+                    v_x = jax.lax.ppermute(v_x, "x", perm_x)
+                return (v_x, acc_x), None
+
+            (v_cur, acc_y), _ = jax.lax.scan(
+                _x_step, (v_cur, acc_y), jnp.arange(px, dtype=jnp.int32), unroll=1)
+            if py > 1:
+                v_cur = jax.lax.ppermute(v_cur, "y", perm_y)
+            return (v_cur, acc_y), None
+
+        (_, acc_final), _ = jax.lax.scan(
+            _y_step, (V_loc, acc0), jnp.arange(py, dtype=jnp.int32), unroll=1)
+        return acc_final
+
+    return shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(P(None, "x", "y", None), P("x", "y")),
+        out_specs=P("x", "y", None),
+        check_vma=False,
+    )(M, V_q0)
+
+
 @partial(jax.jit, static_argnames=("nk", "sharding", "complex_out", "exchange_channel"))
 def _exact_diagonal_kernel(eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M,
                            V_q0, occupation_weights=None, *, nk, sharding,
@@ -295,9 +350,22 @@ def _exact_diagonal_kernel(eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M,
             W_d_re = jnp.einsum('kcN,kvN->cvk', Y, b)
             W_d_c = None
 
-    S = jnp.einsum('kcvM,MN->kcvN', M, V_q0)
+    use_face_vx = (
+        isinstance(sharding, NamedSharding)
+        and tuple(sharding.mesh.axis_names) == ("x", "y")
+        and int(sharding.mesh.size) > 1
+        and int(M.shape[1]) % int(sharding.mesh.shape["x"]) == 0
+        and int(M.shape[2]) % int(sharding.mesh.shape["y"]) == 0
+        and int(V_q0.shape[0]) % int(sharding.mesh.shape["x"]) == 0
+        and int(V_q0.shape[1]) % int(sharding.mesh.shape["y"]) == 0
+    )
+    if use_face_vx:
+        V_x_raw = _exchange_diagonal_face(M, V_q0, sharding.mesh)
+    else:
+        S = jnp.einsum('kcvM,MN->kcvN', M, V_q0)
+        V_x_raw = jnp.einsum('kcvN,kcvN->cvk', S, jnp.conj(M))
     # The matvec's scalar-singlet exchange weight (bse_preconditioner owns it).
-    V_x_c = jnp.einsum('kcvN,kcvN->cvk', S, jnp.conj(M)) * exchange_spin_weight(
+    V_x_c = V_x_raw * exchange_spin_weight(
         psi_c_X.shape[2], exchange_channel)
 
     if complex_out:

@@ -21,7 +21,8 @@ from .bse_densify import (_interpolate_bse_data_to_grid,
                           _resolve_kgrid_fine_shift,
                           resolve_w_head_densify)
 from .bse_head import _inject_q0_head, _resolve_head_params
-from .bse_preconditioner import compute_pair_amplitude, exchange_spin_weight
+from .bse_preconditioner import (compute_pair_amplitude_sharded,
+                                 exchange_spin_weight)
 from .bse_window import (PAD_EPS_GUARD_RY, _log0, _parse_wfn_path, resolve_n_occ,
                          assert_bse_window_in_zeta_training)
 from file_io.restart_bundle import (apply_eqp_corrections)
@@ -43,9 +44,9 @@ def _post_load_prep_jit(mesh_xy: Mesh, pad_v: int, pad_c: int, coupling_legs: bo
                 pv = jnp.pad(pv, ((0, 0), (0, pad_v), (0, 0), (0, 0)))
             if pad_c:
                 pc = jnp.pad(pc, ((0, 0), (0, pad_c), (0, 0), (0, 0)))
-            M = jax.lax.with_sharding_constraint(compute_pair_amplitude(pc, pv), sh_m)
             pv_y = jax.lax.with_sharding_constraint(pv, sh_y)
             pc_y = jax.lax.with_sharding_constraint(pc, sh_y)
+            M = compute_pair_amplitude_sharded(pc, pv_y, mesh_xy)
             return pv, pc, pv_y, pc_y, M
 
         return jax.jit(_prep_full, in_shardings=(sh_x, sh_x),
@@ -56,8 +57,8 @@ def _post_load_prep_jit(mesh_xy: Mesh, pad_v: int, pad_c: int, coupling_legs: bo
             pv = jnp.pad(pv, ((0, 0), (0, pad_v), (0, 0), (0, 0)))
         if pad_c:
             pc = jnp.pad(pc, ((0, 0), (0, pad_c), (0, 0), (0, 0)))
-        M = jax.lax.with_sharding_constraint(compute_pair_amplitude(pc, pv), sh_m)
         pv_y = jax.lax.with_sharding_constraint(pv, sh_y)
+        M = compute_pair_amplitude_sharded(pc, pv_y, mesh_xy)
         return pc, pv_y, M
 
     return jax.jit(_prep_tda, in_shardings=(sh_x, sh_x),

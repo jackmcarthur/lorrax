@@ -553,7 +553,7 @@ def _full_davidson_report():
     ``K = [[A, B], [B*, A*]]`` in meV and every unstable (complex) or
     non-positive root the solve found; those are not among the roots written."""
     import numpy as np
-    from .bse_nontda import LAST_DAVIDSON as run
+    from .bse_nontda import LAST_DAVIDSON as run, release_last_davidson_vectors
     ry_mev = RYD_TO_EV * 1.0e3
     lam, n_special = float(run["lam_min_ry"]) * ry_mev, int(run["n_special"])
     rows = [("stability", f"lam_min(K) = {lam:.6g} meV: " + (
@@ -564,7 +564,9 @@ def _full_davidson_report():
         w = complex(w) * ry_mev
         rows.append((f"unstable root {j + 1}", f"omega = {w.real:+.6f} {w.imag:+.6f} i meV; "
                      "not written to the eigenvalue or eigenvector files"))
-    return run["line"], tuple(rows)
+    line = run["line"]
+    release_last_davidson_vectors()
+    return line, tuple(rows)
 
 
 def _files_text(paths) -> str:
@@ -1075,48 +1077,31 @@ def _report_environment(report, args):
     from wfn_loader import WfnLoader
     wfn_path = _wfn_path_from_deck(args.input)
     wfn = WfnLoader(wfn_path, mesh=RUNTIME.mesh)
-    sym = wfn.symmetry()
-    report.environment(wfn=wfn, lines=(
-        "Transition data: distributed band and centroid blocks on X x Y",
-        "Eigensolve path: " + (
-            policy(args.solver, ("davidson",)) if args.tda else
-            "structure-preserving Davidson, full BSE" if args.full_bse_solver == "davidson"
-            else "dense structure-preserving solve, full BSE"),
-        "Eigenvectors   : " + (
-            "written to a separate numerical artifact"
-            + (" with per-state dipoles <0|r|S>" if args.dipole else "")
-            + (" and their in-plane helicity table" if args.helicity_table
-               else "")
-            if args.write_eigs is not None else "not requested"),
-    ))
-    report.sampling(wfn=wfn, sym=sym)
+    try:
+        sym = wfn.symmetry()
+        report.environment(wfn=wfn, lines=(
+            "Transition data: distributed band and centroid blocks on X x Y",
+            "Eigensolve path: " + (
+                policy(args.solver, ("davidson",)) if args.tda else
+                "structure-preserving Davidson, full BSE" if args.full_bse_solver == "davidson"
+                else "dense structure-preserving solve, full BSE"),
+            "Eigenvectors   : " + (
+                "written to a separate numerical artifact"
+                + (" with per-state dipoles <0|r|S>" if args.dipole else "")
+                + (" and their in-plane helicity table" if args.helicity_table
+                   else "")
+                if args.write_eigs is not None else "not requested"),
+        ))
+        report.sampling(wfn=wfn, sym=sym)
+    except BaseException:
+        wfn.close()
+        raise
     return wfn_path, wfn, sym
 
 
-def main(argv=None) -> int:
-    _, args = _parse_args_with_runtime(argv)
-
-    # Omitted --px/--py = the run's canonical square mesh, not 1x1.  A shape
-    # that is not the job's refuses here, above the solve.
-    mesh_xy = _resolve_mesh(args.px, args.py)
-    args.px, args.py = tuple(int(n) for n in mesh_xy.devices.shape)
-    use_tda = args.tda
-
-    # Non-TDA (full BSE) now flows through the same preview via the
-    # ``solve_bse_sharded(tda=False)`` dispatch -> ``bse_nontda`` (structure-
-    # preserving definite-pencil / product solve).  TDA stays the default.
-    report_path = os.path.abspath(args.report_file or "bse.out")
-    with RunSession(RUNTIME, "bse", ScientificProductionReport, report_path,
-                    stages=_STAGES, driver="bse",
-                    purpose="Bethe-Salpeter eigensolve") as run:
-        report = run.report
-        report.begin(input_file=args.input)
-        report.devices(mesh_role="BSE transition axes c x v")
-        report.settings(settings_rows(args, source=deck_source(args.deck_named)))
-
-        wfn_path, wfn, sym = _report_environment(report, args)
-
-        result = _preview_lanczos(
+def _run_bse_with_wfn(report, args, use_tda, wfn, sym):
+    with wfn:
+        return _preview_lanczos(
             args.input,
             args.n_val,
             args.n_cond,
@@ -1152,8 +1137,31 @@ def main(argv=None) -> int:
             wfn=wfn,
         )
 
-        wfn.close()
-        run.complete(files=_file_rows(result, wfn_path, args))
+
+def main(argv=None) -> int:
+    _, args = _parse_args_with_runtime(argv)
+
+    # Omitted --px/--py = the run's canonical square mesh, not 1x1.  A shape
+    # that is not the job's refuses here, above the solve.
+    mesh_xy = _resolve_mesh(args.px, args.py)
+    args.px, args.py = tuple(int(n) for n in mesh_xy.devices.shape)
+    use_tda = args.tda
+
+    # Non-TDA (full BSE) now flows through the same preview via the
+    # ``solve_bse_sharded(tda=False)`` dispatch -> ``bse_nontda`` (structure-
+    # preserving definite-pencil / product solve).  TDA stays the default.
+    report_path = os.path.abspath(args.report_file or "bse.out")
+    with RunSession(RUNTIME, "bse", ScientificProductionReport, report_path,
+                    stages=_STAGES, driver="bse",
+                    purpose="Bethe-Salpeter eigensolve") as run:
+        report = run.report
+        report.begin(input_file=args.input)
+        report.devices(mesh_role="BSE transition axes c x v")
+        report.settings(settings_rows(args, source=deck_source(args.deck_named)))
+        wfn_path, wfn, sym = _report_environment(report, args)
+        result = _run_bse_with_wfn(report, args, use_tda, wfn, sym)
+        files = _file_rows(result, wfn_path, args)
+        run.complete(files=files)
     return 0
 
 
