@@ -237,6 +237,37 @@ def _in_use(per_device: bool = True) -> float:
     return float(max(int((d.memory_stats() or {}).get("bytes_in_use", 0)) for d in devices))
 
 
+def _bfc_contiguous_cap() -> Optional[float]:
+    """Largest contiguous allocation an enforced BFC arena can serve per local device, or ``None``.
+
+    On BFC (e.g. ROCm MI250X), fragmentation can leave ``largest_free_block_bytes`` (and any
+    unmapped ``bytes_limit - pool_bytes`` growth headroom) below ``budget - bytes_in_use``.
+    Capping :func:`room` by ``max(largest_free_block_bytes, unmapped)`` keeps admission from
+    picking an executable temp buffer larger than any contiguous free span.  No-op on CPU and
+    on non-BFC allocators (``cuda_async``).
+    """
+    import jax
+    devices = jax.local_devices()
+    if not devices or devices[0].platform == "cpu":
+        return None
+    caps = []
+    for d in devices:
+        stats = d.memory_stats() or {}
+        if not enforced(stats):
+            continue
+        lfb = stats.get("largest_free_block_bytes")
+        limit_b = int(stats.get("bytes_limit", 0) or 0)
+        pool_b = int(stats.get("pool_bytes", stats.get("bytes_reserved", 0)) or 0)
+        if lfb is None or limit_b <= 0:
+            continue
+        lfb_i = int(lfb)
+        if pool_b <= 0 and lfb_i <= 0:
+            continue
+        unmapped = max(0, limit_b - pool_b) if pool_b > 0 else 0
+        caps.append(float(max(lfb_i, unmapped)))
+    return min(caps) if caps else None
+
+
 def _sync() -> None:
     if CALIBRATE:
         try:
@@ -675,9 +706,14 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[f
                       f"this card (linalg = {linalg}); running at {rule / 1e9:.2f} GB", RuntimeWarning, stacklevel=2)
     from lxkit.legs import PlatformLeg, detect_node_devices
     per_node = detect_node_devices(leg) if isinstance(leg, PlatformLeg) else int(getattr(leg, "node_devices", 1))
+    second_ctx = (
+        float(getattr(leg, "second_context", (0.0, ""))[0] or 0.0)
+        if (leg is not None and leg.accelerator and str(linalg) == "distributed") else 0.0
+    )
     reset()
     set_budget(min(deck, rule) if deck > 0 else rule, limit_bytes=lim, linalg=linalg,
-               per_node=per_node, platform=str(getattr(device, "device_kind", "") or "cpu"))
+               per_node=per_node, platform=str(getattr(device, "device_kind", "") or "cpu"),
+               second_context=second_ctx)
     # A smaller user deck limits JAX allocations, not physical host capacity.
     # Withhold only the platform reserve from the live host reader.
     host_reserve = max(0.0, lim - rule)
@@ -687,24 +723,30 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[f
 
 
 def set_budget(budget: float, *, limit_bytes: Optional[float] = None, per_node: int = 1,
-               platform: str = "test", linalg: str = "local") -> None:
+               platform: str = "test", linalg: str = "local",
+               second_context: float = 0.0) -> None:
     """Record the run's figures (:func:`resolve`, or a replay that fakes the card)."""
     lim = float(budget if limit_bytes is None else limit_bytes)
     _RUN.clear()
     _RUN.update(limit=lim, budget=float(budget), reserve=max(0.0, lim - float(budget)),
-                linalg=str(linalg), per_node=int(per_node), platform=str(platform))
+                linalg=str(linalg), per_node=int(per_node), platform=str(platform),
+                second_context=max(0.0, float(second_context)))
     _HOOK["available"] = None
 
 
 def run() -> dict:
     """The run's figures (empty before :func:`resolve`): limit, budget (the planning budget per
-    device), reserve, linalg, per_node, platform, nmu."""
+    device), reserve, linalg, per_node, platform, nmu, second_context."""
     return dict(_RUN)
 
 
 def room(*, bucketed: bool = True) -> int:
-    """limit - reserve - bytes in use, the minimum over processes (all enter), :func:`bucket`-ed."""
-    left = float(_RUN["budget"]) - _in_use()
+    """limit - reserve - second_context - bytes in use, capped by BFC contiguous free space
+    (and host availability on CPU), the minimum over processes (all enter), :func:`bucket`-ed."""
+    left = float(_RUN["budget"]) - float(_RUN.get("second_context", 0.0)) - _in_use()
+    bfc_cap = _bfc_contiguous_cap()
+    if bfc_cap is not None:
+        left = min(left, bfc_cap)
     if _HOOK["available"] is not None:
         left = min(left, float(_HOOK["available"]()))
     left = int(round(_agree(max(0.0, left))))
@@ -739,6 +781,11 @@ def routes() -> list:
     return [dict(row) for row in _ROUTES.values()]
 
 
+def _is_module_does_not_fit(exc: BaseException) -> bool:
+    """True when ``exc`` is ``runtime.aot_memory.ModuleDoesNotFit`` (matched without upward import)."""
+    return any(cls.__name__ == "ModuleDoesNotFit" for cls in type(exc).__mro__)
+
+
 def admit(stage: str, routes, room_bytes: float, *, probe=None, runs_in: Optional[str] = None,
           local: bool = False, device: bool = True, detail: bool = False):
     """THE admission policy.  ``routes``: ``(name, Price | callable[, room])`` fastest first, each
@@ -747,14 +794,16 @@ def admit(stage: str, routes, room_bytes: float, *, probe=None, runs_in: Optiona
     banner with the shortfall and the minimum P, now and when its stage (``runs_in``, else the
     open one) opens; it runs.  3. Otherwise one warning; it runs.  ``device=False`` (a host
     share, a tile cap): no banner, not in :func:`sizing`.  ``probe()`` raising drops the later
-    routes; ``local``: warned on its rank.  Returns the route, or with ``detail`` an unrecorded
-    dict(route, reason, warning) the caller records."""
+    routes; ``local``: warned on its rank.  If a callable route raises ``ModuleDoesNotFit``
+    (its compiled module exceeds physical device RAM), admission skips it and tries cheaper
+    routes, re-raising only if every available route fails with ``ModuleDoesNotFit``.  Returns
+    the route, or with ``detail`` an unrecorded dict(route, reason, warning) the caller records."""
     routes = (("chosen", routes),) if isinstance(routes, Price) else tuple(routes)
     key, reserve = str(runs_in or (_OPEN[-1]["name"] if _OPEN and _main() else stage)), _RUN.get("reserve", 0.0)
     known = [p for _, p, *_ in routes if isinstance(p, Price)]
     if device and any(p.whole for p in known):
         require_backup(stage, [p.whole for p in known], any(not p.whole for p in known) or len(known) < len(routes))
-    done, warning = [], None                     # (name, price, room) tried, in order
+    done, refused, warning = [], [], None        # (name, price, room) tried, in order
     for i, (name, price, *own) in enumerate(routes):
         if i == 1 and probe is not None:
             try:
@@ -762,18 +811,34 @@ def admit(stage: str, routes, room_bytes: float, *, probe=None, runs_in: Optiona
             except Exception as exc:                           # noqa: BLE001
                 warning = f"the {name} route is unavailable here ({type(exc).__name__}: {exc})"
                 break
-        done.append((name, price() if callable(price) else price, float(own[0] if own else room_bytes)))
+        if callable(price):
+            try:
+                priced_val = price()
+            except Exception as exc:                           # noqa: BLE001
+                if _is_module_does_not_fit(exc):
+                    refused.append((name, exc))
+                    continue
+                raise
+        else:
+            priced_val = price
+        done.append((name, priced_val, float(own[0] if own else room_bytes)))
         if STRICT and done[-1][1].unsourced():
             _FINDINGS.append(f"no provenance: {stage} ({name}): {', '.join(done[-1][1].unsourced())}")
         if device:
             _PLANNED.setdefault(key, {}).update(routes=tuple(d[:2] for d in done), limit=done[-1][2] + reserve)
         if done[-1][1].bytes() <= done[-1][2]:
             break
+    if not done:
+        if refused:
+            raise refused[-1][1]
+        raise ValueError(f"memory.admit({stage!r}): no candidate routes supplied")
     fits = done[-1][1].bytes() <= done[-1][2]
     name, price, have = done[-1] if fits or warning else min(done, key=lambda d: d[1].bytes() - d[2])
     need, limit = price.bytes(), have + reserve if device else float("inf")
-    reason = "; ".join(f"{_gb(p.bytes())}/rank of room {_gb(r)}" if p.bytes() <= r else
-                       f"{n} {_gb(p.bytes())}/rank over room {_gb(r)}" for n, p, r in done)
+    refused_parts = [f"{n} exceeds device RAM (ModuleDoesNotFit)" for n, _ in refused]
+    done_parts = [f"{_gb(p.bytes())}/rank of room {_gb(r)}" if p.bytes() <= r else
+                  f"{n} {_gb(p.bytes())}/rank over room {_gb(r)}" for n, p, r in done]
+    reason = "; ".join(refused_parts + done_parts)
     if not (fits or warning) and need <= limit:
         warning = "no route fits the planning room"
         _warn(stage, need, f"memory over budget at {stage}: {name} needs {_gb(need)}/rank, room {_gb(have)}/rank"

@@ -653,6 +653,45 @@ def compiled_new_bytes(compiled, *, extra: int = 0, platform: str | None = None)
     return int(aot_kernel_peak_bytes(compiled, platform=platform).resident_increment) + int(extra)
 
 
+def compiled_peak_summary(
+    compiled,
+    *,
+    name: str = "",
+    extra: int = 0,
+    platform: str | None = None,
+) -> dict[str, int | str]:
+    """Structured per-rank HBM summary for one ``jax.stages.Compiled`` executable.
+
+    Returns ``dict`` with keys ``name``, ``temp_bytes``, ``argument_bytes``,
+    ``output_bytes``, ``alias_bytes``, ``new_bytes``, ``total_bytes``,
+    ``fft_scratch_bytes``, and ``extra_bytes`` (combining XLA
+    ``memory_analysis()``, dynamic FFT/native workspace scratch from
+    :func:`aot_kernel_peak_bytes`, and caller-supplied ``extra`` bytes).
+    """
+    m = compiled.memory_analysis()
+    peak = aot_kernel_peak_bytes(compiled, platform=platform)
+    temp_b = int(m.temp_size_in_bytes)
+    arg_b = int(m.argument_size_in_bytes)
+    out_b = int(m.output_size_in_bytes)
+    alias_b = int(m.alias_size_in_bytes)
+    fft_scratch_b = int(max(peak.cufft_scratch, peak.native_scratch))
+    extra_b = int(extra)
+    new_b = int(peak.resident_increment) + extra_b
+    total_b = int(peak.total) + extra_b
+    prog_name = str(name) or str(getattr(compiled, "name", "") or "")
+    return {
+        "name": prog_name,
+        "temp_bytes": temp_b,
+        "argument_bytes": arg_b,
+        "output_bytes": out_b,
+        "alias_bytes": alias_b,
+        "new_bytes": new_b,
+        "total_bytes": total_b,
+        "fft_scratch_bytes": fft_scratch_b,
+        "extra_bytes": extra_b,
+    }
+
+
 # Bounded LRU jit-wrapper caches + weak-keyed executable cache for
 # :func:`cached_compile` / :func:`cached_jit` / :func:`compile_program` /
 # :func:`compiled_price`.

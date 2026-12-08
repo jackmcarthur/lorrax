@@ -56,7 +56,11 @@ class Deck:
     min(64, nk), /2, ... 1 that fits the budget, floor 1: :func:`validation_width`).
     ``n_pole``: the tangential store's pole columns per q (``Kmax``; 0: GN-PPM only).
     ``tangential_route``: ``"auto"``, the Σ schedule's own choice (replicated pole columns
-    where they fit, else the face panels); ``"face"`` or ``"axis"`` holds it there."""
+    where they fit, else the face panels); ``"face"`` or ``"axis"`` holds it there.
+    ``compute_mode``: GW self-energy ansatz (``"gn_ppm"``, ``"hl_ppm"``, ``"cohsex"``,
+    ``"mpa"``, ``"tangential"``, ``"x_only"``).  ``persist_w0``: whether ``W0_qmunu`` is
+    written to the ISDF tensor file.  ``write_zeta_file``: whether ``tmp/zeta_q.h5`` is
+    written (post-W21 ``af81f6017`` can skip it while retaining the tensor file)."""
     nk: int
     n_parent: int
     nq: int
@@ -73,6 +77,9 @@ class Deck:
     n_pole: int = 0
     hartree_unchunked: bool = False
     tangential_route: str = "auto"
+    compute_mode: str = "gn_ppm"
+    persist_w0: bool = True
+    write_zeta_file: bool = True
 
 
 def _pad(n: int, p: int) -> int:
@@ -82,6 +89,28 @@ def _pad(n: int, p: int) -> int:
 def _mesh(P: int) -> tuple[int, int]:
     px = int(math.isqrt(int(P)))
     return px, int(P) // px
+
+
+def _mesh_shape(P: int, mesh_shape: tuple[int, int] | None = None) -> tuple[int, int]:
+    if mesh_shape is not None:
+        return max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
+    return _mesh(P)
+
+
+def _platform_contexts(platform: str = "CUDA") -> tuple[float, float]:
+    """``(distributed_context, second_context)`` bytes per rank for ``platform``."""
+    from lxkit import leg_for_platform
+    key = str(platform or "CUDA").strip()
+    if key.upper() in ("CUDA", "ROCM"):
+        key = key.upper()
+    elif key.lower() == "cpu":
+        key = "cpu"
+    leg = leg_for_platform(key)
+    if not getattr(leg, "accelerator", False):
+        return 0.0, 0.0
+    ctx1 = float(getattr(leg, "distributed_context", (0.0, ""))[0] or 0.0)
+    ctx2 = float(getattr(leg, "second_context", (0.0, ""))[0] or 0.0)
+    return ctx1, ctx2
 
 
 def _units(d: Deck, P: int) -> dict:
@@ -98,7 +127,7 @@ def _units(d: Deck, P: int) -> dict:
 VALIDATION_PER_Q = 4
 
 
-def validation_width(d: Deck, P: int) -> int:
+def validation_width(d: Deck, P: int, *, budget: float | None = None) -> int:
     """q per program of the all-q Coulomb validation: ``d.validation_width``, or under ``"auto"``
     the run's own rule (gw_init._canonical_coulomb_stats' memory.admit): the widest of
     min(64, nk), its halvings, ... 1 whose program fits the room beside V(q) and the faces,
@@ -106,14 +135,17 @@ def validation_width(d: Deck, P: int) -> int:
     if d.validation_width != "auto":
         return int(d.validation_width)
     u = _units(d, P)
-    room = BUDGET["local"] - (u["QM"] + u["F"])
+    lim = BUDGET["local"] if budget is None else float(budget)
+    room = lim - (u["QM"] + u["F"])
     width = min(64, int(d.nk))
     while width > 1 and VALIDATION_PER_Q * width * u["M"] > room:
         width //= 2
     return max(1, width)
 
 
-def chi0_route(d: Deck, P: int) -> dict:
+def chi0_route(d: Deck, P: int, *, budget: float | None = None,
+               tile_bytes: int | None = None,
+               mesh_shape: tuple[int, int] | None = None) -> dict:
     """χ₀'s sum-band layout and its bytes (subtile_stream.prepare_green_operands, the fused minimax
     kernel w_isdf._get_chi_minimax_kernel_fused), per rank.
 
@@ -126,24 +158,55 @@ def chi0_route(d: Deck, P: int) -> dict:
     right operand's conjugation inside its own program (one F)."""
     from runtime.tiles import TILE_BYTES
     u = _units(d, P)
-    px, py = _mesh(P)
+    px, py = _mesh_shape(P, mesh_shape)
+    lim = BUDGET["local"] if budget is None else float(budget)
+    tile = float(TILE_BYTES) if tile_bytes is None else float(tile_bytes)
     nV = 2 if d.sys_dim == 2 else 1
     mu, nb = u["mu"], u["nb"]
     nu = mu // py
     # w_isdf._get_chi_minimax_kernel_fused row_bytes: two parent Greens (GN-PPM's real τ), one
     # output's χ_R and its transform, and the window's ψ row.
     row = C16 * (2 * d.n_parent * d.ns * d.ns * nu + 2 * d.nk * nu + d.n_parent * d.ns * nb)
-    window = min(float(TILE_BYTES), (mu // px) * row)
+    window = min(tile, (mu // px) * row)
     consumer = d.nk * u["M"] + window
     residents = nV * u["QM"] + u["F"]
     banks = (px + py) / 2 * u["F"]
-    if residents + banks + consumer <= BUDGET["local"]:
+    if residents + banks + consumer <= lim:
         return dict(layout="axis", residents=residents, xla=banks + consumer,
+                    banks=banks, acc0=d.nk * u["M"], window=window,
                     source=f"axis banks (px+py)/2 F + chi0 [nk, mu, mu] + one {window / GB:.2f} GB "
                            "row window")
     return dict(layout="face", residents=residents, xla=u["F"] + consumer,
+                banks=u["F"], acc0=d.nk * u["M"], window=window,
                 source=f"face: right conjugation F + chi0 [nk, mu, mu] + one {window / GB:.2f} GB "
                        "row window")
+
+
+def sigma_sum_layout(d: Deck, P: int, *, budget: float | None = None,
+                     mesh_shape: tuple[int, int] | None = None) -> dict:
+    """Σ's sum-band operand layout (``subtile_stream.prepare_green_operands``): ``axis``
+    (``(px + py)/2 · F`` = ``16·n_par·ns·nb·(mu/px + mu/py)``, O(sqrt(P))) where it fits
+    ``budget``, else ``face`` (``F``, O(1))."""
+    u = _units(d, P)
+    px, py = _mesh_shape(P, mesh_shape)
+    lim = BUDGET["local"] if budget is None else float(budget)
+    nV = 2 if d.sys_dim == 2 else 1
+    mode = str(d.compute_mode or "gn_ppm").strip().lower()
+    is_tan = bool(d.n_pole) or mode in ("mpa", "tangential")
+    is_ppm = mode in ("gn_ppm", "hl_ppm") and not is_tan
+    sig_res = nV * u["QM"] + (2 * u["QM"] if is_ppm else u["QM"]) + u["F"]
+    psi_axis = C16 * d.n_parent * d.ns * u["nb"] * (u["mu"] // px + u["mu"] // py)
+    pole_ws = 3.5 * u["QM"] if is_ppm else 0.0
+    axis_fits = (sig_res + pole_ws + psi_axis) <= lim
+    layout = "axis" if axis_fits else "face"
+    return dict(
+        layout=layout,
+        psi_bytes=psi_axis if axis_fits else u["F"],
+        psi_axis=psi_axis,
+        psi_face=u["F"],
+        residents=sig_res,
+        scale="O(sqrt(P))" if (axis_fits and P > 1) else "O(1)",
+    )
 
 
 def _p(stage, operands, xla, src_ops, src_xla, ranks):
@@ -173,11 +236,12 @@ def _sigma_new(d: Deck, P: int, *, static: bool) -> float:
 
 
 @lru_cache(maxsize=4096)
-def zeta_plan(d: Deck, P: int):
+def zeta_plan(d: Deck, P: int, *, budget: float | None = None):
     """The charge μ-batch fit's :class:`gw.gflat_memory_model.MuBatchPlan`, C on the face."""
     from types import SimpleNamespace
     from gw.gflat_memory_model import plan_zeta_route_g
     u = _units(d, P)
+    lim = BUDGET["local"] if budget is None else float(budget)
     meta = SimpleNamespace(nk_tot=d.nk, nspinor=d.ns, n_rmu_padded=u["mu"], n_rmu=u["mu"],
                            fft_grid=tuple(d.fft))
     r = (3.0 * d.ng / (4.0 * math.pi)) ** (1.0 / 3.0)
@@ -187,24 +251,40 @@ def zeta_plan(d: Deck, P: int):
         z = plan_zeta_route_g(meta=meta, mesh_xy=int(P), n_q_selected=d.nq, ngkmax=d.ng,
                               psi_ngkmax=d.ng, fit_nb=u["nb"], n_col=n_col,
                               n_s=min(n_a, math.ceil(2.4 * r) + 1),
-                              budget_gb=BUDGET["local"] / GB, psi_face_bytes=u["F"],
+                              budget_gb=lim / GB, psi_face_bytes=u["F"],
                               n_parent=d.n_parent, factor_on_face=True)
     return z
 
 
 class _quiet:
-    """The planners' banners and warnings off: an inventory prices many meshes."""
+    """The planners' banners and warnings off without disturbing a live run's memory state."""
 
     def __enter__(self):
         import warnings
         self._w = warnings.catch_warnings()
         self._w.__enter__()
         warnings.simplefilter("ignore")
+        self._sink = memory._HOOK.get("sink")
+        self._saved = (
+            dict(memory._PENDING),
+            dict(memory._ROUTES),
+            dict(memory._PLANNED),
+            dict(memory._DOOMED),
+            dict(memory._WARNED),
+            list(memory._FINDINGS),
+        )
         memory.set_sink(lambda *a, **k: None)
 
     def __exit__(self, *exc):
-        memory.set_sink(None)
-        memory.reset()
+        memory.set_sink(self._sink)
+        for table, prev in zip(
+            (memory._PENDING, memory._ROUTES, memory._PLANNED,
+             memory._DOOMED, memory._WARNED),
+            self._saved[:5],
+        ):
+            table.clear()
+            table.update(prev)
+        memory._FINDINGS[:] = self._saved[5]
         self._w.__exit__(*exc)
 
 
@@ -237,17 +317,25 @@ def _tangential_route(d: Deck, P: int, *, budget: float) -> dict:
                                                  row_window=row_win)["workspace_bytes_per_rank"])
 
 
-def stage_prices(d: Deck, P: int) -> dict:
+def stage_prices(d: Deck, P: int, *, budget: float | None = None,
+                 platform: str = "CUDA", tile_bytes: int | None = None,
+                 mesh_shape: tuple[int, int] | None = None) -> dict:
     """``{stage: ((route, Price), ...)}`` per rank at ``P`` ranks; cheapest route first where
     a stage has two.  Stage names are the report's TIMING rows."""
-    return dict(_stage_prices(d, int(P)))
+    return dict(_stage_prices(d, int(P), budget=budget, platform=str(platform),
+                              tile_bytes=tile_bytes, mesh_shape=mesh_shape))
 
 
 @lru_cache(maxsize=4096)
-def _stage_prices(d: Deck, P: int) -> tuple:
+def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
+                  platform: str = "CUDA", tile_bytes: int | None = None,
+                  mesh_shape: tuple[int, int] | None = None) -> tuple:
     from gw.w_isdf import dyson_lu_workspace, dyson_q_chunk, dyson_room, dyson_route_prices
     u = _units(d, P)
-    px, py = _mesh(P)
+    px, py = _mesh_shape(P, mesh_shape)
+    local_budget = BUDGET["local"] if budget is None else float(budget)
+    dist_budget = BUDGET["distributed"] if budget is None else float(budget)
+    ctx1, ctx2 = _platform_contexts(platform)
     M, QM, F, PsiG, n2, mu = u["M"], u["QM"], u["F"], u["PsiG"], u["n2"], u["mu"]
     st = {}
     trace = "memtrace MoS2/hBN 16320 P4, Al2O3 4^3 6000 P4"
@@ -263,7 +351,7 @@ def _stage_prices(d: Deck, P: int) -> tuple:
     # gw_init's canonical Coulomb all-q validation: compiled programs of 64, 32, ... 1 full-zone
     # q, the widest that fits the room admitted (4 M a q: Al2O3 4^3 took 64 q, 36.9 GB, the run's
     # peak; MoS2/hBN 60k P36 took all 4, 25.6 GB).
-    w = validation_width(d, P)
+    w = validation_width(d, P, budget=local_budget)
     check = _p("Coulomb all-q validation", QM + F, VALIDATION_PER_Q * w * M, "V(q) + faces",
                f"4 M per q, {w} q a program (the widest that fits, floor 1) [{trace}]", P)
     st["Coulomb all-q validation"] = (("only", check),)
@@ -285,21 +373,23 @@ def _stage_prices(d: Deck, P: int) -> tuple:
     st["zeta factor B"] = (
         ("local", _p("zeta factor", PsiG + F + QM, 5.5 * whole_q * n2 + QM,
                      "psi(G) slice + faces + C", f"5.5 whole mu^2 per q owner + B [{trace}]", P)),
-        ("distributed", _p("zeta factor", PsiG + F + QM, (3 * d.nq + 2) * M + CONTEXT + QM,
+        ("distributed", _p("zeta factor", PsiG + F + QM, (3 * d.nq + 2) * M + ctx1 + QM,
                            "psi(G) slice + faces + C",
                            "face-tiled eigh pair (3Q+2) M + contexts + B (model, as W Dyson)", P)))
-    z = zeta_plan(d, P)
+    z = zeta_plan(d, P, budget=local_budget)
     st["zeta mu-batch"] = (("only", _p("zeta mu-batch", F, z.min_config_bytes - F, "faces",
                                        "plan_zeta_route_g smallest configuration (C on the face)",
                                        P)),)
-    # V(q) on route G (isdf.mubatch_v): the Z store's G tiles of the plan, 6 copies of a
-    # tile's q-padded rows (the planner's per-G price), beside B, the V accumulator and faces.
+    # V(q) on route G (isdf.mubatch_v): post-W21 face finalize keeps B stationary
+    # (c63a04b6c / 3b0dc64db) and accumulates the Coulomb Gram inside the panel GEMM
+    # into donated V (3a4e05a37), so only B, V, faces and the thin g_tile panels stay live.
     q_pad = _pad(d.nq, P)
     st["V(q)"] = (("only", _p("V(q)", 2 * QM + F, 6 * C16 * q_pad * mu * z.g_tile / P,
                               "B + V accumulator + faces",
-                              "plan_zeta_route_g G tile, 6 x 16 Q_pad mu g_tile / P", P)),)
+                              "plan_zeta_route_g G tile (B stationary, in-GEMM V acc), "
+                              "6 x 16 Q_pad mu g_tile / P", P)),)
     # chi.exec: the sum-band layout the run takes (chi0_route), beside V(q) and the faces.
-    chi = chi0_route(d, P)
+    chi = chi0_route(d, P, budget=local_budget, tile_bytes=tile_bytes, mesh_shape=(px, py))
     st["chi0"] = (("only", _p("chi0", chi["residents"], chi["xla"], "V(q) + faces",
                               f"{chi['source']} [{trace}; MoS2/hBN 60k P36]", P)),)
     # W.slice_to_ibz: chi0 still whole-zone beside its q-wedge slice.
@@ -310,24 +400,33 @@ def _stage_prices(d: Deck, P: int) -> tuple:
     # cuSOLVERMp contexts (the eigh grid's and the LU grid's), chunking the q axis automatically
     # via w_isdf.dyson_q_chunk when stacking all Q exceeds comfortable room; a mesh cuSOLVERMp
     # refuses leaves the local route (which stages in 1-round P-sized chunks when Q > P).
-    contexts = CONTEXT + SECOND_CONTEXT
-    alloc_room = BUDGET["distributed"] - 3 * d.nq * M - F
-    q_chunk = dyson_q_chunk(mu, d.nq, P, BUDGET["distributed"], contexts=contexts,
+    contexts = ctx1 + ctx2
+    alloc_room = dist_budget - 3 * d.nq * M - F
+    q_chunk = dyson_q_chunk(mu, d.nq, P, dist_budget, contexts=contexts,
                             allocator_room=alloc_room)
     try:
-        room = dyson_room(mu, d.nq, P, BUDGET["distributed"], contexts, alloc_room,
+        room = dyson_room(mu, d.nq, P, dist_budget, contexts, alloc_room,
                           q_chunk=q_chunk)
-        lu_ws = (dyson_lu_workspace(mu, px, py, room=room) if P > 1
+        lu_ws = (dyson_lu_workspace(mu, px, py, platform=platform, room=room) if P > 1
                  else memory.Term(source="one rank: no mesh LU"))
     except ValueError:
         lu_ws = None
     loc, dist = dyson_route_prices(mu, d.nq, P, memory.Term(
-        contexts, source="lxkit.legs CUDA contexts, both cuSOLVERMp grids"), lu_ws,
+        contexts, source=f"lxkit.legs {platform} contexts"), lu_ws,
         q_chunk=q_chunk)
     # Beside the solve: the faces and, on a slab, the long-range channel's V (chi0's residents).
     beside = _p("W", F + (nV - 1) * QM, 0.0, "faces + the slab's second V(q)", "", P)
     st["W"] = (("local", loc + beside),) + (
         () if lu_ws is None else (("distributed", dist + beside),))
+    if d.persist_w0:
+        # gw_jax.persist_w0: V(q) + live W(0) (+ W_probe for PPM) + faces beside one wedge
+        # unpack/SlabIO write staging slab (wedge storage avoids full-zone unfold).
+        mode = str(d.compute_mode or "gn_ppm").strip().lower()
+        n_w_live = 2 if (mode in ("gn_ppm", "hl_ppm") and not d.n_pole) else 1
+        st["W persist"] = (("only", _p(
+            "W persist", nV * QM + n_w_live * QM + F, QM,
+            "V(q) + live W(q) + faces",
+            "wedge SlabIO write / canonical unpack staging (1 QM)", P)),)
     # Sigma residents (sigma.exchange / tau_sweep entry): V(q), the W pair (the GN-PPM pole
     # pair in the sweep), faces; tangential holds B in place of the pair (its poles are read
     # by the sweep, below).
@@ -356,7 +455,7 @@ def _stage_prices(d: Deck, P: int) -> tuple:
         # (mpa.sigma.tangential_row_window), W(tau) synthesis + realize_pair runs inside the
         # existing 1D μ-row scan (R rows instead of mu/px), dropping the W pair from 2 QM to
         # 2·16·Q·R·mu/py and workspace from _W_PAIR_TILES·b·M to _W_PAIR_TILES·b·16·R·mu/py.
-        tan = _tangential_route(d, P, budget=BUDGET["local"] - (nV * QM + QM + F))
+        tan = _tangential_route(d, P, budget=local_budget - (nV * QM + QM + F))
         row_win = tan["row_window"]
         w_pair = 2 * C16 * d.nq * row_win * (mu // py) if row_win is not None else 2 * QM
         sigma_new = _sigma_new(d, P, static=False)
@@ -372,11 +471,14 @@ def _stage_prices(d: Deck, P: int) -> tuple:
             f"at least the W pair + row pass [{trace}]", P)),)
     # sigma.exec beyond the sweep (the report's "Sigma other"): the pole synthesis kernel's
     # temp (<= 2.5 QM) and the fit's output beside the pole pair, and the sweep's band-complete
-    # psi rows and columns.
-    psi_axis = C16 * d.n_parent * d.ns * u["nb"] * (mu // px + mu // py)
-    st["Sigma other"] = (("only", _p("Sigma other", sig_res + QM, 2.5 * QM + psi_axis,
+    # psi rows and columns (axis layout when it fits local_budget, else face fallback F).
+    sig_sum = sigma_sum_layout(d, P, budget=local_budget, mesh_shape=(px, py))
+    psi_sum = sig_sum["psi_axis"] if budget is None else sig_sum["psi_bytes"]
+    psi_src = ("axis psi rows/columns" if (budget is None or sig_sum["layout"] == "axis")
+               else "face psi fallback F")
+    st["Sigma other"] = (("only", _p("Sigma other", sig_res + QM, 2.5 * QM + psi_sum,
                                      "Sigma residents + fitted poles",
-                                     f"pole kernel temp 2.5 QM + axis psi rows/columns [{trace}]",
+                                     f"pole kernel temp 2.5 QM + {psi_src} [{trace}]",
                                      P)),)
     # Sigma Hartree (gw.hartree): the psi(G) wedge sphere over P, then the larger of the
     # density phase (gw.qsgw_density.density_band_chunk boxes) and the V_H matrix sweep
@@ -404,12 +506,15 @@ def _stage_prices(d: Deck, P: int) -> tuple:
     return tuple(st.items())
 
 
-def stage_bytes(d: Deck, P: int) -> dict:
+def stage_bytes(d: Deck, P: int, *, budget: float | None = None,
+                platform: str = "CUDA") -> dict:
     """``{stage: (route, bytes per rank, budget)}``: each stage's cheapest route that fits its
     budget, else its cheapest route."""
     out = {}
-    for name, routes in _stage_prices(d, int(P)):
-        rows = [(r, p.bytes(), BUDGET["distributed" if r == "distributed" else "local"])
+    for name, routes in _stage_prices(d, int(P), budget=budget, platform=str(platform)):
+        rows = [(r, p.bytes(),
+                 (float(budget) if budget is not None
+                  else BUDGET["distributed" if r == "distributed" else "local"]))
                 for r, p in routes]
         fit = [r for r in rows if r[1] <= r[2]]
         out[name] = (fit or sorted(rows, key=lambda r: r[1] - r[2]))[0]
@@ -422,9 +527,9 @@ def stage_bytes(d: Deck, P: int) -> dict:
 HOST_BASE, HOST_SHARE = 9e9, 0.8 * 256e9 / 4
 
 
-def host_bytes(d: Deck, P: int) -> float:
+def host_bytes(d: Deck, P: int, *, budget: float | None = None) -> float:
     """Host bytes per rank: the ζ Z store when the plan keeps it on the host, plus the base."""
-    z = zeta_plan(d, int(P))
+    z = zeta_plan(d, int(P), budget=budget)
     return HOST_BASE + (z.store_bytes if z.placement == "host" else 0.0)
 
 
