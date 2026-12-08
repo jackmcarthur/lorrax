@@ -7,8 +7,8 @@ bilinear in the two projectors and the right-hand sides are linear in each, so w
 keep their expectation and the descent sees the same objective up to sketch noise.  How many combinations:
 :func:`default_sketch` (a rule in the point count), or the expert override of ``--refine-sketch``.
 
-Host (numpy, the same on every rank): :func:`parse_sketch`, :func:`default_sketch`, :func:`sketch_plan`,
-:func:`apply_sketch`, :func:`mix_matrix`, :func:`exact_bands`, :func:`carried_rows`.
+Host (numpy, the same on every rank): :func:`parse_sketch`, :func:`default_sketch`, :func:`fitted_sketch`,
+:func:`sketch_plan`, :func:`apply_sketch`, :func:`mix_matrix`, :func:`exact_bands`, :func:`carried_rows`.
 
 Mesh (the only places that touch devices; ``refine_stage`` stays host side and hands these the loader calls):
 
@@ -34,7 +34,7 @@ import numpy as np
 SKETCH_STREAM = 4242            # offset of the generator seed of the band sketch
 SKETCH_MIN = 32                 # smallest K of the rule
 SKETCH_STEP = 16                # K is a multiple of this
-SKETCH_PAIRS_PER_POINT = 12     # the rule: K x 3 K x n_k sketched pairs >= this many per point
+SKETCH_PAIRS_PER_POINT = 4      # the rule: K x 3 K x n_k sketched pairs >= this many per point
 MIX_CHUNK_BYTES = 1 << 30       # mixed bands of one k chunk, and one device's share of one band chunk
 SPREAD_CHUNK_BYTES = 4 << 30    # mixed bands crossing between processes at once
 
@@ -59,13 +59,28 @@ def parse_sketch(text):
 def default_sketch(n_points: int, n_k: int) -> tuple[int, int, int]:
     """The sketch sizes by rule: ``K_L = K_O = K``, ``K_V = 2 K`` with ``K`` the smallest multiple of
     ``SKETCH_STEP`` (16), at least ``SKETCH_MIN`` (32), such that the sketched pairs ``K x 3 K x n_k`` are at
-    least ``SKETCH_PAIRS_PER_POINT`` (12) per point: ``K >= 2 sqrt(N / n_k)``.  (CrI3, 2187 points on 9 k: 32,
-    the sizes of the measured runs.)  A block with no more bands than its K stays exact (:func:`sketch_plan`)."""
+    least ``SKETCH_PAIRS_PER_POINT`` (4) per point: ``K >= sqrt(4 N / (3 n_k))``.  (CrI3 on 9 k: 32 up to 6912
+    points, 48 from 8748 to 15309, 64 at 17496.)  A block with no more bands than its K stays exact
+    (:func:`sketch_plan`).  The stage lowers this K when the step would not fit a card (:func:`fitted_sketch`)."""
     n, nk = max(int(n_points), 1), max(int(n_k), 1)
     k = SKETCH_MIN
     while k * 3 * k * nk < SKETCH_PAIRS_PER_POINT * n:
         k += SKETCH_STEP
     return k, k, 2 * k
+
+
+def fitted_sketch(n_points: int, n_k: int, fits) -> tuple[tuple[int, int, int], int | None]:
+    """The rule's sizes, lowered for memory: ``(sizes, K of the rule when it was lowered else None)``.
+
+    ``fits(sizes) -> bool``: whether the step fits a card with these sizes (the stage's memory estimate against
+    its allowance).  From the K of :func:`default_sketch`, K goes down in steps of ``SKETCH_STEP`` while the
+    sizes do not fit, never below ``SKETCH_MIN``: the pair values at the points, ``n_k K x 3 K x N`` numbers,
+    are what a smaller K saves.  The sizes returned may still not fit (K = ``SKETCH_MIN``): the caller decides."""
+    k_rule = default_sketch(n_points, n_k)[0]
+    k = k_rule
+    while k > SKETCH_MIN and not fits((k, k, 2 * k)):
+        k -= SKETCH_STEP
+    return (k, k, 2 * k), (k_rule if k < k_rule else None)
 
 
 def sketch_plan(left, right, n_occ: int, sizes, *, seed: int):

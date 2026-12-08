@@ -15,7 +15,13 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
 - **What the face step does.** The left-window bands, the occupied right-window bands and the
   empty right-window bands are each replaced by random orthogonal combinations that keep each
   block's projector unbiased (K, K and 2K of them, K the smallest multiple of 16, at least 32,
-  with K x 3K x n_k >= 12 x the point count; a block with no more bands than its K stays exact).
+  with K x 3K x n_k >= 4 x the point count; a block with no more bands than its K stays exact).
+  When the step's memory estimate at that K does not fit 85 % of a card, K is lowered in steps of
+  16, never below 32, and the `band sketch` line says "lowered from K to K' for memory"; only when
+  K = 32 does not fit does `--refine auto` write the unrefined set (`--refine coulomb` refuses).
+  CrI3 on 9 k: the rule gives 32 up to 6912 points, 48 from 8748 to 15309 and 64 at 17496; on
+  four 78 GB cards 13122, 15309 and 17496 points are lowered to 32. Sizes named with
+  `--refine-sketch` are never changed.
   The combinations are formed on the devices: band chunks are read band-sharded when the file
   holds the full k grid, and otherwise each process reads the window of its own k; no process
   loads the whole window. The pair Gram is built tile by tile on the 2-D device mesh, whole
@@ -52,15 +58,26 @@ windows and point counts at which the kernel's Gram stacks no longer fit a card.
   bands on grids. Those three findings are what the estimate above and the 4 descent probes
   answer: on CrI3 the probe projections drop from 228,096 to 67,392 (one FFT per left band,
   probe, k and q).
-- **Experimental, not yet measured.** The reworked estimate (validation probes, near-gap bands,
-  exact bands by plane-wave sum) and the 4-probe default have run only on CPU (an emulated 2 x 2
-  mesh, one process): there the face step equals the kernel in J (1e-11) and its gradient
-  (1e-10), and the estimate equals the kernel's sums for the validation probes and a dense
-  reference of the fit's exchange error (1e-9). Whether the validation estimate tracks the
-  measured error on CrI3 is the open question. Also unmeasured: the sizes by the rule above 2187
-  points (every timing above is at 32,32,64); the memory estimate that gates the face step
-  (`refine_stage.face_bytes_estimate`) reproduces the recorded device peaks (29.2 GB at 8748
-  points, 53.0 at 13122, 48 at 15309, 71.9 with 16 probes) within 2 GB but has gated no run.
+- **Measured on this code, second GPU run** (four A100, four processes; validation probes,
+  near-gap bands, exact bands by plane-wave sum, 4 descent probes): no refusal. NiO at 1618
+  points: stages of 7.4 to 9.1 s; the estimate read 1.20, 0.88 and 1.18 of the near-gap error GW
+  measured (0.93 and 0.81 with `--refine-stop-at 0.8`). CrI3 at 2187 points: stages of 33.9 to
+  38.5 s (about 12 s preparing the bands, 9.9 s the probe projections, 7.5 to 11 s the descent,
+  1.6 s the estimate); the estimate read 0.64 to 0.94 of the measured near-gap error. At 8748
+  points with the sizes the rule then gave (64,64,128; it asked 12 pairs per point): 1.834 s per
+  evaluation and 71.2 GB per card, against 0.913 s and 29.2 GB at 32,32,64; 13122 and 15309
+  points were not refined, the memory estimate reading 77 and 104 GB at the sizes of that rule.
+  The rule of this entry (4 pairs per point, lowered for memory) answers that.
+- **Experimental, not yet measured.** The rule with its lowering and the memory estimate behind
+  it (`refine_stage.face_bytes_estimate`) have gated no run. The estimate reproduces the four
+  recorded device peaks within 2 GB (29.2 GB at 8748 points, 53.0 at 13122 and 48.2 at 15309 with
+  32,32,64; 71.2 at 8748 with 64,64,128); one of its terms (three arrays of the pair values at
+  the points, n_k K_L K_R N numbers each) has its count fitted to the last of them alone. No run
+  has used K = 48 (what 8748 points now get, 46 GB by the estimate), and 17496 points at K = 32
+  (58 GB by the estimate) have never been refined on this step. On CPU (an emulated 2 x 2 mesh,
+  one process) the face step equals the kernel in J (1e-11) and its gradient (1e-10), and the
+  estimate equals the kernel's sums for the validation probes and a dense reference of the fit's
+  exchange error (1e-9).
 - **Flags.** `--refine-sketch L,O,V` overrides the rule (0 keeps a block exact).
   `--refine-face-route mesh` factors each pair Gram on the whole mesh (cuSOLVERMp) instead of
   on its q owner: right at 2187 points and wrong from 4374 up on its first runs, so it runs only

@@ -469,8 +469,9 @@ class FaceBands:
     (n_band, n_s, n_G)`` views of it.  ``left``, ``right``, ``n_occ``: the windows on the sketched band axis;
     ``left_e`` (the judged bands), ``right_e`` (the occupied right bands), ``n_occ_e``: the windows of the exact
     pairs on the exact band axis; ``judged``: the judged bands as indices into the left window.  ``sizes``: the
-    ``(K_L, K_O, K_V)`` asked and ``by_rule`` whether the rule chose them; ``blocks``: per block ``(bands, kept,
-    exact?)``; ``intake``: how the bands were read (one phrase for the log).
+    ``(K_L, K_O, K_V)`` asked and ``by_rule`` whether the rule chose them (``lowered_from``: the rule's K when
+    the memory estimate lowered it, :func:`face_sketch_sizes`); ``blocks``: per block ``(bands, kept, exact?)``;
+    ``intake``: how the bands were read (one phrase for the log).
     """
     carried: np.ndarray | None
     read_sketch: object
@@ -486,6 +487,7 @@ class FaceBands:
     blocks: tuple
     intake: str
     judged: np.ndarray | None = None
+    lowered_from: int | None = None
 
     @property
     def n_sketch(self) -> int:
@@ -504,9 +506,12 @@ class FaceBands:
         before, after = [b[0] for b in self.blocks], [b[1] for b in self.blocks]
         kinds = "/".join("exact" if b[2] else "random combinations" for b in self.blocks)
         sizes = ",".join(str(int(v)) for v in self.sizes)
+        how = "by the rule" if self.by_rule else "from --refine-sketch"
+        if self.lowered_from is not None:
+            how += f", lowered from {int(self.lowered_from)} to {int(self.sizes[0])} for memory"
         return ("  [refine] band sketch: left, occupied and empty blocks of "
                 f"{before[0]}, {before[1]} and {before[2]} bands as {after[0]}, {after[1]} and {after[2]} ({kinds}; "
-                f"sizes {sizes} {'by the rule' if self.by_rule else 'from --refine-sketch'}); {self.n_sketch} bands "
+                f"sizes {sizes} {how}); {self.n_sketch} bands "
                 f"in the descent, every k and q with unit weight, no symmetry reduction; the estimate on the "
                 f"{self.n_judged} left bands within {NEAR_GAP_EV:g} eV of the gap x {self.n_exact - self.n_judged} "
                 f"occupied right bands, exact; read as {self.intake}")
@@ -546,15 +551,16 @@ def _load_host_free_dev(wfn, *, bands: tuple[int, int], k) -> np.ndarray:
 
 
 def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kvecs_full, cells, n_points,
-               near=None) -> FaceBands:
+               near=None, sizes=None, lowered_from=None) -> FaceBands:
     """Sketch the band windows and read the carried bands (``refine_sketch``) for the face step.
 
     ``hull = (h0, h1)`` the band hull of the windows in the file; ``left_rel``, ``right_rel``, ``n_occ_rel`` the
     windows and the occupied count relative to ``h0``; ``kvecs_full``, ``cells`` as :func:`file_holds_full_grid`;
-    ``n_points`` the point count the rule sizes the sketch for.  The sizes are the rule's
-    (``refine_sketch.default_sketch``) unless ``--refine-sketch L,O,V`` names them.  ``near (L,) bool``
-    (:func:`near_gap_bands`; ``None``: every left band): the left bands the estimate is made for.  Only they and
-    the occupied right bands are carried exactly.
+    ``n_points`` the point count the rule sizes the sketch for.  The sizes are ``--refine-sketch L,O,V`` when it
+    names them; else ``sizes`` when given (the rule's K lowered for memory by :func:`face_sketch_sizes`, with
+    ``lowered_from`` the rule's own K for the log); else the rule's (``refine_sketch.default_sketch``).  ``near
+    (L,) bool`` (:func:`near_gap_bands`; ``None``: every left band): the left bands the estimate is made for.
+    Only they and the occupied right bands are carried exactly.
 
     Intake, never the whole window on a process:
     * a file that holds the full grid: band chunks read band-sharded on the devices
@@ -569,7 +575,10 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     h0, h1 = (int(v) for v in hull)
     nk = int(len(kvecs_full))
     asked = parse_sketch(getattr(args, "refine_sketch", None))
-    sizes = default_sketch(int(n_points), nk) if asked is None else asked
+    if asked is not None:
+        sizes, lowered_from = asked, None
+    elif sizes is None:
+        sizes, lowered_from = default_sketch(int(n_points), nk), None
     blocks, left, right, n_occ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=int(args.seed))
     judged, occupied = exact_bands(left_rel, right_rel, n_occ_rel, near)
     bands = np.concatenate([judged, occupied])      # the exact band axis: the judged left bands, then the occupied
@@ -604,7 +613,8 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     return FaceBands(carried=carried, read_sketch=read_sketch, read_exact=read_exact, left=left, right=right,
                      n_occ=int(n_occ), left_e=(0, n_j), right_e=(n_j, n_j + n_o), n_occ_e=n_j + n_o,
                      sizes=tuple(int(v) for v in sizes), by_rule=asked is None, blocks=summary, intake=intake,
-                     judged=judged - int(left_rel[0]))
+                     judged=judged - int(left_rel[0]),
+                     lowered_from=None if lowered_from is None else int(lowered_from))
 
 
 def orbital_route(live, miller, n_bands: int, n_s: int, n_dev: int, limit_bytes: float):
@@ -669,19 +679,26 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
       * the Gram program: tiles of ``(N' / px)(N' / py)``: the right tiles of every k, one left tile and a product
         (``(n_k + 2) n_s^2``) and the stack with its running sum (``2 n_q``); when that passes 0.6 of the card
         ``refine_face`` rebuilds the right tile per q and ``3 n_s^2 + 2 n_q`` tiles remain;
-      * the q owners' program: ``n_q' + 3`` whole ``N' x N'`` matrices (the owner's stack, a factor, two working
-        copies) and the residuals the gradient keeps per q and probe, ``10 n_q' P n_k min(K_L, K_R) n_s N``
-        numbers (``sketch = (K_L, K_R)``, ``P = n_probes``);
+      * the q owners' program: ``n_q' + 2`` whole ``N' x N'`` matrices (the owner's stack, a factor, a working
+        copy) and the pair values at the points, three arrays of ``n_k K_L K_R N`` numbers (``sketch = (K_L,
+        K_R)``).  The contractions of the forms and of the right-hand sides both go through the product of the
+        two orbital arrays over the spin index (``knsu,kmsu->knum``: the path ``jnp.einsum(optimize=True)``
+        takes at any probe count), so this term grows as K^2 N and does not depend on the probes.  DERIVED: the
+        array and its size.  FITTED: that three of them are alive at the peak (one measurement: 71.2 GB at 8748
+        points with sketch 64,64,128, where two would give 55 and four 86);
       * the estimate's exact bands: psi(G) of the card's k for the ``n_judged + n_occ`` exact bands, their values
         at the points, one point chunk of phase matrices and one tile of the sums (``refine_face``'s 4 and 1 GiB).
     Projections: psi(G), the couplings and the block budgets of ``refine_probes`` as in
     :func:`device_bytes_estimate`, for the descent's probes on the sketched pairs, for the ``n_validation``
     validation probes on them, and for the validation probes on the exact pairs (``n_judged x n_occ``).
 
-    Measured on CrI3 144/1018, 9 k, four 78 GB cards, sketch 32,32,64, 6.9 GiB of grids per card (CRI3_FACE3,
-    CRI3_FACE4, CRI3_ASM): 29.2 GB at 8748 points, 53.0 at 13122 and 48 at 15309 (tiles rebuilt per q) with 4
-    probes; 71.9 GB at 8748 with 16 probes and 21.5 GiB of grids (the first run of this path, which held the
-    exact bands on grids).  This gives 28.0, 52.5, 49.6 and 70.8 (``tests/test_centroid_refine_policy.py``).
+    Measured on CrI3 144/1018, 9 k, four 78 GB cards, 4 probes, grids of 6.9 GiB per card for 128 bands
+    (CRI3_FACE3, CRI3_FACE4, CRI3_ASM2): with sketch 32,32,64, 29.2 GB at 8748 points, 53.0 at 13122 and 48.2
+    at 15309 (tiles rebuilt per q); with sketch 64,64,128, 71.2 GB at 8748.  This gives 28.0, 52.5, 49.3 and
+    70.6 (``tests/test_centroid_refine_policy.py``).  An earlier form charged the owners' program per probe.  It
+    was fitted to the first run of this path (71.9 GB at 8748 points with 16 probes, when the exact bands were
+    on grids and inside every evaluation: code since removed, and a peak this form does not speak for), and it
+    read 77 and 104 GB at 13122 and 15309 points for the sizes the rule then gave.
     """
     from .refine_face import _CAPS_TILE_BYTES, _EXACT_PHASE_BYTES
     from .refine_probes import _BATCH_BYTES, _BLOCK_BYTES
@@ -694,8 +711,8 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
     tile = (n_pad // px) * (n_pad // py) * c16
     kept = ((n_k + 2) * n_s ** 2 + 2 * n_q) * tile
     gram = kept if kept <= 0.6 * lim else (3 * n_s ** 2 + 2 * n_q) * tile
-    residuals = 10 * nq_loc * int(n_probes) * n_k * min(int(sketch[0]), int(sketch[1])) * n_s * int(n_points) * c16
-    owner = (nq_loc + 3) * float(n_pad) ** 2 * c16 + residuals
+    pairs = 3 * n_k * int(sketch[0]) * int(sketch[1]) * int(n_points) * c16
+    owner = (nq_loc + 2) * float(n_pad) ** 2 * c16 + pairs
     n_exact = int(n_judged) + int(n_occ)
     exact = (nk_loc * n_exact * n_s * n_g * c16 + n_k * n_exact * n_s * int(n_points) * c16
              + min(48.0 * n_g * int(n_points), float(_EXACT_PHASE_BYTES)) + float(_CAPS_TILE_BYTES))
@@ -713,32 +730,52 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
                projection(n_exact, int(n_judged), int(n_occ), int(n_validation)))
 
 
-def _face_policy_estimate(args, wfn, windows, fft_grid, n_points, mesh, limit) -> float:
-    """:func:`face_bytes_estimate` of this run, from what is known before the selection: the windows, the
-    sketch the rule (or ``--refine-sketch``) gives at ``n_points``, the G lists and the mesh.  The judged bands
-    are counted as the whole left window (the near-gap ones need the energies of the symmetry maps)."""
+def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_judged=None):
+    """The band sketch of this run and what the face step needs with it: ``(sizes, by_rule, lowered_from,
+    bytes)``.
+
+    ``sizes = (K_L, K_O, K_V)``: ``--refine-sketch`` when given (``by_rule`` False; never changed).  Otherwise
+    the rule's K for ``n_points`` (``refine_sketch.default_sketch``), lowered in steps of 16, never below 32,
+    until :func:`face_bytes_estimate` fits ``DEVICE_FRACTION`` of a card (``refine_sketch.fitted_sketch``);
+    ``lowered_from`` is then the rule's own K, else ``None``.  ``bytes``: the estimate per card with the sizes
+    returned (the caller compares it with the allowance: at K = 32 it may still not fit), ``None`` when
+    ``limit`` (:func:`_device_limit`) is ``None``, where nothing is lowered.
+
+    From what is known before the selection: the windows, the G lists and the mesh.  ``n_judged``: the left
+    bands the estimate is made for; the whole left window when not given (the near-gap ones need the energies
+    of the symmetry maps).  Host tables only, so the same answer on every process.
+    """
     from common.gvec_fft_box import box_cells_to_miller
 
-    from .refine_sketch import default_sketch, parse_sketch, sketch_plan
+    from .refine_sketch import default_sketch, fitted_sketch, parse_sketch, sketch_plan
 
     (l0, l1), (r0, r1) = windows
     h0 = min(l0, r0)
     left_rel, right_rel, n_occ_rel = (l0 - h0, l1 - h0), (r0 - h0, r1 - h0), occupied_count(wfn.occs) - h0
     n_k = int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
     asked = parse_sketch(getattr(args, "refine_sketch", None))
-    sizes = default_sketch(int(n_points), n_k) if asked is None else asked
-    _, left, right, _ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=0)
+    if limit is None:
+        return (default_sketch(int(n_points), n_k) if asked is None else asked), asked is None, None, None
     o1 = min(max(int(n_occ_rel), right_rel[0]), right_rel[1])
-    n_sketch = max(int(left[1]), int(right[1]))
     miller, live = box_cells_to_miller(np.asarray(wfn.box_index(k="full_bz")), fft_grid)
     n_s, n_dev = int(wfn.nspinor), int(mesh.devices.size)
-    orbitals, _ = orbital_route(live, miller, n_sketch, n_s, n_dev, limit)
-    return face_bytes_estimate(
-        n_k=n_k, n_s=n_s, n_g=int(wfn.ngkmax), n_points=int(n_points), n_q=n_k, n_probes=probe_count(args),
-        n_validation=VALIDATION_PROBES, sketch=(left[1] - left[0], right[1] - right[0]), n_sketch=n_sketch,
-        n_judged=l1 - l0, n_occ=max(0, o1 - right_rel[0]), mesh_shape=(mesh.shape["x"], mesh.shape["y"]),
-        orbit_bytes=face_orbit_bytes(orbitals, live, miller, n_sketch, n_s, int(n_points), n_dev),
-        limit_bytes=limit)
+    judged = (l1 - l0) if n_judged is None else int(n_judged)
+
+    def estimate(sizes) -> float:
+        _, left, right, _ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=0)
+        n_sketch = max(int(left[1]), int(right[1]))
+        orbitals, _ = orbital_route(live, miller, n_sketch, n_s, n_dev, limit)
+        return face_bytes_estimate(
+            n_k=n_k, n_s=n_s, n_g=int(wfn.ngkmax), n_points=int(n_points), n_q=n_k, n_probes=probe_count(args),
+            n_validation=VALIDATION_PROBES, sketch=(left[1] - left[0], right[1] - right[0]), n_sketch=n_sketch,
+            n_judged=judged, n_occ=max(0, o1 - right_rel[0]), mesh_shape=(mesh.shape["x"], mesh.shape["y"]),
+            orbit_bytes=face_orbit_bytes(orbitals, live, miller, n_sketch, n_s, int(n_points), n_dev),
+            limit_bytes=limit)
+
+    if asked is not None:
+        return asked, False, None, estimate(asked)
+    sizes, lowered_from = fitted_sketch(int(n_points), n_k, lambda s: estimate(s) <= DEVICE_FRACTION * limit)
+    return sizes, True, lowered_from, estimate(sizes)
 
 
 def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, strict: bool):
@@ -748,8 +785,9 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
     before the selection is spent: the charge channel; a GW input file that is not bispinor; the static refusals
     of :func:`preflight` (options, occupations, the deck's Coulomb settings); the full uniform k grid; a point
     lattice the group maps onto itself; and :func:`device_bytes_estimate` for ``n_points`` within
-    ``DEVICE_FRACTION`` of a card.  ``windows`` as :func:`refine_selection`; ``group = (Rinv, tau)`` or ``(None,
-    None)``.
+    ``DEVICE_FRACTION`` of a card (the face step: :func:`face_bytes_estimate` at the band sketch of
+    :func:`face_sketch_sizes`, which lowers the rule's K to as little as 32 first).  ``windows`` as
+    :func:`refine_selection`; ``group = (Rinv, tau)`` or ``(None, None)``.
     """
     from common.gvec_fft_box import refuse_residue_overflow
     from symmetry_maps import fine_lattice
@@ -788,15 +826,19 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
     limit = _device_limit(deck)
     if limit and refine_step(args) == "face":
         # the face step has its own arrays (band sketch, Gram tiles on the mesh, whole matrices on the q owners)
+        # (the rule's band sketch is lowered to its smallest, K = 32, before the refinement is given up)
         n_k = int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
-        est = _face_policy_estimate(args, wfn, windows, fft_grid, int(n_points), mesh, limit)
+        sizes, by_rule, _, est = face_sketch_sizes(args, wfn, windows, fft_grid, int(n_points), mesh, limit)
         if est > DEVICE_FRACTION * limit:
+            sketch = ",".join(str(int(v)) for v in sizes)
             return skip("refine_memory", f"about {est / 1e9:.0f} GB per card for {int(n_points)} points on {n_k} k "
-                        f"with the face step ({limit / 1e9:.0f} GB available)",
+                        f"with the face step ({limit / 1e9:.0f} GB available) at band sketch {sketch}, "
+                        f"{'the smallest of the rule' if by_rule else 'from --refine-sketch'}",
                         f"at most {DEVICE_FRACTION:.0%} of a card",
                         "a card holds its Gram tiles (N^2 n_k over the devices), a q owner whole N x N matrices "
-                        "and the gradient's residuals (N per probe), and every card the orbital grids of its k",
-                        "fewer points, fewer probes (--refine-probes), more devices, or --refine none")
+                        "and the pair values at the points (n_k K_L K_R N), and every card the orbital grids of "
+                        "its k", "fewer points, " + ("" if by_rule else "a smaller --refine-sketch, ")
+                        + "more devices, or --refine none")
     elif limit:
         (l0, l1), (r0, r1) = windows
         n_k = int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
@@ -933,12 +975,17 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
         miller, live = box_cells_to_miller(cells, fft_grid)
         # the estimate is made for the left bands the tolerance speaks of (within NEAR_GAP_EV of the gap)
         near = near_gap_bands(_hull_energies(wfn, sym, h0, h1), (l0 - h0, l1 - h0), n_occ - h0)
+        # the sketch: --refine-sketch, or the rule's K for this count, lowered while the step would not fit a card
+        limit = _device_limit(deck)
+        n_judged = int(np.count_nonzero(near)) if near is not None and np.any(near) else l1 - l0
+        sizes, _, lowered_from, _ = face_sketch_sizes(args, wfn, windows, fft_grid, int(n_points), mesh, limit,
+                                                      n_judged=n_judged)
         face = face_bands(args, wfn, sym, mesh, hull=(h0, h1), left_rel=(l0 - h0, l1 - h0),
                           right_rel=(r0 - h0, r1 - h0), n_occ_rel=n_occ - h0, kvecs_full=kvecs_full, cells=cells,
-                          n_points=int(n_points), near=near)
+                          n_points=int(n_points), near=near, sizes=sizes, lowered_from=lowered_from)
         psi, _read_psi_k = face.carried, face.read_sketch
         from .refine_objective import _rank_hbm_budget_bytes
-        card = _device_limit(deck) or float(_rank_hbm_budget_bytes(mesh))
+        card = limit or float(_rank_hbm_budget_bytes(mesh))
         orbitals, orbitals_text = orbital_route(live, miller, face.n_sketch, int(wfn.nspinor),
                                                 int(mesh.devices.size), card)
         log.info(face.text())

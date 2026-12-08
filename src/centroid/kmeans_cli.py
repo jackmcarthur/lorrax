@@ -148,7 +148,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "right-window bands and the empty right-window bands "
                         "(0 keeps a block exact). Default: the rule K,K,2K "
                         "with K the smallest multiple of 16, at least 32, "
-                        "such that K x 3K x n_k >= 12 x the point count.")
+                        "such that K x 3K x n_k >= 4 x the point count, "
+                        "lowered in steps of 16 (never below 32) while the "
+                        "step would not fit a card.")
     p.add_argument("--refine-face-route", default="auto",
                    choices=("auto", "owners", "mesh"),
                    help="EXPERIMENTAL, with --refine-step face. Where the "

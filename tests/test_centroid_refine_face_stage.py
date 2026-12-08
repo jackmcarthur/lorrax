@@ -219,8 +219,9 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     np.testing.assert_array_equal(again.rows, out.rows)
 
 
-def test_face_stage_on_a_sketch_and_the_stop_rule():
+def test_face_stage_on_a_sketch_and_the_stop_rule(monkeypatch):
     import test_centroid_coulomb_refine as t
+    from centroid import refine_stage
     from centroid.refine_face import exchange_sums_face
     from centroid.refine_stage import STOP_CHECK_EVERY, exchange_score, near_gap_bands
     args = _args(refine_sketch="3,2,2", seed=1)
@@ -266,7 +267,12 @@ def test_face_stage_on_a_sketch_and_the_stop_rule():
     assert abs(free.receipt["x_near"] - r["x_near"]) <= 1e-9 * r["x_near"]
     # the rule sizes the sketch when the flag is not given (K = 32: every block of this crystal stays exact)
     ruled, _, _, lines_r = _run(_args(), context=False)
-    assert ruled.receipt["sketch"] == (32, 32, 64) and "sizes 32,32,64 by the rule" in "\n".join(lines_r)
+    assert ruled.receipt["sketch"] == (32, 32, 64) and "sizes 32,32,64 by the rule)" in "\n".join(lines_r)
+    # ... through the memory estimate when the card's limit is known (K = 32 is the smallest: nothing to lower)
+    monkeypatch.setattr(refine_stage, "_device_limit", lambda deck: 80e9)
+    carded, _, _, lines_c = _run(_args(), context=False)
+    assert carded.receipt["sketch"] == (32, 32, 64) and "sizes 32,32,64 by the rule)" in "\n".join(lines_c)
+    np.testing.assert_array_equal(carded.rows, ruled.rows)
 
 
 def test_descent_evaluations_never_read_the_exact_bands(monkeypatch):
@@ -354,8 +360,14 @@ def test_face_options_and_its_memory_gate(monkeypatch):
     assert call(25) == (True, None)
     ok, why = call(200000)
     assert not ok and "GB per card for 200000 points on 8 k with the face step (80 GB available)" in why
+    # ... and only after the rule's K (K x 3 K x 8 >= 800000: 192) was lowered to its smallest
+    assert why.endswith("at band sketch 32,32,64, the smallest of the rule")
     with pytest.raises(ValueError, match="GATE refine_memory"):
         call(200000, strict=True)
+    # sizes named on the command line are never lowered
+    named = refine_stage.refine_policy(_args(refine_sketch="3,2,2"), wfn, _deck(), windows, t.BOX, (None, None),
+                                       200000, mesh, strict=False)
+    assert not named[0] and named[1].endswith("at band sketch 3,2,2, from --refine-sketch")
 
 
 def test_refine_step_flags():

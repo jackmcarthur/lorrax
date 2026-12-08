@@ -88,22 +88,33 @@ def test_block_projectors_are_unbiased():
 
 
 def test_parser_and_the_rule():
-    from centroid.refine_sketch import default_sketch, parse_sketch
+    from centroid.refine_sketch import default_sketch, fitted_sketch, parse_sketch
     assert parse_sketch(None) is None and parse_sketch('') is None
     assert parse_sketch('0,0,0') == (0, 0, 0)                                  # every block exact, not "unset"
     assert parse_sketch('64,32,128') == (64, 32, 128) and parse_sketch(' 0, 0 ,96') == (0, 0, 96)
     for bad in ('64', '1,2', '1,2,3,4', '8,-1,8', 'a,b,c'):
         with pytest.raises(ValueError, match="--refine-sketch takes three"):
             parse_sketch(bad)
-    # K_L = K_O = K, K_V = 2 K; K the smallest multiple of 16, at least 32, with K * 3 K * n_k >= 12 N
-    assert default_sketch(2187, 9) == (32, 32, 64)                             # CrI3: the sizes of the measured runs
-    assert default_sketch(13122, 9) == (80, 80, 160)
+    # K_L = K_O = K, K_V = 2 K; K the smallest multiple of 16, at least 32, with K * 3 K * n_k >= 4 N
+    # CrI3 on 9 k: 32 up to 6912 points, 48 from 8748 to 15309, 64 at 17496
+    for n, k in ((2187, 32), (4374, 32), (6912, 32), (6913, 48), (8748, 48), (13122, 48), (15309, 48),
+                 (15552, 48), (15553, 64), (17496, 64)):
+        assert default_sketch(n, 9) == (k, k, 2 * k), n
     assert default_sketch(1618, 8) == (32, 32, 64) and default_sketch(10, 1) == (32, 32, 64)
-    assert default_sketch(30000, 1) == (352, 352, 704)
+    assert default_sketch(30000, 1) == (208, 208, 416)
     for n, nk in ((2187, 9), (4374, 9), (8748, 9), (13122, 9), (30000, 1), (30000, 8), (500, 64)):
         k, k_o, k_v = default_sketch(n, nk)
         assert k == k_o and k_v == 2 * k and k % 16 == 0 and k >= 32
-        assert k * 3 * k * nk >= 12 * n and (k == 32 or (k - 16) * 3 * (k - 16) * nk < 12 * n)
+        assert k * 3 * k * nk >= 4 * n and (k == 32 or (k - 16) * 3 * (k - 16) * nk < 4 * n)
+    # ... lowered in steps of 16 while the step does not fit a card, never below 32; the rule's K is reported
+    tried = []
+    fits_below = lambda bar: lambda sizes: (tried.append(sizes), sizes[0] < bar)[1]
+    assert fitted_sketch(17496, 9, fits_below(1000)) == ((64, 64, 128), None) and tried == [(64, 64, 128)]
+    assert fitted_sketch(17496, 9, fits_below(64)) == ((48, 48, 96), 64)
+    del tried[:]
+    assert fitted_sketch(17496, 9, fits_below(0)) == ((32, 32, 64), 64)        # nothing fits: the smallest, as is
+    assert tried == [(64, 64, 128), (48, 48, 96)]                              # K = 32 is not asked: the caller's
+    assert fitted_sketch(2187, 9, fits_below(0)) == ((32, 32, 64), None)       # the rule's K is already the smallest
 
 
 def test_only_the_empty_block_shares_the_exact_bands():
@@ -364,6 +375,20 @@ def test_stage_intake_reads_band_sharded_chunks_or_each_process_its_own_k():
     assert (ruled.left, ruled.right, ruled.n_occ) == ((0, 32), (32, 78), 64)
     assert (ruled.n_judged, ruled.n_exact) == (40, 76)                        # no mask: every left band is judged
     assert "(random combinations/random combinations/exact; sizes 32,32,64 by the rule)" in ruled.text()
+    assert ruled.lowered_from is None
+    # sizes the stage lowered for memory (face_sketch_sizes): used as given, and the line says so
+    kw = dict(hull=(0, 50), left_rel=(0, 40), right_rel=(0, 50), n_occ_rel=36, kvecs_full=wfn.kvecs(),
+              cells=wfn.box_index(), n_points=100)
+    low = face_bands(SimpleNamespace(refine_sketch=None, seed=3), wfn, wfn.symmetry(), mesh, sizes=(16, 16, 32),
+                     lowered_from=48, **kw)
+    assert low.sizes == (16, 16, 32) and low.by_rule and low.lowered_from == 48
+    assert low.blocks == ((40, 16, False), (36, 16, False), (14, 14, True))
+    assert "sizes 16,16,32 by the rule, lowered from 48 to 16 for memory)" in low.text()
+    # ... but sizes named on the command line stand
+    named = face_bands(SimpleNamespace(refine_sketch="5,4,7", seed=3), wfn, wfn.symmetry(), mesh, sizes=(16, 16, 32),
+                       lowered_from=48, **kw)
+    assert named.sizes == (5, 4, 7) and not named.by_rule and named.lowered_from is None
+    assert "sizes 5,4,7 from --refine-sketch)" in named.text()
     # no occupied band in the right window: the exact set is the left window, with no exact pair
     empty = face_bands(SimpleNamespace(refine_sketch="0,0,0", seed=3), wfn, wfn.symmetry(), mesh, hull=(0, 50),
                        left_rel=(0, 10), right_rel=(20, 50), n_occ_rel=20, kvecs_full=wfn.kvecs(),
