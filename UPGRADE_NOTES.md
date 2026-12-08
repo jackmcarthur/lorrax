@@ -5,6 +5,53 @@ results move, and what a user must change in decks, environment or files.
 The binding rulings behind breaking changes are in
 `docs/architecture/decisions.md`; older history is in git.
 
+## 2026-12-07 — `kmeans_cli --refine-step face` (experimental): the refinement on a band sketch, for point counts the kernel cannot hold
+
+Nothing changes unless the flag is given: `--refine-step` defaults to `kernel`, the refinement of
+the entry below, and no file moves. `--refine-step face` runs the same stage (same J, same
+receipt, same `exchange error` row) on a different step, for band windows and point counts at
+which the kernel's Gram stacks no longer fit a card.
+
+- **What the face step does.** The left-window bands, the occupied right-window bands and the
+  empty right-window bands are each replaced by random orthogonal combinations that keep each
+  block's projector unbiased (K, K and 2K of them, K the smallest multiple of 16, at least 32,
+  with K x 3K x n_k >= 12 x the point count; a block with no more bands than its K stays exact).
+  The combinations are formed on the devices: band chunks are read band-sharded when the file
+  holds the full k grid, and otherwise each process reads the window of its own k; no process
+  loads the whole window. The pair Gram is built tile by tile on the 2-D device mesh, whole
+  matrices go to their q owners for one Cholesky and two solves, and the orbitals at the points
+  are interpolated from grids (kernel half-width 4, oversampling 1.5) when a k has at least 20000
+  plane waves and the grids fit 0.45 of a card. Every q is used with unit weight and there is no
+  symmetry reduction, since random combinations do not transform as bands do. The estimate of the
+  exchange error, which picks the start, is made on the exact bands (the whole left window against
+  the occupied right bands) with the fit of the sketched problem.
+- **Measured, on the prototype branch** (`claude/isdf-stochastic-bands-20261207`, four A100):
+  CrI3 144/1018 bands on 9 k, sketch 32,32,64, 4 probes, interpolated orbitals: 0.13 / 0.29 /
+  0.52 / 0.91 / 1.84 s per evaluation at 2187 / 4374 / 6561 / 8748 / 13122 points (the kernel:
+  0.43 / 1.29 / 2.71 s at the first three), against 20.7 / 37.1 / 54.1 / 90.0 / 161.0 s for the
+  fit `zeta and V(q)` at the same counts; the stage at 2187 points takes 16 to 20 s; J at the
+  start equals the kernel's to 7 digits; the near-gap exchange error of the refined set is 1.7 to
+  1.9 meV (1.65 to 1.83 unsketched). Si with every block exact: the identical file. NiO at 1618
+  points: a 5.9 s stage (sketch 32,32,64) against a 3.7 to 4.3 s fit. At twice the count, refined
+  sets reach 0.07 to 0.14 meV with or without the sketch (exact referee; Na2O, HfO2, WSe2).
+- **Experimental.** The code on this branch is a port of that prototype and has run only on CPU
+  (an emulated 2 x 2 mesh, one process): there the face step equals the kernel in J (1e-11), in
+  its gradient (1e-10) and in the per-band sums of the estimate (1e-10) when every block is
+  exact, and the stage on the face step reproduces the kernel's J and estimate at its result. Not
+  yet measured anywhere: this port on GPUs and on several processes; the estimate when the fit is
+  sketched (the prototype had no estimate on this step); the band-sharded read from the file
+  (the prototype mixed chunks the k-means stage had already read); the default sizes by the rule
+  above 2187 points (the timings above are all at 32,32,64); the memory estimate that gates the
+  face step (`refine_stage.face_bytes_estimate`: it reproduces the two device peaks recorded for
+  the prototype, 29.2 GB at 8748 points and 53.0 at 13122, as 28.0 and 52.5, but the port also
+  holds the grids of the exact bands).
+- **Flags.** `--refine-sketch L,O,V` overrides the rule (0 keeps a block exact).
+  `--refine-face-route mesh` factors each pair Gram on the whole mesh (cuSOLVERMp) instead of
+  on its q owner: right at 2187 points and wrong from 4374 up on its first runs, so it runs only
+  when named, and a wrong factor refuses (`GATE refine_face_value`). `--refine-stop-at` works on
+  both steps; on the face step it makes every evaluation carry the estimate. The random subset
+  of q of the prototype (`--refine-q`) is not offered.
+
 ## 2026-12-07 — `kmeans_cli`: refinement and the rule's count by default; seeds are scored by an estimate of the exchange error
 
 With nothing but `-i <input file>` on the command line, `kmeans_cli` now counts the points itself
