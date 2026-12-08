@@ -1801,12 +1801,35 @@ def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *, need_zt: 
     return (V, S, jax.lax.with_sharding_constraint(zeta, mush)) if need_zt else (V, S)
 
 
-def _b_bh(gemm, B, Z):
-    """``B (B^H Z)`` as ``B (Z^H B)^H``: the same product, with the conjugate transposes on the
-    thin (mu, g) operands.  The panel GEMM moves a transposed operand's whole local tile
-    across the grid diagonal and transposes it; taking ``B^H`` that way held copies of B's
-    (Q, mu/p, mu/p) block in every G-tile step of the face finalize."""
-    return gemm(B, gemm(Z, B, transa="C"), transb="C")
+def _b_bh(mesh, B, Z):
+    """``B (B^H Z)`` on the face with ``B`` stationary: only the thin (mu, g) operands move.
+
+    ``B`` and ``Z`` at ``P(None, 'x', 'y')``; rank (x, y) holds ``B[m in x, n in y]`` and
+    ``Z[k in x, g in y]``.  With ``Y = Z^H B`` (so ``B^H Z = Y^H``):
+
+    1. all-gather Z over 'y' (every g of the rank's k block);
+    2. ``Y[:, n in y] = sum over x of conj(Z[k in x, :])^T B[k in x, n in y]`` (local GEMM, psum 'x');
+    3. ``zeta[m in x, :] = sum over y of B[m in x, n in y] conj(Y[:, n in y])^T`` (local GEMM),
+       reduce-scattered over 'y' onto the g face.
+
+    The panel GEMMs this replaces sliced B inside their K loop, so XLA re-laid B's whole
+    (Q, mu/p, mu/p) block once per GEMM in every G-tile step (and moved it across the grid
+    diagonal for B^H): on the 192-atom MoS2 cell (39,680 centroids, 5 q, 4x4 A100) those
+    copies set the step's 16.7 GB temporary.  Here the largest buffer per rank is
+    (Q, mu/p, g); flops are unchanged; the moved bytes are two thin collectives per tile.
+    """
+    from jax import shard_map
+
+    def local(b, z):
+        zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
+        y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                      # (Q, g, mu/p)
+        y = jax.lax.psum(y, 'x')
+        out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                     # (Q, mu/p, g)
+        return jax.lax.psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
+
+    face = P(None, 'x', 'y')
+    return shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
+                     check_vma=False)(B, Z)
 
 
 def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
@@ -1821,7 +1844,7 @@ def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
     from distrib_la import cuda_lhs_jit, matmul
     gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=room)
     apply = cuda_lhs_jit(mesh, (lambda F, Z: gemm(F, Z)) if inverse else
-                         (lambda B, Z: _b_bh(gemm, B, Z)), out_shardings=face)
+                         (lambda B, Z: _b_bh(mesh, B, Z)), out_shardings=face)
     acc = cuda_lhs_jit(
         mesh, lambda zeta, v, ngk, sl, t, V, S: _face_acc_body(
             mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=True),
@@ -1847,7 +1870,7 @@ def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
 
     def step(F, Z_in, v, ngk, sl, t, V, S):
         Z_face = Z_in if to_face is None else to_face(Z_in)
-        zeta = gemm(F, Z_face) if inverse else _b_bh(gemm, F, Z_face)
+        zeta = gemm(F, Z_face) if inverse else _b_bh(mesh, F, Z_face)
         zeta = jax.lax.with_sharding_constraint(zeta, face)
         return _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=need_zt)
 
