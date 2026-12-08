@@ -758,15 +758,27 @@ def batched_distributed_eigh(
             # Zero-sync collective info check covering both info > 0 and info < 0.
             bad = jax.lax.pmax(jnp.abs(infos), ("x", "y")) != 0
             W = jnp.where(bad[:, None], jnp.nan, W)
-            if mb != side // p:
-                Q = jax.vmap(
-                    lambda z: cyclic_to_block(z, n=side, p=p, mb=mb, axis="y")
-                )(Q)
-            if _columns:
-                return W, jnp.transpose(Q, (0, 2, 1))
-            Q = jnp.conj(Q)
-            if p > 1:
-                Q = jax.lax.ppermute(Q, ("x", "y"), perm=across)
+            def _postprocess_slice(q_tile):
+                if mb != side // p:
+                    q_tile = cyclic_to_block(q_tile, n=side, p=p, mb=mb, axis="y")
+                if _columns:
+                    return jnp.swapaxes(q_tile, -1, -2)
+                q_tile = jnp.conj(q_tile)
+                if p > 1:
+                    q_tile = jax.lax.ppermute(q_tile, ("x", "y"), perm=across)
+                return q_tile
+
+            # Convert one q slice at a time in-place so cyclic->block and transpose/ppermute
+            # use O(1 * tile) scratch instead of O(nq * tile) across the whole batch.
+            if nq == 1:
+                Q = _postprocess_slice(Q[0])[None]
+            else:
+                def _step(q_buf, qi):
+                    sl = jax.lax.dynamic_index_in_dim(q_buf, qi, axis=0, keepdims=False)
+                    out = _postprocess_slice(sl)
+                    return jax.lax.dynamic_update_slice_in_dim(q_buf, out[None], qi, axis=0), None
+
+                Q, _ = jax.lax.scan(_step, Q, jnp.arange(nq, dtype=jnp.int32), unroll=1)
             return W, Q
 
         face = NamedSharding(mesh, P(None, "x", "y"))
@@ -1117,7 +1129,7 @@ def batched_distributed_solve_lu(
     cols, nb_b = rhs_layout(nrhs, Py, mb_a != side // Px)
     mb_b = mb_a
 
-    use_rm = nq > 1 and loader.has_target(_SOLVE_LU_RM_TARGET, "CUDA")
+    use_rm = nq >= 1 and loader.has_target(_SOLVE_LU_RM_TARGET, "CUDA")
     key = ("solve_lu", _mesh_key(mesh), A.dtype,
            nq, n, side, nrhs, cols, mb_a, nb_a, mb_b, nb_b, int(ctx_key), use_rm)
     jit_solve = _JIT_CACHE.get(key)

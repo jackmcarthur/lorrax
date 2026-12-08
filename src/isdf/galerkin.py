@@ -1381,7 +1381,7 @@ def _add_gram_kernel(mesh: Mesh):
     @cuda_lhs_jit(mesh, out_shardings=NamedSharding(mesh, P(None, 'x', 'y')),
                   donate_argnums=(1,))
     def _add_gram(a, g):
-        return g + panel_matmul(a, a, mesh=mesh, panel_bytes=TILE_BYTES, transb='C')
+        return panel_matmul(a, a, mesh=mesh, panel_bytes=TILE_BYTES, transb='C', c=g)
     return _add_gram
 
 
@@ -1425,8 +1425,12 @@ def _rows_kernel(mesh: Mesh, n_nodes: int, rank: int, nspinor: int):
     @cuda_lhs_jit(mesh, out_shardings=(NamedSharding(mesh, P(None, None, ('y', 'x'))),
                                        NamedSharding(mesh, P()), face))
     def _rows(factor, acc):
-        zeta = panel_matmul(factor, panel_matmul(factor, acc, mesh=mesh,
-            panel_bytes=TILE_BYTES, transa='C'), mesh=mesh, panel_bytes=TILE_BYTES)
+        if int(acc.shape[2]) <= int(factor.shape[2]):
+            from isdf.zeta_mubatch import _b_bh
+            zeta = _b_bh(mesh, factor, acc)
+        else:
+            zeta = panel_matmul(factor, panel_matmul(factor, acc, mesh=mesh,
+                panel_bytes=TILE_BYTES, transa='C'), mesh=mesh, panel_bytes=TILE_BYTES)
         fitted = jnp.sum(jnp.real(jnp.conj(acc) * zeta))
         values = _compact(zeta)
         out = jnp.zeros((rank, nspinor, values.shape[-1]), dtype=values.dtype)
@@ -2368,8 +2372,8 @@ def _zeta_kernel(mesh: Mesh, nspinor: int):
     def accumulate(psi, phi, acc):
         bands = int(phi.shape[2]) // (int(psi.shape[0]) * nspinor)
         sampled = _psi_matrix(psi, mesh, bands)
-        return acc + panel_matmul(phi, sampled, mesh=mesh,
-                                  panel_bytes=TILE_BYTES)
+        return panel_matmul(phi, sampled, mesh=mesh,
+                            panel_bytes=TILE_BYTES, c=acc)
     return accumulate
 
 

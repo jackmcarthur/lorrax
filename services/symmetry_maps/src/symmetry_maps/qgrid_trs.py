@@ -390,30 +390,33 @@ def _trs_project_fn():
     return fn
 
 
-def _project_and_stats_fn():
+def _project_and_stats_fn(*, donate: bool = False):
     """Fused fixed-q Θ projection + ``[max|A − conj(A)| on Θ-fixed rows, max|A|]``."""
-    fn = _JIT_CACHE.get("project_and_stats")
+    key = "project_and_stats" if not donate else ("project_and_stats", True)
+    fn = _JIT_CACHE.get(key)
     if fn is None:
         import jax
         import jax.numpy as jnp
 
-        @jax.jit
-        def fn(a, mask):
-            out = jnp.where(mask, jnp.real(a).astype(a.dtype), a)
+        def _body(a, mask):
             anti = jnp.where(mask, 2.0 * jnp.abs(jnp.imag(a)), 0.0)
             stats = jnp.stack([
                 jnp.max(anti).astype(jnp.float64),
                 jnp.max(jnp.abs(a)).astype(jnp.float64),
             ])
+            if donate:
+                a, stats = jax.lax.optimization_barrier((a, stats))
+            out = jnp.where(mask, jnp.real(a).astype(a.dtype), a)
             return out, stats
 
-        _JIT_CACHE["project_and_stats"] = fn
+        fn = jax.jit(_body, donate_argnums=(0,) if donate else ())
+        _JIT_CACHE[key] = fn
     return fn
 
 
-def _project_and_stats_sharded_fn(mesh, ax_x: str, ax_y: str):
+def _project_and_stats_sharded_fn(mesh, ax_x: str, ax_y: str, *, donate: bool = False):
     """Explicit 2-D ``shard_map`` Θ projector + single ``pmax`` (1 all-reduce instead of 4)."""
-    key = ("project_and_stats_sm", _mesh_content_key(mesh), ax_x, ax_y)
+    key = ("project_and_stats_sm", _mesh_content_key(mesh), ax_x, ax_y, bool(donate))
     fn = _JIT_CACHE.get(key)
     if fn is None:
         import jax
@@ -422,19 +425,23 @@ def _project_and_stats_sharded_fn(mesh, ax_x: str, ax_y: str):
         from jax.sharding import PartitionSpec as P
 
         def _body(a, mask):
-            out = jnp.where(mask, jnp.real(a).astype(a.dtype), a)
             anti = jnp.where(mask, 2.0 * jnp.abs(jnp.imag(a)), 0.0)
-            st = jnp.stack([
+            st = jax.lax.pmax(jnp.stack([
                 jnp.max(anti).astype(jnp.float64),
                 jnp.max(jnp.abs(a)).astype(jnp.float64),
-            ])
-            return out, jax.lax.pmax(st, (ax_x, ax_y))
+            ]), (ax_x, ax_y))
+            if donate:
+                # Finish reading a for st before writing out in-place onto donated a.
+                a, st = jax.lax.optimization_barrier((a, st))
+            out = jnp.where(mask, jnp.real(a).astype(a.dtype), a)
+            return out, st
 
         fn = jax.jit(shard_map(
             _body, mesh=mesh,
             in_specs=(P(None, ax_x, ax_y), P()),
             out_specs=(P(None, ax_x, ax_y), P()),
-            check_vma=False))
+            check_vma=False),
+            donate_argnums=(0,) if donate else ())
         _JIT_CACHE[key] = fn
     return fn
 
@@ -541,17 +548,48 @@ def _covariance_residual_sharded_fn(mesh, ax_x: str, ax_y: str, *, is_local: boo
                 return jax.lax.pmax(
                     jnp.concatenate([scale_loc[None], devs_loc]), (ax_x, ax_y))
         else:
+            px, py = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
+
             def _body(V_loc, p_arr, ax_loc, ay_loc, phx_loc, phy_loc, anti_arr, n_valid):
                 n_buf = int(p_arr.shape[0])
+                loc_x, loc_y = int(V_loc.shape[1]), int(V_loc.shape[2])
+                # Volume-preserving O(1/P) all_to_all (mirroring maps._permute_isdf_operator_axes_local)
+                # avoids O(sqrt(P)) 2-D all_gathers; fall back only when local tile is not P-divisible.
+                a2a_x = px > 1 and (loc_y % px == 0)
+                a2a_y = py > 1 and (loc_x % py == 0)
+                ax_full = jax.lax.all_gather(ax_loc, ax_x, axis=1, tiled=True) if a2a_x else None
+                ay_full = jax.lax.all_gather(ay_loc, ax_y, axis=1, tiled=True) if a2a_y else None
 
                 def step(i, devs):
                     row = V_loc.at[p_arr[i]].get(mode="promise_in_bounds")
-                    row_x = jax.lax.all_gather(row, ax_x, axis=0, tiled=True)
-                    img_x = row_x.at[ax_loc[i]].get(
-                        mode="promise_in_bounds", unique_indices=True)
-                    img_xy = jax.lax.all_gather(img_x, ax_y, axis=1, tiled=True)
-                    img = img_xy.at[:, ay_loc[i]].get(
-                        mode="promise_in_bounds", unique_indices=True)
+                    if a2a_x:
+                        row_x = jax.lax.all_to_all(
+                            row, ax_x, split_axis=1, concat_axis=0, tiled=True)
+                        row_x = row_x.at[ax_full[i]].get(
+                            mode="promise_in_bounds", unique_indices=True)
+                        img_x = jax.lax.all_to_all(
+                            row_x, ax_x, split_axis=0, concat_axis=1, tiled=True)
+                    elif px > 1:
+                        row_x = jax.lax.all_gather(row, ax_x, axis=0, tiled=True)
+                        img_x = row_x.at[ax_loc[i]].get(
+                            mode="promise_in_bounds", unique_indices=True)
+                    else:
+                        img_x = row.at[ax_loc[i]].get(
+                            mode="promise_in_bounds", unique_indices=True)
+                    if a2a_y:
+                        img_y = jax.lax.all_to_all(
+                            img_x, ax_y, split_axis=0, concat_axis=1, tiled=True)
+                        img_y = img_y.at[:, ay_full[i]].get(
+                            mode="promise_in_bounds", unique_indices=True)
+                        img = jax.lax.all_to_all(
+                            img_y, ax_y, split_axis=1, concat_axis=0, tiled=True)
+                    elif py > 1:
+                        img_y = jax.lax.all_gather(img_x, ax_y, axis=1, tiled=True)
+                        img = img_y.at[:, ay_loc[i]].get(
+                            mode="promise_in_bounds", unique_indices=True)
+                    else:
+                        img = img_x.at[:, ay_loc[i]].get(
+                            mode="promise_in_bounds", unique_indices=True)
                     img = img * (phx_loc[i][:, None] * jnp.conj(phy_loc[i])[None, :])
                     img = jnp.where(anti_arr[i], jnp.conj(img), img)
                     d = jnp.max(jnp.abs(img - row)).astype(jnp.float64)
@@ -1352,7 +1390,8 @@ class QgridTrsPolicy:
         return int(np.count_nonzero(self.self_negative_q))
 
     def project_fixed_q(self, operator, q_full_idx, *,
-                        transposed_partner=None, antiunitary_partner=None, measure=True):
+                        transposed_partner=None, antiunitary_partner=None,
+                        measure=True, donate: bool = False):
         """``(operator, removed)`` — the Θ projector, and what it removed.
 
         On a measured-TRS deck this applies the one-element group average
@@ -1427,6 +1466,7 @@ class QgridTrsPolicy:
             dev = float(np.max(np.where(mask, 2.0 * np.abs(np.imag(op_np)), 0.0)))
             scale = float(np.max(np.abs(op_np)))
             return out, (dev / scale) if scale > 0.0 else dev
+        eff_donate = bool(donate) and not isinstance(operator, jax.core.Tracer)
         sh_info = _match_2d_operator_sharding(operator)
         if sh_info is not None:
             from jax.sharding import NamedSharding, PartitionSpec as P
@@ -1434,10 +1474,10 @@ class QgridTrsPolicy:
 
             mesh, ax_x, ax_y = sh_info
             mask_d = device_put_process_local(mask, NamedSharding(mesh, P()))
-            out, stats = _project_and_stats_sharded_fn(mesh, ax_x, ax_y)(
-                operator, mask_d)
+            out, stats = _project_and_stats_sharded_fn(
+                mesh, ax_x, ax_y, donate=eff_donate)(operator, mask_d)
         else:
-            out, stats = _project_and_stats_fn()(operator, mask)
+            out, stats = _project_and_stats_fn(donate=eff_donate)(operator, mask)
         dev, scale = (float(v) for v in np.asarray(jax.device_get(stats)))
         removed = (dev / scale) if scale > 0.0 else dev
         return out, removed

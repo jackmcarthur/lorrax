@@ -473,32 +473,31 @@ def _panel_plan(mesh: Mesh, *, m, k, n, nq, dtype, alpha, beta) -> GemmPlan:
     a_scale = alpha.real if real else alpha
     b_scale = beta.real if real else beta
 
-    def finish(d, c):
-        if alpha != 1:
-            d = jnp.asarray(a_scale, dtype) * d
-        return d if (c is None or beta == 0) else d + jnp.asarray(b_scale, dtype) * c
-
-    def product(a, b, bounds=None, weights=None):
-        return panel_matmul(a, b, mesh=mesh, panel_bytes=tile, bounds=bounds, weights=weights)
+    def product(a, b, bounds=None, weights=None, c=None):
+        return panel_matmul(
+            a, b, mesh=mesh, panel_bytes=tile, bounds=bounds, weights=weights,
+            c=None if beta == 0 else c, alpha=a_scale, beta=b_scale)
 
     face = NamedSharding(mesh, P(None, "x", "y"))
+    donate_c = (2,) if beta != 0 else ()
+    donate_active_c = (4,) if beta != 0 else ()
 
-    @cuda_lhs_jit(mesh)
+    @cuda_lhs_jit(mesh, donate_argnums=donate_c)
     def with_c(a, b, c):
-        return finish(product(a, b), None if beta == 0 else c)
+        return product(a, b, c=c)
 
-    @cuda_lhs_jit(mesh)
+    @cuda_lhs_jit(mesh, donate_argnums=donate_active_c)
     def active_with_c(a, b, bounds, w, c):
-        return finish(product(a, b, bounds, w), None if beta == 0 else c)
+        return product(a, b, bounds, w, c=c)
 
     if beta == 0:
         @cuda_lhs_jit(mesh)
         def no_c(a, b):
-            return finish(product(a, b), None)
+            return product(a, b)
 
         @cuda_lhs_jit(mesh)
         def active_no_c(a, b, bounds, w):
-            return finish(product(a, b, bounds, w), None)
+            return product(a, b, bounds, w)
     else:
         no_c = active_no_c = None
     return GemmPlan(mesh=mesh, backend="panel_matmul", m=m, k=k, n=n, nq=nq, dtype=dtype,

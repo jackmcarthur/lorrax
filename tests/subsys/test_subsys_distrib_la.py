@@ -1456,8 +1456,8 @@ def test_cusolvermp_python_release_workspace_and_rm_dispatch(monkeypatch):
         mp._CTX_CACHE.clear()
         mp._CTX_CACHE.update(saved_cache)
 
-    # Verify batched_distributed_solve_lu selects row-major target for nq > 1 (zero batch transpose)
-    # and col-major target for nq == 1 or when row-major target is unavailable.
+    # Verify batched_distributed_solve_lu selects row-major target for nq >= 1 (zero batch transpose)
+    # and falls back to col-major target only when row-major target is unavailable.
     mesh = Mesh(np.asarray(jax.devices()[:1]).reshape(1, 1), ("x", "y"))
     monkeypatch.setattr(loader, "get_lib", lambda _p: SimpleNamespace())
     monkeypatch.setattr(mp, "context_key", lambda _m, col_major=False: 42)
@@ -1482,11 +1482,17 @@ def test_cusolvermp_python_release_workspace_and_rm_dispatch(monkeypatch):
         assert X3.shape == (3, 8, 4)
         assert captured[-1] == (mp._SOLVE_LU_RM_TARGET, {1: 0}, ((3, 8, 8), (3, 8, 4)))
 
-        # nq == 1 keeps col-major path (avoids +2S scratch overhead at single slice).
+        # nq == 1 also uses row-major target when available (avoids XLA A_T/B_T/X_T copies).
         A1 = jnp.ones((1, 8, 8), dtype=jnp.complex128)
         B1 = jnp.ones((1, 8, 4), dtype=jnp.complex128)
         X1 = mp.batched_distributed_solve_lu(A1, B1, mesh=mesh)
         assert X1.shape == (1, 8, 4)
+        assert captured[-1] == (mp._SOLVE_LU_RM_TARGET, {1: 0}, ((1, 8, 8), (1, 8, 4)))
+
+        # When row-major target is unavailable, fall back to col-major target.
+        monkeypatch.setattr(loader, "has_target", lambda _t, _p: False)
+        X1_cm = mp.batched_distributed_solve_lu(A1, B1, mesh=mesh)
+        assert X1_cm.shape == (1, 8, 4)
         assert captured[-1] == (mp._SOLVE_LU_TARGET, {0: 1, 1: 0}, ((1, 8, 8), (1, 4, 8)))
     finally:
         mp._JIT_CACHE.clear()

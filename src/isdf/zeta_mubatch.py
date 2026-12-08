@@ -1032,7 +1032,8 @@ def _tail_program(zeta, value, *, shell=False, q_owned=True, ahead: bool = False
         if shell:
             prog, extra = basis._axis_program(1, P(None, _XY, None), True)
         else:
-            prog, extra = basis._operator_program(len(value.shape), P(None, 'x', 'y'), True)
+            prog, extra = basis._operator_program(
+                len(value.shape), P(None, 'x', 'y'), True, consume=True)
         if ahead:
             return _compile_phase(prog, value, *extra, ahead=True)
         ex, out_shape = _compile_phase(prog, value, *extra, ahead=False)
@@ -1496,7 +1497,8 @@ class ZetaG:
 
 
     # -- the one pass ---------------------------------------------------
-    def contract_v(self, v_table, *, keep, zeta_io=None, print_fn=None, with_v=True):
+    def contract_v(self, v_table, *, keep, zeta_io=None, print_fn=None, with_v=True,
+                   consume_fit_factor: bool = False):
         """Stream every G tile once; return V (Q, μ_pad, μ_pad) at ``P(None,'x','y')``.
 
         ``v_table`` is ``(Q, ngkmax)`` v(q+G) on the stored sphere.  ``keep``
@@ -1505,12 +1507,17 @@ class ZetaG:
         the shell are in the canonical (file) centroid order.  With
         ``zeta_io`` the masked ζ tiles are also written to ``zeta_q_G``;
         ``with_v=False`` (:meth:`write_file`) forms and writes ζ only;
-        ``v_table`` is unused and may be ``None``.
+        ``v_table`` is unused and may be ``None``.  ``consume_fit_factor=True``
+        releases ``self.L_q`` right after the G-tile loop, before unpacking V.
         """
         if self.pending_file is not None and with_v and zeta_io is None:
-            return self._contract_v_and_write(v_table, keep=keep, print_fn=print_fn)
+            return self._contract_v_and_write(
+                v_table, keep=keep, print_fn=print_fn,
+                consume_fit_factor=consume_fit_factor)
         if self.solver_kind in _FACE_KINDS:
-            return self._contract_v_face(v_table, keep=keep, zeta_io=zeta_io, with_v=with_v)
+            return self._contract_v_face(
+                v_table, keep=keep, zeta_io=zeta_io, with_v=with_v,
+                consume_fit_factor=consume_fit_factor)
         keep = np.asarray(keep, dtype=np.int32)
         if keep.ndim != 2 or keep.shape[0] != self.store.Q:
             raise ValueError(
@@ -1553,7 +1560,8 @@ class ZetaG:
             return None
         return _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
 
-    def _contract_v_and_write(self, v_table, *, keep, print_fn=None):
+    def _contract_v_and_write(self, v_table, *, keep, print_fn=None,
+                              consume_fit_factor: bool = False):
         """Persist the same ζ tiles used in V, then authenticate the closed file.
 
         The header/dataset already exist with ``zeta_is_done=False``. A failed
@@ -1569,7 +1577,9 @@ class ZetaG:
             # padding is clipped by SlabIO rather than enlarging the file.
             io.create_dataset('zeta_q_G', shape=(self.store.Q, self.n_rmu, self.ngkmax),
                               dtype=np.complex128)
-            V = self.contract_v(v_table, keep=keep, zeta_io=io, print_fn=print_fn)
+            V = self.contract_v(
+                v_table, keep=keep, zeta_io=io, print_fn=print_fn,
+                consume_fit_factor=consume_fit_factor)
         barrier("zeta_v_writes_complete")
         def complete():
             if pending["provenance"] is not None:
@@ -1622,7 +1632,8 @@ class ZetaG:
             futs.append(_tail_program(self, carry[1], shell=True, q_owned=False, ahead=True))
         return [f for f in futs if f is not None]
 
-    def _contract_v_face(self, v_table, *, keep, zeta_io, with_v, print_fn=None):
+    def _contract_v_face(self, v_table, *, keep, zeta_io, with_v, print_fn=None,
+                         consume_fit_factor: bool = False):
         """:meth:`contract_v` for the charge channel's face factor (:mod:`isdf.cplus`): each Z
         tile moves to the face, ζ = B(BᴴZ) is formed there, and V and the shell accumulate in
         their final layouts (V at ``P(None,'x','y')``), so no rank holds a whole (μ, μ) tile."""
@@ -1694,6 +1705,10 @@ class ZetaG:
             # H2D transfer and overlaps with host->device staging of tile t+1.
             nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
         where = f"{st.n_Gt} G tiles, on the face, {time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)"
+        if consume_fit_factor:
+            # Retire B before tail[0](V) unpacks V so B and unpacked V never coexist.
+            jax.block_until_ready((V, S) if with_v else S)
+            self.release_fit_factor()
         if not with_v:
             self.receipt = f"  μ-batch ζ pass: {where}; zeta file written"
             return None
@@ -1760,7 +1775,7 @@ _ACC_SPEC = P(_XY, None, None)
 _FACE_KINDS = ('rank_truncate', 'inverse')
 
 
-def _face_coulomb_gram(mesh, left, weights, right, acc=None):
+def _face_coulomb_gram(mesh, left, weights, right, acc=None, *, budget_bytes=None):
     """``acc + conj(left) diag(weights) right.T`` through the bounded face GEMM owner.
 
     With ``acc`` (the V accumulator, donated by the caller's program) the GEMM adds
@@ -1772,8 +1787,10 @@ def _face_coulomb_gram(mesh, left, weights, right, acc=None):
     from distrib_la import matmul
     a = jnp.conj(left) * weights[:, None, :]
     if acc is None:
-        return matmul(a, right, transb="T", mesh=mesh, batched_route="auto")
-    return matmul(a, right, acc, beta=1.0, transb="T", mesh=mesh, batched_route="auto")
+        return matmul(a, right, transb="T", mesh=mesh, batched_route="auto",
+                      budget_bytes=budget_bytes)
+    return matmul(a, right, acc, beta=1.0, transb="T", mesh=mesh, batched_route="auto",
+                  budget_bytes=budget_bytes)
 
 
 def _face_room(room_hint: int | None = None) -> int:
@@ -1786,7 +1803,8 @@ def _face_room(room_hint: int | None = None) -> int:
     return 1 << (raw.bit_length() - 1)
 
 
-def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *, need_zt: bool = True):
+def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *,
+                   need_zt: bool = True, room: int | None = None):
     """Mask ζ by ngk, accumulate V = conj(ζ) v ζᵀ on the face and shell on μ owners."""
     face = NamedSharding(mesh, P(None, 'x', 'y'))
     mush = NamedSharding(mesh, P(None, _XY, None))
@@ -1795,7 +1813,8 @@ def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *, need_zt: 
     zeta = jnp.where(mask[:, None, :], zeta, 0)
     if with_v:
         vt = jnp.where(mask, jnp.take(v, jnp.clip(g_idx, 0, v.shape[-1] - 1), axis=1), 0)
-        V = jax.lax.with_sharding_constraint(_face_coulomb_gram(mesh, zeta, vt, zeta, acc=V), face)
+        V = jax.lax.with_sharding_constraint(
+            _face_coulomb_gram(mesh, zeta, vt, zeta, acc=V, budget_bytes=room), face)
     hit = (sl[:, None, :] == g_idx[None, :, None]).astype(zeta.dtype)
     S = jax.lax.with_sharding_constraint(S + jnp.einsum('qmg,qgs->qms', zeta, hit), mush)
     return (V, S, jax.lax.with_sharding_constraint(zeta, mush)) if need_zt else (V, S)
@@ -1819,17 +1838,36 @@ def _b_bh(mesh, B, Z):
     (Q, mu/p, g); flops are unchanged; the moved bytes are two thin collectives per tile.
     """
     from jax import shard_map
+    from lxkit import ordered_psum, ordered_psum_scatter
 
     def local(b, z):
         zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
         y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                      # (Q, g, mu/p)
-        y = jax.lax.psum(y, 'x')
+        y = ordered_psum(y, 'x')
         out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                     # (Q, mu/p, g)
-        return jax.lax.psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
+        return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
     face = P(None, 'x', 'y')
     return shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
                      check_vma=False)(B, Z)
+
+
+def _f_apply(mesh, F, Z):
+    """``F Z`` on the face with ``F`` stationary: only the thin (mu, g) operand moves."""
+    from jax import shard_map
+    from common.collectives import to_transpose_partner
+    from lxkit import ordered_psum_scatter
+    p = int(mesh.shape['x'])
+
+    def local(f, z):
+        zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
+        zy = to_transpose_partner(zx, p)                                    # (Q, mu/p, g), k in y
+        out = jnp.einsum('qmk,qkg->qmg', f, zy)                             # (Q, mu/p, g)
+        return ordered_psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
+
+    face = P(None, 'x', 'y')
+    return shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
+                     check_vma=False)(F, Z)
 
 
 def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
@@ -1842,12 +1880,14 @@ def _face_kernels(mesh, Q, g_tile, with_v, inverse=False):
     face = NamedSharding(mesh, P(None, 'x', 'y'))
     to_face = _to_mu_owner(mesh, Q, 'xy')
     from distrib_la import cuda_lhs_jit, matmul
+    square = int(mesh.shape['x']) == int(mesh.shape['y'])
     gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=room)
-    apply = cuda_lhs_jit(mesh, (lambda F, Z: gemm(F, Z)) if inverse else
+    inv_apply = (lambda F, Z: _f_apply(mesh, F, Z)) if square else (lambda F, Z: gemm(F, Z))
+    apply = cuda_lhs_jit(mesh, inv_apply if inverse else
                          (lambda B, Z: _b_bh(mesh, B, Z)), out_shardings=face)
     acc = cuda_lhs_jit(
         mesh, lambda zeta, v, ngk, sl, t, V, S: _face_acc_body(
-            mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=True),
+            mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=True, room=room),
         donate_argnums=(5, 6))
     fn = (to_face, apply, acc)
     _kernel_cache[key] = fn
@@ -1866,13 +1906,18 @@ def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
         return hit
     face = NamedSharding(mesh, P(None, 'x', 'y'))
     to_face = None if direct_face else _to_mu_owner(mesh, Q, 'xy')
+    square = int(mesh.shape['x']) == int(mesh.shape['y'])
     gemm = partial(matmul, mesh=mesh, batched_route="auto", budget_bytes=room)
 
     def step(F, Z_in, v, ngk, sl, t, V, S):
         Z_face = Z_in if to_face is None else to_face(Z_in)
-        zeta = gemm(F, Z_face) if inverse else _b_bh(mesh, F, Z_face)
+        if inverse:
+            zeta = _f_apply(mesh, F, Z_face) if square else gemm(F, Z_face)
+        else:
+            zeta = _b_bh(mesh, F, Z_face)
         zeta = jax.lax.with_sharding_constraint(zeta, face)
-        return _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=need_zt)
+        return _face_acc_body(
+            mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, need_zt=need_zt, room=room)
 
     fn = cuda_lhs_jit(mesh, step, donate_argnums=(6, 7))
     _kernel_cache[key] = fn
@@ -2002,11 +2047,12 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0):
     return out
 
 
-def _face_pair_kernel(mesh, g_tile, pairs, n_z):
+def _face_pair_kernel(mesh, g_tile, pairs, n_z, *, room_hint: int | None = None):
     """One G tile of several face ζ's: ``V^{ab} += conj(ζ^a) v^{ab} ζ^bᵀ`` per pair at
     ``P(None,'x','y')`` and each ζ's shell at ``P(None,('x','y'),None)``,
     the same equations as :func:`_face_kernels`' accumulation."""
-    key = ('face_pair', _mesh_id(mesh), int(g_tile), pairs, int(n_z))
+    room = _face_room(room_hint)
+    key = ('face_pair', _mesh_id(mesh), int(g_tile), pairs, int(n_z), room)
     fn = _kernel_cache.get(key)
     if fn is not None:
         return fn
@@ -2018,7 +2064,8 @@ def _face_pair_kernel(mesh, g_tile, pairs, n_z):
         Z = tuple(jnp.where(mask[:, None, :], z, 0) for z in Z)
         cols = jnp.clip(g_idx, 0, v.shape[-1] - 1)
         V = tuple(jax.lax.with_sharding_constraint(_face_coulomb_gram(
-            mesh, Z[a], jnp.where(mask, jnp.take(v[i], cols, axis=1), 0), Z[b], acc=V[i]),
+            mesh, Z[a], jnp.where(mask, jnp.take(v[i], cols, axis=1), 0), Z[b],
+            acc=V[i], budget_bytes=room),
             face) for i, (a, b) in enumerate(pairs))
         hit = (sl[:, None, :] == g_idx[None, :, None]).astype(Z[0].dtype)
         S = tuple(jax.lax.with_sharding_constraint(S[a] + jnp.einsum('qmg,qgs->qms', Z[a], hit), mush)

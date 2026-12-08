@@ -145,6 +145,27 @@ def _live_norm(a, mesh=None):
     return jnp.sqrt(jnp.maximum(live, 0))
 
 
+def _add_diagonal(a, diagonal, mesh=None):
+    """Add ``diagonal`` (shape ``a.shape[:-1]``) onto ``a``'s matrix diagonal locally."""
+    if mesh is None:
+        return a + diagonal[..., :, None] * _eye_like(a)
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    n = int(a.shape[-1])
+    if n % px != 0 or n % py != 0:
+        return a + diagonal[..., :, None] * _eye_like(a)
+    rx, ry = n // px, n // py
+    diag_spec = P(*((None,) * (a.ndim - 2)), "x")
+
+    @jax.shard_map(mesh=mesh, in_specs=(_face(a.ndim), diag_spec),
+                   out_specs=_face(a.ndim), check_vma=False)
+    def _local(mat, d):
+        rows = jax.lax.axis_index("x") * rx + jnp.arange(rx, dtype=jnp.int32)
+        cols = jax.lax.axis_index("y") * ry + jnp.arange(ry, dtype=jnp.int32)
+        return mat + jnp.where(rows[:, None] == cols[None, :], d[..., :, None], 0)
+
+    return _local(a, diagonal)
+
+
 def deflate_zero_rows(eigh, *, constrain=None, shift=False, mesh=None):
     """Wrap a Hermitian eigensolver so exact zero rows never reach it.
 
@@ -171,41 +192,60 @@ def deflate_zero_rows(eigh, *, constrain=None, shift=False, mesh=None):
     ~ eps (||A|| + s) <= eps sqrt(n) ||A||_2.
     """
     pin = (lambda r: r) if constrain is None else constrain
-    def solve(a, cut=None):     # ``cut`` is the checked routes' (checked_eigh); a bare solve ignores it
-        n = a.shape[-1]
-        dead = jnp.all(a == 0, axis=-1)
-        # Every live eigenvalue lies in [-b, b] (Gershgorin).
-        rows = (jnp.sum(jnp.abs(a), axis=-1) if mesh is None else
-                ordered_sum(jnp.abs(a), axis=-1, mesh=mesh, spec=_face(a.ndim)))
-        bound = jnp.max(rows, axis=-1)
-        bound = jnp.where(bound > 0, bound, 1)
-        sentinel = -2 * bound[..., None] * (1 + jnp.arange(n, dtype=bound.dtype) / n)
-        s = _live_norm(a, mesh)[..., None] if shift else 0
-        diagonal = jnp.where(dead, sentinel, s).astype(a.dtype)
-        values, vectors = pin(eigh(a + diagonal[..., :, None] * _eye_like(a)))
-        restored = jnp.where(values < -1.5 * bound[..., None], 0, values - s)
-        # Sentinels come out first; only a negative live eigenvalue must move ahead of the zeros.
-        live_negative = jnp.any((restored < 0) & jnp.any(dead, axis=-1, keepdims=True))
 
-        def reorder(operands):
-            w, v = operands
-            order = jnp.argsort(w, axis=-1, stable=True)
-            if mesh is None:
-                v = jnp.take_along_axis(v, order[..., None, :], axis=-1)
-            else:
-                @jax.shard_map(mesh=mesh, in_specs=(_face(v.ndim), P()),
-                               out_specs=_face(v.ndim), check_vma=False)
-                def columns(q, source):
-                    shape = q.shape
-                    rows = jnp.swapaxes(q, -1, -2).reshape(-1, shape[-1], shape[-2])
-                    rows = permute_rows_local(
-                        rows, source.reshape(-1, source.shape[-1]), mesh_axis='y',
-                        parts=int(mesh.shape['y']), is_local=int(mesh.shape['y']) == 1)
-                    return jnp.swapaxes(rows.reshape(
-                        shape[:-2] + (shape[-1], shape[-2])), -1, -2)
-                v = columns(v, order)
-            return pin((jnp.take_along_axis(w, order, axis=-1), v))
-        return pin(jax.lax.cond(live_negative, reorder, pin, (restored, vectors)))
+    def solve(a, cut=None):     # ``cut`` is the checked routes' (checked_eigh); a bare solve ignores it
+        dead = jnp.all(a == 0, axis=-1)
+        has_dead = jnp.any(dead)
+
+        def _deflate_and_solve(mat, dead_rows):
+            n = mat.shape[-1]
+            # Every live eigenvalue lies in [-b, b] (Gershgorin).
+            rows = (jnp.sum(jnp.abs(mat), axis=-1) if mesh is None else
+                    ordered_sum(jnp.abs(mat), axis=-1, mesh=mesh, spec=_face(mat.ndim)))
+            bound = jnp.max(rows, axis=-1)
+            bound = jnp.where(bound > 0, bound, 1)
+            sentinel = -2 * bound[..., None] * (1 + jnp.arange(n, dtype=bound.dtype) / n)
+            s = _live_norm(mat, mesh)[..., None] if shift else 0
+            diagonal = jnp.where(dead_rows, sentinel, s).astype(mat.dtype)
+            values, vectors = pin(eigh(_add_diagonal(mat, diagonal, mesh)))
+            restored = jnp.where(values < -1.5 * bound[..., None], 0, values - s)
+            # Sentinels come out first; only a negative live eigenvalue must move ahead of the zeros.
+            live_negative = jnp.any((restored < 0) & jnp.any(dead_rows, axis=-1, keepdims=True))
+
+            def reorder(operands):
+                w, v = operands
+                order = jnp.argsort(w, axis=-1, stable=True)
+                if mesh is None:
+                    v = jnp.take_along_axis(v, order[..., None, :], axis=-1)
+                else:
+                    @jax.shard_map(mesh=mesh, in_specs=(_face(v.ndim), P()),
+                                   out_specs=_face(v.ndim), check_vma=False)
+                    def columns(q, source):
+                        shape = q.shape
+                        rows_v = jnp.swapaxes(q, -1, -2).reshape(-1, shape[-1], shape[-2])
+                        rows_v = permute_rows_local(
+                            rows_v, source.reshape(-1, source.shape[-1]), mesh_axis='y',
+                            parts=int(mesh.shape['y']), is_local=int(mesh.shape['y']) == 1)
+                        return jnp.swapaxes(rows_v.reshape(
+                            shape[:-2] + (shape[-1], shape[-2])), -1, -2)
+                    v = columns(v, order)
+                return pin((jnp.take_along_axis(w, order, axis=-1), v))
+            return pin(jax.lax.cond(live_negative, reorder, pin, (restored, vectors)))
+
+        def _plain(mat):
+            w, v = eigh(mat)
+            return pin((w, v))
+
+        if not shift:
+            if not isinstance(a, jax.core.Tracer) and not bool(has_dead):
+                return _plain(a)
+            return pin(jax.lax.cond(
+                has_dead,
+                lambda op: _deflate_and_solve(op[0], op[1]),
+                lambda op: _plain(op[0]),
+                (a, dead),
+            ))
+        return _deflate_and_solve(a, dead)
     return solve
 
 

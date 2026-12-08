@@ -998,6 +998,7 @@ def _identity_pad_block_diagonal(
     *,
     n_rmu_logical: int,
     mesh_xy: Mesh,
+    donate: bool = False,
 ) -> jax.Array:
     """Add identity to the pad-block diagonal of a square N_μ² matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
     nq, n_rmu, n_rmu2 = M.shape
@@ -1013,15 +1014,16 @@ def _identity_pad_block_diagonal(
         return ensure_sharding(M, sharding)
     # The pad-block identity [n_rmu_logical, n_rmu) is traced inside one program on M's face:
     # an eager jnp.diag built the whole (n_rmu, n_rmu) on every process's default device.
-    return _identity_pad_program(sharding, int(n_rmu), int(n_rmu_logical))(M)
+    eff_donate = bool(donate) and not isinstance(M, jax.core.Tracer)
+    return _identity_pad_program(sharding, int(n_rmu), int(n_rmu_logical), donate=eff_donate)(M)
 
 
 @lru_cache(maxsize=None)
-def _identity_pad_program(sharding, n_rmu, n_rmu_logical):
+def _identity_pad_program(sharding, n_rmu, n_rmu_logical, donate: bool = False):
     def add(M):
         pad = (jnp.arange(n_rmu) >= n_rmu_logical).astype(M.dtype)
         return M + jnp.diag(pad)[None, :, :]
-    return jax.jit(add, out_shardings=sharding)
+    return jax.jit(add, out_shardings=sharding, donate_argnums=(0,) if donate else ())
 
 
 def _resolve_solver_kind(vertex_mu_L: int, solver_kind: str, **_) -> str:
@@ -1552,7 +1554,7 @@ def factor_c_q(
     # the resulting factorisation is bit-identical to a logical-only
     # factorisation.
     C_q = _identity_pad_block_diagonal(
-        C_q, n_rmu_logical=n_rmu_logical, mesh_xy=mesh_xy)
+        C_q, n_rmu_logical=n_rmu_logical, mesh_xy=mesh_xy, donate=True)
 
     if int(vertex_mu_L) != 0:
         t_kind = _resolve_solver_kind(

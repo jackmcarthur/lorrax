@@ -97,7 +97,8 @@ def cuda_lhs_jit(mesh, fn=None, **jit_kwargs):
 #   reordered a loop-counter read under it (2961).
 # Decides it: at P16 the band-panel exchange is most of a build (all-gathers 1.2 of 1.85 ms; 2949).
 def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=False,
-                 transa="N", transb="N", compiler_options=None, c=None):
+                 transa="N", transb="N", compiler_options=None, c=None,
+                 alpha=1.0, beta=1.0):
     """Multiply face matrices by a batched 2-D SUMMA over bounded contraction panels.
 
     Parameters
@@ -139,10 +140,15 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
         Passed to the kernel's ``jax.jit`` (the latency-hiding scheduler,
         which overlaps the prefetched panel gathers with the local GEMM).
     c : jax.Array, optional
-        ``[q, m, n]`` on the output face: the product is added into it from
-        the first panel on and ``c + a @ b`` is returned.  The kernel donates
-        ``c`` (inside an outer ``jit`` the caller's own donation applies), so
-        no output-sized product is formed beside it.  Not with ``partner``.
+        ``[q, m, n]`` on the output face: ``beta * c + alpha * op(a) @ op(b)``
+        is accumulated into it from the first panel on (``beta`` applied on
+        panel 0, ``1.0`` on panels ``>= 1``).  Top-level calls donate ``c``
+        (inside an outer ``jit`` nested donation is stripped so the caller's
+        own donation applies), so no output-sized product is formed beside it.
+        Not with ``partner``.
+    alpha, beta : float or complex, optional
+        GEMM scalars (default ``1.0``).  ``beta`` applies only when ``c`` is
+        given; ``beta == 0`` ignores ``c`` (BLAS semantics).
 
     Returns
     -------
@@ -175,6 +181,12 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
         raise ValueError('panel_matmul: transposed operands take no weights or partner')
     if c is not None and partner:
         raise ValueError('panel_matmul: an accumulator c is not taken with partner')
+    alpha_c = complex(alpha)
+    beta_c = complex(beta) if c is not None else 0j
+    if a.dtype.kind != 'c' and (alpha_c.imag or beta_c.imag):
+        raise ValueError('panel_matmul: alpha/beta must be real for a real operand dtype')
+    if c is not None and beta_c == 0:
+        c = None
     q, m, k = (a.shape[0], a.shape[2], a.shape[1]) if transa != 'N' else a.shape
     kb, n = (b.shape[-1], b.shape[-2]) if transb != 'N' else (b.shape[-2], b.shape[-1])
     if b.shape[0] != q or kb != k:
@@ -187,6 +199,7 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
     in_trace = (
         isinstance(a, jax.core.Tracer)
         or isinstance(b, jax.core.Tracer)
+        or isinstance(c, jax.core.Tracer)
         or isinstance(bounds, jax.core.Tracer)
         or isinstance(weights, jax.core.Tracer)
     )
@@ -200,9 +213,11 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
         eff_opts = False
     else:
         eff_opts = tuple(sorted(compiler_options.items()))
-    kernel = _interleaved_kernel(mesh, q, m, k, n, width, bounds is not None,
-                                 weights is not None, bool(partner), transa, transb,
-                                 eff_opts, c is not None)
+    donate = (c is not None) and (not in_trace)
+    kernel = _interleaved_kernel(
+        mesh, q, m, k, n, width, bounds is not None, weights is not None,
+        bool(partner), transa, transb, eff_opts, c is not None,
+        (alpha_c.real, alpha_c.imag), (beta_c.real, beta_c.imag), donate)
     if c is not None and tuple(c.shape) != (q, m, n):
         raise ValueError(f'panel_matmul: c has shape {tuple(c.shape)}, the product {(q, m, n)}')
     args = (a, b) + (() if c is None else (c,))
@@ -250,13 +265,12 @@ def _prepared_native(a, b, c, *, active_bounds, alpha, beta):
 
 
 def _panel_contraction(mesh, active=True):
-    """``(left, right, bounds, c, weights=None, conj_b=False)``:
-    ``c + left[:, :, lo:hi] @ diag(weights) @ op(right[:, lo:hi])`` per row
+    """``(left, right, bounds, c, weights=None, conj_b=False, alpha=1, beta=None)``:
+    ``beta * c + alpha * left[:, :, lo:hi] @ diag(weights) @ op(right[:, lo:hi])`` per row
     (``c=None``: fresh product; ``conj_b=True``: ``conj(right)`` on load),
-    accumulating in place (beta = 1, ``c`` aliased to the result).
+    accumulating in place (``c`` aliased to the result).
     ``active=False`` on GPU uses the prepared cuBLAS/rocBLAS target for full-K
     in-place accumulation (no host bounds read, no stream sync)."""
-    one = np.complex128(1.0)
     platform = mesh_platform(mesh)
     route = active_local_route(platform)
     if not active and route == "device":
@@ -265,38 +279,52 @@ def _panel_contraction(mesh, active=True):
         if not usable:
             raise RuntimeError("local prepared active cuBLAS GEMM is unavailable: " + reason)
 
-        def contract(left, right, bounds, c, *, weights=None, conj_b=False):
+        def contract(left, right, bounds, c, *, weights=None, conj_b=False, alpha=1.0, beta=None):
             if weights is not None:
                 left = left * weights[:, None, :].astype(left.dtype)
             if conj_b and right.dtype.kind == "c":
                 right = jnp.conj(right)
             every = np.array([0, left.shape[2]], np.int64)
-            return _prepared_native(left, right, c, active_bounds=every, alpha=one, beta=one)
+            a_val = np.complex128(alpha)
+            b_val = np.complex128(1.0 if beta is None else beta)
+            return _prepared_native(left, right, c, active_bounds=every, alpha=a_val, beta=b_val)
     elif route == "device":
         from ._active_local_device import device_call, require_active_local_device
         require_active_local_device(platform)
 
-        def contract(left, right, bounds, c, *, weights=None, conj_b=False):
+        def contract(left, right, bounds, c, *, weights=None, conj_b=False, alpha=1.0, beta=None):
             w = None if weights is None else weights.astype(left.dtype)
             if bounds is None:
                 bounds = jnp.asarray(np.broadcast_to(
                     np.array([0, left.shape[2]], np.int32), (left.shape[0], 2)))
+            a_val = np.complex128(alpha)
+            b_val = np.complex128(0.0 if c is None else (1.0 if beta is None else beta))
             return device_call(left, right, bounds, w, c,
-                               alpha=one, beta=0 if c is None else one, conj_b=conj_b)
+                               alpha=a_val, beta=b_val, conj_b=conj_b)
     else:
         from ._active_local import active_local_matmul
 
-        def contract(left, right, bounds, c, *, weights=None, conj_b=False):
+        def contract(left, right, bounds, c, *, weights=None, conj_b=False, alpha=1.0, beta=None):
+            a_val = np.complex128(alpha)
+            b_val = np.complex128(0.0 if c is None else (1.0 if beta is None else beta))
             if conj_b and right.dtype.kind == "c":
                 right = jnp.conj(right)
             if bounds is None:
                 if weights is not None:
                     left = left * weights[:, None, :].astype(left.dtype)
-                return left @ right if c is None else c + left @ right
+                prod = left @ right
+                if a_val != 1.0:
+                    a_sc = jnp.asarray(a_val.real if left.dtype.kind != "c" else a_val, left.dtype)
+                    prod = a_sc * prod
+                if c is None or b_val == 0.0:
+                    return prod
+                if b_val != 1.0:
+                    b_sc = jnp.asarray(b_val.real if c.dtype.kind != "c" else b_val, c.dtype)
+                    c = b_sc * c
+                return c + prod
             w = (jnp.ones(left.shape[::2], left.dtype) if weights is None
                  else weights.astype(left.dtype))
-            return active_local_matmul(left, right, bounds, w, c, alpha=one,
-                                       beta=np.complex128(0.0) if c is None else one)
+            return active_local_matmul(left, right, bounds, w, c, alpha=a_val, beta=b_val)
     return contract
 
 
@@ -335,7 +363,8 @@ def batch_gram(b, weights, bounds, *, mesh, nbatch, right=None, partner=False):
 
 @lru_cache(maxsize=64)
 def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, partner=False,
-                        transa="N", transb="N", compiler_options=None, accumulate=False):
+                        transa="N", transb="N", compiler_options=None, accumulate=False,
+                        alpha=(1.0, 0.0), beta=(1.0, 0.0), donate=None):
     """Batched SUMMA on a square mesh: K streamed in equal interleaved panels, one prefetched.
 
     Rank ``(x, y)`` holds the K block ``[y·K/p, (y+1)·K/p)`` of A and
@@ -351,7 +380,9 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     GEMM (see the lessons above ``panel_matmul``).  ``active``: each row's
     interval ``[lo, hi)`` meets a panel in ONE run of panel positions (a
     suffix of the first live owner's segment, whole segments, a prefix of the
-    last), so the local active-range GEMM contracts only that run.
+    last), so the local active-range GEMM contracts only that run; panels
+    with no active intersection skip both ``all_gather`` and GEMM via
+    ``lax.cond`` on the replicated ``bounds``.
     ``weighted``: a replicated ``(q, K)`` weight row scales each panel's
     local slice of A before its all-gather.  ``partner``: the
     raw panels are gathered and each product gets its own weighted (and, for
@@ -360,12 +391,12 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     p = int(mesh.shape['x'])
     kl = k // p
     n_panel = -(-kl // width)
-    # Three or more panels: every panel after the first accumulates in place through the
-    # beta = 1 GEMM.  XLA folds one straight-line ``c + a @ b`` into its GEMM, but of two
-    # adjacent ones (a one-trip scan is inlined) it leaves one as an add that holds the
-    # product and the new sum beside the running sum, two output tiles
-    # (runs/DEV/701_scanacc_20260930/aot).  Two panels stay on XLA.
-    in_place = active or n_panel >= 3
+    alpha_c = complex(*alpha)
+    beta0_c = complex(*beta) if accumulate else 0j
+    do_donate = bool(accumulate) if donate is None else bool(donate)
+    # In-place GEMM accumulation whenever active, accumulating into caller C
+    # (including 2x2 meshes where n_panel <= 2), or >= 3 panels.
+    in_place = active or accumulate or n_panel >= 3
     contract = _panel_contraction(mesh, active) if in_place else None
     owner = np.arange(p, dtype=np.int32)[None, :]
     position = np.arange(width, dtype=np.int32)
@@ -409,17 +440,21 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
                     lax.all_gather(right, 'x', axis=1, tiled=True))
 
         def interval(j):
-            base = owner * kl + first(j)
-            start = owner * width + jnp.clip(bounds[:, :1] - base, 0, width)
-            stop = owner * width + jnp.clip(bounds[:, 1:] - base, 0, width)
+            off = first(j)
+            fresh_off = j * width - off
+            base = owner * kl + off
+            start = owner * width + jnp.clip(bounds[:, :1] - base, fresh_off, width)
+            stop = owner * width + jnp.clip(bounds[:, 1:] - base, fresh_off, width)
             live = stop > start
             hi = jnp.max(jnp.where(live, stop, 0), axis=1)
             lo = jnp.minimum(jnp.min(jnp.where(live, start, p * width), axis=1), hi)
             return jnp.stack([lo, hi], axis=1).astype(jnp.int32)
 
-        def product(cs, panel, j):
+        def product(cs, panel, j, *, bnd=None, first_panel=False):
             left, right = panel
-            bnd = interval(j) if active else None
+            if active and bnd is None:
+                bnd = interval(j)
+            panel_beta = beta0_c if first_panel else 1.0
             wc = None
             if partner and weighted:
                 cols = (owner.T * kl + first(j) + position[None, :]).reshape(-1)
@@ -430,15 +465,61 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             for i, (lhs, cj) in enumerate(specs):
                 c = None if cs is None else cs[i]
                 if active:
-                    outs.append(contract(lhs, right, bnd, c, weights=wc, conj_b=cj))
+                    outs.append(contract(
+                        lhs, right, bnd, c, weights=wc, conj_b=cj,
+                        alpha=alpha_c, beta=0.0 if c is None else panel_beta))
                 else:
                     a_op = lhs if wc is None else lhs * wc[:, None, :]
                     b_op = jnp.conj(right) if (cj and right.dtype.kind == "c") else right
                     if c is None:
-                        outs.append(a_op @ b_op)
+                        prod = a_op @ b_op
+                        if alpha_c != 1.0:
+                            a_sc = jnp.asarray(
+                                alpha_c.real if prod.dtype.kind != 'c' else alpha_c, prod.dtype)
+                            prod = a_sc * prod
+                        outs.append(prod)
+                    elif contract is not None:
+                        outs.append(contract(
+                            a_op, b_op, None, c, alpha=alpha_c, beta=panel_beta))
                     else:
-                        outs.append(c + a_op @ b_op if contract is None else contract(a_op, b_op, None, c))
+                        prod = a_op @ b_op
+                        if alpha_c != 1.0:
+                            a_sc = jnp.asarray(
+                                alpha_c.real if prod.dtype.kind != 'c' else alpha_c, prod.dtype)
+                            prod = a_sc * prod
+                        if panel_beta != 1.0:
+                            b_sc = jnp.asarray(
+                                panel_beta.real if c.dtype.kind != 'c' else panel_beta, c.dtype)
+                            c = b_sc * c
+                        outs.append(c + prod)
             return tuple(outs)
+
+        if active:
+            # Skip panels whose intersection with replicated ``bounds`` is empty
+            # (zero all_gather and zero GEMM; bounds is P() so all ranks agree).
+            zero_tile = lambda: jnp.zeros((q, m // p, n // p), a.dtype)
+            if c0 is not None:
+                if beta0_c != 1.0:
+                    b_sc = jnp.asarray(
+                        beta0_c.real if c0.dtype.kind != 'c' else beta0_c, c0.dtype)
+                    cs = (b_sc * c0,)
+                else:
+                    cs = (c0,)
+            else:
+                cs = (zero_tile(), zero_tile()) if partner else (zero_tile(),)
+
+            def active_step(cur, j):
+                bnd = interval(j)
+                live = jnp.any(bnd[:, 1] > bnd[:, 0])
+                return lax.cond(
+                    live,
+                    lambda acc: product(acc, gather(j), j, bnd=bnd, first_panel=False),
+                    lambda acc: acc,
+                    cur,
+                ), None
+
+            cs, _ = lax.scan(active_step, cs, jnp.arange(n_panel, dtype=jnp.int32), unroll=1)
+            return cs if partner else cs[0]
 
         # One scan over the middle panels, every step the same program: gather panel j+1,
         # multiply panel j.  The first panel writes a fresh output (no zero fill) and the last
@@ -449,16 +530,18 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
         panel, cs = gather(0), (None if c0 is None else (c0,))
         if n_panel > 1:
             ahead = gather(1)
-            cs = product(cs, panel, 0)
+            cs = product(cs, panel, 0, first_panel=True)
 
             def step(carry, j):
                 cs, panel = carry
                 ahead = gather(j + 1)
-                return (product(cs, panel, j), ahead), None
+                return (product(cs, panel, j, first_panel=False), ahead), None
 
             (cs, panel), _ = lax.scan(step, (cs, ahead), jnp.arange(1, n_panel - 1, dtype=jnp.int32),
                                       unroll=1)
-        cs = product(cs, panel, n_panel - 1)
+            cs = product(cs, panel, n_panel - 1, first_panel=False)
+        else:
+            cs = product(cs, panel, 0, first_panel=True)
         return cs if partner else cs[0]
 
     face = NamedSharding(mesh, P(None, 'x', 'y'))
@@ -488,5 +571,5 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     else:
         options = dict(compiler_options)
     return jax.jit(kernel, in_shardings=(face,) * n_face_in + (rep,) * len(extra),
-                   donate_argnums=(2,) if accumulate else (),
+                   donate_argnums=(2,) if do_donate else (),
                    out_shardings=(face,) * n_out if partner else face, compiler_options=options)

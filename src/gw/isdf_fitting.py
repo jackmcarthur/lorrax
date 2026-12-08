@@ -881,9 +881,11 @@ def fit_zeta_to_h5(
             psi_mun_parent.size * psi_mun_parent.dtype.itemsize
             + psi_nmu_parent.size * psi_nmu_parent.dtype.itemsize
         ) / _P_sp
+        # Reflect true post-scan Stage 1 eigh peak (~3.5 * n_q * tile for scalar charge,
+        # plus 1 factor per extra vertex channel) so parent_psi.psi_G spills reliably when tight.
         _cct_factor_bytes = float(
             n_q_disk * (n_rmu_padded // _px_sp) * (n_rmu_padded // _py_sp)
-            * 16 * (2 + len(vertices))
+            * 16 * (2.5 + len(vertices))
         )
         if mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0):
             _sp_budget = float(mubatch_plan.budget_bytes)

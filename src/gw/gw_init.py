@@ -2522,16 +2522,18 @@ def _select_q_rows_program(rows_tuple):
 
 
 @lru_cache(maxsize=8)
-def _pack_coulomb_program(basis, spec):
+def _pack_coulomb_program(basis, spec, consume: bool = False):
     """Cached canonical-to-packed centroid operator packer; metadata only."""
-    @jax.jit
+    donate = (0,) if (consume and basis is not None) else ()
+
     def pack(values):
         return values if basis is None else basis.pack_operator(values, spec=spec)
-    return pack
+    return jax.jit(pack, donate_argnums=donate)
 
 
 def precompile_coulomb_wedge_ahead(
     *, sym, centroid_indices, meta, mesh_xy, n_q_full: int | None = None,
+    consume: bool = True,
 ):
     """Overlap ``_select_q_rows_program`` and ``_pack_coulomb_program`` compiles with mubatch."""
     from common.jax_compile_cache import compile_ahead
@@ -2562,9 +2564,9 @@ def precompile_coulomb_wedge_ahead(
     else:
         n_q_sel = int(n_q_full) if n_q_full is not None else int(meta.nk_tot)
     if basis is not None and not getattr(basis, 'is_identity', False):
-        pack = _pack_coulomb_program(basis, spec)
+        pack = _pack_coulomb_program(basis, spec, consume=consume)
         pack_shape = (n_q_sel, mu_canon, mu_canon)
-        pack_key = ('pack', basis, spec, pack_shape, face)
+        pack_key = ('pack', basis, spec, pack_shape, face, bool(consume))
         if pack_key not in _COULOMB_AHEAD:
             _COULOMB_AHEAD[pack_key] = compile_ahead(
                 pack, S(pack_shape, jnp.complex128, sharding=face))
@@ -2615,7 +2617,7 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
     return selected, tables
 
 
-def _coulomb_on_wedge(V_selected, *, q_tables, meta):
+def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
     """Pack selected canonical rows and attach the existing q-wedge tables."""
     from symmetry_maps import QirrOperator
     from lxkit import memory
@@ -2625,8 +2627,8 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta):
         return (QirrOperator.of(V_selected) if q_tables is None
                 else QirrOperator(values=V_selected, **q_tables))
     spec = V_selected.sharding.spec
-    pack = _pack_coulomb_program(basis, spec)
-    pack_key = ('pack', basis, spec, tuple(V_selected.shape), V_selected.sharding)
+    pack = _pack_coulomb_program(basis, spec, consume=consume)
+    pack_key = ('pack', basis, spec, tuple(V_selected.shape), V_selected.sharding, bool(consume))
     fut = _COULOMB_AHEAD.pop(pack_key, None)
     compiled = fut.result() if fut is not None else pack.lower(V_selected).compile()
     need = -agreed_chunk(-compiled_new_bytes(compiled))
@@ -2638,6 +2640,8 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta):
                  agreed_chunk(int(memory.room())))
     packed = compiled(V_selected)
     timing.stage_wait(packed)
+    if consume and isinstance(V_selected, jax.Array) and not V_selected.is_deleted():
+        V_selected.delete()
     return (QirrOperator.of(packed) if q_tables is None
             else QirrOperator(values=packed, **q_tables))
 
@@ -2672,7 +2676,8 @@ def _finalize_vq_views(
     log.debug(f"    Shape: {getattr(V_q_raw, 'shape', None)}")
     if isinstance(V_q_raw, QirrOperator):
         stats, pair, gamma, _vq0_trace, herm = _canonical_coulomb_stats(
-            V_q_raw, tuple(meta.kgrid), return_gamma_checks=True)
+            V_q_raw, tuple(meta.kgrid), return_gamma_checks=True,
+            return_gamma=False)
     else:
         stats, pair, herm = None, None, None
         gamma, _vq0_trace = _gamma_row_and_trace(V_q_raw, 0)
@@ -2717,6 +2722,39 @@ def _gamma_trace_fn(mesh, n_mu: int):
     return lambda a: ordered_sum(jnp.diagonal(a)).real
 
 
+def _gamma_herm_fn(mesh):
+    """Exact ``(max|g0 - g0^H|, max|g0|)`` on ``(n_mu, n_mu)`` at ``P('x', 'y')``.
+
+    On a square mesh each rank transposes its own tile and swaps across the
+    diagonal via ``to_transpose_partner`` (one ``ppermute`` of ``M`` bytes,
+    O(1/P) per rank).  A bare ``g0 - jnp.conj(g0.T)`` let XLA GSPMD all-gather
+    two full ``(N_mu, N_mu)`` copies (65 GB/rank on 192-atom MoS2).
+    """
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import to_transpose_partner
+    px, py = int(mesh.shape['x']), int(mesh.shape['y'])
+    if px == py:
+        def _herm_local(g0):
+            g0_h = to_transpose_partner(jnp.conj(g0.T), px)
+            dev = jnp.max(jnp.abs(g0 - g0_h)).astype(jnp.float64)
+            scale = jnp.max(jnp.abs(g0)).astype(jnp.float64)
+            return jax.lax.pmax(jnp.stack((dev, scale)), ('x', 'y'))
+
+        return shard_map(_herm_local, mesh=mesh, in_specs=P('x', 'y'),
+                         out_specs=P(), check_vma=False)
+    spec = NamedSharding(mesh, P('x', 'y'))
+
+    def _herm_rect(g0):
+        g0_h = jax.lax.with_sharding_constraint(jnp.conj(g0.T), spec)
+        return jnp.stack((
+            jnp.max(jnp.abs(g0 - g0_h)).astype(jnp.float64),
+            jnp.max(jnp.abs(g0)).astype(jnp.float64),
+        ))
+
+    return _herm_rect
+
+
 @lru_cache(maxsize=8)
 def _gamma_row_trace_program(mesh, n_mu: int):
     """Cached table-free Gamma row extract + real trace (~2 KB HLO, no unfold)."""
@@ -2731,56 +2769,121 @@ def _gamma_row_trace_program(mesh, n_mu: int):
 
 
 @lru_cache(maxsize=8)
-def _canonical_coulomb_stats_program(key, mesh, width, dtype, finite_check, pair_check):
-    """One fixed-width exact all-q + Gamma statistics program; cached metadata only."""
-    from jax.sharding import NamedSharding, PartitionSpec as P
-    from common import sanity
+def _gamma_row_stats_program(mesh, n_mu: int, check_herm: bool, return_gamma: bool):
+    """Cached table-free Gamma row trace + optional Hermiticity (and optional g0 copy)."""
+    gamma_trace = _gamma_trace_fn(mesh, int(n_mu))
+    gamma_herm = _gamma_herm_fn(mesh) if check_herm else None
+
+    @jax.jit
+    def gamma_stats(values, q0_idx):
+        g0 = jax.lax.dynamic_index_in_dim(values, q0_idx, axis=0, keepdims=False)
+        trace = jnp.asarray([gamma_trace(g0)], jnp.float64)
+        herm = gamma_herm(g0) if gamma_herm is not None else jnp.zeros(2, jnp.float64)
+        scalars = jnp.concatenate((trace, herm))
+        return (scalars, g0) if return_gamma else scalars
+
+    return gamma_stats
+
+
+@lru_cache(maxsize=8)
+def _gamma_unfold_stats_program(key, mesh, check_herm: bool, return_gamma: bool):
+    """Unfold ``q = 0`` once to compute Gamma trace + optional Hermiticity (and optional g0)."""
     template = key.rebuild(None)
     n_mu = int(template.sym_perm.shape[-1])
-    spec = NamedSharding(mesh, P(None, 'x', 'y'))
-    shape = (width, n_mu, n_mu)
-    finite = sanity.finite_stats_program(shape, dtype, spec) if finite_check else None
     gamma_trace = _gamma_trace_fn(mesh, n_mu)
+    gamma_herm = _gamma_herm_fn(mesh) if check_herm else None
+
+    @jax.jit
+    def gamma_stats(values, q0_row):
+        g0 = template.with_values(values).unfold(mesh, rows=q0_row)[0]
+        trace = jnp.asarray([gamma_trace(g0)], jnp.float64)
+        herm = gamma_herm(g0) if gamma_herm is not None else jnp.zeros(2, jnp.float64)
+        scalars = jnp.concatenate((trace, herm))
+        return (scalars, g0) if return_gamma else scalars
+
+    return gamma_stats
+
+
+@lru_cache(maxsize=8)
+def _canonical_coulomb_stats_program(key, mesh, width, dtype, finite_check, pair_check):
+    """Single-q ``lax.scan`` all-q finite + reciprocity program; O(M) temp, cached metadata only."""
+    del width, dtype  # kept in cache key for caller compatibility; scan length is rows.shape[0]
+    template = key.rebuild(None)
+    gamma_trace = (None if (finite_check or pair_check)
+                   else _gamma_trace_fn(mesh, int(template.sym_perm.shape[-1])))
 
     @jax.jit
     def stats(values, rows, negative, valid):
         op = template.with_values(values)
-        forward = op.unfold(mesh, rows=rows)
-        g0 = forward[0]
-        mask = valid[:, None, None]
-        finite_stats = (finite(jnp.where(mask, forward, 0)) if finite is not None
-                        else jnp.zeros(3, jnp.float64))
-        if pair_check:
-            reverse = op.unfold(mesh, rows=negative)
-            pair = jnp.stack((
-                jnp.max(jnp.where(mask, jnp.abs(forward-jnp.conj(reverse)), 0)),
-                jnp.max(jnp.where(mask, jnp.abs(forward), 0))))
-        else:
-            pair = jnp.zeros(2, jnp.float64)
-        trace = jnp.asarray([gamma_trace(g0)], jnp.float64)
-        if finite_check:
-            herm = jnp.stack((jnp.max(jnp.abs(g0 - jnp.conj(g0.T))),
-                              jnp.max(jnp.abs(g0))))
-        else:
-            herm = jnp.zeros(2, jnp.float64)
-        return jnp.concatenate((finite_stats, pair, trace, herm)), g0
+
+        def step(acc, item):
+            q_i, neg_i, valid_i = item
+            forward = op.unfold(mesh, rows=q_i[None])
+            masked = jnp.where(valid_i, forward, 0)
+            if finite_check:
+                if jnp.iscomplexobj(masked):
+                    re, im = jnp.real(masked), jnp.imag(masked)
+                    fin = jnp.isfinite(re) & jnp.isfinite(im)
+                    nan = jnp.isnan(re) | jnp.isnan(im)
+                else:
+                    fin = jnp.isfinite(masked)
+                    nan = jnp.isnan(masked)
+                mag = jnp.where(fin, jnp.abs(masked), 0.0)
+                n_bad = jnp.sum(~fin).astype(jnp.float64)
+                n_nan = jnp.sum(nan).astype(jnp.float64)
+                max_abs = jnp.max(mag).astype(jnp.float64)
+            else:
+                n_bad = n_nan = jnp.float64(0.0)
+                max_abs = (jnp.asarray(gamma_trace(forward[0]), jnp.float64)
+                           if gamma_trace is not None else jnp.float64(0.0))
+            if pair_check:
+                def _unfold_neg(_):
+                    reverse = op.unfold(mesh, rows=neg_i[None])
+                    return jnp.max(jnp.abs(forward - jnp.conj(reverse))).astype(jnp.float64)
+
+                def _self_or_skip(_):
+                    self_diff = (2.0 * jnp.max(jnp.abs(jnp.imag(forward))).astype(jnp.float64)
+                                 if jnp.iscomplexobj(forward) else jnp.float64(0.0))
+                    return jnp.where(neg_i == q_i, self_diff, jnp.float64(0.0))
+
+                # |V(q) - conj(V(-q))| is symmetric in (q, -q): unfold the partner only once
+                # for q < neg[q], use 2*|Im(V(q))| for self-negative q == neg[q], and skip q > neg[q].
+                pair_diff = jax.lax.cond(
+                    valid_i & (q_i < neg_i), _unfold_neg, _self_or_skip, operand=None)
+                pair_diff = jnp.where(valid_i, pair_diff, jnp.float64(0.0))
+                pair_scale = jnp.where(
+                    valid_i, jnp.max(jnp.abs(forward)).astype(jnp.float64), jnp.float64(0.0))
+            else:
+                pair_diff = pair_scale = jnp.float64(0.0)
+            new_acc = jnp.stack((
+                acc[0] + n_bad,
+                acc[1] + n_nan,
+                jnp.maximum(acc[2], max_abs),
+                jnp.maximum(acc[3], pair_diff),
+                jnp.maximum(acc[4], pair_scale),
+            ))
+            return new_acc, None
+
+        totals, _ = jax.lax.scan(
+            step, jnp.zeros(5, jnp.float64), (rows, negative, valid), unroll=1)
+        return totals
+
     return stats
 
 
 def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
-                             return_gamma_checks=False):
-    """Exact full-zone finite/reciprocity/Gamma totals in one compiled program.
+                             return_gamma_checks=False, return_gamma=True):
+    """Exact full-zone finite/reciprocity/Gamma totals in O(M) per-rank temporary memory.
 
-    The canonical parents remain ``V_qirr(mu_X,nu_Y)``. When sanity checks are
-    disabled and ``q = 0`` is carried by an identity representative row, read
-    ``values[q0_rep]`` and its trace directly via ``_gamma_row_trace_program``
-    (zero unfold / zero closed-over symmetry tables). Otherwise at most one
-    bounded q/−q panel pair is transported by the shared symmetry owner, and
-    the ``start == 0`` panel returns ``gamma = forward[0]`` together with its
-    trace and Hermiticity residual without a second compilation.
+    The canonical parents remain ``V_qirr(mu_X,nu_Y)``. Gamma trace and
+    Hermiticity run ONCE on ``q = 0`` (directly on ``values[irr_idx[0]]`` when
+    ``sym_idx[0] == 0``, else one single-row unfold) with a square-mesh
+    diagonal ``ppermute`` instead of a replicated transpose. Full-zone finite
+    and ``q <-> -q`` reciprocity checks run in one ``lax.scan`` at width 1,
+    skipping the second unfold for self-negative ``q == -q`` and ``q > -q``.
     """
     from symmetry_maps import QirrTables, QirrOperator, q_negation_index
-    from common.collectives import device_put_process_local
+    from common.collectives import device_put_process_local, device_put_process_local_cached
     from jax.sharding import NamedSharding, PartitionSpec as P
     from lxkit import memory
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
@@ -2796,56 +2899,64 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
     if not operator.same_wedge(authenticated):
         raise ValueError("GATE bare_coulomb_q_identity: invalid representative rows")
     checks = sanity.sanity_enabled()
-    size = operator.n_full * int(values.shape[-2]) * int(values.shape[-1])
-    if not checks and int(operator.sym_idx[0]) == 0:
-        gamma, vq0_trace = _gamma_row_and_trace(values, int(operator.irr_idx[0]))
+    n_mu = int(values.shape[-1])
+    size = operator.n_full * n_mu * n_mu
+    replicated = NamedSharding(mesh, P())
+    q0_is_id = int(operator.sym_idx[0]) == 0
+    if not checks:
+        if q0_is_id and return_gamma:
+            gamma, vq0_trace = _gamma_row_and_trace(values, int(operator.irr_idx[0]))
+        elif q0_is_id:
+            q0_idx = device_put_process_local_cached(np.int32(operator.irr_idx[0]), replicated)
+            res = np.asarray(jax.device_get(
+                _gamma_row_stats_program(mesh, n_mu, False, False)(values, q0_idx)))
+            gamma, vq0_trace = None, float(res[0])
+        else:
+            q0_row = device_put_process_local_cached(np.asarray([0], np.int32), replicated)
+            raw = _gamma_unfold_stats_program(
+                operator.wedge_key(), mesh, False, bool(return_gamma))(values, q0_row)
+            if return_gamma:
+                res_dev, gamma = raw
+            else:
+                res_dev, gamma = raw, None
+            vq0_trace = float(np.asarray(jax.device_get(res_dev))[0])
         out = ((0, 0, 0.0, size), (0.0, 0.0), gamma)
         return (*out, vq0_trace, (0.0, 0.0)) if return_gamma_checks else out
-    replicated = NamedSharding(mesh, P())
-    programs = {}
-    widths = []
-    n_queries = operator.n_full if checks else 1  # only the always-live q0 trace
-    width = min(64, n_queries)
-    while width not in widths:
-        widths.append(width)
-        width = max(1, width//2)
+
+    # Gamma trace + Hermiticity ONCE on q = 0 (O(M) diagonal ppermute, no all-gather).
+    if q0_is_id:
+        q0_idx = device_put_process_local_cached(np.int32(operator.irr_idx[0]), replicated)
+        raw_g = _gamma_row_stats_program(
+            mesh, n_mu, True, bool(return_gamma))(values, q0_idx)
+    else:
+        q0_row = device_put_process_local_cached(np.asarray([0], np.int32), replicated)
+        raw_g = _gamma_unfold_stats_program(
+            operator.wedge_key(), mesh, True, bool(return_gamma))(values, q0_row)
+    if return_gamma:
+        g_scalars_dev, gamma = raw_g
+    else:
+        g_scalars_dev, gamma = raw_g, None
+    g_scalars = np.asarray(jax.device_get(g_scalars_dev))
+    vq0_trace = float(g_scalars[0])
+    herm = (float(g_scalars[1]), float(g_scalars[2]))
+
+    # Full all-q finite + reciprocity in ONE width-1 lax.scan (O(M) temp).
     negative = np.asarray(q_negation_index(kgrid), np.int32)
-
-    def operands(start, count):
-        query = np.minimum(start + np.arange(count), operator.n_full-1).astype(np.int32)
-        return tuple(device_put_process_local(a, replicated) for a in
-                     (query, negative[query], start + np.arange(count) < operator.n_full))
-
-    def price(count):
-        program = _canonical_coulomb_stats_program(
-            operator.wedge_key(), mesh, count, str(values.dtype), checks,
-            checks and reciprocity)
-        compiled = program.lower(values, *operands(0, count)).compile()
-        programs[count] = compiled
-        need = -agreed_chunk(-compiled_new_bytes(compiled))
-        return memory.priced(0, "canonical Coulomb all-q validation",
-                             spread=need*int(mesh.size), ranks=int(mesh.size))
-
-    chosen = memory.admit("canonical Coulomb all-q validation",
-        [(count, lambda count=count: price(count)) for count in widths],
-        agreed_chunk(int(memory.room())))
-    totals = np.zeros(5, np.float64)
-    gamma = None
-    vq0_trace = 0.0
-    herm = (0.0, 0.0)
-    for start in range(0, n_queries, chosen):
-        result, first = programs[chosen](values, *operands(start, chosen))
-        numbers = np.asarray(jax.device_get(result))
-        if start == 0:
-            gamma = first
-            vq0_trace = float(numbers[5])
-            herm = (float(numbers[6]), float(numbers[7]))
-        else:
-            del first
-        totals[:2] += numbers[:2]
-        totals[2:5] = np.maximum(totals[2:5], numbers[2:5])
-    out = ((int(totals[0]), int(totals[1]), float(totals[2]), size),
-           (float(totals[3]), float(totals[4])), gamma)
+    rows_d = device_put_process_local(np.arange(operator.n_full, dtype=np.int32), replicated)
+    neg_d = device_put_process_local(negative, replicated)
+    valid_d = device_put_process_local(np.ones(operator.n_full, dtype=bool), replicated)
+    program = _canonical_coulomb_stats_program(
+        operator.wedge_key(), mesh, operator.n_full, str(values.dtype), True,
+        bool(reciprocity))
+    compiled = program.lower(values, rows_d, neg_d, valid_d).compile()
+    need = -agreed_chunk(-compiled_new_bytes(compiled))
+    memory.admit("canonical Coulomb all-q validation",
+                 [(1, memory.priced(0, "canonical Coulomb all-q validation",
+                                    spread=need * int(mesh.size), ranks=int(mesh.size)))],
+                 agreed_chunk(int(memory.room())))
+    numbers = np.asarray(jax.device_get(compiled(values, rows_d, neg_d, valid_d)))
+    out = ((int(numbers[0]), int(numbers[1]), float(numbers[2]), size),
+           (float(numbers[3]), float(numbers[4])), gamma)
     return (*out, vq0_trace, herm) if return_gamma_checks else out
 
 
@@ -3621,7 +3732,11 @@ def _write_fresh_restart(
     _qirr = resolve_restart_q_storage_for_run(
         cfg, sym=sym, centroid_indices=centroid_indices,
         lattice=meta.mu_basis.lattice, print_fn=print0)
+    # Drain the pre-unfold capture unconditionally so a disabled restart writer
+    # never retains canonical V_qmunu across Stages 2-4.
+    _captured_v = take_pre_unfold("V_qmunu")
     if not _write_restart:
+        del _captured_v
         return None
 
     from file_io import coulomb_policy_from_config
@@ -3629,7 +3744,8 @@ def _write_fresh_restart(
     from file_io.restart_bundle import (
         open_restart_bundle_v3_session, read_bispinor_v_receipt)
 
-    _qirr = _qirr.with_capture(take_pre_unfold("V_qmunu"))
+    _qirr = _qirr.with_capture(_captured_v)
+    del _captured_v
     # The wedge writer persists this authenticated canonical block.  Do not
     # unpack the unused full-zone operator before it substitutes the capture.
     V_for_write = (_qirr.capture.X_ibz
@@ -3768,7 +3884,7 @@ def _read_authenticated_restart(
     if isinstance(V_qmunu, QirrOperator):
         stats, _, gamma, _vq0_trace, _ = _canonical_coulomb_stats(
             V_qmunu, tuple(meta.kgrid), reciprocity=False,
-            return_gamma_checks=True)
+            return_gamma_checks=True, return_gamma=False)
         sanity.report_finite_stats("restart V_q", stats, print_fn=print0)
     else:
         gamma, _vq0_trace = _gamma_row_and_trace(V_qmunu, 0)
@@ -4162,14 +4278,15 @@ def prepare_isdf_and_wavefunctions(
 		        centroid_indices, cfg, charge_basis_receipt, mesh_xy, meta, photon_g0_vectors, print0,
 		        sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn)
 		# Both fresh and restart inputs remain canonical through validation/I/O.
-		# From here on the bare Coulomb is packed on the run's q wedge, the one
-		# screening solves W on: its representative rows, where the unfold is
-		# the identity, so the full zone is not kept past this line.
-		# Async SlabIO writes from _write_fresh_restart overlap this packing work
-		# and are joined cleanly in the finally block below before exit.
+		# Drain async restart writes before packing so canonical V_qmunu has no
+		# background reader left and _coulomb_on_wedge can donate/consume it.
+		for _sess in _restart_sessions:
+			_sess.close()
+		_restart_sessions.clear()
 		V_qmunu, _coulomb_q_tables = _select_coulomb_q_rows(
 		    V_qmunu, sym=sym, centroid_indices=centroid_indices, meta=meta)
-		V_qmunu = _coulomb_on_wedge(V_qmunu, q_tables=_coulomb_q_tables, meta=meta)
+		V_qmunu = _coulomb_on_wedge(
+		    V_qmunu, q_tables=_coulomb_q_tables, meta=meta, consume=True)
 		if green_parent_carrier is not None:
 			wfns = replace(wfns, green_parent=green_parent_carrier)
 		for family, bundle in (("charge", wfns), ("current", wfns_transverse)):
@@ -4195,6 +4312,9 @@ def prepare_isdf_and_wavefunctions(
 	finally:
 		for _sess in _restart_sessions:
 			_sess.close(error=_session_error)
+		from distrib_la import backend_module, mesh_platform
+		if mesh_platform(mesh_xy) == "CUDA":
+			backend_module("cusolvermp").release_cusolvermp_workspace()
 	return SimpleNamespace(
 		V_qmunu=V_qmunu,
 		wf_bundle=wfns,

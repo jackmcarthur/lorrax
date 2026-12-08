@@ -1036,6 +1036,7 @@ def _compute_V_q_g_flat_one_tile(
     timing_label: str,
     verbose: bool,
     budget_bytes: float | None = None,
+    consume_fit_factor: bool = False,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Contract one q-parent V tile and its separately transported full-q G=0 leg.
 
@@ -1054,7 +1055,8 @@ def _compute_V_q_g_flat_one_tile(
         sym=sym, centroid_indices=centroid_indices,
         centroid_lattice=centroid_lattice, qgrid_policy=qgrid_policy,
         ibz_resolution=ibz_resolution,
-        verbose=verbose, budget_bytes=budget_bytes)[0]
+        verbose=verbose, budget_bytes=budget_bytes,
+        consume_fit_factor=consume_fit_factor)[0]
 
 
 def _compute_V_q_g_flat_tiles(
@@ -1062,6 +1064,7 @@ def _compute_V_q_g_flat_tiles(
     centroid_indices, centroid_lattice=None, qgrid_policy=None,
     ibz_resolution=None, verbose: bool,
     budget_bytes: float | None = None,
+    consume_fit_factor: bool = False,
 ) -> list:
     """Several V tiles over one set of ζ loaders, each loader read ONCE per q-tile.
 
@@ -1235,7 +1238,8 @@ def _compute_V_q_g_flat_tiles(
         keep = _head_shell(n_q_ibz, one_leg_cols if one_leg_any else None,
                            *head_sel)
         if len(loaders) == 1 and len(specs) == 1:
-            specs[0]['V'] = loaders[0].contract_v(specs[0]['v'], keep=keep)
+            specs[0]['V'] = loaders[0].contract_v(
+                specs[0]['v'], keep=keep, consume_fit_factor=consume_fit_factor)
         else:
             from isdf.zeta_mubatch import contract_v_group
             Vs = contract_v_group(
@@ -1450,7 +1454,7 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
                 sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
                 L_table=L_table)
             V_acc, removed = policy.project_fixed_q(
-                V_acc, sym.q_irr_full_idx)
+                V_acc, sym.q_irr_full_idx, donate=True)
             if jax.process_index() == 0:
                 from common import sanity
                 sanity.report_parent_covariance(
@@ -1642,6 +1646,7 @@ def compute_all_V_q_g_flat(
         timing_label='CC',
         verbose=verbose,
         budget_bytes=budget_bytes,
+        consume_fit_factor=consume_fit_factor,
     )
 
     # Scalar initialization owns the last contraction of a live route-G
