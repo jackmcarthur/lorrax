@@ -706,31 +706,54 @@ def _sketch_from_stash(stash: dict, blocks, h0: int, h1: int, nk: int, mesh) -> 
     band_sh = NamedSharding(mesh, PartitionSpec(None, axes, None, None))
     mix_sh = NamedSharding(mesh, PartitionSpec(None, axes))
 
-    def local(mix_loc, x_loc):
+    dev_sh = NamedSharding(mesh, PartitionSpec(axes))
+
+    def local_add(acc_loc, mix_loc, x_loc):     # this device's bands of one chunk into its own partial sum
         kc, bl = x_loc.shape[0], x_loc.shape[1]
         part = jnp.einsum("sb,kbr->ksr", mix_loc, x_loc.reshape(kc, bl, ns * ng)).reshape(kc, nb_new, ns, ng)
-        return ordered_psum(part, axes) if n_dev > 1 else part
+        return acc_loc + part[None]
 
-    fn = jax.jit(shard_map(
-        local, mesh=mesh, in_specs=(PartitionSpec(None, axes), PartitionSpec(None, axes, None, None)),
-        out_specs=PartitionSpec(), check_vma=False))
+    def local_sum(acc_loc):                     # one ordered sum over the devices: the same array everywhere
+        return ordered_psum(acc_loc[0], axes) if n_dev > 1 else acc_loc[0]
+
+    add = jax.jit(shard_map(
+        local_add, mesh=mesh,
+        in_specs=(PartitionSpec(axes), PartitionSpec(None, axes), PartitionSpec(None, axes, None, None)),
+        out_specs=PartitionSpec(axes), check_vma=False))
+    total = jax.jit(shard_map(local_sum, mesh=mesh, in_specs=(PartitionSpec(axes),), out_specs=PartitionSpec(),
+                              check_vma=False))
     out = np.zeros((int(nk), nb_new, ns, ng), dtype=np.complex128)
     shards_map = stash["shards"]
+    acc, acc_k = None, None
+
+    def flush():
+        if acc is not None:
+            res = total(acc)
+            out[acc_k[0]:acc_k[1]] = np.asarray(res.addressable_data(0))
+            res.delete()
+            acc.delete()
+
     for c0, c1, lo, hi, _, _ in stash["chunks"]:
         local_parts = shards_map.pop((c0, lo))
         j0, j1 = max(int(lo), h0), min(int(hi), h1)
         if j1 <= j0:
             continue
+        if acc_k != (int(c0), int(c1)):
+            flush()
+            acc_k = (int(c0), int(c1))
+            acc = jax.jit(lambda: jnp.zeros((n_dev, acc_k[1] - acc_k[0], nb_new, ns, ng), jnp.complex128),
+                          out_shardings=dev_sh)()
         loc_cat = local_parts[0] if len(local_parts) == 1 else np.concatenate(local_parts, axis=1)
         del local_parts
         arr_b = jax.make_array_from_process_local_data(band_sh, loc_cat)
         del loc_cat
         mix_chunk = np.zeros((nb_new, int(arr_b.shape[1])), dtype=np.complex128)
         mix_chunk[:, j0 - int(lo):j1 - int(lo)] = m_full[:, j0 - h0:j1 - h0]
-        res = fn(device_put_process_local(mix_chunk, mix_sh), arr_b)
+        new = add(acc, device_put_process_local(mix_chunk, mix_sh), arr_b)
         arr_b.delete()
-        out[int(c0):int(c1)] += np.asarray(res.addressable_data(0))
-        res.delete()
+        acc.delete()
+        acc = new
+    flush()
     return out
 
 
