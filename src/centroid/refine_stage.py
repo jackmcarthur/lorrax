@@ -25,7 +25,8 @@ full k grid in the file they are formed while the sampling stage sweeps the file
 lowered until the step fits a card (:func:`face_sketch_sizes`); step 4 draws two probe sets: the descent's
 (``FACE_PROBES`` per q unless ``--refine-probes`` is given) on the sketched pairs, and ``VALIDATION_PROBES``
 independent ones, never descended on, on the sketched pairs and on the exact pairs of the estimate (left bands
-within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 is the host L-BFGS on
+within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 is SciPy's L-BFGS-B on the host
+(``refine_descent.refine_points_scipy``: ``J`` itself, not ``log J``; ``FACE_DESCENT``) on
 ``refine_face.value_and_grad_face``, which reads the sketched bands only.  The exchange-error estimate is
 ``refine_face.exchange_sums_face`` with the validation probes: one more solve of the size of an evaluation and
 the exact bands summed over their plane waves, once per start at the result (and at every
@@ -592,6 +593,9 @@ VALIDATION_PROBES = 8           # probes per q of the face step's estimate, inde
 VALIDATION_SEED = 104729        # offset of their seed: another stream than the descent's probes
 STOP_CHECK_EVERY = 5            # --refine-stop-at on the face step: the estimate at every 5th accepted iterate
 FACE_KEEP_FRACTION = 0.25       # share of a card one k chunk of the bands kept from the weight sweep may fill
+FACE_DESCENT = "scipy"          # the face step's host descent: "scipy" (L-BFGS-B on J itself,
+#                                 refine_descent.refine_points_scipy) or "host" (the log-J L-BFGS of
+#                                 refine_descent.refine_points, the kernel step's under --refine-stop-at)
 
 
 def refine_step(args) -> str:
@@ -2070,7 +2074,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     symmetric under the operations).  Two sets of probes: the descent's on the sketched pairs, what J and its
     gradient see; and ``VALIDATION_PROBES`` of another seed stream, which the points are never moved on, on the
     sketched pairs and on the exact pairs (judged left bands x occupied right bands).  The descent is the host
-    L-BFGS of ``refine_descent.refine_points`` on ``refine_face.value_and_grad_face``; the estimate is
+    L-BFGS-B of ``refine_descent.refine_points_scipy`` on ``refine_face.value_and_grad_face``; the estimate is
     ``refine_face.exchange_sums_face`` with the validation probes, once at the result, and with
     ``--refine-stop-at`` at every ``STOP_CHECK_EVERY``-th accepted iterate.
     """
@@ -2081,8 +2085,8 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     from common.collectives import all_gather_processes
     from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
 
+    from . import refine_descent as _descent
     from . import refine_face as _face
-    from .refine_descent import refine_points
     from .refine_objective import RefineProblem, release_refine_caches
     from .refine_probes import draw_probes, project_probes
 
@@ -2193,8 +2197,10 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
 
     met = estimate_meets if stop_at > 0.0 else None
     t_desc = time.perf_counter()
-    res = refine_points(objective, rows, fft_grid, Rinv, tau, ctx.avec, fine_lattice=fine,
-                        max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, met=met)
+    # the descent the face step was measured with: SciPy's L-BFGS-B on J (FACE_DESCENT)
+    descend = _descent.refine_points_scipy if FACE_DESCENT == "scipy" else _descent.refine_points
+    res = descend(objective, rows, fft_grid, Rinv, tau, ctx.avec, fine_lattice=fine,
+                  max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, met=met)
     t_desc = time.perf_counter() - t_desc
     # every rank ran the host descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
     every = all_gather_processes(np.frombuffer(hashlib.sha256(np.ascontiguousarray(

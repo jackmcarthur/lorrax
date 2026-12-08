@@ -737,12 +737,15 @@ def test_device_limit_is_one_number_on_every_process(monkeypatch):
     assert refine_stage._device_limit(None) is None
 
 
-def test_the_descent_ends_where_the_callers_criterion_holds():
-    """``refine_descent.refine_points(met=...)``: the hook is asked at every accepted iterate with its rows; the
-    descent ends at the iterate where it holds, and the rows written are that iterate's.  Without the hook the
-    host descent is what it was."""
+@pytest.mark.parametrize("which", ["refine_points", "refine_points_scipy"])
+def test_the_descent_ends_where_the_callers_criterion_holds(which):
+    """``refine_descent.refine_points(met=...)`` (the log-J L-BFGS of the kernel step) and
+    ``refine_points_scipy`` (SciPy's L-BFGS-B on J, the face step's): the hook is asked at every accepted iterate
+    with its rows; the descent ends at the iterate where it holds, and the rows written are that iterate's.
+    Without the hook the descent is what it was."""
     from tests.unit import test_unit_centroid_refine as t
-    from centroid.refine_descent import refine_points
+    from centroid import refine_descent
+    refine_points = getattr(refine_descent, which)
     W, w = t._group()
     rows0, _ = t._orbits(t.REPS_BOX, t.BOX)
 
@@ -765,6 +768,73 @@ def test_the_descent_ends_where_the_callers_criterion_holds():
     never = refine_points(bowl, rows0, t.BOX, W, w, t.AVEC, met=lambda rows: False, **kw)
     np.testing.assert_array_equal(never.rows, free.rows)                # a hook that never holds changes nothing
     assert never.stop == free.stop and never.n_evals == free.n_evals
+
+
+def test_the_two_host_descents_on_one_objective():
+    """The same reduced variables, start value, stop rule, cap and refusals in both host descents; they differ in
+    what L-BFGS sees (J against log J) and in the line search.  On a smooth bowl both end by the rule well below
+    the start; the cap refuses unless it is to be kept; a set whose every point is fixed is returned as it is."""
+    from tests.unit import test_unit_centroid_refine as t
+    from centroid.refine_descent import refine_points, refine_points_scipy
+    W, w = t._group()
+    rows0, _ = t._orbits(t.REPS_BOX, t.BOX)
+    calls = []
+
+    def bowl(rows, lattice):
+        calls.append(1)
+        d = np.sin(2 * np.pi * rows / np.asarray(lattice, dtype=np.float64))
+        return float(np.sum(d ** 2)) + 1.0, 2 * np.pi * np.sin(4 * np.pi * rows / np.asarray(lattice, dtype=np.float64))
+
+    kw = dict(fine_lattice=t.FINE, max_iters=60, stop=(5, 0.03))
+    out = {}
+    for name, descend in (("host", refine_points), ("scipy", refine_points_scipy)):
+        del calls[:]
+        res = descend(bowl, rows0, t.BOX, W, w, t.AVEC, **kw)
+        out[name] = res
+        assert res.stop == "rule" and res.value < res.value_start - 1.0     # 47.25 at the start, 46 at the bottom
+        assert res.history[0] == res.value_start and res.history[-1] == res.value
+        assert np.all(np.diff(res.history) <= 0.0)                          # no accepted iterate raises J
+        window = res.history[-6] - res.history[-1]
+        assert window < 0.03 * res.history[-6]                              # the rule, on the same history of J
+        assert len(res.history) < 7 or res.history[-7] - res.history[-2] >= 0.03 * res.history[-7]
+        assert t._is_closed(res.rows, res.lattice) and res.rows.shape == rows0.shape
+        assert res.n_evals >= len(res.history) - 1 and res.n_evals >= len(calls)   # SciPy's count includes cache hits
+        with pytest.raises(ValueError, match="GATE refine_not_converged"):
+            descend(bowl, rows0, t.BOX, W, w, t.AVEC, fine_lattice=t.FINE, max_iters=2, stop=(5, 0.03))
+        capped = descend(bowl, rows0, t.BOX, W, w, t.AVEC, fine_lattice=t.FINE, max_iters=2, stop=(5, 0.03),
+                         accept_cap=True)
+        assert capped.stop == "cap (kept: --refine auto)" and len(capped.history) - 1 == 2
+    assert out["host"].value_start == out["scipy"].value_start              # one start, one objective
+
+
+def test_the_face_step_descends_with_scipy_and_the_kernel_step_does_not(monkeypatch):
+    """``refine_stage.FACE_DESCENT`` is ``"scipy"``: the face stage calls ``refine_descent.refine_points_scipy``
+    once per start and never the log-J descent; ``"host"`` selects the other for a comparison.  From one start
+    and the same couplings the two give the same J at the start and their own J at the end."""
+    from centroid import refine_descent, refine_face, refine_stage
+    assert refine_stage.FACE_DESCENT == "scipy"
+    calls = dict(scipy=0, host=0)
+    real = dict(scipy=refine_descent.refine_points_scipy, host=refine_descent.refine_points)
+
+    def counted(name):
+        def run(*a, **k):
+            calls[name] += 1
+            return real[name](*a, **k)
+        return run
+    monkeypatch.setattr(refine_descent, "refine_points_scipy", counted("scipy"))
+    monkeypatch.setattr(refine_descent, "refine_points", counted("host"))
+    args = _args(refine_sketch="3,2,2", seed=1)
+    refine_face.release()
+    by_scipy, ctx, _, _ = _run(args)
+    assert calls == dict(scipy=1, host=0)
+    ctx.release()
+    monkeypatch.setattr(refine_stage, "FACE_DESCENT", "host")
+    by_host, ctx, _, _ = _run(args)
+    assert calls == dict(scipy=1, host=1)
+    ctx.release()
+    a, b = by_scipy.receipt, by_host.receipt
+    assert a["j_start"] == b["j_start"] and a["j_end"] < 0.5 * a["j_start"] and b["j_end"] < 0.5 * b["j_start"]
+    assert a["stop"] == b["stop"] == "rule"
 
 
 # ── the stage behind a real loader (the hsuite H2- fixture: 9 raw k rows of a 5 x 5 x 1 grid, 9 bands) ───────────────

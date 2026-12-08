@@ -769,12 +769,14 @@ def _prune(args, wfn, sym, mesh, cand_idx, orbit_id, n_unique, N_c):
 #: The figures above are those of ``--refine-step kernel`` as it landed on
 #: 2026-12-07; its estimate reads the probes the points were moved on.  The
 #: face step (the default) estimates with 8 validation probes of another
-#: seed stream on the exact bands near the gap.  On the same fifteen cells
-#: on the code merged with the Wave 20 kernel (ADAPT_INT): the face step's
-#: estimate over the exact figure is 0.81 / 1.07 / 1.69 (smallest / median /
-#: largest), twelve cells end at or under 5 meV and one above 6 (hBN 6.53);
-#: the kernel step of that code: 0.70 / 0.98 / 1.57, twelve at or under 5,
-#: none above 6.
+#: seed stream on the exact bands near the gap, and descends with SciPy's
+#: L-BFGS-B on J.  On the same fifteen cells, with that descent (ADAPT_ASM3,
+#: before the merge with the Wave 20 kernel): estimate over the exact figure
+#: 0.86 / 1.20 / 1.46 (smallest / median / largest), thirteen cells at or
+#: under 5 meV and one above 6 (hBN 6.09).  With the log-J descent of the
+#: Wave 20 kernel under the face step (ADAPT_INT): 0.81 / 1.07 / 1.69,
+#: twelve and one (hBN 6.53); the kernel step of that code: 0.70 / 0.98 /
+#: 1.57, twelve at or under 5, none above 6.
 FEW_ORBITS, FEW_ORBIT_STARTS = 12, 10
 MORE_STARTS = 3
 
