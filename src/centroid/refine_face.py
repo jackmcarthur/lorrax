@@ -719,12 +719,40 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
     # caps_h = (sum_q wv cap_v, sum_q wx cap_x) with wv = w / (2 norm_v), wx = w / (2 norm_x)
     j_v = 1.0 - 2.0 * float(caps_h[0])
     j_x = (1.0 - 2.0 * float(caps_h[1])) if t["no"] > 0 else 0.0
-    if not (np.isfinite(j_v) and np.isfinite(j_x) and -1e-6 <= j_v <= 1.0 + 1e-6):
+    check_values(j_v, j_x, t["norm_v"], t["norm_x"], how)
+    return j_v, j_x, grad_host, a_b, u, n_log
+
+
+_VALUE_SLACK = 1e-6        # round-off allowed on the bounds of check_values (the values are 1 - sums of size 1)
+
+
+def check_values(j_v: float, j_x: float, norm_v: float, norm_x: float, how: str) -> None:
+    """Refuse ``J_v``, ``J_x`` that no correct factorization and solve return (``GATE refine_face_value``).
+
+    With ``r = c - C^dag a`` the residual of the fit on all the pairs of a q and ``D`` the projector on the pairs
+    whose right band is occupied (``norm_v = sum_q w |c|^2``, ``norm_x = sum_q w |D c|^2``; 0 without occupied
+    right bands, where ``J_x`` is 0 by definition):
+
+        J_v = sum_q w (|r|^2 + lam |a|^2) / norm_v,   1 - J_v = sum_q w b^dag (G + lam)^-1 b / norm_v >= 0,
+        J_x = sum_q w |D r|^2 / norm_x.
+
+    So ``0 <= J_v <= 1``, and ``0 <= J_x <= J_v norm_v / norm_x`` because ``|D r| <= |r|``.  ``J_x`` has no
+    bound of 1: the fit minimises the residual of all the pairs, not that of the occupied ones.  Each bound is
+    taken with ``_VALUE_SLACK``.
+    """
+    eps = _VALUE_SLACK
+    ok = np.isfinite(j_v) and np.isfinite(j_x) and -eps <= j_v <= 1.0 + eps and j_x >= -eps
+    top = None
+    if ok and norm_x > 0.0:
+        top = (j_v + eps) * (float(norm_v) / float(norm_x)) + eps
+        ok = j_x <= top
+    if not ok:
+        bound = "" if top is None else f" (here {top:.6g})"
         raise ValueError(
             f"GATE refine_face_value: got J_v = {j_v!r}, J_x = {j_x!r} on the {how!r} route; want J_v between 0 "
-            "and 1 (a relative residual); why: the factorization or a solve returned wrong numbers; fix: "
-            "--refine-face-route owners, and report it")
-    return j_v, j_x, grad_host, a_b, u, n_log
+            f"and 1 and J_x between 0 and J_v x (all pairs' weight / occupied pairs' weight){bound}: relative "
+            "residuals, the occupied pairs' a part of the whole; why: the factorization or a solve returned "
+            "wrong numbers; fix: --refine-face-route owners, and report it")
 
 
 def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals="direct",

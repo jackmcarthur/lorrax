@@ -87,6 +87,35 @@ def test_face_refusals_fire_by_name(monkeypatch):
     rf.release()
 
 
+def test_value_guard_bounds_both_parts(monkeypatch):
+    """``GATE refine_face_value``: both parts finite, ``J_v`` in [0, 1], ``J_x`` not negative and at most ``J_v``
+    times (all pairs' weight / occupied pairs' weight), since the occupied pairs' residual is part of the whole.
+    ``J_x`` above 1 is not refused by itself."""
+    from centroid import refine_face as rf
+    t, problem, rows, ref = _reference()
+    mesh = t._mesh((1, 1))
+    tab = rf._q_tables(problem, mesh, len(rows))
+    nv, nx = tab["norm_v"], tab["norm_x"]
+    assert 0.0 < nx < nv
+    assert 0.0 <= ref.j_v <= 1.0 and 0.0 <= ref.j_x <= ref.j_v * nv / nx    # the kernel's values obey them
+    rf.check_values(ref.j_v, ref.j_x, nv, nx, "owners")
+    rf.check_values(0.2, 1.4, 10.0, 1.0, "owners")                         # J_x above 1, inside its bound of 2
+    rf.check_values(0.0, 0.0, nv, nx, "owners")
+    rf.check_values(0.3, 0.0, nv, 0.0, "owners")                           # no occupied right band: J_x is 0
+    bad = ((0.2, -1e-3), (0.2, float("nan")), (0.2, float("inf")), (0.2, 0.2 * nv / nx + 1e-3), (0.5, -8.5e64),
+           (-1e-3, 0.0), (1.001, 0.5), (float("nan"), 0.1), (8.5e64, 0.1))
+    for j_v, j_x in bad:
+        with pytest.raises(ValueError, match="GATE refine_face_value"):
+            rf.check_values(j_v, j_x, nv, nx, "mesh")
+    # the step and the solve of the estimate both pass their values through it
+    monkeypatch.setattr(rf, "_VALUE_SLACK", -2.0)                          # nothing passes
+    with pytest.raises(ValueError, match="GATE refine_face_value: got J_v"):
+        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh)
+    with pytest.raises(ValueError, match="GATE refine_face_value: got J_v"):
+        rf.exchange_sums_face(problem, problem, rows, t.FINE, mesh=mesh)
+    rf.release()
+
+
 def test_memory_decisions_read_the_card_every_process_agreed_on(monkeypatch):
     """The Gram tiles kept or rebuilt per q and the gate of the route follow the card the caller passes (the
     stage's agreed limit, which the input file's ``memory_per_device_gb`` moves), never this process's own
