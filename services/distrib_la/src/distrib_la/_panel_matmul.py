@@ -97,7 +97,7 @@ def cuda_lhs_jit(mesh, fn=None, **jit_kwargs):
 #   reordered a loop-counter read under it (2961).
 # Decides it: at P16 the band-panel exchange is most of a build (all-gathers 1.2 of 1.85 ms; 2949).
 def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=False,
-                 transa="N", transb="N", compiler_options=None):
+                 transa="N", transb="N", compiler_options=None, c=None):
     """Multiply face matrices by a batched 2-D SUMMA over bounded contraction panels.
 
     Parameters
@@ -138,6 +138,11 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
     compiler_options : dict, optional
         Passed to the kernel's ``jax.jit`` (the latency-hiding scheduler,
         which overlaps the prefetched panel gathers with the local GEMM).
+    c : jax.Array, optional
+        ``[q, m, n]`` on the output face: the product is added into it from
+        the first panel on and ``c + a @ b`` is returned.  The kernel donates
+        ``c`` (inside an outer ``jit`` the caller's own donation applies), so
+        no output-sized product is formed beside it.  Not with ``partner``.
 
     Returns
     -------
@@ -168,6 +173,8 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
         raise ValueError('panel_matmul: transa/transb must be N, T or C')
     if (transa != 'N' or transb != 'N') and (partner or weights is not None):
         raise ValueError('panel_matmul: transposed operands take no weights or partner')
+    if c is not None and partner:
+        raise ValueError('panel_matmul: an accumulator c is not taken with partner')
     q, m, k = (a.shape[0], a.shape[2], a.shape[1]) if transa != 'N' else a.shape
     kb, n = (b.shape[-1], b.shape[-2]) if transb != 'N' else (b.shape[-2], b.shape[-1])
     if b.shape[0] != q or kb != k:
@@ -195,8 +202,10 @@ def panel_matmul(a, b, *, mesh, panel_bytes, bounds=None, weights=None, partner=
         eff_opts = tuple(sorted(compiler_options.items()))
     kernel = _interleaved_kernel(mesh, q, m, k, n, width, bounds is not None,
                                  weights is not None, bool(partner), transa, transb,
-                                 eff_opts)
-    args = (a, b)
+                                 eff_opts, c is not None)
+    if c is not None and tuple(c.shape) != (q, m, n):
+        raise ValueError(f'panel_matmul: c has shape {tuple(c.shape)}, the product {(q, m, n)}')
+    args = (a, b) + (() if c is None else (c,))
     if bounds is not None:
         args += (jnp.asarray(bounds, jnp.int32).reshape(q, 2),)
     if weights is not None:
@@ -326,7 +335,7 @@ def batch_gram(b, weights, bounds, *, mesh, nbatch, right=None, partner=False):
 
 @lru_cache(maxsize=64)
 def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, partner=False,
-                        transa="N", transb="N", compiler_options=None):
+                        transa="N", transb="N", compiler_options=None, accumulate=False):
     """Batched SUMMA on a square mesh: K streamed in equal interleaved panels, one prefetched.
 
     Rank ``(x, y)`` holds the K block ``[y·K/p, (y+1)·K/p)`` of A and
@@ -377,7 +386,7 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
         panel that would run past the block (the window ``dynamic_slice`` takes anyway)."""
         return jnp.minimum(j * width, kl - width)
 
-    def body(a, b, bounds, weights):
+    def body(a, b, bounds, weights, c0=None):
         if transa != 'N':
             a = transposed(a, transa)
         if transb != 'N':
@@ -436,10 +445,11 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
         # has nothing left to prefetch, so both sit outside the scan.  The program is then
         # the same for every n_panel >= 4 (n_panel >= p, so every mesh from 4x4 up), and the
         # mesh enters only as the trip count, the shapes and the replica groups.
-        panel, cs = gather(0), None
+        # ``accumulate``: the caller's C is the running sum from the first panel on.
+        panel, cs = gather(0), (None if c0 is None else (c0,))
         if n_panel > 1:
             ahead = gather(1)
-            cs = product(None, panel, 0)
+            cs = product(cs, panel, 0)
 
             def step(carry, j):
                 cs, panel = carry
@@ -456,12 +466,16 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
     extra = (('bounds',) if active else ()) + (('weights',) if weighted else ())
 
     def local(a, b, *rest_args):
+        c0 = None
+        if accumulate:
+            c0, rest_args = rest_args[0], rest_args[1:]
         named = dict(zip(extra, rest_args))
-        return body(a, b, named.get('bounds'), named.get('weights'))
+        return body(a, b, named.get('bounds'), named.get('weights'), c0)
 
     n_out = 2 if partner else 1
     out = (P(None, 'x', 'y'),) * 2 if partner else P(None, 'x', 'y')
-    kernel = shard_map(local, mesh=mesh, in_specs=(P(None, 'x', 'y'),) * 2 + (P(),) * len(extra),
+    n_face_in = 3 if accumulate else 2
+    kernel = shard_map(local, mesh=mesh, in_specs=(P(None, 'x', 'y'),) * n_face_in + (P(),) * len(extra),
                        out_specs=out, check_vma=False)
     if compiler_options is None and n_panel > 1:
         # Overlap the prefetched panel all-gathers with the local GEMMs on CUDA
@@ -473,5 +487,6 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
         options = None
     else:
         options = dict(compiler_options)
-    return jax.jit(kernel, in_shardings=(face, face) + (rep,) * len(extra),
+    return jax.jit(kernel, in_shardings=(face,) * n_face_in + (rep,) * len(extra),
+                   donate_argnums=(2,) if accumulate else (),
                    out_shardings=(face,) * n_out if partner else face, compiler_options=options)

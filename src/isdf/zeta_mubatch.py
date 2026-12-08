@@ -1760,11 +1760,20 @@ _ACC_SPEC = P(_XY, None, None)
 _FACE_KINDS = ('rank_truncate', 'inverse')
 
 
-def _face_coulomb_gram(mesh, left, weights, right):
-    """``conj(left) diag(weights) right.T`` through the bounded face GEMM owner."""
+def _face_coulomb_gram(mesh, left, weights, right, acc=None):
+    """``acc + conj(left) diag(weights) right.T`` through the bounded face GEMM owner.
+
+    With ``acc`` (the V accumulator, donated by the caller's program) the GEMM adds
+    into it (``C = acc, beta = 1``), so no (Q, mu, mu) product is formed beside V.
+    Forming the product and adding it afterwards held a second face-sized block per
+    G tile: on the 192-atom MoS2 cell (39,680 centroids, 5 q, 16 A100) that step's
+    temporary was 16.7 GB per card and the V(q) accumulation ran out of memory.
+    """
     from distrib_la import matmul
-    return matmul(jnp.conj(left) * weights[:, None, :], right,
-                  transb="T", mesh=mesh, batched_route="auto")
+    a = jnp.conj(left) * weights[:, None, :]
+    if acc is None:
+        return matmul(a, right, transb="T", mesh=mesh, batched_route="auto")
+    return matmul(a, right, acc, beta=1.0, transb="T", mesh=mesh, batched_route="auto")
 
 
 def _face_room(room_hint: int | None = None) -> int:
@@ -1786,7 +1795,7 @@ def _face_acc_body(mesh, g_tile, with_v, zeta, v, ngk, sl, t, V, S, *, need_zt: 
     zeta = jnp.where(mask[:, None, :], zeta, 0)
     if with_v:
         vt = jnp.where(mask, jnp.take(v, jnp.clip(g_idx, 0, v.shape[-1] - 1), axis=1), 0)
-        V = jax.lax.with_sharding_constraint(V + _face_coulomb_gram(mesh, zeta, vt, zeta), face)
+        V = jax.lax.with_sharding_constraint(_face_coulomb_gram(mesh, zeta, vt, zeta, acc=V), face)
     hit = (sl[:, None, :] == g_idx[None, :, None]).astype(zeta.dtype)
     S = jax.lax.with_sharding_constraint(S + jnp.einsum('qmg,qgs->qms', zeta, hit), mush)
     return (V, S, jax.lax.with_sharding_constraint(zeta, mush)) if need_zt else (V, S)
@@ -1977,8 +1986,8 @@ def _face_pair_kernel(mesh, g_tile, pairs, n_z):
         mask = g_idx[None, :] < ngk[:, None]                                   # (q, g)
         Z = tuple(jnp.where(mask[:, None, :], z, 0) for z in Z)
         cols = jnp.clip(g_idx, 0, v.shape[-1] - 1)
-        V = tuple(jax.lax.with_sharding_constraint(V[i] + _face_coulomb_gram(
-            mesh, Z[a], jnp.where(mask, jnp.take(v[i], cols, axis=1), 0), Z[b]),
+        V = tuple(jax.lax.with_sharding_constraint(_face_coulomb_gram(
+            mesh, Z[a], jnp.where(mask, jnp.take(v[i], cols, axis=1), 0), Z[b], acc=V[i]),
             face) for i, (a, b) in enumerate(pairs))
         hit = (sl[:, None, :] == g_idx[None, :, None]).astype(Z[0].dtype)
         S = tuple(jax.lax.with_sharding_constraint(S[a] + jnp.einsum('qmg,qgs->qms', Z[a], hit), mush)
