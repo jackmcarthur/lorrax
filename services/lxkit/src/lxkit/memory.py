@@ -673,9 +673,11 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[f
         import warnings
         warnings.warn(f"memory_per_device_gb = {deck / 1e9:g} exceeds the memory model's {rule / 1e9:.2f} GB on "
                       f"this card (linalg = {linalg}); running at {rule / 1e9:.2f} GB", RuntimeWarning, stacklevel=2)
+    from lxkit.legs import PlatformLeg, detect_node_devices
+    per_node = detect_node_devices(leg) if isinstance(leg, PlatformLeg) else int(getattr(leg, "node_devices", 1))
     reset()
     set_budget(min(deck, rule) if deck > 0 else rule, limit_bytes=lim, linalg=linalg,
-               per_node=int(getattr(leg, "node_devices", 1)), platform=str(getattr(device, "device_kind", "") or "cpu"))
+               per_node=per_node, platform=str(getattr(device, "device_kind", "") or "cpu"))
     # A smaller user deck limits JAX allocations, not physical host capacity.
     # Withhold only the platform reserve from the live host reader.
     host_reserve = max(0.0, lim - rule)

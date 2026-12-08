@@ -81,7 +81,7 @@ __device__ __forceinline__ lrx_c2 lrx_vmul(lrx_c2 a, lrx_c2 b) {
 // D += A B: A 8x4 row (lane: row lane/4, col lane%4), B 4x8 col (lane: row lane%4, col lane/4),
 // D 8x8 (lane: row lane/4, cols 2(lane%4) + {0, 1}).  On the fp64 tensor cores, or (LRX_FMA, the
 // ksum=1 build, kept buildable) the same fragment contract on the FP64 FMA pipe, as the decode.
-#if LRX_FMA
+#if LRX_FMA || !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900))
 __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, double b) {
     const int l = threadIdx.x & 31, r = l >> 2, c0 = 2 * (l & 3);
 #pragma unroll
@@ -261,11 +261,17 @@ static std::mutex g_mu;
 static std::map<Key, Built> g_cache;
 static std::map<Key, std::string> g_fail;
 
+static bool has_full_rate_dmma(int cc_major, int cc_minor) {
+    const int sm = cc_major * 10 + cc_minor;
+    return sm == 80 || sm == 90;
+}
+
 static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, std::string_view mathdx_root,
                         std::string_view cubin_dir, const Built** out) {
     CudaEnv env;
     if (ffi::Error e = query_cuda_env(&env); !e.success()) return e;
-    const Key key{env.ctx, nkx, nky, nkz, K, fma, vreal};
+    const int eff_fma = (fma != 0 || !has_full_rate_dmma(env.cc_major, env.cc_minor)) ? 1 : 0;
+    const Key key{env.ctx, nkx, nky, nkz, K, eff_fma, vreal};
     std::lock_guard<std::mutex> lock(g_mu);
     if (auto it = g_cache.find(key); it != g_cache.end()) { *out = &it->second; return ffi::Error::Success(); }
     if (auto it = g_fail.find(key); it != g_fail.end()) return fail("kernel build (cached failure)", it->second);
@@ -292,10 +298,10 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, st
         "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
         "-DLRX_K=" + std::to_string(K), "-DLRX_THREADS=" + std::to_string(kThreads),
         "-DLRX_MINB=" + std::to_string(minb), "-DLRX_SM=" + std::to_string(env.cc_major * 100 + env.cc_minor * 10),
-        "-DLRX_FMA=" + std::to_string(fma), "-DLRX_VREAL=" + std::to_string(vreal)};
+        "-DLRX_FMA=" + std::to_string(eff_fma), "-DLRX_VREAL=" + std::to_string(vreal)};
     std::ostringstream stem;
     stem << "kconv_outer_" << nkx << "x" << nky << "x" << nkz << "_K" << K
-         << (vreal ? "_vr" : "") << "_sm" << env.cc_major << env.cc_minor;
+         << (eff_fma ? "_fma" : "") << (vreal ? "_vr" : "") << "_sm" << env.cc_major << env.cc_minor;
     rtc::Image img;
     std::string path;
     if (ffi::Error e = compile_outer_prog(kOuterSrc, "lrx_kconv_outer.cu", "lrx_kconv_outer",
@@ -307,7 +313,7 @@ static ffi::Error build(int nkx, int nky, int nkz, int K, int fma, int vreal, st
     if (mklpin::announce_here() || mklpin::debug_print_here()) {
         std::fprintf(stderr, "[kconv_outer] %s kgrid=(%d,%d,%d) K=%d %s sm_%d%d in %.1f ms (8x8 tile, %d threads, "
                      "%d blocks/SM, smem=%d B, cubin %s)\n",
-                     img.from_disk ? "disk-cache hit" : "NVRTC built", nkx, nky, nkz, K, fma ? "fma" : "dmma",
+                     img.from_disk ? "disk-cache hit" : "NVRTC built", nkx, nky, nkz, K, eff_fma ? "fma" : "dmma",
                      env.cc_major, env.cc_minor, img.ms, kThreads, minb, b.smem,
                      path.empty() ? "not cached (no cubin_dir)"
                                   : (img.from_disk ? path.c_str() : (img.stored ? "stored" : "store FAILED")));
@@ -551,7 +557,7 @@ __device__ __forceinline__ int lrx_tid_fresh() {
     return t;
 }
 
-#if LRX_FMA
+#if LRX_FMA || !(defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900))
 __device__ __forceinline__ void lrx_dmma(double& d0, double& d1, double a, double b) {
     const int l = threadIdx.x & 31, r = l >> 2, c0 = 2 * (l & 3);
 #pragma unroll
@@ -1535,7 +1541,8 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
         }
     }
 
-    const DKey key{env.ctx, nkx, nky, nkz, K, mb, conj_r, fma, vstage, vreal};
+    const int eff_fma = (fma != 0 || !has_full_rate_dmma(env.cc_major, env.cc_minor)) ? 1 : 0;
+    const DKey key{env.ctx, nkx, nky, nkz, K, mb, conj_r, eff_fma, vstage, vreal};
     std::lock_guard<std::mutex> lock(g_mu);
     if (auto it = g_dcache.find(key); it != g_dcache.end()) { *out = &it->second; return ffi::Error::Success(); }
     if (auto it = g_dfail.find(key); it != g_dfail.end()) return fail("kernel build (cached failure)", it->second);
@@ -1559,13 +1566,13 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
         "-DLRX_NX=" + std::to_string(nkx), "-DLRX_NY=" + std::to_string(nky), "-DLRX_NZ=" + std::to_string(nkz),
         "-DLRX_K=" + std::to_string(K), "-DLRX_THREADS=" + std::to_string(threads),
         "-DLRX_MINB=" + std::to_string(minb), "-DLRX_MB=" + std::to_string(mb),
-        "-DLRX_CONJ=" + std::to_string(conj_r), "-DLRX_FMA=" + std::to_string(fma),
+        "-DLRX_CONJ=" + std::to_string(conj_r), "-DLRX_FMA=" + std::to_string(eff_fma),
         "-DLRX_VSTAGE=" + std::to_string(vstage), "-DLRX_VREAL=" + std::to_string(vreal),
         "-DLRX_REGMODE=" + std::to_string(reg_mode), "-DLRX_BTREG=" + std::to_string(bt_reg),
         "-DLRX_SM=" + std::to_string(env.cc_major * 100 + env.cc_minor * 10)};
     std::ostringstream stem;
     stem << "kconv_outer_dec_" << nkx << "x" << nky << "x" << nkz << "_K" << K << "_mb" << mb
-         << "_c" << conj_r << (fma ? "_fma" : "") << (vstage == 2 ? "_vs2" : (vstage ? "_vs" : "_vl2"))
+         << "_c" << conj_r << (eff_fma ? "_fma" : "") << (vstage == 2 ? "_vs2" : (vstage ? "_vs" : "_vl2"))
          << (vreal ? "_vr" : "") << "_r" << reg_mode << "_b" << bt_reg
          << "_sm" << env.cc_major << env.cc_minor;
     rtc::Image img;
@@ -1583,7 +1590,7 @@ static ffi::Error build_decode(int nkx, int nky, int nkz, int K, int mb, int con
                      "V=%s/%s mode=%s bt_reg=%d sm_%d%d in %.1f ms (%d threads, %d blocks/SM, smem=%d B of %d, "
                      "cubin %s)\n",
                      img.from_disk ? "disk-cache hit" : "NVRTC built", nkx, nky, nkz, K, mb, conj_r,
-                     fma ? "fma" : "dmma", vstage == 2 ? "staged2" : (vstage ? "staged" : "L2"), vreal ? "f64" : "c128",
+                     eff_fma ? "fma" : "dmma", vstage == 2 ? "staged2" : (vstage ? "staged" : "L2"), vreal ? "f64" : "c128",
                      reg_mode == 2 ? "reg-shfl" : (reg_mode == 1 ? "reg-1lane" : "smem-fusedx"), bt_reg,
                      env.cc_major, env.cc_minor, img.ms, threads, minb, b.smem, env.smem_optin,
                      path.empty() ? "not cached (no cubin_dir)"

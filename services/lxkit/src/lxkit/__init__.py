@@ -59,6 +59,7 @@ from lxkit.legs import (
     PlatformLeg,
     accelerator_leg_to_open_first,
     accelerator_legs,
+    detect_node_devices,
     leg_device_present,
     leg_for_jax_platform,
     leg_for_platform,
@@ -122,7 +123,7 @@ __all__ = [
     "install_reduction_guard_from_env", "reduction_trace",
     # the platform legs of the native-provider ABI
     "legs", "memory", "LEGS", "PlatformLeg", "accelerator_leg_to_open_first",
-    "accelerator_legs", "leg_device_present", "leg_for_jax_platform", "leg_for_platform", "leg_for_vendor",
+    "accelerator_legs", "detect_node_devices", "leg_device_present", "leg_for_jax_platform", "leg_for_platform", "leg_for_vendor",
     "process_accelerator_leg", "installed_plugin_names", "installed_plugin_leg", "startup_gpu_leg",
     # native-provider policy (the tables remain with each caller)
     "native_provider",

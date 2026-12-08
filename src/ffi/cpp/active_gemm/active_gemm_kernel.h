@@ -401,8 +401,8 @@ __device__ __forceinline__ void lrx_active_gemm_mfma(
 // has mma.sync f64 (8.x, 9.x, 10.x, 12.x); older SMs refuse at compile time, and the host never
 // asks for them (they take the FMA path).
 #if LRX_DMMA
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
-#error "LRX_DMMA needs mma.sync m8n8k4 f64 (compute capability 8.0 or newer)"
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ != 800 && __CUDA_ARCH__ != 900)
+#error "LRX_DMMA requires full-rate FP64 tensor cores (sm_80 or sm_90)"
 #endif
 #if (LRX_TK % 4) != 0 || LRX_NT != 256
 #error "the DMMA path is laid out for 256 threads (8 warps) and TK a multiple of 4"
@@ -429,11 +429,23 @@ __device__ __forceinline__ void lrx_cp_async(T* smem_dst, const T* gmem_src, boo
 __device__ __forceinline__ void lrx_cp_commit() {
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
-__device__ __forceinline__ void lrx_cp_wait0() {
-    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+template <int N>
+__device__ __forceinline__ void lrx_cp_wait() {
+    if constexpr (N <= 0)      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    else if constexpr (N == 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+    else if constexpr (N == 2) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+    else if constexpr (N == 3) asm volatile("cp.async.wait_group 3;\n" ::: "memory");
+    else if constexpr (N == 4) asm volatile("cp.async.wait_group 4;\n" ::: "memory");
+    else                       asm volatile("cp.async.wait_group 5;\n" ::: "memory");
 }
-__device__ __forceinline__ void lrx_cp_wait1() {
-    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+template <int MAX_REM>
+__device__ __forceinline__ void lrx_cp_wait_n(int remain) {
+    if constexpr (MAX_REM <= 0) {
+        lrx_cp_wait<0>();
+    } else {
+        if (remain >= MAX_REM) lrx_cp_wait<MAX_REM>();
+        else lrx_cp_wait_n<MAX_REM - 1>(remain);
+    }
 }
 __device__ __forceinline__ double lrx_ldg_t(const double* p) { return __ldg(p); }
 __device__ __forceinline__ lrx_z lrx_ldg_t(const lrx_z* p) {
@@ -506,21 +518,22 @@ __device__ __forceinline__ void lrx_dmma_k4_aos(
 __device__ __forceinline__ double lrx_dacc(double re, double, double) { return re; }
 __device__ __forceinline__ lrx_z lrx_dacc(double re, double im, lrx_z) { lrx_z z; z.re = re; z.im = im; return z; }
 
-// Unified SM80+ multi-stage cp.async DMMA loop in dynamic AoS SMEM (single __syncthreads() per
+// Unified SM80/SM90 multi-stage cp.async DMMA loop in dynamic AoS SMEM (single __syncthreads() per
 // TK-slab):
-//   * 64x64: 3-stage TK=8 (48 KiB c128, wait_group 1, 2 blocks/SM on A100/H100) or 2-stage
-//            fallback (32 KiB c128) on smaller-SMEM GPUs.
-//   * 32x32: 3-stage TK=8 (24 KiB c128, wait_group 1, 4 blocks/SM on A100/H100).
+//   * 128x64 (Hopper sm_90): 3..6-stage TK=8 (24 KiB/stage c128, 1 block/SM, live optin_smem).
+//   * 64x64  (Ampere sm_80): 3-stage TK=8 (48 KiB c128, wait_group 1, 2 blocks/SM) or 2-stage
+//                            fallback (32 KiB c128).
+//   * 32x32: 3-stage TK=8 (24 KiB c128, wait_group 1, 4 blocks/SM).
 // Both As and Bs stream asynchronously via cp.async; after wait_group completes for stage `cur`,
 // each thread weights only the As[cur] elements it itself issued (already in SMEM, zero HBM stall,
 // zero extra barrier) before the slab's single __syncthreads(), hoisting Wq completely out of the
-// 4-warp DMMA inner loop with zero extra live registers across DMMA.
+// 8-warp DMMA inner loop with zero extra live registers across DMMA.
 template <typename T, int BM, int BN, int RT, int CT, bool CJ, int STAGES>
 __device__ __forceinline__ void lrx_dmma_loop_cpasync(
     double (&cr)[RT][CT][2], double (&ci)[RT][CT][2], T* __restrict__ smem_base,
     const T* __restrict__ Aq, const T* __restrict__ Bq, const T* __restrict__ Wq,
     int row0, int col0, int m, int k, int n, int lo, int hi, int t, int row_base, int col_base, int g, int kq) {
-    static_assert(STAGES == 2 || STAGES == 3, "DMMA pipeline supports 2 or 3 stages");
+    static_assert(STAGES >= 2 && STAGES <= 6, "DMMA pipeline supports 2..6 stages");
     static_assert((LRX_NT % LRX_TK) == 0, "LRX_NT must be a multiple of LRX_TK for Wq reuse");
     using StageAs = T[LRX_TK][BM];
     using StageBs = T[LRX_TK][BN];
@@ -555,20 +568,21 @@ __device__ __forceinline__ void lrx_dmma_loop_cpasync(
         lrx_cp_commit();
     };
 
-    // Prologue: pre-fill STAGES - 1 slabs (1 for STAGES=2, up to 2 for STAGES=3).
-    issue_ab(0, lo);
-    if constexpr (STAGES == 3) {
-        if (lo + LRX_TK < hi) issue_ab(1, lo + LRX_TK);
+    // Prologue: pre-fill up to STAGES - 1 slabs.
+    int in_flight = 0;
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        const int kp = lo + s * LRX_TK;
+        if (kp < hi) {
+            issue_ab(s, kp);
+            ++in_flight;
+        }
     }
 
     int cur = 0;
     for (int k0 = lo; k0 < hi; k0 += LRX_TK) {
-        if constexpr (STAGES == 3) {
-            if (k0 + LRX_TK < hi) lrx_cp_wait1();
-            else lrx_cp_wait0();
-        } else {
-            lrx_cp_wait0();
-        }
+        lrx_cp_wait_n<STAGES - 2>(in_flight - 1);
+        --in_flight;
         // Apply Wq once per As element in place (each thread owns the exact As[cur] cells its own
         // cp.async just completed) before the slab's single __syncthreads().
         if (Wq != nullptr) {
@@ -592,8 +606,9 @@ __device__ __forceinline__ void lrx_dmma_loop_cpasync(
 
         const int k_nxt = k0 + (STAGES - 1) * LRX_TK;
         if (k_nxt < hi) {
-            const int nxt = (STAGES == 3) ? (cur == 0 ? 2 : cur - 1) : (cur ^ 1);
+            const int nxt = (cur == 0) ? (STAGES - 1) : (cur - 1);
             issue_ab(nxt, k_nxt);
+            ++in_flight;
         }
 
 #pragma unroll
@@ -603,11 +618,7 @@ __device__ __forceinline__ void lrx_dmma_loop_cpasync(
                 cr, ci, As[cur], Bs[cur], kc, lrx_dmma_swiz_aos<T>(kc), row_base, col_base, g);
         }
 
-        if constexpr (STAGES == 3) {
-            cur = (cur == 2) ? 0 : (cur + 1);
-        } else {
-            cur ^= 1;
-        }
+        cur = (cur + 1 == STAGES) ? 0 : (cur + 1);
     }
 }
 
@@ -673,13 +684,17 @@ __device__ __forceinline__ void lrx_active_gemm_dmma(
 #endif
 #if LRX_MFMA
 #elif LRX_DMMA
-#define LRX_GEMM_BODY(T, CJ) (lrx_active_gemm_dmma<T, 64, 64, CJ>)
+#define LRX_GEMM_BODY(T, CJ) (lrx_active_gemm_dmma<T, LRX_TM, LRX_TN, CJ>)
 #else
 #define LRX_GEMM_BODY(T, CJ) lrx_active_gemm<T, CJ>
 #endif
 
 #if LRX_DMMA
+#if LRX_TM > 64 || LRX_TN > 64
+#define LRX_LAUNCH_BOUNDS_64 __launch_bounds__(LRX_NT, 1)
+#else
 #define LRX_LAUNCH_BOUNDS_64 __launch_bounds__(LRX_NT, 2)
+#endif
 #define LRX_LAUNCH_BOUNDS_32 __launch_bounds__(LRX_NT, 4)
 #else
 #define LRX_LAUNCH_BOUNDS_64 __launch_bounds__(LRX_NT)

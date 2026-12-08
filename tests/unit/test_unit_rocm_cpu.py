@@ -1275,6 +1275,533 @@ def test_mathdx_header_root_aliases_and_distinct_wheels(tmp_path, monkeypatch):
 
 
 # ==========================================================================
+# Builder 1: H100/GH200/Blackwell/ROCm portability & FFI GPU wiring tests
+# ==========================================================================
+
+
+def test_cmake_and_build_scripts_portability():
+    root = Path(__file__).parents[2]
+    cmake = (root / "src/ffi/cpp/CMakeLists.txt").read_text()
+    build_sh = (root / "src/ffi/cpp/build.sh").read_text()
+    select_sh = (root / "src/ffi/cpp/select_gpu.sh").read_text()
+
+    # A1: aarch64/x86_64 parameterization + CUDA >= 12.8 arch guard + CUDA 13 probe.
+    for token in ("CMAKE_SYSTEM_PROCESSOR", "Linux_aarch64", "sbsa-linux",
+                  "aarch64-linux-gnu", "CMAKE_CUDA_COMPILER_VERSION",
+                  'VERSION_GREATER_EQUAL "12.8"', "100-real;120",
+                  "/usr/local/cuda-13.*"):
+        assert token in cmake, f"missing {token!r} in CMakeLists.txt"
+    assert "sbsa-linux" in build_sh and "uname -m" in build_sh
+    assert "ROCR_VISIBLE_DEVICES" in select_sh and "HIP_VISIBLE_DEVICES" in select_sh
+
+    # Shell syntax checks.
+    for rel in ("src/ffi/cpp/build.sh", "src/ffi/cpp/select_gpu.sh"):
+        res = subprocess.run(["bash", "-n", str(root / rel)], capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+
+
+def test_select_gpu_sh_cuda_and_rocm_visibility():
+    root = Path(__file__).parents[2]
+    script = str(root / "src/ffi/cpp/select_gpu.sh")
+    base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+    # CUDA explicit list selects local rank index without leaking ROCm vars.
+    res = subprocess.run(
+        ["bash", script, "env"],
+        env={**base_env, "SLURM_LOCALID": "2", "CUDA_VISIBLE_DEVICES": "4,5,6,7"},
+        capture_output=True, text=True, check=True,
+    )
+    out = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+    assert out["CUDA_VISIBLE_DEVICES"] == "6"
+    assert "ROCR_VISIBLE_DEVICES" not in out
+
+    # ROCm: ROCR_VISIBLE_DEVICES exported and HIP_VISIBLE_DEVICES unset to avoid double filtering.
+    res = subprocess.run(
+        ["bash", script, "env"],
+        env={**base_env, "SLURM_LOCALID": "1",
+             "ROCR_VISIBLE_DEVICES": "2,3,4,5", "HIP_VISIBLE_DEVICES": "0,1"},
+        capture_output=True, text=True, check=True,
+    )
+    out = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+    assert out["ROCR_VISIBLE_DEVICES"] == "3"
+    assert "HIP_VISIBLE_DEVICES" not in out
+
+    # ROCm fallback when only HIP_VISIBLE_DEVICES is present.
+    res = subprocess.run(
+        ["bash", script, "env"],
+        env={**base_env, "SLURM_LOCALID": "1", "HIP_VISIBLE_DEVICES": "5,7"},
+        capture_output=True, text=True, check=True,
+    )
+    out = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+    assert out["HIP_VISIBLE_DEVICES"] == "7"
+    assert "ROCR_VISIBLE_DEVICES" not in out
+
+
+def test_dmma_sm_gating_and_hopper_sources():
+    root = Path(__file__).parents[2]
+    ag_host = (root / "src/ffi/cpp/active_gemm/active_gemm_device_ffi.cc").read_text()
+    ag_kern = (root / "src/ffi/cpp/active_gemm/active_gemm_kernel.h").read_text()
+    as_kern = (root / "src/ffi/cpp/active_subspace/active_dev_kernel.h").read_text()
+    kconv_outer = (root / "src/ffi/cpp/cufft/kconv_outer_cuda_ffi.cc").read_text()
+    mathdx_cc = (root / "src/ffi/cpp/cufft/kconv_mathdx_cuda_ffi.cc").read_text()
+
+    assert "sm == 80 || sm == 90" in ag_host
+    assert "gfx950" in ag_host
+    assert "tm = 128;" in ag_host and "for (int s = 6; s >= 4; --s)" in ag_host
+    assert "__CUDA_ARCH__ != 800 && __CUDA_ARCH__ != 900" in ag_kern
+    assert "STAGES >= 2 && STAGES <= 6" in ag_kern
+    assert "__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900" in as_kern
+    assert "has_full_rate_dmma" in kconv_outer
+    assert "__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900" in kconv_outer
+    assert "pair_smem_budget" in mathdx_cc and "plane_group_budget" in mathdx_cc
+
+
+def test_mathdx_version_floor_and_node_devices_detection(monkeypatch):
+    from ffi import fft
+    import lxkit
+    from lxkit import legs
+
+    assert fft.PAIR_MATHDX_WHEELS == ("25.6.0",)
+    assert fft._mathdx_wheel_supported("25.6.0")
+    assert fft._mathdx_wheel_supported("25.10.0")
+    assert fft._mathdx_wheel_supported("26.1.0")
+    assert not fft._mathdx_wheel_supported("25.5.0")
+    assert not fft._mathdx_wheel_supported("24.12.0")
+    assert not fft._mathdx_wheel_supported("not-a-version")
+
+    assert lxkit.LEGS["CUDA"].node_devices == 4
+    assert lxkit.detect_node_devices("CPU") == 1
+    for var in ("SLURM_GPUS_ON_NODE", "SLURM_GPUS_PER_NODE", "SLURM_JOB_GPUS", "SLURM_STEP_GPUS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SLURM_GPUS_ON_NODE", "8")
+    assert legs.detect_node_devices("CUDA") == 8
+    monkeypatch.delenv("SLURM_GPUS_ON_NODE")
+    monkeypatch.setenv("SLURM_GPUS_PER_NODE", "gpu:h100:8(x2)")
+    assert legs.detect_node_devices("CUDA") == 8
+    monkeypatch.delenv("SLURM_GPUS_PER_NODE")
+    # SLURM_JOB_GPUS / SLURM_STEP_GPUS are comma-separated ordinal lists, not counts.
+    monkeypatch.setenv("SLURM_JOB_GPUS", "0")
+    assert legs.detect_node_devices("CUDA") == 1
+    monkeypatch.setenv("SLURM_JOB_GPUS", "3")
+    assert legs.detect_node_devices("CUDA") == 1
+    monkeypatch.setenv("SLURM_JOB_GPUS", "0,1,2,3,4,5")
+    assert legs.detect_node_devices("CUDA") == 6
+    monkeypatch.delenv("SLURM_JOB_GPUS")
+    monkeypatch.setenv("SLURM_STEP_GPUS", "0,1,2,3")
+    assert legs.detect_node_devices("CUDA") == 4
+
+
+def test_cusolvermp_info_negative_agreement_and_ctx_cleanup_cpp(tmp_path):
+    """Compile and run C++ behavioral checks for B1 (info.h) and B3/B4 cleanup hooks."""
+    root = Path(__file__).parents[2]
+    stubs = tmp_path / "stubs"
+    (stubs / "nvtx3").mkdir(parents=True)
+    (stubs / "nvtx3" / "nvToolsExt.h").write_text(
+        "#pragma once\ninline void nvtxRangePushA(const char*) {}\ninline void nvtxRangePop() {}\n"
+    )
+    (stubs / "cuda_runtime.h").write_text(r"""
+#pragma once
+#include <cstddef>
+#include <cstring>
+using cudaError_t = int;
+using cudaStream_t = void*;
+using cudaEvent_t = void*;
+constexpr cudaError_t cudaSuccess = 0;
+constexpr cudaError_t cudaErrorMemoryAllocation = 2;
+constexpr unsigned int cudaStreamNonBlocking = 1;
+constexpr unsigned int cudaEventDisableTiming = 2;
+enum cudaMemcpyKind { cudaMemcpyHostToDevice = 1, cudaMemcpyDeviceToHost = 2, cudaMemcpyDeviceToDevice = 3 };
+enum cudaDeviceAttr { cudaDevAttrComputeCapabilityMajor = 75, cudaDevAttrComputeCapabilityMinor = 76 };
+inline const char* cudaGetErrorName(cudaError_t) { return "cudaSuccess"; }
+inline const char* cudaGetErrorString(cudaError_t) { return "ok"; }
+inline cudaError_t cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }
+inline cudaError_t cudaSetDevice(int) { return cudaSuccess; }
+inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr, int) { *v = 0; return cudaSuccess; }
+inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t*, unsigned int) { return cudaSuccess; }
+inline cudaError_t cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t, unsigned int = 0) { return cudaSuccess; }
+inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t*, unsigned int) { return cudaSuccess; }
+inline cudaError_t cudaEventDestroy(cudaEvent_t) { return cudaSuccess; }
+inline cudaError_t cudaEventRecord(cudaEvent_t, cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaEventSynchronize(cudaEvent_t) { return cudaSuccess; }
+inline cudaError_t cudaMalloc(void**, size_t) { return cudaSuccess; }
+inline cudaError_t cudaMallocHost(void**, size_t) { return cudaSuccess; }
+inline cudaError_t cudaFreeHost(void*) { return cudaSuccess; }
+inline cudaError_t cudaMemsetAsync(void*, int, size_t, cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaMemcpy(void* dst, const void* src, size_t n, cudaMemcpyKind) { std::memcpy(dst, src, n); return cudaSuccess; }
+inline cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind, cudaStream_t) {
+    std::memcpy(dst, src, n);
+    return cudaSuccess;
+}
+inline cudaError_t cudaMemcpy2DAsync(void*, size_t, const void*, size_t, size_t, size_t, cudaMemcpyKind, cudaStream_t) { return cudaSuccess; }
+inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
+""")
+    (stubs / "cublas_v2.h").write_text(r"""
+#pragma once
+#include "cuda_runtime.h"
+using cublasStatus_t = int;
+using cublasHandle_t = void*;
+constexpr cublasStatus_t CUBLAS_STATUS_SUCCESS = 0;
+enum cublasOperation_t { CUBLAS_OP_N = 0, CUBLAS_OP_T = 1 };
+enum cublasPointerMode_t { CUBLAS_POINTER_MODE_HOST = 0 };
+struct cuDoubleComplex { double x; double y; };
+inline cublasStatus_t cublasCreate(cublasHandle_t*) { return 0; }
+inline cublasStatus_t cublasSetStream(cublasHandle_t, cudaStream_t) { return 0; }
+inline cublasStatus_t cublasSetPointerMode(cublasHandle_t, cublasPointerMode_t) { return 0; }
+inline cublasStatus_t cublasDgeam(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, const double*, const double*, int, const double*, const double*, int, double*, int) { return 0; }
+inline cublasStatus_t cublasZgeam(cublasHandle_t, cublasOperation_t, cublasOperation_t, int, int, const cuDoubleComplex*, const cuDoubleComplex*, int, const cuDoubleComplex*, const cuDoubleComplex*, int, cuDoubleComplex*, int) { return 0; }
+""")
+    (stubs / "cublasmp.h").write_text(r"""
+#pragma once
+using cublasMpHandle_t = void*;
+using cublasMpGrid_t = void*;
+""")
+    (stubs / "nccl.h").write_text(r"""
+#pragma once
+#include "cuda_runtime.h"
+#include <algorithm>
+#include <vector>
+using ncclResult_t = int;
+using ncclComm_t = void*;
+constexpr ncclResult_t ncclSuccess = 0;
+enum ncclDataType_t { ncclInt32 = 2, ncclInt = 2 };
+enum ncclRedOp_t { ncclSum = 0, ncclMax = 2, ncclMin = 3 };
+inline const char* ncclGetErrorString(ncclResult_t) { return "ok"; }
+extern int g_allreduce_calls;
+extern std::vector<int> g_peer_values;
+inline ncclResult_t ncclAllReduce(const void* sendbuf, void* recvbuf, size_t count,
+                                  ncclDataType_t, ncclRedOp_t op, ncclComm_t, cudaStream_t) {
+    ++g_allreduce_calls;
+    const int* in = static_cast<const int*>(sendbuf);
+    int* out = static_cast<int*>(recvbuf);
+    for (size_t i = 0; i < count; ++i) {
+        int v = in[i];
+        if (i < g_peer_values.size()) {
+            v = (op == ncclMax) ? std::max(v, g_peer_values[i]) : std::min(v, g_peer_values[i]);
+        }
+        out[i] = v;
+    }
+    return ncclSuccess;
+}
+""")
+    (stubs / "cusolverMp.h").write_text(r"""
+#pragma once
+#include "nccl.h"
+using cusolverMpHandle_t = void*;
+using cusolverMpGrid_t = void*;
+""")
+    (stubs / "mpi.h").write_text("#pragma once\nusing MPI_Comm = int;\nconstexpr MPI_Comm MPI_COMM_NULL = 0;\n")
+
+    harness = tmp_path / "harness.cc"
+    harness.write_text(r"""
+#include <cassert>
+#include <string>
+#include <vector>
+#include "cusolvermp/info.h"
+#include "mesh/ctx.h"
+
+int g_allreduce_calls = 0;
+std::vector<int> g_peer_values;
+
+static int g_mesh_cleanups = 0;
+static void on_mesh_destroy(lorrax_ffi::mesh::MeshCtx*) { ++g_mesh_cleanups; }
+
+int main() {
+    using namespace lorrax_ffi::cusolvermp;
+    LorraxCusolverMpCtx ctx{};
+    int d_info[2] = {0, 0};
+    ctx.d_info = d_info;
+
+    // 1. Peer rank reports negative info = -3 while local rank has 0: must fail with argument 3 in 1 collective!
+    d_info[0] = 0;
+    g_peer_values = {-3, 3};
+    g_allreduce_calls = 0;
+    auto err = read_info(&ctx, "test_neg", "singular", 64, 32);
+    assert(err.failure() && g_allreduce_calls == 1);
+    assert(err.message().find("argument 3 is invalid") != std::string::npos);
+
+    // 2. Peer rank reports positive info = 7 while local has 0: must fail at index 7 in 1 collective.
+    d_info[0] = 0;
+    g_peer_values = {7, -7};
+    g_allreduce_calls = 0;
+    err = read_info(&ctx, "test_pos", "singular", 64, 32);
+    assert(err.failure() && g_allreduce_calls == 1);
+    assert(err.message().find("singular at index 7") != std::string::npos);
+
+    // 3. All-zero info succeeds in 1 collective.
+    d_info[0] = 0;
+    g_peer_values = {0, 0};
+    g_allreduce_calls = 0;
+    err = read_info(&ctx, "test_ok", "singular", 64, 32);
+    assert(err.success() && g_allreduce_calls == 1);
+
+    // 4. Batched read_infos_agreed: slot 0 ok (0), slot 1 peer negative (-4), slot 2 positive (5).
+    int batch_buf[6] = {0, 0, 0, 0, 0, 0};
+    g_peer_values = {0, -4, 5, 0, 4, -5};
+    g_allreduce_calls = 0;
+    std::vector<int> out;
+    err = read_infos_agreed(&ctx, batch_buf, 3, "test_batch", &out);
+    assert(err.success() && g_allreduce_calls == 1);
+    assert(out.size() == 3 && out[0] == 0 && out[1] == -4 && out[2] == 5);
+
+    // 5. info_error handles INT_MIN without signed overflow UB.
+    auto min_err = info_error(&ctx, "test_min", "singular", INT_MIN, 64, 32);
+    assert(min_err.failure());
+    assert(min_err.message().find("argument 2147483648 is invalid") != std::string::npos);
+
+    // 6. Mesh cleanup hooks execute on context teardown.
+    lorrax_ffi::mesh::register_mesh_cleanup_hook(on_mesh_destroy);
+    lorrax_ffi::mesh::MeshCtx mctx{};
+    lorrax_ffi::mesh::run_mesh_cleanup_hooks(&mctx);
+    assert(g_mesh_cleanups == 1);
+    return 0;
+}
+""")
+    exe = tmp_path / "harness"
+    comp = subprocess.run(
+        ["c++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-DLORRAX_FFI_CUDA=1",
+         "-isystem", jax.ffi.include_dir(), "-isystem", str(stubs),
+         f"-I{root / 'src/ffi/cpp'}", str(harness), "-o", str(exe)],
+        capture_output=True, text=True,
+    )
+    assert comp.returncode == 0, comp.stderr
+    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
+def test_lu_workspace_query_agrees_cap_and_restores_room(monkeypatch):
+    from distrib_la import _cusolvermp, workspace
+
+    posted = []
+    current_room = [0]
+    vendor_calls = []
+
+    def fake_current(side, cols):
+        return current_room[0]
+
+    def fake_post(n, nrhs, cap, *, mesh=None, room=None):
+        posted.append(cap)
+        current_room[0] = cap
+        return True
+
+    def fake_vendor(ctx, op, sizes, dtype_str):
+        vendor_calls.append((op, sizes, current_room[0]))
+        return 4096 + current_room[0], 256
+
+    monkeypatch.setattr(_cusolvermp, "get_or_init_context", lambda mesh, col_major=False: 777)
+    monkeypatch.setattr(_cusolvermp, "lu_layout", lambda n, px, py, room: (n, 32, 32))
+    monkeypatch.setattr(_cusolvermp, "rhs_layout", lambda nrhs, py, cyclic: (nrhs, 32))
+    monkeypatch.setattr(_cusolvermp, "current_getrs_room", fake_current)
+    monkeypatch.setattr(_cusolvermp, "post_getrs_room", fake_post)
+    monkeypatch.setattr(workspace, "_vendor_query_uncached", fake_vendor)
+
+    # Simulate multi-rank agreement lowering cap from 2048 -> 1024 and verifying cache agreement.
+    agree_calls = []
+
+    def fake_agree(v, *, tag="lu_query"):
+        agree_calls.append((tag, v))
+        if tag == "lu_post":
+            return v
+        return min(v, 1024) if v > 1 else v
+
+    monkeypatch.setattr(workspace, "_agree_min_int", fake_agree)
+    workspace._vendor_query.cache_clear()
+    try:
+        mesh = SimpleNamespace(shape={"x": 2, "y": 2})
+        # First query: cache miss -> posts agreed_cap=1024, queries, restores prev_room=0.
+        got1 = workspace.lu_workspace_query(mesh, 64, 16, np.complex128, 2048)
+        assert got1 == 4096 + 1024
+        assert posted == [1024, 0]
+        assert current_room[0] == 0
+        assert len(vendor_calls) == 1
+
+        # Second query with same agreed_cap: collective hit -> skips native query.
+        got2 = workspace.lu_workspace_query(mesh, 64, 16, np.complex128, 2048)
+        assert got2 == got1
+        assert len(vendor_calls) == 1
+
+        # Simulate another rank missing cache (agree_min returns 0 on hit flag): must re-enter query!
+        monkeypatch.setattr(
+            workspace, "_agree_min_int",
+            lambda v, *, tag="lu_query": v if tag == "lu_post" else (0 if v == 1 else min(v, 1024)),
+        )
+        got3 = workspace.lu_workspace_query(mesh, 64, 16, np.complex128, 2048)
+        assert got3 == got1
+        assert len(vendor_calls) == 2
+    finally:
+        workspace._vendor_query.cache_clear()
+
+
+def test_lu_workspace_query_lockstep_post_room_asymmetric_ranks(monkeypatch):
+    """Asymmetric per-rank initial rooms must still invoke post_getrs_room in lockstep."""
+    import threading
+    from distrib_la import _cusolvermp, workspace
+
+    tl = threading.local()
+    rank_rooms = {0: 7 << 30, 1: 5 << 30}
+    rank_posts = {0: [], 1: []}
+    barrier = threading.Barrier(2)
+    shared = []
+    shared_lock = threading.Lock()
+
+    def collective_min(v, *, tag="lu_query"):
+        assert int(v) >= 0, f"memory._agree forbids negative values: got {v!r} for {tag!r}"
+        with shared_lock:
+            shared.append(int(v))
+        barrier.wait()
+        with shared_lock:
+            ans = min(shared)
+        barrier.wait()
+        if tl.rank == 0:
+            with shared_lock:
+                shared.clear()
+        barrier.wait()
+        return ans
+
+    def fake_current(side, cols):
+        return rank_rooms[tl.rank]
+
+    def fake_post(n, nrhs, cap, *, mesh=None, room=None):
+        rank_posts[tl.rank].append(cap)
+        rank_rooms[tl.rank] = cap
+        return True
+
+    monkeypatch.setattr(_cusolvermp, "get_or_init_context", lambda mesh, col_major=False: 999)
+    monkeypatch.setattr(_cusolvermp, "lu_layout", lambda n, px, py, room: (n, 32, 32))
+    monkeypatch.setattr(_cusolvermp, "rhs_layout", lambda nrhs, py, cyclic: (nrhs, 32))
+    monkeypatch.setattr(_cusolvermp, "current_getrs_room", fake_current)
+    monkeypatch.setattr(_cusolvermp, "post_getrs_room", fake_post)
+    monkeypatch.setattr(workspace, "_vendor_query_uncached", lambda ctx, op, sizes, dt: (4096, 256))
+    monkeypatch.setattr(workspace, "_agree_min_int", collective_min)
+
+    errors = []
+    mesh = SimpleNamespace(shape={"x": 2, "y": 1})
+    workspace._vendor_query.cache_clear()
+    try:
+        def run_rank(r):
+            tl.rank = r
+            try:
+                got = workspace.lu_workspace_query(mesh, 64, 16, np.complex128, rank_rooms[r])
+                assert got == 4096
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=run_rank, args=(r,)) for r in (0, 1)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors
+        # Rank 0 had prev=7G != agreed=5G; Rank 1 had prev=5G == agreed=5G.
+        # BOTH ranks MUST call post_getrs_room twice so C++ lu::room_epoch stays identical!
+        assert len(rank_posts[0]) == len(rank_posts[1]) == 2
+        assert rank_posts[0] == [5 << 30, 7 << 30]
+        assert rank_posts[1] == [5 << 30, 5 << 30]
+        assert rank_rooms == {0: 7 << 30, 1: 5 << 30}
+    finally:
+        workspace._vendor_query.cache_clear()
+
+
+def test_plan_room_class_thread_isolation():
+    import importlib
+    import threading
+    plan_mod = importlib.import_module("distrib_la.plan")
+
+    cache = {}
+    errors = []
+
+    def worker(idx):
+        try:
+            for r in (100 + idx, 500 + idx):
+                def build(room=r):
+                    ok = plan_mod.room_test(lambda x: x >= 300, room)
+                    return ("big" if ok else "small", idx)
+                val = plan_mod.room_class(cache, ("k", idx), r, build)
+                assert val == ("big" if r >= 300 else "small", idx)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    assert not plan_mod._ROOM_TESTS
+
+
+def test_aot_memory_bounded_wrapper_cache_evicts_and_collects():
+    import gc
+    import weakref
+    from runtime import aot_memory
+
+    cache = aot_memory._BoundedWrapperCache(maxsize=4)
+    refs = []
+    targets = []
+    for i in range(10):
+        def make_closure(v=i):
+            return lambda x: x + v
+        fn = make_closure()
+        refs.append(weakref.ref(fn))
+
+        class Target:
+            pass
+
+        tgt = Target()
+        aot_memory._COMPILED_CACHE[tgt] = {"sig": i}
+        targets.append(weakref.ref(tgt))
+        cache.put((fn, ()), tgt)
+
+    assert len(cache) == 4
+    gc.collect()
+    # The first 6 closures & targets were evicted and garbage-collected (no strong-ref cycle!).
+    assert all(r() is None for r in refs[:6])
+    assert all(t() is None for t in targets[:6])
+    assert all(r() is not None for r in refs[6:])
+
+    # Concurrent-put race: existing key must keep the first winner, not overwrite it.
+    first_winner = object()
+    second_contender = object()
+    assert cache.put(("dup", ()), first_winner) is first_winner
+    assert cache.put(("dup", ()), second_contender) is first_winner
+    assert cache.get(("dup", ())) is first_winner
+
+    # Evicting / clearing non-weakrefable targets (e.g. ints) must never raise TypeError.
+    nw_cache = aot_memory._BoundedWrapperCache(maxsize=1)
+    nw_cache.put("a", 12345)
+    nw_cache.put("b", 67890)
+    nw_cache.clear()
+
+
+def test_local_device_ordinal_resolution(monkeypatch):
+    from ffi import fft
+    from runtime import xla_memory
+
+    # Uninitialized JAX fallback: reads CUDA_VISIBLE_DEVICES / SLURM_LOCALID cleanly.
+    monkeypatch.setattr(fft, "_cuda_local_hardware_id", lambda: None, raising=False)
+    for var in ("CUDA_VISIBLE_DEVICES", "SLURM_LOCALID", "LOCAL_RANK", "OMPI_COMM_WORLD_LOCAL_RANK"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+    assert fft._resolve_local_cuda_ordinal(None) == 0
+    assert xla_memory._resolve_local_device_ordinal(None, visible_envs=("CUDA_VISIBLE_DEVICES",)) == 0
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("SLURM_LOCALID", "2")
+    assert fft._resolve_local_cuda_ordinal(None) == 2
+    assert xla_memory._resolve_local_device_ordinal(None, visible_envs=("CUDA_VISIBLE_DEVICES",)) == 2
+
+    # Explicit ordinal is always honored verbatim.
+    assert fft._resolve_local_cuda_ordinal(1) == 1
+    assert xla_memory._resolve_local_device_ordinal(3, visible_envs=("CUDA_VISIBLE_DEVICES",)) == 3
+
+    # Initialized GPU backend device local_hardware_id takes precedence over env fallback.
+    monkeypatch.setattr(jax, "local_devices", lambda: [SimpleNamespace(platform="gpu", local_hardware_id=3)])
+    assert fft._resolve_local_cuda_ordinal(None) == 3
+    assert xla_memory._resolve_local_device_ordinal(None, visible_envs=("CUDA_VISIBLE_DEVICES",)) == 3
+
+
+# ==========================================================================
 # Subprocess / CLI entry points
 # ==========================================================================
 

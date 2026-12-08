@@ -55,9 +55,18 @@ namespace ffi = ::xla::ffi;
 static constexpr int kAxisMax = 40;        // cuFFTDx fp64 thread-FFT limit
 static constexpr int kRowsMax = 16;        // modes 0/1/6 (three banks per row)
 static constexpr int kThreads = 256;
-static constexpr long long kSmemBudget = 100 * 1024;
-// Mode 10 packs small planes into one block up to this much shared memory.
-static constexpr long long kPlaneGroupBytes = 64 * 1024;
+// Dynamic SMEM caps derived from live opt-in shared memory: preserve exact A100 behavior
+// at optin_smem <= 164 KiB (100 KiB pair budget, 64 KiB plane-group cap) while letting
+// Hopper (228 KiB opt-in) and future GPUs scale naturally.
+static constexpr long long kA100OptinSmem = 164 * 1024;
+static long long pair_smem_budget(long long optin_smem) {
+    if (optin_smem <= kA100OptinSmem) return std::min<long long>(100 * 1024, optin_smem);
+    return (optin_smem * 5) / 8;
+}
+static long long plane_group_budget(long long optin_smem) {
+    if (optin_smem <= kA100OptinSmem) return std::min<long long>(64 * 1024, optin_smem);
+    return (optin_smem * 2) / 5;
+}
 
 static bool log_enabled() {
     static const bool on = [] { return mklpin::debug_print_here(); }();
@@ -4676,7 +4685,7 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
         const long long rb_cap = std::min<long long>(kThreads, std::max<long long>(kRowsMax, (kThreads + lines - 1) / lines));
         const long long pair_stat = mode == 6 ? 16 : (mode == 1 ? 8 : 0);
         const long long pair_row = row_bytes + pair_stat;
-        const long long budget = std::min<long long>(kSmemBudget, eff_optin);
+        const long long budget = std::min<long long>(pair_smem_budget(smem_optin), eff_optin);
         rb = std::min<long long>(rb_cap, budget / pair_row);
         if (rb < 1) rb = std::min<long long>(rb_cap, eff_optin / pair_row);
         if (mode == 1 && ns > 1 && rb >= 1) {
@@ -4939,11 +4948,12 @@ static bool prepare_program(const DevProps& dp, int mode, int nkx, int nky, int 
     if (mode == 10) {
         row_bytes = 16LL * nkx * (nky | 1);
         auto stat = [&](long long pb) { return 5LL * nkx + 8 * pb + 16; };
+        const long long plane_grp = plane_group_budget(smem_optin);
         rb = row_bytes + stat(1) <= smem_optin
-            ? std::max(1LL, std::min(8LL, kPlaneGroupBytes / row_bytes)) : 0;
+            ? std::max(1LL, std::min(8LL, plane_grp / row_bytes)) : 0;
         const long long stage = 16LL * plane_rows * nky;
         if (rb >= 1 && stage > 0) {
-            long long pb = std::max(1LL, std::min(8LL, kPlaneGroupBytes / (row_bytes + stage)));
+            long long pb = std::max(1LL, std::min(8LL, plane_grp / (row_bytes + stage)));
             if (pb * (row_bytes + stage) + stat(pb) <= smem_optin) { rb = pb; plane_stage = stage; }
         }
         plane_static = stat(std::max(1LL, rb));
@@ -5256,20 +5266,6 @@ static int probe_toolchain(int dev, const char* mathdx_root, char* err_buf, int 
     if (cuda_inc.empty()) return set_err("CUDA toolkit headers for NVRTC: " + why);
     const std::string inc = std::string(mathdx_root) + "/include";
     if (!exists(inc + "/cufftdx.hpp")) return set_err("missing cufftdx.hpp under " + inc);
-    // Static SM support check in mathdx headers (tolerant fallback if header layout varies).
-    for (const char* rel : {"/cufftdx/operators/sm.hpp", "/commondx/operators/sm.hpp",
-                            "/cufftdx/detail/cufftdx_sm.hpp", "/commondx/detail/sm.hpp",
-                            "/cufftdx/traits/detail/description_traits.hpp"}) {
-        const std::string p = inc + rel;
-        if (!exists(p)) continue;
-        const std::string txt = rtc::read_file(p);
-        if (has_int_token(txt, 800) && has_int_token(txt, 860) && has_int_token(txt, 900) &&
-            !has_int_token(txt, sm)) {
-            return set_err("cuFFTDx header " + p + " does not list sm_" +
-                           std::to_string(dp.cc_major) + std::to_string(dp.cc_minor) +
-                           " (" + std::to_string(sm) + ")");
-        }
-    }
     CUcontext ctx = nullptr;
     CUresult cr = api.CtxGetCurrent(&ctx);
     if (cr != CUDA_SUCCESS || ctx == nullptr) {
@@ -5280,14 +5276,41 @@ static int probe_toolchain(int dev, const char* mathdx_root, char* err_buf, int 
         cr = api.CtxGetCurrent(&ctx);
         if (cr != CUDA_SUCCESS || ctx == nullptr) return set_err("cuCtxGetCurrent: " + err_string(cr));
     }
+    // Compile a real minimal <cufftdx.hpp> probe targeting LRX_SM via the full MathDx toolchain
+    // so header/CCCL/SM incompatibilities are caught without false positives or false negatives.
     rtc::Program prog;
-    prog.src = "extern \"C\" __global__ void _lrx_probe(){}\n";
+    prog.src =
+        "#include <cufftdx.hpp>\n"
+        "using _LrxProbeFft = decltype(cufftdx::Size<2>() + cufftdx::Precision<double>() +\n"
+        "    cufftdx::Type<cufftdx::fft_type::c2c>() +\n"
+        "    cufftdx::Direction<cufftdx::fft_direction::forward>() +\n"
+        "    cufftdx::Thread() + cufftdx::SM<LRX_SM>());\n"
+        "static_assert(_LrxProbeFft::storage_size >= 2, \"cufftdx probe\");\n"
+        "extern \"C\" __global__ void _lrx_probe(){}\n";
     prog.name = "lrx_probe.cu";
-    prog.defs = {"--gpu-architecture=sm_" + std::to_string(dp.cc_major) + std::to_string(dp.cc_minor)};
+    prog.defs = {"--std=c++17", "--device-as-default-execution-space",
+                 "--gpu-architecture=sm_" + std::to_string(dp.cc_major) + std::to_string(dp.cc_minor),
+                 "-DLRX_SM=" + std::to_string(sm)};
+    rtc::mathdx_toolchain(mathdx_root, cuda_inc, "cufftdx", &prog);
     prog.kernel = "_lrx_probe";
     rtc::Image img;
     std::string where, err;
-    if (!rtc::build(prog, "", "", "", &img, &where, &err)) return set_err(where + ": " + err);
+    if (!rtc::build(prog, "", "", "", &img, &where, &err)) {
+        for (const char* rel : {"/cufftdx/operators/sm.hpp", "/commondx/operators/sm.hpp",
+                                "/cufftdx/detail/cufftdx_sm.hpp", "/commondx/detail/sm.hpp",
+                                "/cufftdx/traits/detail/description_traits.hpp"}) {
+            const std::string p = inc + rel;
+            if (!exists(p)) continue;
+            const std::string txt = rtc::read_file(p);
+            if (has_int_token(txt, 800) && has_int_token(txt, 860) && has_int_token(txt, 900) &&
+                !has_int_token(txt, sm)) {
+                return set_err("cuFFTDx header " + p + " does not list sm_" +
+                               std::to_string(dp.cc_major) + std::to_string(dp.cc_minor) +
+                               " (" + std::to_string(sm) + "): " + where + ": " + err);
+            }
+        }
+        return set_err(where + ": " + err);
+    }
     return 0;
 }
 

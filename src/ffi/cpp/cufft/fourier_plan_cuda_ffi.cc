@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -84,6 +86,7 @@ struct Step {
 };
 
 struct Plan {
+    int dev = -1;
     int d = 0;
     int64_t batch = 1;
     int sign = -1;
@@ -97,34 +100,106 @@ struct Plan {
     int64_t buf_elems[2] = {0, 0};
     size_t max_work = 0;
     std::vector<void*> owned;
+    std::vector<std::vector<uint8_t>> host_staging;
+    std::mutex exec_mu;
+    cudaEvent_t upload_ev = nullptr;
+    cudaStream_t upload_stream = nullptr;
+    bool has_upload_ev = false;
+    bool upload_done = true;
+    cudaEvent_t last_use_ev = nullptr;
+    cudaStream_t last_use_stream = nullptr;
+    bool has_last_use = false;
 };
 
 static void free_plan(Plan& p) {
+    struct ScopedDevice {
+        int prev = -1;
+        bool switched = false;
+        explicit ScopedDevice(int target) {
+            if (target >= 0 && cudaGetDevice(&prev) == cudaSuccess && prev != target) {
+                if (cudaSetDevice(target) == cudaSuccess) switched = true;
+            }
+        }
+        ~ScopedDevice() {
+            if (switched) (void)cudaSetDevice(prev);
+        }
+    } dev_guard(p.dev);
+    if (p.has_last_use && p.last_use_ev != nullptr) {
+        (void)cudaEventSynchronize(p.last_use_ev);
+        p.has_last_use = false;
+    }
+    p.last_use_stream = nullptr;
+    if (!p.upload_done && p.has_upload_ev && p.upload_ev != nullptr) {
+        (void)cudaEventSynchronize(p.upload_ev);
+        p.upload_done = true;
+    }
+    if (p.last_use_ev != nullptr) {
+        (void)cudaEventDestroy(p.last_use_ev);
+        p.last_use_ev = nullptr;
+    }
+    if (p.upload_ev != nullptr) {
+        (void)cudaEventDestroy(p.upload_ev);
+        p.upload_ev = nullptr;
+        p.has_upload_ev = false;
+    }
     for (Step& st : p.steps) {
         if (st.kind == Step::kFft && st.fft != 0) cufftDestroy(st.fft);
     }
     for (void* ptr : p.owned) cudaFree(ptr);
     p.steps.clear();
     p.owned.clear();
+    p.host_staging.clear();
 }
 
 struct PlanEntry {
     fpc::PlanKey meta;
-    std::unique_ptr<Plan> plan;
+    std::shared_ptr<Plan> plan;
+    uint64_t lru_tick = 0;
 };
 
+static constexpr size_t kMaxPlans = 64;
 static std::mutex g_mu;
 static std::unordered_map<uint64_t, std::vector<PlanEntry>> g_plans;
+static uint64_t g_lru_tick = 0;
+static size_t g_plan_count = 0;
+
+static void evict_lru_locked(std::vector<std::shared_ptr<Plan>>* evicted) {
+    while (g_plan_count > kMaxPlans) {
+        auto best_bucket = g_plans.end();
+        size_t best_idx = 0;
+        uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+        for (auto it = g_plans.begin(); it != g_plans.end(); ++it) {
+            auto& vec = it->second;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                if (vec[i].plan.use_count() == 1 && vec[i].lru_tick < best_tick) {
+                    best_tick = vec[i].lru_tick;
+                    best_bucket = it;
+                    best_idx = i;
+                }
+            }
+        }
+        if (best_bucket == g_plans.end()) break;  // all cached plans are currently in flight
+        auto& vec = best_bucket->second;
+        evicted->push_back(std::move(vec[best_idx].plan));
+        vec.erase(vec.begin() + static_cast<std::ptrdiff_t>(best_idx));
+        if (vec.empty()) g_plans.erase(best_bucket);
+        --g_plan_count;
+    }
+}
 
 template <class T>
-static ffi::Error upload(Plan& p, const std::vector<T>& h, T** dptr) {
+static ffi::Error upload(Plan& p, const std::vector<T>& h, T** dptr, cudaStream_t stream) {
+    const size_t bytes = h.size() * sizeof(T);
     void* ptr = nullptr;
-    if (cudaMalloc(&ptr, h.size() * sizeof(T)) != cudaSuccess) return err("cudaMalloc");
-    if (cudaMemcpy(ptr, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (cudaMalloc(&ptr, bytes) != cudaSuccess) return err("cudaMalloc");
+    std::vector<uint8_t> staged(bytes);
+    if (bytes > 0) std::memcpy(staged.data(), h.data(), bytes);
+    if (cudaMemcpyAsync(ptr, staged.data(), bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
         cudaFree(ptr);
-        return err("cudaMemcpy");
+        return err("cudaMemcpyAsync");
     }
     p.owned.push_back(ptr);
+    p.host_staging.push_back(std::move(staged));
     *dptr = static_cast<T*>(ptr);
     return ffi::Error::Success();
 }
@@ -280,7 +355,7 @@ struct PreparedPair {
     rtc::Program prog;
     std::string dir, path, key_hex;
     PairKernel k;
-    int cc_major = 0, cc_minor = 0;
+    int cc_major = 0, cc_minor = 0, optin = 0;
     ffi::ErrorCode err_code = ffi::ErrorCode::kInternal;
     std::string err_why;
 };
@@ -294,12 +369,13 @@ static bool prepare_pair_program(int dev, int64_t n1, int64_t k1, int64_t n2, in
         out->err_why = std::move(msg);
         return false;
     };
-    int cc_major = 0, cc_minor = 0, sms = 0, smem_sm = 0, optin = 0;
+    int cc_major = 0, cc_minor = 0, sms = 0, smem_sm = 0, optin = 0, max_thr_sm = 0;
     if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
+        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&max_thr_sm, cudaDevAttrMaxThreadsPerMultiProcessor, dev) != cudaSuccess)
         return fail_prep("pair: cudaDeviceGetAttribute");
     if (!fpc::pair_fits_smem(n1, k1, n2, k2, optin))
         return fail_prep("pair: shape exceeds opt-in shared memory");
@@ -315,7 +391,7 @@ static bool prepare_pair_program(int dev, int64_t n1, int64_t k1, int64_t n2, in
     k.smem = int(fpc::pair_smem(n1, k1, n2, k2));
     const int64_t tile_min = std::min(n1 * k2, n1 * n2);
     k.threads = tile_min < 128 ? 32 : 128;
-    const int per_sm = std::max(1, std::min(smem_sm / (k.smem + 1024), 2048 / k.threads));
+    const int per_sm = std::max(1, std::min(smem_sm / (k.smem + 1024), max_thr_sm / k.threads));
     k.grid = sms * per_sm;
     rtc::Program& prog = out->prog;
     prog.src = kPairSrc;
@@ -345,6 +421,7 @@ static bool prepare_pair_program(int dev, int64_t n1, int64_t k1, int64_t n2, in
     out->k = k;
     out->cc_major = cc_major;
     out->cc_minor = cc_minor;
+    out->optin = optin;
     return true;
 }
 
@@ -369,7 +446,19 @@ static ffi::Error pair_kernel(int dev, int64_t n1, int64_t k1, int64_t n2, int64
     if (!rtc::build(prep.prog, prep.dir, prep.path, prep.key_hex, &img, &where, &e))
         return err("pair: " + where + ": " + e);
     k.fn = img.fn;
-    if (k.smem > 49152) {
+    int stat_smem = 0;
+    if (api.FuncGetAttribute != nullptr) {
+        const CUresult gr = api.FuncGetAttribute(&stat_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, k.fn);
+        if (gr != CUDA_SUCCESS) return err("pair: cuFuncGetAttribute: " + rtc::err_string(gr));
+        if (static_cast<int64_t>(stat_smem) + k.smem > prep.optin) {
+            std::ostringstream os;
+            os << "pair: total shared memory " << stat_smem << " (static) + " << k.smem
+               << " (dynamic) = " << (static_cast<int64_t>(stat_smem) + k.smem)
+               << " B exceeds opt-in limit " << prep.optin << " B";
+            return err(os.str());
+        }
+    }
+    if (static_cast<int64_t>(stat_smem) + k.smem > 49152) {
         const CUresult cr = api.FuncSetAttribute(k.fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, k.smem);
         if (cr != CUDA_SUCCESS) return err("pair: cuFuncSetAttribute: " + rtc::err_string(cr));
     }
@@ -389,7 +478,7 @@ static ffi::Error pair_kernel(int dev, int64_t n1, int64_t k1, int64_t n2, int64
 
 static ffi::Error build_plan(Plan& p, int dev, int64_t batch, const fpc::PlanAttrs& a, int sign,
                              const std::string& mathdx_root, const std::string& cubin_dir,
-                             bool has_pre_k) {
+                             bool has_pre_k, cudaStream_t stream) {
     int optin = 0;
     if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess)
         return err("cudaDeviceGetAttribute(max opt-in shared memory)");
@@ -399,6 +488,7 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, const fpc::PlanAtt
         return bad(bad_err);
 
     const int d = sched.d;
+    p.dev = dev;
     p.d = d;
     p.batch = batch;
     p.sign = sign;
@@ -410,9 +500,9 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, const fpc::PlanAtt
         p.kin[ax] = sched.kin[ax];
         p.kout[ax] = sched.kout[ax];
         if (!sched.in_pos[ax].empty())
-            if (auto e = upload(p, sched.in_pos[ax], &p.in_pos[ax]); e.failure()) return e;
+            if (auto e = upload(p, sched.in_pos[ax], &p.in_pos[ax], stream); e.failure()) return e;
         if (!sched.out_pos[ax].empty())
-            if (auto e = upload(p, sched.out_pos[ax], &p.out_pos[ax]); e.failure()) return e;
+            if (auto e = upload(p, sched.out_pos[ax], &p.out_pos[ax], stream); e.failure()) return e;
     }
 
     for (size_t si = 0; si < sched.steps.size(); ++si) {
@@ -437,7 +527,7 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, const fpc::PlanAtt
                 auto h = fourier_plan_common::fourier_matrix<cuDoubleComplex>(
                     a.n[ax], a.out_idx.ptr + sched.ooff[ax], a.kout[ax],
                     a.in_idx.ptr + sched.ioff[ax], a.kin[ax], sign, a.scale[ax]);
-                if (auto e = upload(p, h, ax == d - 2 ? &st.mat : &st.mat2); e.failure()) return e;
+                if (auto e = upload(p, h, ax == d - 2 ? &st.mat : &st.mat2, stream); e.failure()) return e;
             }
         } else if (ss.kind == fpc::SchedStep::kGemm) {
             st.kind = Step::kGemm;
@@ -445,7 +535,7 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, const fpc::PlanAtt
             auto h = fourier_plan_common::fourier_matrix<cuDoubleComplex>(
                 a.n[ss.axis], a.out_idx.ptr + sched.ooff[ss.axis], a.kout[ss.axis],
                 a.in_idx.ptr + sched.ioff[ss.axis], a.kin[ss.axis], sign, a.scale[ss.axis]);
-            if (auto e = upload(p, h, &st.mat); e.failure()) return e;
+            if (auto e = upload(p, h, &st.mat, stream); e.failure()) return e;
         } else if (ss.kind == fpc::SchedStep::kRemap) {
             st.kind = Step::kRemap;
             st.remap.d = d;
@@ -457,7 +547,7 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, const fpc::PlanAtt
                 st.remap.k_ax[ax] = ss.k_ax[ax];
                 if (!ss.maps[ax].empty()) {
                     int32_t* dm = nullptr;
-                    if (auto e = upload(p, ss.maps[ax], &dm); e.failure()) return e;
+                    if (auto e = upload(p, ss.maps[ax], &dm, stream); e.failure()) return e;
                     st.remap.map[ax] = dm;
                 }
             }
@@ -467,7 +557,10 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, const fpc::PlanAtt
             if (g.box > 1) {
                 cufftHandle h;
                 if (cufftCreate(&h) != CUFFT_SUCCESS) return err("cufftCreate");
-                if (cufftSetAutoAllocation(h, 0) != CUFFT_SUCCESS) return err("cufftSetAutoAllocation");
+                if (cufftSetAutoAllocation(h, 0) != CUFFT_SUCCESS) {
+                    cufftDestroy(h);
+                    return err("cufftSetAutoAllocation");
+                }
                 int nn[3] = {g.nn[0], g.nn[1], g.nn[2]};
                 size_t work = 0;
                 const cufftResult r = cufftMakePlanMany(
@@ -484,6 +577,17 @@ static ffi::Error build_plan(Plan& p, int dev, int64_t batch, const fpc::PlanAtt
             }
         }
         p.steps.push_back(st);
+    }
+    if (cudaEventCreateWithFlags(&p.last_use_ev, cudaEventDisableTiming) != cudaSuccess)
+        return err("cudaEventCreateWithFlags(last_use)");
+    if (!p.host_staging.empty()) {
+        if (cudaEventCreateWithFlags(&p.upload_ev, cudaEventDisableTiming) != cudaSuccess)
+            return err("cudaEventCreateWithFlags(upload)");
+        if (cudaEventRecord(p.upload_ev, stream) != cudaSuccess)
+            return err("cudaEventRecord(upload)");
+        p.upload_stream = stream;
+        p.has_upload_ev = true;
+        p.upload_done = false;
     }
     return ffi::Error::Success();
 }
@@ -520,40 +624,68 @@ static ffi::Error run_impl(cudaStream_t stream, ffi::ScratchAllocator scratch, f
     std::string key_extra0(mathdx_root);
     if (want_pair_pre_k) key_extra0 += "#pk";
     const uint64_t hash = fpc::plan_hash(dev, batch, a, sign, key_extra0, cubin_dir);
-    Plan* p = nullptr;
+    std::shared_ptr<Plan> p;
     {
         std::lock_guard<std::mutex> lock(g_mu);
-        auto& bucket = g_plans[hash];
-        for (const auto& entry : bucket) {
-            if (entry.meta.matches(dev, batch, a, sign, key_extra0, cubin_dir)) {
-                p = entry.plan.get();
-                break;
+        auto it = g_plans.find(hash);
+        if (it != g_plans.end()) {
+            for (auto& entry : it->second) {
+                if (entry.meta.matches(dev, batch, a, sign, key_extra0, cubin_dir)) {
+                    entry.lru_tick = ++g_lru_tick;
+                    p = entry.plan;
+                    break;
+                }
             }
         }
     }
-    if (p == nullptr) {
+    if (!p) {
         // Release g_mu across build_plan (which may invoke an 8-13s cold NVRTC compile).
-        auto np = std::make_unique<Plan>();
+        auto np = std::make_shared<Plan>();
         if (auto e = build_plan(*np, dev, batch, a, int(sign),
-                                std::string(mathdx_root), std::string(cubin_dir), want_pair_pre_k);
+                                std::string(mathdx_root), std::string(cubin_dir),
+                                want_pair_pre_k, stream);
             e.failure()) {
+            if (!np->owned.empty() || !np->host_staging.empty()) (void)cudaStreamSynchronize(stream);
             free_plan(*np);
             return e;
         }
-        std::lock_guard<std::mutex> lock(g_mu);
-        auto& bucket = g_plans[hash];
-        for (const auto& entry : bucket) {
-            if (entry.meta.matches(dev, batch, a, sign, key_extra0, cubin_dir)) {
-                p = entry.plan.get();
-                break;
+        std::vector<std::shared_ptr<Plan>> to_free;
+        {
+            std::lock_guard<std::mutex> lock(g_mu);
+            auto& bucket = g_plans[hash];
+            for (auto& entry : bucket) {
+                if (entry.meta.matches(dev, batch, a, sign, key_extra0, cubin_dir)) {
+                    entry.lru_tick = ++g_lru_tick;
+                    p = entry.plan;
+                    break;
+                }
+            }
+            if (!p) {
+                p = np;
+                bucket.push_back(PlanEntry{fpc::PlanKey::from(dev, batch, a, sign, key_extra0, cubin_dir),
+                                           std::move(np), ++g_lru_tick});
+                ++g_plan_count;
+                evict_lru_locked(&to_free);
+            } else {
+                to_free.push_back(std::move(np));
             }
         }
-        if (p == nullptr) {
-            p = np.get();
-            bucket.push_back(PlanEntry{fpc::PlanKey::from(dev, batch, a, sign, key_extra0, cubin_dir),
-                                       std::move(np)});
-        } else {
-            free_plan(*np);
+        for (auto& ev : to_free) free_plan(*ev);
+    }
+    {
+        std::lock_guard<std::mutex> elk(p->exec_mu);
+        if (!p->upload_done && p->has_upload_ev) {
+            const cudaError_t qst = cudaEventQuery(p->upload_ev);
+            if (qst == cudaSuccess) {
+                p->upload_done = true;
+                p->host_staging.clear();
+            } else if (qst == cudaErrorNotReady) {
+                if (stream != p->upload_stream &&
+                    cudaStreamWaitEvent(stream, p->upload_ev, 0) != cudaSuccess)
+                    return err("cudaStreamWaitEvent(upload)");
+            } else {
+                return err(std::string("cudaEventQuery(upload): ") + cudaGetErrorString(qst));
+            }
         }
     }
 
@@ -594,139 +726,154 @@ static ffi::Error run_impl(cudaStream_t stream, ffi::ScratchAllocator scratch, f
                             p->steps.back().kind == Step::kRemap &&
                             !(fuse_pre && p->steps.size() == 1));
 
-    const void* src = x.untyped_data();
-    if (ph.pre_k != nullptr && !fuse_pre && !pre_before_fft && !p->steps.empty()) {
-        const size_t in_bytes = size_t(batch) * size_t(prod(p->kin, d)) * sizeof(cuDoubleComplex);
-        auto sp = scratch.Allocate(in_bytes);
-        if (!sp.has_value()) return err("scratch allocation (pre-phase)");
-        launch_remap_phase(src, *sp, fpc::make_id_remap(d, batch, p->kin), 1.0, 0.0,
-                           ph.pre_k, ph.pre_stride, p->inv_n[0], p->inv_n[1], p->inv_n[2],
-                           p->in_pos[0], p->in_pos[1], p->in_pos[2], stream);
-        if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (pre-phase)");
-        src = *sp;
-    }
-
-    for (size_t i = 0; i < p->steps.size(); ++i) {
-        Step& st = p->steps[i];
-        const bool last = (i + 1 == p->steps.size());
-        void* dst = (st.dst_slot < 0) ? y->untyped_data() : buf[st.dst_slot];
-        if (st.kind == Step::kGemm) {
-            const fpc::GemmDims g = fpc::gemm_dims(d, batch, st.in_ext, st.out_ext, st.axis);
-            if (!fits_int({g.L, g.R, g.K, g.Np})) {
-                std::ostringstream os;
-                os << "GATE fourier-plan-int32: the GEMM on axis " << st.axis << " has (L, K, N', R) = ("
-                   << g.L << ", " << g.K << ", " << g.Np << ", " << g.R
-                   << "); want each <= 2^31-1 (cuBLAS sizes are int); fix: split the batch";
-                return bad(os.str());
-            }
-            const cuDoubleComplex alpha = make_cuDoubleComplex(st.sr, st.si);
-            const cuDoubleComplex beta = make_cuDoubleComplex(0.0, 0.0);
-            const auto* X = static_cast<const cuDoubleComplex*>(src);
-            auto* Y = static_cast<cuDoubleComplex*>(dst);
-            cublasStatus_t s = (g.R == 1)
-                ? cublasZgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, int(g.Np), int(g.L), int(g.K),
-                              &alpha, st.mat, int(g.K), X, int(g.K), &beta, Y, int(g.Np))
-                : cublasZgemmStridedBatched(hb, CUBLAS_OP_N, CUBLAS_OP_N, int(g.R), int(g.Np), int(g.K),
-                                            &alpha, X, int(g.R), g.K * g.R, st.mat, int(g.K), 0,
-                                            &beta, Y, int(g.R), g.Np * g.R, int(g.L));
-            if (s != CUBLAS_STATUS_SUCCESS)
-                return err("cuBLAS failed (" + std::to_string(int(s)) + ") on axis " + std::to_string(st.axis));
-        } else if (st.kind == Step::kPair) {
-            long long planes = batch;
-            for (int b = 0; b < d - 2; ++b) planes *= st.in_ext[b];
-            const void* X = src;
-            void* Y = dst;
-            double ar = st.sr, ai = st.si;
-            const unsigned grid = unsigned(std::min<long long>(planes, st.grid));
-            CUresult cr = CUDA_SUCCESS;
-            if (st.has_pre_k) {
-                const double* pre_k_ptr = (i == 0 && fuse_pre) ? ph.pre_k : nullptr;
-                long long pre_stride = (i == 0 && fuse_pre) ? ph.pre_stride : 1LL;
-                int d_axes = d;
-                long long i0_ext = (d == 3) ? st.in_ext[0] : 1LL;
-                double inv0 = (d == 3) ? p->inv_n[0] : 1.0;
-                double inv1 = (d == 3) ? p->inv_n[1] : p->inv_n[0];
-                double inv2 = (d == 3) ? p->inv_n[2] : p->inv_n[1];
-                const int32_t* p0 = (d == 3) ? p->in_pos[0] : nullptr;
-                const int32_t* p1 = (d == 3) ? p->in_pos[1] : p->in_pos[0];
-                const int32_t* p2 = (d == 3) ? p->in_pos[2] : p->in_pos[1];
-                void* args[] = {&X, &Y, &st.mat, &st.mat2, &planes, &ar, &ai,
-                                &pre_k_ptr, &pre_stride, &d_axes, &i0_ext,
-                                &inv0, &inv1, &inv2, &p0, &p1, &p2};
-                cr = rtc::driver_api().LaunchKernel(
-                    st.fn, grid, 1, 1, unsigned(st.threads), 1, 1, unsigned(st.smem),
-                    reinterpret_cast<CUstream>(stream), args, nullptr);
-            } else {
-                void* args[] = {&X, &Y, &st.mat, &st.mat2, &planes, &ar, &ai};
-                cr = rtc::driver_api().LaunchKernel(
-                    st.fn, grid, 1, 1, unsigned(st.threads), 1, 1, unsigned(st.smem),
-                    reinterpret_cast<CUstream>(stream), args, nullptr);
-            }
-            if (cr != CUDA_SUCCESS) return err("pair launch: " + rtc::err_string(cr));
-        } else if (st.kind == Step::kRemap) {
-            if (i == 0 && fuse_pre) {
-                double inv_p[3] = {1.0, 1.0, 1.0};
-                const int32_t* pm[3] = {nullptr, nullptr, nullptr};
-                for (int ax = 0; ax < d; ++ax) {
-                    const int lax = st.remap.k_ax[ax];
-                    inv_p[ax] = p->inv_n[lax];
-                    pm[ax] = st.remap.map[ax] ? nullptr : p->in_pos[lax];
-                }
-                launch_remap_phase(src, dst, st.remap, st.sr, st.si, ph.pre_k, ph.pre_stride,
-                                   inv_p[0], inv_p[1], inv_p[2], pm[0], pm[1], pm[2], stream);
-            } else if (last && fuse_post) {
-                launch_remap_phase(src, dst, st.remap, st.sr, st.si, ph.post_k, ph.post_stride,
-                                   p->inv_n[0], p->inv_n[1], p->inv_n[2],
-                                   p->out_pos[0], p->out_pos[1], p->out_pos[2], stream);
-            } else {
-                launch_remap(src, dst, st.remap, st.sr, st.si, stream);
-            }
-        } else {
-            if (i == 0 && pre_before_fft) {
-                launch_remap_phase(src, dst, fpc::make_id_remap(d, batch, p->kin), 1.0, 0.0,
-                                   ph.pre_k, ph.pre_stride, p->inv_n[0], p->inv_n[1], p->inv_n[2],
-                                   p->in_pos[0], p->in_pos[1], p->in_pos[2], stream);
-                if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (pre-phase)");
-                src = dst;
-            }
-            if (st.fft == 0) {
-                if (src != dst &&
-                    cudaMemcpyAsync(dst, src, size_t(batch) * prod(st.in_ext, d) * sizeof(cuDoubleComplex),
-                                    cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
-                    return err("cudaMemcpyAsync");
-            } else {
-                const auto dir = p->sign < 0 ? CUFFT_FORWARD : CUFFT_INVERSE;
-                if (cufftSetStream(st.fft, stream) != CUFFT_SUCCESS) return err("cufftSetStream");
-                if (st.work > 0 && cufftSetWorkArea(st.fft, work) != CUFFT_SUCCESS) return err("cufftSetWorkArea");
-                auto* in = const_cast<cufftDoubleComplex*>(static_cast<const cufftDoubleComplex*>(src));
-                auto* out = static_cast<cufftDoubleComplex*>(dst);
-                for (int64_t l = 0; l < st.loops; ++l)
-                    if (cufftExecZ2Z(st.fft, in + l * st.loop_stride, out + l * st.loop_stride, dir) != CUFFT_SUCCESS)
-                        return err("cufftExecZ2Z");
-            }
-        }
-        if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch");
-        src = dst;
-    }
-    if (p->steps.empty()) {
-        if (ph.pre_k != nullptr) {
-            launch_remap_phase(x.untyped_data(), y->untyped_data(), fpc::make_id_remap(d, batch, p->kin),
-                               1.0, 0.0, ph.pre_k, ph.pre_stride, p->inv_n[0], p->inv_n[1], p->inv_n[2],
+    auto execute = [&]() -> ffi::Error {
+        const void* src = x.untyped_data();
+        if (ph.pre_k != nullptr && !fuse_pre && !pre_before_fft && !p->steps.empty()) {
+            const size_t in_bytes = size_t(batch) * size_t(prod(p->kin, d)) * sizeof(cuDoubleComplex);
+            auto sp = scratch.Allocate(in_bytes);
+            if (!sp.has_value()) return err("scratch allocation (pre-phase)");
+            launch_remap_phase(src, *sp, fpc::make_id_remap(d, batch, p->kin), 1.0, 0.0,
+                               ph.pre_k, ph.pre_stride, p->inv_n[0], p->inv_n[1], p->inv_n[2],
                                p->in_pos[0], p->in_pos[1], p->in_pos[2], stream);
             if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (pre-phase)");
-        } else if (cudaMemcpyAsync(y->untyped_data(), x.untyped_data(),
-                                   size_t(batch) * prod(a.kin.ptr, d) * sizeof(cuDoubleComplex),
-                                   cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
-            return err("cudaMemcpyAsync");
+            src = *sp;
+        }
+
+        for (size_t i = 0; i < p->steps.size(); ++i) {
+            Step& st = p->steps[i];
+            const bool last = (i + 1 == p->steps.size());
+            void* dst = (st.dst_slot < 0) ? y->untyped_data() : buf[st.dst_slot];
+            if (st.kind == Step::kGemm) {
+                const fpc::GemmDims g = fpc::gemm_dims(d, batch, st.in_ext, st.out_ext, st.axis);
+                if (!fits_int({g.L, g.R, g.K, g.Np})) {
+                    std::ostringstream os;
+                    os << "GATE fourier-plan-int32: the GEMM on axis " << st.axis << " has (L, K, N', R) = ("
+                       << g.L << ", " << g.K << ", " << g.Np << ", " << g.R
+                       << "); want each <= 2^31-1 (cuBLAS sizes are int); fix: split the batch";
+                    return bad(os.str());
+                }
+                const cuDoubleComplex alpha = make_cuDoubleComplex(st.sr, st.si);
+                const cuDoubleComplex beta = make_cuDoubleComplex(0.0, 0.0);
+                const auto* X = static_cast<const cuDoubleComplex*>(src);
+                auto* Y = static_cast<cuDoubleComplex*>(dst);
+                cublasStatus_t s = (g.R == 1)
+                    ? cublasZgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, int(g.Np), int(g.L), int(g.K),
+                                  &alpha, st.mat, int(g.K), X, int(g.K), &beta, Y, int(g.Np))
+                    : cublasZgemmStridedBatched(hb, CUBLAS_OP_N, CUBLAS_OP_N, int(g.R), int(g.Np), int(g.K),
+                                                &alpha, X, int(g.R), g.K * g.R, st.mat, int(g.K), 0,
+                                                &beta, Y, int(g.R), g.Np * g.R, int(g.L));
+                if (s != CUBLAS_STATUS_SUCCESS)
+                    return err("cuBLAS failed (" + std::to_string(int(s)) + ") on axis " + std::to_string(st.axis));
+            } else if (st.kind == Step::kPair) {
+                long long planes = batch;
+                for (int b = 0; b < d - 2; ++b) planes *= st.in_ext[b];
+                const void* X = src;
+                void* Y = dst;
+                double ar = st.sr, ai = st.si;
+                const unsigned grid = unsigned(std::min<long long>(planes, st.grid));
+                CUresult cr = CUDA_SUCCESS;
+                if (st.has_pre_k) {
+                    const double* pre_k_ptr = (i == 0 && fuse_pre) ? ph.pre_k : nullptr;
+                    long long pre_stride = (i == 0 && fuse_pre) ? ph.pre_stride : 1LL;
+                    int d_axes = d;
+                    long long i0_ext = (d == 3) ? st.in_ext[0] : 1LL;
+                    double inv0 = (d == 3) ? p->inv_n[0] : 1.0;
+                    double inv1 = (d == 3) ? p->inv_n[1] : p->inv_n[0];
+                    double inv2 = (d == 3) ? p->inv_n[2] : p->inv_n[1];
+                    const int32_t* p0 = (d == 3) ? p->in_pos[0] : nullptr;
+                    const int32_t* p1 = (d == 3) ? p->in_pos[1] : p->in_pos[0];
+                    const int32_t* p2 = (d == 3) ? p->in_pos[2] : p->in_pos[1];
+                    void* args[] = {&X, &Y, &st.mat, &st.mat2, &planes, &ar, &ai,
+                                    &pre_k_ptr, &pre_stride, &d_axes, &i0_ext,
+                                    &inv0, &inv1, &inv2, &p0, &p1, &p2};
+                    cr = rtc::driver_api().LaunchKernel(
+                        st.fn, grid, 1, 1, unsigned(st.threads), 1, 1, unsigned(st.smem),
+                        reinterpret_cast<CUstream>(stream), args, nullptr);
+                } else {
+                    void* args[] = {&X, &Y, &st.mat, &st.mat2, &planes, &ar, &ai};
+                    cr = rtc::driver_api().LaunchKernel(
+                        st.fn, grid, 1, 1, unsigned(st.threads), 1, 1, unsigned(st.smem),
+                        reinterpret_cast<CUstream>(stream), args, nullptr);
+                }
+                if (cr != CUDA_SUCCESS) return err("pair launch: " + rtc::err_string(cr));
+            } else if (st.kind == Step::kRemap) {
+                if (i == 0 && fuse_pre) {
+                    double inv_p[3] = {1.0, 1.0, 1.0};
+                    const int32_t* pm[3] = {nullptr, nullptr, nullptr};
+                    for (int ax = 0; ax < d; ++ax) {
+                        const int lax = st.remap.k_ax[ax];
+                        inv_p[ax] = p->inv_n[lax];
+                        pm[ax] = st.remap.map[ax] ? nullptr : p->in_pos[lax];
+                    }
+                    launch_remap_phase(src, dst, st.remap, st.sr, st.si, ph.pre_k, ph.pre_stride,
+                                       inv_p[0], inv_p[1], inv_p[2], pm[0], pm[1], pm[2], stream);
+                } else if (last && fuse_post) {
+                    launch_remap_phase(src, dst, st.remap, st.sr, st.si, ph.post_k, ph.post_stride,
+                                       p->inv_n[0], p->inv_n[1], p->inv_n[2],
+                                       p->out_pos[0], p->out_pos[1], p->out_pos[2], stream);
+                } else {
+                    launch_remap(src, dst, st.remap, st.sr, st.si, stream);
+                }
+            } else {
+                if (i == 0 && pre_before_fft) {
+                    launch_remap_phase(src, dst, fpc::make_id_remap(d, batch, p->kin), 1.0, 0.0,
+                                       ph.pre_k, ph.pre_stride, p->inv_n[0], p->inv_n[1], p->inv_n[2],
+                                       p->in_pos[0], p->in_pos[1], p->in_pos[2], stream);
+                    if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (pre-phase)");
+                    src = dst;
+                }
+                if (st.fft == 0) {
+                    if (src != dst &&
+                        cudaMemcpyAsync(dst, src, size_t(batch) * prod(st.in_ext, d) * sizeof(cuDoubleComplex),
+                                        cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+                        return err("cudaMemcpyAsync");
+                } else {
+                    const auto dir = p->sign < 0 ? CUFFT_FORWARD : CUFFT_INVERSE;
+                    std::lock_guard<std::mutex> elk(p->exec_mu);
+                    if (cufftSetStream(st.fft, stream) != CUFFT_SUCCESS) return err("cufftSetStream");
+                    if (st.work > 0 && cufftSetWorkArea(st.fft, work) != CUFFT_SUCCESS) return err("cufftSetWorkArea");
+                    auto* in = const_cast<cufftDoubleComplex*>(static_cast<const cufftDoubleComplex*>(src));
+                    auto* out = static_cast<cufftDoubleComplex*>(dst);
+                    for (int64_t l = 0; l < st.loops; ++l)
+                        if (cufftExecZ2Z(st.fft, in + l * st.loop_stride, out + l * st.loop_stride, dir) != CUFFT_SUCCESS)
+                            return err("cufftExecZ2Z");
+                }
+            }
+            if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch");
+            src = dst;
+        }
+        if (p->steps.empty()) {
+            if (ph.pre_k != nullptr) {
+                launch_remap_phase(x.untyped_data(), y->untyped_data(), fpc::make_id_remap(d, batch, p->kin),
+                                   1.0, 0.0, ph.pre_k, ph.pre_stride, p->inv_n[0], p->inv_n[1], p->inv_n[2],
+                                   p->in_pos[0], p->in_pos[1], p->in_pos[2], stream);
+                if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (pre-phase)");
+            } else if (cudaMemcpyAsync(y->untyped_data(), x.untyped_data(),
+                                       size_t(batch) * prod(a.kin.ptr, d) * sizeof(cuDoubleComplex),
+                                       cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                return err("cudaMemcpyAsync");
+            }
+        }
+        if (ph.post_k != nullptr && !fuse_post) {
+            launch_remap_phase(y->untyped_data(), y->untyped_data(), fpc::make_id_remap(d, batch, p->kout),
+                               1.0, 0.0, ph.post_k, ph.post_stride, p->inv_n[0], p->inv_n[1], p->inv_n[2],
+                               p->out_pos[0], p->out_pos[1], p->out_pos[2], stream);
+            if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (post-phase)");
+        }
+        return ffi::Error::Success();
+    };
+    ffi::Error result = execute();
+    if (p->last_use_ev != nullptr) {
+        std::lock_guard<std::mutex> elk(p->exec_mu);
+        if (p->has_last_use && p->last_use_stream != stream) {
+            (void)cudaStreamWaitEvent(stream, p->last_use_ev, 0);
+        }
+        if (cudaEventRecord(p->last_use_ev, stream) == cudaSuccess) {
+            p->has_last_use = true;
+            p->last_use_stream = stream;
         }
     }
-    if (ph.post_k != nullptr && !fuse_post) {
-        launch_remap_phase(y->untyped_data(), y->untyped_data(), fpc::make_id_remap(d, batch, p->kout),
-                           1.0, 0.0, ph.post_k, ph.post_stride, p->inv_n[0], p->inv_n[1], p->inv_n[2],
-                           p->out_pos[0], p->out_pos[1], p->out_pos[2], stream);
-        if (cudaPeekAtLastError() != cudaSuccess) return err("kernel launch (post-phase)");
-    }
-    return ffi::Error::Success();
+    return result;
 }
 
 static ffi::Error run(cudaStream_t stream, ffi::ScratchAllocator scratch, ffi::AnyBuffer x,

@@ -39,18 +39,18 @@ namespace mp = lorrax_ffi::cusolvermp::mp;
 using lorrax_ffi::cusolvermp::LorraxCusolverMpCtx;
 using lorrax_ffi::cusolvermp::RhsChunk;
 using lorrax_ffi::cusolvermp::RhsChunkCache;
-using lorrax_ffi::cusolvermp::acquire_device_workspace;
-using lorrax_ffi::cusolvermp::acquire_device_workspace_and_infos;
+using lorrax_ffi::cusolvermp::acquire_device_workspace_locked;
+using lorrax_ffi::cusolvermp::acquire_device_workspace_and_infos_locked;
 using lorrax_ffi::cusolvermp::agree;
 using lorrax_ffi::cusolvermp::align256;
-using lorrax_ffi::cusolvermp::align64;
 using lorrax_ffi::cusolvermp::cross_stream_wait_pooled;
 using lorrax_ffi::cusolvermp::dispatch_f64_c128;
-using lorrax_ffi::cusolvermp::ensure_host_workspace;
+using lorrax_ffi::cusolvermp::ensure_host_workspace_locked;
 using lorrax_ffi::cusolvermp::ensure_local_blas;
 using lorrax_ffi::cusolvermp::info_error;
 using lorrax_ffi::cusolvermp::kRhsChunkDefaultCap;
 using lorrax_ffi::cusolvermp::read_infos_agreed;
+using lorrax_ffi::cusolvermp::register_ctx_cleanup_hook;
 using lorrax_ffi::cusolvermp::resolve_ctx;
 using lorrax_ffi::cusolvermp::select_rhs_chunk;
 using lorrax_ffi::cusolvermp::transpose_tile;
@@ -82,24 +82,50 @@ struct LuPlan {
     uint64_t agreed_cap = 0;
 };
 
+using LuPlanKey = std::tuple<const void*, int, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>;
 static std::mutex plan_mu;
+static std::map<LuPlanKey, LuPlan> lu_plans;
+
+static void purge_lu_plans_for_ctx(LorraxCusolverMpCtx* ctx) {
+    std::lock_guard<std::mutex> lock(plan_mu);
+    for (auto it = lu_plans.begin(); it != lu_plans.end(); ) {
+        if (std::get<0>(it->first) == static_cast<const void*>(ctx)) {
+            LuPlan& p = it->second;
+            for (auto& kv : p.rhs_chunks.chunks) {
+                if (kv.second.descB) {
+                    cusolverMpDestroyMatrixDesc(kv.second.descB);
+                    kv.second.descB = nullptr;
+                }
+            }
+            if (p.descA) { cusolverMpDestroyMatrixDesc(p.descA); p.descA = nullptr; }
+            if (p.d_agree) { (void)cudaFree(p.d_agree); p.d_agree = nullptr; }
+            it = lu_plans.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 template <typename T>
 static ffi::Error lu_plan(LorraxCusolverMpCtx* ctx, int64_t n, int64_t nrhs, int64_t mb_a,
                           int64_t nb_a, int64_t mb_b, int64_t nb_b, bool getrf, bool getrs,
                           T* d_A, int64_t* d_ipiv, LuPlan** out) {
-    using Key = std::tuple<const void*, int, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>;
-    static std::map<Key, LuPlan> plans;
+    static std::once_flag reg_flag;
+    std::call_once(reg_flag, [] { register_ctx_cleanup_hook(&purge_lu_plans_for_ctx); });
     std::lock_guard<std::mutex> lock(plan_mu);
-    LuPlan& p = plans[Key{ctx, int(mp::CudaDataTypeOf<T>::value), n, getrs ? nrhs : 0, mb_a, nb_a,
-                          getrs ? mb_b : 0, getrs ? nb_b : 0}];
+    LuPlan& p = lu_plans[LuPlanKey{ctx, int(mp::CudaDataTypeOf<T>::value), n, getrs ? nrhs : 0, mb_a, nb_a,
+                                   getrs ? mb_b : 0, getrs ? nb_b : 0}];
     const int64_t lld_A = (n + ctx->p - 1) / ctx->p;
     if (!p.descA) {
         cusolverMpMatrixDescriptor_t d = nullptr;
         if (cusolverMpCreateMatrixDesc(&d, ctx->grid, mp::CudaDataTypeOf<T>::value,
                                        n, n, mb_a, nb_a, 0, 0, lld_A) != CUSOLVER_STATUS_SUCCESS)
             return ffi::Error(ffi::ErrorCode::kInternal, "cusolverMpCreateMatrixDesc(A)");
-        LORRAX_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&p.d_agree), 2 * sizeof(uint64_t)));
+        cudaError_t ce = cudaMalloc(reinterpret_cast<void**>(&p.d_agree), 2 * sizeof(uint64_t));
+        if (ce != cudaSuccess) {
+            cusolverMpDestroyMatrixDesc(d);
+            return lorrax_ffi::cusolvermp::cuda_err("cudaMalloc(d_agree)", ce);
+        }
         p.descA = d;
     }
     if (getrf && !p.getrf) {
@@ -154,6 +180,7 @@ static ffi::Error BatchedSolveLuImpl(
     const T* d_A_in, const T* d_B_in, T* d_A_factored_out, T* d_X_out,
     bool row_major = false)
 {
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
 
     const int Px = ctx->p, Py = ctx->q;
@@ -234,7 +261,7 @@ static ffi::Error BatchedSolveLuImpl(
     T *d_A_col = nullptr, *d_B_col = nullptr;
     if (total_dev > 0) {
         void* dev_buf = nullptr;
-        FFI_RETURN_IF_ERROR(acquire_device_workspace(ctx, scratch, total_dev, "cuSOLVERMp LU", &dev_buf));
+        FFI_RETURN_IF_ERROR(acquire_device_workspace_locked(ctx, scratch, total_dev, "cuSOLVERMp LU", &dev_buf));
         char* base = static_cast<char*>(dev_buf);
         if (ipiv_bytes > 0) d_ipiv = reinterpret_cast<int64_t*>(base);
         if (info_bytes > 0) d_infos = reinterpret_cast<int*>(base + ipiv_aligned);
@@ -248,10 +275,11 @@ static ffi::Error BatchedSolveLuImpl(
             LORRAX_GPU_CHECK(cudaMemsetAsync(base, 0, ipiv_aligned + info_bytes, ctx->stream));
     }
 
-    const size_t hwsf_aligned = align64(h_ws_f);
-    FFI_RETURN_IF_ERROR(ensure_host_workspace(ctx, hwsf_aligned + h_ws_s));
-    void* h_ws_f_buf = h_ws_f > 0 ? ctx->h_workspace : nullptr;
-    void* h_ws_s_buf = h_ws_s > 0 ? (static_cast<char*>(ctx->h_workspace) + hwsf_aligned) : nullptr;
+    // Disjoint per-q / per-chunk host workspace slices so async getrf/getrs calls never race on ctx->h_workspace.
+    const size_t hwsf_stride = align256(h_ws_f);
+    const size_t hwss_stride = align256(h_ws_s);
+    const size_t h_per_q = hwsf_stride + static_cast<size_t>(n_chunks) * hwss_stride;
+    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(nq) * h_per_q));
 
     for (int64_t q = 0; q < nq; ++q) {
         if (q > 0 && ipiv_bytes > 0)
@@ -262,6 +290,8 @@ static ffi::Error BatchedSolveLuImpl(
             FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, lld_A, A_local_cols, d_A_in + q * A_slice, d_A_col));
             FFI_RETURN_IF_ERROR(transpose_tile<T>(ctx, lld_A, B_local_cols, d_B_in + q * B_slice, d_B_col));
         }
+        char* h_q_base = static_cast<char*>(ctx->h_workspace) + static_cast<size_t>(q) * h_per_q;
+        void* h_ws_f_buf = h_ws_f > 0 ? h_q_base : nullptr;
         int* info_q = d_infos + q * (1 + n_chunks);
         cusolverStatus_t mp_st = mp::Getrf<T>(
             ctx->handle, n, n, A_q, 1, 1, descA, d_ipiv,
@@ -272,6 +302,9 @@ static ffi::Error BatchedSolveLuImpl(
             return ffi::Error(ffi::ErrorCode::kInternal, os.str());
         }
         for (int64_t c = 0; c < n_chunks; ++c) {
+            void* h_ws_s_buf = h_ws_s > 0
+                ? (h_q_base + hwsf_stride + static_cast<size_t>(c) * hwss_stride)
+                : nullptr;
             mp_st = mp::Getrs<T>(
                 ctx->handle, CUBLAS_OP_N, n, chunk_cols * Py,
                 A_q, 1, 1, descA, d_ipiv, X_q + c * chunk_cols * lld_A, 1, 1, descB,
@@ -307,6 +340,7 @@ static ffi::Error BatchedGetrfImpl(
     cudaStream_t xla_stream, ffi::ScratchAllocator& scratch, LorraxCusolverMpCtx* ctx,
     const T* d_A_in, T* d_LU_out, int64_t* d_ipiv_out)
 {
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
     const int64_t lld_A = (n + ctx->p - 1) / ctx->p;
     const int64_t local_cols = (n + ctx->q - 1) / ctx->q;
@@ -324,16 +358,20 @@ static ffi::Error BatchedGetrfImpl(
 
     LuPlan* plan = nullptr;
     FFI_RETURN_IF_ERROR(lu_plan<T>(ctx, n, 0, mb, nb, 0, 0, true, false, d_LU_out, d_ipiv_out, &plan));
-    FFI_RETURN_IF_ERROR(ensure_host_workspace(ctx, plan->h_ws_f));
+    const size_t h_ws_stride = align256(plan->h_ws_f);
+    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(nq) * h_ws_stride));
     void* d_work = nullptr;
     int* d_infos = nullptr;
-    FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos(
+    FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos_locked(
         ctx, scratch, plan->d_ws_f, nq, "cuSOLVERMp getrf", &d_work, &d_infos));
 
     for (int64_t q = 0; q < nq; ++q) {
+        void* h_ws_q = plan->h_ws_f > 0
+            ? (static_cast<char*>(ctx->h_workspace) + static_cast<size_t>(q) * h_ws_stride)
+            : nullptr;
         cusolverStatus_t mp_st = mp::Getrf<T>(
             ctx->handle, n, n, d_LU_out + q * A_slice, 1, 1, plan->descA, d_ipiv_out + q * ipiv_len,
-            d_work, plan->d_ws_f, ctx->h_workspace, ctx->h_workspace_bytes, d_infos + q);
+            d_work, plan->d_ws_f, h_ws_q, plan->h_ws_f, d_infos + q);
         if (mp_st != CUSOLVER_STATUS_SUCCESS) {
             std::ostringstream os;
             os << "cusolverMpGetrf (q=" << q << ") failed: status=" << int(mp_st);
@@ -359,6 +397,7 @@ static ffi::Error BatchedGetrsImpl(
     LorraxCusolverMpCtx* ctx,
     const T* d_LU, const int64_t* d_ipiv, const T* d_B_in, T* d_X_out)
 {
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     FFI_RETURN_IF_ERROR(cross_stream_wait_pooled(ctx->stream, xla_stream, ctx->ev_xla_in));
     const int Py = ctx->q;
     const int64_t lld_A = (n + ctx->p - 1) / ctx->p;
@@ -403,11 +442,12 @@ static ffi::Error BatchedGetrsImpl(
     const int64_t n_chunks = (B_local_cols / nb_b) / kc;
     debug_lu_layout("getrs", n, nrhs, mb_a, nb_a, mb_b, nb_b, n_chunks, chunk_cols, -1.0, double(chunk->d_ws));
 
-    FFI_RETURN_IF_ERROR(ensure_host_workspace(ctx, chunk->h_ws));
     const int64_t n_slots = nq * n_chunks;
+    const size_t h_ws_stride = align256(chunk->h_ws);
+    FFI_RETURN_IF_ERROR(ensure_host_workspace_locked(ctx, static_cast<size_t>(n_slots) * h_ws_stride));
     void* d_work = nullptr;
     int* d_infos = nullptr;
-    FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos(
+    FFI_RETURN_IF_ERROR(acquire_device_workspace_and_infos_locked(
         ctx, scratch, chunk->d_ws, n_slots, "cuSOLVERMp getrs", &d_work, &d_infos));
 
     for (int64_t q = 0; q < nq; ++q) {
@@ -416,10 +456,14 @@ static ffi::Error BatchedGetrsImpl(
         int64_t* piv_q = const_cast<int64_t*>(d_ipiv) + q * ipiv_len;
         int* info_q = d_infos + q * n_chunks;
         for (int64_t c = 0; c < n_chunks; ++c) {
+            const size_t slot = static_cast<size_t>(q * n_chunks + c);
+            void* h_ws_qc = chunk->h_ws > 0
+                ? (static_cast<char*>(ctx->h_workspace) + slot * h_ws_stride)
+                : nullptr;
             cusolverStatus_t mp_st = mp::Getrs<T>(
                 ctx->handle, CUBLAS_OP_N, n, chunk_cols * Py, LU_q, 1, 1, plan->descA, piv_q,
                 X_q + c * chunk_cols * lld_A, 1, 1, chunk->descB,
-                d_work, chunk->d_ws, ctx->h_workspace, ctx->h_workspace_bytes, info_q + c);
+                d_work, chunk->d_ws, h_ws_qc, chunk->h_ws, info_q + c);
             if (mp_st != CUSOLVER_STATUS_SUCCESS) {
                 std::ostringstream os;
                 os << "cusolverMpGetrs (q=" << q << ", chunk " << c << ") failed: status=" << int(mp_st);
@@ -564,6 +608,7 @@ template <typename T>
 static int lu_workspace(LorraxCusolverMpCtx* ctx, int64_t n, int64_t nrhs, int64_t mb_a,
                         int64_t nb_a, int64_t mb_b, int64_t nb_b,
                         uint64_t* device_bytes, uint64_t* host_bytes) {
+    std::lock_guard<std::mutex> ctx_lock(ctx->ws_mu);
     T* token = reinterpret_cast<T*>(ctx->d_info);
     int64_t* piv = reinterpret_cast<int64_t*>(ctx->d_info);
     LuPlan* plan = nullptr;

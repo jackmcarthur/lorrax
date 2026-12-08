@@ -176,6 +176,7 @@ struct LORRAX_PHDF_CTX_TYPE {
     // platform LORRAX certifies, does not have it.
     void*        pinned_buf          = nullptr;
     std::atomic<size_t> pinned_capacity{0};
+    std::mutex   pinned_mu;
     void*        read_buf            = nullptr;
     std::atomic<size_t> read_capacity{0};
     // Bytes of ``read_buf`` held against the PROCESS-WIDE retained-staging
@@ -222,7 +223,9 @@ struct LORRAX_PHDF_CTX_TYPE {
     std::thread                       writer_thread;
     std::mutex                        queue_mu;
     std::condition_variable           queue_cv;
+    std::condition_variable           idle_cv;
     std::deque<std::function<void()>> task_queue;
+    bool                              worker_busy   = false;
     bool                              shutdown_flag = false;
 
     // Transfer modes, set at open time: collective reads AND collective
@@ -250,8 +253,19 @@ using PhdfCtx = LORRAX_PHDF_CTX_TYPE;
 // Idempotent; returns false on allocation failure or on an overflowing
 // request.  On the host build it ALSO returns false, with a flushed
 // diagnostic, when called from any thread but ``writer_thread`` — see the
-// OWNERSHIP block above.
+// OWNERSHIP block above.  On device legs, when called off ``writer_thread``
+// (e.g. WriteDispatchImpl on the XLA thread), waits until any in-flight or
+// queued writer_thread task completes so pinned_buf is never reallocated or
+// overwritten while the worker reads or settles it.
 bool ensure_pinned(PhdfCtx* ctx, size_t need_bytes);
+
+// Wait until ctx->writer_thread has drained task_queue and is idle (no-op if
+// already executing on ctx->writer_thread).
+void wait_writer_idle(PhdfCtx* ctx);
+
+// Release ctx->pinned_buf when its retained capacity exceeds the per-file cap
+// (called on writer_thread after large async writes and union reads finish).
+void settle_pinned_buf(PhdfCtx* ctx);
 
 // Grow ctx->read_buf (SYNCHRONOUS-READER staging, XLA thread) to at least
 // `need_bytes`.  Same allocator as ensure_pinned, no thread guard: its

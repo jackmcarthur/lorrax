@@ -48,31 +48,36 @@ struct Kernels {
     rtc::Function z = nullptr, d = nullptr, z32 = nullptr, d32 = nullptr;
     rtc::Function zc = nullptr, z32c = nullptr;    // conj_b: B conjugated on load
     unsigned smem_z = 0, smem_d = 0, smem_z32 = 0, smem_d32 = 0;  // dynamic SMEM bytes (DMMA)
+    int tm = kTm, tn = kTn;                                        // primary block tile
 };
 
-// Targets with FP64 MFMA (v_mfma_f64_16x16x4f64): CDNA2 gfx90a and CDNA3 gfx94x.
+// Targets with FP64 MFMA (v_mfma_f64_16x16x4f64): CDNA2 gfx90a, CDNA3 gfx94x, CDNA4 gfx950.
 static bool mfma_target(const std::string& arch) {
 #if defined(LRX_LEG_ROCM)
-    return arch.rfind("gfx90a", 0) == 0 || arch.rfind("gfx94", 0) == 0;
+    return arch.rfind("gfx90a", 0) == 0 || arch.rfind("gfx94", 0) == 0 ||
+           arch.rfind("gfx950", 0) == 0;
 #else
     (void)arch;
     return false;
 #endif
 }
-// Targets with FP64 tensor cores reachable as mma.sync.m8n8k4 f64 (DMMA): every CUDA device of
-// compute capability 8.0 or newer ("sm_80", "sm_90", "sm_100", ...).  A rule on the capability,
-// not a list of parts, so newer SMs take the arm without an edit; older ones the FMA path.
+static int parse_cuda_sm(const std::string& arch) {
+    if (arch.rfind("sm_", 0) != 0 || arch.size() < 5) return 0;
+    const std::string digits = arch.substr(3);
+    for (char ch : digits)
+        if (ch < '0' || ch > '9') return 0;
+    return std::stoi(digits);
+}
+// Targets with full-rate FP64 tensor cores (mma.sync.m8n8k4 f64): Ampere sm_80 (A100/A30) and
+// Hopper sm_90 (H100/H200/GH200).  Consumer/Ada/Blackwell parts (sm_86, sm_89, sm_100, sm_120)
+// either lack native FP64 tensor cores or run at 1:64 FP64 rate and take the portable FMA path.
 static bool dmma_target(const std::string& arch) {
 #if defined(LRX_LEG_ROCM)
     (void)arch;
     return false;
 #else
-    if (arch.rfind("sm_", 0) != 0 || arch.size() < 5) return false;
-    // "sm_<major><minor>": the minor is the last digit, the major everything before it.
-    const std::string digits = arch.substr(3);
-    for (char ch : digits)
-        if (ch < '0' || ch > '9') return false;
-    return std::stoi(digits.substr(0, digits.size() - 1)) >= 8;
+    const int sm = parse_cuda_sm(arch);
+    return sm == 80 || sm == 90;
 #endif
 }
 static std::mutex g_mu;
@@ -93,27 +98,50 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     prog.name = "lrx_active_gemm";
     prog.kernel = "lrx_active_gemm_z";
     prog.entries = {"lrx_active_gemm_d", "lrx_active_gemm_zc"};
-    // The FP64 matrix-core path where the device has one (ROCM gfx90a / gfx94x: MFMA f64 16x16x4;
-    // CUDA compute capability >= 8.0: DMMA m8n8k4 f64); every other target takes the FMA path.
+    // The FP64 matrix-core path where the device has one (ROCM gfx90a / gfx94x / gfx950: MFMA f64
+    // 16x16x4; CUDA sm_80 / sm_90: DMMA m8n8k4 f64); every other target takes the FMA path.
     const int mfma = mfma_target(arch) ? 1 : 0;
     const int dmma = dmma_target(arch) ? 1 : 0;
+    int tm = kTm, tn = kTn;
     int dmma_stages = 2;
 #if defined(LRX_LEG_CUDA)
     if (dmma) {
+        const int sm = parse_cuda_sm(arch);
         int optin = 0, sm_sm = 0, rsv = 0;
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&sm_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&rsv, cudaDevAttrReservedSharedMemoryPerBlock, dev) == cudaSuccess) {
-            // 3-stage TK=8 for 64x64 c128: 3 * 2 * kTk * 64 * 16 = 49152 B (keeps 2 blocks/SM on A100/H100).
-            const int need3 = 3 * 2 * kTk * kTm * 16;
-            if (need3 <= optin && 2 * (need3 + rsv) <= sm_sm) dmma_stages = 3;
+            if (sm == 90) {
+                // Hopper (H100/H200/GH200): 128x64 tile lifts arithmetic intensity to 21.3 FLOP/B
+                // (past H100's ~20 FLOP/B HBM3 ridge) and uses live optin_smem for up to 6 stages.
+                const int stage_bytes_128 = kTk * (128 + 64) * 16;   // 24 KiB per c128 stage
+                if (3 * stage_bytes_128 <= optin && (3 * stage_bytes_128 + rsv) <= sm_sm) {
+                    tm = 128;
+                    tn = 64;
+                    dmma_stages = 3;
+                    for (int s = 6; s >= 4; --s) {
+                        const int need = s * stage_bytes_128;
+                        if (need <= optin && (need + rsv) <= sm_sm) {
+                            dmma_stages = s;
+                            break;
+                        }
+                    }
+                } else {
+                    const int need3 = 3 * kTk * (tm + tn) * 16;
+                    if (need3 <= optin && 2 * (need3 + rsv) <= sm_sm) dmma_stages = 3;
+                }
+            } else {
+                // A100 sm_80: 3-stage TK=8 for 64x64 c128: 49152 B (keeps 2 blocks/SM).
+                const int need3 = 3 * kTk * (tm + tn) * 16;
+                if (need3 <= optin && 2 * (need3 + rsv) <= sm_sm) dmma_stages = 3;
+            }
         }
     }
 #endif
     if (mfma || dmma) prog.entries = {"lrx_active_gemm_d", "lrx_active_gemm_zc", "lrx_active_gemm_z32",
                                       "lrx_active_gemm_d32", "lrx_active_gemm_z32c"};
     prog.defs = {rtc::kOptOption, "-std=c++17", rtc::arch_option(arch),
-                 "-DLRX_TM=" + std::to_string(kTm), "-DLRX_TN=" + std::to_string(kTn),
+                 "-DLRX_TM=" + std::to_string(tm), "-DLRX_TN=" + std::to_string(tn),
                  "-DLRX_TK=" + std::to_string(kTk), "-DLRX_MFMA=" + std::to_string(mfma),
                  "-DLRX_DMMA=" + std::to_string(dmma)};
     if (dmma) prog.defs.push_back("-DLRX_DMMA_STAGES=" + std::to_string(dmma_stages));
@@ -122,7 +150,7 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     std::string path;
     if (!dir.empty()) {
         std::ostringstream name;
-        name << dir << "/active_gemm_t" << kTm << "x" << kTn << "x" << kTk
+        name << dir << "/active_gemm_t" << tm << "x" << tn << "x" << kTk
              << (mfma ? "_mfma" : (dmma ? "_dmma" : "")) << "_"
              << rtc::arch_tag(arch) << "_" << key_hex << rtc::kImageExt;
         path = name.str();
@@ -135,10 +163,12 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     }
     if (!img.from_disk)
         std::fprintf(stderr, "[active_gemm] " LRX_RTC_API " %s tile %dx%dx%d%s %s in %.1f ms%s\n",
-                     img.rebuilt_bad ? "rebuilt (cached image refused)" : "built", kTm, kTn, kTk,
+                     img.rebuilt_bad ? "rebuilt (cached image refused)" : "built", tm, tn, kTk,
                      mfma ? " mfma" : (dmma ? " dmma" : ""), arch.c_str(), img.ms,
                      img.stored ? " (stored)" : "");
     Kernels k;
+    k.tm = tm;
+    k.tn = tn;
     k.z = img.fn;
     k.d = img.fns.empty() ? nullptr : img.fns[0];
     if (img.fns.size() >= 2) k.zc = img.fns[1];
@@ -146,8 +176,8 @@ static ffi::Error kernels(std::string_view cache_dir, Kernels* out) {
     if (k.d == nullptr || k.zc == nullptr)
         return fail("active-gemm-build", "entry lrx_active_gemm_d or lrx_active_gemm_zc missing", ffi::ErrorCode::kInternal);
     if (dmma) {
-        k.smem_z = static_cast<unsigned>(dmma_stages * 2 * kTk * kTm * 16);
-        k.smem_d = static_cast<unsigned>(dmma_stages * 2 * kTk * kTm * 8);
+        k.smem_z = static_cast<unsigned>(dmma_stages * kTk * (tm + tn) * 16);
+        k.smem_d = static_cast<unsigned>(dmma_stages * kTk * (tm + tn) * 8);
         k.smem_z32 = static_cast<unsigned>(3 * 2 * kTk * 32 * 16);
         k.smem_d32 = static_cast<unsigned>(3 * 2 * kTk * 32 * 8);
 #if defined(LRX_LEG_CUDA)
@@ -232,9 +262,15 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
     const auto useful = [&](int64_t t) {
         return double(m) * double(n) / (double((m + t - 1) / t * t) * double((n + t - 1) / t * t));
     };
-    const bool small = ks.z32 != nullptr && useful(32) > useful(64) + 0.05 &&
+    const auto useful_rect = [&](int64_t tm, int64_t tn) {
+        return double(m) * double(n) / (double((m + tm - 1) / tm * tm) * double((n + tn - 1) / tn * tn));
+    };
+    const bool small = ks.z32 != nullptr &&
+                       (useful(32) > useful(64) + 0.05 ||
+                        (ks.tm != kTm && useful(32) > useful_rect(ks.tm, ks.tn) + 0.15)) &&
                        (m + 31) / 32 <= 65535;
-    const int64_t bt = small ? 32 : kTm;
+    const int64_t bt_m = small ? 32 : ks.tm;
+    const int64_t bt_n = small ? 32 : ks.tn;
     const bool cj = conj_b != 0 && dt == ffi::DataType::C128;   // real B: conj is the identity
     rtc::Function fn = dt == ffi::DataType::C128
         ? (cj ? (small ? ks.z32c : ks.zc) : (small ? ks.z32 : ks.z))
@@ -250,8 +286,8 @@ static ffi::Error Launch(lrx::gpu::Stream stream, ffi::AnyBuffer a, ffi::AnyBuff
     int read_c = (c_in && (beta_re != 0.0 || beta_im != 0.0)) ? 1 : 0;
     void* args[] = {&A, &B, &W, &BD, &bstride, &nb, &C_in, &C, &mi, &ki, &ni,
                     &alpha_re, &alpha_im, &beta_re, &beta_im, &read_c};
-    const unsigned gx = static_cast<unsigned>((n + bt - 1) / bt);
-    const unsigned gy = static_cast<unsigned>((m + bt - 1) / bt);
+    const unsigned gx = static_cast<unsigned>((n + bt_n - 1) / bt_n);
+    const unsigned gy = static_cast<unsigned>((m + bt_m - 1) / bt_m);
     const unsigned smem = dt == ffi::DataType::C128
         ? (small ? ks.smem_z32 : ks.smem_z)
         : (small ? ks.smem_d32 : ks.smem_d);

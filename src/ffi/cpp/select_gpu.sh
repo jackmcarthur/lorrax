@@ -91,7 +91,8 @@ if [[ -n "${LORRAX_GPU_DEVICE:-}" ]]; then
 fi
 
 if [[ -z "${_select_gpu_device}" ]]; then
-    for _select_gpu_var in CUDA_VISIBLE_DEVICES SLURM_STEP_GPUS \
+    for _select_gpu_var in CUDA_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES \
+                           HIP_VISIBLE_DEVICES SLURM_STEP_GPUS \
                            SLURM_JOB_GPUS; do
         if _select_gpu_device=$(_select_gpu_nth \
                 "${!_select_gpu_var:-}" "${_select_gpu_localid}"); then
@@ -108,7 +109,46 @@ if [[ -z "${_select_gpu_device}" ]]; then
     _select_gpu_from="SLURM_LOCALID (no GPU assignment in the environment)"
 fi
 
-export CUDA_VISIBLE_DEVICES="${_select_gpu_device}"
+# Detect ROCm vs CUDA without double-filtering: on ROCm setting BOTH
+# ROCR_VISIBLE_DEVICES=k and HIP_VISIBLE_DEVICES=k hides GPU k when k > 0
+# because HIP indexes into the 1-GPU list already filtered by ROCR.
+_select_gpu_is_rocm=0
+case "${_select_gpu_from}" in
+    ROCR_VISIBLE_DEVICES|HIP_VISIBLE_DEVICES) _select_gpu_is_rocm=1 ;;
+esac
+if (( _select_gpu_is_rocm == 0 )); then
+    if [[ -n "${ROCR_VISIBLE_DEVICES:-}" || -n "${HIP_VISIBLE_DEVICES:-}" ]]; then
+        _select_gpu_is_rocm=1
+    else
+        case "${LORRAX_GPU_VENDOR:-}" in
+            rocm|ROCM|amd|AMD|hip|HIP) _select_gpu_is_rocm=1 ;;
+            *)
+                case "${JAX_PLATFORMS:-}" in
+                    *rocm*|*ROCM*) _select_gpu_is_rocm=1 ;;
+                    *)
+                        if [[ -e /dev/kfd && ! -e /dev/nvidiactl ]]; then
+                            _select_gpu_is_rocm=1
+                        fi
+                        ;;
+                esac
+                ;;
+        esac
+    fi
+fi
+
+if (( _select_gpu_is_rocm == 1 )); then
+    if [[ "${_select_gpu_from}" == "HIP_VISIBLE_DEVICES" && -z "${ROCR_VISIBLE_DEVICES:-}" ]]; then
+        export HIP_VISIBLE_DEVICES="${_select_gpu_device}"
+        _select_gpu_exported="HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES}"
+    else
+        export ROCR_VISIBLE_DEVICES="${_select_gpu_device}"
+        unset HIP_VISIBLE_DEVICES
+        _select_gpu_exported="ROCR_VISIBLE_DEVICES=${ROCR_VISIBLE_DEVICES}"
+    fi
+else
+    export CUDA_VISIBLE_DEVICES="${_select_gpu_device}"
+    _select_gpu_exported="CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
+fi
 
 # CPU THREADS, derived from the CPUs Slurm gave this rank
 # --------------------------------------------------------
@@ -195,7 +235,7 @@ fi
 case "${LORRAX_DEBUG_PRINT:-0}" in
     1|on|ON|true|TRUE|yes|YES)
         echo "[select_gpu] $(hostname) local rank ${_select_gpu_localid} ->" \
-             "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}" \
+             "${_select_gpu_exported}" \
              "(from ${_select_gpu_from}); CPUs $(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status);" \
              "${LORRAX_RANK_THREADS:-}" >&2
         ;;
@@ -203,5 +243,5 @@ esac
 
 unset -f _select_gpu_nth _select_gpu_threads
 unset -v _select_gpu_localid _select_gpu_device _select_gpu_from \
-         _select_gpu_var
+         _select_gpu_var _select_gpu_is_rocm _select_gpu_exported
 exec "$@"

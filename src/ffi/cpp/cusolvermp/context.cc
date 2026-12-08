@@ -22,6 +22,17 @@ namespace lorrax_ffi::cusolvermp {
 
 static std::mutex live_ctx_mu;
 static std::set<LorraxCusolverMpCtx*> live_ctxs;
+static std::mutex cleanup_hooks_mu;
+static std::vector<CtxCleanupFn> cleanup_hooks;
+
+void register_ctx_cleanup_hook(CtxCleanupFn fn) {
+    if (fn == nullptr) return;
+    std::lock_guard<std::mutex> lock(cleanup_hooks_mu);
+    for (CtxCleanupFn existing : cleanup_hooks) {
+        if (existing == fn) return;
+    }
+    cleanup_hooks.push_back(fn);
+}
 
 static void throw_if_cuda(cudaError_t st, const char* what) {
     if (st == cudaSuccess) return;
@@ -159,38 +170,50 @@ void destroy_context(int64_t ctx_handle) {
         std::lock_guard<std::mutex> lock(live_ctx_mu);
         live_ctxs.erase(ctx);
     }
-    if (ctx->stream) (void)cudaStreamSynchronize(ctx->stream);
+    {
+        std::lock_guard<std::mutex> ws_lock(ctx->ws_mu);
+        if (ctx->stream) (void)cudaStreamSynchronize(ctx->stream);
 
-    if (ctx->local_blas_handle) { cublasDestroy(ctx->local_blas_handle); ctx->local_blas_handle = nullptr; }
-    if (ctx->cublasmp_grid)     { cublasMpGridDestroy(ctx->cublasmp_grid); ctx->cublasmp_grid = nullptr; }
-    if (ctx->cublasmp_handle)   { cublasMpDestroy(ctx->cublasmp_handle); ctx->cublasmp_handle = nullptr; }
-    if (ctx->grid)              { cusolverMpDestroyGrid(ctx->grid); ctx->grid = nullptr; }
-    if (ctx->handle)            { cusolverMpDestroy(ctx->handle); ctx->handle = nullptr; }
-    for (cudaEvent_t* ev : {&ctx->ev_xla_in, &ctx->ev_ctx_out,
-                            &ctx->active_subspace_ev_xla_in, &ctx->active_subspace_ev_ctx_out}) {
-        if (*ev) { cudaEventDestroy(*ev); *ev = nullptr; }
+        // Purge all per-ctx cached descriptors & device buffers BEFORE destroying grid/handle.
+        std::vector<CtxCleanupFn> hooks;
+        {
+            std::lock_guard<std::mutex> hlock(cleanup_hooks_mu);
+            hooks = cleanup_hooks;
+        }
+        for (CtxCleanupFn fn : hooks) fn(ctx);
+
+        if (ctx->local_blas_handle) { cublasDestroy(ctx->local_blas_handle); ctx->local_blas_handle = nullptr; }
+        if (ctx->cublasmp_grid)     { cublasMpGridDestroy(ctx->cublasmp_grid); ctx->cublasmp_grid = nullptr; }
+        if (ctx->cublasmp_handle)   { cublasMpDestroy(ctx->cublasmp_handle); ctx->cublasmp_handle = nullptr; }
+        if (ctx->grid)              { cusolverMpDestroyGrid(ctx->grid); ctx->grid = nullptr; }
+        if (ctx->handle)            { cusolverMpDestroy(ctx->handle); ctx->handle = nullptr; }
+        for (cudaEvent_t* ev : {&ctx->ev_xla_in, &ctx->ev_ctx_out,
+                                &ctx->active_subspace_ev_xla_in, &ctx->active_subspace_ev_ctx_out}) {
+            if (*ev) { cudaEventDestroy(*ev); *ev = nullptr; }
+        }
+        if (ctx->stream) {
+            (void)cudaStreamSynchronize(ctx->stream);
+            cudaStreamDestroy(ctx->stream);
+            ctx->stream = nullptr;
+        }
+        if (ctx->nccl_comm)   { ncclCommDestroy(ctx->nccl_comm); ctx->nccl_comm = nullptr; }
+        if (ctx->d_info)      { cudaFree(ctx->d_info); ctx->d_info = nullptr; }
+        if (ctx->d_workspace) { cudaFree(ctx->d_workspace); ctx->d_workspace = nullptr; }
+        ctx->d_workspace_bytes = 0;
+        if (ctx->h_workspace) { free(ctx->h_workspace); ctx->h_workspace = nullptr; }
+        ctx->h_workspace_bytes = 0;
     }
-    if (ctx->stream) {
-        (void)cudaStreamSynchronize(ctx->stream);
-        cudaStreamDestroy(ctx->stream);
-        ctx->stream = nullptr;
-    }
-    if (ctx->nccl_comm)   { ncclCommDestroy(ctx->nccl_comm); ctx->nccl_comm = nullptr; }
-    if (ctx->d_info)      { cudaFree(ctx->d_info); ctx->d_info = nullptr; }
-    if (ctx->d_workspace) { cudaFree(ctx->d_workspace); ctx->d_workspace = nullptr; }
-    ctx->d_workspace_bytes = 0;
-    if (ctx->h_workspace) { free(ctx->h_workspace); ctx->h_workspace = nullptr; }
-    ctx->h_workspace_bytes = 0;
     delete ctx;
 }
 
 void ensure_cublasmp(LorraxCusolverMpCtx* ctx) {
+    std::lock_guard<std::mutex> ws_lock(ctx->ws_mu);
     if (ctx->cublasmp_handle && ctx->cublasmp_grid) return;
     int blasmp_version = 0;
     throw_if_cublasmp(cublasMpGetVersion(&blasmp_version), "cublasMpGetVersion");
     if (ctx->rank == 0) {
         std::fprintf(stderr, "[lorrax cuBLASMp] library %d.%d.%d, comm path: NCCL\n",
-                     blasmp_version / 1000, (blasmp_version / 100) % 10, blasmp_version % 100);
+                     blasmp_version / 10000, (blasmp_version / 100) % 100, blasmp_version % 100);
     }
     if (blasmp_version < 500) {
         throw std::runtime_error(
@@ -213,7 +236,7 @@ void ensure_cublasmp(LorraxCusolverMpCtx* ctx) {
     }
 }
 
-void ensure_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need) {
+void ensure_workspace_locked(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need) {
     if (d_need > ctx->d_workspace_bytes) {
         if (ctx->d_workspace) {
             if (ctx->stream)
@@ -239,7 +262,12 @@ void ensure_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need) {
     }
 }
 
-bool release_device_workspace(LorraxCusolverMpCtx* ctx) {
+void ensure_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, size_t h_need) {
+    std::lock_guard<std::mutex> lock(ctx->ws_mu);
+    ensure_workspace_locked(ctx, d_need, h_need);
+}
+
+bool release_device_workspace_locked(LorraxCusolverMpCtx* ctx) {
     if (ctx == nullptr || ctx->d_workspace == nullptr) return true;
     if (ctx->stream != nullptr && cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -251,6 +279,12 @@ bool release_device_workspace(LorraxCusolverMpCtx* ctx) {
     return true;
 }
 
+bool release_device_workspace(LorraxCusolverMpCtx* ctx) {
+    if (ctx == nullptr) return true;
+    std::lock_guard<std::mutex> lock(ctx->ws_mu);
+    return release_device_workspace_locked(ctx);
+}
+
 void release_all_device_workspaces() {
     std::lock_guard<std::mutex> lock(live_ctx_mu);
     for (LorraxCusolverMpCtx* ctx : live_ctxs) {
@@ -258,12 +292,12 @@ void release_all_device_workspaces() {
     }
 }
 
-bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, void** d_out) {
+bool try_ensure_device_workspace_locked(LorraxCusolverMpCtx* ctx, size_t d_need, void** d_out) {
     if (d_need == 0) { *d_out = nullptr; return true; }
     const size_t aligned = align256(d_need);
     if (aligned < d_need || aligned > kMaxPersistentDeviceWorkspaceBytes) {
         // Reclaim any pinned persistent workspace before falling back to XLA's pool.
-        (void)release_device_workspace(ctx);
+        (void)release_device_workspace_locked(ctx);
         *d_out = nullptr;
         return false;
     }
@@ -271,7 +305,7 @@ bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, void**
         *d_out = ctx->d_workspace;
         return true;
     }
-    if (!release_device_workspace(ctx)) {
+    if (!release_device_workspace_locked(ctx)) {
         *d_out = nullptr;
         return false;
     }
@@ -287,8 +321,14 @@ bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, void**
     return true;
 }
 
+bool try_ensure_device_workspace(LorraxCusolverMpCtx* ctx, size_t d_need, void** d_out) {
+    std::lock_guard<std::mutex> lock(ctx->ws_mu);
+    return try_ensure_device_workspace_locked(ctx, d_need, d_out);
+}
+
 int smoke_allreduce_sum(int64_t ctx_handle, uintptr_t device_ptr, int nelems) {
     auto* ctx = reinterpret_cast<LorraxCusolverMpCtx*>(ctx_handle);
+    std::lock_guard<std::mutex> lock(ctx->ws_mu);
     ncclResult_t st = ncclAllReduce(
         reinterpret_cast<const void*>(device_ptr),
         reinterpret_cast<void*>(device_ptr),

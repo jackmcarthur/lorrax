@@ -2253,19 +2253,71 @@ def _plane_runs(pfc: np.ndarray, n_col: int) -> tuple:
                  for s, e in zip(brk, ends))
 
 
+def _resolve_local_cuda_ordinal(ordinal: int | None = None) -> int:
+    """Resolve this rank's local CUDA device ordinal in the process's visible device space."""
+    if ordinal is not None:
+        return int(ordinal)
+    import os
+    import sys
+    bridge = sys.modules.get("jax._src.xla_bridge")
+    if bridge and getattr(bridge, "_backends", None):
+        try:
+            local = jax.local_devices()
+            if local and getattr(local[0], "platform", "cpu") != "cpu":
+                hw_id = getattr(local[0], "local_hardware_id", None)
+                if hw_id is not None:
+                    return int(hw_id)
+        except Exception:                                     # noqa: BLE001
+            pass
+    raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if raw_vis:
+        entries = [e.strip() for e in raw_vis.split(",") if e.strip()]
+        if len(entries) == 1:
+            return 0
+        for var in ("SLURM_LOCALID", "OMPI_COMM_WORLD_LOCAL_RANK", "PMI_LOCAL_RANK", "LOCAL_RANK"):
+            val = os.environ.get(var, "").strip()
+            if val.isdigit():
+                idx = int(val)
+                if 0 <= idx < len(entries):
+                    return idx
+        return 0
+    for var in ("SLURM_LOCALID", "OMPI_COMM_WORLD_LOCAL_RANK", "PMI_LOCAL_RANK", "LOCAL_RANK"):
+        val = os.environ.get(var, "").strip()
+        if val.isdigit():
+            return int(val)
+    return 0
+
+
 @lru_cache(maxsize=None)
-def _optin_smem_bytes(ordinal: int = 0) -> int | None:
+def _optin_smem_bytes_for_ordinal(ordinal: int, clamp_to_count: bool = False) -> int | None:
     """The device's opt-in shared memory per block (libcuda attribute 97); None without a driver."""
     try:
         import ctypes
         cu = ctypes.CDLL("libcuda.so.1")
         dev, v = ctypes.c_int(), ctypes.c_int()
-        if (cu.cuInit(0) or cu.cuDeviceGet(ctypes.byref(dev), int(ordinal))
+        if cu.cuInit(0):
+            return None
+        ord_val = int(ordinal)
+        if clamp_to_count:
+            count = ctypes.c_int()
+            if not cu.cuDeviceGetCount(ctypes.byref(count)) and count.value > 0:
+                if ord_val < 0 or ord_val >= count.value:
+                    ord_val = ord_val % count.value
+        if (cu.cuDeviceGet(ctypes.byref(dev), ord_val)
                 or cu.cuDeviceGetAttribute(ctypes.byref(v), 97, dev)):
             return None
         return int(v.value)
     except Exception:                                         # noqa: BLE001
         return None
+
+
+def _optin_smem_bytes(ordinal: int | None = None) -> int | None:
+    """The device's opt-in shared memory per block (libcuda attribute 97); None without a driver."""
+    ord_val = _resolve_local_cuda_ordinal(ordinal)
+    return _optin_smem_bytes_for_ordinal(ord_val, ordinal is None)
+
+
+_optin_smem_bytes.cache_clear = _optin_smem_bytes_for_ordinal.cache_clear
 
 
 def plane_resident_bytes(nb: int, nc: int) -> int:
@@ -3542,7 +3594,36 @@ def make_kconv_kminor(mesh: Mesh, kgrid, x_spec: P, k_spec: P, *,
 FOURIER_PLAN_TARGET = "lorrax_fourier_plan_mathdx"
 FOURIER_PLAN_TARGETS = {"CUDA": FOURIER_PLAN_TARGET, "ROCM": "lorrax_fourier_plan_rocm"}
 _FOURIER_PLAN_ATTRS = {"CUDA": ("mathdx_root", "cubin_dir"), "ROCM": ("cubin_dir",)}
+PAIR_MATHDX_MIN_VERSION = (25, 6, 0)
 PAIR_MATHDX_WHEELS = ("25.6.0",)
+
+
+def _parse_version_tuple(ver: str | None) -> tuple[int, int, int] | None:
+    if not ver:
+        return None
+    parts: list[int] = []
+    for tok in str(ver).strip().split("."):
+        digits = ""
+        for ch in tok:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        if not digits:
+            break
+        parts.append(int(digits))
+    if not parts:
+        return None
+    while len(parts) < 3:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2])
+
+
+def _mathdx_wheel_supported(wheel: str | None) -> bool:
+    if wheel in PAIR_MATHDX_WHEELS:
+        return True
+    parsed = _parse_version_tuple(wheel)
+    return parsed is not None and parsed >= PAIR_MATHDX_MIN_VERSION
 
 _FOURIER_PLAN_ANNOUNCE = {
     "CUDA": "(cuBLAS Fourier GEMMs, the fused cuBLASDx pair on a validated nvidia-mathdx "
@@ -3575,7 +3656,7 @@ def fourier_plan_build_attrs(leg: str, *, n_gemm: int) -> dict:
 
 
 def pair_build_attrs() -> dict:
-    """Fused cuBLASDx pair build attributes when installed wheel is in :data:`PAIR_MATHDX_WHEELS`, else ``{}``."""
+    """Fused cuBLASDx pair build attributes when installed wheel meets :data:`PAIR_MATHDX_MIN_VERSION`, else ``{}``."""
     from importlib.metadata import PackageNotFoundError, version
     from ffi.gate import announce_once
     root = mathdx_root()
@@ -3583,12 +3664,12 @@ def pair_build_attrs() -> dict:
         wheel = version("nvidia-mathdx")
     except PackageNotFoundError:
         wheel = None
-    if wheel not in PAIR_MATHDX_WHEELS:
+    if not _mathdx_wheel_supported(wheel):
+        min_str = ".".join(str(v) for v in PAIR_MATHDX_MIN_VERSION)
         announce_once(("fourier_plan", "pair-wheel", wheel),
-                      f"[fourier_plan] fused pair off: nvidia-mathdx {wheel} is not among the "
-                      f"validated wheels {PAIR_MATHDX_WHEELS}; GEMM pairs run as the cuBLAS chain "
-                      "(validate the pair on the new wheel with tests/test_fourier_plan.py on the "
-                      "ffi leg, then add it to ffi.fft.PAIR_MATHDX_WHEELS)", scope="rank0")
+                      f"[fourier_plan] fused pair off: nvidia-mathdx {wheel} is below minimum "
+                      f"version {min_str}; GEMM pairs run as the cuBLAS chain "
+                      f"(upgrade nvidia-mathdx >= {min_str})", scope="rank0")
         return {}
     return dict(mathdx_root=root, cubin_dir=cubin_cache_dir())
 

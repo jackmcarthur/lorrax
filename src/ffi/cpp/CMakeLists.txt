@@ -33,6 +33,16 @@ if(LORRAX_FFI_PLATFORM STREQUAL "cuda")
 # ============================== CUDA leg ====================================
 project(lorrax_ffi LANGUAGES C CXX)
 
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(_lrx_nvhpc_arch  "Linux_aarch64")
+    set(_lrx_cuda_target "sbsa-linux")
+    set(_lrx_gnu_arch    "aarch64-linux-gnu")
+else()
+    set(_lrx_nvhpc_arch  "Linux_x86_64")
+    set(_lrx_cuda_target "x86_64-linux")
+    set(_lrx_gnu_arch    "x86_64-linux-gnu")
+endif()
+
 # Open MPI's mpi.h emits references to the deprecated MPI C++ bindings
 # (libmpi_cxx) unless told not to; nothing links them, so a phdf5-bearing
 # .so built over Open MPI dies at dlopen with
@@ -94,10 +104,15 @@ set(LORRAX_FFI_HAVE_CUFFT ON)
 # ----------------------------------------------------------------------------
 # Set the targets before enable_language(CUDA): CMake otherwise probes
 # nvcc and seeds its cache with the compiler's default, after which a
-# post-enable ``NOT DEFINED`` check is already too late.
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES "80;86-real;89-real;90-real;100-real;120" CACHE STRING
-        "CUDA architectures of the nvcc TUs: SASS sm_80..sm_120, PTX compute_80 and compute_120")
+# post-enable ``NOT DEFINED`` check is already too late.  Seed Ampere..Hopper
+# first so CUDA < 12.8 passes compiler identification, then upgrade to include
+# Blackwell (100-real;120) when CMAKE_CUDA_COMPILER_VERSION >= 12.8.
+set(_lrx_cuda_archs_explicit OFF)
+if(DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(_lrx_cuda_archs_explicit ON)
+else()
+    set(CMAKE_CUDA_ARCHITECTURES "80;86-real;89-real;90-real" CACHE STRING
+        "CUDA architectures of the nvcc TUs")
 endif()
 if(NOT DEFINED CMAKE_CUDA_COMPILER)
     if(EXISTS "/usr/local/cuda/bin/nvcc")
@@ -105,6 +120,17 @@ if(NOT DEFINED CMAKE_CUDA_COMPILER)
     endif()
 endif()
 enable_language(CUDA)
+if(NOT _lrx_cuda_archs_explicit)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+        set(CMAKE_CUDA_ARCHITECTURES "80;86-real;89-real;90-real;100-real;120" CACHE STRING
+            "CUDA architectures of the nvcc TUs: SASS sm_80..sm_120, PTX compute_80 and compute_120"
+            FORCE)
+    else()
+        set(CMAKE_CUDA_ARCHITECTURES "80;86-real;89-real;90-real" CACHE STRING
+            "CUDA architectures of the nvcc TUs: SASS sm_80..sm_90, PTX compute_80 (nvcc < 12.8)"
+            FORCE)
+    endif()
+endif()
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
@@ -147,9 +173,9 @@ else()
     # (d) common NVHPC install locations
     if(NOT NVHPC_ROOT)
         file(GLOB _nvhpc_candidates
-            "/opt/nvidia/hpc_sdk/Linux_x86_64/*"
+            "/opt/nvidia/hpc_sdk/${_lrx_nvhpc_arch}/*"
             "/lorrax_nvhpc/*"                        # Shifter bind-mount target
-            "/usr/local/nvhpc/Linux_x86_64/*")
+            "/usr/local/nvhpc/${_lrx_nvhpc_arch}/*")
         list(SORT _nvhpc_candidates ORDER DESCENDING)  # newest first
         foreach(_c ${_nvhpc_candidates})
             if(EXISTS "${_c}/math_libs")
@@ -166,7 +192,7 @@ else()
             file(GLOB _cuda_vers RELATIVE "${NVHPC_ROOT}/math_libs" "${NVHPC_ROOT}/math_libs/*")
             list(SORT _cuda_vers ORDER DESCENDING)
             foreach(_v ${_cuda_vers})
-                if(EXISTS "${NVHPC_ROOT}/math_libs/${_v}/targets/x86_64-linux/include/cusolverMp.h")
+                if(EXISTS "${NVHPC_ROOT}/math_libs/${_v}/targets/${_lrx_cuda_target}/include/cusolverMp.h")
                     set(NVHPC_CUDA_SUBDIR "${_v}")
                     message(STATUS "cuSOLVERMp: CUDA subdir autodetected = ${NVHPC_CUDA_SUBDIR}")
                     break()
@@ -178,20 +204,26 @@ else()
                 "cuSOLVERMp: no usable CUDA subdir found under ${NVHPC_ROOT}/math_libs/")
         endif()
         set(CUSOLVERMP_INCLUDE
-            "${NVHPC_ROOT}/math_libs/${NVHPC_CUDA_SUBDIR}/targets/x86_64-linux/include")
+            "${NVHPC_ROOT}/math_libs/${NVHPC_CUDA_SUBDIR}/targets/${_lrx_cuda_target}/include")
         set(CUSOLVERMP_LIBDIR
             "${NVHPC_ROOT}/math_libs/${NVHPC_CUDA_SUBDIR}/lib64")
     else()
-        # (e) CUDA Toolkit layout — CUDA 12.8+ ships `cuda-cusolvermp-12-X`
+        # (e) CUDA Toolkit layout — CUDA 12.8+ / 13.x ships `cuda-cusolvermp`
         # as a standalone package that installs into the toolkit tree
         # right next to the single-GPU cuSOLVER.
-        foreach(_cuda_root "/usr/local/cuda" "/usr/local/cuda-12.9"
-                          "/usr/local/cuda-12.8")
-            set(_inc "${_cuda_root}/targets/x86_64-linux/include/cusolverMp.h")
-            set(_lib "${_cuda_root}/targets/x86_64-linux/lib/libcusolverMp.so")
+        file(GLOB _cuda_13_roots "/usr/local/cuda-13.*")
+        file(GLOB _cuda_12_roots "/usr/local/cuda-12.*")
+        list(SORT _cuda_13_roots ORDER DESCENDING)
+        list(SORT _cuda_12_roots ORDER DESCENDING)
+        set(_cuda_probe_roots "/usr/local/cuda" ${_cuda_13_roots} ${_cuda_12_roots}
+                              "/usr/local/cuda-12.9" "/usr/local/cuda-12.8")
+        list(REMOVE_DUPLICATES _cuda_probe_roots)
+        foreach(_cuda_root ${_cuda_probe_roots})
+            set(_inc "${_cuda_root}/targets/${_lrx_cuda_target}/include/cusolverMp.h")
+            set(_lib "${_cuda_root}/targets/${_lrx_cuda_target}/lib/libcusolverMp.so")
             if(EXISTS "${_inc}" AND EXISTS "${_lib}")
-                set(CUSOLVERMP_INCLUDE "${_cuda_root}/targets/x86_64-linux/include")
-                set(CUSOLVERMP_LIBDIR  "${_cuda_root}/targets/x86_64-linux/lib")
+                set(CUSOLVERMP_INCLUDE "${_cuda_root}/targets/${_lrx_cuda_target}/include")
+                set(CUSOLVERMP_LIBDIR  "${_cuda_root}/targets/${_lrx_cuda_target}/lib")
                 message(STATUS "cuSOLVERMp: found alongside CUDA Toolkit at ${_cuda_root}")
                 break()
             endif()
@@ -241,9 +273,11 @@ message(STATUS "JAX FFI headers: ${JAX_FFI_INCLUDE_DIR}")
 # CUDA / NCCL — use the container's (not HPC SDK's)
 # ----------------------------------------------------------------------------
 set(CUDA_TOOLKIT_ROOT "/usr/local/cuda" CACHE PATH "Container CUDA toolkit root")
-if(NOT EXISTS "${CUDA_TOOLKIT_ROOT}/include/cuda_runtime.h")
+if(NOT EXISTS "${CUDA_TOOLKIT_ROOT}/include/cuda_runtime.h" AND
+   NOT EXISTS "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include/cuda_runtime.h")
     message(FATAL_ERROR
-        "cuda_runtime.h not at ${CUDA_TOOLKIT_ROOT}/include/. "
+        "cuda_runtime.h not at ${CUDA_TOOLKIT_ROOT}/include/ or "
+        "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include/. "
         "Set -DCUDA_TOOLKIT_ROOT if building outside the NVIDIA JAX container.")
 endif()
 
@@ -305,21 +339,21 @@ if(NOT EXISTS "${NCCL_INCLUDE}/nccl.h")
 endif()
 
 # Toolkit lib dir spellings, all real: lib64 (container/NVHPC installs),
-# targets/x86_64-linux/lib (CUDA toolkit trees), and plain lib — the pip
+# targets/${_lrx_cuda_target}/lib (CUDA toolkit trees), and plain lib — the pip
 # nvidia wheels' layout (site-packages/nvidia/cu13/lib), which the
 # config/local lane points CUDA_TOOLKIT_ROOT at directly.
 find_library(CUDART_LIBRARY cudart
-    PATHS "${CUDA_TOOLKIT_ROOT}/lib64" "${CUDA_TOOLKIT_ROOT}/targets/x86_64-linux/lib"
+    PATHS "${CUDA_TOOLKIT_ROOT}/lib64" "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib"
           "${CUDA_TOOLKIT_ROOT}/lib"
     NO_DEFAULT_PATH)
 find_library(CUSOLVER_LIBRARY cusolver
-    PATHS "${CUDA_TOOLKIT_ROOT}/lib64" "${CUDA_TOOLKIT_ROOT}/targets/x86_64-linux/lib"
+    PATHS "${CUDA_TOOLKIT_ROOT}/lib64" "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib"
           "${CUDA_TOOLKIT_ROOT}/lib"
     NO_DEFAULT_PATH)
 get_filename_component(_single_gpu_math_dir "${CUSOLVER_LIBRARY}" DIRECTORY)
 find_library(CUBLAS_LIBRARY cublas
     PATHS "${_single_gpu_math_dir}" "${CUDA_TOOLKIT_ROOT}/lib64"
-          "${CUDA_TOOLKIT_ROOT}/targets/x86_64-linux/lib" "${CUDA_TOOLKIT_ROOT}/lib"
+          "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib" "${CUDA_TOOLKIT_ROOT}/lib"
     NO_DEFAULT_PATH)
 if(NOT CUBLAS_LIBRARY)
     message(FATAL_ERROR "libcublas (single-GPU active subspace) not found")
@@ -328,7 +362,7 @@ if(NOT CUSOLVER_LIBRARY)
     message(FATAL_ERROR "libcusolver (single-GPU) not found")
 endif()
 find_library(NCCL_LIBRARY nccl
-    PATHS "/lib/x86_64-linux-gnu" "/usr/lib/x86_64-linux-gnu"
+    PATHS "/lib/${_lrx_gnu_arch}" "/usr/lib/${_lrx_gnu_arch}"
           "${NVHPC_ROOT}/comm_libs/${NVHPC_CUDA_SUBDIR}/nccl/lib"
     NO_DEFAULT_PATH)
 if(NOT CUDART_LIBRARY)
@@ -346,21 +380,21 @@ set(LORRAX_CUFFT_ON 0)
 if(LORRAX_FFI_HAVE_CUFFT)
     find_library(CUFFT_LIBRARY cufft
         PATHS "${CUDA_TOOLKIT_ROOT}/lib64"
-              "${CUDA_TOOLKIT_ROOT}/targets/x86_64-linux/lib"
+              "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib"
               "${CUDA_TOOLKIT_ROOT}/lib"
         NO_DEFAULT_PATH)
     find_library(NVRTC_LIBRARY nvrtc
         PATHS "${CUDA_TOOLKIT_ROOT}/lib64"
-              "${CUDA_TOOLKIT_ROOT}/targets/x86_64-linux/lib"
+              "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/lib"
               "${CUDA_TOOLKIT_ROOT}/lib"
         NO_DEFAULT_PATH)
     find_path(CUFFT_INCLUDE_DIR cufft.h
         PATHS "${CUDA_TOOLKIT_ROOT}/include"
-              "${CUDA_TOOLKIT_ROOT}/targets/x86_64-linux/include"
+              "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include"
         NO_DEFAULT_PATH)
     find_path(NVRTC_INCLUDE_DIR nvrtc.h
         PATHS "${CUDA_TOOLKIT_ROOT}/include"
-              "${CUDA_TOOLKIT_ROOT}/targets/x86_64-linux/include"
+              "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include"
         NO_DEFAULT_PATH)
     if(CUFFT_LIBRARY AND NVRTC_LIBRARY AND CUFFT_INCLUDE_DIR AND NVRTC_INCLUDE_DIR)
         set(LORRAX_CUFFT_ON 1)
@@ -503,7 +537,7 @@ if(LORRAX_CUFFT_ON)
     target_include_directories(build_kconv_mathdx_cuda SYSTEM PRIVATE
         "${JAX_FFI_INCLUDE_DIR}"
         "${CUDA_TOOLKIT_ROOT}/include"
-        "${CUDA_TOOLKIT_ROOT}/targets/x86_64-linux/include"
+        "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include"
         "${NVRTC_INCLUDE_DIR}")
     target_include_directories(build_kconv_mathdx_cuda PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -649,7 +683,7 @@ target_include_directories(lorrax_ffi SYSTEM PRIVATE
     "${CUSOLVERMP_INCLUDE}"
     "${NCCL_INCLUDE}"
     "${CUDA_TOOLKIT_ROOT}/include"
-    "${CUDA_TOOLKIT_ROOT}/targets/x86_64-linux/include"
+    "${CUDA_TOOLKIT_ROOT}/targets/${_lrx_cuda_target}/include"
     "${HDF5_INCLUDE_DIRS}"
     "${LORRAX_MPI_INCLUDE_DIR}"
 )
