@@ -1856,7 +1856,8 @@ def _fit_charge_zeta_channel(
     # zeta_q.h5 is written for the consumers that read it back: the restart /
     # reuse / BSE bundle (write_restart_tensors).  The four-current V_q takes
     # its CC tile from the in-memory ζ (``_bispinor_charge_tile``).
-    _write_zeta_file = bool(getattr(cfg, 'write_restart_tensors', True))
+    _write_zeta_file = (bool(getattr(cfg, 'write_restart_tensors', True))
+                        and bool(getattr(cfg, 'write_zeta_file', True)))
     if _reuse_charge:
         log.info(f"  [zeta reuse] charge ζ accepted at {zeta_h5_path}; "
                  "charge fit skipped independently.")
