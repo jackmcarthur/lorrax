@@ -715,6 +715,7 @@ class ProductionReport:
         _LOG.debug("memory plan", extra=record("memory.plan", **plan.to_record()))
         warning = memory_plan_warning(plan)
         if warning is not None:
+            self.emit("")
             self.warn(warning, indent=2)
 
     def flags(self, rows: Iterable[tuple[str, str]]) -> None:

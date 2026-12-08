@@ -1329,23 +1329,37 @@ def _report_run_facts(report, *, args, params, wfn, wfn_path, sym, meta, pseudos
         "Matrix storage : distributed band blocks on the X x Y mesh",
         "Output writer  : SlabIO collective write from the band shards",
     ))
+    req_nb = (params or {}).get("nband") or (params or {}).get("number_bands")
+    nb_adj = ""
+    if req_nb is not None:
+        req_i = int(req_nb)
+        if int(head_nbands) < req_i:
+            nb_adj = f"; clamped from {req_i}"
+        elif int(head_nbands) > req_i:
+            nb_adj = f"; widened from {req_i} to cover nelec+ncond"
     p_rows: list[ParameterRow] = [
         ParameterRow("velocity", "p (skip V_NL)" if args.skip_vnl else "p + i[V_NL, r]",
                      report.flag_source("--skip-vnl")),
         ParameterRow("--vnl-mode", str(args.vnl_mode), report.flag_source("--vnl-mode")),
         ParameterRow("spin_orbit_V_NL", soc_text(vnl_setup.soc_provenance),
                      "QE" if "QE" in str(vnl_setup.soc_provenance) else "derived"),
-        ParameterRow("bands_written", f"{band_range(0, head_nbands)} ({head_nbands} of {int(wfn.nbands)})", "deck"),
+        ParameterRow("bands_written", f"{band_range(0, head_nbands)} ({head_nbands} of {int(wfn.nbands)}{nb_adj})", "deck"),
         ParameterRow("--with-finite-q", "on" if args.with_finite_q else "off",
                      report.flag_source("--with-finite-q")),
         ParameterRow("parallel_gauge", "on" if args.parallel_transport_out is not None else "off",
                      report.flag_source("--parallel-transport-out", "--no-parallel-transport")),
     ]
+    if getattr(args, "dipole_band_rows", None) is not None:
+        p_rows.append(ParameterRow("--dipole-band-rows", band_range(0, int(args.dipole_band_rows)), "cli"))
     if hubbard_stamp != hubbard_ops.NO_HUBBARD:
         h_val = ("omitted (--skip-vnl)" if hubbard_setup is None else
                  f"i[r, V_U] ({hubbard_in.card.formulation})")
         p_rows.append(ParameterRow("DFT+U", h_val, "QE"))
-    if int(nband_eff) != int(head_nbands):
+    pt_outer = getattr(args, "parallel_transport_sweep_bands", None)
+    if pt_outer is not None and int(pt_outer) != int(head_nbands):
+        p_rows.append(ParameterRow("link_bands", band_range(0, int(pt_outer)),
+                                   report.flag_source("--parallel-transport-bands")))
+    elif int(nband_eff) != int(head_nbands):
         p_rows.append(ParameterRow("link_bands", band_range(0, nband_eff), "derived"))
     report.parameters(p_rows)
 

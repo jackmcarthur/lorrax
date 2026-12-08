@@ -839,6 +839,15 @@ def _report_band_extrapolation(
         ("brackets", " / ".join(str(int(c)) for c in plan.counts)
                      + f" ({estimator}, {plan.scheme})"),
     ]
+    _beta = getattr(fit, "beta", None)
+    _om = getattr(fit, "omega_ev", None)
+    _ladder = getattr(fit, "ladder", None)
+    _n_tgt = getattr(_ladder, "n_target", None) if _ladder is not None else None
+    if _beta is not None and _om is not None and np.isfinite(float(_beta)) and np.isfinite(float(_om)):
+        _p_txt = f"Omega = {float(_om):.2f} eV, beta = {float(_beta):.2f}"
+        if _n_tgt is not None:
+            _p_txt += f", Weyl ceiling N_T = {int(_n_tgt)}"
+        _ext_details.append(("fitted pole", _p_txt))
     _tail_ev = getattr(fit, "tail_ev", None)
     if _tail_ev is not None and states:
         _s_parts = []
@@ -847,7 +856,7 @@ def _report_band_extrapolation(
             _val_mev = float(np.real(_tail_ev[_k_i, _b_i])) * 1e3
             _s_parts.append(f"{_tag} {_val_mev:+.1f} meV")
         if _s_parts:
-            _ext_details.append(("tail shift", ", ".join(_s_parts)))
+            _ext_details.append(("tail shift", ", ".join(_s_parts) + " (eqp*_raw.dat holds unextrap.)"))
     if fit.n_failed:
         _ext_details.append(("fallbacks", f"{int(fit.n_failed)} state(s) kept S(N3)"))
     _emit_ms("Fitted spectral-shell band-tail extrapolation", details=_ext_details)

@@ -793,7 +793,7 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
     if _all_k.size:
         _k_lo, _k_hi = int(_all_k.min()), int(_all_k.max())
         _k_span = str(_k_lo) if _k_lo == _k_hi else f"{_k_lo}-{_k_hi}"
-        _t_details.append(("poles", f"{_k_span} per q on {nq} {_q_tag} (from {len(dense_fit)} frequency samples)"))
+        _t_details.append(("poles", f"{_k_span} real Ritz poles per q on {nq} {_q_tag} ({len(dense_fit)} fit supports)"))
     # Surface passivity, held-out accuracy, reciprocity, and Gram conditioning receipts.
     if receipts:
         _wc_errs, _dwc_errs, _g_conds, _recip_vals = [], [], [], []
@@ -824,19 +824,19 @@ def construct_tangential_poles(bank, moments, meta, config, *, mesh_xy, output, 
                         if _rv.size and np.any(np.isfinite(_rv)):
                             _recip_vals.append(float(np.nanmax(_rv)))
                             break
-        _cert_parts = [f"passivity {'PASS' if _all_passive else 'FAIL'}"]
         if _wc_errs or _dwc_errs:
             _h_s = []
             if _wc_errs:
-                _h_s.append(f"Wc {max(_wc_errs):.2e}")
+                _h_s.append(f"W_c(z) {max(_wc_errs):.2e}")
             if _dwc_errs:
-                _h_s.append(f"dWc {max(_dwc_errs):.2e}")
-            _cert_parts.append("held-out max " + ", ".join(_h_s))
+                _h_s.append(f"dW_c/ds {max(_dwc_errs):.2e}")
+            _t_details.append(("held-out max", ", ".join(_h_s)))
+        _cert_parts = [f"passivity {'PASS' if _all_passive else 'FAIL'}"]
         if _recip_vals:
             _cert_parts.append(f"reciprocity {max(_recip_vals):.2e}")
         if _g_conds:
             _cert_parts.append(f"Gram cond {max(_g_conds):.2e}")
-        _t_details.append(("certification", "; ".join(_cert_parts)))
+        _t_details.append(("certificate", "; ".join(_cert_parts)))
     _tprog.finish(details=tuple(_t_details))
     if common_tail:
         from gw.tangential_tail import reduce_tail_round, tail_reciprocity_round

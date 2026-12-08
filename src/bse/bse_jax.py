@@ -196,12 +196,34 @@ def _preview_lanczos(
             stage_row("QP basis", summary_text(qp_rotation))
         nkx = data["nkx"]; nky = data["nky"]; nkz = data["nkz"]
         nk = nkx * nky * nkz
-        stage_row("bands", f"{int(data['n_val'])} valence below the occupied "
-                           f"boundary, {int(data['n_cond'])} conduction above it")
-        stage_row("transitions", f"{int(data['n_val']) * int(data['n_cond']) * nk} "
-                                 f"({int(data['n_val'])} x {int(data['n_cond'])} x "
-                                 f"{nk} k); {int(data['n_cond_pad']) * int(data['n_val_pad']) * nk} "
-                                 "padded")
+        nv_l, nc_l = int(data["n_val"]), int(data["n_cond"])
+        n_occ_bse = int(data["n_occ"]) if data.get("n_occ") is not None else None
+        req_nv = int(n_val) if n_val is not None else nv_l
+        req_nc = int(n_cond) if n_cond is not None else nc_l
+        snapped_txt = (
+            f" [widened from {req_nv}v x {req_nc}c for multiplet closure]"
+            if (nv_l != req_nv or nc_l != req_nc) else ""
+        )
+        if n_occ_bse is not None:
+            band_desc = (
+                f"val [{n_occ_bse - nv_l + 1}:{n_occ_bse}] ({nv_l}), "
+                f"cond [{n_occ_bse + 1}:{n_occ_bse + nc_l}] ({nc_l}){snapped_txt}"
+            )
+        else:
+            band_desc = f"{nv_l} valence, {nc_l} conduction{snapped_txt}"
+        stage_row("bands", band_desc)
+        n_phys_tr = nv_l * nc_l * nk
+        n_pad_tr = int(data["n_cond_pad"]) * int(data["n_val_pad"]) * nk
+        tr_desc = f"{n_phys_tr} ({nv_l}v x {nc_l}c x {nk} k)"
+        if n_pad_tr != n_phys_tr:
+            tr_desc += f"; {n_pad_tr} mesh-padded"
+        stage_row("transitions", tr_desc)
+        if include_W:
+            w_series = str(data.get("w0_series") or data.get("screening_diagrams") or "w_rpa")
+            w_src = f"{w_series} static W(0)"
+            if data.get("q0_head_text"):
+                w_src += f"; {data['q0_head_text']}"
+            stage_row("direct W(0)", w_src)
         stage.result(f"psi, W and V on {int(data['n_rmu'])} centroids, "
                      f"{nkx} x {nky} x {nkz} k")
     nc_pad = int(data["n_cond_pad"])
@@ -279,8 +301,11 @@ def _preview_lanczos(
     if eigenvalues_host.size:
         s1_ev = float(eigenvalues_host[0]) * RYD_TO_EV
         s_top_ev = float(eigenvalues_host[min(int(n_eig), eigenvalues_host.size) - 1]) * RYD_TO_EV
+        n_phys_states = n_val_eff * n_cond_eff * nk
+        win_txt = f"{n_val_eff}v x {n_cond_eff}c x {nk} k ({n_phys_states} states"
+        win_txt += f", {bse_dim} padded)" if bse_dim != n_phys_states else ")"
         solve_details: list[tuple[str, str]] = [
-            ("window", f"{n_val_eff}v x {n_cond_eff}c x {nk} k ({bse_dim} states)"),
+            ("window", win_txt),
             ("lowest roots", f"S1 = {s1_ev:.5f} eV .. S{int(n_eig)} = {s_top_ev:.5f} eV"),
         ]
         if stopped:
@@ -494,6 +519,13 @@ def _preview_lanczos(
             haydock_eta_ev=(haydock or {}).get("eta_ev", 0.0),
             haydock_steps=(haydock or {}).get("n_iter", 0))
 
+        _win_extra = (
+            (("band window", f"{n_val_eff}v x {n_cond_eff}c (widened from {int(n_val)}v x {int(n_cond)}c "
+                             "for multiplet closure)"),)
+            if (n_val is not None and n_cond is not None
+                and (n_val_eff != int(n_val) or n_cond_eff != int(n_cond))) else ()
+        )
+
         def results(trim):
             return bse_results_lines(
                 energies_ev,
@@ -503,8 +535,9 @@ def _preview_lanczos(
                               f"eigenvectors.h5, {int(n_write)} states"
                               + (" with <0|r|S>" if dipoles is not None else "")),
                 roots_file=_files_text(roots_files), trim=trim,
-                extra_rows=(() if not data.get("q0_head_text") else
-                            (("q = 0 head", str(data["q0_head_text"])),))
+                extra_rows=_win_extra
+                + (() if not data.get("q0_head_text") else
+                   (("q = 0 head", str(data["q0_head_text"])),))
                 + (() if stopped is None else (("eigensolve", stopped),))
                 + tuple(stability_rows) + tuple(spectra))
         _emit_results(report, results(True), results(False))

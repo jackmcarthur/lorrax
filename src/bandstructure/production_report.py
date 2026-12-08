@@ -432,7 +432,8 @@ def htransform_results_lines(*, energies_ev, band_start: int, n_val: int,
                              n_keep: int, n_fit: int, on_grid=None,
                              guard: list[tuple[str, str]] = (),
                              energy_source: str, written: str,
-                             zero: str = "VBM") -> list[str]:
+                             zero: str = "VBM",
+                             energy_ref_ev: float | None = None) -> list[str]:
     """The htransform RESULTS block (<= 92 cols)."""
     energies = np.asarray(energies_ev, dtype=np.float64)
     rows: list[tuple[str, str]] = []
@@ -448,12 +449,14 @@ def htransform_results_lines(*, energies_ev, band_start: int, n_val: int,
         else:
             rows.append(("path band gap",
                          f"{gap:.4f} eV (indirect on path; direct {direct_gap:.4f} eV)"))
+    if energy_ref_ev is not None and np.isfinite(float(energy_ref_ev)):
+        rows.append(("energy zero", f"{_zero_text(zero)} = {float(energy_ref_ev):.4f} eV (subtracted in output)"))
     if on_grid is not None and int(on_grid[0]) > 0:
         n_on = int(on_grid[0])
         rows.append(("on-grid error",
                      f"max |dE| {float(on_grid[1]) * 1e3:.4f} meV, RMS "
                      f"{float(on_grid[2]) * 1e3:.4f} meV over {n_on} coarse-grid "
-                     f"point{'' if n_on == 1 else 's'}"))
+                     f"point{'' if n_on == 1 else 's'} (exact by construction; WS shell governs off-grid)"))
     else:
         rows.append(("on-grid error", "no path point lies on the coarse grid"))
     rows.append(("bands",
@@ -767,12 +770,16 @@ class HTransformProductionReport(ProductionReport):
         if n_on and result.get("coincident_max_abs_ry") is not None:
             on_grid = (n_on, float(result["coincident_max_abs_ry"]) * RYD_TO_EV,
                        float(result["coincident_rms_ry"]) * RYD_TO_EV)
+        ref_ev = result.get("energy_reference_ev")
+        if ref_ev is None and result.get("energy_reference_ry") is not None:
+            ref_ev = float(result["energy_reference_ry"]) * RYD_TO_EV
         self.emit_lines(htransform_results_lines(
             energies_ev=energies_ev, band_start=start, n_val=int(n_val),
             n_keep=keep, n_fit=fit, on_grid=on_grid,
             guard=guard_rows(enk_sigma_ry, start=start, keep=keep, fit=fit),
             energy_source=energy_source, written=written,
-            zero=str(result.get("energy_zero", "VBM"))))
+            zero=str(result.get("energy_zero", "VBM")),
+            energy_ref_ev=ref_ev))
 
     def timings(self, records, *, wall: float) -> None:
         """Grouped, physics-informed TIMING table with per-stage device peaks."""

@@ -593,10 +593,37 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
             _eigs = 8.0 * np.pi * np.linalg.eigvalsh(0.5 * (_S + _S.T))
             log.debug("  tangential head: origin interband 8 pi qhat.S.qhat principal = "
                       + "/".join(f"{x:.6g}" for x in _eigs))
-            _head_details.append((
-                "S principal",
-                "(" + ", ".join(f"{x:.2f}" for x in _eigs) + ")  [8*pi*qhat.S.qhat]",
-            ))
+            if material_class != "metal":
+                _eps_m = 1.0 - _eigs
+                _head_details.append((
+                    "eps_M(0)",
+                    "(" + ", ".join(f"{x:.2f}" for x in _eps_m) + ")  [1 - 8*pi*eig(S_eff)]",
+                ))
+            else:
+                _head_details.append((
+                    "S interband",
+                    "(" + ", ".join(f"{x:.2f}" for x in _eigs) + ")  [8*pi*qhat.S.qhat]",
+                ))
+        if material_class == "metal" and response is not None:
+            from .qsgw_head import plasma_frequencies_ev
+            _fs = getattr(response, "fermi_surface", None)
+            if _fs is not None and getattr(_fs, "physical_drude", None) is not None:
+                _wp_phys = plasma_frequencies_ev(_fs.physical_drude)
+                _wp_cell = plasma_frequencies_ev(_fs.drude_tensor)
+                _head_details.append((
+                    "physical omega_p",
+                    "/".join(f"{x:.2f}" for x in _wp_phys) + " eV (exact multiplets)",
+                ))
+                _head_details.append((
+                    "cell omega_p_C",
+                    "/".join(f"{x:.2f}" for x in _wp_cell) + " eV (incl. 2-band Pade share)",
+                ))
+            elif getattr(response, "drude_tensor", None) is not None:
+                _wp = plasma_frequencies_ev(response.drude_tensor)
+                _head_details.append(("omega_p", "/".join(f"{x:.2f}" for x in _wp) + " eV"))
+            _kap = getattr(response, "static_kappa2_bohr2", None)
+            if _kap is not None:
+                _head_details.append(("Thomas-Fermi", f"kappa_TF^2 = {float(_kap):.4f} bohr^-2"))
     with timing.section("head.mpa_fit", announce=True,
                         label="tangential head pole fit"):
         # The rows past the fit nodes include the imaginary-axis moment rule,
@@ -608,6 +635,14 @@ def build_tangential_head(handle, header, V_q, wfns, meta, config, *,
             moment_m1=head_moment_m1(samples, points, metal=material_class == "metal"))
     if jax.process_index() == 0:
         log.debug(head_moment_report(head))
+        _hprov = head.get("provenance") or {}
+        if _hprov.get("moment_m1") is not None:
+            _m1 = float(np.real(_hprov["moment_m1"]))
+            _mrule = str(_hprov.get("moment_rule") or "24-pt GL")
+            _head_details.append((
+                "head M_-1 pin",
+                f"{_m1:.4g} ({_mrule}; controls dSigma/dw & Z)",
+            ))
         from common.production_report import emit_milestone
         emit_milestone(
             "Computed q -> 0 head-wing corrections",

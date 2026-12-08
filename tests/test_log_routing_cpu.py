@@ -424,7 +424,7 @@ def test_gw_report_redesign_contracts(tmp_path):
     assert "insulator, DFT gap 1.000 eV" in txt
     assert "  time reversal    broken (magnetic)\n" in txt
     assert "centroid orbit" not in txt and "not a symmetry alone" not in txt
-    assert "[1:30] x [1:100]" in txt and "protected x summed" in txt and "5 meV rule ~" in txt
+    assert "[1:30] x [1:100]" in txt and "protected x summed" in txt and "5 meV RMS Sigma_x rule ~" in txt
     assert "VBM (ik, band)" not in txt and "d_gap (eV)" in txt and "gap character" in txt
     assert "provenance" not in txt.lower()
     for ln in txt.splitlines():

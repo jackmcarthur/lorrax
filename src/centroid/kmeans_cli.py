@@ -1201,7 +1201,8 @@ def _select_and_report(args, run, stages):
         else:
             rule_extra = tuple(compact_count_rule_rows(
                 counted[0], written=n_unique, refined=refined,
-                budget=budget, auto=sel.auto))
+                budget=budget, auto=sel.auto,
+                occupied_boundary=int(wfn.nelec)))
     report.emit_lines(kmeans_results_lines(
         requested=N_c, candidates=M_cand, pool=n_pool, written=n_unique,
         out_file=out_file, orbit_aware=orbit_aware, n_sym=n_sym,

@@ -2753,7 +2753,10 @@ def main(argv=None):
                                     _bse_grid_rank_records,
                                     _bse_grid_quality_records)
         stage_row("band window", f"{n_val} valence x {n_cond} conduction bands "
-                                 f"on {nkx} x {nky} x {nkz} k; degeneracy "
+                                 + (f"[widened from {int(args.n_val)}v x {int(args.n_cond)}c for multiplet closure] "
+                                    if (args.n_val is not None and args.n_cond is not None
+                                        and (n_val != int(args.n_val) or n_cond != int(args.n_cond))) else "")
+                                 + f"on {nkx} x {nky} x {nkz} k; degeneracy "
                                  f"{args.band_degeneracy}, tolerance "
                                  f"{float(args.degeneracy_tol_ry) * RY2EV * 1.0e3:.3f} meV"
                                  + ("; QP energies from " + os.path.basename(str(args.eqp))
@@ -3464,6 +3467,10 @@ def main(argv=None):
             _path_ev, Qpath[:nQ_path], node_idx, node_labels,
             hermiticity=_exb_hermiticity_text(args),
             certificate=_cert_text,
+            band_window=(f"{n_val}v x {n_cond}c (widened from {int(args.n_val)}v x {int(args.n_cond)}c "
+                         "for multiplet closure)"
+                         if (args.n_val is not None and args.n_cond is not None
+                             and (n_val != int(args.n_val) or n_cond != int(args.n_cond))) else None),
             files=(f"{os.path.basename(args.out_prefix)}.dat (all levels)"
                    + ("" if args.no_plot else
                       f", {os.path.basename(args.out_prefix)}.png"))))

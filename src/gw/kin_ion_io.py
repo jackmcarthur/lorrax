@@ -290,10 +290,12 @@ def _report_run_facts(report, *, wfn, wfn_path, sym, meta, ctx, params, bispinor
         "Output writer  : SlabIO collective write from the band shards",
     ))
     nelec = int(wfn.nelec)
+    deep_note = (f"; incl. deep {band_range(0, nelec - nval)}"
+                 if nval < nelec else "")
     report.parameters((
         ParameterRow("operator", "T + V_loc + V_NL (V_H live in GW)", "default"),
         ParameterRow("sys_dim", "2D slab" if ctx.truncation_2d else f"{int(sys_dim)}D", sys_dim_source),
-        ParameterRow("bands_written", f"{band_range(0, nb_eff)} ({nb_eff} of {int(wfn.nbands)})", "deck"),
+        ParameterRow("bands_written", f"{band_range(0, nb_eff)} ({nb_eff} of {int(wfn.nbands)}{deep_note})", "deck"),
         ParameterRow("protected", f"{band_range(max(0, nelec - nval), nelec)}v + {band_range(nelec, nb_window)}c", "deck"),
     ))
     natoms = int(np.asarray(wfn.atom_crys).shape[0])
@@ -585,11 +587,11 @@ def main(argv=None):
             "Swept <mk|T + V_loc + V_NL|nk>",
             elapsed_s=getattr(sweep, "elapsed", None),
             details=(
-                ("shape", f"{int(nk_irr)} star-wedge k x ({nb_eff} x {nb_eff}) bands"),
+                ("shape", f"{int(nk_irr)} IBZ k x ({nb_eff} x {nb_eff}) bands"),
             ),
         )
         stages.result(f"<mk|T+V_loc+V_NL|nk> on bands {band_range(0, nb_eff)}, "
-                      f"{int(nk_irr)} star-wedge k")
+                      f"{int(nk_irr)} IBZ k")
 
         # ---- write: SlabIO from the sweep's shards --------------------------
         # The star-wedge slab, not its full-BZ broadcast: the reader unfolds
@@ -611,7 +613,7 @@ def main(argv=None):
             os.path.abspath(out_path),
             size_bytes=os.path.getsize(out_path) if os.path.exists(out_path) else None,
             elapsed_s=getattr(_sec_wh5, "elapsed", None),
-            dims=f"{int(nk_irr)} star-wedge k x ({nb_eff} x {nb_eff})",
+            dims=f"{int(nk_irr)} IBZ k x ({nb_eff} x {nb_eff})",
             note=f"{sym.nk_tot / max(int(nk_irr), 1):.2f}x symmetry compression",
         )
 

@@ -48,11 +48,11 @@ def band_slice(lo: int, hi: int) -> str:
 #: What each self-energy ansatz is: its short name and its METHOD sentence.
 _MODE_METHOD = {
     "x_only": ("bare exchange", "bare exchange only (Sigma_x): no screening"),
-    "cohsex": ("COHSEX", "static COHSEX: screened exchange plus Coulomb hole at omega = 0"),
+    "cohsex": ("COHSEX", "static COHSEX (partial band sum; matches BGW CH'/Sig')"),
     "gn_ppm": ("GN-PPM", "Godby-Needs plasmon-pole GW, one pole per element"),
     "hl_ppm": ("HL-PPM", "Hybertsen-Louie plasmon-pole GW"),
     "mpa": ("MPA", "full-frequency GW, elementwise multipole model of W"),
-    "tangential": ("tangential", "full-frequency GW, tangential model of W"),
+    "tangential": ("tangential", "full-frequency GW, tangential pole model of W"),
 }
 _DIM_EFFECT = {
     3: "3D bulk: no Coulomb truncation",
@@ -135,17 +135,23 @@ def stored_w0_row(config) -> str | None:
 
 #: Concise single-line QP Hamiltonian descriptions (no verbose essays).
 _QP_HAMILTONIAN_SHORT = {
-    "one_shot_dft": "full-matrix H(QP) at E_DFT (Hermitian QSGW symmetrization)",
+    "one_shot_dft": "full-matrix H(QP) at E_DFT (Hermitian 1/2[Sigma(E_i)+Sigma(E_j)]^h)",
     "one_shot_diag": "diagonal G0W0 on fixed DFT states",
     "diagonal": "diagonal G0W0 on fixed DFT states",
-    "self_consistent": "self-consistent QSGW full-matrix H(QP)",
+    "self_consistent": "self-consistent QSGW full-matrix 1/2[Sigma(E_i)+Sigma(E_j)]^h",
 }
 
 
 def method_rows(config) -> list[tuple[str, str]]:
-    """The METHOD block: crisp, single-line physics summary from resolved config."""
+    """The METHOD block: crisp, physics-informed summary from resolved config."""
     mode, solver = config.compute_mode.value, config.qp_solver.value
     short, what = _MODE_METHOD.get(mode, (mode, mode))
+    sig_cfg = getattr(config, "sigma", None)
+    freq_int = str(getattr(sig_cfg, "frequency_integration", "pole_model") or "pole_model")
+    is_cd = (mode == "mpa" and freq_int == "contour_deformation")
+    if is_cd:
+        short = "CD"
+        what = "full-frequency GW, contour deformation (no pole model)"
     sc = solver == "self_consistent"
     qp_desc = _QP_HAMILTONIAN_SHORT.get(solver, qp_solver_semantics(solver).description)
     rows = [
@@ -153,8 +159,8 @@ def method_rows(config) -> list[tuple[str, str]]:
         ("self-energy", what),
         ("QP Hamiltonian", qp_desc),
     ]
+    diagrams = getattr(getattr(getattr(config, "screening", None), "diagrams", None), "value", "w_rpa")
     if config.compute_mode.needs_screening:
-        diagrams = config.screening.diagrams.value
         screening = {
             "w_rpa": "RPA screened Coulomb interaction (Dyson in chi0)",
             "w_bse": "BSE-screened Coulomb (electron-hole ladder in W)",
@@ -163,13 +169,16 @@ def method_rows(config) -> list[tuple[str, str]]:
         if getattr(config.screening, "source", "compute") == "bgw_epsmat":
             screening = "imported BerkeleyGW epsilon projected on zeta (bgw_epsmat)"
         omega_p = float(getattr(getattr(config, "ppm", None), "omega_p", 0.0) or 0.0) * RYD_TO_EV
-        screening += {
-            "gn_ppm": f"; z = 0, i {omega_p:.2f} eV",
-            "hl_ppm": f"; z = 0, {omega_p:.2f} eV",
-            "cohsex": "; static z = 0",
-            "mpa": "; tangential frequency samples",
-            "tangential": "; tangential frequency samples",
-        }.get(mode, "")
+        if is_cd:
+            screening += "; imaginary-axis GL + real-axis residues"
+        else:
+            screening += {
+                "gn_ppm": f"; z = 0, i {omega_p:.2f} eV",
+                "hl_ppm": f"; z = 0, {omega_p:.2f} eV",
+                "cohsex": "; static z = 0",
+                "mpa": "; double-parallel complex MPA grid",
+                "tangential": "; tangential frequency supports & moments M_1, M_3",
+            }.get(mode, "")
         rows.append(("screening", screening))
         stored = stored_w0_row(config)
         if stored is not None:
@@ -178,12 +187,41 @@ def method_rows(config) -> list[tuple[str, str]]:
     source = str(config.head.wcoul0_source)
     if getattr(config.screening, "source", "compute") == "bgw_epsmat":
         source = "bgw_eps0mat"
-    head_text = ("off (no q->0 cell term)" if head == "off" else
-                 f"{head} ({'local fields' if head == 'full' else 'no local fields'}), "
-                 + {"s_tensor": "S tensor from dipole.h5",
-                    "epshead": "from epsilon head",
-                    "bgw_eps0mat": "BerkeleyGW eps^-1_00(q0)",
-                    }.get(source, f"source {source}"))
+    sys_dim = int(getattr(config, "sys_dim", 3) or 3)
+    if sys_dim == 2:
+        quad_desc = "WS polygon Duffy-Gauss (16,24,32)"
+    elif sys_dim == 0:
+        quad_desc = "WS real-space FFT (finite G=0)"
+    else:
+        sphere = bool(getattr(config.head, "head_minibz_average", False))
+        quad_desc = "Sobol mini-BZ + BT sphere" if sphere else "Sobol mini-BZ"
+    if head == "off":
+        head_text = "off (no q->0 cell term; brute-force k-grid convergence)"
+    else:
+        if diagrams in ("w_bse", "w_rpa_resolvent"):
+            fold_desc = "micro-reducible resolvent (wings + ladder in H_Gamma)"
+        elif config.bispinor and getattr(getattr(config, "bispinor_gw", None), "value", "") == "full_tangential":
+            fold_desc = "direct 4x4 photon Dyson (no local-field wing fold)"
+        else:
+            fold_desc = "folded local-field wings Y W(Gamma,z) Z/Omega"
+        src_desc = {
+            "s_tensor": "S tensor from dipole.h5",
+            "epshead": "static eps_00 (Ismail-Beigi)",
+            "bgw_eps0mat": "BerkeleyGW eps^-1_00(q0)",
+        }.get(source, f"source {source}")
+        if getattr(config.head, "dense_file", None):
+            src_desc += " + dense-k head"
+        if mode == "x_only":
+            fmodel = "bare <v>"
+        elif mode == "cohsex":
+            fmodel = "static z = 0"
+        elif mode in ("gn_ppm", "hl_ppm"):
+            fmodel = "1-pole plasmon fit"
+        elif diagrams in ("w_bse", "w_rpa_resolvent"):
+            fmodel = "certified Hermite-Ritz + GL M_-1"
+        else:
+            fmodel = "MPA pole fit + 24-pt GL M_-1 pin"
+        head_text = f"{fold_desc}; {src_desc}; {quad_desc}; {fmodel}"
     overrides = []
     for attr, lbl in (("vhead", "vhead"), ("whead_0freq", "whead(0)"), ("whead_imfreq", "whead(iw)")):
         val = getattr(config.head, attr, None)
@@ -192,6 +230,18 @@ def method_rows(config) -> list[tuple[str, str]]:
     if overrides:
         head_text += " [override: " + ", ".join(overrides) + "]"
     rows.append(("q->0 head", head_text))
+    if sys_dim == 3:
+        mc_body = bool(getattr(config.head, "mc_average_vcoul_body", True))
+        mc_place = str(getattr(config.head, "mc_average_placement", "off") or "off")
+        if mc_body:
+            qnz = "3D Sobol mini-BZ avg on argmin|q+G|^2"
+            if mc_place == "bgw":
+                qnz += "; post-Dyson Schur head+wing rescale (BGW parity)"
+        else:
+            qnz = "pointwise 3D 8pi/|q+G|^2 (MC body avg off)"
+        rows.append(("q!=0 Coulomb", qnz))
+    elif sys_dim == 2:
+        rows.append(("q!=0 Coulomb", "2D Ismail-Beigi truncated pointwise (no q!=0 MC avg)"))
     if getattr(getattr(config, "paths", None), "hubbard_input", None):
         rows.append(("DFT+U", "i[r, V_U] included in velocity & q->0 head"))
     if config.bispinor:
@@ -1143,7 +1193,8 @@ def _centroid_count_rule_summary(*, wfn, band_slices, zeta_ranges,
             pred = int(rule.refined)
             if pred >= 500:
                 pred = int(round(pred, -1))
-            text += f"; 5 meV rule ~{pred} sites"
+            ratio = float(n_rmu) / max(float(rule.refined), 1.0)
+            text += f"; 5 meV RMS Sigma_x rule ~{pred} sites ({ratio:.2f}x)"
     except Exception:                       # noqa: BLE001
         pass
     return text
@@ -1154,12 +1205,15 @@ def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
                       n_electrons: float | None = None, config=None,
                       verbose: bool = False) -> list[str]:
     """The BAND WINDOWS block: concise 3-column table with 1-based slice
-    notation and energy spans, followed by a single ISDF centroid / 5 meV rule
-    summary line."""
+    notation and energy spans, followed by requested-vs-selected notes and
+    ISDF centroid / 5 meV rule summary."""
     b = band_slices
     b4_logical = int(getattr(b, "b4_logical", b.b4))
     chi_top = min(int(b.b4_chi), b4_logical)
     sig_top = min(int(b.b4_sigma), b4_logical)
+    z_left = (int(zeta_ranges[0][0]), int(zeta_ranges[0][1]))
+    z_right = (int(zeta_ranges[1][0]), min(int(zeta_ranges[1][1]), b4_logical))
+    clipped_zeta_ranges = (z_left, z_right)
 
     energies_ev = None
     ref_ev = 0.0
@@ -1179,18 +1233,29 @@ def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
         except Exception:                   # noqa: BLE001
             energies_ev = None
 
+    zeta_note = "protected x summed"
+    if z_right[1] < max(chi_top, sig_top):
+        zeta_note = "narrowed via zeta_nband"
     table_rows = [
         ("occupied", band_slice(b.b0, b.b2),
          _window_energy_span(energies_ev, ref_ev, int(b.b0), int(b.b2))),
-        ("protected (QP)", band_slice(b.b0, b.b3),
-         _window_energy_span(energies_ev, ref_ev, int(b.b0), int(b.b3))),
+    ]
+    if int(b.b1) > int(b.b0):
+        table_rows.append((
+            "requested val", band_slice(b.b1, b.b2),
+            _window_energy_span(energies_ev, ref_ev, int(b.b1), int(b.b2)),
+        ))
+    prot_span = _window_energy_span(energies_ev, ref_ev, int(b.b0), int(b.b3))
+    if int(b.b1) > int(b.b0):
+        prot_span += f" (incl. deep {band_slice(b.b0, b.b1)})"
+    table_rows.extend([
+        ("protected (QP)", band_slice(b.b0, b.b3), prot_span),
         ("chi0 / W sum", band_slice(b.b0, chi_top),
          _window_energy_span(energies_ev, ref_ev, int(b.b0), chi_top)),
         ("Sigma sum", band_slice(b.b0, sig_top),
          _window_energy_span(energies_ev, ref_ev, int(b.b0), sig_top)),
-        ("zeta fit", f"{band_slice(*zeta_ranges[0])} x {band_slice(*zeta_ranges[1])}",
-         "protected x summed"),
-    ]
+        ("zeta fit", f"{band_slice(*z_left)} x {band_slice(*z_right)}", zeta_note),
+    ])
     sc_cfg = getattr(config, "sc", None) if config is not None else None
     fc = int(getattr(sc_cfg, "frozen_core_bands", 0) or 0) if sc_cfg is not None else 0
     if fc > 0 and getattr(getattr(config, "qp_solver", None), "value", None) == "self_consistent":
@@ -1198,6 +1263,22 @@ def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
             0, ("frozen core", band_slice(0, fc),
                 _window_energy_span(energies_ev, ref_ev, 0, fc)),
         )
+    cc = getattr(meta, "coarse_class", None) if meta is not None else None
+    n_coarse = int(getattr(cc, "n_coarse", 0) or 0) if cc is not None else 0
+    if n_coarse > 0:
+        semi_mode = str(getattr(sc_cfg, "semicore", "dft") or "dft") if sc_cfg is not None else "dft"
+        c_span = _window_energy_span(energies_ev, ref_ev, 0, n_coarse)
+        if getattr(getattr(config, "qp_solver", None), "value", None) == "self_consistent" and semi_mode == "dft":
+            c_span += " (pinned E_DFT)"
+        table_rows.append(("semicore", band_slice(0, n_coarse), c_span))
+    tx_skip = int(getattr(meta, "transverse_exchange_skip_bands", 0) or 0) if meta is not None else 0
+    if tx_skip > 0:
+        table_rows.append(("TT exch skip", band_slice(0, tx_skip),
+                           _window_energy_span(energies_ev, ref_ev, 0, tx_skip)))
+    dens_stop = int(getattr(wfn, "physical_density_band_stop", 0) or 0) if wfn is not None else 0
+    if material_class == "metal" and dens_stop > int(b.b2):
+        table_rows.append(("density support", band_slice(0, dens_stop),
+                           _window_energy_span(energies_ev, ref_ev, 0, dens_stop) + " (fractional occ)"))
     w_role = max(16, *(len(r[0]) for r in table_rows))
     w_band = max(19, *(len(r[1]) for r in table_rows))
     lines = table_lines(
@@ -1207,7 +1288,7 @@ def band_window_lines(band_slices, zeta_ranges, *, wfn=None, centroids=None,
         align="lll",
     )
     centroid_line = _centroid_count_rule_summary(
-        wfn=wfn, band_slices=band_slices, zeta_ranges=zeta_ranges,
+        wfn=wfn, band_slices=band_slices, zeta_ranges=clipped_zeta_ranges,
         centroids=centroids, meta=meta,
     )
     if centroid_line:
@@ -2118,10 +2199,10 @@ class GWProductionReport(ProductionReport):
                 sigma_result=None, sc_run=None, material_class: str | None = None,
                 sigma_lorentz_diag_skn_ry=None, head_sigma_split_skn_ry=None,
                 sigma_c_odd_at_dft_ev=None, sig_x_diag_ry=None,
-                sigma_c_at_dft_ev=None) -> None:
+                sigma_c_at_dft_ev=None, vxc_range_ev=None) -> None:
         """RESULTS: the band edges of DFT, eqp0, eqp1 and the full-matrix H(QP)
-        (or metallic E_F + QP shifts for metals), plus optional bispinor Lorentz
-        sector and TR-odd self-energy tables."""
+        (or metallic E_F + QP shifts for metals), plus on-shell Z-factor,
+        optional bispinor Lorentz sector, and TR-odd self-energy tables."""
         dft = np.asarray(e_dft_ry, dtype=np.float64) * RYD_TO_EV
         qp = np.asarray(e_qp_ry, dtype=np.float64) * RYD_TO_EV
         if self.rank != 0:
@@ -2164,6 +2245,39 @@ class GWProductionReport(ProductionReport):
                 reference=str(reference) if reference else None))
         else:
             self.emit_lines(results_lines(rows, valence_band=valence))
+        # On-shell Z-factor summary (analytical dSigma_c/domega) & implied V_xc sanity
+        diag_kv: list[tuple[str, str]] = []
+        on_shell = getattr(sigma_result, "sigma_c_on_shell", None) if sigma_result is not None else None
+        if on_shell is not None:
+            try:
+                op = np.asarray(on_shell)
+                if op.ndim == 3 and op.shape[0] >= 4:
+                    ds = np.real(op[2])
+                    cov = np.real(op[3]) != 0.0
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        z_arr = np.where(cov, 1.0 / (1.0 - ds), np.nan)
+                    fin = np.isfinite(z_arr)
+                    if np.any(fin):
+                        zf = z_arr[fin]
+                        n_out = int(np.count_nonzero((zf <= 0.0) | (zf > 1.0)))
+                        z_parts = []
+                        iv, ic = valence - first, valence + 1 - first
+                        if not is_metal and 0 <= iv < dft.shape[1] and 0 <= ic < dft.shape[1] and z_arr.shape == dft.shape:
+                            kv = int(np.argmax(dft[:, iv]))
+                            kc = int(np.argmin(dft[:, ic]))
+                            if np.isfinite(z_arr[kv, iv]) and np.isfinite(z_arr[kc, ic]):
+                                z_parts.append(f"Z_VBM = {float(z_arr[kv, iv]):.3f}, Z_CBM = {float(z_arr[kc, ic]):.3f}")
+                        z_parts.append(f"range [{float(zf.min()):.3f}, {float(zf.max()):.3f}]")
+                        z_parts.append(f"{n_out} outside (0, 1]")
+                        diag_kv.append(("Z-factor", "; ".join(z_parts)))
+            except Exception:                   # noqa: BLE001
+                pass
+        if vxc_range_ev is not None:
+            lo_v, hi_v = float(vxc_range_ev[0]), float(vxc_range_ev[1])
+            ok_v = (-50.0 <= lo_v and hi_v <= 2.0)
+            diag_kv.append(("implied V_xc", f"[{lo_v:+.2f}, {hi_v:+.2f}] eV ({'PASS' if ok_v else 'check'})"))
+        if diag_kv:
+            self.emit_lines(kv_lines(diag_kv))
         extra_lorentz = lorentz_sector_lines(
             sigma_lorentz_diag_skn_ry=sigma_lorentz_diag_skn_ry,
             head_sigma_split_skn_ry=head_sigma_split_skn_ry,

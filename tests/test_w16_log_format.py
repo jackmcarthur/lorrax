@@ -509,3 +509,100 @@ def test_gw_modes_quadrature_and_sanity_warning_classification(tmp_path):
     assert "ladder head fit" in lad_txt
     assert "ladder W0_ladder persist" in lad_txt
     assert all(len(ln) <= blocks.WIDTH for ln in lad_txt.splitlines())
+
+
+def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
+    """Verify Pass 2 upgrades: 3-15 line default MEMORY PLAN, accurate MPA/CD/head METHOD,
+    BAND WINDOWS logical clipping + requested val, BSE bright-dark onset, and clean vocab."""
+    from common import memory_plan as mp
+    from common.preprocessing_output import kin_ion_result_rows
+    from bse import report_lines as bse_rl
+    from gw.production_report import band_window_lines, method_rows
+    from gw import sc_report
+
+    # 1. Every driver default MEMORY PLAN has 3..15 lines with per-stage peak table & <= 92 cols.
+    plans = [
+        mp.build_gw_memory_plan(nk=64, nq_irr=10, nb_sigma=32, nb_chi=200, n_mu=800,
+                                nspinor=2, mesh_shape=(2, 2), budget_bytes=31.47e9,
+                                limit_bytes=35.0e9, total_bytes=42.4e9),
+        mp.build_htransform_memory_plan(nk_coarse=64, nb_fit=24, nspinor=2, n_nodes=200,
+                                        nk_target=49, fft_points=64**3, mesh_shape=(2, 2),
+                                        budget_bytes=31.47e9),
+        mp.build_bse_memory_plan(nk_bse=64, n_val=8, n_cond=8, n_mu=800, nspinor=2,
+                                 mesh_shape=(2, 2), budget_bytes=31.47e9),
+        mp.build_exciton_bands_memory_plan(nk_bse=64, nk_coarse=64, n_val=6, n_cond=6, n_mu=800,
+                                           nspinor=2, n_q_path=49, mesh_shape=(2, 2),
+                                           budget_bytes=31.47e9),
+        mp.build_kmeans_memory_plan(nk_tot=64, nb_window=200, nspinor=2, ngkmax=10000,
+                                    fft_points=64**3, n_centroids=800, refine=True,
+                                    mesh_shape=(2, 2), budget_bytes=31.47e9),
+        mp.build_kin_ion_memory_plan(nk_irr=10, nb=100, nspinor=2, ngkmax=10000,
+                                     fft_points=64**3, mesh_shape=(2, 2), budget_bytes=31.47e9),
+        mp.build_dipole_memory_plan(nk_full=64, nk_irr=10, nb_head=200, nspinor=2, ngkmax=10000,
+                                    with_parallel_transport=True, nb_pt=100,
+                                    mesh_shape=(2, 2), budget_bytes=31.47e9),
+    ]
+    for plan in plans:
+        lines = mp.memory_plan_lines(plan, verbose=False)
+        assert 3 <= len(lines) <= 15, f"{plan.driver}: {len(lines)} lines"
+        assert any("Est Peak" in ln for ln in lines)
+        assert all(len(ln) <= blocks.WIDTH for ln in lines)
+
+    # 2. METHOD accurately distinguishes MPA, CD, and tangential + describes head & q!=0.
+    def _mk_cfg(mode_v, freq_int="pole_model", sys_dim=3, diagrams="w_rpa"):
+        return types.SimpleNamespace(
+            compute_mode=types.SimpleNamespace(value=mode_v, needs_screening=(mode_v != "x_only"), is_pole_route=True),
+            qp_solver=types.SimpleNamespace(value="one_shot_dft"),
+            screening=types.SimpleNamespace(diagrams=types.SimpleNamespace(value=diagrams), source="compute"),
+            head=types.SimpleNamespace(
+                correction=types.SimpleNamespace(value="full" if freq_int != "contour_deformation" else "off"),
+                wcoul0_source="s_tensor", dense_file="", head_minibz_average=False,
+                mc_average_vcoul_body=True, mc_average_placement="off",
+                vhead=None, whead_0freq=None, whead_imfreq=None,
+            ),
+            sigma=types.SimpleNamespace(frequency_integration=freq_int),
+            ppm=types.SimpleNamespace(omega_p=1.0),
+            sys_dim=sys_dim, bispinor=False, paths=types.SimpleNamespace(hubbard_input=None),
+            write_restart_tensors=False,
+        )
+
+    mpa_m = dict(method_rows(_mk_cfg("mpa")))
+    assert "double-parallel complex MPA grid" in mpa_m["screening"]
+    assert "tangential" not in mpa_m["screening"]
+    assert "3D Sobol mini-BZ avg" in mpa_m["q!=0 Coulomb"]
+    cd_m = dict(method_rows(_mk_cfg("mpa", freq_int="contour_deformation")))
+    assert "contour deformation" in cd_m["self-energy"] and "tangential" not in cd_m["screening"]
+    lad_m = dict(method_rows(_mk_cfg("tangential", sys_dim=2, diagrams="w_bse")))
+    assert "micro-reducible resolvent" in lad_m["q->0 head"]
+    assert "WS polygon Duffy-Gauss" in lad_m["q->0 head"]
+
+    # 3. BAND WINDOWS clips padded zeta_ranges to b4_logical and reports requested val when b1 > 0.
+    bs = types.SimpleNamespace(b0=0, b1=10, b2=20, b3=30, b4=104, b4_logical=100, b4_chi=104, b4_sigma=104)
+    bw_txt = "\n".join(band_window_lines(bs, ((0, 30), (0, 104))))
+    assert "[1:30] x [1:100]" in bw_txt and "[1:104]" not in bw_txt
+    assert "requested val" in bw_txt and "[11:20]" in bw_txt and "incl. deep [1:10]" in bw_txt
+
+    # 4. BSE bright-dark optical onset & exciton_bands bandwidth / nonanalytic Q->0.
+    dip = np.ones((4, 3), dtype=np.complex128)
+    dip[0] = 0.0
+    bse_res = "\n".join(bse_rl.bse_results_lines(np.array([1.50, 1.55, 1.60, 1.70]), dipoles=dip, n_k=8))
+    assert "optical onset" in bse_res and "bright-dark split +50.00 meV" in bse_res
+    exb_res = "\n".join(bse_rl.exciton_band_results_lines(
+        np.array([[1.5, 1.6], [1.8, 1.9]]), np.array([[0, 0, 0], [0.5, 0, 0]]),
+        [0, 1], ["G", "M"], hermiticity="ok", certificate="not applicable", files="exb.dat",
+        band_window="6v x 8c (widened from 6v x 6c for multiplet closure)",
+    ))
+    assert "S1 bandwidth" in exb_res and "refit check" not in exb_res and "widened from 6v x 6c" in exb_res
+
+    # 5. SC convergence uses 'protected (QP) bands' + ||f|| meV; kin_ion uses 'IBZ k' (no 'star-wedge').
+    run = sc_report.SCRun()
+    mf = run.map(1)
+    mf.input = "DFT states"; mf.max_abs_ev = 0.01; mf.rms_ev = 0.004; mf.cutoff_ev = 0.005
+    mf.n_bands = 16; mf.gap_ev = 2.5; mf.wall_s = 10.0; mf.matrix_residual_mev = 12.5
+    sc_txt = "\n".join(v for _, v in sc_report.convergence_lines(run))
+    assert "protected (QP) bands" in sc_txt and "non-scissored" not in sc_txt and "||f|| meV" in sc_txt
+    ki_txt = "\n".join(f"{k} {v}" for k, v in kin_ion_result_rows(
+        out_name="kin_ion.h5", bands="1-20", nk_stored=10, nk_full=64, soc="j-resolved",
+        degeneracy=None, hermiticity=1e-15, diag_span_ev=(-20.0, 5.0),
+    ))
+    assert "IBZ k" in ki_txt and "star-wedge" not in ki_txt and "Hermiticity" in ki_txt

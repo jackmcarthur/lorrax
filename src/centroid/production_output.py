@@ -492,8 +492,9 @@ def rank_text(*, prune_rank, written: int, pool: int, unpicked) -> str:
 
 
 def compact_count_rule_rows(rule, *, written: int, refined: bool,
-                            budget=None, auto: bool = False) -> list[tuple[str, str]]:
-    """Compact 2-line count-rule receipt for default ``kmeans.out`` RESULTS."""
+                            budget=None, auto: bool = False,
+                            occupied_boundary: int | None = None) -> list[tuple[str, str]]:
+    """Compact count-rule receipt for default ``kmeans.out`` RESULTS."""
     from .count_rule import BUFFER
     tol = float(rule.tolerance_mev)
     predicted = int(rule.predicted(refined))
@@ -504,10 +505,16 @@ def compact_count_rule_rows(rule, *, written: int, refined: bool,
     rows = [
         ("count rule",
          f"{int(written)} written vs {predicted} predicted ({ratio:.2f}x at "
-         f"{tol:g} meV, {kind}{auto_txt}){short}"),
+         f"{tol:g} meV RMS Sigma_x, {kind}{auto_txt}){short}"),
     ]
+    if occupied_boundary is not None:
+        rows.append(("occupied edge", f"band {int(occupied_boundary)} (nelec boundary)"))
     if budget is not None:
-        rows.append(("safe budget", f"4 S = {budget[0]:.0f} (unrefined upper bound)"))
+        n_mu_b, L, B, S = budget
+        rows.append((
+            "safe budget",
+            f"4 S = {n_mu_b:.0f} [S = (L^1/3 + B^1/3)^3 = {S:.4g} at L={L:g}, B={B:g}]",
+        ))
     return rows
 
 

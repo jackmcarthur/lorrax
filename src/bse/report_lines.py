@@ -134,6 +134,22 @@ def bse_results_lines(energies_ev, *, gap=None, dipoles=None, n_k: int = 1,
         if energies_ev.size:
             rows.append(("binding (S1)", f"{float(gap_ev) - float(energies_ev[0]):.5f} eV "
                                          f"below the {kind} gap"))
+    if dipoles is not None and energies_ev.size:
+        strength = np.sum(np.abs(np.asarray(dipoles, dtype=np.complex128)) ** 2, axis=1)
+        if strength.size == energies_ev.size and float(np.max(strength)) > 0.0:
+            s_max = float(np.max(strength))
+            bright_idx = [i for i, val in enumerate(strength) if float(val) > 1e-3 * s_max]
+            if bright_idx:
+                i_b = bright_idx[0]
+                if i_b == 0:
+                    rows.append(("optical onset", f"S001 ({float(energies_ev[0]):.5f} eV, bright)"))
+                else:
+                    split_mev = (float(energies_ev[i_b]) - float(energies_ev[0])) * 1e3
+                    rows.append((
+                        "optical onset",
+                        f"S{i_b + 1:03d} ({float(energies_ev[i_b]):.5f} eV; "
+                        f"bright-dark split +{split_mev:.2f} meV above dark S001)",
+                    ))
     rows.append(("eigenvectors", eigenvectors or "not written (write_eigenvectors)"))
     if roots_file:
         rows.append(("all roots", f"{n_roots} in {roots_file}, BerkeleyGW's layout"))
@@ -351,8 +367,8 @@ def exb_method_rows(args, *, qpath_summary: str) -> list[tuple[str, str]]:
     full_bse = bool(getattr(args, "full_bse", False))
     full_solver = str(getattr(args, "full_solver", "davidson"))
     formalism = (
-        "finite-Q full BSE (K(Q) = [[A(Q), B(Q)], [B(Q)^H, A(-Q)*]])"
-        if full_bse else "finite-Q Tamm-Dancoff BSE (H(Q) = D_Q + V_Q - W)"
+        "finite-Q full BSE (K(Q) = [[A(Q), B(Q)], [B(Q)^H, A(-Q)*]]; nonanalytic Q->0)"
+        if full_bse else "finite-Q Tamm-Dancoff BSE (H(Q) = D_Q + V_Q - W; nonanalytic Q->0)"
     )
     vq_mode = str(getattr(args, "vq_mode", "interp"))
     exch_desc = {
@@ -483,24 +499,34 @@ def exciton_band_table(path_ev, Qpath, node_idx, node_labels, *,
 
 def exciton_band_results_lines(path_ev, Qpath, node_idx, node_labels, *,
                                hermiticity: str,
-                               certificate: str, files: str) -> list[str]:
-    """The exciton-band RESULTS block: the per-Q table, then the lowest level,
-    the energy range, the alpha-Hermiticity verdict, the refit certificate
-    and the files written."""
+                               certificate: str | None, files: str,
+                               band_window: str | None = None) -> list[str]:
+    """The exciton-band RESULTS block: the per-Q table, lowest level,
+    dispersion bandwidth, Hermiticity, optional refit check, and outputs."""
     levels = np.atleast_2d(np.asarray(path_ev, dtype=np.float64))
     n_q, n_eig = levels.shape
     labels = {int(i): (lbl or "") for i, lbl in zip(node_idx, node_labels)}
     iq, _ = np.unravel_index(int(np.argmin(levels)), levels.shape)
     where = labels.get(int(iq)) or f"iQ {int(iq) + 1}"
+    e1 = levels[:, 0]
+    iq_max = int(np.argmax(e1))
+    where_max = labels.get(iq_max) or f"iQ {iq_max + 1}"
+    bw_ev = float(e1[iq_max] - e1[int(np.argmin(e1))])
     rows = [
         ("levels", f"{n_eig} per Q at {n_q} path points"),
+    ]
+    if band_window:
+        rows.append(("band window", band_window))
+    rows.extend([
         ("lowest E_S", f"{float(levels.min()):.5f} eV at {where}"
                        + (f" (iQ {int(iq) + 1})" if labels.get(int(iq)) else "")),
+        ("S1 bandwidth", f"{bw_ev:.5f} eV (max {float(e1[iq_max]):.5f} eV at {where_max})"),
         ("energy range", f"{float(levels.min()):.5f} .. {float(levels.max()):.5f} eV"),
         ("Hermiticity", hermiticity),
-        ("refit check", certificate),
-        ("written", files),
-    ]
+    ])
+    if certificate and not str(certificate).strip().lower().startswith("not applicable"):
+        rows.append(("refit check", str(certificate)))
+    rows.append(("written", files))
     return results_lines(rows, table=exciton_band_table(
         levels, Qpath, node_idx, node_labels))
 

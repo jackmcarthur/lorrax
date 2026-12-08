@@ -111,16 +111,23 @@ def locality_rows(receipt) -> list[tuple[str, str]]:
 
 
 def kin_ion_result_rows(*, out_name: str, bands: str, nk_stored: int,
-                        nk_full: int, soc: str, degeneracy) -> list[tuple[str, str]]:
+                        nk_full: int, soc: str, degeneracy,
+                        hermiticity: float | None = None,
+                        diag_span_ev: tuple[float, float] | None = None) -> list[tuple[str, str]]:
     """The kin-ion RESULTS rows: what ``kin_ion.h5`` holds and the operator
     check (``degeneracy`` is the check's dict, ``None`` when it did not run)."""
-    return [
+    rows = [
         (out_name, f"T + V_loc + V_NL on bands {bands}, {int(nk_stored)} "
-                   f"star-wedge k (the {int(nk_full)} full-BZ k are rebuilt on read)"),
+                   f"IBZ k ({int(nk_full)} full-BZ k rebuilt on read)"),
         ("V_H", "not stored; gw_jax builds it live in G-space"),
         ("V_NL", soc),
         ("degeneracy test", degeneracy_check_text(degeneracy)),
     ]
+    if hermiticity is not None:
+        rows.append(("Hermiticity", f"max||H - H^dagger|| = {float(hermiticity):.2e} Ry"))
+    if diag_span_ev is not None:
+        rows.append(("diagonal span", f"[{float(diag_span_ev[0]):+.2f}, {float(diag_span_ev[1]):+.2f}] eV"))
+    return rows
 
 
 def dipole_result_rows(*, out_name: str, bands: str, nk: int, velocity: str,
@@ -166,8 +173,14 @@ def parallel_transport_text(*, requested: bool, written: bool,
             body = line[len("Covariant DFT velocity: "):]
             verdict = body.split(";")[0].strip()
             match = re.search(r"Fermi-surface diagonal\)=([0-9.eE+-]+)", body)
+            min_s = re.search(r"min_s=([0-9.eE+-]+)", body)
+            extra = []
+            if match:
+                extra.append(f"eps_link = {match.group(1)} (tol 5.0e-3)")
+            if min_s:
+                extra.append(f"min s_i = {min_s.group(1)}")
             return ("parallel_transport.h5 written; covariant velocity " + verdict
-                    + (f", head relative L2 {match.group(1)}" if match else ""))
+                    + (", " + ", ".join(extra) if extra else ""))
     return "parallel_transport.h5 written"
 
 

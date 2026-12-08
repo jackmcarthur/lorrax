@@ -222,23 +222,33 @@ def _short_stage(name: str) -> str:
 
 
 def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
-    """Render ``MEMORY PLAN`` (2 lines default; stage + route tables when verbose), <= 92 cols."""
+    """Render ``MEMORY PLAN`` (7-13 lines default with per-stage peak table;
+    full LA route table added when ``verbose=True``), strictly <= 92 cols."""
     px, py = max(1, int(plan.mesh_shape[0])), max(1, int(plan.mesh_shape[1]))
     ranks = px * py
     budget = float(plan.budget_bytes)
+    limit = float(plan.limit_bytes)
+    total = float(plan.total_bytes)
     ps = plan.peak_stage
     peak_name = _short_stage(ps.name)
 
     if budget > 0.0:
+        pool_bits = []
+        if limit > 0.0 and abs(limit - budget) >= 0.05 * GB:
+            pool_bits.append(f"pool {fmt_gb(limit)}")
+        if total > 0.0 and abs(total - max(limit, budget)) >= 0.05 * GB:
+            pool_bits.append(f"card {fmt_gb(total)}")
+        pool_prefix = (", ".join(pool_bits) + "; ") if pool_bits else ""
         budget_tail = (
-            f"{px}x{py} {plan.backend}, P={ranks}, linalg={plan.linalg}"
+            f"{pool_prefix}{px}x{py} {plan.backend}, P={ranks}, linalg={plan.linalg}"
             + (f", tile={fmt_gb(plan.tile_bytes)}" if verbose else "")
         )
         pct = 100.0 * ps.peak_bytes / budget
         free_str = fmt_headroom_gb(budget - ps.peak_bytes)
+        scale_note = f"; {ps.scaling}" if ps.scaling else ""
         peak_val = (
             f"{fmt_gb(ps.peak_bytes)}/rank in {peak_name} "
-            f"({pct:.0f}% of budget, {free_str} free)"
+            f"({pct:.0f}% of budget, {free_str} free{scale_note})"
         )
         rows = [
             ("device budget", f"{fmt_gb(budget)}/rank ({budget_tail})"),
@@ -247,8 +257,13 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
     else:
         rows = [
             ("device mesh", f"{px}x{py} {plan.backend}, P={ranks}, linalg={plan.linalg}"),
-            ("estimated peak", f"{fmt_gb(ps.peak_bytes)}/rank in {peak_name}"),
+            ("estimated peak", f"{fmt_gb(ps.peak_bytes)}/rank in {peak_name} ({ps.scaling})"),
         ]
+    if plan.routes and not verbose:
+        route_summary = "; ".join(
+            f"{r.op.split(' ', 1)[0]}: {r.route}" for r in plan.routes
+        )
+        rows.append(("dense LA routes", route_summary))
     if plan.host_peak_bytes and plan.host_peak_bytes >= 0.5 * GB:
         rows.append(("host peak est.", f"{fmt_gb(plan.host_peak_bytes)}/rank"))
 
@@ -257,9 +272,6 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
     for k, v in rows:
         wrapped = blocks.wrap_value(v, first_col=col)
         lines += blocks.kv_lines([(k, wrapped[0])]) + wrapped[1:]
-
-    if not verbose:
-        return lines
 
     if plan.stages:
         lines.append("")
@@ -279,6 +291,9 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
             widths=(24, 9, 10, 10, 33),
             align="lrrll",
         ))
+
+    if not verbose:
+        return lines
 
     if plan.routes:
         lines.append("")
@@ -412,7 +427,7 @@ def _gw_stages_and_routes(
 
     room = max(0.0, budget - s1_bytes)
     stages: list[StageEstimate] = [
-        StageEstimate("1. WFN & ISDF carriers", s1_bytes, s1_scale, s1_tensor),
+        StageEstimate("1. Resident psi & V(q)", s1_bytes, s1_scale, s1_tensor),
         StageEstimate("2. ISDF basis fit", s2_bytes, "O(1)", s2_tensor),
     ]
     routes: list[RouteEstimate] = []
@@ -628,7 +643,7 @@ def build_htransform_memory_plan(
         eval_ws = min(4.0 * tile, 8.0 * c128 * r_gal * r_gal / max(1, side))
         s_eval = fh_bytes + eval_ws
         out = [
-            StageEstimate("1. Galerkin basis", s_gal, "O(1)", "psi_nodes + Gram [R,R]/P"),
+            StageEstimate("1. Galerkin basis", s_gal, "O(1)", "Galerkin psi + Gram [R,R]/P"),
             StageEstimate("2. f(H)_R & k-eval", s_eval, "O(1)", f"f(H)_R [{nk_c},{r_gal},{r_gal}]/P + eigh"),
         ]
         if n_mu_out > 0:
@@ -698,7 +713,7 @@ def build_bse_memory_plan(
         s_solve = w_r + v_0 + psi_legs + dav_basis + matvec_m
         return (
             StageEstimate("1. Kernel & WFN load", s_load, "O(sqrt(P))" if p > 1 and psi_legs > w_r else "O(1)",
-                          "W_R(R,mu,mu)/P + psi_vc(k,b,mu)/sqrt(P)"),
+                          "W_R/P + psi_vc(k,b,mu)/sqrt(P)"),
             StageEstimate("2. BSE eigensolve", s_solve, "O(1)",
                           f"W_R + Davidson ({m_max} vecs) + W_blk"),
         )
@@ -914,7 +929,7 @@ def build_kin_ion_memory_plan(
         return (
             StageEstimate("1. Potentials & V_NL", v_loc, "O(1)", "V_loc(r) + Kleinman-Bylander beta"),
             StageEstimate("2. T+V_loc+V_NL sweep", panel_ws + h_out, "O(1)",
-                          "tiled FFT/V_NL panels + H_ki(k,b,b)/P"),
+                          "FFT/V_NL tiles + H_ki(k,b,b)/P"),
         )
 
     stages = _stages_for_p(ranks)
