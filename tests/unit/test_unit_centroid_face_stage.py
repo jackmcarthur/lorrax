@@ -166,6 +166,7 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
         f"  [refine] J {r['j_start']:.6e} -> {r['j_end']:.6e} in {r['evals']} evaluations ({r['iterates']} iterates, "
         "stopped by", "  [refine] exchange error by 8 validation probes (not the descent's)"]
     assert "blocks of 6, 4 and 3 bands as 6, 4 and 3 (exact/exact/exact; sizes 0,0,0 from --refine-sketch)" in text
+    assert "13 bands in the descent, 13.4 pairs per point, every k and q with unit weight" in text   # 8 x 6 x 7 / 25
     assert "every k and q with unit weight, no symmetry reduction; the estimate on the 4 left bands within 10 eV " \
            "of the gap x 4 occupied right bands, exact" in text
     assert "over k and the 4 left bands within 10 eV of the gap" in text and "near-gap bands only" in text
@@ -449,8 +450,11 @@ def test_face_options_and_its_memory_gate(monkeypatch):
     assert call(25) == (True, None)
     ok, why = call(200000)
     assert not ok and "GB per card for 200000 points on 8 k with the face step (80 GB available)" in why
-    # ... and only after the rule's K (K x 3 K x 8 >= 800000: 192) was lowered to its smallest
-    assert why.endswith("at band sketch 32,32,64, the smallest of the rule")
+    # ... and only after the rule's K (K x 3 K x 8 >= 800000: 192) was lowered as far as 1.5 pairs per point
+    # allow (K x 3 K x 8 >= 300000: 112)
+    assert why.endswith("at band sketch 112,112,224, the smallest with 1.5 pairs per point")
+    ok, why = call(1000000 // 100 * 22)                                    # 220000 points: the same floor
+    assert not ok and "band sketch 128,128,256" in why
     with pytest.raises(ValueError, match="GATE refine_memory"):
         call(200000, strict=True)
     # sizes named on the command line are never lowered
@@ -520,9 +524,11 @@ def test_face_memory_estimate_against_the_measured_cases():
         assert est(points, k_used) <= allowed                                  # --refine auto keeps the refinement
         assert gb is None or abs(est(points, k_used) - gb) < 0.1, points
     assert est(13122, 48) > allowed and est(15309, 48) > allowed and est(17496, 48) > allowed
-    # 30000 points do not fit at the smallest sketch: --refine auto then writes the unrefined set
-    assert fitted_sketch(30000, 9, lambda s: est(30000, s[0]) <= allowed) == ((32, 32, 64), 80)
-    assert est(30000, 32) > allowed
+    # 21870 and 30000 points: the lowering stops at 1.5 pairs per point (K = 48), which does not fit, and
+    # --refine auto then writes the unrefined set (K = 32 is not tried: 1.3 and 0.9 pairs per point)
+    for points, k_rule in ((21870, 64), (30000, 80)):
+        assert fitted_sketch(points, 9, lambda s: est(points, s[0]) <= allowed) == ((48, 48, 96), k_rule)
+        assert est(points, 48) > allowed
 
 
 def test_face_sketch_is_lowered_until_the_step_fits():
@@ -555,6 +561,15 @@ def test_face_sketch_is_lowered_until_the_step_fits():
     assert seen == {(64, True), (48, True), (32, True), (32, False)}           # every outcome was met
     # fewer judged left bands (the near-gap ones, known once the energies are read) never need more
     assert call(40e9, n_judged=10)[3] <= call(40e9)[3]
+    # the floor: at 21870 points the rule's 64 may be lowered to 48 (1.5 pairs per point) and no further, so a
+    # card that would hold K = 32 but not 48 gets 48 with its estimate above the allowance (the caller refuses)
+    far = lambda limit, sketch=None: face_sketch_sizes(args(sketch), wfn, windows, box, 21870, mesh, limit)
+    at48, at32 = far(60e9, "48,48,96")[3], far(60e9, "32,32,64")[3]
+    assert at32 < at48
+    limit = 0.5 * (at32 + at48) / DEVICE_FRACTION
+    sizes, by_rule, lowered_from, est = far(limit)
+    assert (sizes, by_rule, lowered_from) == ((48, 48, 96), True, 64) and est > DEVICE_FRACTION * limit
+    assert far(limit, "32,32,64")[3] <= DEVICE_FRACTION * limit         # ... which K = 32 would have met
 
 
 # ── shared code the face branch changed: the card limit, the descent's stop hook ──────────────────────────────────────

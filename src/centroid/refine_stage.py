@@ -667,6 +667,7 @@ class FaceBands:
     intake: str
     judged: np.ndarray | None = None
     lowered_from: int | None = None
+    pairs_per_point: float | None = None        # n_k x left x right bands of the descent per point
 
     @property
     def n_sketch(self) -> int:
@@ -688,10 +689,11 @@ class FaceBands:
         how = "by the rule" if self.by_rule else "from --refine-sketch"
         if self.lowered_from is not None:
             how += f", lowered from {int(self.lowered_from)} to {int(self.sizes[0])} for memory"
+        pairs = "" if self.pairs_per_point is None else f", {self.pairs_per_point:.1f} pairs per point"
         return ("  [refine] band sketch: left, occupied and empty blocks of "
                 f"{before[0]}, {before[1]} and {before[2]} bands as {after[0]}, {after[1]} and {after[2]} ({kinds}; "
                 f"sizes {sizes} {how}); {self.n_sketch} bands "
-                f"in the descent, every k and q with unit weight, no symmetry reduction; the estimate on the "
+                f"in the descent{pairs}, every k and q with unit weight, no symmetry reduction; the estimate on the "
                 f"{self.n_judged} left bands within {NEAR_GAP_EV:g} eV of the gap x {self.n_exact - self.n_judged} "
                 f"occupied right bands, exact; read as {self.intake}")
 
@@ -1034,11 +1036,12 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
     bytes)``.
 
     ``sizes = (K_L, K_O, K_V)``: ``--refine-sketch`` when given (``by_rule`` False; never changed).  Otherwise
-    the rule's K for ``n_points`` (``refine_sketch.default_sketch``), lowered in steps of 16, never below 32,
-    until :func:`face_bytes_estimate` fits ``DEVICE_FRACTION`` of a card (``refine_sketch.fitted_sketch``);
-    ``lowered_from`` is then the rule's own K, else ``None``.  ``bytes``: the estimate per card with the sizes
-    returned (the caller compares it with the allowance: at K = 32 it may still not fit), ``None`` when
-    ``limit`` (:func:`_device_limit`) is ``None``, where nothing is lowered.
+    the rule's K for ``n_points`` (``refine_sketch.default_sketch``), lowered in steps of 16 until
+    :func:`face_bytes_estimate` fits ``DEVICE_FRACTION`` of a card, never below the K of 1.5 pairs per point
+    (``refine_sketch.floor_sketch``; at least 32) (``refine_sketch.fitted_sketch``); ``lowered_from`` is then
+    the rule's own K, else ``None``.  ``bytes``: the estimate per card with the sizes returned (the caller
+    compares it with the allowance: at the floor it may still not fit, and the refinement is then given up),
+    ``None`` when ``limit`` (:func:`_device_limit`) is ``None``, where nothing is lowered.
 
     From what is known before the selection: the windows, the G lists and the mesh.  ``n_judged``: the left
     bands the estimate is made for; the whole left window when not given (the near-gap ones need the energies
@@ -1138,15 +1141,18 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
     limit = _device_limit(deck)
     if limit and refine_step(args) == "face":
         # EXPERIMENT: the face step has its own arrays (band sketch, Gram tiles on the mesh, whole matrices on the
-        # q owners) on the file's full k grid; the rule's band sketch is lowered to its smallest, K = 32, before
-        # the refinement is given up
+        # q owners) on the file's full k grid; the rule's band sketch is lowered as far as 1.5 pairs per point
+        # (never below K = 32) before the refinement is given up
+        from .refine_sketch import SKETCH_FLOOR_PAIRS, SKETCH_MIN
         n_k = int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
         sizes, by_rule, _, est = face_sketch_sizes(args, wfn, windows, fft_grid, int(n_points), mesh, limit)
         if est > DEVICE_FRACTION * limit:
             sketch = ",".join(str(int(v)) for v in sizes)
+            smallest = ("the smallest of the rule" if int(sizes[0]) <= SKETCH_MIN else
+                        f"the smallest with {SKETCH_FLOOR_PAIRS:g} pairs per point")
             return skip("refine_memory", f"about {est / 1e9:.0f} GB per card for {int(n_points)} points on {n_k} k "
                         f"with the face step ({limit / 1e9:.0f} GB available) at band sketch {sketch}, "
-                        f"{'the smallest of the rule' if by_rule else 'from --refine-sketch'}",
+                        f"{smallest if by_rule else 'from --refine-sketch'}",
                         f"at most {DEVICE_FRACTION:.0%} of a card",
                         "a card holds its Gram tiles (N^2 n_k over the devices), a q owner whole N x N matrices "
                         "and the pair values at the points (n_k K_L K_R N), and every card the orbital grids of "
@@ -1663,6 +1669,9 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     face = face_bands(args, wfn, sym, mesh, hull=(h0, h1), left_rel=left_rel, right_rel=right_rel,
                       n_occ_rel=n_occ_rel, kvecs_full=kvecs_full, cells=cells, n_points=int(n_points), near=near,
                       sizes=sizes, lowered_from=lowered_from, kept=kept)
+    from .refine_sketch import pairs_per_point
+    face.pairs_per_point = pairs_per_point(len(kpts), face.left[1] - face.left[0], face.right[1] - face.right[0],
+                                           int(n_points))
     # one card, the same number on every process: every choice of a device program on this step reads it (the
     # orbital source here; in refine_face the Gram tiles kept or rebuilt per q, the route and its gate)
     card = card_bytes(mesh, limit)

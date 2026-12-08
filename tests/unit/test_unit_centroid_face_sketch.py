@@ -150,7 +150,8 @@ def test_first_columns_of_a_wider_sketch_are_the_sketch():
 
 
 def test_parser_and_the_rule():
-    from centroid.refine_sketch import default_sketch, fitted_sketch, parse_sketch
+    from centroid.refine_sketch import (default_sketch, fitted_sketch, floor_sketch, pairs_per_point,
+                                        parse_sketch)
     assert parse_sketch(None) is None and parse_sketch('') is None
     assert parse_sketch('0,0,0') == (0, 0, 0)                                  # every block exact, not "unset"
     assert parse_sketch('64,32,128') == (64, 32, 128) and parse_sketch(' 0, 0 ,96') == (0, 0, 96)
@@ -177,6 +178,19 @@ def test_parser_and_the_rule():
     assert fitted_sketch(17496, 9, fits_below(0)) == ((32, 32, 64), 64)        # nothing fits: the smallest, as is
     assert tried == [(64, 64, 128), (48, 48, 96)]                              # K = 32 is not asked: the caller's
     assert fitted_sketch(2187, 9, fits_below(0)) == ((32, 32, 64), None)       # the rule's K is already the smallest
+    # ... and never below 1.5 pairs per point: K x 3 K x n_k >= 1.5 N (9 k: 32 up to 18432 points, then 48)
+    assert [floor_sketch(n, 9) for n in (10, 17496, 18432, 18433, 21870, 41472, 41473)] == [32, 32, 32, 48, 48, 48, 64]
+    for n, nk in ((17496, 9), (21870, 9), (30000, 1), (200000, 8)):
+        k = floor_sketch(n, nk)
+        assert k % 16 == 0 and k >= 32 and k * 3 * k * nk >= 1.5 * n
+        assert k == 32 or (k - 16) * 3 * (k - 16) * nk < 1.5 * n
+        assert k <= default_sketch(n, nk)[0]
+    del tried[:]
+    assert fitted_sketch(21870, 9, fits_below(0)) == ((48, 48, 96), 64)        # the floor, not 32: the caller's
+    assert tried == [(64, 64, 128)]
+    assert fitted_sketch(21870, 9, fits_below(1000)) == ((64, 64, 128), None)
+    # the pairs of the runs that hold at K = 32 on 9 k
+    assert [round(pairs_per_point(9, 32, 96, n), 1) for n in (13122, 15309, 17496)] == [2.1, 1.8, 1.6]
 
 
 def test_only_the_empty_block_shares_the_exact_bands():
