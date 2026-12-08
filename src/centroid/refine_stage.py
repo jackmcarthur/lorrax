@@ -1306,7 +1306,8 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
 
         def objective(trial, lattice):
             t_e = time.perf_counter()
-            out = value_and_grad_face(problem, trial, lattice, mesh=mesh, orbitals=orbitals)
+            out = value_and_grad_face(problem, trial, lattice, mesh=mesh, orbitals=orbitals,
+                                      route=str(getattr(args, "refine_face_route", "auto")))
             t_eval[0] += time.perf_counter() - t_e
             t_eval[1] += 1
             if t_eval[1] == 1:
@@ -1320,13 +1321,18 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
                             max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap)
         hit = seen.get(np.ascontiguousarray(res.rows, dtype=np.int64).tobytes())
         if hit is None:
-            final = value_and_grad_face(problem, res.rows, res.lattice, mesh=mesh, orbitals=orbitals)
+            final = value_and_grad_face(problem, res.rows, res.lattice, mesh=mesh, orbitals=orbitals,
+                                        route=str(getattr(args, "refine_face_route", "auto")))
             hit = (float(final.j_v), float(final.j_x))
         j_v_end, j_x_end = hit
         first = t_eval[2] if len(t_eval) > 2 else 0.0
         later = (t_eval[0] - first) / max(1, t_eval[1] - 1)
+        from . import refine_face as _rf
+        how, streamed = _rf._STATE.get("last_route", ("?", False))
         log.info(f"  [refine] face step: {t_eval[1]} evaluations, first {first:.2f} s (with its compile and the "
-                 f"grids), then {later:.3f} s each; orbitals {'interpolated' if opts else 'plane-wave sum'}")
+                 f"grids), then {later:.3f} s each; orbitals {'interpolated' if opts else 'plane-wave sum'}; "
+                 f"factorization by the {'q owners' if how == 'owners' else 'whole mesh'}"
+                 f"{'; Gram tiles rebuilt per q' if streamed else ''}")
     else:
         res, j_v_end, j_x_end = refine_points_device_accelerated(
             problem, rows, fft_grid, Rinv, tau, ctx.avec, mesh=mesh, fine_lattice=fine,

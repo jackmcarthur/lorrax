@@ -129,6 +129,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "on the step that builds the pair Gram tile by tile "
                         "on the 2-D device mesh and hands whole matrices to "
                         "their q owners (distrib_la batch layout).")
+    p.add_argument("--refine-face-route", default="auto",
+                   choices=("auto", "owners", "mesh"),
+                   help="EXPERIMENTAL, with --refine-face. Where the pair "
+                        "Gram of each q is factored: on its q owner, or by "
+                        "the whole mesh (cuSOLVERMp). auto: the mesh when a "
+                        "matrix does not fit an owner or there are fewer q "
+                        "than devices.")
     p.add_argument("--refine-q", type=int, default=0, metavar="N",
                    help="EXPERIMENTAL, with --refine-sketch. Use N of the q "
                         "points in the descent (q = 0 and N - 1 random others, "

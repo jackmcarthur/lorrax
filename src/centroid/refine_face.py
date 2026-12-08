@@ -12,9 +12,11 @@ round-off.  What changes is where things live, following the ISDF fit:
       G_q[mu, nu] = sum_k sum_{s,t} AL_k[s mu, t nu] conj(AR_{k+q}[s mu, t nu]),
       AW_k[s mu, t nu] = sum_{b in W} conj(X[k, b, s, mu]) X[k, b, t, nu].
 
-* the factorization: ``distrib_la.batch_layout`` moves whole ``G_q`` to their q owners (route (c) of the
-  service), where one Cholesky and two solves per q run; a matrix too large for a device is the whole-mesh
-  provider's (not wired in this experiment: refused by name).
+* the factorization, two routes (:func:`factor_route`).  ``owners``: ``distrib_la.batch_layout`` moves whole
+  ``G_q`` to their q owners (route (c) of the service), where one Cholesky and two solves per q run.  ``mesh``:
+  the whole mesh factors each ``G_q`` (distrib_la's cuSOLVERMp potrf on the face) and the owners receive the
+  factor for the two solves; taken when a matrix with its working copies does not fit an owner, or when there
+  are fewer q than devices.
 * everything else is a contraction of ``X`` with ``(N, P)`` fields.  With ``C_mu;kmn = sum_s conj(X_L[k,m,s,mu])
   X_R[k+q,n,s,mu]`` and ``T^v[p,k,m,n] = sum_mu conj(v[mu,p]) C_mu;kmn``:
 
@@ -118,9 +120,12 @@ def _trace_g(x, kq, left, right):
     return jnp.real(jnp.einsum("kstu,qkstu->q", dl, jnp.conj(dr[kq])))
 
 
-def _gram_program(mesh, left, right, n_log: int, ridge_rel: float):
-    """``G + lam (n_q, N_pad, N_pad)`` at ``P(None, 'x', 'y')``: identity on the padding, the ridge on the rest."""
-    key = ("gram", mesh, tuple(left), tuple(right), int(n_log), float(ridge_rel))
+def _gram_program(mesh, left, right, n_log: int, ridge_rel: float, stream: bool = False):
+    """``G + lam (n_q, N_pad, N_pad)`` at ``P(None, 'x', 'y')``: identity on the padding, the ridge on the rest.
+
+    ``stream``: the Gram tiles of every k do not fit a card beside the stack, so the right Gram of each (q, k)
+    is rebuilt (``n_q`` times the Gram products, one tile of memory)."""
+    key = ("gram", mesh, tuple(left), tuple(right), int(n_log), float(ridge_rel), bool(stream))
     if key not in _PROGRAMS:
         (l0, l1), (r0, r1) = left, right
 
@@ -129,14 +134,26 @@ def _gram_program(mesh, left, right, n_log: int, ridge_rel: float):
             vi, vj = idx_x < n_log, idx_y < n_log
             xi = jnp.where(vi[None, None, None, :], x[..., jnp.minimum(idx_x, n_log - 1)], 0.0)
             xj = jnp.where(vj[None, None, None, :], x[..., jnp.minimum(idx_y, n_log - 1)], 0.0)
+            eye = idx_x[:, None] == idx_y[None, :]
+            diag = lambda lam_q: jnp.where(eye, jnp.where(vi, lam_q, 1.0)[:, None], 0.0).astype(x.dtype)
+            if stream:
+                def one_k(g_acc, a):
+                    xi_l, xj_l, kp = a                                               # this k; kp (n_q,) = k + q
+                    al_k = jnp.einsum("msi,mtj->sitj", jnp.conj(xi_l), xj_l)
+
+                    def one_q(kp_q):
+                        ar = jnp.einsum("nsi,ntj->sitj", jnp.conj(xi[kp_q, r0:r1]), xj[kp_q, r0:r1])
+                        return jnp.einsum("sitj,sitj->ij", al_k, jnp.conj(ar))
+                    return g_acc + lax.map(one_q, kp), None
+                g, _ = lax.scan(one_k, lax.map(diag, lam), (xi[:, l0:l1], xj[:, l0:l1], kq.T))
+                return g
             al = jnp.einsum("kmsi,kmtj->ksitj", jnp.conj(xi[:, l0:l1]), xj[:, l0:l1])
             ar = jnp.einsum("knsi,kntj->ksitj", jnp.conj(xi[:, r0:r1]), xj[:, r0:r1])
-            eye = idx_x[:, None] == idx_y[None, :]
 
             def one_q(a):
                 kq_row, lam_q = a
                 g = jnp.einsum("ksitj,ksitj->ij", al, jnp.conj(ar[kq_row]))
-                return g + jnp.where(eye, jnp.where(vi, lam_q, 1.0)[:, None], 0.0)
+                return g + diag(lam_q)
             return lax.map(one_q, (kq, lam))
         _PROGRAMS[key] = jax.jit(shard_map(local, mesh=mesh, in_specs=(P(), P(), P("x"), P("y")),
                                            out_specs=P(None, "x", "y"), check_vma=False))
@@ -144,8 +161,9 @@ def _gram_program(mesh, left, right, n_log: int, ridge_rel: float):
 
 
 # ── the q owners: one Cholesky, two solves, the caps and the cotangent of X ─────────────────────────────────────────
-def _q_program(mesh, left, right, n_occ: int, n_log: int, ridge_rel: float):
-    key = ("q", mesh, tuple(left), tuple(right), int(n_occ), int(n_log), float(ridge_rel))
+def _q_program(mesh, left, right, n_occ: int, n_log: int, ridge_rel: float, factored: bool = False):
+    """``factored``: the stack handed in is the lower Cholesky factor (the whole-mesh route), not ``G + lam``."""
+    key = ("q", mesh, tuple(left), tuple(right), int(n_occ), int(n_log), float(ridge_rel), bool(factored))
     if key in _PROGRAMS:
         return _PROGRAMS[key]
     axes = tuple(mesh.axis_names)
@@ -171,7 +189,8 @@ def _q_program(mesh, left, right, n_occ: int, n_log: int, ridge_rel: float):
             xr = x[kq_row][:, r0:r1]
             b = rhs(xl, xr, c_q)
             bd = rhs(xl, xr, c_q * occ_j)
-            chol = jnp.linalg.cholesky(g + (1.0 - real) * eye)                       # a padded q: the identity
+            g_real = g + (1.0 - real) * eye                                          # a padded q: the identity
+            chol = g_real if factored else jnp.linalg.cholesky(g_real)
 
             def cs(r):
                 r_pad = jnp.pad(r, ((0, n_pad - n_log), (0, 0)))
@@ -274,14 +293,33 @@ def _tables(problem: RefineProblem, mesh, n_log: int, orbitals):
     return out
 
 
-def device_matrix_fits(n_pad: int, mesh, fraction: float = 0.5) -> bool:
-    """Whether a q owner can hold its matrices (``G``, the factor and a working copy) in ``fraction`` of a card."""
+def device_matrix_fits(n_pad: int, mesh, fraction: float = 0.5, copies: int = 4) -> bool:
+    """Whether a q owner can hold ``copies`` matrices of extent ``n_pad`` in ``fraction`` of a card."""
     from .refine_objective import _rank_hbm_budget_bytes
-    return 4 * 16 * int(n_pad) ** 2 <= fraction * _rank_hbm_budget_bytes(mesh)
+    return copies * 16 * int(n_pad) ** 2 <= fraction * _rank_hbm_budget_bytes(mesh)
+
+
+def factor_route(n_pad: int, n_q: int, mesh, route: str = "auto") -> str:
+    """``"owners"``: whole ``G_q`` go to their q owners (distrib_la batch layout), one local Cholesky each.
+    ``"mesh"``: the whole mesh factors each ``G_q`` (distrib_la's cuSOLVERMp potrf) and the owners get the
+    factor.  ``auto`` takes the mesh when the library resolves there and either a matrix with its working
+    copies does not fit an owner or there are fewer q than devices (owners would leave devices idle)."""
+    if route not in ("auto", "owners", "mesh"):
+        raise ValueError(f"face route must be auto, owners or mesh; got {route!r}")
+    if route != "auto":
+        return route
+    try:
+        from distrib_la import resolve_backend
+        library = resolve_backend("cholesky", "auto", mesh) == "cusolvermp"
+    except (ValueError, RuntimeError):
+        library = False
+    if library and (not device_matrix_fits(n_pad, mesh) or int(n_q) < int(mesh.devices.size)):
+        return "mesh"
+    return "owners"
 
 
 def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals="direct",
-                        chunk_bytes: int = 64 << 20) -> RefineValue:
+                        chunk_bytes: int = 64 << 20, route: str = "auto") -> RefineValue:
     """``J``, ``J_v``, ``J_x`` and ``dJ/du (N, 3)`` at ``u = rows / lattice``; the same numbers on every rank.
 
     ``orbitals``: ``"direct"`` (plane-wave sum on every device) or ``(w, sigma)`` (interpolation from grids built
@@ -292,11 +330,14 @@ def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals
     rows = np.asarray(rows, dtype=np.int64)
     n_log = int(rows.shape[0])
     t = _tables(problem, mesh, n_log, orbitals)
-    if not device_matrix_fits(t["n_pad"], mesh):
+    n_q = int(np.shape(problem.kq)[0])
+    how = factor_route(t["n_pad"], n_q, mesh, route)
+    if not device_matrix_fits(t["n_pad"], mesh, copies=4 if how == "owners" else 2):
         raise ValueError(
-            f"GATE refine_face_route: got {n_log} points, whose pair Gram does not fit a q owner's card; want the "
-            "whole-mesh factorization of distrib_la; why: this experiment wires only the q-owner route; fix: "
-            "fewer points, or the whole-mesh route once it is wired")
+            f"GATE refine_face_route: got {n_log} points on the {how!r} route, whose matrices do not fit a q "
+            "owner's card; want a pair Gram (owners: with its factor and working copies; mesh: its factor and one "
+            "copy) inside half a card; why: the two solves per q run on the owner; fix: fewer points, or more "
+            "memory per card")
     rep = NamedSharding(mesh, P())
     u = device_put_process_local(rows.astype(np.float64) / np.asarray(lattice, dtype=np.float64)[None, :], rep)
     if orbitals == "direct":
@@ -311,10 +352,24 @@ def value_and_grad_face(problem: RefineProblem, rows, lattice, *, mesh, orbitals
         dx_rep = dx_k[:t["nk"]].reshape(t["nk"], 3, nb, ns, n_log)
     left, right = tuple(int(v) for v in problem.left), tuple(int(v) for v in problem.right)
     ridge = float(problem.ridge_rel)
-    g_face = _gram_program(mesh, left, right, n_log, ridge)(x, t["kq"], t["idx_x"], t["idx_y"])
-    g_b = batch_layout(g_face, mesh)
-    g_face.delete()
-    caps, gx = _q_program(mesh, left, right, int(problem.n_occ), n_log, ridge)(
+    from .refine_objective import _rank_hbm_budget_bytes
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    nk, ns = int(x.shape[0]), int(x.shape[2])
+    tile = (t["n_pad"] // px) * (t["n_pad"] // py)
+    gram_bytes = 3 * nk * ns * ns * tile * 16                      # left and right Grams of every k and a product
+    stream = gram_bytes + n_q * tile * 16 > 0.4 * _rank_hbm_budget_bytes(mesh)
+    g_face = _gram_program(mesh, left, right, n_log, ridge, stream)(x, t["kq"], t["idx_x"], t["idx_y"])
+    if how == "mesh":
+        from distrib_la import backend_module
+        mod = backend_module("cusolvermp")
+        l_face = mod.cholesky_handle_to_natural_L(mod.batched_distributed_cholesky(g_face, mesh=mesh))
+        g_b = batch_layout(l_face, mesh)
+        l_face.delete()
+    else:
+        g_b = batch_layout(g_face, mesh)
+        g_face.delete()
+    _STATE["last_route"] = (how, bool(stream))
+    caps, gx = _q_program(mesh, left, right, int(problem.n_occ), n_log, ridge, how == "mesh")(
         x, g_b, t["kq_b"], t["c_b"], t["wv_b"], t["wx_b"], t["real_b"])
     g_b.delete()
     key = ("pull", mesh)
