@@ -637,12 +637,14 @@ def test_b3_semicore_coarse_patching_gn_hl_ppm_and_node_reduction():
         c_in = _Cfg(mode, deck_grid, cfg.sigma, cfg.sc)
         c_out = _oneshot_sampled_support(
             c_in, enk_ry, wfn, NS(coarse_class=coarse_prot), None, "insulator")
-        assert c_out.sc_coarse_windows_ev is not None and len(c_out.sc_coarse_windows_ev) == 2
-        # Near grid stops around -6.5 - 2.0 = -8.5 eV, NOT stretched to -16 eV for S 3s!
+        # Deep semicore (Mo 4p at -35 eV, outside active_depth_ev=15 eV) gets a
+        # coarse window; shallow bands inside active_depth_ev stay on the fine near grid.
+        assert c_out.sc_coarse_windows_ev is not None and len(c_out.sc_coarse_windows_ev) == 1
         top_coarse = max(w[1] for w in c_out.sc_coarse_windows_ev)
+        assert top_coarse < -25.0, f"coarse window crept into shallow states: {c_out.sc_coarse_windows_ev}"
         near_samples = np.asarray(c_out.sc_omega_grid_ev)[
             np.asarray(c_out.sc_omega_grid_ev) > top_coarse]
-        assert float(near_samples[0]) > -10.0, f"near grid stretched into S 3s: {near_samples[0]}"
+        assert float(near_samples[0]) > -20.0, f"near grid stretched into Mo 4p: {near_samples[0]}"
 
     # Case B: User explicitly requests all occupied bands (nval = n_occ, n_protected=None):
     #         ZERO states coarsened!

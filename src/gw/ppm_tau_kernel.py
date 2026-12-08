@@ -711,6 +711,12 @@ def build_shared_w_tau(B_poles, Omega_poles, pole_indices, bounds,
                  else jnp.asarray(active_count, dtype=jnp.int32))
 
         def _local_w(b_loc, om_loc, p_idx, bnds, p_real, e_ref, t_n, n_a, s_in):
+            # Pin pole carriers row-major so XLA:GPU slices R local rows directly
+            # instead of hoisting full-face pole transposes out of scan_passes.
+            from jax.experimental.layout import Layout, with_layout_constraint
+            b_loc = with_layout_constraint(b_loc, Layout(major_to_minor=(0, 1, 2, 3)))
+            if slice_omega:
+                om_loc = with_layout_constraint(om_loc, Layout(major_to_minor=(0, 1, 2, 3)))
             nu_loc = int(b_loc.shape[3])
             is_c = jnp.iscomplexobj(om_loc)
             minus_it = jnp.asarray(-1j, dtype=jnp.complex128) * t_n

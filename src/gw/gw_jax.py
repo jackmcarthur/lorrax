@@ -806,7 +806,7 @@ def _prepare_isdf_carriers(
     if config.sigma.w_model == "tangential" and qp_solver is not QPSolver.SELF_CONSISTENT:
         from .sc_iteration import resolve_map_tangential_recipe
         energy, states, frame_mu_ev = _oneshot_requested(
-            config, enk_dft, wfn, oneshot_occupation_state, material_class, meta=meta)
+            config, enk_dft, wfn, oneshot_occupation_state, material_class)
         _, census_inputs, support_reads_ev, required_reads_ev = resolve_map_tangential_recipe(
             config, wfns, meta, mesh_xy=mesh_xy, sym=sym, wfn=wfn,
             energy_ev=energy, states_mask=states, frame_mu_ev=frame_mu_ev,
@@ -1171,17 +1171,16 @@ def _prepare_static_head(config, do_screened, head_resolver, meta, mode,
     return (static_head_terms)
 
 
-def _oneshot_requested(config, enk_dft, wfn, occupation_state, material_class, meta=None):
+def _oneshot_requested(config, enk_dft, wfn, occupation_state, material_class):
     """The one-shot's requested states: ``(E - mu [k, band] eV, mask, mu eV)``.
 
     The Sigma window's identities the W model treats as active, judged in the
-    frame the Sigma build measures from (``efermi.sigma_frame_mu_ev``), minus
-    the run's coarse (semicore) class just as SC map 0 builds ``R``
-    (``sc_iteration._sc_sampled_support``).  One source for the sampled Sigma
-    support and W's line sites (``qp_support.requested_reads_ev``).
+    frame the Sigma build measures from (``efermi.sigma_frame_mu_ev``).  One
+    source for the sampled Sigma support and W's line sites
+    (``qp_support.requested_reads_ev``).
     """
     from .efermi import sigma_frame_mu_ev
-    from .qp_support import coarse_identities, requested_states
+    from .qp_support import requested_states
     from .tangential_recipe import active_band_mask
     e_ry = np.asarray(enk_dft, dtype=np.float64)
     metal = material_class == "metal" and occupation_state is not None
@@ -1193,10 +1192,6 @@ def _oneshot_requested(config, enk_dft, wfn, occupation_state, material_class, m
     states = requested_states(
         config.sigma, config.sc.frozen_core_bands, energy,
         np.ones(e_ry.shape, dtype=bool), active_band_mask(e_ry, float(wfn.efermi)))
-    if meta is not None:
-        coarse = coarse_identities(
-            getattr(meta, "coarse_class", None), e_ry, config.compute_mode)
-        states = states & ~coarse
     return energy, states, mu_ev
 
 
@@ -1219,7 +1214,7 @@ def _oneshot_sampled_support(config, enk_dft, wfn, meta, occupation_state,
     from .qp_support import coarse_identities, oneshot_support_ev
     requested = np.asarray(config.omega_grid_ev, dtype=np.float64)
     energy, states, _ = _oneshot_requested(
-        config, enk_dft, wfn, occupation_state, material_class, meta=meta)
+        config, enk_dft, wfn, occupation_state, material_class)
     coarse = coarse_identities(
         getattr(meta, "coarse_class", None), enk_dft, config.compute_mode)
     grid, windows = oneshot_support_ev(config.sigma, requested, energy, states, coarse)
