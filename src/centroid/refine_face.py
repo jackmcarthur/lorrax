@@ -32,6 +32,11 @@ round-off.  What changes is where things live, following the ISDF fit:
                     + wx [2 Re z^dag b - 2 Re z^dag (G + lam) a + 2 Re a^dag b_D - a^dag G_D a] },
 
   which needs no mu x mu object at all.
+* the exchange-error estimate (``RefineValue.band_caps``, the sums ``refine_stage.exchange_score`` reads) is
+  made for a second set of EXACT pairs, the whole left window against the occupied right bands, held beside
+  the band axis of the descent: with ``a`` the solution above and the couplings ``c`` of the exact pairs for
+  the same probes, ``c^ = C_exact^dag a`` on the q owners (:func:`_caps_program`).  It costs the exact bands at
+  the points (values only) and ``n_k P L n_occ n_s N`` per q, and runs only when asked for.
 
 Shapes: ``couplings (n_q, P, n_k, L, B) complex128``; ``kq (n_q, n_k)``; ``rows (N, 3)`` on ``lattice``.
 
@@ -46,7 +51,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from jax import lax, shard_map
-from jax.sharding import NamedSharding, PartitionSpec as P
+from jax.sharding import NamedSharding, PartitionSpec as P, SingleDeviceSharding
 
 from common.collectives import device_put_process_local, ordered_psum
 from . import es_nufft as _en
@@ -186,8 +191,11 @@ def _grids_k_sharded(read_psi_G, miller, live, shape, nk: int, nk_pad: int, g_bo
                     c_k = np.where(live[k][None, None, :], c_k, 0.0).reshape(nb * ns, n_g)
                     g_k = np.where(live[k][:, None], miller[k], 0).astype(np.int32)
                 parts.append(_en.prepare_sparse(c_k, g_k, g_bounds, w=w, sigma=sigma, beta=beta))
-            shards.append(parts[0][None] if len(parts) == 1 else jnp.stack(parts))
+            piece = parts[0][None] if len(parts) == 1 else jnp.stack(parts)
             del parts
+            # committed to its device, as jax.device_put(piece, dev) of the prototype (the piece is already there)
+            shards.append(device_put_process_local(piece, SingleDeviceSharding(dev)))
+            del piece
     out = jax.make_array_from_single_device_arrays(shape_u, by_k, shards)
     del shards
     return out
