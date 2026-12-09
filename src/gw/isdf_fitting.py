@@ -970,7 +970,7 @@ def fit_zeta_to_h5(
             _factor = factor_c_q(
                 C_q_flat, mesh_xy, vertex_mu_L=v,
                 n_rmu_logical=n_rmu_solve, solver_kind=_kind,
-                zeta_rcond=zeta_rcond)
+                zeta_rcond=zeta_rcond, consume=(v == 0))
             if v == 0:
                 # The charge cut's kept rank, read on the host by its report.
                 _charge_rank = cplus.take_rank()

@@ -1216,6 +1216,13 @@ def compute_ppm_sigma_pipeline(
         W0_op = interaction_operator(W_static_q)
         Wp_op = interaction_operator(W_probe_q)
         V_op = interaction_operator(V_q)
+        # A source observer needs the original model/supports after Sigma.
+        observing = observing_window_source()
+        consume_ppm = bool(consume_screening) and not observing
+        consume_supports = (
+            False if not consume_ppm else
+            ("probe" if consume_screening == "keep_static" else True)
+        )
         on_wedge = (not is_hl and not W0_op.is_whole_zone()
                     and Wp_op.same_wedge(W0_op, any_rule=True))
         if on_wedge:
@@ -1227,6 +1234,21 @@ def compute_ppm_sigma_pipeline(
         else:
             fit_inputs = (W0_op.unfold(mesh_xy), Wp_op.unfold(mesh_xy), V_op.unfold(mesh_xy))
             wedge_kw = {}
+            if consume_supports:
+                drop_orig = []
+                if (consume_supports is True
+                        and fit_inputs[0] is not W0_op.values
+                        and isinstance(W0_op.values, jax.Array)):
+                    drop_orig.append(W0_op.values)
+                if (consume_supports in (True, "probe")
+                        and fit_inputs[1] is not Wp_op.values
+                        and isinstance(Wp_op.values, jax.Array)):
+                    drop_orig.append(Wp_op.values)
+                if drop_orig:
+                    jax.block_until_ready(fit_inputs[:2])
+                    for arr in drop_orig:
+                        if not arr.is_deleted():
+                            arr.delete()
         # The fit's plan and the fit are the TD-aGW screening update's too
         # (``ppm_sigma.screening_update``, docs/theory/td_agw_dynamical.md Eq. 6).
         fit_plan = pole_fit_plan(
@@ -1246,21 +1268,29 @@ def compute_ppm_sigma_pipeline(
             ordered=ordered,
             solve_extent=int(getattr(meta, 'mu_solve_extent', meta.n_rmu)),
         )
-        # A source observer needs the original model/supports after Sigma.
-        observing = observing_window_source()
-        consume_ppm = bool(consume_screening) and not observing
-        consume_supports = (
-            False if not consume_ppm else
-            ("probe" if consume_screening == "keep_static" else True)
+        _v_released = False
+
+        def _release_v_once(_v_fit=fit_plan["V_q"], _v_is_temp=(fit_plan["V_q"] is not V_op.values)):
+            nonlocal _v_released
+            if _v_released:
+                return
+            _v_released = True
+            if _v_is_temp and isinstance(_v_fit, jax.Array) and not _v_fit.is_deleted():
+                _v_fit.delete()
+            _maybe_release_v_after_fit()
+
+        ppm = fit_pole_model(
+            fit_inputs[0], fit_inputs[1], fit_plan,
+            print_fn=print_fn, consume_supports=consume_supports,
+            on_v_consumed=_release_v_once if consume_ppm else None,
         )
-        ppm = fit_pole_model(fit_inputs[0], fit_inputs[1], fit_plan,
-                             print_fn=print_fn, consume_supports=consume_supports)
         screening_source = {}
         if any(obs.screening for obs in _WINDOW_SOURCE_OBSERVERS):
             screening_source = dict(fit_plan=fit_plan, W_supports=(
                 jnp.copy(fit_inputs[0]), jnp.copy(fit_inputs[1])))
-        del fit_inputs, fit_plan, W0_op, Wp_op, V_op
-        _maybe_release_v_after_fit()
+        del fit_inputs, fit_plan, W0_op, Wp_op, V_op, _release_v_once
+        if not _v_released:
+            _maybe_release_v_after_fit()
 
         # Step 2: precompile + run Σ^c(ω, k, m, n)
         #

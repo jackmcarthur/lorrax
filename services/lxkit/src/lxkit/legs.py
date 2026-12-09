@@ -284,9 +284,7 @@ LEGS: Mapping[str, PlatformLeg] = MappingProxyType({
         memory_reserve=0.18567,
         node_devices=4,                # Perlmutter default; memory.resolve() uses detect_node_devices()
         peak_reader="pool",
-        second_context=(1.98e9, "the second cuSOLVERMp context (row-major grid: LU, potrf; "
-                                "eigh's is column-major): 1.65 GB/rank outside the pool, 2x2 "
-                                "3.40 -> 5.05 GB (distrib_la shape audit 2026-11-11) x 1.2"),
+        second_context=(0.0, "single row-major cuSOLVERMp grid (col_major=False)"),
         vendor_rows=(
             # n is the local tile edge L = side / Px (distrib_la.workspace.lu_workspace_model).
             # runs/lu_workspace_pricing_20261111: complex128, nrhs = n, the default getrs room;

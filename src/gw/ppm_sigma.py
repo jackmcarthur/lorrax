@@ -944,6 +944,7 @@ def fit_ppm(
     q_partner=None,
     q_wedge=None,
     consume_supports: bool = False,
+    on_v_consumed=None,
 ) -> PPMBuildResult:
     """Fit two-point PPM pole parameters from precomputed W(0) and W(probe).
 
@@ -994,6 +995,9 @@ def fit_ppm(
     for flag, field in ((consume_w0, W0_q), (consume_wp, Wprobe_q)):
         if flag and not field.is_deleted():
             field.delete()
+    if on_v_consumed is not None:
+        jax.block_until_ready((Wc0_q, Wci_q))
+        on_v_consumed()
     fit = fit_gn_ppm_from_wc_pair(
          Wc0_q, Wci_q, z, fallback_omega=float(fallback_omega),
          n_mu_logical=int(n_mu_logical),
@@ -1002,7 +1006,9 @@ def fit_ppm(
          q_star=q_star, q_partner=q_partner,
          coarsen_extreme_tails=bool(coarsen_extreme_tails),
          ordered_orientations=bool(ordered_orientations),
+         consume_probe=bool(consume_wp),
          print_fn=print_fn if print_fn is not None else print)
+    Wci_q = None
 
     q_shard = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     # The fit keeps the input face. Preserve matching concrete fields rather
@@ -1143,7 +1149,7 @@ def pole_fit_plan(V_q, probe_omega, mesh_xy, *, n_mu_logical: int, fallback_omeg
 
 
 def fit_pole_model(W_static_q, W_probe_q, plan: dict, *, print_fn=None,
-                   consume_supports=False) -> PPMBuildResult:
+                   consume_supports=False, on_v_consumed=None) -> PPMBuildResult:
     """The pole model of W sampled at the plan's two supports, 0 and ``probe_omega``.
 
     :func:`fit_ppm` on ``(W_static_q, W_probe_q, plan['V_q'])``: per element
@@ -1153,7 +1159,8 @@ def fit_pole_model(W_static_q, W_probe_q, plan: dict, *, print_fn=None,
     inputs': (nq, mu, mu) at ``P(None, 'x', 'y')``, Ry.
     """
     return fit_ppm(W_static_q, W_probe_q, plan["V_q"], plan["probe_omega"], plan["mesh_xy"],
-                   print_fn=print_fn, consume_supports=consume_supports, **plan["fit"])
+                   print_fn=print_fn, consume_supports=consume_supports,
+                   on_v_consumed=on_v_consumed, **plan["fit"])
 
 
 def screening_update(W0_at_supports, dchi_at_supports, plan: dict, *, print_fn=None):

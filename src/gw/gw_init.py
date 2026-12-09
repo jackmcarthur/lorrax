@@ -3412,11 +3412,32 @@ def _prepare_fresh_parent_faces(
         and (int(meta.nspinor) == 2
              or representation.charge_lift == LARGE_BLOCK_LIFT)
     )
-    _hartree_nb = max(
-        int(band_slices.b3),
-        int(getattr(wfn, "physical_density_band_stop", 0) or 0),
+    # Skip retaining the occupied psi_G slice on host when hartree.direct_field_matrices
+    # will never consume it (density-SC QSGW sets omit_v_h=True; x_only skips Hartree
+    # reuse), avoiding a permanent up-to-0.5*budget/rank host RAM leak.
+    _qp_solver_val = str(
+        getattr(getattr(cfg, "qp_solver", None), "value",
+                getattr(cfg, "qp_solver", "")) or ""
+    ).strip().lower()
+    _mode_val = str(
+        getattr(getattr(cfg, "compute_mode", None), "value",
+                getattr(cfg, "compute_mode", "")) or ""
+    ).strip().lower()
+    _density_sc = getattr(cfg, "density_self_consistent", None)
+    if _density_sc is None:
+        _density_sc = getattr(getattr(cfg, "sc", None), "density_self_consistent", True)
+    _skip_hartree_retain = (
+        (_qp_solver_val == "self_consistent" and bool(_density_sc))
+        or _mode_val == "x_only"
     )
-    _hartree_nb = min(_hartree_nb, int(wfn.nbands))
+    if _skip_hartree_retain:
+        _hartree_nb = 0
+    else:
+        _hartree_nb = max(
+            int(band_slices.b3),
+            int(getattr(wfn, "physical_density_band_stop", 0) or 0),
+        )
+        _hartree_nb = min(_hartree_nb, int(wfn.nbands))
     preloaded_current = None
     with timing.section("gw_jax.load_centroid_wfns"):
     	if (not charge_zeta_reused and _parent_zeta_plan is not None
@@ -3476,7 +3497,7 @@ def _prepare_fresh_parent_faces(
     			need_current_store=_need_current_store,
     			current_lift=representation.current_lift,
     			k_domain=sym.parent_k_domain,
-    			hartree_nb=_hartree_nb,
+    			hartree_nb=(_hartree_nb if _hartree_nb > 0 else None),
     			print_fn=print0)
     		parent_y, parent_x = _dual.faces_charge
     		if chunks is not None and _dual.parent_psi_charge is not None:

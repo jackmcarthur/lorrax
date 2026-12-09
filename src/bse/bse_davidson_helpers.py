@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache, partial
+import math
 from typing import Callable, Optional
 import weakref
 
@@ -270,37 +271,156 @@ def resolve_precond_route(route: str, bse_dim: int) -> str:
 # ``include_W=False``, where the direct term is absent rather than zero-valued.
 # Passing ``None`` drops the term at TRACE time, so those routes compile a program
 # with no W contraction in it at all instead of multiplying by a zero tile.
+_EXACT_DIAG_TILE_BYTES = 128 << 20
+
+
 def _exchange_diagonal_face(M, V_q0, mesh):
     """2D face-sharded ``V_x[c,v,k] = sum_{M,N} M[k,c,v,M] V_q0[M,N] conj(M[k,c,v,N])``.
 
     Keeps ``M`` at ``P(None, 'x', 'y', None)`` and ``V_q0`` strictly at
     ``P('x', 'y')`` via a ``px x py`` systolic ``ppermute`` ring so ``V_q0``
-    (``O(N_mu^2)``) is never replicated on any rank.
+    (``O(N_mu^2)``) is never replicated on any rank. Tiles flattened
+    ``(k, c_loc, v_loc)`` transitions to <= 128 MiB per working slice so
+    exact_diag adds < 0.5 GB transient even for huge ``M``.
     """
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
     perm_x = tuple((i, (i + 1) % px) for i in range(px))
     perm_y = tuple((i, (i + 1) % py) for i in range(py))
 
     def _local(M_loc, V_loc):
-        mx, my = V_loc.shape[0], V_loc.shape[1]
-        nk_loc, nc_loc, nv_loc = M_loc.shape[0], M_loc.shape[1], M_loc.shape[2]
+        mx, my = int(V_loc.shape[0]), int(V_loc.shape[1])
+        nk_loc, nc_loc, nv_loc, n_mu = (int(s) for s in M_loc.shape)
+        n_tr = nk_loc * nc_loc * nv_loc
+        acc_dtype = jnp.result_type(M_loc.dtype, V_loc.dtype)
+        elem_bytes = int(jnp.dtype(acc_dtype).itemsize)
+        chunk_size = max(1, min(n_tr, _EXACT_DIAG_TILE_BYTES // max(1, elem_bytes * max(mx, my, 1))))
+        n_chunks = (n_tr + chunk_size - 1) // chunk_size
+        M_flat = M_loc.reshape(n_tr, n_mu)
         rx = jax.lax.axis_index("x")
         ry = jax.lax.axis_index("y")
-        acc0 = jnp.zeros((nc_loc, nv_loc, nk_loc),
-                         dtype=jnp.result_type(M_loc.dtype, V_loc.dtype))
+        acc0 = jnp.zeros((n_tr,), dtype=acc_dtype)
 
         def _y_step(carry_y, sy):
             v_cur, acc_y = carry_y
             by = (ry - sy) % py
-            m_right = jax.lax.dynamic_slice_in_dim(M_loc, by * my, my, axis=3)
-            m_right_conj = jnp.conj(m_right)
+            zero = jnp.int32(0)
 
             def _x_step(carry_x, sx):
                 v_x, acc_x = carry_x
                 bx = (rx - sx) % px
-                m_left = jax.lax.dynamic_slice_in_dim(M_loc, bx * mx, mx, axis=3)
-                s_tile = jnp.einsum("kcvM,MN->kcvN", m_left, v_x)
-                acc_x = acc_x + jnp.einsum("kcvN,kcvN->cvk", s_tile, m_right_conj)
+                if n_chunks == 1:
+                    m_left = jax.lax.dynamic_slice(M_flat, (zero, bx * jnp.int32(mx)), (n_tr, mx))
+                    m_right = jax.lax.dynamic_slice(M_flat, (zero, by * jnp.int32(my)), (n_tr, my))
+                    s_tile = m_left @ v_x
+                    acc_x = acc_x + jnp.sum(s_tile * jnp.conj(m_right), axis=1)
+                else:
+                    def _chunk_step(acc_c, c_idx):
+                        t0 = jnp.minimum(c_idx * jnp.int32(chunk_size), jnp.int32(n_tr - chunk_size))
+                        keep = jnp.arange(chunk_size, dtype=jnp.int32) >= (c_idx * jnp.int32(chunk_size) - t0)
+                        m_left = jax.lax.dynamic_slice(M_flat, (t0, bx * jnp.int32(mx)), (chunk_size, mx))
+                        m_right = jax.lax.dynamic_slice(M_flat, (t0, by * jnp.int32(my)), (chunk_size, my))
+                        s_tile = m_left @ v_x
+                        contrib = jnp.sum(s_tile * jnp.conj(m_right), axis=1)
+                        contrib = jnp.where(keep, contrib, jnp.zeros((), dtype=acc_dtype))
+                        prev = jax.lax.dynamic_slice_in_dim(acc_c, t0, chunk_size, axis=0)
+                        return jax.lax.dynamic_update_slice_in_dim(acc_c, prev + contrib, t0, axis=0), None
+
+                    acc_x, _ = jax.lax.scan(
+                        _chunk_step, acc_x, jnp.arange(n_chunks, dtype=jnp.int32), unroll=1)
+                if px > 1:
+                    v_x = jax.lax.ppermute(v_x, "x", perm_x)
+                return (v_x, acc_x), None
+
+            (v_cur, acc_y), _ = jax.lax.scan(
+                _x_step, (v_cur, acc_y), jnp.arange(px, dtype=jnp.int32), unroll=1)
+            if py > 1:
+                v_cur = jax.lax.ppermute(v_cur, "y", perm_y)
+            return (v_cur, acc_y), None
+
+        (_, acc_final), _ = jax.lax.scan(
+            _y_step, (V_loc, acc0), jnp.arange(py, dtype=jnp.int32), unroll=1)
+        return acc_final.reshape(nk_loc, nc_loc, nv_loc).transpose(1, 2, 0)
+
+    return shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(P(None, "x", "y", None), P("x", "y")),
+        out_specs=P("x", "y", None),
+        check_vma=False,
+    )(M, V_q0)
+
+
+def _exchange_diagonal_face_factorized(psi_c_Y_cX, psi_v_X_vY, V_q0, mesh):
+    """Factorized 2D face-sharded ``V_x[c,v,k]`` without materializing ``M``.
+
+    Gathers only this rank's band slices ``(nk, c_loc, ns, n_mu)`` and
+    ``(nk, v_loc, ns, n_mu)``, then tiles ``(k, c_loc, v_loc)`` inside the
+    ``px x py`` ``ppermute`` ring over ``V_q0`` so ``m_left``, ``m_right_conj``,
+    and ``s_tile`` each stay <= 128 MiB/rank.
+    """
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    perm_x = tuple((i, (i + 1) % px) for i in range(px))
+    perm_y = tuple((i, (i + 1) % py) for i in range(py))
+
+    def _local(pc_loc, pv_loc, V_loc):
+        mx, my = int(V_loc.shape[0]), int(V_loc.shape[1])
+        nk_loc, nc_loc, ns = int(pc_loc.shape[0]), int(pc_loc.shape[1]), int(pc_loc.shape[2])
+        nv_loc = int(pv_loc.shape[1])
+        acc_dtype = jnp.result_type(pc_loc.dtype, pv_loc.dtype, V_loc.dtype)
+        elem_bytes = int(jnp.dtype(acc_dtype).itemsize)
+        pc_full = jax.lax.all_gather(pc_loc, "y", axis=3, tiled=True) if py > 1 else pc_loc
+        pv_full = jax.lax.all_gather(pv_loc, "x", axis=3, tiled=True) if px > 1 else pv_loc
+
+        max_tr = max(1, _EXACT_DIAG_TILE_BYTES // max(1, elem_bytes * max(mx, my, 1)))
+        if nc_loc * nv_loc <= max_tr:
+            c_blk, v_blk = nc_loc, nv_loc
+        else:
+            v_blk = min(nv_loc, max(1, math.isqrt(max_tr)))
+            c_blk = max(1, min(nc_loc, max_tr // v_blk))
+            v_blk = max(1, min(nv_loc, max_tr // c_blk))
+        n_cb = (nc_loc + c_blk - 1) // c_blk
+        n_vb = (nv_loc + v_blk - 1) // v_blk
+        n_steps = nk_loc * n_cb * n_vb
+        rx = jax.lax.axis_index("x")
+        ry = jax.lax.axis_index("y")
+        acc0 = jnp.zeros((nc_loc, nv_loc, nk_loc), dtype=acc_dtype)
+
+        def _y_step(carry_y, sy):
+            v_cur, acc_y = carry_y
+            by = (ry - sy) % py
+
+            def _x_step(carry_x, sx):
+                v_x, acc_x = carry_x
+                bx = (rx - sx) % px
+
+                def _tile_step(acc_t, step_idx):
+                    zero = jnp.int32(0)
+                    k_i = step_idx // jnp.int32(n_cb * n_vb)
+                    rem = step_idx % jnp.int32(n_cb * n_vb)
+                    cb_i = rem // jnp.int32(n_vb)
+                    vb_i = rem % jnp.int32(n_vb)
+                    c0 = jnp.minimum(cb_i * jnp.int32(c_blk), jnp.int32(nc_loc - c_blk))
+                    v0 = jnp.minimum(vb_i * jnp.int32(v_blk), jnp.int32(nv_loc - v_blk))
+                    keep_c = jnp.arange(c_blk, dtype=jnp.int32) >= (cb_i * jnp.int32(c_blk) - c0)
+                    keep_v = jnp.arange(v_blk, dtype=jnp.int32) >= (vb_i * jnp.int32(v_blk) - v0)
+                    keep_cv = keep_c[:, None] & keep_v[None, :]
+                    bx_m = bx * jnp.int32(mx)
+                    by_m = by * jnp.int32(my)
+                    pc_kx = jax.lax.dynamic_slice(pc_full, (k_i, c0, zero, bx_m), (1, c_blk, ns, mx))[0]
+                    pv_kx = jax.lax.dynamic_slice(pv_full, (k_i, v0, zero, bx_m), (1, v_blk, ns, mx))[0]
+                    pc_ky = jax.lax.dynamic_slice(pc_full, (k_i, c0, zero, by_m), (1, c_blk, ns, my))[0]
+                    pv_ky = jax.lax.dynamic_slice(pv_full, (k_i, v0, zero, by_m), (1, v_blk, ns, my))[0]
+                    m_left = jnp.einsum("csM,vsM->cvM", jnp.conj(pc_kx), pv_kx).reshape(c_blk * v_blk, mx)
+                    m_right_conj = jnp.einsum("csN,vsN->cvN", pc_ky, jnp.conj(pv_ky)).reshape(c_blk * v_blk, my)
+                    s_tile = m_left @ v_x
+                    contrib = jnp.sum(s_tile * m_right_conj, axis=1).reshape(c_blk, v_blk)
+                    contrib = jnp.where(keep_cv, contrib, jnp.zeros((), dtype=acc_dtype))
+                    prev = jax.lax.dynamic_slice(acc_t, (c0, v0, k_i), (c_blk, v_blk, 1))
+                    return jax.lax.dynamic_update_slice(
+                        acc_t, prev + contrib[:, :, None], (c0, v0, k_i)), None
+
+                acc_x, _ = jax.lax.scan(
+                    _tile_step, acc_x, jnp.arange(n_steps, dtype=jnp.int32), unroll=1)
                 if px > 1:
                     v_x = jax.lax.ppermute(v_x, "x", perm_x)
                 return (v_x, acc_x), None
@@ -318,17 +438,18 @@ def _exchange_diagonal_face(M, V_q0, mesh):
     return shard_map(
         _local,
         mesh=mesh,
-        in_specs=(P(None, "x", "y", None), P("x", "y")),
+        in_specs=(P(None, "x", None, "y"), P(None, "y", None, "x"), P("x", "y")),
         out_specs=P("x", "y", None),
         check_vma=False,
-    )(M, V_q0)
+    )(psi_c_Y_cX, psi_v_X_vY, V_q0)
 
 
 @partial(jax.jit, static_argnames=("nk", "sharding", "complex_out", "exchange_channel"))
 def _exact_diagonal_kernel(eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M,
                            V_q0, occupation_weights=None, *, nk, sharding,
                            complex_out: bool = False,
-                           exchange_channel: str = "singlet"):
+                           exchange_channel: str = "singlet",
+                           psi_c_Y_cX=None, psi_v_X_vY=None):
     dE = eps_c.T[:, None, :] - eps_v.T[None, :, :]          # (c, v, k)
 
     if W_q0 is None:
@@ -350,20 +471,40 @@ def _exact_diagonal_kernel(eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M,
             W_d_re = jnp.einsum('kcN,kvN->cvk', Y, b)
             W_d_c = None
 
-    use_face_vx = (
-        isinstance(sharding, NamedSharding)
-        and tuple(sharding.mesh.axis_names) == ("x", "y")
-        and int(sharding.mesh.size) > 1
-        and int(M.shape[1]) % int(sharding.mesh.shape["x"]) == 0
-        and int(M.shape[2]) % int(sharding.mesh.shape["y"]) == 0
-        and int(V_q0.shape[0]) % int(sharding.mesh.shape["x"]) == 0
-        and int(V_q0.shape[1]) % int(sharding.mesh.shape["y"]) == 0
-    )
-    if use_face_vx:
-        V_x_raw = _exchange_diagonal_face(M, V_q0, sharding.mesh)
+    if M is None:
+        if psi_c_Y_cX is None or psi_v_X_vY is None:
+            raise ValueError(
+                "build_bse_exact_diagonal: M=None requires psi_c_Y_cX and psi_v_X_vY")
+        use_face_vx = (
+            isinstance(sharding, NamedSharding)
+            and tuple(sharding.mesh.axis_names) == ("x", "y")
+            and int(psi_c_Y_cX.shape[1]) % int(sharding.mesh.shape["x"]) == 0
+            and int(psi_v_X_vY.shape[1]) % int(sharding.mesh.shape["y"]) == 0
+            and int(V_q0.shape[0]) % int(sharding.mesh.shape["x"]) == 0
+            and int(V_q0.shape[1]) % int(sharding.mesh.shape["y"]) == 0
+        )
+        if use_face_vx:
+            V_x_raw = _exchange_diagonal_face_factorized(
+                psi_c_Y_cX, psi_v_X_vY, V_q0, sharding.mesh)
+        else:
+            M_tmp = jnp.einsum("kcsm,kvsm->kcvm", jnp.conj(psi_c_X), psi_v_Y)
+            S = jnp.einsum('kcvM,MN->kcvN', M_tmp, V_q0)
+            V_x_raw = jnp.einsum('kcvN,kcvN->cvk', S, jnp.conj(M_tmp))
     else:
-        S = jnp.einsum('kcvM,MN->kcvN', M, V_q0)
-        V_x_raw = jnp.einsum('kcvN,kcvN->cvk', S, jnp.conj(M))
+        use_face_vx = (
+            isinstance(sharding, NamedSharding)
+            and tuple(sharding.mesh.axis_names) == ("x", "y")
+            and int(sharding.mesh.size) >= 1
+            and int(M.shape[1]) % int(sharding.mesh.shape["x"]) == 0
+            and int(M.shape[2]) % int(sharding.mesh.shape["y"]) == 0
+            and int(V_q0.shape[0]) % int(sharding.mesh.shape["x"]) == 0
+            and int(V_q0.shape[1]) % int(sharding.mesh.shape["y"]) == 0
+        )
+        if use_face_vx:
+            V_x_raw = _exchange_diagonal_face(M, V_q0, sharding.mesh)
+        else:
+            S = jnp.einsum('kcvM,MN->kcvN', M, V_q0)
+            V_x_raw = jnp.einsum('kcvN,kcvN->cvk', S, jnp.conj(M))
     # The matvec's scalar-singlet exchange weight (bse_preconditioner owns it).
     V_x_c = V_x_raw * exchange_spin_weight(
         psi_c_X.shape[2], exchange_channel)
@@ -470,6 +611,7 @@ def build_bse_exact_diagonal(
     eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M, V_q0, nk: int,
     *, sharding=None, memo: bool = True, complex_out: bool = False,
     exchange_channel: str = "singlet", occupation_weights=None,
+    psi_c_Y_cX=None, psi_v_X_vY=None,
 ):
     """``diag(H_BSE)[c, v, k]`` — assembled exactly, once per solve.
 
@@ -551,7 +693,10 @@ def build_bse_exact_diagonal(
         ``complex_out``; same layout as ``ΔE`` either way.
     """
     operands = (eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, M, V_q0)
-    memo_operands = operands if occupation_weights is None else operands + (occupation_weights,)
+    ex_ops = (psi_c_Y_cX, psi_v_X_vY) if M is None else (M,)
+    memo_operands = (eps_c, eps_v, psi_c_X, psi_v_Y, W_q0, V_q0) + ex_ops
+    if occupation_weights is not None:
+        memo_operands = memo_operands + (occupation_weights,)
     # An operand that is ``None`` (``W_q0`` under include_W=False) has no weak
     # reference, so the identity memo cannot express "the same arrays as last
     # time" for it.  Skip the memo outright rather than lean on _DiagMemo.put's
@@ -562,7 +707,7 @@ def build_bse_exact_diagonal(
     # routes return DIFFERENT objects for the same operands, and a memo that
     # ignored the flag would hand a shifted solve Davidson's real diagonal.
     meta = (int(nk), sharding, bool(complex_out), exchange_channel,
-            occupation_weights is not None)
+            occupation_weights is not None, M is None)
     if memo:
         hit = _DIAG_MEMO.get(meta, memo_operands)
         if hit is not None:
@@ -570,7 +715,8 @@ def build_bse_exact_diagonal(
     out = _exact_diagonal_kernel(*operands, occupation_weights=occupation_weights,
                                  nk=int(nk), sharding=sharding,
                                  complex_out=bool(complex_out),
-                                 exchange_channel=exchange_channel)
+                                 exchange_channel=exchange_channel,
+                                 psi_c_Y_cX=psi_c_Y_cX, psi_v_X_vY=psi_v_X_vY)
     if memo:
         _DIAG_MEMO.put(meta, memo_operands, out)
     return out

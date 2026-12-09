@@ -31,9 +31,54 @@ from common.log import get_logger
 log = get_logger(__name__)
 
 
+_HOIST_M_MAX_BYTES_PER_RANK = 2 * (1 << 30)
+
+
+def should_hoist_pair_amplitude(
+    nk: int,
+    nv: int,
+    nc: int,
+    n_mu: int,
+    mesh_xy,
+    *,
+    coupling_legs: bool = False,
+) -> bool:
+    """Decide whether to hoist ``M(k,c,v,mu)`` or use factorized TDA exchange.
+
+    Always returns ``True`` when ``coupling_legs=True`` (full non-TDA BSE) or
+    when ``LORRAX_BSE_FACTORIZED_EXCHANGE=0``. Returns ``False`` when
+    ``LORRAX_BSE_FACTORIZED_EXCHANGE=1`` or when hoisted ``M`` exceeds
+    2 GiB/rank (e.g. ``MoS2 8x8`` 256x256 at P=16 where ``M`` is 26.6 GB/rank).
+    """
+    if coupling_legs:
+        return True
+    env = os.environ.get("LORRAX_BSE_FACTORIZED_EXCHANGE", "").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return True
+    if hasattr(mesh_xy, "shape"):
+        px = int(mesh_xy.shape["x"])
+        py = int(mesh_xy.shape["y"])
+        if (int(nc) % px != 0 or int(nv) % py != 0
+                or int(n_mu) % px != 0 or int(n_mu) % py != 0):
+            return True
+        ranks = max(1, px * py)
+    else:
+        ranks = max(1, int(getattr(mesh_xy, "size", mesh_xy)))
+    if env in ("1", "true", "yes", "on"):
+        return False
+    m_bytes_per_rank = 16.0 * int(nk) * int(nv) * int(nc) * int(n_mu) / ranks
+    return m_bytes_per_rank <= float(_HOIST_M_MAX_BYTES_PER_RANK)
+
+
 @lru_cache(maxsize=16)
-def _post_load_prep_jit(mesh_xy: Mesh, pad_v: int, pad_c: int, coupling_legs: bool):
-    """Fused post-load preparation: band-axis zero-padding, Y-reshard, and M = conj(psi_c) psi_v."""
+def _post_load_prep_jit(
+    mesh_xy: Mesh,
+    pad_v: int,
+    pad_c: int,
+    coupling_legs: bool,
+    hoist_m: bool = True,
+):
+    """Fused post-load preparation: band-axis zero-padding, Y-reshard, and M or factorized slices."""
     sh_x = NamedSharding(mesh_xy, P(None, None, None, "x"))
     sh_y = NamedSharding(mesh_xy, P(None, None, None, "y"))
     sh_m = NamedSharding(mesh_xy, P(None, "x", "y", None))
@@ -52,17 +97,34 @@ def _post_load_prep_jit(mesh_xy: Mesh, pad_v: int, pad_c: int, coupling_legs: bo
         return jax.jit(_prep_full, in_shardings=(sh_x, sh_x),
                        out_shardings=(sh_x, sh_x, sh_y, sh_y, sh_m))
 
-    def _prep_tda(pv, pc):
+    if hoist_m:
+        def _prep_tda(pv, pc):
+            if pad_v:
+                pv = jnp.pad(pv, ((0, 0), (0, pad_v), (0, 0), (0, 0)))
+            if pad_c:
+                pc = jnp.pad(pc, ((0, 0), (0, pad_c), (0, 0), (0, 0)))
+            pv_y = jax.lax.with_sharding_constraint(pv, sh_y)
+            M = compute_pair_amplitude_sharded(pc, pv_y, mesh_xy)
+            return pc, pv_y, M
+
+        return jax.jit(_prep_tda, in_shardings=(sh_x, sh_x),
+                       out_shardings=(sh_x, sh_y, sh_m))
+
+    sh_c_y_cx = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+    sh_v_x_vy = NamedSharding(mesh_xy, P(None, "y", None, "x"))
+
+    def _prep_tda_factorized(pv, pc):
         if pad_v:
             pv = jnp.pad(pv, ((0, 0), (0, pad_v), (0, 0), (0, 0)))
         if pad_c:
             pc = jnp.pad(pc, ((0, 0), (0, pad_c), (0, 0), (0, 0)))
         pv_y = jax.lax.with_sharding_constraint(pv, sh_y)
-        M = compute_pair_amplitude_sharded(pc, pv_y, mesh_xy)
-        return pc, pv_y, M
+        pc_y_cx = jax.lax.with_sharding_constraint(pc, sh_c_y_cx)
+        pv_x_vy = jax.lax.with_sharding_constraint(pv, sh_v_x_vy)
+        return pc, pv_y, pc_y_cx, pv_x_vy
 
-    return jax.jit(_prep_tda, in_shardings=(sh_x, sh_x),
-                   out_shardings=(sh_x, sh_y, sh_m))
+    return jax.jit(_prep_tda_factorized, in_shardings=(sh_x, sh_x),
+                   out_shardings=(sh_x, sh_y, sh_c_y_cx, sh_v_x_vy))
 
 
 def refuse_zero_head_densify(whead_ry_bohr3: float, fine_grid) -> None:
@@ -579,15 +641,33 @@ def load_bse_data_from_restart_sharded(
     # operands would compile a reshard program per shape.
     eps_v, eps_c = (device_put_process_local(e, NamedSharding(mesh_xy, P()))
                     for e in (eps_v_host, eps_c_host))
-    psi_v_Y = psi_c_Y = M = None
+    psi_v_Y = psi_c_Y = M = psi_c_Y_cX = psi_v_X_vY = None
     if not densify_pending:
-        prep_fn = _post_load_prep_jit(mesh_xy, pad_v, pad_c, bool(coupling_legs))
+        hoist_m = should_hoist_pair_amplitude(
+            nkx * nky * nkz, n_val_pad, n_cond_pad, n_rmu_pad, mesh_xy,
+            coupling_legs=bool(coupling_legs))
+        prep_fn = _post_load_prep_jit(
+            mesh_xy, pad_v, pad_c, bool(coupling_legs), hoist_m=hoist_m)
         if coupling_legs:
             psi_v_X, psi_c_X, psi_v_Y, psi_c_Y, M = prep_fn(psi_v_X, psi_c_X)
-        else:
+        elif hoist_m:
             psi_c_X, psi_v_Y, M = prep_fn(psi_v_X, psi_c_X)
             psi_v_X = None
             psi_c_Y = None
+        else:
+            psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY = prep_fn(psi_v_X, psi_c_X)
+            psi_v_X = None
+            psi_c_Y = None
+            M = None
+            log.info(
+                "BSE-sharded: factorized TDA exchange enabled "
+                "(hoisted M would be %.2f GB/rank; using %.3f GB/rank 2D slices)",
+                16.0 * (nkx * nky * nkz) * n_val_pad * n_cond_pad * n_rmu_pad
+                / max(1, int(mesh_xy.size)) / 1e9,
+                16.0 * (nkx * nky * nkz) * (n_val_pad + n_cond_pad)
+                * int(psi_c_X.shape[2]) * n_rmu_pad
+                / max(1, int(mesh_xy.size)) / 1e9,
+            )
 
     resolve_w_head_densify(                  # refuses a retired mode by name
         w_head_densify, _read_lorrax_input_quietly(input_file))
@@ -650,6 +730,8 @@ def load_bse_data_from_restart_sharded(
         "psi_v_X": psi_v_X,
         "psi_v_Y": psi_v_Y,
         "M": M,
+        "psi_c_Y_cX": psi_c_Y_cX,
+        "psi_v_X_vY": psi_v_X_vY,
         "eps_c": eps_c,
         "eps_v": eps_v,
         "W_q": W_q,
@@ -723,9 +805,11 @@ def load_bse_data_from_restart_sharded(
     # the coarse restart's QP energies only when this is False.
     data["densified"] = bool(densify_pending)
     data.setdefault("k_shift", (0.0, 0.0, 0.0))
+    data.setdefault("psi_c_Y_cX", None)
+    data.setdefault("psi_v_X_vY", None)
     if not coupling_legs:
         # The TDA matvec reads ψ_c on 'x' and ψ_v on 'y' only; the other two
-        # layouts feed the coupling block alone, and M is already built.
+        # layouts feed the coupling block alone, and M (or factorized slices) is built.
         data["psi_c_Y"] = data["psi_v_X"] = None
     return data
 

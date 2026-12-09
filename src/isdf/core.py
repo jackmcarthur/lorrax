@@ -759,6 +759,7 @@ def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq
     from distrib_la import room_test
     from lxkit import memory
     from runtime.aot_memory import agreed_chunk
+    from runtime.tiles import TILE_BYTES
     room = agreed_chunk(int(memory.room()))
     world = int(mesh_xy.size)
     output_bytes = nq * mu * mu * itemsize // world
@@ -766,13 +767,16 @@ def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq
     out_q_tile = nq if (not has_partners or fft_close) else nk
     per_column_min = 16 * (mu // int(mesh_xy.shape['x'])) * (
         (1 if (eq_win and ns != 4) else 2) * np_ * min(ns, 2) ** 2 + out_q_tile)
+    q_tile_bytes = output_bytes // max(1, int(nq))
+    tile_work_cap = max(4 * int(TILE_BYTES), 2 * q_tile_bytes)
     column_plan = plan.dirac_halves()[0] if ns == 4 else plan
     width = columns
     previous_shape = None
     while True:
         shape = column_plan.cct_column_shape(width)
         lower = output_bytes + per_column_min * shape[1]
-        if (not room_test(lambda r, minimum=lower: minimum <= r, room)
+        if ((per_column_min * shape[1] > tile_work_cap
+                or not room_test(lambda r, minimum=lower: minimum <= r, room))
                 and shape != previous_shape and width > 1):
             previous_shape = shape
             width = max(1, width // 2)
@@ -1214,55 +1218,161 @@ def _charge_factor_room_plan(mesh_xy, shape, dtype):
     return room, plan_room, prefer_local_batch
 
 
-def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT):
+@lru_cache(maxsize=16)
+def _face_q_slice_kernels(mesh_xy: Mesh):
+    """Cached rank-local 1-q slice and donated in-place insert on ``P(None,'x','y')``."""
+    face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+
+    @partial(jax.jit, out_shardings=face)
+    def take_q(arr, q_idx):
+        return jax.lax.dynamic_slice_in_dim(arr, q_idx, 1, axis=0)
+
+    @partial(jax.jit, donate_argnums=(0,), out_shardings=face)
+    def insert_q(arr, slice_q, q_idx):
+        return jax.lax.dynamic_update_slice_in_dim(arr, slice_q, q_idx, axis=0)
+
+    return take_q, insert_q
+
+
+def _charge_factor_is_dist_face(eig, shape, dtype, *, whole_plan: bool) -> bool:
+    """True when ``eig`` runs distributed-face (not native, one_device, or local-batch)."""
+    from distrib_la import ROUTE_BATCH_RESHARD
+    if eig.is_native or eig.backend == 'one_device':
+        return False
+    if whole_plan:
+        return True
+    return eig.stack_route(shape, dtype, traced=False).route != ROUTE_BATCH_RESHARD
+
+
+def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
+                     consume: bool = False):
     """The charge factor B (B Bᴴ = C⁺) of the identity-padded CCT stack, ON THE FACE."""
     from dataclasses import replace
     from isdf import cplus
     from lxkit import memory
     from runtime.aot_memory import compiled_price
-    from distrib_la import ROUTE_BATCH_RESHARD, eigh_rounds
-    nq, n, _ = C_q.shape
+    from distrib_la import ROUTE_BATCH_RESHARD, eigh_rounds, plan
+    c_shape, c_dtype = tuple(map(int, C_q.shape)), C_q.dtype
+    nq, n, _ = c_shape
     n_log, rcond = int(n_rmu_logical), float(zeta_rcond)
-    room, plan_room, prefer_local_batch = _charge_factor_room_plan(mesh_xy, C_q.shape, C_q.dtype)
+    room, plan_room, prefer_local_batch = _charge_factor_room_plan(mesh_xy, c_shape, c_dtype)
+    face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+    one_q_abs = jax.ShapeDtypeStruct((1, n, n), c_dtype, sharding=face)
+    slice_bytes = n * n * int(c_dtype.itemsize) // int(mesh_xy.size)
+    stream_1q_first = False
+    stream_1q_whole_cache: list[bool] = []
     variants, prices = {}, {}
 
+    def _use_1q(whole_plan: bool) -> bool:
+        if not (consume and nq > 1):
+            return False
+        if not whole_plan:
+            return stream_1q_first
+        if not stream_1q_whole_cache:
+            eig_w = (eig0 if not prefer_local_batch
+                     else plan("eigh", mesh_xy, n=n, budget_bytes=plan_room))
+            stream_1q_whole_cache.append(
+                _charge_factor_is_dist_face(eig_w, c_shape, c_dtype, whole_plan=True))
+        return stream_1q_whole_cache[0]
+
     def prepare(rounds, *, whole_plan: bool = False):
-        vkey = (rounds, bool(whole_plan))
+        use_1q = _use_1q(whole_plan)
+        vkey = (rounds, bool(whole_plan), use_1q)
         if vkey not in variants:
+            operand = one_q_abs if use_1q else C_q
             variants[vkey] = _charge_factor_program(
-                C_q, mesh_xy, n_log, float(rcond), plan_room, rounds,
-                prefer_local_batch=(prefer_local_batch and not whole_plan))
+                operand, mesh_xy, n_log, float(rcond), plan_room, rounds,
+                prefer_local_batch=(prefer_local_batch and not whole_plan),
+                force_distributed=use_1q)
         return variants[vkey]
 
     def price(rounds, phase):
         key = rounds, phase
         if key not in prices:
-            eig, program, get_phase = prepare(rounds, whole_plan=(phase == 'whole'))
+            whole_plan = (phase == 'whole')
+            use_1q = _use_1q(whole_plan)
+            eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
             compiled = get_phase(phase)
-            route = eig.stack_route(C_q.shape, C_q.dtype, traced=False)
-            local = (eig.is_native or eig.backend == 'one_device'
-                or phase == 'first' and route.route == ROUTE_BATCH_RESHARD)
-            native = _charge_factor_workspace(eig, C_q.shape, C_q.dtype,
-                                               first=phase == 'first', rounds=rounds)
-            priced = compiled_price(compiled=compiled, extra=native,
-                ranks=int(mesh_xy.size), face=True, contexts=(not local and int(mesh_xy.size) > 1),
-                source=f"complete Cplus {phase} program plus queried native workspace")
+            p_shape = (1, n, n) if use_1q else c_shape
+            route = None if use_1q else eig.stack_route(c_shape, c_dtype, traced=False)
+            local = (False if use_1q else
+                     (eig.is_native or eig.backend == 'one_device'
+                      or phase == 'first' and route.route == ROUTE_BATCH_RESHARD))
+            native = _charge_factor_workspace(
+                eig, p_shape, c_dtype, first=phase == 'first', rounds=rounds,
+                force_distributed=use_1q)
+            extra = native + (slice_bytes if use_1q else 0)
+            src = (f"complete 1-q Cplus {phase} program plus queried native workspace"
+                   if use_1q else
+                   f"complete Cplus {phase} program plus queried native workspace")
+            priced = compiled_price(
+                compiled=compiled, extra=extra,
+                ranks=int(mesh_xy.size), face=True,
+                contexts=(not local and int(mesh_xy.size) > 1),
+                source=src)
             prices[key] = replace(priced, whole=int(n) if local else 0)
         return prices[key]
 
-    eig = prepare(None)[0]
-    route = eig.stack_route(C_q.shape, C_q.dtype, traced=False)
+    if consume and nq > 1:
+        eig0 = (plan("eigh", mesh_xy, backend="off", batched_route=ROUTE_BATCH_RESHARD, n=n)
+                if prefer_local_batch else plan("eigh", mesh_xy, n=n, budget_bytes=plan_room))
+        route0 = eig0.stack_route(c_shape, c_dtype, traced=False)
+        stream_1q_first = (
+            not prefer_local_batch
+            and _charge_factor_is_dist_face(eig0, c_shape, c_dtype, whole_plan=False)
+        )
+    else:
+        eig0 = prepare(None)[0]
+        route0 = eig0.stack_route(c_shape, c_dtype, traced=False)
+
     candidates = [None]
-    if route.route == ROUTE_BATCH_RESHARD:
-        candidates += [r for r, share in eigh_rounds(int(nq), int(mesh_xy.size))
-                       if r > route.rounds and share < route.per_rank]
+    if route0.route == ROUTE_BATCH_RESHARD:
+        candidates += [r for r, share in eigh_rounds(nq, int(mesh_xy.size))
+                       if r > route0.rounds and share < route0.per_rank]
     names = {r: 'first' if r is None else f'{r} rounds' for r in candidates}
     chosen = memory.admit("charge Cplus factor",
         [(names[r], lambda r=r: price(r, 'first')) for r in candidates]
         + [('whole', lambda: price(None, 'whole'))], int(room))
     rounds = next((r for r in candidates if names[r] == chosen), None)
-    eig, program, get_phase = prepare(rounds, whole_plan=(chosen == 'whole'))
-    if chosen == 'whole':
+    whole_plan = (chosen == 'whole')
+    use_1q = _use_1q(whole_plan)
+    eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
+    if use_1q:
+        from common.collectives import device_put_process_local_cached
+        from common.host_read import host_tree
+        from distrib_la import ensure_sharding
+        take_q, insert_q = _face_q_slice_kernels(mesh_xy)
+        rep = NamedSharding(mesh_xy, P())
+        if whole_plan:
+            exec_whole = get_phase('whole')
+            step_fn = lambda c_q: program.finish((c_q,), exec_whole(c_q))
+        else:
+            step_fn = program.runner(get_phase('first'))
+        fig_list = []
+        B = ensure_sharding(C_q, face)
+        del C_q, prepare, price, variants, prices
+        for q in range(nq):
+            q_dev = device_put_process_local_cached(np.int32(q), rep)
+            c_q = take_q(B, q_dev)
+            b_q, fig_q = step_fn(c_q)
+            b_q.block_until_ready()
+            if hasattr(c_q, "delete"):
+                c_q.delete()
+            del c_q
+            B = insert_q(B, b_q, q_dev)
+            B.block_until_ready()
+            if hasattr(b_q, "delete"):
+                b_q.delete()
+            del b_q
+            fig_list.append(fig_q)
+        host_figs = [
+            host_tree(f) if all(getattr(a, "is_fully_replicated", False)
+                                for a in jax.tree.leaves(f) if isinstance(a, jax.Array))
+            else jax.tree.map(lambda a: np.asarray(jax.device_get(a)), f)
+            for f in fig_list
+        ]
+        figures = jax.tree.map(lambda *xs: np.concatenate(xs, axis=0), *host_figs)
+    elif whole_plan:
         B, figures = program.finish((C_q,), get_phase('whole')(C_q))
     else:
         # Compile the whole-mesh retry lazily only if the first attempt's check fails.
@@ -1271,22 +1381,25 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT)
     return B
 
 
-def _charge_factor_workspace(eig, shape, dtype, *, first, rounds=None):
+def _charge_factor_workspace(eig, shape, dtype, *, first, rounds=None,
+                             force_distributed: bool = False):
     """Native scratch of the existing first route or the checked whole-mesh backup."""
     from distrib_la import local_eigh_workspace, workspace_bytes_per_rank, ROUTE_BATCH_RESHARD, eigh_rounds
     if (eig.is_native and eig.capacity_refusal is None) or eig.backend == 'one_device':
         return workspace_bytes_per_rank(eig, 'eigh', (tuple(shape),), dtype)
-    route = eig.stack_route(shape, dtype, traced=False)
-    if route.route == ROUTE_BATCH_RESHARD and (first or eig.capacity_refusal is not None):
-        share = (route.per_rank if rounds is None or not first else
-                 eigh_rounds(shape[0], eig.mesh.size, rounds)[0][1])
-        return local_eigh_workspace(eig.mesh, share, int(shape[-1]), dtype, batched=True)
+    if not force_distributed:
+        route = eig.stack_route(shape, dtype, traced=False)
+        if route.route == ROUTE_BATCH_RESHARD and (first or eig.capacity_refusal is not None):
+            share = (route.per_rank if rounds is None or not first else
+                     eigh_rounds(shape[0], eig.mesh.size, rounds)[0][1])
+            return local_eigh_workspace(eig.mesh, share, int(shape[-1]), dtype, batched=True)
     # A rank-2 query names one distributed solve, never a cached local-stack route.
     return workspace_bytes_per_rank(eig, 'eigh', (tuple(shape[-2:]),), dtype, checked=not first)
 
 
 def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
-                           *, prefer_local_batch: bool = False):
+                           *, prefer_local_batch: bool = False,
+                           force_distributed: bool = False):
     """The single factor equation, compiling each phase lazily once per room class."""
     from distrib_la import ROUTE_BATCH_RESHARD, checked_program, plan, room_class, RoomExhausted
     from isdf import cplus
@@ -1301,6 +1414,7 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
         _fmt_layout = None
     key = (_mesh_key(mesh_xy), tuple(C_q.shape), str(C_q.dtype), str(_fmt_layout),
            C_q.sharding, int(n_log), float(rcond), rounds, bool(prefer_local_batch),
+           bool(force_distributed),
            room if isinstance(room, RoomExhausted) else None)
 
     def build():
@@ -1308,13 +1422,21 @@ def _charge_factor_program(C_q, mesh_xy, n_log, rcond, room, rounds=None,
             eig = plan("eigh", mesh_xy, backend="off", batched_route=ROUTE_BATCH_RESHARD, n=int(n))
         else:
             eig = plan("eigh", mesh_xy, n=int(n), budget_bytes=room)
+        dist_route = (eig.batched_route
+                      if (force_distributed and not eig.is_native
+                          and eig.batched_route != ROUTE_BATCH_RESHARD)
+                      else None)
         @partial(checked_program, mesh=mesh_xy, out_shardings=(face, rep), in_shardings=(face,))
         def _fn(C):
             if int(n_log) < int(n):
                 live = jnp.arange(int(n)) < n_log
                 C = jnp.where(live[:, None] & live[None, :], C, 0)
-            B, figures = cplus.factor(C, rcond=rcond, rank_log=True, n_log=n_log,
-                eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds))
+            if dist_route is not None:
+                B, figures = cplus.factor(C, rcond=rcond, rank_log=True, n_log=n_log,
+                    eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds, _route=dist_route))
+            else:
+                B, figures = cplus.factor(C, rcond=rcond, rank_log=True, n_log=n_log,
+                    eigh=lambda c: eig.batched(c, cut=rcond, _rounds=rounds))
             return B, figures
         compiled = {}
         pending = {}
@@ -1362,15 +1484,21 @@ def precompile_charge_factor_ahead(
     zeta_rcond: float = ZETA_RCOND_DEFAULT,
 ):
     """Overlap ``_charge_factor_program`` first-phase XLA compile with WFN loading / CCT."""
+    from distrib_la import plan
     nq, n_pad, n_log, rcond = int(nq), int(n_pad), int(n_log), float(zeta_rcond)
     shape = (nq, n_pad, n_pad)
-    _, plan_room, prefer_local_batch = _charge_factor_room_plan(
-        mesh_xy, shape, jnp.dtype(jnp.complex128))
+    dtype = jnp.dtype(jnp.complex128)
+    _, plan_room, prefer_local_batch = _charge_factor_room_plan(mesh_xy, shape, dtype)
+    stream_1q = False
+    if nq > 1 and not prefer_local_batch:
+        eig0 = plan("eigh", mesh_xy, n=n_pad, budget_bytes=plan_room)
+        stream_1q = _charge_factor_is_dist_face(eig0, shape, dtype, whole_plan=False)
+    prog_shape = (1, n_pad, n_pad) if stream_1q else shape
     abstract_c = jax.ShapeDtypeStruct(
-        shape, jnp.complex128, sharding=NamedSharding(mesh_xy, P(None, 'x', 'y')))
+        prog_shape, jnp.complex128, sharding=NamedSharding(mesh_xy, P(None, 'x', 'y')))
     _, _, get_phase = _charge_factor_program(
         abstract_c, mesh_xy, n_log, rcond, plan_room, None,
-        prefer_local_batch=prefer_local_batch)
+        prefer_local_batch=prefer_local_batch, force_distributed=stream_1q)
     return get_phase.start_ahead('first')
 
 
@@ -1551,6 +1679,7 @@ def factor_c_q(
     n_rmu_logical: int | None = None,
     solver_kind: str = 'auto',
     zeta_rcond: float = ZETA_RCOND_DEFAULT,
+    consume: bool = False,
 ) -> jax.Array:
     """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
     nq, n_rmu, n_rmu2 = C_q.shape
@@ -1585,7 +1714,8 @@ def factor_c_q(
             f"factor_c_q: unknown charge solver_kind {solver_kind!r}; the "
             f"charge channel runs 'rank_truncate'.")
     # The charge factor: the rank-truncated pseudo-inverse, its eigh on the face.
-    return _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=zeta_rcond)
+    return _factor_c_q_face(
+        C_q, mesh_xy, n_rmu_logical, zeta_rcond=zeta_rcond, consume=consume)
 
 
 def _lu_solve_local(LU, piv, Z):

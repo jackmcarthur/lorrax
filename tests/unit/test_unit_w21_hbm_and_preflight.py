@@ -75,7 +75,7 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
         persist_w0=True, write_zeta_file=False,
     )
     assert mos2_p16.min_square_p == 16
-    assert 48e9 <= mos2_p16.peak_bytes <= 65e9
+    assert 35e9 <= mos2_p16.peak_bytes <= 50e9
     mos2_p4 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=512, nb_chi=1920, n_mu=45120, nspinor=1,
         mesh_shape=(2, 2), budget_bytes=66.23e9, limit_bytes=75.0e9, total_bytes=85.0e9,
@@ -93,7 +93,7 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
         sys_dim=2, fft_grid=(48, 48, 144), kgrid=(3, 3, 1), trs_allowed=False,
     )
     assert cri3_t2r.min_square_p == 4
-    assert 38e9 <= cri3_t2r.peak_bytes <= 49e9
+    assert 28e9 <= cri3_t2r.peak_bytes <= 42e9
 
     # Verify stage_inventory exposes W persist and honors custom budget/platform without mutating live memory.
     from lxkit import memory

@@ -394,6 +394,7 @@ def fit_gn_ppm_from_wc_pair(
     mu_active_mask=None,
     q_star=None,
     q_partner=None,
+    consume_probe: bool = False,
 ) -> GNPPMFitResult:
     """Fit GN-PPM pole data elementwise on an already-sharded ``(q,mu,nu)`` tensor pair.
 
@@ -571,6 +572,21 @@ def fit_gn_ppm_from_wc_pair(
         spread=need * ranks, ranks=ranks), room)
     (omega_vals, B_vals, good, a_odd, n_good, n_modes,
      omega_min, omega_max, pair_rel_min) = program(*args)
+    if consume_probe:
+        ready = tuple(
+            x for x in (
+                omega_vals, B_vals, good, a_odd, n_good, n_modes,
+                omega_min, omega_max, pair_rel_min,
+            )
+            if x is not None
+        )
+        jax.block_until_ready(ready)
+        del args
+        if (Wc_probe_qmunu is not Wc0_qmunu
+                and isinstance(Wc_probe_qmunu, jax.Array)
+                and not Wc_probe_qmunu.is_deleted()):
+            Wc_probe_qmunu.delete()
+        Wc_probe_qmunu = None
 
     fulfilled = n_good / jnp.maximum(n_modes, 1.0)
     # Every host transfer in the fit is a scalar and deliberately outside
@@ -1141,7 +1157,7 @@ def _gn_ppm_fit_blocks(Wc0, Wprobe, z, fallback, mu_active_mask, stars,
     return result
 
 
-@jax.jit
+@partial(jax.jit, donate_argnums=(0,))
 def _gn_ppm_odd_residue(anti_qmunu, omega_qmunu, z_probe):
     """``D = i a (omega_p^2 + Omega^2) / (2 omega_p)`` on live modes, else 0.
 

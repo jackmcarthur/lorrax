@@ -123,18 +123,25 @@ def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=lambda x: x
 
 
 @lru_cache(maxsize=16)
-def _haydock_program_cached(mesh_xy, kgrid, n_iter, exchange_channel, backend_tag):
+def _haydock_program_cached(mesh_xy, kgrid, n_iter, exchange_channel, backend_tag,
+                            factorized_v: bool = False):
     del backend_tag
     sh = make_bse_shardings(mesh_xy)
     matvec_stack = build_bse_stack_matvec(mesh_xy, *kgrid, kernel="bse",
-                                         exchange_channel=exchange_channel)
+                                         exchange_channel=exchange_channel,
+                                         factorized_v=bool(factorized_v))
     rep = NamedSharding(mesh_xy, P())
+    m_sharding = (
+        (NamedSharding(mesh_xy, P(None, "x", None, "y")),
+         NamedSharding(mesh_xy, P(None, "y", None, "x")))
+        if factorized_v else sh.M
+    )
 
     @partial(
         jax.jit,
         in_shardings=(
             sh.X, sh.psi_x, None, None, sh.psi_y,    # coupling legs: unread (TDA)
-            sh.eps, sh.eps, sh.W, sh.V, sh.M,
+            sh.eps, sh.eps, sh.W, sh.V, m_sharding,
         ),
         out_shardings=(rep, rep, rep),
     )
@@ -151,7 +158,8 @@ def _haydock_program_cached(mesh_xy, kgrid, n_iter, exchange_channel, backend_ta
     return _run
 
 
-def haydock_program(mesh_xy, kgrid, n_iter, exchange_channel="singlet"):
+def haydock_program(mesh_xy, kgrid, n_iter, exchange_channel="singlet", *,
+                    factorized_v: bool = False):
     """The jitted recursion ``(d_seed, psi_c_X, psi_c_Y, psi_v_X, psi_v_Y, eps_c,
     eps_v, W_R, V_q0, M) -> (alphas, betas, norms)``: every device array an
     argument, the stack matvec inside one ``lax.scan`` of ``n_iter`` steps."""
@@ -159,7 +167,7 @@ def haydock_program(mesh_xy, kgrid, n_iter, exchange_channel="singlet"):
     kgrid_t = tuple(int(v) for v in kgrid)
     return _haydock_program_cached(
         mesh_xy, kgrid_t, int(n_iter), str(exchange_channel),
-        _w_route_tag(mesh_xy, kgrid_t))
+        _w_route_tag(mesh_xy, kgrid_t), bool(factorized_v))
 
 
 def haydock_coefficients(data, mesh_xy, d_block_np, n_iter):
@@ -177,11 +185,14 @@ def haydock_coefficients(data, mesh_xy, d_block_np, n_iter):
     W_R = payload_w_r(data, mesh_xy, sh)
     from common.collectives import device_put_process_local
     d_seed = device_put_process_local(d_block_np, sh.X)
+    factorized_v = data.get("M") is None
+    m_operand = (data["psi_c_Y_cX"], data["psi_v_X_vY"]) if factorized_v else data["M"]
     alphas, betas, norms = haydock_program(
-        mesh_xy, kgrid, int(n_iter), data.get("exchange_channel", "singlet"))(
+        mesh_xy, kgrid, int(n_iter), data.get("exchange_channel", "singlet"),
+        factorized_v=factorized_v)(
         d_seed, data["psi_c_X"], data["psi_c_Y"], data["psi_v_X"], data["psi_v_Y"],
         head_shifted_eps_c(data["eps_c"], data), data["eps_v"], W_R,
-        data["V_q0"], data["M"])
+        data["V_q0"], m_operand)
     return np.asarray(alphas), np.asarray(betas), np.asarray(norms)
 
 

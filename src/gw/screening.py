@@ -251,6 +251,8 @@ def compute_static_w(
 
     nq_solve = (int(np.asarray(sym.q_irr_full_idx).shape[0]) if use_ibz_w
                 else int(meta.nk_tot))
+    q_sel = sym.q_irr_full_idx if use_ibz_w else None
+    chi0_on_ibz = False
     _mu = int(meta.n_rmu)
     _w = f"W[{role}]"
 
@@ -298,9 +300,9 @@ def compute_static_w(
                 # probe): the kernel's own orientation and its q-negated
                 # conjugate partner each get their own resolvent weight, so
                 # χ₀(iω_p) keeps its anti-Hermitian, magnetisation-odd
-                # channel.  The pairing F_q + conj(F_{-q}) is completed inside
-                # χ₀ on the full q grid, before the Dyson solve's wedge slice,
-                # so the solve itself may run on the wedge.
+                # channel.  When ``use_ibz_w`` holds, ``F_q[q] + conj(F_q[-q])``
+                # is accumulated directly onto the IBZ rows inside each row
+                # window so no full-BZ ``(nk, μ, μ)`` array is materialized.
                 from .w_isdf import (
                     compute_chi0_imag_ordered, precompile_chi0_imag_ordered)
                 from ffi import _services
@@ -311,7 +313,8 @@ def compute_static_w(
                         "chi.compile", announce=True,
                         label=f"{_w} chi0 compile (ordered orientations)"):
                     precompile_chi0_imag_ordered(
-                        wfns, quad, meta, mesh_xy, energy_reference=e_ref)
+                        wfns, quad, meta, mesh_xy, q_neg_index=_q_neg,
+                        energy_reference=e_ref, selected_q=q_sel)
                 with timing.section(
                         "chi.exec", announce=True,
                         label=f"{_w} chi0 build ORDERED ORIENTATIONS "
@@ -319,36 +322,42 @@ def compute_static_w(
                               f"{len(np.asarray(quad.tau))} tau nodes = "
                               f"{len(np.asarray(quad.tau)) - int(quad.n_odd_extra)}"
                               f" even + {int(quad.n_odd_extra)} odd, "
-                              f"{int(meta.nk_tot)} q, mu={_mu})"):
+                              f"{nq_solve if use_ibz_w else int(meta.nk_tot)} q, mu={_mu})"):
                     chi0_q = compute_chi0_imag_ordered(
                         wfns, quad, meta, mesh_xy, q_neg_index=_q_neg,
-                        energy_reference=e_ref)
+                        energy_reference=e_ref, selected_q=q_sel)
                     timing.stage_wait(chi0_q)
+                chi0_on_ibz = use_ibz_w
             else:
                 with timing.section("chi.compile", announce=True,
                                     label=f"{_w} chi0 compile"):
                     precompile_chi0(wfns, quad, meta, mesh_xy,
-                                    energy_reference=e_ref)
+                                    energy_reference=e_ref, selected_q=q_sel)
                 with timing.section(
                         "chi.exec", announce=True,
                         label=f"{_w} chi0 build "
                               f"({len(np.asarray(quad.tau))} tau nodes, "
-                              f"{int(meta.nk_tot)} q, mu={_mu})"):
+                              f"{nq_solve if use_ibz_w else int(meta.nk_tot)} q, mu={_mu})"):
                     chi0_q = compute_chi0(wfns, quad, meta, mesh_xy,
-                                          energy_reference=e_ref)
+                                          energy_reference=e_ref, selected_q=q_sel)
                     timing.stage_wait(chi0_q)
+                chi0_on_ibz = use_ibz_w
             # IBZ slice on V_q and χ₀_q.  Both retain the canonical
-            # ``P(None, 'x', 'y')`` sharding; the helper locks it in.
-            # V is held on the wedge already (its representative rows);
-            # χ₀ is sliced to them.  Both keep ``P(None, 'x', 'y')``.
+            # ``P(None, 'x', 'y')`` sharding.  V is held on the wedge already;
+            # gapped minimax χ₀ already accumulated onto the IBZ rows directly
+            # (``chi0_on_ibz=True``), so only finite-temperature Matsubara χ₀
+            # still slices full-BZ -> IBZ here.
             if use_ibz_w:
-                from symmetry_maps import slice_q_full_to_ibz
-                _nat = NamedSharding(mesh_xy, P(None, 'x', 'y'))
                 with timing.section("W.slice_to_ibz"):
                     V_q_solve = QirrOperator.of(V_q).restrict(
                         QirrOperator(values=None, **wedge[0])).values
-                    chi0_q_solve = slice_q_full_to_ibz(
-                        chi0_q, sym.q_irr_full_idx, out_sharding=_nat)
+                    if chi0_on_ibz:
+                        chi0_q_solve = chi0_q
+                    else:
+                        from symmetry_maps import slice_q_full_to_ibz
+                        _nat = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+                        chi0_q_solve = slice_q_full_to_ibz(
+                            chi0_q, sym.q_irr_full_idx, out_sharding=_nat)
                     del chi0_q
                     chi0_q_solve.block_until_ready()
             else:
@@ -598,6 +607,10 @@ def compute_screening(
         else:
             W_by_role[role] = dataclasses.replace(
                 W, values=collectives.spill_to_host(W.values))
+            # Free cuSOLVERMp persistent device workspace (up to ~2.15 GB on
+            # CUDA; quiet no-op on CPU/ROCm) before the next role's chi0 runs.
+            from .ppm_pipeline import release_cusolvermp_workspace
+            release_cusolvermp_workspace(mesh_xy)
 
     for idx, req in enumerate(requests):
         _w = f"W[{req.role}]"

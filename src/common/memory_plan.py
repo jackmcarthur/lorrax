@@ -414,6 +414,7 @@ def _gw_stages_and_routes(
     n_pole: int = 0,
     persist_w0: bool = True,
     include_hartree: bool = False,
+    self_consistent: bool | None = None,
     write_zeta_file: bool = True,
     restart: bool = False,
 ) -> tuple[tuple[StageEstimate, ...], tuple[RouteEstimate, ...], float]:
@@ -442,7 +443,6 @@ def _gw_stages_and_routes(
     is_tangential = mode in ("mpa", "tangential", "full_tangential")
     is_ppm = mode in ("gn_ppm", "hl_ppm")
     dim = int(sys_dim)
-    nV_w = 2 if dim == 2 else 1
     c128 = 16.0
     q_per_rank = (nq + ranks - 1) // ranks
     ng = int(ngkmax) if int(ngkmax) > 0 else max(mu_raw * 4, 1)
@@ -473,6 +473,34 @@ def _gw_stages_and_routes(
                  else f"2*psi(npar={n_par},b,mu)/P + V(q)")
 
     # 2. Stage 1: ISDF load, zeta C, zeta factor B (eigh), mu-batch, 1-q V(q), Coulomb check
+    # Unified coulomb_sqrt (eigh) route shared between Stage 2 zeta B and the LA route table.
+    single_eigh_ws = float(5.5 * n2)
+    coul_local_ws = float(max(1, q_per_rank) * 5.5 * n2)
+    fac_core_loc = F + 2.0 * QM + coul_local_ws
+    fac_core_dist = F + ((nq + 5) * M if nq > 1 else 7.0 * M) + ctx1_pending
+    if layout == "distributed":
+        coul_local_ok = False
+        coul_reason = "linalg=distributed"
+    elif layout == "local":
+        coul_local_ok = True
+        coul_reason = "linalg=local"
+    else:
+        coul_local_ok = (
+            tiles_mesh
+            and fac_core_loc <= budget
+            and not (nq < ranks and single_eigh_ws > single_dist_thresh)
+        )
+        if coul_local_ok:
+            coul_reason = f"fits budget (<= {fmt_gb(budget)})"
+        elif not tiles_mesh:
+            coul_reason = "mu not divisible by mesh"
+        elif nq < ranks and single_eigh_ws > single_dist_thresh:
+            coul_reason = "nq < P, ws > 3 GiB"
+        else:
+            coul_reason = f"ws {fmt_gb(coul_local_ws)} > budget"
+    coul_route = "local-batch" if coul_local_ok else "distributed-face"
+    coul_ws_shown = coul_local_ws if coul_local_ok else max(0.0, fac_core_dist - F)
+
     host_extra = 0.0
     if restart:
         s2_bytes = QM + F + bisp_extra_f + bisp_extra_v
@@ -480,21 +508,11 @@ def _gw_stages_and_routes(
         s2_tensor = "restart V(q) + psi(mu) load"
     else:
         load_b = 4.0 * PsiG + F
-        cct_core = F + QM + (nk + n_par) * (ns ** 2) * M + F
+        cct_ws = min((nk + n_par) * (ns ** 2) * M + F, max(4.0 * tile, 2.0 * M))
+        cct_core = F + QM + cct_ws
         cct_spill = (PsiG + cct_core) > budget
         cct_b = cct_core if cct_spill else (PsiG + cct_core)
-        fac_core_loc = F + 2.0 * QM + 5.5 * q_per_rank * n2
-        fac_core_dist = F + 2.0 * QM + (3 * nq + 2) * M + ctx1_pending
-        if layout == "distributed":
-            fac_spill = (PsiG + fac_core_dist) > budget
-            factor_b = fac_core_dist if fac_spill else (PsiG + fac_core_dist)
-            factor_scale, factor_lbl = "O(1)", "zeta B eigh (dist + ctx)"
-        elif layout == "local":
-            fac_spill = (PsiG + fac_core_loc) > budget
-            factor_b = fac_core_loc if fac_spill else (PsiG + fac_core_loc)
-            factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
-            factor_lbl = "zeta B eigh (local 5.5*n2)"
-        elif (PsiG + fac_core_loc) <= budget or fac_core_loc <= budget:
+        if coul_local_ok:
             fac_spill = (PsiG + fac_core_loc) > budget
             factor_b = fac_core_loc if fac_spill else (PsiG + fac_core_loc)
             factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
@@ -502,7 +520,7 @@ def _gw_stages_and_routes(
         else:
             fac_spill = (PsiG + fac_core_dist) > budget
             factor_b = fac_core_dist if fac_spill else (PsiG + fac_core_dist)
-            factor_scale, factor_lbl = "O(1)", "zeta B eigh (dist + ctx)"
+            factor_scale, factor_lbl = "O(1)", "zeta B eigh (dist 1-q)"
         if cct_spill or fac_spill:
             host_extra = max(host_extra, PsiG)
         if fft_ok:
@@ -518,11 +536,11 @@ def _gw_stages_and_routes(
         s2_bytes, s2_scale, s2_tensor = max(
             (
                 (load_b, "O(1)", "ISDF psi(G) load (4*PsiG+F)"),
-                (cct_b, "O(1)", "zeta C_q pair products"),
+                (cct_b, "O(1)", "zeta C_q column-tiled"),
                 (factor_b, factor_scale, factor_lbl),
                 (mubatch_b, "O(1)", "zeta mu-batch (route G)"),
                 (vq_b, "O(1)", "1-q V(q) face GEMM (B+V+M)"),
-                (val_b, "O(1)", f"Coulomb check ({val_w}q x 4M)"),
+                (val_b, "O(1)", f"Coulomb check ({val_w}q x {inv.VALIDATION_PER_Q}M)"),
             ),
             key=lambda row: row[0],
         )
@@ -534,27 +552,16 @@ def _gw_stages_and_routes(
     ]
     routes: list[RouteEstimate] = []
 
-    single_eigh_ws = float(8 * c128 * mu * mu)
-    coul_local_ws = float(max(1, q_per_rank) * 8 * c128 * mu * mu)
-    coul_local_ok = (
-        (layout == "local" or tiles_mesh)
-        and coul_local_ws <= room
-        and not (nq < ranks and single_eigh_ws > single_dist_thresh and layout != "local")
-    )
-    coul_route = "local-batch" if coul_local_ok else "distributed-face"
-    coul_reason = (f"fits room (<= {fmt_gb(room)})" if coul_local_ok
-                   else f"ws {fmt_gb(coul_local_ws)} > room")
-
     if mode != "x_only":
         routes.append(RouteEstimate(
-            "coulomb_sqrt (eigh)", f"({nq},{mu},{mu})", coul_local_ws, coul_route, coul_reason
+            "coulomb_sqrt (eigh)", f"({nq},{mu},{mu})", coul_ws_shown, coul_route, coul_reason
         ))
-        # 3. Screening chi0 & W (chi0 axis/face + W slice + W Dyson + persist_w0)
+        # 3. Screening chi0 & W (chi0 axis/face + IBZ acc0 + W Dyson + q-chunk persist_w0)
         chi = inv.chi0_route(deck, ranks, budget=budget, tile_bytes=int(tile), mesh_shape=(px, py))
         chi_b = float(chi["residents"] + chi["xla"])
         chi_scale = "O(sqrt(P))" if (chi["layout"] == "axis" and ranks > 1) else "O(1)"
-        chi_lbl = f"chi0 {chi['layout']} banks + acc0({nk}M)"
-        w_slice_b = nV_w * QM + F + nk * M + QM
+        chi_lbl = f"chi0 {chi['layout']} banks + acc0({nq}M)"
+        w_slice_b = 2.0 * QM + F
 
         dyson_contexts = ctx1_pending + ctx2
         alloc_room_est = max(0.0, budget - 3.0 * QM - F)
@@ -572,12 +579,13 @@ def _gw_stages_and_routes(
             lu_ws = _lx_mem.Term(source="preflight: outside calibrated vendor range")
         loc_p, dist_p = dyson_route_prices(
             mu, nq, ranks, _lx_mem.Term(dyson_contexts, source="contexts"), lu_ws, q_chunk=qc)
-        beside_b = F + (nV_w - 1) * QM + bisp_extra_v
+        beside_b = F + bisp_extra_v
         dyson_local_total = float(loc_p.bytes()) + beside_b
         dyson_dist_total = float(dist_p.bytes()) + beside_b if lu_ws is not None else dyson_local_total
         dyson_local_ws = max(0.0, dyson_local_total - s1_bytes)
         dyson_local_ok = (
-            (layout == "local" or tiles_mesh)
+            layout != "distributed"
+            and (layout == "local" or tiles_mesh)
             and dyson_local_ws <= room
             and not (nq < ranks and single_eigh_ws > single_dist_thresh and layout != "local")
         )
@@ -593,15 +601,18 @@ def _gw_stages_and_routes(
             w_dyson_scale = "O(1)"
             w_dyson_lbl = f"dist Dyson qc={qc}/{nq} + LU+ctx"
             dyson_route = "distributed-face"
-            dyson_reason = (f"ws {fmt_gb(dyson_local_ws)} > room"
-                            if dyson_local_ws > room else "nq < P, ws > 3.2 GB")
-        persist_b = (nV_w * QM + (2 if is_ppm else 1) * QM + F + QM) if persist_w0 else 0.0
+            dyson_reason = ("linalg=distributed" if layout == "distributed"
+                            else f"ws {fmt_gb(dyson_local_ws)} > room"
+                            if dyson_local_ws > room else "nq < P, ws > 3 GiB")
+        slab_cap = float(256 << 20)
+        persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
+        persist_b = (QM + (2 if is_ppm else 1) * QM + F + persist_stage + bisp_extra_v) if persist_w0 else 0.0
         s3_bytes, s3_scale, s3_tensor = max(
             (
                 (chi_b, chi_scale, chi_lbl),
-                (w_slice_b, "O(1)", f"acc0 [{nk},mu,mu]/P + IBZ slice"),
+                (w_slice_b, "O(1)", f"acc0 [{nq},mu,mu]/P (IBZ)"),
                 (w_dyson_b, w_dyson_scale, w_dyson_lbl),
-                (persist_b, "O(1)", "persist_w0 (V+W+F+1QM slab)"),
+                (persist_b, "O(1)", "persist_w0 (V+W+F+q_chunk)"),
             ),
             key=lambda row: row[0],
         )
@@ -643,7 +654,8 @@ def _gw_stages_and_routes(
     else:
         sig_pass = min(tile, c128 * n_par * nb_s * mu * ns / ranks) + c128 * nk * nb_s * nb_s / ranks
     psi_axis = (px + py) / 2.0 * F
-    v_kept = QM if include_hartree else 0.0
+    keep_v = bool(include_hartree) if self_consistent is None else bool(self_consistent)
+    v_kept = QM if keep_v else 0.0
     if mode == "x_only":
         tau_res = QM + F + bisp_extra_f + bisp_extra_v
         fit_b = 0.0
@@ -651,15 +663,19 @@ def _gw_stages_and_routes(
         tau_res = 2.0 * QM + F + bisp_extra_f + bisp_extra_v
         fit_b = 0.0
     elif is_ppm:
-        # fit_ppm holds V_q + W(0) + W(probe) donated into poles (~1.5*QM temp, +0.5*QM if !trs)
-        fit_b = (4.5 if trs_allowed else 5.0) * QM + F + bisp_extra_f + bisp_extra_v
-        # Post-W21 release_v_after_fit deletes V_q before tau_sweep on one-shot runs.
-        pole_store = (2.5 if trs_allowed else 3.5) * QM
+        # Wave 22 gn_ppm.fit: V_q released right after Wc0/Wci, Wci deleted after fit blocks,
+        # bool minus_q_partner -> 3.5625*QM + F (TRS) / 4.5625*QM + F (no-TRS) + 1-q scan temp.
+        fit_b = (
+            (3.5625 if trs_allowed else 4.5625) * QM + F + M
+            + bisp_extra_f + bisp_extra_v
+        )
+        # Wave 22 tau_sweep: V_q and Wc0_q freed on one-shot GN-PPM -> 1.5*QM (TRS) / 2.5*QM (no-TRS).
+        pole_store = (1.5 if trs_allowed else 2.5) * QM
         tau_res = v_kept + pole_store + F + bisp_extra_f + bisp_extra_v
     else:
         # Tangential / MPA
         fit_b = 0.0
-        if int(n_pole) > 0:
+        if int(n_pole) > 0 and mode != "mpa":
             tan = inv._tangential_route(deck, ranks, budget=max(1.0, budget - (v_kept + QM + F)))
             row_win = tan["row_window"]
             w_pair = 2.0 * c128 * nq * row_win * (mu // py) if row_win is not None else 2.0 * QM
@@ -680,7 +696,7 @@ def _gw_stages_and_routes(
          else f"Sigma {sig_layout} banks + tau sweep"),
     ]
     if fit_b > 0.0:
-        sig_cands.append((fit_b, "O(1)", "GN-PPM fit (V + W pair, donated)"))
+        sig_cands.append((fit_b, "O(1)", "GN-PPM fit (Wc pair, V freed)"))
     if include_hartree and fft_ok:
         from gw.qsgw_density import DENSITY_BOX_COPIES, density_band_chunk
         from runtime.tiles import tile_units
@@ -693,7 +709,12 @@ def _gw_stages_and_routes(
         per_band = 4.0 * c128 * ns * n_r
         sw_chunk = -(-nb_loc // -(-nb_loc // tile_units(per_band, nb_loc)))
         sweep_b = 4.0 * c128 * nb_loc * ns * inv._pad(ng, ranks) + 2.0 * c128 * nb_h * nb_h + per_band * sw_chunk
-        sig_cands.append((tau_res + sphere + max(density_b, sweep_b), "O(1)", "Sigma Hartree (sphere+box)"))
+        hartree_base = (
+            tau_res if keep_v
+            else (QM + (2.0 * QM if is_ppm else (QM if mode != "x_only" else 0.0))
+                  + F + bisp_extra_f + bisp_extra_v)
+        )
+        sig_cands.append((hartree_base + sphere + max(density_b, sweep_b), "O(1)", "Sigma Hartree (sphere+box)"))
 
     s5_bytes, s5_scale, s5_tensor = max(sig_cands, key=lambda row: row[0])
     sigma_label = (
@@ -703,10 +724,11 @@ def _gw_stages_and_routes(
     )
     stages.append(StageEstimate(sigma_label, s5_bytes, s5_scale, s5_tensor))
 
-    # 6. QP Hamiltonian diagonalization
+    # 6. QP Hamiltonian diagonalization (matches sc_iteration._SMALL_REPLICATED_QP_MAX_BYTES = 32 MiB)
     qp_idx = len(stages) + 1
-    qp_rep_ws = 3.0 * c128 * nk * nb_s * nb_s
-    qp_small_host = (nb_s <= 128 and qp_rep_ws <= float(32 << 20) and not force_distributed_qp)
+    qp_stack_bytes = 1.0 * c128 * nk * nb_s * nb_s
+    qp_rep_ws = 3.0 * qp_stack_bytes
+    qp_small_host = (nb_s <= 128 and qp_stack_bytes <= float(32 << 20) and not force_distributed_qp)
     if qp_small_host:
         s6_bytes = qp_rep_ws
         s6_scale = "O(1)"
@@ -757,6 +779,7 @@ def build_gw_memory_plan(
     n_pole: int = 0,
     persist_w0: bool = True,
     include_hartree: bool = False,
+    self_consistent: bool | None = None,
     write_zeta_file: bool = True,
     restart: bool = False,
 ) -> MemoryPlan:
@@ -769,8 +792,8 @@ def build_gw_memory_plan(
         compute_mode=compute_mode, bispinor=bispinor, n_mu_t=n_mu_t,
         sys_dim=sys_dim, n_parent=n_parent, fft_grid=fft_grid, kgrid=kgrid,
         trs_allowed=trs_allowed, n_pole=n_pole, persist_w0=persist_w0,
-        include_hartree=include_hartree, write_zeta_file=write_zeta_file,
-        restart=restart,
+        include_hartree=include_hartree, self_consistent=self_consistent,
+        write_zeta_file=write_zeta_file, restart=restart,
     )
     stages, routes, host_extra = _gw_stages_and_routes(mesh_shape=mesh_shape, **common_kw)
     ranks = max(1, int(mesh_shape[0])) * max(1, int(mesh_shape[1]))
@@ -889,6 +912,7 @@ def build_bse_memory_plan(
     total_bytes: float = 0.0,
     backend: str = "CPU",
     linalg: str = "auto",
+    include_w: bool = True,
 ) -> MemoryPlan:
     """Build the universal ``bse_jax`` :class:`MemoryPlan`."""
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
@@ -902,30 +926,49 @@ def build_bse_memory_plan(
     n_tr = nk * nv * nc * (1 if tda else 2)
     m_max = max(int(max_subspace), 2 * int(n_roots))
     tile = _tile_bytes_default()
+    hoist_m_limit = float(2 * (1 << 30))
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
         side = max(1, int(math.isqrt(p)))
-        # 1. Load W(q), V(q), psi(k,b,mu) + densify W_R
-        w_r = 8.0 * nk * mu * mu / p       # real/packed W_R or complex W_q during load
+        # 1. Load + W_q -> W_R IFFT peak: W_q (2*w_r) + W_R (1*w_r) = 3*w_r, plus V_q0,
+        #    _W_q0_for_precond, TDA (1/sqrt(P)) or full-BSE (2/sqrt(P)) psi legs, and
+        #    hoisted M (<= 2 GiB/rank or non-TDA) vs factorized TDA exchange slices.
+        w_r = (8.0 * nk * mu * mu / p) if include_w else 0.0
         v_0 = c128 * mu * mu / p
-        psi_legs = c128 * nk * (nv + nc) * ns * mu * (2.0 / side)
-        s_load = 2.0 * w_r + v_0 + psi_legs
-        # 2. Davidson / solver + matvec working block
+        w_q0 = (c128 * mu * mu / p) if include_w else 0.0
+        psi_legs = c128 * nk * (nv + nc) * ns * mu * ((1.0 if tda else 2.0) / side)
+        m_full = c128 * nk * nv * nc * mu / p
+        factorized = bool(tda) and (m_full > hoist_m_limit)
+        m_or_slices = (2.0 * c128 * nk * (nv + nc) * ns * mu / p) if factorized else m_full
+        s_load = 3.0 * w_r + v_0 + w_q0 + psi_legs + m_or_slices
+        # 2. Davidson solve + tiled exact_diag transient (~0.5 GB hoisted, ~3.5 GB factorized).
         dav_basis = 2.0 * m_max * c128 * n_tr / p
-        matvec_m = min(tile, c128 * nk * nv * nc * mu / p)
-        s_solve = w_r + v_0 + psi_legs + dav_basis + matvec_m
+        w_blk = min(tile, 2.0 * w_r) if include_w else 0.0
+        diag_ws = (
+            min(3.5e9, v_0 + 2.0 * psi_legs + 3.0 * float(128 << 20))
+            if factorized else min(0.5e9, 4.0 * m_full)
+        )
+        s_solve = w_r + w_q0 + v_0 + psi_legs + m_or_slices + max(diag_ws, dav_basis + w_blk)
+        load_lbl = (
+            ("W_q->W_R IFFT + V_q0 + factorized psi" if include_w else "V_q0 + factorized psi")
+            if factorized else
+            ("W_q->W_R IFFT + M + psi_vc" if include_w else "V_q0 + M + psi_vc")
+        )
+        solve_lbl = (
+            f"W_R + exact_diag + Dav ({m_max} vecs)" if include_w
+            else f"V_q0 + exact_diag + Dav ({m_max} vecs)"
+        )
         return (
-            StageEstimate("1. Inputs & matvec", s_load, "O(sqrt(P))" if p > 1 and psi_legs > w_r else "O(1)",
-                          "W_R/P + psi_vc(k,b,mu)/sqrt(P)"),
-            StageEstimate("2. Davidson solve", s_solve, "O(1)",
-                          f"W_R + Davidson ({m_max} vecs) + W_blk"),
+            StageEstimate("1. Inputs & W_ifft", s_load,
+                          "O(sqrt(P))" if p > 1 and psi_legs > max(w_r, v_0) else "O(1)",
+                          load_lbl),
+            StageEstimate("2. Davidson solve", s_solve, "O(1)", solve_lbl),
         )
 
     stages = _stages_for_p(ranks)
-    peak = max((s.peak_bytes for s in stages), default=0.0)
     min_p = (find_min_square_p(lambda p: max(s.peak_bytes for s in _stages_for_p(p)),
-                               budget_bytes, current_p=ranks)
-             if budget_bytes > 0.0 and peak >= 0.85 * budget_bytes else None)
+                               budget_bytes, current_p=ranks, allow_smaller=True)
+             if budget_bytes > 0.0 else None)
     return MemoryPlan(
         driver="bse",
         budget_bytes=float(budget_bytes),

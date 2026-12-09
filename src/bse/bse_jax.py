@@ -417,6 +417,9 @@ def _preview_lanczos(
             f"{int(n_eig)} eigenstates of the {n_phys_states:,}-state "
             + ("TDA" if tda else "full") + " BSE"
         )
+    # No second Davidson solve runs on this payload; release the q=0 W slice
+    # (~2 GB/rank on MoS2 8x8) before post-processing and Haydock.
+    data.pop("_W_q0_for_precond", None)
     log.debug(f"Lowest {n_eig} eigenvalues (Ry): {eigenvalues_host}")
     log.debug(f"Lowest {n_eig} eigenvalues (eV): {eigenvalues_host * RYD_TO_EV}")
 
@@ -1332,6 +1335,7 @@ def _report_environment(report, args):
             mesh_shape=mesh_shape, budget_bytes=budget_b, limit_bytes=limit_b,
             total_bytes=total_b, backend=backend,
             linalg=str(params.get("linalg") or "auto"),
+            include_w=not (bool(args.rpa) or not bool(args.bse)),
         )
         report.memory_plan(plan)
         report.environment(wfn=wfn, lines=(

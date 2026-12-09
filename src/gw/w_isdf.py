@@ -57,6 +57,33 @@ def _complete_static_vertex_orientations(forward_R, reverse_R=None):
     return forward_R + jnp.conj(jnp.swapaxes(reverse_R, -1, -2))
 
 
+def _normalize_selected_q(selected_q, nk: int, *, caller: str) -> tuple[int, ...] | None:
+    """Validate and canonicalize an optional 1D flat-q index list as a hashable int tuple."""
+    if selected_q is None:
+        return None
+    arr = np.asarray(jax.device_get(selected_q), dtype=np.int64)
+    if arr.ndim != 1 or arr.size < 1:
+        raise ValueError(
+            f"{caller}: selected_q must be a non-empty 1D index sequence; got shape {arr.shape}.")
+    nk = int(nk)
+    if np.any(arr < 0) or np.any(arr >= nk):
+        raise ValueError(f"{caller}: selected_q entries must lie in [0, {nk}).")
+    return tuple(int(v) for v in arr)
+
+
+def _validate_q_neg_involution(q_neg_index, nq: int, *, caller: str) -> np.ndarray:
+    """Validate that ``q_neg_index`` is an involution over ``[0, nq)`` and return host int32."""
+    q_neg = np.asarray(jax.device_get(q_neg_index))
+    nq = int(nq)
+    if (q_neg.shape != (nq,)
+            or np.any(q_neg < 0) or np.any(q_neg >= nq)
+            or not np.array_equal(q_neg[q_neg], np.arange(nq))):
+        raise ValueError(
+            f"{caller}: q_neg_index must be an involution over the full "
+            f"flat-q axis [0, {nq}); got shape {q_neg.shape}.")
+    return np.asarray(q_neg, dtype=np.int32)
+
+
 # ============================================================================
 # χ₀ kernel — minimax quadrature
 # ============================================================================
@@ -71,7 +98,9 @@ def _get_chi_minimax_kernel(mesh_xy: Mesh, kgrid: tuple[int, int, int],
                             occupations: str = "step",
                             ordered: bool = False,
                             real_times: bool = False,
-                            sum_layout: str = "face"):
+                            sum_layout: str = "face",
+                            selected_q=None,
+                            q_neg_idx=None):
     """Build the face or parent imaginary-time response with vertices applied after unfold.
 
     ``sum_layout`` selects the prepared Green operands of the ordinary parent
@@ -120,6 +149,18 @@ def _get_chi_minimax_kernel(mesh_xy: Mesh, kgrid: tuple[int, int, int],
             "why: the finite-temperature vertex columns are not gated yet")
     if bool(ordered) and not fermi_dirac:
         raise ValueError("_get_chi_minimax_kernel: ordered is a Fermi-Dirac kernel option")
+    q_sel = _normalize_selected_q(selected_q, nk, caller="_get_chi_minimax_kernel")
+    q_neg_sel = _normalize_selected_q(q_neg_idx, nk, caller="_get_chi_minimax_kernel")
+    if q_neg_sel is not None:
+        if not complex_contour:
+            raise ValueError(
+                "_get_chi_minimax_kernel: q_neg_idx requires complex_contour=True "
+                "(real-contour kernels already complete both orientations in R-space).")
+        expected_neg_len = nk if q_sel is None else len(q_sel)
+        if len(q_neg_sel) != expected_neg_len:
+            raise ValueError(
+                f"_get_chi_minimax_kernel: q_neg_idx length {len(q_neg_sel)} != "
+                f"expected {expected_neg_len}.")
     # The identity-vertex step response on a raw-parent plan reads the two parent
     # Greens straight into the chi0 pass (ffi.fft.make_kconv_chi_unfold, mathdx
     # mode 11): the unfold is the transform's load, the spin trace its Mid, and no
@@ -131,7 +172,8 @@ def _get_chi_minimax_kernel(mesh_xy: Mesh, kgrid: tuple[int, int, int],
                  complex_contour, layout, face_shape, right_face_shape,
                  vertex_classes, (tuple(id(p) for p in k_unfold_plan)
                                if isinstance(k_unfold_plan, tuple) else id(k_unfold_plan)),
-                 fused, bool(real_times) and fused, sum_layout if fused else None)
+                 fused, bool(real_times) and fused, sum_layout if fused else None,
+                 q_sel, q_neg_sel)
     if fermi_dirac:
         cache_key = cache_key + ("fermi_dirac", bool(ordered))
     if cache_key in _chi_minimax_kernel_cache:
@@ -144,14 +186,16 @@ def _get_chi_minimax_kernel(mesh_xy: Mesh, kgrid: tuple[int, int, int],
     if fused:
         kernel = _get_chi_minimax_kernel_fused(
             mesh_xy, kgrid, nk, n_out, complex_contour, face_shape,
-            k_unfold_plan=k_unfold_plan, layout=sum_layout, real_times=bool(real_times))
+            k_unfold_plan=k_unfold_plan, layout=sum_layout, real_times=bool(real_times),
+            selected_q=q_sel, q_neg_idx=q_neg_sel)
     else:
         kernel = _get_chi_minimax_kernel_face(
             mesh_xy, kgrid, nk, n_out, complex_contour, face_shape,
             right_face_shape=right_face_shape,
             vertex_pairs=vertex_pairs,
             k_unfold_plan=k_unfold_plan, layout=layout,
-            fermi_dirac=fermi_dirac, ordered=bool(ordered))
+            fermi_dirac=fermi_dirac, ordered=bool(ordered),
+            selected_q=q_sel, q_neg_idx=q_neg_sel)
     _chi_minimax_kernel_cache[cache_key] = kernel
     return kernel
 
@@ -539,7 +583,8 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
                                  face_shape, *, right_face_shape=None,
                                  vertex_pairs=None,
                                  k_unfold_plan=None, layout="face",
-                                 fermi_dirac=False, ordered=False):
+                                 fermi_dirac=False, ordered=False,
+                                 selected_q=None, q_neg_idx=None):
     """Build the node Green pair (step masks or Fermi-Dirac KMS weights) and integrate both response orientations."""
     from common.fft_helpers import make_flat_k_fftn
     from distrib_la import gemm_plan
@@ -666,6 +711,19 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
                 _G_k_shard))
         return factors[0], factors[1]
 
+    q_sel = _normalize_selected_q(selected_q, nk, caller="_get_chi_minimax_kernel_face")
+    q_neg_sel = _normalize_selected_q(q_neg_idx, nk, caller="_get_chi_minimax_kernel_face")
+    if q_neg_sel is not None:
+        if not complex_contour:
+            raise ValueError("_get_chi_minimax_kernel_face: q_neg_idx requires complex_contour=True.")
+        expected_neg_len = nk if q_sel is None else len(q_sel)
+        if len(q_neg_sel) != expected_neg_len:
+            raise ValueError(
+                f"_get_chi_minimax_kernel_face: q_neg_idx length {len(q_neg_sel)} != "
+                f"expected {expected_neg_len}.")
+    q_sel_np = None if q_sel is None else np.asarray(q_sel, dtype=np.int32)
+    q_neg_sel_np = None if q_neg_sel is None else np.asarray(q_neg_sel, dtype=np.int32)
+
     negate_full_q = None
     if ordered:
         coords = np.unravel_index(np.arange(nk), tuple(kgrid))
@@ -681,7 +739,18 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
         value = _chi_fftn_local(value)
         # Physical orientation on the full grid: the finished row q is the
         # transform's row -q (as the retarded stream's ordered finish).
-        return value if negate_full_q is None else jnp.take(value, negate_full_q, axis=0)
+        if negate_full_q is not None:
+            value = jnp.take(value, negate_full_q, axis=0)
+        if q_sel_np is not None:
+            q_sel_arr = jnp.asarray(q_sel_np, dtype=jnp.int32)
+            if q_neg_sel_np is not None:
+                q_neg_arr = jnp.asarray(q_neg_sel_np, dtype=jnp.int32)
+                return jnp.take(value, q_sel_arr, axis=0) + jnp.conj(jnp.take(value, q_neg_arr, axis=0))
+            return jnp.take(value, q_sel_arr, axis=0)
+        if q_neg_sel_np is not None:
+            q_neg_arr = jnp.asarray(q_neg_sel_np, dtype=jnp.int32)
+            return value + jnp.conj(jnp.take(value, q_neg_arr, axis=0))
+        return value
 
     identities = ((True, True) if vertex_pairs is None else
                   tuple(v == 0 for v in vertex_pairs[0]))
@@ -804,17 +873,22 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
 
 def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
                                   face_shape, *, k_unfold_plan, layout="face",
-                                  real_times=False):
+                                  real_times=False, selected_q=None, q_neg_idx=None):
     """χ_R = Στ ατ Tr[conj(Gc_R) Gv_R], on orbit-closed centroid-row windows.
 
     The original τ scan and its one final forward transform run inside each
     row pass. Only that pass's two parent Greens and χ_R exist; the result
-    keeps its full ``(q, μ_X, ν_Y)`` sharding. The typed load, Green builders
-    and placement loop are the direct response stream's owners. Window sizes
-    follow the fixed tile, never the memory budget or the node weights.
-    Axis inputs are preformed by :func:`subtile_stream.green_operand_program`;
-    face inputs borrow the canonical raw arrays, so the compiled consumer
-    owns any right conjugation/layout workspace.
+    keeps its ``(q, μ_X, ν_Y)`` sharding. When ``selected_q`` is provided,
+    ``acc0`` is allocated directly at ``(n_out, len(selected_q), μ, μ)`` and
+    each row window selects its IBZ rows (and optionally completes
+    ``F_q[q] + conj(F_q[-q])`` via ``q_neg_idx``) immediately after ``chi_fftn``,
+    avoiding full-BZ ``(nk, μ, μ)`` materialization and downstream IBZ slicing.
+    The typed load, Green builders and placement loop are the direct response
+    stream's owners. Window sizes follow the fixed tile, never the memory budget
+    or the node weights. Axis inputs are preformed by
+    :func:`subtile_stream.green_operand_program`; face inputs borrow the
+    canonical raw arrays, so the compiled consumer owns any right
+    conjugation/layout workspace.
     """
     from common.fft_helpers import make_flat_k_fftn
     from distrib_la import gemm_plan
@@ -823,6 +897,20 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
     from .subtile_stream import (GREEN_ROWS_SPEC, plan_passes, stream_passes, window_load,
                                  window_rows, window_green_rows)
     from .wavefunction_bundle import CHI_Q_SPEC as _chi_spec, CHI_R_SPEC as _chi_R_spec
+
+    q_sel = _normalize_selected_q(selected_q, nk, caller="_get_chi_minimax_kernel_fused")
+    q_neg_sel = _normalize_selected_q(q_neg_idx, nk, caller="_get_chi_minimax_kernel_fused")
+    if q_neg_sel is not None:
+        if not complex_contour:
+            raise ValueError("_get_chi_minimax_kernel_fused: q_neg_idx requires complex_contour=True.")
+        expected_neg_len = nk if q_sel is None else len(q_sel)
+        if len(q_neg_sel) != expected_neg_len:
+            raise ValueError(
+                f"_get_chi_minimax_kernel_fused: q_neg_idx length {len(q_neg_sel)} != "
+                f"expected {expected_neg_len}.")
+    n_q_out = nk if q_sel is None else len(q_sel)
+    q_sel_np = None if q_sel is None else np.asarray(q_sel, dtype=np.int32)
+    q_neg_sel_np = None if q_neg_sel is None else np.asarray(q_neg_sel, dtype=np.int32)
 
     psi_mun_spec = GREEN_ROWS_SPEC if layout == "axis" else P(None, None, "x", "y")
     right_spec = P(None, None, "y") if layout == "axis" else P(None, "x", None, "y")
@@ -847,6 +935,7 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
     chi_fftn = make_flat_k_fftn(mesh_xy, kgrid, _chi_spec, norm="ortho")
     chi_R_shard = NamedSharding(mesh_xy, _chi_R_spec)
     acc_shard = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    plane_shard = NamedSharding(mesh_xy, P(None, None, None, "x", "y"))
     rep0, rep1, rep2 = (NamedSharding(mesh_xy, s) for s in (P(), P(None), P(None, None)))
     g_plan = gemm_plan(mesh_xy, m=px * R * ns, k=nb_full, n=n_rmu * ns, nq=nk_in,
                        dtype=jnp.complex128, layout=layout, enable_active_range=True,
@@ -855,7 +944,7 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
 
     def integrate(nodes, psi_mun, right, mask_v, mask_c, enk_full, vmax, cmin, placed):
         acc0 = jax.lax.with_sharding_constraint(
-            jnp.zeros((n_out, nk, n_rmu, n_rmu), dtype=jnp.complex128), acc_shard)
+            jnp.zeros((n_out, n_q_out, n_rmu, n_rmu), dtype=jnp.complex128), acc_shard)
         alpha_rows = nodes.alpha[:, None] if n_out == 1 else jnp.transpose(nodes.alpha)
         # Axis banks or borrowed canonical faces stay outside all rows and τ nodes.
         load = DeviceLoadTables(*placed)
@@ -891,10 +980,24 @@ def _get_chi_minimax_kernel_fused(mesh_xy, kgrid, nk, n_out, complex_contour,
                              *partners, load=pass_load, **live), None
 
             acc, _ = jax.lax.scan(node, zero, (nodes.t, alpha_rows), unroll=1)
-            value = jnp.stack([chi_fftn(acc[o]) for o in range(n_out)])
+            q_sel_arr = None if q_sel_np is None else jnp.asarray(q_sel_np, dtype=jnp.int32)
+            q_neg_sel_arr = None if q_neg_sel_np is None else jnp.asarray(q_neg_sel_np, dtype=jnp.int32)
+
+            def finish_out(acc_o):
+                value_o = chi_fftn(acc_o)
+                if q_sel_arr is not None:
+                    if q_neg_sel_arr is not None:
+                        return (jnp.take(value_o, q_sel_arr, axis=0)
+                                + jnp.conj(jnp.take(value_o, q_neg_sel_arr, axis=0)))
+                    return jnp.take(value_o, q_sel_arr, axis=0)
+                if q_neg_sel_arr is not None:
+                    return value_o + jnp.conj(jnp.take(value_o, q_neg_sel_arr, axis=0))
+                return value_o
+
+            value = jnp.stack([finish_out(acc[o]) for o in range(n_out)])
             # One already-integrated row plane per output. The existing stream
             # placement writes these with the identity projection (one term).
-            return value[None]
+            return jax.lax.with_sharding_constraint(value[None], plane_shard)
 
         identity = jnp.eye(n_out, dtype=jnp.complex128)[..., None]
         acc = stream_passes(acc0, mesh=mesh_xy, plan=plan, weights=identity,
@@ -1817,12 +1920,16 @@ def dyson_q_chunk(n: int, stack: int, ranks: int, budget: float | None = None,
                   *, contexts: float = 0.0, allocator_room: float | None = None) -> int:
     """Automatic q-chunk width ``c`` in ``[1, stack]`` for distributed-face Dyson.
 
-    Full-stack distributed Dyson materializes ``6 * stack * M`` face bytes
-    (``V, chi, A, B, A_T, B_T``).  Whenever that fits within 40% of available
+    Row-major C++ ``lorrax_cusolvermp_batched_solve_lu_rm`` allocates only one
+    1-q transpose scratch pair (``2 * M``) serially across ``q``, so chunk width
+    ``c`` adds ``(2 * c + 2) * M`` working tiles (``A_c, B_c`` plus ``d_A_col,
+    d_B_col``) beside resident ``V + W_acc`` (``2 * stack * M``), for a total of
+    ``(2 * stack + 2 * c + 2) * M`` face bytes (``(4 * stack + 2) * M`` when
+    unchunked).  Whenever full-stack working tiles fit within 40% of available
     room, run the full stack in one pass (``c == stack``).  Otherwise shrink
-    ``c`` (down to ``1``) so resident ``V + W_acc`` (``2 * stack * M``) plus
-    one chunk's working tiles (``6 * c * M``) stay within 40% of pool budget
-    and chunk working tiles stay within 40% of ``allocator_room`` when given.
+    ``c`` (down to ``1``) so ``(2 * stack + 2 * c + 2) * M`` stays within 40% of
+    pool budget and ``(2 * c + 2) * M`` stays within 40% of ``allocator_room``
+    when given.
     """
     stack = max(1, int(stack))
     if stack == 1 or (budget is None and allocator_room is None):
@@ -1831,13 +1938,14 @@ def dyson_q_chunk(n: int, stack: int, ranks: int, budget: float | None = None,
     c = stack
     if budget is not None:
         comfort = 0.40 * max(0.0, float(budget) - float(contexts))
-        if 6.0 * stack * tile > comfort:
-            extra = max(0.0, comfort - 2.0 * stack * tile)
-            c = min(c, max(1, int(extra // max(1.0, 6.0 * tile))))
+        if (4.0 * stack + 2.0) * tile > comfort:
+            extra = max(0.0, comfort - (2.0 * stack + 2.0) * tile)
+            c = min(c, max(1, int(extra // max(1.0, 2.0 * tile))))
     if allocator_room is not None:
         comfort_alloc = 0.40 * max(0.0, float(allocator_room))
-        if 4.0 * stack * tile > comfort_alloc:
-            c = min(c, max(1, int(comfort_alloc // max(1.0, 6.0 * tile))))
+        if (2.0 * stack + 2.0) * tile > comfort_alloc:
+            extra_alloc = max(0.0, comfort_alloc - 2.0 * tile)
+            c = min(c, max(1, int(extra_alloc // max(1.0, 2.0 * tile))))
     return max(1, min(stack, int(c)))
 
 
@@ -2034,8 +2142,8 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 A, B = _prepare_ab(V_flat, chi_flat, pref)
                 out_arr = p.batched(A, B)
                 return out_arr
-            # q-chunked distributed Dyson: materialize only eff_qc parents in (A, B, A_T, B_T)
-            # simultaneously and update donated chi_flat in place into W.
+            # q-chunked distributed Dyson: materialize only eff_qc parents in (A, B)
+            # plus C++ 1-q transpose scratch (d_A_col, d_B_col) and update chi_flat in place.
             W_acc = chi_flat
             rep0 = NamedSharding(mesh_xy, P())
             for q0 in range(0, nb, eff_qc):
@@ -2126,9 +2234,10 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *, q_chunk=
 
     Local stages in rounds of at most ``P`` parents (1 whole matrix/rank/round =
     ``5·16·n²`` beside the face stacks).  Distributed peaks at the larger of its
-    two phases: resident ``V + W_acc`` (``2·stack`` tiles) plus ``A, B, A_T, B_T``
-    for ``q_chunk`` parents (``4·q_chunk`` tiles, reducing to ``6·stack`` when
-    ``q_chunk == stack``) beside the vendor workspace, or the A-build phase
+    two phases: resident ``V + W_acc`` (``2·stack`` tiles) plus ``A, B`` for
+    ``q_chunk`` parents and one 1-q transpose scratch pair ``d_A_col, d_B_col``
+    (``2·q_chunk + 2`` tiles, totaling ``2·stack + 2·q_chunk + 2`` tiles) beside
+    the vendor workspace, or the A-build phase
     (``(2·stack + q_chunk + 6·qb)`` tiles)."""
     from lxkit import memory
     n2 = 16.0 * n * n
@@ -2140,11 +2249,11 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *, q_chunk=
     qc = stack if q_chunk is None else max(1, min(stack, int(q_chunk)))
     qb = max(1, min(qc, (128 << 20) // max(1, int(tile))))
     ws = lu_workspace or memory.Term()
-    lu_tiles = 2 * stack + 4 * qc
+    lu_tiles = 2 * stack + 2 * qc + 2
     build_over = max(0.0, (2 * stack + qc + 6 * qb) * tile - lu_tiles * tile - ws.at(int(ranks)))
     mesh_price = memory.Price(operands=memory.Term(
         spread=lu_tiles * n2,
-        source=(f"V, chi faces + A, B, A_T, B_T for q_chunk={qc}/{stack} ({lu_tiles} tiles)")),
+        source=(f"V, chi faces + A, B for q_chunk={qc}/{stack} + 1-q transpose scratch ({lu_tiles} tiles)")),
         xla=memory.Term(build_over, source=f"A-build q block ({qb} q, 6 tiles a q) beyond the LU"),
         vendor=ws, outside=contexts, ranks=ranks)
     return local_price, mesh_price
@@ -2178,36 +2287,25 @@ def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *, q_
     contexts (``contexts`` bytes), capped by the allocator's current room: what its solve plan
     gets as ``budget_bytes`` (the size route's cap, and the room cuSOLVERMp's one tile per rank
     must fit, ``distrib_la._cusolvermp.lu_one_tile``), so the admission prices the layout it runs.
-    The solve holds V, χ and (A, B, A_T, B_T) for ``q_chunk`` parents
-    (:func:`dyson_route_prices`); ``lu_one_tile`` prices one q's transposed pair itself, so the
-    room leaves out ``2·stack + 4·q_chunk − 2`` faces (``6·stack − 2`` when unchunked)."""
+    The solve holds V, χ and ``(A, B)`` for ``q_chunk`` parents plus one 1-q transpose pair
+    (:func:`dyson_route_prices`); ``lu_one_tile`` prices that 1-q transposed pair itself, so the
+    room leaves out ``2·stack + 2·q_chunk`` faces (``4·stack`` when unchunked)."""
     qc = (dyson_q_chunk(n, stack, ranks, budget, contexts=contexts, allocator_room=allocator_room)
           if q_chunk is None else max(1, min(int(stack), int(q_chunk))))
-    faces = 16.0 * n * n * (2 * int(stack) + 4 * qc - 2) / int(ranks)
+    faces = 16.0 * n * n * (2 * int(stack) + 2 * qc) / int(ranks)
     room = max(0, int(budget - faces - float(contexts)))
     if allocator_room is None:
         return room
-    # allocator_room is measured while V and chi are already live, before (A, B, A_T, B_T)
-    # for qc parents are allocated (lu_one_tile prices one q's transposed pair itself).
-    work_faces = 16.0 * n * n * max(0, 4 * qc - 2) / int(ranks)
+    # allocator_room is measured while V and chi are already live, before (A, B)
+    # for qc parents are allocated (lu_one_tile prices the 1-q transpose pair itself).
+    work_faces = 16.0 * n * n * (2 * qc) / int(ranks)
     return min(room, max(0, int(allocator_room - work_faces)))
 
 
-def _dyson_route(dyson, n, stack, mesh_xy):
-    """``("local" | "distributed", room)``: the deck's W plan, with the local plan
-    admitted only where one rank's whole matrices fit (``lxkit.memory.admit``),
-    and the distributed plan's room per rank beside the faces (None on one rank).
-    The room goes to the solve plan, so a leg's size route (distrib_la resolve guard
-    1b, ``one_device``) cannot put the whole matrices that did not fit back on a rank.
-
-    Local stages in rounds of at most P parents (1 whole matrix/rank/round plus one
-    LU pair, beside the face-tiled V, χ and W); distributed chunks the q axis via
-    :func:`dyson_q_chunk` when stacking all Q exceeds comfortable room
-    (:func:`dyson_route_prices`), plus its provider's solve workspace outside XLA
-    (:func:`dyson_lu_workspace`). Priced from the shapes against the fixed device
-    budget; distributed LU room is also capped by the current agreed allocator
-    room. φ in the memory rule covers XLA's temporaries.
-    """
+def _dyson_route_plan(dyson, n, stack, mesh_xy):
+    """``("local" | "distributed", room, q_chunk)``: shared planner for :func:`_dyson_route`
+    and :func:`_resolve_w_solve_fn` so admission and execution always use the same
+    ``dyson_budget``, ``contexts``, ``memory.room()`` snapshot, and ``q_chunk``."""
     from common.gpu_utils import device_budget_bytes
     from distrib_la import mesh_platform
     from lxkit import memory
@@ -2215,7 +2313,7 @@ def _dyson_route(dyson, n, stack, mesh_xy):
     site = f"W Dyson {int(stack)} x {int(n)}^2"
     budget = device_budget_bytes()
     if ranks <= 1:
-        return ("distributed", None) if dyson == "distributed" else ("local", None)
+        return ("distributed", None, None) if dyson == "distributed" else ("local", None, None)
     platform = mesh_platform(mesh_xy)
     contexts = dyson_contexts(platform)
     # memory.resolve(..., linalg="distributed") holds second_context outside room(),
@@ -2234,7 +2332,7 @@ def _dyson_route(dyson, n, stack, mesh_xy):
     if dyson == "distributed":
         if refused is not None:
             raise refused
-        return "distributed", room
+        return "distributed", room, qc
     local_price, mesh_price = dyson_route_prices(n, stack, ranks, contexts, lu_ws, q_chunk=qc)
 
     def probe():
@@ -2249,7 +2347,26 @@ def _dyson_route(dyson, n, stack, mesh_xy):
                            + (f"the distributed solve is refused ({refused}); " if refused else "")
                            + f"whole-parent algebra needs {int(local_price.bytes())} bytes/rank "
                            f"over budget {int(budget)} and its distributed fallback did not fit")
-    return ("local", None) if route == "local" else ("distributed", room)
+    return ("local", None, None) if route == "local" else ("distributed", room, qc)
+
+
+def _dyson_route(dyson, n, stack, mesh_xy):
+    """``("local" | "distributed", room)``: the deck's W plan, with the local plan
+    admitted only where one rank's whole matrices fit (``lxkit.memory.admit``),
+    and the distributed plan's room per rank beside the faces (None on one rank).
+    The room goes to the solve plan, so a leg's size route (distrib_la resolve guard
+    1b, ``one_device``) cannot put the whole matrices that did not fit back on a rank.
+
+    Local stages in rounds of at most P parents (1 whole matrix/rank/round plus one
+    LU pair, beside the face-tiled V, χ and W); distributed chunks the q axis via
+    :func:`dyson_q_chunk` when stacking all Q exceeds comfortable room
+    (:func:`dyson_route_prices`), plus its provider's solve workspace outside XLA
+    (:func:`dyson_lu_workspace`). Priced from the shapes against the fixed device
+    budget; distributed LU room is also capped by the current agreed allocator
+    room. φ in the memory rule covers XLA's temporaries.
+    """
+    route, room, _ = _dyson_route_plan(dyson, n, stack, mesh_xy)
+    return route, room
 
 
 def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
@@ -2262,14 +2379,11 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     response sphere): χ₀'s prefactor and the q count come from the caller.
     ``stack`` is the operands' q extent, which prices the local plan
     (:func:`_dyson_route`)."""
-    from common.gpu_utils import device_budget_bytes
-    from distrib_la import mesh_platform
-    from lxkit import memory
     from .gw_config import normalize_w_dyson_solver
     nq = int(meta.nk_tot) if nq is None else int(nq)
     stack_n = nq if stack is None else int(stack)
     dyson = normalize_w_dyson_solver(dyson_solver)
-    routed, room = _dyson_route(dyson, int(n_rmu), stack_n, mesh_xy)
+    routed, room, routed_qc = _dyson_route_plan(dyson, int(n_rmu), stack_n, mesh_xy)
     if routed != dyson:
         # The provider plan, not route (c): staged whole matrices are what did not fit.
         dyson, distrib_la_batched_route = routed, "auto"
@@ -2284,13 +2398,7 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     n_log = (int(getattr(meta, 'mu_solve_extent', meta.n_rmu))
              if n_rmu_logical is None else int(n_rmu_logical))
 
-    q_chunk = None
-    if dyson == "distributed" and stack_n > 1:
-        ranks = int(mesh_xy.size)
-        contexts = dyson_contexts(mesh_platform(mesh_xy)).fixed if ranks > 1 else 0.0
-        q_chunk = dyson_q_chunk(
-            int(n_rmu), stack_n, ranks, device_budget_bytes(),
-            contexts=contexts, allocator_room=memory.room())
+    q_chunk = routed_qc if (dyson == "distributed" and stack_n > 1) else None
 
     solve_fn = _get_w_solve_fn(
         mesh_xy, nq, n_rmu, n_log, mode=dyson,
@@ -2446,7 +2554,8 @@ def _minimax_chi_operands(wfns, eref, vmax, cmin, t, alpha):
 
 
 def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
-                     complex_contour=False, compile_only=False):
+                     complex_contour=False, compile_only=False,
+                     selected_q=None, q_neg_idx=None):
     """Execute, or only lower and compile, the gapped response kernel on ``args``.
 
     The kernel is sized from the carrier ``_chi_layout_operands`` hands it:
@@ -2457,22 +2566,44 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
     real_times = not np.any(np.imag(np.asarray(jax.device_get(args[0].t))))
     kernel = _get_chi_minimax_kernel(
         mesh_xy, kgrid, n_out=n_out, complex_contour=complex_contour,
-        real_times=real_times, **_chi_parent_face_kwargs(wfns))
+        real_times=real_times, selected_q=selected_q, q_neg_idx=q_neg_idx,
+        **_chi_parent_face_kwargs(wfns))
     if hasattr(kernel, "row_plan"):
         from .subtile_stream import prepare_green_operands
 
         def build(sum_layout, prepared):
             selected = _get_chi_minimax_kernel(
                 mesh_xy, kgrid, n_out=n_out, complex_contour=complex_contour,
-                real_times=real_times, sum_layout=sum_layout, **_chi_parent_face_kwargs(wfns))
+                real_times=real_times, sum_layout=sum_layout,
+                selected_q=selected_q, q_neg_idx=q_neg_idx,
+                **_chi_parent_face_kwargs(wfns))
             executable = selected.lower(args[0], *prepared, *args[3:]).compile()
             return executable, [executable], selected.native_scratch
 
-        _, prepared, executable = prepare_green_operands(
+        sum_layout, prepared, executable = prepare_green_operands(
             args[1:3], mesh_xy, build, label="Minimax response", compile_only=compile_only)
         if compile_only:
             return None
-        return executable(args[0], *prepared, *args[3:])
+
+        def _release_axis_prepared():
+            borrowed = {id(a) for a in args[1:3]}
+            for arr in jax.tree.leaves(prepared):
+                if isinstance(arr, jax.Array) and id(arr) not in borrowed and not arr.is_deleted():
+                    arr.delete()
+
+        try:
+            out = executable(args[0], *prepared, *args[3:])
+        except BaseException:
+            if sum_layout == "axis":
+                jax.block_until_ready(prepared)
+                _release_axis_prepared()
+            raise
+        if sum_layout == "axis":
+            # Explicitly release freshly-placed axis banks before Dyson begins
+            # so they never overlap asynchronously with W.compile / W.exec.
+            jax.block_until_ready(out)
+            _release_axis_prepared()
+        return out
     if compile_only:
         kernel.lower(*args).compile()
         return None
@@ -2491,19 +2622,20 @@ def _laplace_chi_args(wfns, quad, energy_reference):
     return _minimax_chi_operands(wfns, eref, vmax, cmin, tau, alpha_chi)
 
 
-def compute_chi0(wfns, quad, meta, mesh_xy, *, energy_reference=0.0):
+def compute_chi0(wfns, quad, meta, mesh_xy, *, energy_reference=0.0, selected_q=None):
     """Compute χ₀(q) from a wavefunction bundle and minimax quadrature; see docs/theory/bispinor-gw.md#dyson."""
     return _run_minimax_chi(
-        wfns, meta, mesh_xy, _laplace_chi_args(wfns, quad, energy_reference))
+        wfns, meta, mesh_xy, _laplace_chi_args(wfns, quad, energy_reference),
+        selected_q=selected_q)
 
 
-def precompile_chi0(wfns, quad, meta, mesh_xy, *, energy_reference=None):
+def precompile_chi0(wfns, quad, meta, mesh_xy, *, energy_reference=None, selected_q=None):
     """AOT lower+compile of the χ₀ minimax kernel at the real input shapes/shardings — warms the JAX in-process cache so the first ``compute_chi0`` call is execution-only; see docs/theory/bispinor-gw.md#dyson."""
     if len(np.asarray(quad.tau)) == 0:
         return  # compute_chi0 falls through to a static-zeros path — nothing to compile
     _run_minimax_chi(wfns, meta, mesh_xy,
                      _laplace_chi_args(wfns, quad, energy_reference),
-                     compile_only=True)
+                     compile_only=True, selected_q=selected_q)
 
 
 def _chi0_imag_ordered_kernel_args(wfns, quad, energy_reference):
@@ -2535,9 +2667,19 @@ def _chi0_imag_ordered_kernel_args(wfns, quad, energy_reference):
 
 
 def compute_chi0_imag_ordered(wfns, quad, meta, mesh_xy, *, q_neg_index,
-                              energy_reference=0.0):
+                              energy_reference=0.0, selected_q=None):
     """χ₀(q; iω_p) with BOTH particle-hole orientations carrying their own frequency weight — the route for a deck whose measured time-reversal verdict is false; see docs/theory/bispinor-gw.md#dyson."""
     args = _chi0_imag_ordered_kernel_args(wfns, quad, energy_reference)
+    if selected_q is not None:
+        nk = int(meta.nkx) * int(meta.nky) * int(meta.nkz)
+        q_neg = _validate_q_neg_involution(
+            q_neg_index, nk, caller="compute_chi0_imag_ordered")
+        q_sel = _normalize_selected_q(
+            selected_q, nk, caller="compute_chi0_imag_ordered")
+        q_neg_sel = tuple(int(q_neg[q]) for q in q_sel)
+        return _run_minimax_chi(
+            wfns, meta, mesh_xy, args, complex_contour=True,
+            selected_q=q_sel, q_neg_idx=q_neg_sel)
     F_q = _run_minimax_chi(wfns, meta, mesh_xy, args, complex_contour=True)
     # On the imaginary axis -conj(z) = z: the partner is the same sweep.
     qs, ps = _q_negation_pairs(
@@ -2546,13 +2688,29 @@ def compute_chi0_imag_ordered(wfns, quad, meta, mesh_xy, *, q_neg_index,
 
 
 def precompile_chi0_imag_ordered(wfns, quad, meta, mesh_xy, *,
-                                 energy_reference=None):
-    """AOT sibling of :func:`compute_chi0_imag_ordered` (the contour
-    kernel's compile; the completion gather is negligible)."""
+                                 q_neg_index=None, energy_reference=None,
+                                 selected_q=None):
+    """AOT sibling of :func:`compute_chi0_imag_ordered` (compiles the exact
+    same executable, including IBZ selection and ordered completion when
+    ``selected_q`` is provided)."""
     if len(np.asarray(quad.tau)) == 0:
         return
     args = _chi0_imag_ordered_kernel_args(wfns, quad, energy_reference)
-    _run_minimax_chi(wfns, meta, mesh_xy, args, complex_contour=True, compile_only=True)
+    q_sel = None
+    q_neg_sel = None
+    if selected_q is not None:
+        kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+        nk = int(kgrid[0] * kgrid[1] * kgrid[2])
+        if q_neg_index is None:
+            from symmetry_maps import q_negation_index
+            q_neg_index = q_negation_index(kgrid)
+        q_neg = _validate_q_neg_involution(
+            q_neg_index, nk, caller="precompile_chi0_imag_ordered")
+        q_sel = _normalize_selected_q(
+            selected_q, nk, caller="precompile_chi0_imag_ordered")
+        q_neg_sel = tuple(int(q_neg[q]) for q in q_sel)
+    _run_minimax_chi(wfns, meta, mesh_xy, args, complex_contour=True,
+                     compile_only=True, selected_q=q_sel, q_neg_idx=q_neg_sel)
 
 
 def _q_negation_operand(q_neg_index, nq, *, caller, carrier_ref=None):

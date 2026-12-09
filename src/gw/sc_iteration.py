@@ -4127,7 +4127,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             inputs.config, sc_omega_grid_ev=tuple(float(x) for x in sc_support.joined),
             sc_coarse_windows_ev=tuple(sc_support.windows) or None)
     from .ppm_pipeline import release_cusolvermp_workspace
-    from .restart_q_storage import take_pre_unfold
+    from .restart_q_storage import take_lr_channels, take_pre_unfold
     from .screening import driver_persists_w0
     release_cusolvermp_workspace(inputs.mesh_xy)
     _fresh_screening = (screening_reuse is None)
@@ -4138,6 +4138,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     )
     if _fresh_screening and not _keep_static_w:
         take_pre_unfold("W0_qmunu")
+        take_lr_channels()
     _consume_screening = (
         False if not _fresh_screening else
         ("keep_static" if _keep_static_w else True)
@@ -6911,7 +6912,7 @@ def run_sc_driver(
     # final map's model evaluated at omega = 0 (``restart_static_w``), read
     # from the devices (the map's resident model) or from that map's retained
     # scratch generation.
-    from .restart_q_storage import take_pre_unfold
+    from .restart_q_storage import take_lr_channels, take_pre_unfold
     from .screening import driver_persists_w0
     mpa = config.compute_mode.is_pole_route
     persist_w0 = (
@@ -6941,6 +6942,7 @@ def run_sc_driver(
                 print_fn=print_fn)
     finally:
         take_pre_unfold("W0_qmunu")
+        take_lr_channels()
     qsgw_dipole_path = None
     if screening.qsgw_velocity is not None:
         from common.production_report import emit_file_written as _emit_fw

@@ -1281,7 +1281,7 @@ def test_dyson_pricing_and_stage_inventory_memory_reductions():
     assert qc_500 == 1
     _, dist_full = dyson_route_prices(60012, 5, 36, memory.Term(5.58e9))
     _, dist_q1 = dyson_route_prices(60012, 5, 36, memory.Term(5.58e9), q_chunk=qc_500)
-    assert dist_full.operands.at(36) / 1e9 > 47.0
+    assert dist_full.operands.at(36) / 1e9 > 35.0
     assert (dist_q1.operands.at(36) - 2 * 5 * (16.0 * 60012**2 / 36)) / 1e9 < 7.0
 
     # Priority 2: 500-at P36 tangential Sigma tau sweep uses 1D row-window synthesis (no 86.5 GB OOM!).

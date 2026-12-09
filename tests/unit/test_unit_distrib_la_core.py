@@ -1014,6 +1014,7 @@ def test_w_dyson_distributed_route_prices_lu_workspace_and_both_contexts():
     dist = dict(stage_prices(deck, 36)["W"])["distributed"]
     assert dist.vendor.fixed == GETRS_DEFAULT_ROOM
     assert dist.outside.fixed == pytest.approx(CONTEXT + SECOND_CONTEXT)
+    assert SECOND_CONTEXT == 0.0
     assert [r for r, _ in stage_prices(deck, 8)["W"]] == ["local"]
 
 

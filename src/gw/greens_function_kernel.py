@@ -250,6 +250,58 @@ def has_antiunitary_rows(k_unfold_plan) -> bool:
     return bool(np.any(np.asarray(k_unfold_plan.sym_idx) >= k_unfold_plan.n_sym_spatial))
 
 
+def _antiunitary_parent_mask(k_unfold_plan, n_parent: int) -> np.ndarray | None:
+    """Boolean ``(n_parent,)`` mask of parents with at least one antiunitary child.
+
+    Returns ``None`` when ``k_unfold_plan`` carries no ``irr_idx`` table (e.g.
+    synthetic test stubs) or when every parent already has an antiunitary child.
+    """
+    irr = getattr(k_unfold_plan, "irr_idx", None)
+    if irr is None:
+        return None
+    irr_np = np.asarray(irr, dtype=np.int64)
+    sym_np = np.asarray(k_unfold_plan.sym_idx, dtype=np.int64)
+    if irr_np.shape != sym_np.shape:
+        return None
+    anti_parents = np.zeros(int(n_parent), dtype=bool)
+    anti_rows = irr_np[sym_np >= int(k_unfold_plan.n_sym_spatial)]
+    if anti_rows.size:
+        if np.any((anti_rows < 0) | (anti_rows >= int(n_parent))):
+            return None
+        anti_parents[anti_rows] = True
+    return None if np.all(anti_parents) else anti_parents
+
+
+def _gt_band_range(band_range, k_unfold_plan, n_parent: int, nb: int, *,
+                   gemm, prepared_active_gemm):
+    """Mask ``Gt`` band intervals to empty ``[0, 0)`` on parents with zero antiunitary children.
+
+    Parents (such as Gamma) that unfold purely spatially never have their ``Gt``
+    row read by ``unfold_operator`` or fused kconv kernels; giving them an empty
+    active-range interval skips their GEMM FLOPs cleanly (exact zeros, no NaN).
+    Returns ``band_range`` unchanged when every parent has an antiunitary child,
+    when ``prepared_active_gemm`` is supplied, or when a local ``gemm`` plan was
+    constructed without ``enable_active_range=True``.
+    """
+    if prepared_active_gemm is not None:
+        return band_range
+    if (getattr(gemm, "backend", "local") == "local"
+            and getattr(gemm, "_active_fn_with_c", None) is None):
+        return band_range
+    anti_parents = _antiunitary_parent_mask(k_unfold_plan, n_parent)
+    if anti_parents is None:
+        return band_range
+    anti_j = jnp.asarray(anti_parents, dtype=jnp.bool_)
+    if band_range is None:
+        lo = jnp.zeros((int(n_parent),), dtype=jnp.int32)
+        hi = jnp.where(anti_j, jnp.int32(nb), jnp.int32(0))
+        return (lo, hi)
+    lo_a = jnp.broadcast_to(jnp.asarray(band_range[0], dtype=jnp.int32), (int(n_parent),))
+    hi_a = jnp.broadcast_to(jnp.asarray(band_range[1], dtype=jnp.int32), (int(n_parent),))
+    zero = jnp.int32(0)
+    return (jnp.where(anti_j, lo_a, zero), jnp.where(anti_j, hi_a, zero))
+
+
 def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gemm=None,
                     k_unfold_plan, real_weights=None, band_range=None,
                     prepared_active_gemm=None, right=None) -> ParentGreen:
@@ -274,9 +326,9 @@ def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gem
                 n_full=k_unfold_plan.n_full, right=right, pair=True)
             return ParentGreen(G, partner)
 
-        def build(w):
+        def build(w, br=band_range):
             return _build_G_face(psi_xn, None, gemm=gemm, phases=w, mesh=k_unfold_plan.mesh_xy,
-                                 band_range=band_range, prepared_active_gemm=prepared_active_gemm,
+                                 band_range=br, prepared_active_gemm=prepared_active_gemm,
                                  n_full=k_unfold_plan.n_full, right=right)
         G = build(phases)
         if not has_antiunitary_rows(k_unfold_plan):
@@ -286,7 +338,17 @@ def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gem
             return ParentGreen(G, None, conj_partner=True)
         if real_weights is not False:
             raise ValueError("build_G_parents(right=...) states real_weights")
-        return ParentGreen(G, jnp.conj(build(jnp.conj(phases))))
+        gt_band_range = _gt_band_range(
+            band_range, k_unfold_plan, int(psi_xn.shape[0]), int(psi_xn.shape[-1]),
+            gemm=gemm, prepared_active_gemm=prepared_active_gemm)
+        is_real_phase = jnp.all(jnp.imag(phases) == 0)
+        partner = jax.lax.cond(
+            is_real_phase,
+            lambda _: jnp.conj(G),
+            lambda _: jnp.conj(build(jnp.conj(phases), br=gt_band_range)),
+            operand=None,
+        )
+        return ParentGreen(G, partner)
     if layout not in ('face', 'axis'):
         raise ValueError("build_G requires canonical faces with layout=face or axis.")
     if gemm is None:
@@ -313,19 +375,29 @@ def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gem
         if (real_weights is True or phases is None
                 or not jnp.issubdtype(phases.dtype, jnp.complexfloating)):
             return ParentGreen(G, None, conj_partner=True)
-        elif real_weights is False:
-            transposed = _build_G_face(jnp.conj(psi_xn), jnp.conj(psi_yr),
-                                       gemm=gemm, Gij=Gij, phases=phases, mesh=k_unfold_plan.mesh_xy,
-                                       band_range=band_range,
-                                       prepared_active_gemm=prepared_active_gemm,
-                                       n_full=k_unfold_plan.n_full)
+        gt_band_range = _gt_band_range(
+            band_range, k_unfold_plan, int(psi_xn.shape[0]), int(psi_xn.shape[-1]),
+            gemm=gemm, prepared_active_gemm=prepared_active_gemm)
+        if real_weights is False:
+            is_real_phase = jnp.all(jnp.imag(phases) == 0)
+            transposed = jax.lax.cond(
+                is_real_phase,
+                lambda _: jnp.conj(G),
+                lambda _: _build_G_face(jnp.conj(psi_xn), jnp.conj(psi_yr),
+                                        gemm=gemm, Gij=Gij, phases=phases,
+                                        mesh=k_unfold_plan.mesh_xy,
+                                        band_range=gt_band_range,
+                                        prepared_active_gemm=prepared_active_gemm,
+                                        n_full=k_unfold_plan.n_full),
+                operand=None)
         else:
             transposed = jax.lax.cond(
                 (jnp.any(jnp.imag(phases) != 0) if real_weights is None
                  else ~jnp.asarray(real_weights)),
                 lambda _: _build_G_face(jnp.conj(psi_xn), jnp.conj(psi_yr),
-                                        gemm=gemm, Gij=Gij, phases=phases, mesh=k_unfold_plan.mesh_xy,
-                                        band_range=band_range,
+                                        gemm=gemm, Gij=Gij, phases=phases,
+                                        mesh=k_unfold_plan.mesh_xy,
+                                        band_range=gt_band_range,
                                         prepared_active_gemm=prepared_active_gemm,
                                         n_full=k_unfold_plan.n_full),
                 lambda _: jnp.conj(G), operand=None)

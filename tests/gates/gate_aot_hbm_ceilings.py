@@ -225,7 +225,8 @@ def test_gate1b_zeta_face_step_1q_scan_and_matmul_has_c(mesh2x2):
     sl_np = np.array([[0, 3, 7, 11], [1, 2, 14, 15], [0, 1, 2, 3], [4, 5, 6, 7], [0, 5, 8, 9]], dtype=np.int32)
     V0_np = rng.standard_normal((Q, mu_s, mu_s)) + 1j * rng.standard_normal((Q, mu_s, mu_s))
     S0_np = rng.standard_normal((Q, mu_s, nk_s)) + 1j * rng.standard_normal((Q, mu_s, nk_s))
-    put = lambda a, sp: jax.device_put(a, NamedSharding(mesh2x2, sp))
+    from common.collectives import device_put_process_local, gather_to_host
+    put = lambda a, sp: device_put_process_local(np.asarray(a), NamedSharding(mesh2x2, sp))
     mask = np.arange(gt_s)[None, :] < ngk_np[:, None]
     vt_ref = np.where(mask, v_np[:, :gt_s], 0.0)
     hit = (sl_np[:, None, :] == np.arange(gt_s)[None, :, None]).astype(np.complex128)
@@ -244,9 +245,9 @@ def test_gate1b_zeta_face_step_1q_scan_and_matmul_has_c(mesh2x2):
             put(v_np, P()), put(ngk_np, P()), put(sl_np, P()), put(np.int32(0), P()),
             put(V0_np.copy(), P(None, "x", "y")), put(S0_np.copy(), P(None, ("x", "y"), None)),
         )
-        np.testing.assert_allclose(np.asarray(V_out), V_ref, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(np.asarray(S_out), S_ref, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(np.asarray(zt_out), zeta_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(gather_to_host(V_out)), V_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(gather_to_host(S_out)), S_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(gather_to_host(zt_out)), zeta_ref, rtol=1e-12, atol=1e-12)
 
 
 # ---------------------------------------------------------------------------
@@ -351,11 +352,11 @@ def test_gate3_dyson_q_chunk_and_solve_dist_aliasing(mesh2x2):
     tile = 16.0 * n_big * n_big / ranks  # 67.1 MB
     # Plenty of room: full stack
     assert w_isdf.dyson_q_chunk(n_big, stack, ranks, budget=40e9, allocator_room=30e9) == stack
-    # Tight allocator_room: 4 * stack * tile > 0.40 * room -> chunks so 6 * qc * tile <= 0.40 * room
+    # Tight allocator_room: (2*stack + 2)*tile > 0.40 * room -> chunks so (2*qc + 2)*tile <= 0.40 * room
     tight_room = 4.0e9
     qc_tight = w_isdf.dyson_q_chunk(n_big, stack, ranks, budget=20e9, allocator_room=tight_room)
     assert 1 <= qc_tight < stack
-    assert 6.0 * qc_tight * tile <= 0.40 * tight_room + 1.0, (qc_tight, tile, tight_room)
+    assert (2.0 * qc_tight + 2.0) * tile <= 0.40 * tight_room + 1.0, (qc_tight, tile, tight_room)
     # Extreme pressure floors cleanly at 1
     assert w_isdf.dyson_q_chunk(n_big, stack, ranks, budget=1e8, allocator_room=1e8) == 1
 

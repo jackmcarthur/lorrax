@@ -1928,7 +1928,31 @@ class GWProductionReport(ProductionReport):
         restart = bool(getattr(config, "restart", False))
         qp_solver = getattr(config, "qp_solver", None)
         qp_solver_val = str(getattr(qp_solver, "value", qp_solver) or "").strip().lower()
-        include_hartree = qp_solver_val == "self_consistent"
+        is_sc = qp_solver_val == "self_consistent"
+        include_hartree = True
+        n_pole_est = 0
+        mode_str = str(mode_val).strip().lower()
+        if mode_str in ("tangential", "full_tangential"):
+            rec = getattr(meta, "tangential_recipe", None) or {}
+            tan_cfg = getattr(config, "tangential", None)
+            cap_k = getattr(meta, "tangential_k_capacity", None)
+            n_pole_est = int(
+                (rec.get("Kmax") if isinstance(rec, dict) else getattr(rec, "Kmax", 0))
+                or (rec.get("n_pole") if isinstance(rec, dict) else getattr(rec, "n_pole", 0))
+                or (getattr(tan_cfg, "n_poles", 0) if tan_cfg is not None else 0)
+                or (getattr(tan_cfg, "Kmax", 0) if tan_cfg is not None else 0)
+                or (cap_k.get("held", 0) if isinstance(cap_k, dict) else 0)
+                or 0
+            )
+            if n_pole_est <= 0:
+                w_acc = str(getattr(getattr(config, "sigma", None), "w_accuracy", "production")
+                            or "production").strip().lower()
+                frac = float(rec.get("pole_budget_fraction", 0.0) if isinstance(rec, dict) else 0.0)
+                if frac <= 0.0:
+                    frac = 0.5 if w_acc == "relaxed" else 1.0
+                n_pole_est = max(1, int(round(frac * n_mu)))
+        elif mode_str == "mpa":
+            n_pole_est = int(getattr(getattr(config, "mpa", None), "n_poles", 0) or 0)
         plan = build_gw_memory_plan(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
@@ -1940,7 +1964,8 @@ class GWProductionReport(ProductionReport):
             n_mu_t=n_mu_t, sys_dim=int(getattr(config, "sys_dim", 3) or 3),
             n_parent=n_par, streamed_bank_samples=stream_samples,
             fft_grid=fft_grid, kgrid=kgrid, trs_allowed=trs_allowed,
-            persist_w0=persist_w0, include_hartree=include_hartree,
+            n_pole=n_pole_est, persist_w0=persist_w0,
+            include_hartree=include_hartree, self_consistent=is_sc,
             write_zeta_file=write_zeta, restart=restart,
         )
         self.memory_plan(plan)

@@ -338,11 +338,24 @@ def batched_distributed_eigh(
             W, Q_T = jax.ffi.ffi_call(_BATCHED_EIGH_FFI_TARGET, results,
                                       input_output_aliases={0: 3})(
                 jnp.transpose(local_A, (0, 2, 1)), **attrs)[:2]
-            if compute_evecs and nb != local:
-                Q_T = jax.vmap(
-                    lambda z: cyclic_to_block(z, n=side, p=q, mb=nb, axis="y")
-                )(Q_T)
-            return W, jnp.transpose(Q_T, (0, 2, 1))
+
+            def _postprocess_slice(q_tile):
+                if compute_evecs and nb != local:
+                    q_tile = cyclic_to_block(q_tile, n=side, p=q, mb=nb, axis="y")
+                return jnp.transpose(q_tile, (1, 0))
+
+            # Convert one q slice at a time in-place so cyclic->block and transpose
+            # use O(1 * tile) scratch instead of O(nq * tile) across the whole batch.
+            if nq == 1:
+                Q = _postprocess_slice(Q_T[0])[None]
+            else:
+                def _step(q_buf, qi):
+                    sl = jax.lax.dynamic_index_in_dim(q_buf, qi, axis=0, keepdims=False)
+                    out = _postprocess_slice(sl)
+                    return jax.lax.dynamic_update_slice_in_dim(q_buf, out[None], qi, axis=0), None
+
+                Q, _ = jax.lax.scan(_step, Q_T, jnp.arange(nq, dtype=jnp.int32), unroll=1)
+            return W, Q
 
         face = NamedSharding(mesh, P(None, "x", "y"))
         _call = _last_row_coupled(_call, mesh=mesh)

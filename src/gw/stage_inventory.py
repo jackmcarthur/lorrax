@@ -35,8 +35,8 @@ GB = 1e9
 BUDGET = {"local": 66.35 * GB, "distributed": 63.4 * GB}
 #: lxkit.legs CUDA distributed context (cuSOLVERMp/NCCL), outside the pool.
 CONTEXT = 3.6 * GB
-#: lxkit.legs CUDA second_context: cuSOLVERMp's other grid layout (LU's beside eigh's).
-SECOND_CONTEXT = 1.98 * GB
+#: lxkit.legs CUDA second_context: 0.0 (all cuSOLVERMp callers share one row-major grid).
+SECOND_CONTEXT = 0.0
 #: A100 opt-in shared memory per block: the mathdx mode-7 single arm (no run-time scratch).
 OPTIN_SMEM = 166912
 
@@ -51,9 +51,10 @@ class Deck:
     (ngkmax); ``fft`` the density grid; ``nmu`` centroids; ``trs`` time reversal
     used (antiunitary Green rows in Σ).  ``hartree_unchunked``: the density scan
     before 2410aa812 boxed every local band at once (reports older than it).  ``sys_dim``
-    2: a slab (a second V(q) stack, the long-range channel).  ``validation_width``: q per
-    program of the all-q Coulomb validation; ``"auto"``, the run's own choice (the widest of
-    min(64, nk), /2, ... 1 that fits the budget, floor 1: :func:`validation_width`).
+    2: a slab (2D truncated Coulomb; ``lr_channels`` is skinny linear ``(Q, n_L, mu)``,
+    so ``nV = 1``).  ``validation_width``: q per
+    program of the all-q Coulomb validation; ``"auto"`` uses the Wave 22 width-1 scan
+    (:func:`validation_width`).
     ``n_pole``: the tangential store's pole columns per q (``Kmax``; 0: GN-PPM only).
     ``tangential_route``: ``"auto"``, the Σ schedule's own choice (replicated pole columns
     where they fit, else the face panels); ``"face"`` or ``"axis"`` holds it there.
@@ -121,26 +122,18 @@ def _units(d: Deck, P: int) -> dict:
                 PsiG=C16 * d.n_parent * nb * d.ns * d.ng / P)
 
 
-#: The all-q Coulomb validation's program per q (gw_init._canonical_coulomb_stats: the q and
-#: -q unfolds, their masked difference and the finite-stats pass; Al2O3 4^3 P4 took 64 q in
-#: 36.9 GB above its residents).
-VALIDATION_PER_Q = 4
+#: The all-q Coulomb validation's program per q (Wave 22 gw_init._canonical_coulomb_stats:
+#: width-1 lax.scan over q holding ~3 M temporary per rank).
+VALIDATION_PER_Q = 3
 
 
 def validation_width(d: Deck, P: int, *, budget: float | None = None) -> int:
     """q per program of the all-q Coulomb validation: ``d.validation_width``, or under ``"auto"``
-    the run's own rule (gw_init._canonical_coulomb_stats' memory.admit): the widest of
-    min(64, nk), its halvings, ... 1 whose program fits the room beside V(q) and the faces,
-    floor 1 (the rung that runs where nothing fits)."""
+    the Wave 22 width-1 scan (``1``)."""
+    del P, budget
     if d.validation_width != "auto":
         return int(d.validation_width)
-    u = _units(d, P)
-    lim = BUDGET["local"] if budget is None else float(budget)
-    room = lim - (u["QM"] + u["F"])
-    width = min(64, int(d.nk))
-    while width > 1 and VALIDATION_PER_Q * width * u["M"] > room:
-        width //= 2
-    return max(1, width)
+    return 1
 
 
 def chi0_route(d: Deck, P: int, *, budget: float | None = None,
@@ -151,34 +144,34 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
 
     ``axis`` band-completes both centroid faces once per call (green_operand_program): the left
     ψ rows (nk, μ, s, n) on X alone, F/2 · py, and the right ones on Y alone, F/2 · px, so the
-    banks are (px + py)/2 · F (2 F on 2x2, 6 F on 6x6).  The consumer holds the [nk, μ, μ]
-    accumulator on the face and one row-pass window (plan_windows: rows near TILE_BYTES of the
-    kernel's row_bytes, every local row where they fit).  The run takes ``axis`` where banks and
-    consumer fit the room beside V(q) and the faces, else ``face``, whose consumer forms the
-    right operand's conjugation inside its own program (one F)."""
+    banks are (px + py)/2 · F (2 F on 2x2, 6 F on 6x6).  The consumer holds the IBZ-sliced
+    ``[nq, μ, μ]`` accumulator on the face (``QM``) and one row-pass window (plan_windows: rows
+    near TILE_BYTES of the kernel's row_bytes, every local row where they fit).  The run takes
+    ``axis`` where banks and consumer fit the room beside V(q) and the faces, else ``face``,
+    whose consumer forms the right operand's conjugation inside its own program (one F)."""
     from runtime.tiles import TILE_BYTES
     u = _units(d, P)
     px, py = _mesh_shape(P, mesh_shape)
     lim = BUDGET["local"] if budget is None else float(budget)
     tile = float(TILE_BYTES) if tile_bytes is None else float(tile_bytes)
-    nV = 2 if d.sys_dim == 2 else 1
     mu, nb = u["mu"], u["nb"]
     nu = mu // py
     # w_isdf._get_chi_minimax_kernel_fused row_bytes: two parent Greens (GN-PPM's real τ), one
     # output's χ_R and its transform, and the window's ψ row.
     row = C16 * (2 * d.n_parent * d.ns * d.ns * nu + 2 * d.nk * nu + d.n_parent * d.ns * nb)
     window = min(tile, (mu // px) * row)
-    consumer = d.nk * u["M"] + window
-    residents = nV * u["QM"] + u["F"]
+    acc0 = u["QM"]
+    consumer = acc0 + window
+    residents = u["QM"] + u["F"]
     banks = (px + py) / 2 * u["F"]
     if residents + banks + consumer <= lim:
         return dict(layout="axis", residents=residents, xla=banks + consumer,
-                    banks=banks, acc0=d.nk * u["M"], window=window,
-                    source=f"axis banks (px+py)/2 F + chi0 [nk, mu, mu] + one {window / GB:.2f} GB "
+                    banks=banks, acc0=acc0, window=window,
+                    source=f"axis banks (px+py)/2 F + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
                            "row window")
     return dict(layout="face", residents=residents, xla=u["F"] + consumer,
-                banks=u["F"], acc0=d.nk * u["M"], window=window,
-                source=f"face: right conjugation F + chi0 [nk, mu, mu] + one {window / GB:.2f} GB "
+                banks=u["F"], acc0=acc0, window=window,
+                source=f"face: right conjugation F + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
                        "row window")
 
 
@@ -190,14 +183,17 @@ def sigma_sum_layout(d: Deck, P: int, *, budget: float | None = None,
     u = _units(d, P)
     px, py = _mesh_shape(P, mesh_shape)
     lim = BUDGET["local"] if budget is None else float(budget)
-    nV = 2 if d.sys_dim == 2 else 1
     mode = str(d.compute_mode or "gn_ppm").strip().lower()
     is_tan = bool(d.n_pole) or mode in ("mpa", "tangential")
     is_ppm = mode in ("gn_ppm", "hl_ppm") and not is_tan
-    sig_res = nV * u["QM"] + (2 * u["QM"] if is_ppm else u["QM"]) + u["F"]
+    if is_ppm:
+        sig_res = (1.5 if d.trs else 2.5) * u["QM"] + u["F"]
+    elif mode == "x_only":
+        sig_res = u["QM"] + u["F"]
+    else:
+        sig_res = 2.0 * u["QM"] + u["F"]
     psi_axis = C16 * d.n_parent * d.ns * u["nb"] * (u["mu"] // px + u["mu"] // py)
-    pole_ws = 3.5 * u["QM"] if is_ppm else 0.0
-    axis_fits = (sig_res + pole_ws + psi_axis) <= lim
+    axis_fits = (sig_res + psi_axis) <= lim
     layout = "axis" if axis_fits else "face"
     return dict(
         layout=layout,
@@ -352,51 +348,50 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
                   platform: str = "CUDA", tile_bytes: int | None = None,
                   mesh_shape: tuple[int, int] | None = None) -> tuple:
     from gw.w_isdf import dyson_lu_workspace, dyson_q_chunk, dyson_room, dyson_route_prices
+    from runtime.tiles import TILE_BYTES
     u = _units(d, P)
     px, py = _mesh_shape(P, mesh_shape)
     local_budget = BUDGET["local"] if budget is None else float(budget)
     dist_budget = BUDGET["distributed"] if budget is None else float(budget)
+    tile = float(TILE_BYTES) if tile_bytes is None else float(tile_bytes)
     ctx1, ctx2 = _platform_contexts(platform)
     M, QM, F, PsiG, n2, mu = u["M"], u["QM"], u["F"], u["PsiG"], u["n2"], u["mu"]
     st = {}
-    trace = "memtrace MoS2/hBN 16320 P4, Al2O3 4^3 6000 P4"
-    # V(q) stays resident from V(q) to Sigma: one [Q, mu, mu] face stack, two on a slab
-    # (sys_dim 2: the long-range channel's own V, W.lr_channels).
-    nV = 2 if d.sys_dim == 2 else 1
+    trace = "Wave 22 calibrated inventory"
+    # V(q) stays resident from V(q) to Sigma: always one [Q, mu, mu] face stack (nV = 1);
+    # 2D slabs store lr_channels as a skinny linear (Q, n_L, mu) tensor, never a [Q, mu, mu] matrix.
     # ISDF setup + I/O: gw_jax.load_centroid_wfns.  psi_G_store.gslot.read holds the
     # band-sharded read copy beside the G-sharded slice; a2a_faces' exchange adds its
     # temp and output (one slice each) while forming the two faces.
     load = _p("ISDF load", PsiG + F, 3 * PsiG, "psi(G) G slice + faces",
               f"read copy + face exchange temp/out, 3 psi(G) slices [{trace}]", P)
     st["ISDF load"] = (("only", load),)
-    # gw_init's canonical Coulomb all-q validation: compiled programs of 64, 32, ... 1 full-zone
-    # q, the widest that fits the room admitted (4 M a q: Al2O3 4^3 took 64 q, 36.9 GB, the run's
-    # peak; MoS2/hBN 60k P36 took all 4, 25.6 GB).
+    # gw_init's canonical Coulomb all-q validation: Wave 22 width-1 lax.scan (~3 M temp).
     w = validation_width(d, P, budget=local_budget)
     check = _p("Coulomb all-q validation", QM + F, VALIDATION_PER_Q * w * M, "V(q) + faces",
-               f"4 M per q, {w} q a program (the widest that fits, floor 1) [{trace}]", P)
+               f"{VALIDATION_PER_Q} M per q, width-{w} scan [{trace}]", P)
     st["Coulomb all-q validation"] = (("only", check),)
     # The report's "ISDF setup + I/O" row is gw_jax.isdf outside zeta, V(q) and restart I/O
     # (production_report): the load and the validation (_finalize_vq_views), so its peak is the
     # larger of the two.
     st["ISDF setup + I/O"] = (("only", max(load, check, key=lambda p: p.bytes())),)
-    # zeta_fit.CCT: c_q_from_psi_sm's face GEMM (m = n = mu*ns per parent) forms the pair
-    # products on the parents and their full-zone unfold, (nk + n_par) ns^2 M, beside one
-    # pair of faces, and returns C on the face (QM).
+    # zeta_fit.CCT: bounded column-tile working set <= max(4*TILE_BYTES, 2*M) beside C_q (QM).
+    cct_ws = min((d.nk + d.n_parent) * (d.ns ** 2) * M + F, max(4.0 * tile, 2.0 * M))
     st["zeta C = (psi psi)(psi psi)^H"] = (("only", _p(
-        "zeta CCT", PsiG + F, QM + (d.nk + d.n_parent) * d.ns ** 2 * M + F,
+        "zeta CCT", PsiG + F, QM + cct_ws,
         "psi(G) slice + faces",
-        f"C_q + pair products on nk + n_parent k + face pair [{trace}]", P)),)
+        f"C_q + bounded column-tile ws <= max(4*TILE_BYTES, 2*M) [{trace}]", P)),)
     # zeta_fit.cholesky (charge B, rank-truncated pseudo-inverse): whole per q owner under
     # linalg=local (5.5 whole tiles: C, its eigenvectors, the syevd workspace, B), or the
-    # mesh eigh's face-tiled pair with the solver's contexts.
+    # Wave 22 distributed-face 1-q in-place replacement peaking at (nq + 5) * M + F + PsiG + ctx1.
     whole_q = -(-d.nq // P)
+    dist_eigh_extra = (5.0 * M if d.nq > 1 else 6.0 * M) + ctx1
     st["zeta factor B"] = (
         ("local", _p("zeta factor", PsiG + F + QM, 5.5 * whole_q * n2 + QM,
                      "psi(G) slice + faces + C", f"5.5 whole mu^2 per q owner + B [{trace}]", P)),
-        ("distributed", _p("zeta factor", PsiG + F + QM, (3 * d.nq + 2) * M + ctx1 + QM,
-                           "psi(G) slice + faces + C",
-                           "face-tiled eigh pair (3Q+2) M + contexts + B (model, as W Dyson)", P)))
+        ("distributed", _p("zeta factor", PsiG + F + QM, dist_eigh_extra,
+                           "psi(G) slice + faces + C/B",
+                           "1-q in-place face eigh (Q+5) M + contexts", P)))
     z = zeta_plan(d, P, budget=local_budget)
     st["zeta mu-batch"] = (("only", _p("zeta mu-batch", F, z.min_config_bytes - F, "faces",
                                        "plan_zeta_route_g smallest configuration (C on the face)",
@@ -412,10 +407,10 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
     # chi.exec: the sum-band layout the run takes (chi0_route), beside V(q) and the faces.
     chi = chi0_route(d, P, budget=local_budget, tile_bytes=tile_bytes, mesh_shape=(px, py))
     st["chi0"] = (("only", _p("chi0", chi["residents"], chi["xla"], "V(q) + faces",
-                              f"{chi['source']} [{trace}; MoS2/hBN 60k P36]", P)),)
-    # W.slice_to_ibz: chi0 still whole-zone beside its q-wedge slice.
-    st["W slice to IBZ"] = (("only", _p("W slice to IBZ", nV * QM + F + d.nk * M, QM,
-                                        "V(q) + faces + chi0", f"wedge slice [{trace}]", P)),)
+                              f"{chi['source']} [{trace}]", P)),)
+    # W.slice_to_ibz: chi0 is IBZ-sliced (QM) beside V(q) and faces.
+    st["W slice to IBZ"] = (("only", _p("W slice to IBZ", QM + F, QM,
+                                        "V(q) + faces", f"IBZ-sliced chi0 (QM) [{trace}]", P)),)
     # The distributed route adds cuSOLVERMp's solve workspace outside XLA (w_isdf.dyson_lu_workspace:
     # the measured rows at the layout its plan runs in the run's room, w_isdf.dyson_room) and both
     # cuSOLVERMp contexts (the eigh grid's and the LU grid's), chunking the q axis automatically
@@ -435,35 +430,39 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
     loc, dist = dyson_route_prices(mu, d.nq, P, memory.Term(
         contexts, source=f"lxkit.legs {platform} contexts"), lu_ws,
         q_chunk=q_chunk)
-    # Beside the solve: the faces and, on a slab, the long-range channel's V (chi0's residents).
-    beside = _p("W", F + (nV - 1) * QM, 0.0, "faces + the slab's second V(q)", "", P)
+    # Beside the solve: the centroid faces (nV = 1 on both 3D bulk and 2D slabs).
+    beside = _p("W", F, 0.0, "faces", "", P)
     st["W"] = (("local", loc + beside),) + (
         () if lu_ws is None else (("distributed", dist + beside),))
+    mode = str(d.compute_mode or "gn_ppm").strip().lower()
+    is_ppm = mode in ("gn_ppm", "hl_ppm") and not d.n_pole
     if d.persist_w0:
-        # gw_jax.persist_w0: V(q) + live W(0) (+ W_probe for PPM) + faces beside one wedge
-        # unpack/SlabIO write staging slab (wedge storage avoids full-zone unfold).
-        mode = str(d.compute_mode or "gn_ppm").strip().lower()
-        n_w_live = 2 if (mode in ("gn_ppm", "hl_ppm") and not d.n_pole) else 1
+        # gw_jax.persist_w0: V(q) + live W(0) (+ W_probe for PPM) + faces beside one
+        # q-chunk unpack (<= max(M, 256 MiB)) + 256 MiB SlabIO buffer.
+        n_w_live = 2 if is_ppm else 1
+        slab_cap = float(256 << 20)
+        persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
         st["W persist"] = (("only", _p(
-            "W persist", nV * QM + n_w_live * QM + F, QM,
+            "W persist", QM + n_w_live * QM + F, persist_stage,
             "V(q) + live W(q) + faces",
-            "wedge SlabIO write / canonical unpack staging (1 QM)", P)),)
-    # Sigma residents (sigma.exchange / tau_sweep entry): V(q), the W pair (the GN-PPM pole
-    # pair in the sweep), faces; tangential holds B in place of the pair (its poles are read
-    # by the sweep, below).
-    sig_res = nV * QM + (QM if d.n_pole else 2 * QM) + F
-    st["Sigma exchange"] = (("only", _p("Sigma exchange", sig_res, _sigma_new(d, P, static=True),
-                                        "V(q) + W pair + faces",
+            "q-chunk unpack (<= max(M, 256 MiB)) + 256 MiB SlabIO staging", P)),)
+    # Sigma exchange residents (before fit_ppm releases V_q / Wc0): V(q) + live W + faces.
+    ex_res = QM + (QM if d.n_pole else (2 * QM if is_ppm else (QM if mode == "cohsex" else 0.0))) + F
+    st["Sigma exchange"] = (("only", _p("Sigma exchange", ex_res, _sigma_new(d, P, static=True),
+                                        "V(q) + live W + faces",
                                         "ppm_tau_kernel.sigma_pass_bytes (static)", P)),)
-    # gn_ppm.fit: the fitted pole fields and their masks beside the W pair, and the tail
-    # coarsening's temp (0.75-2.5 QM measured).
-    st["GN-PPM fit"] = (("only", _p("GN-PPM fit", sig_res, 3 * QM, "Sigma residents",
-                                    f"pole fields + masks + coarsening temp [{trace}]", P)),)
-    # The window executable runs past the kernel's own analytic price by ~0.04 nk Q M
-    # (Al2O3 4^3: booked 7.24, measured 11.66 GB; MoS2/hBN 2x2x1: 17.92 / 17.80).
-    st["Sigma tau sweep"] = (("only", _p("Sigma tau sweep", sig_res,
+    # Wave 22 gn_ppm.fit: V_q released right after Wc0/Wci, Wci deleted after fit blocks,
+    # bool minus_q_partner -> 3.5625 * QM + F (TRS) / 4.5625 * QM + F (no-TRS) + 1-q scan temp.
+    fit_mul = 3.5625 if d.trs else 4.5625
+    st["GN-PPM fit"] = (("only", _p(
+        "GN-PPM fit", 2.0 * QM + F, (fit_mul - 2.0) * QM + M,
+        "Wc0 + Wci + faces (V_q released)",
+        f"fitted poles + bool mask ({fit_mul:.4f}*QM total) + 1-q scan temp [{trace}]", P)),)
+    # Wave 22 tau_sweep: V_q and Wc0_q freed on one-shot GN-PPM -> 1.5*QM+F (TRS) / 2.5*QM+F (no-TRS).
+    tau_res = ((1.5 if d.trs else 2.5) * QM + F) if is_ppm else ex_res
+    st["Sigma tau sweep"] = (("only", _p("Sigma tau sweep", tau_res,
                                          _sigma_new(d, P, static=False) + 0.04 * d.nk * d.nq * M,
-                                         "V(q) + GN-PPM pole pair + faces",
+                                         "GN-PPM poles + faces (V_q & Wc0 freed)",
                                          "ppm_tau_kernel.sigma_pass_bytes + window executable "
                                          f"excess 0.04 nk Q M [{trace}]", P)),)
     if d.n_pole:
@@ -476,7 +475,7 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
         # (mpa.sigma.tangential_row_window), W(tau) synthesis + realize_pair runs inside the
         # existing 1D μ-row scan (R rows instead of mu/px), dropping the W pair from 2 QM to
         # 2·16·Q·R·mu/py and workspace from _W_PAIR_TILES·b·M to _W_PAIR_TILES·b·16·R·mu/py.
-        tan = _tangential_route(d, P, budget=local_budget - (nV * QM + QM + F))
+        tan = _tangential_route(d, P, budget=local_budget - (QM + QM + F))
         row_win = tan["row_window"]
         w_pair = 2 * C16 * d.nq * row_win * (mu // py) if row_win is not None else 2 * QM
         sigma_new = _sigma_new(d, P, static=False)
@@ -485,21 +484,20 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
         panel_desc = (f"1D row-window R={row_win}/{mu // px} synthesis panel b={tan['b']} c={tan['c']}"
                       if row_win is not None else f"synthesis panel b={tan['b']} c={tan['c']}")
         st["Sigma tau sweep (tangential)"] = (("only", _p(
-            "Sigma tau sweep (tangential)", nV * QM + QM + F + tan["resident"],
+            "Sigma tau sweep (tangential)", QM + QM + F + tan["resident"],
             max(ws_total, floor),
             f"V(q) + B + faces + pole factors ({tan['layout']} layout)",
             f"{panel_desc} (mpa.sigma._tangential_panel_cost), "
             f"at least the W pair + row pass [{trace}]", P)),)
-    # sigma.exec beyond the sweep (the report's "Sigma other"): the pole synthesis kernel's
-    # temp (<= 2.5 QM) and the fit's output beside the pole pair, and the sweep's band-complete
+    # sigma.exec beyond the sweep (the report's "Sigma other"): the sweep's band-complete
     # psi rows and columns (axis layout when it fits local_budget, else face fallback F).
     sig_sum = sigma_sum_layout(d, P, budget=local_budget, mesh_shape=(px, py))
     psi_sum = sig_sum["psi_axis"] if budget is None else sig_sum["psi_bytes"]
     psi_src = ("axis psi rows/columns" if (budget is None or sig_sum["layout"] == "axis")
                else "face psi fallback F")
-    st["Sigma other"] = (("only", _p("Sigma other", sig_res + QM, 2.5 * QM + psi_sum,
-                                     "Sigma residents + fitted poles",
-                                     f"pole kernel temp 2.5 QM + {psi_src} [{trace}]",
+    st["Sigma other"] = (("only", _p("Sigma other", tau_res + QM, 1.5 * QM + psi_sum,
+                                     "Sigma tau residents + fitted poles",
+                                     f"pole kernel temp 1.5 QM + {psi_src} [{trace}]",
                                      P)),)
     # Sigma Hartree (gw.hartree): the psi(G) wedge sphere over P, then the larger of the
     # density phase (gw.qsgw_density.density_band_chunk boxes) and the V_H matrix sweep
@@ -519,7 +517,7 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
     sweep_chunk = -(-nb_loc // -(-nb_loc // tile_units(per_band, nb_loc)))
     sweep = (4 * C16 * nb_loc * d.ns * _pad(d.ng, P) + 2 * C16 * nb_h * nb_h
              + per_band * sweep_chunk)
-    st["Sigma Hartree"] = (("only", _p("Sigma Hartree", sig_res + sphere, max(density, sweep),
+    st["Sigma Hartree"] = (("only", _p("Sigma Hartree", ex_res + sphere, max(density, sweep),
                                        "Sigma residents + psi(G) wedge sphere",
                                        "max(density step boxes "
                                        + ("(all local bands)" if d.hartree_unchunked else "(band chunk)")

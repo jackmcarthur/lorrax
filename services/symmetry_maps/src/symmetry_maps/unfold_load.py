@@ -370,10 +370,16 @@ class QirrOperator:
 
         For a real field this is the unfold of the field restricted to the -q
         rows; on a whole-zone operator it is the row gather by
-        ``q_negation_index``."""
-        from symmetry_maps.maps import q_negation_index, unfold_isdf_operator
-        key = (self.wedge_key(), tuple(int(v) for v in kgrid),
-               tuple(d.id for d in np.asarray(mesh_xy.devices).flat))
+        ``q_negation_index``.  Operates directly on ``bool`` (1 B/elem, no
+        complex128 upcast) and uses a collective-free shard-local gather when
+        the centroid permutations stay within each X/Y shard."""
+        from symmetry_maps.maps import q_negation_index
+        key = (
+            self.wedge_key(),
+            tuple(int(v) for v in kgrid),
+            tuple(d.id for d in np.asarray(mesh_xy.devices).flat),
+            tuple(int(s) for s in mesh_xy.devices.shape),
+        )
         cached = _partner_cache.get(key)
         if cached is not None:
             return cached
@@ -381,19 +387,121 @@ class QirrOperator:
         qn = q_neg[np.asarray(self.full_rows, np.int64)]
         rows = np.asarray(self.irr_idx)[qn].astype(np.int32)
         syms = np.asarray(self.sym_idx)[qn].astype(np.int32)
-        L0 = np.zeros_like(np.asarray(self.L_table, dtype=np.float64))
         # This cache and the fitted-pole program outlive the input operator.
         # Keep only the key's metadata; each lane field is the mask operand.
         template = key[0].rebuild(None)
+        sym_perm = np.asarray(template.sym_perm, dtype=np.int32)
+        n_mu = int(sym_perm.shape[1])
+        used_perm = np.ascontiguousarray(sym_perm[syms], dtype=np.int32)
+        same_rows = bool(np.array_equal(rows, np.arange(len(rows), dtype=np.int32)))
+        identity_perm = bool(
+            template.is_whole_zone()
+            or np.all(used_perm == np.arange(n_mu, dtype=np.int32)[None, :])
+        )
+
+        mapped = None
+        if not identity_perm:
+            Px = int(mesh_xy.shape["x"])
+            Py = int(mesh_xy.shape["y"])
+            cert_x = certify_endpoint_locality(used_perm, mesh=mesh_xy, mesh_axis="x")
+            cert_y = certify_endpoint_locality(used_perm, mesh=mesh_xy, mesh_axis="y")
+            local_x = cert_x["local_perm"] if cert_x["is_local"] else None
+            local_y = cert_y["local_perm"] if cert_y["is_local"] else None
+
+            def _pack(arr):
+                if arr is None:
+                    return None
+                a = np.ascontiguousarray(arr, dtype=np.int32)
+                if a.size and int(np.min(a)) >= 0 and int(np.max(a)) <= 32767:
+                    return np.ascontiguousarray(a, dtype=np.int16)
+                return a
+
+            perm_x_host = _pack(local_x)
+            perm_y_host = _pack(local_y)
+            global_perm_host = (
+                None if (perm_x_host is not None and perm_y_host is not None)
+                else _pack(used_perm)
+            )
+            same_local_xy = (
+                perm_x_host is not None
+                and perm_y_host is not None
+                and np.array_equal(perm_x_host, perm_y_host)
+            )
+
+            def _partner_local(mask_local):
+                at_rows = (mask_local if same_rows
+                           else jnp.take(mask_local, jnp.asarray(rows), axis=0))
+                ml = int(at_rows.shape[1])
+                nl = int(at_rows.shape[2])
+                if perm_x_host is not None:
+                    px_tbl = jnp.asarray(perm_x_host)
+                    x0 = jax.lax.axis_index("x") * ml
+                    lx = jax.lax.dynamic_slice_in_dim(px_tbl, x0, ml, axis=1).astype(jnp.int32)
+                    # Separable 1D bool gathers avoid materializing a 3D int32 index tensor.
+                    permuted_x = jnp.take_along_axis(
+                        at_rows, lx[:, :, None], axis=1, mode="promise_in_bounds")
+                else:
+                    gp = jnp.asarray(global_perm_host).astype(jnp.int32)
+                    if Px > 1 and nl % Px == 0:
+                        full_x = jax.lax.all_to_all(
+                            at_rows, "x", split_axis=2, concat_axis=1, tiled=True)
+                        gathered_x = jnp.take_along_axis(
+                            full_x, gp[:, :, None], axis=1, mode="promise_in_bounds")
+                        permuted_x = jax.lax.all_to_all(
+                            gathered_x, "x", split_axis=1, concat_axis=2, tiled=True)
+                    elif Px > 1:
+                        full_x = jax.lax.all_gather(at_rows, "x", axis=1, tiled=True)
+                        x0 = jax.lax.axis_index("x") * ml
+                        gx = jax.lax.dynamic_slice_in_dim(gp, x0, ml, axis=1)
+                        permuted_x = jnp.take_along_axis(
+                            full_x, gx[:, :, None], axis=1, mode="promise_in_bounds")
+                    else:
+                        permuted_x = jnp.take_along_axis(
+                            at_rows, gp[:, :, None], axis=1, mode="promise_in_bounds")
+
+                if perm_y_host is not None:
+                    py_tbl = px_tbl if same_local_xy else jnp.asarray(perm_y_host)
+                    y0 = jax.lax.axis_index("y") * nl
+                    ly = jax.lax.dynamic_slice_in_dim(py_tbl, y0, nl, axis=1).astype(jnp.int32)
+                    return jnp.take_along_axis(
+                        permuted_x, ly[:, None, :], axis=2, mode="promise_in_bounds")
+                gp_y = jnp.asarray(global_perm_host).astype(jnp.int32)
+                if Py > 1 and ml % Py == 0:
+                    full_y = jax.lax.all_to_all(
+                        permuted_x, "y", split_axis=1, concat_axis=2, tiled=True)
+                    gathered_y = jnp.take_along_axis(
+                        full_y, gp_y[:, None, :], axis=2, mode="promise_in_bounds")
+                    return jax.lax.all_to_all(
+                        gathered_y, "y", split_axis=2, concat_axis=1, tiled=True)
+                if Py > 1:
+                    full_y = jax.lax.all_gather(permuted_x, "y", axis=2, tiled=True)
+                    y0 = jax.lax.axis_index("y") * nl
+                    gy = jax.lax.dynamic_slice_in_dim(gp_y, y0, nl, axis=1)
+                    return jnp.take_along_axis(
+                        full_y, gy[:, None, :], axis=2, mode="promise_in_bounds")
+                return jnp.take_along_axis(
+                    permuted_x, gp_y[:, None, :], axis=2, mode="promise_in_bounds")
+
+            mapped = jax.shard_map(
+                _partner_local, mesh=mesh_xy,
+                in_specs=_P(None, "x", "y"),
+                out_specs=_P(None, "x", "y"),
+                check_vma=False,
+            )
 
         def partner(mask):
-            import jax.numpy as _jnp
-            field = _jnp.where(mask, 1.0, 0.0).astype(_jnp.complex128)
-            moved = unfold_isdf_operator(
-                field, irr_idx=rows, sym_idx=syms, sym_perm=template.sym_perm, L_table=L0,
-                q_irr_frac=template.q_irr_frac, mesh_xy=mesh_xy,
-                n_sym_spatial=template.n_sym_spatial, trs_rule="conj")
-            return _jnp.real(moved) > 0.5
+            mask_b = jnp.asarray(mask, dtype=jnp.bool_)
+            if (mask_b.ndim != 3
+                    or int(mask_b.shape[0]) != int(template.n_wedge)
+                    or int(mask_b.shape[-2]) != n_mu
+                    or int(mask_b.shape[-1]) != n_mu):
+                raise ValueError(
+                    f"QirrOperator.minus_q_partner: expected "
+                    f"({template.n_wedge}, {n_mu}, {n_mu}) mask, got {mask_b.shape}"
+                )
+            if template.is_whole_zone() or mapped is None:
+                return mask_b if same_rows else jnp.take(mask_b, jnp.asarray(rows), axis=0)
+            return mapped(mask_b)
         _partner_cache[key] = partner
         return partner
 

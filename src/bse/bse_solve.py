@@ -253,12 +253,14 @@ def solve_bse_sharded(
     # ``occupation_weights`` (n_c, n_v, nk): sqrt(f_v - f_c) of the transitions,
     # the applier's last operand; A = dE + w K w with zero-weight pairs masked.
     occupation_weights = data.get("occupation_weights")
+    factorized_v = data.get("M") is None
     with timing.section("bse.solve.matvec_build"):
         matvec_ring = build_bse_stack_matvec(
             mesh_xy, nkx, nky, nkz, kernel="bse" if include_W else "rpa",
             exchange_channel=data.get("exchange_channel", "singlet"),
             **({"head_tensor": True} if head_tensor is not None else {}),
             **({"occupations": True} if occupation_weights is not None else {}),
+            **({"factorized_v": True} if factorized_v else {}),
         )
 
     # ``auto`` is resolved to one of the two real routes HERE, before anything
@@ -320,11 +322,12 @@ def solve_bse_sharded(
     eps_c   = head_shifted_eps_c(data["eps_c"], data)
     eps_v   = data["eps_v"]
     V_q0    = data["V_q0"]
-    M       = data["M"]  # hoisted V-term pair amplitude (P3)
+    M       = data["M"]  # hoisted V-term pair amplitude (P3), or None for factorized TDA
+    m_operand = (data["psi_c_Y_cX"], data["psi_v_X_vY"]) if factorized_v else M
     # W_R already built above (donated top-level ifft).
 
     operator_data = (psi_c_X, psi_c_Y, psi_v_X, psi_v_Y,
-                     eps_c, eps_v, W_R, V_q0, M, *(head_tensor or ()),
+                     eps_c, eps_v, W_R, V_q0, m_operand, *(head_tensor or ()),
                      *(() if occupation_weights is None else (occupation_weights,)))
 
     def apply_H(solver_data, V):
@@ -352,7 +355,9 @@ def solve_bse_sharded(
                 eps_c, eps_v, psi_c_X, psi_v_Y, _W_q0, M, V_q0,
                 nk, sharding=NamedSharding(mesh_xy, P("x", "y", None)),
                 exchange_channel=data.get("exchange_channel", "singlet"),
-                occupation_weights=occupation_weights)
+                occupation_weights=occupation_weights,
+                psi_c_Y_cX=data.get("psi_c_Y_cX"),
+                psi_v_X_vY=data.get("psi_v_X_vY"))
             _sec_diag.watch(_diag_H)
         _memoised = exact_diagonal_memo_stats()["hits"] > _memo_before
         log.debug(f"Davidson preconditioner: EXACT diag(H) "
@@ -420,10 +425,14 @@ def solve_bse_sharded(
     else:
         from distrib_la import SUBSPACE_ROUTE
         from .bse_stack_matvec import _w_route_tag
-        _op_sig = tuple(
-            (tuple(a.shape), str(a.dtype)) if a is not None else None
-            for a in operator_data
-        )
+        def _sig_item(a):
+            if a is None:
+                return None
+            if isinstance(a, tuple):
+                return tuple(_sig_item(x) for x in a)
+            return (tuple(a.shape), str(a.dtype))
+
+        _op_sig = tuple(_sig_item(a) for a in operator_data)
         _plan_key = (
             "bse_tda_auto" if davidson_plan_key is None else davidson_plan_key,
             mesh_xy,
@@ -431,6 +440,7 @@ def solve_bse_sharded(
             _w_route_tag(mesh_xy, (nkx, nky, nkz)),
             tuple(sorted(SUBSPACE_ROUTE.items())),
             bool(include_W),
+            bool(factorized_v),
             head_tensor is not None,
             occupation_weights is not None,
             data.get("exchange_channel", "singlet"),

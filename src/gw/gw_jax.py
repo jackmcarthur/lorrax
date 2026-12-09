@@ -1128,8 +1128,9 @@ def _persist_screening(
         if qp_solver is not QPSolver.SELF_CONSISTENT:
             from .tangential_screening import release_coulomb_cache
             release_coulomb_cache()
-            from .restart_q_storage import take_pre_unfold
+            from .restart_q_storage import take_lr_channels, take_pre_unfold
             take_pre_unfold("W0_qmunu")
+            take_lr_channels()
             from .ppm_pipeline import release_cusolvermp_workspace
             release_cusolvermp_workspace(mesh_xy)
 
@@ -2235,7 +2236,7 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		        centroid_indices=centroid_indices,
 		        occupation_state=oneshot_occupation_state)
 		        if mode.is_pole_route and quad is not None else None))
-		del wfns, wfns_screening
+		del wfns, wfns_screening, oneshot_head_response
 		(
 		    static_head_terms) = _prepare_static_head(
 		    config, do_screened, head_resolver, meta, mode, qp_solver,
