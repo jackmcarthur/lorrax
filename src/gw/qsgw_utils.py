@@ -689,6 +689,12 @@ def static_sigma_diag_to_host(sigma_knn, mesh_xy: Mesh) -> np.ndarray:
                 NamedSharding(mesh_xy, P(None, None, "x", "y")))
             return np.asarray(gather_to_host(
                 _extract_diag_sharded_kernel(mesh_xy)(arr4)))[0]
+        if spec[0] is not None:
+            # k-sharded (e.g. P(('x', 'y'), None, None)): extract the bounded
+            # (nk, nb) diagonal locally along k, then gather only the diagonal
+            # (never gather the full (nk, nb, nb) operator).
+            return np.asarray(gather_to_host(
+                jnp.diagonal(arr, axis1=1, axis2=2)))
         shards = getattr(arr, "addressable_shards", None)
         if shards:
             host = np.asarray(shards[0].data)

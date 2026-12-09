@@ -1079,3 +1079,29 @@ def test_task5_in_memory_w0_lr_parity_and_cleanup_p4(tmp_path, monkeypatch, sys_
         assert got_mem["head_kernel"] == got_disk["head_kernel"]
         assert got_mem["sys_dim"] == got_disk["sys_dim"]
         np.testing.assert_allclose(np.asarray(got_mem2["Ft"]), np.asarray(got_disk["Ft"]), rtol=1e-13, atol=1e-13)
+
+
+def test_static_sigma_diag_to_host_k_sharded_p4():
+    """k-sharded (nk, nb, nb) operators (e.g. odd nb when nk % P == 0) must return
+    all nk diagonals, not just rank 0's local k shard."""
+    from gw.qsgw_utils import static_sigma_diag_to_host
+
+    mesh = _mesh4((2, 2))
+    rng = np.random.default_rng(23099)
+    raw = rng.standard_normal((12, 7, 7)) + 1j * rng.standard_normal((12, 7, 7))
+    ref = np.diagonal(raw, axis1=1, axis2=2)
+    for spec in [(("x", "y"), None, None), ("x", None, None), (None, None, None)]:
+        arr = jax.device_put(jnp.asarray(raw), NamedSharding(mesh, P(*spec)))
+        got = static_sigma_diag_to_host(arr, mesh)
+        assert got.shape == (12, 7), f"spec={spec}: got {got.shape}"
+        np.testing.assert_allclose(got, ref, atol=1e-14, rtol=0)
+
+    raw_even = rng.standard_normal((12, 8, 8)) + 1j * rng.standard_normal((12, 8, 8))
+    arr_xy = jax.device_put(jnp.asarray(raw_even), NamedSharding(mesh, P(None, "x", "y")))
+    np.testing.assert_allclose(
+        static_sigma_diag_to_host(arr_xy, mesh),
+        np.diagonal(raw_even, axis1=1, axis2=2),
+        atol=1e-14,
+        rtol=0,
+    )
+
