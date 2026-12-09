@@ -1727,43 +1727,47 @@ def _match_shifted_gvecs_table(
 
 @lru_cache(maxsize=16)
 def _lr_overlap_block_program(mesh_xy, *, conjugate_overlap: bool):
-    """Cached fixed-shape 2D-sharded block contraction for ``reconstruct_w0_lr_sidecar``.
+    """Cached fixed-shape 2D-sharded block contraction over ALL ``n_L`` channels.
 
-    Inputs (all fixed shapes -> 1 XLA compile per block size across all ``(k, q, a)``):
+    Scans over ``a in range(n_L)`` inside one compiled ``shard_map`` executable so
+    ``c1``/``c2``/``p1``/``p2`` stay resident on GPU across all ``n_L`` channels (9x
+    fewer Python/JAX dispatches on 2D slabs, zero per-channel H2D transfers).
+
+    Inputs (all fixed shapes -> 1 XLA compile per block size across all ``(k, q)``):
       ``c1``: ``(bm_pad, ns, ngkmax)`` at ``P('x', None, None)``
       ``c2``: ``(bn_pad, ns, ngkmax)`` at ``P('y', None, None)``
-      ``dst_idx``: ``(ngkmax,)`` int32 replicated gather indices into ``c2``
-      ``valid``: ``(ngkmax,)`` bool replicated match mask
+      ``dst_idx``: ``(n_L, ngkmax)`` int32 replicated gather indices into ``c2``
+      ``valid``: ``(n_L, ngkmax)`` bool replicated match mask
       ``p1``: ``(bm_pad, ns, mu_pad)`` at ``P(None, None, ('x', 'y'))``
       ``p2``: ``(bn_pad, ns, mu_pad)`` at ``P(None, None, ('x', 'y'))``
     Returns:
-      ``z_col``: ``(mu_pad,)`` at ``P(('x', 'y'),)``
+      ``z_cols``: ``(n_L, mu_pad)`` at ``P(None, ('x', 'y'))``
     """
     from jax import shard_map
 
     px = int(mesh_xy.shape["x"])
     py = int(mesh_xy.shape["y"])
-    out_sh = NamedSharding(mesh_xy, P(("x", "y")))
+    out_sh = NamedSharding(mesh_xy, P(None, ("x", "y")))
 
-    def _local(c1, c2, dst_idx, valid, p1, p2):
-        # Gather matched G-columns of c2 into c1's G-slot order and zero unmatched slots.
-        c2_aligned = jnp.where(valid[None, None, :], jnp.take(c2, dst_idx, axis=2), 0)
+    def _local(c1, c2, dst_idx_all, valid_all, p1, p2):
         bm_l, ns_l, ng = c1.shape
-        bn_l = c2_aligned.shape[0]
-        o_loc = jnp.matmul(
-            jnp.conj(c1).reshape(bm_l, ns_l * ng),
-            c2_aligned.reshape(bn_l, ns_l * ng).T,
-        )
-        # Gather tiny (bm, bn) overlap matrix across mesh (e.g. 256 x 512 = 2 MB).
-        o_m = jax.lax.all_gather(o_loc, "x", axis=0, tiled=True) if px > 1 else o_loc
-        o_full = jax.lax.all_gather(o_m, "y", axis=1, tiled=True) if py > 1 else o_m
-        if conjugate_overlap:
-            # RL term: sum_{m in L, n in R} conj(O_mn) * conj(p1[m]) * p2[n]
-            t_msu = jnp.einsum("mn,nsu->msu", jnp.conj(o_full), p2)
-            return jnp.einsum("msu,msu->u", jnp.conj(p1), t_msu)
-        # LR term: sum_{m in L, n in R} O_mn * p1[m] * conj(p2[n])
-        t_msu = jnp.einsum("mn,nsu->msu", o_full, jnp.conj(p2))
-        return jnp.einsum("msu,msu->u", p1, t_msu)
+        bn_l = c2.shape[0]
+        c1_mat = jnp.conj(c1).reshape(bm_l, ns_l * ng)
+        p1_eff = jnp.conj(p1) if conjugate_overlap else p1
+        p2_eff = p2 if conjugate_overlap else jnp.conj(p2)
+
+        def _body(_carry, dv):
+            dst_a, val_a = dv
+            c2_aligned = jnp.where(val_a[None, None, :], jnp.take(c2, dst_a, axis=2), 0)
+            o_loc = jnp.matmul(c1_mat, c2_aligned.reshape(bn_l, ns_l * ng).T)
+            o_m = jax.lax.all_gather(o_loc, "x", axis=0, tiled=True) if px > 1 else o_loc
+            o_full = jax.lax.all_gather(o_m, "y", axis=1, tiled=True) if py > 1 else o_m
+            o_eff = jnp.conj(o_full) if conjugate_overlap else o_full
+            t_msu = jnp.einsum("mn,nsu->msu", o_eff, p2_eff)
+            return None, jnp.einsum("msu,msu->u", p1_eff, t_msu)
+
+        _, z_cols = jax.lax.scan(_body, None, (dst_idx_all, valid_all))
+        return z_cols
 
     sm = shard_map(
         _local,
@@ -1776,7 +1780,7 @@ def _lr_overlap_block_program(mesh_xy, *, conjugate_overlap: bool):
             P(None, None, ("x", "y")),
             P(None, None, ("x", "y")),
         ),
-        out_specs=P(("x", "y")),
+        out_specs=P(None, ("x", "y")),
         check_vma=False,
     )
     return jax.jit(sm, out_shardings=out_sh)
@@ -1874,7 +1878,7 @@ def _project_lr_Z_distributed(
     l0, l1 = int(left_abs[0]), int(left_abs[1])
     r0, r1 = int(right_abs[0]), int(right_abs[1])
     complete_lr = (l0, l1) != (r0, r1)
-    # Bound BOTH WFN(G) chunk (<= 192/256 MiB/rank) AND unfolded psi chunk (<= 256 MiB/rank
+    # Bound BOTH WFN(G) chunk (<= 512 MiB/rank) AND unfolded psi chunk (<= 512 MiB/rank
     # at P(None, None, None, 'x') = 1/px), aligned to world = px*py so PHDF5 WfnLoader
     # reads at canonical P(None, ('x','y'), None, None) match unfolded psi band padding exactly.
     ngkmax = int(gvecs_full.shape[1])
@@ -1883,12 +1887,12 @@ def _project_lr_Z_distributed(
     mu_per_x = max(1, (mu_packed + px - 1) // px)
     per_band_wfn_x = max(1, 16 * ns_wfn * max(1, ngkmax))
     per_band_unf = max(1, 16 * nk * ns_wfn * mu_per_x)
-    max_bands_x = max(b_align, int((192 << 20) // per_band_wfn_x) * px)
-    max_bands_y = max(b_align, int((256 << 20) // per_band_wfn_x) * py)
-    max_bands_unf = max(b_align, int((256 << 20) // per_band_unf))
+    max_bands_x = max(b_align, int((512 << 20) // per_band_wfn_x) * px)
+    max_bands_y = max(b_align, int((512 << 20) // per_band_wfn_x) * py)
+    max_bands_unf = max(b_align, int((512 << 20) // per_band_unf))
     max_bands_x = max(b_align, (min(max_bands_x, max_bands_unf) // b_align) * b_align)
     max_bands_y = max(b_align, (min(max_bands_y, max_bands_unf) // b_align) * b_align)
-    bm_chunk = min(max(b_align, min(256, max_bands_x)), max(b_align, ((l1 - l0 + b_align - 1) // b_align) * b_align))
+    bm_chunk = min(max(b_align, min(512, max_bands_x)), max(b_align, ((l1 - l0 + b_align - 1) // b_align) * b_align))
     bn_chunk = min(max(b_align, min(512, max_bands_y)), max(b_align, ((r1 - r0 + b_align - 1) // b_align) * b_align))
 
     rep_sh = NamedSharding(mesh_xy, P())
@@ -1949,83 +1953,118 @@ def _project_lr_Z_distributed(
         c1_4d.delete()
         return c1_dev
 
+    sh_z_q = NamedSharding(mesh_xy, P(None, ("x", "y")))
     Z_acc = [
-        [jax.lax.with_sharding_constraint(jnp.zeros((mu_xy_pad,), dtype=jnp.complex128), sh_mu_xy)
-         for _ in range(n_L)]
+        jax.lax.with_sharding_constraint(jnp.zeros((n_L, mu_xy_pad), dtype=jnp.complex128), sh_z_q)
         for _ in range(n_q)
     ]
 
     prog_lr = _lr_overlap_block_program(mesh_xy, conjugate_overlap=False)
     prog_rl = _lr_overlap_block_program(mesh_xy, conjugate_overlap=True)
 
-    for n0, n1 in n_blocks:
+    # Precompute stacked (n_L, ngkmax) gather tables ONCE per (k_big, q_slot) with
+    # ONE O(N_G log N_G) sort per k_big instead of sorting inside the n_blocks loop.
+    def _build_stacked_tables_presorted(gv_src, gv_dst_sorted, dst_order, lo, span, shifts_nL):
+        nv1, nv2 = int(gv_src.shape[0]), int(gv_dst_sorted.size)
+        dst_arr = np.zeros((n_L, int(ngkmax)), dtype=np.int32)
+        val_arr = np.zeros((n_L, int(ngkmax)), dtype=bool)
+        if nv1 == 0 or nv2 == 0:
+            return dst_arr, val_arr, False
+        any_hit = False
+        for a in range(n_L):
+            target = gv_src + shifts_nL[a][None, :]
+            in_box = (target >= lo) & (target < lo + span)
+            ok_box = np.all(in_box, axis=1)
+            if not np.any(ok_box):
+                continue
+            key1 = ((target[:, 0] - lo) * span + (target[:, 1] - lo)) * span + (target[:, 2] - lo)
+            pos = np.searchsorted(gv_dst_sorted, key1)
+            in_bounds = ok_box & (pos < nv2)
+            valid_pos = np.where(in_bounds, pos, 0)
+            matched = in_bounds & (gv_dst_sorted[valid_pos] == key1)
+            src_idx = np.nonzero(matched)[0]
+            if src_idx.size > 0:
+                dst_arr[a, src_idx] = dst_order[valid_pos[src_idx]].astype(np.int32)
+                val_arr[a, src_idx] = True
+                any_hit = True
+        return dst_arr, val_arr, any_hit
+
+    lr_tables: dict[tuple[int, int], tuple[int, np.ndarray, np.ndarray, bool]] = {}
+    rl_tables: dict[tuple[int, int], tuple[int, np.ndarray, np.ndarray, bool]] = {}
+    for k_big in range(nk):
+        gv_big = gvecs_full[k_big, :int(ngk_full[k_big])]
+        if gv_big.shape[0] > 0:
+            lo_b = int(gv_big.min())
+            span_b = int(gv_big.max()) - lo_b + 1
+            key2 = ((gv_big[:, 0] - lo_b) * span_b + (gv_big[:, 1] - lo_b)) * span_b + (gv_big[:, 2] - lo_b)
+            ord_b = np.argsort(key2)
+            srt_b = key2[ord_b]
+        else:
+            lo_b, span_b = 0, 1
+            ord_b = np.empty((0,), dtype=np.int64)
+            srt_b = np.empty((0,), dtype=np.int64)
+        for q_slot in range(n_q):
+            q_int = q_int_all[q_slot]
+            q_vec = np.asarray(q_frac[q_slot], dtype=np.float64)
+            k1_int = (k_int[k_big] - q_int) % kg
+            k1 = k_lut[tuple(int(v) for v in k1_int)]
+            g_umk_lr = np.rint(kvecs_full[k1] + q_vec - kvecs_full[k_big]).astype(np.int64)
+            gv_k1 = gvecs_full[k1, :int(ngk_full[k1])]
+            shifts_lr = [g_umk_lr + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64) for a in range(n_L)]
+            d_lr, v_lr, h_lr = _build_stacked_tables_presorted(gv_k1, srt_b, ord_b, lo_b, span_b, shifts_lr)
+            lr_tables[(k_big, q_slot)] = (k1, d_lr, v_lr, h_lr)
+            if complete_lr:
+                k2_int = (k_int[k_big] + q_int) % kg
+                k2 = k_lut[tuple(int(v) for v in k2_int)]
+                g_umk_rl = np.rint(kvecs_full[k_big] + q_vec - kvecs_full[k2]).astype(np.int64)
+                gv_k2 = gvecs_full[k2, :int(ngk_full[k2])]
+                shifts_rl = [-(g_umk_rl + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64)) for a in range(n_L)]
+                d_rl, v_rl, h_rl = _build_stacked_tables_presorted(gv_k2, srt_b, ord_b, lo_b, span_b, shifts_rl)
+                rl_tables[(k_big, q_slot)] = (k2, d_rl, v_rl, h_rl)
+
+    for ni, (n0, n1) in enumerate(n_blocks):
         psi_R_allk = _unfold_band_chunk(n0, n1, b_align)
         for k_big in range(nk):
             c2_dev_4d = wfn.load(bands=(n0, n1), k=[k_big], sharding=sh_wfn)
             c2_dev = reshard_c2(c2_dev_4d)
             c2_dev_4d.delete()
             p2_k = psi_R_allk[k_big]
-            gv_big = gvecs_full[k_big, :int(ngk_full[k_big])]
 
             for q_slot in range(n_q):
-                q_int = q_int_all[q_slot]
-                q_vec = np.asarray(q_frac[q_slot], dtype=np.float64)
-
                 # --- (A) LR term: k1 = k_big - q (left), k2 = k_big (right) ---
-                k1_int = (k_int[k_big] - q_int) % kg
-                k1 = k_lut[tuple(int(v) for v in k1_int)]
-                g_umk_lr = np.rint(kvecs_full[k1] + q_vec - kvecs_full[k_big]).astype(np.int64)
-                gv_k1 = gvecs_full[k1, :int(ngk_full[k1])]
-                matches_lr = [
-                    _match_shifted_gvecs_table(
-                        gv_k1, gv_big, g_umk_lr + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64), ngkmax)
-                    for a in range(n_L)
-                ]
-
-                if any(has_hit for _, _, has_hit in matches_lr):
+                k1, dst_lr, val_lr, has_lr = lr_tables[(k_big, q_slot)]
+                if has_lr:
+                    dst_dev = device_put_process_local(dst_lr, rep_sh)
+                    val_dev = device_put_process_local(val_lr, rep_sh)
                     for mi in range(len(m_blocks)):
                         c1_dev = _get_c_l(k1, mi)
                         p1_k = restore_from_host(psi_L_spills[k1][mi])
-                        for a, (dst_tbl, valid_tbl, has_hit) in enumerate(matches_lr):
-                            if not has_hit:
-                                continue
-                            dst_dev = device_put_process_local(dst_tbl, rep_sh)
-                            val_dev = device_put_process_local(valid_tbl, rep_sh)
-                            z_inc = prog_lr(c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k)
-                            Z_acc[q_slot][a] = Z_acc[q_slot][a] + z_inc
-                            dst_dev.delete(); val_dev.delete(); z_inc.delete()
+                        z_inc = prog_lr(c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k)
+                        Z_acc[q_slot] = Z_acc[q_slot] + z_inc
+                        z_inc.delete()
                         c1_dev.delete(); p1_k.delete()
+                    dst_dev.delete(); val_dev.delete()
 
                 # --- (B) RL partner when L != R: k1 = k_big (right), k2 = k_big + q (left) ---
                 if complete_lr:
-                    k2_int = (k_int[k_big] + q_int) % kg
-                    k2 = k_lut[tuple(int(v) for v in k2_int)]
-                    g_umk_rl = np.rint(kvecs_full[k_big] + q_vec - kvecs_full[k2]).astype(np.int64)
-                    gv_k2 = gvecs_full[k2, :int(ngk_full[k2])]
-                    # We want gv_k2[ig] - shift == gv_big[dst[ig]], matching c1=c_L(k2) and c2=c_R(k_big).
-                    matches_rl = [
-                        _match_shifted_gvecs_table(
-                            gv_k2, gv_big, -(g_umk_rl + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64)), ngkmax)
-                        for a in range(n_L)
-                    ]
-
-                    if any(has_hit for _, _, has_hit in matches_rl):
+                    k2, dst_rl, val_rl, has_rl = rl_tables[(k_big, q_slot)]
+                    if has_rl:
+                        dst_dev = device_put_process_local(dst_rl, rep_sh)
+                        val_dev = device_put_process_local(val_rl, rep_sh)
                         for mi in range(len(m_blocks)):
                             c1_dev = _get_c_l(k2, mi)
                             p1_k = restore_from_host(psi_L_spills[k2][mi])
-                            for a, (dst_tbl, valid_tbl, has_hit) in enumerate(matches_rl):
-                                if not has_hit:
-                                    continue
-                                dst_dev = device_put_process_local(dst_tbl, rep_sh)
-                                val_dev = device_put_process_local(valid_tbl, rep_sh)
-                                z_inc = prog_rl(c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k)
-                                Z_acc[q_slot][a] = Z_acc[q_slot][a] + z_inc
-                                dst_dev.delete(); val_dev.delete(); z_inc.delete()
+                            z_inc = prog_rl(c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k)
+                            Z_acc[q_slot] = Z_acc[q_slot] + z_inc
+                            z_inc.delete()
                             c1_dev.delete(); p1_k.delete()
+                        dst_dev.delete(); val_dev.delete()
 
             c2_dev.delete()
             p2_k.delete()
         psi_R_allk.delete()
+        if process_rank() == 0 and (ni == 0 or (ni + 1) % max(1, len(n_blocks) // 5) == 0 or ni + 1 == len(n_blocks)):
+            log.info(f"  [downfold/w0_lr] bare LR projection block {ni + 1}/{len(n_blocks)} (bands [{n0}:{n1}))")
 
     if c_L_spills is not None:
         c_L_spills.clear()
@@ -2033,9 +2072,9 @@ def _project_lr_Z_distributed(
 
     Z_all = np.zeros((n_q, mu_packed, n_L), dtype=np.complex128)
     for q_slot in range(n_q):
-        for a in range(n_L):
-            Z_all[q_slot, :, a] = np.asarray(gather_to_host(Z_acc[q_slot][a]), dtype=np.complex128)[:mu_packed]
-            Z_acc[q_slot][a].delete()
+        z_host = np.asarray(gather_to_host(Z_acc[q_slot]), dtype=np.complex128)[:, :mu_packed]
+        Z_all[q_slot] = z_host.T
+        Z_acc[q_slot].delete()
     return Z_all
 
 
