@@ -1,52 +1,23 @@
 """``downfold`` — compress a finished GW calculation onto a smaller ISDF basis.
 
 Run a GW calculation ONCE with thousands of bands and a large centroid set,
-then do exciton bands and BSE work on a few-dozen-band subspace far more
-cheaply.  This driver is the step in between: it reads the large run's
-restart bundle, chooses a small centroid set against the bands you actually
-intend to consume, refits the wavefunction-at-centroid coefficients onto that
-smaller set, and writes a restart bundle in the SAME FORMAT at the smaller
-size — so every BSE consumer downstream is a drop-in with no code change and
-no flag.
+then run optical BSE (including ``kgrid_fine`` with ``w_head_densify = srlr``)
+and finite-Q exciton bands on the retained BSE window far more cheaply.
+This driver streams the parent restart bundle 1-q at a time natively on the
+parent's ``Q_ibz`` wedge, computes the overlap transfer
+``T_q = S_SS(q)^+ S_SL(q)`` onto either fresh BSE-window centroids
+(``mode = overlap``, default) or an orbit-closed parent subset
+(``mode = cur``), transports ``V_q``, ``W0_q``, ``G0``, covariant
+``head_wing_L/R``, ``W0_lr`` (enabling fine-grid ``srlr`` densification),
+and optional ``zeta_q.h5``, and stages a ready-to-run ``bse.in`` deck beside
+the child bundle.
 
-    python3 -m gw.downfold_cli -i downfold.in
+    python3 -m gw.downfold_cli -i downfold.in [--report-file downfold.out]
 
-It takes its OWN input file, not a GW deck.  The six things it needs to be
-told are where the parent calculation is, which bands must stay faithful, how
-small the answer should be, how much round-off amplification is authorised,
-and where to put the result; ``docs/downfold.md`` documents each key and
-``gw/downfold_config.py`` is the schema itself.  Pointing it at a
-``[cohsex]`` deck is refused by name, because a GW deck's hundred and forty
-keys would all look like inputs to a compression none of them bears on.
-
-WHAT IT PRINTS THAT YOU SHOULD READ
------------------------------------
-Three numbers, every run, and they are not interchangeable:
-
-* the EIGENVALUE rank of the retained window's Gram — how many independent
-  pair-density directions the window actually holds.  ``mu_small`` is
-  validated against this one, and the run REFUSES when you ask for more.
-* pivoted Cholesky's SELECTION certificate — a necessary but not sufficient
-  condition, which runs about three times the eigenvalue rank at the same
-  nominal tolerance.  A basis that passes the selection can still be two
-  thirds rank-deficient at the solve.
-* ``eps_W(q)``, the Pythagorean error bar — the relative error of the
-  downfolded observable on the retained window, computed exactly from
-  mu x mu traces, with no reference calculation anywhere.
-
-If you read only one, read the third — but read the next paragraph before
-you read it as an accuracy gate, because it is not one.
-
-NONE OF THOSE THREE IS AN ACCURACY GATE, so the run ends by printing the
-comparison that is.  ``mu_small = auto`` sizes by RANK: it is the ceiling
-the parent can represent, and on a parent that is not over-complete for the
-window it has produced eV-scale BSE errors with ``eps_W`` reading about one
-per cent and nothing refusing (``PIPELINE_HEALTH.md``, 2026-08-10 — 2.3449
-eV to 0.2579 eV on the standard si walk).  ``eps_W`` is a tripwire for a
-downfold that has gone badly wrong, not a promise about meV.  The honest
-instrument is solving the same BSE on the parent and on the small bundle and
-comparing the observable, and :func:`_print_validation_recipe` prints that
-command, with this run's own paths in it, at the end of every run.
+It takes its own ``[downfold]`` input file, not a GW ``[cohsex]`` deck.
+``docs/downfold.md`` documents the equations and workflow;
+``gw/downfold_config.py`` owns the schema; ``--print-schema`` prints every
+accepted key with its default without starting JAX.
 """
 from __future__ import annotations
 
@@ -54,25 +25,38 @@ import argparse
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The CLI.  Extracted from :func:`main` so a test can read its defaults.
+    """Build the JAX-free CLI parser (shared with ``runtime.cli_seam``).
 
-    Deliberately thin.  Everything physical lives in the input file — the
-    only flags here are the ones that describe the MACHINE (how many devices
-    to lay the mesh over) or ask the driver to describe itself.  A knob that
-    changes the answer belongs in the input file, where it is recorded
-    beside the run, not in a shell history nobody keeps.
+    Deliberately thin: every physical knob lives in the ``[downfold]`` input
+    file so it stays recorded beside the run.
     """
     p = argparse.ArgumentParser(
         allow_abbrev=False,
-        description="Downfold a GW restart bundle onto a smaller ISDF basis.")
-    p.add_argument("-i", "--input",
-                   help="the downfold input file (a [downfold] section)")
-    p.add_argument("--px", type=int, default=None,
-                   help="mesh rows; default = the run's square startup mesh")
-    p.add_argument("--py", type=int, default=None,
-                   help="mesh columns; must equal --px (square meshes only)")
-    p.add_argument("--print-schema", action="store_true",
-                   help="list every input-file key with its default and exit")
+        description="Downfold a GW restart bundle onto a smaller ISDF basis.",
+    )
+    p.add_argument(
+        "-i", "--input",
+        help="the downfold input file (a [downfold] section)",
+    )
+    p.add_argument(
+        "--report-file",
+        default="downfold.out",
+        help="human-readable calculation report (default: downfold.out; "
+             "relative paths resolve inside output_restart, or beside the "
+             "input file if output_restart is unset)",
+    )
+    p.add_argument(
+        "--px", type=int, default=None,
+        help="mesh rows; default = the run's square startup mesh",
+    )
+    p.add_argument(
+        "--py", type=int, default=None,
+        help="mesh columns; must equal --px (square meshes only)",
+    )
+    p.add_argument(
+        "--print-schema", action="store_true",
+        help="list every input-file key with its default and exit",
+    )
     return p
 
 
@@ -81,16 +65,16 @@ if __name__ == "__main__":
     from runtime.cli_seam import refuse_bad_argv
     refuse_bad_argv(build_parser())
 
-from runtime import initialize_communicator_stack
+from runtime import debug_print, initialize_communicator_stack  # noqa: E402
 
-import os                                                    # noqa: E402
+import configparser                                           # noqa: E402
+import os                                                     # noqa: E402
+from typing import TYPE_CHECKING                              # noqa: E402
 
-from common import timing                                    # noqa: E402
-from common.log import get_logger
+from common.log import get_logger                             # noqa: E402
+from runtime.run_session import RunSession                    # noqa: E402
 
 log = get_logger(__name__)
-
-from typing import TYPE_CHECKING  # noqa: E402
 
 RUNTIME = None
 _DEPS_LOADED = False
@@ -120,7 +104,7 @@ def _load_deps():
 def _ensure_runtime():
     global RUNTIME
     if RUNTIME is None:
-        RUNTIME = initialize_communicator_stack()
+        RUNTIME = initialize_communicator_stack(print_fn=debug_print)
     _load_deps()
     return RUNTIME
 
@@ -131,55 +115,31 @@ def __getattr__(name: str):
         return globals()[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+
 __all__ = ["build_parser", "main"]
 
 
-def _run_dir_of(h5_path: str) -> str:
-    """``<run>/tmp/isdf_tensors_<mu>.h5`` → ``<run>``; anything else → its dir.
-
-    The BSE drivers resolve their restart bundle from the directory holding
-    their INPUT FILE (``bse_io._find_restart_file`` globs ``tmp/`` first,
-    then the directory itself), so this is the directory a validation deck
-    has to sit in for each leg of the comparison.
-    """
-    d = os.path.dirname(os.path.abspath(h5_path))
-    return os.path.dirname(d) if os.path.basename(d) == "tmp" else d
-
-
-def _print_validation_recipe(result) -> None:
-    """The observable comparison, as one copy-pasteable line.
-
-    THIS IS THE ACCURACY INSTRUMENT.  Neither ``mu_small`` nor ``eps_W``
-    is one: ``mu_small = auto`` sizes by rank, and ``eps_W`` is a tripwire
-    that read about one per cent on a bundle whose lowest BSE eigenvalue
-    was wrong by 2.087 eV (``PIPELINE_HEALTH.md``, 2026-08-10).  A downfold
-    whose observable has not been compared against its parent's is
-    unvalidated, so the run that produced it ends by printing the command
-    that would validate it rather than leaving the reader to invent one.
-    """
-    parent = _run_dir_of(result.source_file)
-    small = _run_dir_of(result.output_file)
-    log.info("  VALIDATE THIS BUNDLE BEFORE YOU TRUST IT — solve the same "
-             "BSE on the parent and")
-    log.info("  on the small bundle and compare the lowest eigenvalue "
-             "against your accuracy bar")
-    log.info("  (production BSE work wants better than 1 meV).  Copy-paste, "
-             "after putting the SAME")
-    log.info("  BSE deck (number_val_bands_fine, number_cond_bands_fine, ...) "
-             "in both directories:")
-    log.info(f"    for d in {parent} {small}; do (cd \"$d\" && python3 -u -m "
-             f"bse.bse_jax -i cohsex.in 2>&1 | tail -40); done")
-    log.info("  The band counts are yours; if the strict band-degeneracy "
-             "guard refuses them it")
-    log.info("  names the counts that work — use those, on BOTH legs, or the "
-             "comparison is")
-    log.info("  measuring two different calculations.")
-    log.info("  If the two lowest eigenvalues do not agree to your bar, the "
-             "compression is too")
-    log.info("  aggressive for this parent — raise mu_small, or widen the "
-             "window, or build a")
-    log.info("  parent that is genuinely over-complete for it.  eps_W above "
-             "does NOT answer this.")
+def _resolve_report_path(input_file: str, report_file: str) -> str:
+    """Resolve ``--report-file``: absolute as given, else under ``output_restart`` (fallback: input dir)."""
+    if os.path.isabs(report_file):
+        return os.path.abspath(report_file)
+    input_abs = os.path.abspath(input_file)
+    input_dir = os.path.dirname(input_abs) or "."
+    cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
+    try:
+        with open(input_abs, "r", encoding="utf-8", errors="replace") as fh:
+            cp.read_string(fh.read())
+        if cp.has_section("downfold") and cp.has_option("downfold", "output_restart"):
+            out_raw = cp.get("downfold", "output_restart").strip()
+            if out_raw:
+                out_dir = (
+                    out_raw if os.path.isabs(out_raw)
+                    else os.path.normpath(os.path.join(input_dir, out_raw))
+                )
+                return os.path.join(out_dir, report_file)
+    except (OSError, configparser.Error):
+        pass
+    return os.path.join(input_dir, report_file)
 
 
 def _load_downfold_defaults_static() -> dict:
@@ -201,16 +161,29 @@ def _load_downfold_defaults_static() -> dict:
 
 
 def _print_schema() -> None:
-    defaults = (globals()["DOWNFOLD_DEFAULTS"]
-                if "DOWNFOLD_DEFAULTS" in globals()
-                else _load_downfold_defaults_static())
-    log.info("[downfold] input-file schema — section [downfold]")
+    """Print every ``[downfold]`` key and its default directly to stdout (JAX-free)."""
+    defaults = (
+        globals()["DOWNFOLD_DEFAULTS"]
+        if "DOWNFOLD_DEFAULTS" in globals()
+        else _load_downfold_defaults_static()
+    )
+    _required = frozenset({"source_restart", "output_restart"})
+    _retired = frozenset({"n_val", "n_cond"})
+    print("[downfold] input-file schema — section [downfold]")
     for key, default in defaults.items():
-        shown = ("<required, no default>" if default is None
-                 else ("<empty>" if default == "" else repr(default)))
-        log.info(f"  {key:<24} {shown}")
-    log.info("Every key is documented in gw/downfold_config.py and in "
-             "docs/downfold.md.  Unknown keys are REFUSED, not ignored.")
+        if key in _retired:
+            shown = "<retired>"
+        elif default is None:
+            shown = "<required, no default>" if key in _required else "<unset>"
+        elif default == "":
+            shown = "<empty>"
+        else:
+            shown = repr(default)
+        print(f"  {key:<24} {shown}")
+    print(
+        "Every key is documented in gw/downfold_config.py and in "
+        "docs/downfold.md.  Unknown keys are REFUSED, not ignored."
+    )
 
 
 def main(argv=None) -> int:
@@ -222,86 +195,95 @@ def main(argv=None) -> int:
         build_parser().error("-i/--input is required (a [downfold] file)")
 
     _ensure_runtime()
-    _pre_main = timing.process_elapsed_s()
-    timing.reset()
 
-    rank0 = process_rank() == 0
+    from common.memory_plan import build_downfold_memory_plan, device_memory_limits
+    from common.preprocessing_output import StageSequence
+    from common.report_blocks import Message
+    from gw.downfold_report import (
+        DOWNFOLD_STAGES,
+        DownfoldProductionReport,
+        downfold_file_rows,
+        peek_downfold_memory_inputs,
+    )
 
-    def print0(*a, **kw):
-        if rank0:
-            print(*a, **kw)
+    report_path = _resolve_report_path(args.input, args.report_file)
+    with RunSession(
+        RUNTIME,
+        "downfold",
+        DownfoldProductionReport,
+        report_path,
+        stages=DOWNFOLD_STAGES,
+    ) as run, StageSequence(5) as stages:
+        report = run.report
+        report.begin(input_file=args.input)
+        report.devices(mesh_role="basis axes X x Y")
 
-    if _pre_main is not None:
-        timing.record("downfold.imports_and_runtime", _pre_main)
+        cfg = DownfoldConfig.from_input_file(args.input, print_fn=report.legacy_print)
 
-    cfg = DownfoldConfig.from_input_file(args.input, print_fn=print0)
+        mesh = RUNTIME.mesh
+        if args.px is not None or args.py is not None:
+            if args.px is None or args.py is None:
+                build_parser().error("--px and --py must be given together")
+            mesh = RUNTIME.reshape(int(args.px), int(args.py), print_fn=report.legacy_print)
 
-    mesh = RUNTIME.mesh
-    if args.px is not None or args.py is not None:
-        if args.px is None or args.py is None:
-            build_parser().error("--px and --py must be given together")
-        mesh = RUNTIME.reshape(int(args.px), int(args.py), print_fn=print0)
+        # Pre-flight MEMORY PLAN + INPUT PARAMETERS on rank 0 (fast host-only HDF5 header read)
+        if process_rank() == 0:
+            preflight = peek_downfold_memory_inputs(cfg)
+            budget_b, limit_b, total_b, backend, _ = device_memory_limits(RUNTIME)
+            if float(cfg.memory_per_device_gb or 0.0) > 0.0:
+                budget_b = float(cfg.memory_per_device_gb) * 1e9
+                if limit_b <= 0.0:
+                    limit_b = budget_b
+                if total_b <= 0.0:
+                    total_b = limit_b
+            mesh_shape = (int(mesh.shape["x"]), int(mesh.shape["y"]))
+            plan = build_downfold_memory_plan(
+                mu_large=int(preflight["mu_large"]),
+                mu_small=int(preflight["mu_small"]),
+                nk_parent=int(preflight["nk_parent"]),
+                nk_tot=int(preflight["nk_tot"]),
+                nq_disk=int(preflight["nq_disk"]),
+                nb_window=int(preflight["nb_window"]),
+                nb_parent=int(preflight["nb_parent"]),
+                nspinor=int(preflight["nspinor"]),
+                mode=cfg.mode,
+                report_residual=bool(cfg.report_residual),
+                mesh_shape=mesh_shape,
+                budget_bytes=budget_b,
+                limit_bytes=limit_b,
+                total_bytes=total_b,
+                backend=backend,
+                linalg="auto",
+            )
+            report.memory_plan(plan)
+            report.input_parameters(cfg, preflight)
 
-    log.info("=" * 72)
-    log.info("LORRAX downfold — compress V and W onto a smaller ISDF basis")
-    log.info("=" * 72)
-    log.info(cfg.describe())
-    log.info(f"  mesh              {dict(mesh.shape)} on "
-           f"{RUNTIME.n_devices} device(s), {RUNTIME.process_count} "
-           f"process(es), {RUNTIME.device_kind}")
-    log.info("-" * 72)
+        # Imported HERE, after pre-flight validation & MEMORY PLAN, so bad inputs
+        # refuse before paying heavy kernel import cost.
+        from gw.downfold_run import run_downfold
 
-    # Imported HERE, after the banner, because importing the pipeline pulls
-    # in jax and every kernel behind it: a bad input file should be refused
-    # before that cost, not after it.
-    from gw.downfold_run import run_downfold
+        result = run_downfold(cfg, mesh, print_fn=report.legacy_print, stages=stages)
+        stages.end()
 
-    result = run_downfold(cfg, mesh, print_fn=print0)
+        report.downfold_results(cfg, result)
+        if getattr(result.selection, "requested_auto", False) and cfg.mode == "cur":
+            from gw.downfold import AUTO_HAZARD
 
-    log.info("-" * 72)
-    log.info(f"  downfolded  mu {result.mu_large} -> {result.mu_small}  "
-           f"over {result.n_q} q, band window "
-           f"[{cfg.band_range_left[0]}, {cfg.band_range_left[1]}) x "
-           f"[{cfg.band_range_right[0]}, {cfg.band_range_right[1]})")
-    log.info(f"  output      {result.output_file}")
-    if result.zeta_file:
-        log.info(f"  zeta        {result.zeta_file}  (transported to the small "
-               f"basis; bse.exciton_bands --vq-mode interp reads it)")
-    if result.centroid_file:
-        log.info(f"  centroids   {result.centroid_file}  (kept rows, for a "
-               f"fresh GW on the small basis)")
-    log.info("  point any BSE consumer at "
-           f"{os.path.dirname(os.path.dirname(result.output_file))} — the "
-           "bundle format is unchanged, so nothing downstream needs a flag.")
-    if not result.parent_centroid_file:
-        log.info("  NOTE: no parent centroid table was resolved, so "
-               "bse.exciton_bands cannot open this bundle — its htransform "
-               "leg refits psi in the PARENT ISDF basis and needs those "
-               "coordinates.  Set parent_centroids_file and re-run.")
-    log.info("-" * 72)
-    _print_validation_recipe(result)
-    if getattr(result.selection, "requested_auto", False):
-        # Repeated at the END as well as at selection time: the selection
-        # banner is thousands of log lines back by now, and this is the
-        # last thing a user reads before they go and use the bundle.
-        from gw.downfold import AUTO_HAZARD
-
-        log.info("-" * 72)
-        log.info("  THIS RUN USED mu_small = auto, so it was sized by RANK and "
-               "not by accuracy:")
-        log.info(f"  {AUTO_HAZARD}.")
-        log.info("  The comparison above is the only accuracy evidence this "
-               "run can offer.")
-    if rank0:
-        timing.report(print_fn=print, title="--- downfold timing (s) ---")
-    barrier("downfold.outputs_written")
+            report.warn(
+                Message(
+                    "WARNING",
+                    "downfold_auto_rank_ceiling",
+                    "mu_small = auto in cur mode sized this run by rank, not accuracy",
+                    lines=(AUTO_HAZARD,),
+                    fix="validate parent vs child BSE eigenvalues and raise mu_small if needed",
+                    stage="Small ISDF basis",
+                )
+            )
+        barrier("downfold.outputs_written")
+        run.complete(files=downfold_file_rows(cfg, result))
     return 0
 
 
 if __name__ == "__main__":
-    from runtime import finalize_process
-
-    _rc = main()
-    if RUNTIME is not None:
-        finalize_process(_rc)
-    raise SystemExit(_rc)
+    from runtime import run_main_and_finalize
+    run_main_and_finalize(main)

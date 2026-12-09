@@ -481,8 +481,14 @@ or `gamma` at a reciprocal-lattice point, where the production $q = 0$ tile is u
 | `--a-band` | top band | band whose bandwidth sets $a$ in $f$ (§3) |
 | `--w-coarse-grid` | unset | sample W on a coarse sub-grid and trigonometrically interpolate it to the BSE grid with the srlr long-range model fitted on the sub-grid (the restart's `W0_lr` decimated to it); the model is the deck key `w_head_densify`, whose only value is `srlr` |
 
-A downfolded GW bundle ([downfold](../downfold.md)) works here too: the driver
-takes the parent centroid table from the bundle's provenance.
+A downfolded GW bundle ([downfold](../downfold.md)) works here too, including
+`kgrid_fine` and `--w-coarse-grid` when the bundle carries transported `W0_lr`
+(standard output of `gw.downfold_cli`; a downfolded bundle lacking `W0_lr`
+refuses `srlr` with `GATE srlr_downfold`): the driver reads the self-contained
+$N_{\mu_S}$-row child centroid table (`centroids_file` in the staged `bse.in`
+or `downfold_provenance["centroids_file"]`, verified against
+`centroids_charge_md5`) directly, falling back to the parent table plus
+`keep_idx` only for legacy subset-CUR bundles without a child table.
 
 ## 8. htransform flags and keys
 

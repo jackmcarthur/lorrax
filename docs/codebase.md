@@ -77,7 +77,8 @@ rest of `runtime` is L3.
 | `downfold.py` | Builds and applies reduced interaction bases. |
 | `downfold_cli.py` | Command-line entry point for interaction downfolding. |
 | `downfold_config.py` | Parses and validates downfold configuration. |
-| `downfold_run.py` | Orchestrates a downfold calculation. |
+| `downfold_report.py` | Rank-zero 92-column report and host-only preflight for downfolding. |
+| `downfold_run.py` | Orchestrates the 1-q Q_ibz streaming downfold pipeline and W0_lr backfill. |
 | `dynamic_sigma.py` | Post-processes frequency-dependent self-energy data. |
 | `efermi.py` | Resolves occupations and Fermi levels. |
 | `epsmat_cli.py` | Driver: BerkeleyGW `eps0mat.h5` / `epsmat.h5` from a bundle's static W (`mode = export`), or BerkeleyGW's ε⁻¹ projected on the bundle's ζ (`mode = project`); `python -m gw.epsmat_cli`. |

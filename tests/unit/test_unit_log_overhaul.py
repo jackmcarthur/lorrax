@@ -317,7 +317,7 @@ def test_bse_htransform_dipole_smoke_and_width(tmp_path):
 
 
 def test_universal_memory_plan_decimal_gb_and_oom_warnings():
-    """All 7 driver MEMORY PLAN builders use decimal GB, honor 3 GiB threshold, and warn on OOM."""
+    """All 8 driver MEMORY PLAN builders use decimal GB, honor 3 GiB threshold, and warn on OOM."""
     from common import memory_plan as mp
 
     rt = types.SimpleNamespace(facts={
@@ -361,6 +361,12 @@ def test_universal_memory_plan_decimal_gb_and_oom_warnings():
             nk_full=16, nk_irr=6, nb_head=100, nspinor=2, ngkmax=2000,
             with_finite_q=True, with_parallel_transport=True, mesh_shape=(2, 2),
             budget_bytes=31.47e9, limit_bytes=35.0e9, backend="GPU",
+        ),
+        mp.build_downfold_memory_plan(
+            mu_large=4000, mu_small=600, nk_parent=6, nk_tot=16, nq_disk=6,
+            nb_window=16, nb_parent=200, nspinor=2, mode="overlap",
+            report_residual=False, mesh_shape=(2, 2),
+            budget_bytes=31.47e9, limit_bytes=35.0e9, total_bytes=42.4e9, backend="GPU",
         ),
     ]
     for plan in plans:
@@ -538,6 +544,10 @@ def test_pass2_manual_accoutrements_memory_and_subspace_contracts():
         mp.build_dipole_memory_plan(nk_full=64, nk_irr=10, nb_head=200, nspinor=2, ngkmax=10000,
                                     with_parallel_transport=True, nb_pt=100,
                                     mesh_shape=(2, 2), budget_bytes=31.47e9),
+        mp.build_downfold_memory_plan(mu_large=8000, mu_small=1200, nk_parent=10, nk_tot=64,
+                                      nq_disk=10, nb_window=20, nb_parent=200, nspinor=2,
+                                      mode="overlap", report_residual=True,
+                                      mesh_shape=(2, 2), budget_bytes=31.47e9),
     ]
     for plan in plans:
         lines = mp.memory_plan_lines(plan, verbose=False)

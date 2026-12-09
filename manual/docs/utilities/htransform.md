@@ -133,7 +133,7 @@ The input file. Relative output paths resolve beside it.
 ### `centroids_file` {: .kw data-type="path" data-default="required" }
 Centroid table $\br_\mu$ at which $Q_\alpha$ and $\psi_{n\bk_{\mathrm{fi}}}$ are evaluated.
 
-Always read; the basis is selected without it. On a downfolded restart the BSE drivers substitute the parent's table. A refined table (a `centroid lattice` line) is read on its lattice: the wavefunctions are sampled at its points by a direct sum over the plane waves.
+Always read; the basis is selected without it. On a downfolded restart the BSE drivers read the self-contained $N_{\mu_S}$-row child centroid table (`centroids_file` or `downfold_provenance["centroids_file"]`), falling back to the parent table plus `keep_idx` only for legacy subset-CUR bundles. A refined table (a `centroid lattice` line) is read on its lattice: the wavefunctions are sampled at its points by a direct sum over the plane waves.
 {: .kw-details }
 
 **Band window and basis**

@@ -1,4 +1,4 @@
-"""Universal top-of-log MEMORY PLAN estimators & renderers for all 7 LORRAX drivers.
+"""Universal top-of-log MEMORY PLAN estimators & renderers for all 8 LORRAX drivers.
 
 Pure analytic byte estimators — zero XLA compiles, zero collectives, decimal GB
 (``1e9`` B) everywhere to match ``RESOURCES``, ``TIMING``, ``lxkit.memory``, and
@@ -81,7 +81,7 @@ class RouteEstimate:
 
 @dataclass(frozen=True)
 class MemoryPlan:
-    """Top-of-log per-device memory estimate shared across all 7 LORRAX drivers."""
+    """Top-of-log per-device memory estimate shared across all 8 LORRAX drivers."""
 
     driver: str
     budget_bytes: float
@@ -1286,6 +1286,109 @@ def build_dipole_memory_plan(
     )
 
 
+def build_downfold_memory_plan(
+    *,
+    mu_large: int,
+    mu_small: int,
+    nk_parent: int,
+    nk_tot: int,
+    nq_disk: int,
+    nb_window: int,
+    nb_parent: int,
+    nspinor: int,
+    mode: str = "overlap",
+    report_residual: bool = False,
+    mesh_shape: tuple[int, int] = (1, 1),
+    budget_bytes: float = 0.0,
+    limit_bytes: float = 0.0,
+    total_bytes: float = 0.0,
+    backend: str = "CPU",
+    linalg: str = "auto",
+) -> MemoryPlan:
+    """Build the universal ``downfold`` :class:`MemoryPlan` (1-q ``Q_ibz`` 2D-sharded)."""
+    del nk_tot  # 1-q streaming reads raw-parent psi and nq_disk Q_ibz faces only
+    px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
+    ranks = px * py
+    c128 = 16.0
+    mu_l = max(1, int(mu_large))
+    mu_s = max(1, int(mu_small))
+    nk_p = max(1, int(nk_parent))
+    nq = max(1, int(nq_disk))
+    nb_win = max(1, int(nb_window))
+    nb_par = max(1, int(nb_parent))
+    ns = max(1, int(nspinor))
+    is_cur = str(mode or "overlap").strip().lower() == "cur"
+    need_res = bool(report_residual)
+    strip_bytes = float(64 << 20)
+    tile = _tile_bytes_default()
+
+    def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
+        m_ll = c128 * mu_l * mu_l / p
+        m_sl = c128 * mu_s * mu_l / p
+        m_ss = c128 * mu_s * mu_s / p
+
+        psi_l_one = c128 * nk_p * nb_win * ns * mu_l / p
+        psi_s_one = c128 * nk_p * nb_win * ns * mu_s / p
+        # Live fit-window wavefunctions: nmu (+ mun when S_LL needed) on L, nmu+mun on S.
+        psi_live = (2.0 if (is_cur or need_res) else 1.0) * psi_l_one + 2.0 * psi_s_one
+
+        # 1. Fit-window psi & small basis selection/sampling.
+        if is_cur:
+            # 1-q S_LL(q=0) for orbit-closed CUR selection alongside fit-window psi.
+            s1 = psi_live + m_ll
+            s1_lbl = "psi_win + 1-q S_LL(q=0)/P"
+        else:
+            # Fresh psi_S sampling chunk min(256, nb_parent) alongside fit-window psi.
+            psi_s_chunk = c128 * min(256, nb_par) * nk_p * ns * mu_s / p
+            s1 = psi_live + psi_s_chunk
+            s1_lbl = "psi_win + fresh psi_S chunk/P"
+
+        # 2. 1-q Gram & transfer T_q = S_SS^+ S_SL (S_SS + S_SL + T_q + eigh(S_SS) + live psi).
+        s2 = m_ss + m_sl + m_sl + 3.0 * m_ss + psi_live
+        s2_lbl = "1-q S_SS + S_SL + T_q + eigh"
+
+        # 3. 1-q Congruence & I/O (A_L_q + 64 MiB strip + T_q + SUMMA temp + A_S_q + optional S_LL_q).
+        io_strip = min(strip_bytes, m_ll)
+        summa_panel = min(tile, m_ll)
+        res_extra = (2.0 * m_ll) if need_res else 0.0
+        s3 = m_ll + io_strip + m_sl + m_sl + m_ss + m_ss + summa_panel + psi_live + res_extra
+        s3_lbl = (
+            f"1-q A_L+S_LL+T_q+A_S ({nq} q)"
+            if need_res
+            else f"1-q A_L+T_q+SUMMA+A_S ({nq} q)"
+        )
+
+        return (
+            StageEstimate("1. Fit psi & small basis", s1, "O(1)", s1_lbl),
+            StageEstimate("2. 1-q Gram & transfer", s2, "O(1)", s2_lbl),
+            StageEstimate("3. 1-q Congruence & I/O", s3, "O(1)", s3_lbl),
+        )
+
+    stages = _stages_for_p(ranks)
+    min_p = (
+        find_min_square_p(
+            lambda p: max(s.peak_bytes for s in _stages_for_p(p)),
+            budget_bytes,
+            current_p=ranks,
+            allow_smaller=True,
+        )
+        if budget_bytes > 0.0
+        else None
+    )
+    return MemoryPlan(
+        driver="downfold",
+        budget_bytes=float(budget_bytes),
+        limit_bytes=float(limit_bytes or budget_bytes),
+        total_bytes=float(total_bytes or limit_bytes or budget_bytes),
+        mesh_shape=(px, py),
+        backend=str(backend).upper(),
+        linalg=str(linalg),
+        stages=stages,
+        min_square_p=min_p,
+        tile_bytes=tile,
+    )
+
+
 __all__ = [
     "DEFAULT_SINGLE_DIST_BYTES",
     "DEFAULT_TILE_BYTES",
@@ -1295,6 +1398,7 @@ __all__ = [
     "StageEstimate",
     "build_bse_memory_plan",
     "build_dipole_memory_plan",
+    "build_downfold_memory_plan",
     "build_exciton_bands_memory_plan",
     "build_gw_memory_plan",
     "build_htransform_memory_plan",

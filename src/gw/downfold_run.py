@@ -37,7 +37,7 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common import timing
 from common.collectives import barrier, device_put_process_local, gather_to_host, process_rank, rank0_transaction
-from common.log import get_logger
+from common.log import get_logger, message
 from file_io.commit_state import open_h5_settled, set_commit_state
 from file_io.restart_bundle import (
     _psi_nmu_to_mun_program,
@@ -113,6 +113,29 @@ class DownfoldResult:
     wrote_w0_lr: bool = False
     wrote_head_wings: bool = False
     q_storage: str = "ibz"
+    kappa_per_q: np.ndarray = field(default_factory=lambda: np.empty((0,), dtype=np.float64))
+    window_left: tuple[int, int] = (0, 0)
+    window_right: tuple[int, int] = (0, 0)
+    n_occ: int = 0
+    nk_tot: int = 0
+    nk_parent: int = 0
+    kgrid: tuple[int, int, int] = (1, 1, 1)
+    w0_lr_source: str = ""
+    wfn_file: str = ""
+    parent_input_file: str = ""
+
+
+class _NoStages:
+    """No-op stand-in when :func:`run_downfold` runs without a CLI ``StageSequence``."""
+
+    def begin(self, *args, **kwargs) -> None:
+        pass
+
+    def result(self, text: str) -> None:
+        pass
+
+    def end(self) -> None:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -660,9 +683,10 @@ def _resolve_parent_centroid_path(cfg, src, mu_L, geom, out_tmp_dir, parent_gw_c
     )
 
 
-def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
+def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult:
     """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'overlap'`` and ``mode = 'cur'``."""
     from common.centroid_basis import PackedCentroidBasis
+    from common.preprocessing_output import stage_row
     from common.psi_G_store import load_parent_psi_G
     from file_io.centroids import load_centroid_basis, rows_to_frac, write_centroid_file
     from file_io.isdf_header import IsdfHeader, mark_zeta_done, write_isdf_header
@@ -698,6 +722,10 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
     )
     from wfn_loader import WfnLoader
 
+    has_stages = stages is not None
+    stg = stages if has_stages else _NoStages()
+    emit_row = stage_row if has_stages else (lambda _lbl, _val: None)
+
     if float(getattr(cfg, "memory_per_device_gb", 0.0) or 0.0) > 0.0:
         from lxkit import memory
         memory.set_budget(int(float(cfg.memory_per_device_gb) * (1 << 30)))
@@ -713,6 +741,7 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
     barrier("downfold.mkdir")
 
     # ---- Stage 1: rank-0 metadata & symmetry authentication --------------
+    stg.begin(1, "Parent metadata & symmetry", name="downfold.stage_meta")
     with timing.section("downfold.load_meta", announce=True, label="parent bundle metadata"):
         geom = read_downfold_geometry(src, mesh=mesh_xy)
         mu_L = int(geom["n_rmu_logical"])
@@ -790,8 +819,16 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
                 "authenticated WFN symmetry plan; want: matching raw-parent k rows; "
                 "why: raw-parent gauge would be corrupted; fix: verify parent_input_file matches source_restart."
             )
+        emit_row(
+            "parent bundle",
+            f"mu_L={mu_L}, {n_q_disk} q ({'Q_ibz' if is_parent_ibz else 'full_bz'} of {nk_tot}), "
+            f"kgrid={kgrid[0]}x{kgrid[1]}x{kgrid[2]}",
+        )
+        emit_row("fit window", f"{window.describe()} (n_occ={n_occ}, nb={nb_parent}, ns={ns})")
+        stg.result(f"parent mu_L={mu_L}, {n_q_disk} q ({'Q_ibz' if is_parent_ibz else 'full_bz'})")
 
         # ---- Stage 2: Read ONLY the BSE fit-window slice of parent psi ---
+        stg.begin(2, "Fit-window wavefunctions", name="downfold.stage_psi_win")
         with timing.section("downfold.load_psi_win", announce=True, label="parent fit-window psi slice"):
             psi_L_nmu_win_canon = read_raw_parent_psi_slice(
                 src, mesh_xy, band_range=(b_lo, b_hi), mu_pad=mu_L_pad)
@@ -802,8 +839,10 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
                 _psi_nmu_to_mun_program(mesh_xy, P(None, None, "x", "y"))(psi_L_nmu_win)
                 if need_sll else None
             )
+        stg.result(f"loaded bands [{b_lo}:{b_hi}) on {nk_parent} parent k (mu_L={mu_L})")
 
         # ---- Stage 3: Select / load / generate small basis R^S -----------
+        stg.begin(3, "Small ISDF basis selection", name="downfold.stage_small_basis")
         psi_S_nmu_all_canon = None
         if mode == "overlap":
             with timing.section("downfold.select_overlap", announce=True, label="fresh small centroids"):
@@ -955,7 +994,15 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
             )
             store_child_wedge = True
 
-        # ---- Stage 5: Optional W0_lr & zeta_q.h5 sources -----------------
+        emit_row(
+            "small basis",
+            f"mu_S={mu_S} ({mode}, {'orbit-closed Q_ibz' if store_child_wedge else 'full_bz'})",
+        )
+        stg.result(f"mu_S={mu_S} ({mode}, {'Q_ibz' if store_child_wedge else 'full_bz'})")
+
+        # ---- Stage 4: 1-q Q_ibz overlap transfer & projection ------------
+        stg.begin(4, "1-q Q_ibz overlap transfer & projection", name="downfold.stage_transfer")
+        # Optional W0_lr & zeta_q.h5 sources
         lr_src_path = str(getattr(cfg, "w0_lr_file", "") or "").strip()
         if not lr_src_path and geom.get("has_w0_lr"):
             lr_src_path = src
@@ -1351,9 +1398,13 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
         record_kept_rank(sel, reports[0])
         if rank_per_q.size > 1 and int(rank_per_q.max() - rank_per_q.min()) > 0:
             log.warning(
-                f"  [downfold/solve] retained rank varies across q: "
-                f"min={int(rank_per_q.min())}, max={int(rank_per_q.max())} "
-                f"(rcond={cfg.downfold_rcond:g})"
+                f"retained rank varies across q ({int(rank_per_q.min())}..{int(rank_per_q.max())})",
+                extra=message(
+                    "downfold_rank_varies_across_q",
+                    found=("retained rank", f"min {int(rank_per_q.min())}, max {int(rank_per_q.max())} (rcond={cfg.downfold_rcond:g})"),
+                    needs="uniform retained rank across q for smooth Wigner-Seitz srlr interpolation",
+                    fix="raise mu_small or adjust downfold_rcond if fine-grid srlr degrades",
+                ),
             )
 
         if cfg.report_residual:
@@ -1389,6 +1440,19 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
             _gate_g0_against_zeta(g0_from_zeta, g0_S_host, print_fn)
         barrier("downfold.zeta_done")
 
+        emit_row(
+            "projected",
+            f"{len(geom['present'])} tensors over {n_q_disk} q "
+            f"(W0_lr={'yes' if lr_meta is not None else 'no'}, "
+            f"wings={'yes' if (head_wing_L_S is not None and head_wing_R_S is not None) else 'no'})",
+        )
+        stg.result(
+            f"{len(geom['present'])} tensors over {n_q_disk} q "
+            f"(rank {int(rank_per_q.min())}..{int(rank_per_q.max())})"
+        )
+
+        # ---- Stage 5: Child bundle, provenance & BSE deck ----------------
+        stg.begin(5, "Child bundle, provenance & BSE deck", name="downfold.stage_finalize")
         # Write child centroid file & compute centroids_charge_md5 directly (no zeta_q.h5 needed!)
         child_cent_file = os.path.join(tmp_dir, f"centroids_frac_{mu_S}_downfold.txt")
         child_md5 = _centroid_table_md5(indices_S, lattice_S, fft_grid)
@@ -1504,11 +1568,17 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
 
         rank0_transaction(out_file, stage="downfold.finalize", write=_finalize_child_bundle)
 
-        # ---- Stage 8: Auto-stage ready-to-run bse.in ---------------------
+        # Auto-stage ready-to-run bse.in
         bse_deck_path = ""
         if bool(getattr(cfg, "write_bse_deck", True)):
             bse_deck_path = stage_bse_deck(
                 parent_input, out_dir, child_cent_file, window=window, n_occ=n_occ)
+
+        stg.result(
+            f"wrote {os.path.basename(out_file)}"
+            + (f" + {os.path.basename(bse_deck_path)}" if bse_deck_path else "")
+        )
+        stg.end()
 
         log.info(
             f"  [downfold] wrote {out_file} (mode={mode}, mu {mu_L} -> {mu_S}, "
@@ -1536,6 +1606,16 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
             wrote_w0_lr=(lr_meta is not None),
             wrote_head_wings=(head_wing_L_S is not None and head_wing_R_S is not None),
             q_storage=("ibz" if store_child_wedge else "full_bz"),
+            kappa_per_q=kappa_per_q,
+            window_left=tuple(window.left),
+            window_right=tuple(window.right),
+            n_occ=n_occ,
+            nk_tot=nk_tot,
+            nk_parent=nk_parent,
+            kgrid=kgrid,
+            w0_lr_source=(os.path.abspath(lr_src_path) if lr_meta is not None else ""),
+            wfn_file=os.path.abspath(parent_gw_cfg.paths.wfn_file),
+            parent_input_file=os.path.abspath(parent_input),
         )
     finally:
         if hasattr(wfn, "close"):

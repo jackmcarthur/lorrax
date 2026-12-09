@@ -264,7 +264,7 @@ $$
 W^{\mathrm{fine}}_\bq = T\big[W - w\,\mathrm{LR}_m\big]_\bq + w(|\bq|)\,\mathrm{LR}_m(\bq) \tag{4.3}
 $$
 
-$\Gamma$ lies on both grids and keeps the exact head $w^{\mathrm{head}}$ of the file. On equal grids the native $W$ is used unchanged. A downfolded ISDF tensor file stops the run (`GATE srlr_downfold`), because `W0_lr` belongs to the native centroid set.
+$\Gamma$ lies on both grids and keeps the exact head $w^{\mathrm{head}}$ of the file. On equal grids the native $W$ is used unchanged. A downfolded ISDF tensor file carrying transported `W0_lr` matching $N_{\mu_S}$ works natively; one without `W0_lr` stops the run (`GATE srlr_downfold`).
 
 ### <span class="n">4.4</span> Fine BSE grid with `kgrid_fine` {: #w-fine }
 

@@ -99,7 +99,7 @@ The stored $V_\bq$ of the exchange stays on the GW grid. A nonzero `kgrid_fine_s
 ### `--w-coarse-grid` {: .kw data-type="str" data-default="none" }
 `NX,NY,NZ`: sample $W$ on this sub-grid of the BSE grid and interpolate it back for the direct term.
 
-Each axis must divide the BSE grid. On the BSE grid itself it changes nothing. An ISDF tensor file made by [downfold](../../utilities/downfold.md) is not accepted.
+Each axis must divide the BSE grid. On the BSE grid itself it changes nothing. An ISDF tensor file made by [downfold](../../utilities/downfold.md) works when it carries transported `W0_lr` matching $N_{\mu_S}$; a downfolded file lacking `W0_lr` refuses (`GATE srlr_downfold`).
 {: .kw-details }
 
 ## Full BSE {: #full }

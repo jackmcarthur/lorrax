@@ -284,13 +284,20 @@ memory, rules and refusals: [dev note](dev/cd_frequency_integration.md).
 
 ## downfold — `gw.downfold_cli`
 
-Compresses a finished GW restart onto $\mu_S$ of its $\mu_L$ centroids for the
-retained BSE band window and writes a restart bundle in the unchanged format,
-which both BSE drivers read unmodified. Invoke:
-`python3 -u -m gw.downfold_cli -i downfold.in`.
-[The downfold page](downfold.md) owns the equations, the procedure, the
-outputs and the refusals; the `[downfold]` keys are in the
-[input reference](input_reference.md#downfold-the-downfold-input-file).
+Compresses a finished GW restart onto a compact BSE-window ISDF basis ($\mu_L \to \mu_S$)
+using a 1-$q$ $Q_{\mathrm{ibz}}$ 2D-sharded streaming overlap transfer (`mode = overlap`,
+default — fresh orbit-closed BSE-window centroids without forming $S_{LL}$; or
+`mode = cur` for an orbit-closed parent subset). Preserves native $Q_{\mathrm{ibz}}$
+storage, transports `W0_lr` (enabling `kgrid_fine` with `w_head_densify = srlr`),
+covariant head wings, and optional `zeta_q.h5`, stamps the child's retained window as
+`zeta_fit_windows`, writes a self-contained child centroid table, stages a ready-to-run
+`bse.in` deck, and writes a 92-column `downfold.out` report (`--report-file`) with
+pre-flight `MEMORY PLAN`. Invoke:
+`python3 -u -m gw.downfold_cli -i downfold.in [--report-file downfold.out]`
+(`--print-schema` lists every `[downfold]` key without starting JAX).
+[The downfold page](downfold.md) owns the equations, the 1-$q$ $Q_{\mathrm{ibz}}$
+architecture, the validation procedure, the outputs and the refusals; the `[downfold]`
+keys are in the [input reference](input_reference.md#downfold-the-downfold-input-file).
 
 ## epsmat — `gw.epsmat_cli`
 

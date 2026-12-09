@@ -1,0 +1,316 @@
+"""Unit tests for ``build_downfold_memory_plan``, ``gw.downfold_cli``, and ``downfold.out``."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+
+# Import runtime before numpy/jax/h5py (tools/lint/test_runtime_first.py).
+import runtime  # noqa: F401
+import jax
+import numpy as np
+import pytest
+from jax.sharding import Mesh
+
+from common import memory_plan as mp
+from common import report_blocks as blocks
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_FIXTURE_NA = _REPO_ROOT / "tests" / "hsuite" / "fixture_na"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _xla_kconv_on_ffiless_cpu():
+    """Use native FFI when built, else ``ffi.fft.xla_reference()`` on FFI-less CPU."""
+    from ffi import fft as ffi_fft
+    try:
+        from ffi.loader import load_ffi
+        load_ffi("cpu")
+        has_host_ffi = True
+    except Exception:
+        has_host_ffi = False
+    if has_host_ffi:
+        yield
+    else:
+        with ffi_fft.xla_reference():
+            yield
+
+
+# ---------------------------------------------------------------------------
+# 1. build_downfold_memory_plan
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["overlap", "cur"])
+@pytest.mark.parametrize("report_residual", [False, True])
+def test_build_downfold_memory_plan_scaling_and_formatting(mode, report_residual):
+    """Downfold MEMORY PLAN scales monotonically with P and stays <= 92 cols."""
+    kw = dict(
+        mu_large=8000, mu_small=1200, nk_parent=6, nk_tot=16, nq_disk=6,
+        nb_window=24, nb_parent=256, nspinor=2,
+        mode=mode, report_residual=report_residual,
+        budget_bytes=31.47e9, limit_bytes=35.0e9, total_bytes=42.4e9,
+        backend="CUDA", linalg="auto",
+    )
+    p1 = mp.build_downfold_memory_plan(mesh_shape=(1, 1), **kw)
+    p4 = mp.build_downfold_memory_plan(mesh_shape=(2, 2), **kw)
+    p16 = mp.build_downfold_memory_plan(mesh_shape=(4, 4), **kw)
+
+    assert p1.driver == "downfold"
+    assert len(p1.stages) == 3
+    assert p16.peak_bytes < p4.peak_bytes < p1.peak_bytes
+    for idx in range(3):
+        assert p16.stages[idx].peak_bytes < p4.stages[idx].peak_bytes < p1.stages[idx].peak_bytes
+    assert p1.min_square_p is not None and p1.min_square_p >= 1
+    assert p16.min_square_p == p1.min_square_p
+
+    for plan in (p1, p4, p16):
+        lines_def = mp.memory_plan_lines(plan, verbose=False)
+        assert 3 <= len(lines_def) <= 15
+        assert all(len(ln) <= blocks.WIDTH for ln in lines_def)
+        assert all("GiB" not in ln for ln in lines_def)
+        assert all("O(1)" not in ln for ln in lines_def)
+        lines_v = mp.memory_plan_lines(plan, verbose=True)
+        assert all(len(ln) <= blocks.WIDTH for ln in lines_v)
+
+
+def test_build_downfold_memory_plan_mos2_8x8_and_mode_ordering():
+    """MoS2 8x8 (mu_L=45120 -> mu_S=6144, P=16) stays well below 15 GB/rank."""
+    base = dict(
+        mu_large=45120, mu_small=6144, nk_parent=5, nk_tot=9, nq_disk=5,
+        nb_window=32, nb_parent=1920, nspinor=1,
+        mesh_shape=(4, 4), budget_bytes=66.36e9, limit_bytes=75.0e9,
+        total_bytes=85.0e9, backend="CUDA", linalg="auto",
+    )
+    ov_nores = mp.build_downfold_memory_plan(mode="overlap", report_residual=False, **base)
+    ov_res = mp.build_downfold_memory_plan(mode="overlap", report_residual=True, **base)
+    cur_nores = mp.build_downfold_memory_plan(mode="cur", report_residual=False, **base)
+
+    # All variants comfortably under 15 GB/rank at P=16 (far below GW ~35-39 GB/rank).
+    assert 2.0e9 < ov_nores.peak_bytes < 15.0e9
+    assert 5.0e9 < ov_res.peak_bytes < 15.0e9
+    assert 2.0e9 < cur_nores.peak_bytes < 15.0e9
+
+    # CUR Stage 1 includes 1-q S_LL(q=0) so it exceeds overlap Stage 1; residual raises Stage 3.
+    assert cur_nores.stages[0].peak_bytes > ov_nores.stages[0].peak_bytes
+    assert ov_res.stages[2].peak_bytes > ov_nores.stages[2].peak_bytes
+
+    # min_square_p is always populated and <= 16.
+    assert ov_nores.min_square_p is not None and ov_nores.min_square_p <= 16
+    assert mp.memory_plan_warning(ov_nores) is None
+
+    # Tight budget triggers upfront OOM warning with min_square_p recommendation.
+    tight = mp.build_downfold_memory_plan(
+        mu_large=45120, mu_small=6144, nk_parent=5, nk_tot=9, nq_disk=5,
+        nb_window=32, nb_parent=1920, nspinor=1,
+        mode="overlap", report_residual=True,
+        mesh_shape=(1, 1), budget_bytes=20.0e9, limit_bytes=24.0e9, backend="CUDA",
+    )
+    warn = mp.memory_plan_warning(tight)
+    assert warn is not None and warn.id == "estimated_memory_over_limit"
+    assert tight.min_square_p is not None and tight.min_square_p >= 4
+    assert f"P = {tight.min_square_p}" in (warn.fix or "")
+
+
+# ---------------------------------------------------------------------------
+# 2. downfold_cli.build_parser() & JAX-free --print-schema
+# ---------------------------------------------------------------------------
+
+def test_downfold_cli_parser_and_print_schema_jax_free():
+    """build_parser() and --print-schema stay 100% JAX-free and print all schema keys to stdout."""
+    env = dict(os.environ)
+    svc_paths = [str(p) for p in sorted((_REPO_ROOT / "services").glob("*/src"))]
+    env["PYTHONPATH"] = os.pathsep.join([str(_REPO_ROOT / "src")] + svc_paths)
+    env["LORRAX_SOURCE_ROOT"] = str(_REPO_ROOT)
+
+    code = (
+        "import sys\n"
+        "from gw import downfold_cli\n"
+        "p = downfold_cli.build_parser()\n"
+        "assert p.get_default('report_file') == 'downfold.out'\n"
+        "assert p.get_default('px') is None and p.get_default('py') is None\n"
+        "assert p.get_default('print_schema') is False\n"
+        "rc = downfold_cli.main(['--print-schema'])\n"
+        "assert rc == 0\n"
+        "assert 'jax' not in sys.modules, f'jax leaked: {[m for m in sys.modules if m.startswith(\"jax\")]}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(_REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    out = proc.stdout
+    assert "[downfold] input-file schema" in out
+
+    from gw.downfold_config import DOWNFOLD_DEFAULTS
+    for key in DOWNFOLD_DEFAULTS:
+        assert key in out, f"key {key!r} missing from --print-schema output:\n{out}"
+    assert "1e-08" in out
+    assert "downfold_tolerance_mev" in out and "1.0" in out
+    assert "<retired>" in out
+
+
+# ---------------------------------------------------------------------------
+# 3. End-to-end downfold_cli.main(...) writing modern downfold.out
+# ---------------------------------------------------------------------------
+
+def test_downfold_cli_end_to_end_report_and_width(tmp_path, monkeypatch):
+    """End-to-end downfold_cli.main writes a modern <=92-col downfold.out with MEMORY PLAN & 5 stages."""
+    from file_io.centroids import write_centroid_file
+    from gw import downfold_cli
+    from tests.unit.test_unit_w23_downfold_engine import (
+        _build_fixture_na_gw_parent,
+        _make_orbit_closed_set,
+    )
+    from wfn_loader import WfnLoader
+
+    devs = jax.devices()
+    if len(devs) < 4:
+        pytest.skip(
+            f"requires 4 JAX devices (got {len(devs)}; "
+            "set XLA_FLAGS=--xla_force_host_platform_device_count=4)"
+        )
+    mesh2x2 = Mesh(np.array(devs[:4]).reshape(2, 2), ("x", "y"))
+
+    with WfnLoader(_FIXTURE_NA / "WFN.h5") as wfn:
+        fft_grid = tuple(int(v) for v in wfn.fft_grid)
+        idx_L = _make_orbit_closed_set(wfn, np.array([[0, 0, 0], [6, 6, 6], [1, 2, 3]]))
+        idx_S = _make_orbit_closed_set(wfn, np.array([[4, 4, 4], [2, 5, 7]]))
+
+    parent = _build_fixture_na_gw_parent(
+        mesh2x2, tmp_path / "parent_gw", indices_L=idx_L,
+        include_w0_lr=True, include_head_wings=True,
+    )
+    cent_S_file = tmp_path / "centroids_small.txt"
+    write_centroid_file(str(cent_S_file), idx_S, fft_grid, fft_grid, header="test small")
+
+    out_dir = tmp_path / "child"
+    df_in = tmp_path / "downfold.in"
+    df_in.write_text(
+        "[downfold]\n"
+        f"source_restart = {parent['parent_dir']}\n"
+        f"output_restart = {out_dir}\n"
+        "mode = overlap\n"
+        f"centroids_file_small = {cent_S_file}\n"
+        "band_range = 1:8\n"
+        "downfold_rcond = 1e-8\n"
+        "report_residual = true\n"
+        "write_bse_deck = true\n",
+        encoding="utf-8",
+    )
+
+    # Run inside tmp_path so relative display paths keep EVERY line <= 92 cols!
+    # Stub RUNTIME directly on downfold_cli so FFI-less CPU runs do not invoke
+    # hardware CUDA/FFI startup probes in initialize_communicator_stack().
+    rt_stub = SimpleNamespace(
+        process_index=0,
+        process_count=1,
+        n_devices=4,
+        device_kind="cpu",
+        mesh=mesh2x2,
+        facts={
+            "process_count": 1,
+            "n_devices": 4,
+            "n_local_devices": 4,
+            "backend": "cpu",
+            "device_kind": "cpu",
+            "mesh_shape": (2, 2),
+            "device_memory": {
+                "budget": 32.0e9,
+                "limit": 36.0e9,
+                "reservation": 36.0e9,
+                "headroom": 4.0e9,
+                "total": 40.0e9,
+                "outside_max": None,
+            },
+        },
+        reshape=lambda px, py, **kw: mesh2x2,
+    )
+    monkeypatch.setattr(downfold_cli, "RUNTIME", rt_stub)
+    monkeypatch.chdir(tmp_path)
+    report_path = out_dir / "custom_downfold.out"
+    rc = downfold_cli.main(["-i", str(df_in), "--report-file", str(report_path)])
+    assert rc == 0
+    assert report_path.is_file()
+    assert (out_dir / "bse.in").is_file()
+    assert (out_dir / "tmp" / f"isdf_tensors_{len(idx_S)}.h5").is_file()
+    assert (out_dir / "tmp" / f"centroids_frac_{len(idx_S)}_downfold.txt").is_file()
+
+    text = report_path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+
+    # Every production block and all 5 stages must be present.
+    for needle in (
+        "LORRAX downfold · ISDF interaction downfolding",
+        "RESOURCES",
+        "4 CPU devices, 4 per rank",
+        "2x2 CPU, P=4",
+        "MEMORY PLAN",
+        "1. Fit psi & small basis",
+        "2. 1-q Gram & transfer",
+        "3. 1-q Congruence & I/O",
+        "INPUT PARAMETERS",
+        "overlap (fresh-centroid overlap projection)",
+        "1e-08",
+        "[1/5] Parent metadata & symmetry",
+        "[2/5] Fit-window wavefunctions",
+        "[3/5] Small ISDF basis selection",
+        "[4/5] 1-q Q_ibz overlap transfer & projection",
+        "[5/5] Child bundle, provenance & BSE deck",
+        "RESULTS",
+        "compression",
+        "Q_ibz",
+        "retained rank",
+        "kappa_eff",
+        "W0_lr transport",
+        "enables w_head_densify = srlr",
+        "head wings",
+        "eps_W (W0)",
+        "BSE validation",
+        "1-2 meV",
+        "TIMING",
+        "OUTPUT FILES AND INPUTS",
+        f"isdf_tensors_{len(idx_S)}.h5",
+        f"centroids_frac_{len(idx_S)}_downfold.txt",
+        "bse.in",
+        "LORRAX downfold COMPLETED",
+    ):
+        assert needle in text, f"missing {needle!r} in downfold.out:\n{text}"
+
+    # Pure QE/LORRAX .out hygiene: no [stage ...] plumbing leaks and strictly <= 92 columns.
+    assert not any("[stage " in ln for ln in lines)
+    body_lines = text.split("OUTPUT FILES AND INPUTS", 1)[0].splitlines()
+    over_body = [ln for ln in body_lines if len(ln) > blocks.WIDTH]
+    assert not over_body, f"body lines exceed {blocks.WIDTH} cols:\n" + "\n".join(over_body)
+    over = [ln for ln in lines if len(ln) > blocks.WIDTH and str(_REPO_ROOT) not in ln]
+    assert not over, f"lines exceed {blocks.WIDTH} cols:\n" + "\n".join(over)
+
+    # Also verify default --report-file resolves inside output_restart as downfold.out.
+    out_dir_default = tmp_path / "child_cli_default"
+    df_in2 = tmp_path / "downfold_default.in"
+    df_in2.write_text(
+        "[downfold]\n"
+        f"source_restart = {parent['parent_dir']}\n"
+        f"output_restart = {out_dir_default}\n"
+        "mode = cur\n"
+        "band_range = 1:8\n"
+        "mu_small = 49\n"
+        "downfold_rcond = 1e-8\n"
+        "write_bse_deck = true\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("LORRAX_DEBUG_PRINT", "1")
+    rc2 = downfold_cli.main(["-i", str(df_in2)])
+    assert rc2 == 0
+    default_report = out_dir_default / "downfold.out"
+    assert default_report.is_file()
+    txt2 = default_report.read_text(encoding="utf-8")
+    assert "basis axes X x Y" in txt2
+    assert "cur (orbit-closed CUR subset)" in txt2
+    assert "LORRAX downfold COMPLETED" in txt2
