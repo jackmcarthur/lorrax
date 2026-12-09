@@ -214,6 +214,27 @@ def _p(stage, operands, xla, src_ops, src_xla, ranks):
                         xla=memory.Term(float(xla), source=src_xla), ranks=int(ranks), label=stage)
 
 
+def vq_1q_bytes(d: Deck, P: int, *, budget: float | None = None) -> float:
+    """Post-W22 1-q scanned ``V(q)`` face-finalize peak bytes per rank.
+
+    ``ZetaG._contract_v_face`` keeps ``B`` stationary, updates donated ``V`` in place
+    via face-only ``panel_matmul``, and scans ``q = 0..Q-1`` one q-point at a time
+    (``_face_step_kernel``): ``2*QM + F`` residents + ``1*M`` active slice +
+    ``16*Q*mu*g_tile/P`` ``Z_in`` copy + ``6*16*mu*g_tile/P`` 1-q panels.
+    """
+    u = _units(d, P)
+    fft_ok = bool(d.fft and len(d.fft) == 3 and all(int(x) > 1 for x in d.fft))
+    if fft_ok:
+        z = zeta_plan(d, P, budget=budget)
+        g_tile = int(z.g_tile)
+    else:
+        g_tile = max(1, min(int(d.ng), int((1 << 30) // max(1, 16 * 6 * u["mu"] // P))))
+    return float(
+        2.0 * u["QM"] + u["F"] + u["M"]
+        + C16 * (d.nq + 6.0) * u["mu"] * g_tile / P
+    )
+
+
 def _sigma_new(d: Deck, P: int, *, static: bool) -> float:
     """The Σ node's new bytes (``ppm_tau_kernel.sigma_pass_bytes``), every local row a cut."""
     from gw.ppm_tau_kernel import sigma_pass_bytes, sigma_row_plan

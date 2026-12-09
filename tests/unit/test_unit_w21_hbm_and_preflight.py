@@ -37,6 +37,7 @@ def _load_tool(rel_path: str, name: str):
 
 
 def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
+    from common import memory_plan as mp
     from common.report_blocks import WIDTH
     from gw import production_report as pr
     from gw import stage_inventory as inv
@@ -50,11 +51,11 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
     )
     assert all(len(ln) <= WIDTH for ln in lines_par), [ln for ln in lines_par if len(ln) > WIDTH]
     joined = "\n".join(lines_par)
-    for token in ("WFN & ISDF carriers", "ISDF zeta & eigh", "Coulomb validation",
-                  "Chi0 & acc0", "W Dyson & persist", "Sigma (fit & tau)", "QP Hamiltonian"):
-        assert token in joined, f"Missing stage row {token!r} in:\n{joined}"
+    for token in ("Resident psi & V(q)", "ISDF zeta & V(q)", "Screening chi0 & W",
+                  "Self-energy Sigma", "QP Hamiltonian", "minimum GPUs"):
+        assert token in joined, f"Missing stage/header token {token!r} in:\n{joined}"
     assert "npar=5" in joined
-    assert len(routes) == 4
+    assert len(routes) == 3
 
     # Verify n_parent < nk lowers resident carriers honestly relative to n_parent == nk.
     lines_full, _ = pr.memory_budget_table_lines(
@@ -64,6 +65,35 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
         kgrid=(3, 3, 1), persist_w0=True,
     )
     assert "npar=9" in "\n".join(lines_full)
+
+    # Verify calibrated MoS2 8x8 A100-80GB & CrI3 T2r MI250X predictions and min_square_p.
+    mos2_p16 = mp.build_gw_memory_plan(
+        nk=9, n_parent=5, nq_irr=5, nb_sigma=512, nb_chi=1920, n_mu=45120, nspinor=1,
+        mesh_shape=(4, 4), budget_bytes=66.23e9, limit_bytes=75.0e9, total_bytes=85.0e9,
+        linalg="distributed", backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
+        sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1), trs_allowed=True,
+        persist_w0=True, write_zeta_file=False,
+    )
+    assert mos2_p16.min_square_p == 16
+    assert 48e9 <= mos2_p16.peak_bytes <= 65e9
+    mos2_p4 = mp.build_gw_memory_plan(
+        nk=9, n_parent=5, nq_irr=5, nb_sigma=512, nb_chi=1920, n_mu=45120, nspinor=1,
+        mesh_shape=(2, 2), budget_bytes=66.23e9, limit_bytes=75.0e9, total_bytes=85.0e9,
+        linalg="distributed", backend="CUDA", ngkmax=151000, compute_mode="gn_ppm",
+        sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1), trs_allowed=True,
+        persist_w0=True, write_zeta_file=False,
+    )
+    assert mos2_p4.min_square_p == 16
+    warn_p4 = mp.memory_plan_warning(mos2_p4)
+    assert warn_p4 is not None and "P = 16" in (warn_p4.fix or "")
+    cri3_t2r = mp.build_gw_memory_plan(
+        nk=9, n_parent=5, nq_irr=9, nb_sigma=144, nb_chi=3009, n_mu=11424, nspinor=2,
+        mesh_shape=(2, 2), budget_bytes=49.01e9, limit_bytes=60.18e9, total_bytes=68.70e9,
+        linalg="distributed", backend="ROCM", ngkmax=45000, compute_mode="gn_ppm",
+        sys_dim=2, fft_grid=(48, 48, 144), kgrid=(3, 3, 1), trs_allowed=False,
+    )
+    assert cri3_t2r.min_square_p == 4
+    assert 38e9 <= cri3_t2r.peak_bytes <= 49e9
 
     # Verify stage_inventory exposes W persist and honors custom budget/platform without mutating live memory.
     from lxkit import memory

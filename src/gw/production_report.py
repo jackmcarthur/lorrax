@@ -517,7 +517,9 @@ def memory_budget_table_lines(
         ngkmax=ngkmax, tile_bytes=tile_bytes,
         force_distributed_qp=force_distributed_qp,
         compute_mode=compute_mode, bispinor=bispinor, n_mu_t=n_mu_t,
-        sys_dim=sys_dim, n_parent=n_parent,
+        sys_dim=sys_dim, n_parent=n_parent, fft_grid=fft_grid, kgrid=kgrid,
+        trs_allowed=trs_allowed, n_pole=n_pole, persist_w0=persist_w0,
+        include_hartree=include_hartree,
     )
     lines = memory_plan_lines(plan, verbose=True)
     planned_routes = [
@@ -1910,6 +1912,23 @@ class GWProductionReport(ProductionReport):
             bank_per_rank = float(2 * n_s_est * nq_irr * 16 * n_mu * n_mu) / max(1, px * py)
             if budget > 0.0 and bank_per_rank > 0.35 * budget:
                 stream_samples = int(n_s_est)
+        fft_raw = getattr(wfn, "fft_grid", None)
+        if fft_raw is None:
+            fft_raw = getattr(meta, "fft_grid", None)
+        fft_grid = (tuple(int(v) for v in fft_raw)
+                    if fft_raw is not None and len(fft_raw) == 3 else None)
+        kg_raw = getattr(wfn, "kgrid", None)
+        if kg_raw is None:
+            kg_raw = getattr(meta, "kgrid", None)
+        kgrid = (tuple(int(v) for v in kg_raw)
+                 if kg_raw is not None and len(kg_raw) == 3 else None)
+        trs_allowed = bool(getattr(sym, "trs_allowed", True))
+        persist_w0 = bool(getattr(config, "write_restart_tensors", True))
+        write_zeta = bool(getattr(config, "write_zeta_file", True))
+        restart = bool(getattr(config, "restart", False))
+        qp_solver = getattr(config, "qp_solver", None)
+        qp_solver_val = str(getattr(qp_solver, "value", qp_solver) or "").strip().lower()
+        include_hartree = qp_solver_val == "self_consistent"
         plan = build_gw_memory_plan(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
@@ -1920,6 +1939,9 @@ class GWProductionReport(ProductionReport):
             bispinor=bool(getattr(config, "bispinor", False)),
             n_mu_t=n_mu_t, sys_dim=int(getattr(config, "sys_dim", 3) or 3),
             n_parent=n_par, streamed_bank_samples=stream_samples,
+            fft_grid=fft_grid, kgrid=kgrid, trs_allowed=trs_allowed,
+            persist_w0=persist_w0, include_hartree=include_hartree,
+            write_zeta_file=write_zeta, restart=restart,
         )
         self.memory_plan(plan)
         planned = [
