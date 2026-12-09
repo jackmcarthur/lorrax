@@ -107,13 +107,16 @@ def mesh2x2() -> Mesh:
 
 def test_gate1_zeta_face_step_kernel_donation_and_bounded_temp(mesh2x2):
     """V/S carries are 100% donated & aliased; temp stays bounded (B stationary, in-GEMM V acc)."""
+    from distrib_la._panel_matmul import _PREPARED_WORKSPACE_BYTES
     from isdf import zeta_mubatch
 
     Q, g_tile, n_keep = 4, 16, 4
+    is_gpu = mesh2x2.devices.flat[0].platform != "cpu"
+    ffi_ws = _PREPARED_WORKSPACE_BYTES if is_gpu else 0
     ratios: dict[int, float] = {}
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        for mu in (64, 128):
+        for mu in (512, 1024):
             step = zeta_mubatch._face_step_kernel(
                 mesh2x2, Q=Q, g_tile=g_tile, with_v=True,
                 inverse=False, direct_face=True, need_zt=False, room_hint=1 << 28,
@@ -135,12 +138,14 @@ def test_gate1_zeta_face_step_kernel_donation_and_bounded_temp(mesh2x2):
             assert summary["alias_bytes"] == qm_bytes + s_bytes, (
                 f"mu={mu}: expected V+S 100% aliased ({qm_bytes + s_bytes} B), got {summary}"
             )
-            ratio = summary["temp_bytes"] / float(qm_bytes)
+            # Subtract fixed cuBLAS FFI scratch workspace (4 MiB constant on CUDA).
+            net_temp = max(0, summary["temp_bytes"] - ffi_ws)
+            ratio = net_temp / float(qm_bytes)
             ratios[mu] = ratio
-            assert ratio <= 2.75, f"mu={mu}: face_step temp {ratio:.2f}*QM exceeds 2.75*QM ({summary})"
+            assert ratio <= 1.25, f"mu={mu}: face_step net temp {ratio:.2f}*QM exceeds 1.25*QM ({summary})"
 
     assert _donated_warnings(caught) == [], f"Unexpected donated warnings: {_donated_warnings(caught)}"
-    assert ratios[128] <= ratios[64] + 0.05, (
+    assert ratios[1024] <= ratios[512] + 0.05, (
         f"Expected face_step temp/QM to stay bounded or shrink as mu grows: {ratios}"
     )
 
@@ -148,6 +153,7 @@ def test_gate1_zeta_face_step_kernel_donation_and_bounded_temp(mesh2x2):
 def test_gate1b_zeta_face_step_1q_scan_and_matmul_has_c(mesh2x2):
     """1-q scanned ``_face_step_kernel`` keeps temp/QM shrinking as Q grows even under huge room,
     ``matmul.route_bytes`` charges ``C`` when ``has_c=True``, and parity holds to < 1e-13."""
+    from distrib_la._panel_matmul import _PREPARED_WORKSPACE_BYTES
     from distrib_la.matmul import route_bytes
     from isdf import zeta_mubatch
 
@@ -157,7 +163,9 @@ def test_gate1b_zeta_face_step_1q_scan_and_matmul_has_c(mesh2x2):
     assert rb1 - rb0 == 64 * 64 * 16, f"Expected exact 1*m*n*16 C-buffer charge, got {rb1 - rb0}"
 
     # 2. AOT temp/QM drops cleanly as Q grows (1-q lax.scan, never batch_reshards whole V).
-    mu, g_tile, n_keep = 128, 32, 4
+    mu, g_tile, n_keep = 512, 32, 4
+    is_gpu = mesh2x2.devices.flat[0].platform != "cpu"
+    ffi_ws = _PREPARED_WORKSPACE_BYTES if is_gpu else 0
     temp_over_qm: dict[int, float] = {}
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -181,7 +189,8 @@ def test_gate1b_zeta_face_step_1q_scan_and_matmul_has_c(mesh2x2):
             qm_bytes = 16 * Q * mu * mu // 4
             s_bytes = 16 * Q * mu * n_keep // 4
             assert summary["alias_bytes"] == qm_bytes + s_bytes, summary
-            temp_over_qm[Q] = summary["temp_bytes"] / float(qm_bytes)
+            net_temp = max(0, summary["temp_bytes"] - ffi_ws)
+            temp_over_qm[Q] = net_temp / float(qm_bytes)
 
         # Also verify with_v=False, need_zt=True and direct_face=False compile cleanly with 0 warnings.
         step_nov = zeta_mubatch._face_step_kernel(
@@ -201,9 +210,9 @@ def test_gate1b_zeta_face_step_1q_scan_and_matmul_has_c(mesh2x2):
         assert compiled_peak_summary(comp_nov, name="face_step_1q_nov")["alias_bytes"] == 16 * 4 * mu * n_keep // 4
 
     assert _donated_warnings(caught) == [], f"Unexpected donated warnings: {_donated_warnings(caught)}"
-    assert temp_over_qm[16] <= 0.55, f"Expected Q=16 temp <= 0.55*QM (1-q scan), got {temp_over_qm}"
-    assert temp_over_qm[16] < 0.65 * temp_over_qm[4], (
-        f"Expected temp/QM to shrink markedly with Q (1-q scan): {temp_over_qm}"
+    assert temp_over_qm[16] <= 0.35, f"Expected Q=16 net temp <= 0.35*QM (1-q scan), got {temp_over_qm}"
+    assert temp_over_qm[16] < 0.55 * temp_over_qm[4], (
+        f"Expected net temp/QM to shrink markedly with Q (1-q scan): {temp_over_qm}"
     )
 
     # 3. Numerical parity (< 1e-13) against explicit numpy reference for charge + inverse + need_zt.
