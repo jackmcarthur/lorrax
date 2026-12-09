@@ -513,7 +513,8 @@ def write_sigma_omega(
 
     def _emit_sigma_written(kind_note: str):
         from common.production_report import emit_file_written
-        nk_w = (int(kpoints.shape[0]) if kpoints is not None
+        _kp_arr = kpoints[0] if isinstance(kpoints, tuple) else kpoints
+        nk_w = (int(np.shape(_kp_arr)[0]) if _kp_arr is not None
                 else int(np.shape(sig_x)[0]))
         nb_w = int(band_axis.logical) if band_axis is not None else int(np.shape(sig_x)[-1])
         k_tag = "IBZ k" if (sym is not None and nk_w < int(sym.nk_tot)) else "k"
