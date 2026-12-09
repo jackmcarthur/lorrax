@@ -6806,7 +6806,7 @@ def run_sc_driver(
                 depth=int(sc.history_depth))
     sc_report.start_run(**loop)
     log.debug("SC loop", extra=record("sc.loop", **loop))
-    _kset_desc = (f"IBZ star wedge ({kstar.nk_wedge}/{int(meta.nk_tot)} k)"
+    _kset_desc = (f"IBZ star wedge ({kstar.nk_irr}/{int(meta.nk_tot)} k)"
                   if kstar is not None else f"full BZ ({int(meta.nk_tot)} k)")
     _sc_details: list[tuple[str, str]] = [
         ("mixing", sc_report.loop_value(**loop)),
