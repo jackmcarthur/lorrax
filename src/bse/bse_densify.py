@@ -2754,7 +2754,7 @@ def _interpolate_bse_data_to_grid(
     _is_downfolded = (
         restart_file is not None
         and os.path.isfile(os.fspath(restart_file))
-        and read_downfold_provenance(restart_file, mesh=mesh_xy) is not None
+        and read_downfold_provenance(restart_file) is not None
     )
     from .exciton_bands import resolve_isdf_basis
     centroids_path, keep_idx = resolve_isdf_basis(
