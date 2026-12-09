@@ -58,6 +58,10 @@ log = get_logger(__name__)
 
 _LR_CONVERT_CACHE: dict = {}
 
+#: Relative imaginary threshold below which direct ``float64`` R-space W
+#: densification is accepted without falling back to ``complex128``.
+_REAL_W_R_DENSIFY_TOL = 1.0e-10
+
 
 def _reorder_lr_op(rows, order): return jnp.take_along_axis(rows, order[:, :, None], axis=1)
 def _pad_q_op(c, carrier): return jnp.pad(c, ((0, carrier - c.shape[0]), (0, 0), (0, 0)))
@@ -138,13 +142,20 @@ def _add_rank_lr_fn(mesh_xy, tile_bytes: int):
 
 
 @lru_cache(maxsize=16)
-def _add_rank_lr_r_fn(mesh_xy, fine_grid: tuple[int, int, int], tile_bytes: int):
+def _add_rank_lr_r_fn(
+    mesh_xy,
+    fine_grid: tuple[int, int, int],
+    tile_bytes: int,
+    real_output: bool = False,
+    return_imag_stats: bool = False,
+):
     """Cached donated in-place R-space LR update:
     ``W_R[μ,ν,R] += sign · IFFT_ortho(Σ_{a,b} conj(A[q,a,μ]) D[q,a,b] A[q,b,ν])``.
 
     Tiles over ``(μ_loc, ν_loc)`` bounded by ``TILE_BYTES`` and uses the O(N_k log N_k)
     local k-minor IFFT (never a dense DFT, never a second full fine-grid W buffer).
-    Works for arbitrary non-commensurate ``fine_grid``.
+    Works for arbitrary non-commensurate ``fine_grid``.  When ``real_output=True``
+    (or ``W_R`` is already ``float64``), accumulates ``jnp.real(lr_r)`` in place.
     """
     from jax import lax, shard_map
     from runtime.tiles import tile_units
@@ -155,6 +166,8 @@ def _add_rank_lr_r_fn(mesh_xy, fine_grid: tuple[int, int, int], tile_bytes: int)
 
     def _local(W_R, ax, ay, dd, sign):
         n_mu, n_nu = int(W_R.shape[0]), int(W_R.shape[1])
+        use_real = bool(real_output) or (not jnp.iscomplexobj(W_R))
+        base = jnp.real(W_R) if (use_real and jnp.iscomplexobj(W_R)) else W_R
         # Bounded (bm, bn) tile: holds lr_q + lr_r inside TILE_BYTES.
         per_pair = 2 * 16 * nk_f
         cells = tile_units(per_pair, n_mu * n_nu)
@@ -166,7 +179,47 @@ def _add_rank_lr_r_fn(mesh_xy, fine_grid: tuple[int, int, int], tile_bytes: int)
         if nm == 1 and nn == 1:
             ad = jnp.einsum("qab,qbn->qan", dd, ay)
             lr_q = jnp.einsum("qam,qan->mnq", jnp.conj(ax), ad).reshape((n_mu, n_nu) + fine_grid)
-            return W_R + sign * ifft(lr_q)
+            lr_r = ifft(lr_q)
+            delta = jnp.real(lr_r) if use_real else lr_r
+            out = base + sign * delta
+            if not return_imag_stats:
+                return out
+            scale = jnp.abs(sign)
+            mi = lax.pmax(jnp.max(jnp.abs(jnp.imag(lr_r))) * scale, ("x", "y"))
+            mr = lax.pmax(jnp.max(jnp.abs(jnp.real(lr_r))) * scale, ("x", "y"))
+            return out, jnp.stack([mi, mr])
+
+        if return_imag_stats:
+            scale = jnp.abs(sign)
+
+            def step_stats(carry, i):
+                acc, max_im, max_re = carry
+                im = i // nn
+                in_ = i % nn
+                m0 = jnp.minimum(im * bm, n_mu - bm)
+                n0 = jnp.minimum(in_ * bn, n_nu - bn)
+                keep_m = jnp.arange(bm) >= im * bm - m0
+                keep_n = jnp.arange(bn) >= in_ * bn - n0
+                ax_b = lax.dynamic_slice_in_dim(ax, m0, bm, axis=2)
+                ay_b = lax.dynamic_slice_in_dim(ay, n0, bn, axis=2)
+                ad = jnp.einsum("qab,qbn->qan", dd, ay_b)
+                lr_q = jnp.einsum("qam,qan->mnq", jnp.conj(ax_b), ad).reshape((bm, bn) + fine_grid)
+                lr_r = ifft(lr_q)
+                mask = (keep_m[:, None] & keep_n[None, :])[:, :, None, None, None]
+                lr_r = jnp.where(mask, lr_r, 0)
+                max_im = jnp.maximum(max_im, jnp.max(jnp.abs(jnp.imag(lr_r))) * scale)
+                max_re = jnp.maximum(max_re, jnp.max(jnp.abs(jnp.real(lr_r))) * scale)
+                delta = jnp.real(lr_r) if use_real else lr_r
+                cur = lax.dynamic_slice(acc, (m0, n0, 0, 0, 0), (bm, bn) + fine_grid)
+                return (lax.dynamic_update_slice(acc, cur + sign * delta, (m0, n0, 0, 0, 0)),
+                        max_im, max_re), None
+
+            zero_s = lax.pcast(jnp.asarray(0.0, dtype=base.real.dtype), ("x", "y"), to="varying")
+            (out, max_im, max_re), _ = lax.scan(
+                step_stats, (base, zero_s, zero_s), jnp.arange(nm * nn), unroll=1)
+            mi = lax.pmax(max_im, ("x", "y"))
+            mr = lax.pmax(max_re, ("x", "y"))
+            return out, jnp.stack([mi, mr])
 
         def step(acc, i):
             im = i // nn
@@ -182,32 +235,46 @@ def _add_rank_lr_r_fn(mesh_xy, fine_grid: tuple[int, int, int], tile_bytes: int)
             lr_r = ifft(lr_q)
             mask = (keep_m[:, None] & keep_n[None, :])[:, :, None, None, None]
             lr_r = jnp.where(mask, lr_r, 0)
+            delta = jnp.real(lr_r) if use_real else lr_r
             cur = lax.dynamic_slice(acc, (m0, n0, 0, 0, 0), (bm, bn) + fine_grid)
-            return lax.dynamic_update_slice(acc, cur + sign * lr_r, (m0, n0, 0, 0, 0)), None
+            return lax.dynamic_update_slice(acc, cur + sign * delta, (m0, n0, 0, 0, 0)), None
 
-        out, _ = lax.scan(step, W_R, jnp.arange(nm * nn), unroll=1)
+        out, _ = lax.scan(step, base, jnp.arange(nm * nn), unroll=1)
         return out
 
+    out_specs = (w_spec, P()) if return_imag_stats else w_spec
     return jax.jit(
-        shard_map(_local, mesh=mesh_xy, out_specs=w_spec,
+        shard_map(_local, mesh=mesh_xy, out_specs=out_specs,
                   in_specs=(w_spec, P(None, None, "x"), P(None, None, "y"), P(), P())),
         donate_argnums=(0,),
     )
 
 
-@lru_cache(maxsize=8)
-def _add_gamma_head_to_r_fn(mesh_xy):
+@lru_cache(maxsize=16)
+def _add_gamma_head_to_r_fn(
+    mesh_xy,
+    real_output: bool = False,
+    return_imag_stats: bool = False,
+):
     """Cached donated in-place constant-in-R Gamma head update:
     ``W_R[μ,ν,R] += scale_r · conj(g0_X[μ]) · g0_Y[ν]``."""
-    from jax import shard_map
+    from jax import lax, shard_map
     w_spec = P("x", "y", None, None, None)
 
     def _local(W_R, g0_x, g0_y, scale_r):
         head = (scale_r * jnp.conj(g0_x)[:, None] * g0_y[None, :])[:, :, None, None, None]
-        return W_R + head
+        use_real = bool(real_output) or (not jnp.iscomplexobj(W_R))
+        base = jnp.real(W_R) if (use_real and jnp.iscomplexobj(W_R)) else W_R
+        out = base + (jnp.real(head) if use_real else head)
+        if not return_imag_stats:
+            return out
+        mi = lax.pmax(jnp.max(jnp.abs(jnp.imag(head))), ("x", "y"))
+        mr = lax.pmax(jnp.max(jnp.abs(jnp.real(head))), ("x", "y"))
+        return out, jnp.stack([mi, mr])
 
+    out_specs = (w_spec, P()) if return_imag_stats else w_spec
     return jax.jit(
-        shard_map(_local, mesh=mesh_xy, out_specs=w_spec,
+        shard_map(_local, mesh=mesh_xy, out_specs=out_specs,
                   in_specs=(w_spec, P("x"), P("y"), P())),
         donate_argnums=(0,),
     )
@@ -360,19 +427,45 @@ def _build_w_densifier(
     output: str,
     tile_bytes: int,
     emb_wrap: _HashableEmbedding | None,
+    real_output: bool = False,
+    return_imag_stats: bool = False,
 ):
     """Cached compiled-program factory behind :func:`make_w_densifier`."""
+    if real_output and output != "R":
+        raise ValueError("make_w_densifier: real_output=True requires output='R'")
     embedding = None if emb_wrap is None else emb_wrap.data
     w_sh = NamedSharding(mesh_xy, w_spec)
+    rep_sh = NamedSharding(mesh_xy, P())
+    out_sh = (w_sh, rep_sh) if return_imag_stats else w_sh
+    shard_axes = tuple(
+        ax for entry in tuple(w_spec) if entry is not None
+        for ax in (entry if isinstance(entry, tuple) else (entry,))
+    )
 
-    @partial(jax.jit, out_shardings=w_sh)
+    @partial(jax.jit, out_shardings=out_sh)
     def _densify(W_q_coarse):
         coarse = tuple(int(n) for n in W_q_coarse.shape[-3:])
         if coarse == fine_grid:
             if output == "k":
                 return W_q_coarse
-            return make_kfft_kminor(mesh_xy, coarse, w_spec,
-                                    kind="ifftn", norm="ortho")(W_q_coarse)
+            w_r = make_kfft_kminor(mesh_xy, coarse, w_spec,
+                                   kind="ifftn", norm="ortho")(W_q_coarse)
+            if not real_output and not return_imag_stats:
+                return w_r
+            if not return_imag_stats:
+                return jnp.real(w_r)
+            from jax import lax, shard_map
+
+            def _local_stats(w):
+                mi = jnp.max(jnp.abs(jnp.imag(w)))
+                mr = jnp.max(jnp.abs(jnp.real(w)))
+                if shard_axes:
+                    mi = lax.pmax(mi, shard_axes)
+                    mr = lax.pmax(mr, shard_axes)
+                return (jnp.real(w) if real_output else w), jnp.stack([mi, mr])
+
+            return shard_map(_local_stats, mesh=mesh_xy, in_specs=(w_spec,),
+                             out_specs=(w_spec, P()), check_vma=False)(w_r)
         if embedding is None or tuple(embedding["kgrid"]) != coarse:
             raise ValueError(f"make_w_densifier: {coarse} -> {fine_grid} needs "
                              "the per-pair Wigner-Seitz table of the coarse grid")
@@ -396,9 +489,11 @@ def _build_w_densifier(
 
         def local(W, mu, nu):
             n_mu, n_nu = (int(v) for v in W.shape[:2])
+            out_dtype = W.real.dtype if real_output else W.dtype
+            out_itemsize = W.real.dtype.itemsize if real_output else W.dtype.itemsize
             # One coarse inverse and the fine R (plus q when output=='k') blocks,
             # plus this class's image weights.  The fixed tile bounds transients from shapes.
-            per_pair = W.dtype.itemsize * (nk_c + (1 if output == "R" else 2) * nk_f)
+            per_pair = W.dtype.itemsize * nk_c + out_itemsize * (1 if output == "R" else 2) * nk_f
             per_pair += W.real.dtype.itemsize * int(embedding["img"].shape[1]) * 3
             cells = tile_units(per_pair, n_mu * n_nu)
             # Whole contiguous column rows avoid packing strided rectangles.
@@ -411,23 +506,54 @@ def _build_w_densifier(
             # permits XLA to hoist a whole-input FFT-layout copy out of scan.
             source = W.reshape(n_mu, n_nu * nk_c)
 
+            if return_imag_stats:
+                scale_fine = jnp.sqrt(jnp.asarray(nk_f / nk_c, dtype=W.real.dtype))
+
+                def step_stats(carry, i):
+                    acc, max_im, max_re = carry
+                    m0 = jnp.minimum((i // nn) * bm, n_mu - bm)
+                    n0 = jnp.minimum((i % nn) * bn, n_nu - bn)
+                    block = lax.dynamic_slice(source, (m0, n0 * nk_c), (bm, bn * nk_c))
+                    r = ifft(block.reshape((bm, bn) + coarse))
+                    max_im = jnp.maximum(max_im, jnp.max(jnp.abs(jnp.imag(r))))
+                    max_re = jnp.maximum(max_re, jnp.max(jnp.abs(jnp.real(r))))
+                    r_in = jnp.real(r) if real_output else r
+                    images = dict(embedding, pos=lax.dynamic_slice_in_dim(mu, m0, bm))
+                    r_fine = pad_W_R_to_grid(r_in, fine_grid, embedding=images,
+                                             pos_b=lax.dynamic_slice_in_dim(nu, n0, bn))
+                    result = r_fine if output == "R" else fft(r_fine)
+                    return (lax.dynamic_update_slice(acc, result, (m0, n0, 0, 0, 0)),
+                            max_im, max_re), None
+
+                zero_s = jnp.asarray(0.0, dtype=W.real.dtype)
+                initial = (jnp.zeros((n_mu, n_nu) + fine_grid, out_dtype), zero_s, zero_s)
+                (result, max_im, max_re), _ = lax.scan(step_stats, initial, jnp.arange(nm * nn), unroll=1)
+                max_im = max_im * scale_fine
+                max_re = max_re * scale_fine
+                if shard_axes:
+                    max_im = lax.pmax(max_im, shard_axes)
+                    max_re = lax.pmax(max_re, shard_axes)
+                return result, jnp.stack([max_im, max_re])
+
             def step(acc, i):
                 m0 = jnp.minimum((i // nn) * bm, n_mu - bm)
                 n0 = jnp.minimum((i % nn) * bn, n_nu - bn)
                 block = lax.dynamic_slice(source, (m0, n0 * nk_c), (bm, bn * nk_c))
                 r = ifft(block.reshape((bm, bn) + coarse))
+                r_in = jnp.real(r) if real_output else r
                 images = dict(embedding, pos=lax.dynamic_slice_in_dim(mu, m0, bm))
-                r = pad_W_R_to_grid(r, fine_grid, embedding=images,
-                                    pos_b=lax.dynamic_slice_in_dim(nu, n0, bn))
-                result = r if output == "R" else fft(r)
+                r_fine = pad_W_R_to_grid(r_in, fine_grid, embedding=images,
+                                         pos_b=lax.dynamic_slice_in_dim(nu, n0, bn))
+                result = r_fine if output == "R" else fft(r_fine)
                 return lax.dynamic_update_slice(acc, result, (m0, n0, 0, 0, 0)), None
 
-            initial = jnp.zeros((n_mu, n_nu) + fine_grid, W.dtype)
+            initial = jnp.zeros((n_mu, n_nu) + fine_grid, out_dtype)
             result, _ = lax.scan(step, initial, jnp.arange(nm * nn), unroll=1)
             return result
 
+        out_specs = (w_spec, P()) if return_imag_stats else w_spec
         run = shard_map(local, mesh=mesh_xy, in_specs=(w_spec, pos_x, pos_y),
-                        out_specs=w_spec, check_vma=False)
+                        out_specs=out_specs, check_vma=False)
         return run(W_q_coarse, positions, positions)
 
     return _densify
@@ -440,6 +566,7 @@ def make_w_densifier(
     *,
     output: str = "k",
     embedding: dict | None = None,
+    real_output: bool = False,
 ):
     """THE coarse→fine W densifier — the ONE sharded implementation (LRU-cached).
 
@@ -454,6 +581,8 @@ def make_w_densifier(
     ``output='k'`` returns its input unchanged):
 
       * ``output='R'`` → ``W_R_fine`` — direct R-space output (zero fine FFT);
+        with ``real_output=True`` allocates ``W_R_fine`` directly in ``float64``
+        (halving HBM from birth for static retarded ``W_R``);
       * ``output='k'`` → ``W_q_fine`` — q-space fine W.
 
     SHARDING / SCALING ENVELOPE.  A scan inside one shard_map transforms and
@@ -470,10 +599,14 @@ def make_w_densifier(
     """
     if output not in ("k", "R"):
         raise ValueError(f"make_w_densifier: output must be 'k' or 'R', got {output!r}")
+    if real_output and output != "R":
+        raise ValueError("make_w_densifier: real_output=True requires output='R'")
     from runtime import tiles
     fine_grid = tuple(int(s) for s in fine_grid)
     emb_wrap = None if embedding is None else _HashableEmbedding(embedding)
-    return _build_w_densifier(mesh_xy, w_spec, fine_grid, output, int(tiles.TILE_BYTES), emb_wrap)
+    return _build_w_densifier(
+        mesh_xy, w_spec, fine_grid, output, int(tiles.TILE_BYTES), emb_wrap,
+        real_output=bool(real_output))
 
 
 make_w_densifier.cache_info = _build_w_densifier.cache_info
@@ -846,7 +979,7 @@ def build_w_head_channel(wfn, sym, meta, params, *, coarse_grid, fine_grid,
 
 def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
                 fine_grid, n_rmu, n_rmu_pad, mesh_xy, input_file, centroid_frac,
-                lr_grid=None, log_fn=log.debug):
+                lr_grid=None, log_fn=log.debug, downfolded: bool | None = None):
     """The long-range W terms of the srlr W interpolation, on the coarse and fine q.
 
     ``lr_grid``: the q grid the restart's W0_lr (and ``sym``) is on, default
@@ -881,14 +1014,20 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
     from ffi import _services
     _services.ensure_on_path()
     from vcoul import CoulombGeometry, inscribed_radius, lr_channels
-    from file_io.restart_bundle import read_lr_channels
+    from file_io.restart_bundle import read_downfold_provenance, read_lr_channels
     from gw import lr_channels as LC
     from gw.head_correction import resolve_head_S_cart
 
     from common.gpu_utils import device_budget_bytes
     device_budget_bytes()
+    is_downfolded = bool(downfolded) or (read_downfold_provenance(restart_file) is not None)
     lr = read_lr_channels(restart_file, mesh=mesh_xy)
     if lr is None:
+        if is_downfolded:
+            raise ValueError(
+                f"GATE srlr_downfold: {restart_file} is a downfolded bundle with "
+                f"no W0_lr group; want: transported W0_lr matching N_mu_S={n_rmu}; "
+                "fix: re-run gw.downfold_cli with W0_lr transport enabled.")
         raise ValueError(
             f"GATE srlr_restart_channels: {restart_file} has no W0_lr group; "
             "want: the dressed long-range channels the static Dyson route "
@@ -906,6 +1045,12 @@ def _srlr_terms(restart_file, wfn, sym, meta, params, *, coarse_grid,
         raise ValueError("srlr: the W0_lr rows are not W0's q wedge")
     _, n_L, n_file = lr["Ft"].shape
     if int(lr["n_mu_logical"]) != n_rmu:
+        if is_downfolded:
+            raise ValueError(
+                f"GATE srlr_downfold: {restart_file} is a downfolded bundle whose "
+                f"W0_lr carries {lr['n_mu_logical']} centroids, but the bundle has "
+                f"N_mu_S={n_rmu}; fix: re-run gw.downfold_cli with W0_lr transport "
+                "matching the child basis.")
         raise ValueError(f"srlr: W0_lr carries {lr['n_mu_logical']} centroids, the bundle {n_rmu}")
     c0 = int(lr["n_z"]) if sys_dim == 2 else 0
     bvec = np.asarray(CoulombGeometry.from_wfn(wfn).bvec, dtype=np.float64)
@@ -1233,7 +1378,16 @@ def _add_rank_lr(W_q, A, D, mesh_xy, sign):
     return _add_rank_lr_fn(mesh_xy, int(tiles.TILE_BYTES))(W_q, a_x, a_y, d, sign_dev)
 
 
-def _add_rank_lr_to_r(W_R, A, D, mesh_xy, sign):
+def _add_rank_lr_to_r(
+    W_R,
+    A,
+    D,
+    mesh_xy,
+    sign,
+    *,
+    real_output: bool | None = None,
+    return_imag_stats: bool = False,
+):
     """``W_R[μ,ν,R] += sign · IFFT_ortho(Σ_ab conj(A[q,a,μ]) D[q,a,b] A[q,b,ν])``, in place.
 
     Donates ``W_R`` and updates it in bounded ``(μ, ν)`` tiles via the local k-minor
@@ -1245,24 +1399,40 @@ def _add_rank_lr_to_r(W_R, A, D, mesh_xy, sign):
     from common.gpu_utils import device_budget_bytes
     device_budget_bytes()
     fine_grid = tuple(int(n) for n in W_R.shape[2:])
+    use_real = (not jnp.iscomplexobj(W_R)) if real_output is None else bool(real_output)
     a_x, a_y = _lr_row_faces(A, int(W_R.shape[0]), mesh_xy)
     rep = NamedSharding(mesh_xy, P())
     d = device_put_process_local(D, rep)
     sign_dev = device_put_process_local(np.asarray(sign, dtype=np.float64), rep)
-    return _add_rank_lr_r_fn(mesh_xy, fine_grid, int(tiles.TILE_BYTES))(W_R, a_x, a_y, d, sign_dev)
+    return _add_rank_lr_r_fn(
+        mesh_xy, fine_grid, int(tiles.TILE_BYTES),
+        real_output=use_real, return_imag_stats=bool(return_imag_stats),
+    )(W_R, a_x, a_y, d, sign_dev)
 
 
-def _add_gamma_head_to_r(W_R, g0_X, g0_Y, S_gamma: float, cell_volume: float, mesh_xy):
+def _add_gamma_head_to_r(
+    W_R,
+    g0_X,
+    g0_Y,
+    S_gamma: float,
+    cell_volume: float,
+    mesh_xy,
+    *,
+    real_output: bool | None = None,
+    return_imag_stats: bool = False,
+):
     """Add the Γ-only rank-1 head ``(S_gamma / (Ω √N_k)) conj(g0_X) g0_Y`` directly in R-space."""
     S_val = float(S_gamma)
     if S_val == 0.0:
-        return W_R
+        return (W_R, None) if return_imag_stats else W_R
     from common.collectives import device_put_process_local
     nk = math.prod(int(n) for n in W_R.shape[2:])
     scale_r = S_val / (float(cell_volume) * math.sqrt(nk))
+    use_real = (not jnp.iscomplexobj(W_R)) if real_output is None else bool(real_output)
     rep = NamedSharding(mesh_xy, P())
-    return _add_gamma_head_to_r_fn(mesh_xy)(
-        W_R, g0_X, g0_Y, device_put_process_local(np.asarray(scale_r, dtype=np.float64), rep))
+    return _add_gamma_head_to_r_fn(
+        mesh_xy, real_output=use_real, return_imag_stats=bool(return_imag_stats),
+    )(W_R, g0_X, g0_Y, device_put_process_local(np.asarray(scale_r, dtype=np.float64), rep))
 
 
 def densify_w_srlr(
@@ -1276,6 +1446,7 @@ def densify_w_srlr(
     embedding: dict | None,
     output: str = "R",
     gamma_head: tuple | None = None,
+    real_output: bool = False,
 ):
     """SR/LR coarse→fine W densification in R-space (``output='R'``) or q-space (``output='k'``).
 
@@ -1283,19 +1454,72 @@ def densify_w_srlr(
     ``W_R_fine = W^SR_R_fine + IFFT_ortho(w(|q_fi|) W^LR_q_fi) + const Γ head``
     directly in R-space with zero full-fine-grid ``FFT -> IFFT`` round-trip and 50% lower
     peak fine-W HBM, for ALL arbitrary non-commensurate grids (e.g. 3×3 → 5×5, 5×5 → 8×8).
+    When ``real_output=True`` (``output='R'`` only), allocates ``W_R_fine`` directly in
+    ``float64`` (cutting HBM in half from birth) while verifying per-tile
+    ``max|Im| / max|Re| < 1e-10``; falls back cleanly to ``complex128`` if a non-real
+    ``W_R`` is encountered.
     """
     if output not in ("R", "k"):
         raise ValueError(f"densify_w_srlr: output must be 'R' or 'k', got {output!r}")
+    if real_output and output != "R":
+        raise ValueError("densify_w_srlr: real_output=True requires output='R'")
     W_sr_c = _add_rank_lr(W_coarse, A_c, D_c, mesh_xy, -1.0)
+    if output == "R" and real_output:
+        from common.collectives import gather_to_host
+        from runtime import tiles
+        fg = tuple(int(s) for s in fine_grid)
+        emb_wrap = None if embedding is None else _HashableEmbedding(embedding)
+        densifier_r = _build_w_densifier(
+            mesh_xy, w_spec, fg, "R", int(tiles.TILE_BYTES), emb_wrap,
+            real_output=True, return_imag_stats=True)
+        W_fine, sr_stats = densify_w(W_sr_c, mesh_xy=mesh_xy, densifier=densifier_r)
+        W_fine, lr_stats = _add_rank_lr_to_r(
+            W_fine, A_f, D_f, mesh_xy, 1.0, real_output=True, return_imag_stats=True)
+        gh_stats = None
+        if gamma_head is not None:
+            g0_X, g0_Y, S_gamma, cell_volume = gamma_head
+            W_fine, gh_stats = _add_gamma_head_to_r(
+                W_fine, g0_X, g0_Y, S_gamma, cell_volume, mesh_xy,
+                real_output=True, return_imag_stats=True)
+        im_sr, re_sr = (float(v) for v in np.asarray(gather_to_host(sr_stats)))
+        im_lr, re_lr = (float(v) for v in np.asarray(gather_to_host(lr_stats)))
+        if gh_stats is not None:
+            im_gh, re_gh = (float(v) for v in np.asarray(gather_to_host(gh_stats)))
+        else:
+            im_gh, re_gh = 0.0, 0.0
+        im_tot = im_sr + im_lr + im_gh
+        re_scale = max(re_sr, re_lr, re_gh)
+        if im_tot > 0.0 and (re_scale == 0.0 or im_tot >= _REAL_W_R_DENSIFY_TOL * re_scale):
+            ratio = (im_tot / re_scale) if re_scale > 0.0 else float("inf")
+            log.warning(
+                "densify_w_srlr(real_output=True): non-real W_R detected "
+                "(max|Im|/max|Re|=%.3e >= %.1e); falling back to complex128",
+                ratio, _REAL_W_R_DENSIFY_TOL,
+            )
+            del W_fine
+            densifier_c = make_w_densifier(
+                mesh_xy, w_spec, fine_grid, output="R", embedding=embedding, real_output=False)
+            W_fine = densify_w(W_sr_c, mesh_xy=mesh_xy, densifier=densifier_c)
+            del W_sr_c
+            W_fine = _add_rank_lr_to_r(W_fine, A_f, D_f, mesh_xy, 1.0, real_output=False)
+            if gamma_head is not None:
+                g0_X, g0_Y, S_gamma, cell_volume = gamma_head
+                W_fine = _add_gamma_head_to_r(
+                    W_fine, g0_X, g0_Y, S_gamma, cell_volume, mesh_xy, real_output=False)
+            return W_fine
+        del W_sr_c
+        return W_fine
+
     densifier = make_w_densifier(
-        mesh_xy, w_spec, fine_grid, output=output, embedding=embedding)
+        mesh_xy, w_spec, fine_grid, output=output, embedding=embedding, real_output=False)
     W_fine = densify_w(W_sr_c, mesh_xy=mesh_xy, densifier=densifier)
     del W_sr_c
     if output == "R":
-        W_fine = _add_rank_lr_to_r(W_fine, A_f, D_f, mesh_xy, 1.0)
+        W_fine = _add_rank_lr_to_r(W_fine, A_f, D_f, mesh_xy, 1.0, real_output=False)
         if gamma_head is not None:
             g0_X, g0_Y, S_gamma, cell_volume = gamma_head
-            W_fine = _add_gamma_head_to_r(W_fine, g0_X, g0_Y, S_gamma, cell_volume, mesh_xy)
+            W_fine = _add_gamma_head_to_r(
+                W_fine, g0_X, g0_Y, S_gamma, cell_volume, mesh_xy, real_output=False)
         return W_fine
     W_fine = _add_rank_lr(W_fine, A_f, D_f, mesh_xy, 1.0)
     if gamma_head is not None:
@@ -2264,13 +2488,20 @@ def _coefficients_by_q(coeffs, carrier, mesh_xy):
 @lru_cache(maxsize=16)
 def _split_pad_kernel(mesh_xy: Mesh, n_val: int, n_cond: int,
                       nv_pad: int, nc_pad: int, n_rmu_pad: int,
-                      with_M: bool = False):
+                      with_M: bool = False, coupling_legs: bool = True):
     """Module-level cached JIT splitting fine ``(psi, enk)`` into BSE carriers."""
     x4 = NamedSharding(mesh_xy, P(None, None, None, "x"))
     y4 = NamedSharding(mesh_xy, P(None, None, None, "y"))
     rep = NamedSharding(mesh_xy, P())
     sh_m = NamedSharding(mesh_xy, P(None, "x", "y", None))
-    out_sh = (x4, y4, x4, y4, rep, rep, sh_m) if with_M else (x4, y4, x4, y4, rep, rep)
+    sh_c_y_cx = NamedSharding(mesh_xy, P(None, "x", None, "y"))
+    sh_v_x_vy = NamedSharding(mesh_xy, P(None, "y", None, "x"))
+    if coupling_legs:
+        out_sh = (x4, y4, x4, y4, rep, rep, sh_m) if with_M else (x4, y4, x4, y4, rep, rep)
+    elif with_M:
+        out_sh = (x4, y4, rep, rep, sh_m)
+    else:
+        out_sh = (x4, y4, sh_c_y_cx, sh_v_x_vy, rep, rep)
 
     @partial(jax.jit, out_shardings=out_sh)
     def _split_pad(psi, enk):
@@ -2288,14 +2519,23 @@ def _split_pad_kernel(mesh_xy: Mesh, n_val: int, n_cond: int,
         eps_c = jnp.pad(enk[:, n_val:n_val + n_cond],
                         ((0, 0), (0, nc_pad - n_cond)),
                         constant_values=PAD_EPS_GUARD_RY)
-        psi_v_x = jax.lax.with_sharding_constraint(psi_v, x4)
-        psi_v_y = jax.lax.with_sharding_constraint(psi_v, y4)
+        if coupling_legs:
+            psi_v_x = jax.lax.with_sharding_constraint(psi_v, x4)
+            psi_v_y = jax.lax.with_sharding_constraint(psi_v, y4)
+            psi_c_x = jax.lax.with_sharding_constraint(psi_c, x4)
+            psi_c_y = jax.lax.with_sharding_constraint(psi_c, y4)
+            if with_M:
+                M = compute_pair_amplitude_sharded(psi_c_x, psi_v_y, mesh_xy)
+                return psi_v_x, psi_v_y, psi_c_x, psi_c_y, eps_v, eps_c, M
+            return psi_v_x, psi_v_y, psi_c_x, psi_c_y, eps_v, eps_c
         psi_c_x = jax.lax.with_sharding_constraint(psi_c, x4)
-        psi_c_y = jax.lax.with_sharding_constraint(psi_c, y4)
+        psi_v_y = jax.lax.with_sharding_constraint(psi_v, y4)
         if with_M:
             M = compute_pair_amplitude_sharded(psi_c_x, psi_v_y, mesh_xy)
-            return psi_v_x, psi_v_y, psi_c_x, psi_c_y, eps_v, eps_c, M
-        return psi_v_x, psi_v_y, psi_c_x, psi_c_y, eps_v, eps_c
+            return psi_c_x, psi_v_y, eps_v, eps_c, M
+        psi_c_y_cx = jax.lax.with_sharding_constraint(psi_c, sh_c_y_cx)
+        psi_v_x_vy = jax.lax.with_sharding_constraint(psi_v, sh_v_x_vy)
+        return psi_c_x, psi_v_y, psi_c_y_cx, psi_v_x_vy, eps_v, eps_c
 
     return _split_pad
 
@@ -2320,6 +2560,7 @@ def _interpolate_bse_data_to_grid(
     velocity_pair_gap_ev: float = 0.05,
     velocity_position_fix: bool = False,
     fine_shift=(0.0, 0.0, 0.0),
+    coupling_legs: bool = True,
     wfn=None,
     sym=None,
     log_fn=log.debug,
@@ -2477,7 +2718,8 @@ def _interpolate_bse_data_to_grid(
     # exciton_bands and never reached the ``kgrid_fine`` path.
     from .exciton_bands import resolve_isdf_basis
     centroids_path, keep_idx = resolve_isdf_basis(
-        restart_file, params, input_file, n_rmu_bundle=n_rmu, log=log_fn)
+        restart_file, params, input_file, n_rmu_bundle=n_rmu, log=log_fn,
+        fft_grid=tuple(int(x) for x in wfn_sym[0].fft_grid))
     params["centroids_file"] = centroids_path
     # HOST numpy closed over the trace, not a device_put: an eager device_put
     # of a host array is the hidden-all-gather site; a numpy array becomes an
@@ -2580,10 +2822,34 @@ def _interpolate_bse_data_to_grid(
         del probe
         del bundle.coeffs_fi, velocity
 
-    psi_v_X, psi_v_Y, psi_c_X, psi_c_Y, eps_v, eps_c, M = _split_pad_kernel(
+    from .bse_loading import should_hoist_pair_amplitude
+    hoist_m = should_hoist_pair_amplitude(
+        nk_f, int(nv_pad), int(nc_pad), int(n_rmu_pad), mesh_xy,
+        coupling_legs=bool(coupling_legs))
+    split_fn = _split_pad_kernel(
         mesh_xy, int(n_val), int(n_cond), int(nv_pad), int(nc_pad), int(n_rmu_pad),
-        with_M=True,
-    )(bundle.psi_rmu_Y, bundle.enk_full)
+        with_M=bool(hoist_m), coupling_legs=bool(coupling_legs))
+    psi_c_Y_cX = psi_v_X_vY = None
+    if coupling_legs:
+        psi_v_X, psi_v_Y, psi_c_X, psi_c_Y, eps_v, eps_c, M = split_fn(
+            bundle.psi_rmu_Y, bundle.enk_full)
+    elif hoist_m:
+        psi_c_X, psi_v_Y, eps_v, eps_c, M = split_fn(
+            bundle.psi_rmu_Y, bundle.enk_full)
+        psi_v_X = psi_c_Y = None
+    else:
+        psi_c_X, psi_v_Y, psi_c_Y_cX, psi_v_X_vY, eps_v, eps_c = split_fn(
+            bundle.psi_rmu_Y, bundle.enk_full)
+        psi_v_X = psi_c_Y = M = None
+        log.info(
+            "[kgrid_fine] factorized TDA exchange enabled "
+            "(hoisted M would be %.2f GB/rank; using %.3f GB/rank 2D slices)",
+            16.0 * nk_f * int(nv_pad) * int(nc_pad) * int(n_rmu_pad)
+            / max(1, int(mesh_xy.size)) / 1e9,
+            16.0 * nk_f * (int(nv_pad) + int(nc_pad))
+            * int(psi_c_X.shape[2]) * int(n_rmu_pad)
+            / max(1, int(mesh_xy.size)) / 1e9,
+        )
     # Fine states, M and optional dipoles retain the interpolation results.
     # Drop the fitted basis and unsplit bundle
     # before the V/W interpolation allocates its outputs and scratch.
@@ -2674,15 +2940,11 @@ def _interpolate_bse_data_to_grid(
         # srlr model rows and the Γ head phase all take this array.
         r_mu = w_tile_centroid_frac(wfn, centroids_path, keep, n_rmu,
                                     restart_file=restart_file, log_fn=log_fn)
-        if keep is not None:
-            raise ValueError(
-                "GATE srlr_downfold: the srlr W interpolation on a downfolded "
-                "bundle; want: the native centroid set W0_lr was written in.")
         A_c, D_c, A_f, D_f = _srlr_terms(
             restart_file, wfn, sym, meta, params, coarse_grid=coarse_grid,
             fine_grid=fine_grid, n_rmu=n_rmu, n_rmu_pad=int(W_coarse.shape[0]),
             mesh_xy=mesh_xy, input_file=input_file, centroid_frac=r_mu,
-            log_fn=log_fn)
+            log_fn=log_fn, downfolded=(keep is not None))
 
         # ── fine Γ head scalar (resolved before R-space update) ───────────────
         q0_head_ry = 0.0
@@ -2722,17 +2984,18 @@ def _interpolate_bse_data_to_grid(
         # fine-W HBM by 50% for all arbitrary non-commensurate grids.
         emb = w_pair_embedding(coarse_grid, wfn, r_mu,
                                int(W_coarse.shape[0]), meta.sys_dim)
+        use_real_w_r = bool(data.get("w_r_static_real", False))
         W_R_fine = densify_w_srlr(
             W_coarse, A_c, D_c, A_f, D_f,
             mesh_xy=mesh_xy, w_spec=P("x", "y", None, None, None),
             fine_grid=fine_grid, embedding=emb, output="R",
-            gamma_head=gamma_head)
+            gamma_head=gamma_head, real_output=use_real_w_r)
         del W_coarse, A_c, D_c, A_f, D_f
         log_fn(f"[kgrid_fine] W embedded per centroid pair (Wigner-Seitz) directly in R "
                f"{coarse_grid[0]}x{coarse_grid[1]}x{coarse_grid[2]}→"
                f"{fine_grid[0]}x{fine_grid[1]}x{fine_grid[2]} "
-               f"(output='R', zero fine FFT round-trip) with the SR/LR long-range model "
-               f"re-added in R-space")
+               f"(output='R', dtype={W_R_fine.dtype}, zero fine FFT round-trip) with the "
+               f"SR/LR long-range model re-added in R-space")
         if head_channel is not None:
             log_fn(f"[kgrid_fine] fine Γ head: q0_head="
                    f"{head_channel.get('q0_head', 'rank1')}, diagonal "
@@ -2754,6 +3017,7 @@ def _interpolate_bse_data_to_grid(
         "psi_c_X": psi_c_X, "psi_c_Y": psi_c_Y,
         "psi_v_X": psi_v_X, "psi_v_Y": psi_v_Y,
         "M": M,
+        "psi_c_Y_cX": psi_c_Y_cX, "psi_v_X_vY": psi_v_X_vY,
         "eps_c": eps_c, "eps_v": eps_v,
         **w_updates, "V_q0": V_q0, "q0_head_ry": q0_head_ry,
         "V_q_full": None,                       # finite-q resolvent not a fine use

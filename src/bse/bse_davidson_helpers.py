@@ -1012,6 +1012,11 @@ def payload_w_r(data, mesh_xy, sh, *, include_W=True):
             w_r = ifft(data["W_q"])
             data["W_q"] = None      # release the caller-side reference
             data["W_R"] = maybe_real_w_r(w_r, mesh_xy)
+    elif (isinstance(data["W_R"], jax.Array)
+          and not isinstance(data["W_R"], jax.core.Tracer)
+          and jnp.dtype(data["W_R"].dtype) == jnp.dtype(jnp.complex128)):
+        from bse.bse_stack_matvec import maybe_real_w_r
+        data["W_R"] = maybe_real_w_r(data["W_R"], mesh_xy)
     return data["W_R"]
 
 

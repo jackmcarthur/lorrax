@@ -459,8 +459,8 @@ def test_bse_memory_plan_mos2_8x8_256x256_and_always_min_square_p():
         mesh_shape=(4, 4), budget_bytes=66.36e9, limit_bytes=75.0e9, total_bytes=85.0e9,
         backend="CUDA", linalg="distributed",
     )
-    # Peak is ~32.8 GB at W_ifft with factorized TDA exchange (not ~59 GB hoisted M!).
-    assert 30e9 <= plan.peak_bytes <= 36e9
+    # Peak is ~51.1 GB at W_ifft (5*w_r calibrated on MoS2 8x8 50.92 GB) with factorized TDA exchange.
+    assert 49e9 <= plan.peak_bytes <= 53e9
     assert "W_ifft" in plan.peak_stage.name
     assert "factorized" in plan.peak_stage.bottleneck
     # min_square_p is ALWAYS populated even when peak < 0.85 * budget.

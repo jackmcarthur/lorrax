@@ -913,6 +913,8 @@ def build_bse_memory_plan(
     backend: str = "CPU",
     linalg: str = "auto",
     include_w: bool = True,
+    densified: bool = False,
+    nk_coarse: int | None = None,
 ) -> MemoryPlan:
     """Build the universal ``bse_jax`` :class:`MemoryPlan`."""
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
@@ -926,21 +928,32 @@ def build_bse_memory_plan(
     n_tr = nk * nv * nc * (1 if tda else 2)
     m_max = max(int(max_subspace), 2 * int(n_roots))
     tile = _tile_bytes_default()
-    hoist_m_limit = float(2 * (1 << 30))
+    hoist_m_limit = float(256 << 20)
+    is_densified = bool(densified) or (nk_coarse is not None and int(nk_coarse) < nk)
+    nk_co = max(1, int(nk_coarse)) if (nk_coarse is not None and int(nk_coarse) > 0) else 0
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
         side = max(1, int(math.isqrt(p)))
-        # 1. Load + W_q -> W_R IFFT peak: W_q (2*w_r) + W_R (1*w_r) = 3*w_r, plus V_q0,
-        #    _W_q0_for_precond, TDA (1/sqrt(P)) or full-BSE (2/sqrt(P)) psi legs, and
-        #    hoisted M (<= 2 GiB/rank or non-TDA) vs factorized TDA exchange slices.
+        # 1. Load + W_q -> W_R peak:
+        #    - Non-densified: W_q (2*w_r) + complex IFFT temp (2*w_r) + W_R (1*w_r) = 5*w_r
+        #      (calibrated on MoS2 8x8: 51.1 GB vs measured 50.92 GB).
+        #    - Densified (kgrid_fine): direct float64 W_R_fine (1*w_r) + coarse W_q (2*w_r_co)
+        #      + bounded scan tile (<= TILE_BYTES).
+        #    Plus V_q0, _W_q0_for_precond, TDA (1/sqrt(P)) or full-BSE (2/sqrt(P)) psi legs,
+        #    and hoisted M (<= 256 MiB/rank or non-TDA) vs factorized TDA exchange slices.
         w_r = (8.0 * nk * mu * mu / p) if include_w else 0.0
+        w_r_co = (8.0 * nk_co * mu * mu / p) if (include_w and is_densified and nk_co > 0) else 0.0
         v_0 = c128 * mu * mu / p
-        w_q0 = (c128 * mu * mu / p) if include_w else 0.0
+        w_q0 = ((8.0 if is_densified else c128) * mu * mu / p) if include_w else 0.0
         psi_legs = c128 * nk * (nv + nc) * ns * mu * ((1.0 if tda else 2.0) / side)
         m_full = c128 * nk * nv * nc * mu / p
         factorized = bool(tda) and (m_full > hoist_m_limit)
         m_or_slices = (2.0 * c128 * nk * (nv + nc) * ns * mu / p) if factorized else m_full
-        s_load = 3.0 * w_r + v_0 + w_q0 + psi_legs + m_or_slices
+        if is_densified:
+            w_load_peak = w_r + 2.0 * w_r_co + (min(tile, 2.0 * w_r) if include_w else 0.0)
+        else:
+            w_load_peak = 5.0 * w_r
+        s_load = w_load_peak + v_0 + w_q0 + psi_legs + m_or_slices
         # 2. Davidson solve + tiled exact_diag transient (~0.5 GB hoisted, ~3.5 GB factorized).
         dav_basis = 2.0 * m_max * c128 * n_tr / p
         w_blk = min(tile, 2.0 * w_r) if include_w else 0.0
@@ -949,17 +962,26 @@ def build_bse_memory_plan(
             if factorized else min(0.5e9, 4.0 * m_full)
         )
         s_solve = w_r + w_q0 + v_0 + psi_legs + m_or_slices + max(diag_ws, dav_basis + w_blk)
-        load_lbl = (
-            ("W_q->W_R IFFT + V_q0 + factorized psi" if include_w else "V_q0 + factorized psi")
-            if factorized else
-            ("W_q->W_R IFFT + M + psi_vc" if include_w else "V_q0 + M + psi_vc")
-        )
+        if is_densified:
+            load_lbl = (
+                ("W_R(f64) + V_q0 + factorized psi" if include_w else "V_q0 + factorized psi")
+                if factorized else
+                ("W_R(f64) densify + M + psi_vc" if include_w else "V_q0 + M + psi_vc")
+            )
+            load_name = "1. Inputs & W_densify"
+        else:
+            load_lbl = (
+                ("W_q->W_R IFFT + V_q0 + factorized psi" if include_w else "V_q0 + factorized psi")
+                if factorized else
+                ("W_q->W_R IFFT + M + psi_vc" if include_w else "V_q0 + M + psi_vc")
+            )
+            load_name = "1. Inputs & W_ifft"
         solve_lbl = (
             f"W_R + exact_diag + Dav ({m_max} vecs)" if include_w
             else f"V_q0 + exact_diag + Dav ({m_max} vecs)"
         )
         return (
-            StageEstimate("1. Inputs & W_ifft", s_load,
+            StageEstimate(load_name, s_load,
                           "O(sqrt(P))" if p > 1 and psi_legs > max(w_r, v_0) else "O(1)",
                           load_lbl),
             StageEstimate("2. Davidson solve", s_solve, "O(1)", solve_lbl),

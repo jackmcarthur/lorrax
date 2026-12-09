@@ -1216,8 +1216,38 @@ def _file_rows(result, wfn_path, args):
     return rows
 
 
-def _estimate_bse_n_mu(params: dict, args) -> int:
-    """Fast host-only estimate of centroid count ``n_mu`` for top-of-log MEMORY PLAN."""
+def _estimate_bse_n_mu(params: dict, args, *, restart_file: str | None = None) -> int:
+    """Fast host-only estimate of centroid count ``n_mu`` for top-of-log MEMORY PLAN.
+
+    Reads ``n_rmu_logical`` directly from the resolved restart HDF5 header first
+    so downfolded bundles report their true ``mu_S`` rather than parent ``mu_L``.
+    """
+    rst = restart_file
+    if rst is None:
+        try:
+            from file_io.restart_bundle import _find_restart_file as _find_rst
+            rst = _find_rst(args.input)
+        except Exception:  # noqa: BLE001
+            rst = None
+    if rst and os.path.isfile(str(rst)):
+        try:
+            import h5py
+            import numpy as np
+            with h5py.File(str(rst), "r") as fh:
+                if "n_rmu_logical" in fh:
+                    n_log = int(np.asarray(fh["n_rmu_logical"])[()])
+                    if n_log > 0:
+                        return n_log
+                if "n_rmu_logical" in fh.attrs:
+                    n_log = int(fh.attrs["n_rmu_logical"])
+                    if n_log > 0:
+                        return n_log
+                if "downfold_provenance" in fh and "mu_small" in fh["downfold_provenance"].attrs:
+                    n_log = int(fh["downfold_provenance"].attrs["mu_small"])
+                    if n_log > 0:
+                        return n_log
+        except Exception:  # noqa: BLE001
+            pass
     cf = params.get("centroids_file")
     if cf:
         path = (str(cf) if os.path.isabs(str(cf))
@@ -1318,13 +1348,16 @@ def _report_environment(report, args):
             extra_rows=(("symmetries", symmetry_inline_text(sym)),),
         )
         budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
-        n_mu_est = _estimate_bse_n_mu(params, args)
-        nk_bse = int(sym.nk_tot)
+        n_mu_est = _estimate_bse_n_mu(params, args, restart_file=_rst_path)
+        nk_coarse = int(sym.nk_tot)
+        nk_bse = nk_coarse
+        densified = False
         if kgrid_fine:
             try:
                 parts = [int(x) for x in str(kgrid_fine).replace(",", " ").split()[:3]]
                 if len(parts) == 3:
                     nk_bse = parts[0] * parts[1] * parts[2]
+                    densified = nk_bse > nk_coarse
             except Exception:  # noqa: BLE001
                 pass
         m_max_est = int(args.davidson_m_max or max(10 * int(args.n_eig), 2 * (int(args.n_eig) + int(args.davidson_margin))))
@@ -1336,6 +1369,8 @@ def _report_environment(report, args):
             total_bytes=total_b, backend=backend,
             linalg=str(params.get("linalg") or "auto"),
             include_w=not (bool(args.rpa) or not bool(args.bse)),
+            densified=densified,
+            nk_coarse=nk_coarse if densified else None,
         )
         report.memory_plan(plan)
         report.environment(wfn=wfn, lines=(

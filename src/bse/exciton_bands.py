@@ -566,7 +566,8 @@ def _resolve_isdf_and_dedup_centroids(restart_file, params, input_file, *,
                                       n_rmu_bundle, wfn, log):
     """Resolve the active ISDF centroid file and return fractional coordinates for star-dedup."""
     centroids_path, keep_idx = resolve_isdf_basis(
-        restart_file, params, input_file, n_rmu_bundle=n_rmu_bundle, log=log)
+        restart_file, params, input_file, n_rmu_bundle=n_rmu_bundle, log=log,
+        fft_grid=tuple(int(x) for x in wfn.fft_grid))
     from file_io.centroids import read_centroid_table, rows_to_frac
     _, rows, lattice, _ = read_centroid_table(
         centroids_path, tuple(int(x) for x in wfn.fft_grid))
@@ -1517,7 +1518,7 @@ def build_head_dipole_operand(args, nk, nc_pad, nv_pad, n_val, n_cond,
 
 
 def resolve_isdf_basis(restart_file, params, input_file, *, n_rmu_bundle,
-                       log=log.debug):
+                       log=log.debug, fft_grid=None):
     """``(centroid_table, keep_idx | None)`` — WHICH ISDF basis to fit ψ in.
 
     On a natively-fitted bundle this is the deck's ``centroids_file`` and
@@ -1525,24 +1526,20 @@ def resolve_isdf_basis(restart_file, params, input_file, *, n_rmu_bundle,
     and ``keep_idx`` is ``None``.  That arm is byte-for-byte the program this
     driver has always run.
 
-    ON A DOWNFOLDED BUNDLE THE TWO ARE DIFFERENT OBJECTS, and conflating them
-    is the second of the three ways this driver failed on one (measured
-    2026-08-10, PIPELINE_HEALTH.md).  The small bundle's basis is a SUBSET of
-    the parent's centroid points (``docs/downfold.md``: ψ at the kept
-    centroids is the column slice of the parent's), and the htransform leg must evaluate its fitted
-    nodal basis at those same child points.  The basis itself is the
-    nodal (Loewdin) basis of ``isdf.galerkin``, interpolated on an orbit-closed
-    node set and back-mapped to these rows; centroid rows are evaluation
-    points, not a second state-space fit or rank authority.  This function resolves the parent table
-    only so ``keep_idx`` can identify the child coordinates without inventing
-    another downfold mapping.
+    On a downfolded bundle, self-contained ``N_mu_S``-row child centroid tables
+    are accepted directly (returning ``(child_path, None)``), which covers both
+    subset-CUR bundles carrying ``centroids_frac_<N_S>_downfold.txt`` and
+    fresh-centroid overlap downfolds (``mode == "overlap"`` where ``keep_idx``
+    is absent or empty):
 
-    The parent's table comes off the bundle's own ``downfold_provenance``,
-    not off the deck: a deck copied beside the small bundle names a file that
-    is not there (the walk's first failure — a bare ``FileNotFoundError`` out
-    of ``np.loadtxt``, with nothing to say it was a downfold consequence).
-    The deck is still honoured when it names a readable table of the right
-    size, so a user who has arranged their own is not overruled.
+      1. Check the deck's ``centroids_file``: if readable with
+         ``count == n_rmu_bundle`` (and matching ``centroids_charge_md5`` when
+         stamped), return ``(deck_path, None)``.
+      2. Check ``downfold_provenance["centroids_file"]`` if readable with
+         ``count == n_rmu_bundle`` (and matching ``centroids_charge_md5`` when
+         stamped), return ``(child_path, None)``.
+      3. Fall back to the legacy ``(parent_path, keep_idx)`` resolution only
+         when no ``N_mu_S``-row child table is available.
     """
     _load_deps()
     from file_io import read_downfold_provenance
@@ -1570,15 +1567,96 @@ def resolve_isdf_basis(restart_file, params, input_file, *, n_rmu_bundle,
                 f"this file is needed.)")
         return deck_path, None
 
+    from file_io.centroids import (count_centroid_rows, read_centroid_header,
+                                   read_centroid_table)
+    from file_io.commit_state import open_h5_settled
+    from file_io.wfn_basis import centroid_table_md5
+
+    receipt = None
+    try:
+        with open_h5_settled(restart_file, "r") as fh:
+            raw_r = fh.attrs.get("centroids_charge_md5")
+        if raw_r is not None:
+            receipt = raw_r.decode("utf-8") if isinstance(raw_r, bytes) else str(raw_r)
+    except (OSError, KeyError):
+        receipt = None
+
+    grid = tuple(int(x) for x in fft_grid) if fft_grid is not None else None
+    if grid is None and receipt is not None:
+        wfn_raw = params.get("wfn_file")
+        if wfn_raw:
+            wfn_p = _resolve(str(wfn_raw))
+            if os.path.isfile(wfn_p):
+                try:
+                    from file_io.mf_header import read_mf_header
+                    grid = tuple(int(x) for x in read_mf_header(wfn_p).fft_grid)
+                except Exception:  # noqa: BLE001
+                    grid = None
+
+    def _child_matches(path: str, whence: str) -> bool:
+        if not os.path.isfile(path):
+            return False
+        n_rows = count_centroid_rows(path)
+        if n_rows != int(n_rmu_bundle):
+            log(f"  [downfold] {path} ({whence}) has {n_rows} rows, not the "
+                f"child bundle's {n_rmu_bundle}; skipped.")
+            return False
+        if receipt is not None:
+            if grid is not None:
+                _, idx, lattice, _ = read_centroid_table(path, grid)
+                digest = centroid_table_md5(idx, lattice, grid)
+                if digest != receipt:
+                    log(f"  [downfold] {path} ({whence}) has {n_rows} rows but "
+                        f"centroids_charge_md5 {digest[:12]}... != bundle receipt "
+                        f"{receipt[:12]}...; skipped.")
+                    return False
+            else:
+                hdr_lat = read_centroid_header(path)[1]
+                if hdr_lat is not None:
+                    _, idx, lattice, _ = read_centroid_table(path, hdr_lat)
+                    d_box = centroid_table_md5(idx, lattice, lattice)
+                    d_off = centroid_table_md5(idx, lattice, (0, 0, 0))
+                    if receipt not in (d_box, d_off):
+                        log(f"  [downfold] {path} ({whence}) lattice rows do not "
+                            f"match bundle centroids_charge_md5 {receipt[:12]}...; "
+                            "skipped.")
+                        return False
+        return True
+
+    # 1. Self-contained N_mu_S child table named in the deck.
+    if _child_matches(deck_path, "the deck's centroids_file"):
+        log(f"  [downfold] this bundle is a DOWNFOLD of "
+            f"{prov.get('parent_file', '?')} (mu -> {n_rmu_bundle}).  "
+            f"Resolved self-contained {n_rmu_bundle}-row child table "
+            f"{deck_path} (the deck's centroids_file).")
+        return deck_path, None
+
+    # 2. Self-contained N_mu_S child table stamped in downfold_provenance.
+    child_stamped = prov.get("centroids_file")
+    if child_stamped:
+        child_s = str(child_stamped)
+        child_path = (child_s if os.path.isabs(child_s)
+                      else os.path.join(os.path.dirname(os.path.abspath(restart_file)), child_s))
+        if _child_matches(child_path, "downfold_provenance.centroids_file"):
+            log(f"  [downfold] this bundle is a DOWNFOLD of "
+                f"{prov.get('parent_file', '?')} (mu -> {n_rmu_bundle}).  "
+                f"Resolved self-contained {n_rmu_bundle}-row child table "
+                f"{child_path} (downfold_provenance.centroids_file).")
+            return child_path, None
+
+    # 3. Legacy subset-CUR fallback: parent centroid table + keep_idx.
     keep_idx = prov.get("keep_idx")
     mu_parent = int(prov.get("parent_mu", 0))
-    if keep_idx is None:
+    mode = str(prov.get("mode", "")).strip().lower()
+    if keep_idx is None or np.asarray(keep_idx).size == 0:
         raise SystemExit(
-            f"exciton_bands: {restart_file} carries a downfold_provenance "
-            f"group with no keep_idx dataset, so there is no way to map its "
-            f"mu={n_rmu_bundle} basis back to the parent's centroid points.  "
-            f"The bundle predates the stamp; re-run gw.downfold_cli on the "
-            f"parent to produce one this driver can open.")
+            f"exciton_bands: {restart_file} is a downfolded bundle "
+            f"(mode={mode or 'unknown'}, mu={n_rmu_bundle}) with no readable "
+            f"{n_rmu_bundle}-row child centroid table (checked deck {deck_path}"
+            + (f" and provenance {child_stamped}" if child_stamped else "")
+            + ") and no keep_idx dataset to map back to the parent's centroid "
+            f"points.  Point centroids_file at the {n_rmu_bundle}-row child "
+            f"centroid table (or re-run gw.downfold_cli).")
     keep_idx = np.asarray(keep_idx, dtype=np.int64)
     if keep_idx.shape[0] != int(n_rmu_bundle):
         raise SystemExit(
@@ -1596,7 +1674,6 @@ def resolve_isdf_basis(restart_file, params, input_file, *, n_rmu_bundle,
     for path, whence in cands:
         if not os.path.isfile(path):
             continue
-        from file_io.centroids import count_centroid_rows
         n_rows = count_centroid_rows(path)
         if mu_parent and n_rows != mu_parent:
             log(f"  [downfold] {path} ({whence}) has {n_rows} rows, not the "
@@ -1613,16 +1690,13 @@ def resolve_isdf_basis(restart_file, params, input_file, *, n_rmu_bundle,
 
     raise SystemExit(
         f"exciton_bands: {restart_file} is a downfolded bundle (mu "
-        f"{mu_parent} -> {n_rmu_bundle}) and this driver needs the PARENT "
-        f"run's centroid table to refit psi(k+Q); none of "
+        f"{mu_parent} -> {n_rmu_bundle}) and this driver needs either a "
+        f"readable {n_rmu_bundle}-row child centroid table or the PARENT "
+        f"run's {mu_parent}-row centroid table; none of "
         f"{[c[0] for c in cands]} is a readable {mu_parent}-row table.\n"
-        f"  Why the parent table: keep_idx names rows of that table; it is "
-        f"the coordinate authority needed to evaluate the nodal basis "
-        f"directly at the child points.  It is not a parent-width fit.\n"
-        f"  Fix: re-run gw.downfold_cli with parent_centroids_file set to "
-        f"the parent deck's centroids_file (the driver then records its path "
-        f"on the bundle and this resolves itself), or point this deck's "
-        f"centroids_file at that table directly.")
+        f"  Fix: point this deck's centroids_file at the {n_rmu_bundle}-row "
+        f"child centroid table (centroids_frac_{n_rmu_bundle}_downfold.txt) "
+        f"or at the parent's {mu_parent}-row table.")
 
 
 def _certify_refit_against_stored(cert_idx, Qpath, evs_refit_route,
@@ -3501,23 +3575,21 @@ def main(argv=None):
                 W_q, data["W_q"] = data["W_q"], None
                 r_mu, _geom = _w_tile_gauge(
                     wfn, centroids_path, keep_idx, n_rmu, restart_file, log)
-                if keep_idx is not None:
-                    raise ValueError(
-                        "GATE srlr_downfold: --w-coarse-grid on a downfolded "
-                        "bundle; want: the native centroid set W0_lr was written in.")
                 A_c, D_c, A_f, D_f = _srlr_terms(
                     restart_file, wfn, sym, meta, params, coarse_grid=cg,
                     fine_grid=(nkx, nky, nkz), n_rmu=n_rmu,
                     n_rmu_pad=int(W_q.shape[0]), mesh_xy=mesh_xy,
                     input_file=args.input, centroid_frac=r_mu,
-                    lr_grid=(nkx, nky, nkz), log_fn=log)
+                    lr_grid=(nkx, nky, nkz), log_fn=log,
+                    downfolded=(keep_idx is not None))
                 W_q, n_mu_w = decimate_W_q_to_subgrid(W_q, cg), int(W_q.shape[0])
                 W_R = densify_w_srlr(
                     W_q, A_c, D_c, A_f, D_f,
                     mesh_xy=mesh_xy, w_spec=sh.W.spec,
                     fine_grid=(nkx, nky, nkz),
                     embedding=w_pair_embedding(cg, wfn, r_mu, n_mu_w, meta.sys_dim),
-                    output="R")
+                    output="R",
+                    real_output=bool(data.get("w_r_static_real", False)))
                 # Queued reads own their inputs; the Q sweep needs only W_R.
                 del W_q, A_c, D_c, A_f, D_f
                 log(f"[coarse-W] W sampled on {cg[0]}x{cg[1]}x{cg[2]} sub-grid of "

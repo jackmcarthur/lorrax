@@ -31,7 +31,7 @@ from common.log import get_logger
 log = get_logger(__name__)
 
 
-_HOIST_M_MAX_BYTES_PER_RANK = 2 * (1 << 30)
+_HOIST_M_MAX_BYTES_PER_RANK = 256 << 20
 
 
 def should_hoist_pair_amplitude(
@@ -48,7 +48,7 @@ def should_hoist_pair_amplitude(
     Always returns ``True`` when ``coupling_legs=True`` (full non-TDA BSE) or
     when ``LORRAX_BSE_FACTORIZED_EXCHANGE=0``. Returns ``False`` when
     ``LORRAX_BSE_FACTORIZED_EXCHANGE=1`` or when hoisted ``M`` exceeds
-    2 GiB/rank (e.g. ``MoS2 8x8`` 256x256 at P=16 where ``M`` is 26.6 GB/rank).
+    256 MiB/rank (e.g. ``MoS2 8x8`` 256x256 at P=16 where ``M`` is 26.6 GB/rank).
     """
     if coupling_legs:
         return True
@@ -796,6 +796,7 @@ def load_bse_data_from_restart_sharded(
                 velocity_position_fix=bool(velocity_position_fix),
                 velocity_pair_gap_ev=float(velocity_pair_gap_ev),
                 fine_shift=fine_shift,
+                coupling_legs=bool(coupling_legs),
                 wfn=wfn,
                 sym=sym)
         if V_q_irr_coarse is not None and data.get("V_q_coarse") is None:

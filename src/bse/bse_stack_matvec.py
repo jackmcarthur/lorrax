@@ -815,7 +815,13 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
 
         leg_bytes = 4 * -(-rank // 4) * (bm + bn) if route_name == "fused" else 0
         per_trial = 16 * nk * ns * (n_c * bn + leg_bytes)
-        bt_fit = tiles.tile_units(2 * per_trial, n_trials, floor=1)
+        hoist_r = (
+            route_name != "fused"
+            and not coupling
+            and nm > 1
+            and (3 * per_trial <= tiles.TILE_BYTES)
+        )
+        bt_fit = tiles.tile_units((3 if hoist_r else 2) * per_trial, n_trials, floor=1)
         n_tbatches = -(-n_trials // bt_fit)
         bt = -(-n_trials // n_tbatches)
 
@@ -832,7 +838,7 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                 return fused[1].prep_r(jnp.concatenate([jnp.conj(nu_b[0]), jnp.conj(nu_b[1])], axis=1))
             return None
 
-        def _eval_block(xs_batch, mu_i, nu_j, W_ij, rr_inv):
+        def _eval_block(xs_batch, mu_i, nu_j, W_ij, rr_inv, R_batch=None):
             if route_name == "fused":
                 pc_t = fused[0](mu_i[0])
                 if coupling:
@@ -841,6 +847,14 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
                 return _fused_block_batch_A(fused, xs_batch, mu_i, nu_j, W_ij, pc_t, inv_leg=inv)
             if cast_real_w and not jnp.iscomplexobj(W_ij):
                 W_ij = W_ij.astype(jnp.result_type(xs_batch[0].dtype, mu_i[0].dtype, nu_j[0].dtype))
+            if R_batch is not None:
+                def _from_r(r_b):
+                    T_b = jnp.einsum("kctM,kcsN->ktMsN", mu_i[0], r_b)
+                    return _rank_partial(_decode_tm(_xla_conv(kconv, T_b, W_ij, cast_real_w=False), mu_i[0]))
+                if int(R_batch.shape[0]) == 1:
+                    return _from_r(R_batch[0])[None]
+                _, A_ij = lax.scan(lambda _, r_b: (None, _from_r(r_b)), None, R_batch, unroll=1)
+                return A_ij
             if int(xs_batch[0].shape[0]) == 1:
                 return _rank_partial(single_block(tuple(a[0] for a in xs_batch), mu_i, nu_j, W_ij))[None]
             _, A_ij = lax.scan(
@@ -857,11 +871,13 @@ def _blocked_w_term(plan, W_R, w_layout, *, route_name: str, rank: int,
             def nu_step(WX, j):
                 nu_j, n0 = _take_block(nu, j, bn, nu_loc)
                 rr_inv = _prep_r_inv(nu_j)
+                R_j = (jnp.einsum("kvsN,bcvk->bkcsN", jnp.conj(nu_j[0]), xs_batch[0])
+                       if hoist_r else None)
 
                 def mu_step(A_j, i):
                     mu_i, m0 = _take_block(mu, i, bm, mu_loc)
                     W_ij = w_layout(_w_block(W_R, m0, n0, bm, bn))
-                    return A_j + _eval_block(xs_batch, mu_i, nu_j, W_ij, rr_inv), None
+                    return A_j + _eval_block(xs_batch, mu_i, nu_j, W_ij, rr_inv, R_batch=R_j), None
 
                 A0 = mark_varying(jnp.zeros((int(xs_batch[0].shape[0]), nk, n_c, ns, bn), mu[0].dtype),
                                   ("x", "y"))
