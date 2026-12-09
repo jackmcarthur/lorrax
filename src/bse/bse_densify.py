@@ -2485,11 +2485,15 @@ def _coefficients_by_q(coeffs, carrier, mesh_xy):
     """
     from common.staged_reshard import (face_to_batch_reshard,
                                        face_to_batch_reshard_supported)
-    padded = _sjit(_pad_q_op, NamedSharding(mesh_xy, P(None, "x", "y")), ("carrier",))(
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    if int(coeffs.shape[1]) % px == 0 and int(coeffs.shape[2]) % py == 0:
+        padded = _sjit(_pad_q_op, NamedSharding(mesh_xy, P(None, "x", "y")), ("carrier",))(
+            coeffs, int(carrier))
+        if face_to_batch_reshard_supported(mesh_xy, padded.shape):
+            return face_to_batch_reshard(mesh_xy)(padded)
+        return _sjit(_id_op, NamedSharding(mesh_xy, P(("x", "y"), None, None)))(padded)
+    return _sjit(_pad_q_op, NamedSharding(mesh_xy, P(("x", "y"), None, None)), ("carrier",))(
         coeffs, int(carrier))
-    if face_to_batch_reshard_supported(mesh_xy, padded.shape):
-        return face_to_batch_reshard(mesh_xy)(padded)
-    return _sjit(_id_op, NamedSharding(mesh_xy, P(("x", "y"), None, None)))(padded)
 
 
 @lru_cache(maxsize=16)

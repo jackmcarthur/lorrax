@@ -825,3 +825,20 @@ def test_find_gapped_lower_manifold_split_isolates_semicore_for_bse_densify():
     assert split.isolated is True
     assert int(split.b_split) == 8
     assert float(split.global_gap_ev) > 20.0
+
+
+def test_coefficients_by_q_handles_indivisible_band_count_p4():
+    """_coefficients_by_q pads cleanly to q-sharded layout even when nb is not divisible by py."""
+    from bse import bse_densify as BD
+    from common.collectives import device_put_process_local, gather_to_host
+
+    mesh = _mesh_2x2()
+    rng = np.random.default_rng(2399)
+    # Odd nb=7 (not divisible by py=2) mirrors primitive MoS2 semicore-isolated 5v+2c window.
+    arr = rng.standard_normal((10, 12, 7)) + 1j * rng.standard_normal((10, 12, 7))
+    coeffs = device_put_process_local(arr, NamedSharding(mesh, P(None, "x", None)))
+    out = BD._coefficients_by_q(coeffs, carrier=12, mesh_xy=mesh)
+    assert out.shape == (12, 12, 7)
+    got = np.asarray(gather_to_host(out))
+    np.testing.assert_allclose(got[:10], arr, atol=1e-14)
+    np.testing.assert_allclose(got[10:], 0.0, atol=1e-14)
