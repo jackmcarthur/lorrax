@@ -1806,6 +1806,25 @@ def _pad_mu_xy_program(mesh_xy, mu_xy_pad: int):
     return _go
 
 
+@lru_cache(maxsize=8)
+def _reshard_wfn_k0_program(mesh_xy, axis_name: str):
+    """Slice ``k=0`` and reshard ``(1, nb_pad, ns, ngkmax)`` from ``('x','y')`` to ``axis_name``.
+
+    Loading ``WFN.h5`` with ``P(None, ('x','y'), None, None)`` satisfies PHDF5's
+    ``nb_padded % world == 0`` invariant on every mesh and tail band chunk; this
+    program then promotes the single-``k`` tile to ``P('x', None, None)`` or
+    ``P('y', None, None)`` for the 2D band-chunk contraction.
+    """
+    in_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
+    out_sh = NamedSharding(mesh_xy, P(axis_name, None, None))
+
+    @partial(jax.jit, in_shardings=in_sh, out_shardings=out_sh)
+    def _go(c4d):
+        return jax.lax.with_sharding_constraint(c4d[0], out_sh)
+
+    return _go
+
+
 def _project_lr_Z_distributed(
     *,
     wfn,
@@ -1852,10 +1871,11 @@ def _project_lr_Z_distributed(
     r0, r1 = int(right_abs[0]), int(right_abs[1])
     complete_lr = (l0, l1) != (r0, r1)
     # Bound BOTH WFN(G) chunk (<= 192/256 MiB/rank) AND unfolded psi chunk (<= 256 MiB/rank
-    # at P(None, None, None, 'x') = 1/px), aligned to lcm(px, py) for rectangular-mesh safety.
+    # at P(None, None, None, 'x') = 1/px), aligned to world = px*py so PHDF5 WfnLoader
+    # reads at canonical P(None, ('x','y'), None, None) match unfolded psi band padding exactly.
     ngkmax = int(gvecs_full.shape[1])
     ns_wfn = int(wfn.nspinor)
-    b_align = int(np.lcm(px, py))
+    b_align = int(world)
     mu_per_x = max(1, (mu_packed + px - 1) // px)
     per_band_wfn_x = max(1, 16 * ns_wfn * max(1, ngkmax))
     per_band_unf = max(1, 16 * nk * ns_wfn * mu_per_x)
@@ -1868,8 +1888,9 @@ def _project_lr_Z_distributed(
     bn_chunk = min(max(b_align, min(512, max_bands_y)), max(b_align, ((r1 - r0 + b_align - 1) // b_align) * b_align))
 
     rep_sh = NamedSharding(mesh_xy, P())
-    sh_c1 = P(None, "x", None, None)
-    sh_c2 = P(None, "y", None, None)
+    sh_wfn = P(None, ("x", "y"), None, None)
+    reshard_c1 = _reshard_wfn_k0_program(mesh_xy, "x")
+    reshard_c2 = _reshard_wfn_k0_program(mesh_xy, "y")
     sh_mu_xy = NamedSharding(mesh_xy, P(("x", "y")))
 
     pad_mu_xy = _pad_mu_xy_program(mesh_xy, mu_xy_pad)
@@ -1903,14 +1924,14 @@ def _project_lr_Z_distributed(
         p_dev.delete()
 
     # Cache left-window WFN chunks on host ONLY when per-rank host RAM <= 4 GiB; else load on demand.
-    est_c_l_host_per_rank = (l1 - l0) * nk * ns_wfn * ngkmax * 16 / max(1, px)
+    est_c_l_host_per_rank = (l1 - l0) * nk * ns_wfn * ngkmax * 16 / max(1, world)
     cache_c_l = (est_c_l_host_per_rank <= float(4 << 30))
     c_L_spills: list[list] | None = None
     if cache_c_l:
         c_L_spills = [[None] * len(m_blocks) for _ in range(nk)]
         for k in range(nk):
             for mi, (m0, m1) in enumerate(m_blocks):
-                c_dev = wfn.load(bands=(m0, m1), k=[k], sharding=sh_c1)
+                c_dev = wfn.load(bands=(m0, m1), k=[k], sharding=sh_wfn)
                 c_L_spills[k][mi] = spill_to_host(c_dev)
                 c_dev.delete()
 
@@ -1919,8 +1940,8 @@ def _project_lr_Z_distributed(
             c1_4d = restore_from_host(c_L_spills[k_idx][mi])
         else:
             m0, m1 = m_blocks[mi]
-            c1_4d = wfn.load(bands=(m0, m1), k=[k_idx], sharding=sh_c1)
-        c1_dev = c1_4d[0]
+            c1_4d = wfn.load(bands=(m0, m1), k=[k_idx], sharding=sh_wfn)
+        c1_dev = reshard_c1(c1_4d)
         c1_4d.delete()
         return c1_dev
 
@@ -1936,8 +1957,8 @@ def _project_lr_Z_distributed(
     for n0, n1 in n_blocks:
         psi_R_allk = _unfold_band_chunk(n0, n1, b_align)
         for k_big in range(nk):
-            c2_dev_4d = wfn.load(bands=(n0, n1), k=[k_big], sharding=sh_c2)
-            c2_dev = c2_dev_4d[0]
+            c2_dev_4d = wfn.load(bands=(n0, n1), k=[k_big], sharding=sh_wfn)
+            c2_dev = reshard_c2(c2_dev_4d)
             c2_dev_4d.delete()
             p2_k = psi_R_allk[k_big]
             gv_big = gvecs_full[k_big, :int(ngk_full[k_big])]
