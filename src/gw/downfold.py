@@ -156,6 +156,7 @@ __all__ = [
     "SelectionReport",
     "StarStability",
     "pair_density_gram",
+    "pair_density_gram_parent",
     "negate_q_index",
     "select_cur_centroids",
     "centroid_orbit_id",
@@ -163,6 +164,7 @@ __all__ = [
     "orbit_complete_keep",
     "child_unfold_tables",
     "slice_psi_to_centroids",
+    "slice_psi_chunk_y",
     "pool_gram_spectrum",
     "build_transfer",
     "record_kept_rank",
@@ -174,6 +176,8 @@ __all__ = [
     "resident_bytes_per_rank",
     "describe_price",
     "transform_head_vector",
+    "transform_lr_q_slice",
+    "transform_head_wings",
     "observable_norm2",
     "epsilon_w",
     "R19_ANCHOR",
@@ -183,12 +187,11 @@ __all__ = [
 ]
 
 
-#: The documented default for ``downfold_rcond``.  ``DOWNFOLD_RANK_PROBE.md``
-#: §1: at a 20-band window the pair-density Gram holds ~190 independent
-#: directions and the rcond that selects them is 1.1e-6 (si_bse_debug reads
-#: 196 at 1e-6, hbn_cohsex_debug 185).  Below 1e-8 the retained "rank" stops
-#: being a ceiling and starts tracking the size of the candidate pool.
-DEFAULT_RCOND = 1.1e-6
+#: The documented default for ``downfold_rcond`` — matches GW ISDF
+#: (``ZETA_RCOND_DEFAULT = 1e-8``).  The older 1.1e-6 cut over-truncated narrow
+#: BSE windows (2.087 eV BSE error on Si) and induced rank jumps across q that
+#: degraded Wigner-Seitz ``srlr`` interpolation.
+DEFAULT_RCOND = 1e-8
 
 #: Printed beside every margin, because the margin is only meaningful next to
 #: a case where loosening the cut destroyed the answer.
@@ -423,6 +426,58 @@ def pair_density_gram(psi_X, psi_Y, window: BandWindow, *, kgrid, mesh_xy):
         psi_X[:, :, br0:br1, :], psi_Y[:, br0:br1, :, :],
         psi_X[:, :, bl0:bl1, :], psi_Y[:, bl0:bl1, :, :],
         kgrid=grid, mesh_xy=mesh_xy, q_order=negate_q_index(grid))
+
+
+def pair_density_gram_parent(
+    psi_left_mun,
+    psi_right_nmu,
+    window: BandWindow,
+    *,
+    left_plan,
+    right_plan=None,
+    kgrid,
+    mesh_xy,
+    q_rows=None,
+    band_offset: int = 0,
+):
+    """Exact ``+q`` pair-density Gram ``S_AB(q)`` from raw-parent wavefunctions.
+
+    Computes ``(len(q_rows), mu_left_packed, mu_right_packed)`` at ``P(None, 'x', 'y')``
+    directly on raw-parent faces via rectangular Mode-1 :func:`isdf.core.c_q_from_psi_sm`
+    (CUDA ``lorrax_mathdx_kconv_parent``, ROCm ``lorrax_kdft_kconv_parent``, CPU ``fftw``),
+    never unfolding wavefunctions to the full BZ.
+    """
+    from isdf.core import c_q_from_psi_sm
+
+    grid = tuple(int(v) for v in kgrid)
+    nb_pad = int(psi_left_mun.shape[3])
+    off = int(band_offset)
+    (bl0, bl1), (br0, br1) = window.left, window.right
+    w_right = np.zeros((nb_pad,), dtype=np.float64)
+    w_left = np.zeros((nb_pad,), dtype=np.float64)
+    r0, r1 = int(br0) - off, int(br1) - off
+    l0, l1 = int(bl0) - off, int(bl1) - off
+    if not (0 <= r0 < r1 <= nb_pad and 0 <= l0 < l1 <= nb_pad):
+        raise ValueError(
+            f"pair_density_gram_parent: shifted window left={(l0, l1)}, "
+            f"right={(r0, r1)} out of band slice extent {nb_pad} (band_offset={off})")
+    w_right[r0:r1] = 1.0
+    w_left[l0:l1] = 1.0
+    # Matches pair_density_gram's exact +q labelling: l leg carries window.right,
+    # r leg carries window.left, and q_order=negate_q_index(grid) evaluates at -q.
+    return c_q_from_psi_sm(
+        psi_left_mun,
+        psi_right_nmu_parent=psi_right_nmu,
+        weight_l=w_right,
+        weight_r=w_left,
+        k_unfold_plan=left_plan,
+        right_plan=right_plan,
+        kgrid=grid,
+        mesh_xy=mesh_xy,
+        q_rows=q_rows,
+        q_order=negate_q_index(grid),
+        equal_windows=window.symmetric,
+    )
 
 
 def negate_q_index(kgrid) -> np.ndarray:
@@ -866,9 +921,35 @@ def _floor_selection_to_orbits(
     return keep_idx, realized, int(mu_S), int(k_fit), rank_i
 
 
+@lru_cache(maxsize=16)
+def _face_to_row_sharded_program(mesh_xy, select_axis):
+    """Convert 2D ``(M_pad, M_pad)`` at ``P('x', 'y')`` to ``P(select_axis, None)`` via ``all_to_all('y')``."""
+    from jax import shard_map
+
+    py = int(mesh_xy.shape["y"])
+    out_sh = NamedSharding(mesh_xy, P(select_axis, None))
+    if select_axis == ("x", "y") and py > 1:
+        def _local(s_loc):
+            return jax.lax.all_to_all(s_loc, "y", split_axis=0, concat_axis=1, tiled=True)
+
+        sm = shard_map(
+            _local, mesh=mesh_xy,
+            in_specs=P("x", "y"),
+            out_specs=P(("x", "y"), None),
+            check_vma=False,
+        )
+        return jax.jit(sm, out_shardings=out_sh)
+
+    def _pass(s):
+        return s
+
+    return jax.jit(_pass, out_shardings=out_sh)
+
+
 def select_cur_centroids(
     S_q0, mu_small, *, rcond: float, select_tol: float | None,
     mesh_xy, mu_large_logical: int, print_fn=print, sym_perm=None,
+    validate_ceiling: bool | None = None,
 ):
     """Pick μ_S of the parent's centroids against the retained window.
 
@@ -948,48 +1029,25 @@ def select_cur_centroids(
     mu_L = int(mu_large_logical)
 
     # ---- 1. THE CEILING.  Eigenvalue rank of the pool Gram at rcond. ----
-    # The spectrum comes off the device face through distrib_la; the μ_L²
-    # Gram is never gathered (it was 0.58 GB per process at μ_L 6000, solved
-    # twice on every host).
-    _pool_ev = pool_gram_spectrum(S_q0, mesh_xy, mu_L)
-    pool_rep = _eigen_rank(_pool_ev, rcond, label="downfold pool Gram (q=0)")
-    ceiling = int(pool_rep.rank_criterion)
-
-    # ---- 1b. THE CEILING MUST NOT LAND MID-MULTIPLET. -------------------
-    # The ceiling is a rank cut through the pool Gram's eigenvalue spectrum,
-    # and it is the number every μ_S is validated against.  If that cut falls
-    # inside a degenerate block, then μ_S = ceiling selects a symmetry-
-    # arbitrary slice of an eigenspace, S_SS is not a representation of the
-    # point group, and the CUR pivot order — which is what actually picks the
-    # centroids — is choosing between directions the spectrum cannot
-    # distinguish.  ``common/spectral_closure`` moves the ceiling off the
-    # block by DROPPING the block whole (owner ruling 2026-08-10), so the
-    # ceiling comes DOWN — the same FLOOR direction the orbit selection below
-    # takes, and the two compose without either restating the other's rule.
-    # Everything downstream here — the refusal, the orbit floor, the report —
-    # is stated against the RESOLVED ceiling rather than against the raw rank,
-    # so this call site does not need to know which boundary was chosen.
-    #
-    # This is the answer to the CUR-pivot symmetry-stability question the
-    # q_irr-native lane runs into: pivot stability inside a degenerate block
-    # is not recoverable by choosing pivots more carefully, because the block
-    # has no preferred basis.  The only stable choices are "all of it" or
-    # "none of it", and this is the seam that enforces that.
-    #
-    # THE TWO QUANTISATIONS ON THIS PATH NOW POINT THE SAME WAY, which they
-    # did not when this guard landed.  The ceiling floors (here) and μ_S
-    # floors onto whole orbits, so the realized basis is ≤ the request is ≤ a
-    # ceiling that is itself ≤ what rank_criterion proposed.  Both are
-    # kept-set quantities and both round DOWN; ``common/spectral_closure``'s
-    # TWO-RULE FAMILY section carries the rule and the band-window exception.
-    ceiling, _sc_pool = spectral_closure.resolve_spectral_cut(
-        _pool_ev, ceiling, where="downfold pool Gram (q=0) rank ceiling",
-        rcond=float(rcond), log=print_fn)
-    if not _sc_pool["fired"]:
-        log.info(spectral_closure.describe_clean(
-            _sc_pool, where="downfold pool Gram (q=0) rank ceiling"))
-
+    # Only diagonalise the full (mu_L, mu_L) pool Gram when ``mu_small == 'auto'``
+    # or ``validate_ceiling`` is explicitly enabled (avoids an O(N_L^3) eigh on
+    # 45k x 45k parents when an explicit integer mu_small is requested).
     requested_auto = isinstance(mu_small, str) and str(mu_small).strip().lower() == "auto"
+    do_ceiling = True if (requested_auto or validate_ceiling is None) else bool(validate_ceiling)
+    if do_ceiling:
+        _pool_ev = pool_gram_spectrum(S_q0, mesh_xy, mu_L)
+        pool_rep = _eigen_rank(_pool_ev, rcond, label="downfold pool Gram (q=0)")
+        ceiling = int(pool_rep.rank_criterion)
+        ceiling, _sc_pool = spectral_closure.resolve_spectral_cut(
+            _pool_ev, ceiling, where="downfold pool Gram (q=0) rank ceiling",
+            rcond=float(rcond), log=print_fn)
+        if not _sc_pool["fired"]:
+            log.info(spectral_closure.describe_clean(
+                _sc_pool, where="downfold pool Gram (q=0) rank ceiling"))
+    else:
+        pool_rep = None
+        ceiling = mu_L
+
     if requested_auto:
         mu_S = ceiling
         # LOUD, at selection time, before the expensive stages — because the
@@ -1048,8 +1106,7 @@ def select_cur_centroids(
         mu_L, M_pad, n_dev, name="downfold parent-centroid carrier")
     n_pad = M_pad - mu_L
 
-    G_rows = jax.lax.with_sharding_constraint(
-        S_q0, NamedSharding(mesh_xy, P(select_axis, None)))
+    G_rows = _face_to_row_sharded_program(mesh_xy, select_axis)(S_q0)
     # Pads are zero and a Gram diagonal is non-negative, so the face's max is
     # the logical block's.
     d0max = float(np.asarray(gather_to_host(_diag_max_of(mesh_xy)(S_q0))))
@@ -1479,6 +1536,27 @@ def slice_psi_to_centroids(psi_X, psi_Y, keep_idx, mu_small_pad, mesh_xy):
             _select(psi_Y, 3, "y", P(None, None, None, "y")))
 
 
+def slice_psi_chunk_y(psi_nmu_chunk, keep_idx, mu_small_pad: int, mesh_xy):
+    """Slice a 2D face ``(nk_p, nb_c, ns, mu_L_pad)`` at ``P(None, 'x', None, 'y')`` along ``mu``."""
+    keep = np.asarray(keep_idx, dtype=np.int32)
+    n_keep = int(keep.shape[0])
+    pad = int(mu_small_pad) - n_keep
+    if pad < 0:
+        raise ValueError(
+            f"downfold: mu_small_pad={mu_small_pad} is below kept count {n_keep}")
+    local = int(psi_nmu_chunk.shape[3]) // int(mesh_xy.shape["y"])
+    indices = np.pad(
+        (keep // local) * (local + 1) + keep % local,
+        (0, pad),
+        constant_values=local,
+    )
+    from common.collectives import device_put_process_local
+    idx_dev = device_put_process_local(
+        np.asarray(indices, dtype=np.int32), NamedSharding(mesh_xy, P()))
+    return _slice_centroids_program(
+        mesh_xy, 3, P(None, "x", None, "y"), local + 1)(psi_nmu_chunk, idx_dev)
+
+
 # ---------------------------------------------------------------------------
 # D3 — the transfer solve
 # ---------------------------------------------------------------------------
@@ -1745,19 +1823,193 @@ def congruence(mesh_xy, *, axes=("x", "y")):
 
 def transform_head_vector(g0_L, T_x, q_index: int, mesh_xy, *,
                           axes=("x", "y")):
-    """``g0_S = conj(T[q]) · g0_L`` keeping ``T[q]`` 2-D sharded ``P(x, y)``."""
+    """``g0_S = conj(T[q]) · g0_L`` keeping ``T[q]`` 2-D sharded ``P(x, y)`` (zero all-gather)."""
+    from jax import shard_map
+    from common.collectives import to_transpose_partner
+
     ax_x, ax_y = axes
     px, py = int(mesh_xy.shape[ax_x]), int(mesh_xy.shape[ax_y])
     T_q = jnp.take(T_x, q_index, axis=0)
-    if px == py and int(T_q.shape[0]) % px == 0 and int(T_q.shape[1]) % py == 0:
-        T_q = jax.lax.with_sharding_constraint(T_q, NamedSharding(mesh_xy, P(ax_x, ax_y)))
-        g0 = jax.lax.with_sharding_constraint(g0_L, NamedSharding(mesh_xy, P(ax_y)))
-    else:
-        T_q = jax.lax.with_sharding_constraint(T_q, NamedSharding(mesh_xy, P(None, None)))
-        g0 = jax.lax.with_sharding_constraint(g0_L, NamedSharding(mesh_xy, P(None)))
+    if (ax_x == "x" and ax_y == "y" and px == py
+            and int(T_q.shape[0]) % px == 0 and int(T_q.shape[1]) % py == 0):
+        T_q = jax.lax.with_sharding_constraint(T_q, NamedSharding(mesh_xy, P("x", "y")))
+        g0 = jax.lax.with_sharding_constraint(g0_L, NamedSharding(mesh_xy, P("y")))
+
+        def _local(t_loc, g_loc):
+            part = jnp.einsum("mn,n->m", jnp.conj(t_loc), g_loc)
+            out_x = jax.lax.psum(part, "y")
+            return to_transpose_partner(out_x, px)
+
+        return shard_map(
+            _local, mesh=mesh_xy,
+            in_specs=(P("x", "y"), P("y")),
+            out_specs=P("y"),
+            check_vma=False,
+        )(T_q, g0)
+
+    T_q = jax.lax.with_sharding_constraint(T_q, NamedSharding(mesh_xy, P(None, None)))
+    g0 = jax.lax.with_sharding_constraint(g0_L, NamedSharding(mesh_xy, P(None)))
     out = jnp.einsum("mn,n->m", jnp.conj(T_q), g0, optimize=True)
     return jax.lax.with_sharding_constraint(
         out, NamedSharding(mesh_xy, P("y") if int(T_q.shape[0]) % py == 0 else P(None)))
+
+
+@lru_cache(maxsize=16)
+def _transform_lr_q_program(mesh_xy):
+    """Cached 2D sharded ``Ft_S = Ft_L @ T_q^H`` returning ``P(None, None, ('x', 'y'))``."""
+    from jax import shard_map
+
+    py = int(mesh_xy.shape["y"])
+
+    def _local(ft_l_y, t_xy):
+        # ft_l_y: (1, n_L, mu_L / py), t_xy: (1, mu_S / px, mu_L / py)
+        part = jnp.einsum("qal,qsl->qas", ft_l_y, jnp.conj(t_xy))
+        ft_s_x = jax.lax.psum(part, "y")  # (1, n_L, mu_S / px), replicated along y
+        sub = int(ft_s_x.shape[2]) // py
+        return jax.lax.dynamic_slice_in_dim(
+            ft_s_x, jax.lax.axis_index("y") * sub, sub, axis=2)
+
+    sm = shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, None, "y"), P(None, "x", "y")),
+        out_specs=P(None, None, ("x", "y")),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P(None, None, ("x", "y"))))
+
+
+def transform_lr_q_slice(Ft_L_q, T_q, mesh_xy):
+    """Transport 1-q ``W0_lr/Ft`` row: ``Ft_S_q = Ft_L_q @ T_q^H`` (zero all-gather)."""
+    py = int(mesh_xy.shape["y"])
+    px = int(mesh_xy.shape["x"])
+    mu_s = int(T_q.shape[1])
+    mu_l = int(T_q.shape[2])
+    if mu_s % (px * py) == 0 and mu_l % py == 0:
+        from distrib_la import ensure_sharding
+        ft_y = ensure_sharding(Ft_L_q, NamedSharding(mesh_xy, P(None, None, "y")))
+        t_xy = ensure_sharding(T_q, NamedSharding(mesh_xy, P(None, "x", "y")))
+        return _transform_lr_q_program(mesh_xy)(ft_y, t_xy)
+    out = jnp.einsum("qal,qsl->qas", Ft_L_q, jnp.conj(T_q), optimize=True)
+    return jax.lax.with_sharding_constraint(
+        out, NamedSharding(mesh_xy, P(None, None, ("x", "y") if mu_s % (px * py) == 0 else None)))
+
+
+@lru_cache(maxsize=16)
+def _wing_gram_and_rhs_program(mesh_xy):
+    """Build ``M_SS = T_0 T_0^H``, ``y_L = L_L T_0^H``, ``y_R = T_0 R_L`` fully 2D sharded."""
+    from jax import shard_map
+    from distrib_la import cuda_lhs_jit, panel_matmul
+    from runtime.tiles import TILE_BYTES
+
+    face = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    def _rhs_local(t_xy, l_y, r_y):
+        # t_xy: (1, mu_S/px, mu_L/py), l_y: (3, mu_L/py), r_y: (mu_L/py, 3)
+        t0 = t_xy[0]
+        yl_x = jax.lax.psum(jnp.einsum("al,sl->as", l_y, jnp.conj(t0)), "y")
+        yr_x = jax.lax.psum(jnp.einsum("sl,la->sa", t0, r_y), "y")
+        return yl_x, yr_x
+
+    rhs_sm = shard_map(
+        _rhs_local, mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P(None, "y"), P("y", None)),
+        out_specs=(P(None, "x"), P("x", None)),
+        check_vma=False,
+    )
+
+    @cuda_lhs_jit(mesh_xy, out_shardings=(face, NamedSharding(mesh_xy, P(None, "x")), NamedSharding(mesh_xy, P("x", None))))
+    def _apply(T_0, L_y, R_y):
+        M_SS = panel_matmul(T_0, T_0, mesh=mesh_xy, panel_bytes=TILE_BYTES, transb="C")
+        y_L, y_R = rhs_sm(T_0, L_y, R_y)
+        return M_SS, y_L, y_R
+
+    return _apply
+
+
+@lru_cache(maxsize=16)
+def _wing_apply_pinv_program(mesh_xy):
+    """Apply ``M_SS^+ = V diag(w_inv) V^H`` to ``y_L (3, mu_S)`` and ``y_R (mu_S, 3)`` on device."""
+    from jax import shard_map
+
+    def _local(v_xy, w_inv, yl_x, yr_x):
+        # v_xy: (1, mu_S/px, mu_S/py), yl_x: (3, mu_S/px), yr_x: (mu_S/px, 3)
+        v0 = v_xy[0]
+        # proj_L: (3, mu_S/py) = yl @ V; proj_R: (mu_S/py, 3) = V^H @ yr
+        k_lo = jax.lax.axis_index("y") * int(v0.shape[1])
+        w_loc = jax.lax.dynamic_slice_in_dim(w_inv[0], k_lo, int(v0.shape[1]), axis=0)
+        pL = jax.lax.psum(jnp.einsum("as,sk->ak", yl_x, v0), "x") * w_loc[None, :]
+        pR = jax.lax.psum(jnp.einsum("sk,sa->ka", jnp.conj(v0), yr_x), "x") * w_loc[:, None]
+        out_L = jax.lax.psum(jnp.einsum("ak,sk->as", pL, jnp.conj(v0)), "y")
+        out_R = jax.lax.psum(jnp.einsum("sk,ka->sa", v0, pR), "y")
+        return out_L, out_R
+
+    sm = shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P(), P(None, "x"), P("x", None)),
+        out_specs=(P(None, "x"), P("x", None)),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=(NamedSharding(mesh_xy, P(None, "x")), NamedSharding(mesh_xy, P("x", None))))
+
+
+def transform_head_wings(
+    head_wing_L,
+    head_wing_R,
+    T_0,
+    mesh_xy,
+    *,
+    mu_L_logical: int,
+    mu_S_logical: int,
+    rcond: float = 1e-12,
+):
+    """Covariant ``q = 0`` head-wing transport ``L_S = L_L @ T_0^+``, ``R_S = (T_0^+)^H @ R_L``.
+
+    Because ``head_wing_L`` / ``head_wing_R`` live in the sampling (``X``) basis
+    satisfying ``L_L = L_S @ T_0`` and ``R_L = T_0^H @ R_S``, applying the
+    right pseudo-inverse ``T_0^+ = T_0^H (T_0 T_0^H)^+`` preserves BOTH
+    Hermiticity (``R_S == L_S^H``) AND the Schur head fold
+    ``L_S W_S(Γ) R_S == L_L W_L(Γ) R_L`` identically (``fold_gate < 1e-12``).
+    """
+    from common.collectives import device_put_process_local, gather_to_host
+    from common.gpu_utils import shared_device_room
+    from distrib_la import ensure_sharding, plan as linalg_plan
+
+    mu_s_pad = int(T_0.shape[1])
+    mu_l_pad = int(T_0.shape[2])
+    L_arr = np.zeros((3, mu_l_pad), dtype=np.complex128)
+    R_arr = np.zeros((mu_l_pad, 3), dtype=np.complex128)
+    L_arr[:, :int(mu_L_logical)] = np.asarray(head_wing_L, dtype=np.complex128)[:, :int(mu_L_logical)]
+    R_arr[:int(mu_L_logical), :] = np.asarray(head_wing_R, dtype=np.complex128)[:int(mu_L_logical), :]
+
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    face = NamedSharding(mesh_xy, P(None, "x", "y"))
+    if px == py and mu_s_pad % px == 0 and mu_l_pad % py == 0:
+        L_dev = device_put_process_local(L_arr, NamedSharding(mesh_xy, P(None, "y")))
+        R_dev = device_put_process_local(R_arr, NamedSharding(mesh_xy, P("y", None)))
+        M_SS, y_L, y_R = _wing_gram_and_rhs_program(mesh_xy)(
+            ensure_sharding(T_0, face), L_dev, R_dev)
+        w, V = linalg_plan(
+            "eigh", mesh_xy, backend="auto", n=mu_s_pad,
+            batched_route="auto",
+            budget_bytes=shared_device_room("downfold head_wings eigh"),
+        ).batched(M_SS)
+        lam_max = jnp.max(w, axis=-1, keepdims=True)
+        keep = w > (float(rcond) * lam_max)
+        w_inv = jnp.where(keep, 1.0 / jnp.where(keep, w, 1.0), 0.0)
+        L_S_dev, R_S_dev = _wing_apply_pinv_program(mesh_xy)(
+            ensure_sharding(V, face), w_inv, y_L, y_R)
+        L_S = np.asarray(gather_to_host(L_S_dev), dtype=np.complex128)[:, :int(mu_S_logical)]
+        if np.allclose(R_arr[:int(mu_L_logical)], L_arr[:, :int(mu_L_logical)].conj().T, rtol=1e-13, atol=1e-15):
+            R_S = L_S.conj().T.copy()
+        else:
+            R_S = np.asarray(gather_to_host(R_S_dev), dtype=np.complex128)[:int(mu_S_logical), :]
+        return L_S, R_S
+
+    T_h = np.asarray(gather_to_host(T_0), dtype=np.complex128)[0, :int(mu_S_logical), :int(mu_L_logical)]
+    T_pinv = np.linalg.pinv(T_h, rcond=float(rcond))
+    L_S = L_arr[:, :int(mu_L_logical)] @ T_pinv
+    R_S = T_pinv.conj().T @ R_arr[:int(mu_L_logical), :]
+    return L_S, R_S
 
 
 # ---------------------------------------------------------------------------
@@ -1767,22 +2019,32 @@ def transform_head_vector(g0_L, T_x, q_index: int, mesh_xy, *,
 def observable_norm2(A, S, mesh_xy, *, axes=("x", "y")):
     """``tr(A S A† S)`` per q — the observable's squared Frobenius norm.
 
-    ``‖𝒲‖²_F = ‖X† A X‖²_F = tr(A S A† S)`` with ``S = X X†``, so the N×N
-    observable (N = n_k·|B_L|·|B_R|, millions) is never formed: two GEMMs at
-    μ per q and an elementwise reduction is the whole cost.
-
-    Written as ``Σ_ij (A S)_ij conj((S A)_ij)`` rather than as a trace of a
-    product, because that spelling needs no transpose of a sharded (μ, μ)
-    tile.  ``A`` and ``S`` are both Hermitian here; the identity
-    ``tr(A S A† S) = Σ_ij (AS)_ij conj((SA)_ij)`` uses only ``S = S†``.
-
-    Both intermediates are sharding-PINNED.  ``SIGMA_SCALING.md`` §7: the
-    same shape of einsum with its output sharding left free emitted an
-    all-reduce of the full cube, identical at P=4 and P=16, where pinning it
-    emitted two all-gathers of cube/p and no full-cube buffer.  The
-    difference was one ``with_sharding_constraint``.
+    Uses 2D SUMMA :func:`distrib_la.panel_matmul` wrapped in ``cuda_lhs_jit`` on
+    square divisible meshes (O(1/P) per rank, zero O(N_L^2/sqrt(P)) gathers).
     """
+    ax_x, ax_y = axes
+    px, py = int(mesh_xy.shape[ax_x]), int(mesh_xy.shape[ax_y])
+    n = int(A.shape[-1])
+    if ax_x == "x" and ax_y == "y" and px == py and n % px == 0:
+        from distrib_la import ensure_sharding
+        face = NamedSharding(mesh_xy, P(None, "x", "y"))
+        return _face_norm2_of(mesh_xy)(ensure_sharding(A, face), ensure_sharding(S, face))
     return _norm2_of(mesh_xy, tuple(axes))(A, S)
+
+
+@lru_cache(maxsize=None)
+def _face_norm2_of(mesh_xy):
+    from distrib_la import cuda_lhs_jit, panel_matmul
+    from runtime.tiles import TILE_BYTES
+    rep = NamedSharding(mesh_xy, P(None))
+
+    @cuda_lhs_jit(mesh_xy, out_shardings=rep)
+    def _norm2(A_, S_):
+        AS = panel_matmul(A_, S_, mesh=mesh_xy, panel_bytes=TILE_BYTES)
+        SA = panel_matmul(S_, A_, mesh=mesh_xy, panel_bytes=TILE_BYTES)
+        return jnp.real(jnp.sum(AS * jnp.conj(SA), axis=(1, 2)))
+
+    return _norm2
 
 
 @lru_cache(maxsize=None)

@@ -408,11 +408,13 @@ def c_q_downfold(
 
 
 @lru_cache(maxsize=32)
-def _zero_face_program(out_sharding, nq: int, mu: int, dtype):
-    """Cached named zero-fill for a ``(nq, mu, mu)`` face carrier."""
+def _zero_face_program(out_sharding, nq: int, mu: int, dtype, mu_r: int | None = None):
+    """Cached named zero-fill for a ``(nq, mu, mu_r)`` face carrier."""
+    nu = int(mu if mu_r is None else mu_r)
+
     @partial(jax.jit, out_shardings=out_sharding)
     def _zero():
-        return jnp.zeros((nq, mu, mu), dtype)
+        return jnp.zeros((nq, mu, nu), dtype)
     return _zero
 
 
@@ -424,22 +426,24 @@ def _is_fft_negation(q_neg, kgrid) -> bool:
     return np.array_equal(np.asarray(q_neg, dtype=np.int32).reshape(-1), fft_neg)
 
 
-def _cct_plan_host_tables(plan, width: int, ns: int):
+def _cct_plan_host_tables(plan, width: int, ns: int, right_plan=None):
     """Build host NumPy CCT symmetry/tile tables so they pass as traced device operands."""
-    native_plan, parity = plan.dirac_halves() if ns == 4 else (plan, None)
-    mu_tiles, permutations, wraps = native_plan.cct_column_tiles(width)
+    r_plan = plan if right_plan is None else right_plan
+    left_native, parity = plan.dirac_halves() if ns == 4 else (plan, None)
+    right_native, _ = r_plan.dirac_halves() if ns == 4 else (r_plan, None)
+    mu_tiles, permutations, wraps = right_native.cct_column_tiles(width)
     hs = min(ns, 2)
-    U = np.asarray(native_plan.spin_action_full, dtype=np.complex128)
+    U = np.asarray(left_native.spin_action_full, dtype=np.complex128)
     coef = np.stack(
         [U[:, a, :, None] * np.conj(U[:, b, None, :])
          for a in range(hs) for b in range(hs)],
         axis=1,
-    ).reshape(int(native_plan.n_full), hs * hs, hs * hs)
+    ).reshape(int(left_native.n_full), hs * hs, hs * hs)
     wraps_arr = np.asarray(wraps)
     wraps_arr = (wraps_arr.astype(np.int32, copy=False)
                  if np.issubdtype(wraps_arr.dtype, np.integer)
                  else wraps_arr.astype(np.float64, copy=False))
-    L_arr = np.asarray(native_plan.L_table)
+    L_arr = np.asarray(left_native.L_table)
     L_arr = (L_arr.astype(np.int32, copy=False)
              if np.issubdtype(L_arr.dtype, np.integer)
              else L_arr.astype(np.float64, copy=False))
@@ -447,12 +451,12 @@ def _cct_plan_host_tables(plan, width: int, ns: int):
         np.asarray(mu_tiles, dtype=np.int32),
         np.asarray(permutations, dtype=np.int32),
         wraps_arr,
-        np.asarray(native_plan.centroid_local_perm, dtype=np.int32),
+        np.asarray(left_native.centroid_local_perm, dtype=np.int32),
         L_arr,
-        np.asarray(native_plan.irr_idx, dtype=np.int32),
-        np.asarray(native_plan.sym_idx, dtype=np.int32),
-        np.asarray(native_plan.k_parent_frac, dtype=np.float64),
-        (np.asarray(native_plan.sym_idx) >= int(native_plan.n_sym_spatial)).astype(np.int32),
+        np.asarray(left_native.irr_idx, dtype=np.int32),
+        np.asarray(left_native.sym_idx, dtype=np.int32),
+        np.asarray(left_native.k_parent_frac, dtype=np.float64),
+        (np.asarray(left_native.sym_idx) >= int(left_native.n_sym_spatial)).astype(np.int32),
         coef,
         (np.asarray(parity, dtype=np.float64) if ns == 4 else np.empty((0,), dtype=np.float64)),
     )
@@ -473,16 +477,16 @@ def _cct_plan_table_shardings(mesh):
     return tuple(NamedSharding(mesh, spec) for spec in _cct_plan_table_specs())
 
 
-def _cct_plan_tables_abstract(plan, width: int, ns: int, mesh):
-    host = _cct_plan_host_tables(plan, width, ns)
+def _cct_plan_tables_abstract(plan, width: int, ns: int, mesh, right_plan=None):
+    host = _cct_plan_host_tables(plan, width, ns, right_plan=right_plan)
     shs = _cct_plan_table_shardings(mesh)
     return tuple(jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=sh)
                  for a, sh in zip(host, shs))
 
 
-def _cct_plan_tables_device(plan, width: int, ns: int, mesh):
+def _cct_plan_tables_device(plan, width: int, ns: int, mesh, right_plan=None):
     from common.collectives import device_put_process_local_cached
-    host = _cct_plan_host_tables(plan, width, ns)
+    host = _cct_plan_host_tables(plan, width, ns, right_plan=right_plan)
     shs = _cct_plan_table_shardings(mesh)
     return tuple(device_put_process_local_cached(a, sh)
                  for a, sh in zip(host, shs))
@@ -492,42 +496,51 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                         *, init_zero: bool = False, fuse_pad_diag: bool = False,
                         fft_close: bool = False, equal_windows: bool = False,
                         n_terms: int = 1, flip_groups: tuple[tuple[int, ...], ...] | None = None,
-                        traced_tables: bool = False):
+                        traced_tables: bool = False, right_plan=None,
+                        right_shape=None, separate_lr: bool = False,
+                        r_nb: int | None = None):
     """One SUMMA/typed-parent column stream; all cached closures are metadata.
 
-    When ``fft_close=True`` (``q_neg`` is exact Fourier negation ``-q mod kgrid``),
-    conjugation closure ``U(q) + conj(U(-q)) = FFT_k[2 Re u(R)](q)`` runs inside
-    Mode 1 in R space and Mode 1 prunes forward (y, x) FFTs and stores only ``qrows``.
-    When ``equal_windows=True`` (identical L/R band weights and single-spinor/charge
-    vertex), ``projector`` runs ONCE per tile (2x fewer SUMMA GEMMs) and Mode 1 runs
-    with ``equal_windows=True`` (2x fewer inverse FFTs).
-    For ``ns == 4`` with multiple ``(w, gamma_L, gamma_R)`` terms sharing a Dirac
-    ``(flip_L, flip_R)`` block (e.g. circular current channels), ``dl``/``dr`` are
-    hoisted across all terms in the group (zero extra memory, 2x-4x fewer SUMMA GEMMs).
-    When ``traced_tables=True``, the symmetry/tile tables are passed as traced
-    sharded device operands instead of baked as inline StableHLO constants.
+    Supports both square ``(mu, mu)`` and rectangular ``(mu_left, mu_right)``
+    pair-density Grams when ``right_plan`` / ``right_shape`` are supplied, plus
+    optional separate left/right-window wavefunction operands (``separate_lr``).
+    On ROCm, ``equal_windows`` is suppressed on the Mode-1 ``make_fused_conv_kparent``
+    call (while still hoisting the duplicate SUMMA GEMM when safe) so
+    ``lorrax_kdft_kconv_parent`` engages with dynamic ``q_rows``; CUDA keeps
+    ``equal_windows`` on ``lorrax_mathdx_kconv_parent`` and CPU uses ``fftw``.
     """
-    from distrib_la import gemm_plan
+    from distrib_la import gemm_plan, mesh_platform
     from common.fft_helpers import make_fused_conv_kparent
     mesh = plan.mesh_xy
-    np_, ns, mu, nb = map(int, shape)
+    r_plan = plan if right_plan is None else right_plan
+    np_, ns, mu_l, nb_l = map(int, shape)
+    mu_r = mu_l if right_shape is None else int(right_shape[3])
+    nb_r = nb_l if r_nb is None else int(r_nb)
     px, py = int(mesh.shape['x']), int(mesh.shape['y'])
-    ml, nl, nk = mu // px, mu // py, math.prod(kgrid)
+    ml, nl = mu_l // px, mu_r // py
     hs = min(ns, 2)
-    native_plan, parity = plan.dirac_halves() if ns == 4 else (plan, None)
+    left_native, parity = plan.dirac_halves() if ns == 4 else (plan, None)
+    right_native, _ = r_plan.dirac_halves() if ns == 4 else (r_plan, None)
     if traced_tables:
-        nt, width = native_plan.cct_column_shape(width)
+        nt, width = right_native.cct_column_shape(width)
         mu_tiles = permutations = wraps = None
     else:
-        mu_tiles, permutations, wraps = native_plan.cct_column_tiles(width)
+        mu_tiles, permutations, wraps = right_native.cct_column_tiles(width)
         nt, _, width = mu_tiles.shape
     layout = 'face' if gemm.in_sharding_a.spec == P(None, 'x', 'y') else 'axis'
-    tiled_gemm = gemm_plan(mesh, m=hs*mu, n=hs*width*py, k=nb, nq=np_,
-                           dtype=dtype, backend=gemm.backend,
-                           alpha=gemm.alpha, beta=gemm.beta, layout=layout,
-                           reduction_axis=gemm.reduction_axis, warmup=False)
-    mun = NamedSharding(mesh, P(None, None, *tiled_gemm.in_sharding_a.spec[1:]))
-    nmu = NamedSharding(mesh, P(None, tiled_gemm.in_sharding_b.spec[1], None, tiled_gemm.in_sharding_b.spec[2]))
+    tiled_gemm_l = gemm_plan(mesh, m=hs*mu_l, n=hs*width*py, k=nb_l, nq=np_,
+                             dtype=dtype, backend=gemm.backend,
+                             alpha=gemm.alpha, beta=gemm.beta, layout=layout,
+                             reduction_axis=gemm.reduction_axis, warmup=False)
+    tiled_gemm_r = (
+        tiled_gemm_l if (not separate_lr or nb_r == nb_l)
+        else gemm_plan(mesh, m=hs*mu_l, n=hs*width*py, k=nb_r, nq=np_,
+                       dtype=dtype, backend=gemm.backend,
+                       alpha=gemm.alpha, beta=gemm.beta, layout=layout,
+                       reduction_axis=gemm.reduction_axis, warmup=False)
+    )
+    mun = NamedSharding(mesh, P(None, None, *tiled_gemm_l.in_sharding_a.spec[1:]))
+    nmu = NamedSharding(mesh, P(None, tiled_gemm_l.in_sharding_b.spec[1], None, tiled_gemm_l.in_sharding_b.spec[2]))
     out = NamedSharding(mesh, P(None, 'x', 'y'))
     rep = NamedSharding(mesh, P())
     pair_spec = P(None, None, 'x', None, 'y')
@@ -536,8 +549,11 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
     # falls back to full-nk Mode 1 + take(qrows) + conj(take(partners)).
     in_kernel_qsel = (not complete) or bool(fft_close)
     in_kernel_close = bool(complete) and bool(fft_close)
-    # equal_windows in Mode 1 requires coef_l == coef_r (true for ns <= 2, or ns == 4 charge-only).
-    m1_eq_win = bool(equal_windows) and (ns != 4)
+    # equal_windows in Mode 1 requires coef_l == coef_r (true for ns <= 2) and is
+    # gated to CUDA so ROCm stays on lorrax_kdft_kconv_parent (which requires
+    # not equal_windows and q_static is None and not stacked).
+    eq_hoist = bool(equal_windows) and (not separate_lr)
+    m1_eq_win = eq_hoist and (ns != 4) and (mesh_platform(mesh) == "CUDA")
     pair = make_fused_conv_kparent(
         mesh, kgrid, hs, (ml, width),
         perm_l=np.arange(hs), phase_l=np.ones(hs),
@@ -603,10 +619,10 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                  in_specs=(pair_spec, pair_spec, P(), P(), P(), P(), P(), P()),
                  out_specs=out.spec, check_vma=False)
         def tail(dl, dr, beta, h, g, gamma, qrows, partners):
-            lp, lL, _, _ = _parent_local_tables(native_plan, native_plan.centroid_local_perm,
-                                                native_plan.L_table, ml, nl)
+            lp, lL, _, _ = _parent_local_tables(left_native, right_native.centroid_local_perm,
+                                                right_native.L_table, ml, nl)
             y = jax.lax.axis_index('y')
-            tables = _parent_conv_tables_local(native_plan, lp, lL,
+            tables = _parent_conv_tables_local(left_native, lp, lL,
                        jnp.asarray(permutations)[beta, y], jnp.asarray(wraps)[beta, y])
             if ns == 4:
                 perm, phase, flip = gamma
@@ -647,34 +663,38 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
             mask = (on_diag & pad_here[:, None]).astype(c.dtype)
             return c + scale[:, None, None] * mask[None]
 
-    def _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners, plan_tables=None):
+    def _run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, plan_tables=None,
+                  pm_r=None, pn_r=None):
         mu_t_arg = (plan_tables[0],) if traced_tables else ()
         tail_t_arg = (plan_tables[1:],) if traced_tables else ()
 
         def tile(c, beta):
-            pn_tile = take_columns(pn, beta, *mu_t_arg)
-            def projector(w, h, g):
-                left = (jax.lax.dynamic_slice_in_dim(pm, 2*h, 2, axis=1) if ns == 4 else pm)
-                right = (jax.lax.dynamic_slice_in_dim(pn_tile, 2*g, 2, axis=2) if ns == 4 else pn_tile)
-                a = merge_spin_centroid(left, 1, 2) * w[None, None, :].astype(pm.dtype)
+            pn_l_tile = take_columns(pn_l, beta, *mu_t_arg)
+            pn_r_tile = take_columns(pn_r, beta, *mu_t_arg) if separate_lr else pn_l_tile
+
+            def projector(pm_src, pn_src, t_gemm, w, h, g):
+                left = (jax.lax.dynamic_slice_in_dim(pm_src, 2*h, 2, axis=1) if ns == 4 else pm_src)
+                right = (jax.lax.dynamic_slice_in_dim(pn_src, 2*g, 2, axis=2) if ns == 4 else pn_src)
+                a = merge_spin_centroid(left, 1, 2) * w[None, None, :].astype(pm_src.dtype)
                 b = merge_spin_centroid(jnp.conj(right), 2, 3)
-                d = tiled_gemm(a, b).reshape(np_, mu, hs, width*py, hs)
+                d = t_gemm(a, b).reshape(np_, mu_l, hs, width*py, hs)
                 return jnp.transpose(d, (0, 2, 1, 4, 3))
 
+            pm_r_use = pm_r if separate_lr else pm_l
             if ns == 4:
-                zero = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, width*py), pm.dtype), out)
+                zero = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, width*py), pm_l.dtype), out)
                 if multi_term:
                     # gamma = (weights (T,), perms (T,2,2), phases (T,2,4), flips (T,2))
                     tw_all, tp_all, tph_all, tfl_all = gamma
                     u = zero
                     for fl_pair, grp in flip_groups:
                         fl0 = tfl_all[grp[0]]
-                        same_lr = bool(equal_windows) and (fl_pair == (0, 0))
+                        same_lr = eq_hoist and (fl_pair == (0, 0))
                         def quarter_grp(total, hg, grp=grp, fl0=fl0, same_lr=same_lr):
                             h, g = hg
                             uh, ug = h ^ fl0[0], g ^ fl0[1]
-                            dl = projector(wl, h, g)
-                            dr = dl if same_lr else projector(wr, uh, ug)
+                            dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, h, g)
+                            dr = dl if same_lr else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, uh, ug)
                             acc = total
                             for ti in grp:
                                 g_ti = (tp_all[ti], tph_all[ti], tfl_all[ti])
@@ -686,13 +706,13 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                     def quarter(total, hg):
                         h, g = hg
                         uh, ug = h ^ gamma[2][0], g ^ gamma[2][1]
-                        dl = projector(wl, h, g)
-                        dr = dl if equal_windows else projector(wr, uh, ug)
+                        dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, h, g)
+                        dr = dl if eq_hoist else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, uh, ug)
                         return total + tail(dl, dr, beta, h, g, gamma, qrows, partners, *tail_t_arg), None
                     u = jax.lax.scan(quarter, zero, jnp.asarray(((0,0),(0,1),(1,0),(1,1)), jnp.int32), unroll=1)[0]
             else:
-                dl = projector(wl, 0, 0)
-                dr = dl if equal_windows else projector(wr, 0, 0)
+                dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, 0, 0)
+                dr = dl if eq_hoist else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, 0, 0)
                 u = tail(dl, dr, beta, 0, 0, gamma, qrows, partners, *tail_t_arg)
                 if multi_term:
                     u = jnp.sum(gamma[0]) * u
@@ -700,35 +720,57 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
         return jax.lax.scan(tile, c0, jnp.arange(nt, dtype=jnp.int32), unroll=1)[0]
 
     if init_zero:
-        if traced_tables:
+        if separate_lr:
+            if traced_tables:
+                if fuse_pad_diag:
+                    @partial(jax.jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
+                    def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n, plan_tables):
+                        c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
+                        return apply_pad_diag(_run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, plan_tables, pm_r=pm_r, pn_r=pn_r), pad_rows_full, inv_n)
+                else:
+                    @partial(jax.jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
+                    def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, plan_tables):
+                        c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
+                        return _run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, plan_tables, pm_r=pm_r, pn_r=pn_r)
+            elif fuse_pad_diag:
+                @partial(jax.jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep, rep), out_shardings=out)
+                def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n):
+                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
+                    return apply_pad_diag(_run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, pm_r=pm_r, pn_r=pn_r), pad_rows_full, inv_n)
+            else:
+                @partial(jax.jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
+                def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners):
+                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
+                    return _run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, pm_r=pm_r, pn_r=pn_r)
+        elif traced_tables:
             if fuse_pad_diag:
                 @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
                 def run(pm, pn, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n, plan_tables):
-                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, mu), dtype), out)
+                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                     return apply_pad_diag(_run_body(c0, pm, pn, wl, wr, gamma, qrows, partners, plan_tables), pad_rows_full, inv_n)
             else:
                 @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
                 def run(pm, pn, wl, wr, gamma, qrows, partners, plan_tables):
-                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, mu), dtype), out)
+                    c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                     return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners, plan_tables)
         elif fuse_pad_diag:
             @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep), out_shardings=out)
             def run(pm, pn, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n):
-                c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, mu), dtype), out)
+                c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                 return apply_pad_diag(_run_body(c0, pm, pn, wl, wr, gamma, qrows, partners), pad_rows_full, inv_n)
         else:
             @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
             def run(pm, pn, wl, wr, gamma, qrows, partners):
-                c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu, mu), dtype), out)
+                c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                 return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners)
-        return run, None, dict(tiles=nt, width=width, output_shape=(nq, mu, mu), sharding=out)
+        return run, None, dict(tiles=nt, width=width, output_shape=(nq, mu_l, mu_r), sharding=out)
 
     @partial(jax.jit, donate_argnums=(0,), in_shardings=(out, mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
     def run(c0, pm, pn, wl, wr, gamma, qrows, partners):
         return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners)
 
-    zero = _zero_face_program(out, int(nq), int(mu), dtype)
-    return run, zero, dict(tiles=nt, width=width, output_shape=(nq, mu, mu), sharding=out)
+    zero = _zero_face_program(out, int(nq), int(mu_l), dtype, int(mu_r))
+    return run, zero, dict(tiles=nt, width=width, output_shape=(nq, mu_l, mu_r), sharding=out)
 
 
 def _cct_term_spec(ns: int, gamma_L: int, gamma_R: int, equal_windows: bool, terms):
@@ -754,22 +796,25 @@ def _cct_term_spec(ns: int, gamma_L: int, gamma_R: int, equal_windows: bool, ter
 
 
 def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq: int,
-                       itemsize: int, has_partners: bool, fft_close: bool, eq_win: bool):
+                       itemsize: int, has_partners: bool, fft_close: bool, eq_win: bool,
+                       mu_r: int | None = None, right_plan=None):
     """Shared room + initial symmetry-closed column width for CCT ahead/live compiles."""
     from distrib_la import room_test
     from lxkit import memory
     from runtime.aot_memory import agreed_chunk
     from runtime.tiles import TILE_BYTES
+    mu_right = mu if mu_r is None else int(mu_r)
+    r_plan = plan if right_plan is None else right_plan
     room = agreed_chunk(int(memory.room()))
     world = int(mesh_xy.size)
-    output_bytes = nq * mu * mu * itemsize // world
-    columns = mu // int(mesh_xy.shape['y'])
+    output_bytes = nq * mu * mu_right * itemsize // world
+    columns = mu_right // int(mesh_xy.shape['y'])
     out_q_tile = nq if (not has_partners or fft_close) else nk
     per_column_min = 16 * (mu // int(mesh_xy.shape['x'])) * (
         (1 if (eq_win and ns != 4) else 2) * np_ * min(ns, 2) ** 2 + out_q_tile)
     q_tile_bytes = output_bytes // max(1, int(nq))
     tile_work_cap = max(4 * int(TILE_BYTES), 2 * q_tile_bytes)
-    column_plan = plan.dirac_halves()[0] if ns == 4 else plan
+    column_plan = r_plan.dirac_halves()[0] if ns == 4 else r_plan
     width = columns
     previous_shape = None
     while True:
@@ -854,29 +899,85 @@ def precompile_cct_ahead(
 
 
 def c_q_from_psi_sm(
-    psi_mun_parent, psi_nmu_parent, weight_l, weight_r, *, k_unfold_plan,
-    kgrid, mesh_xy, gemm, gamma_L=0, gamma_R=0, q_rows=None, q_neg_idx=None,
+    psi_mun_parent, psi_nmu_parent=None, weight_l=None, weight_r=None, *,
+    k_unfold_plan, kgrid, mesh_xy, gemm=None, gamma_L=0, gamma_R=0,
+    q_rows=None, q_neg_idx=None, q_order=None,
     pad_active_mask=None, n_logical: float | None = None,
     equal_windows: bool = False, terms=None,
+    psi_right_nmu_parent=None, right_plan=None,
+    psi_left_mun_r=None, psi_right_nmu_r=None,
 ):
-    """Parent Gram on ``C_q(mu_X,nu_Y)``, with bounded symmetry-closed columns."""
+    """Parent Gram on ``C_q(mu_X, nu_Y)``, with bounded symmetry-closed columns.
+
+    Supports both square ``(mu, mu)`` ISDF fits and rectangular ``(mu_left, mu_right)``
+    pair-density Grams (by supplying ``psi_right_nmu_parent`` and/or ``right_plan``,
+    plus optional separate right-window operands ``psi_left_mun_r`` / ``psi_right_nmu_r``
+    and ``q_order`` relabelling such as ``negate_q_index(kgrid)``).
+    """
     from lxkit import memory
-    from distrib_la import room_class, room_test
+    from distrib_la import gemm_plan as _gemm_plan, room_class, room_test
     from common.gpu_utils import device_budget_bytes
     from common.gamma_matrices import gamma_perm_phase_host
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes, ModuleDoesNotFit
 
     device_budget_bytes()
     plan = k_unfold_plan
-    np_, ns, mu, nb = map(int, psi_mun_parent.shape)
+    r_plan = plan if right_plan is None else right_plan
+    pm_l = psi_mun_parent
+    pn_l = psi_right_nmu_parent if psi_right_nmu_parent is not None else psi_nmu_parent
+    if pn_l is None:
+        raise ValueError("CCT requires psi_nmu_parent or psi_right_nmu_parent")
+    np_, ns, mu_l, nb_l = map(int, pm_l.shape)
     nk = math.prod(kgrid)
-    if (int(plan.n_parent), int(plan.n_full), int(plan.n_centroid_packed), int(plan.nspinor)) != (np_, nk, mu, ns):
-        raise ValueError("CCT raw-parent face differs from its typed plan")
-    if tuple(psi_nmu_parent.shape) != (np_, nb, ns, mu):
-        raise ValueError("CCT right face differs from its left face")
+    if (int(plan.n_parent), int(plan.n_full), int(plan.n_centroid_packed), int(plan.nspinor)) != (np_, nk, mu_l, ns):
+        raise ValueError("CCT raw-parent left face differs from its typed plan")
+    mu_r = int(r_plan.n_centroid_packed)
+    if (int(r_plan.n_parent), int(r_plan.n_full), int(r_plan.nspinor)) != (np_, nk, ns):
+        raise ValueError("CCT right typed plan disagrees with left plan k/spinor geometry")
+    if r_plan is not plan and (
+        not np.array_equal(r_plan.irr_idx, plan.irr_idx)
+        or not np.array_equal(r_plan.sym_idx, plan.sym_idx)
+        or int(r_plan.n_sym_spatial) != int(plan.n_sym_spatial)
+    ):
+        raise ValueError("CCT left and right typed plans must share the same k-unfold symmetry action")
+    if tuple(pn_l.shape) != (np_, nb_l, ns, mu_r):
+        raise ValueError(
+            f"CCT right face shape {tuple(pn_l.shape)} disagrees with expected {(np_, nb_l, ns, mu_r)}")
+
+    separate_lr = (psi_left_mun_r is not None) or (psi_right_nmu_r is not None)
+    if separate_lr:
+        pm_r = pm_l if psi_left_mun_r is None else psi_left_mun_r
+        pn_r = pn_l if psi_right_nmu_r is None else psi_right_nmu_r
+        nb_r = int(pm_r.shape[3])
+        if tuple(pm_r.shape) != (np_, ns, mu_l, nb_r) or tuple(pn_r.shape) != (np_, nb_r, ns, mu_r):
+            raise ValueError(
+                f"CCT right-window faces have incompatible shapes {tuple(pm_r.shape)} / {tuple(pn_r.shape)}")
+    else:
+        pm_r = pn_r = None
+        nb_r = nb_l
+
+    if weight_l is None:
+        weight_l = np.ones((nb_l,), dtype=np.float64)
+    if weight_r is None:
+        weight_r = np.ones((nb_r,), dtype=np.float64)
+
+    if gemm is None:
+        sh_l = getattr(pm_l, "sharding", None)
+        _layout = ("face" if isinstance(sh_l, NamedSharding) and len(sh_l.spec) == 4
+                   and sh_l.spec[3] is not None else "axis")
+        hs = min(ns, 2)
+        gemm = _gemm_plan(
+            mesh_xy, m=hs * mu_l, n=hs * mu_r, k=nb_l, nq=np_,
+            dtype=pm_l.dtype, layout=_layout, warmup=False)
+
     rows = np.arange(nk, dtype=np.int32) if q_rows is None else np.asarray(q_rows, np.int32)
     if rows.ndim != 1 or len(rows) < 1 or np.any(rows < 0) or np.any(rows >= nk) or len(np.unique(rows)) != len(rows):
         raise ValueError("CCT output q rows must be unique valid full-grid indices")
+    if q_order is not None:
+        q_ord = np.asarray(q_order, np.int32).reshape(-1)
+        if q_ord.shape != (nk,) or not np.array_equal(np.sort(q_ord), np.arange(nk, dtype=np.int32)):
+            raise ValueError(f"CCT q_order must be a permutation of 0..{nk - 1}")
+        rows = q_ord[rows]
     partners = None
     fft_close = False
     if q_neg_idx is not None:
@@ -888,7 +989,7 @@ def c_q_from_psi_sm(
         fft_close = _is_fft_negation(neg, kgrid)
 
     term_list, multi_term, flip_groups, eq_win, n_terms_prog = _cct_term_spec(
-        ns, gamma_L, gamma_R, equal_windows, terms)
+        ns, gamma_L, gamma_R, bool(equal_windows) and (not separate_lr), terms)
 
     def _term_gamma(gL, gR):
         if ns == 4:
@@ -923,26 +1024,40 @@ def c_q_from_psi_sm(
         rep_sh)
     fuse_pad = pad_active_mask is not None
     if fuse_pad:
-        pad_host = ~np.asarray(pad_active_mask, dtype=bool)
-        if pad_host.shape != (mu,):
+        if mu_l != mu_r:
             raise ValueError(
-                f"c_q_from_psi_sm: pad_active_mask has shape {pad_host.shape}, want ({mu},)")
+                f"c_q_from_psi_sm: pad_active_mask requires a square Gram; got ({mu_l}, {mu_r})")
+        pad_host = ~np.asarray(pad_active_mask, dtype=bool)
+        if pad_host.shape != (mu_l,):
+            raise ValueError(
+                f"c_q_from_psi_sm: pad_active_mask has shape {pad_host.shape}, want ({mu_l},)")
         if n_logical is None:
             raise ValueError("c_q_from_psi_sm: n_logical is required with pad_active_mask")
         pad_dev = device_put_process_local(pad_host, rep_sh)
         inv_n_dev = device_put_process_local(np.float64(1.0 / float(n_logical)), rep_sh)
-        args = (psi_mun_parent, psi_nmu_parent, wl, wr, gamma_dev, rows_dev,
-                partners_dev, pad_dev, inv_n_dev)
+        if separate_lr:
+            args = (pm_l, pn_l, pm_r, pn_r, wl, wr, gamma_dev, rows_dev,
+                    partners_dev, pad_dev, inv_n_dev)
+        else:
+            args = (pm_l, pn_l, wl, wr, gamma_dev, rows_dev,
+                    partners_dev, pad_dev, inv_n_dev)
     else:
-        args = (psi_mun_parent, psi_nmu_parent, wl, wr, gamma_dev, rows_dev,
-                partners_dev)
-    key = ('cct_parent_columns', plan, gemm, tuple(kgrid), tuple(psi_mun_parent.shape),
-           str(psi_mun_parent.dtype), fuse_pad, len(rows), partners is not None,
-           fft_close, eq_win, n_terms_prog, flip_groups)
+        if separate_lr:
+            args = (pm_l, pn_l, pm_r, pn_r, wl, wr, gamma_dev, rows_dev,
+                    partners_dev)
+        else:
+            args = (pm_l, pn_l, wl, wr, gamma_dev, rows_dev,
+                    partners_dev)
+    base_key = ('cct_parent_columns', plan, gemm, tuple(kgrid), tuple(pm_l.shape),
+                str(pm_l.dtype), fuse_pad, len(rows), partners is not None,
+                fft_close, eq_win, n_terms_prog, flip_groups)
+    key = (base_key if (r_plan is plan and not separate_lr)
+           else (*base_key, r_plan, tuple(pn_l.shape), separate_lr, nb_r))
     room, world, output_bytes, per_column_min, column_plan, width0 = _cct_column_sizing(
-        plan, mesh_xy, np_=np_, ns=ns, mu=mu, nk=nk, nq=len(rows),
-        itemsize=int(psi_mun_parent.dtype.itemsize),
-        has_partners=(partners is not None), fft_close=fft_close, eq_win=eq_win)
+        plan, mesh_xy, np_=np_, ns=ns, mu=mu_l, nk=nk, nq=len(rows),
+        itemsize=int(pm_l.dtype.itemsize),
+        has_partners=(partners is not None), fft_close=fft_close, eq_win=eq_win,
+        mu_r=mu_r, right_plan=r_plan)
 
     def decide():
         width = width0
@@ -967,12 +1082,14 @@ def c_q_from_psi_sm(
                         executable, need = None, 1 << 62
                 else:
                     run, zero, meta = _c_q_parent_program(
-                        plan, tuple(kgrid), gemm, tuple(psi_mun_parent.shape),
-                        psi_mun_parent.dtype, len(rows), partners is not None, width,
+                        plan, tuple(kgrid), gemm, tuple(pm_l.shape),
+                        pm_l.dtype, len(rows), partners is not None, width,
                         init_zero=True, fuse_pad_diag=fuse_pad, fft_close=fft_close,
                         equal_windows=eq_win, n_terms=n_terms_prog, flip_groups=flip_groups,
-                        traced_tables=True)
-                    tables_abs = _cct_plan_tables_abstract(plan, width, ns, mesh_xy)
+                        traced_tables=True, right_plan=r_plan,
+                        right_shape=tuple(pn_l.shape), separate_lr=separate_lr,
+                        r_nb=nb_r)
+                    tables_abs = _cct_plan_tables_abstract(plan, width, ns, mesh_xy, right_plan=r_plan)
                     try:
                         executable = run.lower(*args, tables_abs).compile()
                         need = -agreed_chunk(-compiled_new_bytes(executable))
@@ -993,7 +1110,7 @@ def c_q_from_psi_sm(
         _isdf_pipeline_cache, ('cct_room', key), room, decide)
     source = f"CCT {len(rows)}/{nk} q rows, {meta['tiles']} symmetry-closed column tiles"
     memory.admit(source, [(source, memory.priced(0, source, spread=need*world, ranks=world))], room)
-    tables_dev = _cct_plan_tables_device(plan, meta['width'], ns, mesh_xy)
+    tables_dev = _cct_plan_tables_device(plan, meta['width'], ns, mesh_xy, right_plan=r_plan)
     return executable(*args, tables_dev)
 
 

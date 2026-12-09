@@ -446,13 +446,25 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
     as ``by_hand``, with B replaced by the right-window bands inside the
     material.  Without them the floor is the band-count form.
     """
-    per = 1.0 if int(nspinor) == 2 else 2.0
-    L, B, n_occ = per * int(left[1]), per * int(right[1]), per * int(n_occ_bands)
+    per = 1.0 if int(nspinor) >= 2 else 2.0
+    l0, l1 = int(left[0]), int(left[1])
+    r0, r1 = int(right[0]), int(right[1])
+    interior = (l0 > 0) or (r0 > 0)
+    if interior:
+        L = per * (l1 - l0)
+        B = per * (r1 - r0)
+    else:
+        L, B = per * l1, per * r1
+    n_occ = per * int(n_occ_bands)
     species = None
     if n_semicore is None:
         electrons = (float(n_electrons) if math.isfinite(float(n_electrons))
                      and float(n_electrons) > 0 else n_occ)
         n_semicore, species = semicore_bands(electrons, atomic_numbers)
+        if interior:
+            # Deep semicore bands below the interior window floor do not enter
+            # the pair densities of the BSE/downfold window.
+            n_semicore = max(0.0, float(n_semicore) - per * min(l0, r0))
     n_atoms = len(list(atomic_numbers))
     rule = count_rule(L=L, B=B, n_occ=n_occ, n_atoms=n_atoms,
                       n_semicore=n_semicore, tolerance_mev=tolerance_mev)

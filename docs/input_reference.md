@@ -305,20 +305,27 @@ choose each value.
 |---|---|---|
 | `source_restart` | unset (required) | The finished GW run: its directory, or its `tmp/isdf_tensors_<mu>.h5`. A directory holding more than one bundle refuses. Relative paths resolve against the input file's directory. |
 | `output_restart` | unset (required) | Output directory; the driver writes `<dir>/tmp/isdf_tensors_<mu_S>.h5`. It may not be the source directory. |
-| `parent_centroids_file` | `""` | The parent's centroid table. When given, the kept rows are written as a sibling centroid file and its md5 is stamped on the small bundle; without it the bundle carries no centroid hash. |
-| `parent_input_file` | `""` | The producer GW deck, which authenticates the raw-parent symmetry action. |
-| `n_val` | unset | Shorthand for the retained window: left = (0, n_val). Only one of the two window spellings may be used. |
-| `n_cond` | unset | right = (n_val, n_val + n_cond). |
+| `parent_centroids_file` | `""` | The parent's centroid table. Optional; when unset, resolved from `parent_input_file`, `zeta_q.h5`, or sibling centroid files. |
+| `parent_input_file` | `""` | The producer GW `[cohsex]` deck. When empty, auto-discovered as the unique `[cohsex]` `*.in` in the parent run directory (refuses if 0 or >1). |
+| `centroids_file_small` | `""` | Precomputed small centroid table for `mode = overlap`. When empty under `mode = overlap`, fresh orbit-closed BSE-window centroids are generated automatically using `mu_small` / the interior count rule. |
+| `w0_lr_file` | `""` | Optional sidecar HDF5 file carrying `W0_lr` for legacy parents written without `W0_lr` / `zeta_q.h5` (e.g. produced by `reconstruct_w0_lr_sidecar`). |
+| `band_range` | `""` | Symmetric retained window `lo:hi`, half-open, 0-based absolute band indices (sets both legs equal). |
+| `bse_val_bands` | unset | VBM-centered valence band count for symmetric BSE window `[n_occ - bse_val_bands, n_occ + bse_cond_bands)`, matching `bse_jax`. When all window keys are omitted, auto-inherited from `number_val_bands_fine` / `number_cond_bands_fine` in `parent_input_file`. |
+| `bse_cond_bands` | unset | VBM-centered conduction band count paired with `bse_val_bands`. |
+| `n_val` | unset | Retired legacy band-0 shorthand; setting it raises `GATE downfold_retired_n_val` directing to `bse_val_bands`/`bse_cond_bands` or `band_range`. |
+| `n_cond` | unset | Retired legacy shorthand paired with `n_val`. |
 | `band_range_left` | `""` | Left leg of the retained window, `lo:hi`, half-open, in absolute band indices. |
-| `band_range_right` | `""` | Right leg. The legs are equal for BSE; an asymmetric window (the Σ shape) is accepted as unvalidated at about 2× the μ_S. |
-| `mu_small` | unset (required) | Centroid count of the small basis, in points. When the parent stores a centroid source map, selection is by whole symmetry orbits and the count is floored, so realized ≤ requested ≤ ceiling; both numbers are printed. `auto` uses the eigenvalue rank at `downfold_rcond` and warns. Asking for more than the window's rank ceiling refuses before any expensive stage. |
-| `downfold_rcond` | `1.1e-6` | Relative eigenvalue cut on the small basis's Gram, which caps the pseudo-inverse amplification at 1/rcond. |
-| `downfold_select_tol` | unset (= √eps) | Stopping tolerance of the pivoted Cholesky. It is a different knob from `downfold_rcond` and gives a different rank; both are printed. |
-| `mode` | `cur` | `cur` takes a subset of the parent's centroids, so no second ζ fit exists. `refit` refuses. |
-| `plan` | `auto` | `auto`/`distributed`: the one plan — every stack at `P(None,'x','y')`, the Gram streamed over its local columns and the transfer over q in fixed tiles; one device is its P = 1 case. `local` (the retired all-q plan) refuses. |
-| `report_residual` | `true` | Prints the per-q Pythagorean error bar ε_W (two GEMMs at μ_L per q). |
-| `residual_refuse_above` | unset | Refuses to write the bundle when the worst-q ε_W exceeds this value. It is a tripwire, not a meV guarantee. |
-| `verbose` | `false` | `true` prints the internal diagnostics (DEBUG lines) in the report and the rank logs; the same switch as `--verbose` and `LORRAX_DEBUG_PRINT=1`. It changes no result. |
+| `band_range_right` | `""` | Right leg. The legs are equal for BSE; an asymmetric window (the Σ shape) is accepted as unvalidated. |
+| `mu_small` | unset | Centroid count of the small basis, in points: positive integer, `auto` (interior count rule in `overlap` mode; eigenvalue rank ceiling in `cur` mode), or a band multiplier like `16x` in `overlap` mode. Optional when `centroids_file_small` is supplied. |
+| `downfold_rcond` | `1e-8` | Relative eigenvalue cut on the small basis's Gram, capping the pseudo-inverse amplification at 1/rcond (matches GW `zeta_rcond = 1e-8`). |
+| `downfold_select_tol` | unset (= √eps) | Stopping tolerance of pivoted Cholesky (`mode = cur`). It is a different knob from `downfold_rcond`. |
+| `mode` | `overlap` | `overlap` projects onto fresh BSE-window centroids (`centroids_file_small` or auto-generated orbit-closed centroids) without forming `S_LL`. `cur` selects an orbit-closed subset of the parent's centroids. |
+| `plan` | `auto` | `auto`/`distributed`: the one 1-`q` 2D-sharded plan; one device is its P = 1 case. `local` refuses. |
+| `report_residual` | `false` | When `true`, computes and prints the per-`q` Pythagorean error bar ε_W via 2D `panel_matmul` (requires 1-`q` `S_LL`). |
+| `residual_refuse_above` | unset | Refuses to write the bundle when the worst-`q` ε_W exceeds this value. |
+| `memory_per_device_gb` | `0.0` | Optional device memory budget cap in GB (`0.0` = auto-detect). |
+| `write_bse_deck` | `true` | Stages a ready-to-run `<output_restart>/bse.in` copied from `parent_input_file` with absolute paths resolved and `centroids_file` pointed to the child centroid table. |
+| `verbose` | `false` | `true` prints internal diagnostics (DEBUG lines); the same switch as `--verbose` and `LORRAX_DEBUG_PRINT=1`. |
 
 ## TD-aGW — the `tdgw.toml` deck {#td-agw}
 

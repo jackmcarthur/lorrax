@@ -2188,66 +2188,385 @@ def read_coarse_interactions(filename, input_file, mesh_xy, *, include_interacti
     return payload
 
 
-def read_downfold_geometry(filename: str) -> dict:
-    """The small, replicated facts, read in ONE serial open before any tensor moves."""
-    with open_h5_settled(filename, "r") as f:
-        _require_current(f)
-        psi_key = "psi_parent_y"
-        if psi_key not in f:
-            raise ValueError(f"downfold: {filename} has no centroid wavefunctions.")
-        if "V_qmunu" not in f:
-            raise ValueError(
-                f"downfold: {filename} has no V_qmunu.")
-        if "W0_qmunu" not in f:
-            raise ValueError(
-                f"downfold: {filename} has no W0_qmunu — the parent GW run "
-                f"wrote its V and psi but never got as far as persisting the "
-                f"screened interaction.  A downfold of V alone is a "
-                f"legitimate thing to want and is not what this driver does; "
-                f"finish the parent run first.")
-        if not bool(f["W0_qmunu"].attrs.get("W0_ready", False)):
-            raise ValueError(
-                f"downfold: {filename} carries W0_qmunu but its W0_ready "
-                f"flag is FALSE — the dataset is the all-zeros PLACEHOLDER "
-                f"the writer pre-allocates, not screening.  Downfolding it "
-                f"would produce a small bundle full of zeros that every "
-                f"shape check passes; the flag exists because that happened "
-                f"once already.  Re-run the parent GW to completion.")
-        if not bool(f["V_qmunu"].attrs.get("V_ready", True)):
-            raise ValueError(
-                f"downfold: {filename} says V_ready = False.")
-        w0_prov = _read_w0_provenance_from_open_h5(f)
-        geom = {
-            "n_rmu_logical": (int(np.asarray(f["n_rmu_logical"])[()])
-                              if "n_rmu_logical" in f
-                              else int(f["V_qmunu"].shape[-1])),
-            "kgrid": (tuple(int(v) for v in np.asarray(f["kgrid"])[:])
-                      if "kgrid" in f else None),
-            "band_window": (np.asarray(f["band_window"])[:].astype(np.int64)
-                            if "band_window" in f else None),
-            "band_window_split": (
-                np.asarray(f["band_window_split"])[:].astype(np.int64)
-                if "band_window_split" in f else None),
-            "nb": int(f[psi_key].shape[1]),
-            "nk": int(f["enk_full"].shape[0]),
-            "nspinor": int(f[psi_key].shape[2]),
-            "vhead": (np.asarray(f["vhead"])[()] if "vhead" in f else None),
-            "whead": (np.asarray(f["whead"][:]) if "whead" in f else None),
-            "omega_grid": (np.asarray(f["whead"].attrs["omega_grid"])
-                           if "whead" in f and "omega_grid" in f["whead"].attrs
-                           else None),
-            # The head INTEGRAND's S tensor.  It rides through a downfold
-            # untouched for the same reason vhead/whead do: the head channel
-            # is a property of the cell and the screening, not of the ISDF
-            # basis the tensors were compressed into.  Dropping it would make
-            # a downfolded bundle silently unable to densify W (the child
-            # would have to rebuild S from dipole.h5, which a bundle-only
-            # consumer has no path to).
-            "S_cart": (np.asarray(f["S_cart_head"][:])
-                       if "S_cart_head" in f else None),
-            "centroids_charge_md5": f.attrs.get("centroids_charge_md5"),
-            "present": tuple(n for n in ("V_qmunu", "W0_qmunu", "V_qmunu_nohead", "W0_qmunu_nohead") if n in f),
-        }
+@functools.lru_cache(maxsize=32)
+def _face_zeros_1q_program(mesh_xy, mu_pad: int, dtype):
+    """Cached zero-allocator for a 1-q ``(1, mu_pad, mu_pad)`` face tile."""
+    sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    @functools.partial(jax.jit, out_shardings=sh)
+    def _zeros():
+        return jnp.zeros((1, int(mu_pad), int(mu_pad)), dtype)
+
+    return _zeros
+
+
+@functools.lru_cache(maxsize=32)
+def _strip_alltoall_whole_program(mesh_xy):
+    """One-strip ``P(None, ('x', 'y'), None) -> P(None, 'x', 'y')`` via ``all_to_all('y')``."""
+    from jax import shard_map
+
+    def _local(strip):
+        return jax.lax.all_to_all(strip, "y", split_axis=2, concat_axis=1, tiled=True)
+
+    sm = shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=P(None, ("x", "y"), None),
+        out_specs=P(None, "x", "y"),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")))
+
+
+@functools.lru_cache(maxsize=32)
+def _strip_scatter_1q_program(mesh_xy):
+    """Scatter one contiguous row strip into a pre-allocated ``P(None, 'x', 'y')`` 1-q face."""
+    from jax import shard_map
+
+    def _local(dst, strip, target_ix, local_r0):
+        # strip: (1, s, mu_pad) at P(None, ('x', 'y'), None) -> y_tile: (1, py * s, mu_pad / py)
+        y_tile = jax.lax.all_to_all(strip, "y", split_axis=2, concat_axis=1, tiled=True)
+        # Gather strip rows along 'x' -> (1, px * py * s, mu_pad / py) bounded by strip_bytes
+        x_tile = jax.lax.all_gather(y_tile, "x", axis=1, tiled=True)
+        updated = jax.lax.dynamic_update_slice_in_dim(dst, x_tile, local_r0, axis=1)
+        return jnp.where(jax.lax.axis_index("x") == target_ix, updated, dst)
+
+    sm = shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P(None, ("x", "y"), None), P(), P()),
+        out_specs=P(None, "x", "y"),
+        check_vma=False,
+    )
+    return jax.jit(
+        sm, donate_argnums=(0,),
+        out_shardings=NamedSharding(mesh_xy, P(None, "x", "y")),
+    )
+
+
+def read_1q_face_sharded(
+    slab_io,
+    dataset_name: str,
+    q_slot: int,
+    mu_logical: int,
+    mu_pad: int,
+    mesh_xy,
+    *,
+    dtype=np.complex128,
+    strip_bytes: int = 64 * 1024 * 1024,
+):
+    """Read ONE ``q`` face ``(1, mu_logical, mu_logical)`` directly into ``P(None, 'x', 'y')``.
+
+    When ``mu_logical * mu_logical * itemsize / P > strip_bytes`` (default 64 MiB),
+    reads in contiguous ``P``-aligned row strips at ``P(None, ('x', 'y'), None)``
+    (keeping per-rank host RAM and device staging ``<= strip_bytes``) and scatters
+    each strip via ``all_to_all('y')`` into the pre-allocated ``(1, mu_pad/px, mu_pad/py)``
+    GPU tile.  Otherwise reads the 1-q slab directly via ``SlabIO.read_slab``.
+    """
+    mu_l = int(mu_logical)
+    mu_p = int(mu_pad)
+    q_idx = int(q_slot)
+    dt = np.dtype(dtype)
+    px = int(mesh_xy.shape["x"])
+    py = int(mesh_xy.shape["y"])
+    world = px * py
+    if mu_p < mu_l or mu_p % px or mu_p % py:
+        raise ValueError(
+            f"read_1q_face_sharded({dataset_name!r}): mu_pad={mu_p} must be >= "
+            f"mu_logical={mu_l} and divisible by ({px}, {py})")
+
+    face_bytes_per_rank = (mu_l * mu_l * int(dt.itemsize)) / max(world, 1)
+    direct_ok = (face_bytes_per_rank <= float(strip_bytes)) or (world == 1)
+    if direct_ok or (mu_p % world != 0):
+        return slab_io.read_slab(
+            dataset_name,
+            shape=(1, mu_p, mu_p),
+            valid_shape=(1, mu_l, mu_l),
+            offset=(q_idx, 0, 0),
+            dtype=dt,
+            mesh=mesh_xy,
+            partition_spec=P(None, "x", "y"),
+        )
+
+    ml = mu_p // px
+    # Bound BOTH host strip read (s * mu_p * itemsize) and post-x-gather tile (px * s * mu_p * itemsize / py)
+    # by strip_bytes. For square meshes (px == py), both equal s * mu_p * itemsize!
+    denom = max(1, int(mu_p) * int(dt.itemsize) * max(1, (px + py - 1) // py))
+    s_budget = max(1, int(strip_bytes) // denom)
+    if ml < world:
+        # Tiny matrix (mu_p < px * world): whole face fits in ONE P-aligned strip with zero x-gather.
+        strip = slab_io.read_slab(
+            dataset_name,
+            shape=(1, mu_p, mu_p),
+            valid_shape=(1, mu_l, mu_l),
+            offset=(q_idx, 0, 0),
+            dtype=dt,
+            mesh=mesh_xy,
+            partition_spec=P(None, ("x", "y"), None),
+        )
+        out = _strip_alltoall_whole_program(mesh_xy)(strip)
+        strip.delete()
+        return out
+
+    s_max = max(1, ml // world)
+    s = min(s_max, s_budget)
+    strip_rows = world * s  # <= ml, multiple of P
+    dst = _face_zeros_1q_program(mesh_xy, mu_p, jnp.dtype(dt))()
+    scatter = _strip_scatter_1q_program(mesh_xy)
+    rep_sh = NamedSharding(mesh_xy, P())
+    for target_ix in range(px):
+        slab_lo = target_ix * ml
+        if slab_lo >= mu_l:
+            break
+        slab_hi = slab_lo + ml
+        r0 = slab_lo
+        while r0 < min(slab_hi, mu_l):
+            r0_eff = min(r0, slab_hi - strip_rows)
+            valid_r = max(0, min(strip_rows, mu_l - r0_eff))
+            if valid_r > 0:
+                strip = slab_io.read_slab(
+                    dataset_name,
+                    shape=(1, strip_rows, mu_p),
+                    valid_shape=(1, valid_r, mu_l),
+                    offset=(q_idx, r0_eff, 0),
+                    dtype=dt,
+                    mesh=mesh_xy,
+                    partition_spec=P(None, ("x", "y"), None),
+                )
+                tx_dev = device_put_process_local(np.int32(target_ix), rep_sh)
+                lr_dev = device_put_process_local(np.int32(r0_eff - slab_lo), rep_sh)
+                dst = scatter(dst, strip, tx_dev, lr_dev)
+                strip.delete()
+            if r0_eff + strip_rows >= slab_hi:
+                break
+            r0 = r0_eff + strip_rows
+    return dst
+
+
+def read_raw_parent_psi_slice(
+    src: str,
+    mesh_xy,
+    band_range: tuple[int, int] | None = None,
+    *,
+    mu_pad: int | None = None,
+    return_mun: bool = False,
+):
+    """Read raw-parent ``psi_parent_y`` slice directly into 2D ``P(None, 'x', None, 'y')``.
+
+    Never unfolds to full BZ and never 1D-reshards.  Pads the band axis to
+    ``lcm(px, py)`` (matching ``distrib_la.gemm_plan(..., layout='face')`` and
+    square-mesh ``to_transpose_partner``) and the centroid axis to ``mu_pad``
+    (default ``padded_mu_extent(mu_disk, mesh_xy)``).
+    """
+    from .slab_io import SlabIO
+
+    def _read_meta():
+        with open_h5_settled(src, "r") as f:
+            _require_current(f)
+            ds = f["psi_parent_y"]
+            return tuple(int(s) for s in ds.shape), ds.dtype
+
+    ds_shape, ds_dtype = rank0_read_payload(
+        src, stage="restart.read_raw_parent_psi_slice/meta",
+        read=_read_meta, mesh=mesh_xy)
+    nk_parent, nb_disk, ns, mu_disk = ds_shape
+    _check_nspinor(ns, f"read_raw_parent_psi_slice({src})")
+    if band_range is None:
+        b0, b1 = 0, nb_disk
+    else:
+        b0, b1 = int(band_range[0]), int(band_range[1])
+    if not (0 <= b0 < b1 <= nb_disk):
+        raise ValueError(
+            f"read_raw_parent_psi_slice({src}): band_range={(b0, b1)} "
+            f"outside stored nb={nb_disk}")
+    nb_slice = b1 - b0
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    band_div = int(np.lcm(px, py))
+    nb_pad = int(padded_axis(nb_slice, band_div, name="raw parent psi bands").carrier)
+    mu_carrier = int(padded_mu_extent(mu_disk, mesh_xy) if mu_pad is None else mu_pad)
+    if mu_carrier < mu_disk or mu_carrier % py:
+        raise ValueError(
+            f"read_raw_parent_psi_slice({src}): mu_pad={mu_carrier} invalid for "
+            f"mu_disk={mu_disk}, py={py}")
+
+    with SlabIO(src, mode="r", mesh=mesh_xy) as io:
+        psi_nmu = io.read_slab(
+            "psi_parent_y",
+            shape=(nk_parent, nb_pad, ns, mu_carrier),
+            valid_shape=(nk_parent, nb_slice, ns, mu_disk),
+            offset=(0, b0, 0, 0),
+            dtype=ds_dtype,
+            mesh=mesh_xy,
+            partition_spec=P(None, "x", None, "y"),
+        )
+    if return_mun:
+        psi_mun = _psi_nmu_to_mun_program(mesh_xy, P(None, None, "x", "y"))(psi_nmu)
+        return psi_nmu, psi_mun, nb_slice
+    return psi_nmu
+
+
+def read_lr_channels_meta(filename: str, *, mesh=None) -> dict | None:
+    """Read ``W0_lr`` metadata in ONE rank-0 open (returns ``None`` if absent)."""
+    from .tagged_arrays import LR_CHANNELS_GROUP
+
+    def _read():
+        with open_h5_settled(filename, "r") as f:
+            if LR_CHANNELS_GROUP not in f:
+                return None
+            g = f[LR_CHANNELS_GROUP]
+            sh = tuple(int(s) for s in g["Ft"].shape)
+            dt = g["Ft"].dtype
+            meta = {k: np.asarray(g[k][()]) for k in ("P", "gvec", "v", "q_frac")}
+            meta["n_q"] = int(sh[0])
+            meta["n_L"] = int(sh[1])
+            meta["n_mu_logical"] = int(sh[2])
+            meta["dtype"] = dt
+            meta["n_z"] = int(g.attrs["n_z"])
+            meta["sys_dim"] = int(g.attrs["sys_dim"])
+            hk = g.attrs["head_kernel"]
+            meta["head_kernel"] = hk.decode("utf-8") if isinstance(hk, bytes) else str(hk)
+            meta["screening_diagrams"] = _series_attr(g)
+            if "W0_qmunu" in f:
+                from symmetry_maps import dataset_q_storage, read_tables
+                tbl = (read_tables(f, "W0_qmunu")
+                       if dataset_q_storage(f["W0_qmunu"]) == "ibz" else None)
+            else:
+                tbl = None
+            return meta, _pack_qirr_tables(tbl)
+
+    loaded = rank0_read_payload(
+        filename, stage="restart.read_lr_channels_meta", read=_read, mesh=mesh)
+    if loaded is None:
+        return None
+    meta, packed_tbl = loaded
+    meta["tables"] = _unpack_qirr_tables(packed_tbl)
+    return meta
+
+
+def read_lr_channels_q_slice(
+    slab_io,
+    q_slot: int,
+    n_L: int,
+    mu_logical: int,
+    mu_pad: int,
+    mesh_xy,
+    *,
+    dtype=np.complex128,
+    partition_spec=P(None, None, ("x", "y")),
+    n_L_pad: int | None = None,
+):
+    """Read 1 ``q_slot`` of ``W0_lr/Ft`` directly onto ``P(None, None, ('x','y'))`` / ``P(None, 'x', 'y')``."""
+    from .tagged_arrays import LR_CHANNELS_GROUP
+
+    nl_log = int(n_L)
+    nl_car = nl_log if n_L_pad is None else int(n_L_pad)
+    return slab_io.read_slab(
+        f"{LR_CHANNELS_GROUP}/Ft",
+        shape=(1, nl_car, int(mu_pad)),
+        valid_shape=(1, nl_log, int(mu_logical)),
+        offset=(int(q_slot), 0, 0),
+        dtype=np.dtype(dtype),
+        mesh=mesh_xy,
+        partition_spec=partition_spec,
+    )
+
+
+def _decode_attr_str(val):
+    if val is None:
+        return None
+    if isinstance(val, bytes):
+        return val.decode("utf-8")
+    return str(val)
+
+
+def read_downfold_geometry(filename: str, *, mesh=None) -> dict:
+    """The small, replicated facts, read in ONE rank-0 serial open and broadcast."""
+    from .tagged_arrays import LR_CHANNELS_GROUP
+    from .qp_wfn import QP_STATE_SOURCE_DATASET, _validate_qp_state_source
+    from symmetry_maps import dataset_q_storage
+
+    def _read():
+        with open_h5_settled(filename, "r") as f:
+            _require_current(f)
+            psi_key = "psi_parent_y"
+            if psi_key not in f:
+                raise ValueError(f"downfold: {filename} has no centroid wavefunctions.")
+            if "V_qmunu" not in f:
+                raise ValueError(f"downfold: {filename} has no V_qmunu.")
+            if "W0_qmunu" not in f:
+                raise ValueError(
+                    f"downfold: {filename} has no W0_qmunu — the parent GW run "
+                    f"wrote its V and psi but never got as far as persisting the "
+                    f"screened interaction.  A downfold of V alone is a "
+                    f"legitimate thing to want and is not what this driver does; "
+                    f"finish the parent run first.")
+            if not bool(f["W0_qmunu"].attrs.get("W0_ready", False)):
+                raise ValueError(
+                    f"downfold: {filename} carries W0_qmunu but its W0_ready "
+                    f"flag is FALSE — the dataset is the all-zeros PLACEHOLDER "
+                    f"the writer pre-allocates, not screening.  Downfolding it "
+                    f"would produce a small bundle full of zeros that every "
+                    f"shape check passes; the flag exists because that happened "
+                    f"once already.  Re-run the parent GW to completion.")
+            if not bool(f["V_qmunu"].attrs.get("V_ready", True)):
+                raise ValueError(
+                    f"downfold: {filename} says V_ready = False.")
+            w0_prov = _read_w0_provenance_from_open_h5(f)
+            qp_rec = None
+            if QP_STATE_SOURCE_DATASET in f:
+                raw_qp = f[QP_STATE_SOURCE_DATASET][()]
+                payload_qp = raw_qp if isinstance(raw_qp, bytes) else np.asarray(raw_qp).tobytes()
+                qp_rec = _validate_qp_state_source(
+                    json.loads(payload_qp.decode("utf-8", "strict").rstrip("\x00")),
+                    path=str(filename))
+            geom = {
+                "n_rmu_logical": (int(np.asarray(f["n_rmu_logical"])[()])
+                                  if "n_rmu_logical" in f
+                                  else int(f["V_qmunu"].shape[-1])),
+                "kgrid": (tuple(int(v) for v in np.asarray(f["kgrid"])[:])
+                          if "kgrid" in f else None),
+                "band_window": (np.asarray(f["band_window"])[:].astype(np.int64)
+                                if "band_window" in f else None),
+                "band_window_split": (
+                    np.asarray(f["band_window_split"])[:].astype(np.int64)
+                    if "band_window_split" in f else None),
+                "zeta_fit_windows": (
+                    np.asarray(f[ZETA_FIT_WINDOWS_DATASET])[:].astype(np.int64)
+                    if ZETA_FIT_WINDOWS_DATASET in f else None),
+                "nb": int(f[psi_key].shape[1]),
+                "nk": int(f["enk_full"].shape[0]),
+                "nk_parent": int(f[psi_key].shape[0]),
+                "parent_k_rows": np.asarray(f["psi_parent_k_rows"][()], dtype=np.int64),
+                "nq_disk": int(f["V_qmunu"].shape[0]),
+                "v_q_storage": str(dataset_q_storage(f["V_qmunu"])),
+                "w0_q_storage": str(dataset_q_storage(f["W0_qmunu"])),
+                "nspinor": int(f[psi_key].shape[2]),
+                "vhead": (np.asarray(f["vhead"])[()] if "vhead" in f else None),
+                "whead": (np.asarray(f["whead"][:]) if "whead" in f else None),
+                "omega_grid": (np.asarray(f["whead"].attrs["omega_grid"])
+                               if "whead" in f and "omega_grid" in f["whead"].attrs
+                               else None),
+                "S_cart": (np.asarray(f["S_cart_head"][:])
+                           if "S_cart_head" in f else None),
+                "S_cart_direct": (np.asarray(f["S_cart_head_direct"][:])
+                                  if "S_cart_head_direct" in f else None),
+                "head_wing_L": (np.asarray(f["head_wing_L"][:])
+                                if "head_wing_L" in f else None),
+                "head_wing_R": (np.asarray(f["head_wing_R"][:])
+                                if "head_wing_R" in f else None),
+                "G0_mu_nu": (np.asarray(f["G0_mu_nu"][:])
+                             if "G0_mu_nu" in f else None),
+                "enk_full": (np.asarray(f["enk_full"][:])
+                             if "enk_full" in f else None),
+                "has_w0_lr": bool(LR_CHANNELS_GROUP in f),
+                "coulomb_policy": _read_coulomb_policy_from_open_h5(f),
+                "qp_state_source": qp_rec,
+                "w0_provenance": w0_prov,
+                "centroids_charge_md5": _decode_attr_str(f.attrs.get("centroids_charge_md5")),
+                "present": tuple(n for n in ("V_qmunu", "W0_qmunu", "V_qmunu_nohead", "W0_qmunu_nohead") if n in f),
+            }
+            return geom, w0_prov
+
+    geom, w0_prov = rank0_read_payload(
+        filename, stage="restart.read_downfold_geometry", read=_read, mesh=mesh)
     # The downfolded U is the stored W0's series; after a w_bse GW run that
     # is the RPA rung, not the ladder W of the run's Sigma.  Said, not refused.
     log.info("  W0 provenance: " + describe_w0_provenance(
@@ -2265,47 +2584,43 @@ def read_downfold_geometry(filename: str) -> dict:
     return geom
 
 
-def read_interaction_orbits(src: str, mu_L: int, print_fn):
-    """The parent's ``QirrTables``, or ``None`` when it stores the full BZ.
-
-    THE TABLE IS READ, NOT RE-DERIVED, and that is the whole point.  Building
-    ``(α, L)`` from geometry needs the parent's symmetry ops, which live on a
-    WFN this driver deliberately does not open — and even if it did, a
-    second derivation of the permutation would be a second answer to a
-    question the parent's own file already answers.  ``qirr_store`` persists
-    the tables beside the tensor they deconstructed, so the selection is
-    closed under exactly the permutation the parent's wedge storage rests on.
-
-    Returns ``None`` — an ABSENCE, announced as one — when the parent's
-    ``V_qmunu`` is stored on the full BZ.  Nothing is wrong in that case; the
-    selection is point-granular, closure is unmeasured, and the child cannot
-    be wedge-stored because there is no wedge in its lineage to store it on.
-    """
+def read_interaction_orbits(src: str, mu_L: int, print_fn, *, mesh=None):
+    """The parent's ``QirrTables``, or ``None`` when it stores the full BZ (rank-0 open + broadcast)."""
     from ffi import _services
     _services.ensure_on_path()
     from symmetry_maps import dataset_q_storage, read_tables
 
-    try:
-        with open_h5_settled(src, "r", settle_s=GUARD_SETTLE_S) as f:
-            storage = dataset_q_storage(f["V_qmunu"])
-        if storage != "ibz":
-            print_fn(
-                "  [downfold/star] the parent stores V_qmunu on the FULL BZ, "
-                "so it carries no centroid source map and this run's "
-                "selection is POINT-GRANULAR: orbit closure is UNMEASURED, "
-                "which is an absence and not a pass, and the child cannot be "
-                "wedge-stored (there is no wedge in its lineage).  Set the "
-                "PARENT run's restart_q_storage = auto to get both.")
-            return None
-        tables = read_tables(src, "V_qmunu")
-    except (KeyError, ValueError, OSError) as exc:
+    def _read():
+        try:
+            with open_h5_settled(src, "r", settle_s=GUARD_SETTLE_S) as f:
+                storage = str(dataset_q_storage(f["V_qmunu"]))
+                if storage != "ibz":
+                    return ("full", None, None)
+                tbl = read_tables(f, "V_qmunu")
+            return ("ibz", _pack_qirr_tables(tbl), None)
+        except (KeyError, ValueError, OSError) as exc:
+            return ("error", None, f"{type(exc).__name__}: {exc}")
+
+    status, packed_tbl, err = rank0_read_payload(
+        src, stage="restart.read_interaction_orbits", read=_read, mesh=mesh)
+    if status == "full":
+        print_fn(
+            "  [downfold/star] the parent stores V_qmunu on the FULL BZ, "
+            "so it carries no centroid source map and this run's "
+            "selection is POINT-GRANULAR: orbit closure is UNMEASURED, "
+            "which is an absence and not a pass, and the child cannot be "
+            "wedge-stored (there is no wedge in its lineage).  Set the "
+            "PARENT run's restart_q_storage = auto to get both.")
+        return None
+    if status == "error":
         print_fn(
             f"  [downfold/star] the parent's q_irr tables could not be read "
-            f"({type(exc).__name__}: {exc}).  Falling back to a "
+            f"({err}).  Falling back to a "
             f"POINT-GRANULAR selection with closure UNMEASURED — an absence, "
             f"not a pass.")
         return None
 
+    tables = _unpack_qirr_tables(packed_tbl)
     perm = np.asarray(tables.sym_perm)
     if int(perm.shape[1]) < int(mu_L):
         raise ValueError(
@@ -2328,7 +2643,7 @@ def read_downfold_inputs(filename, input_file, mesh_xy):
     """Return authenticated geometry, full-k faces and linear interactions."""
     if not input_file:
         raise ValueError("parent_input_file is required")
-    geom = read_downfold_geometry(filename)
+    geom = read_downfold_geometry(filename, mesh=mesh_xy)
     state = load_restart_state_from_h5(filename, mesh_xy)
     psi, = unfold_parent_faces((state.psi_nmu_parent,), filename, input_file, mesh_xy)
     state.psi_rmu_Y = jax.lax.with_sharding_constraint(

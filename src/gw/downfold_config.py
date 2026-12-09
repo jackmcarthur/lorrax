@@ -1,34 +1,16 @@
-"""The downfold driver's OWN input file — schema, defaults and refusals.
+"""The downfold driver's OWN input file — schema, defaults and structured GATE refusals.
 
-The downfold is not a GW run and it does not read a GW deck.  It reads a
-finished GW calculation's restart bundle off disk and writes a smaller one,
-so the only things it needs to be told are where the parent is, which bands
-it must keep faithful, how small the answer should be, how much round-off
-amplification is authorised, and where to put the result.  Six facts.  A GW
-deck carries a hundred and forty, and pointing this driver at one would make
-every one of them look like an input to a compression it has no bearing on.
+The downfold reads a finished GW calculation's restart bundle off disk and writes
+a smaller, natively wedge-stored restart bundle on the retained BSE window.
 
-FORMAT.  The same INI-ish text every LORRAX deck uses — one ``[downfold]``
-section, ``key = value``, ``#`` comments — so a user who can read a GW deck
-can read this one.  Nothing else is shared with ``gw_config``: the key set
-below is the whole schema.
+Two modes are supported:
+- ``overlap`` (default): fresh-centroid overlap projection onto a precomputed
+  small centroid table (``centroids_file_small``) or fresh orbit-closed BSE-window
+  centroids generated on the fly using the interior count rule / ``mu_small``.
+- ``cur``: orbit-closed CUR subset selection from the parent's centroids.
 
-UNKNOWN KEYS ARE REFUSED, not ignored.  ``gw_config`` warns instead, and it
-is right to, because it carries a decade of decks that must keep loading.
-This schema has no history to protect, and a misspelt ``downfold_rcond`` that
-silently keeps the default is exactly the class of quiet wrong answer the
-rest of this initiative is built to prevent.
-
-WHY THE WINDOW IS THE MOST IMPORTANT KEY IN THIS FILE.  The retained band
-window is what the small basis is SELECTED against, and
-``docs/theory/isdf-exchange-accuracy.md`` records what happens when
-a basis is selected against one window and consumed on another: a GW run at
-nband=1024 whose centroids had been pruned on a 26x52 window produced a QP
-gap of 0.36 eV where the answer is ~3.1-3.7 eV, with a negative ``eqp1``, and
-passed every gate in the suite.  Rebuilding at identical everything and
-changing only the prune window moved ``eqp0`` from 0.3645 to 3.1350 to 3.7227
-eV, monotone in window width.  A downfold is that same operation done on
-purpose; the window key is where the purpose is stated.
+FORMAT.  One ``[downfold]`` section, ``key = value``, ``#`` comments.
+UNKNOWN KEYS ARE REFUSED, not ignored.
 """
 from __future__ import annotations
 
@@ -37,235 +19,248 @@ import os
 import re
 from dataclasses import dataclass
 
-from gw.downfold import DEFAULT_RCOND
+from gw.downfold import BandWindow, DEFAULT_RCOND
 
 __all__ = [
     "DOWNFOLD_DEFAULTS",
     "DownfoldConfig",
+    "discover_parent_input_file",
     "read_downfold_input",
 ]
 
 
 # ---------------------------------------------------------------------------
-# THE SCHEMA.  One dict, each key documented where it lives, and the type of
-# the default is what coerces the deck's string.  ``None`` means "no default
-# — the deck must say", and the refusal names what to say.
+# THE SCHEMA.  One dict, AST-harvestable by tools/gen_input_reference.py and
+# gw/downfold_cli.py (literals and DEFAULT_RCOND only).
 # ---------------------------------------------------------------------------
 
 DOWNFOLD_DEFAULTS = {
     # ---- what to read, what to write ---------------------------------
-    # ``source_restart``: the FINISHED GW calculation to compress.  Either
-    # the run directory (the driver then finds ``tmp/isdf_tensors_*.h5``
-    # inside it, the same lookup ``bse_io._find_restart_file`` does and with
-    # the same loud refusal when more than one centroid count is present) or
-    # the ``.h5`` file itself when a directory holds several.  Relative
-    # paths resolve against the directory of THIS input file, so a downfold
-    # deck sitting beside the GW run reads ``source_restart = .``.
     "source_restart": None,
-    # ``output_restart``: where the small bundle goes.  A DIRECTORY; the
-    # driver creates ``<dir>/tmp/isdf_tensors_<mu_S>.h5`` inside it, which
-    # is the layout every BSE consumer already globs for.  It must not be
-    # the source directory: two ``isdf_tensors_*.h5`` at different centroid
-    # counts in one directory is the ambiguity ``_find_restart_file`` warns
-    # about, and the downfold is not going to manufacture it.
     "output_restart": None,
-    # ``parent_centroids_file``: OPTIONAL.  The parent run's centroid
-    # coordinate table.  When given, the driver writes the kept rows out as
-    # a sibling centroid file and stamps its md5 into the small bundle, so
-    # the small basis can be handed to a fresh GW run.  When absent the
-    # bundle is still complete for every BSE consumer — the coordinates are
-    # not in the bundle format at all, only their hash is — and the driver
-    # says so rather than stamping the parent's hash, which would be a lie
-    # about which points the tensors describe.
     "parent_centroids_file": "",
-    # ``parent_input_file``: REQUIRED.  The producer GW input file, which
-    # authenticates the raw-parent symmetry action.
     "parent_input_file": "",
+    "centroids_file_small": "",
+    "w0_lr_file": "",
 
     # ---- the retained band window ------------------------------------
-    # THE FIT WINDOW.  Two spellings, and exactly one of them may be used.
-    #
-    #   n_val / n_cond          -> left = (0, n_val), right = (n_val,
-    #                              n_val + n_cond).  The legacy
-    #                              valence/conduction spelling.
-    #   band_range_left/right   -> "lo:hi", half-open, ABSOLUTE band indices
-    #                              into the stored wavefunctions / energies.
-    #
-    # Stage 1 serves the BSE, so the window is expected to be SYMMETRIC
-    # (left == right): the BSE's direct and exchange kernels both contract ψ
-    # legs that lie inside the retained window, so a symmetric fit covers
-    # them exactly.  An ASYMMETRIC window (retained x all-bands) is what
-    # Sigma would need, because Sigma's internal band sum runs over the full
-    # window while its outer projection does not — and the probe measures
-    # that at about 2x the mu_S, not the order of magnitude the design
-    # feared.  Stage 1 ACCEPTS an asymmetric window and says loudly that it
-    # is unvalidated; it does not refuse it, because the algebra is the same
-    # and the measurement that would validate it is a later stage.
+    # Preferred BSE spellings:
+    #   bse_val_bands / bse_cond_bands -> VBM-centered [n_occ - nv, n_occ + nc)
+    #   band_range = "lo:hi"           -> symmetric absolute half-open [lo, hi)
+    #   band_range_left / right        -> explicit "lo:hi" legs
+    #   (all omitted)                  -> auto-inherit number_val_bands_fine /
+    #                                     number_cond_bands_fine from parent_input_file
+    # Legacy n_val / n_cond are retained in the key set only so setting them
+    # raises a targeted GATE error instead of an unknown-key error.
+    "band_range": "",
+    "bse_val_bands": None,
+    "bse_cond_bands": None,
     "n_val": None,
     "n_cond": None,
     "band_range_left": "",
     "band_range_right": "",
 
     # ---- the size of the answer --------------------------------------
-    # ``mu_small``: the small centroid count.  NO DEFAULT, deliberately —
-    # it is a physics choice and the number that is right depends on the
-    # window, which the driver cannot guess.  ``auto`` means "set it to the
-    # number of independent pair-density directions the window holds at
-    # ``downfold_rcond``", which on the rank probe's evidence is the only
-    # value a user can pick without having read the probe.
-    #
-    # The refusal when it is too large is not a failure: it is this
-    # initiative's whole point arriving early and cheaply.  A 20-band window
-    # holds about 190 directions on both decks measured; a nominal
-    # "500-centroid small basis" on such a window is a fiction in which two
-    # thirds of the basis is truncated away by the solve that consumes it.
+    # Integer count, "auto", or "<N>x" multiplier (e.g. "16x") in overlap mode;
+    # optional in overlap mode when centroids_file_small is provided.
     "mu_small": None,
 
-    # ---- conditioning -------------------------------------------------
-    # ``downfold_rcond``: 1/kappa_cap on the truncated pseudo-inverse of
-    # S_SS.  The retained set is {i : lambda_i > rcond * lambda_max}, so the
-    # achieved amplification is at most 1/rcond BY CONSTRUCTION.  It is a
-    # CAP ON AMPLIFICATION, not a gap-finder — ISDF pair-density spectra are
-    # smooth and have no knee, elbow or plateau to cut at, and every
-    # criterion phrased as "cut at the separation" is inapplicable here
-    # (``common/rank_criterion.py`` carries the derivation and the
-    # measurements that refute the discrepancy principle, the L-curve and
-    # GCV against this exact failure mode).
-    #
-    # DEFAULT 1.1e-6, and it is a measured number rather than a round one.
-    # ``DOWNFOLD_RANK_PROBE.md`` §1: at a 20-band window si_bse_debug holds
-    # 196 independent directions at rcond 1e-6 and hbn_cohsex_debug 185,
-    # both stable to 2 % as the candidate pool grows 9-12x — a real ceiling.
-    # At 1e-8 the same window reports 693 and at 1e-10 1208, and neither is
-    # a ceiling: they keep climbing with the size of the pool you were
-    # willing to pay for.  Buying mu_S = 500 on a 20-band window means
-    # keeping directions at lambda/lambda_max = 3.5e-8, and the R19 anchor
-    # says what that costs.
-    #
-    # The only admissible evidence for changing this is OBSERVABLE
-    # convergence — sweep it and take the plateau in the energy, not in the
-    # spectrum.  That sweep is a later stage; this default is where it
-    # starts.
+    # ---- conditioning ------------------------------------------------
     "downfold_rcond": DEFAULT_RCOND,
-    # ``downfold_select_tol``: pivoted Cholesky's stopping tolerance,
-    # relative to the largest initial Gram diagonal.  Empty = sqrt(eps),
-    # the kernel's own default.  IT IS NOT THE SAME KNOB AS
-    # ``downfold_rcond`` and does not produce the same rank: measured on one
-    # Gram, the selection rank runs about 3x the eigenvalue truncation rank
-    # at the same nominal number, because pivoted Cholesky stops on a
-    # residual Schur diagonal and the truncation stops on an eigenvalue.
-    # Setting both to the same value is the most natural mistake available
-    # here, and the driver prints the two ranks side by side, labelled
-    # differently, so it cannot be made silently.
     "downfold_select_tol": None,
 
-    # ---- how it runs ---------------------------------------------------
-    # ``mode``: ``cur`` selects the small basis as a SUBSET of the parent's
-    # centroids and builds the transfer from the resulting submatrices —
-    # both fit operands are then submatrices of one object, no second zeta
-    # fit is needed anywhere, the new psi-at-centroids is a literal column
-    # slice, and the exact-reproduction gate becomes an algebraic identity
-    # rather than a hopeful tolerance.  ``refit`` — a fresh narrow-window
-    # k-means plus a fresh zeta fit — is REFUSED in stage 1 and the refusal
-    # says why: on the probe's evidence the parent's own k-means set already
-    # certifies 194 of the 196 directions a 20-band window contains, so a
-    # re-fit would buy at most 1 % more rank for a second full zeta fit.
-    # The key exists so the door stays open and so an owner who wants it can
-    # ask for it by name.
-    "mode": "cur",
-    # ``plan``: ``auto`` and ``distributed`` both name the one plan — every
-    # stack at P(None,'x','y'), the Gram streamed over its local columns and
-    # D3-D5 over q in fixed tiles (docs/downfold.md, "The distributed plan").
-    # One device is its P = 1 case.  ``local`` (the all-q GSPMD plan it
-    # replaced) is refused by name: it is not a second code path any more.
+    # ---- how it runs -------------------------------------------------
+    "mode": "overlap",
     "plan": "auto",
-    # ``report_residual``: compute and print the per-q Pythagorean error bar
-    # eps_W.  Default TRUE and it should stay true: it is the only number
-    # that answers "did the downfold work" without a reference calculation,
-    # and its cost is two GEMMs at mu_L per q — the same cost class as the
-    # congruence.  Turning it off also drops the mu_L^2 parent Gram, which
-    # is the largest object on this path; that is the trade, and it is the
-    # caller's to make explicitly.
-    "report_residual": True,
-    # ``residual_refuse_above``: refuse to WRITE the small bundle when the
-    # worst-q eps_W exceeds this.  Empty = report only, never refuse, which
-    # is the stage-1 default because nobody has yet measured what eps_W a
-    # good downfold has on a production deck.  Set it once you know.
+    "report_residual": False,
     "residual_refuse_above": None,
-    "verbose": False,   # read by runtime.read_verbose_switches; declared so it is not refused
+    "memory_per_device_gb": 0.0,
+    "write_bse_deck": True,
+    "verbose": False,
 }
 
 #: Keys whose value is lower-cased and stripped before coercion.
 _NORMALIZE_STR = ("mode", "plan", "mu_small")
 
 _RANGE_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*$")
+_MULT_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*x\s*$", re.IGNORECASE)
+
+
+def _gate(gate_id: str, *, got: str, want: str, why: str, fix: str) -> ValueError:
+    return ValueError(
+        f"GATE downfold_{gate_id}: got: {got}; want: {want}; why: {why}; fix: {fix}."
+    )
 
 
 def _parse_range(raw: str, key: str) -> tuple[int, int]:
     m = _RANGE_RE.match(raw)
     if not m:
-        raise ValueError(
-            f"downfold: {key}={raw!r} is not a band range.  Spell it "
-            f"'lo:hi' — half-open, ABSOLUTE band indices into the restart's "
-            f"the stored wavefunctions / energies, counting from 0.  Example: a 20-band "
-            f"window over the lowest 20 bands is '0:20'.")
+        raise _gate(
+            "band_range_syntax",
+            got=f"{key}={raw!r}",
+            want="'lo:hi' (0-based half-open absolute band indices, e.g. '18:38')",
+            why="the retained band window specifies which pair densities are preserved",
+            fix=f"set {key} = lo:hi with non-negative integers lo < hi",
+        )
     lo, hi = int(m.group(1)), int(m.group(2))
     if lo >= hi:
-        raise ValueError(
-            f"downfold: {key}={raw!r} is empty (lo >= hi).  The range is "
-            f"half-open: '0:20' means bands 0..19.")
+        raise _gate(
+            "band_range_empty",
+            got=f"{key}={raw!r} (lo={lo} >= hi={hi})",
+            want="non-empty half-open range lo < hi",
+            why="an empty band window produces a zero pair-density Gram",
+            fix=f"set {key} with lo < hi (e.g. '18:38' for bands 18..37)",
+        )
     return lo, hi
+
+
+def _is_cohsex_ini(path: str) -> bool:
+    """Return True if ``path`` parses as an INI file with a ``[cohsex]`` section."""
+    cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            cp.read_string(fh.read())
+    except (OSError, configparser.Error):
+        return False
+    return cp.has_section("cohsex")
+
+
+def _parent_run_dir(source_restart: str) -> str:
+    abs_src = os.path.abspath(source_restart)
+    if os.path.isfile(abs_src):
+        d = os.path.dirname(abs_src)
+        return os.path.dirname(d) if os.path.basename(d) == "tmp" else d
+    if os.path.isdir(abs_src):
+        return os.path.dirname(abs_src) if os.path.basename(abs_src) == "tmp" else abs_src
+    raise _gate(
+        "source_missing",
+        got=f"source_restart={source_restart!r} (not an existing file or directory)",
+        want="an existing GW run directory or isdf_tensors_<mu>.h5 file",
+        why="downfold cannot auto-discover parent_input_file or load tensors from a missing path",
+        fix="point source_restart at the parent GW run directory or its tmp/isdf_tensors_<mu>.h5",
+    )
+
+
+def discover_parent_input_file(source_restart: str) -> str:
+    """Auto-discover the unique ``[cohsex]`` INI file in the parent run directory.
+
+    Uses a single non-recursive ``os.listdir`` (safe on shared HPC Lustre).
+    Refuses with a structured ``GATE`` if 0 or >1 ``[cohsex]`` decks are found.
+    """
+    parent_dir = _parent_run_dir(source_restart)
+    try:
+        entries = sorted(os.listdir(parent_dir))
+    except OSError as exc:
+        raise _gate(
+            "parent_input_unreadable",
+            got=f"cannot list {parent_dir!r} ({exc})",
+            want="a readable parent GW run directory",
+            why="parent_input_file was omitted and auto-discovery needs to inspect parent_dir",
+            fix="set parent_input_file explicitly to the parent GW deck",
+        ) from exc
+
+    in_files = [
+        os.path.join(parent_dir, name)
+        for name in entries
+        if name.endswith(".in") and os.path.isfile(os.path.join(parent_dir, name))
+    ]
+    cohsex_decks = [p for p in in_files if _is_cohsex_ini(p)]
+    if len(cohsex_decks) == 1:
+        return os.path.abspath(cohsex_decks[0])
+    if len(cohsex_decks) == 0:
+        raise _gate(
+            "parent_input_missing",
+            got=f"0 [cohsex] *.in files in {parent_dir}",
+            want="exactly one [cohsex] input deck (e.g. gw.in or cohsex.in)",
+            why="downfold needs the parent GW deck to locate WFN.h5 and authenticate raw-parent symmetries",
+            fix="set parent_input_file = /path/to/parent/gw.in explicitly in [downfold]",
+        )
+    names = [os.path.basename(p) for p in cohsex_decks]
+    raise _gate(
+        "parent_input_ambiguous",
+        got=f"{len(cohsex_decks)} [cohsex] decks in {parent_dir}: {names}",
+        want="a unique [cohsex] input deck",
+        why="guessing among multiple GW decks could bind the wrong WFN.h5 or centroid table",
+        fix=f"set parent_input_file explicitly to one of {names}",
+    )
+
+
+def _read_parent_bse_band_counts(parent_input_file: str) -> tuple[int | None, int | None]:
+    """Read ``number_val_bands_fine/cond`` (or coarse fallback) from parent ``[cohsex]`` INI."""
+    cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
+    try:
+        with open(parent_input_file, "r", encoding="utf-8", errors="replace") as fh:
+            cp.read_string(fh.read())
+    except (OSError, configparser.Error):
+        return None, None
+    if not cp.has_section("cohsex"):
+        return None, None
+    sec = {k.lower(): v.strip() for k, v in cp.items("cohsex")}
+    for vk, ck in (
+        ("number_val_bands_fine", "number_cond_bands_fine"),
+        ("number_val_bands_coarse", "number_cond_bands_coarse"),
+    ):
+        if vk in sec and ck in sec and sec[vk] and sec[ck]:
+            try:
+                nv, nc = int(sec[vk]), int(sec[ck])
+            except ValueError:
+                continue
+            if nv > 0 and nc > 0:
+                return nv, nc
+    return None, None
 
 
 def read_downfold_input(filename: str) -> dict:
     """Parse a ``[downfold]`` input file into a plain dict of typed values.
 
-    Type-driven coercion off :data:`DOWNFOLD_DEFAULTS`, exactly as
-    ``gw_config.read_lorrax_input`` does: the type of the default decides how
-    the deck's string is read.  Unknown keys REFUSE.
+    Type-driven coercion off :data:`DOWNFOLD_DEFAULTS`. Unknown keys REFUSE.
     """
-    with open(filename, "r") as fh:
+    with open(filename, "r", encoding="utf-8") as fh:
         text = fh.read()
 
     parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
     try:
         parser.read_string(text)
     except configparser.Error as exc:
-        raise ValueError(
-            f"downfold: could not parse {filename} as an INI-style input "
-            f"file ({exc}).  The format is one '[downfold]' section header "
-            f"followed by 'key = value' lines; '#' starts a comment.") from exc
+        raise _gate(
+            "parse_error",
+            got=f"INI parse failure in {filename}: {exc}",
+            want="valid INI with one [downfold] section and 'key = value' lines",
+            why="malformed syntax cannot be parsed unambiguously",
+            fix="fix the INI syntax under [downfold] (use '#' for comments)",
+        ) from exc
 
     if parser.has_section("downfold"):
         section = "downfold"
     elif parser.sections():
         section = parser.sections()[0]
     else:
-        raise ValueError(
-            f"downfold: {filename} has no section header.  The first "
-            f"non-comment line must be '[downfold]'.  If you pointed this "
-            f"driver at a GW deck ('[cohsex]'), that is the mistake this "
-            f"driver exists not to make: the downfold takes its OWN input "
-            f"file naming a finished GW calculation, not the deck that "
-            f"produced it.")
+        raise _gate(
+            "missing_section",
+            got=f"{filename} has no section header",
+            want="a [downfold] section header",
+            why="downfold uses its own [downfold] input deck rather than a GW [cohsex] deck",
+            fix="add '[downfold]' as the first non-comment line",
+        )
     if section != "downfold":
-        raise ValueError(
-            f"downfold: {filename} declares section [{section}], not "
-            f"[downfold].  A GW deck ('[cohsex]') is not a downfold input "
-            f"file — see docs/downfold.md for the six keys this driver "
-            f"takes.")
+        raise _gate(
+            "wrong_section",
+            got=f"[{section}] in {filename}",
+            want="[downfold]",
+            why="pointing downfold at a [cohsex] GW deck is refused so unrelated GW keys are not ignored",
+            fix="create a dedicated [downfold] input file naming source_restart and output_restart",
+        )
 
     named = {k.lower(): v for k, v in parser.items(section)}
     unknown = sorted(set(named) - {k.lower() for k in DOWNFOLD_DEFAULTS})
     if unknown:
-        raise ValueError(
-            f"downfold: {filename} names {len(unknown)} key(s) this driver "
-            f"does not have: {unknown}.  Unknown keys are REFUSED rather "
-            f"than ignored — a misspelt 'downfold_rcond' that silently keeps "
-            f"the default is exactly the quiet wrong answer this initiative "
-            f"is built to prevent.  The whole schema is "
-            f"{sorted(DOWNFOLD_DEFAULTS)}; docs/downfold.md documents each "
-            f"one.")
+        raise _gate(
+            "unknown_keys",
+            got=f"unknown key(s) {unknown} in {filename}",
+            want=f"subset of {sorted(DOWNFOLD_DEFAULTS)}",
+            why="silently ignoring misspelt keys such as downfold_rcond produces quiet wrong answers",
+            fix="remove or correct the unknown key(s); run `python -m gw.downfold_cli --print-schema`",
+        )
 
     out: dict = {}
     for key, default in DOWNFOLD_DEFAULTS.items():
@@ -289,15 +284,40 @@ def read_downfold_input(filename: str) -> dict:
     return out
 
 
+def _opt_int(val, key: str) -> int | None:
+    s = str(val).strip() if val is not None else ""
+    if s in ("", "None"):
+        return None
+    try:
+        iv = int(s)
+    except ValueError as exc:
+        raise _gate(
+            "invalid_int",
+            got=f"{key}={val!r}",
+            want="a positive integer",
+            why=f"{key} counts bands and must be an integer",
+            fix=f"set {key} to a positive integer",
+        ) from exc
+    if iv <= 0:
+        raise _gate(
+            "nonpositive_int",
+            got=f"{key}={iv}",
+            want="a positive integer (> 0)",
+            why=f"{key} must include at least one band",
+            fix=f"set {key} >= 1",
+        )
+    return iv
+
+
 @dataclass(frozen=True)
 class DownfoldConfig:
-    """The parsed, validated downfold input.  Every field is resolved."""
+    """The parsed, validated downfold input."""
 
     source_restart: str
     output_restart: str
     parent_centroids_file: str
-    band_range_left: tuple[int, int]
-    band_range_right: tuple[int, int]
+    band_range_left: tuple[int, int] | None
+    band_range_right: tuple[int, int] | None
     window_spelling: str
     mu_small: int | str
     downfold_rcond: float
@@ -308,12 +328,46 @@ class DownfoldConfig:
     residual_refuse_above: float | None
     input_path: str
     parent_input_file: str = ""
+    centroids_file_small: str = ""
+    w0_lr_file: str = ""
+    bse_val_bands: int | None = None
+    bse_cond_bands: int | None = None
+    memory_per_device_gb: float = 0.0
+    write_bse_deck: bool = True
+
+    def resolve_window(self, n_occ: int, n_bands: int) -> BandWindow:
+        """Resolve explicit or VBM-centered BSE window into an authenticated :class:`BandWindow`."""
+        if self.band_range_left is not None and self.band_range_right is not None:
+            win = BandWindow(left=tuple(self.band_range_left), right=tuple(self.band_range_right))
+            win.validate(n_bands)
+            return win
+        if self.bse_val_bands is None or self.bse_cond_bands is None:
+            raise _gate(
+                "window_unresolved",
+                got="no explicit band_range and no bse_val_bands/bse_cond_bands",
+                want="a retained band window",
+                why="cannot determine which pair densities the downfold should preserve",
+                fix="set bse_val_bands and bse_cond_bands, or band_range = 'lo:hi'",
+            )
+        lo = int(n_occ) - int(self.bse_val_bands)
+        hi = int(n_occ) + int(self.bse_cond_bands)
+        if lo < 0 or hi > int(n_bands) or lo >= hi:
+            raise _gate(
+                "bse_window_bounds",
+                got=f"[n_occ={n_occ} - {self.bse_val_bands}, {n_occ} + {self.bse_cond_bands}) = [{lo}, {hi}) vs nb={n_bands}",
+                want=f"0 <= lo < hi <= {n_bands}",
+                why="VBM-centered BSE window exceeds the parent restart's stored band axis",
+                fix="reduce bse_val_bands / bse_cond_bands so [n_occ - nv, n_occ + nc) lies inside [0, nb)",
+            )
+        win = BandWindow(left=(lo, hi), right=(lo, hi))
+        win.validate(n_bands)
+        return win
 
     # -- construction -----------------------------------------------------
 
     @classmethod
-    def from_input_file(cls, filename: str, *, print_fn=print
-                        ) -> "DownfoldConfig":
+    def from_input_file(cls, filename: str, *, print_fn=print) -> "DownfoldConfig":
+        del print_fn
         params = read_downfold_input(filename)
         input_dir = os.path.dirname(os.path.abspath(filename)) or "."
 
@@ -321,9 +375,13 @@ class DownfoldConfig:
             raw = str(params.get(key) or "").strip()
             if not raw:
                 if required:
-                    raise ValueError(
-                        f"downfold: '{key}' has no default and this input "
-                        f"file does not set it.  {_KEY_HELP[key]}")
+                    raise _gate(
+                        f"missing_{key}",
+                        got=f"{key} unset",
+                        want=_KEY_HELP[key],
+                        why=f"{key} has no default and is required to locate inputs/outputs",
+                        fix=f"set {key} in [downfold]",
+                    )
                 return ""
             return raw if os.path.isabs(raw) else os.path.normpath(
                 os.path.join(input_dir, raw))
@@ -331,157 +389,256 @@ class DownfoldConfig:
         source = _path("source_restart", required=True)
         output = _path("output_restart", required=True)
         centroids = _path("parent_centroids_file", required=False)
+        centroids_small = _path("centroids_file_small", required=False)
+        w0_lr_file = _path("w0_lr_file", required=False)
 
-        # -- the window, in exactly one spelling --------------------------
-        n_val = params["n_val"]
-        n_cond = params["n_cond"]
-        n_val = int(n_val) if str(n_val).strip() not in ("", "None") else None
-        n_cond = int(n_cond) if str(n_cond).strip() not in ("", "None") else None
-        br_l = str(params["band_range_left"] or "").strip()
-        br_r = str(params["band_range_right"] or "").strip()
-        by_counts = n_val is not None or n_cond is not None
-        by_ranges = bool(br_l) or bool(br_r)
-        if by_counts and by_ranges:
-            raise ValueError(
-                "downfold: the retained band window is given TWICE — both "
-                "n_val/n_cond and band_range_left/right are set.  Use one "
-                "spelling.  n_val/n_cond is the valence/conduction shorthand "
-                "for left=(0, n_val), right=(n_val, n_val+n_cond); "
-                "band_range_* states absolute half-open ranges directly and "
-                "is the only spelling that can express an asymmetric window.")
-        if not by_counts and not by_ranges:
-            raise ValueError(
-                "downfold: no retained band window.  This is the key that "
-                "decides what the compression is faithful TO, so it has no "
-                "default: set n_val and n_cond, or band_range_left and "
-                "band_range_right ('lo:hi', absolute, half-open).  A basis "
-                "selected against one window and consumed on another is the "
-                "measured 2.8 eV failure recorded in "
-                "docs/theory/isdf-exchange-accuracy.md.")
-        if by_counts:
-            if n_val is None or n_cond is None:
-                raise ValueError(
-                    f"downfold: the n_val/n_cond spelling needs BOTH "
-                    f"(got n_val={n_val!r}, n_cond={n_cond!r}).")
-            left = (0, int(n_val))
-            right = (int(n_val), int(n_val) + int(n_cond))
-            spelling = f"n_val={n_val}, n_cond={n_cond}"
-        else:
+        parent_input = _path("parent_input_file", required=False)
+        if not parent_input:
+            parent_input = discover_parent_input_file(source)
+        elif not os.path.isfile(parent_input):
+            raise _gate(
+                "parent_input_not_found",
+                got=f"parent_input_file={parent_input!r} does not exist",
+                want="an existing parent GW [cohsex] deck",
+                why="downfold reads WFN.h5 and symmetry metadata referenced by parent_input_file",
+                fix="point parent_input_file at the parent GW input file, or omit it for auto-discovery",
+            )
+
+        # -- reject retired n_val / n_cond clearly -------------------------
+        raw_nval = str(params.get("n_val") or "").strip()
+        raw_ncond = str(params.get("n_cond") or "").strip()
+        if raw_nval not in ("", "None") or raw_ncond not in ("", "None"):
+            raise _gate(
+                "retired_n_val",
+                got=f"n_val={params['n_val']!r}, n_cond={params['n_cond']!r}",
+                want="bse_val_bands / bse_cond_bands (VBM-centered) or band_range = 'lo:hi'",
+                why="legacy n_val/n_cond fitted bands [0, n_val) x [n_val, n_val+n_cond), silently including deep semicore states instead of the VBM-centered BSE window",
+                fix="replace n_val/n_cond with bse_val_bands & bse_cond_bands (matching bse_jax), or band_range = 'lo:hi'",
+            )
+
+        # -- the window: at most one explicit spelling, or auto-inherit ----
+        bse_nv = _opt_int(params.get("bse_val_bands"), "bse_val_bands")
+        bse_nc = _opt_int(params.get("bse_cond_bands"), "bse_cond_bands")
+        br_sym = str(params.get("band_range") or "").strip()
+        br_l = str(params.get("band_range_left") or "").strip()
+        br_r = str(params.get("band_range_right") or "").strip()
+
+        by_bse = (bse_nv is not None) or (bse_nc is not None)
+        by_sym = bool(br_sym)
+        by_pair = bool(br_l) or bool(br_r)
+        n_spellings = int(by_bse) + int(by_sym) + int(by_pair)
+        if n_spellings > 1:
+            raise _gate(
+                "window_ambiguous",
+                got=f"multiple window spellings set (bse_val/cond={by_bse}, band_range={by_sym}, band_range_left/right={by_pair})",
+                want="at most one window spelling",
+                why="conflicting window definitions cannot be reconciled silently",
+                fix="keep only one of: bse_val_bands/bse_cond_bands, band_range, or band_range_left/band_range_right",
+            )
+
+        left: tuple[int, int] | None = None
+        right: tuple[int, int] | None = None
+        if by_sym:
+            rng = _parse_range(br_sym, "band_range")
+            left = right = rng
+            spelling = f"band_range={br_sym}"
+        elif by_pair:
             if not br_l or not br_r:
-                raise ValueError(
-                    "downfold: the band_range spelling needs BOTH "
-                    "band_range_left and band_range_right.  They are the two "
-                    "legs of the pair density rho_mn = conj(psi_m) psi_n; a "
-                    "symmetric BSE window sets them equal.")
+                raise _gate(
+                    "window_pair_incomplete",
+                    got=f"band_range_left={br_l!r}, band_range_right={br_r!r}",
+                    want="both band_range_left and band_range_right (or symmetric band_range)",
+                    why="pair densities rho_mn = conj(psi_m) psi_n require both legs",
+                    fix="set both band_range_left and band_range_right, or use band_range = 'lo:hi'",
+                )
             left = _parse_range(br_l, "band_range_left")
             right = _parse_range(br_r, "band_range_right")
             spelling = f"band_range_left={br_l}, band_range_right={br_r}"
+        elif by_bse:
+            if bse_nv is None or bse_nc is None:
+                raise _gate(
+                    "bse_window_incomplete",
+                    got=f"bse_val_bands={bse_nv!r}, bse_cond_bands={bse_nc!r}",
+                    want="both bse_val_bands and bse_cond_bands",
+                    why="a VBM-centered BSE window [n_occ - nv, n_occ + nc) needs both counts",
+                    fix="set both bse_val_bands and bse_cond_bands",
+                )
+            spelling = f"bse_val_bands={bse_nv}, bse_cond_bands={bse_nc}"
+        else:
+            # Auto-inherit BSE fine/coarse band counts from parent_input_file!
+            bse_nv, bse_nc = _read_parent_bse_band_counts(parent_input)
+            if bse_nv is None or bse_nc is None:
+                raise _gate(
+                    "window_missing",
+                    got=f"no window keys in {filename} and no number_val_bands_fine/number_cond_bands_fine in {parent_input}",
+                    want="bse_val_bands/bse_cond_bands, band_range, or parent BSE band counts",
+                    why="the retained band window defines which pair densities are preserved",
+                    fix="set bse_val_bands and bse_cond_bands, or band_range = 'lo:hi'",
+                )
+            spelling = f"inherited({bse_nv}v x {bse_nc}c from {os.path.basename(parent_input)})"
+
+        # -- mode / plan ---------------------------------------------------
+        mode = str(params["mode"]).strip().lower()
+        if mode not in ("overlap", "cur"):
+            raise _gate(
+                "mode",
+                got=f"mode={mode!r}",
+                want="'overlap' (fresh-centroid overlap projection) or 'cur' (orbit-closed subset)",
+                why="only overlap and cur are implemented downfold modes",
+                fix="set mode = overlap (default) or mode = cur",
+            )
+        plan = str(params["plan"]).strip().lower()
+        if plan == "local":
+            raise _gate(
+                "plan_local",
+                got="plan = local",
+                want="auto or distributed (one plan)",
+                why="the retired all-q local plan was replaced by the 1-q distributed plan whose P=1 case it is",
+                fix="delete the key or set plan = auto",
+            )
+        if plan not in ("auto", "distributed"):
+            raise _gate(
+                "plan",
+                got=f"plan = {plan!r}",
+                want="auto or distributed",
+                why="there is one downfold plan",
+                fix="delete the key or set plan = auto",
+            )
 
         # -- mu_small ------------------------------------------------------
-        raw_mu = str(params["mu_small"] or "").strip().lower()
-        if not raw_mu:
-            raise ValueError(
-                "downfold: 'mu_small' has no default and this input file "
-                "does not set it.  " + _KEY_HELP["mu_small"])
-        if raw_mu == "auto":
-            mu_small: int | str = "auto"
+        raw_mu = str(params.get("mu_small") or "").strip().lower()
+        if raw_mu in ("", "none"):
+            if mode == "overlap":
+                mu_small: int | str = "from_file" if centroids_small else "auto"
+            else:
+                raise _gate(
+                    "mu_small_missing",
+                    got="mu_small unset under mode = cur",
+                    want="a positive integer or 'auto'",
+                    why="mode = cur must know how many parent centroids to keep",
+                    fix="set mu_small = <int> or mu_small = auto (or switch to mode = overlap)",
+                )
+        elif raw_mu == "auto":
+            mu_small = "auto"
+        elif _MULT_RE.match(raw_mu):
+            if mode != "overlap":
+                raise _gate(
+                    "mu_small_multiplier_mode",
+                    got=f"mu_small={raw_mu!r} with mode={mode!r}",
+                    want="integer or 'auto' for mode = cur (multipliers like '16x' apply to mode = overlap)",
+                    why="band-multiplier sizing scales fresh BSE-window centroid generation",
+                    fix="set mode = overlap or pass an explicit integer mu_small",
+                )
+            mult = float(_MULT_RE.match(raw_mu).group(1))
+            if mult <= 0.0:
+                raise _gate(
+                    "mu_small_multiplier",
+                    got=f"mu_small={raw_mu!r}",
+                    want="positive multiplier like '16x'",
+                    why="a centroid count multiplier must be strictly positive",
+                    fix="set mu_small = 16x (or another positive multiplier)",
+                )
+            mu_small = raw_mu
         else:
             try:
                 mu_small = int(raw_mu)
             except ValueError as exc:
-                raise ValueError(
-                    f"downfold: mu_small={raw_mu!r} is neither an integer nor "
-                    f"'auto'.") from exc
+                raise _gate(
+                    "mu_small_syntax",
+                    got=f"mu_small={raw_mu!r}",
+                    want="a positive integer, 'auto', or '<N>x' (in overlap mode)",
+                    why="mu_small sizes the compressed ISDF basis",
+                    fix="set mu_small to a positive integer, 'auto', or e.g. '16x'",
+                ) from exc
+            if mu_small < 1:
+                raise _gate(
+                    "mu_small_nonpositive",
+                    got=f"mu_small={mu_small}",
+                    want=">= 1",
+                    why="the small basis must hold at least one centroid",
+                    fix="set mu_small >= 1",
+                )
 
         # -- conditioning --------------------------------------------------
         rcond = float(params["downfold_rcond"])
         if not (0.0 < rcond < 1.0):
-            raise ValueError(
-                f"downfold: downfold_rcond={rcond!r} must lie in (0, 1).  It "
-                f"is a RELATIVE threshold on lambda/lambda_max — the "
-                f"reciprocal of the amplification cap the truncated "
-                f"pseudo-inverse may reach — not an absolute eigenvalue.")
-        raw_tol = str(params["downfold_select_tol"] or "").strip()
-        select_tol = float(raw_tol) if raw_tol else None
+            raise _gate(
+                "rcond_range",
+                got=f"downfold_rcond={rcond!r}",
+                want="0 < downfold_rcond < 1 (default 1e-8)",
+                why="downfold_rcond is a relative threshold on lambda/lambda_max capping pinv amplification at 1/rcond",
+                fix="set downfold_rcond in (0, 1), e.g. 1e-8",
+            )
+        raw_tol = str(params.get("downfold_select_tol") or "").strip()
+        select_tol = float(raw_tol) if raw_tol not in ("", "None") else None
         if select_tol is not None and not (0.0 < select_tol < 1.0):
-            raise ValueError(
-                f"downfold: downfold_select_tol={select_tol!r} must lie in "
-                f"(0, 1); it is relative to the largest initial Gram "
-                f"diagonal.")
-        raw_refuse = str(params["residual_refuse_above"] or "").strip()
-        refuse_above = float(raw_refuse) if raw_refuse else None
-
-        # -- mode / plan ---------------------------------------------------
-        mode = str(params["mode"]).strip().lower()
-        if mode == "refit":
-            raise ValueError(
-                "downfold: mode='refit' is not implemented in stage 1, and "
-                "it is refused rather than quietly demoted to 'cur' so that "
-                "nobody reads a CUR result as a refit one.\n"
-                "  WHAT 'refit' WOULD MEAN: run k-means and pivoted Cholesky "
-                "afresh against the narrow window to get centroid POSITIONS "
-                "that are optimal for it, then run a second full zeta fit to "
-                "produce zeta^S, then rebuild psi at the new points from "
-                "WFN.h5.\n"
-                "  WHY 'cur' SERVES THE REQUEST: the owner's phrasing — call "
-                "the centroid code with however many centroids are requested, "
-                "do the zeta fitting on those centroids — is served by CUR "
-                "selection plus the transfer solve.  Pivoted Cholesky IS the "
-                "centroid code, run here against the retained window; the "
-                "least-squares transfer T = S_SS^-1 S_cross IS the fit, done "
-                "in the pair-density metric that preserves the observable "
-                "rather than in the zeta metric that preserves the field "
-                "uniformly over all of space, including the vacuum the "
-                "retained bands have no amplitude in.  The measured case for "
-                "it: the parent's own 480-point k-means set certifies 194 of "
-                "the 196 directions a 20-band window contains, so a re-fit "
-                "would buy at most 1 % more rank for the price of a second "
-                "zeta fit.\n"
-                "  If you want 'refit' anyway, that is a real and buildable "
-                "stage and this key is where it lands — say so and it gets "
-                "scoped.")
-        if mode != "cur":
-            raise ValueError(
-                f"downfold: mode={mode!r} is not one of 'cur' (the "
-                f"recommended and only implemented route) or 'refit' "
-                f"(reserved, refused in stage 1).")
-        plan = str(params["plan"]).strip().lower()
-        if plan == "local":
-            raise ValueError(
-                "GATE downfold_plan_local: got: plan = local; want: auto or "
-                "distributed (one plan); why: the all-q local plan was "
-                "replaced by the distributed plan, whose one-device case it "
-                "is — every stack at P(None,'x','y'), the Gram streamed over "
-                "its columns, the transfer over q in fixed tiles.  Fix: "
-                "delete the key or set plan = auto.")
-        if plan not in ("auto", "distributed"):
-            raise ValueError(
-                f"GATE downfold_plan: got: plan = {plan!r}; want: auto or "
-                f"distributed; why: there is one downfold plan.  Fix: delete "
-                f"the key or set plan = auto.")
+            raise _gate(
+                "select_tol_range",
+                got=f"downfold_select_tol={select_tol!r}",
+                want="0 < downfold_select_tol < 1",
+                why="downfold_select_tol is relative to the largest initial Gram diagonal",
+                fix="set downfold_select_tol in (0, 1) or leave unset for sqrt(eps)",
+            )
+        raw_refuse = str(params.get("residual_refuse_above") or "").strip()
+        refuse_above = float(raw_refuse) if raw_refuse not in ("", "None") else None
+        mem_gb = float(params.get("memory_per_device_gb") or 0.0)
+        if mem_gb < 0.0:
+            raise _gate(
+                "memory_budget",
+                got=f"memory_per_device_gb={mem_gb!r}",
+                want=">= 0.0 (0 = auto-detect)",
+                why="negative device memory budgets are unphysical",
+                fix="set memory_per_device_gb >= 0.0",
+            )
+        if w0_lr_file and not os.path.isfile(w0_lr_file):
+            raise _gate(
+                "w0_lr_file_missing",
+                got=f"w0_lr_file={w0_lr_file!r} does not exist",
+                want="an existing HDF5 file carrying group W0_lr",
+                why="w0_lr_file supplies dressed long-range channels for legacy parents lacking W0_lr",
+                fix="point w0_lr_file at the sidecar file produced by reconstruct_w0_lr_sidecar, or leave unset",
+            )
+        if centroids_small and not os.path.isfile(centroids_small):
+            raise _gate(
+                "centroids_file_small_missing",
+                got=f"centroids_file_small={centroids_small!r} does not exist",
+                want="an existing centroid coordinate file for mode = overlap",
+                why="centroids_file_small supplies the target small centroid set",
+                fix="point centroids_file_small at a valid centroid table, or omit it to auto-generate fresh centroids",
+            )
 
         if os.path.abspath(source) == os.path.abspath(output):
-            raise ValueError(
-                f"downfold: source_restart and output_restart are the same "
-                f"path ({source}).  The small bundle is named by its centroid "
-                f"count, so writing it beside the parent would leave two "
-                f"isdf_tensors_*.h5 in one directory and every consumer that "
-                f"globs for one would have to guess.  Give the output its own "
-                f"directory.")
+            raise _gate(
+                "same_source_and_output",
+                got=f"source_restart == output_restart == {source!r}",
+                want="distinct source_restart and output_restart directories",
+                why="writing isdf_tensors_<mu_S>.h5 beside isdf_tensors_<mu_L>.h5 creates ambiguous glob matches for BSE readers",
+                fix="give output_restart its own output directory",
+            )
 
-        cfg = cls(
-            source_restart=source, output_restart=output,
+        return cls(
+            source_restart=source,
+            output_restart=output,
             parent_centroids_file=centroids,
-            band_range_left=left, band_range_right=right,
-            window_spelling=spelling, mu_small=mu_small,
-            downfold_rcond=rcond, downfold_select_tol=select_tol,
-            mode=mode, plan=plan,
+            band_range_left=left,
+            band_range_right=right,
+            window_spelling=spelling,
+            mu_small=mu_small,
+            downfold_rcond=rcond,
+            downfold_select_tol=select_tol,
+            mode=mode,
+            plan=plan,
             report_residual=bool(params["report_residual"]),
             residual_refuse_above=refuse_above,
             input_path=os.path.abspath(filename),
-            parent_input_file=_path("parent_input_file", required=True),
+            parent_input_file=parent_input,
+            centroids_file_small=centroids_small,
+            w0_lr_file=w0_lr_file,
+            bse_val_bands=bse_nv,
+            bse_cond_bands=bse_nc,
+            memory_per_device_gb=mem_gb,
+            write_bse_deck=bool(params["write_bse_deck"]),
         )
-        return cfg
 
     # -- reporting ---------------------------------------------------------
 
@@ -489,23 +646,34 @@ class DownfoldConfig:
         tol = ("sqrt(eps) (kernel default)"
                if self.downfold_select_tol is None
                else f"{self.downfold_select_tol:g}")
+        if self.band_range_left is not None and self.band_range_right is not None:
+            win_str = (f"{self.window_spelling}  ->  left [{self.band_range_left[0]}, "
+                       f"{self.band_range_left[1]}) x right "
+                       f"[{self.band_range_right[0]}, {self.band_range_right[1]})")
+        else:
+            win_str = f"{self.window_spelling}  (VBM-centered; resolved against WFN n_occ)"
         lines = [
             f"  input file        {self.input_path}",
             f"  source_restart    {self.source_restart}",
             f"  output_restart    {self.output_restart}",
-            f"  retained window   {self.window_spelling}"
-            f"  ->  left [{self.band_range_left[0]}, "
-            f"{self.band_range_left[1]}) x right "
-            f"[{self.band_range_right[0]}, {self.band_range_right[1]})",
+            f"  parent_input_file {self.parent_input_file}",
+            f"  retained window   {win_str}",
             f"  mu_small          {self.mu_small}",
             f"  downfold_rcond    {self.downfold_rcond:g}"
             f"  (kappa_cap = {1.0 / self.downfold_rcond:.3e})",
-            f"  select_tol        {tol}   <- NOT the same knob as rcond",
+            f"  select_tol        {tol}",
             f"  mode / plan       {self.mode} / {self.plan}",
             f"  report_residual   {self.report_residual}",
+            f"  write_bse_deck    {self.write_bse_deck}",
         ]
+        if self.centroids_file_small:
+            lines.append(f"  small centroids   {self.centroids_file_small}")
         if self.parent_centroids_file:
             lines.append(f"  parent centroids  {self.parent_centroids_file}")
+        if self.w0_lr_file:
+            lines.append(f"  w0_lr_file        {self.w0_lr_file}")
+        if self.memory_per_device_gb > 0.0:
+            lines.append(f"  memory_per_device {self.memory_per_device_gb:g} GB")
         if self.residual_refuse_above is not None:
             lines.append(
                 f"  refuse eps_W >    {self.residual_refuse_above:g}")
@@ -514,21 +682,14 @@ class DownfoldConfig:
 
 _KEY_HELP = {
     "parent_input_file": (
-        "Point it at the GW input file of the run that wrote "
-        "source_restart."),
+        "Point it at the GW input file of the run that wrote source_restart, "
+        "or omit it to auto-discover the unique [cohsex] deck in the parent directory."),
     "source_restart": (
         "Point it at the finished GW run: either the run directory (the "
-        "driver finds tmp/isdf_tensors_*.h5 inside it) or that .h5 file "
-        "directly."),
+        "driver finds tmp/isdf_tensors_*.h5 inside it) or that .h5 file directly."),
     "output_restart": (
         "Name a directory for the small bundle; the driver writes "
-        "<dir>/tmp/isdf_tensors_<mu_S>.h5, which is the layout every BSE "
-        "consumer already looks for."),
+        "<dir>/tmp/isdf_tensors_<mu_S>.h5, which is the layout every BSE consumer expects."),
     "mu_small": (
-        "Set it to an integer, or to 'auto' meaning 'as many centroids as "
-        "the retained window has independent pair-density directions at "
-        "downfold_rcond'.  It has no default because the right number "
-        "depends on the window, and a 20-band window holds about 190 "
-        "directions on every deck measured so far — not the ~500 the "
-        "original design assumed."),
+        "Set it to a positive integer, 'auto', or a multiplier like '16x' (in overlap mode)."),
 }
