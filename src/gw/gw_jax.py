@@ -254,7 +254,11 @@ class _GWStages:
 		return self
 
 	def __exit__(self, *exc_info):
-		self.close(*exc_info)
+		try:
+			self.close(*exc_info)
+		finally:
+			from .restart_q_storage import clear_bare_lr_channels
+			clear_bare_lr_channels()
 		return False
 
 
@@ -1128,9 +1132,11 @@ def _persist_screening(
         if qp_solver is not QPSolver.SELF_CONSISTENT:
             from .tangential_screening import release_coulomb_cache
             release_coulomb_cache()
-            from .restart_q_storage import take_lr_channels, take_pre_unfold
+            from .restart_q_storage import (
+                clear_bare_lr_channels, take_lr_channels, take_pre_unfold)
             take_pre_unfold("W0_qmunu")
             take_lr_channels()
+            clear_bare_lr_channels()
             from .ppm_pipeline import release_cusolvermp_workspace
             release_cusolvermp_workspace(mesh_xy)
 

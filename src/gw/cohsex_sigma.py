@@ -5,6 +5,7 @@ from ffi import _services
 _services.ensure_on_path()
 from distrib_la import mesh_key as _mesh_key
 from functools import lru_cache, partial
+import math
 from typing import NamedTuple
 
 import jax
@@ -458,12 +459,15 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         static_compiled = {}
 
         def _parent_sigma(wfns, weights, interaction, prefactor, g_load, *,
-                          finalize_nb=None, head_diag=None, green_cache=None):
+                          finalize_nb=None, head_diag=None, green_cache=None,
+                          sum_layout=None, nb_sum=None):
             """One admitted static node, sharing the dynamic sum-band layout chooser."""
             from .wavefunction_bundle import parent_sigma_operands
             from .ppm_tau_kernel import sigma_pass_price
             from .subtile_stream import prepare_green_operands
             nb_fin = None if finalize_nb is None else int(finalize_nb)
+            eff_nb = nb_full if nb_sum is None else int(nb_sum)
+            eff_face_shape = (_face_shape[0], eff_nb, _face_shape[2], _face_shape[3])
             pref_dev = device_put_process_local_cached(np.float64(prefactor), _rep_sh)
             if nb_fin is None:
                 diag_dev = device_put_process_local_cached(np.empty((0, 0), np.complex128), _rep_sh)
@@ -474,14 +478,14 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             else:
                 diag_dev = _prepare_diag_head(head_diag, nk_tot=_nk_full, mesh_xy=mesh_xy)
 
-            def build(sum_layout, prepared):
-                key = (sum_layout, interaction.wedge_key(), nb_fin)
+            def build(chosen_sum_layout, prepared):
+                key = (chosen_sum_layout, interaction.wedge_key(), nb_fin, eff_nb)
                 if key not in static_nodes:
                     kernel = _get_sigma_kij_kernel(
                         mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
-                        face_shape=_face_shape, face_band_extent=band_extent,
+                        face_shape=eff_face_shape, face_band_extent=band_extent,
                         k_unfold_plan=k_unfold_plan, q_wedge=interaction, static=True,
-                        sum_layout=sum_layout)
+                        sum_layout=chosen_sum_layout)
                     if nb_fin is None:
                         @jax.jit
                         def node(operands, weights, interaction, g_load, pref, _diag):
@@ -522,18 +526,37 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     compiled = static_compiled[ckey] = node.lower(*args).compile()
                 return compiled, [compiled], native
 
-            if green_cache is not None and "layout" in green_cache:
+            cache_hit = (
+                green_cache is not None
+                and "layout" in green_cache
+                and green_cache.get("nb_sum", nb_full) == eff_nb
+                and (sum_layout is None or green_cache["layout"] == sum_layout)
+            )
+            if cache_hit:
                 compiled, _, _ = build(green_cache["layout"], green_cache["prepared"])
                 prepared = green_cache["prepared"]
-            else:
-                g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
+                return compiled(prepared, weights, interaction, g_load, pref_dev, diag_dev)
+
+            g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
+            sliced = None
+            if eff_nb < nb_full:
+                sliced = _slice_green_faces_program(mesh_xy, nb_full, eff_nb)(g_mun, g_nmu)
+                g_mun, g_nmu = sliced
+            try:
                 faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
                 chosen_layout, prepared, compiled = prepare_green_operands(
-                    faces, mesh_xy, build, label="Sigma")
+                    faces, mesh_xy, build, label="Sigma", _force_layout=sum_layout)
                 if green_cache is not None:
                     green_cache["layout"] = chosen_layout
                     green_cache["prepared"] = prepared
-            return compiled(prepared, weights, interaction, g_load, pref_dev, diag_dev)
+                    green_cache["nb_sum"] = eff_nb
+                return compiled(prepared, weights, interaction, g_load, pref_dev, diag_dev)
+            finally:
+                if sliced is not None and green_cache is None:
+                    for arr in sliced:
+                        if isinstance(arr, jax.Array) and not arr.is_deleted():
+                            arr.delete()
+                    del sliced
 
         def _with_tables(op):
             """The interaction with its conj-rule load tables on the devices, and the
@@ -543,7 +566,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                  f"rule; got trs_rule={op.trs_rule!r}")
             return op.with_load(mesh_xy), sigma_kconv_tables(mesh_xy, k_unfold_plan)
 
-        def occupied_weights(wfns, Gij):
+        def _occupied_weights_host(wfns, Gij):
             nb_sig = int(wfns.slices.nb_sigma)
             if nb_sig > nb_full:
                 raise ValueError(
@@ -552,8 +575,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             diag = g_np if g_np.ndim == 2 else np.diagonal(g_np, axis1=1, axis2=2)
             pad_w = (np.pad(diag, ((0, 0), (0, nb_full - nb_sig)))
                      if nb_full > nb_sig else np.ascontiguousarray(diag))
-            parent_w = np.ascontiguousarray(k_unfold_plan.parent_rows(pad_w))
-            return device_put_process_local(parent_w, _rep_sh)
+            return np.ascontiguousarray(k_unfold_plan.parent_rows(pad_w))
 
         def coh_weights(wfns, *, ri_bands=None):
             s = wfns.slices
@@ -566,19 +588,29 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             mask = np.broadcast_to(row[None, :], (n_par, nb_p)).copy()
             return device_put_process_local_cached(mask, _rep_sh)
 
-        def warmed_sx(wfns, Gij, W_q, *, finalize_nb=None, head_diag=None, green_cache=None):
+        def warmed_sx(wfns, Gij, W_q, *, finalize_nb=None, head_diag=None,
+                      green_cache=None, sum_layout=None):
             W, g_load = _with_tables(interaction_operator(W_q))
-            return _parent_sigma(wfns, occupied_weights(wfns, Gij), W, 1.0, g_load,
+            parent_w = _occupied_weights_host(wfns, Gij)
+            nb_sum = None
+            if green_cache is None:
+                nb_cand = _active_band_ceiling(parent_w, nb_full, mesh_xy)
+                if nb_cand < nb_full:
+                    nb_sum = nb_cand
+                    parent_w = np.ascontiguousarray(parent_w[:, :nb_sum])
+            weights = device_put_process_local(parent_w, _rep_sh)
+            return _parent_sigma(wfns, weights, W, 1.0, g_load,
                                  finalize_nb=finalize_nb, head_diag=head_diag,
-                                 green_cache=green_cache)
+                                 green_cache=green_cache, sum_layout=sum_layout,
+                                 nb_sum=nb_sum)
 
         def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, finalize_nb=None, head_diag=None,
-                       green_cache=None, consume_w: bool = False):
+                       green_cache=None, consume_w: bool = False, sum_layout=None):
             W, g_load = _with_tables(interaction_operator(W_q))
             return _parent_sigma(wfns, coh_weights(wfns, ri_bands=ri_bands),
                                  _hole_interaction(W, V_q, consume_w=consume_w), -0.5, g_load,
                                  finalize_nb=finalize_nb, head_diag=head_diag,
-                                 green_cache=green_cache)
+                                 green_cache=green_cache, sum_layout=sum_layout)
 
         warmed_sx._supports_fused_finalize = True
         warmed_coh._supports_fused_finalize = True
@@ -622,12 +654,13 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
     # The interaction's wedge kconv call is built before the jit traces (see
     # StaticConvolution.warmed); W - V unfolds by W's tables, so one kconv call
     # serves COH.
-    def warmed_sx(wfns, Gij, W_q, *, green_cache=None):
-        del green_cache
+    def warmed_sx(wfns, Gij, W_q, *, green_cache=None, sum_layout=None):
+        del green_cache, sum_layout
         return sigma_sx(wfns, Gij, _convolve.warmed(W_q))
 
-    def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, green_cache=None, consume_w: bool = False):
-        del green_cache, consume_w
+    def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, green_cache=None,
+                   consume_w: bool = False, sum_layout=None):
+        del green_cache, consume_w, sum_layout
         s = wfns.slices
         bands = (s.sigma_sum if ri_bands is None
                  else slice(int(ri_bands[0]), int(ri_bands[1])))
@@ -644,6 +677,78 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
 # ---------------------------------------------------------------------------
 # Static head addition — q→0 band-diagonal head correction for COHSEX.
 # ---------------------------------------------------------------------------
+
+def _active_band_ceiling(parent_w: np.ndarray, nb_full: int, mesh_xy: Mesh) -> int:
+    """Smallest mesh-divisible band prefix covering every nonzero occupation column."""
+    active_cols = np.flatnonzero(np.any(parent_w != 0.0, axis=0))
+    max_active = int(active_cols[-1]) + 1 if active_cols.size else 1
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    div = math.lcm(px, py)
+    nb_pad = ((max_active + div - 1) // div) * div
+    return min(nb_pad, int(nb_full))
+
+
+@lru_cache(maxsize=32)
+def _slice_green_faces_program(mesh_xy: Mesh, nb_full: int, nb_sum: int):
+    """Slice ``(g_mun, g_nmu)`` to the leading ``nb_sum`` bands without gathering ``nb_full``.
+
+    ``g_mun`` is ``(n_par, ns, mu, nb_full)`` at ``P(None, None, 'x', 'y')`` and
+    ``g_nmu`` is ``(n_par, nb_full, ns, mu)`` at ``P(None, 'x', None, 'y')``.
+    Each rank emits only bands in ``[0, nb_sum)`` and scatters with native
+    ``jax.lax.psum_scatter`` (exact: every global band has a unique owner).
+    """
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    mun_spec = P(None, None, "x", "y")
+    nmu_spec = P(None, "x", None, "y")
+    mun_sh = NamedSharding(mesh_xy, mun_spec)
+    nmu_sh = NamedSharding(mesh_xy, nmu_spec)
+    src_y = int(nb_full) // py
+    dst_y = int(nb_sum) // py
+    src_x = int(nb_full) // px
+    dst_x = int(nb_sum) // px
+
+    @partial(jax.shard_map, mesh=mesh_xy,
+             in_specs=(mun_spec, nmu_spec), out_specs=(mun_spec, nmu_spec),
+             check_vma=False)
+    def _slice_local(g_mun_loc, g_nmu_loc):
+        if py == 1:
+            mun_out = g_mun_loc[:, :, :, :nb_sum]
+        else:
+            iy = jax.lax.axis_index("y")
+            g_y = jnp.arange(nb_sum, dtype=jnp.int32).reshape(py, dst_y)
+            lo_y = iy * src_y
+            mine_y = (g_y >= lo_y) & (g_y < lo_y + src_y)
+            idx_y = jnp.where(mine_y, g_y - lo_y, jnp.int32(0))
+            contrib_y = jnp.where(
+                mine_y[None, None, None, :, :],
+                jnp.take(g_mun_loc, idx_y, axis=3),
+                jnp.zeros((), g_mun_loc.dtype),
+            )
+            mun_out = jax.lax.psum_scatter(
+                contrib_y, "y", scatter_dimension=3, tiled=False
+            )
+
+        if px == 1:
+            nmu_out = g_nmu_loc[:, :nb_sum, :, :]
+        else:
+            ix = jax.lax.axis_index("x")
+            g_x = jnp.arange(nb_sum, dtype=jnp.int32).reshape(px, dst_x)
+            lo_x = ix * src_x
+            mine_x = (g_x >= lo_x) & (g_x < lo_x + src_x)
+            idx_x = jnp.where(mine_x, g_x - lo_x, jnp.int32(0))
+            contrib_x = jnp.where(
+                mine_x[None, :, :, None, None],
+                jnp.take(g_nmu_loc, idx_x, axis=1),
+                jnp.zeros((), g_nmu_loc.dtype),
+            )
+            nmu_out = jax.lax.psum_scatter(
+                contrib_x, "x", scatter_dimension=1, tiled=False
+            )
+        return mun_out, nmu_out
+
+    return jax.jit(_slice_local, in_shardings=(mun_sh, nmu_sh),
+                   out_shardings=(mun_sh, nmu_sh))
+
 
 def _replicate_band_sigma(sigma_kij, mesh_xy: Mesh):
     """Place an already distributed N_b-class Sigma at its output seam.

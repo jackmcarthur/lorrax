@@ -548,7 +548,19 @@ def fit_gn_ppm_from_wc_pair(
     from lxkit import memory
     from runtime.aot_memory import agreed_chunks, cached_compile, compiled_new_bytes
     xy_mesh = xy_tile_mesh(Wc_probe_qmunu)
-    if _nq == 1:
+    _donate_probe = (
+        bool(consume_probe)
+        and Wc_probe_qmunu is not Wc0_qmunu
+        and isinstance(Wc_probe_qmunu, jax.Array)
+        and not Wc_probe_qmunu.is_deleted()
+        and tuple(Wc_probe_qmunu.shape) == tuple(_W0.shape)
+        and Wc_probe_qmunu.dtype == jnp.complex128
+        and (
+            not isinstance(Wc0_qmunu, jax.Array)
+            or Wc_probe_qmunu.sharding.is_equivalent_to(Wc0_qmunu.sharding, Wc0_qmunu.ndim)
+        )
+    )
+    if _donate_probe or _nq == 1:
         _qb = 1
     else:
         kernel = _gn_ppm_fit_kernel_ordered if ordered else _gn_ppm_fit_kernel
@@ -560,8 +572,9 @@ def fit_gn_ppm_from_wc_pair(
     # supports. The point-kernel estimate above only proposes its fixed block.
     args = (Wc0_qmunu, Wc_probe_qmunu, _z, _fb, _mask,
             jnp.asarray(_star, dtype=jnp.int64))
+    fit_fn = _gn_ppm_fit_blocks_donate if _donate_probe else _gn_ppm_fit_blocks
     program = cached_compile(
-        _gn_ppm_fit_blocks, *args, q_block=_qb, n_log=n_log,
+        fit_fn, *args, q_block=_qb, n_log=n_log,
         ordered=ordered, xy_mesh=xy_mesh)
     device_budget_bytes()
     neg_need, room = agreed_chunks(-compiled_new_bytes(program), int(memory.room()))
@@ -1116,19 +1129,24 @@ def _gn_ppm_fit_kernel_ordered(Wc0_qmunu, Wc_probe_qmunu, z_probe, fallback,
     )
 
 
-@partial(jax.jit, static_argnames=("q_block", "n_log", "ordered", "xy_mesh"))
-def _gn_ppm_fit_blocks(Wc0, Wprobe, z, fallback, mu_active_mask, stars,
-                       *, q_block, n_log, ordered, xy_mesh):
+def _gn_ppm_fit_blocks_impl(Wc0, Wprobe, z, fallback, mu_active_mask, stars,
+                            *, q_block, n_log, ordered, xy_mesh, inplace_probe):
     """Fit fixed-size q windows into one sharded output carry, with no concat.
 
-    Inputs and field outputs are ``(q, mu, nu)`` in Ry, on the input's
-    centroid face. Only one q block's point-kernel work exists beside the
-    final fields. A final overlapping window avoids padding the full inputs;
-    its repeated rows are identical and excluded from the weighted census.
+    When ``inplace_probe=True``, ``Wprobe`` is donated as the ``B`` carry
+    buffer and scanned strictly 1 ``q`` row at a time (``q_block=1``): each
+    iteration reads row ``i`` from ``carry[1]`` and overwrites row ``i`` with
+    ``B[i]`` in place so ``Wprobe`` has no live outer reference across the
+    scan and XLA aliases ``Wprobe -> B_vals`` without copying.
     """
     nq, qb = int(Wc0.shape[0]), int(q_block)
+    if inplace_probe and qb != 1:
+        raise ValueError(
+            f"_gn_ppm_fit_blocks_donate requires q_block=1 (got {qb}) so no "
+            "trailing window overlaps an already-overwritten row."
+        )
     fields = (jnp.zeros_like(Wc0, dtype=jnp.float64),
-              jnp.zeros_like(Wc0, dtype=jnp.complex128),
+              Wprobe if inplace_probe else jnp.zeros_like(Wc0, dtype=jnp.complex128),
               jnp.zeros_like(Wc0, dtype=bool),
               jnp.zeros_like(Wc0, dtype=jnp.complex128) if ordered else None)
     scalars = (jnp.float64(0), jnp.float64(0), jnp.float64(jnp.inf),
@@ -1137,16 +1155,34 @@ def _gn_ppm_fit_blocks(Wc0, Wprobe, z, fallback, mu_active_mask, stars,
     args = (z, fallback, n_log, mu_active_mask) + ((xy_mesh,) if ordered else ())
 
     def step(carry, i):
-        start = jax.lax.optimization_barrier(jnp.minimum(i * qb, nq - qb))
-        new = i * qb - start
-        take = lambda x: jax.lax.dynamic_slice_in_dim(x, start, qb, axis=0)
-        o, b, g, _, nm, omin, omax, rmin, *a = kernel(take(Wc0), take(Wprobe), *args)
-        out = (o, b, g, a[0] if ordered else None)
-        updated = tuple(None if x is None else jax.lax.dynamic_update_slice_in_dim(
-            old, x, start, axis=0) for old, x in zip(carry[:4], out))
-        weight = jnp.where(jnp.arange(qb) >= new, take(stars), 0)
-        ng = _star_weighted_count(g, weight)
-        modes = (nm / qb) * jnp.sum(weight, dtype=jnp.int64).astype(jnp.float64)
+        if inplace_probe:
+            start = jax.lax.optimization_barrier(i)
+            w0_slice = jax.lax.dynamic_slice_in_dim(Wc0, start, 1, axis=0)
+            # Materialize the single 1-q slice behind a barrier so XLA does not
+            # fuse dynamic_slice(carry[1]) into downstream ops alongside the
+            # in-place dynamic_update_slice on carry[1] (which forces CopyInsertion
+            # to copy the entire Wprobe carry buffer).
+            wp_slice = jax.lax.optimization_barrier(
+                jax.lax.dynamic_slice_in_dim(carry[1], start, 1, axis=0)
+            )
+            o, b, g, _, nm, omin, omax, rmin, *a = kernel(w0_slice, wp_slice, *args)
+            out = (o, b, g, a[0] if ordered else None)
+            updated = tuple(None if x is None else jax.lax.dynamic_update_slice_in_dim(
+                old, x, start, axis=0) for old, x in zip(carry[:4], out))
+            weight = jax.lax.dynamic_slice_in_dim(stars, start, 1, axis=0)
+            ng = _star_weighted_count(g, weight)
+            modes = nm * jnp.sum(weight, dtype=jnp.int64).astype(jnp.float64)
+        else:
+            start = jax.lax.optimization_barrier(jnp.minimum(i * qb, nq - qb))
+            new = i * qb - start
+            take = lambda x: jax.lax.dynamic_slice_in_dim(x, start, qb, axis=0)
+            o, b, g, _, nm, omin, omax, rmin, *a = kernel(take(Wc0), take(Wprobe), *args)
+            out = (o, b, g, a[0] if ordered else None)
+            updated = tuple(None if x is None else jax.lax.dynamic_update_slice_in_dim(
+                old, x, start, axis=0) for old, x in zip(carry[:4], out))
+            weight = jnp.where(jnp.arange(qb) >= new, take(stars), 0)
+            ng = _star_weighted_count(g, weight)
+            modes = (nm / qb) * jnp.sum(weight, dtype=jnp.int64).astype(jnp.float64)
         prev = carry[4:]
         return (*updated, prev[0] + ng, prev[1] + modes,
                 jnp.minimum(prev[2], omin), jnp.maximum(prev[3], omax),
@@ -1155,6 +1191,27 @@ def _gn_ppm_fit_blocks(Wc0, Wprobe, z, fallback, mu_active_mask, stars,
     result, _ = jax.lax.scan(step, (*fields, *scalars),
                              jnp.arange(-(-nq // qb), dtype=jnp.int32), unroll=1)
     return result
+
+
+@partial(jax.jit, static_argnames=("q_block", "n_log", "ordered", "xy_mesh"))
+def _gn_ppm_fit_blocks(Wc0, Wprobe, z, fallback, mu_active_mask, stars,
+                       *, q_block, n_log, ordered, xy_mesh):
+    """Fit fixed-size q windows into one sharded output carry, with no concat."""
+    return _gn_ppm_fit_blocks_impl(
+        Wc0, Wprobe, z, fallback, mu_active_mask, stars,
+        q_block=q_block, n_log=n_log, ordered=ordered, xy_mesh=xy_mesh,
+        inplace_probe=False)
+
+
+@partial(jax.jit, donate_argnums=(1,),
+         static_argnames=("q_block", "n_log", "ordered", "xy_mesh"))
+def _gn_ppm_fit_blocks_donate(Wc0, Wprobe, z, fallback, mu_active_mask, stars,
+                              *, q_block, n_log, ordered, xy_mesh):
+    """1-``q`` in-place GN-PPM fit donating ``Wprobe`` as the ``B`` carry buffer."""
+    return _gn_ppm_fit_blocks_impl(
+        Wc0, Wprobe, z, fallback, mu_active_mask, stars,
+        q_block=q_block, n_log=n_log, ordered=ordered, xy_mesh=xy_mesh,
+        inplace_probe=True)
 
 
 @partial(jax.jit, donate_argnums=(0,))

@@ -1433,9 +1433,10 @@ def _gate_w(W_op, req: ScreeningRequest, *, mesh_xy=None,
         # q and −q are independently solved — so this gate becomes an
         # independent measurement rather than an identity, which is strictly
         # more informative.
-        if kgrid is not None:
-            sanity.check_q_conjugate_pair(
-                f"{label}[all q]", W, W_op.at_minus_q(kgrid, mesh_xy),
+        if kgrid is not None and sanity.sanity_enabled():
+            dev, scale = W_op.q_conjugate_pair_stats(kgrid, mesh_xy)
+            sanity.report_q_conjugate_residual(
+                f"{label}[all q]", dev, scale,
                 rtol=1e-5, print_fn=print_fn)
 
 

@@ -523,6 +523,194 @@ class QirrOperator:
             L_table=self.L_table, q_irr_frac=self.q_irr_frac, mesh_xy=mesh_xy,
             n_sym_spatial=self.n_sym_spatial, trs_rule=self.trs_rule)
 
+    def q_conjugate_pair_stats(self, kgrid, mesh_xy) -> tuple[float, float]:
+        """``(max|W_q - conj(W_{-q})|, max|W_q|)`` streamed 1 ``q`` row at a time.
+
+        Computes the exact same pair reciprocity residual as materializing
+        :meth:`at_minus_q` and reducing against ``self.values``, without ever
+        allocating a full ``(n_wedge, mu, nu)`` mirror buffer.  General across
+        whole-zone and reduced wedges, local and cross-rank crystal symmetry
+        permutations, TRS ``conj`` and non-TRS ``pair_transpose`` rules, and
+        square or rectangular meshes.
+        """
+        from symmetry_maps.maps import (
+            _compact_perm_array,
+            _compact_wrap_array,
+            _place_unfold_table,
+            q_negation_index,
+        )
+
+        V = self.values
+        if V.ndim != 3:
+            raise ValueError(
+                f"QirrOperator.q_conjugate_pair_stats: expected rank-3 tensor, got {V.shape}"
+            )
+        nq, n_left, n_right = (int(s) for s in V.shape)
+        if nq == 0 or n_left == 0 or n_right == 0:
+            return 0.0, 0.0
+
+        q_neg = np.asarray(q_negation_index(tuple(int(v) for v in kgrid)), np.int64)
+        qn = q_neg[np.asarray(self.full_rows, np.int64)].astype(np.int32)
+        if qn.shape != (nq,):
+            raise ValueError(
+                f"QirrOperator.q_conjugate_pair_stats: qn shape {qn.shape} != ({nq},)"
+            )
+
+        whole = self.is_whole_zone()
+        if whole:
+            if not isinstance(V, jax.Array) or mesh_xy is None:
+                arr = np.asarray(V)
+                dev = 0.0
+                scale = 0.0
+                for i in range(nq):
+                    w_i = arr[i]
+                    m_i = arr[int(qn[i])]
+                    dev = float(np.maximum(dev, float(np.max(np.abs(w_i - np.conj(m_i))))))
+                    scale = float(np.maximum(scale, float(np.max(np.abs(w_i)))))
+                return dev, scale
+            fn = _get_q_conjugate_pair_stats_jit(
+                V_shape=(nq, n_left, n_right),
+                V_dtype_str=str(V.dtype),
+                whole_zone=True,
+                identity_perm=True,
+                use_local_x=True,
+                use_local_y=True,
+                same_perm_xy=True,
+                perm_x_meta=None,
+                perm_y_meta=None,
+                L_meta=None,
+                pair_transpose=False,
+                trs_used=False,
+                mesh_xy=mesh_xy,
+            )
+            rep_sh = _NS(mesh_xy, _P())
+            with jax.ensure_compile_time_eval():
+                qn_dev = _place_unfold_table(np.ascontiguousarray(qn, dtype=np.int32), rep_sh)
+            stats = np.asarray(jax.device_get(fn(V, qn_dev)))
+            return float(stats[0]), float(stats[1])
+
+        if self.trs_rule not in ("conj", "pair_transpose"):
+            raise ValueError(
+                f"QirrOperator.q_conjugate_pair_stats: invalid trs_rule={self.trs_rule!r}"
+            )
+        pair_transpose = (self.trs_rule == "pair_transpose")
+        sym_perm = np.asarray(self.sym_perm, dtype=np.int32)
+        L_table = np.asarray(self.L_table)
+        q_irr = np.asarray(self.q_irr_frac, dtype=np.float64)
+        rows = np.asarray(self.irr_idx, dtype=np.int32)[qn]
+        syms = np.asarray(self.sym_idx, dtype=np.int32)[qn]
+        if n_left != n_right or sym_perm.ndim != 2 or int(sym_perm.shape[1]) != n_left:
+            raise ValueError(
+                f"QirrOperator.q_conjugate_pair_stats: square operator ({n_left}, {n_right}) "
+                f"must match sym_perm shape {sym_perm.shape}"
+            )
+        if L_table.shape != (sym_perm.shape[0], n_left, 3):
+            raise ValueError(
+                f"QirrOperator.q_conjugate_pair_stats: L_table shape {L_table.shape} "
+                f"does not match sym_perm shape {sym_perm.shape}"
+            )
+        if np.any(rows < 0) or np.any(rows >= nq):
+            raise ValueError(
+                f"QirrOperator.q_conjugate_pair_stats: irr_idx out of bounds [0, {nq})"
+            )
+        if np.any(syms < 0) or np.any(syms >= sym_perm.shape[0]):
+            raise ValueError(
+                f"QirrOperator.q_conjugate_pair_stats: sym_idx out of bounds "
+                f"[0, {sym_perm.shape[0]})"
+            )
+        used_perm = np.ascontiguousarray(sym_perm[syms], dtype=np.int32)
+        if np.any(np.sort(used_perm, axis=1) != np.arange(n_left, dtype=np.int32)):
+            raise ValueError(
+                "QirrOperator.q_conjugate_pair_stats: selected centroid action is "
+                "unavailable or not bijective"
+            )
+        used_L = np.ascontiguousarray(L_table[syms])
+        q_per = np.ascontiguousarray(q_irr[rows], dtype=np.float64)
+        trs_mask = np.ascontiguousarray(syms >= int(self.n_sym_spatial), dtype=np.bool_)
+        trs_used = bool(np.any(trs_mask))
+
+        if not isinstance(V, jax.Array) or mesh_xy is None:
+            arr = np.asarray(V)
+            dev = 0.0
+            scale = 0.0
+            for i in range(nq):
+                w_i = arr[i]
+                src_i = arr[int(rows[i])]
+                if pair_transpose and bool(trs_mask[i]):
+                    src_i = src_i.T
+                p = used_perm[i]
+                m_i = src_i[np.ix_(p, p)]
+                qL = np.einsum("i,mi->m", q_per[i], used_L[i].astype(np.float64))
+                ph = np.exp(2j * np.pi * qL.astype(np.complex128))
+                if pair_transpose:
+                    ph_m = np.conj(ph) if bool(trs_mask[i]) else ph
+                    ph_n = ph if bool(trs_mask[i]) else np.conj(ph)
+                    m_i = ph_m[:, None] * m_i * ph_n[None, :]
+                else:
+                    m_i = ph[:, None] * m_i * np.conj(ph)[None, :]
+                    if bool(trs_mask[i]):
+                        m_i = np.conj(m_i)
+                dev = float(np.maximum(dev, float(np.max(np.abs(w_i - np.conj(m_i))))))
+                scale = float(np.maximum(scale, float(np.max(np.abs(w_i)))))
+            return dev, scale
+
+        identity_perm = bool(
+            np.all(used_perm == np.arange(n_left, dtype=np.int32)[None, :])
+        )
+        if identity_perm:
+            use_local_x = True
+            use_local_y = True
+            same_perm_xy = True
+            perm_x_host = None
+            perm_y_host = None
+        else:
+            cert_x = certify_endpoint_locality(used_perm, mesh=mesh_xy, mesh_axis="x")
+            cert_y = certify_endpoint_locality(used_perm, mesh=mesh_xy, mesh_axis="y")
+            use_local_x = bool(cert_x["is_local"])
+            use_local_y = bool(cert_y["is_local"])
+            perm_x_host = _compact_perm_array(
+                cert_x["local_perm"] if use_local_x else used_perm
+            )
+            perm_y_host = _compact_perm_array(
+                cert_y["local_perm"] if use_local_y else used_perm
+            )
+            same_perm_xy = bool(
+                perm_x_host.shape == perm_y_host.shape
+                and perm_x_host.dtype == perm_y_host.dtype
+                and np.array_equal(perm_x_host, perm_y_host)
+            )
+            if same_perm_xy:
+                perm_y_host = None
+
+        L_host = _compact_wrap_array(used_L)
+        fn = _get_q_conjugate_pair_stats_jit(
+            V_shape=(nq, n_left, n_right),
+            V_dtype_str=str(V.dtype),
+            whole_zone=False,
+            identity_perm=identity_perm,
+            use_local_x=use_local_x,
+            use_local_y=use_local_y,
+            same_perm_xy=same_perm_xy,
+            perm_x_meta=(None if perm_x_host is None
+                         else (perm_x_host.shape, perm_x_host.dtype.str)),
+            perm_y_meta=(None if perm_y_host is None
+                         else (perm_y_host.shape, perm_y_host.dtype.str)),
+            L_meta=(L_host.shape, L_host.dtype.str),
+            pair_transpose=pair_transpose,
+            trs_used=trs_used,
+            mesh_xy=mesh_xy,
+        )
+        rep_sh = _NS(mesh_xy, _P())
+        host_tables = [rows, q_per, trs_mask, L_host]
+        if perm_x_host is not None:
+            host_tables.append(perm_x_host)
+        if perm_y_host is not None:
+            host_tables.append(perm_y_host)
+        with jax.ensure_compile_time_eval():
+            dev_tables = tuple(_place_unfold_table(a, rep_sh) for a in host_tables)
+        stats = np.asarray(jax.device_get(fn(V, dev_tables)))
+        return float(stats[0]), float(stats[1])
+
     @property
     def n_full(self) -> int:
         return int(np.asarray(self.irr_idx).shape[0])
@@ -616,9 +804,300 @@ def _rows_of(values, rows):
         values, np.asarray(rows), out_sharding=_NS(mesh, _P(None, "x", "y")))
 
 
+def _get_q_conjugate_pair_stats_jit(
+    *,
+    V_shape: tuple[int, int, int],
+    V_dtype_str: str,
+    whole_zone: bool,
+    identity_perm: bool,
+    use_local_x: bool,
+    use_local_y: bool,
+    same_perm_xy: bool,
+    perm_x_meta,
+    perm_y_meta,
+    L_meta,
+    pair_transpose: bool,
+    trs_used: bool,
+    mesh_xy,
+):
+    """Cached 1-``q`` streaming reducer for :meth:`QirrOperator.q_conjugate_pair_stats`.
+
+    Scans ``i = 0..Q-1`` one ``q`` row at a time so peak transient memory is
+    O(1 ``q`` tile) instead of a full ``(Q, mu, nu)`` mirror allocation.
+    """
+    from functools import partial
+    from symmetry_maps.maps import _apply_unfold_phase_and_trs_local
+
+    mesh_key = (
+        tuple(mesh_xy.axis_names),
+        tuple(int(d.id) for d in np.asarray(mesh_xy.devices).flat),
+        tuple(int(s) for s in mesh_xy.devices.shape),
+    )
+    key = (
+        V_shape,
+        V_dtype_str,
+        bool(whole_zone),
+        bool(identity_perm),
+        bool(use_local_x),
+        bool(use_local_y),
+        bool(same_perm_xy),
+        perm_x_meta,
+        perm_y_meta,
+        L_meta,
+        bool(pair_transpose),
+        bool(trs_used),
+        mesh_key,
+    )
+    hit = _q_conjugate_stats_cache.get(key)
+    if hit is not None:
+        return hit
+
+    nq, n_left, n_right = V_shape
+    Px = int(mesh_xy.shape["x"])
+    Py = int(mesh_xy.shape["y"])
+    if n_left % Px != 0 or n_right % Py != 0:
+        raise ValueError(
+            f"QirrOperator.q_conjugate_pair_stats: extents ({n_left}, {n_right}) "
+            f"must divide mesh ({Px}, {Py})"
+        )
+    ml = n_left // Px
+    nl = n_right // Py
+    V_sh = _NS(mesh_xy, _P(None, "x", "y"))
+    rep_sh = _NS(mesh_xy, _P())
+
+    def _pmax_nan_safe(local_vals, local_nans):
+        has_nan = jax.lax.psum(local_nans.astype(jnp.int32), ("x", "y")) > 0
+        max_vals = jax.lax.pmax(
+            jnp.where(local_nans, jnp.float64(-jnp.inf), local_vals), ("x", "y")
+        )
+        return jnp.where(has_nan, jnp.float64(jnp.nan), max_vals)
+
+    def _tile_max_and_nan(w_q, mirror_q):
+        diff = jnp.abs(w_q - jnp.conj(mirror_q))
+        mag = jnp.abs(w_q)
+        nan_d = jnp.any(jnp.isnan(diff))
+        nan_s = jnp.any(jnp.isnan(mag))
+        d_q = jnp.max(jnp.where(jnp.isnan(diff), jnp.float64(0.0), diff)).astype(jnp.float64)
+        s_q = jnp.max(jnp.where(jnp.isnan(mag), jnp.float64(0.0), mag)).astype(jnp.float64)
+        return d_q, s_q, nan_d, nan_s
+
+    if whole_zone:
+        @partial(jax.shard_map, mesh=mesh_xy,
+                 in_specs=(_P(None, "x", "y"), _P()),
+                 out_specs=_P(), check_vma=False)
+        def _whole_kernel(V_local, qn_j):
+            def step(carry, i):
+                max_d, max_s, nan_d_acc, nan_s_acc = carry
+                w_q = jax.lax.dynamic_slice_in_dim(V_local, i, 1, axis=0)
+                m_q = jax.lax.dynamic_slice_in_dim(V_local, qn_j[i], 1, axis=0)
+                d_q, s_q, nan_d, nan_s = _tile_max_and_nan(w_q, m_q)
+                return (
+                    jnp.maximum(max_d, d_q),
+                    jnp.maximum(max_s, s_q),
+                    nan_d_acc | nan_d,
+                    nan_s_acc | nan_s,
+                ), None
+
+            zero = jnp.float64(0.0)
+            false = jnp.bool_(False)
+            (max_d, max_s, nan_d, nan_s), _ = jax.lax.scan(
+                step, (zero, zero, false, false),
+                jnp.arange(nq, dtype=jnp.int32), unroll=1,
+            )
+            return _pmax_nan_safe(jnp.stack([max_d, max_s]), jnp.stack([nan_d, nan_s]))
+
+        @partial(jax.jit, in_shardings=(V_sh, rep_sh), out_shardings=rep_sh)
+        def _run_whole(V, qn_j):
+            return _whole_kernel(V, qn_j)
+
+        _q_conjugate_stats_cache[key] = _run_whole
+        return _run_whole
+
+    n_tables = 4 + (0 if identity_perm else (1 if same_perm_xy else 2))
+    table_specs = (_P(),) * n_tables
+    table_sh = (rep_sh,) * n_tables
+
+    def _one_q_local(w_q, src_q, i, q_tables):
+        _, q_per_j, trs_j, L_tbl = q_tables[:4]
+        x0 = jax.lax.axis_index("x") * ml
+        y0 = jax.lax.axis_index("y") * nl
+
+        if identity_perm:
+            mirror_q = src_q
+        else:
+            perm_x_tbl = q_tables[4]
+            perm_y_tbl = perm_x_tbl if same_perm_xy else q_tables[5]
+            if use_local_x and use_local_y:
+                lx = jax.lax.dynamic_slice(perm_x_tbl, (i, x0), (1, ml)).astype(jnp.int32)
+                ly = jax.lax.dynamic_slice(perm_y_tbl, (i, y0), (1, nl)).astype(jnp.int32)
+                src_flat = lx[:, :, None] * nl + ly[:, None, :]
+                mirror_q = jnp.take_along_axis(
+                    src_q.reshape(1, -1), src_flat.reshape(1, -1),
+                    axis=1, mode="promise_in_bounds",
+                ).reshape(1, ml, nl)
+            else:
+                if use_local_x:
+                    lx = jax.lax.dynamic_slice(perm_x_tbl, (i, x0), (1, ml)).astype(jnp.int32)
+                    perm_left = jnp.take_along_axis(
+                        src_q, lx[:, :, None], axis=1, mode="promise_in_bounds"
+                    )
+                else:
+                    gp_x = jax.lax.dynamic_slice_in_dim(
+                        perm_x_tbl, i, 1, axis=0
+                    ).astype(jnp.int32)
+                    if Px > 1 and nl % Px == 0:
+                        full_x = jax.lax.all_to_all(
+                            src_q, "x", split_axis=2, concat_axis=1, tiled=True
+                        )
+                        gath_x = jnp.take_along_axis(
+                            full_x, gp_x[:, :, None], axis=1, mode="promise_in_bounds"
+                        )
+                        perm_left = jax.lax.all_to_all(
+                            gath_x, "x", split_axis=1, concat_axis=2, tiled=True
+                        )
+                    elif Px > 1:
+                        full_x = jax.lax.all_gather(src_q, "x", axis=1, tiled=True)
+                        gx = jax.lax.dynamic_slice_in_dim(gp_x, x0, ml, axis=1)
+                        perm_left = jnp.take_along_axis(
+                            full_x, gx[:, :, None], axis=1, mode="promise_in_bounds"
+                        )
+                    else:
+                        perm_left = jnp.take_along_axis(
+                            src_q, gp_x[:, :, None], axis=1, mode="promise_in_bounds"
+                        )
+
+                if use_local_y:
+                    ly = jax.lax.dynamic_slice(perm_y_tbl, (i, y0), (1, nl)).astype(jnp.int32)
+                    mirror_q = jnp.take_along_axis(
+                        perm_left, ly[:, None, :], axis=2, mode="promise_in_bounds"
+                    )
+                else:
+                    gp_y = jax.lax.dynamic_slice_in_dim(
+                        perm_y_tbl, i, 1, axis=0
+                    ).astype(jnp.int32)
+                    if Py > 1 and ml % Py == 0:
+                        full_y = jax.lax.all_to_all(
+                            perm_left, "y", split_axis=1, concat_axis=2, tiled=True
+                        )
+                        gath_y = jnp.take_along_axis(
+                            full_y, gp_y[:, None, :], axis=2, mode="promise_in_bounds"
+                        )
+                        mirror_q = jax.lax.all_to_all(
+                            gath_y, "y", split_axis=2, concat_axis=1, tiled=True
+                        )
+                    elif Py > 1:
+                        full_y = jax.lax.all_gather(perm_left, "y", axis=2, tiled=True)
+                        gy = jax.lax.dynamic_slice_in_dim(gp_y, y0, nl, axis=1)
+                        mirror_q = jnp.take_along_axis(
+                            full_y, gy[:, None, :], axis=2, mode="promise_in_bounds"
+                        )
+                    else:
+                        mirror_q = jnp.take_along_axis(
+                            perm_left, gp_y[:, None, :], axis=2, mode="promise_in_bounds"
+                        )
+
+        q_row = jax.lax.dynamic_slice_in_dim(q_per_j, i, 1, axis=0)
+        L_mu = jax.lax.dynamic_slice(L_tbl, (i, x0, jnp.int32(0)), (1, ml, 3)).astype(jnp.float64)
+        L_nu = jax.lax.dynamic_slice(L_tbl, (i, y0, jnp.int32(0)), (1, nl, 3)).astype(jnp.float64)
+        phase_mu = jnp.exp(
+            2j * jnp.pi * jnp.einsum("qi,qmi->qm", q_row, L_mu).astype(jnp.complex128)
+        )
+        phase_nu = jnp.exp(
+            2j * jnp.pi * jnp.einsum("qi,qmi->qm", q_row, L_nu).astype(jnp.complex128)
+        )
+        trs_row = jax.lax.dynamic_slice_in_dim(trs_j, i, 1, axis=0)
+        mirror_q = _apply_unfold_phase_and_trs_local(
+            mirror_q, phase_mu, phase_nu, trs_row, pair_transpose=pair_transpose
+        )
+        return _tile_max_and_nan(w_q, mirror_q)
+
+    if (not (pair_transpose and trs_used)) or (Px == Py):
+        trans_perm = (
+            [(a * Py + b, b * Py + a) for a in range(Px) for b in range(Py)]
+            if (pair_transpose and trs_used)
+            else None
+        )
+
+        @partial(jax.shard_map, mesh=mesh_xy,
+                 in_specs=(_P(None, "x", "y"), table_specs),
+                 out_specs=_P(), check_vma=False)
+        def _wedge_kernel(V_local, q_tables):
+            idx_j = q_tables[0]
+            trs_j = q_tables[2]
+
+            def step(carry, i):
+                max_d, max_s, nan_d_acc, nan_s_acc = carry
+                w_q = jax.lax.dynamic_slice_in_dim(V_local, i, 1, axis=0)
+                src_q = jax.lax.dynamic_slice_in_dim(V_local, idx_j[i], 1, axis=0)
+                if trans_perm is not None:
+                    src_t = jnp.swapaxes(
+                        jax.lax.ppermute(src_q, ("x", "y"), trans_perm), -2, -1
+                    )
+                    src_q = jnp.where(trs_j[i], src_t, src_q)
+                d_q, s_q, nan_d, nan_s = _one_q_local(w_q, src_q, i, q_tables)
+                return (
+                    jnp.maximum(max_d, d_q),
+                    jnp.maximum(max_s, s_q),
+                    nan_d_acc | nan_d,
+                    nan_s_acc | nan_s,
+                ), None
+
+            zero = jnp.float64(0.0)
+            false = jnp.bool_(False)
+            (max_d, max_s, nan_d, nan_s), _ = jax.lax.scan(
+                step, (zero, zero, false, false),
+                jnp.arange(nq, dtype=jnp.int32), unroll=1,
+            )
+            return _pmax_nan_safe(jnp.stack([max_d, max_s]), jnp.stack([nan_d, nan_s]))
+
+        @partial(jax.jit, in_shardings=(V_sh, table_sh), out_shardings=rep_sh)
+        def _run_wedge(V, q_tables):
+            return _wedge_kernel(V, q_tables)
+
+        _q_conjugate_stats_cache[key] = _run_wedge
+        return _run_wedge
+
+    # Rectangular mesh (Px != Py) with pair_transpose and active antiunitary rows:
+    # transpose only the single 1-q row outside shard_map so peak memory stays O(1 q).
+    @partial(jax.shard_map, mesh=mesh_xy,
+             in_specs=(_P(None, "x", "y"), _P(None, "x", "y"), _P(), table_specs),
+             out_specs=_P(), check_vma=False)
+    def _rect_one_q(w_q, src_q, i, q_tables):
+        d_q, s_q, nan_d, nan_s = _one_q_local(w_q, src_q, i, q_tables)
+        return _pmax_nan_safe(jnp.stack([d_q, s_q]), jnp.stack([nan_d, nan_s]))
+
+    @partial(jax.jit, in_shardings=(V_sh, table_sh), out_shardings=rep_sh)
+    def _run_rect(V, q_tables):
+        idx_j = q_tables[0]
+        trs_j = q_tables[2]
+
+        def step(carry, i):
+            max_vals, nan_acc = carry
+            w_q = jax.lax.dynamic_slice_in_dim(V, i, 1, axis=0)
+            src_q = jax.lax.dynamic_slice_in_dim(V, idx_j[i], 1, axis=0)
+            src_t = jax.lax.with_sharding_constraint(jnp.swapaxes(src_q, -2, -1), V_sh)
+            src_sel = jnp.where(trs_j[i], src_t, src_q)
+            pair = _rect_one_q(w_q, src_sel, i, q_tables)
+            is_nan = jnp.isnan(pair)
+            safe_pair = jnp.where(is_nan, jnp.float64(0.0), pair)
+            return (jnp.maximum(max_vals, safe_pair), nan_acc | is_nan), None
+
+        (out, nan_any), _ = jax.lax.scan(
+            step,
+            (jnp.zeros((2,), dtype=jnp.float64), jnp.zeros((2,), dtype=jnp.bool_)),
+            jnp.arange(nq, dtype=jnp.int32),
+            unroll=1,
+        )
+        return jnp.where(nan_any, jnp.float64(jnp.nan), out)
+
+    _q_conjugate_stats_cache[key] = _run_rect
+    return _run_rect
+
+
 _device_load_cache: dict = {}
 _host_load_cache: dict = {}
 _partner_cache: dict = {}
+_q_conjugate_stats_cache: dict = {}
 
 
 class _WedgeKey:

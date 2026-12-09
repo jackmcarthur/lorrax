@@ -1251,6 +1251,7 @@ def _compute_invalid_static_sigma(
     *,
     already_masked: bool = False,
     green_cache=None,
+    sum_layout: str | None = "face",
 ) -> np.ndarray:
     """Static-COHSEX Σ for the invalid PPM poles (BGW ``invalid_gpp_mode=3``).
 
@@ -1300,11 +1301,13 @@ def _compute_invalid_static_sigma(
     local_cache = {} if green_cache is None else green_cache
     try:
         sx = _mask_band_sigma_sharded(
-            sigma_sx(wfns, Gij, W_static, green_cache=local_cache), wfns, mesh_xy)
+            sigma_sx(wfns, Gij, W_static, green_cache=local_cache, sum_layout=sum_layout),
+            wfns, mesh_xy)
         if not coulomb_hole:
             return sx
         coh = _mask_band_sigma_sharded(
-            sigma_coh(wfns, W_static, None, green_cache=local_cache), wfns, mesh_xy)
+            sigma_coh(wfns, W_static, None, green_cache=local_cache, sum_layout=sum_layout),
+            wfns, mesh_xy)
         return sx + coh
     finally:
         if green_cache is None:
@@ -1404,6 +1407,7 @@ def _invalid_static_coh_by_bracket(
     return_total: bool = False,
     already_masked: bool = False,
     green_cache=None,
+    sum_layout: str | None = "face",
 ):
     """The static-limit term's OWN band-count series, one point per bracket.
 
@@ -1451,7 +1455,7 @@ def _invalid_static_coh_by_bracket(
         for lo, hi in brackets:
             coh_b = _mask_band_sigma_sharded(
                 sigma_coh(wfns, W_static, None, ri_bands=(int(lo), int(hi)),
-                          green_cache=local_cache),
+                          green_cache=local_cache, sum_layout=sum_layout),
                 wfns, mesh_xy)
             diags.append(_band_sigma_diag_host(coh_b, wfns, mesh_xy))
             if return_total:

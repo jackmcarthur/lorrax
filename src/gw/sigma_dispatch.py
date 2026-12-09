@@ -1865,6 +1865,66 @@ def _compute_ppm_sigma(
     )
 
 
+def _spill_idle_screening_roles(W_by_role: dict, V_q) -> dict:
+    """Spill device-resident screening roles in ``W_by_role`` to host across Sigma_x/Hartree.
+
+    Returns ``{role: (is_qirr, array_id)}`` for every role spilled so
+    :func:`_restore_spilled_screening_roles` can restore them cleanly (sharing
+    a single round trip if two roles alias the same underlying array).  Never
+    spills ``V_q`` itself.
+    """
+    import dataclasses
+    from common import collectives
+
+    v_arr = getattr(V_q, "values", V_q)
+    spilled_roles: dict = {}
+    spills_by_id: dict[int, object] = {}
+    for role, val in list(W_by_role.items()):
+        if isinstance(val, jax.Array):
+            arr = val
+            is_qirr = False
+        elif hasattr(val, "values") and isinstance(val.values, jax.Array):
+            arr = val.values
+            is_qirr = True
+        else:
+            continue
+        if arr is v_arr or arr.is_deleted():
+            continue
+        arr_id = id(arr)
+        spill = spills_by_id.get(arr_id)
+        if spill is None:
+            spill = spills_by_id[arr_id] = collectives.spill_to_host(arr)
+        W_by_role[role] = (
+            dataclasses.replace(val, values=spill) if is_qirr else spill
+        )
+        spilled_roles[role] = (is_qirr, arr_id)
+    return spilled_roles
+
+
+def _restore_spilled_screening_roles(W_by_role: dict, spilled_roles: dict) -> None:
+    """Restore screening roles previously spilled by :func:`_spill_idle_screening_roles`."""
+    if not spilled_roles:
+        return
+    import dataclasses
+    from common import collectives
+
+    restored_by_id: dict[int, jax.Array] = {}
+    for role, (is_qirr, arr_id) in spilled_roles.items():
+        if role not in W_by_role:
+            continue
+        val = W_by_role[role]
+        spill = val.values if is_qirr else val
+        if not isinstance(spill, collectives.HostSpill):
+            continue
+        arr = restored_by_id.get(arr_id)
+        if arr is None:
+            arr = restored_by_id[arr_id] = collectives.restore_from_host(spill)
+        W_by_role[role] = (
+            dataclasses.replace(val, values=arr) if is_qirr else arr
+        )
+    spilled_roles.clear()
+
+
 def compute_sigma_xc(
     mode: ComputeMode,
     *,
@@ -1907,20 +1967,39 @@ def compute_sigma_xc(
     """
     _validate_sigma_stage(
         Gij, config, mode, print_fn)
-    (W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis) = _static_sigma_channels(
-        Gij, V_q, W_by_role, bispinor_v_q_path, config, hartree_basis_rotation, mesh_xy, meta,
-        mode, mu_bases, occupation_state, photon_response, print_fn, static_head_terms, wfns,
-        wfns_transverse)
-    if photon_response is not None:
-        # The packed static photon response is consumed: its static channels were its
-        # last reader, so its V and W end here, before Hartree and the tau sweep (3.1 GB
-        # per rank on the CrI3 6x6 bispinor at P4).  The one caller drops it on return.
-        for packed in {id(a): a for a in (photon_response.V_packed,
-                                          photon_response.W_packed)}.values():
-            packed.delete()
-    (sig_h, v_h_scalar, h_transverse) = _sigma_hartree_fields(
-        band_slices, config, hartree_basis_rotation, mesh_xy, meta, omit_v_h, print_fn, sig_x,
-        sym, wfn)
+    _builds_static_screened = mode_builds_channels(
+        mode, SigmaChannel.SX, SigmaChannel.COH)
+    _should_spill_w = (
+        bool(consume_screening)
+        and not _builds_static_screened
+        and mode is not ComputeMode.X_ONLY
+        and mode is not ComputeMode.COHSEX
+        and bool(W_by_role)
+    )
+    _spilled_w: dict = {}
+    if _should_spill_w:
+        with timing.section("sigma.spill_w"):
+            _spilled_w = _spill_idle_screening_roles(W_by_role, V_q)
+    try:
+        (W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis) = _static_sigma_channels(
+            Gij, V_q, W_by_role, bispinor_v_q_path, config, hartree_basis_rotation, mesh_xy, meta,
+            mode, mu_bases, occupation_state, photon_response, print_fn, static_head_terms, wfns,
+            wfns_transverse)
+        if photon_response is not None:
+            # The packed static photon response is consumed: its static channels were its
+            # last reader, so its V and W end here, before Hartree and the tau sweep (3.1 GB
+            # per rank on the CrI3 6x6 bispinor at P4).  The one caller drops it on return.
+            for packed in {id(a): a for a in (photon_response.V_packed,
+                                              photon_response.W_packed)}.values():
+                packed.delete()
+        (sig_h, v_h_scalar, h_transverse) = _sigma_hartree_fields(
+            band_slices, config, hartree_basis_rotation, mesh_xy, meta, omit_v_h, print_fn, sig_x,
+            sym, wfn)
+    finally:
+        if _spilled_w:
+            with timing.section("sigma.restore_w"):
+                _restore_spilled_screening_roles(W_by_role, _spilled_w)
+            W_static = W_by_role.get("static", V_q)
     if mode is ComputeMode.X_ONLY or mode is ComputeMode.COHSEX:
         return _static_sigma_result(
             h_transverse, mode, omit_v_h, photon_head_sigma_basis, photon_head_sigma_diag, sig_coh,

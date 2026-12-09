@@ -52,6 +52,211 @@ def slab_shells(bvec) -> int:
     return max(lr_fit_degrees({"bvec": np.asarray(bvec, dtype=np.float64)}))
 
 
+def lr_channel_slots(
+    q_frac,
+    gvec_components,
+    *,
+    bvec,
+    sys_dim: int,
+    ngk_per_q=None,
+    strict: bool = True,
+):
+    """Locate the ``vcoul.lr_channels`` sphere slot indices ``(n_q, n_L)`` in ``gvec_components``.
+
+    Returns ``(slots, ch, n_z)`` where ``slots`` is ``(n_q, n_L)`` int32
+    indexing axis 2 of ``gvec_components`` in ``ch.gvec`` order.  When
+    ``strict=False`` and any channel G lies outside the stored sphere (or
+    ``sys_dim`` is not 2/3), returns ``(None, ch, n_z)`` without raising.
+    """
+    from ffi import _services
+    _services.ensure_on_path()
+    from vcoul import lr_channels
+
+    sys_dim = int(sys_dim)
+    if sys_dim not in (2, 3):
+        return None, None, 0
+    bvec_arr = np.asarray(bvec, dtype=np.float64)
+    q_arr = np.asarray(q_frac, dtype=np.float64)
+    gcomp = np.asarray(gvec_components, dtype=np.int64)
+    n_z = slab_shells(bvec_arr) if sys_dim == 2 else 0
+    ch = lr_channels(q_arr, bvec=bvec_arr, sys_dim=sys_dim, n_z=n_z)
+    if gcomp.shape[0] != len(q_arr):
+        if strict:
+            raise ValueError(
+                f"GATE lr_channel_q_rows: sphere table holds {gcomp.shape[0]} q "
+                f"rows; want the solve's {len(q_arr)}; why: the channel rows "
+                "would pair with another q's χ₀ and W.")
+        return None, ch, n_z
+    ngk = (np.full(len(q_arr), gcomp.shape[2], dtype=np.int64)
+           if ngk_per_q is None else np.asarray(ngk_per_q, dtype=np.int64))
+    n_L = int(ch.gvec.shape[1])
+    slots_out = np.empty((len(q_arr), n_L), dtype=np.int32)
+    for qi in range(len(q_arr)):
+        lut = {tuple(g): i for i, g in enumerate(gcomp[qi, :, :int(ngk[qi])].T)}
+        row_slots = [lut.get(tuple(int(x) for x in g)) for g in ch.gvec[qi]]
+        if any(slot is None for slot in row_slots):
+            if strict:
+                raise ValueError(
+                    f"GATE lr_channel_in_sphere: q {qi} channel G "
+                    f"{ch.gvec[qi].tolist()} not all in the zeta sphere; "
+                    "raise the zeta cutoff.")
+            return None, ch, n_z
+        slots_out[qi] = row_slots
+    return slots_out, ch, n_z
+
+
+@lru_cache(maxsize=16)
+def _extract_bare_lr_program(mesh_xy, carrier: int, n_rmu: int):
+    """Cached local-only extractor from ``ZetaG.shell`` ``(Q, mu, n_shell)`` -> ``(Q, n_L, mu)``."""
+    from functools import partial
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    shell_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
+    idx_sh = NamedSharding(mesh_xy, P(None, None))
+    rep_sh = NamedSharding(mesh_xy, P())
+    row_sh = NamedSharding(mesh_xy, P(None, None, ("x", "y")))
+
+    @partial(jax.jit, in_shardings=(shell_sh, idx_sh, rep_sh), out_shardings=row_sh)
+    def _extract(shell, cols_idx, sqrt_vol):
+        gathered = jnp.take_along_axis(shell, cols_idx[:, None, :], axis=2)
+        F = jnp.transpose(gathered, (0, 2, 1))
+        if int(carrier) > int(n_rmu):
+            valid = jnp.arange(int(carrier), dtype=jnp.int32) < int(n_rmu)
+            F = jnp.where(valid[None, None, :], F, jnp.zeros((), F.dtype))
+        return F / sqrt_vol
+
+    return _extract
+
+
+def capture_bare_lr_channels(
+    zeta_loader,
+    *,
+    q_frac,
+    bvec,
+    cell_volume: float,
+    sys_dim: int,
+    mesh_xy,
+    lr_slots=None,
+    lr_ch=None,
+    n_z: int | None = None,
+):
+    """Capture canonical bare LR rows ``F = zeta(q, mu, G_a)/sqrt(Omega)`` from ``ZetaG.shell``.
+
+    Immediately spills the tiny ``(Q, n_L, mu_pad)`` array to host RAM (0 B GPU
+    HBM) and deposits it in :mod:`gw.restart_q_storage` so :func:`begin` works
+    even when ``write_zeta_file = false``.
+    """
+    from common.collectives import device_put_process_local, spill_to_host
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from runtime.padding import padded_mu_extent
+    from .restart_q_storage import deposit_bare_lr_channels
+
+    shell = getattr(zeta_loader, "shell", None)
+    if shell is None or int(sys_dim) not in (2, 3):
+        return None
+    q_arr = np.asarray(q_frac, dtype=np.float64)
+    bvec_arr = np.asarray(bvec, dtype=np.float64)
+    if lr_slots is None or lr_ch is None or n_z is None:
+        lr_slots, lr_ch, n_z = lr_channel_slots(
+            q_arr, zeta_loader.gvec_components,
+            bvec=bvec_arr, sys_dim=sys_dim,
+            ngk_per_q=getattr(zeta_loader, "ngk_per_q", None),
+            strict=False,
+        )
+        if lr_slots is None or lr_ch is None:
+            return None
+    n_rmu = int(zeta_loader.n_rmu)
+    carrier = int(padded_mu_extent(n_rmu, mesh_xy))
+    if int(shell.shape[0]) != len(q_arr) or int(shell.shape[1]) != carrier:
+        return None
+    cols_idx = np.asarray(zeta_loader.head_columns(lr_slots), dtype=np.int32)
+    cols_dev = device_put_process_local(cols_idx, NamedSharding(mesh_xy, P(None, None)))
+    sqrt_vol_dev = device_put_process_local(
+        np.float64(np.sqrt(float(cell_volume))), NamedSharding(mesh_xy, P())
+    )
+    F_dev = _extract_bare_lr_program(mesh_xy, carrier, n_rmu)(shell, cols_dev, sqrt_vol_dev)
+    payload = dict(
+        F_spill=spill_to_host(F_dev),
+        q_frac=np.ascontiguousarray(q_arr, dtype=np.float64),
+        bvec=np.ascontiguousarray(bvec_arr, dtype=np.float64),
+        cell_volume=float(cell_volume),
+        sys_dim=int(sys_dim),
+        n_z=int(n_z),
+        gvec=np.ascontiguousarray(lr_ch.gvec, dtype=np.int32),
+        n_rmu=n_rmu,
+        mesh_shape=(int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])),
+        device_ids=tuple(int(d.id) for d in np.asarray(mesh_xy.devices).flat),
+    )
+    deposit_bare_lr_channels(payload)
+    return payload
+
+
+def restore_channel_rows_from_bare(
+    bare_payload: dict,
+    q_frac,
+    *,
+    sys_dim: int,
+    kgrid,
+    mc_average_vcoul_body: bool,
+    mesh_xy,
+):
+    """Restore ``(F, ch, n_z, head_kernel, n_rmu_logical)`` from an in-memory bare capture."""
+    from common.collectives import restore_from_host
+    from common.gpu_utils import device_budget_bytes
+    from ffi import _services
+    from lxkit import memory
+    from .v_q_g_flat import v_head_fn_in_V
+
+    _services.ensure_on_path()
+    from vcoul import lr_channels
+
+    bvec = np.asarray(bare_payload["bvec"], dtype=np.float64)
+    cell_volume = float(bare_payload["cell_volume"])
+    n_z = int(bare_payload["n_z"])
+    n_rmu = int(bare_payload["n_rmu"])
+    vfn = v_head_fn_in_V(
+        mc_average_vcoul_body=mc_average_vcoul_body,
+        sys_dim=sys_dim, kgrid=tuple(kgrid), bvec=bvec, cell_volume=cell_volume,
+    )
+    ch = lr_channels(
+        q_frac, bvec=bvec, sys_dim=sys_dim, n_z=n_z,
+        head_fn=None if vfn is None else (lambda K: cell_volume * vfn(K)),
+    )
+    if not np.array_equal(np.asarray(ch.gvec, dtype=np.int32), np.asarray(bare_payload["gvec"], dtype=np.int32)):
+        raise ValueError(
+            "GATE lr_channel_bare_mismatch: captured bare LR channel G vectors "
+            "disagree with vcoul.lr_channels at screening time."
+        )
+    spill = bare_payload["F_spill"]
+    device_budget_bytes()
+    memory.admit("bare LR rows", (("owned centroid channels", memory.priced(
+        0, "placed bare long-range rows", spread=16 * int(np.prod(spill.shape)),
+        ranks=int(mesh_xy.size))),), memory.room(bucketed=False))
+    F = restore_from_host(spill)
+    return (F, ch, n_z, "point" if vfn is None else "minibz_average", n_rmu)
+
+
+def _bare_lr_matches(bare_payload, *, q_frac, sys_dim: int, mesh_xy, n_rmu_expected=None) -> bool:
+    """Whether an in-memory bare LR capture matches this screening solve's geometry."""
+    if bare_payload is None:
+        return False
+    if int(bare_payload.get("sys_dim", -1)) != int(sys_dim):
+        return False
+    if n_rmu_expected is not None and int(bare_payload.get("n_rmu", -1)) != int(n_rmu_expected):
+        return False
+    q_cap = np.asarray(bare_payload["q_frac"], dtype=np.float64)
+    if q_cap.shape != q_frac.shape or not np.allclose(q_cap, q_frac, atol=1e-12, rtol=0.0):
+        return False
+    mesh_ids = tuple(int(d.id) for d in np.asarray(mesh_xy.devices).flat)
+    mesh_shape = (int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
+    return (
+        tuple(bare_payload.get("device_ids", ())) == mesh_ids
+        and tuple(bare_payload.get("mesh_shape", ())) == mesh_shape
+    )
+
+
 def dress(F, Fchi, chiFh, FchiW, v):
     """The Woodbury form of the Schur split: ``(F̃, P)`` from three skinny products.
 
@@ -252,11 +457,16 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from file_io.isdf_header import off_box_lattice
+    from .restart_q_storage import peek_bare_lr_channels
     from .v_q_g_flat import _resolve_ibz_q_list
 
     sys_dim = int(getattr(meta, "sys_dim", 0) or 0)
+    if sys_dim not in (2, 3):
+        return None
     zeta_path = os.path.join(getattr(config, "input_dir", "") or ".", "tmp", "zeta_q.h5")
-    if sys_dim not in (2, 3) or not os.path.isfile(zeta_path):
+    bare = peek_bare_lr_channels()
+    has_zeta_file = os.path.isfile(zeta_path)
+    if bare is None and not has_zeta_file:
         return None
     if wedge is not None:
         q_frac = np.asarray(wedge[0]["q_irr_frac"], dtype=np.float64)
@@ -267,12 +477,23 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
         if reduced:
             return None
         q_frac = np.asarray(q_frac, dtype=np.float64)
-    F, ch, n_z, head_kernel, n_rmu = read_channel_rows(
-        zeta_path, q_frac, sys_dim=sys_dim, kgrid=meta.kgrid,
-        mc_average_vcoul_body=bool(getattr(config.head, "mc_average_vcoul_body", False)),
-        mesh_xy=mesh_xy,
-        centroid_lattice=(None if centroid_indices is None else
-                          off_box_lattice(meta.mu_basis.lattice, meta.fft_grid)))
+    n_rmu_meta = getattr(meta, "n_rmu", None)
+    mc_avg = bool(getattr(config.head, "mc_average_vcoul_body", False))
+    if _bare_lr_matches(bare, q_frac=q_frac, sys_dim=sys_dim, mesh_xy=mesh_xy,
+                        n_rmu_expected=n_rmu_meta):
+        F, ch, n_z, head_kernel, n_rmu = restore_channel_rows_from_bare(
+            bare, q_frac, sys_dim=sys_dim, kgrid=meta.kgrid,
+            mc_average_vcoul_body=mc_avg, mesh_xy=mesh_xy,
+        )
+    elif has_zeta_file:
+        F, ch, n_z, head_kernel, n_rmu = read_channel_rows(
+            zeta_path, q_frac, sys_dim=sys_dim, kgrid=meta.kgrid,
+            mc_average_vcoul_body=mc_avg,
+            mesh_xy=mesh_xy,
+            centroid_lattice=(None if centroid_indices is None else
+                              off_box_lattice(meta.mu_basis.lattice, meta.fft_grid)))
+    else:
+        return None
     basis = getattr(meta, "mu_basis", None)
     F_run = basis.pack_axis(F, 2) if basis is not None else F
     if int(F_run.shape[-1]) != int(chi0_q.shape[-1]):

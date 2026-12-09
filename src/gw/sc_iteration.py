@@ -6941,8 +6941,10 @@ def run_sc_driver(
                 centroid_indices=centroid_indices, material_class=material_class,
                 print_fn=print_fn)
     finally:
+        from .restart_q_storage import clear_bare_lr_channels
         take_pre_unfold("W0_qmunu")
         take_lr_channels()
+        clear_bare_lr_channels()
     qsgw_dipole_path = None
     if screening.qsgw_velocity is not None:
         from common.production_report import emit_file_written as _emit_fw

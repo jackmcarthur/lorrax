@@ -874,17 +874,25 @@ def fit_zeta_to_h5(
                 _gflat_gvec_components, sym=sym, sym_idx=_rows_pre,
                 q_irr_frac=q_irr_frac, kgrid=kgrid, fft_grid=meta.fft_grid)[0]
             if (_red_pre and write_ibz_only) else None)
+        _bvec_pre = CoulombGeometry.from_wfn(wfn).bvec
         _head_pre = (
             _head_slot_table(
                 q_irr_frac, _gflat_gvec_components, sys_dim=int(meta.sys_dim),
-                bvec=CoulombGeometry.from_wfn(wfn).bvec,
+                bvec=_bvec_pre,
                 cell_volume=meta.cell_volume,
                 bdot=(np.asarray(wfn.bdot, dtype=np.float64)
                       if int(meta.sys_dim) == 0 else None),
                 fft_grid=meta.fft_grid,
                 bare_coulomb_cutoff_ry=float(zeta_cutoff_ry)).sel
             if int(meta.sys_dim) == 3 else None)
-        _precompile_n_keep = int(_head_shell(n_q_disk, _one_leg_pre, _head_pre).shape[1])
+        from .lr_channels import lr_channel_slots
+        _lr_pre = (
+            lr_channel_slots(
+                q_irr_frac, _gflat_gvec_components,
+                bvec=_bvec_pre, sys_dim=int(meta.sys_dim),
+                ngk_per_q=_gflat_ngk_per_q, strict=False)[0]
+            if int(meta.sys_dim) in (2, 3) else None)
+        _precompile_n_keep = int(_head_shell(n_q_disk, _one_leg_pre, _head_pre, _lr_pre).shape[1])
 
     _parent_psi_spilled = False
     if parent_psi is not None and getattr(parent_psi, "psi_G", None) is not None:

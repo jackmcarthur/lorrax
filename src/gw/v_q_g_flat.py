@@ -1033,6 +1033,7 @@ def _compute_V_q_g_flat_one_tile(
     ibz_resolution=None,
     source_component: int | None = None,
     head_slots=None,                   # callable(q_irr_frac, gvec_components) -> (n_q, k) slots
+    extra_shell_slots=None,            # optional (n_q, n_extra) int32 slots kept in ZetaG.shell
     timing_label: str,
     verbose: bool,
     budget_bytes: float | None = None,
@@ -1050,7 +1051,8 @@ def _compute_V_q_g_flat_one_tile(
         [dict(L=zeta_L_loader, R=zeta_R_loader, v_per_G_builder=v_per_G_builder,
               is_charge_cc=is_charge_cc, write_g0=write_g0,
               one_leg_action=one_leg_action, source_component=source_component,
-              head_slots=head_slots, timing_label=timing_label)],
+              head_slots=head_slots, extra_shell_slots=extra_shell_slots,
+              timing_label=timing_label)],
         kgrid=kgrid, fft_grid=fft_grid, mesh_xy=mesh_xy, g_chunk=g_chunk,
         sym=sym, centroid_indices=centroid_indices,
         centroid_lattice=centroid_lattice, qgrid_policy=qgrid_policy,
@@ -1235,8 +1237,10 @@ def _compute_V_q_g_flat_tiles(
         head_sel = [None if s.get('head_slots') is None
                     else s['head_slots'](q_irr_frac, gvec_components)
                     for s in specs]
+        extra_sel = [s.get('extra_shell_slots') for s in specs
+                     if s.get('extra_shell_slots') is not None]
         keep = _head_shell(n_q_ibz, one_leg_cols if one_leg_any else None,
-                           *head_sel)
+                           *head_sel, *extra_sel)
         if len(loaders) == 1 and len(specs) == 1:
             specs[0]['V'] = loaders[0].contract_v(
                 specs[0]['v'], keep=keep, consume_fit_factor=consume_fit_factor)
@@ -1635,6 +1639,18 @@ def compute_all_V_q_g_flat(
             sym=sym, irr_idx_q=irr, sym_idx_q=rows, kgrid=tuple(kgrid),
             n_sym_spatial=len(perm) // 2, context="scalar V consumer")
 
+    lr_slots = None
+    lr_ch_bare = None
+    lr_n_z = 0
+    if hasattr(zeta_loader, "contract_v") and sys_dim in (2, 3):
+        from .lr_channels import lr_channel_slots
+        lr_slots, lr_ch_bare, lr_n_z = lr_channel_slots(
+            q_frac, zeta_loader.gvec_components,
+            bvec=bvec, sys_dim=sys_dim,
+            ngk_per_q=getattr(zeta_loader, "ngk_per_q", None),
+            strict=False,
+        )
+
     V_q, g0 = _compute_V_q_g_flat_one_tile(
         zeta_loader, None,
         v_per_G_builder=_bare_v_per_G,
@@ -1649,11 +1665,28 @@ def compute_all_V_q_g_flat(
         qgrid_policy=policy,
         ibz_resolution=ibz_res,
         head_slots=_head_sel if sys_dim == 3 else None,
+        extra_shell_slots=lr_slots,
         timing_label='CC',
         verbose=verbose,
         budget_bytes=budget_bytes,
         consume_fit_factor=consume_fit_factor,
     )
+
+    if (hasattr(zeta_loader, "contract_v")
+            and getattr(zeta_loader, "shell", None) is not None
+            and lr_slots is not None and lr_ch_bare is not None):
+        from .lr_channels import capture_bare_lr_channels
+        capture_bare_lr_channels(
+            zeta_loader,
+            q_frac=q_frac,
+            bvec=bvec,
+            cell_volume=cell_volume,
+            sys_dim=sys_dim,
+            mesh_xy=mesh_xy,
+            lr_slots=lr_slots,
+            lr_ch=lr_ch_bare,
+            n_z=lr_n_z,
+        )
 
     # Scalar initialization owns the last contraction of a live route-G
     # source. Its kept shell serves the head below; the fit factor does not

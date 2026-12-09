@@ -382,6 +382,26 @@ def take_lr_channels():
     return _SINK[-1].pop("W0_lr", None)
 
 
+def deposit_bare_lr_channels(payload):
+    """Offer in-memory bare LR channel rows captured from ``ZetaG`` during V(q).
+
+    Retained as a host spill (zero GPU HBM) so ``gw.lr_channels.begin`` can
+    build ``W0_lr`` even when ``write_zeta_file = false`` (and across multiple
+    SC iterations) without reading ``tmp/zeta_q.h5``.
+    """
+    _SINK[-1]["W0_lr_bare"] = payload
+
+
+def peek_bare_lr_channels():
+    """Non-destructive read of the in-memory bare LR channel capture, or ``None``."""
+    return _SINK[-1].get("W0_lr_bare")
+
+
+def clear_bare_lr_channels():
+    """Remove any deposited bare LR channel capture from the active scope."""
+    return _SINK[-1].pop("W0_lr_bare", None)
+
+
 def peek_pre_unfold(name):
     """Non-destructive read, for assertions and logs only."""
     return _SINK[-1].get(str(name))
@@ -531,4 +551,7 @@ def _deck_named_the_key(config) -> bool:
 
 __all__ = ["RESTART_Q_STORAGE", "RestartQStorage", "closure_for_restart",
            "resolve_restart_q_storage", "PreUnfoldCapture", "capture_scope",
-           "deposit_pre_unfold", "take_pre_unfold", "peek_pre_unfold"]
+           "deposit_pre_unfold", "take_pre_unfold", "peek_pre_unfold",
+           "deposit_lr_channels", "take_lr_channels",
+           "deposit_bare_lr_channels", "peek_bare_lr_channels",
+           "clear_bare_lr_channels"]
