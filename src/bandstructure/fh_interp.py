@@ -308,6 +308,7 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
                      sym=None, mesh_xy: Mesh | None = None,
                      n_semicore: float = 0.0,
                      centroid_lattice=None,
+                     decouple_nodes: bool = False,
                      return_cache_path: bool = False):
     """The node set of the nodal basis, ``(n, 3)`` lattice indices.
 
@@ -337,13 +338,17 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
     n_atoms = int(getattr(wfn, "nat", len(getattr(wfn, "atom_types", (1,))) or 1))
     cell_volume = getattr(wfn, "cell_volume", None)
     n_sc = 0.0 if b0 > 0 else float(n_semicore)
-    # Only scan rho_window when centroids exceed the absolute Weyl floor and
-    # subsampling could actually trigger.
+    # Scan rho_window when centroids exceed the absolute Weyl floor (subsampling)
+    # OR when decouple_nodes=True (downfolded BSE centroid targets whose count
+    # and placement cover only the BSE sub-window, not the full Galerkin manifold).
     rho_w = rho_window
     if (rho_w is None and sym is not None and isinstance(wfn, WfnLoader)
-            and centroids.shape[0] > KMEANS_ABOVE * max(1, 4 * W)):
+            and (bool(decouple_nodes)
+                 or centroids.shape[0] > KMEANS_ABOVE * max(1, 4 * W))):
         rho_w = _window_density_on_grid(wfn, sym, (b0, b1), mesh_xy)
     use_refined = (b0 == 0)
+    n_rtot = int(np.prod(wfn.fft_grid)) if getattr(wfn, "fft_grid", None) is not None else None
+    budget_cap = n_rtot if bool(decouple_nodes) else int(centroids.shape[0])
     budget = htransform_node_budget(
         n_bands=nb,
         nspinor=nspinor,
@@ -352,10 +357,10 @@ def htransform_nodes(wfn, centroid_indices, band_range, *, wfn_path: str,
         cell_volume=cell_volume,
         n_semicore=n_sc,
         refined=use_refined,
-        max_nodes=int(centroids.shape[0]),
+        max_nodes=budget_cap,
     )
     want = int(budget.n_nodes)
-    if centroids.shape[0] <= KMEANS_ABOVE * want:
+    if not bool(decouple_nodes) and centroids.shape[0] <= KMEANS_ABOVE * want:
         return (centroids, None) if return_cache_path else centroids
     selector_name = ("centroid.kmeans_cli.orbit_kmeans_points" if b0 == 0
                      else "bandstructure.fh_interp._orbit_kmeans_from_density")
@@ -433,6 +438,7 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
                              need_backmap: bool = True,
                              ctilde_spec: P | None = None,
                              centroid_lattice=None,
+                             decouple_galerkin_nodes: bool = False,
                              k_storage: str = "full_bz",
                              progress_fn=None):
     """Resolve htransform policy around the reusable nodal fit service.
@@ -463,7 +469,9 @@ def streaming_galerkin_solve(wfn, sym, meta, centroid_indices, mesh_xy: Mesh,
         nodes, node_cache = htransform_nodes(
             wfn, centroid_indices, band_range, wfn_path=wfn_path,
             basis_path=basis_path, log_fn=log_fn, sym=sym, mesh_xy=mesh_xy,
-            centroid_lattice=cent_lat, return_cache_path=True)
+            centroid_lattice=cent_lat,
+            decouple_nodes=bool(decouple_galerkin_nodes),
+            return_cache_path=True)
         same_as_centroids = (
             nodes.shape == centroids_arr.shape
             and np.array_equal(nodes, centroids_arr))
@@ -3142,6 +3150,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
                     basis_path: str | None = None,
                     need_backmap: bool = True,
                     compact_ctilde: bool = False,
+                    decouple_galerkin_nodes: bool = False,
                     k_storage: str = "full_bz",
                     progress_fn=None):
     """Load ψ, build the Galerkin ``ctilde``/``B_at_mu`` over the deck's window.
@@ -3386,6 +3395,7 @@ def initialize_wfns(input_path: str, params: dict, log_fn, eqp_file: str | None 
         need_backmap=bool(need_backmap),
         ctilde_spec=(P(None, None, 'x') if compact_ctilde else None),
         centroid_lattice=centroid_basis.lattice,
+        decouple_galerkin_nodes=bool(decouple_galerkin_nodes),
         k_storage=k_storage,
         progress_fn=progress_fn,
     )

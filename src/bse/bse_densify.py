@@ -2693,6 +2693,33 @@ def _interpolate_bse_data_to_grid(
     else:
         wfn_sym = ht.setup_wfn_and_sym(_parse_wfn_path(input_file), mesh_xy=mesh_xy)
     resolve_band_request(params, wfn_sym[0], log_fn)
+    # Isolate the upper valence manifold above any verified >= 2 eV deep semicore
+    # gap when running diagonal-QP / DFT fine-grid interpolation (qp_rotations
+    # retains the full QP block).  Avoids fitting deep semicore states that the
+    # BSE window never uses — especially critical on downfolded bundles whose
+    # ISDF centroids target only the BSE window.
+    _wfn_nelec = getattr(wfn_sym[0], "nelec", None)
+    if (qp_rotations_file is None
+            and _wfn_nelec is not None
+            and int(params["nval"]) == int(_wfn_nelec)
+            and int(n_val) < int(_wfn_nelec)
+            and getattr(wfn_sym[0], "energies", None) is not None):
+        from isdf.galerkin import find_gapped_lower_manifold_split
+        _split = find_gapped_lower_manifold_split(
+            wfn_sym[0].energies,
+            requested_b_min=int(_wfn_nelec) - int(n_val),
+            nelec=int(_wfn_nelec),
+            occs=getattr(wfn_sym[0], "occs", None),
+        )
+        if _split.isolated and int(_split.b_split) > 0:
+            _new_nval = int(_wfn_nelec) - int(_split.b_split)
+            log_fn(
+                f"  [kgrid_fine] isolating upper valence manifold above verified "
+                f"{_split.global_gap_ev:.2f} eV semicore gap: "
+                f"nval {int(params['nval'])} -> {_new_nval} "
+                f"(omitting deep semicore [0, {int(_split.b_split)}))"
+            )
+            params = dict(params, nval=_new_nval)
     fine_shift = tuple(float(x) for x in fine_shift)
     nc_coarse = coarse_conduction_count(params, n_cond, log_fn=log_fn)
     n_extra_guard = 0
@@ -2723,6 +2750,12 @@ def _interpolate_bse_data_to_grid(
     # with an index error that names neither the downfold nor the basis.
     # Same defect class as PIPELINE_HEALTH row 4, which closed this for
     # exciton_bands and never reached the ``kgrid_fine`` path.
+    from file_io.restart_bundle import read_downfold_provenance
+    _is_downfolded = (
+        restart_file is not None
+        and os.path.isfile(os.fspath(restart_file))
+        and read_downfold_provenance(restart_file, mesh=mesh_xy) is not None
+    )
     from .exciton_bands import resolve_isdf_basis
     centroids_path, keep_idx = resolve_isdf_basis(
         restart_file, params, input_file, n_rmu_bundle=n_rmu, log=log_fn,
@@ -2734,13 +2767,17 @@ def _interpolate_bse_data_to_grid(
     keep = None if keep_idx is None else np.asarray(keep_idx, dtype=np.int32)
 
     # ── ψ_{v,c}(k_fine), ε_{v,c}(k_fine): ONE htransform fH ───────────────
+    # On a downfolded bundle, child centroids are BSE-window back-map targets
+    # (often much smaller than the full Galerkin node budget), so decouple the
+    # Galerkin nodal basis from the downfolded centroid targets.
     _fit_subset = keep
     (wfn, sym, meta, _mesh, basis,
      enk_sigma) = ht.initialize_wfns(
          input_file, params, log_fn, mesh_xy=mesh_xy, eqp_file=eqp_file,
          centroid_subset_idx=_fit_subset,
          rank_record_fn=htransform_rank_record_fn,
-         wfn_sym=wfn_sym, n_guard_bands=n_extra_guard)
+         wfn_sym=wfn_sym, n_guard_bands=n_extra_guard,
+         decouple_galerkin_nodes=bool(_is_downfolded))
     # Read only the authoritative guarded fit window, after the fit releases
     # its temporaries. Authentication still precedes every velocity field read.
     velocity = None

@@ -627,17 +627,21 @@ def stage_bse_deck(
             if os.path.isfile(cand):
                 resolved[key] = os.path.abspath(cand)
 
-    # If the downfold window is VBM-centered symmetric and deck lacked BSE band counts, populate them
+    # If the downfold window is VBM-centered symmetric, set the BSE band counts
+    # to match the downfolded window (overriding wider parent BSE defaults).
     if window is not None and n_occ is not None and window.symmetric:
         nv = int(n_occ) - int(window.left[0])
         nc = int(window.left[1]) - int(n_occ)
         if nv > 0 and nc > 0:
-            resolved.setdefault("number_val_bands_fine", str(nv))
-            resolved.setdefault("number_cond_bands_fine", str(nc))
+            resolved["number_val_bands_fine"] = str(nv)
+            resolved["number_cond_bands_fine"] = str(nc)
 
     os.makedirs(os.path.dirname(out_deck), exist_ok=True)
     lines = [
         f"# Auto-staged BSE deck by gw.downfold_run from {parent_abs}",
+        "# For dense fine-grid BSE (kgrid_fine) on this downfolded bundle:",
+        "#   1. Replace eqp_corrections with eqp_co_corrections (same eqp1.dat)",
+        "#   2. Add: kgrid_fine = <N1> <N2> <N3>   and   w_head_densify = srlr",
         f"[{section}]",
     ]
     for k, v in resolved.items():
