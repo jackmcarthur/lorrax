@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import configparser
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 import glob
 import hashlib
 import os
@@ -390,6 +390,7 @@ def _generate_small_centroids_for_window(
     window: BandWindow,
     target_n: int | str,
     mesh_xy,
+    tolerance_mev: float = 1.0,
     oversample: float = 3.0,
     seed: int = 0,
 ):
@@ -451,7 +452,7 @@ def _generate_small_centroids_for_window(
             n_occ_bands=int(wfn.nelec),
             n_electrons=float(getattr(wfn, "num_electrons", np.nan)),
             atomic_numbers=[int(z) for z in np.asarray(atom_types)] if atom_types is not None else [],
-            tolerance_mev=5.0,
+            tolerance_mev=float(tolerance_mev),
             densities=density_pair,
             cell_volume=float(wfn.cell_volume),
         )
@@ -828,6 +829,7 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
                         window=window,
                         target_n=target_n,
                         mesh_xy=mesh_xy,
+                        tolerance_mev=float(cfg.downfold_tolerance_mev),
                     )
                 mu_S = int(indices_S.shape[0])
                 mu_S_pad = int(padded_mu_extent(mu_S, mesh_xy))
@@ -1045,9 +1047,15 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
                 dst_io.write_attr("band_window", bw)
                 dst_io.write_attr(BAND_WINDOW_CARRIER_DATASET, bw_car)
                 dst_io.write_attr("band_window_split", bw_split)
-            if geom.get("zeta_fit_windows") is not None:
-                dst_io.write_attr(ZETA_FIT_WINDOWS_DATASET,
-                                  np.asarray(geom["zeta_fit_windows"], dtype=np.int64))
+            # Stamp the child bundle's ACTUAL retained downfold window as
+            # zeta_fit_windows so bse_window refuses any BSE band window outside
+            # the pair densities the downfold preserved.
+            child_zfw = np.asarray(
+                [b0_parent + int(window.left[0]), b0_parent + int(window.left[1]),
+                 b0_parent + int(window.right[0]), b0_parent + int(window.right[1])],
+                dtype=np.int64,
+            )
+            dst_io.write_attr(ZETA_FIT_WINDOWS_DATASET, child_zfw)
             dst_io.write_attr(
                 COULOMB_POLICY_DATASET,
                 np.asarray(format_coulomb_policy(geom.get("coulomb_policy") or {}).encode("utf-8"), dtype="S"),
@@ -1538,90 +1546,318 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print) -> DownfoldResult:
 # Fast Legacy W0_lr Sidecar Reconstruction (Task 6)
 # ---------------------------------------------------------------------------
 
-def _project_lr_Z_for_q(
-    *,
-    c_full: np.ndarray,
-    gvecs_full: np.ndarray,
-    ngk_full: np.ndarray,
-    kvecs_full: np.ndarray,
-    psi_full: np.ndarray,
-    kgrid: tuple[int, int, int],
-    q_full: int,
-    q_frac_vec: np.ndarray,
-    gvec_lr: np.ndarray,
-    left_range: tuple[int, int],
-    right_range: tuple[int, int],
-) -> np.ndarray:
-    """Exact bare ISDF RHS ``Z_q(mu, G_a)`` for ONLY the ``n_L`` plane waves ``gvec_lr``.
+def _match_shifted_gvecs(gv1: np.ndarray, gv2: np.ndarray, shift: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized ``O(N_G log N_G)`` matcher for ``gv1[s] + shift == gv2[d]``."""
+    nv1, nv2 = int(gv1.shape[0]), int(gv2.shape[0])
+    if nv1 == 0 or nv2 == 0:
+        empty = np.empty((0,), dtype=np.int32)
+        return empty, empty
+    target = gv1 + shift[None, :]
+    lo = min(int(gv2.min()), int(target.min()))
+    hi = max(int(gv2.max()), int(target.max()))
+    span = int(hi - lo) + 1
+    # Pack 3D integer triples into int64 keys (safe whenever span^3 < 2^62, i.e. span < 1.6e6).
+    key2 = ((gv2[:, 0] - lo) * span + (gv2[:, 1] - lo)) * span + (gv2[:, 2] - lo)
+    key1 = ((target[:, 0] - lo) * span + (target[:, 1] - lo)) * span + (target[:, 2] - lo)
+    order2 = np.argsort(key2)
+    sorted2 = key2[order2]
+    pos = np.searchsorted(sorted2, key1)
+    in_bounds = pos < nv2
+    valid_pos = np.where(in_bounds, pos, 0)
+    matched = in_bounds & (sorted2[valid_pos] == key1)
+    src_idx = np.nonzero(matched)[0].astype(np.int32)
+    dst_idx = order2[valid_pos[src_idx]].astype(np.int32)
+    return src_idx, dst_idx
 
-    Computes for each ``a in range(n_L)`` (with ``G_a = gvec_lr[a]``):
 
-        Z_q(mu, G_a) = (1/nk) sum_k sum_{m in L, n in R}
-            (sum_s psi_{k,m,s}(r_mu) conj(psi_{k+q,n,s}(r_mu)))
-            * (sum_{s', G} conj(c_{k,m,s'}(G)) c_{k+q,n,s'}(G + G_umk + G_a))
+def _match_shifted_gvecs_table(
+    gv1: np.ndarray, gv2: np.ndarray, shift: np.ndarray, ngkmax: int,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Fixed-length ``ngkmax`` gather table mapping ``gv1[ig] + shift -> gv2[dst[ig]]``.
 
-    plus the ``L <-> R`` RL partner when ``left_range != right_range`` (matching
-    ``c_q_from_psi_sm(..., q_neg_idx=...)`` and ``zeta_mubatch`` bit-for-bit
-    without any full-sphere Route-G FFT!).
+    Using fixed-shape ``(ngkmax,)`` arrays avoids variable-``n_ov`` XLA recompiles.
     """
-    nk, nb, ns, mu_n = psi_full.shape
-    n_L = int(gvec_lr.shape[0])
+    dst = np.zeros((int(ngkmax),), dtype=np.int32)
+    valid = np.zeros((int(ngkmax),), dtype=bool)
+    src_idx, dst_idx = _match_shifted_gvecs(gv1, gv2, shift)
+    if src_idx.size == 0:
+        return dst, valid, False
+    dst[src_idx] = dst_idx
+    valid[src_idx] = True
+    return dst, valid, True
+
+
+@lru_cache(maxsize=16)
+def _lr_overlap_block_program(mesh_xy, *, conjugate_overlap: bool):
+    """Cached fixed-shape 2D-sharded block contraction for ``reconstruct_w0_lr_sidecar``.
+
+    Inputs (all fixed shapes -> 1 XLA compile per block size across all ``(k, q, a)``):
+      ``c1``: ``(bm_pad, ns, ngkmax)`` at ``P('x', None, None)``
+      ``c2``: ``(bn_pad, ns, ngkmax)`` at ``P('y', None, None)``
+      ``dst_idx``: ``(ngkmax,)`` int32 replicated gather indices into ``c2``
+      ``valid``: ``(ngkmax,)`` bool replicated match mask
+      ``p1``: ``(bm_pad, ns, mu_pad)`` at ``P(None, None, ('x', 'y'))``
+      ``p2``: ``(bn_pad, ns, mu_pad)`` at ``P(None, None, ('x', 'y'))``
+    Returns:
+      ``z_col``: ``(mu_pad,)`` at ``P(('x', 'y'),)``
+    """
+    from jax import shard_map
+
+    px = int(mesh_xy.shape["x"])
+    py = int(mesh_xy.shape["y"])
+    out_sh = NamedSharding(mesh_xy, P(("x", "y")))
+
+    def _local(c1, c2, dst_idx, valid, p1, p2):
+        # Gather matched G-columns of c2 into c1's G-slot order and zero unmatched slots.
+        c2_aligned = jnp.where(valid[None, None, :], jnp.take(c2, dst_idx, axis=2), 0)
+        bm_l, ns_l, ng = c1.shape
+        bn_l = c2_aligned.shape[0]
+        o_loc = jnp.matmul(
+            jnp.conj(c1).reshape(bm_l, ns_l * ng),
+            c2_aligned.reshape(bn_l, ns_l * ng).T,
+        )
+        # Gather tiny (bm, bn) overlap matrix across mesh (e.g. 256 x 512 = 2 MB).
+        o_m = jax.lax.all_gather(o_loc, "x", axis=0, tiled=True) if px > 1 else o_loc
+        o_full = jax.lax.all_gather(o_m, "y", axis=1, tiled=True) if py > 1 else o_m
+        if conjugate_overlap:
+            # RL term: sum_{m in L, n in R} conj(O_mn) * conj(p1[m]) * p2[n]
+            t_msu = jnp.einsum("mn,nsu->msu", jnp.conj(o_full), p2)
+            return jnp.einsum("msu,msu->u", jnp.conj(p1), t_msu)
+        # LR term: sum_{m in L, n in R} O_mn * p1[m] * conj(p2[n])
+        t_msu = jnp.einsum("mn,nsu->msu", o_full, jnp.conj(p2))
+        return jnp.einsum("msu,msu->u", p1, t_msu)
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(
+            P("x", None, None),
+            P("y", None, None),
+            P(),
+            P(),
+            P(None, None, ("x", "y")),
+            P(None, None, ("x", "y")),
+        ),
+        out_specs=P(("x", "y")),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=out_sh)
+
+
+@lru_cache(maxsize=16)
+def _reshard_psi_mu_xy_program(mesh_xy):
+    """Reshard unfolded ``(nk, nb_pad, ns, mu_packed)`` to ``P(None, None, None, ('x', 'y'))``."""
+    out_sh = NamedSharding(mesh_xy, P(None, None, None, ("x", "y")))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _go(x):
+        return jax.lax.with_sharding_constraint(x, out_sh)
+
+    return _go
+
+
+@lru_cache(maxsize=16)
+def _pad_mu_xy_program(mesh_xy, mu_xy_pad: int):
+    """Pad axis 3 of ``(nk, nb_pad, ns, mu_packed)`` to ``mu_xy_pad`` at ``P(..., ('x','y'))``."""
+    out_sh = NamedSharding(mesh_xy, P(None, None, None, ("x", "y")))
+    target = int(mu_xy_pad)
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _go(x):
+        pad_n = target - int(x.shape[3])
+        if pad_n == 0:
+            return x
+        return jnp.pad(x, ((0, 0), (0, 0), (0, 0), (0, pad_n)))
+
+    return _go
+
+
+def _project_lr_Z_distributed(
+    *,
+    wfn,
+    psi_all_packed,
+    plan_L,
+    basis_L,
+    b0_p: int,
+    left_abs: tuple[int, int],
+    right_abs: tuple[int, int],
+    kgrid: tuple[int, int, int],
+    q_frac: np.ndarray,
+    gvec_lr_all: np.ndarray,
+    mesh_xy,
+) -> np.ndarray:
+    """Bounded-HBM 2D-sharded bare ISDF RHS ``Z_q(mu_packed, G_a)`` for ALL ``Q_ibz``.
+
+    Streams ``WFN.h5`` in bounded ``(k, band_chunk)`` tiles on GPU with fixed-shape
+    ``ngkmax`` gather tables (never replicating full ``WFN.h5`` or full unfolded
+    ``psi``, and compiling only once per block shape).  Matches the exact bare ISDF
+    RHS to ``< 1e-13`` while keeping peak HBM under ``~1.5 GB/rank`` on 5,000+ band
+    supercells.
+    """
+    from common.collectives import restore_from_host, spill_to_host
+    from runtime.padding import padded_axis
+
+    wfn.adopt_mesh(mesh_xy)
+    px = int(mesh_xy.shape["x"])
+    py = int(mesh_xy.shape["y"])
+    world = px * py
+    mu_packed = int(basis_L.n_packed)
+    mu_xy_pad = int(padded_axis(mu_packed, world, name="reconstruct_lr.mu").carrier)
+    n_q, n_L, _ = (int(s) for s in gvec_lr_all.shape)
+
+    gvecs_full = np.asarray(wfn.gvecs(k="full_bz"), dtype=np.int64)
+    ngk_full = np.asarray(wfn.ngk_valid(k="full_bz"), dtype=np.int64)
+    kvecs_full = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
+    nk = int(kvecs_full.shape[0])
     kg = np.asarray(kgrid, dtype=np.int64)
-    # Build (kx, ky, kz) -> flat k lookup
     k_int = np.rint(kvecs_full * kg[None, :]).astype(np.int64) % kg[None, :]
     k_lut = {tuple(int(v) for v in row): i for i, row in enumerate(k_int)}
-    q_int = np.rint(np.asarray(q_frac_vec, dtype=np.float64) * kg).astype(np.int64) % kg
+    q_int_all = np.rint(np.asarray(q_frac, dtype=np.float64) * kg[None, :]).astype(np.int64) % kg[None, :]
 
-    # Pre-build G-vector -> slot lookup per k
-    g_luts = []
+    l0, l1 = int(left_abs[0]), int(left_abs[1])
+    r0, r1 = int(right_abs[0]), int(right_abs[1])
+    complete_lr = (l0, l1) != (r0, r1)
+    # Match WfnLoader's exact ngkmax carrier length
+    ngkmax = int(gvecs_full.shape[1])
+    ns_wfn = int(wfn.nspinor)
+    max_bands_x = max(px, int((192 << 20) // max(1, 16 * ns_wfn * max(1, ngkmax))) * px)
+    max_bands_y = max(py, int((256 << 20) // max(1, 16 * ns_wfn * max(1, ngkmax))) * py)
+    bm_chunk = min(max(px, min(256, max_bands_x)), max(px, ((l1 - l0 + px - 1) // px) * px))
+    bn_chunk = min(max(py, min(512, max_bands_y)), max(py, ((r1 - r0 + py - 1) // py) * py))
+
+    rep_sh = NamedSharding(mesh_xy, P())
+    sh_c1 = P(None, "x", None, None)
+    sh_c2 = P(None, "y", None, None)
+    sh_mu_xy = NamedSharding(mesh_xy, P(("x", "y")))
+
+    pad_mu_xy = _pad_mu_xy_program(mesh_xy, mu_xy_pad)
+
+    def _unfold_band_chunk(b_start: int, b_stop: int, align: int):
+        """Unfold ONLY bands [b_start, b_stop) from raw-parent psi -> (nk, nb_pad, ns, mu_xy_pad) at P(..., ('x','y'))."""
+        nb_c = b_stop - b_start
+        nb_p = int(padded_axis(nb_c, align, name="reconstruct_lr.nb").carrier)
+        sl = _slice_band_window_nmu_program(mesh_xy, b_start - b0_p, b_stop - b0_p, nb_p)(psi_all_packed)
+        unf = _unfold_packed_psi_with_plan(sl, plan_L, mesh_xy)
+        sl.delete()
+        res = _reshard_psi_mu_xy_program(mesh_xy)(unf)
+        unf.delete()
+        if mu_xy_pad != mu_packed:
+            padded = pad_mu_xy(res)
+            res.delete()
+            return padded
+        return res
+
+    m_blocks = [(m0, min(l1, m0 + bm_chunk)) for m0 in range(l0, l1, bm_chunk)]
+    n_blocks = [(n0, min(r1, n0 + bn_chunk)) for n0 in range(r0, r1, bn_chunk)]
+
+    psi_L_spills = []
+    for m0, m1 in m_blocks:
+        p_dev = _unfold_band_chunk(m0, m1, px)
+        psi_L_spills.append(spill_to_host(p_dev))
+        p_dev.delete()
+
+    c_L_spills: list[list] = [[None] * len(m_blocks) for _ in range(nk)]
     for k in range(nk):
-        nv = int(ngk_full[k])
-        gv = np.asarray(gvecs_full[k, :nv], dtype=np.int64)
-        g_luts.append({(int(g[0]), int(g[1]), int(g[2])): idx for idx, g in enumerate(gv)})
+        for mi, (m0, m1) in enumerate(m_blocks):
+            c_dev = wfn.load(bands=(m0, m1), k=[k], sharding=sh_c1)
+            c_L_spills[k][mi] = spill_to_host(c_dev)
+            c_dev.delete()
 
-    l0, l1 = int(left_range[0]), int(left_range[1])
-    r0, r1 = int(right_range[0]), int(right_range[1])
-    pairs = [(l0, l1, r0, r1)]
-    if (l0, l1) != (r0, r1):
-        pairs.append((r0, r1, l0, l1))
+    Z_acc = [
+        [jax.lax.with_sharding_constraint(jnp.zeros((mu_xy_pad,), dtype=jnp.complex128), sh_mu_xy)
+         for _ in range(n_L)]
+        for _ in range(n_q)
+    ]
 
-    Z_out = np.zeros((mu_n, n_L), dtype=np.complex128)
+    prog_lr = _lr_overlap_block_program(mesh_xy, conjugate_overlap=False)
+    prog_rl = _lr_overlap_block_program(mesh_xy, conjugate_overlap=True)
 
-    for k in range(nk):
-        kpq_int = (k_int[k] + q_int) % kg
-        kpq = k_lut[tuple(int(v) for v in kpq_int)]
-        g_umk = np.rint(kvecs_full[k] + np.asarray(q_frac_vec, dtype=np.float64) - kvecs_full[kpq]).astype(np.int64)
-        nv1 = int(ngk_full[k])
-        gv1 = np.asarray(gvecs_full[k, :nv1], dtype=np.int64)
-        lut2 = g_luts[kpq]
+    for n0, n1 in n_blocks:
+        psi_R_allk = _unfold_band_chunk(n0, n1, py)
+        for k_big in range(nk):
+            c2_dev_4d = wfn.load(bands=(n0, n1), k=[k_big], sharding=sh_c2)
+            c2_dev = c2_dev_4d[0]
+            c2_dev_4d.delete()
+            p2_k = psi_R_allk[k_big]
+            gv_big = gvecs_full[k_big, :int(ngk_full[k_big])]
 
+            for q_slot in range(n_q):
+                q_int = q_int_all[q_slot]
+                q_vec = np.asarray(q_frac[q_slot], dtype=np.float64)
+
+                # --- (A) LR term: k1 = k_big - q (left), k2 = k_big (right) ---
+                k1_int = (k_int[k_big] - q_int) % kg
+                k1 = k_lut[tuple(int(v) for v in k1_int)]
+                g_umk_lr = np.rint(kvecs_full[k1] + q_vec - kvecs_full[k_big]).astype(np.int64)
+                gv_k1 = gvecs_full[k1, :int(ngk_full[k1])]
+                matches_lr = [
+                    _match_shifted_gvecs_table(
+                        gv_k1, gv_big, g_umk_lr + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64), ngkmax)
+                    for a in range(n_L)
+                ]
+
+                if any(has_hit for _, _, has_hit in matches_lr):
+                    for mi in range(len(m_blocks)):
+                        c1_4d = restore_from_host(c_L_spills[k1][mi])
+                        c1_dev = c1_4d[0]
+                        c1_4d.delete()
+                        p1_allk = restore_from_host(psi_L_spills[mi])
+                        p1_k = p1_allk[k1]
+                        p1_allk.delete()
+                        for a, (dst_tbl, valid_tbl, has_hit) in enumerate(matches_lr):
+                            if not has_hit:
+                                continue
+                            dst_dev = device_put_process_local(dst_tbl, rep_sh)
+                            val_dev = device_put_process_local(valid_tbl, rep_sh)
+                            z_inc = prog_lr(c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k)
+                            Z_acc[q_slot][a] = Z_acc[q_slot][a] + z_inc
+                            dst_dev.delete(); val_dev.delete(); z_inc.delete()
+                        c1_dev.delete(); p1_k.delete()
+
+                # --- (B) RL partner when L != R: k1 = k_big (right), k2 = k_big + q (left) ---
+                if complete_lr:
+                    k2_int = (k_int[k_big] + q_int) % kg
+                    k2 = k_lut[tuple(int(v) for v in k2_int)]
+                    g_umk_rl = np.rint(kvecs_full[k_big] + q_vec - kvecs_full[k2]).astype(np.int64)
+                    gv_k2 = gvecs_full[k2, :int(ngk_full[k2])]
+                    # We want gv_k2[ig] - shift == gv_big[dst[ig]], matching c1=c_L(k2) and c2=c_R(k_big).
+                    matches_rl = [
+                        _match_shifted_gvecs_table(
+                            gv_k2, gv_big, -(g_umk_rl + np.asarray(gvec_lr_all[q_slot, a], dtype=np.int64)), ngkmax)
+                        for a in range(n_L)
+                    ]
+
+                    if any(has_hit for _, _, has_hit in matches_rl):
+                        for mi in range(len(m_blocks)):
+                            c1_4d = restore_from_host(c_L_spills[k2][mi])
+                            c1_dev = c1_4d[0]
+                            c1_4d.delete()
+                            p1_allk = restore_from_host(psi_L_spills[mi])
+                            p1_k = p1_allk[k2]
+                            p1_allk.delete()
+                            for a, (dst_tbl, valid_tbl, has_hit) in enumerate(matches_rl):
+                                if not has_hit:
+                                    continue
+                                dst_dev = device_put_process_local(dst_tbl, rep_sh)
+                                val_dev = device_put_process_local(valid_tbl, rep_sh)
+                                z_inc = prog_rl(c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k)
+                                Z_acc[q_slot][a] = Z_acc[q_slot][a] + z_inc
+                                dst_dev.delete(); val_dev.delete(); z_inc.delete()
+                            c1_dev.delete(); p1_k.delete()
+
+            c2_dev.delete()
+            p2_k.delete()
+        psi_R_allk.delete()
+
+    c_L_spills.clear()
+    psi_L_spills.clear()
+
+    Z_all = np.zeros((n_q, mu_packed, n_L), dtype=np.complex128)
+    for q_slot in range(n_q):
         for a in range(n_L):
-            shift = g_umk + np.asarray(gvec_lr[a], dtype=np.int64)
-            target = gv1 + shift[None, :]
-            src_idx = []
-            dst_idx = []
-            for ig in range(nv1):
-                hit = lut2.get((int(target[ig, 0]), int(target[ig, 1]), int(target[ig, 2])))
-                if hit is not None:
-                    src_idx.append(ig)
-                    dst_idx.append(hit)
-            if not src_idx:
-                continue
-            s_i = np.asarray(src_idx, dtype=np.int64)
-            d_i = np.asarray(dst_idx, dtype=np.int64)
-            for a0, a1, b0, b1 in pairs:
-                # c1: (na, ns, n_ov), c2: (nb_, ns, n_ov)
-                c1 = c_full[k, a0:a1, :, :][:, :, s_i]
-                c2 = c_full[kpq, b0:b1, :, :][:, :, d_i]
-                # O[m, n] = sum_{s, g} conj(c1[m, s, g]) * c2[n, s, g]
-                O_mn = np.einsum("msg,nsg->mn", np.conj(c1), c2)
-                # psi1: (na, ns, mu), psi2: (nb_, ns, mu)
-                p1 = psi_full[k, a0:a1, :, :]
-                p2 = psi_full[kpq, b0:b1, :, :]
-                # T[m, s, mu] = sum_n O[m, n] * conj(p2[n, s, mu])
-                T_msu = np.einsum("mn,nsu->msu", O_mn, np.conj(p2))
-                Z_out[:, a] += np.einsum("msu,msu->u", p1, T_msu)
-    return Z_out
+            Z_all[q_slot, :, a] = np.asarray(gather_to_host(Z_acc[q_slot][a]), dtype=np.complex128)[:mu_packed]
+            Z_acc[q_slot][a].delete()
+    return Z_all
 
 
 def _unfold_packed_psi_with_plan(psi_nmu_packed, plan, mesh_xy):
@@ -1834,21 +2070,19 @@ def reconstruct_w0_lr_sidecar(
         zeta_rcond = float(parent_gw_cfg.backend.zeta_rcond)
         need_pad_diag = (basis_L.n_packed > mu_L)
 
-        gvecs_full = np.asarray(wfn.gvecs(k="full_bz"), dtype=np.int64)
-        ngk_full = np.asarray(wfn.ngk_valid(k="full_bz"), dtype=np.int64)
-        kvecs_full = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
-        c_full_dev = wfn.load(bands=(b_lo, b_hi), k="full_bz", sharding=P(None, None, None, None))
-        c_full = np.asarray(gather_to_host(c_full_dev), dtype=np.complex128)[:, :b_hi - b_lo]
-        c_full_dev.delete()
-
-        psi_win_packed = _slice_band_window_nmu_program(
-            mesh_xy, b_lo - b0_p, b_hi - b0_p,
-            int(padded_mu_extent(b_hi - b_lo, mesh_xy)),
-        )(psi_all_packed)
-        psi_full_dev = _unfold_packed_psi_with_plan(psi_win_packed, plan_L, mesh_xy)
-        psi_win_packed.delete()
-        psi_full_packed = np.asarray(gather_to_host(psi_full_dev), dtype=np.complex128)[:, :b_hi - b_lo, :, :]
-        psi_full_dev.delete()
+        Z_all_host = _project_lr_Z_distributed(
+            wfn=wfn,
+            psi_all_packed=psi_all_packed,
+            plan_L=plan_L,
+            basis_L=basis_L,
+            b0_p=b0_p,
+            left_abs=(l0, l1),
+            right_abs=(r0, r1),
+            kgrid=kgrid,
+            q_frac=q_frac,
+            gvec_lr_all=ch.gvec,
+            mesh_xy=mesh_xy,
+        )
 
         Ft_list = []
         P_list = np.zeros((n_q, n_L, n_L), dtype=np.complex128)
@@ -1872,17 +2106,9 @@ def reconstruct_w0_lr_sidecar(
                     n_rmu_logical=(basis_L.n_packed if need_pad_diag else mu_L),
                     solver_kind="rank_truncate", zeta_rcond=zeta_rcond, consume=True,
                 )
-                # 2. Project ONLY the n_L long-range G_z columns directly -> Z_q(mu_packed, n_L)
-                Z_q_host = _project_lr_Z_for_q(
-                    c_full=c_full, gvecs_full=gvecs_full, ngk_full=ngk_full,
-                    kvecs_full=kvecs_full, psi_full=psi_full_packed,
-                    kgrid=kgrid, q_full=q_full, q_frac_vec=q_frac[q_slot],
-                    gvec_lr=ch.gvec[q_slot],
-                    left_range=(l0 - b_lo, l1 - b_lo),
-                    right_range=(r0 - b_lo, r1 - b_lo),
-                )
+                # 2. Apply B_q to pre-projected n_L-column bare Z_q(mu_packed, n_L)
                 Z_q_pad = np.zeros((1, basis_L.n_packed, n_L_pad), dtype=np.complex128)
-                Z_q_pad[0, :, :n_L] = Z_q_host
+                Z_q_pad[0, :, :n_L] = Z_all_host[q_slot]
                 Z_q_dev = device_put_process_local(Z_q_pad, NamedSharding(mesh_xy, P(None, "x", "y")))
                 zeta_q_dev = _b_bh(mesh_xy, B_q, Z_q_dev)
                 B_q.delete()

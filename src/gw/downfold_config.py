@@ -68,6 +68,7 @@ DOWNFOLD_DEFAULTS = {
     # ---- conditioning ------------------------------------------------
     "downfold_rcond": DEFAULT_RCOND,
     "downfold_select_tol": None,
+    "downfold_tolerance_mev": 1.0,
 
     # ---- how it runs -------------------------------------------------
     "mode": "overlap",
@@ -334,6 +335,7 @@ class DownfoldConfig:
     bse_cond_bands: int | None = None
     memory_per_device_gb: float = 0.0
     write_bse_deck: bool = True
+    downfold_tolerance_mev: float = 1.0
 
     def resolve_window(self, n_occ: int, n_bands: int) -> BandWindow:
         """Resolve explicit or VBM-centered BSE window into an authenticated :class:`BandWindow`."""
@@ -579,6 +581,15 @@ class DownfoldConfig:
                 why="downfold_select_tol is relative to the largest initial Gram diagonal",
                 fix="set downfold_select_tol in (0, 1) or leave unset for sqrt(eps)",
             )
+        tol_mev = float(params.get("downfold_tolerance_mev", 1.0))
+        if not (1.0 <= tol_mev <= 10.0):
+            raise _gate(
+                "tolerance_range",
+                got=f"downfold_tolerance_mev={tol_mev!r}",
+                want="1.0 <= downfold_tolerance_mev <= 10.0 (meV; default 1.0)",
+                why="the ISDF count rule is calibrated on 1.0 to 10.0 meV",
+                fix="set downfold_tolerance_mev between 1.0 and 10.0 (e.g. 1.0 for 1 meV BSE target)",
+            )
         raw_refuse = str(params.get("residual_refuse_above") or "").strip()
         refuse_above = float(raw_refuse) if raw_refuse not in ("", "None") else None
         mem_gb = float(params.get("memory_per_device_gb") or 0.0)
@@ -638,6 +649,7 @@ class DownfoldConfig:
             bse_cond_bands=bse_nc,
             memory_per_device_gb=mem_gb,
             write_bse_deck=bool(params["write_bse_deck"]),
+            downfold_tolerance_mev=tol_mev,
         )
 
     # -- reporting ---------------------------------------------------------
@@ -661,6 +673,7 @@ class DownfoldConfig:
             f"  mu_small          {self.mu_small}",
             f"  downfold_rcond    {self.downfold_rcond:g}"
             f"  (kappa_cap = {1.0 / self.downfold_rcond:.3e})",
+            f"  tolerance_mev     {self.downfold_tolerance_mev:g} meV (count-rule auto target)",
             f"  select_tol        {tol}",
             f"  mode / plan       {self.mode} / {self.plan}",
             f"  report_residual   {self.report_residual}",

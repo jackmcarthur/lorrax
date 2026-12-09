@@ -373,7 +373,7 @@ def test_count_rule_for_windows_interior_bse_and_gw_preservation():
         n_electrons=26.0, atomic_numbers=[42, 16, 16], tolerance_mev=5.0,
     )
     bse_expected = count_rule(
-        L=16.0, B=16.0, n_atoms=3, n_occ=26.0,
+        L=16.0, B=16.0, n_atoms=3, n_occ=16.0,
         n_semicore=max(0.0, n_semi_ref - 2.0 * 9), tolerance_mev=5.0,
     )
     assert bse_rule.n_semicore == 0.0

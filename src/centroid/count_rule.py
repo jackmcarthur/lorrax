@@ -455,11 +455,15 @@ def count_rule_for_windows(*, left, right, nspinor: int, n_occ_bands: int,
         B = per * (r1 - r0)
     else:
         L, B = per * l1, per * r1
-    n_occ = per * int(n_occ_bands)
+    n_occ_full = per * int(n_occ_bands)
+    # In J_v = J_0 (B / N_occ)^p, N_occ is the left-window scale of a [0, N_occ) GW fit.
+    # For an interior BSE window [l0, l1) x [r0, r1) with L < N_occ_full, using the full
+    # occupied count pushes B/N_occ below 1 and artificially tightens J_v by ~5x.
+    n_occ = min(n_occ_full, L) if interior else n_occ_full
     species = None
     if n_semicore is None:
         electrons = (float(n_electrons) if math.isfinite(float(n_electrons))
-                     and float(n_electrons) > 0 else n_occ)
+                     and float(n_electrons) > 0 else n_occ_full)
         n_semicore, species = semicore_bands(electrons, atomic_numbers)
         if interior:
             # Deep semicore bands below the interior window floor do not enter

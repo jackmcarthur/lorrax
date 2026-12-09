@@ -319,6 +319,7 @@ choose each value.
 | `mu_small` | unset | Centroid count of the small basis, in points: positive integer, `auto` (interior count rule in `overlap` mode; eigenvalue rank ceiling in `cur` mode), or a band multiplier like `16x` in `overlap` mode. Optional when `centroids_file_small` is supplied. |
 | `downfold_rcond` | `1e-8` | Relative eigenvalue cut on the small basis's Gram, capping the pseudo-inverse amplification at 1/rcond (matches GW `zeta_rcond = 1e-8`). |
 | `downfold_select_tol` | unset (= √eps) | Stopping tolerance of pivoted Cholesky (`mode = cur`). It is a different knob from `downfold_rcond`. |
+| `downfold_tolerance_mev` | `1.0` | Target exchange/BSE tolerance in meV (`1.0`–`10.0`) passed to the interior ISDF count rule when `mode = overlap` generates fresh centroids with `mu_small = auto`. |
 | `mode` | `overlap` | `overlap` projects onto fresh BSE-window centroids (`centroids_file_small` or auto-generated orbit-closed centroids) without forming `S_LL`. `cur` selects an orbit-closed subset of the parent's centroids. |
 | `plan` | `auto` | `auto`/`distributed`: the one 1-`q` 2D-sharded plan; one device is its P = 1 case. `local` refuses. |
 | `report_residual` | `false` | When `true`, computes and prints the per-`q` Pythagorean error bar ε_W via 2D `panel_matmul` (requires 1-`q` `S_LL`). |
