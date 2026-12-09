@@ -886,7 +886,7 @@ def _report_band_extrapolation(
     log.info(format_spectral_report(plan, fit, states=states))
     _ext_details: list[tuple[str, str]] = [
         ("brackets", " / ".join(str(int(c)) for c in plan.counts)
-                     + f" ({estimator}, {plan.scheme})"),
+                     + f" ({estimator}, {plan.bracket_scheme})"),
     ]
     _beta = getattr(fit, "beta", None)
     _om = getattr(fit, "omega_ev", None)
