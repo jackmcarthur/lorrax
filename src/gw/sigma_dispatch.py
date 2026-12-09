@@ -1865,19 +1865,20 @@ def _compute_ppm_sigma(
     )
 
 
-def _spill_idle_screening_roles(W_by_role: dict, V_q) -> dict:
+def _spill_idle_screening_roles(
+    W_by_role: dict, V_q, *, spilled_out: dict | None = None,
+) -> dict:
     """Spill device-resident screening roles in ``W_by_role`` to host across Sigma_x/Hartree.
 
-    Returns ``{role: (is_qirr, array_id)}`` for every role spilled so
-    :func:`_restore_spilled_screening_roles` can restore them cleanly (sharing
-    a single round trip if two roles alias the same underlying array).  Never
+    Populates ``spilled_out`` (if given) incrementally so a ``finally:`` block
+    restores already-spilled roles even if an error occurs mid-loop.  Never
     spills ``V_q`` itself.
     """
     import dataclasses
     from common import collectives
 
     v_arr = getattr(V_q, "values", V_q)
-    spilled_roles: dict = {}
+    spilled_roles: dict = spilled_out if spilled_out is not None else {}
     spills_by_id: dict[int, object] = {}
     for role, val in list(W_by_role.items()):
         if isinstance(val, jax.Array):
@@ -1977,10 +1978,10 @@ def compute_sigma_xc(
         and bool(W_by_role)
     )
     _spilled_w: dict = {}
-    if _should_spill_w:
-        with timing.section("sigma.spill_w"):
-            _spilled_w = _spill_idle_screening_roles(W_by_role, V_q)
     try:
+        if _should_spill_w:
+            with timing.section("sigma.spill_w"):
+                _spill_idle_screening_roles(W_by_role, V_q, spilled_out=_spilled_w)
         (W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis) = _static_sigma_channels(
             Gij, V_q, W_by_role, bispinor_v_q_path, config, hartree_basis_rotation, mesh_xy, meta,
             mode, mu_bases, occupation_state, photon_response, print_fn, static_head_terms, wfns,

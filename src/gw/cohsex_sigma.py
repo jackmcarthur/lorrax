@@ -483,7 +483,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 if key not in static_nodes:
                     kernel = _get_sigma_kij_kernel(
                         mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
-                        face_shape=eff_face_shape, face_band_extent=band_extent,
+                        face_shape=eff_face_shape,
+                        face_band_extent=(nb_full if band_extent is None else band_extent),
                         k_unfold_plan=k_unfold_plan, q_wedge=interaction, static=True,
                         sum_layout=chosen_sum_layout)
                     if nb_fin is None:

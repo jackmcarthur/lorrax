@@ -1489,13 +1489,20 @@ def densify_w_srlr(
             im_gh, re_gh = 0.0, 0.0
         im_tot = im_sr + im_lr + im_gh
         re_scale = max(re_sr, re_lr, re_gh)
-        if im_tot > 0.0 and (re_scale == 0.0 or im_tot >= _REAL_W_R_DENSIFY_TOL * re_scale):
-            ratio = (im_tot / re_scale) if re_scale > 0.0 else float("inf")
+        non_real = (
+            (not np.isfinite(im_tot))
+            or (not np.isfinite(re_scale))
+            or (im_tot > 0.0 and (re_scale == 0.0 or im_tot >= _REAL_W_R_DENSIFY_TOL * re_scale))
+        )
+        if non_real:
+            ratio = (im_tot / re_scale) if (np.isfinite(re_scale) and re_scale > 0.0) else float("inf")
             log.warning(
                 "densify_w_srlr(real_output=True): non-real W_R detected "
                 "(max|Im|/max|Re|=%.3e >= %.1e); falling back to complex128",
                 ratio, _REAL_W_R_DENSIFY_TOL,
             )
+            if isinstance(W_fine, jax.Array) and not W_fine.is_deleted():
+                W_fine.delete()
             del W_fine
             densifier_c = make_w_densifier(
                 mesh_xy, w_spec, fine_grid, output="R", embedding=embedding, real_output=False)

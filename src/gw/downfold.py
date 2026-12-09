@@ -2006,7 +2006,8 @@ def transform_head_wings(
         return L_S, R_S
 
     T_h = np.asarray(gather_to_host(T_0), dtype=np.complex128)[0, :int(mu_S_logical), :int(mu_L_logical)]
-    T_pinv = np.linalg.pinv(T_h, rcond=float(rcond))
+    # Match distributed eigh(T T^H) threshold w > rcond * lam_max <=> sigma > sqrt(rcond) * sigma_max.
+    T_pinv = np.linalg.pinv(T_h, rcond=float(np.sqrt(float(rcond))))
     L_S = L_arr[:, :int(mu_L_logical)] @ T_pinv
     R_S = T_pinv.conj().T @ R_arr[:int(mu_L_logical), :]
     return L_S, R_S

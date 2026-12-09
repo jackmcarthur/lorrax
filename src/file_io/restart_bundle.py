@@ -2275,7 +2275,7 @@ def read_1q_face_sharded(
 
     face_bytes_per_rank = (mu_l * mu_l * int(dt.itemsize)) / max(world, 1)
     direct_ok = (face_bytes_per_rank <= float(strip_bytes)) or (world == 1)
-    if direct_ok or (mu_p % world != 0):
+    if direct_ok:
         return slab_io.read_slab(
             dataset_name,
             shape=(1, mu_p, mu_p),
@@ -2292,6 +2292,16 @@ def read_1q_face_sharded(
     denom = max(1, int(mu_p) * int(dt.itemsize) * max(1, (px + py - 1) // py))
     s_budget = max(1, int(strip_bytes) // denom)
     if ml < world:
+        if mu_p % world != 0:
+            return slab_io.read_slab(
+                dataset_name,
+                shape=(1, mu_p, mu_p),
+                valid_shape=(1, mu_l, mu_l),
+                offset=(q_idx, 0, 0),
+                dtype=dt,
+                mesh=mesh_xy,
+                partition_spec=P(None, "x", "y"),
+            )
         # Tiny matrix (mu_p < px * world): whole face fits in ONE P-aligned strip with zero x-gather.
         strip = slab_io.read_slab(
             dataset_name,
