@@ -1323,6 +1323,7 @@ def build_downfold_memory_plan(
     tile = _tile_bytes_default()
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
+        sp = float(p) ** 0.5
         m_ll = c128 * mu_l * mu_l / p
         m_sl = c128 * mu_s * mu_l / p
         m_ss = c128 * mu_s * mu_s / p
@@ -1343,15 +1344,24 @@ def build_downfold_memory_plan(
             s1 = psi_live + psi_s_chunk
             s1_lbl = "psi_win + fresh psi_S chunk/P"
 
-        # 2. 1-q Gram & transfer T_q = S_SS^+ S_SL (S_SS + S_SL + T_q + eigh(S_SS) + live psi).
-        s2 = m_ss + m_sl + m_sl + 3.0 * m_ss + psi_live
+        # 2. 1-q Gram & transfer T_q = S_SS^+ S_SL (S_SS + S_SL + T_q + eigh + SUMMA Gram panel).
+        gram_panel = min(tile, sp * m_sl)
+        s2 = m_ss + 2.0 * m_sl + 3.0 * m_ss + gram_panel + psi_live
         s2_lbl = "1-q S_SS + S_SL + T_q + eigh"
 
-        # 3. 1-q Congruence & I/O (A_L_q + 64 MiB strip + T_q + SUMMA temp + A_S_q + optional S_LL_q).
+        # 3. 1-q Congruence & I/O: panel_matmul(A_L, T_xy, transb='C') + panel_matmul(T_xy, tmp)
+        #    under cuda_lhs_jit holds live args (A_L + T_xy), an XLA/lhs working copy of A_L,
+        #    the tiled SUMMA A/B panels capped by TILE_BYTES (min(tile, sqrt(P)*m_ll/m_sl)),
+        #    the intermediate tmp (m_sl), output A_S (m_ss), 64 MiB SlabIO strip, and live psi.
+        #    Calibrated against Perlmutter P=4 (MoS2 4x4) and P=16 (MoS2 8x8) memtraces (within ~7%).
         io_strip = min(strip_bytes, m_ll)
-        summa_panel = min(tile, m_ll)
+        a_panel = min(tile, sp * m_ll)
+        b_panel = min(tile, sp * m_sl)
         res_extra = (2.0 * m_ll) if need_res else 0.0
-        s3 = m_ll + io_strip + m_sl + m_sl + m_ss + m_ss + summa_panel + psi_live + res_extra
+        s3 = (
+            2.0 * m_ll + a_panel + 2.0 * m_sl + b_panel + m_ss
+            + io_strip + psi_live + res_extra
+        )
         s3_lbl = (
             f"1-q A_L+S_LL+T_q+A_S ({nq} q)"
             if need_res

@@ -314,3 +314,65 @@ def test_downfold_cli_end_to_end_report_and_width(tmp_path, monkeypatch):
     assert "basis axes X x Y" in txt2
     assert "cur (orbit-closed CUR subset)" in txt2
     assert "LORRAX downfold COMPLETED" in txt2
+
+
+def test_build_downfold_memory_plan_calibrated_against_perlmutter_mos2():
+    """Calibrated downfold MEMORY PLAN matches measured Perlmutter P=4 and P=16 HBM peaks."""
+    # Measured Perlmutter CUDA peaks (GB/rank) from MoS2 4x4 (P=4) and 8x8 (P=16):
+    #   4x4 df_16x  (11280 -> 1024, P=4):  2.15 GB
+    #   4x4 df_1mev (11280 -> 5268, P=4):  3.43 GB
+    #   8x8 df_16x  (45120 -> 4096, P=16): 6.50 GB
+    #   8x8 df_24x  (45120 -> 6144, P=16): 6.83 GB
+    anchors = [
+        (11280, 1024, 64, 1400, (2, 2), 31.60e9, 2.15e9),
+        (11280, 5268, 64, 1400, (2, 2), 31.60e9, 3.43e9),
+        (45120, 4096, 256, 5057, (4, 4), 66.36e9, 6.50e9),
+        (45120, 6144, 256, 5057, (4, 4), 66.36e9, 6.83e9),
+    ]
+    for ml, ms, nbw, nbp, mesh_shape, budget, measured in anchors:
+        plan = mp.build_downfold_memory_plan(
+            mu_large=ml, mu_small=ms, nk_parent=5, nk_tot=9, nq_disk=5,
+            nb_window=nbw, nb_parent=nbp, nspinor=1,
+            mode="overlap", report_residual=False,
+            mesh_shape=mesh_shape, budget_bytes=budget,
+            limit_bytes=budget * 1.15, total_bytes=budget * 1.28,
+            backend="CUDA", linalg="auto",
+        )
+        rel_err = abs(plan.peak_bytes - measured) / measured
+        assert rel_err < 0.12, (
+            f"calibrated plan drift for ({ml}->{ms}, {mesh_shape}): "
+            f"pred={plan.peak_bytes/1e9:.2f} GB vs measured={measured/1e9:.2f} GB"
+        )
+
+
+def test_stage_bse_deck_overrides_band_window_and_emits_fine_grid_hint(tmp_path):
+    """stage_bse_deck overrides wider parent fine band counts and documents eqp_co_corrections."""
+    from gw.downfold import BandWindow
+    from gw.downfold_run import stage_bse_deck
+
+    parent_dir = tmp_path / "parent"
+    parent_dir.mkdir()
+    (parent_dir / "gw.in").write_text(
+        "[gw]\n"
+        "wfn_file = WFN.h5\n"
+        "number_val_bands_fine = 256\n"
+        "number_cond_bands_fine = 256\n"
+        "eqp_corrections = eqp1.dat\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "child"
+    cent_s = out_dir / "tmp" / "centroids_frac_1024_downfold.txt"
+    cent_s.parent.mkdir(parents=True)
+    cent_s.write_text("# centroids\n", encoding="utf-8")
+
+    staged = stage_bse_deck(
+        str(parent_dir / "gw.in"), str(out_dir), str(cent_s),
+        window=BandWindow(left=(704, 960), right=(704, 960)),
+        n_occ=832,
+    )
+    assert staged is not None
+    txt = Path(staged).read_text(encoding="utf-8")
+    assert "number_val_bands_fine = 128" in txt
+    assert "number_cond_bands_fine = 128" in txt
+    assert "eqp_co_corrections" in txt
+    assert "w_head_densify = srlr" in txt

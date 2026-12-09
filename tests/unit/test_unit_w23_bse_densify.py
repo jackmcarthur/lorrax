@@ -743,3 +743,85 @@ def test_xla_route_hoisted_r_parity_p4(ns, b, monkeypatch):
             device_put_process_local(W_R, sh.W),
         )
     np.testing.assert_allclose(np.asarray(gather_to_host(got)), WX_ref, atol=1e-14, rtol=1e-13)
+
+
+# ---------------------------------------------------------------------------
+# 7. Downfolded fine-grid Galerkin decoupling & semicore manifold isolation
+# ---------------------------------------------------------------------------
+
+
+def test_htransform_nodes_decouple_nodes_ignores_small_downfold_centroid_cap(tmp_path, monkeypatch):
+    """decouple_nodes=True sizes Galerkin nodes against the FFT grid, not the small child centroids."""
+    from bandstructure import fh_interp as fh
+
+    captured = {}
+
+    def _fake_budget(**kw):
+        captured.update(kw)
+        return SimpleNamespace(
+            n_nodes=40, floor=10.0, weyl_floor=10.0, material_fraction=0.5,
+        )
+
+    def _fake_kmeans(_wfn, _rho, n_nodes, _mesh_xy=None, **_kw):
+        return np.zeros((int(n_nodes), 3), dtype=np.int32)
+
+    monkeypatch.setattr(fh, "htransform_node_budget", _fake_budget)
+    monkeypatch.setattr(fh, "_orbit_kmeans_from_density", _fake_kmeans)
+
+    fake_wfn = SimpleNamespace(
+        nspinor=1,
+        nelec=8,
+        nbands=20,
+        energies=np.linspace(-2.0, 4.0, 20, dtype=np.float64)[None, :],
+        kpoints=np.zeros((1, 3), dtype=np.float64),
+        nat=4,
+        cell_volume=500.0,
+        fft_grid=(8, 8, 8),
+    )
+    small_centroids = np.arange(36, dtype=np.int32).reshape(12, 3) % 8
+    basis_p = str(tmp_path / "galerkin.h5")
+
+    # Coupled (default): max_nodes is clamped to len(centroids) == 12, returning centroids directly.
+    out_coupled = fh.htransform_nodes(
+        fake_wfn, small_centroids, (4, 16), wfn_path=str(tmp_path / "WFN.h5"),
+        basis_path=basis_p, log_fn=lambda *_a, **_k: None,
+        rho_window=np.ones((8, 8, 8), dtype=np.float64),
+        decouple_nodes=False,
+    )
+    assert captured["max_nodes"] == 12
+    assert out_coupled.shape == (12, 3)
+
+    # Decoupled (downfolded BSE): max_nodes opens to prod(fft_grid) == 512 and runs fresh selection.
+    captured.clear()
+    out_decoupled = fh.htransform_nodes(
+        fake_wfn, small_centroids, (4, 16), wfn_path=str(tmp_path / "WFN.h5"),
+        basis_path=basis_p, log_fn=lambda *_a, **_k: None,
+        rho_window=np.ones((8, 8, 8), dtype=np.float64),
+        decouple_nodes=True,
+    )
+    assert captured["max_nodes"] == 512
+    assert out_decoupled.shape == (40, 3)
+
+
+def test_find_gapped_lower_manifold_split_isolates_semicore_for_bse_densify():
+    """Verified >= 2 eV deep semicore gap isolates the upper valence manifold cleanly."""
+    from isdf.galerkin import find_gapped_lower_manifold_split
+
+    # 8 semicore bands around -35 eV, a >20 eV gap, then 16 upper valence bands [-6, 0] eV.
+    e_sc = np.linspace(-36.0, -34.0, 8)
+    e_val = np.linspace(-6.0, 0.0, 16)
+    e_cond = np.linspace(2.0, 6.0, 8)
+    energies_ev = np.concatenate([e_sc, e_val, e_cond])[None, :]
+    # Convert eV to Ry (find_gapped_lower_manifold_split expects Ry from WfnLoader.energies).
+    ry_to_ev = 13.605693122994
+    energies_ry = np.repeat(energies_ev / ry_to_ev, 3, axis=0)
+    occs = np.zeros_like(energies_ry)
+    occs[:, :24] = 2.0
+
+    # Requesting 12 valence bands (requested_b_min = 24 - 12 = 12) should split cleanly at b=8.
+    split = find_gapped_lower_manifold_split(
+        energies_ry, requested_b_min=12, nelec=24, occs=occs,
+    )
+    assert split.isolated is True
+    assert int(split.b_split) == 8
+    assert float(split.global_gap_ev) > 20.0
