@@ -2058,3 +2058,90 @@ def test_w24h_5_slice_1q_axis0_single_compile_and_ppm_sigma_guards_p4(monkeypatc
         )
         assert len(observed_dtypes) > 0
         assert all(dt == np.dtype(np.complex128) for _, dt in observed_dtypes)
+
+
+def test_w24i_invalid_static_reconstruction_deletes_om_q_no_leak_p4(monkeypatch):
+    """Regression test: _ppm_1q_reconstruct_invalid_static (donate_argnums=(1,)) must
+    explicitly delete om_q, b_q, val_q, and w_st_q so the f64 om_q slice is never left
+    alive in compute_sigma_c_ppm_omega_grid's frame when CPU pole masking skips the GPU
+    else-branch (which previously held +0.254 GB on 4x4 MoS2 and demoted Sigma_c from
+    'axis' to 'face' layout)."""
+    from common import collectives
+    from common.collectives import device_put_process_local
+    from ffi import fft as F
+    from gw import ppm_sigma
+    from gw.gw_config import ComputeMode, ScreeningDiagrams
+    from gw.minimax_screening import build_static_quadrature
+    from gw.ppm_sigma import compute_sigma_c_ppm_omega_grid
+    from gw.screening import compute_screening_model
+
+    mesh = _mesh4((2, 2))
+    pair = _build_symmetric_crystal_pair(mesh, trs_allowed=True, seed=24901)
+    fx = pair["ibz"]
+    wfns, meta, sym, V_q, cidx = fx["wfns"], fx["meta"], fx["sym"], fx["V_q"], fx["cidx"]
+    cfg = _make_gn_ppm_config(
+        fallback_omega=2.0, invalid_mode="static_limit", coarsen_extreme_tails=False,
+    )
+    omega_grid_ry = np.array([0.0, 0.25], dtype=np.float64)
+
+    with F.xla_reference():
+        quad, e_ref = build_static_quadrature(
+            wfns, cfg.minimax_config, print_fn=lambda *a, **k: None,
+        )
+        W_res = compute_screening_model(
+            ComputeMode.GN_PPM, wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
+            centroid_indices=cidx, config=cfg, meta=meta, mesh_xy=mesh,
+            run_dir="/tmp", label="w24i_res", material_class="insulator",
+            _force_host_staged=False, print_fn=lambda *a, **k: None,
+        )
+        ppm_res = _fit_ppm_resident(W_res, V_q, cfg, meta, mesh, trs_allowed=True)
+        # Force at least one invalid pole on q=0 so invalid_static reconstruction runs.
+        val_np = np.asarray(ppm_res.valid_mask_q, dtype=bool).copy()
+        val_np[0, 0, 0] = False
+        face = ppm_res.Omega_q.sharding
+        ppm_hs = dataclasses.replace(
+            ppm_res,
+            Wc0_q=None,
+            Omega_q=collectives.spill_to_q_host(ppm_res.Omega_q, delete=False),
+            B_q=collectives.spill_to_q_host(ppm_res.B_q, delete=False),
+            valid_mask_q=collectives.spill_to_q_host(device_put_process_local(val_np, face), delete=True),
+            B_odd_q=None,
+            host_staged=True,
+        )
+
+        # Spy on _ppm_1q_reconstruct_invalid_static inputs to assert om_q/b_q/val_q
+        # are ALL deleted before MemoryPoleSource is even constructed.
+        seen_inputs: list[jax.Array] = []
+        orig_rec = ppm_sigma._ppm_1q_reconstruct_invalid_static
+
+        def _spy_rec(om_q, b_q, val_q, fb_dev):
+            seen_inputs.extend([om_q, b_q, val_q])
+            return orig_rec(om_q, b_q, val_q, fb_dev)
+
+        monkeypatch.setattr(ppm_sigma, "_ppm_1q_reconstruct_invalid_static", _spy_rec)
+
+        from gw.mpa import sigma as _mpa_sigma
+        orig_mps = _mpa_sigma.MemoryPoleSource
+
+        class _CheckDeletedMPS(orig_mps):
+            def __init__(self, *a, **k):
+                assert len(seen_inputs) >= 3, "expected invalid-static reconstruction to run"
+                undeleted = [
+                    (i, tuple(arr.shape), str(arr.dtype))
+                    for i, arr in enumerate(seen_inputs)
+                    if isinstance(arr, jax.Array) and not arr.is_deleted()
+                ]
+                assert undeleted == [], (
+                    f"invalid-static reconstruction left undeleted device arrays before MemoryPoleSource: {undeleted}"
+                )
+                super().__init__(*a, **k)
+
+        monkeypatch.setattr(_mpa_sigma, "MemoryPoleSource", _CheckDeletedMPS)
+        compute_sigma_c_ppm_omega_grid(
+            wfns, ppm_hs, meta, mesh,
+            ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
+            ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
+            omega_grid_ry=omega_grid_ry, consume_ppm=True,
+            print_fn=lambda *a, **k: None,
+        )
+

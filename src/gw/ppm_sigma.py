@@ -1279,9 +1279,9 @@ def _ppm_1q_invalid_counts(om_q, val_q):
     return jnp.sum(raw, dtype=jnp.int64), jnp.sum(inv, dtype=jnp.int64)
 
 
-@partial(jax.jit, donate_argnums=(0, 1))
+@partial(jax.jit, donate_argnums=(1,))
 def _ppm_1q_reconstruct_invalid_static(om_q, b_q, val_q, fallback_omega):
-    """1-q ``where(invalid, (-2 / fallback) * B_q, 0)`` donating ``(om_q, b_q)``."""
+    """1-q ``where(invalid, (-2 / fallback) * B_q, 0)`` donating ``b_q`` (``om_q`` is f64, not aliased to c128)."""
     om_abs = jnp.maximum(jnp.real(om_q), 0.0).astype(jnp.float64)
     inv = (om_abs > 1.0e-14) & (~jnp.asarray(val_q, dtype=bool))
     scale = jnp.asarray(-2.0, dtype=jnp.float64) / jnp.asarray(fallback_omega, dtype=jnp.float64)
@@ -1943,12 +1943,15 @@ def compute_sigma_c_ppm_omega_grid(
                     if has_valid_mask else jnp.ones_like(om_q, dtype=bool)
                 )
                 w_st_q = _ppm_1q_reconstruct_invalid_static(om_q, b_q, val_q, fb_dev)
-                if isinstance(val_q, jax.Array) and not val_q.is_deleted():
-                    val_q.delete()
+                for _tmp in (om_q, b_q, val_q):
+                    if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
+                        _tmp.delete()
+                del om_q, b_q, val_q
                 q0_i = _coll.device_put_process_local(np.int32(q), rep0)
                 W_static_arr = _update_q_slice_fn(W_static_arr, w_st_q, q0_i)
                 if isinstance(w_st_q, jax.Array) and not w_st_q.is_deleted():
                     w_st_q.delete()
+                del w_st_q
             green_cache = {}
             try:
                 if plan.n_brackets > 1 and want_coh:

@@ -1963,6 +1963,8 @@ def compute_screening_host_staged(
                             W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
                             n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
                         )
+                        if isinstance(W0_q, jax.Array) and not W0_q.is_deleted():
+                            W0_q.delete()
                         W0_q = None
                         if isinstance(V_c, jax.Array) and not V_c.is_deleted():
                             V_c.delete()
