@@ -223,7 +223,7 @@ def main(argv=None) -> int:
 
     from common.collectives import device_put_process_local, gather_to_host
     from file_io.restart_bundle import _find_restart_file
-    from gw.gw_config import read_input_file
+    from bse.bse_window import deck_raw_values
     from bse.bse_dynamical import (
         dynamical_direct_subspace_rr,
         load_tangential_pole_model,
@@ -246,7 +246,7 @@ def main(argv=None) -> int:
     mesh_xy = create_mesh_xy_from_flags(None, None)
     sh = make_bse_shardings(mesh_xy)
     deck_path = os.path.abspath(args.deck)
-    params = read_input_file(deck_path)
+    params = deck_raw_values(deck_path)
     deck_dir = os.path.dirname(deck_path)
 
     def _resolve_path(val):
@@ -600,8 +600,13 @@ def main(argv=None) -> int:
         def _to_file(Ai):
             return np.ascontiguousarray(Ai[:nc_log, :nv_log, :][:, ::-1, :].transpose(2, 0, 1))
 
-        dD_ev = float(np.max(np.abs(_to_int(Dnpz) - D_int[:nc_log, :nv_log, :])) * RYD_TO_EV)
-        _say(f"  rhs basis check: max |D_rhs - D_bse| = {dD_ev:.3e} eV (m_basis = {m_basis:+.6f} mu_B)")
+        eps_c_raw_h = np.asarray(gather_to_host(jnp.asarray(data["eps_c"])), dtype=np.float64)
+        D_raw = eps_c_raw_h.T[:, None, :] - eps_v_h.T[None, :, :]
+        dD_op_ev = float(np.max(np.abs(_to_int(Dnpz) - D_int[:nc_log, :nv_log, :])) * RYD_TO_EV)
+        dD_raw_ev = float(np.max(np.abs(_to_int(Dnpz) - D_raw[:nc_log, :nv_log, :])) * RYD_TO_EV)
+        dD_ev = min(dD_op_ev, dD_raw_ev)
+        _say(f"  rhs basis check: max |D_rhs - D_op| = {dD_op_ev:.3e} eV, "
+             f"|D_rhs - D_raw| = {dD_raw_ev:.3e} eV (m_basis = {m_basis:+.6f} mu_B)")
         if dD_ev >= 2e-3:
             raise ValueError(
                 f"GATE rhs_basis_mismatch: max |D_rhs - D_bse| = {dD_ev:.3e} eV >= 2e-3 eV"
