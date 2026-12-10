@@ -202,8 +202,9 @@ def load_tangential_pole_model(
             mesh=mesh_xy,
             partition_spec=P(None, "x", None, "y"),
         )
-    b_irr = b_4d[:, :, 0, :]
-    b_4d.delete()
+    b_irr = b_4d[:, :, 0, :] * 1.0
+    if b_4d is not b_irr and not b_4d.is_deleted():
+        b_4d.delete()
 
     poles2_pad = np.ones((n_q_irr, k_pad), dtype=np.float64)
     if k_max > 0:
@@ -345,9 +346,11 @@ def synthesize_w_q_plus(pole_model: dict, weights_qk: np.ndarray, mesh_xy: Mesh)
         trs_rule="pair_transpose",
     )
     w_full = op.unfold(mesh_xy)
-    w_irr.delete()
     w_q = _q_to_kgrid_program(mesh_xy, kgrid)(w_full)
-    w_full.delete()
+    if w_full is not w_irr and not w_full.is_deleted():
+        w_full.delete()
+    if not w_irr.is_deleted():
+        w_irr.delete()
     return w_q
 
 
