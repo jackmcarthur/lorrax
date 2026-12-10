@@ -2683,10 +2683,54 @@ def finalize_screening_head(
             raise RuntimeError("MPA screening returned no finalized head samples")
         return final_head
     from .qsgw_head import finalize_iteration_head_samples
-    head_body = W_by_role if requests else None
-    final_head = finalize_iteration_head_samples(
-        head_response, wfn=wfn, meta=meta, config=config, mesh=mesh_xy,
-        requests=requests, W_by_role=head_body)
+    from common import collectives as _coll
+    from .w_isdf import _is_host_spill
+
+    temp_arrays = []
+    head_body = None
+    if requests:
+        gamma_rows = (
+            W_by_role.get("_gamma_rows") if isinstance(W_by_role, dict) else None
+        )
+        needs_stage = bool(gamma_rows) or any(
+            _is_host_spill(getattr(W_by_role.get(req.role), "values", W_by_role.get(req.role)))
+            for req in requests
+            if isinstance(W_by_role, dict) and req.role in W_by_role
+        )
+        if needs_stage:
+            head_body = {}
+            for req in requests:
+                if gamma_rows and req.role in gamma_rows and gamma_rows[req.role] is not None:
+                    g_row = gamma_rows[req.role]
+                    if isinstance(g_row, _coll.HostSpill):
+                        arr_1q = _coll.restore_from_host(g_row)
+                        temp_arrays.append(arr_1q)
+                        head_body[req.role] = arr_1q
+                    elif isinstance(g_row, _coll.QHostSpill):
+                        arr_1q = _coll.slice_host_spill(g_row, 0, 1)
+                        temp_arrays.append(arr_1q)
+                        head_body[req.role] = arr_1q
+                    else:
+                        head_body[req.role] = g_row
+                elif isinstance(W_by_role, dict) and req.role in W_by_role:
+                    w_val = W_by_role[req.role]
+                    inner = getattr(w_val, "values", w_val)
+                    if _is_host_spill(inner):
+                        arr_1q = _coll.slice_host_spill(inner, 0, 1)
+                        temp_arrays.append(arr_1q)
+                        head_body[req.role] = arr_1q
+                    else:
+                        head_body[req.role] = w_val
+        else:
+            head_body = W_by_role
+    try:
+        final_head = finalize_iteration_head_samples(
+            head_response, wfn=wfn, meta=meta, config=config, mesh=mesh_xy,
+            requests=requests, W_by_role=head_body)
+    finally:
+        for arr in temp_arrays:
+            if isinstance(arr, jax.Array) and not arr.is_deleted():
+                arr.delete()
     if head_body:
         log.debug("    head: folded q-linear wings through screened W_body(Gamma) "
                   "before the mini-BZ average")
@@ -2728,6 +2772,8 @@ def persist_static_w0_artifact(
         pw_kw["photon_response"] = photon_response
     if head_wings is not None:
         pw_kw["head_wings"] = head_wings
+    if isinstance(W_by_role, dict) and bool(W_by_role.get("_w0_flushed_to_disk", False)):
+        pw_kw["w0_already_written"] = True
     with timing.section("gw_jax.persist_w0"):
         persist_w0_and_head(W_static, **pw_kw)
 
@@ -3742,7 +3788,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                         + "; inactive velocity rotation=identity")
 
     def _screening(mpa_plan, iteration_head_response, *, producer=None,
-                   quad_override=None):
+                   quad_override=None, V_q_override=None, **extra_kw):
         """Call the driver-owned producer/reuse provider at one map seam."""
         extra_t = (dict(
             wfns_transverse=wfns_transverse_qp,
@@ -3755,10 +3801,12 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 if inputs.config.sc.head_update in ("dft_velocity", "parallel_transport")
                 else (None, inputs.wfns_dft, _fixed_dft_head_occupation_state(inputs), None)),
         ) if inputs.config.sigma.w_model == "tangential" and wfns_transverse_qp is not None else {})
+        extra_t.update(extra_kw)
         with timing.section("sc.w_response", announce=True, label="SC W response"):
             return invoke_screening_model(
                 inputs.screening_model_fn if producer is None else producer,
-                inputs.config.compute_mode, wfns_qp, inputs.V_q,
+                inputs.config.compute_mode, wfns_qp,
+                inputs.V_q if V_q_override is None else V_q_override,
                 quad=inputs.quad if quad_override is None else quad_override,
                 e_ref=inputs.e_ref, sym=inputs.sym,
                 centroid_indices=inputs.centroid_indices, config=inputs.config,
@@ -4022,6 +4070,17 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     # XLA cache hits on iteration ≥ 2 (same shapes, new values).
     # The pre-plan reuse call already returned this map's complete fit mapping.
     # A live producer runs here, after the current head response exists.
+    from .screening import (
+        driver_persists_w0,
+        screening_host_staging_plan_for_run,
+    )
+    _fresh_screening = (screening_reuse is None)
+    _keep_static_w = (
+        not inputs.config.compute_mode.is_pole_route
+        and driver_persists_w0(inputs.config.compute_mode, inputs.config)
+        and bool(getattr(inputs.config, "write_restart_tensors", True))
+    )
+    _v_for_sigma = inputs.V_q
     if screening_reuse is not None:
         W_by_role = screening_reuse
     elif elementwise_mpa and inputs.quad is None:
@@ -4040,7 +4099,49 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             mpa_plan, iteration_head_response,
             producer=_live_screening, quad_override=stored_ceiling)
     else:
-        W_by_role = _screening(mpa_plan, iteration_head_response)
+        _sc_host_plan = None
+        _sc_screen_extra = {}
+        _v_for_screen = inputs.V_q
+        if inputs.config.compute_mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM):
+            _cache = inputs.screening_seed_cache
+            _cached_v_host = _cache.get("_v_q_host") if _cache is not None else None
+            _sc_host_plan = screening_host_staging_plan_for_run(
+                inputs.config.compute_mode, inputs.config, inputs.meta, inputs.mesh_xy,
+                wfns=wfns_qp,
+                V_q=(_cached_v_host if _cached_v_host is not None else inputs.V_q),
+                sym=inputs.sym,
+                head_channel=getattr(inputs, "head_channel", None),
+            )
+            if _sc_host_plan.mode == "host_staged":
+                # Intermediate SC maps must not flush W0_qmunu to the restart file;
+                # run_sc_driver writes the single accepted final-map W0 at convergence.
+                if _sc_host_plan.disk_backed_w0:
+                    _sc_host_plan = replace(_sc_host_plan, disk_backed_w0=False)
+                if _cached_v_host is None:
+                    from common import collectives as _coll
+                    from symmetry_maps import QirrOperator
+                    from .w_isdf import _is_host_spill
+                    _v_op_in = QirrOperator.of(inputs.V_q)
+                    if _is_host_spill(_v_op_in.values):
+                        _cached_v_host = _v_op_in
+                    else:
+                        _cached_v_host = replace(
+                            _v_op_in,
+                            values=_coll.spill_to_q_host(
+                                _v_op_in.values, delete=(_cache is not None)),
+                        )
+                    if _cache is not None:
+                        _cache["_v_q_host"] = _cached_v_host
+                _v_for_screen = _cached_v_host
+                _v_for_sigma = _cached_v_host
+                _sc_screen_extra = dict(
+                    host_staging_plan=_sc_host_plan,
+                    release_v=False,
+                    release_w0=(not _keep_static_w),
+                )
+        W_by_role = _screening(
+            mpa_plan, iteration_head_response,
+            V_q_override=_v_for_screen, **_sc_screen_extra)
 
     if iteration_head_response is not None:
         iteration_head = finalize_screening_head(
@@ -4128,14 +4229,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
             sc_coarse_windows_ev=tuple(sc_support.windows) or None)
     from .ppm_pipeline import release_cusolvermp_workspace
     from .restart_q_storage import take_lr_channels, take_pre_unfold
-    from .screening import driver_persists_w0
     release_cusolvermp_workspace(inputs.mesh_xy)
-    _fresh_screening = (screening_reuse is None)
-    _keep_static_w = (
-        not inputs.config.compute_mode.is_pole_route
-        and driver_persists_w0(inputs.config.compute_mode, inputs.config)
-        and bool(getattr(inputs.config, "write_restart_tensors", True))
-    )
     if _fresh_screening and not _keep_static_w:
         take_pre_unfold("W0_qmunu")
         take_lr_channels()
@@ -4147,7 +4241,7 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         inputs.config.compute_mode,
         consume_screening=_consume_screening,
         occupation_state=metal_occ_state,
-        wfns=wfns_qp, V_q=inputs.V_q, W_by_role=W_by_role,
+        wfns=wfns_qp, V_q=_v_for_sigma, W_by_role=W_by_role,
         wfns_transverse=wfns_transverse_qp,
         bispinor_v_q_path=inputs.bispinor_v_q_path, mu_bases=inputs.mu_bases,
         # FULL-BZ E, for the same reason as hartree_basis_rotation above:
@@ -6930,18 +7024,32 @@ def run_sc_driver(
                     "tangential model on compute_mode = mpa); why: restart "
                     "persistence must not write head samples without their "
                     "matching W.")
+            _v_q_persist = (
+                inputs.screening_seed_cache.get("_v_q_host")
+                if inputs.screening_seed_cache is not None else None
+            )
             persist_static_w0_artifact(
                 config.compute_mode,
                 dict(static=screening.static_w, tangential=screening.tangential,
                      iteration_head=screening.iteration_head),
-                V_q, tensors_filename=tensors_filename,
+                V_q if _v_q_persist is None else _v_q_persist,
+                tensors_filename=tensors_filename,
                 head_resolver=head_resolver, iteration_head=screening.iteration_head,
                 head_source=(screening.iteration_head or head_resolver),
                 config=config, meta=meta, mesh_xy=mesh_xy, sym=sym,
                 centroid_indices=centroid_indices, material_class=material_class,
                 print_fn=print_fn)
     finally:
+        from common import collectives as _coll
         from .restart_q_storage import clear_bare_lr_channels
+        _sw_val = getattr(screening.static_w, "values", screening.static_w)
+        if isinstance(_sw_val, _coll.QHostSpill):
+            _coll.release_q_slice(_sw_val, 0, int(_sw_val.shape[0]))
+        if inputs.screening_seed_cache is not None:
+            _v_cached = inputs.screening_seed_cache.pop("_v_q_host", None)
+            _vc_val = getattr(_v_cached, "values", _v_cached)
+            if isinstance(_vc_val, _coll.QHostSpill):
+                _coll.release_q_slice(_vc_val, 0, int(_vc_val.shape[0]))
         take_pre_unfold("W0_qmunu")
         take_lr_channels()
         clear_bare_lr_channels()

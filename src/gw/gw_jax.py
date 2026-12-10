@@ -951,8 +951,18 @@ def _run_oneshot_screening(
         V_q, bispinor_v_q_path, centroid_indices, config, e_ref, green_parent_carrier,
         head_resolver, isdf, material_class, mesh_xy, meta, mode, oneshot_head_response,
         oneshot_mpa_plan, oneshot_occupation_state, print0, qp_solver, quad, report, sym,
-        tensors_filename, tmp_dir, wfn, wfns_screening, wfns_transverse, *, stages):
+        tensors_filename, tmp_dir, wfn, wfns_screening, wfns_transverse, *, stages,
+        do_screened: bool = True, wfns_sigma=None):
     """Produce the one-shot screening roles and packed response."""
+    (V_q, precomputed_sigma_x, host_staging_plan, release_v, release_w0,
+     cohsex_v_host_op) = _prepare_oneshot_host_staging(
+        V_q=V_q, bispinor_v_q_path=bispinor_v_q_path, config=config,
+        do_screened=do_screened, head_resolver=head_resolver, isdf=isdf,
+        mesh_xy=mesh_xy, meta=meta, mode=mode,
+        oneshot_occupation_state=oneshot_occupation_state,
+        qp_solver=qp_solver, sym=sym, tensors_filename=tensors_filename,
+        wfns_screening=wfns_screening, wfns_sigma=wfns_sigma,
+        wfns_transverse=wfns_transverse)
     photon_response = None
     if qp_solver is QPSolver.SELF_CONSISTENT:
         W_by_role = {}
@@ -960,6 +970,12 @@ def _run_oneshot_screening(
         from .sc_iteration import invoke_screening_model
 
         def _screen(**extra):
+            if host_staging_plan is not None and "host_staging_plan" not in extra:
+                extra["host_staging_plan"] = host_staging_plan
+            if release_v and "release_v" not in extra:
+                extra["release_v"] = True
+            if release_w0 and "release_w0" not in extra:
+                extra["release_w0"] = True
             return invoke_screening_model(
                 compute_screening_model, mode, wfns_screening, V_q,
                 quad=quad, e_ref=e_ref, sym=sym, centroid_indices=centroid_indices,
@@ -1019,21 +1035,30 @@ def _run_oneshot_screening(
         from .production_report import log_chi_rules
         log_chi_rules()
         stages.result(_screening_result(W_by_role, V_q, config, mode))
-    return (W_by_role, photon_response, green_parent_carrier, wfns_screening)
+    V_q = _finalize_oneshot_host_staging_v(
+        V_q, isdf, W_by_role, release_v=release_v, cohsex_v_host_op=cohsex_v_host_op)
+    return (V_q, precomputed_sigma_x, W_by_role, photon_response, green_parent_carrier, wfns_screening)
 
 
 def _n_q_of(V):
-	"""Leading (q) extent of V: a QirrOperator on the wedge, or a plain array."""
-	return int(np.shape(getattr(V, "values", V))[0])
+	"""Leading (q) extent of V: a QirrOperator on the wedge, a host spill, or a plain array."""
+	if V is None:
+		return 0
+	val = getattr(V, "values", V)
+	if hasattr(val, "shape") and len(val.shape) >= 1:
+		return int(val.shape[0])
+	return int(np.shape(val)[0])
 
 
 def _screening_roles(W_by_role, config, mode):
 	"""The screened W roles this run built, ``(role, omega_ry or None)``."""
+	if "ppm_prefitted" in W_by_role:
+		return [(r.role, r.omega_ry) for r in screening_requests_for(mode, config)]
 	requested = [(r.role, r.omega_ry) for r in screening_requests_for(mode, config)
 	             if r.role in W_by_role]
 	return requested or [(str(role), None) for role, value in W_by_role.items()
 	                     if not isinstance(value, (bool, type(None)))
-	                     and not str(role).startswith(("iteration_", "mpa_fit"))]
+	                     and not str(role).startswith(("iteration_", "mpa_fit", "_"))]
 
 
 def _log_screening_rows(W_by_role, V_q, config, mode, sym):
@@ -1062,10 +1087,11 @@ def _screening_result(W_by_role, V_q, config, mode):
 	roles = _screening_roles(W_by_role, config, mode)
 	if not roles:
 		return "screened response built"
+	nq = _n_q_of(V_q) if V_q is not None else _n_q_of(W_by_role.get("static"))
 	names = ["W(0)" if str(role) == "static" else
 	         ("W(i omega_p)" if omega is None or complex(omega).real == 0.0 else "W(omega_p)")
 	         if str(role) == "probe" else str(role) for role, omega in roles]
-	return f"W on {_n_q_of(V_q)} q: " + " and ".join(names)
+	return f"W on {nq} q: " + " and ".join(names)
 
 
 def _install_oneshot_head(
@@ -1130,6 +1156,12 @@ def _persist_screening(
                 static_solve_inputs=static_solve_inputs, print_fn=print0)
     finally:
         if qp_solver is not QPSolver.SELF_CONSISTENT:
+            if "ppm_prefitted" in W_by_role and "static" in W_by_role:
+                from common import collectives as _coll
+                _w0_val = getattr(W_by_role["static"], "values", W_by_role["static"])
+                if isinstance(_w0_val, _coll.QHostSpill):
+                    _coll.release_q_slice(_w0_val, 0, int(_w0_val.shape[0]))
+                W_by_role.pop("static", None)
             from .tangential_screening import release_coulomb_cache
             release_coulomb_cache()
             from .restart_q_storage import (
@@ -1220,7 +1252,7 @@ def _run_oneshot_sigma(
         V_q, W_by_role, band_slices, bispinor_v_q_path, config, enk_dft, head_resolver,
         input_dir, isdf, material_class, mesh_xy, meta, mode, oneshot_occupation_state,
         photon_response, print0, qp_solver, quad, static_head_terms, sym, wfn, wfns_sigma,
-        wfns_transverse, *, report=None, stages):
+        wfns_transverse, *, report=None, stages, precomputed_sigma_x=None):
     """Produce one-shot Sigma and release its consumed screening bodies."""
     _load_deps()
     gc.collect()   # drop ISDF-stage temporaries before the Σ build
@@ -1234,9 +1266,13 @@ def _run_oneshot_sigma(
         can_release_v = not observing_window_source()
 
         def _drop_v():
-            arr = getattr(V_q, "values", V_q)
-            if isinstance(arr, jax.Array) and not arr.is_deleted():
-                arr.delete()
+            if V_q is not None:
+                from common import collectives as _coll
+                arr = getattr(V_q, "values", V_q)
+                if isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+                elif isinstance(arr, _coll.QHostSpill):
+                    _coll.release_q_slice(arr, 0, int(arr.shape[0]))
             if hasattr(isdf, "V_qmunu"):
                 isdf.V_qmunu = None
 
@@ -1250,6 +1286,7 @@ def _run_oneshot_sigma(
                 sigma_result = compute_sigma_xc(
                     mode,
                     consume_screening=True,
+                    precomputed_sigma_x=precomputed_sigma_x,
                     wfns=wfns_sigma, V_q=V_q, W_by_role=W_by_role,
                     e_qp_ev=np.asarray(enk_dft, dtype=np.float64) * RYD_TO_EV,
                     static_head_terms=static_head_terms,
@@ -2182,6 +2219,87 @@ def _report_refused_run(report, _pre_main, _t_main, exc):
 		pass
 
 
+def _prepare_oneshot_host_staging(
+    *, V_q, bispinor_v_q_path, config, do_screened, head_resolver, isdf,
+    mesh_xy, meta, mode, oneshot_occupation_state, qp_solver, sym,
+    tensors_filename, wfns_screening, wfns_sigma, wfns_transverse,
+):
+    """Resolve one-shot automatic host staging, early bare Sigma_x, and COHSEX V_q spill."""
+    precomputed_sigma_x = None
+    host_staging_plan = None
+    release_v = False
+    release_w0 = False
+    cohsex_v_host_op = None
+    if (qp_solver is not QPSolver.SELF_CONSISTENT
+            and do_screened
+            and not uses_static_photon_response(config)):
+        from .screening import screening_host_staging_plan_for_run
+        host_staging_plan = screening_host_staging_plan_for_run(
+            mode, config, meta, mesh_xy,
+            wfns=wfns_screening, V_q=V_q, sym=sym,
+            head_channel=getattr(isdf, "head_channel", None),
+        )
+        if (host_staging_plan.mode == "host_staged"
+                and mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM)):
+            from .gw_output import restart_tensor_writes_enabled
+            from .ppm_pipeline import observing_window_source
+            from .sigma_dispatch import compute_bare_exchange_channel
+            bare_head = (
+                _compute_static_head(
+                    head_resolver, meta, do_screened,
+                    require_screened=False,
+                    occupation_state=oneshot_occupation_state,
+                )
+                if (config.do_G0 and not packed_photon_replaces_charge_sigma(config))
+                else None
+            )
+            precomputed_sigma_x = compute_bare_exchange_channel(
+                wfns_sigma, V_q, meta, mesh_xy,
+                config=config, mode=mode,
+                static_head_terms=bare_head,
+                wfns_transverse=wfns_transverse,
+                bispinor_v_q_path=bispinor_v_q_path,
+                mu_bases=isdf.mu_bases,
+                occupation_state=oneshot_occupation_state,
+            )
+            release_v = not observing_window_source()
+            will_persist_w0 = (
+                driver_persists_w0(mode, config)
+                and restart_tensor_writes_enabled(config, tensors_filename)
+                and os.path.exists(tensors_filename)
+            )
+            release_w0 = not will_persist_w0
+        elif (host_staging_plan.mode == "host_staged"
+              and mode is ComputeMode.COHSEX):
+            import dataclasses as _dc
+            from common import collectives as _coll
+            from symmetry_maps import QirrOperator as _QOp
+            v_op = _QOp.of(V_q)
+            cohsex_v_host_op = _dc.replace(
+                v_op, values=_coll.spill_to_q_host(v_op.values, delete=True))
+            V_q = cohsex_v_host_op
+            if hasattr(isdf, "V_qmunu"):
+                isdf.V_qmunu = None
+    return (V_q, precomputed_sigma_x, host_staging_plan, release_v, release_w0, cohsex_v_host_op)
+
+
+def _finalize_oneshot_host_staging_v(V_q, isdf, W_by_role, *, release_v, cohsex_v_host_op):
+    """Release consumed V_q or restore COHSEX V_q after host-staged one-shot screening."""
+    if release_v and "ppm_prefitted" in W_by_role:
+        if hasattr(isdf, "V_qmunu"):
+            isdf.V_qmunu = None
+        return None
+    if cohsex_v_host_op is not None:
+        import dataclasses as _dc
+        from common import collectives as _coll
+        V_q = _dc.replace(
+            cohsex_v_host_op,
+            values=_coll.restore_q_host_spill(cohsex_v_host_op.values, consume=True))
+        if hasattr(isdf, "V_qmunu"):
+            isdf.V_qmunu = V_q
+    return V_q
+
+
 def _run_gw_stages(args, _t_main, _pre_main, opened):
 	"""The GW stages from the opened report to the completion line."""
 	(
@@ -2225,11 +2343,12 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		    config, do_screened, input_dir, material_class, mesh_xy, meta, mode, print0, qp_solver,
 		    wfn, wfns, wfns_sigma, occupation_state=oneshot_occupation_state, stages=stages)
 		(
-		    W_by_role, photon_response, green_parent_carrier, wfns_screening) = _run_oneshot_screening(
+		    V_q, precomputed_sigma_x, W_by_role, photon_response, green_parent_carrier, wfns_screening) = _run_oneshot_screening(
 		    V_q, bispinor_v_q_path, centroid_indices, config, e_ref, green_parent_carrier,
 		    head_resolver, isdf, material_class, mesh_xy, meta, mode, oneshot_head_response,
 		    oneshot_mpa_plan, oneshot_occupation_state, print0, qp_solver, quad, report, sym,
-		    tensors_filename, tmp_dir, wfn, wfns_screening, wfns_transverse, stages=stages)
+		    tensors_filename, tmp_dir, wfn, wfns_screening, wfns_transverse, stages=stages,
+		    do_screened=do_screened, wfns_sigma=wfns_sigma)
 		_install_oneshot_head(
 		    W_by_role, config, head_resolver, mesh_xy, meta, mode, oneshot_head_requests,
 		    oneshot_head_response, wfn)
@@ -2252,7 +2371,8 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 		    V_q, W_by_role, band_slices, bispinor_v_q_path, config, enk_dft, head_resolver,
 		    input_dir, isdf, material_class, mesh_xy, meta, mode, oneshot_occupation_state,
 		    photon_response, print0, qp_solver, quad, static_head_terms, sym, wfn, wfns_sigma,
-		    wfns_transverse, report=report, stages=stages)
+		    wfns_transverse, report=report, stages=stages,
+		    precomputed_sigma_x=precomputed_sigma_x)
 		(
 		    enk_dft, final_static_head_terms, kin_ion, rotations_written, sc_result,
 		    sigma_result, sigma_total) = _solve_qp_stage(

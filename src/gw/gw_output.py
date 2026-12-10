@@ -463,6 +463,7 @@ def _stream_write_w0_slab(
     """
     import time
     import jax
+    from common import collectives as _coll
     from file_io.slab_io import SlabIO
     from file_io.tagged_arrays import (
         _log_restart_write,
@@ -496,9 +497,17 @@ def _stream_write_w0_slab(
                 f"{int(n_rmu_logical)}; refusing before W0 mutation.")
         W_src = qirr.capture.X_ibz
 
+    is_spill = isinstance(W_src, (_coll.HostSpill, _coll.QHostSpill))
+    if isinstance(W_src, _coll.QHostSpill):
+        w_dtype = np.dtype(W_src.dtype)
+    elif isinstance(W_src, _coll.HostSpill):
+        w_dtype = np.dtype(W_src.shards[0][1].dtype) if W_src.shards else np.dtype(np.complex128)
+    else:
+        w_dtype = np.dtype(W_src.dtype)
+
     basis = None if (mu_basis is None or mu_basis.is_identity) else mu_basis
     nq = int(W_src.shape[0])
-    ndim = int(W_src.ndim)
+    ndim = len(W_src.shape)
     if basis is not None:
         if ndim != 3 or int(W_src.shape[1]) != int(basis.n_packed) or int(W_src.shape[2]) != int(basis.n_packed):
             raise ValueError(
@@ -515,7 +524,7 @@ def _stream_write_w0_slab(
     mu_tag = padded_mu_axis(
         int(n_rmu_logical),
         mesh if mesh is not None else int(jax.device_count()))
-    if basis is None:
+    if basis is None and not is_spill:
         authenticate_axis(
             W_src, mu_tag, axis=-2,
             where=f"write_w0_qmunu_to_h5 dataset {name!r}")
@@ -532,24 +541,32 @@ def _stream_write_w0_slab(
 
     ranks = int(mesh.size) if mesh is not None else max(1, int(jax.device_count()))
     q_bytes_per_rank = (
-        int(padded_shape[-2]) * int(padded_shape[-1]) * int(np.dtype(W_src.dtype).itemsize)
+        int(padded_shape[-2]) * int(padded_shape[-1]) * int(w_dtype.itemsize)
     ) // max(1, ranks)
-    q_chunk = max(1, min(nq, int(chunk_bytes) // max(1, q_bytes_per_rank))) if nq > 0 else 1
+    if is_spill:
+        # Strictly 1-q streaming from HostSpill / QHostSpill (<= 1*M GPU peak).
+        q_chunk = 1
+    else:
+        q_chunk = max(1, min(nq, int(chunk_bytes) // max(1, q_bytes_per_rank))) if nq > 0 else 1
 
     with SlabIO(filename, mode="a", mesh=mesh) as io:
         _t0 = time.time()
-        io.create_dataset(name, shape=shape, dtype=W_src.dtype, attrs=shape_attrs)
-        if basis is None and q_chunk >= nq:
+        io.create_dataset(name, shape=shape, dtype=w_dtype, attrs=shape_attrs)
+        if not is_spill and basis is None and q_chunk >= nq:
             io.write_slab(name, W_src)
         else:
             for q0 in range(0, nq, q_chunk):
                 q1 = min(nq, q0 + q_chunk)
-                slab = W_src if (q0 == 0 and q1 == nq) else W_src[q0:q1]
-                owns_slab = isinstance(slab, jax.Array) and (q1 - q0 < nq) and (slab is not W_src)
+                if is_spill:
+                    slab = _coll.slice_host_spill(W_src, q0, q1)
+                    owns_slab = True
+                else:
+                    slab = W_src if (q0 == 0 and q1 == nq) else W_src[q0:q1]
+                    owns_slab = isinstance(slab, jax.Array) and (q1 - q0 < nq) and (slab is not W_src)
                 if basis is not None:
                     slab = basis.unpack_operator(slab, consume=owns_slab)
                     owns_slab = True
-                if q0 == 0 and basis is not None:
+                if q0 == 0 and (basis is not None or is_spill):
                     authenticate_axis(
                         slab, mu_tag, axis=-2,
                         where=f"write_w0_qmunu_to_h5 dataset {name!r}")
@@ -561,7 +578,7 @@ def _stream_write_w0_slab(
                 if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
                     slab.delete()
                 del slab
-        _log_restart_write(name, shape, W_src.dtype, time.time() - _t0)
+        _log_restart_write(name, shape, w_dtype, time.time() - _t0)
 
 
 def stamp_w0_route(tensors_filename: str, config) -> None:
@@ -716,6 +733,7 @@ def persist_w0_and_head(
     static_head_sample=None,
     photon_response=None,
     head_wings=None,
+    w0_already_written: bool = False,
     print_fn=print,
 ):
     """Persist W0_qmunu + q=0 head scalars to the ISDF restart file.
@@ -811,7 +829,10 @@ def persist_w0_and_head(
             W_q, produced_head = W_q
     _w0_q_count = None
     if W_q is not None:
-        _w_sh = tuple(int(d) for d in np.shape(getattr(W_q, "values", W_q)))
+        _w_val = getattr(W_q, "values", W_q)
+        _w_sh = tuple(int(d) for d in (
+            _w_val.shape if hasattr(_w_val, "shape") else np.shape(_w_val)
+        ))
         if len(_w_sh) >= 3:
             _w0_q_count = _w_sh[0]
     # ``full_zone``: a zero-argument restore of the whole q zone, called only
@@ -929,6 +950,7 @@ def persist_w0_and_head(
         # tables and no full-q W0 is formed here (TASTE 97); BSE unfolds on
         # load.  Only a file that stores the whole zone (a q axis that does
         # not reduce, or no wedge resolution) takes the unfold.
+        from common import collectives as _coll
         from .cohsex_sigma import interaction_operator
         W_op = None if W_q is None else interaction_operator(W_q)
         W_orig_values = None if W_op is None else W_op.values
@@ -943,20 +965,40 @@ def persist_w0_and_head(
         qirr = _qirr.with_capture(capture_meta)
         W_full = None
         unpack_basis = capture_basis
-        if not qirr.store_wedge:
-            W_full = full_zone() if W_op is None else W_op.unfold(mesh_xy)
-            unpack_basis = getattr(meta, "mu_basis", None)
-        del W_q, W_op
-        _stream_write_w0_slab(
-            tensors_filename, W_full,
-            n_rmu_logical=int(meta.n_rmu),
-            mesh=mesh_xy, mu_basis=unpack_basis, qirr=qirr, name="W0_qmunu")
-        if (not qirr.store_wedge and W_full is not None
-                and W_full is not W_orig_values):
-            import jax
-            if isinstance(W_full, jax.Array) and not W_full.is_deleted():
-                W_full.delete()
-        del W_full, W_orig_values
+        if not w0_already_written:
+            if not qirr.store_wedge:
+                if W_op is None:
+                    W_full = full_zone()
+                elif isinstance(W_op.values, (_coll.HostSpill, _coll.QHostSpill)):
+                    if W_op.is_whole_zone():
+                        W_full = W_op.values
+                    else:
+                        # Rare: forced full-zone write from a reduced wedge spill.
+                        W_dev_tmp = (
+                            _coll.restore_q_host_spill(W_op.values, consume=False)
+                            if isinstance(W_op.values, _coll.QHostSpill)
+                            else _coll.restore_from_host(W_op.values, consume=False)
+                        )
+                        import dataclasses as _dc
+                        W_full = _dc.replace(W_op, values=W_dev_tmp).unfold(mesh_xy)
+                        if W_full is not W_dev_tmp and not W_dev_tmp.is_deleted():
+                            W_dev_tmp.delete()
+                else:
+                    W_full = W_op.unfold(mesh_xy)
+                unpack_basis = getattr(meta, "mu_basis", None)
+            del W_q, W_op
+            _stream_write_w0_slab(
+                tensors_filename, W_full,
+                n_rmu_logical=int(meta.n_rmu),
+                mesh=mesh_xy, mu_basis=unpack_basis, qirr=qirr, name="W0_qmunu")
+            if (not qirr.store_wedge and W_full is not None
+                    and W_full is not W_orig_values):
+                import jax
+                if isinstance(W_full, jax.Array) and not W_full.is_deleted():
+                    W_full.delete()
+            del W_full, W_orig_values
+        else:
+            del W_q, W_op, W_orig_values
         # The static Dyson route's dressed long-range channels of this W0
         # (gw.lr_channels), read by the SR/LR densifier; none on other routes.
         from .restart_q_storage import take_lr_channels

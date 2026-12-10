@@ -4,7 +4,7 @@ _services.ensure_on_path()
 from distrib_la import mesh_key as _mesh_key
 import time
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 
 import jax
 import jax.numpy as jnp
@@ -1949,6 +1949,133 @@ def dyson_q_chunk(n: int, stack: int, ranks: int, budget: float | None = None,
     return max(1, min(stack, int(c)))
 
 
+def _is_host_spill(arr) -> bool:
+    """Whether ``arr`` is a host-staged :class:`HostSpill` or :class:`QHostSpill`."""
+    from common.collectives import HostSpill, QHostSpill
+    return isinstance(arr, (HostSpill, QHostSpill))
+
+
+def _slice_q_operand(arr, q0: int, width: int, mesh_xy: Mesh):
+    """Extract ``[q0 : q0 + width]`` along axis 0 from either a device array or host spill."""
+    if _is_host_spill(arr):
+        from common.collectives import slice_host_spill
+        return slice_host_spill(arr, q0, q0 + width)
+    return arr[q0:q0 + width]
+
+
+@lru_cache(maxsize=16)
+def _chunk_read_1q_fn(mesh_xy: Mesh):
+    nat = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+
+    @partial(jax.jit, out_shardings=nat)
+    def _read(W_all, q0):
+        return jax.lax.dynamic_slice_in_dim(W_all, q0, 1, axis=0)
+
+    return _read
+
+
+@lru_cache(maxsize=16)
+def _chunk_write_1q_fn(mesh_xy: Mesh):
+    nat = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+
+    @partial(jax.jit, donate_argnums=(0,), out_shardings=nat)
+    def _write(W_all, W_c, q0):
+        return jax.lax.dynamic_update_slice_in_dim(W_all, W_c, q0, axis=0)
+
+    return _write
+
+
+def _solve_local_host_staged(
+    V_flat,
+    chi_flat,
+    pref: jax.Array,
+    *,
+    mesh_xy: Mesh,
+    n_ext: int,
+    n_log: int,
+    on_q_solved=None,
+    out_host=None,
+    release_chi: bool = False,
+    write_output: bool = True,
+):
+    """1-q host-staged local Dyson solver (Tier 1 in-place GPU or Tier 2 host-to-host)."""
+    from common import collectives
+
+    nb = int(V_flat.shape[0])
+    nat = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+    rep0 = NamedSharding(mesh_xy, P())
+    solve_1q = _get_w_solve_fn(mesh_xy, 1, n_ext, n_log, mode="local")
+    chi_is_spill = _is_host_spill(chi_flat)
+    v_is_spill = _is_host_spill(V_flat)
+
+    if chi_is_spill:
+        out_spill = (
+            out_host if out_host is not None else
+            (collectives.allocate_q_host_spill(tuple(int(s) for s in V_flat.shape), np.complex128, nat)
+             if write_output else None)
+        )
+        for q0 in range(nb):
+            V_c = _slice_q_operand(V_flat, q0, 1, mesh_xy)
+            chi_c = collectives.slice_host_spill(chi_flat, q0, q0 + 1)
+            if release_chi and isinstance(chi_flat, collectives.QHostSpill):
+                collectives.release_q_slice(chi_flat, q0, q0 + 1)
+            W_c = solve_1q(V_c, chi_c, pref)
+            if v_is_spill and isinstance(V_c, jax.Array) and not V_c.is_deleted():
+                V_c.delete()
+            del V_c, chi_c
+            if on_q_solved is not None:
+                res = on_q_solved(q0, W_c)
+                if res is not None:
+                    if res is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                        W_c.delete()
+                    W_c = res
+            if write_output and out_spill is not None:
+                collectives.write_q_host_slice(out_spill, q0, W_c, delete=True)
+            else:
+                if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                    W_c.delete()
+            del W_c
+        return out_spill
+
+    # Tier 1: chi_flat lives on device and is updated 1-q in place (or consumed if write_output=False).
+    read_1q = _chunk_read_1q_fn(mesh_xy)
+    write_1q = _chunk_write_1q_fn(mesh_xy)
+    W_acc = chi_flat
+    for q0 in range(nb):
+        q0_i = device_put_process_local_cached(np.int32(q0), rep0)
+        V_c = _slice_q_operand(V_flat, q0, 1, mesh_xy)
+        chi_c = read_1q(W_acc, q0_i)
+        W_c = solve_1q(V_c, chi_c, pref)
+        if v_is_spill and isinstance(V_c, jax.Array) and not V_c.is_deleted():
+            V_c.delete()
+        del V_c, chi_c
+        if on_q_solved is not None:
+            res = on_q_solved(q0, W_c)
+            if write_output:
+                W_to_write = W_c if res is None else res
+                if W_to_write is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                    W_c.delete()
+                W_acc = write_1q(W_acc, W_to_write, q0_i)
+                if isinstance(W_to_write, jax.Array) and not W_to_write.is_deleted():
+                    W_to_write.delete()
+            else:
+                if res is not None and res is not W_c and isinstance(res, jax.Array) and not res.is_deleted():
+                    res.delete()
+                if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                    W_c.delete()
+        else:
+            if write_output:
+                W_acc = write_1q(W_acc, W_c, q0_i)
+            if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                W_c.delete()
+        del W_c
+    if not write_output:
+        if isinstance(W_acc, jax.Array) and not W_acc.is_deleted():
+            W_acc.delete()
+        return None
+    return W_acc
+
+
 def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                     mode: str, distrib_la_batched_route: str = "auto",
                     room: int | None = None, q_chunk: int | None = None):
@@ -2070,6 +2197,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         return _ab_from_slices(V_flat, chi_flat, pref, int(V_flat.shape[0]))
 
     chunk_prep_cache: dict = {}
+    chunk_prep_vslice_cache: dict = {}
     chunk_write_cache: dict = {}
 
     def _chunk_prep(width: int):
@@ -2082,6 +2210,30 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 return _ab_from_slices(V_c, chi_c, pref, width)
             fn = chunk_prep_cache[width] = _prep
         return fn
+
+    def _chunk_prep_vslice(width: int):
+        fn = chunk_prep_vslice_cache.get(width)
+        if fn is None:
+            @partial(jax.jit, donate_argnums=(0,), out_shardings=(nat, nat))
+            def _prep(V_c, W_all, pref, q0):
+                chi_c = jax.lax.dynamic_slice_in_dim(W_all, q0, width, axis=0)
+                V_m = _mask_face(V_c)
+                chi_m = _mask_face(pref * chi_c)
+                panel_cap = max(tile_bytes, min(int(width) * tile_bytes, 256 << 20))
+                prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
+                # V_c is a freshly restored host slice donated into this program:
+                # when unpadded (n_log == n_ext), V_m aliases V_c directly with zero copy.
+                return _identity_minus(prod), V_m
+            fn = chunk_prep_vslice_cache[width] = _prep
+        return fn
+
+    @partial(jax.jit, donate_argnums=(0, 1), out_shardings=(nat, nat))
+    def _ab_1q_donate(V_c, chi_c, pref):
+        V_m = _mask_face(V_c)
+        chi_m = _mask_face(pref * chi_c)
+        panel_cap = max(tile_bytes, min(tile_bytes, 256 << 20))
+        prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
+        return _identity_minus(prod), V_m
 
     def _chunk_write(width: int):
         fn = chunk_write_cache.get(width)
@@ -2127,9 +2279,18 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
             p.chunk_room(n_ext, n_ext, None)
             raise
 
-    def _solve_dist(V_flat: jax.Array, chi_flat: jax.Array, pref: jax.Array) -> jax.Array:
+    def _solve_dist(V_flat, chi_flat, pref: jax.Array, *,
+                    on_q_solved=None, out_host=None,
+                    release_chi: bool = False, write_output: bool = True):
+        from common import collectives
+
         nb = int(V_flat.shape[0])
-        if qc_key is not None:
+        v_spilled = _is_host_spill(V_flat)
+        chi_spilled = _is_host_spill(chi_flat)
+        host_staged = v_spilled or chi_spilled or (on_q_solved is not None)
+        if host_staged:
+            eff_qc = 1
+        elif qc_key is not None:
             eff_qc = min(nb, qc_key)
         elif room_key is not None:
             eff_qc = dyson_q_chunk(n_ext, nb, px * py, allocator_room=room_key)
@@ -2138,27 +2299,87 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         posted = _post_dyson_chunk_room(eff_qc)
         out_arr = None
         try:
-            if eff_qc >= nb:
+            if not host_staged and eff_qc >= nb:
                 A, B = _prepare_ab(V_flat, chi_flat, pref)
                 out_arr = p.batched(A, B)
                 return out_arr
-            # q-chunked distributed Dyson: materialize only eff_qc parents in (A, B)
-            # plus C++ 1-q transpose scratch (d_A_col, d_B_col) and update chi_flat in place.
+            if chi_spilled:
+                # Tier 2: both V and chi0 are host-staged; solve strictly 1-q at a time.
+                out_spill = (
+                    out_host if out_host is not None else
+                    (collectives.allocate_q_host_spill(
+                        tuple(int(s) for s in V_flat.shape), np.complex128, nat)
+                     if write_output else None)
+                )
+                for q0 in range(nb):
+                    V_c = (collectives.slice_host_spill(V_flat, q0, q0 + 1)
+                           if v_spilled else jnp.copy(V_flat[q0:q0 + 1]))
+                    chi_c = collectives.slice_host_spill(chi_flat, q0, q0 + 1)
+                    if release_chi and isinstance(chi_flat, collectives.QHostSpill):
+                        collectives.release_q_slice(chi_flat, q0, q0 + 1)
+                    A_c, B_c = _ab_1q_donate(V_c, chi_c, pref)
+                    del V_c, chi_c
+                    W_c = p.batched(A_c, B_c)
+                    del A_c, B_c
+                    if on_q_solved is not None:
+                        res = on_q_solved(q0, W_c)
+                        if res is not None:
+                            if res is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                                W_c.delete()
+                            W_c = res
+                    if write_output and out_spill is not None:
+                        collectives.write_q_host_slice(out_spill, q0, W_c, delete=True)
+                    else:
+                        if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                            W_c.delete()
+                    del W_c
+                out_arr = out_spill
+                return out_arr
+            # Tier 1 or resident q-chunked distributed Dyson: materialize only eff_qc parents
+            # in (A, B) plus C++ 1-q transpose scratch (d_A_col, d_B_col) and update chi_flat in place.
             W_acc = chi_flat
             rep0 = NamedSharding(mesh_xy, P())
             for q0 in range(0, nb, eff_qc):
                 w = min(eff_qc, nb - q0)
                 q0_i = device_put_process_local_cached(np.int32(q0), rep0)
-                A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
+                if v_spilled:
+                    V_c = collectives.slice_host_spill(V_flat, q0, q0 + w)
+                    A_c, B_c = _chunk_prep_vslice(w)(V_c, W_acc, pref, q0_i)
+                    del V_c
+                else:
+                    A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
                 W_c = p.batched(A_c, B_c)
                 del A_c, B_c
-                W_acc = _chunk_write(w)(W_acc, W_c, q0_i)
+                if on_q_solved is not None:
+                    res = on_q_solved(q0, W_c)
+                    if write_output:
+                        W_to_write = W_c if res is None else res
+                        if W_to_write is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                            W_c.delete()
+                        W_acc = _chunk_write(w)(W_acc, W_to_write, q0_i)
+                        if isinstance(W_to_write, jax.Array) and not W_to_write.is_deleted():
+                            W_to_write.delete()
+                    else:
+                        if res is not None and res is not W_c and isinstance(res, jax.Array) and not res.is_deleted():
+                            res.delete()
+                        if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                            W_c.delete()
+                else:
+                    if write_output:
+                        W_acc = _chunk_write(w)(W_acc, W_c, q0_i)
+                    if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                        W_c.delete()
                 del W_c
+            if not write_output:
+                if isinstance(W_acc, jax.Array) and not W_acc.is_deleted():
+                    W_acc.delete()
+                out_arr = None
+                return None
             out_arr = W_acc
             return out_arr
         finally:
             if posted:
-                if out_arr is not None and not isinstance(out_arr, jax.core.Tracer):
+                if isinstance(out_arr, jax.Array) and not isinstance(out_arr, jax.core.Tracer) and not out_arr.is_deleted():
                     jax.block_until_ready(out_arr)
                 p.chunk_room(n_ext, n_ext, None)
 
@@ -2223,37 +2444,43 @@ def _w_solve_pref_scalar(meta) -> float:
         * float(nspinor_wfnfile))
 
 
-def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *, q_chunk=None):
+def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
+                       q_chunk=None, host_staged_tier: int = 0):
     """``(local, distributed)`` :class:`lxkit.memory.Price` of the W Dyson solve of
     ``stack`` q parents at side ``n`` on ``ranks`` devices (:func:`_dyson_route`'s
     admission, and ``gw.stage_inventory``'s).  ``contexts``: the providers'
     contexts the distributed route opens (``lxkit.memory.contexts()``);
     ``lu_workspace``: its provider's solve workspace outside XLA
     (:func:`dyson_lu_workspace`); ``q_chunk``: the distributed route's q-chunk
-    width (default ``stack``, full batch; ``< stack`` from :func:`dyson_q_chunk`).
+    width (default ``stack``, full batch; ``< stack`` from :func:`dyson_q_chunk`);
+    ``host_staged_tier``: ``0`` resident (both V and chi0 on GPU), ``1`` V on host
+    (chi0->W in place 1-q), ``2`` both V and chi0 on host (1-q solve).
 
     Local stages in rounds of at most ``P`` parents (1 whole matrix/rank/round =
     ``5·16·n²`` beside the face stacks).  Distributed peaks at the larger of its
-    two phases: resident ``V + W_acc`` (``2·stack`` tiles) plus ``A, B`` for
-    ``q_chunk`` parents and one 1-q transpose scratch pair ``d_A_col, d_B_col``
-    (``2·q_chunk + 2`` tiles, totaling ``2·stack + 2·q_chunk + 2`` tiles) beside
-    the vendor workspace, or the A-build phase
-    (``(2·stack + q_chunk + 6·qb)`` tiles)."""
+    two phases: resident faces (``2·stack``, ``stack``, or ``0`` tiles for tiers
+    0/1/2) plus ``A, B`` for ``q_chunk`` parents and one 1-q transpose scratch
+    pair ``d_A_col, d_B_col`` (``2·q_chunk + 2`` tiles) beside the vendor
+    workspace, or the A-build phase."""
     from lxkit import memory
     n2 = 16.0 * n * n
     stack = int(stack)
+    tier = int(host_staged_tier)
+    live_stack = 2 * stack if tier == 0 else (stack if tier == 1 else 0)
+    local_spread = (3 * stack if tier == 0 else (stack + 2 if tier == 1 else 3)) * n2
     local_price = memory.Price(operands=memory.Term(
-        spread=3 * stack * n2, grid=lambda p: 5 * n2,
+        spread=local_spread, grid=lambda p: 5 * n2,
         source="V, chi, W faces + 1-round whole parent (3) + one LU pair (2)"), ranks=ranks)
     tile = n2 / int(ranks)
-    qc = stack if q_chunk is None else max(1, min(stack, int(q_chunk)))
+    qc = (1 if tier > 0 else (stack if q_chunk is None else max(1, min(stack, int(q_chunk)))))
     qb = max(1, min(qc, (128 << 20) // max(1, int(tile))))
     ws = lu_workspace or memory.Term()
-    lu_tiles = 2 * stack + 2 * qc + 2
-    build_over = max(0.0, (2 * stack + qc + 6 * qb) * tile - lu_tiles * tile - ws.at(int(ranks)))
+    lu_tiles = live_stack + 2 * qc + 2
+    build_over = max(0.0, (live_stack + qc + 6 * qb) * tile - lu_tiles * tile - ws.at(int(ranks)))
     mesh_price = memory.Price(operands=memory.Term(
         spread=lu_tiles * n2,
-        source=(f"V, chi faces + A, B for q_chunk={qc}/{stack} + 1-q transpose scratch ({lu_tiles} tiles)")),
+        source=(f"V, chi faces (tier {tier}) + A, B for q_chunk={qc}/{stack} "
+                f"+ 1-q transpose scratch ({lu_tiles} tiles)")),
         xla=memory.Term(build_over, source=f"A-build q block ({qb} q, 6 tiles a q) beyond the LU"),
         vendor=ws, outside=contexts, ranks=ranks)
     return local_price, mesh_price
@@ -2282,27 +2509,32 @@ def dyson_contexts(platform="CUDA"):
     return memory.contexts(layouts=2 if platform == "CUDA" else 1)
 
 
-def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *, q_chunk=None):
+def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *,
+               q_chunk=None, host_staged_tier: int = 0):
     """The distributed W Dyson plan's room per rank beside what its solve holds and its provider
     contexts (``contexts`` bytes), capped by the allocator's current room: what its solve plan
     gets as ``budget_bytes`` (the size route's cap, and the room cuSOLVERMp's one tile per rank
     must fit, ``distrib_la._cusolvermp.lu_one_tile``), so the admission prices the layout it runs.
-    The solve holds V, χ and ``(A, B)`` for ``q_chunk`` parents plus one 1-q transpose pair
-    (:func:`dyson_route_prices`); ``lu_one_tile`` prices that 1-q transposed pair itself, so the
-    room leaves out ``2·stack + 2·q_chunk`` faces (``4·stack`` when unchunked)."""
-    qc = (dyson_q_chunk(n, stack, ranks, budget, contexts=contexts, allocator_room=allocator_room)
-          if q_chunk is None else max(1, min(int(stack), int(q_chunk))))
-    faces = 16.0 * n * n * (2 * int(stack) + 2 * qc) / int(ranks)
+    The solve holds live faces (``2·stack``, ``stack``, or ``0`` for tiers 0/1/2) and ``(A, B)``
+    for ``q_chunk`` parents plus one 1-q transpose pair (:func:`dyson_route_prices`);
+    ``lu_one_tile`` prices that 1-q transposed pair itself, so the room leaves out
+    ``live_stack + 2·q_chunk`` faces."""
+    tier = int(host_staged_tier)
+    qc = (1 if tier > 0 else
+          (dyson_q_chunk(n, stack, ranks, budget, contexts=contexts, allocator_room=allocator_room)
+           if q_chunk is None else max(1, min(int(stack), int(q_chunk)))))
+    live_stack = 2 * int(stack) if tier == 0 else (int(stack) if tier == 1 else 0)
+    faces = 16.0 * n * n * (live_stack + 2 * qc) / int(ranks)
     room = max(0, int(budget - faces - float(contexts)))
     if allocator_room is None:
         return room
-    # allocator_room is measured while V and chi are already live, before (A, B)
+    # allocator_room is measured while live faces are already on device, before (A, B)
     # for qc parents are allocated (lu_one_tile prices the 1-q transpose pair itself).
     work_faces = 16.0 * n * n * (2 * qc) / int(ranks)
     return min(room, max(0, int(allocator_room - work_faces)))
 
 
-def _dyson_route_plan(dyson, n, stack, mesh_xy):
+def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0):
     """``("local" | "distributed", room, q_chunk)``: shared planner for :func:`_dyson_route`
     and :func:`_resolve_w_solve_fn` so admission and execution always use the same
     ``dyson_budget``, ``contexts``, ``memory.room()`` snapshot, and ``q_chunk``."""
@@ -2310,7 +2542,8 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy):
     from distrib_la import mesh_platform
     from lxkit import memory
     ranks = int(mesh_xy.size)
-    site = f"W Dyson {int(stack)} x {int(n)}^2"
+    tier = int(host_staged_tier)
+    site = f"W Dyson {int(stack)} x {int(n)}^2" + (f" (host-staged T{tier})" if tier > 0 else "")
     budget = device_budget_bytes()
     if ranks <= 1:
         return ("distributed", None, None) if dyson == "distributed" else ("local", None, None)
@@ -2322,8 +2555,11 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy):
         platform == "CUDA" and contexts.fixed == 0.0) else 0.0
     dyson_budget = max(0.0, budget - sec_ctx)
     alloc_room = memory.room()
-    qc = dyson_q_chunk(n, stack, ranks, dyson_budget, contexts=contexts.fixed, allocator_room=alloc_room)
-    room = dyson_room(n, stack, ranks, dyson_budget, contexts.fixed, alloc_room, q_chunk=qc)
+    qc = (1 if tier > 0 else
+          dyson_q_chunk(n, stack, ranks, dyson_budget, contexts=contexts.fixed,
+                        allocator_room=alloc_room))
+    room = dyson_room(n, stack, ranks, dyson_budget, contexts.fixed, alloc_room,
+                      q_chunk=qc, host_staged_tier=tier)
     try:
         lu_ws, refused = dyson_lu_workspace(n, mesh_xy.shape['x'], mesh_xy.shape['y'],
                                             platform, room), None
@@ -2333,7 +2569,8 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy):
         if refused is not None:
             raise refused
         return "distributed", room, qc
-    local_price, mesh_price = dyson_route_prices(n, stack, ranks, contexts, lu_ws, q_chunk=qc)
+    local_price, mesh_price = dyson_route_prices(
+        n, stack, ranks, contexts, lu_ws, q_chunk=qc, host_staged_tier=tier)
 
     def probe():
         from ffi import _services
@@ -2372,7 +2609,8 @@ def _dyson_route(dyson, n, stack, mesh_xy):
 def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
                         dyson_solver=None,
                         distrib_la_batched_route: str = "batch_reshard",
-                        pref=None, nq=None, stack=None):
+                        pref=None, nq=None, stack=None,
+                        host_staged_tier: int = 0):
     """Return ``(solve_fn, pref)`` for the requested W plan; see docs/theory/bispinor-gw.md#dyson.
 
     ``pref``/``nq`` given (a caller with no ISDF ``meta``, e.g. the plane-wave
@@ -2383,7 +2621,8 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     nq = int(meta.nk_tot) if nq is None else int(nq)
     stack_n = nq if stack is None else int(stack)
     dyson = normalize_w_dyson_solver(dyson_solver)
-    routed, room, routed_qc = _dyson_route_plan(dyson, int(n_rmu), stack_n, mesh_xy)
+    routed, room, routed_qc = _dyson_route_plan(
+        dyson, int(n_rmu), stack_n, mesh_xy, host_staged_tier=int(host_staged_tier))
     if routed != dyson:
         # The provider plan, not route (c): staged whole matrices are what did not fit.
         dyson, distrib_la_batched_route = routed, "auto"
@@ -2449,25 +2688,49 @@ def _require_w_operand_geometry(V_q, chi0_q, meta, mesh_xy, *,
 def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
             n_rmu_logical=None,
             distrib_la_batched_route: str = "batch_reshard",
-            pref=None, axis=None):
+            pref=None, axis=None,
+            on_q_solved=None, out_host=None,
+            release_chi: bool = False, write_output: bool = True,
+            host_staged_tier: int | None = None):
     """W(q) = (I − pref·V χ₀)⁻¹ V via a Dyson solve; see docs/theory/bispinor-gw.md#dyson.
 
     ISDF callers pass ``meta`` (the prefactor 2/(√N_k·n_spin·n_spinor) and the
     centroid carrier).  A caller with no ISDF ``meta`` (the plane-wave response
     sphere, ``gw.plane_wave_screening``) passes ``meta=None``, ``pref`` and
-    ``axis`` (the carrier ``PaddedAxis``) instead."""
+    ``axis`` (the carrier ``PaddedAxis``) instead.
+
+    ``V_q`` (Tier 1) and optionally ``chi0_q`` (Tier 2) may be
+    :class:`common.collectives.HostSpill` / :class:`common.collectives.QHostSpill`,
+    in which case the solve runs strictly 1-q at a time with optional per-q
+    ``on_q_solved(q, W_c)`` callback."""
     n_logical = _require_w_operand_geometry(
         V_q, chi0_q, meta, mesh_xy, n_rmu_logical=n_rmu_logical, axis=axis)
     if meta is None and pref is None:
         raise ValueError("solve_w: meta=None needs pref= (χ₀'s prefactor)")
+    v_spilled = _is_host_spill(V_q)
+    chi_spilled = _is_host_spill(chi0_q)
+    tier = (int(host_staged_tier) if host_staged_tier is not None
+            else (2 if chi_spilled else (1 if v_spilled else 0)))
     solve_fn, pref = _resolve_w_solve_fn(
         meta, mesh_xy, n_rmu=chi0_q.shape[1],
         n_rmu_logical=n_logical, dyson_solver=dyson_solver,
         distrib_la_batched_route=distrib_la_batched_route,
         pref=pref, nq=None if meta is not None else int(V_q.shape[0]),
-        stack=int(V_q.shape[0]))
+        stack=int(V_q.shape[0]), host_staged_tier=tier)
     with jax_profile.annotation("W_solve"):
-        return solve_fn(V_q, chi0_q, pref)
+        if not (v_spilled or chi_spilled or on_q_solved is not None):
+            return solve_fn(V_q, chi0_q, pref)
+        # Local solve_fn is a @jax.jit (has .lower); distributed solve_fn is _solve_dist.
+        if hasattr(solve_fn, "lower"):
+            return _solve_local_host_staged(
+                V_q, chi0_q, pref,
+                mesh_xy=mesh_xy, n_ext=int(chi0_q.shape[1]), n_log=int(n_logical),
+                on_q_solved=on_q_solved, out_host=out_host,
+                release_chi=release_chi, write_output=write_output)
+        return solve_fn(
+            V_q, chi0_q, pref,
+            on_q_solved=on_q_solved, out_host=out_host,
+            release_chi=release_chi, write_output=write_output)
 
 
 def _chi_parent_face_kwargs(wfns) -> dict:
@@ -4215,24 +4478,25 @@ def compute_chi0_direct_fractional(
 def precompile_solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                        n_rmu_logical=None,
                        distrib_la_batched_route: str = "batch_reshard",
-                       pref=None, axis=None):
+                       pref=None, axis=None, host_staged_tier: int | None = None):
     """AOT lower+compile of the W-solve jit (``solve_w``'s arguments); see docs/theory/bispinor-gw.md#dyson."""
     ensure_jax_compile_cache()
     n_logical = _require_w_operand_geometry(
         V_q, chi0_q, meta, mesh_xy, n_rmu_logical=n_rmu_logical, axis=axis)
     if meta is None and pref is None:
         raise ValueError("precompile_solve_w: meta=None needs pref= (χ₀'s prefactor)")
+    v_spilled = _is_host_spill(V_q)
+    chi_spilled = _is_host_spill(chi0_q)
+    tier = (int(host_staged_tier) if host_staged_tier is not None
+            else (2 if chi_spilled else (1 if v_spilled else 0)))
     solve_fn, pref = _resolve_w_solve_fn(
         meta, mesh_xy, n_rmu=chi0_q.shape[1],
         n_rmu_logical=n_logical, dyson_solver=dyson_solver,
         distrib_la_batched_route=distrib_la_batched_route,
         pref=pref, nq=None if meta is not None else int(V_q.shape[0]),
-        stack=int(V_q.shape[0]))
-    # The DISTRIBUTED plan is a plain function around chunked jits + one
-    # FFI call, not a single jit, so there is nothing to lower here —
-    # the first real call builds the BLACS descriptor and compiles its
-    # own modules (scorecard L §5, amortised from call 2; the ζ tier
-    # behaves the same way).
-    if not hasattr(solve_fn, "lower"):
+        stack=int(V_q.shape[0]), host_staged_tier=tier)
+    # Host-staged solves run 1-q via Python loops over spills, and the DISTRIBUTED
+    # plan is a plain function around chunked jits + one FFI call, not a single jit.
+    if v_spilled or chi_spilled or not hasattr(solve_fn, "lower"):
         return
     solve_fn.lower(V_q, chi0_q, pref).compile()

@@ -1572,7 +1572,7 @@ _STAGE_OF = (
     ("Self-energy", (
         "bare exchange Sigma_x", "Hartree potential V_H",
         "static SX + COH (COHSEX)", "Sigma_c quadrature rules",
-        "GN-PPM pole fit", "HL-PPM pole fit",
+        "GN-PPM pole fit", "HL-PPM pole fit", "GN-PPM fit",
         "W(tau) pole synthesis setup",
         "Sigma_c full-freq integration", "Sigma_c contour deformation",
         "Sigma_c GN-PPM freq integration", "Sigma_c HL-PPM freq integration",
@@ -2370,6 +2370,16 @@ class GWProductionReport(ProductionReport):
                               excluding=("spole.", "gw_jax.persist_w0"))
         w_screen = outer_prefixed("W.", within="gw_jax.screening",
                                   excluding=("spole.", "gw_jax.persist_w0"))
+        # Fused 1-q GN/HL-PPM host-staged fit runs inside W.exec under Screening.
+        # Keep gn_ppm.fit in its own stage row and exclude its nested slice from
+        # W.exec so Screening + Fit + Sigma never double-count wall time.
+        w_screen_gn_fit = total(
+            lambda r: r["name"].startswith("gn_ppm.fit")
+            and tuple(r.get("path", ()))[:1] == ("gw_jax.screening",)
+            and any(str(p).startswith("W.") for p in tuple(r.get("path", ()))[:-1])
+            and not any(str(p).startswith(("spole.", "gw_jax.persist_w0", "gn_ppm.fit"))
+                        for p in tuple(r.get("path", ()))[:-1]))
+        w_screen = (w_screen - w_screen_gn_fit).floor()
         spole_rows = [r for r in rows if r["name"].startswith("spole.")
                       and tuple(r.get("path", ()))[:1] == ("gw_jax.screening",)
                       and not any(str(p).startswith("spole.")
@@ -2381,9 +2391,21 @@ class GWProductionReport(ProductionReport):
             if tuple(r.get("path", ()))[:1] == ("gw_jax.screening",)
             and tuple(r.get("path", ())) in band.plus), plus=[
                 p for p in band.plus if p[:1] == ("gw_jax.screening",)])
+        inside_sigma = lambda band: _Band(sum(
+            float(r["inclusive"]) for r in rows
+            if bool(r.get("path"))
+            and tuple(r.get("path", ()))[0] in ("gw_jax.sigma", "gw_jax.sc_driver")
+            and "sc.w_response" not in tuple(r.get("path", ()))[:-1]
+            and tuple(r.get("path", ())) in band.plus), plus=[
+                p for p in band.plus
+                if bool(p)
+                and p[0] in ("gw_jax.sigma", "gw_jax.sc_driver")
+                and "sc.w_response" not in p[:-1]])
 
         sigma_total = top_level("gw_jax.sigma", "gw_jax.sc_driver")
         sc_w_response = outer_prefixed("sc.w_response")
+        sig_x = outer_prefixed("sigma.exchange", excluding=("sc.w_response",))
+        sig_ppm_fit = outer_prefixed("gn_ppm.fit", excluding=("sc.w_response",))
         setup_rt = total(lambda r: r["name"].startswith("gw_jax.runtime_stack."))
         setup_imp = top_level("gw_jax.imports")
         setup_in = top_level("gw_jax.startup")
@@ -2411,6 +2433,7 @@ class GWProductionReport(ProductionReport):
                 total(lambda r: r in spole_rows and r["name"].startswith("spole.rank_wait."))))
             screening_support = (screening_total - chi0 - w_screen
                                  - inside(minimax) - inside(w_persist)
+                                 - inside(sig_ppm_fit) - inside(sig_x)
                                  - sum(value for _, value in screening_details)).floor()
             sigma_refit = outer_prefixed("sigma.rule_refit")
             sigma_plan = outer_prefixed("sigma.rule_plan") - sigma_refit
@@ -2418,17 +2441,18 @@ class GWProductionReport(ProductionReport):
             sigma_details = [
                 ("Sigma pending inputs", outer_prefixed("sigma.input_wait")
                  + outer_prefixed("sigma.finalize_input_wait")),
-                ("Sigma exchange", outer_prefixed("sigma.exchange")),
+                ("Sigma exchange", sig_x),
                 ("Sigma Hartree", outer_prefixed("sigma.hartree")),
+                ("GN-PPM fit", sig_ppm_fit),
                 ("Sigma model validation", outer_prefixed("sigma.model_validate")),
                 ("Sigma capacity", outer_prefixed("sigma.capacity")),
                 ("Sigma branches", outer_prefixed("sigma.branches")),
                 ("Sigma census", outer_prefixed("sigma.census")),
                 ("Sigma finalize + writes", outer_prefixed("gw_jax.dynamic_sigma_finalize")),
             ]
-            sigma_other = (sigma_total - sc_w_response - sigma_refit
-                           - sigma_plan - sigma_sweep
-                           - sum(value for _, value in sigma_details)).floor()
+            sigma_other = (sigma_total - sc_w_response - inside_sigma(sigma_refit)
+                           - inside_sigma(sigma_plan) - inside_sigma(sigma_sweep)
+                           - sum(inside_sigma(value) for _, value in sigma_details)).floor()
             stages = [
                 ("runtime bring-up", setup_rt),
                 ("pre-main + imports", setup_imp),
@@ -2489,6 +2513,7 @@ class GWProductionReport(ProductionReport):
             dyson_band = (screening_total - chi0 - inside(minimax) - inside(spole_chi0)
                           - inside(head_corr_band) - inside(w0_persist_band)
                           - inside(w_ladder) - inside(ladder_head) - inside(bgw_import)
+                          - inside(sig_ppm_fit) - inside(sig_x)
                           - spole_model).floor()
             has_dyson = float(w_screen) >= 0.005 or float(spole_bank) >= 0.005
             has_other_scr = any(float(b) >= 0.005
@@ -2532,7 +2557,6 @@ class GWProductionReport(ProductionReport):
                 and tuple(r.get("path", ())) in band.plus), plus=[
                     p for p in band.plus if p[:1] == ("gw_jax.sc_driver",)])
             sigma_net = (sigma_total - sc_w_response - inside_sc(w0_persist_band)).floor()
-            sig_x = outer_prefixed("sigma.exchange")
             sig_h = outer_prefixed("sigma.hartree")
             sc_vh = outer_prefixed("vh.rebuild")
             sc_head = outer_prefixed("sc.head_update")
@@ -2541,14 +2565,17 @@ class GWProductionReport(ProductionReport):
             sig_cohsex = outer_prefixed("sigma.cohsex")
             sig_cd = outer_prefixed("sigma.cd_integrate")
             sig_quad = outer_prefixed("sigma.rule_plan")
-            sig_ppm_fit = outer_prefixed("gn_ppm.fit")
             sig_tau_total = outer_prefixed("sigma.tau_sweep")
             sig_tau_prep = outer_prefixed("tau.synthesis_setup")
             sig_tau_int = (sig_tau_total - sig_tau_prep).floor()
             sig_named = (sig_x + sig_h + sc_vh + sc_head + sc_mix + sc_io
                          + sig_cohsex + sig_cd + sig_quad + sig_ppm_fit + sig_tau_total)
-            use_sig_children = float(sig_named) >= 0.005 and float(sigma_net) >= 0.005
-            sig_rest = (sigma_net - sig_named).floor() if use_sig_children else _Band()
+            sig_named_in_sigma = inside_sigma(sig_named)
+            use_sig_children = float(sig_named) >= 0.005 and (
+                float(sigma_net) >= 0.005
+                or float(inside(sig_x) + inside(sig_ppm_fit)) >= 0.005
+            )
+            sig_rest = (sigma_net - sig_named_in_sigma).floor() if use_sig_children else _Band()
             ppm_fit_label = "HL-PPM pole fit" if mode_val == "hl_ppm" else "GN-PPM pole fit"
             corr_int_label = (
                 "Sigma_c GN-PPM freq integration" if mode_val == "gn_ppm" else

@@ -2956,6 +2956,186 @@ def _compile_synthesis_with_overlap(kernel, compile_all):
     return compiled
 
 
+def _spill_pole_4d_to_host_slabs(arr, slab_starts, S_rows: int, mesh_xy, *, delete: bool = False):
+    """Spill a resident 4D ``(n_p, n_q, px * local_rows, n_mu)`` pole tensor into host row-slabs.
+
+    Returns ``None`` when ``arr`` is ``None`` or non-4D (scalar MPA ``Omega`` stays resident).
+    Strictly process-local (zero collectives).
+    """
+    if arr is None or int(arr.ndim) != 4:
+        return None
+    px = int(mesh_xy.shape["x"])
+    n_p, n_q, _, n_mu_col = (int(s) for s in arr.shape)
+    global_slab_shape = (n_p, n_q, px * int(S_rows), n_mu_col)
+    sharding = arr.sharding
+    n_slabs = len(slab_starts)
+    slabs: list[list[np.ndarray]] = [[] for _ in range(n_slabs)]
+    devices = []
+    for sh in arr.addressable_shards:
+        devices.append(sh.device)
+        np_shard = np.asarray(jax.device_get(sh.data))
+        for k, s0 in enumerate(slab_starts):
+            slabs[k].append(np.ascontiguousarray(np_shard[:, :, int(s0):int(s0) + int(S_rows), :]))
+        del np_shard
+    if delete and not arr.is_deleted():
+        arr.delete()
+    return (global_slab_shape, sharding, tuple(devices), slabs)
+
+
+def _stage_host_slab(slab_bundle, slab_idx: int) -> jax.Array:
+    """Stage one host row-slab onto devices (zero collectives)."""
+    from common.collectives import HostSpill, restore_from_host
+
+    global_slab_shape, sharding, devices, slabs = slab_bundle
+    shards = [(dev, buf) for dev, buf in zip(devices, slabs[int(slab_idx)])]
+    return restore_from_host(HostSpill(shape=global_slab_shape, sharding=sharding, shards=shards))
+
+
+def _q_host_spill_row_slab(spill, slab_start: int, slab_rows: int, sharding_4d) -> jax.Array:
+    """Slice local rows ``[slab_start, slab_start + slab_rows)`` from a 3D QHostSpill into 4D."""
+    from common.collectives import HostSpill, restore_from_host
+
+    nq = int(spill.shape[0])
+    n_mu_col = int(spill.shape[2])
+    if nq == 0 or spill.q_shards[0] is None:
+        raise RuntimeError("MemoryPoleSource.read_row_slab: QHostSpill is empty or released")
+    px = int(sharding_4d.mesh.shape["x"])
+    local_devices = list(spill.q_shards[0].keys())
+    s0 = int(slab_start)
+    s1 = s0 + int(slab_rows)
+    shards = []
+    for dev in local_devices:
+        parts = []
+        for q in range(nq):
+            slot = spill.q_shards[q]
+            if slot is None:
+                raise RuntimeError(
+                    f"MemoryPoleSource.read_row_slab: q={q} was already released from QHostSpill"
+                )
+            parts.append(slot[dev][:, s0:s1, :])
+        arr_np = np.concatenate(parts, axis=0)[None, ...]
+        shards.append((dev, np.ascontiguousarray(arr_np)))
+    global_shape = (1, nq, px * int(slab_rows), n_mu_col)
+    return restore_from_host(HostSpill(shape=global_shape, sharding=sharding_4d, shards=shards))
+
+
+def _merge_pole_summary(dst: dict, src: dict) -> dict:
+    """Exact elementwise merge of per-q ``summarize_sigma_poles`` extrema dicts."""
+    out = dict(dst)
+    for key, val in src.items():
+        if val is None:
+            out.setdefault(key, None)
+            continue
+        prev = out.get(key)
+        if prev is None:
+            out[key] = val
+        else:
+            out[key] = (
+                min(float(prev[0]), float(val[0])),
+                max(float(prev[1]), float(val[1])),
+                min(float(prev[2]), float(val[2])),
+                max(float(prev[3]), float(val[3])),
+            )
+    return out
+
+
+def choose_sigma_pole_slabs(
+    *,
+    mesh_xy,
+    kgrid,
+    k_unfold_plan,
+    q_wedge,
+    face_shape,
+    face_band_extent,
+    n_q_pole: int,
+    n_p_batch: int,
+    has_odd: bool,
+    omega_is_complex: bool,
+    F_bytes: float,
+    budget_bytes: float | None = None,
+    _force_pole_slabs: int | None = None,
+):
+    """Choose an automatic orbit-closed ``K``-slab host-staged pole plan for Sigma.
+
+    Hard CPU guard: on CPU (``mesh_platform(mesh_xy) == 'cpu'``), ALWAYS returns
+    ``None`` (resident ``K = 1``) unless internal test-only ``_force_pole_slabs``
+    is explicitly passed.
+    """
+    from distrib_la import mesh_platform
+    from common.fft_helpers import kconv_backend, klead_unfold_scratch_bytes
+    from gw.greens_function_kernel import has_antiunitary_rows, sigma_kconv_scratch
+    from gw.ppm_tau_kernel import plan_sigma_pole_slabs, sigma_pass_bytes, sigma_row_plan
+    from gw.subtile_stream import orbit_cuts
+    from common.gpu_utils import device_budget_bytes
+
+    platform = str(mesh_platform(mesh_xy)).upper()
+    if _force_pole_slabs is None:
+        if platform == "CPU":
+            return None
+        budget = float(device_budget_bytes()) if budget_bytes is None else float(budget_bytes)
+        ranks = max(1, int(mesh_xy.size))
+        px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+        kgrid_t = tuple(int(v) for v in kgrid)
+        nk = int(np.prod(kgrid_t))
+        _, nb, n_rmu, ns = (int(v) for v in face_shape)
+        nb_sig = nb if face_band_extent is None else int(face_band_extent)
+        n_parent = int(k_unfold_plan.n_parent)
+        g_tables = k_unfold_plan.unfold_load_tables()
+        pair = dataclasses.replace(q_wedge, values=None, load=None, trs_rule="pair_transpose")
+        w_tables = pair.load_tables(mesh_xy)
+        n_w = int(w_tables.n_parent)
+        partner = int(has_antiunitary_rows(k_unfold_plan))
+        backend = kconv_backend(mesh_xy, kgrid_t)
+        use_fused_w = (backend == "mathdx")
+        R, windows = sigma_row_plan(
+            nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
+            n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
+            fused_w=use_fused_w,
+            cuts=lambda: sorted(
+                set(orbit_cuts(g_tables.lsrc, px, ns)) & set(orbit_cuts(w_tables.lsrc, px, 1))
+            ),
+        )
+        nu = n_rmu // py
+        price = sigma_pass_bytes(
+            nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
+            n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
+            R=R, passes=len(windows), sum_layout="face",
+            stores_rows_in_kernel=(backend == "mathdx"),
+            fused_w=use_fused_w,
+            scratch=lambda rows: (
+                klead_unfold_scratch_bytes(kgrid_t, ns, int(rows) * int(nu), fused_w=True)
+                if use_fused_w
+                else sigma_kconv_scratch(kgrid=kgrid_t, ns=ns, rows=rows, n_right=nu, mesh=mesh_xy)
+            ),
+        )
+        sig_pass = float(price["new"])
+        # TRS GN/HL-PPM: Omega (8 B) + B (16 B) = 24 B/elem = 1.5*QM.
+        # Non-TRS (ordered): Omega (8 B) + B (16 B) + B_odd (16 B) + B_branch (16 B) = 56 B/elem = 3.5*QM.
+        elem_bytes = (16.0 if omega_is_complex else 8.0) + (48.0 if has_odd else 16.0)
+        pole_bytes = (
+            elem_bytes * float(n_p_batch) * float(n_q_pole) * float(n_rmu) * float(n_rmu)
+            / float(ranks)
+        )
+        if pole_bytes + float(F_bytes) + sig_pass <= budget:
+            return None
+        avail = max(1.0, budget - float(F_bytes) - sig_pass)
+        target_k = max(2, int(math.ceil(pole_bytes / avail)))
+    else:
+        target_k = int(_force_pole_slabs)
+        if target_k <= 1:
+            return None
+
+    return plan_sigma_pole_slabs(
+        k_unfold_plan=k_unfold_plan,
+        q_wedge=q_wedge,
+        face_shape=face_shape,
+        face_band_extent=face_band_extent,
+        mesh_xy=mesh_xy,
+        kgrid=kgrid,
+        target_slabs=target_k,
+    )
+
+
 def _integrate_sigma_batches(
     wfns,
     batches,
@@ -2980,6 +3160,9 @@ def _integrate_sigma_batches(
     consume_poles=False,
     already_packed=False,
     sector_label=None,
+    host_pole_source=None,
+    pole_meta=None,
+    _force_pole_slabs: int | None = None,
 ):
     """One spatial executor for streamed fit slabs: one executable per window.
 
@@ -3067,13 +3250,52 @@ def _integrate_sigma_batches(
                        else accumulators[BRANCH_SPACES[0]])
 
         kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
+        slab_plan = None
+        if scalar_subtile and not synthesis:
+            _pm = pole_meta
+            if _pm is None and host_pole_source is not None:
+                _pm = dict(
+                    n_q=int(host_pole_source.ledger["n_q"]),
+                    has_odd=(host_pole_source.B_odd is not None),
+                    omega_is_complex=bool(
+                        np.issubdtype(np.dtype(host_pole_source.Omega.dtype), np.complexfloating)
+                    ),
+                )
+            if _pm is not None or _force_pole_slabs is not None:
+                _ranks = max(1, int(mesh_xy.size))
+                _F_bytes = float(sum(
+                    int(a.size) * int(a.dtype.itemsize)
+                    for a in (psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn)
+                    if a is not None
+                )) / float(_ranks)
+                slab_plan = choose_sigma_pole_slabs(
+                    mesh_xy=mesh_xy,
+                    kgrid=kgrid,
+                    k_unfold_plan=k_unfold_plan,
+                    q_wedge=q_wedge,
+                    face_shape=face_kwargs["face_shape"],
+                    face_band_extent=face_kwargs.get("face_band_extent"),
+                    n_q_pole=int((_pm or {}).get("n_q", int(q_wedge.full_rows.size))),
+                    n_p_batch=min(int(n_poles), int(pole_batch_size)),
+                    has_odd=bool((_pm or {}).get("has_odd", False)),
+                    omega_is_complex=bool((_pm or {}).get("omega_is_complex", False)),
+                    F_bytes=_F_bytes,
+                    _force_pole_slabs=_force_pole_slabs,
+                )
+                if slab_plan is not None:
+                    log.debug(
+                        f"  Sigma pole-store host staging: K={slab_plan.n_slabs} slabs "
+                        f"(S_rows={slab_plan.S_rows}, R={slab_plan.R}, W_max={slab_plan.W_max})"
+                    )
 
         def scalar_tau(sum_layout, prepared):
             if not synthesis:
                 return get_shared_sigma_tau_kernel(
                     mesh_xy=mesh_xy, kgrid=kgrid, brackets=brackets,
                     q_wedge=q_wedge, sum_layout=sum_layout,
-                    defer_finish=defer_finish, **face_kwargs)
+                    defer_finish=defer_finish,
+                    pole_slab_spec=(None if slab_plan is None else slab_plan.spec),
+                    **face_kwargs)
             return _build_scalar_synthesis_tau(spec, w_synthesis, prepared, sum_layout, meta, mesh_xy)
 
         tau_kernel = (
@@ -3115,6 +3337,8 @@ def _integrate_sigma_batches(
                 for _row in plan:
                     if _batch_rows(_row, _batch) is not None:
                         total_tau += len(np.asarray(_row.window.nodes.t))
+            if slab_plan is not None:
+                total_tau *= int(slab_plan.n_slabs)
         _sec_tag = f" [{sector_label}]" if sector_label else ""
         _sweep_title = (
             f"Sigma_c(omega) PPM frequency integration{_sec_tag}"
@@ -3125,23 +3349,16 @@ def _integrate_sigma_batches(
             max(1, total_tau), title=_sweep_title,
             item_name="quadrature node", max_updates=10)
         progress.start()
-    for lo, Omega, B, B_odd in batches:
-        if not synthesis and not already_packed and getattr(meta, 'mu_basis', None) is not None:
-            # The pole store keeps the canonical centroid order; the run
-            # computes in its packed order.  Pack every operator-shaped pole
-            # field once per batch at this read seam.  GN-PPM's pole frequency
-            # is per (q, mu, nu) and follows the residues; MPA's scalar poles
-            # are left alone.  In-memory PPM sources already arrive packed.
-            Omega, B, B_odd = _pack_pole_fields(
-                meta.mu_basis, Omega, B, B_odd, consume=consume_poles)
-        if B_odd is not None:
-            max_b = max(max_b, float(jax.device_get(jnp.max(jnp.abs(B)))))
-            max_d = max(
-                max_d, float(jax.device_get(jnp.max(jnp.abs(B_odd)))))
+
+    def _run_batch_windows(lo, width, Omega_cur, B_cur, B_odd_cur, slab_win_dev=None):
+        nonlocal psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn, subtile_faces
+        nonlocal tau_kernel, window_index, sweep_started, n_sweeps, n_tau, max_b, max_d
+        if B_odd_cur is not None:
+            max_b = max(max_b, float(jax.device_get(jnp.max(jnp.abs(B_cur)))))
+            max_d = max(max_d, float(jax.device_get(jnp.max(jnp.abs(B_odd_cur)))))
             if odd_residue_off:
-                B_odd = jnp.zeros_like(B_odd)
-        width = 0 if synthesis else int(Omega.shape[0])
-        batch = tuple(range(int(lo), int(lo) + width))
+                B_odd_cur = jnp.zeros_like(B_odd_cur)
+        batch = tuple(range(int(lo), int(lo) + int(width)))
         for row in plan:
             selected = (
                 (row.pole_indices, row.bounds, row.phase_real,
@@ -3159,8 +3376,9 @@ def _integrate_sigma_batches(
                     if window_index >= len(window_table.nodes):
                         raise ValueError("GATE sigma_window_table: a window outside the planned "
                                          "table was visited; want one pass over the plan")
-                    t_pad, coeff, n_active, operands, counter = accumulator.window_pick(
-                        window_table, counter)
+                    t_pad, coeff, n_active, operands, counter_next = accumulator.window_pick(
+                        window_table, _counter_box[0])
+                    _counter_box[0] = counter_next
                     n_nodes = window_table.nodes[window_index]
                     window_index += 1
                     active_count = operands["active"]
@@ -3206,18 +3424,19 @@ def _integrate_sigma_batches(
                     pole_indices, bounds, phase_real = (
                         device_put_process_local(x, small)
                         for x in (pole_indices, bounds, phase_real))
-                    B_branch = _residue_for_space(row.space, B, B_odd, mesh_xy=mesh_xy)
+                    B_branch = _residue_for_space(row.space, B_cur, B_odd_cur, mesh_xy=mesh_xy)
                     if q_wedge is not None:
                         B_branch = dataclasses.replace(q_pair, values=B_branch)
 
-                def arguments(kernel, prepared, space=row.space, _Omega=Omega):
+                def arguments(kernel, prepared, space=row.space, _Omega=Omega_cur):
                     xn, yr, xr, yn = prepared
                     if synthesis:
                         return kernel.window_arguments(
                             xn, xr, E_A_call, selector, e_ref_a, e_ref_b, space,
                             operands.get("intervals"))
-                    return (xn, yr, xr, yn, E_A_call, selector, B_branch, _Omega,
-                            pole_indices, bounds, phase_real, e_ref_a, e_ref_b, g_load)
+                    base_args = (xn, yr, xr, yn, E_A_call, selector, B_branch, _Omega,
+                                 pole_indices, bounds, phase_real, e_ref_a, e_ref_b, g_load)
+                    return base_args if slab_win_dev is None else (*base_args, slab_win_dev)
 
                 if scalar_subtile and tau_kernel is None:
                     from gw.ppm_tau_kernel import sigma_pass_price
@@ -3328,8 +3547,102 @@ def _integrate_sigma_batches(
             del compile_window, tau_arguments
             if not synthesis:
                 del B_branch
-        del B, B_odd, Omega
-        gc.collect()
+
+    _counter_box = [counter]
+    if host_pole_source is not None and not synthesis:
+        needs_pack = (not already_packed and getattr(meta, "mu_basis", None) is not None)
+        if slab_plan is not None and not needs_pack:
+            # Direct K-slab streaming from QHostSpill: full pole_store NEVER materializes on GPU!
+            for slab_idx in range(slab_plan.n_slabs):
+                Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
+                    slab_plan.slab_starts[slab_idx], slab_plan.S_rows, include_odd=True)
+                slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+                try:
+                    _run_batch_windows(0, 1, Omega_s, B_s, B_odd_s, slab_win_dev=slab_win_dev)
+                finally:
+                    for _arr in (Omega_s, B_s, B_odd_s):
+                        if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                            _arr.delete()
+                del Omega_s, B_s, B_odd_s, slab_win_dev
+                gc.collect()
+            if consume_poles:
+                host_pole_source.release()
+        else:
+            Omega_full, B_full, B_odd_full = host_pole_source.read(
+                slice(0, 1), unfold=False, return_sharded=True, to_unit="Ry",
+                include_odd=True, consume=consume_poles)
+            if needs_pack:
+                Omega_full, B_full, B_odd_full = _pack_pole_fields(
+                    meta.mu_basis, Omega_full, B_full, B_odd_full, consume=True)
+            if slab_plan is not None:
+                om_slabs = _spill_pole_4d_to_host_slabs(
+                    Omega_full, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=True)
+                b_slabs = _spill_pole_4d_to_host_slabs(
+                    B_full, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=True)
+                d_slabs = _spill_pole_4d_to_host_slabs(
+                    B_odd_full, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=True)
+                for slab_idx in range(slab_plan.n_slabs):
+                    Omega_s = Omega_full if om_slabs is None else _stage_host_slab(om_slabs, slab_idx)
+                    B_s = _stage_host_slab(b_slabs, slab_idx)
+                    B_odd_s = None if d_slabs is None else _stage_host_slab(d_slabs, slab_idx)
+                    slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+                    try:
+                        _run_batch_windows(0, 1, Omega_s, B_s, B_odd_s, slab_win_dev=slab_win_dev)
+                    finally:
+                        for _arr in (B_s, B_odd_s):
+                            if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                _arr.delete()
+                        if om_slabs is not None and isinstance(Omega_s, jax.Array) and not Omega_s.is_deleted():
+                            Omega_s.delete()
+                    del Omega_s, B_s, B_odd_s, slab_win_dev
+                del om_slabs, b_slabs, d_slabs, Omega_full, B_full, B_odd_full
+                gc.collect()
+            else:
+                try:
+                    _run_batch_windows(0, 1, Omega_full, B_full, B_odd_full)
+                finally:
+                    for _arr in (Omega_full, B_full, B_odd_full):
+                        if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                            _arr.delete()
+                del Omega_full, B_full, B_odd_full
+                gc.collect()
+    else:
+        for lo, Omega, B, B_odd in batches:
+            if not synthesis and not already_packed and getattr(meta, 'mu_basis', None) is not None:
+                # The pole store keeps the canonical centroid order; the run
+                # computes in its packed order.  Pack every operator-shaped pole
+                # field once per batch at this read seam.  GN-PPM's pole frequency
+                # is per (q, mu, nu) and follows the residues; MPA's scalar poles
+                # are left alone.  In-memory PPM sources already arrive packed.
+                Omega, B, B_odd = _pack_pole_fields(
+                    meta.mu_basis, Omega, B, B_odd, consume=consume_poles)
+            width = 0 if synthesis else int(Omega.shape[0])
+            if not synthesis and slab_plan is not None:
+                om_slabs = _spill_pole_4d_to_host_slabs(
+                    Omega, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=consume_poles)
+                b_slabs = _spill_pole_4d_to_host_slabs(
+                    B, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=consume_poles)
+                d_slabs = _spill_pole_4d_to_host_slabs(
+                    B_odd, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=consume_poles)
+                for slab_idx in range(slab_plan.n_slabs):
+                    Omega_s = Omega if om_slabs is None else _stage_host_slab(om_slabs, slab_idx)
+                    B_s = _stage_host_slab(b_slabs, slab_idx)
+                    B_odd_s = None if d_slabs is None else _stage_host_slab(d_slabs, slab_idx)
+                    slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+                    try:
+                        _run_batch_windows(lo, width, Omega_s, B_s, B_odd_s, slab_win_dev=slab_win_dev)
+                    finally:
+                        for _arr in (B_s, B_odd_s):
+                            if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                _arr.delete()
+                        if om_slabs is not None and isinstance(Omega_s, jax.Array) and not Omega_s.is_deleted():
+                            Omega_s.delete()
+                    del Omega_s, B_s, B_odd_s, slab_win_dev
+                del om_slabs, b_slabs, d_slabs
+            else:
+                _run_batch_windows(lo, width, Omega, B, B_odd)
+            del B, B_odd, Omega
+            gc.collect()
     progress.finish()
 
     fence('tau.finalize', sync_ranks=timing.stage_sync())
@@ -3674,57 +3987,138 @@ class MemoryPoleSource:
 
     def __init__(self, Omega_p, B_p, B_odd_p=None, *, n_mu_logical=None, mesh_xy,
                  provenance, q_wedge=None, axis=None, consume=False,
-                 already_packed=False, active_mask=None):
-        from runtime.padding import padded_mu_extent
-        shape = tuple(int(n) for n in Omega_p.shape)
-        n_mu = int(axis.logical if n_mu_logical is None else n_mu_logical)
-        if len(shape) != 4 or tuple(B_p.shape) != shape or (
-                B_odd_p is not None and tuple(B_odd_p.shape) != shape):
-            raise ValueError(
-                "MemoryPoleSource: Omega/B/B_odd must share one "
-                f"(n_p, n_q, mu, nu) shape; got {shape}, {tuple(B_p.shape)}, "
-                f"{None if B_odd_p is None else tuple(B_odd_p.shape)}")
-        self.already_packed = bool(already_packed)
-        sharding = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-        if self.already_packed and active_mask is not None:
-            mask_np = np.asarray(active_mask, dtype=bool)
-            if mask_np.ndim != 1 or shape[2:] != (mask_np.size, mask_np.size):
-                raise ValueError(
-                    f"MemoryPoleSource: packed mu extent {shape[2:]} does not match "
-                    f"active_mask length {mask_np.size}")
-            if int(np.count_nonzero(mask_np)) != n_mu:
-                raise ValueError(
-                    f"MemoryPoleSource: active_mask has {int(np.count_nonzero(mask_np))} "
-                    f"active slots; expected n_mu = {n_mu}")
-            mask_dev = device_put_process_local_cached(
-                mask_np, NamedSharding(mesh_xy, P()))
-            keep_fn = _active_mu_fn(sharding, consume)
-            keep_extra = (mask_dev,)
-        else:
-            n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
-            if shape[2:] != (n_pad, n_pad):
-                raise ValueError(
-                    f"MemoryPoleSource: mu extent {shape[2:]} is not the store's "
-                    f"read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}")
-            keep_fn = _logical_mu_fn(sharding, n_mu, consume)
-            keep_extra = ()
-
-        def field(a):
-            if a is None:
-                return None
-            out = _run_priced(keep_fn, a, *keep_extra, mesh=mesh_xy,
-                              label="Sigma logical pole mask")
-            if consume:
-                out.block_until_ready()
-                if not a.is_deleted():
-                    a.delete()
-            return out
-        self.Omega = field(Omega_p)
-        self.B = field(B_p)
-        self.B_odd = field(B_odd_p)
+                 already_packed=False, active_mask=None, host_staged=False):
+        from common import collectives as _coll
         from file_io.mpa_store import refuse_bad_pole_fields
-        refuse_bad_pole_fields(
-            self.Omega, self.B, self.B_odd, where="MemoryPoleSource")
+        from runtime.padding import padded_mu_extent
+
+        self.host_staged = bool(host_staged)
+        self.mesh_xy = mesh_xy
+        self.already_packed = bool(already_packed)
+        n_mu = int(axis.logical if n_mu_logical is None else n_mu_logical)
+        sharding_4d = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+        self._sharding_4d = sharding_4d
+
+        if self.host_staged:
+            if not (isinstance(Omega_p, _coll.QHostSpill) and isinstance(B_p, _coll.QHostSpill)):
+                raise TypeError(
+                    "MemoryPoleSource(host_staged=True) requires QHostSpill inputs for Omega/B"
+                )
+            if B_odd_p is not None and not isinstance(B_odd_p, _coll.QHostSpill):
+                raise TypeError(
+                    "MemoryPoleSource(host_staged=True) requires QHostSpill or None for B_odd"
+                )
+            raw_shape = tuple(int(n) for n in Omega_p.shape)
+            if len(raw_shape) != 3 or tuple(int(n) for n in B_p.shape) != raw_shape or (
+                    B_odd_p is not None and tuple(int(n) for n in B_odd_p.shape) != raw_shape):
+                raise ValueError(
+                    "MemoryPoleSource(host_staged=True): Omega/B/B_odd QHostSpills must share "
+                    f"one (n_q, mu, nu) shape; got {raw_shape}, {tuple(B_p.shape)}, "
+                    f"{None if B_odd_p is None else tuple(B_odd_p.shape)}"
+                )
+            shape = (1, *raw_shape)
+            sharding_3d = NamedSharding(mesh_xy, P(None, "x", "y"))
+            if self.already_packed and active_mask is not None:
+                mask_np = np.asarray(active_mask, dtype=bool)
+                if mask_np.ndim != 1 or shape[2:] != (mask_np.size, mask_np.size):
+                    raise ValueError(
+                        f"MemoryPoleSource: packed mu extent {shape[2:]} does not match "
+                        f"active_mask length {mask_np.size}"
+                    )
+                if int(np.count_nonzero(mask_np)) != n_mu:
+                    raise ValueError(
+                        f"MemoryPoleSource: active_mask has {int(np.count_nonzero(mask_np))} "
+                        f"active slots; expected n_mu = {n_mu}"
+                    )
+                mask_dev = device_put_process_local_cached(
+                    mask_np, NamedSharding(mesh_xy, P()))
+                keep_fn = _active_mu_fn(sharding_3d, True)
+                keep_extra = (mask_dev,)
+            else:
+                n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
+                if shape[2:] != (n_pad, n_pad):
+                    raise ValueError(
+                        f"MemoryPoleSource: mu extent {shape[2:]} is not the store's "
+                        f"read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}"
+                    )
+                keep_fn = _logical_mu_fn(sharding_3d, n_mu, True)
+                keep_extra = ()
+
+            nq_tot = raw_shape[0]
+            if consume:
+                om_dst, b_dst, d_dst = Omega_p, B_p, B_odd_p
+            else:
+                om_dst = _coll.allocate_q_host_spill(raw_shape, Omega_p.dtype, sharding_3d)
+                b_dst = _coll.allocate_q_host_spill(raw_shape, B_p.dtype, sharding_3d)
+                d_dst = (
+                    None if B_odd_p is None else
+                    _coll.allocate_q_host_spill(raw_shape, B_odd_p.dtype, sharding_3d)
+                )
+
+            for q in range(nq_tot):
+                om_q = keep_fn(_coll.slice_host_spill(Omega_p, q, q + 1), *keep_extra)
+                b_q = keep_fn(_coll.slice_host_spill(B_p, q, q + 1), *keep_extra)
+                d_q = (
+                    None if B_odd_p is None else
+                    keep_fn(_coll.slice_host_spill(B_odd_p, q, q + 1), *keep_extra)
+                )
+                refuse_bad_pole_fields(
+                    om_q[None], b_q[None], None if d_q is None else d_q[None],
+                    where=f"MemoryPoleSource[host_staged, q={q}]",
+                )
+                _coll.write_q_host_slice(om_dst, q, om_q, delete=True)
+                _coll.write_q_host_slice(b_dst, q, b_q, delete=True)
+                if d_dst is not None and d_q is not None:
+                    _coll.write_q_host_slice(d_dst, q, d_q, delete=True)
+            self.Omega = om_dst
+            self.B = b_dst
+            self.B_odd = d_dst
+        else:
+            shape = tuple(int(n) for n in Omega_p.shape)
+            if len(shape) != 4 or tuple(B_p.shape) != shape or (
+                    B_odd_p is not None and tuple(B_odd_p.shape) != shape):
+                raise ValueError(
+                    "MemoryPoleSource: Omega/B/B_odd must share one "
+                    f"(n_p, n_q, mu, nu) shape; got {shape}, {tuple(B_p.shape)}, "
+                    f"{None if B_odd_p is None else tuple(B_odd_p.shape)}")
+            if self.already_packed and active_mask is not None:
+                mask_np = np.asarray(active_mask, dtype=bool)
+                if mask_np.ndim != 1 or shape[2:] != (mask_np.size, mask_np.size):
+                    raise ValueError(
+                        f"MemoryPoleSource: packed mu extent {shape[2:]} does not match "
+                        f"active_mask length {mask_np.size}")
+                if int(np.count_nonzero(mask_np)) != n_mu:
+                    raise ValueError(
+                        f"MemoryPoleSource: active_mask has {int(np.count_nonzero(mask_np))} "
+                        f"active slots; expected n_mu = {n_mu}")
+                mask_dev = device_put_process_local_cached(
+                    mask_np, NamedSharding(mesh_xy, P()))
+                keep_fn = _active_mu_fn(sharding_4d, consume)
+                keep_extra = (mask_dev,)
+            else:
+                n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
+                if shape[2:] != (n_pad, n_pad):
+                    raise ValueError(
+                        f"MemoryPoleSource: mu extent {shape[2:]} is not the store's "
+                        f"read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}")
+                keep_fn = _logical_mu_fn(sharding_4d, n_mu, consume)
+                keep_extra = ()
+
+            def field(a):
+                if a is None:
+                    return None
+                out = _run_priced(keep_fn, a, *keep_extra, mesh=mesh_xy,
+                                  label="Sigma logical pole mask")
+                if consume:
+                    out.block_until_ready()
+                    if not a.is_deleted():
+                        a.delete()
+                return out
+            self.Omega = field(Omega_p)
+            self.B = field(B_p)
+            self.B_odd = field(B_odd_p)
+            refuse_bad_pole_fields(
+                self.Omega, self.B, self.B_odd, where="MemoryPoleSource")
         self.n_poles = shape[0]
         # The q wedge the fields live on (the GN fit's), or None: full zone.
         self.q_wedge = q_wedge
@@ -3736,11 +4130,56 @@ class MemoryPoleSource:
             "provenance": dict(provenance),
         }
 
+    def summarize_host_staged(self, branches, *, regularization_width_ry, edge_factor,
+                              extra_edges=None):
+        """Exact 1-q pole census over host-staged QHostSpill poles (peak GPU <= 2.5*M)."""
+        from common import collectives as _coll
+        if not self.host_staged:
+            raise RuntimeError("summarize_host_staged called on resident MemoryPoleSource")
+        nq = int(self.Omega.shape[0])
+        merged: dict = {}
+        for q in range(nq):
+            om_q = _coll.slice_host_spill(self.Omega, q, q + 1)[None, ...]
+            b_q = _coll.slice_host_spill(self.B, q, q + 1)[None, ...]
+            d_q = (
+                None if self.B_odd is None else
+                _coll.slice_host_spill(self.B_odd, q, q + 1)[None, ...]
+            )
+            _refuse_nonfinite_pole_slab(0, om_q, b_q, d_q)
+            b_res_q = _geometry_residue(b_q, d_q)
+            slab_q = summarize_sigma_poles(
+                om_q, b_res_q, branches,
+                regularization_width_ry=regularization_width_ry,
+                edge_factor=edge_factor, pole_offset=0,
+            )
+            if extra_edges:
+                slab_q = _augment_mpa_pole_summaries(slab_q, om_q, b_res_q, extra_edges)
+            merged = _merge_pole_summary(merged, slab_q[0][1])
+            for arr in (om_q, b_q, d_q, b_res_q):
+                if isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+        return ((0, merged),)
+
+    def read_row_slab(self, slab_start: int, slab_rows: int, *, include_odd: bool = True):
+        """Stage one local-row slab ``[slab_start, slab_start + slab_rows)`` to devices."""
+        if not self.host_staged:
+            raise RuntimeError("read_row_slab called on resident MemoryPoleSource")
+        om_s = _q_host_spill_row_slab(self.Omega, slab_start, slab_rows, self._sharding_4d)
+        b_s = _q_host_spill_row_slab(self.B, slab_start, slab_rows, self._sharding_4d)
+        d_s = (
+            _q_host_spill_row_slab(self.B_odd, slab_start, slab_rows, self._sharding_4d)
+            if (include_odd and self.B_odd is not None) else None
+        )
+        return om_s, b_s, d_s
+
     def release(self):
-        """Delete resident device pole buffers once their final consumer finishes."""
+        """Delete resident device or host-staged pole buffers once their final consumer finishes."""
+        from common import collectives as _coll
         for name in ("Omega", "B", "B_odd"):
             arr = getattr(self, name, None)
-            if arr is not None and not arr.is_deleted():
+            if isinstance(arr, _coll.QHostSpill):
+                _coll.release_q_slice(arr, 0, int(arr.shape[0]))
+            elif arr is not None and not arr.is_deleted():
                 arr.delete()
             setattr(self, name, None)
 
@@ -3751,7 +4190,7 @@ class MemoryPoleSource:
         return False
 
     def read(self, pole_slice=None, *, unfold=False, return_sharded=False,
-             to_unit=None, include_odd=False):
+             to_unit=None, include_odd=False, consume=False):
         from file_io.mpa_store import _pole_range
         if not return_sharded or to_unit not in (None, "Ry"):
             raise ValueError(
@@ -3762,6 +4201,16 @@ class MemoryPoleSource:
                 "MemoryPoleSource: the fields are on the q wedge; the Sigma "
                 "executor reads them there (unfold=False) and unfolds on load")
         lo, hi = _pole_range(self.ledger, pole_slice, "MemoryPoleSource.read")
+        if self.host_staged:
+            px = int(self.mesh_xy.shape["x"])
+            local_rows = int(self.Omega.shape[1]) // px
+            om_full, b_full, d_full = self.read_row_slab(
+                0, local_rows, include_odd=include_odd)
+            if consume:
+                self.release()
+            take = ((lambda x: x) if (lo, hi) == (0, self.n_poles)
+                    else (lambda x: x[lo:hi]))
+            return take(om_full), take(b_full), (None if d_full is None else take(d_full))
         take = ((lambda x: x) if (lo, hi) == (0, self.n_poles)
                 else (lambda x: x[lo:hi]))
         B_odd = (take(self.B_odd)
@@ -3789,6 +4238,7 @@ def integrate_sigma_store(
     matrix_counts=None,
     print_fn=print,
     consume_source=False,
+    _force_pole_slabs: int | None = None,
 ):
     """Read, unfold, consume, and release one pole range at a time.
 
@@ -3831,15 +4281,37 @@ def integrate_sigma_store(
             gc.collect()
 
     def run(reader):
+        is_host_mem = isinstance(reader, MemoryPoleSource) and bool(reader.host_staged)
+        ledger_r = getattr(reader, "ledger", {}) or {}
+        if isinstance(reader, MemoryPoleSource):
+            om_complex = bool(np.issubdtype(np.dtype(reader.Omega.dtype), np.complexfloating))
+            has_odd_r = reader.B_odd is not None
+            _nq_default = int(reader.Omega.shape[1]) if getattr(reader.Omega, "ndim", 0) >= 2 else 1
+        else:
+            om_complex = True
+            has_odd_r = bool(ledger_r.get("ordered_residues", False))
+            _nq_default = (
+                int(np.prod((meta.nkx, meta.nky, meta.nkz)))
+                if all(hasattr(meta, a) for a in ("nkx", "nky", "nkz"))
+                else int(getattr(meta, "nk_tot", 1))
+            )
+        p_meta = dict(
+            n_q=int(ledger_r.get("n_q", _nq_default)),
+            has_odd=has_odd_r,
+            omega_is_complex=om_complex,
+        )
         return _integrate_sigma_batches(
-            wfns, batches(reader), int(n_poles), plan, request, meta,
+            wfns, () if is_host_mem else batches(reader), int(n_poles), plan, request, meta,
             mesh_xy, pole_batch_size=batch_size, brackets=brackets,
             band_counts=band_counts, odd_residue_off=odd_residue_off,
             q_wedge=q_wedge, tau_capacity=tau_capacity,
             tau_kernel_factory=tau_kernel_factory, omega_grid_ry=omega_grid_ry,
             keep_branches=keep_branches, matrix_counts=matrix_counts,
             print_fn=print_fn, consume_poles=consume_source,
-            already_packed=bool(getattr(reader, "already_packed", False)))
+            already_packed=bool(getattr(reader, "already_packed", False)),
+            host_pole_source=(reader if is_host_mem else None),
+            pole_meta=p_meta,
+            _force_pole_slabs=_force_pole_slabs)
 
     if isinstance(fit_src, (PoleReader, MemoryPoleSource)):
         return run(fit_src)
@@ -3999,6 +4471,7 @@ def compute_sigma_c_mpa_omega_grid(
     keep_branches=False,
     print_fn=print,
     consume_source=False,
+    _force_pole_slabs: int | None = None,
 ):
     """Read a fitted MPA store, derive its windows, and compute Sigma_c.
 
@@ -4185,22 +4658,31 @@ def compute_sigma_c_mpa_omega_grid(
                     if extra_edges:
                         certificate = augment_tangential_pole_summaries(
                             certificate, union_freq, extra_edges)
-        for lo in (() if tangential else range(0, n_poles, int(pole_batch_size))):
-            hi = min(lo + int(pole_batch_size), n_poles)
-            Omega, B, B_odd = reader.read(
-                slice(lo, hi), unfold=getattr(reader, "q_wedge", None) is None,
-                return_sharded=True, to_unit="Ry", include_odd=True)
-            _refuse_nonfinite_pole_slab(lo, Omega, B, B_odd)
-            B_res = _geometry_residue(B, B_odd)
-            slab = summarize_sigma_poles(
-                Omega, B_res, branches,
-                regularization_width_ry=regularization_width_ry,
-                edge_factor=edge_factor, pole_offset=lo)
-            if extra_edges:
-                slab = _augment_mpa_pole_summaries(slab, Omega, B_res, extra_edges)
-            summaries.extend(slab)
-            del Omega, B, B_odd, B_res
-            gc.collect()
+        if not tangential and isinstance(reader, MemoryPoleSource) and reader.host_staged:
+            with timing.section("sigma.census"):
+                summaries.extend(reader.summarize_host_staged(
+                    branches,
+                    regularization_width_ry=regularization_width_ry,
+                    edge_factor=edge_factor,
+                    extra_edges=extra_edges,
+                ))
+        else:
+            for lo in (() if tangential else range(0, n_poles, int(pole_batch_size))):
+                hi = min(lo + int(pole_batch_size), n_poles)
+                Omega, B, B_odd = reader.read(
+                    slice(lo, hi), unfold=getattr(reader, "q_wedge", None) is None,
+                    return_sharded=True, to_unit="Ry", include_odd=True)
+                _refuse_nonfinite_pole_slab(lo, Omega, B, B_odd)
+                B_res = _geometry_residue(B, B_odd)
+                slab = summarize_sigma_poles(
+                    Omega, B_res, branches,
+                    regularization_width_ry=regularization_width_ry,
+                    edge_factor=edge_factor, pole_offset=lo)
+                if extra_edges:
+                    slab = _augment_mpa_pole_summaries(slab, Omega, B_res, extra_edges)
+                summaries.extend(slab)
+                del Omega, B, B_odd, B_res
+                gc.collect()
         # Overlap Green operand placement compilation with CPU minimax rule planning.
         _pre_subtile_faces = None
         if (tau_kernel_factory is None and sector_context is None
@@ -4447,7 +4929,8 @@ def compute_sigma_c_mpa_omega_grid(
                     tau_capacity=geometry.get("sc_tau_capacity"),
                     tau_kernel_factory=tau_kernel_factory, omega_grid_ry=grid_ry,
                     keep_branches=keep_branches, matrix_counts=band_matrix_counts,
-                    print_fn=print_fn, consume_source=consume_source)
+                    print_fn=print_fn, consume_source=consume_source,
+                    _force_pole_slabs=_force_pole_slabs)
         # odd_reference=False: the caller builds its own D=0 reference (the GN
         # arm does, in ppm_pipeline), so a second twin here would be a whole
         # extra sweep whose sigma_c_odd_kij nobody reads.
@@ -4464,7 +4947,8 @@ def compute_sigma_c_mpa_omega_grid(
             band_counts=band_counts, odd_residue_off=True,
             tau_kernel_factory=tau_kernel_factory, omega_grid_ry=grid_ry,
             matrix_counts=band_matrix_counts,
-            print_fn=lambda *args, **kwargs: None)
+            print_fn=lambda *args, **kwargs: None,
+            _force_pole_slabs=_force_pole_slabs)
         return _attach_ordered_odd_sigma(total, even)
 
 

@@ -1261,12 +1261,80 @@ def _packed_dynamic_sigma_channels(
     return sig_x, None, None, photon_head_sigma_diag, photon_head_sigma_basis, sigma_lorentz
 
 
+def compute_bare_exchange_channel(
+    wfns,
+    V_q,
+    meta,
+    mesh_xy,
+    *,
+    config,
+    mode,
+    Gij=None,
+    static_head_terms=None,
+    wfns_transverse=None,
+    bispinor_v_q_path=None,
+    mu_bases=None,
+    occupation_state=None,
+):
+    """Compute bare exchange ``(sig_x, sigma_lorentz)`` (shared by Sigma and early host-staged exchange)."""
+    from .cohsex_sigma import compute_sigma_x
+
+    _bispinor_sigma = (
+        wfns_transverse is not None and bispinor_v_q_path is not None)
+    retain_lorentz = _bispinor_sigma and (
+        not mode.is_pole_route or config.debug.sigma_lorentz_debug_output)
+    # Charge pending input work to its boundary, not to exchange.
+    with timing.section("sigma.input_wait"):
+        timing.stage_wait(wfns, wfns_transverse, V_q, Gij)
+    with timing.section("sigma.exchange") as sec:
+        sigma_x_result = compute_sigma_x(
+            wfns, V_q, meta, mesh_xy,
+            Gij=Gij,
+            static_head_terms=static_head_terms,
+            wfns_transverse=wfns_transverse,
+            bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
+            occupation_state=occupation_state,
+            return_transverse=retain_lorentz,
+        )
+        sec.watch(sigma_x_result)
+    sigma_lorentz = None
+    if retain_lorentz:
+        sig_x, sig_x_b = sigma_x_result
+        sigma_lorentz = jnp.stack((
+            sig_x - sig_x_b,
+            jnp.zeros_like(sig_x_b),
+            sig_x_b,
+        ))
+    else:
+        sig_x = sigma_x_result
+    if Gij is None:
+        from common.production_report import emit_milestone
+        _sx_shape = tuple(int(d) for d in np.shape(sig_x))
+        _nb_s = int(getattr(meta, "nb_sigma", _sx_shape[-1] if _sx_shape else 0))
+        _nk_s = _sx_shape[0] if _sx_shape else int(getattr(meta, "nk_tot", 0))
+        _sx_details: list[tuple[str, str]] = [
+            ("matrix", f"{_nb_s} x {_nb_s} bands on {_nk_s} k"),
+        ]
+        if bool(getattr(config, "bispinor", False)):
+            _sb_on = bool(getattr(config, "bispinor_transverse_exchange", True))
+            _sb_skip = int(getattr(config, "bispinor_transverse_exchange_skip_bands", 0) or 0)
+            _sb_txt = ("active" + (f" (skip {_sb_skip} core bands)" if _sb_skip > 0 else "")
+                       if _sb_on else "disabled (bispinor_transverse_exchange = false)")
+            _sx_details.append(("transverse Sigma^B", _sb_txt))
+        emit_milestone(
+            "Computed bare exchange Sigma_x",
+            elapsed_s=sec.elapsed,
+            details=_sx_details,
+        )
+    return sig_x, sigma_lorentz
+
+
 def _static_sigma_channels(
         Gij, V_q, W_by_role, bispinor_v_q_path, config, hartree_basis_rotation, mesh_xy,
         meta, mode, mu_bases, occupation_state, photon_response, print_fn,
-        static_head_terms, wfns, wfns_transverse):
+        static_head_terms, wfns, wfns_transverse, *, precomputed_sigma_x=None):
     """Produce static Sigma channels through the existing mode owners."""
-    from .cohsex_sigma import compute_cohsex_sigma, compute_sigma_x
+    from .cohsex_sigma import compute_cohsex_sigma
     W_static = W_by_role.get("static", V_q)
     builds_static_screened = mode_builds_channels(
         mode, SigmaChannel.SX, SigmaChannel.COH)
@@ -1331,54 +1399,46 @@ def _static_sigma_channels(
                 jnp.zeros_like(sig_x_b),
                 sig_x_b,
             ))
+    elif precomputed_sigma_x is not None:
+        sig_x, sigma_lorentz = precomputed_sigma_x
+        sig_sx = sig_coh = None
     else:
-        _bispinor_sigma = (
-            wfns_transverse is not None and bispinor_v_q_path is not None)
-        retain_lorentz = _bispinor_sigma and (
-            not mode.is_pole_route or config.debug.sigma_lorentz_debug_output)
-        # Charge pending input work to its boundary, not to exchange.
-        with timing.section("sigma.input_wait"):
-            timing.stage_wait(wfns, wfns_transverse, V_q, Gij)
-        with timing.section("sigma.exchange") as sec:
-            sigma_x_result = compute_sigma_x(
+        import dataclasses as _dc
+        from common import collectives as _coll
+        v_raw = getattr(V_q, "values", V_q)
+        if isinstance(v_raw, (_coll.HostSpill, _coll.QHostSpill)):
+            # QSGW host-staged mode: W is already off-device; temporarily restore
+            # V_q for Sigma_x and immediately delete the device copy afterward.
+            v_dev = (
+                _coll.restore_q_host_spill(v_raw, consume=False)
+                if isinstance(v_raw, _coll.QHostSpill)
+                else _coll.restore_from_host(v_raw, consume=False)
+            )
+            V_eval = _dc.replace(V_q, values=v_dev) if hasattr(V_q, "values") else v_dev
+            try:
+                sig_x, sigma_lorentz = compute_bare_exchange_channel(
+                    wfns, V_eval, meta, mesh_xy,
+                    config=config, mode=mode, Gij=Gij,
+                    static_head_terms=static_head_terms,
+                    wfns_transverse=wfns_transverse,
+                    bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
+                    occupation_state=occupation_state,
+                )
+                jax.block_until_ready(sig_x if sigma_lorentz is None else (sig_x, sigma_lorentz))
+            finally:
+                if isinstance(v_dev, jax.Array) and not v_dev.is_deleted():
+                    v_dev.delete()
+                del v_dev, V_eval
+        else:
+            sig_x, sigma_lorentz = compute_bare_exchange_channel(
                 wfns, V_q, meta, mesh_xy,
-                Gij=Gij,
+                config=config, mode=mode, Gij=Gij,
                 static_head_terms=static_head_terms,
                 wfns_transverse=wfns_transverse,
                 bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
                 occupation_state=occupation_state,
-                return_transverse=retain_lorentz,
             )
-            sec.watch(sigma_x_result)
-        if retain_lorentz:
-            sig_x, sig_x_b = sigma_x_result
-            sigma_lorentz = jnp.stack((
-                sig_x - sig_x_b,
-                jnp.zeros_like(sig_x_b),
-                sig_x_b,
-            ))
-        else:
-            sig_x = sigma_x_result
         sig_sx = sig_coh = None
-        if Gij is None:
-            from common.production_report import emit_milestone
-            _sx_shape = tuple(int(d) for d in np.shape(sig_x))
-            _nb_s = int(getattr(meta, "nb_sigma", _sx_shape[-1] if _sx_shape else 0))
-            _nk_s = _sx_shape[0] if _sx_shape else int(getattr(meta, "nk_tot", 0))
-            _sx_details: list[tuple[str, str]] = [
-                ("matrix", f"{_nb_s} x {_nb_s} bands on {_nk_s} k"),
-            ]
-            if bool(getattr(config, "bispinor", False)):
-                _sb_on = bool(getattr(config, "bispinor_transverse_exchange", True))
-                _sb_skip = int(getattr(config, "bispinor_transverse_exchange_skip_bands", 0) or 0)
-                _sb_txt = ("active" + (f" (skip {_sb_skip} core bands)" if _sb_skip > 0 else "")
-                           if _sb_on else "disabled (bispinor_transverse_exchange = false)")
-                _sx_details.append(("transverse Sigma^B", _sb_txt))
-            emit_milestone(
-                "Computed bare exchange Sigma_x",
-                elapsed_s=sec.elapsed,
-                details=_sx_details,
-            )
     return W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis
 
 
@@ -1814,7 +1874,8 @@ def _compute_ppm_sigma(
             f"needs its own branch here, a row in "
             f"gw_config.MODE_SIGMA_CHANNELS, and a case in "
             f"gw.screening.screening_requests_for.")
-    if "probe" not in W_by_role:
+    prefitted_ppm = W_by_role.get("ppm_prefitted")
+    if prefitted_ppm is None and "probe" not in W_by_role:
         raise KeyError(
             f"compute_sigma_xc: PPM mode {mode!r} requires "
             f"W_by_role['probe'] (set by screening_requests_for).")
@@ -1822,7 +1883,9 @@ def _compute_ppm_sigma(
         consume_screening=consume_screening,
         wfns=wfns,
         V_q=V_q,
-        W_static_q=W_static, W_probe_q=W_by_role["probe"],
+        W_static_q=W_static,
+        W_probe_q=W_by_role.get("probe"),
+        prefitted_ppm=prefitted_ppm,
         quad=quad,
         config=config, meta=meta, mesh_xy=mesh_xy,
         head_resolver=head_resolver,
@@ -1957,6 +2020,7 @@ def compute_sigma_xc(
     fixed_quadrature_session=None,
     print_fn: Callable = print,
     consume_screening: bool = False,
+    precomputed_sigma_x: tuple | None = None,
 ) -> SigmaResult:
     """Produce Sigma and Hartree fields; see docs/theory/bispinor-gw.md#dyson.
 
@@ -1970,9 +2034,11 @@ def compute_sigma_xc(
         Gij, config, mode, print_fn)
     _builds_static_screened = mode_builds_channels(
         mode, SigmaChannel.SX, SigmaChannel.COH)
+    _has_prefitted_ppm = "ppm_prefitted" in W_by_role
     _should_spill_w = (
         bool(consume_screening)
         and not _builds_static_screened
+        and not _has_prefitted_ppm
         and mode is not ComputeMode.X_ONLY
         and mode is not ComputeMode.COHSEX
         and bool(W_by_role)
@@ -1985,7 +2051,7 @@ def compute_sigma_xc(
         (W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis) = _static_sigma_channels(
             Gij, V_q, W_by_role, bispinor_v_q_path, config, hartree_basis_rotation, mesh_xy, meta,
             mode, mu_bases, occupation_state, photon_response, print_fn, static_head_terms, wfns,
-            wfns_transverse)
+            wfns_transverse, precomputed_sigma_x=precomputed_sigma_x)
         if photon_response is not None:
             # The packed static photon response is consumed: its static channels were its
             # last reader, so its V and W end here, before Hartree and the tau sweep (3.1 GB

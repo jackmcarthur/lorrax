@@ -1105,9 +1105,9 @@ def refuse_hl_ppm_without_trs(config, sym) -> None:
 def compute_ppm_sigma_pipeline(
     *,
     wfns,
-    V_q: jax.Array,
-    W_static_q: jax.Array,
-    W_probe_q: jax.Array,
+    V_q: jax.Array | None,
+    W_static_q: jax.Array | None,
+    W_probe_q: jax.Array | None,
     quad,
     config: LorraxConfig,
     meta,
@@ -1122,6 +1122,7 @@ def compute_ppm_sigma_pipeline(
     e_qp_ev=None,
     print_fn=print,
     consume_screening: bool = False,
+    prefitted_ppm=None,
 ) -> PPMOutputs:
     """Run the GN/HL-PPM dynamic Σ^c(ω) pipeline given pre-computed W's.
 
@@ -1189,108 +1190,91 @@ def compute_ppm_sigma_pipeline(
             else 1j * float(config.ppm.omega_p)
         )
 
-        # Step 1: PPM pole fit
-        q_neg = None
-        if not is_hl:
-            from ffi import _services
-            _services.ensure_on_path()
-            from symmetry_maps import q_negation_index
-            q_neg = q_negation_index(tuple(int(v) for v in meta.kgrid))
-        # ORDERED ORIENTATIONS: GN on a deck whose MEASURED time-reversal
-        # verdict is false.  The same predicate that routed the probe χ₀
-        # through the ordered kernel in ``gw.screening.compute_screening``
-        # (one measurement, ``SymMaps.trs_allowed``, read the same way) now
-        # tells the fit to split W(iω_p) into its Hermitian and
-        # anti-Hermitian halves.  HL keeps the single-residue fit: a
-        # real-axis probe cannot carry the odd residue
-        # (``docs/theory/gn-ppm-nonhermitian.md`` §6), so an
-        # ordered store refuses HL at setup (``refuse_hl_ppm_without_trs``).
-        from .screening import _trs_verdict
-        ordered = bool((not is_hl) and (_trs_verdict(sym) is False))
-        # GN fits on the q wedge (owner, 2026-09-25): W(0), W(iω_p) and V
-        # share the run's wedge, every count weights a row by its star and
-        # the tail closure reads -q through the unfold tables.  HL (a
-        # real-axis probe, solved on the full zone) and an unreduced q grid
-        # fit on the full zone.
-        from .cohsex_sigma import interaction_operator
-        W0_op = interaction_operator(W_static_q)
-        Wp_op = interaction_operator(W_probe_q)
-        V_op = interaction_operator(V_q)
-        # A source observer needs the original model/supports after Sigma.
+        # Step 1: PPM pole fit (or consume pre-fitted host-staged poles directly).
         observing = observing_window_source()
         consume_ppm = bool(consume_screening) and not observing
-        consume_supports = (
-            False if not consume_ppm else
-            ("probe" if consume_screening == "keep_static" else True)
-        )
-        on_wedge = (not is_hl and not W0_op.is_whole_zone()
-                    and Wp_op.same_wedge(W0_op, any_rule=True))
-        if on_wedge:
-            fit_inputs = (W0_op.values, Wp_op.values, V_op.restrict(W0_op).values)
-            q_wedge = dataclasses.replace(W0_op, values=None, load=None)
-            wedge_kw = dict(q_star=W0_op.star_sizes(),
-                            q_partner=W0_op.minus_q_partner(meta.kgrid, mesh_xy),
-                            q_wedge=q_wedge)
-        else:
-            fit_inputs = (W0_op.unfold(mesh_xy), Wp_op.unfold(mesh_xy), V_op.unfold(mesh_xy))
-            wedge_kw = {}
-            if consume_supports:
-                drop_orig = []
-                if (consume_supports is True
-                        and fit_inputs[0] is not W0_op.values
-                        and isinstance(W0_op.values, jax.Array)):
-                    drop_orig.append(W0_op.values)
-                if (consume_supports in (True, "probe")
-                        and fit_inputs[1] is not Wp_op.values
-                        and isinstance(Wp_op.values, jax.Array)):
-                    drop_orig.append(Wp_op.values)
-                if drop_orig:
-                    jax.block_until_ready(fit_inputs[:2])
-                    for arr in drop_orig:
-                        if not arr.is_deleted():
-                            arr.delete()
-        # The fit's plan and the fit are the TD-aGW screening update's too
-        # (``ppm_sigma.screening_update``, docs/theory/td_agw_dynamical.md Eq. 6).
-        fit_plan = pole_fit_plan(
-            fit_inputs[2], probe_omega, mesh_xy,
-            wedge=wedge_kw,
-            fallback_omega=config.ppm.fallback_omega,
-            n_nodes_static=quad.node_count,
-            model_label=label,
-            n_mu_logical=int(meta.n_rmu),
-            mu_active_mask=getattr(meta, 'mu_active_mask', None),
-            q_neg_index=q_neg,
-            # User-ruled GN variant: re-anchor the exact 0.2% tails at the fit
-            # owner before the box planner sees the reduced
-            # support.  This is lossy versus BGW finite-pole parity; HL is a
-            # different real-axis model and is deliberately unchanged.
-            coarsen_extreme_tails=not is_hl,
-            ordered=ordered,
-            solve_extent=int(getattr(meta, 'mu_solve_extent', meta.n_rmu)),
-        )
-        _v_released = False
-
-        def _release_v_once(_v_fit=fit_plan["V_q"], _v_is_temp=(fit_plan["V_q"] is not V_op.values)):
-            nonlocal _v_released
-            if _v_released:
-                return
-            _v_released = True
-            if _v_is_temp and isinstance(_v_fit, jax.Array) and not _v_fit.is_deleted():
-                _v_fit.delete()
-            _maybe_release_v_after_fit()
-
-        ppm = fit_pole_model(
-            fit_inputs[0], fit_inputs[1], fit_plan,
-            print_fn=print_fn, consume_supports=consume_supports,
-            on_v_consumed=_release_v_once if consume_ppm else None,
-        )
         screening_source = {}
-        if any(obs.screening for obs in _WINDOW_SOURCE_OBSERVERS):
-            screening_source = dict(fit_plan=fit_plan, W_supports=(
-                jnp.copy(fit_inputs[0]), jnp.copy(fit_inputs[1])))
-        del fit_inputs, fit_plan, W0_op, Wp_op, V_op, _release_v_once
-        if not _v_released:
+        if prefitted_ppm is not None:
+            ppm = prefitted_ppm
             _maybe_release_v_after_fit()
+        else:
+            q_neg = None
+            if not is_hl:
+                from ffi import _services
+                _services.ensure_on_path()
+                from symmetry_maps import q_negation_index
+                q_neg = q_negation_index(tuple(int(v) for v in meta.kgrid))
+            from .screening import _trs_verdict
+            ordered = bool((not is_hl) and (_trs_verdict(sym) is False))
+            from .cohsex_sigma import interaction_operator
+            W0_op = interaction_operator(W_static_q)
+            Wp_op = interaction_operator(W_probe_q)
+            V_op = interaction_operator(V_q)
+            consume_supports = (
+                False if not consume_ppm else
+                ("probe" if consume_screening == "keep_static" else True)
+            )
+            on_wedge = (not is_hl and not W0_op.is_whole_zone()
+                        and Wp_op.same_wedge(W0_op, any_rule=True))
+            if on_wedge:
+                fit_inputs = (W0_op.values, Wp_op.values, V_op.restrict(W0_op).values)
+                q_wedge = dataclasses.replace(W0_op, values=None, load=None)
+                wedge_kw = dict(q_star=W0_op.star_sizes(),
+                                q_partner=W0_op.minus_q_partner(meta.kgrid, mesh_xy),
+                                q_wedge=q_wedge)
+            else:
+                fit_inputs = (W0_op.unfold(mesh_xy), Wp_op.unfold(mesh_xy), V_op.unfold(mesh_xy))
+                wedge_kw = {}
+                if consume_supports:
+                    drop_orig = []
+                    if (consume_supports is True
+                            and fit_inputs[0] is not W0_op.values
+                            and isinstance(W0_op.values, jax.Array)):
+                        drop_orig.append(W0_op.values)
+                    if (consume_supports in (True, "probe")
+                            and fit_inputs[1] is not Wp_op.values
+                            and isinstance(Wp_op.values, jax.Array)):
+                        drop_orig.append(Wp_op.values)
+                    if drop_orig:
+                        jax.block_until_ready(fit_inputs[:2])
+                        for arr in drop_orig:
+                            if not arr.is_deleted():
+                                arr.delete()
+            fit_plan = pole_fit_plan(
+                fit_inputs[2], probe_omega, mesh_xy,
+                wedge=wedge_kw,
+                fallback_omega=config.ppm.fallback_omega,
+                n_nodes_static=quad.node_count,
+                model_label=label,
+                n_mu_logical=int(meta.n_rmu),
+                mu_active_mask=getattr(meta, 'mu_active_mask', None),
+                q_neg_index=q_neg,
+                coarsen_extreme_tails=not is_hl,
+                ordered=ordered,
+                solve_extent=int(getattr(meta, 'mu_solve_extent', meta.n_rmu)),
+            )
+            _v_released = False
+
+            def _release_v_once(_v_fit=fit_plan["V_q"], _v_is_temp=(fit_plan["V_q"] is not V_op.values)):
+                nonlocal _v_released
+                if _v_released:
+                    return
+                _v_released = True
+                if _v_is_temp and isinstance(_v_fit, jax.Array) and not _v_fit.is_deleted():
+                    _v_fit.delete()
+                _maybe_release_v_after_fit()
+
+            ppm = fit_pole_model(
+                fit_inputs[0], fit_inputs[1], fit_plan,
+                print_fn=print_fn, consume_supports=consume_supports,
+                on_v_consumed=_release_v_once if consume_ppm else None,
+            )
+            if any(obs.screening for obs in _WINDOW_SOURCE_OBSERVERS):
+                screening_source = dict(fit_plan=fit_plan, W_supports=(
+                    jnp.copy(fit_inputs[0]), jnp.copy(fit_inputs[1])))
+            del fit_inputs, fit_plan, W0_op, Wp_op, V_op, _release_v_once
+            if not _v_released:
+                _maybe_release_v_after_fit()
 
         # Step 2: precompile + run Σ^c(ω, k, m, n)
         #

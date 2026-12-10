@@ -514,13 +514,33 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
                 mesh_xy=mesh_xy)
 
 
-def finish(state, W_q):
-    """(F χ) W, the Woodbury dressing, and the deposit for the restart writer."""
+def fchiw_slice(state, q: int, W_q_slice):
+    """Compute one ``q`` row of ``(F χ) W`` from a 1-q ``W_q_slice`` ``(1, mu, mu)``."""
+    mesh_xy = state["mesh_xy"]
+    fchi, _, _ = _lr_programs(mesh_xy)
+    q_i = int(q)
+    return _run_lr_program(
+        "LR F chi W (1-q)", fchi, state["Fchi"][q_i:q_i + 1], W_q_slice, np.float64(1.0)
+    )
+
+
+def finish_from_fchiw(state, FchiW):
+    """Finish Woodbury dressing and deposit ``W0_lr`` from pre-contracted ``FchiW`` ``(Q, n_L, mu)``.
+
+    Used by both :func:`finish` (single source of truth) and Tier-2 1-q
+    host-staged Dyson so ``W(0)`` never needs to be re-materialized across all
+    ``Q`` on GPU to compute ``(Ft, P)``.
+    """
+    import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     mesh_xy = state["mesh_xy"]
-    fchi, _, dressed = _lr_programs(mesh_xy)
-    FchiW = _run_lr_program("LR F chi W", fchi, state['Fchi'], W_q, np.float64(1.0))
+    _, _, dressed = _lr_programs(mesh_xy)
+    if isinstance(FchiW, (list, tuple)):
+        row = NamedSharding(mesh_xy, P(None, None, ("x", "y")))
+        FchiW = jnp.concatenate(FchiW, axis=0)
+        import jax
+        FchiW = jax.lax.with_sharding_constraint(FchiW, row)
     from common.collectives import device_put_process_local
     v = device_put_process_local(state['ch'].v, NamedSharding(mesh_xy, P()))
     Ft, P_device = _run_lr_program("LR Woodbury dressing", dressed,
@@ -562,6 +582,14 @@ def finish(state, W_q):
           f"(sys_dim {state['sys_dim']}, |G_z| <= {state['n_z']}); P definiteness "
           f"max λ_max/|λ_min| {worst:.3e}; dressed form factors F~ and P "
           f"deposited for the restart")
+
+
+def finish(state, W_q):
+    """(F χ) W, the Woodbury dressing, and the deposit for the restart writer."""
+    mesh_xy = state["mesh_xy"]
+    fchi, _, _ = _lr_programs(mesh_xy)
+    FchiW = _run_lr_program("LR F chi W", fchi, state['Fchi'], W_q, np.float64(1.0))
+    return finish_from_fchiw(state, FchiW)
 
 
 # ---------------------------------------------------------------------------

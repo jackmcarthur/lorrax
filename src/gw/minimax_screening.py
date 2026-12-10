@@ -790,16 +790,9 @@ def _star_weighted_count(mask, w):
     return jnp.sum(mask.astype(jnp.int64) * w.astype(jnp.int64)[:, None, None]).astype(jnp.float64)
 
 
-@partial(
-    jax.jit,
-    static_argnames=("tail_divisor", "xy_mesh", "q_star", "q_partner"),
-    donate_argnums=(0, 1),
-)
-def _coarsen_gn_ppm_extreme_tails(
+def _coarsen_gn_ppm_tail_mask_impl(
     omega_qmunu,
-    B_qmunu,
     valid_qmunu,
-    Wc0_qmunu,
     q_neg_index,
     fallback_omega,
     *,
@@ -808,47 +801,18 @@ def _coarsen_gn_ppm_extreme_tails(
     q_star=None,
     q_partner=None,
 ):
-    """Apply the lossy user-ruled GN tail policy without a tensor gather.
+    """Single source of truth for GN-PPM extreme-tail order-statistic boundaries & orbit closure.
 
-    Positive IEEE-754 float64 values have monotonically ordered signed-int64
-    bit patterns.  Two simultaneous 63-step lower-bound searches therefore
-    recover the exact lower/upper order-statistic boundaries using only
-    scalar reductions on the input sharding.  No pole-sized host value or
-    index array is made.  Each exact per-lane candidate mask is then reduced
-    to its group-closure interior over the physical orbit
-    ``(q,mu,nu)``, ``(q,nu,mu)``, ``(-q,mu,nu)``, ``(-q,nu,mu)`` (with the
-    natural collapses on diagonals and self-negative q; the (mu, nu) swap is
-    one X<->Y tile permute, :func:`common.collectives.transpose_xy`, on
-    ``xy_mesh``).  On the q wedge every count weights a row by its star
-    size (``q_star``) and the -q lanes come from ``q_partner`` (the wedge
-    row and centroid permutation of -q), so the budget, the boundaries and
-    the orbit interior are the full-zone field's.  An orbit is changed
-    only if every member was already inside the same tail candidate; a
-    one-ulp boundary split therefore retains the whole orbit.  This can only
-    undershoot the per-tail budget, never exceed it, and all selected lanes
-    share the one replacement anchor below.
-
-    The replacement frequency is the configured fallback clipped into the
-    retained central support.  Thus the operation can never enlarge the
-    fitted Ω range.  Its residue is recomputed from the GN static identity
-
-        Wc(0) = -2 B / Ω,  hence  B' = -Wc(0) Ω' / 2.
-
-    It cannot also preserve the leading high-frequency moment ``2 B Ω``:
-    imposing both identities gives ``Ω'^2 = Ω^2`` for nonzero Wc(0), so any
-    nontrivial real-positive coarsening must choose one.  Static W is the
-    fitted observable and is preserved exactly to the arithmetic precision
-    of the existing fit; the high-frequency moment and strict BGW finite-pole
-    parity are not.  The box planner remains downstream and partitions this
-    reduced support; this policy does not replace it.
+    Operates purely on ``Omega`` (float64) and ``valid`` (bool) with zero
+    dependence on ``Wc0`` or ``B``.  Shared by both resident
+    :func:`_coarsen_gn_ppm_extreme_tails` and host-staged
+    :func:`_coarsen_gn_ppm_tail_mask`.
     """
     if tail_divisor < 2:
         raise ValueError("tail_divisor must be an integer >= 2")
 
     omega = jnp.asarray(omega_qmunu, dtype=jnp.float64)
-    B = jnp.asarray(B_qmunu, dtype=jnp.complex128)
     valid = jnp.asarray(valid_qmunu, dtype=bool)
-    Wc0 = jnp.asarray(Wc0_qmunu, dtype=jnp.complex128)
     fallback = jnp.asarray(fallback_omega, dtype=jnp.float64)
     if omega.ndim != 3 or omega.shape[-2] != omega.shape[-1]:
         raise ValueError(
@@ -936,27 +900,131 @@ def _coarsen_gn_ppm_extreme_tails(
     retained = eligible & (~tail)
     retained_min = jnp.min(jnp.where(retained, omega, jnp.inf))
     retained_max = jnp.max(jnp.where(retained, omega, -jnp.inf))
-    anchor = jnp.where(
+    anchor_raw = jnp.where(
         jnp.any(retained),
         jnp.clip(fallback, retained_min, retained_max),
         fallback,
     )
-    omega_out = jnp.where(tail, anchor, omega)
-    B_out = jnp.where(
-        tail,
-        -0.5 * Wc0 * anchor.astype(jnp.complex128),
-        B,
-    )
+    omega_out = jnp.where(tail, anchor_raw, omega)
     omega_min_after = jnp.min(jnp.where(eligible, omega_out, jnp.inf))
     omega_max_after = jnp.max(jnp.where(eligible, omega_out, -jnp.inf))
     nan = jnp.asarray(jnp.nan, dtype=jnp.float64)
-    anchor = jnp.where(has_budget & (n_valid > 0), anchor, nan)
+    anchor_reported = jnp.where(has_budget & (n_valid > 0), anchor_raw, nan)
+    return (
+        tail, anchor_raw, anchor_reported,
+        count(lower), count(upper),
+        omega_min_after, omega_max_after,
+        omega_out,
+    )
+
+
+@partial(
+    jax.jit,
+    static_argnames=("tail_divisor", "xy_mesh", "q_star", "q_partner"),
+)
+def _coarsen_gn_ppm_tail_mask(
+    omega_qmunu,
+    valid_qmunu,
+    q_neg_index,
+    fallback_omega,
+    *,
+    tail_divisor: int = GN_PPM_EXTREME_TAIL_DIVISOR,
+    xy_mesh=None,
+    q_star=None,
+    q_partner=None,
+):
+    """Compute the orbit-closed extreme-tail mask and anchor without ``Wc0`` or ``B``.
+
+    Returns ``(tail_mask, anchor, n_low, n_high, omega_min_after, omega_max_after)``.
+    Peak GPU residency is ``0.75 * QM`` (``Omega`` + ``valid`` + bool masks).
+    """
+    (tail, _anchor_raw, anchor_reported,
+     n_low, n_high, omega_min_after, omega_max_after, _omega_out) = (
+        _coarsen_gn_ppm_tail_mask_impl(
+            omega_qmunu, valid_qmunu, q_neg_index, fallback_omega,
+            tail_divisor=tail_divisor, xy_mesh=xy_mesh,
+            q_star=q_star, q_partner=q_partner,
+        )
+    )
+    return (
+        tail, anchor_reported,
+        n_low, n_high,
+        omega_min_after, omega_max_after,
+    )
+
+
+@partial(
+    jax.jit,
+    static_argnames=("tail_divisor", "xy_mesh", "q_star", "q_partner"),
+    donate_argnums=(0, 1),
+)
+def _coarsen_gn_ppm_extreme_tails(
+    omega_qmunu,
+    B_qmunu,
+    valid_qmunu,
+    Wc0_qmunu,
+    q_neg_index,
+    fallback_omega,
+    *,
+    tail_divisor: int,
+    xy_mesh=None,
+    q_star=None,
+    q_partner=None,
+):
+    """Apply the lossy user-ruled GN tail policy without a tensor gather.
+
+    Positive IEEE-754 float64 values have monotonically ordered signed-int64
+    bit patterns.  Two simultaneous 63-step lower-bound searches therefore
+    recover the exact lower/upper order-statistic boundaries using only
+    scalar reductions on the input sharding.  No pole-sized host value or
+    index array is made.  Each exact per-lane candidate mask is then reduced
+    to its group-closure interior over the physical orbit
+    ``(q,mu,nu)``, ``(q,nu,mu)``, ``(-q,mu,nu)``, ``(-q,nu,mu)`` (with the
+    natural collapses on diagonals and self-negative q; the (mu, nu) swap is
+    one X<->Y tile permute, :func:`common.collectives.transpose_xy`, on
+    ``xy_mesh``).  On the q wedge every count weights a row by its star
+    size (``q_star``) and the -q lanes come from ``q_partner`` (the wedge
+    row and centroid permutation of -q), so the budget, the boundaries and
+    the orbit interior are the full-zone field's.  An orbit is changed
+    only if every member was already inside the same tail candidate; a
+    one-ulp boundary split therefore retains the whole orbit.  This can only
+    undershoot the per-tail budget, never exceed it, and all selected lanes
+    share the one replacement anchor below.
+
+    The replacement frequency is the configured fallback clipped into the
+    retained central support.  Thus the operation can never enlarge the
+    fitted Ω range.  Its residue is recomputed from the GN static identity
+
+        Wc(0) = -2 B / Ω,  hence  B' = -Wc(0) Ω' / 2.
+
+    It cannot also preserve the leading high-frequency moment ``2 B Ω``:
+    imposing both identities gives ``Ω'^2 = Ω^2`` for nonzero Wc(0), so any
+    nontrivial real-positive coarsening must choose one.  Static W is the
+    fitted observable and is preserved exactly to the arithmetic precision
+    of the existing fit; the high-frequency moment and strict BGW finite-pole
+    parity are not.  The box planner remains downstream and partitions this
+    reduced support; this policy does not replace it.
+    """
+    B = jnp.asarray(B_qmunu, dtype=jnp.complex128)
+    Wc0 = jnp.asarray(Wc0_qmunu, dtype=jnp.complex128)
+    (tail, anchor_raw, anchor_reported,
+     n_low, n_high, omega_min_after, omega_max_after, omega_out) = (
+        _coarsen_gn_ppm_tail_mask_impl(
+            omega_qmunu, valid_qmunu, q_neg_index, fallback_omega,
+            tail_divisor=tail_divisor, xy_mesh=xy_mesh,
+            q_star=q_star, q_partner=q_partner,
+        )
+    )
+    B_out = jnp.where(
+        tail,
+        -0.5 * Wc0 * anchor_raw.astype(jnp.complex128),
+        B,
+    )
     return (
         omega_out, B_out,
-        count(lower),
-        count(upper),
+        n_low, n_high,
         omega_min_after, omega_max_after,
-        anchor,
+        anchor_reported,
     )
 
 @partial(jax.jit, static_argnums=(4,))
@@ -1229,6 +1297,235 @@ def _gn_ppm_odd_residue(anti_qmunu, omega_qmunu, z_probe):
     D = (1j * anti) * scale.astype(jnp.complex128)
     return jnp.where(omega > 0.0, D,
                      jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
+
+
+@partial(jax.jit, donate_argnums=(0, 1), static_argnames=("n_log", "ordered", "xy_mesh"))
+def _gn_ppm_fit_1q_from_w(
+    W0_q,
+    Wprobe_q,
+    V_q,
+    z_probe,
+    fallback,
+    mu_active_mask,
+    star_q,
+    *,
+    n_log: int,
+    ordered: bool,
+    xy_mesh=None,
+):
+    """Fused 1-q subtraction ``Wc = W - V`` + raw GN/HL-PPM fit donating ``(W0_q, Wprobe_q)``.
+
+    Shares :func:`_gn_ppm_fit_kernel` / :func:`_gn_ppm_fit_kernel_ordered` as its
+    single source of truth.  ``star_q`` is a 1-element int64 array carrying this
+    wedge row's star weight (``[1]`` on the full zone).
+    """
+    Wc0_q = jnp.asarray(W0_q, dtype=jnp.complex128) - jnp.asarray(V_q, dtype=jnp.complex128)
+    Wci_q = jnp.asarray(Wprobe_q, dtype=jnp.complex128) - jnp.asarray(V_q, dtype=jnp.complex128)
+    if ordered:
+        o, b, g, _, nm, omin, omax, rmin, anti = _gn_ppm_fit_kernel_ordered(
+            Wc0_q, Wci_q, z_probe, fallback, n_log, mu_active_mask, xy_mesh
+        )
+    else:
+        o, b, g, _, nm, omin, omax, rmin = _gn_ppm_fit_kernel(
+            Wc0_q, Wci_q, z_probe, fallback, n_log, mu_active_mask
+        )
+        anti = None
+    weight = jnp.asarray(star_q, dtype=jnp.int64).reshape((1,))
+    ng = _star_weighted_count(g, weight)
+    modes = nm * jnp.sum(weight, dtype=jnp.int64).astype(jnp.float64)
+    return o, b, g, anti, ng, modes, omin, omax, rmin
+
+
+@partial(jax.jit, donate_argnums=(0,))
+def _gn_ppm_rescale_tail_b_slice(B_q, omega_q, tail_q, anchor):
+    """1-q tail-lane residue update ``B' = B * (anchor / Omega)`` without ``Wc0``.
+
+    On every tail lane ``eligible == True`` so ``B = -0.5 * Wc0 * Omega`` already
+    holds with ``Omega > 0``.  Dividing by ``where(tail, Omega, 1.0)`` keeps dead
+    ``Omega == 0`` lanes free of 0/0 NaNs while matching ``-0.5 * Wc0 * anchor``
+    to ``< 4e-16``.
+    """
+    B_c = jnp.asarray(B_q, dtype=jnp.complex128)
+    om = jnp.asarray(omega_q, dtype=jnp.float64)
+    t = jnp.asarray(tail_q, dtype=bool)
+    safe_om = jnp.where(t, om, jnp.asarray(1.0, dtype=jnp.float64))
+    scale = (jnp.asarray(anchor, dtype=jnp.float64) / safe_om).astype(jnp.complex128)
+    return jnp.where(t, B_c * scale, B_c)
+
+
+@partial(jax.jit, donate_argnums=(0,))
+def _gn_ppm_apply_tail_omega_inplace(omega_all, tail_mask, anchor):
+    """In-place ``Omega = where(tail, anchor, Omega)``."""
+    return jnp.where(
+        jnp.asarray(tail_mask, dtype=bool),
+        jnp.asarray(anchor, dtype=jnp.float64),
+        jnp.asarray(omega_all, dtype=jnp.float64),
+    )
+
+
+def finalize_host_staged_gn_ppm_fit(
+    Omega_host,
+    B_host,
+    valid_host,
+    *,
+    a_odd_host=None,
+    z_probe: complex,
+    fallback_omega: float,
+    n_valid: int,
+    omega_min_raw: float,
+    omega_max_raw: float,
+    coarsen_extreme_tails: bool,
+    ordered: bool,
+    q_neg_index=None,
+    q_star=None,
+    q_partner=None,
+    xy_mesh=None,
+):
+    """Run exact global tail coarsening + 1-q odd residue on host-staged ``QHostSpill`` poles.
+
+    Peak GPU during tail coarsening is ``0.75 * QM`` (``Omega`` + ``valid`` + bool
+    masks); ``B_host`` and ``a_odd_host`` are updated strictly 1 ``q`` at a time
+    so ``Wc0`` is never needed and ``B_host``/``B_odd_host`` never materialize on
+    GPU simultaneously.
+
+    Returns ``(Omega_host, B_host, B_odd_host, stats_dict)`` where ``stats_dict``
+    carries ``n_tail_low``, ``n_tail_high``, ``omega_min_after``, ``omega_max_after``,
+    ``tail_anchor_omega``, and ``odd_even_residue_ratio`` (when ``ordered``).
+    """
+    from common import collectives
+
+    nq = int(Omega_host.shape[0])
+    fb = jnp.asarray(float(fallback_omega), dtype=jnp.float64)
+    z_j = jnp.asarray(complex(z_probe), dtype=jnp.complex128)
+    q_star_tuple = None if q_star is None else tuple(int(v) for v in np.asarray(q_star, dtype=np.int64).reshape(-1))
+
+    n_tail_low = 0
+    n_tail_high = 0
+    omega_min_after = float(omega_min_raw)
+    omega_max_after = float(omega_max_raw)
+    tail_anchor = float("nan")
+    odd_even_residue_ratio = None
+    B_odd_host = None
+
+    if coarsen_extreme_tails:
+        if q_partner is None:
+            if q_neg_index is None:
+                raise ValueError(
+                    "finalize_host_staged_gn_ppm_fit: coarsen_extreme_tails=True requires "
+                    "q_neg_index (full BZ) or q_partner (q wedge)."
+                )
+            _qneg = np.asarray(q_neg_index, dtype=np.int32)
+        else:
+            _qneg = np.arange(nq, dtype=np.int32)
+
+        Omega_dev = collectives.restore_q_host_spill(Omega_host, consume=True)
+        valid_dev = collectives.restore_q_host_spill(valid_host, consume=False)
+        try:
+            (tail_mask, anchor_j, n_low_j, n_high_j,
+             omega_min_after_j, omega_max_after_j) = _coarsen_gn_ppm_tail_mask(
+                Omega_dev, valid_dev, _qneg, fb,
+                tail_divisor=GN_PPM_EXTREME_TAIL_DIVISOR,
+                xy_mesh=xy_mesh, q_star=q_star_tuple, q_partner=q_partner,
+            )
+        finally:
+            if isinstance(valid_dev, jax.Array) and not valid_dev.is_deleted():
+                valid_dev.delete()
+            del valid_dev
+
+        n_tail_low = int(_scalar_to_host_float(n_low_j))
+        n_tail_high = int(_scalar_to_host_float(n_high_j))
+        if n_valid:
+            omega_min_after = _scalar_to_host_float(omega_min_after_j)
+            omega_max_after = _scalar_to_host_float(omega_max_after_j)
+        tail_anchor = _scalar_to_host_float(anchor_j)
+
+        budget = int(n_valid) // GN_PPM_EXTREME_TAIL_DIVISOR
+        if n_tail_low > budget or n_tail_high > budget:
+            if isinstance(tail_mask, jax.Array) and not tail_mask.is_deleted():
+                tail_mask.delete()
+            if isinstance(Omega_dev, jax.Array) and not Omega_dev.is_deleted():
+                Omega_dev.delete()
+            raise RuntimeError(
+                "GATE gn_ppm_extreme_tail_budget: "
+                f"gn_ppm_extreme_tail_counts got: low={n_tail_low}, "
+                f"high={n_tail_high}; want: each count <= budget={budget} "
+                f"({1.0 / GN_PPM_EXTREME_TAIL_DIVISOR:.3%} of valid modes); "
+                "why: tail coarsening may alter only its bounded extreme-mode "
+                "allocation.")
+        if n_valid and (
+                omega_min_after < float(omega_min_raw)
+                or omega_max_after > float(omega_max_raw)):
+            if isinstance(tail_mask, jax.Array) and not tail_mask.is_deleted():
+                tail_mask.delete()
+            if isinstance(Omega_dev, jax.Array) and not Omega_dev.is_deleted():
+                Omega_dev.delete()
+            raise RuntimeError(
+                "GATE gn_ppm_extreme_tail_range: omega_support got: "
+                f"before=[{omega_min_raw}, {omega_max_raw}], "
+                f"after=[{omega_min_after}, {omega_max_after}]; want: "
+                "after support contained in before support; why: tail "
+                "coarsening may contract but must never enlarge fitted pole "
+                "support.")
+
+        b_max = 0.0
+        if n_tail_low > 0 or n_tail_high > 0:
+            for q in range(nq):
+                B_q = collectives.slice_host_spill(B_host, q, q + 1)
+                B_q = _gn_ppm_rescale_tail_b_slice(
+                    B_q, Omega_dev[q:q + 1], tail_mask[q:q + 1], anchor_j
+                )
+                if ordered:
+                    b_max = max(b_max, float(jax.device_get(jnp.max(jnp.abs(B_q)))))
+                collectives.write_q_host_slice(B_host, q, B_q, delete=True)
+            Omega_dev = _gn_ppm_apply_tail_omega_inplace(Omega_dev, tail_mask, anchor_j)
+        elif ordered:
+            for q in range(nq):
+                B_q = collectives.slice_host_spill(B_host, q, q + 1)
+                b_max = max(b_max, float(jax.device_get(jnp.max(jnp.abs(B_q)))))
+                if isinstance(B_q, jax.Array) and not B_q.is_deleted():
+                    B_q.delete()
+        if isinstance(tail_mask, jax.Array) and not tail_mask.is_deleted():
+            tail_mask.delete()
+        del tail_mask
+
+        if ordered and a_odd_host is not None:
+            d_max = 0.0
+            for q in range(nq):
+                a_q = collectives.slice_host_spill(a_odd_host, q, q + 1)
+                d_q = _gn_ppm_odd_residue(a_q, Omega_dev[q:q + 1], z_j)
+                d_max = max(d_max, float(jax.device_get(jnp.max(jnp.abs(d_q)))))
+                collectives.write_q_host_slice(a_odd_host, q, d_q, delete=True)
+            B_odd_host = a_odd_host
+            odd_even_residue_ratio = d_max / b_max if b_max > 0.0 else d_max
+
+        Omega_host = collectives.spill_to_q_host(Omega_dev, delete=True)
+    elif ordered and a_odd_host is not None:
+        b_max = 0.0
+        d_max = 0.0
+        for q in range(nq):
+            B_q = collectives.slice_host_spill(B_host, q, q + 1)
+            b_max = max(b_max, float(jax.device_get(jnp.max(jnp.abs(B_q)))))
+            if isinstance(B_q, jax.Array) and not B_q.is_deleted():
+                B_q.delete()
+            om_q = collectives.slice_host_spill(Omega_host, q, q + 1)
+            a_q = collectives.slice_host_spill(a_odd_host, q, q + 1)
+            d_q = _gn_ppm_odd_residue(a_q, om_q, z_j)
+            d_max = max(d_max, float(jax.device_get(jnp.max(jnp.abs(d_q)))))
+            if isinstance(om_q, jax.Array) and not om_q.is_deleted():
+                om_q.delete()
+            collectives.write_q_host_slice(a_odd_host, q, d_q, delete=True)
+        B_odd_host = a_odd_host
+        odd_even_residue_ratio = d_max / b_max if b_max > 0.0 else d_max
+
+    stats = dict(
+        n_tail_low=n_tail_low,
+        n_tail_high=n_tail_high,
+        omega_min_after=omega_min_after,
+        omega_max_after=omega_max_after,
+        tail_anchor_omega=tail_anchor,
+        odd_even_residue_ratio=odd_even_residue_ratio,
+    )
+    return Omega_host, B_host, B_odd_host, stats
 
 
 def solve_laplace_minimax_interval(

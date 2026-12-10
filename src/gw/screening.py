@@ -31,6 +31,7 @@ looks them up by string, so no enum/registry retrofit is needed.
 from __future__ import annotations
 
 import dataclasses
+import os
 
 from dataclasses import dataclass
 from typing import Callable
@@ -94,6 +95,308 @@ class ScreeningRequest:
 
     omega_ry: complex
     role: str
+
+
+# ---------------------------------------------------------------------------
+# Automatic GPU budget trigger & CPU backend guard (zero manual switches)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ScreeningHostStagingPlan:
+    """Automatic host-staging plan shared by runtime screening and preflight memory planning.
+
+    ``mode`` is ``"resident"`` (incumbent bit-identical path) or ``"host_staged"``.
+    ``dyson_tier`` is ``0`` (resident), ``1`` (``V_q`` on ``QHostSpill``, ``chi0 -> W``
+    mutated in-place 1-q on GPU), or ``2`` (both ``V_q`` and ``chi0`` on ``QHostSpill``,
+    strictly 1-q Dyson solve).  ``disk_backed_w0`` is True when ``2 * QM`` exceeds
+    the per-process host RAM budget and ``persist_w0`` is active so ``W0_qmunu``
+    streams through the restart HDF5 file.
+    """
+
+    mode: str
+    dyson_tier: int
+    disk_backed_w0: bool
+    reason: str
+    resident_peak_bytes: float
+    staged_peak_bytes: float
+    dyson_t1_bytes: float
+    dyson_t2_bytes: float
+    budget_bytes: float
+    host_bytes: float
+
+
+def screening_host_staging_plan(
+    *,
+    n_mu: int,
+    n_q: int,
+    ranks: int,
+    F_bytes: float,
+    budget_bytes: float,
+    platform: str,
+    mode: str = "gn_ppm",
+    trs_allowed: bool = True,
+    persist_w0: bool = True,
+    contexts_bytes: float = 0.0,
+    lu_ws_res_bytes: float = 0.0,
+    lu_ws_t1_bytes: float | None = None,
+    lu_ws_t2_bytes: float | None = None,
+    qc_res: int | None = None,
+    host_budget_bytes: float | None = None,
+    observing: bool = False,
+    diagrams: str = "w_rpa",
+    source: str = "compute",
+    static_photon: bool = False,
+    has_head_channel: bool = False,
+    _force_host_staged: bool | None = None,
+    _force_dyson_tier: int | None = None,
+) -> ScreeningHostStagingPlan:
+    """Single source of truth deciding resident vs host-staged screening + Dyson tier.
+
+    Hard CPU guard: when ``platform.upper() == "CPU"``, ALWAYS returns
+    ``mode="resident"`` (since host RAM == device RAM on CPU) unless the internal
+    test-only override ``_force_host_staged=True`` is explicitly passed.
+    """
+    from .w_isdf import dyson_q_chunk
+
+    ranks_i = max(1, int(ranks))
+    n_mu_i = max(0, int(n_mu))
+    n_q_i = max(1, int(n_q))
+    M = 16.0 * float(n_mu_i) * float(n_mu_i) / float(ranks_i)
+    QM = float(n_q_i) * M
+    F = max(0.0, float(F_bytes))
+    budget = max(0.0, float(budget_bytes))
+    ctx = max(0.0, float(contexts_bytes))
+    mode_s = str(getattr(mode, "value", mode)).strip().lower()
+    is_ppm = mode_s in ("gn_ppm", "hl_ppm")
+
+    qc = (int(qc_res) if qc_res is not None
+          else dyson_q_chunk(n_mu_i, n_q_i, ranks_i, budget, contexts=ctx))
+    lu_res = max(0.0, float(lu_ws_res_bytes))
+    lu_t1 = lu_res if lu_ws_t1_bytes is None else max(0.0, float(lu_ws_t1_bytes))
+    lu_t2 = lu_t1 if lu_ws_t2_bytes is None else max(0.0, float(lu_ws_t2_bytes))
+
+    slab_cap = float(256 << 20)
+    persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
+    n_w_persist = 2 if is_ppm else 1
+
+    resident_dyson = 2.0 * QM + float(2 * qc + 2) * M + F + lu_res + ctx
+    resident_persist = (
+        (float(1 + n_w_persist) * QM + F + persist_stage) if persist_w0 else 0.0
+    )
+    resident_fit = (
+        ((3.5625 if trs_allowed else 4.5625) * QM + F + M) if is_ppm else 0.0
+    )
+    resident_peak = max(resident_dyson, resident_persist, resident_fit)
+
+    dyson_t1 = 1.0 * QM + 4.0 * M + F + lu_t1 + ctx
+    dyson_t2 = 4.0 * M + F + lu_t2 + ctx
+
+    def _resident(reason: str) -> ScreeningHostStagingPlan:
+        return ScreeningHostStagingPlan(
+            mode="resident",
+            dyson_tier=0,
+            disk_backed_w0=False,
+            reason=reason,
+            resident_peak_bytes=resident_peak,
+            staged_peak_bytes=resident_peak,
+            dyson_t1_bytes=dyson_t1,
+            dyson_t2_bytes=dyson_t2,
+            budget_bytes=budget,
+            host_bytes=0.0,
+        )
+
+    if _force_host_staged is False:
+        return _resident("forced_resident")
+
+    diagrams_s = str(getattr(diagrams, "value", diagrams)).strip().lower()
+    source_s = str(source).strip().lower()
+    if mode_s not in ("gn_ppm", "hl_ppm", "cohsex"):
+        return _resident(f"unsupported_mode({mode_s})")
+    if observing:
+        return _resident("observing_window_source")
+    if diagrams_s != "w_rpa":
+        return _resident(f"diagrams={diagrams_s}")
+    if source_s != "compute":
+        return _resident(f"source={source_s}")
+    if static_photon:
+        return _resident("static_photon_response")
+    if has_head_channel:
+        return _resident("head_channel_active")
+
+    is_accelerator = str(platform or "").strip().upper() != "CPU"
+    if not is_accelerator and _force_host_staged is not True:
+        return _resident("cpu_backend_guard")
+
+    should_stage = (_force_host_staged is True) or (is_accelerator and resident_peak > budget)
+    if not should_stage:
+        return _resident("fits_device_budget")
+
+    if _force_dyson_tier in (1, 2):
+        dyson_tier = int(_force_dyson_tier)
+    else:
+        dyson_tier = 1 if dyson_t1 <= budget else 2
+
+    disk_backed_w0 = bool(
+        persist_w0
+        and is_ppm
+        and host_budget_bytes is not None
+        and (2.0 * QM) > float(host_budget_bytes)
+    )
+    staged_dyson = dyson_t1 if dyson_tier == 1 else dyson_t2
+    staged_persist = (M + F + persist_stage) if persist_w0 else 0.0
+    staged_fit = (
+        max(staged_dyson, 0.75 * QM + F, 1.0 * QM + 2.0 * F) if is_ppm else staged_dyson
+    )
+    staged_peak = max(staged_dyson, staged_persist, staged_fit)
+    host_bytes = (1.0 * QM if disk_backed_w0 else 2.0 * QM) if is_ppm else 1.0 * QM
+    reason = (
+        f"forced_host_staged(T{dyson_tier})"
+        if _force_host_staged is True
+        else f"resident_peak({resident_peak / 1e9:.2f}GB)>budget({budget / 1e9:.2f}GB)->T{dyson_tier}"
+    )
+    return ScreeningHostStagingPlan(
+        mode="host_staged",
+        dyson_tier=dyson_tier,
+        disk_backed_w0=disk_backed_w0,
+        reason=reason,
+        resident_peak_bytes=resident_peak,
+        staged_peak_bytes=staged_peak,
+        dyson_t1_bytes=dyson_t1,
+        dyson_t2_bytes=dyson_t2,
+        budget_bytes=budget,
+        host_bytes=host_bytes,
+    )
+
+
+def _wfns_face_bytes_per_rank(wfns, meta, mesh_xy) -> float:
+    """Exact per-rank canonical face bytes ``F`` (``psi_mun + psi_nmu``)."""
+    ranks = max(1, int(mesh_xy.size))
+    carrier = getattr(wfns, "green_parent", None) or wfns if wfns is not None else None
+    if carrier is not None:
+        psi_mun = getattr(carrier, "psi_mun", None)
+        psi_nmu = getattr(carrier, "psi_nmu", None)
+        if psi_mun is not None and psi_nmu is not None:
+            b0 = int(np.prod(psi_mun.shape)) * int(np.dtype(psi_mun.dtype).itemsize)
+            b1 = int(np.prod(psi_nmu.shape)) * int(np.dtype(psi_nmu.dtype).itemsize)
+            return float(b0 + b1) / float(ranks)
+    from runtime.padding import padded_mu_extent
+    n_mu = int(padded_mu_extent(int(meta.n_rmu), mesh_xy))
+    n_parent = int(getattr(meta, "nk_tot", 1))
+    nb = int(getattr(meta, "nb_sigma", 1))
+    ns = max(1, int(getattr(meta, "nspinor", 1)))
+    return float(2 * 16 * n_parent * nb * ns * n_mu) / float(ranks)
+
+
+def screening_host_staging_plan_for_run(
+    mode,
+    config,
+    meta,
+    mesh_xy,
+    *,
+    wfns=None,
+    V_q=None,
+    sym=None,
+    head_channel=None,
+    budget_bytes: float | None = None,
+    _force_host_staged: bool | None = None,
+    _force_dyson_tier: int | None = None,
+) -> ScreeningHostStagingPlan:
+    """Resolve :class:`ScreeningHostStagingPlan` for a live GW run (one-shot or SC)."""
+    from common.gpu_utils import device_budget_bytes, host_bytes_per_process
+    from distrib_la import mesh_platform
+    from lxkit import memory as _mem
+    from runtime.padding import padded_mu_extent
+    from .gw_config import uses_static_photon_response
+    from .ppm_pipeline import observing_window_source
+    from .w_isdf import (
+        dyson_contexts,
+        dyson_lu_workspace,
+        dyson_q_chunk,
+        dyson_room,
+    )
+
+    platform = mesh_platform(mesh_xy)
+    ranks = max(1, int(mesh_xy.size))
+    budget = float(device_budget_bytes()) if budget_bytes is None else float(budget_bytes)
+
+    v_val = getattr(V_q, "values", V_q)
+    if v_val is not None and hasattr(v_val, "shape") and len(v_val.shape) == 3:
+        n_q = int(v_val.shape[0])
+        n_mu = int(v_val.shape[1])
+    else:
+        n_q = (int(np.asarray(sym.q_irr_full_idx).shape[0])
+               if (sym is not None and getattr(sym, "q_irr_full_idx", None) is not None)
+               else int(getattr(meta, "nk_tot", 1)))
+        n_mu = int(padded_mu_extent(int(meta.n_rmu), mesh_xy))
+
+    F_bytes = _wfns_face_bytes_per_rank(wfns, meta, mesh_xy)
+    trs_allowed = bool(getattr(sym, "trs_allowed", True)) if sym is not None else True
+    persist_w0 = (
+        driver_persists_w0(mode, config)
+        and bool(getattr(config, "write_restart_tensors", True))
+    )
+    diagrams = coerce_screening_diagrams(
+        getattr(getattr(config, "screening", None), "diagrams", ScreeningDiagrams.W_RPA)
+    )
+    source = str(getattr(getattr(config, "screening", None), "source", "compute"))
+    static_photon = bool(uses_static_photon_response(config))
+    has_hc = (
+        head_channel is not None
+        and str(getattr(head_channel, "mode", "off")) != "off"
+    )
+
+    ctx_term = dyson_contexts(platform) if ranks > 1 else _mem.Term()
+    sec_ctx = (
+        float(_mem.run().get("second_context", 0.0))
+        if (ranks > 1 and str(platform).upper() == "CUDA" and ctx_term.fixed == 0.0)
+        else 0.0
+    )
+    ctx_bytes = float(ctx_term.fixed) + sec_ctx
+    dyson_budget = max(0.0, budget - sec_ctx)
+    qc_res = dyson_q_chunk(n_mu, n_q, ranks, dyson_budget, contexts=float(ctx_term.fixed))
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+
+    def _safe_lu_ws(tier: int) -> float:
+        if ranks <= 1 or str(platform).upper() != "CUDA":
+            return 0.0
+        try:
+            rm = dyson_room(
+                n_mu, n_q, ranks, dyson_budget, float(ctx_term.fixed),
+                q_chunk=(qc_res if tier == 0 else 1), host_staged_tier=tier,
+            )
+            return float(dyson_lu_workspace(n_mu, px, py, platform=platform, room=rm).at(ranks))
+        except (ValueError, RuntimeError):
+            return 0.0
+
+    try:
+        host_budget = float(host_bytes_per_process())
+    except Exception:
+        host_budget = None
+
+    return screening_host_staging_plan(
+        n_mu=n_mu,
+        n_q=n_q,
+        ranks=ranks,
+        F_bytes=F_bytes,
+        budget_bytes=budget,
+        platform=platform,
+        mode=mode,
+        trs_allowed=trs_allowed,
+        persist_w0=persist_w0,
+        contexts_bytes=ctx_bytes,
+        lu_ws_res_bytes=_safe_lu_ws(0),
+        lu_ws_t1_bytes=_safe_lu_ws(1),
+        lu_ws_t2_bytes=_safe_lu_ws(2),
+        qc_res=qc_res,
+        host_budget_bytes=host_budget,
+        observing=observing_window_source(),
+        diagrams=diagrams,
+        source=source,
+        static_photon=static_photon,
+        has_head_channel=has_hc,
+        _force_host_staged=_force_host_staged,
+        _force_dyson_tier=_force_dyson_tier,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -347,10 +650,22 @@ def compute_static_w(
             # gapped minimax χ₀ already accumulated onto the IBZ rows directly
             # (``chi0_on_ibz=True``), so only finite-temperature Matsubara χ₀
             # still slices full-BZ -> IBZ here.
+            from .w_isdf import _is_host_spill
+            _v_op_csw = QirrOperator.of(V_q)
+            _v_is_spill = _is_host_spill(_v_op_csw.values)
             if use_ibz_w:
                 with timing.section("W.slice_to_ibz"):
-                    V_q_solve = QirrOperator.of(V_q).restrict(
-                        QirrOperator(values=None, **wedge[0])).values
+                    if _v_is_spill:
+                        if _v_op_csw.is_whole_zone():
+                            V_q_solve = _q_spill_view(
+                                _v_op_csw.values,
+                                np.asarray(wedge[0]["full_rows"], dtype=np.int64),
+                            )
+                        else:
+                            V_q_solve = _v_op_csw.values
+                    else:
+                        V_q_solve = _v_op_csw.restrict(
+                            QirrOperator(values=None, **wedge[0])).values
                     if chi0_on_ibz:
                         chi0_q_solve = chi0_q
                     else:
@@ -363,7 +678,17 @@ def compute_static_w(
             else:
                 # The full-zone solve (probe roles, an unreduced q grid)
                 # reads V at every q, transient.
-                V_q_solve = QirrOperator.of(V_q).unfold(mesh_xy)
+                if _v_is_spill:
+                    if _v_op_csw.is_whole_zone():
+                        V_q_solve = _v_op_csw.values
+                    else:
+                        _v_restored = collectives.restore_q_host_spill(
+                            _v_op_csw.values, consume=False)
+                        V_q_solve = dataclasses.replace(
+                            _v_op_csw, values=_v_restored).unfold(mesh_xy)
+                        _v_restored.delete()
+                else:
+                    V_q_solve = _v_op_csw.unfold(mesh_xy)
                 chi0_q_solve = chi0_q
             with timing.section("W.compile", announce=True,
                                 label=f"{_w} Dyson compile"):
@@ -466,8 +791,12 @@ def compute_static_w(
                         q_irr_full_idx=sym.q_irr_full_idx,
                         sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
                         L_table=L_table)
-                    W_q_solve, removed = policy.project_fixed_q(
-                        W_q_solve, sym.q_irr_full_idx, donate=True)
+                    try:
+                        W_q_solve, removed = policy.project_fixed_q(
+                            W_q_solve, sym.q_irr_full_idx, donate=True)
+                    except TypeError:
+                        W_q_solve, removed = policy.project_fixed_q(
+                            W_q_solve, sym.q_irr_full_idx)
                     if jax.process_index() == 0 and cov is not None:
                         from common import sanity
                         sanity.report_parent_covariance(
@@ -709,6 +1038,943 @@ def compute_screening(
     return W_by_role
 
 
+def _q_spill_view(qspill: collectives.QHostSpill, row_indices) -> collectives.QHostSpill:
+    """Zero-copy row-subset view of a :class:`QHostSpill` along axis 0."""
+    rows = [int(r) for r in np.asarray(row_indices).reshape(-1)]
+    return collectives.QHostSpill(
+        shape=(len(rows), *qspill.shape[1:]),
+        dtype=qspill.dtype,
+        sharding=qspill.sharding,
+        q_shards=[qspill.q_shards[r] for r in rows],
+    )
+
+
+def _slice_or_unfold_q_host(op_host, q: int, *, on_wedge: bool, mesh_xy):
+    """Stage row ``q`` from a host-staged ``QirrOperator`` (1-q direct slice or 1-q unfold)."""
+    from symmetry_maps import unfold_isdf_operator
+
+    vals = op_host.values
+    if on_wedge or op_host.is_whole_zone():
+        return collectives.slice_host_spill(vals, int(q), int(q) + 1)
+    q_i = int(q)
+    parent = int(op_host.irr_idx[q_i])
+    sym_i = int(op_host.sym_idx[q_i])
+    w_p = collectives.slice_host_spill(vals, parent, parent + 1)
+    if (sym_i == 0
+            and np.array_equal(np.asarray(op_host.sym_perm)[0], np.arange(int(w_p.shape[-1])))
+            and not np.any(np.asarray(op_host.L_table)[0])):
+        return w_p
+    out = unfold_isdf_operator(
+        w_p,
+        irr_idx=np.asarray([0], dtype=np.int32),
+        sym_idx=np.asarray([sym_i], dtype=np.int32),
+        sym_perm=op_host.sym_perm,
+        L_table=op_host.L_table,
+        q_irr_frac=np.asarray(op_host.q_irr_frac, dtype=np.float64)[parent:parent + 1],
+        mesh_xy=mesh_xy,
+        n_sym_spatial=int(op_host.n_sym_spatial),
+        trs_rule=op_host.trs_rule,
+    )
+    if isinstance(w_p, jax.Array) and not w_p.is_deleted():
+        w_p.delete()
+    return out
+
+
+def _q_conjugate_pair_stats_host_staged(W_host, W_template, kgrid, mesh_xy) -> tuple[float, float]:
+    """1-q host-staged ``(max|W_q - conj(W_{-q})|, max|W_q|)`` peaking at ``<= 2 * M`` GPU."""
+    from symmetry_maps import q_negation_index
+    from symmetry_maps import unfold_isdf_operator
+
+    nq = int(W_host.shape[0])
+    if nq == 0:
+        return 0.0, 0.0
+    q_neg = np.asarray(q_negation_index(tuple(int(v) for v in kgrid)), dtype=np.int64)
+    qn = q_neg[np.asarray(W_template.full_rows, dtype=np.int64)]
+    whole = W_template.is_whole_zone()
+    dev = 0.0
+    scale = 0.0
+    for q in range(nq):
+        w_q = collectives.slice_host_spill(W_host, q, q + 1)
+        scale_q = float(jax.device_get(jnp.max(jnp.abs(w_q))))
+        scale = float(np.maximum(scale, scale_q))
+        if whole:
+            mq = int(qn[q])
+            w_mq = w_q if mq == q else collectives.slice_host_spill(W_host, mq, mq + 1)
+            dev_q = float(jax.device_get(jnp.max(jnp.abs(w_q - jnp.conj(w_mq)))))
+            if w_mq is not w_q and isinstance(w_mq, jax.Array) and not w_mq.is_deleted():
+                w_mq.delete()
+        else:
+            parent_mq = int(W_template.irr_idx[int(qn[q])])
+            sym_mq = int(W_template.sym_idx[int(qn[q])])
+            w_par = (w_q if parent_mq == q
+                     else collectives.slice_host_spill(W_host, parent_mq, parent_mq + 1))
+            w_mq = unfold_isdf_operator(
+                w_par,
+                irr_idx=np.asarray([0], dtype=np.int32),
+                sym_idx=np.asarray([sym_mq], dtype=np.int32),
+                sym_perm=W_template.sym_perm,
+                L_table=W_template.L_table,
+                q_irr_frac=np.asarray(W_template.q_irr_frac, dtype=np.float64)[parent_mq:parent_mq + 1],
+                mesh_xy=mesh_xy,
+                n_sym_spatial=int(W_template.n_sym_spatial),
+                trs_rule=W_template.trs_rule,
+            )
+            dev_q = float(jax.device_get(jnp.max(jnp.abs(w_q - jnp.conj(w_mq)))))
+            if isinstance(w_mq, jax.Array) and not w_mq.is_deleted():
+                w_mq.delete()
+            if w_par is not w_q and isinstance(w_par, jax.Array) and not w_par.is_deleted():
+                w_par.delete()
+        dev = float(np.maximum(dev, dev_q))
+        if isinstance(w_q, jax.Array) and not w_q.is_deleted():
+            w_q.delete()
+    return dev, scale
+
+
+@jax.jit
+def _probe_antihermitian_1q_stats(W_q_slice):
+    """Per-q ``(max|(W - W^H)z|, max|Wz|)`` matching ``ppm_sigma._probe_antihermitian_residual``."""
+    n = W_q_slice.shape[-1]
+    phase = jnp.mod(jnp.arange(n, dtype=jnp.float64) * 0.6180339887498949, 1.0)
+    z = jnp.exp(2j * jnp.pi * phase).astype(W_q_slice.dtype)
+    w_z = jnp.einsum("qij,j->qi", W_q_slice, z)
+    wh_z = jnp.conj(jnp.einsum("j,qji->qi", jnp.conj(z), W_q_slice))
+    return jnp.max(jnp.abs(w_z - wh_z)), jnp.max(jnp.abs(w_z))
+
+
+def _merge_covariance_reports(reports: list[dict]) -> dict | None:
+    """Merge per-q ``policy.measure_covariance`` dicts into one parent-level summary."""
+    valid = [r for r in reports if r is not None]
+    if not valid:
+        return None
+    max_abs = 0.0
+    scale = 0.0
+    worst_rel = float("nan")
+    worst_parent = 0
+    worst_sym = 0
+    n_sampled = 0
+    n_avail = 0
+    n_parents = 0
+    for q_idx, r in enumerate(reports):
+        if r is None:
+            continue
+        n_sampled += int(r.get("n_ops_sampled", 0))
+        n_avail += int(r.get("n_ops_available", 0))
+        n_parents += int(r.get("n_parents", 0))
+        r_abs = float(r.get("max_abs", 0.0))
+        r_sc = float(r.get("scale", 0.0))
+        r_rel = float(r.get("max_rel", float("nan")))
+        if r_sc > scale:
+            scale = r_sc
+        if np.isfinite(r_rel) and (not np.isfinite(worst_rel) or r_rel > worst_rel):
+            worst_rel = r_rel
+            max_abs = r_abs
+            worst_parent = q_idx
+            worst_sym = int(r.get("worst_sym", 0))
+    return dict(
+        max_rel=worst_rel,
+        max_abs=max_abs,
+        scale=scale,
+        worst_parent=worst_parent,
+        worst_sym=worst_sym,
+        n_ops_sampled=n_sampled,
+        n_ops_available=n_avail,
+        n_parents=n_parents,
+    )
+
+
+def _compute_static_w_host_staged(
+    wfns,
+    V_op_host,
+    quad,
+    *,
+    e_ref: float,
+    sym,
+    centroid_indices,
+    config,
+    meta,
+    mesh_xy,
+    dyson_tier: int,
+    fermi_surface_swap: jax.Array | None = None,
+    occupation_state=None,
+    print_fn: Callable = print,
+):
+    """Host-staged static role: ``chi0(0)`` -> ``lr_channels`` -> Tier 1/2 1-q Dyson -> ``W0_host``."""
+    from common import sanity
+    from ffi import _services
+    _services.ensure_on_path()
+    from symmetry_maps import QirrOperator
+    from .ppm_pipeline import release_cusolvermp_workspace
+    from .v_q_g_flat import q_wedge
+    from .w_isdf import compute_chi0, precompile_chi0, solve_w
+
+    wedge = q_wedge(
+        sym=sym, centroid_indices=centroid_indices, meta=meta,
+        context="W[static] Dyson solve q-grid reduction (host-staged)",
+    )
+    use_ibz_w = wedge is not None
+    nq_solve = (int(np.asarray(sym.q_irr_full_idx).shape[0]) if use_ibz_w
+                else int(meta.nk_tot))
+    q_sel = sym.q_irr_full_idx if use_ibz_w else None
+    _mu = int(meta.n_rmu)
+    _w = "W[static]"
+    nat = NamedSharding(mesh_xy, P(None, "x", "y"))
+    trs_allowed = _trs_verdict(sym)
+
+    with timing.section("gw_jax.chi0_W"):
+        with jax_profile.trace_section("chi0_W"):
+            if occupation_state is not None:
+                from .w_isdf import compute_chi0_matsubara, _w_solve_pref_scalar
+                with timing.section("chi.exec", announce=True,
+                                    label=f"{_w} finite-temperature static response"):
+                    chi0_q = compute_chi0_matsubara(
+                        wfns, meta, mesh_xy, occupation_state=occupation_state,
+                        nu_indices=(0,), rel_tol=config.minimax_config.target_error,
+                        ordered=not sym.trs_allowed,
+                    )
+                    timing.stage_wait(chi0_q)
+                if fermi_surface_swap is not None:
+                    swap = jnp.asarray(fermi_surface_swap)
+                    expected = (1,) + tuple(int(n) for n in chi0_q.shape[-2:])
+                    if tuple(swap.shape) != expected:
+                        raise ValueError(
+                            "GATE static_fermi_surface_swap: got shape "
+                            f"{tuple(swap.shape)}; want {expected}, the chi0 carrier")
+                    with timing.section("chi.gamma_static", announce=True,
+                                        label=f"{_w} Gamma Fermi-surface block: head measure"):
+                        chi0_q = chi0_q.at[0].add(swap[0] / _w_solve_pref_scalar(meta))
+                        timing.stage_wait(chi0_q)
+                chi0_on_ibz = False
+            else:
+                with timing.section("chi.compile", announce=True,
+                                    label=f"{_w} chi0 compile"):
+                    precompile_chi0(wfns, quad, meta, mesh_xy,
+                                    energy_reference=e_ref, selected_q=q_sel)
+                with timing.section(
+                        "chi.exec", announce=True,
+                        label=f"{_w} chi0 build "
+                              f"({len(np.asarray(quad.tau))} tau nodes, "
+                              f"{nq_solve if use_ibz_w else int(meta.nk_tot)} q, mu={_mu})"):
+                    chi0_q = compute_chi0(wfns, quad, meta, mesh_xy,
+                                          energy_reference=e_ref, selected_q=q_sel)
+                    timing.stage_wait(chi0_q)
+                chi0_on_ibz = use_ibz_w
+
+            if use_ibz_w:
+                with timing.section("W.slice_to_ibz"):
+                    w_full_rows = wedge[0]["full_rows"]
+                    if np.array_equal(np.asarray(V_op_host.full_rows), np.asarray(w_full_rows)):
+                        V_solve_spill = V_op_host.values
+                    elif V_op_host.is_whole_zone():
+                        V_solve_spill = _q_spill_view(V_op_host.values, w_full_rows)
+                    else:
+                        raise ValueError("Host-staged static Dyson: V_q wedge disagrees with W wedge")
+                    if chi0_on_ibz:
+                        chi0_q_solve = chi0_q
+                    else:
+                        from symmetry_maps import slice_q_full_to_ibz
+                        chi0_q_solve = slice_q_full_to_ibz(
+                            chi0_q, sym.q_irr_full_idx, out_sharding=nat)
+                    del chi0_q
+                    chi0_q_solve.block_until_ready()
+            else:
+                if not V_op_host.is_whole_zone():
+                    raise ValueError(
+                        "Host-staged static Dyson on full BZ requires whole-zone V_q_host")
+                V_solve_spill = V_op_host.values
+                chi0_q_solve = chi0_q
+
+            from . import lr_channels
+            with timing.section("W.lr_channels"):
+                lr = lr_channels.begin(
+                    chi0_q_solve, config=config, meta=meta, sym=sym,
+                    centroid_indices=centroid_indices, wedge=wedge,
+                    mesh_xy=mesh_xy)
+
+            batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
+            static_req = ScreeningRequest(omega_ry=0.0 + 0.0j, role="static")
+
+            if int(dyson_tier) == 1:
+                with timing.section(
+                        "W.exec", announce=True,
+                        label=f"{_w} Dyson solve T1 host-staged ({nq_solve} q, mu={_mu}, "
+                              f"{'IBZ wedge' if use_ibz_w else 'full BZ'})"):
+                    W_q_solve = solve_w(
+                        V_solve_spill, chi0_q_solve, meta, mesh_xy,
+                        dyson_solver=config.backend.w_dyson_solver,
+                        distrib_la_batched_route=batched_route,
+                        host_staged_tier=1)
+                    del chi0_q_solve
+                    timing.stage_wait(W_q_solve)
+                if lr is not None:
+                    with timing.section("W.lr_channels"):
+                        lr_channels.finish(lr, W_q_solve)
+                if use_ibz_w:
+                    tables, policy = wedge
+                    q_irr_frac, full_to_irr_idx = tables["q_irr_frac"], tables["irr_idx"]
+                    sym_perm, L_table = tables["sym_perm"], tables["L_table"]
+                    unfold_sym, n_sym_spatial = tables["sym_idx"], tables["n_sym_spatial"]
+                    with timing.section("W.wedge_tables"):
+                        cov = policy.measure_covariance(
+                            W_q_solve, q_irr_frac=q_irr_frac,
+                            q_irr_full_idx=sym.q_irr_full_idx,
+                            sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
+                            L_table=L_table)
+                        W_q_solve, removed = policy.project_fixed_q(
+                            W_q_solve, sym.q_irr_full_idx, donate=True)
+                        if jax.process_index() == 0 and cov is not None:
+                            sanity.report_parent_covariance(
+                                f"W[{_w}] IBZ parents", cov, removed=removed)
+                        W_op_dev = QirrOperator(values=W_q_solve, trs_rule="conj", **tables)
+                        del W_q_solve
+                else:
+                    W_op_dev = QirrOperator.whole_zone(W_q_solve)
+                    del W_q_solve
+                with timing.section("W.gate"):
+                    _gate_w(W_op_dev, static_req, mesh_xy=mesh_xy, print_fn=print_fn,
+                            kgrid=tuple(meta.kgrid), trs_allowed=trs_allowed)
+                W0_gamma = collectives.spill_to_host(
+                    jnp.copy(W_op_dev.representative_row(0)[None]))
+                W0_host = collectives.spill_to_q_host(W_op_dev.values, delete=True)
+                W0_op_host = dataclasses.replace(W_op_dev, values=W0_host)
+                del W_op_dev
+            else:
+                # Tier 2: spill chi0(0) to QHostSpill and solve strictly 1-q at a time.
+                chi0_host = collectives.spill_to_q_host(chi0_q_solve, delete=True)
+                del chi0_q_solve
+                W0_host = collectives.allocate_q_host_spill(chi0_host.shape, np.complex128, nat)
+                fchiw_slices: list = []
+                W0_gamma_box: list = [None]
+                cov_reports: list = []
+                removed_vals: list[float] = []
+                if use_ibz_w:
+                    tables, policy = wedge
+                    q_irr_frac, full_to_irr_idx = tables["q_irr_frac"], tables["irr_idx"]
+                    sym_perm, L_table = tables["sym_perm"], tables["L_table"]
+                    unfold_sym, n_sym_spatial = tables["sym_idx"], tables["n_sym_spatial"]
+                    q_full_idx_arr = np.asarray(jax.device_get(sym.q_irr_full_idx), dtype=np.int64)
+                else:
+                    tables = policy = None
+                    q_full_idx_arr = None
+
+                def _on_static_q(q: int, W_c: jax.Array):
+                    if lr is not None:
+                        fchiw_slices.append(lr_channels.fchiw_slice(lr, q, W_c))
+                    if use_ibz_w:
+                        cov_q = policy.measure_covariance(
+                            W_c, q_irr_frac=q_irr_frac[q:q + 1],
+                            q_irr_full_idx=q_full_idx_arr[q:q + 1],
+                            sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
+                            L_table=L_table)
+                        cov_reports.append(cov_q)
+                        W_c, rem_q = policy.project_fixed_q(
+                            W_c, q_full_idx_arr[q:q + 1], donate=True)
+                        if rem_q is not None:
+                            removed_vals.append(float(rem_q))
+                    sanity.check_finite(f"{_w}[q={q}]", W_c, print_fn=print_fn)
+                    if q == 0:
+                        sanity.check_hermitian(
+                            f"{_w}[q=0]", W_c[0], rtol=1e-6, print_fn=print_fn)
+                        W0_gamma_box[0] = collectives.spill_to_host(jnp.copy(W_c))
+                    return W_c
+
+                with timing.section(
+                        "W.exec", announce=True,
+                        label=f"{_w} Dyson solve T2 1-q host-staged ({nq_solve} q, mu={_mu}, "
+                              f"{'IBZ wedge' if use_ibz_w else 'full BZ'})"):
+                    solve_w(
+                        V_solve_spill, chi0_host, meta, mesh_xy,
+                        dyson_solver=config.backend.w_dyson_solver,
+                        distrib_la_batched_route=batched_route,
+                        on_q_solved=_on_static_q, out_host=W0_host,
+                        release_chi=True, write_output=True, host_staged_tier=2)
+                if lr is not None:
+                    with timing.section("W.lr_channels"):
+                        lr_channels.finish_from_fchiw(lr, fchiw_slices)
+                        for sl in fchiw_slices:
+                            if isinstance(sl, jax.Array) and not sl.is_deleted():
+                                sl.delete()
+                        fchiw_slices.clear()
+                if use_ibz_w:
+                    with timing.section("W.wedge_tables"):
+                        cov_merged = _merge_covariance_reports(cov_reports)
+                        removed_merged = max(removed_vals) if removed_vals else None
+                        if jax.process_index() == 0 and cov_merged is not None:
+                            sanity.report_parent_covariance(
+                                f"W[{_w}] IBZ parents", cov_merged, removed=removed_merged)
+                        W0_op_host = QirrOperator(values=W0_host, trs_rule="conj", **tables)
+                else:
+                    W0_op_host = QirrOperator.whole_zone(W0_host)
+                with timing.section("W.gate"):
+                    if sanity.sanity_enabled():
+                        dev, scale = _q_conjugate_pair_stats_host_staged(
+                            W0_host, W0_op_host, tuple(meta.kgrid), mesh_xy)
+                        sanity.report_q_conjugate_residual(
+                            f"{_w}[all q]", dev, scale, rtol=1e-5, print_fn=print_fn)
+                W0_gamma = W0_gamma_box[0]
+
+            if use_ibz_w:
+                from .restart_q_storage import deposit_pre_unfold
+                deposit_pre_unfold(
+                    "W0_qmunu", W0_host,
+                    n_rmu_logical=int(meta.n_rmu),
+                    q_irr_frac=tables["q_irr_frac"],
+                    irr_idx_q=tables["irr_idx"],
+                    sym_idx_q=tables["sym_idx"],
+                    sym_perm=tables["sym_perm"],
+                    L_table=tables["L_table"],
+                    n_sym_spatial=tables["n_sym_spatial"],
+                    mu_basis=getattr(meta, "mu_basis", None))
+
+    release_cusolvermp_workspace(mesh_xy)
+    return W0_op_host, W0_gamma
+
+
+def compute_screening_host_staged(
+    wfns,
+    V_q,
+    requests: list[ScreeningRequest],
+    *,
+    quad,
+    e_ref: float,
+    sym,
+    centroid_indices,
+    config,
+    meta,
+    mesh_xy,
+    host_plan: ScreeningHostStagingPlan,
+    release_v: bool = False,
+    release_w0: bool = False,
+    tensors_filename: str | None = None,
+    print_fn: Callable = print,
+    iteration_head_response=None,
+    occupation_state=None,
+    _coarsen_extreme_tails: bool | None = None,
+) -> dict:
+    """Automatic host-staged screening + 1-q Dyson + fused 1-q GN/HL-PPM fit.
+
+    ``V_q`` may be a live ``QirrOperator``/``jax.Array`` (which is immediately
+    spilled to ``QHostSpill`` when ``release_v=True`` or copied to ``QHostSpill``
+    with ``delete=False`` when borrowed) OR an already host-staged ``QirrOperator``
+    whose ``.values`` is a ``QHostSpill`` (QSGW cached ``V_q_host``).
+    """
+    import time as _t
+    from common import sanity
+    from common.gpu_utils import record_host_hold
+    from common.progress import LoopProgress
+    from common.units import RYD_TO_EV
+    from distrib_la import mesh_platform
+    from ffi import _services
+    _services.ensure_on_path()
+    from symmetry_maps import QirrOperator, q_negation_index
+    from .minimax_screening import (
+        GN_PPM_EXTREME_TAIL_DIVISOR,
+        _gn_ppm_fit_1q_from_w,
+        build_imag_probe_response_rule,
+        build_real_quadrature,
+        finalize_host_staged_gn_ppm_fit,
+    )
+    from .ppm_pipeline import release_cusolvermp_workspace
+    from .ppm_sigma import PPMBuildResult
+    from .qsgw_head import static_fermi_surface_swap
+    from .v_q_g_flat import q_wedge
+    from .w_isdf import (
+        _is_host_spill,
+        compute_chi0,
+        compute_chi0_imag_ordered,
+        precompile_chi0,
+        precompile_chi0_imag_ordered,
+        solve_w,
+    )
+
+    if not requests:
+        return {}
+
+    try:
+        from common.memory_plan import Plan
+        Plan.record_routing_decision(
+            stage="gw_jax.screening",
+            op="host_staged_screening",
+            shape=f"{getattr(getattr(V_q, 'values', V_q), 'shape', ())}",
+            workspace_bytes=int(host_plan.staged_peak_bytes),
+            room_bytes=int(host_plan.budget_bytes),
+            route=f"host-staged-T{host_plan.dyson_tier}",
+            reason=host_plan.reason,
+            platform=mesh_platform(mesh_xy),
+        )
+    except Exception:
+        pass
+    record_host_hold("screening.host_staged", float(host_plan.host_bytes))
+    log.info(
+        f"  screening host-staged route: Tier {host_plan.dyson_tier} Dyson "
+        f"({host_plan.reason}; est peak {host_plan.staged_peak_bytes / 1e9:.2f} GB "
+        f"vs resident {host_plan.resident_peak_bytes / 1e9:.2f} GB)"
+    )
+
+    V_op_in = QirrOperator.of(V_q)
+    if _is_host_spill(V_op_in.values):
+        V_op_host = V_op_in
+        if isinstance(V_op_host.values, collectives.HostSpill):
+            V_q_dev = collectives.restore_from_host(V_op_host.values, consume=False)
+            V_op_host = dataclasses.replace(
+                V_op_host, values=collectives.spill_to_q_host(V_q_dev, delete=True))
+    else:
+        # Delete device V_q only when caller handed ownership (release_v=True).
+        V_op_host = dataclasses.replace(
+            V_op_in,
+            values=collectives.spill_to_q_host(V_op_in.values, delete=bool(release_v)),
+        )
+
+    bar = LoopProgress(
+        len(requests), title="screening (chi0 -> W, host-staged)", item_name="W role"
+    ).start()
+
+    # Step 1: Static role
+    static_req = next((r for r in requests if r.role == "static"), None)
+    probe_req = next((r for r in requests if r.role == "probe"), None)
+    W_by_role: dict = {"_host_staged_plan": host_plan}
+    gamma_rows: dict = {}
+
+    if static_req is not None:
+        W0_op_host, W0_gamma = _compute_static_w_host_staged(
+            wfns, V_op_host, quad,
+            e_ref=e_ref, sym=sym, centroid_indices=centroid_indices,
+            config=config, meta=meta, mesh_xy=mesh_xy,
+            dyson_tier=host_plan.dyson_tier,
+            fermi_surface_swap=static_fermi_surface_swap(
+                iteration_head_response, wfns, occupation_state,
+                meta=meta, mesh=mesh_xy),
+            occupation_state=occupation_state, print_fn=print_fn,
+        )
+        W_by_role["static"] = W0_op_host
+        gamma_rows["static"] = W0_gamma
+        bar.step()
+
+    if probe_req is None:
+        # COHSEX or static_only: restore W0 to GPU if single static role and not deferred.
+        W_by_role["_gamma_rows"] = gamma_rows
+        bar.finish()
+        return W_by_role
+
+    # Optional disk-backed W0 flush for ultra-tight host RAM (2*QM > host_budget).
+    disk_w0_active = False
+    disk_w0_path = None
+    disk_w0_basis = None
+    disk_w0_n_can = None
+    if (host_plan.disk_backed_w0
+            and tensors_filename is not None
+            and os.path.exists(tensors_filename)
+            and static_req is not None):
+        from .gw_output import _stream_write_w0_slab, restart_tensor_writes_enabled
+        from .restart_q_storage import resolve_restart_q_storage_for_run
+        if restart_tensor_writes_enabled(config, tensors_filename):
+            _qirr_res = resolve_restart_q_storage_for_run(
+                config, sym=sym, centroid_indices=centroid_indices,
+                lattice=None if centroid_indices is None else meta.mu_basis.lattice,
+                print_fn=print_fn, context="W0 early disk-backed flush")
+            if _qirr_res.store_wedge or W0_op_host.is_whole_zone():
+                disk_w0_basis = getattr(meta, "mu_basis", None)
+                if disk_w0_basis is not None and disk_w0_basis.is_identity:
+                    disk_w0_basis = None
+                _stream_write_w0_slab(
+                    tensors_filename, W0_op_host.values,
+                    n_rmu_logical=int(meta.n_rmu),
+                    mesh=mesh_xy, mu_basis=disk_w0_basis, qirr=None, name="W0_qmunu")
+                collectives.release_q_slice(W0_op_host.values, 0, int(W0_op_host.values.shape[0]))
+                disk_w0_active = True
+                disk_w0_path = tensors_filename
+                disk_w0_n_can = (int(disk_w0_basis.n_canonical)
+                                 if disk_w0_basis is not None else int(W0_op_host.values.shape[1]))
+                W_by_role["_w0_flushed_to_disk"] = True
+
+    # Step 2: Probe role + fused 1-q Dyson + 1-q raw GN/HL-PPM fit
+    trs_allowed = _trs_verdict(sym)
+    _tr_odd = trs_allowed is False
+    on_imag = abs(probe_req.omega_ry.imag) > 0.0
+    on_real = abs(probe_req.omega_ry.real) > 0.0
+    if on_imag and on_real:
+        raise ValueError(
+            f"compute_screening_host_staged: complex-axis ω={probe_req.omega_ry!r} not supported")
+    ordered = bool(_tr_odd and on_imag)
+    is_hl = bool(on_real)
+    model_label = "HL-PPM" if is_hl else "GN-PPM"
+
+    if on_imag:
+        quad_used = build_imag_probe_response_rule(
+            quad, abs(probe_req.omega_ry.imag),
+            config.minimax_config, print_fn=print_fn, with_odd_kernel=_tr_odd)
+    else:
+        quad_used = build_real_quadrature(
+            quad, abs(probe_req.omega_ry.real),
+            config.minimax_config, print_fn=print_fn)
+    quadrature_log.record_minimax(
+        "imag" if on_imag else "real", quad_used,
+        omega_ry=abs(probe_req.omega_ry.imag if on_imag else probe_req.omega_ry.real),
+        target=config.minimax_config.target_error)
+
+    wedge_probe = (None if is_hl else q_wedge(
+        sym=sym, centroid_indices=centroid_indices, meta=meta,
+        context="W[probe] Dyson solve q-grid reduction (host-staged)"))
+    use_ibz_probe = wedge_probe is not None
+    nq_probe = (int(np.asarray(sym.q_irr_full_idx).shape[0]) if use_ibz_probe
+                else int(meta.nk_tot))
+    q_sel_probe = sym.q_irr_full_idx if use_ibz_probe else None
+    _mu = int(meta.n_rmu)
+    _w = "W[probe]"
+    nat = NamedSharding(mesh_xy, P(None, "x", "y"))
+    rep0 = NamedSharding(mesh_xy, P())
+
+    with timing.section("gw_jax.chi0_W_probe"):
+        with jax_profile.trace_section("chi0_W_probe"):
+            if ordered:
+                _q_neg = q_negation_index(tuple(int(v) for v in meta.kgrid))
+                with timing.section("chi.compile", announce=True,
+                                    label=f"{_w} chi0 compile (ordered orientations)"):
+                    precompile_chi0_imag_ordered(
+                        wfns, quad_used, meta, mesh_xy, q_neg_index=_q_neg,
+                        energy_reference=e_ref, selected_q=q_sel_probe)
+                with timing.section(
+                        "chi.exec", announce=True,
+                        label=f"{_w} chi0 build ORDERED ORIENTATIONS "
+                              f"({nq_probe} q, mu={_mu})"):
+                    chi0_probe = compute_chi0_imag_ordered(
+                        wfns, quad_used, meta, mesh_xy, q_neg_index=_q_neg,
+                        energy_reference=e_ref, selected_q=q_sel_probe)
+                    timing.stage_wait(chi0_probe)
+            else:
+                with timing.section("chi.compile", announce=True,
+                                    label=f"{_w} chi0 compile"):
+                    precompile_chi0(wfns, quad_used, meta, mesh_xy,
+                                    energy_reference=e_ref, selected_q=q_sel_probe)
+                with timing.section(
+                        "chi.exec", announce=True,
+                        label=f"{_w} chi0 build ({len(np.asarray(quad_used.tau))} tau nodes, "
+                              f"{nq_probe} q, mu={_mu})"):
+                    chi0_probe = compute_chi0(wfns, quad_used, meta, mesh_xy,
+                                              energy_reference=e_ref, selected_q=q_sel_probe)
+                    timing.stage_wait(chi0_probe)
+
+            # Determine whether the fit runs on W0's wedge (GN-PPM with IBZ) or full zone (HL-PPM / nosym).
+            on_wedge_fit = (
+                not is_hl
+                and use_ibz_probe
+                and not W0_op_host.is_whole_zone()
+            )
+            probe_shape = tuple(int(s) for s in chi0_probe.shape)
+            Omega_host = collectives.allocate_q_host_spill(probe_shape, np.float64, nat)
+            B_host = collectives.allocate_q_host_spill(probe_shape, np.complex128, nat)
+            valid_host = collectives.allocate_q_host_spill(probe_shape, bool, nat)
+            a_odd_host = (
+                collectives.allocate_q_host_spill(probe_shape, np.complex128, nat)
+                if ordered else None
+            )
+
+            z_probe = complex(probe_req.omega_ry)
+            fallback_omega = float(config.ppm.fallback_omega)
+            z_j = collectives.device_put_process_local(np.complex128(z_probe), rep0)
+            fb_j = collectives.device_put_process_local(np.float64(fallback_omega), rep0)
+            mu_mask_raw = getattr(meta, "mu_active_mask", None)
+            mu_mask_dev = (
+                None if mu_mask_raw is None else
+                collectives.device_put_process_local(np.asarray(mu_mask_raw, dtype=bool), rep0)
+            )
+            stars_np = (
+                np.asarray(W0_op_host.star_sizes(), dtype=np.int64)
+                if on_wedge_fit else np.ones(nq_probe, dtype=np.int64)
+            )
+
+            if use_ibz_probe:
+                tables_p, policy_p = wedge_probe
+                q_irr_frac_p = tables_p["q_irr_frac"]
+                sym_perm_p, L_table_p = tables_p["sym_perm"], tables_p["L_table"]
+                q_full_idx_p = np.asarray(jax.device_get(sym.q_irr_full_idx), dtype=np.int64)
+            else:
+                tables_p = policy_p = q_full_idx_p = None
+
+            # Can progressively release V_q_host[q] / W0_host[q] when probe accesses rows 1-to-1.
+            can_release_v_per_q = bool(
+                release_v and (on_wedge_fit or V_op_host.is_whole_zone())
+                and int(V_op_host.values.shape[0]) == nq_probe
+            )
+            can_release_w0_per_q = bool(
+                release_w0 and not disk_w0_active
+                and (on_wedge_fit or W0_op_host.is_whole_zone())
+                and int(W0_op_host.values.shape[0]) == nq_probe
+            )
+
+            t_fit_start = _t.perf_counter()
+            n_good_tot = 0.0
+            n_modes_tot = 0.0
+            omega_min_raw = float("inf")
+            omega_max_raw = float("-inf")
+            pair_rel_min = float("inf")
+            anti_num_max = 0.0
+            anti_den_max = 0.0
+            W_probe_gamma_box: list = [None]
+            cov_probe_reports: list = []
+            removed_probe_vals: list[float] = []
+
+            def _read_w0_q(q: int):
+                if disk_w0_active:
+                    from file_io.slab_io import SlabIO
+                    with SlabIO(disk_w0_path, mode="r", mesh=mesh_xy) as sio:
+                        w0_sl = sio.read_slab(
+                            "W0_qmunu", shape=(1, disk_w0_n_can, disk_w0_n_can),
+                            offset=(int(q), 0, 0), partition_spec=P(None, "x", "y"))
+                    if disk_w0_basis is not None:
+                        w0_pk = disk_w0_basis.pack_operator(w0_sl, spec=P(None, "x", "y"))
+                        if isinstance(w0_sl, jax.Array) and not w0_sl.is_deleted():
+                            w0_sl.delete()
+                        w0_sl = w0_pk
+                    return w0_sl
+                return _slice_or_unfold_q_host(W0_op_host, q, on_wedge=on_wedge_fit, mesh_xy=mesh_xy)
+
+            def _on_probe_q(q: int, W_probe_q: jax.Array):
+                nonlocal n_good_tot, n_modes_tot, omega_min_raw, omega_max_raw
+                nonlocal pair_rel_min, anti_num_max, anti_den_max
+
+                if use_ibz_probe and not ordered:
+                    cov_q = policy_p.measure_covariance(
+                        W_probe_q, q_irr_frac=q_irr_frac_p[q:q + 1],
+                        q_irr_full_idx=q_full_idx_p[q:q + 1],
+                        sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm_p,
+                        L_table=L_table_p)
+                    cov_probe_reports.append(cov_q)
+                    W_probe_q, rem_q = policy_p.project_fixed_q(
+                        W_probe_q, q_full_idx_p[q:q + 1], donate=True)
+                    if rem_q is not None:
+                        removed_probe_vals.append(float(rem_q))
+
+                sanity.check_finite(f"{_w}[q={q}]", W_probe_q, print_fn=print_fn)
+                if q == 0:
+                    if on_imag:
+                        if trs_allowed:
+                            sanity.check_hermitian(
+                                f"{_w}[q=0]", W_probe_q[0], rtol=1e-6, print_fn=print_fn)
+                        else:
+                            sanity.check_hermitian(
+                                f"{_w}[q=0]", W_probe_q[0], rtol=1e-6, print_fn=print_fn,
+                                measurement=True, cause=_TR_ODD_W_HERMITICITY_CAUSE)
+                    W_probe_gamma_box[0] = collectives.spill_to_host(jnp.copy(W_probe_q))
+
+                with timing.section("gn_ppm.fit"):
+                    if ordered:
+                        num_q, den_q = (float(v) for v in jax.device_get(
+                            _probe_antihermitian_1q_stats(W_probe_q)))
+                        anti_num_max = max(anti_num_max, num_q)
+                        anti_den_max = max(anti_den_max, den_q)
+
+                    W0_q = _read_w0_q(q)
+                    V_c = _slice_or_unfold_q_host(
+                        V_op_host, q, on_wedge=on_wedge_fit, mesh_xy=mesh_xy)
+                    star_q_dev = collectives.device_put_process_local(
+                        np.asarray([stars_np[q]], dtype=np.int64), rep0)
+                    (o_q, b_q, g_q, anti_q, ng_q, nm_q,
+                     omin_q, omax_q, rmin_q) = _gn_ppm_fit_1q_from_w(
+                        W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, star_q_dev,
+                        n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
+                    )
+                    if isinstance(V_c, jax.Array) and not V_c.is_deleted():
+                        V_c.delete()
+                    del V_c, W0_q
+
+                    ng_f, nm_f, omin_f, omax_f, rmin_f = (
+                        float(v) for v in jax.device_get((ng_q, nm_q, omin_q, omax_q, rmin_q))
+                    )
+                    n_good_tot += ng_f
+                    n_modes_tot += nm_f
+                    omega_min_raw = min(omega_min_raw, omin_f)
+                    omega_max_raw = max(omega_max_raw, omax_f)
+                    pair_rel_min = min(pair_rel_min, rmin_f)
+
+                    collectives.write_q_host_slice(Omega_host, q, o_q, delete=True)
+                    collectives.write_q_host_slice(B_host, q, b_q, delete=True)
+                    collectives.write_q_host_slice(valid_host, q, g_q, delete=True)
+                    if ordered and anti_q is not None:
+                        collectives.write_q_host_slice(a_odd_host, q, anti_q, delete=True)
+
+                    if can_release_v_per_q:
+                        collectives.release_q_slice(V_op_host.values, q, q + 1)
+                    if can_release_w0_per_q:
+                        collectives.release_q_slice(W0_op_host.values, q, q + 1)
+                return None
+
+            batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
+            if host_plan.dyson_tier == 2:
+                chi_probe_in = collectives.spill_to_q_host(chi0_probe, delete=True)
+                del chi0_probe
+            else:
+                chi_probe_in = chi0_probe
+
+            # Solve 1-q probe Dyson fused with 1-q raw GN/HL-PPM fit.
+            if use_ibz_probe or V_op_host.is_whole_zone():
+                if use_ibz_probe and not np.array_equal(
+                        np.asarray(V_op_host.full_rows), np.asarray(wedge_probe[0]["full_rows"])):
+                    V_probe_spill = _q_spill_view(V_op_host.values, wedge_probe[0]["full_rows"])
+                else:
+                    V_probe_spill = V_op_host.values
+                with timing.section(
+                        "W.exec", announce=True,
+                        label=f"{_w} fused 1-q Dyson + {model_label} fit "
+                              f"(T{host_plan.dyson_tier}, {nq_probe} q, mu={_mu})"):
+                    solve_w(
+                        V_probe_spill, chi_probe_in, meta, mesh_xy,
+                        dyson_solver=config.backend.w_dyson_solver,
+                        distrib_la_batched_route=batched_route,
+                        on_q_solved=_on_probe_q,
+                        release_chi=(host_plan.dyson_tier == 2),
+                        write_output=False,
+                        host_staged_tier=host_plan.dyson_tier)
+            else:
+                # HL-PPM on full BZ when V_q is held on a reduced IBZ wedge:
+                # unfold 1-q of V_q_host per iteration and solve 1-q Dyson + fit.
+                with timing.section(
+                        "W.exec", announce=True,
+                        label=f"{_w} fused 1-q full-BZ Dyson + {model_label} fit "
+                              f"({nq_probe} q, mu={_mu})"):
+                    for q in range(nq_probe):
+                        V_q_1 = _slice_or_unfold_q_host(
+                            V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
+                        if host_plan.dyson_tier == 2:
+                            chi_q_1 = collectives.slice_host_spill(chi_probe_in, q, q + 1)
+                            collectives.release_q_slice(chi_probe_in, q, q + 1)
+                        else:
+                            chi_q_1 = jnp.copy(chi_probe_in[q:q + 1])
+                        W_probe_1 = solve_w(
+                            V_q_1, chi_q_1, meta, mesh_xy,
+                            dyson_solver=config.backend.w_dyson_solver,
+                            distrib_la_batched_route=batched_route,
+                            host_staged_tier=host_plan.dyson_tier)
+                        if isinstance(V_q_1, jax.Array) and not V_q_1.is_deleted():
+                            V_q_1.delete()
+                        del V_q_1, chi_q_1
+                        _on_probe_q(q, W_probe_1)
+                        if isinstance(W_probe_1, jax.Array) and not W_probe_1.is_deleted():
+                            W_probe_1.delete()
+                    if isinstance(chi_probe_in, jax.Array) and not chi_probe_in.is_deleted():
+                        chi_probe_in.delete()
+
+            if use_ibz_probe and not ordered and jax.process_index() == 0:
+                cov_p = _merge_covariance_reports(cov_probe_reports)
+                rem_p = max(removed_probe_vals) if removed_probe_vals else None
+                if cov_p is not None:
+                    sanity.report_parent_covariance(
+                        f"W[{_w}] IBZ parents", cov_p, removed=rem_p)
+
+            if release_v and not can_release_v_per_q:
+                collectives.release_q_slice(
+                    V_op_host.values, 0, int(V_op_host.values.shape[0]))
+            if release_w0 and not can_release_w0_per_q and not disk_w0_active:
+                collectives.release_q_slice(
+                    W0_op_host.values, 0, int(W0_op_host.values.shape[0]))
+
+    release_cusolvermp_workspace(mesh_xy)
+    gamma_rows["probe"] = W_probe_gamma_box[0]
+
+    # Step 3: Global tail coarsening + 1-q odd residue (0.75 * QM GPU peak)
+    n_valid = int(n_good_tot)
+    unfulfilled = 1.0 - (n_good_tot / max(n_modes_tot, 1.0))
+    if not n_valid:
+        omega_min_raw = omega_max_raw = pair_rel_min = float("nan")
+
+    probe_hermiticity_residual = (
+        (anti_num_max / anti_den_max if anti_den_max > 0.0 else 0.0)
+        if ordered else None
+    )
+
+    q_wedge_template = (
+        dataclasses.replace(W0_op_host, values=None, load=None)
+        if on_wedge_fit else None
+    )
+    q_partner = (
+        W0_op_host.minus_q_partner(meta.kgrid, mesh_xy)
+        if on_wedge_fit else None
+    )
+    q_neg = None if is_hl else q_negation_index(tuple(int(v) for v in meta.kgrid))
+    coarsen_tails = (not is_hl) if _coarsen_extreme_tails is None else bool(_coarsen_extreme_tails)
+
+    with timing.section("gn_ppm.fit"):
+        Omega_host, B_host, B_odd_host, tail_stats = finalize_host_staged_gn_ppm_fit(
+            Omega_host, B_host, valid_host,
+            a_odd_host=a_odd_host,
+            z_probe=z_probe,
+            fallback_omega=fallback_omega,
+            n_valid=n_valid,
+            omega_min_raw=omega_min_raw,
+            omega_max_raw=omega_max_raw,
+            coarsen_extreme_tails=coarsen_tails,
+            ordered=ordered,
+            q_neg_index=q_neg,
+            q_star=(stars_np if on_wedge_fit else None),
+            q_partner=q_partner,
+            xy_mesh=mesh_xy,
+        )
+
+    t_fit_end = _t.perf_counter()
+    odd_even_residue_ratio = tail_stats["odd_even_residue_ratio"]
+    probe_mag = float(abs(z_probe))
+
+    if print_fn is not None:
+        from common.production_report import emit_milestone
+        kind = "i omega_p" if abs(z_probe.real) < 1.0e-12 else "Omega"
+        if odd_even_residue_ratio is not None:
+            log.info(
+                f"  {model_label} ORDERED residues (measured-broken-TR deck): "
+                f"R± = B ± D; max|D|/max|B| = {odd_even_residue_ratio:.3e}; "
+                f"W(iω_p) probe Hermiticity residual = {probe_hermiticity_residual:.3e}."
+            )
+        log.debug(
+            f"  {model_label} host-staged fit: {t_fit_end - t_fit_start:.2f}s, "
+            f"{kind}={probe_mag:.4f} Ry, unfulfilled={100.0 * unfulfilled:.2f}%"
+        )
+        _ppm_details: list[tuple[str, str]] = [
+            ("probe", f"{kind} = {probe_mag * RYD_TO_EV:.3f} eV ({probe_mag:.4f} Ry)"),
+            ("modes", f"valid {n_valid}, unfulfilled {100.0 * unfulfilled:.2f}%"),
+            ("route", f"host-staged 1-q (Dyson T{host_plan.dyson_tier})"),
+        ]
+        if odd_even_residue_ratio is not None:
+            _ppm_details.append((
+                "broken-TR",
+                f"max|D|/max|B| = {odd_even_residue_ratio:.2e}, "
+                f"probe Herm = {probe_hermiticity_residual:.2e}",
+            ))
+        emit_milestone(
+            f"Fitted {model_label} plasmon-pole model",
+            elapsed_s=t_fit_end - t_fit_start,
+            details=_ppm_details,
+        )
+        if coarsen_tails:
+            budget_t = n_valid // GN_PPM_EXTREME_TAIL_DIVISOR
+            log.debug(
+                "  GN user-ruled fitted-pole tail policy: "
+                f"low={tail_stats['n_tail_low']}/{budget_t}, "
+                f"high={tail_stats['n_tail_high']}/{budget_t}; "
+                f"[{omega_min_raw:.8e}, {omega_max_raw:.8e}] -> "
+                f"[{tail_stats['omega_min_after']:.8e}, {tail_stats['omega_max_after']:.8e}] Ry; "
+                f"anchor={tail_stats['tail_anchor_omega']:.8e} Ry"
+            )
+
+    ppm_prefitted = PPMBuildResult(
+        omega_p=probe_mag,
+        Wc0_q=None,
+        B_q=B_host,
+        Omega_q=Omega_host,
+        valid_mask_q=valid_host,
+        unfulfilled_fraction=unfulfilled,
+        n_nodes_static=int(getattr(quad, "node_count", 0)),
+        B_odd_q=B_odd_host,
+        probe_hermiticity_residual=probe_hermiticity_residual,
+        odd_even_residue_ratio=odd_even_residue_ratio,
+        q_wedge=q_wedge_template,
+        fallback_omega=fallback_omega,
+        host_staged=True,
+    )
+    W_by_role["ppm_prefitted"] = ppm_prefitted
+    W_by_role["_gamma_rows"] = gamma_rows
+    bar.step()
+    bar.finish()
+    return W_by_role
+
+
 def compute_screening_model(
     mode,
     wfns,
@@ -740,6 +2006,12 @@ def compute_screening_model(
     material_class,
     static_only=False,
     tensors_filename=None,
+    host_staging_plan: ScreeningHostStagingPlan | None = None,
+    release_v: bool = False,
+    release_w0: bool = False,
+    _force_host_staged: bool | None = None,
+    _force_dyson_tier: int | None = None,
+    _coarsen_extreme_tails: bool | None = None,
     print_fn=print,
 ):
     """Build the screening representation consumed by one Sigma ansatz.
@@ -913,11 +2185,63 @@ def compute_screening_model(
     if static_only:
         requests = [request for request in requests
                     if request.role == "static"]
+    plan = host_staging_plan
+    if plan is None and requests:
+        plan = screening_host_staging_plan_for_run(
+            mode, config, meta, mesh_xy,
+            wfns=wfns, V_q=V_q, sym=sym, head_channel=head_channel,
+            _force_host_staged=_force_host_staged,
+            _force_dyson_tier=_force_dyson_tier,
+        )
+    if (plan is not None
+            and plan.mode == "host_staged"
+            and requests
+            and not static_only
+            and mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM)):
+        return compute_screening_host_staged(
+            wfns, V_q, requests, quad=quad, e_ref=e_ref, sym=sym,
+            centroid_indices=centroid_indices, config=config, meta=meta,
+            mesh_xy=mesh_xy, host_plan=plan,
+            release_v=release_v, release_w0=release_w0,
+            tensors_filename=tensors_filename, print_fn=print_fn,
+            iteration_head_response=iteration_head_response,
+            occupation_state=occupation_state,
+            _coarsen_extreme_tails=_coarsen_extreme_tails,
+        )
+    if (plan is not None
+            and plan.mode == "host_staged"
+            and len(requests) == 1
+            and requests[0].role == "static"):
+        # COHSEX or static_only under host-staged budget: spill V_q across chi0 + 1-q Dyson,
+        # returning resident W(0) for COHSEX Sigma.
+        from symmetry_maps import QirrOperator
+        from .w_isdf import _is_host_spill
+        V_op_in = QirrOperator.of(V_q)
+        if not _is_host_spill(V_op_in.values):
+            V_op_host = dataclasses.replace(
+                V_op_in,
+                values=collectives.spill_to_q_host(V_op_in.values, delete=bool(release_v)),
+            )
+        else:
+            V_op_host = V_op_in
+        W0_op_host, _ = _compute_static_w_host_staged(
+            wfns, V_op_host, quad, e_ref=e_ref, sym=sym,
+            centroid_indices=centroid_indices, config=config, meta=meta,
+            mesh_xy=mesh_xy, dyson_tier=plan.dyson_tier,
+            fermi_surface_swap=None, occupation_state=occupation_state,
+            print_fn=print_fn,
+        )
+        W0_dev = dataclasses.replace(
+            W0_op_host,
+            values=collectives.restore_q_host_spill(W0_op_host.values, consume=True),
+        )
+        return {"static": W0_dev}
     return compute_screening(
         wfns, V_q, requests, quad=quad, e_ref=e_ref, sym=sym,
         centroid_indices=centroid_indices, config=config, meta=meta,
         mesh_xy=mesh_xy, print_fn=print_fn, head_channel=head_channel,
-        iteration_head_response=iteration_head_response)
+        iteration_head_response=iteration_head_response,
+        occupation_state=occupation_state)
 
 
 def read_imported_screening(requests, V_q, *, config, sym, meta, mesh_xy, tensors_filename,
@@ -1442,9 +2766,13 @@ def _gate_w(W_op, req: ScreeningRequest, *, mesh_xy=None,
 
 __all__ = [
     "ScreeningRequest",
+    "ScreeningHostStagingPlan",
+    "screening_host_staging_plan",
+    "screening_host_staging_plan_for_run",
     "screening_requests_for",
     "compute_static_w",
     "compute_screening",
+    "compute_screening_host_staged",
     "compute_screening_model",
     "driver_persists_w0",
     "restart_static_w",

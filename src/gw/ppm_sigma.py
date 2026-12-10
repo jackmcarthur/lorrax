@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Callable, NamedTuple
 
 import jax
@@ -44,26 +44,33 @@ if TYPE_CHECKING:
 @dataclass(frozen=True)
 class PPMBuildResult:
     omega_p: float
-    Wc0_q: jax.Array          # (nq, μ, μ) static W^c(0) = W(0) − V; the data
-                              # seam for the invalid-pole static-COHSEX term
-                              # (ppm_invalid_mode="static_limit", BGW mode 3).
+    Wc0_q: jax.Array | None   # (nq, μ, μ) static W^c(0) = W(0) − V; None when
+                              # host-staged (invalid static reconstructed from
+                              # B_q via (-2 / fallback_omega) * B_q).
                               # Identity: Wc0 = −2·B_q/Ω_q elementwise.
-    B_q: jax.Array            # (nq, μ, μ) PPM amplitude: (R_+ + R_-)/2
-    Omega_q: jax.Array        # (nq, μ, μ) PPM pole frequency
-    valid_mask_q: jax.Array   # (nq, μ, μ)
+    B_q: object               # (nq, μ, μ) jax.Array or QHostSpill: (R_+ + R_-)/2
+    Omega_q: object           # (nq, μ, μ) jax.Array or QHostSpill: pole frequency
+    valid_mask_q: object      # (nq, μ, μ) jax.Array or QHostSpill or None
     unfulfilled_fraction: float
     n_nodes_static: int
     #: The odd residue D = (R_+ - R_-)/2 of the ordered-orientation fit on a
     #: measured-broken-TR deck.  Conduction branches consume R_+ = B + D;
     #: valence branches consume R_- = B - D.  ``None`` is the incumbent
     #: single-residue model.
-    B_odd_q: jax.Array | None = None
+    B_odd_q: object | None = None
     probe_hermiticity_residual: float | None = None
     odd_even_residue_ratio: float | None = None
     #: The q wedge the fields live on (a ``symmetry_maps.QirrOperator``
     #: carrying the tables, no values), or ``None``: the full zone (HL, an
     #: unreduced grid).  Every Sigma consumer unfolds them on load.
     q_wedge: object = None
+    #: Configured fallback pole frequency (Ry) used on invalid modes so
+    #: ``Wc0 = (-2 / fallback_omega) * B`` can reconstruct static COHSEX
+    #: without retaining a separate ``Wc0_q`` tensor.
+    fallback_omega: float = 2.0
+    #: Whether ``B_q``, ``Omega_q``, ``valid_mask_q``, and optional ``B_odd_q``
+    #: live on host as :class:`common.collectives.QHostSpill`.
+    host_staged: bool = False
 
 
 @lru_cache(maxsize=2)
@@ -1102,6 +1109,8 @@ def fit_ppm(
         probe_hermiticity_residual=probe_hermiticity_residual,
         odd_even_residue_ratio=odd_even_residue_ratio,
         q_wedge=q_wedge,
+        fallback_omega=float(fallback_omega),
+        host_staged=False,
     )
 
 
@@ -1237,6 +1246,75 @@ def _mask_invalid_wc0_program(consume: bool):
             jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128),
         )
     return jax.jit(_mask, donate_argnums=(0,) if consume else ())
+
+
+@jax.jit
+def _reconstruct_invalid_wc0_from_b(B_q, invalid_mask, fallback_omega):
+    """Reconstruct ``Wc0 = (-2 / fallback) * B`` on invalid modes (0 ULP at fallback=2.0)."""
+    scale = jnp.asarray(-2.0, dtype=jnp.float64) / jnp.asarray(fallback_omega, dtype=jnp.float64)
+    return jnp.where(
+        jnp.asarray(invalid_mask, dtype=bool),
+        scale.astype(jnp.complex128) * jnp.asarray(B_q, dtype=jnp.complex128),
+        jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128),
+    )
+
+
+@jax.jit
+def _prepare_energy_only_state(enk_full, occ_full):
+    """Fermi frame and band branch masks without touching pole tensors."""
+    occ_mask = occ_full > 0.5
+    unocc_mask = ~occ_mask
+    efermi = ppm_fermi_frame(enk_full, occ_full)
+    E_cond = jnp.maximum(enk_full - efermi, 0.0)
+    H_val = jnp.maximum(efermi - enk_full, 0.0)
+    return efermi, E_cond, H_val, unocc_mask, occ_mask
+
+
+@jax.jit
+def _ppm_1q_invalid_counts(om_q, val_q):
+    """1-q census ``(n_total_q, n_invalid_q)`` keeping ``B``/``B_odd`` on host."""
+    om_abs = jnp.maximum(jnp.real(om_q), 0.0).astype(jnp.float64)
+    raw = om_abs > 1.0e-14
+    inv = raw & (~jnp.asarray(val_q, dtype=bool))
+    return jnp.sum(raw, dtype=jnp.int64), jnp.sum(inv, dtype=jnp.int64)
+
+
+@partial(jax.jit, donate_argnums=(0, 1))
+def _ppm_1q_reconstruct_invalid_static(om_q, b_q, val_q, fallback_omega):
+    """1-q ``where(invalid, (-2 / fallback) * B_q, 0)`` donating ``(om_q, b_q)``."""
+    om_abs = jnp.maximum(jnp.real(om_q), 0.0).astype(jnp.float64)
+    inv = (om_abs > 1.0e-14) & (~jnp.asarray(val_q, dtype=bool))
+    scale = jnp.asarray(-2.0, dtype=jnp.float64) / jnp.asarray(fallback_omega, dtype=jnp.float64)
+    return jnp.where(
+        inv,
+        scale.astype(jnp.complex128) * jnp.asarray(b_q, dtype=jnp.complex128),
+        jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128),
+    )
+
+
+@partial(jax.jit, donate_argnums=(0, 1))
+def _ppm_1q_mask_live_fields(om_q, b_q, val_q, keep_invalid):
+    """1-q live-pole masking for ``Omega`` and ``B`` (donating inputs)."""
+    om_abs = jnp.maximum(jnp.real(om_q), 0.0).astype(jnp.float64)
+    live = (om_abs > 1.0e-14) & (jnp.asarray(val_q, dtype=bool) | jnp.asarray(keep_invalid, dtype=bool))
+    om_out = jnp.where(live, om_abs, jnp.asarray(0.0, dtype=jnp.float64))
+    b_out = jnp.where(live, jnp.asarray(b_q, dtype=jnp.complex128), jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128))
+    return om_out, b_out, live
+
+
+@partial(jax.jit, donate_argnums=(0,))
+def _ppm_1q_mask_odd_field(d_q, live_q):
+    """1-q live-pole masking for ``B_odd`` (donating ``d_q``)."""
+    return jnp.where(
+        jnp.asarray(live_q, dtype=bool),
+        jnp.asarray(d_q, dtype=jnp.complex128),
+        jnp.asarray(0.0 + 0.0j, dtype=jnp.complex128),
+    )
+
+
+@partial(jax.jit, donate_argnums=(0,))
+def _update_q_slice(dest, src_1q, q0):
+    return jax.lax.dynamic_update_slice_in_dim(dest, src_1q, q0, axis=0)
 
 
 def _compute_invalid_static_sigma(
@@ -1619,6 +1697,7 @@ def compute_sigma_c_ppm_omega_grid(
     consume_ppm=False,
     coarse_windows_ev=None,
     e_eval_ev=None,
+    _force_pole_slabs: int | None = None,
 ) -> SigmaOmegaResult:
     """Compute GN/HL-PPM Sigma_c through the shared MPA dynamic route.
 
@@ -1701,14 +1780,11 @@ def compute_sigma_c_ppm_omega_grid(
     invalid_static = invalid_mode in ("static_limit", "infinity")
 
     assert_gapped_occupations_for_ppm(occ_full, print_fn=print_fn)
-    valid_mask = ppm.valid_mask_q
-    if valid_mask is None:
-        valid_mask = jnp.ones(ppm.Omega_q.shape, dtype=bool)
-    from .ppm_accumulators import _run_priced
-    with timing.section("sigma.state"):
-        state = _run_priced(_sigma_state_program(bool(consume_ppm)),
-            enk_full, occ_full, ppm.B_q, ppm.Omega_q, valid_mask,
-            jnp.asarray(keep_invalid, dtype=bool), mesh=mesh_xy, label="Sigma state")
+    from common import collectives as _coll
+    _is_host_staged_ppm = bool(getattr(ppm, "host_staged", False)) or isinstance(
+        ppm.Omega_q, (_coll.HostSpill, _coll.QHostSpill)
+    )
+    fallback_val = float(getattr(ppm, "fallback_omega", None) or ppm_cfg.fallback_omega)
 
     regularization_width_ry = (
         float(sigma_cfg.regularization_ev) / RYD_TO_EV)
@@ -1718,28 +1794,7 @@ def compute_sigma_c_ppm_omega_grid(
     log.debug(resolved_xi.describe())
     regularization_width_ry = resolved_xi.resolved_ry
 
-    n_total_modes, n_invalid = map(
-        int, jax.device_get((state.n_total_modes, state.n_invalid)))
     stars = None if ppm.q_wedge is None else ppm.q_wedge.star_sizes()
-    if n_invalid:
-        n_invalid_q = np.asarray(jax.device_get(
-            jnp.sum(state.invalid_mask, axis=(1, 2), dtype=jnp.int64)))
-        if stars is not None:
-            # The census of the full-zone field: each wedge row counts once
-            # per q of its star.
-            n_total_q = np.asarray(jax.device_get(
-                jnp.sum(state.B_mask | state.invalid_mask, axis=(1, 2),
-                        dtype=jnp.int64)))
-            n_invalid = int(np.dot(n_invalid_q, stars))
-            n_total_modes = int(np.dot(n_total_q, stars))
-        log.info(
-            f"  PPM invalid modes: {n_invalid}/{n_total_modes} "
-            f"({100.0 * n_invalid / max(n_total_modes, 1):.2f}%)")
-        log.debug(
-            f"  PPM invalid modes per {'q' if stars is None else 'wedge q'}: "
-            f"min={int(n_invalid_q.min())} max={int(n_invalid_q.max())} "
-            f"counts={np.array2string(n_invalid_q, max_line_width=100, threshold=64)}")
-
     sigma_static_host = None
     static_coh_at_counts = None
     if internal is not None and populations is None:
@@ -1760,95 +1815,295 @@ def compute_sigma_c_ppm_omega_grid(
         occupation_state = _population_state(
             populations if internal is None else internal.weights(populations),
             meta, enk_full.shape)
-    if invalid_static and n_invalid:
-        want_coh = internal is None or internal.coulomb_hole
-        W_static_arr = _mask_invalid_wc0_program(bool(consume_ppm))(
-            ppm.Wc0_q, state.invalid_mask)
-        green_cache = {}
-        try:
-            if plan.n_brackets > 1 and want_coh:
-                # Compute SX once and the disjoint bracket COHs once: sum brackets on
-                # device for sigma_static = sx + sum_b coh_b (1x COH instead of 4x!) and
-                # transfer only the (n_br, nk, nb_sig) band diagonals to host.
-                sx = _compute_invalid_static_sigma(
-                    wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
-                    occupation_state=occupation_state, q_wedge=ppm.q_wedge,
-                    coulomb_hole=False, already_masked=True, green_cache=green_cache)
-                coh_out = _invalid_static_coh_by_bracket(
-                    wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
-                    plan.bounds, q_wedge=ppm.q_wedge, return_total=True,
-                    already_masked=True, green_cache=green_cache)
-                if isinstance(coh_out, tuple):
-                    coh_diags, coh_total = coh_out
-                    sigma_static_host = sx + coh_total
-                    static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
-                else:
-                    sigma_static_host = sx
-                    static_coh_at_counts = np.cumsum(coh_out, axis=0)
-            else:
-                sigma_static_host = _compute_invalid_static_sigma(
-                    wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
-                    occupation_state=occupation_state, q_wedge=ppm.q_wedge,
-                    coulomb_hole=want_coh, already_masked=True, green_cache=green_cache)
-                if plan.n_brackets > 1:
-                    static_coh_at_counts = np.cumsum(
-                        _invalid_static_coh_by_bracket(
-                            wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
-                            plan.bounds, q_wedge=ppm.q_wedge,
-                            already_masked=True, green_cache=green_cache),
-                        axis=0)
-            max_static_ry = float(jax.device_get(jnp.max(jnp.abs(sigma_static_host))))
-            log.debug(
-                "  PPM invalid modes -> static COHSEX: max|Sigma_static| = "
-                f"{max_static_ry * RYD_TO_EV:.4f} eV")
-        finally:
-            green_cache.clear()
-            if isinstance(W_static_arr, jax.Array) and not W_static_arr.is_deleted():
-                W_static_arr.delete()
-            del W_static_arr
 
-    if consume_ppm:
-        # All invalid-static/bracket readers have completed before Wc0 dies.
-        for field in (ppm.Wc0_q, ppm.B_q, ppm.Omega_q, ppm.valid_mask_q):
-            if field is not None and not field.is_deleted():
-                field.delete()
-    Omega_p, B_p, B_odd_p = _run_priced(_ppm_store_fields_program(bool(consume_ppm)),
-        state.Omega_abs, state.B_corr, state.B_mask, ppm.B_odd_q,
-        mesh=mesh_xy, label="Sigma pole fields")
-    if consume_ppm:
-        for field in (ppm.B_q, ppm.B_odd_q, state.B_corr, state.Omega_abs,
-                      state.B_mask, state.invalid_mask):
-            if field is not None and not field.is_deleted():
-                field.delete()
-    _map_opt = lambda fn, xs: tuple(None if a is None else fn(a) for a in xs)
-    fields = (Omega_p, B_p, B_odd_p)
     mu_basis = getattr(meta, 'mu_basis', None)
     already_packed = mu_basis is not None
     diagram_value = str(getattr(screening_diagrams, "value", screening_diagrams))
-    # In memory, no store (owner 2026-09-23): transfer into singleton pole-axis carrier
-    # without unpacking to canonical order (executor consumes packed order directly).
-    pole_axis = _ppm_single_pole_program() if consume_ppm else (lambda a: a[None])
-    Omega_p, B_p, B_odd_p = _map_opt(pole_axis, fields)
-    del fields
-    poles = MemoryPoleSource(
-        Omega_p, B_p, B_odd_p,
-        consume=consume_ppm, n_mu_logical=int(meta.n_rmu), mesh_xy=mesh_xy, q_wedge=ppm.q_wedge,
-        already_packed=already_packed,
-        active_mask=(mu_basis.active_mask if already_packed else None),
-        provenance={
-            "fit_protocol": "two_point_ppm",
-            "pole_model": ansatz_name,
-            "ppm_invalid_mode": invalid_mode,
-            "screening_diagrams": diagram_value,
-            "probe_frequency_ry": float(ppm.omega_p),
-            "unfulfilled_fraction": float(ppm.unfulfilled_fraction),
-        })
-    del Omega_p, B_p, B_odd_p
-    log.debug(
-        f"  {ansatz_name} fit -> in-memory one-pole source (no store); "
-        f"invalid policy={invalid_mode}")
+    provenance_dict = {
+        "fit_protocol": "two_point_ppm",
+        "pole_model": ansatz_name,
+        "ppm_invalid_mode": invalid_mode,
+        "screening_diagrams": diagram_value,
+        "probe_frequency_ry": float(ppm.omega_p),
+        "unfulfilled_fraction": float(ppm.unfulfilled_fraction),
+    }
 
-    efermi_ry = float(jax.device_get(state.efermi))
+    if _is_host_staged_ppm:
+        # Host-staged path: Omega, B, valid, [B_odd] live on host in QHostSpill.
+        # Keep all poles on host during invalid-static COHSEX (1.0*QM + F peak),
+        # reconstructing W_static = where(invalid, (-2/fallback)*B, 0) 1-q at a time.
+        with timing.section("sigma.state"):
+            efermi_dev, E_cond_dev, H_val_dev, cond_mask_dev, val_mask_dev = (
+                _prepare_energy_only_state(enk_full, occ_full)
+            )
+            nq_h = int(ppm.Omega_q.shape[0])
+            n_total_q = np.zeros(nq_h, dtype=np.int64)
+            n_invalid_q = np.zeros(nq_h, dtype=np.int64)
+            has_valid_mask = ppm.valid_mask_q is not None
+            for q in range(nq_h):
+                om_q = _coll.slice_host_spill(ppm.Omega_q, q, q + 1)
+                val_q = (
+                    _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
+                    if has_valid_mask else jnp.ones(om_q.shape, dtype=bool)
+                )
+                nt_q, ni_q = jax.device_get(_ppm_1q_invalid_counts(om_q, val_q))
+                n_total_q[q] = int(nt_q)
+                n_invalid_q[q] = int(ni_q)
+                if isinstance(om_q, jax.Array) and not om_q.is_deleted():
+                    om_q.delete()
+                if isinstance(val_q, jax.Array) and not val_q.is_deleted():
+                    val_q.delete()
+            if stars is not None:
+                n_invalid = int(np.dot(n_invalid_q, stars))
+                n_total_modes = int(np.dot(n_total_q, stars))
+            else:
+                n_invalid = int(np.sum(n_invalid_q))
+                n_total_modes = int(np.sum(n_total_q))
+        if n_invalid:
+            log.info(
+                f"  PPM invalid modes: {n_invalid}/{n_total_modes} "
+                f"({100.0 * n_invalid / max(n_total_modes, 1):.2f}%)")
+            log.debug(
+                f"  PPM invalid modes per {'q' if stars is None else 'wedge q'}: "
+                f"min={int(n_invalid_q.min())} max={int(n_invalid_q.max())} "
+                f"counts={np.array2string(n_invalid_q, max_line_width=100, threshold=64)}")
+
+        if invalid_static and n_invalid:
+            want_coh = internal is None or internal.coulomb_hole
+            q_shard = NamedSharding(mesh_xy, P(None, "x", "y"))
+            rep0 = NamedSharding(mesh_xy, P())
+            fb_dev = _coll.device_put_process_local(np.float64(fallback_val), rep0)
+            W_static_arr = jax.lax.with_sharding_constraint(
+                jnp.zeros(ppm.B_q.shape, dtype=jnp.complex128), q_shard)
+            for q in range(nq_h):
+                if int(n_invalid_q[q]) == 0:
+                    continue
+                om_q = _coll.slice_host_spill(ppm.Omega_q, q, q + 1)
+                b_q = _coll.slice_host_spill(ppm.B_q, q, q + 1)
+                val_q = (
+                    _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
+                    if has_valid_mask else jnp.ones(om_q.shape, dtype=bool)
+                )
+                w_st_q = _ppm_1q_reconstruct_invalid_static(om_q, b_q, val_q, fb_dev)
+                if isinstance(val_q, jax.Array) and not val_q.is_deleted():
+                    val_q.delete()
+                q0_i = _coll.device_put_process_local(np.int32(q), rep0)
+                W_static_arr = _update_q_slice(W_static_arr, w_st_q, q0_i)
+                if isinstance(w_st_q, jax.Array) and not w_st_q.is_deleted():
+                    w_st_q.delete()
+            green_cache = {}
+            try:
+                if plan.n_brackets > 1 and want_coh:
+                    sx = _compute_invalid_static_sigma(
+                        wfns, W_static_arr, None, meta, mesh_xy,
+                        occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                        coulomb_hole=False, already_masked=True, green_cache=green_cache)
+                    coh_out = _invalid_static_coh_by_bracket(
+                        wfns, W_static_arr, None, meta, mesh_xy,
+                        plan.bounds, q_wedge=ppm.q_wedge, return_total=True,
+                        already_masked=True, green_cache=green_cache)
+                    if isinstance(coh_out, tuple):
+                        coh_diags, coh_total = coh_out
+                        sigma_static_host = sx + coh_total
+                        static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+                    else:
+                        sigma_static_host = sx
+                        static_coh_at_counts = np.cumsum(coh_out, axis=0)
+                else:
+                    sigma_static_host = _compute_invalid_static_sigma(
+                        wfns, W_static_arr, None, meta, mesh_xy,
+                        occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                        coulomb_hole=want_coh, already_masked=True, green_cache=green_cache)
+                    if plan.n_brackets > 1:
+                        static_coh_at_counts = np.cumsum(
+                            _invalid_static_coh_by_bracket(
+                                wfns, W_static_arr, None, meta, mesh_xy,
+                                plan.bounds, q_wedge=ppm.q_wedge,
+                                already_masked=True, green_cache=green_cache),
+                            axis=0)
+                max_static_ry = float(jax.device_get(jnp.max(jnp.abs(sigma_static_host))))
+                log.debug(
+                    "  PPM invalid modes -> static COHSEX (host-staged): max|Sigma_static| = "
+                    f"{max_static_ry * RYD_TO_EV:.4f} eV")
+            finally:
+                green_cache.clear()
+                if isinstance(W_static_arr, jax.Array) and not W_static_arr.is_deleted():
+                    W_static_arr.delete()
+                del W_static_arr
+
+        # Mask live poles 1-q at a time into host-staged QHostSpills so full 1.5-2.5*QM
+        # is never materialized if K-slab host-staged Sigma triggers downstream.
+        q_shard = NamedSharding(mesh_xy, P(None, "x", "y"))
+        rep0 = NamedSharding(mesh_xy, P())
+        keep_inv_dev = _coll.device_put_process_local(np.bool_(keep_invalid), rep0)
+        om_out_host = (
+            ppm.Omega_q if (consume_ppm and isinstance(ppm.Omega_q, _coll.QHostSpill))
+            else _coll.allocate_q_host_spill(ppm.Omega_q.shape, np.float64, q_shard)
+        )
+        b_out_host = (
+            ppm.B_q if (consume_ppm and isinstance(ppm.B_q, _coll.QHostSpill))
+            else _coll.allocate_q_host_spill(ppm.B_q.shape, np.complex128, q_shard)
+        )
+        has_odd = ppm.B_odd_q is not None
+        d_out_host = (
+            None if not has_odd else
+            (ppm.B_odd_q if (consume_ppm and isinstance(ppm.B_odd_q, _coll.QHostSpill))
+             else _coll.allocate_q_host_spill(ppm.B_odd_q.shape, np.complex128, q_shard))
+        )
+        for q in range(nq_h):
+            om_q = _coll.slice_host_spill(ppm.Omega_q, q, q + 1)
+            b_q = _coll.slice_host_spill(ppm.B_q, q, q + 1)
+            val_q = (
+                _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
+                if has_valid_mask else jnp.ones(om_q.shape, dtype=bool)
+            )
+            if consume_ppm and has_valid_mask and isinstance(ppm.valid_mask_q, _coll.QHostSpill):
+                _coll.release_q_slice(ppm.valid_mask_q, q, q + 1)
+            om_m, b_m, live_q = _ppm_1q_mask_live_fields(om_q, b_q, val_q, keep_inv_dev)
+            if isinstance(val_q, jax.Array) and not val_q.is_deleted():
+                val_q.delete()
+            _coll.write_q_host_slice(om_out_host, q, om_m, delete=True)
+            _coll.write_q_host_slice(b_out_host, q, b_m, delete=True)
+            if has_odd:
+                d_q = _coll.slice_host_spill(ppm.B_odd_q, q, q + 1)
+                d_m = _ppm_1q_mask_odd_field(d_q, live_q)
+                _coll.write_q_host_slice(d_out_host, q, d_m, delete=True)
+            if isinstance(live_q, jax.Array) and not live_q.is_deleted():
+                live_q.delete()
+
+        poles = MemoryPoleSource(
+            om_out_host, b_out_host, d_out_host,
+            consume=consume_ppm, n_mu_logical=int(meta.n_rmu), mesh_xy=mesh_xy,
+            q_wedge=ppm.q_wedge, already_packed=already_packed,
+            active_mask=(mu_basis.active_mask if already_packed else None),
+            provenance=provenance_dict, host_staged=True,
+        )
+        efermi_ry = float(jax.device_get(efermi_dev))
+        E_cond_for_br, H_val_for_br = E_cond_dev, H_val_dev
+        cond_mask_for_br, val_mask_for_br = cond_mask_dev, val_mask_dev
+        efermi_for_pop = efermi_dev
+        state = None
+        valid_mask = None
+        log.debug(
+            f"  {ansatz_name} fit -> host-staged one-pole source (no store); "
+            f"invalid policy={invalid_mode}")
+    else:
+        valid_mask = ppm.valid_mask_q
+        if valid_mask is None:
+            valid_mask = jnp.ones(ppm.Omega_q.shape, dtype=bool)
+        from .ppm_accumulators import _run_priced
+        with timing.section("sigma.state"):
+            state = _run_priced(_sigma_state_program(bool(consume_ppm)),
+                enk_full, occ_full, ppm.B_q, ppm.Omega_q, valid_mask,
+                jnp.asarray(keep_invalid, dtype=bool), mesh=mesh_xy, label="Sigma state")
+
+        n_total_modes, n_invalid = map(
+            int, jax.device_get((state.n_total_modes, state.n_invalid)))
+        if n_invalid:
+            n_invalid_q = np.asarray(jax.device_get(
+                jnp.sum(state.invalid_mask, axis=(1, 2), dtype=jnp.int64)))
+            if stars is not None:
+                # The census of the full-zone field: each wedge row counts once
+                # per q of its star.
+                n_total_q = np.asarray(jax.device_get(
+                    jnp.sum(state.B_mask | state.invalid_mask, axis=(1, 2),
+                            dtype=jnp.int64)))
+                n_invalid = int(np.dot(n_invalid_q, stars))
+                n_total_modes = int(np.dot(n_total_q, stars))
+            log.info(
+                f"  PPM invalid modes: {n_invalid}/{n_total_modes} "
+                f"({100.0 * n_invalid / max(n_total_modes, 1):.2f}%)")
+            log.debug(
+                f"  PPM invalid modes per {'q' if stars is None else 'wedge q'}: "
+                f"min={int(n_invalid_q.min())} max={int(n_invalid_q.max())} "
+                f"counts={np.array2string(n_invalid_q, max_line_width=100, threshold=64)}")
+
+        if invalid_static and n_invalid:
+            want_coh = internal is None or internal.coulomb_hole
+            if ppm.Wc0_q is not None:
+                W_static_arr = _mask_invalid_wc0_program(bool(consume_ppm))(
+                    ppm.Wc0_q, state.invalid_mask)
+            else:
+                W_static_arr = _reconstruct_invalid_wc0_from_b(
+                    state.B_corr, state.invalid_mask, jnp.asarray(fallback_val, dtype=jnp.float64))
+            green_cache = {}
+            try:
+                if plan.n_brackets > 1 and want_coh:
+                    # Compute SX once and the disjoint bracket COHs once: sum brackets on
+                    # device for sigma_static = sx + sum_b coh_b (1x COH instead of 4x!) and
+                    # transfer only the (n_br, nk, nb_sig) band diagonals to host.
+                    sx = _compute_invalid_static_sigma(
+                        wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
+                        occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                        coulomb_hole=False, already_masked=True, green_cache=green_cache)
+                    coh_out = _invalid_static_coh_by_bracket(
+                        wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
+                        plan.bounds, q_wedge=ppm.q_wedge, return_total=True,
+                        already_masked=True, green_cache=green_cache)
+                    if isinstance(coh_out, tuple):
+                        coh_diags, coh_total = coh_out
+                        sigma_static_host = sx + coh_total
+                        static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+                    else:
+                        sigma_static_host = sx
+                        static_coh_at_counts = np.cumsum(coh_out, axis=0)
+                else:
+                    sigma_static_host = _compute_invalid_static_sigma(
+                        wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
+                        occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                        coulomb_hole=want_coh, already_masked=True, green_cache=green_cache)
+                    if plan.n_brackets > 1:
+                        static_coh_at_counts = np.cumsum(
+                            _invalid_static_coh_by_bracket(
+                                wfns, W_static_arr, state.invalid_mask, meta, mesh_xy,
+                                plan.bounds, q_wedge=ppm.q_wedge,
+                                already_masked=True, green_cache=green_cache),
+                            axis=0)
+                max_static_ry = float(jax.device_get(jnp.max(jnp.abs(sigma_static_host))))
+                log.debug(
+                    "  PPM invalid modes -> static COHSEX: max|Sigma_static| = "
+                    f"{max_static_ry * RYD_TO_EV:.4f} eV")
+            finally:
+                green_cache.clear()
+                if isinstance(W_static_arr, jax.Array) and not W_static_arr.is_deleted():
+                    W_static_arr.delete()
+                del W_static_arr
+
+        if consume_ppm:
+            # All invalid-static/bracket readers have completed before Wc0 dies.
+            for field in (ppm.Wc0_q, ppm.B_q, ppm.Omega_q, ppm.valid_mask_q):
+                if field is not None and isinstance(field, jax.Array) and not field.is_deleted():
+                    field.delete()
+        Omega_p, B_p, B_odd_p = _run_priced(_ppm_store_fields_program(bool(consume_ppm)),
+            state.Omega_abs, state.B_corr, state.B_mask, ppm.B_odd_q,
+            mesh=mesh_xy, label="Sigma pole fields")
+        if consume_ppm:
+            for field in (ppm.B_q, ppm.B_odd_q, state.B_corr, state.Omega_abs,
+                          state.B_mask, state.invalid_mask):
+                if field is not None and isinstance(field, jax.Array) and not field.is_deleted():
+                    field.delete()
+        _map_opt = lambda fn, xs: tuple(None if a is None else fn(a) for a in xs)
+        fields = (Omega_p, B_p, B_odd_p)
+        # In memory, no store (owner 2026-09-23): transfer into singleton pole-axis carrier
+        # without unpacking to canonical order (executor consumes packed order directly).
+        pole_axis = _ppm_single_pole_program() if consume_ppm else (lambda a: a[None])
+        Omega_p, B_p, B_odd_p = _map_opt(pole_axis, fields)
+        del fields
+        poles = MemoryPoleSource(
+            Omega_p, B_p, B_odd_p,
+            consume=consume_ppm, n_mu_logical=int(meta.n_rmu), mesh_xy=mesh_xy, q_wedge=ppm.q_wedge,
+            already_packed=already_packed,
+            active_mask=(mu_basis.active_mask if already_packed else None),
+            provenance=provenance_dict)
+        del Omega_p, B_p, B_odd_p
+        log.debug(
+            f"  {ansatz_name} fit -> in-memory one-pole source (no store); "
+            f"invalid policy={invalid_mode}")
+        efermi_ry = float(jax.device_get(state.efermi))
+        E_cond_for_br, H_val_for_br = state.E_cond, state.H_val
+        cond_mask_for_br, val_mask_for_br = state.cond_mask, state.val_mask
+        efermi_for_pop = state.efermi
+
     # The windows are planned on the states' own energies (on the grid, on it).
     request = None if request_for is None else request_for(efermi_ry)
     omega_req = omega_grid_ry if request is None else request.frequencies_ry
@@ -1872,12 +2127,12 @@ def compute_sigma_c_ppm_omega_grid(
     if populations is None:
         branches = branches_for_omega_grid(
             omega_req,
-            E_cond=state.E_cond,
-            H_val=state.H_val,
-            cond_mask=state.cond_mask,
-            val_mask=state.val_mask)
+            E_cond=E_cond_for_br,
+            H_val=H_val_for_br,
+            cond_mask=cond_mask_for_br,
+            val_mask=val_mask_for_br)
     else:
-        branches = _population_branches(omega_req, enk_full, state.efermi, populations,
+        branches = _population_branches(omega_req, enk_full, efermi_for_pop, populations,
                                         internal=None if internal is None else internal.mask,
                                         particle_weights=particle_weights)
     del state, valid_mask
@@ -1893,7 +2148,8 @@ def compute_sigma_c_ppm_omega_grid(
                 omega_eta_ry=omega_eta_ry, omega_group=omega_group,
                 group_fixed=group_fixed),
             band_brackets=plan.bounds, band_counts=plan.counts,
-            analytic_line=False, odd_reference=False, consume_source=consume_ppm)
+            analytic_line=False, odd_reference=False, consume_source=consume_ppm,
+            _force_pole_slabs=_force_pole_slabs)
     finally:
         if consume_ppm:
             poles.release()
