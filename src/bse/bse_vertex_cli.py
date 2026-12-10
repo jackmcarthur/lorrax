@@ -148,11 +148,10 @@ def _analyze_mode_b_sigma(sigma_mnk_path: str) -> dict:
                         ha = 0.5 * (ha + np.conj(np.swapaxes(ha, -1, -2)))
                         hb = ha + diff_ab
                         hb = 0.5 * (hb + np.conj(np.swapaxes(hb, -1, -2)))
-                        ev_a = np.zeros((nk, nb), dtype=np.float64)
-                        ev_b = np.zeros((nk, nb), dtype=np.float64)
-                        for k in range(nk):
-                            ev_a[k], _ = eigh_local(ha[k])
-                            ev_b[k], _ = eigh_local(hb[k])
+                        ev_a, _ = eigh_local(ha)
+                        ev_b, _ = eigh_local(hb)
+                        ev_a = np.asarray(ev_a, dtype=np.float64)
+                        ev_b = np.asarray(ev_b, dtype=np.float64)
                         out["max_abs_sigma_tot_eig_diff_ev"] = float(np.max(np.abs(ev_b - ev_a)))
                         if nb >= 52:
                             out["dd_pd_eig_rms_diff_ev"] = float(
@@ -830,8 +829,8 @@ def main(argv=None) -> int:
         mom_out["wall_s"] = time.time() - t0
         results["orbital_moments"] = mom_out
 
-    # --- 7. Optional Mode-B vs Mode-A Sigma_c diagnostic ---
-    if args.sigma_mnk and os.path.isfile(args.sigma_mnk) and jax.process_index() == 0:
+    # --- 7. Optional Mode-B vs Mode-A Sigma_c diagnostic (all ranks in lockstep) ---
+    if args.sigma_mnk and os.path.isfile(args.sigma_mnk):
         _say(f"Stage 7: Mode-B vs Mode-A Sigma_c diagnostic on {args.sigma_mnk}")
         results["sigma_mode_b"] = _analyze_mode_b_sigma(args.sigma_mnk)
         _say(f"  Mode-B check: {results['sigma_mode_b']}")
