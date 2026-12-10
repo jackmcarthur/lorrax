@@ -1474,6 +1474,7 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                             _safe_delete_written(z_S_q)
 
                         if dst_tang_io is not None and q_full in tang_slot_by_qfull:
+                            from distrib_la import ensure_sharding
                             from gw.downfold_tangential import (
                                 compress_tangential_poles_1q,
                                 project_tangential_factor_1q,
@@ -1489,27 +1490,40 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                                 mesh=mesh_xy,
                                 partition_spec=P(None, "x", None, "y"),
                             )
-                            b_L_q = b_L_4d[:, :, 0, :]
-                            b_L_4d.delete()
+                            b_L_q = b_L_4d[:, :, 0, :] * 1.0
+                            if b_L_4d is not b_L_q and not b_L_4d.is_deleted():
+                                b_L_4d.delete()
                             b_S_q = project_tangential_factor_1q(
                                 T_q, b_L_q, mesh_xy, mu_L_logical=mu_L)
-                            b_L_q.delete()
+                            if not b_L_q.is_deleted():
+                                b_L_q.delete()
                             p2_q = np.asarray(tang_header["_poles2_host"][t_slot], dtype=np.float64)
                             max_p = int(getattr(cfg, "downfold_tangential_max_poles", 0))
                             if max_p > 0 and k_q > max_p:
-                                b_S_q, p2_out, k_out = compress_tangential_poles_1q(
+                                b_S_cmp, p2_out, k_out = compress_tangential_poles_1q(
                                     b_S_q, p2_q, k_q, target_k=max_p,
-                                    mu_S_logical=mu_S, mesh_xy=mesh_xy)
+                                    mu_S_logical=mu_S, mesh_xy=mesh_xy,
+                                    out_k_pad=tang_k_out_pad)
+                                if b_S_cmp is not b_S_q and not b_S_q.is_deleted():
+                                    b_S_q.delete()
+                                b_S_write = b_S_cmp
                             else:
                                 p2_out, k_out = p2_q[:tang_k_out_cap], min(k_q, tang_k_out_cap)
+                                if b_S_q.shape[2] > tang_k_out_pad:
+                                    b_S_write = ensure_sharding(
+                                        b_S_q[:, :, :tang_k_out_pad] * 1.0,
+                                        NamedSharding(mesh_xy, P(None, "x", "y")),
+                                    )
+                                    if not b_S_q.is_deleted():
+                                        b_S_q.delete()
+                                else:
+                                    b_S_write = b_S_q
                             tang_poles2_out[t_slot, :len(p2_out)] = p2_out[:tang_k_out_cap]
                             tang_counts_out[t_slot] = int(k_out)
-                            if b_S_q.shape[2] > tang_k_out_pad:
-                                b_S_write = b_S_q[:, :, :tang_k_out_pad]
-                                b_S_q.delete()
-                            else:
-                                b_S_write = b_S_q
-                            b_S_4d = b_S_write[:, :, None, :]
+                            b_S_4d = ensure_sharding(
+                                b_S_write[:, :, None, :] * 1.0,
+                                NamedSharding(mesh_xy, P(None, "x", None, "y")),
+                            )
                             dst_tang_io.write_slab(
                                 "factor", b_S_4d,
                                 offset=(t_slot, 0, 0, 0),

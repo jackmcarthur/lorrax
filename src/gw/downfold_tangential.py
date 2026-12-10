@@ -122,10 +122,14 @@ def read_tangential_model_header(model_path: str) -> dict:
                 )
             raw = f["header_json"][()]
             hdr = json.loads(raw.decode() if isinstance(raw, bytes) else str(raw))
-            poles2 = np.asarray(f["poles2"][:], dtype=np.float64)
-            return hdr, poles2
+            pkey = "poles2_ry2" if "poles2_ry2" in f else "poles2"
+            poles2 = np.asarray(f[pkey][:], dtype=np.float64)
+            if "Kmax" not in hdr:
+                hdr["Kmax"] = int(poles2.shape[1])
+            return hdr, poles2.tolist()
 
-    header, poles2 = rank0_read(model_path, stage="downfold_tangential.header", read=_read)
+    header, poles2_list = rank0_read(model_path, stage="downfold_tangential.header", read=_read)
+    poles2 = np.asarray(poles2_list, dtype=np.float64)
     rep = header.get("representation")
     if rep not in ("scalar-trs-even-s", "scalar-ordered-ph"):
         raise ValueError(
@@ -207,6 +211,7 @@ def compress_tangential_poles_1q(
     mu_S_logical: int,
     mesh_xy,
     optical_cutoff_ev: float = 12.0,
+    out_k_pad: int | None = None,
 ):
     """Optionally compress high-energy poles ``Omega > optical_cutoff_ev`` via weighted Ritz.
 
@@ -260,13 +265,14 @@ def compress_tangential_poles_1q(
     b_new = w_new * (np.sqrt(2.0) * e_ritz)[None, :]
 
     new_count = n_low + r_eff
-    b_out_host = np.zeros(tuple(int(s) for s in b_S_q.shape), dtype=np.complex128)
+    k_width = int(out_k_pad) if out_k_pad is not None else int(b_S_q.shape[2])
+    b_out_host = np.zeros((int(b_S_q.shape[0]), int(b_S_q.shape[1]), k_width), dtype=np.complex128)
     b_out_host[0, :int(mu_S_logical), :n_low] = b_low
     b_out_host[0, :int(mu_S_logical), n_low:new_count] = b_new
-    poles2_out = np.ones_like(poles2_q, dtype=np.float64)
+    poles2_out = np.ones((k_width,), dtype=np.float64)
     poles2_out[:n_low] = t2[:n_low]
     poles2_out[n_low:new_count] = e_ritz ** 2
-    b_out = device_put_process_local(b_out_host, b_S_q.sharding)
+    b_out = device_put_process_local(b_out_host, NamedSharding(mesh_xy, P(None, "x", "y")))
     return b_out, poles2_out, new_count
 
 
@@ -320,9 +326,9 @@ def finalize_downfolded_tangential_model(
     def _write():
         with open_h5_settled(out_path, "a") as f:
             set_commit_state(f, False)
-            if "poles2" in f:
-                del f["poles2"]
-            f.create_dataset("poles2", data=np.asarray(poles2_out, dtype=np.float64))
+            if "poles2_ry2" in f:
+                del f["poles2_ry2"]
+            f.create_dataset("poles2_ry2", data=np.asarray(poles2_out, dtype=np.float64))
             if "header_json" in f:
                 del f["header_json"]
             f.create_dataset(

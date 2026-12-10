@@ -169,10 +169,14 @@ def load_tangential_pole_model(
             assert_committed(f, path=model_path)
             raw = f["header_json"][()]
             hdr = json.loads(raw.decode() if isinstance(raw, bytes) else str(raw))
-            poles2 = np.asarray(f["poles2"][:], dtype=np.float64)
-            return hdr, poles2
+            pkey = "poles2_ry2" if "poles2_ry2" in f else "poles2"
+            poles2 = np.asarray(f[pkey][:], dtype=np.float64)
+            if "Kmax" not in hdr:
+                hdr["Kmax"] = int(poles2.shape[1])
+            return hdr, poles2.tolist()
 
-    header, poles2_host = rank0_read(model_path, stage="bse_dyn.load_model_hdr", read=_read_meta)
+    header, poles2_list = rank0_read(model_path, stage="bse_dyn.load_model_hdr", read=_read_meta)
+    poles2_host = np.asarray(poles2_list, dtype=np.float64)
     rep_name = str(header["representation"])
     if rep_name not in ("scalar-trs-even-s", "scalar-ordered-ph"):
         raise ValueError(
