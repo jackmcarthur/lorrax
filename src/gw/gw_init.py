@@ -3738,6 +3738,9 @@ def _prepare_fresh_parent_faces(
     			_flush_h()
     			parent_y, parent_x = _t3.extra_faces[0]
     			chunks['precomputed_zstores'] = _t3.zstores
+    			chunks['mubatch'] = _t3.resolved_plan
+    			if _chunks_T_pre is not None and _t3.extra_resolved_plans:
+    				_chunks_T_pre['mubatch'] = _t3.extra_resolved_plans[0]
     			preloaded_current = {
     				"faces": _t3.faces,
     				"parent_psi": None,
@@ -3769,6 +3772,8 @@ def _prepare_fresh_parent_faces(
     				print_fn=print0)
     			_flush_h()
     			parent_y, parent_x = _t3.extra_faces[0]
+    			if _chunks_T_pre is not None:
+    				_chunks_T_pre['mubatch'] = _t3.resolved_plan
     			preloaded_current = {
     				"faces": _t3.faces,
     				"parent_psi": None,
@@ -3853,6 +3858,7 @@ def _prepare_fresh_parent_faces(
     		_flush_h()
     		parent_y, parent_x = _t3.faces
     		chunks['precomputed_zstores'] = _t3.zstores
+    		chunks['mubatch'] = _t3.resolved_plan
     		chunks['parent_psi'] = None
     		del _t3
     	elif _mb_plan is not None:

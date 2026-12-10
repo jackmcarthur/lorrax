@@ -214,36 +214,44 @@ def _p(stage, operands, xla, src_ops, src_xla, ranks):
 
 
 def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
-                platform: str = "CUDA") -> tuple[float, bool]:
+                platform: str = "CUDA",
+                mesh_shape: tuple[int, int] | None = None) -> tuple[float, bool]:
     """Post-W22/W24 1-q scanned ``V(q)`` face-finalize ``(peak_bytes, uses_1q_host)``.
 
     Resident: ``2*QM + F + M + 16*(Q+6)*mu*g_tile/P``.
-    Wave 24B automatic 1-q ``QHostSpill`` (accelerators only, when resident > budget
-    and ``Q > 1``): ``B`` spills to ``QHostSpill`` and contracts 1-q at a time into
-    ``V_host`` (``F + 2*M + 7*16*mu*g_tile/P`` during loop, ``QM + F`` after restore).
+    Wave 24B/24H automatic 1-q ``QHostSpill`` (accelerators only, when ``B`` is
+    already ``b_host_staged`` or resident > budget and ``Q > 1``): contracts 1-q
+    at a time into ``V_host`` (``F + 2*M + 16*(3/P + 4/px)*mu*g_tile`` during
+    loop including ``_b_bh``'s ``1/sqrt(P)`` all-gather intermediates, ``QM + F``
+    after restore).
     """
     u = _units(d, P)
     fft_ok = bool(d.fft and len(d.fft) == 3 and all(int(x) > 1 for x in d.fft))
     if fft_ok:
-        z = zeta_plan(d, P, budget=budget, platform=platform)
+        z = zeta_plan(d, P, budget=budget, platform=platform, mesh_shape=mesh_shape)
         g_tile = int(z.g_tile)
     else:
+        z = None
         g_tile = max(1, min(int(d.ng), int((1 << 30) // max(1, 16 * 6 * u["mu"] // P))))
     resident = float(
         2.0 * u["QM"] + u["F"] + u["M"]
         + C16 * (d.nq + 6.0) * u["mu"] * g_tile / P
     )
     is_cpu = str(platform or "CUDA").strip().upper() == "CPU"
-    if (not is_cpu) and d.nq > 1 and budget is not None and resident > float(budget):
-        loop_peak = float(u["F"] + 2.0 * u["M"] + C16 * 7.0 * u["mu"] * g_tile / P)
+    b_staged = bool(z is not None and getattr(z, "b_host_staged", False))
+    if (not is_cpu) and d.nq > 1 and (b_staged or (budget is not None and resident > float(budget))):
+        px = max(1, _mesh_shape(P, mesh_shape)[0])
+        tile_1q = C16 * (3.0 / P + 4.0 / px) * u["mu"] * g_tile
+        loop_peak = float(u["F"] + 2.0 * u["M"] + tile_1q)
         return max(float(u["QM"] + u["F"]), loop_peak), True
     return resident, False
 
 
 def vq_1q_bytes(d: Deck, P: int, *, budget: float | None = None,
-                platform: str = "CUDA") -> float:
+                platform: str = "CUDA",
+                mesh_shape: tuple[int, int] | None = None) -> float:
     """Post-W22/W24 1-q scanned ``V(q)`` face-finalize peak bytes per rank."""
-    return vq_1q_route(d, P, budget=budget, platform=platform)[0]
+    return vq_1q_route(d, P, budget=budget, platform=platform, mesh_shape=mesh_shape)[0]
 
 
 def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
@@ -279,7 +287,8 @@ def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
 
 @lru_cache(maxsize=4096)
 def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
-              platform: str = "CUDA", host_budget: float | None = None):
+              platform: str = "CUDA", host_budget: float | None = None,
+              mesh_shape: tuple[int, int] | None = None):
     """The charge μ-batch fit's :class:`gw.gflat_memory_model.MuBatchPlan`, C on the face."""
     from types import SimpleNamespace
     from gw.gflat_memory_model import plan_zeta_route_g
@@ -293,8 +302,13 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
     n_a = max(d.fft)
     n_col = min(math.prod(d.fft) // n_a, math.ceil(1.2 * math.pi * r * r))
     hb = None if is_cpu else (HOST_SHARE if host_budget is None else float(host_budget))
+    if mesh_shape is not None:
+        px, py = _mesh_shape(P, mesh_shape)
+        mesh_arg = SimpleNamespace(shape={"x": px, "y": py}, size=int(P))
+    else:
+        mesh_arg = int(P)
     with _quiet():
-        z = plan_zeta_route_g(meta=meta, mesh_xy=int(P), n_q_selected=d.nq, ngkmax=d.ng,
+        z = plan_zeta_route_g(meta=meta, mesh_xy=mesh_arg, n_q_selected=d.nq, ngkmax=d.ng,
                               psi_ngkmax=d.ng, fit_nb=u["nb"], fit_nb_left=d.nb_qp,
                               n_col=n_col, n_s=min(n_a, math.ceil(2.4 * r) + 1),
                               budget_gb=lim / GB, psi_face_bytes=u["F"],
@@ -391,7 +405,7 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
     M, QM, F, PsiG, n2, mu = u["M"], u["QM"], u["F"], u["PsiG"], u["n2"], u["mu"]
     st = {}
     trace = "Wave 24 calibrated inventory"
-    z = zeta_plan(d, P, budget=local_budget, platform=platform)
+    z = zeta_plan(d, P, budget=local_budget, platform=platform, mesh_shape=mesh_shape)
     psi_dev = (
         PsiG if z.source == "resident"
         else (float(z.breakdown.get("conj ψ(G) slice (device_passes)", 0.0))
@@ -442,12 +456,13 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
                             if fac_dist_1q_host else "1-q in-place face eigh (Q+5) M + contexts"),
                            P)))
     cpu_zstore = float(z.store_bytes) if (is_cpu and z.placement == "host") else 0.0
+    b_note = ", B host" if getattr(z, "b_host_staged", False) else ""
     st["zeta mu-batch"] = (("only", _p("zeta mu-batch", F + cpu_zstore, max(0.0, z.min_config_bytes - F),
                                        "faces + CPU ZStore" if cpu_zstore > 0 else "faces",
-                                       f"plan_zeta_route_g ({z.source}, {z.n_r_passes} pass) smallest config",
+                                       f"plan_zeta_route_g ({z.source}, {z.n_r_passes} pass{b_note}) smallest config",
                                        P)),)
     # V(q) on route G: unified with vq_1q_route() (resident or 1-q QHostSpill).
-    vq_tot, vq_1q_host = vq_1q_route(d, P, budget=local_budget, platform=platform)
+    vq_tot, vq_1q_host = vq_1q_route(d, P, budget=local_budget, platform=platform, mesh_shape=mesh_shape)
     vq_res = (QM + F) if vq_1q_host else (2.0 * QM + F)
     st["V(q)"] = (("only", _p("V(q)", min(vq_tot, vq_res), max(0.0, vq_tot - min(vq_tot, vq_res)),
                               "V(q) + faces (B 1-q host)" if vq_1q_host else "B + V accumulator + faces",
@@ -647,10 +662,46 @@ HOST_BASE, HOST_SHARE = 9e9, 0.8 * 256e9 / 4
 
 
 def host_bytes(d: Deck, P: int, *, budget: float | None = None,
-               platform: str = "CUDA") -> float:
-    """Host bytes per rank: Z store + host-staged psi(G) / QHostSpill, plus base."""
-    z = zeta_plan(d, int(P), budget=budget, platform=platform)
-    z_host = (z.store_bytes if z.placement == "host" else 0.0) + float(getattr(z, "psi_host_bytes", 0.0))
+               platform: str = "CUDA",
+               mesh_shape: tuple[int, int] | None = None) -> float:
+    """Host bytes per rank: Z store + host-staged psi(G) / B_host / QHostSpill, plus base."""
+    z = zeta_plan(d, int(P), budget=budget, platform=platform, mesh_shape=mesh_shape)
+    z_store_host = float(z.store_bytes) if z.placement == "host" else 0.0
+    z_host = (
+        z_store_host
+        + float(getattr(z, "psi_host_bytes", 0.0))
+        + float(getattr(z, "b_host_bytes", 0.0))
+    )
+    is_cpu = str(platform or "CUDA").strip().upper() == "CPU"
+    if not is_cpu:
+        from runtime.tiles import TILE_BYTES
+        u = _units(d, int(P))
+        lim = BUDGET["local"] if budget is None else float(budget)
+        psi_dev = float(u["PsiG"]) if z.source == "resident" else 0.0
+        ctx1, _ = _platform_contexts(platform)
+        cct_ws = min((d.nk + d.n_parent) * (d.ns ** 2) * u["M"] + u["F"],
+                     max(4.0 * float(TILE_BYTES), 2.0 * u["M"]))
+        cct_core = u["F"] + u["QM"] + cct_ws
+        cct_spill = (psi_dev > 0.0) and ((psi_dev + cct_core) > 0.75 * lim)
+        dist_eigh_extra = (5.0 * u["M"] if d.nq > 1 else 6.0 * u["M"]) + ctx1
+        fac_dist_spill = (psi_dev > 0.0) and ((psi_dev + u["F"] + u["QM"] + dist_eigh_extra) > 0.75 * lim)
+        fac_dist_1q_host = (d.nq > 1) and ((u["F"] + u["QM"] + dist_eigh_extra) > lim)
+        b_will_host = bool(fac_dist_1q_host or getattr(z, "b_host_staged", False))
+        if cct_spill:
+            z_host = max(z_host, psi_dev)
+        if b_will_host:
+            psi_during_fac = (
+                float(getattr(z, "psi_host_bytes", 0.0))
+                if z.source == "host"
+                else (psi_dev if fac_dist_spill else 0.0)
+            )
+            t3_z_live = z_store_host if z.source == "host_passes" else 0.0
+            z_host = max(z_host, psi_during_fac + float(u["QM"]) + t3_z_live)
+        elif fac_dist_spill:
+            z_host = max(z_host, psi_dev)
+        _, vq_1q_host = vq_1q_route(d, int(P), budget=lim, platform=platform, mesh_shape=mesh_shape)
+        if vq_1q_host:
+            z_host = max(z_host, z_store_host + float(u["QM"]))
     return HOST_BASE + z_host
 
 

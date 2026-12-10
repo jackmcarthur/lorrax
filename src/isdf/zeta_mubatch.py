@@ -81,19 +81,22 @@ def route_g_band_chunk_widths(
     nb_chunk: int | None = None,
     equal_windows: bool = False,
     split_lr_psi: bool = False,
+    psi_source: str = 'resident',
 ) -> tuple[int, int]:
     """Return ``(nb_c_1, nb_c_2)`` Stage-0 band-chunk widths matching :func:`make_route_g_kernel`.
 
-    Caps ``nb_cap`` by both ``X_B`` (``<= TILE_BYTES // 8``) and ``psi_c``
-    (``<= TILE_BYTES // 4``) so ``psi_c + conj(psi_c) <= TILE_BYTES // 2`` across
-    Tiers 1, 2, and 3.
+    Caps ``nb_cap`` by both ``X_B`` (``<= TILE_BYTES // 8``) and ``psi_c``:
+    ``<= TILE_BYTES // 4`` on resident/legacy paths, or ``<= TILE_BYTES // 8``
+    (128 MiB) when ``psi_source == 'host'`` so 2 in-flight async H2D chunks +
+    ``conj(psi_c)`` stay ``<= 384 MiB`` (strictly below the 512 MiB model).
     """
     from runtime.tiles import TILE_BYTES
     xb_per_band = max(1, 16 * int(n_pc) * int(ns) * int(b))
     psi_per_band = max(1, 16 * int(n_pc) * int(ns) * max(1, int(ngk_l)))
     if nb_chunk is None:
+        psi_cap = (TILE_BYTES // 8) if psi_source == 'host' else (TILE_BYTES // 4)
         nb_cap = max(1, min((TILE_BYTES // 8) // xb_per_band,
-                            (TILE_BYTES // 4) // psi_per_band))
+                            psi_cap // psi_per_band))
     else:
         nb_cap = max(1, int(nb_chunk))
     if split_lr_psi:
@@ -468,84 +471,21 @@ def _spin_sandwich(U, d):
                       for b in range(ns)], axis=3)
 
 
-def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
-                        q_sel, q_axis, q_neg, qvec_frac, n_col: int, n_s: int,
-                        plane_from_col, n_pg: int, axis: int, n_src: int, vertices=(0,),
-                        c_out: int | None = None, n_blk: int = 1, n_pc: int | None = None,
-                        nb_chunk: int | None = None,
-                        k_chunk: int | None = None,
-                        vertex_terms=None,
-                        equal_windows: bool = False,
-                        zc_static=None,
-                        stop_at: str | None = None,
-                        psi_source: str = 'resident',
-                        psi_local_shape: tuple[int, int, int, int] | None = None,
-                        nb_l_split: int | None = None,
-                        split_lr_psi: bool = False,
-                        psi_r_local_shape: tuple[int, int, int, int] | None = None):
-    """Compile-once executable for one μ batch on route G.
-
-    Returns ``fn(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt) -> rows``,
-    one ``(Q, b, N_G)`` array per vertex of ``vertices`` at ``P(None, ('x','y'),
-    None)`` (μ-owned; rank p owns the batch slots ``p·c + [0, c)``, ``c = b/P``).
-    ``vertices`` are the Lorentz channels μ_L of γ̃^{μ_L}: ``(0,)`` for the
-    charge fit, ``(1, 2, 3)`` for the three current channels, which share
-    every stage but the k-convolution and the accumulate:
-
-    1-3. per chunk of ``n_pc`` raw parents (default all): ``X_B = ψ(r_μ)``
-       by a direct DFT of each rank's ψ G slice, one psum; the pair GEMM in
-       G space on the rank's slice (:func:`isdf.pair_kernels.pair_projectors_lr`,
-       stored ``conj c``); one all-to-all, G split → μ owner (``[L | R]``
-       rows owner-major), written into the owner's D̃;
-    4. on the owner, per group of ``n_pg`` planes normal to ``axis``: the
-       sphere → cylinder gather, the axis DFT onto the planes, the 2D FFT
-       and Bloch phase → ``D(k, μ, r_plane)``; the k-convolution
-       (``ffi.fft.make_fused_conv_kplane``: the pair convolution on the
-       identity plan, reading the 2D FFT output in place and applying the
-       Bloch phase and the L/R split on load; the vertex γ̃^{μ_L} on both
-       endpoints' output spins, ``(perm, phase)`` attributes of the load);
-       LR+RL completion; ``e^{-iq·r}``, forward 2D FFT, the ζ-sphere
-       columns and the axis phase accumulate ``Z^{μ_L}_q(μ, G)``.
-
-    Step 4 streams the owner's ``c`` rows in chunks of ``c_out`` (default
-    ``c``): the owner's bin holds whole orbits, so ``c`` is set by the widest
-    orbit, while the step-4 live set (the all-plane D cylinder, the plane
-    group, the k-convolution) scales with ``c_out``, the planned width
-    (:func:`gw.gflat_memory_model.route_g_plane_chunk`).  A chunk unfolds its
-    rows from the owner's whole-orbit pair projectors, so no row crosses an
-    owner.  The D cylinder is built ``n_blk`` blocks of planes at a time
-    (default 1: all planes); each block's axis DFT lands on its own planes,
-    and the unfold and cylinder gather are redone per block.  Steps 1-3
-    stream the parents in chunks of ``n_pc`` (the planner's ``p_chunk``), so
-    the owner's D̃ is the only whole-batch source array: no second copy at
-    the all-to-all, and X_B is one chunk's.
-
-    Operands: ``psi_bar (n_src, nb, ns, ngk_pad)`` = conj ψ(G) of the raw
-    parents, G sharded ``P(None, None, None, ('x','y'))``; ``g3 (n_src,
-    ngk_pad, 3)`` Miller index of each parent slot, same G sharding;
-    ``kvecs (n_src, 3)``; ``xmu (b, 3)`` fractional coordinates of the batch
-    slots and ``live (b,)`` their mask; ``cyl = (cyl_index, cyl_axis)`` of
-    :func:`common.wfn_transforms.psi_cylinder_tables` on the CHILDREN's
-    spheres, whose third output ``plane_from_col`` (host numpy, static) builds
-    the plane transform (:class:`common.fourier_plan.LocalFourierPlan`); ``zt`` =
-    :func:`zeta_plane_tables`.
-    ``unf = (irr (nk,), sym (nk,), anti (nk,), U (nk, ns, ns), pslot (nk,
-    ngk_c), phase (nk, ngk_c), k_child (nk, 3))`` is the typed transport in
-    G space (:func:`typed_child_G_tables`) and ``lt = (left_perm (P, n_rows, c),
-    left_L (P, n_rows, c, 3))`` each owner's whole-orbit centroid tables,
-    sharded over the ranks: the owner unfolds the parents' pair projectors
-    ``D̃_k = (U⊗Ū) T[D̃_k̄(perm μ, pslot G) e^{2πi L·k̄} conj(phase)]``,
-    the exact Fourier image of the r-space typed transport C_q and the
-    faces use.
-
-    ``stop_at`` (debug split timers only: ``'source'`` (steps 1-3),
-    ``'planes'``, ``'kconv'``) truncates after that stage with a checksum.
-    """
+def _prepare_route_g_planes_spec(
+    *, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
+    q_sel, q_axis, q_neg, qvec_frac, n_col: int, n_s: int,
+    plane_from_col, n_pg: int, axis: int, n_src: int, vertices=(0,),
+    c_out: int | None = None, n_blk: int = 1, k_chunk: int | None = None,
+    vertex_terms=None, equal_windows: bool = False,
+    zc_static=None, stop_at: str | None = None,
+):
+    """Prepare shared Stages 1-4 static geometry, FFT plans, and cache key."""
     from isdf.core import _conv_kpair_static_gamma, _is_fft_negation
-    from isdf.pair_kernels import pair_projectors_lr
     from common.fft_helpers import make_fused_conv_kplane
     from common.fourier_plan import LocalFourierPlan
     from common.gamma_matrices import gamma_perm_phase
+    from runtime.tiles import TILE_BYTES
+
     P_ = _mesh_size(mesh)
     if b % P_:
         raise ValueError(f"make_route_g_kernel: batch {b} must be a multiple of P={P_}")
@@ -555,11 +495,6 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
         raise ValueError(f"make_route_g_kernel: c_out {c_out} must be in [1, c={c}]")
     n_ch = -(-c // c_out)
     n_src = int(n_src)
-    n_pc = n_src if n_pc is None else min(int(n_pc), n_src)
-    if n_pc < 1:
-        raise ValueError(f"make_route_g_kernel: n_pc {n_pc} must be >= 1")
-    # The last parent chunk starts early; its repeated parents rewrite the same rows.
-    p0s = np.minimum(np.arange(-(-n_src // n_pc)) * n_pc, n_src - n_pc).astype(np.int32)
     nk = int(np.prod(kgrid))
     N = int(np.prod(fft_grid))
     n_a, (n_b, n_c), (b_ax, c_ax) = _plane_geometry(fft_grid, axis)
@@ -570,7 +505,6 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     n_pb = n_gb * int(n_pg)                              # planes per block
     q_sel = np.asarray(q_sel, dtype=np.int32)
     Q = int(q_axis.logical)
-    # None: equal L/R windows, the pair equations are already symmetric.
     q_neg = None if q_neg is None else np.asarray(q_neg, dtype=np.int32)
     qv = np.asarray(qvec_frac, dtype=np.float64)
     vertices = tuple(int(v) for v in vertices)
@@ -588,7 +522,6 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     if len(vertex_terms) != len(vertices):
         raise ValueError("make_route_g_kernel: one vertex_terms entry per channel")
     pairs = sorted({(i, j) for t in vertex_terms for _, i, j in t})
-    # Batch up to 4 (i, j) vertices per Mode 6 call so inverse FFTs of D are shared.
     pair_batches = [pairs[k:k + 4] for k in range(0, len(pairs), 4)]
     batch_kernels = []
     for pb in pair_batches:
@@ -611,13 +544,8 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     ib = (np.arange(ps) // n_c).astype(np.float64)
     ic = (np.arange(ps) % n_c).astype(np.float64)
     pfc = np.asarray(plane_from_col, dtype=np.int32).reshape(ps)
-    # Cylinder -> FFT'd planes in one plan: the zero plane is never written
-    # (the gather-on-load kernel; its XLA route is the run concatenate).
     plane_fft = LocalFourierPlan((n_b, n_c), (-2, -1), sign=-1, norm='backward',
                                  in_gather=(pfc, n_col), mesh=mesh)
-    # Adjoint Z * qin -> 2D FFT -> take(zc): fold separable Bloch phase qin directly into
-    # LocalFourierPlan (eliminates 1 full-plane HBM pass) and prune output to zc's bounding
-    # box when zc_static is known at compile time.
     zc_compact = None
     adj_out_support = None
     if zc_static is not None:
@@ -631,26 +559,6 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
             zc_compact = (b_pos * zc_c.size + c_pos).astype(np.int32)
     adj_plane_fft = LocalFourierPlan((n_b, n_c), (-2, -1), sign=-1, norm='backward',
                                      out_support=adj_out_support, mesh=mesh)
-    from runtime.tiles import TILE_BYTES
-    if psi_source not in ('resident', 'host'):
-        raise ValueError(f"make_route_g_kernel: psi_source must be 'resident' or 'host', got {psi_source!r}")
-    split_lr_psi = bool(split_lr_psi)
-    if split_lr_psi and equal_windows:
-        raise ValueError("make_route_g_kernel: split_lr_psi=True requires equal_windows=False")
-    psi_l_sh = None if psi_local_shape is None else tuple(int(v) for v in psi_local_shape)
-    psi_r_sh = None if psi_r_local_shape is None else tuple(int(v) for v in psi_r_local_shape)
-    if psi_source == 'host':
-        if psi_l_sh is None or len(psi_l_sh) != 4:
-            raise ValueError(
-                "make_route_g_kernel(psi_source='host') requires 4-tuple psi_local_shape=(n_src, nb, ns, ngk_l)")
-        if split_lr_psi and (psi_r_sh is None or len(psi_r_sh) != 4):
-            raise ValueError(
-                "make_route_g_kernel(psi_source='host', split_lr_psi=True) requires 4-tuple psi_r_local_shape")
-    nb_l_split_i = None if nb_l_split is None else int(nb_l_split)
-    nb_chunk_i = None if nb_chunk is None else max(1, int(nb_chunk))
-    # Byte-driven child-k chunk size for cylinder unfold + axial DFT (zero hardcoded tile sizes):
-    # replaces the serial per-k lax.scan with fat batched unfold + Tensor-Core GEMMs while
-    # keeping scratch strictly bounded by TILE_BYTES // 4.
     cyl_budget = TILE_BYTES // 4
     cy_per_k = max(1, 16 * int(ns) * (n_lr * int(c_out)) * int(ns) * int(n_col) * int(n_s))
     fa_per_k = max(1, 16 * int(n_pb) * int(ns) * (n_lr * int(c_out)) * int(ns) * int(n_col))
@@ -661,170 +569,83 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     n_kch = -(-nk // fit_k)
     k_ch = -(-nk // n_kch)
     k0s = np.minimum(np.arange(n_kch, dtype=np.int32) * k_ch, nk - k_ch).astype(np.int32)
-    key = ('route_g', _mesh_id(mesh), tuple(kgrid), tuple(fft_grid), ns, b,
-           hash(q_sel.tobytes()), q_axis,
-           None if q_neg is None else hash(q_neg.tobytes()), hash(qv.tobytes()),
-           int(n_col), int(n_s), hash(pfc.tobytes()), int(n_pg), int(axis), int(n_src),
-           vertices, vertex_terms, c_out, n_blk, n_pc, nb_chunk_i, int(TILE_BYTES), k_ch,
-           equal_windows,
-           None if zc_compact is None else hash(zc_compact.tobytes()), stop_at,
-           psi_source, psi_l_sh, nb_l_split_i, split_lr_psi, psi_r_sh)
-    hit = _kernel_cache.get(key)
-    if hit is not None:
-        return hit
+    spec_key = (
+        _mesh_id(mesh), tuple(kgrid), tuple(fft_grid), int(ns), int(b),
+        hash(q_sel.tobytes()), q_axis,
+        None if q_neg is None else hash(q_neg.tobytes()), hash(qv.tobytes()),
+        int(n_col), int(n_s), hash(pfc.tobytes()), int(n_pg), int(axis), int(n_src),
+        vertices, vertex_terms, int(c_out), int(n_blk), int(TILE_BYTES), int(k_ch),
+        equal_windows,
+        None if zc_compact is None else hash(zc_compact.tobytes()), stop_at,
+    )
+    return dict(
+        P_=P_, c=c, c_out=c_out, n_ch=n_ch, n_src=n_src, ns=int(ns), nk=nk, N=N,
+        n_a=n_a, n_b=n_b, n_c=n_c, b_ax=b_ax, c_ax=c_ax, ps=ps,
+        n_pg=int(n_pg), n_blk=n_blk, n_gb=n_gb, n_pb=n_pb,
+        q_sel=q_sel, Q=Q, q_neg=q_neg, qv=qv, vertices=vertices,
+        vertex_terms=vertex_terms, equal_windows=equal_windows, n_lr=n_lr,
+        in_kernel_close=in_kernel_close, in_kernel_qsel=in_kernel_qsel,
+        batch_kernels=batch_kernels, n_v=n_v, ib=ib, ic=ic,
+        plane_fft=plane_fft, adj_plane_fft=adj_plane_fft,
+        zc_compact=zc_compact, adj_out_support=adj_out_support,
+        n_col=int(n_col), n_s=int(n_s), axis=int(axis),
+        cyl_budget=cyl_budget, cy_per_k=cy_per_k,
+        n_kch=n_kch, k_ch=k_ch, k0s=k0s, stop_at=stop_at,
+        spec_key=spec_key,
+    )
 
-    G_ = P(None, None, None, _XY)
-    R_ = P(_XY)
-    if psi_source == 'host':
-        psi_in_spec = (P(), P()) if split_lr_psi else P()
-    else:
-        psi_in_spec = (G_, G_) if split_lr_psi else G_
-    base_in_specs = (psi_in_spec, P(), P(), P(), P(None, _XY, None), P(), P(), P(), P(),
-                     P(), (R_, R_))
-    in_specs = (*base_in_specs, P()) if split_lr_psi else base_in_specs
 
-    def _run_local(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt,
-                   include_l_in_r=None):
+def _build_route_g_planes_local(spec: dict):
+    """Stages 1-4 owner-local body shared by :func:`make_route_g_kernel` and :func:`make_route_g_planes_kernel`."""
+    c = spec['c']
+    c_out = spec['c_out']
+    n_ch = spec['n_ch']
+    n_src = spec['n_src']
+    ns = spec['ns']
+    nk = spec['nk']
+    N = spec['N']
+    n_a = spec['n_a']
+    n_b = spec['n_b']
+    n_c = spec['n_c']
+    b_ax = spec['b_ax']
+    c_ax = spec['c_ax']
+    ps = spec['ps']
+    n_pg = spec['n_pg']
+    n_blk = spec['n_blk']
+    n_gb = spec['n_gb']
+    n_pb = spec['n_pb']
+    q_sel = spec['q_sel']
+    Q = spec['Q']
+    q_neg = spec['q_neg']
+    qv = spec['qv']
+    vertex_terms = spec['vertex_terms']
+    n_lr = spec['n_lr']
+    in_kernel_close = spec['in_kernel_close']
+    in_kernel_qsel = spec['in_kernel_qsel']
+    batch_kernels = spec['batch_kernels']
+    n_v = spec['n_v']
+    ib = spec['ib']
+    ic = spec['ic']
+    plane_fft = spec['plane_fft']
+    adj_plane_fft = spec['adj_plane_fft']
+    zc_compact = spec['zc_compact']
+    adj_out_support = spec['adj_out_support']
+    n_col = spec['n_col']
+    n_s = spec['n_s']
+    axis = spec['axis']
+    cyl_budget = spec['cyl_budget']
+    cy_per_k = spec['cy_per_k']
+    n_kch = spec['n_kch']
+    k_ch = spec['k_ch']
+    k0s = spec['k0s']
+    stop_at = spec['stop_at']
+
+    def _planes_local(D, kvecs, cyl, zt, unf, lt):
         ci, cax = cyl
         zc, za, zflat = zt
         irr, sym, anti, U, pslot, phase, kch = unf
         lperm, lL = lt[0][0], lt[1][0]                    # this owner's orbits
         n_g = int(zflat.shape[-1])
-        chk = lambda a: (jnp.zeros((Q, c, n_g), jnp.complex128) + jnp.sum(jnp.abs(a)),) * n_v
-        if psi_source == 'host':
-            ngk_l = int(psi_l_sh[3])
-            nb_l_tot = int(psi_l_sh[1])
-            nb_r_tot = int(psi_r_sh[1]) if split_lr_psi else nb_l_tot
-        elif split_lr_psi:
-            ngk_l = int(psi_bar[0].shape[-1])
-            nb_l_tot = int(psi_bar[0].shape[1])
-            nb_r_tot = int(psi_bar[1].shape[1])
-        else:
-            ngk_l = int(psi_bar.shape[-1])
-            nb_l_tot = int(psi_bar.shape[1])
-            nb_r_tot = nb_l_tot
-
-        nb_c_1, nb_c_2 = route_g_band_chunk_widths(
-            n_pc=n_pc, ns=ns, b=b, ngk_l=ngk_l, nb_tot=nb_l_tot,
-            nb_l_split=nb_l_split_i, nb_r_tot=(nb_r_tot if split_lr_psi else None),
-            nb_chunk=nb_chunk_i, equal_windows=equal_windows,
-            split_lr_psi=split_lr_psi)
-
-        def source(D, p0):
-            """Steps 1-3 for the n_pc parents from p0, written into the owner's D̃."""
-            sl = lambda a: jax.lax.dynamic_slice_in_dim(a, p0, n_pc, axis=0)
-            # 1-2. X_B = ψ_{nks}(r_μ) = Σ_G c e^{2πi(k+G)·x_μ}/√N, one psum, then G-space pair GEMM.
-            kg = sl(kvecs)[:, None, :] + sl(g3).astype(jnp.float64)     # (k, Gp, 3)
-            ph = jnp.exp(2j * jnp.pi * jnp.einsum('kgd,md->kgm', kg, xmu))
-
-            def _fetch_psi(src, b0, width):
-                if psi_source == 'host':
-                    x_idx = jax.lax.axis_index('x')
-                    y_idx = jax.lax.axis_index('y')
-                    psi_sds = jax.ShapeDtypeStruct((n_pc, width, ns, ngk_l), jnp.complex128)
-                    return io_callback(
-                        _dispatch_host_psi, psi_sds, src, x_idx, y_idx, p0, b0,
-                        ordered=False)
-                if int(src.shape[1]) == width:
-                    return src
-                return jax.lax.dynamic_slice_in_dim(src, b0, width, axis=1)
-
-            def _eval_xb(psi_c):
-                X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) / np.sqrt(N)
-                return ordered_psum(X_c, _XY) * live[None, None, None, :]
-
-            def _x_and_gemm_one(psi_c, w_c):
-                x_t = jnp.transpose(_eval_xb(psi_c), (0, 2, 3, 1))
-                return jnp.einsum('kamn,kndr->kamdr', x_t * w_c, psi_c)
-
-            def _x_and_gemm_lr(psi_c, wl_c, wr_c):
-                return pair_projectors_lr(_eval_xb(psi_c), psi_c, wl_c, wr_c)
-
-            def _scan_band_range(src, w_a, w_b, b_start, b_len, width, d_init, *, both: bool):
-                if b_len <= width:
-                    b0 = jnp.int32(b_start)
-                    psi_c = _fetch_psi(src, b0, b_len)
-                    wa_c = (w_a if (b_start == 0 and int(w_a.shape[0]) == b_len)
-                            else jax.lax.dynamic_slice_in_dim(w_a, b0, b_len, axis=0))
-                    if both:
-                        wb_c = (w_b if (b_start == 0 and int(w_b.shape[0]) == b_len)
-                                else jax.lax.dynamic_slice_in_dim(w_b, b0, b_len, axis=0))
-                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c)
-                        return ((dl_c, dr_c) if d_init is None
-                                else (d_init[0] + dl_c, d_init[1] + dr_c))
-                    d_c = _x_and_gemm_one(psi_c, wa_c)
-                    return d_c if d_init is None else d_init + d_c
-                # Band-chunk X_B and psi_c so both stay O(1) in nb at 10,000+ bands.
-                n_bch = -(-b_len // width)
-                rel_starts = np.arange(n_bch, dtype=np.int32) * width
-                rel_b0s = np.minimum(rel_starts, b_len - width).astype(np.int32)
-                b_offs = (rel_starts - rel_b0s).astype(np.int32)
-                abs_b0s = (rel_b0s + int(b_start)).astype(np.int32)
-                b_idx = jnp.arange(width, dtype=jnp.int32)
-
-                def band_step(acc, step):
-                    b0, off = step
-                    psi_c = _fetch_psi(src, b0, width)
-                    mask = (b_idx >= off).astype(w_a.dtype)
-                    wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, width, axis=0) * mask
-                    if both:
-                        wb_c = jax.lax.dynamic_slice_in_dim(w_b, b0, width, axis=0) * mask
-                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c)
-                        return (acc[0] + dl_c, acc[1] + dr_c), None
-                    d_c = _x_and_gemm_one(psi_c, wa_c)
-                    return acc + d_c, None
-
-                if d_init is None:
-                    d_zero = jnp.zeros((n_pc, ns, b, ns, ngk_l), jnp.complex128)
-                    init_carry = (d_zero, d_zero) if both else d_zero
-                else:
-                    init_carry = d_init
-                out_d, _ = jax.lax.scan(
-                    band_step, init_carry,
-                    (jnp.asarray(abs_b0s), jnp.asarray(b_offs)), unroll=1)
-                return out_d
-
-            if split_lr_psi:
-                # Tier 3 2-phase scan: Scan 1 over psi_L -> D_l; D_r starts from
-                # include_l_in_r * D_l, then Scan 2 over psi_R_slab updates D_r ONLY.
-                src_l = psi_bar[0] if psi_source == 'host' else sl(psi_bar[0])
-                src_r = psi_bar[1] if psi_source == 'host' else sl(psi_bar[1])
-                D_l = _scan_band_range(src_l, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False)
-                d_zero = jnp.zeros_like(D_l)
-                inc = jnp.asarray(include_l_in_r, dtype=jnp.float64)
-                D_r0 = jnp.where(inc != 0.0, inc * D_l, d_zero)
-                D_r = _scan_band_range(src_r, w_r, None, 0, nb_r_tot, nb_c_2, D_r0, both=False)
-                Ds = (D_l, D_r)
-            elif equal_windows:
-                src = psi_bar if psi_source == 'host' else sl(psi_bar)
-                Ds = (_scan_band_range(src, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False),)
-            elif nb_l_split_i is not None and 0 < nb_l_split_i < nb_l_tot:
-                # 2-phase Stage-0 scan: Scan 1 over [0, nb_l_split) updates (D_l, D_r);
-                # Scan 2 over [nb_l_split, nb_tot) updates D_r ONLY (skips zero w_l GEMM).
-                src = psi_bar if psi_source == 'host' else sl(psi_bar)
-                D_l, D_r = _scan_band_range(
-                    src, w_l, w_r, 0, nb_l_split_i, nb_c_1, None, both=True)
-                D_r = _scan_band_range(
-                    src, w_r, None, nb_l_split_i, nb_l_tot - nb_l_split_i, nb_c_2, D_r, both=False)
-                Ds = (D_l, D_r)
-            else:
-                src = psi_bar if psi_source == 'host' else sl(psi_bar)
-                Ds = _scan_band_range(src, w_l, w_r, 0, nb_l_tot, nb_c_1, None, both=True)
-
-            # 3. one all-to-all: G split -> μ owners, [L | R] (or [L] for equal_windows) owner-major
-            if equal_windows:
-                d = Ds[0].reshape(n_pc, ns, P_ * c, ns, -1)
-            else:
-                d = jnp.stack(Ds, axis=2).reshape(n_pc, ns, 2, P_, c, ns, -1)
-                d = jnp.moveaxis(d, 3, 2).reshape(n_pc, ns, P_ * 2 * c, ns, -1)
-            d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
-            return jax.lax.dynamic_update_slice_in_dim(D, d, p0, axis=0), None
-
-        # The owner's D̃, with the empty sphere slot's zero column built in.
-        D = jnp.zeros((n_src, ns, n_lr * c, ns, P_ * ngk_l + 1), jnp.complex128)
-        D, _ = jax.lax.scan(source, D, jnp.asarray(p0s), unroll=1)
-        if stop_at == 'source':
-            return chk(D)
         ngk1 = int(D.shape[-1])
         D = D.reshape(n_src, ns, n_lr, c, ns, ngk1)
 
@@ -992,6 +813,868 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
         ll = jnp.pad(lL, ((0, 0), (0, pad), (0, 0))).reshape(-1, n_ch, c_out, 3).swapaxes(0, 1)
         _, rows = jax.lax.scan(lambda _, t: (None, owner_rows(*t)), None, (lp, ll), unroll=1)
         return tuple(r.swapaxes(0, 1).reshape(Q, n_ch * c_out, n_g)[:, :c] for r in rows)
+
+    return _planes_local
+
+
+def make_route_g_planes_kernel(
+    *, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
+    q_sel, q_axis, q_neg, qvec_frac, n_col: int, n_s: int,
+    plane_from_col, n_pg: int, axis: int, n_src: int, vertices=(0,),
+    c_out: int | None = None, n_blk: int = 1, k_chunk: int | None = None,
+    vertex_terms=None, equal_windows: bool = False,
+    zc_static=None, stop_at: str | None = None,
+):
+    """Compiled Stages 1-4 kernel taking owner-sharded ``D`` (with ``donate_argnums=(0,)``).
+
+    Used by :class:`RouteGHostPipeline` so Stage 0 can run asynchronously with
+    double-buffered H2D while Stages 1-4 execute as one fused XLA program that
+    donates and releases ``D`` immediately.
+    """
+    spec = _prepare_route_g_planes_spec(
+        mesh=mesh, kgrid=kgrid, fft_grid=fft_grid, ns=ns, b=b,
+        q_sel=q_sel, q_axis=q_axis, q_neg=q_neg, qvec_frac=qvec_frac,
+        n_col=n_col, n_s=n_s, plane_from_col=plane_from_col, n_pg=n_pg,
+        axis=axis, n_src=n_src, vertices=vertices, c_out=c_out, n_blk=n_blk,
+        k_chunk=k_chunk, vertex_terms=vertex_terms, equal_windows=equal_windows,
+        zc_static=zc_static, stop_at=stop_at,
+    )
+    key = ('route_g_planes', *spec['spec_key'])
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+
+    planes_local = _build_route_g_planes_local(spec)
+    n_v = spec['n_v']
+    R_ = P(_XY)
+
+    @partial(shard_map, mesh=mesh,
+             in_specs=(P(None, None, _XY, None, None), P(), P(), P(), P(), (R_, R_)),
+             out_specs=(P(None, _XY, None),) * n_v,
+             check_vma=False)
+    def _local(D, kvecs, cyl, zt, unf, lt):
+        return planes_local(D, kvecs, cyl, zt, unf, lt)
+
+    fn = jax.jit(_local, donate_argnums=(0,))
+    _kernel_cache[key] = fn
+    return fn
+
+
+def route_g_host_stage0_peak_bytes(
+    *, n_src: int, n_pc: int, ns: int, b: int, c: int, ngk_l: int,
+    P: int, nb_c_max: int, equal_windows: bool, rows_bytes: int,
+) -> int:
+    """Exact per-rank Stage-0 peak HBM bytes for :class:`RouteGHostPipeline` AOT pricing."""
+    n_lr = 1 if equal_windows else 2
+    d_own = 16 * int(n_src) * int(ns) * (n_lr * int(c)) * int(ns) * (int(P) * int(ngk_l) + 1)
+    d_loc = n_lr * 16 * int(n_pc) * int(ns) * int(b) * int(ns) * int(ngk_l)
+    ph_b = 16 * int(n_pc) * int(ngk_l) * int(b)
+    psi_c = 16 * int(n_pc) * int(nb_c_max) * int(ns) * int(ngk_l)
+    xb_b = 16 * int(n_pc) * int(nb_c_max) * int(ns) * int(b)
+    in_flight = max(3 * xb_b + 3 * psi_c + ph_b + d_loc, 2 * d_loc)
+    return int(rows_bytes) + (d_own if int(n_pc) < int(n_src) else 0) + in_flight
+
+
+def _route_g_stage0_ph_kernel(mesh: Mesh, n_pc: int):
+    """Cached Stage-0 parent phase table ``ph (n_pc, ngk_l, b)`` on ``P(None, _XY, None)``."""
+    key = ('route_g_s0_ph', _mesh_id(mesh), int(n_pc))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    n_pc_i = int(n_pc)
+
+    @partial(shard_map, mesh=mesh,
+             in_specs=(P(), P(None, _XY, None), P(), P()),
+             out_specs=P(None, _XY, None), check_vma=False)
+    def _ph(kvecs, g3, xmu, p0):
+        kg = (jax.lax.dynamic_slice_in_dim(kvecs, p0, n_pc_i, axis=0)[:, None, :]
+              + jax.lax.dynamic_slice_in_dim(g3, p0, n_pc_i, axis=0).astype(jnp.float64))
+        return jnp.exp(2j * jnp.pi * jnp.einsum('kgd,md->kgm', kg, xmu))
+
+    fn = jax.jit(_ph)
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _route_g_stage0_step_kernel(mesh: Mesh, N: int, width: int, *, both: bool):
+    """Cached donated Stage-0 band-chunk update (uses normal ``lax.psum``, returns sync token)."""
+    from isdf.pair_kernels import pair_projectors_lr
+    key = ('route_g_s0_step', _mesh_id(mesh), int(N), int(width), bool(both))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    w_i = int(width)
+    inv_sqrt_N = 1.0 / math.sqrt(float(N))
+    D_LOC = P(None, None, None, None, _XY)
+    G_ = P(None, None, None, _XY)
+    PH_ = P(None, _XY, None)
+
+    if both:
+        @partial(shard_map, mesh=mesh,
+                 in_specs=((D_LOC, D_LOC), G_, PH_, P(), P(), P(), P(), P(), P()),
+                 out_specs=((D_LOC, D_LOC), P()), check_vma=False)
+        def _step(acc, psi_c, ph, live, w_l, w_r, b0, off, hi):
+            b_idx = jnp.arange(w_i, dtype=jnp.int32)
+            mask = ((b_idx >= off) & (b_idx < hi)).astype(w_l.dtype)
+            wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, w_i, axis=0) * mask
+            wr_c = jax.lax.dynamic_slice_in_dim(w_r, b0, w_i, axis=0) * mask
+            X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) * inv_sqrt_N
+            xb = jax.lax.psum(X_c, _XY) * live[None, None, None, :]
+            dl_c, dr_c = pair_projectors_lr(xb, psi_c, wl_c, wr_c)
+            dl_new = acc[0] + dl_c
+            dr_new = acc[1] + dr_c
+            return (dl_new, dr_new), jnp.real(dl_new.reshape(-1)[0])
+    else:
+        @partial(shard_map, mesh=mesh,
+                 in_specs=(D_LOC, G_, PH_, P(), P(), P(), P(), P()),
+                 out_specs=(D_LOC, P()), check_vma=False)
+        def _step(acc, psi_c, ph, live, w_a, b0, off, hi):
+            b_idx = jnp.arange(w_i, dtype=jnp.int32)
+            mask = ((b_idx >= off) & (b_idx < hi)).astype(w_a.dtype)
+            wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, w_i, axis=0) * mask
+            X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) * inv_sqrt_N
+            xb = jax.lax.psum(X_c, _XY) * live[None, None, None, :]
+            x_t = jnp.transpose(xb, (0, 2, 3, 1))
+            d_c = jnp.einsum('kamn,kndr->kamdr', x_t * wa_c, psi_c)
+            d_new = acc + d_c
+            return d_new, jnp.real(d_new.reshape(-1)[0])
+
+    fn = jax.jit(_step, donate_argnums=(0,))
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _route_g_stage0_scatter_kernel(
+    mesh: Mesh, n_pc: int, ns: int, c: int, *, equal_windows: bool, single_chunk: bool,
+):
+    """Cached Stage-0 all-to-all scatter from G-sharded ``D_l[, D_r]`` into owner-sharded ``D``."""
+    key = ('route_g_s0_scatter', _mesh_id(mesh), int(n_pc), int(ns), int(c),
+           bool(equal_windows), bool(single_chunk))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    P_ = _mesh_size(mesh)
+    n_pc_i, ns_i, c_i = int(n_pc), int(ns), int(c)
+    D_LOC = P(None, None, None, None, _XY)
+    D_OWN = P(None, None, _XY, None, None)
+
+    if single_chunk:
+        if equal_windows:
+            @partial(shard_map, mesh=mesh, in_specs=(D_LOC,),
+                     out_specs=D_OWN, check_vma=False)
+            def _sc(d_l):
+                d = d_l.reshape(n_pc_i, ns_i, P_ * c_i, ns_i, -1)
+                d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
+                return jnp.pad(d, ((0, 0), (0, 0), (0, 0), (0, 0), (0, 1)))
+        else:
+            @partial(shard_map, mesh=mesh, in_specs=(D_LOC, D_LOC),
+                     out_specs=D_OWN, check_vma=False)
+            def _sc(d_l, d_r):
+                d = jnp.stack((d_l, d_r), axis=2).reshape(n_pc_i, ns_i, 2, P_, c_i, ns_i, -1)
+                d = jnp.moveaxis(d, 3, 2).reshape(n_pc_i, ns_i, P_ * 2 * c_i, ns_i, -1)
+                d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
+                return jnp.pad(d, ((0, 0), (0, 0), (0, 0), (0, 0), (0, 1)))
+        fn = jax.jit(_sc)
+    else:
+        if equal_windows:
+            @partial(shard_map, mesh=mesh, in_specs=(D_OWN, D_LOC, P()),
+                     out_specs=D_OWN, check_vma=False)
+            def _sc(D, d_l, p0):
+                d = d_l.reshape(n_pc_i, ns_i, P_ * c_i, ns_i, -1)
+                d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
+                return jax.lax.dynamic_update_slice_in_dim(D, d, p0, axis=0)
+        else:
+            @partial(shard_map, mesh=mesh, in_specs=(D_OWN, D_LOC, D_LOC, P()),
+                     out_specs=D_OWN, check_vma=False)
+            def _sc(D, d_l, d_r, p0):
+                d = jnp.stack((d_l, d_r), axis=2).reshape(n_pc_i, ns_i, 2, P_, c_i, ns_i, -1)
+                d = jnp.moveaxis(d, 3, 2).reshape(n_pc_i, ns_i, P_ * 2 * c_i, ns_i, -1)
+                d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
+                return jax.lax.dynamic_update_slice_in_dim(D, d, p0, axis=0)
+        fn = jax.jit(_sc, donate_argnums=(0,))
+
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _route_g_stage0_scale_kernel(mesh: Mesh):
+    """Cached non-donating ``inc * D_l`` initializer for Tier-3 ``split_lr_psi``."""
+    key = ('route_g_s0_scale', _mesh_id(mesh))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    D_LOC = P(None, None, None, None, _XY)
+
+    @partial(shard_map, mesh=mesh, in_specs=(D_LOC, P()),
+             out_specs=D_LOC, check_vma=False)
+    def _scale(d_l, inc):
+        return d_l * inc
+
+    fn = jax.jit(_scale)
+    _kernel_cache[key] = fn
+    return fn
+
+
+class RouteGHostPipeline:
+    """Double-buffered async H2D Route-G executor (replaces synchronous ``io_callback``).
+
+    Stages host ``ψ(G)`` band chunks onto local devices via
+    :func:`common.collectives.put_local_device_shards` with depth-1 double
+    buffering: ``step(k)`` is enqueued BEFORE waiting on ``tok_{k-1}`` and
+    staging ``chunk(k + 1)``, keeping strictly ``<= 2`` host chunks live in HBM
+    with 0 GPU bubbles and full H2D/compute overlap.  Uses zero-copy contiguous
+    views when ``n_pc == 1``, and a 2-slot reusable ring buffer otherwise.
+    Supports ``equal_windows``, ``nb_l_split`` 2-phase, general asymmetric, and
+    Tier-3 ``split_lr_psi`` (skipping Phase 2 when ``r_len == 0``), plus
+    bispinor spinor slicing and ``zero_small_spinors``.
+    """
+
+    def __init__(
+        self,
+        *,
+        mesh: Mesh,
+        fft_grid,
+        ns: int,
+        b: int,
+        n_src: int,
+        n_pc: int,
+        ngk_l: int,
+        nb_l_tot: int,
+        planes_ex,
+        equal_windows: bool = False,
+        nb_l_split: int | None = None,
+        split_lr_psi: bool = False,
+        nb_r_tot: int | None = None,
+        nb_chunk: int | None = None,
+    ):
+        from common.collectives import device_put_process_local_cached
+
+        self.mesh = mesh
+        self.P = _mesh_size(mesh)
+        self.ns = int(ns)
+        self.b = int(b)
+        if self.b % self.P:
+            raise ValueError(f"RouteGHostPipeline: batch {self.b} must divide P={self.P}")
+        self.c = self.b // self.P
+        self.n_src = int(n_src)
+        self.n_pc = min(int(n_pc), self.n_src)
+        if self.n_pc < 1:
+            raise ValueError(f"RouteGHostPipeline: n_pc {self.n_pc} must be >= 1")
+        self.ngk_l = int(ngk_l)
+        self.ngk_g = self.P * self.ngk_l
+        self.nb_l_tot = int(nb_l_tot)
+        self.split_lr_psi = bool(split_lr_psi)
+        self.equal_windows = bool(equal_windows)
+        if self.split_lr_psi and self.equal_windows:
+            raise ValueError("RouteGHostPipeline: split_lr_psi=True requires equal_windows=False")
+        self.n_lr = 1 if self.equal_windows else 2
+        self.nb_r_tot = int(nb_r_tot) if (self.split_lr_psi and nb_r_tot is not None) else self.nb_l_tot
+        self.nb_l_split = None if nb_l_split is None else int(nb_l_split)
+        self.N = int(np.prod(fft_grid))
+        self.planes_ex = planes_ex
+
+        self.nb_c_1, self.nb_c_2 = route_g_band_chunk_widths(
+            n_pc=self.n_pc, ns=self.ns, b=self.b, ngk_l=self.ngk_l,
+            nb_tot=self.nb_l_tot, nb_l_split=self.nb_l_split,
+            nb_r_tot=(self.nb_r_tot if self.split_lr_psi else None),
+            nb_chunk=nb_chunk, equal_windows=self.equal_windows,
+            split_lr_psi=self.split_lr_psi, psi_source='host',
+        )
+        self.p0s = tuple(
+            int(v) for v in np.minimum(
+                np.arange(-(-self.n_src // self.n_pc)) * self.n_pc,
+                self.n_src - self.n_pc,
+            ).astype(np.int32)
+        )
+        self.single_chunk = (len(self.p0s) == 1)
+        self.rep = NamedSharding(mesh, P())
+        self.psi_sharding = NamedSharding(mesh, P(None, None, None, _XY))
+        self._ph_sharding = NamedSharding(mesh, P(None, _XY, None))
+        self._d_loc_sharding = NamedSharding(mesh, P(None, None, None, None, _XY))
+        self._d_own_sharding = NamedSharding(mesh, P(None, None, _XY, None, None))
+
+        # Local device -> (x, y) mesh coordinate table in mesh.local_devices order.
+        global_coords = {
+            id(dev): (int(idx[0]), int(idx[1]))
+            for idx, dev in np.ndenumerate(np.asarray(mesh.devices))
+        }
+        self._local_dev_coords = [
+            (dev, global_coords[id(dev)]) for dev in mesh.local_devices
+        ]
+
+        # Pre-cached scalar control operands & reusable 2-slot host ring buffers.
+        self._i32_cache: dict[int, jax.Array] = {}
+        self._p0_devs = [self._cached_i32(p0) for p0 in self.p0s]
+        self._rings: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+        self._step_ex_cache: dict[tuple, object] = {}
+
+        # Pre-compile Stage-0 support executables from abstract shapes (0 HBM allocs).
+        S = jax.ShapeDtypeStruct
+        kvecs_abs = S((self.n_src, 3), jnp.float64, sharding=self.rep)
+        g3_abs = S((self.n_src, self.ngk_g, 3), jnp.int32, sharding=NamedSharding(mesh, P(None, _XY, None)))
+        xmu_abs = S((self.b, 3), jnp.float64, sharding=self.rep)
+        i32_abs = S((), jnp.int32, sharding=self.rep)
+        d_loc_abs = S((self.n_pc, self.ns, self.b, self.ns, self.ngk_g),
+                      jnp.complex128, sharding=self._d_loc_sharding)
+        d_own_abs = S((self.n_src, self.ns, self.P * self.n_lr * self.c, self.ns, self.ngk_g + 1),
+                      jnp.complex128, sharding=self._d_own_sharding)
+        self._ph_ex, _ = _compile_phase(
+            _route_g_stage0_ph_kernel(mesh, self.n_pc),
+            kvecs_abs, g3_abs, xmu_abs, i32_abs)
+        self._zeros_d_loc_ex = _zero_program(d_loc_abs)
+        self._zeros_D_ex = None if self.single_chunk else _zero_program(d_own_abs)
+        sc_fn = _route_g_stage0_scatter_kernel(
+            mesh, self.n_pc, self.ns, self.c,
+            equal_windows=self.equal_windows, single_chunk=self.single_chunk)
+        if self.single_chunk:
+            sc_args = (d_loc_abs,) if self.equal_windows else (d_loc_abs, d_loc_abs)
+        else:
+            sc_args = ((d_own_abs, d_loc_abs, i32_abs) if self.equal_windows
+                       else (d_own_abs, d_loc_abs, d_loc_abs, i32_abs))
+        self._scatter_ex, _ = _compile_phase(sc_fn, *sc_args)
+        self._scale_ex = None
+        if self.split_lr_psi:
+            f64_abs = S((), jnp.float64, sharding=self.rep)
+            self._scale_ex, _ = _compile_phase(
+                _route_g_stage0_scale_kernel(mesh), d_loc_abs, f64_abs)
+            self._inc_one_dev = device_put_process_local_cached(np.float64(1.0), self.rep)
+
+    def _cached_i32(self, val: int):
+        v = int(val)
+        arr = self._i32_cache.get(v)
+        if arr is None:
+            from common.collectives import device_put_process_local_cached
+            arr = device_put_process_local_cached(np.int32(v), self.rep)
+            self._i32_cache[v] = arr
+        return arr
+
+    def _get_step_ex(self, *, width: int, len_w: int, w_dtype, both: bool):
+        key = (int(width), int(len_w), str(w_dtype), bool(both))
+        ex = self._step_ex_cache.get(key)
+        if ex is None:
+            S = jax.ShapeDtypeStruct
+            d_loc_abs = S((self.n_pc, self.ns, self.b, self.ns, self.ngk_g),
+                          jnp.complex128, sharding=self._d_loc_sharding)
+            psi_abs = S((self.n_pc, int(width), self.ns, self.ngk_g),
+                        jnp.complex128, sharding=self.psi_sharding)
+            ph_abs = S((self.n_pc, self.ngk_g, self.b), jnp.complex128, sharding=self._ph_sharding)
+            live_abs = S((self.b,), jnp.float64, sharding=self.rep)
+            w_abs = S((int(len_w),), w_dtype, sharding=self.rep)
+            i32_abs = S((), jnp.int32, sharding=self.rep)
+            fn = _route_g_stage0_step_kernel(self.mesh, self.N, int(width), both=both)
+            if both:
+                ex, _ = _compile_phase(
+                    fn, (d_loc_abs, d_loc_abs), psi_abs, ph_abs, live_abs,
+                    w_abs, w_abs, i32_abs, i32_abs, i32_abs)
+            else:
+                ex, _ = _compile_phase(
+                    fn, d_loc_abs, psi_abs, ph_abs, live_abs,
+                    w_abs, i32_abs, i32_abs, i32_abs)
+            self._step_ex_cache[key] = ex
+        return ex
+
+    def _put_chunk(
+        self, host_tiles: dict, *, p0: int, b0: int, width: int, slot: int,
+        zero_small_spinors: bool, eff_end: int | None = None,
+    ):
+        """Stage one ``(n_pc, width, ns, ngk_l)`` host chunk per local device asynchronously."""
+        from common.collectives import put_local_device_shards
+        ns_eff = self.ns
+        n_pc = self.n_pc
+        slot_idx = int(slot) & 1
+        local_shards = []
+        for dev_idx, (dev, xy) in enumerate(self._local_dev_coords):
+            tile = host_tiles[xy]
+            end_b = int(tile.shape[1]) if eff_end is None else min(int(eff_end), int(tile.shape[1]))
+            avail = max(0, min(width, end_b - b0))
+            if (n_pc == 1
+                    and avail == width
+                    and ns_eff == int(tile.shape[2])
+                    and tile.dtype == np.complex128
+                    and tile.flags.c_contiguous
+                    and not (zero_small_spinors and ns_eff == 4)):
+                # Zero-copy contiguous slice directly from the parent host tile.
+                buf = tile[p0:p0 + 1, b0:b0 + width, :, :]
+            else:
+                rkey = (dev_idx, int(width))
+                pair = self._rings.get(rkey)
+                if pair is None:
+                    sh = (n_pc, int(width), ns_eff, self.ngk_l)
+                    pair = (np.empty(sh, dtype=np.complex128), np.empty(sh, dtype=np.complex128))
+                    self._rings[rkey] = pair
+                buf = pair[slot_idx]
+                if avail == width:
+                    buf[:, :, :, :] = tile[p0:p0 + n_pc, b0:b0 + width, :ns_eff, :]
+                    if zero_small_spinors and ns_eff == 4:
+                        buf[:, :, 2:, :] = 0.0
+                else:
+                    if avail > 0:
+                        buf[:, :avail, :, :] = tile[p0:p0 + n_pc, b0:b0 + avail, :ns_eff, :]
+                        if zero_small_spinors and ns_eff == 4:
+                            buf[:, :avail, 2:, :] = 0.0
+                    if avail < width:
+                        buf[:, avail:, :, :] = 0.0
+            local_shards.append((dev, buf))
+        return put_local_device_shards(
+            (n_pc, int(width), ns_eff, self.ngk_g), self.psi_sharding, local_shards)
+
+    def _scan_segment(
+        self,
+        *,
+        acc,
+        host_tiles: dict,
+        p0: int,
+        b_start: int,
+        b_len: int,
+        active_len: int | None,
+        width: int,
+        ph,
+        live,
+        w_a,
+        w_b,
+        both: bool,
+        zero_small_spinors: bool,
+    ):
+        eff_len = int(b_len) if active_len is None else min(int(b_len), int(active_len))
+        if eff_len <= 0:
+            return acc
+        eff_end = int(b_start) + eff_len
+        if eff_len <= width:
+            abs_b0s = (int(b_start),)
+            b_offs = (0,)
+        else:
+            n_bch = -(-eff_len // width)
+            rel_starts = np.arange(n_bch, dtype=np.int32) * width
+            rel_b0s = np.minimum(rel_starts, eff_len - width).astype(np.int32)
+            b_offs = tuple(int(v) for v in (rel_starts - rel_b0s))
+            abs_b0s = tuple(int(v) for v in (rel_b0s + int(b_start)))
+        step_ex = self._get_step_ex(
+            width=width, len_w=int(w_a.shape[0]), w_dtype=w_a.dtype, both=both)
+        n_steps = len(abs_b0s)
+        b0_devs = [self._cached_i32(b0) for b0 in abs_b0s]
+        off_devs = [self._cached_i32(off) for off in b_offs]
+        hi_devs = [self._cached_i32(min(width, eff_end - b0)) for b0 in abs_b0s]
+
+        cur_chunk = self._put_chunk(
+            host_tiles, p0=p0, b0=abs_b0s[0], width=width, slot=0,
+            zero_small_spinors=zero_small_spinors, eff_end=eff_end)
+        prev_tok = None
+        prev_chunk = None
+        try:
+            for k in range(n_steps):
+                if both:
+                    acc, tok = step_ex(
+                        acc, cur_chunk, ph, live, w_a, w_b, b0_devs[k], off_devs[k], hi_devs[k])
+                else:
+                    acc, tok = step_ex(
+                        acc, cur_chunk, ph, live, w_a, b0_devs[k], off_devs[k], hi_devs[k])
+                if prev_tok is not None:
+                    prev_tok.block_until_ready()
+                    if hasattr(prev_chunk, "delete") and not prev_chunk.is_deleted():
+                        prev_chunk.delete()
+                    prev_chunk = None
+                    prev_tok = None
+                if k + 1 < n_steps:
+                    nxt_chunk = self._put_chunk(
+                        host_tiles, p0=p0, b0=abs_b0s[k + 1], width=width,
+                        slot=(k + 1) % 2, zero_small_spinors=zero_small_spinors,
+                        eff_end=eff_end)
+                else:
+                    nxt_chunk = None
+                prev_tok = tok
+                prev_chunk = cur_chunk
+                cur_chunk = nxt_chunk
+            if prev_tok is not None:
+                prev_tok.block_until_ready()
+                if hasattr(prev_chunk, "delete") and not prev_chunk.is_deleted():
+                    prev_chunk.delete()
+                prev_chunk = None
+                prev_tok = None
+        except BaseException:
+            for _c in (prev_chunk, cur_chunk):
+                if _c is not None and hasattr(_c, "delete") and not _c.is_deleted():
+                    _c.delete()
+            raise
+        return acc
+
+    def run_batch(
+        self,
+        host_tiles: dict,
+        w_l,
+        w_r,
+        kvecs,
+        g3,
+        xmu,
+        live,
+        cyl,
+        zt,
+        unf,
+        lt,
+        *,
+        host_tiles_r: dict | None = None,
+        include_l_in_r: float = 0.0,
+        l_len: int | None = None,
+        r_len: int | None = None,
+        zero_small_spinors: bool = False,
+    ):
+        """Run Stage 0 (double-buffered async H2D) then dispatch Stages 1-4 via ``planes_ex``."""
+        from common.collectives import device_put_process_local_cached
+
+        D = None if self.single_chunk else self._zeros_D_ex()
+        for p_idx, p0 in enumerate(self.p0s):
+            p0_dev = self._p0_devs[p_idx]
+            ph = self._ph_ex(kvecs, g3, xmu, p0_dev)
+            D_l = None
+            D_r = None
+            try:
+                if self.split_lr_psi:
+                    D_l = self._scan_segment(
+                        acc=self._zeros_d_loc_ex(), host_tiles=host_tiles, p0=p0,
+                        b_start=0, b_len=self.nb_l_tot, active_len=l_len,
+                        width=self.nb_c_1, ph=ph, live=live, w_a=w_l, w_b=None,
+                        both=False, zero_small_spinors=zero_small_spinors)
+                    inc_val = float(include_l_in_r)
+                    if inc_val != 0.0:
+                        inc_dev = (
+                            self._inc_one_dev if inc_val == 1.0
+                            else device_put_process_local_cached(np.float64(inc_val), self.rep)
+                        )
+                        D_r = self._scale_ex(D_l, inc_dev)
+                    else:
+                        D_r = self._zeros_d_loc_ex()
+                    if r_len is None or int(r_len) > 0:
+                        if host_tiles_r is None:
+                            raise ValueError("RouteGHostPipeline(split_lr_psi=True) requires host_tiles_r")
+                        D_r = self._scan_segment(
+                            acc=D_r, host_tiles=host_tiles_r, p0=p0,
+                            b_start=0, b_len=self.nb_r_tot, active_len=r_len,
+                            width=self.nb_c_2, ph=ph, live=live, w_a=w_r, w_b=None,
+                            both=False, zero_small_spinors=zero_small_spinors)
+                elif self.equal_windows:
+                    D_l = self._scan_segment(
+                        acc=self._zeros_d_loc_ex(), host_tiles=host_tiles, p0=p0,
+                        b_start=0, b_len=self.nb_l_tot, active_len=l_len,
+                        width=self.nb_c_1, ph=ph, live=live, w_a=w_l, w_b=None,
+                        both=False, zero_small_spinors=zero_small_spinors)
+                elif self.nb_l_split is not None and 0 < self.nb_l_split < self.nb_l_tot:
+                    D_l, D_r = self._scan_segment(
+                        acc=(self._zeros_d_loc_ex(), self._zeros_d_loc_ex()),
+                        host_tiles=host_tiles, p0=p0, b_start=0, b_len=self.nb_l_split,
+                        active_len=None, width=self.nb_c_1, ph=ph, live=live,
+                        w_a=w_l, w_b=w_r, both=True, zero_small_spinors=zero_small_spinors)
+                    D_r = self._scan_segment(
+                        acc=D_r, host_tiles=host_tiles, p0=p0, b_start=self.nb_l_split,
+                        b_len=self.nb_l_tot - self.nb_l_split, active_len=None,
+                        width=self.nb_c_2, ph=ph, live=live, w_a=w_r, w_b=None,
+                        both=False, zero_small_spinors=zero_small_spinors)
+                else:
+                    both_active = (
+                        None if (l_len is None or r_len is None)
+                        else max(int(l_len), int(r_len))
+                    )
+                    D_l, D_r = self._scan_segment(
+                        acc=(self._zeros_d_loc_ex(), self._zeros_d_loc_ex()),
+                        host_tiles=host_tiles, p0=p0, b_start=0, b_len=self.nb_l_tot,
+                        active_len=both_active, width=self.nb_c_1, ph=ph, live=live,
+                        w_a=w_l, w_b=w_r, both=True, zero_small_spinors=zero_small_spinors)
+                if hasattr(ph, "delete") and not ph.is_deleted():
+                    ph.delete()
+                ph = None
+                if self.single_chunk:
+                    D = (self._scatter_ex(D_l) if self.equal_windows
+                         else self._scatter_ex(D_l, D_r))
+                else:
+                    D = (self._scatter_ex(D, D_l, p0_dev) if self.equal_windows
+                         else self._scatter_ex(D, D_l, D_r, p0_dev))
+                # Complete scatter and immediately free Stage-0 buffers before next chunk / planes_ex.
+                D.block_until_ready()
+                for _d in (D_l, D_r):
+                    if _d is not None and hasattr(_d, "delete") and not _d.is_deleted():
+                        _d.delete()
+                D_l = D_r = None
+            except BaseException:
+                for _arr in (ph, D_l, D_r, D):
+                    if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():
+                        _arr.delete()
+                raise
+
+        rows = self.planes_ex(D, kvecs, cyl, zt, unf, lt)
+        del D
+        return rows
+
+    def close(self) -> None:
+        """Release any reusable host ring buffers."""
+        self._rings.clear()
+
+
+def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
+                        q_sel, q_axis, q_neg, qvec_frac, n_col: int, n_s: int,
+                        plane_from_col, n_pg: int, axis: int, n_src: int, vertices=(0,),
+                        c_out: int | None = None, n_blk: int = 1, n_pc: int | None = None,
+                        nb_chunk: int | None = None,
+                        k_chunk: int | None = None,
+                        vertex_terms=None,
+                        equal_windows: bool = False,
+                        zc_static=None,
+                        stop_at: str | None = None,
+                        psi_source: str = 'resident',
+                        psi_local_shape: tuple[int, int, int, int] | None = None,
+                        nb_l_split: int | None = None,
+                        split_lr_psi: bool = False,
+                        psi_r_local_shape: tuple[int, int, int, int] | None = None):
+    """Compile-once executable for one μ batch on route G.
+
+    Returns ``fn(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt) -> rows``,
+    one ``(Q, b, N_G)`` array per vertex of ``vertices`` at ``P(None, ('x','y'),
+    None)`` (μ-owned; rank p owns the batch slots ``p·c + [0, c)``, ``c = b/P``).
+    ``vertices`` are the Lorentz channels μ_L of γ̃^{μ_L}: ``(0,)`` for the
+    charge fit, ``(1, 2, 3)`` for the three current channels, which share
+    every stage but the k-convolution and the accumulate:
+
+    1-3. per chunk of ``n_pc`` raw parents (default all): ``X_B = ψ(r_μ)``
+       by a direct DFT of each rank's ψ G slice, one psum; the pair GEMM in
+       G space on the rank's slice (:func:`isdf.pair_kernels.pair_projectors_lr`,
+       stored ``conj c``); one all-to-all, G split → μ owner (``[L | R]``
+       rows owner-major), written into the owner's D̃;
+    4. on the owner, per group of ``n_pg`` planes normal to ``axis``: the
+       sphere → cylinder gather, the axis DFT onto the planes, the 2D FFT
+       and Bloch phase → ``D(k, μ, r_plane)``; the k-convolution
+       (``ffi.fft.make_fused_conv_kplane``: the pair convolution on the
+       identity plan, reading the 2D FFT output in place and applying the
+       Bloch phase and the L/R split on load; the vertex γ̃^{μ_L} on both
+       endpoints' output spins, ``(perm, phase)`` attributes of the load);
+       LR+RL completion; ``e^{-iq·r}``, forward 2D FFT, the ζ-sphere
+       columns and the axis phase accumulate ``Z^{μ_L}_q(μ, G)``.
+
+    Step 4 streams the owner's ``c`` rows in chunks of ``c_out`` (default
+    ``c``): the owner's bin holds whole orbits, so ``c`` is set by the widest
+    orbit, while the step-4 live set (the all-plane D cylinder, the plane
+    group, the k-convolution) scales with ``c_out``, the planned width
+    (:func:`gw.gflat_memory_model.route_g_plane_chunk`).  A chunk unfolds its
+    rows from the owner's whole-orbit pair projectors, so no row crosses an
+    owner.  The D cylinder is built ``n_blk`` blocks of planes at a time
+    (default 1: all planes); each block's axis DFT lands on its own planes,
+    and the unfold and cylinder gather are redone per block.  Steps 1-3
+    stream the parents in chunks of ``n_pc`` (the planner's ``p_chunk``), so
+    the owner's D̃ is the only whole-batch source array: no second copy at
+    the all-to-all, and X_B is one chunk's.
+
+    Operands: ``psi_bar (n_src, nb, ns, ngk_pad)`` = conj ψ(G) of the raw
+    parents, G sharded ``P(None, None, None, ('x','y'))``; ``g3 (n_src,
+    ngk_pad, 3)`` Miller index of each parent slot, same G sharding;
+    ``kvecs (n_src, 3)``; ``xmu (b, 3)`` fractional coordinates of the batch
+    slots and ``live (b,)`` their mask; ``cyl = (cyl_index, cyl_axis)`` of
+    :func:`common.wfn_transforms.psi_cylinder_tables` on the CHILDREN's
+    spheres, whose third output ``plane_from_col`` (host numpy, static) builds
+    the plane transform (:class:`common.fourier_plan.LocalFourierPlan`); ``zt`` =
+    :func:`zeta_plane_tables`.
+    ``unf = (irr (nk,), sym (nk,), anti (nk,), U (nk, ns, ns), pslot (nk,
+    ngk_c), phase (nk, ngk_c), k_child (nk, 3))`` is the typed transport in
+    G space (:func:`typed_child_G_tables`) and ``lt = (left_perm (P, n_rows, c),
+    left_L (P, n_rows, c, 3))`` each owner's whole-orbit centroid tables,
+    sharded over the ranks: the owner unfolds the parents' pair projectors
+    ``D̃_k = (U⊗Ū) T[D̃_k̄(perm μ, pslot G) e^{2πi L·k̄} conj(phase)]``,
+    the exact Fourier image of the r-space typed transport C_q and the
+    faces use.
+
+    ``stop_at`` (debug split timers only: ``'source'`` (steps 1-3),
+    ``'planes'``, ``'kconv'``) truncates after that stage with a checksum.
+    """
+    from isdf.pair_kernels import pair_projectors_lr
+    spec = _prepare_route_g_planes_spec(
+        mesh=mesh, kgrid=kgrid, fft_grid=fft_grid, ns=ns, b=b,
+        q_sel=q_sel, q_axis=q_axis, q_neg=q_neg, qvec_frac=qvec_frac,
+        n_col=n_col, n_s=n_s, plane_from_col=plane_from_col, n_pg=n_pg,
+        axis=axis, n_src=n_src, vertices=vertices, c_out=c_out, n_blk=n_blk,
+        k_chunk=k_chunk, vertex_terms=vertex_terms, equal_windows=equal_windows,
+        zc_static=zc_static, stop_at=stop_at,
+    )
+    P_ = spec['P_']
+    c = spec['c']
+    n_src = spec['n_src']
+    N = spec['N']
+    Q = spec['Q']
+    equal_windows = spec['equal_windows']
+    n_lr = spec['n_lr']
+    n_v = spec['n_v']
+    n_pc = n_src if n_pc is None else min(int(n_pc), n_src)
+    if n_pc < 1:
+        raise ValueError(f"make_route_g_kernel: n_pc {n_pc} must be >= 1")
+    # The last parent chunk starts early; its repeated parents rewrite the same rows.
+    p0s = np.minimum(np.arange(-(-n_src // n_pc)) * n_pc, n_src - n_pc).astype(np.int32)
+    if psi_source not in ('resident', 'host'):
+        raise ValueError(f"make_route_g_kernel: psi_source must be 'resident' or 'host', got {psi_source!r}")
+    split_lr_psi = bool(split_lr_psi)
+    if split_lr_psi and equal_windows:
+        raise ValueError("make_route_g_kernel: split_lr_psi=True requires equal_windows=False")
+    psi_l_sh = None if psi_local_shape is None else tuple(int(v) for v in psi_local_shape)
+    psi_r_sh = None if psi_r_local_shape is None else tuple(int(v) for v in psi_r_local_shape)
+    if psi_source == 'host':
+        if psi_l_sh is None or len(psi_l_sh) != 4:
+            raise ValueError(
+                "make_route_g_kernel(psi_source='host') requires 4-tuple psi_local_shape=(n_src, nb, ns, ngk_l)")
+        if split_lr_psi and (psi_r_sh is None or len(psi_r_sh) != 4):
+            raise ValueError(
+                "make_route_g_kernel(psi_source='host', split_lr_psi=True) requires 4-tuple psi_r_local_shape")
+    nb_l_split_i = None if nb_l_split is None else int(nb_l_split)
+    nb_chunk_i = None if nb_chunk is None else max(1, int(nb_chunk))
+    key = ('route_g', *spec['spec_key'], int(n_pc), nb_chunk_i,
+           psi_source, psi_l_sh, nb_l_split_i, split_lr_psi, psi_r_sh)
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+
+    planes_local = _build_route_g_planes_local(spec)
+    G_ = P(None, None, None, _XY)
+    R_ = P(_XY)
+    if psi_source == 'host':
+        psi_in_spec = (P(), P()) if split_lr_psi else P()
+    else:
+        psi_in_spec = (G_, G_) if split_lr_psi else G_
+    base_in_specs = (psi_in_spec, P(), P(), P(), P(None, _XY, None), P(), P(), P(), P(),
+                     P(), (R_, R_))
+    in_specs = (*base_in_specs, P()) if split_lr_psi else base_in_specs
+
+    def _run_local(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt,
+                   include_l_in_r=None):
+        _, _, zflat = zt
+        n_g = int(zflat.shape[-1])
+        chk = lambda a: (jnp.zeros((Q, c, n_g), jnp.complex128) + jnp.sum(jnp.abs(a)),) * n_v
+        if psi_source == 'host':
+            ngk_l = int(psi_l_sh[3])
+            nb_l_tot = int(psi_l_sh[1])
+            nb_r_tot = int(psi_r_sh[1]) if split_lr_psi else nb_l_tot
+        elif split_lr_psi:
+            ngk_l = int(psi_bar[0].shape[-1])
+            nb_l_tot = int(psi_bar[0].shape[1])
+            nb_r_tot = int(psi_bar[1].shape[1])
+        else:
+            ngk_l = int(psi_bar.shape[-1])
+            nb_l_tot = int(psi_bar.shape[1])
+            nb_r_tot = nb_l_tot
+
+        nb_c_1, nb_c_2 = route_g_band_chunk_widths(
+            n_pc=n_pc, ns=ns, b=b, ngk_l=ngk_l, nb_tot=nb_l_tot,
+            nb_l_split=nb_l_split_i, nb_r_tot=(nb_r_tot if split_lr_psi else None),
+            nb_chunk=nb_chunk_i, equal_windows=equal_windows,
+            split_lr_psi=split_lr_psi)
+
+        def source(D, p0):
+            """Steps 1-3 for the n_pc parents from p0, written into the owner's D̃."""
+            sl = lambda a: jax.lax.dynamic_slice_in_dim(a, p0, n_pc, axis=0)
+            # 1-2. X_B = ψ_{nks}(r_μ) = Σ_G c e^{2πi(k+G)·x_μ}/√N, one psum, then G-space pair GEMM.
+            kg = sl(kvecs)[:, None, :] + sl(g3).astype(jnp.float64)     # (k, Gp, 3)
+            ph = jnp.exp(2j * jnp.pi * jnp.einsum('kgd,md->kgm', kg, xmu))
+
+            def _fetch_psi(src, b0, width):
+                if psi_source == 'host':
+                    x_idx = jax.lax.axis_index('x')
+                    y_idx = jax.lax.axis_index('y')
+                    psi_sds = jax.ShapeDtypeStruct((n_pc, width, ns, ngk_l), jnp.complex128)
+                    return io_callback(
+                        _dispatch_host_psi, psi_sds, src, x_idx, y_idx, p0, b0,
+                        ordered=False)
+                if int(src.shape[1]) == width:
+                    return src
+                return jax.lax.dynamic_slice_in_dim(src, b0, width, axis=1)
+
+            def _eval_xb(psi_c):
+                X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) / np.sqrt(N)
+                return ordered_psum(X_c, _XY) * live[None, None, None, :]
+
+            def _x_and_gemm_one(psi_c, w_c):
+                x_t = jnp.transpose(_eval_xb(psi_c), (0, 2, 3, 1))
+                return jnp.einsum('kamn,kndr->kamdr', x_t * w_c, psi_c)
+
+            def _x_and_gemm_lr(psi_c, wl_c, wr_c):
+                return pair_projectors_lr(_eval_xb(psi_c), psi_c, wl_c, wr_c)
+
+            def _scan_band_range(src, w_a, w_b, b_start, b_len, width, d_init, *, both: bool):
+                if b_len <= width:
+                    b0 = jnp.int32(b_start)
+                    psi_c = _fetch_psi(src, b0, b_len)
+                    wa_c = (w_a if (b_start == 0 and int(w_a.shape[0]) == b_len)
+                            else jax.lax.dynamic_slice_in_dim(w_a, b0, b_len, axis=0))
+                    if both:
+                        wb_c = (w_b if (b_start == 0 and int(w_b.shape[0]) == b_len)
+                                else jax.lax.dynamic_slice_in_dim(w_b, b0, b_len, axis=0))
+                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c)
+                        return ((dl_c, dr_c) if d_init is None
+                                else (d_init[0] + dl_c, d_init[1] + dr_c))
+                    d_c = _x_and_gemm_one(psi_c, wa_c)
+                    return d_c if d_init is None else d_init + d_c
+                # Band-chunk X_B and psi_c so both stay O(1) in nb at 10,000+ bands.
+                n_bch = -(-b_len // width)
+                rel_starts = np.arange(n_bch, dtype=np.int32) * width
+                rel_b0s = np.minimum(rel_starts, b_len - width).astype(np.int32)
+                b_offs = (rel_starts - rel_b0s).astype(np.int32)
+                abs_b0s = (rel_b0s + int(b_start)).astype(np.int32)
+                b_idx = jnp.arange(width, dtype=jnp.int32)
+
+                def band_step(acc, step):
+                    b0, off = step
+                    psi_c = _fetch_psi(src, b0, width)
+                    mask = (b_idx >= off).astype(w_a.dtype)
+                    wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, width, axis=0) * mask
+                    if both:
+                        wb_c = jax.lax.dynamic_slice_in_dim(w_b, b0, width, axis=0) * mask
+                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c)
+                        return (acc[0] + dl_c, acc[1] + dr_c), None
+                    d_c = _x_and_gemm_one(psi_c, wa_c)
+                    return acc + d_c, None
+
+                if d_init is None:
+                    d_zero = jnp.zeros((n_pc, ns, b, ns, ngk_l), jnp.complex128)
+                    init_carry = (d_zero, d_zero) if both else d_zero
+                else:
+                    init_carry = d_init
+                out_d, _ = jax.lax.scan(
+                    band_step, init_carry,
+                    (jnp.asarray(abs_b0s), jnp.asarray(b_offs)), unroll=1)
+                return out_d
+
+            if split_lr_psi:
+                # Tier 3 2-phase scan: Scan 1 over psi_L -> D_l; D_r starts from
+                # include_l_in_r * D_l, then Scan 2 over psi_R_slab updates D_r ONLY.
+                src_l = psi_bar[0] if psi_source == 'host' else sl(psi_bar[0])
+                src_r = psi_bar[1] if psi_source == 'host' else sl(psi_bar[1])
+                D_l = _scan_band_range(src_l, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False)
+                d_zero = jnp.zeros_like(D_l)
+                inc = jnp.asarray(include_l_in_r, dtype=jnp.float64)
+                D_r0 = jnp.where(inc != 0.0, inc * D_l, d_zero)
+                D_r = _scan_band_range(src_r, w_r, None, 0, nb_r_tot, nb_c_2, D_r0, both=False)
+                Ds = (D_l, D_r)
+            elif equal_windows:
+                src = psi_bar if psi_source == 'host' else sl(psi_bar)
+                Ds = (_scan_band_range(src, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False),)
+            elif nb_l_split_i is not None and 0 < nb_l_split_i < nb_l_tot:
+                # 2-phase Stage-0 scan: Scan 1 over [0, nb_l_split) updates (D_l, D_r);
+                # Scan 2 over [nb_l_split, nb_tot) updates D_r ONLY (skips zero w_l GEMM).
+                src = psi_bar if psi_source == 'host' else sl(psi_bar)
+                D_l, D_r = _scan_band_range(
+                    src, w_l, w_r, 0, nb_l_split_i, nb_c_1, None, both=True)
+                D_r = _scan_band_range(
+                    src, w_r, None, nb_l_split_i, nb_l_tot - nb_l_split_i, nb_c_2, D_r, both=False)
+                Ds = (D_l, D_r)
+            else:
+                src = psi_bar if psi_source == 'host' else sl(psi_bar)
+                Ds = _scan_band_range(src, w_l, w_r, 0, nb_l_tot, nb_c_1, None, both=True)
+
+            # 3. one all-to-all: G split -> μ owners, [L | R] (or [L] for equal_windows) owner-major
+            if equal_windows:
+                d = Ds[0].reshape(n_pc, ns, P_ * c, ns, -1)
+            else:
+                d = jnp.stack(Ds, axis=2).reshape(n_pc, ns, 2, P_, c, ns, -1)
+                d = jnp.moveaxis(d, 3, 2).reshape(n_pc, ns, P_ * 2 * c, ns, -1)
+            d = jax.lax.all_to_all(d, _XY, split_axis=2, concat_axis=4, tiled=True)
+            return jax.lax.dynamic_update_slice_in_dim(D, d, p0, axis=0), None
+
+        # The owner's D̃, with the empty sphere slot's zero column built in.
+        D = jnp.zeros((n_src, ns, n_lr * c, ns, P_ * ngk_l + 1), jnp.complex128)
+        D, _ = jax.lax.scan(source, D, jnp.asarray(p0s), unroll=1)
+        if stop_at == 'source':
+            return chk(D)
+        return planes_local(D, kvecs, cyl, zt, unf, lt)
 
     if split_lr_psi:
         @partial(shard_map, mesh=mesh, in_specs=in_specs,
@@ -1923,6 +2606,7 @@ class ZetaG:
         """Overlap face-finalize XLA compiles with ``zeta_fit.mubatch.loop`` GPU work."""
         if self.solver_kind not in _FACE_KINDS:
             return []
+        from common.collectives import QHostSpill
         st, mesh, Q = self.store, self.mesh, self.store.Q
         mu = int(st.mu_pad)
         n_keep = int(keep_cols)
@@ -1930,6 +2614,7 @@ class ZetaG:
         S = jax.ShapeDtypeStruct
         direct_face = getattr(st, '_read_layout', 'q') == 'face'
         need_zt = bool(with_zeta_io)
+        b_is_host_spill = isinstance(self.L_q, QHostSpill)
         carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
                  _shape(mesh, P(None, _XY, None), (Q, mu, n_keep)))
         if direct_face:
@@ -1941,36 +2626,50 @@ class ZetaG:
         raw_room = int(shared_device_room("isdf zeta face apply"))
         if room_hint is not None:
             raw_room = min(raw_room, int(room_hint))
+        agreed_raw_room = int(agreed_chunk(raw_room))
+        if agreed_raw_room <= 0:
+            return []
         is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh.local_devices)
         one_q_m = (mu * mu * 16) // _mesh_size(mesh)
         qm_bytes = Q * one_q_m
         resident_need = qm_bytes + one_q_m + _local_bytes(tile_shape)
-        agreed_raw_room = int(agreed_chunk(raw_room))
-        predict_1q_host = bool(with_v and Q > 1 and is_accel and resident_need > agreed_raw_room)
+        predict_1q_host = bool(
+            Q > 1 and (
+                b_is_host_spill
+                or (is_accel and (
+                    (with_v and resident_need > agreed_raw_room)
+                    or ((not with_v) and _local_bytes(tile_shape) > agreed_raw_room)
+                ))
+            )
+        )
         t_abs = S((), jnp.int32, sharding=rep)
         if predict_1q_host:
-            room_q_1q = _face_room(raw_room + qm_bytes)
+            room_q_1q = _face_room(
+                agreed_raw_room if (b_is_host_spill or not with_v)
+                else agreed_raw_room + qm_bytes
+            )
             self._precompiled_face_step_1q_room = room_q_1q
             _, _, tile_shape_1q, _ = _read_programs(st, single_q=True)
             step_fn_1q = _face_step_kernel(
-                mesh, 1, st.g_tile, True,
+                mesh, 1, st.g_tile, bool(with_v),
                 inverse=(self.solver_kind == 'inverse'),
                 direct_face=direct_face, need_zt=need_zt, room_hint=room_q_1q)
             B_1q_abs = _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
-            v_1q_abs = S((1, int(st.g_axis.carrier)), jnp.complex128, sharding=rep)
+            v_1q_abs = S((1, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
             ngk_1q_abs = S((1,), jnp.int32, sharding=rep)
             sl_1q_abs = S((1, n_keep), jnp.int32, sharding=rep)
-            carry_1q = (_shape(mesh, P(None, 'x', 'y'), (1, mu, mu)),
+            carry_1q = (_shape(mesh, P(None, 'x', 'y'), (1, mu, mu)) if with_v else None,
                         _shape(mesh, P(None, _XY, None), (1, mu, n_keep)))
             futs = [
                 _compile_phase(step_fn_1q, B_1q_abs, tile_shape_1q, v_1q_abs, ngk_1q_abs,
                                sl_1q_abs, t_abs, *carry_1q, ahead=True),
                 _zero_program(carry_1q, ahead=True),
-                _tail_program(self, carry_1q[0], shell=False, q_owned=False, ahead=True),
-                _tail_program(self, carry[1], shell=True, q_owned=False, ahead=True),
             ]
+            if with_v:
+                futs.append(_tail_program(self, carry_1q[0], shell=False, q_owned=False, ahead=True))
+                futs.append(_tail_program(self, carry[1], shell=True, q_owned=False, ahead=True))
             return [f for f in futs if f is not None]
-        room_q = _face_room(raw_room)
+        room_q = _face_room(agreed_raw_room)
         self._precompiled_face_step_room = room_q
         step_fn = _face_step_kernel(
             mesh, Q, st.g_tile, bool(with_v),
@@ -1979,8 +2678,9 @@ class ZetaG:
         v_abs = S((Q, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
         ngk_abs = S((Q,), jnp.int32, sharding=rep)
         sl_abs = S((Q, n_keep), jnp.int32, sharding=rep)
+        factor_abs = _shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if b_is_host_spill else self.factor
         futs = [
-            _compile_phase(step_fn, self.factor, tile_shape, v_abs, ngk_abs, sl_abs, t_abs, *carry, ahead=True),
+            _compile_phase(step_fn, factor_abs, tile_shape, v_abs, ngk_abs, sl_abs, t_abs, *carry, ahead=True),
             _zero_program(carry, ahead=True),
         ]
         if with_v:
@@ -1996,11 +2696,15 @@ class ZetaG:
         their final layouts (V at ``P(None,'x','y')``), so no rank holds a whole (μ, μ) tile.
 
         On accelerators when holding both ``B`` and ``V`` on device would exceed live
-        room (``2*QM + F + M > budget``), automatically runs the 1-q ``QHostSpill``
-        streaming path so device HBM holds only ``1*M`` of ``B_q`` and ``1*M`` of ``V_q``
-        while host RAM stays bounded at ``1*QM`` via progressive ``release_q_slice``.
+        room (``2*QM + F + M > budget``), or whenever ``self.L_q`` is already a host-staged
+        :class:`QHostSpill`, automatically runs the 1-q ``QHostSpill`` streaming path so
+        device HBM holds only ``1*M`` of ``B_q`` and ``1*M`` of ``V_q`` while host RAM
+        stays bounded at ``1*QM`` via progressive ``release_q_slice``.
         """
-        from common.collectives import device_put_process_local, device_put_process_local_cached
+        from common.collectives import (
+            QHostSpill, device_put_process_local, device_put_process_local_cached,
+            restore_q_host_spill,
+        )
         from common.gpu_utils import shared_device_room
         from runtime.aot_memory import agreed_chunk
         t0 = time.perf_counter()
@@ -2029,79 +2733,114 @@ class ZetaG:
         qm_bytes = Q * one_q_m
         agreed_live_room = int(agreed_chunk(live_room))
         resident_need = qm_bytes + one_q_m + _local_bytes(tile_shape)
+        b_is_host_spill = isinstance(self.L_q, QHostSpill)
         use_1q_host_v = (
-            bool(with_v)
-            and Q > 1
+            Q > 1
             and (
-                bool(_force_1q_host_v)
-                or (is_accel and bool(consume_fit_factor) and resident_need > agreed_live_room)
+                b_is_host_spill
+                or (
+                    bool(with_v)
+                    and (
+                        bool(_force_1q_host_v)
+                        or (is_accel and bool(consume_fit_factor) and resident_need > agreed_live_room)
+                    )
+                )
+                or (
+                    (not with_v)
+                    and is_accel
+                    and _local_bytes(tile_shape) > agreed_live_room
+                )
             )
         )
         if use_1q_host_v:
             return self._contract_v_face_1q_host(
-                v_np=v_np, keep=keep, zeta_io=zeta_io,
+                v_np=v_np, keep=keep, zeta_io=zeta_io, with_v=bool(with_v),
                 consume_fit_factor=consume_fit_factor,
                 carry=carry, direct_face=direct_face,
                 need_zt=need_zt, t0=t0,
-                qm_bytes=qm_bytes, resident_need=resident_need,
+                qm_bytes=qm_bytes,
+                resident_need=(resident_need if with_v else _local_bytes(tile_shape)),
                 agreed_live_room=agreed_live_room)
 
-        v = device_put_process_local(np.ascontiguousarray(v_np), rep) if with_v else None
-        ngk = device_put_process_local_cached(np.ascontiguousarray(self.ngk_per_q, dtype=np.int32), rep)
-        sl = device_put_process_local_cached(np.ascontiguousarray(keep, dtype=np.int32), rep)
-        pre_room = getattr(self, '_precompiled_face_step_room', None)
-        step_room = pre_room if (pre_room is not None and live_room >= pre_room) else live_room
-        step_fn = _face_step_kernel(
-            mesh, Q, st.g_tile, bool(with_v),
-            inverse=(self.solver_kind == 'inverse'),
-            direct_face=direct_face, need_zt=need_zt, room_hint=step_room)
-        # Launch fused step and tail compiles concurrently on helper threads while
-        # compiling zeros synchronously on the main thread.
-        _compile_phase(step_fn, self.factor, tile_shape, v, ngk, sl, t0_dev, *carry, ahead=True)
-        if with_v:
-            _tail_program(self, carry[0], shell=False, q_owned=False, ahead=True)
-            _tail_program(self, carry[1], shell=True, q_owned=False, ahead=True)
-        zeros = _zero_program(carry)
-        e_step, outputs = _compile_phase(step_fn, self.factor, tile_shape, v, ngk, sl, t0_dev, *carry)
-        step = _new_bytes(e_step)
-        tail, tail_peak = _tail_plan([self], [carry[0]] if with_v else [],
-                                      [carry[1]] if with_v else [], q_owned=False)
-        writer = _write_program(self, outputs[2], q_owned=False) if need_zt else None
-        peak = _single_pass_peak(_local_bytes(tile_shape), read_peak, step, tail_peak, writer, zeta_io)
-        _admit_finalize(mesh, carry, max(peak, _new_bytes(zeros) - _local_bytes(carry)),
-                        f"zeta face finalize G tile {st.g_tile}")
-        from common.progress import LoopProgress
-        _v_title = ("Coulomb matrix elements <zeta|V_q|zeta>" if with_v else "zeta G-tile write")
-        _vprog = LoopProgress(
-            st.n_Gt, title=_v_title, item_name="G-tile",
-            max_updates=min(st.n_Gt, 10)).start()
-        V, S = zeros()
-        nxt = st.read_tile(0)
-        for t in range(st.n_Gt):
-            Zt = nxt
-            t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
-            res = e_step(self.factor, Zt, v, ngk, sl, t_dev, V, S)
-            del Zt
-            if need_zt:
-                V, S, zt = res
-                self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
-                if st.placement == 'disk':
-                    zeta_io.sync_writes()
-                del zt
+        temp_restored_factor = None
+        if b_is_host_spill:
+            # Q == 1 with host-staged B: restore once and run the resident Q == 1 path.
+            factor_op = restore_q_host_spill(self.L_q, consume=bool(consume_fit_factor))
+            if consume_fit_factor:
+                self.L_q = factor_op
             else:
-                V, S = res
-            del res
-            _vprog.step()
-            # Dispatch e_step(t) + async write_slab(t) before staging tile t+1
-            # so tile t's D2H/H5Dwrite enters the collective lane ahead of t+1's
-            # H2D transfer and overlaps with host->device staging of tile t+1.
-            nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
-        _vprog.finish()
-        where = f"{st.n_Gt} G tiles, on the face, {time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)"
-        if consume_fit_factor:
-            # Retire B before tail[0](V) unpacks V so B and unpacked V never coexist.
-            jax.block_until_ready((V, S) if with_v else S)
-            self.release_fit_factor()
+                temp_restored_factor = factor_op
+        else:
+            factor_op = self.factor
+
+        try:
+            v = device_put_process_local(np.ascontiguousarray(v_np), rep) if with_v else None
+            ngk = device_put_process_local_cached(np.ascontiguousarray(self.ngk_per_q, dtype=np.int32), rep)
+            sl = device_put_process_local_cached(np.ascontiguousarray(keep, dtype=np.int32), rep)
+            pre_room = getattr(self, '_precompiled_face_step_room', None)
+            step_room = pre_room if (pre_room is not None and live_room >= pre_room) else live_room
+            step_fn = _face_step_kernel(
+                mesh, Q, st.g_tile, bool(with_v),
+                inverse=(self.solver_kind == 'inverse'),
+                direct_face=direct_face, need_zt=need_zt, room_hint=step_room)
+            # Launch fused step and tail compiles concurrently on helper threads while
+            # compiling zeros synchronously on the main thread.
+            _compile_phase(step_fn, factor_op, tile_shape, v, ngk, sl, t0_dev, *carry, ahead=True)
+            if with_v:
+                _tail_program(self, carry[0], shell=False, q_owned=False, ahead=True)
+                _tail_program(self, carry[1], shell=True, q_owned=False, ahead=True)
+            zeros = _zero_program(carry)
+            e_step, outputs = _compile_phase(step_fn, factor_op, tile_shape, v, ngk, sl, t0_dev, *carry)
+            step = _new_bytes(e_step)
+            tail, tail_peak = _tail_plan([self], [carry[0]] if with_v else [],
+                                          [carry[1]] if with_v else [], q_owned=False)
+            writer = _write_program(self, outputs[2], q_owned=False) if need_zt else None
+            peak = _single_pass_peak(_local_bytes(tile_shape), read_peak, step, tail_peak, writer, zeta_io)
+            _admit_finalize(mesh, carry, max(peak, _new_bytes(zeros) - _local_bytes(carry)),
+                            f"zeta face finalize G tile {st.g_tile}")
+            from common.progress import LoopProgress
+            _v_title = ("Coulomb matrix elements <zeta|V_q|zeta>" if with_v else "zeta G-tile write")
+            _vprog = LoopProgress(
+                st.n_Gt, title=_v_title, item_name="G-tile",
+                max_updates=min(st.n_Gt, 10)).start()
+            V, S = zeros()
+            nxt = st.read_tile(0)
+            for t in range(st.n_Gt):
+                Zt = nxt
+                t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
+                res = e_step(factor_op, Zt, v, ngk, sl, t_dev, V, S)
+                del Zt
+                if need_zt:
+                    V, S, zt = res
+                    self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
+                    if st.placement == 'disk':
+                        zeta_io.sync_writes()
+                    del zt
+                else:
+                    V, S = res
+                del res
+                _vprog.step()
+                # Dispatch e_step(t) + async write_slab(t) before staging tile t+1
+                # so tile t's D2H/H5Dwrite enters the collective lane ahead of t+1's
+                # H2D transfer and overlaps with host->device staging of tile t+1.
+                nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
+            _vprog.finish()
+            where = f"{st.n_Gt} G tiles, on the face, {time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)"
+            if consume_fit_factor or temp_restored_factor is not None:
+                # Retire B before tail[0](V) unpacks V so B and unpacked V never coexist.
+                jax.block_until_ready((V, S) if with_v else S)
+                if consume_fit_factor:
+                    self.release_fit_factor()
+                if temp_restored_factor is not None:
+                    if hasattr(temp_restored_factor, "delete") and not temp_restored_factor.is_deleted():
+                        temp_restored_factor.delete()
+                    temp_restored_factor = None
+            del factor_op
+        except BaseException:
+            if temp_restored_factor is not None:
+                if hasattr(temp_restored_factor, "delete") and not temp_restored_factor.is_deleted():
+                    temp_restored_factor.delete()
+            raise
         if not with_v:
             self.receipt = f"  μ-batch ζ pass: {where}; zeta file written"
             return None
@@ -2115,12 +2854,15 @@ class ZetaG:
         return V
 
     def _contract_v_face_1q_host(
-        self, *, v_np, keep, zeta_io, consume_fit_factor: bool,
+        self, *, v_np, keep, zeta_io, with_v: bool = True,
+        consume_fit_factor: bool,
         carry, direct_face: bool, need_zt: bool, t0: float,
         qm_bytes: int, resident_need: int, agreed_live_room: int,
     ):
         """1-q ``QHostSpill`` face finalize: keeps ``B`` and ``V`` from coexisting on GPU."""
         from common.collectives import (
+            AsyncQHostWriter,
+            QHostSpill,
             allocate_q_host_spill,
             device_put_process_local,
             device_put_process_local_cached,
@@ -2128,10 +2870,10 @@ class ZetaG:
             restore_q_host_spill,
             slice_host_spill,
             spill_to_q_host,
-            write_q_host_slice,
         )
         from common.gpu_utils import shared_device_room
         from common.progress import LoopProgress
+        from runtime.aot_memory import agreed_chunk
 
         st, mesh, Q = self.store, self.mesh, self.store.Q
         mu = int(st.mu_pad)
@@ -2139,98 +2881,158 @@ class ZetaG:
         rep = NamedSharding(mesh, P())
         face_sh = NamedSharding(mesh, P(None, 'x', 'y'))
         t0_dev = device_put_process_local_cached(np.int32(0), rep)
-        log.info(
-            f"  [ISDF 1-q V_q] spilling fit factor ({qm_bytes / 1e9:.2f} GB/rank) to "
-            f"QHostSpill for Q={Q} 1-q passes (resident need {resident_need / 1e9:.2f} GB "
-            f"> room {agreed_live_room / 1e9:.2f} GB)"
-        )
-        B_host = spill_to_q_host(self.factor, delete=bool(consume_fit_factor))
-        if consume_fit_factor:
-            self.release_fit_factor()
+        b_is_host_spill = isinstance(self.L_q, QHostSpill)
+        B_host = None
+        V_host = None
+        B_q = None
+        B_next = None
+        owns_b_host = False
+        if b_is_host_spill:
+            B_host = self.L_q
+            owns_b_host = bool(consume_fit_factor)
+            log.info(
+                f"  [ISDF 1-q V_q] reusing pre-staged B_host ({qm_bytes / 1e9:.2f} GB/rank) "
+                f"from QHostSpill across Q={Q} 1-q passes (zero re-spill, with_v={bool(with_v)})"
+            )
+            if consume_fit_factor:
+                # Detach ownership from self.L_q; slots are freed progressively per q below.
+                self.L_q = self.lu_piv = None
+        else:
+            log.info(
+                f"  [ISDF 1-q V_q] spilling fit factor ({qm_bytes / 1e9:.2f} GB/rank) to "
+                f"QHostSpill for Q={Q} 1-q passes (resident need {resident_need / 1e9:.2f} GB "
+                f"> room {agreed_live_room / 1e9:.2f} GB)"
+            )
+            B_host = spill_to_q_host(self.factor, delete=bool(consume_fit_factor))
+            owns_b_host = True
+            if consume_fit_factor:
+                self.release_fit_factor()
 
-        live_room_1q = int(shared_device_room("isdf zeta face apply 1q"))
-        pre_room_1q = getattr(self, '_precompiled_face_step_1q_room', None)
-        step_room_1q = (pre_room_1q if (pre_room_1q is not None and live_room_1q >= pre_room_1q)
-                        else live_room_1q)
-        step_fn_1q = _face_step_kernel(
-            mesh, 1, st.g_tile, True,
-            inverse=(self.solver_kind == 'inverse'),
-            direct_face=direct_face, need_zt=need_zt, room_hint=step_room_1q)
-        _, _, tile_shape_1q, read_peak_1q = _read_programs(st, single_q=True)
-        S_sds = jax.ShapeDtypeStruct
-        B_1q_abs = _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
-        v_1q_abs = S_sds((1, int(st.g_axis.carrier)), jnp.complex128, sharding=rep)
-        ngk_1q_abs = S_sds((1,), jnp.int32, sharding=rep)
-        sl_1q_abs = S_sds((1, n_keep), jnp.int32, sharding=rep)
-        carry_1q = (_shape(mesh, P(None, 'x', 'y'), (1, mu, mu)),
-                    _shape(mesh, P(None, _XY, None), (1, mu, n_keep)))
-        zeros_1q = _zero_program(carry_1q)
-        e_step_1q, outputs_1q = _compile_phase(
-            step_fn_1q, B_1q_abs, tile_shape_1q, v_1q_abs, ngk_1q_abs, sl_1q_abs,
-            t0_dev, *carry_1q)
-        # Unpack non-identity PackedCentroidBasis per-q inside the loop (1*M temp)
-        # instead of running full-Q unpack_operator after restore (~2.82*QM GPU spike).
-        tail_1q_v, v_1q_out = _tail_program(self, carry_1q[0], shell=False, q_owned=False)
-        tail_1q_peak = _new_bytes(tail_1q_v) if tail_1q_v is not None else 0
-        v_canon_shape = (Q, int(v_1q_out.shape[1]), int(v_1q_out.shape[2]))
-        V_host = allocate_q_host_spill(v_canon_shape, jnp.complex128, face_sh)
-        writer_1q = _write_program(self, outputs_1q[2], q_owned=False) if need_zt else None
-        peak_1q = _single_pass_peak(
-            _local_bytes(tile_shape_1q), read_peak_1q, _new_bytes(e_step_1q),
-            tail_1q_peak, writer_1q, zeta_io)
-        _admit_finalize(
-            mesh, carry_1q, max(peak_1q, _new_bytes(zeros_1q) - _local_bytes(carry_1q)),
-            f"zeta face 1-q host finalize G tile {st.g_tile}")
-
-        _vprog = LoopProgress(
-            Q * st.n_Gt, title="Coulomb matrix elements <zeta|V_q|zeta> (1-q host-staged)",
-            item_name="q-G-tile", max_updates=min(Q * st.n_Gt, 10)).start()
         S_rows = []
         try:
-            for q in range(Q):
-                B_q = slice_host_spill(B_host, q, q + 1)
-                v_q = device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
-                ngk_q = device_put_process_local_cached(
-                    np.ascontiguousarray(self.ngk_per_q[q:q + 1], dtype=np.int32), rep)
-                sl_q = device_put_process_local_cached(
-                    np.ascontiguousarray(keep[q:q + 1], dtype=np.int32), rep)
-                V_q, S_q = zeros_1q()
-                nxt = st.read_tile(0, q_idx=q)
-                for t in range(st.n_Gt):
-                    Zt_q = nxt
-                    t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
-                    res = e_step_1q(B_q, Zt_q, v_q, ngk_q, sl_q, t_dev, V_q, S_q)
-                    del Zt_q
-                    if need_zt:
-                        V_q, S_q, zt_q = res
-                        self._write_tile(
-                            zeta_io, zt_q, t * st.g_tile,
-                            program=writer_1q[0], q_offset=q)
-                        if st.placement == 'disk':
-                            zeta_io.sync_writes()
-                        del zt_q
+            live_room_1q = int(shared_device_room("isdf zeta face apply 1q"))
+            pre_room_1q = getattr(self, '_precompiled_face_step_1q_room', None)
+            step_room_1q = (pre_room_1q if (pre_room_1q is not None and live_room_1q >= pre_room_1q)
+                            else live_room_1q)
+            step_fn_1q = _face_step_kernel(
+                mesh, 1, st.g_tile, bool(with_v),
+                inverse=(self.solver_kind == 'inverse'),
+                direct_face=direct_face, need_zt=need_zt, room_hint=step_room_1q)
+            _, _, tile_shape_1q, read_peak_1q = _read_programs(st, single_q=True)
+            S_sds = jax.ShapeDtypeStruct
+            B_1q_abs = _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
+            v_1q_abs = S_sds((1, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
+            ngk_1q_abs = S_sds((1,), jnp.int32, sharding=rep)
+            sl_1q_abs = S_sds((1, n_keep), jnp.int32, sharding=rep)
+            carry_1q = (_shape(mesh, P(None, 'x', 'y'), (1, mu, mu)) if with_v else None,
+                        _shape(mesh, P(None, _XY, None), (1, mu, n_keep)))
+            zeros_1q = _zero_program(carry_1q)
+            e_step_1q, outputs_1q = _compile_phase(
+                step_fn_1q, B_1q_abs, tile_shape_1q, v_1q_abs, ngk_1q_abs, sl_1q_abs,
+                t0_dev, *carry_1q)
+            # Unpack non-identity PackedCentroidBasis per-q inside the loop (1*M temp)
+            # instead of running full-Q unpack_operator after restore (~2.82*QM GPU spike).
+            if with_v:
+                tail_1q_v, v_1q_out = _tail_program(self, carry_1q[0], shell=False, q_owned=False)
+                tail_1q_peak = _new_bytes(tail_1q_v) if tail_1q_v is not None else 0
+                v_canon_shape = (Q, int(v_1q_out.shape[1]), int(v_1q_out.shape[2]))
+                V_host = allocate_q_host_spill(v_canon_shape, jnp.complex128, face_sh)
+            else:
+                tail_1q_v = None
+                tail_1q_peak = 0
+                V_host = None
+            writer_1q = _write_program(self, outputs_1q[2], q_owned=False) if need_zt else None
+            peak_1q = _single_pass_peak(
+                _local_bytes(tile_shape_1q), read_peak_1q, _new_bytes(e_step_1q),
+                tail_1q_peak, writer_1q, zeta_io)
+            _admit_finalize(
+                mesh, (B_1q_abs, *carry_1q),
+                max(peak_1q, _new_bytes(zeros_1q) - _local_bytes(carry_1q)),
+                f"zeta face 1-q host finalize G tile {st.g_tile}")
+
+            one_q_m = (mu * mu * 16) // _mesh_size(mesh)
+            agreed_live_room_1q = int(agreed_chunk(live_room_1q))
+            agreed_peak_1q = -int(agreed_chunk(-int(_local_bytes(carry_1q) + peak_1q)))
+            overlap = bool(with_v and (agreed_live_room_1q >= (agreed_peak_1q + one_q_m)))
+
+            _v_title = (
+                "Coulomb matrix elements <zeta|V_q|zeta> (1-q host-staged)"
+                if with_v else "zeta G-tile write (1-q host-staged)"
+            )
+            _vprog = LoopProgress(
+                Q * st.n_Gt, title=_v_title,
+                item_name="q-G-tile", max_updates=min(Q * st.n_Gt, 10)).start()
+            with AsyncQHostWriter() as v_writer:
+                for q in range(Q):
+                    if B_next is not None:
+                        B_q = B_next
+                        B_next = None
                     else:
-                        V_q, S_q = res
-                    del res
-                    _vprog.step()
-                    nxt = st.read_tile(t + 1, q_idx=q) if t + 1 < st.n_Gt else None
-                jax.block_until_ready((V_q, S_q))
-                B_q.delete()
-                del B_q, v_q
-                release_q_slice(B_host, q, q + 1)
-                if tail_1q_v is not None:
-                    V_q = tail_1q_v(V_q)
-                    jax.block_until_ready(V_q)
-                write_q_host_slice(V_host, q, V_q, delete=True)
-                del V_q
-                S_rows.append(S_q)
+                        B_q = slice_host_spill(B_host, q, q + 1)
+                    v_q = (device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
+                           if with_v else None)
+                    ngk_q = device_put_process_local_cached(
+                        np.ascontiguousarray(self.ngk_per_q[q:q + 1], dtype=np.int32), rep)
+                    sl_q = device_put_process_local_cached(
+                        np.ascontiguousarray(keep[q:q + 1], dtype=np.int32), rep)
+                    nxt = st.read_tile(0, q_idx=q)
+                    # Flush previous q's async D2H after B_q and tile-0 H2D overlap,
+                    # before q's compute allocates carry/peak HBM (<= 0 B net peak rise).
+                    v_writer.flush()
+                    V_q, S_q = zeros_1q()
+                    for t in range(st.n_Gt):
+                        Zt_q = nxt
+                        t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
+                        res = e_step_1q(B_q, Zt_q, v_q, ngk_q, sl_q, t_dev, V_q, S_q)
+                        del Zt_q
+                        if need_zt:
+                            V_q, S_q, zt_q = res
+                            self._write_tile(
+                                zeta_io, zt_q, t * st.g_tile,
+                                program=writer_1q[0], q_offset=q)
+                            if st.placement == 'disk':
+                                zeta_io.sync_writes()
+                            del zt_q
+                        else:
+                            V_q, S_q = res
+                        del res
+                        _vprog.step()
+                        nxt = st.read_tile(t + 1, q_idx=q) if t + 1 < st.n_Gt else None
+                    jax.block_until_ready((V_q, S_q) if with_v else S_q)
+                    B_q.delete()
+                    B_q = None
+                    del v_q
+                    if owns_b_host:
+                        release_q_slice(B_host, q, q + 1)
+                    if with_v:
+                        if tail_1q_v is not None:
+                            V_q = tail_1q_v(V_q)
+                            if not overlap:
+                                jax.block_until_ready(V_q)
+                        v_writer.submit(V_host, q, V_q, delete=True, overlap=overlap)
+                        del V_q
+                    if q + 1 < Q:
+                        B_next = slice_host_spill(B_host, q + 1, q + 2)
+                    S_rows.append(S_q)
+                v_writer.flush()
             _vprog.finish()
-            V = restore_q_host_spill(V_host, consume=True)
+            V = restore_q_host_spill(V_host, consume=True) if with_v else None
         except BaseException:
-            release_q_slice(B_host, 0, Q)
-            release_q_slice(V_host, 0, Q)
+            for _arr in (B_q, B_next):
+                if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():
+                    _arr.delete()
+            if owns_b_host and B_host is not None:
+                release_q_slice(B_host, 0, Q)
+            if V_host is not None:
+                release_q_slice(V_host, 0, Q)
             raise
 
+        if not with_v:
+            del S_rows
+            where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face, "
+                     f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")
+            self.receipt = f"  μ-batch ζ pass: {where}; zeta file written"
+            return None
         S = _concat_q_mush(mesh, Q)(tuple(S_rows))
         del S_rows
         tail_s, _ = _tail_program(self, carry[1], shell=True, q_owned=False)
@@ -2266,6 +3068,9 @@ class ZetaG:
         is deleted. Generic ``contract_v``/``write_file`` calls remain reusable
         until that explicit retirement.
         """
+        from common.collectives import QHostSpill, release_q_slice
+        if isinstance(self.L_q, QHostSpill):
+            release_q_slice(self.L_q, 0, self.L_q.shape[0])
         self.L_q = self.lu_piv = None
 
     def close(self):

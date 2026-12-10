@@ -1445,3 +1445,572 @@ def test_tier3_padded_b4_equals_logical_b3_parity(tmp_path):
 
     assert np.linalg.norm(V_t1) > 1e-6
     np.testing.assert_allclose(V_t3, V_t1, rtol=1e-13, atol=1e-13)
+
+
+# ---------------------------------------------------------------------------
+# 10. Wave 24H: RouteGHostPipeline (double-buffered async H2D) & B_host handoff
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", [
+    "equal_windows_npc1",
+    "nb_l_split_npc1",
+    "nb_l_split_npc2_ring",
+    "general_asym_npc2",
+    "split_lr_r_zero_and_pos",
+    "bispinor_ns2_and_zero_small",
+])
+def test_w24h_route_g_host_pipeline_vs_resident_all_modes_and_ring_buffer(mode):
+    """Wave 24H: RouteGHostPipeline matches resident make_route_g_kernel to < 1e-12
+    across equal_windows, nb_l_split, general asymmetric, Tier-3 split_lr_psi
+    (both r_len==0 skip and r_len>0), n_pc=1 zero-copy vs n_pc>1 ring buffer,
+    and bispinor spinor slicing / zero_small_spinors."""
+    from common.collectives import device_put_process_local
+    from common.gamma_matrices import current_fit_terms
+    from common.psi_G_store import load_parent_psi_G
+    from common.wfn_transforms import psi_cylinder_tables
+    from gw.isdf_fitting import route_g_sample_operands
+    from isdf import zeta_mubatch as zmb
+    from runtime.padding import padded_axis
+    from runtime.tiles import TILE_BYTES
+    from symmetry_maps import q_negation_index
+
+    # Verify host psi_source caps band-chunk width at TILE_BYTES // 8 (128 MiB).
+    w_res, _ = zmb.route_g_band_chunk_widths(
+        n_pc=2, ns=2, b=16, ngk_l=200_000, nb_tot=5_000, psi_source="resident")
+    w_host, _ = zmb.route_g_band_chunk_widths(
+        n_pc=2, ns=2, b=16, ngk_l=200_000, nb_tot=5_000, psi_source="host")
+    psi_per_band = 16 * 2 * 2 * 200_000
+    assert w_host * psi_per_band <= TILE_BYTES // 8
+    assert w_res * psi_per_band <= TILE_BYTES // 4
+    assert w_host <= w_res
+
+    mesh = _mesh2x2()
+    kgrid = (3, 2, 1)  # nk_full=6, nk_ibz=4 (so n_pc=1 and n_pc=2 both exercise multiple chunks!)
+    ns_wfn = 4 if mode == "bispinor_ns2_and_zero_small" else 2
+    fx = _build_periodic_route_g_fixture(
+        mesh, ns=ns_wfn, nb_tot=12, nb_l=4, with_sym=True, kgrid=kgrid,
+        seed=2480 + hash(mode) % 97)
+
+    p_dev = load_parent_psi_G(
+        wfn=fx.wfn, mesh_xy=mesh, meta=fx.meta, band_range=(0, 12), band_chunk=4,
+        centroid_indices=None, placement="device", k_domain="ibz", print_fn=lambda *_a: None)
+    p_host = load_parent_psi_G(
+        wfn=fx.wfn, mesh_xy=mesh, meta=fx.meta, band_range=(0, 12), band_chunk=4,
+        centroid_indices=None, placement="host", store_conj=True, k_domain="ibz",
+        print_fn=lambda *_a: None)
+
+    P_ = 4
+    rep = NamedSharding(mesh, P())
+    rank_sh = NamedSharding(mesh, P(("x", "y")))
+    fft_grid = fx.meta.fft_grid
+    axis = int(np.argmax(fft_grid))
+    Q = int(fx.q_sel_ibz.shape[0])
+    ngk = int(fx.g_sphere.shape[0])
+    q_axis = padded_axis(Q, P_, name="q")
+    g_axis = padded_axis(ngk, P_, name="g")
+    cyl = psi_cylinder_tables(fx.wfn.box_index(k="full_bz"), fft_grid, axis, ngkmax=ngk)
+    zt = zmb.zeta_plane_tables(fx.gvec_comp_ibz, fx.ngk_per_q_ibz, fft_grid, axis, g_axis)
+    plane_from_col = np.asarray(jax.device_get(cyl[2]))
+    sphere_par = np.asarray(jax.device_get(p_dev.sphere_index), dtype=np.int64)
+    g3_np, x_cent = route_g_sample_operands(sphere_par, fft_grid, fx.cidx, fx.k_unfold_plan.lattice)
+    g3 = jax.make_array_from_callback(
+        g3_np.shape, NamedSharding(mesh, P(None, ("x", "y"), None)), lambda idx: g3_np[idx])
+    pslot, phase, anti = zmb.typed_child_G_tables(
+        fx.k_unfold_plan, fft_grid=fft_grid, lattice=fx.k_unfold_plan.lattice,
+        sphere_par=sphere_par, gvec_child=fx.wfn.gvecs(k="full_bz"),
+        ngk_child=fx.wfn.ngk_valid(k="full_bz"), k_child=fx.k_full)
+    unf = tuple(device_put_process_local(np.asarray(a), rep) for a in (
+        np.asarray(fx.k_unfold_plan.irr_idx, np.int32),
+        np.asarray(fx.k_unfold_plan.sym_idx, np.int32), anti,
+        np.asarray(fx.k_unfold_plan.spin_action_full, np.complex128), pslot, phase, fx.k_full))
+    tabs = (tuple(device_put_process_local(np.asarray(a), rep) for a in cyl[:2]),
+            tuple(device_put_process_local(a, rep) for a in zt))
+    mb = zmb.best_owner_orbit_batches(fx.k_unfold_plan, fx.meta.n_rmu_padded, P_, c_max=4)
+    canon = np.asarray(fx.k_unfold_plan.layout.axis.packed_to_canonical)
+    slots = mb.mu[0]
+    live = (slots >= 0).astype(np.float64)
+    xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
+    lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
+               for a in (mb.left_perm[0], mb.left_L[0]))
+    kvecs_d = device_put_process_local(fx.k_ibz, rep)
+    xmu_d = device_put_process_local(xmu, rep)
+    live_d = device_put_process_local(live, rep)
+    d_own_sh = NamedSharding(mesh, P(None, None, ("x", "y"), None, None))
+
+    n_par, nb_p, _, ngk_c = p_dev.global_shape(mesh)
+    ngk_l = ngk_c // P_
+    cbar = jnp.conj(p_dev.psi_G)
+    q_neg = q_negation_index(kgrid)
+    v_terms = (current_fit_terms(0, None),)
+
+    def _compile_planes(*, ns_use, eq_win, q_neg_use):
+        n_lr_use = 1 if eq_win else 2
+        pk = zmb.make_route_g_planes_kernel(
+            mesh=mesh, kgrid=kgrid, fft_grid=fft_grid, ns=ns_use, b=int(mb.b),
+            q_sel=fx.q_sel_ibz, q_axis=q_axis, q_neg=q_neg_use, qvec_frac=fx.q_frac_ibz,
+            n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
+            plane_from_col=plane_from_col, n_pg=2, axis=axis, n_src=n_par,
+            vertices=(0,), c_out=int(mb.c), n_blk=1,
+            vertex_terms=v_terms, equal_windows=eq_win, zc_static=zt[0])
+        d_abs = jax.ShapeDtypeStruct(
+            (n_par, ns_use, P_ * n_lr_use * int(mb.c), ns_use, ngk_c + 1),
+            jnp.complex128, sharding=d_own_sh)
+        unf_use = unf
+        if ns_use != ns_wfn:
+            unf_use = (*unf[:3], device_put_process_local(
+                np.asarray(fx.k_unfold_plan.spin_action_full, np.complex128)[:, :ns_use, :ns_use],
+                rep), *unf[4:])
+        return pk.lower(d_abs, kvecs_d, *tabs, unf_use, lt).compile(), unf_use
+
+    try:
+        if mode == "bispinor_ns2_and_zero_small":
+            # Subcase A: ns_out=2 slice from 4-spinor host tiles (ring buffer)
+            wl = np.array([1.0 if i < 4 else 0.0 for i in range(nb_p)], dtype=np.float64)
+            wr = np.ones((nb_p,), dtype=np.float64)
+            wl_d = device_put_process_local(wl, rep)
+            wr_d = device_put_process_local(wr, rep)
+            planes_ex2, unf2 = _compile_planes(ns_use=2, eq_win=False, q_neg_use=q_neg)
+            pipe2 = zmb.RouteGHostPipeline(
+                mesh=mesh, fft_grid=fft_grid, ns=2, b=int(mb.b), n_src=n_par, n_pc=1,
+                ngk_l=ngk_l, nb_l_tot=nb_p, planes_ex=planes_ex2,
+                equal_windows=False, nb_l_split=4, nb_chunk=2)
+            out_h2 = pipe2.run_batch(
+                p_host.host_tiles, wl_d, wr_d, kvecs_d, g3, xmu_d, live_d, *tabs, unf2, lt)
+            assert len(pipe2._rings) > 0  # ns_out=2 != tile.shape[2]=4 uses ring buffer
+            pipe2.close()
+            ref_k2 = zmb.make_route_g_kernel(
+                mesh=mesh, kgrid=kgrid, fft_grid=fft_grid, ns=2, b=int(mb.b),
+                q_sel=fx.q_sel_ibz, q_axis=q_axis, q_neg=q_neg, qvec_frac=fx.q_frac_ibz,
+                n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
+                plane_from_col=plane_from_col, n_pg=2, axis=axis, n_src=n_par,
+                vertices=(0,), c_out=int(mb.c), n_blk=1, n_pc=1, nb_chunk=2,
+                vertex_terms=v_terms, equal_windows=False, zc_static=zt[0])
+            out_r2 = ref_k2(cbar[:, :, :2, :], wl_d, wr_d, kvecs_d, g3, xmu_d, live_d, *tabs, unf2, lt)
+            np.testing.assert_allclose(np.asarray(out_h2[0]), np.asarray(out_r2[0]), rtol=1e-12, atol=1e-12)
+
+            # Subcase B: ns_out=4 with zero_small_spinors=True (ring buffer zeroes spinors 2:)
+            planes_ex4, unf4 = _compile_planes(ns_use=4, eq_win=False, q_neg_use=q_neg)
+            pipe4 = zmb.RouteGHostPipeline(
+                mesh=mesh, fft_grid=fft_grid, ns=4, b=int(mb.b), n_src=n_par, n_pc=1,
+                ngk_l=ngk_l, nb_l_tot=nb_p, planes_ex=planes_ex4,
+                equal_windows=False, nb_l_split=4, nb_chunk=2)
+            out_h4 = pipe4.run_batch(
+                p_host.host_tiles, wl_d, wr_d, kvecs_d, g3, xmu_d, live_d, *tabs, unf4, lt,
+                zero_small_spinors=True)
+            assert len(pipe4._rings) > 0
+            pipe4.close()
+            cbar_zero = cbar.at[:, :, 2:, :].set(0.0)
+            ref_k4 = zmb.make_route_g_kernel(
+                mesh=mesh, kgrid=kgrid, fft_grid=fft_grid, ns=4, b=int(mb.b),
+                q_sel=fx.q_sel_ibz, q_axis=q_axis, q_neg=q_neg, qvec_frac=fx.q_frac_ibz,
+                n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
+                plane_from_col=plane_from_col, n_pg=2, axis=axis, n_src=n_par,
+                vertices=(0,), c_out=int(mb.c), n_blk=1, n_pc=1, nb_chunk=2,
+                vertex_terms=v_terms, equal_windows=False, zc_static=zt[0])
+            out_r4 = ref_k4(cbar_zero, wl_d, wr_d, kvecs_d, g3, xmu_d, live_d, *tabs, unf4, lt)
+            np.testing.assert_allclose(np.asarray(out_h4[0]), np.asarray(out_r4[0]), rtol=1e-12, atol=1e-12)
+            return
+
+        if mode == "split_lr_r_zero_and_pos":
+            planes_ex, unf_u = _compile_planes(ns_use=ns_wfn, eq_win=False, q_neg_use=q_neg)
+            # Split [0, 12) into L=[0, 4) and R_extra=[4, 12); pass 0 has r_len=0 (skip Phase 2!).
+            tiles_l = {xy: np.ascontiguousarray(arr[:, :4]) for xy, arr in p_host.host_tiles.items()}
+            tiles_r = {xy: np.ascontiguousarray(arr[:, 4:]) for xy, arr in p_host.host_tiles.items()}
+            wl_l = device_put_process_local(np.ones((4,), dtype=np.float64), rep)
+            wr_empty = device_put_process_local(np.zeros((8,), dtype=np.float64), rep)
+            wr_full = device_put_process_local(np.ones((8,), dtype=np.float64), rep)
+            pipe = zmb.RouteGHostPipeline(
+                mesh=mesh, fft_grid=fft_grid, ns=ns_wfn, b=int(mb.b), n_src=n_par, n_pc=1,
+                ngk_l=ngk_l, nb_l_tot=4, nb_r_tot=8, planes_ex=planes_ex,
+                equal_windows=False, split_lr_psi=True, nb_chunk=2)
+            # Pass 0: r_len=0, include_l_in_r=1.0 -> host_tiles_r=None proves Phase 2 is skipped!
+            out_p0 = pipe.run_batch(
+                tiles_l, wl_l, wr_empty, kvecs_d, g3, xmu_d, live_d, *tabs, unf_u, lt,
+                host_tiles_r=None, include_l_in_r=1.0, l_len=4, r_len=0)
+            # Pass 1: r_len=8, include_l_in_r=0.0 -> streams tiles_r in 4 chunks of 2!
+            out_p1 = pipe.run_batch(
+                tiles_l, wl_l, wr_full, kvecs_d, g3, xmu_d, live_d, *tabs, unf_u, lt,
+                host_tiles_r=tiles_r, include_l_in_r=0.0, l_len=4, r_len=8)
+            assert len(pipe._rings) == 0  # n_pc=1, exact contiguous slices -> zero ring allocation!
+            pipe.close()
+
+            wl_ref = device_put_process_local(
+                np.array([1.0 if i < 4 else 0.0 for i in range(nb_p)], dtype=np.float64), rep)
+            wr_ref = device_put_process_local(np.ones((nb_p,), dtype=np.float64), rep)
+            ref_k = zmb.make_route_g_kernel(
+                mesh=mesh, kgrid=kgrid, fft_grid=fft_grid, ns=ns_wfn, b=int(mb.b),
+                q_sel=fx.q_sel_ibz, q_axis=q_axis, q_neg=q_neg, qvec_frac=fx.q_frac_ibz,
+                n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
+                plane_from_col=plane_from_col, n_pg=2, axis=axis, n_src=n_par,
+                vertices=(0,), c_out=int(mb.c), n_blk=1, n_pc=1, nb_chunk=2,
+                vertex_terms=v_terms, equal_windows=False, zc_static=zt[0])
+            out_ref = ref_k(cbar, wl_ref, wr_ref, kvecs_d, g3, xmu_d, live_d, *tabs, unf_u, lt)
+            np.testing.assert_allclose(
+                np.asarray(out_p0[0]) + np.asarray(out_p1[0]), np.asarray(out_ref[0]),
+                rtol=1e-12, atol=1e-12)
+            return
+
+        eq_win = (mode == "equal_windows_npc1")
+        n_pc = 2 if mode in ("nb_l_split_npc2_ring", "general_asym_npc2") else 1
+        nb_l_split = 4 if mode in ("nb_l_split_npc1", "nb_l_split_npc2_ring") else None
+        q_neg_use = None if eq_win else q_neg
+        if eq_win:
+            wl = np.ones((nb_p,), dtype=np.float64)
+            wr = wl.copy()
+        elif mode == "general_asym_npc2":
+            # Non-prefix asymmetric weights so nb_l_split is None (general asymmetric mode).
+            wl = np.array([1.0 if (i % 2 == 0) else 0.0 for i in range(nb_p)], dtype=np.float64)
+            wr = np.ones((nb_p,), dtype=np.float64)
+        else:
+            wl = np.array([1.0 if i < 4 else 0.0 for i in range(nb_p)], dtype=np.float64)
+            wr = np.ones((nb_p,), dtype=np.float64)
+        wl_d = device_put_process_local(wl, rep)
+        wr_d = device_put_process_local(wr, rep)
+
+        planes_ex, unf_u = _compile_planes(ns_use=ns_wfn, eq_win=eq_win, q_neg_use=q_neg_use)
+        pipe = zmb.RouteGHostPipeline(
+            mesh=mesh, fft_grid=fft_grid, ns=ns_wfn, b=int(mb.b), n_src=n_par, n_pc=n_pc,
+            ngk_l=ngk_l, nb_l_tot=nb_p, planes_ex=planes_ex,
+            equal_windows=eq_win, nb_l_split=nb_l_split, nb_chunk=3)
+        out_pipe = pipe.run_batch(
+            p_host.host_tiles, wl_d, wr_d, kvecs_d, g3, xmu_d, live_d, *tabs, unf_u, lt)
+        if n_pc == 1:
+            assert len(pipe._rings) == 0  # zero-copy contiguous view for n_pc=1!
+        else:
+            assert len(pipe._rings) > 0  # 2-slot reusable ring buffer for n_pc>1!
+        pipe.close()
+
+        ref_k = zmb.make_route_g_kernel(
+            mesh=mesh, kgrid=kgrid, fft_grid=fft_grid, ns=ns_wfn, b=int(mb.b),
+            q_sel=fx.q_sel_ibz, q_axis=q_axis, q_neg=q_neg_use, qvec_frac=fx.q_frac_ibz,
+            n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
+            plane_from_col=plane_from_col, n_pg=2, axis=axis, n_src=n_par,
+            vertices=(0,), c_out=int(mb.c), n_blk=1, n_pc=n_pc, nb_chunk=3,
+            vertex_terms=v_terms, equal_windows=eq_win, zc_static=zt[0],
+            nb_l_split=nb_l_split)
+        out_ref = ref_k(cbar, wl_d, wr_d, kvecs_d, g3, xmu_d, live_d, *tabs, unf_u, lt)
+        np.testing.assert_allclose(np.asarray(out_pipe[0]), np.asarray(out_ref[0]), rtol=1e-12, atol=1e-12)
+    finally:
+        p_host.release()
+
+
+@pytest.mark.parametrize("Q,use_packed_basis,force_1q_fac", [
+    (3, False, True),
+    (3, True, False),
+    (1, False, False),
+])
+def test_w24h_b_host_handoff_factor_to_contract_v_end_to_end(Q, use_packed_basis, force_1q_fac, tmp_path):
+    """Wave 24H: end-to-end factor_c_q(return_q_host_spill=True) -> ZetaG.contract_v
+    and write_file across Q==1/Q>1, consume_fit_factor=True/False, with_v=True/False,
+    and identity/non-identity PackedCentroidBasis to < 1e-12."""
+    from common.centroid_basis import PackedCentroidBasis
+    from common.collectives import QHostSpill, device_put_process_local, q_host_spill_nbytes
+    from common.grouped_layout import build_square_grouped_shard_layout
+    from file_io.slab_io import SlabIO
+    from isdf.core import factor_c_q
+    from isdf.zeta_mubatch import ZStore, ZetaG
+    from runtime.padding import padded_axis
+
+    mesh = _mesh2x2()
+    rng = np.random.default_rng(2490 + Q * 10 + int(use_packed_basis) + 3 * int(force_1q_fac))
+    P_ = 4
+    n_rmu, ngkmax = 12, 16
+    if use_packed_basis:
+        groups = np.array([0, 1, 2, 0, 1, 2, 3, 4, 3, 4, 5, 5], dtype=np.int32)
+        layout = build_square_grouped_shard_layout(groups, (2, 2))
+        mu_pad = int(layout.axis.n_padded)
+        cidx = np.stack([np.arange(n_rmu) % 4, (np.arange(n_rmu) // 2) % 4, np.zeros(n_rmu)], axis=1).astype(np.int32)
+        basis = PackedCentroidBasis(
+            mesh_xy=mesh, layout=layout, canonical_indices=cidx,
+            n_canonical=int(padded_axis(n_rmu, P_, name="canon").carrier),
+            lattice=(4, 4, 4))
+        n_log = mu_pad
+    else:
+        basis = None
+        mu_pad = 16
+        n_log = n_rmu
+
+    # Build Hermitian PSD C_q matching rank_truncate conditioning.
+    C_np = np.zeros((Q, mu_pad, mu_pad), dtype=np.complex128)
+    for q in range(Q):
+        x = _rand_c128(rng, (n_log, n_log))
+        u, _ = np.linalg.qr(x)
+        lam = np.geomspace(1e-2, 10.0, n_log) * (1.0 + 0.15 * q)
+        C_np[q, :n_log, :n_log] = (u * lam[None, :]) @ u.conj().T
+        if n_log < mu_pad:
+            C_np[q, n_log:, n_log:] = 5.0 * np.eye(mu_pad - n_log)
+
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    B_ref = factor_c_q(
+        device_put_process_local(C_np, face), mesh, n_rmu_logical=n_log, consume=True)
+    B_host = factor_c_q(
+        device_put_process_local(C_np, face), mesh, n_rmu_logical=n_log, consume=True,
+        _force_1q_host_spill=force_1q_fac, return_q_host_spill=True)
+    assert isinstance(B_host, QHostSpill)
+    assert B_host.shape == (Q, mu_pad, mu_pad)
+    assert q_host_spill_nbytes(B_host) > 0
+
+    b = int(padded_axis(max(P_, mu_pad // 2), P_, name="b").carrier)
+    g_tile = 8
+    q_axis = padded_axis(Q, P_, name="q")
+    g_axis = padded_axis(ngkmax, g_tile, name="g")
+    n_batch = (mu_pad + b - 1) // b
+    Z_rows = [_rand_c128(rng, (Q, b, g_axis.carrier)) for _ in range(n_batch)]
+    v_table = (1.0 + rng.random((Q, ngkmax))).astype(np.complex128)
+    ngk_per_q = np.array([ngkmax - (q % 3) for q in range(Q)], dtype=np.int32)
+    keep = np.array([[0, min(2, ngk_per_q[q] - 1)] for q in range(Q)], dtype=np.int32)
+    gvec_comp = np.zeros((Q, 3, ngkmax), dtype=np.int32)
+
+    def _mk_zeta(factor_obj, tag: str):
+        st = ZStore(
+            mesh=mesh, q_axis=q_axis, mu_pad=mu_pad, g_axis=g_axis, b=b,
+            placement="host", scratch_path=str(tmp_path / f"z_bh_{tag}.h5"))
+        for beta, rows in enumerate(Z_rows):
+            r_dev = device_put_process_local(rows, NamedSharding(mesh, P(None, ("x", "y"), None)))
+            st.write_batch(beta, r_dev)
+        st.sync()
+        return ZetaG(
+            st, mesh=mesh, L_q=factor_obj, lu_piv=None, solver_kind="rank_truncate",
+            batched_route="auto", n_rmu_solve=n_log, n_rmu=n_rmu, mu_basis=basis,
+            ngk_per_q=ngk_per_q, gvec_components=gvec_comp,
+            path=str(tmp_path / f"zeta_bh_{tag}.h5"))
+
+    # Reference resident V, shell, and zeta_q_G file
+    h5_ref = str(tmp_path / f"ref_Q{Q}_{int(use_packed_basis)}.h5")
+    z_ref = _mk_zeta(B_ref, "ref")
+    with SlabIO(h5_ref, mode="w", mesh=mesh) as io_ref:
+        io_ref.create_dataset("zeta_q_G", shape=(Q, n_rmu, ngkmax), dtype=np.complex128)
+        V_ref = np.asarray(z_ref.contract_v(v_table, keep=keep, zeta_io=io_ref, consume_fit_factor=True))
+        S_ref = np.asarray(z_ref.shell)
+    z_ref.close()
+
+    # B_host handoff: precompile ahead (with_v=True & False), write_file (with_v=False, preserves B_host),
+    # contract_v(consume_fit_factor=False) (preserves B_host), then contract_v(consume_fit_factor=True) (frees B_host)!
+    z_bh = _mk_zeta(B_host, "bh")
+    for f in z_bh.precompile_contract_v_ahead(keep.shape[1], with_v=False, with_zeta_io=True):
+        f.result()
+    for f in z_bh.precompile_contract_v_ahead(keep.shape[1], with_v=True, with_zeta_io=False):
+        f.result()
+
+    h5_bh = str(tmp_path / f"bh_Q{Q}_{int(use_packed_basis)}.h5")
+    with SlabIO(h5_bh, mode="w", mesh=mesh) as io_bh:
+        io_bh.create_dataset("zeta_q_G", shape=(Q, n_rmu, ngkmax), dtype=np.complex128)
+        z_bh.write_file(io_bh)
+    assert isinstance(z_bh.L_q, QHostSpill) and q_host_spill_nbytes(z_bh.L_q) > 0
+
+    V_keep = np.asarray(z_bh.contract_v(v_table, keep=keep, consume_fit_factor=False))
+    S_keep = np.asarray(z_bh.shell)
+    assert isinstance(z_bh.L_q, QHostSpill) and q_host_spill_nbytes(z_bh.L_q) > 0
+
+    V_cons = np.asarray(z_bh.contract_v(v_table, keep=keep, consume_fit_factor=True))
+    S_cons = np.asarray(z_bh.shell)
+    assert z_bh.L_q is None
+    assert q_host_spill_nbytes(B_host) == 0
+    z_bh.close()
+
+    np.testing.assert_allclose(V_keep, V_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(S_keep, S_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(V_cons, V_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(S_cons, S_ref, rtol=1e-12, atol=1e-12)
+    with h5py.File(h5_ref, "r") as f_r, h5py.File(h5_bh, "r") as f_b:
+        np.testing.assert_allclose(f_b["zeta_q_G"][:], f_r["zeta_q_G"][:], rtol=1e-12, atol=1e-12)
+
+    # Verify release_fit_factor() explicitly releases all QHostSpill slots when called directly.
+    B_host2 = factor_c_q(
+        device_put_process_local(C_np, face), mesh, n_rmu_logical=n_log, consume=True,
+        return_q_host_spill=True)
+    assert q_host_spill_nbytes(B_host2) > 0
+    z_rel = _mk_zeta(B_host2, "rel")
+    z_rel.release_fit_factor()
+    assert z_rel.L_q is None
+    assert q_host_spill_nbytes(B_host2) == 0
+    z_rel.close()
+
+
+def test_w24h_audit_ha_pipeline_hi_mask_admit_cleanup_and_room0(tmp_path, monkeypatch):
+    """Audit H-A regressions on RouteGHostPipeline & ZetaG:
+    - MEDIUM-1: active_len < width masks [active_len, width) even with non-zero weights
+      and NaN tail tiles; general asymmetric both=True uses max(l_len, r_len).
+    - HIGH-2: _contract_v_face_1q_host includes B_1q_abs in _admit_finalize and cleans up
+      B_host on admission/setup failure when consume_fit_factor=True.
+    - LOW-2: precompile_contract_v_ahead returns [] early on room_hint <= 0.
+    """
+    from common.collectives import QHostSpill, device_put_process_local, q_host_spill_nbytes
+    from common.gamma_matrices import current_fit_terms
+    from common.psi_G_store import load_parent_psi_G
+    from common.wfn_transforms import psi_cylinder_tables
+    from gw.isdf_fitting import route_g_sample_operands
+    from isdf import zeta_mubatch as zmb
+    from isdf.core import factor_c_q
+    from runtime.padding import padded_axis
+    from symmetry_maps import q_negation_index
+
+    mesh = _mesh2x2()
+    kgrid = (3, 2, 1)
+    fx = _build_periodic_route_g_fixture(
+        mesh, ns=1, nb_tot=12, nb_l=4, with_sym=True, kgrid=kgrid, seed=2499)
+
+    p_dev = load_parent_psi_G(
+        wfn=fx.wfn, mesh_xy=mesh, meta=fx.meta, band_range=(0, 12), band_chunk=4,
+        centroid_indices=None, placement="device", k_domain="ibz", print_fn=lambda *_a: None)
+    p_host = load_parent_psi_G(
+        wfn=fx.wfn, mesh_xy=mesh, meta=fx.meta, band_range=(0, 12), band_chunk=4,
+        centroid_indices=None, placement="host", store_conj=True, k_domain="ibz",
+        print_fn=lambda *_a: None)
+
+    P_ = 4
+    rep = NamedSharding(mesh, P())
+    rank_sh = NamedSharding(mesh, P(("x", "y")))
+    fft_grid = fx.meta.fft_grid
+    axis = int(np.argmax(fft_grid))
+    Q = int(fx.q_sel_ibz.shape[0])
+    ngk = int(fx.g_sphere.shape[0])
+    q_axis = padded_axis(Q, P_, name="q")
+    g_axis = padded_axis(ngk, P_, name="g")
+    cyl = psi_cylinder_tables(fx.wfn.box_index(k="full_bz"), fft_grid, axis, ngkmax=ngk)
+    zt = zmb.zeta_plane_tables(fx.gvec_comp_ibz, fx.ngk_per_q_ibz, fft_grid, axis, g_axis)
+    plane_from_col = np.asarray(jax.device_get(cyl[2]))
+    sphere_par = np.asarray(jax.device_get(p_dev.sphere_index), dtype=np.int64)
+    g3_np, x_cent = route_g_sample_operands(sphere_par, fft_grid, fx.cidx, fx.k_unfold_plan.lattice)
+    g3 = jax.make_array_from_callback(
+        g3_np.shape, NamedSharding(mesh, P(None, ("x", "y"), None)), lambda idx: g3_np[idx])
+    pslot, phase, anti = zmb.typed_child_G_tables(
+        fx.k_unfold_plan, fft_grid=fft_grid, lattice=fx.k_unfold_plan.lattice,
+        sphere_par=sphere_par, gvec_child=fx.wfn.gvecs(k="full_bz"),
+        ngk_child=fx.wfn.ngk_valid(k="full_bz"), k_child=fx.k_full)
+    unf = tuple(device_put_process_local(np.asarray(a), rep) for a in (
+        np.asarray(fx.k_unfold_plan.irr_idx, np.int32),
+        np.asarray(fx.k_unfold_plan.sym_idx, np.int32), anti,
+        np.asarray(fx.k_unfold_plan.spin_action_full, np.complex128), pslot, phase, fx.k_full))
+    tabs = (tuple(device_put_process_local(np.asarray(a), rep) for a in cyl[:2]),
+            tuple(device_put_process_local(a, rep) for a in zt))
+    mb = zmb.best_owner_orbit_batches(fx.k_unfold_plan, fx.meta.n_rmu_padded, P_, c_max=4)
+    canon = np.asarray(fx.k_unfold_plan.layout.axis.packed_to_canonical)
+    slots = mb.mu[0]
+    live = (slots >= 0).astype(np.float64)
+    xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
+    lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
+               for a in (mb.left_perm[0], mb.left_L[0]))
+    kvecs_d = device_put_process_local(fx.k_ibz, rep)
+    xmu_d = device_put_process_local(xmu, rep)
+    live_d = device_put_process_local(live, rep)
+    d_own_sh = NamedSharding(mesh, P(None, None, ("x", "y"), None, None))
+    n_par, nb_p, _, ngk_c = p_dev.global_shape(mesh)
+    ngk_l = ngk_c // P_
+    cbar = jnp.conj(p_dev.psi_G)
+    q_neg = q_negation_index(kgrid)
+    v_terms = (current_fit_terms(0, None),)
+
+    try:
+        # MEDIUM-1: general asymmetric (both=True) with width=8, l_len=2, r_len=5 (< width),
+        # non-zero weights and NaN entries in host_tiles[:, 5:]!
+        pk = zmb.make_route_g_planes_kernel(
+            mesh=mesh, kgrid=kgrid, fft_grid=fft_grid, ns=1, b=int(mb.b),
+            q_sel=fx.q_sel_ibz, q_axis=q_axis, q_neg=q_neg, qvec_frac=fx.q_frac_ibz,
+            n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
+            plane_from_col=plane_from_col, n_pg=2, axis=axis, n_src=n_par,
+            vertices=(0,), c_out=int(mb.c), n_blk=1,
+            vertex_terms=v_terms, equal_windows=False, zc_static=zt[0])
+        d_abs = jax.ShapeDtypeStruct(
+            (n_par, 1, P_ * 2 * int(mb.c), 1, ngk_c + 1), jnp.complex128, sharding=d_own_sh)
+        planes_ex = pk.lower(d_abs, kvecs_d, *tabs, unf, lt).compile()
+
+        poisoned_tiles = {}
+        for xy, arr in p_host.host_tiles.items():
+            cp = arr.copy()
+            cp[:, 5:, :, :] = np.nan + 1j * np.nan
+            poisoned_tiles[xy] = cp
+        # Non-zero w_r beyond active_len=5 proves kernel `hi` mask drops [5, 8)!
+        wl_full = np.array([1.0 if i < 2 else 0.0 for i in range(nb_p)], dtype=np.float64)
+        wr_dirty = np.ones((nb_p,), dtype=np.float64)
+        wr_clean = np.array([1.0 if i < 5 else 0.0 for i in range(nb_p)], dtype=np.float64)
+
+        pipe = zmb.RouteGHostPipeline(
+            mesh=mesh, fft_grid=fft_grid, ns=1, b=int(mb.b), n_src=n_par, n_pc=1,
+            ngk_l=ngk_l, nb_l_tot=nb_p, planes_ex=planes_ex,
+            equal_windows=False, nb_l_split=None, nb_chunk=8)
+        out_pipe = pipe.run_batch(
+            poisoned_tiles,
+            device_put_process_local(wl_full, rep),
+            device_put_process_local(wr_dirty, rep),
+            kvecs_d, g3, xmu_d, live_d, *tabs, unf, lt,
+            l_len=2, r_len=5)
+        pipe.close()
+
+        ref_k = zmb.make_route_g_kernel(
+            mesh=mesh, kgrid=kgrid, fft_grid=fft_grid, ns=1, b=int(mb.b),
+            q_sel=fx.q_sel_ibz, q_axis=q_axis, q_neg=q_neg, qvec_frac=fx.q_frac_ibz,
+            n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
+            plane_from_col=plane_from_col, n_pg=2, axis=axis, n_src=n_par,
+            vertices=(0,), c_out=int(mb.c), n_blk=1, n_pc=1, nb_chunk=8,
+            vertex_terms=v_terms, equal_windows=False, zc_static=zt[0])
+        out_ref = ref_k(
+            cbar,
+            device_put_process_local(wl_full, rep),
+            device_put_process_local(wr_clean, rep),
+            kvecs_d, g3, xmu_d, live_d, *tabs, unf, lt)
+        assert np.all(np.isfinite(np.asarray(out_pipe[0])))
+        np.testing.assert_allclose(
+            np.asarray(out_pipe[0]), np.asarray(out_ref[0]), rtol=1e-12, atol=1e-12)
+    finally:
+        p_host.release()
+
+    # HIGH-2 & LOW-2: _admit_finalize receives B_1q_abs, cleans up B_host on failure,
+    # and precompile_contract_v_ahead returns [] early on room_hint <= 0.
+    rng = np.random.default_rng(2498)
+    Q_t, mu_pad, n_rmu, ngkmax, g_tile = 3, 16, 12, 16, 8
+    C_np = np.zeros((Q_t, mu_pad, mu_pad), dtype=np.complex128)
+    for q in range(Q_t):
+        x = _rand_c128(rng, (n_rmu, n_rmu))
+        u, _ = np.linalg.qr(x)
+        lam = np.geomspace(1e-2, 5.0, n_rmu)
+        C_np[q, :n_rmu, :n_rmu] = (u * lam[None, :]) @ u.conj().T
+        C_np[q, n_rmu:, n_rmu:] = 5.0 * np.eye(mu_pad - n_rmu)
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    B_host = factor_c_q(
+        device_put_process_local(C_np, face), mesh, n_rmu_logical=n_rmu,
+        consume=True, return_q_host_spill=True)
+    assert isinstance(B_host, QHostSpill) and q_host_spill_nbytes(B_host) > 0
+
+    b_s = 8
+    q_ax = padded_axis(Q_t, P_, name="q")
+    g_ax = padded_axis(ngkmax, g_tile, name="g")
+    st = zmb.ZStore(
+        mesh=mesh, q_axis=q_ax, mu_pad=mu_pad, g_axis=g_ax, b=b_s,
+        placement="host", scratch_path=str(tmp_path / "z_err.h5"))
+    for beta in range(mu_pad // b_s):
+        st.write_batch(
+            beta,
+            device_put_process_local(
+                _rand_c128(rng, (Q_t, b_s, g_ax.carrier)),
+                NamedSharding(mesh, P(None, ("x", "y"), None))))
+    st.sync()
+    zg = zmb.ZetaG(
+        st, mesh=mesh, L_q=B_host, lu_piv=None, solver_kind="rank_truncate",
+        batched_route="auto", n_rmu_solve=n_rmu, n_rmu=n_rmu, mu_basis=None,
+        ngk_per_q=np.full((Q_t,), ngkmax, np.int32),
+        gvec_components=np.zeros((Q_t, 3, ngkmax), np.int32),
+        path=str(tmp_path / "zeta_err.h5"))
+
+    # LOW-2: room_hint=0 returns [] early without calling _face_step_kernel.
+    assert zg.precompile_contract_v_ahead(2, room_hint=0) == []
+
+    # HIGH-2: verify _admit_finalize gets B_1q_abs alongside carry_1q AND releases B_host on error.
+    seen_carries = []
+
+    def _boom_admit(mesh_a, carries_a, peak_a, label_a):
+        seen_carries.append((zmb._local_bytes(carries_a), label_a))
+        raise RuntimeError("injected admission failure")
+
+    monkeypatch.setattr(zmb, "_admit_finalize", _boom_admit)
+    v_tbl = np.ones((Q_t, ngkmax), dtype=np.complex128)
+    keep = np.zeros((Q_t, 2), dtype=np.int32)
+    with pytest.raises(RuntimeError, match="injected admission failure"):
+        zg.contract_v(v_tbl, keep=keep, consume_fit_factor=True)
+    one_q_m = (mu_pad * mu_pad * 16) // P_
+    assert len(seen_carries) == 1
+    assert seen_carries[0][0] >= 2 * one_q_m  # includes B_1q_abs + V_1q_abs
+    assert zg.L_q is None
+    assert q_host_spill_nbytes(B_host) == 0
+    zg.close()

@@ -906,7 +906,8 @@ def compute_bispinor_cc_tile(
         g_chunk=g_chunk, sym=sym, centroid_indices=centroid_C_idx,
         centroid_lattice=fft_grid,
         qgrid_policy=_bispinor_qgrid_policy(sym=sym, kgrid=kgrid),
-        verbose=verbose)
+        verbose=verbose,
+        consume_fit_factor=True)
     return ParkedVTiles(results, capture="V_qmunu", what="the CC tile",
                         print_fn=print_fn)
 

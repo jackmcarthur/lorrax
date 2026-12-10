@@ -1362,7 +1362,8 @@ def _charge_factor_is_dist_face(eig, shape, dtype, *, whole_plan: bool) -> bool:
 
 
 def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
-                     consume: bool = False, _force_1q_host_spill: bool = False):
+                     consume: bool = False, _force_1q_host_spill: bool = False,
+                     return_q_host_spill: bool = False):
     """The charge factor B (B Bᴴ = C⁺) of the identity-padded CCT stack, ON THE FACE."""
     from dataclasses import replace
     from isdf import cplus
@@ -1482,8 +1483,8 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         use_1q_host_spill = bool(consume and nq > 1 and _force_1q_host_spill)
     if use_1q_host_spill:
         from common.collectives import (
-            release_q_slice, restore_q_host_spill, slice_host_spill,
-            spill_to_q_host, write_q_host_slice,
+            AsyncQHostWriter, release_q_slice, restore_q_host_spill,
+            slice_host_spill, spill_to_q_host,
         )
         from common.host_read import host_tree
         from distrib_la import ensure_sharding
@@ -1500,10 +1501,12 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 prefer_local_batch=False, force_distributed=False)
             step_fn = program.runner(get_phase('first'))
         qm_bytes = nq * slice_bytes
+        overlap = bool((agreed_room + qm_bytes) >= (chosen_bytes + slice_bytes))
         log.info(
             f"  [ISDF 1-q factor spill] spilling C_q ({qm_bytes / 1e9:.2f} GB/rank) "
             f"to QHostSpill across {nq} 1-q eigh solves (need {chosen_bytes / 1e9:.2f} GB "
-            f"> room {agreed_room / 1e9:.2f} GB)"
+            f"> room {agreed_room / 1e9:.2f} GB, async_d2h={overlap}, "
+            f"return_q_host_spill={bool(return_q_host_spill)})"
         )
         C_q_face = ensure_sharding(C_q, face)
         del C_q, prepare, price, variants, prices
@@ -1511,18 +1514,24 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         del C_q_face
         fig_list = []
         try:
-            for q in range(nq):
-                c_q = slice_host_spill(C_q_host, q, q + 1)
-                b_q, fig_q = step_fn(c_q)
-                b_q.block_until_ready()
-                if hasattr(c_q, "delete"):
-                    c_q.delete()
-                del c_q
-                # Overwrite slot q in place so host RAM stays constant 1*QM.
-                write_q_host_slice(C_q_host, q, b_q, delete=True)
-                del b_q
-                fig_list.append(fig_q)
-            B = restore_q_host_spill(C_q_host, consume=True)
+            with AsyncQHostWriter() as writer:
+                for q in range(nq):
+                    c_q = slice_host_spill(C_q_host, q, q + 1)
+                    b_q, fig_q = step_fn(c_q)
+                    b_q.block_until_ready()
+                    if hasattr(c_q, "delete"):
+                        c_q.delete()
+                    del c_q
+                    # Release input slot q before flushing prior/submitting b_q so host RAM stays <= 1*QM.
+                    release_q_slice(C_q_host, q, q + 1)
+                    writer.submit(C_q_host, q, b_q, delete=True, overlap=overlap)
+                    del b_q
+                    fig_list.append(fig_q)
+                writer.flush()
+            if return_q_host_spill:
+                B = C_q_host
+            else:
+                B = restore_q_host_spill(C_q_host, consume=True)
         except BaseException:
             release_q_slice(C_q_host, 0, nq)
             raise
@@ -1577,6 +1586,9 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         # Compile the whole-mesh retry lazily only if the first attempt's check fails.
         B, figures = program.runner(get_phase('first'))(C_q)
     cplus.report(figures, rcond=rcond, n_log=n_log)
+    if return_q_host_spill and not use_1q_host_spill:
+        from common.collectives import spill_to_q_host
+        B = spill_to_q_host(B, delete=True)
     return B
 
 
@@ -1880,6 +1892,7 @@ def factor_c_q(
     zeta_rcond: float = ZETA_RCOND_DEFAULT,
     consume: bool = False,
     _force_1q_host_spill: bool = False,
+    return_q_host_spill: bool = False,
 ) -> jax.Array:
     """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
     nq, n_rmu, n_rmu2 = C_q.shape
@@ -1916,7 +1929,8 @@ def factor_c_q(
     # The charge factor: the rank-truncated pseudo-inverse, its eigh on the face.
     return _factor_c_q_face(
         C_q, mesh_xy, n_rmu_logical, zeta_rcond=zeta_rcond, consume=consume,
-        _force_1q_host_spill=_force_1q_host_spill)
+        _force_1q_host_spill=_force_1q_host_spill,
+        return_q_host_spill=return_q_host_spill)
 
 
 def _lu_solve_local(LU, piv, Z):

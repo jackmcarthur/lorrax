@@ -391,7 +391,7 @@ def _trs_project_fn():
 
 
 def _project_and_stats_fn(*, donate: bool = False):
-    """Fused fixed-q Θ projection + ``[max|A − conj(A)| on Θ-fixed rows, max|A|]``."""
+    """Fused fixed-q Θ projection + scalar relative anti-Θ residual ``max|A - conj(A)| / max|A|``."""
     key = "project_and_stats" if not donate else ("project_and_stats", True)
     fn = _JIT_CACHE.get(key)
     if fn is None:
@@ -400,14 +400,13 @@ def _project_and_stats_fn(*, donate: bool = False):
 
         def _body(a, mask):
             anti = jnp.where(mask, 2.0 * jnp.abs(jnp.imag(a)), 0.0)
-            stats = jnp.stack([
-                jnp.max(anti).astype(jnp.float64),
-                jnp.max(jnp.abs(a)).astype(jnp.float64),
-            ])
+            dev = jnp.max(anti).astype(jnp.float64)
+            scale = jnp.max(jnp.abs(a)).astype(jnp.float64)
+            rem = jnp.where(scale > 0.0, dev / scale, dev)
             if donate:
-                a, stats = jax.lax.optimization_barrier((a, stats))
+                a, rem = jax.lax.optimization_barrier((a, rem))
             out = jnp.where(mask, jnp.real(a).astype(a.dtype), a)
-            return out, stats
+            return out, rem
 
         fn = jax.jit(_body, donate_argnums=(0,) if donate else ())
         _JIT_CACHE[key] = fn
@@ -430,11 +429,13 @@ def _project_and_stats_sharded_fn(mesh, ax_x: str, ax_y: str, *, donate: bool = 
                 jnp.max(anti).astype(jnp.float64),
                 jnp.max(jnp.abs(a)).astype(jnp.float64),
             ]), (ax_x, ax_y))
+            dev, scale = st[0], st[1]
+            rem = jnp.where(scale > 0.0, dev / scale, dev)
             if donate:
-                # Finish reading a for st before writing out in-place onto donated a.
-                a, st = jax.lax.optimization_barrier((a, st))
+                # Finish reading a for rem before writing out in-place onto donated a.
+                a, rem = jax.lax.optimization_barrier((a, rem))
             out = jnp.where(mask, jnp.real(a).astype(a.dtype), a)
-            return out, st
+            return out, rem
 
         fn = jax.jit(shard_map(
             _body, mesh=mesh,
@@ -1096,7 +1097,8 @@ def little_group_covariance_residual(
     active_symmetry_rows=None,
     parents="self_negative",
     ops_budget: int = _COVARIANCE_OPS_BUDGET,
-) -> dict:
+    defer_host_sync: bool = False,
+):
     """Does the stored parent tile survive its OWN little group?
 
     THE STATISTIC THE q↔−q GATE CANNOT SEE.  ``unfold_isdf_operator``
@@ -1236,12 +1238,15 @@ def little_group_covariance_residual(
             pairs.append((int(p), s))
     n_available = len(pairs)
     if n_available == 0:
-        return {
+        empty_report = {
             "max_rel": float("nan"), "max_abs": float("nan"),
             "scale": float("nan"), "worst_parent": -1, "worst_sym": -1,
             "n_ops_sampled": 0, "n_ops_available": 0,
             "n_parents": int(keep.size),
         }
+        if defer_host_sync:
+            return None, (lambda _packed=None, _rep=empty_report: _rep)
+        return empty_report
     budget = max(1, int(ops_budget))
     if n_available > budget:
         stride = int(np.ceil(n_available / budget))
@@ -1260,6 +1265,25 @@ def little_group_covariance_residual(
     anti_sel = np.asarray(ss >= n_spatial, dtype=bool)
     ps_i32 = np.asarray(ps, dtype=np.int32)
 
+    def _finalize(packed_host) -> dict:
+        packed_arr = np.asarray(packed_host, dtype=np.float64)
+        scale = float(packed_arr[0])
+        devs = packed_arr[1:1 + n_pairs]
+        worst_abs, worst_parent, worst_sym = -1.0, -1, -1
+        for (p, s), dev in zip(pairs, devs.tolist()):
+            if dev > worst_abs:
+                worst_abs, worst_parent, worst_sym = dev, p, s
+        return {
+            "max_rel": (worst_abs / scale) if scale > 0.0 else worst_abs,
+            "max_abs": worst_abs,
+            "scale": scale,
+            "worst_parent": int(worst_parent),
+            "worst_sym": int(worst_sym),
+            "n_ops_sampled": len(pairs),
+            "n_ops_available": int(n_available),
+            "n_parents": int(keep.size),
+        }
+
     if not isinstance(V_ibz, (jax.Array, jax.core.Tracer)):
         V_np = np.asarray(V_ibz)
         scale = float(np.max(np.abs(V_np)))
@@ -1273,87 +1297,76 @@ def little_group_covariance_residual(
             if anti_sel[idx_p]:
                 img = np.conj(img)
             devs[idx_p] = float(np.max(np.abs(img - row)))
-    else:
-        n_buf = _COVARIANCE_OPS_BUDGET if n_pairs <= _COVARIANCE_OPS_BUDGET else n_pairs
-        n_mu = int(alpha_sel.shape[1])
+        packed_np = np.concatenate([np.asarray([scale], dtype=np.float64), devs])
+        if defer_host_sync:
+            return packed_np, _finalize
+        return _finalize(packed_np)
 
-        def _pad_first(arr, fill=0):
-            if arr.shape[0] == n_buf:
-                return np.ascontiguousarray(arr)
-            out = np.full((n_buf,) + arr.shape[1:], fill, dtype=arr.dtype)
-            out[:arr.shape[0]] = arr
-            return out
+    n_buf = _COVARIANCE_OPS_BUDGET if n_pairs <= _COVARIANCE_OPS_BUDGET else n_pairs
 
-        ps_buf = _pad_first(ps_i32, 0)
-        anti_buf = _pad_first(anti_sel, False)
-        phase_buf = _pad_first(phase, 1.0)
-        n_valid = np.array([n_pairs], dtype=np.int32)
+    def _pad_first(arr, fill=0):
+        if arr.shape[0] == n_buf:
+            return np.ascontiguousarray(arr)
+        out = np.full((n_buf,) + arr.shape[1:], fill, dtype=arr.dtype)
+        out[:arr.shape[0]] = arr
+        return out
 
-        sh_info = _match_2d_operator_sharding(V_ibz)
-        if sh_info is not None:
-            from jax.sharding import NamedSharding, PartitionSpec as P
-            from lxkit import device_put_process_local
-            from .maps import certify_endpoint_locality
+    ps_buf = _pad_first(ps_i32, 0)
+    anti_buf = _pad_first(anti_sel, False)
+    phase_buf = _pad_first(phase, 1.0)
+    n_valid = np.array([n_pairs], dtype=np.int32)
 
-            mesh, ax_x, ax_y = sh_info
-            cert_x = certify_endpoint_locality(
-                alpha_sel, mesh=mesh, mesh_axis=ax_x)
-            cert_y = certify_endpoint_locality(
-                alpha_sel, mesh=mesh, mesh_axis=ax_y)
-            is_local = bool(cert_x["is_local"] and cert_y["is_local"])
-            shape_key = (
-                tuple(int(d) for d in V_ibz.shape),
-                np.dtype(V_ibz.dtype).str, n_buf,
-                _mesh_content_key(mesh), ax_x, ax_y,
-            )
-            if is_local and shape_key in _COVARIANCE_NONLOCAL_COMPILED:
-                is_local = False
-            if is_local:
-                ax_buf = _pad_first(
-                    np.asarray(cert_x["local_perm"], dtype=np.int32), 0)
-                ay_buf = _pad_first(
-                    np.asarray(cert_y["local_perm"], dtype=np.int32), 0)
-            else:
-                ax_buf = _pad_first(alpha_sel, 0)
-                ay_buf = ax_buf
-                _COVARIANCE_NONLOCAL_COMPILED.add(shape_key)
+    sh_info = _match_2d_operator_sharding(V_ibz)
+    if sh_info is not None:
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        from lxkit import device_put_process_local
+        from .maps import certify_endpoint_locality
 
-            sh_x = NamedSharding(mesh, P(None, ax_x))
-            sh_y = NamedSharding(mesh, P(None, ax_y))
-            sh_r = NamedSharding(mesh, P())
-            packed = np.asarray(jax.device_get(
-                _covariance_residual_sharded_fn(mesh, ax_x, ax_y, is_local=is_local)(
-                    V_ibz,
-                    device_put_process_local(ps_buf, sh_r),
-                    device_put_process_local(ax_buf, sh_x),
-                    device_put_process_local(ay_buf, sh_y),
-                    device_put_process_local(phase_buf, sh_x),
-                    device_put_process_local(phase_buf, sh_y),
-                    device_put_process_local(anti_buf, sh_r),
-                    device_put_process_local(n_valid, sh_r),
-                )), dtype=np.float64)
+        mesh, ax_x, ax_y = sh_info
+        cert_x = certify_endpoint_locality(
+            alpha_sel, mesh=mesh, mesh_axis=ax_x)
+        cert_y = certify_endpoint_locality(
+            alpha_sel, mesh=mesh, mesh_axis=ax_y)
+        is_local = bool(cert_x["is_local"] and cert_y["is_local"])
+        shape_key = (
+            tuple(int(d) for d in V_ibz.shape),
+            np.dtype(V_ibz.dtype).str, n_buf,
+            _mesh_content_key(mesh), ax_x, ax_y,
+        )
+        if is_local and shape_key in _COVARIANCE_NONLOCAL_COMPILED:
+            is_local = False
+        if is_local:
+            ax_buf = _pad_first(
+                np.asarray(cert_x["local_perm"], dtype=np.int32), 0)
+            ay_buf = _pad_first(
+                np.asarray(cert_y["local_perm"], dtype=np.int32), 0)
         else:
-            alpha_buf = _pad_first(alpha_sel, 0)
-            packed = np.asarray(jax.device_get(
-                _covariance_residual_fn()(
-                    V_ibz, ps_buf, alpha_buf, phase_buf, anti_buf, n_valid,
-                )), dtype=np.float64)
-        scale = float(packed[0])
-        devs = packed[1:1 + n_pairs]
-    worst_abs, worst_parent, worst_sym = -1.0, -1, -1
-    for (p, s), dev in zip(pairs, devs.tolist()):
-        if dev > worst_abs:
-            worst_abs, worst_parent, worst_sym = dev, p, s
-    return {
-        "max_rel": (worst_abs / scale) if scale > 0.0 else worst_abs,
-        "max_abs": worst_abs,
-        "scale": scale,
-        "worst_parent": int(worst_parent),
-        "worst_sym": int(worst_sym),
-        "n_ops_sampled": len(pairs),
-        "n_ops_available": int(n_available),
-        "n_parents": int(keep.size),
-    }
+            ax_buf = _pad_first(alpha_sel, 0)
+            ay_buf = ax_buf
+            _COVARIANCE_NONLOCAL_COMPILED.add(shape_key)
+
+        sh_x = NamedSharding(mesh, P(None, ax_x))
+        sh_y = NamedSharding(mesh, P(None, ax_y))
+        sh_r = NamedSharding(mesh, P())
+        packed_dev = _covariance_residual_sharded_fn(
+            mesh, ax_x, ax_y, is_local=is_local)(
+                V_ibz,
+                device_put_process_local(ps_buf, sh_r),
+                device_put_process_local(ax_buf, sh_x),
+                device_put_process_local(ay_buf, sh_y),
+                device_put_process_local(phase_buf, sh_x),
+                device_put_process_local(phase_buf, sh_y),
+                device_put_process_local(anti_buf, sh_r),
+                device_put_process_local(n_valid, sh_r),
+            )
+    else:
+        alpha_buf = _pad_first(alpha_sel, 0)
+        packed_dev = _covariance_residual_fn()(
+            V_ibz, ps_buf, alpha_buf, phase_buf, anti_buf, n_valid,
+        )
+    if defer_host_sync:
+        return packed_dev, _finalize
+    return _finalize(jax.device_get(packed_dev))
 
 
 # ---------------------------------------------------------------------------
@@ -1391,7 +1404,8 @@ class QgridTrsPolicy:
 
     def project_fixed_q(self, operator, q_full_idx, *,
                         transposed_partner=None, antiunitary_partner=None,
-                        measure=True, donate: bool = False):
+                        measure=True, donate: bool = False,
+                        defer_host_sync: bool = False):
         """``(operator, removed)`` — the Θ projector, and what it removed.
 
         On a measured-TRS deck this applies the one-element group average
@@ -1465,24 +1479,27 @@ class QgridTrsPolicy:
             out = np.where(mask, np.real(op_np).astype(op_np.dtype), op_np)
             dev = float(np.max(np.where(mask, 2.0 * np.abs(np.imag(op_np)), 0.0)))
             scale = float(np.max(np.abs(op_np)))
-            return out, (dev / scale) if scale > 0.0 else dev
+            rem = (dev / scale) if scale > 0.0 else dev
+            if defer_host_sync:
+                return out, np.asarray(rem, dtype=np.float64)
+            return out, rem
         eff_donate = bool(donate) and not isinstance(operator, jax.core.Tracer)
         sh_info = _match_2d_operator_sharding(operator)
         if sh_info is not None:
             from jax.sharding import NamedSharding, PartitionSpec as P
-            from lxkit import device_put_process_local
+            from lxkit import device_put_process_local_cached
 
             mesh, ax_x, ax_y = sh_info
-            mask_d = device_put_process_local(mask, NamedSharding(mesh, P()))
-            out, stats = _project_and_stats_sharded_fn(
+            mask_d = device_put_process_local_cached(mask, NamedSharding(mesh, P()))
+            out, rem_dev = _project_and_stats_sharded_fn(
                 mesh, ax_x, ax_y, donate=eff_donate)(operator, mask_d)
         else:
-            out, stats = _project_and_stats_fn(donate=eff_donate)(operator, mask)
-        dev, scale = (float(v) for v in np.asarray(jax.device_get(stats)))
-        removed = (dev / scale) if scale > 0.0 else dev
-        return out, removed
+            out, rem_dev = _project_and_stats_fn(donate=eff_donate)(operator, mask)
+        if defer_host_sync:
+            return out, rem_dev
+        return out, float(np.asarray(jax.device_get(rem_dev)))
 
-    def measure_covariance(self, V_ibz, **kwargs) -> dict:
+    def measure_covariance(self, V_ibz, *, defer_host_sync: bool = False, **kwargs):
         """:func:`little_group_covariance_residual` with the policy's grid.
 
         For a globally TR-invariant reference, unitary rows suffice: pure
@@ -1500,7 +1517,8 @@ class QgridTrsPolicy:
             if self.trs_measured else self._active_symmetry_rows)
         available = np.all(np.asarray(kwargs["sym_perm"]) >= 0, axis=1)
         kwargs.setdefault("active_symmetry_rows", covariance_rows[available[covariance_rows]])
-        return little_group_covariance_residual(V_ibz, **kwargs)
+        return little_group_covariance_residual(
+            V_ibz, defer_host_sync=defer_host_sync, **kwargs)
 
     def announcement(self) -> str:
         where = f" [{self.context}]" if self.context else ""

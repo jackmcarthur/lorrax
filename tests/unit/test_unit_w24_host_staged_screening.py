@@ -1306,3 +1306,755 @@ def test_w24c_6_early_sigma_x_qsgw_v_reuse_and_timing_report_p4(monkeypatch, tmp
                 assert re.search(rf"{re.escape(x_lbl)}\s+5\.00\b", text), (
                     f"{case_name} (debug={debug_flag}): expected {x_lbl} == 5.00:\n{text}"
                 )
+
+
+# ---------------------------------------------------------------------------
+# Wave 24H Tests: _post_dyson_chunk_room, Sparse CPU Tail/B_odd, Deferred TRS,
+#                 Fused W.gate & Zero-Roundtrip CPU Sigma Counting
+# ---------------------------------------------------------------------------
+
+
+def test_w24h_1_post_dyson_chunk_room_exact_cap_p4(monkeypatch):
+    """Verify unbucketed exact cap (64 MiB quant), unres_ctx, and zero d_ws_s(1) double-subtraction."""
+    import distrib_la
+    from common import collectives
+    from common.collectives import device_put_process_local
+    from gw import w_isdf
+    from lxkit import memory
+
+    mesh = _mesh4((2, 2))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    n_ext = 12
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    tile_bytes = 16 * max((n_ext // px) * (n_ext // py), n_ext // px + n_ext // py)
+    rm_scratch = 2 * tile_bytes
+
+    saved_run = dict(memory._RUN)
+    posted_caps: list = []
+    queried_caps: list[int] = []
+    room_bucketed_flags: list[bool] = []
+
+    class _FakeCusolverPlan:
+        backend = "cusolvermp"
+
+        def __init__(self, budget_bytes):
+            self.budget_bytes = budget_bytes
+
+        def route_for(self, _shape, _dtype):
+            return distrib_la.ROUTE_SCAN
+
+        def chunk_room(self, _n, _nrhs, nbytes):
+            posted_caps.append(nbytes)
+
+        def batched(self, _A, B):
+            return B
+
+    monkeypatch.setattr(distrib_la, "plan", lambda op, m, **kw: _FakeCusolverPlan(kw.get("budget_bytes")))
+
+    V_np = np.eye(n_ext, dtype=np.complex128)[None]
+    chi_np = np.zeros((1, n_ext, n_ext), dtype=np.complex128)
+    V_spill = collectives.spill_to_q_host(device_put_process_local(V_np, face), delete=True)
+    chi_spill = collectives.spill_to_q_host(device_put_process_local(chi_np, face), delete=True)
+    pref = device_put_process_local(np.asarray(1.0, dtype=np.complex128), NamedSharding(mesh, P()))
+
+    def _q64(x: int) -> int:
+        return 0 if x < (64 << 20) else (int(x) >> 26) << 26
+
+    try:
+        # Case A (cuda_async): Shared/reused getrf+getrs workspace (q_hi <= avail_room) + non-GiB live_free.
+        # Under cuda_async, reserve (lim - bud = 4 GiB) fully covers dyson_contexts (3.5 GiB) -> unres_ctx = 0.
+        # Stale room_key (10 GiB) must NOT clamp live_free (15.75 GiB) when _mem.run() is active.
+        monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "cuda_async")
+        live_free_a = (15 << 30) + (768 << 20)  # 15.75 GiB
+        base_a = 4 << 30
+        memory.set_budget(28 << 30, limit_bytes=32 << 30, linalg="auto")
+        monkeypatch.setattr(w_isdf, "dyson_contexts", lambda _p="CUDA": memory.Term(fixed=3.5 * (1 << 30)))
+
+        def _room_a(*, bucketed: bool = True):
+            room_bucketed_flags.append(bool(bucketed))
+            return memory.bucket(live_free_a) if bucketed else live_free_a
+
+        def _query_shared(_m, _n, _nrhs, _dt, cap, _bud):
+            queried_caps.append(int(cap))
+            return max(base_a, int(cap))
+
+        monkeypatch.setattr(memory, "room", _room_a)
+        monkeypatch.setattr(distrib_la, "lu_workspace_query", _query_shared)
+
+        w_isdf._w_solve_cache.clear()
+        fn_a = w_isdf._get_w_solve_fn(
+            mesh, 1, n_ext, n_ext, mode="distributed", room=10 << 30, q_chunk=1,
+        )
+        out_a = fn_a(V_spill, chi_spill, pref, write_output=True)
+        assert out_a is not None
+        assert room_bucketed_flags == [False], "must read exact unbucketed live free room"
+        avail_a = live_free_a - 2 * tile_bytes - rm_scratch
+        exp_cap_a = _q64(avail_a)
+        assert exp_cap_a % (1 << 30) != 0, "64 MiB quantization must not drop sub-GiB room"
+        assert queried_caps == [exp_cap_a], "must NOT query cap=0 or double-subtract base when q_hi <= avail_room"
+        # No redundant second p.chunk_room(hi_cap) post when q_hi <= avail_room!
+        assert posted_caps == [exp_cap_a, None]
+
+        # Case B (cuda_async): Unreserved context (ctx=3.5 GiB, lim-bud=2 GiB -> unres_ctx=1.5 GiB) AND
+        # additive workspace (q_hi = base + hi_cap > avail_room -> falls back to avail_room - base).
+        posted_caps.clear()
+        queried_caps.clear()
+        room_bucketed_flags.clear()
+        base_b = (3 << 30) + (128 << 20)
+        memory.set_budget(30 << 30, limit_bytes=32 << 30, linalg="auto")
+
+        def _query_additive(_m, _n, _nrhs, _dt, cap, _bud):
+            queried_caps.append(int(cap))
+            return base_b + int(cap)
+
+        monkeypatch.setattr(distrib_la, "lu_workspace_query", _query_additive)
+        w_isdf._w_solve_cache.clear()
+        fn_b = w_isdf._get_w_solve_fn(
+            mesh, 1, n_ext, n_ext, mode="distributed", room=10 << 30, q_chunk=1,
+        )
+        fn_b(V_spill, chi_spill, pref, write_output=False)
+        unres_ctx_b = int(3.5 * (1 << 30)) - (2 << 30)
+        avail_b = live_free_a - 2 * tile_bytes - rm_scratch - unres_ctx_b
+        hi_b = _q64(avail_b)
+        exp_cap_b = _q64(avail_b - base_b)
+        assert queried_caps == [hi_b, 0]
+        assert posted_caps == [hi_b, 0, exp_cap_b, None]
+
+        # Case C: Inactive _mem.run() ({}) falls back to room_key - rm_scratch.
+        posted_caps.clear()
+        queried_caps.clear()
+        memory._RUN.clear()
+        monkeypatch.setattr(distrib_la, "lu_workspace_query", _query_shared)
+        w_isdf._w_solve_cache.clear()
+        room_c = (12 << 30) + (256 << 20)
+        fn_c = w_isdf._get_w_solve_fn(
+            mesh, 1, n_ext, n_ext, mode="distributed", room=room_c, q_chunk=1,
+        )
+        fn_c(V_spill, chi_spill, pref, write_output=False)
+        # Note _get_w_solve_fn quantizes room_key to 256 MiB (1 << 28).
+        room_key_c = (room_c >> 28) << 28
+        exp_cap_c = _q64(room_key_c - rm_scratch)
+        assert posted_caps == [exp_cap_c, None]
+
+        # Case D (M3 — BFC guard): Under BFC, (lim - bud = 4 GiB) is INSIDE BFC so the full
+        # dyson_contexts (3.5 GiB) must be subtracted (unres_ctx == ctx_b, NOT 0).
+        posted_caps.clear()
+        queried_caps.clear()
+        monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "bfc")
+        memory.set_budget(28 << 30, limit_bytes=32 << 30, linalg="auto")
+        monkeypatch.setattr(distrib_la, "lu_workspace_query", _query_shared)
+        w_isdf._w_solve_cache.clear()
+        fn_d = w_isdf._get_w_solve_fn(
+            mesh, 1, n_ext, n_ext, mode="distributed", room=10 << 30, q_chunk=1,
+        )
+        fn_d(V_spill, chi_spill, pref, write_output=False)
+        avail_d = live_free_a - 2 * tile_bytes - rm_scratch - int(3.5 * (1 << 30))
+        exp_cap_d = _q64(avail_d)
+        assert exp_cap_d < exp_cap_a, "BFC must withhold full ctx_b rather than offsetting by lim - bud"
+        assert queried_caps == [exp_cap_d]
+        assert posted_caps == [exp_cap_d, None]
+
+        # Case E (C1 — multi-rank min(avail_room) & max(q_hi)/max(base) agreement):
+        # Even when rank 0's local q_hi fits avail_room, a larger peer q_hi forces ALL
+        # ranks into the base-query branch and caps using the peer's larger max(base).
+        import runtime.aot_memory as _aot_mem
+        posted_caps.clear()
+        queried_caps.clear()
+        monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "cuda_async")
+        memory.set_budget(28 << 30, limit_bytes=32 << 30, linalg="auto")
+        peer_avail = (12 << 30) + (512 << 20)
+        peer_base = (4 << 30) + (64 << 20)
+        monkeypatch.setattr(_aot_mem, "agreed_chunk", lambda v: min(int(v), peer_avail))
+
+        gather_calls: list[int] = []
+
+        def _fake_all_gather(x, *, tiled: bool = False):
+            val = int(np.asarray(x).reshape(-1)[0])
+            gather_calls.append(val)
+            if len(gather_calls) == 1:
+                # Local q_hi fits peer_avail, but peer reports q_hi > peer_avail!
+                return np.asarray([val, peer_avail + (1 << 30)], dtype=np.int64)
+            # Local base is small (base_a), but peer reports larger peer_base!
+            return np.asarray([val, peer_base], dtype=np.int64)
+
+        monkeypatch.setattr(collectives, "all_gather_processes", _fake_all_gather)
+        w_isdf._w_solve_cache.clear()
+        fn_e = w_isdf._get_w_solve_fn(
+            mesh, 1, n_ext, n_ext, mode="distributed", room=10 << 30, q_chunk=1,
+        )
+        fn_e(V_spill, chi_spill, pref, write_output=False)
+        hi_e = _q64(peer_avail)
+        exp_cap_e = _q64(peer_avail - peer_base)
+        assert queried_caps == [hi_e, 0]
+        assert len(gather_calls) == 2
+        assert posted_caps == [hi_e, 0, exp_cap_e, None]
+
+        # Case F (H2 — last-chunk sync when posted and write_output=False, Tier 2 & Tier 1):
+        # Verify jax.block_until_ready runs BEFORE p.chunk_room(..., None) is posted!
+        monkeypatch.undo()
+        # Re-apply only the minimal mocks for Case F
+        events: list = []
+
+        class _EventCusolverPlan(_FakeCusolverPlan):
+            def chunk_room(self, _n, _nrhs, nbytes):
+                events.append(("chunk_room", nbytes))
+
+        orig_block = jax.block_until_ready
+
+        def _spy_block(x):
+            events.append(("block_until_ready", getattr(x, "shape", None)))
+            return orig_block(x)
+
+        monkeypatch.setenv("XLA_PYTHON_CLIENT_ALLOCATOR", "cuda_async")
+        monkeypatch.setattr(distrib_la, "plan", lambda op, m, **kw: _EventCusolverPlan(kw.get("budget_bytes")))
+        monkeypatch.setattr(memory, "room", _room_a)
+        monkeypatch.setattr(distrib_la, "lu_workspace_query", _query_shared)
+        monkeypatch.setattr(w_isdf, "dyson_contexts", lambda _p="CUDA": memory.Term(fixed=3.5 * (1 << 30)))
+        monkeypatch.setattr(jax, "block_until_ready", _spy_block)
+        memory.set_budget(28 << 30, limit_bytes=32 << 30, linalg="auto")
+
+        # Tier 2 (write_output=False, no pending writer)
+        events.clear()
+        w_isdf._w_solve_cache.clear()
+        fn_f2 = w_isdf._get_w_solve_fn(
+            mesh, 1, n_ext, n_ext, mode="distributed", room=10 << 30, q_chunk=1,
+        )
+        fn_f2(V_spill, chi_spill, pref, write_output=False)
+        withdraw_idx = events.index(("chunk_room", None))
+        block_idxs = [i for i, ev in enumerate(events) if ev[0] == "block_until_ready"]
+        assert block_idxs and max(block_idxs) < withdraw_idx, (
+            f"Tier 2 write_output=False must block_until_ready before chunk_room(None): {events}"
+        )
+
+        # Tier 1 (V_spill + resident chi, write_output=False, no pending writer)
+        events.clear()
+        chi_res_f1 = device_put_process_local(chi_np, face)
+        fn_f2(V_spill, chi_res_f1, pref, write_output=False)
+        withdraw_idx_1 = events.index(("chunk_room", None))
+        block_idxs_1 = [i for i, ev in enumerate(events) if ev[0] == "block_until_ready"]
+        assert block_idxs_1 and max(block_idxs_1) < withdraw_idx_1, (
+            f"Tier 1 write_output=False must block_until_ready before chunk_room(None): {events}"
+        )
+    finally:
+        memory._RUN.clear()
+        memory._RUN.update(saved_run)
+        w_isdf._w_solve_cache.clear()
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("coarsen_tails", [True, False])
+def test_w24h_2_sparse_cpu_tail_coarsening_and_readonly_buffers_p4(ordered, coarsen_tails):
+    """Verify sparse CPU tail coarsening + CPU B_odd match GPU reference to < 1e-13 on read-only buffers."""
+    from common import collectives
+    from common.collectives import device_put_process_local
+    from gw.minimax_screening import (
+        GN_PPM_EXTREME_TAIL_DIVISOR,
+        _coarsen_gn_ppm_extreme_tails,
+        _gn_ppm_odd_residue,
+        finalize_host_staged_gn_ppm_fit,
+    )
+    from symmetry_maps import q_negation_index
+
+    mesh = _mesh4((2, 2))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    kgrid = (2, 2, 1)
+    nq = int(np.prod(kgrid))
+    q_neg = np.asarray(q_negation_index(kgrid), dtype=np.int32)
+    # Use enough modes (4 * 48^2 = 9216 >> GN_PPM_EXTREME_TAIL_DIVISOR=2000) so low & high tails trigger!
+    n_log, n_ext = 46, 48
+    rng = np.random.default_rng(24802 + int(ordered) * 10 + int(coarsen_tails))
+
+    # Build orbit-symmetric Omega and Hermitian Wc0 with wide dynamic range (extreme low & high tails)
+    # plus dead pad lanes (Omega=0) and a few invalid modes (valid=False).
+    om_raw = np.zeros((nq, n_ext, n_ext), dtype=np.float64)
+    wc0_np = np.zeros((nq, n_ext, n_ext), dtype=np.complex128)
+    val_np = np.zeros((nq, n_ext, n_ext), dtype=bool)
+    a_odd_np = np.zeros((nq, n_ext, n_ext), dtype=np.complex128)
+    for q in range(nq):
+        base = np.exp(rng.uniform(-4.0, 4.0, size=(n_log, n_log)))
+        base = 0.5 * (base + base.T)
+        om_raw[q, :n_log, :n_log] = base
+        w = rng.normal(size=(n_log, n_log)) + 1j * rng.normal(size=(n_log, n_log))
+        wc0_np[q, :n_log, :n_log] = 0.5 * (w + w.conj().T)
+        v_mask = np.ones((n_log, n_log), dtype=bool)
+        v_mask[0, 1] = v_mask[1, 0] = False  # invalid pair
+        val_np[q, :n_log, :n_log] = v_mask
+        a_m = rng.normal(size=(n_log, n_log)) + 1j * rng.normal(size=(n_log, n_log))
+        a_odd_np[q, :n_log, :n_log] = 0.5 * (a_m - a_m.conj().T)
+    # Enforce q <-> -q symmetry on Omega and valid so orbits close cleanly.
+    om_raw = 0.5 * (om_raw + om_raw[q_neg])
+    val_np = val_np & val_np[q_neg]
+    b_raw = -0.5 * wc0_np * om_raw.astype(np.complex128)
+
+    fallback = 2.0
+    z_probe = 1j * 1.25
+    valid_om = om_raw[val_np]
+    n_valid = int(np.count_nonzero(val_np))
+    om_min_raw = float(np.min(valid_om))
+    om_max_raw = float(np.max(valid_om))
+
+    # Resident GPU reference
+    om_dev = device_put_process_local(om_raw, face)
+    b_dev = device_put_process_local(b_raw, face)
+    val_dev = device_put_process_local(val_np, face)
+    wc0_dev = device_put_process_local(wc0_np, face)
+    if coarsen_tails:
+        (om_ref, b_ref, n_low_ref, n_high_ref,
+         omin_ref, omax_ref, anchor_ref) = _coarsen_gn_ppm_extreme_tails(
+            om_dev, b_dev, val_dev, wc0_dev, q_neg, jnp.float64(fallback),
+            tail_divisor=GN_PPM_EXTREME_TAIL_DIVISOR, xy_mesh=mesh,
+        )
+        om_ref_np = np.asarray(om_ref)
+        b_ref_np = np.asarray(b_ref)
+        assert int(n_low_ref) > 0 and int(n_high_ref) > 0, "fixture must trigger both low and high tails"
+    else:
+        om_ref_np = om_raw.copy()
+        b_ref_np = b_raw.copy()
+
+    if ordered:
+        a_dev = device_put_process_local(a_odd_np, face)
+        d_ref_np = np.asarray(_gn_ppm_odd_residue(a_dev, device_put_process_local(om_ref_np, face), jnp.complex128(z_probe)))
+        b_max_ref = float(np.max(np.abs(b_ref_np)))
+        d_max_ref = float(np.max(np.abs(d_ref_np)))
+        ratio_ref = d_max_ref / b_max_ref if b_max_ref > 0.0 else d_max_ref
+
+    # Host-staged QHostSpills with READ-ONLY buffers (simulating PJRT host literals)
+    om_host = collectives.spill_to_q_host(device_put_process_local(om_raw, face), delete=True)
+    b_host = collectives.spill_to_q_host(device_put_process_local(b_raw, face), delete=True)
+    val_host = collectives.spill_to_q_host(device_put_process_local(val_np, face), delete=True)
+    a_host = (
+        collectives.spill_to_q_host(device_put_process_local(a_odd_np, face), delete=True)
+        if ordered else None
+    )
+    for spill in (om_host, b_host, val_host, a_host):
+        if spill is None:
+            continue
+        for slot in spill.q_shards:
+            for buf in slot.values():
+                buf.setflags(write=False)
+
+    om_out_h, b_out_h, d_out_h, stats = finalize_host_staged_gn_ppm_fit(
+        om_host, b_host, val_host,
+        a_odd_host=a_host,
+        z_probe=z_probe,
+        fallback_omega=fallback,
+        n_valid=n_valid,
+        omega_min_raw=om_min_raw,
+        omega_max_raw=om_max_raw,
+        coarsen_extreme_tails=coarsen_tails,
+        ordered=ordered,
+        q_neg_index=q_neg,
+        xy_mesh=mesh,
+    )
+    om_got = np.asarray(collectives.restore_q_host_spill(om_out_h, consume=False))
+    b_got = np.asarray(collectives.restore_q_host_spill(b_out_h, consume=False))
+    assert float(np.max(np.abs(om_got - om_ref_np))) < 1e-14
+    b_rel = float(np.max(np.abs(b_got - b_ref_np))) / max(1.0, float(np.max(np.abs(b_ref_np))))
+    assert b_rel < 1e-14, f"B relative parity failed: {b_rel:.3e}"
+    if coarsen_tails:
+        assert stats["n_tail_low"] == int(n_low_ref)
+        assert stats["n_tail_high"] == int(n_high_ref)
+        assert abs(stats["tail_anchor_omega"] - float(anchor_ref)) < 1e-14
+    if ordered:
+        assert d_out_h is not None
+        assert collectives.q_host_spill_nbytes(a_host) == 0, "a_odd_host must be progressively released"
+        d_got = np.asarray(collectives.restore_q_host_spill(d_out_h, consume=False))
+        d_rel = float(np.max(np.abs(d_got - d_ref_np))) / max(1.0, float(np.max(np.abs(d_ref_np))))
+        assert d_rel < 1e-14, f"B_odd relative parity failed: {d_rel:.3e}"
+        assert abs(stats["odd_even_residue_ratio"] - ratio_ref) < 1e-14
+    else:
+        assert d_out_h is None
+
+
+@pytest.mark.parametrize("trs_allowed", [True, False])
+def test_w24h_3_deferred_qgrid_trs_policy_parity_p4(monkeypatch, trs_allowed):
+    """Verify defer_host_sync=True in QgridTrsPolicy matches sync identically with 0 device_get inside loop."""
+    from common.collectives import device_put_process_local
+    from gw.v_q_g_flat import q_wedge
+
+    mesh = _mesh4((2, 2))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    pair = _build_symmetric_crystal_pair(mesh, trs_allowed=trs_allowed, seed=24803 + int(trs_allowed))
+    fx = pair["ibz"]
+    tables, policy = q_wedge(
+        sym=fx["sym"], centroid_indices=fx["cidx"], meta=fx["meta"], context="test_defer"
+    )
+    q_full_idx = np.asarray(fx["sym"].q_irr_full_idx, dtype=np.int64)
+    q_irr_frac = tables["q_irr_frac"]
+    sym_perm, L_table = tables["sym_perm"], tables["L_table"]
+    nq = int(q_full_idx.shape[0])
+
+    # Add small non-covariant + anti-TRS noise so BOTH cov["max_rel"] > 0 and removed > 0!
+    rng = np.random.default_rng(24830 + int(trs_allowed))
+    V_np = np.asarray(fx["V_q"].values).copy()
+    V_np += 1e-3 * (rng.normal(size=V_np.shape) + 1j * rng.normal(size=V_np.shape))
+
+    n_self_neg = int(np.count_nonzero(policy.self_negative_q[q_full_idx]))
+    ops_budget = max(1, 64 // max(1, n_self_neg))
+
+    # 1. Synchronous baseline per-q
+    sync_proj = []
+    sync_rem = []
+    sync_cov = []
+    for q in range(nq):
+        w_q = device_put_process_local(V_np[q:q + 1], face)
+        c_q = policy.measure_covariance(
+            w_q, q_irr_frac=q_irr_frac[q:q + 1], q_irr_full_idx=q_full_idx[q:q + 1],
+            sym_mats_k=fx["sym"].sym_mats_k, sym_perm=sym_perm, L_table=L_table,
+            ops_budget=ops_budget,
+        )
+        sync_cov.append(c_q)
+        w_p, r_q = policy.project_fixed_q(w_q, q_full_idx[q:q + 1], donate=True)
+        sync_proj.append(np.asarray(w_p))
+        sync_rem.append(r_q)
+
+    # 2. Deferred path: spy on jax.device_get to PROVE zero host syncs inside the q loop!
+    orig_device_get = jax.device_get
+    sync_calls = [0]
+
+    def _counting_device_get(x):
+        sync_calls[0] += 1
+        return orig_device_get(x)
+
+    def_proj_devs = []
+    def_rem_devs = []
+    def_cov_pairs = []
+    monkeypatch.setattr(jax, "device_get", _counting_device_get)
+    try:
+        for q in range(nq):
+            w_q = device_put_process_local(V_np[q:q + 1], face)
+            c_dev, c_fin = policy.measure_covariance(
+                w_q, q_irr_frac=q_irr_frac[q:q + 1], q_irr_full_idx=q_full_idx[q:q + 1],
+                sym_mats_k=fx["sym"].sym_mats_k, sym_perm=sym_perm, L_table=L_table,
+                ops_budget=ops_budget, defer_host_sync=True,
+            )
+            def_cov_pairs.append((c_dev, c_fin))
+            w_p, r_dev = policy.project_fixed_q(
+                w_q, q_full_idx[q:q + 1], donate=True, defer_host_sync=True,
+            )
+            def_proj_devs.append(w_p)
+            def_rem_devs.append(r_dev)
+        assert sync_calls[0] == 0, f"defer_host_sync=True performed {sync_calls[0]} jax.device_get calls!"
+    finally:
+        monkeypatch.setattr(jax, "device_get", orig_device_get)
+
+    # Single batched device_get after the loop
+    cov_idxs = [i for i, (d, _) in enumerate(def_cov_pairs) if d is not None]
+    cov_devs = [def_cov_pairs[i][0] for i in cov_idxs]
+    rem_idxs = [i for i, r in enumerate(def_rem_devs) if r is not None]
+    rem_devs = [def_rem_devs[i] for i in rem_idxs]
+    cov_hosts, rem_hosts = jax.device_get((cov_devs, rem_devs))
+
+    cov_by_i = dict(zip(cov_idxs, cov_hosts))
+    rem_by_i = dict(zip(rem_idxs, rem_hosts))
+    for q in range(nq):
+        assert np.array_equal(np.asarray(def_proj_devs[q]), sync_proj[q])
+        got_rem = None if q not in rem_by_i else float(np.asarray(rem_by_i[q]))
+        if sync_rem[q] is None:
+            assert got_rem is None
+        else:
+            assert abs(got_rem - float(sync_rem[q])) < 1e-15
+        got_cov = def_cov_pairs[q][1](cov_by_i.get(q))
+        for k, v_ref in sync_cov[q].items():
+            v_got = got_cov[k]
+            if isinstance(v_ref, float) and np.isnan(v_ref):
+                assert np.isnan(v_got)
+            elif isinstance(v_ref, float):
+                assert abs(v_got - v_ref) < 1e-15, f"cov[{q}][{k}]: {v_got} vs {v_ref}"
+            else:
+                assert v_got == v_ref
+    # Verify non-TRIM rows produced c_dev is None (zero GPU work!)
+    assert any(d is None for d, _ in def_cov_pairs)
+
+
+@pytest.mark.parametrize("trs_allowed", [True, False])
+def test_w24h_4_fused_wgate_cpu_sigma_count_and_e2e_parity_p4(monkeypatch, trs_allowed):
+    """Verify fused W.gate (0 fallback calls on TRS IBZ, partial on broken-TRS),
+    CPU-only ppm_sigma counting/masking, and < 1e-12 E2E parity + IBZ==nosym invariance."""
+    from common import collectives
+    from ffi import fft as F
+    from gw import ppm_sigma, screening
+    from gw.gw_config import ComputeMode, ScreeningDiagrams
+    from gw.minimax_screening import build_static_quadrature
+    from gw.ppm_sigma import compute_sigma_c_ppm_omega_grid
+    from gw.screening import compute_screening_model
+    from lxkit import memory
+
+    mesh = _mesh4((2, 2))
+    monkeypatch.setattr(memory, "room", lambda **kw: 1 << 40)
+    pair = _build_symmetric_crystal_pair(mesh, trs_allowed=trs_allowed, seed=24804 + int(trs_allowed))
+    cfg = _make_gn_ppm_config(
+        fallback_omega=1.7, invalid_mode="static_limit", coarsen_extreme_tails=False,
+    )
+    omega_grid_ry = np.array([-0.3, 0.0, 0.4], dtype=np.float64)
+
+    # Spy on _q_conjugate_pair_stats_host_staged to verify fusion into _on_static_q!
+    orig_conj_fn = screening._q_conjugate_pair_stats_host_staged
+    conj_calls: list[list[int] | None] = []
+
+    def _spy_conj(W_host, W_template, kgrid, mesh_xy, *, q_indices=None):
+        conj_calls.append(None if q_indices is None else list(q_indices))
+        return orig_conj_fn(W_host, W_template, kgrid, mesh_xy, q_indices=q_indices)
+
+    monkeypatch.setattr(screening, "_q_conjugate_pair_stats_host_staged", _spy_conj)
+
+    # Spy on GPU _ppm_1q_invalid_counts / _ppm_1q_mask_live_fields to PROVE CPU path took over!
+    gpu_count_calls = [0]
+    gpu_mask_calls = [0]
+    orig_cnt = ppm_sigma._ppm_1q_invalid_counts
+    orig_msk = ppm_sigma._ppm_1q_mask_live_fields
+
+    def _spy_cnt(*a, **k):
+        gpu_count_calls[0] += 1
+        return orig_cnt(*a, **k)
+
+    def _spy_msk(*a, **k):
+        gpu_mask_calls[0] += 1
+        return orig_msk(*a, **k)
+
+    monkeypatch.setattr(ppm_sigma, "_ppm_1q_invalid_counts", _spy_cnt)
+    monkeypatch.setattr(ppm_sigma, "_ppm_1q_mask_live_fields", _spy_msk)
+
+    sig_hs_by_sym = {}
+    with F.xla_reference():
+        for sym_kind in ("ibz", "nosym"):
+            fx = pair[sym_kind]
+            wfns, meta, sym, V_q, cidx = fx["wfns"], fx["meta"], fx["sym"], fx["V_q"], fx["cidx"]
+            quad, e_ref = build_static_quadrature(
+                wfns, cfg.minimax_config, print_fn=lambda *a, **k: None,
+            )
+
+            W_res = compute_screening_model(
+                ComputeMode.GN_PPM, wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
+                centroid_indices=cidx, config=cfg, meta=meta, mesh_xy=mesh,
+                run_dir="/tmp", label="w24h_res", material_class="insulator",
+                _force_host_staged=False, print_fn=lambda *a, **k: None,
+            )
+            ppm_res = _fit_ppm_resident(W_res, V_q, cfg, meta, mesh, trs_allowed=trs_allowed)
+            sig_res_np = np.asarray(
+                compute_sigma_c_ppm_omega_grid(
+                    wfns, ppm_res, meta, mesh,
+                    ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
+                    ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
+                    omega_grid_ry=omega_grid_ry, consume_ppm=False,
+                    print_fn=lambda *a, **k: None,
+                ).sigma_c_kij.point(0)
+            )
+
+            conj_calls.clear()
+            gpu_count_calls[0] = 0
+            gpu_mask_calls[0] = 0
+            V_sp = dataclasses.replace(V_q, values=collectives.spill_to_q_host(V_q.values, delete=False))
+            W_hs = compute_screening_model(
+                ComputeMode.GN_PPM, wfns, V_sp, quad=quad, e_ref=e_ref, sym=sym,
+                centroid_indices=cidx, config=cfg, meta=meta, mesh_xy=mesh,
+                run_dir="/tmp", label="w24h_hs", material_class="insulator",
+                _force_host_staged=True, _force_dyson_tier=2,
+                _coarsen_extreme_tails=False,
+                release_v=True, release_w0=True, print_fn=lambda *a, **k: None,
+            )
+            if sym_kind == "ibz":
+                if trs_allowed:
+                    assert conj_calls == [], (
+                        f"TRS IBZ must fuse 100% of W.gate into _on_static_q, got fallback {conj_calls}"
+                    )
+                else:
+                    # Broken-TRS IBZ has TRIM rows fused (parent_mq == q) and non-TRIM deferred.
+                    assert len(conj_calls) == 1
+                    nq_ibz = int(np.asarray(sym.q_irr_full_idx).shape[0])
+                    assert 0 < len(conj_calls[0]) < nq_ibz
+
+            ppm_hs = W_hs["ppm_prefitted"]
+            # Mark QHostSpill buffers read-only to test defensive CPU masking too!
+            for sp in (ppm_hs.Omega_q, ppm_hs.B_q, ppm_hs.valid_mask_q, ppm_hs.B_odd_q):
+                if sp is not None:
+                    for sl in sp.q_shards:
+                        for buf in sl.values():
+                            buf.setflags(write=False)
+
+            sig_hs_np = np.asarray(
+                compute_sigma_c_ppm_omega_grid(
+                    wfns, ppm_hs, meta, mesh,
+                    ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
+                    ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
+                    omega_grid_ry=omega_grid_ry, consume_ppm=True,
+                    print_fn=lambda *a, **k: None,
+                ).sigma_c_kij.point(0)
+            )
+            assert gpu_count_calls[0] == 0, "host-staged ppm_sigma must count invalid modes on CPU"
+            assert gpu_mask_calls[0] == 0, "host-staged ppm_sigma must mask QHostSpill poles on CPU"
+            err_e2e = float(np.max(np.abs(sig_hs_np - sig_res_np)))
+            assert err_e2e < 1e-12, f"E2E host-staged vs resident parity ({sym_kind}, trs={trs_allowed}): {err_e2e:.3e}"
+            sig_hs_by_sym[sym_kind] = sig_hs_np
+
+    err_ibz = float(np.max(np.abs(sig_hs_by_sym["ibz"] - sig_hs_by_sym["nosym"])))
+    assert err_ibz < 1e-12, f"IBZ == nosym invariance failed (trs={trs_allowed}): {err_ibz:.3e}"
+
+
+def test_w24h_5_slice_1q_axis0_single_compile_and_ppm_sigma_guards_p4(monkeypatch):
+    """Verify M2 (_slice_1q_axis0 single compiled program on sharded tail_mask) and
+    L1 (ppm_sigma defensive sharding/slot/dtype guards on QHostSpill inputs)."""
+    from common import collectives
+    from common.collectives import device_put_process_local, device_put_process_local_cached
+    from ffi import fft as F
+    from gw import ppm_sigma
+    from gw.gw_config import ComputeMode, ScreeningDiagrams
+    from gw.minimax_screening import _slice_1q_axis0, build_static_quadrature
+    from gw.ppm_sigma import compute_sigma_c_ppm_omega_grid
+    from gw.screening import compute_screening_model
+    from lxkit import memory
+
+    mesh = _mesh4((2, 2))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep0 = NamedSharding(mesh, P())
+    monkeypatch.setattr(memory, "room", lambda **kw: 1 << 40)
+
+    # 1. M2: _slice_1q_axis0 preserves sharding and compiles exactly once across nq slices
+    rng = np.random.default_rng(24805)
+    nq = 6
+    mask_np = rng.random((nq, 12, 12)) > 0.7
+    mask_dev = device_put_process_local(mask_np, face)
+    _slice_1q_axis0.clear_cache()
+    for q in range(nq):
+        q_dev = device_put_process_local_cached(np.int32(q), rep0)
+        sl = _slice_1q_axis0(mask_dev, q_dev)
+        assert sl.sharding == mask_dev.sharding
+        assert np.array_equal(np.asarray(sl), mask_np[q:q + 1])
+        sl.delete()
+    assert _slice_1q_axis0._cache_size() == 1, (
+        f"_slice_1q_axis0 must compile once for all nq={nq}, got {_slice_1q_axis0._cache_size()}"
+    )
+    mask_dev.delete()
+
+    # 2. L1: ppm_sigma defensive guards (released slot -> RuntimeError, mismatched sharding ->
+    #    GPU fallback, and b_buf/d_buf complex128 normalization even when all modes are live).
+    pair = _build_symmetric_crystal_pair(mesh, trs_allowed=False, seed=24850)
+    fx = pair["ibz"]
+    wfns, meta, sym, V_q, cidx = fx["wfns"], fx["meta"], fx["sym"], fx["V_q"], fx["cidx"]
+    cfg = _make_gn_ppm_config(invalid_mode="static_limit", coarsen_extreme_tails=False)
+    omega_grid_ry = np.array([0.0], dtype=np.float64)
+
+    with F.xla_reference():
+        quad, e_ref = build_static_quadrature(
+            wfns, cfg.minimax_config, print_fn=lambda *a, **k: None,
+        )
+        W_res = compute_screening_model(
+            ComputeMode.GN_PPM, wfns, V_q, quad=quad, e_ref=e_ref, sym=sym,
+            centroid_indices=cidx, config=cfg, meta=meta, mesh_xy=mesh,
+            run_dir="/tmp", label="l1_res", material_class="insulator",
+            _force_host_staged=False, print_fn=lambda *a, **k: None,
+        )
+        ppm_res = _fit_ppm_resident(W_res, V_q, cfg, meta, mesh, trs_allowed=False)
+
+        # 2a. Released slot in Omega_q raises explicit RuntimeError in _cpu_count_disjoint
+        ppm_missing_om = dataclasses.replace(
+            ppm_res,
+            Wc0_q=None,
+            Omega_q=collectives.spill_to_q_host(ppm_res.Omega_q, delete=False),
+            B_q=collectives.spill_to_q_host(ppm_res.B_q, delete=False),
+            valid_mask_q=collectives.spill_to_q_host(ppm_res.valid_mask_q, delete=False),
+            B_odd_q=collectives.spill_to_q_host(ppm_res.B_odd_q, delete=False),
+            host_staged=True,
+        )
+        collectives.release_q_slice(ppm_missing_om.Omega_q, 0, 1)
+        with pytest.raises(RuntimeError, match="Omega_q QHostSpill slot q=0"):
+            compute_sigma_c_ppm_omega_grid(
+                wfns, ppm_missing_om, meta, mesh,
+                ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
+                ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
+                omega_grid_ry=omega_grid_ry, consume_ppm=True,
+                print_fn=lambda *a, **k: None,
+            )
+
+        # 2b. Released slot in B_q raises explicit RuntimeError in _cpu_mask_qhost
+        cfg_zero = _make_gn_ppm_config(invalid_mode="zero", coarsen_extreme_tails=False)
+        ppm_missing_b = dataclasses.replace(
+            ppm_res,
+            Wc0_q=None,
+            Omega_q=collectives.spill_to_q_host(ppm_res.Omega_q, delete=False),
+            B_q=collectives.spill_to_q_host(ppm_res.B_q, delete=False),
+            valid_mask_q=collectives.spill_to_q_host(ppm_res.valid_mask_q, delete=False),
+            B_odd_q=collectives.spill_to_q_host(ppm_res.B_odd_q, delete=False),
+            host_staged=True,
+        )
+        collectives.release_q_slice(ppm_missing_b.B_q, 0, 1)
+        with pytest.raises(RuntimeError, match="B_q QHostSpill slot q=0"):
+            compute_sigma_c_ppm_omega_grid(
+                wfns, ppm_missing_b, meta, mesh,
+                ppm_cfg=cfg_zero.ppm, sigma_cfg=cfg_zero.sigma, mpa_cfg=cfg_zero.mpa,
+                ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
+                omega_grid_ry=omega_grid_ry, consume_ppm=True,
+                print_fn=lambda *a, **k: None,
+            )
+
+        # 2c. Mismatched valid_mask_q sharding forces fallback to GPU counting & masking
+        gpu_cnt = [0]
+        gpu_msk = [0]
+        orig_cnt = ppm_sigma._ppm_1q_invalid_counts
+        orig_msk = ppm_sigma._ppm_1q_mask_live_fields
+        monkeypatch.setattr(ppm_sigma, "_ppm_1q_invalid_counts", lambda *a, **k: (gpu_cnt.__setitem__(0, gpu_cnt[0] + 1) or orig_cnt(*a, **k)))
+        monkeypatch.setattr(ppm_sigma, "_ppm_1q_mask_live_fields", lambda *a, **k: (gpu_msk.__setitem__(0, gpu_msk[0] + 1) or orig_msk(*a, **k)))
+        alt_sh = NamedSharding(mesh, P(None, "y", "x"))
+        val_alt = device_put_process_local(np.asarray(ppm_res.valid_mask_q), alt_sh)
+        ppm_mismatch = dataclasses.replace(
+            ppm_res,
+            Wc0_q=None,
+            Omega_q=collectives.spill_to_q_host(ppm_res.Omega_q, delete=False),
+            B_q=collectives.spill_to_q_host(ppm_res.B_q, delete=False),
+            valid_mask_q=collectives.spill_to_q_host(val_alt, delete=True),
+            B_odd_q=collectives.spill_to_q_host(ppm_res.B_odd_q, delete=False),
+            host_staged=True,
+        )
+        compute_sigma_c_ppm_omega_grid(
+            wfns, ppm_mismatch, meta, mesh,
+            ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
+            ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
+            omega_grid_ry=omega_grid_ry, consume_ppm=False,
+            print_fn=lambda *a, **k: None,
+        )
+        assert gpu_cnt[0] > 0 and gpu_msk[0] > 0, (
+            "mismatched valid_mask_q sharding must bypass CPU fast paths and fall back to GPU"
+        )
+        monkeypatch.setattr(ppm_sigma, "_ppm_1q_invalid_counts", orig_cnt)
+        monkeypatch.setattr(ppm_sigma, "_ppm_1q_mask_live_fields", orig_msk)
+
+        # 2d. All-live shards (not np.any(not_live)) still normalize B_q/B_odd_q to complex128!
+        om_all_live = np.full(ppm_res.Omega_q.shape, 1.5, dtype=np.float64)
+        b_c64 = np.asarray(ppm_res.B_q, dtype=np.complex64)
+        d_c64 = np.asarray(ppm_res.B_odd_q, dtype=np.complex64)
+        val_all_live = np.ones(ppm_res.Omega_q.shape, dtype=bool)
+        b_spill_c64 = collectives.spill_to_q_host(device_put_process_local(b_c64, face), delete=True)
+        d_spill_c64 = collectives.spill_to_q_host(device_put_process_local(d_c64, face), delete=True)
+        ppm_c64 = dataclasses.replace(
+            ppm_res,
+            Wc0_q=None,
+            Omega_q=collectives.spill_to_q_host(device_put_process_local(om_all_live, face), delete=True),
+            B_q=b_spill_c64,
+            valid_mask_q=collectives.spill_to_q_host(device_put_process_local(val_all_live, face), delete=True),
+            B_odd_q=d_spill_c64,
+            host_staged=True,
+        )
+        observed_dtypes: list[tuple[str, np.dtype]] = []
+        from gw.mpa import sigma as _mpa_sigma
+        orig_mps = _mpa_sigma.MemoryPoleSource
+
+        class _SpyMPS(orig_mps):
+            def __init__(self, om_h, b_h, d_h, *a, **k):
+                for tag, sp in (("B", b_h), ("D", d_h)):
+                    assert sp is not None and sp.dtype == np.dtype(np.complex128)
+                    for sl in sp.q_shards:
+                        assert sl is not None
+                        for buf in sl.values():
+                            observed_dtypes.append((tag, buf.dtype))
+                super().__init__(om_h, b_h, d_h, *a, **k)
+
+        monkeypatch.setattr(_mpa_sigma, "MemoryPoleSource", _SpyMPS)
+        compute_sigma_c_ppm_omega_grid(
+            wfns, ppm_c64, meta, mesh,
+            ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
+            ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
+            omega_grid_ry=omega_grid_ry, consume_ppm=True,
+            print_fn=lambda *a, **k: None,
+        )
+        assert len(observed_dtypes) > 0
+        assert all(dt == np.dtype(np.complex128) for _, dt in observed_dtypes)

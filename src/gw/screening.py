@@ -1080,7 +1080,18 @@ def _slice_or_unfold_q_host(op_host, q: int, *, on_wedge: bool, mesh_xy):
     return out
 
 
-def _q_conjugate_pair_stats_host_staged(W_host, W_template, kgrid, mesh_xy) -> tuple[float, float]:
+@jax.jit
+def _q_conj_pair_stats_1q(w_q, w_mq):
+    """Fused 1-q ``[max|W_q - conj(W_{-q})|, max|W_q|]`` in one XLA module."""
+    return jnp.stack([
+        jnp.max(jnp.abs(w_q - jnp.conj(w_mq))).astype(jnp.float64),
+        jnp.max(jnp.abs(w_q)).astype(jnp.float64),
+    ])
+
+
+def _q_conjugate_pair_stats_host_staged(
+    W_host, W_template, kgrid, mesh_xy, *, q_indices=None
+) -> tuple[float, float]:
     """1-q host-staged ``(max|W_q - conj(W_{-q})|, max|W_q|)`` peaking at ``<= 2 * M`` GPU."""
     from symmetry_maps import q_negation_index
     from symmetry_maps import unfold_isdf_operator
@@ -1088,19 +1099,19 @@ def _q_conjugate_pair_stats_host_staged(W_host, W_template, kgrid, mesh_xy) -> t
     nq = int(W_host.shape[0])
     if nq == 0:
         return 0.0, 0.0
+    qs = list(range(nq)) if q_indices is None else [int(q) for q in q_indices]
+    if not qs:
+        return 0.0, 0.0
     q_neg = np.asarray(q_negation_index(tuple(int(v) for v in kgrid)), dtype=np.int64)
     qn = q_neg[np.asarray(W_template.full_rows, dtype=np.int64)]
     whole = W_template.is_whole_zone()
-    dev = 0.0
-    scale = 0.0
-    for q in range(nq):
+    stats_dev = []
+    for q in qs:
         w_q = collectives.slice_host_spill(W_host, q, q + 1)
-        scale_q = float(jax.device_get(jnp.max(jnp.abs(w_q))))
-        scale = float(np.maximum(scale, scale_q))
         if whole:
             mq = int(qn[q])
             w_mq = w_q if mq == q else collectives.slice_host_spill(W_host, mq, mq + 1)
-            dev_q = float(jax.device_get(jnp.max(jnp.abs(w_q - jnp.conj(w_mq)))))
+            stats_dev.append(_q_conj_pair_stats_1q(w_q, w_mq))
             if w_mq is not w_q and isinstance(w_mq, jax.Array) and not w_mq.is_deleted():
                 w_mq.delete()
         else:
@@ -1119,14 +1130,19 @@ def _q_conjugate_pair_stats_host_staged(W_host, W_template, kgrid, mesh_xy) -> t
                 n_sym_spatial=int(W_template.n_sym_spatial),
                 trs_rule=W_template.trs_rule,
             )
-            dev_q = float(jax.device_get(jnp.max(jnp.abs(w_q - jnp.conj(w_mq)))))
+            stats_dev.append(_q_conj_pair_stats_1q(w_q, w_mq))
             if isinstance(w_mq, jax.Array) and not w_mq.is_deleted():
                 w_mq.delete()
             if w_par is not w_q and isinstance(w_par, jax.Array) and not w_par.is_deleted():
                 w_par.delete()
-        dev = float(np.maximum(dev, dev_q))
         if isinstance(w_q, jax.Array) and not w_q.is_deleted():
             w_q.delete()
+    dev = 0.0
+    scale = 0.0
+    for st in jax.device_get(stats_dev):
+        st_arr = np.asarray(st, dtype=np.float64)
+        dev = float(np.maximum(dev, float(st_arr[0])))
+        scale = float(np.maximum(scale, float(st_arr[1])))
     return dev, scale
 
 
@@ -1202,7 +1218,7 @@ def _compute_static_w_host_staged(
     from common import sanity
     from ffi import _services
     _services.ensure_on_path()
-    from symmetry_maps import QirrOperator
+    from symmetry_maps import QirrOperator, q_negation_index, unfold_isdf_operator
     from .ppm_pipeline import release_cusolvermp_workspace
     from .v_q_g_flat import q_wedge
     from .w_isdf import compute_chi0, precompile_chi0, solve_w
@@ -1343,38 +1359,99 @@ def _compute_static_w_host_staged(
                 del chi0_q_solve
                 W0_host = collectives.allocate_q_host_spill(chi0_host.shape, np.complex128, nat)
                 fchiw_slices: list = []
-                W0_gamma_box: list = [None]
-                cov_reports: list = []
-                removed_vals: list[float] = []
+                cov_deferred: list = []
+                removed_dev_vals: list = []
+                finite_dev_list: list = []
+                conj_dev_list: list = []
+                deferred_conj_qs: list[int] = []
+                herm0_dev_box: list = [None]
+                do_sanity = sanity.sanity_enabled()
+                q_neg_full = np.asarray(
+                    q_negation_index(tuple(int(v) for v in meta.kgrid)), dtype=np.int64
+                )
                 if use_ibz_w:
                     tables, policy = wedge
-                    q_irr_frac, full_to_irr_idx = tables["q_irr_frac"], tables["irr_idx"]
+                    q_irr_frac = tables["q_irr_frac"]
                     sym_perm, L_table = tables["sym_perm"], tables["L_table"]
-                    unfold_sym, n_sym_spatial = tables["sym_idx"], tables["n_sym_spatial"]
+                    n_sym_spatial = tables["n_sym_spatial"]
                     q_full_idx_arr = np.asarray(jax.device_get(sym.q_irr_full_idx), dtype=np.int64)
+                    n_self_neg = int(np.count_nonzero(policy.self_negative_q[q_full_idx_arr]))
+                    cov_ops_budget = max(1, 64 // max(1, n_self_neg))
+                    full_rows_s = np.asarray(tables["full_rows"], dtype=np.int64)
+                    irr_idx_s = np.asarray(tables["irr_idx"], dtype=np.int64)
+                    sym_idx_s = np.asarray(tables["sym_idx"], dtype=np.int64)
+                    identity_sym0 = (
+                        np.array_equal(
+                            np.asarray(sym_perm)[0],
+                            np.arange(int(chi0_host.shape[-1])),
+                        )
+                        and not np.any(np.asarray(L_table)[0])
+                    )
                 else:
                     tables = policy = None
                     q_full_idx_arr = None
+                    cov_ops_budget = 64
+                    full_rows_s = irr_idx_s = sym_idx_s = None
+                    identity_sym0 = False
 
                 def _on_static_q(q: int, W_c: jax.Array):
                     if lr is not None:
                         fchiw_slices.append(lr_channels.fchiw_slice(lr, q, W_c))
                     if use_ibz_w:
-                        cov_q = policy.measure_covariance(
+                        cov_dev_q, cov_fin_q = policy.measure_covariance(
                             W_c, q_irr_frac=q_irr_frac[q:q + 1],
                             q_irr_full_idx=q_full_idx_arr[q:q + 1],
                             sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
-                            L_table=L_table)
-                        cov_reports.append(cov_q)
-                        W_c, rem_q = policy.project_fixed_q(
-                            W_c, q_full_idx_arr[q:q + 1], donate=True)
-                        if rem_q is not None:
-                            removed_vals.append(float(rem_q))
-                    sanity.check_finite(f"{_w}[q={q}]", W_c, print_fn=print_fn)
-                    if q == 0:
-                        sanity.check_hermitian(
-                            f"{_w}[q=0]", W_c[0], rtol=1e-6, print_fn=print_fn)
-                        W0_gamma_box[0] = collectives.spill_to_host(jnp.copy(W_c))
+                            L_table=L_table,
+                            ops_budget=cov_ops_budget,
+                            defer_host_sync=True)
+                        cov_deferred.append((cov_dev_q, cov_fin_q))
+                        W_c, rem_dev_q = policy.project_fixed_q(
+                            W_c, q_full_idx_arr[q:q + 1], donate=True,
+                            defer_host_sync=True)
+                        if rem_dev_q is not None:
+                            removed_dev_vals.append(rem_dev_q)
+                    if do_sanity:
+                        finite_dev_list.append((
+                            q, int(W_c.size),
+                            sanity.finite_stats_program(
+                                W_c.shape, W_c.dtype, getattr(W_c, "sharding", None)
+                            )(W_c),
+                        ))
+                        if q == 0:
+                            w0_2d = W_c[0]
+                            herm0_dev_box[0] = sanity._herm_stats(w0_2d)
+                            if isinstance(w0_2d, jax.Array) and not w0_2d.is_deleted():
+                                w0_2d.delete()
+                        if use_ibz_w:
+                            mq_full = int(q_neg_full[int(full_rows_s[q])])
+                            parent_mq = int(irr_idx_s[mq_full])
+                            if parent_mq == q:
+                                sym_mq = int(sym_idx_s[mq_full])
+                                if sym_mq == 0 and identity_sym0:
+                                    w_mq = W_c
+                                else:
+                                    w_mq = unfold_isdf_operator(
+                                        W_c,
+                                        irr_idx=np.asarray([0], dtype=np.int32),
+                                        sym_idx=np.asarray([sym_mq], dtype=np.int32),
+                                        sym_perm=sym_perm,
+                                        L_table=L_table,
+                                        q_irr_frac=np.asarray(q_irr_frac, dtype=np.float64)[q:q + 1],
+                                        mesh_xy=mesh_xy,
+                                        n_sym_spatial=int(n_sym_spatial),
+                                        trs_rule="conj",
+                                    )
+                                conj_dev_list.append(_q_conj_pair_stats_1q(W_c, w_mq))
+                                if w_mq is not W_c and isinstance(w_mq, jax.Array) and not w_mq.is_deleted():
+                                    w_mq.delete()
+                            else:
+                                deferred_conj_qs.append(q)
+                        else:
+                            if int(q_neg_full[q]) == q:
+                                conj_dev_list.append(_q_conj_pair_stats_1q(W_c, W_c))
+                            else:
+                                deferred_conj_qs.append(q)
                     return W_c
 
                 with timing.section(
@@ -1387,6 +1464,27 @@ def _compute_static_w_host_staged(
                         distrib_la_batched_route=batched_route,
                         on_q_solved=_on_static_q, out_host=W0_host,
                         release_chi=True, write_output=True, host_staged_tier=2)
+
+                # ONE batched host sync for all deferred per-q scalars.
+                _cov_s_idxs = [i for i, (d, _) in enumerate(cov_deferred) if d is not None]
+                _cov_s_devs = [cov_deferred[i][0] for i in _cov_s_idxs]
+                _fin_s_devs = [st for _, _, st in finite_dev_list]
+                (_cov_s_host, _rem_s_host, _fin_s_host,
+                 _conj_s_host, _herm0_host) = jax.device_get((
+                    _cov_s_devs, removed_dev_vals, _fin_s_devs,
+                    conj_dev_list, herm0_dev_box[0],
+                ))
+                if do_sanity:
+                    for (q_i, size_q, _), st_host in zip(finite_dev_list, _fin_s_host):
+                        n_bad, n_nan, max_abs = (float(v) for v in np.asarray(st_host))
+                        sanity.report_finite_stats(
+                            f"{_w}[q={q_i}]",
+                            (int(n_bad), int(n_nan), max_abs, int(size_q)),
+                            print_fn=print_fn)
+                    if _herm0_host is not None:
+                        h_dev, h_scale = (float(v) for v in np.asarray(_herm0_host))
+                        sanity.report_hermitian_residual(
+                            f"{_w}[q=0]", h_dev, h_scale, rtol=1e-6, print_fn=print_fn)
                 if lr is not None:
                     with timing.section("W.lr_channels"):
                         lr_channels.finish_from_fchiw(lr, fchiw_slices)
@@ -1396,6 +1494,12 @@ def _compute_static_w_host_staged(
                         fchiw_slices.clear()
                 if use_ibz_w:
                     with timing.section("W.wedge_tables"):
+                        _cov_s_by_i = dict(zip(_cov_s_idxs, _cov_s_host))
+                        cov_reports = [
+                            fin(_cov_s_by_i.get(i))
+                            for i, (_, fin) in enumerate(cov_deferred)
+                        ]
+                        removed_vals = [float(np.asarray(v)) for v in _rem_s_host]
                         cov_merged = _merge_covariance_reports(cov_reports)
                         removed_merged = max(removed_vals) if removed_vals else None
                         if jax.process_index() == 0 and cov_merged is not None:
@@ -1405,12 +1509,29 @@ def _compute_static_w_host_staged(
                 else:
                     W0_op_host = QirrOperator.whole_zone(W0_host)
                 with timing.section("W.gate"):
-                    if sanity.sanity_enabled():
-                        dev, scale = _q_conjugate_pair_stats_host_staged(
-                            W0_host, W0_op_host, tuple(meta.kgrid), mesh_xy)
+                    if do_sanity:
+                        dev = 0.0
+                        scale = 0.0
+                        for st in _conj_s_host:
+                            st_arr = np.asarray(st, dtype=np.float64)
+                            dev = float(np.maximum(dev, float(st_arr[0])))
+                            scale = float(np.maximum(scale, float(st_arr[1])))
+                        if deferred_conj_qs:
+                            dev_rem, scale_rem = _q_conjugate_pair_stats_host_staged(
+                                W0_host, W0_op_host, tuple(meta.kgrid), mesh_xy,
+                                q_indices=deferred_conj_qs)
+                            dev = float(np.maximum(dev, dev_rem))
+                            scale = float(np.maximum(scale, scale_rem))
                         sanity.report_q_conjugate_residual(
                             f"{_w}[all q]", dev, scale, rtol=1e-5, print_fn=print_fn)
-                W0_gamma = W0_gamma_box[0]
+                W0_gamma = (
+                    collectives.HostSpill(
+                        shape=(1, *W0_host.shape[1:]),
+                        sharding=W0_host.sharding,
+                        shards=list(W0_host.q_shards[0].items()),
+                    )
+                    if W0_host.q_shards and W0_host.q_shards[0] is not None else None
+                )
 
             if use_ibz_w:
                 from .restart_q_storage import deposit_pre_unfold
@@ -1686,14 +1807,23 @@ def compute_screening_host_staged(
                 np.asarray(W0_op_host.star_sizes(), dtype=np.int64)
                 if on_wedge_fit else np.ones(nq_probe, dtype=np.int64)
             )
+            stars_dev_list = [
+                collectives.device_put_process_local_cached(
+                    np.asarray([stars_np[i]], dtype=np.int64), rep0
+                )
+                for i in range(nq_probe)
+            ]
 
             if use_ibz_probe:
                 tables_p, policy_p = wedge_probe
                 q_irr_frac_p = tables_p["q_irr_frac"]
                 sym_perm_p, L_table_p = tables_p["sym_perm"], tables_p["L_table"]
                 q_full_idx_p = np.asarray(jax.device_get(sym.q_irr_full_idx), dtype=np.int64)
+                n_self_neg_p = int(np.count_nonzero(policy_p.self_negative_q[q_full_idx_p]))
+                cov_ops_budget_p = max(1, 64 // max(1, n_self_neg_p))
             else:
                 tables_p = policy_p = q_full_idx_p = None
+                cov_ops_budget_p = 64
 
             # Resolve V_probe_spill BEFORE _on_probe_q so whole-zone V_q restricted to
             # an IBZ wedge slices full_rows[q] (never raw q) in both Dyson and W - V!
@@ -1717,6 +1847,7 @@ def compute_screening_host_staged(
                 and (on_wedge_fit or W0_op_host.is_whole_zone())
                 and int(W0_op_host.values.shape[0]) == nq_probe
             )
+            prefetch_w0 = (not disk_w0_active) and (on_wedge_fit or W0_op_host.is_whole_zone())
 
             t_fit_start = _t.perf_counter()
             n_good_tot = 0.0
@@ -1727,9 +1858,15 @@ def compute_screening_host_staged(
             anti_num_max = 0.0
             anti_den_max = 0.0
             W_probe_gamma_box: list = [None]
-            cov_probe_reports: list = []
-            removed_probe_vals: list[float] = []
+            cov_probe_deferred: list = []
+            removed_probe_dev: list = []
+            finite_probe_dev: list = []
+            fit_scalars_dev: list = []
+            anti_stats_dev: list = []
+            herm_probe0_dev: list = [None]
+            do_sanity_probe = sanity.sanity_enabled()
             disk_w0_io_box: list = [None]
+            probe_writer_box: list = [None]
 
             def _read_w0_q(q: int):
                 if disk_w0_active:
@@ -1769,76 +1906,105 @@ def compute_screening_host_staged(
                 return _slice_or_unfold_q_host(W0_op_host, q, on_wedge=on_wedge_fit, mesh_xy=mesh_xy)
 
             def _on_probe_q(q: int, W_probe_q: jax.Array):
-                nonlocal n_good_tot, n_modes_tot, omega_min_raw, omega_max_raw
-                nonlocal pair_rel_min, anti_num_max, anti_den_max
+                W0_q = None
+                V_c = None
+                try:
+                    if use_ibz_probe and not ordered:
+                        cov_dev_q, cov_fin_q = policy_p.measure_covariance(
+                            W_probe_q, q_irr_frac=q_irr_frac_p[q:q + 1],
+                            q_irr_full_idx=q_full_idx_p[q:q + 1],
+                            sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm_p,
+                            L_table=L_table_p,
+                            ops_budget=cov_ops_budget_p,
+                            defer_host_sync=True)
+                        cov_probe_deferred.append((cov_dev_q, cov_fin_q))
+                        W_probe_q, rem_dev_q = policy_p.project_fixed_q(
+                            W_probe_q, q_full_idx_p[q:q + 1], donate=True,
+                            defer_host_sync=True)
+                        if rem_dev_q is not None:
+                            removed_probe_dev.append(rem_dev_q)
 
-                if use_ibz_probe and not ordered:
-                    cov_q = policy_p.measure_covariance(
-                        W_probe_q, q_irr_frac=q_irr_frac_p[q:q + 1],
-                        q_irr_full_idx=q_full_idx_p[q:q + 1],
-                        sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm_p,
-                        L_table=L_table_p)
-                    cov_probe_reports.append(cov_q)
-                    W_probe_q, rem_q = policy_p.project_fixed_q(
-                        W_probe_q, q_full_idx_p[q:q + 1], donate=True)
-                    if rem_q is not None:
-                        removed_probe_vals.append(float(rem_q))
+                    if q == 0:
+                        if on_imag and do_sanity_probe:
+                            w0_2d = W_probe_q[0]
+                            herm_probe0_dev[0] = sanity._herm_stats(w0_2d)
+                            if isinstance(w0_2d, jax.Array) and not w0_2d.is_deleted():
+                                w0_2d.delete()
+                        W_probe_gamma_box[0] = collectives.spill_to_host(jnp.copy(W_probe_q))
 
-                sanity.check_finite(f"{_w}[q={q}]", W_probe_q, print_fn=print_fn)
-                if q == 0:
-                    if on_imag:
-                        if trs_allowed:
-                            sanity.check_hermitian(
-                                f"{_w}[q=0]", W_probe_q[0], rtol=1e-6, print_fn=print_fn)
-                        else:
-                            sanity.check_hermitian(
-                                f"{_w}[q=0]", W_probe_q[0], rtol=1e-6, print_fn=print_fn,
-                                measurement=True, cause=_TR_ODD_W_HERMITICITY_CAUSE)
-                    W_probe_gamma_box[0] = collectives.spill_to_host(jnp.copy(W_probe_q))
-
-                with timing.section("gn_ppm.fit"):
-                    if ordered:
-                        num_q, den_q = (float(v) for v in jax.device_get(
-                            _probe_antihermitian_1q_stats(W_probe_q)))
-                        anti_num_max = max(anti_num_max, num_q)
-                        anti_den_max = max(anti_den_max, den_q)
-
-                    W0_q = _read_w0_q(q)
+                    # Start async H2D for W0_q (1M) and V_c (1M) AFTER covariance,
+                    # fixed-q projection, and q==0 spill so peak stays <= 3M everywhere,
+                    # while still hiding H2D behind finite and anti-Hermitian checks.
+                    if prefetch_w0:
+                        W0_q = collectives.slice_host_spill(W0_op_host.values, q, q + 1)
                     if V_probe_spill is not None:
                         V_c = collectives.slice_host_spill(V_probe_spill, q, q + 1)
-                    else:
-                        V_c = _slice_or_unfold_q_host(
-                            V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
-                    star_q_dev = collectives.device_put_process_local(
-                        np.asarray([stars_np[q]], dtype=np.int64), rep0)
-                    (o_q, b_q, g_q, anti_q, ng_q, nm_q,
-                     omin_q, omax_q, rmin_q) = _gn_ppm_fit_1q_from_w(
-                        W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, star_q_dev,
-                        n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
-                    )
+
+                    if do_sanity_probe:
+                        finite_probe_dev.append((
+                            q, int(W_probe_q.size),
+                            sanity.finite_stats_program(
+                                W_probe_q.shape, W_probe_q.dtype,
+                                getattr(W_probe_q, "sharding", None),
+                            )(W_probe_q),
+                        ))
+
+                    with timing.section("gn_ppm.fit"):
+                        if ordered:
+                            anti_stats_dev.append(_probe_antihermitian_1q_stats(W_probe_q))
+
+                        if W0_q is None:
+                            W0_q = _read_w0_q(q)
+                        if V_c is None:
+                            V_c = _slice_or_unfold_q_host(
+                                V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
+                        (o_q, b_q, g_q, anti_q, ng_q, nm_q,
+                         omin_q, omax_q, rmin_q) = _gn_ppm_fit_1q_from_w(
+                            W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
+                            n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
+                        )
+                        W0_q = None
+                        if isinstance(V_c, jax.Array) and not V_c.is_deleted():
+                            V_c.delete()
+                        V_c = None
+
+                        if can_release_v_per_q:
+                            collectives.release_q_slice(V_op_host.values, q, q + 1)
+                        if can_release_w0_per_q:
+                            collectives.release_q_slice(W0_op_host.values, q, q + 1)
+
+                        fit_scalars_dev.append((ng_q, nm_q, omin_q, omax_q, rmin_q))
+
+                        writer = probe_writer_box[0]
+                        if writer is not None:
+                            # For ordered=True, write anti_q synchronously first so the
+                            # async overlap set stays (o_q, b_q, g_q) <= 1.5625*M
+                            # (<= 3.5625*M beside next q's V+chi H2D < 4M).
+                            if ordered and anti_q is not None:
+                                writer.submit(
+                                    a_odd_host, q, anti_q,
+                                    delete=True, overlap=False, flush_prior=False)
+                            writer.submit(
+                                Omega_host, q, o_q,
+                                delete=True, overlap=True, flush_prior=False)
+                            writer.submit(
+                                B_host, q, b_q,
+                                delete=True, overlap=True, flush_prior=False)
+                            writer.submit(
+                                valid_host, q, g_q,
+                                delete=True, overlap=True, flush_prior=False)
+                        else:
+                            collectives.write_q_host_slice(Omega_host, q, o_q, delete=True)
+                            collectives.write_q_host_slice(B_host, q, b_q, delete=True)
+                            collectives.write_q_host_slice(valid_host, q, g_q, delete=True)
+                            if ordered and anti_q is not None:
+                                collectives.write_q_host_slice(a_odd_host, q, anti_q, delete=True)
+                except BaseException:
+                    if isinstance(W0_q, jax.Array) and not W0_q.is_deleted():
+                        W0_q.delete()
                     if isinstance(V_c, jax.Array) and not V_c.is_deleted():
                         V_c.delete()
-                    del V_c, W0_q
-
-                    ng_f, nm_f, omin_f, omax_f, rmin_f = (
-                        float(v) for v in jax.device_get((ng_q, nm_q, omin_q, omax_q, rmin_q))
-                    )
-                    n_good_tot += ng_f
-                    n_modes_tot += nm_f
-                    omega_min_raw = min(omega_min_raw, omin_f)
-                    omega_max_raw = max(omega_max_raw, omax_f)
-                    pair_rel_min = min(pair_rel_min, rmin_f)
-
-                    collectives.write_q_host_slice(Omega_host, q, o_q, delete=True)
-                    collectives.write_q_host_slice(B_host, q, b_q, delete=True)
-                    collectives.write_q_host_slice(valid_host, q, g_q, delete=True)
-                    if ordered and anti_q is not None:
-                        collectives.write_q_host_slice(a_odd_host, q, anti_q, delete=True)
-
-                    if can_release_v_per_q:
-                        collectives.release_q_slice(V_op_host.values, q, q + 1)
-                    if can_release_w0_per_q:
-                        collectives.release_q_slice(W0_op_host.values, q, q + 1)
+                    raise
                 return None
 
             batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
@@ -1854,6 +2020,8 @@ def compute_screening_host_staged(
                     from file_io.slab_io import SlabIO
                     disk_w0_io_box[0] = _w0_stack.enter_context(
                         SlabIO(disk_w0_path, mode="r", mesh=mesh_xy))
+                _probe_writer = _w0_stack.enter_context(collectives.AsyncQHostWriter())
+                probe_writer_box[0] = _probe_writer
                 # Solve 1-q probe Dyson fused with 1-q raw GN/HL-PPM fit.
                 if V_probe_spill is not None:
                     with timing.section(
@@ -1867,7 +2035,8 @@ def compute_screening_host_staged(
                             on_q_solved=_on_probe_q,
                             release_chi=(host_plan.dyson_tier == 2),
                             write_output=False,
-                            host_staged_tier=host_plan.dyson_tier)
+                            host_staged_tier=host_plan.dyson_tier,
+                            async_writer=_probe_writer)
                 else:
                     # HL-PPM on full BZ when V_q is held on a reduced IBZ wedge:
                     # unfold 1-q of V_q_host per iteration and solve 1-q Dyson + fit.
@@ -1876,6 +2045,10 @@ def compute_screening_host_staged(
                             label=f"{_w} fused 1-q full-BZ Dyson + {model_label} fit "
                                   f"({nq_probe} q, mu={_mu})"):
                         for q in range(nq_probe):
+                            if not V_op_host.is_whole_zone():
+                                # Drain q-1 async D2H before unfold_isdf_operator so
+                                # (o_q, b_q, g_q) never overlaps the unfold transient.
+                                _probe_writer.flush()
                             V_q_1 = _slice_or_unfold_q_host(
                                 V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
                             if host_plan.dyson_tier == 2:
@@ -1883,6 +2056,7 @@ def compute_screening_host_staged(
                                 collectives.release_q_slice(chi_probe_in, q, q + 1)
                             else:
                                 chi_q_1 = jnp.copy(chi_probe_in[q:q + 1])
+                            _probe_writer.flush()
                             W_probe_1 = solve_w(
                                 V_q_1, chi_q_1, meta, mesh_xy,
                                 dyson_solver=config.backend.w_dyson_solver,
@@ -1894,11 +2068,54 @@ def compute_screening_host_staged(
                             _on_probe_q(q, W_probe_1)
                             if isinstance(W_probe_1, jax.Array) and not W_probe_1.is_deleted():
                                 W_probe_1.delete()
+                        _probe_writer.flush()
                         if isinstance(chi_probe_in, jax.Array) and not chi_probe_in.is_deleted():
                             chi_probe_in.delete()
+                probe_writer_box[0] = None
                 disk_w0_io_box[0] = None
 
+            # ONE batched host sync for ALL deferred probe-loop scalars.
+            _cov_p_idxs = [i for i, (d, _) in enumerate(cov_probe_deferred) if d is not None]
+            _cov_p_devs = [cov_probe_deferred[i][0] for i in _cov_p_idxs]
+            _fin_p_devs = [st for _, _, st in finite_probe_dev]
+            (_fit_host, _anti_host, _cov_p_host, _rem_p_host,
+             _fin_p_host, _herm_p0_host) = jax.device_get((
+                fit_scalars_dev, anti_stats_dev, _cov_p_devs, removed_probe_dev,
+                _fin_p_devs, herm_probe0_dev[0],
+            ))
+            for ng_v, nm_v, omin_v, omax_v, rmin_v in _fit_host:
+                n_good_tot += float(ng_v)
+                n_modes_tot += float(nm_v)
+                omega_min_raw = min(omega_min_raw, float(omin_v))
+                omega_max_raw = max(omega_max_raw, float(omax_v))
+                pair_rel_min = min(pair_rel_min, float(rmin_v))
+            for num_v, den_v in _anti_host:
+                anti_num_max = max(anti_num_max, float(num_v))
+                anti_den_max = max(anti_den_max, float(den_v))
+            if do_sanity_probe:
+                for (q_i, size_q, _), st_host in zip(finite_probe_dev, _fin_p_host):
+                    n_bad, n_nan, max_abs = (float(v) for v in np.asarray(st_host))
+                    sanity.report_finite_stats(
+                        f"{_w}[q={q_i}]",
+                        (int(n_bad), int(n_nan), max_abs, int(size_q)),
+                        print_fn=print_fn)
+                if _herm_p0_host is not None:
+                    h_dev, h_scale = (float(v) for v in np.asarray(_herm_p0_host))
+                    if trs_allowed:
+                        sanity.report_hermitian_residual(
+                            f"{_w}[q=0]", h_dev, h_scale, rtol=1e-6, print_fn=print_fn)
+                    else:
+                        sanity.report_hermitian_residual(
+                            f"{_w}[q=0]", h_dev, h_scale, rtol=1e-6, print_fn=print_fn,
+                            measurement=True, cause=_TR_ODD_W_HERMITICITY_CAUSE)
+
             if use_ibz_probe and not ordered and jax.process_index() == 0:
+                _cov_p_by_i = dict(zip(_cov_p_idxs, _cov_p_host))
+                cov_probe_reports = [
+                    fin(_cov_p_by_i.get(i))
+                    for i, (_, fin) in enumerate(cov_probe_deferred)
+                ]
+                removed_probe_vals = [float(np.asarray(v)) for v in _rem_p_host]
                 cov_p = _merge_covariance_reports(cov_probe_reports)
                 rem_p = max(removed_probe_vals) if removed_probe_vals else None
                 if cov_p is not None:

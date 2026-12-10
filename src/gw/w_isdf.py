@@ -1997,8 +1997,10 @@ def _solve_local_host_staged(
     out_host=None,
     release_chi: bool = False,
     write_output: bool = True,
+    async_writer=None,
 ):
     """1-q host-staged local Dyson solver (Tier 1 in-place GPU or Tier 2 host-to-host)."""
+    import contextlib
     from common import collectives
 
     nb = int(V_flat.shape[0])
@@ -2014,61 +2016,81 @@ def _solve_local_host_staged(
             (collectives.allocate_q_host_spill(tuple(int(s) for s in V_flat.shape), np.complex128, nat)
              if write_output else None)
         )
-        for q0 in range(nb):
-            V_c = _slice_q_operand(V_flat, q0, 1, mesh_xy)
-            chi_c = collectives.slice_host_spill(chi_flat, q0, q0 + 1)
-            if release_chi and isinstance(chi_flat, collectives.QHostSpill):
-                collectives.release_q_slice(chi_flat, q0, q0 + 1)
-            W_c = solve_1q(V_c, chi_c, pref)
-            if v_is_spill and isinstance(V_c, jax.Array) and not V_c.is_deleted():
-                V_c.delete()
-            del V_c, chi_c
-            if on_q_solved is not None:
-                res = on_q_solved(q0, W_c)
-                if res is not None:
-                    if res is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                        W_c.delete()
-                    W_c = res
-            if write_output and out_spill is not None:
-                collectives.write_q_host_slice(out_spill, q0, W_c, delete=True)
-            else:
-                if isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                    W_c.delete()
-            del W_c
+        writer_cm = (
+            contextlib.nullcontext(async_writer) if async_writer is not None
+            else collectives.AsyncQHostWriter()
+        )
+        with writer_cm as writer:
+            try:
+                for q0 in range(nb):
+                    V_c = _slice_q_operand(V_flat, q0, 1, mesh_xy)
+                    chi_c = collectives.slice_host_spill(chi_flat, q0, q0 + 1)
+                    if release_chi and isinstance(chi_flat, collectives.QHostSpill):
+                        collectives.release_q_slice(chi_flat, q0, q0 + 1)
+                    writer.flush()
+                    W_c = solve_1q(V_c, chi_c, pref)
+                    if v_is_spill and isinstance(V_c, jax.Array) and not V_c.is_deleted():
+                        V_c.delete()
+                    del V_c, chi_c
+                    if on_q_solved is not None:
+                        res = on_q_solved(q0, W_c)
+                        if res is not None:
+                            if res is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                                W_c.delete()
+                            W_c = res
+                    if write_output and out_spill is not None:
+                        writer.submit(out_spill, q0, W_c, delete=True, overlap=True)
+                    else:
+                        if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                            W_c.delete()
+                    del W_c
+                writer.flush()
+            except BaseException:
+                writer.discard()
+                raise
         return out_spill
 
     # Tier 1: chi_flat lives on device and is updated 1-q in place (or consumed if write_output=False).
     read_1q = _chunk_read_1q_fn(mesh_xy)
     write_1q = _chunk_write_1q_fn(mesh_xy)
     W_acc = chi_flat
-    for q0 in range(nb):
-        q0_i = device_put_process_local_cached(np.int32(q0), rep0)
-        V_c = _slice_q_operand(V_flat, q0, 1, mesh_xy)
-        chi_c = read_1q(W_acc, q0_i)
-        W_c = solve_1q(V_c, chi_c, pref)
-        if v_is_spill and isinstance(V_c, jax.Array) and not V_c.is_deleted():
-            V_c.delete()
-        del V_c, chi_c
-        if on_q_solved is not None:
-            res = on_q_solved(q0, W_c)
-            if write_output:
-                W_to_write = W_c if res is None else res
-                if W_to_write is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                    W_c.delete()
-                W_acc = write_1q(W_acc, W_to_write, q0_i)
-                if isinstance(W_to_write, jax.Array) and not W_to_write.is_deleted():
-                    W_to_write.delete()
+    try:
+        for q0 in range(nb):
+            q0_i = device_put_process_local_cached(np.int32(q0), rep0)
+            V_c = _slice_q_operand(V_flat, q0, 1, mesh_xy)
+            if async_writer is not None:
+                async_writer.flush()
+            chi_c = read_1q(W_acc, q0_i)
+            W_c = solve_1q(V_c, chi_c, pref)
+            if v_is_spill and isinstance(V_c, jax.Array) and not V_c.is_deleted():
+                V_c.delete()
+            del V_c, chi_c
+            if on_q_solved is not None:
+                res = on_q_solved(q0, W_c)
+                if write_output:
+                    W_to_write = W_c if res is None else res
+                    if W_to_write is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                        W_c.delete()
+                    W_acc = write_1q(W_acc, W_to_write, q0_i)
+                    if isinstance(W_to_write, jax.Array) and not W_to_write.is_deleted():
+                        W_to_write.delete()
+                else:
+                    if res is not None and res is not W_c and isinstance(res, jax.Array) and not res.is_deleted():
+                        res.delete()
+                    if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                        W_c.delete()
             else:
-                if res is not None and res is not W_c and isinstance(res, jax.Array) and not res.is_deleted():
-                    res.delete()
+                if write_output:
+                    W_acc = write_1q(W_acc, W_c, q0_i)
                 if isinstance(W_c, jax.Array) and not W_c.is_deleted():
                     W_c.delete()
-        else:
-            if write_output:
-                W_acc = write_1q(W_acc, W_c, q0_i)
-            if isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                W_c.delete()
-        del W_c
+            del W_c
+        if async_writer is not None:
+            async_writer.flush()
+    except BaseException:
+        if async_writer is not None:
+            async_writer.discard()
+        raise
     if not write_output:
         if isinstance(W_acc, jax.Array) and not W_acc.is_deleted():
             W_acc.delete()
@@ -2255,25 +2277,69 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         # Account for row-major C++ transpose scratch (d_A_col + d_B_col = 2 * tile_bytes)
         # beside the (A_c, B_c) live tiles and cuSOLVERMp LU workspace.
         rm_scratch = 2 * tile_bytes
-        live_avail = (
-            max(0, int(_mem.room()) - 2 * int(eff_qc) * tile_bytes - rm_scratch)
-            if _mem.run() else None
-        )
-        if room_key is not None:
-            key_avail = max(0, int(room_key) - rm_scratch)
-            avail_room = key_avail if live_avail is None else min(key_avail, live_avail)
-        elif live_avail is not None:
-            avail_room = live_avail
+        run_state = _mem.run()
+        if run_state:
+            live_free = int(_mem.room(bucketed=False))
+            ctx_b = int(dyson_contexts("CUDA").fixed)
+            if isinstance(run_state, dict):
+                lim = run_state.get("limit")
+                bud = run_state.get("budget")
+            else:
+                lim = getattr(run_state, "limit", None)
+                bud = getattr(run_state, "budget", None)
+            import os as _os
+            try:
+                _dev_stats = jax.local_devices()[0].memory_stats() or {}
+            except Exception:
+                _dev_stats = {}
+            if _dev_stats:
+                _is_bfc = bool(_mem.enforced(_dev_stats))
+            else:
+                _is_bfc = (
+                    (_os.environ.get("XLA_PYTHON_CLIENT_ALLOCATOR") or "default").strip().lower()
+                    in ("default", "bfc")
+                )
+            if _is_bfc:
+                # Under BFC, (lim - bud) lives inside the BFC arena and does not
+                # leave outside headroom for cuSOLVERMp/NCCL contexts.
+                unres_ctx = ctx_b
+            else:
+                unres_ctx = (
+                    max(0, ctx_b - max(0, int(lim) - int(bud)))
+                    if (lim is not None and bud is not None) else 0
+                )
+            avail_room = max(
+                0, live_free - 2 * int(eff_qc) * tile_bytes - rm_scratch - unres_ctx
+            )
+        elif room_key is not None:
+            avail_room = max(0, int(room_key) - rm_scratch)
         else:
             return False
+
+        def _q64(x: int) -> int:
+            return 0 if x < (64 << 20) else (int(x) >> 26) << 26
+
+        from common import collectives as _coll
+        from runtime.aot_memory import agreed_chunk as _agreed_chunk
         try:
-            # Mirror gw.response_bank: getrf, its pivots, and one block column
-            # (cap=0) sit beside getrs chunks; post what room leaves past them.
-            p.chunk_room(n_ext, n_ext, 0)
-            base = lu_workspace_query(
-                mesh_xy, n_ext, n_ext, np.complex128, 0, p.budget_bytes)
-            cap = _mem.bucket(max(0, avail_room - int(base)))
-            p.chunk_room(n_ext, n_ext, cap)
+            # Agree avail_room (min) and lu_workspace_query results (max) across
+            # all processes so every rank takes the exact same branch and posts
+            # the exact same cap (preventing multi-rank NCCL collective deadlock
+            # when rank-local workspace queries differ across the 2D grid).
+            avail_room = int(_agreed_chunk(int(avail_room)))
+            hi_cap = _q64(avail_room)
+            p.chunk_room(n_ext, n_ext, hi_cap)
+            q_hi = int(lu_workspace_query(
+                mesh_xy, n_ext, n_ext, np.complex128, hi_cap, p.budget_bytes))
+            q_hi = int(np.max(_coll.all_gather_processes(np.asarray(q_hi, dtype=np.int64))))
+            if q_hi > avail_room and hi_cap > 0:
+                p.chunk_room(n_ext, n_ext, 0)
+                base = int(lu_workspace_query(
+                    mesh_xy, n_ext, n_ext, np.complex128, 0, p.budget_bytes))
+                base = int(np.max(_coll.all_gather_processes(np.asarray(base, dtype=np.int64))))
+                cap = _q64(max(0, avail_room - base))
+                if cap != 0:
+                    p.chunk_room(n_ext, n_ext, cap)
             return True
         except BaseException:
             p.chunk_room(n_ext, n_ext, None)
@@ -2281,7 +2347,9 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
 
     def _solve_dist(V_flat, chi_flat, pref: jax.Array, *,
                     on_q_solved=None, out_host=None,
-                    release_chi: bool = False, write_output: bool = True):
+                    release_chi: bool = False, write_output: bool = True,
+                    async_writer=None):
+        import contextlib
         from common import collectives
 
         nb = int(V_flat.shape[0])
@@ -2304,72 +2372,120 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 out_arr = p.batched(A, B)
                 return out_arr
             if chi_spilled:
-                # Tier 2: both V and chi0 are host-staged; solve strictly 1-q at a time.
+                # Tier 2: both V and chi0 are host-staged; solve strictly 1-q at a time
+                # with full-duplex async D2H(q-1) / H2D(q) overlap drained before peak LU.
                 out_spill = (
                     out_host if out_host is not None else
                     (collectives.allocate_q_host_spill(
                         tuple(int(s) for s in V_flat.shape), np.complex128, nat)
                      if write_output else None)
                 )
-                for q0 in range(nb):
-                    V_c = (collectives.slice_host_spill(V_flat, q0, q0 + 1)
-                           if v_spilled else jnp.copy(V_flat[q0:q0 + 1]))
-                    chi_c = collectives.slice_host_spill(chi_flat, q0, q0 + 1)
-                    if release_chi and isinstance(chi_flat, collectives.QHostSpill):
-                        collectives.release_q_slice(chi_flat, q0, q0 + 1)
-                    A_c, B_c = _ab_1q_donate(V_c, chi_c, pref)
-                    del V_c, chi_c
-                    W_c = p.batched(A_c, B_c)
-                    del A_c, B_c
-                    if on_q_solved is not None:
-                        res = on_q_solved(q0, W_c)
-                        if res is not None:
-                            if res is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                                W_c.delete()
-                            W_c = res
-                    if write_output and out_spill is not None:
-                        collectives.write_q_host_slice(out_spill, q0, W_c, delete=True)
-                    else:
-                        if isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                            W_c.delete()
-                    del W_c
+                writer_cm = (
+                    contextlib.nullcontext(async_writer) if async_writer is not None
+                    else collectives.AsyncQHostWriter()
+                )
+                with writer_cm as writer:
+                    try:
+                        for q0 in range(nb):
+                            V_c = (collectives.slice_host_spill(V_flat, q0, q0 + 1)
+                                   if v_spilled else jnp.copy(V_flat[q0:q0 + 1]))
+                            chi_c = collectives.slice_host_spill(chi_flat, q0, q0 + 1)
+                            if release_chi and isinstance(chi_flat, collectives.QHostSpill):
+                                collectives.release_q_slice(chi_flat, q0, q0 + 1)
+                            # Drain q0-1 async D2H BEFORE peak 4M + LU_ws -> 0 B net peak increase.
+                            writer.flush()
+                            A_c, B_c = _ab_1q_donate(V_c, chi_c, pref)
+                            del V_c, chi_c
+                            W_c = p.batched(A_c, B_c)
+                            del A_c, B_c
+                            if on_q_solved is not None:
+                                res = on_q_solved(q0, W_c)
+                                if res is not None:
+                                    if res is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                                        W_c.delete()
+                                    W_c = res
+                            if write_output and out_spill is not None:
+                                writer.submit(out_spill, q0, W_c, delete=True, overlap=True)
+                            else:
+                                if (posted and q0 == nb - 1
+                                        and not getattr(writer, "_pending", None)
+                                        and isinstance(W_c, jax.Array)
+                                        and not isinstance(W_c, jax.core.Tracer)
+                                        and not W_c.is_deleted()):
+                                    jax.block_until_ready(W_c)
+                                if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                                    W_c.delete()
+                            del W_c
+                        writer.flush()
+                    except BaseException:
+                        writer.discard()
+                        raise
                 out_arr = out_spill
                 return out_arr
             # Tier 1 or resident q-chunked distributed Dyson: materialize only eff_qc parents
             # in (A, B) plus C++ 1-q transpose scratch (d_A_col, d_B_col) and update chi_flat in place.
             W_acc = chi_flat
             rep0 = NamedSharding(mesh_xy, P())
-            for q0 in range(0, nb, eff_qc):
-                w = min(eff_qc, nb - q0)
-                q0_i = device_put_process_local_cached(np.int32(q0), rep0)
-                if v_spilled:
-                    V_c = collectives.slice_host_spill(V_flat, q0, q0 + w)
-                    A_c, B_c = _chunk_prep_vslice(w)(V_c, W_acc, pref, q0_i)
-                    del V_c
-                else:
-                    A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
-                W_c = p.batched(A_c, B_c)
-                del A_c, B_c
-                if on_q_solved is not None:
-                    res = on_q_solved(q0, W_c)
-                    if write_output:
-                        W_to_write = W_c if res is None else res
-                        if W_to_write is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                            W_c.delete()
-                        W_acc = _chunk_write(w)(W_acc, W_to_write, q0_i)
-                        if isinstance(W_to_write, jax.Array) and not W_to_write.is_deleted():
-                            W_to_write.delete()
+            try:
+                for q0 in range(0, nb, eff_qc):
+                    w = min(eff_qc, nb - q0)
+                    q0_i = device_put_process_local_cached(np.int32(q0), rep0)
+                    if v_spilled:
+                        V_c = collectives.slice_host_spill(V_flat, q0, q0 + w)
+                        if async_writer is not None:
+                            async_writer.flush()
+                        A_c, B_c = _chunk_prep_vslice(w)(V_c, W_acc, pref, q0_i)
+                        del V_c
                     else:
-                        if res is not None and res is not W_c and isinstance(res, jax.Array) and not res.is_deleted():
-                            res.delete()
+                        if async_writer is not None:
+                            async_writer.flush()
+                        A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
+                    W_c = p.batched(A_c, B_c)
+                    del A_c, B_c
+                    is_last = (q0 + w >= nb)
+                    if on_q_solved is not None:
+                        res = on_q_solved(q0, W_c)
+                        if write_output:
+                            W_to_write = W_c if res is None else res
+                            if W_to_write is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                                W_c.delete()
+                            W_acc = _chunk_write(w)(W_acc, W_to_write, q0_i)
+                            if isinstance(W_to_write, jax.Array) and not W_to_write.is_deleted():
+                                W_to_write.delete()
+                        else:
+                            if posted and is_last and (async_writer is None or not getattr(async_writer, "_pending", None)):
+                                W_to_sync = (
+                                    res if (res is not None and isinstance(res, jax.Array)
+                                            and not isinstance(res, jax.core.Tracer)
+                                            and not res.is_deleted())
+                                    else W_c
+                                )
+                                if (isinstance(W_to_sync, jax.Array)
+                                        and not isinstance(W_to_sync, jax.core.Tracer)
+                                        and not W_to_sync.is_deleted()):
+                                    jax.block_until_ready(W_to_sync)
+                            if res is not None and res is not W_c and isinstance(res, jax.Array) and not res.is_deleted():
+                                res.delete()
+                            if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                                W_c.delete()
+                    else:
+                        if write_output:
+                            W_acc = _chunk_write(w)(W_acc, W_c, q0_i)
+                        elif (posted and is_last
+                              and (async_writer is None or not getattr(async_writer, "_pending", None))
+                              and isinstance(W_c, jax.Array)
+                              and not isinstance(W_c, jax.core.Tracer)
+                              and not W_c.is_deleted()):
+                            jax.block_until_ready(W_c)
                         if isinstance(W_c, jax.Array) and not W_c.is_deleted():
                             W_c.delete()
-                else:
-                    if write_output:
-                        W_acc = _chunk_write(w)(W_acc, W_c, q0_i)
-                    if isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                        W_c.delete()
-                del W_c
+                    del W_c
+                if async_writer is not None:
+                    async_writer.flush()
+            except BaseException:
+                if async_writer is not None:
+                    async_writer.discard()
+                raise
             if not write_output:
                 if isinstance(W_acc, jax.Array) and not W_acc.is_deleted():
                     W_acc.delete()
@@ -2691,7 +2807,8 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
             pref=None, axis=None,
             on_q_solved=None, out_host=None,
             release_chi: bool = False, write_output: bool = True,
-            host_staged_tier: int | None = None):
+            host_staged_tier: int | None = None,
+            async_writer=None):
     """W(q) = (I − pref·V χ₀)⁻¹ V via a Dyson solve; see docs/theory/bispinor-gw.md#dyson.
 
     ISDF callers pass ``meta`` (the prefactor 2/(√N_k·n_spin·n_spinor) and the
@@ -2726,11 +2843,13 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                 V_q, chi0_q, pref,
                 mesh_xy=mesh_xy, n_ext=int(chi0_q.shape[1]), n_log=int(n_logical),
                 on_q_solved=on_q_solved, out_host=out_host,
-                release_chi=release_chi, write_output=write_output)
+                release_chi=release_chi, write_output=write_output,
+                async_writer=async_writer)
         return solve_fn(
             V_q, chi0_q, pref,
             on_q_solved=on_q_solved, out_host=out_host,
-            release_chi=release_chi, write_output=write_output)
+            release_chi=release_chi, write_output=write_output,
+            async_writer=async_writer)
 
 
 def _chi_parent_face_kwargs(wfns) -> dict:

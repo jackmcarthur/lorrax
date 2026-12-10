@@ -1851,19 +1851,65 @@ def compute_sigma_c_ppm_omega_grid(
             n_total_q = np.zeros(nq_h, dtype=np.int64)
             n_invalid_q = np.zeros(nq_h, dtype=np.int64)
             has_valid_mask = ppm.valid_mask_q is not None
-            for q in range(nq_h):
-                om_q = _coll.slice_host_spill(ppm.Omega_q, q, q + 1)
-                val_q = (
-                    _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
-                    if has_valid_mask else jnp.ones_like(om_q, dtype=bool)
+            _om_sh = getattr(ppm.Omega_q, "sharding", None)
+            _om_spec = getattr(_om_sh, "spec", None)
+            _om_mesh = getattr(_om_sh, "mesh", None)
+            _cpu_count_disjoint = (
+                isinstance(ppm.Omega_q, _coll.QHostSpill)
+                and (
+                    not has_valid_mask
+                    or (isinstance(ppm.valid_mask_q, _coll.QHostSpill)
+                        and getattr(ppm.valid_mask_q, "sharding", None) == _om_sh)
                 )
-                nt_q, ni_q = jax.device_get(_ppm_1q_invalid_counts(om_q, val_q))
-                n_total_q[q] = int(nt_q)
-                n_invalid_q[q] = int(ni_q)
-                if isinstance(om_q, jax.Array) and not om_q.is_deleted():
-                    om_q.delete()
-                if isinstance(val_q, jax.Array) and not val_q.is_deleted():
-                    val_q.delete()
+                and _om_mesh is not None
+                and _om_spec is not None
+                and len(_om_spec) >= 3
+                and {a for a in _om_spec if isinstance(a, str)} == set(_om_mesh.axis_names)
+            )
+            if _cpu_count_disjoint:
+                for q in range(nq_h):
+                    om_slot = ppm.Omega_q.q_shards[q]
+                    if om_slot is None:
+                        raise RuntimeError(
+                            f"ppm_sigma: Omega_q QHostSpill slot q={q} is unallocated or was already released"
+                        )
+                    val_slot = ppm.valid_mask_q.q_shards[q] if has_valid_mask else None
+                    if has_valid_mask and val_slot is None:
+                        raise RuntimeError(
+                            f"ppm_sigma: valid_mask_q QHostSpill slot q={q} is unallocated or was already released"
+                        )
+                    nt_loc = 0
+                    ni_loc = 0
+                    for dev, om_buf in om_slot.items():
+                        om_arr = np.asarray(om_buf)
+                        om_real = om_arr.real if np.iscomplexobj(om_arr) else om_arr
+                        raw = np.asarray(om_real, dtype=np.float64) > 1.0e-14
+                        nt_loc += int(np.count_nonzero(raw))
+                        if val_slot is not None:
+                            val_arr = np.asarray(val_slot[dev], dtype=bool)
+                            ni_loc += int(np.count_nonzero(raw & (~val_arr)))
+                    n_total_q[q] = nt_loc
+                    n_invalid_q[q] = ni_loc
+                counts_all = _coll.all_gather_processes(
+                    np.stack([n_total_q, n_invalid_q], axis=0)
+                )
+                counts_sum = np.sum(counts_all, axis=0, dtype=np.int64)
+                n_total_q = counts_sum[0]
+                n_invalid_q = counts_sum[1]
+            else:
+                for q in range(nq_h):
+                    om_q = _coll.slice_host_spill(ppm.Omega_q, q, q + 1)
+                    val_q = (
+                        _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
+                        if has_valid_mask else jnp.ones_like(om_q, dtype=bool)
+                    )
+                    nt_q, ni_q = jax.device_get(_ppm_1q_invalid_counts(om_q, val_q))
+                    n_total_q[q] = int(nt_q)
+                    n_invalid_q[q] = int(ni_q)
+                    if isinstance(om_q, jax.Array) and not om_q.is_deleted():
+                        om_q.delete()
+                    if isinstance(val_q, jax.Array) and not val_q.is_deleted():
+                        val_q.delete()
             if stars is not None:
                 n_invalid = int(np.dot(n_invalid_q, stars))
                 n_total_modes = int(np.dot(n_total_q, stars))
@@ -1943,45 +1989,173 @@ def compute_sigma_c_ppm_omega_grid(
                     W_static_arr.delete()
                 del W_static_arr
 
-        # Mask live poles 1-q at a time into host-staged QHostSpills so full 1.5-2.5*QM
-        # is never materialized if K-slab host-staged Sigma triggers downstream.
-        q_shard = NamedSharding(mesh_xy, P(None, "x", "y"))
-        rep0 = NamedSharding(mesh_xy, P())
-        keep_inv_dev = _coll.device_put_process_local(np.bool_(keep_invalid), rep0)
+        # Mask live poles directly on CPU when all host-staged fields are QHostSpill
+        # with matching shardings (zero GPU round-trip / zero PCIe); fall back to 1-q
+        # GPU masking for HostSpill or mismatched shardings.
+        has_odd = ppm.B_odd_q is not None
+        _out_sharding = getattr(ppm.Omega_q, "sharding", None)
+        if _out_sharding is None:
+            _out_sharding = NamedSharding(mesh_xy, P(None, "x", "y"))
+        _cpu_mask_qhost = (
+            isinstance(ppm.Omega_q, _coll.QHostSpill)
+            and isinstance(ppm.B_q, _coll.QHostSpill)
+            and getattr(ppm.B_q, "sharding", None) == _out_sharding
+            and (
+                not has_valid_mask
+                or (isinstance(ppm.valid_mask_q, _coll.QHostSpill)
+                    and getattr(ppm.valid_mask_q, "sharding", None) == _out_sharding)
+            )
+            and (
+                not has_odd
+                or (isinstance(ppm.B_odd_q, _coll.QHostSpill)
+                    and getattr(ppm.B_odd_q, "sharding", None) == _out_sharding)
+            )
+        )
         om_out_host = (
             ppm.Omega_q if (consume_ppm and isinstance(ppm.Omega_q, _coll.QHostSpill))
-            else _coll.allocate_q_host_spill(ppm.Omega_q.shape, np.float64, q_shard)
+            else _coll.allocate_q_host_spill(ppm.Omega_q.shape, np.float64, _out_sharding)
         )
         b_out_host = (
-            ppm.B_q if (consume_ppm and isinstance(ppm.B_q, _coll.QHostSpill))
-            else _coll.allocate_q_host_spill(ppm.B_q.shape, np.complex128, q_shard)
+            ppm.B_q if (consume_ppm and isinstance(ppm.B_q, _coll.QHostSpill)
+                        and getattr(ppm.B_q, "sharding", None) == _out_sharding)
+            else _coll.allocate_q_host_spill(ppm.B_q.shape, np.complex128, _out_sharding)
         )
-        has_odd = ppm.B_odd_q is not None
         d_out_host = (
             None if not has_odd else
-            (ppm.B_odd_q if (consume_ppm and isinstance(ppm.B_odd_q, _coll.QHostSpill))
-             else _coll.allocate_q_host_spill(ppm.B_odd_q.shape, np.complex128, q_shard))
+            (ppm.B_odd_q if (consume_ppm and isinstance(ppm.B_odd_q, _coll.QHostSpill)
+                             and getattr(ppm.B_odd_q, "sharding", None) == _out_sharding)
+             else _coll.allocate_q_host_spill(ppm.B_odd_q.shape, np.complex128, _out_sharding))
         )
-        for q in range(nq_h):
-            om_q = _coll.slice_host_spill(ppm.Omega_q, q, q + 1)
-            b_q = _coll.slice_host_spill(ppm.B_q, q, q + 1)
-            val_q = (
-                _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
-                if has_valid_mask else jnp.ones_like(om_q, dtype=bool)
-            )
-            if consume_ppm and has_valid_mask and isinstance(ppm.valid_mask_q, _coll.QHostSpill):
-                _coll.release_q_slice(ppm.valid_mask_q, q, q + 1)
-            om_m, b_m, live_q = _ppm_1q_mask_live_fields(om_q, b_q, val_q, keep_inv_dev)
-            if isinstance(val_q, jax.Array) and not val_q.is_deleted():
-                val_q.delete()
-            _coll.write_q_host_slice(om_out_host, q, om_m, delete=True)
-            _coll.write_q_host_slice(b_out_host, q, b_m, delete=True)
-            if has_odd:
-                d_q = _coll.slice_host_spill(ppm.B_odd_q, q, q + 1)
-                d_m = _ppm_1q_mask_odd_field(d_q, live_q)
-                _coll.write_q_host_slice(d_out_host, q, d_m, delete=True)
-            if isinstance(live_q, jax.Array) and not live_q.is_deleted():
-                live_q.delete()
+        if _cpu_mask_qhost:
+            for q in range(nq_h):
+                om_slot = ppm.Omega_q.q_shards[q]
+                b_slot = ppm.B_q.q_shards[q]
+                val_slot = ppm.valid_mask_q.q_shards[q] if has_valid_mask else None
+                d_slot = ppm.B_odd_q.q_shards[q] if has_odd else None
+                if om_slot is None:
+                    raise RuntimeError(
+                        f"ppm_sigma: Omega_q QHostSpill slot q={q} is unallocated or was already released"
+                    )
+                if b_slot is None:
+                    raise RuntimeError(
+                        f"ppm_sigma: B_q QHostSpill slot q={q} is unallocated or was already released"
+                    )
+                if has_valid_mask and val_slot is None:
+                    raise RuntimeError(
+                        f"ppm_sigma: valid_mask_q QHostSpill slot q={q} is unallocated or was already released"
+                    )
+                if has_odd and d_slot is None:
+                    raise RuntimeError(
+                        f"ppm_sigma: B_odd_q QHostSpill slot q={q} is unallocated or was already released"
+                    )
+                if consume_ppm:
+                    for dev, om_buf in list(om_slot.items()):
+                        om_arr = np.asarray(om_buf)
+                        om_real = om_arr.real if np.iscomplexobj(om_arr) else om_arr
+                        om_abs = np.maximum(np.asarray(om_real, dtype=np.float64), 0.0)
+                        if val_slot is not None:
+                            val_arr = np.asarray(val_slot[dev], dtype=bool)
+                            live = (om_abs > 1.0e-14) & (val_arr | bool(keep_invalid))
+                        else:
+                            live = om_abs > 1.0e-14
+                        not_live = ~live
+                        if np.any(not_live):
+                            if (om_buf.dtype == np.float64 and om_buf.flags.writeable
+                                    and not np.iscomplexobj(om_buf)):
+                                om_buf[not_live] = 0.0
+                            elif (np.iscomplexobj(om_buf) or om_buf.dtype != np.float64
+                                  or np.any(not_live & (om_buf != 0.0))):
+                                om_slot[dev] = np.ascontiguousarray(
+                                    np.where(live, om_abs, 0.0), dtype=np.float64)
+                            b_buf = b_slot[dev]
+                            if b_buf.dtype == np.complex128 and b_buf.flags.writeable:
+                                b_buf[not_live] = 0.0 + 0.0j
+                            elif (b_buf.dtype != np.complex128
+                                  or np.any(not_live & (b_buf != 0))):
+                                b_slot[dev] = np.ascontiguousarray(
+                                    np.where(live, np.asarray(b_buf, dtype=np.complex128), 0.0 + 0.0j),
+                                    dtype=np.complex128)
+                            if has_odd:
+                                d_buf = d_slot[dev]
+                                if d_buf.dtype == np.complex128 and d_buf.flags.writeable:
+                                    d_buf[not_live] = 0.0 + 0.0j
+                                elif (d_buf.dtype != np.complex128
+                                      or np.any(not_live & (d_buf != 0))):
+                                    d_slot[dev] = np.ascontiguousarray(
+                                        np.where(live, np.asarray(d_buf, dtype=np.complex128), 0.0 + 0.0j),
+                                        dtype=np.complex128)
+                        else:
+                            if np.iscomplexobj(om_buf) or om_buf.dtype != np.float64:
+                                om_slot[dev] = np.ascontiguousarray(om_abs, dtype=np.float64)
+                            b_buf = b_slot[dev]
+                            if b_buf.dtype != np.complex128:
+                                b_slot[dev] = np.ascontiguousarray(b_buf, dtype=np.complex128)
+                            if has_odd:
+                                d_buf = d_slot[dev]
+                                if d_buf.dtype != np.complex128:
+                                    d_slot[dev] = np.ascontiguousarray(d_buf, dtype=np.complex128)
+                    if has_valid_mask:
+                        _coll.release_q_slice(ppm.valid_mask_q, q, q + 1)
+                else:
+                    om_new_slot = {}
+                    b_new_slot = {}
+                    d_new_slot = {} if has_odd else None
+                    for dev, om_buf in om_slot.items():
+                        om_arr = np.asarray(om_buf)
+                        om_real = om_arr.real if np.iscomplexobj(om_arr) else om_arr
+                        om_abs = np.maximum(np.asarray(om_real, dtype=np.float64), 0.0)
+                        if val_slot is not None:
+                            val_arr = np.asarray(val_slot[dev], dtype=bool)
+                            live = (om_abs > 1.0e-14) & (val_arr | bool(keep_invalid))
+                        else:
+                            live = om_abs > 1.0e-14
+                        om_new_slot[dev] = np.ascontiguousarray(
+                            np.where(live, om_abs, 0.0), dtype=np.float64)
+                        b_new_slot[dev] = np.ascontiguousarray(
+                            np.where(live, np.asarray(b_slot[dev], dtype=np.complex128), 0.0 + 0.0j),
+                            dtype=np.complex128)
+                        if has_odd:
+                            d_new_slot[dev] = np.ascontiguousarray(
+                                np.where(live, np.asarray(d_slot[dev], dtype=np.complex128), 0.0 + 0.0j),
+                                dtype=np.complex128)
+                    om_out_host.q_shards[q] = om_new_slot
+                    b_out_host.q_shards[q] = b_new_slot
+                    if has_odd:
+                        d_out_host.q_shards[q] = d_new_slot
+            if consume_ppm:
+                om_out_host.dtype = np.dtype(np.float64)
+                b_out_host.dtype = np.dtype(np.complex128)
+                if has_odd and d_out_host is not None:
+                    d_out_host.dtype = np.dtype(np.complex128)
+        else:
+            rep0 = NamedSharding(mesh_xy, P())
+            keep_inv_dev = _coll.device_put_process_local(np.bool_(keep_invalid), rep0)
+            for q in range(nq_h):
+                om_q = _coll.slice_host_spill(ppm.Omega_q, q, q + 1)
+                b_q = _coll.slice_host_spill(ppm.B_q, q, q + 1)
+                val_q = (
+                    _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
+                    if has_valid_mask else jnp.ones_like(om_q, dtype=bool)
+                )
+                if b_q.sharding != _out_sharding:
+                    b_q = _coll.device_put_process_local(b_q, _out_sharding)
+                if val_q.sharding != _out_sharding:
+                    val_q = _coll.device_put_process_local(val_q, _out_sharding)
+                if consume_ppm and has_valid_mask and isinstance(ppm.valid_mask_q, _coll.QHostSpill):
+                    _coll.release_q_slice(ppm.valid_mask_q, q, q + 1)
+                om_m, b_m, live_q = _ppm_1q_mask_live_fields(om_q, b_q, val_q, keep_inv_dev)
+                if isinstance(val_q, jax.Array) and not val_q.is_deleted():
+                    val_q.delete()
+                _coll.write_q_host_slice(om_out_host, q, om_m, delete=True)
+                _coll.write_q_host_slice(b_out_host, q, b_m, delete=True)
+                if has_odd:
+                    d_q = _coll.slice_host_spill(ppm.B_odd_q, q, q + 1)
+                    if d_q.sharding != _out_sharding:
+                        d_q = _coll.device_put_process_local(d_q, _out_sharding)
+                    d_m = _ppm_1q_mask_odd_field(d_q, live_q)
+                    _coll.write_q_host_slice(d_out_host, q, d_m, delete=True)
+                if isinstance(live_q, jax.Array) and not live_q.is_deleted():
+                    live_q.delete()
 
         poles = MemoryPoleSource(
             om_out_host, b_out_host, d_out_host,

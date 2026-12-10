@@ -11,6 +11,7 @@ which the artifact-reuse loaders use without planning a fit.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import math
 from typing import Optional
@@ -148,6 +149,8 @@ class MuBatchPlan:
     psi_host_bytes: float = 0.0     # host-resident ψ(G) per rank (Tier 2 / Tier 3 host_passes)
     n_r_passes: int = 1             # outer right-window passes (1 for Tiers 1-2, >=2 for Tier 3)
     r_pass_bands: int = 0           # logical bands per right-window slab in Tier 3 (0 for Tiers 1-2)
+    b_host_staged: bool = False     # charge B held in QHostSpill across mu-batch -> 1-q V_q handoff
+    b_host_bytes: float = 0.0       # live host B_host bytes per rank during mu-batch (0 in Tier 3)
 
     def format(self) -> str:
         gt = max(self.green_tile_bytes, 1.0)
@@ -156,6 +159,8 @@ class MuBatchPlan:
             if self.n_r_passes <= 1 else
             f"source {self.source}, {self.n_r_passes} passes x {self.r_pass_bands} bands"
         )
+        if self.b_host_staged:
+            tier_str += ", B host"
         lines = [
             "  ISDF μ-batch plan (one budget; docs/architecture/zeta_fit_mubatch.md)",
             f"    fit route     = {self.route} ({tier_str}, "
@@ -179,6 +184,11 @@ class MuBatchPlan:
             lines.append(
                 f"    host ψ(G)     = {self.psi_host_bytes / 1e9:.2f} GB/rank "
                 f"({self.source}, {self.n_r_passes} pass(es))"
+            )
+        if self.b_host_staged:
+            lines.append(
+                f"    host B factor = {self.b_host_bytes / 1e9:.2f} GB/rank "
+                f"(QHostSpill 1-q V_q handoff)"
             )
         lines.extend([
             f"    G_tile unit   = {gt / 1e9:.3f} GB/dev (nk·ns²·μ²·16/P); "
@@ -221,6 +231,8 @@ def log_mubatch_plan(plan: "MuBatchPlan", *, summary: bool = False,
                 f" ({plan.n_r_passes} passes)" if plan.n_r_passes > 1 else ""
             )
         )
+        if getattr(plan, "b_host_staged", False):
+            src_note += ", B host"
         log.info(f"{n_batch} mu batch{'es' if n_batch != 1 else ''} of {int(plan.b)} "
                  f"centroids, Z store on the {plan.placement} "
                  f"({plan.store_bytes / 1e9:.3f} GB/rank){src_note}; owner planes "
@@ -342,25 +354,21 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         from common.gpu_utils import host_bytes_per_process
         raw_host_budget = float(host_bytes_per_process(_ZSTORE_HOST_FRAC))
 
-    base_core = {
-        "C factor": n_v * (_c128(Q, mu, mu, shard=P_) if factor_on_face else _c128(Q_loc, mu, mu)),
+    c_fac_bytes = n_v * (_c128(Q, mu, mu, shard=P_) if factor_on_face else _c128(Q_loc, mu, mu))
+    base_no_b_terms = {
         "centroid faces": float(psi_face_bytes),
         "sphere tables": 12.0 * nk * Gp + 4.0 * nk * n_col * n_s + 8.0 * Q * N_G,
     }
-    base_total = sum(base_core.values())
+    base_no_b = sum(base_no_b_terms.values())
+    base_with_b = c_fac_bytes + base_no_b
     psi_bytes = _c128(n_p, nb, ns, Gp)
 
     r_zeta = (3.0 * N_G / (4.0 * math.pi)) ** (1.0 / 3.0)
     n_zc = min(ps, math.ceil(1.3 * math.pi * r_zeta * r_zeta))
     n_za = min(n_a, math.ceil(2 * r_zeta) + 1)
 
-    per_g = 6.0 * _c128(Q_pad, mu, 1, shard=P_)
-    g_cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
-    g_tile = int(max(P_, (g_cap // max(per_g, 1.0)) // P_ * P_))
-    g_tile = min(g_tile, math.ceil(N_G / P_) * P_)
-    n_Gt = math.ceil(N_G / g_tile)
-
-    def _size_tier(tier_source: str, *, dev_psi_bytes: float, nb_stage0: int):
+    def _size_tier(tier_source: str, *, dev_psi_bytes: float, nb_stage0: int,
+                   base_total: float = base_with_b):
         streaming_host = tier_source in ('host', 'host_passes')
 
         def in_flight(n_pc, b_val):
@@ -379,6 +387,12 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             return max(x_c + d_c, 2 * d_c)
 
         def p_chunk(b_val):
+            if (streaming_host
+                    and _c128(n_p, nb_stage0, ns, Gp) > float(TILE_BYTES // 8)
+                    and n_lr * _c128(1, ns, b_val, ns, Gp) >= max(
+                        4.0 * 1024.0 * 1024.0,
+                        comm_model.min_efficient_payload(P_ - 1))):
+                return 1
             fit_p = tile_units(_c128(1, nb_stage0, ns, b_val), n_p)
             if streaming_host:
                 fit_p = min(fit_p, tile_units(_c128(1, 1, ns, Gp), n_p))
@@ -458,42 +472,118 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     psi_r_extra_bytes = _c128(n_p, nb_r_extra_logical, ns, Gp)
     staging_reserve = min(float(TILE_BYTES), 0.10 * raw_host_budget)
 
-    # Tier 1 evaluation (exact legacy fast path).
-    t1 = _size_tier('resident', dev_psi_bytes=psi_bytes, nb_stage0=nb)
-    tier1_fits = bool(t1['fits'] and (t1['need_min'] <= 0.85 * target))
+    # Tier 1 + B_host promotion policy:
+    # - Fast path: if Tier 1 fits comfortably with B on device AND V_q won't need 1-q host
+    #   staging anyway, stay 100% bit-exact on the legacy resident path (b_host_staged=False).
+    # - Otherwise, if keeping charge B in QHostSpill promotes ψ(G) to resident on GPU
+    #   (or avoids spilling B twice before 1-q V_q), stage B on host across mu-batch -> V_q.
+    vq_will_1q = bool(
+        (not is_cpu) and factor_on_face and n_v == 1 and Q > 1
+        and ((2.0 * c_fac_bytes + float(psi_face_bytes) + _c128(1, mu, mu, shard=P_)) > target)
+    )
+    t1_res = _size_tier('resident', dev_psi_bytes=psi_bytes, nb_stage0=nb, base_total=base_with_b)
+    t1_res_fits = bool(t1_res['fits'] and (t1_res['need_min'] <= 0.85 * target))
+    can_spill_b = bool(
+        (not is_cpu) and factor_on_face and n_v == 1 and Q > 1
+        and (c_fac_bytes <= 0.85 * raw_host_budget)
+    )
+    t1_nob = None
 
-    if force_source is not None:
-        selected_source = force_source
-    elif tier1_fits:
-        selected_source = 'resident'
-    elif (not is_cpu) and (psi_bytes <= 0.85 * raw_host_budget):
-        selected_source = 'host'
-    elif not is_cpu:
-        selected_source = 'host_passes'
+    if force_source is None:
+        if t1_res_fits and not vq_will_1q:
+            selected_source = 'resident'
+            b_host_staged = False
+        else:
+            if can_spill_b and ((psi_bytes + c_fac_bytes) <= raw_host_budget):
+                t1_nob = _size_tier('resident', dev_psi_bytes=psi_bytes, nb_stage0=nb,
+                                    base_total=base_no_b)
+            t1_nob_fits = bool(
+                t1_nob is not None and t1_nob['fits'] and (t1_nob['need_min'] <= 0.85 * target)
+            )
+            if t1_nob_fits:
+                selected_source = 'resident'
+                b_host_staged = True
+            elif t1_res_fits:
+                selected_source = 'resident'
+                b_host_staged = False
+            elif (not is_cpu) and (psi_bytes <= 0.85 * raw_host_budget):
+                selected_source = 'host'
+                b_host_staged = bool(
+                    can_spill_b and ((psi_bytes + c_fac_bytes) <= 0.85 * raw_host_budget)
+                )
+            elif not is_cpu:
+                selected_source = 'host_passes'
+                b_host_staged = bool(can_spill_b)
+            else:
+                selected_source = 'device_passes'
+                b_host_staged = False
     else:
-        selected_source = 'device_passes'
+        selected_source = force_source
+        b_host_staged = bool(
+            can_spill_b and (
+                force_source == 'host_passes'
+                or (force_source == 'host' and (psi_bytes + c_fac_bytes) <= 0.85 * raw_host_budget)
+            )
+        )
+
+    b_host_bytes = (
+        float(c_fac_bytes) if (b_host_staged and selected_source in ('resident', 'host')) else 0.0
+    )
+    include_c_in_base = not (b_host_staged or selected_source in ('host_passes', 'device_passes'))
+    base_sel = base_with_b if include_c_in_base else base_no_b
+
+    # Size G-tile after b_host_staged is resolved: 1-q V_q uses 1 q per step and
+    # _b_bh's 4/sqrt(P) all-gather/GEMM intermediates, allowing much wider balanced G-tiles.
+    will_1q_v = bool(
+        can_spill_b and (b_host_staged or (vq_will_1q and force_source != 'resident'))
+    )
+    if will_1q_v:
+        _mshape = getattr(mesh_xy, "shape", None)
+        px = (
+            max(1, int(_mshape["x"]))
+            if (isinstance(_mshape, Mapping) and "x" in _mshape)
+            else max(1, math.isqrt(P_))
+        )
+        per_g = 3.0 * _c128(1, mu, 1, shard=P_) + 4.0 * _c128(1, mu, 1, shard=px)
+        g_cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
+        g_max = min(
+            int(max(P_, (g_cap // max(per_g, 1.0)) // P_ * P_)),
+            math.ceil(N_G / P_) * P_,
+        )
+        n_Gt = math.ceil(N_G / g_max)
+        g_tile = math.ceil(math.ceil(N_G / n_Gt) / P_) * P_
+    else:
+        per_g = 6.0 * _c128(Q_pad, mu, 1, shard=P_)
+        g_cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
+        g_tile = int(max(P_, (g_cap // max(per_g, 1.0)) // P_ * P_))
+        g_tile = min(g_tile, math.ceil(N_G / P_) * P_)
+        n_Gt = math.ceil(N_G / g_tile)
 
     n_r_passes = 1
     r_pass_bands = 0
     psi_host_bytes = 0.0
     if selected_source == 'resident':
-        sel = t1
+        sel = t1_nob if b_host_staged else t1_res
     elif selected_source == 'host':
-        sel = _size_tier('host', dev_psi_bytes=0.0, nb_stage0=nb)
+        sel = _size_tier('host', dev_psi_bytes=0.0, nb_stage0=nb, base_total=base_sel)
         psi_host_bytes = float(psi_bytes)
     elif selected_source == 'host_passes':
-        prelim = _size_tier('host_passes', dev_psi_bytes=0.0, nb_stage0=nb)
-        prelim_store, _ = zstore_layout(
+        prelim = _size_tier('host_passes', dev_psi_bytes=0.0, nb_stage0=nb, base_total=base_no_b)
+        b_t3_reserve = float(c_fac_bytes) if b_host_staged else 0.0
+        prelim_store, prelim_place = zstore_layout(
             Q, prelim['n_batch'] * prelim['b'], n_Gt * g_tile,
-            n_vertex=n_v, n_ranks=P_, host_budget_bytes=raw_host_budget)
-        if (prelim_store <= 0.50 * raw_host_budget
-                and (raw_host_budget - prelim_store - psi_l_bytes - staging_reserve)
+            n_vertex=n_v, n_ranks=P_,
+            host_budget_bytes=max(0.0, raw_host_budget - b_t3_reserve))
+        if (prelim_place == 'host'
+                and prelim_store <= 0.50 * raw_host_budget
+                and (raw_host_budget - b_host_bytes - prelim_store - psi_l_bytes - staging_reserve)
                 > 0.10 * raw_host_budget):
             zstore_reserve = prelim_store
         else:
             zstore_reserve = 0.0
         if nb_r_extra_logical > 0:
-            slab_budget = max(0.0, raw_host_budget - zstore_reserve - psi_l_bytes - staging_reserve)
+            slab_budget = max(
+                0.0, raw_host_budget - b_host_bytes - zstore_reserve - psi_l_bytes - staging_reserve)
             if slab_budget > 0.0:
                 n_r_passes = max(2, int(math.ceil(psi_r_extra_bytes / slab_budget)))
             else:
@@ -506,14 +596,15 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             psi_host_bytes = float(psi_l_bytes + _c128(n_p, r_slab_car, ns, Gp))
             while (n_r_passes < nb_r_extra_logical
                    and slab_budget > 0.0
-                   and (psi_host_bytes + zstore_reserve + staging_reserve) > raw_host_budget):
+                   and (psi_host_bytes + b_host_bytes + zstore_reserve + staging_reserve)
+                   > raw_host_budget):
                 n_r_passes += 1
                 r_pass_bands = max(1, int(math.ceil(nb_r_extra_logical / n_r_passes)))
                 r_slab_car = padded_axis(r_pass_bands, P_, name="route-G Tier-3 right slab").carrier
                 psi_host_bytes = float(psi_l_bytes + _c128(n_p, r_slab_car, ns, Gp))
         else:
             # Symmetric L == R block decomposition (2 slabs held in off-diagonal passes).
-            avail_two = max(0.0, raw_host_budget - zstore_reserve - staging_reserve)
+            avail_two = max(0.0, raw_host_budget - b_host_bytes - zstore_reserve - staging_reserve)
             n_r_passes = max(2, int(math.ceil(2.0 * psi_bytes / max(avail_two, 1.0))))
             n_r_passes = min(n_r_passes, max(2, nb_logical))
             r_pass_bands = max(1, int(math.ceil(nb_logical / n_r_passes)))
@@ -521,10 +612,12 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             psi_host_bytes = float(2.0 * _c128(n_p, r_slab_car, ns, Gp))
         sel = _size_tier(
             'host_passes', dev_psi_bytes=0.0,
-            nb_stage0=max(nb_l_car, r_slab_car))
+            nb_stage0=max(nb_l_car, r_slab_car), base_total=base_no_b)
     else:
         # CPU Tier 3 ('device_passes'): direct JAX CPU arrays, zero io_callback copy.
-        ws_l = _size_tier('device_passes', dev_psi_bytes=psi_l_bytes, nb_stage0=nb)['need_min']
+        ws_l = _size_tier(
+            'device_passes', dev_psi_bytes=psi_l_bytes, nb_stage0=nb,
+            base_total=base_no_b)['need_min']
         if nb_r_extra_logical > 0:
             cpu_slab_budget = max(0.0, 0.85 * target - ws_l)
             if cpu_slab_budget > 0.0:
@@ -536,7 +629,9 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             r_slab_car = padded_axis(r_pass_bands, P_, name="route-G CPU Tier-3 right slab").carrier
             dev_psi_pass = float(psi_l_bytes + _c128(n_p, r_slab_car, ns, Gp))
         else:
-            ws_no_psi = _size_tier('device_passes', dev_psi_bytes=0.0, nb_stage0=nb)['need_min']
+            ws_no_psi = _size_tier(
+                'device_passes', dev_psi_bytes=0.0, nb_stage0=nb,
+                base_total=base_no_b)['need_min']
             avail_two = max(0.0, 0.85 * target - ws_no_psi)
             n_r_passes = max(2, int(math.ceil(2.0 * psi_bytes / max(avail_two, 1.0))))
             n_r_passes = min(n_r_passes, max(2, nb_logical))
@@ -545,7 +640,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             dev_psi_pass = float(2.0 * _c128(n_p, r_slab_car, ns, Gp))
         sel = _size_tier(
             'device_passes', dev_psi_bytes=dev_psi_pass,
-            nb_stage0=max(nb_l_car, r_slab_car))
+            nb_stage0=max(nb_l_car, r_slab_car), base_total=base_no_b)
         psi_host_bytes = 0.0
 
     b = sel['b']
@@ -561,7 +656,9 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     p_chunk = sel['p_chunk']
     plane_tile_bytes = sel['plane_tile_bytes']
 
-    br = dict(base_core)
+    br = dict(base_no_b_terms)
+    if include_c_in_base:
+        br["C factor"] = c_fac_bytes
     if selected_source == 'resident':
         br["conj ψ(G) slice (resident)"] = psi_bytes
     elif selected_source == 'device_passes':
@@ -571,13 +668,23 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
 
     # ZStore host RAM budget:
     # - On CPU, device RAM == host RAM: cap ZStore to remaining budget above hwm.
-    # - On GPU Tier 2/3, reserve psi_host_bytes + staging_reserve out of host RAM.
+    # - On GPU Tier 3 ('host_passes'), ZStore coexists first with psi_host_bytes + staging_reserve
+    #   and then (after slabs are freed) with B_host (c_fac_bytes when b_host_staged=True).
+    # - On GPU Tier 2 ('host'), reserve psi_host_bytes + b_host_bytes + staging_reserve.
+    # - On GPU Tier 1 with b_host_staged, reserve b_host_bytes out of host RAM.
     if is_cpu:
         eff_host_budget = min(raw_host_budget, max(0.0, target - hwm))
-    elif selected_source in ('host', 'host_passes'):
-        eff_host_budget = max(0.0, raw_host_budget - psi_host_bytes - staging_reserve)
+    elif selected_source == 'host_passes':
+        t3_reserve = max(
+            psi_host_bytes + staging_reserve,
+            float(c_fac_bytes) if b_host_staged else 0.0,
+        )
+        eff_host_budget = max(0.0, raw_host_budget - t3_reserve)
+    elif selected_source == 'host':
+        eff_host_budget = max(
+            0.0, raw_host_budget - psi_host_bytes - b_host_bytes - staging_reserve)
     else:
-        eff_host_budget = raw_host_budget
+        eff_host_budget = max(0.0, raw_host_budget - b_host_bytes)
 
     store, placement = zstore_layout(
         Q, n_batch * b, n_Gt * g_tile, n_vertex=n_v, n_ranks=P_,
@@ -624,7 +731,9 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         target_bytes=float(target), breakdown=br, transfer=transfer,
         psi_host_bytes=float(psi_host_bytes),
         n_r_passes=int(n_r_passes),
-        r_pass_bands=int(r_pass_bands))
+        r_pass_bands=int(r_pass_bands),
+        b_host_staged=bool(b_host_staged),
+        b_host_bytes=float(b_host_bytes))
 
 
 def _balanced(n: int, fit: int) -> int:

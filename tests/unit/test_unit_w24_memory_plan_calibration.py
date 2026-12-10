@@ -170,3 +170,204 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     inv_cpu = stage_prices(d_bigk, 4, mesh_shape=(2, 2), platform="CPU")
     assert min(p.bytes() for _, p in inv_rocm["Sigma tau sweep"]) == min(
         p.bytes() for _, p in inv_cpu["Sigma tau sweep"])
+
+
+def test_w24h_1q_gtile_b_host_staged_promotion_and_host_peak():
+    """Wave 24H: Tier-1 fast-path invariance (n4_res & 8x8 45k), B_host promotion
+    (n4_tight & 8x8 73k), 1-q g_tile sizing (_b_bh 4/px term), n_pc=1 streaming,
+    and host peak accounting (b_host_bytes + PsiG + QM during charge_factor)."""
+    from types import SimpleNamespace
+    from common import memory_plan as mp
+    from gw.gflat_memory_model import plan_zeta_route_g
+    from gw.stage_inventory import Deck, host_bytes, vq_1q_route
+
+    mesh16 = SimpleNamespace(shape={"x": 4, "y": 4}, size=16)
+
+    # 1. Comfortable Tier-1 resident decks stay 100% legacy (b_host_staged=False, legacy g_tile).
+    meta_45k = SimpleNamespace(
+        nk_tot=9, nspinor=1, n_rmu=45120, n_rmu_padded=45120, fft_grid=(128, 128, 128))
+    f_45k = 2.0 * 16.0 * 5 * 5072 * 1 * 45120 / 16.0
+    for bgb in (63.4, 66.4):
+        p_res = plan_zeta_route_g(
+            meta=meta_45k, mesh_xy=mesh16, n_q_selected=5, ngkmax=151000,
+            psi_ngkmax=151000, fit_nb=5057, fit_nb_left=1216, n_col=2000, n_s=90,
+            budget_gb=bgb, psi_face_bytes=f_45k, n_parent=5, orbit_width=4,
+            factor_on_face=True, host_budget_bytes=51.2e9, backend="CUDA",
+        )
+        assert p_res.source == "resident"
+        assert p_res.b_host_staged is False
+        assert p_res.b_host_bytes == 0.0
+        assert p_res.g_tile == 1968  # exact legacy g_tile
+        assert "C factor" in p_res.breakdown
+
+    # 2. n4_tight (tight budget where vq_will_1q triggers): promotes cleanly to b_host_staged=True
+    #    on resident ψ(G) with wider balanced 1-q g_tile.
+    p_tight = plan_zeta_route_g(
+        meta=meta_45k, mesh_xy=mesh16, n_q_selected=5, ngkmax=151000,
+        psi_ngkmax=151000, fit_nb=5057, fit_nb_left=1216, n_col=2000, n_s=90,
+        budget_gb=22.0, psi_face_bytes=f_45k, n_parent=5, orbit_width=4,
+        factor_on_face=True, host_budget_bytes=51.2e9, backend="CUDA",
+    )
+    assert p_tight.source == "resident"
+    assert p_tight.b_host_staged is True
+    assert p_tight.b_host_bytes > 10e9
+    assert "C factor" not in p_tight.breakdown
+    assert p_tight.g_tile > 1968  # 1-q g_tile widens dramatically over legacy!
+
+    # 3. 8x8 73k (20k bands, P=16, 63.4 GB): B_host frees 26.8 GB HBM so ψ(G) promotes
+    #    from Tier-2 'host' to Tier-1 'resident', 1-q g_tile widens ~5x (1216 -> 6064),
+    #    and host peak accounts for PsiG + QM (~46.8 GB) during charge_factor.
+    meta_73k = SimpleNamespace(
+        nk_tot=9, nspinor=1, n_rmu=73216, n_rmu_padded=73216, fft_grid=(160, 160, 128))
+    f_73k = 2.0 * 16.0 * 5 * 20032 * 1 * 73216 / 16.0
+    p_73k = plan_zeta_route_g(
+        meta=meta_73k, mesh_xy=mesh16, n_q_selected=5, ngkmax=200000,
+        psi_ngkmax=200000, fit_nb=20032, fit_nb_left=1216, n_col=2500, n_s=110,
+        budget_gb=63.4, psi_face_bytes=f_73k, n_parent=5, orbit_width=4,
+        factor_on_face=True, host_budget_bytes=51.2e9, backend="CUDA",
+    )
+    assert p_73k.source == "resident"
+    assert p_73k.b_host_staged is True
+    assert 26e9 <= p_73k.b_host_bytes <= 27.5e9
+    assert p_73k.psi_host_bytes == 0.0
+    assert "C factor" not in p_73k.breakdown
+    assert p_73k.g_tile >= 6000  # 33 G-tiles instead of 165!
+    assert p_73k.hwm_bytes < 50e9
+
+    # force_source='host' MUST NOT promote to 'resident' and MUST choose contiguous n_pc=1!
+    p_73k_fh = plan_zeta_route_g(
+        meta=meta_73k, mesh_xy=mesh16, n_q_selected=5, ngkmax=200000,
+        psi_ngkmax=200000, fit_nb=20032, fit_nb_left=1216, n_col=2500, n_s=110,
+        budget_gb=63.4, psi_face_bytes=f_73k, n_parent=5, orbit_width=4,
+        factor_on_face=True, host_budget_bytes=51.2e9, backend="CUDA",
+        force_source="host",
+    )
+    assert p_73k_fh.source == "host"
+    assert p_73k_fh.p_chunk(p_73k_fh.b) == 1
+
+    # 4. stage_inventory & memory_plan calibration: vq_1q_route uses 4/px term & triggers on b_host_staged,
+    #    host_peak includes PsiG + QM during charge_factor, and labels stay <= 92 cols.
+    d_73k = Deck(
+        nk=9, n_parent=5, nq=5, ns=1, nb=20032, nb_qp=1216, ng=200000,
+        fft=(160, 160, 128), nmu=73216, kgrid=(3, 3, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
+    )
+    vq_peak, vq_1q = vq_1q_route(d_73k, 16, budget=63.4e9, platform="CUDA")
+    assert vq_1q is True
+    assert vq_peak < 63.4e9
+    hb_73k = host_bytes(d_73k, 16, budget=63.4e9, platform="CUDA")
+    assert hb_73k > 45e9  # includes PsiG + QM (~46.8 GB) + HOST_BASE
+
+    plan_73k = mp.build_gw_memory_plan(
+        nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=73216, nspinor=1,
+        mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=85.0e9,
+        linalg="distributed", backend="CUDA", ngkmax=200000, compute_mode="gn_ppm",
+        sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=True,
+        persist_w0=True, write_zeta_file=False,
+    )
+    assert plan_73k.host_peak_bytes is not None and plan_73k.host_peak_bytes >= 46e9
+    assert plan_73k.min_square_p == 16
+    assert plan_73k.peak_bytes <= 63.4e9
+
+
+def test_w24h_audit_ha_t3_bhost_will1q_rect_mesh_and_host_peak():
+    """Audit H-A regressions:
+    - HIGH-1: Tier-3 host_passes + b_host_staged reserves max(psi_host+staging, c_fac) for ZStore.
+    - HIGH-3: will_1q_v requires can_spill_b and does not widen on force_source='resident'.
+    - MEDIUM-2: host_bytes and memory_plan include z_store_host + QM during 1-q V(q) and cct_spill.
+    - LOW-3: rectangular mesh_xy.shape['x'] flows through plan_zeta_route_g, vq_1q_route, memory_plan.
+    """
+    from types import SimpleNamespace
+    from common import memory_plan as mp
+    from gw.gflat_memory_model import plan_zeta_route_g
+    from gw.stage_inventory import Deck, HOST_BASE, host_bytes, vq_1q_route
+
+    mesh_sq = SimpleNamespace(shape={"x": 4, "y": 4}, size=16)
+    mesh_rect = SimpleNamespace(shape={"x": 2, "y": 8}, size=16)
+
+    # HIGH-1: Tier-3 host_passes with b_host_staged=True and large c_fac_bytes + ZStore.
+    # c_fac_bytes = 5 * 73216^2 * 16 / 16 = 26.80 GB; host_budget = 40 GB;
+    # psi_bytes = 5 * 20032 * 2 * 250000 = 50.08 GB > 0.85 * 40 GB -> Tier-3 host_passes!
+    # ZStore ~ 5 * 73216 * 100000 * 16 / 16 = 36.6 GB -> exceeds (40 - 26.8) = 13.2 GB -> disk!
+    meta_t3 = SimpleNamespace(
+        nk_tot=9, nspinor=2, n_rmu=73216, n_rmu_padded=73216, fft_grid=(160, 160, 128))
+    p_t3_bh = plan_zeta_route_g(
+        meta=meta_t3, mesh_xy=mesh_sq, n_q_selected=5, ngkmax=100000,
+        psi_ngkmax=250000, fit_nb=20032, fit_nb_left=1216, n_col=2500, n_s=110,
+        budget_gb=63.4, psi_face_bytes=12.0e9, n_parent=5, orbit_width=4,
+        factor_on_face=True, host_budget_bytes=40.0e9, backend="CUDA",
+    )
+    c_fac_73k = 5.0 * (73216.0 ** 2) * 16.0 / 16.0
+    assert p_t3_bh.source == "host_passes"
+    assert p_t3_bh.b_host_staged is True
+    assert p_t3_bh.host_budget_bytes <= (40.0e9 - c_fac_73k) + 1.0
+    assert p_t3_bh.placement == "disk"
+
+    # HIGH-3: force_source='resident' and tiny host_budget (can_spill_b=False) must NOT widen g_tile.
+    meta_45k = SimpleNamespace(
+        nk_tot=9, nspinor=1, n_rmu=45120, n_rmu_padded=45120, fft_grid=(128, 128, 128))
+    f_45k = 2.0 * 16.0 * 5 * 5072 * 1 * 45120 / 16.0
+    p_force_res = plan_zeta_route_g(
+        meta=meta_45k, mesh_xy=mesh_sq, n_q_selected=5, ngkmax=151000,
+        psi_ngkmax=151000, fit_nb=5057, fit_nb_left=1216, n_col=2000, n_s=90,
+        budget_gb=22.0, psi_face_bytes=f_45k, n_parent=5, orbit_width=4,
+        factor_on_face=True, host_budget_bytes=51.2e9, backend="CUDA",
+        force_source="resident",
+    )
+    assert p_force_res.b_host_staged is False
+    assert p_force_res.g_tile == 1008  # exact legacy g_tile at budget_gb=22.0 (0.20*22 GB cap)
+
+    p_no_host_room = plan_zeta_route_g(
+        meta=meta_45k, mesh_xy=mesh_sq, n_q_selected=5, ngkmax=151000,
+        psi_ngkmax=151000, fit_nb=5057, fit_nb_left=1216, n_col=2000, n_s=90,
+        budget_gb=22.0, psi_face_bytes=f_45k, n_parent=5, orbit_width=4,
+        factor_on_face=True, host_budget_bytes=1.0e9, backend="CUDA",
+    )
+    assert p_no_host_room.b_host_staged is False
+    assert p_no_host_room.g_tile == 1008
+
+    # LOW-3: rectangular (2, 8) mesh uses px=2 instead of isqrt(16)=4 for 1-q g_tile & vq_1q_route.
+    p_sq = plan_zeta_route_g(
+        meta=meta_45k, mesh_xy=mesh_sq, n_q_selected=5, ngkmax=151000,
+        psi_ngkmax=151000, fit_nb=5057, fit_nb_left=1216, n_col=2000, n_s=90,
+        budget_gb=22.0, psi_face_bytes=f_45k, n_parent=5, orbit_width=4,
+        factor_on_face=True, host_budget_bytes=51.2e9, backend="CUDA",
+    )
+    p_rect = plan_zeta_route_g(
+        meta=meta_45k, mesh_xy=mesh_rect, n_q_selected=5, ngkmax=151000,
+        psi_ngkmax=151000, fit_nb=5057, fit_nb_left=1216, n_col=2000, n_s=90,
+        budget_gb=22.0, psi_face_bytes=f_45k, n_parent=5, orbit_width=4,
+        factor_on_face=True, host_budget_bytes=51.2e9, backend="CUDA",
+    )
+    assert p_rect.g_tile < p_sq.g_tile
+
+    d_rect = Deck(
+        nk=9, n_parent=5, nq=5, ns=1, nb=5057, nb_qp=1216, ng=151000,
+        fft=(128, 128, 128), nmu=45120, kgrid=(3, 3, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
+    )
+    vq_sq, is_1q_sq = vq_1q_route(d_rect, 16, budget=22.0e9, platform="CUDA", mesh_shape=(4, 4))
+    vq_rect, is_1q_rect = vq_1q_route(d_rect, 16, budget=22.0e9, platform="CUDA", mesh_shape=(2, 8))
+    assert is_1q_sq and is_1q_rect
+    assert vq_sq > 0 and vq_rect > 0
+
+    # MEDIUM-2: host_bytes and memory_plan include z_store_host + QM during 1-q V(q).
+    d_vq = Deck(
+        nk=9, n_parent=5, nq=5, ns=1, nb=2000, nb_qp=400, ng=40000,
+        fft=(96, 96, 96), nmu=45120, kgrid=(3, 3, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
+    )
+    # Budget 20 GB forces vq_1q_host=True while ZStore (~9 GB) + QM (~10.2 GB) live on host.
+    hb_vq = host_bytes(d_vq, 16, budget=20.0e9, platform="CUDA", mesh_shape=(4, 4))
+    plan_vq = mp.build_gw_memory_plan(
+        nk=9, n_parent=5, nq_irr=5, nb_sigma=400, nb_chi=2000, n_mu=45120, nspinor=1,
+        mesh_shape=(4, 4), budget_bytes=20.0e9, limit_bytes=25.0e9, total_bytes=30.0e9,
+        linalg="distributed", backend="CUDA", ngkmax=40000, compute_mode="gn_ppm",
+        sys_dim=2, fft_grid=(96, 96, 96), kgrid=(3, 3, 1), trs_allowed=True,
+        persist_w0=True, write_zeta_file=False,
+    )
+    qm_45k = 5.0 * (45120.0 ** 2) * 16.0 / 16.0
+    z_vq_store = 5.0 * 45120.0 * 40000.0 * 16.0 / 16.0
+    assert hb_vq >= HOST_BASE + qm_45k + z_vq_store - 1e8
+    assert plan_vq.host_peak_bytes is not None
+    assert plan_vq.host_peak_bytes >= qm_45k + z_vq_store - 1e8

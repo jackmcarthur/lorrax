@@ -410,22 +410,32 @@ def _fit_mubatch(
     rank_sh = NamedSharding(mesh_xy, P(('x', 'y')))
     tabs = (tuple(_device_put_process_local(np.asarray(a), rep) for a in cyl[:2]),
             tuple(_device_put_process_local(a, rep) for a in zt))
-    dummy_slot_dev = (_device_put_process_local(np.int32(0), rep)
-                      if use_host_psi else None)
+    d_own_sh = NamedSharding(mesh_xy, P(None, None, ('x', 'y'), None, None))
 
-    def launch_args(beta, mb, *, slot_dev=None):
+    def launch_args(beta, mb):
         slots = mb.mu[beta]
         live = (slots >= 0).astype(np.float64)
         xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
         lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
                    for a in (mb.left_perm[beta], mb.left_L[beta]))
-        psi_op = (slot_dev if slot_dev is not None else dummy_slot_dev) if use_host_psi else cbar
-        return (psi_op, *ops, g3, _device_put_process_local(xmu, rep),
+        return (cbar, *ops, g3, _device_put_process_local(xmu, rep),
                 _device_put_process_local(live, rep), *tabs, unf, lt)
 
     equal_windows = bool(np.array_equal(w_l, w_r))
     nb_l_split = _resolve_nb_l_split(w_l, equal_windows=equal_windows, nb_p=nb_p)
+    n_lr_fit = 1 if equal_windows else 2
     builds = {}
+
+    def _planes_abs_args(mb):
+        S_ = jax.ShapeDtypeStruct
+        d_abs = S_(
+            (n_par, ns, P_ * n_lr_fit * int(mb.c), ns, P_ * ngk_l + 1),
+            jnp.complex128, sharding=d_own_sh)
+        lt_abs = tuple(
+            S_(a.shape, a.dtype, sharding=rank_sh)
+            for a in (mb.left_perm[0], mb.left_L[0])
+        )
+        return (d_abs, ops[2], *tabs, unf, lt_abs)
 
     def build(c_max, n_blk=None):
         """The batch executable at ``c_max`` rows per owner (runtime.aot_memory.check_chunk)."""
@@ -439,22 +449,28 @@ def _fit_mubatch(
                 compiled = fut.result()
             builds[int(c_max)] = (mb_p, c_out_p, n_blk_p, kern_args, kernel, compiled)
             return compiled
-        kern_args = dict(
+        planes_args = dict(
             mesh=mesh_xy, kgrid=kgrid, fft_grid=fft_grid, ns=ns, b=int(mb.b),
             q_sel=q_sel_arr, q_axis=q_axis, q_neg=q_neg_idx, qvec_frac=q_frac,
             n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
             plane_from_col=plane_from_col, n_pg=int(plan.r_sub),
             axis=axis, n_src=n_par, vertices=vertices, c_out=c_out, n_blk=n_blk,
-            n_pc=int(plan.p_chunk(int(mb.b))), vertex_terms=vertex_terms,
-            equal_windows=equal_windows, zc_static=zt[0],
-            nb_l_split=nb_l_split)
-        if use_host_psi:
-            kern_args["psi_source"] = "host"
-            kern_args["psi_local_shape"] = (n_par, nb_p, ns, ngk_l)
-        kernel = zmb.make_route_g_kernel(**kern_args)
+            vertex_terms=vertex_terms, equal_windows=equal_windows, zc_static=zt[0],
+        )
+        kern_args = dict(
+            planes_args,
+            n_pc=int(plan.p_chunk(int(mb.b))),
+            nb_l_split=nb_l_split,
+        )
         from runtime.aot_memory import cached_compile
-        with timing.section("zeta_fit.mubatch.compile"):
-            compiled = cached_compile(kernel, *launch_args(0, mb))
+        if use_host_psi:
+            kernel = zmb.make_route_g_planes_kernel(**planes_args)
+            with timing.section("zeta_fit.mubatch.compile"):
+                compiled = cached_compile(kernel, *_planes_abs_args(mb))
+        else:
+            kernel = zmb.make_route_g_kernel(**kern_args)
+            with timing.section("zeta_fit.mubatch.compile"):
+                compiled = cached_compile(kernel, *launch_args(0, mb))
         builds[int(c_max)] = (mb, c_out, n_blk, kern_args, kernel, compiled)
         return compiled
 
@@ -463,7 +479,26 @@ def _fit_mubatch(
     # analytic price; its executable is checked before the first batch runs
     # (runtime.aot_memory.check_chunk), the widest orbit the smallest chunk.
     # The lookahead batch keeps one more output live.
-    from runtime.aot_memory import check_chunk
+    from runtime.aot_memory import check_chunk, compiled_new_bytes, step_up
+
+    def _extra_bytes(c_val, compiled):
+        rows_bytes = int(compiled.memory_analysis().output_size_in_bytes)
+        if not use_host_psi:
+            return rows_bytes
+        rec = builds.get(int(c_val))
+        mb_c = (rec[0] if rec is not None
+                else zmb.best_owner_orbit_batches(k_unfold_plan, mu_pad, P_, c_max=int(c_val)))
+        n_pc_c = int(plan.p_chunk(int(mb_c.b)))
+        nb_c_1_c, nb_c_2_c = zmb.route_g_band_chunk_widths(
+            n_pc=n_pc_c, ns=ns, b=int(mb_c.b), ngk_l=ngk_l, nb_tot=nb_p,
+            nb_l_split=nb_l_split, equal_windows=equal_windows, psi_source='host')
+        d_bytes_c = 16 * n_par * ns * (n_lr_fit * int(mb_c.c)) * ns * (P_ * ngk_l + 1)
+        s0_peak_c = zmb.route_g_host_stage0_peak_bytes(
+            n_src=n_par, n_pc=n_pc_c, ns=ns, b=int(mb_c.b), c=int(mb_c.c),
+            ngk_l=ngk_l, P=P_, nb_c_max=max(nb_c_1_c, nb_c_2_c),
+            equal_windows=equal_windows, rows_bytes=rows_bytes)
+        return max(d_bytes_c + rows_bytes, s0_peak_c - compiled_new_bytes(compiled))
+
     n_pg_plan = int(plan.r_sub)
     at = lambda c: plan.working_set(P_ * c, n_pg_plan, *route_g_plane_chunk(plan, c, P_))
     ws0 = plan.working_set(0, n_pg_plan, 0, 1)
@@ -486,7 +521,7 @@ def _fit_mubatch(
             c_plan, build=build, stage="zeta route-G mu batch", minimum=c_min,
             fixed=at(c_plan) - c_plan * slope - ws0, per_unit=slope,
             room=room, compiled=planned,
-            extra=lambda c, compiled: int(compiled.memory_analysis().output_size_in_bytes))
+            extra=_extra_bytes)
     # check_chunk compares the largest figure any rank read, so every rank
     # built and returns the same chunk.
     agreed = check.chunk
@@ -494,7 +529,6 @@ def _fit_mubatch(
     # Over the room, the plane axis steps up in blocks while that lowers the
     # compiled batch (past that the source stage binds), in lockstep, so the
     # slow path stays reachable.
-    from runtime.aot_memory import compiled_new_bytes, step_up
     n_grp = -(-int(plan.n_planes) // n_pg_plan)
     check_bytes = check.price if check.recompiled else check.compiled_bytes
     n_run, batch_executable = step_up(
@@ -502,19 +536,19 @@ def _fit_mubatch(
         # the fewest blocks ≥ v holding fewer plane groups each (the kernel's ceil(n_grp / n_blk))
         snap=lambda v: v if v < 2 else -(-n_grp // (-(-n_grp // (v - 1)) - 1)),
         build=lambda n: build(agreed, n_blk=n), room=room,
-        figure=lambda ex: compiled_new_bytes(
-            ex, extra=int(ex.memory_analysis().output_size_in_bytes)),
+        figure=lambda ex: compiled_new_bytes(ex, extra=_extra_bytes(agreed, ex)),
         stage="zeta route-G mu batch, plane blocks",
         initial_bytes=check_bytes)
     # The stage's price: the batch executable's compiled figure beside the resident set (the
     # analytic working set only chose the chunk).
-    fit_new_bytes = compiled_new_bytes(batch_executable, extra=int(
-        batch_executable.memory_analysis().output_size_in_bytes))
+    fit_new_bytes = compiled_new_bytes(batch_executable, extra=_extra_bytes(agreed, batch_executable))
     memory.book(memory.priced(fit_new_bytes,
         "route-G mu batch executable (memory_analysis + FFT plans + outputs)", increment=True))
     if n_run != n_blk:
         kern_args = dict(kern_args, n_blk=n_run)
-        n_blk, kernel = n_run, zmb.make_route_g_kernel(**kern_args)
+        n_blk = n_run
+        if not use_host_psi:
+            kernel = zmb.make_route_g_kernel(**kern_args)
     builds.clear()
     b = int(mb.b)
     log.debug(f"  μ-batch executable: new bytes/rank analytic {check.analytic / 1e9:.2f} GB, "
@@ -522,7 +556,7 @@ def _fit_mubatch(
              f"{' (recompiled at ' + str(agreed) + ' rows per owner)' if agreed != c_plan else ''}")
     del check
     split_kernels = {}
-    if debug_print_enabled():
+    if debug_print_enabled() and not use_host_psi:
         # Debug split timers: the same kernel truncated after each stage.
         for stage in ('source', 'planes', 'kconv'):
             split_kernels[stage] = zmb.make_route_g_kernel(**kern_args, stop_at=stage)
@@ -577,22 +611,31 @@ def _fit_mubatch(
     t_batch = 0.0
     n_run = 0
 
-    host_slot_id = None
-    active_slot_dev = None
+    host_pipeline = None
     if use_host_psi:
-        nb_c_1, nb_c_2 = zmb.route_g_band_chunk_widths(
-            n_pc=kern_args['n_pc'], ns=ns, b=b, ngk_l=ngk_l, nb_tot=nb_p,
-            nb_l_split=nb_l_split, equal_windows=equal_windows)
-        _reader = zmb.make_host_psi_reader(
-            host_tiles, n_pc=kern_args['n_pc'], nb_c=nb_c_1,
-            nb_l_split=nb_l_split, nb_c_r=nb_c_2, ns_out=ns,
-            zero_small_spinors=zero_small_spinors)
-        host_slot_id = zmb.register_host_psi_reader(_reader)
-        active_slot_dev = _device_put_process_local(np.int32(host_slot_id), rep)
+        host_pipeline = zmb.RouteGHostPipeline(
+            mesh=mesh_xy, fft_grid=fft_grid, ns=ns, b=b,
+            n_src=n_par, n_pc=int(kern_args['n_pc']), ngk_l=ngk_l, nb_l_tot=nb_p,
+            planes_ex=batch_executable, equal_windows=equal_windows,
+            nb_l_split=nb_l_split,
+        )
 
     def launch(beta):
         """Dispatch batch β (asynchronous); the caller writes it later."""
-        return batch_executable(*launch_args(beta, mb, slot_dev=active_slot_dev))
+        if use_host_psi:
+            slots = mb.mu[beta]
+            live = (slots >= 0).astype(np.float64)
+            xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
+            lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
+                       for a in (mb.left_perm[beta], mb.left_L[beta]))
+            return host_pipeline.run_batch(
+                host_tiles, ops[0], ops[1], ops[2], g3,
+                _device_put_process_local(xmu, rep),
+                _device_put_process_local(live, rep),
+                *tabs, unf, lt,
+                zero_small_spinors=zero_small_spinors,
+            )
+        return batch_executable(*launch_args(beta, mb))
 
     if debug_print_enabled():
         # The collectives of one batch, read from the compiled HLO: the
@@ -642,6 +685,11 @@ def _fit_mubatch(
             for beta in range(n_batch):
                 t0 = time.perf_counter()
                 rows = pending
+                if use_host_psi:
+                    # Wait for planes_ex(beta) to finish and free D(beta)/Fa(beta)
+                    # before Stage 0(beta+1) allocates D(beta+1), while still
+                    # overlapping store.write_batch(beta, rows) with planes_ex(beta+1).
+                    jax.block_until_ready(rows)
                 pending = launch(beta + 1) if beta + 1 < n_batch else None
                 for store, r in zip(stores, rows):
                     store.write_batch(beta, r)
@@ -656,7 +704,7 @@ def _fit_mubatch(
                 if n_run % 10 == 0:
                     log.debug(_host_mem(f"after μ-batch {n_run}"))
                 if split_kernels and beta in (1, 2):
-                    args = launch_args(beta, mb, slot_dev=active_slot_dev)
+                    args = launch_args(beta, mb)
                     t_stage = {}
                     for stage, kfn in list(split_kernels.items()) + [('full', kernel)]:
                         ts = time.perf_counter()
@@ -677,9 +725,9 @@ def _fit_mubatch(
         if pending is not None:
             jax.block_until_ready(pending)
             pending = None
-        if host_slot_id is not None:
-            zmb.unregister_host_psi_reader(host_slot_id)
-            host_slot_id = None
+        if host_pipeline is not None:
+            host_pipeline.close()
+            host_pipeline = None
         if use_host_psi and release_host_psi and parent_psi is not None:
             parent_psi.release()
     _fit_details = (("effective rank", charge_rank_text),) if charge_rank_text else ()
@@ -990,7 +1038,7 @@ def fit_zeta_to_h5(
         _c_out_pre, _n_blk_pre = _route_g_plane_chunk(mubatch_plan, int(_mb_pre.c), _P)
         _q_sel_pre = (np.arange(nk_tot, dtype=np.int32) if q_irr_full_idx is None
                       else np.asarray(q_irr_full_idx, dtype=np.int32))
-        _kern_args_pre = dict(
+        _planes_args_pre = dict(
             mesh=mesh_xy, kgrid=tuple(int(v) for v in kgrid), fft_grid=_fft_grid,
             ns=int(meta.nspinor), b=int(_mb_pre.b),
             q_sel=_q_sel_pre, q_axis=_q_ax_pre, q_neg=_q_neg_idx,
@@ -999,48 +1047,65 @@ def fit_zeta_to_h5(
             plane_from_col=_plane_from_col_pre, n_pg=int(mubatch_plan.r_sub),
             axis=_axis, n_src=_n_par_pre, vertices=vertices,
             c_out=_c_out_pre, n_blk=_n_blk_pre,
-            n_pc=int(mubatch_plan.p_chunk(int(_mb_pre.b))),
             vertex_terms=_vertex_terms, equal_windows=_eq_win_pre,
-            zc_static=_zt_pre[0], nb_l_split=_nb_l_split_pre)
-        if _use_host_pre:
-            _kern_args_pre["psi_source"] = "host"
-            _kern_args_pre["psi_local_shape"] = (
-                _n_par_pre, _nb_p_pre, int(meta.nspinor), _ngk_c_pre // _P)
-        _kern_pre = _zmb.make_route_g_kernel(**_kern_args_pre)
+            zc_static=_zt_pre[0])
+        _kern_args_pre = dict(
+            _planes_args_pre,
+            n_pc=int(mubatch_plan.p_chunk(int(_mb_pre.b))),
+            nb_l_split=_nb_l_split_pre)
         _rep_sh = NamedSharding(mesh_xy, P())
         _rank_sh = NamedSharding(mesh_xy, P(('x', 'y')))
         _g_sh = NamedSharding(mesh_xy, P(None, None, None, ('x', 'y')))
         _g3_sh = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
+        _d_own_sh_pre = NamedSharding(mesh_xy, P(None, None, ('x', 'y'), None, None))
         _ngk_child_pre = int(wfn.gvecs(k="full_bz").shape[1])
         _spin_shape_pre = tuple(int(v) for v in np.asarray(k_unfold_plan.spin_action_full).shape)
         _S = jax.ShapeDtypeStruct
-        _psi_abs_pre = (
-            _S((), jnp.int32, sharding=_rep_sh)
-            if _use_host_pre else
-            _S((_n_par_pre, _nb_p_pre, _ns_pre, _ngk_c_pre), parent_psi.psi_G.dtype, sharding=_g_sh)
+        _unf_abs_pre = (
+            _S((nk_tot,), jnp.int32, sharding=_rep_sh),
+            _S((nk_tot,), jnp.int32, sharding=_rep_sh),
+            _S((nk_tot,), jnp.bool_, sharding=_rep_sh),
+            _S(_spin_shape_pre, jnp.complex128, sharding=_rep_sh),
+            _S((nk_tot, _ngk_child_pre), jnp.int32, sharding=_rep_sh),
+            _S((nk_tot, _ngk_child_pre), jnp.complex128, sharding=_rep_sh),
+            _S((nk_tot, 3), jnp.float64, sharding=_rep_sh),
         )
-        _abs_args = (
-            _psi_abs_pre,
-            _S((_nb_p_pre,), _wl_pre.dtype, sharding=_rep_sh),
-            _S((_nb_p_pre,), _wr_pre.dtype, sharding=_rep_sh),
-            _S((_n_par_pre, 3), jnp.float64, sharding=_rep_sh),
-            _S((_n_par_pre, _ngk_c_pre, 3), jnp.int32, sharding=_g3_sh),
-            _S((int(_mb_pre.b), 3), jnp.float64, sharding=_rep_sh),
-            _S((int(_mb_pre.b),), jnp.float64, sharding=_rep_sh),
-            tuple(_S(np.asarray(a).shape, np.asarray(a).dtype, sharding=_rep_sh) for a in _cyl_pre[:2]),
-            tuple(_S(a.shape, a.dtype, sharding=_rep_sh) for a in _zt_pre),
-            (
-                _S((nk_tot,), jnp.int32, sharding=_rep_sh),
-                _S((nk_tot,), jnp.int32, sharding=_rep_sh),
-                _S((nk_tot,), jnp.bool_, sharding=_rep_sh),
-                _S(_spin_shape_pre, jnp.complex128, sharding=_rep_sh),
-                _S((nk_tot, _ngk_child_pre), jnp.int32, sharding=_rep_sh),
-                _S((nk_tot, _ngk_child_pre), jnp.complex128, sharding=_rep_sh),
-                _S((nk_tot, 3), jnp.float64, sharding=_rep_sh),
-            ),
-            tuple(_S(a.shape, a.dtype, sharding=_rank_sh)
-                  for a in (_mb_pre.left_perm[0], _mb_pre.left_L[0])),
-        )
+        _cyl_abs_pre = tuple(
+            _S(np.asarray(a).shape, np.asarray(a).dtype, sharding=_rep_sh) for a in _cyl_pre[:2])
+        _zt_abs_pre = tuple(_S(a.shape, a.dtype, sharding=_rep_sh) for a in _zt_pre)
+        _lt_abs_pre = tuple(
+            _S(a.shape, a.dtype, sharding=_rank_sh)
+            for a in (_mb_pre.left_perm[0], _mb_pre.left_L[0]))
+        if _use_host_pre:
+            _n_lr_pre = 1 if _eq_win_pre else 2
+            _kern_pre = _zmb.make_route_g_planes_kernel(**_planes_args_pre)
+            _abs_args = (
+                _S((_n_par_pre, int(meta.nspinor), _P * _n_lr_pre * int(_mb_pre.c),
+                    int(meta.nspinor), _ngk_c_pre + 1), jnp.complex128, sharding=_d_own_sh_pre),
+                _S((_n_par_pre, 3), jnp.float64, sharding=_rep_sh),
+                _cyl_abs_pre,
+                _zt_abs_pre,
+                _unf_abs_pre,
+                _lt_abs_pre,
+            )
+        else:
+            _kern_pre = _zmb.make_route_g_kernel(**_kern_args_pre)
+            _psi_abs_pre = _S(
+                (_n_par_pre, _nb_p_pre, _ns_pre, _ngk_c_pre),
+                parent_psi.psi_G.dtype, sharding=_g_sh)
+            _abs_args = (
+                _psi_abs_pre,
+                _S((_nb_p_pre,), _wl_pre.dtype, sharding=_rep_sh),
+                _S((_nb_p_pre,), _wr_pre.dtype, sharding=_rep_sh),
+                _S((_n_par_pre, 3), jnp.float64, sharding=_rep_sh),
+                _S((_n_par_pre, _ngk_c_pre, 3), jnp.int32, sharding=_g3_sh),
+                _S((int(_mb_pre.b), 3), jnp.float64, sharding=_rep_sh),
+                _S((int(_mb_pre.b),), jnp.float64, sharding=_rep_sh),
+                _cyl_abs_pre,
+                _zt_abs_pre,
+                _unf_abs_pre,
+                _lt_abs_pre,
+            )
         _fut_pre = _compile_ahead(_kern_pre, *_abs_args)
         _precompiled_route_g[(int(_c_plan_pre), int(_n_blk_pre))] = (
             _mb_pre, _c_out_pre, _n_blk_pre, _kern_args_pre, _kern_pre, _fut_pre)
@@ -1168,17 +1233,21 @@ def fit_zeta_to_h5(
             _factor = factor_c_q(
                 C_q_flat, mesh_xy, vertex_mu_L=v,
                 n_rmu_logical=n_rmu_solve, solver_kind=_kind,
-                zeta_rcond=zeta_rcond, consume=(v == 0))
+                zeta_rcond=zeta_rcond, consume=(v == 0),
+                return_q_host_spill=bool(v == 0 and getattr(mubatch_plan, "b_host_staged", False)))
             if v == 0:
                 # The charge cut's kept rank, read on the host by its report.
                 _charge_rank = cplus.take_rank()
-            # The charge factor is one array; a current factor is (factor, piv).
+            # The charge factor is one array (or QHostSpill); a current factor is (factor, piv).
             L_q, lu_piv = _factor if v != 0 else (_factor, None)
             if v != 0 and lu_piv is None:
                 _kind = 'inverse'      # the mesh route: C⁻¹ on the face (core.transverse_factor_layout)
-            timing.stage_wait(L_q)
+            from common.collectives import QHostSpill as _QHostSpill
+            _is_b_host = isinstance(L_q, _QHostSpill)
+            if not _is_b_host:
+                timing.stage_wait(L_q)
             log.debug(f"  μ_L={v} factor: {_kind} -> "
-                     f"{'hoisted pivoted LU' if lu_piv is not None else 'C^-1 on the face' if _kind == 'inverse' else 'B on the face'} "
+                     f"{'hoisted pivoted LU' if lu_piv is not None else 'C^-1 on the face' if _kind == 'inverse' else 'B on host (QHostSpill)' if _is_b_host else 'B on the face'} "
                      f"{tuple(L_q.shape)}, back-solve {'on the q owners' if lu_piv is not None else 'on the face'}")
         with timing.section("zeta_fit.factor_residency"):
             L_q, lu_piv = zeta_factor_resident(
@@ -1435,14 +1504,8 @@ class _Tier3ChannelRunner:
         # Build abstract args for single upfront compile + check_chunk + step_up.
         S = jax.ShapeDtypeStruct
         g_sh = NamedSharding(mesh_xy, P(None, None, None, ('x', 'y')))
-        psi_src_kind = 'host' if self.is_host_passes else 'resident'
-        if self.is_host_passes:
-            psi_abs_lr = (
-                S((), jnp.int32, sharding=self.rep),
-                S((), jnp.int32, sharding=self.rep),
-            )
-            psi_abs_diag = S((), jnp.int32, sharding=self.rep)
-        else:
+        d_own_sh = NamedSharding(mesh_xy, P(None, None, ('x', 'y'), None, None))
+        if not self.is_host_passes:
             psi_abs_lr = (
                 S((n_par, self.nb_l_car, self.ns_out, int(ngk_c)), jnp.complex128, sharding=g_sh),
                 S((n_par, self.nb_r_car, self.ns_out, int(ngk_c)), jnp.complex128, sharding=g_sh),
@@ -1457,6 +1520,12 @@ class _Tier3ChannelRunner:
                 S(a.shape, a.dtype, sharding=self.rank_sh)
                 for a in (mb_loc.left_perm[0], mb_loc.left_L[0])
             )
+            if self.is_host_passes:
+                n_lr_loc = 1 if diag else 2
+                d_abs = S(
+                    (n_par, self.ns_out, P_ * n_lr_loc * int(mb_loc.c), self.ns_out, int(ngk_c) + 1),
+                    jnp.complex128, sharding=d_own_sh)
+                return (d_abs, self.kpar_dev, *self.tabs, self.unf, lt_abs)
             xmu_abs = S((int(mb_loc.b), 3), jnp.float64, sharding=self.rep)
             live_abs = S((int(mb_loc.b),), jnp.float64, sharding=self.rep)
             if diag:
@@ -1467,8 +1536,8 @@ class _Tier3ChannelRunner:
 
         builds = {}
 
-        def _make_kern_args(mb_loc, c_out_loc, n_blk_loc, *, diag: bool = False):
-            ka = dict(
+        def _make_planes_args(mb_loc, c_out_loc, n_blk_loc, *, diag: bool = False):
+            return dict(
                 mesh=mesh_xy, kgrid=kgrid, fft_grid=fft_grid, ns=self.ns_out, b=int(mb_loc.b),
                 q_sel=self.q_sel_arr, q_axis=self.q_axis,
                 q_neg=(None if diag else self.q_neg_idx), qvec_frac=q_frac,
@@ -1476,9 +1545,16 @@ class _Tier3ChannelRunner:
                 plane_from_col=plane_from_col, n_pg=int(plan.r_sub),
                 axis=axis, n_src=n_par, vertices=self.vertices,
                 c_out=c_out_loc, n_blk=n_blk_loc,
-                n_pc=int(plan.p_chunk(int(mb_loc.b))), vertex_terms=vertex_terms,
+                vertex_terms=vertex_terms,
                 equal_windows=bool(diag), zc_static=zt[0],
-                psi_source=psi_src_kind,
+            )
+
+        def _make_kern_args(mb_loc, c_out_loc, n_blk_loc, *, diag: bool = False):
+            pa = _make_planes_args(mb_loc, c_out_loc, n_blk_loc, diag=diag)
+            ka = dict(
+                pa,
+                n_pc=int(plan.p_chunk(int(mb_loc.b))),
+                psi_source='resident',
                 psi_local_shape=(n_par, self.nb_l_car, self.ns_out, ngk_l),
                 split_lr_psi=(not diag),
                 psi_r_local_shape=(None if diag else (n_par, self.nb_r_car, self.ns_out, ngk_l)),
@@ -1490,11 +1566,34 @@ class _Tier3ChannelRunner:
             c_out_loc, n_blk_ = route_g_plane_chunk(plan, int(mb_loc.c), P_)
             n_blk_loc = n_blk_ if n_blk is None else int(n_blk)
             ka = _make_kern_args(mb_loc, c_out_loc, n_blk_loc, diag=False)
-            kern = zmb.make_route_g_kernel(**ka)
+            if self.is_host_passes:
+                kern = zmb.make_route_g_planes_kernel(
+                    **_make_planes_args(mb_loc, c_out_loc, n_blk_loc, diag=False))
+            else:
+                kern = zmb.make_route_g_kernel(**ka)
             with timing.section("zeta_fit.mubatch.compile"):
                 comp = cached_compile(kern, *_abs_launch(mb_loc, diag=False))
             builds[int(c_max)] = (mb_loc, c_out_loc, n_blk_loc, ka, kern, comp)
             return comp
+
+        def _extra_t3(c_val, compiled):
+            rows_bytes = int(compiled.memory_analysis().output_size_in_bytes)
+            if not self.is_host_passes:
+                return rows_bytes
+            rec = builds.get(int(c_val))
+            mb_c = (rec[0] if rec is not None
+                    else zmb.best_owner_orbit_batches(k_unfold_plan, mu_pad, P_, c_max=int(c_val)))
+            n_pc_c = int(plan.p_chunk(int(mb_c.b)))
+            nb_c_1_c, nb_c_2_c = zmb.route_g_band_chunk_widths(
+                n_pc=n_pc_c, ns=self.ns_out, b=int(mb_c.b), ngk_l=ngk_l,
+                nb_tot=self.nb_l_car, nb_r_tot=self.nb_r_car,
+                split_lr_psi=True, psi_source='host')
+            d_bytes_c = 16 * n_par * self.ns_out * (2 * int(mb_c.c)) * self.ns_out * (int(ngk_c) + 1)
+            s0_peak_c = zmb.route_g_host_stage0_peak_bytes(
+                n_src=n_par, n_pc=n_pc_c, ns=self.ns_out, b=int(mb_c.b), c=int(mb_c.c),
+                ngk_l=ngk_l, P=P_, nb_c_max=max(nb_c_1_c, nb_c_2_c),
+                equal_windows=False, rows_bytes=rows_bytes)
+            return max(d_bytes_c + rows_bytes, s0_peak_c - compiled_new_bytes(compiled))
 
         n_pg_plan = int(plan.r_sub)
         at = lambda c: plan.working_set(P_ * c, n_pg_plan, *route_g_plane_chunk(plan, c, P_))
@@ -1510,7 +1609,7 @@ class _Tier3ChannelRunner:
                 c_plan, build=build, stage="zeta route-G Tier-3 mu batch",
                 minimum=c_min, fixed=at(c_plan) - c_plan * slope - ws0,
                 per_unit=slope, room=room, compiled=planned,
-                extra=lambda c, compiled: int(compiled.memory_analysis().output_size_in_bytes))
+                extra=_extra_t3)
         agreed = chk.chunk
         mb, c_out, n_blk, kern_args, _kernel, batch_ex = builds[agreed]
         n_grp = -(-int(plan.n_planes) // n_pg_plan)
@@ -1519,12 +1618,10 @@ class _Tier3ChannelRunner:
             n_blk, n_grp, compiled=batch_ex,
             snap=lambda v: v if v < 2 else -(-n_grp // (-(-n_grp // (v - 1)) - 1)),
             build=lambda n: build(agreed, n_blk=n), room=room,
-            figure=lambda ex: compiled_new_bytes(
-                ex, extra=int(ex.memory_analysis().output_size_in_bytes)),
+            figure=lambda ex: compiled_new_bytes(ex, extra=_extra_t3(agreed, ex)),
             stage="zeta route-G Tier-3 mu batch, plane blocks",
             initial_bytes=check_bytes)
-        fit_new_bytes = compiled_new_bytes(
-            batch_ex, extra=int(batch_ex.memory_analysis().output_size_in_bytes))
+        fit_new_bytes = compiled_new_bytes(batch_ex, extra=_extra_t3(agreed, batch_ex))
         memory.book(memory.priced(
             fit_new_bytes, "route-G Tier-3 mu batch executable", increment=True))
         if n_run_blk != n_blk:
@@ -1537,12 +1634,32 @@ class _Tier3ChannelRunner:
         self.n_blk = int(n_blk)
         self.kern_args = kern_args
         self.batch_executable = batch_ex
+        self.host_pipeline = None
         self.diag_executable = None
+        self.diag_host_pipeline = None
         self.diag_kern_args = None
+        if self.is_host_passes:
+            self.host_pipeline = zmb.RouteGHostPipeline(
+                mesh=mesh_xy, fft_grid=fft_grid, ns=self.ns_out, b=int(mb.b),
+                n_src=n_par, n_pc=int(kern_args['n_pc']), ngk_l=ngk_l,
+                nb_l_tot=self.nb_l_car, planes_ex=batch_ex,
+                equal_windows=False, split_lr_psi=True, nb_r_tot=self.nb_r_car,
+            )
         if self.symmetric_mode:
             self.diag_kern_args = _make_kern_args(mb, self.c_out, self.n_blk, diag=True)
-            diag_kern = zmb.make_route_g_kernel(**self.diag_kern_args)
+            if self.is_host_passes:
+                diag_kern = zmb.make_route_g_planes_kernel(
+                    **_make_planes_args(mb, self.c_out, self.n_blk, diag=True))
+            else:
+                diag_kern = zmb.make_route_g_kernel(**self.diag_kern_args)
             self.diag_executable = cached_compile(diag_kern, *_abs_launch(mb, diag=True))
+            if self.is_host_passes:
+                self.diag_host_pipeline = zmb.RouteGHostPipeline(
+                    mesh=mesh_xy, fft_grid=fft_grid, ns=self.ns_out, b=int(mb.b),
+                    n_src=n_par, n_pc=int(kern_args['n_pc']), ngk_l=ngk_l,
+                    nb_l_tot=self.nb_l_car, planes_ex=self.diag_executable,
+                    equal_windows=True, split_lr_psi=False,
+                )
 
         b = int(mb.b)
         host_budget = min(plan.host_budget_bytes, host_bytes_per_process(_ZSTORE_HOST_FRAC))
@@ -1599,6 +1716,13 @@ class _Tier3ChannelRunner:
         return (_device_put_process_local(xmu, self.rep),
                 _device_put_process_local(live, self.rep), lt)
 
+    def close(self) -> None:
+        """Release any reusable host ring buffers held by Tier-3 host pipelines."""
+        if self.host_pipeline is not None:
+            self.host_pipeline.close()
+        if self.diag_host_pipeline is not None:
+            self.diag_host_pipeline.close()
+
     def run_pass(
         self,
         *,
@@ -1611,73 +1735,68 @@ class _Tier3ChannelRunner:
         diag: bool = False,
     ) -> None:
         """Execute one Tier-3 outer pass over all μ-batches and accumulate into ZStore(s)."""
-        from isdf import zeta_mubatch as zmb
         n_batch = int(self.mb.n_batch)
-        b = int(self.mb.b)
-        n_pc = int(self.kern_args['n_pc'])
         w_l = np.zeros((self.nb_l_car,), dtype=np.float64)
         w_l[:int(l_len)] = 1.0
         w_l_dev = _device_put_process_local(w_l, self.rep)
 
-        slot_ids: list[int] = []
         pending = None
         rows = None
         try:
             if diag:
                 if self.is_host_passes:
-                    nb_c_1, _ = zmb.route_g_band_chunk_widths(
-                        n_pc=n_pc, ns=self.ns_out, b=b, ngk_l=self.ngk_l,
-                        nb_tot=self.nb_l_car, equal_windows=True)
-                    sid = zmb.register_host_psi_reader(zmb.make_host_psi_reader(
-                        psi_l, n_pc=n_pc, nb_c=nb_c_1, ns_out=self.ns_out,
-                        zero_small_spinors=self.zero_small_spinors))
-                    slot_ids.append(sid)
-                    psi_op = _device_put_process_local(np.int32(sid), self.rep)
+                    def launch(beta):
+                        xmu_d, live_d, lt = self._batch_operands(beta)
+                        return self.diag_host_pipeline.run_batch(
+                            psi_l, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
+                            xmu_d, live_d, *self.tabs, self.unf, lt,
+                            l_len=int(l_len),
+                            zero_small_spinors=self.zero_small_spinors,
+                        )
                 else:
                     psi_op = self._prepare_device_psi(psi_l)
 
-                def launch(beta):
-                    xmu_d, live_d, lt = self._batch_operands(beta)
-                    return self.diag_executable(
-                        psi_op, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
-                        xmu_d, live_d, *self.tabs, self.unf, lt)
+                    def launch(beta):
+                        xmu_d, live_d, lt = self._batch_operands(beta)
+                        return self.diag_executable(
+                            psi_op, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
+                            xmu_d, live_d, *self.tabs, self.unf, lt)
             else:
                 w_r = np.zeros((self.nb_r_car,), dtype=np.float64)
                 w_r[:int(r_len)] = 1.0
                 w_r_dev = _device_put_process_local(w_r, self.rep)
-                inc_dev = _device_put_process_local(np.float64(include_l_in_r), self.rep)
                 if self.is_host_passes:
-                    nb_c_1, nb_c_2 = zmb.route_g_band_chunk_widths(
-                        n_pc=n_pc, ns=self.ns_out, b=b, ngk_l=self.ngk_l,
-                        nb_tot=self.nb_l_car, nb_r_tot=self.nb_r_car,
-                        split_lr_psi=True)
-                    sid_l = zmb.register_host_psi_reader(zmb.make_host_psi_reader(
-                        psi_l, n_pc=n_pc, nb_c=nb_c_1, ns_out=self.ns_out,
-                        zero_small_spinors=self.zero_small_spinors))
-                    slot_ids.append(sid_l)
-                    sid_r = zmb.register_host_psi_reader(zmb.make_host_psi_reader(
-                        psi_r, n_pc=n_pc, nb_c=nb_c_2, ns_out=self.ns_out,
-                        zero_small_spinors=self.zero_small_spinors))
-                    slot_ids.append(sid_r)
-                    psi_op = (
-                        _device_put_process_local(np.int32(sid_l), self.rep),
-                        _device_put_process_local(np.int32(sid_r), self.rep),
-                    )
+                    inc_f = float(include_l_in_r)
+
+                    def launch(beta):
+                        xmu_d, live_d, lt = self._batch_operands(beta)
+                        return self.host_pipeline.run_batch(
+                            psi_l, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
+                            xmu_d, live_d, *self.tabs, self.unf, lt,
+                            host_tiles_r=psi_r,
+                            include_l_in_r=inc_f,
+                            l_len=int(l_len),
+                            r_len=int(r_len),
+                            zero_small_spinors=self.zero_small_spinors,
+                        )
                 else:
+                    inc_dev = _device_put_process_local(np.float64(include_l_in_r), self.rep)
                     psi_op = (
                         self._prepare_device_psi(psi_l),
                         self._prepare_device_psi(psi_r),
                     )
 
-                def launch(beta):
-                    xmu_d, live_d, lt = self._batch_operands(beta)
-                    return self.batch_executable(
-                        psi_op, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
-                        xmu_d, live_d, *self.tabs, self.unf, lt, inc_dev)
+                    def launch(beta):
+                        xmu_d, live_d, lt = self._batch_operands(beta)
+                        return self.batch_executable(
+                            psi_op, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
+                            xmu_d, live_d, *self.tabs, self.unf, lt, inc_dev)
 
             pending = launch(0)
             for beta in range(n_batch):
                 rows = pending
+                if self.is_host_passes:
+                    jax.block_until_ready(rows)
                 pending = launch(beta + 1) if beta + 1 < n_batch else None
                 for st, r in zip(self._store_list, rows):
                     st.write_batch(beta, r, accumulate=accumulate)
@@ -1694,8 +1813,6 @@ class _Tier3ChannelRunner:
             if pending is not None:
                 jax.block_until_ready(pending)
                 pending = None
-            for sid in slot_ids:
-                zmb.unregister_host_psi_reader(sid)
 
 
 def stream_parent_psi_and_zstores(
@@ -1837,8 +1954,15 @@ def stream_parent_psi_and_zstores(
         float(n_par * (nb_l_car + nb_r_car) * ns_load * ngk_l * 16 * _n_local_dev)
         if is_host_passes else 0.0
     )
+    _b_host_reserve = (
+        float(16 * int(sphere_idx.shape[0]) * int(meta.n_rmu_padded) ** 2 // P_ * _n_local_dev)
+        if getattr(plan, "b_host_staged", False) else 0.0
+    )
     _rem_host_budget = max(
-        0.0, float(_host_bytes_per_proc(_T3_ZSTORE_HOST_FRAC)) - _psi_slab_host_bytes)
+        0.0,
+        float(_host_bytes_per_proc(_T3_ZSTORE_HOST_FRAC))
+        - max(_psi_slab_host_bytes, _b_host_reserve),
+    )
     primary_runner = _Tier3ChannelRunner(
         wfn=wfn, meta=meta, centroid_indices=centroid_indices, mesh_xy=mesh_xy,
         plan=plan, k_unfold_plan=k_unfold_plan, vertices=vertices,
@@ -2011,6 +2135,8 @@ def stream_parent_psi_and_zstores(
                 _release_slab(psi_a)
         finally:
             _release_slab(state.get("slab"))
+            for rnr in all_runners:
+                rnr.close()
             wfn.release_read_staging()
         return SimpleNamespace(
             faces=loaded.faces,
@@ -2107,6 +2233,8 @@ def stream_parent_psi_and_zstores(
         _release_slab(state.get("psi_l"))
         _release_slab(state.get("psi_r"))
         state["psi_l"] = state["psi_r"] = None
+        for rnr in all_runners:
+            rnr.close()
         wfn.release_read_staging()
 
     return SimpleNamespace(

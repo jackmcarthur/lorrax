@@ -523,7 +523,7 @@ def _gw_stages_and_routes(
         s2_tensor = "restart V(q) + psi(mu) load"
     else:
         if fft_ok:
-            z_plan = inv.zeta_plan(deck, ranks, budget=budget, platform=backend)
+            z_plan = inv.zeta_plan(deck, ranks, budget=budget, platform=backend, mesh_shape=(px, py))
             psi_dev = (
                 PsiG if z_plan.source == "resident"
                 else (float(z_plan.breakdown.get("conj ψ(G) slice (device_passes)", 0.0))
@@ -534,17 +534,27 @@ def _gw_stages_and_routes(
                 mubatch_b = mb_base + float(z_plan.store_bytes)
             else:
                 mubatch_b = mb_base
+            b_host_b = float(getattr(z_plan, "b_host_bytes", 0.0))
             if not is_cpu:
-                if z_plan.placement == "host":
-                    host_extra = max(host_extra, float(z_plan.store_bytes) + float(z_plan.psi_host_bytes))
-                elif z_plan.psi_host_bytes > 0.0:
-                    host_extra = max(host_extra, float(z_plan.psi_host_bytes))
+                z_stage_host = (
+                    (float(z_plan.store_bytes) if z_plan.placement == "host" else 0.0)
+                    + float(z_plan.psi_host_bytes)
+                    + b_host_b
+                )
+                host_extra = max(host_extra, z_stage_host)
+            b_host_note = ", B host" if getattr(z_plan, "b_host_staged", False) else ""
             if z_plan.source == "resident":
-                mb_lbl = "zeta mu-batch (route G)"
+                mb_lbl = f"zeta mu-batch (route G{b_host_note})"
             elif z_plan.source == "host":
-                mb_lbl = "zeta mu-batch (host psi stream)"
+                mb_lbl = (
+                    f"zeta mu-batch (host psi{b_host_note})"
+                    if b_host_note else "zeta mu-batch (host psi stream)"
+                )
             else:
-                mb_lbl = f"zeta mu-batch ({z_plan.n_r_passes}-pass stream)"
+                mb_lbl = (
+                    f"zeta mu-batch ({z_plan.n_r_passes}-pass{b_host_note})"
+                    if b_host_note else f"zeta mu-batch ({z_plan.n_r_passes}-pass stream)"
+                )
         else:
             z_plan = None
             psi_dev = PsiG
@@ -575,13 +585,36 @@ def _gw_stages_and_routes(
             )
             if fac_dist_1q_host:
                 host_extra = max(host_extra, QM)
-        if (cct_spill or fac_spill) and not is_cpu:
-            host_extra = max(host_extra, psi_dev)
+        if not is_cpu:
+            b_will_host = bool(
+                fac_dist_1q_host
+                or (z_plan is not None and getattr(z_plan, "b_host_staged", False))
+            )
+            psi_during_fac = (
+                float(z_plan.psi_host_bytes)
+                if (z_plan is not None and z_plan.source == "host")
+                else (psi_dev if fac_spill else 0.0)
+            )
+            t3_z_live = (
+                float(z_plan.store_bytes)
+                if (z_plan is not None and z_plan.source == "host_passes" and z_plan.placement == "host")
+                else 0.0
+            )
+            if cct_spill:
+                host_extra = max(host_extra, psi_dev)
+            if b_will_host:
+                host_extra = max(host_extra, psi_during_fac + QM + t3_z_live)
+            elif fac_spill:
+                host_extra = max(host_extra, psi_dev)
 
-        vq_base, vq_1q_host = inv.vq_1q_route(deck, ranks, budget=budget, platform=backend)
+        vq_base, vq_1q_host = inv.vq_1q_route(deck, ranks, budget=budget, platform=backend, mesh_shape=(px, py))
         vq_b = vq_base + bisp_extra_v
         if vq_1q_host:
-            host_extra = max(host_extra, QM)
+            host_extra = max(
+                host_extra,
+                QM + (float(z_plan.store_bytes)
+                      if (z_plan is not None and z_plan.placement == "host") else 0.0),
+            )
         vq_lbl = "1-q V(q) face GEMM (B host)" if vq_1q_host else "1-q V(q) face GEMM (B+V+M)"
         val_w = inv.validation_width(deck, ranks, budget=budget)
         val_b = QM + F + inv.VALIDATION_PER_Q * val_w * M

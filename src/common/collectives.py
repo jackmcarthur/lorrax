@@ -122,13 +122,16 @@ __all__ = [
     "spill_to_host",
     "restore_from_host",
     "QHostSpill",
+    "AsyncQHostWriter",
     "spill_to_q_host",
     "allocate_q_host_spill",
     "write_q_host_slice",
     "slice_host_spill",
     "release_q_slice",
     "restore_q_host_spill",
+    "restore_q_host_spill_streaming",
     "q_host_spill_nbytes",
+    "put_local_device_shards",
     # reductions and gathers
     "psum_replicate",
     "transpose_xy",
@@ -686,15 +689,58 @@ class QHostSpill:
 
     Each entry ``q_shards[q]`` is either ``None`` (unallocated or already
     released via :func:`release_q_slice`) or a ``dict[Device, np.ndarray]``
-    mapping each local device to its independent contiguous ``(1, *tail)``
-    NumPy array for index ``q``.  Every operation is purely process-local
-    (zero collectives) and supports progressive per-q allocation and release
-    so host RAM stays bounded during 1-q streaming pipelines.
+    mapping each local device to its independent C-contiguous ``(1, *tail)``
+    NumPy array for index ``q``.  On accelerators, buffers may be read-only
+    views over PJRT's owned host literal; callers that mutate in place must
+    check ``buf.flags.writeable`` and copy first.  Every operation is purely
+    process-local (zero collectives) and supports progressive per-q allocation
+    and release so host RAM stays bounded during 1-q streaming pipelines.
     """
     shape: tuple[int, ...]
     dtype: Any
     sharding: Any
     q_shards: list[dict[Any, Any] | None]
+
+
+def _materialize_q_shard_host(buf, *, is_cpu: bool):
+    """Return an independent C-contiguous host ``np.ndarray`` for one shard.
+
+    On accelerators (CUDA/ROCm), ``np.asarray(buf)`` already materializes a
+    fresh host buffer owned by the returned NumPy array (independent of
+    ``arr.delete()``), avoiding a redundant second CPU ``memcpy``.  On CPU,
+    ``np.asarray(buf)`` aliases the JAX CPU buffer, so we make one explicit
+    contiguous copy so ``arr.delete()`` and per-q ``release_q_slice`` remain
+    completely independent.
+    """
+    import numpy as np
+
+    if is_cpu:
+        return np.array(np.asarray(buf), copy=True, order="C")
+    host_arr = np.asarray(buf)
+    if host_arr.flags.c_contiguous:
+        return host_arr
+    return np.ascontiguousarray(host_arr)
+
+
+def _validate_q_host_write(spill: QHostSpill, q0: int, arr) -> tuple[int, int]:
+    """Validate ``(spill, q0, arr)`` for a ``write_q_host_slice`` / async submit."""
+    import numpy as np
+
+    w = int(arr.shape[0])
+    q0_i = int(q0)
+    if q0_i < 0 or q0_i + w > spill.shape[0]:
+        raise IndexError(
+            f"write_q_host_slice [{q0_i}:{q0_i + w}) out of bounds for nq={spill.shape[0]}")
+    if tuple(int(s) for s in arr.shape[1:]) != spill.shape[1:]:
+        raise ValueError(
+            f"write_q_host_slice tail shape {tuple(arr.shape[1:])} != {spill.shape[1:]}")
+    if np.dtype(arr.dtype) != np.dtype(spill.dtype):
+        raise ValueError(
+            f"write_q_host_slice dtype {np.dtype(arr.dtype)} != {np.dtype(spill.dtype)}")
+    if arr.sharding != spill.sharding:
+        raise ValueError(
+            f"write_q_host_slice sharding {arr.sharding!r} != {spill.sharding!r}")
+    return q0_i, w
 
 
 def allocate_q_host_spill(shape: tuple[int, ...], dtype, sharding) -> QHostSpill:
@@ -716,23 +762,48 @@ def allocate_q_host_spill(shape: tuple[int, ...], dtype, sharding) -> QHostSpill
 def spill_to_q_host(arr, *, delete: bool = True) -> QHostSpill:
     """Pull each ``q`` row of ``arr`` into independent per-q host buffers.
 
-    Slices 1 ``q`` at a time on each local shard so host RAM never spikes by
-    ``2 * QM`` during the spill, and guarantees :func:`release_q_slice` truly
-    returns each ``q``'s memory to the OS allocator.  Zero collectives.
+    Slices 1 ``q`` at a time on each local shard so neither GPU HBM nor host
+    RAM spikes by ``2 * QM`` during the spill, avoids redundant GPU slices
+    when ``nq == 1`` and redundant CPU double-copies on accelerators, and
+    guarantees :func:`release_q_slice` truly returns each ``q``'s memory to
+    the OS allocator.  Zero collectives.
     """
-    import jax
     import numpy as np
 
     _assert_leading_q_unsharded(arr.sharding)
     shape_t = tuple(int(s) for s in arr.shape)
     nq = shape_t[0]
     q_shards: list[dict[Any, Any] | None] = [{} for _ in range(nq)]
-    for shard in arr.addressable_shards:
-        dev = shard.device
-        data = shard.data
+    is_cpu = _is_cpu_array(arr)
+    shards = arr.addressable_shards
+    if is_cpu:
+        for shard in shards:
+            dev = shard.device
+            raw = np.asarray(shard.data)
+            for q in range(nq):
+                q_shards[q][dev] = np.array(raw[q:q + 1], copy=True, order="C")
+    elif nq == 1:
+        for shard in shards:
+            if hasattr(shard.data, "copy_to_host_async"):
+                shard.data.copy_to_host_async()
+        for shard in shards:
+            q_shards[0][shard.device] = _materialize_q_shard_host(
+                shard.data, is_cpu=False)
+    else:
         for q in range(nq):
-            q_shards[q][dev] = np.array(
-                jax.device_get(data[q:q + 1]), copy=True, order="C")
+            subs = []
+            try:
+                for shard in shards:
+                    sub = shard.data[q:q + 1]
+                    if hasattr(sub, "copy_to_host_async"):
+                        sub.copy_to_host_async()
+                    subs.append((shard.device, sub))
+                for dev, sub in subs:
+                    q_shards[q][dev] = _materialize_q_shard_host(sub, is_cpu=False)
+            finally:
+                for _, sub in subs:
+                    if hasattr(sub, "delete") and not sub.is_deleted():
+                        sub.delete()
     if delete:
         arr.delete()
     return QHostSpill(
@@ -745,33 +816,150 @@ def spill_to_q_host(arr, *, delete: bool = True) -> QHostSpill:
 
 def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) -> None:
     """Write ``arr`` of shape ``(w, *tail)`` into ``spill.q_shards[q0:q0 + w]``."""
+    import numpy as np
+
+    q0_i, w = _validate_q_host_write(spill, q0, arr)
+    for i in range(w):
+        spill.q_shards[q0_i + i] = {}
+    is_cpu = _is_cpu_array(arr)
+    shards = arr.addressable_shards
+    if is_cpu:
+        for shard in shards:
+            dev = shard.device
+            raw = np.asarray(shard.data)
+            for i in range(w):
+                spill.q_shards[q0_i + i][dev] = np.array(
+                    raw[i:i + 1], copy=True, order="C")
+    elif w == 1:
+        for shard in shards:
+            if hasattr(shard.data, "copy_to_host_async"):
+                shard.data.copy_to_host_async()
+        for shard in shards:
+            spill.q_shards[q0_i][shard.device] = _materialize_q_shard_host(
+                shard.data, is_cpu=False)
+    else:
+        for i in range(w):
+            subs = []
+            try:
+                for shard in shards:
+                    sub = shard.data[i:i + 1]
+                    if hasattr(sub, "copy_to_host_async"):
+                        sub.copy_to_host_async()
+                    subs.append((shard.device, sub))
+                for dev, sub in subs:
+                    spill.q_shards[q0_i + i][dev] = _materialize_q_shard_host(
+                        sub, is_cpu=False)
+            finally:
+                for _, sub in subs:
+                    if hasattr(sub, "delete") and not sub.is_deleted():
+                        sub.delete()
+    if delete:
+        arr.delete()
+
+
+class AsyncQHostWriter:
+    """Asynchronous 1-step pipelined D2H writer into :class:`QHostSpill` containers.
+
+    Uses PJRT's per-shard ``copy_to_host_async()`` so GPU->host transfers of
+    iteration ``q`` overlap with host->GPU transfers and compute of iteration
+    ``q + 1`` (zero extra GPU slice allocations, zero redundant CPU memcpy).
+    Supports both single-tensor loops (default ``flush_prior=True``) and
+    multi-tensor per-``q`` batches (``flush_prior=False`` followed by an
+    explicit :meth:`flush` before the next peak-HBM step).  On CPU or when
+    ``overlap=False``, falls back transparently to :func:`write_q_host_slice`.
+    """
+
+    def __init__(self) -> None:
+        self._pending: list[tuple[QHostSpill, int, Any, list[tuple[Any, Any]], bool]] = []
+
+    def submit(
+        self,
+        spill: QHostSpill,
+        q0: int,
+        arr,
+        *,
+        delete: bool = True,
+        overlap: bool = True,
+        flush_prior: bool = True,
+    ) -> None:
+        """Enqueue a ``(w, *tail)`` write; overlaps D2H when ``w == 1`` on GPU."""
+        q0_i, w = _validate_q_host_write(spill, q0, arr)
+        if flush_prior and self._pending:
+            self.flush()
+        if (not overlap) or w != 1 or _is_cpu_array(arr):
+            write_q_host_slice(spill, q0_i, arr, delete=delete)
+            return
+        pending_shards = []
+        for shard in arr.addressable_shards:
+            buf = shard.data
+            if hasattr(buf, "copy_to_host_async"):
+                buf.copy_to_host_async()
+            pending_shards.append((shard.device, buf))
+        self._pending.append((spill, q0_i, arr, pending_shards, bool(delete)))
+
+    def flush(self) -> None:
+        """Complete all pending async D2H transfers and delete donated GPU arrays."""
+        if not self._pending:
+            return
+        items = self._pending
+        self._pending = []
+        for idx, (spill, q0_i, arr, pending_shards, delete) in enumerate(items):
+            try:
+                slot = {}
+                for dev, buf in pending_shards:
+                    slot[dev] = _materialize_q_shard_host(buf, is_cpu=False)
+                spill.q_shards[q0_i] = slot
+            except BaseException:
+                # Best-effort cleanup of remaining pending GPU arrays on error.
+                if delete and hasattr(arr, "delete") and not arr.is_deleted():
+                    arr.delete()
+                for _, _, rem_arr, _, rem_del in items[idx + 1:]:
+                    if rem_del and hasattr(rem_arr, "delete") and not rem_arr.is_deleted():
+                        rem_arr.delete()
+                raise
+            if delete and hasattr(arr, "delete") and not arr.is_deleted():
+                arr.delete()
+
+    def discard(self) -> None:
+        """Drop pending writes on exception without blocking on host transfers."""
+        items = self._pending
+        self._pending = []
+        for _, _, arr, _, delete in items:
+            if delete and hasattr(arr, "delete") and not arr.is_deleted():
+                arr.delete()
+
+    def __enter__(self) -> "AsyncQHostWriter":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if exc_type is None:
+            self.flush()
+        else:
+            self.discard()
+        return False
+
+
+def put_local_device_shards(shape: tuple[int, ...], sharding, local_shards):
+    """Assemble a global ``jax.Array`` from per-local-device host buffers (zero collectives).
+
+    ``local_shards`` is a sequence of ``(device, host_array)`` pairs in
+    ``sharding``'s local device order.  Avoids copying arrays that are already
+    C-contiguous, and initiates asynchronous H2D transfers via ``jax.device_put``.
+    """
     import jax
     import numpy as np
 
-    w = int(arr.shape[0])
-    q0_i = int(q0)
-    if q0_i < 0 or q0_i + w > spill.shape[0]:
-        raise IndexError(
-            f"write_q_host_slice [{q0_i}:{q0_i + w}) out of bounds for nq={spill.shape[0]}")
-    if tuple(int(s) for s in arr.shape[1:]) != spill.shape[1:]:
-        raise ValueError(
-            f"write_q_host_slice tail shape {tuple(arr.shape[1:])} != {spill.shape[1:]}")
-    if np.dtype(arr.dtype) != np.dtype(spill.dtype):
-        raise ValueError(
-            f"write_q_host_slice dtype {np.dtype(arr.dtype)} != {np.dtype(spill.dtype)}")
-    if arr.sharding != spill.sharding:
-        raise ValueError(
-            f"write_q_host_slice sharding {arr.sharding!r} != {spill.sharding!r}")
-    for i in range(w):
-        spill.q_shards[q0_i + i] = {}
-    for shard in arr.addressable_shards:
-        dev = shard.device
-        data = shard.data
-        for i in range(w):
-            spill.q_shards[q0_i + i][dev] = np.array(
-                jax.device_get(data[i:i + 1]), copy=True, order="C")
-    if delete:
-        arr.delete()
+    arrays = []
+    for dev, buf in local_shards:
+        if isinstance(buf, jax.Array):
+            arrays.append(buf)
+        else:
+            arr_np = np.asarray(buf)
+            if not arr_np.flags.c_contiguous:
+                arr_np = np.ascontiguousarray(arr_np)
+            arrays.append(jax.device_put(arr_np, dev))
+    return jax.make_array_from_single_device_arrays(
+        tuple(int(s) for s in shape), sharding, arrays)
 
 
 def release_q_slice(spill: QHostSpill, q0: int, q1: int) -> None:
@@ -874,6 +1062,88 @@ def restore_q_host_spill(spill: QHostSpill, *, consume: bool = False):
             for q in range(nq):
                 spill.q_shards[q] = None
     return jax.make_array_from_single_device_arrays(spill.shape, spill.sharding, arrays)
+
+
+_STREAM_RESTORE_ZEROS_CACHE: dict[tuple, Any] = {}
+_STREAM_RESTORE_UPDATE_CACHE: dict[tuple, Any] = {}
+
+
+def restore_q_host_spill_streaming(spill: QHostSpill, *, consume: bool = False):
+    """Restore a :class:`QHostSpill` to device 1 ``q`` at a time with zero host ``concatenate`` spike.
+
+    Allocates the destination sharded device array once and streams each
+    ``q`` slice into it via a donated ``dynamic_update_slice_in_dim``.  Keeps
+    host RAM strictly constant (``0 B`` extra host copy when ``consume=False``;
+    releases each ``q`` slot immediately when ``consume=True``) and keeps GPU
+    transient overhead at ``1 * M`` above the output array.  Zero collectives.
+    """
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    _assert_leading_q_unsharded(spill.sharding)
+    nq = int(spill.shape[0])
+    if nq == 0:
+        raise ValueError("Cannot restore an empty QHostSpill (nq == 0)")
+    for q in range(nq):
+        if spill.q_shards[q] is None:
+            raise RuntimeError(
+                f"QHostSpill slot q={q} is unallocated or was already released")
+    if nq == 1:
+        out = slice_host_spill(spill, 0, 1)
+        if consume:
+            release_q_slice(spill, 0, 1)
+        return out
+
+    sh = spill.sharding
+    mesh = getattr(sh, "mesh", None)
+    local_devices = list(spill.q_shards[0].keys())
+    if mesh is None or all(getattr(d, "platform", "cpu") == "cpu" for d in local_devices):
+        return restore_q_host_spill(spill, consume=consume)
+
+    j_dtype = jnp.dtype(spill.dtype)
+    shape_t = tuple(int(s) for s in spill.shape)
+    mesh_key = (
+        tuple(mesh.axis_names),
+        tuple(int(v) for v in mesh.devices.shape),
+        tuple(int(d.id) for d in mesh.devices.flat),
+    )
+    z_key = (mesh_key, shape_t, str(j_dtype), sh.spec)
+    zero_fn = _STREAM_RESTORE_ZEROS_CACHE.get(z_key)
+    if zero_fn is None:
+        def _mk_zeros():
+            return jnp.zeros(shape_t, dtype=j_dtype)
+        zero_fn = jax.jit(_mk_zeros, out_shardings=sh)
+        _STREAM_RESTORE_ZEROS_CACHE[z_key] = zero_fn
+
+    u_key = (mesh_key, sh.spec)
+    upd_fn = _STREAM_RESTORE_UPDATE_CACHE.get(u_key)
+    if upd_fn is None:
+        def _upd(dst, sl, q_idx):
+            return jax.lax.dynamic_update_slice_in_dim(dst, sl, q_idx, axis=0)
+        upd_fn = jax.jit(_upd, donate_argnums=(0,), out_shardings=sh)
+        _STREAM_RESTORE_UPDATE_CACHE[u_key] = upd_fn
+
+    from jax.sharding import NamedSharding, PartitionSpec as _P
+    rep = NamedSharding(mesh, _P())
+    out = zero_fn()
+    try:
+        for q in range(nq):
+            sl = slice_host_spill(spill, q, q + 1)
+            if consume:
+                release_q_slice(spill, q, q + 1)
+            q_dev = device_put_process_local_cached(np.int32(q), rep)
+            try:
+                out = upd_fn(out, sl, q_dev)
+            finally:
+                if isinstance(sl, jax.Array) and not sl.is_deleted():
+                    sl.delete()
+                del sl
+    except BaseException:
+        if isinstance(out, jax.Array) and not out.is_deleted():
+            out.delete()
+        raise
+    return out
 
 
 def replicate_to_mesh(host_array, mesh):
