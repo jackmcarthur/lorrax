@@ -2684,7 +2684,6 @@ def finalize_screening_head(
         return final_head
     from .qsgw_head import finalize_iteration_head_samples
     from common import collectives as _coll
-    from .w_isdf import _is_host_spill
 
     temp_arrays = []
     head_body = None
@@ -2693,7 +2692,7 @@ def finalize_screening_head(
             W_by_role.get("_gamma_rows") if isinstance(W_by_role, dict) else None
         )
         needs_stage = bool(gamma_rows) or any(
-            _is_host_spill(getattr(W_by_role.get(req.role), "values", W_by_role.get(req.role)))
+            _coll.is_host_spill(getattr(W_by_role.get(req.role), "values", W_by_role.get(req.role)))
             for req in requests
             if isinstance(W_by_role, dict) and req.role in W_by_role
         )
@@ -2702,12 +2701,7 @@ def finalize_screening_head(
             for req in requests:
                 if gamma_rows and req.role in gamma_rows and gamma_rows[req.role] is not None:
                     g_row = gamma_rows[req.role]
-                    if isinstance(g_row, _coll.HostSpill):
-                        arr_1q = _coll.restore_from_host(g_row)
-                        if not _coll._is_cpu_array(arr_1q):
-                            temp_arrays.append(arr_1q)
-                        head_body[req.role] = arr_1q
-                    elif isinstance(g_row, _coll.QHostSpill):
+                    if _coll.is_host_spill(g_row):
                         arr_1q = _coll.slice_host_spill(g_row, 0, 1)
                         temp_arrays.append(arr_1q)
                         head_body[req.role] = arr_1q
@@ -2716,7 +2710,7 @@ def finalize_screening_head(
                 elif isinstance(W_by_role, dict) and req.role in W_by_role:
                     w_val = W_by_role[req.role]
                     inner = getattr(w_val, "values", w_val)
-                    if _is_host_spill(inner):
+                    if _coll.is_host_spill(inner):
                         arr_1q = _coll.slice_host_spill(inner, 0, 1)
                         temp_arrays.append(arr_1q)
                         head_body[req.role] = arr_1q
@@ -2730,8 +2724,7 @@ def finalize_screening_head(
             requests=requests, W_by_role=head_body)
     finally:
         for arr in temp_arrays:
-            if isinstance(arr, jax.Array) and not arr.is_deleted():
-                arr.delete()
+            _coll.release_host_spill(arr)
     if head_body:
         log.debug("    head: folded q-linear wings through screened W_body(Gamma) "
                   "before the mini-BZ average")
@@ -4121,16 +4114,13 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 if _cached_v_host is None:
                     from common import collectives as _coll
                     from symmetry_maps import QirrOperator
-                    from .w_isdf import _is_host_spill
                     _v_op_in = QirrOperator.of(inputs.V_q)
-                    if _is_host_spill(_v_op_in.values):
-                        _cached_v_host = _v_op_in
-                    else:
-                        _cached_v_host = replace(
-                            _v_op_in,
-                            values=_coll.spill_to_q_host(
-                                _v_op_in.values, delete=(_cache is not None)),
-                        )
+                    _v_q_host = _coll.ensure_q_host_spill(
+                        _v_op_in.values, consume=(_cache is not None))
+                    _cached_v_host = (
+                        _v_op_in if _v_q_host is _v_op_in.values
+                        else replace(_v_op_in, values=_v_q_host)
+                    )
                     if _cache is not None:
                         _cache["_v_q_host"] = _cached_v_host
                 _v_for_screen = _cached_v_host

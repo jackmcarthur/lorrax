@@ -129,6 +129,7 @@ nav:
       - Velocity operator: theory/velocity-operator.md
   - Developer reference:
       - Overview: developers/index.md
+      - GWJAX async offload Gantt: developers/gw_async_offload_gantt.md
       - minimax: developers/minimax.md
       - Kernels: developers/kernels.md
       - distrib_la: developers/distrib_la.md

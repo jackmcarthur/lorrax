@@ -676,8 +676,9 @@ def _face_project_kernel(mesh_xy: Mesh, face_shape, axes, *,
 
         def step(carry, j):
             acc, current = carry
-            ahead = gather(j + 1)
-            return (add(acc, chunk_part(current), j), ahead), None
+            j_cur, j_next = jax.lax.optimization_barrier((j, j + 1))
+            ahead = gather(j_next)
+            return (add(acc, chunk_part(current), j_cur), ahead), None
 
         (acc, last), _ = jax.lax.scan(step, (acc, gather(0)),
                                       jnp.arange(n_chunks - 1), unroll=1)
@@ -704,7 +705,8 @@ def _face_project_kernel(mesh_xy: Mesh, face_shape, axes, *,
                                in_specs=(slab_spec, rt_spec, o_spec,
                                          acc_spec),
                                out_specs=acc_spec, check_vma=False)
-            compiled[key] = jax.jit(fn)
+            from distrib_la import cuda_lhs_jit
+            compiled[key] = cuda_lhs_jit(mesh_xy, fn)
         args = (*faces, O) if acc is None else (*faces, O, acc)
         return compiled[key](*args)
 

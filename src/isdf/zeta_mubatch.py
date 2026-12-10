@@ -31,6 +31,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from jax import shard_map
+from common import timing
 from common.wfn_transforms import _plane_geometry
 from common.log import get_logger, record
 from runtime.padding import pad_to_axis, padded_axis
@@ -1042,6 +1043,9 @@ class RouteGHostPipeline:
         self._p0_devs = [self._cached_i32(p0) for p0 in self.p0s]
         self._rings: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self._step_ex_cache: dict[tuple, object] = {}
+        self.h2d_bytes: int = 0
+        self.h2d_enqueue_s: float = 0.0
+        self.h2d_chunks: int = 0
 
         # Pre-compile Stage-0 support executables from abstract shapes (0 HBM allocs).
         S = jax.ShapeDtypeStruct
@@ -1150,8 +1154,13 @@ class RouteGHostPipeline:
                     if avail < width:
                         buf[:, avail:, :, :] = 0.0
             local_shards.append((dev, buf))
-        return put_local_device_shards(
+        t_h2d0 = time.perf_counter()
+        out = put_local_device_shards(
             (n_pc, int(width), ns_eff, self.ngk_g), self.psi_sharding, local_shards)
+        self.h2d_enqueue_s += time.perf_counter() - t_h2d0
+        self.h2d_bytes += sum(int(buf.nbytes) for _, buf in local_shards)
+        self.h2d_chunks += 1
+        return out
 
     def _scan_segment(
         self,
@@ -1255,85 +1264,88 @@ class RouteGHostPipeline:
         """Run Stage 0 (double-buffered async H2D) then dispatch Stages 1-4 via ``planes_ex``."""
         from common.collectives import device_put_process_local_cached
 
-        D = None if self.single_chunk else self._zeros_D_ex()
-        for p_idx, p0 in enumerate(self.p0s):
-            p0_dev = self._p0_devs[p_idx]
-            ph = self._ph_ex(kvecs, g3, xmu, p0_dev)
-            D_l = None
-            D_r = None
-            try:
-                if self.split_lr_psi:
-                    D_l = self._scan_segment(
-                        acc=self._zeros_d_loc_ex(), host_tiles=host_tiles, p0=p0,
-                        b_start=0, b_len=self.nb_l_tot, active_len=l_len,
-                        width=self.nb_c_1, ph=ph, live=live, w_a=w_l, w_b=None,
-                        both=False, zero_small_spinors=zero_small_spinors)
-                    inc_val = float(include_l_in_r)
-                    if inc_val != 0.0:
-                        inc_dev = (
-                            self._inc_one_dev if inc_val == 1.0
-                            else device_put_process_local_cached(np.float64(inc_val), self.rep)
-                        )
-                        D_r = self._scale_ex(D_l, inc_dev)
-                    else:
-                        D_r = self._zeros_d_loc_ex()
-                    if r_len is None or int(r_len) > 0:
-                        if host_tiles_r is None:
-                            raise ValueError("RouteGHostPipeline(split_lr_psi=True) requires host_tiles_r")
+        with timing.section("zeta_fit.mubatch.host_stage0"):
+            D = None if self.single_chunk else self._zeros_D_ex()
+            for p_idx, p0 in enumerate(self.p0s):
+                p0_dev = self._p0_devs[p_idx]
+                ph = self._ph_ex(kvecs, g3, xmu, p0_dev)
+                D_l = None
+                D_r = None
+                try:
+                    if self.split_lr_psi:
+                        D_l = self._scan_segment(
+                            acc=self._zeros_d_loc_ex(), host_tiles=host_tiles, p0=p0,
+                            b_start=0, b_len=self.nb_l_tot, active_len=l_len,
+                            width=self.nb_c_1, ph=ph, live=live, w_a=w_l, w_b=None,
+                            both=False, zero_small_spinors=zero_small_spinors)
+                        inc_val = float(include_l_in_r)
+                        if inc_val != 0.0:
+                            inc_dev = (
+                                self._inc_one_dev if inc_val == 1.0
+                                else device_put_process_local_cached(np.float64(inc_val), self.rep)
+                            )
+                            D_r = self._scale_ex(D_l, inc_dev)
+                        else:
+                            D_r = self._zeros_d_loc_ex()
+                        if r_len is None or int(r_len) > 0:
+                            if host_tiles_r is None:
+                                raise ValueError("RouteGHostPipeline(split_lr_psi=True) requires host_tiles_r")
+                            D_r = self._scan_segment(
+                                acc=D_r, host_tiles=host_tiles_r, p0=p0,
+                                b_start=0, b_len=self.nb_r_tot, active_len=r_len,
+                                width=self.nb_c_2, ph=ph, live=live, w_a=w_r, w_b=None,
+                                both=False, zero_small_spinors=zero_small_spinors)
+                    elif self.equal_windows:
+                        D_l = self._scan_segment(
+                            acc=self._zeros_d_loc_ex(), host_tiles=host_tiles, p0=p0,
+                            b_start=0, b_len=self.nb_l_tot, active_len=l_len,
+                            width=self.nb_c_1, ph=ph, live=live, w_a=w_l, w_b=None,
+                            both=False, zero_small_spinors=zero_small_spinors)
+                    elif self.nb_l_split is not None and 0 < self.nb_l_split < self.nb_l_tot:
+                        D_l, D_r = self._scan_segment(
+                            acc=(self._zeros_d_loc_ex(), self._zeros_d_loc_ex()),
+                            host_tiles=host_tiles, p0=p0, b_start=0, b_len=self.nb_l_split,
+                            active_len=None, width=self.nb_c_1, ph=ph, live=live,
+                            w_a=w_l, w_b=w_r, both=True, zero_small_spinors=zero_small_spinors)
                         D_r = self._scan_segment(
-                            acc=D_r, host_tiles=host_tiles_r, p0=p0,
-                            b_start=0, b_len=self.nb_r_tot, active_len=r_len,
+                            acc=D_r, host_tiles=host_tiles, p0=p0, b_start=self.nb_l_split,
+                            b_len=self.nb_l_tot - self.nb_l_split, active_len=None,
                             width=self.nb_c_2, ph=ph, live=live, w_a=w_r, w_b=None,
                             both=False, zero_small_spinors=zero_small_spinors)
-                elif self.equal_windows:
-                    D_l = self._scan_segment(
-                        acc=self._zeros_d_loc_ex(), host_tiles=host_tiles, p0=p0,
-                        b_start=0, b_len=self.nb_l_tot, active_len=l_len,
-                        width=self.nb_c_1, ph=ph, live=live, w_a=w_l, w_b=None,
-                        both=False, zero_small_spinors=zero_small_spinors)
-                elif self.nb_l_split is not None and 0 < self.nb_l_split < self.nb_l_tot:
-                    D_l, D_r = self._scan_segment(
-                        acc=(self._zeros_d_loc_ex(), self._zeros_d_loc_ex()),
-                        host_tiles=host_tiles, p0=p0, b_start=0, b_len=self.nb_l_split,
-                        active_len=None, width=self.nb_c_1, ph=ph, live=live,
-                        w_a=w_l, w_b=w_r, both=True, zero_small_spinors=zero_small_spinors)
-                    D_r = self._scan_segment(
-                        acc=D_r, host_tiles=host_tiles, p0=p0, b_start=self.nb_l_split,
-                        b_len=self.nb_l_tot - self.nb_l_split, active_len=None,
-                        width=self.nb_c_2, ph=ph, live=live, w_a=w_r, w_b=None,
-                        both=False, zero_small_spinors=zero_small_spinors)
-                else:
-                    both_active = (
-                        None if (l_len is None or r_len is None)
-                        else max(int(l_len), int(r_len))
-                    )
-                    D_l, D_r = self._scan_segment(
-                        acc=(self._zeros_d_loc_ex(), self._zeros_d_loc_ex()),
-                        host_tiles=host_tiles, p0=p0, b_start=0, b_len=self.nb_l_tot,
-                        active_len=both_active, width=self.nb_c_1, ph=ph, live=live,
-                        w_a=w_l, w_b=w_r, both=True, zero_small_spinors=zero_small_spinors)
-                if hasattr(ph, "delete") and not ph.is_deleted():
-                    ph.delete()
-                ph = None
-                if self.single_chunk:
-                    D = (self._scatter_ex(D_l) if self.equal_windows
-                         else self._scatter_ex(D_l, D_r))
-                else:
-                    D = (self._scatter_ex(D, D_l, p0_dev) if self.equal_windows
-                         else self._scatter_ex(D, D_l, D_r, p0_dev))
-                # Complete scatter and immediately free Stage-0 buffers before next chunk / planes_ex.
-                D.block_until_ready()
-                for _d in (D_l, D_r):
-                    if _d is not None and hasattr(_d, "delete") and not _d.is_deleted():
-                        _d.delete()
-                D_l = D_r = None
-            except BaseException:
-                for _arr in (ph, D_l, D_r, D):
-                    if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():
-                        _arr.delete()
-                raise
+                    else:
+                        both_active = (
+                            None if (l_len is None or r_len is None)
+                            else max(int(l_len), int(r_len))
+                        )
+                        D_l, D_r = self._scan_segment(
+                            acc=(self._zeros_d_loc_ex(), self._zeros_d_loc_ex()),
+                            host_tiles=host_tiles, p0=p0, b_start=0, b_len=self.nb_l_tot,
+                            active_len=both_active, width=self.nb_c_1, ph=ph, live=live,
+                            w_a=w_l, w_b=w_r, both=True, zero_small_spinors=zero_small_spinors)
+                    if hasattr(ph, "delete") and not ph.is_deleted():
+                        ph.delete()
+                    ph = None
+                    if self.single_chunk:
+                        D = (self._scatter_ex(D_l) if self.equal_windows
+                             else self._scatter_ex(D_l, D_r))
+                    else:
+                        D = (self._scatter_ex(D, D_l, p0_dev) if self.equal_windows
+                             else self._scatter_ex(D, D_l, D_r, p0_dev))
+                    # Complete scatter and immediately free Stage-0 buffers before next chunk / planes_ex.
+                    D.block_until_ready()
+                    for _d in (D_l, D_r):
+                        if _d is not None and hasattr(_d, "delete") and not _d.is_deleted():
+                            _d.delete()
+                    D_l = D_r = None
+                except BaseException:
+                    for _arr in (ph, D_l, D_r, D):
+                        if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():
+                            _arr.delete()
+                    raise
 
-        rows = self.planes_ex(D, kvecs, cyl, zt, unf, lt)
+        with timing.section("zeta_fit.mubatch.planes") as _sec_planes:
+            rows = self.planes_ex(D, kvecs, cyl, zt, unf, lt)
+            _sec_planes.watch(rows)
         del D
         return rows
 
@@ -1741,6 +1753,7 @@ def _admit_finalize(mesh, carries, peak, label):
     executable increment plus the inputs/outputs held by the surrounding loop.
     Factors and other pre-existing arrays remain in the allocator's live floor.
     The store's immutable G tile is not silently resized when this is over room.
+    Returns the rank-agreed admitted peak bytes ``max_rank(_local_bytes(carries) + peak)``.
     """
     from common.gpu_utils import device_budget_bytes
     from lxkit import memory
@@ -1750,6 +1763,33 @@ def _admit_finalize(mesh, carries, peak, label):
     price = memory.priced(got, label + " (compiled phases and retained carriers)", increment=True)
     memory.admit(label, price, memory.room(bucketed=False))
     memory.book(price)
+    return int(got)
+
+
+def _should_use_1q_host_v(
+    consume_fit_factor: bool,
+    qm_bytes: int,
+    m_bytes: int,
+    tile_bytes: int,
+    room_bytes: int,
+    *,
+    Q: int = 2,
+    b_is_host_spill: bool = False,
+    with_v: bool = True,
+    is_accel: bool = True,
+    force_1q_host_v: bool = False,
+) -> bool:
+    """Single source of truth for 1-q ``QHostSpill`` V_q routing (precompile + execute)."""
+    if int(Q) <= 1:
+        return False
+    if b_is_host_spill:
+        return True
+    if with_v:
+        if force_1q_host_v:
+            return True
+        resident_need = int(qm_bytes) + int(m_bytes) + int(tile_bytes)
+        return bool(is_accel and consume_fit_factor and resident_need > int(room_bytes))
+    return bool(is_accel and int(tile_bytes) > int(room_bytes))
 
 
 def _zero_program(shapes, *, ahead: bool = False):
@@ -2509,7 +2549,8 @@ class ZetaG:
 
     def precompile_contract_v_ahead(self, keep_cols: int, *, with_v: bool = True,
                                     with_zeta_io: bool = False,
-                                    room_hint: int | None = None):
+                                    room_hint: int | None = None,
+                                    consume_fit_factor: bool = False):
         """Overlap face-finalize XLA compiles with ``zeta_fit.mubatch.loop`` GPU work."""
         if self.solver_kind not in _FACE_KINDS:
             return []
@@ -2529,25 +2570,21 @@ class ZetaG:
         else:
             tile_shape = _shape(mesh, P(_XY, None, None), (int(st.Q_pad), mu, int(st.g_tile)))
         from common.gpu_utils import shared_device_room
-        from runtime.aot_memory import agreed_chunk
         raw_room = int(shared_device_room("isdf zeta face apply"))
         if room_hint is not None:
-            raw_room = min(raw_room, int(room_hint))
-        agreed_raw_room = int(agreed_chunk(raw_room))
+            from runtime.aot_memory import agreed_chunk
+            agreed_raw_room = int(agreed_chunk(min(raw_room, int(room_hint))))
+        else:
+            agreed_raw_room = raw_room
         if agreed_raw_room <= 0:
             return []
         is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh.local_devices)
         one_q_m = (mu * mu * 16) // _mesh_size(mesh)
         qm_bytes = Q * one_q_m
-        resident_need = qm_bytes + one_q_m + _local_bytes(tile_shape)
-        predict_1q_host = bool(
-            Q > 1 and (
-                b_is_host_spill
-                or (is_accel and (
-                    (with_v and resident_need > agreed_raw_room)
-                    or ((not with_v) and _local_bytes(tile_shape) > agreed_raw_room)
-                ))
-            )
+        tile_bytes = _local_bytes(tile_shape)
+        predict_1q_host = _should_use_1q_host_v(
+            bool(consume_fit_factor), qm_bytes, one_q_m, tile_bytes, agreed_raw_room,
+            Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v), is_accel=is_accel,
         )
         t_abs = S((), jnp.int32, sharding=rep)
         if predict_1q_host:
@@ -2613,7 +2650,6 @@ class ZetaG:
             restore_q_host_spill,
         )
         from common.gpu_utils import shared_device_room
-        from runtime.aot_memory import agreed_chunk
         t0 = time.perf_counter()
         st, mesh, Q = self.store, self.mesh, self.store.Q
         keep = np.asarray(keep, dtype=np.int32)
@@ -2638,26 +2674,14 @@ class ZetaG:
         is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh.local_devices)
         one_q_m = (mu * mu * 16) // _mesh_size(mesh)
         qm_bytes = Q * one_q_m
-        agreed_live_room = int(agreed_chunk(live_room))
-        resident_need = qm_bytes + one_q_m + _local_bytes(tile_shape)
+        agreed_live_room = live_room
+        tile_bytes = _local_bytes(tile_shape)
+        resident_need = qm_bytes + one_q_m + tile_bytes
         b_is_host_spill = isinstance(self.L_q, QHostSpill)
-        use_1q_host_v = (
-            Q > 1
-            and (
-                b_is_host_spill
-                or (
-                    bool(with_v)
-                    and (
-                        bool(_force_1q_host_v)
-                        or (is_accel and bool(consume_fit_factor) and resident_need > agreed_live_room)
-                    )
-                )
-                or (
-                    (not with_v)
-                    and is_accel
-                    and _local_bytes(tile_shape) > agreed_live_room
-                )
-            )
+        use_1q_host_v = _should_use_1q_host_v(
+            bool(consume_fit_factor), qm_bytes, one_q_m, tile_bytes, agreed_live_room,
+            Q=Q, b_is_host_spill=b_is_host_spill, with_v=bool(with_v),
+            is_accel=is_accel, force_1q_host_v=bool(_force_1q_host_v),
         )
         if use_1q_host_v:
             return self._contract_v_face_1q_host(
@@ -2780,7 +2804,6 @@ class ZetaG:
         )
         from common.gpu_utils import shared_device_room
         from common.progress import LoopProgress
-        from runtime.aot_memory import agreed_chunk
 
         st, mesh, Q = self.store, self.mesh, self.store.Q
         mu = int(st.mu_pad)
@@ -2810,14 +2833,20 @@ class ZetaG:
                 f"QHostSpill for Q={Q} 1-q passes (resident need {resident_need / 1e9:.2f} GB "
                 f"> room {agreed_live_room / 1e9:.2f} GB)"
             )
-            B_host = spill_to_q_host(self.factor, delete=bool(consume_fit_factor))
+            with timing.section("v_q.1q_b_stage"):
+                B_host = spill_to_q_host(self.factor, delete=bool(consume_fit_factor))
             owns_b_host = True
             if consume_fit_factor:
                 self.release_fit_factor()
 
         S_rows = []
         try:
-            live_room_1q = int(shared_device_room("isdf zeta face apply 1q"))
+            # Reuse the caller's already rank-agreed room when B was already on host;
+            # re-read only after spilling a device B so freed HBM is visible.
+            live_room_1q = (
+                int(agreed_live_room) if b_is_host_spill
+                else int(shared_device_room("isdf zeta face apply 1q"))
+            )
             pre_room_1q = getattr(self, '_precompiled_face_step_1q_room', None)
             step_room_1q = (pre_room_1q if (pre_room_1q is not None and live_room_1q >= pre_room_1q)
                             else live_room_1q)
@@ -2852,18 +2881,16 @@ class ZetaG:
             peak_1q = _single_pass_peak(
                 _local_bytes(tile_shape_1q), read_peak_1q, _new_bytes(e_step_1q),
                 tail_1q_peak, writer_1q, zeta_io)
-            _admit_finalize(
+            admitted_peak_1q = _admit_finalize(
                 mesh, (B_1q_abs, *carry_1q),
                 max(peak_1q, _new_bytes(zeros_1q) - _local_bytes(carry_1q)),
                 f"zeta face 1-q host finalize G tile {st.g_tile}")
-
-            one_q_m = (mu * mu * 16) // _mesh_size(mesh)
-            agreed_live_room_1q = int(agreed_chunk(live_room_1q))
-            agreed_peak_1q = -int(agreed_chunk(-int(_local_bytes(carry_1q) + peak_1q)))
-            overlap = bool(with_v and (agreed_live_room_1q >= (agreed_peak_1q + one_q_m)))
+            if admitted_peak_1q is None:
+                admitted_peak_1q = int(_local_bytes((B_1q_abs, *carry_1q)) + peak_1q)
+            overlap = bool(with_v and (live_room_1q >= int(admitted_peak_1q)))
 
             _v_title = (
-                "Coulomb matrix elements <zeta|V_q|zeta> (1-q host-staged)"
+                "Coulomb <zeta|V_q|zeta> (1-q host-staged)"
                 if with_v else "zeta G-tile write (1-q host-staged)"
             )
             _vprog = LoopProgress(
@@ -2875,37 +2902,51 @@ class ZetaG:
                         B_q = B_next
                         B_next = None
                     else:
-                        B_q = slice_host_spill(B_host, q, q + 1)
+                        with timing.section("v_q.1q_b_stage"):
+                            B_q = slice_host_spill(B_host, q, q + 1)
                     v_q = (device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
                            if with_v else None)
                     ngk_q = device_put_process_local_cached(
                         np.ascontiguousarray(self.ngk_per_q[q:q + 1], dtype=np.int32), rep)
                     sl_q = device_put_process_local_cached(
                         np.ascontiguousarray(keep[q:q + 1], dtype=np.int32), rep)
-                    nxt = st.read_tile(0, q_idx=q)
+                    with timing.section("v_q.1q_zstore_read"):
+                        nxt = st.read_tile(0, q_idx=q)
                     # Flush previous q's async D2H after B_q and tile-0 H2D overlap,
                     # before q's compute allocates carry/peak HBM (<= 0 B net peak rise).
-                    v_writer.flush()
+                    if with_v and q > 0:
+                        with timing.section("v_q.1q_v_d2h"):
+                            v_writer.flush()
+                    else:
+                        v_writer.flush()
                     V_q, S_q = zeros_1q()
                     for t in range(st.n_Gt):
                         Zt_q = nxt
                         t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
-                        res = e_step_1q(B_q, Zt_q, v_q, ngk_q, sl_q, t_dev, V_q, S_q)
+                        with timing.section("v_q.1q_gemm") as _sec_gemm:
+                            res = e_step_1q(B_q, Zt_q, v_q, ngk_q, sl_q, t_dev, V_q, S_q)
+                            _sec_gemm.watch(res)
                         del Zt_q
                         if need_zt:
                             V_q, S_q, zt_q = res
-                            self._write_tile(
-                                zeta_io, zt_q, t * st.g_tile,
-                                program=writer_1q[0], q_offset=q)
-                            if st.placement == 'disk':
-                                zeta_io.sync_writes()
+                            with timing.section("v_q.1q_zeta_write"):
+                                self._write_tile(
+                                    zeta_io, zt_q, t * st.g_tile,
+                                    program=writer_1q[0], q_offset=q)
+                                if st.placement == 'disk':
+                                    zeta_io.sync_writes()
                             del zt_q
                         else:
                             V_q, S_q = res
                         del res
-                        _vprog.step()
-                        nxt = st.read_tile(t + 1, q_idx=q) if t + 1 < st.n_Gt else None
-                    jax.block_until_ready((V_q, S_q) if with_v else S_q)
+                        _vprog.step(note=f"q {q + 1}/{Q}, G-tile {t + 1}/{st.n_Gt}")
+                        if t + 1 < st.n_Gt:
+                            with timing.section("v_q.1q_zstore_read"):
+                                nxt = st.read_tile(t + 1, q_idx=q)
+                        else:
+                            nxt = None
+                    with timing.section("v_q.1q_gemm"):
+                        jax.block_until_ready((V_q, S_q) if with_v else S_q)
                     B_q.delete()
                     B_q = None
                     del v_q
@@ -2913,17 +2954,31 @@ class ZetaG:
                         release_q_slice(B_host, q, q + 1)
                     if with_v:
                         if tail_1q_v is not None:
-                            V_q = tail_1q_v(V_q)
-                            if not overlap:
-                                jax.block_until_ready(V_q)
-                        v_writer.submit(V_host, q, V_q, delete=True, overlap=overlap)
+                            with timing.section("v_q.1q_gemm"):
+                                V_q = tail_1q_v(V_q)
+                                if not overlap:
+                                    jax.block_until_ready(V_q)
+                        with timing.section("v_q.1q_v_d2h"):
+                            v_writer.submit(V_host, q, V_q, delete=True, overlap=overlap)
                         del V_q
                     if q + 1 < Q:
-                        B_next = slice_host_spill(B_host, q + 1, q + 2)
+                        with timing.section("v_q.1q_b_stage"):
+                            B_next = slice_host_spill(B_host, q + 1, q + 2)
                     S_rows.append(S_q)
-                v_writer.flush()
-            _vprog.finish()
-            V = restore_q_host_spill_streaming(V_host, consume=True) if with_v else None
+                if with_v:
+                    with timing.section("v_q.1q_v_d2h"):
+                        v_writer.flush()
+                else:
+                    v_writer.flush()
+            _vprog.finish(details=((
+                "route",
+                f"1-q QHostSpill (B {'reused' if b_is_host_spill else 'spilled'}, async_d2h={overlap})",
+            ),))
+            if with_v:
+                with timing.section("v_q.1q_v_restore"):
+                    V = restore_q_host_spill_streaming(V_host, consume=True)
+            else:
+                V = None
         except BaseException:
             for _arr in (B_q, B_next):
                 if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():

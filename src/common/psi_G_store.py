@@ -1212,6 +1212,7 @@ def load_parent_psi_G(
     k_domain: str = "ibz",
     mu_tile_bytes: int = 256 * 2**20,
     store_band_range: tuple[int, int] | None = None,
+    show_progress: bool | None = None,
     print_fn=print,
 ) -> ParentPsiG:
     """Read ψ(G) of the raw parents ONCE; return the G-slot store and the faces.
@@ -1448,10 +1449,25 @@ def load_parent_psi_G(
             finish_pending.append(_start_ahead(_fin_kern, (accs[2 * i], accs[2 * i + 1])))
     zero_i32 = device_put_process_local_cached(np.int32(0), rep)
     pending = None
+    _show_progress = (on_g_chunk is None) if show_progress is None else bool(show_progress)
+    _n_chunks = len(range(b0, min(b0 + nb_c, int(loader.nbands)), w))
+    _read_prog = None
+    if _show_progress and _n_chunks > 0:
+        from common.progress import LoopProgress
+        _read_prog = LoopProgress(
+            _n_chunks,
+            title=f"WFN.h5 band-slab read ({placement})",
+            item_name="band chunk",
+            max_updates=min(_n_chunks, 10),
+            quiet_single=True,
+        ).start()
+    _chunk_idx = 0
     for lo in range(b0, b0 + nb_c, w):
         if lo >= int(loader.nbands):
             continue                 # preserve the no-read path for wholly padded bands
+        _chunk_idx += 1
         wc = min(w, b0 + nb_c - lo)     # the tail chunk: a P multiple, ≤ w
+        _hi_band = max(lo + 1, min(lo + wc, b1, int(loader.nbands)))
         first, last = max(lo, keep0), min(lo + wc, keep1)
         n_copy = last - first
         chunk_bytes = nk * wc * ns * ngk_c * 16 // P_
@@ -1477,6 +1493,9 @@ def load_parent_psi_G(
                 bispinor=bispinor, pad_to=wc, k=k_spec,
                 sharding=band_sphere_spec(), bispinor_lift=bispinor_lift)
             if chunk is None:          # wholly past the file's bands: zeros
+                if _read_prog is not None:
+                    _read_prog.step(
+                        note=f"bands {lo + 1}..{_hi_band} ({_chunk_idx}/{_n_chunks})")
                 continue
         t1 = _time.perf_counter()
         if consumer_pending is not None:
@@ -1539,6 +1558,11 @@ def load_parent_psi_G(
         t_read += t1 - t0
         t_xform += t2 - t1
         t_keep += t3 - t2
+        if _read_prog is not None:
+            _read_prog.step(
+                note=f"bands {lo + 1}..{_hi_band} ({_chunk_idx}/{_n_chunks})")
+    if _read_prog is not None:
+        _read_prog.finish()
     finished_faces = []
     if with_faces:
         for _fin_key, _fin_fut in finish_pending:

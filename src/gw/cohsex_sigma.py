@@ -487,8 +487,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         face_band_extent=(nb_full if band_extent is None else band_extent),
                         k_unfold_plan=k_unfold_plan, q_wedge=interaction, static=True,
                         sum_layout=chosen_sum_layout)
+                    from distrib_la import cuda_lhs_jit
+                    _static_jit = (partial(cuda_lhs_jit, mesh_xy)
+                                   if chosen_sum_layout == "face" else jax.jit)
                     if nb_fin is None:
-                        @jax.jit
+                        @_static_jit
                         def node(operands, weights, interaction, g_load, pref, _diag):
                             zero = jnp.zeros((), jnp.float64)
                             parent_rows = kernel(
@@ -502,7 +505,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         out_sh = NamedSharding(
                             mesh_xy, P(None, "x", "y") if can_shard else P(None, None, None))
 
-                        @partial(jax.jit, out_shardings=out_sh)
+                        @partial(_static_jit, out_shardings=out_sh)
                         def node(operands, weights, interaction, g_load, pref, diag_kn):
                             zero = jnp.zeros((), jnp.float64)
                             parent_rows = kernel(
@@ -629,7 +632,10 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         return _project(psi_left, psi_right, sigma_k,
                         layout=layout, face_project_fn=proj_fn)
 
-    @jax.jit
+    from distrib_la import cuda_lhs_jit
+    _fullk_jit = (partial(cuda_lhs_jit, mesh_xy) if layout == "face" else jax.jit)
+
+    @_fullk_jit
     def sigma_sx(wfns, Gij, W_q):
         """Build the occupied Green function and project it on the same states."""
         phases = _occ_diag_full(Gij, wfns.slices.nb_sigma, nb_full)
@@ -641,7 +647,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
     from common.collectives import device_put_process_local_cached
     _rep_sh = NamedSharding(mesh_xy, P())
 
-    @jax.jit
+    @_fullk_jit
     def sigma_coh(wfns, W_q, V_q, band_lo, band_hi):
         nb_e = int(wfns.enk.shape[1])
         idx = jnp.arange(nb_e, dtype=jnp.int32)

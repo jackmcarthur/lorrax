@@ -18,6 +18,7 @@ LORRAX's GW and BSE drivers are thin layers over a small set of reusable pieces.
 | $G$ from $\psi$ at the centroids, χ⁰ and Σ as k-convolutions, the BSE kernel, band projections | [Kernels](kernels.md) |
 | Distributed eigensolvers, polar factor, Cholesky, LU and GEMM on the device mesh | [distrib_la](distrib_la.md) |
 | Environment dials, platform and library probing, placement, ordered reductions, memory model | [lxkit](lxkit.md) |
+| GWJAX 6-lane async PCIe H2D/D2H overlap, `QHostSpill` residency lifecycle, and sync contracts | [GWJAX async offload Gantt](gw_async_offload_gantt.md) |
 
 ## Conventions {: #conventions }
 

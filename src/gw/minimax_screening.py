@@ -546,7 +546,7 @@ def fit_gn_ppm_from_wc_pair(
     # The (mu, nu) adjoints move tiles X<->Y by one permute (transpose_xy).
     from common.gpu_utils import device_budget_bytes
     from lxkit import memory
-    from runtime.aot_memory import agreed_chunks, cached_compile, compiled_new_bytes
+    from runtime.aot_memory import agreed_chunk, cached_compile, compiled_new_bytes
     xy_mesh = xy_tile_mesh(Wc_probe_qmunu)
     _donate_probe = (
         bool(consume_probe)
@@ -577,8 +577,10 @@ def fit_gn_ppm_from_wc_pair(
         fit_fn, *args, q_block=_qb, n_log=n_log,
         ordered=ordered, xy_mesh=xy_mesh)
     device_budget_bytes()
-    neg_need, room = agreed_chunks(-compiled_new_bytes(program), int(memory.room()))
-    need = -neg_need
+    # memory.room() already agrees the minimum across ranks; agree only the
+    # rank-local compiled_new_bytes figure.
+    room = int(memory.room())
+    need = -agreed_chunk(-compiled_new_bytes(program))
     ranks = int(jax.device_count())
     memory.admit("GN-PPM fit q windows", memory.priced(
         0, f"GN-PPM compiled output carry, q block {_qb}/{_nq}",
@@ -1399,7 +1401,7 @@ def finalize_host_staged_gn_ppm_fit(
     carries ``n_tail_low``, ``n_tail_high``, ``omega_min_after``, ``omega_max_after``,
     ``tail_anchor_omega``, and ``odd_even_residue_ratio`` (when ``ordered``).
     """
-    from common import collectives
+    from common import collectives, timing
 
     nq = int(Omega_host.shape[0])
     fb = jnp.asarray(float(fallback_omega), dtype=jnp.float64)
@@ -1424,155 +1426,159 @@ def finalize_host_staged_gn_ppm_fit(
         else:
             _qneg = np.arange(nq, dtype=np.int32)
 
-        Omega_dev = collectives.restore_q_host_spill_streaming(Omega_host, consume=False)
-        valid_dev = collectives.restore_q_host_spill_streaming(valid_host, consume=False)
+        tail_mask = None
         try:
-            (tail_mask, anchor_j, n_low_j, n_high_j,
-             omega_min_after_j, omega_max_after_j) = _coarsen_gn_ppm_tail_mask(
-                Omega_dev, valid_dev, _qneg, fb,
-                tail_divisor=GN_PPM_EXTREME_TAIL_DIVISOR,
-                xy_mesh=xy_mesh, q_star=q_star_tuple, q_partner=q_partner,
-            )
-        finally:
-            if isinstance(Omega_dev, jax.Array) and not Omega_dev.is_deleted():
-                Omega_dev.delete()
-            if isinstance(valid_dev, jax.Array) and not valid_dev.is_deleted():
-                valid_dev.delete()
-            del Omega_dev, valid_dev
+            with timing.section("gn_ppm.fit.tail_mask"):
+                Omega_dev = collectives.restore_q_host_spill_streaming(Omega_host, consume=False)
+                valid_dev = collectives.restore_q_host_spill_streaming(valid_host, consume=False)
+                try:
+                    (tail_mask, anchor_j, n_low_j, n_high_j,
+                     omega_min_after_j, omega_max_after_j) = _coarsen_gn_ppm_tail_mask(
+                        Omega_dev, valid_dev, _qneg, fb,
+                        tail_divisor=GN_PPM_EXTREME_TAIL_DIVISOR,
+                        xy_mesh=xy_mesh, q_star=q_star_tuple, q_partner=q_partner,
+                    )
+                finally:
+                    if isinstance(Omega_dev, jax.Array) and not Omega_dev.is_deleted():
+                        Omega_dev.delete()
+                    if isinstance(valid_dev, jax.Array) and not valid_dev.is_deleted():
+                        valid_dev.delete()
+                    del Omega_dev, valid_dev
 
-        try:
-            _tail_scalars = (
-                n_low_j, n_high_j, omega_min_after_j, omega_max_after_j, anchor_j,
-            )
-            if all(
-                getattr(x, "is_fully_addressable", True)
-                or getattr(x, "is_fully_replicated", False)
-                for x in _tail_scalars
-            ):
-                _vals = [
-                    float(np.asarray(v, dtype=np.float64).reshape(-1)[0])
-                    for v in jax.device_get(_tail_scalars)
-                ]
-            else:
-                _vals = [_scalar_to_host_float(x) for x in _tail_scalars]
-            n_tail_low = int(_vals[0])
-            n_tail_high = int(_vals[1])
-            if n_valid:
-                omega_min_after = _vals[2]
-                omega_max_after = _vals[3]
-            tail_anchor = _vals[4]
+                _tail_scalars = (
+                    n_low_j, n_high_j, omega_min_after_j, omega_max_after_j, anchor_j,
+                )
+                if all(
+                    getattr(x, "is_fully_addressable", True)
+                    or getattr(x, "is_fully_replicated", False)
+                    for x in _tail_scalars
+                ):
+                    _vals = [
+                        float(np.asarray(v, dtype=np.float64).reshape(-1)[0])
+                        for v in jax.device_get(_tail_scalars)
+                    ]
+                else:
+                    _vals = [_scalar_to_host_float(x) for x in _tail_scalars]
+                n_tail_low = int(_vals[0])
+                n_tail_high = int(_vals[1])
+                if n_valid:
+                    omega_min_after = _vals[2]
+                    omega_max_after = _vals[3]
+                tail_anchor = _vals[4]
 
-            budget = int(n_valid) // GN_PPM_EXTREME_TAIL_DIVISOR
-            if n_tail_low > budget or n_tail_high > budget:
-                raise RuntimeError(
-                    "GATE gn_ppm_extreme_tail_budget: "
-                    f"gn_ppm_extreme_tail_counts got: low={n_tail_low}, "
-                    f"high={n_tail_high}; want: each count <= budget={budget} "
-                    f"({1.0 / GN_PPM_EXTREME_TAIL_DIVISOR:.3%} of valid modes); "
-                    "why: tail coarsening may alter only its bounded extreme-mode "
-                    "allocation.")
-            if n_valid and (
-                    omega_min_after < float(omega_min_raw)
-                    or omega_max_after > float(omega_max_raw)):
-                raise RuntimeError(
-                    "GATE gn_ppm_extreme_tail_range: omega_support got: "
-                    f"before=[{omega_min_raw}, {omega_max_raw}], "
-                    f"after=[{omega_min_after}, {omega_max_after}]; want: "
-                    "after support contained in before support; why: tail "
-                    "coarsening may contract but must never enlarge fitted pole "
-                    "support.")
+                budget = int(n_valid) // GN_PPM_EXTREME_TAIL_DIVISOR
+                if n_tail_low > budget or n_tail_high > budget:
+                    raise RuntimeError(
+                        "GATE gn_ppm_extreme_tail_budget: "
+                        f"gn_ppm_extreme_tail_counts got: low={n_tail_low}, "
+                        f"high={n_tail_high}; want: each count <= budget={budget} "
+                        f"({1.0 / GN_PPM_EXTREME_TAIL_DIVISOR:.3%} of valid modes); "
+                        "why: tail coarsening may alter only its bounded extreme-mode "
+                        "allocation.")
+                if n_valid and (
+                        omega_min_after < float(omega_min_raw)
+                        or omega_max_after > float(omega_max_raw)):
+                    raise RuntimeError(
+                        "GATE gn_ppm_extreme_tail_range: omega_support got: "
+                        f"before=[{omega_min_raw}, {omega_max_raw}], "
+                        f"after=[{omega_min_after}, {omega_max_after}]; want: "
+                        "after support contained in before support; why: tail "
+                        "coarsening may contract but must never enlarge fitted pole "
+                        "support.")
 
             if n_tail_low > 0 or n_tail_high > 0:
-                anchor_f64 = np.float64(tail_anchor)
-                shards = tail_mask.addressable_shards
-                is_cpu_tail = all(
-                    getattr(s.device, "platform", "") == "cpu" for s in shards
-                )
-                rep0 = None
-                if not is_cpu_tail:
-                    from jax.sharding import NamedSharding, PartitionSpec as P
-                    tail_mesh = getattr(getattr(tail_mask, "sharding", None), "mesh", None)
-                    if tail_mesh is not None:
-                        rep0 = NamedSharding(tail_mesh, P())
-                    elif xy_mesh is not None:
-                        rep0 = NamedSharding(xy_mesh, P())
-                    else:
-                        rep0 = jax.sharding.SingleDeviceSharding(shards[0].device)
-                for q in range(nq):
-                    om_slot = Omega_host.q_shards[q]
-                    b_slot = B_host.q_shards[q]
-                    if is_cpu_tail:
-                        shard_pairs = [
-                            (shard.device, np.asarray(shard.data)[q:q + 1].astype(bool, copy=False))
-                            for shard in shards
-                        ]
-                    else:
-                        q_dev = collectives.device_put_process_local_cached(np.int32(q), rep0)
-                        t_slice = _slice_1q_axis0(tail_mask, q_dev)
-                        try:
-                            slice_shards = t_slice.addressable_shards
-                            for s in slice_shards:
-                                if hasattr(s.data, "copy_to_host_async"):
-                                    s.data.copy_to_host_async()
+                with timing.section("gn_ppm.fit.tail_cpu_apply"):
+                    anchor_f64 = np.float64(tail_anchor)
+                    shards = tail_mask.addressable_shards
+                    is_cpu_tail = all(
+                        getattr(s.device, "platform", "") == "cpu" for s in shards
+                    )
+                    rep0 = None
+                    if not is_cpu_tail:
+                        from jax.sharding import NamedSharding, PartitionSpec as P
+                        tail_mesh = getattr(getattr(tail_mask, "sharding", None), "mesh", None)
+                        if tail_mesh is not None:
+                            rep0 = NamedSharding(tail_mesh, P())
+                        elif xy_mesh is not None:
+                            rep0 = NamedSharding(xy_mesh, P())
+                        else:
+                            rep0 = jax.sharding.SingleDeviceSharding(shards[0].device)
+                    for q in range(nq):
+                        om_slot = Omega_host.q_shards[q]
+                        b_slot = B_host.q_shards[q]
+                        if is_cpu_tail:
                             shard_pairs = [
-                                (s.device, np.asarray(jax.device_get(s.data), dtype=bool))
-                                for s in slice_shards
+                                (shard.device, np.asarray(shard.data)[q:q + 1].astype(bool, copy=False))
+                                for shard in shards
                             ]
-                        finally:
-                            if isinstance(t_slice, jax.Array) and not t_slice.is_deleted():
-                                t_slice.delete()
-                            del t_slice
-                    for dev, t_np in shard_pairs:
-                        if np.any(t_np):
-                            om_buf = om_slot[dev]
-                            b_buf = b_slot[dev]
-                            if not om_buf.flags.writeable:
-                                om_buf = np.array(om_buf, copy=True)
-                                om_slot[dev] = om_buf
-                            if not b_buf.flags.writeable:
-                                b_buf = np.array(b_buf, copy=True)
-                                b_slot[dev] = b_buf
-                            scale = anchor_f64 / np.asarray(om_buf[t_np], dtype=np.float64)
-                            b_buf[t_np] *= scale
-                            om_buf[t_np] = anchor_f64
+                        else:
+                            q_dev = collectives.device_put_process_local_cached(np.int32(q), rep0)
+                            t_slice = _slice_1q_axis0(tail_mask, q_dev)
+                            try:
+                                slice_shards = t_slice.addressable_shards
+                                for s in slice_shards:
+                                    if hasattr(s.data, "copy_to_host_async"):
+                                        s.data.copy_to_host_async()
+                                shard_pairs = [
+                                    (s.device, np.asarray(jax.device_get(s.data), dtype=bool))
+                                    for s in slice_shards
+                                ]
+                            finally:
+                                if isinstance(t_slice, jax.Array) and not t_slice.is_deleted():
+                                    t_slice.delete()
+                                del t_slice
+                        for dev, t_np in shard_pairs:
+                            if np.any(t_np):
+                                om_buf = om_slot[dev]
+                                b_buf = b_slot[dev]
+                                if not om_buf.flags.writeable:
+                                    om_buf = np.array(om_buf, copy=True)
+                                    om_slot[dev] = om_buf
+                                if not b_buf.flags.writeable:
+                                    b_buf = np.array(b_buf, copy=True)
+                                    b_slot[dev] = b_buf
+                                scale = anchor_f64 / np.asarray(om_buf[t_np], dtype=np.float64)
+                                b_buf[t_np] *= scale
+                                om_buf[t_np] = anchor_f64
         finally:
             if isinstance(tail_mask, jax.Array) and not tail_mask.is_deleted():
                 tail_mask.delete()
             del tail_mask
 
     if ordered and a_odd_host is not None:
-        omega_p = float(abs(complex(z_probe).imag))
-        wp2 = omega_p * omega_p
-        two_wp = 2.0 * omega_p
-        B_odd_host = collectives.allocate_q_host_spill(
-            a_odd_host.shape, np.complex128, a_odd_host.sharding
-        )
-        b_max_loc = 0.0
-        d_max_loc = 0.0
-        for q in range(nq):
-            b_slot = B_host.q_shards[q]
-            om_slot = Omega_host.q_shards[q]
-            a_slot = a_odd_host.q_shards[q]
-            d_slot = {}
-            for dev, a_buf in a_slot.items():
-                b_buf = b_slot[dev]
-                if b_buf.size:
-                    b_max_loc = max(b_max_loc, float(np.max(np.abs(b_buf))))
-                om_buf = np.asarray(om_slot[dev], dtype=np.float64)
-                a_arr = np.asarray(a_buf, dtype=np.complex128)
-                scale = (wp2 + om_buf * om_buf) / two_wp
-                d_arr = np.where(om_buf > 0.0, (1j * a_arr) * scale, 0.0 + 0.0j)
-                if d_arr.size:
-                    d_max_loc = max(d_max_loc, float(np.max(np.abs(d_arr))))
-                d_slot[dev] = np.ascontiguousarray(d_arr, dtype=np.complex128)
-            B_odd_host.q_shards[q] = d_slot
-            collectives.release_q_slice(a_odd_host, q, q + 1)
-        gathered = collectives.all_gather_processes(
-            np.asarray([b_max_loc, d_max_loc], dtype=np.float64)
-        )
-        b_max = float(np.max(gathered[:, 0]))
-        d_max = float(np.max(gathered[:, 1]))
-        odd_even_residue_ratio = d_max / b_max if b_max > 0.0 else d_max
+        with timing.section("gn_ppm.fit.b_odd_cpu"):
+            omega_p = float(abs(complex(z_probe).imag))
+            wp2 = omega_p * omega_p
+            two_wp = 2.0 * omega_p
+            B_odd_host = collectives.allocate_q_host_spill(
+                a_odd_host.shape, np.complex128, a_odd_host.sharding
+            )
+            b_max_loc = 0.0
+            d_max_loc = 0.0
+            for q in range(nq):
+                b_slot = B_host.q_shards[q]
+                om_slot = Omega_host.q_shards[q]
+                a_slot = a_odd_host.q_shards[q]
+                d_slot = {}
+                for dev, a_buf in a_slot.items():
+                    b_buf = b_slot[dev]
+                    if b_buf.size:
+                        b_max_loc = max(b_max_loc, float(np.max(np.abs(b_buf))))
+                    om_buf = np.asarray(om_slot[dev], dtype=np.float64)
+                    a_arr = np.asarray(a_buf, dtype=np.complex128)
+                    scale = (wp2 + om_buf * om_buf) / two_wp
+                    d_arr = np.where(om_buf > 0.0, (1j * a_arr) * scale, 0.0 + 0.0j)
+                    if d_arr.size:
+                        d_max_loc = max(d_max_loc, float(np.max(np.abs(d_arr))))
+                    d_slot[dev] = np.ascontiguousarray(d_arr, dtype=np.complex128)
+                B_odd_host.q_shards[q] = d_slot
+                collectives.release_q_slice(a_odd_host, q, q + 1)
+            gathered = collectives.all_gather_processes(
+                np.asarray([b_max_loc, d_max_loc], dtype=np.float64)
+            )
+            b_max = float(np.max(gathered[:, 0]))
+            d_max = float(np.max(gathered[:, 1]))
+            odd_even_residue_ratio = d_max / b_max if b_max > 0.0 else d_max
 
     stats = dict(
         n_tail_low=n_tail_low,

@@ -668,7 +668,8 @@ def _fit_mubatch(
                     int(precompile_n_keep),
                     with_v=True,
                     with_zeta_io=bool(ch0.write and defer_zeta_write),
-                    room_hint=room)
+                    room_hint=room,
+                    consume_fit_factor=True)
             if precompile_sym is not None:
                 from .gw_init import precompile_coulomb_wedge_ahead
                 precompile_coulomb_wedge_ahead(
@@ -677,6 +678,7 @@ def _fit_mubatch(
 
     pending = None
     rows = None
+    _h2d_summary = None
     try:
         with timing.section("zeta_fit.mubatch.loop"):
             # One batch of lookahead: β+1 is on the device while β is written.
@@ -691,10 +693,11 @@ def _fit_mubatch(
                     # overlapping store.write_batch(beta, rows) with planes_ex(beta+1).
                     jax.block_until_ready(rows)
                 pending = launch(beta + 1) if beta + 1 < n_batch else None
-                for store, r in zip(stores, rows):
-                    store.write_batch(beta, r)
-                    if len(stores) > 1:
-                        store.sync()          # one handle's collective writes at a time
+                with timing.section("zeta_fit.mubatch.zstore_write"):
+                    for store, r in zip(stores, rows):
+                        store.write_batch(beta, r)
+                        if len(stores) > 1:
+                            store.sync()          # one handle's collective writes at a time
                 # r would otherwise retain the last output across the next launch.
                 del r
                 rows = None
@@ -726,12 +729,21 @@ def _fit_mubatch(
             jax.block_until_ready(pending)
             pending = None
         if host_pipeline is not None:
+            if host_pipeline.h2d_chunks > 0:
+                _h2d_summary = (
+                    f"{host_pipeline.h2d_bytes / 1e9:.2f} GB in {host_pipeline.h2d_chunks} chunks "
+                    f"(enqueue {host_pipeline.h2d_enqueue_s:.2f} s)"
+                )
             host_pipeline.close()
             host_pipeline = None
         if use_host_psi and release_host_psi and parent_psi is not None:
             parent_psi.release()
-    _fit_details = (("effective rank", charge_rank_text),) if charge_rank_text else ()
-    progress.finish(details=_fit_details)
+    _fit_details = []
+    if charge_rank_text:
+        _fit_details.append(("effective rank", charge_rank_text))
+    if _h2d_summary is not None:
+        _fit_details.append(("host psi H2D", _h2d_summary))
+    progress.finish(details=tuple(_fit_details))
     cbar = None
     log.debug(_host_mem("pre-V_q (Z store full)"))
     log.debug(f"  μ-batch timing: {n_run} batches {t_batch:.2f}s (store write incl. "
@@ -1282,11 +1294,6 @@ def fit_zeta_to_h5(
     if (_parent_psi_spilled or hasattr(parent_psi, "restore")) and precomputed_zstores is None:
         with timing.section("zeta_fit.restore_parent_psi"):
             parent_psi = parent_psi.restore()
-    if (precomputed_zstores is None
-            and mubatch_plan is not None
-            and getattr(mubatch_plan, "placement", None) == "host"):
-        from .gw_init import check_zstore_host_ram
-        check_zstore_host_ram(float(mubatch_plan.store_bytes))
 
     _charge_rank_text = None
     if _charge_rank is not None:
@@ -1730,79 +1737,107 @@ class _Tier3ChannelRunner:
         include_l_in_r: float,
         accumulate: bool,
         diag: bool = False,
+        pass_idx: int = 0,
+        n_passes: int = 1,
     ) -> None:
         """Execute one Tier-3 outer pass over all μ-batches and accumulate into ZStore(s)."""
+        from common.progress import LoopProgress
+
         n_batch = int(self.mb.n_batch)
         w_l = np.zeros((self.nb_l_car,), dtype=np.float64)
         w_l[:int(l_len)] = 1.0
         w_l_dev = _device_put_process_local(w_l, self.rep)
 
+        _ch_tag = (
+            "" if tuple(self.vertices) == (0,)
+            else f" (mu_L={','.join(str(v) for v in self.vertices)})"
+        )
+        _pass_title = f"ISDF Tier-3 pass {int(pass_idx) + 1}/{int(n_passes)}{_ch_tag}"
+        _pass_prog = LoopProgress(
+            n_batch,
+            title=_pass_title,
+            item_name="mu-batch",
+            max_updates=min(n_batch, 10),
+            quiet_single=True,
+        )
+        _active_pipe = (
+            (self.diag_host_pipeline if diag else self.host_pipeline)
+            if self.is_host_passes else None
+        )
+        _h2d_b0 = _active_pipe.h2d_bytes if _active_pipe is not None else 0
+        _h2d_c0 = _active_pipe.h2d_chunks if _active_pipe is not None else 0
+        _h2d_s0 = _active_pipe.h2d_enqueue_s if _active_pipe is not None else 0.0
+
         pending = None
         rows = None
         try:
-            if diag:
-                if self.is_host_passes:
-                    def launch(beta):
-                        xmu_d, live_d, lt = self._batch_operands(beta)
-                        return self.diag_host_pipeline.run_batch(
-                            psi_l, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
-                            xmu_d, live_d, *self.tabs, self.unf, lt,
-                            l_len=int(l_len),
-                            zero_small_spinors=self.zero_small_spinors,
-                        )
+            with timing.section("zeta_fit.tier3.pass"):
+                if diag:
+                    if self.is_host_passes:
+                        def launch(beta):
+                            xmu_d, live_d, lt = self._batch_operands(beta)
+                            return self.diag_host_pipeline.run_batch(
+                                psi_l, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
+                                xmu_d, live_d, *self.tabs, self.unf, lt,
+                                l_len=int(l_len),
+                                zero_small_spinors=self.zero_small_spinors,
+                            )
+                    else:
+                        psi_op = self._prepare_device_psi(psi_l)
+
+                        def launch(beta):
+                            xmu_d, live_d, lt = self._batch_operands(beta)
+                            return self.diag_executable(
+                                psi_op, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
+                                xmu_d, live_d, *self.tabs, self.unf, lt)
                 else:
-                    psi_op = self._prepare_device_psi(psi_l)
+                    w_r = np.zeros((self.nb_r_car,), dtype=np.float64)
+                    w_r[:int(r_len)] = 1.0
+                    w_r_dev = _device_put_process_local(w_r, self.rep)
+                    if self.is_host_passes:
+                        inc_f = float(include_l_in_r)
 
-                    def launch(beta):
-                        xmu_d, live_d, lt = self._batch_operands(beta)
-                        return self.diag_executable(
-                            psi_op, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
-                            xmu_d, live_d, *self.tabs, self.unf, lt)
-            else:
-                w_r = np.zeros((self.nb_r_car,), dtype=np.float64)
-                w_r[:int(r_len)] = 1.0
-                w_r_dev = _device_put_process_local(w_r, self.rep)
-                if self.is_host_passes:
-                    inc_f = float(include_l_in_r)
-
-                    def launch(beta):
-                        xmu_d, live_d, lt = self._batch_operands(beta)
-                        return self.host_pipeline.run_batch(
-                            psi_l, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
-                            xmu_d, live_d, *self.tabs, self.unf, lt,
-                            host_tiles_r=psi_r,
-                            include_l_in_r=inc_f,
-                            l_len=int(l_len),
-                            r_len=int(r_len),
-                            zero_small_spinors=self.zero_small_spinors,
+                        def launch(beta):
+                            xmu_d, live_d, lt = self._batch_operands(beta)
+                            return self.host_pipeline.run_batch(
+                                psi_l, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
+                                xmu_d, live_d, *self.tabs, self.unf, lt,
+                                host_tiles_r=psi_r,
+                                include_l_in_r=inc_f,
+                                l_len=int(l_len),
+                                r_len=int(r_len),
+                                zero_small_spinors=self.zero_small_spinors,
+                            )
+                    else:
+                        inc_dev = _device_put_process_local(np.float64(include_l_in_r), self.rep)
+                        psi_op = (
+                            self._prepare_device_psi(psi_l),
+                            self._prepare_device_psi(psi_r),
                         )
-                else:
-                    inc_dev = _device_put_process_local(np.float64(include_l_in_r), self.rep)
-                    psi_op = (
-                        self._prepare_device_psi(psi_l),
-                        self._prepare_device_psi(psi_r),
-                    )
 
-                    def launch(beta):
-                        xmu_d, live_d, lt = self._batch_operands(beta)
-                        return self.batch_executable(
-                            psi_op, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
-                            xmu_d, live_d, *self.tabs, self.unf, lt, inc_dev)
+                        def launch(beta):
+                            xmu_d, live_d, lt = self._batch_operands(beta)
+                            return self.batch_executable(
+                                psi_op, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
+                                xmu_d, live_d, *self.tabs, self.unf, lt, inc_dev)
 
-            pending = launch(0)
-            for beta in range(n_batch):
-                rows = pending
-                if self.is_host_passes:
-                    jax.block_until_ready(rows)
-                pending = launch(beta + 1) if beta + 1 < n_batch else None
-                for st, r in zip(self._store_list, rows):
-                    st.write_batch(beta, r, accumulate=accumulate)
-                    if len(self._store_list) > 1:
-                        st.sync()
-                del r
-                rows = None
-            for st in self._store_list:
-                st.sync()
+                _pass_prog.start()
+                pending = launch(0)
+                for beta in range(n_batch):
+                    rows = pending
+                    if self.is_host_passes:
+                        jax.block_until_ready(rows)
+                    pending = launch(beta + 1) if beta + 1 < n_batch else None
+                    with timing.section("zeta_fit.mubatch.zstore_write"):
+                        for st, r in zip(self._store_list, rows):
+                            st.write_batch(beta, r, accumulate=accumulate)
+                            if len(self._store_list) > 1:
+                                st.sync()
+                    del r
+                    rows = None
+                    _pass_prog.step()
+                for st in self._store_list:
+                    st.sync()
         finally:
             if rows is not None:
                 jax.block_until_ready(rows)
@@ -1810,6 +1845,17 @@ class _Tier3ChannelRunner:
             if pending is not None:
                 jax.block_until_ready(pending)
                 pending = None
+        _pass_details = ()
+        if _active_pipe is not None:
+            _dc = _active_pipe.h2d_chunks - _h2d_c0
+            if _dc > 0:
+                _db = _active_pipe.h2d_bytes - _h2d_b0
+                _ds = _active_pipe.h2d_enqueue_s - _h2d_s0
+                _pass_details = ((
+                    "host psi H2D",
+                    f"{_db / 1e9:.2f} GB in {_dc} chunks (enqueue {_ds:.2f} s)",
+                ),)
+        _pass_prog.finish(details=_pass_details)
 
 
 def stream_parent_psi_and_zstores(
@@ -2036,6 +2082,7 @@ def stream_parent_psi_and_zstores(
 
     if symmetric_mode:
         # Symmetric L == R Tier 3: diagonal passes during the 1st read + off-diagonal a < b.
+        n_sym_passes = len(sym_blocks) * (len(sym_blocks) + 1) // 2
         slab_cur = _alloc_slab(nb_l_car)
         state = {"slab": slab_cur, "blk_idx": 0}
 
@@ -2066,7 +2113,8 @@ def stream_parent_psi_and_zstores(
                     for rnr in all_runners:
                         rnr.run_pass(
                             l_len=s1 - s0, r_len=0, psi_l=state["slab"], psi_r=None,
-                            include_l_in_r=0.0, accumulate=(idx_b > 0), diag=True)
+                            include_l_in_r=0.0, accumulate=(idx_b > 0), diag=True,
+                            pass_idx=idx_b, n_passes=n_sym_passes)
                     state["blk_idx"] += 1
                 else:
                     break
@@ -2086,6 +2134,7 @@ def stream_parent_psi_and_zstores(
             state["slab"] = None
             # Off-diagonal pairs (a < b): load S_a and S_b with placement='host'/'device'.
             load_place = "host" if is_host_passes else "device"
+            off_pass_idx = len(sym_blocks)
             for a_idx, (a0, a1) in enumerate(sym_blocks):
                 if a_idx + 1 >= len(sym_blocks):
                     break
@@ -2096,6 +2145,7 @@ def stream_parent_psi_and_zstores(
                     store_conj=is_host_passes,
                     bispinor=bool(bispinor or ns_load == 4),
                     bispinor_lift=bispinor_lift, k_domain=k_domain,
+                    show_progress=False,
                     print_fn=lambda *_a, **_k: None)
                 psi_a = _alloc_slab(nb_l_car)
                 if is_host_passes:
@@ -2114,6 +2164,7 @@ def stream_parent_psi_and_zstores(
                         store_conj=is_host_passes,
                         bispinor=bool(bispinor or ns_load == 4),
                         bispinor_lift=bispinor_lift, k_domain=k_domain,
+                        show_progress=False,
                         print_fn=lambda *_a, **_k: None)
                     psi_b = _alloc_slab(nb_r_car)
                     if is_host_passes:
@@ -2127,7 +2178,9 @@ def stream_parent_psi_and_zstores(
                         rnr.run_pass(
                             l_len=a1 - a0, r_len=b1_ - b0_,
                             psi_l=psi_a, psi_r=psi_b,
-                            include_l_in_r=0.0, accumulate=True, diag=False)
+                            include_l_in_r=0.0, accumulate=True, diag=False,
+                            pass_idx=off_pass_idx, n_passes=n_sym_passes)
+                    off_pass_idx += 1
                     _release_slab(psi_b)
                 _release_slab(psi_a)
         finally:
@@ -2189,7 +2242,8 @@ def stream_parent_psi_and_zstores(
                         l_len=nb_l_log, r_len=0,
                         psi_l=state["psi_l"], psi_r=state["psi_r"],
                         include_l_in_r=(1.0 if m == 0 else 0.0),
-                        accumulate=(m > 0), diag=False)
+                        accumulate=(m > 0), diag=False,
+                        pass_idx=m, n_passes=len(r_splits))
                 state["pass_idx"] += 1
                 continue
             if lo + wc <= r0:
@@ -2206,7 +2260,8 @@ def stream_parent_psi_and_zstores(
                         l_len=nb_l_log, r_len=r1 - r0,
                         psi_l=state["psi_l"], psi_r=state["psi_r"],
                         include_l_in_r=(1.0 if m == 0 else 0.0),
-                        accumulate=(m > 0), diag=False)
+                        accumulate=(m > 0), diag=False,
+                        pass_idx=m, n_passes=len(r_splits))
                 state["pass_idx"] += 1
                 continue
             break

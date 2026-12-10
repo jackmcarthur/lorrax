@@ -403,9 +403,10 @@ def _lr_programs(mesh_xy):
         out = jax.lax.with_sharding_constraint(out, column)
         return p * out[:, :, :f.shape[1]]
 
+    from distrib_la import cuda_lhs_jit
     # One compiled left-product serves both F*chi (p=pref) and (F*chi)*W (p=1.0).
-    fchi = jax.jit(left, out_shardings=row)
-    chif = jax.jit(right, out_shardings=column)
+    fchi = cuda_lhs_jit(mesh_xy, left, out_shardings=row)
+    chif = cuda_lhs_jit(mesh_xy, right, out_shardings=column)
 
     def local_dressing(F, chiFh, FchiW, v):
         G = F + FchiW
@@ -488,7 +489,7 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     from common.collectives import (
-        HostSpill, QHostSpill, device_put_process_local_cached, slice_host_spill,
+        device_put_process_local_cached, is_host_spill, slice_host_spill,
     )
     from file_io.isdf_header import off_box_lattice
     from .restart_q_storage import peek_bare_lr_channels
@@ -543,7 +544,7 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
     # W = (1 − pref·Vχ₀)⁻¹V (gw.w_isdf.solve_w).
     from .w_isdf import _w_solve_pref_scalar
     pref = np.float64(_w_solve_pref_scalar(meta))
-    chi_is_spill = isinstance(chi0_q, (HostSpill, QHostSpill))
+    chi_is_spill = is_host_spill(chi0_q)
     row_spec = P(None, None, ("x", "y"))
     col_spec = P(None, ("x", "y"), None)
     face_spec = P(None, "x", "y")
@@ -553,25 +554,37 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
         _slice_q1_program(mesh_xy, face_spec)
         if (not chi_is_spill and n_q > 1) else None
     )
+    from common import timing
+    from common.progress import LoopProgress
     owns_f_q = n_q > 1
     owns_chi_q = chi_is_spill or (n_q > 1)
+    prog = None
+    if (n_q > 1 or chi_is_spill) and n_q >= 1:
+        prog = LoopProgress(
+            n_q, title="long-range W0 channels (F*chi0)",
+            item_name="q-point", max_updates=min(n_q, 10), quiet_single=True,
+        )
+        prog.start()
     fchi_slices = []
     chif_slices = []
     try:
         for q in range(n_q):
-            q_dev = device_put_process_local_cached(np.int32(q), rep0) if n_q > 1 else None
-            F_q = slice_row(F_run, q_dev) if owns_f_q else F_run
+            F_q = None
             chi_q = None
             try:
-                if chi_is_spill:
-                    chi_q = slice_host_spill(chi0_q, q, q + 1)
-                elif n_q > 1:
-                    chi_q = slice_face(chi0_q, q_dev)
-                else:
-                    chi_q = chi0_q
-                fchi_q = _run_lr_program("LR F chi", fchi, F_q, chi_q, pref, admit=(q == 0))
-                chif_q = _run_lr_program("LR chi Fh", chif, chi_q, F_q, pref, admit=(q == 0))
-                jax.block_until_ready((fchi_q, chif_q))
+                with timing.section("lr_channels.1q_h2d"):
+                    q_dev = device_put_process_local_cached(np.int32(q), rep0) if n_q > 1 else None
+                    F_q = slice_row(F_run, q_dev) if owns_f_q else F_run
+                    if chi_is_spill:
+                        chi_q = slice_host_spill(chi0_q, q, q + 1)
+                    elif n_q > 1:
+                        chi_q = slice_face(chi0_q, q_dev)
+                    else:
+                        chi_q = chi0_q
+                with timing.section("lr_channels.1q_contract"):
+                    fchi_q = _run_lr_program("LR F chi", fchi, F_q, chi_q, pref, admit=(q == 0))
+                    chif_q = _run_lr_program("LR chi Fh", chif, chi_q, F_q, pref, admit=(q == 0))
+                    jax.block_until_ready((fchi_q, chif_q))
                 fchi_slices.append(fchi_q)
                 chif_slices.append(chif_q)
             finally:
@@ -579,6 +592,10 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
                     chi_q.delete()
                 if owns_f_q and isinstance(F_q, jax.Array) and not F_q.is_deleted():
                     F_q.delete()
+            if prog is not None:
+                prog.step()
+        if prog is not None:
+            prog.finish()
         if n_q == 1:
             Fchi = fchi_slices[0]
             chiFh = chif_slices[0]
@@ -701,12 +718,12 @@ def finish(state, W_q):
     import jax
     from jax.sharding import NamedSharding, PartitionSpec as P
     from common.collectives import (
-        HostSpill, QHostSpill, device_put_process_local_cached, slice_host_spill,
+        device_put_process_local_cached, is_host_spill, slice_host_spill,
     )
 
     mesh_xy = state["mesh_xy"]
     n_q = int(W_q.shape[0])
-    w_is_spill = isinstance(W_q, (HostSpill, QHostSpill))
+    w_is_spill = is_host_spill(W_q)
     owns_w_q = w_is_spill or (n_q > 1)
     face_spec = P(None, "x", "y")
     rep0 = NamedSharding(mesh_xy, P())
@@ -714,24 +731,39 @@ def finish(state, W_q):
         _slice_q1_program(mesh_xy, face_spec)
         if (not w_is_spill and n_q > 1) else None
     )
+    from common import timing
+    from common.progress import LoopProgress
+    prog = None
+    if (n_q > 1 or w_is_spill) and n_q >= 1:
+        prog = LoopProgress(
+            n_q, title="long-range W0 channels (F*chi0*W)",
+            item_name="q-point", max_updates=min(n_q, 10), quiet_single=True,
+        )
+        prog.start()
     fchiw_slices = []
     try:
         for q in range(n_q):
             W_q_1 = None
             try:
-                if w_is_spill:
-                    W_q_1 = slice_host_spill(W_q, q, q + 1)
-                elif n_q > 1:
-                    q_dev = device_put_process_local_cached(np.int32(q), rep0)
-                    W_q_1 = slice_face(W_q, q_dev)
-                else:
-                    W_q_1 = W_q
-                sl = fchiw_slice(state, q, W_q_1, admit=(q == 0))
-                jax.block_until_ready(sl)
+                with timing.section("lr_channels.1q_h2d"):
+                    if w_is_spill:
+                        W_q_1 = slice_host_spill(W_q, q, q + 1)
+                    elif n_q > 1:
+                        q_dev = device_put_process_local_cached(np.int32(q), rep0)
+                        W_q_1 = slice_face(W_q, q_dev)
+                    else:
+                        W_q_1 = W_q
+                with timing.section("lr_channels.1q_contract"):
+                    sl = fchiw_slice(state, q, W_q_1, admit=(q == 0))
+                    jax.block_until_ready(sl)
                 fchiw_slices.append(sl)
             finally:
                 if owns_w_q and isinstance(W_q_1, jax.Array) and not W_q_1.is_deleted():
                     W_q_1.delete()
+            if prog is not None:
+                prog.step()
+        if prog is not None:
+            prog.finish()
         return finish_from_fchiw(state, fchiw_slices)
     finally:
         for sl in fchiw_slices:

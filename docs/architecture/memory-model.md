@@ -8,7 +8,9 @@ as `1/P` at fixed legal carriers. Padding, minimum tiles and replicated data
 set floors, and band-complete ψ copies scale as `1/sqrt(P)`. This page states, stage by stage,
 what is resident per rank, how it scales, and which planner prices it.
 Stages share the pricing, admission and measurement API `lxkit.memory`
-(`services/lxkit/src/lxkit/memory.py`). A quote can combine compiled-program
+(`services/lxkit/src/lxkit/memory.py`). For the six-lane stage-by-stage GPU HBM
+residency, host-spill (`QHostSpill`), and async PCIe overlap swimlanes of GWJAX,
+see [GWJAX async offload & residency Gantt](gw_async_offload_gantt.md). A quote can combine compiled-program
 statistics (`memory_analysis`), provider size queries, measured vendor rows
 and shape-based proposals; its coverage matters
 ([§ Prices from measurement](#measured), [known gaps](#pricing-coverage)). No planner refuses on a price (owner

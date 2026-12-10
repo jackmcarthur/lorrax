@@ -683,8 +683,8 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                     # The runtime live operand binds each convolution to
                     # its scan iteration, preventing loop-invariant lifting
                     # of all stored outputs beside the whole orbit Green.
-                    bounds = jax.lax.optimization_barrier(jax.lax.dynamic_index_in_dim(
-                        output_bounds, j, 0, keepdims=False))
+                    j, bounds = jax.lax.optimization_barrier((
+                        j, jax.lax.dynamic_index_in_dim(output_bounds, j, 0, keepdims=False)))
                     outer = (jnp.asarray((0, R), jnp.int32)
                              if rows_live is None else rows_live)
                     lo_r = jnp.maximum(bounds[0], outer[0])
@@ -734,7 +734,8 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
 
         if slab_windows is not None:
             def _slab_step(accs_cur, row_spec):
-                s_full, s_rel, lo, hi = row_spec[0], row_spec[1], row_spec[2], row_spec[3]
+                s_full, s_rel, lo, hi = jax.lax.optimization_barrier(
+                    (row_spec[0], row_spec[1], row_spec[2], row_spec[3]))
 
                 def _do_pass(a):
                     Wp, Wtp = pass_w_fn(s_rel)
@@ -788,10 +789,12 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         return _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                            E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load, _pass_w)
 
+    from distrib_la import cuda_lhs_jit
+    _sig_jit = (partial(cuda_lhs_jit, mesh_xy) if sum_layout == "face" else jax.jit)
     if energy_windows:
-        kernel = partial(jax.jit, donate_argnums=(10,))(_kernel_impl)
+        kernel = partial(_sig_jit, donate_argnums=(10,))(_kernel_impl)
     else:
-        @partial(jax.jit, donate_argnums=(8,))
+        @partial(_sig_jit, donate_argnums=(8,))
         def kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                    E_A, mask_A, E_ref_A, t_node, W_q, W_pt=None, load=None, g_load=None):
             return _kernel_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
@@ -869,6 +872,7 @@ def _get_sigma_kij_kernel(
         k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, static=static, sum_layout=sum_layout,
         defer_finish=defer_finish, pole_slab_spec=slab_key)
     kernel.price = price
+    kernel._uses_face_summa = (sum_layout == "face")
     _sigma_kij_kernel_cache[key] = kernel
     return kernel
 
@@ -1125,6 +1129,9 @@ def get_shared_sigma_tau_kernel(
                 *(() if g_load is None else (g_load,)))
 
     _tau.price = sigma_pass_price(sigma_kij)
+    _tau._uses_face_summa = bool(
+        getattr(sigma_kij, "_uses_face_summa", sum_layout == "face")
+    )
     # The resolved spatial program owns all geometry/provider identity.
     # Never publish a kernel built around a caller's spatial kernel.
     if _sigma_kij is None:

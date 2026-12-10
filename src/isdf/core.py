@@ -11,6 +11,7 @@ from jax import shard_map
 
 from common import rank_criterion
 from common import spectral_closure
+from common import timing
 from common.log import block, get_logger, message as log_message, record
 from runtime.padding import solve_at_logical
 # Face-layout CCT: the (s,mu) GEMM-seam merge/split the
@@ -669,6 +670,7 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
         tail_t_arg = (plan_tables[1:],) if traced_tables else ()
 
         def tile(c, beta):
+            beta = jax.lax.optimization_barrier(beta)
             pn_l_tile = take_columns(pn_l, beta, *mu_t_arg)
             pn_r_tile = take_columns(pn_r, beta, *mu_t_arg) if separate_lr else pn_l_tile
 
@@ -691,7 +693,7 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                         fl0 = tfl_all[grp[0]]
                         same_lr = eq_hoist and (fl_pair == (0, 0))
                         def quarter_grp(total, hg, grp=grp, fl0=fl0, same_lr=same_lr):
-                            h, g = hg
+                            h, g = jax.lax.optimization_barrier(hg)
                             uh, ug = h ^ fl0[0], g ^ fl0[1]
                             dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, h, g)
                             dr = dl if same_lr else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, uh, ug)
@@ -704,7 +706,7 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                                          unroll=1)[0]
                 else:
                     def quarter(total, hg):
-                        h, g = hg
+                        h, g = jax.lax.optimization_barrier(hg)
                         uh, ug = h ^ gamma[2][0], g ^ gamma[2][1]
                         dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, h, g)
                         dr = dl if eq_hoist else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, uh, ug)
@@ -719,53 +721,56 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
             return put_columns(c, u, beta, *mu_t_arg), None
         return jax.lax.scan(tile, c0, jnp.arange(nt, dtype=jnp.int32), unroll=1)[0]
 
+    from distrib_la import cuda_lhs_jit
+    _cq_jit = (partial(cuda_lhs_jit, mesh) if layout == 'face' else jax.jit)
+
     if init_zero:
         if separate_lr:
             if traced_tables:
                 if fuse_pad_diag:
-                    @partial(jax.jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
+                    @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
                     def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n, plan_tables):
                         c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                         return apply_pad_diag(_run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, plan_tables, pm_r=pm_r, pn_r=pn_r), pad_rows_full, inv_n)
                 else:
-                    @partial(jax.jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
+                    @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
                     def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, plan_tables):
                         c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                         return _run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, plan_tables, pm_r=pm_r, pn_r=pn_r)
             elif fuse_pad_diag:
-                @partial(jax.jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep, rep), out_shardings=out)
+                @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep, rep, rep), out_shardings=out)
                 def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n):
                     c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                     return apply_pad_diag(_run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, pm_r=pm_r, pn_r=pn_r), pad_rows_full, inv_n)
             else:
-                @partial(jax.jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
+                @partial(_cq_jit, in_shardings=(mun, nmu, mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
                 def run(pm_l, pn_l, pm_r, pn_r, wl, wr, gamma, qrows, partners):
                     c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                     return _run_body(c0, pm_l, pn_l, wl, wr, gamma, qrows, partners, pm_r=pm_r, pn_r=pn_r)
         elif traced_tables:
             if fuse_pad_diag:
-                @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
+                @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
                 def run(pm, pn, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n, plan_tables):
                     c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                     return apply_pad_diag(_run_body(c0, pm, pn, wl, wr, gamma, qrows, partners, plan_tables), pad_rows_full, inv_n)
             else:
-                @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
+                @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, tbl_sh), out_shardings=out)
                 def run(pm, pn, wl, wr, gamma, qrows, partners, plan_tables):
                     c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                     return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners, plan_tables)
         elif fuse_pad_diag:
-            @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep), out_shardings=out)
+            @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep, rep, rep), out_shardings=out)
             def run(pm, pn, wl, wr, gamma, qrows, partners, pad_rows_full, inv_n):
                 c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                 return apply_pad_diag(_run_body(c0, pm, pn, wl, wr, gamma, qrows, partners), pad_rows_full, inv_n)
         else:
-            @partial(jax.jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
+            @partial(_cq_jit, in_shardings=(mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
             def run(pm, pn, wl, wr, gamma, qrows, partners):
                 c0 = jax.lax.with_sharding_constraint(jnp.zeros((nq, mu_l, mu_r), dtype), out)
                 return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners)
         return run, None, dict(tiles=nt, width=width, output_shape=(nq, mu_l, mu_r), sharding=out)
 
-    @partial(jax.jit, donate_argnums=(0,), in_shardings=(out, mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
+    @partial(_cq_jit, donate_argnums=(0,), in_shardings=(out, mun, nmu, rep, rep, rep, rep, rep), out_shardings=out)
     def run(c0, pm, pn, wl, wr, gamma, qrows, partners):
         return _run_body(c0, pm, pn, wl, wr, gamma, qrows, partners)
 
@@ -801,11 +806,10 @@ def _cct_column_sizing(plan, mesh_xy, *, np_: int, ns: int, mu: int, nk: int, nq
     """Shared room + initial symmetry-closed column width for CCT ahead/live compiles."""
     from distrib_la import room_test
     from lxkit import memory
-    from runtime.aot_memory import agreed_chunk
     from runtime.tiles import TILE_BYTES
     mu_right = mu if mu_r is None else int(mu_r)
     r_plan = plan if right_plan is None else right_plan
-    room = agreed_chunk(int(memory.room()))
+    room = int(memory.room())
     world = int(mesh_xy.size)
     output_bytes = nq * mu * mu_right * itemsize // world
     columns = mu_right // int(mesh_xy.shape['y'])
@@ -1450,7 +1454,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
     names = {r: 'first' if r is None else f'{r} rounds' for r in candidates}
     from runtime.aot_memory import agreed_chunk
     is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh_xy.local_devices)
-    agreed_room = int(agreed_chunk(int(room)))
+    agreed_room = int(room)
     qm_bytes = nq * slice_bytes
     spill_1q_phase = ('first' if _use_1q(False) else ('whole' if _use_1q(True) else None))
     can_1q_spill = bool(consume and nq > 1 and is_accel and spill_1q_phase is not None)
@@ -1487,6 +1491,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             slice_host_spill, spill_to_q_host,
         )
         from common.host_read import host_tree
+        from common.progress import LoopProgress
         from distrib_la import ensure_sharding
         if use_1q:
             eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
@@ -1510,31 +1515,49 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         )
         C_q_face = ensure_sharding(C_q, face)
         del C_q, prepare, price, variants, prices
-        C_q_host = spill_to_q_host(C_q_face, delete=True)
+        with timing.section("cplus.1q_spill"):
+            C_q_host = spill_to_q_host(C_q_face, delete=True)
         del C_q_face
         fig_list = []
+        _cprog = LoopProgress(
+            nq,
+            title="ISDF metric eigh C_q^+ (1-q host-staged)",
+            item_name="q-point",
+            max_updates=min(nq, 10),
+            quiet_single=True,
+        ).start()
         try:
             with AsyncQHostWriter() as writer:
                 for q in range(nq):
-                    c_q = slice_host_spill(C_q_host, q, q + 1)
-                    b_q, fig_q = step_fn(c_q)
-                    b_q.block_until_ready()
+                    with timing.section("cplus.1q_h2d"):
+                        c_q = slice_host_spill(C_q_host, q, q + 1)
+                    with timing.section("cplus.1q_eigh"):
+                        b_q, fig_q = step_fn(c_q)
+                        b_q.block_until_ready()
                     if hasattr(c_q, "delete"):
                         c_q.delete()
                     del c_q
                     # Release input slot q before flushing prior/submitting b_q so host RAM stays <= 1*QM.
                     release_q_slice(C_q_host, q, q + 1)
-                    writer.submit(C_q_host, q, b_q, delete=True, overlap=overlap)
+                    with timing.section("cplus.1q_d2h"):
+                        writer.submit(C_q_host, q, b_q, delete=True, overlap=overlap)
                     del b_q
                     fig_list.append(fig_q)
-                writer.flush()
+                    _cprog.step()
+                with timing.section("cplus.1q_d2h"):
+                    writer.flush()
             if return_q_host_spill:
                 B = C_q_host
             else:
-                B = restore_q_host_spill(C_q_host, consume=True)
+                with timing.section("cplus.1q_restore"):
+                    B = restore_q_host_spill(C_q_host, consume=True)
         except BaseException:
             release_q_slice(C_q_host, 0, nq)
             raise
+        _cprog.finish(details=((
+            "route",
+            f"1-q QHostSpill (async_d2h={overlap}, kept_on_host={bool(return_q_host_spill)})",
+        ),))
         host_figs = [
             host_tree(f) if all(getattr(a, "is_fully_replicated", False)
                                 for a in jax.tree.leaves(f) if isinstance(a, jax.Array))
@@ -1546,6 +1569,7 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
         from common.collectives import device_put_process_local_cached
         from common.host_read import host_tree
+        from common.progress import LoopProgress
         from distrib_la import ensure_sharding
         take_q, insert_q = _face_q_slice_kernels(mesh_xy)
         rep = NamedSharding(mesh_xy, P())
@@ -1557,11 +1581,19 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         fig_list = []
         B = ensure_sharding(C_q, face)
         del C_q, prepare, price, variants, prices
+        _cprog = LoopProgress(
+            nq,
+            title="ISDF metric eigh C_q^+ (1-q)",
+            item_name="q-point",
+            max_updates=min(nq, 10),
+            quiet_single=True,
+        ).start()
         for q in range(nq):
             q_dev = device_put_process_local_cached(np.int32(q), rep)
             c_q = take_q(B, q_dev)
-            b_q, fig_q = step_fn(c_q)
-            b_q.block_until_ready()
+            with timing.section("cplus.1q_eigh"):
+                b_q, fig_q = step_fn(c_q)
+                b_q.block_until_ready()
             if hasattr(c_q, "delete"):
                 c_q.delete()
             del c_q
@@ -1571,6 +1603,8 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
                 b_q.delete()
             del b_q
             fig_list.append(fig_q)
+            _cprog.step()
+        _cprog.finish(details=(("route", "1-q device in-place"),))
         host_figs = [
             host_tree(f) if all(getattr(a, "is_fully_replicated", False)
                                 for a in jax.tree.leaves(f) if isinstance(a, jax.Array))
@@ -1588,7 +1622,8 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
     cplus.report(figures, rcond=rcond, n_log=n_log)
     if return_q_host_spill and not use_1q_host_spill:
         from common.collectives import spill_to_q_host
-        B = spill_to_q_host(B, delete=True)
+        with timing.section("cplus.1q_spill"):
+            B = spill_to_q_host(B, delete=True)
     return B
 
 

@@ -128,14 +128,21 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     sig_inv_b = min(p.bytes() for _, p in inv_btrs["Sigma tau sweep"])
     plan_sig = next(s for s in plan_btrs.stages if s.name == "4. Self-energy Sigma")
     assert abs(sig_inv_b - plan_sig.peak_bytes) / 1e9 < 1.0
-    # stage_prices prices pre-ctx1 (local_budget = 66.35 GB, contexts = ctx1+ctx2 = 5.6 GB),
-    # while build_gw_memory_plan(linalg="distributed") uses post-ctx1 budget (63.4 GB, ctx2 = 2.0 GB).
-    # Stage 3 ("3. Screening chi0 & W") equals max(chi0, W_dist - 3.6 GB, W_persist) to the exact byte!
+    # stage_prices(linalg="auto") prices pre-ctx1 (contexts = ctx1+ctx2 = 3.6 GB),
+    # while linalg="distributed" uses post-ctx1 (ctx1_pending = 0.0 GB), matching
+    # build_gw_memory_plan(linalg="distributed") to the exact byte (0.0 B)!
     chi_inv_b = min(p.bytes() for _, p in inv_btrs["chi0"])
     w_inv_b = next(p.bytes() for name, p in inv_btrs["W"] if "dist" in name)
     persist_inv_b = min(p.bytes() for _, p in inv_btrs["W persist"])
     plan_w = next(s for s in plan_btrs.stages if s.name == "3. Screening chi0 & W")
     assert abs(max(chi_inv_b, w_inv_b - 3.6e9, persist_inv_b) - plan_w.peak_bytes) < 1.0
+    inv_btrs_dist = stage_prices(
+        d_btrs, 16, mesh_shape=(4, 4), platform="CUDA", budget=63.4e9, linalg="distributed"
+    )
+    w_inv_dist = next(p.bytes() for name, p in inv_btrs_dist["W"] if "dist" in name)
+    chi_inv_dist = min(p.bytes() for _, p in inv_btrs_dist["chi0"])
+    persist_inv_dist = min(p.bytes() for _, p in inv_btrs_dist["W persist"])
+    assert max(chi_inv_dist, w_inv_dist, persist_inv_dist) == plan_w.peak_bytes
 
     # Also verify exact W-dominated Tier-2 parity (nq=2 so 4M + F + lu_t2 > QM + F + window):
     d_t2w = Deck(
@@ -144,6 +151,9 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
     )
     inv_t2w = stage_prices(d_t2w, 16, mesh_shape=(4, 4), platform="CUDA", budget=15.0e9)
+    inv_t2w_dist = stage_prices(
+        d_t2w, 16, mesh_shape=(4, 4), platform="CUDA", budget=15.0e9, linalg="distributed"
+    )
     plan_t2w = mp.build_gw_memory_plan(
         nk=4, n_parent=2, nq_irr=2, nb_sigma=400, nb_chi=4000, n_mu=45120, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=15.0e9, limit_bytes=18.0e9, total_bytes=20.0e9,
@@ -152,9 +162,11 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
         persist_w0=True, write_zeta_file=False,
     )
     w_t2_inv = next(p.bytes() for name, p in inv_t2w["W"] if "dist" in name)
+    w_t2_inv_dist = next(p.bytes() for name, p in inv_t2w_dist["W"] if "dist" in name)
     plan_w_t2 = next(s for s in plan_t2w.stages if s.name == "3. Screening chi0 & W")
     assert "T2" in plan_w_t2.bottleneck
     assert abs((w_t2_inv - 3.6e9) - plan_w_t2.peak_bytes) < 1.0
+    assert w_t2_inv_dist == plan_w_t2.peak_bytes
 
     # Aud3 #7 & #14: CPU device_passes accounts for psi_dev > 0 and prints "node share".
     plan_cpu = mp.build_gw_memory_plan(
@@ -499,4 +511,80 @@ def test_w24j_host_peak_calibration_ng_zeta_3qm_and_35qm_spill():
     plan_rep = captured["plan"]
     assert plan_rep.host_peak_bytes is not None
     assert plan_rep.host_peak_bytes >= HOST_BASE + 8.0e9
+
+
+def test_w24k_sigma_k_slabs_clamp_and_stage_inventory_parity():
+    """Wave 24K: negative/tiny avail_poles must clamp k_slabs to max_slabs = max(1, mu // px),
+    never explode to 100730400-slab host p; require max_slabs >= 2; keep exact parity with stage_inventory.
+    """
+    import re
+    from common import memory_plan as mp
+    from common.report_blocks import WIDTH
+    from gw.stage_inventory import Deck, stage_prices
+
+    # 1. Negative avail_poles regression (budget=0.25 GB, mu=940, px=2, py=2, nq=19):
+    #    Previously avail_poles = max(1.0, negative) yielded k_slabs = 100730400 (truncated label).
+    d_tight = Deck(
+        nk=36, n_parent=19, nq=19, ns=1, nb=1600, nb_qp=400, ng=40000,
+        fft=(64, 64, 48), nmu=940, kgrid=(6, 6, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
+    )
+    inv_tight = stage_prices(d_tight, 4, mesh_shape=(2, 2), platform="CUDA", budget=0.25e9)
+    plan_tight = mp.build_gw_memory_plan(
+        nk=36, n_parent=19, nq_irr=19, nb_sigma=400, nb_chi=1600, n_mu=940, nspinor=1,
+        mesh_shape=(2, 2), budget_bytes=0.25e9, limit_bytes=0.30e9, total_bytes=0.35e9,
+        linalg="distributed", backend="CUDA", ngkmax=40000, compute_mode="gn_ppm",
+        sys_dim=2, fft_grid=(64, 64, 48), kgrid=(6, 6, 1), trs_allowed=True,
+        persist_w0=True, write_zeta_file=False,
+    )
+    sig_plan = next(s for s in plan_tight.stages if s.name == "4. Self-energy Sigma")
+    sig_inv = inv_tight["Sigma tau sweep"][0][1]
+    m_plan = re.search(r"(\d+)-slab host poles", sig_plan.bottleneck)
+    m_inv = re.search(r"(\d+)-slab host poles", sig_inv.xla.source)
+    assert m_plan is not None and m_inv is not None
+    k_plan = int(m_plan.group(1))
+    k_inv = int(m_inv.group(1))
+    assert k_plan == k_inv == 940 // 2
+    assert k_plan <= 940 // 2
+    assert len(sig_plan.bottleneck) <= 34
+    assert abs(sig_plan.peak_bytes - sig_inv.bytes()) < 1.0
+    for verbose in (False, True):
+        lines = mp.memory_plan_lines(plan_tight, verbose=verbose)
+        assert all(len(ln) <= WIDTH for ln in lines)
+
+    # 2. max_slabs == 1 (mu=4, px=4, py=1 -> mu // px == 1) must NOT enter the slabbed branch;
+    #    max_slabs == 2 (mu=4, px=2, py=2 -> mu // px == 2) clamps k_slabs to 2.
+    d_one = Deck(
+        nk=4, n_parent=2, nq=2, ns=1, nb=8, nb_qp=4, ng=64,
+        fft=(8, 8, 8), nmu=4, kgrid=(2, 2, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=False, write_zeta_file=False,
+    )
+    inv_one = stage_prices(d_one, 4, mesh_shape=(4, 1), platform="CUDA", budget=100.0)
+    plan_one = mp.build_gw_memory_plan(
+        nk=4, n_parent=2, nq_irr=2, nb_sigma=4, nb_chi=8, n_mu=4, nspinor=1,
+        mesh_shape=(4, 1), budget_bytes=100.0, limit_bytes=100.0, total_bytes=100.0,
+        linalg="distributed", backend="CUDA", ngkmax=64, compute_mode="gn_ppm",
+        sys_dim=2, fft_grid=(8, 8, 8), kgrid=(2, 2, 1), trs_allowed=True,
+        persist_w0=False, write_zeta_file=False,
+    )
+    sig_one_plan = next(s for s in plan_one.stages if s.name == "4. Self-energy Sigma")
+    sig_one_inv = inv_one["Sigma tau sweep"][0][1]
+    assert "slab host poles" not in sig_one_plan.bottleneck
+    assert "slab host poles" not in sig_one_inv.xla.source
+    assert abs(sig_one_plan.peak_bytes - sig_one_inv.bytes()) < 1.0
+
+    inv_two = stage_prices(d_one, 4, mesh_shape=(2, 2), platform="CUDA", budget=100.0)
+    plan_two = mp.build_gw_memory_plan(
+        nk=4, n_parent=2, nq_irr=2, nb_sigma=4, nb_chi=8, n_mu=4, nspinor=1,
+        mesh_shape=(2, 2), budget_bytes=100.0, limit_bytes=100.0, total_bytes=100.0,
+        linalg="distributed", backend="CUDA", ngkmax=64, compute_mode="gn_ppm",
+        sys_dim=2, fft_grid=(8, 8, 8), kgrid=(2, 2, 1), trs_allowed=True,
+        persist_w0=False, write_zeta_file=False,
+    )
+    sig_two_plan = next(s for s in plan_two.stages if s.name == "4. Self-energy Sigma")
+    sig_two_inv = inv_two["Sigma tau sweep"][0][1]
+    assert "2-slab host poles" in sig_two_plan.bottleneck
+    assert "2-slab host poles" in sig_two_inv.xla.source
+    assert abs(sig_two_plan.peak_bytes - sig_two_inv.bytes()) < 1.0
+
 

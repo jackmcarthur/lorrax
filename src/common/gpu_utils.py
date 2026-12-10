@@ -158,16 +158,28 @@ def get_host_memory_available_gb() -> float | None:
     return _meminfo_gb('MemAvailable')
 
 
+_NODE_PROCESS_COUNT_CACHE: dict[tuple[int, int, str], int] = {}
+
+
 def _processes_on_this_node() -> int:
-    """How many processes of the run share this node (one small gather; every
-    process must enter)."""
+    """How many processes of the run share this node (one small gather on first
+    call per ``(process_index, process_count, hostname)``; every process must enter)."""
     import socket
     import zlib
+    import jax
     import numpy as np
     from common.collectives import all_gather_processes
-    host = zlib.crc32(socket.gethostname().encode())
+
+    hostname = socket.gethostname()
+    key = (int(jax.process_index()), int(jax.process_count()), hostname)
+    cached = _NODE_PROCESS_COUNT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    host = zlib.crc32(hostname.encode())
     hosts = np.asarray(all_gather_processes(np.asarray(host, dtype=np.int64)))
-    return max(1, int(np.sum(hosts == host)))
+    count = max(1, int(np.sum(hosts == host)))
+    _NODE_PROCESS_COUNT_CACHE[key] = count
+    return count
 
 
 def host_bytes_per_process(fraction: float = 0.9) -> float:

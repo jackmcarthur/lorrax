@@ -300,17 +300,19 @@ def _deferred_window_finish_local(z_mats_loc, z_diags_loc, *, px: int, py: int):
 
 
 def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=False,
-                          omega_axis=None, deferred_reduce=None):
+                          omega_axis=None, deferred_reduce=None, lhs=None):
     """Cached window runner shared across ``antihermitian=False/True`` (traced 7th arg)."""
     del antihermitian
+    use_lhs = bool(getattr(tau_kernel, "_uses_face_summa", False)) if lhs is None else bool(lhs)
+    eff_lhs = False if overlap else use_lhs
     return _device_window_runner_cached(
-        tau_kernel, sharding, reduce, overlap=overlap,
-        omega_axis=omega_axis, deferred_reduce=deferred_reduce)
+        tau_kernel, sharding, reduce, overlap=bool(overlap),
+        omega_axis=omega_axis, deferred_reduce=deferred_reduce, lhs=eff_lhs)
 
 
 @lru_cache(maxsize=16)
 def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
-                                 omega_axis=None, deferred_reduce=None):
+                                 omega_axis=None, deferred_reduce=None, lhs=False):
     """ONE executable for a whole quadrature window: loop the time nodes on device.
 
     ``pack`` is the window's on-shell coefficient pack (``alpha`` padded to
@@ -456,7 +458,13 @@ def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
         )
         return pinned(jax.tree.map(lambda a, d: a + d, total, delta))
 
-    options = WINDOW_OVERLAP if overlap else None
+    if overlap:
+        options = WINDOW_OVERLAP
+    elif lhs and getattr(sharding, "mesh", None) is not None:
+        from distrib_la import cuda_lhs_compiler_options
+        options = cuda_lhs_compiler_options(sharding.mesh)
+    else:
+        options = None
     if grid and reduce is None:
         return jax.jit(run, donate_argnums=(0,), out_shardings=sharding,
                        compiler_options=options)
@@ -737,7 +745,8 @@ class DeviceOmegaAccumulator:
         """Run (or, ``compile_only``, compile) one window from its device operands."""
         run = _device_window_runner(
             tau_kernel, self._sharding, None, self._reduce,
-            bool(overlap) and self._gpu, self._omega_axis, self._deferred_reduce)
+            bool(overlap) and self._gpu, self._omega_axis, self._deferred_reduce,
+            lhs=bool(getattr(tau_kernel, "_uses_face_summa", False)))
         anti_d = device_put_process_local_cached(
             np.bool_(antihermitian), self._replicated)
         coeff = pack if self.is_grid else dict(pack, omega=self._omega)

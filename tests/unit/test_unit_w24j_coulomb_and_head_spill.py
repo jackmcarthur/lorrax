@@ -169,6 +169,7 @@ def test_canonical_coulomb_strict_never_uses_parents_and_finalize_guard(mesh_2x2
     monkeypatch.setattr(gw_init, "_parent_finite_stats_program", _spy_parent_prog)
 
     # 1. Generous room: route 1 fits -> zero compile/call of _parent_finite_stats_program.
+    monkeypatch.setattr(memory, "room", lambda *a, **kw: 1 << 30)
     with sanity.forced_level("warn"):
         _, pair_ok, _ = gw_init._canonical_coulomb_stats(op, (12, 1, 1), return_gamma=False)
     assert len(parent_calls) == 0

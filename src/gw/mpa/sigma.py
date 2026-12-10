@@ -1297,7 +1297,8 @@ def _drain_and_compile_windows(target, entries, *, antihermitian, overlap):
         run = _device_window_runner(
             k, target._sharding, None, target._reduce,
             bool(overlap) and target._gpu, target._omega_axis,
-            target._deferred_reduce)
+            target._deferred_reduce,
+            lhs=bool(getattr(k, "_uses_face_summa", False)))
         coeff = pack if target.is_grid else dict(pack, omega=target._omega)
         arguments = (target._total, tuple(tau_args), t_pad, coeff, n_active,
                      active_count, anti_d)
@@ -1497,11 +1498,12 @@ def _tangential_w_synthesis(io, meta, header, frequencies, schedule, *, mesh_xy,
                         def add(acc):
                             # Chunk j is read from the counter once, behind a barrier
                             # (the R82 remat hazard, as the window runner's node reads).
-                            faces, poles_j = jax.lax.optimization_barrier((
+                            faces, poles_j, sel_j = jax.lax.optimization_barrier((
                                 tuple(jax.lax.dynamic_index_in_dim(f, j, 0, keepdims=False)
                                       for f in factors),
-                                jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False)))
-                            part = kernel(faces, poles_j, selected, e_ref, t_node, lg_t)
+                                jax.lax.dynamic_index_in_dim(poles2, j, 0, keepdims=False),
+                                selected))
+                            part = kernel(faces, poles_j, sel_j, e_ref, t_node, lg_t)
                             return tuple(a.at[lo:hi].add(v) for a, v in zip(acc, part))
                         # A chunk with no active column in this window adds nothing.
                         return jax.lax.cond(jnp.any(selected[:, 1] > selected[:, 0]),
@@ -2318,10 +2320,11 @@ class SynthesisTau:
     """
 
     def __init__(self, spatial, synthesis, right_yr, right_proj, native, stage, meta, key, plans,
-                 kconv_tables=None, overlap=False, row_spatial_for=None):
+                 kconv_tables=None, overlap=False, row_spatial_for=None, uses_face_summa=False):
         self._spatial, self._synthesis = spatial, synthesis
         self._row_spatial_for = row_spatial_for
         self.overlap = bool(overlap)
+        self._uses_face_summa = bool(uses_face_summa)
         self._right = (right_yr, right_proj)
         # Mode 7's run-time split-arm scratch (the pass plan's ``scratch``) is outside the
         # compiled figure, so it joins the native workspace of every check.
@@ -2362,6 +2365,7 @@ class SynthesisTau:
                     if kconv_tables is None:
                         return spatial(xn, yr, xr, yn, energies, weight, e_ref_a, t, interactions)
                     return spatial(xn, yr, xr, yn, energies, weight, e_ref_a, t, interactions, kconv_tables)
+            tau._uses_face_summa = self._uses_face_summa
             # The plans ride along so the ids in the key cannot be reused.
             _SYNTHESIS_TAU[key] = (self._plans, tau)
         return _SYNTHESIS_TAU[key][1]
@@ -2786,7 +2790,6 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
             phases_all = _tau_bracket_phases(E_A, mask_A, E_ref_A, t_node)
             accs = jax.lax.with_sharding_constraint(
                 jnp.zeros((n_br, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
-            left = jnp.conj(left_all)
             output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
                 (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
 
@@ -2862,7 +2865,7 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
                     factors_by_panel, poles_by_panel, intervals, row_lg_tables,
                     E_ref_B, t_node, s, lo, hi)
                 return _one_pass(accs, Wp, Wtp, _green_window(s),
-                                 window_rows(left, mesh_xy, s, R, axis=3, live=(lo, hi)),
+                                 jnp.conj(window_rows(left_all, mesh_xy, s, R, axis=3, live=(lo, hi))),
                                  window_load(w_load, mesh_xy, s, lo, hi, R),
                                  window_load(g_load, mesh_xy, s, lo, hi, R, ns),
                                  jnp.stack([lo, hi]).astype(jnp.int32))
@@ -2903,7 +2906,8 @@ def _build_scalar_row_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepare
         primary, w_synthesis, prepared[1], prepared[3], w_synthesis.native,
         "sigma.synthesis.window", meta, spatial_key, (spec.k_unfold_plan,),
         kconv_tables=(sigma_kconv_tables(mesh_xy, spec.k_unfold_plan), row_lg_tables),
-        overlap=window_pairing(mesh_xy), row_spatial_for=_row_spatial_for)
+        overlap=window_pairing(mesh_xy), row_spatial_for=_row_spatial_for,
+        uses_face_summa=(sum_layout == "face" or getattr(w_synthesis, "layout", None) == "face"))
 
 
 def _build_scalar_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, sum_layout, meta, mesh_xy):
@@ -2931,7 +2935,8 @@ def _build_scalar_synthesis_tau(spec: _SigmaWindowSpec, w_synthesis, prepared, s
         scalar_spatial, w_synthesis, prepared[1], prepared[3], w_synthesis.native,
         "sigma.synthesis.window", meta, spatial_key, (spec.k_unfold_plan,),
         kconv_tables=sigma_kconv_tables(mesh_xy, spec.k_unfold_plan),
-        overlap=window_pairing(mesh_xy))
+        overlap=window_pairing(mesh_xy),
+        uses_face_summa=(sum_layout == "face" or getattr(w_synthesis, "layout", None) == "face"))
 
 
 def _unique_synthesis_branches(kernel, plan, lead_space, args_for_space):
@@ -3040,6 +3045,8 @@ def choose_sigma_pole_slabs(
     omega_is_complex: bool,
     F_bytes: float,
     budget_bytes: float | None = None,
+    live_room_bytes: float | None = None,
+    poles_on_host: bool = False,
     _force_pole_slabs: int | None = None,
 ):
     """Choose an automatic orbit-closed ``K``-slab host-staged pole plan for Sigma.
@@ -3101,6 +3108,9 @@ def choose_sigma_pole_slabs(
             ),
         )
         sig_pass = float(price["new"])
+        # sigma_pass_bytes already includes face-layout projection faces (psi_bytes),
+        # row tiles, and kconv scratch; do not double-count green_face_bytes.
+        pass_need = sig_pass
         # TRS GN/HL-PPM: Omega (8 B) + B (16 B) = 24 B/elem = 1.5*QM.
         # Non-TRS (ordered): Omega (8 B) + B (16 B) + B_odd (16 B) + B_branch (16 B) = 56 B/elem = 3.5*QM.
         elem_bytes = (16.0 if omega_is_complex else 8.0) + (48.0 if has_odd else 16.0)
@@ -3108,13 +3118,36 @@ def choose_sigma_pole_slabs(
             elem_bytes * float(n_p_batch) * float(n_q_pole) * float(n_rmu) * float(n_rmu)
             / float(ranks)
         )
-        if pole_bytes + float(F_bytes) + sig_pass <= budget:
+        # When host-staged poles are NOT yet on GPU, also check against live
+        # memory.room(bucketed=False) so non-F residents already in HBM do not
+        # cause K=1 pole staging to leave less room than face-layout operands need.
+        if live_room_bytes is not None:
+            live_room = max(0.0, float(live_room_bytes))
+        elif poles_on_host and budget_bytes is None:
+            from lxkit import memory as _mem
+            live_room = float(_mem.room(bucketed=False)) if _mem.run() else None
+        else:
+            live_room = None
+        room_before_poles = (
+            min(budget - float(F_bytes), live_room)
+            if live_room is not None
+            else (budget - float(F_bytes))
+        )
+        if pole_bytes + pass_need <= room_before_poles:
             return None
-        avail = max(1.0, budget - float(F_bytes) - sig_pass)
-        target_k = max(2, int(math.ceil(pole_bytes / avail)))
+        local_rows = max(1, n_rmu // px)
+        if local_rows < 2:
+            return None
+        avail = room_before_poles - pass_need
+        target_k = (
+            local_rows if avail <= 0.0
+            else min(local_rows, max(2, int(math.ceil(pole_bytes / avail))))
+        )
     else:
-        target_k = int(_force_pole_slabs)
-        if target_k <= 1:
+        px = int(mesh_xy.shape["x"])
+        local_rows = max(1, int(face_shape[2]) // px)
+        target_k = min(local_rows, int(_force_pole_slabs))
+        if local_rows < 2 or target_k <= 1:
             return None
 
     return plan_sigma_pole_slabs(
@@ -3217,10 +3250,6 @@ def _integrate_sigma_batches(
                 jax.ShapeDtypeStruct((n_q, n_mu, n_mu), jnp.complex128)), values=None)
         subtile_faces = ((psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn)
                          if scalar_subtile else None)
-        if subtile_faces is not None:
-            # Overlap Green operand placement XLA compile with sweep/window setup.
-            from gw.subtile_stream import _compiled_green_placement
-            _compiled_green_placement(mesh_xy, "axis", subtile_faces, ahead=True)
         if synthesis and not scalar_subtile:
             # Photon sectors retain their own existing axis-layout contract.
             from gw.subtile_stream import green_operand_program
@@ -3273,13 +3302,26 @@ def _integrate_sigma_batches(
                     has_odd=bool((_pm or {}).get("has_odd", False)),
                     omega_is_complex=bool((_pm or {}).get("omega_is_complex", False)),
                     F_bytes=_F_bytes,
+                    poles_on_host=(host_pole_source is not None),
                     _force_pole_slabs=_force_pole_slabs,
                 )
                 if slab_plan is not None:
+                    from gw.production_report import log_stage_row
+                    log_stage_row(
+                        "pole staging",
+                        f"{slab_plan.n_slabs}-slab host poles "
+                        f"(S_rows={slab_plan.S_rows}, R={slab_plan.R})",
+                    )
                     log.debug(
                         f"  Sigma pole-store host staging: K={slab_plan.n_slabs} slabs "
                         f"(S_rows={slab_plan.S_rows}, R={slab_plan.R}, W_max={slab_plan.W_max})"
                     )
+        if subtile_faces is not None:
+            # Overlap Green operand placement XLA compile with sweep/window setup.
+            # Even with K-slab host poles, prepare_green_operands may still admit
+            # "axis" layout when the smaller slab pole store frees enough HBM.
+            from gw.subtile_stream import _compiled_green_placement
+            _compiled_green_placement(mesh_xy, "axis", subtile_faces, ahead=True)
 
         def scalar_tau(sum_layout, prepared):
             if not synthesis:
@@ -3333,17 +3375,25 @@ def _integrate_sigma_batches(
             if slab_plan is not None:
                 total_tau *= int(slab_plan.n_slabs)
         _sec_tag = f" [{sector_label}]" if sector_label else ""
-        _sweep_title = (
-            f"Sigma_c(omega) PPM frequency integration{_sec_tag}"
-            if (not synthesis and int(n_poles) == 1)
-            else f"Sigma_c(omega) full-frequency integration{_sec_tag}"
-        )
+        if slab_plan is not None:
+            _sweep_title = (
+                f"Sigma_c PPM ({slab_plan.n_slabs}-slab){_sec_tag}"
+                if (not synthesis and int(n_poles) == 1)
+                else f"Sigma_c full-freq ({slab_plan.n_slabs}-slab){_sec_tag}"
+            )
+        else:
+            _sweep_title = (
+                f"Sigma_c(omega) PPM frequency integration{_sec_tag}"
+                if (not synthesis and int(n_poles) == 1)
+                else f"Sigma_c(omega) full-frequency integration{_sec_tag}"
+            )
         progress = LoopProgress(
             max(1, total_tau), title=_sweep_title,
             item_name="quadrature node", max_updates=10)
         progress.start()
 
-    def _run_batch_windows(lo, width, Omega_cur, B_cur, B_odd_cur, slab_win_dev=None):
+    def _run_batch_windows(lo, width, Omega_cur, B_cur, B_odd_cur,
+                           slab_win_dev=None, slab_idx: int | None = None):
         nonlocal psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn, subtile_faces
         nonlocal tau_kernel, window_index, sweep_started, n_sweeps, n_tau, max_b, max_d
         if B_odd_cur is not None:
@@ -3531,7 +3581,12 @@ def _integrate_sigma_batches(
                 total = target.integrate_window(
                     row_kernel, tau_arguments, t_nodes, alpha_nodes, **window_options)
                 n_nodes = len(t_nodes)
-            progress.step(wait=total, count=n_nodes)
+            _step_note = (
+                f"slab {slab_idx + 1}/{slab_plan.n_slabs}, "
+                f"node {min(total_tau, progress._current + n_nodes)}/{total_tau}"
+                if (slab_plan is not None and slab_idx is not None) else None
+            )
+            progress.step(wait=total, count=n_nodes, note=_step_note)
             n_tau += n_nodes
             n_sweeps += 1
             # Compile-only argument lists/defaults must not pin an old ordered
@@ -3548,12 +3603,15 @@ def _integrate_sigma_batches(
             # Direct K-slab streaming from QHostSpill: full pole_store NEVER materializes on GPU!
             for slab_idx in range(slab_plan.n_slabs):
                 _consume_last = bool(consume_poles and slab_idx == slab_plan.n_slabs - 1)
-                Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
-                    slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
-                    include_odd=True, consume=_consume_last)
-                slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+                with timing.section("tau.pole_slab_h2d"):
+                    Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
+                        slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
+                        include_odd=True, consume=_consume_last)
+                    slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
                 try:
-                    _run_batch_windows(0, 1, Omega_s, B_s, B_odd_s, slab_win_dev=slab_win_dev)
+                    _run_batch_windows(
+                        0, 1, Omega_s, B_s, B_odd_s,
+                        slab_win_dev=slab_win_dev, slab_idx=slab_idx)
                 finally:
                     for _arr in (Omega_s, B_s, B_odd_s):
                         if isinstance(_arr, jax.Array) and not _arr.is_deleted():
@@ -3570,19 +3628,23 @@ def _integrate_sigma_batches(
                 Omega_full, B_full, B_odd_full = _pack_pole_fields(
                     meta.mu_basis, Omega_full, B_full, B_odd_full, consume=True)
             if slab_plan is not None:
-                om_slabs = _spill_pole_4d_to_host_slabs(
-                    Omega_full, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=True)
-                b_slabs = _spill_pole_4d_to_host_slabs(
-                    B_full, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=True)
-                d_slabs = _spill_pole_4d_to_host_slabs(
-                    B_odd_full, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=True)
+                with timing.section("tau.pole_slab_spill"):
+                    om_slabs = _spill_pole_4d_to_host_slabs(
+                        Omega_full, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=True)
+                    b_slabs = _spill_pole_4d_to_host_slabs(
+                        B_full, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=True)
+                    d_slabs = _spill_pole_4d_to_host_slabs(
+                        B_odd_full, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=True)
                 for slab_idx in range(slab_plan.n_slabs):
-                    Omega_s = Omega_full if om_slabs is None else _stage_host_slab(om_slabs, slab_idx)
-                    B_s = _stage_host_slab(b_slabs, slab_idx)
-                    B_odd_s = None if d_slabs is None else _stage_host_slab(d_slabs, slab_idx)
-                    slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+                    with timing.section("tau.pole_slab_h2d"):
+                        Omega_s = Omega_full if om_slabs is None else _stage_host_slab(om_slabs, slab_idx)
+                        B_s = _stage_host_slab(b_slabs, slab_idx)
+                        B_odd_s = None if d_slabs is None else _stage_host_slab(d_slabs, slab_idx)
+                        slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
                     try:
-                        _run_batch_windows(0, 1, Omega_s, B_s, B_odd_s, slab_win_dev=slab_win_dev)
+                        _run_batch_windows(
+                            0, 1, Omega_s, B_s, B_odd_s,
+                            slab_win_dev=slab_win_dev, slab_idx=slab_idx)
                     finally:
                         for _arr in (B_s, B_odd_s):
                             if isinstance(_arr, jax.Array) and not _arr.is_deleted():
@@ -3614,19 +3676,23 @@ def _integrate_sigma_batches(
             width = 0 if synthesis else int(Omega.shape[0])
             if not synthesis and slab_plan is not None:
                 _del_spilled = bool(consume_poles or owns_batches)
-                om_slabs = _spill_pole_4d_to_host_slabs(
-                    Omega, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=_del_spilled)
-                b_slabs = _spill_pole_4d_to_host_slabs(
-                    B, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=_del_spilled)
-                d_slabs = _spill_pole_4d_to_host_slabs(
-                    B_odd, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=_del_spilled)
+                with timing.section("tau.pole_slab_spill"):
+                    om_slabs = _spill_pole_4d_to_host_slabs(
+                        Omega, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=_del_spilled)
+                    b_slabs = _spill_pole_4d_to_host_slabs(
+                        B, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=_del_spilled)
+                    d_slabs = _spill_pole_4d_to_host_slabs(
+                        B_odd, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=_del_spilled)
                 for slab_idx in range(slab_plan.n_slabs):
-                    Omega_s = Omega if om_slabs is None else _stage_host_slab(om_slabs, slab_idx)
-                    B_s = _stage_host_slab(b_slabs, slab_idx)
-                    B_odd_s = None if d_slabs is None else _stage_host_slab(d_slabs, slab_idx)
-                    slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+                    with timing.section("tau.pole_slab_h2d"):
+                        Omega_s = Omega if om_slabs is None else _stage_host_slab(om_slabs, slab_idx)
+                        B_s = _stage_host_slab(b_slabs, slab_idx)
+                        B_odd_s = None if d_slabs is None else _stage_host_slab(d_slabs, slab_idx)
+                        slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
                     try:
-                        _run_batch_windows(lo, width, Omega_s, B_s, B_odd_s, slab_win_dev=slab_win_dev)
+                        _run_batch_windows(
+                            lo, width, Omega_s, B_s, B_odd_s,
+                            slab_win_dev=slab_win_dev, slab_idx=slab_idx)
                     finally:
                         for _arr in (B_s, B_odd_s):
                             if isinstance(_arr, jax.Array) and not _arr.is_deleted():
@@ -4158,19 +4224,26 @@ class MemoryPoleSource:
                             bc_q += int(np.count_nonzero(live & bad_om))
                     local_counts[q, 0] = nf_q
                     local_counts[q, 1] = bc_q
-                global_counts = np.sum(
-                    _coll.all_gather_processes(local_counts), axis=0, dtype=np.int64)
-                for q in range(nq_tot):
-                    where = f"MemoryPoleSource[host_staged, q={q}]"
-                    n_nf = int(global_counts[q, 0])
-                    n_bc = int(global_counts[q, 1])
-                    if n_nf:
-                        raise ValueError(
-                            f"{where} refuses {n_nf} non-finite pole/residue elements")
-                    if n_bc:
-                        raise ValueError(
-                            f"{where} refuses {n_bc} live poles with Re Omega <= 0 "
-                            "or Im Omega > 0")
+                local_totals = np.asarray(
+                    [int(local_counts[:, 0].sum()), int(local_counts[:, 1].sum())],
+                    dtype=np.int64,
+                )
+                global_totals = np.sum(
+                    _coll.all_gather_processes(local_totals), axis=0, dtype=np.int64)
+                if int(global_totals[0]) or int(global_totals[1]):
+                    global_counts = np.sum(
+                        _coll.all_gather_processes(local_counts), axis=0, dtype=np.int64)
+                    for q in range(nq_tot):
+                        where = f"MemoryPoleSource[host_staged, q={q}]"
+                        n_nf = int(global_counts[q, 0])
+                        n_bc = int(global_counts[q, 1])
+                        if n_nf:
+                            raise ValueError(
+                                f"{where} refuses {n_nf} non-finite pole/residue elements")
+                        if n_bc:
+                            raise ValueError(
+                                f"{where} refuses {n_bc} live poles with Re Omega <= 0 "
+                                "or Im Omega > 0")
             else:
                 if self.already_packed and active_mask is not None:
                     mask_dev = device_put_process_local_cached(
@@ -4398,9 +4471,18 @@ class MemoryPoleSource:
                                     g_min[s_idx] = 0.0
                                     g_max[s_idx] = 0.0
 
-            counts_local = np.asarray([nf_om, nf_b, nf_d, nf_bres, n_bad], dtype=np.int64)
-            counts_glob = np.sum(
-                _coll.all_gather_processes(counts_local), axis=0, dtype=np.int64)
+            # Fuse error counts (row 0) and per-selector bounds (rows 1..n_sel)
+            # into ONE process all-gather.
+            payload_local = np.empty((n_sel + 1, 5), dtype=np.float64)
+            payload_local[0] = (nf_om, nf_b, nf_d, nf_bres, n_bad)
+            if n_sel:
+                payload_local[1:, 0] = has_sel.astype(np.float64)
+                payload_local[1:, 1] = a_min
+                payload_local[1:, 2] = a_max
+                payload_local[1:, 3] = g_min
+                payload_local[1:, 4] = g_max
+            all_payload = _coll.all_gather_processes(payload_local)
+            counts_glob = np.sum(all_payload[:, 0, :], axis=0, dtype=np.float64)
             bad_ds = []
             if int(counts_glob[0]):
                 bad_ds.append("Omega_p")
@@ -4420,10 +4502,7 @@ class MemoryPoleSource:
                     f"MPA fit contains {int(counts_glob[4])} unsupported live poles with "
                     "Re Omega <= 0 or Im Omega > 0"
                 )
-            stats_local = np.column_stack([
-                has_sel.astype(np.float64), a_min, a_max, g_min, g_max
-            ])
-            all_stats = _coll.all_gather_processes(stats_local)
+            all_stats = all_payload[:, 1:, :]
             merged: dict = {}
             for s_idx, name in enumerate(sel_names):
                 if not bool(np.any(all_stats[:, s_idx, 0] > 0.5)):
@@ -4491,11 +4570,7 @@ class MemoryPoleSource:
         """Delete resident device or host-staged pole buffers once their final consumer finishes."""
         from common import collectives as _coll
         for name in ("Omega", "B", "B_odd"):
-            arr = getattr(self, name, None)
-            if isinstance(arr, _coll.QHostSpill):
-                _coll.release_q_slice(arr, 0, int(arr.shape[0]))
-            elif arr is not None and not arr.is_deleted():
-                arr.delete()
+            _coll.release_host_spill(getattr(self, name, None))
             setattr(self, name, None)
 
     def __enter__(self):
@@ -4984,23 +5059,24 @@ def compute_sigma_c_mpa_omega_grid(
                     edge_factor=edge_factor,
                     extra_edges=extra_edges,
                 ))
-        else:
-            for lo in (() if tangential else range(0, n_poles, int(pole_batch_size))):
-                hi = min(lo + int(pole_batch_size), n_poles)
-                Omega, B, B_odd = reader.read(
-                    slice(lo, hi), unfold=getattr(reader, "q_wedge", None) is None,
-                    return_sharded=True, to_unit="Ry", include_odd=True)
-                _refuse_nonfinite_pole_slab(lo, Omega, B, B_odd)
-                B_res = _geometry_residue(B, B_odd)
-                slab = summarize_sigma_poles(
-                    Omega, B_res, branches,
-                    regularization_width_ry=regularization_width_ry,
-                    edge_factor=edge_factor, pole_offset=lo)
-                if extra_edges:
-                    slab = _augment_mpa_pole_summaries(slab, Omega, B_res, extra_edges)
-                summaries.extend(slab)
-                del Omega, B, B_odd, B_res
-                gc.collect()
+        elif not tangential:
+            with timing.section("sigma.census"):
+                for lo in range(0, n_poles, int(pole_batch_size)):
+                    hi = min(lo + int(pole_batch_size), n_poles)
+                    Omega, B, B_odd = reader.read(
+                        slice(lo, hi), unfold=getattr(reader, "q_wedge", None) is None,
+                        return_sharded=True, to_unit="Ry", include_odd=True)
+                    _refuse_nonfinite_pole_slab(lo, Omega, B, B_odd)
+                    B_res = _geometry_residue(B, B_odd)
+                    slab = summarize_sigma_poles(
+                        Omega, B_res, branches,
+                        regularization_width_ry=regularization_width_ry,
+                        edge_factor=edge_factor, pole_offset=lo)
+                    if extra_edges:
+                        slab = _augment_mpa_pole_summaries(slab, Omega, B_res, extra_edges)
+                    summaries.extend(slab)
+                    del Omega, B, B_odd, B_res
+                    gc.collect()
         # Overlap Green operand placement compilation with CPU minimax rule planning.
         _pre_subtile_faces = None
         if (tau_kernel_factory is None and sector_context is None
@@ -5198,7 +5274,8 @@ def compute_sigma_c_mpa_omega_grid(
                             run = _device_window_runner(
                                 k_fn, out_sh, None, spec.reduce_fn,
                                 bool(syn_tau.overlap) and is_gpu, spec.omega_axis,
-                                spec.deferred_reduce)
+                                spec.deferred_reduce,
+                                lhs=bool(getattr(k_fn, "_uses_face_summa", False)))
                             _start_window_compile_ahead(
                                 run, (abs_total, tuple(tau_args), t_pad_abs,
                                       abs_coeff, n_act_abs, n_act_abs, anti_abs))

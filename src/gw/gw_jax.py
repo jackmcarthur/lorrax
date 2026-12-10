@@ -1173,17 +1173,15 @@ def _persist_screening(
             if "ppm_prefitted" in W_by_role and "static" in W_by_role:
                 from common import collectives as _coll
                 _w0_val = getattr(W_by_role["static"], "values", W_by_role["static"])
-                if isinstance(_w0_val, _coll.QHostSpill):
-                    _coll.release_q_slice(_w0_val, 0, int(_w0_val.shape[0]))
+                if _coll.is_host_spill(_w0_val):
+                    _coll.release_host_spill(_w0_val)
                 W_by_role.pop("static", None)
             _gamma_rows = W_by_role.pop("_gamma_rows", None)
             if isinstance(_gamma_rows, dict):
                 from common import collectives as _coll
                 for _g in _gamma_rows.values():
-                    if isinstance(_g, _coll.HostSpill) and isinstance(_g.shards, list):
-                        _g.shards.clear()
-                    elif isinstance(_g, _coll.QHostSpill):
-                        _coll.release_q_slice(_g, 0, int(_g.shape[0]))
+                    if _coll.is_host_spill(_g):
+                        _coll.release_host_spill(_g)
                 _gamma_rows.clear()
             from .tangential_screening import release_coulomb_cache
             release_coulomb_cache()
@@ -1291,11 +1289,7 @@ def _run_oneshot_sigma(
         def _drop_v():
             if V_q is not None:
                 from common import collectives as _coll
-                arr = getattr(V_q, "values", V_q)
-                if isinstance(arr, jax.Array) and not arr.is_deleted():
-                    arr.delete()
-                elif isinstance(arr, _coll.QHostSpill):
-                    _coll.release_q_slice(arr, 0, int(arr.shape[0]))
+                _coll.release_host_spill(getattr(V_q, "values", V_q))
             if hasattr(isdf, "V_qmunu"):
                 isdf.V_qmunu = None
 
@@ -2299,12 +2293,11 @@ def _prepare_oneshot_host_staging(
             import dataclasses as _dc
             from common import collectives as _coll
             from symmetry_maps import QirrOperator as _QOp
-            from .w_isdf import _is_host_spill
             v_op = _QOp.of(V_q)
-            if not _is_host_spill(v_op.values):
+            if not _coll.is_host_spill(v_op.values):
                 V_q = _dc.replace(
                     v_op,
-                    values=_coll.spill_to_q_host(v_op.values, delete=bool(release_v)),
+                    values=_coll.ensure_q_host_spill(v_op.values, consume=bool(release_v)),
                 )
                 if release_v and hasattr(isdf, "V_qmunu"):
                     isdf.V_qmunu = None
@@ -2313,11 +2306,10 @@ def _prepare_oneshot_host_staging(
             import dataclasses as _dc
             from common import collectives as _coll
             from symmetry_maps import QirrOperator as _QOp
-            from .w_isdf import _is_host_spill
             v_op = _QOp.of(V_q)
-            if not _is_host_spill(v_op.values):
+            if not _coll.is_host_spill(v_op.values):
                 cohsex_v_host_op = _dc.replace(
-                    v_op, values=_coll.spill_to_q_host(v_op.values, delete=True))
+                    v_op, values=_coll.ensure_q_host_spill(v_op.values, consume=True))
                 V_q = cohsex_v_host_op
                 if hasattr(isdf, "V_qmunu"):
                     isdf.V_qmunu = None
@@ -2329,8 +2321,8 @@ def _finalize_oneshot_host_staging_v(V_q, isdf, W_by_role, *, release_v, cohsex_
     if release_v and "ppm_prefitted" in W_by_role:
         from common import collectives as _coll
         _v_val = getattr(V_q, "values", V_q)
-        if isinstance(_v_val, _coll.QHostSpill):
-            _coll.release_q_slice(_v_val, 0, int(_v_val.shape[0]))
+        if _coll.is_host_spill(_v_val):
+            _coll.release_host_spill(_v_val)
         if hasattr(isdf, "V_qmunu"):
             isdf.V_qmunu = None
         return None
@@ -2339,7 +2331,7 @@ def _finalize_oneshot_host_staging_v(V_q, isdf, W_by_role, *, release_v, cohsex_
         from common import collectives as _coll
         V_q = _dc.replace(
             cohsex_v_host_op,
-            values=_coll.restore_q_host_spill(cohsex_v_host_op.values, consume=True))
+            values=_coll.restore_any_host_spill(cohsex_v_host_op.values, consume=True))
         if hasattr(isdf, "V_qmunu"):
             isdf.V_qmunu = V_q
     return V_q

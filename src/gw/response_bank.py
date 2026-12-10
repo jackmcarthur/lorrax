@@ -1179,8 +1179,11 @@ def _build_charge_moment_kernel(
         rep3, rep3, rep0,
     ) + ((selected_shard, rep0) if stream_pass else ()) + (tail_shard,)
 
+    from distrib_la import cuda_lhs_jit
+    _mom_jit = (partial(cuda_lhs_jit, mesh_xy) if sum_layout == "face" else jax.jit)
+
     @partial(
-        jax.jit,
+        _mom_jit,
         in_shardings=in_shardings,
         donate_argnums=(5,) if stream_pass else (),
         out_shardings=selected_shard,
@@ -1196,7 +1199,7 @@ def _build_charge_moment_kernel(
         rows_all, cols_all = (
             band_complete(psi_mun, psi_nmu, mesh_xy)
             if sum_layout == "axis" else (psi_mun, psi_nmu))
-        right = green_right_operand(cols_all)
+        right = green_right_operand(cols_all) if sum_layout == "axis" else None
 
         def prepare(window):
             if window is None:
@@ -1225,7 +1228,8 @@ def _build_charge_moment_kernel(
             def build_parent(weight, current):
                 # Real t=0 weights -> conj_partner=True on antiunitary plans (zero partner GEMMs).
                 return build_G_parents(
-                    psi_p, None, phases=weight.astype(jnp.complex128),
+                    psi_p, cols_all if sum_layout == "face" else None,
+                    phases=weight.astype(jnp.complex128),
                     layout=sum_layout, gemm=pass_gemm, k_unfold_plan=k_unfold_plan,
                     real_weights=True,
                     prepared_active_gemm=pass_active[int(current)],
@@ -1235,6 +1239,7 @@ def _build_charge_moment_kernel(
 
             # Build all 4 unique occupied parent Greens Gf[0..3] via a single traced scan.
             def build_gf(_, w_f):
+                w_f = jax.lax.optimization_barrier(w_f)
                 return None, build_parent(w_f, False).G
             _, Gf = jax.lax.scan(build_gf, None, wf_stack, unroll=1)
 
@@ -2996,7 +3001,18 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
     # The q batches in their own section. Each program a batch runs is priced by its own
     # executable in its dispatch section (bank.dispatch.coulomb_sqrt, .moment_dyson); the
     # batch's ledger row admits its outputs and is no price of this section.
+    q_batches = receipt["q_batches"]
     with timing.section("bank.moment_batches"):
+        moment_prog = None
+        if q_batches:
+            moment_prog = LoopProgress(
+                len(q_batches),
+                title="response moments M1/M3",
+                item_name="q-batch",
+                max_updates=min(len(q_batches), 10),
+                quiet_single=True,
+            )
+            moment_prog.start()
         for q0 in range(0,len(qids),qwidth):
             q1 = min(q0+qwidth,len(qids))
             ledger.live_stages = ambient
@@ -3088,6 +3104,10 @@ def compute_moment_bank(wfns, meta, config, *, mesh_xy, sym, bank_io,
                     del o0,o1
                 if runs is None and not direct_moments:
                     receipt["correlation_count"] += 10 if ordered else 6
+            if moment_prog is not None:
+                moment_prog.step()
+        if moment_prog is not None:
+            moment_prog.finish()
     if streamed is not None:
         for key, value in streamed.seconds.items():
             receipt["seconds"]["moment_stream_" + key] = value

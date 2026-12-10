@@ -2,7 +2,9 @@
 
 This page owns the rules for when host code may wait on a device, read a device
 value, or place a host value on a device. It also owns the tools that count
-those events and the switch that makes stage clocks wait. It does not own the
+those events and the switch that makes stage clocks wait. For the stage-by-stage
+GWJAX async H2D/D2H overlap swimlanes and `QHostSpill` residency lifecycle, see
+[GWJAX async offload & residency Gantt](gw_async_offload_gantt.md). It does not own the
 SlabIO transport ([SlabIO](slab_io.md)), the reduction order of collectives
 ([Determinism](determinism.md)) or the compile cache ([Compilation](compilation.md)).
 

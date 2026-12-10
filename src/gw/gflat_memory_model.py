@@ -107,6 +107,14 @@ def loader_band_chunk(*, nb: int, nk: int, ns: int, ngkmax: int, n_rmu: int,
 #: (``common.gpu_utils.host_bytes_per_process``), measured at plan time, after
 #: the ψ read's staging is released.
 _ZSTORE_HOST_FRAC = 0.8
+#: Fraction of ``raw_host_budget`` available to sustained host-resident tensors
+#: (``B_host`` / Tier-2 ``ψ(G)``) that coexist with ZStore and staging buffers.
+_HOST_BUDGET_FRACTION = 0.85
+#: Transient ``charge_factor`` handoff cap for Tier-1 ``resident`` + ``B_host``:
+#: ``ψ(G)`` returns to GPU before ZStore is allocated, and ``raw_host_budget``
+#: already applies ``_ZSTORE_HOST_FRAC = 0.8`` (51.2 GB/rank on Perlmutter, so
+#: 80 Ry 20k-band 73k's 46.84 GB transient overlap promotes cleanly to Tier 1).
+_HOST_TRANSIENT_FRACTION = 1.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -485,7 +493,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     t1_res_fits = bool(t1_res['fits'] and (t1_res['need_min'] <= 0.85 * target))
     can_spill_b = bool(
         (not is_cpu) and factor_on_face and n_v == 1 and Q > 1
-        and (c_fac_bytes <= 0.85 * raw_host_budget)
+        and (c_fac_bytes <= _HOST_BUDGET_FRACTION * raw_host_budget)
     )
     t1_nob = None
 
@@ -494,7 +502,7 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             selected_source = 'resident'
             b_host_staged = False
         else:
-            if can_spill_b and ((psi_bytes + c_fac_bytes) <= raw_host_budget):
+            if can_spill_b and ((psi_bytes + c_fac_bytes) <= _HOST_TRANSIENT_FRACTION * raw_host_budget):
                 t1_nob = _size_tier('resident', dev_psi_bytes=psi_bytes, nb_stage0=nb,
                                     base_total=base_no_b)
             t1_nob_fits = bool(
@@ -506,10 +514,10 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             elif t1_res_fits:
                 selected_source = 'resident'
                 b_host_staged = False
-            elif (not is_cpu) and (psi_bytes <= 0.85 * raw_host_budget):
+            elif (not is_cpu) and (psi_bytes <= _HOST_BUDGET_FRACTION * raw_host_budget):
                 selected_source = 'host'
                 b_host_staged = bool(
-                    can_spill_b and ((psi_bytes + c_fac_bytes) <= 0.85 * raw_host_budget)
+                    can_spill_b and ((psi_bytes + c_fac_bytes) <= _HOST_BUDGET_FRACTION * raw_host_budget)
                 )
             elif not is_cpu:
                 selected_source = 'host_passes'
@@ -522,7 +530,8 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         b_host_staged = bool(
             can_spill_b and (
                 force_source == 'host_passes'
-                or (force_source == 'host' and (psi_bytes + c_fac_bytes) <= 0.85 * raw_host_budget)
+                or (force_source == 'host'
+                    and (psi_bytes + c_fac_bytes) <= _HOST_BUDGET_FRACTION * raw_host_budget)
             )
         )
 

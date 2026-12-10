@@ -414,14 +414,15 @@ def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
 
     device_budget_bytes()
+    # The programs do not key on room; no rounding is needed for this choice.
+    # No device allocations occur between abstract compiles, and room() already
+    # agrees the minimum across ranks.
+    room = memory.room(bucketed=False)
     layouts = ("axis", "face") if _force_layout is None else (_force_layout,)
     candidates = []
     for layout in layouts:
         placement = _compiled_green_placement(mesh, layout, operands)
         place_new = -agreed_chunk(-compiled_new_bytes(placement))
-        # The programs do not key on room; no rounding is needed for this choice.
-        # room() already agrees the minimum across ranks.
-        room = memory.room(bucketed=False)
         if layout == "axis" and place_new > room and _force_layout is None:
             continue
         out_formats = getattr(placement, "output_formats", None)
@@ -447,10 +448,10 @@ def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
         price = memory.priced(0, f"{label} {layout} sum-band placement + compiled window",
                               spread=needed * mesh.size, ranks=mesh.size)
         candidates.append((layout, price, placement, context))
-        if needed <= memory.room(bucketed=False):
+        if needed <= room:
             break
     chosen = memory.admit(f"{label} sum-band operands", [(c[0], c[1]) for c in candidates],
-                          memory.room(bucketed=False))
+                          room)
     layout, price, placement, context = next(c for c in candidates if c[0] == chosen)
     if compile_only:
         return layout, None, context

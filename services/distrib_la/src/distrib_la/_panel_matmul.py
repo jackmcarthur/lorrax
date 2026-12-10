@@ -51,7 +51,7 @@ class _CudaLhsJit:
         self.compiler_options = dict(compiler_options)
         top_kwargs = dict(jit_kwargs)
         top_kwargs.pop("compiler_options", None)
-        self._top = jax.jit(fn, compiler_options=self.compiler_options, **top_kwargs)
+        self._top = jax.jit(fn, compiler_options=(self.compiler_options or None), **top_kwargs)
         nested_kwargs = {
             k: v for k, v in top_kwargs.items()
             if k not in ("donate_argnums", "donate_argnames")
@@ -74,7 +74,7 @@ def cuda_lhs_jit(mesh, fn=None, **jit_kwargs):
     """Wrap ``fn`` in ``jax.jit`` with top-level-only CUDA LHS and trace-safe donation."""
     def _wrap(target):
         opts = cuda_lhs_compiler_options(mesh)
-        has_donate = "donate_argnums" in jit_kwargs or "donate_argnames" in jit_kwargs
+        has_donate = bool(jit_kwargs.get("donate_argnums")) or bool(jit_kwargs.get("donate_argnames"))
         if opts is None and not has_donate:
             return jax.jit(target, **jit_kwargs)
         return _CudaLhsJit(target, opts or {}, jit_kwargs)
@@ -451,8 +451,9 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             # the tile: the last panel's window ends at kl, and its columns before j·w (panel
             # j-1's) are zeroed in A, so they add exact zeros.  Every panel then has one
             # shape, and the loop below is one scan whatever kl mod w is.
-            fresh = lax.broadcasted_iota(jnp.int32, left.shape, 2) >= j * width - off
-            left = jnp.where(fresh, left, jnp.zeros((), left.dtype))
+            if kl % width:
+                fresh = lax.broadcasted_iota(jnp.int32, left.shape, 2) >= j * width - off
+                left = jnp.where(fresh, left, jnp.zeros((), left.dtype))
             if weighted and not partner:
                 start = lax.axis_index('y') * kl + off
                 left = left * lax.dynamic_slice_in_dim(weights, start, width, axis=1)[:, None, :]
@@ -522,7 +523,9 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
 
         if active:
             # Skip panels whose intersection with replicated ``bounds`` is empty
-            # (zero all_gather and zero GEMM; bounds is P() so all ranks agree).
+            # (zero all_gather and zero GEMM; bounds is P() so all ranks agree),
+            # while double-buffering live panels in an unconditional while_loop
+            # so XLA's LatencyHidingScheduler overlaps gather(j_next) with product(j).
             zero_tile = lambda: jnp.zeros((q, m // p, n // p), a.dtype)
             if c0 is not None:
                 if beta0_c != 1.0:
@@ -534,17 +537,44 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             else:
                 cs = (zero_tile(), zero_tile()) if partner else (zero_tile(),)
 
-            def active_step(cur, j):
-                bnd = interval(j)
-                live = jnp.any(bnd[:, 1] > bnd[:, 0])
-                return lax.cond(
-                    live,
-                    lambda acc: product(acc, gather(j), j, bnd=bnd, first_panel=False),
-                    lambda acc: acc,
-                    cur,
-                ), None
+            bnds = jax.vmap(interval)(jnp.arange(n_panel, dtype=jnp.int32))
+            live_mask = jnp.any(bnds[:, :, 1] > bnds[:, :, 0], axis=1)
+            live_idx = jnp.nonzero(live_mask, size=n_panel, fill_value=0)[0].astype(jnp.int32)
+            n_live = jnp.sum(live_mask).astype(jnp.int32)
 
-            cs, _ = lax.scan(active_step, cs, jnp.arange(n_panel, dtype=jnp.int32), unroll=1)
+            def run_live(acc):
+                j0 = live_idx[0]
+                if n_panel == 1:
+                    return product(acc, gather(j0), j0, bnd=bnds[j0], first_panel=False)
+
+                def run_multi(acc):
+                    p0 = gather(j0)
+                    j1 = live_idx[1]
+                    p1 = gather(j1)
+                    acc = product(acc, p0, j0, bnd=bnds[j0], first_panel=False)
+                    if n_panel == 2:
+                        return product(acc, p1, j1, bnd=bnds[j1], first_panel=False)
+
+                    def step(state):
+                        k, acc, panel, jk = state
+                        jn, jk_cur, bnd_k = lax.optimization_barrier((live_idx[k + 1], jk, bnds[jk]))
+                        ahead = gather(jn)
+                        acc = product(acc, panel, jk_cur, bnd=bnd_k, first_panel=False)
+                        return k + 1, acc, ahead, jn
+
+                    _, acc, last_p, last_j = lax.while_loop(
+                        lambda st: st[0] < n_live - 1, step,
+                        (jnp.int32(1), acc, p1, j1))
+                    return product(acc, last_p, last_j, bnd=bnds[last_j], first_panel=False)
+
+                return lax.cond(
+                    n_live > 1,
+                    run_multi,
+                    lambda a0: product(a0, gather(j0), j0, bnd=bnds[j0], first_panel=False),
+                    acc,
+                )
+
+            cs = lax.cond(n_live > 0, run_live, lambda a0: a0, cs)
             return cs if partner else cs[0]
 
         # One scan over the middle panels, every step the same program: gather panel j+1,
@@ -560,8 +590,9 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
 
             def step(carry, j):
                 cs, panel = carry
-                ahead = gather(j + 1)
-                return (product(cs, panel, j, first_panel=False), ahead), None
+                j_cur, j_next = lax.optimization_barrier((j, j + 1))
+                ahead = gather(j_next)
+                return (product(cs, panel, j_cur, first_panel=False), ahead), None
 
             (cs, panel), _ = lax.scan(step, (cs, ahead), jnp.arange(1, n_panel - 1, dtype=jnp.int32),
                                       unroll=1)

@@ -1406,14 +1406,10 @@ def _static_sigma_channels(
         import dataclasses as _dc
         from common import collectives as _coll
         v_raw = getattr(V_q, "values", V_q)
-        if isinstance(v_raw, (_coll.HostSpill, _coll.QHostSpill)):
+        if _coll.is_host_spill(v_raw):
             # QSGW host-staged mode: W is already off-device; temporarily restore
             # V_q for Sigma_x and immediately delete the device copy afterward.
-            v_dev = (
-                _coll.restore_q_host_spill(v_raw, consume=False)
-                if isinstance(v_raw, _coll.QHostSpill)
-                else _coll.restore_from_host(v_raw, consume=False)
-            )
+            v_dev = _coll.restore_any_host_spill(v_raw, consume=False)
             V_eval = _dc.replace(V_q, values=v_dev) if hasattr(V_q, "values") else v_dev
             try:
                 sig_x, sigma_lorentz = compute_bare_exchange_channel(

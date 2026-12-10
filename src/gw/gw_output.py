@@ -497,7 +497,7 @@ def _stream_write_w0_slab(
                 f"{int(n_rmu_logical)}; refusing before W0 mutation.")
         W_src = qirr.capture.X_ibz
 
-    is_spill = isinstance(W_src, (_coll.HostSpill, _coll.QHostSpill))
+    is_spill = _coll.is_host_spill(W_src)
     if isinstance(W_src, _coll.QHostSpill):
         w_dtype = np.dtype(W_src.dtype)
     elif isinstance(W_src, _coll.HostSpill):
@@ -555,29 +555,48 @@ def _stream_write_w0_slab(
         if not is_spill and basis is None and q_chunk >= nq:
             io.write_slab(name, W_src)
         else:
-            for q0 in range(0, nq, q_chunk):
+            from common import timing
+            from common.progress import LoopProgress
+            q_starts = list(range(0, nq, q_chunk))
+            n_slabs = len(q_starts)
+            prog = None
+            if n_slabs >= 1:
+                prog = LoopProgress(
+                    n_slabs,
+                    title=f"writing {name} ({'1-q host stream' if is_spill else 'q-chunked'})",
+                    item_name="q-slab",
+                    max_updates=min(n_slabs, 10),
+                    quiet_single=True,
+                )
+                prog.start()
+            for q0 in q_starts:
                 q1 = min(nq, q0 + q_chunk)
-                if is_spill:
-                    slab = _coll.slice_host_spill(W_src, q0, q1)
-                    owns_slab = True
-                else:
-                    slab = W_src if (q0 == 0 and q1 == nq) else W_src[q0:q1]
-                    owns_slab = isinstance(slab, jax.Array) and (q1 - q0 < nq) and (slab is not W_src)
-                if basis is not None:
-                    slab = basis.unpack_operator(slab, consume=owns_slab)
-                    owns_slab = True
-                if q0 == 0 and (basis is not None or is_spill):
-                    authenticate_axis(
-                        slab, mu_tag, axis=-2,
-                        where=f"write_w0_qmunu_to_h5 dataset {name!r}")
-                    authenticate_axis(
-                        slab, mu_tag, axis=-1,
-                        where=f"write_w0_qmunu_to_h5 dataset {name!r}")
-                io.write_slab(name, slab, offset=(q0, 0, 0))
-                io.sync_writes()
-                if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
-                    slab.delete()
-                del slab
+                with timing.section("persist_w0.write_slab_q"):
+                    if is_spill:
+                        slab = _coll.slice_host_spill(W_src, q0, q1)
+                        owns_slab = True
+                    else:
+                        slab = W_src if (q0 == 0 and q1 == nq) else W_src[q0:q1]
+                        owns_slab = isinstance(slab, jax.Array) and (q1 - q0 < nq) and (slab is not W_src)
+                    if basis is not None:
+                        slab = basis.unpack_operator(slab, consume=owns_slab)
+                        owns_slab = True
+                    if q0 == 0 and (basis is not None or is_spill):
+                        authenticate_axis(
+                            slab, mu_tag, axis=-2,
+                            where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+                        authenticate_axis(
+                            slab, mu_tag, axis=-1,
+                            where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+                    io.write_slab(name, slab, offset=(q0, 0, 0))
+                    io.sync_writes()
+                    if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
+                        slab.delete()
+                    del slab
+                if prog is not None:
+                    prog.step()
+            if prog is not None:
+                prog.finish()
         _log_restart_write(name, shape, w_dtype, time.time() - _t0)
 
 
@@ -969,16 +988,12 @@ def persist_w0_and_head(
             if not qirr.store_wedge:
                 if W_op is None:
                     W_full = full_zone()
-                elif isinstance(W_op.values, (_coll.HostSpill, _coll.QHostSpill)):
+                elif _coll.is_host_spill(W_op.values):
                     if W_op.is_whole_zone():
                         W_full = W_op.values
                     else:
                         # Rare: forced full-zone write from a reduced wedge spill.
-                        W_dev_tmp = (
-                            _coll.restore_q_host_spill(W_op.values, consume=False)
-                            if isinstance(W_op.values, _coll.QHostSpill)
-                            else _coll.restore_from_host(W_op.values, consume=False)
-                        )
+                        W_dev_tmp = _coll.restore_any_host_spill(W_op.values, consume=False)
                         import dataclasses as _dc
                         W_full = _dc.replace(W_op, values=W_dev_tmp).unfold(mesh_xy)
                         if (W_full is not W_dev_tmp and not W_dev_tmp.is_deleted()

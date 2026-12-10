@@ -167,7 +167,10 @@ def screening_host_staging_plan(
     is_ppm = mode_s in ("gn_ppm", "hl_ppm")
 
     qc = (int(qc_res) if qc_res is not None
-          else dyson_q_chunk(n_mu_i, n_q_i, ranks_i, budget, contexts=ctx))
+          else dyson_q_chunk(
+              n_mu_i, n_q_i, ranks_i, budget, contexts=ctx,
+              allocator_room=max(0.0, budget - 2.0 * QM - F),
+          ))
     lu_res = max(0.0, float(lu_ws_res_bytes))
     lu_t2 = lu_res if lu_ws_t2_bytes is None else max(0.0, float(lu_ws_t2_bytes))
 
@@ -349,7 +352,13 @@ def screening_host_staging_plan_for_run(
     )
     ctx_bytes = float(ctx_term.fixed) + sec_ctx
     dyson_budget = max(0.0, budget - sec_ctx)
-    qc_res = dyson_q_chunk(n_mu, n_q, ranks, dyson_budget, contexts=float(ctx_term.fixed))
+    qm_bytes = 16.0 * float(n_q) * float(n_mu) * float(n_mu) / float(ranks)
+    alloc_room_res = max(0.0, float(dyson_budget) - 2.0 * qm_bytes - float(F_bytes))
+    alloc_room_t2 = max(0.0, float(dyson_budget) - float(F_bytes))
+    qc_res = dyson_q_chunk(
+        n_mu, n_q, ranks, dyson_budget, contexts=float(ctx_term.fixed),
+        allocator_room=alloc_room_res,
+    )
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
 
     def _safe_lu_ws(tier: int) -> float:
@@ -358,6 +367,7 @@ def screening_host_staging_plan_for_run(
         try:
             rm = dyson_room(
                 n_mu, n_q, ranks, dyson_budget, float(ctx_term.fixed),
+                allocator_room=(alloc_room_res if tier == 0 else alloc_room_t2),
                 q_chunk=(qc_res if tier == 0 else 1), host_staged_tier=tier,
             )
             return float(dyson_lu_workspace(n_mu, px, py, platform=platform, room=rm).at(ranks))
@@ -644,9 +654,8 @@ def compute_static_w(
             # gapped minimax χ₀ already accumulated onto the IBZ rows directly
             # (``chi0_on_ibz=True``), so only finite-temperature Matsubara χ₀
             # still slices full-BZ -> IBZ here.
-            from .w_isdf import _is_host_spill
             _v_op_csw = QirrOperator.of(V_q)
-            _v_is_spill = _is_host_spill(_v_op_csw.values)
+            _v_is_spill = collectives.is_host_spill(_v_op_csw.values)
             if use_ibz_w:
                 with timing.section("W.slice_to_ibz"):
                     if _v_is_spill:
@@ -676,11 +685,13 @@ def compute_static_w(
                     if _v_op_csw.is_whole_zone():
                         V_q_solve = _v_op_csw.values
                     else:
-                        _v_restored = collectives.restore_q_host_spill(
+                        _v_restored = collectives.restore_any_host_spill(
                             _v_op_csw.values, consume=False)
                         V_q_solve = dataclasses.replace(
                             _v_op_csw, values=_v_restored).unfold(mesh_xy)
-                        _v_restored.delete()
+                        if (isinstance(_v_op_csw.values, collectives.QHostSpill)
+                                or not collectives._is_cpu_array(_v_restored)):
+                            collectives.release_host_spill(_v_restored)
                 else:
                     V_q_solve = _v_op_csw.unfold(mesh_xy)
                 chi0_q_solve = chi0_q
@@ -896,8 +907,6 @@ def compute_screening(
         build_real_quadrature,
     )
 
-    from common.progress import LoopProgress
-
     W_by_role: dict[str, jax.Array] = {}
     # X_ONLY declares no screening requests — return before any cadence
     # print.  A Started/Finished "screening (chi0 -> W)" pair around zero
@@ -911,11 +920,10 @@ def compute_screening(
     # refuse in ``_trs_verdict`` rather than selecting a branch. See
     # ``docs/theory/gn-ppm-nonhermitian.md``.
     _tr_odd = _trs_verdict(sym) is False
-    # Bar/ETA cadence over the W roles; long phases inside also announce via
-    # ``timing.section(..., announce=True)`` (see the note at module top).
-    bar = LoopProgress(
-        len(requests),
-        title="screening (chi0 -> W)", item_name="W role").start()
+    # Log route once rather than opening an outer LoopProgress bar that would
+    # nest with lr_channels.begin/finish progress cards on n_q > 1 decks.
+    from .production_report import log_stage_row
+    log_stage_row("screening route", "resident (batched)")
     n_requests = len(requests)
 
     def _store_role(role: str, idx: int, W: jax.Array) -> None:
@@ -955,7 +963,6 @@ def compute_screening(
                         kgrid=tuple(meta.kgrid),
                         trs_allowed=_trs_verdict(sym))
             _store_role(req.role, idx, W_static)
-            bar.step()
             continue
         # Pick imag or real axis by which component of ω is non-zero.
         on_imag = abs(req.omega_ry.imag) > 0.0
@@ -1017,9 +1024,7 @@ def compute_screening(
             _gate_w(W, req, mesh_xy=mesh_xy, print_fn=print_fn,
                     trs_allowed=_trs_verdict(sym))
         _store_role(req.role, idx, W)
-        bar.step()
 
-    bar.finish()
     # Restore anything spilled during the loop.  Every entry is spilled at
     # most once (the last role's W never was), so this is at most
     # ``n_requests - 1`` host round trips — negligible beside the χ₀/W
@@ -1294,7 +1299,8 @@ def _compute_static_w_host_staged(
             # Spill chi0(0) to QHostSpill BEFORE lr_channels.begin so full-Q chi0
             # is freed from GPU HBM before W.lr_channels runs 1-q contractions;
             # slots remain intact in chi0_host until Tier-2 Dyson consumes them.
-            chi0_host = collectives.spill_to_q_host(chi0_q_solve, delete=True)
+            with timing.section("chi.spill_to_host"):
+                chi0_host = collectives.spill_to_q_host(chi0_q_solve, delete=True)
             del chi0_q_solve
             try:
                 from . import lr_channels
@@ -1411,9 +1417,10 @@ def _compute_static_w_host_staged(
                         dyson_solver=config.backend.w_dyson_solver,
                         distrib_la_batched_route=batched_route,
                         on_q_solved=_on_static_q, out_host=W0_host,
-                        release_chi=True, write_output=True, host_staged_tier=2)
+                        release_chi=True, write_output=True, host_staged_tier=2,
+                        progress_title="static Dyson W(0) (1-q host-staged)")
             except BaseException:
-                collectives.release_q_slice(chi0_host, 0, int(chi0_host.shape[0]))
+                collectives.release_host_spill(chi0_host)
                 raise
 
             # ONE batched host sync for all deferred per-q scalars.
@@ -1532,7 +1539,6 @@ def compute_screening_host_staged(
     import time as _t
     from common import sanity
     from common.gpu_utils import record_host_hold
-    from common.progress import LoopProgress
     from common.units import RYD_TO_EV
     from distrib_la import mesh_platform
     from ffi import _services
@@ -1547,10 +1553,10 @@ def compute_screening_host_staged(
     )
     from .ppm_pipeline import release_cusolvermp_workspace
     from .ppm_sigma import PPMBuildResult
+    from .production_report import log_stage_row
     from .qsgw_head import static_fermi_surface_swap
     from .v_q_g_flat import q_wedge
     from .w_isdf import (
-        _is_host_spill,
         compute_chi0,
         compute_chi0_imag_ordered,
         precompile_chi0,
@@ -1583,27 +1589,16 @@ def compute_screening_host_staged(
     )
 
     V_op_in = QirrOperator.of(V_q)
-    if _is_host_spill(V_op_in.values):
-        V_op_host = V_op_in
-        if isinstance(V_op_host.values, collectives.HostSpill):
-            V_q_dev = collectives.restore_from_host(V_op_host.values, consume=False)
-            V_op_host = dataclasses.replace(
-                V_op_host,
-                values=collectives.spill_to_q_host(
-                    V_q_dev,
-                    delete=(bool(release_v) and not collectives._is_cpu_array(V_q_dev)),
-                ),
-            )
-    else:
-        # Delete device V_q only when caller handed ownership (release_v=True).
-        V_op_host = dataclasses.replace(
-            V_op_in,
-            values=collectives.spill_to_q_host(V_op_in.values, delete=bool(release_v)),
-        )
+    V_q_host_vals = collectives.ensure_q_host_spill(V_op_in.values, consume=bool(release_v))
+    V_op_host = (
+        V_op_in if V_q_host_vals is V_op_in.values
+        else dataclasses.replace(V_op_in, values=V_q_host_vals)
+    )
 
-    bar = LoopProgress(
-        len(requests), title="screening (chi0 -> W, host-staged)", item_name="W role"
-    ).start()
+    log_stage_row(
+        "screening route",
+        f"host-staged 1-q (Dyson T{host_plan.dyson_tier}, {host_plan.reason})",
+    )
 
     # Step 1: Static role
     static_req = next((r for r in requests if r.role == "static"), None)
@@ -1623,12 +1618,10 @@ def compute_screening_host_staged(
         )
         W_by_role["static"] = W0_op_host
         gamma_rows["static"] = W0_gamma
-        bar.step()
 
     if probe_req is None:
         # COHSEX or static_only: restore W0 to GPU if single static role and not deferred.
         W_by_role["_gamma_rows"] = gamma_rows
-        bar.finish()
         return W_by_role
 
     # Optional disk-backed W0 flush for ultra-tight host RAM (2*QM > host_budget).
@@ -1651,11 +1644,12 @@ def compute_screening_host_staged(
                 disk_w0_basis = getattr(meta, "mu_basis", None)
                 if disk_w0_basis is not None and disk_w0_basis.is_identity:
                     disk_w0_basis = None
-                _stream_write_w0_slab(
-                    tensors_filename, W0_op_host.values,
-                    n_rmu_logical=int(meta.n_rmu),
-                    mesh=mesh_xy, mu_basis=disk_w0_basis, qirr=None, name="W0_qmunu")
-                collectives.release_q_slice(W0_op_host.values, 0, int(W0_op_host.values.shape[0]))
+                with timing.section("gw_jax.persist_w0"):
+                    _stream_write_w0_slab(
+                        tensors_filename, W0_op_host.values,
+                        n_rmu_logical=int(meta.n_rmu),
+                        mesh=mesh_xy, mu_basis=disk_w0_basis, qirr=None, name="W0_qmunu")
+                collectives.release_host_spill(W0_op_host.values)
                 disk_w0_active = True
                 disk_w0_path = tensors_filename
                 disk_w0_n_can = (int(disk_w0_basis.n_canonical)
@@ -1908,11 +1902,12 @@ def compute_screening_host_staged(
                         if V_c is None:
                             V_c = _slice_or_unfold_q_host(
                                 V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
-                        (o_q, b_q, g_q, anti_q, ng_q, nm_q,
-                         omin_q, omax_q, rmin_q) = _gn_ppm_fit_1q_from_w(
-                            W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
-                            n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
-                        )
+                        with timing.section("gn_ppm.fit.1q_kernel"):
+                            (o_q, b_q, g_q, anti_q, ng_q, nm_q,
+                             omin_q, omax_q, rmin_q) = _gn_ppm_fit_1q_from_w(
+                                W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
+                                n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
+                            )
                         if isinstance(W0_q, jax.Array) and not W0_q.is_deleted():
                             W0_q.delete()
                         W0_q = None
@@ -1927,30 +1922,31 @@ def compute_screening_host_staged(
 
                         fit_scalars_dev.append((ng_q, nm_q, omin_q, omax_q, rmin_q))
 
-                        writer = probe_writer_box[0]
-                        if writer is not None:
-                            # For ordered=True, write anti_q synchronously first so the
-                            # async overlap set stays (o_q, b_q, g_q) <= 1.5625*M
-                            # (<= 3.5625*M beside next q's V+chi H2D < 4M).
-                            if ordered and anti_q is not None:
+                        with timing.section("gn_ppm.fit.1q_d2h"):
+                            writer = probe_writer_box[0]
+                            if writer is not None:
+                                # For ordered=True, write anti_q synchronously first so the
+                                # async overlap set stays (o_q, b_q, g_q) <= 1.5625*M
+                                # (<= 3.5625*M beside next q's V+chi H2D < 4M).
+                                if ordered and anti_q is not None:
+                                    writer.submit(
+                                        a_odd_host, q, anti_q,
+                                        delete=True, overlap=False, flush_prior=False)
                                 writer.submit(
-                                    a_odd_host, q, anti_q,
-                                    delete=True, overlap=False, flush_prior=False)
-                            writer.submit(
-                                Omega_host, q, o_q,
-                                delete=True, overlap=True, flush_prior=False)
-                            writer.submit(
-                                B_host, q, b_q,
-                                delete=True, overlap=True, flush_prior=False)
-                            writer.submit(
-                                valid_host, q, g_q,
-                                delete=True, overlap=True, flush_prior=False)
-                        else:
-                            collectives.write_q_host_slice(Omega_host, q, o_q, delete=True)
-                            collectives.write_q_host_slice(B_host, q, b_q, delete=True)
-                            collectives.write_q_host_slice(valid_host, q, g_q, delete=True)
-                            if ordered and anti_q is not None:
-                                collectives.write_q_host_slice(a_odd_host, q, anti_q, delete=True)
+                                    Omega_host, q, o_q,
+                                    delete=True, overlap=True, flush_prior=False)
+                                writer.submit(
+                                    B_host, q, b_q,
+                                    delete=True, overlap=True, flush_prior=False)
+                                writer.submit(
+                                    valid_host, q, g_q,
+                                    delete=True, overlap=True, flush_prior=False)
+                            else:
+                                collectives.write_q_host_slice(Omega_host, q, o_q, delete=True)
+                                collectives.write_q_host_slice(B_host, q, b_q, delete=True)
+                                collectives.write_q_host_slice(valid_host, q, g_q, delete=True)
+                                if ordered and anti_q is not None:
+                                    collectives.write_q_host_slice(a_odd_host, q, anti_q, delete=True)
                 except BaseException:
                     if isinstance(W0_q, jax.Array) and not W0_q.is_deleted():
                         W0_q.delete()
@@ -1960,9 +1956,11 @@ def compute_screening_host_staged(
                 return None
 
             batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
-            chi_probe_in = collectives.spill_to_q_host(chi0_probe, delete=True)
+            with timing.section("chi.spill_to_host"):
+                chi_probe_in = collectives.spill_to_q_host(chi0_probe, delete=True)
             del chi0_probe
 
+            probe_progress_title = f"probe Dyson + {model_label} fit (1-q host-staged)"
             import contextlib as _cl
             with _cl.ExitStack() as _w0_stack:
                 if disk_w0_active:
@@ -1972,49 +1970,31 @@ def compute_screening_host_staged(
                 _probe_writer = _w0_stack.enter_context(collectives.AsyncQHostWriter())
                 probe_writer_box[0] = _probe_writer
                 # Solve 1-q probe Dyson fused with 1-q raw GN/HL-PPM fit.
-                if V_probe_spill is not None:
-                    with timing.section(
-                            "W.exec", announce=True,
-                            label=f"{_w} fused 1-q Dyson + {model_label} fit "
-                                  f"(T2, {nq_probe} q, mu={_mu})"):
-                        solve_w(
-                            V_probe_spill, chi_probe_in, meta, mesh_xy,
-                            dyson_solver=config.backend.w_dyson_solver,
-                            distrib_la_batched_route=batched_route,
-                            on_q_solved=_on_probe_q,
-                            release_chi=True,
-                            write_output=False,
-                            host_staged_tier=2,
-                            async_writer=_probe_writer)
-                else:
-                    # HL-PPM on full BZ when V_q is held on a reduced IBZ wedge:
-                    # unfold 1-q of V_q_host per iteration and solve 1-q Dyson + fit.
-                    with timing.section(
-                            "W.exec", announce=True,
-                            label=f"{_w} fused 1-q full-BZ Dyson + {model_label} fit "
-                                  f"({nq_probe} q, mu={_mu})"):
-                        for q in range(nq_probe):
-                            if not V_op_host.is_whole_zone():
-                                # Drain q-1 async D2H before unfold_isdf_operator so
-                                # (o_q, b_q, g_q) never overlaps the unfold transient.
-                                _probe_writer.flush()
-                            V_q_1 = _slice_or_unfold_q_host(
-                                V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
-                            chi_q_1 = collectives.slice_host_spill(chi_probe_in, q, q + 1)
-                            collectives.release_q_slice(chi_probe_in, q, q + 1)
-                            _probe_writer.flush()
-                            W_probe_1 = solve_w(
-                                V_q_1, chi_q_1, meta, mesh_xy,
-                                dyson_solver=config.backend.w_dyson_solver,
-                                distrib_la_batched_route=batched_route,
-                                host_staged_tier=2)
-                            if isinstance(V_q_1, jax.Array) and not V_q_1.is_deleted():
-                                V_q_1.delete()
-                            del V_q_1, chi_q_1
-                            _on_probe_q(q, W_probe_1)
-                            if isinstance(W_probe_1, jax.Array) and not W_probe_1.is_deleted():
-                                W_probe_1.delete()
-                        _probe_writer.flush()
+                # For HL-PPM on full BZ when V_q is held on a reduced IBZ wedge,
+                # v_slice_fn unfolds 1-q of V_op_host per iteration inside ONE
+                # solve_w call (1x route/workspace setup instead of nq_probe x).
+                _hl_v_slice_fn = (
+                    None if V_probe_spill is not None else
+                    (lambda q: _slice_or_unfold_q_host(
+                        V_op_host, q, on_wedge=False, mesh_xy=mesh_xy))
+                )
+                _probe_label = (
+                    f"{_w} fused 1-q Dyson + {model_label} fit (T2, {nq_probe} q, mu={_mu})"
+                    if V_probe_spill is not None else
+                    f"{_w} fused 1-q full-BZ Dyson + {model_label} fit ({nq_probe} q, mu={_mu})"
+                )
+                with timing.section("W.exec", announce=True, label=_probe_label):
+                    solve_w(
+                        V_probe_spill, chi_probe_in, meta, mesh_xy,
+                        dyson_solver=config.backend.w_dyson_solver,
+                        distrib_la_batched_route=batched_route,
+                        v_slice_fn=_hl_v_slice_fn,
+                        on_q_solved=_on_probe_q,
+                        release_chi=True,
+                        write_output=False,
+                        host_staged_tier=2,
+                        async_writer=_probe_writer,
+                        progress_title=probe_progress_title)
                 probe_writer_box[0] = None
                 disk_w0_io_box[0] = None
 
@@ -2067,11 +2047,9 @@ def compute_screening_host_staged(
                         f"W[{_w}] IBZ parents", cov_p, removed=rem_p)
 
             if release_v and not can_release_v_per_q:
-                collectives.release_q_slice(
-                    V_op_host.values, 0, int(V_op_host.values.shape[0]))
+                collectives.release_host_spill(V_op_host.values)
             if release_w0 and not can_release_w0_per_q and not disk_w0_active:
-                collectives.release_q_slice(
-                    W0_op_host.values, 0, int(W0_op_host.values.shape[0]))
+                collectives.release_host_spill(W0_op_host.values)
 
     release_cusolvermp_workspace(mesh_xy)
     gamma_rows["probe"] = W_probe_gamma_box[0]
@@ -2176,8 +2154,6 @@ def compute_screening_host_staged(
     )
     W_by_role["ppm_prefitted"] = ppm_prefitted
     W_by_role["_gamma_rows"] = gamma_rows
-    bar.step()
-    bar.finish()
     return W_by_role
 
 
@@ -2420,24 +2396,13 @@ def compute_screening_model(
         # returning resident W(0) for COHSEX Sigma.
         from symmetry_maps import QirrOperator
         from .qsgw_head import static_fermi_surface_swap
-        from .w_isdf import _is_host_spill
         V_op_in = QirrOperator.of(V_q)
-        if not _is_host_spill(V_op_in.values):
-            V_op_host = dataclasses.replace(
-                V_op_in,
-                values=collectives.spill_to_q_host(V_op_in.values, delete=bool(release_v)),
-            )
-        elif isinstance(V_op_in.values, collectives.HostSpill):
-            V_q_dev = collectives.restore_from_host(V_op_in.values, consume=False)
-            V_op_host = dataclasses.replace(
-                V_op_in,
-                values=collectives.spill_to_q_host(
-                    V_q_dev,
-                    delete=(bool(release_v) and not collectives._is_cpu_array(V_q_dev)),
-                ),
-            )
-        else:
-            V_op_host = V_op_in
+        V_q_host_vals = collectives.ensure_q_host_spill(
+            V_op_in.values, consume=bool(release_v))
+        V_op_host = (
+            V_op_in if V_q_host_vals is V_op_in.values
+            else dataclasses.replace(V_op_in, values=V_q_host_vals)
+        )
         fs_swap = static_fermi_surface_swap(
             iteration_head_response, wfns, occupation_state, meta=meta, mesh=mesh_xy
         )
@@ -2450,7 +2415,7 @@ def compute_screening_model(
         )
         W0_dev = dataclasses.replace(
             W0_op_host,
-            values=collectives.restore_q_host_spill(W0_op_host.values, consume=True),
+            values=collectives.restore_any_host_spill(W0_op_host.values, consume=True),
         )
         return {"static": W0_dev}
     return compute_screening(

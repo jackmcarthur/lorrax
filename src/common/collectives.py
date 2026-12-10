@@ -119,6 +119,10 @@ __all__ = [
     "shard_over_k",
     # host staging without a collective
     "HostSpill",
+    "is_host_spill",
+    "ensure_q_host_spill",
+    "restore_any_host_spill",
+    "release_host_spill",
     "spill_to_host",
     "restore_from_host",
     "QHostSpill",
@@ -606,6 +610,11 @@ class HostSpill(NamedTuple):
     shape: tuple[int, ...]
     sharding: Any
     shards: list          # [(device, numpy shard), ...], one per local shard
+
+    def release(self) -> None:
+        """Clear host shard buffers held by this spill."""
+        if isinstance(self.shards, list):
+            self.shards.clear()
 
 
 def _is_cpu_array(arr) -> bool:
@@ -1304,6 +1313,88 @@ def restore_q_host_spill_streaming(spill: QHostSpill, *, consume: bool = False):
             out.delete()
         raise
     return out
+
+
+def is_host_spill(obj) -> bool:
+    """Return whether ``obj`` is a host-staged :class:`HostSpill` or :class:`QHostSpill`."""
+    return isinstance(obj, (HostSpill, QHostSpill))
+
+
+def ensure_q_host_spill(obj, *, consume: bool = True) -> QHostSpill:
+    """Return a :class:`QHostSpill` from a ``QHostSpill``, ``HostSpill``, or ``jax.Array``.
+
+    - Already a :class:`QHostSpill`: returned as-is (zero copy).
+    - :class:`HostSpill`: repackaged into independent per-``q`` C-contiguous
+      host buffers purely on CPU (zero device round-trip); clears ``obj`` when
+      ``consume=True``.
+    - Device ``jax.Array``: spilled via :func:`spill_to_q_host` with
+      ``delete=consume``.
+    """
+    if isinstance(obj, QHostSpill):
+        return obj
+    if isinstance(obj, HostSpill):
+        import numpy as np
+
+        _assert_leading_q_unsharded(obj.sharding)
+        shape_t = tuple(int(s) for s in obj.shape)
+        if len(shape_t) < 1:
+            raise ValueError(f"QHostSpill requires rank >= 1, got shape {shape_t!r}")
+        if not obj.shards:
+            raise RuntimeError("HostSpill has no shards (already consumed or released)")
+        nq = shape_t[0]
+        dtype = np.dtype(obj.shards[0][1].dtype)
+        q_shards: list[dict[Any, Any] | None] = [{} for _ in range(nq)]
+        for dev, buf in obj.shards:
+            raw = np.asarray(buf)
+            for q in range(nq):
+                q_shards[q][dev] = np.array(raw[q:q + 1], copy=True, order="C")
+        if consume:
+            obj.release()
+        return QHostSpill(
+            shape=shape_t,
+            dtype=dtype,
+            sharding=obj.sharding,
+            q_shards=q_shards,
+        )
+    return spill_to_q_host(obj, delete=bool(consume))
+
+
+def restore_any_host_spill(obj, *, consume: bool = False):
+    """Restore a :class:`QHostSpill` or :class:`HostSpill` to device, or pass through a ``jax.Array``.
+
+    On non-CPU accelerators, :class:`QHostSpill` routes through
+    :func:`restore_q_host_spill_streaming` so host RAM and PJRT pinned pools
+    stay bounded; on CPU, it delegates to :func:`restore_q_host_spill`.
+    """
+    if isinstance(obj, QHostSpill):
+        local_devices = (
+            list(obj.q_shards[0].keys())
+            if (obj.q_shards and obj.q_shards[0] is not None)
+            else list(getattr(obj.sharding, "addressable_devices", ()))
+        )
+        if local_devices and not _is_cpu_devices(local_devices):
+            return restore_q_host_spill_streaming(obj, consume=consume)
+        return restore_q_host_spill(obj, consume=consume)
+    if isinstance(obj, HostSpill):
+        return restore_from_host(obj, consume=consume)
+    return obj
+
+
+def release_host_spill(obj) -> None:
+    """Safely release a :class:`QHostSpill`, :class:`HostSpill`, or live ``jax.Array``."""
+    if obj is None:
+        return
+    if isinstance(obj, QHostSpill):
+        release_q_slice(obj, 0, int(obj.shape[0]))
+        return
+    if isinstance(obj, HostSpill):
+        obj.release()
+        return
+    import jax
+    if (isinstance(obj, jax.Array)
+            and not isinstance(obj, jax.core.Tracer)
+            and not obj.is_deleted()):
+        obj.delete()
 
 
 def stream_q_host_row_slab_4d(
