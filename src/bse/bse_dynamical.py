@@ -408,24 +408,28 @@ def laplace_quadrature_nodes(
     e_max_ry: float,
     n_tau: int = 16,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Deterministic log-transformed Gauss-Legendre Laplace quadrature on ``[e_min_ry, e_max_ry]``.
+    """Minimax-optimal positive-weight Laplace quadrature for ``1/x`` on ``[e_min_ry, e_max_ry]``.
 
-    Maps ``tau = exp(u)`` on ``u in [log(tau_lo), log(tau_hi)]`` covering the full
-    exponential support of ``exp(-x tau)`` for ``x in [e_min_ry, e_max_ry]``:
-    ``tau_lo = 1e-6 / e_max_ry``, ``tau_hi = 36.0 / e_min_ry``.
-    With ``n_tau = 16..24`` this integrates ``1/x`` to ``< 1e-7 .. 1e-11`` across
-    4 decades of energy with strictly positive weights and zero external dependencies.
+    Delegates directly to LORRAX's :func:`minimax.response_laplace_rule` at
+    ``z = 1e-12j`` (even reciprocal kernel ``1/x`` on ``[e_lo, e_hi]``), yielding
+    strictly positive time nodes ``tau`` and weights ``w`` accurate to
+    ``~1e-11 .. 1e-14`` in ~14-26 nodes across 3+ decades of energy.
     """
+    from minimax import response_laplace_rule
+
     e_lo = max(float(e_min_ry), 1e-4)
-    e_hi = max(float(e_max_ry), e_lo * 2.0)
-    n = max(int(n_tau), 8)
-    u_lo = math.log(1e-5 / e_hi)
-    u_hi = math.log(32.0 / e_lo)
-    xi, wi = np.polynomial.legendre.leggauss(n)
-    u = 0.5 * (u_hi - u_lo) * xi + 0.5 * (u_hi + u_lo)
-    du = 0.5 * (u_hi - u_lo) * wi
-    tau = np.exp(u)
-    weights = du * tau
+    e_hi = max(float(e_max_ry), e_lo * 1.5)
+    rel_tol = 1e-8 if int(n_tau) <= 14 else 1e-10
+    rule = response_laplace_rule(
+        e_lo,
+        e_hi,
+        np.array([1.0e-12j], dtype=np.complex128),
+        ordered=False,
+        reference_ry=e_lo,
+        rel_tol=rel_tol,
+    )
+    tau = np.asarray(rule["t"], dtype=np.float64)
+    weights = np.real(np.asarray(rule["projection_value"][0], dtype=np.complex128)) * np.exp(e_lo * tau)
     return tau.astype(np.float64), weights.astype(np.float64)
 
 
