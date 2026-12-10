@@ -83,14 +83,23 @@ def discover_tangential_model(source_restart: str, explicit_path: str = "") -> s
         os.path.join(parent_dir, "tangential", "model.h5"),
         os.path.join(src_dir, "model.h5"),
     ]
+    # Canonical LORRAX tangential layout: tmp/mpa/<label>_tangential/model.h5
+    mpa_dir = os.path.join(parent_dir, "tmp", "mpa")
+    if os.path.isdir(mpa_dir):
+        mpa_models = sorted(
+            os.path.join(mpa_dir, dn, "model.h5")
+            for dn in os.listdir(mpa_dir)
+            if dn.endswith("_tangential")
+            and os.path.isfile(os.path.join(mpa_dir, dn, "model.h5"))
+        )
+        candidates = list(reversed(mpa_models)) + candidates
     if os.path.isdir(parent_dir):
         pole_exports = sorted(
             os.path.join(parent_dir, fn)
             for fn in os.listdir(parent_dir)
             if fn.endswith("_poles.h5") and os.path.isfile(os.path.join(parent_dir, fn))
         )
-        # Prefer exported *_poles.h5 (latest iteration in SC runs)
-        candidates = list(reversed(pole_exports)) + candidates
+        candidates = candidates + list(reversed(pole_exports))
     for cand in candidates:
         if os.path.isfile(cand):
             return os.path.abspath(cand)
