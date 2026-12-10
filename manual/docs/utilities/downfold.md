@@ -1,336 +1,160 @@
 # Downfold utility
 
-`gw.downfold_cli` Compresses a finished GW ISDF tensor file onto a compact BSE-window ISDF basis, natively on $Q_{\mathrm{ibz}}$ with `W0_lr` transport for fine-grid `srlr` BSE.
+`gw.downfold_cli` Compresses a finished GW ISDF restart bundle onto a compact BSE-window centroid basis, natively on $Q_{\mathrm{ibz}}$ with `W0_lr` transport for fine-grid `srlr` BSE.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="downfold" data-page="files"></div>
 
-Compresses the bare and screened interaction $V_\bq(\mu,\nu)$, $W_\bq(\mu,\nu;0)$, dressed long-range channels `W0_lr`, and covariant head wings of a finished GW run from its large basis ($N_{\mu_L}$ centroids) onto a compact BSE-window basis ($N_{\mu_S}$ centroids), writing a drop-in $Q_{\mathrm{ibz}}$ ISDF tensor file and staging a ready-to-run `bse.in` deck. [`bse.bse_jax`](../drivers/bse/index.md) (including `kgrid_fine` with `w_head_densify = srlr`) and [`bse.exciton_bands`](../drivers/exciton-bands/index.md) read it with no flag; every stored $(\mu,\nu)$ tensor shrinks by $(N_{\mu_L}/N_{\mu_S})^2$.
+GW needs a large ISDF basis ($N_{\mu_L}$) to resolve thousands of empty bands and deep valence states, whereas BSE only acts on a narrow window around the gap. `gw.downfold_cli` projects $V_\bq(\mu,\nu)$, $W_\bq(\mu,\nu;0)$, dressed long-range channels `W0_lr`, and covariant head wings onto a compact BSE-window basis ($N_{\mu_S}$), cutting interaction memory by $(N_{\mu_L}/N_{\mu_S})^2$ and staging a ready-to-run `bse.in`. Both [`bse.bse_jax`](../drivers/bse/index.md) (including `kgrid_fine` `srlr`) and [`bse.exciton_bands`](../drivers/exciton-bands/index.md) read the child bundle transparently.
 {: .lead }
 
 <div class="glance" markdown>
 
 Invoke
-:   `python -m gw.downfold_cli -i downfold.in [--report-file downfold.out]`
+:   `python -m gw.downfold_cli -i lorrax.toml [--report-file downfold.out]` (or `lorrax-downfold`)
 
 Reads
-:   its own `[downfold]` file, `<parent>/tmp/isdf_tensors_<N_μ>.h5`, the parent GW input file (auto-discovered if omitted), `WFN.h5`, optional `centroids_file_small`, optional `w0_lr_file`, optional `<parent>/tmp/zeta_q.h5`
+:   `[downfold]` in `lorrax.toml` (or standalone `[downfold]` INI), `<source>/tmp/isdf_tensors_<N_μ>.h5`, parent deck, `WFN.h5`, optional `centroids_file_small`, `w0_lr_file`, `<source>/tmp/zeta_q.h5`
 
 Writes
-:   `<output>/tmp/isdf_tensors_<N_σ>.h5`, `tmp/centroids_frac_<N_σ>_downfold.txt`, `<output>/bse.in`, `<output>/downfold.out`, optional `tmp/zeta_q.h5`
+:   `<output>/tmp/isdf_tensors_<N_σ>.h5` (format v3), `tmp/centroids_frac_<N_σ>_downfold.txt`, `<output>/bse.in`, `<output>/downfold.out`, optional `tmp/zeta_q.h5`
 
 Modes
-:   `overlap` (default: fresh BSE-window centroids, zero $S_{LL}$) · `cur` (orbit-closed parent subset)
+:   `overlap` (default: fresh orbit-closed BSE centroids, zero $S_{LL}$; DFT parents) · `cur` (orbit-closed parent subset; required for QP-rotated QSGW parents)
 
-Basis size
-:   `mu_small = auto` (interior count rule at `downfold_tolerance_mev = 1.0` meV in `overlap`; rank ceiling in `cur`) · `<int>` · `<N>x` multiplier · or omitted with `centroids_file_small`
+Sizing
+:   `n_centroids = "auto"` (count rule at `tolerance_mev = 1.0` in `overlap`; rank ceiling in `cur`) · `<int>` · `"<N>x"` · or omitted with `centroids_file_small`
 
 </div>
 
-## What it computes {: #what }
+## How it works {: #what }
 
 <figure class="flowchart" markdown>
 [![Downfolding V and W to fewer centroids](../assets/figures/d1.png)](../assets/figures/d1.png)
-<figcaption><strong>Fig. D1.</strong> On each irreducible $\bq \in Q_{\mathrm{ibz}}$ in a 1-$\bq$ stream, the driver builds the retained-window pair-density Grams $S_{SS}(\bq)$ and $S_{SL}(\bq)$ directly from raw-parent wavefunctions (1), forms the rank-truncated overlap transfer $T_\bq = S_{SS}(\bq)^{+} S_{SL}(\bq)$ at `downfold_rcond = 1e-8` (2), and projects $V$, $W$, `W0_lr`, $g_0$, covariant head wings, and optional $\zeta$ onto the small orbit-closed basis (3).</figcaption>
+<figcaption><strong>Fig. D1.</strong> Streaming one irreducible $\bq \in Q_{\mathrm{ibz}}$ at a time, downfolding forms retained-window pair-density Grams $S_{SS}(\bq)$ and $S_{SL}(\bq)$ from raw-parent wavefunctions (1), builds the rank-truncated overlap transfer $T_\bq = S_{SS}(\bq)^+ S_{SL}(\bq)$ at `downfold_rcond = 1e-8` (2), and projects $V$, $W(0)$, `W0_lr`, $g_0$, covariant head wings, and optional $\zeta$ onto the compact orbit-closed basis (3).</figcaption>
 </figure>
+
+`downfold.out` tracks five numbered stages (`[1/5]`–`[5/5]`):
 
 <div class="stages" markdown>
 
-1. **Parent metadata & fit-window wavefunctions**
-   Reads parent bundle geometry on rank 0 (emitting a pre-flight `MEMORY PLAN` before device allocations), authenticates crystal symmetry against `WFN.h5`, and loads only the retained BSE fit-window band slice of raw-parent `psi_parent_y` (`nk_parent` rows, never unfolded to the full BZ).
-2. **Small orbit-closed ISDF basis $\mathcal{R}^S$**
-   Under `mode = overlap` (default), loads `centroids_file_small` or generates fresh orbit-closed BSE-window centroids via weighted k-means + sketched QRCP (sized by `mu_small` or the interior count rule at `downfold_tolerance_mev = 1.0` meV) and samples $\psi^S$ directly from `WFN.h5` on the raw-parent $k$-domain without ever forming $S_{LL}$. Under `mode = cur`, builds only 1-$\bq$ $S_{LL}(\bq=0)$ and runs orbit-closed pivoted Cholesky to choose $\mathcal{R}^S \subset \mathcal{R}^L$. Verifies geometric orbit closure and constructs native child $Q_{\mathrm{ibz}}$ tables.
-3. **1-$\bq$ $Q_{\mathrm{ibz}}$ streaming transfer & projection**
-   Streams over each stored $\bq \in Q_{\mathrm{ibz}}$ one at a time via `read_1q_face_sharded` (64 MiB P-aligned host strip). Computes rectangular Mode-1 parent pair Grams $S_{SS}(\bq), S_{SL}(\bq)$ (`CUDA` `mathdx`, `ROCm` `kdft`, `CPU` fallback), solves $T_\bq = S_{SS}(\bq)^{+} S_{SL}(\bq)$ via 2D-sharded `distrib_la` `eigh` + SUMMA `panel_matmul` at `downfold_rcond` (`1e-8`, no ridge), and transforms $V_S = T_\bq V_L T_\bq^\dagger$, $W_S = T_\bq W_L T_\bq^\dagger$, `_nohead` twins, dressed long-range channels $\tilde{F}_S = \tilde{F}_L T_\bq^\dagger$ (preserving $W_S = J_S + \tilde{F}_S^\dagger D \tilde{F}_S$ for `w_head_densify = srlr`), $g_{0,S} = \bar{T}_0 g_{0,L}$, covariant head wings $L_S = L_L T_0^\dagger$, $R_S = T_0 R_L$, and optional `zeta_q.h5`.
-4. **Child bundle, provenance & ready-to-run `bse.in`**
-   Writes the self-contained child centroid table `centroids_frac_<N_σ>_downfold.txt`, stamps `centroids_charge_md5` directly (no parent `zeta_q.h5` needed), stamps native $Q_{\mathrm{ibz}}$ tables and `zeta_fit_windows` (matching the child's retained window) in one committed transaction, and stages `<output>/bse.in` with resolved absolute paths.
+1. **Parent metadata & symmetry**
+   Inspects the parent bundle header on rank 0 (printing a pre-flight `MEMORY PLAN` before GPU allocations) and authenticates crystal symmetry against `WFN.h5`.
+2. **Fit-window wavefunctions**
+   Loads only the retained BSE band slice of raw-parent `psi_parent_y` (`nk_parent` rows; never unfolded to the full BZ).
+3. **Small ISDF basis selection**
+   Under `mode = "overlap"` (default), loads `centroids_file_small` or generates fresh orbit-closed BSE-window centroids (weighted k-means + sketched QRCP) and samples $\psi^S$ directly from `WFN.h5` without forming $S_{LL}$. Under `mode = "cur"`, builds 1-$\bq$ $S_{LL}(\bq = 0)$ and selects an orbit-closed parent subset via pivoted Cholesky. Builds native child $Q_{\mathrm{ibz}}$ tables.
+4. **1-$\bq$ $Q_{\mathrm{ibz}}$ overlap transfer & projection**
+   Streams one stored $\bq$ at a time via parallel HDF5, computes rectangular Grams $S_{SS}(\bq)$ and $S_{SL}(\bq)$, solves $T_\bq = S_{SS}(\bq)^+ S_{SL}(\bq)$ with eigenvalue cutoff `downfold_rcond` (`1e-8`), and projects $V_S = T_\bq V_L T_\bq^\dagger$, $W_S = T_\bq W_L T_\bq^\dagger$, `_nohead` twins, dressed long-range channels $\tilde{F}_S = \tilde{F}_L T_\bq^\dagger$ (preserving `W0_lr` for fine-grid `srlr`), $g_{0,S} = \bar{T}_0 g_{0,L}$, covariant head wings $L_S = L_L T_0^+$, $R_S = (T_0^+)^\dagger R_L$ (with right pseudo-inverse $T_0^+ = T_0^\dagger(T_0 T_0^\dagger)^+$ preserving the Schur fold $L_S W_S R_S = L_L W_L R_L$), and optional `zeta_q.h5`.
+5. **Child bundle, provenance & BSE deck**
+   Writes `tmp/isdf_tensors_<N_σ>.h5` (format v3, native `<tensor>__qirr/` wedge tables, child `zeta_fit_windows`), writes `tmp/centroids_frac_<N_σ>_downfold.txt`, and stages `<output_restart>/bse.in` with absolute paths to parent inputs and matched BSE band counts.
 
 </div>
 
-The overlap transfer minimizes $\lVert (X^S)^\dagger W_S X^S - (X^L)^\dagger W_L X^L \rVert_F$ over pair densities $\rho_{mn}=\psi^*_{m\bk}\psi_{n,\bk+\bq}$ in the retained window. Because $\mathcal{R}^S$ consists of real-space centroid points (not a rotated auxiliary basis), $\psi_{n\bk}(\br_\sigma)$ remains separable leg by leg for every downstream BSE and exciton-band kernel. When `report_residual = true`, the driver also forms 1-$\bq$ $S_{LL}(\bq)$ and reports the exact Pythagorean relative observable error bar on the window:
+The overlap transfer minimizes $\lVert \mathcal{W}_S - \mathcal{W}_L \rVert_F$ over pair densities $\rho_{mn} = \psi^*_{m\bk}\psi_{n,\bk+\bq}$ in the retained window, where $\mathcal{W}_S = (X^S)^\dagger W_S X^S$ and $\mathcal{W}_L = (X^L)^\dagger W_L X^L$, while keeping $\psi_{n\bk}(\br_\sigma)$ separable in real space. Enabling `report_residual = true` also forms 1-$\bq$ $S_{LL}(\bq)$ and reports the exact Pythagorean window residual:
 
 $$
-\epsilon_W(\bq)=\Big(1-\lVert W_S(\bq)\rVert^2/\lVert W_L(\bq)\rVert^2\Big)^{1/2}.
+\epsilon_W(\bq)=\Big(1-\lVert \mathcal{W}_S(\bq)\rVert_F^2/\lVert \mathcal{W}_L(\bq)\rVert_F^2\Big)^{1/2}
 $$
 
 !!! note
-    Always validate a new downfold setting directly on the physical observable: solve the same small-grid BSE (e.g. coarse grid or $3\times 3 \to 4\times 4$) on the parent and child bundles with identical band counts and confirm the lowest exciton eigenvalues agree to **1–2 meV**. `downfold.out` prints the parent and child validation paths and command in its `RESULTS` block.
+    Always validate a new downfold against the parent on a cheap coarse-grid (or small fine-grid) BSE with identical band counts and confirm the lowest $\Omega_S$ agree within **1–2 meV**. `downfold.out` prints the exact parent/child validation commands in its `RESULTS` block.
 
 ## Running {: #run }
 
+Add `[downfold]` to the same `lorrax.toml` used for GW and BSE. It automatically inherits `nval`/`ncond` from `[bse]`, `parent_input_file` from the same `lorrax.toml`, and `source_restart = "."`:
+
+```toml
+[downfold]
+output_restart = "bse_small"    # required
+mode           = "overlap"      # use "cur" for QP-rotated QSGW parents
+n_centroids    = "auto"         # count rule at tolerance_mev (default 1.0 meV)
+tolerance_mev  = 1.0
+```
+
 === "Local"
     ```bash
-    uv run python -m gw.downfold_cli -i downfold.in
+    python -m gw.downfold_cli -i lorrax.toml
+    cd bse_small && python -m bse.bse_jax -i bse.in
     ```
 === "Perlmutter"
     ```bash
-    srun -N 1 -n 4 --gpus-per-node=4 src/ffi/cpp/select_gpu.sh \
-      .venv/bin/python -u -m gw.downfold_cli -i downfold.in
+    srun --kill-on-bad-exit=1 -N 1 -n 4 -c 16 --cpu-bind=threads --threads-per-core=1 \
+      --gpus-per-node=4 lorrax-run \
+      python -u -m gw.downfold_cli -i lorrax.toml
     ```
 === "Frontera"
     ```bash
-    # config/frontera/templates/gw_dev.sbatch, launch line changed to -m gw.downfold_cli
+    # Launch -m gw.downfold_cli -i lorrax.toml in your Frontera batch script (see Installation)
     sbatch downfold.sbatch
     ```
 
-The console script `lorrax-downfold` is the same entry point. `--print-schema` lists every `[downfold]` key with its default to stdout without starting JAX, then exits.
+Standalone legacy `[downfold]` INI files remain supported (there both `source_restart` and `output_restart` are required). Run `python -m gw.downfold_cli --print-schema` (JAX-free) to print every accepted key and default.
 
-A typical production input file for the **GW → Downfold → Dense `kgrid_fine` BSE (`20x20x1`, `srlr`)** workflow:
+## Sizing and legacy parents {: #mu-small }
 
-```ini
-[downfold]
-source_restart         = /path/to/the/gw/run
-output_restart         = /path/to/the/small/bundle
-mode                   = overlap
-bse_val_bands          = 8
-bse_cond_bands         = 8
-mu_small               = auto
-downfold_tolerance_mev = 1.0
-downfold_rcond         = 1e-8
-write_bse_deck         = true
-```
+1. **Default (`mode = "overlap"`, `n_centroids = "auto"`, `tolerance_mev = 1.0`):** generates fresh orbit-closed BSE-window centroids without deep semicore states. Because 1-$\bq$ streaming holds one $\bq$ face at a time, large 2D supercells (e.g. MoS₂ 8×8, $\mu_L = 45{,}120 \to \mu_S = 6{,}144$ on 16 GPUs) fit in ~4–8 GB/rank.
+2. **QP-rotated QSGW parents:** use `mode = "cur"` with an integer `n_centroids` (`mu_small`). `mode = "overlap"` stops with an error on QP-rotated bundles because `WFN.h5` contains DFT orbitals rather than rotated QP orbitals.
+3. **Explicit sizing:** pass an integer (`n_centroids = 2048`), a window multiplier (`"16x"` in `overlap` mode), or a precomputed orbit-closed `centroids_file_small`.
+4. **Legacy parents without `W0_lr`:** if an older GW bundle predates `W0_lr` and you want `kgrid_fine` (`srlr`), call `gw.downfold_run.reconstruct_w0_lr_sidecar` once to rebuild a `W0_lr` HDF5 sidecar from `WFN.h5` + `psi_parent_y`, and pass it via `w0_lr_file`.
 
-Then run `bse.bse_jax -i bse.in` directly inside `output_restart` (adding `kgrid_fine = 20 20 1` to `bse.in` for dense-grid `srlr` absorption).
+Child bundles are strictly for retained-window BSE and exciton bands (pole models for $\Sigma$ do not downfold linearly).
 
-## Choosing `mu_small` {: #mu-small }
+## Keywords and CLI {: #keywords }
 
-1. **Start with `mode = overlap` and `mu_small = auto` (`downfold_tolerance_mev = 1.0`).** The driver generates fresh orbit-closed centroids dedicated to the VBM-centered BSE window using the interior ISDF count rule (which drops deep semicore states outside the window). Because 1-$\bq$ streaming holds only a single $\bq$ face at a time, memory on a large 2D supercell such as $\mathrm{MoS}_2$ $8\times 8$ ($\mu_L = 45{,}120 \to \mu_S = 6{,}144$, $P = 16$) stays around 4–8 GB/rank.
-2. **Or supply an explicit size (`mu_small = 16x` or `<int>`) or precomputed table (`centroids_file_small`).** With `centroids_file_small`, `mu_small` may be omitted.
-3. **Validate to 1–2 meV:** solve the same small-grid BSE (e.g., coarse grid or $3\times 3 \to 4\times 4$) on the parent and on the child with identical band counts, and verify the lowest $\Omega_S$ agree within 1–2 meV. If the discrepancy is larger, increase `mu_small` or pass a denser `centroids_file_small`.
-4. **Legacy parent without `W0_lr`:** if the parent GW bundle predates `W0_lr` persistence and you need `kgrid_fine` (`w_head_densify = srlr`), run `gw.downfold_run.reconstruct_w0_lr_sidecar` once to backfill `W0_lr` directly from `WFN.h5` + `psi_parent_y` (zero full-sphere Route-G FFTs) and pass the sidecar via `w0_lr_file`.
+Unknown keys stop with an error (e.g., use `output_restart`, not `output_dir`).
 
-The child serves the retained-window BSE and exciton bands only (`zeta_fit_windows` is stamped to the child's retained window). Pole models do not transform linearly.
+| Key (TOML / INI) | Default | Meaning |
+|---|---|---|
+| `output_restart` | **required** | Target directory for `tmp/isdf_tensors_<N_σ>.h5`, child centroids, `bse.in`, and `downfold.out`. Must differ from `source_restart`. |
+| `source_restart` | `"."` (TOML) / required (INI) | Parent GW directory (unique `tmp/isdf_tensors_*.h5`) or direct `.h5` path. |
+| `parent_input_file` | auto (same TOML or unique deck) | Parent GW deck used for `WFN.h5`, symmetry checks, band inheritance, and staging `bse.in`. |
+| `parent_centroids_file`, `centroids_file_small` | auto / empty | Optional override for parent centroids, or precomputed orbit-closed child centroid table (`overlap` mode). |
+| `w0_lr_file` | empty | Optional `W0_lr` HDF5 sidecar (from `reconstruct_w0_lr_sidecar`) for legacy parents lacking `W0_lr`. |
+| `nval`, `ncond` (`bse_val_bands`, `bse_cond_bands`) | inherited from `[bse]` | Preferred VBM-centered BSE window $[n_{\mathrm{occ}} - N_v, n_{\mathrm{occ}} + N_c)$. |
+| `band_range` / `band_range_left`, `band_range_right` | empty | Alternative 0-based half-open absolute band slice `lo:hi` (do not mix with `nval`/`ncond`). |
+| `n_centroids` (`mu_small`) | `"auto"` (`overlap`) / required (`cur`) | Target $N_{\mu_S}$: `"auto"`, positive int, `"<N>x"` (`overlap` only), or omitted with `centroids_file_small`. |
+| `tolerance_mev` (`downfold_tolerance_mev`), `tolerance_ev` | `1.0` meV | Target error in $[1.0, 10.0]$ meV for `overlap` auto-sizing (`tolerance_ev` multiplies by 1000). |
+| `mode`, `plan` | `"overlap"`, `"auto"` | `overlap` \| `cur`; `plan` accepts `auto` or `distributed` (both use 1-$\bq$ 2D-sharded streaming; `local` is retired). |
+| `downfold_rcond`, `downfold_select_tol` | `1e-8`, $\sqrt{\varepsilon}$ | Relative eigenvalue cutoff on $S_{SS}(\bq)$ and pivoted-Cholesky stopping tolerance (`cur`), both in $(0, 1)$. |
+| `report_residual`, `residual_refuse_above` | `false`, empty | Compute $\epsilon_W(\bq)$ for $W(0)$ and $V$; delete child bundle and error if worst $\epsilon_W$ exceeds threshold. |
+| `memory_per_device_gb`, `write_bse_deck`, `verbose` | `0.0` (auto), `true`, `false` | Optional device budget override (GB), stage `<output_restart>/bse.in`, enable debug diagnostics. |
 
-## Keywords {: #keywords }
+**CLI flags:** `-i`/`--input` (required unless `--print-schema`), `--report-file` (default `downfold.out`, resolved inside `output_restart`), `--px`/`--py` (square mesh assertion), `--print-schema` (JAX-free).
 
-The driver reads its own `[downfold]` file, `key = value`, `#` comments; a GW `[cohsex]` deck is refused. Unknown keys refuse (`GATE downfold_unknown_keys`). Defaults match `src/gw/downfold_config.py` and `src/gw/downfold_cli.py`.
+## Output files {: #output }
 
-Required
-{: .kw-group }
+### Child restart bundle {: #bundle }
 
-**Command line**
+Written to `<output_restart>/tmp/isdf_tensors_<N_σ>.h5` as **format version 3** (`restart_format_version = 3`, `downfold_provenance_version = 4`, single-orientation `psi_parent_y` without `psi_parent_y_mun`) alongside `tmp/centroids_frac_<N_σ>_downfold.txt`, `<output_restart>/bse.in`, and `<output_restart>/downfold.out`:
 
-### `-i`, `--input` {: .kw data-type="path" data-default="required" }
-The `[downfold]` input file.
+| Group / Dataset | Shape / Value | Contents |
+|---|---|---|
+| `lorrax_io_committed`, `restart_format_version`, `n_rmu_logical` | `1`, `3`, $N_\sigma$ | Commit flag, v3 schema version, child centroid count, `@centroids_charge_md5`. |
+| `V_qmunu`, `W0_qmunu` (+ optional `_nohead` twins) | `(N_q, N_σ, N_σ)` complex | Projected bare and static screened interactions (`@q_storage = "ibz"` when parent is IBZ-stored). |
+| `V_qmunu__qirr/`, `W0_qmunu__qirr/` | wedge tables | Per-tensor native $Q_{\mathrm{ibz}}$ unfold tables on the child orbit-closed centroids. |
+| `W0_lr/` (`Ft`, `P`, `gvec`, `v`, `q_frac`) | `Ft`: `(N_q, N_L, N_σ)` | Transported dressed LR channels ($\tilde F_L T_\bq^\dagger$; $P, \bG_L, v$ preserved), enabling fine-grid `srlr` BSE. |
+| `psi_parent_y`, `psi_parent_k_rows`, `enk_full`, `zeta_fit_windows` | `(N_k_p, N_b, n_s, N_σ)` | Single-orientation raw-parent wavefunctions, energies, and child retained window `[l0, l1, r0, r1]`. |
+| `G0_mu_nu`, `vhead`, `whead`, `S_cart_head*`, `head_wing_L/R` | vectors / `(3, 3)` / `(3, N_σ)` | Projected $\bq \to 0$ head vector ($\bar{T}_0 g_0$), scalars, head tensors, and covariant wings ($L_L T_0^+$, $(T_0^+)^\dagger R_L$). |
+| `downfold_provenance/` | attrs + arrays | Version 4 metadata (`mode`, parent/child counts, `downfold_rcond`, `centroids_file`, `keep_idx`, `retained_rank_per_q`, `kappa_eff_per_q`, optional `eps_w_*`). |
 
-**Files**
-
-### `source_restart` {: .kw data-type="path" data-default="required" }
-The finished GW run: its directory (the driver locates the unique `tmp/isdf_tensors_*.h5`) or the `.h5` file directly.
-
-Relative paths resolve beside the input file. More than one bundle in the directory refuses (`GATE downfold_bundle_ambiguous`); name the `.h5` file directly.
-{: .kw-details }
-
-### `output_restart` {: .kw data-type="path" data-default="required" }
-Directory for the downfolded bundle; the driver writes `<dir>/tmp/isdf_tensors_<N_σ>.h5`, `<dir>/tmp/centroids_frac_<N_σ>_downfold.txt`, `<dir>/bse.in` (when `write_bse_deck = true`), and `<dir>/downfold.out`. Must differ from `source_restart` (`GATE downfold_same_source_and_output`).
-
-Optional
-{: .kw-group }
-
-**Files**
-
-### `parent_input_file` {: .kw data-type="path" data-default="auto-discovered" }
-The parent GW `[cohsex]` deck, used to locate `WFN.h5`, authenticate raw-parent symmetries, inherit BSE band counts if no window keys are set, and stage `bse.in`.
-
-When omitted, auto-discovered as the unique `[cohsex]` `*.in` file in the parent run directory (refuses with `GATE downfold_parent_input_missing` or `GATE downfold_parent_input_ambiguous` if 0 or >1 exist).
-{: .kw-details }
-
-### `parent_centroids_file` {: .kw data-type="path" data-default="empty" }
-Override for the parent centroid table. When omitted, resolved from `parent_input_file`, sibling `zeta_q.h5`, or matching sibling tables in the parent directory.
-
-### `centroids_file_small` {: .kw data-type="path" data-default="empty" }
-Precomputed small orbit-closed centroid coordinate table for `mode = overlap`. When omitted under `mode = overlap`, fresh orbit-closed BSE-window centroids are generated automatically.
-
-### `w0_lr_file` {: .kw data-type="path" data-default="empty" }
-Optional sidecar HDF5 file carrying group `W0_lr` (e.g., produced by `gw.downfold_run.reconstruct_w0_lr_sidecar`) for legacy parent bundles written without `W0_lr`.
-
-**Retained band window**
-
-Specify at most one spelling. If all window keys are omitted, the driver auto-inherits `number_val_bands_fine` / `number_cond_bands_fine` (falling back to `*_coarse`) from `parent_input_file`.
-
-### `bse_val_bands`, `bse_cond_bands` {: .kw data-type="int" data-default="inherited from parent deck" }
-Preferred VBM-centered symmetric BSE window $[n_{\mathrm{occ}} - N_v,\; n_{\mathrm{occ}} + N_c)$, matching `bse.bse_jax`. Both must be given together when set explicitly.
-
-### `band_range` {: .kw data-type="str" data-default="empty" }
-Symmetric retained window `lo:hi`, 0-based half-open absolute band indices into the stored wavefunctions (sets both legs equal).
-
-### `band_range_left`, `band_range_right` {: .kw data-type="str" data-default="empty" }
-Explicit left/right legs $m, n$ of $\rho_{mn}=\psi^*_m\psi_n$ as 0-based half-open `lo:hi` ranges. Equal legs are the BSE shape; unequal legs are accepted as unvalidated for $\Sigma$.
-
-### `n_val`, `n_cond` {: .kw data-type="int" data-default="retired" }
-Retired legacy band-0 shorthand. Setting either raises `GATE downfold_retired_n_val` directing to `bse_val_bands`/`bse_cond_bands` or `band_range`.
-
-**Basis size and conditioning**
-
-### `mu_small` {: .kw data-type="int | auto | <N>x" data-default="auto (overlap) / required (cur)" }
-Target size $N_{\mu_S}$ of the small basis.
-
-Under `mode = overlap`: optional when `centroids_file_small` is supplied; `auto` invokes the interior ISDF count rule at `downfold_tolerance_mev`; a multiplier such as `16x` sets $N_{\mu_S} \approx 16 \cdot N_{\mathrm{win}}$; an integer sets the target point count. Under `mode = cur`: positive integer point budget spent in whole symmetry orbits, or `auto` for the eigenvalue rank ceiling of $S_{LL}(\bq=0)$ (warns that rank is not accuracy).
-{: .kw-details }
-
-### `downfold_rcond` {: .kw data-type="float" data-default="1e-8" }
-Relative eigenvalue cutoff $\lambda \le \mathrm{rcond}\,\lambda_{\max}$ on $S_{SS}(\bq)$, matching GW `zeta_rcond = 1e-8` and capping pseudo-inverse amplification at $1/\mathrm{rcond}$. Must lie in $(0, 1)$.
-
-### `downfold_tolerance_mev` {: .kw data-type="float" data-default="1.0" }
-Target exchange/BSE error bar in meV (`1.0` to `10.0`) passed to the interior ISDF count rule when `mode = overlap` auto-generates fresh centroids (`mu_small = auto`).
-
-### `downfold_select_tol` {: .kw data-type="float" data-default="sqrt(eps)" }
-Pivoted-Cholesky stopping tolerance for `mode = cur`, relative to the largest Gram diagonal. Must lie in $(0, 1)$.
-
-**Residual check & execution**
-
-### `mode` {: .kw data-type="enum" data-default="overlap" }
-`overlap` (default) projects onto fresh BSE-window centroids (`centroids_file_small` or auto-generated) without forming $S_{LL}$. `cur` selects an orbit-closed subset of parent centroids from 1-$\bq$ $S_{LL}(\bq=0)$.
-
-`overlap` `cur`
-{: .kw-values }
-
-### `plan` {: .kw data-type="enum" data-default="auto" }
-`auto` and `distributed` both select the single 1-$\bq$ $Q_{\mathrm{ibz}}$ 2D-sharded plan (a single device is its $P = 1$ case). The retired all-$\bq$ `local` plan refuses (`GATE downfold_plan_local`).
-
-`auto` `distributed`
-{: .kw-values }
-
-### `report_residual` {: .kw data-type="bool" data-default="false" }
-When `true`, builds 1-$\bq$ $S_{LL}(\bq)$ and computes $\epsilon_W(\bq)$ for `W0_qmunu` and `V_qmunu` via 2D SUMMA `panel_matmul`.
-
-### `residual_refuse_above` {: .kw data-type="float" data-default="empty = report only" }
-When `report_residual = true`, refuses to keep the child bundle if the worst $\epsilon_W(\bq)$ exceeds this threshold (`GATE downfold_residual_above_limit`).
-
-### `memory_per_device_gb` {: .kw data-type="float" data-default="0.0" }
-Optional per-device memory budget cap in GB (`0.0` = auto-detect from runtime). Honored by `MEMORY PLAN` and `lxkit.memory`.
-
-### `write_bse_deck` {: .kw data-type="bool" data-default="true" }
-When `true`, writes a ready-to-run `<output_restart>/bse.in` copied from `parent_input_file` with absolute path resolution and `centroids_file` pointed to the child centroid table.
-
-### `verbose` {: .kw data-type="bool" data-default="false" }
-When `true`, emits DEBUG diagnostics under each stage (equivalent to `--verbose` or `LORRAX_DEBUG_PRINT=1`).
-
-**Command line**
-
-### `--report-file` {: .kw data-type="path" data-default="downfold.out" }
-Human-readable 92-column calculation report. Relative paths resolve inside `output_restart` (or beside the input file if `output_restart` is unset).
-
-### `--px`, `--py` {: .kw data-type="int" data-default="the startup square mesh" }
-Device-mesh rows and columns; given together, square meshes only.
-
-### `--print-schema` {: .kw data-type="flag" data-default="off" }
-Prints every `[downfold]` input-file key with its default to stdout without starting JAX, then exits.
-
-## Output format {: #output }
-
-Tensor outputs live under `<output_restart>/tmp/`; `bse.in` and `downfold.out` live in `<output_restart>/`. Whenever the parent is wedge-stored, the child bundle is written natively on the parent's irreducible $Q_{\mathrm{ibz}}$ wedge with orbit-closed child `QirrTables`.
-
-<div class="file-list" markdown>
-
-`tmp/isdf_tensors_<N_σ>.h5`
-:   The downfolded ISDF tensor file in the standard GW restart format (native $Q_{\mathrm{ibz}}$ wedge, `W0_lr`, covariant head wings, child `zeta_fit_windows`, and `downfold_provenance`).
-
-`tmp/centroids_frac_<N_σ>_downfold.txt`
-:   Self-contained $N_{\mu_S}$-row child centroid coordinate table (read directly by `bse.bse_jax` under `kgrid_fine` and by `bse.exciton_bands`); its hash is stamped as `@centroids_charge_md5` directly (no `zeta_q.h5` required).
-
-`bse.in`
-:   Auto-staged BSE deck (when `write_bse_deck = true`) copied from `parent_input_file` with absolute paths and `centroids_file` pointing to `tmp/centroids_frac_<N_σ>_downfold.txt`.
-
-`downfold.out`
-:   92-column production report (`RESOURCES`, pre-flight `MEMORY PLAN`, `INPUT PARAMETERS`, five `[i/5]` stages, `RESULTS` with validation recipe, `TIMING`, `WARNINGS`, `OUTPUT FILES AND INPUTS`).
-
-`tmp/zeta_q.h5`
-:   Optional streamed 1-$\bq$ transported $\zeta_{\bq\sigma}(\bG)$ when the parent carries a finished `G_flat` `zeta_q.h5`.
-
-</div>
-
-### Small ISDF tensor file {: #bundle }
-
-Written by `gw.downfold_run.run_downfold` through `SlabIO` and one consolidated rank-0 transaction (`_finalize_child_bundle`). Small root metadata items written via `SlabIO.write_attr` are HDF5 datasets; `@` marks HDF5 attributes; bracketed entries are conditional on parent presence or configuration.
-
-```tree
-isdf_tensors_<N_σ>.h5
-  @centroids_charge_md5          str          child-table index hash (always stamped)
-  [@gw_screening_diagrams]       str          inherited from parent
-  [@gw_compute_mode]             str          inherited from parent
-  lorrax_io_committed            int          = 1 once committed
-  restart_format_version         int64        = 2
-  kgrid                          int64[3]
-  n_rmu_logical                  int64        N_σ
-  coulomb_policy                 bytes        inherited from parent
-  band_window_schema             int64
-  band_window                    int64[5]     inherited
-  band_window_carrier            int64[5]
-  band_window_split              int64[2]
-  zeta_fit_windows               int64[4]     child's retained window [l0, l1, r0, r1]
-  [qp_state_source_provenance]   bytes        inherited
-  V_qmunu                        complex[N_q, N_σ, N_σ]   @V_ready, [@q_storage = "ibz"]
-  W0_qmunu                       complex[N_q, N_σ, N_σ]   @W0_ready, [@screening_diagrams], [@q_storage = "ibz"]
-  [V_qmunu_nohead]               complex[N_q, N_σ, N_σ]   optional twin
-  [W0_qmunu_nohead]              complex[N_q, N_σ, N_σ]   optional twin
-  [q_irr/]                       native Q_ibz unfold tables stamped onto V/W0/_nohead
-  [W0_lr/]                       transported dressed long-range channels (enables srlr)
-    Ft                           complex[N_q, N_L, N_σ]   Ft_L @ T_q^H
-    P                            complex[N_q, N_L, N_L]   unchanged from parent/sidecar
-    gvec                         int[N_q, N_L, 3]
-    v                            float64[N_q, N_L]
-    q_frac                       float64[N_q, 3]
-    @n_z  @sys_dim  @head_kernel  @convention  [@screening_diagrams]
-  [G0_mu_nu]                     complex[N_σ]             conj(T_0) g_0
-  enk_full                       float64[N_k, N_b]        unchanged
-  psi_parent_y                   complex[N_k_parent, N_b, n_s, N_σ]   @psi_layout = "face"
-  psi_parent_k_rows              int64[N_k_parent]
-  [vhead]                        complex
-  [whead]                        complex[n_ω]   @omega_grid, [@screening_diagrams]
-  [S_cart_head]                  complex[3, 3]
-  [S_cart_head_direct]           complex[3, 3]
-  [head_wing_L]                  complex[3, N_σ]          L_L @ T_0^H
-  [head_wing_R]                  complex[N_σ, 3]          T_0 @ R_L
-  downfold_provenance/
-    @downfold_provenance_version int64      = 4
-    @mode  @plan  @q_storage     str        overlap|cur, auto|distributed, ibz|full_bz
-    @parent_file                 str
-    @parent_mu  @mu_small  @mu_small_requested   int64
-    @downfold_rcond  @downfold_select_tol        float64
-    @window                      int64[4]   left lo, hi, right lo, hi
-    @eigen_rank_pool  @select_rank  @eigen_rank_kept   int64
-    @selection_granularity       str        orbit | point
-    @centroids_file  @centroids_charge_md5       str
-    @[parent_centroids_file  parent_centroids_md5  parent_centroids_charge_md5]   str
-    @[w0_lr_source  zeta_file]   str
-    @r19_anchor                  str
-    keep_idx                     int64[N_σ or 0]   parent rows kept (empty in overlap mode)
-    retained_rank_per_q          int64[N_q]
-    kappa_eff_per_q              float64[N_q]
-    [eps_w_W0_qmunu  eps_w_V_qmunu]   float64[N_q]   when report_residual = true
-```
-
-Not copied from the parent: `charge_zeta_identity`, `@charge_representation`, the transverse (bispinor) family, and tangential pole-model datasets. `W0_lr/` IS transported whenever present in the parent or provided via `w0_lr_file`, so `w_head_densify = srlr` works natively on downfolded bundles.
+Not copied from the parent: tangential pole models and 4-component transverse interaction blocks.
 
 ### Transported ζ {: #zeta }
 
-```tree
-zeta_q.h5
-  mf_header/                     copied from the parent zeta_q.h5
-  isdf_header/
-    centroids/r_mu_fft_idx       int[N_σ, 3]   child centroid rows
-    centroids/r_mu_crystal       float[N_σ, 3]
-    density  zeta_layout         bytes         zeta_layout = G_flat
-    vertex_mu_L                  int32
-    gvec_components  ngk  zeta_cutoff_ry       parent's
-    zeta_is_done                 bool          = true
-  zeta_q_G                       complex128[N_q(parent), N_σ, ngkmax]
-```
+If `<parent>/tmp/zeta_q.h5` is a completed `G_flat` file matching parent $\mu_L$ and the $\bq$ wedge, downfolding streams `<output_restart>/tmp/zeta_q.h5`:
 
-The run checks $\zeta_{\bq=0,\sigma}(\bG{=}0)$ against the separately transported `G0_mu_nu` and prints the parity verdict.
+| Dataset / Group | Contents |
+|---|---|
+| `mf_header/` | Copied from parent `zeta_q.h5`. |
+| `isdf_header/` | Child centroids (`centroids/r_mu_fft_idx`, `centroids/r_mu_crystal`), `zeta_layout = G_flat`, parent G-sphere (`gvec_components`, `ngk`, `zeta_cutoff_ry`), `zeta_is_done = true`. |
+| `zeta_q_G` | `(N_q_parent, N_σ, ngkmax)` complex128 projected interpolation vectors; $\zeta_{\bq=0,\sigma}(\bG=0)$ is cross-checked against `G0_mu_nu`. |
 
-## Refusals {: #refusals }
+## Common errors {: #refusals }
 
-!!! refuses
-    - An input file with no section, a section other than `[downfold]` (for example a GW `[cohsex]` deck), an unknown key, or INI syntax errors (`GATE downfold_missing_section`, `GATE downfold_wrong_section`, `GATE downfold_unknown_keys`, `GATE downfold_parse_error`).
-    - `source_restart` or `output_restart` unset; `source_restart` missing or ambiguous (`GATE downfold_source_missing`, `GATE downfold_bundle_missing`, `GATE downfold_bundle_ambiguous`); `output_restart == source_restart` (`GATE downfold_same_source_and_output`).
-    - `parent_input_file` missing on disk, or auto-discovery finding 0 or >1 `[cohsex]` decks in the parent directory (`GATE downfold_parent_input_missing`, `GATE downfold_parent_input_ambiguous`).
-    - Legacy `n_val` / `n_cond` set (`GATE downfold_retired_n_val`); conflicting or incomplete window spellings; empty or out-of-bounds `band_range` or VBM-centered BSE window (`GATE downfold_window_ambiguous`, `GATE downfold_bse_window_bounds`, `GATE downfold_window_missing`).
-    - Invalid `mode` (only `overlap` and `cur` are accepted), retired `plan = local` (`GATE downfold_plan_local`), or invalid `plan`.
-    - Invalid `mu_small` (unset under `mode = cur`, multiplier `<N>x` under `mode = cur`, `< 1`, or above the `cur` rank ceiling).
-    - `downfold_rcond` or `downfold_select_tol` outside $(0, 1)$; `downfold_tolerance_mev` outside $[1.0, 10.0]$; negative `memory_per_device_gb`.
-    - Missing `centroids_file_small` or `w0_lr_file` (`GATE downfold_centroids_file_small_missing`, `GATE downfold_w0_lr_file_missing`).
-    - Small centroid set not closed under the crystal space group when the parent is wedge-stored (`GATE downfold_small_centroids_not_orbit_closed`).
-    - Worst $\epsilon_W(\bq)$ above `residual_refuse_above` when `report_residual = true` (`GATE downfold_residual_above_limit`): the child bundle is removed.
-    - Raw-parent $k$-rows disagreeing with the authenticated WFN symmetry plan (`GATE downfold_parent_k_rows_mismatch`), or parent centroid row count mismatching $\mu_L$ (`GATE downfold_parent_centroids_count`).
+!!! warning
+    - **`mode = "overlap"` on a QP-rotated QSGW parent:** stops with an error because `WFN.h5` holds DFT orbitals while parent `psi_L` is QP-rotated; switch to `mode = "cur"`.
+    - **Window out of parent bounds:** stops if the retained window extends below the parent's stored band start (`b0_parent`) or above its stored band top, or if legacy `n_val`/`n_cond` are set.
+    - **`W0_lr` $\bq$-wedge mismatch:** stops if a `w0_lr_file` sidecar does not match the parent bundle's $\bq$ slots.
+    - **Invalid config or paths:** unknown keys, missing `output_restart`, `output_restart == source_restart`, missing/ambiguous parent deck or parent centroids, `plan = "local"`, invalid `mu_small` or tolerances outside $(0,1)$ / $[1.0, 10.0]$ meV.
+    - **Symmetry or accuracy checks:** small centroids not closed under the crystal space group on an IBZ parent, raw-parent $\bk$-row mismatch against `WFN.h5`, or worst $\epsilon_W(\bq) > \texttt{residual\_refuse\_above}$ (deletes the child bundle before exiting).

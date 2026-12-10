@@ -5,7 +5,7 @@ page: theory
 
 # Theory
 
-`bse.exciton_bands` The equations each stage evaluates.
+`bse.exciton_bands` Equations evaluated along a finite-momentum exciton path.
 {: .page-summary }
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="theory"></div>
@@ -14,331 +14,118 @@ page: theory
 
 ## <span class="n">1</span> The finite-Q BSE {: #bse-q }
 
-An exciton of momentum $\bQ$ is built from transitions that remove an electron at $\bk$ and add one at $\bk+\bQ$. The driver solves the Tamm–Dancoff problem in that basis at every point of a path.
+An exciton of center-of-mass momentum $\bQ$ pairs a hole at $\bk$ with an electron at $\bk + \bQ$. The driver solves this eigenproblem at every point of `qpath` (TDA by default, or full BSE with `full_bse = true`).
 {: .intro }
 
-### <span class="n">1.1</span> The Q path {: #path }
+### <span class="n">1.1</span> Path and TDA Hamiltonian {: #path }
 
-`fh_interp.generate_kpath_from_qe_segments`
-{: .in-code }
-
-The input file's `K_POINTS` block lists corners $\bQ_0,\dots,\bQ_m$ in crystal coordinates, each with a count $n_i$. Segment $i$ runs from $\bQ_i$ to $\bQ_{i+1}$ and takes the count on the line of the corner where it starts, as in Quantum ESPRESSO's `crystal_b`, raised to the floor `--q-per-segment`:
+<span id="ham"></span><span id="kernels"></span>Each segment from corner $\bQ_i$ to $\bQ_{i+1}$ uses $n_i = \max(n_i^{\mathrm{deck}}, n_{\mathrm{floor}})$ uniform steps ($\bQ_{i,t} = (1 - t/n_i)\bQ_i + (t/n_i)\bQ_{i+1}$, $t=1\dots n_i$), tracked by cumulative Cartesian path length $s$ (bohr⁻¹). In the pair basis $|cv\bk\rangle = |v\bk,\,c\,\bk+\bQ\rangle$, the TDA Hamiltonian is
 
 $$
-\bQ_{i,t} = \Big(1-\frac{t}{n_i}\Big)\bQ_i + \frac{t}{n_i}\,\bQ_{i+1}, \qquad t = 1,\dots,n_i, \qquad n_i \leftarrow \max(n_i,\, n_\mathrm{floor}) \tag{1.1}
+\langle cv\bk|H_\bQ|c'v'\bk'\rangle = \big(E^{\mathrm{QP}}_{c\,\bk+\bQ}-E^{\mathrm{QP}}_{v\bk}\big)\,\delta_{cc'}\delta_{vv'}\delta_{\bk\bk'} + \langle cv\bk|V_\bQ - W|c'v'\bk'\rangle \tag{1.1}
 $$
 
-The path starts at $\bQ_0$, and the count on the last corner's line is unused. The path coordinate is the cumulative Cartesian length, in bohr⁻¹.
-
-### <span class="n">1.2</span> Pair basis and Hamiltonian {: #ham }
-
-`bse.exciton_bands`
-{: .in-code }
-
-The pair state $|cv\bk\rangle$ holds a hole in valence band $v$ at $\bk$ and an electron in conduction band $c$ at $\bk+\bQ$; the electron leg carries the shift. An exciton is $|S\bQ\rangle = \sum_{cv\bk} A^{S\bQ}_{cv\bk}\,|cv\bk\rangle$, and in the Tamm–Dancoff approximation:
-
-$$
-\langle cv\bk|H_\bQ|c'v'\bk'\rangle = \big(E^{\mathrm{QP}}_{c\,\bk+\bQ}-E^{\mathrm{QP}}_{v\bk}\big)\,\delta_{cc'}\delta_{vv'}\delta_{\bk\bk'} + \langle cv\bk|V_\bQ - W|c'v'\bk'\rangle, \qquad H_\bQ A^{S\bQ} = \Omega_S(\bQ)\,A^{S\bQ} \tag{1.2}
-$$
-
-$v$ runs over the `number_val_bands_fine` highest occupied bands and $c$ over the `number_cond_bands_fine` lowest empty ones, on the $N_k$ points of the $\bk$ grid of the GW run's ISDF tensor file. At $\bQ = 0$ this is the optical TDA Hamiltonian of the [`bse`](../bse/theory.md) driver. With `full_bse = true` the driver solves the full problem of §1.4 instead.
-
-### <span class="n">1.3</span> Exchange and direct kernels at Q {: #kernels }
-
-Both kernels are contracted on the ISDF points $\br_\mu$. The exchange pairs the two transition densities through the bare Coulomb at $\bQ$. The direct term pairs electron with electron and hole with hole through the static screened interaction:
+with ISDF matrix elements
 
 $$
 \begin{aligned}
 \langle cv\bk|V_\bQ|c'v'\bk'\rangle &= \frac{w_x}{N_k}\sum_{\mu\nu}\psi^*_{c\,\bk+\bQ}(\br_\mu)\psi_{v\bk}(\br_\mu)\,V_\bQ(\mu,\nu)\,\psi_{c'\,\bk'+\bQ}(\br_\nu)\psi^*_{v'\bk'}(\br_\nu),\\
-\langle cv\bk|W|c'v'\bk'\rangle &= \frac{1}{N_k}\sum_{\mu\nu}\psi^*_{c\,\bk+\bQ}(\br_\mu)\psi_{c'\,\bk'+\bQ}(\br_\mu)\,W_{\bk-\bk'}(\mu,\nu;0)\,\psi_{v\bk}(\br_\nu)\psi^*_{v'\bk'}(\br_\nu).
-\end{aligned} \tag{1.3}
+\langle cv\bk|W|c'v'\bk'\rangle &= \frac{1}{N_k}\sum_{\mu\nu}\psi^*_{c\,\bk+\bQ}(\br_\mu)\psi_{c'\,\bk'+\bQ}(\br_\mu)\,W_{\bk-\bk'}(\mu,\nu;0)\,\psi_{v\bk}(\br_\nu)\psi^*_{v'\bk'}(\br_\nu)
+\end{aligned} \tag{1.2}
 $$
 
-The electron pair carries momentum $(\bk+\bQ)-(\bk'+\bQ) = \bk-\bk'$, the same as the hole pair. So $W$ is needed only at grid momenta, exactly as at $\bQ=0$, while the exchange needs $V_\bQ$ at the off-grid $\bQ$ (§3). The exchange weight is $w_x = 2$ for a spin-restricted scalar run (singlet), $w_x = 1$ for spinors and $w_x = 0$ for `spin_triplet`. `local_fields` is not accepted.
+Because $(\bk + \bQ) - (\bk' + \bQ) = \bk - \bk'$, the direct kernel $W$ depends only on grid momenta exactly as at $\bQ = 0$, whereas the exchange needs $V_\bQ$ at arbitrary off-grid $\bQ$. Exchange weights are $w_x = 2$ (scalar singlet), $1$ (spinor), and $0$ (triplet).
 
-### <span class="n">1.4</span> The full BSE at Q {: #full }
+### <span class="n">1.2</span> Full BSE at finite Q {: #full }
 
-`bse_nontda.solve_bse_nontda_sharded`
-{: .in-code }
-
-With `full_bse = true` an excitation of momentum $\bQ$ couples to the de-excitations of momentum $-\bQ$, whose pair state holds the electron at $\bk$ and the hole at $\bk+\bQ$:
+With `full_bse = true`, excitations at $+\bQ$ couple to de-excitations at $-\bQ$ (electron at $\bk$, hole at $\bk+\bQ$):
 
 $$
-\begin{pmatrix} A(\bQ) & B(\bQ) \\ -B(\bQ)^\dagger & -\overline{A(-\bQ)} \end{pmatrix}\begin{pmatrix} X^S \\ Y^S \end{pmatrix} = \Omega_S(\bQ) \begin{pmatrix} X^S \\ Y^S \end{pmatrix} \tag{1.4}
+\begin{pmatrix} A(\bQ) & B(\bQ) \\ -B(\bQ)^\dagger & -\overline{A(-\bQ)} \end{pmatrix}\begin{pmatrix} X^S \\ Y^S \end{pmatrix} = \Omega_S(\bQ) \begin{pmatrix} X^S \\ Y^S \end{pmatrix} \tag{1.3}
 $$
 
-$A(\bQ)$ is $H_\bQ$ of Eq. (1.2), and $B(\bQ)$ is the same exchange and direct kernel between an excitation and a de-excitation. At $\bQ = 0$ this is Eq. (2.3) of the [`bse`](../bse/theory.md) driver. At finite $\bQ$, $B \ne B^T$ and the roots do not come in $\pm\Omega$ pairs: the spectrum is $\{\Omega_S(\bQ)\} \cup \{-\Omega_S(-\bQ)\}$, and the driver returns the lowest roots of the first set. The solve needs the stability matrix, the same blocks without the two minus signs, to be positive definite (`full_bse_instability`).
-
-The lower-right block needs the valence states at $\bk+\bQ$. The H-transform of §2 returns them with the conduction states, so its window must hold the BSE valence bands. `full_bse_solver = davidson`, the default, is a structure-preserving block Davidson on pair vectors $(X, Y)$. One application of the stability matrix is two calls of the compiled product of §5.1. `full_bse_solver = dense` assembles the four blocks and is the reference, for at most 4096 transitions at each $\bQ$.
+For $\bQ \ne 0$, $B \ne B^T$ and the spectrum is $\{\Omega_S(\bQ)\} \cup \{-\Omega_S(-\bQ)\}$; the solver returns the lowest roots of the $+\bQ$ branch provided the stability matrix is positive definite (`full_bse_instability`). Valence states at $\bk+\bQ$ come from the same H-transform pass as conduction states.
 
 ## <span class="n">2</span> Conduction states at k + Q {: #bands }
 
-The conduction leg is needed at $N_k \times N_Q$ points that are not on the DFT grid. They come from one H-transform of the GW run's states; no shifted DFT calculation is run.
-{: .intro }
+### <span class="n">2.1</span> H-transform, exact on-grid bypass, and QP energies {: #bands-ht }
 
-### <span class="n">2.1</span> H-transform at the shifted points {: #bands-ht }
-
-`bse_setup.compute_wfns_fi`
-{: .in-code }
-
-The whole-state Galerkin basis $B_\alpha$ and the smoothed Hamiltonian $f(H)$ are built once on the coarse grid, as in the [htransform](../../utilities/htransform.md#how) utility. At each point of the list $\{\bk+\bQ\}$, $f(H)$ is Fourier-interpolated and diagonalized, and the state at a centroid follows from its coefficients:
+<span id="bands-window"></span><span id="bands-qp"></span><span id="bands-gate"></span>Conduction states at shifted points $\{\bk+\bQ\}$ come from one in-memory H-transform ([htransform](../../utilities/htransform.md#how)):
 
 $$
 f(H)_{\bk+\bQ} = \sum_\bR e^{-2\pi i(\bk+\bQ)\cdot\bR} f(H)_\bR, \qquad \psi_{c\,\bk+\bQ}(\br_\mu) = \sum_\alpha c_c(\bk+\bQ)[\alpha]\,B_\alpha(\br_\mu) \tag{2.1}
 $$
 
-The eigenvalues give $E_{c\,\bk+\bQ}$ through the inverse of $f$. The basis is fitted in memory on every run; `galerkin_dft.h5` is neither read nor written.
+built over `[gw] nval`/`ncond` with $n_{\mathrm{guard}} = n_{\mathrm{cond}}^{\mathrm{gw}} - n_c$ conduction guard bands above the BSE window ($\ge 4$ recommended to suppress edge ringing). When every path $\bQ$ lies on the BSE $\bk$-grid within $10^{-8}$, LORRAX automatically bypasses the H-transform and obtains $\psi_{c,\bk+\bQ}$ by exact torus permutation of the stored grid states.
 
-### <span class="n">2.2</span> Window and guard bands {: #bands-window }
-
-`bse_setup.resolve_conduction_window`
-{: .in-code }
-
-$f(H)$ is built over the input file's full window, $[n_\mathrm{elec}-n_\mathrm{val},\, n_\mathrm{elec}+n_\mathrm{cond})$ with the input file's `nval` and `ncond`, and the BSE conduction bands are returned from its interior. With $n_c$ = `number_cond_bands_fine` the number of conduction guard bands above them is:
-
-$$
-n_\mathrm{guard} = n_\mathrm{cond} - n_c \tag{2.2}
-$$
-
-Fewer than four guards let the window edge ring off the grid, and more than 16 widen the basis without benefit. Both only warn. A negative $n_\mathrm{guard}$ stops the run. A narrow conduction-only window makes the interpolated states ring by 100–1000 meV.
-
-### <span class="n">2.3</span> Quasiparticle energies {: #bands-qp }
-
-`bse_window.apply_eqp_to_bse_window`
-{: .in-code }
-
-Without `eqp_corrections` the energies are the mean-field $E_{n\bk}$ of the ISDF tensor file and $E^{\mathrm{QP}} = E$ in (1.2). With `eqp_corrections = eqp1.dat` the wedge corrections are unfolded by symmetry and applied to both legs: the stored valence and conduction energies, re-sliced on the corrected spectrum, and the energies $f(H)$ is built from, so $E^{\mathrm{QP}}_{c\,\bk+\bQ}$ is an interpolated QP band. Off-diagonal QP mixing is not represented. A full QP exciton band structure needs an ISDF tensor file built from `WFN_qp.h5`.
-
-### <span class="n">2.4</span> The check at Γ {: #bands-gate }
-
-`gate_htransform_vs_stored`
-{: .in-code }
-
-At the first path point on $\Gamma$, $\bk+\bQ$ is a grid point and the interpolated conduction states must reproduce the stored ones. The driver compares the energies, order-matched, and the smallest singular value $s_\mathrm{min}$ of the conduction-subspace overlap $\langle\psi^{\mathrm{ht}}_{c\bk}|\psi^{\mathrm{stored}}_{c'\bk}\rangle$ at each $\bk$:
-
-$$
-\max|\Delta E_{c\bk}| < 0.05\ \mathrm{Ry}, \qquad s_\mathrm{min} > 0.5 \tag{2.3}
-$$
-
-A violation stops the run with a message (`GATE exb_htransform_on_grid`). An energy error above 20 meV warns. Agreement on the grid is not evidence of accuracy between grid points.
+With `eqp_corrections = "eqp1.dat"`, unfolded diagonal QP energies replace mean-field energies on both holes at $\bk$ and $f(H)$, yielding interpolated $E^{\mathrm{QP}}_{c,\bk+\bQ}$ (full off-diagonal QSGW mixing requires a GW bundle built from `WFN_qp.h5`). At the first $\Gamma$ path point, interpolated states are verified against stored states ($\max|\Delta E_{c\bk}| < 0.05$ Ry, subspace $s_{\min} > 0.5$; warns above 20 meV).
 
 ## <span class="n">3</span> Exchange at Q {: #exchange }
 
-The exchange is the one kernel that needs an interaction at a momentum the GW run never computed. `--vq-mode` selects how $V_\bQ(\mu,\nu)$ is obtained.
-{: .intro }
+### <span class="n">3.1</span> Long-range G = 0 term and routes {: #ex-g0 }
 
-### <span class="n">3.1</span> The tile at Q and the G = 0 term {: #ex-g0 }
-
-`bse.exchange_path.exchange_tiles`
-{: .in-code }
-
-The exchange tile is the bare Coulomb in the ζ basis at the exciton momentum. At finite $\bQ$ the $\bG = 0$ term of $v(\bQ+\bG)$ is kept (BerkeleyGW's `energy_loss` convention); at $\Gamma$ the optical $\bq = 0$ tile is used, whose $\bG=0$ term is replaced by the cell-averaged head:
+<span id="ex-routes"></span>At finite $\bQ$, the $\bG = 0$ term of $v(\bQ+\bG)$ is retained (BerkeleyGW's `energy_loss` convention), giving the non-analytic longitudinal–transverse splitting as $\bQ \to 0$. At $\Gamma$, the optical $\bq = 0$ tile with its cell-averaged head is used instead:
 
 $$
-V_\bQ(\mu,\nu) = \sum_\bG \zeta^*_{\bQ\mu}(\bG)\,v(\bQ+\bG)\,\zeta_{\bQ\nu}(\bG), \qquad V_{\Gamma}(\mu,\nu) = V_{\bq=0}(\mu,\nu) + \frac{v^{\mathrm{head}}}{\Omega}\,g_0^*(\mu)\,g_0(\nu) \tag{3.1}
+V_\bQ(\mu,\nu) = \frac{1}{\Omega_{\mathrm{cell}}}\sum_\bG \zeta^*_{\bQ\mu}(\bG)\,v(\bQ+\bG)\,\zeta_{\bQ\nu}(\bG), \qquad V_{\Gamma}(\mu,\nu) = V_{\bq=0}(\mu,\nu) + \frac{v^{\mathrm{head}}}{\Omega_{\mathrm{cell}}}\,g_0^*(\mu)\,g_0(\nu) \tag{3.1}
 $$
 
-$g_0(\mu)$ is the $\bG=0$ component of $\zeta_{\bq=0,\mu}$. The kept $\bG=0$ term is the non-analytic long-range exchange, so the longitudinal branch need not join $\Omega_S(\Gamma)$ as $\bQ\to0$ ([q → 0 head](../../theory/q0-head.md)). Every tile is Hermitized, $\tfrac12(V+V^\dagger)$. In code the pair density $\psi^*_{c\,\bk+\bQ}\psi_{v\bk}$ meets the stored tile labelled $\bq = \mathrm{wrap}(+\bQ)$.
+Each tile is Hermitized and indexed at $\bq = \mathrm{wrap}(+\bQ)$.
 
-### <span class="n">3.2</span> Exchange routes {: #ex-routes }
+| `--vq-mode` | Method | Scope |
+|---|---|---|
+| `interp` | Tikhonov-filtered Gaussian split: real-space stencil for $V^{\mathrm{SR}}$ + per-$|G_z|$ polynomial form-factor model for $v^{\mathrm{LR}}(\mathbf{K}) = v(\mathbf{K})e^{-K^2/4\alpha^2}$ (`--alpha`, `--eps-tik`). | 2D slabs, with full-BZ or IBZ `zeta_q.h5` (paired with IBZ `V_qmunu`). |
+| `refit` | Fresh per-$\bQ$ ISDF solve $\zeta'_\bQ = Z_\bQ C_\bQ^\dagger(C_\bQ C_\bQ^\dagger)^{-1}$ from H-transform states, contracted with the GW Coulomb kernel. | Any dimension (3D or 2D). |
+| `ongrid` | Stored coarse tile $V_{\mathrm{wrap}(+\bQ)}$ with no interpolation or refit. | Path $\bQ$ on the coarse exchange grid. |
 
-`bse.vq_interp`
-{: .in-code }
+### <span class="n">3.2</span> Refit certification and mini-BZ head {: #ex-cert }
 
-| Route | $V_\bQ$ from | Scope | Cost per $\bQ$ | Certified by |
-|---|---|---|---|---|
-| interp | short-range stencil + long-range model of the coarse tiles | slab only, with the full-BZ `zeta_q.h5` | one dispatch | — |
-| refit | a new ζ fit at $\bQ$ from the H-transform states | any dimension | one ζ solve | stored tiles and on-grid eigenvalues (§3.3) |
-| ongrid | the stored tile | $\bQ$ on the exchange-tile grid | none | exact |
+<span id="ex-head"></span>Before writing results under `refit`, LORRAX checks on-grid path tiles against stored tiles ($\lVert V^{\mathrm{refit}}_\bq - V_\bq\rVert / \lVert V_\bq\rVert \le 5\times 10^{-2}$ for `--refit-window zeta`) and re-solves every finite on-grid path point with the stored tile, requiring $\max_S|\Omega^{\mathrm{refit}}_S(\bQ) - \Omega^{\mathrm{stored}}_S(\bQ)| \le 0.01$ meV (`reference`) or $1.0$ meV (`visualization`). Any violation stops the run before writing files.
 
-=== "interp"
-    **Closed-form interpolant** <span class="status production">Production</span>
-
-    The default, for slabs. Each coarse tile is Tikhonov-filtered and split by a Gaussian into short- and long-range parts. The short-range tiles are interpolated by a truncated real-space stencil; the long-range form factors are fitted once by a polynomial per $|G_z|$ channel and evaluated at any $\bQ$.
-
-    $$
-    V_\bQ = \sum_j w_j(\bQ)\,V^{\mathrm{SR}}(\bq_j) + \bar A A^{T}, \qquad A_\mu(\bG) = e^{-2\pi i(\bQ+\bG)\cdot\mathbf{s}_\mu} M_\mu(\bQ+\bG)\sqrt{v^{\mathrm{LR}}(\bQ+\bG)}, \qquad v^{\mathrm{LR}}(\mathbf K) = v(\mathbf K)\,e^{-K^2/4\alpha^2} \tag{3.2}
-    $$
-
-    Stencil
-    :   $w_j(\bQ) = e^{-2\pi i\bQ\cdot\bR}\,\mathrm{pinv}\big(e^{-2\pi i\bq_j\cdot\bR}\big)$, $\mathbf{s}_\mu$ the centroid in crystal coordinates
-
-    Controls
-    :   `--alpha` ($\alpha$, 0.30 bohr⁻¹), `--eps-tik` ($10^{-4}$)
-
-    ```ini
-    --vq-mode interp
-    ```
-
-=== "refit"
-    **Per-Q ISDF refit** <span class="status production">Production</span>
-
-    The bulk route. At each $\bQ$ the ζ fit is repeated from the pair densities of the H-transform states, with the same solve and `zeta_rcond` the GW run recorded, and contracted with the GW run's own Coulomb kernel, $\bG = 0$ included.
-
-    $$
-    \zeta'_\bQ = Z_\bQ C_\bQ^{\dagger}\big(C_\bQ C_\bQ^{\dagger}\big)^{-1}, \qquad V_\bQ(\mu,\nu) = \sum_\bG \zeta'^{\,*}_{\bQ\mu}(\bG)\,v(\bQ+\bG)\,\zeta'_{\bQ\nu}(\bG) \tag{3.2}
-    $$
-
-    Window
-    :   `--refit-window zeta` (the GW ζ-fit window) or `bse` (the input file's window), plus `--refit-guard-bands` (4)
-
-    ```ini
-    --vq-mode refit
-    ```
-
-=== "ongrid"
-    **Stored tiles** <span class="status supported">Supported</span>
-
-    No model and no ζ: the tile the GW run stored at the grid momentum. Exact, but every path point must lie on the exchange-tile grid, so the path floor must be lifted with `--q-per-segment 1`.
-
-    $$
-    V_\bQ(\mu,\nu) = V_{\mathrm{wrap}(+\bQ)}(\mu,\nu), \qquad \bQ \in \text{grid} \tag{3.2}
-    $$
-
-    ```ini
-    --vq-mode ongrid --q-per-segment 1
-    ```
-
-### <span class="n">3.3</span> Certifying the refit {: #ex-cert }
-
-`vq_interp.refit_ongrid_null`, `bse.exciton_bands._certify_refit_against_stored`
-{: .in-code }
-
-Before any off-grid tile is used, the refit is run at grid momenta and compared with the stored tiles. The momenta are every distinct grid tile the path passes through, $\Gamma$ and the three tiles farthest from it. After the scan, every finite path point on the grid is solved a second time with the stored tile, and the two level sets are compared:
+Under `interp` with `head_minibz_average = true`, the singular point value $v(\bQ+\bG^*)$ is removed from $V_\bQ$ and replaced by a rank-3 mini-BZ average built from exact `dipole.h5` matrix elements and the cell moment $M_{ab}(\bQ)$:
 
 $$
-\frac{\lVert V^{\mathrm{refit}}_\bq - V_\bq\rVert}{\lVert V_\bq\rVert} \le 5\times10^{-2}, \qquad \max_S\big|\Omega^{\mathrm{refit}}_S(\bQ) - \Omega^{\mathrm{stored}}_S(\bQ)\big| \le 0.01\ \mathrm{meV}\ \ (1.0\ \mathrm{meV}) \tag{3.3}
+K^{\mathrm{head}}_{cv\bk,\,c'v'\bk'} = \frac{w_x}{N_k}\, d^{a*}_{cv\bk}\,M_{ab}(\bQ)\,d^{b}_{c'v'\bk'} \tag{3.2}
 $$
 
-The tile check applies only under `--refit-window zeta`, where ζ′ is the GW run's ζ. Under `--refit-window bse` the eigenvalue check is the only one, and a path with no finite grid point stops the run. The tolerance is 0.01 meV (`--cert-grade reference`) or 1.0 meV (`visualization`). Either failure stops the run before anything is written.
+## <span class="n">4</span> Screened interaction W {: #screening }
 
-The comparison rows are solved to a residual of the smaller of `davidson_tol_mev` and one tenth of the grade's tolerance. A row that does not reach it stops the run (`GATE refit_cert_solver_accuracy`).
+<span id="w-grid"></span><span id="w-srlr"></span><span id="w-coarse"></span>On the native GW grid, $W_\bR = \mathrm{IFFT}_{\bq\to\bR}[W_\bq + \frac{w^{\mathrm{head}}}{\Omega_{\mathrm{cell}}}g_0^* g_0]$ is computed once and reused for the entire $\bQ$ scan.
 
-### <span class="n">3.4</span> Mini-BZ head average {: #ex-head }
+### <span class="n">4.1</span> Fine-grid and sub-grid densification {: #w-fine }
 
-`vq_interp.minibz_head_vlr`
-{: .in-code }
-
-On the `interp` route the head of $V_\bQ$, the point value $v(\bQ+\bG^*)$ at the slot nearest $\bQ$, can be replaced by its cell average over the mini-BZ around $\bQ$. The $\bG^*$ column is then dropped from the tile and the head enters as a rank-three term built from the velocity dipoles $d^a_{cv\bk}$ of `dipole.h5` and the cell moment $M_{ab}(\bQ)$:
+Under `kgrid_fine` (or `--w-coarse-grid` / `[bse] qgrid`, which decimates $W$ to a sub-grid before densifying back), `srlr` builds $W_\bR^{\mathrm{fi}}$ **directly in real space** (using the unitary IFFT) from `W0_lr` ([Short- and long-range W](../../theory/w-range-splitting.md)):
 
 $$
-K^{\mathrm{head}}_{cv\bk,\,c'v'\bk'} = \frac{w_x}{N_k}\, d^{a*}_{cv\bk}\,M_{ab}(\bQ)\,d^{b}_{c'v'\bk'} \tag{3.4}
+W_{\bR}^{\mathrm{fi}}(\mu,\nu) = \big[W^{\mathrm{SR}}\big]_{\bR}^{\mathrm{fi}}(\mu,\nu) + \mathrm{IFFT}_{\bq_{\mathrm{fi}}\to\bR}\!\big[w(|\bq_{\mathrm{fi}}|)\,W^{\mathrm{LR}}_{\bq_{\mathrm{fi}}}(\mu,\nu)\big] + \frac{h_{\mathrm{fi}}}{\Omega_{\mathrm{cell}}\sqrt{N_{k,\mathrm{fi}}}}\, g_0^*(\mu)\, g_0(\nu) \tag{4.1}
 $$
 
-It is switched on by the input key `head_minibz_average`. The dipoles are exact matrix elements, not ISDF-reconstructed, so a run with the head average is not bit-comparable to one without it.
+eliminating the fine $\mathrm{FFT}\to\mathrm{IFFT}$ round-trip and allocating real `float64` when $\max|\mathrm{Im}|/\max|\mathrm{Re}| < 10^{-10}$. Downfolded bundles containing transported `W0_lr` work natively. Exchange tiles remain on the coarse GW grid, so `ongrid` and refit certification refer to the coarse grid.
 
-## <span class="n">4</span> The screened interaction {: #screening }
+## <span class="n">5</span> Path solver {: #solver }
 
-$W$ enters only at grid momenta, so on the native grid nothing is interpolated. Where $W$ is moved to a finer grid, its short-range and long-range parts are treated separately.
-{: .intro }
+<span id="solve-matvec"></span><span id="solve-path"></span><span id="solve-out"></span>Each $\bQ$ applies the matrix-free BSE product of [`bse.bse_jax`](../bse/theory.md#hx) with $\psi_{c,\bk+\bQ}$ and $V_\bQ$, using one compiled block Davidson solver across all path points:
 
-### <span class="n">4.1</span> W on the grid {: #w-grid }
+- **$\bQ$-star deduplication:** When centroids are orbit-closed under crystal symmetry, only unique star representatives on the path are solved; symmetry-equivalent path rows inherit those exact eigenvalues.
+- **Warm starting:** Along smooth segments in TDA Davidson, converged eigenvectors from $\bQ_{i-1}$ are transported onto $\bQ_i$ via the unitary polar projection of conduction Bloch overlaps $\langle\psi_{c',\bk+\bQ_i}|\psi_{c,\bk+\bQ_{i-1}}\rangle$, reducing iteration counts with identical residual tolerance.
 
-`bse_loading.load_bse_data_from_restart_sharded`
-{: .in-code }
-
-The loader reads the static $W_\bq(\mu,\nu;0)$ of the ISDF tensor file and adds the cell-averaged head at $\bq=0$. The driver transforms it to real space once; $W_\bR$ is a constant of the whole $\bQ$ scan:
-
-$$
-W_{\bq=0}(\mu,\nu;0) \leftarrow W_{\bq=0}(\mu,\nu;0) + \frac{w^{\mathrm{head}}}{\Omega}\,g_0^*(\mu)\,g_0(\nu), \qquad W_\bR(\mu,\nu) = \mathrm{IFFT}_{\bq\to\bR}\,W_\bq(\mu,\nu;0) \tag{4.1}
-$$
-
-### <span class="n">4.2</span> Short-range and long-range parts {: #w-srlr }
-
-Near $\Gamma$ the screened head diverges as $v/\varepsilon$ ($1/q^2$ in bulk) and the slab kernel is non-analytic in $|\bq_\parallel|$. A band-limited interpolant reproduces neither. $W$ is therefore split into a smooth short-range part, which is interpolated, and a long-range part, which is evaluated analytically at every target $\bq$:
-
-$$
-W_\bq(\mu,\nu;0) = W^{\mathrm{SR}}_\bq(\mu,\nu) + W^{\mathrm{LR}}_\bq(\mu,\nu) \tag{4.2}
-$$
-
-On the native grid of §4.1, $W^{\mathrm{LR}}$ is just the injected $\Gamma$ head and no split is applied. The split acts in the two densification routes below, and its theory is on [Short- and long-range W](../../theory/w-range-splitting.md).
-
-### <span class="n">4.3</span> Coarse W with `--w-coarse-grid` {: #w-coarse }
-
-`bse_densify._srlr_terms`
-{: .in-code }
-
-`--w-coarse-grid` samples the native $W$ on a sub-grid that divides the BSE grid and interpolates it back, to test a cheap coarse $W$ against a fine exciton grid. It uses the `srlr` model of the `kgrid_fine` route (4.4). The long-range model $\mathrm{LR}_m$ is fitted on the sub-grid from the file's `W0_lr`, decimated to it, and subtracted from every sub-grid tile. The remainder is zero-padded in $\bR$ (the trigonometric interpolant $T$), and the model is added back at every fine $\bq \neq 0$:
-
-$$
-W^{\mathrm{fine}}_\bq = T\big[W - w\,\mathrm{LR}_m\big]_\bq + w(|\bq|)\,\mathrm{LR}_m(\bq) \tag{4.3}
-$$
-
-$\Gamma$ lies on both grids and keeps the exact head $w^{\mathrm{head}}$ of the file. On equal grids the native $W$ is used unchanged. A downfolded ISDF tensor file carrying transported `W0_lr` matching $N_{\mu_S}$ works natively; one without `W0_lr` stops the run (`GATE srlr_downfold`).
-
-### <span class="n">4.4</span> Fine BSE grid with `kgrid_fine` {: #w-fine }
-
-`bse_densify._interpolate_bse_data_to_grid`
-{: .in-code }
-
-With the input key `kgrid_fine` the loader moves the whole problem to the finer grid before the driver starts: states and energies by H-transform, $W$ by the `srlr` model of 4.3 (`w_head_densify = srlr`, the only model), which subtracts a fitted long-range model $\mathrm{LR}_m$ with window $w(|\bq|)$ from every coarse tile and adds it back at every fine $\bq$:
-
-$$
-W_{\bq_f} = T\big[W - w\,\mathrm{LR}_m\big]_{\bq_f} + w\,\mathrm{LR}_m(\bq_f) \tag{4.4}
-$$
-
-The exchange tiles stay on the coarse grid of the ISDF tensor file, so `ongrid` and the refit certificates use the coarse grid. The densification is described on the [`bse`](../bse/theory.md) Theory page (Fig. B4) and derived on [Short- and long-range W](../../theory/w-range-splitting.md).
-
-## <span class="n">5</span> Solver and output {: #solver }
-
-Every path point is one eigenproblem, Tamm–Dancoff by default. The driver solves all of them with one compiled solver and writes eigenvalues only.
-{: .intro }
-
-### <span class="n">5.1</span> The matrix-free product {: #solve-matvec }
-
-`bse_stack_matvec.build_bse_stack_matvec`
-{: .in-code }
-
-$H_\bQ$ is never stored. The product with a trial vector $X_{cv\bk}$ is the production BSE matvec of Fig. B2, with $\psi_{c\,\bk+\bQ}$ in every conduction slot and $V_\bQ$ in place of $V_{\bq=0}$:
-
-$$
-(H_\bQ X)_{cv\bk} = \big(E^{\mathrm{QP}}_{c\,\bk+\bQ}-E^{\mathrm{QP}}_{v\bk}\big)X_{cv\bk} + (V_\bQ X)_{cv\bk} - (W X)_{cv\bk} \tag{5.1}
-$$
-
-The exchange goes through the transition density $\rho(\br_\mu)$ and $V_\bQ$; the direct term is a $\bk$-convolution, $\mathrm{IFFT}_{\bk\to\bR}$, a pointwise product with $W_\bR(\mu,\nu)$ and $\mathrm{FFT}_{\bR\to\bk}$, with a $1/\sqrt{N_k}$ on each transform.
-
-### <span class="n">5.2</span> The solver over the path {: #solve-path }
-
-`build_path_solver_davidson`
-{: .in-code }
-
-For each $\bQ$ the pair amplitude $\psi^*_{c\,\bk+\bQ}(\br_\mu)\psi_{v\bk}(\br_\mu)$ is formed once, and the block Davidson of the [`bse`](../bse/theory.md) driver, with the exact diagonal preconditioner, returns the lowest `number_eigenvalues` roots:
-
-$$
-H_\bQ A^{S\bQ} = \Omega_S(\bQ)\,A^{S\bQ}, \qquad S = 1,\dots,n_\mathrm{eig} \tag{5.2}
-$$
-
-The solver is planned once and applied at every $\bQ$ with that point's operands, so one compile serves the path and the certification rows. It stops when every root's residual is below `davidson_tol_mev`. A $\bQ$ that reaches `solver_max_iter` first stops the run before anything is written. With `full_bse = true` the dense solve or the structure-preserving Davidson of §1.4 takes its place.
-
-### <span class="n">5.3</span> Output {: #solve-out }
-
-The levels are converted from Ry to eV and written by rank 0 to `<prefix>.dat`, one row per $\bQ$, with the window, grid, route, certification and conventions in the header ([Files](files.md)). `<prefix>.png` plots the path bands, and `<prefix>_continuum.dat` holds the independent-particle quasiparticle continuum before the W-head kernel shift. No eigenvectors and no spectrum are written.
+Every $\bQ$ must converge below `davidson_tol_mev` before rank 0 writes `<prefix>.dat`, `<prefix>_continuum.dat`, and `<prefix>.png`.
 
 ## Notation {: #notation }
 
 | Symbol | Meaning |
 |---|---|
-| $\bQ$, $\bQ_i$, $n_i$ | exciton momentum; path corners; points per segment |
-| $\lvert cv\bk\rangle$ | hole in $v$ at $\bk$, electron in $c$ at $\bk+\bQ$ |
-| $A^{S\bQ}$, $\Omega_S(\bQ)$ | exciton amplitudes and energies |
-| $E_{n\bk}$, $E^{\mathrm{QP}}_{n\bk}$ | mean-field and quasiparticle energies |
-| $N_k$, $N_\mu$, $\br_\mu$ | grid size; ISDF point count; the points |
-| $\zeta_{\bq\mu}(\bG)$, $\zeta'_{\bQ\mu}$ | interpolation vectors; refitted at $\bQ$ |
-| $V_\bQ(\mu,\nu)$, $v$ | bare exchange tile at $\bQ$; Coulomb kernel |
-| $W_\bq(\mu,\nu;0)$, $W_\bR$ | static screened interaction; in real space |
-| $W^{\mathrm{SR}}$, $W^{\mathrm{LR}}$ | short- and long-range parts of $W$ |
-| $v^{\mathrm{head}}$, $w^{\mathrm{head}}$, $g_0$ | Coulomb and screened heads; $\bG=0$ component of $\zeta_{\bq=0}$ |
-| $B_\alpha$, $f(H)$ | Galerkin basis; smoothed Hamiltonian of the H-transform |
-| $w_x$ | exchange weight, 2 scalar, 1 spinor |
-| $\alpha$, $v^{\mathrm{LR}}$ | Gaussian split width; long-range Coulomb |
-| $d^a_{cv\bk}$, $M_{ab}(\bQ)$ | velocity dipoles; mini-BZ cell moment |
-| $T$, $\mathrm{LR}_m$, $w(\lvert\bq\rvert)$ | trigonometric interpolant; fitted long-range model; its window |
+| $\bQ$, $|cv\bk\rangle$ | Exciton momentum; hole in $v$ at $\bk$, electron in $c$ at $\bk+\bQ$ |
+| $A(\bQ)$, $B(\bQ)$, $\Omega_S(\bQ)$ | Resonant/coupling blocks and finite-$\bQ$ exciton dispersion |
+| $V_\bQ$, $W_\bR$, $W^{\mathrm{SR}}$, $W^{\mathrm{LR}}$ | Finite-$\bQ$ bare exchange, real-space static $W$, short-/long-range split |
+| $B_\alpha$, $f(H)$, $\zeta'_\bQ$ | H-transform Galerkin basis, smoothed Hamiltonian, refitted ISDF vectors |
+| $d^a_{cv\bk}$, $M_{ab}(\bQ)$ | Velocity dipoles and mini-BZ cell moment |
 
 ## References {: #refs }
 
 1. M. Rohlfing and S. G. Louie, Phys. Rev. B 62, 4927 (2000).
 2. M. Gatti and F. Sottile, Phys. Rev. B 88, 155113 (2013).
-3. D. Y. Qiu, T. Cao and S. G. Louie, Phys. Rev. Lett. 115, 176801 (2015).
+3. D. Y. Qiu, T. Cao, and S. G. Louie, Phys. Rev. Lett. 115, 176801 (2015).
 4. A. Baldereschi and E. Tosatti, Phys. Rev. B 17, 4710 (1978).
 5. J. Deslippe et al., Comput. Phys. Commun. 183, 1269 (2012).
 6. J. Lu and L. Ying, J. Comput. Phys. 302, 329 (2015).
