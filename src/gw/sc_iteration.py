@@ -77,7 +77,7 @@ from .band_partition import (
     BandPartition)
 from .efermi import (OCCUPATION_CLAMP_TOL_DEFAULT
                      as _OCCUPATION_CLAMP_TOL_DEFAULT, OccupationState)
-from .gw_config import HeadCorrection, sigma_classification_window_ev
+from .gw_config import ComputeMode, HeadCorrection, sigma_classification_window_ev
 from .scissor import (ScissorFit, apply_conduction_scissor_to_tail,
                       classify_scissor_bands, fit_scissor)
 from .sigma_dispatch import (

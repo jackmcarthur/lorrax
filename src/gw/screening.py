@@ -2260,6 +2260,7 @@ def compute_screening_model(
         # COHSEX or static_only under host-staged budget: spill V_q across chi0 + 1-q Dyson,
         # returning resident W(0) for COHSEX Sigma.
         from symmetry_maps import QirrOperator
+        from .qsgw_head import static_fermi_surface_swap
         from .w_isdf import _is_host_spill
         V_op_in = QirrOperator.of(V_q)
         if not _is_host_spill(V_op_in.values):

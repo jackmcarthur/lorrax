@@ -354,6 +354,7 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
     bank_label = str(root / "bank.h5")
 
     def host(reason):
+        import jax
         host_cap = int(host_bytes_per_process()) // 2
         if jax.default_backend() == "cpu":
             from lxkit import memory as _lx_memory
