@@ -130,6 +130,7 @@ __all__ = [
     "release_q_slice",
     "restore_q_host_spill",
     "restore_q_host_spill_streaming",
+    "stream_q_host_row_slab_4d",
     "q_host_spill_nbytes",
     "put_local_device_shards",
     # reductions and gathers
@@ -614,6 +615,53 @@ def _is_cpu_array(arr) -> bool:
         getattr(s.device, "platform", "") == "cpu" for s in shards)
 
 
+def _is_cpu_devices(devices) -> bool:
+    """Whether every device in ``devices`` runs on the CPU platform."""
+    devs = tuple(devices)
+    return bool(devs) and all(getattr(d, "platform", "cpu") == "cpu" for d in devs)
+
+
+#: Cap on a single host-to-device ``jax.device_put`` transfer inside streaming
+#: QHostSpill restores.  Keeps PJRT's non-shrinking ``host_memory_allocator_``
+#: pinned BFC pool bounded at ``<= 512 MiB`` per rank instead of extending to
+#: ``16 GiB`` on large monolithic restores.
+_H2D_CHUNK_BYTES = 512 * 1024 * 1024
+
+_DYNAMIC_SLICE_1Q_FN: Any = None
+
+
+def _dynamic_slice_1q(arr, q_idx: int):
+    """Slice ``arr[q_idx:q_idx + 1]`` on device via one cached dynamic kernel."""
+    import jax
+    import numpy as np
+
+    global _DYNAMIC_SLICE_1Q_FN
+    if not isinstance(arr, jax.Array):
+        return arr[int(q_idx):int(q_idx) + 1]
+    if _DYNAMIC_SLICE_1Q_FN is None:
+        @jax.jit
+        def _slice_1q(a, idx):
+            return jax.lax.dynamic_slice_in_dim(a, idx, 1, axis=0)
+        _DYNAMIC_SLICE_1Q_FN = _slice_1q
+    return _DYNAMIC_SLICE_1Q_FN(arr, np.int32(q_idx))
+
+
+def _spec_axis_factor(mesh, spec, axis: int) -> int:
+    """Number of mesh devices sharding ``axis`` under ``PartitionSpec`` ``spec``."""
+    if spec is None or axis >= len(spec):
+        return 1
+    entry = spec[axis]
+    if entry is None:
+        return 1
+    if isinstance(entry, tuple):
+        prod = 1
+        for name in entry:
+            if name is not None:
+                prod *= int(mesh.shape[name])
+        return prod
+    return int(mesh.shape[entry])
+
+
 def spill_to_host(arr) -> "HostSpill":
     """Pull every LOCAL shard of ``arr`` to host RAM and DELETE ``arr``.
 
@@ -794,7 +842,7 @@ def spill_to_q_host(arr, *, delete: bool = True) -> QHostSpill:
             subs = []
             try:
                 for shard in shards:
-                    sub = shard.data[q:q + 1]
+                    sub = _dynamic_slice_1q(shard.data, q)
                     if hasattr(sub, "copy_to_host_async"):
                         sub.copy_to_host_async()
                     subs.append((shard.device, sub))
@@ -842,7 +890,7 @@ def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) 
             subs = []
             try:
                 for shard in shards:
-                    sub = shard.data[i:i + 1]
+                    sub = _dynamic_slice_1q(shard.data, i)
                     if hasattr(sub, "copy_to_host_async"):
                         sub.copy_to_host_async()
                     subs.append((shard.device, sub))
@@ -1025,20 +1073,14 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
     raise TypeError(f"Expected HostSpill or QHostSpill, got {type(spill).__name__}")
 
 
-def restore_q_host_spill(spill: QHostSpill, *, consume: bool = False):
-    """Restore all ``nq`` rows of a :class:`QHostSpill` into one sharded ``jax.Array``."""
+def _restore_q_host_spill_direct(spill: QHostSpill, *, consume: bool = False):
+    """Direct host-to-device restore (CPU path and small single-q restores)."""
     import jax
     import numpy as np
 
-    _assert_leading_q_unsharded(spill.sharding)
-    nq = spill.shape[0]
-    if nq == 0:
-        raise ValueError("Cannot restore an empty QHostSpill (nq == 0)")
-    for q in range(nq):
-        if spill.q_shards[q] is None:
-            raise RuntimeError(
-                f"QHostSpill slot q={q} is unallocated or was already released")
+    nq = int(spill.shape[0])
     local_devices = list(spill.q_shards[0].keys())
+    is_cpu = _is_cpu_devices(local_devices)
     arrays = []
     if nq > 1 and consume and len(local_devices) == 1:
         # Copy and release one q slab at a time so host RSS stays bounded near
@@ -1051,35 +1093,130 @@ def restore_q_host_spill(spill: QHostSpill, *, consume: bool = False):
             spill.q_shards[q] = None
         arrays.append(jax.device_put(cat, dev))
         del cat
-    else:
-        for dev in local_devices:
-            if nq == 1:
-                cat = spill.q_shards[0][dev]
-            else:
-                cat = np.concatenate([spill.q_shards[q][dev] for q in range(nq)], axis=0)
-            arrays.append(jax.device_put(cat, dev))
-        if consume:
-            for q in range(nq):
-                spill.q_shards[q] = None
-    return jax.make_array_from_single_device_arrays(spill.shape, spill.sharding, arrays)
+        out = jax.make_array_from_single_device_arrays(spill.shape, spill.sharding, arrays)
+        if not is_cpu:
+            jax.block_until_ready(out)
+        return out
+    for dev in local_devices:
+        if nq == 1:
+            cat = spill.q_shards[0][dev]
+        else:
+            cat = np.concatenate([spill.q_shards[q][dev] for q in range(nq)], axis=0)
+        arrays.append(jax.device_put(cat, dev))
+    out = jax.make_array_from_single_device_arrays(spill.shape, spill.sharding, arrays)
+    if not is_cpu:
+        jax.block_until_ready(out)
+    if consume:
+        for q in range(nq):
+            spill.q_shards[q] = None
+    return out
+
+
+def restore_q_host_spill(spill: QHostSpill, *, consume: bool = False):
+    """Restore all ``nq`` rows of a :class:`QHostSpill` into one sharded ``jax.Array``.
+
+    On non-CPU accelerators, automatically delegates to
+    :func:`restore_q_host_spill_streaming` whenever ``nq > 1`` or a single-``q``
+    local shard exceeds :data:`_H2D_CHUNK_BYTES`, preventing both host
+    ``np.concatenate`` spikes and multi-GiB PJRT pinned-pool growth.
+    """
+    _assert_leading_q_unsharded(spill.sharding)
+    nq = int(spill.shape[0])
+    if nq == 0:
+        raise ValueError("Cannot restore an empty QHostSpill (nq == 0)")
+    for q in range(nq):
+        if spill.q_shards[q] is None:
+            raise RuntimeError(
+                f"QHostSpill slot q={q} is unallocated or was already released")
+    local_devices = list(spill.q_shards[0].keys())
+    mesh = getattr(spill.sharding, "mesh", None)
+    if mesh is not None and not _is_cpu_devices(local_devices):
+        shard_1q_bytes = int(spill.q_shards[0][local_devices[0]].nbytes)
+        if nq > 1 or shard_1q_bytes > int(_H2D_CHUNK_BYTES):
+            return restore_q_host_spill_streaming(spill, consume=consume)
+    return _restore_q_host_spill_direct(spill, consume=consume)
 
 
 _STREAM_RESTORE_ZEROS_CACHE: dict[tuple, Any] = {}
 _STREAM_RESTORE_UPDATE_CACHE: dict[tuple, Any] = {}
+_STREAM_RESTORE_STRIP_CACHE: dict[tuple, Any] = {}
+
+
+def _stream_mesh_key(mesh) -> tuple:
+    return (
+        tuple(mesh.axis_names),
+        tuple(int(v) for v in mesh.devices.shape),
+        tuple(int(d.id) for d in mesh.devices.flat),
+    )
+
+
+def _get_stream_restore_zeros_fn(mesh, shape_t: tuple[int, ...], j_dtype, sh):
+    import jax
+    import jax.numpy as jnp
+
+    z_key = (_stream_mesh_key(mesh), shape_t, str(j_dtype), sh.spec)
+    zero_fn = _STREAM_RESTORE_ZEROS_CACHE.get(z_key)
+    if zero_fn is None:
+        def _mk_zeros():
+            return jnp.zeros(shape_t, dtype=j_dtype)
+        zero_fn = jax.jit(_mk_zeros, out_shardings=sh)
+        _STREAM_RESTORE_ZEROS_CACHE[z_key] = zero_fn
+    return zero_fn
+
+
+def _get_stream_restore_strip_fn(mesh, sh, *, ndim: int, q_axis: int, row_axis: int):
+    """Cached rank-local ``shard_map`` strip updater (zero collectives, in-place donation)."""
+    from functools import partial
+    import jax
+    import jax.numpy as jnp
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as _P
+
+    spec_raw = tuple(sh.spec)
+    spec_full = _P(*(spec_raw + (None,) * max(0, int(ndim) - len(spec_raw))))
+    key = (_stream_mesh_key(mesh), spec_raw, int(ndim), int(q_axis), int(row_axis))
+    upd_fn = _STREAM_RESTORE_STRIP_CACHE.get(key)
+    if upd_fn is None:
+        q_ax = int(q_axis)
+        r_ax = int(row_axis)
+        nd = int(ndim)
+
+        @partial(
+            shard_map,
+            mesh=mesh,
+            in_specs=(spec_full, spec_full, _P(), _P()),
+            out_specs=spec_full,
+            check_vma=False,
+        )
+        def _upd_strip(local_dst, local_strip, q_idx, row_off):
+            zero = jnp.int32(0)
+            starts = tuple(
+                q_idx if ax == q_ax else (row_off if ax == r_ax else zero)
+                for ax in range(nd)
+            )
+            return jax.lax.dynamic_update_slice(local_dst, local_strip, starts)
+
+        upd_fn = jax.jit(_upd_strip, donate_argnums=(0,), out_shardings=sh)
+        _STREAM_RESTORE_STRIP_CACHE[key] = upd_fn
+    return upd_fn
 
 
 def restore_q_host_spill_streaming(spill: QHostSpill, *, consume: bool = False):
-    """Restore a :class:`QHostSpill` to device 1 ``q`` at a time with zero host ``concatenate`` spike.
+    """Restore a :class:`QHostSpill` to device in bounded H2D chunks with zero host ``concatenate`` spike.
 
-    Allocates the destination sharded device array once and streams each
-    ``q`` slice into it via a donated ``dynamic_update_slice_in_dim``.  Keeps
-    host RAM strictly constant (``0 B`` extra host copy when ``consume=False``;
-    releases each ``q`` slot immediately when ``consume=True``) and keeps GPU
-    transient overhead at ``1 * M`` above the output array.  Zero collectives.
+    Allocates the destination sharded device array once and streams each ``q``
+    slice (or rank-local row strips of at most :data:`_H2D_CHUNK_BYTES` via
+    ``shard_map`` when a single-``q`` shard exceeds the pinned-pool cap) into
+    it via donated in-place updates, calling ``jax.block_until_ready(out)``
+    after every chunk.  Guarantees at most ONE ``<= 512 MiB`` (or ``<= 1*M``)
+    staging buffer is ever live in PJRT's pinned ``host_memory_allocator_``,
+    keeps host RAM strictly bounded (releasing each ``q`` slot immediately when
+    ``consume=True``), and performs zero collectives.
     """
     import jax
     import jax.numpy as jnp
     import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as _P
 
     _assert_leading_q_unsharded(spill.sharding)
     nq = int(spill.shape[0])
@@ -1089,56 +1226,196 @@ def restore_q_host_spill_streaming(spill: QHostSpill, *, consume: bool = False):
         if spill.q_shards[q] is None:
             raise RuntimeError(
                 f"QHostSpill slot q={q} is unallocated or was already released")
-    if nq == 1:
+
+    sh = spill.sharding
+    mesh = getattr(sh, "mesh", None)
+    slot0_keys = list(spill.q_shards[0].keys())
+    sh_devs = list(getattr(sh, "addressable_devices", slot0_keys))
+    local_devices = sh_devs if set(sh_devs) == set(slot0_keys) else slot0_keys
+    if mesh is None or _is_cpu_devices(local_devices):
+        return _restore_q_host_spill_direct(spill, consume=consume)
+
+    q0_sample = spill.q_shards[0][local_devices[0]]
+    shard_1q_bytes = int(q0_sample.nbytes)
+    chunk_cap = max(1, int(_H2D_CHUNK_BYTES))
+    if nq == 1 and shard_1q_bytes <= chunk_cap:
         out = slice_host_spill(spill, 0, 1)
+        jax.block_until_ready(out)
         if consume:
             release_q_slice(spill, 0, 1)
         return out
 
-    sh = spill.sharding
-    mesh = getattr(sh, "mesh", None)
-    local_devices = list(spill.q_shards[0].keys())
-    if mesh is None or all(getattr(d, "platform", "cpu") == "cpu" for d in local_devices):
-        return restore_q_host_spill(spill, consume=consume)
-
-    j_dtype = jnp.dtype(spill.dtype)
+    j_dtype = jnp.dtype(q0_sample.dtype)
     shape_t = tuple(int(s) for s in spill.shape)
-    mesh_key = (
-        tuple(mesh.axis_names),
-        tuple(int(v) for v in mesh.devices.shape),
-        tuple(int(d.id) for d in mesh.devices.flat),
-    )
-    z_key = (mesh_key, shape_t, str(j_dtype), sh.spec)
-    zero_fn = _STREAM_RESTORE_ZEROS_CACHE.get(z_key)
-    if zero_fn is None:
-        def _mk_zeros():
-            return jnp.zeros(shape_t, dtype=j_dtype)
-        zero_fn = jax.jit(_mk_zeros, out_shardings=sh)
-        _STREAM_RESTORE_ZEROS_CACHE[z_key] = zero_fn
-
-    u_key = (mesh_key, sh.spec)
-    upd_fn = _STREAM_RESTORE_UPDATE_CACHE.get(u_key)
-    if upd_fn is None:
-        def _upd(dst, sl, q_idx):
-            return jax.lax.dynamic_update_slice_in_dim(dst, sl, q_idx, axis=0)
-        upd_fn = jax.jit(_upd, donate_argnums=(0,), out_shardings=sh)
-        _STREAM_RESTORE_UPDATE_CACHE[u_key] = upd_fn
-
-    from jax.sharding import NamedSharding, PartitionSpec as _P
+    zero_fn = _get_stream_restore_zeros_fn(mesh, shape_t, j_dtype, sh)
     rep = NamedSharding(mesh, _P())
     out = zero_fn()
     try:
+        if shard_1q_bytes > chunk_cap and len(shape_t) >= 2:
+            local_rows = int(q0_sample.shape[1])
+            row_bytes = max(1, shard_1q_bytes // max(1, local_rows))
+            strip_rows = max(1, min(local_rows, chunk_cap // row_bytes))
+            axis1_factor = _spec_axis_factor(mesh, sh.spec, 1)
+            upd_strip_fn = _get_stream_restore_strip_fn(
+                mesh, sh, ndim=len(shape_t), q_axis=0, row_axis=1)
+            for q in range(nq):
+                slot = spill.q_shards[q]
+                q_dev = device_put_process_local_cached(np.int32(q), rep)
+                for r0 in range(0, local_rows, strip_rows):
+                    h = min(strip_rows, local_rows - r0)
+                    local_pairs = [
+                        (dev, slot[dev][:, r0:r0 + h, ...])
+                        for dev in local_devices
+                    ]
+                    strip_global_shape = (1, axis1_factor * h, *shape_t[2:])
+                    r0_dev = device_put_process_local_cached(np.int32(r0), rep)
+                    strip_dev = put_local_device_shards(strip_global_shape, sh, local_pairs)
+                    try:
+                        out = upd_strip_fn(out, strip_dev, q_dev, r0_dev)
+                        jax.block_until_ready(out)
+                    finally:
+                        if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
+                            strip_dev.delete()
+                        del strip_dev
+                if consume:
+                    release_q_slice(spill, q, q + 1)
+        else:
+            u_key = (_stream_mesh_key(mesh), sh.spec)
+            upd_fn = _STREAM_RESTORE_UPDATE_CACHE.get(u_key)
+            if upd_fn is None:
+                def _upd(dst, sl, q_idx):
+                    return jax.lax.dynamic_update_slice_in_dim(dst, sl, q_idx, axis=0)
+                upd_fn = jax.jit(_upd, donate_argnums=(0,), out_shardings=sh)
+                _STREAM_RESTORE_UPDATE_CACHE[u_key] = upd_fn
+            for q in range(nq):
+                q_dev = device_put_process_local_cached(np.int32(q), rep)
+                sl = slice_host_spill(spill, q, q + 1)
+                try:
+                    out = upd_fn(out, sl, q_dev)
+                    jax.block_until_ready(out)
+                finally:
+                    if isinstance(sl, jax.Array) and not sl.is_deleted():
+                        sl.delete()
+                    del sl
+                if consume:
+                    release_q_slice(spill, q, q + 1)
+    except BaseException:
+        if isinstance(out, jax.Array) and not out.is_deleted():
+            out.delete()
+        raise
+    return out
+
+
+def stream_q_host_row_slab_4d(
+    spill: QHostSpill,
+    slab_start: int,
+    slab_rows: int,
+    sharding_4d,
+    *,
+    consume: bool = False,
+):
+    """Stream local rows ``[slab_start, slab_start + slab_rows)`` from a 3D :class:`QHostSpill` into 4D.
+
+    Produces a ``(1, nq, px * slab_rows, n_mu_col)`` array on ``sharding_4d``
+    with zero collectives.  On non-CPU accelerators, pre-allocates the 4D
+    destination once and streams each ``q`` in rank-local row strips of at most
+    :data:`_H2D_CHUNK_BYTES`, synchronizing each strip via
+    ``jax.block_until_ready`` so neither host ``np.concatenate`` nor PJRT's
+    pinned BFC pool spikes.  When ``consume=True``, releases each ``q`` slot
+    immediately after its strips finish uploading.
+    """
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import NamedSharding, PartitionSpec as _P
+
+    _assert_leading_q_unsharded(spill.sharding)
+    nq = int(spill.shape[0])
+    n_mu_col = int(spill.shape[2])
+    if nq == 0 or spill.q_shards[0] is None:
+        raise RuntimeError("MemoryPoleSource.read_row_slab: QHostSpill is empty or released")
+    for q in range(nq):
+        if spill.q_shards[q] is None:
+            raise RuntimeError(
+                f"MemoryPoleSource.read_row_slab: q={q} was already released from QHostSpill"
+            )
+    slot0_keys = list(spill.q_shards[0].keys())
+    sh4_devs = list(getattr(sharding_4d, "addressable_devices", slot0_keys))
+    local_devices = sh4_devs if set(sh4_devs) == set(slot0_keys) else slot0_keys
+    q0_sample = spill.q_shards[0][local_devices[0]]
+    local_rows_tot = int(q0_sample.shape[1])
+    local_col = int(q0_sample.shape[2])
+    s0 = int(slab_start)
+    slab_rows_i = int(slab_rows)
+    s1 = s0 + slab_rows_i
+    if s0 < 0 or slab_rows_i < 0 or s1 > local_rows_tot:
+        raise IndexError(
+            f"stream_q_host_row_slab_4d rows [{s0}:{s1}) out of bounds for local_rows={local_rows_tot}"
+        )
+
+    mesh = getattr(sharding_4d, "mesh", None)
+    px = _spec_axis_factor(mesh, sharding_4d.spec, 2) if mesh is not None else 1
+    global_shape = (1, nq, px * slab_rows_i, n_mu_col)
+
+    if mesh is None or _is_cpu_devices(local_devices):
+        if nq > 1 and consume and len(local_devices) == 1:
+            dev = local_devices[0]
+            cat = np.empty((1, nq, slab_rows_i, local_col), dtype=q0_sample.dtype)
+            for q in range(nq):
+                cat[0, q:q + 1, :, :] = spill.q_shards[q][dev][:, s0:s1, :]
+                spill.q_shards[q] = None
+            return restore_from_host(
+                HostSpill(shape=global_shape, sharding=sharding_4d, shards=[(dev, cat)]))
+        shards = []
+        for dev in local_devices:
+            parts = [spill.q_shards[q][dev][:, s0:s1, :] for q in range(nq)]
+            arr_np = np.concatenate(parts, axis=0)[None, ...]
+            shards.append((dev, np.ascontiguousarray(arr_np)))
+        if consume:
+            release_q_slice(spill, 0, nq)
+        return restore_from_host(
+            HostSpill(shape=global_shape, sharding=sharding_4d, shards=shards))
+
+    j_dtype = jnp.dtype(q0_sample.dtype)
+    zero_fn = _get_stream_restore_zeros_fn(mesh, global_shape, j_dtype, sharding_4d)
+    out = zero_fn()
+    if slab_rows_i == 0:
+        jax.block_until_ready(out)
+        if consume:
+            release_q_slice(spill, 0, nq)
+        return out
+
+    chunk_cap = max(1, int(_H2D_CHUNK_BYTES))
+    row_bytes = max(1, local_col * int(np.dtype(q0_sample.dtype).itemsize))
+    strip_rows = max(1, min(slab_rows_i, chunk_cap // row_bytes))
+    upd_4d_fn = _get_stream_restore_strip_fn(
+        mesh, sharding_4d, ndim=4, q_axis=1, row_axis=2)
+    rep = NamedSharding(mesh, _P())
+    try:
         for q in range(nq):
-            sl = slice_host_spill(spill, q, q + 1)
+            slot = spill.q_shards[q]
+            q_dev = device_put_process_local_cached(np.int32(q), rep)
+            for r_rel in range(0, slab_rows_i, strip_rows):
+                h = min(strip_rows, slab_rows_i - r_rel)
+                r_src0 = s0 + r_rel
+                r_src1 = r_src0 + h
+                local_pairs = [
+                    (dev, slot[dev][:, r_src0:r_src1, :][None, ...])
+                    for dev in local_devices
+                ]
+                strip_global_shape = (1, 1, px * h, n_mu_col)
+                r_dev = device_put_process_local_cached(np.int32(r_rel), rep)
+                strip_dev = put_local_device_shards(
+                    strip_global_shape, sharding_4d, local_pairs)
+                try:
+                    out = upd_4d_fn(out, strip_dev, q_dev, r_dev)
+                    jax.block_until_ready(out)
+                finally:
+                    if isinstance(strip_dev, jax.Array) and not strip_dev.is_deleted():
+                        strip_dev.delete()
+                    del strip_dev
             if consume:
                 release_q_slice(spill, q, q + 1)
-            q_dev = device_put_process_local_cached(np.int32(q), rep)
-            try:
-                out = upd_fn(out, sl, q_dev)
-            finally:
-                if isinstance(sl, jax.Array) and not sl.is_deleted():
-                    sl.delete()
-                del sl
     except BaseException:
         if isinstance(out, jax.Array) and not out.is_deleted():
             out.delete()

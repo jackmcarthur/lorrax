@@ -61,7 +61,8 @@ class Deck:
     ``compute_mode``: GW self-energy ansatz (``"gn_ppm"``, ``"hl_ppm"``, ``"cohsex"``,
     ``"mpa"``, ``"tangential"``, ``"x_only"``).  ``persist_w0``: whether ``W0_qmunu`` is
     written to the ISDF tensor file.  ``write_zeta_file``: whether ``tmp/zeta_q.h5`` is
-    written (post-W21 ``af81f6017`` can skip it while retaining the tensor file)."""
+    written (post-W21 ``af81f6017`` can skip it while retaining the tensor file).
+    ``ng_zeta``: ζ(G) sphere G-count (``None`` falls back to ``ng``)."""
     nk: int
     n_parent: int
     nq: int
@@ -81,6 +82,7 @@ class Deck:
     compute_mode: str = "gn_ppm"
     persist_w0: bool = True
     write_zeta_file: bool = True
+    ng_zeta: int | None = None
 
 
 def _pad(n: int, p: int) -> int:
@@ -232,7 +234,8 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
         g_tile = int(z.g_tile)
     else:
         z = None
-        g_tile = max(1, min(int(d.ng), int((1 << 30) // max(1, 16 * 6 * u["mu"] // P))))
+        ng_z = int(d.ng_zeta) if (d.ng_zeta is not None and int(d.ng_zeta) > 0) else int(d.ng)
+        g_tile = max(1, min(ng_z, int((1 << 30) // max(1, 16 * 6 * u["mu"] // P))))
     resident = float(
         2.0 * u["QM"] + u["F"] + u["M"]
         + C16 * (d.nq + 6.0) * u["mu"] * g_tile / P
@@ -307,8 +310,9 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
         mesh_arg = SimpleNamespace(shape={"x": px, "y": py}, size=int(P))
     else:
         mesh_arg = int(P)
+    ng_z = int(d.ng_zeta) if (d.ng_zeta is not None and int(d.ng_zeta) > 0) else int(d.ng)
     with _quiet():
-        z = plan_zeta_route_g(meta=meta, mesh_xy=mesh_arg, n_q_selected=d.nq, ngkmax=d.ng,
+        z = plan_zeta_route_g(meta=meta, mesh_xy=mesh_arg, n_q_selected=d.nq, ngkmax=ng_z,
                               psi_ngkmax=d.ng, fit_nb=u["nb"], fit_nb_left=d.nb_qp,
                               n_col=n_col, n_s=min(n_a, math.ceil(2.4 * r) + 1),
                               budget_gb=lim / GB, psi_face_bytes=u["F"],
@@ -425,11 +429,11 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
     st["Coulomb all-q validation"] = (("only", check),)
     st["ISDF setup + I/O"] = (("only", max(load, check, key=lambda p: p.bytes())),)
     # zeta_fit.CCT: bounded column-tile working set <= max(4*TILE_BYTES, 2*M) beside C_q (QM).
-    # On accelerators, parent_psi.psi_G spills to host when psi_dev + core > 0.75 * budget.
+    # On accelerators, parent_psi.psi_G spills once across CCT + factor B when
+    # psi_dev + F + 3.5*QM > 0.75 * budget (matching runtime gw_init / isdf_fitting.py).
     cct_ws = min((d.nk + d.n_parent) * (d.ns ** 2) * M + F, max(4.0 * tile, 2.0 * M))
-    cct_core = F + QM + cct_ws
-    cct_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + cct_core) > 0.75 * local_budget)
-    cct_psi = 0.0 if cct_spill else psi_dev
+    psi_cct_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + 3.5 * QM) > 0.75 * local_budget)
+    cct_psi = 0.0 if psi_cct_spill else psi_dev
     st["zeta C = (psi psi)(psi psi)^H"] = (("only", _p(
         "zeta CCT", cct_psi + F, QM + cct_ws,
         "faces (psi(G) on host)" if cct_psi == 0.0 else "psi(G) slice + faces",
@@ -440,8 +444,8 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
     cpu_eigh_pool = (2.5 * M) if is_cpu else 0.0
     dist_eigh_extra = (5.0 * M if d.nq > 1 else 6.0 * M) + ctx1 + cpu_eigh_pool
     fac_budget = local_budget if budget is None else float(budget)
-    fac_loc_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + 2.0 * QM + 5.5 * whole_q * n2) > 0.75 * local_budget)
-    fac_dist_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + QM + dist_eigh_extra) > 0.75 * fac_budget)
+    fac_loc_spill = psi_cct_spill
+    fac_dist_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + 3.5 * QM) > 0.75 * fac_budget)
     fac_dist_1q_host = (not is_cpu) and (d.nq > 1) and ((F + QM + dist_eigh_extra) > fac_budget)
     st["zeta factor B"] = (
         ("local", _p("zeta factor", (0.0 if fac_loc_spill else psi_dev) + F + QM,
@@ -481,8 +485,7 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
         if P <= 1:
             return memory.Term(source="one rank: no mesh LU")
         qc_t = q_chunk if tier == 0 else 1
-        ar_t = (alloc_room if tier == 0
-                else max(0.0, dyson_budget - (QM if tier == 1 else 0.0) - F))
+        ar_t = alloc_room if tier == 0 else max(0.0, dyson_budget - F)
         try:
             rm_t = dyson_room(mu, d.nq, P, dyson_budget, contexts, ar_t,
                               q_chunk=qc_t, host_staged_tier=tier)
@@ -491,10 +494,8 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
             return None
 
     lu_ws = _query_lu_ws(0)
-    lu_ws_t1 = _query_lu_ws(1)
     lu_ws_t2 = _query_lu_ws(2)
     lu_ws_bytes = float(lu_ws.at(P)) if lu_ws is not None else 0.0
-    lu_ws_t1_bytes = float(lu_ws_t1.at(P)) if lu_ws_t1 is not None else None
     lu_ws_t2_bytes = float(lu_ws_t2.at(P)) if lu_ws_t2 is not None else None
     mode = str(d.compute_mode or "gn_ppm").strip().lower()
     is_ppm = mode in ("gn_ppm", "hl_ppm") and not d.n_pole
@@ -502,9 +503,8 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
         n_mu=mu, n_q=d.nq, ranks=P, F_bytes=F, budget_bytes=dyson_budget,
         platform=platform, mode=mode, trs_allowed=bool(d.trs),
         persist_w0=bool(d.persist_w0), contexts_bytes=contexts,
-        lu_ws_res_bytes=lu_ws_bytes, lu_ws_t1_bytes=lu_ws_t1_bytes,
-        lu_ws_t2_bytes=lu_ws_t2_bytes, qc_res=q_chunk,
-        host_budget_bytes=(None if is_cpu else HOST_SHARE),
+        lu_ws_res_bytes=lu_ws_bytes, lu_ws_t2_bytes=lu_ws_t2_bytes,
+        qc_res=q_chunk, host_budget_bytes=(None if is_cpu else HOST_SHARE),
     )
     host_staged = (scr_plan.mode == "host_staged")
     # chi.exec: sum-band layout beside F (if V_q host-staged) or V(q) + F.
@@ -520,17 +520,15 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
         contexts, source=f"lxkit.legs {platform} contexts"), lu_ws,
         q_chunk=q_chunk)
     beside = _p("W", F, 0.0, "faces", "", P)
-    staged_lu_ok = (lu_ws_t1 is not None) if scr_plan.dyson_tier == 1 else (lu_ws_t2 is not None)
+    staged_lu_ok = lu_ws_t2 is not None
     if host_staged and staged_lu_ok:
-        staged_w_tot = scr_plan.dyson_t1_bytes if scr_plan.dyson_tier == 1 else scr_plan.dyson_t2_bytes
-        staged_w_res = (QM + F) if scr_plan.dyson_tier == 1 else F
+        staged_w_tot = scr_plan.dyson_t2_bytes
+        staged_w_res = F
         staged_ctx_term = memory.Term(contexts, source=f"lxkit.legs {platform} contexts")
         dist_price = memory.Price(
-            operands=memory.Term(float(staged_w_res),
-                                 source="chi0 + faces (V_q on host)" if scr_plan.dyson_tier == 1
-                                 else "faces (1-q host Dyson)"),
+            operands=memory.Term(float(staged_w_res), source="faces (1-q host Dyson)"),
             xla=memory.Term(max(0.0, float(staged_w_tot) - float(staged_w_res) - float(contexts)),
-                            source=f"Wave 24C host-staged 1-q Dyson T{scr_plan.dyson_tier} + LU"),
+                            source="Wave 24C host-staged 1-q Dyson T2 + LU"),
             outside=staged_ctx_term,
             ranks=int(P), label="W",
         )
@@ -664,7 +662,7 @@ HOST_BASE, HOST_SHARE = 9e9, 0.8 * 256e9 / 4
 def host_bytes(d: Deck, P: int, *, budget: float | None = None,
                platform: str = "CUDA",
                mesh_shape: tuple[int, int] | None = None) -> float:
-    """Host bytes per rank: Z store + host-staged psi(G) / B_host / QHostSpill, plus base."""
+    """Host bytes per rank: peak over ISDF / screening / Sigma host staging, plus ``HOST_BASE``."""
     z = zeta_plan(d, int(P), budget=budget, platform=platform, mesh_shape=mesh_shape)
     z_store_host = float(z.store_bytes) if z.placement == "host" else 0.0
     z_host = (
@@ -674,34 +672,82 @@ def host_bytes(d: Deck, P: int, *, budget: float | None = None,
     )
     is_cpu = str(platform or "CUDA").strip().upper() == "CPU"
     if not is_cpu:
-        from runtime.tiles import TILE_BYTES
+        from gw.screening import screening_host_staging_plan
+        from gw.w_isdf import dyson_lu_workspace, dyson_q_chunk, dyson_room
         u = _units(d, int(P))
+        px, py = _mesh_shape(int(P), mesh_shape)
         lim = BUDGET["local"] if budget is None else float(budget)
-        psi_dev = float(u["PsiG"]) if z.source == "resident" else 0.0
-        ctx1, _ = _platform_contexts(platform)
-        cct_ws = min((d.nk + d.n_parent) * (d.ns ** 2) * u["M"] + u["F"],
-                     max(4.0 * float(TILE_BYTES), 2.0 * u["M"]))
-        cct_core = u["F"] + u["QM"] + cct_ws
-        cct_spill = (psi_dev > 0.0) and ((psi_dev + cct_core) > 0.75 * lim)
+        psi_dev = (
+            float(u["PsiG"]) if z.source == "resident"
+            else (
+                float(z.breakdown.get("conj ψ(G) slice (device_passes)", 0.0))
+                if z.source == "device_passes"
+                else 0.0
+            )
+        )
+        ctx1, ctx2 = _platform_contexts(platform)
+        # Align PsiG spill check with runtime gw_init.should_spill_parent_psi_during_cct (3.5 * QM).
+        psi_cct_spill = (psi_dev > 0.0) and ((psi_dev + u["F"] + 3.5 * u["QM"]) > 0.75 * lim)
         dist_eigh_extra = (5.0 * u["M"] if d.nq > 1 else 6.0 * u["M"]) + ctx1
-        fac_dist_spill = (psi_dev > 0.0) and ((psi_dev + u["F"] + u["QM"] + dist_eigh_extra) > 0.75 * lim)
         fac_dist_1q_host = (d.nq > 1) and ((u["F"] + u["QM"] + dist_eigh_extra) > lim)
         b_will_host = bool(fac_dist_1q_host or getattr(z, "b_host_staged", False))
-        if cct_spill:
+        if psi_cct_spill:
             z_host = max(z_host, psi_dev)
         if b_will_host:
             psi_during_fac = (
                 float(getattr(z, "psi_host_bytes", 0.0))
                 if z.source == "host"
-                else (psi_dev if fac_dist_spill else 0.0)
+                else (psi_dev if psi_cct_spill else 0.0)
             )
             t3_z_live = z_store_host if z.source == "host_passes" else 0.0
             z_host = max(z_host, psi_during_fac + float(u["QM"]) + t3_z_live)
-        elif fac_dist_spill:
-            z_host = max(z_host, psi_dev)
         _, vq_1q_host = vq_1q_route(d, int(P), budget=lim, platform=platform, mesh_shape=mesh_shape)
         if vq_1q_host:
             z_host = max(z_host, z_store_host + float(u["QM"]))
+
+        mode = str(d.compute_mode or "gn_ppm").strip().lower()
+        if mode != "x_only":
+            contexts = ctx1 + ctx2
+            alloc_room = max(0.0, lim - 2.0 * u["QM"] - u["F"])
+            qc = dyson_q_chunk(u["mu"], d.nq, int(P), lim, contexts=contexts,
+                               allocator_room=alloc_room)
+
+            def _lu_bytes(tier: int) -> float | None:
+                if int(P) <= 1:
+                    return 0.0
+                qc_t = qc if tier == 0 else 1
+                ar_t = alloc_room if tier == 0 else max(0.0, lim - u["F"])
+                try:
+                    rm_t = dyson_room(u["mu"], d.nq, int(P), lim, contexts, ar_t,
+                                      q_chunk=qc_t, host_staged_tier=tier)
+                    with _quiet():
+                        return float(dyson_lu_workspace(
+                            u["mu"], px, py, platform=platform, room=rm_t).at(int(P)))
+                except (ValueError, RuntimeError):
+                    return None
+
+            lu_res_b = _lu_bytes(0)
+            lu_t2_b = _lu_bytes(2)
+            scr_plan = screening_host_staging_plan(
+                n_mu=u["mu"], n_q=d.nq, ranks=int(P), F_bytes=u["F"],
+                budget_bytes=lim, platform=platform, mode=mode,
+                trs_allowed=bool(d.trs), persist_w0=bool(d.persist_w0),
+                contexts_bytes=contexts,
+                lu_ws_res_bytes=(0.0 if lu_res_b is None else lu_res_b),
+                lu_ws_t2_bytes=lu_t2_b, qc_res=qc,
+                host_budget_bytes=HOST_SHARE,
+            )
+            if scr_plan.mode == "host_staged":
+                z_host = max(z_host, float(scr_plan.host_bytes))
+            is_ppm = mode in ("gn_ppm", "hl_ppm") and not d.n_pole
+            if is_ppm:
+                pole_store = (1.5 if d.trs else 3.5) * u["QM"]
+                pole_host = (1.5 if d.trs else 2.5) * u["QM"]
+                sig_face_new = _sigma_new(
+                    d, int(P), static=False, sum_layout="face",
+                    platform=platform, mesh_shape=(px, py))
+                if (pole_store + u["F"] + sig_face_new) > lim:
+                    z_host = max(z_host, pole_host)
     return HOST_BASE + z_host
 
 

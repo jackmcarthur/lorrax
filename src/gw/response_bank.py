@@ -2778,9 +2778,15 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
 
     def _run_streamed_bank(seg_list, tile_shape, common, tail, pass_builder, *, finish, extra=None):
         nbytes = n_batch * n_out * 16 * int(width) * sum(r * c for r, c, _ in seg_list)
+        host_cap = int(host_bytes_per_process()) // 2
+        if jax.default_backend() == "cpu":
+            try:
+                host_cap = min(host_cap, max(0, int(memory.room(bucketed=False)) // 2))
+            except KeyError:
+                pass
         bank = StreamedBank(
             mesh_xy, root=root, label="moments",
-            kind="host" if nbytes <= host_bytes_per_process() // 2 else "file",
+            kind="host" if nbytes <= host_cap else "file",
             n_out=n_batch * n_out, q=int(width), segments=seg_list, tile=tile_shape)
         if not bank.fits:
             return None

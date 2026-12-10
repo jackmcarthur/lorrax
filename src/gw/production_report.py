@@ -493,6 +493,7 @@ def memory_budget_table_lines(
     linalg: str,
     platform: str = "CUDA",
     ngkmax: int = 0,
+    ng_zeta: int | None = None,
     tile_bytes: int = 1 << 30,
     force_distributed_qp: bool = False,
     n_parent: int | None = None,
@@ -514,7 +515,7 @@ def memory_budget_table_lines(
         nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
         n_mu=n_mu, nspinor=nspinor, mesh_shape=mesh_shape,
         budget_bytes=budget_bytes, linalg=linalg, backend=platform,
-        ngkmax=ngkmax, tile_bytes=tile_bytes,
+        ngkmax=ngkmax, ng_zeta=ng_zeta, tile_bytes=tile_bytes,
         force_distributed_qp=force_distributed_qp,
         compute_mode=compute_mode, bispinor=bispinor, n_mu_t=n_mu_t,
         sys_dim=sys_dim, n_parent=n_parent, fft_grid=fft_grid, kgrid=kgrid,
@@ -1892,7 +1893,31 @@ class GWProductionReport(ProductionReport):
         n_mu = int(getattr(meta, "n_rmu_padded", None) or getattr(meta, "n_rmu", 1) or 1)
         n_mu_t = int(getattr(meta, "n_rmu_transverse", 0) or getattr(meta, "n_rmu_T", 0) or 0)
         nspinor = int(getattr(meta, "nspinor", 1) or 1)
+        restart = bool(getattr(config, "restart", False))
         ngkmax = int(getattr(wfn, "ngkmax", 0) or 0)
+        ng_zeta: int | None = None
+        head_cfg = getattr(config, "head", None)
+        zc_raw = getattr(head_cfg, "zeta_cutoff", None)
+        ecutwfc = float(getattr(wfn, "ecutwfc", 0.0) or 0.0)
+        zeta_cut = (
+            float(zc_raw) if zc_raw is not None
+            else (ecutwfc if ecutwfc > 0.0 else None)
+        )
+        if not restart and zeta_cut is not None and zeta_cut > 0.0:
+            try:
+                if (getattr(sym, "q_irr_kgrid_int", None) is not None
+                        and getattr(meta, "fft_grid", None) is not None
+                        and getattr(meta, "kgrid", None) is not None
+                        and getattr(meta, "sys_dim", None) is not None
+                        and getattr(wfn, "bvec", None) is not None):
+                    from .gw_init import zeta_sphere_ngkmax
+                    ng_z_val = int(zeta_sphere_ngkmax(wfn, sym, meta, zeta_cut))
+                    if ng_z_val > 0:
+                        ng_zeta = ng_z_val
+            except Exception:  # noqa: BLE001
+                ng_zeta = None
+            if ng_zeta is None and ngkmax > 0 and ecutwfc > 0.0:
+                ng_zeta = max(1, int(round(ngkmax * (zeta_cut / ecutwfc) ** 1.5)))
         budget = float(device_budget_bytes())
         _, limit_b, total_b, _, _ = device_memory_limits(self.runtime, budget_bytes=budget)
         platform = mesh_platform(mesh_xy)
@@ -1925,7 +1950,6 @@ class GWProductionReport(ProductionReport):
         trs_allowed = bool(getattr(sym, "trs_allowed", True))
         persist_w0 = bool(getattr(config, "write_restart_tensors", True))
         write_zeta = bool(getattr(config, "write_zeta_file", True))
-        restart = bool(getattr(config, "restart", False))
         qp_solver = getattr(config, "qp_solver", None)
         qp_solver_val = str(getattr(qp_solver, "value", qp_solver) or "").strip().lower()
         is_sc = qp_solver_val == "self_consistent"
@@ -1958,7 +1982,7 @@ class GWProductionReport(ProductionReport):
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
             budget_bytes=budget, limit_bytes=limit_b, total_bytes=total_b,
             linalg=str(config.backend.linalg), backend=platform,
-            ngkmax=ngkmax, tile_bytes=float(TILE_BYTES),
+            ngkmax=ngkmax, ng_zeta=ng_zeta, tile_bytes=float(TILE_BYTES),
             force_distributed_qp=force_dist_qp, compute_mode=str(mode_val),
             bispinor=bool(getattr(config, "bispinor", False)),
             n_mu_t=n_mu_t, sys_dim=int(getattr(config, "sys_dim", 3) or 3),

@@ -2,7 +2,7 @@
 - 3-tier Route-G planner transitions (resident / host / host_passes / CPU device_passes)
   and CPU ZStore RAM guard, including the 80 Ry nb=20,032 P=16 deck.
 - Multi-device load_parent_psi_G(placement='host', store_conj=...) + ParentPsiG helpers.
-- make_route_g_kernel Tier 1 vs Tier 2 (io_callback) across fft_close=True/False,
+- make_route_g_kernel resident monolithic vs 2-phase scan across fft_close=True/False,
   L==R / L!=R (2-phase scan), ns=1/2/4, circular current basis, n_pc<n_src, and nb_cap cap.
 - Tier 1 vs Tier 3 (M=2, M=3, pass boundary inside degenerate multiplet, R_1==L,
   host & disk ZStore, host_passes & device_passes, zeta_nband < b4_full, symmetric L==R,
@@ -476,7 +476,7 @@ def test_load_parent_psi_G_multidevice_host_and_store_conj():
 
 
 # ---------------------------------------------------------------------------
-# 4. Route-G kernel Tier 1 vs Tier 2 (io_callback) & nb_cap psi_per_band cap
+# 4. Route-G kernel resident monolithic vs 2-phase scan & nb_cap psi_per_band cap
 # ---------------------------------------------------------------------------
 
 
@@ -486,7 +486,7 @@ def test_load_parent_psi_G_multidevice_host_and_store_conj():
     dict(name="soc_sym_eqwin", ns=2, equal_win=True, fft_close=True, vertices=(0,), circular=False, n_pc=2),
     dict(name="bispinor_circular_currents", ns=4, equal_win=False, fft_close=True, vertices=(1, 2, 3), circular=True, n_pc=1),
 ])
-def test_route_g_kernel_tier1_vs_tier2_io_callback_parity(case):
+def test_route_g_kernel_resident_monolithic_vs_2phase_parity(case):
     from common.collectives import device_put_process_local
     from common.gamma_matrices import current_fit_terms
     from common.psi_G_store import load_parent_psi_G
@@ -506,12 +506,6 @@ def test_route_g_kernel_tier1_vs_tier2_io_callback_parity(case):
         wfn=fx.wfn, mesh_xy=mesh, meta=fx.meta, band_range=(0, 12), band_chunk=4,
         centroid_indices=None, placement="device", k_domain="ibz", print_fn=lambda *_a: None,
     )
-    p_host = load_parent_psi_G(
-        wfn=fx.wfn, mesh_xy=mesh, meta=fx.meta, band_range=(0, 12), band_chunk=4,
-        centroid_indices=None, placement="host", store_conj=True, k_domain="ibz",
-        print_fn=lambda *_a: None,
-    )
-    assert len(zmb._HOST_PSI_REGISTRY) == 0
 
     P_ = 4
     rep = NamedSharding(mesh, P())
@@ -550,8 +544,7 @@ def test_route_g_kernel_tier1_vs_tier2_io_callback_parity(case):
     lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
                for a in (mb.left_perm[0], mb.left_L[0]))
 
-    n_par, nb_p, _, ngk_c = p_dev.global_shape(mesh)
-    ngk_l = ngk_c // P_
+    n_par, nb_p, _, _ = p_dev.global_shape(mesh)
     if case["equal_win"]:
         w_l = np.ones((nb_p,), dtype=np.float64)
         w_r = w_l.copy()
@@ -589,13 +582,9 @@ def test_route_g_kernel_tier1_vs_tier2_io_callback_parity(case):
         nb_chunk=3,  # forces multiple band-chunk scan steps in both Scan 1 and Scan 2!
         vertex_terms=v_terms, equal_windows=case["equal_win"], zc_static=zt[0],
     )
-    # Tier 1 monolithic (no nb_l_split) vs Tier 1 2-phase vs Tier 2 host io_callback
-    kern_t1_mono = zmb.make_route_g_kernel(**common_kw, psi_source="resident", nb_l_split=None)
-    kern_t1_2ph = zmb.make_route_g_kernel(**common_kw, psi_source="resident", nb_l_split=nb_l_split)
-    kern_t2 = zmb.make_route_g_kernel(
-        **common_kw, psi_source="host", psi_local_shape=(n_par, nb_p, ns, ngk_l),
-        nb_l_split=nb_l_split,
-    )
+    # Resident monolithic (no nb_l_split) vs resident 2-phase scan
+    kern_t1_mono = zmb.make_route_g_kernel(**common_kw, nb_l_split=None)
+    kern_t1_2ph = zmb.make_route_g_kernel(**common_kw, nb_l_split=nb_l_split)
 
     cbar = jnp.conj(p_dev.psi_G)
     tail_args = (
@@ -610,27 +599,8 @@ def test_route_g_kernel_tier1_vs_tier2_io_callback_parity(case):
     out_t1_mono = kern_t1_mono(cbar, *tail_args)
     out_t1_2ph = kern_t1_2ph(cbar, *tail_args)
 
-    nb_c_1, nb_c_2 = zmb.route_g_band_chunk_widths(
-        n_pc=n_pc, ns=ns, b=int(mb.b), ngk_l=ngk_l, nb_tot=nb_p,
-        nb_l_split=nb_l_split, nb_chunk=3, equal_windows=case["equal_win"],
-    )
-    reader = zmb.make_host_psi_reader(
-        p_host.host_tiles, n_pc=n_pc, nb_c=nb_c_1,
-        nb_l_split=nb_l_split, nb_c_r=nb_c_2, ns_out=ns,
-    )
-    slot_id = zmb.register_host_psi_reader(reader)
-    try:
-        slot_dev = device_put_process_local(np.int32(slot_id), rep)
-        out_t2 = kern_t2(slot_dev, *tail_args)
-        jax.block_until_ready(out_t2)
-    finally:
-        zmb.unregister_host_psi_reader(slot_id)
-        p_host.release()
-
-    assert len(zmb._HOST_PSI_REGISTRY) == 0
-    for r_mono, r_2ph, r_t2 in zip(out_t1_mono, out_t1_2ph, out_t2):
+    for r_mono, r_2ph in zip(out_t1_mono, out_t1_2ph):
         np.testing.assert_allclose(np.asarray(r_2ph), np.asarray(r_mono), rtol=1e-13, atol=1e-13)
-        np.testing.assert_allclose(np.asarray(r_t2), np.asarray(r_mono), rtol=1e-13, atol=1e-13)
 
 
 def test_nb_cap_respects_psi_per_band_ceiling():
@@ -665,7 +635,6 @@ def test_tier3_streaming_parity_host_disk_r1_eq_l_1x_read_and_ibz_nosym(tmp_path
     from common.psi_G_store import load_parent_psi_G
     from gw.gflat_memory_model import plan_zeta_route_g
     from gw.isdf_fitting import _fit_mubatch, ZetaChannel, stream_parent_psi_and_zstores
-    from isdf import zeta_mubatch as zmb
     from symmetry_maps import q_negation_index
 
     mesh = _mesh2x2()
@@ -765,7 +734,6 @@ def test_tier3_streaming_parity_host_disk_r1_eq_l_1x_read_and_ibz_nosym(tmp_path
         res.zstores[0]._read_layout = "face"
         z_t3 = _read_all_zstore_tiles(res.zstores[0])
         res.zstores[0].close()
-        assert len(zmb._HOST_PSI_REGISTRY) == 0
         np.testing.assert_allclose(
             z_t3, z_ref, rtol=1e-13, atol=1e-13,
             err_msg=f"{cname}: Tier-3 Z mismatch vs Tier-1",
@@ -919,7 +887,6 @@ def test_bispinor_dual_pass_tier2_shared_host_tiles_parity(ns_charge, tmp_path):
     from gw.gflat_memory_model import plan_zeta_route_g
     from gw.gw_init import load_dual_centroid_parent_psi_G
     from gw.isdf_fitting import _fit_mubatch, ZetaChannel
-    from isdf import zeta_mubatch as zmb
     from runtime.padding import padded_axis, spec_divisor
     from symmetry_maps import q_negation_index
 
@@ -1074,7 +1041,6 @@ def test_bispinor_dual_pass_tier2_shared_host_tiles_parity(ns_charge, tmp_path):
     zt_host = _run_current(dual_host.parent_psi_current, release=True)
     # After current finishes with release_host_psi=True, shared host_tiles are released!
     assert len(dual_host.parent_psi_current.host_tiles) == 0
-    assert len(zmb._HOST_PSI_REGISTRY) == 0
 
     np.testing.assert_allclose(zc_host, zc_dev, rtol=1e-13, atol=1e-13)
     for v in (1, 2, 3):

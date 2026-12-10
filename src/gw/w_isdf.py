@@ -4,7 +4,7 @@ _services.ensure_on_path()
 from distrib_la import mesh_key as _mesh_key
 import time
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -1949,6 +1949,12 @@ def dyson_q_chunk(n: int, stack: int, ranks: int, budget: float | None = None,
     return max(1, min(stack, int(c)))
 
 
+#: When a single 1-q local shard (``1 * M``) meets or exceeds 512 MiB, drain
+#: ``q - 1`` async D2H before issuing ``q`` H2D so multi-GB D2H and H2D bursts
+#: never overlap inside PJRT's pinned host BFC pool.
+_PINNED_BURST_FLUSH_BYTES = 512 * 1024 * 1024
+
+
 def _is_host_spill(arr) -> bool:
     """Whether ``arr`` is a host-staged :class:`HostSpill` or :class:`QHostSpill`."""
     from common.collectives import HostSpill, QHostSpill
@@ -1961,28 +1967,6 @@ def _slice_q_operand(arr, q0: int, width: int, mesh_xy: Mesh):
         from common.collectives import slice_host_spill
         return slice_host_spill(arr, q0, q0 + width)
     return arr[q0:q0 + width]
-
-
-@lru_cache(maxsize=16)
-def _chunk_read_1q_fn(mesh_xy: Mesh):
-    nat = NamedSharding(mesh_xy, P(None, 'x', 'y'))
-
-    @partial(jax.jit, out_shardings=nat)
-    def _read(W_all, q0):
-        return jax.lax.dynamic_slice_in_dim(W_all, q0, 1, axis=0)
-
-    return _read
-
-
-@lru_cache(maxsize=16)
-def _chunk_write_1q_fn(mesh_xy: Mesh):
-    nat = NamedSharding(mesh_xy, P(None, 'x', 'y'))
-
-    @partial(jax.jit, donate_argnums=(0,), out_shardings=nat)
-    def _write(W_all, W_c, q0):
-        return jax.lax.dynamic_update_slice_in_dim(W_all, W_c, q0, axis=0)
-
-    return _write
 
 
 def _solve_local_host_staged(
@@ -1999,103 +1983,64 @@ def _solve_local_host_staged(
     write_output: bool = True,
     async_writer=None,
 ):
-    """1-q host-staged local Dyson solver (Tier 1 in-place GPU or Tier 2 host-to-host)."""
+    """1-q host-staged local Dyson solver (Tier 2 host-to-host)."""
     import contextlib
     from common import collectives
 
+    if not _is_host_spill(chi_flat):
+        raise ValueError(
+            "_solve_local_host_staged requires host-staged chi0 (Tier 2); "
+            "enter through solve_w for automatic promotion"
+        )
     nb = int(V_flat.shape[0])
     nat = NamedSharding(mesh_xy, P(None, 'x', 'y'))
-    rep0 = NamedSharding(mesh_xy, P())
     solve_1q = _get_w_solve_fn(mesh_xy, 1, n_ext, n_log, mode="local")
-    chi_is_spill = _is_host_spill(chi_flat)
     v_is_spill = _is_host_spill(V_flat)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    shard_bytes = 16 * (int(n_ext) // px) * (int(n_ext) // py)
+    flush_before_h2d = shard_bytes >= _PINNED_BURST_FLUSH_BYTES
 
-    if chi_is_spill:
-        out_spill = (
-            out_host if out_host is not None else
-            (collectives.allocate_q_host_spill(tuple(int(s) for s in V_flat.shape), np.complex128, nat)
-             if write_output else None)
-        )
-        writer_cm = (
-            contextlib.nullcontext(async_writer) if async_writer is not None
-            else collectives.AsyncQHostWriter()
-        )
-        with writer_cm as writer:
-            try:
-                for q0 in range(nb):
-                    V_c = _slice_q_operand(V_flat, q0, 1, mesh_xy)
-                    chi_c = collectives.slice_host_spill(chi_flat, q0, q0 + 1)
-                    if release_chi and isinstance(chi_flat, collectives.QHostSpill):
-                        collectives.release_q_slice(chi_flat, q0, q0 + 1)
+    out_spill = (
+        out_host if out_host is not None else
+        (collectives.allocate_q_host_spill(tuple(int(s) for s in V_flat.shape), np.complex128, nat)
+         if write_output else None)
+    )
+    writer_cm = (
+        contextlib.nullcontext(async_writer) if async_writer is not None
+        else collectives.AsyncQHostWriter()
+    )
+    with writer_cm as writer:
+        try:
+            for q0 in range(nb):
+                if flush_before_h2d:
                     writer.flush()
-                    W_c = solve_1q(V_c, chi_c, pref)
-                    if v_is_spill and isinstance(V_c, jax.Array) and not V_c.is_deleted():
-                        V_c.delete()
-                    del V_c, chi_c
-                    if on_q_solved is not None:
-                        res = on_q_solved(q0, W_c)
-                        if res is not None:
-                            if res is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                                W_c.delete()
-                            W_c = res
-                    if write_output and out_spill is not None:
-                        writer.submit(out_spill, q0, W_c, delete=True, overlap=True)
-                    else:
-                        if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                V_c = _slice_q_operand(V_flat, q0, 1, mesh_xy)
+                chi_c = collectives.slice_host_spill(chi_flat, q0, q0 + 1)
+                if release_chi and isinstance(chi_flat, collectives.QHostSpill):
+                    collectives.release_q_slice(chi_flat, q0, q0 + 1)
+                if not flush_before_h2d:
+                    writer.flush()
+                W_c = solve_1q(V_c, chi_c, pref)
+                if v_is_spill and isinstance(V_c, jax.Array) and not V_c.is_deleted():
+                    V_c.delete()
+                del V_c, chi_c
+                if on_q_solved is not None:
+                    res = on_q_solved(q0, W_c)
+                    if res is not None:
+                        if res is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
                             W_c.delete()
-                    del W_c
-                writer.flush()
-            except BaseException:
-                writer.discard()
-                raise
-        return out_spill
-
-    # Tier 1: chi_flat lives on device and is updated 1-q in place (or consumed if write_output=False).
-    read_1q = _chunk_read_1q_fn(mesh_xy)
-    write_1q = _chunk_write_1q_fn(mesh_xy)
-    W_acc = chi_flat
-    try:
-        for q0 in range(nb):
-            q0_i = device_put_process_local_cached(np.int32(q0), rep0)
-            V_c = _slice_q_operand(V_flat, q0, 1, mesh_xy)
-            if async_writer is not None:
-                async_writer.flush()
-            chi_c = read_1q(W_acc, q0_i)
-            W_c = solve_1q(V_c, chi_c, pref)
-            if v_is_spill and isinstance(V_c, jax.Array) and not V_c.is_deleted():
-                V_c.delete()
-            del V_c, chi_c
-            if on_q_solved is not None:
-                res = on_q_solved(q0, W_c)
-                if write_output:
-                    W_to_write = W_c if res is None else res
-                    if W_to_write is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                        W_c.delete()
-                    W_acc = write_1q(W_acc, W_to_write, q0_i)
-                    if isinstance(W_to_write, jax.Array) and not W_to_write.is_deleted():
-                        W_to_write.delete()
+                        W_c = res
+                if write_output and out_spill is not None:
+                    writer.submit(out_spill, q0, W_c, delete=True, overlap=True)
                 else:
-                    if res is not None and res is not W_c and isinstance(res, jax.Array) and not res.is_deleted():
-                        res.delete()
                     if isinstance(W_c, jax.Array) and not W_c.is_deleted():
                         W_c.delete()
-            else:
-                if write_output:
-                    W_acc = write_1q(W_acc, W_c, q0_i)
-                if isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                    W_c.delete()
-            del W_c
-        if async_writer is not None:
-            async_writer.flush()
-    except BaseException:
-        if async_writer is not None:
-            async_writer.discard()
-        raise
-    if not write_output:
-        if isinstance(W_acc, jax.Array) and not W_acc.is_deleted():
-            W_acc.delete()
-        return None
-    return W_acc
+                del W_c
+            writer.flush()
+        except BaseException:
+            writer.discard()
+            raise
+    return out_spill
 
 
 def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
@@ -2219,7 +2164,6 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         return _ab_from_slices(V_flat, chi_flat, pref, int(V_flat.shape[0]))
 
     chunk_prep_cache: dict = {}
-    chunk_prep_vslice_cache: dict = {}
     chunk_write_cache: dict = {}
 
     def _chunk_prep(width: int):
@@ -2231,22 +2175,6 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 chi_c = jax.lax.dynamic_slice_in_dim(W_all, q0, width, axis=0)
                 return _ab_from_slices(V_c, chi_c, pref, width)
             fn = chunk_prep_cache[width] = _prep
-        return fn
-
-    def _chunk_prep_vslice(width: int):
-        fn = chunk_prep_vslice_cache.get(width)
-        if fn is None:
-            @partial(jax.jit, donate_argnums=(0,), out_shardings=(nat, nat))
-            def _prep(V_c, W_all, pref, q0):
-                chi_c = jax.lax.dynamic_slice_in_dim(W_all, q0, width, axis=0)
-                V_m = _mask_face(V_c)
-                chi_m = _mask_face(pref * chi_c)
-                panel_cap = max(tile_bytes, min(int(width) * tile_bytes, 256 << 20))
-                prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
-                # V_c is a freshly restored host slice donated into this program:
-                # when unpadded (n_log == n_ext), V_m aliases V_c directly with zero copy.
-                return _identity_minus(prod), V_m
-            fn = chunk_prep_vslice_cache[width] = _prep
         return fn
 
     @partial(jax.jit, donate_argnums=(0, 1), out_shardings=(nat, nat))
@@ -2355,7 +2283,12 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
         nb = int(V_flat.shape[0])
         v_spilled = _is_host_spill(V_flat)
         chi_spilled = _is_host_spill(chi_flat)
-        host_staged = v_spilled or chi_spilled or (on_q_solved is not None)
+        if (v_spilled or on_q_solved is not None) and not chi_spilled:
+            raise ValueError(
+                "_solve_dist: host-staged V or on_q_solved requires host-staged chi0 "
+                "(Tier 2); enter through solve_w for automatic promotion"
+            )
+        host_staged = chi_spilled
         if host_staged:
             eff_qc = 1
         elif qc_key is not None:
@@ -2372,8 +2305,12 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 out_arr = p.batched(A, B)
                 return out_arr
             if chi_spilled:
-                # Tier 2: both V and chi0 are host-staged; solve strictly 1-q at a time
-                # with full-duplex async D2H(q-1) / H2D(q) overlap drained before peak LU.
+                # Tier 2: host-staged 1-q solve.  When 1*M local shard >= 512 MiB,
+                # drain q-1 async D2H BEFORE q H2D so multi-GB D2H and H2D bursts do
+                # not overlap in PJRT's pinned BFC pool; for smaller shards keep full
+                # D2H(q-1) / H2D(q) overlap drained before peak LU.
+                shard_bytes = 16 * (n_ext // px) * (n_ext // py)
+                flush_before_h2d = shard_bytes >= _PINNED_BURST_FLUSH_BYTES
                 out_spill = (
                     out_host if out_host is not None else
                     (collectives.allocate_q_host_spill(
@@ -2387,13 +2324,16 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 with writer_cm as writer:
                     try:
                         for q0 in range(nb):
+                            if flush_before_h2d:
+                                writer.flush()
                             V_c = (collectives.slice_host_spill(V_flat, q0, q0 + 1)
                                    if v_spilled else jnp.copy(V_flat[q0:q0 + 1]))
                             chi_c = collectives.slice_host_spill(chi_flat, q0, q0 + 1)
                             if release_chi and isinstance(chi_flat, collectives.QHostSpill):
                                 collectives.release_q_slice(chi_flat, q0, q0 + 1)
-                            # Drain q0-1 async D2H BEFORE peak 4M + LU_ws -> 0 B net peak increase.
-                            writer.flush()
+                            if not flush_before_h2d:
+                                # Drain q0-1 async D2H BEFORE peak 4M + LU_ws -> 0 B net peak increase.
+                                writer.flush()
                             A_c, B_c = _ab_1q_donate(V_c, chi_c, pref)
                             del V_c, chi_c
                             W_c = p.batched(A_c, B_c)
@@ -2422,70 +2362,27 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                         raise
                 out_arr = out_spill
                 return out_arr
-            # Tier 1 or resident q-chunked distributed Dyson: materialize only eff_qc parents
+            # Resident q-chunked distributed Dyson: materialize only eff_qc parents
             # in (A, B) plus C++ 1-q transpose scratch (d_A_col, d_B_col) and update chi_flat in place.
             W_acc = chi_flat
             rep0 = NamedSharding(mesh_xy, P())
-            try:
-                for q0 in range(0, nb, eff_qc):
-                    w = min(eff_qc, nb - q0)
-                    q0_i = device_put_process_local_cached(np.int32(q0), rep0)
-                    if v_spilled:
-                        V_c = collectives.slice_host_spill(V_flat, q0, q0 + w)
-                        if async_writer is not None:
-                            async_writer.flush()
-                        A_c, B_c = _chunk_prep_vslice(w)(V_c, W_acc, pref, q0_i)
-                        del V_c
-                    else:
-                        if async_writer is not None:
-                            async_writer.flush()
-                        A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
-                    W_c = p.batched(A_c, B_c)
-                    del A_c, B_c
-                    is_last = (q0 + w >= nb)
-                    if on_q_solved is not None:
-                        res = on_q_solved(q0, W_c)
-                        if write_output:
-                            W_to_write = W_c if res is None else res
-                            if W_to_write is not W_c and isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                                W_c.delete()
-                            W_acc = _chunk_write(w)(W_acc, W_to_write, q0_i)
-                            if isinstance(W_to_write, jax.Array) and not W_to_write.is_deleted():
-                                W_to_write.delete()
-                        else:
-                            if posted and is_last and (async_writer is None or not getattr(async_writer, "_pending", None)):
-                                W_to_sync = (
-                                    res if (res is not None and isinstance(res, jax.Array)
-                                            and not isinstance(res, jax.core.Tracer)
-                                            and not res.is_deleted())
-                                    else W_c
-                                )
-                                if (isinstance(W_to_sync, jax.Array)
-                                        and not isinstance(W_to_sync, jax.core.Tracer)
-                                        and not W_to_sync.is_deleted()):
-                                    jax.block_until_ready(W_to_sync)
-                            if res is not None and res is not W_c and isinstance(res, jax.Array) and not res.is_deleted():
-                                res.delete()
-                            if isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                                W_c.delete()
-                    else:
-                        if write_output:
-                            W_acc = _chunk_write(w)(W_acc, W_c, q0_i)
-                        elif (posted and is_last
-                              and (async_writer is None or not getattr(async_writer, "_pending", None))
-                              and isinstance(W_c, jax.Array)
-                              and not isinstance(W_c, jax.core.Tracer)
-                              and not W_c.is_deleted()):
-                            jax.block_until_ready(W_c)
-                        if isinstance(W_c, jax.Array) and not W_c.is_deleted():
-                            W_c.delete()
-                    del W_c
-                if async_writer is not None:
-                    async_writer.flush()
-            except BaseException:
-                if async_writer is not None:
-                    async_writer.discard()
-                raise
+            for q0 in range(0, nb, eff_qc):
+                w = min(eff_qc, nb - q0)
+                q0_i = device_put_process_local_cached(np.int32(q0), rep0)
+                A_c, B_c = _chunk_prep(w)(V_flat, W_acc, pref, q0_i)
+                W_c = p.batched(A_c, B_c)
+                del A_c, B_c
+                is_last = (q0 + w >= nb)
+                if write_output:
+                    W_acc = _chunk_write(w)(W_acc, W_c, q0_i)
+                elif (posted and is_last
+                      and isinstance(W_c, jax.Array)
+                      and not isinstance(W_c, jax.core.Tracer)
+                      and not W_c.is_deleted()):
+                    jax.block_until_ready(W_c)
+                if isinstance(W_c, jax.Array) and not W_c.is_deleted():
+                    W_c.delete()
+                del W_c
             if not write_output:
                 if isinstance(W_acc, jax.Array) and not W_acc.is_deleted():
                     W_acc.delete()
@@ -2569,21 +2466,21 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
     ``lu_workspace``: its provider's solve workspace outside XLA
     (:func:`dyson_lu_workspace`); ``q_chunk``: the distributed route's q-chunk
     width (default ``stack``, full batch; ``< stack`` from :func:`dyson_q_chunk`);
-    ``host_staged_tier``: ``0`` resident (both V and chi0 on GPU), ``1`` V on host
-    (chi0->W in place 1-q), ``2`` both V and chi0 on host (1-q solve).
+    ``host_staged_tier``: ``0`` resident (both V and chi0 on GPU), or ``2``
+    (any ``> 0``) host-staged 1-q (both V and chi0 on ``QHostSpill``).
 
     Local stages in rounds of at most ``P`` parents (1 whole matrix/rank/round =
     ``5·16·n²`` beside the face stacks).  Distributed peaks at the larger of its
-    two phases: resident faces (``2·stack``, ``stack``, or ``0`` tiles for tiers
-    0/1/2) plus ``A, B`` for ``q_chunk`` parents and one 1-q transpose scratch
-    pair ``d_A_col, d_B_col`` (``2·q_chunk + 2`` tiles) beside the vendor
-    workspace, or the A-build phase."""
+    two phases: resident faces (``2·stack`` for tier 0, ``0`` for tier 2) plus
+    ``A, B`` for ``q_chunk`` parents and one 1-q transpose scratch pair
+    ``d_A_col, d_B_col`` (``2·q_chunk + 2`` tiles) beside the vendor workspace,
+    or the A-build phase."""
     from lxkit import memory
     n2 = 16.0 * n * n
     stack = int(stack)
-    tier = int(host_staged_tier)
-    live_stack = 2 * stack if tier == 0 else (stack if tier == 1 else 0)
-    local_spread = (3 * stack if tier == 0 else (stack + 2 if tier == 1 else 3)) * n2
+    tier = 2 if int(host_staged_tier) > 0 else 0
+    live_stack = 2 * stack if tier == 0 else 0
+    local_spread = (3 * stack if tier == 0 else 3) * n2
     local_price = memory.Price(operands=memory.Term(
         spread=local_spread, grid=lambda p: 5 * n2,
         source="V, chi, W faces + 1-round whole parent (3) + one LU pair (2)"), ranks=ranks)
@@ -2631,15 +2528,15 @@ def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *,
     contexts (``contexts`` bytes), capped by the allocator's current room: what its solve plan
     gets as ``budget_bytes`` (the size route's cap, and the room cuSOLVERMp's one tile per rank
     must fit, ``distrib_la._cusolvermp.lu_one_tile``), so the admission prices the layout it runs.
-    The solve holds live faces (``2·stack``, ``stack``, or ``0`` for tiers 0/1/2) and ``(A, B)``
+    The solve holds live faces (``2·stack`` for tier 0, ``0`` for tier 2) and ``(A, B)``
     for ``q_chunk`` parents plus one 1-q transpose pair (:func:`dyson_route_prices`);
     ``lu_one_tile`` prices that 1-q transposed pair itself, so the room leaves out
     ``live_stack + 2·q_chunk`` faces."""
-    tier = int(host_staged_tier)
+    tier = 2 if int(host_staged_tier) > 0 else 0
     qc = (1 if tier > 0 else
           (dyson_q_chunk(n, stack, ranks, budget, contexts=contexts, allocator_room=allocator_room)
            if q_chunk is None else max(1, min(int(stack), int(q_chunk)))))
-    live_stack = 2 * int(stack) if tier == 0 else (int(stack) if tier == 1 else 0)
+    live_stack = 2 * int(stack) if tier == 0 else 0
     faces = 16.0 * n * n * (live_stack + 2 * qc) / int(ranks)
     room = max(0, int(budget - faces - float(contexts)))
     if allocator_room is None:
@@ -2658,7 +2555,7 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0):
     from distrib_la import mesh_platform
     from lxkit import memory
     ranks = int(mesh_xy.size)
-    tier = int(host_staged_tier)
+    tier = 2 if int(host_staged_tier) > 0 else 0
     site = f"W Dyson {int(stack)} x {int(n)}^2" + (f" (host-staged T{tier})" if tier > 0 else "")
     budget = device_budget_bytes()
     if ranks <= 1:
@@ -2816,18 +2713,25 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
     sphere, ``gw.plane_wave_screening``) passes ``meta=None``, ``pref`` and
     ``axis`` (the carrier ``PaddedAxis``) instead.
 
-    ``V_q`` (Tier 1) and optionally ``chi0_q`` (Tier 2) may be
-    :class:`common.collectives.HostSpill` / :class:`common.collectives.QHostSpill`,
-    in which case the solve runs strictly 1-q at a time with optional per-q
-    ``on_q_solved(q, W_c)`` callback."""
+    ``V_q`` and ``chi0_q`` may be :class:`common.collectives.HostSpill` /
+    :class:`common.collectives.QHostSpill`, in which case the solve runs
+    strictly 1-q at a time (Tier 2) with optional per-q ``on_q_solved(q, W_c)``
+    callback.  Mixed ``(V_host, device chi0)`` callers are promoted to Tier 2
+    automatically and restored to device when ``out_host is None``."""
     n_logical = _require_w_operand_geometry(
         V_q, chi0_q, meta, mesh_xy, n_rmu_logical=n_rmu_logical, axis=axis)
     if meta is None and pref is None:
         raise ValueError("solve_w: meta=None needs pref= (χ₀'s prefactor)")
     v_spilled = _is_host_spill(V_q)
     chi_spilled = _is_host_spill(chi0_q)
-    tier = (int(host_staged_tier) if host_staged_tier is not None
-            else (2 if chi_spilled else (1 if v_spilled else 0)))
+    auto_promoted = False
+    if (v_spilled or on_q_solved is not None) and not chi_spilled:
+        from common import collectives
+        chi0_q = collectives.spill_to_q_host(chi0_q, delete=True)
+        chi_spilled = True
+        release_chi = True
+        auto_promoted = True
+    tier = 2 if (chi_spilled or (host_staged_tier is not None and int(host_staged_tier) > 0)) else 0
     solve_fn, pref = _resolve_w_solve_fn(
         meta, mesh_xy, n_rmu=chi0_q.shape[1],
         n_rmu_logical=n_logical, dyson_solver=dyson_solver,
@@ -2835,21 +2739,26 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
         pref=pref, nq=None if meta is not None else int(V_q.shape[0]),
         stack=int(V_q.shape[0]), host_staged_tier=tier)
     with jax_profile.annotation("W_solve"):
-        if not (v_spilled or chi_spilled or on_q_solved is not None):
+        if not chi_spilled:
             return solve_fn(V_q, chi0_q, pref)
         # Local solve_fn is a @jax.jit (has .lower); distributed solve_fn is _solve_dist.
         if hasattr(solve_fn, "lower"):
-            return _solve_local_host_staged(
+            res = _solve_local_host_staged(
                 V_q, chi0_q, pref,
                 mesh_xy=mesh_xy, n_ext=int(chi0_q.shape[1]), n_log=int(n_logical),
                 on_q_solved=on_q_solved, out_host=out_host,
                 release_chi=release_chi, write_output=write_output,
                 async_writer=async_writer)
-        return solve_fn(
-            V_q, chi0_q, pref,
-            on_q_solved=on_q_solved, out_host=out_host,
-            release_chi=release_chi, write_output=write_output,
-            async_writer=async_writer)
+        else:
+            res = solve_fn(
+                V_q, chi0_q, pref,
+                on_q_solved=on_q_solved, out_host=out_host,
+                release_chi=release_chi, write_output=write_output,
+                async_writer=async_writer)
+    if auto_promoted and write_output and out_host is None and res is not None:
+        from common import collectives
+        return collectives.restore_q_host_spill(res, consume=True)
+    return res
 
 
 def _chi_parent_face_kwargs(wfns) -> dict:
@@ -4606,8 +4515,7 @@ def precompile_solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
         raise ValueError("precompile_solve_w: meta=None needs pref= (χ₀'s prefactor)")
     v_spilled = _is_host_spill(V_q)
     chi_spilled = _is_host_spill(chi0_q)
-    tier = (int(host_staged_tier) if host_staged_tier is not None
-            else (2 if chi_spilled else (1 if v_spilled else 0)))
+    tier = 2 if (v_spilled or chi_spilled or (host_staged_tier is not None and int(host_staged_tier) > 0)) else 0
     solve_fn, pref = _resolve_w_solve_fn(
         meta, mesh_xy, n_rmu=chi0_q.shape[1],
         n_rmu_logical=n_logical, dyson_solver=dyson_solver,

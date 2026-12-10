@@ -468,14 +468,15 @@ def test_w24c_1_budget_trigger_and_hard_cpu_guard_p4():
     assert plan_cpu.mode == "resident"
     assert "cpu_backend" in plan_cpu.reason
 
-    # Test-only override works on CPU for unit tests
+    # Test-only override works on CPU for unit tests (always Tier 2)
     plan_cpu_force = screening_host_staging_plan(
         n_mu=16, n_q=4, ranks=4, F_bytes=1e6,
         budget_bytes=32e9, platform="cpu", mode=ComputeMode.GN_PPM,
-        _force_host_staged=True, _force_dyson_tier=2,
+        _force_host_staged=True,
     )
     assert plan_cpu_force.mode == "host_staged"
     assert plan_cpu_force.dyson_tier == 2
+    assert not hasattr(plan_cpu_force, "dyson_t1_bytes")
 
     # 2. Small CUDA deck stays resident
     plan_small = screening_host_staging_plan(
@@ -485,16 +486,61 @@ def test_w24c_1_budget_trigger_and_hard_cpu_guard_p4():
     assert plan_small.mode == "resident"
     assert plan_small.dyson_tier == 0
 
-    # 3. Medium-tight CUDA deck triggers Tier 1 (V on host, chi0->W in-place on GPU)
-    # M = 16 * 16384^2 / 4 = 1.07 GiB, QM = 8.59 GiB -> resident ~30 GiB > 20 GiB, T1 ~14 GiB <= 20 GiB
-    plan_t1 = screening_host_staging_plan(
+    # 3. Medium-tight CUDA deck triggers Tier 2 directly (Tier 1 collapsed into Tier 2)
+    # M = 16 * 16384^2 / 4 = 1.074 GB, QM = 8.590 GB -> resident ~30 GB > 20 GB -> T2
+    qm_med = 8.0 * 16.0 * (16384.0 ** 2) / 4.0
+    plan_med = screening_host_staging_plan(
         n_mu=16384, n_q=8, ranks=4, F_bytes=1.0e9,
         budget_bytes=20e9, platform="cuda", mode=ComputeMode.GN_PPM,
-        host_budget_bytes=120e9,
+        host_budget_bytes=3.5 * qm_med, persist_w0=True,
     )
-    assert plan_t1.mode == "host_staged"
-    assert plan_t1.dyson_tier == 1
-    assert plan_t1.disk_backed_w0 is False
+    assert plan_med.mode == "host_staged"
+    assert plan_med.dyson_tier == 2
+    assert plan_med.disk_backed_w0 is False
+    assert plan_med.host_bytes == pytest.approx(3.0 * qm_med)
+
+    # 3b. 3*QM host-RAM pricing: 2.5*QM host budget MUST trigger disk_backed_w0=True (2*QM live)!
+    plan_med_25 = screening_host_staging_plan(
+        n_mu=16384, n_q=8, ranks=4, F_bytes=1.0e9,
+        budget_bytes=20e9, platform="cuda", mode=ComputeMode.GN_PPM,
+        host_budget_bytes=2.5 * qm_med, persist_w0=True,
+    )
+    assert plan_med_25.mode == "host_staged"
+    assert plan_med_25.dyson_tier == 2
+    assert plan_med_25.disk_backed_w0 is True
+    assert plan_med_25.host_bytes == pytest.approx(2.0 * qm_med)
+
+    # 3c. COHSEX host-RAM pricing: 2*QM regardless of persist_w0 (V_host + chi0/W0_host live)
+    plan_coh_p = screening_host_staging_plan(
+        n_mu=16384, n_q=8, ranks=4, F_bytes=1.0e9,
+        budget_bytes=20e9, platform="cuda", mode=ComputeMode.COHSEX,
+        host_budget_bytes=3.5 * qm_med, persist_w0=True,
+    )
+    assert plan_coh_p.mode == "host_staged" and plan_coh_p.dyson_tier == 2
+    assert plan_coh_p.host_bytes == pytest.approx(2.0 * qm_med)
+    plan_coh_np = screening_host_staging_plan(
+        n_mu=16384, n_q=8, ranks=4, F_bytes=1.0e9,
+        budget_bytes=10e9, platform="cuda", mode=ComputeMode.COHSEX,
+        host_budget_bytes=3.5 * qm_med, persist_w0=False,
+    )
+    assert plan_coh_np.mode == "host_staged" and plan_coh_np.dyson_tier == 2
+    assert plan_coh_np.host_bytes == pytest.approx(2.0 * qm_med)
+
+    # 3d. Broken-TRS PPM (trs_allowed=False) accounts for B_odd_host (+0.5625*QM -> 3.5625*QM)
+    plan_notrs = screening_host_staging_plan(
+        n_mu=16384, n_q=8, ranks=4, F_bytes=1.0e9,
+        budget_bytes=20e9, platform="cuda", mode=ComputeMode.GN_PPM,
+        host_budget_bytes=4.0 * qm_med, persist_w0=True, trs_allowed=False,
+    )
+    assert plan_notrs.disk_backed_w0 is False
+    assert plan_notrs.host_bytes == pytest.approx(3.5625 * qm_med)
+    plan_notrs_disk = screening_host_staging_plan(
+        n_mu=16384, n_q=8, ranks=4, F_bytes=1.0e9,
+        budget_bytes=20e9, platform="cuda", mode=ComputeMode.GN_PPM,
+        host_budget_bytes=3.2 * qm_med, persist_w0=True, trs_allowed=False,
+    )
+    assert plan_notrs_disk.disk_backed_w0 is True
+    assert plan_notrs_disk.host_bytes == pytest.approx(2.5625 * qm_med)
 
     # 4. Production 73k-site CUDA deck with realistic cuSOLVERMp workspace + contexts triggers Tier 2
     plan_t2 = screening_host_staging_plan(
@@ -595,13 +641,15 @@ def test_w24c_2_solve_w_host_staged_tier1_and_tier2_p4(monkeypatch, dyson_solver
     chi_res = device_put_process_local(chi_np, face)
     W_ref = np.asarray(solve_w(V_res, chi_res, meta, mesh, dyson_solver=dyson_solver))
 
-    # Tier 1: V_q on QHostSpill, chi0 resident on device (mutated in-place 1-q)
+    # Mixed (V_spill, device chi0): auto-promotes to Tier 2 and restores device jax.Array!
     V_spill = collectives.spill_to_q_host(device_put_process_local(V_np, face), delete=True)
-    chi_t1 = device_put_process_local(chi_np, face)
-    W_t1 = np.asarray(solve_w(V_spill, chi_t1, meta, mesh, dyson_solver=dyson_solver))
-    err_t1 = float(np.max(np.abs(W_t1 - W_ref)))
-    assert err_t1 < 1e-13, f"Tier 1 parity failed ({dyson_solver}, {n_log}/{n_ext}): {err_t1:.3e}"
-    assert collectives.q_host_spill_nbytes(V_spill) > 0, "Tier 1 must not release caller V_spill"
+    chi_mixed = device_put_process_local(chi_np, face)
+    W_mixed_dev = solve_w(V_spill, chi_mixed, meta, mesh, dyson_solver=dyson_solver)
+    assert isinstance(W_mixed_dev, jax.Array), "mixed (V_spill, chi_dev) must restore jax.Array when out_host is None"
+    W_mixed = np.asarray(W_mixed_dev)
+    err_mixed = float(np.max(np.abs(W_mixed - W_ref)))
+    assert err_mixed < 1e-13, f"Auto-promoted Tier 2 parity failed ({dyson_solver}, {n_log}/{n_ext}): {err_mixed:.3e}"
+    assert collectives.q_host_spill_nbytes(V_spill) > 0, "auto-promoted solve must not release caller V_spill"
 
     # Tier 2: BOTH V_q and chi0 on QHostSpill -> out_host + on_q_solved + release_chi
     chi_spill = collectives.spill_to_q_host(device_put_process_local(chi_np, face), delete=True)
@@ -714,57 +762,57 @@ def test_w24c_3_fused_gn_ppm_all_4_sym_trs_and_ibz_invariance_p4(monkeypatch, tr
             )
             assert float(np.max(np.abs(np.asarray(sig_no_wc0.sigma_c_kij.point(0)) - sig_res_np))) < 1e-13
 
-            # 2. Host-staged Tier 1 and Tier 2 parity against resident!
-            for tier in (1, 2):
-                # Pass a copy of V_q as QHostSpill so we verify progressive release_v=True too
-                V_copy = dataclasses.replace(
-                    V_q, values=collectives.spill_to_q_host(V_q.values, delete=False)
-                )
-                W_hs = compute_screening_model(
-                    ComputeMode.GN_PPM, wfns, V_copy, quad=quad, e_ref=e_ref, sym=sym,
-                    centroid_indices=cidx, config=cfg, meta=meta, mesh_xy=mesh,
-                    run_dir="/tmp", label=f"hs_t{tier}", material_class="insulator",
-                    _force_host_staged=True, _force_dyson_tier=tier,
-                    release_v=True, release_w0=True,
-                    print_fn=lambda *a, **k: None,
-                )
-                assert collectives.q_host_spill_nbytes(V_copy.values) == 0, (
-                    f"release_v=True must progressively free V_host (tier={tier})"
-                )
-                ppm_hs = W_hs["ppm_prefitted"]
-                assert ppm_hs.host_staged is True
-                assert ppm_hs.Wc0_q is None
+            # 2. Host-staged Tier 2 parity against resident!
+            # Pass a copy of V_q as QHostSpill so we verify progressive release_v=True too
+            V_copy = dataclasses.replace(
+                V_q, values=collectives.spill_to_q_host(V_q.values, delete=False)
+            )
+            W_hs = compute_screening_model(
+                ComputeMode.GN_PPM, wfns, V_copy, quad=quad, e_ref=e_ref, sym=sym,
+                centroid_indices=cidx, config=cfg, meta=meta, mesh_xy=mesh,
+                run_dir="/tmp", label="hs_t2", material_class="insulator",
+                _force_host_staged=True,
+                release_v=True, release_w0=True,
+                print_fn=lambda *a, **k: None,
+            )
+            assert W_hs["_host_staged_plan"].dyson_tier == 2
+            assert collectives.q_host_spill_nbytes(V_copy.values) == 0, (
+                "release_v=True must progressively free V_host"
+            )
+            ppm_hs = W_hs["ppm_prefitted"]
+            assert ppm_hs.host_staged is True
+            assert ppm_hs.Wc0_q is None
 
-                om_hs = np.asarray(collectives.restore_q_host_spill(ppm_hs.Omega_q, consume=False))
-                b_hs = np.asarray(collectives.restore_q_host_spill(ppm_hs.B_q, consume=False))
-                val_hs = np.asarray(collectives.restore_q_host_spill(ppm_hs.valid_mask_q, consume=False))
+            om_hs = np.asarray(collectives.restore_q_host_spill(ppm_hs.Omega_q, consume=False))
+            b_hs = np.asarray(collectives.restore_q_host_spill(ppm_hs.B_q, consume=False))
+            val_hs = np.asarray(collectives.restore_q_host_spill(ppm_hs.valid_mask_q, consume=False))
 
-                assert np.array_equal(val_hs, np.asarray(ppm_res.valid_mask_q)), (
-                    f"valid_mask mismatch (trs={trs_allowed}, {sym_kind}, T{tier})"
-                )
-                err_om = float(np.max(np.abs(om_hs - np.asarray(ppm_res.Omega_q))))
-                err_b = float(np.max(np.abs(b_hs - np.asarray(ppm_res.B_q))))
-                assert err_om < 1e-13, f"Omega parity failed (trs={trs_allowed}, {sym_kind}, T{tier}): {err_om:.3e}"
-                assert err_b < 1e-13, f"B parity failed (trs={trs_allowed}, {sym_kind}, T{tier}): {err_b:.3e}"
-                if not trs_allowed:
-                    d_hs = np.asarray(collectives.restore_q_host_spill(ppm_hs.B_odd_q, consume=False))
-                    err_d = float(np.max(np.abs(d_hs - np.asarray(ppm_res.B_odd_q))))
-                    assert err_d < 1e-13, f"B_odd parity failed ({sym_kind}, T{tier}): {err_d:.3e}"
-                    assert abs(ppm_hs.probe_hermiticity_residual - ppm_res.probe_hermiticity_residual) < 1e-13
-                    assert abs(ppm_hs.odd_even_residue_ratio - ppm_res.odd_even_residue_ratio) < 1e-13
+            assert np.array_equal(val_hs, np.asarray(ppm_res.valid_mask_q)), (
+                f"valid_mask mismatch (trs={trs_allowed}, {sym_kind})"
+            )
+            err_om = float(np.max(np.abs(om_hs - np.asarray(ppm_res.Omega_q))))
+            err_b = float(np.max(np.abs(b_hs - np.asarray(ppm_res.B_q))))
+            assert err_om < 1e-13, f"Omega parity failed (trs={trs_allowed}, {sym_kind}): {err_om:.3e}"
+            assert err_b < 1e-13, f"B parity failed (trs={trs_allowed}, {sym_kind}): {err_b:.3e}"
+            if not trs_allowed:
+                d_hs = np.asarray(collectives.restore_q_host_spill(ppm_hs.B_odd_q, consume=False))
+                err_d = float(np.max(np.abs(d_hs - np.asarray(ppm_res.B_odd_q))))
+                assert err_d < 1e-13, f"B_odd parity failed ({sym_kind}): {err_d:.3e}"
+                assert abs(ppm_hs.probe_hermiticity_residual - ppm_res.probe_hermiticity_residual) < 1e-13
+                assert abs(ppm_hs.odd_even_residue_ratio - ppm_res.odd_even_residue_ratio) < 1e-13
 
-                # End-to-end Sigma_c from host-staged PPMBuildResult (with consume_ppm=True)
-                sig_hs = compute_sigma_c_ppm_omega_grid(
-                    wfns, ppm_hs, meta, mesh,
-                    ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
-                    ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
-                    omega_grid_ry=omega_grid_ry, consume_ppm=True,
-                    print_fn=lambda *a, **k: None,
-                )
-                err_sig = float(np.max(np.abs(np.asarray(sig_hs.sigma_c_kij.point(0)) - sig_res_np)))
-                assert err_sig < 1e-13, (
-                    f"Sigma_c host-staged parity failed (trs={trs_allowed}, {sym_kind}, T{tier}): {err_sig:.3e}"
-                )
+            # End-to-end Sigma_c from host-staged PPMBuildResult (with consume_ppm=True)
+            sig_hs = compute_sigma_c_ppm_omega_grid(
+                wfns, ppm_hs, meta, mesh,
+                ppm_cfg=cfg.ppm, sigma_cfg=cfg.sigma, mpa_cfg=cfg.mpa,
+                ansatz="gn_ppm", screening_diagrams=ScreeningDiagrams.W_RPA,
+                omega_grid_ry=omega_grid_ry, consume_ppm=True,
+                print_fn=lambda *a, **k: None,
+            )
+            err_sig = float(np.max(np.abs(np.asarray(sig_hs.sigma_c_kij.point(0)) - sig_res_np)))
+            assert err_sig < 1e-13, (
+                f"Sigma_c host-staged parity failed (trs={trs_allowed}, {sym_kind}): {err_sig:.3e}"
+            )
 
     # 3. IBZ == nosym physical invariance (with coarsen_extreme_tails=False, as required for
     #    strict parity gates because exact-int64 order-statistic tie-breaks can split symmetry
@@ -804,7 +852,7 @@ def test_w24c_3_fused_gn_ppm_all_4_sym_trs_and_ibz_invariance_p4(monkeypatch, tr
                 ComputeMode.GN_PPM, wfns, V_sp, quad=quad, e_ref=e_ref, sym=sym,
                 centroid_indices=cidx, config=cfg_exact, meta=meta, mesh_xy=mesh,
                 run_dir="/tmp", label="exact_hs", material_class="insulator",
-                _force_host_staged=True, _force_dyson_tier=2,
+                _force_host_staged=True,
                 _coarsen_extreme_tails=False,
                 release_v=True, release_w0=True, print_fn=lambda *a, **k: None,
             )
@@ -983,7 +1031,7 @@ def test_w24c_4_persist_w0_w0_lr_and_disk_backed_w0_p4(monkeypatch, tmp_path):
             mode="host_staged", dyson_tier=2, disk_backed_w0=True,
             reason="test_disk_backed_w0",
             resident_peak_bytes=0.0, staged_peak_bytes=0.0,
-            dyson_t1_bytes=0.0, dyson_t2_bytes=0.0,
+            dyson_t2_bytes=0.0,
             budget_bytes=0.0, host_bytes=0.0,
         )
         V_spill_op = dataclasses.replace(V_q, values=collectives.spill_to_q_host(V_q.values, delete=False))
@@ -1526,15 +1574,27 @@ def test_w24h_1_post_dyson_chunk_room_exact_cap_p4(monkeypatch):
             f"Tier 2 write_output=False must block_until_ready before chunk_room(None): {events}"
         )
 
-        # Tier 1 (V_spill + resident chi, write_output=False, no pending writer)
+        # Resident q-chunked (V_res + chi_res, write_output=False) also blocks before chunk_room(None)
         events.clear()
-        chi_res_f1 = device_put_process_local(chi_np, face)
-        fn_f2(V_spill, chi_res_f1, pref, write_output=False)
-        withdraw_idx_1 = events.index(("chunk_room", None))
-        block_idxs_1 = [i for i, ev in enumerate(events) if ev[0] == "block_until_ready"]
-        assert block_idxs_1 and max(block_idxs_1) < withdraw_idx_1, (
-            f"Tier 1 write_output=False must block_until_ready before chunk_room(None): {events}"
+        V_res_f = device_put_process_local(V_np, face)
+        chi_res_f = device_put_process_local(chi_np, face)
+        w_isdf._w_solve_cache.clear()
+        fn_res_q = w_isdf._get_w_solve_fn(
+            mesh, 2, n_ext, n_ext, mode="distributed", room=10 << 30, q_chunk=1,
         )
+        V_res_2 = device_put_process_local(np.concatenate([V_np, V_np], axis=0), face)
+        chi_res_2 = device_put_process_local(np.concatenate([chi_np, chi_np], axis=0), face)
+        fn_res_q(V_res_2, chi_res_2, pref, write_output=False)
+        withdraw_idx_r = events.index(("chunk_room", None))
+        block_idxs_r = [i for i, ev in enumerate(events) if ev[0] == "block_until_ready"]
+        assert block_idxs_r and max(block_idxs_r) < withdraw_idx_r, (
+            f"Resident q-chunked write_output=False must block_until_ready before chunk_room(None): {events}"
+        )
+        # Direct _solve_dist refuses mixed (V_spill, device chi) (callers must enter via solve_w)
+        with pytest.raises(ValueError, match="solve_w"):
+            fn_f2(V_spill, chi_res_f, pref, write_output=False)
+        V_res_f.delete()
+        chi_res_f.delete()
     finally:
         memory._RUN.clear()
         memory._RUN.update(saved_run)
@@ -1849,7 +1909,7 @@ def test_w24h_4_fused_wgate_cpu_sigma_count_and_e2e_parity_p4(monkeypatch, trs_a
                 ComputeMode.GN_PPM, wfns, V_sp, quad=quad, e_ref=e_ref, sym=sym,
                 centroid_indices=cidx, config=cfg, meta=meta, mesh_xy=mesh,
                 run_dir="/tmp", label="w24h_hs", material_class="insulator",
-                _force_host_staged=True, _force_dyson_tier=2,
+                _force_host_staged=True,
                 _coarsen_extreme_tails=False,
                 release_v=True, release_w0=True, print_fn=lambda *a, **k: None,
             )
@@ -2144,4 +2204,241 @@ def test_w24i_invalid_static_reconstruction_deletes_om_q_no_leak_p4(monkeypatch)
             omega_grid_ry=omega_grid_ry, consume_ppm=True,
             print_fn=lambda *a, **k: None,
         )
+
+
+def test_w24j_lr_channels_1q_qhostspill_parity_and_aot_scaling_p4(monkeypatch, tmp_path):
+    """Verify 1-q lr_channels begin()/finish():
+    - Native QHostSpill & HostSpill support (< 1e-14 parity vs device jax.Array for 2D & 3D,
+      including n_q == 1 without deleting caller arrays or releasing QHostSpill slots).
+    - len(LC._LR_COMPILED) == 3 (fchi@1, chif@1, dressed@Q), zero extra compiles on repeat,
+      and memory.admit called once per contraction (admit=(q == 0)).
+    - AOT compiled_new_bytes of 1-q fchi drops proportionally vs full-Q fchi.
+    """
+    from common import collectives
+    from common.collectives import device_put_process_local
+    from ffi import _services as _svc
+    from gw import lr_channels as LC
+    from gw import restart_q_storage as RQS
+    from gw import w_isdf as _WI
+    from lxkit import memory
+    from runtime.aot_memory import compiled_new_bytes
+    from runtime.padding import padded_mu_extent
+
+    _svc.ensure_on_path()
+    from vcoul import lr_channels as _vcoul_lr
+
+    mesh = _mesh4((2, 2))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    row_sh = NamedSharding(mesh, P(None, None, ("x", "y")))
+    monkeypatch.setattr(memory, "room", lambda **kw: 1 << 40)
+    monkeypatch.setattr(_WI, "_w_solve_pref_scalar", lambda _m: 1.0)
+
+    # 1. Parity across 2D (nq=4), 3D (nq=2), and n_q=1 (device, QHostSpill, HostSpill)
+    for sys_dim, kgrid in ((2, (2, 2, 1)), (3, (2, 1, 1)), (3, (1, 1, 1))):
+        rng = np.random.default_rng(24910 + sys_dim * 10 + int(np.prod(kgrid)))
+        nq = int(np.prod(kgrid))
+        q_frac = np.stack(np.unravel_index(np.arange(nq), kgrid), 1) / np.asarray(kgrid, np.float64)
+        bvec = np.diag([0.5, 0.5, 0.25]) if sys_dim == 2 else np.diag([0.6, 0.6, 0.6])
+        cell_vol = float((2.0 * np.pi) ** 3 / abs(np.linalg.det(bvec)))
+        n_rmu = 10
+        carrier = int(padded_mu_extent(n_rmu, mesh))
+        n_z = 2 if sys_dim == 2 else 0
+        ch = _vcoul_lr(q_frac, bvec=bvec, sys_dim=sys_dim, n_z=n_z)
+        n_ch = int(ch.gvec.shape[1])
+
+        F_np = np.zeros((nq, n_ch, carrier), dtype=np.complex128)
+        F_np[:, :, :n_rmu] = (
+            rng.normal(size=(nq, n_ch, n_rmu)) + 1j * rng.normal(size=(nq, n_ch, n_rmu))
+        ) * 0.1
+        chi0_np = np.zeros((nq, carrier, carrier), dtype=np.complex128)
+        W_np = np.zeros((nq, carrier, carrier), dtype=np.complex128)
+        eye_l = np.eye(n_rmu, dtype=np.complex128)
+        for q in range(nq):
+            a = rng.normal(size=(n_rmu, n_rmu)) + 1j * rng.normal(size=(n_rmu, n_rmu))
+            b = rng.normal(size=(n_rmu, n_rmu)) + 1j * rng.normal(size=(n_rmu, n_rmu))
+            F_q = F_np[q, :, :n_rmu]
+            v_l = F_q.conj().T @ np.diag(np.asarray(ch.v[q], dtype=np.float64)) @ F_q + 0.05 * (a @ a.conj().T) + 0.5 * eye_l
+            c_l = -0.01 * (b @ b.conj().T + 0.2 * eye_l)
+            chi0_np[q, :n_rmu, :n_rmu] = c_l
+            W_np[q, :n_rmu, :n_rmu] = np.linalg.solve(eye_l - v_l @ c_l, v_l)
+
+        # Analytic Woodbury reference
+        G_r = F_np + (F_np @ chi0_np) @ W_np
+        Q_r = G_r @ (chi0_np @ F_np.conj().transpose(0, 2, 1))
+        A_r = np.eye(n_ch)[None] + Q_r * np.asarray(ch.v)[:, None, :]
+        exp_Ft = np.linalg.solve(A_r, G_r)
+        exp_P = np.linalg.solve(A_r, Q_r)
+        exp_P = 0.5 * (exp_P + exp_P.conj().transpose(0, 2, 1))
+
+        F_dev = device_put_process_local(F_np, row_sh)
+        chi0_dev = device_put_process_local(chi0_np, face)
+        W_dev = device_put_process_local(W_np, face)
+        chi0_qhost = collectives.spill_to_q_host(chi0_dev, delete=False)
+        W_qhost = collectives.spill_to_q_host(W_dev, delete=False)
+        chi0_hspill = collectives.HostSpill(
+            shape=tuple(chi0_dev.shape), sharding=chi0_dev.sharding,
+            shards=[(s.device, np.asarray(s.data).copy()) for s in chi0_dev.addressable_shards],
+        )
+        W_hspill = collectives.HostSpill(
+            shape=tuple(W_dev.shape), sharding=W_dev.sharding,
+            shards=[(s.device, np.asarray(s.data).copy()) for s in W_dev.addressable_shards],
+        )
+        cfg_lr = NS(input_dir=str(tmp_path), head=NS(mc_average_vcoul_body=False))
+        meta_lr = NS(
+            sys_dim=sys_dim, n_rmu=n_rmu, kgrid=kgrid, nk_tot=nq,
+            cell_volume=cell_vol, bvec=bvec, mu_basis=None,
+            nspin=1, nspinor=1, nspinor_wfnfile=1,
+        )
+        wedge_lr = ({"q_irr_frac": q_frac}, None)
+
+        LC._LR_COMPILED.clear()
+        admit_names: list[str] = []
+        orig_admit = memory.admit
+
+        def _spy_admit(name, *a, **k):
+            admit_names.append(str(name))
+            return orig_admit(name, *a, **k)
+
+        monkeypatch.setattr(memory, "admit", _spy_admit)
+        with RQS.capture_scope():
+            RQS.deposit_bare_lr_channels(
+                dict(
+                    F_spill=collectives.spill_to_host(F_dev),
+                    q_frac=np.ascontiguousarray(q_frac, dtype=np.float64),
+                    bvec=np.ascontiguousarray(bvec, dtype=np.float64),
+                    cell_volume=cell_vol, sys_dim=sys_dim, n_z=n_z,
+                    gvec=np.ascontiguousarray(ch.gvec, dtype=np.int32),
+                    n_rmu=n_rmu,
+                    mesh_shape=(int(mesh.shape["x"]), int(mesh.shape["y"])),
+                    device_ids=tuple(int(d.id) for d in np.asarray(mesh.devices).flat),
+                )
+            )
+            # Device array path
+            admit_names.clear()
+            st_dev = LC.begin(chi0_dev, config=cfg_lr, meta=meta_lr, sym=None,
+                              centroid_indices=None, wedge=wedge_lr, mesh_xy=mesh)
+            assert st_dev is not None
+            assert not chi0_dev.is_deleted() and not st_dev["F_run"].is_deleted()
+            LC.finish(st_dev, W_dev)
+            assert not W_dev.is_deleted()
+            res_dev = RQS.take_lr_channels()
+            assert len(LC._LR_COMPILED) == 3, f"Expected 3 cached LR programs, got {len(LC._LR_COMPILED)}"
+            # One admit per contraction regardless of nq!
+            assert admit_names.count("LR F chi") == 1
+            assert admit_names.count("LR chi Fh") == 1
+            assert admit_names.count("LR F chi W (1-q)") == 1
+            assert admit_names.count("LR Woodbury dressing") == 1
+            keys_after_dev = set(LC._LR_COMPILED)
+
+            # QHostSpill path (must NOT release chi0_qhost slots!)
+            chi0_nbytes_before = collectives.q_host_spill_nbytes(chi0_qhost)
+            st_qh = LC.begin(chi0_qhost, config=cfg_lr, meta=meta_lr, sym=None,
+                             centroid_indices=None, wedge=wedge_lr, mesh_xy=mesh)
+            assert collectives.q_host_spill_nbytes(chi0_qhost) == chi0_nbytes_before
+            LC.finish(st_qh, W_qhost)
+            res_qh = RQS.take_lr_channels()
+            assert set(LC._LR_COMPILED) == keys_after_dev, "QHostSpill path must trigger 0 extra compiles"
+
+            # HostSpill path
+            st_hs = LC.begin(chi0_hspill, config=cfg_lr, meta=meta_lr, sym=None,
+                             centroid_indices=None, wedge=wedge_lr, mesh_xy=mesh)
+            LC.finish(st_hs, W_hspill)
+            res_hs = RQS.take_lr_channels()
+            assert set(LC._LR_COMPILED) == keys_after_dev, "HostSpill path must trigger 0 extra compiles"
+        RQS.clear_bare_lr_channels()
+        monkeypatch.setattr(memory, "admit", orig_admit)
+
+        for lbl, got in (("dev", res_dev), ("qhost", res_qh), ("hspill", res_hs)):
+            assert got is not None
+            assert float(np.max(np.abs(np.asarray(got["Ft"]) - exp_Ft))) < 1e-14, f"{lbl} Ft mismatch"
+            assert float(np.max(np.abs(np.asarray(got["P"]) - exp_P))) < 1e-14, f"{lbl} P mismatch"
+
+    # 2. AOT temp scaling: 1-q fchi executable uses ~1/Q temp bytes vs Q-batched fchi
+    fchi, chif, _ = LC._lr_programs(mesh)
+    nq_scale, nl_scale, mu_scale = 5, 4, 64
+    f_q = device_put_process_local(np.zeros((nq_scale, nl_scale, mu_scale), dtype=np.complex128), row_sh)
+    c_q = device_put_process_local(np.zeros((nq_scale, mu_scale, mu_scale), dtype=np.complex128), face)
+    f_1 = device_put_process_local(np.zeros((1, nl_scale, mu_scale), dtype=np.complex128), row_sh)
+    c_1 = device_put_process_local(np.zeros((1, mu_scale, mu_scale), dtype=np.complex128), face)
+    b_fchi_q = compiled_new_bytes(fchi.lower(f_q, c_q, np.float64(1.0)).compile())
+    b_fchi_1 = compiled_new_bytes(fchi.lower(f_1, c_1, np.float64(1.0)).compile())
+    b_chif_q = compiled_new_bytes(chif.lower(c_q, f_q, np.float64(1.0)).compile())
+    b_chif_1 = compiled_new_bytes(chif.lower(c_1, f_1, np.float64(1.0)).compile())
+    assert b_fchi_1 < b_fchi_q / 2.5, f"expected ~5x AOT drop for 1-q fchi: {b_fchi_1} vs {b_fchi_q}"
+    assert b_chif_1 < b_chif_q / 2.5, f"expected ~5x AOT drop for 1-q chif: {b_chif_1} vs {b_chif_q}"
+
+
+def test_w24j_dyson_pinned_burst_flush_guard_p4(monkeypatch):
+    """Verify PJRT pinned-memory burst guard in w_isdf._solve_dist:
+    - When 1*M shard < _PINNED_BURST_FLUSH_BYTES (e.g. 4x4), q H2D precedes q-1 flush (full overlap).
+    - When 1*M shard >= _PINNED_BURST_FLUSH_BYTES (e.g. 8x8), q-1 flush precedes q H2D (no overlap burst).
+    """
+    import importlib
+    from common import collectives
+    from common.collectives import device_put_process_local
+    from gw import w_isdf
+    from gw.w_isdf import solve_w
+
+    mesh = _mesh4((2, 2))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    _dla_plan = importlib.import_module("distrib_la.plan")
+    _orig_resolve = _dla_plan.resolve_backend
+    monkeypatch.setattr(
+        _dla_plan, "resolve_backend",
+        lambda op, req, m, **kw: (
+            _orig_resolve(op, "native2d", m, **kw)
+            if (op == "solve_lu" and str(req).strip().lower() == "distributed")
+            else _orig_resolve(op, req, m, **kw)
+        ),
+    )
+
+    nq, n_ext = 3, 12
+    rng = np.random.default_rng(24920)
+    V_np = np.zeros((nq, n_ext, n_ext), dtype=np.complex128)
+    chi_np = np.zeros((nq, n_ext, n_ext), dtype=np.complex128)
+    for q in range(nq):
+        a = rng.normal(size=(n_ext, n_ext)) * 0.1
+        V_np[q] = a @ a.T + np.eye(n_ext)
+        chi_np[q] = -0.1 * np.eye(n_ext)
+    meta = NS(n_rmu=n_ext, nk_tot=nq, kgrid=(nq, 1, 1), nspin=1, nspinor=1, nspinor_wfnfile=1)
+
+    for label, thresh in (("overlap_small_shard", 512 * 1024 * 1024), ("flush_before_h2d_large_shard", 1)):
+        monkeypatch.setattr(w_isdf, "_PINNED_BURST_FLUSH_BYTES", thresh)
+        w_isdf._w_solve_cache.clear()
+        V_sp = collectives.spill_to_q_host(device_put_process_local(V_np, face), delete=True)
+        chi_sp = collectives.spill_to_q_host(device_put_process_local(chi_np, face), delete=True)
+        W_out = collectives.allocate_q_host_spill((nq, n_ext, n_ext), np.complex128, face)
+
+        events: list[tuple] = []
+        orig_slice = collectives.slice_host_spill
+
+        def _spy_slice(sp, q0, q1):
+            events.append(("h2d", int(q0)))
+            return orig_slice(sp, q0, q1)
+
+        class _SpyWriter(collectives.AsyncQHostWriter):
+            def flush(self):
+                events.append(("flush",))
+                return super().flush()
+
+            def submit(self, spill, q0, arr, **kw):
+                events.append(("submit", int(q0)))
+                return super().submit(spill, q0, arr, **kw)
+
+        monkeypatch.setattr(collectives, "slice_host_spill", _spy_slice)
+        with _SpyWriter() as wr:
+            solve_w(
+                V_sp, chi_sp, meta, mesh, dyson_solver="distributed",
+                out_host=W_out, release_chi=True, write_output=True, async_writer=wr,
+            )
+        monkeypatch.setattr(collectives, "slice_host_spill", orig_slice)
+        # Inspect ordering between submit(0) and first h2d(1):
+        sub0 = events.index(("submit", 0))
+        h2d1 = events.index(("h2d", 1))
+        between = events[sub0 + 1:h2d1]
+        if label == "overlap_small_shard":
+            assert ("flush",) not in between, f"small shard must overlap D2H(0)/H2D(1): {events}"
+        else:
+            assert ("flush",) in between, f"large shard (>=512 MiB) must flush D2H(0) before H2D(1): {events}"
+
 

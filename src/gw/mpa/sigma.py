@@ -2991,32 +2991,19 @@ def _stage_host_slab(slab_bundle, slab_idx: int) -> jax.Array:
     return restore_from_host(HostSpill(shape=global_slab_shape, sharding=sharding, shards=shards))
 
 
-def _q_host_spill_row_slab(spill, slab_start: int, slab_rows: int, sharding_4d) -> jax.Array:
-    """Slice local rows ``[slab_start, slab_start + slab_rows)`` from a 3D QHostSpill into 4D."""
-    from common.collectives import HostSpill, restore_from_host
+def _q_host_spill_row_slab(
+    spill,
+    slab_start: int,
+    slab_rows: int,
+    sharding_4d,
+    *,
+    consume: bool = False,
+) -> jax.Array:
+    """Stream local rows ``[slab_start, slab_start + slab_rows)`` from a 3D QHostSpill into 4D."""
+    from common.collectives import stream_q_host_row_slab_4d
 
-    nq = int(spill.shape[0])
-    n_mu_col = int(spill.shape[2])
-    if nq == 0 or spill.q_shards[0] is None:
-        raise RuntimeError("MemoryPoleSource.read_row_slab: QHostSpill is empty or released")
-    px = int(sharding_4d.mesh.shape["x"])
-    local_devices = list(spill.q_shards[0].keys())
-    s0 = int(slab_start)
-    s1 = s0 + int(slab_rows)
-    shards = []
-    for dev in local_devices:
-        parts = []
-        for q in range(nq):
-            slot = spill.q_shards[q]
-            if slot is None:
-                raise RuntimeError(
-                    f"MemoryPoleSource.read_row_slab: q={q} was already released from QHostSpill"
-                )
-            parts.append(slot[dev][:, s0:s1, :])
-        arr_np = np.concatenate(parts, axis=0)[None, ...]
-        shards.append((dev, np.ascontiguousarray(arr_np)))
-    global_shape = (1, nq, px * int(slab_rows), n_mu_col)
-    return restore_from_host(HostSpill(shape=global_shape, sharding=sharding_4d, shards=shards))
+    return stream_q_host_row_slab_4d(
+        spill, slab_start, slab_rows, sharding_4d, consume=bool(consume))
 
 
 def _merge_pole_summary(dst: dict, src: dict) -> dict:
@@ -3560,8 +3547,10 @@ def _integrate_sigma_batches(
         if slab_plan is not None and not needs_pack:
             # Direct K-slab streaming from QHostSpill: full pole_store NEVER materializes on GPU!
             for slab_idx in range(slab_plan.n_slabs):
+                _consume_last = bool(consume_poles and slab_idx == slab_plan.n_slabs - 1)
                 Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
-                    slab_plan.slab_starts[slab_idx], slab_plan.S_rows, include_odd=True)
+                    slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
+                    include_odd=True, consume=_consume_last)
                 slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
                 try:
                     _run_batch_windows(0, 1, Omega_s, B_s, B_odd_s, slab_win_dev=slab_win_dev)
@@ -4037,10 +4026,7 @@ class MemoryPoleSource:
                         f"MemoryPoleSource: active_mask has {int(np.count_nonzero(mask_np))} "
                         f"active slots; expected n_mu = {n_mu}"
                     )
-                mask_dev = device_put_process_local_cached(
-                    mask_np, NamedSharding(mesh_xy, P()))
-                keep_fn = _active_mu_fn(sharding_3d, True)
-                keep_extra = (mask_dev,)
+                mask_1d = mask_np
             else:
                 n_pad = int(padded_mu_extent(n_mu, mesh_xy) if axis is None else axis.carrier)
                 if shape[2:] != (n_pad, n_pad):
@@ -4048,8 +4034,7 @@ class MemoryPoleSource:
                         f"MemoryPoleSource: mu extent {shape[2:]} is not the store's "
                         f"read extent ({n_pad}, {n_pad}) for n_mu = {n_mu}"
                     )
-                keep_fn = _logical_mu_fn(sharding_3d, n_mu, True)
-                keep_extra = ()
+                mask_1d = np.arange(n_pad) < n_mu
 
             nq_tot = raw_shape[0]
             if consume:
@@ -4062,21 +4047,154 @@ class MemoryPoleSource:
                     _coll.allocate_q_host_spill(raw_shape, B_odd_p.dtype, sharding_3d)
                 )
 
-            for q in range(nq_tot):
-                om_q = keep_fn(_coll.slice_host_spill(Omega_p, q, q + 1), *keep_extra)
-                b_q = keep_fn(_coll.slice_host_spill(B_p, q, q + 1), *keep_extra)
-                d_q = (
-                    None if B_odd_p is None else
-                    keep_fn(_coll.slice_host_spill(B_odd_p, q, q + 1), *keep_extra)
-                )
-                refuse_bad_pole_fields(
-                    om_q[None], b_q[None], None if d_q is None else d_q[None],
-                    where=f"MemoryPoleSource[host_staged, q={q}]",
-                )
-                _coll.write_q_host_slice(om_dst, q, om_q, delete=True)
-                _coll.write_q_host_slice(b_dst, q, b_q, delete=True)
-                if d_dst is not None and d_q is not None:
-                    _coll.write_q_host_slice(d_dst, q, d_q, delete=True)
+            _can_cpu_mask = (
+                Omega_p.sharding == sharding_3d
+                and B_p.sharding == sharding_3d
+                and (B_odd_p is None or B_odd_p.sharding == sharding_3d)
+                and set(mesh_xy.axis_names) == {"x", "y"}
+                and (int(mesh_xy.devices.size) == int(jax.device_count())
+                     or _coll.process_count() <= 1)
+            )
+            if _can_cpu_mask:
+                idx_map = sharding_3d.addressable_devices_indices_map(raw_shape)
+                dev_masks = {}
+                for dev, slices in idx_map.items():
+                    rm = mask_1d[slices[1]]
+                    cm = mask_1d[slices[2]]
+                    dev_masks[dev] = (rm, cm, bool(np.all(rm)), bool(np.all(cm)))
+
+                def _apply_host_mask(buf, rm, cm, all_r, all_c, in_place: bool):
+                    arr = np.asarray(buf)
+                    if in_place:
+                        if all_r and all_c:
+                            return arr
+                        if arr.flags.writeable:
+                            if not all_r:
+                                arr[:, ~rm, :] = 0
+                            if not all_c:
+                                arr[:, :, ~cm] = 0
+                            return arr
+                        dirty = (
+                            ((not all_r) and bool(np.any(arr[:, ~rm, :] != 0)))
+                            or ((not all_c) and bool(np.any(arr[:, :, ~cm] != 0)))
+                        )
+                        if not dirty:
+                            return arr
+                        arr = np.array(arr, copy=True, order="C")
+                        if not all_r:
+                            arr[:, ~rm, :] = 0
+                        if not all_c:
+                            arr[:, :, ~cm] = 0
+                        return arr
+                    out_arr = np.array(arr, copy=True, order="C")
+                    if not all_r:
+                        out_arr[:, ~rm, :] = 0
+                    if not all_c:
+                        out_arr[:, :, ~cm] = 0
+                    return out_arr
+
+                _CPU_CHUNK_BYTES = 16 * 1024 * 1024
+                local_counts = np.zeros((nq_tot, 2), dtype=np.int64)
+                for q in range(nq_tot):
+                    om_slot = Omega_p.q_shards[q]
+                    b_slot = B_p.q_shards[q]
+                    d_slot = None if B_odd_p is None else B_odd_p.q_shards[q]
+                    if om_slot is None or b_slot is None or (B_odd_p is not None and d_slot is None):
+                        raise RuntimeError(
+                            f"QHostSpill slot q={q} is unallocated or was already released"
+                        )
+                    if not consume:
+                        om_dst.q_shards[q] = {}
+                        b_dst.q_shards[q] = {}
+                        if d_dst is not None:
+                            d_dst.q_shards[q] = {}
+                    nf_q = 0
+                    bc_q = 0
+                    for dev, om_buf in om_slot.items():
+                        rm, cm, all_r, all_c = dev_masks[dev]
+                        om_arr = _apply_host_mask(om_buf, rm, cm, all_r, all_c, bool(consume))
+                        b_arr = _apply_host_mask(b_slot[dev], rm, cm, all_r, all_c, bool(consume))
+                        d_arr = (
+                            None if d_slot is None else
+                            _apply_host_mask(d_slot[dev], rm, cm, all_r, all_c, bool(consume))
+                        )
+                        om_dst.q_shards[q][dev] = om_arr
+                        b_dst.q_shards[q][dev] = b_arr
+                        if d_dst is not None and d_arr is not None:
+                            d_dst.q_shards[q][dev] = d_arr
+
+                        local_rows = int(om_arr.shape[1])
+                        local_cols = int(om_arr.shape[2])
+                        chunk_rows = max(1, _CPU_CHUNK_BYTES // max(1, local_cols * 16))
+                        om_is_c = np.iscomplexobj(om_arr)
+                        b_is_c = np.iscomplexobj(b_arr)
+                        d_is_c = (d_arr is not None) and np.iscomplexobj(d_arr)
+                        for r0 in range(0, local_rows, chunk_rows):
+                            r1 = min(local_rows, r0 + chunk_rows)
+                            om_c = om_arr[:, r0:r1, :]
+                            b_c = b_arr[:, r0:r1, :]
+                            finite = (
+                                (np.isfinite(om_c.real) & np.isfinite(om_c.imag))
+                                if om_is_c else np.isfinite(om_c)
+                            )
+                            finite = finite & (
+                                (np.isfinite(b_c.real) & np.isfinite(b_c.imag))
+                                if b_is_c else np.isfinite(b_c)
+                            )
+                            if d_arr is None:
+                                live = np.abs(b_c) > 0.0
+                            else:
+                                d_c = d_arr[:, r0:r1, :]
+                                finite = finite & (
+                                    (np.isfinite(d_c.real) & np.isfinite(d_c.imag))
+                                    if d_is_c else np.isfinite(d_c)
+                                )
+                                live = (np.abs(b_c + d_c) > 0.0) | (np.abs(b_c - d_c) > 0.0)
+                            bad_om = (
+                                ((om_c.real <= 0.0) | (om_c.imag > 0.0))
+                                if om_is_c else (om_c <= 0.0)
+                            )
+                            nf_q += int(np.count_nonzero(~finite))
+                            bc_q += int(np.count_nonzero(live & bad_om))
+                    local_counts[q, 0] = nf_q
+                    local_counts[q, 1] = bc_q
+                global_counts = np.sum(
+                    _coll.all_gather_processes(local_counts), axis=0, dtype=np.int64)
+                for q in range(nq_tot):
+                    where = f"MemoryPoleSource[host_staged, q={q}]"
+                    n_nf = int(global_counts[q, 0])
+                    n_bc = int(global_counts[q, 1])
+                    if n_nf:
+                        raise ValueError(
+                            f"{where} refuses {n_nf} non-finite pole/residue elements")
+                    if n_bc:
+                        raise ValueError(
+                            f"{where} refuses {n_bc} live poles with Re Omega <= 0 "
+                            "or Im Omega > 0")
+            else:
+                if self.already_packed and active_mask is not None:
+                    mask_dev = device_put_process_local_cached(
+                        mask_1d, NamedSharding(mesh_xy, P()))
+                    keep_fn = _active_mu_fn(sharding_3d, True)
+                    keep_extra = (mask_dev,)
+                else:
+                    keep_fn = _logical_mu_fn(sharding_3d, n_mu, True)
+                    keep_extra = ()
+                for q in range(nq_tot):
+                    om_q = keep_fn(_coll.slice_host_spill(Omega_p, q, q + 1), *keep_extra)
+                    b_q = keep_fn(_coll.slice_host_spill(B_p, q, q + 1), *keep_extra)
+                    d_q = (
+                        None if B_odd_p is None else
+                        keep_fn(_coll.slice_host_spill(B_odd_p, q, q + 1), *keep_extra)
+                    )
+                    refuse_bad_pole_fields(
+                        om_q[None], b_q[None], None if d_q is None else d_q[None],
+                        where=f"MemoryPoleSource[host_staged, q={q}]",
+                    )
+                    _coll.write_q_host_slice(om_dst, q, om_q, delete=True)
+                    _coll.write_q_host_slice(b_dst, q, b_q, delete=True)
+                    if d_dst is not None and d_q is not None:
+                        _coll.write_q_host_slice(d_dst, q, d_q, delete=True)
             self.Omega = om_dst
             self.B = b_dst
             self.B_odd = d_dst
@@ -4139,12 +4257,187 @@ class MemoryPoleSource:
 
     def summarize_host_staged(self, branches, *, regularization_width_ry, edge_factor,
                               extra_edges=None):
-        """Exact 1-q pole census over host-staged QHostSpill poles (peak GPU <= 2.5*M)."""
+        """Exact pole census over host-staged QHostSpill poles (0 B H2D on disjoint P(None,'x','y'))."""
         from common import collectives as _coll
+        from .sigma_windows import _geometry
+
         if not self.host_staged:
             raise RuntimeError("summarize_host_staged called on resident MemoryPoleSource")
         nq = int(self.Omega.shape[0])
-        merged: dict = {}
+        _can_cpu_census = (
+            isinstance(self.Omega, _coll.QHostSpill)
+            and isinstance(self.B, _coll.QHostSpill)
+            and (self.B_odd is None or isinstance(self.B_odd, _coll.QHostSpill))
+            and getattr(self.Omega.sharding, "mesh", None) == self.mesh_xy
+            and getattr(self.Omega.sharding, "spec", None) == P(None, "x", "y")
+            and self.B.sharding == self.Omega.sharding
+            and (self.B_odd is None or self.B_odd.sharding == self.Omega.sharding)
+            and set(self.mesh_xy.axis_names) == {"x", "y"}
+            and (int(self.mesh_xy.devices.size) == int(jax.device_count())
+                 or _coll.process_count() <= 1)
+        )
+        if _can_cpu_census:
+            if self.B.shape != self.Omega.shape:
+                raise ValueError("Omega_poles and B_poles must have identical shapes")
+            _omega_max, _eta, _edges, selectors = _geometry(
+                branches, regularization_width_ry, edge_factor)
+            if extra_edges:
+                for edge in extra_edges:
+                    for key, sel_b in pole_edge_selectors(edge):
+                        selectors[key] = sel_b
+            sel_names = tuple(selectors.keys())
+            sel_bounds = tuple(np.asarray(selectors[k], dtype=np.float64) for k in sel_names)
+            n_sel = len(sel_names)
+            nf_om = nf_b = nf_d = nf_bres = n_bad = 0
+            has_sel = np.zeros(n_sel, dtype=bool)
+            a_min = np.full(n_sel, np.inf, dtype=np.float64)
+            a_max = np.full(n_sel, -np.inf, dtype=np.float64)
+            g_min = np.full(n_sel, np.inf, dtype=np.float64)
+            g_max = np.full(n_sel, -np.inf, dtype=np.float64)
+            _CPU_CHUNK_BYTES = 16 * 1024 * 1024
+
+            for q in range(nq):
+                om_slot = self.Omega.q_shards[q]
+                b_slot = self.B.q_shards[q]
+                d_slot = None if self.B_odd is None else self.B_odd.q_shards[q]
+                if om_slot is None or b_slot is None or (self.B_odd is not None and d_slot is None):
+                    raise RuntimeError(
+                        f"QHostSpill slot q={q} is unallocated or was already released"
+                    )
+                for dev, om_buf in om_slot.items():
+                    om_arr = np.asarray(om_buf)
+                    b_arr = np.asarray(b_slot[dev])
+                    d_arr = None if d_slot is None else np.asarray(d_slot[dev])
+                    local_rows = int(om_arr.shape[1])
+                    local_cols = int(om_arr.shape[2])
+                    chunk_rows = max(1, _CPU_CHUNK_BYTES // max(1, local_cols * 16))
+                    om_is_c = np.iscomplexobj(om_arr)
+                    b_is_c = np.iscomplexobj(b_arr)
+                    d_is_c = (d_arr is not None) and np.iscomplexobj(d_arr)
+                    for r0 in range(0, local_rows, chunk_rows):
+                        r1 = min(local_rows, r0 + chunk_rows)
+                        om_c = om_arr[:, r0:r1, :]
+                        b_c = b_arr[:, r0:r1, :]
+                        fin_om = (
+                            (np.isfinite(om_c.real) & np.isfinite(om_c.imag))
+                            if om_is_c else np.isfinite(om_c)
+                        )
+                        nf_om += int(np.count_nonzero(~fin_om))
+                        fin_b = (
+                            (np.isfinite(b_c.real) & np.isfinite(b_c.imag))
+                            if b_is_c else np.isfinite(b_c)
+                        )
+                        nf_b += int(np.count_nonzero(~fin_b))
+                        if d_arr is None:
+                            b_res_c = b_c
+                            fin_bres = fin_b
+                        else:
+                            d_c = d_arr[:, r0:r1, :]
+                            fin_d = (
+                                (np.isfinite(d_c.real) & np.isfinite(d_c.imag))
+                                if d_is_c else np.isfinite(d_c)
+                            )
+                            nf_d += int(np.count_nonzero(~fin_d))
+                            plus = b_c + d_c
+                            minus = b_c - d_c
+                            b_res_c = np.where(np.abs(plus) > 0.0, plus, minus)
+                            fin_bres = (
+                                (np.isfinite(b_res_c.real) & np.isfinite(b_res_c.imag))
+                                if np.iscomplexobj(b_res_c) else np.isfinite(b_res_c)
+                            )
+                        nf_bres += int(np.count_nonzero(~fin_bres))
+                        live = fin_bres & (np.abs(b_res_c) > 0.0)
+                        a_c = om_c.real if om_is_c else om_c
+                        if om_is_c:
+                            g_c = -om_c.imag
+                            n_bad += int(np.count_nonzero(live & ((a_c <= 0.0) | (g_c < 0.0))))
+                        else:
+                            n_bad += int(np.count_nonzero(live & (a_c <= 0.0)))
+                        a_live = a_c[live]
+                        if a_live.size == 0:
+                            continue
+                        if om_is_c:
+                            g_live = g_c[live]
+                            for s_idx, bnd in enumerate(sel_bounds):
+                                m = (
+                                    (a_live > bnd[0]) & (a_live <= bnd[1])
+                                    & (g_live >= bnd[2]) & (g_live > bnd[3])
+                                    & (g_live < bnd[4]) & (g_live <= bnd[5])
+                                )
+                                if np.any(m):
+                                    has_sel[s_idx] = True
+                                    am = a_live[m]
+                                    gm = g_live[m]
+                                    lo_a = float(am.min())
+                                    hi_a = float(am.max())
+                                    lo_g = float(gm.min())
+                                    hi_g = float(gm.max())
+                                    if lo_a < a_min[s_idx]:
+                                        a_min[s_idx] = lo_a
+                                    if hi_a > a_max[s_idx]:
+                                        a_max[s_idx] = hi_a
+                                    if lo_g < g_min[s_idx]:
+                                        g_min[s_idx] = lo_g
+                                    if hi_g > g_max[s_idx]:
+                                        g_max[s_idx] = hi_g
+                        else:
+                            for s_idx, bnd in enumerate(sel_bounds):
+                                if not (0.0 >= bnd[2] and 0.0 > bnd[3]
+                                        and 0.0 < bnd[4] and 0.0 <= bnd[5]):
+                                    continue
+                                m = (a_live > bnd[0]) & (a_live <= bnd[1])
+                                if np.any(m):
+                                    has_sel[s_idx] = True
+                                    am = a_live[m]
+                                    lo_a = float(am.min())
+                                    hi_a = float(am.max())
+                                    if lo_a < a_min[s_idx]:
+                                        a_min[s_idx] = lo_a
+                                    if hi_a > a_max[s_idx]:
+                                        a_max[s_idx] = hi_a
+                                    g_min[s_idx] = 0.0
+                                    g_max[s_idx] = 0.0
+
+            counts_local = np.asarray([nf_om, nf_b, nf_d, nf_bres, n_bad], dtype=np.int64)
+            counts_glob = np.sum(
+                _coll.all_gather_processes(counts_local), axis=0, dtype=np.int64)
+            bad_ds = []
+            if int(counts_glob[0]):
+                bad_ds.append("Omega_p")
+            if int(counts_glob[1]):
+                bad_ds.append("B_p")
+            if self.B_odd is not None and int(counts_glob[2]):
+                bad_ds.append("B_odd_p")
+            if bad_ds:
+                raise ValueError(
+                    "MPA streamed pole slab contains non-finite payload before window "
+                    f"planning/execution: pole_range=[0,1), datasets={bad_ds}"
+                )
+            if int(counts_glob[3]):
+                raise ValueError(f"MPA fit contains {int(counts_glob[3])} nonfinite residues")
+            if int(counts_glob[4]):
+                raise ValueError(
+                    f"MPA fit contains {int(counts_glob[4])} unsupported live poles with "
+                    "Re Omega <= 0 or Im Omega > 0"
+                )
+            stats_local = np.column_stack([
+                has_sel.astype(np.float64), a_min, a_max, g_min, g_max
+            ])
+            all_stats = _coll.all_gather_processes(stats_local)
+            merged: dict = {}
+            for s_idx, name in enumerate(sel_names):
+                if not bool(np.any(all_stats[:, s_idx, 0] > 0.5)):
+                    merged[name] = None
+                else:
+                    merged[name] = (
+                        float(np.min(all_stats[:, s_idx, 1])),
+                        float(np.max(all_stats[:, s_idx, 2])),
+                        float(np.min(all_stats[:, s_idx, 3])),
+                        float(np.max(all_stats[:, s_idx, 4])),
+                    )
+            return ((0, merged),)
+
+        merged = {}
         for q in range(nq):
             om_q = _coll.slice_host_spill(self.Omega, q, q + 1)[None, ...]
             b_q = _coll.slice_host_spill(self.B, q, q + 1)[None, ...]
@@ -4167,17 +4460,32 @@ class MemoryPoleSource:
                     arr.delete()
         return ((0, merged),)
 
-    def read_row_slab(self, slab_start: int, slab_rows: int, *, include_odd: bool = True):
+    def read_row_slab(self, slab_start: int, slab_rows: int, *, include_odd: bool = True,
+                      consume: bool = False):
         """Stage one local-row slab ``[slab_start, slab_start + slab_rows)`` to devices."""
         if not self.host_staged:
             raise RuntimeError("read_row_slab called on resident MemoryPoleSource")
-        om_s = _q_host_spill_row_slab(self.Omega, slab_start, slab_rows, self._sharding_4d)
-        b_s = _q_host_spill_row_slab(self.B, slab_start, slab_rows, self._sharding_4d)
-        d_s = (
-            _q_host_spill_row_slab(self.B_odd, slab_start, slab_rows, self._sharding_4d)
-            if (include_odd and self.B_odd is not None) else None
-        )
-        return om_s, b_s, d_s
+        if self.Omega is None or self.B is None:
+            raise RuntimeError("MemoryPoleSource: host-staged poles were already released")
+        om_s = None
+        b_s = None
+        d_s = None
+        try:
+            om_s = _q_host_spill_row_slab(
+                self.Omega, slab_start, slab_rows, self._sharding_4d, consume=consume)
+            b_s = _q_host_spill_row_slab(
+                self.B, slab_start, slab_rows, self._sharding_4d, consume=consume)
+            d_s = (
+                _q_host_spill_row_slab(
+                    self.B_odd, slab_start, slab_rows, self._sharding_4d, consume=consume)
+                if (include_odd and self.B_odd is not None) else None
+            )
+            return om_s, b_s, d_s
+        except BaseException:
+            for arr in (d_s, b_s, om_s):
+                if isinstance(arr, jax.Array) and not arr.is_deleted():
+                    arr.delete()
+            raise
 
     def release(self):
         """Delete resident device or host-staged pole buffers once their final consumer finishes."""
@@ -4209,10 +4517,12 @@ class MemoryPoleSource:
                 "executor reads them there (unfold=False) and unfolds on load")
         lo, hi = _pole_range(self.ledger, pole_slice, "MemoryPoleSource.read")
         if self.host_staged:
+            if self.Omega is None or self.B is None:
+                raise RuntimeError("MemoryPoleSource: host-staged poles were already released")
             px = int(self.mesh_xy.shape["x"])
             local_rows = int(self.Omega.shape[1]) // px
             om_full, b_full, d_full = self.read_row_slab(
-                0, local_rows, include_odd=include_odd)
+                0, local_rows, include_odd=include_odd, consume=bool(consume))
             if consume:
                 self.release()
             take = ((lambda x: x) if (lo, hi) == (0, self.n_poles)

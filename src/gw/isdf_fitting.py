@@ -1554,10 +1554,7 @@ class _Tier3ChannelRunner:
             ka = dict(
                 pa,
                 n_pc=int(plan.p_chunk(int(mb_loc.b))),
-                psi_source='resident',
-                psi_local_shape=(n_par, self.nb_l_car, self.ns_out, ngk_l),
                 split_lr_psi=(not diag),
-                psi_r_local_shape=(None if diag else (n_par, self.nb_r_car, self.ns_out, ngk_l)),
             )
             return ka
 

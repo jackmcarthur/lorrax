@@ -31,7 +31,6 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from jax import shard_map
-from jax.experimental import io_callback
 from common.wfn_transforms import _plane_geometry
 from common.log import get_logger, record
 from runtime.padding import pad_to_axis, padded_axis
@@ -40,33 +39,6 @@ log = get_logger(__name__)
 
 _XY = ('x', 'y')
 _kernel_cache: dict = {}
-
-# Module-level host ψ(G) reader registry for Route-G Tier 2 / Tier 3 io_callback.
-# Kernels NEVER close over host arrays; every compiled executable calls the single
-# static `_dispatch_host_psi` with a traced int32 `slot_id`, guaranteeing identical
-# MLIR across ranks, compile-agreement safety, and persistent compile-cache hits.
-_HOST_PSI_REGISTRY: dict[int, object] = {}
-_HOST_PSI_NEXT_ID: int = 1
-
-
-def register_host_psi_reader(reader_fn) -> int:
-    """Register a host-tile reader for Route-G streaming; pair with :func:`unregister_host_psi_reader`."""
-    global _HOST_PSI_NEXT_ID
-    slot_id = _HOST_PSI_NEXT_ID
-    _HOST_PSI_NEXT_ID += 1
-    _HOST_PSI_REGISTRY[slot_id] = reader_fn
-    return slot_id
-
-
-def unregister_host_psi_reader(slot_id: int) -> None:
-    """Unregister a host-tile reader so its host arrays can be reclaimed."""
-    _HOST_PSI_REGISTRY.pop(int(slot_id), None)
-
-
-def _dispatch_host_psi(slot_id, x_idx, y_idx, p0, b0):
-    """Static io_callback entry point (identical Python callable on every rank/run)."""
-    fn = _HOST_PSI_REGISTRY[int(slot_id)]
-    return fn(int(x_idx), int(y_idx), int(p0), int(b0))
 
 
 def route_g_band_chunk_widths(
@@ -111,43 +83,6 @@ def route_g_band_chunk_widths(
         return min(nbl, nb_cap), min(nbr, nb_cap)
     w = min(nb_t, nb_cap)
     return w, w
-
-
-def make_host_psi_reader(
-    host_tiles: dict,
-    *,
-    n_pc: int,
-    nb_c: int,
-    nb_l_split: int | None = None,
-    nb_c_r: int | None = None,
-    ns_out: int | None = None,
-    zero_small_spinors: bool = False,
-):
-    """Build a read-only ``(x_idx, y_idx, p0, b0) -> ndarray`` slice callback for ``host_tiles``."""
-    n_pc_i = int(n_pc)
-    nb_c_i = int(nb_c)
-    nb_c_r_i = nb_c_i if nb_c_r is None else int(nb_c_r)
-    split_i = None if nb_l_split is None else int(nb_l_split)
-    ns_req = None if ns_out is None else int(ns_out)
-    zero_small = bool(zero_small_spinors)
-
-    def _read(x_idx: int, y_idx: int, p0: int, b0: int) -> np.ndarray:
-        tile = host_tiles[(x_idx, y_idx)]
-        width = nb_c_i if (split_i is None or b0 < split_i) else nb_c_r_i
-        ns_eff = int(tile.shape[2]) if ns_req is None else ns_req
-        avail = max(0, min(width, int(tile.shape[1]) - b0))
-        if avail == width and not (zero_small and ns_eff == 4):
-            return np.ascontiguousarray(
-                tile[p0:p0 + n_pc_i, b0:b0 + width, :ns_eff, :],
-                dtype=np.complex128)
-        out = np.zeros((n_pc_i, width, ns_eff, int(tile.shape[3])), dtype=np.complex128)
-        if avail > 0:
-            out[:, :avail, :, :] = tile[p0:p0 + n_pc_i, b0:b0 + avail, :ns_eff, :]
-            if zero_small and ns_eff == 4:
-                out[:, :avail, 2:, :] = 0.0
-        return out
-
-    return _read
 
 
 def _mesh_size(mesh: Mesh) -> int:
@@ -1417,11 +1352,8 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                         equal_windows: bool = False,
                         zc_static=None,
                         stop_at: str | None = None,
-                        psi_source: str = 'resident',
-                        psi_local_shape: tuple[int, int, int, int] | None = None,
                         nb_l_split: int | None = None,
-                        split_lr_psi: bool = False,
-                        psi_r_local_shape: tuple[int, int, int, int] | None = None):
+                        split_lr_psi: bool = False):
     """Compile-once executable for one μ batch on route G.
 
     Returns ``fn(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt) -> rows``,
@@ -1502,24 +1434,13 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
         raise ValueError(f"make_route_g_kernel: n_pc {n_pc} must be >= 1")
     # The last parent chunk starts early; its repeated parents rewrite the same rows.
     p0s = np.minimum(np.arange(-(-n_src // n_pc)) * n_pc, n_src - n_pc).astype(np.int32)
-    if psi_source not in ('resident', 'host'):
-        raise ValueError(f"make_route_g_kernel: psi_source must be 'resident' or 'host', got {psi_source!r}")
     split_lr_psi = bool(split_lr_psi)
     if split_lr_psi and equal_windows:
         raise ValueError("make_route_g_kernel: split_lr_psi=True requires equal_windows=False")
-    psi_l_sh = None if psi_local_shape is None else tuple(int(v) for v in psi_local_shape)
-    psi_r_sh = None if psi_r_local_shape is None else tuple(int(v) for v in psi_r_local_shape)
-    if psi_source == 'host':
-        if psi_l_sh is None or len(psi_l_sh) != 4:
-            raise ValueError(
-                "make_route_g_kernel(psi_source='host') requires 4-tuple psi_local_shape=(n_src, nb, ns, ngk_l)")
-        if split_lr_psi and (psi_r_sh is None or len(psi_r_sh) != 4):
-            raise ValueError(
-                "make_route_g_kernel(psi_source='host', split_lr_psi=True) requires 4-tuple psi_r_local_shape")
     nb_l_split_i = None if nb_l_split is None else int(nb_l_split)
     nb_chunk_i = None if nb_chunk is None else max(1, int(nb_chunk))
     key = ('route_g', *spec['spec_key'], int(n_pc), nb_chunk_i,
-           psi_source, psi_l_sh, nb_l_split_i, split_lr_psi, psi_r_sh)
+           nb_l_split_i, split_lr_psi)
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
@@ -1527,10 +1448,7 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     planes_local = _build_route_g_planes_local(spec)
     G_ = P(None, None, None, _XY)
     R_ = P(_XY)
-    if psi_source == 'host':
-        psi_in_spec = (P(), P()) if split_lr_psi else P()
-    else:
-        psi_in_spec = (G_, G_) if split_lr_psi else G_
+    psi_in_spec = (G_, G_) if split_lr_psi else G_
     base_in_specs = (psi_in_spec, P(), P(), P(), P(None, _XY, None), P(), P(), P(), P(),
                      P(), (R_, R_))
     in_specs = (*base_in_specs, P()) if split_lr_psi else base_in_specs
@@ -1540,11 +1458,7 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
         _, _, zflat = zt
         n_g = int(zflat.shape[-1])
         chk = lambda a: (jnp.zeros((Q, c, n_g), jnp.complex128) + jnp.sum(jnp.abs(a)),) * n_v
-        if psi_source == 'host':
-            ngk_l = int(psi_l_sh[3])
-            nb_l_tot = int(psi_l_sh[1])
-            nb_r_tot = int(psi_r_sh[1]) if split_lr_psi else nb_l_tot
-        elif split_lr_psi:
+        if split_lr_psi:
             ngk_l = int(psi_bar[0].shape[-1])
             nb_l_tot = int(psi_bar[0].shape[1])
             nb_r_tot = int(psi_bar[1].shape[1])
@@ -1567,13 +1481,6 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
             ph = jnp.exp(2j * jnp.pi * jnp.einsum('kgd,md->kgm', kg, xmu))
 
             def _fetch_psi(src, b0, width):
-                if psi_source == 'host':
-                    x_idx = jax.lax.axis_index('x')
-                    y_idx = jax.lax.axis_index('y')
-                    psi_sds = jax.ShapeDtypeStruct((n_pc, width, ns, ngk_l), jnp.complex128)
-                    return io_callback(
-                        _dispatch_host_psi, psi_sds, src, x_idx, y_idx, p0, b0,
-                        ordered=False)
                 if int(src.shape[1]) == width:
                     return src
                 return jax.lax.dynamic_slice_in_dim(src, b0, width, axis=1)
@@ -1636,8 +1543,8 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
             if split_lr_psi:
                 # Tier 3 2-phase scan: Scan 1 over psi_L -> D_l; D_r starts from
                 # include_l_in_r * D_l, then Scan 2 over psi_R_slab updates D_r ONLY.
-                src_l = psi_bar[0] if psi_source == 'host' else sl(psi_bar[0])
-                src_r = psi_bar[1] if psi_source == 'host' else sl(psi_bar[1])
+                src_l = sl(psi_bar[0])
+                src_r = sl(psi_bar[1])
                 D_l = _scan_band_range(src_l, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False)
                 d_zero = jnp.zeros_like(D_l)
                 inc = jnp.asarray(include_l_in_r, dtype=jnp.float64)
@@ -1645,19 +1552,19 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                 D_r = _scan_band_range(src_r, w_r, None, 0, nb_r_tot, nb_c_2, D_r0, both=False)
                 Ds = (D_l, D_r)
             elif equal_windows:
-                src = psi_bar if psi_source == 'host' else sl(psi_bar)
+                src = sl(psi_bar)
                 Ds = (_scan_band_range(src, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False),)
             elif nb_l_split_i is not None and 0 < nb_l_split_i < nb_l_tot:
                 # 2-phase Stage-0 scan: Scan 1 over [0, nb_l_split) updates (D_l, D_r);
                 # Scan 2 over [nb_l_split, nb_tot) updates D_r ONLY (skips zero w_l GEMM).
-                src = psi_bar if psi_source == 'host' else sl(psi_bar)
+                src = sl(psi_bar)
                 D_l, D_r = _scan_band_range(
                     src, w_l, w_r, 0, nb_l_split_i, nb_c_1, None, both=True)
                 D_r = _scan_band_range(
                     src, w_r, None, nb_l_split_i, nb_l_tot - nb_l_split_i, nb_c_2, D_r, both=False)
                 Ds = (D_l, D_r)
             else:
-                src = psi_bar if psi_source == 'host' else sl(psi_bar)
+                src = sl(psi_bar)
                 Ds = _scan_band_range(src, w_l, w_r, 0, nb_l_tot, nb_c_1, None, both=True)
 
             # 3. one all-to-all: G split -> μ owners, [L | R] (or [L] for equal_windows) owner-major
@@ -2867,7 +2774,7 @@ class ZetaG:
             device_put_process_local,
             device_put_process_local_cached,
             release_q_slice,
-            restore_q_host_spill,
+            restore_q_host_spill_streaming,
             slice_host_spill,
             spill_to_q_host,
         )
@@ -3016,7 +2923,7 @@ class ZetaG:
                     S_rows.append(S_q)
                 v_writer.flush()
             _vprog.finish()
-            V = restore_q_host_spill(V_host, consume=True) if with_v else None
+            V = restore_q_host_spill_streaming(V_host, consume=True) if with_v else None
         except BaseException:
             for _arr in (B_q, B_next):
                 if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():

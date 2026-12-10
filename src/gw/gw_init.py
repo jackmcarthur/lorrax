@@ -2729,13 +2729,13 @@ def _finalize_vq_views(
         sanity.check_hermitian("V_q[q=0]", gamma, print_fn=print_fn)
     elif sanity.sanity_enabled():
         sanity.report_hermitian_residual("V_q[q=0]", *herm, print_fn=print_fn)
-    if pair is None:
+    if pair is not None:
+        sanity.report_q_conjugate_residual("V_q[all q]", *pair, rtol=1e-5,
+                                          print_fn=print_fn)
+    elif not isinstance(V_q_raw, QirrOperator):
         sanity.check_q_conjugate_reciprocity(
             "V_q[all q]", V_q_raw, tuple(meta.kgrid), rtol=1e-5,
             print_fn=print_fn)
-    else:
-        sanity.report_q_conjugate_residual("V_q[all q]", *pair, rtol=1e-5,
-                                          print_fn=print_fn)
     sanity.check_finite("V_q G0 (ζ_μ(G=0) at q=0)", G0, print_fn=print_fn)
     return V_q_raw, G0, head_channel, photon_g0_vectors
 
@@ -2908,6 +2908,34 @@ def _canonical_coulomb_stats_program(key, mesh, width, dtype, finite_check, pair
     return stats
 
 
+@lru_cache(maxsize=8)
+def _parent_finite_stats_program(mesh):
+    """Per-parent ``(n_bad, n_nan, max_abs)`` on ``P(None, 'x', 'y')`` (O(1) temp, zero unfold)."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    def _local(v):
+        if jnp.iscomplexobj(v):
+            re, im = jnp.real(v), jnp.imag(v)
+            fin = jnp.isfinite(re) & jnp.isfinite(im)
+            nan = jnp.isnan(re) | jnp.isnan(im)
+        else:
+            fin = jnp.isfinite(v)
+            nan = jnp.isnan(v)
+        mag = jnp.where(fin, jnp.abs(v), 0.0)
+        n_bad_p = jax.lax.psum(
+            jnp.sum(~fin, axis=(1, 2)).astype(jnp.float64), ("x", "y"))
+        n_nan_p = jax.lax.psum(
+            jnp.sum(nan, axis=(1, 2)).astype(jnp.float64), ("x", "y"))
+        max_abs_p = jax.lax.pmax(
+            jnp.max(mag, axis=(1, 2)).astype(jnp.float64), ("x", "y"))
+        return jnp.stack((n_bad_p, n_nan_p, max_abs_p), axis=0)
+
+    return jax.jit(shard_map(
+        _local, mesh=mesh, in_specs=P(None, "x", "y"),
+        out_specs=P(), check_vma=False))
+
+
 def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
                              return_gamma_checks=False, return_gamma=True):
     """Exact full-zone finite/reciprocity/Gamma totals in O(M) per-rank temporary memory.
@@ -2977,20 +3005,109 @@ def _canonical_coulomb_stats(operator, kgrid, *, reciprocity=True,
     vq0_trace = float(g_scalars[0])
     herm = (float(g_scalars[1]), float(g_scalars[2]))
 
-    # Full all-q finite + reciprocity in ONE width-1 lax.scan (O(M) temp).
-    negative = np.asarray(q_negation_index(kgrid), np.int32)
-    rows_d = device_put_process_local(np.arange(operator.n_full, dtype=np.int32), replicated)
-    neg_d = device_put_process_local(negative, replicated)
-    valid_d = device_put_process_local(np.ones(operator.n_full, dtype=bool), replicated)
-    program = _canonical_coulomb_stats_program(
-        operator.wedge_key(), mesh, operator.n_full, str(values.dtype), True,
-        bool(reciprocity))
-    compiled = program.lower(values, rows_d, neg_d, valid_d).compile()
-    need = -agreed_chunk(-compiled_new_bytes(compiled))
-    memory.admit("canonical Coulomb all-q validation",
-                 [(1, memory.priced(0, "canonical Coulomb all-q validation",
-                                    spread=need * int(mesh.size), ranks=int(mesh.size)))],
-                 agreed_chunk(int(memory.room())))
+    # Full all-q finite + reciprocity in ONE width-1 lax.scan (O(M) temp), with
+    # a zero-unfold per-parent fallback when room is tight (disabled under strict).
+    from runtime.aot_memory import ModuleDoesNotFit, agreed_chunks
+
+    def _is_fit_failure(exc: Exception) -> bool:
+        return isinstance(exc, ModuleDoesNotFit) or (
+            isinstance(exc, RuntimeError) and "RESOURCE_EXHAUSTED" in str(exc)
+        )
+
+    full_state: dict = {}
+    parent_state: dict = {}
+
+    def _price_full():
+        compiled = None
+        args_d = None
+        fail_exc = None
+        try:
+            negative = np.asarray(q_negation_index(kgrid), np.int32)
+            rows_d = device_put_process_local(np.arange(operator.n_full, dtype=np.int32), replicated)
+            neg_d = device_put_process_local(negative, replicated)
+            valid_d = device_put_process_local(np.ones(operator.n_full, dtype=bool), replicated)
+            program = _canonical_coulomb_stats_program(
+                operator.wedge_key(), mesh, operator.n_full, str(values.dtype), True,
+                bool(reciprocity))
+            compiled = program.lower(values, rows_d, neg_d, valid_d).compile()
+            args_d = (rows_d, neg_d, valid_d)
+        except Exception as exc:
+            if not _is_fit_failure(exc):
+                raise
+            fail_exc = exc
+        ok, neg_need = agreed_chunks(
+            0 if fail_exc is not None else 1,
+            0 if fail_exc is not None else -compiled_new_bytes(compiled),
+        )
+        if ok == 0:
+            raise (
+                fail_exc if fail_exc is not None
+                else ModuleDoesNotFit("peer rank refused canonical Coulomb full-BZ validation")
+            )
+        full_state["compiled"] = compiled
+        full_state["args"] = args_d
+        return memory.priced(0, "canonical Coulomb all-q validation",
+                             spread=(-neg_need) * int(mesh.size), ranks=int(mesh.size))
+
+    def _price_parents():
+        compiled = None
+        fail_exc = None
+        try:
+            compiled = _parent_finite_stats_program(mesh).lower(values).compile()
+        except Exception as exc:
+            if not _is_fit_failure(exc):
+                raise
+            fail_exc = exc
+        ok, neg_need = agreed_chunks(
+            0 if fail_exc is not None else 1,
+            0 if fail_exc is not None else -compiled_new_bytes(compiled),
+        )
+        if ok == 0:
+            raise (
+                fail_exc if fail_exc is not None
+                else ModuleDoesNotFit("peer rank refused canonical Coulomb parent validation")
+            )
+        parent_state["compiled"] = compiled
+        return memory.priced(0, "canonical Coulomb parent finite validation",
+                             spread=(-neg_need) * int(mesh.size), ranks=int(mesh.size))
+
+    routes = [(1, _price_full)]
+    if not sanity.sanity_strict():
+        routes.append(("parents", _price_parents))
+    route = memory.admit(
+        "canonical Coulomb all-q validation",
+        routes,
+        agreed_chunk(int(memory.room())),
+    )
+    if route == "parents":
+        full_state.clear()
+        compiled_p = parent_state.pop("compiled")
+        per_parent = np.asarray(jax.device_get(compiled_p(values)), dtype=np.float64)
+        mult = np.bincount(
+            np.asarray(operator.irr_idx, dtype=np.int64),
+            minlength=int(values.shape[0]),
+        )
+        used = mult > 0
+        n_bad = int(np.sum(mult * np.rint(per_parent[0]).astype(np.int64)))
+        n_nan = int(np.sum(mult * np.rint(per_parent[1]).astype(np.int64)))
+        max_abs = float(np.max(per_parent[2][used])) if np.any(used) else 0.0
+        stats = (n_bad, n_nan, max_abs, size)
+        if reciprocity:
+            log.warning(
+                "  canonical Coulomb all-q validation: skipped full-BZ q <-> -q reciprocity "
+                "to fit device room (checked wedge parents finite + q=0 trace/Hermiticity; "
+                "set LORRAX_SANITY=strict to force full-BZ unfold)"
+            )
+            pair = None
+        else:
+            pair = (0.0, 0.0)
+        out = (stats, pair, gamma)
+        return (*out, vq0_trace, herm) if return_gamma_checks else out
+
+    parent_state.clear()
+    compiled = full_state["compiled"]
+    rows_d, neg_d, valid_d = full_state["args"]
+    full_state.clear()
     numbers = np.asarray(jax.device_get(compiled(values, rows_d, neg_d, valid_d)))
     out = ((int(numbers[0]), int(numbers[1]), float(numbers[2]), size),
            (float(numbers[3]), float(numbers[4])), gamma)

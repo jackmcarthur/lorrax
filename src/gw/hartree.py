@@ -156,7 +156,7 @@ def _consume_retained_psi_G(*, wfn, k_spec, nb_load: int, bispinor: bool,
     from runtime.padding import padded_axis, spec_divisor
 
     _RETAINED_OCCUPIED_PSI_G.clear()
-    psi_G = restore_from_host(entry["spill"])
+    psi_G = restore_from_host(entry["spill"], consume=True)
     p_band = int(spec_divisor(mesh, band_sphere_spec(), axis=1))
     nb_pad = int(padded_axis(int(nb_load), p_band, name="WfnLoader.band").carrier)
     if k_rows is None and int(psi_G.shape[1]) == nb_pad and entry["nb_logical"] == int(nb_load):
@@ -642,6 +642,12 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
             bands=(0, nb_load), k=k_spec, sharding=band_sphere_spec(),
             bispinor=bispinor,
             bispinor_lift=representation.current_lift)
+        if hasattr(wfn, "release_read_staging"):
+            wfn.release_read_staging()
+    # Any unmatched retained occupied sphere (e.g., different nb/k_spec or
+    # caller-supplied psi_G) has no later consumer; drop it now rather than
+    # pinning host RAM for the rest of the GW run.
+    clear_retained_psi_G()
     box_index = (wfn.box_index_dev(k=k_spec, mesh=mesh)
                  if hasattr(wfn, "box_index_dev") else wfn.box_index(k=k_spec))
     density_label = ("occupied bands" if exact_unit_occupations else
@@ -831,7 +837,7 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
                 blocks_to_host(H_vh, nb=nb, owner_only=False), sym)
     del H_vh
     if not with_transverse:
-        del psi_G, psi_charge
+        del matrix_psi, psi_G, psi_charge
         return H_charge
 
     with timing.section("vh_transverse_matrix_boundary"):
@@ -841,7 +847,7 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
         else:
             H_transverse = broadcast_star_wedge(
                 blocks_to_host(H_vt, nb=nb, owner_only=False), sym)
-    del H_vt, psi_G, psi_charge, V_T_r
+    del H_vt, matrix_psi, psi_G, psi_charge, V_T_r
     return ExactHartreeMatrices(
         charge=H_charge,
         transverse=H_transverse,

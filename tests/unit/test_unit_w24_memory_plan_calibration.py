@@ -130,10 +130,31 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     assert abs(sig_inv_b - plan_sig.peak_bytes) / 1e9 < 1.0
     # stage_prices prices pre-ctx1 (local_budget = 66.35 GB, contexts = ctx1+ctx2 = 5.6 GB),
     # while build_gw_memory_plan(linalg="distributed") uses post-ctx1 budget (63.4 GB, ctx2 = 2.0 GB).
-    # Their W numbers must match to the exact byte after accounting for ctx1 = 3.6 GB!
+    # Stage 3 ("3. Screening chi0 & W") equals max(chi0, W_dist - 3.6 GB, W_persist) to the exact byte!
+    chi_inv_b = min(p.bytes() for _, p in inv_btrs["chi0"])
     w_inv_b = next(p.bytes() for name, p in inv_btrs["W"] if "dist" in name)
+    persist_inv_b = min(p.bytes() for _, p in inv_btrs["W persist"])
     plan_w = next(s for s in plan_btrs.stages if s.name == "3. Screening chi0 & W")
-    assert abs((w_inv_b - 3.6e9) - plan_w.peak_bytes) < 1.0
+    assert abs(max(chi_inv_b, w_inv_b - 3.6e9, persist_inv_b) - plan_w.peak_bytes) < 1.0
+
+    # Also verify exact W-dominated Tier-2 parity (nq=2 so 4M + F + lu_t2 > QM + F + window):
+    d_t2w = Deck(
+        nk=4, n_parent=2, nq=2, ns=1, nb=4000, nb_qp=400, ng=80000,
+        fft=(96, 96, 96), nmu=45120, kgrid=(2, 2, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
+    )
+    inv_t2w = stage_prices(d_t2w, 16, mesh_shape=(4, 4), platform="CUDA", budget=15.0e9)
+    plan_t2w = mp.build_gw_memory_plan(
+        nk=4, n_parent=2, nq_irr=2, nb_sigma=400, nb_chi=4000, n_mu=45120, nspinor=1,
+        mesh_shape=(4, 4), budget_bytes=15.0e9, limit_bytes=18.0e9, total_bytes=20.0e9,
+        linalg="distributed", backend="CUDA", ngkmax=80000, compute_mode="gn_ppm",
+        sys_dim=2, fft_grid=(96, 96, 96), kgrid=(2, 2, 1), trs_allowed=True,
+        persist_w0=True, write_zeta_file=False,
+    )
+    w_t2_inv = next(p.bytes() for name, p in inv_t2w["W"] if "dist" in name)
+    plan_w_t2 = next(s for s in plan_t2w.stages if s.name == "3. Screening chi0 & W")
+    assert "T2" in plan_w_t2.bottleneck
+    assert abs((w_t2_inv - 3.6e9) - plan_w_t2.peak_bytes) < 1.0
 
     # Aud3 #7 & #14: CPU device_passes accounts for psi_dev > 0 and prints "node share".
     plan_cpu = mp.build_gw_memory_plan(
@@ -370,4 +391,112 @@ def test_w24h_audit_ha_t3_bhost_will1q_rect_mesh_and_host_peak():
     z_vq_store = 5.0 * 45120.0 * 40000.0 * 16.0 / 16.0
     assert hb_vq >= HOST_BASE + qm_45k + z_vq_store - 1e8
     assert plan_vq.host_peak_bytes is not None
-    assert plan_vq.host_peak_bytes >= qm_45k + z_vq_store - 1e8
+    assert plan_vq.host_peak_bytes >= HOST_BASE + qm_45k + z_vq_store - 1e8
+
+
+def test_w24j_host_peak_calibration_ng_zeta_3qm_and_35qm_spill():
+    """Verify host peak est. accuracy fixes:
+    1. Includes HOST_BASE (9 GB) + 3*QM screening host RAM (no 20.36 GB underestimate on 8x8!).
+    2. Separate ng_zeta (zeta_sphere_ngkmax / (zeta_cutoff/ecutwfc)^1.5) prevents false ZStore='disk'.
+    3. PsiG spill check aligns with runtime's 3.5*QM (gw_init.should_spill_parent_psi_during_cct).
+    4. Exact host_peak_bytes == stage_inventory.host_bytes parity.
+    """
+    from types import SimpleNamespace
+    from common import memory_plan as mp
+    from gw.production_report import GWProductionReport
+    from gw.stage_inventory import Deck, HOST_BASE, host_bytes, zeta_plan
+
+    # 1. 8x8 MoS2 (45k, 5k bands, P=16) under tight budget where host-staged screening runs:
+    #    3*QM = 30.54 GB + HOST_BASE (9 GB) = 39.54 GB (NOT old 2*QM = 20.36 GB!).
+    qm_8x8 = 5.0 * (45120.0 ** 2) * 16.0 / 16.0
+    p_8x8 = mp.build_gw_memory_plan(
+        nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=5057, n_mu=45120, nspinor=1,
+        mesh_shape=(4, 4), budget_bytes=32.0e9, limit_bytes=36.0e9, total_bytes=40.0e9,
+        linalg="distributed", backend="CUDA", ngkmax=151000, ng_zeta=45000,
+        compute_mode="gn_ppm", sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1),
+        trs_allowed=True, persist_w0=True, write_zeta_file=False,
+    )
+    d_8x8 = Deck(
+        nk=9, n_parent=5, nq=5, ns=1, nb=5057, nb_qp=1216, ng=151000, ng_zeta=45000,
+        fft=(128, 128, 128), nmu=45120, kgrid=(3, 3, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
+    )
+    assert p_8x8.host_peak_bytes is not None
+    assert p_8x8.host_peak_bytes >= HOST_BASE + 3.0 * qm_8x8 - 1e7
+    assert abs(p_8x8.host_peak_bytes - host_bytes(d_8x8, 16, budget=32.0e9, platform="CUDA")) < 1.0
+
+    # 2. Separate ng_zeta prevents false ZStore='disk' when wfn.ngkmax is large (e.g. 80 Ry WFN, 20 Ry zeta):
+    #    With ng=ng_zeta=300000: ZStore = 5 * 45120 * 300000 = 67.7 GB > 51.2 GB -> disk (0 GB host).
+    #    With ng=300000, ng_zeta=40000: ZStore = 5 * 45120 * 40000 = 9.0 GB <= 51.2 GB -> host!
+    d_wrong = Deck(
+        nk=9, n_parent=5, nq=5, ns=1, nb=2000, nb_qp=400, ng=300000,
+        fft=(128, 128, 128), nmu=45120, kgrid=(3, 3, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
+    )
+    d_right = Deck(
+        nk=9, n_parent=5, nq=5, ns=1, nb=2000, nb_qp=400, ng=300000, ng_zeta=40000,
+        fft=(128, 128, 128), nmu=45120, kgrid=(3, 3, 1), trs=True, sys_dim=2,
+        compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
+    )
+    assert zeta_plan(d_wrong, 16, budget=63.4e9, platform="CUDA").placement == "disk"
+    z_right = zeta_plan(d_right, 16, budget=63.4e9, platform="CUDA")
+    assert z_right.placement == "host"
+    assert z_right.store_bytes >= 9.0e9
+
+    # 3. PsiG spill alignment with runtime 3.5*QM:
+    #    Choose PsiG (~15 GB) + F (~9 GB) + 3.5*QM (~35.6 GB) = 59.6 GB > 0.75 * 66.36 GB = 49.77 GB,
+    #    whereas old cct_core (F + QM + cct_ws ~ 23.5 GB) had PsiG + cct_core = 38.5 GB <= 49.77 GB!
+    p_spill = mp.build_gw_memory_plan(
+        nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032, n_mu=45120, nspinor=1,
+        mesh_shape=(4, 4), budget_bytes=66.36e9, limit_bytes=75.0e9, total_bytes=85.0e9,
+        linalg="distributed", backend="CUDA", ngkmax=151000, ng_zeta=30000,
+        compute_mode="gn_ppm", sys_dim=2, fft_grid=(128, 128, 128), kgrid=(3, 3, 1),
+        trs_allowed=True, persist_w0=True, write_zeta_file=False,
+    )
+    psi_g_20k = 16.0 * 5.0 * 20032.0 * 151000.0 / 16.0
+    assert p_spill.host_peak_bytes is not None
+    assert p_spill.host_peak_bytes >= HOST_BASE + psi_g_20k - 1e8
+
+    # 4. GWProductionReport.memory_and_routing_plan forwards ng_zeta fallback (zeta_cutoff/ecutwfc)^1.5
+    captured: dict = {}
+
+    class _FakeReport(GWProductionReport):
+        def memory_plan(self, plan):
+            captured["plan"] = plan
+
+    rep = _FakeReport.__new__(_FakeReport)
+    rep.runtime = SimpleNamespace(facts={
+        "backend": "gpu", "mesh_shape": (4, 4),
+        "device_memory": {"budget": 63.4e9, "reservation": 73.0e9, "total": 85.0e9},
+    })
+    mesh_stub = SimpleNamespace(
+        shape={"x": 4, "y": 4}, size=16,
+        local_devices=[SimpleNamespace(platform="cuda")],
+        devices=SimpleNamespace(flat=[SimpleNamespace(platform="cuda")]),
+    )
+    cfg_stub = SimpleNamespace(
+        compute_mode=SimpleNamespace(value="gn_ppm"),
+        backend=SimpleNamespace(linalg="distributed"),
+        head=SimpleNamespace(zeta_cutoff=20.0),
+        sc=SimpleNamespace(eigh="auto", force_distributed_eigh=False),
+        sys_dim=2, bispinor=False, write_restart_tensors=True,
+        write_zeta_file=False, restart=False, qp_solver=SimpleNamespace(value="one_shot_dft"),
+    )
+    meta_stub = SimpleNamespace(
+        nk_tot=9, nk_red=5, n_rmu=45120, n_rmu_padded=45120, nspinor=1,
+        b_id_4_chi_user=2000, fft_grid=(128, 128, 128), kgrid=(3, 3, 1), sys_dim=2,
+    )
+    bs_stub = SimpleNamespace(b0=0, b3=400, b4_logical=2000)
+    sym_stub = SimpleNamespace(nk_red=5, q_irr_full_idx=[0, 1, 2, 3, 4], trs_allowed=True)
+    wfn_stub = SimpleNamespace(
+        ngkmax=300000, ecutwfc=80.0, fft_grid=(128, 128, 128), kgrid=(3, 3, 1),
+    )
+    # 300000 * (20/80)^1.5 = 37500 -> ZStore = 5 * 45120 * 37500 = 8.46 GB -> host (not disk!)
+    rep.memory_and_routing_plan(
+        config=cfg_stub, meta=meta_stub, band_slices=bs_stub,
+        mesh_xy=mesh_stub, sym=sym_stub, wfn=wfn_stub,
+    )
+    plan_rep = captured["plan"]
+    assert plan_rep.host_peak_bytes is not None
+    assert plan_rep.host_peak_bytes >= HOST_BASE + 8.0e9
+

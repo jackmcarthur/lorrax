@@ -408,6 +408,7 @@ def _gw_stages_and_routes(
     linalg: str,
     backend: str = "CUDA",
     ngkmax: int = 0,
+    ng_zeta: int | None = None,
     tile_bytes: float = DEFAULT_TILE_BYTES,
     force_distributed_qp: bool = False,
     compute_mode: str = "tangential",
@@ -460,11 +461,12 @@ def _gw_stages_and_routes(
     fft_t = tuple(int(x) for x in fft_grid) if fft_ok else (1, 1, 1)
     kgrid_t = tuple(int(x) for x in kgrid) if kgrid_ok else (nk, 1, 1)
 
+    ng_z = int(ng_zeta) if (ng_zeta is not None and int(ng_zeta) > 0) else None
     deck = inv.Deck(
         nk=nk, n_parent=n_par, nq=nq, ns=ns, nb=nb_c, nb_qp=nb_s, ng=ng,
         fft=fft_t, nmu=mu_raw, kgrid=kgrid_t, trs=bool(trs_allowed), sys_dim=dim,
         n_pole=int(n_pole), compute_mode=mode, persist_w0=bool(persist_w0),
-        write_zeta_file=bool(write_zeta_file),
+        write_zeta_file=bool(write_zeta_file), ng_zeta=ng_z,
     )
     u = inv._units(deck, ranks)
     mu = int(u["mu"])
@@ -568,16 +570,15 @@ def _gw_stages_and_routes(
         )
         cct_ws = min((nk + n_par) * (ns ** 2) * M + F, max(4.0 * tile, 2.0 * M))
         cct_core = F + QM + cct_ws
-        cct_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + cct_core) > 0.75 * budget)
-        cct_b = cct_core if cct_spill else (psi_dev + cct_core)
+        # Align PsiG spill check with runtime gw_init.should_spill_parent_psi_during_cct (3.5 * QM).
+        psi_cct_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + 3.5 * QM) > 0.75 * budget)
+        cct_b = cct_core if psi_cct_spill else (psi_dev + cct_core)
         if coul_local_ok:
-            fac_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + fac_core_loc) > 0.75 * budget)
-            factor_b = fac_core_loc if fac_spill else (psi_dev + fac_core_loc)
+            factor_b = fac_core_loc if psi_cct_spill else (psi_dev + fac_core_loc)
             factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
             factor_lbl = "zeta B eigh (local 5.5*n2)"
         else:
-            fac_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + fac_core_dist) > 0.75 * budget)
-            factor_b = fac_core_dist if fac_spill else (psi_dev + fac_core_dist)
+            factor_b = fac_core_dist if psi_cct_spill else (psi_dev + fac_core_dist)
             factor_scale = "O(1)"
             factor_lbl = (
                 "zeta B eigh (1-q host face)" if fac_dist_1q_host
@@ -593,19 +594,17 @@ def _gw_stages_and_routes(
             psi_during_fac = (
                 float(z_plan.psi_host_bytes)
                 if (z_plan is not None and z_plan.source == "host")
-                else (psi_dev if fac_spill else 0.0)
+                else (psi_dev if psi_cct_spill else 0.0)
             )
             t3_z_live = (
                 float(z_plan.store_bytes)
                 if (z_plan is not None and z_plan.source == "host_passes" and z_plan.placement == "host")
                 else 0.0
             )
-            if cct_spill:
+            if psi_cct_spill:
                 host_extra = max(host_extra, psi_dev)
             if b_will_host:
                 host_extra = max(host_extra, psi_during_fac + QM + t3_z_live)
-            elif fac_spill:
-                host_extra = max(host_extra, psi_dev)
 
         vq_base, vq_1q_host = inv.vq_1q_route(deck, ranks, budget=budget, platform=backend, mesh_shape=(px, py))
         vq_b = vq_base + bisp_extra_v
@@ -653,8 +652,7 @@ def _gw_stages_and_routes(
             if ranks <= 1:
                 return _lx_mem.Term(source="one rank")
             qc_t = qc if tier == 0 else 1
-            ar_t = (alloc_room_est if tier == 0
-                    else max(0.0, budget - (QM if tier == 1 else 0.0) - F))
+            ar_t = alloc_room_est if tier == 0 else max(0.0, budget - F)
             try:
                 d_rm = dyson_room(mu, nq, ranks, budget, dyson_contexts, ar_t,
                                   q_chunk=qc_t, host_staged_tier=tier)
@@ -667,18 +665,15 @@ def _gw_stages_and_routes(
                 return _lx_mem.Term(source="preflight: outside calibrated vendor range")
 
         lu_ws = _query_lu_ws(0)
-        lu_ws_t1 = _query_lu_ws(1)
         lu_ws_t2 = _query_lu_ws(2)
         lu_ws_bytes = float(lu_ws.at(ranks)) if lu_ws is not None else 0.0
-        lu_ws_t1_bytes = float(lu_ws_t1.at(ranks)) if lu_ws_t1 is not None else None
         lu_ws_t2_bytes = float(lu_ws_t2.at(ranks)) if lu_ws_t2 is not None else None
         scr_plan = screening_host_staging_plan(
             n_mu=mu, n_q=nq, ranks=ranks, F_bytes=F, budget_bytes=budget,
             platform=backend, mode=mode, trs_allowed=bool(trs_allowed),
             persist_w0=bool(persist_w0), contexts_bytes=dyson_contexts,
-            lu_ws_res_bytes=lu_ws_bytes, lu_ws_t1_bytes=lu_ws_t1_bytes,
-            lu_ws_t2_bytes=lu_ws_t2_bytes, qc_res=qc,
-            host_budget_bytes=(None if is_cpu else inv.HOST_SHARE),
+            lu_ws_res_bytes=lu_ws_bytes, lu_ws_t2_bytes=lu_ws_t2_bytes,
+            qc_res=qc, host_budget_bytes=(None if is_cpu else inv.HOST_SHARE),
         )
         scr_host_staged = (scr_plan.mode == "host_staged")
         if scr_host_staged and not is_cpu:
@@ -706,16 +701,13 @@ def _gw_stages_and_routes(
             and dyson_local_ws <= room
             and not (nq < ranks and single_eigh_ws > single_dist_thresh and layout != "local")
         )
-        staged_lu_ok = (lu_ws_t1 is not None) if scr_plan.dyson_tier == 1 else (lu_ws_t2 is not None)
+        staged_lu_ok = lu_ws_t2 is not None
         if scr_host_staged and (not dyson_local_ok) and staged_lu_ok:
-            w_dyson_b = (
-                float(scr_plan.dyson_t1_bytes if scr_plan.dyson_tier == 1 else scr_plan.dyson_t2_bytes)
-                + bisp_extra_v
-            )
+            w_dyson_b = float(scr_plan.dyson_t2_bytes) + bisp_extra_v
             w_dyson_scale = "O(1)"
-            w_dyson_lbl = f"1-q host Dyson T{scr_plan.dyson_tier} + LU+ctx"
+            w_dyson_lbl = "1-q host Dyson T2 + LU+ctx"
             dyson_route = "distributed-face"
-            dyson_reason = f"host-staged T{scr_plan.dyson_tier} (1-q)"
+            dyson_reason = "host-staged T2 (1-q)"
         elif dyson_local_ok or lu_ws is None:
             w_dyson_b = dyson_local_total
             w_dyson_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
@@ -943,6 +935,7 @@ def build_gw_memory_plan(
     linalg: str = "auto",
     backend: str = "CUDA",
     ngkmax: int = 0,
+    ng_zeta: int | None = None,
     tile_bytes: float | None = None,
     force_distributed_qp: bool = False,
     compute_mode: str = "tangential",
@@ -966,7 +959,7 @@ def build_gw_memory_plan(
     common_kw = dict(
         nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi, n_mu=n_mu,
         nspinor=nspinor, budget_bytes=budget_bytes, linalg=linalg, backend=backend,
-        ngkmax=ngkmax, tile_bytes=tile, force_distributed_qp=force_distributed_qp,
+        ngkmax=ngkmax, ng_zeta=ng_zeta, tile_bytes=tile, force_distributed_qp=force_distributed_qp,
         compute_mode=compute_mode, bispinor=bispinor, n_mu_t=n_mu_t,
         sys_dim=sys_dim, n_parent=n_parent, fft_grid=fft_grid, kgrid=kgrid,
         trs_allowed=trs_allowed, n_pole=n_pole, persist_w0=persist_w0,
@@ -987,8 +980,11 @@ def build_gw_memory_plan(
             st, _, _ = _gw_stages_and_routes(mesh_shape=(side, side), for_min_p=True, **common_kw)
             return max((s.peak_bytes for s in st), default=0.0)
         min_p = find_min_square_p(_peak_p, budget_bytes, current_p=ranks, allow_smaller=True)
+    from gw.stage_inventory import HOST_BASE as _HOST_BASE
     is_cpu_plan = str(backend).upper() == "CPU"
-    host_peak = None if is_cpu_plan else (host_extra if host_extra >= 0.5 * GB else None)
+    host_peak = None if is_cpu_plan else (
+        (_HOST_BASE + host_extra) if host_extra >= 0.5 * GB else None
+    )
     return MemoryPlan(
         driver="gw",
         budget_bytes=float(budget_bytes),

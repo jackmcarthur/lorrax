@@ -420,7 +420,37 @@ def _lr_programs(mesh_xy):
     return fchi, chif, dressed
 
 
-def _run_lr_program(name, program, *operands):
+@lru_cache(maxsize=16)
+def _slice_q1_program(mesh_xy, spec):
+    """Cached 1-q leading-axis slicer preserving sharding (outside ``_LR_COMPILED``)."""
+    import jax
+    from jax.sharding import NamedSharding
+
+    sh = NamedSharding(mesh_xy, spec)
+
+    def _slice_q1(arr, q_idx):
+        return jax.lax.dynamic_slice_in_dim(arr, q_idx, 1, axis=0)
+
+    return jax.jit(_slice_q1, out_shardings=sh)
+
+
+@lru_cache(maxsize=16)
+def _concat_q_program(mesh_xy, spec, n_q: int):
+    """Cached q-axis concatenation of ``n_q`` 1-q slices (outside ``_LR_COMPILED``)."""
+    del n_q
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import NamedSharding
+
+    sh = NamedSharding(mesh_xy, spec)
+
+    def _concat_q(xs):
+        return jnp.concatenate(xs, axis=0)
+
+    return jax.jit(_concat_q, out_shardings=sh)
+
+
+def _run_lr_program(name, program, *operands, admit: bool = True):
     """Admit and run the cached skinny-row executable; all large fields stay on device."""
     from common.gpu_utils import device_budget_bytes
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
@@ -436,26 +466,30 @@ def _run_lr_program(name, program, *operands):
         if len(_LR_COMPILED) >= _LR_COMPILED_MAX:
             _LR_COMPILED.pop(next(iter(_LR_COMPILED)))
         _LR_COMPILED[key] = executable
-    needed = -agreed_chunk(-compiled_new_bytes(executable))
-    ranks = int(operands[0].sharding.mesh.size)
-    memory.admit(name, (('distributed long-range rows', memory.priced(
-        0, 'compiled long-range row program', spread=needed*ranks, ranks=ranks)),),
-        memory.room(bucketed=False))
+    if admit:
+        needed = -agreed_chunk(-compiled_new_bytes(executable))
+        ranks = int(operands[0].sharding.mesh.size)
+        memory.admit(name, (('distributed long-range rows', memory.priced(
+            0, 'compiled long-range row program', spread=needed*ranks, ranks=ranks)),),
+            memory.room(bucketed=False))
     return executable(*operands)
 
 
 def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
-    """Read the channel rows and take Fχ, χFᴴ before the Dyson solve donates χ₀.
+    """Read the channel rows and take Fχ, χFᴴ 1-q at a time before the Dyson solve.
 
     Returns the hand-off for :func:`finish`, or ``None`` when this run has no
     long-range channels (sys_dim not 2/3, no ζ file, an unreduced q list that
-    is not the file's).  χ₀ (n_q, μ, μ) is the solve's operand at
-    ``P(None,'x','y')`` in the packed centroid order.
+    is not the file's).  χ₀ (n_q, μ, μ) may be either a device ``jax.Array``
+    at ``P(None,'x','y')`` or a :class:`common.collectives.HostSpill` /
+    :class:`common.collectives.QHostSpill` in the packed centroid order.
     """
     import jax
-    import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
 
+    from common.collectives import (
+        HostSpill, QHostSpill, device_put_process_local_cached, slice_host_spill,
+    )
     from file_io.isdf_header import off_box_lattice
     from .restart_q_storage import peek_bare_lr_channels
     from .v_q_g_flat import _resolve_ibz_q_list
@@ -496,6 +530,10 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
         return None
     basis = getattr(meta, "mu_basis", None)
     F_run = basis.pack_axis(F, 2) if basis is not None else F
+    n_q = int(chi0_q.shape[0])
+    if int(F_run.shape[0]) != n_q:
+        raise ValueError(
+            f"lr_channels: channel rows carry {F_run.shape[0]} q rows, chi0 {n_q}")
     if int(F_run.shape[-1]) != int(chi0_q.shape[-1]):
         raise ValueError(
             f"lr_channels: channel rows carry {F_run.shape[-1]} centroids, chi0 "
@@ -505,23 +543,97 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
     # W = (1 − pref·Vχ₀)⁻¹V (gw.w_isdf.solve_w).
     from .w_isdf import _w_solve_pref_scalar
     pref = np.float64(_w_solve_pref_scalar(meta))
-    Fchi = _run_lr_program("LR F chi", fchi, F_run, chi0_q, pref)
-    chiFh = _run_lr_program("LR chi Fh", chif, chi0_q, F_run, pref)
-    jax.block_until_ready((Fchi, chiFh))  # complete both reads before chi0 donation
+    chi_is_spill = isinstance(chi0_q, (HostSpill, QHostSpill))
+    row_spec = P(None, None, ("x", "y"))
+    col_spec = P(None, ("x", "y"), None)
+    face_spec = P(None, "x", "y")
+    rep0 = NamedSharding(mesh_xy, P())
+    slice_row = _slice_q1_program(mesh_xy, row_spec) if n_q > 1 else None
+    slice_face = (
+        _slice_q1_program(mesh_xy, face_spec)
+        if (not chi_is_spill and n_q > 1) else None
+    )
+    owns_f_q = n_q > 1
+    owns_chi_q = chi_is_spill or (n_q > 1)
+    fchi_slices = []
+    chif_slices = []
+    try:
+        for q in range(n_q):
+            q_dev = device_put_process_local_cached(np.int32(q), rep0) if n_q > 1 else None
+            F_q = slice_row(F_run, q_dev) if owns_f_q else F_run
+            chi_q = None
+            try:
+                if chi_is_spill:
+                    chi_q = slice_host_spill(chi0_q, q, q + 1)
+                elif n_q > 1:
+                    chi_q = slice_face(chi0_q, q_dev)
+                else:
+                    chi_q = chi0_q
+                fchi_q = _run_lr_program("LR F chi", fchi, F_q, chi_q, pref, admit=(q == 0))
+                chif_q = _run_lr_program("LR chi Fh", chif, chi_q, F_q, pref, admit=(q == 0))
+                jax.block_until_ready((fchi_q, chif_q))
+                fchi_slices.append(fchi_q)
+                chif_slices.append(chif_q)
+            finally:
+                if owns_chi_q and isinstance(chi_q, jax.Array) and not chi_q.is_deleted():
+                    chi_q.delete()
+                if owns_f_q and isinstance(F_q, jax.Array) and not F_q.is_deleted():
+                    F_q.delete()
+        if n_q == 1:
+            Fchi = fchi_slices[0]
+            chiFh = chif_slices[0]
+        else:
+            Fchi = _concat_q_program(mesh_xy, row_spec, n_q)(tuple(fchi_slices))
+            chiFh = _concat_q_program(mesh_xy, col_spec, n_q)(tuple(chif_slices))
+            jax.block_until_ready((Fchi, chiFh))
+            for sl in fchi_slices:
+                if isinstance(sl, jax.Array) and not sl.is_deleted():
+                    sl.delete()
+            for sl in chif_slices:
+                if isinstance(sl, jax.Array) and not sl.is_deleted():
+                    sl.delete()
+    except BaseException:
+        for sl in fchi_slices:
+            if isinstance(sl, jax.Array) and not sl.is_deleted():
+                sl.delete()
+        for sl in chif_slices:
+            if isinstance(sl, jax.Array) and not sl.is_deleted():
+                sl.delete()
+        raise
     return dict(F_run=F_run, Fchi=Fchi, chiFh=chiFh, ch=ch, n_z=n_z,
                 head_kernel=head_kernel,
                 q_frac=q_frac, n_rmu=n_rmu, sys_dim=sys_dim, basis=basis,
                 mesh_xy=mesh_xy)
 
 
-def fchiw_slice(state, q: int, W_q_slice):
+def fchiw_slice(state, q: int, W_q_slice, *, admit: bool = True):
     """Compute one ``q`` row of ``(F χ) W`` from a 1-q ``W_q_slice`` ``(1, mu, mu)``."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local_cached
+
     mesh_xy = state["mesh_xy"]
     fchi, _, _ = _lr_programs(mesh_xy)
     q_i = int(q)
-    return _run_lr_program(
-        "LR F chi W (1-q)", fchi, state["Fchi"][q_i:q_i + 1], W_q_slice, np.float64(1.0)
-    )
+    Fchi_all = state["Fchi"]
+    n_q = int(Fchi_all.shape[0])
+    row_spec = P(None, None, ("x", "y"))
+    owns_fchi_q = n_q > 1
+    if owns_fchi_q:
+        q_dev = device_put_process_local_cached(
+            np.int32(q_i), NamedSharding(mesh_xy, P())
+        )
+        Fchi_q = _slice_q1_program(mesh_xy, row_spec)(Fchi_all, q_dev)
+    else:
+        Fchi_q = Fchi_all
+    try:
+        return _run_lr_program(
+            "LR F chi W (1-q)", fchi, Fchi_q, W_q_slice, np.float64(1.0),
+            admit=admit,
+        )
+    finally:
+        if owns_fchi_q and isinstance(Fchi_q, jax.Array) and not Fchi_q.is_deleted():
+            Fchi_q.delete()
 
 
 def finish_from_fchiw(state, FchiW):
@@ -531,16 +643,16 @@ def finish_from_fchiw(state, FchiW):
     host-staged Dyson so ``W(0)`` never needs to be re-materialized across all
     ``Q`` on GPU to compute ``(Ft, P)``.
     """
-    import jax.numpy as jnp
     from jax.sharding import NamedSharding, PartitionSpec as P
 
     mesh_xy = state["mesh_xy"]
     _, _, dressed = _lr_programs(mesh_xy)
     if isinstance(FchiW, (list, tuple)):
-        row = NamedSharding(mesh_xy, P(None, None, ("x", "y")))
-        FchiW = jnp.concatenate(FchiW, axis=0)
-        import jax
-        FchiW = jax.lax.with_sharding_constraint(FchiW, row)
+        if len(FchiW) == 1:
+            FchiW = FchiW[0]
+        else:
+            row_spec = P(None, None, ("x", "y"))
+            FchiW = _concat_q_program(mesh_xy, row_spec, len(FchiW))(tuple(FchiW))
     from common.collectives import device_put_process_local
     v = device_put_process_local(state['ch'].v, NamedSharding(mesh_xy, P()))
     Ft, P_device = _run_lr_program("LR Woodbury dressing", dressed,
@@ -585,11 +697,46 @@ def finish_from_fchiw(state, FchiW):
 
 
 def finish(state, W_q):
-    """(F χ) W, the Woodbury dressing, and the deposit for the restart writer."""
+    """(F χ) W 1-q at a time, the Woodbury dressing, and the deposit for the restart writer."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import (
+        HostSpill, QHostSpill, device_put_process_local_cached, slice_host_spill,
+    )
+
     mesh_xy = state["mesh_xy"]
-    fchi, _, _ = _lr_programs(mesh_xy)
-    FchiW = _run_lr_program("LR F chi W", fchi, state['Fchi'], W_q, np.float64(1.0))
-    return finish_from_fchiw(state, FchiW)
+    n_q = int(W_q.shape[0])
+    w_is_spill = isinstance(W_q, (HostSpill, QHostSpill))
+    owns_w_q = w_is_spill or (n_q > 1)
+    face_spec = P(None, "x", "y")
+    rep0 = NamedSharding(mesh_xy, P())
+    slice_face = (
+        _slice_q1_program(mesh_xy, face_spec)
+        if (not w_is_spill and n_q > 1) else None
+    )
+    fchiw_slices = []
+    try:
+        for q in range(n_q):
+            W_q_1 = None
+            try:
+                if w_is_spill:
+                    W_q_1 = slice_host_spill(W_q, q, q + 1)
+                elif n_q > 1:
+                    q_dev = device_put_process_local_cached(np.int32(q), rep0)
+                    W_q_1 = slice_face(W_q, q_dev)
+                else:
+                    W_q_1 = W_q
+                sl = fchiw_slice(state, q, W_q_1, admit=(q == 0))
+                jax.block_until_ready(sl)
+                fchiw_slices.append(sl)
+            finally:
+                if owns_w_q and isinstance(W_q_1, jax.Array) and not W_q_1.is_deleted():
+                    W_q_1.delete()
+        return finish_from_fchiw(state, fchiw_slices)
+    finally:
+        for sl in fchiw_slices:
+            if isinstance(sl, jax.Array) and not sl.is_deleted():
+                sl.delete()
 
 
 # ---------------------------------------------------------------------------
