@@ -140,6 +140,114 @@ def route_g_sample_operands(sphere_par, fft_grid, rows, lattice):
     return g3, rows_to_frac(rows, lattice)
 
 
+def _resolve_nb_l_split(w_l: np.ndarray, *, equal_windows: bool, nb_p: int) -> int | None:
+    """Return the split index ``nb_l_split`` when ``w_l[nb_l_split:] == 0`` for 2-phase Stage-0 scan."""
+    if equal_windows:
+        return None
+    nz = np.flatnonzero(np.asarray(w_l) != 0.0)
+    if nz.size == 0:
+        return None
+    end = int(nz[-1]) + 1
+    return end if 0 < end < int(nb_p) else None
+
+
+def resolve_zeta_q_sphere(
+    wfn, sym, meta, centroid_indices, *,
+    write_ibz_only: bool, zeta_cutoff_ry: float | None,
+    transverse: bool = False, announce_fallback: bool = True,
+):
+    """Resolve stored q rows, q-fractions, and per-q ζ sphere tables (shared by Tiers 1–3)."""
+    from ffi import _services
+    _services.ensure_on_path()
+    from symmetry_maps import bgw_integer_q_to_fractional
+    from common.coulomb_sphere import compute_per_q_bare_coulomb_components
+    from vcoul import CoulombGeometry
+
+    kgrid = tuple(int(v) for v in meta.kgrid)
+    nq = int(np.prod(kgrid))
+    use_ibz = bool(write_ibz_only)
+    if use_ibz and getattr(sym, 'q_irr_full_idx', None) is not None:
+        from .qgrid_symmetry import resolve_qgrid_symmetry_tables
+        _res = resolve_qgrid_symmetry_tables(
+            sym=sym, centroid_indices=centroid_indices,
+            lattice=meta.mu_basis.lattice, translations=wfn.translations,
+            context=("bispinor transverse ζ̃_T IBZ write"
+                     if transverse else "ζ̃ IBZ write"),
+            announce_fallback=(announce_fallback and not transverse),
+        )
+        if not _res.use_ibz:
+            if transverse:
+                raise RuntimeError(
+                    "Bispinor transverse zeta_T IBZ-write requested, but the "
+                    f"transverse centroid set fails the orbit-closure check: {_res.reason}.  "
+                    "Regenerate the transverse centroid file with "
+                    "``centroid.kmeans_cli --density-mode current``.")
+            use_ibz = False
+    elif use_ibz:
+        use_ibz = False
+
+    if use_ibz:
+        q_irr_full_idx = sym.q_irr_full_idx
+        n_q_disk = int(q_irr_full_idx.shape[0])
+        q_irr_frac = bgw_integer_q_to_fractional(sym.q_irr_kgrid_int, kgrid)
+    else:
+        q_irr_full_idx = None
+        n_q_disk = nq
+        q_irr_frac = bgw_integer_q_to_fractional(sym.kvecs_asints, kgrid)
+
+    if zeta_cutoff_ry is None or int(meta.sys_dim) == 0:
+        raise ValueError(
+            "G-flat ζ writer requires a ζ sphere — pass zeta_cutoff_ry.")
+    sphere_pkg = compute_per_q_bare_coulomb_components(
+        fft_grid=meta.fft_grid, bvec=CoulombGeometry.from_wfn(wfn).bvec,
+        q_irr_frac=q_irr_frac, vcoul_cutoff_ry=float(zeta_cutoff_ry),
+        sys_dim=int(meta.sys_dim))
+    return dict(
+        write_ibz_only=use_ibz,
+        q_irr_full_idx=q_irr_full_idx,
+        n_q_disk=n_q_disk,
+        q_irr_frac=q_irr_frac,
+        sphere_idx_padded=sphere_pkg["sphere_idx_padded"],
+        gvec_components=sphere_pkg["gvec_components_padded"],
+        ngk_per_q=sphere_pkg["ngk_per_q"],
+        ngkmax=int(sphere_pkg["ngkmax"]),
+    )
+
+
+def _finalize_zeta_files(
+    *, channels, stores, zetas, mesh_xy, meta, Q: int, ngkmax: int,
+    defer_zeta_write: bool, print_fn,
+):
+    """Write deferred or eager ``zeta_q_G`` datasets for every channel, one handle at a time."""
+    for ch, store in zip(channels, stores):
+        zeta_g = zetas[int(ch.vertex)]
+        if ch.write:
+            from file_io.slab_io import SlabIO
+            t_w = time.perf_counter()
+            with timing.section("zeta_fit.mubatch.write_zeta"):
+                with SlabIO(ch.output_file, mode='a', mesh=mesh_xy) as zeta_io:
+                    zeta_io.create_dataset(
+                        'zeta_q_G', shape=(Q, int(meta.n_rmu), ngkmax),
+                        dtype=np.complex128)
+                    if not defer_zeta_write:
+                        zeta_g.write_file(zeta_io, print_fn=print_fn)
+                from common.collectives import barrier
+                barrier("zeta_writes_complete", print_fn=print_fn)
+            if defer_zeta_write:
+                zeta_g.pending_file = {"complete": False, "provenance": None}
+            else:
+                from common.production_report import emit_file_written
+                emit_file_written(
+                    os.path.basename(ch.output_file),
+                    os.path.abspath(ch.output_file),
+                    elapsed_s=time.perf_counter() - t_w,
+                    dims=f"n_q = {Q}, n_mu = {int(meta.n_rmu)}, n_gvec = {ngkmax}",
+                )
+            log.debug(f"  μ-batch ζ file (μ_L={ch.vertex}) prepared in "
+                      f"{time.perf_counter() - t_w:.2f}s")
+        log.debug(store.receipt())
+
+
 def _fit_mubatch(
     *, wfn, meta, centroid_indices, mesh_xy, plan, parent_psi,
     band_range_full, bispinor, bispinor_lift, k_unfold_plan,
@@ -150,6 +258,8 @@ def _fit_mubatch(
     precompiled_route_g=None, precomputed_tables=None,
     precompile_n_keep=None, precompile_sym=None,
     charge_rank_text=None,
+    release_host_psi: bool = True,
+    precomputed_zstores: dict | None = None,
 ):
     """The μ-batch fit: Z^{μ_L}_q(G) of every channel by batches, C⁻¹ on the sphere.
 
@@ -173,6 +283,27 @@ def _fit_mubatch(
     ngkmax = int(sphere_idx.shape[1])
     kgrid = tuple(int(v) for v in meta.kgrid)
     vertices = tuple(int(ch.vertex) for ch in channels)
+
+    if precomputed_zstores is not None:
+        # Tier-3 single-read handoff: ZStore(s) were already accumulated across
+        # the outer right-window passes during WFN streaming.
+        stores = [precomputed_zstores[int(ch.vertex)] for ch in channels]
+        zetas = {}
+        for ch, store in zip(channels, stores):
+            zetas[int(ch.vertex)] = zmb.ZetaG(
+                store, mesh=mesh_xy, L_q=ch.L_q, lu_piv=ch.lu_piv,
+                solver_kind=ch.solver_kind,
+                batched_route=distrib_la_batched_route,
+                n_rmu_solve=n_rmu_solve, n_rmu=int(meta.n_rmu), mu_basis=mu_basis,
+                ngk_per_q=ngk_per_q, gvec_components=gvec_components,
+                path=ch.output_file, print_fn=print_fn)
+        _finalize_zeta_files(
+            channels=channels, stores=stores, zetas=zetas,
+            mesh_xy=mesh_xy, meta=meta, Q=Q, ngkmax=ngkmax,
+            defer_zeta_write=defer_zeta_write, print_fn=print_fn)
+        n_b = int(stores[0].n_batch) if stores else 0
+        return zetas, n_b, n_b
+
     # The fit window's LOGICAL bands: band_range_full is the P-padded transport
     # range, whose tail past the user's last band is an exact-zero pad on the
     # faces (PsiGStore zeroes it the same way); route G reads the file, so it
@@ -183,23 +314,21 @@ def _fit_mubatch(
     nb = b_hi - b_lo
     rep = NamedSharding(mesh_xy, P())
     axis = int(np.argmax(fft_grid))
+    q_sel_arr = (np.arange(nk, dtype=np.int32) if q_irr_full_idx is None
+                 else np.asarray(q_irr_full_idx, dtype=np.int32))
 
     # ---- conj ψ(G) of the raw parents, G slots over the mesh -------------
-    # The pair GEMM runs on the parents; each owner unfolds its pair
-    # projectors to the full zone with the plan's typed transport in G space
-    # (zmb.typed_child_G_tables: the exact Fourier image of the r-space
-    # transport C_q and the faces use -- rotation as a G permutation, the
-    # grid-snapped τ phase, spinor U, conjugation on antiunitary rows).
     with timing.section("zeta_fit.mubatch.psi_G"):
         _pd = k_unfold_plan.sym.parent_k_domain
         if parent_psi is None:
-            # The one ψ read (common.psi_G_store.load_parent_psi_G) when the
-            # caller did not hand its G-slot store over with the faces.
             from common.psi_G_store import load_parent_psi_G
+            _load_host = (getattr(plan, "source", "resident") == "host")
             parent_psi = load_parent_psi_G(
                 wfn=wfn, mesh_xy=mesh_xy, meta=meta, band_range=(b_lo, b_hi),
                 band_chunk=int(plan.band_chunk), centroid_indices=None,
-                placement="device", bispinor=bool(bispinor),
+                placement=("host" if _load_host else "device"),
+                store_conj=_load_host,
+                bispinor=bool(bispinor),
                 bispinor_lift=(bispinor_lift if bispinor else None),
                 k_domain=_pd, print_fn=print_fn)
         _br = tuple(int(v) for v in parent_psi.band_range)
@@ -207,8 +336,24 @@ def _fit_mubatch(
             raise ValueError(
                 f"_fit_mubatch: the ψ(G) store holds bands {_br}, the fit "
                 f"window is {(b_lo, b_hi)}")
-        n_par, nb_p, _, ngk_c = (int(v) for v in parent_psi.psi_G.shape)
-        cbar = _conj_donate_program(mesh_xy)(parent_psi.psi_G)
+        use_host_psi = (getattr(parent_psi, "psi_G", None) is None)
+        n_par, nb_p, ns_psi, ngk_c = parent_psi.global_shape(mesh_xy)
+        ngk_l = ngk_c // P_
+        host_tiles = None
+        zero_small_spinors = False
+        if use_host_psi:
+            host_tiles = parent_psi.local_host_tiles(mesh_xy)
+            if not getattr(parent_psi, "conjugated", False):
+                for _t in host_tiles.values():
+                    np.conjugate(_t, out=_t)
+                parent_psi = parent_psi._replace(conjugated=True)
+            cbar = None
+            from common.bispinor_init import LARGE_BLOCK_LIFT
+            zero_small_spinors = bool(
+                ns_psi == 4 and ns == 4 and vertices == (0,)
+                and bispinor_lift == LARGE_BLOCK_LIFT)
+        else:
+            cbar = _conj_donate_program(mesh_xy)(parent_psi.psi_G)
         sphere_par = np.asarray(jax.device_get(parent_psi.sphere_index), dtype=np.int64)
         ngk_psi = ngk_c
         s_ax = padded_axis(ngk_c, P_, name="route-G ψ sphere slots")
@@ -253,10 +398,6 @@ def _fit_mubatch(
     g_axis = padded_axis(ngkmax, int(plan.g_tile), name="μ-batch ζ-sphere G tiles")
     zt = (zt_pre if zt_pre is not None
           else zmb.zeta_plane_tables(gvec_components, ngk_per_q, fft_grid, axis, g_axis))
-    # μ-owned rows: rank p owns slots p·c + [0, c) of every batch, whole
-    # orbits per owner (the owner unfolds its own pair projectors).
-    # The planner floors the bins at the widest orbit; the owner streams its
-    # rows through the planes at the planned width (or warns and runs).
     from gw.gflat_memory_model import (log_mubatch_plan, route_g_plane_chunk,
                                        zstore_layout, _ZSTORE_HOST_FRAC)
     plane_from_col = np.asarray(jax.device_get(cyl[2]))
@@ -266,17 +407,21 @@ def _fit_mubatch(
     rank_sh = NamedSharding(mesh_xy, P(('x', 'y')))
     tabs = (tuple(_device_put_process_local(np.asarray(a), rep) for a in cyl[:2]),
             tuple(_device_put_process_local(a, rep) for a in zt))
+    dummy_slot_dev = (_device_put_process_local(np.int32(0), rep)
+                      if use_host_psi else None)
 
-    def launch_args(beta, mb):
+    def launch_args(beta, mb, *, slot_dev=None):
         slots = mb.mu[beta]
         live = (slots >= 0).astype(np.float64)
         xmu = x_cent[canon[np.clip(slots, 0, None)]] * live[:, None]
         lt = tuple(jax.make_array_from_callback(a.shape, rank_sh, lambda i, a=a: a[i])
                    for a in (mb.left_perm[beta], mb.left_L[beta]))
-        return (cbar, *ops, g3, _device_put_process_local(xmu, rep),
+        psi_op = (slot_dev if slot_dev is not None else dummy_slot_dev) if use_host_psi else cbar
+        return (psi_op, *ops, g3, _device_put_process_local(xmu, rep),
                 _device_put_process_local(live, rep), *tabs, unf, lt)
 
     equal_windows = bool(np.array_equal(w_l, w_r))
+    nb_l_split = _resolve_nb_l_split(w_l, equal_windows=equal_windows, nb_p=nb_p)
     builds = {}
 
     def build(c_max, n_blk=None):
@@ -293,12 +438,16 @@ def _fit_mubatch(
             return compiled
         kern_args = dict(
             mesh=mesh_xy, kgrid=kgrid, fft_grid=fft_grid, ns=ns, b=int(mb.b),
-            q_sel=q_irr_full_idx, q_axis=q_axis, q_neg=q_neg_idx, qvec_frac=q_frac,
+            q_sel=q_sel_arr, q_axis=q_axis, q_neg=q_neg_idx, qvec_frac=q_frac,
             n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
             plane_from_col=plane_from_col, n_pg=int(plan.r_sub),
             axis=axis, n_src=n_par, vertices=vertices, c_out=c_out, n_blk=n_blk,
             n_pc=int(plan.p_chunk(int(mb.b))), vertex_terms=vertex_terms,
-            equal_windows=equal_windows, zc_static=zt[0])
+            equal_windows=equal_windows, zc_static=zt[0],
+            nb_l_split=nb_l_split)
+        if use_host_psi:
+            kern_args["psi_source"] = "host"
+            kern_args["psi_local_shape"] = (n_par, nb_p, ns, ngk_l)
         kernel = zmb.make_route_g_kernel(**kern_args)
         from runtime.aot_memory import cached_compile
         with timing.section("zeta_fit.mubatch.compile"):
@@ -425,9 +574,22 @@ def _fit_mubatch(
     t_batch = 0.0
     n_run = 0
 
+    host_slot_id = None
+    active_slot_dev = None
+    if use_host_psi:
+        nb_c_1, nb_c_2 = zmb.route_g_band_chunk_widths(
+            n_pc=kern_args['n_pc'], ns=ns, b=b, ngk_l=ngk_l, nb_tot=nb_p,
+            nb_l_split=nb_l_split, equal_windows=equal_windows)
+        _reader = zmb.make_host_psi_reader(
+            host_tiles, n_pc=kern_args['n_pc'], nb_c=nb_c_1,
+            nb_l_split=nb_l_split, nb_c_r=nb_c_2, ns_out=ns,
+            zero_small_spinors=zero_small_spinors)
+        host_slot_id = zmb.register_host_psi_reader(_reader)
+        active_slot_dev = _device_put_process_local(np.int32(host_slot_id), rep)
+
     def launch(beta):
         """Dispatch batch β (asynchronous); the caller writes it later."""
-        return batch_executable(*launch_args(beta, mb))
+        return batch_executable(*launch_args(beta, mb, slot_dev=active_slot_dev))
 
     if debug_print_enabled():
         # The collectives of one batch, read from the compiled HLO: the
@@ -467,40 +629,51 @@ def _fit_mubatch(
                     sym=precompile_sym, centroid_indices=centroid_indices,
                     meta=meta, mesh_xy=mesh_xy)
 
-    with timing.section("zeta_fit.mubatch.loop"):
-        # One batch of lookahead: β+1 is on the device while β is written.
-        pending = launch(0)
-        _overlap_post_mubatch_compiles()
-        for beta in range(n_batch):
-            t0 = time.perf_counter()
-            rows = pending
-            pending = launch(beta + 1) if beta + 1 < n_batch else None
-            for store, r in zip(stores, rows):
-                store.write_batch(beta, r)
-                if len(stores) > 1:
-                    store.sync()          # one handle's collective writes at a time
-            # r would otherwise retain the last output across the next launch.
-            del r, rows
-            t_batch += time.perf_counter() - t0
-            n_run += 1
-            progress.step()
-            if n_run % 10 == 0:
-                log.debug(_host_mem(f"after μ-batch {n_run}"))
-            if split_kernels and beta in (1, 2):
-                args = launch_args(beta, mb)
-                t_stage = {}
-                for stage, kfn in list(split_kernels.items()) + [('full', kernel)]:
-                    ts = time.perf_counter()
-                    jax.block_until_ready(kfn(*args))
-                    t_stage[stage] = time.perf_counter() - ts
-                names = ['source', 'planes', 'kconv', 'full']
-                log.debug(f"[mubatch_dbg] batch {beta + 1} route-G split (s): " + " ".join(
-                    f"{n}={t_stage[n] - (t_stage[names[i - 1]] if i else 0.0):.3f}"
-                    for i, n in enumerate(names)) + f" total={t_stage['full']:.3f}")
-            if debug_print_enabled():
-                log.debug(f"[mubatch_dbg] batch={beta + 1}/{n_batch} "
-                         f"{1e3 * (time.perf_counter() - t0):.0f}ms "
-                         f"write_total={sum(st.t_write for st in stores):.2f}s")
+    pending = None
+    try:
+        with timing.section("zeta_fit.mubatch.loop"):
+            # One batch of lookahead: β+1 is on the device while β is written.
+            pending = launch(0)
+            _overlap_post_mubatch_compiles()
+            for beta in range(n_batch):
+                t0 = time.perf_counter()
+                rows = pending
+                pending = launch(beta + 1) if beta + 1 < n_batch else None
+                for store, r in zip(stores, rows):
+                    store.write_batch(beta, r)
+                    if len(stores) > 1:
+                        store.sync()          # one handle's collective writes at a time
+                # r would otherwise retain the last output across the next launch.
+                del r, rows
+                t_batch += time.perf_counter() - t0
+                n_run += 1
+                progress.step()
+                if n_run % 10 == 0:
+                    log.debug(_host_mem(f"after μ-batch {n_run}"))
+                if split_kernels and beta in (1, 2):
+                    args = launch_args(beta, mb, slot_dev=active_slot_dev)
+                    t_stage = {}
+                    for stage, kfn in list(split_kernels.items()) + [('full', kernel)]:
+                        ts = time.perf_counter()
+                        jax.block_until_ready(kfn(*args))
+                        t_stage[stage] = time.perf_counter() - ts
+                    names = ['source', 'planes', 'kconv', 'full']
+                    log.debug(f"[mubatch_dbg] batch {beta + 1} route-G split (s): " + " ".join(
+                        f"{n}={t_stage[n] - (t_stage[names[i - 1]] if i else 0.0):.3f}"
+                        for i, n in enumerate(names)) + f" total={t_stage['full']:.3f}")
+                if debug_print_enabled():
+                    log.debug(f"[mubatch_dbg] batch={beta + 1}/{n_batch} "
+                             f"{1e3 * (time.perf_counter() - t0):.0f}ms "
+                             f"write_total={sum(st.t_write for st in stores):.2f}s")
+    finally:
+        if pending is not None:
+            jax.block_until_ready(pending)
+            pending = None
+        if host_slot_id is not None:
+            zmb.unregister_host_psi_reader(host_slot_id)
+            host_slot_id = None
+        if use_host_psi and release_host_psi and parent_psi is not None:
+            parent_psi.release()
     _fit_details = (("effective rank", charge_rank_text),) if charge_rank_text else ()
     progress.finish(details=_fit_details)
     cbar = None
@@ -510,40 +683,10 @@ def _fit_mubatch(
              f"{resolved_plan.placement}, overlapped with the next batch)")
 
     # ---- ζ = C⁻¹ Z, held lazily; written only for a file consumer --------
-    for ch, store in zip(channels, stores):
-        zeta_g = zetas[int(ch.vertex)]
-        if ch.write:
-            # ONE ζ file open at a time: the SlabIO writer is asynchronous
-            # and its writes are collective MPI-IO, so two handles with
-            # queued writes can reach MPI in different orders on different
-            # ranks and deadlock (CrI3 6x6 bispinor, three files open at
-            # once: rc 137 after 25 min in H5Fclose).  Open, write, close.
-            from file_io.slab_io import SlabIO
-            t_w = time.perf_counter()
-            with timing.section("zeta_fit.mubatch.write_zeta"):
-                with SlabIO(ch.output_file, mode='a', mesh=mesh_xy) as zeta_io:
-                    zeta_io.create_dataset(
-                        'zeta_q_G', shape=(Q, int(meta.n_rmu), ngkmax),
-                        dtype=np.complex128)
-                    if not defer_zeta_write:
-                        zeta_g.write_file(zeta_io, print_fn=print_fn)
-                from common.collectives import barrier
-                barrier("zeta_writes_complete", print_fn=print_fn)
-            if defer_zeta_write:
-                # Persist the very ζ tiles that the first V pass contracts;
-                # a separately compiled C+ application need not round alike.
-                zeta_g.pending_file = {"complete": False, "provenance": None}
-            else:
-                from common.production_report import emit_file_written
-                emit_file_written(
-                    os.path.basename(ch.output_file),
-                    os.path.abspath(ch.output_file),
-                    elapsed_s=time.perf_counter() - t_w,
-                    dims=f"n_q = {Q}, n_mu = {int(meta.n_rmu)}, n_gvec = {ngkmax}",
-                )
-            log.debug(f"  μ-batch ζ file (μ_L={ch.vertex}) prepared in "
-                     f"{time.perf_counter() - t_w:.2f}s")
-        log.debug(store.receipt())
+    _finalize_zeta_files(
+        channels=channels, stores=stores, zetas=zetas,
+        mesh_xy=mesh_xy, meta=meta, Q=Q, ngkmax=ngkmax,
+        defer_zeta_write=defer_zeta_write, print_fn=print_fn)
     return zetas, n_run, n_batch
 
 
@@ -574,6 +717,8 @@ def fit_zeta_to_h5(
     write_zeta_file: bool = True,
     defer_zeta_write: bool = False,
     current_basis_rows=None,
+    release_host_psi: bool = True,
+    precomputed_zstores: dict | None = None,
     print_fn=print,
 ):
     """Fit canonical q-IBZ ζ for each channel of ``output_files`` on route G.
@@ -783,7 +928,14 @@ def fit_zeta_to_h5(
     _precomputed_tables = None
     _precompile_n_keep = None
     _vertex_terms = tuple(current_fit_terms(v, current_basis_rows) for v in vertices)
-    if parent_psi is not None and hasattr(parent_psi, "psi_G"):
+    _has_psi_data = (
+        precomputed_zstores is None
+        and parent_psi is not None
+        and (getattr(parent_psi, "psi_G", None) is not None
+             or bool(getattr(parent_psi, "host_tiles", None))
+             or getattr(parent_psi, "host_tile", None) is not None)
+    )
+    if _has_psi_data:
         from isdf import zeta_mubatch as _zmb
         from common.wfn_transforms import psi_cylinder_tables as _psi_cyl_tables
         from common.jax_compile_cache import compile_ahead as _compile_ahead
@@ -802,7 +954,8 @@ def fit_zeta_to_h5(
             _gflat_gvec_components, _gflat_ngk_per_q, _fft_grid, _axis, _g_ax_pre)
         _precomputed_tables = (_cyl_pre, _zt_pre)
         _plane_from_col_pre = np.asarray(jax.device_get(_cyl_pre[2]))
-        _n_par_pre, _nb_p_pre, _ns_pre, _ngk_c_pre = (int(v) for v in parent_psi.psi_G.shape)
+        _n_par_pre, _nb_p_pre, _ns_pre, _ngk_c_pre = parent_psi.global_shape(mesh_xy)
+        _use_host_pre = (getattr(parent_psi, "psi_G", None) is None)
         _b_lo_pre = int(band_range_full[0])
         _b_hi_pre = min(int(band_range_full[1]),
                         int(getattr(meta, "b_id_4_user", 0) or band_range_full[1]))
@@ -813,14 +966,17 @@ def fit_zeta_to_h5(
             _wl_pre = np.pad(_wl_pre, (0, _nb_p_pre - _nb_pre))
             _wr_pre = np.pad(_wr_pre, (0, _nb_p_pre - _nb_pre))
         _eq_win_pre = bool(np.array_equal(_wl_pre, _wr_pre))
+        _nb_l_split_pre = _resolve_nb_l_split(_wl_pre, equal_windows=_eq_win_pre, nb_p=_nb_p_pre)
         _c_plan_pre = max(int(mubatch_plan.min_c), int(mubatch_plan.b) // _P)
         _mb_pre = _zmb.best_owner_orbit_batches(
             k_unfold_plan, int(n_rmu_padded), _P, c_max=int(_c_plan_pre))
         _c_out_pre, _n_blk_pre = _route_g_plane_chunk(mubatch_plan, int(_mb_pre.c), _P)
+        _q_sel_pre = (np.arange(nk_tot, dtype=np.int32) if q_irr_full_idx is None
+                      else np.asarray(q_irr_full_idx, dtype=np.int32))
         _kern_args_pre = dict(
             mesh=mesh_xy, kgrid=tuple(int(v) for v in kgrid), fft_grid=_fft_grid,
             ns=int(meta.nspinor), b=int(_mb_pre.b),
-            q_sel=q_irr_full_idx, q_axis=_q_ax_pre, q_neg=_q_neg_idx,
+            q_sel=_q_sel_pre, q_axis=_q_ax_pre, q_neg=_q_neg_idx,
             qvec_frac=q_irr_frac,
             n_col=int(_cyl_pre[0].shape[1]), n_s=int(_cyl_pre[0].shape[2]),
             plane_from_col=_plane_from_col_pre, n_pg=int(mubatch_plan.r_sub),
@@ -828,7 +984,11 @@ def fit_zeta_to_h5(
             c_out=_c_out_pre, n_blk=_n_blk_pre,
             n_pc=int(mubatch_plan.p_chunk(int(_mb_pre.b))),
             vertex_terms=_vertex_terms, equal_windows=_eq_win_pre,
-            zc_static=_zt_pre[0])
+            zc_static=_zt_pre[0], nb_l_split=_nb_l_split_pre)
+        if _use_host_pre:
+            _kern_args_pre["psi_source"] = "host"
+            _kern_args_pre["psi_local_shape"] = (
+                _n_par_pre, _nb_p_pre, int(meta.nspinor), _ngk_c_pre // _P)
         _kern_pre = _zmb.make_route_g_kernel(**_kern_args_pre)
         _rep_sh = NamedSharding(mesh_xy, P())
         _rank_sh = NamedSharding(mesh_xy, P(('x', 'y')))
@@ -837,8 +997,13 @@ def fit_zeta_to_h5(
         _ngk_child_pre = int(wfn.gvecs(k="full_bz").shape[1])
         _spin_shape_pre = tuple(int(v) for v in np.asarray(k_unfold_plan.spin_action_full).shape)
         _S = jax.ShapeDtypeStruct
+        _psi_abs_pre = (
+            _S((), jnp.int32, sharding=_rep_sh)
+            if _use_host_pre else
+            _S((_n_par_pre, _nb_p_pre, _ns_pre, _ngk_c_pre), parent_psi.psi_G.dtype, sharding=_g_sh)
+        )
         _abs_args = (
-            _S((_n_par_pre, _nb_p_pre, _ns_pre, _ngk_c_pre), parent_psi.psi_G.dtype, sharding=_g_sh),
+            _psi_abs_pre,
             _S((_nb_p_pre,), _wl_pre.dtype, sharding=_rep_sh),
             _S((_nb_p_pre,), _wr_pre.dtype, sharding=_rep_sh),
             _S((_n_par_pre, 3), jnp.float64, sharding=_rep_sh),
@@ -895,7 +1060,13 @@ def fit_zeta_to_h5(
         _precompile_n_keep = int(_head_shell(n_q_disk, _one_leg_pre, _head_pre, _lr_pre).shape[1])
 
     _parent_psi_spilled = False
-    if parent_psi is not None and getattr(parent_psi, "psi_G", None) is not None:
+    _is_cpu_mesh = all(
+        getattr(d, "platform", "cpu") == "cpu" for d in mesh_xy.local_devices
+    )
+    if (not _is_cpu_mesh
+            and precomputed_zstores is None
+            and parent_psi is not None
+            and getattr(parent_psi, "psi_G", None) is not None):
         from .gw_init import should_spill_parent_psi_during_cct, spill_parent_psi_g
         _px_sp, _py_sp = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
         _P_sp = max(1, _px_sp * _py_sp)
@@ -915,8 +1086,10 @@ def fit_zeta_to_h5(
         else:
             from common.gpu_utils import device_budget_bytes
             _sp_budget = float(device_budget_bytes())
+        _mesh_plat = getattr(mesh_xy.local_devices[0], "platform", None)
         if should_spill_parent_psi_during_cct(
-                _psi_g_bytes, _cct_factor_bytes, _faces_bytes, _sp_budget):
+                _psi_g_bytes, _cct_factor_bytes, _faces_bytes, _sp_budget,
+                backend=_mesh_plat):
             log.info(
                 f"  [ISDF spill] spilling parent_psi.psi_G ({_psi_g_bytes / 1e9:.2f} GB/rank) "
                 f"to host across zeta_fit.CCT + cholesky (psi_G + CCT/factor + faces = "
@@ -1020,10 +1193,12 @@ def fit_zeta_to_h5(
                 rank0_transaction(path, stage="zeta_fit_headers", write=headers)
         channels.append(ZetaChannel(v, L_q, lu_piv, _kind, _write_file, output_files[v]))
     del _face_gemm
-    if _parent_psi_spilled or hasattr(parent_psi, "restore"):
+    if (_parent_psi_spilled or hasattr(parent_psi, "restore")) and precomputed_zstores is None:
         with timing.section("zeta_fit.restore_parent_psi"):
             parent_psi = parent_psi.restore()
-    if mubatch_plan is not None and getattr(mubatch_plan, "placement", None) == "host":
+    if (precomputed_zstores is None
+            and mubatch_plan is not None
+            and getattr(mubatch_plan, "placement", None) == "host"):
         from .gw_init import check_zstore_host_ram
         check_zstore_host_ram(float(mubatch_plan.store_bytes))
 
@@ -1031,10 +1206,17 @@ def fit_zeta_to_h5(
     if _charge_rank is not None:
         from isdf import cplus
         _charge_rank_text = cplus.rank_text(_charge_rank)
+    _parent_psi_for_fit = parent_psi
+    if (release_host_psi and _parent_psi_for_fit is not None
+            and getattr(_parent_psi_for_fit, "host_tiles", None)):
+        # Drop the extra single-device host_tile alias so parent_psi.release()
+        # reclaims the host tiles immediately at the end of the mu-batch loop.
+        _parent_psi_for_fit = _parent_psi_for_fit._replace(host_tile=None)
+    parent_psi = None
     t_mb0 = time.perf_counter()
     zetas, n_run, n_total = _fit_mubatch(
         wfn=wfn, meta=meta, centroid_indices=centroid_indices,
-        mesh_xy=mesh_xy, plan=mubatch_plan, parent_psi=parent_psi,
+        mesh_xy=mesh_xy, plan=mubatch_plan, parent_psi=_parent_psi_for_fit,
         band_range_full=band_range_full, bispinor=bispinor,
         bispinor_lift=bispinor_lift, k_unfold_plan=k_unfold_plan,
         weight_l_face=weight_l_face, weight_r_face=weight_r_face,
@@ -1051,7 +1233,10 @@ def fit_zeta_to_h5(
         precomputed_tables=_precomputed_tables,
         precompile_n_keep=_precompile_n_keep,
         precompile_sym=sym,
-        charge_rank_text=_charge_rank_text)
+        charge_rank_text=_charge_rank_text,
+        release_host_psi=release_host_psi,
+        precomputed_zstores=precomputed_zstores)
+    del _parent_psi_for_fit
     # ``isdf_header/zeta_is_done`` is the file's own claim that the writer
     # finished.
     for ch in channels:
@@ -1072,3 +1257,811 @@ def fit_zeta_to_h5(
              f"n_rmu={n_rmu}); μ-batch fit {time.perf_counter() - t_mb0:.1f}s, "
              f"device peak {_track_peak_mb / 1e9:.2f} GB")
     return _track_peak_mb, zetas
+
+
+# ===========================================================================
+# Tier 3: Single-WFN-read interleaved right-window passes -> ZStore(s)
+# ===========================================================================
+
+def _resolve_tier3_r_splits(
+    b_l_end: int, b_r_end: int, n_r_passes: int, *,
+    b_read_start: int, chunk_w: int,
+    r_pass_splits: list[tuple[int, int]] | None = None,
+) -> list[tuple[int, int]]:
+    """Build a disjoint ordered partition of ``[b_l_end, b_r_end)`` for Tier 3."""
+    b_l_end = int(b_l_end)
+    b_r_end = int(b_r_end)
+    if r_pass_splits is not None:
+        splits = [(int(a), int(b)) for a, b in r_pass_splits]
+        if not splits:
+            raise ValueError("r_pass_splits must be non-empty")
+        cur = b_l_end
+        for idx, (a, b) in enumerate(splits):
+            if a != cur or b < a or (idx > 0 and b == a):
+                raise ValueError(
+                    f"r_pass_splits must be a contiguous partition of "
+                    f"[{b_l_end}, {b_r_end}) (optional empty pass 0 for R_1==L); got {splits!r}")
+            cur = b
+        if cur != b_r_end:
+            raise ValueError(
+                f"r_pass_splits ends at {cur}, expected {b_r_end}: {splits!r}")
+        return splits
+    nb_extra = b_r_end - b_l_end
+    if nb_extra <= 0:
+        return []
+    M = max(2, int(n_r_passes))
+    if nb_extra == 1:
+        # Pass 0: R_1 = L (empty extra, include_l_in_r=1.0); Pass 1: the single extra band.
+        return [(b_l_end, b_l_end), (b_l_end, b_r_end)]
+    M = min(M, nb_extra)
+    cuts = [b_l_end] + [b_l_end + (nb_extra * m) // M for m in range(1, M)] + [b_r_end]
+    cw = max(1, int(chunk_w))
+    if nb_extra >= 2 * cw:
+        # Align interior boundaries to WFN read-chunk edges when wide enough so
+        # g_chunk is consumed cleanly without mid-chunk straddling.
+        for m in range(1, M):
+            snapped = int(b_read_start) + int(round((cuts[m] - int(b_read_start)) / cw)) * cw
+            if cuts[m - 1] < snapped < cuts[m + 1]:
+                cuts[m] = snapped
+    return [(cuts[m], cuts[m + 1]) for m in range(M)]
+
+
+class _Tier3ChannelRunner:
+    """Compiled Tier-3 route-G kernel + ZStore(s) for one channel family (charge or current)."""
+
+    def __init__(
+        self,
+        *,
+        wfn,
+        meta,
+        centroid_indices,
+        mesh_xy: Mesh,
+        plan,
+        k_unfold_plan,
+        vertices: tuple[int, ...],
+        vertex_terms,
+        q_irr_full_idx,
+        q_neg_idx,
+        q_frac,
+        sphere_idx,
+        ngk_per_q,
+        gvec_components,
+        scratch_dir: str,
+        sidx_np: np.ndarray,
+        ngk_c: int,
+        nb_l_car: int,
+        nb_r_car: int,
+        is_host_passes: bool,
+        ns_out: int,
+        zero_small_spinors: bool = False,
+        zstore_placement: str | None = None,
+        symmetric_mode: bool = False,
+    ):
+        from isdf import zeta_mubatch as zmb
+        from common.wfn_transforms import psi_cylinder_tables
+        from gw.gflat_memory_model import (
+            log_mubatch_plan, route_g_plane_chunk, zstore_layout, _ZSTORE_HOST_FRAC,
+        )
+        from runtime.aot_memory import (
+            agreed_chunk, cached_compile, check_chunk, compiled_new_bytes, step_up,
+        )
+        from runtime.padding import mesh_divisor, padded_axis
+        from common.gpu_utils import device_budget_bytes, host_bytes_per_process
+        from lxkit import memory
+
+        self.mesh_xy = mesh_xy
+        self.meta = meta
+        self.plan = plan
+        self.vertices = tuple(int(v) for v in vertices)
+        self.is_host_passes = bool(is_host_passes)
+        self.ns_out = int(ns_out)
+        self.zero_small_spinors = bool(zero_small_spinors)
+        self.nb_l_car = int(nb_l_car)
+        self.nb_r_car = int(nb_r_car)
+        self.symmetric_mode = bool(symmetric_mode)
+
+        P_ = int(mesh_divisor(mesh_xy))
+        self.P = P_
+        nk = int(meta.nk_tot)
+        mu_pad = int(meta.n_rmu_padded)
+        fft_grid = tuple(int(v) for v in meta.fft_grid)
+        axis = int(np.argmax(fft_grid))
+        Q = int(sphere_idx.shape[0])
+        ngkmax = int(sphere_idx.shape[1])
+        kgrid = tuple(int(v) for v in meta.kgrid)
+        n_par = int(sidx_np.shape[0])
+        ngk_l = int(ngk_c) // P_
+        self.ngk_l = ngk_l
+        self.rep = NamedSharding(mesh_xy, P())
+        self.rank_sh = NamedSharding(mesh_xy, P(('x', 'y')))
+        self.q_sel_arr = (
+            np.arange(nk, dtype=np.int32) if q_irr_full_idx is None
+            else np.asarray(q_irr_full_idx, dtype=np.int32)
+        )
+        self.q_neg_idx = q_neg_idx
+        self.q_axis = padded_axis(Q, P_, name="μ-batch stored q rows")
+        self.g_axis = padded_axis(ngkmax, int(plan.g_tile), name="μ-batch ζ-sphere G tiles")
+
+        kv = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
+        kin = np.rint(kv * np.asarray(kgrid)).astype(int) % np.asarray(kgrid)
+        if not np.array_equal(np.ravel_multi_index(kin.T, kgrid), np.arange(nk)):
+            raise ValueError("Tier-3 runner: full-BZ rows are not in C-order k-grid layout")
+        kpar = np.asarray(k_unfold_plan.k_parent_frac, dtype=np.float64)
+        g3, x_cent = route_g_sample_operands(
+            sidx_np, fft_grid, centroid_indices, k_unfold_plan.lattice)
+        self.g3 = jax.make_array_from_callback(
+            g3.shape, NamedSharding(mesh_xy, P(None, ('x', 'y'), None)),
+            lambda idx: g3[idx])
+        self.x_cent = x_cent
+        self.canon = np.asarray(k_unfold_plan.layout.axis.packed_to_canonical)
+        self.kpar_dev = _device_put_process_local(kpar, self.rep)
+
+        pslot, phase, anti = zmb.typed_child_G_tables(
+            k_unfold_plan, fft_grid=fft_grid, lattice=k_unfold_plan.lattice,
+            sphere_par=sidx_np,
+            gvec_child=np.asarray(wfn.gvecs(k="full_bz")),
+            ngk_child=np.asarray(wfn.ngk_valid(k="full_bz")), k_child=kv)
+        self.unf = tuple(_device_put_process_local(np.asarray(a), self.rep) for a in (
+            np.asarray(k_unfold_plan.irr_idx, np.int32),
+            np.asarray(k_unfold_plan.sym_idx, np.int32), anti,
+            np.asarray(k_unfold_plan.spin_action_full, np.complex128), pslot, phase, kv))
+        cyl = psi_cylinder_tables(
+            wfn.box_index(k="full_bz"), fft_grid, axis, ngkmax=int(wfn.ngkmax))
+        zt = zmb.zeta_plane_tables(gvec_components, ngk_per_q, fft_grid, axis, self.g_axis)
+        plane_from_col = np.asarray(jax.device_get(cyl[2]))
+        self.tabs = (
+            tuple(_device_put_process_local(np.asarray(a), self.rep) for a in cyl[:2]),
+            tuple(_device_put_process_local(a, self.rep) for a in zt),
+        )
+
+        # Build abstract args for single upfront compile + check_chunk + step_up.
+        S = jax.ShapeDtypeStruct
+        g_sh = NamedSharding(mesh_xy, P(None, None, None, ('x', 'y')))
+        psi_src_kind = 'host' if self.is_host_passes else 'resident'
+        if self.is_host_passes:
+            psi_abs_lr = (
+                S((), jnp.int32, sharding=self.rep),
+                S((), jnp.int32, sharding=self.rep),
+            )
+            psi_abs_diag = S((), jnp.int32, sharding=self.rep)
+        else:
+            psi_abs_lr = (
+                S((n_par, self.nb_l_car, self.ns_out, int(ngk_c)), jnp.complex128, sharding=g_sh),
+                S((n_par, self.nb_r_car, self.ns_out, int(ngk_c)), jnp.complex128, sharding=g_sh),
+            )
+            psi_abs_diag = S((n_par, self.nb_l_car, self.ns_out, int(ngk_c)), jnp.complex128, sharding=g_sh)
+        wl_abs = S((self.nb_l_car,), jnp.float64, sharding=self.rep)
+        wr_abs = S((self.nb_r_car,), jnp.float64, sharding=self.rep)
+        inc_abs = S((), jnp.float64, sharding=self.rep)
+
+        def _abs_launch(mb_loc, *, diag: bool = False):
+            lt_abs = tuple(
+                S(a.shape, a.dtype, sharding=self.rank_sh)
+                for a in (mb_loc.left_perm[0], mb_loc.left_L[0])
+            )
+            xmu_abs = S((int(mb_loc.b), 3), jnp.float64, sharding=self.rep)
+            live_abs = S((int(mb_loc.b),), jnp.float64, sharding=self.rep)
+            if diag:
+                return (psi_abs_diag, wl_abs, wl_abs, self.kpar_dev, self.g3,
+                        xmu_abs, live_abs, *self.tabs, self.unf, lt_abs)
+            return (psi_abs_lr, wl_abs, wr_abs, self.kpar_dev, self.g3,
+                    xmu_abs, live_abs, *self.tabs, self.unf, lt_abs, inc_abs)
+
+        builds = {}
+
+        def _make_kern_args(mb_loc, c_out_loc, n_blk_loc, *, diag: bool = False):
+            ka = dict(
+                mesh=mesh_xy, kgrid=kgrid, fft_grid=fft_grid, ns=self.ns_out, b=int(mb_loc.b),
+                q_sel=self.q_sel_arr, q_axis=self.q_axis,
+                q_neg=(None if diag else self.q_neg_idx), qvec_frac=q_frac,
+                n_col=int(cyl[0].shape[1]), n_s=int(cyl[0].shape[2]),
+                plane_from_col=plane_from_col, n_pg=int(plan.r_sub),
+                axis=axis, n_src=n_par, vertices=self.vertices,
+                c_out=c_out_loc, n_blk=n_blk_loc,
+                n_pc=int(plan.p_chunk(int(mb_loc.b))), vertex_terms=vertex_terms,
+                equal_windows=bool(diag), zc_static=zt[0],
+                psi_source=psi_src_kind,
+                psi_local_shape=(n_par, self.nb_l_car, self.ns_out, ngk_l),
+                split_lr_psi=(not diag),
+                psi_r_local_shape=(None if diag else (n_par, self.nb_r_car, self.ns_out, ngk_l)),
+            )
+            return ka
+
+        def build(c_max, n_blk=None):
+            mb_loc = zmb.best_owner_orbit_batches(k_unfold_plan, mu_pad, P_, c_max=int(c_max))
+            c_out_loc, n_blk_ = route_g_plane_chunk(plan, int(mb_loc.c), P_)
+            n_blk_loc = n_blk_ if n_blk is None else int(n_blk)
+            ka = _make_kern_args(mb_loc, c_out_loc, n_blk_loc, diag=False)
+            kern = zmb.make_route_g_kernel(**ka)
+            with timing.section("zeta_fit.mubatch.compile"):
+                comp = cached_compile(kern, *_abs_launch(mb_loc, diag=False))
+            builds[int(c_max)] = (mb_loc, c_out_loc, n_blk_loc, ka, kern, comp)
+            return comp
+
+        n_pg_plan = int(plan.r_sub)
+        at = lambda c: plan.working_set(P_ * c, n_pg_plan, *route_g_plane_chunk(plan, c, P_))
+        ws0 = plan.working_set(0, n_pg_plan, 0, 1)
+        c_min = int(plan.min_c)
+        c_plan = max(c_min, int(plan.b) // P_)
+        slope = (at(c_plan) - at(c_min)) / (c_plan - c_min) if c_plan > c_min else 0.0
+        with timing.section("zeta_fit.mubatch.memcheck"):
+            planned = build(c_plan)
+            device_budget_bytes()
+            room = int(memory.room(bucketed=False))
+            chk = check_chunk(
+                c_plan, build=build, stage="zeta route-G Tier-3 mu batch",
+                minimum=c_min, fixed=at(c_plan) - c_plan * slope - ws0,
+                per_unit=slope, room=room, compiled=planned,
+                extra=lambda c, compiled: int(compiled.memory_analysis().output_size_in_bytes))
+        agreed = chk.chunk
+        mb, c_out, n_blk, kern_args, _kernel, batch_ex = builds[agreed]
+        n_grp = -(-int(plan.n_planes) // n_pg_plan)
+        check_bytes = chk.price if chk.recompiled else chk.compiled_bytes
+        n_run_blk, batch_ex = step_up(
+            n_blk, n_grp, compiled=batch_ex,
+            snap=lambda v: v if v < 2 else -(-n_grp // (-(-n_grp // (v - 1)) - 1)),
+            build=lambda n: build(agreed, n_blk=n), room=room,
+            figure=lambda ex: compiled_new_bytes(
+                ex, extra=int(ex.memory_analysis().output_size_in_bytes)),
+            stage="zeta route-G Tier-3 mu batch, plane blocks",
+            initial_bytes=check_bytes)
+        fit_new_bytes = compiled_new_bytes(
+            batch_ex, extra=int(batch_ex.memory_analysis().output_size_in_bytes))
+        memory.book(memory.priced(
+            fit_new_bytes, "route-G Tier-3 mu batch executable", increment=True))
+        if n_run_blk != n_blk:
+            kern_args = dict(kern_args, n_blk=n_run_blk)
+            n_blk = n_run_blk
+        builds.clear()
+
+        self.mb = mb
+        self.c_out = int(c_out)
+        self.n_blk = int(n_blk)
+        self.kern_args = kern_args
+        self.batch_executable = batch_ex
+        self.diag_executable = None
+        self.diag_kern_args = None
+        if self.symmetric_mode:
+            self.diag_kern_args = _make_kern_args(mb, self.c_out, self.n_blk, diag=True)
+            diag_kern = zmb.make_route_g_kernel(**self.diag_kern_args)
+            self.diag_executable = cached_compile(diag_kern, *_abs_launch(mb, diag=True))
+
+        b = int(mb.b)
+        host_budget = min(plan.host_budget_bytes, host_bytes_per_process(_ZSTORE_HOST_FRAC))
+        if jax.default_backend() == 'cpu':
+            devices = jax.local_device_count()
+            fit_host_bytes = -agreed_chunk(-int(fit_new_bytes) * devices)
+            host_budget = max(0.0, min(host_budget, memory.room(bucketed=False) * devices)
+                              - fit_host_bytes)
+        store_bytes, placement = zstore_layout(
+            Q, int(mb.n_batch) * b, int(self.g_axis.carrier),
+            n_vertex=len(self.vertices), n_ranks=P_, host_budget_bytes=host_budget)
+        if zstore_placement is not None:
+            placement = str(zstore_placement)
+        self.resolved_plan = replace(
+            plan, b=b, n_batch=int(mb.n_batch), c_out=self.c_out, n_blk=self.n_blk,
+            store_bytes=store_bytes, placement=placement, host_budget_bytes=host_budget)
+        log_mubatch_plan(
+            self.resolved_plan, summary=True,
+            fit="transverse" if self.vertices != (0,) else "charge" if int(meta.nspinor) == 4 else None)
+        self.stores = {
+            v: zmb.ZStore(
+                mesh=mesh_xy, q_axis=self.q_axis, mu_pad=mu_pad, g_axis=self.g_axis, b=b,
+                placement=placement, packed_from_slot=mb.slot_of_packed,
+                n_batch=int(mb.n_batch),
+                scratch_path=os.path.join(
+                    scratch_dir,
+                    "zeta_Z_store.scratch.h5" if v == 0 else f"zeta_Z_store_mu{v}.scratch.h5"))
+            for v in self.vertices
+        }
+        self._store_list = [self.stores[v] for v in self.vertices]
+
+    def _prepare_device_psi(self, arr):
+        """Adapt a 4-spinor device slab for a 2-spinor or LARGE_BLOCK_LIFT charge channel."""
+        ns_in = int(arr.shape[2])
+        if ns_in == self.ns_out and not self.zero_small_spinors:
+            return arr
+        if self.ns_out < ns_in:
+            from .gw_init import _slice_charge_spinors
+            return _slice_charge_spinors(self.mesh_xy)(arr)
+        # LARGE_BLOCK_LIFT: zero spinors 2: without donating shared slab.
+        return arr.at[:, :, 2:, :].set(jnp.zeros((), dtype=arr.dtype))
+
+    def _batch_operands(self, beta: int):
+        slots = self.mb.mu[beta]
+        live = (slots >= 0).astype(np.float64)
+        xmu = self.x_cent[self.canon[np.clip(slots, 0, None)]] * live[:, None]
+        lt = tuple(
+            jax.make_array_from_callback(a.shape, self.rank_sh, lambda i, a=a: a[i])
+            for a in (self.mb.left_perm[beta], self.mb.left_L[beta])
+        )
+        return (_device_put_process_local(xmu, self.rep),
+                _device_put_process_local(live, self.rep), lt)
+
+    def run_pass(
+        self,
+        *,
+        l_len: int,
+        r_len: int,
+        psi_l,
+        psi_r,
+        include_l_in_r: float,
+        accumulate: bool,
+        diag: bool = False,
+    ) -> None:
+        """Execute one Tier-3 outer pass over all μ-batches and accumulate into ZStore(s)."""
+        from isdf import zeta_mubatch as zmb
+        n_batch = int(self.mb.n_batch)
+        b = int(self.mb.b)
+        n_pc = int(self.kern_args['n_pc'])
+        w_l = np.zeros((self.nb_l_car,), dtype=np.float64)
+        w_l[:int(l_len)] = 1.0
+        w_l_dev = _device_put_process_local(w_l, self.rep)
+
+        slot_ids: list[int] = []
+        pending = None
+        try:
+            if diag:
+                if self.is_host_passes:
+                    nb_c_1, _ = zmb.route_g_band_chunk_widths(
+                        n_pc=n_pc, ns=self.ns_out, b=b, ngk_l=self.ngk_l,
+                        nb_tot=self.nb_l_car, equal_windows=True)
+                    sid = zmb.register_host_psi_reader(zmb.make_host_psi_reader(
+                        psi_l, n_pc=n_pc, nb_c=nb_c_1, ns_out=self.ns_out,
+                        zero_small_spinors=self.zero_small_spinors))
+                    slot_ids.append(sid)
+                    psi_op = _device_put_process_local(np.int32(sid), self.rep)
+                else:
+                    psi_op = self._prepare_device_psi(psi_l)
+
+                def launch(beta):
+                    xmu_d, live_d, lt = self._batch_operands(beta)
+                    return self.diag_executable(
+                        psi_op, w_l_dev, w_l_dev, self.kpar_dev, self.g3,
+                        xmu_d, live_d, *self.tabs, self.unf, lt)
+            else:
+                w_r = np.zeros((self.nb_r_car,), dtype=np.float64)
+                w_r[:int(r_len)] = 1.0
+                w_r_dev = _device_put_process_local(w_r, self.rep)
+                inc_dev = _device_put_process_local(np.float64(include_l_in_r), self.rep)
+                if self.is_host_passes:
+                    nb_c_1, nb_c_2 = zmb.route_g_band_chunk_widths(
+                        n_pc=n_pc, ns=self.ns_out, b=b, ngk_l=self.ngk_l,
+                        nb_tot=self.nb_l_car, nb_r_tot=self.nb_r_car,
+                        split_lr_psi=True)
+                    sid_l = zmb.register_host_psi_reader(zmb.make_host_psi_reader(
+                        psi_l, n_pc=n_pc, nb_c=nb_c_1, ns_out=self.ns_out,
+                        zero_small_spinors=self.zero_small_spinors))
+                    slot_ids.append(sid_l)
+                    sid_r = zmb.register_host_psi_reader(zmb.make_host_psi_reader(
+                        psi_r, n_pc=n_pc, nb_c=nb_c_2, ns_out=self.ns_out,
+                        zero_small_spinors=self.zero_small_spinors))
+                    slot_ids.append(sid_r)
+                    psi_op = (
+                        _device_put_process_local(np.int32(sid_l), self.rep),
+                        _device_put_process_local(np.int32(sid_r), self.rep),
+                    )
+                else:
+                    psi_op = (
+                        self._prepare_device_psi(psi_l),
+                        self._prepare_device_psi(psi_r),
+                    )
+
+                def launch(beta):
+                    xmu_d, live_d, lt = self._batch_operands(beta)
+                    return self.batch_executable(
+                        psi_op, w_l_dev, w_r_dev, self.kpar_dev, self.g3,
+                        xmu_d, live_d, *self.tabs, self.unf, lt, inc_dev)
+
+            pending = launch(0)
+            for beta in range(n_batch):
+                rows = pending
+                pending = launch(beta + 1) if beta + 1 < n_batch else None
+                for st, r in zip(self._store_list, rows):
+                    st.write_batch(beta, r, accumulate=accumulate)
+                    if len(self._store_list) > 1:
+                        st.sync()
+                del r, rows
+            for st in self._store_list:
+                st.sync()
+        finally:
+            if pending is not None:
+                jax.block_until_ready(pending)
+                pending = None
+            for sid in slot_ids:
+                zmb.unregister_host_psi_reader(sid)
+
+
+def stream_parent_psi_and_zstores(
+    *,
+    wfn,
+    meta,
+    centroid_indices,
+    mesh_xy: Mesh,
+    plan,
+    k_unfold_plan,
+    band_range_read: tuple[int, int],
+    band_range_left: tuple[int, int],
+    band_range_right: tuple[int, int],
+    vertices: tuple[int, ...],
+    vertex_terms,
+    q_irr_full_idx,
+    q_neg_idx,
+    q_frac,
+    sphere_idx,
+    ngk_per_q,
+    gvec_components,
+    scratch_dir: str,
+    bispinor: bool = False,
+    bispinor_lift: str | None = None,
+    primary_zero_small_spinors: bool | None = None,
+    k_domain: str = "ibz",
+    centroid_lattice=None,
+    load_meta=None,
+    load_centroid_indices=None,
+    load_centroid_lattice=None,
+    extra_centroid_families=(),
+    extra_channel_groups=(),
+    on_chunk=None,
+    mu_tile_bytes: int = 256 * 2**20,
+    zstore_placement: str | None = None,
+    r_pass_splits: list[tuple[int, int]] | None = None,
+    print_fn=print,
+):
+    """Tier-3 single-WFN-read interleaved centroid face + ZStore builder.
+
+    Reads ``WFN.h5`` ONCE across ``band_range_read``, continuously accumulates
+    centroid faces (and Hartree ``on_chunk``) across the full read window
+    including any ``[b4_fit, b4_full)`` tail, and executes ``M >= 2`` disjoint
+    right-window route-G passes into :class:`ZStore` (host or disk) while
+    holding only ``psi_L + psi_R_slab`` in host RAM (``host_passes``) or CPU
+    JAX arrays (``device_passes``).
+    """
+    from types import SimpleNamespace
+    from common.psi_G_store import (
+        _gslot_insert_kernel, _gslot_zeros_kernel, _mesh_device_coords,
+        _pad_sphere_index, load_parent_psi_G,
+    )
+    from common.collectives import device_put_process_local_cached
+    from runtime.padding import mesh_divisor, padded_axis
+
+    P_ = int(mesh_divisor(mesh_xy))
+    fft_grid = tuple(int(v) for v in meta.fft_grid)
+    n_rtot = int(np.prod(fft_grid))
+    k_spec = "ibz" if k_domain == "ibz" else "full_bz"
+    n_par = int(wfn.nkpts) if k_spec == "ibz" else int(meta.nk_tot)
+    g_axis_psi = padded_axis(int(wfn.ngkmax), P_, name="ψ(G) G-slot carrier")
+    ngk_c = int(g_axis_psi.carrier)
+    ngk_l = ngk_c // P_
+    sidx_np = _pad_sphere_index(wfn.box_index(k=k_spec), ngk_c, n_rtot)
+    _load_meta = meta if load_meta is None else load_meta
+    _load_cent = centroid_indices if load_centroid_indices is None else load_centroid_indices
+    _load_lat = centroid_lattice if load_centroid_lattice is None else load_centroid_lattice
+    ns_load = int(_load_meta.nspinor) if bispinor else int(wfn.nspinor)
+    for grp in extra_channel_groups:
+        ns_load = max(ns_load, int(grp.get("ns_out", ns_load)))
+
+    b0_read, b1_read = (int(v) for v in band_range_read)
+    b0_l, b1_l = (int(v) for v in band_range_left)
+    b0_r, b1_r = (int(v) for v in band_range_right)
+    b_hi_user = min(b1_r, int(getattr(meta, "b_id_4_user", 0) or b1_r))
+    b1_l_log = min(b1_l, b_hi_user)
+    if b0_l != b0_r or not (b0_read <= b0_l < b1_l_log <= b_hi_user <= b1_read):
+        raise ValueError(
+            f"stream_parent_psi_and_zstores: incompatible band ranges "
+            f"read={band_range_read}, left={band_range_left}, right={band_range_right}")
+
+    is_host_passes = (str(getattr(plan, "source", "host_passes")) != "device_passes")
+    symmetric_mode = (b1_l_log == b_hi_user)
+    w_chunk = int(padded_axis(int(plan.band_chunk), P_, name="ψ(G) band chunk").carrier)
+
+    if symmetric_mode:
+        from ffi import _services
+        _services.ensure_on_path()
+        from symmetry_maps import q_negation_index
+        q_neg_eff = q_neg_idx if q_neg_idx is not None else q_negation_index(meta.kgrid)
+        nb_total_fit = b_hi_user - b0_l
+        M = max(2, min(int(getattr(plan, "n_r_passes", 2)), nb_total_fit))
+        sym_cuts = [b0_l] + [b0_l + (nb_total_fit * m) // M for m in range(1, M)] + [b_hi_user]
+        sym_blocks = [(sym_cuts[m], sym_cuts[m + 1]) for m in range(M)]
+        nb_l_car = max(hi - lo for lo, hi in sym_blocks)
+        nb_r_car = nb_l_car
+        log.info(
+            f"  [ISDF Tier-3 symmetric] L == R [{b0_l}, {b_hi_user}) split into "
+            f"M={M} blocks {sym_blocks} (diagonal passes during initial WFN read, "
+            f"off-diagonal a<b passes re-read slab S_b)."
+        )
+    else:
+        q_neg_eff = q_neg_idx
+        if q_neg_eff is None:
+            from ffi import _services
+            _services.ensure_on_path()
+            from symmetry_maps import q_negation_index
+            q_neg_eff = q_negation_index(meta.kgrid)
+        r_splits = _resolve_tier3_r_splits(
+            b1_l_log, b_hi_user, int(getattr(plan, "n_r_passes", 2)),
+            b_read_start=b0_read, chunk_w=w_chunk, r_pass_splits=r_pass_splits)
+        nb_l_log = b1_l_log - b0_l
+        nb_l_car = max(1, nb_l_log)
+        max_r_len = max((hi - lo for lo, hi in r_splits), default=1)
+        nb_r_car = max(1, max_r_len)
+        log.info(
+            f"  [ISDF Tier-3] {plan.source}: L=[{b0_l}, {b1_l_log}) + "
+            f"{len(r_splits)} disjoint R passes {r_splits} (1x WFN read)"
+        )
+
+    from common.bispinor_init import LARGE_BLOCK_LIFT
+    primary_zero_small = (
+        bool(primary_zero_small_spinors)
+        if primary_zero_small_spinors is not None else
+        bool(ns_load == 4 and int(meta.nspinor) == 4 and tuple(vertices) == (0,)
+             and bispinor_lift == LARGE_BLOCK_LIFT)
+    )
+    primary_runner = _Tier3ChannelRunner(
+        wfn=wfn, meta=meta, centroid_indices=centroid_indices, mesh_xy=mesh_xy,
+        plan=plan, k_unfold_plan=k_unfold_plan, vertices=vertices,
+        vertex_terms=vertex_terms, q_irr_full_idx=q_irr_full_idx,
+        q_neg_idx=q_neg_eff, q_frac=q_frac, sphere_idx=sphere_idx,
+        ngk_per_q=ngk_per_q, gvec_components=gvec_components,
+        scratch_dir=scratch_dir, sidx_np=sidx_np, ngk_c=ngk_c,
+        nb_l_car=nb_l_car, nb_r_car=nb_r_car,
+        is_host_passes=is_host_passes, ns_out=int(meta.nspinor),
+        zero_small_spinors=primary_zero_small,
+        zstore_placement=zstore_placement, symmetric_mode=symmetric_mode)
+    extra_runners = []
+    for grp in extra_channel_groups:
+        extra_runners.append(_Tier3ChannelRunner(
+            wfn=wfn, meta=grp["meta"], centroid_indices=grp["centroid_indices"],
+            mesh_xy=mesh_xy, plan=grp["plan"], k_unfold_plan=grp["k_unfold_plan"],
+            vertices=grp["vertices"], vertex_terms=grp["vertex_terms"],
+            q_irr_full_idx=grp["q_irr_full_idx"], q_neg_idx=q_neg_eff,
+            q_frac=grp["q_frac"], sphere_idx=grp["sphere_idx"],
+            ngk_per_q=grp["ngk_per_q"], gvec_components=grp["gvec_components"],
+            scratch_dir=grp["scratch_dir"], sidx_np=sidx_np, ngk_c=ngk_c,
+            nb_l_car=nb_l_car, nb_r_car=nb_r_car,
+            is_host_passes=is_host_passes,
+            ns_out=int(grp.get("ns_out", grp["meta"].nspinor)),
+            zero_small_spinors=bool(grp.get("zero_small_spinors", False)),
+            zstore_placement=grp.get("zstore_placement", zstore_placement),
+            symmetric_mode=symmetric_mode))
+    all_runners = [primary_runner, *extra_runners]
+
+    coords = _mesh_device_coords(mesh_xy)
+    rep = NamedSharding(mesh_xy, P())
+    gspec_p = P(None, None, None, ('x', 'y'))
+
+    def _alloc_slab(nb_slab: int):
+        if is_host_passes:
+            return {
+                xy: np.zeros((n_par, int(nb_slab), ns_load, ngk_l), np.complex128)
+                for xy in coords.values()
+            }
+        return _gslot_zeros_kernel(
+            mesh_xy, ((n_par, int(nb_slab), ns_load, ngk_c),), (gspec_p,))()
+
+    def _zero_slab(buf, nb_slab: int):
+        if is_host_passes:
+            for arr in buf.values():
+                arr.fill(0.0)
+            return buf
+        return _alloc_slab(nb_slab)
+
+    def _copy_into_slab(dst, src_data, src0: int, dst0: int, n_copy: int):
+        if n_copy <= 0:
+            return dst
+        if is_host_passes:
+            s_sl = slice(src0, src0 + n_copy)
+            d_sl = slice(dst0, dst0 + n_copy)
+            for xy, arr in src_data.items():
+                dst[xy][:, d_sl] = arr[:, s_sl]
+            return dst
+        return _gslot_insert_kernel(mesh_xy, int(n_copy))(
+            dst, src_data,
+            device_put_process_local_cached(np.int32(src0), rep),
+            device_put_process_local_cached(np.int32(dst0), rep))
+
+    def _release_slab(buf):
+        if is_host_passes and isinstance(buf, dict):
+            buf.clear()
+
+    if symmetric_mode:
+        # Symmetric L == R Tier 3: diagonal passes during the 1st read + off-diagonal a < b.
+        slab_cur = _alloc_slab(nb_l_car)
+        state = {"slab": slab_cur, "blk_idx": 0}
+
+        def _on_g_chunk_sym(lo: int, wc: int, g_box: list):
+            if is_host_passes:
+                raw = g_box.pop()
+                src_data = {
+                    coords[id(sh.device)]: np.conjugate(np.asarray(jax.device_get(sh.data)))
+                    for sh in raw.addressable_shards
+                }
+                if hasattr(raw, "delete"):
+                    raw.delete()
+                del raw
+            else:
+                src_data = _conj_donate_program(mesh_xy)(g_box.pop())
+            while state["blk_idx"] < len(sym_blocks):
+                idx_b = state["blk_idx"]
+                s0, s1 = sym_blocks[idx_b]
+                if lo + wc <= s0:
+                    break
+                f0, l0 = max(lo, s0), min(lo + wc, s1)
+                if l0 > f0:
+                    if f0 == s0:
+                        state["slab"] = _zero_slab(state["slab"], nb_l_car)
+                    state["slab"] = _copy_into_slab(
+                        state["slab"], src_data, f0 - lo, f0 - s0, l0 - f0)
+                if lo + wc >= s1:
+                    for rnr in all_runners:
+                        rnr.run_pass(
+                            l_len=s1 - s0, r_len=0, psi_l=state["slab"], psi_r=None,
+                            include_l_in_r=0.0, accumulate=(idx_b > 0), diag=True)
+                    state["blk_idx"] += 1
+                else:
+                    break
+
+        try:
+            loaded = load_parent_psi_G(
+                wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
+                band_range=band_range_read, band_chunk=w_chunk,
+                centroid_indices=_load_cent, centroid_lattice=_load_lat,
+                extra_centroid_families=extra_centroid_families,
+                on_chunk=on_chunk, on_g_chunk=_on_g_chunk_sym,
+                placement="none", bispinor=bool(bispinor or ns_load == 4),
+                bispinor_lift=bispinor_lift, k_domain=k_domain,
+                mu_tile_bytes=mu_tile_bytes, print_fn=print_fn)
+            _release_slab(state["slab"])
+            state["slab"] = None
+            # Off-diagonal pairs (a < b): load S_a and S_b with placement='host'/'device'.
+            load_place = "host" if is_host_passes else "device"
+            for a_idx, (a0, a1) in enumerate(sym_blocks):
+                if a_idx + 1 >= len(sym_blocks):
+                    break
+                pa = load_parent_psi_G(
+                    wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
+                    band_range=(a0, a1), band_chunk=w_chunk,
+                    centroid_indices=None, placement=load_place,
+                    store_conj=is_host_passes,
+                    bispinor=bool(bispinor or ns_load == 4),
+                    bispinor_lift=bispinor_lift, k_domain=k_domain,
+                    print_fn=lambda *_a, **_k: None)
+                psi_a = _alloc_slab(nb_l_car)
+                if is_host_passes:
+                    psi_a = _copy_into_slab(psi_a, pa.local_host_tiles(mesh_xy), 0, 0, a1 - a0)
+                    pa.release()
+                else:
+                    psi_a = _copy_into_slab(
+                        psi_a, _conj_donate_program(mesh_xy)(pa.psi_G), 0, 0, a1 - a0)
+                for b_idx in range(a_idx + 1, len(sym_blocks)):
+                    b0_, b1_ = sym_blocks[b_idx]
+                    pb = load_parent_psi_G(
+                        wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
+                        band_range=(b0_, b1_), band_chunk=w_chunk,
+                        centroid_indices=None, placement=load_place,
+                        store_conj=is_host_passes,
+                        bispinor=bool(bispinor or ns_load == 4),
+                        bispinor_lift=bispinor_lift, k_domain=k_domain,
+                        print_fn=lambda *_a, **_k: None)
+                    psi_b = _alloc_slab(nb_r_car)
+                    if is_host_passes:
+                        psi_b = _copy_into_slab(psi_b, pb.local_host_tiles(mesh_xy), 0, 0, b1_ - b0_)
+                        pb.release()
+                    else:
+                        psi_b = _copy_into_slab(
+                            psi_b, _conj_donate_program(mesh_xy)(pb.psi_G), 0, 0, b1_ - b0_)
+                    for rnr in all_runners:
+                        rnr.run_pass(
+                            l_len=a1 - a0, r_len=b1_ - b0_,
+                            psi_l=psi_a, psi_r=psi_b,
+                            include_l_in_r=0.0, accumulate=True, diag=False)
+                    _release_slab(psi_b)
+                _release_slab(psi_a)
+        finally:
+            _release_slab(state.get("slab"))
+            wfn.release_read_staging()
+        return SimpleNamespace(
+            faces=loaded.faces,
+            extra_faces=loaded.extra_faces,
+            zstores=primary_runner.stores,
+            extra_zstores=[r.stores for r in extra_runners],
+            resolved_plan=primary_runner.resolved_plan,
+            extra_resolved_plans=[r.resolved_plan for r in extra_runners],
+            n_passes=len(sym_blocks),
+        )
+
+    # Asymmetric L != R Tier 3: strictly 1x WFN read across all M right passes!
+    psi_l_buf = _alloc_slab(nb_l_car)
+    psi_r_buf = _alloc_slab(nb_r_car)
+    state = {"psi_l": psi_l_buf, "psi_r": psi_r_buf, "pass_idx": 0}
+
+    def _on_g_chunk_asym(lo: int, wc: int, g_box: list):
+        if state["pass_idx"] >= len(r_splits) and lo >= b1_l_log:
+            # Trailing [b4_fit, b4_full) tail (zeta_nband < b4): faces only!
+            raw = g_box.pop()
+            if hasattr(raw, "delete") and is_host_passes:
+                raw.delete()
+            return
+        if is_host_passes:
+            raw = g_box.pop()
+            src_data = {
+                coords[id(sh.device)]: np.conjugate(np.asarray(jax.device_get(sh.data)))
+                for sh in raw.addressable_shards
+            }
+            if hasattr(raw, "delete"):
+                raw.delete()
+            del raw
+        else:
+            src_data = _conj_donate_program(mesh_xy)(g_box.pop())
+
+        # Step A: accumulate into psi_L over [b0_l, b1_l_log).
+        f_l, l_l = max(lo, b0_l), min(lo + wc, b1_l_log)
+        if l_l > f_l:
+            state["psi_l"] = _copy_into_slab(
+                state["psi_l"], src_data, f_l - lo, f_l - b0_l, l_l - f_l)
+
+        # Step B: fill and fire completed right-window passes in order.
+        while state["pass_idx"] < len(r_splits):
+            m = state["pass_idx"]
+            r0, r1 = r_splits[m]
+            if r0 == r1:
+                # Empty right extra pass (R_1 == L): fires once psi_L is complete.
+                if lo + wc < b1_l_log:
+                    break
+                state["psi_r"] = _zero_slab(state["psi_r"], nb_r_car)
+                for rnr in all_runners:
+                    rnr.run_pass(
+                        l_len=nb_l_log, r_len=0,
+                        psi_l=state["psi_l"], psi_r=state["psi_r"],
+                        include_l_in_r=(1.0 if m == 0 else 0.0),
+                        accumulate=(m > 0), diag=False)
+                state["pass_idx"] += 1
+                continue
+            if lo + wc <= r0:
+                break
+            f_r, l_r = max(lo, r0), min(lo + wc, r1)
+            if l_r > f_r:
+                if f_r == r0:
+                    state["psi_r"] = _zero_slab(state["psi_r"], nb_r_car)
+                state["psi_r"] = _copy_into_slab(
+                    state["psi_r"], src_data, f_r - lo, f_r - r0, l_r - f_r)
+            if lo + wc >= r1:
+                for rnr in all_runners:
+                    rnr.run_pass(
+                        l_len=nb_l_log, r_len=r1 - r0,
+                        psi_l=state["psi_l"], psi_r=state["psi_r"],
+                        include_l_in_r=(1.0 if m == 0 else 0.0),
+                        accumulate=(m > 0), diag=False)
+                state["pass_idx"] += 1
+                continue
+            break
+
+    try:
+        loaded = load_parent_psi_G(
+            wfn=wfn, mesh_xy=mesh_xy, meta=_load_meta,
+            band_range=band_range_read, band_chunk=w_chunk,
+            centroid_indices=_load_cent, centroid_lattice=_load_lat,
+            extra_centroid_families=extra_centroid_families,
+            on_chunk=on_chunk, on_g_chunk=_on_g_chunk_asym,
+            placement="none", bispinor=bool(bispinor or ns_load == 4),
+            bispinor_lift=bispinor_lift, k_domain=k_domain,
+            mu_tile_bytes=mu_tile_bytes, print_fn=print_fn)
+        if state["pass_idx"] != len(r_splits):
+            raise RuntimeError(
+                f"stream_parent_psi_and_zstores: completed {state['pass_idx']}/"
+                f"{len(r_splits)} right passes for splits {r_splits!r}")
+    finally:
+        _release_slab(state.get("psi_l"))
+        _release_slab(state.get("psi_r"))
+        state["psi_l"] = state["psi_r"] = None
+        wfn.release_read_staging()
+
+    return SimpleNamespace(
+        faces=loaded.faces,
+        extra_faces=loaded.extra_faces,
+        zstores=primary_runner.stores,
+        extra_zstores=[r.stores for r in extra_runners],
+        resolved_plan=primary_runner.resolved_plan,
+        extra_resolved_plans=[r.resolved_plan for r in extra_runners],
+        n_passes=len(r_splits),
+    )

@@ -1690,6 +1690,8 @@ def _plan_route_g_for_channel(
 	mubatch_plan = plan_zeta_route_g(
 		meta=meta, mesh_xy=mesh_xy, n_q_selected=n_q_selected,
 		ngkmax=_ngkmax, psi_ngkmax=_psi_ng, fit_nb=_zeta_fit_nb,
+		fit_nb_left=int(_zeta_left[1] - _zeta_left[0]),
+		equal_windows=(tuple(_zeta_left) == tuple(_zeta_right)),
 		budget_gb=float(mem.per_device_gb),
 		psi_face_bytes=float(psi_face_bytes),
 		# the full-zone ψ spheres' actual cylinder when the caller has it
@@ -1846,7 +1848,7 @@ def _fit_charge_zeta_channel(
         _band_norms, _provenance, _reuse_charge, _write_ibz_only_charge, _zeta_cutoff,
         band_range_left, band_range_right, centroid_indices, cfg, chunks, k_unfold_plan,
         mesh_xy, meta, print_fn, psi_mun_parent, psi_nmu_parent, representation, sym, wfn,
-        zeta_h5_path):
+        zeta_h5_path, *, release_host_psi: bool = True):
     """Produce the charge fit peak and truncation verdict after its reuse stamp."""
     from gw.isdf_fitting import fit_zeta_to_h5
     if not _reuse_charge and chunks is None:
@@ -1886,6 +1888,8 @@ def _fit_charge_zeta_channel(
                 psi_mun_parent=psi_mun_parent,
                 mubatch_plan=chunks.get('mubatch'),
                 parent_psi=chunks.pop('parent_psi', None),
+                precomputed_zstores=chunks.pop('precomputed_zstores', None),
+                release_host_psi=bool(release_host_psi),
                 write_zeta_file=_write_zeta_file,
                 defer_zeta_write=True,
             )
@@ -1964,23 +1968,27 @@ def _fit_transverse_zeta_channels(
         if _reuse_T[mu - 1]:
             log.info(f"  [zeta reuse] μ_L={mu} accepted at "
                      f"{_zeta_T_paths[mu]}; fit skipped independently.")
-    faces = parent_psi = None
+    faces = parent_psi = precomputed_zstores_T = None
     if preloaded_current is not None:
         faces = preloaded_current.pop("faces", None)
         pre_psi = preloaded_current.pop("parent_psi", None)
+        precomputed_zstores_T = preloaded_current.pop("precomputed_zstores", None)
         if missing and pre_psi is not None:
             parent_psi = (pre_psi.restore()
                           if hasattr(pre_psi, "restore") else pre_psi)
         del pre_psi
-    if missing and (faces is None or parent_psi is None):
+    if missing and precomputed_zstores_T is None and (faces is None or parent_psi is None):
         # Fallback when invoked standalone without a preloaded dual-centroid pass.
         from common.psi_G_store import load_parent_psi_G
+        _t_src = getattr(_chunks_T['mubatch'], 'source', 'resident')
+        _t_place = "host" if _t_src == "host" else "device"
         with timing.section("gw_jax.load_centroid_wfns_current"):
             _psi = load_parent_psi_G(
                 wfn=wfn, mesh_xy=mesh_xy, meta=_meta_T,
                 band_range=band_slices.full_range,
                 band_chunk=int(_chunks_T['mubatch'].band_chunk),
-                centroid_indices=_cent_T_idx, placement="device", bispinor=True,
+                centroid_indices=_cent_T_idx, placement=_t_place,
+                store_conj=(_t_place == "host"), bispinor=True,
                 store_band_range=zeta_contract.fit_band_range,
                 bispinor_lift=representation.current_lift,
                 k_domain=sym.parent_k_domain, print_fn=print_fn)
@@ -2025,6 +2033,8 @@ def _fit_transverse_zeta_channels(
             zeta_cutoff_ry=_zeta_cutoff,
             layout="face",
             mubatch_plan=_chunks_T['mubatch'], parent_psi=parent_psi,
+            precomputed_zstores=precomputed_zstores_T,
+            release_host_psi=True,
             write_zeta_file=write_T, current_basis_rows=_meta_T.current_basis_rows,
             print_fn=print_fn)
     del parent_psi
@@ -2084,14 +2094,21 @@ def fit_zeta(wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices, tmp_di
 	        band_slices, cfg, mem_est, mesh_xy, print_fn, sym, wfn, zeta_contract,
 	        zeta_h5_path, preloaded_current=preloaded_current)
 	_fit_T = cfg.bispinor and not all(_reuse_T)
-	(_meta_T, _cent_T_idx, _chunks_T, _write_ibz_only_transverse) = _plan_transverse_zeta(
-	    _reuse_T, band_slices, cfg, mesh_xy, print_fn, sym, wfn, zeta_contract,
-	    zeta_ngkmax=(zeta_sphere_ngkmax(
-	        wfn, sym, zeta_contract.meta_transverse, _zeta_cutoff)
-	        if _fit_T else None),
-	    psi_ngkmax=int(wfn.ngkmax),
-	    psi_cylinder=(_route_g_cylinder(wfn, zeta_contract.meta_transverse)
-	                  if _fit_T else None))
+	_preplanned_T = (
+		preloaded_current.pop("_planned_transverse", None)
+		if isinstance(preloaded_current, dict) else None
+	)
+	if _preplanned_T is not None:
+		(_meta_T, _cent_T_idx, _chunks_T, _write_ibz_only_transverse) = _preplanned_T
+	else:
+		(_meta_T, _cent_T_idx, _chunks_T, _write_ibz_only_transverse) = _plan_transverse_zeta(
+		    _reuse_T, band_slices, cfg, mesh_xy, print_fn, sym, wfn, zeta_contract,
+		    zeta_ngkmax=(zeta_sphere_ngkmax(
+		        wfn, sym, zeta_contract.meta_transverse, _zeta_cutoff)
+		        if _fit_T else None),
+		    psi_ngkmax=int(wfn.ngkmax),
+		    psi_cylinder=(_route_g_cylinder(wfn, zeta_contract.meta_transverse)
+		                  if _fit_T else None))
 	_provenance = zeta_contract.provenance
 
 	def _provenance_T(mu_L):
@@ -2101,11 +2118,20 @@ def fit_zeta(wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices, tmp_di
 		mu_L: path for mu_L, path in
 		enumerate(zeta_contract.zeta_transverse_paths, start=1)
 	}
+	_p_charge = chunks.get('parent_psi') if isinstance(chunks, dict) else None
+	_p_curr = preloaded_current.get('parent_psi') if isinstance(preloaded_current, dict) else None
+	_shared_host_with_T = bool(
+		_fit_T
+		and _p_charge is not None
+		and _p_curr is not None
+		and getattr(_p_charge, 'host_tiles', None) is not None
+		and getattr(_p_charge, 'host_tiles', None) is getattr(_p_curr, 'host_tiles', None)
+	)
 	(peak_bytes, zeta_g) = _fit_charge_zeta_channel(
 	    _band_norms, _provenance, _reuse_charge, _write_ibz_only_charge, _zeta_cutoff,
 	    band_range_left, band_range_right, centroid_indices, cfg, chunks, k_unfold_plan,
 	    mesh_xy, meta, print_fn, psi_mun_parent, psi_nmu_parent, representation, sym, wfn,
-	    zeta_h5_path)
+	    zeta_h5_path, release_host_psi=(not _shared_host_with_T))
 	_report_zeta_fit_peak(
 	    cfg, mem_est, peak_bytes, print_fn)
 	fit_v = None
@@ -3080,7 +3106,7 @@ class _SpilledParentPsiG:
 
         if self._spill is None:
             raise RuntimeError("_SpilledParentPsiG.restore: already consumed")
-        psi_G = restore_from_host(self._spill)
+        psi_G = restore_from_host(self._spill, consume=True)
         self._spill = None
         return ParentPsiG(
             psi_G, None, self.sphere_index, self.kvecs_frac,
@@ -3094,8 +3120,15 @@ def should_spill_parent_psi_during_cct(
     budget_bytes: float,
     *,
     threshold: float = 0.75,
+    backend: str | None = None,
 ) -> bool:
-    """True when holding ``parent_psi.psi_G`` across ``CCT + cholesky`` risks OOM."""
+    """True when holding ``parent_psi.psi_G`` across ``CCT + cholesky`` risks OOM.
+
+    On CPU (``backend == 'cpu'``), spilling copies CPU->CPU within the same RAM
+    while freeing zero bytes and is therefore always disabled.
+    """
+    if backend is not None and str(backend).strip().lower() == "cpu":
+        return False
     if float(psi_g_bytes) <= 0.0 or float(budget_bytes) <= 0.0:
         return False
     return (float(psi_g_bytes) + float(cct_factor_bytes) + float(faces_bytes)) > (
@@ -3110,7 +3143,6 @@ def spill_parent_psi_g(parent_psi) -> _SpilledParentPsiG:
     if isinstance(parent_psi, _SpilledParentPsiG):
         return parent_psi
     spill = spill_to_host(parent_psi.psi_G)
-    parent_psi.psi_G.delete()
     return _SpilledParentPsiG(
         spill=spill,
         sphere_index=parent_psi.sphere_index,
@@ -3233,6 +3265,92 @@ def _gslot_to_band_hartree_kernel(mesh, nb_hartree: int, nb_pad: int, ngk_in: in
                              out_specs=out_spec, check_vma=False))
 
 
+@lru_cache(maxsize=16)
+def _zero_small_spinors_copy(mesh):
+    """Non-donating zeroing of lower two bispinor components ``[ψ_L; ψ_S] -> [ψ_L; 0]``."""
+    from functools import partial
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    spec = NamedSharding(mesh, P(None, None, None, ("x", "y")))
+
+    @partial(jax.jit, out_shardings=spec)
+    def _zero(psi_g):
+        return psi_g.at[:, :, 2:, :].set(jnp.zeros((), dtype=psi_g.dtype))
+
+    return _zero
+
+
+def _make_hartree_retain_callback(
+    *,
+    wfn,
+    mesh_xy,
+    nk: int,
+    band_range: tuple[int, int],
+    hartree_nb: int | None,
+    ns: int,
+    k_domain: str,
+    bispinor: bool,
+    bispinor_lift: str | None,
+):
+    """Build ``(on_chunk, flush)`` callbacks to retain ``[0, hartree_nb)`` during WFN streaming.
+
+    Shared by BOTH scalar/SOC and bispinor paths across Tiers 1, 2, and 3:
+    captures occupied bands directly from band-sharded ``chunk`` inside
+    :func:`common.psi_G_store.load_parent_psi_G` with zero dependency on
+    ``parent_psi.psi_G`` and zero reverse G->band all-to-all.
+    """
+    from common.psi_G_store import _gslot_zeros_kernel
+    from common.wfn_layout import band_sphere_spec
+    from runtime.padding import mesh_divisor, padded_axis
+    from .hartree import can_retain_occupied_psi_G, retain_occupied_psi_G
+
+    b0, b1 = (int(v) for v in band_range)
+    k_spec = "ibz" if k_domain == "ibz" else "full_bz"
+    ngk_in = int(wfn.ngkmax)
+    P_ = int(mesh_divisor(mesh_xy))
+    retain = (
+        hartree_nb is not None
+        and b0 == 0
+        and 0 < int(hartree_nb) <= min(b1, int(wfn.nbands))
+        and can_retain_occupied_psi_G(
+            nk=int(nk), nb=int(hartree_nb), ns=int(ns), ngkmax=ngk_in, mesh=mesh_xy)
+    )
+    if not retain:
+        return None, (lambda: None)
+
+    nb_h = int(hartree_nb)
+    nb_h_pad = int(padded_axis(nb_h, P_, name="Hartree retained bands").carrier)
+    state = [
+        _gslot_zeros_kernel(
+            mesh_xy, ((int(nk), nb_h_pad, int(ns), ngk_in),), (band_sphere_spec(),))(),
+        False,
+    ]
+
+    def _on_chunk(lo: int, wc: int, chunk) -> None:
+        if not state[1] and int(lo) < nb_h:
+            n_copy = min(int(wc), nb_h - int(lo))
+            state[0] = _hartree_band_insert_kernel(mesh_xy, n_copy)(
+                state[0], chunk, np.int32(lo))
+            if int(lo) + int(wc) >= nb_h:
+                retain_occupied_psi_G(
+                    wfn=wfn, k_domain=k_spec, nb_logical=nb_h,
+                    bispinor=bool(bispinor), bispinor_lift=bispinor_lift,
+                    mesh=mesh_xy, psi_G=state[0])
+                state[0] = None
+                state[1] = True
+
+    def _flush() -> None:
+        if not state[1] and state[0] is not None:
+            retain_occupied_psi_G(
+                wfn=wfn, k_domain=k_spec, nb_logical=nb_h,
+                bispinor=bool(bispinor), bispinor_lift=bispinor_lift,
+                mesh=mesh_xy, psi_G=state[0])
+            state[0] = None
+            state[1] = True
+
+    return _on_chunk, _flush
+
+
 def load_dual_centroid_parent_psi_G(
     *,
     wfn,
@@ -3250,22 +3368,26 @@ def load_dual_centroid_parent_psi_G(
     k_domain: str = "ibz",
     mu_tile_bytes: int | None = None,
     hartree_nb: int | None = None,
+    placement: str = "device",
+    store_conj: bool = False,
     print_fn=print,
 ):
     """Single-pass bispinor WFN.h5 loader producing BOTH charge and current centroid faces + stores.
 
     Delegates WFN streaming, band→G all-to-all, and multi-family centroid DFT
     to :func:`common.psi_G_store.load_parent_psi_G`, optionally retains the
-    bounded ``[0, hartree_nb)`` occupied slice on host for :mod:`gw.hartree`,
-    and splits the retained 4-spinor G-slot store into charge/current stores
-    (host-spilling current when both are needed so device HWM stays at one store).
+    bounded ``[0, hartree_nb)`` occupied slice on host for :mod:`gw.hartree` via
+    :func:`_make_hartree_retain_callback`, and splits the retained 4-spinor
+    G-slot store into charge/current stores:
+      * ``placement == 'host'`` (Tier 2): allocates ONE 4-spinor ``host_tiles``
+        shared zero-copy by charge (2-spinor slice or ``LARGE_BLOCK_LIFT`` view)
+        and current (4-spinor) with zero GPU store and zero ``HostSpill``.
+      * ``placement == 'device'`` (Tier 1): spills current to host on GPU when
+        both stores are needed (zero-copy alias on CPU).
     """
     from common.collectives import HostSpill
-    from common.psi_G_store import ParentPsiG, _gslot_zeros_kernel, load_parent_psi_G
-    from common.wfn_layout import band_sphere_spec
-    from runtime.padding import mesh_divisor, padded_axis
+    from common.psi_G_store import ParentPsiG, load_parent_psi_G
     from runtime.tiles import TILE_BYTES
-    from .hartree import can_retain_occupied_psi_G, retain_occupied_psi_G
 
     fft_grid = tuple(int(v) for v in meta_current.fft_grid)
     if tuple(int(v) for v in meta_charge.fft_grid) != fft_grid:
@@ -3279,43 +3401,20 @@ def load_dual_centroid_parent_psi_G(
             f"load_dual_centroid_parent_psi_G: expected ns_curr=4 and "
             f"ns_charge in (2, 4); got ({ns_charge}, {ns_curr})")
 
-    b0, b1 = (int(v) for v in band_range)
     k_spec = "ibz" if k_domain == "ibz" else "full_bz"
     nk = int(wfn.nkpts) if k_spec == "ibz" else int(meta_current.nk_tot)
-    ngk_in = int(wfn.ngkmax)
-    P_ = int(mesh_divisor(mesh_xy))
 
-    retain_hartree = (
-        hartree_nb is not None
-        and b0 == 0
-        and 0 < int(hartree_nb) <= min(b1, int(wfn.nbands))
-        and can_retain_occupied_psi_G(
-            nk=nk, nb=int(hartree_nb), ns=ns_curr, ngkmax=ngk_in, mesh=mesh_xy)
-    )
-    nb_h = int(hartree_nb) if retain_hartree else 0
-    hartree_state = [None, False]
-    if retain_hartree:
-        nb_h_pad = int(padded_axis(nb_h, P_, name="Hartree retained bands").carrier)
-        hartree_state[0] = _gslot_zeros_kernel(
-            mesh_xy, ((nk, nb_h_pad, ns_curr, ngk_in),), (band_sphere_spec(),))()
-
-    def _on_chunk(lo, wc, chunk):
-        if not hartree_state[1] and lo < nb_h:
-            hartree_state[0] = _hartree_band_insert_kernel(mesh_xy, min(wc, nb_h - lo))(
-                hartree_state[0], chunk, np.int32(lo))
-            if lo + wc >= nb_h:
-                retain_occupied_psi_G(
-                    wfn=wfn, k_domain=k_spec, nb_logical=nb_h,
-                    bispinor=True, bispinor_lift=current_lift,
-                    mesh=mesh_xy, psi_G=hartree_state[0])
-                hartree_state[0] = None
-                hartree_state[1] = True
+    _on_chunk, _flush_hartree = _make_hartree_retain_callback(
+        wfn=wfn, mesh_xy=mesh_xy, nk=nk, band_range=band_range,
+        hartree_nb=hartree_nb, ns=ns_curr, k_domain=k_domain,
+        bispinor=True, bispinor_lift=current_lift)
 
     def _fallback_lattice(m_f):
         return (None if getattr(getattr(m_f, "mu_basis", None), "lattice", None) is not None
                 else fft_grid)
 
     need_store = bool(need_charge_store or need_current_store)
+    eff_placement = (str(placement) if need_store else "none")
     loaded = load_parent_psi_G(
         wfn=wfn, mesh_xy=mesh_xy, meta=meta_current,
         band_range=band_range, band_chunk=band_chunk,
@@ -3327,41 +3426,65 @@ def load_dual_centroid_parent_psi_G(
             "centroid_lattice": _fallback_lattice(meta_charge),
             "n_spin_sample": 2,
         },),
-        on_chunk=(_on_chunk if retain_hartree else None),
-        placement=("device" if need_store else "none"),
+        on_chunk=_on_chunk,
+        placement=eff_placement,
+        store_conj=bool(store_conj and eff_placement == "host"),
         bispinor=True, bispinor_lift=current_lift, k_domain=k_domain,
         mu_tile_bytes=int(TILE_BYTES // 4 if mu_tile_bytes is None else mu_tile_bytes),
         store_band_range=store_band_range, print_fn=print_fn,
     )
-    if retain_hartree and not hartree_state[1] and hartree_state[0] is not None:
-        retain_occupied_psi_G(
-            wfn=wfn, k_domain=k_spec, nb_logical=nb_h,
-            bispinor=True, bispinor_lift=current_lift,
-            mesh=mesh_xy, psi_G=hartree_state[0])
-        hartree_state[0] = None
+    _flush_hartree()
 
     store, sidx, kvecs, kept_range = (
         loaded.psi_G, loaded.sphere_index, loaded.kvecs_frac, loaded.band_range)
     parent_psi_C = parent_psi_T = None
-    if need_charge_store and need_current_store:
-        jax.block_until_ready(store)
-        spill_T = HostSpill(
-            shape=tuple(int(s) for s in store.shape),
-            sharding=store.sharding,
-            shards=[(shard.device, np.array(jax.device_get(shard.data), copy=True))
-                    for shard in store.addressable_shards],
+    if eff_placement == "host":
+        # Share ONE 4-spinor host_tiles dict between charge and current (0 extra host RAM).
+        shared_psi = ParentPsiG(
+            None, loaded.host_tile, sidx, kvecs, kept_range, None,
+            host_tiles=loaded.host_tiles,
+            conjugated=loaded.conjugated,
+            global_ngk_c=loaded.global_ngk_c,
         )
-        parent_psi_T = _SpilledParentPsiG(
-            spill=spill_T, sphere_index=sidx, kvecs_frac=kvecs, band_range=kept_range)
-    elif need_current_store:
-        parent_psi_T = ParentPsiG(store, None, sidx, kvecs, kept_range, None)
-    if need_charge_store:
-        if ns_charge == 4:
-            store_C = _zero_small_spinors_donate(mesh_xy)(store)
-        else:
-            store_C = _slice_charge_spinors(mesh_xy)(store)
-            store.delete()
-        parent_psi_C = ParentPsiG(store_C, None, sidx, kvecs, kept_range, None)
+        if need_charge_store:
+            parent_psi_C = shared_psi
+        if need_current_store:
+            parent_psi_T = shared_psi
+    else:
+        is_cpu_mesh = all(
+            getattr(d, "platform", "cpu") == "cpu" for d in mesh_xy.local_devices
+        )
+        if need_charge_store and need_current_store:
+            jax.block_until_ready(store)
+            if is_cpu_mesh:
+                # Zero-copy alias on CPU: keep store alive for transverse, derive charge non-destructively.
+                spill_T = HostSpill(
+                    shape=tuple(int(s) for s in store.shape),
+                    sharding=store.sharding,
+                    shards=[(shard.device, shard.data) for shard in store.addressable_shards],
+                )
+            else:
+                spill_T = HostSpill(
+                    shape=tuple(int(s) for s in store.shape),
+                    sharding=store.sharding,
+                    shards=[(shard.device, np.array(jax.device_get(shard.data), copy=True))
+                            for shard in store.addressable_shards],
+                )
+            parent_psi_T = _SpilledParentPsiG(
+                spill=spill_T, sphere_index=sidx, kvecs_frac=kvecs, band_range=kept_range)
+        elif need_current_store:
+            parent_psi_T = ParentPsiG(store, None, sidx, kvecs, kept_range, None)
+        if need_charge_store:
+            if ns_charge == 4:
+                if is_cpu_mesh and need_current_store:
+                    store_C = _zero_small_spinors_copy(mesh_xy)(store)
+                else:
+                    store_C = _zero_small_spinors_donate(mesh_xy)(store)
+            else:
+                store_C = _slice_charge_spinors(mesh_xy)(store)
+                if not (is_cpu_mesh and need_current_store):
+                    store.delete()
+            parent_psi_C = ParentPsiG(store_C, None, sidx, kvecs, kept_range, None)
     return SimpleNamespace(
         faces_charge=loaded.extra_faces[0],
         faces_current=loaded.faces,
@@ -3479,12 +3602,146 @@ def _prepare_fresh_parent_faces(
     		precompile_charge_factor_ahead(
     			mesh_xy=mesh_xy, nq=_nq_pre, n_pad=int(meta.n_rmu_padded),
     			n_log=_n_rmu_solve_pre, zeta_rcond=cfg.backend.zeta_rcond)
-    	if _use_dual_bispinor_pass:
+    	_reuse_T_pre = tuple(bool(v) for v in zeta_contract.reuse_transverse)
+    	_need_current_fit = bool(cfg.bispinor and not all(_reuse_T_pre))
+    	_planned_transverse = None
+    	_chunks_T_pre = None
+    	if _use_dual_bispinor_pass and _need_current_fit:
+    		# Hoist transverse planning BEFORE load_dual_centroid_parent_psi_G so
+    		# dual-pass knows its Tier (resident vs Tier-2 shared host vs Tier-3 passes).
+    		_planned_transverse = _plan_transverse_zeta(
+    			_reuse_T_pre, band_slices, cfg, mesh_xy, print0, sym, wfn, zeta_contract,
+    			zeta_ngkmax=zeta_sphere_ngkmax(
+    				wfn, sym, zeta_contract.meta_transverse, zeta_contract.zeta_cutoff),
+    			psi_ngkmax=int(wfn.ngkmax),
+    			psi_cylinder=_route_g_cylinder(wfn, zeta_contract.meta_transverse))
+    		_chunks_T_pre = _planned_transverse[2]
+
+    	_mb_plan_T = None if _chunks_T_pre is None else _chunks_T_pre.get('mubatch')
+    	_charge_tier3 = bool(_mb_plan is not None and int(getattr(_mb_plan, 'n_r_passes', 1)) > 1)
+    	_trans_tier3 = bool(_mb_plan_T is not None and int(getattr(_mb_plan_T, 'n_r_passes', 1)) > 1)
+
+    	if _use_dual_bispinor_pass and (_charge_tier3 or _trans_tier3):
+    		from common.gamma_matrices import current_fit_terms
+    		from runtime.tiles import TILE_BYTES
+    		from .isdf_fitting import resolve_zeta_q_sphere, stream_parent_psi_and_zstores
+    		_meta_T_p, _cent_T_p, _, _write_ibz_T_p = (
+    			_planned_transverse if _planned_transverse is not None
+    			else (zeta_contract.meta_transverse, zeta_contract.centroids_transverse, None,
+    			      zeta_contract.write_ibz_only_transverse))
+    		_nk_h_d = int(wfn.nkpts) if sym.parent_k_domain == "ibz" else int(_meta_T_p.nk_tot)
+    		_on_chunk_h, _flush_h = _make_hartree_retain_callback(
+    			wfn=wfn, mesh_xy=mesh_xy, nk=_nk_h_d,
+    			band_range=band_slices.full_range,
+    			hartree_nb=(_hartree_nb if _hartree_nb > 0 else None),
+    			ns=4, k_domain=sym.parent_k_domain,
+    			bispinor=True, bispinor_lift=representation.current_lift)
+    		_need_c = _mb_plan is not None
+    		_missing_T = tuple(mu for mu in (1, 2, 3) if not _reuse_T_pre[mu - 1])
+    		_q_c = (resolve_zeta_q_sphere(
+    			wfn, sym, meta, centroid_indices,
+    			write_ibz_only=bool(zeta_contract.write_ibz_only_charge),
+    			zeta_cutoff_ry=zeta_contract.zeta_cutoff, transverse=False)
+    			if _need_c else None)
+    		_q_t = (resolve_zeta_q_sphere(
+    			wfn, sym, _meta_T_p, _cent_T_p,
+    			write_ibz_only=bool(_write_ibz_T_p),
+    			zeta_cutoff_ry=zeta_contract.zeta_cutoff, transverse=True)
+    			if (_need_current_fit and _chunks_T_pre is not None) else None)
+    		_extra_grps = []
+    		if _need_c and _q_t is not None:
+    			_extra_grps.append(dict(
+    				meta=_meta_T_p, centroid_indices=_cent_T_p,
+    				k_unfold_plan=_chunks_T_pre['k_unfold_plan'],
+    				plan=_mb_plan_T, vertices=_missing_T,
+    				vertex_terms=tuple(current_fit_terms(v, _meta_T_p.current_basis_rows) for v in _missing_T),
+    				q_irr_full_idx=_q_t["q_irr_full_idx"], q_neg_idx=None,
+    				q_frac=_q_t["q_irr_frac"], sphere_idx=_q_t["sphere_idx_padded"],
+    				ngk_per_q=_q_t["ngk_per_q"], gvec_components=_q_t["gvec_components"],
+    				scratch_dir=tmp_dir, ns_out=4, zero_small_spinors=False,
+    			))
+    		_fft_t3 = tuple(int(v) for v in _meta_T_p.fft_grid)
+    		_lat_t = (None if getattr(getattr(_meta_T_p, "mu_basis", None), "lattice", None) is not None else _fft_t3)
+    		_lat_c = (None if getattr(getattr(meta, "mu_basis", None), "lattice", None) is not None else _fft_t3)
+    		if _need_c:
+    			_t3_plan = _mb_plan if _charge_tier3 else replace(_mb_plan, source=_mb_plan_T.source, n_r_passes=_mb_plan_T.n_r_passes, r_pass_bands=_mb_plan_T.r_pass_bands)
+    			_t3 = stream_parent_psi_and_zstores(
+    				wfn=wfn, meta=meta, centroid_indices=centroid_indices,
+    				mesh_xy=mesh_xy, plan=_t3_plan, k_unfold_plan=_parent_zeta_plan,
+    				band_range_read=band_slices.full_range,
+    				band_range_left=zeta_contract.band_range_left,
+    				band_range_right=zeta_contract.band_range_right,
+    				vertices=(0,), vertex_terms=(current_fit_terms(0, None),),
+    				q_irr_full_idx=_q_c["q_irr_full_idx"], q_neg_idx=None,
+    				q_frac=_q_c["q_irr_frac"], sphere_idx=_q_c["sphere_idx_padded"],
+    				ngk_per_q=_q_c["ngk_per_q"], gvec_components=_q_c["gvec_components"],
+    				scratch_dir=tmp_dir, bispinor=True,
+    				bispinor_lift=representation.current_lift,
+    				primary_zero_small_spinors=bool(
+    					int(meta.nspinor) == 4
+    					and representation.charge_lift == LARGE_BLOCK_LIFT),
+    				k_domain=sym.parent_k_domain,
+    				load_meta=_meta_T_p, load_centroid_indices=_cent_T_p,
+    				load_centroid_lattice=_lat_t,
+    				extra_centroid_families=({
+    					"meta": meta, "centroid_indices": centroid_indices,
+    					"centroid_lattice": _lat_c, "n_spin_sample": 2,
+    				},),
+    				extra_channel_groups=_extra_grps,
+    				on_chunk=_on_chunk_h, mu_tile_bytes=int(TILE_BYTES // 4),
+    				print_fn=print0)
+    			_flush_h()
+    			parent_y, parent_x = _t3.extra_faces[0]
+    			chunks['precomputed_zstores'] = _t3.zstores
+    			preloaded_current = {
+    				"faces": _t3.faces,
+    				"parent_psi": None,
+    				"precomputed_zstores": (_t3.extra_zstores[0] if _t3.extra_zstores else None),
+    			}
+    		else:
+    			# Charge reused, transverse needs Tier 3.
+    			_t3 = stream_parent_psi_and_zstores(
+    				wfn=wfn, meta=_meta_T_p, centroid_indices=_cent_T_p,
+    				mesh_xy=mesh_xy, plan=_mb_plan_T,
+    				k_unfold_plan=_chunks_T_pre['k_unfold_plan'],
+    				band_range_read=band_slices.full_range,
+    				band_range_left=zeta_contract.band_range_left,
+    				band_range_right=zeta_contract.band_range_right,
+    				vertices=_missing_T,
+    				vertex_terms=tuple(current_fit_terms(v, _meta_T_p.current_basis_rows) for v in _missing_T),
+    				q_irr_full_idx=_q_t["q_irr_full_idx"], q_neg_idx=None,
+    				q_frac=_q_t["q_irr_frac"], sphere_idx=_q_t["sphere_idx_padded"],
+    				ngk_per_q=_q_t["ngk_per_q"], gvec_components=_q_t["gvec_components"],
+    				scratch_dir=tmp_dir, bispinor=True,
+    				bispinor_lift=representation.current_lift,
+    				k_domain=sym.parent_k_domain,
+    				centroid_lattice=_lat_t,
+    				extra_centroid_families=({
+    					"meta": meta, "centroid_indices": centroid_indices,
+    					"centroid_lattice": _lat_c, "n_spin_sample": 2,
+    				},),
+    				on_chunk=_on_chunk_h, mu_tile_bytes=int(TILE_BYTES // 4),
+    				print_fn=print0)
+    			_flush_h()
+    			parent_y, parent_x = _t3.extra_faces[0]
+    			preloaded_current = {
+    				"faces": _t3.faces,
+    				"parent_psi": None,
+    				"precomputed_zstores": _t3.zstores,
+    			}
+    		if _planned_transverse is not None:
+    			preloaded_current["_planned_transverse"] = _planned_transverse
+    		del _t3
+    	elif _use_dual_bispinor_pass:
     		_need_charge_store = _mb_plan is not None
-    		_need_current_store = not all(
-    			bool(v) for v in zeta_contract.reuse_transverse)
+    		_need_current_store = _need_current_fit
     		_dual_bc = (int(_mb_plan.band_chunk) if _mb_plan is not None
     		            else int(load_band_chunk))
+    		_use_host_dual = (
+    			(_mb_plan is not None and getattr(_mb_plan, 'source', 'resident') == 'host')
+    			or (_mb_plan_T is not None and getattr(_mb_plan_T, 'source', 'resident') == 'host')
+    		)
+    		_dual_place = "host" if _use_host_dual else "device"
     		_dual = load_dual_centroid_parent_psi_G(
     			wfn=wfn, mesh_xy=mesh_xy,
     			meta_charge=meta, centroid_indices_charge=centroid_indices,
@@ -3498,6 +3755,8 @@ def _prepare_fresh_parent_faces(
     			current_lift=representation.current_lift,
     			k_domain=sym.parent_k_domain,
     			hartree_nb=(_hartree_nb if _hartree_nb > 0 else None),
+    			placement=_dual_place,
+    			store_conj=_use_host_dual,
     			print_fn=print0)
     		parent_y, parent_x = _dual.faces_charge
     		if chunks is not None and _dual.parent_psi_charge is not None:
@@ -3506,81 +3765,85 @@ def _prepare_fresh_parent_faces(
     			"faces": _dual.faces_current,
     			"parent_psi": _dual.parent_psi_current,
     		}
+    		if _planned_transverse is not None:
+    			preloaded_current["_planned_transverse"] = _planned_transverse
     		wfn.release_read_staging()
     		del _dual
+    	elif _mb_plan is not None and _charge_tier3:
+    		# Tier 3 (single WFN read, M >= 2 right-window passes -> ZStore).
+    		from common.gamma_matrices import current_fit_terms
+    		from .isdf_fitting import resolve_zeta_q_sphere, stream_parent_psi_and_zstores
+    		_nk_h3 = int(wfn.nkpts) if sym.parent_k_domain == "ibz" else int(meta.nk_tot)
+    		_ns_h3 = int(meta.nspinor) if int(meta.nspinor) == 4 else int(wfn.nspinor)
+    		_on_chunk_h, _flush_h = (
+    			_make_hartree_retain_callback(
+    				wfn=wfn, mesh_xy=mesh_xy, nk=_nk_h3,
+    				band_range=band_slices.full_range,
+    				hartree_nb=(_hartree_nb if _hartree_nb > 0 else None),
+    				ns=_ns_h3, k_domain=sym.parent_k_domain,
+    				bispinor=bool(int(meta.nspinor) == 4),
+    				bispinor_lift=(representation.charge_lift if int(meta.nspinor) == 4 else None))
+    			if not cfg.bispinor else (None, (lambda: None))
+    		)
+    		_q_c = resolve_zeta_q_sphere(
+    			wfn, sym, meta, centroid_indices,
+    			write_ibz_only=bool(zeta_contract.write_ibz_only_charge),
+    			zeta_cutoff_ry=zeta_contract.zeta_cutoff, transverse=False)
+    		_t3 = stream_parent_psi_and_zstores(
+    			wfn=wfn, meta=meta, centroid_indices=centroid_indices,
+    			mesh_xy=mesh_xy, plan=_mb_plan, k_unfold_plan=_parent_zeta_plan,
+    			band_range_read=band_slices.full_range,
+    			band_range_left=zeta_contract.band_range_left,
+    			band_range_right=zeta_contract.band_range_right,
+    			vertices=(0,), vertex_terms=(current_fit_terms(0, None),),
+    			q_irr_full_idx=_q_c["q_irr_full_idx"], q_neg_idx=None,
+    			q_frac=_q_c["q_irr_frac"], sphere_idx=_q_c["sphere_idx_padded"],
+    			ngk_per_q=_q_c["ngk_per_q"], gvec_components=_q_c["gvec_components"],
+    			scratch_dir=tmp_dir,
+    			bispinor=bool(int(meta.nspinor) == 4),
+    			bispinor_lift=representation.charge_lift,
+    			k_domain=sym.parent_k_domain,
+    			on_chunk=_on_chunk_h,
+    			print_fn=print0)
+    		_flush_h()
+    		parent_y, parent_x = _t3.faces
+    		chunks['precomputed_zstores'] = _t3.zstores
+    		chunks['parent_psi'] = None
+    		del _t3
     	elif _mb_plan is not None:
-    		# ONE ψ(G) pass (loader tables 2026-09-23): each band chunk is read
-    		# once, moved to G slots by one all-to-all and sampled at the
-    		# centroids by a DFT.  The G-slot store stays on device for the
-    		# route-G fit (its planner priced it resident: M_f − Ψ ≥ c_μ·b_min;
-    		# ψ streaming is not implemented and refuses by GATE there).
+    		# ONE ψ(G) pass (Tiers 1 & 2): each band chunk is read once, moved to
+    		# G slots by one all-to-all and sampled at the centroids by a DFT.
+    		# Tier 1 keeps psi_G on device; Tier 2 keeps conjugated host_tiles and
+    		# streams band chunks via io_callback. Occupied Hartree slice is
+    		# captured directly from band-sharded chunk via on_chunk across all tiers.
     		from common.psi_G_store import load_parent_psi_G
-    		# Overlap Hartree slice-reshard compilation with WFN.h5 read + centroid DFT.
-    		_fit_br = zeta_contract.fit_band_range or band_slices.full_range
-    		if (not cfg.bispinor
-    				and int(_fit_br[0]) == 0
-    				and 0 < _hartree_nb <= int(_fit_br[1])):
-    			from .hartree import can_retain_occupied_psi_G
-    			from runtime.padding import mesh_divisor, padded_axis
-    			from common.jax_compile_cache import compile_ahead_once
-    			_nk_h0 = (int(wfn.nkpts) if sym.parent_k_domain == "ibz"
-    					  else int(meta.nk_tot))
-    			_ns_h0 = int(wfn.nspinor)
-    			_ngk_in0 = int(wfn.ngkmax)
-    			_p_h0 = int(mesh_divisor(mesh_xy))
-    			if can_retain_occupied_psi_G(
-    					nk=_nk_h0, nb=_hartree_nb, ns=_ns_h0,
-    					ngkmax=_ngk_in0, mesh=mesh_xy):
-    				_nb_keep0 = int(padded_axis(
-    					int(_fit_br[1]) - int(_fit_br[0]), _p_h0,
-    					name="Hartree precompile store bands").carrier)
-    				_ngk_c0 = int(padded_axis(
-    					_ngk_in0, _p_h0,
-    					name="Hartree precompile G slots").carrier)
-    				_nb_h_pad0 = int(padded_axis(
-    					_hartree_nb, _p_h0, name="Hartree retained bands").carrier)
-    				from jax.sharding import NamedSharding, PartitionSpec as P
-    				compile_ahead_once(
-    					_gslot_to_band_hartree_kernel(
-    						mesh_xy, _hartree_nb, _nb_h_pad0, _ngk_in0),
-    					jax.ShapeDtypeStruct(
-    						(_nk_h0, _nb_keep0, _ns_h0, _ngk_c0), jnp.complex128,
-    						sharding=NamedSharding(mesh_xy, P(None, None, None, ("x", "y")))))
+    		_use_host_t2 = (getattr(_mb_plan, 'source', 'resident') == 'host')
+    		_nk_h = int(wfn.nkpts) if sym.parent_k_domain == "ibz" else int(meta.nk_tot)
+    		_ns_h = int(meta.nspinor) if int(meta.nspinor) == 4 else int(wfn.nspinor)
+    		_on_chunk_h, _flush_h = (
+    			_make_hartree_retain_callback(
+    				wfn=wfn, mesh_xy=mesh_xy, nk=_nk_h,
+    				band_range=band_slices.full_range,
+    				hartree_nb=(_hartree_nb if _hartree_nb > 0 else None),
+    				ns=_ns_h, k_domain=sym.parent_k_domain,
+    				bispinor=False, bispinor_lift=None)
+    			if not cfg.bispinor else (None, (lambda: None))
+    		)
     		_parent_psi = load_parent_psi_G(
     			wfn=wfn, mesh_xy=mesh_xy, meta=meta,
     			band_range=band_slices.full_range,
     			band_chunk=int(_mb_plan.band_chunk),
-    			centroid_indices=centroid_indices, placement="device",
+    			centroid_indices=centroid_indices,
+    			placement=("host" if _use_host_t2 else "device"),
+    			store_conj=_use_host_t2,
+    			on_chunk=_on_chunk_h,
     			store_band_range=zeta_contract.fit_band_range,
     			bispinor=bool(int(meta.nspinor) == 4),
     			bispinor_lift=representation.charge_lift,
     			k_domain=sym.parent_k_domain, print_fn=print0)
+    		_flush_h()
     		parent_y, parent_x = _parent_psi.faces
     		chunks['parent_psi'] = _parent_psi._replace(faces=None)
-    		# Optionally spill the bounded [0, b3) occupied slice for Hartree
-    		# before the charge fit donates parent_psi.psi_G.
-    		if (not cfg.bispinor
-    				and int(_parent_psi.band_range[0]) == 0
-    				and 0 < _hartree_nb <= int(_parent_psi.band_range[1])):
-    			from .hartree import can_retain_occupied_psi_G, retain_occupied_psi_G
-    			from runtime.padding import mesh_divisor, padded_axis
-    			_nk_h = int(_parent_psi.psi_G.shape[0])
-    			_ns_h = int(_parent_psi.psi_G.shape[2])
-    			_ngk_in = int(wfn.ngkmax)
-    			_p_h = int(mesh_divisor(mesh_xy))
-    			if can_retain_occupied_psi_G(
-    					nk=_nk_h, nb=_hartree_nb, ns=_ns_h,
-    					ngkmax=_ngk_in, mesh=mesh_xy):
-    				_nb_h_pad = int(padded_axis(
-    					_hartree_nb, _p_h, name="Hartree retained bands").carrier)
-    				_h_dev = _gslot_to_band_hartree_kernel(
-    					mesh_xy, _hartree_nb, _nb_h_pad, _ngk_in)(
-    					_parent_psi.psi_G)
-    				retain_occupied_psi_G(
-    					wfn=wfn, k_domain=sym.parent_k_domain,
-    					nb_logical=_hartree_nb, bispinor=False,
-    					bispinor_lift=None, mesh=mesh_xy, psi_G=_h_dev)
-    				del _h_dev
     		# The read phase is over: free the union reader's host staging
     		# (ctx->pinned_buf, ~ψ(G)/P per rank; the context's own retirement
     		# covers only the synchronous read_buf) before the fit's host Z

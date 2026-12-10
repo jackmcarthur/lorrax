@@ -1362,7 +1362,7 @@ def _charge_factor_is_dist_face(eig, shape, dtype, *, whole_plan: bool) -> bool:
 
 
 def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
-                     consume: bool = False):
+                     consume: bool = False, _force_1q_host_spill: bool = False):
     """The charge factor B (B Bᴴ = C⁺) of the identity-padded CCT stack, ON THE FACE."""
     from dataclasses import replace
     from isdf import cplus
@@ -1453,8 +1453,72 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
     rounds = next((r for r in candidates if names[r] == chosen), None)
     whole_plan = (chosen == 'whole')
     use_1q = _use_1q(whole_plan)
-    eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
-    if use_1q:
+    from runtime.aot_memory import agreed_chunk
+    is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh_xy.local_devices)
+    agreed_room = int(agreed_chunk(int(room)))
+    chosen_phase = 'whole' if whole_plan else 'first'
+    chosen_bytes = int(price(rounds, chosen_phase).bytes())
+    use_1q_host_spill = bool(
+        consume and nq > 1 and (
+            bool(_force_1q_host_spill)
+            or (is_accel and use_1q and chosen_bytes > agreed_room)
+        )
+    )
+    if use_1q_host_spill:
+        from common.collectives import (
+            release_q_slice, restore_q_host_spill, slice_host_spill,
+            spill_to_q_host, write_q_host_slice,
+        )
+        from common.host_read import host_tree
+        from distrib_la import ensure_sharding
+        if use_1q:
+            eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
+            if whole_plan:
+                exec_whole = get_phase('whole')
+                step_fn = lambda c_q: program.finish((c_q,), exec_whole(c_q))
+            else:
+                step_fn = program.runner(get_phase('first'))
+        else:
+            eig, program, get_phase = _charge_factor_program(
+                one_q_abs, mesh_xy, n_log, float(rcond), plan_room, None,
+                prefer_local_batch=False, force_distributed=False)
+            step_fn = program.runner(get_phase('first'))
+        qm_bytes = nq * slice_bytes
+        log.info(
+            f"  [ISDF 1-q factor spill] spilling C_q ({qm_bytes / 1e9:.2f} GB/rank) "
+            f"to QHostSpill across {nq} 1-q eigh solves (need {chosen_bytes / 1e9:.2f} GB "
+            f"> room {agreed_room / 1e9:.2f} GB)"
+        )
+        C_q_face = ensure_sharding(C_q, face)
+        del C_q, prepare, price, variants, prices
+        C_q_host = spill_to_q_host(C_q_face, delete=True)
+        del C_q_face
+        fig_list = []
+        try:
+            for q in range(nq):
+                c_q = slice_host_spill(C_q_host, q, q + 1)
+                b_q, fig_q = step_fn(c_q)
+                b_q.block_until_ready()
+                if hasattr(c_q, "delete"):
+                    c_q.delete()
+                del c_q
+                # Overwrite slot q in place so host RAM stays constant 1*QM.
+                write_q_host_slice(C_q_host, q, b_q, delete=True)
+                del b_q
+                fig_list.append(fig_q)
+            B = restore_q_host_spill(C_q_host, consume=True)
+        except BaseException:
+            release_q_slice(C_q_host, 0, nq)
+            raise
+        host_figs = [
+            host_tree(f) if all(getattr(a, "is_fully_replicated", False)
+                                for a in jax.tree.leaves(f) if isinstance(a, jax.Array))
+            else jax.tree.map(lambda a: np.asarray(jax.device_get(a)), f)
+            for f in fig_list
+        ]
+        figures = jax.tree.map(lambda *xs: np.concatenate(xs, axis=0), *host_figs)
+    elif use_1q:
+        eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
         from common.collectives import device_put_process_local_cached
         from common.host_read import host_tree
         from distrib_la import ensure_sharding
@@ -1490,8 +1554,10 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         ]
         figures = jax.tree.map(lambda *xs: np.concatenate(xs, axis=0), *host_figs)
     elif whole_plan:
+        eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
         B, figures = program.finish((C_q,), get_phase('whole')(C_q))
     else:
+        eig, program, get_phase = prepare(rounds, whole_plan=whole_plan)
         # Compile the whole-mesh retry lazily only if the first attempt's check fails.
         B, figures = program.runner(get_phase('first'))(C_q)
     cplus.report(figures, rcond=rcond, n_log=n_log)
@@ -1797,6 +1863,7 @@ def factor_c_q(
     solver_kind: str = 'auto',
     zeta_rcond: float = ZETA_RCOND_DEFAULT,
     consume: bool = False,
+    _force_1q_host_spill: bool = False,
 ) -> jax.Array:
     """Compute system-matrix L_q from CCT matrix; see docs/architecture/zeta_fit_face_psi_cct.md."""
     nq, n_rmu, n_rmu2 = C_q.shape
@@ -1832,7 +1899,8 @@ def factor_c_q(
             f"charge channel runs 'rank_truncate'.")
     # The charge factor: the rank-truncated pseudo-inverse, its eigh on the face.
     return _factor_c_q_face(
-        C_q, mesh_xy, n_rmu_logical, zeta_rcond=zeta_rcond, consume=consume)
+        C_q, mesh_xy, n_rmu_logical, zeta_rcond=zeta_rcond, consume=consume,
+        _force_1q_host_spill=_force_1q_host_spill)
 
 
 def _lu_solve_local(LU, piv, Z):

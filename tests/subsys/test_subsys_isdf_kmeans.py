@@ -1769,18 +1769,33 @@ def test_isdf_fix_i2_parent_psi_spill_and_zstore_host_ram_guard():
     # Small deck well under 75% does NOT spill
     assert should_spill_parent_psi_during_cct(1e9, 2e9, 0.5e9, 40e9) is False
 
-    # Spill/restore bit-exact round trip on 4-device mesh
+    # Spill/restore bit-exact round trip on 4-device mesh:
+    # on CPU backend HostSpill is a zero-copy pass-through; on accelerators it deletes psi_dev.
+    from common import collectives as _coll
     mesh = _make_2x2_mesh(explicit=False)
     rng = np.random.default_rng(99)
     raw = rng.standard_normal((2, 8, 2, 16)) + 1j * rng.standard_normal((2, 8, 2, 16))
     psi_dev = jax.device_put(raw, NamedSharding(mesh, P(None, None, None, ("x", "y"))))
     parent = ParentPsiG(psi_dev, None, np.zeros((2, 16), np.int32), np.zeros((2, 3)), (0, 8), None)
 
-    spilled = spill_parent_psi_g(parent)
-    assert psi_dev.is_deleted()
-    restored = spilled.restore()
-    assert np.asarray(restored.psi_G).tobytes() == raw.tobytes()
-    assert restored.band_range == (0, 8)
+    spilled_cpu = spill_parent_psi_g(parent)
+    assert not psi_dev.is_deleted()
+    restored_cpu = spilled_cpu.restore()
+    assert np.asarray(restored_cpu.psi_G).tobytes() == raw.tobytes()
+    assert restored_cpu.band_range == (0, 8)
+
+    orig_is_cpu = _coll._is_cpu_array
+    try:
+        _coll._is_cpu_array = lambda _a: False
+        psi_dev_gpu = jax.device_put(raw, NamedSharding(mesh, P(None, None, None, ("x", "y"))))
+        parent_gpu = ParentPsiG(psi_dev_gpu, None, np.zeros((2, 16), np.int32), np.zeros((2, 3)), (0, 8), None)
+        spilled = spill_parent_psi_g(parent_gpu)
+        assert psi_dev_gpu.is_deleted()
+        restored = spilled.restore()
+        assert np.asarray(restored.psi_G).tobytes() == raw.tobytes()
+        assert restored.band_range == (0, 8)
+    finally:
+        _coll._is_cpu_array = orig_is_cpu
 
     # Host RAM guard at 0.8 * MemAvailable
     warn_hi, msg_hi = check_zstore_host_ram(45e9, avail_bytes_per_rank=50e9)

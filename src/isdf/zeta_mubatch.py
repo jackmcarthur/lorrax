@@ -31,6 +31,7 @@ import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 from jax import shard_map
+from jax.experimental import io_callback
 from common.wfn_transforms import _plane_geometry
 from common.log import get_logger, record
 from runtime.padding import pad_to_axis, padded_axis
@@ -39,6 +40,111 @@ log = get_logger(__name__)
 
 _XY = ('x', 'y')
 _kernel_cache: dict = {}
+
+# Module-level host ψ(G) reader registry for Route-G Tier 2 / Tier 3 io_callback.
+# Kernels NEVER close over host arrays; every compiled executable calls the single
+# static `_dispatch_host_psi` with a traced int32 `slot_id`, guaranteeing identical
+# MLIR across ranks, compile-agreement safety, and persistent compile-cache hits.
+_HOST_PSI_REGISTRY: dict[int, object] = {}
+_HOST_PSI_NEXT_ID: int = 1
+
+
+def register_host_psi_reader(reader_fn) -> int:
+    """Register a host-tile reader for Route-G streaming; pair with :func:`unregister_host_psi_reader`."""
+    global _HOST_PSI_NEXT_ID
+    slot_id = _HOST_PSI_NEXT_ID
+    _HOST_PSI_NEXT_ID += 1
+    _HOST_PSI_REGISTRY[slot_id] = reader_fn
+    return slot_id
+
+
+def unregister_host_psi_reader(slot_id: int) -> None:
+    """Unregister a host-tile reader so its host arrays can be reclaimed."""
+    _HOST_PSI_REGISTRY.pop(int(slot_id), None)
+
+
+def _dispatch_host_psi(slot_id, x_idx, y_idx, p0, b0):
+    """Static io_callback entry point (identical Python callable on every rank/run)."""
+    fn = _HOST_PSI_REGISTRY[int(slot_id)]
+    return fn(int(x_idx), int(y_idx), int(p0), int(b0))
+
+
+def route_g_band_chunk_widths(
+    *,
+    n_pc: int,
+    ns: int,
+    b: int,
+    ngk_l: int,
+    nb_tot: int,
+    nb_l_split: int | None = None,
+    nb_r_tot: int | None = None,
+    nb_chunk: int | None = None,
+    equal_windows: bool = False,
+    split_lr_psi: bool = False,
+) -> tuple[int, int]:
+    """Return ``(nb_c_1, nb_c_2)`` Stage-0 band-chunk widths matching :func:`make_route_g_kernel`.
+
+    Caps ``nb_cap`` by both ``X_B`` (``<= TILE_BYTES // 8``) and ``psi_c``
+    (``<= TILE_BYTES // 4``) so ``psi_c + conj(psi_c) <= TILE_BYTES // 2`` across
+    Tiers 1, 2, and 3.
+    """
+    from runtime.tiles import TILE_BYTES
+    xb_per_band = max(1, 16 * int(n_pc) * int(ns) * int(b))
+    psi_per_band = max(1, 16 * int(n_pc) * int(ns) * max(1, int(ngk_l)))
+    if nb_chunk is None:
+        nb_cap = max(1, min((TILE_BYTES // 8) // xb_per_band,
+                            (TILE_BYTES // 4) // psi_per_band))
+    else:
+        nb_cap = max(1, int(nb_chunk))
+    if split_lr_psi:
+        nb_l = max(1, int(nb_tot))
+        nb_r = max(1, int(nb_r_tot if nb_r_tot is not None else nb_tot))
+        return min(nb_l, nb_cap), min(nb_r, nb_cap)
+    nb_t = max(1, int(nb_tot))
+    if (not equal_windows and nb_l_split is not None
+            and 0 < int(nb_l_split) < nb_t):
+        nbl = int(nb_l_split)
+        nbr = nb_t - nbl
+        return min(nbl, nb_cap), min(nbr, nb_cap)
+    w = min(nb_t, nb_cap)
+    return w, w
+
+
+def make_host_psi_reader(
+    host_tiles: dict,
+    *,
+    n_pc: int,
+    nb_c: int,
+    nb_l_split: int | None = None,
+    nb_c_r: int | None = None,
+    ns_out: int | None = None,
+    zero_small_spinors: bool = False,
+):
+    """Build a read-only ``(x_idx, y_idx, p0, b0) -> ndarray`` slice callback for ``host_tiles``."""
+    n_pc_i = int(n_pc)
+    nb_c_i = int(nb_c)
+    nb_c_r_i = nb_c_i if nb_c_r is None else int(nb_c_r)
+    split_i = None if nb_l_split is None else int(nb_l_split)
+    ns_req = None if ns_out is None else int(ns_out)
+    zero_small = bool(zero_small_spinors)
+
+    def _read(x_idx: int, y_idx: int, p0: int, b0: int) -> np.ndarray:
+        tile = host_tiles[(x_idx, y_idx)]
+        width = nb_c_i if (split_i is None or b0 < split_i) else nb_c_r_i
+        ns_eff = int(tile.shape[2]) if ns_req is None else ns_req
+        avail = max(0, min(width, int(tile.shape[1]) - b0))
+        if avail == width and not (zero_small and ns_eff == 4):
+            return np.ascontiguousarray(
+                tile[p0:p0 + n_pc_i, b0:b0 + width, :ns_eff, :],
+                dtype=np.complex128)
+        out = np.zeros((n_pc_i, width, ns_eff, int(tile.shape[3])), dtype=np.complex128)
+        if avail > 0:
+            out[:, :avail, :, :] = tile[p0:p0 + n_pc_i, b0:b0 + avail, :ns_eff, :]
+            if zero_small and ns_eff == 4:
+                out[:, :avail, 2:, :] = 0.0
+        return out
+
+    return _read
 
 
 def _mesh_size(mesh: Mesh) -> int:
@@ -371,7 +477,12 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
                         vertex_terms=None,
                         equal_windows: bool = False,
                         zc_static=None,
-                        stop_at: str | None = None):
+                        stop_at: str | None = None,
+                        psi_source: str = 'resident',
+                        psi_local_shape: tuple[int, int, int, int] | None = None,
+                        nb_l_split: int | None = None,
+                        split_lr_psi: bool = False,
+                        psi_r_local_shape: tuple[int, int, int, int] | None = None):
     """Compile-once executable for one μ batch on route G.
 
     Returns ``fn(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt) -> rows``,
@@ -521,8 +632,22 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
     adj_plane_fft = LocalFourierPlan((n_b, n_c), (-2, -1), sign=-1, norm='backward',
                                      out_support=adj_out_support, mesh=mesh)
     from runtime.tiles import TILE_BYTES
-    xb_per_band = max(1, 16 * int(n_pc) * int(ns) * int(b))
-    nb_cap = max(1, (TILE_BYTES // 8) // xb_per_band) if nb_chunk is None else max(1, int(nb_chunk))
+    if psi_source not in ('resident', 'host'):
+        raise ValueError(f"make_route_g_kernel: psi_source must be 'resident' or 'host', got {psi_source!r}")
+    split_lr_psi = bool(split_lr_psi)
+    if split_lr_psi and equal_windows:
+        raise ValueError("make_route_g_kernel: split_lr_psi=True requires equal_windows=False")
+    psi_l_sh = None if psi_local_shape is None else tuple(int(v) for v in psi_local_shape)
+    psi_r_sh = None if psi_r_local_shape is None else tuple(int(v) for v in psi_r_local_shape)
+    if psi_source == 'host':
+        if psi_l_sh is None or len(psi_l_sh) != 4:
+            raise ValueError(
+                "make_route_g_kernel(psi_source='host') requires 4-tuple psi_local_shape=(n_src, nb, ns, ngk_l)")
+        if split_lr_psi and (psi_r_sh is None or len(psi_r_sh) != 4):
+            raise ValueError(
+                "make_route_g_kernel(psi_source='host', split_lr_psi=True) requires 4-tuple psi_r_local_shape")
+    nb_l_split_i = None if nb_l_split is None else int(nb_l_split)
+    nb_chunk_i = None if nb_chunk is None else max(1, int(nb_chunk))
     # Byte-driven child-k chunk size for cylinder unfold + axial DFT (zero hardcoded tile sizes):
     # replaces the serial per-k lax.scan with fat batched unfold + Tensor-Core GEMMs while
     # keeping scratch strictly bounded by TILE_BYTES // 4.
@@ -540,70 +665,152 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
            hash(q_sel.tobytes()), q_axis,
            None if q_neg is None else hash(q_neg.tobytes()), hash(qv.tobytes()),
            int(n_col), int(n_s), hash(pfc.tobytes()), int(n_pg), int(axis), int(n_src),
-           vertices, vertex_terms, c_out, n_blk, n_pc, nb_cap, k_ch,
+           vertices, vertex_terms, c_out, n_blk, n_pc, nb_chunk_i, int(TILE_BYTES), k_ch,
            equal_windows,
-           None if zc_compact is None else hash(zc_compact.tobytes()), stop_at)
+           None if zc_compact is None else hash(zc_compact.tobytes()), stop_at,
+           psi_source, psi_l_sh, nb_l_split_i, split_lr_psi, psi_r_sh)
     hit = _kernel_cache.get(key)
     if hit is not None:
         return hit
 
     G_ = P(None, None, None, _XY)
     R_ = P(_XY)
+    if psi_source == 'host':
+        psi_in_spec = (P(), P()) if split_lr_psi else P()
+    else:
+        psi_in_spec = (G_, G_) if split_lr_psi else G_
+    base_in_specs = (psi_in_spec, P(), P(), P(), P(None, _XY, None), P(), P(), P(), P(),
+                     P(), (R_, R_))
+    in_specs = (*base_in_specs, P()) if split_lr_psi else base_in_specs
 
-    @partial(shard_map, mesh=mesh,
-             in_specs=(G_, P(), P(), P(), P(None, _XY, None), P(), P(), P(), P(),
-                       P(), (R_, R_)),
-             out_specs=(P(None, _XY, None),) * n_v, check_vma=False)
-    def _local(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt):
+    def _run_local(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt,
+                   include_l_in_r=None):
         ci, cax = cyl
         zc, za, zflat = zt
         irr, sym, anti, U, pslot, phase, kch = unf
         lperm, lL = lt[0][0], lt[1][0]                    # this owner's orbits
         n_g = int(zflat.shape[-1])
         chk = lambda a: (jnp.zeros((Q, c, n_g), jnp.complex128) + jnp.sum(jnp.abs(a)),) * n_v
+        if psi_source == 'host':
+            ngk_l = int(psi_l_sh[3])
+            nb_l_tot = int(psi_l_sh[1])
+            nb_r_tot = int(psi_r_sh[1]) if split_lr_psi else nb_l_tot
+        elif split_lr_psi:
+            ngk_l = int(psi_bar[0].shape[-1])
+            nb_l_tot = int(psi_bar[0].shape[1])
+            nb_r_tot = int(psi_bar[1].shape[1])
+        else:
+            ngk_l = int(psi_bar.shape[-1])
+            nb_l_tot = int(psi_bar.shape[1])
+            nb_r_tot = nb_l_tot
+
+        nb_c_1, nb_c_2 = route_g_band_chunk_widths(
+            n_pc=n_pc, ns=ns, b=b, ngk_l=ngk_l, nb_tot=nb_l_tot,
+            nb_l_split=nb_l_split_i, nb_r_tot=(nb_r_tot if split_lr_psi else None),
+            nb_chunk=nb_chunk_i, equal_windows=equal_windows,
+            split_lr_psi=split_lr_psi)
 
         def source(D, p0):
             """Steps 1-3 for the n_pc parents from p0, written into the owner's D̃."""
             sl = lambda a: jax.lax.dynamic_slice_in_dim(a, p0, n_pc, axis=0)
-            psi = sl(psi_bar)
             # 1-2. X_B = ψ_{nks}(r_μ) = Σ_G c e^{2πi(k+G)·x_μ}/√N, one psum, then G-space pair GEMM.
             kg = sl(kvecs)[:, None, :] + sl(g3).astype(jnp.float64)     # (k, Gp, 3)
             ph = jnp.exp(2j * jnp.pi * jnp.einsum('kgd,md->kgm', kg, xmu))
 
-            def _pair_step(psi_c, wl_c, wr_c):
-                X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) / np.sqrt(N)
-                X_c = ordered_psum(X_c, _XY) * live[None, None, None, :]
-                if equal_windows:
-                    x_t = jnp.transpose(X_c, (0, 2, 3, 1))
-                    return (jnp.einsum('kamn,kndr->kamdr', x_t * wl_c, psi_c),)
-                return pair_projectors_lr(X_c, psi_c, wl_c, wr_c)
+            def _fetch_psi(src, b0, width):
+                if psi_source == 'host':
+                    x_idx = jax.lax.axis_index('x')
+                    y_idx = jax.lax.axis_index('y')
+                    psi_sds = jax.ShapeDtypeStruct((n_pc, width, ns, ngk_l), jnp.complex128)
+                    return io_callback(
+                        _dispatch_host_psi, psi_sds, src, x_idx, y_idx, p0, b0,
+                        ordered=False)
+                if int(src.shape[1]) == width:
+                    return src
+                return jax.lax.dynamic_slice_in_dim(src, b0, width, axis=1)
 
-            nb_tot = int(psi.shape[1])
-            if nb_tot <= nb_cap:
-                Ds = _pair_step(psi, w_l, w_r)
-            else:
-                # Band-chunk X_B so its replicated (n_pc, nb_c, ns, b) footprint stays
-                # O(1) in nb (bounded by TILE_BYTES // 8) at 10,000+ bands.
-                nb_c = nb_cap
-                n_bch = -(-nb_tot // nb_c)
-                b_starts = np.arange(n_bch, dtype=np.int32) * nb_c
-                b0s = np.minimum(b_starts, nb_tot - nb_c).astype(np.int32)
-                b_offs = (b_starts - b0s).astype(np.int32)
-                b_idx = jnp.arange(nb_c, dtype=jnp.int32)
+            def _eval_xb(psi_c):
+                X_c = jnp.einsum('knsg,kgm->knsm', jnp.conj(psi_c), ph) / np.sqrt(N)
+                return ordered_psum(X_c, _XY) * live[None, None, None, :]
+
+            def _x_and_gemm_one(psi_c, w_c):
+                x_t = jnp.transpose(_eval_xb(psi_c), (0, 2, 3, 1))
+                return jnp.einsum('kamn,kndr->kamdr', x_t * w_c, psi_c)
+
+            def _x_and_gemm_lr(psi_c, wl_c, wr_c):
+                return pair_projectors_lr(_eval_xb(psi_c), psi_c, wl_c, wr_c)
+
+            def _scan_band_range(src, w_a, w_b, b_start, b_len, width, d_init, *, both: bool):
+                if b_len <= width:
+                    b0 = jnp.int32(b_start)
+                    psi_c = _fetch_psi(src, b0, b_len)
+                    wa_c = (w_a if (b_start == 0 and int(w_a.shape[0]) == b_len)
+                            else jax.lax.dynamic_slice_in_dim(w_a, b0, b_len, axis=0))
+                    if both:
+                        wb_c = (w_b if (b_start == 0 and int(w_b.shape[0]) == b_len)
+                                else jax.lax.dynamic_slice_in_dim(w_b, b0, b_len, axis=0))
+                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c)
+                        return ((dl_c, dr_c) if d_init is None
+                                else (d_init[0] + dl_c, d_init[1] + dr_c))
+                    d_c = _x_and_gemm_one(psi_c, wa_c)
+                    return d_c if d_init is None else d_init + d_c
+                # Band-chunk X_B and psi_c so both stay O(1) in nb at 10,000+ bands.
+                n_bch = -(-b_len // width)
+                rel_starts = np.arange(n_bch, dtype=np.int32) * width
+                rel_b0s = np.minimum(rel_starts, b_len - width).astype(np.int32)
+                b_offs = (rel_starts - rel_b0s).astype(np.int32)
+                abs_b0s = (rel_b0s + int(b_start)).astype(np.int32)
+                b_idx = jnp.arange(width, dtype=jnp.int32)
 
                 def band_step(acc, step):
                     b0, off = step
-                    psi_c = jax.lax.dynamic_slice_in_dim(psi, b0, nb_c, axis=1)
-                    mask = (b_idx >= off).astype(w_l.dtype)
-                    wl_c = jax.lax.dynamic_slice_in_dim(w_l, b0, nb_c, axis=0) * mask
-                    wr_c = wl_c if equal_windows else jax.lax.dynamic_slice_in_dim(w_r, b0, nb_c, axis=0) * mask
-                    d_c = _pair_step(psi_c, wl_c, wr_c)
-                    return tuple(a + da for a, da in zip(acc, d_c)), None
+                    psi_c = _fetch_psi(src, b0, width)
+                    mask = (b_idx >= off).astype(w_a.dtype)
+                    wa_c = jax.lax.dynamic_slice_in_dim(w_a, b0, width, axis=0) * mask
+                    if both:
+                        wb_c = jax.lax.dynamic_slice_in_dim(w_b, b0, width, axis=0) * mask
+                        dl_c, dr_c = _x_and_gemm_lr(psi_c, wa_c, wb_c)
+                        return (acc[0] + dl_c, acc[1] + dr_c), None
+                    d_c = _x_and_gemm_one(psi_c, wa_c)
+                    return acc + d_c, None
 
-                d_zero = jnp.zeros((n_pc, ns, b, ns, int(psi.shape[-1])), jnp.complex128)
-                Ds, _ = jax.lax.scan(
-                    band_step, (d_zero,) * n_lr, (jnp.asarray(b0s), jnp.asarray(b_offs)),
-                    unroll=1)
+                if d_init is None:
+                    d_zero = jnp.zeros((n_pc, ns, b, ns, ngk_l), jnp.complex128)
+                    init_carry = (d_zero, d_zero) if both else d_zero
+                else:
+                    init_carry = d_init
+                out_d, _ = jax.lax.scan(
+                    band_step, init_carry,
+                    (jnp.asarray(abs_b0s), jnp.asarray(b_offs)), unroll=1)
+                return out_d
+
+            if split_lr_psi:
+                # Tier 3 2-phase scan: Scan 1 over psi_L -> D_l; D_r starts from
+                # include_l_in_r * D_l, then Scan 2 over psi_R_slab updates D_r ONLY.
+                src_l = psi_bar[0] if psi_source == 'host' else sl(psi_bar[0])
+                src_r = psi_bar[1] if psi_source == 'host' else sl(psi_bar[1])
+                D_l = _scan_band_range(src_l, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False)
+                d_zero = jnp.zeros_like(D_l)
+                inc = jnp.asarray(include_l_in_r, dtype=jnp.float64)
+                D_r0 = jnp.where(inc != 0.0, inc * D_l, d_zero)
+                D_r = _scan_band_range(src_r, w_r, None, 0, nb_r_tot, nb_c_2, D_r0, both=False)
+                Ds = (D_l, D_r)
+            elif equal_windows:
+                src = psi_bar if psi_source == 'host' else sl(psi_bar)
+                Ds = (_scan_band_range(src, w_l, None, 0, nb_l_tot, nb_c_1, None, both=False),)
+            elif nb_l_split_i is not None and 0 < nb_l_split_i < nb_l_tot:
+                # 2-phase Stage-0 scan: Scan 1 over [0, nb_l_split) updates (D_l, D_r);
+                # Scan 2 over [nb_l_split, nb_tot) updates D_r ONLY (skips zero w_l GEMM).
+                src = psi_bar if psi_source == 'host' else sl(psi_bar)
+                D_l, D_r = _scan_band_range(
+                    src, w_l, w_r, 0, nb_l_split_i, nb_c_1, None, both=True)
+                D_r = _scan_band_range(
+                    src, w_r, None, nb_l_split_i, nb_l_tot - nb_l_split_i, nb_c_2, D_r, both=False)
+                Ds = (D_l, D_r)
+            else:
+                src = psi_bar if psi_source == 'host' else sl(psi_bar)
+                Ds = _scan_band_range(src, w_l, w_r, 0, nb_l_tot, nb_c_1, None, both=True)
+
             # 3. one all-to-all: G split -> μ owners, [L | R] (or [L] for equal_windows) owner-major
             if equal_windows:
                 d = Ds[0].reshape(n_pc, ns, P_ * c, ns, -1)
@@ -614,7 +821,7 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
             return jax.lax.dynamic_update_slice_in_dim(D, d, p0, axis=0), None
 
         # The owner's D̃, with the empty sphere slot's zero column built in.
-        D = jnp.zeros((n_src, ns, n_lr * c, ns, P_ * int(psi_bar.shape[-1]) + 1), jnp.complex128)
+        D = jnp.zeros((n_src, ns, n_lr * c, ns, P_ * ngk_l + 1), jnp.complex128)
         D, _ = jax.lax.scan(source, D, jnp.asarray(p0s), unroll=1)
         if stop_at == 'source':
             return chk(D)
@@ -785,6 +992,18 @@ def make_route_g_kernel(*, mesh: Mesh, kgrid, fft_grid, ns: int, b: int,
         ll = jnp.pad(lL, ((0, 0), (0, pad), (0, 0))).reshape(-1, n_ch, c_out, 3).swapaxes(0, 1)
         _, rows = jax.lax.scan(lambda _, t: (None, owner_rows(*t)), None, (lp, ll), unroll=1)
         return tuple(r.swapaxes(0, 1).reshape(Q, n_ch * c_out, n_g)[:, :c] for r in rows)
+
+    if split_lr_psi:
+        @partial(shard_map, mesh=mesh, in_specs=in_specs,
+                 out_specs=(P(None, _XY, None),) * n_v, check_vma=False)
+        def _local(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt, include_l_in_r):
+            return _run_local(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt,
+                              include_l_in_r=include_l_in_r)
+    else:
+        @partial(shard_map, mesh=mesh, in_specs=in_specs,
+                 out_specs=(P(None, _XY, None),) * n_v, check_vma=False)
+        def _local(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt):
+            return _run_local(psi_bar, w_l, w_r, kvecs, g3, xmu, live, cyl, zt, unf, lt)
 
     fn = jax.jit(_local)
     _kernel_cache[key] = fn
@@ -972,7 +1191,7 @@ def _shape(mesh, spec, shape):
     return jax.ShapeDtypeStruct(shape, jnp.complex128, sharding=NamedSharding(mesh, spec))
 
 
-def _read_programs(st):
+def _read_programs(st, *, single_q: bool = False):
     """The store read's executed device phases and full allocated-slot peak.
 
     Host placement first uploads its mu-owned tile; disk placement reads a
@@ -981,36 +1200,43 @@ def _read_programs(st):
     ``Q < P`` such as Gamma-only ``Q = 1, P = 64`` never funnels all ``P``
     ranks' rows onto rank 0), the tile stays strictly ``O(1/P)`` per rank
     through the read and lands directly at ``P(None, 'x', 'y')``.
+    With ``single_q=True``, the tile holds one leading ``q`` row (used by the
+    1-q ``QHostSpill`` path in :meth:`ZetaG._contract_v_face`).
     """
     slots = st.n_batch * st.b
     layout = getattr(st, '_read_layout', 'q')
+    single_q = bool(single_q)
+    q_eff = 1 if single_q else st.Q
+    q_ax_eff = (padded_axis(1, st.P, name="ZStore single-q")
+                if single_q else st.q_axis)
+    q_pad_eff = int(q_ax_eff.carrier)
     x_local = False
     if layout == 'face':
         src_pfs = st._face_host_pfs if st.placement == 'host' else st._pfs
         x_local = _is_x_local_pfs(src_pfs, int(st.mesh.shape['x']), slots)
-    key = ('store_read', _mesh_id(st.mesh), st.placement, layout, st.Q, st.Q_pad,
-           slots, st.mu_pad, st.g_tile, x_local)
+    key = ('store_read', _mesh_id(st.mesh), st.placement, layout, q_eff, q_pad_eff,
+           slots, st.mu_pad, st.g_tile, x_local, single_q)
     if key not in _kernel_cache:
         pfs = jax.ShapeDtypeStruct((st.mu_pad,), jnp.int32,
                                    sharding=NamedSharding(st.mesh, P()))
         if layout == 'face':
             if st.placement == 'host':
-                raw = _shape(st.mesh, P(None, _XY, None), (st.Q, slots, st.g_tile))
-                move = _rows_to_face_slots(st.mesh, st.Q, slots, st.g_tile, from_disk=False)
+                raw = _shape(st.mesh, P(None, _XY, None), (q_eff, slots, st.g_tile))
+                move = _rows_to_face_slots(st.mesh, q_eff, slots, st.g_tile, from_disk=False)
             else:
-                raw = _shape(st.mesh, P(None, None, _XY, None), (1, st.Q, slots, st.g_tile))
-                move = _rows_to_face_slots(st.mesh, st.Q, slots, st.g_tile, from_disk=True)
+                raw = _shape(st.mesh, P(None, None, _XY, None), (1, q_eff, slots, st.g_tile))
+                move = _rows_to_face_slots(st.mesh, q_eff, slots, st.g_tile, from_disk=True)
             first, moved = _compile_phase(move, raw)
             second, tile = _compile_phase(
-                _face_slots_to_packed(st.mesh, st.Q, slots, st.mu_pad, st.g_tile,
+                _face_slots_to_packed(st.mesh, q_eff, slots, st.mu_pad, st.g_tile,
                                       x_local=x_local),
                 moved, pfs)
         else:
             if st.placement == 'host':
-                raw = _shape(st.mesh, P(None, _XY, None), (st.Q, slots, st.g_tile))
-                move = _rows_to_q_local(st.mesh, st.P, st.n_batch, st.c, slots, st.q_axis)
+                raw = _shape(st.mesh, P(None, _XY, None), (q_eff, slots, st.g_tile))
+                move = _rows_to_q_local(st.mesh, st.P, st.n_batch, st.c, slots, q_ax_eff)
             else:
-                raw = _shape(st.mesh, P(None, _XY, None, None), (1, st.Q_pad, slots, st.g_tile))
+                raw = _shape(st.mesh, P(None, _XY, None, None), (1, q_pad_eff, slots, st.g_tile))
                 move = _disk_tile(st.mesh, slots)
             first, moved = _compile_phase(move, raw)
             second, tile = _compile_phase(_slots_to_packed(st.mesh), moved, pfs)
@@ -1207,18 +1433,40 @@ class ZStore:
             raise ValueError(f"ZStore: unknown placement {placement!r}")
 
     # -- write ------------------------------------------------------------
-    def write_batch(self, beta: int, rows: jax.Array) -> None:
-        """``rows (Q, b, n_Gt·G_tile)`` at ``P(None, ('x','y'), None)`` for batch ``beta``."""
+    def write_batch(self, beta: int, rows: jax.Array, *, accumulate: bool = False) -> None:
+        """``rows (Q, b, n_Gt·G_tile)`` at ``P(None, ('x','y'), None)`` for batch ``beta``.
+
+        When ``accumulate=True`` (Tier-3 multi-pass streaming), adds ``rows``
+        into the existing batch slab in place (host ``+=`` or disk
+        ``sync_writes -> read_slab -> add -> write_slab``).
+        """
         t0 = time.perf_counter()
+        beta_i = int(beta)
         if self.placement == 'host':
             # The next batch is already dispatched, so this D2H overlaps it.
             for shard in rows.addressable_shards:
                 d = np.asarray(shard.data).reshape(self.Q, self.c, self.n_Gt,
-                                                   self.g_tile)
-                self._host[shard.device.id][:, :, int(beta)] = d.transpose(2, 0, 1, 3)
+                                                   self.g_tile).transpose(2, 0, 1, 3)
+                if accumulate:
+                    self._host[shard.device.id][:, :, beta_i] += d
+                else:
+                    self._host[shard.device.id][:, :, beta_i] = d
         else:
-            tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
-            self._io.write_slab('Z', tiled, offset=(0, 0, int(beta) * self.b, 0))
+            if accumulate:
+                self._io.sync_writes()
+                prev = self._io.read_slab(
+                    'Z',
+                    shape=(self.n_Gt, self.Q, self.b, self.g_tile),
+                    offset=(0, 0, beta_i * self.b, 0),
+                    mesh=self.mesh,
+                    partition_spec=P(None, None, _XY, None),
+                )
+                tiled = _tile_rows_add(
+                    self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(prev, rows)
+                self.bytes_read += self.Q * self.b * self.n_Gt * self.g_tile * 16
+            else:
+                tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
+            self._io.write_slab('Z', tiled, offset=(0, 0, beta_i * self.b, 0))
             jax.block_until_ready(tiled)
         self.bytes_written += self.Q * self.b * self.n_Gt * self.g_tile * 16
         self.t_write += time.perf_counter() - t0
@@ -1234,19 +1482,37 @@ class ZStore:
             self._io.sync_writes()
 
     # -- read -------------------------------------------------------------
-    def read_tile(self, t: int) -> jax.Array:
-        """G tile ``t``, q-local or directly on the face (``self._read_layout``)."""
+    def read_tile(self, t: int, *, q_idx: int | None = None) -> jax.Array:
+        """G tile ``t``, q-local or directly on the face (``self._read_layout``).
+
+        When ``q_idx`` is provided, reads only the single ``q`` row
+        ``q_idx`` (shape ``(1, mu_pad, g_tile)`` in face layout or
+        ``(P, mu_pad, g_tile)`` in q-local layout).
+        """
         t0 = time.perf_counter()
         t = int(t)
-        move, pack, _tile, _peak = _read_programs(self)
+        single_q = q_idx is not None
+        if single_q:
+            q_i = int(q_idx)
+            if not (0 <= q_i < self.Q):
+                raise IndexError(f"ZStore.read_tile: q_idx={q_i} out of range [0, {self.Q})")
+        move, pack, _tile, _peak = _read_programs(self, single_q=single_q)
         face_layout = getattr(self, '_read_layout', 'q') == 'face'
+        q_count = 1 if single_q else self.Q
         if self.placement == 'disk':
             self._io.sync_writes()
             if face_layout:
                 raw = self._io.read_slab(
-                    'Z', shape=(1, self.Q, self.n_batch * self.b, self.g_tile),
-                    offset=(t, 0, 0, 0), mesh=self.mesh,
+                    'Z', shape=(1, q_count, self.n_batch * self.b, self.g_tile),
+                    offset=(t, q_i if single_q else 0, 0, 0), mesh=self.mesh,
                     partition_spec=P(None, None, _XY, None))
+            elif single_q:
+                raw = self._io.read_slab(
+                    'Z', shape=(1, self.P, self.n_batch * self.b, self.g_tile),
+                    offset=(t, q_i, 0, 0),
+                    valid_shape=(1, 1, self.n_batch * self.b, self.g_tile),
+                    mesh=self.mesh,
+                    partition_spec=P(None, _XY, None, None))
             else:
                 raw = self._io.read_slab(
                     'Z', shape=(1, self.Q_pad, self.n_batch * self.b, self.g_tile),
@@ -1255,10 +1521,19 @@ class ZStore:
             out = move(raw)
         else:
             nc = self.n_batch * self.c
+            if single_q:
+                tiles_loc = {
+                    dev: self._host[dev.id][t, q_i:q_i + 1].reshape(1, nc, self.g_tile)
+                    for dev in self.mesh.local_devices
+                }
+            else:
+                tiles_loc = {
+                    dev: self._host[dev.id][t].reshape(self.Q, nc, self.g_tile)
+                    for dev in self.mesh.local_devices
+                }
             local = _host_tile_to_device(
-                self.mesh, P(None, _XY, None), (self.Q, self.P * nc, self.g_tile),
-                {dev: self._host[dev.id][t].reshape(self.Q, nc, self.g_tile)
-                 for dev in self.mesh.local_devices})
+                self.mesh, P(None, _XY, None), (q_count, self.P * nc, self.g_tile),
+                tiles_loc)
             out = move(local)
         # Store slot order → packed centroid order (a prefix for contiguous
         # batches, a gather for orbit batches).
@@ -1268,7 +1543,7 @@ class ZStore:
         pfs = device_put_process_local_cached(src_pfs, NamedSharding(self.mesh, P()))
         out = pack(out, pfs)
         # Not blocked: the caller prefetches tile t+1 behind tile t's work.
-        self.bytes_read += self.Q * self.mu_pad * self.g_tile * 16
+        self.bytes_read += q_count * self.mu_pad * self.g_tile * 16
         self.t_read += time.perf_counter() - t0
         return out
 
@@ -1305,6 +1580,38 @@ def _tile_rows(mesh, Q, b, n_Gt, g_tile):
             q, c, _ = r.shape
             return jnp.transpose(r.reshape(q, c, n_Gt, g_tile), (2, 0, 1, 3))
         fn = jax.jit(_f)
+        _kernel_cache[key] = fn
+    return fn
+
+
+def _tile_rows_add(mesh, Q, b, n_Gt, g_tile):
+    """Add ``rows (Q, b, n_Gt·G_tile)`` into ``prev (n_Gt, Q, b, G_tile)`` in place (donated)."""
+    key = ('tile_rows_add', _mesh_id(mesh), Q, b, n_Gt, g_tile)
+    fn = _kernel_cache.get(key)
+    if fn is None:
+        @partial(shard_map, mesh=mesh,
+                 in_specs=(P(None, None, _XY, None), P(None, _XY, None)),
+                 out_specs=P(None, None, _XY, None), check_vma=False)
+        def _f(prev, r):
+            q, c, _ = r.shape
+            return prev + jnp.transpose(r.reshape(q, c, n_Gt, g_tile), (2, 0, 1, 3))
+        fn = jax.jit(_f, donate_argnums=(0,))
+        _kernel_cache[key] = fn
+    return fn
+
+
+def _concat_q_mush(mesh, Q):
+    """Concatenate ``Q`` single-q ``(1, mu, n)`` shell tiles at ``P(None, ('x','y'), None)``."""
+    key = ('concat_q_mush', _mesh_id(mesh), int(Q))
+    fn = _kernel_cache.get(key)
+    if fn is None:
+        sh = NamedSharding(mesh, P(None, _XY, None))
+
+        @partial(jax.jit, out_shardings=sh)
+        def _cat(xs):
+            return jnp.concatenate(xs, axis=0)
+
+        fn = _cat
         _kernel_cache[key] = fn
     return fn
 
@@ -1498,7 +1805,8 @@ class ZetaG:
 
     # -- the one pass ---------------------------------------------------
     def contract_v(self, v_table, *, keep, zeta_io=None, print_fn=None, with_v=True,
-                   consume_fit_factor: bool = False):
+                   consume_fit_factor: bool = False,
+                   _force_1q_host_v: bool = False):
         """Stream every G tile once; return V (Q, μ_pad, μ_pad) at ``P(None,'x','y')``.
 
         ``v_table`` is ``(Q, ngkmax)`` v(q+G) on the stored sphere.  ``keep``
@@ -1513,11 +1821,13 @@ class ZetaG:
         if self.pending_file is not None and with_v and zeta_io is None:
             return self._contract_v_and_write(
                 v_table, keep=keep, print_fn=print_fn,
-                consume_fit_factor=consume_fit_factor)
+                consume_fit_factor=consume_fit_factor,
+                _force_1q_host_v=_force_1q_host_v)
         if self.solver_kind in _FACE_KINDS:
             return self._contract_v_face(
                 v_table, keep=keep, zeta_io=zeta_io, with_v=with_v,
-                consume_fit_factor=consume_fit_factor)
+                consume_fit_factor=consume_fit_factor,
+                _force_1q_host_v=_force_1q_host_v)
         keep = np.asarray(keep, dtype=np.int32)
         if keep.ndim != 2 or keep.shape[0] != self.store.Q:
             raise ValueError(
@@ -1567,7 +1877,8 @@ class ZetaG:
         return _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
 
     def _contract_v_and_write(self, v_table, *, keep, print_fn=None,
-                              consume_fit_factor: bool = False):
+                              consume_fit_factor: bool = False,
+                              _force_1q_host_v: bool = False):
         """Persist the same ζ tiles used in V, then authenticate the closed file.
 
         The header/dataset already exist with ``zeta_is_done=False``. A failed
@@ -1588,7 +1899,8 @@ class ZetaG:
                               dtype=np.complex128)
             V = self.contract_v(
                 v_table, keep=keep, zeta_io=io, print_fn=print_fn,
-                consume_fit_factor=consume_fit_factor)
+                consume_fit_factor=consume_fit_factor,
+                _force_1q_host_v=_force_1q_host_v)
         barrier("zeta_v_writes_complete")
         def complete():
             if pending["provenance"] is not None:
@@ -1648,42 +1960,69 @@ class ZetaG:
         return [f for f in futs if f is not None]
 
     def _contract_v_face(self, v_table, *, keep, zeta_io, with_v, print_fn=None,
-                         consume_fit_factor: bool = False):
+                         consume_fit_factor: bool = False,
+                         _force_1q_host_v: bool = False):
         """:meth:`contract_v` for the charge channel's face factor (:mod:`isdf.cplus`): each Z
         tile moves to the face, ζ = B(BᴴZ) is formed there, and V and the shell accumulate in
-        their final layouts (V at ``P(None,'x','y')``), so no rank holds a whole (μ, μ) tile."""
+        their final layouts (V at ``P(None,'x','y')``), so no rank holds a whole (μ, μ) tile.
+
+        On accelerators when holding both ``B`` and ``V`` on device would exceed live
+        room (``2*QM + F + M > budget``), automatically runs the 1-q ``QHostSpill``
+        streaming path so device HBM holds only ``1*M`` of ``B_q`` and ``1*M`` of ``V_q``
+        while host RAM stays bounded at ``1*QM`` via progressive ``release_q_slice``.
+        """
         from common.collectives import device_put_process_local, device_put_process_local_cached
+        from common.gpu_utils import shared_device_room
+        from runtime.aot_memory import agreed_chunk
         t0 = time.perf_counter()
         st, mesh, Q = self.store, self.mesh, self.store.Q
         keep = np.asarray(keep, dtype=np.int32)
         if keep.ndim != 2 or keep.shape[0] != Q:
             raise ValueError(f"ZetaG.contract_v: keep must be (Q={Q}, n) slots; got {keep.shape}.")
         rep = NamedSharding(mesh, P())
+        v_np = None
         if with_v:
             v_np = np.asarray(v_table, dtype=np.complex128)
             pad_g = int(st.g_axis.carrier) - int(v_np.shape[1])
             if pad_g > 0:
                 v_np = np.pad(v_np, ((0, 0), (0, pad_g)))
-            v = device_put_process_local(np.ascontiguousarray(v_np), rep)
-        else:
-            v = None
-        ngk = device_put_process_local_cached(np.ascontiguousarray(self.ngk_per_q, dtype=np.int32), rep)
-        sl = device_put_process_local_cached(np.ascontiguousarray(keep, dtype=np.int32), rep)
         t0_dev = device_put_process_local_cached(np.int32(0), rep)
         mu = int(st.mu_pad)
+        n_keep = int(keep.shape[1])
         carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
-                 _shape(mesh, P(None, _XY, None), (Q, mu, int(sl.shape[1]))))
+                 _shape(mesh, P(None, _XY, None), (Q, mu, n_keep)))
         direct_face = getattr(st, '_read_layout', 'q') == 'face'
-        from common.gpu_utils import shared_device_room
         need_zt = zeta_io is not None
         live_room = int(shared_device_room("isdf zeta face apply"))
+        _, _, tile_shape, read_peak = _read_programs(st)
+        is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh.local_devices)
+        one_q_m = (mu * mu * 16) // _mesh_size(mesh)
+        qm_bytes = Q * one_q_m
+        agreed_live_room = int(agreed_chunk(live_room))
+        resident_need = qm_bytes + one_q_m + _local_bytes(tile_shape)
+        use_1q_host_v = (
+            bool(with_v)
+            and Q > 1
+            and (bool(_force_1q_host_v) or (is_accel and resident_need > agreed_live_room))
+        )
+        if use_1q_host_v:
+            return self._contract_v_face_1q_host(
+                v_np=v_np, keep=keep, zeta_io=zeta_io,
+                consume_fit_factor=consume_fit_factor,
+                carry=carry, direct_face=direct_face,
+                need_zt=need_zt, t0=t0,
+                qm_bytes=qm_bytes, resident_need=resident_need,
+                agreed_live_room=agreed_live_room)
+
+        v = device_put_process_local(np.ascontiguousarray(v_np), rep) if with_v else None
+        ngk = device_put_process_local_cached(np.ascontiguousarray(self.ngk_per_q, dtype=np.int32), rep)
+        sl = device_put_process_local_cached(np.ascontiguousarray(keep, dtype=np.int32), rep)
         pre_room = getattr(self, '_precompiled_face_step_room', None)
         step_room = pre_room if (pre_room is not None and live_room >= pre_room) else live_room
         step_fn = _face_step_kernel(
             mesh, Q, st.g_tile, bool(with_v),
             inverse=(self.solver_kind == 'inverse'),
             direct_face=direct_face, need_zt=need_zt, room_hint=step_room)
-        _, _, tile_shape, read_peak = _read_programs(st)
         # Launch fused step and tail compiles concurrently on helper threads while
         # compiling zeros synchronously on the main thread.
         _compile_phase(step_fn, self.factor, tile_shape, v, ngk, sl, t0_dev, *carry, ahead=True)
@@ -1743,7 +2082,127 @@ class ZetaG:
         log.debug(self.receipt, extra=record("isdf.mubatch_v", text=self.receipt.strip()))
         return V
 
-    def _write_tile(self, zeta_io, zt, g0, *, program=None):
+    def _contract_v_face_1q_host(
+        self, *, v_np, keep, zeta_io, consume_fit_factor: bool,
+        carry, direct_face: bool, need_zt: bool, t0: float,
+        qm_bytes: int, resident_need: int, agreed_live_room: int,
+    ):
+        """1-q ``QHostSpill`` face finalize: keeps ``B`` and ``V`` from coexisting on GPU."""
+        from common.collectives import (
+            allocate_q_host_spill,
+            device_put_process_local,
+            device_put_process_local_cached,
+            release_q_slice,
+            restore_q_host_spill,
+            slice_host_spill,
+            spill_to_q_host,
+            write_q_host_slice,
+        )
+        from common.gpu_utils import shared_device_room
+        from common.progress import LoopProgress
+
+        st, mesh, Q = self.store, self.mesh, self.store.Q
+        mu = int(st.mu_pad)
+        n_keep = int(keep.shape[1])
+        rep = NamedSharding(mesh, P())
+        face_sh = NamedSharding(mesh, P(None, 'x', 'y'))
+        t0_dev = device_put_process_local_cached(np.int32(0), rep)
+        log.info(
+            f"  [ISDF 1-q V_q] spilling fit factor ({qm_bytes / 1e9:.2f} GB/rank) to "
+            f"QHostSpill for Q={Q} 1-q passes (resident need {resident_need / 1e9:.2f} GB "
+            f"> room {agreed_live_room / 1e9:.2f} GB)"
+        )
+        B_host = spill_to_q_host(self.factor, delete=bool(consume_fit_factor))
+        if consume_fit_factor:
+            self.release_fit_factor()
+        V_host = allocate_q_host_spill((Q, mu, mu), jnp.complex128, face_sh)
+
+        live_room_1q = int(shared_device_room("isdf zeta face apply 1q"))
+        step_fn_1q = _face_step_kernel(
+            mesh, 1, st.g_tile, True,
+            inverse=(self.solver_kind == 'inverse'),
+            direct_face=direct_face, need_zt=need_zt, room_hint=live_room_1q)
+        _, _, tile_shape_1q, read_peak_1q = _read_programs(st, single_q=True)
+        S_sds = jax.ShapeDtypeStruct
+        B_1q_abs = _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
+        v_1q_abs = S_sds((1, int(st.g_axis.carrier)), jnp.complex128, sharding=rep)
+        ngk_1q_abs = S_sds((1,), jnp.int32, sharding=rep)
+        sl_1q_abs = S_sds((1, n_keep), jnp.int32, sharding=rep)
+        carry_1q = (_shape(mesh, P(None, 'x', 'y'), (1, mu, mu)),
+                    _shape(mesh, P(None, _XY, None), (1, mu, n_keep)))
+        zeros_1q = _zero_program(carry_1q)
+        e_step_1q, outputs_1q = _compile_phase(
+            step_fn_1q, B_1q_abs, tile_shape_1q, v_1q_abs, ngk_1q_abs, sl_1q_abs,
+            t0_dev, *carry_1q)
+        writer_1q = _write_program(self, outputs_1q[2], q_owned=False) if need_zt else None
+        peak_1q = _single_pass_peak(
+            _local_bytes(tile_shape_1q), read_peak_1q, _new_bytes(e_step_1q), 0,
+            writer_1q, zeta_io)
+        _admit_finalize(
+            mesh, carry_1q, max(peak_1q, _new_bytes(zeros_1q) - _local_bytes(carry_1q)),
+            f"zeta face 1-q host finalize G tile {st.g_tile}")
+
+        _vprog = LoopProgress(
+            Q * st.n_Gt, title="Coulomb matrix elements <zeta|V_q|zeta> (1-q host-staged)",
+            item_name="q-G-tile", max_updates=min(Q * st.n_Gt, 10)).start()
+        S_rows = []
+        try:
+            for q in range(Q):
+                B_q = slice_host_spill(B_host, q, q + 1)
+                v_q = device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
+                ngk_q = device_put_process_local_cached(
+                    np.ascontiguousarray(self.ngk_per_q[q:q + 1], dtype=np.int32), rep)
+                sl_q = device_put_process_local_cached(
+                    np.ascontiguousarray(keep[q:q + 1], dtype=np.int32), rep)
+                V_q, S_q = zeros_1q()
+                nxt = st.read_tile(0, q_idx=q)
+                for t in range(st.n_Gt):
+                    Zt_q = nxt
+                    t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
+                    res = e_step_1q(B_q, Zt_q, v_q, ngk_q, sl_q, t_dev, V_q, S_q)
+                    del Zt_q
+                    if need_zt:
+                        V_q, S_q, zt_q = res
+                        self._write_tile(
+                            zeta_io, zt_q, t * st.g_tile,
+                            program=writer_1q[0], q_offset=q)
+                        if st.placement == 'disk':
+                            zeta_io.sync_writes()
+                        del zt_q
+                    else:
+                        V_q, S_q = res
+                    del res
+                    _vprog.step()
+                    nxt = st.read_tile(t + 1, q_idx=q) if t + 1 < st.n_Gt else None
+                jax.block_until_ready((V_q, S_q))
+                write_q_host_slice(V_host, q, V_q, delete=True)
+                del V_q
+                B_q.delete()
+                del B_q, v_q
+                release_q_slice(B_host, q, q + 1)
+                S_rows.append(S_q)
+            _vprog.finish()
+            V = restore_q_host_spill(V_host, consume=True)
+        except BaseException:
+            release_q_slice(B_host, 0, Q)
+            release_q_slice(V_host, 0, Q)
+            raise
+
+        S = _concat_q_mush(mesh, Q)(tuple(S_rows))
+        del S_rows
+        tail, _ = _tail_plan([self], [carry[0]], [carry[1]], q_owned=False)
+        V = tail[0](V) if tail[0] is not None else V
+        S = tail[1](S) if tail[1] is not None else S
+        self.shell, self.shell_slots = S, keep
+        where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face, "
+                 f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")
+        peak = (jax.local_devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0)
+        self.receipt = (f"  μ-batch V_q: {where}; zeta file {'written' if zeta_io is not None else 'not written'}; "
+                        f"device peak so far {peak / 1e9:.2f} GB")
+        log.debug(self.receipt, extra=record("isdf.mubatch_v", text=self.receipt.strip()))
+        return V
+
+    def _write_tile(self, zeta_io, zt, g0, *, program=None, q_offset: int = 0):
         """One masked ζ tile into ``zeta_q_G`` (canonical μ order, clipped)."""
         if program is not None:
             zt = program(zt)
@@ -1751,7 +2210,7 @@ class ZetaG:
             zt = _to_mu_owner(self.mesh, self.store.Q, 'mu')(zt)
             if self.mu_basis is not None:
                 zt = self.mu_basis.unpack_axis(zt, 1)
-        zeta_io.write_slab('zeta_q_G', zt, offset=(0, 0, int(g0)))
+        zeta_io.write_slab('zeta_q_G', zt, offset=(int(q_offset), 0, int(g0)))
 
     def head_columns(self, sel):
         """Positions in :attr:`shell` of the stored-sphere slots ``sel (Q, j)``."""

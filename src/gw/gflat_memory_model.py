@@ -112,7 +112,7 @@ _ZSTORE_HOST_FRAC = 0.8
 class MuBatchPlan:
     """Resolved μ-batch fit plan: every size comes from the one budget."""
     route: str                 # 'cache' (flat r blocks) | 'planes'
-    source: str                # 'cache' | 'resident' | 'host'
+    source: str                # 'cache' | 'resident' | 'host' | 'host_passes' | 'device_passes'
     band_chunk: int            # ψ band chunk (cache build / plane regeneration)
     k_chunk: int               # parents regenerated per step (plane route)
     b: int                     # μ batch (multiple of P)
@@ -145,12 +145,20 @@ class MuBatchPlan:
     c_out: int = 0                  # owner plane stage of the planned batch:
     n_blk: int = 1                  # c_out rows at a time, n_blk plane blocks
     plane_tile_bytes: float = 0.0   # fixed-tile working-set ceiling for row chunking
+    psi_host_bytes: float = 0.0     # host-resident ψ(G) per rank (Tier 2 / Tier 3 host_passes)
+    n_r_passes: int = 1             # outer right-window passes (1 for Tiers 1-2, >=2 for Tier 3)
+    r_pass_bands: int = 0           # logical bands per right-window slab in Tier 3 (0 for Tiers 1-2)
 
     def format(self) -> str:
         gt = max(self.green_tile_bytes, 1.0)
+        tier_str = (
+            f"source {self.source}"
+            if self.n_r_passes <= 1 else
+            f"source {self.source}, {self.n_r_passes} passes x {self.r_pass_bands} bands"
+        )
         lines = [
             "  ISDF μ-batch plan (one budget; docs/architecture/zeta_fit_mubatch.md)",
-            f"    fit route     = {self.route} (source {self.source}, "
+            f"    fit route     = {self.route} ({tier_str}, "
             f"band chunk {self.band_chunk}, k chunk {self.k_chunk})",
             f"    μ batch       = {self.b}  (whole orbits per owner, at least "
             f"{self.min_c} each; {self.n_batch} batches, "
@@ -166,6 +174,13 @@ class MuBatchPlan:
             f"    Z store       = {self.placement} ({self.store_bytes / 1e9:.1f} GB/rank; "
             f"host share {self.host_budget_bytes / 1e9:.1f} GB/rank from MemAvailable), "
             f"G-vector tile {self.g_tile}, q-local finalize",
+        ]
+        if self.psi_host_bytes > 0.0:
+            lines.append(
+                f"    host ψ(G)     = {self.psi_host_bytes / 1e9:.2f} GB/rank "
+                f"({self.source}, {self.n_r_passes} pass(es))"
+            )
+        lines.extend([
             f"    G_tile unit   = {gt / 1e9:.3f} GB/dev (nk·ns²·μ²·16/P); "
             f"feasibility ceiling 4·G_tile = {4 * gt / 1e9:.2f}",
             f"    minimum cfg   = {self.min_config_bytes / 1e9:.2f} GB/dev "
@@ -176,7 +191,7 @@ class MuBatchPlan:
             f"    HWM estimate  = {self.hwm_bytes / 1e9:.2f} GB/dev "
             f"({self.hwm_bytes / gt:.2f} G_tile)",
             "    terms (GB/dev, G_tile):",
-        ]
+        ])
         for k, v in sorted(self.breakdown.items(), key=lambda kv: -kv[1]):
             lines.append(f"      {k:.<22s} {v / 1e9:>8.3f}  {v / gt:>6.2f}")
         lines.append("    whole-fit volumes (GB/rank): " + ", ".join(
@@ -200,9 +215,15 @@ def log_mubatch_plan(plan: "MuBatchPlan", *, summary: bool = False,
     else:
         n_batch = int(plan.n_batch)
         suffix = f" ({fit})" if fit else ""
+        src_note = (
+            "" if plan.source == "resident" else
+            f", ψ(G) {plan.source}" + (
+                f" ({plan.n_r_passes} passes)" if plan.n_r_passes > 1 else ""
+            )
+        )
         log.info(f"{n_batch} mu batch{'es' if n_batch != 1 else ''} of {int(plan.b)} "
                  f"centroids, Z store on the {plan.placement} "
-                 f"({plan.store_bytes / 1e9:.3f} GB/rank); owner planes "
+                 f"({plan.store_bytes / 1e9:.3f} GB/rank){src_note}; owner planes "
                  f"{plan.c_out} rows x {plan.n_blk} block(s); analytic proposal "
                  f"estimate {plan.hwm_bytes / 1e9:.2f} GB per device",
                  extra=block("memory", label="zeta fit" + suffix))
@@ -210,6 +231,10 @@ def log_mubatch_plan(plan: "MuBatchPlan", *, summary: bool = False,
         if psi:
             log.info(f"{psi / 1e9:.2f} GB per device (conj psi(G) slice)",
                      extra=block("memory", label="resident psi" + suffix))
+        if plan.psi_host_bytes > 0.0:
+            log.info(f"{plan.psi_host_bytes / 1e9:.2f} GB/rank "
+                     f"(host psi(G) stream, {plan.n_r_passes} pass(es))",
+                     extra=block("memory", label="host psi" + suffix))
 
 
 def route_g_load_band_chunk(
@@ -244,39 +269,28 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
                       psi_face_bytes: float = 0.0, n_vertex: int = 1,
                       n_parent: int | None = None, orbit_width: int = 1,
                       factor_on_face: bool = False,
-                      equal_windows: bool = False) -> MuBatchPlan:
-    """Size the route-G μ-batch fit (docs/architecture/zeta_fit_mubatch.md).
+                      equal_windows: bool = False,
+                      fit_nb_left: int | None = None,
+                      host_budget_bytes: float | None = None,
+                      backend: str | None = None,
+                      force_source: str | None = None) -> MuBatchPlan:
+    """Size the route-G μ-batch fit with automatic 3-tier ψ(G) streaming.
 
-    ``factor_on_face``: the family's factor is applied on the face (the charge
-    channel's B, ζ = B(BᴴZ), ``isdf.zeta_mubatch._FACE_KINDS``), so a rank holds
-    ``16·Q·μ²/P`` of it; otherwise each q owner holds its whole tile (the current
-    channels' pivoted LU), ``16·⌈Q/P⌉·μ²``.
+    Selects among three tiers deterministically from rank-agreed budgets:
+      * **Tier 1** (``source='resident'``): ``ψ(G)`` stays on device when the
+        minimum resident configuration fits within ``0.85 * target`` and
+        ``fits == True`` (bit-for-bit identical to the legacy resident path).
+      * **Tier 2** (``source='host'``, GPU only): ``ψ(G)`` resides on host
+        NumPy tiles and streams band chunks via ``io_callback`` (``<= TILE_BYTES/2``
+        on GPU) whenever Tier 1 exceeds GPU headroom and ``PsiG <= 0.85 * host_budget``.
+      * **Tier 3** (``source='host_passes'`` on GPU, ``source='device_passes'`` on CPU):
+        partitions the right band window into ``M >= 2`` disjoint passes so
+        ``psi_L + psi_R_slab + ZStore`` stays strictly inside host/CPU RAM with
+        a single ``WFN.h5`` read.
 
-    Per rank: conj ψ(G) on its G slice (full zone), the owner's pair
-    projectors D̃ (formed and sent one parent chunk at a time, ``p_chunk``),
-    and on the owner one plane group of ``D(k, μ, r)`` for its ``c = b/P``
-    centroids.
-    ``n_vertex`` channels (the three bispinor currents) share every stage but
-    the k-convolution and the accumulate, so their Z rows, ζ-cylinder
-    accumulators, factors and stores are priced ``n_vertex`` times.  The
-    batch ``b`` fills the budget at one plane per group; the parent chunk
-    and the plane-group width ``n_pg`` are the most units whose bytes fit
-    the fixed tile (``runtime.tiles``): a parent's X_B rows, and a plane's
-    share of the owner plane stage for one row.  No timing
-    model chooses a shape.  ψ(G), X_B and the pair projectors are priced over the
-    ``n_parent`` raw parents the kernel holds (default the full zone).
-    Every owner holds whole centroid orbits
-    (:func:`isdf.zeta_mubatch.owner_orbit_batches`), so ``orbit_width``, the
-    widest orbit the packing keeps together
-    (:func:`gw.centroid_k_unfold.widest_unfold_orbit`), is the smallest owner
-    bin: ``b ≥ P·c_orb``.  The
-    smallest configuration is ``b = P·c_orb`` with one plane per group and
-    per block; the planned batch keeps the whole plane axis in one block when
-    it fits, else its owner plane stage streams rows and plane blocks
-    (:func:`_plane_stage`, the rule :func:`route_g_plane_chunk` applies in
-    the fit).  The HWM is that configuration's working set; over the target,
-    one warning line is printed here, before anything is compiled, and the
-    plan runs.
+    On CPU (``backend == 'cpu'``), ``ZStore``'s host budget is capped by
+    ``max(0.0, target - hwm_without_store)`` so host-placed ``ZStore`` never
+    over-commits shared CPU RAM alongside the active JAX working set.
     """
     from runtime.padding import mesh_divisor
     P_ = int(mesh_divisor(mesh_xy))
@@ -293,115 +307,289 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     Q_pad = math.ceil(Q / P_) * P_
     Q_loc = Q_pad // P_
     Gp = math.ceil(int(psi_ngkmax) / P_)
-    nb = padded_axis(int(fit_nb), P_, name="route-G fit bands").carrier
+    nb_logical = max(1, int(fit_nb))
+    nb = padded_axis(nb_logical, P_, name="route-G fit bands").carrier
     budget = target = float(budget_gb) * 1e9
     n_v = int(n_vertex)
     n_lr = 1 if equal_windows else 2
-    base = {
+
+    if force_source is not None and force_source not in (
+        'resident', 'host', 'host_passes', 'device_passes'
+    ):
+        raise ValueError(
+            f"plan_zeta_route_g: invalid force_source={force_source!r}; "
+            "expected 'resident', 'host', 'host_passes', or 'device_passes'")
+
+    if backend is None:
+        try:
+            import jax
+            if hasattr(mesh_xy, "local_devices") and mesh_xy.local_devices:
+                eff_backend = str(
+                    getattr(mesh_xy.local_devices[0], "platform", "")
+                    or jax.default_backend()
+                )
+            else:
+                eff_backend = str(jax.default_backend())
+        except Exception:
+            eff_backend = "cpu"
+    else:
+        eff_backend = str(backend)
+    is_cpu = eff_backend.strip().lower() == "cpu"
+
+    if host_budget_bytes is not None:
+        raw_host_budget = max(0.0, float(host_budget_bytes))
+    else:
+        from common.gpu_utils import host_bytes_per_process
+        raw_host_budget = float(host_bytes_per_process(_ZSTORE_HOST_FRAC))
+
+    base_core = {
         "C factor": n_v * (_c128(Q, mu, mu, shard=P_) if factor_on_face else _c128(Q_loc, mu, mu)),
         "centroid faces": float(psi_face_bytes),
-        "conj ψ(G) slice": _c128(n_p, nb, ns, Gp),
         "sphere tables": 12.0 * nk * Gp + 4.0 * nk * n_col * n_s + 8.0 * Q * N_G,
     }
-    base_total = sum(base.values())
+    base_total = sum(base_core.values())
+    psi_bytes = _c128(n_p, nb, ns, Gp)
 
     r_zeta = (3.0 * N_G / (4.0 * math.pi)) ** (1.0 / 3.0)
     n_zc = min(ps, math.ceil(1.3 * math.pi * r_zeta * r_zeta))
     n_za = min(n_a, math.ceil(2 * r_zeta) + 1)
 
-    def stages(b, n_pg, c_out=None, n_blk=1):
-        """The batch's live sets per stage; the working set is their max."""
-        c, r_pl = b // P_, n_pg * ps
-        co = c if c_out is None else int(c_out)
-        n_ap = math.ceil(math.ceil(n_a / n_pg) / int(n_blk)) * n_pg   # planes per block
-        rows = {"Z rows (+1 lookahead)": 2 * n_v * _c128(Q, c, N_G)}
-        d_g = n_lr * _c128(n_p, ns, b, ns, Gp)               # D~ L(+R), one copy
-        n_pc = p_chunk(b)
-        return [
-            dict(rows, **{"pair projectors (owner)": d_g if n_pc < n_p else 0.0,
-                          "parent chunk in flight": in_flight(n_pc, b)}),
-            dict(rows, **{"pair projectors (owner)": d_g,
-                          "D cylinder (plane block)": _c128(nk, n_ap, ns, n_lr * co, ns, n_col)
-                          + _c128(ns, n_lr * co, ns, n_col, n_s)}),
-            dict(rows, **{"D cylinder (plane block)": _c128(nk, n_ap, ns, n_lr * co, ns, n_col),
-                          "pair projectors (owner)": d_g if co < c or n_blk > 1 else 0.0,
-                          "plane group": 2 * _c128(nk, n_pg, ns, n_lr * co, ns, ps),
-                          "k-conv + Z": 9 * _c128(nk, co, r_pl) + 3 * n_v * _c128(Q, co, r_pl),
-                          "ζ cylinder accumulator": n_v * _c128(Q, co, n_zc, n_za)}),
-        ]
-
-    def in_flight(n_pc, b):
-        """Stage-0 chunk of ``n_pc`` raw parents in flight (strictly monotone in ``b``).
-
-        Resident ``psi_bar`` is already priced in ``psi_bytes`` and sliced zero-copy
-        (``sl(psi_bar)``), so only band-chunked ``X_B``, phases, and ``D~`` are live.
-        """
-        xb_per_band = max(1.0, _c128(n_pc, 1, ns, b))
-        xb_bytes = min(_c128(n_pc, nb, ns, b), max(xb_per_band, float(TILE_BYTES // 8)))
-        x_c = 3 * xb_bytes + _c128(n_pc, Gp, b)
-        d_c = n_lr * _c128(n_pc, ns, b, ns, Gp)
-        return max(x_c + d_c, 2 * d_c)
-
-    def p_chunk(b):
-        """Raw parents per stage-0 chunk: the most whose X_B rows fit one tile
-        (runtime.tiles), balanced over the parents."""
-        return _balanced(n_p, tile_units(_c128(1, nb, ns, b), n_p))
-
-    def ws(b, n_pg, c_out=None, n_blk=1):
-        return max(stages(b, n_pg, c_out, n_blk), key=lambda d: sum(d.values()))
-
-    psi_bytes = base.pop("conj ψ(G) slice")
-    base_total = sum(base.values())
-    avail = max(0.0, target - base_total - psi_bytes)
-
-    def working_set(b_src, n_pg_, c_out, n_blk):
-        return base_total + psi_bytes + sum(ws(b_src, n_pg_, c_out, n_blk).values())
-
-    green = _c128(nk, ns * ns, mu, mu, shard=P_)
-    need_min = working_set(b_min, 1, 1, n_a)
-    b_top = math.ceil(mu / P_) * P_
-    # Decouple Stage-0 source batch b (sized against Stage 0 + Z rows) from
-    # Stage-1 plane chunk c_out (sized independently below), never splitting
-    # orbits (b >= b_min = P*c_orb).
-    src_cap = min(0.45 * avail, 24.0 * float(TILE_BYTES))
-    fits_src = lambda c: sum(stages(P_ * c, 1, 1, 1)[0].values()) <= src_cap
-    b = b_min
-    if fits_src(c_orb):
-        lo, hi = c_orb, b_top // P_
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            lo, hi = (mid, hi) if fits_src(mid) else (lo, mid - 1)
-        b = P_ * lo
-        b = max(b_min, math.ceil(math.ceil(mu / math.ceil(mu / b)) / P_) * P_)
-    plane = stages(b, 1, 1, 1)[2]
-    n_pg = _balanced(n_a, tile_units(plane["plane group"] + plane["k-conv + Z"], n_a))
-    plane_tile_bytes = base_total + psi_bytes + min(0.45 * avail, 16.0 * float(TILE_BYTES))
-    c_out, n_blk, fits = _plane_stage(working_set, target, c_plan=b // P_, c_src=b // P_,
-                                      n_pg=n_pg, n_planes=n_a, n_ranks=P_,
-                                      plane_tile_bytes=plane_tile_bytes)
-    base["conj ψ(G) slice (resident)"] = psi_bytes
-    t_a2a_floor = mu * n_lr * _c128(n_p, ns, 1, ns, Gp) / comm_model.BETA_BPS
-    n_batch = math.ceil(mu / b)
-    n_pc = p_chunk(b)
-    n_ch0 = -(-n_p // n_pc)
     per_g = 6.0 * _c128(Q_pad, mu, 1, shard=P_)
     g_cap = min(0.20 * target, 8.0 * float(TILE_BYTES))
     g_tile = int(max(P_, (g_cap // max(per_g, 1.0)) // P_ * P_))
     g_tile = min(g_tile, math.ceil(N_G / P_) * P_)
     n_Gt = math.ceil(N_G / g_tile)
-    from common.gpu_utils import host_bytes_per_process
-    host_budget = host_bytes_per_process(_ZSTORE_HOST_FRAC)
+
+    def _size_tier(tier_source: str, *, dev_psi_bytes: float, nb_stage0: int):
+        streaming_host = tier_source in ('host', 'host_passes')
+
+        def in_flight(n_pc, b_val):
+            xb_per_band = max(1.0, _c128(n_pc, 1, ns, b_val))
+            xb_bytes = min(_c128(n_pc, nb_stage0, ns, b_val),
+                           max(xb_per_band, float(TILE_BYTES // 8)))
+            if streaming_host:
+                psi_per_band = max(1.0, _c128(n_pc, 1, ns, Gp))
+                psi_chunk_bytes = min(
+                    _c128(n_pc, nb_stage0, ns, Gp),
+                    max(psi_per_band, float(TILE_BYTES // 4)))
+                x_c = 3 * xb_bytes + 2.0 * psi_chunk_bytes + _c128(n_pc, Gp, b_val)
+            else:
+                x_c = 3 * xb_bytes + _c128(n_pc, Gp, b_val)
+            d_c = n_lr * _c128(n_pc, ns, b_val, ns, Gp)
+            return max(x_c + d_c, 2 * d_c)
+
+        def p_chunk(b_val):
+            fit_p = tile_units(_c128(1, nb_stage0, ns, b_val), n_p)
+            if streaming_host:
+                fit_p = min(fit_p, tile_units(_c128(1, 1, ns, Gp), n_p))
+            return _balanced(n_p, fit_p)
+
+        def stages(b_val, n_pg, c_out=None, n_blk=1):
+            c, r_pl = b_val // P_, n_pg * ps
+            co = c if c_out is None else int(c_out)
+            n_ap = math.ceil(math.ceil(n_a / n_pg) / int(n_blk)) * n_pg
+            rows = {"Z rows (+1 lookahead)": 2 * n_v * _c128(Q, c, N_G)}
+            d_g = n_lr * _c128(n_p, ns, b_val, ns, Gp)
+            n_pc = p_chunk(b_val)
+            return [
+                dict(rows, **{"pair projectors (owner)": d_g if n_pc < n_p else 0.0,
+                              "parent chunk in flight": in_flight(n_pc, b_val)}),
+                dict(rows, **{"pair projectors (owner)": d_g,
+                              "D cylinder (plane block)": _c128(nk, n_ap, ns, n_lr * co, ns, n_col)
+                              + _c128(ns, n_lr * co, ns, n_col, n_s)}),
+                dict(rows, **{"D cylinder (plane block)": _c128(nk, n_ap, ns, n_lr * co, ns, n_col),
+                              "pair projectors (owner)": d_g if co < c or n_blk > 1 else 0.0,
+                              "plane group": 2 * _c128(nk, n_pg, ns, n_lr * co, ns, ps),
+                              "k-conv + Z": 9 * _c128(nk, co, r_pl) + 3 * n_v * _c128(Q, co, r_pl),
+                              "ζ cylinder accumulator": n_v * _c128(Q, co, n_zc, n_za)}),
+            ]
+
+        def ws(b_val, n_pg, c_out=None, n_blk=1):
+            return max(stages(b_val, n_pg, c_out, n_blk), key=lambda d: sum(d.values()))
+
+        avail = max(0.0, target - base_total - dev_psi_bytes)
+
+        def working_set(b_src, n_pg_, c_out, n_blk):
+            return base_total + dev_psi_bytes + sum(ws(b_src, n_pg_, c_out, n_blk).values())
+
+        need_min = working_set(b_min, 1, 1, n_a)
+        b_top = math.ceil(mu / P_) * P_
+        src_cap = min(0.45 * avail, 24.0 * float(TILE_BYTES))
+        fits_src = lambda c: sum(stages(P_ * c, 1, 1, 1)[0].values()) <= src_cap
+        b_val = b_min
+        if fits_src(c_orb):
+            lo, hi = c_orb, b_top // P_
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                lo, hi = (mid, hi) if fits_src(mid) else (lo, mid - 1)
+            b_val = P_ * lo
+            b_val = max(b_min, math.ceil(math.ceil(mu / math.ceil(mu / b_val)) / P_) * P_)
+        plane = stages(b_val, 1, 1, 1)[2]
+        n_pg = _balanced(n_a, tile_units(plane["plane group"] + plane["k-conv + Z"], n_a))
+        plane_tile_bytes = base_total + dev_psi_bytes + min(0.45 * avail, 16.0 * float(TILE_BYTES))
+        c_out, n_blk, fits = _plane_stage(
+            working_set, target, c_plan=b_val // P_, c_src=b_val // P_,
+            n_pg=n_pg, n_planes=n_a, n_ranks=P_,
+            plane_tile_bytes=plane_tile_bytes)
+        n_batch = math.ceil(mu / b_val)
+        n_pc = p_chunk(b_val)
+        n_ch0 = -(-n_p // n_pc)
+        ws_sel = ws(b_val, n_pg, c_out, n_blk)
+        hwm_sel = base_total + dev_psi_bytes + sum(ws_sel.values())
+        return dict(
+            b=b_val, n_batch=n_batch, n_pg=n_pg, c_out=c_out, n_blk=n_blk,
+            fits=fits, need_min=need_min, plane_tile_bytes=plane_tile_bytes,
+            p_chunk=p_chunk, working_set=working_set, n_pc=n_pc, n_ch0=n_ch0,
+            ws=ws_sel, hwm=hwm_sel, dev_psi_bytes=dev_psi_bytes,
+        )
+
+    # Resolve left-window logical band count for Tier-3 partitioning.
+    if equal_windows:
+        nb_l_logical = nb_logical
+    elif fit_nb_left is not None:
+        nb_l_logical = max(1, min(int(fit_nb_left), nb_logical))
+    elif hasattr(meta, "b_id_3") and hasattr(meta, "b_id_0"):
+        nb_l_logical = max(1, min(int(meta.b_id_3) - int(meta.b_id_0), nb_logical))
+    else:
+        nb_l_logical = max(1, min(nb_logical, nb_logical // 4 or 1))
+    nb_l_car = padded_axis(nb_l_logical, P_, name="route-G left bands").carrier
+    nb_r_extra_logical = max(0, nb_logical - nb_l_logical)
+    psi_l_bytes = _c128(n_p, nb_l_car, ns, Gp)
+    psi_r_extra_bytes = _c128(n_p, nb_r_extra_logical, ns, Gp)
+    staging_reserve = min(float(TILE_BYTES), 0.10 * raw_host_budget)
+
+    # Tier 1 evaluation (exact legacy fast path).
+    t1 = _size_tier('resident', dev_psi_bytes=psi_bytes, nb_stage0=nb)
+    tier1_fits = bool(t1['fits'] and (t1['need_min'] <= 0.85 * target))
+
+    if force_source is not None:
+        selected_source = force_source
+    elif tier1_fits:
+        selected_source = 'resident'
+    elif (not is_cpu) and (psi_bytes <= 0.85 * raw_host_budget):
+        selected_source = 'host'
+    elif not is_cpu:
+        selected_source = 'host_passes'
+    else:
+        selected_source = 'device_passes'
+
+    n_r_passes = 1
+    r_pass_bands = 0
+    psi_host_bytes = 0.0
+    if selected_source == 'resident':
+        sel = t1
+    elif selected_source == 'host':
+        sel = _size_tier('host', dev_psi_bytes=0.0, nb_stage0=nb)
+        psi_host_bytes = float(psi_bytes)
+    elif selected_source == 'host_passes':
+        prelim = _size_tier('host_passes', dev_psi_bytes=0.0, nb_stage0=nb)
+        prelim_store, _ = zstore_layout(
+            Q, prelim['n_batch'] * prelim['b'], n_Gt * g_tile,
+            n_vertex=n_v, n_ranks=P_, host_budget_bytes=raw_host_budget)
+        if (prelim_store <= 0.50 * raw_host_budget
+                and (raw_host_budget - prelim_store - psi_l_bytes - staging_reserve)
+                > 0.10 * raw_host_budget):
+            zstore_reserve = prelim_store
+        else:
+            zstore_reserve = 0.0
+        if nb_r_extra_logical > 0:
+            slab_budget = max(0.0, raw_host_budget - zstore_reserve - psi_l_bytes - staging_reserve)
+            if slab_budget > 0.0:
+                n_r_passes = max(2, int(math.ceil(psi_r_extra_bytes / slab_budget)))
+            else:
+                per_b = max(1.0, _c128(n_p, 1, ns, Gp))
+                n_r_passes = max(2, int(math.ceil(
+                    nb_r_extra_logical / max(P_, int(max(0.25 * raw_host_budget, per_b) // per_b)))))
+            n_r_passes = min(n_r_passes, max(2, nb_r_extra_logical))
+            r_pass_bands = max(1, int(math.ceil(nb_r_extra_logical / n_r_passes)))
+            r_slab_car = padded_axis(r_pass_bands, P_, name="route-G Tier-3 right slab").carrier
+            psi_host_bytes = float(psi_l_bytes + _c128(n_p, r_slab_car, ns, Gp))
+            while (n_r_passes < nb_r_extra_logical
+                   and slab_budget > 0.0
+                   and (psi_host_bytes + zstore_reserve + staging_reserve) > raw_host_budget):
+                n_r_passes += 1
+                r_pass_bands = max(1, int(math.ceil(nb_r_extra_logical / n_r_passes)))
+                r_slab_car = padded_axis(r_pass_bands, P_, name="route-G Tier-3 right slab").carrier
+                psi_host_bytes = float(psi_l_bytes + _c128(n_p, r_slab_car, ns, Gp))
+        else:
+            # Symmetric L == R block decomposition (2 slabs held in off-diagonal passes).
+            avail_two = max(0.0, raw_host_budget - zstore_reserve - staging_reserve)
+            n_r_passes = max(2, int(math.ceil(2.0 * psi_bytes / max(avail_two, 1.0))))
+            n_r_passes = min(n_r_passes, max(2, nb_logical))
+            r_pass_bands = max(1, int(math.ceil(nb_logical / n_r_passes)))
+            r_slab_car = padded_axis(r_pass_bands, P_, name="route-G Tier-3 sym slab").carrier
+            psi_host_bytes = float(2.0 * _c128(n_p, r_slab_car, ns, Gp))
+        sel = _size_tier(
+            'host_passes', dev_psi_bytes=0.0,
+            nb_stage0=max(nb_l_car, r_slab_car))
+    else:
+        # CPU Tier 3 ('device_passes'): direct JAX CPU arrays, zero io_callback copy.
+        ws_l = _size_tier('device_passes', dev_psi_bytes=psi_l_bytes, nb_stage0=nb)['need_min']
+        if nb_r_extra_logical > 0:
+            cpu_slab_budget = max(0.0, 0.85 * target - ws_l)
+            if cpu_slab_budget > 0.0:
+                n_r_passes = max(2, int(math.ceil(psi_r_extra_bytes / cpu_slab_budget)))
+            else:
+                n_r_passes = max(2, int(math.ceil(psi_r_extra_bytes / max(0.25 * target, 1.0))))
+            n_r_passes = min(n_r_passes, max(2, nb_r_extra_logical))
+            r_pass_bands = max(1, int(math.ceil(nb_r_extra_logical / n_r_passes)))
+            r_slab_car = padded_axis(r_pass_bands, P_, name="route-G CPU Tier-3 right slab").carrier
+            dev_psi_pass = float(psi_l_bytes + _c128(n_p, r_slab_car, ns, Gp))
+        else:
+            ws_no_psi = _size_tier('device_passes', dev_psi_bytes=0.0, nb_stage0=nb)['need_min']
+            avail_two = max(0.0, 0.85 * target - ws_no_psi)
+            n_r_passes = max(2, int(math.ceil(2.0 * psi_bytes / max(avail_two, 1.0))))
+            n_r_passes = min(n_r_passes, max(2, nb_logical))
+            r_pass_bands = max(1, int(math.ceil(nb_logical / n_r_passes)))
+            r_slab_car = padded_axis(r_pass_bands, P_, name="route-G CPU Tier-3 sym slab").carrier
+            dev_psi_pass = float(2.0 * _c128(n_p, r_slab_car, ns, Gp))
+        sel = _size_tier(
+            'device_passes', dev_psi_bytes=dev_psi_pass,
+            nb_stage0=max(nb_l_car, r_slab_car))
+        psi_host_bytes = 0.0
+
+    b = sel['b']
+    n_batch = sel['n_batch']
+    n_pg = sel['n_pg']
+    c_out = sel['c_out']
+    n_blk = sel['n_blk']
+    fits = sel['fits']
+    n_pc = sel['n_pc']
+    n_ch0 = sel['n_ch0']
+    need_min = sel['need_min']
+    working_set = sel['working_set']
+    p_chunk = sel['p_chunk']
+    plane_tile_bytes = sel['plane_tile_bytes']
+
+    br = dict(base_core)
+    if selected_source == 'resident':
+        br["conj ψ(G) slice (resident)"] = psi_bytes
+    elif selected_source == 'device_passes':
+        br["conj ψ(G) slice (device_passes)"] = sel['dev_psi_bytes']
+    br.update(sel['ws'])
+    hwm = sum(br.values())
+
+    # ZStore host RAM budget:
+    # - On CPU, device RAM == host RAM: cap ZStore to remaining budget above hwm.
+    # - On GPU Tier 2/3, reserve psi_host_bytes + staging_reserve out of host RAM.
+    if is_cpu:
+        eff_host_budget = min(raw_host_budget, max(0.0, target - hwm))
+    elif selected_source in ('host', 'host_passes'):
+        eff_host_budget = max(0.0, raw_host_budget - psi_host_bytes - staging_reserve)
+    else:
+        eff_host_budget = raw_host_budget
+
     store, placement = zstore_layout(
         Q, n_batch * b, n_Gt * g_tile, n_vertex=n_v, n_ranks=P_,
-        host_budget_bytes=host_budget)
-    br = dict(base)
-    br.update(ws(b, n_pg, c_out, n_blk))
-    hwm = sum(br.values())
+        host_budget_bytes=eff_host_budget)
     if not fits:
         from lxkit import memory
         memory.admit(f"zeta mu-batch ({b // P_} centroids per owner, whole orbits of up "
                      f"to {c_orb}, {c_out} row(s) x {n_blk} plane block(s))",
                      memory.priced(hwm, "closed form"), target)
+
+    green = _c128(nk, ns * ns, mu, mu, shard=P_)
+    t_a2a_floor = mu * n_lr * _c128(n_p, ns, 1, ns, Gp) / comm_model.BETA_BPS
     store_total = n_v * Q * mu * N_G * 16.0
     transfer = {
         f"pair-projector all-to-all (floor {t_a2a_floor:.0f} s)":
@@ -411,20 +599,32 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             mu * _c128(n_p, nb, ns, 1),
         "Z store write": store_total / P_, "Z store read": store_total / P_,
     }
+    if selected_source == 'host':
+        transfer["psi(G) H2D stream"] = float(n_batch) * float(psi_bytes)
+    elif selected_source == 'host_passes':
+        if nb_r_extra_logical > 0:
+            stream_per_batch = float(n_r_passes) * float(psi_l_bytes) + float(psi_r_extra_bytes)
+        else:
+            stream_per_batch = float(n_r_passes) * float(psi_bytes)
+        transfer["psi(G) H2D stream"] = float(n_batch) * stream_per_batch
+
     load_bc = route_g_load_band_chunk(n_p, nb, ns, psi_ngkmax, P_)
     return MuBatchPlan(
         green_tile_bytes=float(green), min_config_bytes=float(need_min),
         collectives_per_batch=2 * n_ch0,
-        store_bytes=float(store), host_budget_bytes=float(host_budget),
+        store_bytes=float(store), host_budget_bytes=float(eff_host_budget),
         min_call_bytes=float(min(_c128(n_pc, nb, ns, b), n_lr * _c128(n_pc, ns, b, ns, Gp))),
         min_efficient_bytes=comm_model.min_efficient_payload(P_ - 1),
-        n_vertex=n_v, route='G', source='resident', band_chunk=int(load_bc), k_chunk=int(nk),
+        n_vertex=n_v, route='G', source=selected_source, band_chunk=int(load_bc), k_chunk=int(nk),
         working_set=working_set, p_chunk=p_chunk, min_c=int(c_orb), c_out=int(c_out), n_blk=int(n_blk),
         plane_tile_bytes=float(plane_tile_bytes),
         b=int(b), n_batch=int(n_batch), r_sub=int(n_pg), row_chunk=0, n_planes=int(n_a),
         g_tile=int(g_tile), placement=placement,
         hwm_bytes=float(hwm), budget_bytes=float(budget),
-        target_bytes=float(target), breakdown=br, transfer=transfer)
+        target_bytes=float(target), breakdown=br, transfer=transfer,
+        psi_host_bytes=float(psi_host_bytes),
+        n_r_passes=int(n_r_passes),
+        r_pass_bands=int(r_pass_bands))
 
 
 def _balanced(n: int, fit: int) -> int:

@@ -931,7 +931,8 @@ class ParentPsiG(NamedTuple):
                      ``ngk_c/P`` G-slot slice per rank (``placement='device'``);
                      else ``None``.
     ``host_tile``    this process's ``(n_k, nb_c, ns, ngk_c/P)`` slice of the
-                     same array on host (``placement='host'``); else ``None``.
+                     same array on host when ``len(host_tiles) == 1``
+                     (``placement='host'``); else ``None``.
     ``sphere_index`` ``(n_k, ngk_c)`` int32, replicated: the flat FFT-box cell
                      of every G slot, ``n_rtot + g`` on a pad slot — THE one
                      table (:func:`common.gvec_fft_box.build_sphere_box_index`).
@@ -949,6 +950,12 @@ class ParentPsiG(NamedTuple):
                      reshard); ``None`` without centroids.
     ``extra_faces``  tuple of ``(psi_y, psi_x)`` pairs for any
                      ``extra_centroid_families`` sampled in the same WFN pass.
+    ``host_tiles``   ``{(x, y): np.ndarray}`` mapping each locally addressable
+                     mesh coordinate to its ``(n_k, nb_c, ns, ngk_c/P)`` host
+                     tile (``placement='host'``); else ``None``.
+    ``conjugated``   ``True`` if host tiles already store ``conj(ψ(G))``.
+    ``global_ngk_c`` global padded G-slot extent ``ngk_c`` (0 if inferred from
+                     ``psi_G`` or ``sphere_index``).
     """
     psi_G: "jax.Array | None"
     host_tile: "np.ndarray | None"
@@ -957,6 +964,50 @@ class ParentPsiG(NamedTuple):
     band_range: tuple
     faces: "tuple | None"
     extra_faces: tuple = ()
+    host_tiles: "dict | None" = None
+    conjugated: bool = False
+    global_ngk_c: int = 0
+
+    def global_shape(self, mesh_xy: Mesh | None = None) -> tuple[int, int, int, int]:
+        """Return global ``(n_k, nb_c, ns, ngk_c)`` shape for device or host stores."""
+        if self.psi_G is not None:
+            return tuple(int(v) for v in self.psi_G.shape)
+        tile = None
+        if self.host_tiles:
+            tile = next(iter(self.host_tiles.values()))
+        elif self.host_tile is not None:
+            tile = self.host_tile
+        if tile is None:
+            raise ValueError("ParentPsiG has neither device psi_G nor host tiles")
+        nk, nb_c, ns, ngk_l = (int(v) for v in tile.shape)
+        if int(self.global_ngk_c) > 0:
+            ngk_c = int(self.global_ngk_c)
+        elif self.sphere_index is not None:
+            ngk_c = int(self.sphere_index.shape[-1])
+        elif mesh_xy is not None:
+            ngk_c = ngk_l * int(mesh_xy.size)
+        else:
+            ngk_c = ngk_l * max(1, len(self.host_tiles) if self.host_tiles else 1)
+        return (nk, nb_c, ns, ngk_c)
+
+    def local_host_tiles(self, mesh_xy: Mesh) -> dict:
+        """Return ``{(x, y): tile}`` for every locally addressable device in ``mesh_xy``."""
+        if self.host_tiles is not None:
+            return self.host_tiles
+        if self.host_tile is not None:
+            coords = _mesh_device_coords(mesh_xy)
+            if len(coords) != 1:
+                raise ValueError(
+                    "ParentPsiG.local_host_tiles: single host_tile cannot serve "
+                    f"{len(coords)} local devices; use host_tiles.")
+            xy = next(iter(coords.values()))
+            return {xy: self.host_tile}
+        raise ValueError("ParentPsiG holds no host tiles")
+
+    def release(self) -> None:
+        """Release host tile buffers held by this ParentPsiG immediately."""
+        if isinstance(self.host_tiles, dict):
+            self.host_tiles.clear()
 
 
 def _pad_sphere_index(sphere_index: np.ndarray, width: int, n_rtot: int) -> np.ndarray:
@@ -1152,7 +1203,9 @@ def load_parent_psi_G(
     centroid_lattice=None,
     extra_centroid_families=(),
     on_chunk=None,
+    on_g_chunk=None,
     placement: str = "device",
+    store_conj: bool = False,
     bispinor: bool = False,
     bispinor_lift: str | None = None,
     k_domain: str = "ibz",
@@ -1344,11 +1397,16 @@ def load_parent_psi_G(
         else:
             accs = tuple(z_out)
 
+    host_tiles = None
+    coords = None
     if placement == "host":
-        if len(mesh_xy.local_devices) != 1:
-            raise ValueError("load_parent_psi_G(placement='host') wants one "
-                             "device per process (the LORRAX launch).")
-        host_tile = np.zeros((nk, nb_keep, ns, ngk_l), np.complex128)
+        coords = _mesh_device_coords(mesh_xy)
+        host_tiles = {
+            xy: np.zeros((nk, nb_keep, ns, ngk_l), np.complex128)
+            for xy in coords.values()
+        }
+        if len(host_tiles) == 1:
+            host_tile = next(iter(host_tiles.values()))
     ngk_in = int(loader.ngkmax)
     t_read = t_xform = t_keep = 0.0
     import time as _time
@@ -1442,7 +1500,15 @@ def load_parent_psi_G(
             del args, chunk, out
         t2 = _time.perf_counter()
         with timing.section("psi_G_store.gslot.keep"):
-            if placement != "none" and n_copy > 0:
+            if on_g_chunk is not None:
+                if with_faces:
+                    jax.block_until_ready(accs)
+                g_box = [g_chunk]
+                del g_chunk
+                on_g_chunk(lo, wc, g_box)
+                g_box.clear()
+                g_chunk = None
+            elif placement != "none" and n_copy > 0:
                 if placement == "device":
                     if single_chunk_keep:
                         store = g_chunk
@@ -1454,8 +1520,15 @@ def load_parent_psi_G(
                             device_put_process_local_cached(np.int32(first - keep0), rep))
                     pending = (store, *accs) if with_faces else store
                 elif placement == "host":
-                    host_tile[:, first - keep0:last - keep0] = np.asarray(
-                        g_chunk.addressable_data(0))[:, first - lo:last - lo]
+                    dst = slice(first - keep0, last - keep0)
+                    src = slice(first - lo, last - lo)
+                    for shard in g_chunk.addressable_shards:
+                        arr = np.asarray(jax.device_get(shard.data))[:, src]
+                        xy = coords[id(shard.device)]
+                        if store_conj:
+                            np.conjugate(arr, out=host_tiles[xy][:, dst])
+                        else:
+                            host_tiles[xy][:, dst] = arr
             elif with_faces:
                 pending = accs
             del g_chunk
@@ -1484,4 +1557,9 @@ def load_parent_psi_G(
     if (keep0, keep1) != (b0, b1):
         print_fn(f"  ψ(G) retained bands [{keep0}, {keep1}) "
                  f"in a {nb_keep}-band carrier; centroid faces keep the read window")
-    return ParentPsiG(store, host_tile, sidx, kvecs, (keep0, keep1), faces, extra_faces)
+    return ParentPsiG(
+        store, host_tile, sidx, kvecs, (keep0, keep1), faces, extra_faces,
+        host_tiles=host_tiles,
+        conjugated=bool(store_conj and placement == "host"),
+        global_ngk_c=int(ngk_c),
+    )
