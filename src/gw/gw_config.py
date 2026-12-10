@@ -1633,6 +1633,12 @@ _DEFAULTS = {
     #        restart = true, screening_diagrams = w_rpa
     #        (GATE screening_source_*).
     "screening_source": "compute",
+    # Optional cRPA intra-manifold screening exclusion mask for chi0 / W
+    # (0-based half-open band ranges "v0:v1,c0:c1", e.g. "32:48,48:52").
+    # Excludes transitions (v in [v0, v1), c in [c0, c1)) from chi0 (both body
+    # and q->0 head) via an exact two-block positive partition
+    # (V_rest x C_all) + (V_mask x C_rest). Blank/unset keeps full RPA chi0.
+    "chi0_mask_bands": "",
     # w_bse / w_rpa_resolvent only: probe columns of the mu^2 ladder tile
     # solved per block.
     # 0 (default) = a bounded automatic tile, checked against compiled
@@ -2847,6 +2853,7 @@ def _input_response(
         diagrams=coerce_screening_diagrams(params["screening_diagrams"]),
         ladder_probe_chunk=int(params["ladder_probe_chunk"]),
         source=str(params["screening_source"]).strip().lower(),
+        chi0_mask_bands=parse_chi0_mask_bands(params["chi0_mask_bands"]),
     )
     ppm = PPMConfig(
         model=str(params["ppm_model"]).strip().lower(),
@@ -4285,6 +4292,33 @@ class HeadConfig:
         return self.head_minibz_average or self.uses_bgw_metal_q0shift
 
 
+_CHI0_MASK_RE = re.compile(r"^\s*(\d+)\s*:\s*(\d+)\s*,\s*(\d+)\s*:\s*(\d+)\s*$")
+
+
+def parse_chi0_mask_bands(value) -> tuple[int, int, int, int] | None:
+    """Parse optional cRPA ``chi0_mask_bands`` deck key ('v0:v1,c0:c1', 0-based half-open)."""
+    if value is None:
+        return None
+    if isinstance(value, (tuple, list)) and len(value) == 4:
+        v0, v1, c0, c1 = (int(x) for x in value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        m = _CHI0_MASK_RE.match(text)
+        if not m:
+            raise ValueError(
+                f"GATE chi0_mask_bands_syntax: got chi0_mask_bands = {value!r}; "
+                "want 'v0:v1,c0:c1' (0-based half-open absolute band ranges, e.g. '32:48,48:52') "
+                "or blank; fix: supply two non-empty integer intervals separated by a comma.")
+        v0, v1, c0, c1 = (int(m.group(i)) for i in (1, 2, 3, 4))
+    if not (0 <= v0 < v1 and 0 <= c0 < c1):
+        raise ValueError(
+            f"GATE chi0_mask_bands_range: got chi0_mask_bands = ({v0}:{v1},{c0}:{c1}); "
+            "want 0 <= v0 < v1 and 0 <= c0 < c1; fix: specify non-empty half-open band ranges.")
+    return (v0, v1, c0, c1)
+
+
 @dataclass(frozen=True)
 class ScreeningConfig:
     """χ₀ / W screening: method choice + minimax-quadrature knobs; see docs/dev/gw_config_contracts.md."""
@@ -4303,6 +4337,8 @@ class ScreeningConfig:
     # "bgw_epsmat" (BerkeleyGW's epsilon projected into the restart file
     # by gw.epsmat_cli mode = project).  Deck key: screening_source.
     source: str = "compute"
+    # Optional cRPA intra-manifold transition mask (v0, v1, c0, c1), 0-based half-open.
+    chi0_mask_bands: tuple[int, int, int, int] | None = None
 
     def __post_init__(self):
         if self.occ_broadening_ev < 0.0:

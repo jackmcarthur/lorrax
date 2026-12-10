@@ -2553,6 +2553,32 @@ def _minimax_chi_operands(wfns, eref, vmax, cmin, t, alpha):
     )
 
 
+def _split_crpa_masks(mask_v, mask_c, mask_bands, band_start: int):
+    """Split ``(mask_v, mask_c)`` into positive cRPA blocks excluding ``(v0:v1, c0:c1)``."""
+    v0, v1, c0, c1 = (int(x) - int(band_start) for x in mask_bands)
+    mv_h = np.asarray(jax.device_get(mask_v), dtype=np.float64)
+    mc_h = np.asarray(jax.device_get(mask_c), dtype=np.float64)
+    nb = int(mv_h.shape[-1])
+    band = np.arange(nb)[None, :]
+    in_v = (band >= v0) & (band < v1)
+    in_c = (band >= c0) & (band < c1)
+    pairs = []
+    for mv_b, mc_b in (
+        (np.where(~in_v, mv_h, 0.0), mc_h),
+        (np.where(in_v, mv_h, 0.0), np.where(~in_c, mc_h, 0.0)),
+    ):
+        if np.any(mv_b != 0.0) and np.any(mc_b != 0.0):
+            pairs.append((
+                _place_on_carrier(np.ascontiguousarray(mv_b, dtype=mv_h.dtype), mask_v, cached=False),
+                _place_on_carrier(np.ascontiguousarray(mc_b, dtype=mc_h.dtype), mask_c, cached=False),
+            ))
+    if not pairs:
+        raise ValueError(
+            f"GATE chi0_mask_bands_empty: chi0_mask_bands={tuple(mask_bands)} "
+            "left no active minimax transitions.")
+    return pairs
+
+
 def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                      complex_contour=False, compile_only=False,
                      selected_q=None, q_neg_idx=None):
@@ -2561,6 +2587,33 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
     The kernel is sized from the carrier ``_chi_layout_operands`` hands it:
     the raw parents with their unfold plan when present, else the full-k faces.
     """
+    chi0_mask = getattr(meta, "chi0_mask_bands", None)
+    if not compile_only and chi0_mask is not None:
+        pairs = _split_crpa_masks(args[3], args[4], chi0_mask, int(wfns.slices.b0))
+        acc = None
+        for mv_b, mc_b in pairs:
+            sub_args = (*args[:3], mv_b, mc_b, *args[5:])
+            part = _run_minimax_chi_single(
+                wfns, meta, mesh_xy, sub_args, n_out=n_out,
+                complex_contour=complex_contour, compile_only=False,
+                selected_q=selected_q, q_neg_idx=q_neg_idx)
+            if acc is None:
+                acc = part
+            elif isinstance(acc, tuple):
+                acc = tuple(a + b for a, b in zip(acc, part, strict=True))
+            else:
+                acc = acc + part
+        return acc
+    return _run_minimax_chi_single(
+        wfns, meta, mesh_xy, args, n_out=n_out,
+        complex_contour=complex_contour, compile_only=compile_only,
+        selected_q=selected_q, q_neg_idx=q_neg_idx)
+
+
+def _run_minimax_chi_single(wfns, meta, mesh_xy, args, *, n_out=1,
+                            complex_contour=False, compile_only=False,
+                            selected_q=None, q_neg_idx=None):
+    """Single-block execution of the gapped minimax response kernel."""
     ensure_jax_compile_cache()
     kgrid = (int(meta.nkx), int(meta.nky), int(meta.nkz))
     real_times = not np.any(np.imag(np.asarray(jax.device_get(args[0].t))))

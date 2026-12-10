@@ -123,6 +123,7 @@ class DownfoldResult:
     w0_lr_source: str = ""
     wfn_file: str = ""
     parent_input_file: str = ""
+    tangential_model_file: str = ""
 
 
 class _NoStages:
@@ -1126,6 +1127,54 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
         head_wing_L_S = head_wing_R_S = None
         g0_from_zeta = None
 
+        # Optional Wave-23 tangential shared-pole model downfold (b_S(q) = T(q) @ b_L(q))
+        tang_src_path = ""
+        tang_out_path = ""
+        tang_header = None
+        tang_slot_by_qfull: dict[int, int] = {}
+        tang_k_max = 0
+        tang_k_pad = 0
+        tang_poles2_out = None
+        tang_counts_out = None
+        tang_wc0_gamma_err = None
+        if bool(getattr(cfg, "downfold_tangential_model", False)):
+            from gw.downfold_tangential import (
+                discover_tangential_model,
+                read_tangential_model_header,
+                validate_downfolded_tangential_window,
+            )
+            validate_downfolded_tangential_window(window)
+            tang_src_path = discover_tangential_model(
+                src, getattr(cfg, "tangential_model_file", ""))
+            tang_header = read_tangential_model_header(tang_src_path)
+            if int(tang_header["n_mu_logical"]) != mu_L:
+                raise ValueError(
+                    f"GATE downfold_tangential_mu_mismatch: parent model {tang_src_path} has "
+                    f"n_mu_logical={tang_header['n_mu_logical']} != restart mu_L={mu_L}.")
+            tang_q_full = np.asarray(tang_header["q_irr_full_idx"], dtype=np.int64).ravel()
+            for ti, qf in enumerate(tang_q_full):
+                tang_slot_by_qfull[int(qf)] = int(ti)
+            if not set(tang_slot_by_qfull).issubset(set(int(v) for v in q_slots_full)):
+                raise ValueError(
+                    "GATE downfold_tangential_q_mismatch: parent tangential model q-wedge "
+                    "is not a subset of the parent restart q-wedge.")
+            tang_k_max = int(tang_header["Kmax"])
+            tang_k_out_cap = (
+                min(tang_k_max, int(cfg.downfold_tangential_max_poles))
+                if int(getattr(cfg, "downfold_tangential_max_poles", 0)) > 0 else tang_k_max
+            )
+            py_m = int(mesh_xy.shape["y"])
+            px_m = int(mesh_xy.shape["x"])
+            k_div = int(np.lcm(px_m, py_m))
+            tang_k_pad = int(padded_axis(max(1, tang_k_max), k_div, name="downfold_tang_K").carrier)
+            tang_k_out_pad = int(padded_axis(max(1, tang_k_out_cap), k_div, name="downfold_tang_K_out").carrier)
+            tang_poles2_out = np.ones((len(tang_q_full), tang_k_out_cap), dtype=np.float64)
+            tang_counts_out = np.zeros((len(tang_q_full),), dtype=np.int64)
+            tang_out_path = os.path.join(tmp_dir, "tangential_model_downfold.h5")
+            if process_rank() == 0 and os.path.exists(tang_out_path):
+                os.remove(tang_out_path)
+            barrier("downfold.tangential_init")
+
         operands_fn, project_fn = congruence(mesh_xy)
         reports = [None] * n_q_disk
         ev_all = np.zeros((n_q_disk, mu_S_pad), dtype=np.float64)
@@ -1273,7 +1322,21 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                 if (zl_src is not None and out_zeta_path)
                 else None
             )
+            src_tang_io = (
+                SlabIO(tang_src_path, mode="r", mesh=mesh_xy)
+                if tang_header is not None else None
+            )
+            dst_tang_io = (
+                SlabIO(tang_out_path, mode="w", mesh=mesh_xy)
+                if tang_header is not None else None
+            )
             try:
+                if dst_tang_io is not None:
+                    dst_tang_io.create_dataset(
+                        "factor",
+                        shape=(len(tang_slot_by_qfull), mu_S, 1, tang_k_out_cap),
+                        dtype=np.complex128,
+                    )
                 if dst_zeta_io is not None:
                     dst_zeta_io.create_dataset(
                         "zeta_q_G", shape=(zeta_nq, mu_S, zeta_ngkmax), dtype=np.complex128)
@@ -1410,6 +1473,54 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                                 g0_from_zeta = np.asarray(gather_to_host(z_slice_g0(z_S_q)))[:mu_S].copy()
                             _safe_delete_written(z_S_q)
 
+                        if dst_tang_io is not None and q_full in tang_slot_by_qfull:
+                            from gw.downfold_tangential import (
+                                compress_tangential_poles_1q,
+                                project_tangential_factor_1q,
+                            )
+                            t_slot = tang_slot_by_qfull[q_full]
+                            k_q = int(tang_header["K"][t_slot])
+                            b_L_4d = src_tang_io.read_slab(
+                                "factor",
+                                shape=(1, mu_L_pad, 1, tang_k_pad),
+                                valid_shape=(1, mu_L, 1, tang_k_max),
+                                offset=(t_slot, 0, 0, 0),
+                                dtype=np.complex128,
+                                mesh=mesh_xy,
+                                partition_spec=P(None, "x", None, "y"),
+                            )
+                            b_L_q = b_L_4d[:, :, 0, :]
+                            b_L_4d.delete()
+                            b_S_q = project_tangential_factor_1q(
+                                T_q, b_L_q, mesh_xy, mu_L_logical=mu_L)
+                            b_L_q.delete()
+                            p2_q = np.asarray(tang_header["_poles2_host"][t_slot], dtype=np.float64)
+                            max_p = int(getattr(cfg, "downfold_tangential_max_poles", 0))
+                            if max_p > 0 and k_q > max_p:
+                                b_S_q, p2_out, k_out = compress_tangential_poles_1q(
+                                    b_S_q, p2_q, k_q, target_k=max_p,
+                                    mu_S_logical=mu_S, mesh_xy=mesh_xy)
+                            else:
+                                p2_out, k_out = p2_q[:tang_k_out_cap], min(k_q, tang_k_out_cap)
+                            tang_poles2_out[t_slot, :len(p2_out)] = p2_out[:tang_k_out_cap]
+                            tang_counts_out[t_slot] = int(k_out)
+                            if b_S_q.shape[2] > tang_k_out_pad:
+                                b_S_write = b_S_q[:, :, :tang_k_out_pad]
+                                b_S_q.delete()
+                            else:
+                                b_S_write = b_S_q
+                            b_S_4d = b_S_write[:, :, None, :]
+                            dst_tang_io.write_slab(
+                                "factor", b_S_4d,
+                                offset=(t_slot, 0, 0, 0),
+                                global_shape=(len(tang_slot_by_qfull), mu_S, 1, tang_k_out_cap),
+                                valid_shape=(1, mu_S, 1, tang_k_out_cap),
+                            )
+                            dst_tang_io.sync_writes()
+                            _safe_delete_written(b_S_4d)
+                            if b_S_write is not b_S_4d:
+                                _safe_delete_written(b_S_write)
+
                         T_q.delete()
                         S_SS_q.delete()
 
@@ -1432,6 +1543,10 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                         lr_attrs[W_SERIES_ATTR] = str(lr_series)
                     dst_io.stamp_dataset_attrs(LR_CHANNELS_GROUP, lr_attrs)
             finally:
+                if src_tang_io is not None:
+                    src_tang_io.close()
+                if dst_tang_io is not None:
+                    dst_tang_io.close()
                 if ext_lr_io is not None:
                     ext_lr_io.close()
                 if dst_zeta_io is not None:
@@ -1626,6 +1741,45 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
 
         rank0_transaction(out_file, stage="downfold.finalize", write=_finalize_child_bundle)
 
+        if tang_header is not None and tang_out_path:
+            from gw.downfold_tangential import finalize_downfolded_tangential_model
+            from symmetry_maps import QirrTables
+            tang_qirr = child_qirr_tables
+            if tang_qirr is None:
+                # Full-BZ fallback: construct trivial QirrTables matching q_slots_full
+                tang_q_full_arr = np.asarray(tang_header["q_irr_full_idx"], dtype=np.int64).ravel()
+                qt_parent = tang_header["qirr"]
+                tang_qirr = QirrTables(
+                    irr_idx_q=np.asarray(qt_parent["irr_idx_q"], dtype=np.int32),
+                    sym_idx_q=np.asarray(qt_parent["sym_idx_q"], dtype=np.int32),
+                    q_irr_frac=np.asarray(qt_parent["q_irr_frac"], dtype=np.float64),
+                    sym_perm=np.tile(np.arange(mu_S, dtype=np.int32)[None, :],
+                                     (len(qt_parent["sym_perm"]), 1)),
+                    L_table=np.zeros((len(qt_parent["sym_perm"]), mu_S, 3), dtype=np.int32),
+                    n_sym_spatial=int(qt_parent["n_sym_spatial"]),
+                )
+            else:
+                tang_q_full_arr = np.asarray(tang_header["q_irr_full_idx"], dtype=np.int64).ravel()
+            finalize_downfolded_tangential_model(
+                tang_out_path,
+                parent_model_path=tang_src_path,
+                parent_header=tang_header,
+                child_qirr_tables=tang_qirr,
+                q_irr_full_idx=tang_q_full_arr,
+                kgrid=kgrid,
+                mu_S_logical=mu_S,
+                child_centroids_md5=child_md5,
+                poles2_out=tang_poles2_out,
+                counts_out=tang_counts_out,
+                window=window,
+                wc0_gamma_rel_err=tang_wc0_gamma_err,
+            )
+            log.info(
+                f"  [downfold/tangential] wrote {tang_out_path} "
+                f"(mu {mu_L} -> {mu_S}, Kmax={int(tang_counts_out.max(initial=0))}, "
+                f"rep={tang_header['representation']})"
+            )
+
         # Auto-stage ready-to-run bse.in
         bse_deck_path = ""
         if bool(getattr(cfg, "write_bse_deck", True)):
@@ -1674,6 +1828,7 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
             w0_lr_source=(os.path.abspath(lr_src_path) if lr_meta is not None else ""),
             wfn_file=os.path.abspath(parent_gw_cfg.paths.wfn_file),
             parent_input_file=os.path.abspath(parent_input),
+            tangential_model_file=tang_out_path,
         )
     finally:
         if hasattr(wfn, "close"):

@@ -42,6 +42,9 @@ DOWNFOLD_DEFAULTS = {
     "parent_input_file": "",
     "centroids_file_small": "",
     "w0_lr_file": "",
+    "downfold_tangential_model": False,
+    "tangential_model_file": "",
+    "downfold_tangential_max_poles": 0,
 
     # ---- the retained band window ------------------------------------
     # Preferred BSE spellings:
@@ -336,6 +339,9 @@ class DownfoldConfig:
     memory_per_device_gb: float = 0.0
     write_bse_deck: bool = True
     downfold_tolerance_mev: float = 1.0
+    downfold_tangential_model: bool = False
+    tangential_model_file: str = ""
+    downfold_tangential_max_poles: int = 0
 
     def resolve_window(self, n_occ: int, n_bands: int) -> BandWindow:
         """Resolve explicit or VBM-centered BSE window into an authenticated :class:`BandWindow`."""
@@ -393,6 +399,17 @@ class DownfoldConfig:
         centroids = _path("parent_centroids_file", required=False)
         centroids_small = _path("centroids_file_small", required=False)
         w0_lr_file = _path("w0_lr_file", required=False)
+        tang_model_file = _path("tangential_model_file", required=False)
+        do_tang = bool(params.get("downfold_tangential_model", False)) or bool(tang_model_file)
+        tang_max_poles = int(params.get("downfold_tangential_max_poles") or 0)
+        if tang_max_poles < 0:
+            raise _gate(
+                "tangential_max_poles",
+                got=f"downfold_tangential_max_poles={tang_max_poles}",
+                want=">= 0 (0 keeps all parent poles verbatim)",
+                why="negative pole cap is invalid",
+                fix="set downfold_tangential_max_poles >= 0",
+            )
 
         parent_input = _path("parent_input_file", required=False)
         if not parent_input:
@@ -650,6 +667,9 @@ class DownfoldConfig:
             memory_per_device_gb=mem_gb,
             write_bse_deck=bool(params["write_bse_deck"]),
             downfold_tolerance_mev=tol_mev,
+            downfold_tangential_model=do_tang,
+            tangential_model_file=tang_model_file,
+            downfold_tangential_max_poles=tang_max_poles,
         )
 
     # -- reporting ---------------------------------------------------------

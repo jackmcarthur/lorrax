@@ -5734,6 +5734,40 @@ def head_velocity_terms(
         sigma_occupations=np.asarray(occupations_qp_kn, dtype=np.float64))
 
 
+@lru_cache(maxsize=16)
+def _mask_velocity_box_program(mesh: Mesh, v0: int, v1: int, c0: int, c1: int):
+    """Zero off-diagonal cRPA masked transitions ``(v0:v1 <-> c0:c1)`` on sharded velocity."""
+    ax_x, ax_y = _mesh_xy(mesh)
+    spec = P(None, None, ax_x, ax_y)
+    sh = NamedSharding(mesh, spec)
+
+    def _local(v):
+        nbx, nby = int(v.shape[2]), int(v.shape[3])
+        ix = jax.lax.axis_index(ax_x) * nbx + jnp.arange(nbx)
+        iy = jax.lax.axis_index(ax_y) * nby + jnp.arange(nby)
+        m_vc = ((ix[:, None] >= v0) & (ix[:, None] < v1)
+                & (iy[None, :] >= c0) & (iy[None, :] < c1))
+        m_cv = ((ix[:, None] >= c0) & (ix[:, None] < c1)
+                & (iy[None, :] >= v0) & (iy[None, :] < v1))
+        keep = ~(m_vc | m_cv)
+        return jnp.where(keep[None, None, :, :], v, 0.0)
+
+    return jax.jit(
+        shard_map(_local, mesh=mesh, in_specs=(spec,), out_specs=spec, check_vma=False),
+        in_shardings=(sh,), out_shardings=sh,
+    )
+
+
+def _apply_chi0_mask_to_velocity(v_cart, config, meta, mesh: Mesh):
+    """Mask ``chi0_mask_bands`` transitions out of ``(3, nk, nb_pad, nb_pad)`` velocity."""
+    mask = getattr(getattr(config, "screening", None), "chi0_mask_bands", None)
+    if mask is None:
+        return v_cart
+    b0 = int(getattr(meta, "b_id_0", 0))
+    v0, v1, c0, c1 = (int(x) - b0 for x in mask)
+    return _mask_velocity_box_program(mesh, v0, v1, c0, c1)(v_cart)
+
+
 def build_iteration_head_response(
     velocity: QPVelocity,
     U_dft_to_qp,
@@ -5772,6 +5806,7 @@ def build_iteration_head_response(
         bvec_cart=bvec_cart, nb_logical=nb_logical, wfn=wfn, meta=meta,
         velocity_kinetic_cart=velocity_kinetic_cart)
     v_qp, velocity_terms = terms.v_qp, terms.velocity_terms
+    v_qp = _apply_chi0_mask_to_velocity(v_qp, config, meta, mesh)
     drude_tensor, fermi_surface, pair_split = (
         terms.drude_tensor, terms.fermi_surface, terms.pair_split)
     resolved_eta_ry = (
@@ -6240,7 +6275,9 @@ def build_dft_head_response(
             "local-field fraction")
     metal = occupation_state is not None
     nodes = metal_response_nodes(z, config, metal=metal)
+    chi0_mask = getattr(getattr(config, "screening", None), "chi0_mask_bands", None)
     parts_key = (bool(_static_rows(z, config, metal=metal).any()),
+                 chi0_mask,
                  None if occupation_state is None else
                  (float(occupation_state.mu_ry), occupation_state.occ_hash))
     parts = None if frozen_parts is None else frozen_parts.get(parts_key)
@@ -6271,6 +6308,7 @@ def build_dft_head_response(
                 dipole_path, wfn=wfn, meta=meta, config=config, mesh=mesh,
                 wfn_fingerprint_binding=wfn_fingerprint_binding),
             occupations, mesh=mesh, nb_logical=nb_logical).dft_cart
+        velocity_cart = _apply_chi0_mask_to_velocity(velocity_cart, config, meta, mesh)
     else:
         velocity_cart = parts["velocity_cart"]
     carrier = head_storage_extent(mesh, nb_logical)

@@ -4544,6 +4544,7 @@ def prepare_band_metadata(centroid_indices, config, mesh_xy, n_rmu, print0, sym,
     meta.sys_dim = config.sys_dim
     meta.coarse_class = coarse
     meta.bispinor = charge_bispinor
+    meta.chi0_mask_bands = getattr(config.screening, "chi0_mask_bands", None)
     if bool(config.bispinor):
         meta.transverse_exchange = bool(config.bispinor_transverse_exchange)
         meta.transverse_exchange_skip_bands = transverse_exchange_skip_bands(

@@ -260,6 +260,9 @@ def tangential_identity(wfns, meta, *, label, wfn, binding, centroid_indices):
         # (before 2026-11-11: the normalized four-component charge) refuses.
         from common.four_current_model import PAULI_FOUR_CURRENT_REPRESENTATION
         identity["four_current_carrier"] = PAULI_FOUR_CURRENT_REPRESENTATION
+    chi0_mask = getattr(meta, "chi0_mask_bands", None)
+    if chi0_mask is not None:
+        identity["chi0_mask_bands"] = [int(v) for v in chi0_mask]
     if str(label).startswith("sc_"):
         # The SC state labels do not name the WFN (bind_tangential_sc_identity),
         # so an SC map's bank, model and sector manifest bind the source WFN's

@@ -1400,22 +1400,14 @@ def _charge_moment_kernel(
     return kernel, (wfns.green_parent.psi_mun, wfns.green_parent.psi_nmu), plan
 
 
-def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
-                       vertex=None, first_pair_only=False):
-    """Compute A0/A1 (and O0/O1 when ordered) of scaled chi=A0/s+A1/s^2.
-
-    For parent-backed charge carriers (``vertex is None`` and ``wfns.green_parent is not None``),
-    all 6 (or 10) moment correlations reuse ONLY the 8 unique real-weighted t=0 Greens.
-    Other carriers (photon vertex, ``first_pair_only``, or full-k) route through
-    :func:`response_stream`.  Returned moments are face-sharded ``[b,mu_p,mu_p]``.
-    """
+def _exact_bare_moments_single(
+    wfns, meta, energy, f, u, reference, *, mesh_xy, q_ids, execute,
+    ordered=False, vertex=None, first_pair_only=False,
+):
+    """Exact bare high-frequency moments for one nonnegative ``(f, u)`` weight pair."""
     from file_io.tangential_store import charge_representation
     from .w_isdf import _w_solve_pref_scalar
 
-    energy, f, u, reference, census = response_weights(wfns, meta)
-    ordered = ordered or vertex is not None
-    if first_pair_only and not ordered:
-        raise ValueError("the first signed moment pair requires an ordered response")
     erel = energy - reference
     pref = _w_solve_pref_scalar(meta)
     n_out = 4 if ordered else 2
@@ -1436,14 +1428,12 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
         raw = execute(kernel, (*fixed, wf_stack, wu_stack, pref_d),
                       "moment_correlation",
                       runtime_bytes=_stream_scratch(wfns, meta, mesh_xy, None))
-        return (*(raw[o] for o in range(n_out)), census)
+        return tuple(raw[o] for o in range(n_out))
 
     kernel, fixed = response_stream(wfns, meta, mesh_xy=mesh_xy,
                                     q_ids=q_ids, n_outputs=1, ordered=ordered,
                                     vertex=vertex)
     totals = []
-    if first_pair_only and not ordered:
-        raise ValueError("the first signed moment pair requires an ordered response")
     for moment_terms in EVEN_MOMENT_TERMS[:1] if first_pair_only else EVEN_MOMENT_TERMS:
         total = None
         for coefficient, a, b in moment_terms:
@@ -1458,10 +1448,7 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
             total = term if total is None else total + term
         totals.append(total)
     if not ordered:
-        return (*totals, census)
-    # Odd coefficients of 1/z and 1/z^3: sum (P - conj P_{-q}) Delta^m, m=0,2.
-    # Real particle weights keep the retarded difference -i(X - conj X), so
-    # the chi coefficient is i*raw. Four more correlations, same kernel.
+        return tuple(totals)
     for moment_terms in ODD_MOMENT_TERMS[:1] if first_pair_only else ODD_MOMENT_TERMS:
         total = None
         for coefficient, a, b in moment_terms:
@@ -1475,7 +1462,39 @@ def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
             term = (1j * pref * coefficient) * raw
             total = term if total is None else total + term
         totals.append(total)
-    return (*totals, census)
+    return tuple(totals)
+
+
+def exact_bare_moments(wfns, meta, *, mesh_xy, q_ids, execute, ordered=False,
+                       vertex=None, first_pair_only=False):
+    """Compute A0/A1 (and O0/O1 when ordered) of scaled chi=A0/s+A1/s^2.
+
+    For parent-backed charge carriers (``vertex is None`` and ``wfns.green_parent is not None``),
+    all 6 (or 10) moment correlations reuse ONLY the 8 unique real-weighted t=0 Greens.
+    Other carriers (photon vertex, ``first_pair_only``, or full-k) route through
+    :func:`response_stream`.  Returned moments are face-sharded ``[b,mu_p,mu_p]``.
+    """
+    energy, f, u, reference, census = response_weights(wfns, meta)
+    ordered = ordered or vertex is not None
+    if first_pair_only and not ordered:
+        raise ValueError("the first signed moment pair requires an ordered response")
+    chi0_mask = getattr(meta, "chi0_mask_bands", None)
+    if chi0_mask is None:
+        out = _exact_bare_moments_single(
+            wfns, meta, energy, f, u, reference, mesh_xy=mesh_xy, q_ids=q_ids,
+            execute=execute, ordered=ordered, vertex=vertex,
+            first_pair_only=first_pair_only)
+        return (*out, census)
+    blocks = crpa_mask_blocks(
+        energy, f, u, chi0_mask, band_start=int(census["band_start"]))
+    acc = None
+    for blk in blocks:
+        part = _exact_bare_moments_single(
+            wfns, meta, energy, blk["f"], blk["u"], reference, mesh_xy=mesh_xy,
+            q_ids=q_ids, execute=execute, ordered=ordered, vertex=vertex,
+            first_pair_only=first_pair_only)
+        acc = part if acc is None else tuple(a + b for a, b in zip(acc, part, strict=True))
+    return (*acc, census)
 
 
 def _odd_moment_ratios(M0, M1, M2, M3):
@@ -2749,6 +2768,8 @@ def streamed_moment_totals(wfns, meta, *, mesh_xy, qids, width, execute, ordered
     from lxkit import memory
     from .w_isdf import _w_solve_pref_scalar
 
+    if getattr(meta, "chi0_mask_bands", None) is not None:
+        return None
     energy, f, u, reference, _ = response_weights(wfns, meta)
     erel, pref = energy - reference, _w_solve_pref_scalar(meta)
     totals = ([(terms, -1j) for terms in EVEN_MOMENT_TERMS]
@@ -3523,11 +3544,54 @@ def response_support(wfns, meta, sample_plan, receipt, *, print_fn=print):
     support = dict(f=f, u=u, refs=refs, lo=lo, hi=hi, mu=mu, decay_rate=decay_rate,
                    amplitude=amplitude, band_ranges=band_ranges)
     spec = getattr(meta, "tangential_response_blocks", None)
-    if spec is not None:
+    chi0_mask = getattr(meta, "chi0_mask_bands", None)
+    if chi0_mask is not None:
+        if spec is not None:
+            raise ValueError(
+                "GATE chi0_mask_bands_conflict: got both chi0_mask_bands and "
+                "tangential_response_blocks; want at most one block partition.")
+        support["blocks"] = crpa_mask_blocks(
+            energy, f, u, chi0_mask, band_start=int(wfns.slices.b0))
+    elif spec is not None:
         # The TD refit only (tdagw.dynsig.spm_screening): chi0 as four blocks on the
         # same stream; the band bounds above enclose every block's weights.
         support["blocks"] = response_blocks(energy, f, u, spec["active"])
     return support
+
+
+def crpa_mask_blocks(energy, f, u, mask_bands, *, band_start: int = 0):
+    """Exact two-block positive partition of ``chi0`` excluding ``(v in [v0,v1), c in [c0,c1))``.
+
+    Uses ``f*u^T - (f*M_v)*(u*M_c)^T = (f*~M_v)*u^T + (f*M_v)*(u*~M_c)^T`` so every
+    block stays nonnegative, passive, and strictly gapped with zero cancellation.
+    """
+    v0, v1, c0, c1 = (int(x) - int(band_start) for x in mask_bands)
+    nb = int(energy.shape[1])
+    band = np.arange(nb)[None, :]
+    in_v = (band >= v0) & (band < v1)
+    in_c = (band >= c0) & (band < c1)
+    candidates = (
+        ("Vrest_Call", np.where(~in_v, f, 0.0), np.array(u, dtype=np.float64, copy=True)),
+        ("Vmask_Crest", np.where(in_v, f, 0.0), np.where(~in_c, u, 0.0)),
+    )
+    out = []
+    for name, fb, ub in candidates:
+        h, e = fb != 0, ub != 0
+        if not np.any(h) or not np.any(e):
+            continue
+        refs = np.array([energy[h].max(), energy[e].min()], dtype=np.float64)
+        lo, hi = float(refs[1] - refs[0]), float(energy[e].max() - energy[h].min())
+        if not lo > 0.0:
+            raise ValueError(
+                f"GATE chi0_mask_bands_gap: got cRPA block {name} interval "
+                f"[{lo * RYD_TO_EV:.6g}, {hi * RYD_TO_EV:.6g}] eV; want lo > 0; "
+                "why: cRPA masked chi0 blocks require gapped occupied/empty states.")
+        out.append(dict(name=name, f=fb, u=ub, refs=refs, lo=lo, hi=hi))
+    if not out:
+        raise ValueError(
+            f"GATE chi0_mask_bands_empty: chi0_mask_bands={tuple(mask_bands)} "
+            "eliminated every particle-hole transition; want a non-empty complement.")
+    return out
 
 
 #: The TD refit's chi0 pair blocks (hole space x electron space): F the frozen
@@ -3599,7 +3663,12 @@ def _block_quadrature(meta, sample_plan, receipt, support, *, group_size, print_
     import minimax
     from .sigma_box_plan import snap_outward
     from .response_pencil import response_pencil_source
-    spec = meta.tangential_response_blocks
+    spec = getattr(meta, "tangential_response_blocks", None)
+    if spec is None:
+        spec = getattr(meta, "_crpa_response_blocks", None)
+        if spec is None:
+            spec = {}
+            meta._crpa_response_blocks = spec
     held = spec.setdefault("held", {})
     z = bank_points(sample_plan)
     rel_tol = float(sample_plan["bank_rule_tolerance"])
