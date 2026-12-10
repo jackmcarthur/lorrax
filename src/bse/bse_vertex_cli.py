@@ -309,7 +309,7 @@ def main(argv=None) -> int:
     # --- 1. Static TDA BSE eigensolve ---
     t0 = time.time()
     _say(f"Stage 1a: Static TDA Davidson (n_eig={args.n_eig}, tol={args.davidson_tol_mev} meV)")
-    evals_tda_d, evecs_tda = solve_bse_sharded(
+    evals_tda_d, evecs_tda, _n_it_tda = solve_bse_sharded(
         data,
         mesh_xy,
         n_eig=int(args.n_eig),
@@ -333,7 +333,8 @@ def main(argv=None) -> int:
         rhs_data = dict(np.load(args.rhs, allow_pickle=True))
 
     m_sub = min(int(args.subspace_k), int(evals_tda_ry.size))
-    X_sub = evecs_tda[:m_sub]
+    X_sub = evecs_tda[:m_sub, 0] if evecs_tda.ndim == 5 else evecs_tda[:m_sub]
+    X_sub = jax.lax.with_sharding_constraint(X_sub, sh.X)
     X_sub_host = np.asarray(gather_to_host(X_sub), dtype=np.complex128)[:, :nc_log, :nv_log, :]
     if rhs_data is not None and "dv" in rhs_data:
         chars = _compute_state_characters(X_sub_host, rhs_data)
@@ -346,23 +347,29 @@ def main(argv=None) -> int:
     if args.full_bse:
         t0 = time.time()
         _say(f"Stage 1b: Static Full Non-TDA Davidson (n_eig={args.n_eig}, instability=continue)")
-        data_nt = dict(data)
-        data_nt["W_q"] = W_q_saved * 1.0
-        evals_nt_d, _evecs_nt = solve_bse_sharded(
-            data_nt,
-            mesh_xy,
-            n_eig=int(args.n_eig),
-            tda=False,
-            full_solver="davidson",
-            full_on_indefinite="continue",
-            davidson_tol_Ry=float(args.davidson_tol_mev) / (RYD_TO_EV * 1e3),
-        )
-        evals_nt_ev = np.asarray(gather_to_host(evals_nt_d), dtype=np.float64) * RYD_TO_EV
-        results["static_full_bse"] = {
-            "evals_ev": [float(x) for x in evals_nt_ev],
-            "wall_s": time.time() - t0,
-        }
-        _say(f"  Full-BSE lowest 10 (eV): {[round(float(x), 4) for x in evals_nt_ev[:10]]}")
+        try:
+            data_nt = dict(data)
+            data_nt["W_q"] = W_q_saved * 1.0
+            evals_nt_d, _evecs_nt, _n_it_nt = solve_bse_sharded(
+                data_nt,
+                mesh_xy,
+                n_eig=int(args.n_eig),
+                tda=False,
+                full_solver="davidson",
+                full_on_indefinite="continue",
+                davidson_tol_Ry=float(args.davidson_tol_mev) / (RYD_TO_EV * 1e3),
+            )
+            evals_nt_raw = np.asarray(gather_to_host(evals_nt_d)) * RYD_TO_EV
+            evals_nt_ev = np.real(evals_nt_raw).astype(np.float64)
+            results["static_full_bse"] = {
+                "evals_ev": [float(x) for x in evals_nt_ev],
+                "evals_imag_ev": [float(x) for x in np.imag(evals_nt_raw)],
+                "wall_s": time.time() - t0,
+            }
+            _say(f"  Full-BSE lowest 10 (eV): {[round(float(x), 4) for x in evals_nt_ev[:10]]}")
+        except Exception as exc:
+            _say(f"  Full-BSE Davidson skipped/refused: {type(exc).__name__}: {exc}")
+            results["static_full_bse"] = {"error": f"{type(exc).__name__}: {exc}"}
 
     H0_sub = np.diag(evals_tda_ry[:m_sub].astype(np.complex128))
     vertex_deltas_ry: dict[str, np.ndarray] = {}
