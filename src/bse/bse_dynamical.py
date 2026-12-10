@@ -259,7 +259,9 @@ def _synth_gram_face_program(mesh_xy: Mesh):
     from runtime.tiles import TILE_BYTES
 
     def _fn(b_irr, w_qk):
-        return panel_matmul(b_irr, b_irr, mesh=mesh_xy, panel_bytes=TILE_BYTES, weights=w_qk, transb="C")
+        return panel_matmul(
+            b_irr * w_qk[:, None, :], b_irr, mesh=mesh_xy, panel_bytes=TILE_BYTES, transb="C"
+        )
 
     return cuda_lhs_jit(mesh_xy, _fn)
 
