@@ -3,22 +3,28 @@
 `WFN.h5` End-to-end workflow from Quantum ESPRESSO to quasiparticle energies, bands, and an optical absorption spectrum.
 {: .page-summary }
 
-This walkthrough runs bulk Si with spin–orbit coupling on a 4×4×4 $\bk$-grid using one `lorrax.toml` file. (For the bundled CI smoke fixture — a smaller magnetic H₂⁻ cell — see `tests/hsuite/fixture/`.) Install LORRAX first ([Installation](installation.md)).
+Start by setting up the code as described in [Installation](installation.md). The example input files below walk through a complete calculation on bulk Si with spin–orbit coupling on a 4 × 4 × 4 $\bk$-grid, all driven by a single `lorrax.toml` file. For the smaller magnetic H₂⁻ smoke workflow used in LORRAX's own test suite, see `tests/hsuite/fixture/`.
 
-## The workflow {: #workflow }
+## Workflow and launch {: #workflow }
+
+Each step reads files that the steps before it wrote, so they run in this order:
 
 <div class="stages" markdown>
 
-1. **Mean field ([§1](#mean-field))** — QE `scf` + `nscf`, exported to `WFN.h5`, with `*.upf` and `data-file-schema.xml` staged in the run directory.
-2. **Preprocessing ([§3](#preprocessing))** — From the same `lorrax.toml`: [`centroids`](../utilities/centroids.md) selects orbit-closed ISDF points, [`dipole`](../utilities/dipole.md) writes velocity matrix elements and Berry curvature, and [`kin-ion`](../utilities/kin-ion.md) writes $T + V^{\mathrm{ion}}$.
-3. **GW ([§4](#gw))** — [`gw`](../drivers/gw/index.md) writes `eqp0/1.dat`, `qp_wfn_rotations.h5`, and `tmp/isdf_tensors_<N_mu>.h5`.
-4. **Excitons and bands ([§5](#bse))** — [`bse`](../drivers/bse/index.md) runs fine-grid H-transform + `srlr` BSE and writes absorption spectra (optional [`downfold`](../utilities/downfold.md) compresses $V$ and $W(0)$ first for large cells).
+1. **[Mean field](#mean-field)**
+   Quantum ESPRESSO `scf` and `nscf` calculations, exported to a single `WFN.h5` file, with the pseudopotentials and `data-file-schema.xml` staged in the run directory.
+2. **[Preprocessing](#preprocessing)**
+   From the same `lorrax.toml` file, [`centroids`](../utilities/centroids.md) selects orbit-closed ISDF interpolation points, [`dipole`](../utilities/dipole.md) writes the velocity matrix elements and Berry curvature, and [`kin-ion`](../utilities/kin-ion.md) writes the kinetic-plus-ionic Hamiltonian $T + V^{\mathrm{ion}}$.
+3. **[GW](#gw)**
+   [`gw`](../drivers/gw/index.md) computes the quasiparticle energies, writes `eqp0.dat`, `eqp1.dat`, and `qp_wfn_rotations.h5`, and saves the ISDF tensors in `tmp/isdf_tensors_<N_mu>.h5` for BSE.
+4. **[Excitons and bands](#bse)**
+   [`bse`](../drivers/bse/index.md) interpolates bands, dipoles, and range-split $W(0)$ onto a fine grid in memory, solves the Bethe–Salpeter equation, and writes the optical absorption spectra. On large supercells, [`downfold`](../utilities/downfold.md) can optionally compress $V$ and $W(0)$ first.
 
 </div>
 
-## The launch prefix {: #launch }
+### The launch prefix {: #launch }
 
-Run every step on a compute node with one MPI process per device on a square mesh ($P = 1, 4, 9, 16, \dots$). Set `$RUN` once per shell:
+Run every LORRAX step on a compute node, never on a login node, with one MPI process per device on a square processor mesh ($P = 1, 4, 9, 16, \dots$), and define the launch prefix `$RUN` once per shell:
 
 === "Perlmutter"
     ```bash
@@ -36,11 +42,11 @@ Run every step on a compute node with one MPI process per device on a square mes
       sbatch $LORRAX/config/frontera/templates/gw_dev.sbatch
     ```
 
-See [Installation](installation.md#routes) for Frontier (AMD ROCm) launch flags and Frontera batch module substitution.
+For Frontier AMD ROCm launch flags and Frontera batch module substitution, see [Installation](installation.md#routes) and [Frontera](installation.md#frontera).
 
 ## 1. Mean field {: #mean-field }
 
-Run QE `scf` on a converged mesh with a fully relativistic norm-conserving (ONCV) UPF (`scf.in`):
+Run a Quantum ESPRESSO `scf` calculation on a converged $\bk$-grid using a fully relativistic, norm-conserving ONCV pseudopotential, saving the input below as `scf.in`:
 
 ```fortran
 &control
@@ -62,22 +68,39 @@ K_POINTS automatic
  8 8 8 0 0 0
 ```
 
-Create `nscf.in` from `scf.in` with `calculation = 'nscf'`, `nbnd = 80`, and `K_POINTS automatic` = `4 4 4 0 0 0` (no `kgrid.x` needed — LORRAX unfolds QE's irreducible mesh directly). Export immediately afterward with `pw2bgw.in` (`real_or_complex = 2`, `wfng_flag = .true.`, `wfng_file = 'WFN'`, `wfng_kgrid = .true.`, `wfng_nk1..3 = 4`, `vxc_flag = .false.`, `kih_flag = .false.`):
+Create `nscf.in` from `scf.in` by changing `calculation` to `'nscf'`, adding `nbnd = 80` to `&system`, and setting `K_POINTS automatic` to the unshifted `4 4 4 0 0 0` GW grid. LORRAX unfolds Quantum ESPRESSO's reduced mesh directly, so no `kgrid.x` step is needed ([k-points](inputs-from-dft.md#kgrid)). Because each `pw.x` run overwrites `Si.save/`, export the wavefunctions right after the NSCF finishes using `pw2bgw.in`:
 
-```bash
-pw.x -in scf.in > scf.out && pw.x -in nscf.in > nscf.out
-pw2bgw.x -in pw2bgw.in > pw2bgw.out && wfn2hdf.x BIN WFN WFN.h5
-cp Si.save/data-file-schema.xml .
+```fortran
+&input_pw2bgw
+   prefix          = 'Si'
+   real_or_complex = 2
+   wfng_flag       = .true.
+   wfng_file       = 'WFN'
+   wfng_kgrid      = .true.
+   wfng_nk1        = 4
+   wfng_nk2        = 4
+   wfng_nk3        = 4
+   vxc_flag        = .false.
+   kih_flag        = .false.
+/
 ```
 
-Full QE requirements and `pw2bgw.in` template: [Required DFT inputs](inputs-from-dft.md).
+```bash
+pw.x -in scf.in > scf.out                  # SCF charge density
+pw.x -in nscf.in > nscf.out                # empty bands on the GW grid
+pw2bgw.x -in pw2bgw.in > pw2bgw.out        # BerkeleyGW binary WFN
+wfn2hdf.x BIN WFN WFN.h5                   # convert to HDF5
+cp Si.save/data-file-schema.xml .          # symmetry and spin-orbit record
+```
+
+Full Quantum ESPRESSO requirements and conventions are covered on [Required DFT inputs](inputs-from-dft.md).
 
 !!! note "LORRAX `nscf` shortcut"
-    For nonmagnetic, norm-conserving PBE insulators whose SCF uses the GW $\bk$-grid (or scalar runs), [`psp.run_nscf`](../drivers/nscf/index.md) replaces QE `nscf`, `pw2bgw.x`, and `wfn2hdf.x` via an `[nscf]` table (`save_dir`, `number_bands = 80`; inherits `[system] kgrid`). It validates the `.save` upfront and writes no XML schema, so use QE `nscf` here where the 8×8×8 SCF and 4×4×4 SOC NSCF grids differ.
+    For nonmagnetic, norm-conserving PBE insulators, [`psp.run_nscf`](../drivers/nscf/index.md) can replace QE `nscf`, `pw2bgw.x`, and `wfn2hdf.x` through an `[nscf]` table setting `save_dir` and `number_bands = 80` while inheriting `[system] kgrid`. Because it writes no XML schema, spin–orbit runs still require the SCF to share the GW $\bk$-grid; stick with QE `nscf` here, where the 8 × 8 × 8 SCF and 4 × 4 × 4 spin–orbit NSCF grids differ.
 
-## 2. Unified `lorrax.toml` {: #deck }
+## 2. Input file (`lorrax.toml`) {: #deck }
 
-Place `WFN.h5`, `Si.upf`, `data-file-schema.xml`, and this single `lorrax.toml` in the run directory:
+Place `WFN.h5`, `Si.upf`, `data-file-schema.xml`, and this single `lorrax.toml` file in the run directory:
 
 ```toml
 [system]
@@ -112,9 +135,9 @@ write_eigenvectors = -1             # write all computed states
 # n_centroids    = "auto"
 ```
 
-- **Shared input:** `kin-ion` and `dipole` have no dedicated tables — they inherit `[system]` and `[gw]` directly. Legacy `[cohsex]` INI decks still parse; migrate with `python -m common.deck_toml gw.in -o lorrax.toml`.
-- **Band subsets & multiplet closure:** Always choose a targeted `nval`/`ncond` window instead of all valence bands so deep semicore states do not waste compute. `number_bands` must leave at least one spare band in `WFN.h5` (here 80) and avoid splitting a degenerate multiplet ([Band counts](inputs-from-dft.md#bands)).
-- **Cost of `sigma_omega_range` and `broadening`:** On crossing product windows, the minimax real-time node count scales as $(\omega_{\max} - \omega_{\min}) / \eta$, directly setting $\Sigma$ runtime. Keep `sigma_omega_range` focused on the states you care about and `broadening = 0.25` eV unless higher spectral resolution is needed.
+The same `lorrax.toml` drives every step below. Both `kin-ion` and `dipole` inherit their settings directly from `[system]` and `[gw]`, so they do not need separate tables. Legacy `[cohsex]` INI decks still parse directly, and you can convert an existing file to TOML with `python -m common.deck_toml gw.in -o lorrax.toml`.
+
+Choose a targeted frontier window with `nval` and `ncond` near the band edges instead of including all valence states, so deep semicore levels do not waste compute. Make sure `number_bands` leaves at least one spare band below the 80 bands in `WFN.h5` and lands cleanly between degenerate multiplets ([Band counts](inputs-from-dft.md#bands)). On dynamic frequency runs, the minimax real-time node count scales as $(\omega_{\max} - \omega_{\min}) / \eta$, which directly sets the runtime of the $\Sigma$ stage. Keeping `sigma_omega_range` focused on the states you care about and leaving `broadening = 0.25` eV keeps that cost modest unless you specifically need finer spectral resolution.
 
 ## 3. Preprocessing {: #preprocessing }
 
@@ -124,9 +147,11 @@ $RUN psp.get_dipole_mtxels -i lorrax.toml        # velocity matrix elements + Be
 $RUN gw.kin_ion_io -i lorrax.toml                # T + V_ion
 ```
 
-- [`centroids`](../utilities/centroids.md) defaults to `n_centroids = "auto"` and `refine = "auto"` (phase-space count rule + off-grid Coulomb refinement) and writes `centroids_frac_<N>.txt`. Downstream drivers auto-discover a unique `centroids_frac_*.txt` in the run directory.
-- [`dipole`](../utilities/dipole.md) writes `dipole.h5` ($\langle m\bk|\hat{\mathbf v}|n\bk\rangle$ for the GW $\bq \to 0$ head and BSE dipoles) and `parallel_transport.h5` (Berry curvature used for the QSGW velocity commutator $[\mathbf{A}_\bk, \Sigma_\bk]$).
-- [`kin-ion`](../utilities/kin-ion.md) writes `kin_ion.h5` ($\langle m\bk|T + V^{\mathrm{ion}}|n\bk\rangle$), replacing BerkeleyGW's `vxc.dat`.
+[`centroids`](../utilities/centroids.md) defaults to `n_centroids = "auto"` and `refine = "auto"`, estimating the point count from the wavefunction densities and refining whole symmetry orbits off the FFT grid. It writes `centroids_frac_<N>.txt`, and downstream drivers automatically discover a unique `centroids_frac_*.txt` file in the run directory.
+
+[`dipole`](../utilities/dipole.md) writes `dipole.h5`, the velocity matrix $\langle m\bk|\hat{\mathbf v}|n\bk\rangle$ used for the $\bq \to 0$ head in GW and for the optical transitions in BSE. Whenever neighboring $\bk$-points are available, it also writes `parallel_transport.h5`, which holds the Berry curvature used for the velocity commutator $[\mathbf{A}_\bk, \Sigma_\bk]$ in QSGW.
+
+[`kin-ion`](../utilities/kin-ion.md) writes `kin_ion.h5`, the kinetic-plus-ionic matrix $\langle m\bk|T + V^{\mathrm{ion}}|n\bk\rangle$ that replaces BerkeleyGW's `vxc.dat`.
 
 ## 4. GW {: #gw }
 
@@ -134,35 +159,35 @@ $RUN gw.kin_ion_io -i lorrax.toml                # T + V_ion
 $RUN gw.gw_jax -i lorrax.toml
 ```
 
-Key outputs ([gw files](../drivers/gw/files.md)):
+[`gw`](../drivers/gw/index.md) fits the ISDF basis, evaluates $W_\bq$ and $\Sigma^{xc}$, and writes the following main outputs ([gw files](../drivers/gw/files.md)):
 
 | File | Content |
 |---|---|
 | `eqp0.dat`, `eqp1.dat` | QP energies on the irreducible wedge (BerkeleyGW format, eV) |
 | `sigma_diag.dat` | Diagonal $\Sigma$ matrix elements per $\bk$-point and band |
 | `qp_wfn_rotations.h5` | QP eigenbasis $U$ and energies $E^{\mathrm{QP}}_{n\bk}$ |
-| `tmp/isdf_tensors_<N_mu>.h5` | ISDF $V_\bq$, $W_\bq(0)$, `W0_lr`, and head tensors for BSE / downfolding |
+| `tmp/isdf_tensors_<N_mu>.h5` | ISDF $V_\bq$, $W_\bq(0)$, `W0_lr`, and head tensors for BSE and downfolding |
 | `gwjax.out` | Structured run report |
 
-A completed step ends its report with `LORRAX <driver> COMPLETED <clock> · <wall>`. Any validation or runtime failure prints an `ERROR` block showing `found`, `this run needs`, and `fix:` followed by `LORRAX <driver> ERROR ...`.
+A completed step ends its report with `LORRAX <driver> COMPLETED <clock> · <wall>`. When validation or a runtime check fails, LORRAX prints an `ERROR` block showing `found`, `this run needs`, and `fix:`, followed by `LORRAX <driver> ERROR`.
 
-## 5. Excitons and absorption {: #bse }
+## 5. Excitons and next steps {: #bse }
 
 ```bash
 $RUN bse.bse_jax -i lorrax.toml
 ```
 
-[`bse`](../drivers/bse/index.md) reads `tmp/isdf_tensors_<N_mu>.h5`, auto-discovers `dipole.h5` and `eqp1.dat`, interpolates bands, dipoles, and $W(0)$ onto `kgrid_fine` in memory via H-transform and `srlr`, and solves the Tamm–Dancoff BSE for the lowest 20 excitons. It writes `eigenvectors.h5`, `eigenvalues_b{1,2,3}[_noeh].dat`, and `absorption_b{1,2,3}_{eh,noeh}.dat` in BerkeleyGW format (one file per Cartesian polarization). Spinor bands count singly (Si SOC has 8 occupied bands); if a band window cuts a multiplet, add `[expert] band_degeneracy = "snap"`.
+[`bse`](../drivers/bse/index.md) reads `tmp/isdf_tensors_<N_mu>.h5` and automatically discovers `dipole.h5` and `eqp1.dat`. It interpolates the wavefunctions, quasiparticle energies, dipoles, and range-split $W(0)$ onto `kgrid_fine` in memory via the H-transform and solves the Tamm–Dancoff BSE for the lowest 20 excitons. It saves their eigenvectors to `eigenvectors.h5`, writes the interacting and non-interacting transition energies to `eigenvalues_b{1,2,3}[_noeh].dat`, and writes the broadened absorption spectra to `absorption_b{1,2,3}_{eh,noeh}.dat`, one file per Cartesian polarization in BerkeleyGW format. The spectrum is complete up to the energy of the highest computed exciton.
 
-For large supercells, uncomment `[downfold]` in `lorrax.toml` to compress $V$, $W(0)$, and `W0_lr` onto a compact BSE-window basis first ([downfold](../utilities/downfold.md)):
+Spinor bands count singly, so bulk Si with spin–orbit coupling has 8 occupied bands rather than 4. If a requested band window cuts through a degenerate multiplet, add `[expert] band_degeneracy = "snap"` to widen it cleanly. On large supercells, uncomment the `[downfold]` table in `lorrax.toml` to compress $V$, $W(0)$, and `W0_lr` onto a compact BSE-window basis before running BSE ([downfold](../utilities/downfold.md)):
 
 ```bash
 $RUN gw.downfold_cli -i lorrax.toml && cd bse_small && $RUN bse.bse_jax -i bse.in
 ```
 
-## Next {: #next }
+### Where to go next {: #next }
 
-- **Self-consistent GW:** set `calculation = "qsgw"` and `sc = { max_iter = 6, tol_ev = 0.005 }` in `[gw]` ([QSGW](../theory/qsgw.md)).
-- **Metals:** set `frequency_dependence = "tangential"` and `smearing = 0.1` (eV) in `[gw]` ([Metals](../theory/metals.md)).
-- **QP band structure:** run `$RUN bandstructure.htransform -i lorrax.toml` using `[bands] kpath` ([htransform](../utilities/htransform.md)).
-- **Exciton dispersion:** add `[bse] qpath` and run `$RUN bse.exciton_bands -i lorrax.toml` ([exciton-bands](../drivers/exciton-bands/index.md)).
+- Self-consistent GW: set `calculation = "qsgw"` and `sc = { max_iter = 6, tol_ev = 0.005 }` in `[gw]` ([QSGW](../theory/qsgw.md)).
+- Metals: set `frequency_dependence = "tangential"` and `smearing = 0.1` eV in `[gw]` ([Metals](../theory/metals.md)).
+- Quasiparticle band structures: run `$RUN bandstructure.htransform -i lorrax.toml` using `[bands] kpath` ([htransform](../utilities/htransform.md)).
+- Exciton dispersion: add `[bse] qpath` and run `$RUN bse.exciton_bands -i lorrax.toml` ([exciton-bands](../drivers/exciton-bands/index.md)).

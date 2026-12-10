@@ -1,111 +1,132 @@
 # Metals
 
-`gw.efermi` Fixed-$N$ Fermi–Dirac occupations in $\chi^0$, the intraband $\bq\to 0$ head, and $\Sigma$, plus supported routes on metallic systems.
+`[gw] smearing` Fixed-$N$ Fermi–Dirac occupations across $\chi^0$, the intraband $\bq\to 0$ head, and $\Sigma$, and how metallic GW runs are configured in LORRAX.
 {: .page-summary }
 
-<div class="section-cards"></div>
+LORRAX detects metals automatically from fractional occupations in `WFN.h5` rather than from a separate material flag. Once classified as metallic, the entire GW pipeline uses one consistent fixed-$N$ Fermi–Dirac occupation state across the independent-particle polarizability, the intraband $\bq\to 0$ head, and the self-energy, with `[gw] frequency_dependence = "tangential"` serving as the production full-frequency route.
 
 <figure class="flowchart" markdown>
 [![Metals: Fermi–Dirac occupations](../assets/figures/g14.png)](../assets/figures/g14.png)
-<figcaption><strong>Fig. G14.</strong> Fixed-$N$ Fermi–Dirac occupations $f_{n\bk}$ weight $G^>$ ($1-f$) and $G^<$ ($f$) in retarded $\chi^0$, enter the intraband head average, and weight both branches of $\Sigma$.</figcaption>
+<figcaption><strong>Fig. G14.</strong> Fixed-$N$ Fermi–Dirac occupations $f_{n\bk}$ weight the greater branch by $1 - f$ and the lesser branch by $f$ in retarded $\chi^0$, enter the intraband head average, and weight both causal branches of $\Sigma$. Partly filled bands contribute to both $G^>$ and $G^<$.</figcaption>
 </figure>
 
-## <span class="n">1</span> Occupations {: #occupations }
+## Fixed-N Fermi–Dirac occupations {: #occ-map }
 
-`gw.gw_config.infer_material_class` · `gw.efermi.solve_smearing_occupations` · `gw.efermi.band_in_occupation_window`
-{: .in-code }
+If any occupation in `WFN.h5` lies more than $10^{-6}$ away from an integer, LORRAX classifies the system as a metal. Metallic calculations always use Fermi–Dirac occupations with electronic temperature $k_B T$ given by `[gw] smearing` in **eV**, solving for the Fermi level $E_F$ by safeguarded bisection at fixed electron count $N_e$:
 
-<span id="occ-class"></span><span id="occ-fd"></span><span id="occ-support"></span><span id="occ-map"></span><span id="occ-insulator"></span>Any `WFN.h5` occupation farther than $10^{-6}$ from an integer classifies the system as a metal. Metals always use Fermi–Dirac occupations with $k_BT=$ `[gw] smearing` (**in eV**, converted internally to `occ_smearing_width_ry` $=k_BT/\text{Ry}$; required on metals and rejected on insulators), solving $E_F$ at fixed $N_e$:
+$$
+f_{n\bk} = \frac{1}{1 + e^{(E_{n\bk} - E_F)/(k_B T)}},
+\qquad
+\frac{2}{n_{\mathrm{spin}}n_{\mathrm{spinor}}}\sum_{\bk} w_\bk \sum_n f_{n\bk} = N_e.
+$$
 
-$$ f_{n\bk}=\frac{1}{1+e^{(E_{n\bk}-E_F)/k_BT}},\qquad \frac{2}{n_{\mathrm{spin}}n_{\mathrm{spinor}}}\sum_{\bk}w_\bk\sum_n f_{n\bk}=N_e \tag{1.1} $$
+Because `WFN.h5` does not record the DFT smearing width, `[gw] smearing` is required on metals and rejected on insulators. When preparing inputs with Quantum ESPRESSO using `smearing = 'fd'`, convert `degauss` from Rydberg to eV via `smearing = degauss * 13.605693`. At startup, LORRAX verifies that the solved Fermi–Dirac table matches `WFN.h5` to $10^{-8}$ in $N_e$ and $10^{-6}$ in $\max|\Delta f|$.
 
-Match Quantum ESPRESSO `smearing = 'fd'` by converting `degauss` from Ry to eV (`smearing = degauss * 13.605693`); startup checks match `WFN.h5` ($N_e$ to $10^{-8}$, $\max|\Delta f|\le 10^{-6}$). A band enters the occupied/empty branches when $|f|\ge 10^{-5}$ / $|1-f|\ge 10^{-5}$:
+A band belongs to the occupied support whenever $|f_{n\bk}| \ge 10^{-5}$ and to the empty support whenever $|1 - f_{n\bk}| \ge 10^{-5}$, which for Fermi–Dirac occupations corresponds to
 
-$$ \lvert E_{n\bk}-E_F\rvert\le\ln(10^5-1)\,k_BT\approx 11.5\,k_BT \tag{1.2} $$
+$$
+|E_{n\bk} - E_F| \le \ln(10^5 - 1)\,k_B T \approx 11.5\,k_B T.
+$$
 
-In QSGW, each map solves $(f,E_F)$ freshly from its own Hamiltonian ($E_F$ is never mixed; [QSGW §2](qsgw.md#om-occ)). Insulator-only `[expert] occ_broadening` (Methfessel–Paxton) cannot be paired with `[gw] smearing`.
+Partly filled bands near the Fermi surface therefore appear in both supports across $\chi^0$ and $\Sigma$. In QSGW, each iteration solves a fresh $(f, E_F)$ pair from its own Hamiltonian without ever mixing $E_F$, keeping $F[H]$ a pure function of $H$ ([QSGW](qsgw.md#om-occ)). Do not combine `[gw] smearing` with the insulator-only Methfessel–Paxton dial `[expert] occ_broadening`; a metal uses only $k_B T$.
 
-## <span class="n">2</span> Response with fractional occupations {: #response }
+## Independent-particle response with fractional occupations {: #response }
 
-`gw.w_isdf.compute_chi0_contour_fractional`
-{: .in-code }
+Because partially filled bands act as both electrons and holes and transition energies run continuously through zero, LORRAX evaluates the retarded Adler–Wiser polarizability using the exact algebraic identity $f_m - f_n = f_m(1 - f_n) - (1 - f_m)f_n$ (with $m$ at $\bk - \bq$ and $n$ at $\bk$):
 
-<span id="resp-chi"></span>Splitting $f_m-f_n=f_m(1-f_n)-(1-f_m)f_n$ ($m$ at $\bk-\bq$, $n$ at $\bk$) keeps occupied–occupied and empty–empty weights identically zero and turns retarded $\chi^0$ ($t>0$) into two single-band GEMM products per node ($-iG^>_\bR(t)G^<_{-\bR}(-t)+iG^<_\bR(t)G^>_{-\bR}(-t)$):
+$$
+\chi^0_\bq(\br_\mu,\br_\nu;z) = \frac{1}{N_k}\sum_{\bk mn} \frac{f_m(1 - f_n) - (1 - f_m)f_n}{E_m - E_n + z}\,\rho_{mn}(\br_\mu)\,\rho^*_{mn}(\br_\nu),
+\qquad \mathrm{Im}\,z > 0.
+$$
 
-$$ \chi^0_\bq(\br_\mu,\br_\nu;z)=\frac{1}{N_k}\sum_{\bk mn}\frac{f_{m}(1-f_{n})-(1-f_{m})f_{n}}{E_{m}-E_{n}+z}\,\rho_{mn}(\br_\mu)\,\rho^*_{mn}(\br_\nu),\qquad \mathrm{Im}\,z>0 \tag{2.1} $$
+In real time ($t > 0$), these two terms become the retarded product $-i\,G^>_\bR(\br_\mu,\br_\nu;t)\,G^<_{-\bR}(\br_\nu,\br_\mu;-t) + i\,G^<_\bR(\br_\mu,\br_\nu;t)\,G^>_{-\bR}(\br_\nu,\br_\mu;-t)$, where $G^>$ is weighted by $1 - f$ and $G^<$ by $f$. Each time node still requires only two single-band matrix products, and no band-pair array is ever formed. The weights $f(1 - f)$ vanish pointwise on the occupied–occupied and empty–empty blocks. The only cancellation left is in the Fermi shell, where each product is at most $1/4$, so the time quadrature never discretizes a large cancellation.
 
-### <span class="n">2.3</span> Frequency plan, origin and static rows {: #resp-origin }
+<span id="resp-plan"></span><span id="resp-origin"></span>For the scalar head's double-parallel frequency plan ([the q → 0 head](q0-head.md#poles-samples)), metals use a quadratic grading exponent $\alpha = 2$ to concentrate samples near low frequencies and displace the first near-line sample slightly off the zero-energy intraband transitions:
 
-`gw.mpa.sampling` · `gw.w_isdf.compute_chi0_direct_fractional`
-{: .in-code }
+$$
+z_0 = i\varpi_0, \qquad \varpi_0 = 2 \times 10^{-5}\ \mathrm{Ry},
+$$
 
-<span id="resp-plan"></span>On the scalar head's double-parallel plan ([q → 0 head §3.1](q0-head.md#poles-samples), grading $\alpha=2$), the first near-line sample shifts off zero (`[expert] mpa_metal_origin_shift_ry`) and is evaluated directly by an ordered pair scan:
+controlled by `[expert] mpa_metal_origin_shift_ry` (rejected on insulators). Because a damped complex-time quadrature at height $\varpi_0$ would need roughly $10^6$ nodes, LORRAX evaluates this single origin sample directly by an ordered band-pair scan. At strictly static $z = 0$, degenerate pairs use the exact analytical derivative limit rather than a divided difference,
 
-$$ z_0=i\varpi_0,\qquad \varpi_0=2\times 10^{-5}\ \mathrm{Ry} \tag{2.2} $$
+$$
+\lim_{E' \to E}\frac{f(E) - f(E')}{E' - E} = -\frac{\partial f}{\partial E} = \frac{f(1 - f)}{k_B T},
+$$
 
-At static $z=0$, degenerate pairs use the exact derivative limit replacing the $\bq=0$ diagonal block with $\chi_{FS}$ (§3.3):
+and at $\bq = 0$ the diagonal-pair block is replaced by the static Fermi-surface operator $\chi_{FS}$ defined below.
 
-$$ \lim_{E'\to E}\frac{f(E)-f(E')}{E'-E}=-\frac{\partial f}{\partial E}=\frac{f(1-f)}{k_BT} \tag{2.3} $$
+## The intraband response and metallic head {: #head }
 
-## <span class="n">3</span> The intraband term and the metallic head {: #head }
+A metal's long-wavelength limit depends on the order of limits. Taking $\omega \to 0$ first gives Thomas–Fermi screening; taking $q \to 0$ first gives a Drude term that diverges as $1/\omega^2$. Inside the $\Gamma$ cell of the mini-BZ both meet, and the head resolves them sample by sample.
 
-### <span class="n">3.1</span> Drude tensor and intraband/interband split {: #head-drude }
+<span id="head-drude"></span>At high frequencies ($|z| \gg q v_F$), the intraband polarizability behaves as $\bq\cdot D\cdot\bq/z^2$. Using tetrahedron $\delta(E - E_F)$ weights $\bar{w}_{nm} = (w_n + w_m)/2$, spin prefactor $C = 2/(n_{\mathrm{spin}}n_{\mathrm{spinor}})$, and nonlocal velocities from `dipole.h5` ([velocity operator](velocity-operator.md)), LORRAX constructs the multiplet-invariant Drude tensor and directional plasma frequency directly from the electronic structure:
 
-`gw.qsgw_head.head_drude_tensor_sharded` · `gw.fermi_surface.intraband_pair_fraction`
-{: .in-code }
+$$
+D_{ab} = \frac{C}{V_{\mathrm{cell}} N_k}\sum_\bk \sum_{nm} \phi_{nm}\,\bar{w}_{nm}\,v^{a*}_{nm\bk}\,v^b_{nm\bk},
+\qquad
+\omega_{\mathrm{pl}}^2(\hat{\bq}) = 8\pi\,\hat{\bq}\cdot D\cdot\hat{\bq}.
+$$
 
-<span id="head-split"></span>With tetrahedron $\delta(E-E_F)$ weights $\bar w_{nm}=(w_n+w_m)/2$, $C=2/(n_{\mathrm{spin}}n_{\mathrm{spinor}})$, and nonlocal velocities ([Velocity operator](velocity-operator.md)), the multiplet-invariant Drude tensor and smooth intraband/interband split (using cell second moment $Q_{ab}$; $\phi=1$ for $|\Delta|<10^{-6}$ Ry, keeping $S+D$ $f$-sum invariant) are
+Free electrons give $D = 2n$, i.e. $\omega_{\mathrm{pl}}^2 = 16\pi n$ Ry². No fitted or experimental plasma frequency enters.
 
-$$ D_{ab}=\frac{C}{V_{\mathrm{cell}}N_k}\sum_\bk\sum_{nm}\phi_{nm}\,\bar w_{nm}\,v^{a*}_{nm\bk}\,v^b_{nm\bk},\qquad \omega_{\mathrm{pl}}^2(\hat\bq)=8\pi\,\hat\bq\cdot D\cdot\hat\bq \tag{3.1} $$
+A near-degenerate pair at the Fermi level is neither purely interband nor purely intraband on a finite grid. LORRAX splits every pair continuously using a two-band Padé weight built from the mini-BZ cell's Coulomb-weighted second moment $Q_{ab}$:
 
-$$ \phi_{nm}=\frac{\epsilon^2_{nm}}{\Delta^2_{nm}+\epsilon^2_{nm}},\qquad \epsilon^2_{nm}=\mathrm{tr}\,Q\,\big[\delta v\,\delta v^{\mathsf T}+4\,\mathrm{Re}\,v^*_{nm}v^{\mathsf T}_{nm}\big],\qquad \delta v=v_{mm}-v_{nn} \tag{3.2} $$
+$$
+\phi_{nm} = \frac{\epsilon^2_{nm}}{\Delta^2_{nm} + \epsilon^2_{nm}},
+\qquad
+\epsilon^2_{nm} = \mathrm{tr}\,Q\,\big[\delta v\,\delta v^{\mathsf T} + 4\,\mathrm{Re}\,v^*_{nm}v^{\mathsf T}_{nm}\big],
+\qquad
+\delta v = v_{mm} - v_{nn}.
+$$
 
-### <span class="n">3.3</span> Cell average and Thomas–Fermi limit {: #head-tf }
+The interband tensor $S_{ab}$ keeps $1 - \phi_{nm}$ while the intraband term takes $\phi_{nm}$ (exact degeneracies with $|\Delta_{nm}| < 10^{-6}$ Ry take $\phi_{nm} = 1$), leaving the combined $S + D$ $f$-sum exact.
 
-`gw.fermi_surface.FermiSurfaceIntraband`
-{: .in-code }
+<span id="head-tf"></span>Inside the mini-BZ cell average, the Drude limit is replaced at every sample $\bq$ by the anisotropic Lindhard intraband response $\chi^{\mathrm{intra}}(\bq, z)$ computed from the band velocities [1]:
 
-<span id="head-routes"></span>Inside the mini-BZ cell average, the anisotropic Lindhard function $\chi^{\mathrm{intra}}(\bq,z)$ smoothly bridges Drude ($|z|\gg qu$) to static Thomas–Fermi ($z\to 0$, $\chi^{\mathrm{intra}}\to -N_0$):
+$$
+\bar{W}^c_{00}(z) = \left\langle \frac{v(\bq)}{1 - v(\bq)\,\big[\bq\cdot S(z)\cdot\bq + \chi^{\mathrm{intra}}(\bq, z)\big]} \right\rangle_{\mathrm{mBZ}} - \bar{v}_{00}.
+$$
 
-$$ \bar W^c_{00}(z)=\Big\langle\frac{v(\bq)}{1-v(\bq)\,\big[\bq\cdot S(z)\cdot\bq+\chi^{\mathrm{intra}}(\bq,z)\big]}\Big\rangle_{\mathrm{mBZ}}-\bar v_{00} \tag{3.3} $$
+Because $\chi^{\mathrm{intra}}(\bq, z)$ smoothly connects the Drude regime ($|z| \gg q v_F$) to $-N_0$ as $z \to 0$—where $N_0 = \frac{C}{V_{\mathrm{cell}} N_k}\sum_{n\bk} w_{n\bk}$ is the Fermi-level density of states per volume—the static head naturally recovers Thomas–Fermi screening on top of the interband dielectric tensor:
 
-$$ \bar W_{00}(0)=\Big\langle\frac{8\pi}{\bq\cdot\epsilon_\infty\cdot\bq+\kappa^2}\Big\rangle_{\mathrm{mBZ}},\qquad \epsilon_\infty=1-8\pi S(0),\qquad \kappa^2=8\pi N_0 \tag{3.4} $$
+$$
+\bar{W}_{00}(0) = \left\langle \frac{8\pi}{\bq\cdot\epsilon_\infty\cdot\bq + \kappa^2} \right\rangle_{\mathrm{mBZ}},
+\qquad
+\epsilon_\infty = 1 - 8\pi S(0),
+\qquad
+\kappa^2 = 8\pi N_0.
+$$
 
-Under `head_correction = "full"`, dressing the $\Gamma$ body with $\chi_{FS}=-C\sum_{n\bk}w_{n\bk}u_{n\bk}u_{n\bk}^{\mathsf T}$ ($u=\sum_\sigma|\psi|^2$) via $W_{\mathrm{st}}=(1-W_\Gamma\chi_{FS})^{-1}W_\Gamma$ gives $0<\kappa^2_{\mathrm{eff}}\le\kappa^2$. This folded head runs on all bulk (`coulomb_truncation = "none"`; 2D slabs unsupported) tangential metals — including broken-TRS metals using static Thomas–Fermi at $z=0$. Per-map QSGW heads (`sc.head_update = "berry"` / `"dft_velocity"`) require `frequency_dependence = "tangential"`.
+Under the default `head_correction = "full"`, LORRAX dresses the headless $\Gamma$ body with the static intraband operator $\chi_{FS} = -C\sum_{n\bk} w_{n\bk} u_{n\bk} u_{n\bk}^{\mathsf T}$, where $u_{n\bk}(\br_\mu) = \sum_\sigma |\psi_{n\bk\sigma}(\br_\mu)|^2$, via $W_{\mathrm{st}} = (1 - W_\Gamma\chi_{FS})^{-1}W_\Gamma$, yielding an effective screening wavevector $0 < \kappa^2_{\mathrm{eff}} \le \kappa^2$. This folded metallic head works on all bulk tangential metals (`coulomb_truncation = "none"`), including magnetic metals with broken time-reversal symmetry, which fold the signed $\Gamma$ body using static Thomas–Fermi at $z = 0$. Two-dimensional metallic slabs are not yet supported.
 
-## <span class="n">4</span> Screening and Σ on a metal {: #sigma }
+## Self-energy and supported routes on metals {: #refusals }
 
-`gw.mpa.sigma._branches` · `gw.head_correction.compute_complex_pole_head_sigma_diag`
-{: .in-code }
+Production metallic GW and QSGW runs use `[gw] frequency_dependence = "tangential"` ([tangential W](tangential-w.md#bank-accuracy)). The causal branches keep their topology; their membership becomes a weight, with $1 - f_m$ weighting the empty branch and $f_m$ weighting the occupied branch:
 
-<span id="sigma-w"></span><span id="sigma-branches"></span><span id="sigma-head"></span>Production metal runs use `frequency_dependence = "tangential"` ([Tangential W §6.3](tangential-w.md#bank-accuracy)), weighting $\Sigma^c$ branches by $1-f_m$ and $f_m$ and adding the occupation-weighted scalar head (on-shell reducing to static Thomas–Fermi (3.4); exchange checks $N_e$ to $10^{-8}$ and verifies matching head occupations):
+$$
+\Sigma^c_{n\bk}(\omega) = \sum_{\bq mj} \lvert\langle n\bk|b_{j\bq}|m\,\bk-\bq\rangle\rvert^2 \left[\frac{1 - f_m}{\omega - E_m - \Omega_{j\bq} + i\eta} + \frac{f_m}{\omega - E_m + \Omega_{j\bq} - i\eta}\right].
+$$
 
-$$ \Sigma^c_{n\bk}(\omega)=\sum_{\bq mj}\lvert\langle n\bk|b_{j\bq}|m\,\bk-\bq\rangle\rvert^2\Big[\frac{1-f_m}{\omega-E_m-\Omega_{j\bq}+i\eta}+\frac{f_m}{\omega-E_m+\Omega_{j\bq}-i\eta}\Big] \tag{4.1} $$
+The dynamic $\bq\to 0$ head uses the exact same per-state occupations, reducing on shell to
 
-$$ \Sigma^{c,\mathrm{head}}_{n\bk}(E_{n\bk})=\frac{\tfrac12-f_{n\bk}}{V_{\mathrm{cell}}N_k}\,\bar W^c_{00}(z\to 0) \tag{4.2} $$
+$$
+\Sigma^{c,\mathrm{head}}_{n\bk}(E_{n\bk}) = \frac{\tfrac{1}{2} - f_{n\bk}}{V_{\mathrm{cell}} N_k}\,\bar{W}^c_{00}(z \to 0).
+$$
 
-## <span class="n">5</span> Supported routes and limits {: #refusals }
+On-shell energies and QSGW maps therefore see the static head; the intraband shape moves $Z$ and off-shell values.
 
-<span id="ref-treatments"></span><span id="ref-deck"></span>
+Routes that assume a band gap or integer occupations stop during input validation on metallic wavefunctions:
 
-| Setting | Status on metals | Notes |
+| Setting | Behavior on metals | Notes |
 |---|---|---|
 | `frequency_dependence = "tangential"` | <span class="status production">Production</span> | Insulators, metals, and broken-TRS metals |
-| `frequency_dependence = "hf"` / `"cd"` | Supported | Exchange only; pole-free CD (`head_correction = "off"`) |
+| `frequency_dependence = "hf"` or `"cd"` | Supported | Bare exchange; pole-free CD (`head_correction = "off"`) |
 | `frequency_dependence = "mpa"` | TRS metals only | Broken-TRS metals stop with an error |
-| `"cohsex"`, `"gn_ppm"`, `"hl_ppm"`, `"bse_ladder"`, `"w_rpa_resolvent"`, `interband_commutator` | Unsupported | Require a gapped insulator (stop during validation) |
+| `"cohsex"`, `"gn_ppm"`, `"hl_ppm"`, `"bse_ladder"`, `"w_rpa_resolvent"`, `interband_commutator` | Unsupported | Require a gapped insulator and stop at validation |
 
-Deck checks: `[gw] smearing > 0` (eV, not paired with `occ_broadening > 0`), `[system] coulomb_truncation = "none"` for the metallic head, `tangential` for per-map QSGW heads, and `dipole.h5` matching operator, WFN, and band window ([q → 0 head §1.4](q0-head.md#sources)).
+In addition, metallic runs verify several consistency conditions at startup: `[gw] smearing` must be positive and not paired with `[expert] occ_broadening > 0`, `[system] coulomb_truncation` must be `"none"` whenever the metallic head is active, per-map QSGW head updates via `"berry"` or `"dft_velocity"` require `frequency_dependence = "tangential"`, and `dipole.h5` must match the active wavefunction file, velocity operator, and band window ([the q → 0 head](q0-head.md#sources)).
 
-## Notation {: #notation }
+## References
 
-| Symbol | Meaning |
-|---|---|
-| $f_{n\bk}, E_F, k_BT$; $C, \rho_{mn}$ | Fermi–Dirac occupation, Fermi level, `[gw] smearing`; $2/(n_{\mathrm{spin}}n_{\mathrm{spinor}})$, pair density |
-| $z_0=i\varpi_0$; $D_{ab}, \phi_{nm}, Q_{ab}$ | shifted head origin; Drude tensor, intraband split, cell second moment |
-| $\chi^{\mathrm{intra}}, N_0, \kappa^2, \epsilon_\infty$ | Lindhard intraband response, $E_F$ DOS, Thomas–Fermi $8\pi N_0$, $1-8\pi S(0)$ |
-
-## References {: #refs }
-
-1. J. Lindhard, K. Dan. Vidensk. Selsk. Mat.-Fys. Medd. 28, 8 (1954); S. L. Adler, Phys. Rev. 126, 413 (1962); N. Wiser, Phys. Rev. 129, 62 (1963).
-2. H. N. Rojas, R. W. Godby and R. J. Needs, Phys. Rev. Lett. 74, 1827 (1995); M. Kim, G. J. Martyna and S. Ismail-Beigi, Phys. Rev. B 101, 035139 (2020); D. A. Leon *et al.*, Phys. Rev. B 107, 155130 (2023).
+1. J. Lindhard, *K. Dan. Vidensk. Selsk. Mat.-Fys. Medd.* **28**, 8 (1954); S. L. Adler, *Phys. Rev.* **126**, 413 (1962); N. Wiser, *Phys. Rev.* **129**, 62 (1963).
+2. H. N. Rojas, R. W. Godby, and R. J. Needs, *Phys. Rev. Lett.* **74**, 1827 (1995); M. Kim, G. J. Martyna, and S. Ismail-Beigi, *Phys. Rev. B* **101**, 035139 (2020); D. A. Leon, A. Ferretti, D. Varsano, E. Molinari, and C. Cardoso, *Phys. Rev. B* **107**, 155130 (2023).

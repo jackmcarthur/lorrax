@@ -3,7 +3,7 @@
 `bandstructure.htransform` Interpolates DFT, G$_0$W$_0$, or QSGW band structures along a Brillouin-zone path, with optional spin, atomic-orbital, or orbital-moment coloring.
 {: .page-summary }
 
-Uses the [H-transform method](htransform.md) to evaluate band energies and optional band-character projections along a high-symmetry path; shared window, basis, and QP keys are on the [overview](htransform.md#keywords).
+The standalone [H-transform utility](htransform.md) evaluates band energies and optional band-character projections along a high-symmetry path from a coarse-grid calculation. Shared window, basis, and quasiparticle keys are documented on the [overview](htransform.md#keywords).
 {: .lead }
 
 ## Running {: #run }
@@ -14,17 +14,15 @@ Uses the [H-transform method](htransform.md) to evaluate band energies and optio
     ```
 === "Perlmutter"
     ```bash
-    source config/perlmutter/gpu_env.sh
-    srun -N 1 -n 4 -c 16 --cpu-bind=threads --threads-per-core=1 \
-      --gpus-per-node=4 src/ffi/cpp/select_gpu.sh \
-      .venv/bin/python -u -m bandstructure.htransform -i lorrax.toml
+    source $SCRATCH/lorrax/lorrax-env.sh
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax-run python -u -m bandstructure.htransform -i lorrax.toml
     ```
 === "Frontera"
     ```bash
-    "$LORRAX_PY" -u -m bandstructure.htransform -i lorrax.toml  # in a copy of config/frontera/templates/gw_dev.sbatch
+    $LORRAX_PY -u -m bandstructure.htransform -i lorrax.toml
     ```
 
-Add `[bands]` to your `lorrax.toml` (centroids and QP files are auto-discovered from the deck directory; legacy `[cohsex]` INI + `K_POINTS {crystal_b}` decks also work):
+Add a `[bands]` section to your existing `lorrax.toml`. Centroid tables and quasiparticle files are discovered automatically from the deck directory, and legacy `[cohsex]` INI decks with `K_POINTS {crystal_b}` blocks remain supported:
 
 ```toml
 [system]
@@ -37,54 +35,57 @@ ncond = 8
 
 [bands]
 kpath           = { points = ["G", "M", "K", "G"], n_per_segment = 20 }
-# Non-hexagonal cells: use explicit crystal coords/labels instead of points:
+# Non-hexagonal cells: pass explicit crystal coordinates and labels instead:
 # kpath         = { coords = [[0,0,0], [0.5,0,0], [0.5,0.5,0]], labels = ["G","X","M"], n_per_segment = 20 }
 eqp_corrections = "auto"   # uses qp_wfn_rotations.h5 if [gw] calculation = "qsgw", else eqp1.dat
 ```
 
-Override QP inputs on the CLI with `-wfn WFN_qp.h5`, `--qp-rotations qp_wfn_rotations.h5`, or `--eqp-file eqp1.dat`.
+You can override quasiparticle inputs on the command line with `-wfn WFN_qp.h5`, `--qp-rotations qp_wfn_rotations.h5`, or `--eqp-file eqp1.dat`.
 
 ## Band character {: #character }
 
-Set `[bands] color = [...]` (or repeat `--color`; requires a 2-component spinor WFN) to write `bands_<color>.png` and `band_operators_path.npz`:
+Set `[bands] color = [...]` or repeat `--color` on a two-component spinor wavefunction to write `bands_<color>.png` plots and `band_operators_path.npz`:
 
-- **Spin (`"spin"`):** $\langle\boldsymbol\sigma\cdot\hat{\mathbf n}\rangle$ along the QE-schema magnetization axis $\hat{\mathbf n}$ (default $z$).
-- **Atomic orbital (`"orbital:d"`, `"orbital:Fe:d"`):** Weight on Löwdin-orthogonalized atomic orbitals (`s`/`p`/`d`/`f`, optionally per element) from `PP_PSWFC` in `*.upf` files in the deck directory.
-- **Orbital moment (`"orbital"`):** Multiplet-averaged $\hat{\mathbf n}\cdot\mathbf m_{n\bk}$. Under `lorrax.toml`, `dipole_qsgw.h5` or `dipole.h5` is auto-discovered (or pass `--velocity`); see [Orbital magnetization](../theory/orbital-magnetization.md).
+- **Spin (`"spin"`):** Colors each band by $\langle\boldsymbol\sigma\cdot\hat{\mathbf n}\rangle$ along the magnetization axis $\hat{\mathbf n}$ read from the authenticating Quantum ESPRESSO schema, defaulting to $z$.
+- **Atomic orbital (`"orbital:d"`, `"orbital:Fe:d"`):** Colors by the weight on Löwdin-orthogonalized `s`, `p`, `d`, or `f` atomic orbitals, optionally restricted to one element, taken from `PP_PSWFC` records in `*.upf` files in the deck directory.
+- **Orbital moment (`"orbital"`):** Colors by the multiplet-averaged band orbital moment $\hat{\mathbf n}\cdot\mathbf m_{n\bk}$. Under `lorrax.toml`, `dipole_qsgw.h5` or `dipole.h5` is auto-discovered from the deck directory, or you can name it with `--velocity` ([Orbital magnetization](../theory/orbital-magnetization.md)).
 
 ## Keywords {: #keywords }
 
 ### `kpath` / `K_POINTS {crystal_b}` {: .kw data-type="table | block" data-default="required for path" #k-points }
-Accepts three `lorrax.toml` `[bands] kpath` forms (default `n_per_segment = 16`): `{ points = [...], n_per_segment = 20 }` (built-in labels `G`/`GAMMA`/`Γ`, `M`, `K`, `A`, `H`, `L` only), `{ coords = [[...]], labels = [...], n_per_segment = 20 }` (or `counts = [...]`), or `{ segments = [{ k = [...], n = 20, label = "G" }, ...] }`. Legacy INI decks use QE's `K_POINTS {crystal_b}` ($1 + \sum_{i<N} n_i$ points). Returned bands are the `nval + ncond` eigenstates with largest weight in the interpolated returned-window projector, sorted by energy.
+
+In `lorrax.toml`, `[bands] kpath` accepts three forms (with `n_per_segment = 16` by default). Hexagonal cells can use shorthand point names via `{ points = ["G", "M", "K", "G"], n_per_segment = 20 }`, which recognizes `G`/`GAMMA`/`Γ`, `M`, `K`, `A`, `H`, and `L`. General crystals specify explicit fractional coordinates through `{ coords = [[...]], labels = [...], n_per_segment = 20 }` (or per-segment `counts = [...]`) or `{ segments = [{ k = [...], n = 20, label = "G" }, ...] }`.
+
+Legacy INI decks use Quantum ESPRESSO's `K_POINTS {crystal_b}` block, where each corner's integer count gives the number of steps along the segment starting at that corner, yielding $1 + \sum_{i<N} n_i$ points in total. Along any path, LORRAX returns the `nval + ncond` eigenstates with the largest weight in the interpolated returned-window projector, sorted by energy.
 
 Path & operator flags
 {: .kw-group }
 
 | Key / flag | Default | Meaning |
 |---|---|---|
-| `-o`, `--output-file`, `--plot` | `bandstructure.dat`, off | Band table output path; interactive matplotlib plot |
-| `[bands] color` / `--color` | none | `spin`, `orbital`, or `orbital:[EL:]l` (repeatable) |
+| `-o`, `--output-file`, `--plot` | `bandstructure.dat`, off | Band table output path; interactive matplotlib preview |
+| `[bands] color` / `--color` | none | Band-character coloring: `spin`, `orbital`, or `orbital:[EL:]l` |
 | `--velocity`, `--moments-grid` | auto for `orbital`, none | `dipole*.h5` matching the WFN; uniform `NX NY NZ` grid for `moments.txt` |
-| `[gw] smearing` | unset (`1e-4` Ry step) | Fermi–Dirac $k_B T$ (eV in TOML; `occ_smearing_width_ry` in INI) for moment sums |
+| `[gw] smearing` | unset (`1e-4` Ry step) | Fermi–Dirac $k_B T$ for moment sums (eV in TOML; `occ_smearing_width_ry` in INI) |
 
 ## Output format {: #output }
 
 <div class="file-list" markdown>
 
 `bandstructure.dat`
-:   Path band energies (eV) relative to path VBM (insulators) or QE's DFT $E_F$ (metals).
+:   Interpolated band energies along the path in eV, referenced to the path VBM for insulators or QE's DFT $E_F$ for metals.
 
 `htransform.out`
-:   `RESULTS` prints all bands if $\le 16$, else top 4 valence + 4 conduction bands around VBM, path gap, energy zero, and coincident coarse-$\bk$ error.
+:   Summary table listing all returned bands when there are at most 16 (otherwise the top 4 valence and 4 conduction bands around the VBM), together with the path gap, energy zero, and coincident coarse-$\bk$ check.
 
 `bands_<color>.png`, `band_operators_path.npz`, `moments.txt`
-:   Band-character plots, operator arrays, and uniform-grid spin moments.
+:   Colored band plots, raw path operator arrays, and uniform-grid spin moments.
 
 </div>
 
 ### `bandstructure.dat` {: #bandstructure-dat }
 
-Plain text: four header lines (`# energy_zero=VBM` for insulators, `# energy_zero=E_F (DFT)` for metals from QE `data-file-schema.xml`), then `idx_k idx_b kx ky kz s energy_eV` (0-based path index, window-relative band `idx_b` = absolute `b0 + idx_b`, crystal coords, cumulative arc length `s`, shifted energy in eV):
+Each file is a plain-text table beginning with four comment headers that report `# energy_zero=VBM` for insulators or `# energy_zero=E_F (DFT)` for metals. Each data row gives the 0-based path index `idx_k`, window-relative band index `idx_b` (absolute band `b0 + idx_b`), crystal coordinates, cumulative arc length `s`, and shifted energy in eV:
 
 ```text
 # idx_k idx_b kx ky kz s energy_eV
@@ -98,7 +99,8 @@ Plain text: four header lines (`# energy_zero=VBM` for insulators, `# energy_zer
 ## Input checks and errors {: #refusals }
 
 !!! warning "When the driver stops"
-    - Unrecognized label in `kpath.points` (use `coords`+`labels`); metal WFN lacking a matching `data-file-schema.xml` with `fermi_energy`; subspace-selection tie wider than the multiplet tolerance.
-    - `--velocity` paired with `--eqp-file`/`--qp-rotations`; `--color orbital` without velocity; non-spinor WFN (`nspinor != 2`) with any `--color`, `--velocity`, or `--moments-grid`; `--color`/`--plot` without a path; `--color orbital:[EL:]l` without `*.upf` files; `--moments-grid` top band occupied above $10^{-6}$ (raise `ncond`).
+    - Unrecognized label in `kpath.points` (use `coords` and `labels` for non-hexagonal cells), a metal wavefunction lacking a matching `data-file-schema.xml` with `fermi_energy`, or a band-selection tie wider than the multiplet tolerance.
+    - Non-spinor wavefunction (`nspinor != 2`) combined with `--color`, `--velocity`, or `--moments-grid`, or `--color`/`--plot` requested without a path.
+    - `--velocity` paired with `--eqp-file` or `--qp-rotations`, `--color orbital` without a velocity file, `--color orbital:[EL:]l` without `*.upf` files in the deck directory, or `--moments-grid` with a top band occupied above $10^{-6}$ (raise `ncond`).
 
-Shared window, basis, and QP checks are on the [overview](htransform.md#refusals).
+Shared window, basis, and quasiparticle checks are listed on the [overview](htransform.md#refusals).

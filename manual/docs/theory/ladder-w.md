@@ -1,67 +1,85 @@
 # Ladder vertex corrections
 
-`[gw] screening = "bse_ladder"` Screening with the electron–hole ladder via matrix-free products with the Bethe–Salpeter Hamiltonian.
+`[gw] screening = "bse_ladder"` Screening with the electron–hole ladder vertex via matrix-free resolvent solves with the Bethe–Salpeter Hamiltonian.
 {: .page-summary }
 
-<div class="section-cards"></div>
+The RPA screens the Coulomb interaction by independent electron–hole pairs. When the electron and the hole of each virtual pair attract each other, the response of the system grows, and the screened interaction changes accordingly. In the language of diagrams this attraction is the ladder series of the two-particle vertex, the same series that produces bound excitons in the Bethe–Salpeter equation [1, 2]. Setting `[gw] screening = "bse_ladder"` includes these electron–hole ladder diagrams inside $W$ for one-shot insulating GW calculations (`calculation = "g0w0"`), correcting much of RPA's underestimation of dielectric screening while keeping $\Sigma = iGW$ and using RPA $W(0)$ as the static rung.
 
-## <span class="n">1</span> Vertex corrections in W {: #vertex }
+## From the RPA to the Bethe–Salpeter resolvent {: #vertex }
 
-RPA screens via independent electron–hole pairs, typically underestimating dielectric screening and overestimating QSGW gaps [3, 4]. Adding electron–hole attraction inserts the two-particle ladder vertex — the same series that binds excitons in BSE [1, 2]. In the [resolvent form of $W$](w-structure.md#resolvent), this replaces $H^{\mathrm{RPA}}$ with $H^{\mathrm{BSE}}$ (adding the static direct rung $W(0)$):
+In a self-consistent GW calculation, RPA screening typically underestimates dielectric constants and overestimates quasiparticle band gaps [3, 4]. Within the [resolvent form of $W$](w-structure.md#resolvent), inserting the electron–hole ladder is simply a change of particle–hole Hamiltonian:
 
-$$ W^c_\bq(z)=\phi_\bq\,(z-H_\bq)^{-1}\sigma\,\phi_\bq^\dagger,\qquad \phi_{mn\bk\bq}(\mu)=\sum_{\mu'}V_\bq(\mu,\mu')\,\psi^*_{m\bk}(\br_{\mu'})\,\psi_{n\bk+\bq}(\br_{\mu'}) \tag{1.1} $$
+$$
+W^c_\bq(z) = \phi_\bq\,(z - H_\bq)^{-1}\sigma\,\phi_\bq^\dagger,
+\qquad
+\phi_{mn\bk\bq}(\mu) = \sum_{\mu'} V_\bq(\mu,\mu')\,\psi^*_{m\bk}(\br_{\mu'})\,\psi_{n\bk+\bq}(\br_{\mu'}).
+$$
 
-LORRAX evaluates ladder $W$ in one-shot GW (`calculation = "g0w0"`), using RPA $W(0)$ as the static rung and $\Sigma=iGW$ (no vertex in $\Sigma$, and no self-consistent ladder loop).
+Using $H_\bq = H^{\mathrm{RPA}}_\bq$ (transition energies plus bare exchange) recovers standard RPA screening. Replacing it with $H_\bq = H^{\mathrm{BSE}}_\bq$, which adds the direct attraction mediated by static RPA $W(0)$, sums the complete electron–hole ladder in $W$ [4]. LORRAX evaluates this ladder screening in one-shot GW without vertex corrections in $\Sigma$ and without a self-consistent ladder loop.
 
-## <span class="n">2</span> Matrix-free resolvent, spin and head {: #products }
+The matrix $H^{\mathrm{BSE}}_\bq$ is never constructed explicitly. Instead, GMRES solves $(z - H_\bq)^{-1}\sigma\phi^\dagger_\bq r$ for each probe vector $r$ using matrix-free ISDF products: the bare exchange term contracts through $V_\bq$, while the direct ladder term forms the pair amplitude $\Phi_\bk(\br_\mu,\br_\nu)$, convolves it with $W_\bR(\mu,\nu)$ by FFT across the $\bk$-grid, and transforms back ([BSE theory](../drivers/bse/theory.md#hx)). At momentum transfer $\bq$, the resonant $c(\bk+\bq)v(\bk)$ and antiresonant $v(\bk+\bq)c(\bk)$ branches keep their own distinct orbitals, energies, and vertices without assuming real wavefunctions, and every GMRES solve verifies its true residual. For $N_t = n_v n_c N_k$ transitions, one matrix-free product scales as
 
-`bse.bse_stack_matvec.build_bse_stack_matvec`
-{: .in-code }
+$$
+\mathcal{C}_{HX} \sim N_k N_\mu^2(n_v + n_c) + N_\mu^2 N_k \log N_k,
+\qquad
+\mathcal{M}_{HX} \sim 16 N_\mu^2 N_k\ \text{bytes}
+$$
 
-<span id="branches"></span><span id="scalar-spin"></span>$H^{\mathrm{BSE}}_\bq$ is never formed. GMRES applies $(z-H_\bq)^{-1}\sigma\phi^\dagger_\bq r$ via matrix-free ISDF products (exchange through $V_\bq$, ladder through FFT convolution with $W_\bR$, [BSE theory §3](../drivers/bse/theory.md#hx)), keeping distinct resonant ($c(\bk+\bq)v(\bk)$) and antiresonant ($v(\bk+\bq)c(\bk)$) branches and checking true residuals on every solve (spinors quadruple $\Phi$; Krylov vectors add to peak memory):
+globally across the processor mesh, with two-component spinors multiplying $\Phi$ storage by four and Krylov subspace vectors adding to peak memory.
 
-$$ \mathcal C_{HX}\sim N_kN_\mu^2\,(n_v+n_c)+N_\mu^2\,N_k\log N_k,\qquad \mathcal M_{HX}\sim 16\,N_\mu^2N_k\ \text{bytes} \tag{2.1} $$
+For a closed-shell scalar calculation without spin–orbit coupling, $H^{\mathrm{BSE}}$ decouples into a singlet block and three equivalent triplet blocks [5]:
 
-On closed-shell scalar WFNs, $H^{\mathrm{BSE}}$ decouples into singlet and triplet blocks [5]; the charge vertex projects solely onto the singlet (`2V` exchange, `-W_d` direct rung; `[bse] spin_channel = "triplet"` solves a separate excitation channel):
+$$
+A_S = D + 2V - W_d, \qquad A_T = D - W_d,
+$$
 
-$$ A_S=D+2V-W_d,\qquad A_T=D-W_d \tag{2.2} $$
+with matching exchange weights in the coupling blocks. The charge vertex is the identity in spin space. It projects onto the normalized singlet with amplitude $\sqrt{2}$ and has no projection onto any triplet, so $W = v + v\chi v$ needs only the singlet resolvent. The spin factor of 2 multiplies only the bare exchange $V$, never the screened direct attraction $W_d$ (triplet optical excitations are computed separately in BSE via `[bse] spin_channel = "triplet"`).
 
-### <span class="n">2.3</span> Frequency treatments and the head {: #head }
+## Tangential sampling and the q → 0 head {: #head }
 
-Under `frequency_dependence = "tangential"`, GMRES solves supply $W^c$, exact $\partial_sW^c$, and ladder moments $M_1=\mathcal CH\mathcal B/2$, $M_3=\mathcal CH^3\mathcal B/2$ ([Analytic structure of W §4](w-structure.md#transfer)); unconverged solves stop the run before fitting. Velocity matrix elements build a $3\times 3$ microscopic tensor $\Xi(z)$ already containing local fields and the static ladder rung, so the $\bq\to 0$ head restores only the macroscopic Coulomb channel once before mini-BZ averaging (no second RPA wing fold, [q → 0 head §1.4](q0-head.md#sources)):
+Under `frequency_dependence = "tangential"`, matrix-free GMRES solves supply every support sample $W^c_\bq(z_a)$ and its exact frequency derivative $\partial_s W^c_\bq(z_a)$, while applying $H^{\mathrm{BSE}}_\bq$ directly yields the exact ladder moments $M_1 = \mathcal{C} H \mathcal{B}/2$ and $M_3 = \mathcal{C} H^3 \mathcal{B}/2$ ([analytic structure of W](w-structure.md#transfer)). Any unconverged GMRES solve stops the run before the Loewner pencil is fitted.
 
-$$ \bar W^c_{00}(z)=\Big\langle\frac{v(\bq)^2\,q_a\Xi_{ab}(z)\,q_b}{1-v(\bq)\,q_a\Xi_{ab}(z)\,q_b}\Big\rangle_{\mathrm{mBZ}} \tag{2.3} $$
+At $\bq \to 0$, velocity matrix elements build a $3\times 3$ microscopic response tensor $\Xi_{ab}(z)$ from the full BSE resolvent. Because $\Xi(z)$ already includes both local-field effects and the static ladder rung, the head restores only the macroscopic long-wavelength Coulomb channel once before averaging over the mini-BZ—avoiding any second RPA wing fold ([the q → 0 head](q0-head.md#sources)):
 
-Under tangential screening, the scalar head is fitted with a validated positive pole sum; constant overrides (`vhead`, `whead_0freq`, `whead_imfreq`), `head_minibz_average = true`, and `mc_average_placement != "off"` are not supported.
+$$
+\bar{W}^c_{00}(z) = \left\langle \frac{v(\bq)^2\,q_a \Xi_{ab}(z)\,q_b}{1 - v(\bq)\,q_a \Xi_{ab}(z)\,q_b} \right\rangle_{\mathrm{mBZ}}.
+$$
 
-## <span class="n">3</span> Cost against a dense kernel {: #scaling }
+On the tangential route, this scalar head is fitted with a validated positive pole sum. Constant head overrides (`vhead`, `whead_0freq`, `whead_imfreq`), `head_minibz_average = true`, and non-`"off"` values of `mc_average_placement` are not supported with ladder screening.
 
-Matrix-free ISDF products scale as $N_k\log N_k$ per $\bq$ (vs. $N_k^2$ memory and $N_k^3$ time for a dense $N_t\times N_t$ kernel) and run over the entire $\chi^0$ band window without subspace truncation:
+## Scaling compared with a dense kernel {: #scaling }
 
-| One $\bq$, $n_v=100$, $n_c=900$, $N_k=12^3$, $N_\mu=4000$ | Memory |
+Building a dense $N_t \times N_t$ Bethe–Salpeter kernel at each $\bq$ requires $O(N_k^2)$ memory and $O(N_k^3)$ operations, which quickly becomes impossible when hundreds of empty bands are included. Matrix-free ISDF products instead grow as $N_k\log N_k$ per $\bq$ and operate across the entire $\chi^0$ band window. In effect, the Bethe–Salpeter equation is solved over hundreds of bands so that the screened interaction is converged with respect to the transition subspace, leaving only the band window itself to converge.
+
+| One $\bq$, $n_v = 100$, $n_c = 900$, $N_k = 12^3$, $N_\mu = 4000$ | Memory |
 |---|---|
-| Dense kernel ($N_t=1.56\times 10^8$, complex128) | $16N_t^2\approx 0.39$ EB |
-| Matrix-free: $W_\bR$ + one $\Phi$ / band values $\psi$ | $0.88$ TB / $0.11$ TB |
+| Dense kernel ($N_t = 1.56\times 10^8$, complex128) | $16 N_t^2 \approx 0.39$ EB |
+| Matrix-free: $W_\bR$ and one trial $\Phi$ | $2 \times 16 N_\mu^2 N_k \approx 0.88$ TB |
+| Matrix-free: band values $\psi$ at the centroids | $16 N_k(n_v + n_c)N_\mu \approx 0.11$ TB |
 
-## <span class="n">4</span> In LORRAX {: #lorrax }
+The matrix-free figures reflect one scalar trial vector; spinor branches, probe block widths, and Krylov vectors add to actual peak memory.
 
-Omit `[gw] screening` ([keyword](../drivers/gw/keywords.md#screening)) for default Dyson RPA, or set `"bse_ladder"` (1.1 with $H^{\mathrm{BSE}}$) or `"w_rpa_resolvent"` (1.1 with $H^{\mathrm{RPA}}$ cross-check under `cohsex`/`gn_ppm`).
+## Using ladder screening in LORRAX {: #lorrax }
 
-- **Scope & limits:** `"bse_ladder"` supports `"cohsex"`, `"gn_ppm"`, `"mpa"`, and `"tangential"` (`"hf"` and `"hl_ppm"` unsupported), and is **one-shot only** (`calculation = "g0w0"`; `"qsgw"` stops with an error). It requires an insulator, orbit-closed centroids, scalar or 2c WFNs (`relativity = "4c"` unsupported), and verified TRS (2c WFNs need a matching QE `data-file-schema.xml`, [Symmetry record](../using/inputs-from-dft.md#schema)).
-- **Downstream $W(0)$:** $\Sigma$ uses ladder $W$, while `W0_qmunu`, `whead`, and `W0_lr` retain RPA $W(0)$ (`W0_ladder_qmunu` is also saved under `cohsex`/`gn_ppm`). BSE reads RPA $W(0)$ unless `[expert] bse_screening_diagrams = "w_bse"` ([BSE keywords](../drivers/bse/keywords.md#bse_screening_diagrams)); [BerkeleyGW kernel export](../drivers/berkeleygw-export.md#bsemat) and downfold always require RPA $W(0)$.
-- **Cost (1 node, 4× A100, Si SOC, COHSEX, `head_correction = "off"`):** $4^3$ (28 bands, $N_\mu=480$): 17 s RPA / 62 s `w_rpa_resolvent` / 203 s `bse_ladder`; $6^3$ (68 bands, $N_\mu=756$): 22 s / 963 s / ~63 min (projected). Tune block memory with `[expert] ladder_probe_chunk` ([keyword](../drivers/gw/keywords.md#ladder_probe_chunk)).
+Omit `[gw] screening` ([GW keywords](../drivers/gw/keywords.md#screening)) for default Dyson RPA screening. Set `[gw] screening = "bse_ladder"` to include the electron–hole ladder, or `"w_rpa_resolvent"` to run the matrix-free resolvent with $H^{\mathrm{RPA}}$ as a cross-check under `"cohsex"` or `"gn_ppm"`.
 
-## Notation {: #notation }
+Ladder screening supports `"cohsex"`, `"gn_ppm"`, `"mpa"`, and `"tangential"`, whereas `"hf"` and `"hl_ppm"` are unsupported. It is limited to one-shot calculations (`calculation = "g0w0"`), stopping with an error if paired with `"qsgw"`. It also requires an insulator, orbit-closed centroids, scalar or two-component wavefunctions (`relativity = "4c"` is unsupported), and verified time-reversal symmetry. For two-component wavefunctions, that symmetry verdict is read from Quantum ESPRESSO's `data-file-schema.xml` ([symmetry record](../using/inputs-from-dft.md#schema)); without a matching schema, TRS is treated as broken and ladder screening stops with an error.
 
-| Symbol | Meaning |
-|---|---|
-| $H^{\mathrm{RPA}}, H^{\mathrm{BSE}}$; $\phi_{mn\bk\bq}, \sigma$ | particle–hole Hamiltonians; pair potential and occupation differences |
-| $\Phi_\bk(\br_\mu,\br_\nu), W_\bR(\mu,\nu)$; $N_t, n_v, n_c, N_k, N_\mu$ | trial pair amplitude, static $W(0)$; transitions, bands, $\bk$-points, centroids |
+During a ladder GW run, $\Sigma$ uses ladder $W$ at every frequency and in the $\bq\to 0$ head, while the ISDF tensor file retains RPA $W(0)$ in `W0_qmunu`, `whead`, and `W0_lr` (under `"cohsex"` and `"gn_ppm"`, the ladder static screening is also saved separately as `W0_ladder_qmunu` and `whead_ladder`). Downstream BSE runs read RPA $W(0)$ by default unless you opt in with `[expert] bse_screening_diagrams = "w_bse"` ([BSE keywords](../drivers/bse/keywords.md#bse_screening_diagrams)); [BerkeleyGW kernel export](../drivers/berkeleygw-export.md#bsemat) and downfolding always require RPA $W(0)$.
 
-## References {: #refs }
+Because each frequency requires solving $N_\mu$ probe columns per irreducible $\bq$, ladder screening is substantially more expensive than Dyson RPA. Measured screening-stage wall times on one node with four A100 GPUs for silicon with spin–orbit coupling under COHSEX (one frequency, `head_correction = "off"`) illustrate the scaling:
 
-1. G. Strinati, Riv. Nuovo Cimento 11, 1 (1988).
-2. G. Onida, L. Reining and A. Rubio, Rev. Mod. Phys. 74, 601 (2002).
-3. M. Shishkin, M. Marsman and G. Kresse, Phys. Rev. Lett. 99, 246403 (2007).
-4. B. Cunningham *et al.*, Phys. Rev. B 108, 165104 (2023).
-5. M. Marsili *et al.*, Phys. Rev. B 103, 155152 (2021).
+| $N_k$ | Bands | $N_\mu$ | RPA (default) | `w_rpa_resolvent` | `bse_ladder` |
+|---|---|---|---|---|---|
+| $4^3$ | 28 | 480 | 17 s | 62 s | 203 s |
+| $6^3$ | 68 | 756 | 22 s | 963 s | ~63 min (projected from 623 of 3024 blocks) |
+
+Adjust `[expert] ladder_probe_chunk` ([GW keywords](../drivers/gw/keywords.md#ladder_probe_chunk)) to bound per-block GPU memory without changing total arithmetic work.
+
+## References
+
+1. G. Strinati, *Riv. Nuovo Cimento* **11**, 1 (1988).
+2. G. Onida, L. Reining, and A. Rubio, *Rev. Mod. Phys.* **74**, 601 (2002).
+3. M. Shishkin, M. Marsman, and G. Kresse, *Phys. Rev. Lett.* **99**, 246403 (2007).
+4. B. Cunningham, M. Grüning, D. Pashov, and M. van Schilfgaarde, *Phys. Rev. B* **108**, 165104 (2023).
+5. M. Marsili, A. Molina-Sánchez, M. Palummo, D. Sangalli, and A. Marini, *Phys. Rev. B* **103**, 155152 (2021).

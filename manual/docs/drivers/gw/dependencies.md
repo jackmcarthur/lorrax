@@ -34,7 +34,7 @@ page: deps
 :   [dipole](../../utilities/dipole.md); Berry curvature for QSGW commutator $[\mathbf{A}_\bk, \Sigma_\bk]$
 
 `tmp/isdf_tensors_<N>.h5`, `qp_wfn_rotations.h5`
-:   earlier GW run (`restart = "auto"` / `true`, `sc.initial_qp_rotations_file`)
+:   earlier GW run (`restart = "auto"` or `true`, `sc.initial_qp_rotations_file`)
 
 </div>
 
@@ -43,7 +43,7 @@ page: deps
 #### Read by
 
 [bse](../bse/index.md)
-:   ISDF tensor bundle; `qp_wfn_rotations.h5` or `eqp1.dat`; `tmp/zeta_q.h5` (if $W_0$ rebuilt)
+:   ISDF tensor bundle; `qp_wfn_rotations.h5` or `eqp1.dat`; `tmp/zeta_q.h5` if $W_0$ is rebuilt
 
 [exciton-bands](../exciton-bands/index.md)
 :   ISDF tensor bundle; `tmp/zeta_q.h5` for $V_\bq$ interpolation
@@ -55,32 +55,35 @@ page: deps
 :   ISDF tensor bundle; `tmp/zeta_q.h5` when present
 
 `gw.gw_jax`
-:   ISDF tensor bundle; `qp_wfn_rotations.h5` (QSGW seed); `WFN_qp.h5` as `wfn_file`
+:   ISDF tensor bundle; `qp_wfn_rotations.h5` as a QSGW seed; `WFN_qp.h5` as `wfn_file`
 
 `gw.eqp_bgw`
-:   `sigma_mnk.h5`, `kin_ion.h5` (offline `eqp` rebuild)
+:   `sigma_mnk.h5`, `kin_ion.h5` for offline `eqp` rebuilds
 
 </div>
 
 </div>
 
-File layouts are documented on [Files](files.md).
+File layouts and formats are documented on [Files](files.md).
 
 ## Caches {: #caches }
 
 | Cache file | Reused when | Checked provenance | On mismatch |
 |---|---|---|---|
-| `tmp/isdf_tensors_<N>.h5` | `[gw] restart = "auto"` (auto-detected if present) or `true` (legacy INI requires `restart = true`). | WFN fingerprint, $N_\mu$, centroid hashes, `number_bands_chi`, parent k-rows. Changing `number_bands_sigma` or `ncond` is allowed without rebuilding $V_\bq$. | Raises an error; set `restart = "fresh"` to rebuild. $W_0$ and head scalars refresh in place. |
-| `tmp/zeta_q.h5` | Fresh fit (`restart = false`) with `zeta_is_done = true` and `fit_provenance` present; gated by `[expert] write_zeta_file` (default `true`, inside `write_restart_tensors = true`). | WFN path/size, band windows, cutoffs, FFT grid, `zeta_rcond`, centroid table, and $N_\mu$ (independent of GPU count). | Overwritten on provenance miss; raises an error if a stale file has a different $N_\mu$ or FFT grid (not namespaced by $N_\mu$). With `write_zeta_file = false`, bare long-range channels stay in host memory during the run so `W0_lr/` is still written into `tmp/isdf_tensors_<N>.h5` (while `restart`, `exciton_bands`, and BGW exports require `tmp/zeta_q.h5`). |
-| `tmp/mpa/<label>_tangential/` | QSGW map finds its committed `model.h5` or matching response bank. | Map Hamiltonian, orbitals, energies, occupations, centroids, recipe, WFN, and $V_\bq$ digest. | Partial directory is rebuilt. An existing complete one-shot directory raises an error—use `restart` or a clean directory. |
-| `tmp/sigma_checkpoint_oneshot*.h5` | `restart = true` on a one-shot tangential run. | Identity hash of $W$ digest, head, energies, options, bands, and evaluation range. | Deleted and recomputed. |
+| `tmp/isdf_tensors_<N>.h5` | `[gw] restart = "auto"` (reused if present) or `true`. Legacy INI decks require explicit `restart = true`. | WFN fingerprint, $N_\mu$, centroid hashes, `number_bands_chi`, and parent $\bk$-rows. You may change `number_bands_sigma` or `ncond` without rebuilding $V_\bq$. | Stops with an error; set `restart = "fresh"` to rebuild. Static $W_0$ and head scalars refresh in place. |
+| `tmp/zeta_q.h5` | Fresh fit (`restart = "fresh"` or `false`) when the fit completed cleanly and provenance is recorded. | WFN path and byte size, band windows, cutoffs, FFT grid, `zeta_rcond`, centroid coordinates, and $N_\mu$. Device count is excluded, so a fit from one GPU count can be reused on another. | Overwritten on a provenance miss. Stops with an error if a stale file has another $N_\mu$ or FFT grid, since the filename does not include $N_\mu$. |
+| `tmp/mpa/<label>_tangential/` | A QSGW map finds its committed `model.h5` or a matching response bank. | Map Hamiltonian, orbitals, energies, occupations, centroids, recipe, WFN, and $V_\bq$ digest. | A partial directory is rebuilt automatically. An existing complete one-shot directory stops with an error; use `restart` or a clean directory. |
+| `tmp/sigma_checkpoint_oneshot*.h5` | `restart = true` on a one-shot tangential run. | Identity hash of the $W$ digest, head, energies, options, bands, and evaluation range. | Deleted and recomputed. |
+
+If you set `[expert] write_zeta_file = false` to save disk space, LORRAX keeps the bare long-range channels in host memory during Stage 1 so `W0_lr/` is still written into `tmp/isdf_tensors_<N>.h5`, though subsequent GW restarts, `exciton_bands`, and BerkeleyGW exports require `tmp/zeta_q.h5` on disk.
 
 ## Runtime {: #runtime }
 
-- **Square 2D GPU grid:** Launch one MPI rank per GPU ($P = 1, 4, 9, 16, \dots$). Large tensors ($\zeta$, $V_\bq$, $W$) are sharded across the mesh and read/written collectively via parallel HDF5 (SlabIO); no rank gathers a full $N_\mu \times N_\mu$ array.
-- **Native FFI & scratch storage:** Both native FFI libraries and collective parallel HDF5 initialize before reading `WFN.h5` ([Installation](../../using/installation.md#ffi)). Keep `<run>/tmp` on striped scratch (e.g., symlinked to `$PSCRATCH`); unstriped CFS/DVS stops with an error before collective HDF5 writes.
-- **Perlmutter one-node launch:**
-  ```bash
-  source $SCRATCH/lorrax/lorrax-env.sh
-  srun -N 1 -n 4 --gpus-per-node=4 lorrax-run python -u -m gw.gw_jax -i lorrax.toml
-  ```
+Launch `gw.gw_jax` on a square 2D GPU grid with one MPI rank per device ($P = 1, 4, 9, 16, \dots$). Large tensors such as $\zeta$, $V_\bq$, and $W$ stay distributed across the mesh and are read and written through collective parallel HDF5, so no rank ever gathers a full $N_\mu \times N_\mu$ array.
+
+Both the native FFI libraries and collective parallel HDF5 initialize before `WFN.h5` is read ([Installation](../../using/installation.md#ffi)). Keep `<run>/tmp` on a striped scratch filesystem, for instance by symlinking `tmp` to `$PSCRATCH`, because writing collective HDF5 files onto unstriped CFS or DVS stops with an error at startup. On one Perlmutter GPU node, launch as:
+
+```bash
+source $SCRATCH/lorrax/lorrax-env.sh
+srun -N 1 -n 4 --gpus-per-node=4 lorrax-run python -u -m gw.gw_jax -i lorrax.toml
+```

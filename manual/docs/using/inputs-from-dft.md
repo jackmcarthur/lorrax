@@ -6,14 +6,14 @@
 Every LORRAX calculation starts from a Quantum ESPRESSO run with norm-conserving UPF pseudopotentials, exported to BerkeleyGW's complex `WFN.h5` format.
 {: .lead }
 
-Key differences from BerkeleyGW:
+Four requirements differ most from a standard BerkeleyGW workflow:
 
-1. **One `WFN.h5` only** — no `WFNq.h5`, `vxc.dat`, or `kih.dat`.
-2. **Use QE's `K_POINTS automatic`** — no `kgrid.x` needed ([k-points](#kgrid)).
-3. **Keep all symmetries** — do not set `nosym`, `noinv`, or `no_t_rev`; LORRAX unfolds with QE's exact operations.
-4. **Stage `*.upf` and `data-file-schema.xml`** in the run directory (or set `[system] pseudo_dir`).
+1. **Only a single `WFN.h5` file is needed.** You do not need `WFNq.h5`, `vxc.dat`, or `kih.dat`.
+2. **Use Quantum ESPRESSO's `K_POINTS automatic` grid.** There is no need to run `kgrid.x` ([k-points](#kgrid)).
+3. **Keep all crystal symmetries.** Do not set `nosym`, `noinv`, or `no_t_rev`, because LORRAX unfolds the $\bk$-grid using Quantum ESPRESSO's exact symmetry operations.
+4. **Stage `*.upf` and `data-file-schema.xml`.** Link or copy the pseudopotentials and the QE XML schema into the run directory, or point `[system] pseudo_dir` to your pseudopotential folder.
 
-## Workflow {: #chain }
+## Workflow and required files {: #chain }
 
 ```text
 QE scf ──▶ QE nscf (empty states, GW k-grid) ──▶ pw2bgw.x ──▶ wfn2hdf.x ──▶ WFN.h5
@@ -29,14 +29,16 @@ QE scf ──▶ psp.run_nscf ──▶ WFN.h5                           (nonmag
 | `*.upf` (`[system] pseudo_dir`) | [`kin-ion`](../utilities/kin-ion.md), [`dipole`](../utilities/dipole.md), [`htransform`](../utilities/htransform.md), [`nscf`](../drivers/nscf/index.md) | [Pseudopotentials](#pseudopotentials) |
 | `data-file-schema.xml` (or `<prefix>.save`) | WFN loader (symmetry, SOC, magnetic moment) | [Symmetry record](#schema) |
 
-## 1. SCF {: #scf }
+## Mean-field SCF and NSCF {: #scf }
 
-Run a converged `pw.x` SCF with norm-conserving UPFs. Noncollinear SOC (`noncolin = .true.`, `lspinorb = .true.` with fully relativistic ONCV UPFs) and scalar (`nspinor = 1`) calculations are supported; collinear spin-polarized `nspin = 2` is not supported (run magnetic systems noncollinear; [Magnets](#magnets)). For 2D slabs (`[system] coulomb_truncation = "slab"`), set `assume_isolated = '2D'` in QE (`psp.run_dense_h` checks this; the QE route does not).
+Start with a converged `pw.x` SCF calculation using norm-conserving UPF pseudopotentials. Both scalar calculations and noncollinear spin–orbit calculations—using `noncolin = .true.`, `lspinorb = .true.`, and fully relativistic ONCV UPFs—are supported. Collinear spin-polarized `nspin = 2` calculations are not supported, so run magnetic crystals noncollinear instead ([Magnets](#magnets)). For 2D slabs using `[system] coulomb_truncation = "slab"`, set `assume_isolated = '2D'` in Quantum ESPRESSO—`psp.run_dense_h` checks this setting, whereas the QE export route does not.
 
-## 2. NSCF {: #nscf }
+### NSCF and empty bands {: #nscf }
+
+Because SCF only needs to converge the charge density, it is fastest to run SCF with the occupied orbitals plus a few buffer bands. To generate empty states—typically five to ten times as many conduction bands as occupied bands—or to switch to the GW $\bk$-grid, run a non-self-consistent calculation either in Quantum ESPRESSO or directly in LORRAX.
 
 === "QE nscf"
-    Reuse `scf.in` with `calculation = 'nscf'`, tight `conv_thr = 1.0d-10`, `nbnd` set per [Band counts](#bands), and the unshifted GW mesh under `K_POINTS automatic`:
+    Reuse `scf.in` with `calculation = 'nscf'`, tight `conv_thr = 1.0d-10`, `nbnd` chosen according to [Band counts](#bands), and the unshifted GW mesh under `K_POINTS automatic`:
 
     ```fortran
     &system
@@ -46,20 +48,20 @@ Run a converged `pw.x` SCF with norm-conserving UPFs. Noncollinear SOC (`noncoli
      4 4 4 0 0 0
     ```
 
-    Run `pw2bgw.x` right afterward — each `pw.x` call overwrites `<prefix>.save/`.
+    Run `pw2bgw.x` right after `pw.x` finishes, because each `pw.x` call overwrites `<prefix>.save/`.
 
 === "LORRAX nscf"
     ```bash
     python -u -m psp.run_nscf -i lorrax.toml
     ```
 
-    [`psp.run_nscf`](../drivers/nscf/index.md) rebuilds $H_\bk$ from the QE SCF `.save` using `[nscf]` (`save_dir`, `number_bands`; inherits `[system] kgrid`) and writes `WFN.h5` directly. It validates the `.save` upfront and supports only **nonmagnetic, norm-conserving PBE insulators** (3D or `assume_isolated = '2D'`). Because it writes no XML schema, spinor runs with fully relativistic UPFs require the SCF to share the GW $\bk$-grid so its schema matches ([nscf dependencies](../drivers/nscf/dependencies.md)).
+    [`psp.run_nscf`](../drivers/nscf/index.md) rebuilds $H_\bk$ from the QE SCF `.save` using `[nscf]` (`save_dir`, `number_bands`, and the inherited `[system] kgrid`) and writes `WFN.h5` directly. It validates the `.save` directory upfront and supports only **nonmagnetic, norm-conserving PBE insulators**, in 3D or with `assume_isolated = '2D'`. Because it writes no XML schema, spinor runs with fully relativistic UPFs require the SCF to share the GW $\bk$-grid so its schema matches ([nscf dependencies](../drivers/nscf/dependencies.md)).
 
 ### k-points: QE's automatic grid {: #kgrid }
 
-`kgrid.x` is unnecessary: QE reduces `K_POINTS automatic` with its space group and time-reversal operations, and LORRAX unfolds `WFN.h5` with the same operations ([Symmetry §1.1](../theory/symmetry.md#sym-used)). Setting `wfng_kgrid = .true.` in `pw2bgw.in` records the grid dimensions, which `[system] kgrid` verifies at startup. A `kgrid.x` `K_POINTS crystal` list still works provided every reducing operation is in the WFN header and time reversal was used only where valid; any unreachable full-grid $\bk$-point stops with an error.
+`kgrid.x` is unnecessary: Quantum ESPRESSO reduces `K_POINTS automatic` with its space group and time-reversal operations, and LORRAX unfolds `WFN.h5` with those exact operations ([Symmetry](../theory/symmetry.md#sym-used)). Setting `wfng_kgrid = .true.` in `pw2bgw.in` records the grid dimensions, which `[system] kgrid` verifies at startup. A `K_POINTS crystal` list from `kgrid.x` still works provided every reducing operation is in the WFN header and time reversal was used only where valid; any unreachable full-grid $\bk$-point stops with an error.
 
-## 3. Export: `pw2bgw.x` and `wfn2hdf.x` {: #pw2bgw }
+## Exporting `WFN.h5` {: #pw2bgw }
 
 ```fortran
 &input_pw2bgw
@@ -76,15 +78,15 @@ wfn2hdf.x BIN WFN WFN.h5
 cp Si.save/data-file-schema.xml .
 ```
 
-- Always set `real_or_complex = 2` (real-flavor `WFN.h5` is unsupported) and keep `wfng_dk1..3 = 0.0` (unshifted GW grid). `vxc_flag` and `kih_flag` stay `.false.` unless comparing with BerkeleyGW.
-- Use QE **7.3.1–7.5** so stock `pw2bgw.x` exports magnetic noncollinear symmetry operations correctly (QE 7.2 requires BerkeleyGW 4.0's `pw2bgw_qe7.2_with_spinor_mag.f90` patch, untested with LORRAX).
-- **Perlmutter modules:** `berkeleygw/4.0-gcc-12.3` (or `4.0-nvhpc-23.9`) provides `wfn2hdf.x`/`hdf2wfn.x`/`kgrid.x`; `espresso/7.3.1-libxc-6.2.2-cpu` (or `espresso/7.5-libxc-7.0.0-cpu`) provides `pw.x`/`pw2bgw.x`.
+Always set `real_or_complex = 2`, since real-flavor `WFN.h5` files are unsupported, and keep `wfng_dk1..3 = 0.0` for the unshifted GW grid. Leave `vxc_flag` and `kih_flag` at `.false.` unless you are preparing files for a BerkeleyGW comparison.
 
-## 4. Pseudopotentials {: #pseudopotentials }
+Use Quantum ESPRESSO **7.3.1–7.5** so stock `pw2bgw.x` exports magnetic noncollinear symmetry operations correctly; QE 7.2 requires BerkeleyGW 4.0's `pw2bgw_qe7.2_with_spinor_mag.f90` patch, which has not been tested with LORRAX. On Perlmutter, load `berkeleygw/4.0-gcc-12.3` or `4.0-nvhpc-23.9` for `wfn2hdf.x`, `hdf2wfn.x`, and `kgrid.x`, and load `espresso/7.3.1-libxc-6.2.2-cpu` or `espresso/7.5-libxc-7.0.0-cpu` for `pw.x` and `pw2bgw.x`.
 
-`WFN.h5` omits its one-body Hamiltonian, so [`kin-ion`](../utilities/kin-ion.md) computes $\langle m\bk|T+V^{\mathrm{ion}}|n\bk\rangle$ and [`dipole`](../utilities/dipole.md) computes $i[V^{\mathrm{NL}}, \hat{\mathbf r}]$ directly from the exact norm-conserving UPF v2 files (`PP_BETA`, `PP_DIJ`, optional `PP_NLCC`) used in QE.
+## Pseudopotentials and band counts {: #pseudopotentials }
 
-Search order for `kin-ion` and `dipole`: CLI `--pseudo_dir` (or `--pseudo-dir` on `dipole`) > `[system] pseudo_dir` in `lorrax.toml` > deck directory (`*.upf`, falling back to `*.UPF`) > `../qe/scf` and `../qe/nscf`. `nscf` reads UPFs from `save_dir`. Files match atoms by element header and `WFN.h5` `atyp` (if two files match one element, the last in sorted order wins).
+`WFN.h5` holds the wavefunctions and band energies, but not the Hamiltonian that produced them. LORRAX therefore computes the one-body operators directly from the exact norm-conserving UPF v2 files (`PP_BETA`, `PP_DIJ`, and optional `PP_NLCC`) used in Quantum ESPRESSO: [`kin-ion`](../utilities/kin-ion.md) evaluates $\langle m\bk|T+V^{\mathrm{ion}}|n\bk\rangle$, and [`dipole`](../utilities/dipole.md) evaluates the nonlocal commutator $i[V^{\mathrm{NL}}, \hat{\mathbf r}]$.
+
+When searching for UPF files, `kin-ion` and `dipole` check `--pseudo_dir` (or `--pseudo-dir` on `dipole`) first, then `[system] pseudo_dir` in `lorrax.toml`, then `*.upf` or `*.UPF` in the input directory, and finally `../qe/scf` and `../qe/nscf`. The `nscf` driver reads UPFs directly from `save_dir`. Files are matched to atoms by their element header and `WFN.h5`'s `atyp`; if two files match the same element, the last one in sorted order wins.
 
 | Condition | `kin-ion`, `dipole` | `nscf` | `psp.run_dense_h` |
 |---|---|---|---|
@@ -95,37 +97,37 @@ Search order for `kin-ion` and `dipole`: CLI `--pseudo_dir` (or `--pseudo-dir` o
 | Fully relativistic UPF, spinor WFN, no QE schema | Stops with error | — | — |
 | QE `<spinorbit>` true on scalar WFN | Stops with error | — | — |
 
-A `DEGENERACY MISMATCH` in `kin-ion` indicates that $T + V^{\mathrm{ion}}$ splits a degenerate WFN manifold — check that the staged UPFs match the QE run.
+A `DEGENERACY MISMATCH` in `kin-ion` means that $T + V^{\mathrm{ion}}$ splits a manifold that is degenerate in `WFN.h5`. Check that the staged UPFs are the exact files used in the QE calculation.
 
-## 5. Spinors {: #spinors }
+### Band counts {: #bands }
 
-Spinor wavefunctions (`nspinor = 2`, from `noncolin = .true.`) are detected automatically from `WFN.h5`, and spinor bands count singly ([Band counts](#bands)). With fully relativistic UPFs, `data-file-schema.xml` is required ([Symmetry record](#schema)) so `kin-ion` and `dipole` can confirm whether `lspinorb` was active in QE.
+`nbnd` in `WFN.h5` must exceed the top band sum (`number_bands`, or `max(number_bands_chi, number_bands_sigma)`) by at least one band, because the band above it is what proves the window does not cut a degenerate multiplet. Splitting a multiplet at the top of the $\zeta$-fit window or at an explicit `number_bands_chi` or `number_bands_sigma` stops with an error. Using the umbrella `number_bands` key logs a `LORRAX SANITY FAILURE` warning on the band-sum check while still stopping on the $\zeta$-fit check.
 
-## 6. Magnets: broken time reversal {: #magnets }
+Spinor bands count singly, so bulk Si with spin–orbit coupling has 8 occupied bands compared with 4 in a scalar run. Default band extrapolation also requires `number_bands_sigma >= 2 * n_occ` ([Band extrapolation](../theory/band-extrapolation.md)).
 
-Run magnetic crystals noncollinear (`noncolin = .true.`, spinor `WFN.h5`); collinear `nspin = 2` stops at load. LORRAX measures time reversal directly on the occupied states ([`LORRAX_TRS_CHECK`](environment.md#lorrax_trs_check)) before any TRS-dependent stage runs. When time reversal is broken:
+## Spinors, magnets, and symmetry records {: #spinors }
 
-- **Symmetry & frequency models:** $\bq$ and $-\bq$ are inequivalent and both are computed; $W^c(z)$ includes its odd part (ordered tangential $W$ with high-frequency moments $M_0$–$M_3$, [Tangential W](../theory/tangential-w.md#pen-ordered), or odd-residue GN-PPM).
-- **Supported treatments:** Tangential GW (including `head_correction = "full"` on magnetic metals, e.g. ferromagnetic Fe in [Running on clusters](clusters.md#examples)), GN-PPM, COHSEX, and HF all support broken time reversal. Only `[gw] frequency_dependence = "hl_ppm"`, `[gw] screening = "bse_ladder"`, and legacy elementwise `mpa` on metals require time-reversal symmetry ([Symmetry](../theory/symmetry.md#sym-trs-consumers)).
-- **Required QE files:** Keep all QE symmetries (never `nosym` or `no_t_rev`), stage the NSCF `data-file-schema.xml` (which marks time-reversal-composed operations), and keep the matching SCF `<prefix>.save` so LORRAX can read the SCF magnetic moment (time reversal holds only below $10^{-4}\,\mu_B$/cell; without it, TRS is conservatively treated as broken and logged under `[2c-TRS]`).
+Spinor wavefunctions with `nspinor = 2`, produced by `noncolin = .true.`, are detected automatically from `WFN.h5`, and spinor bands count singly ([Band counts](#bands)). When using fully relativistic UPFs, `data-file-schema.xml` is required ([Symmetry record](#schema)) so `kin-ion` and `dipole` can confirm whether `lspinorb` was active in Quantum ESPRESSO.
 
-## 7. Band counts {: #bands }
+### Magnets and broken time reversal {: #magnets }
 
-- **Spare band required:** `nbnd` in `WFN.h5` must exceed the top band sum (`number_bands`, or `max(number_bands_chi, number_bands_sigma)`) by at least one band so LORRAX can verify multiplet closure at the upper edge.
-- **No split multiplets:** Splitting a degenerate multiplet at the $\zeta$-fit top or an explicit `number_bands_chi`/`number_bands_sigma` stops with an error (using the umbrella `number_bands` logs a `LORRAX SANITY FAILURE` warning on the band-sum check while still stopping on the $\zeta$-fit check).
-- **Counting & extrapolation:** Spinor bands count singly (bulk Si SOC has 8 occupied bands vs 4 scalar). Default band extrapolation requires `number_bands_sigma >= 2 * n_occ` ([Band extrapolation](../theory/band-extrapolation.md)).
+Run magnetic crystals noncollinear (`noncolin = .true.`, producing a spinor `WFN.h5`), since collinear `nspin = 2` files stop at load. LORRAX measures time-reversal symmetry directly on the occupied states ([`LORRAX_TRS_CHECK`](environment.md#lorrax_trs_check)) before any TRS-dependent stage runs. When time reversal is broken, $\bq$ and $-\bq$ are inequivalent and both are computed, while $W^c(z)$ acquires an odd frequency part handled by the ordered tangential model with high-frequency moments $M_0$–$M_3$ ([Tangential W](../theory/tangential-w.md#pen-ordered)) or by odd-residue GN-PPM. Tangential GW, GN-PPM, COHSEX, and HF all support broken time reversal, including `head_correction = "full"` on magnetic metals such as ferromagnetic Fe ([Running on clusters](clusters.md#examples)). Only `[gw] frequency_dependence = "hl_ppm"`, `[gw] screening = "bse_ladder"`, and legacy elementwise `mpa` on metals require time-reversal symmetry ([Symmetry](../theory/symmetry.md#sym-trs-consumers)).
 
-## 8. Symmetry record {: #schema }
+For magnetic crystals, keep all Quantum ESPRESSO symmetries—never set `nosym` or `no_t_rev`—and stage the NSCF `data-file-schema.xml`, which marks the operations composed with time reversal. Keep the matching SCF `<prefix>.save` directory available as well so LORRAX can read the SCF magnetic moment. Time reversal holds only below $10^{-4}\,\mu_B$ per cell; without the SCF moment, time reversal is conservatively treated as broken and logged under `[2c-TRS]`.
 
-`WFN.h5` stores symmetry matrices but not which operations include time reversal or whether `lspinorb` was set in QE. LORRAX reads both from a `data-file-schema.xml` whose operations and $\bk$-points match `WFN.h5`, searching the run directory and up to two parent directories (directly and under `scf/`, `nscf/`, `qe/scf/`, `qe/nscf/`, and `*.save/`). Nonmagnetic scalar crystals run without it; magnetic crystals and fully relativistic spinor runs require it. Without a matching schema, LORRAX logs `SYMMETRY PROVENANCE WARNING` and treats two-component time reversal as broken (which blocks TRS-only options such as `screening = "bse_ladder"`).
+### Symmetry record {: #schema }
+
+`WFN.h5` stores symmetry matrices, but it does not record which operations include time reversal or whether `lspinorb` was set in Quantum ESPRESSO. LORRAX reads both from a `data-file-schema.xml` whose operations and $\bk$-points match `WFN.h5`. It searches the run directory and up to two parent directories, checking each folder directly as well as `scf/`, `nscf/`, `qe/scf/`, `qe/nscf/`, and `*.save/`.
+
+Nonmagnetic scalar crystals run cleanly without a schema, whereas magnetic crystals and fully relativistic spinor runs require one. Without a matching schema, LORRAX logs `SYMMETRY PROVENANCE WARNING` and treats two-component time reversal as broken, which prevents TRS-only options such as `screening = "bse_ladder"` from running.
 
 ## Common input errors {: #refusals }
 
 !!! warning "Stops with an error"
     - **`WfnLoader: real-flavor WFN unsupported`:** Rerun `pw2bgw.x` with `real_or_complex = 2`.
-    - **`WfnLoader: spin-polarized WFN unsupported`:** `nspin = 2` is unsupported; rerun QE noncollinear.
+    - **`WfnLoader: spin-polarized WFN unsupported`:** `nspin = 2` is unsupported; rerun Quantum ESPRESSO noncollinear.
     - **Unreachable $\bk$-point during unfolding:** Stage the matching NSCF `data-file-schema.xml` and SCF `.save`, or regenerate the NSCF with `K_POINTS automatic`.
-    - **Missing UPFs or species mismatch:** Stage all `*.upf` files in the run directory or set `[system] pseudo_dir` / `--pseudo_dir`.
-    - **Invalid `coulomb_truncation` (`sys_dim`):** Must be `"none"` (`3`), `"slab"` (`2`), or `"box"` (`0`; GW supports `"none"` and `"slab"`).
-    - **Missing `<spinorbit>` record or scalar/SOC mismatch:** Stage `data-file-schema.xml`, or match scalar UPFs with scalar WFNs.
-    - **Top band reaches `nbnd` or splits a multiplet:** Increase `nbnd` in QE NSCF or move `number_bands*` to a clean multiplet boundary.
+    - **Missing UPFs or species mismatch:** Stage all `*.upf` files in the run directory or set `[system] pseudo_dir` or `--pseudo_dir`.
+    - **Invalid `coulomb_truncation`:** Must be `"none"` for 3D bulk, `"slab"` for 2D, or `"box"` for 0D preprocessors; GW supports `"none"` and `"slab"`.
+    - **Missing `<spinorbit>` record or scalar/SOC mismatch:** Stage `data-file-schema.xml`, or pair scalar UPFs with scalar wavefunctions.
+    - **Top band reaches `nbnd` or splits a multiplet:** Raise `nbnd` in QE NSCF or move `number_bands*` to a clean multiplet boundary.

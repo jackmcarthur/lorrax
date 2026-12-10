@@ -1,125 +1,141 @@
 # Physics overview
 
-`LORRAX` The physics workflow from mean field to GW to BSE, the approximations at each step, and the two ideas that set the scaling.
+`LORRAX` The workflow from plane-wave DFT to GW quasiparticles and Bethe–Salpeter excitons, the approximations made at each stage, and the two ideas that set the scaling.
 {: .page-summary }
 
-<div class="section-cards"></div>
+LORRAX starts from a plane-wave density-functional calculation, computes GW quasiparticles on top of those orbitals, and solves the Bethe–Salpeter equation on top of the resulting quasiparticle spectrum and static screening. Evaluating the response and self-energy in space and real time while compressing every pair density with interpolative separable density fitting (ISDF) removes explicit band-pair sums, bringing GW down to $O(N^3)$ and BSE to $O(N^4)$ in system size.
 
-## <span class="n">1</span> The workflow {: #chain }
+## From mean field to quasiparticles and excitons {: #chain }
 
-LORRAX starts from plane-wave DFT orbitals, computes GW quasiparticles, and solves the Bethe–Salpeter equation on top of them.
-{: .intro }
+Every calculation begins with a BerkeleyGW-format `WFN.h5` containing Kohn–Sham orbitals $\psi_{n\bk}$, energies $E_{n\bk}$, and occupations $f_{n\bk}$ on a uniform $\bk$ grid, produced either by Quantum ESPRESSO with `pw2bgw` or by the [nscf driver](../drivers/nscf/index.md). The one-body operator $T + V^{\mathrm{ion}}$, where $V^{\mathrm{ion}} = V^{\mathrm{loc}} + V^{\mathrm{NL}}$ is the pseudopotential of the mean-field run, is written once to `kin_ion.h5` by [kin-ion](../utilities/kin-ion.md). The Hartree potential $V^{\mathrm H}$ is always rebuilt directly from the current orbitals. The mean-field exchange-correlation potential is never needed: GW replaces it by $\Sigma^{xc} = \Sigma^x + \Sigma^c(\omega)$.
 
-### <span class="n">1.1</span> Mean field and GW quasiparticles {: #ch-mf }
+From these ingredients, the [GW driver](../drivers/gw/index.md) constructs a static Hermitian quasiparticle Hamiltonian in the mean-field basis,
 
-<span id="ch-gw"></span>Input is a BerkeleyGW-format `WFN.h5` containing Kohn–Sham orbitals $\psi_{n\bk}$, energies $E_{n\bk}$, and occupations $f_{n\bk}$ on a uniform $\bk$ grid (from Quantum ESPRESSO + `pw2bgw` or the [nscf driver](../drivers/nscf/index.md)). The single-particle operator $T + V^{\mathrm{ion}}$ ($V^{\mathrm{ion}} = V^{\mathrm{loc}} + V^{\mathrm{NL}}$) is written once to `kin_ion.h5` by [kin-ion](../utilities/kin-ion.md); $V^{\mathrm H}$ is built on the fly from the current orbitals, and DFT $V^{xc}$ is never needed because GW replaces it with $\Sigma^{xc} = \Sigma^x + \Sigma^c(\omega)$.
+$$
+H = T + V^{\mathrm{ion}} + V^{\mathrm H} + \Sigma^{\mathrm{QSGW}}, \qquad
+H_\bk = U_\bk\,\mathrm{diag}(E^{\mathrm{QP}}_\bk)\,U^\dagger_\bk.
+$$
 
-The [GW driver](../drivers/gw/index.md) constructs a static Hermitian quasiparticle Hamiltonian in the mean-field basis:
-
-$$ H = T + V^{\mathrm{ion}} + V^{\mathrm H} + \Sigma^{\mathrm{QSGW}},\qquad H_\bk = U_\bk\,\mathrm{diag}(E^{\mathrm{QP}}_\bk)\,U^\dagger_\bk \tag{1.1} $$
-
-One-shot $G_0W_0$ evaluates $\Sigma^{xc}$ at DFT energies; QSGW iterates (1.1) to self-consistency ([QSGW](qsgw.md)). Production GW uses full-frequency tangential $W$.
+A one-shot $G_0W_0$ calculation evaluates $\Sigma^{xc}$ at the mean-field energies, whereas a QSGW calculation iterates this Hamiltonian until its own orbitals and eigenvalues reproduce it ([quasiparticle self-consistency](qsgw.md)). Production GW runs use the full-frequency tangential model of $W^c$.
 
 <figure class="flowchart" markdown>
 [![Full-frequency GW driver](../assets/figures/g0.png)](../assets/figures/g0.png)
-<figcaption><strong>Fig. G0.</strong> GW driver workflow: (1) ISDF basis and $V_\bq$, (2) $\chi^0\to W$ and tangential $W^c$, (3) real-time $\Sigma^c = iG^{\gtrless}W^c$ and $\Sigma^x$, and (4) QP Hamiltonian and QSGW loop.</figcaption>
+<figcaption><strong>Fig. G0.</strong> The GW driver workflow: building the ISDF basis and bare Coulomb matrix $V_\bq$ (1), computing $\chi^0 \to W$ and the tangential model of $W^c$ (2), evaluating $\Sigma^c = iG^{\gtrless}W^c$ in real time alongside Fock exchange $\Sigma^x$ (3), and assembling the quasiparticle Hamiltonian with its optional QSGW loop (4).</figcaption>
 </figure>
 
-### <span class="n">1.2</span> BSE excitons {: #ch-bse }
+The [BSE driver](../drivers/bse/index.md) then solves for neutral optical excitations in the basis of valence-to-conduction transitions $|cv\bk\rangle$, using the GW quasiparticle energies together with the static screened interaction $W(0)$ saved in the ISDF tensor file:
 
-The [BSE driver](../drivers/bse/index.md) solves for neutral excitations in the transition basis $|cv\bk\rangle$ using QP energies and static $W(0)$ (bare exchange $K^x$ from $V$, screened direct $K^d$ from $W(0)$):
+$$
+\langle cv\bk|H^{\mathrm{BSE}}|c'v'\bk'\rangle = \big(E^{\mathrm{QP}}_{c\bk} - E^{\mathrm{QP}}_{v\bk}\big)\delta_{cc'}\delta_{vv'}\delta_{\bk\bk'} + \langle cv\bk|K^x - K^d|c'v'\bk'\rangle.
+$$
 
-$$ \langle cv\bk|H^{\mathrm{BSE}}|c'v'\bk'\rangle = \big(E^{\mathrm{QP}}_{c\bk}-E^{\mathrm{QP}}_{v\bk}\big)\delta_{cc'}\delta_{vv'}\delta_{\bk\bk'} + \langle cv\bk|K^x - K^d|c'v'\bk'\rangle \tag{1.2} $$
+Here $K^x$ is the repulsive exchange kernel built from the bare interaction $V$, and $K^d$ is the attractive direct kernel built from $W(0)$. The resulting exciton energies $\Omega_S$ and amplitudes $A^S_{cv\bk}$ yield the optical absorption spectrum, while the [exciton-bands driver](../drivers/exciton-bands/index.md) solves the same eigenvalue problem at finite exciton momentum $\bQ$.
 
-Eigenvalues $\Omega_S$ and amplitudes $A^S_{cv\bk}$ yield optical absorption; [exciton-bands](../drivers/exciton-bands/index.md) extends (1.2) to finite momentum $\bQ$.
+## Approximations {: #approx }
 
-## <span class="n">2</span> Approximations {: #approx }
+Hedin's equations close the one-particle many-body problem through the self-energy $\Sigma = iGW\Gamma$ and irreducible polarizability $P = -iGG\Gamma$ [1]. LORRAX sets the vertex $\Gamma = 1$ in $\Sigma$, and by default in $P$ as well, giving the random-phase approximation (RPA) for the screened interaction:
 
-### <span class="n">2.1</span> Hedin's equations and screening {: #ap-gw }
+$$
+\Sigma(1,2) = i\,G(1,2)\,W(1^+,2), \qquad
+P(1,2) = \chi^0(1,2) = -i\,G(1,2)\,G(2,1),
+$$
 
-<span id="ap-rpa"></span><span id="ap-table"></span>LORRAX sets the vertex $\Gamma = 1$ in $\Sigma = iGW$, and by default in $\chi^0$ (RPA screening when `[gw] screening` is omitted):
+$$
+W(z) = \big[1 - V\chi^0(z)\big]^{-1}V, \qquad
+W^c = W - V.
+$$
 
-$$ \Sigma(1,2) = i\,G(1,2)\,W(1^+,2),\qquad P(1,2) = \chi^0(1,2) = -i\,G(1,2)\,G(2,1) \tag{2.1} $$
+In a one-shot run, $\chi^0$ is built from the mean-field states; in QSGW, it is rebuilt at each iteration from the current quasiparticle states. For one-shot insulating calculations, setting `[gw] screening = "bse_ladder"` adds electron–hole ladder vertex corrections inside $W$ while keeping $\Sigma = iGW$ ([ladder vertex corrections](ladder-w.md)).
 
-$$ W(z) = \big[1 - V\chi^0(z)\big]^{-1}V,\qquad W^c = W - V \tag{2.2} $$
-
-For one-shot insulating runs, `[gw] screening = "bse_ladder"` adds electron–hole ladder vertex corrections in $W$ ([ladder vertex corrections](ladder-w.md)).
-
-| Approximation | Where | `lorrax.toml` control | Page |
+| Approximation | Where it enters | `lorrax.toml` control | Details |
 |---|---|---|---|
 | $\Gamma = 1$ in $\Sigma$ | $\Sigma$ | — | this page |
-| RPA vs. ladder screening | $W$ | `[gw] screening` (omitted for RPA, or `"bse_ladder"`) | [ladder vertex corrections](ladder-w.md) |
-| Frequency model of $W^c$ | $\Sigma$ | `[gw] frequency_dependence` | [frequency treatments](frequency-treatments.md) |
-| Static Hermitian $\Sigma$ in $H$ | QP Hamiltonian | `[gw] calculation` (`"g0w0"` / `"qsgw"`) | [QSGW](qsgw.md) |
-| Extrapolated $G$ band tail / unextrapolated $\chi^0$ | $\Sigma$ / $W$ | `[gw] band_extrapolation`, `number_bands_chi` | [band extrapolation](band-extrapolation.md) |
+| RPA vs. electron–hole ladder screening | $W$ | `[gw] screening` (omitted for RPA, or `"bse_ladder"`) | [ladder vertex corrections](ladder-w.md) |
+| Frequency model of $W^c$ | $\Sigma^c$ | `[gw] frequency_dependence` | [frequency treatments](frequency-treatments.md) |
+| Static Hermitian $\Sigma$ in $H$ | QP Hamiltonian | `[gw] calculation` (`"g0w0"` or `"qsgw"`) | [QSGW](qsgw.md) |
+| Extrapolated $G$ band tail / unextrapolated $\chi^0$ | $\Sigma^c$ / $W$ | `[gw] band_extrapolation`, `number_bands_chi` | [band extrapolation](band-extrapolation.md) |
 | Rank-$N_\mu$ pair-density basis | two-body tensors | `[centroids] n_centroids` | [ISDF](isdf.md) |
 | Analytic $\bq\to 0$ head | $W$ and $\Sigma$ at $\bq=0$ | `[gw] head_correction` | [the q → 0 head](q0-head.md) |
 | Static $W(0)$ and Tamm–Dancoff (default) | BSE | `[bse] full_bse = true` adds coupling | [BSE theory](../drivers/bse/theory.md) |
 
-## <span class="n">3</span> Space-time, real-axis {: #space-time }
+## Space-time evaluation on the real axis {: #space-time }
 
-`gw.greens_function_kernel`
-{: .in-code }
+Writing $\chi^0$ and $\Sigma^c$ as products in real space and time removes every explicit sum over band pairs [2], while evaluating $\Sigma^c$ directly on the broadened real frequency axis avoids analytic continuation from the imaginary axis. Working at $T = 0$ with $\hbar = 1$, the time-ordered Green's function splits into a greater branch for $t > 0$ and a lesser branch for $t < 0$, evaluated on the ISDF points $\br_\mu$:
 
-<span id="st-g"></span><span id="st-chi"></span><span id="st-sigma"></span>Evaluating $\chi^0$ and $\Sigma^c$ as real-space/time products removes explicit band-pair sums, while integrating $\Sigma^c$ directly on the real axis avoids analytic continuation. In real time ($T=0$, $\hbar=1$, $G(t)=G^{\gtrless}(t)$ for $t\gtrless 0$), occupations weight both branches uniformly for insulators and metals:
+$$
+G^>_\bk(\br_\mu,\br_\nu;t) = -i\sum_n (1 - f_{n\bk})\,\psi_{n\bk}(\br_\mu)\psi^*_{n\bk}(\br_\nu)\,e^{-iE_{n\bk}t},
+\qquad
+G^<_\bk(\br_\mu,\br_\nu;t) = +i\sum_n f_{n\bk}\,\psi_{n\bk}(\br_\mu)\psi^*_{n\bk}(\br_\nu)\,e^{-iE_{n\bk}t}.
+$$
 
-$$ G^>_\bk(\br_\mu,\br_\nu;t) = -i\sum_n(1-f_{n\bk})\,\psi_{n\bk}(\br_\mu)\psi^*_{n\bk}(\br_\nu)\,e^{-iE_{n\bk}t},\qquad G^<_\bk(\br_\mu,\br_\nu;t) = +i\sum_n f_{n\bk}\,\psi_{n\bk}(\br_\mu)\psi^*_{n\bk}(\br_\nu)\,e^{-iE_{n\bk}t} \tag{3.1} $$
+Occupations select and weight each branch without shifting any band energy, so the same form serves both insulators and metals. Because $G$ is formed on the fly from these $\psi\psi^*$ products at each time node, it is never stored on the full real-space grid.
 
-After an IFFT $\bk\to\bR$, $\chi^0$ is a pointwise product costing two band GEMMs and one lattice FFT per node (with logarithmic node count, [Time–frequency transforms §3](time-frequency.md#exponentials)):
+After an inverse Fourier transform from $\bk$ to lattice vectors $\bR$, the independent-particle polarizability becomes a pointwise product of two Green's functions:
 
-$$ \chi^0_\bR(\br_\mu,\br_\nu;t) = -i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,G^{\lessgtr}_{-\bR}(\br_\nu,\br_\mu;-t),\qquad t\gtrless 0 \tag{3.2} $$
+$$
+\chi^0_\bR(\br_\mu,\br_\nu;t) = -i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,G^{\lessgtr}_{-\bR}(\br_\nu,\br_\mu;-t), \qquad t \gtrless 0.
+$$
 
-Writing $W^c_\bq(\mu,\nu;z) = \sum_j b_{j\bq}(\mu)b^*_{j\bq}(\nu)\big[(z-\Omega_{j\bq})^{-1}-(z+\Omega_{j\bq})^{-1}\big]$ ([normalisation of $b$](tangential-w.md#model-form)) makes $\Sigma^c$ another pointwise product transformed directly onto the real axis with broadening $\eta$ (`[gw] broadening`, default 0.25 eV; exchange is the $t=0$ limit $\Sigma^x_\bk = i\sum_\bq G^<_{\bk-\bq}(0)\,V_\bq$):
+Transforming back from $\bR$ to $\bq$ and integrating against $e^{i z t}$ yields $\chi^0_\bq(z)$ at the complex frequencies where $W$ is sampled. Whereas the direct frequency-space sum over valence–conduction pairs scales quartically with system size, each time node costs only two band matrix multiplications and one lattice FFT, and the required node count grows only logarithmically with the energy span ([time–frequency transforms](time-frequency.md#exponentials)).
 
-$$ W^c_\bq(\mu,\nu;t) = -i\sum_jb_{j\bq}(\mu)\,b^*_{j\bq}(\nu)\,e^{-i\Omega_{j\bq}|t|},\qquad \Sigma^c_\bR(\br_\mu,\br_\nu;t) = i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,W^c_\bR(\mu,\nu;t),\quad t\gtrless 0 \tag{3.3} $$
+When the correlation part of the screened interaction is represented in pole form,
 
-## <span class="n">4</span> ISDF {: #isdf }
+$$
+W^c_\bq(\mu,\nu;z) = \sum_j b_{j\bq}(\mu)\,b^*_{j\bq}(\nu)\left[\frac{1}{z - \Omega_{j\bq}} - \frac{1}{z + \Omega_{j\bq}}\right]
+$$
 
-`gw.isdf_fitting`
-{: .in-code }
+with $b$ normalized as in the [tangential W model](tangential-w.md#model-form), its time transform takes a closed, even form in $t$ and turns the correlation self-energy into a second pointwise product:
 
-<span id="isdf-pairs"></span><span id="isdf-v"></span><span id="isdf-scaling"></span>ISDF interpolates pair densities from $N_\mu$ centroids $\br_\mu$ (placed by k-means + Coulomb-energy refinement or sketched QR, [centroid selection](centroid-selection.md)) via band-independent vectors $\zeta_{\bq\mu}$, projecting $V$, $\chi^0$, and $W$ into $N_\mu\times N_\mu$ matrices ([ISDF and V(q)](isdf.md)):
+$$
+W^c_\bq(\mu,\nu;t) = -i\sum_j b_{j\bq}(\mu)\,b^*_{j\bq}(\nu)\,e^{-i\Omega_{j\bq}|t|},
+\qquad
+\Sigma^c_\bR(\br_\mu,\br_\nu;t) = i\,G^{\gtrless}_\bR(\br_\mu,\br_\nu;t)\,W^c_\bR(\mu,\nu;t), \qquad t \gtrless 0.
+$$
 
-$$ \psi^*_{m\bk}(\br)\,\psi_{n,\bk+\bq}(\br) \approx \sum_\mu \zeta_{\bq\mu}(\br)\,\psi^*_{m\bk}(\br_\mu)\,\psi_{n,\bk+\bq}(\br_\mu) \tag{4.1} $$
+LORRAX transforms $\Sigma^c(t)$ directly onto the real frequency axis with a single broadening $\eta$ set by `[gw] broadening` (default 0.25 eV), so no Padé continuation from imaginary frequencies is needed. Bare Fock exchange is simply the equal-time limit $\Sigma^x_\bk(\br_\mu,\br_\nu) = i\sum_\bq G^<_{\bk-\bq}(\br_\mu,\br_\nu;t{=}0)\,V_\bq(\mu,\nu)$.
 
-$$ V_\bq(\mu,\nu) = \sum_\bG \zeta^*_{\bq\mu}(\bG)\,v(\bq+\bG)\,\zeta_{\bq\nu}(\bG) \tag{4.2} $$
+## Interpolative separable density fitting and scaling {: #isdf }
 
-At fixed $N_k$, $N_b$ and $N_\mu$ grow linearly with atom count $N$, reducing GW from $O(N^4)$ to $O(N^3)$ (and BSE to $O(N^4)$):
+Interpolative separable density fitting [3] replaces every pair-density index with $N_\mu$ real-space interpolation points $\br_\mu$. Each pair density is approximated from its values at those points using band-independent interpolation vectors $\zeta_{\bq\mu}(\br)$,
+
+$$
+\psi^*_{m\bk}(\br)\,\psi_{n,\bk+\bq}(\br) \approx \sum_{\mu=1}^{N_\mu} \zeta_{\bq\mu}(\br)\,\psi^*_{m\bk}(\br_\mu)\,\psi_{n,\bk+\bq}(\br_\mu).
+$$
+
+By default, LORRAX selects the $N_\mu$ points with periodic weighted k-means and refines whole symmetry orbits off the FFT grid against the Coulomb energy of the interpolation error; where refinement is disabled or does not apply, it falls back to weighted k-means and sketched column-pivoted QR on the FFT grid ([centroid selection](centroid-selection.md)). Once $\zeta_{\bq\mu}$ is fitted over the band windows consumed by $\chi^0$ and $\Sigma$, the bare Coulomb interaction compresses into an $N_\mu \times N_\mu$ matrix at each momentum transfer $\bq$,
+
+$$
+V_\bq(\mu,\nu) = \sum_\bG \zeta^*_{\bq\mu}(\bG)\,v(\bq+\bG)\,\zeta_{\bq\nu}(\bG),
+$$
+
+and $\chi^0$, $W$, and $W^c$ are matrices of the same size ([ISDF and V(q)](isdf.md)). After the fit, no band pair appears again.
+
+At a fixed $\bk$-grid, the number of bands $N_b$, the number of interpolation points $N_\mu$, and the real-space grid size all grow linearly with the number of atoms $N$. Combining ISDF with space-time evaluation lowers every stage of GW to cubic scaling in $N$, and lowers BSE to $O(N^4)$:
 
 | Step | Direct plane-wave | LORRAX (ISDF + space-time) |
 |---|---|---|
-| $\chi^0$ per frequency | $N_kN_qN_vN_cN_\mu^2$, $O(N^4)$ | $N_\tau\,(N_kN_bN_\mu^2 + N_\mu^2N_k\log N_k)$, $O(N^3)$ |
-| $W$ Dyson solve / $\Sigma^c$ | explicit state–pole sum | $N_qN_zN_\mu^3$ / one contraction per node, $O(N^3)$ |
+| $\chi^0$ per frequency | $N_k N_q N_v N_c N_\mu^2$, $O(N^4)$ | $N_\tau\,(N_k N_b N_\mu^2 + N_\mu^2 N_k \log N_k)$, $O(N^3)$ |
+| $W$ Dyson solve | $N_q N_z N_G^3$, $O(N^3)$ | $N_q N_z N_\mu^3$, $O(N^3)$ |
+| $\Sigma^c$ | explicit state–pole sum, $O(N^4)$ | one contraction per time node and window, $O(N^3)$ |
 
-## <span class="n">5</span> Conventions {: #conventions }
+## Conventions and guide to the theory pages {: #map }
 
-<span id="cv-labels"></span><span id="cv-isdf"></span><span id="cv-units"></span>Text labels are superscripts and indices are subscripts ($V^{\mathrm H}, V^{\mathrm{ion}}, \Sigma^x, \Sigma^c, \Sigma^{\mathrm{QSGW}}, E^{\mathrm{QP}}_{n\bk}$; mean-field energies are $E_{n\bk}$). Centroid-point objects take $(\br_\mu,\br_\nu)$ ($\psi_{n\bk}(\br_\mu), G^{\gtrless}_\bk, \chi^0_\bR$); $\zeta$-basis operators take $(\mu,\nu)$ ($V_\bq, W_\bq, b_{j\bq}$). Reciprocal-to-real transforms are IFFTs; real-to-reciprocal are FFTs. Prefactors $1/N_k$ and spin weights are suppressed on overview pages and kept where normalizations are defined ([Frequency treatments (1.1)](frequency-treatments.md#frame-time)). Internals use Rydberg; `lorrax.toml` user energies (`broadening`, `sigma_omega_range`, `smearing`, `sc.tol_ev`), `eqp*.dat`, and logs are in eV.
+A consistent notation runs through the theory pages and figures. Word labels are written as superscripts and indices as subscripts—$V^{\mathrm H}$, $V^{\mathrm{ion}}$, $V^{\mathrm{NL}}_\bk$, $\Sigma^x$, $\Sigma^c$, $\Sigma^{xc}$, $\Sigma^{\mathrm{QSGW}}$, and $E^{\mathrm{QP}}_{n\bk}$—while mean-field energies are plain $E_{n\bk}$. Objects sampled at the ISDF interpolation points take $(\br_\mu,\br_\nu)$, such as $\psi_{n\bk}(\br_\mu)$, $G^{\gtrless}_\bk(\br_\mu,\br_\nu;t)$, and $\chi^0_\bR(\br_\mu,\br_\nu;t)$, whereas two-body operators expanded in the $\zeta$ basis take $(\mu,\nu)$, such as $V_\bq(\mu,\nu)$, $W_\bq(\mu,\nu;z)$, and $b_{j\bq}(\mu)$.
 
-## <span class="n">6</span> Where each piece is documented {: #map }
+Reciprocal-to-real transforms ($\bk\to\bR$, $\bq\to\bR$, $\bG\to\br$) are always inverse FFTs, and real-to-reciprocal transforms are forward FFTs. Overview equations on this page suppress the $1/N_k$ grid weight and the spin factor of 2 in $\chi^0$; individual theory pages retain exact normalizations where they are defined (for example in [frequency treatments](frequency-treatments.md#frame-time)). Internally LORRAX works in Rydberg atomic units, while user-facing energies in `lorrax.toml` (`broadening`, `sigma_omega_range`, `smearing`, `sc.tol_ev`), `eqp0.dat`, `eqp1.dat`, and log files are reported in eV.
 
-<span id="map-table"></span>
-
-| Topic | Figure | Page |
+| Topic | Figures | Pages |
 |---|---|---|
-| Mean-field $\bk$ grids, $T+V^{\mathrm{ion}}$, velocity & Berry curvature | M1, P1 | [nscf](../drivers/nscf/index.md), [kin-ion](../utilities/kin-ion.md), [dipole](../utilities/dipole.md), [velocity operator](velocity-operator.md) |
-| Centroids, $\zeta$ fit, $V_\bq$, parallel 2D mesh & memory | K1, G1, G3–G4 | [centroid selection](centroid-selection.md), [ISDF](isdf.md), [parallel algorithms](parallel-algorithms.md) |
-| Time–frequency rules, frequency treatments & CD | G5, G7, G17 | [time–frequency](time-frequency.md), [frequency treatments](frequency-treatments.md), [contour deformation](contour-deformation.md) |
-| Analytic structure of $W$, tangential $W$, ladder $W$ | G9, G9b | [analytic structure of W](w-structure.md), [tangential W](tangential-w.md), [ladder vertex corrections](ladder-w.md) |
-| $\bq\to 0$ head, $W$ range splitting, metals, band extrap., QSGW, symmetry | G10–G16 | [q → 0 head](q0-head.md), [W range splitting](w-range-splitting.md), [metals](metals.md), [band extrap.](band-extrapolation.md), [QSGW](qsgw.md), [symmetry](symmetry.md) |
-| Drivers & post-processing | G0, B1–B4, H1, D1, X1 | [GW](../drivers/gw/theory.md), [BSE](../drivers/bse/theory.md), [exciton-bands](../drivers/exciton-bands/theory.md), [htransform](../utilities/htransform.md), [downfold](../utilities/downfold.md) |
+| Mean-field $\bk$ grids, $T + V^{\mathrm{ion}}$, velocity and Berry curvature | M1, P1 | [nscf](../drivers/nscf/index.md), [kin-ion](../utilities/kin-ion.md), [dipole](../utilities/dipole.md), [velocity operator](velocity-operator.md) |
+| Centroids, $\zeta$ fit, $V_\bq$, parallel 2D mesh, and memory | K1, G1, G3–G4 | [centroid selection](centroid-selection.md), [ISDF](isdf.md), [parallel algorithms](parallel-algorithms.md) |
+| Time–frequency transforms, frequency treatments, and contour deformation | G5, G7, G17 | [time–frequency transforms](time-frequency.md), [frequency treatments](frequency-treatments.md), [contour deformation](contour-deformation.md) |
+| Analytic structure of $W$, tangential $W$, and ladder screening | G9, G9b | [analytic structure of W](w-structure.md), [tangential W](tangential-w.md), [ladder vertex corrections](ladder-w.md) |
+| $\bq\to 0$ head, $W$ range splitting, metals, band extrapolation, QSGW, symmetry | G10–G16 | [q → 0 head](q0-head.md), [W range splitting](w-range-splitting.md), [metals](metals.md), [band extrapolation](band-extrapolation.md), [QSGW](qsgw.md), [symmetry](symmetry.md) |
+| Drivers and post-processing utilities | G0, B1–B4, H1, D1, X1 | [GW](../drivers/gw/theory.md), [BSE](../drivers/bse/theory.md), [exciton-bands](../drivers/exciton-bands/theory.md), [htransform](../utilities/htransform.md), [downfold](../utilities/downfold.md) |
 
-## Notation {: #notation }
+## References
 
-| Symbol | Meaning |
-|---|---|
-| $\psi_{n\bk}, E_{n\bk}, f_{n\bk}$; $G^{\gtrless}, \chi^0$ | DFT orbitals, energies, occupations; Green's functions and polarizability |
-| $V, W, W^c$; $b_{j\bq}, \Omega_{j\bq}$ | bare, screened, and correlation Coulomb matrices; tangential vectors and poles |
-| $\Sigma^x, \Sigma^c, \Sigma^{\mathrm{QSGW}}$; $U_\bk, E^{\mathrm{QP}}_{n\bk}$ | exchange, correlation, QSGW self-energies; QP eigenvectors and energies |
-| $N_\mu, \br_\mu, \zeta_{\bq\mu}$; $K^x, K^d, A^S_{cv\bk}, \Omega_S$; $\eta$ | ISDF basis; BSE kernels and excitons; broadening (`[gw] broadening`) |
-
-## References {: #refs }
-
-1. L. Hedin, Phys. Rev. 139, A796 (1965); M. S. Hybertsen and S. G. Louie, Phys. Rev. B 34, 5390 (1986).
-2. H. N. Rojas, R. W. Godby and R. J. Needs, Phys. Rev. Lett. 74, 1827 (1995).
-3. J. Lu and L. Ying, J. Comput. Phys. 302, 329 (2015); K. Dong, W. Hu and L. Lin, J. Chem. Theory Comput. 14, 1311 (2018).
-4. T. Kotani, M. van Schilfgaarde and S. V. Faleev, Phys. Rev. B 76, 165106 (2007); M. Rohlfing and S. G. Louie, Phys. Rev. B 62, 4927 (2000).
+1. L. Hedin, *Phys. Rev.* **139**, A796 (1965); M. S. Hybertsen and S. G. Louie, *Phys. Rev. B* **34**, 5390 (1986).
+2. H. N. Rojas, R. W. Godby, and R. J. Needs, *Phys. Rev. Lett.* **74**, 1827 (1995).
+3. J. Lu and L. Ying, *J. Comput. Phys.* **302**, 329 (2015); K. Dong, W. Hu, and L. Lin, *J. Chem. Theory Comput.* **14**, 1311 (2018).
+4. T. Kotani, M. van Schilfgaarde, and S. V. Faleev, *Phys. Rev. B* **76**, 165106 (2007); M. Rohlfing and S. G. Louie, *Phys. Rev. B* **62**, 4927 (2000).

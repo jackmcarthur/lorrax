@@ -10,24 +10,24 @@ page: overview
 
 <div class="workflow-map" data-driver="exciton-bands" data-page="overview"></div>
 
-Runs in a finished GW (or downfolded) directory to solve the Bethe–Salpeter equation at finite exciton momentum $\bQ$ — electron at $\bk + \bQ$, hole at $\bk$ — along a path specified in `[bse] qpath`. Conduction states at $\bk + \bQ$ come from in-process H-transform interpolation (no shifted DFT run needed), with automatic exact torus permutation when all path $\bQ$ lie on the BSE grid and $\bQ$-star deduplication for orbit-closed centroids.
+The exciton-bands driver solves the Bethe–Salpeter equation at finite exciton momentum $\bQ$, with the electron at $\bk + \bQ$ and the hole at $\bk$, at every point along a chosen Brillouin-zone path. It runs in a finished GW directory (or a downfolded bundle directory) on the same stored interactions as the optical [BSE](../bse/index.md), reading the path from `[bse] qpath` in `lorrax.toml`. Shifted conduction states at $\bk + \bQ$ are interpolated in memory by H-transform, or taken directly by periodic grid permutation whenever every path point lies on the BSE grid, so no shifted DFT calculation is needed.
 {: .lead }
 
-## Quick start {: #run }
+## A first run {: #run }
 
-Add `[bse]` with `qpath` to `lorrax.toml` (leaving `[system]` and `[gw]` unchanged). For a monolayer with a fine electron–hole sum (e.g. MoS₂ with SOC):
+Add the `[bse]` settings and a `qpath` table to your GW `lorrax.toml`, leaving `[system]` and `[gw]` unchanged. The example below follows the monolayer MoS₂ calculation in [`examples/MoS2_SOC_2026`](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026): spin–orbit coupling, GW on a 3 × 3 × 1 grid, and the electron–hole sum interpolated onto an 18 × 18 × 1 fine grid.
 
 ```toml
 [bse]
-nval               = 6
-ncond              = 8
+nval                     = 6
+ncond                    = 8
 number_cond_bands_coarse = 22
-number_eigenvalues = 8
-kgrid_fine         = [18, 18, 1]
-eqp_corrections    = "auto"
-# Short step away from Gamma resolves the non-analytic longitudinal branch
+number_eigenvalues       = 8
+kgrid_fine               = [18, 18, 1]
+eqp_corrections          = "auto"
+# Step just off Gamma first to resolve the non-analytic longitudinal branch
 qpath = { coords = [[0.0, 0.0, 0.0], [0.003, 0.003, 0.0], [0.333333333333, 0.333333333333, 0.0]], labels = ["G", "", "K"], counts = [2, 4, 1] }
-# Or use standard hexagonal labels directly:
+# For standard hexagonal high-symmetry paths, labels can also be given directly:
 # qpath = { points = ["G", "M", "K", "G"], n_per_segment = 16 }
 ```
 
@@ -36,42 +36,67 @@ python -m bse.exciton_bands -i lorrax.toml --vq-mode refit --refit-window bse \
     --cert-grade visualization --q-per-segment 1
 ```
 
-Omit `kgrid_fine` to stay on the coarse GW grid, or set `full_bse = true` for the non-TDA problem coupling $\bQ$ excitations to $-\bQ$ de-excitations.
+In the `coords`/`counts` form, each count gives the number of steps from that corner to the next (the last count is unused). Notice that the first segment takes a short step away from $\Gamma$; this resolves the non-analytic longitudinal branch near $\bQ \to 0$ ([below](#notes)).
 
-## Exchange at finite Q {: #route }
+- **Coarse GW grid only.** Omit `kgrid_fine` and `number_cond_bands_coarse` to stay on the coarse GW grid.
+- **Full BSE beyond TDA.** Set `full_bse = true` in `[bse]` to couple excitations at $+\bQ$ to de-excitations at $-\bQ$ along the whole path.
 
-Momentum transfers $\bk - \bk'$ in the direct term $W$ always lie on the BSE grid, so $W$ needs no $\bQ$-interpolation. The exchange kernel needs $V_\bQ$ at arbitrary path momenta, controlled by `--vq-mode`:
+## The exchange at finite Q {: #route }
 
-| `--vq-mode` | Best for | Method |
+In the direct term, every momentum transfer $(\bk + \bQ) - (\bk' + \bQ) = \bk - \bk'$ lies on the BSE grid, so static $W$ needs nothing new at finite $\bQ$. By contrast, the bare exchange requires $V_\bQ$ at momenta that generally lie off the grid, and `--vq-mode` chooses how it is obtained:
+
+| `--vq-mode` | Best for | What it does |
 |---|---|---|
-| `interp` (default) | 2D slabs | Short-range stencil + long-range form-factor model from stored $V_\bq$ and `zeta_q.h5` (full-BZ or IBZ). Not supported for 3D bulk. |
-| `refit` | Any system (3D or 2D) | Rebuilds $\zeta_\bQ$ and $V_\bQ$ from H-transform states using the GW Coulomb kernel. Certified against stored on-grid tiles/eigenvalues before writing output. |
-| `ongrid` | Grid momenta only | Uses stored $V_\bQ$ directly (exact). Every path $\bQ$ must lie on the coarse exchange grid (`--q-per-segment 1`). |
+| `interp` (default) | 2D slabs | Interpolates the stored $V_\bq$ in $\bQ$ using a real-space short-range stencil and a long-range form-factor model built from `zeta_q.h5` (full-BZ or IBZ). Not supported for 3D bulk crystals. |
+| `refit` | Any system (3D or 2D) | Runs a fresh ISDF fit for $\zeta_\bQ$ and $V_\bQ$ from the interpolated states using the GW Coulomb kernel. Automatically checks the result at on-grid path points before writing any output. |
+| `ongrid` | Grid momenta only | Uses the stored $V_\bQ$ directly with no model or refit. Every path $\bQ$ must lie on the coarse exchange grid (pass `--q-per-segment 1`). |
 
-By default `refit` fits on the full GW $\zeta$-fit window (`--refit-window zeta`). When GW summed many more bands than the QP window, pass `--refit-window bse`, which certifies the refit against stored on-grid exciton eigenvalues within `--cert-grade` (`reference`: 0.01 meV; `visualization`: 1.0 meV).
+By default, `refit` fits on the full GW $\zeta$-fit window (`--refit-window zeta`). When the GW run summed many more empty bands than the quasiparticle window, pass `--refit-window bse` to fit on the active input window instead. In that mode, LORRAX certifies the refit by re-solving every finite on-grid path point with the stored $V_\bQ$ and checking that the exciton energies agree within `--cert-grade`: `0.01` meV for `reference` (the default) or `1.0` meV for `visualization`.
 
-## Essential settings and outputs {: #keys }
+For 2D monolayers such as the MoS₂ example above, either `interp` or `--vq-mode refit --refit-window bse --cert-grade visualization` provides smooth dispersion across the zone. For 3D bulk crystals where GW summed far more bands than the BSE window, `ongrid` is always exact at grid points, whereas off-grid `refit` passes only when the refitted tiles meet the chosen certification tolerance.
 
-<span id="files"></span>Shared `[bse]` keys (`nval`, `ncond`, `kgrid_fine`, `eqp_corrections`, `full_bse`) work as in [`bse.bse_jax`](../bse/index.md), with `number_eigenvalues` defaulting to `6`. Key `exciton_bands`-specific options are `[bse] qpath`, optional `[bse] qgrid` (default for `--w-coarse-grid`), `--vq-mode`, `--q-per-segment` (default `16`), `--out-prefix` (default `exciton_bands`), and `--no-plot`. See [Input keywords](keywords.md).
+## Essential settings {: #keys }
 
-Outputs written by rank 0: `<prefix>.dat` (energies $\Omega_S(\bQ)$ in eV), `<prefix>_continuum.dat` (independent-particle QP continuum), `<prefix>.png` (dispersion plot, skipped with `--no-plot`), and `<prefix>.out` (92-column run report). See [Files](files.md).
+| Setting | Purpose |
+|---|---|
+| `nval`, `ncond` | Active valence and conduction bands, as in the optical BSE driver. |
+| `number_eigenvalues` | Exciton levels solved at each $\bQ$ (default `6`). |
+| `eqp_corrections` | Diagonal quasiparticle energies (`"auto"` or `"eqp1.dat"`), applied to both holes at $\bk$ and shifted conduction states at $\bk + \bQ$. |
+| `kgrid_fine`, `qgrid` | Optional fine electron–hole grid for bands and $W$, and optional default sub-grid for `--w-coarse-grid`. |
+| `qpath`, `--q-per-segment` | Brillouin-zone path in `[bse]` and minimum number of points per segment (default `16`). |
+| `--vq-mode`, `--refit-window`, `--cert-grade` | Finite-$\bQ$ exchange method and refit certification tolerance. |
+| `--out-prefix`, `--no-plot` | Output file prefix (default `exciton_bands`) and flag to skip writing `<prefix>.png`. |
 
-## Key caveats {: #notes }
+Every key and command-line option is documented on [Input keywords](keywords.md).
 
-- **Non-analytic $\bQ \to 0$ limit:** Finite $\bQ$ keeps the $\bG = 0$ long-range exchange (`energy_loss` convention), so the longitudinal branch does not generally match $\Omega_S(\Gamma)$, which solves the optical problem.
-- **Unsupported `[bse]` keys:** `qp_wfn_rotations.h5` (`qp_rotations_file`), `highest_occupied_band`, nonzero `kshift_fine`, and `spin_channel = "rpa"` (`local_fields`) stop with an error.
+## What it writes {: #files }
+
+Rank 0 writes all outputs once every $\bQ$ on the path has converged; no eigenvectors or cache files are written.
+
+| File | Contents |
+|---|---|
+| `<prefix>.dat` | Exciton energies $\Omega_S(\bQ)$ in eV along the path, with provenance and certification headers. |
+| `<prefix>_continuum.dat` | Independent-particle quasiparticle continuum along the path before the $W$-head shift. |
+| `<prefix>.png` | Dispersion plot of the lowest `number_eigenvalues` branches with corner labels (skipped with `--no-plot`). |
+| `<prefix>.out` | Run report with parameters, path summary, corner eigenvalues, timings, and written files. |
+
+Full column layouts are given on [Files](files.md).
+
+## Two things to know {: #notes }
+
+- **Non-analytic $\bQ \to 0$ limit.** At finite $\bQ$, the $\bG = 0$ long-range exchange term is retained (BerkeleyGW's `energy_loss` convention), whereas at $\Gamma$ LORRAX solves the optical problem. As a result, longitudinal branches approaching $\Gamma$ do not generally join $\Omega_S(\Gamma)$, and the limit depends on the approach direction.
+- **Unsupported BSE keys.** Four `[bse]` keys are not accepted here because they conflict with the shifted-$\bk$ Hamiltonian: `qp_wfn_rotations.h5`, `highest_occupied_band`, nonzero `kshift_fine`, and `spin_channel = "rpa"`.
 
 <figure class="flowchart" markdown>
 [![Exciton bands at finite momentum](../../assets/figures/x1.png)](../../assets/figures/x1.png)
-<figcaption><strong>Fig. X1.</strong> Exciton-bands pipeline: shifted conduction states at $\bk+\bQ$ via H-transform, finite-$\bQ$ exchange $V_\bQ$, static $W$ (optionally densified), and warm-started Davidson solves along the path.</figcaption>
+<figcaption><strong>Fig. X1.</strong> The exciton-bands pipeline: shifted conduction states at $\bk+\bQ$ by H-transform, finite-$\bQ$ bare exchange $V_\bQ$, static screened interaction $W$ (optionally densified), and warm-started block Davidson solves along the path.</figcaption>
 </figure>
 
-See [Theory](theory.md) for the equations.
+See [Theory](theory.md) for the complete equations.
 
-## Common errors {: #refusals }
+## When the run stops {: #refusals }
 
-!!! warning
-    - Missing `[bse] qpath` (or legacy `K_POINTS crystal_b`), `--vq-mode interp` on 3D bulk, or `--vq-mode ongrid` with an off-grid $\bQ$.
-    - Refit certification failure: tile error $> 5\%$ (`--refit-window zeta`) or on-grid eigenvalue difference exceeding `--cert-grade`.
-    - Cut degenerate multiplet, BSE window outside the interpolation window, or interpolated conduction energies at $\Gamma$ off by $\ge 0.05$ Ry.
-    - Davidson fails to converge at any $\bQ$ (stops before writing outputs).
+- **Invalid path or exchange route:** missing `[bse] qpath` (or legacy `K_POINTS crystal_b`), `--vq-mode interp` requested on a 3D bulk crystal, or `--vq-mode ongrid` given an off-grid path point.
+- **Refit certification failure:** on-grid tile error above 5% under `--refit-window zeta`, or on-grid exciton eigenvalue discrepancy exceeding `--cert-grade` (stops before writing outputs).
+- **Window or interpolation check failure:** a cut degenerate multiplet, a BSE window extending outside the interpolation window, or H-transform conduction energies at $\Gamma$ differing from stored energies by 0.05 Ry or more.
+- **Unconverged eigensolve:** Davidson failing to converge at any $\bQ$ along the path stops the run before writing any output files.

@@ -22,7 +22,7 @@ page: deps
 :   `gw.gw_jax` or [`gw.downfold_cli`](../../utilities/downfold.md#bundle)
 
 `zeta_q.h5`
-:   `gw.gw_jax` or [`gw.downfold_cli`](../../utilities/downfold.md#zeta) (`interp` / `refit`)
+:   `gw.gw_jax` or [`gw.downfold_cli`](../../utilities/downfold.md#zeta) (`interp` and `refit`)
 
 `WFN.h5` / `WFN_qp.h5`
 :   `psp.run_nscf`, QE + `pw2bgw`, or QSGW `gw.gw_jax`
@@ -49,26 +49,25 @@ Terminal outputs
 
 </div>
 
-H-transform band interpolation runs in memory using the [htransform](../../utilities/htransform.md#how) solver and reads no external `galerkin_dft.h5`, `bandstructure.dat`, or `qp_wfn_rotations.h5` files.
+The H-transform is not a separate preprocessing step: `bse.exciton_bands` builds the Galerkin basis and interpolates shifted states in memory using the [htransform](../../utilities/htransform.md#how) machinery, without reading external `galerkin_dft.h5`, `bandstructure.dat`, or `qp_wfn_rotations.h5` files.
 
 ## Route-dependent inputs and shared behavior {: #inputs }
 
-<span id="shared"></span>`bse.exciton_bands` reuses the [`bse.bse_jax` loader and matvec](../bse/dependencies.md) for restart discovery, band-degeneracy checks, $\bq \to 0$ heads, `kgrid_fine` `srlr` densification, `eqp1.dat` unfolding, and device sharding. Key differences:
+<span id="shared"></span>`bse.exciton_bands` shares its $\bQ$-independent loader and matrix-free action with [`bse.bse_jax`](../bse/dependencies.md), including restart-bundle discovery, multiplet checks, $\bq \to 0$ head handling, fine-grid `srlr` densification, `eqp1.dat` unfolding, and 2D device sharding. Four inputs behave differently across the two drivers:
 
-- **`zeta_q.h5`:** required by `--vq-mode interp` (both full-BZ and IBZ storage work when paired with IBZ `V_qmunu`) and read for metadata by `refit`; skipped by `ongrid`.
-- **`WFN.h5`:** read for H-transform (and read a second time with `--refit-guard-bands` extra bands under `refit`); bypassed when every path $\bQ$ lies on the BSE grid.
-- **`dipole.h5`:** used only for the finite-$\bQ$ mini-BZ exchange head tensor (`head_minibz_average = true` under `interp`), not for exciton oscillator strengths.
-- **Occupied count:** taken directly from the WFN (`highest_occupied_band` is not accepted).
+- **`zeta_q.h5`:** Required by `--vq-mode interp` (supporting both full-BZ and IBZ storage when paired with IBZ `V_qmunu`) and read for metadata by `refit`; skipped completely by `ongrid`.
+- **`WFN.h5`:** Read for H-transform interpolation, and read a second time with `--refit-guard-bands` extra bands under `refit`, unless every path $\bQ$ lies on the BSE grid.
+- **`dipole.h5`:** Used exclusively for the finite-$\bQ$ mini-BZ exchange head tensor (`head_minibz_average = true` under `interp`), rather than for exciton oscillator strengths.
+- **Occupied count:** Taken directly from `WFN.h5` (`highest_occupied_band` is not accepted).
 
-See [Files](files.md#inputs) for file formats.
+File formats are detailed on [Files](files.md#inputs).
 
 ## Caches and runtime {: #caches }
 
-<span id="runtime"></span>No custom caches or restart files are written; the Galerkin basis and shifted conduction states rebuild each run.
+<span id="runtime"></span>The driver writes no custom caches or restart files; the Galerkin basis, refitted $\zeta'_\bQ$, and shifted conduction states are built in memory on each run.
 
-!!! cache "JAX compilation cache"
-    **Reused:** across matching mesh, band window, and $\bk$-grid shapes. One compiled solver handles every $\bQ$, so changing the number of path points does not trigger recompilation.<br>
-    **Location:** `ISDF_JAX_CACHE_DIR` (empty disables it).
+!!! cache "JAX compile cache"
+    Reused across runs with matching processor mesh, band window, and $\bk$-grid shapes. Because a single compiled solver runs across every $\bQ$ on the path, changing the path length does not trigger recompilation. Set `ISDF_JAX_CACHE_DIR` to move the cache, or set it empty to disable caching ([Environment](../../using/environment.md#isdf_jax_cache_dir)).
 
-- **Startup:** CLI flags and `--help` are parsed before initializing JAX or MPI.
-- **Mesh & I/O:** Runs on the square startup 2D mesh (`--px`/`--py` optionally assert it); restart and `zeta_q.h5` reads use parallel PHDF5 (`SlabIO`), and rank 0 writes all output files. Launch templates are on [Installation](../../using/installation.md#routes).
+- **Startup:** Command-line flags and `--help` are parsed before initializing JAX or MPI, so usage errors return immediately.
+- **Mesh and I/O:** Runs on the square startup 2D processor grid (`--px` and `--py` optionally verify it). Restart tensors and `zeta_q.h5` are read per rank via parallel HDF5, and rank 0 writes all output files. Launch templates are on [Installation](../../using/installation.md#routes).

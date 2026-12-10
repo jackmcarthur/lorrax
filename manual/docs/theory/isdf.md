@@ -3,188 +3,118 @@
 `gw.isdf_fitting` Pair-density interpolation on $N_\mu$ real-space points and the bare Coulomb interaction in the $\zeta$ basis.
 {: .page-summary }
 
-<div class="section-cards"></div>
+In LORRAX, every two-particle operator ($V_\bq$, $\chi^0_\bq$, $W_\bq$, $\Sigma$, and the Bethe–Salpeter kernels) is represented on $N_\mu$ real-space interpolation points $\br_\mu$ rather than on plane-wave pairs. A pair density is approximated by its values at those points multiplied by band-independent interpolation vectors $\zeta_{\bq\mu}(\br)$, which are fitted once per run and shared across $\chi^0$, $W$, $\Sigma^x$, $\Sigma^c$, and BSE [1, 2].
 
-## <span class="n">1</span> Interpolating pair densities {: #isdf-pairs }
+## Pair-density interpolation and band windows {: #isdf-ansatz }
 
-LORRAX compresses every two-particle operator onto $N_\mu$ real-space points $\br_\mu$ using band-independent interpolation vectors $\zeta_{\bq\mu}(\br)$, fitted once per run [1, 2].
-{: .intro }
-
-### <span class="n">1.1</span> The interpolation ansatz {: #isdf-ansatz }
-
-For transfer $\bq$, products of a left state $m$ at $\bk$ and a right state $n$ at $\bk+\bq$ are approximated by:
+<span id="isdf-pairs"></span>For momentum transfer $\bq$, products of a left Bloch state $m$ at $\bk$ and a right state $n$ at $\bk+\bq$ are expanded as
 
 $$
-\psi^*_{m\bk}(\br)\,\psi_{n\bk+\bq}(\br) \approx \sum_\mu \zeta_{\bq\mu}(\br)\,\psi^*_{m\bk}(\br_\mu)\,\psi_{n\bk+\bq}(\br_\mu). \tag{1.1}
+\psi^*_{m\bk}(\br)\,\psi_{n\bk+\bq}(\br) \approx \sum_{\mu=1}^{N_\mu} \zeta_{\bq\mu}(\br)\,\psi^*_{m\bk}(\br_\mu)\,\psi_{n\bk+\bq}(\br_\mu).
 $$
 
-In `lorrax.toml`, `[gw]` auto-discovers a unique `centroids_frac_*.txt` in the run directory when `centroids_file` is omitted (legacy INI defaults to `centroids_frac.txt`). Points lie on the FFT grid or on the fine lattice (`# centroid lattice: M1 M2 M3`) from [Coulomb refinement](centroid-selection.md#cs-refine). Space-group closure ([Centroid selection §5](centroid-selection.md#cs-symmetry)) restricts the fit to the irreducible $\bq$-wedge (§2.5); one $\zeta_{\bq\mu}$ set covers $\chi^0$, $W$, $\Sigma^x$, $\Sigma^c$, and BSE.
+In `lorrax.toml`, `[gw]` automatically picks up a unique `centroids_frac_*.txt` file in the run directory when `centroids_file` is omitted (legacy INI decks default to `centroids_frac.txt`). The points $\br_\mu$ lie either on the FFT grid or on the finer rational lattice declared by `# centroid lattice: M1 M2 M3` in refined tables from [Centroid selection](centroid-selection.md#cs-refine). Because the points are generated in closed orbits of the crystal space group, every symmetry operation permutes them ([Centroid selection](centroid-selection.md#cs-symmetry)), allowing the fit to run on the irreducible $\bq$-wedge alone.
 
-### <span class="n">1.2</span> Band windows {: #isdf-windows }
+<span id="isdf-windows"></span>The fit trains on left bands $m \in L = [0, b_3)$, covering all occupied states plus the $\Sigma$ conduction window, and right bands $n \in R = [0, b_4)$, where $b_4 = \max(\texttt{number\_bands\_chi}, \texttt{number\_bands\_sigma})$. Both windows start at band 0 so that every occupied product, including each state density $|\psi_{n\bk}|^2$, enters the fit. Taking the larger of the two band counts for $b_4$ prevents either $\chi^0$ or $\Sigma$ from using pair densities that were never seen during training. Setting `zeta_nband` narrows only the right fit window without altering the band sums themselves.
 
-`gw.gw_init.zeta_fit_band_ranges`
-{: .in-code }
+!!! warning "Window validation"
+    LORRAX stops at startup if `zeta_nband` falls outside $[b_3, b_4]$—it can only narrow the right fit window, never widen it or exclude bands in the QP matrix. It also stops if a centroid file's selection window drops any occupied band, or if a window edge splits a degenerate multiplet or lands on the last band of `WFN.h5`, where multiplet closure cannot be checked ([Band counts](../using/inputs-from-dft.md#bands)). Centroid files whose conduction window stops short of the fit window, or that lack a window header, log a warning instead.
 
-The fit trains on $L = [0, b_3)$ (all occupied bands plus the $\Sigma$ conduction window) and $R = [0, b_4)$ with $b_4 = \max(\texttt{number\_bands\_chi}, \texttt{number\_bands\_sigma})$, so every occupied product $|\psi_{n\bk}|^2$ and every $\chi^0/\Sigma$ pair is trained. `zeta_nband` narrows only the right fit window without changing band sums.
+## Fitting the interpolation vectors {: #isdf-fit }
 
-!!! warning "Window validation errors"
-    - `zeta_nband` outside $[b_3, b_4]$ (cannot widen the fit or exclude states in the QP matrix).
-    - Centroid selection windows dropping occupied bands (shorter conduction windows or missing headers log a warning).
-    - A window edge cutting a degenerate multiplet or landing on the last band of `WFN.h5` ([Band counts](../using/inputs-from-dft.md#bands)).
-
-## <span class="n">2</span> The $\zeta$ fit {: #isdf-fit }
-
-$\zeta_{\bq\mu}(\bG)$ is the least-squares solution of Eq. (1.1) solved directly in $\bG$ space through factored window projectors, without storing full real-space $\psi(\br)$ or $\zeta(\br)$.
-{: .intro }
+The interpolation vectors $\zeta_{\bq\mu}(\bG)$ are the least-squares solution of the pair-density ansatz over all $\bk$ and all pairs in $L \times R$. Because the fit works in $\bG$-space through factored band projectors from start to finish, individual pair densities are never formed explicitly and neither $\psi$ nor $\zeta$ is ever stored on the full real-space grid.
 
 <figure class="flowchart" markdown>
 [![ζ fit and bare Coulomb (route G)](../assets/figures/g1.png)](../assets/figures/g1.png)
-<figcaption><strong>Fig. G1.</strong> $\zeta$ fit and bare Coulomb build: evaluate $\psi$ at centroids and form projectors $P^X_\bk(\br_\mu,\bG)$ (1); build $C_\bq$ and $Z_\bq(\br_\mu,\bG)$ by $\bk$-convolution and solve per $\bG$-tile (2); contract $\zeta(\bG)$ with $v(\bq+\bG)$ (3).</figcaption>
+<figcaption><strong>Fig. G1.</strong> The $\zeta$ fit and bare Coulomb build. Stage 1 evaluates $\psi$ at the centroids and forms the window projectors $P^X_\bk(\br_\mu,\bG)$. Stage 2 builds the Gram matrix $C_\bq$ and right-hand side $Z_\bq(\br_\mu,\bG)$ by $\bk$-convolution and solves per $\bG$-tile. Stage 3 contracts $\zeta_{\bq\mu}(\bG)$ with $v(\bq+\bG)$ to assemble $V_\bq$.</figcaption>
 </figure>
 
-### <span class="n">2.1</span> Normal equations {: #isdf-normal }
-
-`isdf.core.c_q_from_psi_sm`
-{: .in-code }
-
-With $\rho_{mn\bk}(\br) = \psi^*_{m\bk}(\br)\psi_{n\bk+\bq}(\br)$ and plane-wave coefficients $c_{n\bk}(\bG)$, least squares yields $\sum_\nu C_\bq(\br_\mu,\br_\nu)\,\zeta_{\bq\nu}(\bG) = Z_\bq(\br_\mu,\bG)$:
+<span id="isdf-normal"></span>Write $\rho_{mn\bk}(\br) = \psi^*_{m\bk}(\br)\psi_{n\bk+\bq}(\br)$ for a training pair density, $\rho_{mn\bk}(\bq+\bG)$ for its plane-wave coefficients, and $c_{n\bk}(\bG)$ for those of $\psi_{n\bk}$ in `WFN.h5`. Minimizing the squared residual yields the normal equations $\sum_\nu C_\bq(\br_\mu,\br_\nu)\,\zeta_{\bq\nu}(\bG) = Z_\bq(\br_\mu,\bG)$, where
 
 $$
 C_\bq(\br_\mu,\br_\nu) = \frac{1}{N_k}\sum_\bk\sum_{m\in L,\,n\in R} \overline{\rho_{mn\bk}(\br_\mu)}\,\rho_{mn\bk}(\br_\nu), \qquad
-Z_\bq(\br_\mu,\bG) = \frac{1}{N_k}\sum_\bk\sum_{m\in L,\,n\in R} \overline{\rho_{mn\bk}(\br_\mu)}\,\rho_{mn\bk}(\bq+\bG). \tag{2.1}
+Z_\bq(\br_\mu,\bG) = \frac{1}{N_k}\sum_\bk\sum_{m\in L,\,n\in R} \overline{\rho_{mn\bk}(\br_\mu)}\,\rho_{mn\bk}(\bq+\bG).
 $$
 
-The double band sum factors through one GEMM-built projector per window (spinor indices contracted open; §5.1):
+Because $C_\bq$ is Hermitian and positive semidefinite and $Z_\bq$ is already in $\bG$-space, solving these equations returns $\zeta_{\bq\mu}(\bG)$ directly. To avoid enumerating band pairs, the double band sum factors through one projector per window, with one leg at the interpolation points and the other in plane waves:
 
 $$
 P^X_\bk(\br_\mu,\bG) = \sum_{n\in X} \psi_{n\bk}(\br_\mu)\,\overline{c_{n\bk}(\bG)}, \qquad
-\psi_{n\bk}(\br_\mu) = \frac{1}{\sqrt{N}}\sum_\bG c_{n\bk}(\bG)\,e^{i(\bk+\bG)\cdot\br_\mu}. \tag{2.2}
+\psi_{n\bk}(\br_\mu) = \frac{1}{\sqrt{N}}\sum_\bG c_{n\bk}(\bG)\,e^{i(\bk+\bG)\cdot\br_\mu},
 $$
 
-### <span class="n">2.2</span> The $\bk$ sum as an FFT {: #isdf-kconv }
+where $N$ is the FFT-grid size and $X$ is $L$ or $R$. Evaluating $\psi_{n\bk}(\br_\mu)$ is a direct Fourier sum over the plane waves of each state, and forming $P^X_\bk$ is a single matrix multiplication over bands.
 
-`isdf.zeta_mubatch.make_route_g_kernel`
-{: .in-code }
-
-The $\bk$-sums in Eq. (2.1) are periodic correlations evaluated in $N_k \log N_k$ steps via Born–von Kármán transforms:
+<span id="isdf-kconv"></span>Both $\bk$-sums in the normal equations are periodic correlations on the $N_k$ grid. Transforming each projector to the Born–von Kármán supercell lattice $\bR$ turns the correlation into a pointwise product,
 
 $$
 P^X_\bR = \frac{1}{N_k}\sum_\bk e^{-i\bk\cdot\bR} P^X_\bk, \qquad
-C_\bq = \sum_\bR e^{-i\bq\cdot\bR}\,P^L_\bR\,\overline{P^R_\bR} = \frac{1}{N_k}\sum_\bk P^L_\bk\,\overline{P^R_{\bk+\bq}}. \tag{2.3}
+C_\bq = \sum_\bR e^{-i\bq\cdot\bR}\,P^L_\bR\,\overline{P^R_\bR},
 $$
 
-For $Z_\bq$, centroid batches transform to real-space planes, multiply inside the $\bk$-convolution, and transform back onto the $\zeta$ sphere $|\bq+\bG|^2 \le E_\zeta$. Projectors are built on IBZ $\bk$-points and unfolded on load ([Symmetry](symmetry.md)).
-
-### <span class="n">2.3</span> Conjugation closure {: #isdf-closure-conj }
-
-`isdf.core.complete_ordered_pair_normal_equations`
-{: .in-code }
-
-Since conjugation maps $LR$ at $\bq$ to $RL$ at $-\bq$, the fit solves the conjugation-closed equations:
+which costs $O(N_k\log N_k)$ per point pair instead of $O(N_k^2)$. For $Z_\bq$, batches of centroid rows are transformed onto real-space planes, multiplied inside the $\bk$-convolution, and transformed back onto the $\zeta$ cutoff sphere $|\bq+\bG|^2 \le E_\zeta$. Projectors are built only on the irreducible $\bk$-points in `WFN.h5` and unfolded to the full grid on load ([Symmetry](symmetry.md)). Because the windows are asymmetric ($L \neq R$) and complex conjugation swaps $LR$ at $\bq$ with $RL$ at $-\bq$, LORRAX completes the training set by solving the conjugation-closed equations
 
 $$
-C_\bq \leftarrow C_\bq + \overline{C_{-\bq}}, \qquad Z_\bq \leftarrow Z_\bq + \overline{Z_{-\bq}}. \tag{2.4}
+C_\bq \leftarrow C_\bq + \overline{C_{-\bq}}, \qquad Z_\bq \leftarrow Z_\bq + \overline{Z_{-\bq}}.
 $$
 
-### <span class="n">2.4</span> Conditioning {: #isdf-rcond }
-
-`isdf.cplus.factor`
-{: .in-code }
-
-Charge fitting uses a rank-truncated pseudo-inverse keeping $\lambda > \epsilon_\zeta \lambda_{\max}$ per $\bq$ ($\epsilon_\zeta = \texttt{zeta\_rcond}$, default `1e-8`):
+<span id="isdf-rcond"></span>Once $N_\mu$ exceeds the numerical rank of the pair densities, $C_\bq$ becomes nearly singular and a direct inverse amplifies round-off error. For the charge channel, LORRAX forms a rank-truncated pseudo-inverse from the eigendecomposition $C_\bq = U\Lambda U^\dagger$, keeping eigenvalues $\lambda > \epsilon_\zeta\lambda_{\max}$ at each $\bq$ with $\epsilon_\zeta = \texttt{zeta\_rcond}$ (default `1e-8`):
 
 $$
-C_\bq^{+} = B B^\dagger, \qquad B = U_{\mathrm{keep}}\,\Lambda_{\mathrm{keep}}^{-1/2}, \qquad \kappa_{\mathrm{eff}} = \lambda_{\max}/\lambda_{\min}^{\mathrm{kept}} \le 1/\epsilon_\zeta. \tag{2.5}
+C_\bq^{+} = B B^\dagger, \qquad B = U_{\mathrm{keep}}\,\Lambda_{\mathrm{keep}}^{-1/2}, \qquad \kappa_{\mathrm{eff}} = \frac{\lambda_{\max}}{\lambda_{\min}^{\mathrm{kept}}} \le \frac{1}{\epsilon_\zeta}.
 $$
 
-The cutoff never splits a degenerate multiplet: any straddled block is dropped intact (`[spectral-closure]` warning) to preserve $C_{S\bq}$ symmetry. Default `gwjax.out` logs a one-line `zeta Gram` summary (`max kappa_eff`, `discarded weight`, `max dropped/q`, `[PASS]`); per-$\bq$ `[zeta rank_truncate]` lines appear under `LORRAX_DEBUG_PRINT=1`. If a binding cut drops eigenvalues with $\kappa_{\mathrm{eff}} > 10^8$ or discards $> 10^{-3}$ of $\mathrm{tr}|C_\bq|$, the run stops (`LORRAX_RANK_POLICY`; reduce $N_\mu$ or raise `zeta_rcond`). Nonzero `zeta_ridge` is unsupported. `tmp/zeta_q.h5` is reused only when the stored centroid rows/lattice and all provenance fields (`zeta_rcond`, WFN, windows, cutoffs, spinors) match.
+The rank cut is never placed inside a degenerate multiplet; if the threshold falls inside a degenerate block, the whole block is dropped intact so that $C_{S\bq}$ and $C_\bq$ remain symmetry-equivalent. Cutting through a multiplet would break the $\bk$-star symmetry of $W$ and $\Sigma$. If rank truncation still leaves $\kappa_{\mathrm{eff}} > 10^8$ or discards more than $10^{-3}$ of $\mathrm{tr}|C_\bq|$, the run stops after logging the Gram summary in `gwjax.out` (lower $N_\mu$ or raise `zeta_rcond`; nonzero `zeta_ridge` is unsupported). An existing `tmp/zeta_q.h5` is reused only when the centroid coordinates, lattice dimensions, `zeta_rcond`, wavefunction, band windows, cutoffs, and spinor count all match.
 
-### <span class="n">2.5</span> Irreducible $\bq$ {: #isdf-qirr }
+<span id="isdf-qirr"></span>When the centroid set is closed under the crystal space group, $C_\bq$ and $\zeta_{\bq\mu}$ are fitted only on the irreducible $\bq$-wedge, and $V_\bq$ unfolds to the full Brillouin zone via centroid permutations and lattice-wrap phases ([Symmetry](symmetry.md)). Orbit closure is a correctness condition rather than an approximation: if an unclosed centroid table is provided, LORRAX logs a warning and falls back to fitting the charge channel at every $\bq$-point.
 
-`gw.qgrid_symmetry.resolve_qgrid_symmetry_tables`
-{: .in-code }
+## Bare Coulomb interaction in the $\zeta$ basis {: #isdf-vq }
 
-On orbit-closed centroids, $C_\bq$ and $\zeta_{\bq\mu}$ are fitted on the irreducible $\bq$-wedge and $V_\bq$ unfolds via centroid permutations and wrap phases ([Symmetry](symmetry.md)); unclosed sets fall back to full-zone $\bq$ with a warning.
-
-## <span class="n">3</span> Bare Coulomb in the $\zeta$ basis {: #isdf-v }
-
-$V_\bq(\mu,\nu)$ is contracted in $\bG$ space while solving $\zeta$ tiles.
-{: .intro }
-
-### <span class="n">3.1</span> $V(\bq)$ {: #isdf-vq }
-
-`isdf.zeta_mubatch.ZetaG.contract_v`
-{: .in-code }
-
-In Rydberg, with $E_V$ = `bare_coulomb_cutoff` (default `ecutwfc`) and $v(\bq+\bG)$ from `vcoul` (3D bulk, 2D `[system] coulomb_truncation = "slab"` / legacy `sys_dim = 2`, or 0D `"box"`):
+<span id="isdf-v"></span>In Rydberg atomic units, the bare Coulomb matrix in the $\zeta$ basis is
 
 $$
-V_\bq(\mu,\nu) = \sum_{|\bq+\bG|^2 \le E_V} \zeta^*_{\bq\mu}(\bG)\, v(\bq+\bG)\, \zeta_{\bq\nu}(\bG), \qquad v(\bq+\bG) = \frac{8\pi}{|\bq+\bG|^2}\ \text{(3D bulk)}. \tag{3.1}
+V_\bq(\mu,\nu) = \sum_{|\bq+\bG|^2 \le E_V} \zeta^*_{\bq\mu}(\bG)\, v(\bq+\bG)\, \zeta_{\bq\nu}(\bG), \qquad v(\bq+\bG) = \frac{8\pi}{|\bq+\bG|^2}\ \text{(3D bulk)},
 $$
 
-Contracting via $\zeta$ keeps round-off linear in $\kappa(C)$ instead of quadratic.
+where $E_V$ is `bare_coulomb_cutoff` (default `ecutwfc`), and $v(\bq+\bG)$ is replaced by the truncated Coulomb interaction for 2D slabs under `coulomb_truncation = "slab"` or for 0D boxes under `"box"`. Contracting directly through $\zeta$ keeps numerical round-off linear in $\kappa(C_\bq)$, whereas sandwiching the raw overlap matrix between two factors of $C_\bq^{+}$ would make round-off grow quadratically as $\kappa(C_\bq)^2$.
 
-### <span class="n">3.2</span> The solve by $\bG$ tiles {: #isdf-gspace }
-
-`isdf.zeta_mubatch.ZetaG._contract_v_face`
-{: .in-code }
-
-$C_\bq^{+}$ acts one $\bG$-tile at a time and accumulates directly into Eq. (3.1):
+Because $C_\bq^{+}$ acts only on the centroid index, LORRAX applies the solve one $\bG$-tile at a time and accumulates each tile straight into $V_\bq$:
 
 $$
-\zeta_{\bq\mu}(\bG) = \sum_\nu C^{+}_\bq(\br_\mu,\br_\nu)\, Z_\bq(\br_\nu,\bG), \qquad |\bq+\bG|^2 \le E_\zeta, \tag{3.2}
+\zeta_{\bq\mu}(\bG) = \sum_\nu C^{+}_\bq(\br_\mu,\br_\nu)\, Z_\bq(\br_\nu,\bG), \qquad |\bq+\bG|^2 \le E_\zeta,
 $$
 
-with $E_\zeta$ = `zeta_cutoff` (default `ecutwfc`). Both `[gw] write_restart_tensors` and `[expert] write_zeta_file` default to `true`, writing `tmp/zeta_q.h5` alongside `tmp/isdf_tensors_<N>.h5` (set `[expert] write_zeta_file = false` to skip it). `bare_coulomb_cutoff <= zeta_cutoff <= ecutrho` is enforced at startup.
+where $E_\zeta$ is `zeta_cutoff` (default `ecutwfc`). Startup checks enforce `bare_coulomb_cutoff <= zeta_cutoff <= ecutrho` so $V_\bq$ never reads outside the fitted $\zeta$ sphere. By default, `[gw] write_restart_tensors` and `[expert] write_zeta_file` are both `true`, writing `tmp/zeta_q.h5` alongside `tmp/isdf_tensors_<N>.h5` (set `[expert] write_zeta_file = false` to skip the $\zeta$ file).
 
-### <span class="n">3.3</span> Head slots and the full zone {: #isdf-head }
+<span id="isdf-head"></span>In 3D bulk calculations with the default `mc_average_vcoul_body = true`, the $\bG$ slot closest to $\bq+\bG = 0$ uses the mini-Brillouin-zone average $\langle v \rangle$ instead of the singular point value, and the $\zeta(\bG = 0)$ column is retained for the $\bq \to 0$ head ([q → 0 head](q0-head.md)). Across the full zone, $V_{-\bq} = \overline{V_\bq}$ holds for any mean field and checks the fit independently of time-reversal symmetry.
 
-`gw.v_q_g_flat.compute_all_V_q_g_flat`
-{: .in-code }
+## Accuracy and convergence {: #isdf-accuracy }
 
-In 3D bulk (`mc_average_vcoul_body = true`), the $\bG$ slot closest to $\bq+\bG=0$ uses the mini-BZ average $\langle v \rangle$, and $\zeta(\bG=0)$ is kept for the $\bq\to 0$ head ([q → 0 head](q0-head.md)). $V_{-\bq} = \overline{V_\bq}$ holds independently of time reversal.
+On the default route (`n_centroids = "auto"` with `--refine auto`), LORRAX estimates $N_\mu$ from the band-window densities and refines whole symmetry orbits off the FFT grid; see [Centroid selection](centroid-selection.md#cs-count). Across 17 bulk crystals and monolayers, Coulomb refinement reduces $N_\mu$ by 32–56% compared with unrefined FFT-grid point sets at the same bare-exchange accuracy, reaching 1–6 meV RMS near-gap $\Sigma^x$ error at the default 5 meV setting.
 
-## <span class="n">4</span> Accuracy {: #isdf-accuracy }
-
-Default Coulomb-weighted refinement (`--refine auto`, `n_centroids = auto`) uses the phase-space count rule ([Centroid selection §4.3](centroid-selection.md#cs-count)) to cut $N_\mu$ by **32–56%** ($1.65\times$ in the count rule) vs unrefined pools across 17 crystals and a monolayer. Eq. (4.1) and Figs. 4.1–4.2 calibrate the unrefined FFT-grid baseline and 4c current channel, where errors decay smoothly without a plateau up to the pair-density rank.
-{: .intro }
-
-### <span class="n">4.1</span> The unrefined centroid budget {: #isdf-budget }
-
-`centroid.production_output.centroid_budget`
-{: .in-code }
-
-With $L$ and $B$ the window widths (Kramers pairs on spinors), the conservative upper bound for 5 meV RMS $\Sigma^x$ on **unrefined** points is:
+<span id="isdf-budget"></span>When refinement is disabled, or for four-component current channels that remain on the FFT grid, a conservative upper bound for 5 meV RMS $\Sigma^x$ error is set by the window widths $L$ and $B$ (counted in Kramers pairs on spinor wavefunctions):
 
 $$
-N_\mu \approx 4S, \qquad S = \big(L^{1/3} + B^{1/3}\big)^3. \tag{4.1}
+N_\mu \approx 4S, \qquad S = \big(L^{1/3} + B^{1/3}\big)^3.
 $$
 
-Across ten materials, unrefined 5 meV RMS $\Sigma^x$ needed $1.4S$–$4.0S$ (bcc Fe sets $4S$), so $4S$ over-spends by up to $2.8\times$ in $N_\mu$ ($\sim 20\times$ in $N_\mu^3$ work). Production runs should use `n_centroids = auto` with refinement.
-
-### <span class="n">4.2</span> Error against $N_\mu$ {: #isdf-error }
-
-On the magnetic slabs of Fig. 4.1, unrefined sketched QRCP reaches 5 meV RMS $\Sigma^x$ at $1.4$–$1.9S$; worst-state errors depend strongly on point positions.
+Across ten benchmark materials (2- and 8-atom Si, GaAs, MgO, bcc Fe, monolayer hBN and $\mathrm{MoS}_2$, $\mathrm{CrI}_3$, $\mathrm{NiPS}_3$, and CrSBr), reaching 5 meV RMS within 10 eV of $\mu$ on unrefined points required between $1.4S$ and $4.0S$, with bcc Fe setting the constant. Using $4S$ blindly therefore overspends by up to $2.8\times$ in $N_\mu$, or roughly $20\times$ in $N_\mu^3$ linear algebra, so production runs should use `n_centroids = "auto"` with refinement whenever eligible. On the magnetic slabs below, unrefined sketched QR pruning reaches 5 meV RMS at $1.4$–$1.9S$, while the worst single-state error remains governed by point placement.
 
 <figure class="flowchart" markdown>
 [![Σx error against N_μ/S](../assets/figures/theory-isdf-sigmax-accuracy.png)](../assets/figures/theory-isdf-sigmax-accuracy.png)
-<figcaption><strong>Fig. 4.1.</strong> RMS (top) and max (bottom) $\Sigma^x$ error within 10 eV of $\mu$ vs unrefined $N_\mu/S$ for $\mathrm{CrI}_3$ 8×8, $\mathrm{NiPS}_3$ 6×4, and CrSBr 16×12 (diamonds: sketched QRCP; dashed: 5 meV).</figcaption>
+<figcaption>RMS (top) and maximum (bottom) bare-exchange $\Sigma^x$ error within 10 eV of $\mu$ against unrefined $N_\mu/S$ for $\mathrm{CrI}_3$ 8×8, $\mathrm{NiPS}_3$ 6×4, and CrSBr 16×12. Diamonds show sketched QR pruning and the dashed line marks 5 meV.</figcaption>
 </figure>
 
-The 4c transverse exchange $\Sigma^B$ (§5.2) converges smoothly against exact plane-wave $\Sigma^B$ down to 0.003% (1% RMS at $1.65S$ on $\mathrm{MoS}_2$, $1.11S$ on $\mathrm{CrI}_3$).
+The transverse bare exchange $\Sigma^B$ of the four-component current channel converges just as smoothly against an exact plane-wave reference down to 0.003%, reaching 1% RMS relative error at $1.65S$ current-mode centroids on $\mathrm{MoS}_2$ and $1.11S$ on $\mathrm{CrI}_3$.
 
 <figure class="flowchart" markdown>
 [![Σ^B error against N_μ/S](../assets/figures/theory-isdf-sigmab-convergence.png)](../assets/figures/theory-isdf-sigmab-convergence.png)
-<figcaption><strong>Fig. 4.2.</strong> Diagonal RMS relative error of transverse $\Sigma^B$ vs plane-wave reference against current-mode $N_\mu/S$ for $\mathrm{MoS}_2$ 3×3 (SOC, $S=226$) and ferromagnetic $\mathrm{CrI}_3$ 6×6 ($S=769$).</figcaption>
+<figcaption>Diagonal RMS relative error of transverse bare exchange $\Sigma^B$ against an exact plane-wave reference versus current-mode $N_\mu/S$ for $\mathrm{MoS}_2$ 3×3 with SOC ($S = 226$) and ferromagnetic $\mathrm{CrI}_3$ 6×6 ($S = 769$).</figcaption>
 </figure>
 
-### <span class="n">4.3</span> Out to the complete basis {: #isdf-complete }
+Past the numerical rank $r$ of $C_\bq$, extra points add no new directions and are dropped by the pseudo-inverse. On complete-basis Si wavefunctions, $r$ grows steadily with the right band count without any plateau until it reaches $0.82$–$0.98$ of the density plane-wave basis $N_\bG(4E_{\mathrm{wfc}})$. ISDF compresses a truncated band sum rather than a complete plane-wave basis.
 
-The numerical rank $r$ of $C_\bq$ caps useful points; surplus directions are dropped by Eq. (2.5). On complete-basis Si WFNs, $r$ grows without plateau to $0.82$–$0.98\,N_\bG(4E_{\mathrm{wfc}})$—ISDF compresses truncated band sums, not complete plane-wave bases.
-
-### <span class="n">4.4</span> The selection window {: #isdf-selection-window }
-
-Selecting centroids on a narrower window than GW sums over breaks $\Sigma^c$ even when $\Sigma^x$ and $C_\bq$ rank look healthy ($\mathrm{MoS}_2$ 4×4×1, 30 Ry, 1024 bands, fixed 897-orbit budget, $N_\mu \approx 10\,000$):
+<span id="isdf-selection-window"></span>Equally critical is matching the centroid selection window to the GW band sum. Selecting points on a narrower window than GW sums over can pass every check upstream of $\Sigma^c$—leaving $\Sigma^x$ virtually unchanged and moving the retained rank of $C_\bq$ by barely 1%—while ruining the quasiparticle gap. On monolayer $\mathrm{MoS}_2$ (4×4×1, 30 Ry, 1024 bands) at a fixed 897-orbit budget, narrowing the selection window collapses `eqp1`:
 
 | Selection window | Pool rank | `eqp0` gap (eV) | `eqp1` gap (eV) |
 |---|---|---|---|
@@ -192,43 +122,23 @@ Selecting centroids on a narrower window than GW sums over breaks $\Sigma^c$ eve
 | `(0, 256)` | 897 / 897 | 3.135 | 3.071 |
 | `(0, 1024)` | 897 / 897 | 3.723 | 3.455 |
 
-Always keep the right selection window at all bands in `WFN.h5`.
+Which points are selected decides the accuracy as much as how many directions the fit keeps. Always leave the right selection window at all bands in `WFN.h5` ([Centroid selection](centroid-selection.md)).
 
-## <span class="n">5</span> Spinors and four-current channels {: #isdf-spin }
+## Spinors and four-current channels {: #isdf-spin }
 
-Spinor indices contract inside projectors; 4c bispinor GW adds three transverse-current $\zeta$ fits on FFT-grid current centroids.
-{: .intro }
-
-### <span class="n">5.1</span> Two-component spinors {: #isdf-spinor }
-
-For $n_s = 2$, projectors keep spinor indices $a, b$ open and the Gram traces over them:
+Spin is handled inside the band projectors rather than as an extra centroid index. For two-component spinor wavefunctions ($n_s = 2$), the projectors keep spinor indices $a, b$ open and the Gram matrix traces over them:
 
 $$
 C_\bq(\br_\mu,\br_\nu) = \frac{1}{N_k}\sum_\bk \sum_{a,b} P^L_{\bk,ab}(\br_\mu,\br_\nu)\,\overline{P^R_{\bk+\bq,ab}(\br_\mu,\br_\nu)}, \qquad
-P^X_{\bk,ab}(\br_\mu,\br) = \sum_{n\in X} \psi_{n\bk a}(\br_\mu)\,\psi^*_{n\bk b}(\br). \tag{5.1}
+P^X_{\bk,ab}(\br_\mu,\br) = \sum_{n\in X} \psi_{n\bk a}(\br_\mu)\,\psi^*_{n\bk b}(\br).
 $$
 
-Spinor $(2L, 2B)$ matches scalar $(L, B)$ rank within 2%.
+Because Kramers pairs share spatial support, a spinor window $(2L, 2B)$ matches the pair-density rank of the corresponding scalar window $(L, B)$ to within 2%.
 
-### <span class="n">5.2</span> Four-current channels {: #isdf-bispinor }
-
-`gw.isdf_fitting.fit_zeta_to_h5`
-{: .in-code }
-
-With `[gw] relativity = "4c"` (legacy `bispinor = true`), channels $i = 1, 2, 3$ insert Dirac vertices $\alpha^i$ on both legs and fit separately on the `--density-mode current` table (auto-discovered `centroids_frac_*_current.txt` or explicit `centroids_file_current`; missing current tables stop with an error). Because $C_\bq$ is negative semidefinite for $\alpha^2$ (non-PSD), it is solved by pivoted LU with signed relative ridge $10^{-12}\,\mathrm{tr}(C_\bq)/N_\mu$. Both charge and current tables must lie on the FFT grid and be orbit-closed (no full-zone fallback for current channels).
-
-## Notation
-
-| Symbol | Meaning |
-|---|---|
-| $N_\mu$, $\br_\mu$ | Interpolation point count and positions (FFT grid or centroid lattice) |
-| $\zeta_{\bq\mu}(\bG)$, $P^X_\bk$ | Interpolation Fourier coefficients; window-$X$ band projector ($L=[0,b_3), R=[0,b_4)$) |
-| $C_\bq$, $Z_\bq$, $C_\bq^{+}$ | Fit Gram, RHS, and rank-truncated pseudo-inverse (`zeta_rcond` = $\epsilon_\zeta$) |
-| $V_\bq$, $v(\bq+\bG)$ | Bare Coulomb matrix in $\zeta$ basis and kernel (Ry; cutoffs $E_V, E_\zeta$) |
-| $S$, $r$ | Unrefined scale $(L^{1/3}+B^{1/3})^3$ (Kramers pairs); numerical pair-density rank |
+<span id="isdf-bispinor"></span>With four-component relativistic GW (`[gw] relativity = "4c"`, legacy `bispinor = true`), LORRAX fits three additional transverse-current channels $i = 1, 2, 3$ by inserting the Dirac matrices $\alpha^i$ on both projector legs. Each current channel is fitted separately on a `--density-mode current` table ([Centroid selection](centroid-selection.md#cs-current)), auto-discovered from `centroids_frac_*_current.txt` or set via `centroids_file_current`; missing current tables stop the run with an error. Because the $\alpha^2$ vertex yields an indefinite Gram matrix, current channels are solved by pivoted LU with a signed relative ridge of $10^{-12}\,\mathrm{tr}(C_\bq)/N_\mu$ instead of rank truncation. Both charge and current centroid tables must lie on the FFT grid and remain orbit-closed under the space group, because the current fit has no full-zone fallback.
 
 ## References
 
-1. J. Lu and L. Ying, J. Comput. Phys. 302, 329 (2015).
-2. W. Hu, L. Lin, and C. Yang, J. Chem. Theory Comput. 13, 5420 (2017).
-3. K. Dong, W. Hu, and L. Lin, J. Chem. Theory Comput. 14, 1311 (2018).
+1. J. Lu and L. Ying, *J. Comput. Phys.* **302**, 329 (2015).
+2. W. Hu, L. Lin, and C. Yang, *J. Chem. Theory Comput.* **13**, 5420 (2017).
+3. K. Dong, W. Hu, and L. Lin, *J. Chem. Theory Comput.* **14**, 1311 (2018).

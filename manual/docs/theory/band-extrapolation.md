@@ -1,117 +1,129 @@
 # Band extrapolation
 
-`gw.band_extrapolation` Extrapolating the correlation self-energy band sum from three cutoffs evaluated in one pass to the complete plane-wave basis.
+`[gw] band_extrapolation` Extrapolating the correlation self-energy's empty-band sum from three cutoffs evaluated in one pass to the complete plane-wave basis.
 {: .page-summary }
 
-<div class="section-cards"></div>
+The sum over empty bands inside the Green's function of $\Sigma^c$ converges notoriously slowly with band count, often requiring hundreds or thousands of virtual states to reach meV accuracy. By default (`[gw] band_extrapolation = true`), LORRAX splits the intermediate band sum into three cutoffs evaluated during a single $\Sigma^c$ sweep, fits a pooled physical tail model to their diagonals, and sums the omitted states all the way to the complete plane-wave basis dimension $N^{\mathrm{PW}}$.
 
 <figure class="flowchart" markdown>
 [![Band extrapolation of the correlation self-energy](../assets/figures/g16.png)](../assets/figures/g16.png)
-<figcaption><strong>Fig. G16.</strong> One $\Sigma^c$ pass keeps three band cutoffs (1); a pooled one-pole shell model is fitted to their diagonals via a 1D $\Omega$ search with closed-form amplitudes (2) and summed to $N^{\mathrm{PW}}$ to produce $\hat\Sigma^c$ (3).</figcaption>
+<figcaption><strong>Fig. G16.</strong> One $\Sigma^c$ pass keeps three truncated band sums (stage 1); a pooled one-pole spectral-shell model is fitted to their diagonals by a 1D search in $\Omega$ with closed-form amplitudes (stage 2) and summed to $N^{\mathrm{PW}}$ to form $\hat{\Sigma}^c$ (stage 3).</figcaption>
 </figure>
 
-## <span class="n">1</span> What is truncated {: #truncation }
+## What is extrapolated and how it compares {: #trunc-scope }
 
-`gw.sigma_dispatch` · `gw.gw_config.band_extrapolation_is_consumable`
-{: .in-code }
+In space and time, $\Sigma^c_\bR(t) = i\,G^{\gtrless}_\bR(t)\,W^c_\bR(t)$ depends on an intermediate band index $n'$ running inside $G^{\gtrless}$. Truncating that sum at $n' \le N$ defines
 
-<span id="trunc-sum"></span><span id="trunc-scope"></span><span id="trunc-where"></span>Restricting the intermediate band sum $n'$ inside $G^{\gtrless}$ of $\Sigma^c_\bR(t)=iG^{\gtrless}_\bR(t)W^c_\bR(t)$ defines
+$$
+\Sigma^c_{mn\bk}(\omega; N) = \langle m\bk|\Sigma^c(\omega)|n\bk\rangle\big|_{n' \le N}.
+$$
 
-$$ \Sigma^c_{mn\bk}(\omega;N) = \langle m\bk|\Sigma^c(\omega)|n\bk\rangle\big|_{n'\le N} \tag{1.1} $$
+LORRAX extrapolates this band sum to $N^{\mathrm{PW}}$ on every dynamic pole-sum route: `gn_ppm`, `hl_ppm`, scalar and two-component `mpa` and `tangential`, and the charge–charge sector of four-component `bare_transverse` and `full_tangential`. Static treatments—`cohsex` and `hf`—ignore band extrapolation automatically because a static Coulomb hole does not converge monotonically with empty bands, while contour deformation (`"cd"`) requires setting `band_extrapolation = false`.
 
-`[gw] band_extrapolation` (default `true`) extrapolates (1.1) to the full plane-wave dimension $N^{\mathrm{PW}}$ on all dynamic pole-sum routes (`gn_ppm`, `hl_ppm`, scalar/2c `mpa`/`tangential`, and the charge–charge class of 4c `bare_transverse`/`full_tangential`). Static routes (`cohsex`, `hf`) automatically ignore it, while `"cd"` requires `band_extrapolation = false` (leaving it `true` stops with an error). Neither $\Sigma^x$ (occupied only) nor $\chi^0$/$W$ (`number_bands_chi`, fixed by the ISDF fit window) is extrapolated — converge $W$ via `number_bands_chi`.
+Neither bare exchange $\Sigma^x$ (which sums only occupied bands) nor the polarizability $\chi^0$ and screened interaction $W$ is extrapolated. Because the ISDF basis is fitted over the pair densities inside `number_bands_chi`, extrapolating $\chi^0$ would place screening onto pairs the basis never represented. With `band_extrapolation` enabled, the remaining band-count dependence belongs to $W$, so `number_bands` should be chosen to converge $\chi^0$.
 
-### <span class="n">1.4</span> Comparison with other tail corrections {: #trunc-compare }
+<span id="trunc-compare"></span>Compared with published tail corrections, LORRAX constructs a fully dynamical tail directly from the evaluated $\Sigma^c(\omega; N)$ rather than a static closure approximation:
 
-| Correction | Tail model | Frequency dependence | Status |
+| Correction | How omitted bands are modeled | Frequency dependence | Status |
 |---|---|---|---|
-| **Spectral shell (LORRAX)** | Pooled one-pole model summed to $N^{\mathrm{PW}}$ | Dynamical, from $\Sigma^c(\omega;N)$ | <span class="status production">Production</span> |
-| Static remainder (BerkeleyGW [1]) | $\tfrac12(\Sigma^{\mathrm{COH},\infty}-\Sigma^{\mathrm{COH},N})$ | Static | <span class="status not-in-lorrax">Not in LORRAX</span> |
-| Extrapolar / effective energy [2, 3] | Single effective energy + closure | From effective energy | <span class="status not-in-lorrax">Not in LORRAX</span> |
-| None (`band_extrapolation = false`) | $\hat\Sigma^c = \Sigma^c(N_3)$ | — | <span class="status supported">Supported</span> |
+| **Pooled spectral shell (LORRAX)** | One-pole shell model summed to $N^{\mathrm{PW}}$ | Dynamical, from $\Sigma^c(\omega; N)$ | <span class="status production">Production</span> |
+| Modified static remainder (BerkeleyGW [1]) | Half the static COHSEX closure error | Static | <span class="status not-in-lorrax">Not in LORRAX</span> |
+| Extrapolar / effective energy [2, 3] | Single effective energy with completeness closure | From the effective energy | <span class="status not-in-lorrax">Not in LORRAX</span> |
+| None (`band_extrapolation = false`) | No tail correction ($\hat{\Sigma}^c = \Sigma^c(N_3)$) | — | <span class="status supported">Supported</span> |
 
-LORRAX combines two truncated matrices with a real symmetric weight (preserving Hermiticity and $\mathrm{Im}\,\Sigma^c$), whereas BerkeleyGW adds half the static COHSEX closure error (raw unextrapolated columns `sigC_raw`, `eqp0_raw`, `eqp1_raw` are also printed):
+Because LORRAX forms $\hat{\Sigma}^c$ as a real symmetric combination of two truncated matrices, it preserves Hermiticity and retains the full dynamical imaginary part of $\Sigma^c$, in contrast to BerkeleyGW's static closure remainder:
 
-$$ \hat\Sigma^c = \Sigma^c(N_3) + \bar r\,\big[\Sigma^c(N_3)-\Sigma^c(N_1)\big],\qquad \Sigma^{\mathrm{CH},\infty} = \Sigma^{\mathrm{CH},N} + \tfrac12\big(\Sigma^{\mathrm{COH},\infty} - \Sigma^{\mathrm{COH},N}\big) \tag{1.2} $$
+$$
+\hat{\Sigma}^c = \Sigma^c(N_3) + \bar{r}\,\big[\Sigma^c(N_3) - \Sigma^c(N_1)\big],
+\qquad
+\Sigma^{\mathrm{CH},\infty} = \Sigma^{\mathrm{CH},N} + \tfrac{1}{2}\big(\Sigma^{\mathrm{COH},\infty} - \Sigma^{\mathrm{COH},N}\big).
+$$
 
-## <span class="n">2</span> Three cutoffs in one pass {: #brackets }
+For direct diagnostics, one-shot runs also write the raw unextrapolated values alongside the extrapolated ones (`sigC_raw`, `eqp0_raw`, and `eqp1_raw`).
 
-`gw.mpa.sector_sigma` · `gw.band_extrapolation.plan_band_brackets` · `gw.ppm_sigma.BandCountCube`
-{: .in-code }
+## Three cutoffs in one pass {: #brackets }
 
-<span id="br-windows"></span><span id="br-cuts"></span><span id="br-store"></span>Splitting $G^{\gtrless}$ into $(0,N_1]$, $(N_1,N_2]$, $(N_2,N_3]$ ($N_3=$ `number_bands_sigma`, required $N_3\ge 2n_{\mathrm{occ}}$) shares one $W^c$, ISDF basis, and quadrature pass, storing full matrices at $N_1, N_3$ and the diagonal at $N_2$:
+To measure how $\Sigma^c$ converges without repeating the calculation, LORRAX splits the intermediate band sum of $G^{\gtrless}$ into three consecutive slices—$(0, N_1]$, $(N_1, N_2]$, and $(N_2, N_3]$, where $N_3 =$ `number_bands_sigma` must be at least $2 n_{\mathrm{occ}}$—and contracts all three against the same $W^c_\bR(t)$ during one pass:
 
-$$ \Sigma^c_{mn\bk}(\omega;N_s) = \sum_{s'\le s} \langle m\bk|\Sigma^c(\omega)|n\bk\rangle\big|_{N_{s'-1}<n'\le N_{s'}},\qquad s=1,2,3,\ \ N_0=0 \tag{2.1} $$
+$$
+\Sigma^c_{mn\bk}(\omega; N_s) = \sum_{s' \le s} \langle m\bk|\Sigma^c(\omega)|n\bk\rangle\big|_{N_{s'-1} < n' \le N_{s'}},
+\qquad s = 1, 2, 3, \quad N_0 = 0.
+$$
 
-$$ N_1 = \mathrm{round}(0.70\,N_3),\qquad N_2 = \mathrm{round}(0.85\,N_3) \tag{2.2} $$
+The three cutoffs share the ISDF basis, $W^c$, and the complex-time quadrature, so $\Sigma^c(N_3)$ matches an unsplit run to numerical round-off. Because only the diagonal at $N_2$ enters the tail fit, the sweep stores full matrices at $N_1$ and $N_3$ and only the band diagonal at $N_2$.
 
-Default `[expert] band_extrapolation_bracket_scheme = "total_fractions"` (or `"conduction_fractions"`, `"conduction_energy_midpoint"`) snaps interior cuts to multiplet-clean boundaries (1 meV).
+By default (`[expert] band_extrapolation_bracket_scheme = "total_fractions"`), the interior cutoffs are placed at 70% and 85% of the band sum:
 
-## <span class="n">3</span> The band-convergence model {: #model }
+$$
+N_1 = \mathrm{round}(0.70\,N_3), \qquad N_2 = \mathrm{round}(0.85\,N_3).
+$$
 
-`gw.band_extrapolation.SHELL_BETA` · `gw.band_extrapolation._pooled_shell_grid` · `gw.band_extrapolation.weyl_ladder_fit`
-{: .in-code }
+Alternative `[expert]` schemes place the cuts by fractions of empty bands via `"conduction_fractions"`, or at the energy midpoint between $N_1$ and $N_3$ via `"conduction_energy_midpoint"`. In every scheme, interior cuts snap to the nearest boundary that does not split a degenerate multiplet within 1 meV.
 
-<span id="mod-band"></span><span id="mod-shell"></span><span id="mod-weyl"></span>High bands approach plane waves ($1/E$ pair element, $1/E$ $W^c$, one energy denominator), giving fixed exponent $\beta=3$ (fixing $\beta$ avoids QSGW jitter) and one pooled pole $\Omega$ (shell sums compressed in $\log(E-E^{\mathrm{ref}})$ to ~$10^{-16}$):
+## The pooled spectral-shell model and Ω search {: #model }
 
-$$ \delta\Sigma^c_{mm}(n') = a_m\sum_\bk w_\bk\,\big(E_{n'\bk} - E_m + \Omega\big)^{-\beta},\qquad \beta = 3 \tag{3.1} $$
+A high band is close to a plane wave of energy $E$. Its pair matrix element and $W^c$ each fall as $1/E$, and the empty-branch denominator of $\Sigma^c$ at $\omega = E_m$ is $(E_m - E_{n'\bk} - \Omega)^{-1}$, where $\Omega$ is the effective pole energy of $W^c$ seen by high-energy transitions. Together these give a fixed exponent $\beta = 3$ and a state-independent pole energy $\Omega$, with the target state entering only through its energy $E_m$:
 
-$$ g_m(N,N') = \sum_{N<n'\le N'}\sum_\bk w_\bk\,\big(E_{n'\bk}-E_m+\Omega\big)^{-3},\qquad \Sigma^c_{mm}(N) \approx \Sigma^c_{mm}(N_1) + a_m\,g_m(N_1,N) \tag{3.2} $$
+$$
+\delta\Sigma^c_{mm}(n') = a_m \sum_\bk w_\bk\,\big(E_{n'\bk} - E_m + \Omega\big)^{-3},
+\qquad
+g_m(N, N') = \sum_{N < n' \le N'} \sum_\bk w_\bk\,\big(E_{n'\bk} - E_m + \Omega\big)^{-3}.
+$$
 
-Above $N^{\mathrm{WFN}}$ up to $N^{\mathrm{PW}}$, energies follow 3D Weyl scaling [4] fitted to the $\bk$-averaged top 90% of DFT bands ($n_0\in\{0,\dots,199\}$):
+Summing over a shell of bands models the cutoff dependence as $\Sigma^c_{mm}(N) \approx \Sigma^c_{mm}(N_1) + a_m\,g_m(N_1, N)$. Fixing $\beta = 3$ is essential: leaving the exponent free absorbs part of $W$'s own band truncation—drifting to 4.25–5.25 when $W$ is truncated at the same $N$—and toggles between grid points across QSGW iterations, stalling the self-consistency loop.
 
-$$ E_{n'} = E_0 + C\,(n'+n_0)^{2/3},\qquad n' > N^{\mathrm{WFN}} \tag{3.3} $$
+Evaluating $g_m(N_3, N^{\mathrm{PW}})$ requires band energies far above the $N^{\mathrm{WFN}}$ bands stored in `WFN.h5`. Past $N^{\mathrm{WFN}}$, the ladder follows Weyl's law for the eigenvalues of the Laplacian (number of levels $\propto E^{3/2}$ in three dimensions), the free-electron limit of high bands [4]:
 
-## <span class="n">4</span> Searching for Ω {: #fit }
+$$
+E_{n'} = E_0 + C\,(n' + n_0)^{2/3}, \qquad n' > N^{\mathrm{WFN}}.
+$$
 
-`gw.ppm_pipeline._report_band_extrapolation` · `gw.band_extrapolation.fit_band_extrapolation_spectral`
-{: .in-code }
+Here $E_0$ and $C$ are fitted by linear least squares—scanning integer offsets $n_0 \in \{0, \dots, 199\}$—to the $\bk$-averaged mean-field energies of the top 90% of DFT bands.
 
-<span id="fit-data"></span><span id="fit-amp"></span><span id="fit-grid"></span>From on-shell $\mathrm{Re}\,\Sigma^c_{mm}(N_s)$ (refitted per QSGW map; $\bq\to 0$ head cancels), each trial $\Omega$ fixes $a_m(\Omega)$ in closed form, and a 2 eV search over $[\Omega^{\mathrm{lo}}, 40\ \mathrm{eV}]$ minimizes the $N_2$ residual pooled over multiplet-closed states (0.1 meV) within ±10 eV of midgap $E_F$ (if none exist, $\hat\Sigma^c=\Sigma^c(N_3)$):
+From the on-shell diagonals $\mathrm{Re}\,\Sigma^c_{mm}(N_s)$—where the cutoff-independent $\bq\to 0$ head cancels from every difference—each trial $\Omega$ determines the per-state amplitudes $a_m(\Omega)$ in closed form so that the increment from $N_1$ to $N_3$ is exact; during QSGW, the fit is repeated fresh at every iteration:
 
-$$ a_m(\Omega) = \frac{\Sigma^c_{mm}(N_3) - \Sigma^c_{mm}(N_1)}{g_m(N_1,N_3)} \tag{4.1} $$
+$$
+a_m(\Omega) = \frac{\Sigma^c_{mm}(N_3) - \Sigma^c_{mm}(N_1)}{g_m(N_1, N_3)}.
+$$
 
-$$ \Omega = \arg\min_{\Omega}\sum_{|E_m-E_F|\le 10\,\mathrm{eV}}\Big|\Sigma^c_{mm}(N_1) + a_m(\Omega)\,g_m(N_1,N_2) - \Sigma^c_{mm}(N_2)\Big|^2 \tag{4.2} $$
+A simple 1D grid search over $[\Omega^{\mathrm{lo}}, 40\ \mathrm{eV}]$ in 2 eV steps then picks the single $\Omega$ that best predicts the middle cutoff $N_2$, pooled over all multiplet-closed states (within 0.1 meV) lying within ±10 eV of midgap $E_F$:
 
-$$ \Omega^{\mathrm{lo}} = \max\Big(0,\ \max_m E_m - \min_\bk E_{N_1+1,\bk} + 2\ \mathrm{eV}\Big) \tag{4.3} $$
+$$
+\Omega = \arg\min_{\Omega} \sum_{|E_m - E_F| \le 10\,\mathrm{eV}} \Big|\Sigma^c_{mm}(N_1) + a_m(\Omega)\,g_m(N_1, N_2) - \Sigma^c_{mm}(N_2)\Big|^2,
+\qquad
+\Omega^{\mathrm{lo}} = \max\!\left(0,\ \max_m E_m - \min_\bk E_{N_1+1,\bk} + 2\ \mathrm{eV}\right).
+$$
 
-## <span class="n">5</span> The extrapolated self-energy {: #extrap }
+The lower bound $\Omega^{\mathrm{lo}}$ keeps the model pole safely outside the band sum so the fit varies smoothly with energy. If no requested state lies within 10 eV of $E_F$, LORRAX skips extrapolation and keeps $\hat{\Sigma}^c = \Sigma^c(N_3)$.
 
-`gw.band_extrapolation.plane_wave_band_count` · `gw.ppm_pipeline.extrapolate_sigma_body`
-{: .in-code }
+## Tail ratio, accuracy, and controls {: #ex-measured }
 
-<span id="ex-ratio"></span><span id="ex-combine"></span><span id="ex-limits"></span>Amplitudes cancel in the tail ratio ($N_3\ge N^{\mathrm{PW}}$ stops with an error), and each matrix element applies $\bar r=\tfrac12(r_m+r_n)$ before diagonalization:
+Once $\Omega$ is chosen, the per-state amplitudes cancel completely in the dimensionless tail ratio $r_m$ up to the plane-wave dimension $N^{\mathrm{PW}} = n_{\mathrm{spinor}}\min_\bk N_\bG(\bk)$, with $N_3 \ge N^{\mathrm{PW}}$ rejected at validation:
 
-$$ r_m = \frac{g_m(N_3,N^{\mathrm{PW}})}{g_m(N_1,N_3)},\qquad N^{\mathrm{PW}} = n_{\mathrm{spinor}}\min_\bk N_\bG(\bk) \tag{5.1} $$
+$$
+r_m = \frac{g_m(N_3, N^{\mathrm{PW}})}{g_m(N_1, N_3)},
+\qquad
+\hat{\Sigma}^c_{mn\bk}(\omega) = \Sigma^c_{mn\bk}(\omega; N_3) + \bar{r}\,\big[\Sigma^c_{mn\bk}(\omega; N_3) - \Sigma^c_{mn\bk}(\omega; N_1)\big],
+\qquad
+\bar{r} = \tfrac{1}{2}(r_m + r_n).
+$$
 
-$$ \hat\Sigma^c_{mn\bk}(\omega) = \Sigma^c_{mn\bk}(\omega;N_3) + \bar r\,\big[\Sigma^c_{mn\bk}(\omega;N_3) - \Sigma^c_{mn\bk}(\omega;N_1)\big],\qquad \bar r = \tfrac12(r_m+r_n) \tag{5.2} $$
+Because $\bar{r}$ is symmetric in $(m, n)$, the extrapolated matrix remains Hermitian before quasiparticle diagonalization. Two terms are intentionally not extrapolated: the finite band truncation of $W$ (`number_bands_chi`) and any static invalid-pole correction added under `ppm_invalid_mode = "static_limit"`.
 
-Not extrapolated: $W$'s truncation (`number_bands_chi`) and invalid-pole static terms under `ppm_invalid_mode = "static_limit"`.
+To isolate the accuracy of the tail model, the table below compares one-shot tangential $G_0W_0$ on silicon (4×4×4 $\bk$, 25 Ry cutoff, complete 536-band $W$, 71 multiplet-closed states within ±10 eV of midgap) against the complete 536-band basis, reporting standard deviation, maximum error, and band-gap error:
 
-### <span class="n">5.4</span> Measured accuracy {: #ex-measured }
-
-Si 4×4×4 (scalar, 25 Ry, one-shot tangential $W$, $W$ complete vs. 536-band basis, 71 states within ±10 eV of midgap, std / max / gap):
-
-| $N$ | No extrapolation | Extrapolated |
+| Cutoff $N$ | No extrapolation (std / max / gap) | Extrapolated (std / max / gap) |
 |---|---|---|
-| 78 / 64–142 | 29.2 / 68 / −90 meV | 9.0 / 27 / −2.6 meV (64–142: std ≤ 12.6, \|gap\| ≤ 10.7 meV) |
+| $78$ | 29.2 / 68 / −90 meV | 9.0 / 27 / −2.6 meV |
+| $64\text{–}142$ | — | std $\le$ 12.6 meV, \|gap\| $\le$ 10.7 meV |
 
-With $W$ also truncated at $N$, extrapolation opens the Si gap by 13–23 meV, leaving $W$'s band convergence as the main error ([GW driver](../drivers/gw/index.md#accuracy)). On 4c Fe (`full_tangential`, 36 bands), CC-class extrapolation shifts `eqp0` by 342 meV median (within 0.08 meV of all-class extrapolation).
+In production runs where $W$ is also truncated at $N$, extrapolation opens the silicon band gap by 13–23 meV, leaving $W$'s band count as the dominant remaining error ([GW driver](../drivers/gw/index.md#accuracy)). On four-component ferromagnetic Fe (`full_tangential`, 36 bands), extrapolating the charge–charge sector shifts `eqp0` within $E_F \pm 10$ eV by a median of 342 meV, agreeing within 0.08 meV with extrapolating every sector.
 
-## <span class="n">6</span> Keys and outputs {: #keys }
+Band extrapolation is controlled through `[gw] band_extrapolation` together with `number_bands`, `number_bands_sigma`, and `number_bands_chi`. Low-level options—`band_extrapolation_bracket_scheme`, `band_extrapolation_estimator = "spectral_shell"`, `ppm_invalid_mode`, and `sigma_omega_grid_debug`—belong under `[expert]` ([GW keywords](../drivers/gw/keywords.md#band_extrapolation)). Fitted parameters and extrapolated diagonals are stored in `sigma_mnk.h5`, raw comparison columns appear in one-shot `sigma_diag.dat`, and a summary of the cutoffs, Weyl fit, and $\Omega$ is logged in `gwjax.out`.
 
-<span id="keys-list"></span><span id="keys-out"></span>Control via `[gw] band_extrapolation`, `number_bands` / `number_bands_sigma` / `number_bands_chi`, and `[expert]` overrides (`band_extrapolation_bracket_scheme`, `band_extrapolation_estimator = "spectral_shell"`, `ppm_invalid_mode`, `sigma_omega_grid_debug`; [GW keywords](../drivers/gw/keywords.md#band_extrapolation)). Outputs: `sigma_mnk.h5` (`sigma_c_extrap_{inf,last,sigma}_kn_ev`, `pooled_omega_ev`, Weyl attributes), one-shot `sigma_diag.dat` (`*_raw` columns), and `gwjax.out`.
+## References
 
-## Notation {: #notation }
-
-| Symbol | Meaning |
-|---|---|
-| $\Sigma^c(\omega;N)$, $\hat\Sigma^c$; $N_1, N_2, N_3, N^{\mathrm{PW}}$ | truncated/extrapolated $\Sigma^c$; band cutoffs and plane-wave dimension |
-| $\Omega, a_m, \beta=3, g_m$; $E_0, C, n_0$; $r_m, \bar r$ | shell model parameters; Weyl ladder; tail ratio and pair average |
-
-## References {: #refs }
-
-1. J. Deslippe *et al.*, Phys. Rev. B 87, 165124 (2013).
-2. F. Bruneval and X. Gonze, Phys. Rev. B 78, 085125 (2008).
-3. J. A. Berger, L. Reining and F. Sottile, Phys. Rev. B 82, 041103(R) (2010).
-4. H. Weyl, Math. Ann. 71, 441 (1912).
+1. J. Deslippe, G. Samsonidze, M. Jain, M. L. Cohen, and S. G. Louie, *Phys. Rev. B* **87**, 165124 (2013).
+2. F. Bruneval and X. Gonze, *Phys. Rev. B* **78**, 085125 (2008).
+3. J. A. Berger, L. Reining, and F. Sottile, *Phys. Rev. B* **82**, 041103(R) (2010).
+4. H. Weyl, *Math. Ann.* **71**, 441 (1912).

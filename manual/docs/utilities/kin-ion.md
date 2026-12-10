@@ -5,14 +5,16 @@
 
 <div class="workflow-map" data-driver="kin-ion" data-page="files"></div>
 
-Computes the fixed one-body part of the mean-field Hamiltonian, $\langle m\bk|T + V^{\mathrm{loc}} + V^{\mathrm{NL}}_\bk|n\bk\rangle$, and writes it to `kin_ion.h5` over the active QP bands $[1, n_{\mathrm{occ}} + n_{\mathrm{cond}}]$. It has no separate input section—pass your GW `lorrax.toml` directly via `-i` and it inherits `[system]` and `[gw]`.
+Computes the fixed one-body part of the mean-field Hamiltonian, $\langle m\bk|T + V^{\mathrm{loc}} + V^{\mathrm{NL}}_\bk|n\bk\rangle$, and writes it to `kin_ion.h5` over the active QP bands $[1, n_{\mathrm{occ}} + n_{\mathrm{cond}}]$. It has no separate input section: pass your GW `lorrax.toml` directly via `-i` and it inherits `[system]` and `[gw]`.
 {: .lead }
+
+The DFT and quasiparticle Hamiltonians share this one-body operator and differ only in what is added to it:
 
 $$
 H^{\mathrm{DFT}} = T + V^{\mathrm{ion}} + V^{\mathrm H} + V^{xc}, \qquad H^{\mathrm{QP}}(\omega) = T + V^{\mathrm{ion}} + V^{\mathrm H} + \Sigma^{xc}(\omega).
 $$
 
-GW rebuilds $V^{\mathrm H}$ at run time because the density updates during QSGW, so `kin_ion.h5` stores only $T + V^{\mathrm{ion}}$ (`has_hartree = false`).
+LORRAX recomputes $V^{\mathrm H}$ at run time because it changes whenever the orbitals are updated self-consistently, so `kin_ion.h5` stores only $T + V^{\mathrm{ion}}$, which stays fixed.
 
 <div class="glance" markdown>
 
@@ -20,7 +22,7 @@ Invoke
 :   `python -m gw.kin_ion_io -i lorrax.toml`
 
 Reads
-:   `lorrax.toml` (`[system]` + `[gw]`), `WFN.h5`, `*.upf` pseudopotentials
+:   `lorrax.toml` (`[system]` and `[gw]`), `WFN.h5`, `*.upf` pseudopotentials
 
 Writes
 :   `kin_ion.h5`, `kin_ion.out`
@@ -37,7 +39,7 @@ Hartree
 <figcaption markdown="span"><strong>Fig. P1.</strong> The one-body operators built from the lattice, atomic positions, and pseudopotentials. This utility runs stage 1 ($T + V^{\mathrm{ion}}$); stages 2 and 3 belong to the [dipole utility](dipole.md).</figcaption>
 </figure>
 
-On each $\bk$-point's plane-wave sphere, $T = |\bk+\bG|^2$ (Ry), $V^{\mathrm{loc}}$ is applied on the real-space FFT grid, and $V^{\mathrm{NL}}_\bk$ applies the separable UPF projectors ($j$-resolved when Quantum ESPRESSO's `<spinorbit>` record is true). For 2D slabs (`coulomb_truncation = "slab"` / `sys_dim = 2`), the long-range tail of $V^{\mathrm{loc}}$ applies the slab Coulomb cutoff. Because $T + V^{\mathrm{ion}}$ commutes with space-group and time-reversal symmetries, it is evaluated on the symmetry-star wedge and unfolded on read ([Velocity operator](../theory/velocity-operator.md)).
+On each $\bk$-point's plane-wave sphere, $T = |\bk+\bG|^2$ in Ry, $V^{\mathrm{loc}}$ is the sum of ionic local potentials applied on the real-space FFT grid, and $V^{\mathrm{NL}}_\bk$ applies the separable UPF projectors, $j$-resolved whenever Quantum ESPRESSO's `<spinorbit>` record is true. With `coulomb_truncation = "slab"`, the long-range tail of $V^{\mathrm{loc}}$ incorporates the slab Coulomb cutoff, so `kin_ion.h5` fixes the truncation geometry for the entire GW run. Because no electron density enters, $T + V^{\mathrm{ion}}$ commutes with the space group and time reversal, so the utility evaluates it on the symmetry-star wedge and unfolds it on read ([Velocity operator](../theory/velocity-operator.md)).
 
 ## Running {: #run }
 
@@ -55,7 +57,7 @@ On each $\bk$-point's plane-wave sphere, $T = |\bk+\bG|^2$ (Ry), $V^{\mathrm{loc
     $LORRAX_PY -u -m gw.kin_ion_io -i lorrax.toml
     ```
 
-`gw.kin_ion_io` reads your GW `lorrax.toml` directly—no dedicated TOML table is needed. It inherits `[system]` (`coulomb_truncation`, `kgrid`, `kshift`, `wfn_file`, `pseudo_dir`, `verbose`) and `[gw]` (`nval`, `ncond`, `relativity`, `kin_ion_file`):
+Pass your GW `lorrax.toml` directly, since `gw.kin_ion_io` inherits `[system]` and `[gw]` without needing a separate section:
 
 ```toml
 [system]
@@ -73,49 +75,31 @@ sigma_omega_range    = [-8.0, 8.0]
 broadening           = 0.25
 ```
 
-## CLI flags & inherited keys {: #keywords }
+## Flags and inherited keys {: #keywords }
 
-Command line
-{: .kw-group }
+| Flag | Default | Purpose |
+|---|---|---|
+| `-i`, `--input` | required | Path to `lorrax.toml` or a legacy `[cohsex]` INI deck. |
+| `-o`, `--output` | `<input_dir>/kin_ion.h5` | Output HDF5 path. |
+| `--report-file` | `<out_dir>/kin_ion.out` | Production report path. |
+| `--pseudo_dir` | inherited | Directory containing `*.upf` files. Precedence: `--pseudo_dir`, then `[system] pseudo_dir`, then fallback search in `<input_dir>`, `../qe/scf`, and `../qe/nscf`. |
+| `--sys_dim` | inherited | Optional consistency check (`0`, `2`, or `3`) against the QE XML boundary condition and `[system] coulomb_truncation`; any contradiction stops with an error. |
+| `--verbose` | off | Adds detailed kernel, routing, and memory-model sections to `kin_ion.out` (same as `[system] verbose = true`). |
 
-### `-i`, `--input` {: .kw data-type="path" data-default="required" }
-Path to `lorrax.toml` (or legacy `[cohsex]` INI).
-
-### `-o`, `--output` {: .kw data-type="path" data-default="kin_ion.h5" }
-Output HDF5 path (defaults to `<input_dir>/kin_ion.h5`).
-
-### `--report-file` {: .kw data-type="path" data-default="kin_ion.out" }
-Production report path (defaults to `kin_ion.out` in the output directory).
-
-### `--pseudo_dir` {: .kw data-type="path" data-default="inherited" }
-Directory containing `*.upf` files. Precedence: `--pseudo_dir` > `[system] pseudo_dir` > fallback search `<input_dir>`, `../qe/scf`, `../qe/nscf`.
-
-### `--sys_dim` {: .kw data-type="int" data-default="inherited" }
-Optional consistency confirmation (`0`, `2`, or `3`). When `WFN.h5` binds a QE XML schema, the XML determines the DFT boundary condition with `[system] coulomb_truncation` (`sys_dim`) as fallback; any contradiction stops with an error.
-
-### `--verbose` {: .kw data-type="flag" data-default="off" }
-Adds detailed kernel, routing, and memory-model tables to `kin_ion.out` (same as `[system] verbose = true`).
-
-Inherited from `lorrax.toml`
-{: .kw-group }
-
-### `nval`, `ncond` {: #number_bands_protected .kw data-type="int" data-default="required" }
-Defines the active QP band window $[0, n_{\mathrm{occ}} + n_{\mathrm{cond}})$ (or legacy single-count `number_bands_protected`). Omitting `nval` when `ncond` is given inherits all occupied bands from `WFN.h5`. Unlike [dipole](dipole.md), `number_bands` is optional here (fallback `100`, recorded only as metadata).
-
-### `coulomb_truncation`, `kgrid`, `kshift`, `wfn_file`, `relativity` {: .kw data-type="inherited" data-default="from [system] & [gw]" }
-`kgrid` and `kshift` are verified against `WFN.h5`; `coulomb_truncation` (`sys_dim`) and `relativity` (`bispinor`) are stored as provenance and validated by `gw.gw_jax`.
+All physical parameters are inherited directly from `[system]` and `[gw]` in `lorrax.toml`. The active QP band window $[0, n_{\mathrm{occ}} + n_{\mathrm{cond}})$ comes from `nval` and `ncond`, or from the legacy single count <span id="number_bands_protected"></span>`number_bands_protected`. If you set `ncond` and omit `nval`, every occupied band in `WFN.h5` is included. Unlike [dipole](dipole.md), `number_bands` is optional here and is recorded only as metadata (defaulting to `100` if omitted). `kgrid` and `kshift` are verified against `WFN.h5`, while `coulomb_truncation`, `wfn_file`, and `relativity` are stored as provenance and validated by `gw.gw_jax`.
 
 ## Outputs {: #output }
 
-- **`kin_ion.h5`**: Collective parallel HDF5 storing `kin_ion` (`complex128[n_rk, nb, nb]` in Ry on the symmetry-star wedge), `irr_idx_k`, `sym_idx_k`, `kpoints_stored_crys`, `kpoints_full_crys`, and provenance metadata (pristine $T + V^{\mathrm{loc}} + V^{\mathrm{NL}}$ without Hartree, `sys_dim`, `truncation_2d`, `bispinor`, `nspinor`, `soc`, `nb`, `nval`, `ncond`, `fft_grid`, `wfn_fingerprint`).
-- **`kin_ion.out`**: Compact 92-column report (decimal GB) with `RESOURCES`, `METHOD` (`T + V_loc + V_NL`, `bands`), `INPUT FILES` (UPF `Z_val`, `SOC = True/False`, `NLCC`), `WAVEFUNCTIONS`, `MEMORY PLAN`, stages `[1/3] Ionic potentials`, `[2/3] T + V_loc + V_NL matrix`, `[3/3] Artifact write and operator check`, `RESULTS` (degenerate-manifold splitting check, Hermiticity, diagonal span), `TIMING`, `WARNINGS`, and `OUTPUT FILES AND INPUTS`.
+`kin_ion.h5` is written through collective parallel HDF5 and stores the `kin_ion` matrix of shape `complex128[n_rk, nb, nb]` in Ry on the symmetry-star wedge. Alongside the matrix it stores the unfold tables `irr_idx_k` and `sym_idx_k`, the stored and full-BZ crystal $\bk$-coordinates `kpoints_stored_crys` and `kpoints_full_crys`, and provenance for the dimensionality, spinor structure, band window, FFT grid, and wavefunction. After writing, the utility verifies that on every degenerate DFT manifold the written block is a multiple of the identity and reports any splitting.
+
+`kin_ion.out` is a compact 92-column run report (in decimal GB) summarizing resources, input files and UPF properties, the memory plan, stage timings, the degenerate-manifold and Hermiticity checks under `RESULTS`, warnings, and the written file inventory.
 
 !!! warning "Star-wedge k-ordering and GW validation"
-    Stored rows follow symmetry-star order, which on a reduced mesh can permute `WFN.h5`'s $\bk$-list; pair rows via `kpoints_stored_crys` (mod $\bG$), never by row index. Before reading, `gw.gw_jax` checks that `has_hartree` is not `True`, plus `sys_dim`, `nspinor`, `bispinor`, `nk`, band count, and the full-BZ $\bk$-list (not the WFN SHA-256 fingerprint).
+    Stored rows follow symmetry-star order, which on a reduced mesh can permute `WFN.h5`'s $\bk$-list, so pair rows via `kpoints_stored_crys` modulo a reciprocal lattice vector rather than by row index. Before reading `kin_ion.h5`, `gw.gw_jax` checks that Hartree is absent (`has_hartree` not `True`) and verifies `sys_dim`, `nspinor`, `bispinor`, band count, and the full-BZ $\bk$-list. The WFN SHA-256 fingerprint is recorded as provenance but not compared.
 
 ## Common startup checks {: #refusals }
 
-- Missing `coulomb_truncation`/`sys_dim`, missing band request (`nval`/`ncond`), or `kgrid`/`kshift` disagreeing with `WFN.h5`.
-- Conflicting boundary dimension between bound QE XML, `lorrax.toml`, and `--sys_dim`.
-- `WFN.h5` with fewer than $n_{\mathrm{occ}} + n_{\mathrm{cond}}$ bands or mismatched `grid_rho` vs FFT box.
-- Missing `*.upf` pseudopotentials for any atomic species, or `<spinorbit>` disagreeing with `nspinor`.
+- Startup stops if `coulomb_truncation` or `sys_dim` is omitted, if no band window (`nval`/`ncond` or `number_bands_protected`) is specified, or if `kgrid` or `kshift` disagrees with `WFN.h5`.
+- When `WFN.h5` binds a Quantum ESPRESSO XML schema, any conflict between the XML boundary condition, `lorrax.toml`, and `--sys_dim` halts the run.
+- The utility stops if `WFN.h5` contains fewer than $n_{\mathrm{occ}} + n_{\mathrm{cond}}$ bands or if its density `grid_rho` differs from the wavefunction FFT box.
+- Missing `*.upf` pseudopotentials for any atomic species, or a `<spinorbit>` record that disagrees with `nspinor`, stop startup before operators are built.

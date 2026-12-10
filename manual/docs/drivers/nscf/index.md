@@ -10,7 +10,7 @@ page: overview
 
 <div class="workflow-map" data-driver="nscf" data-page="overview"></div>
 
-Rebuilds the plane-wave Kohn–Sham Hamiltonian $H_\bk = T_\bk + V^{\mathrm{loc}} + V^{\mathrm{NL}}_\bk + V^{\mathrm H} + V^{xc}$ from a converged QE SCF density and writes `WFN.h5` directly without QE `nscf` or `pw2bgw.x`.
+Rebuilds the plane-wave Kohn–Sham Hamiltonian $H_\bk = T_\bk + V^{\mathrm{loc}} + V^{\mathrm{NL}}_\bk + V^{\mathrm H} + V^{xc}$ from a converged Quantum ESPRESSO SCF valence density and solves for $N_b$ bands at every irreducible $\bk$-point, writing `WFN.h5` directly without QE `nscf` or `pw2bgw.x`.
 {: .lead }
 
 <div class="glance" markdown>
@@ -33,10 +33,14 @@ High bands
 
 <div class="stages" markdown>
 
-1. **Fixed potentials** — Builds $V^{\mathrm{loc}}$, $\rho_{\mathrm{core}}$ (UPF), $V^{\mathrm H}$ ($\rho_{\mathrm{val}}$), and PBE $V^{xc}$ ($\rho_{\mathrm{val}} + \rho_{\mathrm{core}}$) once.
-2. **$\bk$-grid** — Reduces an unshifted $\Gamma$-centered grid to the IBZ with `.save` symmetry and forms one $|\bk+\bG|^2 \le E_{\mathrm{cut}}$ sphere per $\bk$-point.
-3. **Block Davidson** — Solves for the lowest $N_b$ eigenpairs of $H_\bk$ matrix-free with the QE diagonal preconditioner using one compiled solver.
-4. **Write** — Permutes coefficients to QE $\bG$-order and writes `WFN.h5` (plus stochastic high bands if `pseudobands = true`).
+1. **Fixed potentials**
+   Rebuilds $V^{\mathrm{loc}}$ and the core charge $\rho_{\mathrm{core}}$ from the UPF files, $V^{\mathrm H}$ from the QE valence density, and PBE $V^{xc}$ from $\rho_{\mathrm{val}} + \rho_{\mathrm{core}}$ once at startup; the density is never updated.
+2. **$\bk$-grid and $\bG$-spheres**
+   Reduces an unshifted $\Gamma$-centered Monkhorst–Pack grid to the irreducible Brillouin zone using the `.save` space-group operations, forming one plane-wave sphere $|\bk+\bG|^2 \le E_{\mathrm{cut}}$ per $\bk$-point.
+3. **Block Davidson eigensolve**
+   Finds the lowest $N_b$ eigenpairs of $H_\bk$ matrix-free with QE's diagonal preconditioner, reusing one compiled solver at every $\bk$-point.
+4. **Write wavefunctions**
+   Permutes the eigenvectors into QE's master $\bG$-order and writes `WFN.h5` in BerkeleyGW format, optionally writing a second file with stochastic high bands when `pseudobands = true`.
 
 </div>
 
@@ -46,7 +50,7 @@ High bands
 </figure>
 
 !!! note "Scope"
-    `psp.run_nscf` validates the QE `.save` before running and supports **nonmagnetic, norm-conserving PBE insulators** (scalar or nonmagnetic SOC, 3D or `assume_isolated = '2D'`). For metals, magnetic systems, hybrids/vdW/+U, or USPP/PAW, use [`psp.run_dense_h`](#dense-h) (magnetic/metal PBE) or QE `nscf` + `pw2bgw.x` ([Required DFT inputs](../../using/inputs-from-dft.md)).
+    `psp.run_nscf` validates the QE `.save` directory before starting and supports **nonmagnetic, norm-conserving PBE insulators** (scalar or nonmagnetic spin–orbit coupling, in 3D or with `assume_isolated = '2D'`). For metallic or noncollinear magnetic PBE systems, use [`psp.run_dense_h`](#dense-h) or QE `nscf` + `pw2bgw.x`; for collinear `nspin = 2`, hybrids, vdW, DFT+U, or USPP/PAW pseudopotentials, use QE `nscf` + `pw2bgw.x` ([Required DFT inputs](../../using/inputs-from-dft.md)).
 
 ## Running {: #run }
 
@@ -56,17 +60,15 @@ High bands
     ```
 === "Perlmutter"
     ```bash
-    source config/perlmutter/gpu_env.sh
-    srun -N 1 -n 4 -c 16 --cpu-bind=threads --threads-per-core=1 \
-      --gpus-per-node=4 src/ffi/cpp/select_gpu.sh \
-      .venv/bin/python -u -m psp.run_nscf -i lorrax.toml
+    source $SCRATCH/lorrax/lorrax-env.sh
+    srun -N 1 -n 4 --gpus-per-node=4 lorrax-run python -u -m psp.run_nscf -i lorrax.toml
     ```
 === "Frontera"
     ```bash
-    "$LORRAX_PY" -u -m psp.run_nscf -i lorrax.toml  # in a copy of config/frontera/templates/gw_dev.sbatch
+    $LORRAX_PY -u -m psp.run_nscf -i lorrax.toml
     ```
 
-$\bk$-points run round-robin over MPI ranks and rank 0 writes `WFN.h5`. Minimal `lorrax.toml` (`kgrid` is inherited from `[system]`, unshifted $\Gamma$-centered; QE SCF must be built with HDF5 for `charge-density.hdf5`; legacy `[nscf]` INI also works):
+Irreducible $\bk$-points are distributed round-robin across MPI ranks, and rank 0 writes `WFN.h5`. A minimal `lorrax.toml` inherits `kgrid` from `[system]` (legacy `[nscf]` INI decks also work):
 
 ```toml
 [system]
@@ -78,20 +80,22 @@ save_dir     = "../scf/mos2.save"
 number_bands = 200
 ```
 
+Your QE SCF build must have HDF5 enabled so that the `.save` directory contains `charge-density.hdf5`. By default, QE copies the UPF files into `.save`, where `run_nscf` finds them automatically.
+
 ## Choosing the high-band treatment {: #treatment }
 
 ???+ treatment supported "Davidson only · exact bands · default"
-    Converges all `number_bands` bands to `tol` (default `1e-8` Ry) with no unconverged buffer bands. Set `number_bands` above the GW band count and off a degenerate multiplet.
+    Converges all `number_bands` bands to `tol` (default `1e-8` Ry) with no unconverged buffer bands, so the top band of a dense manifold sets the iteration count. Set `number_bands` above your GW band count and off a degenerate multiplet.
 
 ??? treatment in-progress "Pseudobands v2 · stochastic high bands"
-    Set `pseudobands = true` and an explicit `pb_n_prot` (the automatic count assumes $E_F = 0$ Ry). Applies Chebyshev–Jackson filters on DOS-weighted windows above `pb_n_prot` exact Davidson bands and writes `<stem>_pseudobands.h5` without modifying `WFN.h5` ([Theory](theory.md#pseudobands)). Currently no downstream LORRAX driver reads `<stem>_pseudobands.h5`.
+    Setting `pseudobands = true` runs an optional post-Davidson stage that applies Chebyshev–Jackson filters on DOS-weighted windows above `pb_n_prot` exact bands and writes `<stem>_pseudobands.h5` without modifying `WFN.h5`. See [Theory](theory.md#pseudobands) for the filter details. Always set `pb_n_prot` explicitly because the automatic crossover assumes $E_F = 0\text{ Ry}$, and note that no downstream LORRAX driver reads `<stem>_pseudobands.h5` yet.
 
 ??? treatment not-in-lorrax "QE nscf + pw2bgw.x · external"
-    Required for non-PBE functionals, hybrid/vdW/+U, USPP/PAW, collinear `nspin = 2`, metals, or SOC runs whose SCF used a different $\bk$-grid (`run_nscf` writes no XML schema; see [Dependencies](dependencies.md#chain)).
+    Required for non-PBE functionals, hybrids, vdW, DFT+U, USPP/PAW pseudopotentials, collinear `nspin = 2`, or metals. It is also needed for spin–orbit runs with fully relativistic UPFs whenever the SCF ran on a different $\bk$-grid, because `run_nscf` writes no XML schema ([Dependencies](dependencies.md#chain)).
 
 ## Complete-basis WFN: `psp.run_dense_h` {: #dense-h }
 
-`psp.run_dense_h` assembles dense $H_\bk$ on each $\bk$-point's full plane-wave sphere, diagonalizes it completely, and writes up to $\min_\bk n_{\mathrm{spinor}} N_G(\bk)$ bands while preserving the source `WFN.h5` $\bk$-set, symmetry, $\bG$-lists, and occupations (supporting metals and noncollinear magnetic PBE with $\mathbf{B}^{xc}\cdot\boldsymbol\sigma$):
+A sibling utility, `psp.run_dense_h`, assembles the dense Kohn–Sham Hamiltonian on each $\bk$-point's full plane-wave sphere and diagonalizes it completely, writing up to $\min_\bk n_{\mathrm{spinor}} N_G(\bk)$ bands while preserving the source `WFN.h5` $\bk$-grid, symmetry, $\bG$-lists, and occupations. Unlike `psp.run_nscf`, it also supports metals and noncollinear magnetic PBE runs with $\mathbf{B}^{xc}\cdot\boldsymbol\sigma$:
 
 ```bash
 uv run python -u -m psp.run_dense_h --save Si.save --wfn WFN.h5 -o WFN_complete.h5 --sys-dim 3
@@ -99,16 +103,18 @@ uv run python -u -m psp.run_dense_h --save Si.save --wfn WFN.h5 -o WFN_complete.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--save`, `--wfn`, `-o`, `--sys-dim` | required | QE `.save`, source `WFN.h5`, output path, and dimensionality `0`/`2`/`3` (`2` must match `assume_isolated = '2D'`) |
-| `--nbands`, `--pseudo-dir` | complete basis, `.save` | Bands written (exceeding complete basis stops with an error); UPF directory |
-| `--nc-gga-branch` | unset | `general` or `fixed_axis`; `general` is required for magnetic GGA runs |
-| `--eigh-backend`, `--memory-per-device-gb` | `auto`, device budget | `auto`/`off`/`distributed`/`cusolvermp`/`elpa`/`scalapack`/`one_device`; memory budget override |
+| `--save`, `--wfn`, `-o` | required | QE `.save` with `charge-density.hdf5`, source `WFN.h5`, and output path |
+| `--sys-dim` | required | Dimensionality `0`, `2`, or `3` (`2` must match QE `assume_isolated = '2D'`) |
+| `--nbands` | complete basis | Bands written; exceeding $\min_\bk n_{\mathrm{spinor}} N_G(\bk)$ stops with an error |
+| `--pseudo-dir` | `.save` | Directory holding the UPF pseudopotentials |
+| `--nc-gga-branch` | unset | `general` or `fixed_axis`; `general` is required for noncollinear magnetic GGA runs |
+| `--eigh-backend`, `--memory-per-device-gb` | `auto`, device budget | Eigensolver backend (`auto`, `off`, `distributed`, `cusolvermp`, `elpa`, `scalapack`, `one_device`) and device memory budget override |
 
-Under `--eigh-backend auto`, ranks solve whole $\bk$-points in parallel and switch to distributed whole-mesh diagonalization when $N_k = 1$ or a single $\bk$-point exceeds device memory (over-budget estimates warn without stopping). When running [`centroid.kmeans_cli`](../../utilities/centroids.md) with `--refine none` on a window above half the plane-wave basis, pass `--oversample 1.0` (unnecessary when `--refine auto` runs Coulomb refinement).
+Under `--eigh-backend auto`, ranks solve whole $\bk$-points in parallel and switch to distributed diagonalization across the device mesh when $N_k = 1$ or a single $\bk$-point exceeds device memory (over-budget estimates log a warning without stopping). When running [`centroid.kmeans_cli`](../../utilities/centroids.md) with `--refine none` on a band window exceeding half the plane-wave basis, pass `--oversample 1.0` to skip pool pruning; this is unnecessary with the default `--refine auto` Coulomb refinement.
 
 ## Input checks and errors {: #refusals }
 
 !!! warning "When the driver stops"
-    - **Missing inputs:** Neither `-i` nor `--save`; missing `save_dir`, `number_bands`/`nbnd`, or `kgrid`; `lorrax.toml` lacking `[nscf]`; missing `data-file-schema.xml` or `charge-density.hdf5`.
-    - **Unsupported QE runs (checked upfront):** Missing UPF, non-PBE or mismatched UPF functional, hybrid/vdW/+U, USPP/PAW, collinear `nspin = 2`, magnetization (`do_magnetization`), metals (fractional occupations), or `assume_isolated` outside `none`/`2D`.
-    - **Solver & pseudobands:** Davidson hits 100 iterations, stalls 20 iterations, or goes non-finite; `pb_version != 2` (v1 retired); `--no-davidson` without `pseudobands` or mismatched deterministic `WFN.h5`. Duplicate UPF files for the same element in one folder silently take the last file in sorted order.
+    - **Missing inputs:** The driver stops if neither `-i` nor `--save` is given, if `save_dir`, `number_bands`/`nbnd`, or `kgrid` is omitted, if `lorrax.toml` lacks an `[nscf]` section, or if `data-file-schema.xml` or `charge-density.hdf5` is missing.
+    - **Unsupported QE runs:** Validated upfront before any heavy work begins, stopping on missing UPFs, non-PBE or mismatched UPF functionals, hybrid, vdW, or DFT+U terms, USPP/PAW pseudopotentials, collinear `nspin = 2`, magnetic `do_magnetization` runs, metals with fractional occupations, or `assume_isolated` values other than `none` or `2D`.
+    - **Solver and pseudobands:** The run stops if Davidson reaches 100 iterations, stalls for 20 iterations, or produces non-finite values. It also stops if `pb_version != 2` (v1 is retired), or if `--no-davidson` is passed without `pseudobands` or with a mismatched deterministic `WFN.h5`. If one folder holds two UPF files for the same element, the last file in sorted order silently wins.

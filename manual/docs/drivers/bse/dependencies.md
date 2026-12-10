@@ -34,7 +34,7 @@ page: deps
 :   `psp.get_dipole_mtxels` or QSGW `gw.gw_jax` (optional)
 
 `zeta_q.h5`
-:   `gw.gw_jax` or `gw.downfold_cli` (only for $W(0)$ rebuild or `head_minibz_average`)
+:   `gw.gw_jax` or `gw.downfold_cli` (only for an in-memory $W(0)$ rebuild or `head_minibz_average`)
 
 </div>
 
@@ -43,25 +43,25 @@ page: deps
 #### Read by
 
 BerkeleyGW-format readers
-:   `eigenvectors.h5` (`exciton_header` and `mf_header` populated; no `eps_header` / `bse_header`)
+:   `eigenvectors.h5` (with `exciton_header` and `mf_header` populated; no `eps_header` or `bse_header`)
 
-User / analysis scripts
+User and analysis scripts
 :   `eigenvalues*.dat`, `absorption*_eh.dat`, `absorption_haydock.h5`, `bse.out`
 
 </div>
 
 </div>
 
-`bse.bse_jax` is a terminal driver: no other LORRAX driver reads its outputs. Haydock absorption runs inside `bse.bse_jax` (`haydock = true`), and `kgrid_fine` band interpolation runs in memory using the [htransform](../../utilities/htransform.md#how) method without reading external cache files. See [Files](files.md) for formats.
+The BSE is a terminal driver in the LORRAX workflow: no downstream LORRAX driver reads its output. Haydock absorption runs inside `bse.bse_jax` when `haydock = true` and never reads `eigenvectors.h5`, and fine-grid band interpolation under `kgrid_fine` runs in memory using the [htransform](../../utilities/htransform.md#how) method without reading external files. Full file formats are documented on [Files](files.md).
 
 ## Caches and runtime {: #caches }
 
 <span id="runtime"></span>`bse.bse_jax` writes no persistent cache and never modifies `tmp/isdf_tensors_*.h5`.
 
-!!! cache "Restart tensors & JAX compile cache"
-    - **`tmp/isdf_tensors_<N_mu>.h5`:** always reused from GW or downfold; verified against centroid hash, band window, $N_\mu$, parent $\bk$-rows, and WFN fingerprint (stops on mismatch).
-    - **`W0_qmunu`:** reused when `W0_ready` is true. MPA bundles stop with an error; non-MPA bundles missing `W0_qmunu` rebuild static Dyson $W(0)$ in memory from WFN, centroids, `zeta_q.h5`, and head inputs (not written back).
-    - **JAX compile cache:** reused across matching mesh, band window, $\bk$-grid, and JAX/FFI versions (`ISDF_JAX_CACHE_DIR`; empty disables it; [Environment](../../using/environment.md#isdf_jax_cache_dir)).
+!!! cache "Restart tensors and JAX compile cache"
+    - **`tmp/isdf_tensors_<N_mu>.h5`:** Always reused from GW or downfolding after verifying the centroid hash, band window, $N_\mu$, parent $\bk$-rows, and wavefunction fingerprint; any mismatch stops the run.
+    - **`W0_qmunu`:** Reused directly whenever `W0_ready` is true. Multipole (`mpa`) bundles stop with an error because they contain no static $W(0)$; non-MPA bundles missing `W0_qmunu` rebuild static Dyson $W(0)$ in memory from the wavefunctions, centroids, `zeta_q.h5`, and head inputs without modifying the bundle.
+    - **JAX compile cache:** Reused across runs with matching processor mesh, band window, $\bk$-grid, and JAX/FFI versions. Set `ISDF_JAX_CACHE_DIR` to choose its location, or leave it empty to disable caching ([Environment](../../using/environment.md#isdf_jax_cache_dir)).
 
-- **Startup:** CLI flags and `--help` are parsed before initializing JAX or MPI.
-- **Mesh & I/O:** Runs on a square 2D processor grid $(P_x, P_y)$ over conduction and valence axes (`--px`/`--py` optionally assert the startup mesh). Restart tensors read per rank via PHDF5 (`SlabIO`), `eigenvectors.h5` writes collectively across all ranks, and direct-term FFT/matvec kernels pick native FFI or XLA automatically. Launch examples are on [Overview](index.md#recipes).
+- **Startup:** Command-line flags and `--help` are parsed before initializing JAX or MPI, so argument errors return immediately.
+- **Mesh and I/O:** The solver runs on a square 2D processor grid $(P_x, P_y)$ distributed across the conduction and valence axes (`--px` and `--py` optionally verify the startup mesh). Restart tensors are read in parallel per rank via parallel HDF5 so no rank gathers the full $V$ or $W$ matrices, and `eigenvectors.h5` is written collectively across all ranks. Launch examples are on the [Overview](index.md#recipes).

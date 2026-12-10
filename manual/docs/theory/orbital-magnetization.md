@@ -3,114 +3,93 @@
 `psp.orbital_response.orbital_magnetization` Modern-theory orbital magnetic moment per band and per unit cell from the velocity matrix of a two-component spinor wavefunction.
 {: .page-summary }
 
-<div class="section-cards"></div>
-
 !!! warning "Under development"
-    Under active development; validate outputs independently before publication.
+    Orbital magnetization is under active development. Its interface and outputs may change between releases, so validate results independently before publication.
 
-## <span class="n">1</span> The modern theory {: #om-theory }
+## The modern theory in sum-over-states form {: #om-theory }
 
-Because $\hat{\mathbf r}\times\hat{\mathbf p}$ is ill-defined between Bloch states, the modern theory writes orbital magnetization through $\bk$-derivatives of $u_{n\bk}$, evaluated in LORRAX via a velocity sum over states.
-{: .intro }
+The orbital magnetic moment of a crystal cannot be evaluated as the expectation value of $\hat{\mathbf r}\times\hat{\mathbf p}$, because the position operator is ill-defined between periodic Bloch states. Instead, the modern theory of orbital magnetization writes it in terms of $\bk$-derivatives of the cell-periodic states $u_{n\bk}$ [1–5]. For electrons of charge $-e$, with $H_\bk = e^{-i\bk\cdot\br} H e^{i\bk\cdot\br}$, chemical potential $\mu$, and occupations $f_{n\bk}$,
 
-### <span class="n">1.1</span> Bulk formula {: #om-bulk }
+$$
+\mathbf M = \frac{e}{2\hbar}\,\mathrm{Im}\sum_n\int\!\frac{d^dk}{(2\pi)^d}\,f_{n\bk}\,\langle\nabla_\bk u_{n\bk}|\times\big(H_\bk+E_{n\bk}-2\mu\big)|\nabla_\bk u_{n\bk}\rangle.
+$$
 
-For electrons of charge $-e$ with $H_\bk = e^{-i\bk\cdot\br} H e^{i\bk\cdot\br}$ and chemical potential $\mu$ [1–5]:
+Splitting $H_\bk + E_{n\bk} - 2\mu = (H_\bk - E_{n\bk}) + 2(E_{n\bk} - \mu)$ separates the self-rotation of a wavepacket from the motion of its center of mass, which is weighted by the Berry curvature:
 
-$$ \mathbf M=\frac{e}{2\hbar}\,\mathrm{Im}\sum_n\int\!\frac{d^dk}{(2\pi)^d}\,f_{n\bk}\,\langle\nabla_\bk u_{n\bk}|\times\big(H_\bk+E_{n\bk}-2\mu\big)|\nabla_\bk u_{n\bk}\rangle \tag{1.1} $$
+$$
+\mathbf m_{n\bk} = \frac{e}{2\hbar}\,\mathrm{Im}\,\langle\nabla_\bk u_{n\bk}|\times\big(H_\bk-E_{n\bk}\big)|\nabla_\bk u_{n\bk}\rangle, \qquad
+\boldsymbol\Omega_{n\bk} = -\mathrm{Im}\,\langle\nabla_\bk u_{n\bk}|\times|\nabla_\bk u_{n\bk}\rangle.
+$$
 
-Splitting $H_\bk + E_{n\bk} - 2\mu = (H_\bk - E_{n\bk}) + 2(E_{n\bk} - \mu)$ separates the intrinsic band orbital moment $\mathbf m_{n\bk}$ from the Berry curvature $\boldsymbol\Omega_{n\bk}$:
+At zero temperature, $\mathbf M = \sum_n\int\!\frac{d^dk}{(2\pi)^d}\,f_{n\bk}\big[\mathbf m_{n\bk} + \frac{e}{\hbar}\boldsymbol\Omega_{n\bk}(\mu - E_{n\bk})\big]$. Band-structure plots color each band by its intrinsic moment $\mathbf m_{n\bk}$, whereas only the full integral yields the thermodynamic orbital magnetization. Without spin–orbit coupling, a collinear magnet splits into two spinless channels in which $\mathbf m_{n\bk}$ and $\boldsymbol\Omega_{n\bk}$ are odd in $\bk$, making $\mathbf M$ vanish identically; LORRAX therefore requires a two-component spinor wavefunction.
 
-$$ \mathbf m_{n\bk}=\frac{e}{2\hbar}\,\mathrm{Im}\,\langle\nabla_\bk u_{n\bk}|\times\big(H_\bk-E_{n\bk}\big)|\nabla_\bk u_{n\bk}\rangle,\qquad \boldsymbol\Omega_{n\bk}=-\mathrm{Im}\,\langle\nabla_\bk u_{n\bk}|\times|\nabla_\bk u_{n\bk}\rangle \tag{1.2} $$
+For $m \neq n$, first-order perturbation theory gives the interband Berry connection $\mathbf A_{mn} = i\langle u_{m\bk}|\nabla_\bk u_{n\bk}\rangle = i\mathbf v_{mn}/(E_{n\bk}-E_{m\bk})$ directly from the velocity matrix $\mathbf v_{mn} = \langle m\bk|\partial H_\bk/\partial\bk|n\bk\rangle$ ([Velocity operator](velocity-operator.md)), avoiding any finite differences on the $\bk$-grid. Inserting a complete set of states in Rydberg atomic units ($\mathbf v$ in Ry·bohr, energies in Ry, $\boldsymbol\Omega_{n\bk}$ in bohr$^2$) yields
 
-At $T = 0$, $\mathbf M = \sum_n\int\!\frac{d^dk}{(2\pi)^d} f_{n\bk}[\mathbf m_{n\bk} + \frac{e}{\hbar}\boldsymbol\Omega_{n\bk}(\mu - E_{n\bk})]$. Band plots color by $\mathbf m_{n\bk}$; only the full sum (1.1) is the thermodynamic magnetization. Without SOC, $\mathbf m_{n\bk}$ and $\boldsymbol\Omega_{n\bk}$ are odd in $\bk$ per spin channel and $\mathbf M = 0$, so a two-component spinor WFN is required.
+$$
+\frac{\mathbf m_{n\bk}}{\mu_B} = -\frac12\,\mathrm{Im}\sum_{m\neq n}\frac{\mathbf v_{nm}\times\mathbf v_{mn}}{E_{n\bk}-E_{m\bk}}, \qquad
+\boldsymbol\Omega_{n\bk} = -\mathrm{Im}\sum_{m\neq n}\frac{\mathbf v_{nm}\times\mathbf v_{mn}}{(E_{n\bk}-E_{m\bk})^2}.
+$$
 
-### <span class="n">1.2</span> Sum over states {: #om-sos }
+The factor of $\tfrac12$ reproduces the atomic limit $\mathbf m = -\mu_B\mathbf L/\hbar$. Because no spin operator appears in this formula, the relative orientation between orbital and spin moments emerges directly from the calculation.
 
-From $\mathbf v_{mn} = \langle m\bk|\partial H_\bk/\partial\bk|n\bk\rangle$ ([Velocity operator](velocity-operator.md)), first-order perturbation theory gives the interband Berry connection without $\bk$-grid finite differences:
+On a uniform $\bk$-grid with normalized weights $\sum_\bk w_\bk = 1$, the cell volume cancels out of the moment per unit cell $\mathbf m^{\mathrm{orb}} = \Omega_{\mathrm{cell}}\mathbf M$. At Fermi–Dirac temperature $T$, LORRAX evaluates
 
-$$ \langle u_{m\bk}|\nabla_\bk u_{n\bk}\rangle=\frac{\mathbf v_{mn}}{E_{n\bk}-E_{m\bk}},\qquad A_{mn}=i\langle u_{m\bk}|\nabla_\bk u_{n\bk}\rangle=\frac{i\,\mathbf v_{mn}}{E_{n\bk}-E_{m\bk}},\qquad m\neq n \tag{1.3} $$
+$$
+\frac{\mathbf m^{\mathrm{orb}}}{\mu_B} = \sum_\bk w_\bk\sum_n\Big[f_{n\bk}\,\frac{\mathbf m_{n\bk}}{\mu_B}+\boldsymbol\Omega_{n\bk}\,g(E_{n\bk})\Big], \qquad
+g(E) = k_BT\ln\!\big(1+e^{(\mu-E)/k_BT}\big),
+$$
 
-Inserting a complete set into (1.2) in Rydberg atomic units ($\mathbf v$ in Ry·bohr, $E$ in Ry, $\boldsymbol\Omega$ in bohr$^2$) yields:
+where $\mu$ is the fixed-electron-count chemical potential. As $T \to 0$, $g(E)$ reduces to $(\mu - E)\,\theta(\mu - E)$ and the two terms combine into the single sum
 
-$$ \frac{\mathbf m_{n\bk}}{\mu_B}=-\frac12\,\mathrm{Im}\sum_{m\neq n}\frac{\mathbf v_{nm}\times\mathbf v_{mn}}{E_{n\bk}-E_{m\bk}},\qquad \boldsymbol\Omega_{n\bk}=-\mathrm{Im}\sum_{m\neq n}\frac{\mathbf v_{nm}\times\mathbf v_{mn}}{(E_{n\bk}-E_{m\bk})^2} \tag{1.4} $$
+$$
+\frac{\mathbf m^{\mathrm{orb}}}{\mu_B} = \frac12\sum_\bk w_\bk\,\mathrm{Im}\sum_{n\,\in\,\mathrm{occ}}\;\sum_{m\neq n}\frac{(\mathbf v_{nm}\times\mathbf v_{mn})\,(E_{n\bk}+E_{m\bk}-2\mu)}{(E_{n\bk}-E_{m\bk})^2}
+$$
 
-The $\tfrac12$ prefactor reproduces $\mathbf m = -\mu_B \mathbf L/\hbar$ in the atomic limit, and the relative spin–orbital orientation follows directly.
+with $\mu$ at midgap. In an insulator with nonzero Chern number, $\mathbf m^{\mathrm{orb}}$ varies linearly with $\mu$ across the gap, which you can inspect using `--mu-scan` in the [standalone command](#om-cli).
 
-### <span class="n">1.3</span> Moment per unit cell {: #om-cell }
+The inner sum runs over all bands stored in the velocity file; because terms decay as $1/|E_{n\bk}-E_{m\bk}|$, the truncated sum converges systematically as the stored band ceiling rises. Pairs within the degeneracy threshold $|E_{n\bk}-E_{m\bk}| \le \delta = 1.4\text{ meV}$ are excluded; although individual band moments inside a degenerate multiplet are gauge-dependent, the two excluded terms of each near-degenerate pair cancel pairwise as the splitting vanishes, keeping the per-cell total of a complete multiplet gauge-invariant. Along a band path, the plotted color $\hat{\mathbf n}\cdot\mathbf m_{n\bk}$ is averaged over each degenerate multiplet.
 
-On a uniform $\bk$-grid ($\sum_\bk w_\bk = 1$), the cell volume cancels in $\mathbf m^{\mathrm{orb}} = \Omega_{\mathrm{cell}}\mathbf M$. At Fermi–Dirac temperature $T$:
+## Interpolating operators in the H-transform basis {: #om-basis }
 
-$$ \frac{\mathbf m^{\mathrm{orb}}}{\mu_B}=\sum_\bk w_\bk\sum_n\Big[f_{n\bk}\,\frac{\mathbf m_{n\bk}}{\mu_B}+\boldsymbol\Omega_{n\bk}\,g(E_{n\bk})\Big],\qquad g(E)=k_BT\ln\!\big(1+e^{(\mu-E)/k_BT}\big) \tag{1.5} $$
+The Pauli matrices $\sigma_a$, Löwdin atomic-orbital projectors, and Cartesian velocity components all reach arbitrary $\bk$-points through the same $\bk$-independent orthonormal real-space nodal basis $\{Q_\alpha\}$ used by the H-transform method of Wu *et al.* [6] ([H-transform overview](../utilities/htransform.md#how)). Each coarse-grid operator $\hat O$ is projected onto the fitted window $S$ in this basis,
 
-As $T \to 0$, $g(E) \to (\mu - E)\theta(\mu - E)$, combining (1.4) and (1.5) into:
+$$
+O_{\bk_{\mathrm{co}}}(\alpha,\beta) = \sum_{n,m\in S}\langle Q_\alpha|n\bk_{\mathrm{co}}\rangle\,\langle n\bk_{\mathrm{co}}|\hat O|m\bk_{\mathrm{co}}\rangle\,\langle m\bk_{\mathrm{co}}|Q_\beta\rangle,
+$$
 
-$$ \frac{\mathbf m^{\mathrm{orb}}}{\mu_B}=\frac12\sum_\bk w_\bk\,\mathrm{Im}\sum_{n\,\in\,\mathrm{occ}}\;\sum_{m\neq n}\frac{(\mathbf v_{nm}\times\mathbf v_{mn})\,(E_{n\bk}+E_{m\bk}-2\mu)}{(E_{n\bk}-E_{m\bk})^2} \tag{1.6} $$
+Fourier-interpolated across the supercell in the same way as $f(H)$, and rotated into the interpolated eigenstates at each fine $\bk$-point.
 
-For Chern insulators $\mathbf m^{\mathrm{orb}}$ varies linearly with $\mu$ in the gap (`--mu-scan` in the [standalone CLI](#om-cli) checks VBM, midgap, and CBM).
+Along a band path, the interpolated velocity and eigenvalues enter the sum-over-states formula to give $\mathbf m_{n\bk_{\mathrm{fi}}}$, while `--moments-grid` interpolates $H$ and $\sigma_a$ onto a uniform mesh. By contrast, per-cell orbital totals bypass basis interpolation altogether: LORRAX sums them directly from the stored coarse-grid velocity on the irreducible $\bk$-wedge using star weights and the axial, time-odd point-group action.
 
-### <span class="n">1.4</span> Band ceiling and degeneracies {: #om-bands }
+## Running orbital-moment calculations {: #om-run }
 
-The inner sum runs over all bands stored in the velocity file (terms decay as $1/|E_{n\bk}-E_{m\bk}|$). Pairs with $|E_{n\bk}-E_{m\bk}| \le \delta = 1.4\text{ meV}$ are excluded—they cancel inside complete multiplets so per-cell totals remain gauge-invariant, and path colors $\hat{\mathbf n}\cdot\mathbf m_{n\bk}$ are averaged over each degenerate multiplet.
-
-## <span class="n">2</span> Operators in the H-transform basis {: #om-basis }
-
-Coarse-grid band operators interpolate to arbitrary $\bk$-points using the same H-transform basis as $f(H)$.
-{: .intro }
-
-### <span class="n">2.1</span> Orthonormal real-space basis {: #om-galerkin }
-
-The H-transform method of Wu *et al.* [6] compresses fitted-window states into a $\bk$-independent orthonormal nodal basis $\{Q_\alpha\}$ via orbit-closed real-space nodes, NNLS quadrature weights, and per-$\bk$ Löwdin orthonormalization (cached in `galerkin_dft.h5`; see [H-transform overview](../utilities/htransform.md#how)).
-
-### <span class="n">2.2</span> Operator interpolation {: #om-operators }
-
-Each coarse-grid operator $\hat O$ ($\sigma_a$, Löwdin atomic projectors, or Cartesian velocity) is projected into the basis, Fourier-interpolated identically to $f(H)$, and rotated into the interpolated eigenstates:
-
-$$ O_{\bk_{\mathrm{co}}}(\alpha,\beta)=\sum_{n,m\in S}\langle Q_\alpha|n\bk_{\mathrm{co}}\rangle\,\langle n\bk_{\mathrm{co}}|\hat O|m\bk_{\mathrm{co}}\rangle\,\langle m\bk_{\mathrm{co}}|Q_\beta\rangle \tag{2.1} $$
-
-Paths plug interpolated velocity and energies into (1.4); `--moments-grid` interpolates $H$ and $\sigma_a$. Per-cell orbital totals (§1.3) bypass basis interpolation and sum directly on the coarse IBZ star wedge with the axial, time-odd point-group action.
-
-## <span class="n">3</span> Running {: #om-run }
-
-### <span class="n">3.1</span> With `bandstructure.htransform` {: #om-htransform }
-
-Generate the velocity matrix, then run `htransform` with `[bands] color = ["orbital", "spin"]` (auto-discovering `dipole_qsgw.h5` or `dipole.h5` from the deck directory; see [Band structures](../utilities/htransform-bands.md#character)):
+To color a band path by orbital moment and compute per-cell totals, first build the velocity matrix with `psp.get_dipole_mtxels`, then run `bandstructure.htransform` with `[bands] color = ["orbital", "spin"]` (or pass `--color` on the command line; see [Band structures](../utilities/htransform-bands.md#character)):
 
 ```bash
 uv run python -u -m psp.get_dipole_mtxels -i lorrax.toml
 uv run python -u -m bandstructure.htransform -i lorrax.toml --color orbital --color spin
 ```
 
-- **Controls:** `--velocity` overrides auto-discovery and enables per-cell totals; `--moments-grid NX NY NZ` interpolates $H$ and $\sigma_a$ to a uniform grid (`moments.txt`); `[gw] smearing` sets Fermi–Dirac $k_B T$ in eV (`occ_smearing_width_ry` in INI; unset uses $T=0$ midgap for orbital total and $10^{-4}\text{ Ry}$ step for spin).
-- **QSGW:** Pass `-wfn WFN_qp.h5 --velocity dipole_qsgw.h5`, whose velocity $U^\dagger(\mathbf v^{\mathrm{DFT}} + D_\bk\Delta H)U$ includes the Berry-curvature / self-energy commutator $[\mathbf A_\bk, \Sigma_\bk]$ ([Velocity operator §2.3](velocity-operator.md#forms-qp)). Pairing `--velocity` with `--qp-rotations` or `--eqp-file` raises an error.
-- **Outputs & axis:** Quantization axis $\hat{\mathbf n}$ comes from the authenticating QE schema (default $z$). `htransform.out` prints spin moment ($g_e = 2.00232$), orbital moment, and their sum; `bands_orbital.png` clips $\hat{\mathbf n}\cdot\mathbf m_{n\bk}$ at the 95th percentile with energies relative to path VBM (insulators) or QE DFT $E_F$ (metals); `band_operators_path.npz` saves raw arrays.
+Under `lorrax.toml`, `--color orbital` automatically discovers `dipole_qsgw.h5` or `dipole.h5` in the deck directory; passing `--velocity` overrides auto-discovery and enables per-cell totals even without orbital coloring. Set `--moments-grid NX NY NZ` to interpolate $H$ and $\sigma_a$ onto a uniform mesh and write `moments.txt`, and use `[gw] smearing` (in eV; `occ_smearing_width_ry` in legacy INI) to set a finite Fermi–Dirac temperature $k_B T$ instead of the default $T = 0$ midgap orbital total and $10^{-4}\text{ Ry}$ spin step. For QSGW runs, pass `-wfn WFN_qp.h5 --velocity dipole_qsgw.h5`, whose velocity $U^\dagger(\mathbf v^{\mathrm{DFT}} + D_\bk\Delta H)U$ includes the self-energy commutator $[\mathbf A_\bk, \Sigma_\bk]$ via the Berry connection ([Velocity operator](velocity-operator.md#forms-qp)). Pairing `--velocity` with `--qp-rotations` or `--eqp-file` raises an error because dividing the DFT velocity by quasiparticle energy differences does not equal $\partial H^{\mathrm{QP}}/\partial\bk$.
 
-### <span class="n">3.2</span> Standalone command {: #om-cli }
+The quantization axis $\hat{\mathbf n}$ is read from the Quantum ESPRESSO schema that authenticates `WFN.h5`, defaulting to $z$ if none is present. `htransform.out` reports the spin moment with $g_e = 2.00232$, the orbital moment, and their sum along $\hat{\mathbf n}$ in $\mu_B$ per cell. `bands_orbital.png` clips $\hat{\mathbf n}\cdot\mathbf m_{n\bk}$ at its 95th percentile, referencing energies to the path VBM for insulators or QE's DFT $E_F$ for metals, while `band_operators_path.npz` saves the raw path arrays.
 
-`uv run python -u -m psp.orbital_magnetization --wfn WFN.h5` evaluates (1.6) for a spinor DFT insulator at $T = 0$ on the IBZ star wedge (matching the full-BZ sum at $1/r_k$ cost). It reads `velocity_only.h5` from the WFN directory if present—produced by `psp.get_dipole_mtxels -i lorrax.toml --parallel-transport-out velocity_only.h5 --parallel-transport-velocity-only`—or evaluates velocity directly from `*.upf` files (DFT+U requires `velocity_only.h5`). Stdout reports band edges, indirect gap, Hellmann–Feynman slope check, spin moment ($g = 2$), and orbital moment vector plus parallel/antiparallel projection.
+<span id="om-cli"></span>For a spinor DFT insulator at $T = 0$, the standalone command `uv run python -u -m psp.orbital_magnetization --wfn WFN.h5` evaluates the zero-temperature per-cell moment directly on the irreducible $\bk$-wedge without an input deck. If `velocity_only.h5` is present in the wavefunction directory, the command loads and validates it; otherwise it evaluates the velocity directly from `*.upf` pseudopotentials. You can generate `velocity_only.h5` beforehand with `psp.get_dipole_mtxels -i lorrax.toml --parallel-transport-out velocity_only.h5 --parallel-transport-velocity-only`, which is required for DFT+U runs. Standard output prints the band edges, indirect gap, a Hellmann–Feynman slope check comparing $\mathrm{Re}\,v_{nn}$ with $\partial E_{n\bk}/\partial\bk$, the spin moment ($g = 2$), and the Cartesian orbital moment vector along with its parallel or antiparallel projection onto the spin axis.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--wfn`, `--nbnd`, `--nocc` | required, WFN bands, `nelec` | Spinor DFT `WFN.h5` (QP WFNs stop with an error), inner-sum band ceiling ($\le$ `velocity_only.h5`), occupied count |
-| `--mu`, `--mu-scan`, `--deps-tol` | midgap, off, `1.4e-3` eV | Chemical potential (eV); VBM/midgap/CBM scan; degeneracy cutoff $\delta$ |
-| `--pseudo-dir` | WFN dir, `../qe/{scf,nscf}` | UPF directory when `velocity_only.h5` is absent |
+| `--wfn`, `--nbnd`, `--nocc` | required, WFN bands, `nelec` | Spinor DFT `WFN.h5` (QP WFNs are rejected), inner-sum band ceiling ($\le$ `velocity_only.h5`), occupied count |
+| `--mu`, `--mu-scan`, `--deps-tol` | midgap, off, `1.4e-3` eV | Chemical potential (eV); VBM, midgap, and CBM scan; degeneracy cutoff $\delta$ |
+| `--pseudo-dir` | WFN dir, `../qe/{scf,nscf}` | UPF directory searched when `velocity_only.h5` is absent |
 | `--convergence`, `--per-band`, `--out` | off, off, none | 50/70/85/100% band-ceiling table; top 12 occupied-band terms; `.npz` output |
 
-## <span class="n">4</span> Input checks and errors {: #om-refusals }
+## Input checks and errors {: #om-refusals }
 
 !!! warning "When the calculation stops"
-    - Non-spinor WFN (`nspinor != 2`), `--color orbital` without velocity, or `--velocity` with `--qp-rotations`/`--eqp-file`.
-    - Velocity file mismatching WFN basis, format version, band window, $\bk$-grid, or fingerprint, or a QP velocity missing its self-energy commutator term.
-    - $T = 0$ total without integer electrons below a gap (set `[gw] smearing`), no band wholly above $\mu + 10 k_B T$, or `--moments-grid` top band occupied $> 10^{-6}$.
-    - Standalone CLI given a QP WFN, `--nbnd` past `velocity_only.h5`, missing UPFs, or DFT+U without `velocity_only.h5`.
-
-## Notation {: #notation }
-
-| Symbol | Meaning |
-|---|---|
-| $u_{n\bk}, E_{n\bk}, f_{n\bk}, \mathbf v_{mn}, A_{mn}$ | Cell-periodic state, energy (Ry), occupation, velocity (Ry·bohr), Berry connection |
-| $\mathbf m_{n\bk}, \boldsymbol\Omega_{n\bk}, \mathbf M, \mathbf m^{\mathrm{orb}}, g(E)$ | Band orbital moment ($\mu_B$), Berry curvature (bohr$^2$), bulk/cell moments, finite-$T$ weight |
-| $\delta, \hat{\mathbf n}, g_e, Q_\alpha, S, U, \Delta H$ | Degeneracy cutoff ($1.4\text{ meV}$), axis, $g_e = 2.00232$, H-transform basis, window, QP rotation, $\Delta H$ |
+    - Non-spinor wavefunction (`nspinor != 2`), `--color orbital` without a velocity file, or `--velocity` paired with `--qp-rotations` or `--eqp-file`.
+    - Velocity file mismatching the wavefunction basis, format version, band window, $\bk$-grid, or fingerprint, or a QP velocity missing its self-energy commutator term.
+    - Zero-temperature total without an integer electron count below a gap (set `[gw] smearing`), no band wholly above $\mu + 10k_B T$, or a `--moments-grid` top band occupied above $10^{-6}$.
+    - Standalone command given a QP `WFN.h5`, `--nbnd` exceeding `velocity_only.h5`, missing UPFs when `velocity_only.h5` is absent, or DFT+U without `velocity_only.h5`.
 
 ## References {: #refs }
 

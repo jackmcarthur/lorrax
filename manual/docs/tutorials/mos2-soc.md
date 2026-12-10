@@ -1,36 +1,36 @@
 # MoS₂ with spin–orbit coupling
 
-Hands-on two-component GW, BSE, and finite-momentum exciton bands for monolayer MoS₂ alongside the 2026 BerkeleyGW workshop (`6a-SOC`).
+`6a-SOC` Hands-on two-component GW, BSE, and finite-momentum exciton bands for monolayer MoS₂ alongside the 2026 BerkeleyGW workshop.
 {: .page-summary }
 
 ## Overview {: #overview }
 
-This tutorial computes the quasiparticle band structure, optical absorption, and finite-momentum exciton dispersion of monolayer MoS₂ with spin–orbit coupling (SOC). It reuses the fully relativistic Quantum ESPRESSO mean field from the [2026 BerkeleyGW workshop](https://workshop.berkeleygw.org/home) and places parallel LORRAX directories (`2-gw/3-lorrax_fully_rel`, `3-bse/3-lorrax_fully_rel`) using unified `lorrax.toml` decks beside the workshop's plane-wave tracks.
+In this exercise, we will compute the quasiparticle band structure, optical absorption, and finite-momentum exciton dispersion of monolayer MoS₂ with spin–orbit coupling (SOC). We use the fully relativistic Quantum ESPRESSO mean field from the [2026 BerkeleyGW workshop](https://workshop.berkeleygw.org/home) and add parallel LORRAX directories (`2-gw/3-lorrax_fully_rel` and `3-bse/3-lorrax_fully_rel`) alongside its plane-wave calculations, driven by unified `lorrax.toml` decks. The link scripts, numbered stages, and output filenames follow the original workshop exercise.
 
-Because the workshop interpolates from a sparse 3 × 3 × 1 coarse grid to a shifted 8 × 8 × 1 fine grid, the two codes differ noticeably on the fine-grid BSE onset. As the [converged-grid benchmark below](#interpolation-validation) shows, they agree closely once the coarse grid is converged. See the [example directory](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026) for stage-by-stage notes.
+Both tracks interpolate from a 3 × 3 × 1 coarse grid to a shifted 8 × 8 × 1 fine grid. This comparison is underconverged, which leads to some differences in the final results between the plane-wave code and LORRAX. However, the [figures below](#interpolation-validation) show that at converged $\bk$-grid sizes the two are very similar. See the [example directory](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026) for stage-by-stage notes comparing both tracks.
 
-## Goals {: #goals }
+### Goals {: #goals }
 
-1. Run two-component spinor wavefunctions through LORRAX GW and BSE with `lorrax.toml`.
-2. Export screening (`eps0mat.h5`, `epsmat.h5`) and a BSE kernel (`bsemat.h5`) in BerkeleyGW format.
-3. Compare band structures and optical absorption against the plane-wave workshop track.
-4. Compute finite-momentum exciton bands along $\Gamma\text{–}\mathrm{K}$.
+1. Follow fully relativistic, two-component DFT wavefunctions through LORRAX GW and BSE with `lorrax.toml`.
+2. Export the screening files `eps0mat.h5` and `epsmat.h5` and the BSE kernel `bsemat.h5` in BerkeleyGW format.
+3. Compare quasiparticle band structures and optical absorption spectra against the plane-wave workshop track.
+4. Follow the finite-momentum exciton bands from $\Gamma$ to $\mathrm{K}$.
 
-## Settings {: #prerequisites }
+### Settings and prerequisites {: #prerequisites }
 
-Requires a [built LORRAX checkout](../using/installation.md), one 128-core CPU node (QE and the plane-wave reference), and one four-GPU node (LORRAX).
+This tutorial uses a [built LORRAX checkout](../using/installation.md), one 128-core CPU node for Quantum ESPRESSO and the plane-wave reference, and one four-GPU node for LORRAX.
 
 | Setting | Value |
 |---|---|
-| Mean field | Fully relativistic Mo/S ONCV pseudopotentials; two-component spinors; 45 Ry cutoff |
-| Coarse GW grid | 3 × 3 × 1 (4 stored k-points) |
-| GW sums & ISDF | 200 bands (`band_extrapolation = false`); 1,000 ISDF points requested (996 symmetry-closed written) |
-| QP Hamiltonian | 48 bands (`nval = 26`, `ncond = 22`); Hybertsen–Louie PPM (`hl_ppm`), full head correction |
-| Optical BSE | Shifted 8 × 8 × 1 grid `(0.47, 0.37, 0)`, 6 valence × 8 conduction bands, all 3,072 TDA roots |
-| Absorption | 0.15 eV Gaussian broadening, 0.01 eV grid spacing, 0–17 eV |
-| Exciton bands | Γ-centered 18 × 18 × 1 grid, 6v × 8c, 128 roots at 37 $\bQ$ points along $\Gamma\text{–}\mathrm{K}$ |
+| Mean field | Fully relativistic Mo/S ONCV pseudopotentials; two spinor components; 45 Ry cutoff |
+| Coarse GW grid | 3 × 3 × 1, four stored $\bk$-points |
+| GW sums and ISDF | 200 bands (`band_extrapolation = false`); 1,000 ISDF points requested, 996 symmetry-closed written |
+| QP Hamiltonian | 48 bands (`nval = 26`, `ncond = 22`); Hybertsen–Louie plasmon pole (`hl_ppm`), full head correction |
+| Optical BSE | Shifted 8 × 8 × 1 grid `(0.47, 0.37, 0)`, 6 valence and 8 conduction bands, all 3,072 TDA roots |
+| Absorption spectrum | 0.15 eV Gaussian broadening, 0.01 eV spacing, 0–17 eV |
+| Exciton bands | $\Gamma$-centered 18 × 18 × 1 grid, 6 valence and 8 conduction bands, 128 roots at 37 $\bQ$ points along $\Gamma\text{–}\mathrm{K}$ |
 
-## Steps {: #instructions }
+## Running the workflow {: #instructions }
 
 Download the checksum-pinned workshop archive and overlay the LORRAX directories into a fresh working tree:
 
@@ -40,20 +40,20 @@ python3 "$LORRAX/examples/MoS2_SOC_2026/perlmutter/prepare_meanfield.py" \
   --tutorial "$SCRATCH/MoS2_SOC_2026/6a-SOC" init
 ```
 
-Each stage directory has its own README with checks; the full workflow has four parts:
+The calculation then runs in four parts. The README in each directory gives its commands and what to check.
 
-1. **Mean field.** Run QE SCF/NSCF and `WFN.h5` conversion (`perlmutter/01-run-meanfield.sh`), including `2c-Wfn_full` (40 bands on all 9 coarse k-points) and `2d-Wfn_guarded` (204 bands so the 200-band fit edge is verified).
-2. **Plane-wave reference.** Run the workshop's CPU BerkeleyGW track (`perlmutter/03-run-reference-cpu.sh`), which the comparison plots read.
-3. **LORRAX GW.** `2-gw/3-lorrax_fully_rel/1-epsilon` builds the ISDF points, kinetic/ionic matrix, and velocity matrix; `2-sigma` computes screening and $\Sigma$ together and exports `eps0mat.h5`/`epsmat.h5` at `epsmat_ecut = 25.0`; `3-bs` interpolates bands with [`htransform`](../utilities/htransform-bands.md).
-4. **LORRAX BSE.** `3-bse/3-lorrax_fully_rel/1-kernel` exports `bsemat.h5`; `2-absorption` solves the optical BSE; `3-exciton-bands` computes the $\Gamma\text{–}\mathrm{K}$ dispersion.
+1. **Mean field.** Run Quantum ESPRESSO SCF, NSCF, and `WFN.h5` conversion with `perlmutter/01-run-meanfield.sh`. Two extra NSCF runs prepare `2c-Wfn_full` with 40 bands on all 9 coarse $\bk$-points and `2d-Wfn_guarded` with 204 bands so the 200-band fit edge can be verified.
+2. **Plane-wave reference.** Run the workshop's CPU BerkeleyGW workflow (`perlmutter/03-run-reference-cpu.sh`), which generates the reference curves read by the comparison plots.
+3. **LORRAX GW.** `2-gw/3-lorrax_fully_rel/1-epsilon` builds the ISDF points, kinetic-plus-ionic matrix, and velocity matrix. Next, `2-sigma` computes screening and $\Sigma$ together and exports `eps0mat.h5` and `epsmat.h5` at `epsmat_ecut = 25.0`, and `3-bs` interpolates the band structure with [`htransform`](../utilities/htransform-bands.md).
+4. **LORRAX BSE.** `3-bse/3-lorrax_fully_rel/1-kernel` exports `bsemat.h5`, `2-absorption` solves the optical BSE and writes absorption spectra, and `3-exciton-bands` computes the $\Gamma\text{–}\mathrm{K}$ exciton dispersion.
 
-Run parts 3 and 4 plus all comparison plots on a four-GPU allocation (`--gpus-per-node=4`, handled automatically by `lorrax_env.sh`):
+Run parts 3 and 4 together with all comparison plots on a four-GPU allocation, where `lorrax_env.sh` handles `--gpus-per-node=4` automatically:
 
 ```bash
 bash 00-run-lorrax.sh
 ```
 
-Each stage reads a minimal `lorrax.toml` (see [For BerkeleyGW users](../using/berkeleygw-users.md) for the `.inp` → `lorrax.toml` map). For example, `2-sigma/lorrax.toml` configures GW, kernel export, and `epsmat` export in one file:
+Each stage reads a minimal `lorrax.toml` (see [For BerkeleyGW users](../using/berkeleygw-users.md) for the `.inp` to `lorrax.toml` mapping). For example, `2-sigma/lorrax.toml` configures GW, kernel export, and `epsmat` export in one file:
 
 ```toml
 [system]
@@ -86,11 +86,11 @@ q0_vector = [0.001, 0.0, 0.0]
 ```
 
 !!! tip "Production GW and large-cell BSE tips"
-    This tutorial keeps all 26 valence bands down to Mo 4s (−61.7 eV) to match the workshop's `band_index_min = 1`. In production GW runs, pick a frontier `nval` subset (e.g., `nval = 14` for MoS₂) to skip deep semicore states and shrink `sigma_omega_range`—for real-axis GW (`frequency_dependence = "tangential"`), the ratio $(\omega_{\max} - \omega_{\min}) / \eta$ sets the minimax time-node count and directly governs $\Sigma$ runtime. On larger cells where BSE is ISDF-rank limited, you can optionally insert [downfolding](../utilities/downfold.md) (`gw.downfold_cli` with a `[downfold]` table) between GW and BSE to compress the ISDF basis to the active BSE window.
+    This tutorial keeps all 26 valence bands down to Mo 4s at −61.7 eV to match the workshop's `band_index_min = 1`. In production GW runs, pick a frontier subset such as `nval = 14` for MoS₂ to skip deep semicore states and narrow `sigma_omega_range`: under real-axis tangential GW with `frequency_dependence = "tangential"`, the ratio $(\omega_{\max} - \omega_{\min}) / \eta$ sets the minimax time-node count and directly governs $\Sigma$ runtime. On larger cells where BSE is limited by ISDF rank, you can also run [downfolding](../utilities/downfold.md) via `gw.downfold_cli` and a `[downfold]` table between GW and BSE to compress the ISDF basis onto the active BSE window.
 
 ## Exciton bands {: #exciton-bands }
 
-To run the finite-momentum exciton stage standalone after GW and `3-bse/3-lorrax_fully_rel/01-link_files.sh`:
+To run the finite-momentum exciton stage on its own after GW and `3-bse/3-lorrax_fully_rel/01-link_files.sh`:
 
 ```bash
 cd 3-bse/3-lorrax_fully_rel/3-exciton-bands
@@ -99,18 +99,22 @@ source ../../../2-gw/3-lorrax_fully_rel/lorrax_env.sh
 lorrax_python 02-plot_exciton_bands.py
 ```
 
-`3-exciton-bands/lorrax.toml` uses 6 valence × 8 conduction bands on a Γ-centered 18 × 18 × 1 integration grid, interpolating electron states at $\bk + \bQ$ via H-transform from the same 3 × 3 × 1 coarse GW run. It solves 128 roots (0.25 meV Davidson tolerance) at 37 $\bQ$ points along $\Gamma\text{–}\mathrm{K}$—8 steps from $\Gamma$ to `(0.003, 0.003, 0)`, then 28 steps to `K = (1/3, 1/3, 0)`—using arbitrary-$\bQ$ exchange refits (`--vq-mode refit`) with the 1 meV `visualization` exchange certificate. On four Perlmutter A100 80 GB GPUs, the scan takes 24 min 11 s with 9.23 GB peak device memory per rank.
+`3-exciton-bands/lorrax.toml` retains six valence and eight conduction bands on a $\Gamma$-centered 18 × 18 × 1 integration grid. H-transform supplies the electron states at $\bk + \bQ$ while the hole remains at $\bk$, reusing the screening and quasiparticle Hamiltonian from the same 3 × 3 × 1 coarse GW run.
+
+The 37-point path takes 8 steps from $\Gamma$ to `(0.003, 0.003, 0)` and then 28 steps to `K = (1/3, 1/3, 0)` in fractional reciprocal coordinates. At each momentum, LORRAX solves for 128 finite-$\bQ$ roots to a 0.25 meV Davidson tolerance, using arbitrary-$\bQ$ exchange refits (`--vq-mode refit`) verified against the 1 meV `visualization` exchange certificate. On four Perlmutter A100 80 GB GPUs, the full scan takes 24 min 11 s with a peak device memory of 9.23 GB per rank.
 
 <figure style="width:3in; max-width:100%; margin:1em 0;" markdown="1">
 
 [![The lowest 128 LORRAX exciton levels along Gamma-K up to 3.0 eV, and energy shifts of ordered levels 3 and 4 near Gamma.](../assets/figures/tutorial-mos2-exciton-bands.png){ width="288" }](../assets/figures/tutorial-mos2-exciton-bands.png)
 
 <figcaption style="font-size:0.86em; line-height:1.45;" markdown="1">
-Lowest 128 exciton levels along $\Gamma\text{–}\mathrm{K}$ (top) and $E_j(\bQ) - E_j(\Gamma)$ in meV for ordered levels 3 and 4 across 11 momenta through $|\bQ| = 0.1056\;\text{\AA}^{-1}$ (bottom). The dashed curve is the matched independent-particle threshold (reached by the 128th root at 27 of 37 $\bQ$ points). [Download PDF](../assets/figures/tutorial-mos2-exciton-bands.pdf).
+Top: lowest 128 exciton levels along $\Gamma\text{–}\mathrm{K}$ up to 3.0 eV. Bottom: $E_j(\bQ) - E_j(\Gamma)$ in meV for ordered levels 3 and 4 across 11 momenta through $|\bQ| = 0.1056\;\text{\AA}^{-1}$. The dashed curve marks the matched independent-particle threshold, which the 128th root reaches at 27 of 37 $\bQ$ points. [Download PDF](../assets/figures/tutorial-mos2-exciton-bands.pdf).
 </figcaption>
 </figure>
 
-Near $\Gamma$, level 3 shows resolved quadratic dispersion while level 4 rises linearly, consistent with 2D long-range exchange splitting (shifts below 0.5 meV lie inside twice the 0.25 meV solver tolerance, and energies alone do not assign longitudinal/transverse or bright/dark character). Relative to the saved [24 × 24 reference](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026/results/lorrax/exciton/reference_k24), the lowest eight levels on 18 × 18 shift by up to 30.3 meV; see the [stage README](https://github.com/jackmcarthur/lorrax/blob/main/examples/MoS2_SOC_2026/3-bse/3-lorrax_fully_rel/3-exciton-bands/README.md) for coordinates, residuals, and certification details.
+Near $\Gamma$, level 3 shows resolved quadratic dispersion over the displayed window while level 4 rises linearly, consistent with two-dimensional long-range exchange splitting. Shifts below 0.5 meV remain conservatively unresolved because they lie within twice the 0.25 meV solver tolerance, and energies alone do not assign longitudinal/transverse or bright/dark character.
+
+The 18 × 18 grid retains the $\mathrm{K}$ valleys, though it is not yet fully converged: relative to the saved [24 × 24 reference](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026/results/lorrax/exciton/reference_k24), the lowest eight levels shift by up to 30.3 meV at the same $\bQ$ points. See the [stage README](https://github.com/jackmcarthur/lorrax/blob/main/examples/MoS2_SOC_2026/3-bse/3-lorrax_fully_rel/3-exciton-bands/README.md) for the reciprocal coordinates, residuals, and certification details.
 
 ## Results {: #results }
 
@@ -121,7 +125,7 @@ Near $\Gamma$, level 3 shows resolved quadratic dispersion while level 4 rises l
 [![MoS₂ DFT bands in light gray, LORRAX GW in blue and plane-wave GW in orange on Γ–M–K–Γ, with dots at the coarse k-points.](../assets/figures/tutorial-mos2-soc-bands.png){ width="288" }](../assets/figures/tutorial-mos2-soc-bands.png)
 
 <figcaption style="font-size:0.86em; line-height:1.45;" markdown="1">
-**Band structure.** Gray: QE DFT; blue: LORRAX GW; orange: plane-wave GW, each aligned to its own VBM. Dots mark the 3 × 3 × 1 coarse k-points computed directly.
+**Band structure.** Light gray: QE DFT; blue: LORRAX GW; orange: plane-wave GW. Dots mark the 3 × 3 × 1 coarse $\bk$-points computed directly; between them the bands are interpolated, with each dataset aligned to its own VBM.
 </figcaption>
 </figure>
 
@@ -130,7 +134,7 @@ Near $\Gamma$, level 3 shows resolved quadratic dispersion while level 4 rises l
 [![MoS₂ optical absorption: LORRAX in blue and the plane-wave code in orange, with solid BSE and dashed independent-particle curves.](../assets/figures/tutorial-mos2-soc-absorption.png){ width="288" }](../assets/figures/tutorial-mos2-soc-absorption.png)
 
 <figcaption style="font-size:0.86em; line-height:1.45;" markdown="1">
-**Absorption (0–5 eV).** Blue: LORRAX; orange: plane-wave code. Solid: BSE; dashed: independent particle on the shifted 8 × 8 × 1 grid.
+**Absorption (0–5 eV).** Blue: LORRAX; orange: plane-wave code. Solid curves show BSE absorption and dashed curves show independent-particle transitions on the shifted 8 × 8 × 1 grid.
 </figcaption>
 </figure>
 
@@ -145,28 +149,28 @@ Near $\Gamma$, level 3 shows resolved quadratic dispersion while level 4 rises l
 
 ### Why the onsets differ {: #onset }
 
-The lowest excitons differ by 0.92 eV while the fine-grid QP gaps differ by only 0.075 eV (3.233 eV in LORRAX vs 3.159 eV in plane-wave), so the gap is almost entirely exciton binding. On the 3 × 3 × 1 coarse grid both codes agree (1.544 eV vs 1.536 eV), but that grid is far too coarse to resolve the 2D exciton envelope.
+The lowest excitons differ by 0.92 eV, whereas the fine-grid quasiparticle gaps differ by only 0.075 eV (3.233 eV in LORRAX versus 3.159 eV in the plane-wave code). The difference is therefore almost entirely exciton binding. On the 3 × 3 × 1 coarse grid itself, the two codes agree closely, with binding energies of 1.544 eV and 1.536 eV—that grid is simply too sparse to resolve the 2D exciton envelope, so the coarse binding is far too large.
 
-LORRAX interpolates $W$ onto the fine grid via its [short- and long-range split](../theory/w-range-splitting.md), so its binding drops toward the converged limit as the BSE grid densifies, whereas plane-wave dual-grid interpolation retains the coarse binding (1.567 eV on shifted 8 × 8 × 1):
+LORRAX interpolates $W$ onto the fine grid through its [short- and long-range split](../theory/w-range-splitting.md), so its binding energy falls toward the converged limit as the BSE grid densifies. Plane-wave dual-grid interpolation instead retains the coarse binding, giving 1.567 eV on the shifted 8 × 8 × 1 grid:
 
 | BSE grid (same 3 × 3 × 1 GW) | 3 × 3 | 6 × 6 | 8 × 8 shifted | 12 × 12 | 24 × 24 |
 |---|---:|---:|---:|---:|---:|
 | LORRAX binding (eV) | 1.544 | 0.860 | 0.722 | 0.594 | 0.526 |
 
-A direct 6 × 6 × 1 GW+BSE control gives 0.928 eV binding versus 0.856 eV interpolated from 3 × 3 × 1 (DFT energies in both): interpolating from 3 × 3 × 1 underbinds by 72 meV, while keeping the coarse binding overbinds by ~0.6 eV.
+A direct control run on 6 × 6 × 1, with both GW and BSE computed directly on that grid and DFT energies in both runs, gives a binding energy of 0.928 eV compared with 0.856 eV interpolated from 3 × 3 × 1. Starting from such a sparse coarse grid underbinds the interpolated exciton by 72 meV, while keeping the coarse binding overbinds it by about 0.6 eV. Converged grids remove the discrepancy between the two codes, as the next section shows.
 
 ### Interpolation on converged grids {: #interpolation-validation }
 
-With a converged coarse grid and fixed QP energies, LORRAX's SR/LR interpolation tracks direct fine-grid BSE closely:
+On better-converged coarse grids—with screening and BSE also computed directly on the fine grid and the quasiparticle energies held fixed—LORRAX's interpolated spectra follow direct fine-grid BSE calculations closely:
 
 [![Interpolation validation: MoS₂ uses a 9×9 coarse and 12×12 fine grid; Si uses 4³ coarse and 8³ fine grids. LORRAX full SR/LR interpolation follows the direct fine-grid absorption, while the plane-wave dual-grid curve deviates more strongly. Lower panels show residuals as a percentage of the spectral peak.](../assets/figures/bse-interp-comparison.png)](../assets/figures/bse-interp-comparison.png)
 
-**Denser-grid validation.** MoS₂ (9 × 9 → 12 × 12, panels **a, c**) and Si (4³ → 8³, **b, d**). Gray: direct coarse; green: direct fine; light blue: plane-wave dual-grid interpolation; blue dashed: LORRAX. Mean absolute offsets across the lowest 40 excitons are **2.65 meV for MoS₂** and **1.41 meV for Si** ([details](../theory/w-range-splitting.md#example)).
+**Denser-grid validation.** Panels **a, c** show MoS₂ interpolated from 9 × 9 to 12 × 12, and panels **b, d** show Si from 4³ to 8³. Gray shows the direct coarse grid, green the direct fine grid, light blue plane-wave dual-grid interpolation, and dashed blue LORRAX. Over the lowest 40 excitons, mean absolute offsets from direct fine-grid BSE are **2.65 meV for MoS₂** and **1.41 meV for Si** ([details](../theory/w-range-splitting.md#example)).
 
-Full tables, plots, and plane-wave interoperability checks are in [saved results](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026/results).
+Full tables, plots, and plane-wave interoperability checks are stored in [saved results](https://github.com/jackmcarthur/lorrax/tree/main/examples/MoS2_SOC_2026/results).
 
-**Check your understanding.** Where do SOC splittings appear along $\Gamma\text{–}\mathrm{M}\text{–}\mathrm{K}\text{–}\Gamma$? How do GW corrections shift them? Which absorption features map onto those splittings, and which need a finer k-grid?
+**Questions.** Where are the SOC splittings visible along $\Gamma\text{–}\mathrm{M}\text{–}\mathrm{K}\text{–}\Gamma$? How do quasiparticle corrections shift them? Which changes in optical absorption correspond to those transitions, and which features require a finer $\bk$-grid to interpret?
 
 ## Credits {: #credits }
 
-Original SOC exercise by Bradford A. Barker (2022), distributed in the 2026 BerkeleyGW workshop; see [Barker et al., Phys. Rev. B **106**, 115127 (2022)](https://doi.org/10.1103/PhysRevB.106.115127).
+The original SOC exercise is by Bradford A. Barker (2022), distributed in the 2026 BerkeleyGW workshop; see [Barker et al., Phys. Rev. B **106**, 115127 (2022)](https://doi.org/10.1103/PhysRevB.106.115127).
