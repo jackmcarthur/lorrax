@@ -1848,6 +1848,13 @@ def apply_q_per_segment(params, q_per_segment, log=log.debug) -> int:
 
     Returns the number of path points the raised path will carry.
     """
+    if params.get("_toml_bse_qpath") is not None:
+        params["kpoints_crystal_b"] = params["_toml_bse_qpath"]
+        segs = params["kpoints_crystal_b"].get("segments", [])
+        if len(segs) < 2:
+            return 0
+        # TOML [bse] qpath explicitly states per-segment counts; honor verbatim.
+        return sum(int(s["n"]) for s in segs[:-1]) + 1
     seginfo = params.get("kpoints_crystal_b") or {}
     segs = seginfo.get("segments", [])
     if len(segs) < 2:
@@ -2595,6 +2602,8 @@ def deck_settings(ap, args):
                                 f"Why: {why}, so the exciton bands would be those of another "
                                 f"Hamiltonian than the deck states.  Fix: remove `{key}` for "
                                 f"this driver.")
+        if params.get("_toml_bse_qgrid") is not None and getattr(args, "w_coarse_grid", None) is None:
+            args.w_coarse_grid = ",".join(str(x) for x in params["_toml_bse_qgrid"])
         if "kgrid_fine_shift" in named and any(
                 float(x) for x in str(params["kgrid_fine_shift"]).replace(",", " ").split()):
             raise DeckError("bse.exciton_bands does not take a shifted fine grid yet: its "

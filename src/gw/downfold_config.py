@@ -116,7 +116,14 @@ def _parse_range(raw: str, key: str) -> tuple[int, int]:
 
 
 def _is_cohsex_ini(path: str) -> bool:
-    """Return True if ``path`` parses as an INI file with a ``[cohsex]`` section."""
+    """Return True if ``path`` parses as a parent GW deck (``[cohsex]`` INI or ``lorrax.toml``)."""
+    from common.deck_toml import is_toml_deck, load_toml_deck
+    if is_toml_deck(path):
+        try:
+            raw = load_toml_deck(path)
+            return "gw" in raw or "system" in raw
+        except (OSError, ValueError):
+            return False
     cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
@@ -163,7 +170,8 @@ def discover_parent_input_file(source_restart: str) -> str:
     in_files = [
         os.path.join(parent_dir, name)
         for name in entries
-        if name.endswith(".in") and os.path.isfile(os.path.join(parent_dir, name))
+        if (name.endswith(".in") or name.endswith(".toml"))
+        and os.path.isfile(os.path.join(parent_dir, name))
     ]
     cohsex_decks = [p for p in in_files if _is_cohsex_ini(p)]
     if len(cohsex_decks) == 1:
@@ -187,7 +195,19 @@ def discover_parent_input_file(source_restart: str) -> str:
 
 
 def _read_parent_bse_band_counts(parent_input_file: str) -> tuple[int | None, int | None]:
-    """Read ``number_val_bands_fine/cond`` (or coarse fallback) from parent ``[cohsex]`` INI."""
+    """Read BSE valence/conduction band counts from parent GW INI or ``lorrax.toml``."""
+    from common.deck_toml import is_toml_deck, load_toml_deck
+    if is_toml_deck(parent_input_file):
+        try:
+            raw = load_toml_deck(parent_input_file)
+            bse = raw.get("bse", {})
+            nv = bse.get("nval", bse.get("number_val_bands"))
+            nc = bse.get("ncond", bse.get("number_cond_bands"))
+            if nv is not None and nc is not None and int(nv) > 0 and int(nc) > 0:
+                return int(nv), int(nc)
+        except (OSError, ValueError):
+            return None, None
+        return None, None
     cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
     try:
         with open(parent_input_file, "r", encoding="utf-8", errors="replace") as fh:
@@ -212,47 +232,56 @@ def _read_parent_bse_band_counts(parent_input_file: str) -> tuple[int | None, in
 
 
 def read_downfold_input(filename: str) -> dict:
-    """Parse a ``[downfold]`` input file into a plain dict of typed values.
+    """Parse a ``[downfold]`` INI file or unified ``lorrax.toml`` into typed values.
 
     Type-driven coercion off :data:`DOWNFOLD_DEFAULTS`. Unknown keys REFUSE.
     """
-    with open(filename, "r", encoding="utf-8") as fh:
-        text = fh.read()
+    from common.deck_toml import DeckSectionView, extract_downfold_toml, is_toml_deck
 
-    parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
-    try:
-        parser.read_string(text)
-    except configparser.Error as exc:
-        raise _gate(
-            "parse_error",
-            got=f"INI parse failure in {filename}: {exc}",
-            want="valid INI with one [downfold] section and 'key = value' lines",
-            why="malformed syntax cannot be parsed unambiguously",
-            fix="fix the INI syntax under [downfold] (use '#' for comments)",
-        ) from exc
-
-    if parser.has_section("downfold"):
+    if is_toml_deck(filename):
+        sec = DeckSectionView(extract_downfold_toml(filename))
+        named = {k.lower(): v for k, v in sec.items()}
+        parser = None
         section = "downfold"
-    elif parser.sections():
-        section = parser.sections()[0]
     else:
-        raise _gate(
-            "missing_section",
-            got=f"{filename} has no section header",
-            want="a [downfold] section header",
-            why="downfold uses its own [downfold] input deck rather than a GW [cohsex] deck",
-            fix="add '[downfold]' as the first non-comment line",
-        )
-    if section != "downfold":
-        raise _gate(
-            "wrong_section",
-            got=f"[{section}] in {filename}",
-            want="[downfold]",
-            why="pointing downfold at a [cohsex] GW deck is refused so unrelated GW keys are not ignored",
-            fix="create a dedicated [downfold] input file naming source_restart and output_restart",
-        )
+        with open(filename, "r", encoding="utf-8") as fh:
+            text = fh.read()
 
-    named = {k.lower(): v for k, v in parser.items(section)}
+        parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
+        try:
+            parser.read_string(text)
+        except configparser.Error as exc:
+            raise _gate(
+                "parse_error",
+                got=f"INI parse failure in {filename}: {exc}",
+                want="valid INI with one [downfold] section and 'key = value' lines",
+                why="malformed syntax cannot be parsed unambiguously",
+                fix="fix the INI syntax under [downfold] (use '#' for comments)",
+            ) from exc
+
+        if parser.has_section("downfold"):
+            section = "downfold"
+        elif parser.sections():
+            section = parser.sections()[0]
+        else:
+            raise _gate(
+                "missing_section",
+                got=f"{filename} has no section header",
+                want="a [downfold] section header",
+                why="downfold uses its own [downfold] input deck rather than a GW [cohsex] deck",
+                fix="add '[downfold]' as the first non-comment line",
+            )
+        if section != "downfold":
+            raise _gate(
+                "wrong_section",
+                got=f"[{section}] in {filename}",
+                want="[downfold]",
+                why="pointing downfold at a [cohsex] GW deck is refused so unrelated GW keys are not ignored",
+                fix="create a dedicated [downfold] input file naming source_restart and output_restart",
+            )
+        named = {k.lower(): v for k, v in parser.items(section)}
+        sec = None
+
     unknown = sorted(set(named) - {k.lower() for k in DOWNFOLD_DEFAULTS})
     if unknown:
         raise _gate(
@@ -269,18 +298,18 @@ def read_downfold_input(filename: str) -> dict:
             out[key] = default
             continue
         raw = named[key]
-        if key in _NORMALIZE_STR:
-            raw = raw.strip().lower()
+        if key in _NORMALIZE_STR and raw is not None:
+            raw = str(raw).strip().lower()
         if isinstance(default, bool):
-            out[key] = parser.getboolean(section, key)
+            out[key] = sec.getboolean(key) if sec is not None else parser.getboolean(section, key)
         elif isinstance(default, int) and not isinstance(default, bool):
-            out[key] = parser.getint(section, key)
+            out[key] = sec.getint(key) if sec is not None else parser.getint(section, key)
         elif isinstance(default, float):
-            out[key] = parser.getfloat(section, key)
+            out[key] = sec.getfloat(key) if sec is not None else parser.getfloat(section, key)
         elif default is None:
-            out[key] = raw.strip()
+            out[key] = str(raw).strip() if raw is not None else None
         else:
-            out[key] = raw.strip()
+            out[key] = str(raw).strip()
     out["_named_keys"] = frozenset(named)
     return out
 

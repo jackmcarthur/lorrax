@@ -594,15 +594,21 @@ def stage_bse_deck(
 
     parent_abs = os.path.abspath(parent_input_file)
     parent_dir = os.path.dirname(parent_abs)
-    cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
-    with open(parent_abs, "r", encoding="utf-8") as fh:
-        cp.read_string(fh.read())
+    from common.deck_toml import flatten_gw_bse_toml, is_toml_deck, load_toml_deck
+    if is_toml_deck(parent_abs):
+        section = "cohsex"
+        sec_view, _ = flatten_gw_bse_toml(load_toml_deck(parent_abs), path=parent_abs)
+        items = {k: ("true" if v is True else "false" if v is False else str(v)) for k, v in sec_view.items()}
+    else:
+        cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
+        with open(parent_abs, "r", encoding="utf-8") as fh:
+            cp.read_string(fh.read())
 
-    section = "cohsex" if cp.has_section("cohsex") else (cp.sections()[0] if cp.sections() else "cohsex")
-    if not cp.has_section(section):
-        cp.add_section(section)
+        section = "cohsex" if cp.has_section("cohsex") else (cp.sections()[0] if cp.sections() else "cohsex")
+        if not cp.has_section(section):
+            cp.add_section(section)
 
-    items = dict(cp.items(section))
+        items = dict(cp.items(section))
     resolved: dict[str, str] = {}
     for k, v in items.items():
         kl = k.lower()

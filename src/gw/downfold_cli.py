@@ -125,6 +125,19 @@ def _resolve_report_path(input_file: str, report_file: str) -> str:
         return os.path.abspath(report_file)
     input_abs = os.path.abspath(input_file)
     input_dir = os.path.dirname(input_abs) or "."
+    from common.deck_toml import extract_downfold_toml, is_toml_deck
+    if is_toml_deck(input_abs):
+        try:
+            out_raw = str(extract_downfold_toml(input_abs).get("output_restart") or "").strip()
+            if out_raw:
+                out_dir = (
+                    out_raw if os.path.isabs(out_raw)
+                    else os.path.normpath(os.path.join(input_dir, out_raw))
+                )
+                return os.path.join(out_dir, report_file)
+        except (OSError, ValueError):
+            pass
+        return os.path.join(input_dir, report_file)
     cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
     try:
         with open(input_abs, "r", encoding="utf-8", errors="replace") as fh:

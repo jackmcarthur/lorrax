@@ -69,17 +69,25 @@ _RETIRED = {
 
 
 def read_epsmat_input(filename: str) -> dict:
-    """Parse an ``[epsmat]`` file into a dict of typed values; unknown keys refuse."""
-    parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
-    with open(filename, "r") as fh:
-        parser.read_string(fh.read())
-    if parser.sections() != ["epsmat"]:
-        raise ValueError(
-            f"GATE epsmat_deck_section: got sections {parser.sections()} in "
-            f"{filename}; want exactly one [epsmat]; why: this driver takes its "
-            f"own input, not a GW deck; fix: write an [epsmat] file "
-            f"(docs/input_reference.md)")
-    named = {k.lower(): v for k, v in parser.items("epsmat")}
+    """Parse an ``[epsmat]`` INI file or unified ``lorrax.toml`` into typed values; unknown keys refuse."""
+    from common.deck_toml import DeckSectionView, extract_epsmat_toml, is_toml_deck
+
+    if is_toml_deck(filename):
+        sec = DeckSectionView(extract_epsmat_toml(filename))
+        named = {k.lower(): v for k, v in sec.items()}
+        parser = None
+    else:
+        parser = configparser.ConfigParser(inline_comment_prefixes=("#",))
+        with open(filename, "r") as fh:
+            parser.read_string(fh.read())
+        if parser.sections() != ["epsmat"]:
+            raise ValueError(
+                f"GATE epsmat_deck_section: got sections {parser.sections()} in "
+                f"{filename}; want exactly one [epsmat]; why: this driver takes its "
+                f"own input, not a GW deck; fix: write an [epsmat] file "
+                f"(docs/input_reference.md)")
+        named = {k.lower(): v for k, v in parser.items("epsmat")}
+        sec = None
     retired = sorted(set(named) & set(_RETIRED))
     if retired:
         raise ValueError(
@@ -96,10 +104,12 @@ def read_epsmat_input(filename: str) -> dict:
     for key, default in EPSMAT_DEFAULTS.items():
         if key not in named:
             out[key] = default
+        elif isinstance(default, bool):
+            out[key] = sec.getboolean(key) if sec is not None else parser.getboolean("epsmat", key)
         elif isinstance(default, float):
-            out[key] = parser.getfloat("epsmat", key)
+            out[key] = sec.getfloat(key) if sec is not None else parser.getfloat("epsmat", key)
         else:
-            out[key] = named[key].strip()
+            out[key] = str(named[key]).strip()
     return out
 
 

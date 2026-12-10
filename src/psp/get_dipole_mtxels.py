@@ -2051,7 +2051,7 @@ def main(argv=None):
 		meta = Meta.from_system(wfn, sym, nval, ncond, nband, 0, bispinor)
 
 		log.debug("\nScanning for pseudopotential files...")
-		searched = [str(args.pseudo_dir)] if args.pseudo_dir else [str(input_path.parent)]
+		searched = [str(args.pseudo_dir or params.get("_pseudo_dir"))] if (args.pseudo_dir or params.get("_pseudo_dir")) else [str(input_path.parent)]
 		pseudos = load_pseudopotentials(searched[0])
 		if not pseudos and not args.pseudo_dir:
 			# Also try the QE subdirectory (common sandbox layout)

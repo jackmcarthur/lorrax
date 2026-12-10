@@ -3157,12 +3157,17 @@ def resolve_band_request(params, wfn, print_fn=print) -> dict:
     nval and ncond become the occupied count and the rest of the total.
     Idempotent; a deck in the nval/ncond form is returned unchanged.
     """
+    if params.get("_expected_kgrid") is not None or params.get("_expected_kshift") is not None:
+        from common.deck_toml import verify_expected_kgrid
+        verify_expected_kgrid(wfn, params)
     if params.get(_BAND_REQUEST_RESOLVED):
         return params
     total = params.get("number_bands_protected")
     if total not in (None, ""):
         params["nval"], params["ncond"] = protected_band_window(
             total, params["nband"], wfn.nelec, print_fn)
+    elif params.get("_toml_nval_auto"):
+        params["nval"] = int(wfn.nelec)
     params[_BAND_REQUEST_RESOLVED] = True
     return params
 
@@ -3176,6 +3181,11 @@ def _assemble_input_config(
         nval=None if params["nval"] is None else int(params["nval"]),
         ncond=None if params["ncond"] is None else int(params["ncond"]),
         number_bands_protected=_band_request_form(params, _effective_named_keys),
+        _expected_kgrid=params.get("_expected_kgrid"),
+        _expected_kshift=params.get("_expected_kshift"),
+        _toml_nval_auto=bool(params.get("_toml_nval_auto", False)),
+        _pseudo_dir=params.get("_pseudo_dir"),
+        _expert_keys=frozenset(params.get("_expert_keys", ())),
         nband=int(_bands.isdf),
         bands=_bands,
         zeta_nband=_zeta_nband,
@@ -3589,28 +3599,44 @@ def _require_sys_dim(params, filename) -> None:
 
 def read_lorrax_input(filename: str) -> dict:
     """Produce typed deck values and resolved band counts; see docs/dev/gw_config_contracts.md."""
+    from common.deck_toml import flatten_gw_bse_toml, is_toml_deck, load_toml_deck
     with open(filename, 'r') as f:
         lines = f.readlines()
-    (start, end, kp_idx, kp_end) = _locate_input_blocks(
-        lines)
-    if start is not None:
-        (section, end) = _read_input_section(
-            end, kp_end, kp_idx, lines, start, filename)
-        # An old key or value spelling (runtime.renames) refuses first, naming
-        # its new spelling, before any other check.
+    text = "".join(lines)
+    toml_meta = None
+    kp_idx = None
+    if is_toml_deck(filename, text):
+        raw_toml = load_toml_deck(filename)
+        section, toml_meta = flatten_gw_bse_toml(raw_toml, path=filename)
+        start, end = 0, len(lines)
         from runtime.renames import refuse_old_deck_keys, refuse_old_deck_values
         refuse_old_deck_keys("gw", section)
-        (retired) = _report_early_retired_keys(
-            section)
-        _report_remaining_retired_keys(
-            end, filename, lines, retired, section, start)
-        _refuse_unknown_input_keys(
-            end, filename, lines, section, start)
+        (retired) = _report_early_retired_keys(section)
+        _report_remaining_retired_keys(end, filename, lines, retired, section, start)
+        _refuse_unknown_input_keys(end, filename, lines, section, start)
         params = _parse_input_keys(section)
         refuse_old_deck_values("gw", params)
     else:
-        params = dict(_DEFAULTS)
-        params[_DECK_NAMED_KEYS] = frozenset()
+        (start, end, kp_idx, kp_end) = _locate_input_blocks(
+            lines)
+        if start is not None:
+            (section, end) = _read_input_section(
+                end, kp_end, kp_idx, lines, start, filename)
+            # An old key or value spelling (runtime.renames) refuses first, naming
+            # its new spelling, before any other check.
+            from runtime.renames import refuse_old_deck_keys, refuse_old_deck_values
+            refuse_old_deck_keys("gw", section)
+            (retired) = _report_early_retired_keys(
+                section)
+            _report_remaining_retired_keys(
+                end, filename, lines, retired, section, start)
+            _refuse_unknown_input_keys(
+                end, filename, lines, section, start)
+            params = _parse_input_keys(section)
+            refuse_old_deck_values("gw", params)
+        else:
+            params = dict(_DEFAULTS)
+            params[_DECK_NAMED_KEYS] = frozenset()
     _require_sys_dim(params, filename)
     _resolve_tangential_inputs(params)
     _resolve_cd_inputs(params)
@@ -3621,8 +3647,22 @@ def read_lorrax_input(filename: str) -> dict:
     params["number_bands_sigma"] = _counts.sigma
     params["number_bands"] = _counts.isdf
     params["nband"] = _counts.isdf
-    _parse_input_kpoints(
-        kp_idx, lines, params)
+    if toml_meta is not None:
+        params["_toml_source"] = True
+        params["_expected_kgrid"] = toml_meta["expected_kgrid"]
+        params["_expected_kshift"] = toml_meta["expected_kshift"]
+        params["_pseudo_dir"] = toml_meta["pseudo_dir"]
+        params["_toml_nval_auto"] = toml_meta["toml_nval_auto"]
+        params["_toml_centroids"] = toml_meta["toml_centroids"]
+        params["_toml_bands"] = toml_meta["toml_bands"]
+        params["_toml_bse_qgrid"] = toml_meta["toml_bse_qgrid"]
+        params["_toml_bse_qpath"] = toml_meta["bse_qpath"]
+        params["_expert_keys"] = toml_meta["expert_keys"]
+        params["_bse_use_velocity"] = toml_meta["bse_use_velocity"]
+        if toml_meta["kpoints_crystal_b"] is not None:
+            params["kpoints_crystal_b"] = toml_meta["kpoints_crystal_b"]
+    else:
+        _parse_input_kpoints(kp_idx, lines, params)
     return params
 
 
@@ -5187,6 +5227,12 @@ class LorraxConfig:
     #: against the WFN (:meth:`with_band_request`), nval = the occupied count
     #: and ncond = this total minus it.
     number_bands_protected: int | None = None
+    #: Optional TOML deck metadata (cross-checked kgrid/kshift, inherited pseudo_dir, auto-nval).
+    _expected_kgrid: tuple[int, int, int] | None = None
+    _expected_kshift: tuple[float, float, float] | None = None
+    _toml_nval_auto: bool = False
+    _pseudo_dir: str | None = None
+    _expert_keys: frozenset = frozenset()
 
     def __post_init__(self):
         """Refuse head settings outside their landed scope."""
@@ -5240,18 +5286,22 @@ class LorraxConfig:
     # ------------------------------------------------------------------
 
     def with_band_request(self, wfn, print_fn=print):
-        """Resolve ``number_bands_protected`` against the WFN (identity otherwise).
-
-        nval = every occupied band (``wfn.nelec``), ncond = the total minus it;
-        b3 = nval + ncond counts bands as on main; the key stays set so the
-        coarse (semicore) read class takes its gap rule (``band_partition.semicore_floor``).
-        """
-        total = self.number_bands_protected
-        if total is None:
-            return self
+        """Resolve ``number_bands_protected`` (and TOML auto-nval / kgrid check) against WFN."""
+        if self._expected_kgrid is not None or self._expected_kshift is not None:
+            from common.deck_toml import verify_expected_kgrid
+            verify_expected_kgrid(
+                wfn,
+                {"_expected_kgrid": self._expected_kgrid, "_expected_kshift": self._expected_kshift},
+                source=self.input_file,
+            )
         from dataclasses import replace as _replace
-        nval, ncond = protected_band_window(total, self.nband, wfn.nelec, print_fn)
-        return _replace(self, nval=nval, ncond=ncond)
+        total = self.number_bands_protected
+        if total is not None:
+            nval, ncond = protected_band_window(total, self.nband, wfn.nelec, print_fn)
+            return _replace(self, nval=nval, ncond=ncond)
+        if self._toml_nval_auto:
+            return _replace(self, nval=int(wfn.nelec), _toml_nval_auto=False)
+        return self
 
     @property
     def occ_broadening_ry(self) -> float:

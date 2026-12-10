@@ -213,9 +213,13 @@ def write_eigenvectors_stream(*args, **kwargs):
 @lru_cache(maxsize=32)
 def _deck_section_cached(path: str, mtime_ns: int, size: int) -> dict:
     import configparser
+    from common.deck_toml import flatten_gw_bse_toml, is_toml_deck, load_toml_deck
     from gw.gw_config import _locate_input_blocks, _read_input_section
     with open(path) as fh:
         lines = fh.readlines()
+    if is_toml_deck(path, "".join(lines)):
+        section, _ = flatten_gw_bse_toml(load_toml_deck(path), path=path)
+        return {key: str(section[key]) for key in section}
     start, end, kp_idx, kp_end = _locate_input_blocks(lines)
     if start is None:
         return {}

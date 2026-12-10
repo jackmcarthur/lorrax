@@ -429,6 +429,21 @@ def _resolve_deck(args) -> tuple[dict | None, str]:
     from gw.gw_config import _DECK_NAMED_KEYS, read_lorrax_input, require_deck_keys
     deck = read_lorrax_input(args.input)
     require_deck_keys(deck[_DECK_NAMED_KEYS], "ncond_request")
+    tc = deck.get("_toml_centroids") or {}
+    if tc:
+        if args.n_centroids is None and "n_centroids" in tc:
+            raw_nc = tc["n_centroids"]
+            args.n_centroids = AUTO_COUNT if str(raw_nc).strip().lower() == "auto" else int(raw_nc)
+        if getattr(args, "refine", "auto") == "auto" and "refine" in tc:
+            args.refine = str(tc["refine"]).strip().lower()
+        if getattr(args, "density_mode", "scalar") == "scalar" and "density_mode" in tc:
+            dm = str(tc["density_mode"]).strip().lower()
+            if dm != "auto":
+                args.density_mode = dm
+        if getattr(args, "seed", 0) == 0 and "seed" in tc:
+            args.seed = int(tc["seed"])
+        if getattr(args, "fit_window", None) is None and "fit_window" in tc:
+            args.fit_window = str(tc["fit_window"])
     # Every planner of this run prices against the deck's device budget, as
     # in gwjax; 0 (the default) keeps the card's collective auto-detection.
     deck_gb = float(deck.get("memory_per_device_gb", 0.0) or 0.0)

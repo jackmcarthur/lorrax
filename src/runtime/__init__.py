@@ -2290,6 +2290,18 @@ def deck_verbose(path) -> bool:
     ``False`` and the driver's own parser reports the deck.
     """
     import re
+    if str(path).lower().endswith(".toml"):
+        import tomllib
+        try:
+            with open(path, "rb") as fh:
+                raw = tomllib.load(fh)
+            for tbl_name in ("system", "gw", "downfold", "epsmat", "nscf", "expert"):
+                tbl = raw.get(tbl_name)
+                if isinstance(tbl, dict) and "verbose" in tbl:
+                    return bool(tbl["verbose"])
+        except (OSError, ValueError):
+            pass
+        return False
     try:
         with open(path, encoding="utf-8", errors="replace") as stream:
             for line in stream:

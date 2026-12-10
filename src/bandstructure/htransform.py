@@ -769,6 +769,42 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_htransform_deck(args, input_dir: str) -> dict:
+    """Read input deck (INI or ``lorrax.toml``) and apply optional ``[bands]`` defaults."""
+    params = read_cohsex_input(args.input)
+    tb = params.get("_toml_bands") or {}
+    if tb:
+        if not args.eqp_file and not args.qp_rotations and "eqp_corrections" in tb:
+            raw_eqp = tb["eqp_corrections"]
+            eqp_s = ("auto" if raw_eqp is True else "none" if raw_eqp is False else str(raw_eqp).strip())
+            eqp_l = eqp_s.lower()
+            if eqp_l == "auto":
+                from common.deck_toml import _discover_auto_eqp
+                found, kind = _discover_auto_eqp(
+                    input_dir, is_qsgw=(str(params.get("qp_solver", "")).lower() == "self_consistent")
+                )
+                if kind == "rotations" and found:
+                    args.qp_rotations = found
+                elif kind == "eqp" and found:
+                    args.eqp_file = found
+            elif eqp_l not in ("none", "off", "dft", "false"):
+                if eqp_l.endswith(".h5"):
+                    args.qp_rotations = eqp_s
+                else:
+                    args.eqp_file = eqp_s
+        if not args.color and "color" in tb:
+            args.color = [str(c) for c in (tb["color"] if isinstance(tb["color"], list) else [tb["color"]])]
+        if "orbital" in (args.color or []) and not args.velocity:
+            for cand in ("dipole_qsgw.h5", "dipole.h5"):
+                if os.path.isfile(os.path.join(input_dir, cand)):
+                    args.velocity = cand
+                    break
+        if "number_bands" in tb and tb["number_bands"] is not None:
+            params["number_bands_protected"] = int(tb["number_bands"])
+            params["_band_request_resolved"] = False
+    return params
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     input_dir = os.path.dirname(os.path.abspath(args.input))
@@ -781,7 +817,7 @@ def main(argv=None):
     with _open_session(report_path) as run, StageSequence(3) as stages:
         report = run.report
         log = report.legacy_print
-        params = read_cohsex_input(args.input)
+        params = _load_htransform_deck(args, input_dir)
         from gw.gw_config import _DECK_NAMED_KEYS, missing_deck_keys
         _missing = missing_deck_keys(params[_DECK_NAMED_KEYS], "centroids_file",
                                      "band_request")

@@ -80,12 +80,19 @@ def deck_flags(path) -> list[tuple[str, str]]:
     """Every ``key = value`` the deck at ``path`` sets in its GW section, as
     written and in its order (``#`` starts a comment); empty when the file
     cannot be read.  The INPUT FLAGS echo: no default is listed."""
-    rows, seen, section = [], set(), None
+    from common.deck_toml import deck_display_rows, is_toml_deck
     try:
         with open(path, encoding="utf-8", errors="replace") as stream:
-            lines = stream.read().splitlines()
+            text = stream.read()
     except OSError:
         return []
+    if is_toml_deck(str(path), text):
+        try:
+            return deck_display_rows(str(path), sections=("system", "gw", "expert"))
+        except (OSError, ValueError):
+            return []
+    rows, seen, section = [], set(), None
+    lines = text.splitlines()
     sections = [m.group(1).lower() for m in map(_DECK_HEAD.match, lines) if m]
     wanted = _DECK_SECTION if _DECK_SECTION in sections else (sections[0] if sections else None)
     for line in lines:

@@ -302,11 +302,18 @@ def deck_flag_rows(input_file: str | None) -> list[tuple[str, str]]:
     """Non-comment key-value pairs from the input deck for INPUT FLAGS."""
     if not input_file:
         return []
+    from common.deck_toml import deck_display_rows, is_toml_deck
     try:
         with open(str(input_file), encoding="utf-8", errors="replace") as stream:
-            lines = stream.read().splitlines()
+            text = stream.read()
     except OSError:
         return []
+    if is_toml_deck(str(input_file), text):
+        try:
+            return deck_display_rows(str(input_file), sections=("system", "bse", "expert"))
+        except (OSError, ValueError):
+            return []
+    lines = text.splitlines()
     rows: list[tuple[str, str]] = []
     seen: set[str] = set()
     in_kpoints = False

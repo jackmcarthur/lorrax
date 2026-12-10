@@ -516,7 +516,7 @@ def main(argv=None):
         log.debug(f"nval={nval} ncond={ncond} nelec(bands)={int(wfn.nelec)}")
 
         # ---- load pseudopotentials ----
-        pseudo_dir = args.pseudo_dir or input_dir
+        pseudo_dir = args.pseudo_dir or params.get("_pseudo_dir") or input_dir
         pseudo_source = os.path.abspath(pseudo_dir)
         pseudos = load_pseudopotentials(pseudo_dir)
         if not pseudos:
