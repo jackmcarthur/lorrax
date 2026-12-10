@@ -81,6 +81,7 @@ from __future__ import annotations
 import itertools
 import logging
 import threading
+from dataclasses import dataclass
 from typing import Any, Callable, NamedTuple
 
 from ffi import _services
@@ -116,6 +117,18 @@ __all__ = [
     "placement_cache_stats",
     "replicate_to_mesh",
     "shard_over_k",
+    # host staging without a collective
+    "HostSpill",
+    "spill_to_host",
+    "restore_from_host",
+    "QHostSpill",
+    "spill_to_q_host",
+    "allocate_q_host_spill",
+    "write_q_host_slice",
+    "slice_host_spill",
+    "release_q_slice",
+    "restore_q_host_spill",
+    "q_host_spill_nbytes",
     # reductions and gathers
     "psum_replicate",
     "transpose_xy",
@@ -591,6 +604,13 @@ class HostSpill(NamedTuple):
     shards: list          # [(device, numpy shard), ...], one per local shard
 
 
+def _is_cpu_array(arr) -> bool:
+    """Whether every local shard of ``arr`` already lives on the CPU platform."""
+    shards = getattr(arr, "addressable_shards", None)
+    return bool(shards) and all(
+        getattr(s.device, "platform", "") == "cpu" for s in shards)
+
+
 def spill_to_host(arr) -> "HostSpill":
     """Pull every LOCAL shard of ``arr`` to host RAM and DELETE ``arr``.
 
@@ -602,24 +622,24 @@ def spill_to_host(arr) -> "HostSpill":
     came from THIS process's own shards rather than a host table every
     process already agrees on.
 
-    ``arr`` is explicitly ``.delete()``-d before return, so the device HBM
-    it held is freed at THIS statement — not whenever Python's refcounter
-    happens to run, which is the property that makes this usable as a
-    bounded-live-set tool rather than a hint to the allocator.  A driver
-    computing several large sharded results in sequence (the motivating
-    caller is ``gw.screening.compute_screening``'s per-role W: the
-    completed STATIC role's W was staying resident, on Python-dict
-    reference alone, across the PROBE role's own chi0/W build) can spill every result but the one
-    about to be consumed, so at most one such result is resident at a
-    time, and restore the rest with :func:`restore_from_host` once every
-    stage that could contend for headroom has run.  Do NOT touch ``arr``
-    after this call — the same discipline as a donated buffer.
+    On accelerators (CUDA/ROCm), ``arr`` is explicitly ``.delete()``-d before
+    return so the device HBM it held is freed at THIS statement.  On the CPU
+    backend, host RAM *is* device RAM: copying via ``device_get`` would double
+    RSS transiently while freeing zero bytes, and would hide the buffer from
+    ``jax.live_arrays()``.  CPU shards are therefore wrapped as a zero-copy
+    pass-through without deleting the underlying buffer; :func:`restore_from_host`
+    reassembles them with zero copy as well.
 
-    Round-trips bit-exactly: a device→host→device copy moves bits, it does
-    not touch them.
+    Do NOT touch ``arr`` after this call — the same discipline as a donated
+    buffer.  Round-trips bit-exactly.
     """
     import jax
     import numpy as np
+
+    if _is_cpu_array(arr):
+        shards = [(shard.device, shard.data) for shard in arr.addressable_shards]
+        return HostSpill(shape=tuple(int(s) for s in arr.shape),
+                         sharding=arr.sharding, shards=shards)
 
     shards = [(shard.device, np.asarray(jax.device_get(shard.data)))
               for shard in arr.addressable_shards]
@@ -629,20 +649,210 @@ def spill_to_host(arr) -> "HostSpill":
     return spill
 
 
-def restore_from_host(spill: "HostSpill"):
+def restore_from_host(spill: "HostSpill", *, consume: bool = False):
     """Reconstruct the ``jax.Array`` :func:`spill_to_host` took apart.
 
     Zero collectives, mirroring ``spill_to_host``: each process re-places
     only the shards it contributed, on the same devices, via the same
     ``jax.make_array_from_single_device_arrays`` idiom
-    :func:`device_put_process_local` uses above.
+    :func:`device_put_process_local` uses above.  CPU zero-copy spills
+    reassemble directly without duplicating RAM.  Pass ``consume=True`` for
+    one-shot restores so the host shards are released immediately.
     """
     import jax
 
-    arrays = [jax.device_put(host_np, device)
-              for device, host_np in spill.shards]
+    arrays = [
+        buf if isinstance(buf, jax.Array) else jax.device_put(buf, device)
+        for device, buf in spill.shards
+    ]
+    if consume and isinstance(spill.shards, list):
+        spill.shards.clear()
     return jax.make_array_from_single_device_arrays(
         spill.shape, spill.sharding, arrays)
+
+
+def _assert_leading_q_unsharded(sharding) -> None:
+    """Guard that axis 0 is unsharded so per-q host staging is purely local."""
+    spec = getattr(sharding, "spec", None)
+    if spec is not None and len(spec) > 0 and spec[0] is not None:
+        raise ValueError(
+            f"QHostSpill requires an unsharded leading q axis (spec[0] is None), "
+            f"got PartitionSpec {spec!r}")
+
+
+@dataclass
+class QHostSpill:
+    """Per-q host-staged shards of a leading-q unsharded array (e.g. ``P(None, 'x', 'y')``).
+
+    Each entry ``q_shards[q]`` is either ``None`` (unallocated or already
+    released via :func:`release_q_slice`) or a ``dict[Device, np.ndarray]``
+    mapping each local device to its independent contiguous ``(1, *tail)``
+    NumPy array for index ``q``.  Every operation is purely process-local
+    (zero collectives) and supports progressive per-q allocation and release
+    so host RAM stays bounded during 1-q streaming pipelines.
+    """
+    shape: tuple[int, ...]
+    dtype: Any
+    sharding: Any
+    q_shards: list[dict[Any, Any] | None]
+
+
+def allocate_q_host_spill(shape: tuple[int, ...], dtype, sharding) -> QHostSpill:
+    """Allocate an empty per-q host container (slots allocated lazily per q)."""
+    import numpy as np
+
+    _assert_leading_q_unsharded(sharding)
+    shape_t = tuple(int(s) for s in shape)
+    if len(shape_t) < 1:
+        raise ValueError(f"QHostSpill requires rank >= 1, got shape {shape_t!r}")
+    return QHostSpill(
+        shape=shape_t,
+        dtype=np.dtype(dtype),
+        sharding=sharding,
+        q_shards=[None] * shape_t[0],
+    )
+
+
+def spill_to_q_host(arr, *, delete: bool = True) -> QHostSpill:
+    """Pull each ``q`` row of ``arr`` into independent per-q host buffers.
+
+    Slices 1 ``q`` at a time on each local shard so host RAM never spikes by
+    ``2 * QM`` during the spill, and guarantees :func:`release_q_slice` truly
+    returns each ``q``'s memory to the OS allocator.  Zero collectives.
+    """
+    import jax
+    import numpy as np
+
+    _assert_leading_q_unsharded(arr.sharding)
+    shape_t = tuple(int(s) for s in arr.shape)
+    nq = shape_t[0]
+    q_shards: list[dict[Any, Any] | None] = [{} for _ in range(nq)]
+    for shard in arr.addressable_shards:
+        dev = shard.device
+        data = shard.data
+        for q in range(nq):
+            q_shards[q][dev] = np.array(
+                jax.device_get(data[q:q + 1]), copy=True, order="C")
+    if delete:
+        arr.delete()
+    return QHostSpill(
+        shape=shape_t,
+        dtype=np.dtype(arr.dtype),
+        sharding=arr.sharding,
+        q_shards=q_shards,
+    )
+
+
+def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) -> None:
+    """Write ``arr`` of shape ``(w, *tail)`` into ``spill.q_shards[q0:q0 + w]``."""
+    import jax
+    import numpy as np
+
+    w = int(arr.shape[0])
+    q0_i = int(q0)
+    if q0_i < 0 or q0_i + w > spill.shape[0]:
+        raise IndexError(
+            f"write_q_host_slice [{q0_i}:{q0_i + w}) out of bounds for nq={spill.shape[0]}")
+    if tuple(int(s) for s in arr.shape[1:]) != spill.shape[1:]:
+        raise ValueError(
+            f"write_q_host_slice tail shape {tuple(arr.shape[1:])} != {spill.shape[1:]}")
+    for i in range(w):
+        spill.q_shards[q0_i + i] = {}
+    for shard in arr.addressable_shards:
+        dev = shard.device
+        data = shard.data
+        for i in range(w):
+            spill.q_shards[q0_i + i][dev] = np.array(
+                jax.device_get(data[i:i + 1]), copy=True, order="C")
+    if delete:
+        arr.delete()
+
+
+def release_q_slice(spill: QHostSpill, q0: int, q1: int) -> None:
+    """Free host RAM for ``q`` indices in ``[q0, q1)`` immediately."""
+    q0_i = max(0, int(q0))
+    q1_i = min(len(spill.q_shards), int(q1))
+    for q in range(q0_i, q1_i):
+        spill.q_shards[q] = None
+
+
+def q_host_spill_nbytes(spill: QHostSpill) -> int:
+    """Total live host bytes currently held across all non-released local shards."""
+    total = 0
+    for slot in spill.q_shards:
+        if slot is not None:
+            for buf in slot.values():
+                total += int(buf.nbytes)
+    return total
+
+
+def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
+    """Restore only ``[q0:q1]`` along axis 0 onto ``spill.sharding`` (zero collectives)."""
+    import jax
+    import numpy as np
+
+    _assert_leading_q_unsharded(spill.sharding)
+    q0_i, q1_i = int(q0), int(q1)
+    if q0_i < 0 or q1_i <= q0_i or q1_i > spill.shape[0]:
+        raise IndexError(
+            f"slice_host_spill [{q0_i}:{q1_i}) invalid for nq={spill.shape[0]}")
+    out_shape = (q1_i - q0_i, *spill.shape[1:])
+    if isinstance(spill, QHostSpill):
+        for q in range(q0_i, q1_i):
+            if spill.q_shards[q] is None:
+                raise RuntimeError(
+                    f"QHostSpill slot q={q} is unallocated or was already released")
+        local_devices = list(spill.q_shards[q0_i].keys())
+        arrays = []
+        if q1_i - q0_i == 1:
+            slot = spill.q_shards[q0_i]
+            for dev in local_devices:
+                arrays.append(jax.device_put(slot[dev], dev))
+        else:
+            for dev in local_devices:
+                cat = np.concatenate(
+                    [spill.q_shards[q][dev] for q in range(q0_i, q1_i)], axis=0)
+                arrays.append(jax.device_put(cat, dev))
+        return jax.make_array_from_single_device_arrays(out_shape, spill.sharding, arrays)
+
+    if isinstance(spill, HostSpill):
+        arrays = []
+        for dev, buf in spill.shards:
+            if isinstance(buf, jax.Array):
+                arrays.append(buf[q0_i:q1_i])
+            else:
+                arrays.append(jax.device_put(
+                    np.ascontiguousarray(buf[q0_i:q1_i]), dev))
+        return jax.make_array_from_single_device_arrays(out_shape, spill.sharding, arrays)
+
+    raise TypeError(f"Expected HostSpill or QHostSpill, got {type(spill).__name__}")
+
+
+def restore_q_host_spill(spill: QHostSpill, *, consume: bool = False):
+    """Restore all ``nq`` rows of a :class:`QHostSpill` into one sharded ``jax.Array``."""
+    import jax
+    import numpy as np
+
+    _assert_leading_q_unsharded(spill.sharding)
+    nq = spill.shape[0]
+    if nq == 0:
+        raise ValueError("Cannot restore an empty QHostSpill (nq == 0)")
+    for q in range(nq):
+        if spill.q_shards[q] is None:
+            raise RuntimeError(
+                f"QHostSpill slot q={q} is unallocated or was already released")
+    local_devices = list(spill.q_shards[0].keys())
+    arrays = []
+    for dev in local_devices:
+        if nq == 1:
+            cat = spill.q_shards[0][dev]
+        else:
+            cat = np.concatenate([spill.q_shards[q][dev] for q in range(nq)], axis=0)
+        arrays.append(jax.device_put(cat, dev))
+    if consume:
+        for q in range(nq):
+            spill.q_shards[q] = None
+    return jax.make_array_from_single_device_arrays(spill.shape, spill.sharding, arrays)
 
 
 def replicate_to_mesh(host_array, mesh):

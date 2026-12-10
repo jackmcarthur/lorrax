@@ -279,9 +279,9 @@ def sigma_pass_bytes(*, nk, n_parent, n_w, nb, nb_sig, n_rmu, ns, px, py, partne
         if len(output_blocks) == 1:
             output_blocks = (None,)
     stored_rows = R if output_blocks == (None,) else max(b[1] * b[3] for b in output_blocks)
-    # ψ rows and columns, the projection faces, and the Green's right operand (one copy of the
-    # columns, formed once per node).
-    sum_bytes = nb * (local_rows + 2 * nu) if sum_layout == "axis" else 2 * nb * n_rmu / (px * py)
+    # ψ rows and columns, the projection faces, and the Green's right operand (in face layout
+    # ``face_raw_b=True`` borrows the canonical right face directly with zero extra full-F copy).
+    sum_bytes = nb * (local_rows + 2 * nu) if sum_layout == "axis" else 0
     psi_bytes = 16 * n_parent * ns * (sum_bytes + nb_sig * (local_rows + nu))
     scratch = int(scratch(stored_rows))
     return dict(d=ns, ns=ns, passes=int(passes), tile=float(TILE_BYTES), scratch=scratch,
@@ -436,7 +436,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         accs = jax.lax.with_sharding_constraint(
             jnp.zeros((n_br, px * py * n_parent, nb_sig, nb_sig), jnp.complex128), partial_spec)
 
-        rows, left = rows_all, jnp.conj(left_all)
+        rows = rows_all
         faces_right = right_all
         output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
             (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
@@ -522,14 +522,16 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
 
         if whole:
             Wp, Wtp = pass_w_fn(None)
-            accs = one_pass(accs, Wp, Wtp, green_window(), left, load, g_load)
+            accs = one_pass(accs, Wp, Wtp, green_window(), jnp.conj(left_all), load, g_load)
         else:
             def step(s, lo, hi, accs):
                 # The pass's window: W's and the ψ rows, the projection rows
-                # zeroed outside the live rows, and both tables cut there.
+                # zeroed outside the live rows (conjugated per R-row slice so
+                # XLA never materializes a second full left_all copy), and both
+                # tables cut there.
                 Wp, Wtp = pass_w_fn(s)
                 return one_pass(accs, Wp, Wtp, green_window(s),
-                                window_rows(left, mesh_xy, s, R, axis=3, live=(lo, hi)),
+                                jnp.conj(window_rows(left_all, mesh_xy, s, R, axis=3, live=(lo, hi))),
                                 window_load(load, mesh_xy, s, lo, hi, R),
                                 window_load(g_load, mesh_xy, s, lo, hi, R, ns),
                                 jnp.stack([lo, hi]).astype(jnp.int32))

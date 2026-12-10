@@ -467,7 +467,7 @@ def compute_static_w(
                         sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
                         L_table=L_table)
                     W_q_solve, removed = policy.project_fixed_q(
-                        W_q_solve, sym.q_irr_full_idx)
+                        W_q_solve, sym.q_irr_full_idx, donate=True)
                     if jax.process_index() == 0 and cov is not None:
                         from common import sanity
                         sanity.report_parent_covariance(

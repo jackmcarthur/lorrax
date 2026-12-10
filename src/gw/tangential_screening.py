@@ -354,7 +354,11 @@ def _bank_residence(meta, config, *, mesh_xy, sym, root, label, photon, mu_bases
     bank_label = str(root / "bank.h5")
 
     def host(reason):
-        receipt["half_host_budget_bytes_per_rank"] = int(host_bytes_per_process()) // 2
+        host_cap = int(host_bytes_per_process()) // 2
+        if jax.default_backend() == "cpu":
+            from lxkit import memory as _lx_memory
+            host_cap = min(host_cap, max(0, int(_lx_memory.room(bucketed=False)) // 2))
+        receipt["half_host_budget_bytes_per_rank"] = host_cap
         if R > receipt["half_host_budget_bytes_per_rank"]:
             # Read once by the same ranks in the same layout: one file per rank
             # (SlabIO's streamed tier), not the shared bank.h5.

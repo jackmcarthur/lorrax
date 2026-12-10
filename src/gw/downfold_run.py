@@ -1921,6 +1921,8 @@ def _project_lr_Z_distributed(
     m_blocks = [(m0, min(l1, m0 + bm_chunk)) for m0 in range(l0, l1, bm_chunk)]
     n_blocks = [(n0, min(r1, n0 + bn_chunk)) for n0 in range(r0, r1, bn_chunk)]
 
+    _is_cpu_mesh = all(getattr(d, "platform", "") == "cpu" for d in mesh_xy.local_devices)
+
     # Spill per-k slices of psi_L so inner loop restores ONLY 1 k-point (nkx less H2D traffic!).
     psi_L_spills: list[list] = [[None] * len(m_blocks) for _ in range(nk)]
     for mi, (m0, m1) in enumerate(m_blocks):
@@ -1928,7 +1930,6 @@ def _project_lr_Z_distributed(
         for k in range(nk):
             pk = p_dev[k]
             psi_L_spills[k][mi] = spill_to_host(pk)
-            pk.delete()
         p_dev.delete()
 
     # Cache left-window WFN chunks on host ONLY when per-rank host RAM <= 4 GiB; else load on demand.
@@ -1941,7 +1942,6 @@ def _project_lr_Z_distributed(
             for mi, (m0, m1) in enumerate(m_blocks):
                 c_dev = wfn.load(bands=(m0, m1), k=[k], sharding=sh_wfn)
                 c_L_spills[k][mi] = spill_to_host(c_dev)
-                c_dev.delete()
 
     def _get_c_l(k_idx: int, mi: int):
         if c_L_spills is not None:
@@ -1950,7 +1950,8 @@ def _project_lr_Z_distributed(
             m0, m1 = m_blocks[mi]
             c1_4d = wfn.load(bands=(m0, m1), k=[k_idx], sharding=sh_wfn)
         c1_dev = reshard_c1(c1_4d)
-        c1_4d.delete()
+        if c_L_spills is None or not _is_cpu_mesh:
+            c1_4d.delete()
         return c1_dev
 
     sh_z_q = NamedSharding(mesh_xy, P(None, ("x", "y")))
@@ -2042,7 +2043,9 @@ def _project_lr_Z_distributed(
                         z_inc = prog_lr(c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k)
                         Z_acc[q_slot] = Z_acc[q_slot] + z_inc
                         z_inc.delete()
-                        c1_dev.delete(); p1_k.delete()
+                        c1_dev.delete()
+                        if not _is_cpu_mesh:
+                            p1_k.delete()
                     dst_dev.delete(); val_dev.delete()
 
                 # --- (B) RL partner when L != R: k1 = k_big (right), k2 = k_big + q (left) ---
@@ -2057,7 +2060,9 @@ def _project_lr_Z_distributed(
                             z_inc = prog_rl(c1_dev, c2_dev, dst_dev, val_dev, p1_k, p2_k)
                             Z_acc[q_slot] = Z_acc[q_slot] + z_inc
                             z_inc.delete()
-                            c1_dev.delete(); p1_k.delete()
+                            c1_dev.delete()
+                            if not _is_cpu_mesh:
+                                p1_k.delete()
                         dst_dev.delete(); val_dev.delete()
 
             c2_dev.delete()

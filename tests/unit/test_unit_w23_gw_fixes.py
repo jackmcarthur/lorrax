@@ -520,6 +520,9 @@ def test_task2b_sigma_exchange_spills_idle_w_roles_p4(monkeypatch):
         monkeypatch.setattr(SD, "_validate_sigma_stage", lambda *a, **kw: None)
         monkeypatch.setattr(CS, "compute_sigma_x", _fake_sigma_x)
         monkeypatch.setattr(SD, "_compute_ppm_sigma", _fake_ppm)
+        # Simulate accelerator platform for the spill-and-delete HBM check
+        # (on CPU backend, spill_to_host is a zero-copy pass-through).
+        monkeypatch.setattr(collectives, "_is_cpu_array", lambda _arr: False)
 
         out = SD.compute_sigma_xc(
             ComputeMode.GN_PPM,

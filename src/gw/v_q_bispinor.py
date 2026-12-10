@@ -660,9 +660,13 @@ class ParkedVTiles:
         from .restart_q_storage import take_pre_unfold
 
         def park(arr):
-            return None if arr is None else HostSpill(
+            if arr is None:
+                return None
+            is_cpu = all(getattr(sh.device, "platform", "") == "cpu"
+                         for sh in arr.addressable_shards)
+            return HostSpill(
                 shape=tuple(arr.shape), sharding=arr.sharding,
-                shards=[(sh.device, np.asarray(sh.data))
+                shards=[(sh.device, sh.data if is_cpu else np.asarray(sh.data))
                         for sh in arr.addressable_shards])
 
         def local_bytes(arr):

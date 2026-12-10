@@ -1513,6 +1513,12 @@ class HeadResolver:
 
     def bare_vc0(self) -> HeadSample:
         """Return bare ``v_c(q->0)`` without re-reading ``dipole.h5`` or solving ``S(0)``."""
+        from gw.gw_config import HeadCorrection
+
+        if self._policy is HeadCorrection.OFF:
+            return HeadSample(
+                vc0=0.0j, wcoul0=0.0j, source="head_correction=off",
+                omega=0.0j, S_cart=None, response_kind=HeadResponseKind.OFF)
         key0 = self._cache_key(0.0)
         if key0 in self._cache and self._cache[key0].response_kind is not HeadResponseKind.OFF:
             return self._cache[key0]

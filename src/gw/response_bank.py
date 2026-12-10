@@ -4737,7 +4737,11 @@ def response_bank_residence(meta, *, segments, n_samples, carry_per_sample, grou
         return "device", dict(receipt, reason="every sample fits one group on the devices")
     if segments is None:
         return "device", dict(receipt, reason="no row-pass engine on this stream; sample groups")
-    receipt["half_host_budget_bytes_per_rank"] = int(host_bytes_per_process()) // 2 - int(host_reserved)
+    host_cap = int(host_bytes_per_process()) // 2
+    if jax.default_backend() == "cpu":
+        from lxkit import memory as _lx_memory
+        host_cap = min(host_cap, max(0, int(_lx_memory.room(bucketed=False)) // 2))
+    receipt["half_host_budget_bytes_per_rank"] = host_cap - int(host_reserved)
     if total <= receipt["half_host_budget_bytes_per_rank"]:
         return "host", dict(receipt, reason="streamed; fits half the host budget")
     return "file", dict(receipt, reason="streamed; exceeds half the host budget")
