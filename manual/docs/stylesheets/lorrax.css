@@ -200,7 +200,7 @@
 .md-typeset .section-cards .cs span { font-family: "IBM Plex Mono", monospace; color: #a0a3ab; margin-right: 5px; }
 
 /* figures */
-.md-typeset .chain-map { margin: 0 0 36px; }
+.md-typeset .workflow-map, .md-typeset .chain-map { margin: 0 0 36px; }
 .md-typeset .algo-figure, .md-typeset .pipeline-figure { margin: 18px 0; overflow-x: auto; }
 /* headline flowcharts (maintainer addition): the slide-style renders from lorrax_flowcharts, embedded as images that
    open full size on click; the figure keeps its own navy-on-white look against the cream page */

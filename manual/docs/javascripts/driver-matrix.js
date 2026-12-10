@@ -4,8 +4,8 @@
   const DRIVERS = [
     { id: 'nscf', stage: 'plane-wave bands' },
     { id: 'gw', stage: 'self-energy · QP' },
-    { id: 'bse', stage: 'absorption' }
-    // exciton-bands: pages unlisted for now (mkdocs.yml not_in_nav); add it back here with them.
+    { id: 'bse', stage: 'absorption' },
+    { id: 'exciton-bands', stage: 'finite-Q excitons' }
   ];
   const PAGES = [
     { id: 'overview', path: '', label: 'Overview' },

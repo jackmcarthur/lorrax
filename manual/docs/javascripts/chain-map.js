@@ -69,12 +69,12 @@
         const lab = document.querySelector(`label[for="${inp.id}"]`), txt = lab ? lab.textContent.trim().toUpperCase() : '';
         const key = Object.keys(TAB).find(k => txt.startsWith(k));
         if (!key) return;
-        document.querySelectorAll('.chain-map[data-page="theory"][data-driver="gw"]').forEach(el => { el.dataset.treatment = TAB[key]; render(el); });
+        document.querySelectorAll('.workflow-map[data-page="theory"][data-driver="gw"], .chain-map[data-page="theory"][data-driver="gw"]').forEach(el => { el.dataset.treatment = TAB[key]; render(el); });
       });
     });
   }
-  function run() { document.querySelectorAll('.chain-map[data-driver]').forEach(render); bindTabs(); }
-  window.addEventListener('resize', () => document.querySelectorAll('.chain-map').forEach(fit));
+  function run() { document.querySelectorAll('.workflow-map[data-driver], .chain-map[data-driver]').forEach(render); bindTabs(); }
+  window.addEventListener('resize', () => document.querySelectorAll('.workflow-map, .chain-map').forEach(fit));
   if (window.document$) window.document$.subscribe(run); else document.addEventListener('DOMContentLoaded', run);
   window.LX_CHAIN = { FOCUS, EDGES, render };
 })();

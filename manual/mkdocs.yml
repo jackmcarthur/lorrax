@@ -54,7 +54,6 @@ extra_javascript:
   - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js
   - javascripts/katex.js
   - javascripts/figure-kit.js
-  - javascripts/specs/isdf.js
   - javascripts/specs/lorrax-pipeline.js
   - javascripts/driver-matrix.js
   - javascripts/chain-map.js
@@ -63,12 +62,11 @@ extra_javascript:
 # Unlisted pages: built, reachable by URL and links, searchable and listed in
 # llms.txt for agents, but kept out of the sidebar for now.
 not_in_nav: |
-  /drivers/exciton-bands/
-  /utilities/downfold.md
   /theory/orbital-magnetization.md
   /theory/parallel-algorithms.md
   /drivers/gw/dependencies.md
   /drivers/bse/dependencies.md
+  /drivers/exciton-bands/dependencies.md
   /drivers/nscf/dependencies.md
   /theory/multipole-w.md
 
@@ -95,6 +93,11 @@ nav:
           - Input keywords: drivers/bse/keywords.md
           - Theory: drivers/bse/theory.md
           - Files: drivers/bse/files.md
+      - exciton-bands:
+          - Overview: drivers/exciton-bands/index.md
+          - Input keywords: drivers/exciton-bands/keywords.md
+          - Theory: drivers/exciton-bands/theory.md
+          - Files: drivers/exciton-bands/files.md
       - nscf:
           - Overview: drivers/nscf/index.md
           - Input keywords: drivers/nscf/keywords.md
@@ -103,6 +106,7 @@ nav:
       - BerkeleyGW export and import: drivers/berkeleygw-export.md
   - Utilities:
       - centroids: utilities/centroids.md
+      - downfold: utilities/downfold.md
       - kin-ion: utilities/kin-ion.md
       - dipole: utilities/dipole.md
       - htransform:

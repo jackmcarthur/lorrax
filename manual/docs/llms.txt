@@ -18,6 +18,10 @@
 - [BSE driver](https://jackmcarthur.github.io/lorrax/drivers/bse/): manual/docs/drivers/bse/index.md
 - [Input keywords](https://jackmcarthur.github.io/lorrax/drivers/bse/keywords/): manual/docs/drivers/bse/keywords.md
 - [Theory](https://jackmcarthur.github.io/lorrax/drivers/bse/theory/): manual/docs/drivers/bse/theory.md
+- [Files](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/files/): manual/docs/drivers/exciton-bands/files.md
+- [Exciton bands](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/): manual/docs/drivers/exciton-bands/index.md
+- [Input keywords](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/keywords/): manual/docs/drivers/exciton-bands/keywords.md
+- [Theory](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/theory/): manual/docs/drivers/exciton-bands/theory.md
 - [Files](https://jackmcarthur.github.io/lorrax/drivers/gw/files/): manual/docs/drivers/gw/files.md
 - [GW driver](https://jackmcarthur.github.io/lorrax/drivers/gw/): manual/docs/drivers/gw/index.md
 - [Input keywords](https://jackmcarthur.github.io/lorrax/drivers/gw/keywords/): manual/docs/drivers/gw/keywords.md
@@ -53,6 +57,7 @@
 - [Quickstart](https://jackmcarthur.github.io/lorrax/using/quickstart/): manual/docs/using/quickstart.md
 - [Centroids utility](https://jackmcarthur.github.io/lorrax/utilities/centroids/): manual/docs/utilities/centroids.md
 - [Dipole utility](https://jackmcarthur.github.io/lorrax/utilities/dipole/): manual/docs/utilities/dipole.md
+- [Downfold utility](https://jackmcarthur.github.io/lorrax/utilities/downfold/): manual/docs/utilities/downfold.md
 - [Band-structure interpolation](https://jackmcarthur.github.io/lorrax/utilities/htransform-bands/): manual/docs/utilities/htransform-bands.md
 - [Fine-grid interpolation](https://jackmcarthur.github.io/lorrax/utilities/htransform-fine-grid/): manual/docs/utilities/htransform-fine-grid.md
 - [H-transform utility](https://jackmcarthur.github.io/lorrax/utilities/htransform/): manual/docs/utilities/htransform.md
@@ -62,13 +67,8 @@
 
 - [Dependencies](https://jackmcarthur.github.io/lorrax/drivers/bse/dependencies/): manual/docs/drivers/bse/dependencies.md
 - [Dependencies](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/dependencies/): manual/docs/drivers/exciton-bands/dependencies.md
-- [Files](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/files/): manual/docs/drivers/exciton-bands/files.md
-- [Exciton bands](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/): manual/docs/drivers/exciton-bands/index.md
-- [Input keywords](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/keywords/): manual/docs/drivers/exciton-bands/keywords.md
-- [Theory](https://jackmcarthur.github.io/lorrax/drivers/exciton-bands/theory/): manual/docs/drivers/exciton-bands/theory.md
 - [Dependencies](https://jackmcarthur.github.io/lorrax/drivers/gw/dependencies/): manual/docs/drivers/gw/dependencies.md
 - [Dependencies](https://jackmcarthur.github.io/lorrax/drivers/nscf/dependencies/): manual/docs/drivers/nscf/dependencies.md
 - [The multipole W model](https://jackmcarthur.github.io/lorrax/theory/multipole-w/): manual/docs/theory/multipole-w.md
 - [Orbital magnetization](https://jackmcarthur.github.io/lorrax/theory/orbital-magnetization/): manual/docs/theory/orbital-magnetization.md
 - [Parallel algorithms](https://jackmcarthur.github.io/lorrax/theory/parallel-algorithms/): manual/docs/theory/parallel-algorithms.md
-- [Downfold utility](https://jackmcarthur.github.io/lorrax/utilities/downfold/): manual/docs/utilities/downfold.md
