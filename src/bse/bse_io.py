@@ -412,7 +412,8 @@ def _can_use_slab_io(eigenvectors, mesh_xy) -> tuple[bool, object]:
         return False, None
     from common.collectives import mesh_is_emulated
     from file_io.slab_io import probe_availability
-    if mesh_is_emulated(mesh) or probe_availability().ok:
+    ok_slab, _, _ = probe_availability()
+    if mesh_is_emulated(mesh) or ok_slab:
         return True, mesh
     return False, None
 
