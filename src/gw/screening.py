@@ -1490,7 +1490,7 @@ def compute_screening_host_staged(
         return {}
 
     try:
-        from common.memory_plan import Plan
+        from distrib_la import Plan
         Plan.record_routing_decision(
             stage="gw_jax.screening",
             op="host_staged_screening",

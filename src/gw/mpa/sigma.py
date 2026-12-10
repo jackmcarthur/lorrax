@@ -3096,7 +3096,7 @@ def choose_sigma_pole_slabs(
             ),
         )
         nu = n_rmu // py
-        from common.fft_helpers import rocm_kbox_target
+        from ffi.fft import rocm_kbox_target
         _stores_in_kern = (
             backend == "mathdx"
             or rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns) is not None
