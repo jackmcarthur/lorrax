@@ -1,0 +1,46 @@
+# Unified LORRAX deck for bulk Si with spin-orbit coupling (GW, BSE, and bands).
+[system]
+coulomb_truncation = "none"
+kgrid = [6, 6, 6]
+
+[gw]
+calculation = "g0w0"
+frequency_dependence = "hl_ppm"
+number_bands = 60
+nval = 8                             # Si has 8 valence spinors (no semicore); for heavy elements choose a frontier valence subset
+ncond = 20                           # Sigma for bands 1-28, matching sigma.inp band_index_max
+sigma_omega_range = [-15.0, 25.0]    # eV rel. midgap; covers bands 1-28 with margin
+broadening = 0.25                    # eV; in real-axis GW, (omega_max - omega_min) / broadening governs minimax node count and Sigma runtime
+band_extrapolation = false           # BerkeleyGW truncates the band sum at number_bands
+# centroids_file is auto-discovered from the unique centroids_frac_*.txt written by step 1
+
+[centroids]
+n_centroids = 1000
+
+[bse]
+nval = 8
+ncond = 8
+number_cond_bands_coarse = 16        # matches absorption.inp
+kgrid_fine = [10, 10, 10]
+kshift_fine = [0.47, 0.37, 0.31]     # kgrid.x shift in grid-step units
+eqp_corrections = "eqp1.dat"
+number_eigenvalues = 16
+
+[bands]
+eqp_corrections = "auto"
+
+[bands.kpath]
+# L-G-X-U|K-G path (202 points), matching qe/04-bands
+coords = [
+  [0.500, 0.500, 0.500],
+  [0.000, 0.000, 0.000],
+  [0.000, 0.500, 0.500],
+  [0.250, 0.625, 0.625],
+  [0.375, 0.750, 0.375],
+  [0.000, 0.000, 0.000],
+]
+labels = ["L", "G", "X", "U", "K", "G"]
+counts = [50, 50, 50, 1, 50, 1]
+
+[expert]
+ppm_omega_p = 200.0                  # HL probe above every chi0 transition (f-sum limit)

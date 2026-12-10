@@ -502,14 +502,15 @@ import numpy as np
 import pytest
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SI_SOC_GW_IN = os.path.join(HERE, "..", "examples", "Si_soc", "lorrax", "gw.in")
+SI_SOC_GW_IN = os.path.join(HERE, "..", "examples", "Si_soc", "lorrax", "lorrax.toml")
 quiet = lambda *a, **k: None
 
 
 def _window(params, nelec, guard_bands=4):
     from bandstructure.fh_interp import band_window
     from gw.gw_config import resolve_band_request
-    resolve_band_request(params, SimpleNamespace(nelec=nelec), quiet)
+    kgrid = params.get("_expected_kgrid") or (6, 6, 6)
+    resolve_band_request(params, SimpleNamespace(nelec=nelec, kgrid=kgrid), quiet)
     lines = []
     return band_window(params, guard_bands, lines.append), lines
 
@@ -520,7 +521,7 @@ def test_si_soc_gw_input_file_returns_its_qp_bands():
     (n_return, n_fit), lines = _window(params, nelec=8)
     assert (n_return, n_fit) == (28, 32)      # bands 1-28 as sigma.inp, 4 guards
     assert len(lines) == 1 and "number_cond_bands_coarse" in lines[0]
-    assert params["kpoints_crystal_b"]["segments"]   # the path is in gw.in too
+    assert params["kpoints_crystal_b"]["segments"]   # the path is in lorrax.toml too
 
 
 def test_number_bands_protected_sets_the_window(tmp_path):

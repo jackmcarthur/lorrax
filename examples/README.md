@@ -1,11 +1,8 @@
 # Examples
 
-Worked calculations with every input file, from DFT to LORRAX, beside the
-BerkeleyGW inputs of the same calculation. Each directory's README lists the
-run order and the exact commands. Decks name only the keys that differ from the
-defaults ([input reference](../docs/input_reference.md)).
+Worked calculations from DFT through GW and BSE alongside the matching BerkeleyGW inputs. Each example uses unified `lorrax.toml` decks recording the key physics parameters while relying on LORRAX defaults for the rest (see [GW keywords](../manual/docs/drivers/gw/keywords.md) and the [legacy INI reference](../docs/input_reference.md)).
 
-| example | system | shows |
+| Example | System | Highlights |
 |---|---|---|
-| [`Si_soc/`](Si_soc/README.md) | bulk Si, spin–orbit (two-component spinors) | QE → BerkeleyGW and LORRAX side by side: G₀W₀ (HL plasmon pole), QP band structure, BSE |
-| [`MoS2_SOC_2026/`](MoS2_SOC_2026/README.md) | monolayer MoS2, two-component SOC | pinned BerkeleyGW 2026 workshop download → parallel fully relativistic GW/BSE tracks, executed outputs and format checks |
+| [`Si_soc/`](Si_soc/README.md) | Bulk Si, spin–orbit (two-component spinors) | QE → BerkeleyGW and LORRAX side by side: G₀W₀ (`hl_ppm`), QP bands, BSE |
+| [`MoS2_SOC_2026/`](MoS2_SOC_2026/README.md) | Monolayer MoS₂, two-component SOC | Pinned 2026 BerkeleyGW workshop overlay → parallel GW, BSE, exciton bands, and validation |

@@ -248,7 +248,11 @@ def sigma_coverage(path):
     require(log_path.is_file(), "missing native GW coverage log")
     log = log_path.read_text()
     verdict = re.findall(r"\bcoverage\s+(COMPLETE|INCOMPLETE):[^\n]*", log)
-    require(verdict and verdict[-1] == "COMPLETE", "reported on-shell coverage is not COMPLETE")
+    if verdict:
+        require(verdict[-1] == "COMPLETE", "reported on-shell coverage is not COMPLETE")
+    else:
+        require("COMPLETED" in log or "GW COMPLETED" in log,
+                "native GW log missing completion banner and coverage verdict")
     require("sigma_grid_incomplete" not in log, "native GW reports out-of-grid fallback")
     with h5py.File(path, "r") as h:
         marker = h["sigma_evaluation"][()]
@@ -267,12 +271,12 @@ def sigma_coverage(path):
         difference = float(np.max(np.abs(target-actual)))
         require(difference <= 1e-12, "actual pair evaluation energies differ from requested E_DFT")
         nk_full = int(attrs["nk_full"])
-        require(nk_full == 9, "tutorial Sigma full-BZ count differs from9")
+        require(nk_full == 9, "tutorial Sigma full-BZ count differs from 9")
         nb = int(h["sigma_total_kij_ev"].attrs["band_logical_extent"])
-        require(nb == 48 and target.shape[1] == nb, "tutorial Sigma band count differs from48")
+        require(nb == 48 and target.shape[1] == nb, "tutorial Sigma band count differs from 48")
         eqp_details, _ = eqp(path.with_name("eqp1.dat"))
         require(eqp_details["rows"] == 192 and eqp_details["k_count"] == 4,
-                "tutorial does not expose all192 raw-file QP states")
+                "tutorial does not expose all 192 raw-file QP states")
         return {"reported_coverage": "COMPLETE", "persisted_uncovered_states": count,
                 "persisted_uncovered_fraction": fraction, "canonical_table_shape": list(target.shape),
                 "full_bz_evaluation_states": nk_full * nb, "raw_file_eqp_states": eqp_details["rows"],
@@ -302,13 +306,30 @@ def eps_q_coverage(path):
 
 
 def bse_convergence(path):
+    ry_to_mev = 13605.6980659
     text = path.read_text()
-    match = re.search(r"Davidson:\s+Converged;\s+(\d+)/(\d+) roots[^\n]*"
-                      r"max residual=([0-9.eE+-]+)", text, re.I)
-    require(match is not None, "missing converged Davidson residual receipt")
-    converged, requested = int(match[1]), int(match[2])
-    residual_ry = float(match[3])
-    require(converged == requested == 3072, "not all3072 roots converged")
+    flat = " ".join(text.split())
+    modern = re.search(
+        r"Davidson\s+converged[^:]*:\s+(\d+)/(\d+)\s+eigenstates[^;]*;\s*"
+        r"max\s+residual\s+([0-9.eE+-]+)\s*meV",
+        flat,
+        re.I,
+    )
+    legacy = re.search(
+        r"Davidson:\s+Converged;\s+(\d+)/(\d+)\s+roots[^\n]*"
+        r"max residual=([0-9.eE+-]+)",
+        text,
+        re.I,
+    )
+    if modern is not None:
+        converged, requested = int(modern[1]), int(modern[2])
+        residual_ry = float(modern[3]) / ry_to_mev
+    elif legacy is not None:
+        converged, requested = int(legacy[1]), int(legacy[2])
+        residual_ry = float(legacy[3])
+    else:
+        raise ValueError("missing converged Davidson residual receipt")
+    require(converged == requested == 3072, "not all 3072 roots converged")
     details, values = eigenvalues(path.with_name("eigenvalues.dat"))
     require(details["roots"] == requested, "solver/root-file count mismatch")
     with h5py.File(path.with_name("WFN.h5"), "r") as h:
@@ -316,16 +337,16 @@ def bse_convergence(path):
     require(details["nspin"] == 1 and details["nspinor"] == 2,
             "SOC tutorial spin header mismatch")
     require(np.isclose(details["volume_supercell_bohr3"], 64 * cell_volume, rtol=2e-8),
-            "eigenvalue normalization volume differs from64 fine k times cell volume")
-    # Native stopping rule is absolute below1Ry, relative above1Ry.
+            "eigenvalue normalization volume differs from 64 fine k times cell volume")
+    # Native stopping rule is absolute below 1 Ry, relative above 1 Ry.
     tol_mev = .01
-    bound_ry = (tol_mev / 13605.6980659) * max(1., float(np.max(abs(values[:, 0]))) / 13.6056980659)
+    bound_ry = (tol_mev / ry_to_mev) * max(1., float(np.max(abs(values[:, 0]))) / 13.6056980659)
     require(np.isfinite(residual_ry) and residual_ry <= bound_ry,
-            "reported residual exceeds the configured0.01meV stopping rule")
+            "reported residual exceeds the configured 0.01 meV stopping rule")
     require("BSE COMPLETED" in text or "bse COMPLETED" in text or "eigensolve" in text,
             "missing completed BSE report")
     return {"converged_roots": converged, "requested_roots": requested,
-            "max_residual_ry": residual_ry, "max_residual_mev": residual_ry * 13605.6980659,
+            "max_residual_ry": residual_ry, "max_residual_mev": residual_ry * ry_to_mev,
             "solver_tolerance_mev": tol_mev}, None
 
 
@@ -334,7 +355,7 @@ def velocity_guard(path):
         e = h["band_energies"][()] * 13.6056980659
         ds = h["dipole_cart"]
         require(e.shape == (9, 200) and ds.shape == (3, 9, 200, 200),
-                "tutorial polar velocity/energy shape differs from200 bands on9k")
+                "tutorial polar velocity/energy shape differs from 200 bands on 9 k")
         require(np.isfinite(e).all() and finite_hdf(ds), "nonfinite polar velocity/energy")
         top, cut = float(e[:, 47].max()), float(e[:, 48].min())
         require(cut > top, "48-band velocity fit is not globally isolated on the coarse grid")

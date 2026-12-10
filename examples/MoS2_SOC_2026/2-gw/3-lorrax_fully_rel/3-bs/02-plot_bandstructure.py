@@ -14,7 +14,7 @@ plt.rcParams.update({'font.size': 9, 'axes.labelsize': 9,
                      'xtick.labelsize': 8, 'ytick.labelsize': 8,
                      'legend.fontsize': 8})
 
-# Path nodes in ht.in: Gamma (0), M (40), K (55), Gamma (105).  The 3 x 3 x 1 grid
+# Path nodes in lorrax.toml: Gamma (0), M (40), K (55), Gamma (105).  The 3 x 3 x 1 grid
 # points on the path are Gamma, (0, 1/3) on Gamma-M (2/3 of the way to M at (0, 1/2)),
 # and K = (1/3, 1/3).
 NODES = (0, 40, 55, 105)

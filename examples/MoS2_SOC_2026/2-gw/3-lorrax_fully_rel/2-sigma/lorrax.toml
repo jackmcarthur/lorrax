@@ -1,0 +1,31 @@
+[system]
+coulomb_truncation = "slab"
+kgrid = [3, 3, 1]
+
+[gw]
+calculation = "g0w0"
+frequency_dependence = "hl_ppm"
+number_bands = 200
+nval = 26                            # matches workshop band_index_min = 1 (in production GW, pick a frontier subset e.g. nval = 14)
+ncond = 22
+sigma_omega_range = [-65.0, 14.0]    # eV rel. midgap; covers Mo 4s semicore (-61.7 eV) through band 48 (+10.9 eV)
+broadening = 0.25                    # eV; in real-axis GW, (omega_max - omega_min) / broadening governs minimax node count and Sigma runtime
+band_extrapolation = false
+centroids_file = "centroids.txt"
+
+[bse]
+nval = 12                            # exported bsemat.h5 kernel window (read via 1-kernel/lorrax.toml symlink)
+ncond = 12
+
+[epsmat]
+mode = "export"
+source_restart = "."
+output_dir = "../1-epsilon"
+epsmat_ecut = 25.0
+q0_vector = [0.001, 0.0, 0.0]
+
+[expert]
+zeta_nband = 200
+ppm_invalid_mode = "static_limit"
+ppm_omega_p = 200.0
+mc_average_vcoul_body = false

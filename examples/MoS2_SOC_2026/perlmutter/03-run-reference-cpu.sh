@@ -9,36 +9,70 @@ module load cpu
 module load berkeleygw/4.0-gcc-12.3
 export OMP_NUM_THREADS=8
 module list >"$site_dir/bgw_cpu_modules.txt" 2>&1
-# Record the actual comparison policy without changing the workshop input.
-# BerkeleyGW4's omitted/-1 invalid_gpp_mode takes the same branch as3.
-python3 - "$tutorial_dir" <<'PYTHON'
+# Record the comparison policy without modifying the workshop input.
+# BerkeleyGW 4's omitted/-1 invalid_gpp_mode takes the same branch as 3.
+policy_python="${PYTHON:-}"
+if [[ -z $policy_python && -n ${LORRAX:-} && -x "$LORRAX/.venv/bin/python" ]]; then
+    policy_python="$LORRAX/.venv/bin/python"
+fi
+"${policy_python:-python3}" - "$tutorial_dir" <<'PYTHON'
 from pathlib import Path
 import hashlib
 import json
 import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
 
 root = Path(sys.argv[1])
 bgw = root / '2-gw/2-fully_rel/2-sigma/sigma.inp'
-native = root / '2-gw/3-lorrax_fully_rel/2-sigma/gw.in'
-def settings(path):
+native = root / '2-gw/3-lorrax_fully_rel/2-sigma/lorrax.toml'
+
+def bgw_settings(path):
     rows = {}
     for line in path.read_text().splitlines():
         line = line.split('#', 1)[0].split('!', 1)[0].replace('=', ' ').split()
         if len(line) >= 2:
             rows[line[0].lower()] = line[1]
     return rows
-reference, candidate = settings(bgw), settings(native)
+
+def load_toml(text):
+    if tomllib is not None:
+        return tomllib.loads(text)
+    # Minimal stdlib fallback for Python < 3.11 (flat [table] / key = val).
+    tables, section = {}, None
+    for raw in text.splitlines():
+        line = raw.split('#', 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            section = line[1:-1].strip()
+            tables.setdefault(section, {})
+        elif '=' in line and section is not None:
+            key, val = (part.strip() for part in line.split('=', 1))
+            tables[section][key] = val.strip().strip('"').strip("'")
+    return tables
+
+reference = bgw_settings(bgw)
+deck = load_toml(native.read_text())
 declared = int(reference.get('invalid_gpp_mode', '-1'))
 effective = 3 if declared == -1 else declared
-native_mode = candidate['ppm_invalid_mode'].lower()
+native_freq = str(deck.get('gw', {}).get('frequency_dependence', '')).lower()
+native_mode = str(deck.get('expert', {}).get('ppm_invalid_mode', 'static_limit')).lower()
 policy = {'static_limit': 3, 'infinity': 3, 'zero': 0, 'skip': 0, '2ry': 2}
-record = dict(bgw_version='4.0', bgw_frequency_dependence=int(reference.get('frequency_dependence', '1')),
-    bgw_invalid_gpp_mode_declared=declared, bgw_invalid_gpp_mode_effective=effective,
-    native_compute_mode=candidate['compute_mode'], native_ppm_invalid_mode=native_mode,
+record = dict(
+    bgw_version='4.0',
+    bgw_frequency_dependence=int(reference.get('frequency_dependence', '1')),
+    bgw_invalid_gpp_mode_declared=declared,
+    bgw_invalid_gpp_mode_effective=effective,
+    native_compute_mode=native_freq,
+    native_ppm_invalid_mode=native_mode,
     matching_invalid_policy=policy.get(native_mode) == effective,
     reference_adapter_modified_input=False,
     input_sha256={str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-                  for path in (bgw, native)})
+                  for path in (bgw, native)},
+)
 (root / 'perlmutter/bgw_sigma_policy.json').write_text(json.dumps(record, indent=2) + '\n')
 PYTHON
 # The upstream meanfield link script also replaces every NSCF schema with

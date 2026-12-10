@@ -1,0 +1,20 @@
+[system]
+coulomb_truncation = "slab"
+kgrid = [3, 3, 1]
+
+[gw]
+nval = 26
+ncond = 14
+centroids_file = "centroids.txt"
+
+# Leave [bands] eqp_corrections unset: 01-run_inteqp.run runs htransform twice,
+# once without --eqp-file (DFT bands) and once with --eqp-file eqp_co.dat (QP bands).
+[bands.kpath]
+coords = [
+  [0.0, 0.0, 0.0],
+  [0.0, 0.5, 0.0],
+  [0.333333333, 0.333333333, 0.0],
+  [0.0, 0.0, 0.0],
+]
+labels = ["G", "M", "K", "G"]
+counts = [40, 15, 50, 1]

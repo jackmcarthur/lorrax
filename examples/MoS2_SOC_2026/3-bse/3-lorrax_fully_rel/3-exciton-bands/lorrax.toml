@@ -1,0 +1,40 @@
+[system]
+coulomb_truncation = "slab"
+kgrid = [3, 3, 1]
+
+[gw]
+calculation = "g0w0"
+frequency_dependence = "hl_ppm"
+number_bands = 200
+nval = 26
+ncond = 22
+sigma_omega_range = [-65.0, 14.0]
+broadening = 0.25
+band_extrapolation = false
+centroids_file = "centroids.txt"
+
+[bse]
+nval = 6
+ncond = 8
+number_cond_bands_coarse = 22
+kgrid_fine = [18, 18, 1]
+eqp_corrections = "eqp_co.dat"
+dipole_file = "dipole.h5"
+number_eigenvalues = 128
+
+[bse.qpath]
+segments = [
+  { k = [0.0, 0.0, 0.0], n = 8, label = "G" },
+  { k = [0.003, 0.003, 0.0], n = 28 },
+  { k = [0.333333333333, 0.333333333333, 0.0], n = 1, label = "K" },
+]
+
+[expert]
+zeta_nband = 200
+ppm_invalid_mode = "static_limit"
+ppm_omega_p = 200.0
+mc_average_vcoul_body = false
+wfn_fi_q_chunk = 128
+solver = "davidson"
+davidson_tol_mev = 0.25
+solver_max_iter = 200

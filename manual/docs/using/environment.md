@@ -1,75 +1,66 @@
 # Environment variables
 
-`LORRAX_*` The few environment variables a user sets, and the developer switches.
+`LORRAX_*` User-facing runtime variables, machine profiles, and developer switches.
 {: .page-summary }
 
-The environment grants machine capability: where the native libraries are, which site profile applies, how much memory a collective may take, where the compile cache lives, and how strict a check is. Physics and routing are input keys, validated, echoed and recorded with the run; set an input key before reaching for a variable. What a run resolved is printed in the rank-0 startup report, since several variables are read once before the JAX backend starts.
+Environment variables control machine capability — library paths, site profiles, caches, collective chunking, and strictness. Physics and algorithmic choices belong in `lorrax.toml`, where they are validated and recorded with the run. Resolved environment values are echoed in the rank-0 startup report.
 {: .lead }
 
-A `bool` variable follows `runtime.env_flags.env_bool`: unset or blank gives the default; `1 true yes on` (any case) is on; `0 false no off` is off; any other value is off and announced once with `*** LORRAX SANITY`. Every other type is named in its entry, which says what a malformed value does. Defaults are read from the registry `docs/reference/env_vars.md` of the LORRAX tree and checked against the read sites; each entry carries its source line.
+Boolean variables follow `env_bool`: unset/blank uses the default; `1`/`true`/`yes`/`on` (any case) turns the option on; `0`/`false`/`no`/`off` turns it off; unrecognized tokens default to off with a `*** LORRAX SANITY` warning. For the complete CI-checked variable registry (including build/script internals), see [`docs/reference/env_vars.md`](https://github.com/jackmcarthur/lorrax/blob/main/docs/reference/env_vars.md).
 
-## Site and libraries {: #ffi }
+## Site, libraries, and caches {: #ffi }
 
-A sealed deployment (the Perlmutter module, a cloud bundle) needs none of these: the loader finds the bundle manifest beside its `lib/` directory. The legs of the native library are described on [Installation](installation.md#ffi).
+Sealed deployments (published modules or runtime images) configure library paths automatically. See [Installation](installation.md#ffi) for how the native FFI legs work.
 
 ### `LORRAX_SITE_PROFILE` {: .kw data-type="env · string" data-default="unset" }
-Names the site profile `config/<name>/site.toml`, ahead of `NERSC_HOST` and `LMOD_SYSTEM_NAME`.
+Selects `config/<name>/site.toml` ahead of `NERSC_HOST` and `LMOD_SYSTEM_NAME`.
 
-The profile sets the network transport of a multi-node CUDA step ([Installation](installation.md#perlmutter)). A name with no such file refuses at startup.
+Configures multi-node transport for both CUDA (NCCL, Perlmutter) and ROCm (RCCL, Frontier), plus site paths such as Frontier's `$SCRATCH` fallback. An unknown profile name stops at startup.
 {: .kw-details }
 
-### `LORRAX_FFI_SO` {: .kw data-type="env · path" data-default="in-tree build" }
-Path of the CUDA leg, `liblorrax_ffi.so`.
+### `LORRAX_FFI_SO`, `LORRAX_FFI_ROCM_SO`, `LORRAX_FFI_HOST_SO` {: .kw data-type="env · path" data-default="in-tree build" }
+Override paths to `liblorrax_ffi.so` (CUDA), `liblorrax_ffi_rocm.so` (ROCm), and `liblorrax_ffi_host.so` (host).
 
-Unset, `src/ffi/cpp/build/liblorrax_ffi.so`. Pinning a leg of a sealed bundle requires this and `LORRAX_FFI_HOST_SO` to name the exact pair of its manifest; a partial, mixed, wrong-hash or wrong-ABI selection refuses.
-{: .kw-details }
-
-### `LORRAX_FFI_HOST_SO` {: .kw data-type="env · path" data-default="in-tree build" }
-Path of the host leg, `liblorrax_ffi_host.so`.
-
-Unset, `src/ffi/cpp/build_host/liblorrax_ffi_host.so`. Same sealed-pair rule as `LORRAX_FFI_SO`.
-{: .kw-details }
-
-### `LORRAX_FFI_ROCM_SO` {: .kw data-type="env · path" data-default="in-tree build" }
-Path of the ROCm leg, `liblorrax_ffi_rocm.so`.
-
-Unset, `src/ffi/cpp/build_rocm/liblorrax_ffi_rocm.so`. It takes the place of `LORRAX_FFI_SO` on an AMD GPU, and a sealed bundle pairs it with `LORRAX_FFI_HOST_SO` under the same rule.
+Default to `src/ffi/cpp/{build,build_rocm,build_host}/liblorrax_ffi*.so`. On a sealed bundle, pinning either leg requires pinning the exact matching pair from its manifest; partial, mixed, or wrong-ABI overrides stop with an error.
 {: .kw-details }
 
 ### `LORRAX_FFTW3_SO` {: .kw data-type="env · path" data-default="unset" }
-File the host FFT engine is loaded from, tried before the built-in candidate list.
+Path to a CPU FFTW3-ABI shared library, tried before the built-in candidate list.
 
-A bad path is skipped silently; no engine at all refuses at the first host FFT, naming every candidate. Nothing at run time checks that the file is a CPU FFTW3.
+Invalid paths are skipped; if no candidate loads, the first host FFT stops with an error listing all candidates tried.
 {: .kw-details }
 
-### `ISDF_JAX_CACHE_DIR` {: .kw data-type="env · path" data-default="namespaced under $SCRATCH" }
-Location of JAX's persistent compile cache, which LORRAX arms with a namespace, a cross-rank compile agreement and a receipt.
+### `LORRAX_CACHE_ROOT` {: #lorrax_cache_root .kw data-type="env · path" data-default="SCRATCH/.cache/lorrax" }
+Root directory for all per-user LORRAX caches (JAX compile cache, NVRTC cubin store, self-check marker, `CUDA_CACHE_PATH`, and ROCm `comgr`/`rocfft` caches).
 
-Unset, `$SCRATCH/.cache/lorrax/jax_compile/<jax>_<ffi bundle>_<key schema>/np<P>`, pruned by rank 0. A non-empty value is the base directory (`np<P>` still appended, never pruned); blank turns the cache off.
+Overrides the default `$SCRATCH/.cache/lorrax` (or `${XDG_CACHE_HOME:-~/.cache}/lorrax` when `$SCRATCH` is unset or read-only). Point this to the fastest shared filesystem on compute nodes and rerun `lorrax-postinstall`.
+{: .kw-details }
+
+### `ISDF_JAX_CACHE_DIR` {: #isdf_jax_cache_dir .kw data-type="env · path" data-default="LORRAX_CACHE_ROOT/jax_compile/..." }
+Overrides the persistent JAX compilation cache directory.
+
+When unset, LORRAX namespaces under `$LORRAX_CACHE_ROOT/jax_compile/<jax>_<ffi bundle>_<key schema>/np<P>` with rank-0 pruning. A non-empty path is used as the base (`np<P>` appended, not pruned); a blank string disables the persistent cache.
 {: .kw-details }
 
 ## Memory {: #memory }
 
-Caps that depend on the machine's memory. None changes a result beyond round-off.
+Machine-dependent memory caps (never change physics beyond floating-point round-off).
 
 ### `LORRAX_COLLECTIVE_CHUNK_MB` {: .kw data-type="env · float MiB" data-default="128" }
-Upper bound on the payload of one emitted collective.
+Maximum payload of one collective operation (in MiB).
 
-Applies to the ζ-fit collectives, the distributed W Dyson build, the rank-0 gather of k-partitioned sweeps and the $V_\bq$ G-panel width. A malformed value uses the default; `≤ 0` is unbounded.
+Caps $\zeta$-fit collectives, distributed $W$ Dyson builds, rank-0 gathers of $\bk$-partitioned sweeps, and $V_\bq$ $\bG$-panels. Malformed values fall back to `128`; `<= 0` disables chunking.
 {: .kw-details }
 
 ### `LORRAX_PPM_FIT_ARENA_GIB` {: .kw data-type="env · float GiB" data-default="unset" }
-Caps the bytes the GN-PPM fit prices its q block against.
-
-Unset, the q block is the fixed tile. Below one q it warns and runs one q. Bit-exact at any block.
-{: .kw-details }
+Caps the byte budget used to size $\bq$-blocks in the GN-PPM fit (bit-exact at any block size; warns and runs one $\bq$ if smaller than one $\bq$).
 
 ## Wavefunction reads {: #io }
 
-### `LORRAX_WFN_BACKEND` {: .kw data-type="env · enum" data-default="unset (auto)" }
-Forces the transport that reads `WFN.h5`.
+### `LORRAX_WFN_BACKEND` {: .kw data-type="env · enum" data-default="auto" }
+Forces how `WFN.h5` is read: `eager` (per-rank `h5py`) or `phdf5` (collective FFI parallel HDF5).
 
-`eager` reads with h5py on each process; `phdf5` reads collectively through the FFI. `phdf5_host` refuses; any other value takes the automatic pick, which refuses at more than one process when no FFI library loads (`eager` is the way through).
+`phdf5_host` stops with an error; any other value uses automatic selection (which requires an FFI leg at $P > 1$, unless `eager` is set).
 {: .kw-details }
 
 `eager` `phdf5`
@@ -77,21 +68,16 @@ Forces the transport that reads `WFN.h5`.
 
 ## Checks {: #checks }
 
-Each sets how hard a check stops the run. Neither changes a number.
-
-### `LORRAX_SANITY` {: .kw data-type="env · enum" data-default="unset (warn)" }
-Stage-boundary invariant checks.
-
-Unset, they check and warn; `strict` refuses (CI and regression gates); `0` or `off` skips them. Does not govern the non-finite-result refusal.
-{: .kw-details }
+### `LORRAX_SANITY` {: .kw data-type="env · enum" data-default="warn" }
+Controls stage-boundary invariant checks: unset warns, `strict` stops with an error (CI/regression), `0`/`off` skips them. Does not disable non-finite output checks.
 
 `strict` `off`
 {: .kw-values }
 
-### `LORRAX_TRS_CHECK` {: .kw data-type="env · enum" data-default="1" }
-The two-component time-reversal measurement on the occupied states, run before any consumer uses time reversal.
+### `LORRAX_TRS_CHECK` {: #lorrax_trs_check .kw data-type="env · enum" data-default="1" }
+Two-component time-reversal measurement on occupied states before TRS-dependent stages run.
 
-`strict` also refuses a broken or inconclusive reference. `0 false off no` refuse: skipping the measurement would assert time reversal ([Required DFT inputs](inputs-from-dft.md#spinors)).
+`strict` stops on broken or inconclusive references. Setting `0`/`false`/`off`/`no` is disallowed because skipping the check would assume time reversal ([Required DFT inputs](inputs-from-dft.md#spinors)).
 {: .kw-details }
 
 `1` `strict`
@@ -99,64 +85,55 @@ The two-component time-reversal measurement on the occupied states, run before a
 
 ## Frontera job template {: #launch }
 
-Read by `config/frontera/templates/gw_dev.sbatch`, not by Python ([Quickstart](quickstart.md)).
+Read by `config/frontera/templates/gw_dev.sbatch` (not Python):
 
-### `LORRAX_ROOT` {: .kw data-type="env · path" data-default="none" }
-The LORRAX checkout. Required by the Frontera template; set by the Perlmutter module.
-
-### `LORRAX_RUN_DIR` {: .kw data-type="env · path" data-default="none" }
-The run directory holding the input file. Required by the Frontera template.
-
-### `LORRAX_INPUT` {: .kw data-type="env · path" data-default="gw.in" }
-The input file the Frontera template passes to `-i`.
+- **`LORRAX_ROOT`** *(required on Frontera; also set by the Perlmutter module)*: checkout path.
+- **`LORRAX_RUN_DIR`** *(required)*: working directory containing the input deck.
+- **`LORRAX_INPUT`** *(default `gw.in`)*: input filename passed to `-i` (accepts `lorrax.toml`).
 
 ## Developer variables {: #developer }
 
-For debugging, profiling and tuning a new machine; never set in a production run.
+For profiling, diagnostics, and porting only — leave unset in production.
 
-??? note "Developer variables"
+??? note "Developer and profiling variables"
 
     | Variable | Default | Effect |
     |---|---|---|
-    | `LORRAX_CHECKOUT` | unset | The checkout whose `src/` the launcher runs. A path without `src/runtime/__init__.py`, or a runtime imported from elsewhere, refuses. |
-    | `LORRAX_DEBUG_PRINT`{: #lorrax_debug_print } | `0` | The one verbosity switch, read by Python and the native layer: timing-section entry and exit, cache-miss explanations, memory probes, HDF5 inventories and timings, the per-rank slab-I/O timing logs, native-provider diagnostics, the cuSOLVERMp eigensolver phase profile, the ELPA pool report, the per-rank GPU binding of `select_gpu.sh`. |
-    | `LORRAX_STAGE_SYNC` | `0` | Restores every timing-only device wait, so each stage row of the timing table is its own device time. |
-    | `ISDF_JAX_PROFILE_DIR` | unset | Directory of `jax.profiler` traces of the timed sections. |
-    | `ISDF_JAX_PROFILE_SECTIONS` | every section | Comma list of substrings selecting the sections that open a trace. Name them above four processes: a trace live across a multi-node parallel-HDF5 write crashes rank 0. |
-    | `LORRAX_H5_JOURNAL` | `0` | Per-rank journal of every HDF5 open, close, read, write and attribute access, written before the call. `1 true yes on` or blank is on; `sync` also fsyncs each line; any other value refuses. |
-    | `LORRAX_REDUCTION_GUARD` | unset | `log` records and `raise` refuses unordered floating-point `psum`, `psum_scatter` and `pmean` over more than two ranks; any other value refuses at startup. |
-    | `LORRAX_CHECK_REPLICA` | `0` | Re-enables JAX's cross-process equality assertion when a host table is placed on devices, at the cost of an all-gather. |
-    | `LORRAX_ALLOW_NONFINITE_RESULT` | off | Writes a non-finite `kin_ion`, Σ, $E^{\mathrm{QP}}$ or `eqp` column with a warning instead of refusing, so the file lands for forensics. |
-    | `LORRAX_RANK_POLICY`{: #lorrax_rank_policy } | `refuse` | `warn` or `off` lets a ζ rank truncation that left the certified regime continue, to inspect it; any other value refuses. |
-    | `LORRAX_MKLBLAS_THREADS` | `auto` | BLAS team inside the GEMM handler (MKL only): `auto` is the ambient OpenMP maximum, `off` is 1, an integer pins it. |
-    | `LORRAX_FFT_FFI_THREADS` | `auto` | OpenMP team of the host FFT chunk loop; same grammar, integers 1–4096. |
-    | `LORRAX_PHDF5_STRIPE_COUNT` | clamp(P, 4, 128) | Lustre stripe count of new files, which is also the MPI-IO aggregator count; a non-integer or negative value refuses. |
-    | `LORRAX_PHDF5_STRIPE_SIZE_FS` | P/16 MiB, 1–4 | Lustre stripe size in `lfs setstripe -S` spelling (`4M`); an unknown suffix refuses. |
-    | `LORRAX_BANDS_GEMM_FFI` | `1` | On a CPU mesh the band contractions run through the vendor-BLAS batched-GEMM handler of the host leg, and a missing handler refuses at startup. `0` is an announced debug opt-out onto XLA's own dot lowering, which runs 1.6 to 1.9 times slower. An unrecognised value is announced and taken as the default. A GPU run ignores it, since XLA already calls cuBLAS there. |
-    | `LORRAX_KDFT_OUTER` | `measured` | On a ROCm mesh, `all` sends the BSE outer load and its fused decode to the kdft kernels wherever they fit, past the measured routing rule. The ROCm gate tests and benchmarks set it. Any value other than `measured` or `all` refuses. |
-    | `LORRAX_KDFT_KBOX_ARM` | unset (the rule) | `single`, `split`, `split2` or `split3` forces that arm of the ROCm k-box r-space kernel where it fits, for the gate tests and benchmarks. An arm that cannot hold the grid falls back to the rule, and any other value is the rule. |
-    | `LORRAX_GPU_DEVICE` | unset | Comma list of device ordinals, one per local rank, that `select_gpu.sh` uses ahead of `CUDA_VISIBLE_DEVICES` and the Slurm GPU lists. A launcher sets it to place several one-GPU steps on different devices of a node, which Slurm does not do. A list with no entry for some rank refuses. |
+    | `LORRAX_CHECKOUT` | unset | Forces a specific checkout as the source root; stops if the imported runtime comes from elsewhere. |
+    | <span id="lorrax_debug_print"></span>`LORRAX_DEBUG_PRINT` | `0` | Unified Python/C++ verbosity flag: timing-section entry/exit, persistent cache-miss logs (does **not** enable `JAX_EXPLAIN_CACHE_MISSES`), memory probes, HDF5/slab-I/O logs, cuSOLVERMp/ELPA profiles, and `select_gpu.sh` binding. |
+    | `LORRAX_STAGE_SYNC` | `0` | Inserts device barriers around timed stages so every `TIMING` row reflects device wall time. |
+    | `ISDF_JAX_PROFILE_DIR` / `ISDF_JAX_PROFILE_SECTIONS` | unset / all | Directory and substring filter for `jax.profiler` traces (always filter above $P = 4$ to avoid tracing across collective PHDF5 writes). |
+    | `LORRAX_MEMORY_RECEIPTS` / `STRICT` / `TRACE` | unset | Memory calibration (`calibrate`), unpriced-allocation checks (`1`), and per-section JSONL live-array traces (`<path>`). |
+    | `LORRAX_NMU2_BACKUP` | unset | `report` downgrades missing mesh-backup checks on $O(N_\mu^2)$ matrices to findings for memory audits. |
+    | `LORRAX_H5_JOURNAL` | `0` | Per-rank HDF5 call journal (`1`/`on`, or `sync` to fsync each line; other tokens stop with an error). |
+    | `LORRAX_REDUCTION_GUARD` | unset | `log` or `raise` on unannotated floating-point `psum`/`psum_scatter`/`pmean` over $> 2$ ranks. |
+    | `LORRAX_CHECK_REPLICA` | `0` | Re-enables cross-rank equality all-gather assertions when placing host tables on devices. |
+    | `LORRAX_ALLOW_NONFINITE_RESULT` | off | Warns instead of stopping when writing non-finite `kin_ion`, $\Sigma$, $E^{\mathrm{QP}}$, or `eqp` outputs. |
+    | <span id="lorrax_rank_policy"></span>`LORRAX_RANK_POLICY` | `refuse` | `warn` or `off` lets an out-of-regime $\zeta$ rank truncation continue for inspection. |
+    | `LORRAX_MKLBLAS_THREADS` / `LORRAX_FFT_FFI_THREADS` | `auto` | Thread counts for MKL GEMM and host FFT loops (`auto`, `off` = 1, or positive integer). |
+    | `LORRAX_PHDF5_STRIPE_COUNT` / `STRIPE_SIZE_FS` | `clamp(P,4,128)` / `1–4M` | Lustre stripe count (MPI-IO aggregators) and size (`lfs setstripe -S` syntax, e.g. `4M`). |
+    | `LORRAX_BANDS_GEMM_FFI` | `1` | On CPU meshes, `0` falls back from vendor-BLAS batched GEMM to XLA dots (1.6–1.9× slower; ignored on GPU). |
+    | `LORRAX_BSE_FACTORIZED_EXCHANGE` | auto (`> 2` GiB/rank) | `1`/`0` forces factorized vs hoisted TDA BSE exchange pair amplitudes. |
+    | `LORRAX_KDFT_OUTER` / `LORRAX_KDFT_KBOX_ARM` | `measured` / auto | ROCm BSE outer-kernel (`measured`/`all`) and k-box arm (`single`/`split`/`split2`/`split3`) benchmark overrides. |
+    | `LORRAX_GPU_DEVICE` | unset | Explicit comma-separated device ordinals per local rank for `select_gpu.sh`. |
 
 ## Variables of other software {: #external }
 
-LORRAX reads or sets these; the vendor's documentation owns their meaning.
-
 | Variable | LORRAX's handling |
 |---|---|
-| `JAX_PLATFORMS` | Set to `<gpu>,cpu` unless exported, with `<gpu>` the installed plugin's platform (`cuda` or `rocm`); set to `cpu` by a CPU-only entry point. Also selects the FFI leg. |
-| `JAX_ENABLE_X64` | Set to `1` unless exported, and pushed onto a JAX imported earlier. A resolved off refuses. |
-| `CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` | The first one set gives the local device ids; an empty one masks that vendor's GPUs. `select_gpu.sh` sets `CUDA_VISIBLE_DEVICES` per rank. |
-| `XLA_PYTHON_CLIENT_ALLOCATOR`, `XLA_PYTHON_CLIENT_PREALLOCATE`, `XLA_CLIENT_MEM_FRACTION` | On a GPU run where neither of the first two is exported, LORRAX sets the leg's allocator (CUDA: `cuda_async`), preallocation and its pool fraction. Exporting either makes the caller own the pool; inconsistent combinations and both fraction spellings at once refuse. |
-| `XLA_FLAGS` | `rematerialization` is added to `--xla_disable_hlo_passes`; on an NVIDIA GPU, `--xla_gpu_autotune_level=0` and `--xla_gpu_enable_triton_gemm=false` are appended unless present (on AMD, the autotune flag and `--xla_gpu_disable_async_collectives=ALLCOLLECTIVES`). A caller's value wins flag by flag. |
-| `JAX_COORDINATOR_ADDRESS` | Overrides the coordinator. Otherwise, in a Slurm step, the first host of `SLURM_STEP_NODELIST` on a port derived from `SLURM_JOB_ID` and `SLURM_STEP_ID`; with neither, startup refuses. |
-| `JAX_PROCESS_COUNT`, `SLURM_NTASKS` and the MPI equivalents | Process count, first set wins. A count of 1 while any of them says more refuses (`GATE split_launch`). |
-| `JAX_CPU_COLLECTIVES_IMPLEMENTATION` | A multi-process CPU run requires `mpi`; any other value refuses. |
-| `JAX_COMPILATION_CACHE_MAX_SIZE` | `0` turns the persistent cache off; a positive cap refuses at more than one process. |
-| `NCCL_NET`, `NCCL_NET_PLUGIN` | Either one, even empty, keeps the caller's transport; `NCCL_NET=Socket` refuses on a multi-node profiled CUDA step. Otherwise the site profile sets them and the other NCCL and libfabric `FI_*` variables it names (Perlmutter: `FI_CXI_*` and `FI_MR_CACHE_MONITOR = kdreg2`). |
-| `SLURM_NETWORK` | Must contain the profile's step network (`no_vni` on Perlmutter) on a multi-node CUDA step, or startup refuses. |
-| `NERSC_HOST`, `LMOD_SYSTEM_NAME` | Select `config/<name>/site.toml` when that file exists, after `LORRAX_SITE_PROFILE`. |
-| `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` | Printed in the startup report with an oversubscription warning; never set. |
-| `HDF5_USE_FILE_LOCKING` | Set to `BEST_EFFORT` unless exported; NERSC's task prolog exports `FALSE`. |
-| `MPICH_GPU_SUPPORT_ENABLED` | Must be `0`: neither FFI leg links Cray's GTL. Set by `config/perlmutter/gpu_env.sh` and the module, never by Python. |
-| `SCRATCH` | Base of the compile cache; `~` when unset. |
-
+| `JAX_PLATFORMS` | Defaults to `<gpu>,cpu` (`cuda` or `rocm`) unless exported; also selects the FFI leg. |
+| `JAX_ENABLE_X64` | Forced to `1`; resolving to off stops with an error (FP64 is mandatory). |
+| `CUDA_VISIBLE_DEVICES`, `ROCR_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES` | First set variable defines local devices; `select_gpu.sh` sets `CUDA_VISIBLE_DEVICES` per rank. |
+| `XLA_PYTHON_CLIENT_ALLOCATOR`, `XLA_PYTHON_CLIENT_PREALLOCATE`, `XLA_CLIENT_MEM_FRACTION` | If neither of the first two is exported, LORRAX sets the leg's allocator (**CUDA:** `cuda_async`; **ROCm:** `bfc`), preallocation on, and the leg's `pool_fraction` (~0.876 on MI250X). Exporting either transfers pool control to the caller; invalid combinations stop with an error. |
+| `XLA_FLAGS` | Always merges `rematerialization` into `--xla_disable_hlo_passes`. Appends `--xla_gpu_autotune_level=0` and `--xla_gpu_enable_triton_gemm=false` on CUDA; appends `--xla_gpu_autotune_level=0`, `--xla_gpu_disable_async_collectives=ALLCOLLECTIVES`, and `--xla_gpu_enable_nccl_comm_splitting=false` on ROCm (which also defaults `HSA_NO_SCRATCH_RECLAIM=1`). Caller flags win flag by flag. |
+| `JAX_COORDINATOR_ADDRESS` | Overrides the coordinator (defaults to the first host in `SLURM_STEP_NODELIST` on a job/step-derived port). |
+| `JAX_PROCESS_COUNT`, `SLURM_NTASKS`, MPI size vars | First set determines process count; disagreeing multi-rank launch counts stop with an error. |
+| `JAX_CPU_COLLECTIVES_IMPLEMENTATION` | Must be `mpi` for multi-process CPU runs. |
+| `JAX_COMPILATION_CACHE_MAX_SIZE` | `0` disables the persistent cache; positive LRU caps are disallowed at $P > 1$. |
+| `NCCL_NET`, `NCCL_NET_PLUGIN` | Exporting either keeps the caller's transport (`NCCL_NET=Socket` is blocked on profiled multi-node runs). Otherwise `site.toml` configures OFI (`AWS Libfabric`, `FI_CXI_*`, `FI_MR_CACHE_MONITOR=kdreg2`) for both CUDA/NCCL and ROCm/RCCL. |
+| `SLURM_NETWORK` | Multi-node Perlmutter CUDA steps require `no_vni` before `srun`. |
+| `NERSC_HOST`, `LMOD_SYSTEM_NAME` | Auto-select `config/<name>/site.toml` after `LORRAX_SITE_PROFILE`. |
+| `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS` | Reported with oversubscription warnings, never set by Python (`select_gpu.sh` sets defaults unless exported; Python sets `OPENBLAS_THREAD_TIMEOUT=1` at import). |
+| `HDF5_USE_FILE_LOCKING` | Defaults to `BEST_EFFORT` unless exported (Perlmutter task prolog sets `FALSE`). |
+| `MPICH_GPU_SUPPORT_ENABLED` | Must be `0` on Perlmutter (set by `gpu_env.sh` and the module, not Python). |
+| `SCRATCH` | Default base for caches when `LORRAX_CACHE_ROOT` is unset (auto-populated from `$MEMBERWORK/$SLURM_JOB_ACCOUNT` on Frontier; falls back to `${XDG_CACHE_HOME:-~/.cache}/lorrax`). |
