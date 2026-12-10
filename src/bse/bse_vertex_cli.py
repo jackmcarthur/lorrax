@@ -94,87 +94,119 @@ def _eig_ev(H_ry) -> list[float]:
 
 
 def _analyze_mode_b_sigma(sigma_mnk_path: str) -> dict:
-    """Compare Mode-A (0.5*(Sig(Em)+Sig(En))) vs Mode-B (Sig(min(Em,En))) on sigma_mnk.h5."""
+    """Compare Mode-A (0.5*(Sig(Em)+Sig(En))) vs Mode-B (Sig(min(Em,En))) and extract Z_{nk}."""
     import h5py
     import numpy as np
     from distrib_la import eigh_local
 
     with h5py.File(sigma_mnk_path, "r") as f:
         keys = list(f.keys())
-        out = {"path": os.path.abspath(sigma_mnk_path), "keys": keys}
-        # Inspect available frequency-resolved Sigma_c datasets
-        if "sigma_c_ev" not in f or "omega_ev" not in f:
-            out["status"] = "no_omega_cube"
-            return out
-        om_ev = np.asarray(f["omega_ev"][:], dtype=np.float64)
-        sc = np.asarray(f["sigma_c_ev"][:])
-        sx = np.asarray(f["sigma_x_ev"][:]) if "sigma_x_ev" in f else None
-        h0 = None
-        for hk in ("h_kin_ion_ev", "h0_ev", "h_bare_ev"):
-            if hk in f:
-                h0 = np.asarray(f[hk][:])
-                break
-        vh = np.asarray(f["v_hartree_ev"][:]) if "v_hartree_ev" in f else None
-        e_ref = None
-        for ek in ("e_dft_ev", "e_eval_ev", "e_qp_ev"):
-            if ek in f:
-                e_ref = np.asarray(f[ek][:], dtype=np.float64)
-                break
-        out["sigma_c_shape"] = list(sc.shape)
-        out["omega_shape"] = list(om_ev.shape)
-        if sc.ndim != 4 or e_ref is None:
-            out["status"] = "unexpected_layout"
-            return out
-        # Expected shape (nk, nw, nb, nb) or (nk, nb, nb, nw)
-        nk, nb = int(e_ref.shape[0]), int(e_ref.shape[1])
-        if sc.shape == (nk, om_ev.size, nb, nb):
-            sc_kn = np.transpose(sc, (0, 2, 3, 1))
-        elif sc.shape == (nk, nb, nb, om_ev.size):
-            sc_kn = sc
-        else:
-            out["status"] = f"shape_mismatch_{sc.shape}"
-            return out
-        # Interpolate real part of Sigma_c(w) at E_m (column-wise) for Mode A and Mode B
-        sig_a = np.zeros((nk, nb, nb), dtype=np.complex128)
-        sig_b = np.zeros((nk, nb, nb), dtype=np.complex128)
-        for k in range(nk):
-            ek = e_ref[k]
-            # Evaluate Sigma_c(E_m) for each band m via linear interp along relative/abs om_ev
-            s_at_m = np.zeros((nb, nb, nb), dtype=np.complex128)
-            for m in range(nb):
-                # Clamp to omega grid
-                w = float(np.clip(ek[m], om_ev[0], om_ev[-1]))
-                j = int(np.clip(np.searchsorted(om_ev, w) - 1, 0, om_ev.size - 2))
-                t = (w - om_ev[j]) / max(1e-12, om_ev[j + 1] - om_ev[j])
-                s_at_m[m] = (1.0 - t) * sc_kn[k, :, :, j] + t * sc_kn[k, :, :, j + 1]
-            for m in range(nb):
-                for n in range(nb):
-                    sm = s_at_m[m, m, n]
-                    sn = s_at_m[n, m, n]
-                    sig_a[k, m, n] = 0.5 * (sm + sn)
-                    sig_b[k, m, n] = sm if ek[m] <= ek[n] else sn
-            sig_a[k] = 0.5 * (sig_a[k] + sig_a[k].conj().T)
-            sig_b[k] = 0.5 * (sig_b[k] + sig_b[k].conj().T)
-        diff_ab = sig_b - sig_a
-        out["max_abs_diff_sig_b_minus_a_ev"] = float(np.max(np.abs(diff_ab)))
-        out["rms_diff_sig_b_minus_a_ev"] = float(np.sqrt(np.mean(np.abs(diff_ab) ** 2)))
-        if h0 is not None and sx is not None:
-            base = h0 + sx + (vh if vh is not None else 0.0)
-            ev_a = np.zeros((nk, nb), dtype=np.float64)
-            ev_b = np.zeros((nk, nb), dtype=np.float64)
-            for k in range(nk):
-                ha = base[k] + sig_a[k]
-                hb = base[k] + sig_b[k]
-                ev_a[k], _ = eigh_local(0.5 * (ha + ha.conj().T))
-                ev_b[k], _ = eigh_local(0.5 * (hb + hb.conj().T))
-            out["max_abs_eig_diff_ev"] = float(np.max(np.abs(ev_b - ev_a)))
-            if nb > 52:
-                out["vbm_diff_ev"] = float(ev_b[:, 47].max() - ev_a[:, 47].max())
-                out["cbm_diff_ev"] = float(ev_b[:, 48].min() - ev_a[:, 48].min())
-                out["gap_mode_a_ev"] = float(ev_a[:, 48].min() - ev_a[:, 47].max())
-                out["gap_mode_b_ev"] = float(ev_b[:, 48].min() - ev_b[:, 47].max())
-        out["status"] = "ok"
+        out: dict = {"path": os.path.abspath(sigma_mnk_path), "keys": keys}
+        if "sigma_c_onshell_dsigma_kn" in f:
+            ds = np.asarray(f["sigma_c_onshell_dsigma_kn"][:])
+            z_raw = 1.0 / (1.0 - np.real(ds))
+            z_clip = np.clip(z_raw, 0.1, 1.0)
+            out["z_summary"] = {
+                "shape": list(z_raw.shape),
+                "min": float(np.min(z_raw)),
+                "max": float(np.max(z_raw)),
+                "mean_all": float(np.mean(z_clip)),
+            }
+            if z_raw.shape[1] >= 52:
+                out["z_summary"]["mean_o2p_20_32"] = float(np.mean(z_clip[:, 20:32]))
+                out["z_summary"]["mean_ni3d_occ_32_48"] = float(np.mean(z_clip[:, 32:48]))
+                out["z_summary"]["mean_ni_eg_emp_48_52"] = float(np.mean(z_clip[:, 48:52]))
+                out["z_summary"]["z_prod_d_t2g_eg"] = float(
+                    np.mean(z_clip[:, 32:48]) * np.mean(z_clip[:, 48:52])
+                )
+
+        # Path 1: LORRAX canonical on-shell pair cube sigma_c_kij_ev (2, nk, nb, nb)
+        if "sigma_c_kij_ev" in f and "sigma_eval_rel_ev" in f:
+            sc_pair = np.asarray(f["sigma_c_kij_ev"][:])
+            e_ref = np.asarray(f["sigma_eval_rel_ev"][:], dtype=np.float64)
+            if sc_pair.ndim == 4 and sc_pair.shape[0] == 2:
+                nk, nb = int(e_ref.shape[0]), int(e_ref.shape[1])
+                s0 = sc_pair[0]  # Sigma_c(E_m)
+                s1 = sc_pair[1]  # Sigma_c(E_n)
+                sig_a = 0.5 * (s0 + s1)
+                sig_a = 0.5 * (sig_a + np.conj(np.swapaxes(sig_a, -1, -2)))
+                em_le_en = e_ref[:, :, None] <= e_ref[:, None, :]
+                sig_b = np.where(em_le_en, s0, s1)
+                sig_b = 0.5 * (sig_b + np.conj(np.swapaxes(sig_b, -1, -2)))
+                diff_ab = sig_b - sig_a
+                out["status"] = "ok_onshell_pair"
+                out["max_abs_diff_sig_b_minus_a_ev"] = float(np.max(np.abs(diff_ab)))
+                out["rms_diff_sig_b_minus_a_ev"] = float(np.sqrt(np.mean(np.abs(diff_ab) ** 2)))
+                if nb >= 52:
+                    dd = diff_ab[:, 20:52, 20:52]
+                    out["dd_pd_max_abs_diff_ev"] = float(np.max(np.abs(dd)))
+                    out["dd_pd_rms_diff_ev"] = float(np.sqrt(np.mean(np.abs(dd) ** 2)))
+                if "sigma_total_kij_ev" in f:
+                    st_pair = np.asarray(f["sigma_total_kij_ev"][:])
+                    if st_pair.shape == sc_pair.shape:
+                        ha = 0.5 * (st_pair[0] + st_pair[1])
+                        ha = 0.5 * (ha + np.conj(np.swapaxes(ha, -1, -2)))
+                        hb = ha + diff_ab
+                        hb = 0.5 * (hb + np.conj(np.swapaxes(hb, -1, -2)))
+                        ev_a = np.zeros((nk, nb), dtype=np.float64)
+                        ev_b = np.zeros((nk, nb), dtype=np.float64)
+                        for k in range(nk):
+                            ev_a[k], _ = eigh_local(ha[k])
+                            ev_b[k], _ = eigh_local(hb[k])
+                        out["max_abs_sigma_tot_eig_diff_ev"] = float(np.max(np.abs(ev_b - ev_a)))
+                        if nb >= 52:
+                            out["dd_pd_eig_rms_diff_ev"] = float(
+                                np.sqrt(np.mean((ev_b[:, 20:52] - ev_a[:, 20:52]) ** 2))
+                            )
+                return out
+
+        out["status"] = "no_pair_or_omega_cube"
         return out
+
+
+def _load_qp_z_factors(
+    sigma_mnk_path: str,
+    qp_rot_path: str | None,
+    nk_full: int,
+    n_occ: int,
+    nv_log: int,
+    nc_log: int,
+):
+    """Load quasiparticle renormalization factors ``(Z_c, Z_v)`` on full BZ in BSE band order."""
+    import h5py
+    import numpy as np
+
+    with h5py.File(sigma_mnk_path, "r") as f:
+        if "sigma_c_onshell_dsigma_kn" not in f:
+            return None, None
+        ds = np.asarray(f["sigma_c_onshell_dsigma_kn"][:])
+        z_stored = np.clip(1.0 / (1.0 - np.real(ds)), 0.15, 1.0).astype(np.float64)
+        irr = np.asarray(f["irr_idx_k"][:], dtype=np.int64) if "irr_idx_k" in f else None
+    if z_stored.shape[0] == nk_full:
+        z_full = z_stored
+    elif irr is not None and irr.size == nk_full:
+        z_full = z_stored[irr]
+    else:
+        return None, None
+
+    # Transform diagonal Z_dft into QP eigenbasis if qp_rotations is available: Z_n = sum_m |U_mn|^2 Z_m
+    if qp_rot_path and os.path.isfile(qp_rot_path):
+        with h5py.File(qp_rot_path, "r") as fr:
+            U = np.asarray(fr["U_mnk"][:] if "U_mnk" in fr else fr["U"][:], dtype=np.complex128)
+            irr_r = np.asarray(fr["irr_idx_k"][:], dtype=np.int64) if "irr_idx_k" in fr else None
+            if U.shape[0] != nk_full and irr_r is not None and irr_r.size == nk_full:
+                U = U[irr_r]
+        if U.shape[0] == nk_full and U.shape[1] == z_full.shape[1]:
+            z_full = np.einsum("kmn,km->kn", np.abs(U) ** 2, z_full, optimize=True)
+            z_full = np.clip(z_full, 0.15, 1.0)
+
+    v0 = n_occ - nv_log
+    c1 = n_occ + nc_log
+    if v0 < 0 or c1 > z_full.shape[1]:
+        return None, None
+    z_v = np.ascontiguousarray(z_full[:, v0:n_occ], dtype=np.float64)
+    z_c = np.ascontiguousarray(z_full[:, n_occ:c1], dtype=np.float64)
+    return z_c, z_v
 
 
 def _compute_state_characters(X_sub_host, rhs_npz: dict) -> list[dict]:
@@ -432,6 +464,92 @@ def main(argv=None) -> int:
         _say(f"  Dyn direct pert (eV): {[round(float(x)*RYD_TO_EV, 4) for x in nl_dyn['evals_pert_ry'][:8]]}")
         _say(f"  Dyn direct SC   (eV): {[round(float(x)*RYD_TO_EV, 4) for x in nl_dyn['evals_sc_ry'][:8]]}")
 
+        # --- 3b. Marini-Del Sole (2003) / Strinati Z-renormalized dynamical BSE ---
+        if args.sigma_mnk and os.path.isfile(args.sigma_mnk):
+            t0_z = time.time()
+            z_c_h, z_v_h = _load_qp_z_factors(
+                args.sigma_mnk, qp_rot, nk, int(n_occ or nv_log), nv_log, nc_log
+            )
+            if z_c_h is not None and z_v_h is not None:
+                _say("Stage 3b: Marini-Del Sole Z-renormalized dynamical BSE (G+W cancellation)")
+                from bse.bse_dynamical import _subspace_gram_program
+
+                gram_fn = _subspace_gram_program(mesh_xy)
+                z_pair_pad = np.ones((1, nc_pad, nv_pad, nk), dtype=np.float64)
+                z_pair_pad[0, :nc_log, :nv_log, :] = np.sqrt(
+                    z_c_h.T[:, None, :] * z_v_h.T[None, :, :]
+                )
+                z_sqrt_d = device_put_process_local(z_pair_pad, sh.X)
+                X_Z = X_sub * z_sqrt_d
+
+                # Exact full-space K_stat expectation on X_sub and X_Z via TDA matvec
+                data_z = dict(data)
+                data_z["W_q"] = W_q_saved * 1.0
+                _pair_z, mv_args_z = _full_matvec_and_args(data_z, mesh_xy, sh, include_W=True)
+                tda_mv_z = build_bse_stack_matvec(
+                    mesh_xy, nkx, nky, nkz, kernel="bse",
+                    exchange_channel=data.get("exchange_channel", "singlet"),
+                )
+                ec_z = np.asarray(gather_to_host(jnp.asarray(mv_args_z[4])), dtype=np.float64)
+                ev_z = np.asarray(gather_to_host(jnp.asarray(mv_args_z[5])), dtype=np.float64)
+                D_z_np = np.zeros((1, nc_pad, nv_pad, nk), dtype=np.float64)
+                D_z_np[0, :nc_log, :nv_log, :] = (
+                    ec_z.T[:nc_log, None, :] - ev_z.T[None, :nv_log, :]
+                )
+                D_z_d = device_put_process_local(D_z_np, sh.X)
+                D_sub = np.asarray(gather_to_host(gram_fn(X_sub, D_z_d * X_sub)), dtype=np.complex128)
+                D_sub = 0.5 * (D_sub + D_sub.conj().T)
+                K_stat_0 = H0_sub - D_sub
+
+                HX_Z = tda_mv_z(X_Z, *mv_args_z)
+                DX_Z = D_z_d * X_Z
+                K_stat_Z = np.asarray(gather_to_host(gram_fn(X_Z, HX_Z - DX_Z)), dtype=np.complex128)
+                K_stat_Z = 0.5 * (K_stat_Z + K_stat_Z.conj().T)
+                dH_Z = K_stat_Z - K_stat_0
+                HX_Z.delete()
+                DX_Z.delete()
+
+                # Z-weighted dynamical W shift: <X_Z | dK_dyn^W(Omega) | X_Z>
+                dyn_z = dynamical_direct_subspace_rr(
+                    X_Z, pole_model, data, mesh_xy, n_tau=int(args.n_tau_dyn)
+                )
+                nl_mds_exact = solve_nonlinear_subspace(
+                    H0_sub, lambda om, _dz=dH_Z, _dw=dyn_z["eval_delta_h"]: _dz + _dw(om)
+                )
+                nl_mds_1st = solve_nonlinear_subspace(
+                    H0_sub, lambda om, _dz=dH_Z, _dw=dyn_res["eval_delta_h"]: _dz + _dw(om)
+                )
+                z_eff_diag = np.real(np.diag(np.asarray(gather_to_host(gram_fn(X_Z, X_Z)))))
+                d_exp_ev = np.real(np.diag(D_sub)) * RYD_TO_EV
+                eb_stat_ev = d_exp_ev - evals_tda_ev[:m_sub]
+                dz_diag_ev = np.real(np.diag(dH_Z)) * RYD_TO_EV
+                dw_z_diag_ev = [
+                    float(np.real(dyn_z["eval_delta_h"](float(evals_tda_ry[s]))[s, s])) * RYD_TO_EV
+                    for s in range(m_sub)
+                ]
+                vertex_deltas_ry["dyn_mds_exact"] = dH_Z + dyn_z["eval_delta_h"](om_rep)
+                vertex_deltas_ry["dyn_mds_1st"] = dH_Z + dh_dyn_rep
+                results["dynamical_mds_z"] = {
+                    "z_c_z_v_mean_per_state": [float(x) for x in z_eff_diag],
+                    "D_qp_expect_ev": [float(x) for x in d_exp_ev],
+                    "E_bind_stat_ev": [float(x) for x in eb_stat_ev],
+                    "dH_Z_stat_diag_ev": [float(x) for x in dz_diag_ev],
+                    "dH_dyn_W_Z_diag_ev": dw_z_diag_ev,
+                    "evals_mds_exact_pert_ev": [float(x) * RYD_TO_EV for x in nl_mds_exact["evals_pert_ry"]],
+                    "evals_mds_exact_sc_ev": [float(x) * RYD_TO_EV for x in nl_mds_exact["evals_sc_ry"]],
+                    "evals_mds_1st_pert_ev": [float(x) * RYD_TO_EV for x in nl_mds_1st["evals_pert_ry"]],
+                    "evals_mds_1st_sc_ev": [float(x) * RYD_TO_EV for x in nl_mds_1st["evals_sc_ry"]],
+                    "wall_s": time.time() - t0_z,
+                }
+                _say(f"  MDS <Z_c Z_v>[:8]:        {[round(float(x), 3) for x in z_eff_diag[:8]]}")
+                _say(f"  MDS dH_Z (stat) (eV)[:8]: {[round(float(x), 3) for x in dz_diag_ev[:8]]}")
+                _say(f"  MDS dH_W_Z (eV)[:8]:      {[round(float(x), 3) for x in dw_z_diag_ev[:8]]}")
+                _say(f"  MDS exact pert (eV)[:8]:  {[round(float(x)*RYD_TO_EV, 4) for x in nl_mds_exact['evals_pert_ry'][:8]]}")
+                _say(f"  MDS 1st   pert (eV)[:8]:  {[round(float(x)*RYD_TO_EV, 4) for x in nl_mds_1st['evals_pert_ry'][:8]]}")
+                X_Z.delete()
+                z_sqrt_d.delete()
+                D_z_d.delete()
+
     # --- 4. Omitted GW vertex K_dW ---
     kdw_best_eval = None
     kdw_inu_mat = None
@@ -533,16 +651,18 @@ def main(argv=None) -> int:
                 t0 = time.time()
                 label = f"{nv_a}x{nc_a}_{variant}"
                 _say(f"Stage 5: Phi-derivable SOSEX ({label}, Omega={om_rep * RYD_TO_EV:.3f} eV)")
+                occ_sel = np.arange(max(0, nv_log - int(nv_a)), nv_log, dtype=np.int32)
+                emp_sel = np.arange(0, min(nc_log, int(nc_a)), dtype=np.int32)
                 sx = sosex_sigma_and_kernel_subspace(
                     X_sub,
                     data,
                     mesh_xy,
-                    nv_active=int(nv_a),
-                    nc_active=int(nc_a),
+                    W_a_q_5d=W_q_saved,
+                    W_b_q_5d=V_q_saved if variant == "sym_v_W0" else None,
+                    symmetrize_ab=(variant == "sym_v_W0"),
+                    occ_idx=occ_sel,
+                    emp_idx=emp_sel,
                     omega_ry=om_rep,
-                    W1_q_5d=W_q_saved,
-                    W2_q_5d=V_q_saved if variant == "sym_v_W0" else None,
-                    symmetrize_w1_w2=(variant == "sym_v_W0"),
                 )
                 entry = {
                     "nv_active": int(len(sx["occ_idx"])),
