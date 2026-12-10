@@ -391,22 +391,22 @@ def main(argv=None) -> int:
         _say("Stage 2: Screening sensitivity & 6-window pole decomposition")
         pw = screening_sensitivity_and_pole_windows(X_sub, pole_model, data, mesh_xy)
         results["pole_windows"] = {
-            "d_omega_d_lambda_ev": [float(x) for x in pw["d_omega_d_lambda_ev"]],
-            "total_wc_diag_ev": [float(x) for x in pw["total_wc_diag_ev"]],
-            "sum_rule_rel_err": float(pw["sum_rule_rel_err"]),
+            "d_omega_d_lambda_ev": [float(x) for x in pw["total_wc0_diag_ev"]],
+            "total_wc0_diag_ev": [float(x) for x in pw["total_wc0_diag_ev"]],
+            "sum_rule_max_err_ev": float(pw["sum_rule_max_err_ry"]) * RYD_TO_EV,
             "windows": [
                 {
                     "lo_ev": float(w["lo_ev"]),
                     "hi_ev": None if not np.isfinite(w["hi_ev"]) else float(w["hi_ev"]),
                     "diag_ev": [float(x) for x in w["diag_ev"]],
-                    "n_poles_active": int(w["n_poles_active"]),
+                    "n_poles": int(w["n_poles"]),
                 }
                 for w in pw["windows"]
             ],
             "wall_s": time.time() - t0,
         }
-        _say(f"  Pole sum-rule rel err: {pw['sum_rule_rel_err']:.2e}; "
-             f"dOmega/dlambda (eV)[:6]: {[round(float(x), 3) for x in pw['d_omega_d_lambda_ev'][:6]]}")
+        _say(f"  Pole sum-rule max err: {pw['sum_rule_max_err_ry'] * RYD_TO_EV:.2e} eV; "
+             f"dOmega/dlambda (eV)[:6]: {[round(float(x), 3) for x in pw['total_wc0_diag_ev'][:6]]}")
 
         t0 = time.time()
         _say(f"Stage 3: Dynamical direct BSE Delta H_dyn^W(Omega) (n_tau={args.n_tau_dyn})")
@@ -545,29 +545,30 @@ def main(argv=None) -> int:
                     symmetrize_w1_w2=(variant == "sym_v_W0"),
                 )
                 entry = {
-                    "nv_active": int(sx["nv_active"]),
-                    "nc_active": int(sx["nc_active"]),
+                    "nv_active": int(len(sx["occ_idx"])),
+                    "nc_active": int(len(sx["emp_idx"])),
+                    "active_weight_per_state": [float(x) for x in sx["active_weight_per_state"]],
                     "omega_ry": float(om_rep),
-                    "H_sig_2p2h_diag_ev": [float(np.real(sx["H_sig_2p2h"][s, s])) * RYD_TO_EV for s in range(m_sub)],
-                    "H_sig_dyson_diag_ev": [float(np.real(sx["H_sig_dyson"][s, s])) * RYD_TO_EV for s in range(m_sub)],
-                    "K_pp_diag_ev": [float(np.real(sx["K_pp_dir"][s, s])) * RYD_TO_EV for s in range(m_sub)],
-                    "K_hh_diag_ev": [float(np.real(sx["K_hh_dir"][s, s])) * RYD_TO_EV for s in range(m_sub)],
-                    "K_ph_diag_ev": [float(np.real(sx["K_ph_2x"][s, s])) * RYD_TO_EV for s in range(m_sub)],
-                    "H_sosex_2p2h_diag_ev": [float(np.real(sx["H_sosex_2p2h"][s, s])) * RYD_TO_EV for s in range(m_sub)],
-                    "H_sosex_dyson_diag_ev": [float(np.real(sx["H_sosex_dyson"][s, s])) * RYD_TO_EV for s in range(m_sub)],
-                    "evals_stat_plus_sosex_2p2h_ev": _eig_ev(H0_sub + sx["H_sosex_2p2h"]),
-                    "evals_stat_plus_sosex_dyson_ev": _eig_ev(H0_sub + sx["H_sosex_dyson"]),
+                    "H_sig_2p2h_diag_ev": [float(np.real(sx["dH_sig_2p2h_ry"][s, s])) * RYD_TO_EV for s in range(m_sub)],
+                    "H_sig_dyson_diag_ev": [float(np.real(sx["dH_sig_dyson_ry"][s, s])) * RYD_TO_EV for s in range(m_sub)],
+                    "K_pp_diag_ev": [float(np.real(sx["K_pp_dir_ry"][s, s])) * RYD_TO_EV for s in range(m_sub)],
+                    "K_hh_diag_ev": [float(np.real(sx["K_hh_dir_ry"][s, s])) * RYD_TO_EV for s in range(m_sub)],
+                    "K_ph_diag_ev": [float(np.real(sx["K_ph_2x_ry"][s, s])) * RYD_TO_EV for s in range(m_sub)],
+                    "H_sosex_2p2h_diag_ev": [float(np.real(sx["dH_sosex_2p2h_total_ry"][s, s])) * RYD_TO_EV for s in range(m_sub)],
+                    "H_sosex_dyson_diag_ev": [float(np.real(sx["dH_sosex_dyson_total_ry"][s, s])) * RYD_TO_EV for s in range(m_sub)],
+                    "evals_stat_plus_sosex_2p2h_ev": _eig_ev(H0_sub + sx["dH_sosex_2p2h_total_ry"]),
+                    "evals_stat_plus_sosex_dyson_ev": _eig_ev(H0_sub + sx["dH_sosex_dyson_total_ry"]),
                     "wall_s": time.time() - t0,
                 }
                 if "dyn_plus_kdw" in vertex_deltas_ry:
                     entry["evals_full_2p2h_ev"] = _eig_ev(
-                        H0_sub + vertex_deltas_ry["dyn_plus_kdw"] + sx["H_sosex_2p2h"]
+                        H0_sub + vertex_deltas_ry["dyn_plus_kdw"] + sx["dH_sosex_2p2h_total_ry"]
                     )
                 results["sosex"][label] = entry
-                vertex_deltas_ry[f"sosex_{label}"] = sx["H_sosex_2p2h"]
+                vertex_deltas_ry[f"sosex_{label}"] = sx["dH_sosex_2p2h_total_ry"]
                 if "dyn_plus_kdw" in vertex_deltas_ry:
                     vertex_deltas_ry[f"full2p2h_{label}"] = (
-                        vertex_deltas_ry["dyn_plus_kdw"] + sx["H_sosex_2p2h"]
+                        vertex_deltas_ry["dyn_plus_kdw"] + sx["dH_sosex_2p2h_total_ry"]
                     )
                 _say(f"  SOSEX {label} diag (eV): {[round(x, 4) for x in entry['H_sosex_2p2h_diag_ev'][:8]]}")
                 _say(f"  E(stat+SOSEX) (eV):      {[round(x, 4) for x in entry['evals_stat_plus_sosex_2p2h_ev'][:8]]}")
