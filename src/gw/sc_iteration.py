@@ -2704,7 +2704,8 @@ def finalize_screening_head(
                     g_row = gamma_rows[req.role]
                     if isinstance(g_row, _coll.HostSpill):
                         arr_1q = _coll.restore_from_host(g_row)
-                        temp_arrays.append(arr_1q)
+                        if not _coll._is_cpu_array(arr_1q):
+                            temp_arrays.append(arr_1q)
                         head_body[req.role] = arr_1q
                     elif isinstance(g_row, _coll.QHostSpill):
                         arr_1q = _coll.slice_host_spill(g_row, 0, 1)

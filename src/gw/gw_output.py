@@ -981,7 +981,9 @@ def persist_w0_and_head(
                         )
                         import dataclasses as _dc
                         W_full = _dc.replace(W_op, values=W_dev_tmp).unfold(mesh_xy)
-                        if W_full is not W_dev_tmp and not W_dev_tmp.is_deleted():
+                        if (W_full is not W_dev_tmp and not W_dev_tmp.is_deleted()
+                                and (isinstance(W_op.values, _coll.QHostSpill)
+                                     or not _coll._is_cpu_array(W_dev_tmp))):
                             W_dev_tmp.delete()
                 else:
                     W_full = W_op.unfold(mesh_xy)

@@ -322,7 +322,7 @@ def _fit_mubatch(
         _pd = k_unfold_plan.sym.parent_k_domain
         if parent_psi is None:
             from common.psi_G_store import load_parent_psi_G
-            _load_host = (getattr(plan, "source", "resident") == "host")
+            _load_host = (getattr(plan, "source", "resident") in ("host", "host_passes"))
             parent_psi = load_parent_psi_G(
                 wfn=wfn, mesh_xy=mesh_xy, meta=meta, band_range=(b_lo, b_hi),
                 band_chunk=int(plan.band_chunk), centroid_indices=None,
@@ -344,9 +344,12 @@ def _fit_mubatch(
         if use_host_psi:
             host_tiles = parent_psi.local_host_tiles(mesh_xy)
             if not getattr(parent_psi, "conjugated", False):
-                for _t in host_tiles.values():
-                    np.conjugate(_t, out=_t)
-                parent_psi = parent_psi._replace(conjugated=True)
+                if release_host_psi:
+                    for _t in host_tiles.values():
+                        np.conjugate(_t, out=_t)
+                    parent_psi = parent_psi._replace(conjugated=True)
+                else:
+                    host_tiles = {xy: np.conjugate(_t) for xy, _t in host_tiles.items()}
             cbar = None
             from common.bispinor_init import LARGE_BLOCK_LIFT
             zero_small_spinors = bool(
@@ -630,6 +633,7 @@ def _fit_mubatch(
                     meta=meta, mesh_xy=mesh_xy)
 
     pending = None
+    rows = None
     try:
         with timing.section("zeta_fit.mubatch.loop"):
             # One batch of lookahead: β+1 is on the device while β is written.
@@ -644,7 +648,8 @@ def _fit_mubatch(
                     if len(stores) > 1:
                         store.sync()          # one handle's collective writes at a time
                 # r would otherwise retain the last output across the next launch.
-                del r, rows
+                del r
+                rows = None
                 t_batch += time.perf_counter() - t0
                 n_run += 1
                 progress.step()
@@ -666,6 +671,9 @@ def _fit_mubatch(
                              f"{1e3 * (time.perf_counter() - t0):.0f}ms "
                              f"write_total={sum(st.t_write for st in stores):.2f}s")
     finally:
+        if rows is not None:
+            jax.block_until_ready(rows)
+            rows = None
         if pending is not None:
             jax.block_until_ready(pending)
             pending = None
@@ -787,7 +795,16 @@ def fit_zeta_to_h5(
     # channels apply one vertex to both legs, so RL at q is the conjugate of
     # LR at -q for them as for the charge; their chi reverse order and the
     # COH empty branch read bands [b3, b4) on the bra leg (2026-09-26).
-    _complete_pairs = tuple(band_range_left) != tuple(band_range_right)
+    _b_hi_user = int(getattr(meta, "b_id_4_user", 0) or 0)
+    _left_log = (
+        int(band_range_left[0]),
+        min(int(band_range_left[1]), _b_hi_user) if _b_hi_user > 0 else int(band_range_left[1]),
+    )
+    _right_log = (
+        int(band_range_right[0]),
+        min(int(band_range_right[1]), _b_hi_user) if _b_hi_user > 0 else int(band_range_right[1]),
+    )
+    _complete_pairs = (_left_log != _right_log)
     if _complete_pairs:
         from ffi import _services
         _services.ensure_on_path()
@@ -843,11 +860,11 @@ def fit_zeta_to_h5(
     _off = int(band_range_full[0])
     _idx = np.arange(_nb_face)
     weight_l_face = jnp.asarray(np.where(
-        (_idx >= band_range_left[0] - _off)
-        & (_idx < band_range_left[1] - _off), 1.0, 0.0), dtype=jnp.float64)
+        (_idx >= _left_log[0] - _off)
+        & (_idx < _left_log[1] - _off), 1.0, 0.0), dtype=jnp.float64)
     weight_r_face = jnp.asarray(np.where(
-        (_idx >= band_range_right[0] - _off)
-        & (_idx < band_range_right[1] - _off), 1.0, 0.0), dtype=jnp.float64)
+        (_idx >= _right_log[0] - _off)
+        & (_idx < _right_log[1] - _off), 1.0, 0.0), dtype=jnp.float64)
     flat_shard = NamedSharding(mesh_xy, P(None, 'x', 'y'))
 
     # ---- q rows, the per-q ζ sphere (shared by every channel) ------------
@@ -1336,6 +1353,7 @@ class _Tier3ChannelRunner:
         zero_small_spinors: bool = False,
         zstore_placement: str | None = None,
         symmetric_mode: bool = False,
+        host_budget_cap: float | None = None,
     ):
         from isdf import zeta_mubatch as zmb
         from common.wfn_transforms import psi_cylinder_tables
@@ -1528,6 +1546,8 @@ class _Tier3ChannelRunner:
 
         b = int(mb.b)
         host_budget = min(plan.host_budget_bytes, host_bytes_per_process(_ZSTORE_HOST_FRAC))
+        if host_budget_cap is not None:
+            host_budget = max(0.0, min(host_budget, float(host_budget_cap)))
         if jax.default_backend() == 'cpu':
             devices = jax.local_device_count()
             fit_host_bytes = -agreed_chunk(-int(fit_new_bytes) * devices)
@@ -1565,7 +1585,8 @@ class _Tier3ChannelRunner:
             from .gw_init import _slice_charge_spinors
             return _slice_charge_spinors(self.mesh_xy)(arr)
         # LARGE_BLOCK_LIFT: zero spinors 2: without donating shared slab.
-        return arr.at[:, :, 2:, :].set(jnp.zeros((), dtype=arr.dtype))
+        from .gw_init import _zero_small_spinors_copy
+        return _zero_small_spinors_copy(self.mesh_xy)(arr)
 
     def _batch_operands(self, beta: int):
         slots = self.mb.mu[beta]
@@ -1600,6 +1621,7 @@ class _Tier3ChannelRunner:
 
         slot_ids: list[int] = []
         pending = None
+        rows = None
         try:
             if diag:
                 if self.is_host_passes:
@@ -1661,10 +1683,14 @@ class _Tier3ChannelRunner:
                     st.write_batch(beta, r, accumulate=accumulate)
                     if len(self._store_list) > 1:
                         st.sync()
-                del r, rows
+                del r
+                rows = None
             for st in self._store_list:
                 st.sync()
         finally:
+            if rows is not None:
+                jax.block_until_ready(rows)
+                rows = None
             if pending is not None:
                 jax.block_until_ready(pending)
                 pending = None
@@ -1703,6 +1729,7 @@ def stream_parent_psi_and_zstores(
     extra_centroid_families=(),
     extra_channel_groups=(),
     on_chunk=None,
+    on_g_chunk_observe=None,
     mu_tile_bytes: int = 256 * 2**20,
     zstore_placement: str | None = None,
     r_pass_splits: list[tuple[int, int]] | None = None,
@@ -1761,9 +1788,13 @@ def stream_parent_psi_and_zstores(
         from symmetry_maps import q_negation_index
         q_neg_eff = q_neg_idx if q_neg_idx is not None else q_negation_index(meta.kgrid)
         nb_total_fit = b_hi_user - b0_l
-        M = max(2, min(int(getattr(plan, "n_r_passes", 2)), nb_total_fit))
-        sym_cuts = [b0_l] + [b0_l + (nb_total_fit * m) // M for m in range(1, M)] + [b_hi_user]
-        sym_blocks = [(sym_cuts[m], sym_cuts[m + 1]) for m in range(M)]
+        if nb_total_fit < 2:
+            M = 1
+            sym_blocks = [(b0_l, b_hi_user)]
+        else:
+            M = max(2, min(int(getattr(plan, "n_r_passes", 2)), nb_total_fit))
+            sym_cuts = [b0_l] + [b0_l + (nb_total_fit * m) // M for m in range(1, M)] + [b_hi_user]
+            sym_blocks = [(sym_cuts[m], sym_cuts[m + 1]) for m in range(M)]
         nb_l_car = max(hi - lo for lo, hi in sym_blocks)
         nb_r_car = nb_l_car
         log.info(
@@ -1791,12 +1822,23 @@ def stream_parent_psi_and_zstores(
         )
 
     from common.bispinor_init import LARGE_BLOCK_LIFT
+    from common.gpu_utils import host_bytes_per_process as _host_bytes_per_proc
+    from gw.gflat_memory_model import _ZSTORE_HOST_FRAC as _T3_ZSTORE_HOST_FRAC
     primary_zero_small = (
         bool(primary_zero_small_spinors)
         if primary_zero_small_spinors is not None else
         bool(ns_load == 4 and int(meta.nspinor) == 4 and tuple(vertices) == (0,)
              and bispinor_lift == LARGE_BLOCK_LIFT)
     )
+    # Coordinate host RAM budget across live Tier-3 psi slabs + ALL channel runners
+    # (charge + transverse) so demand-paged ZStores never jointly exceed host RAM.
+    _n_local_dev = max(1, len(mesh_xy.local_devices))
+    _psi_slab_host_bytes = (
+        float(n_par * (nb_l_car + nb_r_car) * ns_load * ngk_l * 16 * _n_local_dev)
+        if is_host_passes else 0.0
+    )
+    _rem_host_budget = max(
+        0.0, float(_host_bytes_per_proc(_T3_ZSTORE_HOST_FRAC)) - _psi_slab_host_bytes)
     primary_runner = _Tier3ChannelRunner(
         wfn=wfn, meta=meta, centroid_indices=centroid_indices, mesh_xy=mesh_xy,
         plan=plan, k_unfold_plan=k_unfold_plan, vertices=vertices,
@@ -1807,10 +1849,13 @@ def stream_parent_psi_and_zstores(
         nb_l_car=nb_l_car, nb_r_car=nb_r_car,
         is_host_passes=is_host_passes, ns_out=int(meta.nspinor),
         zero_small_spinors=primary_zero_small,
-        zstore_placement=zstore_placement, symmetric_mode=symmetric_mode)
+        zstore_placement=zstore_placement, symmetric_mode=symmetric_mode,
+        host_budget_cap=_rem_host_budget)
+    if primary_runner.resolved_plan.placement == "host":
+        _rem_host_budget = max(0.0, _rem_host_budget - float(primary_runner.resolved_plan.store_bytes))
     extra_runners = []
     for grp in extra_channel_groups:
-        extra_runners.append(_Tier3ChannelRunner(
+        _rnr = _Tier3ChannelRunner(
             wfn=wfn, meta=grp["meta"], centroid_indices=grp["centroid_indices"],
             mesh_xy=mesh_xy, plan=grp["plan"], k_unfold_plan=grp["k_unfold_plan"],
             vertices=grp["vertices"], vertex_terms=grp["vertex_terms"],
@@ -1823,7 +1868,11 @@ def stream_parent_psi_and_zstores(
             ns_out=int(grp.get("ns_out", grp["meta"].nspinor)),
             zero_small_spinors=bool(grp.get("zero_small_spinors", False)),
             zstore_placement=grp.get("zstore_placement", zstore_placement),
-            symmetric_mode=symmetric_mode))
+            symmetric_mode=symmetric_mode,
+            host_budget_cap=_rem_host_budget)
+        if _rnr.resolved_plan.placement == "host":
+            _rem_host_budget = max(0.0, _rem_host_budget - float(_rnr.resolved_plan.store_bytes))
+        extra_runners.append(_rnr)
     all_runners = [primary_runner, *extra_runners]
 
     coords = _mesh_device_coords(mesh_xy)
@@ -1908,6 +1957,7 @@ def stream_parent_psi_and_zstores(
                 centroid_indices=_load_cent, centroid_lattice=_load_lat,
                 extra_centroid_families=extra_centroid_families,
                 on_chunk=on_chunk, on_g_chunk=_on_g_chunk_sym,
+                on_g_chunk_observe=on_g_chunk_observe,
                 placement="none", bispinor=bool(bispinor or ns_load == 4),
                 bispinor_lift=bispinor_lift, k_domain=k_domain,
                 mu_tile_bytes=mu_tile_bytes, print_fn=print_fn)
@@ -1933,6 +1983,7 @@ def stream_parent_psi_and_zstores(
                 else:
                     psi_a = _copy_into_slab(
                         psi_a, _conj_donate_program(mesh_xy)(pa.psi_G), 0, 0, a1 - a0)
+                del pa
                 for b_idx in range(a_idx + 1, len(sym_blocks)):
                     b0_, b1_ = sym_blocks[b_idx]
                     pb = load_parent_psi_G(
@@ -1950,6 +2001,7 @@ def stream_parent_psi_and_zstores(
                     else:
                         psi_b = _copy_into_slab(
                             psi_b, _conj_donate_program(mesh_xy)(pb.psi_G), 0, 0, b1_ - b0_)
+                    del pb
                     for rnr in all_runners:
                         rnr.run_pass(
                             l_len=a1 - a0, r_len=b1_ - b0_,
@@ -2043,6 +2095,7 @@ def stream_parent_psi_and_zstores(
             centroid_indices=_load_cent, centroid_lattice=_load_lat,
             extra_centroid_families=extra_centroid_families,
             on_chunk=on_chunk, on_g_chunk=_on_g_chunk_asym,
+            on_g_chunk_observe=on_g_chunk_observe,
             placement="none", bispinor=bool(bispinor or ns_load == 4),
             bispinor_lift=bispinor_lift, k_domain=k_domain,
             mu_tile_bytes=mu_tile_bytes, print_fn=print_fn)

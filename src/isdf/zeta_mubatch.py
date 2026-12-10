@@ -1937,9 +1937,39 @@ class ZetaG:
         else:
             tile_shape = _shape(mesh, P(_XY, None, None), (int(st.Q_pad), mu, int(st.g_tile)))
         from common.gpu_utils import shared_device_room
+        from runtime.aot_memory import agreed_chunk
         raw_room = int(shared_device_room("isdf zeta face apply"))
         if room_hint is not None:
             raw_room = min(raw_room, int(room_hint))
+        is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh.local_devices)
+        one_q_m = (mu * mu * 16) // _mesh_size(mesh)
+        qm_bytes = Q * one_q_m
+        resident_need = qm_bytes + one_q_m + _local_bytes(tile_shape)
+        agreed_raw_room = int(agreed_chunk(raw_room))
+        predict_1q_host = bool(with_v and Q > 1 and is_accel and resident_need > agreed_raw_room)
+        t_abs = S((), jnp.int32, sharding=rep)
+        if predict_1q_host:
+            room_q_1q = _face_room(raw_room + qm_bytes)
+            self._precompiled_face_step_1q_room = room_q_1q
+            _, _, tile_shape_1q, _ = _read_programs(st, single_q=True)
+            step_fn_1q = _face_step_kernel(
+                mesh, 1, st.g_tile, True,
+                inverse=(self.solver_kind == 'inverse'),
+                direct_face=direct_face, need_zt=need_zt, room_hint=room_q_1q)
+            B_1q_abs = _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
+            v_1q_abs = S((1, int(st.g_axis.carrier)), jnp.complex128, sharding=rep)
+            ngk_1q_abs = S((1,), jnp.int32, sharding=rep)
+            sl_1q_abs = S((1, n_keep), jnp.int32, sharding=rep)
+            carry_1q = (_shape(mesh, P(None, 'x', 'y'), (1, mu, mu)),
+                        _shape(mesh, P(None, _XY, None), (1, mu, n_keep)))
+            futs = [
+                _compile_phase(step_fn_1q, B_1q_abs, tile_shape_1q, v_1q_abs, ngk_1q_abs,
+                               sl_1q_abs, t_abs, *carry_1q, ahead=True),
+                _zero_program(carry_1q, ahead=True),
+                _tail_program(self, carry_1q[0], shell=False, q_owned=False, ahead=True),
+                _tail_program(self, carry[1], shell=True, q_owned=False, ahead=True),
+            ]
+            return [f for f in futs if f is not None]
         room_q = _face_room(raw_room)
         self._precompiled_face_step_room = room_q
         step_fn = _face_step_kernel(
@@ -1949,7 +1979,6 @@ class ZetaG:
         v_abs = S((Q, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
         ngk_abs = S((Q,), jnp.int32, sharding=rep)
         sl_abs = S((Q, n_keep), jnp.int32, sharding=rep)
-        t_abs = S((), jnp.int32, sharding=rep)
         futs = [
             _compile_phase(step_fn, self.factor, tile_shape, v_abs, ngk_abs, sl_abs, t_abs, *carry, ahead=True),
             _zero_program(carry, ahead=True),
@@ -2003,7 +2032,10 @@ class ZetaG:
         use_1q_host_v = (
             bool(with_v)
             and Q > 1
-            and (bool(_force_1q_host_v) or (is_accel and resident_need > agreed_live_room))
+            and (
+                bool(_force_1q_host_v)
+                or (is_accel and bool(consume_fit_factor) and resident_need > agreed_live_room)
+            )
         )
         if use_1q_host_v:
             return self._contract_v_face_1q_host(
@@ -2115,13 +2147,15 @@ class ZetaG:
         B_host = spill_to_q_host(self.factor, delete=bool(consume_fit_factor))
         if consume_fit_factor:
             self.release_fit_factor()
-        V_host = allocate_q_host_spill((Q, mu, mu), jnp.complex128, face_sh)
 
         live_room_1q = int(shared_device_room("isdf zeta face apply 1q"))
+        pre_room_1q = getattr(self, '_precompiled_face_step_1q_room', None)
+        step_room_1q = (pre_room_1q if (pre_room_1q is not None and live_room_1q >= pre_room_1q)
+                        else live_room_1q)
         step_fn_1q = _face_step_kernel(
             mesh, 1, st.g_tile, True,
             inverse=(self.solver_kind == 'inverse'),
-            direct_face=direct_face, need_zt=need_zt, room_hint=live_room_1q)
+            direct_face=direct_face, need_zt=need_zt, room_hint=step_room_1q)
         _, _, tile_shape_1q, read_peak_1q = _read_programs(st, single_q=True)
         S_sds = jax.ShapeDtypeStruct
         B_1q_abs = _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
@@ -2134,10 +2168,16 @@ class ZetaG:
         e_step_1q, outputs_1q = _compile_phase(
             step_fn_1q, B_1q_abs, tile_shape_1q, v_1q_abs, ngk_1q_abs, sl_1q_abs,
             t0_dev, *carry_1q)
+        # Unpack non-identity PackedCentroidBasis per-q inside the loop (1*M temp)
+        # instead of running full-Q unpack_operator after restore (~2.82*QM GPU spike).
+        tail_1q_v, v_1q_out = _tail_program(self, carry_1q[0], shell=False, q_owned=False)
+        tail_1q_peak = _new_bytes(tail_1q_v) if tail_1q_v is not None else 0
+        v_canon_shape = (Q, int(v_1q_out.shape[1]), int(v_1q_out.shape[2]))
+        V_host = allocate_q_host_spill(v_canon_shape, jnp.complex128, face_sh)
         writer_1q = _write_program(self, outputs_1q[2], q_owned=False) if need_zt else None
         peak_1q = _single_pass_peak(
-            _local_bytes(tile_shape_1q), read_peak_1q, _new_bytes(e_step_1q), 0,
-            writer_1q, zeta_io)
+            _local_bytes(tile_shape_1q), read_peak_1q, _new_bytes(e_step_1q),
+            tail_1q_peak, writer_1q, zeta_io)
         _admit_finalize(
             mesh, carry_1q, max(peak_1q, _new_bytes(zeros_1q) - _local_bytes(carry_1q)),
             f"zeta face 1-q host finalize G tile {st.g_tile}")
@@ -2175,11 +2215,14 @@ class ZetaG:
                     _vprog.step()
                     nxt = st.read_tile(t + 1, q_idx=q) if t + 1 < st.n_Gt else None
                 jax.block_until_ready((V_q, S_q))
-                write_q_host_slice(V_host, q, V_q, delete=True)
-                del V_q
                 B_q.delete()
                 del B_q, v_q
                 release_q_slice(B_host, q, q + 1)
+                if tail_1q_v is not None:
+                    V_q = tail_1q_v(V_q)
+                    jax.block_until_ready(V_q)
+                write_q_host_slice(V_host, q, V_q, delete=True)
+                del V_q
                 S_rows.append(S_q)
             _vprog.finish()
             V = restore_q_host_spill(V_host, consume=True)
@@ -2190,9 +2233,8 @@ class ZetaG:
 
         S = _concat_q_mush(mesh, Q)(tuple(S_rows))
         del S_rows
-        tail, _ = _tail_plan([self], [carry[0]], [carry[1]], q_owned=False)
-        V = tail[0](V) if tail[0] is not None else V
-        S = tail[1](S) if tail[1] is not None else S
+        tail_s, _ = _tail_program(self, carry[1], shell=True, q_owned=False)
+        S = tail_s(S) if tail_s is not None else S
         self.shell, self.shell_slots = S, keep
         where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face, "
                  f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")

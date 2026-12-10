@@ -1204,6 +1204,7 @@ def load_parent_psi_G(
     extra_centroid_families=(),
     on_chunk=None,
     on_g_chunk=None,
+    on_g_chunk_observe=None,
     placement: str = "device",
     store_conj: bool = False,
     bispinor: bool = False,
@@ -1499,6 +1500,8 @@ def load_parent_psi_G(
             g_chunk, accs = out[0], tuple(out[1:])
             del args, chunk, out
         t2 = _time.perf_counter()
+        if on_g_chunk_observe is not None:
+            on_g_chunk_observe(lo, wc, g_chunk)
         with timing.section("psi_G_store.gslot.keep"):
             if on_g_chunk is not None:
                 if with_faces:

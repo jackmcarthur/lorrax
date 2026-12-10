@@ -1247,17 +1247,17 @@ def test_hartree_on_chunk_retention_parity_host_placement(ns):
     )
     h_old = np.asarray(_gslot_to_band_hartree_kernel(mesh, hartree_nb, nb_h_pad, ngk_in)(p_dev.psi_G))
 
-    # New unified on_chunk path with placement='host' (ZERO device psi_G!)
+    # New unified on_g_chunk_observe path with placement='host' (ZERO device psi_G, ZERO all-gather!)
     hartree.clear_retained_psi_G()
-    on_chunk, flush = _make_hartree_retain_callback(
+    on_g_obs, flush = _make_hartree_retain_callback(
         wfn=fx.wfn, mesh_xy=mesh, nk=fx.wfn.nkpts, band_range=(0, 12),
         hartree_nb=hartree_nb, ns=ns, k_domain="ibz", bispinor=False, bispinor_lift=None,
     )
-    assert on_chunk is not None
+    assert on_g_obs is not None
     p_host = load_parent_psi_G(
         wfn=fx.wfn, mesh_xy=mesh, meta=fx.meta, band_range=(0, 12), band_chunk=4,
         centroid_indices=fx.cidx, placement="host", store_conj=True,
-        on_chunk=on_chunk, k_domain="ibz", print_fn=lambda *_a: None,
+        on_g_chunk_observe=on_g_obs, k_domain="ibz", print_fn=lambda *_a: None,
     )
     flush()
     assert p_host.psi_G is None
@@ -1272,3 +1272,176 @@ def test_hartree_on_chunk_retention_parity_host_placement(ns):
     hartree.clear_retained_psi_G()
 
     np.testing.assert_allclose(h_new, h_old, rtol=1e-14, atol=1e-14)
+
+    # Regression for Aud1 C2: _gslot_insert_kernel must compile with ZERO all-gather!
+    from common.psi_G_store import _gslot_insert_kernel
+    gspec = NamedSharding(mesh, P(None, None, None, ("x", "y")))
+    rep = NamedSharding(mesh, P())
+    ngk_c = int(padded_axis(ngk_in, 4, name="g_c").carrier)
+    hlo_txt = _gslot_insert_kernel(mesh, 4).lower(
+        jax.ShapeDtypeStruct((fx.wfn.nkpts, nb_h_pad, ns, ngk_c), jnp.complex128, sharding=gspec),
+        jax.ShapeDtypeStruct((fx.wfn.nkpts, 4, ns, ngk_c), jnp.complex128, sharding=gspec),
+        jax.ShapeDtypeStruct((), jnp.int32, sharding=rep),
+        jax.ShapeDtypeStruct((), jnp.int32, sharding=rep),
+    ).compile().as_text()
+    assert "all-gather" not in hlo_txt, f"Unexpected GSPMD all-gather in Hartree capture:\n{hlo_txt}"
+
+
+# ---------------------------------------------------------------------------
+# 9. Audit regressions: Aud1 H2 (non-identity PackedCentroidBasis 1-q V_q)
+#    and Aud1 C1 (Tier 3 parity when b3 == b_id_4_user < b4 padded)
+# ---------------------------------------------------------------------------
+
+
+def test_1q_qhostspill_contract_v_face_non_identity_packed_basis(tmp_path):
+    """Aud1 H2: 1-q QHostSpill unpacks non-identity PackedCentroidBasis inside the q loop."""
+    from common.centroid_basis import PackedCentroidBasis
+    from common.collectives import device_put_process_local
+    from common.grouped_layout import build_square_grouped_shard_layout
+    from isdf.zeta_mubatch import ZStore, ZetaG
+    from runtime.padding import padded_axis
+
+    mesh = _mesh2x2()
+    rng = np.random.default_rng(2471)
+    P_ = 4
+    Q, n_rmu, ngkmax = 3, 12, 16
+    # Non-identity orbit groups producing a nontrivial permutation + n_packed >= n_canonical.
+    groups = np.array([0, 1, 2, 0, 1, 2, 3, 4, 3, 4, 5, 5], dtype=np.int32)
+    layout = build_square_grouped_shard_layout(groups, (2, 2))
+    mu_pad = int(layout.axis.n_padded)
+    cidx = np.stack([np.arange(n_rmu) % 4, (np.arange(n_rmu) // 2) % 4, np.zeros(n_rmu)], axis=1).astype(np.int32)
+    basis = PackedCentroidBasis(
+        mesh_xy=mesh, layout=layout, canonical_indices=cidx,
+        n_canonical=int(padded_axis(n_rmu, P_, name="canon").carrier),
+        lattice=(4, 4, 4),
+    )
+    assert not basis.is_identity
+
+    b = max(P_, mu_pad // 2)
+    b = int(padded_axis(b, P_, name="b").carrier)
+    g_tile = 8
+    q_axis = padded_axis(Q, P_, name="q")
+    g_axis = padded_axis(ngkmax, g_tile, name="g")
+    n_batch = (mu_pad + b - 1) // b
+    Z_rows = [_rand_c128(rng, (Q, b, g_axis.carrier)) for _ in range(n_batch)]
+    B_np = _rand_c128(rng, (Q, mu_pad, mu_pad)) / np.sqrt(mu_pad)
+    v_table = (1.0 + rng.random((Q, ngkmax))).astype(np.complex128)
+    ngk_per_q = np.array([ngkmax, ngkmax - 2, ngkmax - 1], dtype=np.int32)
+    keep = np.array([[0, 3], [0, 1], [0, 2]], dtype=np.int32)
+    gvec_comp = np.zeros((Q, 3, ngkmax), dtype=np.int32)
+
+    def _mk(tag):
+        st = ZStore(
+            mesh=mesh, q_axis=q_axis, mu_pad=mu_pad, g_axis=g_axis, b=b,
+            placement="host", scratch_path=str(tmp_path / f"z_packed_{tag}.h5"),
+        )
+        for beta, rows in enumerate(Z_rows):
+            r_dev = device_put_process_local(rows, NamedSharding(mesh, P(None, ("x", "y"), None)))
+            st.write_batch(beta, r_dev)
+        st.sync()
+        B_dev = device_put_process_local(B_np, NamedSharding(mesh, P(None, "x", "y")))
+        return ZetaG(
+            st, mesh=mesh, L_q=B_dev, lu_piv=None, solver_kind="rank_truncate",
+            batched_route="auto", n_rmu_solve=mu_pad, n_rmu=n_rmu, mu_basis=basis,
+            ngk_per_q=ngk_per_q, gvec_components=gvec_comp,
+            path=str(tmp_path / f"zeta_packed_{tag}.h5"),
+        )
+
+    z_ref = _mk("ref")
+    V_ref = np.asarray(z_ref.contract_v(v_table, keep=keep, consume_fit_factor=True))
+    S_ref = np.asarray(z_ref.shell)
+    z_ref.close()
+
+    z_1q = _mk("1q")
+    V_1q = np.asarray(z_1q.contract_v(
+        v_table, keep=keep, consume_fit_factor=True, _force_1q_host_v=True))
+    S_1q = np.asarray(z_1q.shell)
+    z_1q.close()
+
+    assert V_1q.shape == (Q, basis.n_canonical, basis.n_canonical)
+    np.testing.assert_allclose(V_1q, V_ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(S_1q, S_ref, rtol=1e-13, atol=1e-13)
+
+
+def test_tier3_padded_b4_equals_logical_b3_parity(tmp_path):
+    """Aud1 C1: when b3 == b_id_4_user < b4 (P-padded), Tier 3 matches Tier 1 with no 2x/4x error."""
+    from dataclasses import replace as dc_replace
+    from types import SimpleNamespace as _NS
+    from common.gamma_matrices import current_fit_terms
+    from common.psi_G_store import load_parent_psi_G
+    from gw.gflat_memory_model import plan_zeta_route_g
+    from gw.isdf_fitting import (
+        fit_zeta_to_h5, resolve_zeta_q_sphere, stream_parent_psi_and_zstores,
+    )
+
+    mesh = _mesh2x2()
+    # Logical b3 = b_id_4_user = 6, padded b4 = 8 (6 % 4 != 0!).
+    fx = _build_periodic_route_g_fixture(
+        mesh, ns=1, nb_tot=6, nb_l=6, with_sym=True, kgrid=(2, 2, 1), seed=2477)
+    # Give the mock WFN the reciprocal lattice + filename fields that fit_zeta_to_h5 reads.
+    fx.wfn.blat = 1.0
+    fx.wfn.bvec = np.eye(3, dtype=np.float64)
+    fx.wfn.cell_volume = 1.0
+    fx.wfn.translations = np.zeros((1, 3), dtype=np.float64)
+    fx.wfn._filename = str(tmp_path / "mock_wfn.h5")
+    meta_pad = _NS(**{
+        **vars(fx.meta),
+        "b_id_3": 6, "b_id_4": 8, "b_id_4_user": 6,
+        "n_rtot": int(np.prod(fx.meta.fft_grid)),
+    })
+    band_range_left = (0, 6)
+    band_range_right = (0, 8)
+    band_range_read = (0, 8)
+    q_pkg = resolve_zeta_q_sphere(
+        fx.wfn, fx.sym, meta_pad, fx.cidx, write_ibz_only=True, zeta_cutoff_ry=10.0)
+    plan_t1 = plan_zeta_route_g(
+        meta=meta_pad, mesh_xy=mesh, n_q_selected=int(q_pkg["q_irr_full_idx"].shape[0]),
+        ngkmax=int(q_pkg["ngkmax"]), psi_ngkmax=int(fx.wfn.ngkmax),
+        fit_nb=8, fit_nb_left=6, equal_windows=True, n_col=16, n_s=4, budget_gb=16.0,
+        n_parent=int(fx.k_unfold_plan.n_parent), force_source="resident")
+    plan_t3 = dc_replace(plan_t1, source="host_passes", n_r_passes=2, r_pass_bands=3)
+
+    # Tier 1 resident fit
+    from gw.wavefunction_bundle import parent_faces
+    p_dev = load_parent_psi_G(
+        wfn=fx.wfn, mesh_xy=mesh, meta=meta_pad, band_range=band_range_read,
+        band_chunk=4, centroid_indices=fx.cidx, placement="device",
+        k_domain="ibz", print_fn=lambda *_a: None)
+    psi_nmu_t1, psi_mun_t1 = parent_faces(*p_dev.faces, mesh_xy=mesh, layout="face")
+    _, zetas_t1 = fit_zeta_to_h5(
+        wfn=fx.wfn, sym=fx.sym, meta=meta_pad, centroid_indices=fx.cidx,
+        mesh_xy=mesh, output_files={0: str(tmp_path / "z_t1.h5")},
+        band_range_left=band_range_left, band_range_right=band_range_right,
+        k_unfold_plan=fx.k_unfold_plan, psi_nmu_parent=psi_nmu_t1, psi_mun_parent=psi_mun_t1,
+        write_ibz_only=True, zeta_cutoff_ry=10.0, mubatch_plan=plan_t1,
+        parent_psi=p_dev._replace(faces=None), write_zeta_file=False,
+        print_fn=lambda *_a: None)
+    v_tbl = np.ones((int(q_pkg["q_irr_full_idx"].shape[0]), int(q_pkg["ngkmax"])), dtype=np.complex128)
+    keep = np.zeros((int(q_pkg["q_irr_full_idx"].shape[0]), 1), dtype=np.int32)
+    V_t1 = np.asarray(zetas_t1[0].contract_v(v_tbl, keep=keep, consume_fit_factor=True))
+    zetas_t1[0].close()
+
+    # Tier 3 host_passes fit (triggers symmetric_mode=True)
+    t3 = stream_parent_psi_and_zstores(
+        wfn=fx.wfn, meta=meta_pad, centroid_indices=fx.cidx, mesh_xy=mesh,
+        plan=plan_t3, k_unfold_plan=fx.k_unfold_plan, band_range_read=band_range_read,
+        band_range_left=band_range_left, band_range_right=band_range_right,
+        vertices=(0,), vertex_terms=(current_fit_terms(0, None),),
+        q_irr_full_idx=q_pkg["q_irr_full_idx"], q_neg_idx=None,
+        q_frac=q_pkg["q_irr_frac"], sphere_idx=q_pkg["sphere_idx_padded"],
+        ngk_per_q=q_pkg["ngk_per_q"], gvec_components=q_pkg["gvec_components"],
+        scratch_dir=str(tmp_path), k_domain="ibz", print_fn=lambda *_a: None)
+    psi_nmu_t3, psi_mun_t3 = parent_faces(*t3.faces, mesh_xy=mesh, layout="face")
+    _, zetas_t3 = fit_zeta_to_h5(
+        wfn=fx.wfn, sym=fx.sym, meta=meta_pad, centroid_indices=fx.cidx,
+        mesh_xy=mesh, output_files={0: str(tmp_path / "z_t3.h5")},
+        band_range_left=band_range_left, band_range_right=band_range_right,
+        k_unfold_plan=fx.k_unfold_plan, psi_nmu_parent=psi_nmu_t3, psi_mun_parent=psi_mun_t3,
+        write_ibz_only=True, zeta_cutoff_ry=10.0, mubatch_plan=t3.resolved_plan,
+        parent_psi=None, precomputed_zstores=t3.zstores, write_zeta_file=False,
+        print_fn=lambda *_a: None)
+    V_t3 = np.asarray(zetas_t3[0].contract_v(v_tbl, keep=keep, consume_fit_factor=True))
+    zetas_t3[0].close()
+
+    assert np.linalg.norm(V_t1) > 1e-6
+    np.testing.assert_allclose(V_t3, V_t1, rtol=1e-13, atol=1e-13)

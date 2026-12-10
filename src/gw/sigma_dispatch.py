@@ -1426,7 +1426,8 @@ def _static_sigma_channels(
                 )
                 jax.block_until_ready(sig_x if sigma_lorentz is None else (sig_x, sigma_lorentz))
             finally:
-                if isinstance(v_dev, jax.Array) and not v_dev.is_deleted():
+                if (isinstance(v_dev, jax.Array) and not v_dev.is_deleted()
+                        and (isinstance(v_raw, _coll.QHostSpill) or not _coll._is_cpu_array(v_dev))):
                     v_dev.delete()
                 del v_dev, V_eval
         else:

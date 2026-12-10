@@ -2274,12 +2274,14 @@ def _prepare_oneshot_host_staging(
             import dataclasses as _dc
             from common import collectives as _coll
             from symmetry_maps import QirrOperator as _QOp
+            from .w_isdf import _is_host_spill
             v_op = _QOp.of(V_q)
-            cohsex_v_host_op = _dc.replace(
-                v_op, values=_coll.spill_to_q_host(v_op.values, delete=True))
-            V_q = cohsex_v_host_op
-            if hasattr(isdf, "V_qmunu"):
-                isdf.V_qmunu = None
+            if not _is_host_spill(v_op.values):
+                cohsex_v_host_op = _dc.replace(
+                    v_op, values=_coll.spill_to_q_host(v_op.values, delete=True))
+                V_q = cohsex_v_host_op
+                if hasattr(isdf, "V_qmunu"):
+                    isdf.V_qmunu = None
     return (V_q, precomputed_sigma_x, host_staging_plan, release_v, release_w0, cohsex_v_host_op)
 
 

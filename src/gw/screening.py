@@ -1516,7 +1516,12 @@ def compute_screening_host_staged(
         if isinstance(V_op_host.values, collectives.HostSpill):
             V_q_dev = collectives.restore_from_host(V_op_host.values, consume=False)
             V_op_host = dataclasses.replace(
-                V_op_host, values=collectives.spill_to_q_host(V_q_dev, delete=True))
+                V_op_host,
+                values=collectives.spill_to_q_host(
+                    V_q_dev,
+                    delete=(bool(release_v) and not collectives._is_cpu_array(V_q_dev)),
+                ),
+            )
     else:
         # Delete device V_q only when caller handed ownership (release_v=True).
         V_op_host = dataclasses.replace(
@@ -1690,9 +1695,21 @@ def compute_screening_host_staged(
             else:
                 tables_p = policy_p = q_full_idx_p = None
 
+            # Resolve V_probe_spill BEFORE _on_probe_q so whole-zone V_q restricted to
+            # an IBZ wedge slices full_rows[q] (never raw q) in both Dyson and W - V!
+            V_probe_spill = None
+            if use_ibz_probe or V_op_host.is_whole_zone():
+                if use_ibz_probe and not np.array_equal(
+                        np.asarray(V_op_host.full_rows), np.asarray(wedge_probe[0]["full_rows"])):
+                    V_probe_spill = _q_spill_view(V_op_host.values, wedge_probe[0]["full_rows"])
+                else:
+                    V_probe_spill = V_op_host.values
+
             # Can progressively release V_q_host[q] / W0_host[q] when probe accesses rows 1-to-1.
             can_release_v_per_q = bool(
-                release_v and (on_wedge_fit or V_op_host.is_whole_zone())
+                release_v
+                and (V_probe_spill is V_op_host.values)
+                and (on_wedge_fit or V_op_host.is_whole_zone())
                 and int(V_op_host.values.shape[0]) == nq_probe
             )
             can_release_w0_per_q = bool(
@@ -1712,19 +1729,42 @@ def compute_screening_host_staged(
             W_probe_gamma_box: list = [None]
             cov_probe_reports: list = []
             removed_probe_vals: list[float] = []
+            disk_w0_io_box: list = [None]
 
             def _read_w0_q(q: int):
                 if disk_w0_active:
-                    from file_io.slab_io import SlabIO
-                    with SlabIO(disk_w0_path, mode="r", mesh=mesh_xy) as sio:
-                        w0_sl = sio.read_slab(
-                            "W0_qmunu", shape=(1, disk_w0_n_can, disk_w0_n_can),
-                            offset=(int(q), 0, 0), partition_spec=P(None, "x", "y"))
+                    sio = disk_w0_io_box[0]
+                    need_unfold = (not on_wedge_fit) and (not W0_op_host.is_whole_zone())
+                    row_idx = int(W0_op_host.irr_idx[int(q)]) if need_unfold else int(q)
+                    w0_sl = sio.read_slab(
+                        "W0_qmunu", shape=(1, disk_w0_n_can, disk_w0_n_can),
+                        offset=(row_idx, 0, 0), partition_spec=P(None, "x", "y"))
                     if disk_w0_basis is not None:
                         w0_pk = disk_w0_basis.pack_operator(w0_sl, spec=P(None, "x", "y"))
                         if isinstance(w0_sl, jax.Array) and not w0_sl.is_deleted():
                             w0_sl.delete()
                         w0_sl = w0_pk
+                    if need_unfold:
+                        sym_i = int(W0_op_host.sym_idx[int(q)])
+                        if not (sym_i == 0
+                                and np.array_equal(np.asarray(W0_op_host.sym_perm)[0],
+                                                   np.arange(int(w0_sl.shape[-1])))
+                                and not np.any(np.asarray(W0_op_host.L_table)[0])):
+                            from symmetry_maps import unfold_isdf_operator
+                            w0_unf = unfold_isdf_operator(
+                                w0_sl,
+                                irr_idx=np.asarray([0], dtype=np.int32),
+                                sym_idx=np.asarray([sym_i], dtype=np.int32),
+                                sym_perm=W0_op_host.sym_perm,
+                                L_table=W0_op_host.L_table,
+                                q_irr_frac=np.asarray(W0_op_host.q_irr_frac, dtype=np.float64)[row_idx:row_idx + 1],
+                                mesh_xy=mesh_xy,
+                                n_sym_spatial=int(W0_op_host.n_sym_spatial),
+                                trs_rule=W0_op_host.trs_rule,
+                            )
+                            if isinstance(w0_sl, jax.Array) and not w0_sl.is_deleted():
+                                w0_sl.delete()
+                            w0_sl = w0_unf
                     return w0_sl
                 return _slice_or_unfold_q_host(W0_op_host, q, on_wedge=on_wedge_fit, mesh_xy=mesh_xy)
 
@@ -1764,8 +1804,11 @@ def compute_screening_host_staged(
                         anti_den_max = max(anti_den_max, den_q)
 
                     W0_q = _read_w0_q(q)
-                    V_c = _slice_or_unfold_q_host(
-                        V_op_host, q, on_wedge=on_wedge_fit, mesh_xy=mesh_xy)
+                    if V_probe_spill is not None:
+                        V_c = collectives.slice_host_spill(V_probe_spill, q, q + 1)
+                    else:
+                        V_c = _slice_or_unfold_q_host(
+                            V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
                     star_q_dev = collectives.device_put_process_local(
                         np.asarray([stars_np[q]], dtype=np.int64), rep0)
                     (o_q, b_q, g_q, anti_q, ng_q, nm_q,
@@ -1805,53 +1848,55 @@ def compute_screening_host_staged(
             else:
                 chi_probe_in = chi0_probe
 
-            # Solve 1-q probe Dyson fused with 1-q raw GN/HL-PPM fit.
-            if use_ibz_probe or V_op_host.is_whole_zone():
-                if use_ibz_probe and not np.array_equal(
-                        np.asarray(V_op_host.full_rows), np.asarray(wedge_probe[0]["full_rows"])):
-                    V_probe_spill = _q_spill_view(V_op_host.values, wedge_probe[0]["full_rows"])
-                else:
-                    V_probe_spill = V_op_host.values
-                with timing.section(
-                        "W.exec", announce=True,
-                        label=f"{_w} fused 1-q Dyson + {model_label} fit "
-                              f"(T{host_plan.dyson_tier}, {nq_probe} q, mu={_mu})"):
-                    solve_w(
-                        V_probe_spill, chi_probe_in, meta, mesh_xy,
-                        dyson_solver=config.backend.w_dyson_solver,
-                        distrib_la_batched_route=batched_route,
-                        on_q_solved=_on_probe_q,
-                        release_chi=(host_plan.dyson_tier == 2),
-                        write_output=False,
-                        host_staged_tier=host_plan.dyson_tier)
-            else:
-                # HL-PPM on full BZ when V_q is held on a reduced IBZ wedge:
-                # unfold 1-q of V_q_host per iteration and solve 1-q Dyson + fit.
-                with timing.section(
-                        "W.exec", announce=True,
-                        label=f"{_w} fused 1-q full-BZ Dyson + {model_label} fit "
-                              f"({nq_probe} q, mu={_mu})"):
-                    for q in range(nq_probe):
-                        V_q_1 = _slice_or_unfold_q_host(
-                            V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
-                        if host_plan.dyson_tier == 2:
-                            chi_q_1 = collectives.slice_host_spill(chi_probe_in, q, q + 1)
-                            collectives.release_q_slice(chi_probe_in, q, q + 1)
-                        else:
-                            chi_q_1 = jnp.copy(chi_probe_in[q:q + 1])
-                        W_probe_1 = solve_w(
-                            V_q_1, chi_q_1, meta, mesh_xy,
+            import contextlib as _cl
+            with _cl.ExitStack() as _w0_stack:
+                if disk_w0_active:
+                    from file_io.slab_io import SlabIO
+                    disk_w0_io_box[0] = _w0_stack.enter_context(
+                        SlabIO(disk_w0_path, mode="r", mesh=mesh_xy))
+                # Solve 1-q probe Dyson fused with 1-q raw GN/HL-PPM fit.
+                if V_probe_spill is not None:
+                    with timing.section(
+                            "W.exec", announce=True,
+                            label=f"{_w} fused 1-q Dyson + {model_label} fit "
+                                  f"(T{host_plan.dyson_tier}, {nq_probe} q, mu={_mu})"):
+                        solve_w(
+                            V_probe_spill, chi_probe_in, meta, mesh_xy,
                             dyson_solver=config.backend.w_dyson_solver,
                             distrib_la_batched_route=batched_route,
+                            on_q_solved=_on_probe_q,
+                            release_chi=(host_plan.dyson_tier == 2),
+                            write_output=False,
                             host_staged_tier=host_plan.dyson_tier)
-                        if isinstance(V_q_1, jax.Array) and not V_q_1.is_deleted():
-                            V_q_1.delete()
-                        del V_q_1, chi_q_1
-                        _on_probe_q(q, W_probe_1)
-                        if isinstance(W_probe_1, jax.Array) and not W_probe_1.is_deleted():
-                            W_probe_1.delete()
-                    if isinstance(chi_probe_in, jax.Array) and not chi_probe_in.is_deleted():
-                        chi_probe_in.delete()
+                else:
+                    # HL-PPM on full BZ when V_q is held on a reduced IBZ wedge:
+                    # unfold 1-q of V_q_host per iteration and solve 1-q Dyson + fit.
+                    with timing.section(
+                            "W.exec", announce=True,
+                            label=f"{_w} fused 1-q full-BZ Dyson + {model_label} fit "
+                                  f"({nq_probe} q, mu={_mu})"):
+                        for q in range(nq_probe):
+                            V_q_1 = _slice_or_unfold_q_host(
+                                V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
+                            if host_plan.dyson_tier == 2:
+                                chi_q_1 = collectives.slice_host_spill(chi_probe_in, q, q + 1)
+                                collectives.release_q_slice(chi_probe_in, q, q + 1)
+                            else:
+                                chi_q_1 = jnp.copy(chi_probe_in[q:q + 1])
+                            W_probe_1 = solve_w(
+                                V_q_1, chi_q_1, meta, mesh_xy,
+                                dyson_solver=config.backend.w_dyson_solver,
+                                distrib_la_batched_route=batched_route,
+                                host_staged_tier=host_plan.dyson_tier)
+                            if isinstance(V_q_1, jax.Array) and not V_q_1.is_deleted():
+                                V_q_1.delete()
+                            del V_q_1, chi_q_1
+                            _on_probe_q(q, W_probe_1)
+                            if isinstance(W_probe_1, jax.Array) and not W_probe_1.is_deleted():
+                                W_probe_1.delete()
+                        if isinstance(chi_probe_in, jax.Array) and not chi_probe_in.is_deleted():
+                            chi_probe_in.delete()
+                disk_w0_io_box[0] = None
 
             if use_ibz_probe and not ordered and jax.process_index() == 0:
                 cov_p = _merge_covariance_reports(cov_probe_reports)
@@ -2222,13 +2267,25 @@ def compute_screening_model(
                 V_op_in,
                 values=collectives.spill_to_q_host(V_op_in.values, delete=bool(release_v)),
             )
+        elif isinstance(V_op_in.values, collectives.HostSpill):
+            V_q_dev = collectives.restore_from_host(V_op_in.values, consume=False)
+            V_op_host = dataclasses.replace(
+                V_op_in,
+                values=collectives.spill_to_q_host(
+                    V_q_dev,
+                    delete=(bool(release_v) and not collectives._is_cpu_array(V_q_dev)),
+                ),
+            )
         else:
             V_op_host = V_op_in
+        fs_swap = static_fermi_surface_swap(
+            iteration_head_response, wfns, occupation_state, meta=meta, mesh=mesh_xy
+        )
         W0_op_host, _ = _compute_static_w_host_staged(
             wfns, V_op_host, quad, e_ref=e_ref, sym=sym,
             centroid_indices=centroid_indices, config=config, meta=meta,
             mesh_xy=mesh_xy, dyson_tier=plan.dyson_tier,
-            fermi_surface_swap=None, occupation_state=occupation_state,
+            fermi_surface_swap=fs_swap, occupation_state=occupation_state,
             print_fn=print_fn,
         )
         W0_dev = dataclasses.replace(

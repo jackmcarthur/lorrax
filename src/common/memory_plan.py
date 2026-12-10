@@ -242,7 +242,9 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
     if budget > 0.0:
         pool_bits = []
         if limit > 0.0 and abs(limit - budget) >= 0.05 * GB:
-            pool_bits.append(f"pool {fmt_gb(limit)}")
+            pool_bits.append(
+                f"node share {fmt_gb(limit)}" if is_cpu_plan else f"pool {fmt_gb(limit)}"
+            )
         if total > 0.0 and abs(total - max(limit, budget)) >= 0.05 * GB:
             pool_bits.append(
                 f"node share {fmt_gb(total)}" if is_cpu_plan else f"card {fmt_gb(total)}"
@@ -524,7 +526,7 @@ def _gw_stages_and_routes(
             z_plan = inv.zeta_plan(deck, ranks, budget=budget, platform=backend)
             psi_dev = (
                 PsiG if z_plan.source == "resident"
-                else (float(z_plan.breakdown.get("conj ψ(G) slice (resident)", 0.0))
+                else (float(z_plan.breakdown.get("conj ψ(G) slice (device_passes)", 0.0))
                       if z_plan.source == "device_passes" else 0.0)
             )
             mb_base = float(z_plan.min_config_bytes if for_min_p else z_plan.hwm_bytes)
@@ -576,8 +578,8 @@ def _gw_stages_and_routes(
         if (cct_spill or fac_spill) and not is_cpu:
             host_extra = max(host_extra, psi_dev)
 
-        vq_b = inv.vq_1q_bytes(deck, ranks, budget=budget, platform=backend) + bisp_extra_v
-        vq_1q_host = (not is_cpu) and (nq > 1) and ((2.0 * QM + F + M) > budget)
+        vq_base, vq_1q_host = inv.vq_1q_route(deck, ranks, budget=budget, platform=backend)
+        vq_b = vq_base + bisp_extra_v
         if vq_1q_host:
             host_extra = max(host_extra, QM)
         vq_lbl = "1-q V(q) face GEMM (B host)" if vq_1q_host else "1-q V(q) face GEMM (B+V+M)"
@@ -614,22 +616,35 @@ def _gw_stages_and_routes(
         alloc_room_est = max(0.0, budget - 2.0 * QM - F)
         qc = dyson_q_chunk(mu, nq, ranks, budget, contexts=dyson_contexts,
                            allocator_room=alloc_room_est)
-        try:
-            d_room = dyson_room(mu, nq, ranks, budget, dyson_contexts, alloc_room_est, q_chunk=qc)
-            with _warnings.catch_warnings():
-                _warnings.simplefilter("ignore", RuntimeWarning)
-                lu_ws = (dyson_lu_workspace(mu, px, py, platform=backend, room=d_room) if ranks > 1
-                         else _lx_mem.Term(source="one rank"))
-        except ValueError:
-            lu_ws = None
-        except RuntimeError:
-            lu_ws = _lx_mem.Term(source="preflight: outside calibrated vendor range")
+        def _query_lu_ws(tier: int):
+            if ranks <= 1:
+                return _lx_mem.Term(source="one rank")
+            qc_t = qc if tier == 0 else 1
+            ar_t = (alloc_room_est if tier == 0
+                    else max(0.0, budget - (QM if tier == 1 else 0.0) - F))
+            try:
+                d_rm = dyson_room(mu, nq, ranks, budget, dyson_contexts, ar_t,
+                                  q_chunk=qc_t, host_staged_tier=tier)
+                with _warnings.catch_warnings():
+                    _warnings.simplefilter("ignore", RuntimeWarning)
+                    return dyson_lu_workspace(mu, px, py, platform=backend, room=d_rm)
+            except ValueError:
+                return None
+            except RuntimeError:
+                return _lx_mem.Term(source="preflight: outside calibrated vendor range")
+
+        lu_ws = _query_lu_ws(0)
+        lu_ws_t1 = _query_lu_ws(1)
+        lu_ws_t2 = _query_lu_ws(2)
         lu_ws_bytes = float(lu_ws.at(ranks)) if lu_ws is not None else 0.0
+        lu_ws_t1_bytes = float(lu_ws_t1.at(ranks)) if lu_ws_t1 is not None else None
+        lu_ws_t2_bytes = float(lu_ws_t2.at(ranks)) if lu_ws_t2 is not None else None
         scr_plan = screening_host_staging_plan(
             n_mu=mu, n_q=nq, ranks=ranks, F_bytes=F, budget_bytes=budget,
             platform=backend, mode=mode, trs_allowed=bool(trs_allowed),
             persist_w0=bool(persist_w0), contexts_bytes=dyson_contexts,
-            lu_ws_res_bytes=lu_ws_bytes, qc_res=qc,
+            lu_ws_res_bytes=lu_ws_bytes, lu_ws_t1_bytes=lu_ws_t1_bytes,
+            lu_ws_t2_bytes=lu_ws_t2_bytes, qc_res=qc,
             host_budget_bytes=(None if is_cpu else inv.HOST_SHARE),
         )
         scr_host_staged = (scr_plan.mode == "host_staged")
@@ -658,14 +673,8 @@ def _gw_stages_and_routes(
             and dyson_local_ws <= room
             and not (nq < ranks and single_eigh_ws > single_dist_thresh and layout != "local")
         )
-        if dyson_local_ok or lu_ws is None:
-            w_dyson_b = dyson_local_total
-            w_dyson_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
-            w_dyson_lbl = "local Dyson 1-round (5*n2+3QM)"
-            dyson_route = "local-batch"
-            dyson_reason = (f"fits room (<= {fmt_gb(room)})" if dyson_local_ok
-                            else f"no dist LU; ws {fmt_gb(dyson_local_ws)} > room")
-        elif scr_host_staged:
+        staged_lu_ok = (lu_ws_t1 is not None) if scr_plan.dyson_tier == 1 else (lu_ws_t2 is not None)
+        if scr_host_staged and (not dyson_local_ok) and staged_lu_ok:
             w_dyson_b = (
                 float(scr_plan.dyson_t1_bytes if scr_plan.dyson_tier == 1 else scr_plan.dyson_t2_bytes)
                 + bisp_extra_v
@@ -674,6 +683,13 @@ def _gw_stages_and_routes(
             w_dyson_lbl = f"1-q host Dyson T{scr_plan.dyson_tier} + LU+ctx"
             dyson_route = "distributed-face"
             dyson_reason = f"host-staged T{scr_plan.dyson_tier} (1-q)"
+        elif dyson_local_ok or lu_ws is None:
+            w_dyson_b = dyson_local_total
+            w_dyson_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
+            w_dyson_lbl = "local Dyson 1-round (5*n2+3QM)"
+            dyson_route = "local-batch"
+            dyson_reason = (f"fits room (<= {fmt_gb(room)})" if dyson_local_ok
+                            else f"no dist LU; ws {fmt_gb(dyson_local_ws)} > room")
         else:
             w_dyson_b = dyson_dist_total
             w_dyson_scale = "O(1)"
@@ -755,6 +771,7 @@ def _gw_stages_and_routes(
     keep_v = bool(include_hartree) if self_consistent is None else bool(self_consistent)
     v_kept = QM if keep_v else 0.0
     pole_store = 0.0
+    pole_host = 0.0
     if mode == "x_only":
         tau_res = QM + F + bisp_extra_f + bisp_extra_v
         fit_b = 0.0
@@ -773,7 +790,10 @@ def _gw_stages_and_routes(
             fit_base = max(3.0 * QM + F, (2.5625 if trs_allowed else 3.5625) * QM + F + 2.0 * M)
             fit_b = fit_base + (QM if keep_v else 0.0) + bisp_extra_f + bisp_extra_v
             fit_lbl = "GN-PPM fit (Wc pair, V freed)"
-        pole_store = (1.5 if trs_allowed else 2.5) * QM
+        # Broken-TRS allocates B_branch = B +/- B_odd alongside Omega, B, B_odd (3.5*QM device;
+        # only 2.5*QM stored on host since B_branch is materialized on device per branch).
+        pole_store = (1.5 if trs_allowed else 3.5) * QM
+        pole_host = (1.5 if trs_allowed else 2.5) * QM
         tau_res = v_kept + pole_store + F + bisp_extra_f + bisp_extra_v
     else:
         fit_b = 0.0
@@ -805,7 +825,7 @@ def _gw_stages_and_routes(
         sig_scale = "O(1)"
         tau_sweep_b = base_no_poles + pole_store / float(k_slabs) + sig_pass_face
         sig_lbl = f"Sigma face + {k_slabs}-slab host poles"
-        host_extra = max(host_extra, pole_store)
+        host_extra = max(host_extra, pole_host)
     else:
         sig_layout = "face"
         sig_scale = "O(1)"
@@ -831,10 +851,10 @@ def _gw_stages_and_routes(
         if scr_host_staged:
             hartree_base = F + bisp_extra_f + bisp_extra_v
         elif is_cpu:
+            # On CPU, Hartree runs before fit_ppm while V_q + W roles remain in shared RAM.
             hartree_base = (
-                tau_res if keep_v
-                else (QM + (2.0 * QM if is_ppm else (QM if mode != "x_only" else 0.0))
-                      + F + bisp_extra_f + bisp_extra_v)
+                QM + (2.0 * QM if is_ppm else (QM if mode != "x_only" else 0.0))
+                + F + bisp_extra_f + bisp_extra_v
             )
         else:
             # Wave 23 spills idle W_by_role across Hartree on accelerators.

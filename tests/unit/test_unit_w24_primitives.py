@@ -140,3 +140,49 @@ def test_sigma_pass_bytes_face_has_zero_sum_copy():
     # only nb_sig projection faces + tile row bytes.
     assert p_face["new"] < 5e9
     assert p_axis["new"] > 70e9
+
+
+def test_gamma_only_slice_host_spill_cpu_delete_safe_and_qhost_checks():
+    """Aud3 #5 & #15 + Aud1 H2: Gamma-only CPU slice_host_spill copy & QHostSpill checks."""
+    from common.collectives import (
+        allocate_q_host_spill,
+        device_put_process_local,
+        restore_from_host,
+        restore_q_host_spill,
+        slice_host_spill,
+        spill_to_host,
+        spill_to_q_host,
+        write_q_host_slice,
+    )
+
+    mesh = _mesh4((2, 2))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rng = np.random.default_rng(2480)
+    data_1q = (rng.normal(size=(1, 8, 8)) + 1j * rng.normal(size=(1, 8, 8))).astype(np.complex128)
+    arr_1q = device_put_process_local(data_1q, face)
+    sp = spill_to_host(arr_1q)
+    # Aud3 #5: slicing [0:1] of a Gamma-only CPU HostSpill must return an independent copy.
+    sl = slice_host_spill(sp, 0, 1)
+    sl.delete()
+    restored = restore_from_host(sp)
+    np.testing.assert_allclose(np.asarray(restored), data_1q, rtol=0, atol=0)
+
+    # Aud3 #15: write_q_host_slice validates dtype and sharding.
+    qsp = allocate_q_host_spill((2, 8, 8), jnp.complex128, face)
+    bad_dtype = device_put_process_local(np.zeros((1, 8, 8), dtype=np.float64), face)
+    with pytest.raises(ValueError, match="dtype"):
+        write_q_host_slice(qsp, 0, bad_dtype)
+    bad_sh = device_put_process_local(
+        np.zeros((1, 8, 8), dtype=np.complex128), NamedSharding(mesh, P()))
+    with pytest.raises(ValueError, match="sharding"):
+        write_q_host_slice(qsp, 0, bad_sh)
+
+    # Aud1 H2: single-local-device restore_q_host_spill(consume=True) path.
+    mesh1 = Mesh(np.array([jax.devices()[0]]).reshape(1, 1), ("x", "y"))
+    face1 = NamedSharding(mesh1, P(None, "x", "y"))
+    data_3q = (rng.normal(size=(3, 6, 6)) + 1j * rng.normal(size=(3, 6, 6))).astype(np.complex128)
+    arr_3q = device_put_process_local(data_3q, face1)
+    qsp1 = spill_to_q_host(arr_3q, delete=False)
+    out_3q = restore_q_host_spill(qsp1, consume=True)
+    assert all(slot is None for slot in qsp1.q_shards)
+    np.testing.assert_allclose(np.asarray(out_3q), data_3q, rtol=0, atol=0)

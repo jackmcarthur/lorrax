@@ -756,6 +756,12 @@ def write_q_host_slice(spill: QHostSpill, q0: int, arr, *, delete: bool = True) 
     if tuple(int(s) for s in arr.shape[1:]) != spill.shape[1:]:
         raise ValueError(
             f"write_q_host_slice tail shape {tuple(arr.shape[1:])} != {spill.shape[1:]}")
+    if np.dtype(arr.dtype) != np.dtype(spill.dtype):
+        raise ValueError(
+            f"write_q_host_slice dtype {np.dtype(arr.dtype)} != {np.dtype(spill.dtype)}")
+    if arr.sharding != spill.sharding:
+        raise ValueError(
+            f"write_q_host_slice sharding {arr.sharding!r} != {spill.sharding!r}")
     for i in range(w):
         spill.q_shards[q0_i + i] = {}
     for shard in arr.addressable_shards:
@@ -819,7 +825,10 @@ def slice_host_spill(spill: "HostSpill | QHostSpill", q0: int, q1: int):
         arrays = []
         for dev, buf in spill.shards:
             if isinstance(buf, jax.Array):
-                arrays.append(buf[q0_i:q1_i])
+                if q0_i == 0 and q1_i == int(buf.shape[0]):
+                    arrays.append(buf.copy())
+                else:
+                    arrays.append(buf[q0_i:q1_i])
             else:
                 arrays.append(jax.device_put(
                     np.ascontiguousarray(buf[q0_i:q1_i]), dev))
@@ -843,15 +852,27 @@ def restore_q_host_spill(spill: QHostSpill, *, consume: bool = False):
                 f"QHostSpill slot q={q} is unallocated or was already released")
     local_devices = list(spill.q_shards[0].keys())
     arrays = []
-    for dev in local_devices:
-        if nq == 1:
-            cat = spill.q_shards[0][dev]
-        else:
-            cat = np.concatenate([spill.q_shards[q][dev] for q in range(nq)], axis=0)
-        arrays.append(jax.device_put(cat, dev))
-    if consume:
+    if nq > 1 and consume and len(local_devices) == 1:
+        # Copy and release one q slab at a time so host RSS stays bounded near
+        # 1*QM + 1*M instead of peaking at 2*QM during np.concatenate.
+        dev = local_devices[0]
+        q0_arr = spill.q_shards[0][dev]
+        cat = np.empty((nq,) + tuple(int(s) for s in q0_arr.shape[1:]), dtype=q0_arr.dtype)
         for q in range(nq):
+            cat[q:q + 1] = spill.q_shards[q][dev]
             spill.q_shards[q] = None
+        arrays.append(jax.device_put(cat, dev))
+        del cat
+    else:
+        for dev in local_devices:
+            if nq == 1:
+                cat = spill.q_shards[0][dev]
+            else:
+                cat = np.concatenate([spill.q_shards[q][dev] for q in range(nq)], axis=0)
+            arrays.append(jax.device_put(cat, dev))
+        if consume:
+            for q in range(nq):
+                spill.q_shards[q] = None
     return jax.make_array_from_single_device_arrays(spill.shape, spill.sharding, arrays)
 
 

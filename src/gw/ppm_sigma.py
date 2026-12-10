@@ -1312,9 +1312,20 @@ def _ppm_1q_mask_odd_field(d_q, live_q):
     )
 
 
-@partial(jax.jit, donate_argnums=(0,))
-def _update_q_slice(dest, src_1q, q0):
-    return jax.lax.dynamic_update_slice_in_dim(dest, src_1q, q0, axis=0)
+@lru_cache(maxsize=16)
+def _sharded_zeros_program(shape: tuple[int, ...], sharding):
+    """Sharded zero array allocator safe on multi-process GPU (never allocates P*QM)."""
+    return jax.jit(lambda: jnp.zeros(shape, dtype=jnp.complex128), out_shardings=sharding)
+
+
+@lru_cache(maxsize=16)
+def _update_q_slice_program(sharding):
+    """In-place 1-q dynamic update preserving explicit output sharding on multi-process GPU."""
+    return jax.jit(
+        lambda dest, src_1q, q0: jax.lax.dynamic_update_slice_in_dim(dest, src_1q, q0, axis=0),
+        donate_argnums=(0,),
+        out_shardings=sharding,
+    )
 
 
 def _compute_invalid_static_sigma(
@@ -1844,7 +1855,7 @@ def compute_sigma_c_ppm_omega_grid(
                 om_q = _coll.slice_host_spill(ppm.Omega_q, q, q + 1)
                 val_q = (
                     _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
-                    if has_valid_mask else jnp.ones(om_q.shape, dtype=bool)
+                    if has_valid_mask else jnp.ones_like(om_q, dtype=bool)
                 )
                 nt_q, ni_q = jax.device_get(_ppm_1q_invalid_counts(om_q, val_q))
                 n_total_q[q] = int(nt_q)
@@ -1873,8 +1884,9 @@ def compute_sigma_c_ppm_omega_grid(
             q_shard = NamedSharding(mesh_xy, P(None, "x", "y"))
             rep0 = NamedSharding(mesh_xy, P())
             fb_dev = _coll.device_put_process_local(np.float64(fallback_val), rep0)
-            W_static_arr = jax.lax.with_sharding_constraint(
-                jnp.zeros(ppm.B_q.shape, dtype=jnp.complex128), q_shard)
+            W_static_arr = _sharded_zeros_program(
+                tuple(int(s) for s in ppm.B_q.shape), q_shard)()
+            _update_q_slice_fn = _update_q_slice_program(q_shard)
             for q in range(nq_h):
                 if int(n_invalid_q[q]) == 0:
                     continue
@@ -1882,13 +1894,13 @@ def compute_sigma_c_ppm_omega_grid(
                 b_q = _coll.slice_host_spill(ppm.B_q, q, q + 1)
                 val_q = (
                     _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
-                    if has_valid_mask else jnp.ones(om_q.shape, dtype=bool)
+                    if has_valid_mask else jnp.ones_like(om_q, dtype=bool)
                 )
                 w_st_q = _ppm_1q_reconstruct_invalid_static(om_q, b_q, val_q, fb_dev)
                 if isinstance(val_q, jax.Array) and not val_q.is_deleted():
                     val_q.delete()
                 q0_i = _coll.device_put_process_local(np.int32(q), rep0)
-                W_static_arr = _update_q_slice(W_static_arr, w_st_q, q0_i)
+                W_static_arr = _update_q_slice_fn(W_static_arr, w_st_q, q0_i)
                 if isinstance(w_st_q, jax.Array) and not w_st_q.is_deleted():
                     w_st_q.delete()
             green_cache = {}
@@ -1955,7 +1967,7 @@ def compute_sigma_c_ppm_omega_grid(
             b_q = _coll.slice_host_spill(ppm.B_q, q, q + 1)
             val_q = (
                 _coll.slice_host_spill(ppm.valid_mask_q, q, q + 1)
-                if has_valid_mask else jnp.ones(om_q.shape, dtype=bool)
+                if has_valid_mask else jnp.ones_like(om_q, dtype=bool)
             )
             if consume_ppm and has_valid_mask and isinstance(ppm.valid_mask_q, _coll.QHostSpill):
                 _coll.release_q_slice(ppm.valid_mask_q, q, q + 1)

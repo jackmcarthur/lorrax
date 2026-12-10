@@ -5760,8 +5760,14 @@ def compute_photon_bank(wfns, wfns_transverse, meta, config, *, mesh_xy, sym,
                 basis.unpack_axis(vector, -1)
                 for basis, vector in zip((mu_bases[0],) + (mu_bases[1],) * 3,
                                          photon_g0_vectors))
+            from common import collectives as _coll
+            _pv_in = (
+                jnp.copy(bank["photon_v"])
+                if _coll._is_cpu_array(bank["photon_v"])
+                else bank["photon_v"]
+            )
             bank["photon_v"] = subtract_bare_tt_from_bank(
-                bank["photon_v"], direct_gamma,
+                _pv_in, direct_gamma,
                 layout=layout, mesh=mesh_xy, wfn=wfn, meta=meta)
     receipt["seconds"]["endpoints_and_V"] = time.monotonic()-before
     before = time.monotonic()

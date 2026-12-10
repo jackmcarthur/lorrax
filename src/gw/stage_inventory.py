@@ -189,7 +189,8 @@ def sigma_sum_layout(d: Deck, P: int, *, budget: float | None = None,
     is_tan = bool(d.n_pole) or mode in ("mpa", "tangential")
     is_ppm = mode in ("gn_ppm", "hl_ppm") and not is_tan
     if is_ppm:
-        sig_res = (1.5 if d.trs else 2.5) * u["QM"] + u["F"]
+        # Broken-TRS allocates B_branch = B +/- B_odd alongside Omega, B, B_odd (3.5*QM).
+        sig_res = (1.5 if d.trs else 3.5) * u["QM"] + u["F"]
     elif mode == "x_only":
         sig_res = u["QM"] + u["F"]
     else:
@@ -212,9 +213,9 @@ def _p(stage, operands, xla, src_ops, src_xla, ranks):
                         xla=memory.Term(float(xla), source=src_xla), ranks=int(ranks), label=stage)
 
 
-def vq_1q_bytes(d: Deck, P: int, *, budget: float | None = None,
-                platform: str = "CUDA") -> float:
-    """Post-W22/W24 1-q scanned ``V(q)`` face-finalize peak bytes per rank.
+def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
+                platform: str = "CUDA") -> tuple[float, bool]:
+    """Post-W22/W24 1-q scanned ``V(q)`` face-finalize ``(peak_bytes, uses_1q_host)``.
 
     Resident: ``2*QM + F + M + 16*(Q+6)*mu*g_tile/P``.
     Wave 24B automatic 1-q ``QHostSpill`` (accelerators only, when resident > budget
@@ -235,8 +236,14 @@ def vq_1q_bytes(d: Deck, P: int, *, budget: float | None = None,
     is_cpu = str(platform or "CUDA").strip().upper() == "CPU"
     if (not is_cpu) and d.nq > 1 and budget is not None and resident > float(budget):
         loop_peak = float(u["F"] + 2.0 * u["M"] + C16 * 7.0 * u["mu"] * g_tile / P)
-        return max(float(u["QM"] + u["F"]), loop_peak)
-    return resident
+        return max(float(u["QM"] + u["F"]), loop_peak), True
+    return resident, False
+
+
+def vq_1q_bytes(d: Deck, P: int, *, budget: float | None = None,
+                platform: str = "CUDA") -> float:
+    """Post-W22/W24 1-q scanned ``V(q)`` face-finalize peak bytes per rank."""
+    return vq_1q_route(d, P, budget=budget, platform=platform)[0]
 
 
 def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
@@ -258,11 +265,15 @@ def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
     L = u["mu"] // px
     g = max(1, -(-L // 256))
     R, windows = sigma_row_plan(**sizes, cuts=lambda: range(g, L, g), fused_w=fused_w)
+    scratch_fn = (
+        (lambda rows: klead_unfold_scratch_bytes(d.kgrid, d.ns, rows * (u["mu"] // py),
+                                                 optin=OPTIN_SMEM, fused_w=True))
+        if fused_w else (lambda _rows: 0)
+    )
     price = sigma_pass_bytes(
         **sizes, R=R, passes=len(windows), sum_layout=sum_layout,
         stores_rows_in_kernel=fused_w, fused_w=fused_w,
-        scratch=lambda rows: klead_unfold_scratch_bytes(d.kgrid, d.ns, rows * (u["mu"] // py),
-                                                        optin=OPTIN_SMEM, fused_w=fused_w))
+        scratch=scratch_fn)
     return price["new"]
 
 
@@ -383,7 +394,7 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
     z = zeta_plan(d, P, budget=local_budget, platform=platform)
     psi_dev = (
         PsiG if z.source == "resident"
-        else (float(z.breakdown.get("conj ψ(G) slice (resident)", 0.0))
+        else (float(z.breakdown.get("conj ψ(G) slice (device_passes)", 0.0))
               if z.source == "device_passes" else 0.0)
     )
     # ISDF setup + I/O: load_parent_psi_G chunks band reads via route_g_load_band_chunk
@@ -414,9 +425,10 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
     whole_q = -(-d.nq // P)
     cpu_eigh_pool = (2.5 * M) if is_cpu else 0.0
     dist_eigh_extra = (5.0 * M if d.nq > 1 else 6.0 * M) + ctx1 + cpu_eigh_pool
+    fac_budget = local_budget if budget is None else float(budget)
     fac_loc_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + 2.0 * QM + 5.5 * whole_q * n2) > 0.75 * local_budget)
-    fac_dist_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + QM + dist_eigh_extra) > 0.75 * dist_budget)
-    fac_dist_1q_host = (not is_cpu) and (d.nq > 1) and ((F + QM + dist_eigh_extra) > dist_budget)
+    fac_dist_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + QM + dist_eigh_extra) > 0.75 * fac_budget)
+    fac_dist_1q_host = (not is_cpu) and (d.nq > 1) and ((F + QM + dist_eigh_extra) > fac_budget)
     st["zeta factor B"] = (
         ("local", _p("zeta factor", (0.0 if fac_loc_spill else psi_dev) + F + QM,
                      5.5 * whole_q * n2 + QM,
@@ -434,33 +446,49 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
                                        "faces + CPU ZStore" if cpu_zstore > 0 else "faces",
                                        f"plan_zeta_route_g ({z.source}, {z.n_r_passes} pass) smallest config",
                                        P)),)
-    # V(q) on route G: unified with vq_1q_bytes() (resident or 1-q QHostSpill).
-    vq_tot = vq_1q_bytes(d, P, budget=local_budget, platform=platform)
-    vq_res = (QM + F) if (not is_cpu and d.nq > 1 and (2.0 * QM + F + M) > local_budget) else (2.0 * QM + F)
+    # V(q) on route G: unified with vq_1q_route() (resident or 1-q QHostSpill).
+    vq_tot, vq_1q_host = vq_1q_route(d, P, budget=local_budget, platform=platform)
+    vq_res = (QM + F) if vq_1q_host else (2.0 * QM + F)
     st["V(q)"] = (("only", _p("V(q)", min(vq_tot, vq_res), max(0.0, vq_tot - min(vq_tot, vq_res)),
-                              "V(q) + faces (B 1-q host)" if vq_res == QM + F else "B + V accumulator + faces",
+                              "V(q) + faces (B 1-q host)" if vq_1q_host else "B + V accumulator + faces",
                               f"plan_zeta_route_g G tile (g_tile={z.g_tile}) [{trace}]", P)),)
     # W Dyson + automatic Wave 24C host-staged screening plan (single source of truth).
     contexts = ctx1 + ctx2
+    # When budget is None, dist_budget = BUDGET["distributed"] already withholds ctx1;
+    # evaluate pre-context headroom against local_budget to avoid double-counting ctx1.
+    dyson_budget = local_budget if budget is None else float(budget)
     # Wave 23 cross-role spill keeps only V_q + chi0 + F live during Dyson (not 3*QM).
-    alloc_room = max(0.0, dist_budget - 2.0 * QM - F)
-    q_chunk = dyson_q_chunk(mu, d.nq, P, dist_budget, contexts=contexts,
+    alloc_room = max(0.0, dyson_budget - 2.0 * QM - F)
+    q_chunk = dyson_q_chunk(mu, d.nq, P, dyson_budget, contexts=contexts,
                             allocator_room=alloc_room)
-    try:
-        room = dyson_room(mu, d.nq, P, dist_budget, contexts, alloc_room,
-                          q_chunk=q_chunk)
-        lu_ws = (dyson_lu_workspace(mu, px, py, platform=platform, room=room) if P > 1
-                 else memory.Term(source="one rank: no mesh LU"))
-    except ValueError:
-        lu_ws = None
+
+    def _query_lu_ws(tier: int):
+        if P <= 1:
+            return memory.Term(source="one rank: no mesh LU")
+        qc_t = q_chunk if tier == 0 else 1
+        ar_t = (alloc_room if tier == 0
+                else max(0.0, dyson_budget - (QM if tier == 1 else 0.0) - F))
+        try:
+            rm_t = dyson_room(mu, d.nq, P, dyson_budget, contexts, ar_t,
+                              q_chunk=qc_t, host_staged_tier=tier)
+            return dyson_lu_workspace(mu, px, py, platform=platform, room=rm_t)
+        except ValueError:
+            return None
+
+    lu_ws = _query_lu_ws(0)
+    lu_ws_t1 = _query_lu_ws(1)
+    lu_ws_t2 = _query_lu_ws(2)
     lu_ws_bytes = float(lu_ws.at(P)) if lu_ws is not None else 0.0
+    lu_ws_t1_bytes = float(lu_ws_t1.at(P)) if lu_ws_t1 is not None else None
+    lu_ws_t2_bytes = float(lu_ws_t2.at(P)) if lu_ws_t2 is not None else None
     mode = str(d.compute_mode or "gn_ppm").strip().lower()
     is_ppm = mode in ("gn_ppm", "hl_ppm") and not d.n_pole
     scr_plan = screening_host_staging_plan(
-        n_mu=mu, n_q=d.nq, ranks=P, F_bytes=F, budget_bytes=dist_budget,
+        n_mu=mu, n_q=d.nq, ranks=P, F_bytes=F, budget_bytes=dyson_budget,
         platform=platform, mode=mode, trs_allowed=bool(d.trs),
         persist_w0=bool(d.persist_w0), contexts_bytes=contexts,
-        lu_ws_res_bytes=lu_ws_bytes, qc_res=q_chunk,
+        lu_ws_res_bytes=lu_ws_bytes, lu_ws_t1_bytes=lu_ws_t1_bytes,
+        lu_ws_t2_bytes=lu_ws_t2_bytes, qc_res=q_chunk,
         host_budget_bytes=(None if is_cpu else HOST_SHARE),
     )
     host_staged = (scr_plan.mode == "host_staged")
@@ -477,12 +505,20 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
         contexts, source=f"lxkit.legs {platform} contexts"), lu_ws,
         q_chunk=q_chunk)
     beside = _p("W", F, 0.0, "faces", "", P)
-    if host_staged and lu_ws is not None:
+    staged_lu_ok = (lu_ws_t1 is not None) if scr_plan.dyson_tier == 1 else (lu_ws_t2 is not None)
+    if host_staged and staged_lu_ok:
         staged_w_tot = scr_plan.dyson_t1_bytes if scr_plan.dyson_tier == 1 else scr_plan.dyson_t2_bytes
         staged_w_res = (QM + F) if scr_plan.dyson_tier == 1 else F
-        dist_price = _p("W", staged_w_res, max(0.0, staged_w_tot - staged_w_res),
-                        "chi0 + faces (V_q on host)" if scr_plan.dyson_tier == 1 else "faces (1-q host Dyson)",
-                        f"Wave 24C host-staged 1-q Dyson T{scr_plan.dyson_tier} + LU + ctx", P)
+        staged_ctx_term = memory.Term(contexts, source=f"lxkit.legs {platform} contexts")
+        dist_price = memory.Price(
+            operands=memory.Term(float(staged_w_res),
+                                 source="chi0 + faces (V_q on host)" if scr_plan.dyson_tier == 1
+                                 else "faces (1-q host Dyson)"),
+            xla=memory.Term(max(0.0, float(staged_w_tot) - float(staged_w_res) - float(contexts)),
+                            source=f"Wave 24C host-staged 1-q Dyson T{scr_plan.dyson_tier} + LU"),
+            outside=staged_ctx_term,
+            ranks=int(P), label="W",
+        )
         st["W"] = (("local", loc + beside), ("distributed", dist_price))
     else:
         st["W"] = (("local", loc + beside),) + (
@@ -526,7 +562,8 @@ def _stage_prices(d: Deck, P: int, *, budget: float | None = None,
             f"Wave 23 donated 1-q fit + bool mask [{trace}]", P)),)
     # Sigma tau sweep: chooses axis when tau_res + sig_axis_new fits budget, else face;
     # on accelerators, auto-slabs host pole_store into K slabs if face still exceeds budget.
-    pole_store = ((1.5 if d.trs else 2.5) * QM) if is_ppm else 0.0
+    # Broken-TRS allocates B_branch = B +/- B_odd alongside Omega, B, B_odd (3.5*QM device).
+    pole_store = ((1.5 if d.trs else 3.5) * QM) if is_ppm else 0.0
     tau_res = (pole_store + F) if is_ppm else ex_res_cpu
     sig_axis_new = _sigma_new(d, P, static=False, sum_layout="axis", platform=platform, mesh_shape=(px, py))
     sig_face_new = _sigma_new(d, P, static=False, sum_layout="face", platform=platform, mesh_shape=(px, py))

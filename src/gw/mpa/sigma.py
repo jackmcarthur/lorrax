@@ -3096,11 +3096,16 @@ def choose_sigma_pole_slabs(
             ),
         )
         nu = n_rmu // py
+        from common.fft_helpers import rocm_kbox_target
+        _stores_in_kern = (
+            backend == "mathdx"
+            or rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns) is not None
+        )
         price = sigma_pass_bytes(
             nk=nk, n_parent=n_parent, n_w=n_w, nb=nb, nb_sig=nb_sig,
             n_rmu=n_rmu, ns=ns, px=px, py=py, partner=partner, static=False,
             R=R, passes=len(windows), sum_layout="face",
-            stores_rows_in_kernel=(backend == "mathdx"),
+            stores_rows_in_kernel=_stores_in_kern,
             fused_w=use_fused_w,
             scratch=lambda rows: (
                 klead_unfold_scratch_bytes(kgrid_t, ns, int(rows) * int(nu), fused_w=True)
@@ -3158,6 +3163,7 @@ def _integrate_sigma_batches(
     matrix_counts=None,
     print_fn,
     consume_poles=False,
+    owns_batches=False,
     already_packed=False,
     sector_label=None,
     host_pole_source=None,
@@ -3618,12 +3624,13 @@ def _integrate_sigma_batches(
                     meta.mu_basis, Omega, B, B_odd, consume=consume_poles)
             width = 0 if synthesis else int(Omega.shape[0])
             if not synthesis and slab_plan is not None:
+                _del_spilled = bool(consume_poles or owns_batches)
                 om_slabs = _spill_pole_4d_to_host_slabs(
-                    Omega, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=consume_poles)
+                    Omega, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=_del_spilled)
                 b_slabs = _spill_pole_4d_to_host_slabs(
-                    B, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=consume_poles)
+                    B, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=_del_spilled)
                 d_slabs = _spill_pole_4d_to_host_slabs(
-                    B_odd, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=consume_poles)
+                    B_odd, slab_plan.slab_starts, slab_plan.S_rows, mesh_xy, delete=_del_spilled)
                 for slab_idx in range(slab_plan.n_slabs):
                     Omega_s = Omega if om_slabs is None else _stage_host_slab(om_slabs, slab_idx)
                     B_s = _stage_host_slab(b_slabs, slab_idx)
@@ -4308,6 +4315,7 @@ def integrate_sigma_store(
             tau_kernel_factory=tau_kernel_factory, omega_grid_ry=omega_grid_ry,
             keep_branches=keep_branches, matrix_counts=matrix_counts,
             print_fn=print_fn, consume_poles=consume_source,
+            owns_batches=(not isinstance(reader, MemoryPoleSource)),
             already_packed=bool(getattr(reader, "already_packed", False)),
             host_pole_source=(reader if is_host_mem else None),
             pole_meta=p_meta,
@@ -4929,7 +4937,8 @@ def compute_sigma_c_mpa_omega_grid(
                     tau_capacity=geometry.get("sc_tau_capacity"),
                     tau_kernel_factory=tau_kernel_factory, omega_grid_ry=grid_ry,
                     keep_branches=keep_branches, matrix_counts=band_matrix_counts,
-                    print_fn=print_fn, consume_source=consume_source,
+                    print_fn=print_fn,
+                    consume_source=(consume_source and not (ordered_residues and odd_reference)),
                     _force_pole_slabs=_force_pole_slabs)
         # odd_reference=False: the caller builds its own D=0 reference (the GN
         # arm does, in ppm_pipeline), so a second twin here would be a whole
@@ -4948,6 +4957,7 @@ def compute_sigma_c_mpa_omega_grid(
             tau_kernel_factory=tau_kernel_factory, omega_grid_ry=grid_ry,
             matrix_counts=band_matrix_counts,
             print_fn=lambda *args, **kwargs: None,
+            consume_source=consume_source,
             _force_pole_slabs=_force_pole_slabs)
         return _attach_ordered_odd_sigma(total, even)
 

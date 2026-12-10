@@ -2307,7 +2307,6 @@ def build_fH_R(ctilde: jax.Array, enk_sigma: jax.Array,
                 "spill; fH eigenspaces and active character evaluated in "
                 "separate path passes")
             active_R_handle = spill_to_host(active_R)
-            active_R.delete()
             del active_R
 
         extra_op = (1.0 + (float(backmap_work.shape[2]) / max(float(_rank), 1.0)

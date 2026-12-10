@@ -2434,6 +2434,7 @@ class GWProductionReport(ProductionReport):
             screening_support = (screening_total - chi0 - w_screen
                                  - inside(minimax) - inside(w_persist)
                                  - inside(sig_ppm_fit) - inside(sig_x)
+                                 - inside(outer_prefixed("sigma.input_wait"))
                                  - sum(value for _, value in screening_details)).floor()
             sigma_refit = outer_prefixed("sigma.rule_refit")
             sigma_plan = outer_prefixed("sigma.rule_plan") - sigma_refit
