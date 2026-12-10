@@ -1544,19 +1544,22 @@ def _runs():
     return json.loads(DATA.read_text())["runs"]
 
 
-#: Stages whose Wave 21/22 redesign strictly lowered peak HBM relative to the historical
-#: Nov-2026 baseline in ``stage_peaks_measured.json`` (bounded CCT, width-1 validation,
-#: IBZ-sliced chi0, nV=1 on slabs, early V_q/Wci_q/Wc0_q release). For these stages the
-#: modern priced peak must stay below the historical peak (ratio >= lo) without losing
-#: tight calibration on unchanged stages (ISDF load, V(q), W, Hartree, tangential).
+#: Stages whose Wave 21-24 redesigns strictly lowered peak HBM relative to the historical
+#: Nov-2026 baseline in ``stage_peaks_measured.json`` (chunked ISDF load, bounded CCT,
+#: width-1 validation, 1-q V(q), IBZ-sliced chi0, nV=1 on slabs, W spill across Sigma_x/Hartree,
+#: early V_q/Wci_q/Wc0_q release, and face-borrowed Sigma/chi0).
 W22_REDUCED_STAGES = frozenset({
+    "ISDF load",
     "ISDF setup + I/O",
     "Coulomb all-q validation",
     "zeta C = (psi psi)(psi psi)^H",
     "zeta factor B",
+    "V(q)",
     "chi0",
     "W slice to IBZ",
     "GN-PPM fit",
+    "Sigma exchange",
+    "Sigma Hartree",
     "Sigma tau sweep",
     "Sigma other",
 })
@@ -1621,4 +1624,5 @@ def test_chi0_axis_banks_grow_with_the_mesh_side():
     assert u4["F"] * 2 + u4["QM"] + u4["F"] + slab.nq * u4["M"] > BUDGET["local"]
     face = chi0_route(slab, 4)
     assert face["layout"] == "face"
-    assert u4["F"] + slab.nq * u4["M"] < face["xla"] <= u4["F"] + slab.nq * u4["M"] + (1 << 30)
+    # face_raw_b=True borrows canonical psi_nmu directly (zero extra full-F copy).
+    assert slab.nq * u4["M"] < face["xla"] <= slab.nq * u4["M"] + (1 << 30)

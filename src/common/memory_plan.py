@@ -238,12 +238,15 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
     ps = plan.peak_stage
     peak_name = _short_stage(ps.name)
 
+    is_cpu_plan = str(plan.backend).upper() == "CPU"
     if budget > 0.0:
         pool_bits = []
         if limit > 0.0 and abs(limit - budget) >= 0.05 * GB:
             pool_bits.append(f"pool {fmt_gb(limit)}")
         if total > 0.0 and abs(total - max(limit, budget)) >= 0.05 * GB:
-            pool_bits.append(f"card {fmt_gb(total)}")
+            pool_bits.append(
+                f"node share {fmt_gb(total)}" if is_cpu_plan else f"card {fmt_gb(total)}"
+            )
         pool_prefix = (", ".join(pool_bits) + "; ") if pool_bits else ""
         budget_tail = (
             f"{pool_prefix}{px}x{py} {plan.backend}, P={ranks}, linalg={plan.linalg}"
@@ -264,7 +267,7 @@ def memory_plan_lines(plan: MemoryPlan, *, verbose: bool = False) -> list[str]:
             suffix = (f" (current P={ranks} over budget)"
                       if int(plan.min_square_p) > ranks else "")
             rows.append((
-                "minimum GPUs",
+                "minimum ranks" if is_cpu_plan else "minimum GPUs",
                 f"P >= {int(plan.min_square_p)} ({s_min}x{s_min}) at {fmt_gb(budget)}/rank{suffix}",
             ))
     else:
@@ -349,9 +352,11 @@ def memory_plan_warning(plan: MemoryPlan) -> blocks.Message | None:
     rec_p = plan.min_square_p
     if rec_p is not None and int(rec_p) <= ranks and peak >= 0.85 * budget:
         rec_p = (int(math.isqrt(ranks)) + 1) ** 2
+    is_cpu_plan = str(plan.backend).upper() == "CPU"
+    unit_noun = "ranks" if is_cpu_plan else "GPUs"
     p_hint = (
-        f"run on at least P = {rec_p} GPUs"
-        if rec_p else "increase GPU count (square mesh P)"
+        f"run on at least P = {rec_p} {unit_noun}"
+        if rec_p else f"increase {unit_noun} count (square mesh P)"
     )
     if limit > 0.0 and peak > limit:
         return blocks.Message(
@@ -417,10 +422,12 @@ def _gw_stages_and_routes(
     self_consistent: bool | None = None,
     write_zeta_file: bool = True,
     restart: bool = False,
+    for_min_p: bool = False,
 ) -> tuple[tuple[StageEstimate, ...], tuple[RouteEstimate, ...], float]:
     """Calibrated GWJAX per-stage memory estimator backed by ``gw.stage_inventory``."""
     import warnings as _warnings
     from gw import stage_inventory as inv
+    from gw.screening import screening_host_staging_plan
     from gw.w_isdf import dyson_lu_workspace, dyson_q_chunk, dyson_room, dyson_route_prices
     from lxkit import memory as _lx_mem
 
@@ -463,6 +470,7 @@ def _gw_stages_and_routes(
     bisp_extra_f = (2.0 * c128 * n_par * int(u["nb"]) * max(ns, 2) * mu_t / ranks) if bispinor else 0.0
     bisp_extra_v = (6.0 * c128 * nq * mu_t * mu_t / ranks) if bispinor else 0.0
     ctx1, ctx2 = inv._platform_contexts(backend)
+    is_cpu = str(backend or "CUDA").strip().upper() == "CPU"
     ctx1_pending = 0.0 if layout == "distributed" else ctx1
     tiles_mesh = (mu_raw % px == 0 and mu_raw % py == 0)
 
@@ -477,7 +485,12 @@ def _gw_stages_and_routes(
     single_eigh_ws = float(5.5 * n2)
     coul_local_ws = float(max(1, q_per_rank) * 5.5 * n2)
     fac_core_loc = F + 2.0 * QM + coul_local_ws
-    fac_core_dist = F + ((nq + 5) * M if nq > 1 else 7.0 * M) + ctx1_pending
+    cpu_eigh_pool = (2.5 * M) if is_cpu else 0.0
+    fac_core_dist_res = F + ((nq + 5) * M if nq > 1 else 7.0 * M) + ctx1_pending + cpu_eigh_pool
+    fac_dist_1q_host = (not is_cpu) and (nq > 1) and (fac_core_dist_res > budget)
+    fac_core_dist = (
+        (F + 6.0 * M + ctx1_pending) if fac_dist_1q_host else fac_core_dist_res
+    )
     if layout == "distributed":
         coul_local_ok = False
         coul_reason = "linalg=distributed"
@@ -507,39 +520,76 @@ def _gw_stages_and_routes(
         s2_scale = "O(1)"
         s2_tensor = "restart V(q) + psi(mu) load"
     else:
-        load_b = 4.0 * PsiG + F
+        if fft_ok:
+            z_plan = inv.zeta_plan(deck, ranks, budget=budget, platform=backend)
+            psi_dev = (
+                PsiG if z_plan.source == "resident"
+                else (float(z_plan.breakdown.get("conj ψ(G) slice (resident)", 0.0))
+                      if z_plan.source == "device_passes" else 0.0)
+            )
+            mb_base = float(z_plan.min_config_bytes if for_min_p else z_plan.hwm_bytes)
+            if is_cpu and z_plan.placement == "host":
+                mubatch_b = mb_base + float(z_plan.store_bytes)
+            else:
+                mubatch_b = mb_base
+            if not is_cpu:
+                if z_plan.placement == "host":
+                    host_extra = max(host_extra, float(z_plan.store_bytes) + float(z_plan.psi_host_bytes))
+                elif z_plan.psi_host_bytes > 0.0:
+                    host_extra = max(host_extra, float(z_plan.psi_host_bytes))
+            if z_plan.source == "resident":
+                mb_lbl = "zeta mu-batch (route G)"
+            elif z_plan.source == "host":
+                mb_lbl = "zeta mu-batch (host psi stream)"
+            else:
+                mb_lbl = f"zeta mu-batch ({z_plan.n_r_passes}-pass stream)"
+        else:
+            z_plan = None
+            psi_dev = PsiG
+            mubatch_b = PsiG + F + 2.0 * tile
+            mb_lbl = "zeta mu-batch (route G)"
+
+        load_b = psi_dev + F + min(3.0 * PsiG, 2.0 * tile)
+        load_lbl = (
+            "ISDF psi(G) load (host stream)" if psi_dev == 0.0
+            else "ISDF psi(G) load (chunked)"
+        )
         cct_ws = min((nk + n_par) * (ns ** 2) * M + F, max(4.0 * tile, 2.0 * M))
         cct_core = F + QM + cct_ws
-        cct_spill = (PsiG + cct_core) > budget
-        cct_b = cct_core if cct_spill else (PsiG + cct_core)
+        cct_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + cct_core) > 0.75 * budget)
+        cct_b = cct_core if cct_spill else (psi_dev + cct_core)
         if coul_local_ok:
-            fac_spill = (PsiG + fac_core_loc) > budget
-            factor_b = fac_core_loc if fac_spill else (PsiG + fac_core_loc)
+            fac_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + fac_core_loc) > 0.75 * budget)
+            factor_b = fac_core_loc if fac_spill else (psi_dev + fac_core_loc)
             factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
             factor_lbl = "zeta B eigh (local 5.5*n2)"
         else:
-            fac_spill = (PsiG + fac_core_dist) > budget
-            factor_b = fac_core_dist if fac_spill else (PsiG + fac_core_dist)
-            factor_scale, factor_lbl = "O(1)", "zeta B eigh (dist 1-q)"
-        if cct_spill or fac_spill:
-            host_extra = max(host_extra, PsiG)
-        if fft_ok:
-            z_plan = inv.zeta_plan(deck, ranks, budget=budget)
-            mubatch_b = float(z_plan.min_config_bytes)
-            if z_plan.placement == "host":
-                host_extra = max(host_extra, float(z_plan.store_bytes))
-        else:
-            mubatch_b = PsiG + F + 2.0 * tile
-        vq_b = inv.vq_1q_bytes(deck, ranks, budget=budget) + bisp_extra_v
+            fac_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + fac_core_dist) > 0.75 * budget)
+            factor_b = fac_core_dist if fac_spill else (psi_dev + fac_core_dist)
+            factor_scale = "O(1)"
+            factor_lbl = (
+                "zeta B eigh (1-q host face)" if fac_dist_1q_host
+                else "zeta B eigh (dist 1-q)"
+            )
+            if fac_dist_1q_host:
+                host_extra = max(host_extra, QM)
+        if (cct_spill or fac_spill) and not is_cpu:
+            host_extra = max(host_extra, psi_dev)
+
+        vq_b = inv.vq_1q_bytes(deck, ranks, budget=budget, platform=backend) + bisp_extra_v
+        vq_1q_host = (not is_cpu) and (nq > 1) and ((2.0 * QM + F + M) > budget)
+        if vq_1q_host:
+            host_extra = max(host_extra, QM)
+        vq_lbl = "1-q V(q) face GEMM (B host)" if vq_1q_host else "1-q V(q) face GEMM (B+V+M)"
         val_w = inv.validation_width(deck, ranks, budget=budget)
         val_b = QM + F + inv.VALIDATION_PER_Q * val_w * M
         s2_bytes, s2_scale, s2_tensor = max(
             (
-                (load_b, "O(1)", "ISDF psi(G) load (4*PsiG+F)"),
+                (load_b, "O(1)", load_lbl),
                 (cct_b, "O(1)", "zeta C_q column-tiled"),
                 (factor_b, factor_scale, factor_lbl),
-                (mubatch_b, "O(1)", "zeta mu-batch (route G)"),
-                (vq_b, "O(1)", "1-q V(q) face GEMM (B+V+M)"),
+                (mubatch_b, "O(1)", mb_lbl),
+                (vq_b, "O(1)", vq_lbl),
                 (val_b, "O(1)", f"Coulomb check ({val_w}q x {inv.VALIDATION_PER_Q}M)"),
             ),
             key=lambda row: row[0],
@@ -551,20 +601,17 @@ def _gw_stages_and_routes(
         StageEstimate("2. ISDF zeta & V(q)", s2_bytes, s2_scale, s2_tensor),
     ]
     routes: list[RouteEstimate] = []
+    scr_host_staged = False
+    scr_plan = None
 
     if mode != "x_only":
         routes.append(RouteEstimate(
             "coulomb_sqrt (eigh)", f"({nq},{mu},{mu})", coul_ws_shown, coul_route, coul_reason
         ))
         # 3. Screening chi0 & W (chi0 axis/face + IBZ acc0 + W Dyson + q-chunk persist_w0)
-        chi = inv.chi0_route(deck, ranks, budget=budget, tile_bytes=int(tile), mesh_shape=(px, py))
-        chi_b = float(chi["residents"] + chi["xla"])
-        chi_scale = "O(sqrt(P))" if (chi["layout"] == "axis" and ranks > 1) else "O(1)"
-        chi_lbl = f"chi0 {chi['layout']} banks + acc0({nq}M)"
-        w_slice_b = 2.0 * QM + F
-
         dyson_contexts = ctx1_pending + ctx2
-        alloc_room_est = max(0.0, budget - 3.0 * QM - F)
+        # Wave 23 cross-role spill keeps V_q + chi0 + F live during Dyson (not 3*QM).
+        alloc_room_est = max(0.0, budget - 2.0 * QM - F)
         qc = dyson_q_chunk(mu, nq, ranks, budget, contexts=dyson_contexts,
                            allocator_room=alloc_room_est)
         try:
@@ -577,6 +624,28 @@ def _gw_stages_and_routes(
             lu_ws = None
         except RuntimeError:
             lu_ws = _lx_mem.Term(source="preflight: outside calibrated vendor range")
+        lu_ws_bytes = float(lu_ws.at(ranks)) if lu_ws is not None else 0.0
+        scr_plan = screening_host_staging_plan(
+            n_mu=mu, n_q=nq, ranks=ranks, F_bytes=F, budget_bytes=budget,
+            platform=backend, mode=mode, trs_allowed=bool(trs_allowed),
+            persist_w0=bool(persist_w0), contexts_bytes=dyson_contexts,
+            lu_ws_res_bytes=lu_ws_bytes, qc_res=qc,
+            host_budget_bytes=(None if is_cpu else inv.HOST_SHARE),
+        )
+        scr_host_staged = (scr_plan.mode == "host_staged")
+        if scr_host_staged and not is_cpu:
+            host_extra = max(host_extra, float(scr_plan.host_bytes))
+
+        chi = inv.chi0_route(deck, ranks, budget=budget, tile_bytes=int(tile),
+                             mesh_shape=(px, py), v_on_host=scr_host_staged)
+        chi_b = float(chi["residents"] + chi["xla"])
+        chi_scale = "O(sqrt(P))" if (chi["layout"] == "axis" and ranks > 1) else "O(1)"
+        chi_lbl = (
+            f"chi0 {chi['layout']} + acc0({nq}M, V host)" if scr_host_staged
+            else f"chi0 {chi['layout']} banks + acc0({nq}M)"
+        )
+        w_slice_b = (QM + F) if scr_host_staged else (2.0 * QM + F)
+
         loc_p, dist_p = dyson_route_prices(
             mu, nq, ranks, _lx_mem.Term(dyson_contexts, source="contexts"), lu_ws, q_chunk=qc)
         beside_b = F + bisp_extra_v
@@ -596,6 +665,15 @@ def _gw_stages_and_routes(
             dyson_route = "local-batch"
             dyson_reason = (f"fits room (<= {fmt_gb(room)})" if dyson_local_ok
                             else f"no dist LU; ws {fmt_gb(dyson_local_ws)} > room")
+        elif scr_host_staged:
+            w_dyson_b = (
+                float(scr_plan.dyson_t1_bytes if scr_plan.dyson_tier == 1 else scr_plan.dyson_t2_bytes)
+                + bisp_extra_v
+            )
+            w_dyson_scale = "O(1)"
+            w_dyson_lbl = f"1-q host Dyson T{scr_plan.dyson_tier} + LU+ctx"
+            dyson_route = "distributed-face"
+            dyson_reason = f"host-staged T{scr_plan.dyson_tier} (1-q)"
         else:
             w_dyson_b = dyson_dist_total
             w_dyson_scale = "O(1)"
@@ -606,13 +684,22 @@ def _gw_stages_and_routes(
                             if dyson_local_ws > room else "nq < P, ws > 3 GiB")
         slab_cap = float(256 << 20)
         persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
-        persist_b = (QM + (2 if is_ppm else 1) * QM + F + persist_stage + bisp_extra_v) if persist_w0 else 0.0
+        if persist_w0:
+            if scr_host_staged:
+                persist_b = M + F + persist_stage + bisp_extra_v
+                persist_lbl = "persist_w0 (1-q host stream)"
+            else:
+                persist_b = QM + (2 if is_ppm else 1) * QM + F + persist_stage + bisp_extra_v
+                persist_lbl = "persist_w0 (V+W+F+q_chunk)"
+        else:
+            persist_b = 0.0
+            persist_lbl = "persist_w0"
         s3_bytes, s3_scale, s3_tensor = max(
             (
                 (chi_b, chi_scale, chi_lbl),
                 (w_slice_b, "O(1)", f"acc0 [{nq},mu,mu]/P (IBZ)"),
                 (w_dyson_b, w_dyson_scale, w_dyson_lbl),
-                (persist_b, "O(1)", "persist_w0 (V+W+F+q_chunk)"),
+                (persist_b, "O(1)", persist_lbl),
             ),
             key=lambda row: row[0],
         )
@@ -647,56 +734,88 @@ def _gw_stages_and_routes(
                 "gram_reduction (Ritz)", f"({nq},{r_est},{r_est})", ritz_local_ws, ritz_route, ritz_reason
             ))
 
-    # 5. Self-energy Sigma (one-shot releases V_q after fit_ppm; tau_sweep picks axis vs face)
+    # 5. Self-energy Sigma (one-shot releases V_q after fit_ppm; tau_sweep picks axis vs face,
+    # and auto-slabs host poles into K slabs on accelerators if face still exceeds budget).
     sigma_idx = len(stages) + 1
+    is_static_sigma = mode in ("x_only", "cohsex")
     if kgrid_ok and fft_ok:
-        sig_pass = inv._sigma_new(deck, ranks, static=(mode in ("x_only", "cohsex")))
+        sig_pass_axis = inv._sigma_new(
+            deck, ranks, static=is_static_sigma, sum_layout="axis",
+            platform=backend, mesh_shape=(px, py))
+        sig_pass_face = inv._sigma_new(
+            deck, ranks, static=is_static_sigma, sum_layout="face",
+            platform=backend, mesh_shape=(px, py))
+        sig_pass_ex_face = inv._sigma_new(
+            deck, ranks, static=True, sum_layout="face",
+            platform=backend, mesh_shape=(px, py))
     else:
-        sig_pass = min(tile, c128 * n_par * nb_s * mu * ns / ranks) + c128 * nk * nb_s * nb_s / ranks
-    psi_axis = (px + py) / 2.0 * F
+        sig_pass_face = min(tile, c128 * n_par * nb_s * mu * ns / ranks) + c128 * nk * nb_s * nb_s / ranks
+        sig_pass_axis = (px + py) / 2.0 * F + sig_pass_face
+        sig_pass_ex_face = sig_pass_face
     keep_v = bool(include_hartree) if self_consistent is None else bool(self_consistent)
     v_kept = QM if keep_v else 0.0
+    pole_store = 0.0
     if mode == "x_only":
         tau_res = QM + F + bisp_extra_f + bisp_extra_v
         fit_b = 0.0
+        fit_lbl = ""
     elif mode == "cohsex":
         tau_res = 2.0 * QM + F + bisp_extra_f + bisp_extra_v
         fit_b = 0.0
+        fit_lbl = ""
     elif is_ppm:
-        # Wave 22 gn_ppm.fit: V_q released right after Wc0/Wci, Wci deleted after fit blocks,
-        # bool minus_q_partner -> 3.5625*QM + F (TRS) / 4.5625*QM + F (no-TRS) + 1-q scan temp.
-        fit_b = (
-            (3.5625 if trs_allowed else 4.5625) * QM + F + M
-            + bisp_extra_f + bisp_extra_v
-        )
-        # Wave 22 tau_sweep: V_q and Wc0_q freed on one-shot GN-PPM -> 1.5*QM (TRS) / 2.5*QM (no-TRS).
+        if scr_host_staged:
+            # Wave 24C fused 1-q host-staged GN-PPM fit: 0.75*QM tail mask / 1-q invalid static COHSEX.
+            fit_b = max(0.75 * QM + F, 1.0 * QM + F + sig_pass_ex_face) + bisp_extra_f + bisp_extra_v
+            fit_lbl = "GN-PPM fit (1-q host-staged)"
+        else:
+            # Wave 23 in-place donated 1-q GN-PPM fit.
+            fit_base = max(3.0 * QM + F, (2.5625 if trs_allowed else 3.5625) * QM + F + 2.0 * M)
+            fit_b = fit_base + (QM if keep_v else 0.0) + bisp_extra_f + bisp_extra_v
+            fit_lbl = "GN-PPM fit (Wc pair, V freed)"
         pole_store = (1.5 if trs_allowed else 2.5) * QM
         tau_res = v_kept + pole_store + F + bisp_extra_f + bisp_extra_v
     else:
-        # Tangential / MPA
         fit_b = 0.0
+        fit_lbl = ""
         if int(n_pole) > 0 and mode != "mpa":
             tan = inv._tangential_route(deck, ranks, budget=max(1.0, budget - (v_kept + QM + F)))
             row_win = tan["row_window"]
             w_pair = 2.0 * c128 * nq * row_win * (mu // py) if row_win is not None else 2.0 * QM
             tan_ws = (tan["workspace"] + w_pair) if row_win is not None else tan["workspace"]
             tau_res = v_kept + QM + F + tan["resident"] + bisp_extra_f + bisp_extra_v
-            sig_pass = max(sig_pass, tan_ws)
+            sig_pass_face = max(sig_pass_face, tan_ws)
+            sig_pass_axis = max(sig_pass_axis, tan_ws)
         else:
             tau_res = v_kept + 2.0 * QM + F + bisp_extra_f + bisp_extra_v
-    axis_fits = (tau_res + psi_axis + sig_pass) <= budget
-    sig_psi = psi_axis if axis_fits else F
-    sig_layout = "axis" if axis_fits else "face"
-    sig_scale = "O(sqrt(P))" if (axis_fits and ranks > 1) else "O(1)"
-    tau_sweep_b = tau_res + sig_psi + sig_pass + (0.04 * nk * nq * M if is_ppm else 0.0)
 
-    sig_cands = [
-        (tau_sweep_b, sig_scale,
-         "rho_x + V_q tile (TILE cap)" if mode == "x_only"
-         else f"Sigma {sig_layout} banks + tau sweep"),
-    ]
+    # sigma_pass_bytes already includes sum-band banks for axis (0 for face) + projection faces.
+    if (tau_res + sig_pass_axis) <= budget:
+        sig_layout = "axis"
+        sig_scale = "O(sqrt(P))" if ranks > 1 else "O(1)"
+        tau_sweep_b = tau_res + sig_pass_axis
+        sig_lbl = ("rho_x + V_q tile (TILE cap)" if mode == "x_only"
+                   else "Sigma axis banks + tau sweep")
+    elif (not is_cpu) and is_ppm and pole_store > 0.0 and (tau_res + sig_pass_face) > budget:
+        # Wave 24C automatic K-slab host-staged pole_store (1x PCIe across all tau nodes).
+        base_no_poles = tau_res - pole_store
+        avail_poles = max(1.0, budget - base_no_poles - sig_pass_face)
+        k_slabs = max(2, int(math.ceil(pole_store / avail_poles)))
+        sig_layout = "face"
+        sig_scale = "O(1)"
+        tau_sweep_b = base_no_poles + pole_store / float(k_slabs) + sig_pass_face
+        sig_lbl = f"Sigma face + {k_slabs}-slab host poles"
+        host_extra = max(host_extra, pole_store)
+    else:
+        sig_layout = "face"
+        sig_scale = "O(1)"
+        tau_sweep_b = tau_res + sig_pass_face
+        sig_lbl = ("rho_x + V_q tile (TILE cap)" if mode == "x_only"
+                   else "Sigma face (borrowed) + tau sweep")
+
+    sig_cands = [(tau_sweep_b, sig_scale, sig_lbl)]
     if fit_b > 0.0:
-        sig_cands.append((fit_b, "O(1)", "GN-PPM fit (Wc pair, V freed)"))
+        sig_cands.append((fit_b, "O(1)", fit_lbl))
     if include_hartree and fft_ok:
         from gw.qsgw_density import DENSITY_BOX_COPIES, density_band_chunk
         from runtime.tiles import tile_units
@@ -709,11 +828,17 @@ def _gw_stages_and_routes(
         per_band = 4.0 * c128 * ns * n_r
         sw_chunk = -(-nb_loc // -(-nb_loc // tile_units(per_band, nb_loc)))
         sweep_b = 4.0 * c128 * nb_loc * ns * inv._pad(ng, ranks) + 2.0 * c128 * nb_h * nb_h + per_band * sw_chunk
-        hartree_base = (
-            tau_res if keep_v
-            else (QM + (2.0 * QM if is_ppm else (QM if mode != "x_only" else 0.0))
-                  + F + bisp_extra_f + bisp_extra_v)
-        )
+        if scr_host_staged:
+            hartree_base = F + bisp_extra_f + bisp_extra_v
+        elif is_cpu:
+            hartree_base = (
+                tau_res if keep_v
+                else (QM + (2.0 * QM if is_ppm else (QM if mode != "x_only" else 0.0))
+                      + F + bisp_extra_f + bisp_extra_v)
+            )
+        else:
+            # Wave 23 spills idle W_by_role across Hartree on accelerators.
+            hartree_base = QM + F + bisp_extra_f + bisp_extra_v
         sig_cands.append((hartree_base + sphere + max(density_b, sweep_b), "O(1)", "Sigma Hartree (sphere+box)"))
 
     s5_bytes, s5_scale, s5_tensor = max(sig_cands, key=lambda row: row[0])
@@ -806,10 +931,11 @@ def build_gw_memory_plan(
     if budget_bytes > 0.0:
         def _peak_p(p: int) -> float:
             side = int(math.isqrt(p))
-            st, _, _ = _gw_stages_and_routes(mesh_shape=(side, side), **common_kw)
+            st, _, _ = _gw_stages_and_routes(mesh_shape=(side, side), for_min_p=True, **common_kw)
             return max((s.peak_bytes for s in st), default=0.0)
         min_p = find_min_square_p(_peak_p, budget_bytes, current_p=ranks, allow_smaller=True)
-    host_peak = (host_extra if host_extra >= 0.5 * GB else None)
+    is_cpu_plan = str(backend).upper() == "CPU"
+    host_peak = None if is_cpu_plan else (host_extra if host_extra >= 0.5 * GB else None)
     return MemoryPlan(
         driver="gw",
         budget_bytes=float(budget_bytes),

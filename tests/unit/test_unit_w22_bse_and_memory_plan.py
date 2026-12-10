@@ -366,11 +366,11 @@ def test_gw_memory_plan_mos2_8x8_no_phantom_nv2_and_calibrated_routes():
     assert plan_2d.min_square_p is not None and plan_2d.min_square_p <= 16
 
     by_name = {s.name: s for s in plan_2d.stages}
-    # Stage 2 ISDF <= 30 GB (1-q V(q) ~24.2 GB, dist 1-q zeta B ~22.7 GB, bounded CCT ~16.8 GB).
-    assert 15e9 <= by_name["2. ISDF zeta & V(q)"].peak_bytes <= 30e9
+    # Stage 2 ISDF ~35 GB (honest z_plan.hwm_bytes matching live Wave 23 38.8 GB anchor).
+    assert 20e9 <= by_name["2. ISDF zeta & V(q)"].peak_bytes <= 40e9
     # Stage 3 Screening ~35 GB (no phantom nV=2, IBZ acc0, q-chunk W persist ~33.7 GB).
     assert 25e9 <= by_name["3. Screening chi0 & W"].peak_bytes <= 40e9
-    # Stage 4 Sigma ~37-40 GB (gn_ppm.fit 3.5625*QM + F + M, well below 66.36 GB budget).
+    # Stage 4 Sigma ~33-36 GB (Wave 23 donated GN-PPM fit & clean axis/face tau sweep).
     assert 25e9 <= by_name["4. Self-energy Sigma"].peak_bytes <= 42e9
 
     # Route table agrees with Stage 2 zeta B and Stage 3 W Dyson under linalg=distributed.
