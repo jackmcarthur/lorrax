@@ -12,6 +12,12 @@ comes from low-rank contractions.  On the synthetic crystal of ``tests/unit/test
 (b) the Gram stack rebuilt per q (the route taken when the tiles of every k do not fit a card) is the stack
     built once;
 (c) the refusals of the step fire by name;
+(c') the whole-mesh route (the pair Grams stay on the face, distrib_la's distributed LU solve runs twice per q,
+    the q owners do the rest) gives the owners' numbers to round-off, with every q together and in groups, for
+    the descent's evaluation and for the solve of the estimate.  This laptop's CPU build holds no distributed
+    LU solve (no ScaLAPACK), so the route refuses here by name, which is tested as it is; for the plumbing the
+    service's own 2-D pivoted LU in JAX (``native2d``, the ROCm leg's provider) stands in through the same
+    ``plan("solve_lu", ...).batched`` call.  cuSOLVERMp itself runs on GPUs only;
 (d) the per-band exchange sums ``RefineValue.band_caps`` of the face step, computed on the q owners for a second
     set of EXACT pairs with the fit coefficients the step already has, equal the kernel's (1e-10) when the
     descent's band axis is the original one, with the exact bands behind the same reader or behind their own,
@@ -19,6 +25,8 @@ comes from low-rank contractions.  On the synthetic crystal of ``tests/unit/test
 """
 from __future__ import annotations
 
+
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -78,14 +86,236 @@ def test_face_refusals_fire_by_name(monkeypatch):
     with pytest.raises(ValueError, match="face route must be auto, owners or mesh"):
         rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, route="rows")
     assert rf.factor_route(20, 8, mesh) == "owners" and rf.factor_route(20, 8, mesh, "mesh") == "mesh"
-    monkeypatch.setattr(rf, "_rank_hbm_budget_bytes", lambda mesh: 1 << 10)          # a card of one kibibyte
-    with pytest.raises(ValueError, match="GATE refine_face_route"):
-        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh)
+    with pytest.raises(ValueError, match="GATE refine_face_route"):        # a card of one kibibyte
+        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, budget=1 << 10)
     rf.release()
     monkeypatch.setattr(rf, "device_matrix_fits", lambda *a, **k: True)
-    with pytest.raises(ValueError, match="GATE refine_face_grids"):
-        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0))
+    with pytest.raises(ValueError, match="GATE refine_face_grids"):        # the grids against the same card
+        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, orbitals=(8, 2.0), budget=1 << 10)
     rf.release()
+
+
+def test_value_guard_bounds_both_parts(monkeypatch):
+    """``GATE refine_face_value``: both parts finite, ``J_v`` in [0, 1], ``J_x`` not negative and at most ``J_v``
+    times (all pairs' weight / occupied pairs' weight), since the occupied pairs' residual is part of the whole.
+    ``J_x`` above 1 is not refused by itself."""
+    from centroid import refine_face as rf
+    t, problem, rows, ref = _reference()
+    mesh = t._mesh((1, 1))
+    tab = rf._q_tables(problem, mesh, len(rows))
+    nv, nx = tab["norm_v"], tab["norm_x"]
+    assert 0.0 < nx < nv
+    assert 0.0 <= ref.j_v <= 1.0 and 0.0 <= ref.j_x <= ref.j_v * nv / nx    # the kernel's values obey them
+    rf.check_values(ref.j_v, ref.j_x, nv, nx, "owners")
+    rf.check_values(0.2, 1.4, 10.0, 1.0, "owners")                         # J_x above 1, inside its bound of 2
+    rf.check_values(0.0, 0.0, nv, nx, "owners")
+    rf.check_values(0.3, 0.0, nv, 0.0, "owners")                           # no occupied right band: J_x is 0
+    bad = ((0.2, -1e-3), (0.2, float("nan")), (0.2, float("inf")), (0.2, 0.2 * nv / nx + 1e-3), (0.5, -8.5e64),
+           (-1e-3, 0.0), (1.001, 0.5), (float("nan"), 0.1), (8.5e64, 0.1))
+    for j_v, j_x in bad:
+        with pytest.raises(ValueError, match="GATE refine_face_value"):
+            rf.check_values(j_v, j_x, nv, nx, "mesh")
+    # the step and the solve of the estimate both pass their values through it
+    monkeypatch.setattr(rf, "_VALUE_SLACK", -2.0)                          # nothing passes
+    with pytest.raises(ValueError, match="GATE refine_face_value: got J_v"):
+        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh)
+    with pytest.raises(ValueError, match="GATE refine_face_value: got J_v"):
+        rf.exchange_sums_face(problem, problem, rows, t.FINE, mesh=mesh)
+    rf.release()
+
+
+def _counted_plans(monkeypatch):
+    """``distrib_la.plan`` recorded: ``(made, solved)`` with the keywords of every plan built and the operand
+    shapes of every ``batched`` call."""
+    import distrib_la
+    made, solved = [], []
+    real = distrib_la.plan
+
+    class Counted:
+        def __init__(self, plan):
+            self.plan = plan
+
+        def batched(self, a, b):
+            solved.append((tuple(a.shape), tuple(b.shape)))
+            return self.plan.batched(a, b)
+
+    def plan(op, mesh, **kw):
+        made.append((op, dict(kw)))
+        return Counted(real(op, mesh, **kw))
+    monkeypatch.setattr(distrib_la, "plan", plan)
+    return made, solved
+
+
+def test_whole_mesh_route_is_the_owners_route(monkeypatch):
+    """``route="mesh"`` with the stand-in solver: value, parts and gradient of the kernel (which the owners' route
+    reproduces), the estimate's sums of the owners' route; one plan per descent, built as W's Dyson solve builds
+    its own; two solves per q group for an evaluation and one for the estimate; groups when a card is small."""
+    from centroid import refine_face as rf
+    t, problem, rows, ref = _reference()
+    monkeypatch.setattr(rf, "MESH_SOLVER", "native2d")
+    made, solved = _counted_plans(monkeypatch)
+    other = rows.copy()
+    other[0] = (other[0] + 1) % np.asarray(t.FINE)
+    for shape in ((1, 1), (2, 2), (3, 1)):
+        mesh = t._mesh(shape)
+        ranks = shape[0] * shape[1]
+        n_pad = rf._padded_extent(len(rows), mesh)
+        p_pad = rf._padded_extent(int(np.shape(problem.couplings)[1]), mesh)       # the probes, padded as the points
+        tile = 16.0 * n_pad ** 2 / ranks
+        owners = rf.exchange_sums_face(problem, problem, rows, t.FINE, mesh=mesh, route="owners", budget=80e9)
+        rf.release()
+        # every q together on a roomy card; a card that holds three q; a card that holds one
+        for card, width in ((80e9, 8), (9 * tile / rf.MESH_FACE_FRACTION + 1.0, 3), (3 * tile / rf.MESH_FACE_FRACTION, 1)):
+            groups = [min(width, 8 - q0) for q0 in range(0, 8, width)]
+            assert rf.route_verdict(len(rows), 8, mesh, "mesh", card) == ("mesh", width, None)
+            del made[:], solved[:]
+            got = rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, route="mesh", budget=card)
+            np.testing.assert_allclose([got.value, got.j_v, got.j_x], [ref.value, ref.j_v, ref.j_x], rtol=1e-11,
+                                       err_msg=f"mesh {shape}, groups of {width}")
+            assert np.linalg.norm(got.grad - ref.grad) < 1e-10 * np.linalg.norm(ref.grad), (shape, width)
+            assert rf._STATE["last_route"][0] == "mesh"
+            assert {k: rf._STATE["last_mesh"][k] for k in ("provider", "width", "groups")} == dict(
+                provider="native2d", width=width, groups=len(groups))
+            # the plan: W's call (the leg's library by name, the padded extent, the provider's own batched
+            # route, a room), made once
+            assert [m[0] for m in made] == ["solve_lu"] and made[0][1]["backend"] == "native2d"
+            assert made[0][1]["n"] == n_pad and made[0][1]["batched_route"] == "auto"
+            held = 16.0 * 5 * 8 * 7 * 1 * len(rows) + rf._STATE["source_bytes"]
+            room = max(0, int(card - held - (rf.MESH_FACE_COPIES * width - 2) * tile))
+            assert made[0][1]["budget_bytes"] == (room if room < (1 << 28) else (room >> 28) << 28)
+            # two solves per group (a, then z), face stacks of the group's q with the padded right-hand sides
+            assert solved == [((w, n_pad, n_pad), (w, n_pad, p_pad)) for w in groups for _ in range(2)]
+            del solved[:]
+            again = rf.value_and_grad_face(problem, other, t.FINE, mesh=mesh, route="mesh", budget=card)
+            assert len(made) == 1 and len(solved) == 2 * len(groups) and again.value != got.value
+            # the solve of the estimate: one solve per group; the sums of the owners' route
+            del solved[:]
+            est = rf.exchange_sums_face(problem, problem, rows, t.FINE, mesh=mesh, route="mesh", budget=card)
+            assert solved == [((w, n_pad, n_pad), (w, n_pad, p_pad)) for w in groups] and len(made) == 1
+            np.testing.assert_allclose(est.band_caps, owners.band_caps, rtol=1e-10,
+                                       atol=1e-12 * np.abs(owners.band_caps).max())
+            np.testing.assert_allclose([est.j_v, est.j_x], [owners.j_v, owners.j_x], rtol=1e-11)
+            rf.release()                        # the plan goes with the tables: the next card makes its own
+    # the allocator's room caps the plan's (as W's dyson_room does), in 256 MiB steps
+    mesh = t._mesh((2, 2))
+    monkeypatch.setattr(rf, "_allocator_room", lambda: (5 << 30) + 12345)
+    del made[:]
+    rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, route="mesh", budget=80e9)
+    assert made[0][1]["budget_bytes"] == 5 << 30
+    rf.release()
+
+
+def test_route_verdict_and_its_refusals(monkeypatch):
+    """``auto``: the q owners whenever a pair Gram with its factor and working copies fits one (the solver is not
+    even looked for), the whole mesh only when it does not; a mesh without distrib_la's distributed LU solve
+    (this laptop's CPU build) has the owners only and says so by name; the whole mesh refuses when not one q
+    fits its faces, and where cuSOLVERMp refuses the mesh."""
+    import warnings
+
+    import distrib_la
+    from centroid import refine_face as rf
+    t, problem, rows, _ = _reference()
+    mesh = t._mesh((2, 2))                      # 20 points: a matrix 6400 bytes, a face tile 1600
+
+    def asked(*a):
+        raise AssertionError("the solver was looked for although the owners serve")
+    with monkeypatch.context() as m:
+        m.setattr(rf, "mesh_provider", asked)
+        assert rf.route_verdict(20, 8, mesh, "auto", 51200.0) == ("owners", 0, None)
+        assert rf.route_verdict(17, 8, mesh, "owners", 80e9) == ("owners", 0, None)      # 17 points pad to 20
+        how, width, why = rf.route_verdict(20, 8, mesh, "owners", 51199.0)
+        assert (how, width) == ("owners", 0) and "does not fit half of a q owner's card" in why
+        assert rf.factor_route(20, 8, mesh, "auto", 80e9) == "owners"
+        assert rf.route_text(20, 8, mesh, "auto", 80e9) == (
+            "  [refine] factorization: by the q owners, one Cholesky and two solves per q: a pair Gram with its "
+            "factor and working copies fits an owner")
+    with pytest.raises(ValueError, match="face route must be auto, owners or mesh"):
+        rf.route_verdict(20, 8, mesh, "rows", 80e9)
+    # no distributed LU solve in this build: the owners are the only route, by name, forced or not
+    name, why = rf.mesh_provider(mesh, 20)
+    assert name is None and "scalapack" in why
+    how, width, why = rf.route_verdict(20, 8, mesh, "mesh", 80e9)
+    assert (how, width) == ("mesh", 0)
+    assert "does not resolve on this mesh" in why and why.endswith("the q owners are the only route here")
+    how, width, why = rf.route_verdict(20, 8, mesh, "auto", 51199.0)
+    assert (how, width) == ("owners", 0) and "does not fit half of a q owner's card" in why
+    assert why.endswith("the q owners are the only route here")
+    assert rf.factor_route(20, 8, mesh, "mesh", 80e9) == "mesh"
+    with pytest.raises(ValueError, match="GATE refine_face_route.*does not resolve on this mesh"):
+        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, route="mesh")
+    assert "NOT possible on the whole mesh" in rf.route_text(20, 8, mesh, "mesh", 80e9)
+    rf.release()
+    # with a solver: the mesh takes what the owners cannot hold, in groups of the q that fit half a card
+    monkeypatch.setattr(rf, "MESH_SOLVER", "native2d")
+    assert rf.mesh_provider(mesh, 20) == ("native2d", None)
+    assert rf.route_verdict(20, 8, mesh, "auto", 51200.0) == ("owners", 0, None)
+    assert rf.route_verdict(20, 8, mesh, "auto", 51199.0) == ("mesh", 5, None)
+    assert rf.route_verdict(20, 8, mesh, "mesh", 80e9) == ("mesh", 8, None)
+    assert [rf.mesh_group_width(20, 8, 4, c) for c in (9599.0, 9600.0, 28800.0, 80e9)] == [0, 1, 3, 8]
+    how, width, why = rf.route_verdict(20, 8, mesh, "auto", 9599.0)
+    assert (how, width) == ("mesh", 0) and "does not fit 50% of a card" in why
+    with pytest.raises(ValueError, match="GATE refine_face_route.*does not fit 50% of a card"):
+        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, budget=9599.0)
+    assert rf.route_text(20, 8, mesh, "auto", 51199.0) == (
+        "  [refine] factorization: by the whole mesh, two LU solves per q (distrib_la solve_lu: native2d): a pair "
+        "Gram with its working copies does not fit a q owner; 8 q in 2 groups of at most 5")
+    assert rf.route_text(20, 8, mesh, "mesh", 80e9).endswith(
+        "(distrib_la solve_lu: native2d) (--refine-face-route mesh); 8 q in 1 group of at most 8")
+    rf.release()
+    # cuSOLVERMp's workspace beside its operands, from the service's model off the device (shapes only): the
+    # smallest layout for the estimate, the layout of a room for the plan, a non-square mesh over its room refused
+    monkeypatch.setattr(distrib_la, "mesh_platform", lambda mesh: "CUDA")
+    square, wide = SimpleNamespace(shape=dict(x=2, y=2)), SimpleNamespace(shape=dict(x=2, y=4))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")         # the model says where it extrapolates its measured rows
+        assert rf.mesh_workspace_bytes(square, 17496) == float(2 << 30)                  # relabeled blocks
+        assert abs(rf.mesh_workspace_bytes(square, 17496, 30 << 30) - 24.49e9) < 0.01e9  # one tile per rank
+        assert abs(rf.mesh_workspace_bytes(wide, 17496) - 2.98e9) < 0.01e9               # its only layout
+        with pytest.raises(ValueError, match="is not square"):
+            rf.mesh_workspace_bytes(wide, 17496, 2 << 30)
+        # ... which the verdict passes on: 40000 points on a 3 x 1 mesh, one q per group, 20 GB of contexts
+        monkeypatch.setattr(rf, "mesh_provider", lambda *a: ("cusolvermp", None))
+        monkeypatch.setattr(rf, "_provider_contexts", lambda mesh: 20e9)
+        how, width, why = rf.route_verdict(40000, 9, t._mesh((3, 1)), "auto", 51.3e9)
+        assert (how, width) == ("mesh", 0) and "is not square" in why
+        assert rf.route_verdict(40000, 9, t._mesh((3, 1)), "auto", 80e9) == ("mesh", 1, None)
+
+
+def test_memory_decisions_read_the_card_every_process_agreed_on(monkeypatch):
+    """The Gram tiles kept or rebuilt per q and the gate of the route follow the card the caller passes (the
+    stage's agreed limit, which the input file's ``memory_per_device_gb`` moves), never this process's own
+    card; without one, the smallest card over the processes, agreed once per mesh."""
+    import common.collectives as collectives
+    from centroid import refine_face as rf
+    t, problem, rows, ref = _reference()
+    mesh = t._mesh((2, 2))
+
+    def own_card(m):
+        raise AssertionError("a memory decision read this process's own card")
+    monkeypatch.setattr(rf, "_rank_hbm_budget_bytes", own_card)
+    rf.release()
+    # 20 points on the 2 x 2 mesh: tiles of 10 x 10, eight k and q.  Kept tiles and the stack: 41600 bytes
+    # (rebuilt per q above 0.6 of the card); four whole matrices on an owner: 25600 (the gate at half a card)
+    for card, streamed in ((80e9, False), (60000.0, True)):
+        got = rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, budget=card)
+        assert rf._STATE["last_route"] == ("owners", streamed), card
+        np.testing.assert_allclose([got.value, got.j_v, got.j_x], [ref.value, ref.j_v, ref.j_x], rtol=1e-11)
+        assert np.linalg.norm(got.grad - ref.grad) < 1e-10 * np.linalg.norm(ref.grad)
+    with pytest.raises(ValueError, match="GATE refine_face_route"):
+        rf.value_and_grad_face(problem, rows, t.FINE, mesh=mesh, budget=40000.0)
+    assert rf.device_matrix_fits(20, 51200.0) and not rf.device_matrix_fits(20, 51199.0)
+    rf.release()
+    # no card passed: this process's budget and the others', the smallest, asked once per mesh
+    monkeypatch.setattr(rf, "_rank_hbm_budget_bytes", lambda m: 80e9)
+    asked = []
+
+    def two_processes(x, **kw):
+        asked.append(float(np.asarray(x)[0]))
+        return np.stack([np.asarray(x), np.array([77e9])])
+    monkeypatch.setattr(collectives, "all_gather_processes", two_processes)
+    monkeypatch.setattr(rf, "_CARD", {})
+    assert rf.card_bytes(mesh) == 77e9 and rf.card_bytes(mesh) == 77e9 and asked == [80e9]
+    assert rf.card_bytes(mesh, 40e9) == 40e9 and asked == [80e9]            # a limit given is used as it is
 
 
 def _same_score(got_caps, ref_caps, n_q):

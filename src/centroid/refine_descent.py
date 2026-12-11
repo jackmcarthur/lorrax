@@ -13,6 +13,8 @@ and the value reported is the value of the rows returned.
 Implements a zero-SciPy two-loop L-BFGS with safeguarded cubic weak-Wolfe line search, snapped-coordinate
 secant consistency, and ``log(J)`` scaling:
   - :func:`refine_points`: pure-NumPy host driver for arbitrary Python objective callables (zero ``scipy`` import).
+  - :func:`refine_points_scipy`: the same driver on SciPy's L-BFGS-B and ``J`` itself, kept for the face step of the
+    refinement (``refine_stage.FACE_DESCENT``), which was measured with it.
   - :func:`refine_points_device`: unified GPU-resident ``jax.lax.while_loop`` inside ``shard_map`` calling
     ``refine_objective._objective_body`` directly (with IBZ, ``U_b``, and Mode 1+7/2 support) and zero per-iteration host syncs.
 """
@@ -379,6 +381,106 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
             break
 
     return _finalize_result(rows_cur, fine, Rinv_arr, tau_arr, sizes, np.asarray(history_l), n_evals,
+                            reason, window, rel, max_iters, accept_cap)
+
+
+# ── Host SciPy L-BFGS-B on J itself: the descent of the face step ────────────────────────────────────────────────
+class _Stop(Exception):
+    pass
+
+
+def refine_points_scipy(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
+                        stop: tuple[int, float], multiplicity_precond: bool = True,
+                        accept_cap: bool = False, met: Callable | None = None) -> RefineResult:
+    """:func:`refine_points` with SciPy's L-BFGS-B on ``J`` itself (no ``log J`` scaling, SciPy's own line search):
+    the host descent of main before the Wave 20 kernel, kept for the face step of the refinement, which was
+    measured with it.  Same arguments, same reduced variables (:func:`_orbit_setup`), same stop rule on the same
+    history (``J`` at the start and at every accepted iterate), same refusals (:func:`_finalize_result`), same
+    ``met`` hook (asked at every accepted iterate, before the rule).
+
+    Why the face step keeps it: on the same start sets and the same couplings the ``log J`` descent of
+    :func:`refine_points` ends the 3 % rule at a higher ``J`` (docs/architecture/refine_face.md has the numbers).
+    A trial step that would make two points coincide is a large constant to the line search, which backs off.
+    ``n_evals`` counts the calls SciPy made, a trial served from the small cache included.
+    """
+    from scipy.optimize import minimize
+    from symmetry_maps import snap_representatives_to_lattice
+
+    (fine, m, Rinv_arr, tau_arr, _, orbit_id, _, stabilizer, _, _, u0,
+     A_op, t_op, Rinv_op, basis, _, active, sizes) = _orbit_setup(
+        rows, lattice, Rinv, tau, avec, fine_lattice, multiplicity_precond)
+    window, rel = int(stop[0]), float(stop[1])
+
+    def rows_at(x):
+        t_full = np.zeros(active.shape)
+        t_full[active] = x
+        try:
+            reps = snap_representatives_to_lattice(u0 + np.einsum("oab,ob->oa", basis, t_full), fine, Rinv_arr,
+                                                   tau_arr, stabilizer=stabilizer)
+        except ValueError:
+            return None
+        new = (np.einsum("iab,ib->ia", A_op, reps[orbit_id]) + t_op) % m
+        if np.unique((new[:, 0] * m[1] + new[:, 1]) * m[2] + new[:, 2]).size != len(new):
+            return None                     # a representative reached another orbit or a symmetry element
+        return new
+
+    def pull(grad):
+        g_rep = np.zeros(active.shape)
+        np.add.at(g_rep, orbit_id, np.einsum("iba,ib->ia", Rinv_op, np.asarray(grad, dtype=np.float64)))
+        return np.einsum("oab,oa->ob", basis, g_rep)[active]
+
+    evals: list[tuple[np.ndarray, float]] = []
+    iterates: list[tuple[np.ndarray, float]] = []
+    trial_cache: dict[bytes, tuple[float, np.ndarray]] = {}
+
+    def fun(x):
+        trial = rows_at(x)
+        if trial is None:                   # merged points: far uphill, so the line search shortens the step
+            return 10.0 * (evals[0][1] if evals else 1.0) + 1.0, np.zeros(x.shape)
+        key = np.ascontiguousarray(trial, dtype=np.int64).tobytes()
+        hit = trial_cache.get(key)
+        if hit is not None:
+            val, g_red = hit
+        else:
+            value, grad = objective(trial, fine)
+            val = float(value)
+            g_red = pull(grad)
+            if len(trial_cache) >= 8:
+                trial_cache.pop(next(iter(trial_cache)))
+            trial_cache[key] = (val, g_red)
+        evals.append((x.copy(), val))
+        if not iterates:
+            iterates.append(evals[0])
+        return val, g_red.copy()
+
+    def accepted(xk):
+        iterates.append(next(e for e in reversed(evals) if np.array_equal(e[0], xk)))
+        if met is not None and len(iterates) > 1 and met(rows_at(xk)):
+            raise _Stop("tolerance")
+        if len(iterates) > window and iterates[-1 - window][1] - iterates[-1][1] < rel * iterates[-1 - window][1]:
+            raise _Stop("rule")
+        if len(iterates) - 1 >= max_iters:
+            raise _Stop("cap")
+
+    x0 = np.zeros(int(active.sum()))
+    reason = "rule"
+    if x0.size:
+        try:
+            res = minimize(fun, x0, jac=True, method="L-BFGS-B", callback=accepted,
+                           options=dict(maxcor=L_BFGS_MEMORY, maxiter=max_iters + 1, maxfun=21 * (max_iters + 1),
+                                        ftol=0.0, gtol=0.0))
+            # status 0 (zero projected gradient) and 2 (the line search finds no decrease along the L-BFGS
+            # direction): descent has stopped before the cap, which is what the rule certifies.  Status 1
+            # (SciPy's own limits, above the line search's 20 per iterate) cannot come first: the cap raises.
+            reason = {0: "zero projected gradient", 2: "line search: no decrease"}.get(int(res.status),
+                                                                                       str(res.message))
+        except _Stop as done:
+            reason = str(done)
+    else:
+        fun(x0)                                                              # every point is fixed by symmetry
+        reason = "no free coordinate"
+    history = np.array([j for _, j in iterates])
+    return _finalize_result(rows_at(iterates[-1][0]), fine, Rinv_arr, tau_arr, sizes, history, len(evals),
                             reason, window, rel, max_iters, accept_cap)
 
 

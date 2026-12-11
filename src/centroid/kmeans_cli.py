@@ -116,49 +116,60 @@ def build_parser() -> argparse.ArgumentParser:
                         "refuses (GATE refine_not_converged).")
     p.add_argument("--refine-stop-at", type=float, default=0.0, metavar="F",
                    help="EXPERIMENTAL. End the descent of a start at the first "
-                        "iterate whose estimated exchange error near the gap "
-                        "is at or below F x --tolerance (for example 0.8). "
-                        "0 (default): descend until J stalls. With "
-                        "--refine-step kernel the descent then runs on the "
-                        "host (one check per accepted iterate) instead of on "
-                        "the devices.")
+                        "checked iterate whose estimated exchange error near "
+                        "the gap is at or below F x --tolerance (for example "
+                        "0.8). 0 (default): descend until J stalls. The face "
+                        "step checks every 5th accepted iterate (a check "
+                        "costs about one evaluation); with --refine-step "
+                        "kernel every accepted iterate is checked, and the "
+                        "descent then runs on the host instead of on the "
+                        "devices.")
     p.add_argument("--refine-step", choices=("kernel", "face"),
-                   default="kernel",
+                   default="face",
                    help="How --refine coulomb evaluates J and its gradient. "
-                        "'kernel' (default): on every band of the windows. "
-                        "'face' (EXPERIMENTAL): on a band sketch (random "
+                        "'face' (default): on a band sketch (random "
                         "combinations of the left, occupied and empty bands, "
                         "sized by the point count), with the pair Gram built "
-                        "tile by tile on the 2-D device mesh and whole "
-                        "matrices handed to their q owners; every k and q of "
-                        "the file's grid, no symmetry reduction; the "
-                        "exchange-error estimate is made on the exact bands. "
-                        "For point counts and band windows the kernel cannot "
-                        "hold.")
+                        "tile by tile on the 2-D device mesh; every k and q "
+                        "of the file's grid, no symmetry reduction; the "
+                        "exchange-error estimate is made on the exact bands "
+                        "near the gap with probes of its own. 'kernel': on "
+                        "every band of the windows (a sketch of the empty "
+                        "ones above 256), on a coarser k grid and its "
+                        "irreducible wedge where the crystal allows.")
     p.add_argument("--refine-sketch", default=None, metavar="L,O,V",
-                   help="EXPERIMENTAL, expert override, with --refine-step "
-                        "face: the numbers of random combinations that "
+                   help="Expert override, on the face step: the numbers of "
+                        "random combinations that "
                         "replace the left-window bands, the occupied "
                         "right-window bands and the empty right-window bands "
                         "(0 keeps a block exact). Default: the rule K,K,2K "
                         "with K the smallest multiple of 16, at least 32, "
                         "such that K x 3K x n_k >= 4 x the point count, "
-                        "lowered in steps of 16 (never below 32) while the "
-                        "step would not fit a card.")
+                        "lowered in steps of 16 while the step would not fit "
+                        "a card, never below 32 nor below 1.5 pairs per "
+                        "point (K x 3K x n_k >= 1.5 x the point count).")
     p.add_argument("--refine-face-route", default="auto",
                    choices=("auto", "owners", "mesh"),
-                   help="EXPERIMENTAL, with --refine-step face. Where the "
-                        "pair Gram of each q is factored: on its q owner "
-                        "(auto), or by the whole mesh (cuSOLVERMp: right at "
-                        "2187 points and wrong from 4374 up on its first GPU "
-                        "runs, so it runs only when named here).")
+                   help="On the face step: where the "
+                        "two solves with the pair Gram of each q run. "
+                        "'owners': whole matrices on their q owners, one "
+                        "Cholesky each. 'mesh': the matrices stay spread "
+                        "over the device mesh and the distributed LU solve "
+                        "of the linear-algebra service runs twice per q "
+                        "(about four Cholesky factorizations' work; the q in "
+                        "groups when all of them do not fit). 'auto' "
+                        "(default): the owners whenever a matrix with its "
+                        "working copies fits one, the mesh only when it does "
+                        "not. A device mesh without a distributed LU solve "
+                        "(a CPU build without ScaLAPACK) has the owners "
+                        "only, and 'mesh' refuses there by name.")
     p.add_argument("--refine-probes", type=int, default=None, metavar="P",
                    help="Coulomb probes per q of --refine coulomb: P - 1 "
-                        "random, 1 on the largest v_q(G). Default adaptive: "
-                        "max(8, min(16, ceil(64 / n_q))); with --refine-step "
-                        "face the descent uses 4 unless this option is given, "
-                        "and its exchange-error estimate 8 further probes of "
-                        "its own. --seed seeds them.")
+                        "random, 1 on the largest v_q(G). Default on the "
+                        "face step: 4 for the descent, and 8 further probes "
+                        "of its own for the exchange-error estimate; with "
+                        "--refine-step kernel adaptive, max(8, min(16, "
+                        "ceil(64 / n_q))). --seed seeds them.")
     p.add_argument("--tolerance", type=tolerance_argument, default=5.0,
                    metavar="MEV",
                    help="RMS error of the bare exchange of the bands within "
@@ -477,6 +488,17 @@ def _resolve_symmetry(args, wfn):
 #: The TIMING row of the refinement stage (label, timing section).
 REFINE_STAGE = ("Coulomb refinement", "refine")
 
+#: The TIMING rows that replace ``KMEANS_STAGES[0]`` ("WFN & feature weight") when the weight sweep fed the
+#: face step's band sink: the feature weight with its two parts, the reading of the band chunks and the mixing
+#: of the face step's bands on the devices (``sampling_metric``'s sections ``metric.load``, ``metric.band_sink``).
+BAND_SINK_STAGES = (
+    ("wavefunction setup", "setup.wfn_io"),
+    ("feature weight", "setup.weight", (
+        ("band chunks read", "metric.load"),
+        ("band sink: the refinement's bands mixed", "metric.band_sink"),
+    )),
+)
+
 
 def _stage_total(args) -> int:
     """``[i/N]`` stages of a run: weight, k-means, the prune of the pool start, the refinement."""
@@ -544,8 +566,9 @@ def _resolve_weight(args, wfn, sym, R, tau, dist_mesh=None, windows=None,
                     band_sink=None):
     """Build the feature-row norm used by both k-means and pruning.
 
-    ``band_sink`` (EXPERIMENT, ``--refine-step face`` only; ``None``
-    otherwise and the sweep is called as it always was): passed to the
+    ``band_sink`` (the face step of the refinement, the default
+    ``--refine-step``; ``None`` on the kernel step and without refinement,
+    where the sweep is called as it always was): passed to the
     sweep, which shows it every band chunk it loads
     (``refine_stage.keep_face_bands``).  Never together with ``psi_stash``.
 
@@ -746,6 +769,18 @@ def _prune(args, wfn, sym, mesh, cand_idx, orbit_id, n_unique, N_c):
 #: 1.0 to 6.0 meV, fourteen at or under 5 (hBN 5.95: none of its seeds
 #: passes), with 1.8 seeds tried on average.  Each additional seed is placed
 #: lazily only if previous seeds did not meet the tolerance.
+#:
+#: The figures above are those of ``--refine-step kernel`` as it landed on
+#: 2026-12-07; its estimate reads the probes the points were moved on.  The
+#: face step (the default) estimates with 8 validation probes of another
+#: seed stream on the exact bands near the gap, and descends with SciPy's
+#: L-BFGS-B on J.  On the same fifteen cells, with that descent (ADAPT_ASM3,
+#: before the merge with the Wave 20 kernel): estimate over the exact figure
+#: 0.86 / 1.20 / 1.46 (smallest / median / largest), thirteen cells at or
+#: under 5 meV and one above 6 (hBN 6.09).  With the log-J descent of the
+#: Wave 20 kernel under the face step (ADAPT_INT): 0.81 / 1.07 / 1.69,
+#: twelve and one (hBN 6.53); the kernel step of that code: 0.70 / 0.98 /
+#: 1.57, twelve at or under 5, none above 6.
 FEW_ORBITS, FEW_ORBIT_STARTS = 12, 10
 MORE_STARTS = 3
 
@@ -885,10 +920,10 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
     # pair-density windows, which the count rule reads (and sharded psi stash for --refine coulomb).
     densities = {} if args.density_mode == "scalar" else None
     psi_stash = {} if (refine and args.density_mode == "scalar") else None
-    # EXPERIMENT, --refine-step face: the sweep mixes the bands the face step
-    # needs as it loads them (the band sink), and the whole-window stash is
-    # not made: it is the memory that step exists to avoid.  On the kernel
-    # step nothing here changes.
+    # The face step (the default --refine-step): the sweep mixes the bands
+    # that step needs as it loads them (the band sink), and the whole-window
+    # stash is not made: it is the memory that step exists to avoid.  With
+    # --refine-step kernel the stash is made and nothing here changes.
     kept_bands, weight_kw = None, {}
     if refine:
         from .refine_stage import keep_face_bands, refine_step
@@ -898,7 +933,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
                 args, wfn, sym, mesh,
                 windows=prune_band_ranges(args, n_val, n_cond)[:2],
                 deck=getattr(args, "sigma_deck", None))
-            if kept_bands is not None:
+            if kept_bands is not None and kept_bands.mixer is not None:
                 weight_kw["band_sink"] = kept_bands.mixer
     with timing.section("setup.weight"):
         if density_start:
@@ -1126,7 +1161,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
                                           f"points: J {tried[-1][2]:.4e} -> "
                                           f"{tried[-1][3]:.4e}; exchange error "
                                           f"near the gap {tried[-1][4]:.2f} meV "
-                                          f"(probe estimate)")
+                                          f"({_estimate_source(refined.receipt)})")
                 if best is None or (float(refined.receipt["x_near"])
                                     < float(best.receipt["x_near"])):
                     best = refined
@@ -1172,7 +1207,8 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
         weight_band_ranges=weight_band_ranges, M_cand=M_cand,
         orbit_aware=orbit_aware, n_sym=n_sym, fft_grid=fft_grid, N_c=N_c,
         lattice=lattice, refine=receipt, auto=auto, counted=counted,
-        start="density" if density_start else "pool", starts=tried)
+        start="density" if density_start else "pool", starts=tried,
+        band_sink="band_sink" in weight_kw)
 
 
 def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
@@ -1192,12 +1228,22 @@ def orbit_kmeans_points(wfn_path, n_points: int, *, fit_window, seed: int = 0):
     return select_points(args, str(wfn_path), keep_weight=False).indices
 
 
+def _estimate_source(receipt) -> str:
+    """What the exchange-error estimate of a start was made with: on the face step its own validation probes
+    (never descended on), on the kernel step the probes of the descent."""
+    if receipt.get("step") == "face":
+        return f"{sum(receipt.get('validation_probes', (7, 1)))} validation probes"
+    return "probe estimate"
+
+
 def _exchange_text(receipt, asked, n_tried, n_max, met, fixed) -> str:
     """The ``exchange error`` row of the refinement stage: the estimate of the set written, against the
     tolerance, and how many starts it took."""
     del n_max
+    source = ("estimated with " + _estimate_source(receipt) if receipt.get("step") == "face"
+              else "estimated from the probes")
     text = (f"{receipt['x_near']:.2f} meV rms (max {receipt['x_near_max']:.2f}) over k and the "
-            f"{receipt['x_near_bands']} bands within 10 eV of the gap, estimated from the probes; "
+            f"{receipt['x_near_bands']} bands within 10 eV of the gap, {source}; "
             f"{asked:g} meV asked")
     if fixed:
         return text + (f"; the lowest of {n_tried} starts" if n_tried > 1 else "")
@@ -1265,6 +1311,9 @@ def _select_and_report(args, run, stages):
     specs = getattr(args, "stage_specs", None)
     if specs is not None and args.refine == "coulomb" and REFINE_STAGE not in specs:
         specs.append(REFINE_STAGE)
+    if specs is not None and sel.band_sink and KMEANS_STAGES[0] in specs:
+        at = specs.index(KMEANS_STAGES[0])          # the sweep mixed the face step's bands: show its two parts
+        specs[at:at + 1] = list(BAND_SINK_STAGES)
     (wfn, indices, centroids_snapped, n_unique, n_pool, pruned,
      prune_rank, unpicked, weight, weight_label, weight_band_ranges, M_cand,
      orbit_aware, n_sym, fft_grid, N_c) = (

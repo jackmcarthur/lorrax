@@ -700,7 +700,8 @@ def test_memory_estimate_against_the_measured_cases():
 
 
 def _args(**over):
-    base = dict(density_mode="scalar", refine_probes=16, refine_iterations=60)
+    # refine_step="kernel": these tests are the kernel step's (the default step is the face step)
+    base = dict(density_mode="scalar", refine_probes=16, refine_iterations=60, refine_step="kernel")
     base.update(over)
     return SimpleNamespace(**base)
 
@@ -869,6 +870,7 @@ def test_hsuite_kmeans_auto_refine_policy_and_comparator(tmp_path):
     args = SimpleNamespace(
         density_mode="scalar", refine="auto", refine_probes=16, refine_iterations=200,
         seed=42, fit_window=None, sigma_ncond=2, tolerance=5.0,
+        refine_step="kernel",                   # the kernel step's context and descent are what this test drives
     )
     windows = ((0, 5), (0, 7))
     ok_h2, reason_h2 = refine_policy(args, wfn_h2, deck_h2, windows, fft_h2, (Rinv, tau), 16, mesh, strict=False)
@@ -1237,10 +1239,11 @@ def test_resolve_refine_probes_and_preflight():
     deck = dict(sys_dim=3, bare_coulomb_cutoff=10.0, mc_average_vcoul_body=False, head_correction="off",
                 use_bgw_vcoul=False, mc_average_placement="off", bgw_metal_q0_treatment="exact")
     # refine_probes=None passes preflight cleanly; explicit < 2 still refuses GATE refine_options
-    preflight(SimpleNamespace(density_mode="scalar", refine_probes=None, refine_iterations=20),
+    # refine_step="kernel": the adaptive probe count is the kernel step's
+    preflight(SimpleNamespace(density_mode="scalar", refine_probes=None, refine_iterations=20, refine_step="kernel"),
               wfn, deck, ((0, 4), (0, 8)))
     with pytest.raises(ValueError, match="GATE refine_options"):
-        preflight(SimpleNamespace(density_mode="scalar", refine_probes=1, refine_iterations=20),
+        preflight(SimpleNamespace(density_mode="scalar", refine_probes=1, refine_iterations=20, refine_step="kernel"),
                   wfn, deck, ((0, 4), (0, 8)))
 
 
@@ -1501,6 +1504,7 @@ def test_ibz_sharded_reader_zero_wfn_rereads_and_context_metadata(monkeypatch, t
     args = SimpleNamespace(
         density_mode="scalar", refine="auto", refine_probes=8, refine_iterations=10,
         seed=42, fit_window=None, sigma_ncond=2, tolerance=5.0,
+        refine_step="kernel",                   # the kernel step's context (coarse k grid, virtual sketch)
     )
     windows = ((0, 5), (0, 7))
     orig_sk = rs._build_virtual_sketch
@@ -1584,6 +1588,7 @@ def test_w20_centroid_hardening_guards_stash_sharding_and_cache_release(monkeypa
     args = SimpleNamespace(
         density_mode="scalar", refine="auto", refine_probes=8, refine_iterations=10,
         seed=42, fit_window=None, sigma_ncond=2, tolerance=5.0,
+        refine_step="kernel",                   # the kernel step's context (coarse k grid, virtual sketch)
     )
     orig_sk = rs._build_virtual_sketch
     log = logging.getLogger("test_w20_hardening")

@@ -14,7 +14,7 @@ The physics, in order (B_DESIGN sections 1-8; the paper's Eqs. 3-8):
    lattice (``refine_descent.refine_points`` with ``refine_objective.value_and_grad``);
 6. the closure verdict of the RESULT under the wavefunction's operations, by the service, before anything is written.
 
-EXPERIMENT, ``--refine-step face`` (default ``kernel``, the path above): the same stage on a band SKETCH and on
+``--refine-step face`` (the default; ``kernel`` selects the path above): the same stage on a band SKETCH and on
 the step of ``refine_face``, for sizes the kernel cannot hold (:func:`_face_context`,
 :func:`_refine_selection_face`).  What changes: the file's full k grid with every q at unit weight (no k-grid
 downsampling, no IBZ table, no symmetry reduction: random band combinations do not transform as bands do); the
@@ -25,13 +25,16 @@ full k grid in the file they are formed while the sampling stage sweeps the file
 lowered until the step fits a card (:func:`face_sketch_sizes`); step 4 draws two probe sets: the descent's
 (``FACE_PROBES`` per q unless ``--refine-probes`` is given) on the sketched pairs, and ``VALIDATION_PROBES``
 independent ones, never descended on, on the sketched pairs and on the exact pairs of the estimate (left bands
-within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 is the host L-BFGS on
+within ``NEAR_GAP_EV`` of the gap against the occupied right bands); step 5 is SciPy's L-BFGS-B on the host
+(``refine_descent.refine_points_scipy``: ``J`` itself, not ``log J``; ``FACE_DESCENT``) on
 ``refine_face.value_and_grad_face``, which reads the sketched bands only.  The exchange-error estimate is
 ``refine_face.exchange_sums_face`` with the validation probes: one more solve of the size of an evaluation and
 the exact bands summed over their plane waves, once per start at the result (and at every
 ``STOP_CHECK_EVERY``-th accepted iterate under ``--refine-stop-at``); it speaks for the near-gap bands only.
-The memory gate is :func:`face_bytes_estimate`.  Receipt and log lines are those of the kernel path, with the
-near-gap figure alone.
+The two solves per q run on the q owners whenever a pair Gram with its working copies fits one, and on the whole
+mesh (distrib_la's distributed LU solve) only when it does not (``refine_face.route_verdict``, decided before
+any band is read; ``--refine-face-route`` forces one).  The memory gate is :func:`face_bytes_estimate`, for
+the route taken.  Receipt and log lines are those of the kernel path, with the near-gap figure alone.
 
 Host side (L1): no ``jax.sharding`` here; the mesh programs are ``refine_objective``, ``refine_probes``,
 ``refine_face`` and ``refine_sketch``.
@@ -579,8 +582,9 @@ def is_bispinor(deck) -> bool:
     return value is True or str(value).strip().lower() in ("true", "1", "yes", ".true.")
 
 
-# ── EXPERIMENT, the face step: the band sketch, the wavefunction intake, where the orbitals come from ───────────────
-REFINE_STEPS = ("kernel", "face")   # --refine-step: the kernel of refine_objective (default), or refine_face
+# ── the face step (the default): the band sketch, the wavefunction intake, where the orbitals come from ────────────
+REFINE_STEPS = ("kernel", "face")   # --refine-step: the kernel of refine_objective, or refine_face (default)
+REFINE_STEP_DEFAULT = "face"        # ... also for a caller whose arguments carry no refine_step
 FACE_NUFFT = (4, 1.5)           # orbital interpolation: kernel half-width (8 points per axis) and oversampling
 FACE_GRID_FRACTION = 0.45       # share of a card the interpolation grids may fill
 FACE_GRID_MIN_PW = 20000        # grids only when a k has at least this many plane waves
@@ -589,12 +593,16 @@ VALIDATION_PROBES = 8           # probes per q of the face step's estimate, inde
 VALIDATION_SEED = 104729        # offset of their seed: another stream than the descent's probes
 STOP_CHECK_EVERY = 5            # --refine-stop-at on the face step: the estimate at every 5th accepted iterate
 FACE_KEEP_FRACTION = 0.25       # share of a card one k chunk of the bands kept from the weight sweep may fill
+FACE_DESCENT = "scipy"          # the face step's host descent: "scipy" (L-BFGS-B on J itself,
+#                                 refine_descent.refine_points_scipy) or "host" (the log-J L-BFGS of
+#                                 refine_descent.refine_points, the kernel step's under --refine-stop-at)
 
 
 def refine_step(args) -> str:
-    """``--refine-step``: ``"kernel"`` (default: ``refine_objective.value_and_grad`` on every band) or ``"face"``
-    (EXPERIMENT: ``refine_face.value_and_grad_face`` on a band sketch).  Refuses ``GATE refine_options``."""
-    step = str(getattr(args, "refine_step", None) or "kernel")
+    """``--refine-step``: ``"face"`` (default: ``refine_face.value_and_grad_face`` on a band sketch) or
+    ``"kernel"`` (``refine_objective.value_and_grad`` on every band).  Arguments without the attribute get the
+    default, as the parser gives it.  Refuses ``GATE refine_options``."""
+    step = str(getattr(args, "refine_step", None) or REFINE_STEP_DEFAULT)
     if step not in REFINE_STEPS:
         _refuse("refine_options", f"--refine-step {step}", " or ".join(REFINE_STEPS),
                 "these are the two steps the descent can evaluate", "name one of them")
@@ -667,6 +675,7 @@ class FaceBands:
     intake: str
     judged: np.ndarray | None = None
     lowered_from: int | None = None
+    pairs_per_point: float | None = None        # n_k x left x right bands of the descent per point
 
     @property
     def n_sketch(self) -> int:
@@ -688,38 +697,90 @@ class FaceBands:
         how = "by the rule" if self.by_rule else "from --refine-sketch"
         if self.lowered_from is not None:
             how += f", lowered from {int(self.lowered_from)} to {int(self.sizes[0])} for memory"
+        pairs = "" if self.pairs_per_point is None else f", {self.pairs_per_point:.1f} pairs per point"
         return ("  [refine] band sketch: left, occupied and empty blocks of "
                 f"{before[0]}, {before[1]} and {before[2]} bands as {after[0]}, {after[1]} and {after[2]} ({kinds}; "
                 f"sizes {sizes} {how}); {self.n_sketch} bands "
-                f"in the descent, every k and q with unit weight, no symmetry reduction; the estimate on the "
+                f"in the descent{pairs}, every k and q with unit weight, no symmetry reduction; the estimate on the "
                 f"{self.n_judged} left bands within {NEAR_GAP_EV:g} eV of the gap x {self.n_exact - self.n_judged} "
                 f"occupied right bands, exact; read as {self.intake}")
 
 
-def file_holds_full_grid(wfn, sym, kvecs_full, cells_full) -> bool:
-    """Whether the file stores every k of the full grid as the refinement uses it, so that raw rows can be read
-    band-sharded without unfolding: as many rows as full-zone k, every full-zone k its own row under the first
-    (identity) operation, and the raw rows' k and G lists equal to the full-zone ones slot by slot.
+FULL_GRID_K_TOL = 1e-6          # a file row is a k of the grid when they agree to this, up to a reciprocal vector
 
-    ``kvecs_full (n_k, 3)`` and ``cells_full (n_k, n_G)``: ``wfn.kvecs`` and ``wfn.box_index`` of ``"full_bz"``.
+
+def full_grid_rows(wfn, sym, kvecs_full, cells_full, fft_grid=None):
+    """The file row that holds each k of the full grid, when the file stores the whole grid: ``(rows (n_k,)
+    int64, None)``; otherwise ``(None, why)`` with the condition that failed (one phrase, for the log).
+
+    Raw rows can be read band-sharded, without unfolding, when
+    * the file has as many k rows as the grid has k;
+    * the symmetry maps reach every k of the grid from one row by the first (identity) operation:
+      ``sym.sym_idx_k`` all 0 and ``sym.irr_idx_k`` a permutation of the rows.  The symmetry service lists the
+      grid in its own order (the last index fastest) whatever the order of the file, so the permutation is
+      the identity only for a file written in that order;
+    * row ``rows[i]`` is k ``i`` up to a reciprocal vector (a file may write 2/3 as -1/3), within
+      ``FULL_GRID_K_TOL``;
+    * its coefficients are those of k ``i`` slot by slot: the same live slots, and plane-wave lists that are
+      equal, or that differ by that one reciprocal vector (the loader then relabels the cells of the row and
+      keeps its slots, so the coefficients of the row serve unchanged with the grid's tables).
+
+    ``kvecs_full (n_k, 3)`` and ``cells_full (n_k, n_G)``: ``wfn.kvecs`` and ``wfn.box_index`` of ``"full_bz"``;
+    ``fft_grid``: the FFT box (``wfn.fft_grid`` when not given), read only for a row written outside the zone.
+    Host tables only: the same answer on every process.
     """
     irr, op = getattr(sym, "irr_idx_k", None), getattr(sym, "sym_idx_k", None)
     nk = int(len(kvecs_full))
-    if irr is None or op is None or int(getattr(wfn, "nkpts", -1)) != nk:
-        return False
-    if not (np.array_equal(np.asarray(irr, dtype=np.int64), np.arange(nk))
-            and np.all(np.asarray(op, dtype=np.int64) == 0)):
-        return False
+    n_file = int(getattr(wfn, "nkpts", -1))
+    if irr is None or op is None:
+        return None, "the symmetry maps name no file row for the k of the grid"
+    if n_file != nk:
+        return None, f"the file stores {n_file} k for the {nk} k of the grid"
+    rows = np.asarray(irr, dtype=np.int64).reshape(-1)
+    if (len(rows) != nk or not np.array_equal(np.sort(rows), np.arange(nk))
+            or np.any(np.asarray(op, dtype=np.int64) != 0)):
+        return None, (f"the symmetry maps reach the {nk} k of the grid from {len(np.unique(rows))} rows of the "
+                      "file by operations of the crystal")
     from wfn_loader import IBZRows
     raw = IBZRows(tuple(range(nk)))
     k_raw = np.asarray(wfn.kvecs(k=raw), dtype=np.float64)
-    return bool(k_raw.shape == np.shape(kvecs_full) and np.allclose(k_raw, kvecs_full, rtol=0.0, atol=1e-9)
-                and np.array_equal(np.asarray(wfn.box_index(k=raw)), np.asarray(cells_full)))
+    cells_raw = np.asarray(wfn.box_index(k=raw))
+    cells_full = np.asarray(cells_full)
+    if k_raw.shape != np.shape(kvecs_full) or cells_raw.shape != cells_full.shape:
+        return None, "the file's k and plane-wave tables have other shapes than the grid's"
+    off = k_raw[rows] - np.asarray(kvecs_full, dtype=np.float64)
+    shift = np.rint(off)
+    miss = np.abs(off - shift).max(axis=1)
+    if miss.max() > FULL_GRID_K_TOL:
+        i = int(np.argmax(miss))
+        return None, (f"row {int(rows[i])} of the file is not k {i} of the grid (they differ by {miss[i]:.1e} "
+                      "of a reciprocal vector)")
+    cells_raw = cells_raw[rows]
+    if not np.array_equal(cells_raw, cells_full):
+        grid = fft_grid if fft_grid is not None else getattr(wfn, "fft_grid", None)
+        same = False
+        if grid is not None and np.any(shift != 0.0):
+            from common.gvec_fft_box import box_cells_to_miller
+            n = np.asarray([int(v) for v in np.asarray(grid).reshape(-1)[:3]], dtype=np.int64)
+            m_full, live_full = box_cells_to_miller(cells_full, tuple(int(v) for v in n))
+            m_raw, live_raw = box_cells_to_miller(cells_raw, tuple(int(v) for v in n))
+            if np.array_equal(live_full, live_raw):
+                moved = (np.asarray(m_full, dtype=np.int64) - np.asarray(m_raw, dtype=np.int64)
+                         - shift.astype(np.int64)[:, None, :]) % n
+                same = not np.any(moved[np.asarray(live_full, dtype=bool)])
+        if not same:
+            return None, "the plane-wave lists of the file's rows are not those of the grid's k slot by slot"
+    return rows, None
+
+
+def file_holds_full_grid(wfn, sym, kvecs_full, cells_full) -> bool:
+    """Whether the file stores every k of the full grid as raw rows (:func:`full_grid_rows` finds them)."""
+    return full_grid_rows(wfn, sym, kvecs_full, cells_full)[0] is not None
 
 
 @dataclass
 class KeptBands:
-    """EXPERIMENT: the face step's bands, formed while the sampling stage sweeps the file for the k-means weight.
+    """The face step's bands, formed while the sampling stage sweeps the file for the k-means weight.
 
     The weight sweep (``sampling_metric.build_feature_metric_diagonal``) loads every band chunk of the windows
     band-sharded on the devices, exactly as the face step's intake would read them again.  ``mixer``
@@ -744,6 +805,7 @@ class KeptBands:
     right_rel: tuple
     n_occ_rel: int
     seed: int
+    declined: str | None = None         # why nothing is kept (``mixer`` is then ``None`` from the start)
 
     def take(self, *, hull, left_rel, right_rel, n_occ_rel, seed, blocks, bands):
         """``(carried, n_sketch, exact_at, text)`` for the sketch ``blocks`` (``refine_sketch.sketch_plan``) and
@@ -758,7 +820,7 @@ class KeptBands:
 
         mixer, self.mixer = self.mixer, None
         if mixer is None:
-            return None, 0, 0, "they were taken before"
+            return None, 0, 0, (self.declined or "they were taken before")
         mine = (self.hull, self.left_rel, self.right_rel, self.n_occ_rel, self.seed)
         theirs = (tuple(int(v) for v in hull), tuple(int(v) for v in left_rel), tuple(int(v) for v in right_rel),
                   int(n_occ_rel), int(seed))
@@ -794,12 +856,15 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck) -> KeptBands | None:
     refinement then reads the file itself, as before).
 
     ``None``, with no device program and nothing else done, unless ``--refine-step face``; and on the face
-    step when the file does not hold the full grid as raw rows (:func:`file_holds_full_grid`: the intake then
-    reads each process its own k, unfolded), or when the kept bands would pass
-    ``refine_sketch.KEEP_HOST_BYTES`` on a process's host.  A k chunk of the sweep whose kept bands pass
-    ``min(refine_sketch.KEEP_DEVICE_BYTES, FACE_KEEP_FRACTION of a card)`` on a device makes the mixer decline
-    during the sweep.  ``windows`` as :func:`refine_selection`.  Host tables only: the same answer on every
-    process, so every process runs the same device programs in the sweep.
+    step when the file does not hold the full grid as raw rows (:func:`full_grid_rows`: the intake then reads
+    each process its own k, unfolded, and the ``band sketch`` line says which condition failed).  When the
+    kept bands would pass ``refine_sketch.KEEP_HOST_BYTES`` on a process's host, a :class:`KeptBands` without
+    a mixer is returned: nothing is kept, and its ``declined`` is the reason the line gives.  A k chunk of the
+    sweep whose kept bands pass ``min(refine_sketch.KEEP_DEVICE_BYTES, FACE_KEEP_FRACTION of a card)`` on a
+    device makes the mixer decline during the sweep.  The sweep shows the mixer FILE rows; the mixer files
+    them under the k of the grid each one holds (``row_slots``).  ``windows`` as :func:`refine_selection`.
+    Host tables only: the same answer on every process, so every process runs the same device programs in
+    the sweep.
     """
     if refine_step(args) != "face":
         return None
@@ -811,7 +876,8 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck) -> KeptBands | None:
     n_occ = occupied_count(wfn.occs)
     left_rel, right_rel, n_occ_rel = (l0 - h0, l1 - h0), (r0 - h0, r1 - h0), n_occ - h0
     kvecs_full = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
-    if not file_holds_full_grid(wfn, sym, kvecs_full, np.asarray(wfn.box_index(k="full_bz"))):
+    rows, _ = full_grid_rows(wfn, sym, kvecs_full, np.asarray(wfn.box_index(k="full_bz")))
+    if rows is None:
         return None
     asked = parse_sketch(getattr(args, "refine_sketch", None))
     sizes = (SKETCH_KEPT, SKETCH_KEPT, 2 * SKETCH_KEPT) if asked is None else asked
@@ -821,12 +887,18 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck) -> KeptBands | None:
     bands = np.concatenate([judged, occupied])
     limit = _device_limit(deck)
     on_device = float(KEEP_DEVICE_BYTES) if not limit else min(float(KEEP_DEVICE_BYTES), FACE_KEEP_FRACTION * limit)
+    slot_of_row = np.empty(len(rows), dtype=np.int64)
+    slot_of_row[rows] = np.arange(len(rows))                # the k of the grid that each file row holds
     mixer = ChunkMixer(carried_rows(blocks, h1 - h0, bands), h0, len(kvecs_full), int(wfn.nspinor),
-                       int(wfn.ngkmax), mesh, device_bytes=on_device)
-    if mixer.host_bytes > KEEP_HOST_BYTES:
-        return None
-    return KeptBands(mixer=mixer, blocks=blocks, sizes=tuple(int(v) for v in sizes), bands=bands, hull=(h0, h1),
+                       int(wfn.ngkmax), mesh, device_bytes=on_device,
+                       row_slots=None if np.array_equal(slot_of_row, np.arange(len(rows))) else slot_of_row)
+    kept = KeptBands(mixer=mixer, blocks=blocks, sizes=tuple(int(v) for v in sizes), bands=bands, hull=(h0, h1),
                      left_rel=left_rel, right_rel=right_rel, n_occ_rel=int(n_occ_rel), seed=int(args.seed))
+    if mixer.host_bytes > KEEP_HOST_BYTES:
+        kept.mixer = None
+        kept.declined = (f"they would take {mixer.host_bytes / 2.0 ** 30:.1f} GiB on the host of every process, "
+                         f"above the {KEEP_HOST_BYTES / 2.0 ** 30:.0f} GiB kept")
+    return kept
 
 
 def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kvecs_full, cells, n_points,
@@ -844,11 +916,13 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     Intake, never the whole window on a process:
     * ``kept`` (:class:`KeptBands`, from :func:`keep_face_bands`) when the weight sweep mixed the bands and
       the sketch wanted is a part of the kept one: nothing is read;
-    * a file that holds the full grid: band chunks read band-sharded on the devices
-      (``wfn.load(..., sharding=band_sphere_spec())`` of raw rows) and mixed there (``mix_band_chunks``);
+    * a file that holds the full grid (:func:`full_grid_rows`, in any row order): band chunks read
+      band-sharded on the devices (``wfn.load(..., sharding=band_sphere_spec())`` of raw rows) and mixed there
+      (``mix_band_chunks``);
     * a file that needs unfolding: each process reads the window of its own k, one k at a time
       (``wfn.load_process_local``, unfolded by the loader), mixes it on its device, and the carried bands cross
-      between processes on the devices (``spread_mixed``).
+      between processes on the devices (``spread_mixed``); the line says which condition of the full grid
+      the file misses.
     """
     from .refine_sketch import (carried_rows, default_sketch, exact_bands, mix_band_chunks, parse_sketch,
                                 sketch_plan, spread_mixed)
@@ -877,9 +951,10 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
             raise ValueError(f"the kept bands were narrowed to {n_narrow} rows for a band axis of {n_sk}")
         else:
             intake = text
+    file_rows, why_unfolded = (None, None) if carried is not None else full_grid_rows(wfn, sym, kvecs_full, cells)
     if carried is not None:
         pass
-    elif file_holds_full_grid(wfn, sym, kvecs_full, cells):
+    elif file_rows is not None:
         from common.wfn_layout import band_sphere_spec
         from wfn_loader import IBZRows
         spec = band_sphere_spec()
@@ -887,14 +962,15 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
         def load(lo, hi, rows):
             return wfn.load(bands=(int(lo), int(hi)), k=IBZRows(tuple(int(r) for r in rows)), sharding=spec)
 
-        carried = mix_band_chunks(load, carried_rows(blocks, h1 - h0, bands), h0, range(nk), ns, ng, mesh)
+        carried = mix_band_chunks(load, carried_rows(blocks, h1 - h0, bands), h0, file_rows, ns, ng, mesh)
         intake = "band-sharded chunks of the file, mixed on the devices" + not_kept
     else:
         def load_k(k):
             return _load_host_free_dev(wfn, bands=(h0, h1), k=[int(k)])[0]
 
         carried = spread_mixed(load_k, blocks, bands, nk, (h1 - h0, ns, ng), mesh)
-        intake = "each process the window of its own k (unfolded by the loader), mixed on its device" + not_kept
+        intake = ("each process the window of its own k (unfolded by the loader), mixed on its device"
+                  + f" ({why_unfolded})" + not_kept)
 
     def read_sketch(k):
         return carried[int(k), :n_sk]
@@ -965,7 +1041,8 @@ def face_orbit_bytes(orbitals, live, miller, n_bands: int, n_s: int, n_points: i
 
 def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int, n_probes: int, n_validation: int,
                         sketch, n_sketch: int, n_judged: int, n_occ: int, mesh_shape, orbit_bytes: float,
-                        limit_bytes: float) -> float:
+                        limit_bytes: float, route: str = "owners", q_group: int = 0,
+                        solver_bytes: float = 0.0) -> float:
     """Estimated peak bytes per card of the refinement on the face step (complex128; an estimate, not a bound).
 
     The larger of the descent and the three probe projections.
@@ -987,6 +1064,13 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
         points with sketch 64,64,128, where two would give 55 and four 86);
       * the estimate's exact bands: psi(G) of the card's k for the ``n_judged + n_occ`` exact bands, their values
         at the points, one point chunk of phase matrices and one tile of the sums (``refine_face``'s 4 and 1 GiB).
+    ``route="mesh"`` (the whole-mesh route of ``refine_face.route_verdict``, ``q_group`` q solved together, at
+    least one): no whole matrix is on any card.  The Gram program holds the stack of one group (``2 q_group``
+    tiles in place of ``2 n_q``), and the owners' transient becomes the larger of the solve (``3 q_group`` tiles:
+    the stack, the copy the first solve consumes, the solver's working copy; plus ``solver_bytes``, the
+    provider's workspace outside the allocator, ``refine_face.mesh_workspace_bytes``) and of the owners'
+    contractions beside the stack (``q_group`` tiles and the pair values).  DERIVED from the arrays of
+    ``refine_face._evaluate_on_mesh``; no run has measured it.
     Projections: psi(G), the couplings and the block budgets of ``refine_probes`` as in
     :func:`device_bytes_estimate`, for the descent's probes on the sketched pairs, for the ``n_validation``
     validation probes on them, and for the validation probes on the exact pairs (``n_judged x n_occ``).
@@ -1008,10 +1092,16 @@ def face_bytes_estimate(*, n_k: int, n_s: int, n_g: int, n_points: int, n_q: int
     n_pad = -(-int(n_points) // int(np.lcm(px, py))) * int(np.lcm(px, py))
     nq_loc, nk_loc = -(-int(n_q) // nd), -(-int(n_k) // nd)
     tile = (n_pad // px) * (n_pad // py) * c16
-    kept = ((n_k + 2) * n_s ** 2 + 2 * n_q) * tile
-    gram = kept if kept <= 0.6 * lim else (3 * n_s ** 2 + 2 * n_q) * tile
+    on_mesh = route == "mesh"
+    stack = max(1, min(int(q_group or 1), int(n_q))) if on_mesh else int(n_q)       # q whose Gram tiles coexist
+    kept = ((n_k + 2) * n_s ** 2 + 2 * stack) * tile
+    gram = kept if kept <= 0.6 * lim else (3 * n_s ** 2 + 2 * stack) * tile
     pairs = 3 * n_k * int(sketch[0]) * int(sketch[1]) * int(n_points) * c16
-    owner = (nq_loc + 2) * float(n_pad) ** 2 * c16 + pairs
+    if on_mesh:
+        from .refine_face import MESH_FACE_COPIES
+        owner = max(MESH_FACE_COPIES * stack * tile + float(solver_bytes), stack * tile + pairs)
+    else:
+        owner = (nq_loc + 2) * float(n_pad) ** 2 * c16 + pairs
     n_exact = int(n_judged) + int(n_occ)
     exact = (nk_loc * n_exact * n_s * n_g * c16 + n_k * n_exact * n_s * int(n_points) * c16
              + min(48.0 * n_g * int(n_points), float(_EXACT_PHASE_BYTES)) + float(_CAPS_TILE_BYTES))
@@ -1034,11 +1124,12 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
     bytes)``.
 
     ``sizes = (K_L, K_O, K_V)``: ``--refine-sketch`` when given (``by_rule`` False; never changed).  Otherwise
-    the rule's K for ``n_points`` (``refine_sketch.default_sketch``), lowered in steps of 16, never below 32,
-    until :func:`face_bytes_estimate` fits ``DEVICE_FRACTION`` of a card (``refine_sketch.fitted_sketch``);
-    ``lowered_from`` is then the rule's own K, else ``None``.  ``bytes``: the estimate per card with the sizes
-    returned (the caller compares it with the allowance: at K = 32 it may still not fit), ``None`` when
-    ``limit`` (:func:`_device_limit`) is ``None``, where nothing is lowered.
+    the rule's K for ``n_points`` (``refine_sketch.default_sketch``), lowered in steps of 16 until
+    :func:`face_bytes_estimate` fits ``DEVICE_FRACTION`` of a card, never below the K of 1.5 pairs per point
+    (``refine_sketch.floor_sketch``; at least 32) (``refine_sketch.fitted_sketch``); ``lowered_from`` is then
+    the rule's own K, else ``None``.  ``bytes``: the estimate per card with the sizes returned (the caller
+    compares it with the allowance: at the floor it may still not fit, and the refinement is then given up),
+    ``None`` when ``limit`` (:func:`_device_limit`) is ``None``, where nothing is lowered.
 
     From what is known before the selection: the windows, the G lists and the mesh.  ``n_judged``: the left
     bands the estimate is made for; the whole left window when not given (the near-gap ones need the energies
@@ -1059,6 +1150,13 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
     miller, live = box_cells_to_miller(np.asarray(wfn.box_index(k="full_bz")), fft_grid)
     n_s, n_dev = int(wfn.nspinor), int(mesh.devices.size)
     judged = (l1 - l0) if n_judged is None else int(n_judged)
+    # the route the step will take for this count (the q owners, or the whole mesh where a matrix does not fit
+    # one): the estimate is that route's.  A route that cannot run is the caller's to refuse (refine_policy).
+    from . import refine_face as _face
+    how, q_group, refusal = _face.route_verdict(int(n_points), n_k, mesh,
+                                                str(getattr(args, "refine_face_route", None) or "auto"), limit)
+    solver = (_face.mesh_workspace_bytes(mesh, _face._padded_extent(int(n_points), mesh))
+              if how == "mesh" and refusal is None else 0.0)
 
     def estimate(sizes) -> float:
         _, left, right, _ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=0)
@@ -1069,7 +1167,7 @@ def face_sketch_sizes(args, wfn, windows, fft_grid, n_points, mesh, limit, *, n_
             n_validation=VALIDATION_PROBES, sketch=(left[1] - left[0], right[1] - right[0]), n_sketch=n_sketch,
             n_judged=judged, n_occ=max(0, o1 - right_rel[0]), mesh_shape=(mesh.shape["x"], mesh.shape["y"]),
             orbit_bytes=face_orbit_bytes(orbitals, live, miller, n_sketch, n_s, int(n_points), n_dev),
-            limit_bytes=limit)
+            limit_bytes=limit, route=how, q_group=q_group, solver_bytes=solver)
 
     if asked is not None:
         return asked, False, None, estimate(asked)
@@ -1136,19 +1234,45 @@ def refine_policy(args, wfn, deck, windows, fft_grid, group, n_points, mesh, *, 
             raise
         return False, text[len("GATE "):].split("; want:")[0][:160]
     limit = _device_limit(deck)
+    face_route = str(getattr(args, "refine_face_route", None) or "auto")
+    if refine_step(args) == "face" and face_route == "mesh":
+        # a route named on the command line that this mesh cannot run is refused under auto as well, as any
+        # option that cannot be honoured: the whole mesh needs distrib_la's distributed LU solve
+        from . import refine_face as _face
+        name, why_not = _face.mesh_provider(mesh, _face._padded_extent(int(n_points or 1), mesh))
+        if name is None:
+            _refuse("refine_face_route", f"--refine-face-route mesh on a device mesh where distrib_la's distributed "
+                    f"solve_lu does not resolve ({why_not})", "a mesh with that solver (CUDA: cuSOLVERMp; CPU: a "
+                    "build with ScaLAPACK)", "on the whole-mesh route the pair Grams stay spread over the devices "
+                    "and the library solves there; the q owners are the only route on this mesh",
+                    "drop the option (auto takes the q owners), or --refine-face-route owners")
     if limit and refine_step(args) == "face":
-        # EXPERIMENT: the face step has its own arrays (band sketch, Gram tiles on the mesh, whole matrices on the
-        # q owners) on the file's full k grid; the rule's band sketch is lowered to its smallest, K = 32, before
-        # the refinement is given up
+        # the face step has its own arrays (band sketch, Gram tiles on the mesh, whole matrices on the
+        # q owners or the solver's copies on the mesh) on the file's full k grid; the rule's band sketch is
+        # lowered as far as 1.5 pairs per point (never below K = 32) before the refinement is given up
+        from . import refine_face as _face
+        from .refine_sketch import SKETCH_FLOOR_PAIRS, SKETCH_MIN
         n_k = int(np.asarray(wfn.kvecs(k="full_bz")).shape[0])
+        how, _, refusal = _face.route_verdict(int(n_points), n_k, mesh, face_route, limit)
+        if refusal is not None:
+            return skip("refine_memory", f"{int(n_points)} points on {n_k} k with the face step "
+                        f"({limit / 1e9:.0f} GB per card, --refine-face-route {face_route}): {refusal}",
+                        "the pair Grams of every q solved on their q owners or on the whole mesh",
+                        "the step needs two solves with every pair Gram: whole matrices on a q owner, or the "
+                        "matrices spread over the devices under distrib_la's distributed LU solve",
+                        "fewer points, more devices, or --refine none")
         sizes, by_rule, _, est = face_sketch_sizes(args, wfn, windows, fft_grid, int(n_points), mesh, limit)
         if est > DEVICE_FRACTION * limit:
             sketch = ",".join(str(int(v)) for v in sizes)
+            smallest = ("the smallest of the rule" if int(sizes[0]) <= SKETCH_MIN else
+                        f"the smallest with {SKETCH_FLOOR_PAIRS:g} pairs per point")
+            holds = ("a q owner whole N x N matrices" if how == "owners" else
+                     "the copies of one q group that the whole-mesh solve needs")
             return skip("refine_memory", f"about {est / 1e9:.0f} GB per card for {int(n_points)} points on {n_k} k "
                         f"with the face step ({limit / 1e9:.0f} GB available) at band sketch {sketch}, "
-                        f"{'the smallest of the rule' if by_rule else 'from --refine-sketch'}",
+                        f"{smallest if by_rule else 'from --refine-sketch'}",
                         f"at most {DEVICE_FRACTION:.0%} of a card",
-                        "a card holds its Gram tiles (N^2 n_k over the devices), a q owner whole N x N matrices "
+                        f"a card holds its Gram tiles (N^2 n_k over the devices), {holds} "
                         "and the pair values at the points (n_k K_L K_R N), and every card the orbital grids of "
                         "its k", "fewer points, " + ("" if by_rule else "a smaller --refine-sketch, ")
                         + "more devices, or --refine none")
@@ -1238,11 +1362,12 @@ class RefineContext:
     kgrid_refine: tuple[int, int, int] = (1, 1, 1)
     coarse_k_idx: np.ndarray | None = None
     k_class: np.ndarray | None = None
-    # EXPERIMENT, --refine-step face (None: the kernel path).  ``left_rel``, ``right_rel``, ``n_occ_rel`` and
+    # the face step (None: --refine-step kernel).  ``left_rel``, ``right_rel``, ``n_occ_rel`` and
     # ``energies`` above stay those of the ORIGINAL band axis (the estimate speaks of its left bands); the windows
     # of the sketched axis are in ``face``.
     face: FaceBands | None = None
     orbitals: object = "direct"             # refine_face's ``orbitals``: "direct" or (w, sigma)
+    card_bytes: float | None = None         # the bytes of one card every process agreed on (refine_face.card_bytes)
     # per q set: (the pairs of the descent with the VALIDATION couplings, the exact pairs with them or None)
     validation_by_q_key: dict = field(default_factory=dict)
 
@@ -1626,7 +1751,7 @@ def _make_sharded_full_reader(wfn, nk: int, h0: int, h1: int, mesh, *,
 
 def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_full, kpts, k_node_dev, windows,
                   deck, mesh, log, n_points, kept) -> RefineContext:
-    """EXPERIMENT: the :class:`RefineContext` of ``--refine-step face`` (:func:`prepare_refine_context` has run
+    """The :class:`RefineContext` of the face step, the default (:func:`prepare_refine_context` has run
     the preflight and resolved the group and the grid nodes ``kpts`` of the file's full k grid).
 
     The band sketch for ``n_points`` (:func:`face_sketch_sizes`), the sketched bands and the exact bands of the
@@ -1639,7 +1764,7 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     from common.gvec_fft_box import box_cells_to_miller, refuse_nyquist_slots, refuse_residue_overflow
     from symmetry_maps import fine_lattice
 
-    from .refine_objective import _rank_hbm_budget_bytes
+    from .refine_face import card_bytes, route_text, route_verdict
 
     if n_points is None:
         _refuse("refine_options", "--refine-step face without the point count", "n_points of the selection",
@@ -1656,18 +1781,33 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
     near = near_gap_bands(energies, left_rel, n_occ_rel)
     # the sketch: --refine-sketch, or the rule's K for this count, lowered while the step would not fit a card
     limit = _device_limit(deck)
+    # one card, the same number on every process: every choice of a device program on this step reads it (the
+    # orbital source here; in refine_face the Gram tiles kept or rebuilt per q, the route and its q groups)
+    card = card_bytes(mesh, limit)
+    # where the two solves per q run (the q owners, or the whole mesh when a matrix does not fit one), decided
+    # before any band is read; a route that cannot run refuses here by name
+    face_route = str(getattr(args, "refine_face_route", None) or "auto")
+    how, _, refusal = route_verdict(int(n_points), len(kpts), mesh, face_route, card)
+    if refusal is not None:
+        _refuse("refine_face_route", f"{int(n_points)} points on the {how!r} route (--refine-face-route "
+                f"{face_route}): {refusal}", "the pair Grams of every q solved on their q owners or on the whole "
+                "mesh", "the step needs two solves with every pair Gram",
+                "fewer points, more memory per card, more devices, or --refine none")
     n_judged = int(np.count_nonzero(near)) if near is not None and np.any(near) else l1 - l0
     sizes, _, lowered_from, _ = face_sketch_sizes(args, wfn, windows, fft_grid, int(n_points), mesh, limit,
                                                   n_judged=n_judged)
     face = face_bands(args, wfn, sym, mesh, hull=(h0, h1), left_rel=left_rel, right_rel=right_rel,
                       n_occ_rel=n_occ_rel, kvecs_full=kvecs_full, cells=cells, n_points=int(n_points), near=near,
                       sizes=sizes, lowered_from=lowered_from, kept=kept)
-    card = limit or float(_rank_hbm_budget_bytes(mesh))
+    from .refine_sketch import pairs_per_point
+    face.pairs_per_point = pairs_per_point(len(kpts), face.left[1] - face.left[0], face.right[1] - face.right[0],
+                                           int(n_points))
     orbitals, orbitals_text = orbital_route(live, miller, face.n_sketch, int(wfn.nspinor), int(mesh.devices.size),
                                             card)
     if log is not None:
         log.info(face.text())
         log.info(orbitals_text)
+        log.info(route_text(int(n_points), len(kpts), mesh, face_route, card))
     kq_all, q_all = _pair_q_table(kpts, kgrid, shift)
     fine = fine_lattice(fft_grid, Rinv, tau)
     refuse_residue_overflow(fft_grid, fine, "kmeans_cli --refine coulomb")              # int32 phase residues
@@ -1678,7 +1818,7 @@ def _face_context(args, wfn, sym, fft_grid, *, Rinv, tau, kgrid, shift, kvecs_fu
         kq_all=kq_all, q_all=q_all, probe_miller_all=_probe_sphere(fft_grid),
         avec=np.asarray(wfn.avec, dtype=np.float64) * float(wfn.alat),                # bohr, rows = a_i
         sym_group=None, energies=energies, k_hint=None, fine=fine,
-        kgrid_full=kgrid, kgrid_refine=kgrid, face=face, orbitals=orbitals,
+        kgrid_full=kgrid, kgrid_refine=kgrid, face=face, orbitals=orbitals, card_bytes=card,
     )
 
 
@@ -1695,7 +1835,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     For large WFNs (``> 1 GiB``) at ``n_dev > 1``, loads only each rank's local ``k``- or ``ng``-slice
     (``O(WFN / P)`` host RAM) and reuses ``preloaded_psi`` from ``sampling_metric`` when available.
 
-    ``--refine-step face`` (EXPERIMENT): none of the above; :func:`_face_context` builds the context of the face
+    ``--refine-step face`` (the default): none of the above; :func:`_face_context` builds the context of the face
     step instead (the file's full k grid, the band sketch of :mod:`centroid.refine_sketch`, no symmetry
     reduction; ``n_points`` sizes the sketch and is required; ``kept``, from :func:`keep_face_bands`, are the
     bands the weight sweep mixed, so that the file is not read here).  ``kept`` is ignored on the kernel step.
@@ -1721,7 +1861,7 @@ def prepare_refine_context(args, wfn, sym, fft_grid, *, group, windows, deck, me
     k_node_dev = float(np.max(np.abs(kvecs_full - kpts_full)))
 
     if refine_step(args) == "face":
-        # EXPERIMENT: the face step's own context; the kernel's stash, IBZ table, coarse grid and virtual sketch
+        # the face step's own context; the kernel's stash, IBZ table, coarse grid and virtual sketch
         # below are not built
         if preloaded_psi is not None:
             preloaded_psi.clear()
@@ -1994,13 +2134,13 @@ def _kernel_descent_until(stop_at: float, problem, rows, fft_grid, ctx: RefineCo
 
 def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext, deck, mesh, log, accept_cap,
                            t0: float):
-    """EXPERIMENT: :func:`refine_selection` on the face step (``ctx.face`` set; same arguments and return).
+    """:func:`refine_selection` on the face step, the default (``ctx.face`` set; same arguments and return).
 
     Every k and q of the file's grid with unit weight and no symmetry reduction (the sketched pair set is not
     symmetric under the operations).  Two sets of probes: the descent's on the sketched pairs, what J and its
     gradient see; and ``VALIDATION_PROBES`` of another seed stream, which the points are never moved on, on the
     sketched pairs and on the exact pairs (judged left bands x occupied right bands).  The descent is the host
-    L-BFGS of ``refine_descent.refine_points`` on ``refine_face.value_and_grad_face``; the estimate is
+    L-BFGS-B of ``refine_descent.refine_points_scipy`` on ``refine_face.value_and_grad_face``; the estimate is
     ``refine_face.exchange_sums_face`` with the validation probes, once at the result, and with
     ``--refine-stop-at`` at every ``STOP_CHECK_EVERY``-th accepted iterate.
     """
@@ -2011,8 +2151,8 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     from common.collectives import all_gather_processes
     from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
 
+    from . import refine_descent as _descent
     from . import refine_face as _face
-    from .refine_descent import refine_points
     from .refine_objective import RefineProblem, release_refine_caches
     from .refine_probes import draw_probes, project_probes
 
@@ -2088,7 +2228,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
                 got = (np.zeros((len(ctx.kpts), face.n_judged, 3)), float("nan"), float("nan"))
             else:
                 out = _face.exchange_sums_face(validation, exact, trial, lattice, mesh=mesh,
-                                               orbitals=ctx.orbitals, route=face_route)
+                                               orbitals=ctx.orbitals, route=face_route, budget=ctx.card_bytes)
                 got = (out.band_caps, float(out.j_v), float(out.j_x))
             t_face["estimate"] += time.perf_counter() - t_e
             t_face["estimates"] += 1
@@ -2100,7 +2240,7 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     def objective(trial, lattice):          # an evaluation of the descent: the sketched bands and nothing else
         t_e = time.perf_counter()
         out = _face.value_and_grad_face(problem, trial, lattice, mesh=mesh, orbitals=ctx.orbitals,
-                                        route=face_route)
+                                        route=face_route, budget=ctx.card_bytes)
         dt = time.perf_counter() - t_e
         if t_face["evals"] == 0:
             t_face["first"] = dt
@@ -2123,8 +2263,10 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
 
     met = estimate_meets if stop_at > 0.0 else None
     t_desc = time.perf_counter()
-    res = refine_points(objective, rows, fft_grid, Rinv, tau, ctx.avec, fine_lattice=fine,
-                        max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, met=met)
+    # the descent the face step was measured with: SciPy's L-BFGS-B on J (FACE_DESCENT)
+    descend = _descent.refine_points_scipy if FACE_DESCENT == "scipy" else _descent.refine_points
+    res = descend(objective, rows, fft_grid, Rinv, tau, ctx.avec, fine_lattice=fine,
+                  max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, met=met)
     t_desc = time.perf_counter() - t_desc
     # every rank ran the host descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
     every = all_gather_processes(np.frombuffer(hashlib.sha256(np.ascontiguousarray(
@@ -2152,18 +2294,21 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     hit = last_eval.get(key_of(res.rows))
     if hit is None:                         # the result's evaluation left the cache: J_v and J_x of the descent
         final = _face.value_and_grad_face(problem, res.rows, res.lattice, mesh=mesh, orbitals=ctx.orbitals,
-                                          route=face_route)
+                                          route=face_route, budget=ctx.card_bytes)
         hit = (float(final.j_v), float(final.j_x))
     j_v_end, j_x_end = hit
     # the estimate of the result (computed already when the stop rule ended the descent on these rows)
     caps_end, j_v_val, j_x_val = estimate(res.rows, res.lattice)
     later = (t_face["seconds"] - t_face["first"]) / max(1, t_face["evals"] - 1)
     how, streamed = _face._STATE.get("last_route", ("?", False))
+    on_mesh = _face._STATE.get("last_mesh") if how == "mesh" else None
+    solved = ("q owners" if how == "owners" else "whole mesh" if on_mesh is None else
+              f"whole mesh (two LU solves per q by {on_mesh['provider']}, the q in {on_mesh['groups']} "
+              f"group{'s' if on_mesh['groups'] != 1 else ''})")
     grids = ctx.orbitals != "direct"
     log.info(f"  [refine] face step: {t_face['evals']} evaluations, first {t_face['first']:.2f} s (with its "
              f"compile and the {'grids' if grids else 'tables'}), then {later:.3f} s each; orbitals "
-             f"{'interpolated' if grids else 'plane-wave sum'}; factorization by the "
-             f"{'q owners' if how == 'owners' else 'whole mesh'}"
+             f"{'interpolated' if grids else 'plane-wave sum'}; factorization by the {solved}"
              f"{'; Gram tiles rebuilt per q' if streamed else ''}; the estimate "
              + (f"at every {STOP_CHECK_EVERY}th accepted iterate and at the result" if stop_at > 0.0
                 else "once, at the result")
@@ -2240,7 +2385,7 @@ def refine_selection(args, wfn, sym, rows, fft_grid, *, group, windows, deck, me
     ctx = (prepare_refine_context(args, wfn, sym, fft_grid, group=group, windows=windows, deck=deck, mesh=mesh, log=log,
                                   n_points=int(len(rows)))
            if context is None else context)
-    if ctx.face is not None:                # EXPERIMENT --refine-step face: the band sketch on refine_face's step
+    if ctx.face is not None:                # the face step (default): the band sketch on refine_face's step
         return _refine_selection_face(args, wfn, sym, rows, fft_grid, ctx=ctx, deck=deck, mesh=mesh, log=log,
                                       accept_cap=accept_cap, t0=t0)
     Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine
