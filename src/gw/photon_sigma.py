@@ -233,6 +233,21 @@ def band_sigma_finish(mesh_xy, nb, sym):
 _CLASS_TABLES = {}
 
 
+def clear_photon_class_tables() -> int:
+    """Release cached photon-sigma class q-unfold tables."""
+    n = len(_CLASS_TABLES)
+    if n:
+        seen: set[int] = set()
+        for entry in list(_CLASS_TABLES.values()):
+            for leaf in jax.tree.leaves(entry):
+                if isinstance(leaf, jax.Array) and id(leaf) not in seen:
+                    seen.add(id(leaf))
+                    if not leaf.is_deleted():
+                        leaf.delete()
+    _CLASS_TABLES.clear()
+    return n
+
+
 def _class_w_tables(plans, policy, lefts, rights, mesh_xy):
     """One photon class's q-unfold tables for the W-parent kconv call, cached by content.
 

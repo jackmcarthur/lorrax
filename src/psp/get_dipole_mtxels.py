@@ -665,6 +665,7 @@ def compute_finite_q_mtxels(
     progress_fn=None,
     diagnostic_fn=None,
     bispinor_lift: str | None = None,
+    mesh=None,
 ):
     """Driver: produce symmetric finite-q matrix elements on G-sphere.
 
@@ -691,7 +692,7 @@ def compute_finite_q_mtxels(
     from common.kq_mapping import kminq_idx_for_iq, umklapp_G_wrap
     from psp.dft_operators import apply_kinetic_velocity_to_ket
     from symmetry_maps import bgw_signed_q_representative
-    from common.collectives import all_gather_processes
+    from common.collectives import gather_contiguous_processes
     from runtime.tiles import tile_units
 
     nk_full = int(sym.nk_tot)
@@ -820,13 +821,12 @@ def compute_finite_q_mtxels(
         del psi_vc_loc_list, vket_vc_loc_list
 
         if nproc > 1:
-            if len(local_ws) < w_per_rank:
-                pad_w = w_per_rank - len(local_ws)
-                psi_vc_loc = jnp.pad(psi_vc_loc, ((0, pad_w), (0, 0), (0, 0), (0, 0)))
-                vket_vc_loc = jnp.pad(vket_vc_loc, ((0, pad_w), (0, 0), (0, 0), (0, 0), (0, 0)))
-            psi_vc_w = jnp.asarray(all_gather_processes(psi_vc_loc, tiled=True))[:n_wedge]
-            vket_vc_w = jnp.asarray(all_gather_processes(vket_vc_loc, tiled=True))[:n_wedge]
-            del psi_vc_loc, vket_vc_loc
+            psi_vc_w = jnp.asarray(
+                gather_contiguous_processes(psi_vc_loc, n_wedge, mesh=mesh))
+            del psi_vc_loc
+            vket_vc_w = jnp.asarray(
+                gather_contiguous_processes(vket_vc_loc, n_wedge, mesh=mesh))
+            del vket_vc_loc
         else:
             psi_vc_w = psi_vc_loc
             vket_vc_w = vket_vc_loc
@@ -984,9 +984,9 @@ def compute_finite_q_mtxels(
         pair_progress.finish()
 
         if nproc > 1:
-            rho_eval = np.asarray(all_gather_processes(rho_eval_loc, tiled=True))[:n_eval]
-            v_eval = np.asarray(all_gather_processes(v_eval_loc, tiled=True))[:n_eval]
-            alpha_eval = (np.asarray(all_gather_processes(alpha_eval_loc, tiled=True))[:n_eval]
+            rho_eval = gather_contiguous_processes(rho_eval_loc, n_eval, mesh=mesh)
+            v_eval = gather_contiguous_processes(v_eval_loc, n_eval, mesh=mesh)
+            alpha_eval = (gather_contiguous_processes(alpha_eval_loc, n_eval, mesh=mesh)
                           if bispinor else None)
         else:
             rho_eval = rho_eval_loc[:n_eval]
@@ -2346,6 +2346,7 @@ def main(argv=None):
 					hubbard=hubbard_setup,
 					progress_fn=report.progress,
 					diagnostic_fn=debug_print if debug else None,
+					mesh=RUNTIME.mesh,
 				)
 			finite_q = finite_q_payload(
 				rho_cvkq=rho_cvkq, v_cvkq=v_cvkq, kminq_idx=kminq_idx_kq,

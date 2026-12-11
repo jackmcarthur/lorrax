@@ -186,6 +186,43 @@ def _print_schema() -> None:
     )
 
 
+def resolve_downfold_linalg(cfg, *, downfold_input: str | None = None) -> str:
+    """Resolve ``linalg`` for downfold from the downfold/parent deck (default ``'auto'``)."""
+    import configparser
+    import os
+
+    valid = ("local", "distributed", "auto")
+    direct = getattr(cfg, "linalg", None)
+    if direct is not None:
+        val = str(direct).strip().lower()
+        if val in valid:
+            return val
+
+    def _peek_ini_linalg(path: str | None, section: str) -> str | None:
+        if not path or not os.path.isfile(path):
+            return None
+        cp = configparser.ConfigParser(inline_comment_prefixes=("#",))
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                cp.read_string(fh.read())
+        except (OSError, configparser.Error):
+            return None
+        if cp.has_section(section) and cp.has_option(section, "linalg"):
+            raw = cp.get(section, "linalg").strip().lower()
+            if raw in valid:
+                return raw
+        return None
+
+    from_df = _peek_ini_linalg(downfold_input, "downfold")
+    if from_df is not None:
+        return from_df
+    parent_input = getattr(cfg, "parent_input_file", "") or ""
+    from_parent = _peek_ini_linalg(parent_input, "cohsex")
+    if from_parent is not None:
+        return from_parent
+    return "auto"
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if args.print_schema:
@@ -226,6 +263,8 @@ def main(argv=None) -> int:
                 build_parser().error("--px and --py must be given together")
             mesh = RUNTIME.reshape(int(args.px), int(args.py), print_fn=report.legacy_print)
 
+        df_linalg = resolve_downfold_linalg(cfg, downfold_input=args.input)
+
         # Pre-flight MEMORY PLAN + INPUT PARAMETERS on rank 0 (fast host-only HDF5 header read)
         if process_rank() == 0:
             preflight = peek_downfold_memory_inputs(cfg)
@@ -253,7 +292,7 @@ def main(argv=None) -> int:
                 limit_bytes=limit_b,
                 total_bytes=total_b,
                 backend=backend,
-                linalg="auto",
+                linalg=df_linalg,
             )
             report.memory_plan(plan)
             report.input_parameters(cfg, preflight)
@@ -262,7 +301,9 @@ def main(argv=None) -> int:
         # refuse before paying heavy kernel import cost.
         from gw.downfold_run import run_downfold
 
-        result = run_downfold(cfg, mesh, print_fn=report.legacy_print, stages=stages)
+        result = run_downfold(
+            cfg, mesh, print_fn=report.legacy_print, stages=stages, linalg=df_linalg
+        )
         stages.end()
 
         report.downfold_results(cfg, result)

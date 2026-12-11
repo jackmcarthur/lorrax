@@ -41,7 +41,8 @@ import numpy as np
 
 __all__ = ["WS_TIE_TOL_BOHR2", "lattice_bohr", "pair_ws_code", "pair_ws_local_codes",
            "pair_ws_code_fourier", "pair_ws_code_fourier_grid",
-           "pair_ws_grid_plan", "pair_ws_fold_box", "pair_ws_box_fft_grid",
+           "pair_ws_grid_plan", "pair_ws_grid_plan_uses_fft",
+           "pair_ws_fold_box", "pair_ws_box_fft_grid",
            "pair_ws_code_table", "pair_ws_embed",
            "pair_ws_fourier", "pair_ws_images", "pair_ws_weights"]
 
@@ -898,6 +899,47 @@ def _pruned_2d_fft_yz(slab, plan: dict):
 def _pruned_2d_fft_xy(slab, plan: dict):
     """Run WS-box-pruned 2D FFT on ``slab (S0, S1, *tail)`` -> ``(Nf0, Nf1, *tail)``."""
     return _pruned_multi_fft(slab, (0, 1), (0, 1), plan)
+
+
+def pair_ws_grid_plan_uses_fft(
+    grid_plan: dict,
+    q_count: int | None,
+    aligned_start: bool = True,
+) -> bool:
+    """Return True iff :func:`pair_ws_box_fft_grid` takes an FFT regime (A, B, or C).
+
+    Mirrors the exact Regime A (full pruned 3D FFT), Regime B (contiguous
+    ``ix``-planes + pruned 2D FFT), and Regime C (contiguous ``(ix, iy)``
+    pencils + pruned 1D FFT) conditions of :func:`pair_ws_box_fft_grid`.
+    When ``False``, ``pair_ws_box_fft_grid`` falls into Regime D (direct
+    separable contraction over all ``n_box`` box entries), which costs more
+    HBM and FLOPs than compact ``pair_ws_code_fourier`` on ``nk_co`` classes
+    for zero FFT speedup — callers should skip :func:`pair_ws_fold_box`.
+    """
+    Nf0, Nf1, Nf2 = (int(v) for v in grid_plan["fine_grid"])
+    Nq = Nf0 * Nf1 * Nf2
+    if q_count is None:
+        return True
+    qc = int(q_count)
+    # Regime A: full pruned 3D FFT.
+    if qc >= Nq:
+        return True
+    # Regime B: contiguous ix-planes + 2D WS-box-pruned FFT along (iy, iz).
+    plane = Nf1 * Nf2
+    if plane > 1:
+        max_planes = (qc + plane - 1) // plane + (
+            0 if (aligned_start and qc % plane == 0) else 1
+        )
+        if max_planes * plane <= max(2 * qc, plane):
+            return True
+    # Regime C: contiguous (ix, iy)-pencils + 1D WS-box-pruned FFT along iz.
+    if Nf2 > 1:
+        max_pencils = (qc + Nf2 - 1) // Nf2 + (
+            0 if (aligned_start and qc % Nf2 == 0) else 1
+        )
+        if max_pencils * Nf2 <= max(2 * qc, Nf2):
+            return True
+    return False
 
 
 def pair_ws_box_fft_grid(box, plan: dict, *, q_start=None,

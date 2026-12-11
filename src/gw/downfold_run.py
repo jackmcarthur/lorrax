@@ -20,6 +20,7 @@ long-range ``G_z`` plane waves (zero full-sphere Route-G FFTs).
 from __future__ import annotations
 
 import configparser
+import contextlib
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 import glob
@@ -36,7 +37,14 @@ import jax.numpy as jnp
 from jax.sharding import NamedSharding, PartitionSpec as P
 
 from common import timing
-from common.collectives import barrier, device_put_process_local, gather_to_host, process_rank, rank0_transaction
+from common.collectives import (
+    barrier,
+    device_put_process_local,
+    gather_to_host,
+    process_rank,
+    put_local_device_shards,
+    rank0_transaction,
+)
 from common.log import get_logger, message
 from file_io.commit_state import open_h5_settled, rank0_read_payload, set_commit_state
 from file_io.restart_bundle import (
@@ -458,6 +466,331 @@ def _warn_if_auto_mu_small_large(
 
 
 # ---------------------------------------------------------------------------
+# Narrow fit-window WFN.h5 host-RAM cache (eliminates 3x duplicate WFN reads)
+# ---------------------------------------------------------------------------
+
+@lru_cache(maxsize=16)
+def _band_to_g_sharded(mesh_xy, ngk_pad: int):
+    """Cached JIT: ``P(None, ('x','y'), None, None)`` -> ``P(None, None, None, ('x','y'))``."""
+    from jax import shard_map
+
+    ngk_p = int(ngk_pad)
+
+    def _local(psi_b):
+        pad_g = ngk_p - int(psi_b.shape[3])
+        if pad_g > 0:
+            psi_b = jnp.pad(psi_b, ((0, 0), (0, 0), (0, 0), (0, pad_g)))
+        return jax.lax.all_to_all(
+            psi_b, ("x", "y"), split_axis=3, concat_axis=1, tiled=True
+        )
+
+    return jax.jit(
+        shard_map(
+            _local,
+            mesh=mesh_xy,
+            in_specs=P(None, ("x", "y"), None, None),
+            out_specs=P(None, None, None, ("x", "y")),
+            check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh_xy, P(None, None, None, ("x", "y"))),
+    )
+
+
+@lru_cache(maxsize=16)
+def _g_to_band_sharded(mesh_xy, ngkmax: int):
+    """Cached JIT: ``P(None, None, None, ('x','y'))`` -> ``P(None, ('x','y'), None, None)``."""
+    from jax import shard_map
+
+    ngk_m = int(ngkmax)
+
+    def _local(psi_g):
+        psi_b = jax.lax.all_to_all(
+            psi_g, ("x", "y"), split_axis=1, concat_axis=3, tiled=True
+        )
+        return psi_b[:, :, :, :ngk_m]
+
+    return jax.jit(
+        shard_map(
+            _local,
+            mesh=mesh_xy,
+            in_specs=P(None, None, None, ("x", "y")),
+            out_specs=P(None, ("x", "y"), None, None),
+            check_vma=False,
+        ),
+        out_shardings=NamedSharding(mesh_xy, P(None, ("x", "y"), None, None)),
+    )
+
+
+@lru_cache(maxsize=16)
+def _concat_k_band_sharded(mesh_xy):
+    """Cached JIT: concatenate single-k band-sharded slices along k-axis 0."""
+    out_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _concat(parts):
+        return jnp.concatenate(parts, axis=0)
+
+    return _concat
+
+
+@lru_cache(maxsize=16)
+def _concat_b_band_sharded(mesh_xy):
+    """Cached JIT: concatenate band-sharded strips along band-axis 1."""
+    out_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None, None))
+
+    @partial(jax.jit, out_shardings=out_sh)
+    def _concat(parts):
+        return jnp.concatenate(parts, axis=1)
+
+    return _concat
+
+
+@contextlib.contextmanager
+def _cached_wfn_window(
+    wfn,
+    mesh_xy,
+    band_range: tuple[int, int],
+    *,
+    max_host_fraction: float = 0.25,
+    max_h2d_strip_bytes: int = 512 << 20,
+):
+    """Temporarily cache a narrow ``WFN.h5`` band window in G-sharded host RAM.
+
+    During ``mode = "overlap"`` downfold with freshly generated small centroids,
+    three stages otherwise read the exact same narrow fit-window bands from
+    ``WFN.h5`` back-to-back: ``build_feature_metric_diagonal`` (``metric.load``),
+    ``prune_candidates_by_sketch`` (``left.load``), and ``load_parent_psi_G``
+    (``sample_psi_small``).  Storing the raw IBZ window G-sharded across ranks
+    on ``P(None, None, None, ('x','y'))`` keeps per-process host RAM small
+    (``O(nk_ibz * nb_win * ns * ngkmax / P)``), serves arbitrary band-chunk
+    widths and k-slices bit-exact via one ``all_to_all`` (plus public
+    ``wfn.unfold_parent_to_full_k`` when full-BZ unfolding is requested), and
+    falls back seamlessly to streaming when the window exceeds
+    ``max_host_fraction`` of available host RAM.
+    """
+    from common.gpu_utils import host_bytes_per_process
+    from runtime.aot_memory import agreed_chunk
+    from runtime.padding import padded_axis
+    from wfn_loader import IBZRows
+
+    cache_lo = max(0, int(band_range[0]))
+    cache_hi = min(int(wfn.nbands), int(band_range[1]))
+    nb_cache = cache_hi - cache_lo
+    nk_raw = int(wfn.nkpts)
+    ns = int(wfn.nspinor)
+    ngkmax = int(wfn.ngkmax)
+    p_size = int(mesh_xy.size)
+    if nb_cache <= 0 or nk_raw <= 0 or ngkmax <= 0:
+        yield False
+        return
+
+    ngk_pad = int(padded_axis(ngkmax, p_size, name="downfold.wfn_cache_g").carrier)
+    ngk_loc = ngk_pad // p_size
+    g_sharding = NamedSharding(mesh_xy, P(None, None, None, ("x", "y")))
+    local_devs = tuple(
+        getattr(g_sharding, "_addressable_device_assignment", None)
+        or [d for d in mesh_xy.devices.flat if d.process_index == jax.process_index()]
+    )
+    cache_bytes = len(local_devs) * nk_raw * nb_cache * ns * ngk_loc * 16
+    host_cap = int(agreed_chunk(int(host_bytes_per_process(float(max_host_fraction)))))
+    if cache_bytes > host_cap:
+        log.info(
+            f"  [downfold/wfn-cache] skipping host cache for bands [{cache_lo}:{cache_hi}) "
+            f"({cache_bytes / 1e9:.2f} GB/proc > {host_cap / 1e9:.2f} GB "
+            f"[{int(round(100.0 * float(max_host_fraction)))}% host cap]); streaming WFN.h5"
+        )
+        yield False
+        return
+
+    wfn.adopt_mesh(mesh_xy)
+    orig_load = wfn.load
+    had_instance_load = "load" in getattr(wfn, "__dict__", {})
+    prev_instance_load = wfn.__dict__.get("load") if had_instance_load else None
+    band_spec = P(None, ("x", "y"), None, None)
+
+    host_shards = {
+        dev: np.empty((nk_raw, nb_cache, ns, ngk_loc), dtype=np.complex128)
+        for dev in local_devs
+    }
+    bytes_per_band = max(1, nk_raw * ns * ngk_loc * 16)
+    max_bands = max(p_size, (512 << 20) // bytes_per_band)
+    chunk_b = min(nb_cache, max(p_size, (max_bands // p_size) * p_size))
+
+    b2g = _band_to_g_sharded(mesh_xy, ngk_pad)
+    g2b = _g_to_band_sharded(mesh_xy, ngkmax)
+
+    try:
+        with timing.section(
+            "downfold.wfn_window_cache", announce=True,
+            label=f"cache WFN bands [{cache_lo}:{cache_hi}) in host RAM",
+        ):
+            for lo in range(cache_lo, cache_hi, chunk_b):
+                hi = min(lo + chunk_b, cache_hi)
+                psi_b = orig_load(
+                    bands=(lo, hi), k="ibz", sharding=band_spec, bispinor=False,
+                )
+                psi_g = b2g(psi_b)
+                psi_b.delete()
+                for sh in psi_g.addressable_shards:
+                    host_shards[sh.device][:, lo - cache_lo:hi - cache_lo, :, :] = (
+                        np.asarray(sh.data)[:, :hi - lo, :, :]
+                    )
+                psi_g.delete()
+        log.info(
+            f"  [downfold/wfn-cache] cached bands [{cache_lo}:{cache_hi}) "
+            f"({nb_cache} bands x {nk_raw} IBZ k, {cache_bytes / 1e9:.2f} GB/proc, "
+            f"cap {host_cap / 1e9:.2f} GB) in G-sharded host RAM"
+        )
+
+        def _serve_ibz(ibz_rows: np.ndarray, b_lo: int, b_hi: int) -> jax.Array:
+            nb_logical = b_hi - b_lo
+            nb_padded = int(
+                padded_axis(nb_logical, p_size, name="downfold.wfn_cache_b").carrier
+            )
+            nk_req = int(ibz_rows.size)
+            strip_limit = max(1, int(max_h2d_strip_bytes))
+            # Respect the <= 512 MiB PJRT pinned-pool H2D strip invariant per device shard.
+            bytes_per_k_pband = max(1, p_size * ns * ngk_loc * 16)
+            if nk_req > 1 and nk_req * bytes_per_k_pband > strip_limit:
+                k_step = max(1, strip_limit // bytes_per_k_pband)
+                k_parts = [
+                    _serve_ibz(ibz_rows[k0:k0 + k_step], b_lo, b_hi)
+                    for k0 in range(0, nk_req, k_step)
+                ]
+                out = _concat_k_band_sharded(mesh_xy)(tuple(k_parts))
+                for p_arr in k_parts:
+                    p_arr.delete()
+                return out
+
+            bytes_per_band_req = max(1, nk_req * ns * ngk_loc * 16)
+            max_strip_b = strip_limit // bytes_per_band_req
+            strip_b = max(p_size, (max_strip_b // p_size) * p_size)
+
+            def _serve_strip(s0: int, s1: int) -> jax.Array:
+                w_strip = s1 - s0
+                phys_hi = min(s1, nb_logical)
+                n_phys = max(0, phys_hi - s0)
+                local_pairs = []
+                rel_base = b_lo - cache_lo + s0
+                for dev in local_devs:
+                    if n_phys == w_strip:
+                        buf = np.ascontiguousarray(
+                            host_shards[dev][ibz_rows, rel_base:rel_base + w_strip, :, :]
+                        )
+                    else:
+                        buf = np.zeros(
+                            (nk_req, w_strip, ns, ngk_loc), dtype=np.complex128
+                        )
+                        if n_phys > 0:
+                            buf[:, :n_phys, :, :] = host_shards[dev][
+                                ibz_rows, rel_base:rel_base + n_phys, :, :
+                            ]
+                    local_pairs.append((dev, buf))
+                psi_g = put_local_device_shards(
+                    (nk_req, w_strip, ns, ngk_pad), g_sharding, local_pairs
+                )
+                psi_b = g2b(psi_g)
+                psi_g.delete()
+                return psi_b
+
+            if nb_padded <= strip_b:
+                return _serve_strip(0, nb_padded)
+            b_parts = [
+                _serve_strip(s0, min(s0 + strip_b, nb_padded))
+                for s0 in range(0, nb_padded, strip_b)
+            ]
+            out = _concat_b_band_sharded(mesh_xy)(tuple(b_parts))
+            for p_arr in b_parts:
+                p_arr.delete()
+            return out
+
+        def _cached_load(
+            *,
+            bands: tuple[int, int],
+            k="full_bz",
+            sharding=None,
+            bispinor: bool = False,
+            bispinor_lift: str | None = None,
+        ) -> jax.Array:
+            b_lo, b_hi = int(bands[0]), int(bands[1])
+            if (
+                bispinor
+                or not (cache_lo <= b_lo < b_hi <= cache_hi)
+                or sharding != band_spec
+            ):
+                return orig_load(
+                    bands=bands, k=k, sharding=sharding,
+                    bispinor=bispinor, bispinor_lift=bispinor_lift,
+                )
+            if isinstance(k, IBZRows):
+                ibz_rows = np.asarray(k.rows, dtype=np.int64)
+                return _serve_ibz(ibz_rows, b_lo, b_hi)
+            if isinstance(k, str) and k == "ibz":
+                return _serve_ibz(np.arange(nk_raw, dtype=np.int64), b_lo, b_hi)
+
+            # Full-BZ unfold path via WfnLoader's public star-group + unfold API.
+            if isinstance(k, str):
+                if k != "full_bz":
+                    return orig_load(
+                        bands=bands, k=k, sharding=sharding,
+                        bispinor=bispinor, bispinor_lift=bispinor_lift,
+                    )
+                full_k_req = None
+                req_list = list(range(int(wfn.symmetry().nk_tot)))
+            else:
+                full_k_req = np.asarray(k, dtype=np.int64)
+                req_list = [int(v) for v in full_k_req.tolist()]
+            if not req_list:
+                return orig_load(
+                    bands=bands, k=k, sharding=sharding,
+                    bispinor=bispinor, bispinor_lift=bispinor_lift,
+                )
+            try:
+                groups = wfn.full_k_parent_groups(full_k_req)
+            except ValueError:
+                return orig_load(
+                    bands=bands, k=k, sharding=sharding,
+                    bispinor=bispinor, bispinor_lift=bispinor_lift,
+                )
+            pos_of = {fk: idx for idx, fk in enumerate(req_list)}
+            slots: list[jax.Array | None] = [None] * len(req_list)
+            try:
+                for parent, children in groups:
+                    parent_psi = _serve_ibz(
+                        np.asarray([int(parent)], dtype=np.int64), b_lo, b_hi
+                    )
+                    try:
+                        for fk in children:
+                            fk_i = int(fk)
+                            slots[pos_of[fk_i]] = wfn.unfold_parent_to_full_k(
+                                parent_psi, parent=int(parent), full_k=fk_i, bispinor=False,
+                            )
+                    finally:
+                        parent_psi.delete()
+                if len(slots) == 1:
+                    return slots[0]
+                out = _concat_k_band_sharded(mesh_xy)(tuple(slots))
+            except BaseException:
+                for s in slots:
+                    if isinstance(s, jax.Array) and not s.is_deleted():
+                        s.delete()
+                raise
+            for s in slots:
+                if isinstance(s, jax.Array) and not s.is_deleted():
+                    s.delete()
+            return out
+
+        wfn.load = _cached_load
+        yield True
+    finally:
+        if had_instance_load:
+            wfn.load = prev_instance_load
+        elif "load" in getattr(wfn, "__dict__", {}):
+            delattr(wfn, "load")
+        host_shards.clear()
+
+
+# ---------------------------------------------------------------------------
 # Auto-generation of fresh orbit-closed BSE-window centroids (mode = "overlap")
 # ---------------------------------------------------------------------------
 
@@ -745,7 +1078,33 @@ def _resolve_parent_centroid_path(cfg, src, mu_L, geom, out_tmp_dir, parent_gw_c
     )
 
 
-def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult:
+def _resolve_downfold_linalg_runtime(
+    explicit_linalg: str | None, cfg, parent_gw_cfg
+) -> str:
+    """Resolve effective downfold ``linalg`` without importing standalone CLI modules."""
+    valid = ("auto", "local", "distributed")
+    for raw in (explicit_linalg, getattr(cfg, "linalg", None)):
+        val = str(raw or "").strip().lower()
+        if val in valid:
+            return val
+    backend = getattr(parent_gw_cfg, "backend", None)
+    b_linalg = str(getattr(backend, "linalg", "") or "").strip().lower()
+    b_prov = str(getattr(backend, "linalg_provenance", "") or "").strip().lower()
+    if b_linalg in valid and (b_linalg == "distributed" or b_prov == "deck"):
+        return b_linalg
+    for raw in (
+        getattr(getattr(parent_gw_cfg, "cohsex", None), "linalg", None),
+        getattr(parent_gw_cfg, "linalg", None),
+    ):
+        val = str(raw or "").strip().lower()
+        if val in valid:
+            return val
+    return "auto"
+
+
+def run_downfold(
+    cfg, mesh_xy, *, print_fn=print, stages=None, linalg: str | None = None
+) -> DownfoldResult:
     """Modern 1-q Q_ibz streaming downfold supporting ``mode = 'overlap'`` and ``mode = 'cur'``."""
     from common.centroid_basis import PackedCentroidBasis
     from common.preprocessing_output import stage_row
@@ -847,6 +1206,8 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
             from gw.downfold_config import discover_parent_input_file
             parent_input = discover_parent_input_file(src)
         parent_gw_cfg = LorraxConfig.from_input_file(parent_input)
+        df_linalg = _resolve_downfold_linalg_runtime(linalg, cfg, parent_gw_cfg)
+        df_batched_route = "face" if df_linalg == "distributed" else "auto"
 
     # Refuse mode="overlap" on QP-rotated parent bundles (WFN.h5 carries DFT orbitals, not QP-rotated)
     qp_src = geom.get("qp_state_source")
@@ -964,86 +1325,96 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
         # ---- Stage 3: Select / load / generate small basis R^S -----------
         stg.begin(3, "Small ISDF basis selection", name="downfold.stage_small_basis")
         psi_S_nmu_win_canon = None
+        wfn_cache_active = False
+        wfn_cache_nb = 0
         if mode == "overlap":
-            with timing.section("downfold.select_overlap", announce=True, label="fresh small centroids"):
-                cent_small_in = str(getattr(cfg, "centroids_file_small", "") or "").strip()
-                if cent_small_in:
-                    loaded_S = load_centroid_basis(cent_small_in, fft_grid, sym=sym_use)
-                    indices_S = np.asarray(loaded_S.centroid_indices, dtype=np.int32)
-                    lattice_S = tuple(int(v) for v in loaded_S.lattice)
-                else:
-                    raw_mu = cfg.mu_small
-                    if isinstance(raw_mu, str) and raw_mu.lower() == "auto":
-                        target_n: int | str = "auto"
-                    elif isinstance(raw_mu, str) and _MULT_RE.match(raw_mu):
-                        mult = float(_MULT_RE.match(raw_mu).group(1))
-                        n_win = max(int(window.left[1] - window.left[0]),
-                                    int(window.right[1] - window.right[0]))
-                        target_n = max(1, int(round(mult * n_win)))
+            cent_small_in = str(getattr(cfg, "centroids_file_small", "") or "").strip()
+            _cache_hi = min(int(wfn.nbands), max(int(b_hi), int(b_lo) + int(nb_win_pad)))
+            _wfn_cache_ctx = (
+                _cached_wfn_window(wfn, mesh_xy, (int(b_lo), _cache_hi))
+                if not cent_small_in else contextlib.nullcontext(False)
+            )
+            with _wfn_cache_ctx as _wfn_cached:
+                wfn_cache_active = bool(_wfn_cached)
+                wfn_cache_nb = max(0, _cache_hi - int(b_lo)) if wfn_cache_active else 0
+                with timing.section("downfold.select_overlap", announce=True, label="fresh small centroids"):
+                    if cent_small_in:
+                        loaded_S = load_centroid_basis(cent_small_in, fft_grid, sym=sym_use)
+                        indices_S = np.asarray(loaded_S.centroid_indices, dtype=np.int32)
+                        lattice_S = tuple(int(v) for v in loaded_S.lattice)
                     else:
-                        target_n = int(raw_mu)
-                    indices_S, lattice_S = _generate_small_centroids_for_window(
-                        wfn=wfn,
-                        sym=sym_use,
-                        window=window,
-                        target_n=target_n,
-                        mesh_xy=mesh_xy,
-                        tolerance_mev=float(cfg.downfold_tolerance_mev),
+                        raw_mu = cfg.mu_small
+                        if isinstance(raw_mu, str) and raw_mu.lower() == "auto":
+                            target_n: int | str = "auto"
+                        elif isinstance(raw_mu, str) and _MULT_RE.match(raw_mu):
+                            mult = float(_MULT_RE.match(raw_mu).group(1))
+                            n_win = max(int(window.left[1] - window.left[0]),
+                                        int(window.right[1] - window.right[0]))
+                            target_n = max(1, int(round(mult * n_win)))
+                        else:
+                            target_n = int(raw_mu)
+                        indices_S, lattice_S = _generate_small_centroids_for_window(
+                            wfn=wfn,
+                            sym=sym_use,
+                            window=window,
+                            target_n=target_n,
+                            mesh_xy=mesh_xy,
+                            tolerance_mev=float(cfg.downfold_tolerance_mev),
+                        )
+                    mu_S = int(indices_S.shape[0])
+                    mu_S_pad = int(padded_mu_extent(mu_S, mesh_xy))
+                    keep_idx = np.empty((0,), dtype=np.int64)
+                    sel = SelectionReport(
+                        mu_large=mu_L, mu_small=mu_S, rcond=float(cfg.downfold_rcond),
+                        select_tol=0.0, eigen_rank_pool=mu_S, select_rank=mu_S,
+                        eigen_rank_kept=None, requested_auto=(str(cfg.mu_small).lower() == "auto"),
+                        mu_small_requested=mu_S,
                     )
-                mu_S = int(indices_S.shape[0])
-                mu_S_pad = int(padded_mu_extent(mu_S, mesh_xy))
-                keep_idx = np.empty((0,), dtype=np.int64)
-                sel = SelectionReport(
-                    mu_large=mu_L, mu_small=mu_S, rcond=float(cfg.downfold_rcond),
-                    select_tol=0.0, eigen_rank_pool=mu_S, select_rank=mu_S,
-                    eigen_rank_kept=None, requested_auto=(str(cfg.mu_small).lower() == "auto"),
-                    mu_small_requested=mu_S,
-                )
-            if psi_L_nmu_win is not psi_L_nmu_win_canon:
-                psi_L_nmu_win_canon.delete()
+                if psi_L_nmu_win is not psi_L_nmu_win_canon:
+                    psi_L_nmu_win_canon.delete()
 
-            basis_S = PackedCentroidBasis.build(indices_S, sym_use, lattice_S, mesh_xy)
-            plan_S = build_centroid_k_unfold_plan(
-                sym_use, indices_S, lattice_S, mesh_xy,
-                nspinor=ns, parent_k_frac=parent_k_frac, layout=basis_S.layout)
+                basis_S = PackedCentroidBasis.build(indices_S, sym_use, lattice_S, mesh_xy)
+                plan_S = build_centroid_k_unfold_plan(
+                    sym_use, indices_S, lattice_S, mesh_xy,
+                    nspinor=ns, parent_k_frac=parent_k_frac, layout=basis_S.layout)
 
-            # Sample psi^S directly from WFN.h5 ONLY on the retained band window [b_lo, b_hi)
-            # (padded to nb_win_pad so the band axis tiles mesh_xy['x'] with exact zero-pad tail
-            # past b_hi via meta_S.b_id_4_user).  Avoids reading/projecting unused parent bands
-            # outside zeta_fit_windows (e.g. 256 bands vs 20,000 bands = 78x less WFN I/O).
-            with timing.section("downfold.sample_psi_small", announce=True, label="sample psi at small centroids"):
-                nb_win = int(b_hi - b_lo)
-                log.info(
-                    f"  [downfold] sampling psi^S on retained window [{b_lo}:{b_hi}) "
-                    f"({nb_win} of {nb_parent} parent bands)"
-                )
-                meta_S = SimpleNamespace(
-                    nspinor=ns,
-                    nk_tot=nk_tot,
-                    fft_grid=fft_grid,
-                    b_id_4_user=b_hi,
-                    memory_per_device_gb=float(getattr(cfg, "memory_per_device_gb", 0.0) or 0.0),
-                )
-                band_chunk = min(max(int(mesh_divisor(mesh_xy)), 256), max(int(mesh_divisor(mesh_xy)), nb_win_pad))
-                loaded_psi_S = load_parent_psi_G(
-                    wfn=wfn,
-                    mesh_xy=mesh_xy,
-                    meta=meta_S,
-                    band_range=(b_lo, b_lo + nb_win_pad),
-                    band_chunk=band_chunk,
-                    centroid_indices=indices_S,
-                    centroid_lattice=lattice_S,
-                    placement="none",
-                    bispinor=(ns == 4),
-                    k_domain=sym_use.parent_k_domain,
-                    print_fn=print_fn,
-                )
-                psi_S_nmu_win_canon, psi_S_mun_win_unused = loaded_psi_S.faces
-                if psi_S_mun_win_unused is not None:
-                    psi_S_mun_win_unused.delete()
-                psi_S_nmu_win = basis_S.pack_axis(psi_S_nmu_win_canon, 3)
-                psi_S_mun_win = _psi_nmu_to_mun_program(
-                    mesh_xy, P(None, None, "x", "y"))(psi_S_nmu_win)
+                # Sample psi^S directly from WFN.h5 ONLY on the retained band window [b_lo, b_hi)
+                # (padded to nb_win_pad so the band axis tiles mesh_xy['x'] with exact zero-pad tail
+                # past b_hi via meta_S.b_id_4_user).  Avoids reading/projecting unused parent bands
+                # outside zeta_fit_windows (e.g. 256 bands vs 20,000 bands = 78x less WFN I/O).
+                with timing.section("downfold.sample_psi_small", announce=True, label="sample psi at small centroids"):
+                    nb_win = int(b_hi - b_lo)
+                    log.info(
+                        f"  [downfold] sampling psi^S on retained window [{b_lo}:{b_hi}) "
+                        f"({nb_win} of {nb_parent} parent bands)"
+                    )
+                    meta_S = SimpleNamespace(
+                        nspinor=ns,
+                        nk_tot=nk_tot,
+                        fft_grid=fft_grid,
+                        b_id_4_user=b_hi,
+                        memory_per_device_gb=float(getattr(cfg, "memory_per_device_gb", 0.0) or 0.0),
+                    )
+                    band_chunk = min(max(int(mesh_divisor(mesh_xy)), 256), max(int(mesh_divisor(mesh_xy)), nb_win_pad))
+                    loaded_psi_S = load_parent_psi_G(
+                        wfn=wfn,
+                        mesh_xy=mesh_xy,
+                        meta=meta_S,
+                        band_range=(b_lo, b_lo + nb_win_pad),
+                        band_chunk=band_chunk,
+                        centroid_indices=indices_S,
+                        centroid_lattice=lattice_S,
+                        placement="none",
+                        bispinor=(ns == 4),
+                        k_domain=sym_use.parent_k_domain,
+                        print_fn=print_fn,
+                    )
+                    psi_S_nmu_win_canon, psi_S_mun_win_unused = loaded_psi_S.faces
+                    if psi_S_mun_win_unused is not None:
+                        psi_S_mun_win_unused.delete()
+                    psi_S_nmu_win = basis_S.pack_axis(psi_S_nmu_win_canon, 3)
+                    psi_S_mun_win = _psi_nmu_to_mun_program(
+                        mesh_xy, P(None, None, "x", "y"))(psi_S_nmu_win)
         else:
             # mode == "cur": build ONLY 1-q S_LL(q=0) and select whole orbits!
             with timing.section("downfold.select_cur", announce=True, label="CUR selection on 1-q S_LL(q=0)"):
@@ -1135,6 +1506,13 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
 
         # ---- Stage 4: 1-q Q_ibz overlap transfer & projection ------------
         stg.begin(4, "1-q Q_ibz overlap transfer & projection", name="downfold.stage_transfer")
+        _wfn_layout_desc = (
+            f"WFN host-cached ({wfn_cache_nb} bands)" if wfn_cache_active
+            else "WFN streaming"
+        )
+        _downfold_layout = f"{_wfn_layout_desc} · transfer 1-q face"
+        emit_row("layout", _downfold_layout)
+        log.info(f"  layout  {_downfold_layout}")
         # Optional W0_lr & zeta_q.h5 sources
         lr_src_path = str(getattr(cfg, "w0_lr_file", "") or "").strip()
         if not lr_src_path and geom.get("has_w0_lr"):
@@ -1408,6 +1786,7 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                         T_q, _, rep_q, ev_q = build_transfer(
                             S_SS_q, S_SL_q, mesh_xy, rcond=cfg.downfold_rcond,
                             print_fn=print_fn, announce=False,
+                            batched_route=df_batched_route,
                         )
                         S_SL_q.delete()
                         reports[q_slot] = rep_q[0]
@@ -1465,6 +1844,7 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                                 head_wing_L_S, head_wing_R_S = transform_head_wings(
                                     geom["head_wing_L"], geom["head_wing_R"], T_q, mesh_xy,
                                     mu_L_logical=mu_L, mu_S_logical=mu_S,
+                                    batched_route=df_batched_route,
                                 )
 
                         if lr_meta is not None and q_full in lr_slot_by_qfull:

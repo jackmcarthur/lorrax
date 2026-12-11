@@ -22,7 +22,6 @@ which vertex takes which:
 import jax.numpy as jnp
 
 from common.bispinor_diag import alpha_fs_scale as _diag_alpha_fs_scale
-from common.gamma_matrices import paulis
 
 
 # Half the fine-structure constant α (Hartree atomic units).  Single home
@@ -98,6 +97,7 @@ def sigma_dot_cartesian(psi_L, vector_cart):
     The explicit two-component boundary is intentional.  A four-component
     input is already lifted and must not be sliced or lifted a second time.
     """
+    from common.gamma_matrices import paulis
     psi = jnp.asarray(psi_L)
     vector = jnp.asarray(vector_cart)
     if psi.ndim < 3 or int(psi.shape[-2]) != 2:

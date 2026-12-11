@@ -30,12 +30,12 @@ _DEPS_LOADED = False
 _DEFERRED_EXPORTS = frozenset({
     "np", "jax", "gather_to_host", "infer_material_class", "linalg_resolution",
     "read_cohsex_input", "resolve_distrib_la_batched_route",
-    "resolve_eigh_backend", "StageSequence", "emit_file_written",
+    "resolve_eigh_backend", "StageSequence", "stage_row", "emit_file_written",
     "emit_milestone", "HTransformProductionReport", "clean_energy_source_text",
     "GALERKIN_BASIS_FILE", "_build_mesh_xy", "band_window",
-    "compact_galerkin_state", "galerkin_basis_cache_path", "h_transform",
-    "initialize_kpath", "initialize_wfns", "resolve_qp_hamiltonian_state",
-    "setup_wfn_and_sym",
+    "clear_node_tables", "compact_galerkin_state", "galerkin_basis_cache_path",
+    "h_transform", "initialize_kpath", "initialize_wfns",
+    "resolve_qp_hamiltonian_state", "setup_wfn_and_sym",
 })
 
 if TYPE_CHECKING:
@@ -43,12 +43,12 @@ if TYPE_CHECKING:
     _LAZY: Any = None
     np = jax = gather_to_host = infer_material_class = linalg_resolution = _LAZY
     read_cohsex_input = resolve_distrib_la_batched_route = _LAZY
-    resolve_eigh_backend = StageSequence = emit_file_written = _LAZY
+    resolve_eigh_backend = StageSequence = stage_row = emit_file_written = _LAZY
     emit_milestone = HTransformProductionReport = clean_energy_source_text = _LAZY
     GALERKIN_BASIS_FILE = _build_mesh_xy = band_window = _LAZY
-    compact_galerkin_state = galerkin_basis_cache_path = h_transform = _LAZY
-    initialize_kpath = initialize_wfns = resolve_qp_hamiltonian_state = _LAZY
-    setup_wfn_and_sym = _LAZY
+    clear_node_tables = compact_galerkin_state = galerkin_basis_cache_path = _LAZY
+    h_transform = initialize_kpath = initialize_wfns = _LAZY
+    resolve_qp_hamiltonian_state = setup_wfn_and_sym = _LAZY
 
 
 def _load_deps():
@@ -65,13 +65,14 @@ def _load_deps():
         resolve_distrib_la_batched_route,
         resolve_eigh_backend,
     )
-    from common.preprocessing_output import StageSequence
+    from common.preprocessing_output import StageSequence, stage_row
     from common.production_report import emit_file_written, emit_milestone
     from .production_report import HTransformProductionReport, clean_energy_source_text
     from .fh_interp import (
-        GALERKIN_BASIS_FILE, _build_mesh_xy, band_window, compact_galerkin_state,
-        galerkin_basis_cache_path, h_transform, initialize_kpath, initialize_wfns,
-        resolve_qp_hamiltonian_state, setup_wfn_and_sym,
+        GALERKIN_BASIS_FILE, _build_mesh_xy, band_window, clear_node_tables,
+        compact_galerkin_state, galerkin_basis_cache_path, h_transform,
+        initialize_kpath, initialize_wfns, resolve_qp_hamiltonian_state,
+        setup_wfn_and_sym,
     )
 
     _ns = locals()
@@ -250,7 +251,8 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
                                wfn_path, params, ctilde, wfn_ctilde,
                                B_at_mu, enk_sigma, meta, result, mesh,
                                input_dir,
-                               n_return_bands, a_band, energy_source, report):
+                               n_return_bands, a_band, energy_source, report,
+                               use_low_mem_eigh: bool = False):
     """Spin / orbital path coloring, coarse orbital totals, grid moments.
 
     ``ctilde`` builds H (QP-rotated under ``--qp-rotations``); the operator
@@ -372,7 +374,8 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
         nq = int(kpath_frac.shape[0])
         path_ops = gather_to_host(interpolate_band_operator(
             ops, wfn_ctilde, result["coeffs_on_path"],
-            np.asarray(kpath_frac), kgrid, mesh, B_at_mu=B_at_mu))[:nq]
+            np.asarray(kpath_frac), kgrid, mesh, B_at_mu=B_at_mu,
+            use_low_mem_eigh=use_low_mem_eigh))[:nq]
         expect = np.einsum('qaii->qai', path_ops).real
         extra = {}
         if "orbital" in colors:
@@ -381,7 +384,8 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
             m_path = path_orbital_moments(
                 parents, sym, slice(band_start, band_start + nb_fit),
                 wfn_ctilde, result["coeffs_on_path"], kpath_frac, kgrid,
-                mesh, E_path, deps_tol, B_at_mu=B_at_mu)
+                mesh, E_path, deps_tol, B_at_mu=B_at_mu,
+                use_low_mem_eigh=use_low_mem_eigh)
             m_n = average_within_degenerate_sets(
                 np.einsum('a,qai->qi', axis, m_path), E_path, deps_tol)
             clip = float(np.percentile(np.abs(m_n), 95))
@@ -426,7 +430,8 @@ def band_character_and_moments(*, colors, moments_grid, velocity, wfn, sym,
         builders = partial(_operator_R_batch, ops[:3], wfn_ctilde, kgrid, mesh)
         E, D, residual = grid_moments(
             fH_R, f_params, builders, kgrid, grid, n_return_bands, mesh,
-            B_at_mu=B_at_mu, ctilde=ctilde, log_fn=report.legacy_print)
+            B_at_mu=B_at_mu, ctilde=ctilde, log_fn=report.legacy_print,
+            use_low_mem_eigh=use_low_mem_eigh)
         require_newton_converged(float(residual), where="moments grid")
         mu, m, f_top = occupied_sums(
             np.asarray(gather_to_host(E)), np.asarray(gather_to_host(D)),
@@ -571,6 +576,8 @@ def write_fine_grid_bands(params, *, ctilde, B_at_mu, enk_sigma, meta, wfn, mesh
             kgrid_fine=params["kgrid_fine"], kgrid_shift=shift,
             band_window_fi=(b_min, b_max), mesh_xy=mesh_xy, a_band_index=a_band,
             use_low_mem_eigh=use_low_mem_eigh, log_fn=log)
+    if getattr(fine, "layout", None):
+        stage_row("layout", fine.layout)
     energies = np.asarray(gather_to_host(fine.enk_full), dtype=np.float64) * RYD_TO_EV
     stem, _ext = os.path.splitext(output_path)
     path = f"{stem}_fine.h5"
@@ -718,7 +725,8 @@ def _apply_qp_rotations(qp_rotations_path, *, basis, enk_sigma, sym, meta, wfn,
 def _run_band_character_stage(*, colors, moments_grid, velocity, wfn, sym,
                               wfn_path, params, ctilde, wfn_ctilde, B_at_mu,
                               enk_sigma, meta, result, mesh, input_dir,
-                              n_return_bands, a_band, energy_source, report):
+                              n_return_bands, a_band, energy_source, report,
+                              use_low_mem_eigh: bool = False):
     """Run band_character_and_moments under timing section ht.band_character."""
     if not colors and not moments_grid and velocity is None:
         return [], []
@@ -729,7 +737,23 @@ def _run_band_character_stage(*, colors, moments_grid, velocity, wfn, sym,
             ctilde=ctilde, wfn_ctilde=wfn_ctilde, B_at_mu=B_at_mu,
             enk_sigma=enk_sigma, meta=meta, result=result, mesh=mesh,
             input_dir=input_dir, n_return_bands=n_return_bands,
-            a_band=a_band, energy_source=energy_source, report=report)
+            a_band=a_band, energy_source=energy_source, report=report,
+            use_low_mem_eigh=use_low_mem_eigh)
+
+
+def _emit_transform_stage(report, result, quality_record) -> None:
+    """Emit terse layout receipt and transform summary rows."""
+    _load_deps()
+    if result.get("layout"):
+        stage_row("layout", result["layout"])
+    report.transform_rows(
+        result=result, quality_record=quality_record,
+        fH_elapsed_s=_latest_timing("ht.build_fH_R"),
+        path_elapsed_s=_latest_timing(
+            "ht.ws_code_table", "ht.kpath_prep", "ht.kpath_loop",
+            "ht.post_kpath", "ht.kpath_host_tail"),
+        fH_already_emitted=True,
+        path_progress_emitted=bool(result.get("path_progress_emitted", False)))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -795,7 +819,6 @@ def main(argv=None):
         eigh_backend = resolve_eigh_backend(params)
         distrib_la_batched_route = resolve_distrib_la_batched_route(params)
         _linalg_layout = linalg_resolution(params).layout
-        use_low_mem_eigh = _linalg_layout == "distributed"
 
         # Override WFN file if provided via CLI
         if args.wfn_file is not None:
@@ -920,19 +943,13 @@ def main(argv=None):
                                  sym=sym, return_coeffs=bool(args.color),
                                  B_at_mu=B_at_mu,
                                  metal_efermi_ry=metal_dft_efermi_ry(wfn),
-                                 on_fH_built=report.emit_fH_card)
+                                 on_fH_built=report.emit_fH_card,
+                                 use_low_mem_eigh=(_linalg_layout == "distributed"))
         if len(_quality_records) != 1:
             raise RuntimeError(
                 "htransform returned "
                 f"{len(_quality_records)} interpolation-quality receipts; expected one")
-        report.transform_rows(
-            result=result, quality_record=_quality_records[0],
-            fH_elapsed_s=_latest_timing("ht.build_fH_R"),
-            path_elapsed_s=_latest_timing(
-                "ht.ws_code_table", "ht.kpath_prep", "ht.kpath_loop",
-                "ht.post_kpath", "ht.kpath_host_tail"),
-            fH_already_emitted=True,
-            path_progress_emitted=bool(result.get("path_progress_emitted", False)))
+        _emit_transform_stage(report, result, _quality_records[0])
         _n_path = len(result["kpath_data"][1]) if result["kpath_data"][1] is not None else 0
         stages.result(f"{int(result['nb_keep'])} bands interpolated along {_n_path} k-path points"
                       if _n_path else "real-space f(H)_R built (no k-path)")
@@ -942,7 +959,8 @@ def main(argv=None):
             write_fine_grid_bands(
                 params, ctilde=ctilde, B_at_mu=B_at_mu, enk_sigma=enk_sigma,
                 meta=meta, wfn=wfn, mesh_xy=mesh_xy, a_band=args.a_band,
-                use_low_mem_eigh=use_low_mem_eigh, output_path=output_path, log=log)
+                use_low_mem_eigh=(_linalg_layout == "distributed"),
+                output_path=output_path, log=log)
             if params.get("get_centroids_fi", False) else None)
         _moment_files, _moment_lines = _run_band_character_stage(
             colors=args.color, moments_grid=args.moments_grid,
@@ -951,7 +969,9 @@ def main(argv=None):
             B_at_mu=B_at_mu, enk_sigma=enk_sigma, meta=meta,
             result=result, mesh=mesh_xy, input_dir=input_dir,
             n_return_bands=n_return_bands, a_band=args.a_band,
-            energy_source=_energy_source, report=report)
+            energy_source=_energy_source, report=report,
+            use_low_mem_eigh=(_linalg_layout == "distributed"))
+        clear_node_tables()
         if args.plot:
             plot_bands(result)
         _wrote_bands = _write_path_bands_card(output_path, result, kpath_data, sanity, log)

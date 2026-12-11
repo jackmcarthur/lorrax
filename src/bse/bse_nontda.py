@@ -107,8 +107,6 @@ from common.log import get_logger, message
 log = get_logger(__name__)
 _LOGGER = log     # the module logger, where a ``log`` parameter shadows it
 
-jax.config.update("jax_enable_x64", True)
-
 # Dense materialisation is O(N^2) memory + O(1) batched matvecs; guard so a
 # fine-grid request fails loudly instead of OOM-ing.  N = nc_pad * nv_pad * nk.
 _DENSE_N_MAX = 4096
@@ -1213,8 +1211,14 @@ def _on_mesh(evecs, mesh_xy):
     block like the eigenvectors and contracts each rank's own tile) and the
     eigenvector writer read both routes through one path.  Every process holds
     the same host array (the dense solve runs on every process) and puts its
-    own tiles on its devices: no collective."""
+    own tiles on its devices: no collective.  Pads ``(nc, nv)`` to multiples of
+    ``(px, py)`` when needed so sharding never raises ``IndivisibleError``."""
     from jax.sharding import NamedSharding, PartitionSpec as P
     from lxkit import device_put_process_local
-    return device_put_process_local(np.asarray(evecs, dtype=np.complex128),
-                                    NamedSharding(mesh_xy, P(None, None, "x", "y", None)))
+    arr = np.asarray(evecs, dtype=np.complex128)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    pad_c = (-int(arr.shape[2])) % px
+    pad_v = (-int(arr.shape[3])) % py
+    if pad_c or pad_v:
+        arr = np.pad(arr, ((0, 0), (0, 0), (0, pad_c), (0, pad_v), (0, 0)))
+    return device_put_process_local(arr, NamedSharding(mesh_xy, P(None, None, "x", "y", None)))

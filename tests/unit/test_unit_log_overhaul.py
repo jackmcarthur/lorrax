@@ -149,7 +149,8 @@ def test_gw_timing_table_default_clean_physics_vs_verbose_breakdown(tmp_path):
     # Default TIMING: crisp, physics-informed stages (wavefunction I/O before zeta,
     # separate Hartree & exchange, broken-out mode-distinct correlation, head-wing corrections).
     for expected in (
-        "  setup ", "  ISDF basis and bare Coulomb ",
+        "  setup ", "    runtime bring-up ", "    pre-main & imports ",
+        "    input & deck setup ", "  ISDF basis and bare Coulomb ",
         "    wavefunction I/O ", "    fit ISDF basis zeta_q,mu(G) ",
         "    Coulomb matrix <zeta|V_q|zeta> ",
         "  Screening ", "    polarizability chi0(z) ",
@@ -170,7 +171,7 @@ def test_gw_timing_table_default_clean_physics_vs_verbose_breakdown(tmp_path):
                                default_lines.index("  total run                                100.00    100.00%       35.00")]
     for plumbing in (
         "spole bank_setup", "spole other", "bank other", "spole constructor",
-        "Sigma census", "Sigma rule plan", "runtime bring-up", "other driver work",
+        "Sigma census", "Sigma rule plan", "other driver work",
     ):
         assert plumbing not in default_txt
     assert all(len(ln) <= blocks.WIDTH for ln in default_lines)

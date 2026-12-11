@@ -1357,11 +1357,28 @@ def _face_q_slice_kernels(mesh_xy: Mesh):
 
 def _charge_factor_is_dist_face(eig, shape, dtype, *, whole_plan: bool) -> bool:
     """True when ``eig`` runs distributed-face (not native, one_device, or local-batch)."""
-    from distrib_la import ROUTE_BATCH_RESHARD
+    from distrib_la import ROUTE_BATCH_RESHARD, analytic_op_bytes
     if eig.is_native or eig.backend == 'one_device':
         return False
     if whole_plan:
         return True
+    if eig.batched_route == ROUTE_BATCH_RESHARD:
+        return False
+    if eig.requested_batched_route != "auto" or eig.budget_bytes is None:
+        return True
+    if eig.capacity_refusal is None:
+        # When even a single whole (n x n) matrix cannot fit on one rank in
+        # budget_bytes, route (c) local-batch is impossible and distributed-face
+        # is mandatory — return True directly without calling stack_route() on
+        # the full multi-q stack (which would compile a throwaway multi-q program
+        # and log a spurious over-budget warning right before 1-q host-staged eigh).
+        n = int(shape[-1])
+        px, py = int(eig.mesh.shape["x"]), int(eig.mesh.shape["y"])
+        tiles_mesh = (n % px == 0 and n % py == 0)
+        eff_room = int(eig.budget_bytes)
+        single_ws = int(analytic_op_bytes("eigh", n, np.dtype(dtype)))
+        if not (tiles_mesh and eff_room > 0 and single_ws <= eff_room):
+            return True
     return eig.stack_route(shape, dtype, traced=False).route != ROUTE_BATCH_RESHARD
 
 
@@ -1438,17 +1455,18 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
     if consume and nq > 1:
         eig0 = (plan("eigh", mesh_xy, backend="off", batched_route=ROUTE_BATCH_RESHARD, n=n)
                 if prefer_local_batch else plan("eigh", mesh_xy, n=n, budget_bytes=plan_room))
-        route0 = eig0.stack_route(c_shape, c_dtype, traced=False)
         stream_1q_first = (
             not prefer_local_batch
             and _charge_factor_is_dist_face(eig0, c_shape, c_dtype, whole_plan=False)
         )
+        route0 = (None if stream_1q_first
+                  else eig0.stack_route(c_shape, c_dtype, traced=False))
     else:
         eig0 = prepare(None)[0]
         route0 = eig0.stack_route(c_shape, c_dtype, traced=False)
 
     candidates = [None]
-    if route0.route == ROUTE_BATCH_RESHARD:
+    if route0 is not None and route0.route == ROUTE_BATCH_RESHARD:
         candidates += [r for r, share in eigh_rounds(nq, int(mesh_xy.size))
                        if r > route0.rounds and share < route0.per_rank]
     names = {r: 'first' if r is None else f'{r} rounds' for r in candidates}

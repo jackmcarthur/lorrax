@@ -113,6 +113,17 @@ def _phases_on_face_carrier(phases, band_range, nb):
     return phases, band_range
 
 
+def uses_device_conj_b(mesh) -> bool:
+    """True when the mesh's active-range local GEMM conjugates B on load in registers.
+
+    On CUDA (DMMA) and ROCm (MFMA), ``lorrax_active_gemm_device(..., conj_b=True)``
+    conjugates B on load with zero HBM copy. On CPU, the interval route would
+    copy ``jnp.conj(b)`` per call, so CPU callers keep ``right`` pre-conjugated.
+    """
+    from distrib_la import active_weights_on_load, mesh_platform
+    return bool(active_weights_on_load(mesh_platform(mesh)))
+
+
 def green_right_operand(psi_nmu):
     """The Green GEMM's right operand ``conj(ψ_nmu)``, merged centroid-major ``(nk, n, ν·s)``.
 
@@ -125,7 +136,7 @@ def green_right_operand(psi_nmu):
 
 def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
                   band_range=None, prepared_active_gemm=None, n_full=None, pair=False,
-                  right=None):
+                  right=None, conj_right: bool = False):
     """Contract band-replicated faces locally or band-distributed faces with their GEMM plan.
 
     Returns the Green ``(nk, mu_X, s, nu_Y, s')``: centroid-major, the
@@ -133,8 +144,11 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
     route only): also the conjugate-face partner ``conj(A)·diag(w)·conj(B)``
     from the SAME panel exchange (each gathered panel conjugated before its
     own local GEMM; no conjugated tile).  ``right``: the right
-    operand already formed (:func:`green_right_operand`); ``psi_nmu`` is then
-    not read.
+    operand already formed (:func:`green_right_operand`, or unconjugated
+    centroid-merged when ``conj_right=True``); ``psi_nmu`` is then not read.
+    ``conj_right``: when ``True`` with ``right`` supplied, conjugate ``right``
+    on load inside ``gemm.active_range(..., conj_b=True)`` (zero HBM copy on
+    CUDA DMMA and ROCm MFMA).
     """
     if Gij is not None:
         raise NotImplementedError("Green faces support diagonal band weights, not dense Gij.")
@@ -153,7 +167,18 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
         phases, band_range = _phases_on_face_carrier(phases, band_range, n_)
     A = merge_spin_centroid(psi_mun, 1, 2)          # (nk, mu*s, n) P(_,'x','y')
     face = getattr(gemm, "backend", "local") != "local"
-    if (phases is not None and band_range is None
+    has_active_range = getattr(gemm, "_active_fn_with_c", None) is not None
+    use_right_conj_on_load = (
+        right is not None
+        and bool(conj_right)
+        and jnp.issubdtype(right.dtype, jnp.complexfloating)
+        and prepared_active_gemm is None
+        and (face or has_active_range)
+    )
+    eff_band_range = band_range
+    if use_right_conj_on_load and not face and eff_band_range is None:
+        eff_band_range = (0, int(n_))
+    if (phases is not None and eff_band_range is None
             and prepared_active_gemm is None and not face):
         w = phases.astype(A.dtype)                  # (nk, n)
         A = A * w[:, None, :]
@@ -165,11 +190,17 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
     # transposing (ns, mu) -> (mu, ns) and conjugating per band panel (conj_b=True)
     # instead of materializing 2*F (full transposed + conjugated copies) in XLA temp.
     face_raw_b = (right is None and face and prepared_active_gemm is None)
-    conj_on_load = (right is None and band_range is not None and not face
-                    and prepared_active_gemm is None
-                    and jnp.issubdtype(psi_nmu.dtype, jnp.complexfloating))
+    conj_on_load = (
+        use_right_conj_on_load
+        or (right is None and band_range is not None and not face
+            and prepared_active_gemm is None and has_active_range
+            and jnp.issubdtype(psi_nmu.dtype, jnp.complexfloating))
+    )
     if right is not None:
-        B = right
+        B = (jnp.conj(right)
+             if (conj_right and not use_right_conj_on_load
+                 and jnp.issubdtype(right.dtype, jnp.complexfloating))
+             else right)
     elif face_raw_b:
         B = psi_nmu
     elif conj_on_load:
@@ -196,7 +227,8 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
         G_flat = prepared_active_gemm(A, B, weights=phases)
     elif face:
         # The phases scale each panel's slice of A on its way into the gather.
-        conj_b_face = bool(face_raw_b and jnp.issubdtype(B.dtype, jnp.complexfloating))
+        conj_b_face = bool((face_raw_b or use_right_conj_on_load)
+                           and jnp.issubdtype(B.dtype, jnp.complexfloating))
         if pair:
             G_flat, partner = face_green_product(
                 A, B, gemm.mesh, phases, band_range,
@@ -206,8 +238,8 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
         G_flat = face_green_product(
             A, B, gemm.mesh, phases, band_range, n_full=n_full, conj_b=conj_b_face)
     else:
-        G_flat = (gemm(A, B) if band_range is None
-                  else gemm.active_range(A, B, *band_range, weights=phases,
+        G_flat = (gemm(A, B) if eff_band_range is None
+                  else gemm.active_range(A, B, *eff_band_range, weights=phases,
                                          conj_b=conj_on_load))
     # (nk, mu*s, nu*s), distributed over both centroid axes.  The merged
     # endpoint order is centroid-major (``mu*ns + s``, merge_spin_centroid's
@@ -304,11 +336,12 @@ def _gt_band_range(band_range, k_unfold_plan, n_parent: int, nb: int, *,
 
 def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gemm=None,
                     k_unfold_plan, real_weights=None, band_range=None,
-                    prepared_active_gemm=None, right=None) -> ParentGreen:
+                    prepared_active_gemm=None, right=None, conj_right: bool = False) -> ParentGreen:
     """The parent Green and its antiunitary partner, before the typed unfold (see :class:`ParentGreen`).
 
     ``right``: the right operand formed once by the caller
-    (:func:`green_right_operand`).  The partner ``conj(A)·diag(w)·conj(B)``
+    (:func:`green_right_operand`, or unconjugated centroid-merged when
+    ``conj_right=True``).  The partner ``conj(A)·diag(w)·conj(B)``
     is then ``conj(A·diag(conj w)·B)``, the same two operands at conjugate
     weights, so no conjugated face is formed.
     """
@@ -323,13 +356,13 @@ def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gem
             G, partner = _build_G_face(
                 psi_xn, None, gemm=gemm, phases=phases, mesh=k_unfold_plan.mesh_xy,
                 band_range=band_range, prepared_active_gemm=prepared_active_gemm,
-                n_full=k_unfold_plan.n_full, right=right, pair=True)
+                n_full=k_unfold_plan.n_full, right=right, conj_right=conj_right, pair=True)
             return ParentGreen(G, partner)
 
         def build(w, br=band_range):
             return _build_G_face(psi_xn, None, gemm=gemm, phases=w, mesh=k_unfold_plan.mesh_xy,
                                  band_range=br, prepared_active_gemm=prepared_active_gemm,
-                                 n_full=k_unfold_plan.n_full, right=right)
+                                 n_full=k_unfold_plan.n_full, right=right, conj_right=conj_right)
         G = build(phases)
         if not has_antiunitary_rows(k_unfold_plan):
             return ParentGreen(G, None)
@@ -547,7 +580,7 @@ def build_G_tau(psi_xn, psi_yr, enk, t, *, e_ref=0.0, mask=None,
                 layout='face', gemm=None, k_unfold_plan=None, band_range=None,
                 trim_zero_bands=False, prepared_active_gemm=None,
                 conjugate=False, unfold=True, right_k_unfold_plan=None,
-                real_weights=None, right=None):
+                real_weights=None, right=None, conj_right: bool = False):
     """Contract phases exp(-t*(energy-reference)) with energy windows, identity masks and signed weights.
 
     ``unfold=False`` returns the :class:`ParentGreen` pair instead of the
@@ -597,7 +630,8 @@ def build_G_tau(psi_xn, psi_yr, enk, t, *, e_ref=0.0, mask=None,
         return build_G_parents(
             psi_xn, psi_yr, phases=phases, layout=layout, gemm=gemm,
             k_unfold_plan=k_unfold_plan, real_weights=real_weights,
-            band_range=band_range, prepared_active_gemm=prepared_active_gemm, right=right)
+            band_range=band_range, prepared_active_gemm=prepared_active_gemm,
+            right=right, conj_right=conj_right)
     return build_G(
         psi_xn, psi_yr, phases=phases, layout=layout, gemm=gemm,
         k_unfold_plan=k_unfold_plan, right_k_unfold_plan=right_k_unfold_plan,

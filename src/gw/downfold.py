@@ -1589,14 +1589,17 @@ def _replicated_transfer_kernel(mesh_xy):
 
 
 def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
-                   axes=("x", "y"), print_fn=print, announce: bool = True):
+                   axes=("x", "y"), print_fn=print, announce: bool = True,
+                   batched_route: str = "auto"):
     """``T = S_SS⁺ S_cross`` on one q tile — the rank-truncated transfer.
 
     Unified onto ``distrib_la.plan("eigh", batched_route="auto")`` and 2-D
     ``panel_matmul`` wrapped in ``cuda_lhs_jit`` so ``T`` remains strictly
     2-D sharded at ``P(None,'x','y')`` (O(1/P) per rank, zero O(sqrt(P)) 1-D
-    resharding).  Returns ``(T_xy, T_xy, per_q_reports, ev)`` to preserve the
-    legacy 4-tuple caller contract with zero duplicate buffer.
+    resharding).  Passing ``batched_route='face'`` forces whole-mesh
+    distributed eigensolves (honoring ``linalg = distributed``).  Returns
+    ``(T_xy, T_xy, per_q_reports, ev)`` to preserve the legacy 4-tuple caller
+    contract with zero duplicate buffer.
     """
     import os
     from common.collectives import gather_to_host
@@ -1615,10 +1618,16 @@ def build_transfer(S_SS, S_cross, mesh_xy, *, rcond: float,
     face = NamedSharding(mesh_xy, P(None, ax_x, ax_y))
     rep3 = NamedSharding(mesh_xy, P(None, None, None))
     gram = ensure_sharding(S_SS, face if eigh_face_ok else rep3)
-    room = shared_device_room("downfold S_SS eigh") if eigh_face_ok else None
+    route_norm = str(batched_route).strip().lower()
+    force_dist = (route_norm == "face")
+    plan_route = "auto" if force_dist else route_norm
+    plan_backend = ("distributed" if (force_dist and eigh_face_ok)
+                    else ("auto" if eigh_face_ok else "off"))
+    room = (None if force_dist
+            else (shared_device_room("downfold S_SS eigh") if eigh_face_ok else None))
     w, V = linalg_plan(
-        "eigh", mesh_xy, backend=("auto" if eigh_face_ok else "off"), n=n_mu_s,
-        batched_route="auto",
+        "eigh", mesh_xy, backend=plan_backend, n=n_mu_s,
+        batched_route=plan_route,
         budget_bytes=room,
     ).batched(gram)
     ev = np.asarray(gather_to_host(w), dtype=np.float64)
@@ -1961,6 +1970,7 @@ def transform_head_wings(
     mu_L_logical: int,
     mu_S_logical: int,
     rcond: float = 1e-12,
+    batched_route: str = "auto",
 ):
     """Covariant ``q = 0`` head-wing transport ``L_S = L_L @ T_0^+``, ``R_S = (T_0^+)^H @ R_L``.
 
@@ -1988,10 +1998,16 @@ def transform_head_wings(
         R_dev = device_put_process_local(R_arr, NamedSharding(mesh_xy, P("y", None)))
         M_SS, y_L, y_R = _wing_gram_and_rhs_program(mesh_xy)(
             ensure_sharding(T_0, face), L_dev, R_dev)
+        route_norm = str(batched_route).strip().lower()
+        force_dist = (route_norm == "face")
+        plan_route = "auto" if force_dist else route_norm
+        plan_backend = "distributed" if force_dist else "auto"
+        plan_room = (None if force_dist
+                     else shared_device_room("downfold head_wings eigh"))
         w, V = linalg_plan(
-            "eigh", mesh_xy, backend="auto", n=mu_s_pad,
-            batched_route="auto",
-            budget_bytes=shared_device_room("downfold head_wings eigh"),
+            "eigh", mesh_xy, backend=plan_backend, n=mu_s_pad,
+            batched_route=plan_route,
+            budget_bytes=plan_room,
         ).batched(M_SS)
         lam_max = jnp.max(w, axis=-1, keepdims=True)
         keep = w > (float(rcond) * lam_max)

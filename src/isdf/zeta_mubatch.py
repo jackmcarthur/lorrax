@@ -3142,18 +3142,24 @@ def _b_bh(mesh, B, Z):
     copies set the step's 16.7 GB temporary.  Here the largest buffer per rank is
     (Q, mu/p, g); flops are unchanged; the moved bytes are two thin collectives per tile.
     """
-    from jax import shard_map
+    key = ('b_bh_jit', _mesh_id(mesh))
+    fn = _kernel_cache.get(key)
+    if fn is None:
+        from jax import shard_map
 
-    def local(b, z):
-        zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
-        y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                      # (Q, g, mu/p)
-        y = jax.lax.psum(y, 'x')
-        out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                     # (Q, mu/p, g)
-        return jax.lax.psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
+        def local(b, z):
+            zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (Q, mu/p, g)
+            y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                      # (Q, g, mu/p)
+            y = jax.lax.psum(y, 'x')
+            out = jnp.einsum('qmn,qgn->qmg', b, jnp.conj(y))                     # (Q, mu/p, g)
+            return jax.lax.psum_scatter(out, 'y', scatter_dimension=2, tiled=True)
 
-    face = P(None, 'x', 'y')
-    return shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
-                     check_vma=False)(B, Z)
+        face = P(None, 'x', 'y')
+        sm = shard_map(local, mesh=mesh, in_specs=(face, face), out_specs=face,
+                       check_vma=False)
+        fn = jax.jit(sm, out_shardings=NamedSharding(mesh, face))
+        _kernel_cache[key] = fn
+    return fn(B, Z)
 
 
 def _f_apply(mesh, F, Z):

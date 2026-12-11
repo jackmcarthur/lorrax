@@ -169,6 +169,7 @@ def _preview_lanczos(
     n_cond: int,
     n_eig: int = 5,
     write_eigs: int | None = None,
+    write_noeh_transitions: bool = False,
     dipole_file: str | None = None,
     dipole_position_fix: bool = False,
     helicity_table: bool = False,
@@ -303,6 +304,8 @@ def _preview_lanczos(
                 rank_records=_htransform_rank_records,
                 quality_records=_htransform_quality_records,
             )
+        if data.get("htransform_layout"):
+            stage_row("layout", data["htransform_layout"])
         # Assembled BSE matvec operator summary
         if n_occ_bse is not None:
             band_desc = (
@@ -556,9 +559,13 @@ def _preview_lanczos(
                         f"{haydock['eta_ev']:.4f} eV")
 
     # Every root, in BerkeleyGW's own files (with its dipoles when computed).
+    # Per-transition ASCII ``eigenvalues*_noeh.dat`` is opt-in via
+    # ``write_noeh_transitions = true`` because on dense fine grids it can
+    # write gigabytes of ASCII (the broadened ``absorption*_noeh.dat`` spectrum
+    # is always written whenever ``dipole_file`` is provided).
     energies_ev = eigenvalues_host[:n_eig] * RYD_TO_EV
     noeh = None
-    if d_alpha is not None:
+    if d_alpha is not None and bool(write_noeh_transitions):
         from .absorption_common import window_band_energies
         ec_ry, ev_ry = window_band_energies(data)
         noeh = (ec_ry * RYD_TO_EV, ev_ry * RYD_TO_EV, d_alpha)
@@ -815,6 +822,7 @@ def _settings_parser():
     parser.add_argument("--rpa", action="store_true")
     parser.add_argument("--bse", action="store_true")
     parser.add_argument("--write-eigs", nargs="?", const=-1, type=int)
+    parser.add_argument("--write-noeh-transitions", action="store_true", default=False)
     parser.add_argument("--dipole", default=None)
     parser.add_argument("--dipole-position-fix", action="store_true")
     parser.add_argument("--helicity-table", action="store_true")
@@ -885,6 +893,7 @@ def _bse_keys() -> dict:
             "local_fields": Key("rpa", "bool"),
             "number_eigenvalues": Key("n_eig", "int"),
             "write_eigenvectors": Key("write_eigs", "int", convert=_write_eigenvectors),
+            "write_noeh_transitions": Key("write_noeh_transitions", "bool"),
             "helicity_table": Key("helicity_table", "bool"),
             "solver": Key("solver", choices=("davidson",)),
             "solver_max_iter": Key("max_lanczos_iter", "int"),
@@ -1231,9 +1240,9 @@ def _estimate_bse_n_mu(params: dict, args, *, restart_file: str | None = None) -
             rst = None
     if rst and os.path.isfile(str(rst)):
         try:
-            import h5py
             import numpy as np
-            with h5py.File(str(rst), "r") as fh:
+            from file_io.commit_state import open_h5_settled
+            with open_h5_settled(str(rst), "r") as fh:
                 if "n_rmu_logical" in fh:
                     n_log = int(np.asarray(fh["n_rmu_logical"])[()])
                     if n_log > 0:
@@ -1255,8 +1264,8 @@ def _estimate_bse_n_mu(params: dict, args, *, restart_file: str | None = None) -
         if os.path.exists(path):
             try:
                 if path.endswith((".h5", ".hdf5")):
-                    import h5py
-                    with h5py.File(path, "r") as fh:
+                    from file_io.commit_state import open_h5_settled
+                    with open_h5_settled(path, "r") as fh:
                         for key in ("centroids_frac", "centroids", "r_mu"):
                             if key in fh:
                                 return max(1, int(fh[key].shape[0]))
@@ -1268,6 +1277,76 @@ def _estimate_bse_n_mu(params: dict, args, *, restart_file: str | None = None) -
             except Exception:  # noqa: BLE001
                 pass
     return max(64, (int(args.n_val) + int(args.n_cond)) * 16)
+
+
+def _estimate_bse_htransform_dims(
+    input_file: str,
+    wfn,
+    args,
+    *,
+    restart_file: str | None,
+    n_mu_est: int,
+) -> tuple[int | None, int | None, int]:
+    """Fast host-only estimate of ``(ht_nb_fit, ht_rank, wfn_fi_q_chunk)`` for densified BSE MEMORY PLAN."""
+    try:
+        import math
+        from file_io.restart_bundle import read_downfold_provenance
+        from gw.gw_config import read_lorrax_input, resolve_band_request
+        from isdf.galerkin import KMEANS_ABOVE, htransform_node_budget
+        from .bse_densify import _resolve_coarse_valence_window, coarse_conduction_count
+
+        cfg = read_lorrax_input(input_file)
+        resolve_band_request(cfg, wfn, lambda *_a, **_kw: None)
+        is_downfolded = (
+            restart_file is not None
+            and os.path.isfile(str(restart_file))
+            and read_downfold_provenance(str(restart_file)) is not None
+        )
+        cfg = _resolve_coarse_valence_window(
+            cfg,
+            wfn=wfn,
+            n_val=int(args.n_val),
+            qp_rotations_file=getattr(args, "qp_rotations", None),
+            is_downfolded=bool(is_downfolded),
+            htransform_a_band=None,
+            log_fn=lambda *_a, **_kw: None,
+        )
+        nc_coarse = coarse_conduction_count(
+            cfg, int(args.n_cond), log_fn=lambda *_a, **_kw: None,
+        )
+        nval_fit = int(cfg.get("nval") or int(args.n_val))
+        ncond_fit = (int(nc_coarse) if nc_coarse is not None
+                     else int(cfg.get("ncond") or int(args.n_cond)))
+        ht_nb_fit = max(int(args.n_val) + int(args.n_cond), nval_fit + ncond_fit)
+        nspinor = int(getattr(wfn, "nspinor", 1) or 1)
+        nelec = int(getattr(wfn, "nelec", 0) or 0)
+        b0 = max(0, nelec - nval_fit) if nelec > 0 else 0
+        atom_types = getattr(wfn, "atom_types", None)
+        n_atoms = (int(len(atom_types))
+                   if atom_types is not None and len(atom_types) > 0 else None)
+        fft_grid = getattr(wfn, "fft_grid", None)
+        n_rtot = (int(math.prod(int(x) for x in fft_grid))
+                  if fft_grid is not None else None)
+        budget_cap = n_rtot if bool(is_downfolded) else int(n_mu_est)
+        budget = htransform_node_budget(
+            n_bands=ht_nb_fit,
+            nspinor=nspinor,
+            n_atoms=n_atoms,
+            cell_volume=getattr(wfn, "cell_volume", None),
+            n_semicore=0.0,
+            refined=(b0 == 0),
+            max_nodes=budget_cap,
+        )
+        want = int(budget.n_nodes)
+        if not bool(is_downfolded) and int(n_mu_est) <= KMEANS_ABOVE * want:
+            n_nodes_est = int(n_mu_est)
+        else:
+            n_nodes_est = want
+        ht_rank = max(1, n_nodes_est * nspinor)
+        q_chunk = int(cfg.get("wfn_fi_q_chunk") or 0)
+        return ht_nb_fit, ht_rank, q_chunk
+    except Exception:  # noqa: BLE001
+        return None, None, 0
 
 
 def _report_environment(report, args):
@@ -1285,10 +1364,15 @@ def _report_environment(report, args):
         except Exception:  # noqa: BLE001
             params = {}
         deck_mem_gb = float(params.get("memory_per_device_gb") or 0.0)
-        if deck_mem_gb > 0.0:
+        try:
+            from gw.gw_config import linalg_resolution
+            _linalg_layout = linalg_resolution(params).layout
+        except Exception:  # noqa: BLE001
+            _linalg_layout = str(params.get("linalg") or "auto").strip().lower()
+        if deck_mem_gb > 0.0 or _linalg_layout != "local":
             try:
                 from common.gpu_utils import resolve_device_budget_gb
-                resolve_device_budget_gb(deck_mem_gb)
+                resolve_device_budget_gb(deck_mem_gb, _linalg_layout)
             except Exception:  # noqa: BLE001
                 pass
         from common.input_preflight import InputFileSpec, validate_input_files
@@ -1349,6 +1433,8 @@ def _report_environment(report, args):
         )
         budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
         n_mu_est = _estimate_bse_n_mu(params, args, restart_file=_rst_path)
+        kgrid_coarse = tuple(int(x) for x in wfn.kgrid)
+        kgrid_fine_t = None
         nk_coarse = int(sym.nk_tot)
         nk_bse = nk_coarse
         densified = False
@@ -1356,10 +1442,17 @@ def _report_environment(report, args):
             try:
                 parts = [int(x) for x in str(kgrid_fine).replace(",", " ").split()[:3]]
                 if len(parts) == 3:
+                    kgrid_fine_t = (parts[0], parts[1], parts[2])
                     nk_bse = parts[0] * parts[1] * parts[2]
                     densified = nk_bse > nk_coarse
             except Exception:  # noqa: BLE001
                 pass
+        ht_nb_fit = ht_rank = None
+        wfn_fi_q_chunk = 0
+        if densified:
+            ht_nb_fit, ht_rank, wfn_fi_q_chunk = _estimate_bse_htransform_dims(
+                args.input, wfn, args, restart_file=_rst_path, n_mu_est=n_mu_est,
+            )
         m_max_est = int(args.davidson_m_max or max(10 * int(args.n_eig), 2 * (int(args.n_eig) + int(args.davidson_margin))))
         plan = build_bse_memory_plan(
             nk_bse=nk_bse, n_val=int(args.n_val), n_cond=int(args.n_cond),
@@ -1371,6 +1464,11 @@ def _report_environment(report, args):
             include_w=not (bool(args.rpa) or not bool(args.bse)),
             densified=densified,
             nk_coarse=nk_coarse if densified else None,
+            ht_nb_fit=ht_nb_fit,
+            ht_rank=ht_rank,
+            wfn_fi_q_chunk=wfn_fi_q_chunk,
+            kgrid_coarse=kgrid_coarse if densified else None,
+            kgrid_fine=kgrid_fine_t if densified else None,
         )
         report.memory_plan(plan)
         report.environment(wfn=wfn, lines=(
@@ -1400,6 +1498,7 @@ def _run_bse_with_wfn(report, args, use_tda, wfn, sym):
             args.n_cond,
             n_eig=args.n_eig,
             write_eigs=args.write_eigs,
+            write_noeh_transitions=bool(args.write_noeh_transitions),
             dipole_file=args.dipole,
             dipole_position_fix=args.dipole_position_fix,
             helicity_table=args.helicity_table,

@@ -2055,7 +2055,7 @@ class WfnLoader:
             nb_padded=nb_padded)
         if named_sharding is None:
             return jnp.asarray(psi_np)
-        return jax.device_put(psi_np, named_sharding)
+        return device_put_process_local(psi_np, named_sharding)
 
     def load_process_local(
         self,

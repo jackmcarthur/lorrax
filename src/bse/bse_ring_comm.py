@@ -24,9 +24,6 @@ from common.log import get_logger, message
 log = get_logger(__name__)
 
 
-jax.config.update("jax_enable_x64", True)
-
-
 def _make_ring_rung(mesh_xy: Mesh, kgrid, w_decode):
     """Shared ladder-W field and bra decode factories.
 

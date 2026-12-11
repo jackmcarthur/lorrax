@@ -19,11 +19,6 @@ from typing import Callable
 
 import numpy as np
 
-# Canonical JAX GPU/CPU bootstrap — single-sourced in runtime.bootstrap().
-# MUST run before this module's own `import jax` (same rule as bse_w_exact).
-from runtime import bootstrap
-bootstrap()
-
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -33,8 +28,6 @@ from .bse_gmres import ladder_matvec_operands, matvec_operands
 from .bse_w_exact import _get_block_gmres_solver, _get_block_moment_actions
 from .w_ladder import build_ladder_resolvent
 from common.collectives import device_put_process_local, gather_to_host
-
-jax.config.update("jax_enable_x64", True)
 
 
 # ---------------------------------------------------------------------------

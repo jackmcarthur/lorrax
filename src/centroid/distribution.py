@@ -34,7 +34,7 @@ from functools import partial
 
 import jax
 from lxkit import ordered_psum
-from jax import lax, config
+from jax import lax
 from jax.sharding import Mesh, PartitionSpec, NamedSharding
 from jax import shard_map
 
@@ -50,13 +50,6 @@ from common.log import get_logger
 from runtime.padding import spec_divisor
 
 log = get_logger(__name__)
-
-# The centroid geometry is fp64 throughout: a fractional coordinate has to
-# resolve 1/N_fft of a lattice vector, and the Lloyd movement tolerance is
-# 5e-3 Angstrom.  The drivers' startup call already exports JAX_ENABLE_X64=1
-# for every driver; this covers a bare ``import centroid.<...>`` that did
-# not go through it.
-config.update("jax_enable_x64", True)
 
 
 MESH_AXES = ("x", "y")

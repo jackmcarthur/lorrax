@@ -51,15 +51,9 @@ landing evidence for other drivers.
 """
 from __future__ import annotations
 
-# Canonical JAX GPU/CPU bootstrap — single-sourced in runtime.bootstrap()
-# (env defaults + jax.distributed init + CPU fallback; all idempotent).
-# MUST run BEFORE this module's own `import jax`.  NOTE: this used to be
-# set_default_env() + init_jax_distributed() only; bootstrap() adds
-# fallback_to_cpu_if_no_gpu_backend(), so on a node with no usable GPU
-# backend this CLI now falls back to CPU instead of dying at the first
-# jax call.
-from runtime import bootstrap
-bootstrap()
+# Import runtime before numpy so BLAS threading/spin env tunes prior to load.
+# Process-level bootstrap() runs inside main() (never at import time).
+import runtime
 
 from common.fft_helpers import local_fftn3, local_ifftn3
 
@@ -1405,6 +1399,7 @@ def run_sternheimer(
 # ═══════════════════════════════════════════════════════════════════════
 
 def main(argv=None):
+    runtime.bootstrap()
     parser = argparse.ArgumentParser(allow_abbrev=False,
         description="Insulating Sternheimer G=0 column driver "
                     "(χ_{G'0}(q, ω=0) via projected MINRES).")

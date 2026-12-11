@@ -11,34 +11,47 @@ current ``psi^dagger alpha^i psi`` for ``mu = i``.  Physics owner:
 ``docs/theory/four-current-head-corrections.md`` and
 ``docs/theory/bispinor-gw.md`` section 1.
 
-WHY THE LITERALS ARE BUILT THROUGH NUMPY.  Every constant below is a fixed
+WHY THE LITERALS ARE LAZY NUMPY HOST TABLES.  Every constant below is a fixed
 4x4 (or 2x2) table, and this module is on the import path of every driver
-that touches ``isdf.core`` — ``bandstructure.htransform`` and the GW chain
-among them.  Spelling a constant ``jnp.array([[...]], dtype=complex128)``
-sends the Python list through jax's dtype-conversion path, which dispatches
-an eager XLA program per literal; spelling it ``jnp.asarray(np.array(...,
-dtype=np.complex128))`` is a plain host-to-device transfer of an array that
-already has the right dtype.  The two produce the same ``jax.Array`` with the
-same dtype and the same values.  MEASURED on an A100 with a warm backend
-(import/bring-up audit, 2026-08-09): eight literals cost **0.2295 s** the
-first way and **0.0059 s** the second, and the two ``jnp.stack`` calls at the
-bottom of the module cost **0.38 s** — one of them compiling an XLA program
-at import time (``xla_compiles=1``) — against **0.0001 s** for
-``jnp.asarray(np.stack(...))``.  The whole module body went from 0.437 s to
-0.006 s, on a warm htransform bring-up of ~12 s.
+that touches ``isdf.core`` or ``gw.w_isdf``.  In JAX 0.12+, eager top-level
+``jnp.asarray(np_arr)`` calls compile four ``jit(stage)`` XLA programs
+(``complex128[2,2]``, ``[3,2,2]``, ``[4,4]``, ``int32[4,4]``) during
+``import`` — which triggers a multi-rank compile-agreement deadlock if any
+rank imports this module ahead of peers on a cold persistent cache.
 
-So: build with numpy, hand to jax once.  Do not "simplify" these back into
-``jnp.array([[...]])`` — the shorter spelling costs a third of a second on
-every driver that imports this file.
+So: every constant lives as a read-only NumPy host table at import time
+(ZERO XLA compilations and ZERO JAX backend initialization on import), and
+device ``jax.Array`` attributes (``sigma_x``, ``paulis``, ``gamma0..5``,
+``gammas``, ``gammas_perm``, ``gammas_phase``) are materialized lazily on
+first access via PEP 562 module ``__getattr__`` (never caching tracers inside
+a ``jax.jit`` trace).  Do not restore eager top-level ``jnp.asarray(...)``.
 """
 
-import jax
-import jax.numpy as jnp
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import numpy as _np
+
+if TYPE_CHECKING:
+    import jax
+    sigma_x: jax.Array
+    sigma_y: jax.Array
+    sigma_z: jax.Array
+    paulis: jax.Array
+    gamma0: jax.Array
+    gamma1: jax.Array
+    gamma2: jax.Array
+    gamma3: jax.Array
+    gamma5: jax.Array
+    gammas_perm: jax.Array
+    gammas_phase: jax.Array
 
 def _t128(rows):
     """The HOST table.  Every constant in this module starts life here."""
-    return _np.array(rows, dtype=_np.complex128)
+    arr = _np.array(rows, dtype=_np.complex128)
+    arr.setflags(write=False)
+    return arr
 
 
 # THE HOST TABLES ARE THE SOURCE OF TRUTH, and everything derived below is
@@ -84,17 +97,8 @@ _T_GAMMA5 = _t128([[0, 0, 1, 0],
                    [1, 0, 0, 0],
                    [0, 1, 0, 0]])
 
-# Pauli matrices
-sigma_x = jnp.asarray(_T_SIGMA_X)
-sigma_y = jnp.asarray(_T_SIGMA_Y)
-sigma_z = jnp.asarray(_T_SIGMA_Z)
-paulis = jnp.asarray(_np.stack((_T_SIGMA_X, _T_SIGMA_Y, _T_SIGMA_Z)))
-
-gamma0 = jnp.asarray(_T_GAMMA0)
-gamma1 = jnp.asarray(_T_GAMMA1)
-gamma2 = jnp.asarray(_T_GAMMA2)
-gamma3 = jnp.asarray(_T_GAMMA3)
-gamma5 = jnp.asarray(_T_GAMMA5)
+_T_PAULIS = _np.stack((_T_SIGMA_X, _T_SIGMA_Y, _T_SIGMA_Z))
+_T_PAULIS.setflags(write=False)
 
 
 def _to_perm_phase(mat):
@@ -107,8 +111,9 @@ def _to_perm_phase(mat):
     gather + element-wise phase multiply.  Eliminates 4×4 matmul at
     every spin contraction site.
 
-    Returns HOST (numpy) arrays.  The device copies are made once, below, by
-    a single ``jnp.asarray`` on the stacked result — see the module docstring.
+    Returns HOST (numpy) arrays.  Device copies are materialized lazily on
+    first access via ``__getattr__`` / ``gamma_perm_phase`` (zero import-time
+    XLA compilations).
     """
     m = _np.asarray(mat)
     n = m.shape[0]
@@ -123,10 +128,11 @@ def _to_perm_phase(mat):
         c = int(cols[0])
         perm[a] = c
         phase[a] = m[a, c]
+    perm.setflags(write=False)
+    phase.setflags(write=False)
     return perm, phase
 
 
-gammas = [gamma0, gamma1, gamma2, gamma3]
 _gamma_tables = [_T_GAMMA0, _T_GAMMA1, _T_GAMMA2, _T_GAMMA3]
 
 # Per-row permutation + phase decomposition of each γ̃^μ.  Used by the
@@ -134,14 +140,51 @@ _gamma_tables = [_T_GAMMA0, _T_GAMMA1, _T_GAMMA2, _T_GAMMA3]
 # axis with a gather + per-element phase mul.  ``gammas_perm[μ][α] =
 # perm[α]`` and ``gammas_phase[μ][α] = phase[α]`` such that
 # ``γ̃^μ_{αβ} = phase[α] · δ_{β, perm[α]}``.
-#
-# Stacked on the HOST and transferred once.  ``jnp.stack`` on a list of four
-# device arrays is a traced concatenate: it compiled an XLA program at import
-# time and cost 0.38 s (measured, 2026-08-09).  ``np.stack`` then one
-# ``jnp.asarray`` gives the identical array for 0.0001 s.
 _perm_phase = [_to_perm_phase(t) for t in _gamma_tables]
-gammas_perm = jnp.asarray(_np.stack([pp[0] for pp in _perm_phase]))    # (4, 4) int32
-gammas_phase = jnp.asarray(_np.stack([pp[1] for pp in _perm_phase]))   # (4, 4) c128
+_T_GAMMAS_PERM = _np.stack([pp[0] for pp in _perm_phase])    # (4, 4) int32
+_T_GAMMAS_PERM.setflags(write=False)
+_T_GAMMAS_PHASE = _np.stack([pp[1] for pp in _perm_phase])   # (4, 4) c128
+_T_GAMMAS_PHASE.setflags(write=False)
+
+_HOST_ARRAYS = {
+    "sigma_x": _T_SIGMA_X,
+    "sigma_y": _T_SIGMA_Y,
+    "sigma_z": _T_SIGMA_Z,
+    "paulis": _T_PAULIS,
+    "gamma0": _T_GAMMA0,
+    "gamma1": _T_GAMMA1,
+    "gamma2": _T_GAMMA2,
+    "gamma3": _T_GAMMA3,
+    "gamma5": _T_GAMMA5,
+    "gammas_perm": _T_GAMMAS_PERM,
+    "gammas_phase": _T_GAMMAS_PHASE,
+}
+_DEVICE_CACHE: dict[str, jax.Array] = {}
+
+
+def _lazy_device_array(name: str) -> jax.Array:
+    """Materialize a module constant lazily on first use (never caching tracers)."""
+    arr = _DEVICE_CACHE.get(name)
+    if arr is not None:
+        return arr
+    import jax
+    import jax.numpy as jnp
+    val = jnp.asarray(_HOST_ARRAYS[name])
+    if not isinstance(val, jax.core.Tracer):
+        _DEVICE_CACHE[name] = val
+    return val
+
+
+def __getattr__(name: str):
+    if name in _HOST_ARRAYS:
+        return _lazy_device_array(name)
+    if name == "gammas":
+        return [_lazy_device_array(f"gamma{i}") for i in range(4)]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_HOST_ARRAYS) | {"gammas"})
 
 
 def gamma_perm_phase(mu_lorentz: int) -> tuple[jax.Array, jax.Array]:
@@ -152,8 +195,10 @@ def gamma_perm_phase(mu_lorentz: int) -> tuple[jax.Array, jax.Array]:
     a γ̃-on-spin-axis contraction into a gather + element-wise phase
     multiply.
     """
+    import jax.numpy as jnp
     mu = int(mu_lorentz)
-    return gammas_perm[mu], gammas_phase[mu]
+    perm_host, phase_host = _perm_phase[mu]
+    return jnp.asarray(perm_host), jnp.asarray(phase_host)
 
 
 def gamma_perm_phase_host(mu_lorentz: int) -> tuple[_np.ndarray, _np.ndarray]:
@@ -210,6 +255,7 @@ def gamma_apply(X: jax.Array, perm: jax.Array, phase: jax.Array,
     """
     if is_identity:
         return X
+    import jax.numpy as jnp
     X_p = jnp.take(X, perm, axis=axis)
     bcast = [1] * X_p.ndim
     bcast[axis] = phase.shape[0]
@@ -224,6 +270,7 @@ def _gamma_matrix_from_perm_phase(perm: jax.Array | None,
 
     γ̃[α, β] = phase[α] · δ_{β, perm[α]}.  None on perm or phase ⇒ I_ns.
     """
+    import jax.numpy as jnp
     if perm is None and phase is None:
         return jnp.eye(ns, dtype=dtype)
     if perm is None:
@@ -241,6 +288,7 @@ def _gamma_double_contract_take(P_l_conj, P_r, perm_L, phase_L,
     a runtime perm can't reuse its input).  Verified to drive 5
     concurrent rank-5 slots in XLA's BufferAssignment on MoS2 3×3.
     See ``gw/gflat_memory_model.py`` for the slot accounting."""
+    import jax.numpy as jnp
     a_axis, b_axis = spin_axes
     P_r_p = P_r
     if perm_L is not None:
@@ -258,6 +306,7 @@ def _gamma_double_contract_einsum(P_l_conj, P_r, perm_L, phase_L,
     can be planned first (small intermediate) before the rank-5
     multiply, vs the take-based path which always materialises
     fresh rank-5 intermediates."""
+    import jax.numpy as jnp
     a_axis, b_axis = spin_axes
     if a_axis != 1 or b_axis != 2:
         # Falls outside our standard rank-5 (k, a, b, μ, ν) layout.
@@ -287,6 +336,8 @@ def _gamma_double_contract_scan(P_l_conj, P_r, perm_L, phase_L,
     (``P_l_conj``, ``P_r``) stay live throughout but no rank-5
     intermediate ever materialises — expected 2 concurrent rank-5 slots
     in XLA's BufferAssignment vs the take path's 5."""
+    import jax
+    import jax.numpy as jnp
     a_axis, b_axis = spin_axes
     if a_axis != 1 or b_axis != 2:
         return _gamma_double_contract_take(

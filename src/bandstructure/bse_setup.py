@@ -62,6 +62,7 @@ from common.staged_reshard import (
 from .fh_interp import (
     NODE_ROUTES,
     TOP_BLOCK_PAD,
+    _get_fold_box_jit,
     _newton_inv_masked,
     admit_node_route,
     build_fH_R,
@@ -75,6 +76,7 @@ from .fh_interp import (
     node_pair_table,
     node_route_map,
     pair_ws_grid_plan,
+    pair_ws_grid_plan_uses_fft,
     require_newton_converged,
     start_columns,
     top_block_eigh,
@@ -85,6 +87,43 @@ logger = get_logger(__name__)
 
 
 _BSE_CHUNK_KERNELS: dict = {}
+
+
+def estimate_qbat_bytes(
+    *,
+    rank: int,
+    t_carrier: int,
+    nb_co: int,
+    bs: int,
+    ndev: int,
+    nk_co: int = 1,
+    use_grid_fft: bool = False,
+    grid_plan: dict | None = None,
+    n_box: int | None = None,
+    fine_grid: tuple[int, int, int] | None = None,
+    box_shape: tuple[int, int, int] | None = None,
+) -> tuple[float, float]:
+    """Return ``(total_bytes, new_bytes)`` per rank for ``q-batched`` ``_chunk_q``.
+
+    Delegates to :func:`common.memory_plan.estimate_htransform_qbat_bytes` so
+    runtime route admission and top-of-log ``MEMORY PLAN`` share one formula.
+    """
+    from common.memory_plan import estimate_htransform_qbat_bytes
+
+    return estimate_htransform_qbat_bytes(
+        rank=rank,
+        t_carrier=t_carrier,
+        nb_co=nb_co,
+        bs=bs,
+        ndev=ndev,
+        nk_co=nk_co,
+        use_grid_fft=use_grid_fft,
+        grid_plan=grid_plan,
+        n_box=n_box,
+        fine_grid=fine_grid,
+        box_shape=box_shape,
+        top_block_pad=TOP_BLOCK_PAD,
+    )
 
 
 @jax.jit
@@ -594,7 +633,10 @@ def compute_wfns_fi(
     columns = device_put_process_local(start_columns(rank, nb_co), rep)
 
     # ── q-points (uniform fine grid or explicit list), padded to batch ───
+    from common.gpu_utils import shared_device_room
+    t_carrier_n = int(B_at_mu.target_values.shape[2])
     use_grid_fft = (q_list is None)
+    grid_plan = None
     if use_grid_fft:
         q_all_np = uniform_kgrid_frac(kgrid_fine, kgrid_shift)
         n_pad = padded_axis(nq, bs, name="BSE setup q batch").pad
@@ -603,15 +645,80 @@ def compute_wfns_fi(
         q_pad_np = (q_all_np[np.arange(nq + int(n_pad)) % nq]
                     if n_pad else q_all_np)
         grid_plan = pair_ws_grid_plan(ws_table, kgrid_fine, kgrid_shift)
-        box_fH = node_fold_box(fH_R, ws_code, grid_plan, mesh_xy)
-        box_L = node_fold_box(L_R, ws_target, grid_plan, mesh_xy)
-        del fH_R, L_R
     else:
         q_all_np = (np.asarray(q_list, dtype=np.float64) + 0.5) % 1.0 - 0.5
         n_pad = padded_axis(nq, bs, name="BSE setup q batch").pad
         q_pad_np = (np.pad(q_all_np, ((0, int(n_pad)), (0, 0)))
                     if n_pad else q_all_np)
         grid_plan = None
+
+    # Compute _force_face BEFORE deciding whether to fold box_fH/box_L so
+    # face-routed runs evaluate pair_ws_grid_plan_uses_fft at q_count=1
+    # (mirroring orbital.py) and never waste HBM folding an unused WS box.
+    analytic_qbat_bytes, analytic_qbat_new = estimate_qbat_bytes(
+        rank=rank,
+        t_carrier=t_carrier_n,
+        nb_co=nb_co,
+        bs=bs,
+        ndev=_ndev,
+        nk_co=nk_co,
+        use_grid_fft=use_grid_fft,
+        grid_plan=grid_plan,
+    )
+    _qbat_room = shared_device_room("bse_setup.qbat_route")
+    _qbat_room_f = float(_qbat_room) if isinstance(_qbat_room, (int, float, np.integer, np.floating)) else 0.0
+    _force_face = bool(use_low_mem_eigh) or (
+        _qbat_room_f > 0.0 and analytic_qbat_new > 0.90 * _qbat_room_f
+    )
+    if _force_face and not use_low_mem_eigh:
+        log(f"  bse_setup: routing fH_q to 'face' (q-batched workspace "
+            f"{analytic_qbat_new / 1e9:.2f} GB, total {analytic_qbat_bytes / 1e9:.2f} GB "
+            f"> 90% of {_qbat_room_f / 1e9:.2f} GB room)")
+
+    if use_grid_fft:
+        _n_box = int(grid_plan["n_box"])
+        _p_dev = max(1, int(_ndev))
+        _box_fH_b = 16.0 * float(_n_box) * float(rank) * float(rank) / float(_p_dev)
+        _box_L_b = 16.0 * float(_n_box) * float(t_carrier_n) * float(rank) / float(_p_dev)
+        _fold_peak_need = (_box_fH_b + _box_L_b) + _box_fH_b
+        _ws_room = shared_device_room("bse_setup.ws_box")
+        _ws_room_f = float(_ws_room) if isinstance(_ws_room, (int, float, np.integer, np.floating)) else 0.0
+        _fft_q_count = 1 if _force_face else bs
+        if not pair_ws_grid_plan_uses_fft(grid_plan, _fft_q_count, aligned_start=True):
+            log(f"  bse_setup: skipping WS-box fold (n_box={_n_box}, "
+                f"fine_grid={kgrid_fine}, q-chunk={_fft_q_count} falls into Regime D "
+                f"direct contraction with no FFT speedup); using compact fH_R/L_R Fourier sum")
+            use_grid_fft = False
+            grid_plan = None
+        elif _ws_room_f > 0.0 and _fold_peak_need > 0.45 * _ws_room_f:
+            log(f"  bse_setup: skipping WS-box fold (n_box={_n_box}, "
+                f"box_fH+box_L={(_box_fH_b + _box_L_b) / 1e9:.2f} GB, "
+                f"fold peak ~{_fold_peak_need / 1e9:.2f} GB > 45% of "
+                f"{_ws_room_f / 1e9:.2f} GB room); using compact fH_R/L_R Fourier sum")
+            use_grid_fft = False
+            grid_plan = None
+        else:
+            box_fH = node_fold_box(fH_R, ws_code, grid_plan, mesh_xy)
+            jax.block_until_ready(box_fH)
+            if isinstance(fH_R, jax.Array) and not fH_R.is_deleted():
+                fH_R.delete()
+            del fH_R
+            box_L = node_fold_box(L_R, ws_target, grid_plan, mesh_xy)
+            jax.block_until_ready(box_L)
+            if isinstance(L_R, jax.Array) and not L_R.is_deleted():
+                L_R.delete()
+            del L_R
+        if not use_grid_fft:
+            analytic_qbat_bytes, analytic_qbat_new = estimate_qbat_bytes(
+                rank=rank,
+                t_carrier=t_carrier_n,
+                nb_co=nb_co,
+                bs=bs,
+                ndev=_ndev,
+                nk_co=nk_co,
+                use_grid_fft=False,
+                grid_plan=None,
+            )
     q_pad = device_put_process_local(q_pad_np, rep)
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
 
@@ -672,13 +779,6 @@ def compute_wfns_fi(
             in_specs=(P(('x', 'y'), None, None), P(('x', 'y'), None, None),
                       P(('x', 'y'), None, None), P()),
             out_specs=out_specs, check_vma=False)
-
-    t_carrier_n = int(B_at_mu.target_values.shape[2])
-    analytic_qbat_bytes = (
-        float(bs // max(_ndev, 1)) * 16.0 * (
-            3.0 * float(rank) * float(rank)
-            + 2.0 * float(t_carrier_n) * float(rank)
-            + 4.0 * float(rank) * float(nb_co + TOP_BLOCK_PAD)))
 
     if use_grid_fft:
         def _program(route):
@@ -744,9 +844,9 @@ def compute_wfns_fi(
             _cached_program,
             (q_pad[:bs], _q0_probe, box_fH, box_L, ctilde, columns, f_params_dev),
             rank=rank, mesh_xy=mesh_xy,
-            routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
+            routes=("face",) if _force_face else NODE_ROUTES,
             cache_key=_ckey,
-            analytic_bytes=None if use_low_mem_eigh else analytic_qbat_bytes)
+            analytic_bytes=None if _force_face else analytic_qbat_bytes)
     else:
         def _program(route):
             """One chunk on ``route``: Fourier sum → q-local top-block solve + projection."""
@@ -805,10 +905,18 @@ def compute_wfns_fi(
             f"htransform fine-q fH(q) top block ({rank}^2, q-chunk {bs})",
             _cached_program, (q_pad[:bs], fH_R, L_R, ws_code, ws_target, ctilde,
                               columns, f_params_dev), rank=rank, mesh_xy=mesh_xy,
-            routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
+            routes=("face",) if _force_face else NODE_ROUTES,
             cache_key=_ckey,
-            analytic_bytes=None if use_low_mem_eigh else analytic_qbat_bytes)
+            analytic_bytes=None if _force_face else analytic_qbat_bytes)
     fused_newton = (route == "q-batched")
+    if route == "face":
+        _layout_text = "face (dist-eigh)"
+    elif use_grid_fft and grid_plan is not None:
+        _bsh = tuple(int(v) for v in grid_plan["box_shape"])
+        _layout_text = f"q-batched (ws-box {_bsh[0]}x{_bsh[1]}x{_bsh[2]}, qc={bs})"
+    else:
+        _layout_text = f"q-batched (compact, qc={bs})"
+    log(f"  layout  {_layout_text}")
     log(f"  fH_q route {route}" + (" [WS-box-pruned FFT]" if use_grid_fft else "")
         + (" [q-local shard_map fused]" if fused_newton else "")
         + f": {nq} q in {q_pad.shape[0] // bs} chunk(s) of "
@@ -969,6 +1077,7 @@ def compute_wfns_fi(
         psi_rmuT_X=psi_rmuT_X,
         enk_full=energies_fi,
         lam_fi=lam_fi,
+        layout=_layout_text,
     )
     if return_coeffs:
         out.coeffs_fi = coeffs_fi

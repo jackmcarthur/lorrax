@@ -98,6 +98,9 @@ Number of lowest excitons to compute.
 ### `write_eigenvectors` {: .kw data-type="int" data-default="0" }
 Number of eigenvectors written to `eigenvectors.h5`: 0 writes none, $N > 0$ the lowest $N$, a negative number all that were computed. The convention is BerkeleyGW's.
 
+### `write_noeh_transitions` {: .kw data-type="bool" data-default="false" }
+Write per-transition independent-particle ASCII tables (`eigenvalues*_noeh.dat`) alongside `eigenvalues*.dat` when `dipole_file` is set. Off by default because dense fine-grid windows can emit gigabytes of ASCII; the broadened independent-particle spectrum (`absorption*_noeh.dat`) is always written.
+
 ## Dipoles and spectra {: #spectra }
 
 ### `dipole_file` {: .kw data-type="path" data-default="none" }

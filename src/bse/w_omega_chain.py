@@ -96,8 +96,6 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from common.collectives import device_put_process_local
 from distrib_la import plan_orthogonalization
 
-jax.config.update("jax_enable_x64", True)
-
 
 # --- small block-algebra primitives (jitted; shapes constant across the chain) ---
 

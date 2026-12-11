@@ -434,6 +434,7 @@ def _evaluate_gw_stage_model(
     fft_ok: bool | None = None,
     kgrid_ok: bool | None = None,
     build_inventory: bool = False,
+    host_budget_bytes: float | None = None,
 ) -> _GWStageModel:
     """Single-source-of-truth GW stage memory, route, inventory, and host-bytes evaluator.
 
@@ -488,7 +489,7 @@ def _evaluate_gw_stage_model(
     # On ROCm/Frontier (BFC arena), pool_reservation already withheld distributed_context
     # outside bytes_limit, so ctx1 is never pending at stage time.
     ctx1_pending = 0.0 if (layout == "distributed" or is_rocm) else ctx1
-    tiles_mesh = (mu_raw % px == 0 and mu_raw % py == 0)
+    tiles_mesh = (mu % px == 0 and mu % py == 0)
     trace = "Wave 24 calibrated inventory"
     st_inv: dict[str, tuple[tuple[str, object], ...]] = {}
 
@@ -538,6 +539,10 @@ def _evaluate_gw_stage_model(
     coul_route = "local-batch" if coul_local_ok else "distributed-face"
     coul_ws_shown = coul_local_ws if coul_local_ok else max(0.0, fac_core_dist - F)
 
+    host_share_explicit = (
+        None if (is_cpu or host_budget_bytes is None)
+        else max(0.0, float(host_budget_bytes))
+    )
     host_extra = 0.0
     if restart:
         s2_bytes = QM + F + bisp_extra_f + bisp_extra_v
@@ -549,7 +554,10 @@ def _evaluate_gw_stage_model(
             st_inv["ISDF setup + I/O"] = (("only", rload),)
     else:
         if fft_ok:
-            z_plan = inv.zeta_plan(deck, ranks, budget=budget, platform=backend, mesh_shape=(px, py))
+            z_plan = inv.zeta_plan(
+                deck, ranks, budget=budget, platform=backend,
+                host_budget=host_share_explicit, mesh_shape=(px, py),
+            )
             psi_dev = (
                 PsiG if z_plan.source == "resident"
                 else (float(z_plan.breakdown.get("conj ψ(G) slice (device_passes)", 0.0))
@@ -734,7 +742,10 @@ def _evaluate_gw_stage_model(
         lu_ws_t2_bytes = float(lu_ws_t2.at(ranks)) if lu_ws_t2 is not None else None
         host_share = (
             None if is_cpu
-            else max(0.0, inv.host_share_for_platform(plat_u) - inv.HOST_BASE)
+            else (
+                host_share_explicit if host_share_explicit is not None
+                else max(0.0, inv.host_share_for_platform(plat_u) - inv.HOST_BASE)
+            )
         )
         scr_plan = screening_host_staging_plan(
             n_mu=mu, n_q=nq, ranks=ranks, F_bytes=F, budget_bytes=budget,
@@ -749,20 +760,41 @@ def _evaluate_gw_stage_model(
             host_extra = max(host_extra, float(scr_plan.host_bytes))
 
         chi = inv.chi0_route(deck, ranks, budget=budget, tile_bytes=int(tile),
-                             mesh_shape=(px, py), v_on_host=scr_host_staged)
+                             mesh_shape=(px, py), v_on_host=scr_host_staged,
+                             platform=plat_u)
         chi_b = float(chi["residents"] + chi["xla"])
-        chi_scale = "O(sqrt(P))" if (chi["layout"] == "axis" and ranks > 1) else "O(1)"
-        chi_lbl = (
-            f"chi0 {chi['layout']} + acc0({nq}M, V host)" if scr_host_staged
-            else f"chi0 {chi['layout']} banks + acc0({nq}M)"
+        chi_sub = chi.get("subtile_2d")
+        chi_scale = (
+            "O(sqrt(P))" if (chi["layout"] == "axis" and not chi_sub and ranks > 1)
+            else "O(1)"
         )
+        if chi_sub is not None:
+            n_m_c, n_n_c = chi_sub
+            chi_lbl = (
+                f"chi0 axis {n_m_c}x{n_n_c} sub-tiles (acc0 host)" if scr_host_staged
+                else f"chi0 axis {n_m_c}x{n_n_c} sub-tiles + acc0({nq}M)"
+            )
+        else:
+            chi_lbl = (
+                f"chi0 {chi['layout']} + acc0({nq}M, V host)" if scr_host_staged
+                else f"chi0 {chi['layout']} banks + acc0({nq}M)"
+            )
         w_slice_b = (QM + F) if scr_host_staged else (2.0 * QM + F)
 
         ctx_term = _lx_mem.Term(dyson_contexts, source=f"lxkit.legs {backend} contexts")
         loc_p, dist_p = dyson_route_prices(mu, nq, ranks, ctx_term, lu_ws, q_chunk=qc)
         beside_b = F + bisp_extra_v
         dyson_local_total = float(loc_p.bytes()) + beside_b
-        dyson_dist_total = float(dist_p.bytes()) + beside_b if lu_ws is not None else dyson_local_total
+        # Resident distributed Dyson executes jit(_prep) while V_q, chi0, and W_out
+        # are all live (3*QM + F + 2*qc*M out + ~3.3*qb*M panel_matmul temp; calibrated on
+        # 16-GPU MoS2 8x8 Run A: 43.6 GB est vs 44.55 GB measured).
+        qb_res = max(1, min(qc, (128 << 20) // max(1, int(M))))
+        prep_res_xla = (2.0 * float(qc) + 3.3 * float(qb_res)) * M
+        prep_res_total = 3.0 * QM + beside_b + prep_res_xla + dyson_contexts
+        dyson_dist_raw = float(dist_p.bytes()) + beside_b if lu_ws is not None else dyson_local_total
+        dyson_dist_total = (
+            max(dyson_dist_raw, prep_res_total) if lu_ws is not None else dyson_local_total
+        )
         dyson_local_ws = max(0.0, dyson_local_total - s1_bytes)
         dyson_local_ok = (
             layout != "distributed"
@@ -836,8 +868,22 @@ def _evaluate_gw_stage_model(
                     outside=ctx_term, ranks=ranks, label="W")
                 st_inv["W"] = (("local", loc_p + beside_p), ("distributed", dist_price))
             else:
+                if lu_ws is not None and prep_res_total > dyson_dist_raw:
+                    dist_res_price = _lx_mem.Price(
+                        operands=_lx_mem.Term(
+                            float(3.0 * QM + beside_b),
+                            source="V(q) + chi0 + W_out + faces",
+                        ),
+                        xla=_lx_mem.Term(
+                            float(prep_res_xla),
+                            source="Dyson jit(_prep) A/B build workspace",
+                        ),
+                        outside=ctx_term, ranks=ranks, label="W",
+                    )
+                else:
+                    dist_res_price = (dist_p + beside_p) if lu_ws is not None else None
                 st_inv["W"] = (("local", loc_p + beside_p),) + (
-                    () if lu_ws is None else (("distributed", dist_p + beside_p),))
+                    () if dist_res_price is None else (("distributed", dist_res_price),))
             if persist_w0:
                 _put("W persist", "W persist", persist_res, persist_stage,
                      "1-q W0 slab + faces (QHostSpill)" if scr_host_staged else "V(q) + live W(q) + faces",
@@ -851,7 +897,8 @@ def _evaluate_gw_stage_model(
             ritz_local_ws = float(q_per_rank * (10 * r_est * r_est + 4 * mu * r_est) * c128 + (32 << 20))
             ritz_face_ws = float(nq * (4 * r_est * r_est + 2 * mu * r_est) * c128) / ranks + (32 << 20)
             ritz_local_ok = (
-                (layout == "local" or tiles_mesh)
+                layout != "distributed"
+                and (layout == "local" or tiles_mesh)
                 and ritz_local_ws <= room
                 and not (nq < ranks and (8 * c128 * r_est * r_est) > single_dist_thresh and layout != "local")
             )
@@ -864,7 +911,10 @@ def _evaluate_gw_stage_model(
                 s4_bytes = s1_bytes + ritz_face_ws
                 s4_tensor = "face Gram/Ritz [q,R/Px,R/Py]"
                 ritz_route = "distributed-face"
-                ritz_reason = f"ws {fmt_gb(ritz_local_ws)} > room"
+                ritz_reason = (
+                    "linalg=distributed" if layout == "distributed"
+                    else f"ws {fmt_gb(ritz_local_ws)} > room"
+                )
             stages.append(StageEstimate("4. Pole fit W(q,omega)", s4_bytes, "O(1)", s4_tensor))
             routes.append(RouteEstimate(
                 "gram_reduction (Ritz)", f"({nq},{r_est},{r_est})", ritz_local_ws, ritz_route, ritz_reason
@@ -893,7 +943,7 @@ def _evaluate_gw_stage_model(
             sig_pass_ex_axis = (
                 inv._sigma_new(deck, ranks, static=True, sum_layout="axis",
                                platform=backend, mesh_shape=(px, py))
-                if build_inventory else 0.0
+                if (build_inventory or (is_ppm and scr_host_staged)) else 0.0
             )
     else:
         sig_pass_face = min(tile, c128 * n_par * nb_s * mu * ns / ranks) + c128 * nk * nb_s * nb_s / ranks
@@ -908,6 +958,7 @@ def _evaluate_gw_stage_model(
         + F + bisp_extra_f + bisp_extra_v
     )
     ex_res = ex_res_cpu if is_cpu else (QM + F + bisp_extra_f + bisp_extra_v)
+    sig_ex_new = sig_pass_ex_axis if (ex_res + sig_pass_ex_axis <= budget) else sig_pass_ex_face
     pole_store = 0.0
     pole_host = 0.0
     fit_b = 0.0
@@ -916,8 +967,10 @@ def _evaluate_gw_stage_model(
 
     if mode != "x_only":
         if scr_host_staged:
-            # Wave 24C fused 1-q host-staged GN-PPM fit: 0.75*QM tail mask / 1-q invalid static COHSEX.
-            fit_ppm_b = max(0.75 * QM + F, 1.0 * QM + F + sig_pass_ex_face) + bisp_extra_f + bisp_extra_v
+            # Wave 24C/27 fused 1-q host-staged GN-PPM fit & early Sigma_x / invalid static COHSEX:
+            # early Sigma_x and sigma.invalid_static take "axis" when V_q + F + axis fits budget
+            # (calibrated on 16-GPU MoS2 8x8 Run B: 19.03 GB est vs 18.19 GB measured).
+            fit_ppm_b = max(0.75 * QM + F, 1.0 * QM + F + sig_ex_new) + bisp_extra_f + bisp_extra_v
         else:
             # Wave 23 in-place donated 1-q GN-PPM fit.
             fit_base = max(3.0 * QM + F, (2.5625 if trs_allowed else 3.5625) * QM + F + 2.0 * M)
@@ -939,12 +992,12 @@ def _evaluate_gw_stage_model(
         tau_res = v_kept + pole_store + F + bisp_extra_f + bisp_extra_v
     else:
         if n_pole > 0 and mode != "mpa":
-            tan_budget = max(1.0, budget - (v_kept + QM + F))
+            tan_budget = max(1.0, budget - (2.0 * QM + F))
             tan_info = inv._tangential_route(deck, ranks, budget=tan_budget)
             row_win = tan_info["row_window"]
             w_pair = 2.0 * c128 * nq * row_win * (mu // py) if row_win is not None else 2.0 * QM
             tan_ws = (tan_info["workspace"] + w_pair) if row_win is not None else tan_info["workspace"]
-            tau_res = v_kept + QM + F + tan_info["resident"] + bisp_extra_f + bisp_extra_v
+            tau_res = 2.0 * QM + F + tan_info["resident"] + bisp_extra_f + bisp_extra_v
             sig_pass_face_mp = max(sig_pass_face, tan_ws)
             sig_pass_axis_mp = max(sig_pass_axis, tan_ws)
         else:
@@ -967,6 +1020,26 @@ def _evaluate_gw_stage_model(
                 f"axis sum-band + row pass [{trace}]",
                 False,
             )
+        if (not is_cpu) and is_ppm and pole_store > 0.0 and kgrid_ok and fft_ok:
+            base_no_poles = res_bytes - pole_store
+            sub_sig = inv.sigma_subtile_2d_route(
+                deck, ranks,
+                base_no_poles=base_no_poles,
+                pole_store=pole_store,
+                budget=budget,
+                platform=backend,
+                mesh_shape=(px, py),
+            )
+            if sub_sig is not None:
+                n_m, n_n = sub_sig["subtile_2d"]
+                return (
+                    base_no_poles + sub_sig["poles_sub"],
+                    sub_sig["pass_new"],
+                    "O(1)",
+                    f"Sigma axis {n_m}x{n_n} sub-tiles (host poles)",
+                    f"axis {n_m}x{n_n} sub-tile + host poles [{trace}]",
+                    True,
+                )
         if ((not is_cpu) and is_ppm and pole_store > 0.0
                 and max_slabs >= 2 and (res_bytes + face_new) > budget):
             # Wave 24C automatic K-slab host-staged pole_store (1x PCIe across all tau nodes).
@@ -1030,7 +1103,6 @@ def _evaluate_gw_stage_model(
     stages.append(StageEstimate(sigma_label, s5_bytes, s5_scale, s5_tensor))
 
     if build_inventory:
-        sig_ex_new = sig_pass_ex_axis if (ex_res + sig_pass_ex_axis <= budget) else sig_pass_ex_face
         _put("Sigma exchange", "Sigma exchange", ex_res, sig_ex_new,
              "V(q) + faces (W spilled)" if not is_cpu else "V(q) + live W + faces",
              f"ppm_tau_kernel.sigma_pass_bytes (static, occ slice) [{trace}]")
@@ -1055,8 +1127,8 @@ def _evaluate_gw_stage_model(
                 f"1D row-window R={row_win}/{mu // px} synthesis panel b={tan_info['b']} c={tan_info['c']}"
                 if row_win is not None else f"synthesis panel b={tan_info['b']} c={tan_info['c']}")
             _put("Sigma tau sweep (tangential)", "Sigma tau sweep (tangential)",
-                 v_kept + QM + F + tan_info["resident"], max(ws_total, w_pair + sig_pass_face),
-                 f"{'V(q) + ' if v_kept > 0.0 else ''}B + faces + pole factors ({tan_info['layout']} layout)",
+                 2.0 * QM + F + tan_info["resident"], max(ws_total, w_pair + sig_pass_face),
+                 f"V(q) + B + faces + pole factors ({tan_info['layout']} layout)",
                  f"{panel_desc} (mpa.sigma._tangential_panel_cost), at least the W pair + row pass [{trace}]")
         _put("Sigma other", "Sigma other", inv_tau_res, inv_tau_xla, "Sigma tau residents", inv_tau_desc)
         if include_hartree and fft_ok:
@@ -1131,6 +1203,7 @@ def build_gw_memory_plan(
     self_consistent: bool | None = None,
     write_zeta_file: bool = True,
     restart: bool = False,
+    host_budget_bytes: float | None = None,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
     from gw import stage_inventory as inv
@@ -1158,6 +1231,7 @@ def build_gw_memory_plan(
         bispinor=bispinor, n_mu_t=n_mu_t, include_hartree=include_hartree,
         self_consistent=self_consistent, restart=restart,
         fft_ok=fft_ok, kgrid_ok=kgrid_ok, build_inventory=False,
+        host_budget_bytes=host_budget_bytes,
     )
     model = _evaluate_gw_stage_model(mesh_shape=mesh_shape, **eval_kw)
     ranks = max(1, int(mesh_shape[0])) * max(1, int(mesh_shape[1]))
@@ -1193,6 +1267,41 @@ def build_gw_memory_plan(
     )
 
 
+#: Subspace guard pad matching ``bandstructure.fh_interp.TOP_BLOCK_PAD``.
+_HT_TOP_BLOCK_PAD = 32
+
+
+def _ws_grid_uses_fft(
+    fine_grid: tuple[int, int, int] | None,
+    q_count: int | None,
+    aligned_start: bool = True,
+) -> bool:
+    """Pure-Python mirror of :func:`common.ws_images.pair_ws_grid_plan_uses_fft`."""
+    if fine_grid is None or len(fine_grid) != 3:
+        return False
+    nf0, nf1, nf2 = (max(1, int(v)) for v in fine_grid)
+    nq = nf0 * nf1 * nf2
+    if q_count is None:
+        return True
+    qc = int(q_count)
+    if qc >= nq:
+        return True
+    plane = nf1 * nf2
+    if plane > 1:
+        max_planes = (qc + plane - 1) // plane + (
+            0 if (aligned_start and qc % plane == 0) else 1
+        )
+        if max_planes * plane <= max(2 * qc, plane):
+            return True
+    if nf2 > 1:
+        max_pencils = (qc + nf2 - 1) // nf2 + (
+            0 if (aligned_start and qc % nf2 == 0) else 1
+        )
+        if max_pencils * nf2 <= max(2 * qc, nf2):
+            return True
+    return False
+
+
 def build_htransform_memory_plan(
     *,
     nk_coarse: int,
@@ -1208,8 +1317,13 @@ def build_htransform_memory_plan(
     total_bytes: float = 0.0,
     backend: str = "CPU",
     linalg: str = "auto",
+    kgrid_coarse: tuple[int, int, int] | None = None,
+    kgrid_fine: tuple[int, int, int] | None = None,
+    q_chunk: int = 0,
 ) -> MemoryPlan:
     """Build the universal ``htransform`` :class:`MemoryPlan`."""
+    from runtime.padding import round_up
+
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
     ranks = px * py
     c128 = 16.0
@@ -1221,22 +1335,92 @@ def build_htransform_memory_plan(
     nk_t = max(1, int(nk_target))
     nr = max(1, int(fft_points))
     tile = _tile_bytes_default()
+    layout = str(linalg or "auto").strip().lower()
+    kg_co_t = (tuple(int(v) for v in kgrid_coarse)
+               if (kgrid_coarse and len(kgrid_coarse) == 3) else None)
+    kg_fi_t = (tuple(int(v) for v in kgrid_fine)
+               if (kgrid_fine and len(kgrid_fine) == 3) else None)
+    if kg_co_t is not None:
+        box_shape_est = tuple(
+            (min(kg_fi_t[a], 2 * kg_co_t[a] + 1) if kg_fi_t is not None else (2 * kg_co_t[a] + 1))
+            if kg_co_t[a] > 1 else 1
+            for a in range(3)
+        )
+        n_box_est = max(nk_c, int(math.prod(box_shape_est)))
+    else:
+        box_shape_est = None
+        n_box_est = nk_c
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
         side = max(1, int(math.isqrt(p)))
-        # 1. Galerkin basis fit: sampled psi(nk_c, nbf, r_gal)/P + Gram + FFT tiles
+        gx, gy = (px, py) if (p == ranks and px * py == p) else (side, side)
+        r_div = max(1, int(math.lcm(gx, gy)))
+        r_pad = round_up(r_gal, r_div)
+        t_car = round_up(int(n_mu_out) * ns, r_div) if int(n_mu_out) > 0 else 0
+        # 1. Galerkin basis fit: sampled psi(nk_c, nbf, r_pad)/P + Gram + FFT tiles
         s_gal = (
-            c128 * nk_c * nbf * r_gal / p
-            + 4.0 * c128 * r_gal * r_gal / p
+            c128 * nk_c * nbf * r_pad / p
+            + 4.0 * c128 * r_pad * r_pad / p
             + min(tile, c128 * nr * ns * 2.0)
         )
-        # 2. f(H)_R construction + dense k-point evaluation (f(H)_R [nk_c, R, R]/P + eigh ws)
-        fh_bytes = c128 * nk_c * r_gal * r_gal / p
-        eval_ws = min(4.0 * tile, 8.0 * c128 * r_gal * r_gal / max(1, side))
-        s_eval = fh_bytes + eval_ws
+        # 2. f(H)_R construction (sequential donated IFFT = 2x fH_R peak) + k-eval
+        #    using honest estimate_htransform_qbat_bytes (q-batched, O(P)) vs face (O(1)).
+        fh_bytes = c128 * nk_c * r_pad * r_pad / p
+        l_bytes = (c128 * nk_c * t_car * r_pad / p) if t_car > 0 else 0.0
+        ws_code_bytes = 2.0 * nk_c * (r_pad * r_pad + t_car * r_pad) / p
+        build_peak = 2.0 * fh_bytes + l_bytes + ws_code_bytes
+        bs_req = int(q_chunk) if int(q_chunk) > 0 else (nk_c if kg_fi_t is not None else p)
+        bs_p = round_up(max(1, bs_req), p)
+        use_grid_fft = False
+        box_total = 0.0
+        fold_peak = 0.0
+        if kg_fi_t is not None and layout != "distributed" and _ws_grid_uses_fft(kg_fi_t, bs_p):
+            box_fh = c128 * n_box_est * r_pad * r_pad / p
+            box_l = (c128 * n_box_est * t_car * r_pad / p) if t_car > 0 else 0.0
+            box_total = box_fh + box_l
+            fold_need = box_total + box_fh
+            room_ws = (max(0.0, float(budget_bytes) - ws_code_bytes - fh_bytes - l_bytes)
+                       if budget_bytes > 0.0 else float("inf"))
+            if fold_need <= 0.45 * room_ws:
+                use_grid_fft = True
+                fold_peak = ws_code_bytes + fh_bytes + l_bytes + box_fh
+        op_live = box_total if use_grid_fft else (fh_bytes + l_bytes)
+        _, qbat_new = estimate_htransform_qbat_bytes(
+            rank=r_pad,
+            t_carrier=t_car,
+            nb_co=nbf,
+            bs=bs_p,
+            ndev=p,
+            nk_co=nk_c,
+            use_grid_fft=use_grid_fft,
+            n_box=n_box_est if use_grid_fft else None,
+            fine_grid=kg_fi_t if use_grid_fft else None,
+            box_shape=box_shape_est if use_grid_fft else None,
+        )
+        face_new = (
+            c128 * (3.0 * r_pad * r_pad + 2.0 * t_car * r_pad) / p
+            + 5.0 * c128 * r_pad * (nbf + _HT_TOP_BLOCK_PAD)
+        )
+        room_qbat = (max(0.0, float(budget_bytes) - ws_code_bytes - op_live)
+                     if budget_bytes > 0.0 else float("inf"))
+        use_face = (layout == "distributed") or (
+            budget_bytes > 0.0 and qbat_new > 0.90 * room_qbat
+        )
+        if use_face:
+            op_live = fh_bytes + l_bytes
+            eval_peak = max(build_peak, ws_code_bytes + op_live + face_new)
+            eval_scale = "O(1)"
+            eval_route = "face"
+        else:
+            eval_peak = max(build_peak, fold_peak, ws_code_bytes + op_live + qbat_new)
+            eval_scale = "O(P)"
+            eval_route = "q-batched WS-FFT" if use_grid_fft else "q-batched"
         out = [
             StageEstimate("1. Galerkin basis", s_gal, "O(1)", "Galerkin psi + Gram [R,R]/P"),
-            StageEstimate("2. f(H)_R & k-eval", s_eval, "O(1)", f"f(H)_R [{nk_c},{r_gal},{r_gal}]/P + eigh"),
+            StageEstimate(
+                "2. f(H)_R & k-eval", eval_peak, eval_scale,
+                f"f(H)_R [{nk_c},{r_pad},{r_pad}]/P ({eval_route})",
+            ),
         ]
         if n_mu_out > 0:
             s_fine = c128 * nk_t * nbf * int(n_mu_out) * ns / p
@@ -1244,10 +1428,9 @@ def build_htransform_memory_plan(
         return tuple(out)
 
     stages = _stages_for_p(ranks)
-    peak = max((s.peak_bytes for s in stages), default=0.0)
     min_p = (find_min_square_p(lambda p: max(s.peak_bytes for s in _stages_for_p(p)),
-                               budget_bytes, current_p=ranks)
-             if budget_bytes > 0.0 and peak >= 0.85 * budget_bytes else None)
+                               budget_bytes, current_p=ranks, allow_smaller=True)
+             if budget_bytes > 0.0 else None)
     return MemoryPlan(
         driver="htransform",
         budget_bytes=float(budget_bytes),
@@ -1260,6 +1443,89 @@ def build_htransform_memory_plan(
         min_square_p=min_p,
         tile_bytes=tile,
     )
+
+
+def estimate_htransform_qbat_bytes(
+    *,
+    rank: int,
+    t_carrier: int,
+    nb_co: int,
+    bs: int,
+    ndev: int,
+    nk_co: int = 1,
+    use_grid_fft: bool = False,
+    grid_plan: Mapping | None = None,
+    n_box: int | None = None,
+    fine_grid: tuple[int, int, int] | None = None,
+    box_shape: tuple[int, int, int] | None = None,
+    top_block_pad: int = _HT_TOP_BLOCK_PAD,
+) -> tuple[float, float]:
+    """Single-source-of-truth analytic ``(total_bytes, new_bytes)`` per rank for
+    ``bse_setup.compute_wfns_fi`` ``q-batched`` ``_chunk_q``.
+
+    Pure Python arithmetic (zero JAX imports) shared by
+    ``bandstructure.bse_setup.estimate_qbat_bytes`` and
+    :func:`build_bse_memory_plan`.  ``total_bytes`` includes both the live
+    operator operands (``box_fH + box_L`` under ``use_grid_fft=True`` or
+    ``fH_R + L_R`` under ``use_grid_fft=False``) and ``new_bytes`` (the
+    compiled ``_chunk_q`` executable's ``temp + out`` workspace: pruned WS-FFT
+    planes, face->q exchange buffers, raw + Hermitized ``fH_q``, ``L_q``, and
+    ``top_block_eigh`` subspace iteration carry).
+    """
+    p = max(1, int(ndev))
+    bs_i = max(1, int(bs))
+    q_local = max(1, (bs_i + p - 1) // p)
+    r = float(max(1, int(rank)))
+    tc = float(max(0, int(t_carrier)))
+    c128 = 16.0
+    fH_mat = c128 * r * r
+    L_mat = c128 * tc * r
+    nb_block = float(max(1, int(nb_co)) + max(0, int(top_block_pad)))
+
+    if use_grid_fft:
+        nbx = (int(n_box) if n_box is not None
+               else int(grid_plan["n_box"]) if grid_plan is not None
+               else max(1, int(nk_co)))
+        arg_bytes = float(nbx) * (fH_mat + L_mat) / float(p)
+        fg = (tuple(int(v) for v in fine_grid) if fine_grid is not None
+              else tuple(int(v) for v in grid_plan["fine_grid"]) if grid_plan is not None
+              else None)
+        bsh = (tuple(int(v) for v in box_shape) if box_shape is not None
+               else tuple(int(v) for v in grid_plan["box_shape"]) if grid_plan is not None
+               else None)
+        if fg is not None and len(fg) == 3:
+            nf0, nf1, nf2 = fg
+            nq_f = max(1, nf0 * nf1 * nf2)
+            plane = max(1, nf1 * nf2)
+            s1 = bsh[1] if bsh is not None else min(nf1, max(1, int(nk_co)))
+            s2 = bsh[2] if bsh is not None else min(nf2, 1)
+            if bs_i >= nq_f:
+                fft_q, slab_q = nq_f, 0
+            else:
+                mp = (bs_i + plane - 1) // plane + (0 if bs_i % plane == 0 else 1)
+                if plane > 1 and mp * plane <= max(2 * bs_i, plane):
+                    fft_q, slab_q = mp * plane, mp * s1 * s2
+                else:
+                    mp_z = (bs_i + nf2 - 1) // nf2 + (0 if bs_i % nf2 == 0 else 1)
+                    if nf2 > 1 and mp_z * nf2 <= max(2 * bs_i, nf2):
+                        fft_q, slab_q = mp_z * nf2, mp_z * s2
+                    else:
+                        fft_q, slab_q = bs_i, 0
+        else:
+            fft_q, slab_q = bs_i, 0
+        fourier_ws = float(fft_q + slab_q) * fH_mat / float(p)
+    else:
+        arg_bytes = float(max(1, int(nk_co))) * (fH_mat + L_mat) / float(p)
+        fourier_ws = 2.0 * float(bs_i) * fH_mat / float(p)
+
+    # Solve workspace per rank (q_local full matrices): raw fH_q + Hermitized
+    # fH_q_h + conjugate-transpose temp (3 * fH_mat) + L_q + top_block_eigh carry.
+    # (Face->q all-to-all finishes before Hermitization, so it is not additive.)
+    solve_ws = float(q_local) * (
+        3.0 * fH_mat + L_mat + 5.0 * c128 * r * nb_block
+    )
+    new_bytes = max(fourier_ws, solve_ws)
+    return float(arg_bytes + new_bytes), float(new_bytes)
 
 
 def build_bse_memory_plan(
@@ -1281,8 +1547,15 @@ def build_bse_memory_plan(
     include_w: bool = True,
     densified: bool = False,
     nk_coarse: int | None = None,
+    ht_nb_fit: int | None = None,
+    ht_rank: int | None = None,
+    wfn_fi_q_chunk: int = 0,
+    kgrid_coarse: tuple[int, int, int] | None = None,
+    kgrid_fine: tuple[int, int, int] | None = None,
 ) -> MemoryPlan:
     """Build the universal ``bse_jax`` :class:`MemoryPlan`."""
+    from runtime.padding import round_up
+
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
     ranks = px * py
     c128 = 16.0
@@ -1291,15 +1564,52 @@ def build_bse_memory_plan(
     nc = max(1, int(n_cond))
     mu = max(1, int(n_mu))
     ns = max(1, int(nspinor))
-    n_tr = nk * nv * nc * (1 if tda else 2)
     m_max = max(int(max_subspace), 2 * int(n_roots))
     tile = _tile_bytes_default()
     hoist_m_limit = float(256 << 20)
+    layout = str(linalg or "auto").strip().lower()
     is_densified = bool(densified) or (nk_coarse is not None and int(nk_coarse) < nk)
-    nk_co = max(1, int(nk_coarse)) if (nk_coarse is not None and int(nk_coarse) > 0) else 0
+    nk_co = max(1, int(nk_coarse)) if (nk_coarse is not None and int(nk_coarse) > 0) else (
+        int(math.prod(int(v) for v in kgrid_coarse)) if kgrid_coarse is not None else 0
+    )
+    nb_ht = (
+        max(1, int(ht_nb_fit))
+        if (ht_nb_fit is not None and int(ht_nb_fit) > 0)
+        else max(nv + nc + _HT_TOP_BLOCK_PAD, nv + nc)
+    )
+    if ht_rank is not None and int(ht_rank) > 0:
+        rank_ht_phys = int(ht_rank)
+    elif ht_nb_fit is not None and int(ht_nb_fit) > 0:
+        # Phase-space nodal estimate when full coarse fit window is known
+        # (~16x spinor bands, matching htransform_node_budget within ~7%).
+        w_spinor = (2 // min(ns, 2)) * nb_ht
+        rank_ht_phys = max(4 * w_spinor, 16 * w_spinor) * ns
+    else:
+        # Conservative default when caller omits H-transform details (bounded by mu).
+        w_spinor = (2 // min(ns, 2)) * nb_ht
+        rank_ht_phys = min(mu * ns, 16 * w_spinor * ns)
+    q_chunk_req = max(0, int(wfn_fi_q_chunk))
+    kg_co_t = tuple(int(v) for v in kgrid_coarse) if (kgrid_coarse and len(kgrid_coarse) == 3) else None
+    kg_fi_t = tuple(int(v) for v in kgrid_fine) if (kgrid_fine and len(kgrid_fine) == 3) else None
+    if kg_co_t is not None:
+        # Hexagonal/skewed 2D/3D WS boxes can expand each periodic axis up to 2*c+1.
+        box_shape_est = tuple(
+            (min(kg_fi_t[a], 2 * kg_co_t[a] + 1) if kg_fi_t is not None else (2 * kg_co_t[a] + 1))
+            if kg_co_t[a] > 1 else 1
+            for a in range(3)
+        )
+        n_box_est = max(nk_co, int(math.prod(box_shape_est)))
+    else:
+        box_shape_est = None
+        n_box_est = min(nk, max(1, nk_co) * 5) if nk_co > 0 else 1
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
         side = max(1, int(math.isqrt(p)))
+        gx, gy = (px, py) if (p == ranks and px * py == p) else (side, side)
+        nv_pad = round_up(nv, gy)
+        nc_pad = round_up(nc, gx)
+        mu_pad = round_up(mu, p)
+        n_tr_pad = nk * nv_pad * nc_pad * (1 if tda else 2)
         # 1. Load + W_q -> W_R peak:
         #    - Non-densified: W_q (2*w_r) + complex IFFT temp (2*w_r) + W_R (1*w_r) = 5*w_r
         #      (calibrated on MoS2 8x8: 51.1 GB vs measured 50.92 GB).
@@ -1307,21 +1617,23 @@ def build_bse_memory_plan(
         #      + bounded scan tile (<= TILE_BYTES).
         #    Plus V_q0, _W_q0_for_precond, TDA (1/sqrt(P)) or full-BSE (2/sqrt(P)) psi legs,
         #    and hoisted M (<= 256 MiB/rank or non-TDA) vs factorized TDA exchange slices.
-        w_r = (8.0 * nk * mu * mu / p) if include_w else 0.0
-        w_r_co = (8.0 * nk_co * mu * mu / p) if (include_w and is_densified and nk_co > 0) else 0.0
-        v_0 = c128 * mu * mu / p
-        w_q0 = ((8.0 if is_densified else c128) * mu * mu / p) if include_w else 0.0
-        psi_legs = c128 * nk * (nv + nc) * ns * mu * ((1.0 if tda else 2.0) / side)
-        m_full = c128 * nk * nv * nc * mu / p
+        w_r = (8.0 * nk * mu_pad * mu_pad / p) if include_w else 0.0
+        w_r_co = (8.0 * nk_co * mu_pad * mu_pad / p) if (include_w and is_densified and nk_co > 0) else 0.0
+        v_0 = c128 * mu_pad * mu_pad / p
+        w_q0 = ((8.0 if is_densified else c128) * mu_pad * mu_pad / p) if include_w else 0.0
+        psi_legs = c128 * nk * (
+            (nc_pad / gx + nv_pad / gy) if tda else (nv_pad + nc_pad) * (1.0 / gx + 1.0 / gy)
+        ) * ns * mu_pad
+        m_full = c128 * nk * nv_pad * nc_pad * mu_pad / p
         factorized = bool(tda) and (m_full > hoist_m_limit)
-        m_or_slices = (2.0 * c128 * nk * (nv + nc) * ns * mu / p) if factorized else m_full
+        m_or_slices = (2.0 * c128 * nk * (nv_pad + nc_pad) * ns * mu_pad / p) if factorized else m_full
         if is_densified:
             w_load_peak = w_r + 2.0 * w_r_co + (min(tile, 2.0 * w_r) if include_w else 0.0)
         else:
             w_load_peak = 5.0 * w_r
         s_load = w_load_peak + v_0 + w_q0 + psi_legs + m_or_slices
         # 2. Davidson solve + tiled exact_diag transient (~0.5 GB hoisted, ~3.5 GB factorized).
-        dav_basis = 2.0 * m_max * c128 * n_tr / p
+        dav_basis = 2.0 * m_max * c128 * n_tr_pad / p
         w_blk = min(tile, 2.0 * w_r) if include_w else 0.0
         diag_ws = (
             min(3.5e9, v_0 + 2.0 * psi_legs + 3.0 * float(128 << 20))
@@ -1346,11 +1658,79 @@ def build_bse_memory_plan(
             f"W_R + exact_diag + Dav ({m_max} vecs)" if include_w
             else f"V_q0 + exact_diag + Dav ({m_max} vecs)"
         )
+        solve_scale = (
+            "O(sqrt(P))" if p > 1 and psi_legs > max(w_r, v_0, dav_basis) else "O(1)"
+        )
+        if not is_densified:
+            return (
+                StageEstimate(load_name, s_load,
+                              "O(sqrt(P))" if p > 1 and psi_legs > max(w_r, v_0) else "O(1)",
+                              load_lbl),
+                StageEstimate("2. Davidson solve", s_solve, solve_scale, solve_lbl),
+            )
+
+        # Fine-grid H-transform / Galerkin stage (runs inside bse.load.densify
+        # before W_R_fine is built; mirrors bse_setup.py WS-box guard & route
+        # admission so MEMORY PLAN never under-predicts rank-20k densification).
+        r_div = max(1, int(math.lcm(gx, gy)))
+        r_pad = round_up(rank_ht_phys, r_div)
+        nk_c_eff = max(1, nk_co)
+        bs_p = round_up(q_chunk_req if q_chunk_req > 0 else nk_c_eff, p)
+        fH_L_bytes = c128 * float(nk_c_eff) * (float(r_pad) * float(r_pad) + float(mu_pad) * float(r_pad)) / float(p)
+        ws_code_bytes = 2.0 * float(nk_c_eff) * (float(r_pad) * float(r_pad) + float(mu_pad) * float(r_pad)) / float(p)
+        base_ht = 2.0 * w_r_co + v_0 + ws_code_bytes
+        box_fH_b = c128 * float(n_box_est) * float(r_pad) * float(r_pad) / float(p)
+        box_L_b = c128 * float(n_box_est) * float(mu_pad) * float(r_pad) / float(p)
+        ws_box_total = box_fH_b + box_L_b
+        fold_peak_need = ws_box_total + box_fH_b
+        room_ws = max(0.0, float(budget_bytes) - base_ht - fH_L_bytes) if budget_bytes > 0.0 else float("inf")
+        fft_regime_ok = True if kg_fi_t is None else _ws_grid_uses_fft(kg_fi_t, bs_p)
+        use_grid_fft_ht = (
+            layout != "distributed"
+            and fft_regime_ok
+            and (fold_peak_need <= 0.45 * room_ws)
+        )
+        op_bytes = ws_box_total if use_grid_fft_ht else fH_L_bytes
+        _, qbat_new = estimate_htransform_qbat_bytes(
+            rank=r_pad,
+            t_carrier=mu_pad,
+            nb_co=nb_ht,
+            bs=bs_p,
+            ndev=p,
+            nk_co=nk_c_eff,
+            use_grid_fft=use_grid_fft_ht,
+            n_box=n_box_est,
+            fine_grid=kg_fi_t,
+            box_shape=box_shape_est,
+        )
+        room_qbat = max(0.0, float(budget_bytes) - base_ht - op_bytes) if budget_bytes > 0.0 else float("inf")
+        use_face_ht = (layout == "distributed") or (
+            budget_bytes > 0.0 and qbat_new > 0.90 * room_qbat
+        )
+        face_new = (
+            c128 * (
+                3.0 * float(r_pad) * float(r_pad)
+                + 2.0 * float(mu_pad) * float(r_pad)
+            ) / float(p)
+            + 5.0 * c128 * float(r_pad) * float(nb_ht + _HT_TOP_BLOCK_PAD)
+        )
+        galerkin_fit = (
+            c128 * float(nk_c_eff) * float(nb_ht) * float(r_pad) / float(p)
+            + 4.0 * c128 * float(r_pad) * float(r_pad) / float(p)
+            + min(tile, c128 * float(r_pad) * float(r_pad) / float(p))
+        )
+        fold_stage_peak = (base_ht + fH_L_bytes + box_fH_b) if use_grid_fft_ht else 0.0
+        solve_ht_peak = base_ht + op_bytes + (face_new if use_face_ht else qbat_new)
+        s_ht = max(base_ht + galerkin_fit, fold_stage_peak, solve_ht_peak)
+        ht_route = "face" if use_face_ht else ("q-batched WS-FFT" if use_grid_fft_ht else "q-batched")
+        ht_scale = "O(1)" if use_face_ht else "O(P)"
+        ht_lbl = f"H-trans rank={rank_ht_phys} ({ht_route})"
         return (
             StageEstimate(load_name, s_load,
                           "O(sqrt(P))" if p > 1 and psi_legs > max(w_r, v_0) else "O(1)",
                           load_lbl),
-            StageEstimate("2. Davidson solve", s_solve, "O(1)", solve_lbl),
+            StageEstimate("2. Fine-grid htransform", s_ht, ht_scale, ht_lbl),
+            StageEstimate("3. Davidson solve", s_solve, solve_scale, solve_lbl),
         )
 
     stages = _stages_for_p(ranks)
@@ -1391,8 +1771,13 @@ def build_exciton_bands_memory_plan(
     total_bytes: float = 0.0,
     backend: str = "CPU",
     linalg: str = "auto",
+    ht_nb_fit: int | None = None,
+    ht_rank: int | None = None,
+    wfn_fi_q_chunk: int = 0,
 ) -> MemoryPlan:
     """Build the universal ``exciton_bands`` :class:`MemoryPlan`."""
+    from runtime.padding import round_up
+
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
     ranks = px * py
     c128 = 16.0
@@ -1404,39 +1789,82 @@ def build_exciton_bands_memory_plan(
     ns = max(1, int(nspinor))
     nq = max(1, int(n_q_path))
     n_solve = nq + max(0, int(n_q_cert))
-    n_tr = nk * nv * nc * (1 if tda else 2)
     m_max = max(int(max_subspace), 2 * int(n_roots))
     tile = _tile_bytes_default()
     keep_vq_full = str(vq_mode).strip().lower() in ("ongrid", "refit")
+    layout = str(linalg or "auto").strip().lower()
+    q_chunk_req = max(0, int(wfn_fi_q_chunk))
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
         side = max(1, int(math.isqrt(p)))
-        w_r = 8.0 * nk * mu * mu / p
-        vq_full = (c128 * nk_co * mu * mu / p) if keep_vq_full else 0.0
-        psi_v = c128 * nk * nv * ns * mu * (2.0 / side)
+        gx, gy = (px, py) if (p == ranks and px * py == p) else (side, side)
+        nv_pad = round_up(nv, gy)
+        nc_pad = round_up(nc, gx)
+        mu_pad = round_up(mu, p)
+        nb_ht_p = (
+            max(1, int(ht_nb_fit))
+            if (ht_nb_fit is not None and int(ht_nb_fit) > 0)
+            else max(nv_pad + nc_pad + _HT_TOP_BLOCK_PAD, nv_pad + nc_pad)
+        )
+        if ht_rank is not None and int(ht_rank) > 0:
+            rank_ht_phys_p = int(ht_rank)
+        else:
+            w_spinor_p = (2 // min(ns, 2)) * nb_ht_p
+            rank_ht_phys_p = min(mu_pad * ns, 16 * w_spinor_p * ns)
+        n_tr_pad = nk * nv_pad * nc_pad * (1 if tda else 2)
+        w_r = 8.0 * nk * mu_pad * mu_pad / p
+        vq_full = (c128 * nk_co * mu_pad * mu_pad / p) if keep_vq_full else 0.0
+        psi_v = c128 * nk * nv_pad * ns * mu_pad * (1.0 / gx + 1.0 / gy)
         # Path stacks psi_cQ_X, psi_cQ_Y (major O(n_Q / sqrt(P)) resident!)
-        path_bands = nc if tda else (nc + nv)
-        psi_cq = c128 * nq * nk * path_bands * ns * mu * (2.0 / side)
-        v_stack = c128 * n_solve * mu * mu / p
-        dav_basis = 2.0 * m_max * c128 * n_tr / p
-        m_per_q = min(tile, c128 * nk * nc * nv * mu / p)
+        path_bands = nc_pad if tda else (nc_pad + nv_pad)
+        psi_cq = c128 * nq * nk * path_bands * ns * mu_pad * (1.0 / gx + 1.0 / gy)
+        v_stack = c128 * n_solve * mu_pad * mu_pad / p
+        dav_basis = 2.0 * m_max * c128 * n_tr_pad / p
+        m_per_q = min(tile, c128 * nk * nc_pad * nv_pad * mu_pad / p)
+        # Stage 2: honest htransform peak (q-batched O(P) vs face O(1)) beside psi_c(k+Q).
+        r_div = max(1, int(math.lcm(gx, gy)))
+        r_pad = round_up(rank_ht_phys_p, r_div)
+        bs_p = round_up(q_chunk_req if q_chunk_req > 0 else nk_co, p)
+        fH_L_bytes = c128 * float(nk_co) * (float(r_pad) * float(r_pad) + float(mu_pad) * float(r_pad)) / float(p)
+        ws_code_bytes = 2.0 * float(nk_co) * (float(r_pad) * float(r_pad) + float(mu_pad) * float(r_pad)) / float(p)
+        _, qbat_new = estimate_htransform_qbat_bytes(
+            rank=r_pad,
+            t_carrier=mu_pad,
+            nb_co=nb_ht_p,
+            bs=bs_p,
+            ndev=p,
+            nk_co=nk_co,
+            use_grid_fft=False,
+        )
+        face_new = (
+            c128 * (3.0 * float(r_pad) * float(r_pad) + 2.0 * float(mu_pad) * float(r_pad)) / float(p)
+            + 5.0 * c128 * float(r_pad) * float(nb_ht_p + _HT_TOP_BLOCK_PAD)
+        )
+        base_s2 = w_r + psi_v + psi_cq
+        room_ht = (max(0.0, float(budget_bytes) - base_s2 - fH_L_bytes - ws_code_bytes)
+                   if budget_bytes > 0.0 else float("inf"))
+        use_face_ht = (layout == "distributed") or (
+            budget_bytes > 0.0 and qbat_new > 0.90 * room_ht
+        )
+        ht_ws = fH_L_bytes + ws_code_bytes + (face_new if use_face_ht else qbat_new)
+        ht_route = "face" if use_face_ht else "q-batched"
         s1 = 2.0 * w_r + vq_full + psi_v
-        s2 = w_r + psi_v + psi_cq + min(tile, 4.0 * c128 * mu * mu / p)
-        s3 = w_r + psi_v + psi_cq + v_stack + (min(tile, c128 * mu * mu / p) if keep_vq_full else 0.0)
+        s2 = base_s2 + ht_ws
+        s3 = w_r + psi_v + psi_cq + v_stack + (min(tile, c128 * mu_pad * mu_pad / p) if keep_vq_full else 0.0)
         s4 = w_r + psi_v + psi_cq + v_stack + dav_basis + m_per_q
         scale_path = "O(sqrt(P))" if p > 1 and psi_cq > (w_r + v_stack) else "O(1)"
+        scale_s2 = "O(P)" if (not use_face_ht and qbat_new > psi_cq) else scale_path
         return (
             StageEstimate("1. W_R & V_q load", s1, "O(1)", "W_R(R,mu,mu)/P + V_q(co)/P"),
-            StageEstimate("2. Path htransform", s2, scale_path, f"psi_c(k+Q) [{nq} Q]/sqrt(P)"),
+            StageEstimate("2. Path htransform", s2, scale_s2, f"psi_c(k+Q) [{nq} Q] + H-trans ({ht_route})"),
             StageEstimate("3. Exchange V(Q)", s3, scale_path, f"V_stack [{n_solve},mu,mu]/P + psi_cQ"),
             StageEstimate("4. Q-path BSE solve", s4, scale_path, "W_R + V_stack + psi_cQ + Davidson"),
         )
 
     stages = _stages_for_p(ranks)
-    peak = max((s.peak_bytes for s in stages), default=0.0)
     min_p = (find_min_square_p(lambda p: max(s.peak_bytes for s in _stages_for_p(p)),
-                               budget_bytes, current_p=ranks)
-             if budget_bytes > 0.0 and peak >= 0.85 * budget_bytes else None)
+                               budget_bytes, current_p=ranks, allow_smaller=True)
+             if budget_bytes > 0.0 else None)
     return MemoryPlan(
         driver="exciton_bands",
         budget_bytes=float(budget_bytes),
@@ -1815,6 +2243,7 @@ __all__ = [
     "build_kin_ion_memory_plan",
     "build_kmeans_memory_plan",
     "device_memory_limits",
+    "estimate_htransform_qbat_bytes",
     "find_min_square_p",
     "fmt_gb",
     "fmt_headroom_gb",

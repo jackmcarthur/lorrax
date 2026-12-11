@@ -144,14 +144,26 @@ def _hermitize(V, mesh_xy=None):
     return _hermitize_xy_fn(mesh_xy)(V)
 
 
+def _pad_2d_xy_host(arr: np.ndarray, mesh_xy) -> np.ndarray:
+    """Zero-pad a 2-D host tile's ``(mu, nu)`` axes to multiples of ``(px, py)``."""
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    pad_x = (-int(arr.shape[0])) % px
+    pad_y = (-int(arr.shape[1])) % py
+    if pad_x or pad_y:
+        return np.pad(arr, ((0, pad_x), (0, pad_y)))
+    return arr
+
+
 def _place_xy(a, mesh_xy):
     """Place or reshard a 2-D tile onto ``P('x', 'y')`` without raw ``jax.device_put``."""
+    if mesh_xy is None:
+        return jnp.asarray(a)
     grid_xy = NamedSharding(mesh_xy, P("x", "y"))
     if isinstance(a, jax.Array):
         if getattr(a, "sharding", None) == grid_xy:
             return a
         return _reshard_xy_fn(mesh_xy)(a)
-    return device_put_process_local(np.asarray(a), grid_xy)
+    return device_put_process_local(_pad_2d_xy_host(np.asarray(a), mesh_xy), grid_xy)
 
 
 def _slice_ongrid_herm(V_ongrid, ix: int, iy: int, iz: int, mesh_xy, *, kgrid_vq=None):
@@ -170,6 +182,8 @@ def _slice_ongrid_herm(V_ongrid, ix: int, iy: int, iz: int, mesh_xy, *, kgrid_vq
         if mesh_xy is None:
             return _hermitize(row[0], None)
         return _squeeze_herm_xy_fn(mesh_xy)(row)
+    if mesh_xy is None:
+        return _hermitize(jnp.asarray(V_ongrid[:, :, ix, iy, iz]), None)
     if isinstance(V_ongrid, jax.Array):
         rep = NamedSharding(mesh_xy, P())
         return _take_ongrid_herm_fn(mesh_xy)(
@@ -178,8 +192,8 @@ def _slice_ongrid_herm(V_ongrid, ix: int, iy: int, iz: int, mesh_xy, *, kgrid_vq
             device_put_process_local(np.int32(iy), rep),
             device_put_process_local(np.int32(iz), rep),
         )
-    tile = device_put_process_local(
-        np.asarray(V_ongrid[:, :, ix, iy, iz]), NamedSharding(mesh_xy, P("x", "y")))
+    tile_np = _pad_2d_xy_host(np.asarray(V_ongrid[:, :, ix, iy, iz]), mesh_xy)
+    tile = device_put_process_local(tile_np, NamedSharding(mesh_xy, P("x", "y")))
     return _hermitize(tile, mesh_xy)
 
 
@@ -203,7 +217,6 @@ def exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
     """
     from . import vq_interp
 
-    grid_xy = NamedSharding(mesh_xy, P("x", "y"))
     nQ = int(np.shape(Qpath)[0])
     kgrid_vq = np.asarray(kgrid_vq, dtype=np.int64)
     V_rows = []
@@ -211,8 +224,7 @@ def exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
     # the mini-BZ arm, which makes the head term an exact no-op there.
     M_rows = np.zeros((nQ, 3, 3), dtype=np.float64)
     head_scalars = []
-    v_gamma = (device_put_process_local(V_q0, grid_xy)
-               if mesh_xy is None else _place_xy(V_q0, mesh_xy))
+    v_gamma = jnp.asarray(V_q0) if mesh_xy is None else _place_xy(V_q0, mesh_xy)
     from common.progress import LoopProgress
     n_eval_calls = 0
     with LoopProgress(nQ, title=f"exchange V_Q tiles ({route})",
@@ -226,12 +238,8 @@ def exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
             n_eval_calls += 1
             if route == "ongrid":
                 ix, iy, iz = _tile_index(q_tile_np, kgrid_vq)
-                if mesh_xy is None and not hasattr(V_ongrid, "unfold"):
-                    V_rows.append(_hermitize(
-                        device_put_process_local(V_ongrid[:, :, ix, iy, iz], grid_xy), None))
-                else:
-                    V_rows.append(_slice_ongrid_herm(
-                        V_ongrid, ix, iy, iz, mesh_xy, kgrid_vq=kgrid_vq))
+                V_rows.append(_slice_ongrid_herm(
+                    V_ongrid, ix, iy, iz, mesh_xy, kgrid_vq=kgrid_vq))
             elif route == "refit":
                 zx_fit, rst = refit
                 V_rows.append(_hermitize(
@@ -258,15 +266,10 @@ def exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
     # eigenvalue difference of the two solve rows is the exchange alone.
     for iQ in cert_idx:
         ix, iy, iz = _tile_index(exchange_tile_momentum(Qpath[iQ]), kgrid_vq)
-        if mesh_xy is None and not hasattr(V_ongrid, "unfold"):
-            V_rows.append(_hermitize(
-                device_put_process_local(V_ongrid[:, :, ix, iy, iz], grid_xy), None))
-        else:
-            V_rows.append(_slice_ongrid_herm(
-                V_ongrid, ix, iy, iz, mesh_xy, kgrid_vq=kgrid_vq))
+        V_rows.append(_slice_ongrid_herm(
+            V_ongrid, ix, iy, iz, mesh_xy, kgrid_vq=kgrid_vq))
     if mesh_xy is None:
-        V_stack = device_put_process_local(
-            jnp.stack(V_rows, axis=0), NamedSharding(mesh_xy, P(None, "x", "y")))
+        V_stack = jnp.stack(V_rows, axis=0)
     else:
         V_stack = _stack_xy_fn(mesh_xy)(tuple(V_rows))
     M_stack = None

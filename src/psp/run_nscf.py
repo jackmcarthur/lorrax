@@ -23,15 +23,9 @@ Usage:
 """
 from __future__ import annotations
 
-# Canonical JAX GPU/CPU bootstrap — single-sourced in runtime.bootstrap()
-# (env defaults + jax.distributed init + CPU fallback; all idempotent).
-# MUST run BEFORE this module's own `import jax`.  NOTE: this used to be
-# set_default_env() + init_jax_distributed() only; bootstrap() adds
-# fallback_to_cpu_if_no_gpu_backend(), so on a node with no usable GPU
-# backend this CLI now falls back to CPU instead of dying at the first
-# jax call.
-from runtime import bootstrap
-bootstrap()
+# Import runtime before numpy so BLAS threading/spin env tunes prior to load.
+# Process-level bootstrap() runs inside main() (never at import time).
+import runtime
 
 import argparse
 import os
@@ -552,6 +546,7 @@ def run_nscf(
 # ═══════════════════════════════════════════════════════════════════════
 
 def main():
+    runtime.bootstrap()
     from file_io.commit_state import open_h5_settled
     parser = argparse.ArgumentParser(allow_abbrev=False, description="LORRAX NSCF: Davidson + Pseudobands → WFN.h5")
     parser.add_argument("-i", "--input", default=None, help="Input file (nscf.in)")

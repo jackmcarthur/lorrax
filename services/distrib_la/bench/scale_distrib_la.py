@@ -242,7 +242,7 @@ def lower_of(handle):
     if hasattr(handle, "to_jax_lower"):
         return handle.to_jax_lower()                             # a lower-factor handle: (n, n) P('x','y')
     from distrib_la._cusolvermp import cholesky_handle_to_natural_L
-    return cholesky_handle_to_natural_L(handle)[0]               # (1, n, n) -> (n, n)
+    return cholesky_handle_to_natural_L(handle, allow_pivoted=True)[0]  # (1, n, n) -> (n, n)
 
 
 def mm(a, b, mesh, **kw):

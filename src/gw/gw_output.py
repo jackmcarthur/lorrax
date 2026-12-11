@@ -739,14 +739,17 @@ def _stream_write_w0_slab(
     qirr=None,
     name: str = "W0_qmunu",
     chunk_bytes: int = 256 << 20,
-) -> None:
+    slab_io=None,
+) -> tuple[int, ...]:
     """Collectively write ``W_src`` into ``SlabIO``, streaming unpack over q.
 
     Streams at most ``chunk_bytes`` per rank (minimum 1 q-slice) through
     ``mu_basis.unpack_operator`` directly into ``SlabIO.write_slab`` with
     ``offset=(q0, 0, 0)``, avoiding a full ``(nq, mu_X, mu_Y)`` unpacked
-    device copy alongside live screening roles.  Does NOT publish rank-0
-    metadata (the caller coalesces all rank-0 attrs into one transaction).
+    device copy alongside live screening roles.  When ``slab_io`` is supplied,
+    writes through the caller's already-open ``SlabIO`` handle (coalescing
+    ``W0_qmunu``, ``W0_lr``, and head metadata into a single collective close
+    and rank-0 HDF5 commit).  Returns the logical on-disk dataset ``shape``.
     """
     import time
     import jax
@@ -818,7 +821,13 @@ def _stream_write_w0_slab(
     else:
         q_chunk = max(1, min(nq, int(chunk_bytes) // max(1, q_bytes_per_rank))) if nq > 0 else 1
 
-    with SlabIO(filename, mode="a", mesh=mesh) as io:
+    import contextlib as _cl
+    io_ctx = (
+        _cl.nullcontext(slab_io)
+        if slab_io is not None
+        else SlabIO(filename, mode="a", mesh=mesh)
+    )
+    with io_ctx as io:
         _t0 = time.time()
         io.create_dataset(name, shape=shape, dtype=w_dtype, attrs=shape_attrs)
         if not is_spill and basis is None and q_chunk >= nq:
@@ -867,6 +876,111 @@ def _stream_write_w0_slab(
             if prog is not None:
                 prog.finish()
         _log_restart_write(name, shape, w_dtype, time.time() - _t0)
+    return tuple(int(s) for s in shape)
+
+
+def _write_lr_channels_on_slab_io(
+    io, *, Ft, P, gvec, v, q_frac, n_z, sys_dim, head_kernel, n_rmu_logical, mesh,
+) -> None:
+    """Write ``W0_lr`` form factors and metadata onto an already-open ``SlabIO`` handle."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as PS
+    from file_io.tagged_arrays import LR_CHANNELS_GROUP
+
+    expected = NamedSharding(mesh, PS(None, None, ("x", "y")))
+    if (not isinstance(Ft, jax.Array) or Ft.ndim != 3
+            or Ft.dtype != np.dtype(np.complex128)
+            or not Ft.sharding.is_equivalent_to(expected, 3)):
+        raise ValueError("LR form factors require complex128 all-rank centroid shards")
+    if not 0 < int(n_rmu_logical) <= int(Ft.shape[-1]):
+        raise ValueError("LR physical centroid count exceeds its device carrier")
+    arrays = dict(
+        P=np.asarray(P, np.complex128),
+        gvec=np.asarray(gvec, np.int32),
+        v=np.asarray(v, np.float64),
+        q_frac=np.asarray(q_frac, np.float64),
+    )
+    nq, nl = map(int, Ft.shape[:2])
+    shapes = dict(P=(nq, nl, nl), gvec=(nq, nl, 3), v=(nq, nl), q_frac=(nq, 3))
+    if any(arrays[key].shape != shape for key, shape in shapes.items()):
+        raise ValueError("LR channel metadata disagrees with its form-factor rows")
+    name = f"{LR_CHANNELS_GROUP}/Ft"
+    io.create_dataset(
+        name, shape=tuple(Ft.shape[:-1]) + (int(n_rmu_logical),), dtype=Ft.dtype)
+    io.write_slab(name, Ft)
+    for key, value in arrays.items():
+        io.write_attr(f"{LR_CHANNELS_GROUP}/{key}", value)
+    io.stamp_dataset_attrs(LR_CHANNELS_GROUP, {
+        "n_z": int(n_z),
+        "sys_dim": int(sys_dim),
+        "head_kernel": str(head_kernel),
+        "convention": (
+            "F_a(mu) = zeta_q(mu, G_a)/sqrt(Omega); W0 = J + Ft^H "
+            "[diag(1/v) - P]^-1 Ft (gw.lr_channels)"
+        ),
+    })
+
+
+def _queue_qirr_on_slab_io(io, qirr, n_rmu_logical: int, *, w0_name: str = "W0_qmunu") -> None:
+    """Queue ``stamp_qirr_tensor`` tables and attributes onto an open ``SlabIO`` handle."""
+    import dataclasses as _dc
+    import datetime
+    from ffi import _services
+    _services.ensure_on_path()
+    from symmetry_maps import (
+        CentroidClosureVerdict,
+        QIRR_FORMAT_VERSION,
+        QIRR_TABLE_SUFFIX,
+        QIRR_VERSION_ATTR,
+        qirr_generator_commit,
+        validate_qirr_tables,
+    )
+    from .restart_q_storage import assert_capture_matches
+
+    assert_capture_matches(
+        qirr.capture, qirr.resolution, context="write_restart_state_to_h5")
+    verdict = qirr.resolution.verdict
+    if not isinstance(verdict, CentroidClosureVerdict):
+        raise TypeError(
+            f"stamp_qirr_tensor: closure_verdict must be a "
+            f"CentroidClosureVerdict, got {type(verdict).__name__}")
+    verdict.raise_if_not_closed(f"stamp_qirr_tensor({w0_name!r}) refuses q_irr storage")
+    n_log = int(qirr.capture.n_rmu_logical)
+    if n_log != int(n_rmu_logical):
+        raise ValueError(
+            f"write_restart_state_to_h5: the captured wedge declares "
+            f"n_rmu_logical={n_log} but the writer was told "
+            f"{int(n_rmu_logical)}.  The tables would be stripped to one "
+            f"extent and the tensor clipped to the other, and the file "
+            f"would describe two different centroid sets.")
+    can = qirr.capture.tables().logical(n_log).canonical()
+    q_storage = validate_qirr_tables(can, int(can.q_irr_frac.shape[0]), n_log)
+    table_hash = can.digest()
+    tgrp_name = w0_name + QIRR_TABLE_SUFFIX
+    for field in _dc.fields(can):
+        if field.name == "n_sym_spatial":
+            continue
+        io.write_attr(f"{tgrp_name}/{field.name}", getattr(can, field.name))
+    io.stamp_dataset_attrs(tgrp_name, {
+        "n_sym_spatial": np.int64(can.n_sym_spatial),
+        "table_hash": table_hash,
+    })
+    io.stamp_dataset_attrs(w0_name, {
+        QIRR_VERSION_ATTR: np.int64(QIRR_FORMAT_VERSION),
+        "q_storage": q_storage,
+        "qirr_n_q_full": np.int64(can.n_q_full),
+        "qirr_n_rmu_logical": np.int64(can.n_mu),
+        "qirr_table_hash": table_hash,
+        "qirr_centroid_hash": verdict.centroid_hash,
+        "qirr_closure_verdict": verdict.as_attr(),
+        "qirr_closure_worst_residual": np.float64(verdict.worst_residual),
+        "qirr_closure_tol": np.float64(verdict.tol),
+        "qirr_data_ready": True,
+        "qirr_generator_commit": qirr_generator_commit(),
+        "qirr_written_utc": datetime.datetime.now(
+            datetime.timezone.utc).replace(microsecond=0).isoformat(),
+        "qirr_writer": "symmetry_maps.qirr_store",
+    })
 
 
 def stamp_w0_route(tensors_filename: str, config) -> None:
@@ -1231,70 +1345,9 @@ def persist_w0_and_head(
         # reachable with a minimal meta that carries no centroid basis.
             lattice=None if centroid_indices is None else meta.mu_basis.lattice,
             print_fn=print_fn, context="W0 restart tensor")
-    with _tmg.section("persist_w0.write_w0"):
-        # W is held on its q parents (screening's wedge, the tangential
-        # evaluation at V's parents, the packed photon's parents).  On the
-        # wedge arm the file stores exactly those parents with their unfold
-        # tables and no full-q W0 is formed here (TASTE 97); BSE unfolds on
-        # load.  Only a file that stores the whole zone (a q axis that does
-        # not reduce, or no wedge resolution) takes the unfold.
-        from common import collectives as _coll
-        from .cohsex_sigma import interaction_operator
-        W_op = None if W_q is None else interaction_operator(W_q)
-        W_orig_values = None if W_op is None else W_op.values
-        capture = take_pre_unfold("W0_qmunu")
-        if capture is not None and W_op is not None and not W_op.is_whole_zone():
-            # The captured block IS the wedge W's buffer.  A role spilled to
-            # host while a later role screened was deleted and restored into a
-            # new buffer, so the capture takes the live one (the same bits).
-            import dataclasses as _dc
-            capture = _dc.replace(capture, X_ibz=W_op.values)
-        capture_meta, capture_basis = _canonicalize_capture_meta(capture)
-        qirr = _qirr.with_capture(capture_meta)
-        W_full = None
-        unpack_basis = capture_basis
-        if not w0_already_written:
-            if not qirr.store_wedge:
-                if W_op is None:
-                    W_full = full_zone()
-                elif _coll.is_host_spill(W_op.values):
-                    if W_op.is_whole_zone():
-                        W_full = W_op.values
-                    else:
-                        # Rare: forced full-zone write from a reduced wedge spill.
-                        W_dev_tmp = _coll.restore_any_host_spill(W_op.values, consume=False)
-                        import dataclasses as _dc
-                        W_full = _dc.replace(W_op, values=W_dev_tmp).unfold(mesh_xy)
-                        if (W_full is not W_dev_tmp and not W_dev_tmp.is_deleted()
-                                and (isinstance(W_op.values, _coll.QHostSpill)
-                                     or not _coll._is_cpu_array(W_dev_tmp))):
-                            W_dev_tmp.delete()
-                else:
-                    W_full = W_op.unfold(mesh_xy)
-                unpack_basis = getattr(meta, "mu_basis", None)
-            del W_q, W_op
-            _stream_write_w0_slab(
-                tensors_filename, W_full,
-                n_rmu_logical=int(meta.n_rmu),
-                mesh=mesh_xy, mu_basis=unpack_basis, qirr=qirr, name="W0_qmunu")
-            if (not qirr.store_wedge and W_full is not None
-                    and W_full is not W_orig_values):
-                import jax
-                if isinstance(W_full, jax.Array) and not W_full.is_deleted():
-                    W_full.delete()
-            del W_full, W_orig_values
-        else:
-            del W_q, W_op, W_orig_values
-        # The static Dyson route's dressed long-range channels of this W0
-        # (gw.lr_channels), read by the SR/LR densifier; none on other routes.
-        from .restart_q_storage import take_lr_channels
-        _lr = take_lr_channels()
-        if _lr is not None:
-            from file_io import write_lr_channels_to_h5
-            write_lr_channels_to_h5(tensors_filename, **_lr)
-
-    # Prepare host metadata for the single coalesced rank-0 HDF5 commit
-    # (W0 readiness + q_irr tables + head scalars + diagram stamps + optional wings).
+    # Prepare host metadata BEFORE opening HDF5 so W0 slabs, W0_lr channels,
+    # and all rank-0 head/qirr/wings metadata coalesce into ONE SlabIO handle
+    # and ONE rank-0 HDF5 commit (eliminating redundant 344 GB Lustre reopens).
     wings_payload = None
     if head_wings is not None and iteration_head is None and static_head_sample is None:
         n_mu_log = int(meta.n_rmu)
@@ -1326,57 +1379,174 @@ def persist_w0_and_head(
         getattr(head_static, "response_kind", None), "value",
         getattr(head_static, "response_kind", None))
     head_src_attr = head_static.source
+    diagrams_obj = getattr(getattr(config, "screening", None), "diagrams", None)
+    diagrams_label = (
+        None if diagrams_obj is None else str(getattr(diagrams_obj, "value", diagrams_obj))
+    )
+
+    from common import collectives as _coll
+    from .cohsex_sigma import interaction_operator
+    from .restart_q_storage import take_lr_channels
+
+    W_op = None if W_q is None else interaction_operator(W_q)
+    W_orig_values = None if W_op is None else W_op.values
+    capture = take_pre_unfold("W0_qmunu")
+    if capture is not None and W_op is not None and not W_op.is_whole_zone():
+        # The captured block IS the wedge W's buffer.  A role spilled to
+        # host while a later role screened was deleted and restored into a
+        # new buffer, so the capture takes the live one (the same bits).
+        import dataclasses as _dc
+        capture = _dc.replace(capture, X_ibz=W_op.values)
+    capture_meta, capture_basis = _canonicalize_capture_meta(capture)
+    qirr = _qirr.with_capture(capture_meta)
+    W_full = None
+    unpack_basis = capture_basis
+    if not w0_already_written:
+        if not qirr.store_wedge:
+            if W_op is None:
+                W_full = full_zone()
+            elif _coll.is_host_spill(W_op.values):
+                if W_op.is_whole_zone():
+                    W_full = W_op.values
+                else:
+                    # Rare: forced full-zone write from a reduced wedge spill.
+                    W_dev_tmp = _coll.restore_any_host_spill(W_op.values, consume=False)
+                    import dataclasses as _dc
+                    W_full = _dc.replace(W_op, values=W_dev_tmp).unfold(mesh_xy)
+                    if (W_full is not W_dev_tmp and not W_dev_tmp.is_deleted()
+                            and (isinstance(W_op.values, _coll.QHostSpill)
+                                 or not _coll._is_cpu_array(W_dev_tmp))):
+                        W_dev_tmp.delete()
+            else:
+                W_full = W_op.unfold(mesh_xy)
+            unpack_basis = getattr(meta, "mu_basis", None)
+        del W_q, W_op
+    else:
+        del W_q, W_op, W_orig_values
+    _lr = take_lr_channels()
     stamp_members = ("W0_qmunu", "whead") + (("W0_lr",) if _lr is not None else ())
+    need_slab_io = (not w0_already_written) or (_lr is not None)
 
-    with _tmg.section("persist_w0.write_head"):
-        from common.collectives import rank0_transaction
-        from file_io.commit_state import open_h5_settled, set_commit_state
-        from file_io.tagged_arrays import _stamp_qirr
-
-        def _publish_w0_and_head():
-            with open_h5_settled(tensors_filename, "a") as f:
-                set_commit_state(f, False)
+    if need_slab_io:
+        from file_io.slab_io import SlabIO
+        io = SlabIO(tensors_filename, mode="a", mesh=mesh_xy)
+        _io_closed = False
+        try:
+            with _tmg.section("persist_w0.write_w0"):
+                if not w0_already_written:
+                    _stream_write_w0_slab(
+                        tensors_filename, W_full,
+                        n_rmu_logical=int(meta.n_rmu),
+                        mesh=mesh_xy, mu_basis=unpack_basis, qirr=qirr,
+                        name="W0_qmunu", slab_io=io)
+                    if (not qirr.store_wedge and W_full is not None
+                            and W_full is not W_orig_values):
+                        import jax
+                        if isinstance(W_full, jax.Array) and not W_full.is_deleted():
+                            W_full.delete()
+                    del W_full, W_orig_values
+                if _lr is not None:
+                    _write_lr_channels_on_slab_io(io, **_lr)
+            with _tmg.section("persist_w0.write_head"):
                 if qirr is not None and qirr.store_wedge:
-                    _stamp_qirr(f, qirr, int(meta.n_rmu), v_touched=False,
-                                w0_placeholder=False, w0_data=True, w0_name="W0_qmunu")
-                f["W0_qmunu"].attrs["W0_ready"] = True
-                if "vhead" in f:
-                    del f["vhead"]
-                f.create_dataset("vhead", data=vhead_val)
-                if "whead" in f:
-                    del f["whead"]
-                ds = f.create_dataset("whead", data=whead_host)
-                ds.attrs["omega_grid"] = omega_host
+                    _queue_qirr_on_slab_io(io, qirr, int(meta.n_rmu), w0_name="W0_qmunu")
+                io.stamp_dataset_attrs("W0_qmunu", {"W0_ready": True})
+                io.write_attr("vhead", vhead_val)
+                io.write_attr("whead", whead_host)
+                whead_attrs = {"omega_grid": omega_host}
                 if head_corr_attr is not None:
-                    ds.attrs["head_correction"] = str(head_corr_attr)
+                    whead_attrs["head_correction"] = str(head_corr_attr)
                 if resp_kind_attr is not None:
-                    ds.attrs["response_kind"] = str(resp_kind_attr)
+                    whead_attrs["response_kind"] = str(resp_kind_attr)
                 if head_src_attr is not None:
-                    ds.attrs["head_source"] = str(head_src_attr)
+                    whead_attrs["head_source"] = str(head_src_attr)
+                io.stamp_dataset_attrs("whead", whead_attrs)
                 if s_cart_host is not None:
-                    if "S_cart_head" in f:
-                        del f["S_cart_head"]
-                    sd = f.create_dataset("S_cart_head", data=s_cart_host)
-                    sd.attrs["convention"] = "cartesian_q2_coefficient"
-                    sd.attrs["omega_ry"] = 0.0
-                _stamp_screening_diagrams_on_open_h5(f, config, members=stamp_members)
+                    io.write_attr("S_cart_head", s_cart_host)
+                    io.stamp_dataset_attrs("S_cart_head", {
+                        "convention": "cartesian_q2_coefficient",
+                        "omega_ry": 0.0,
+                    })
+                if diagrams_label is not None:
+                    for _m in stamp_members:
+                        io.stamp_dataset_attrs(_m, {"screening_diagrams": diagrams_label})
                 if wings_payload is not None:
                     S_direct_arr, L_arr, R_arr = wings_payload
                     for wname, wdata in (("S_cart_head_direct", S_direct_arr),
                                          ("head_wing_L", L_arr), ("head_wing_R", R_arr)):
-                        if wname in f:
-                            del f[wname]
-                        wds = f.create_dataset(wname, data=wdata)
-                        wds.attrs["omega_ry"] = 0.0
-                    f["S_cart_head_direct"].attrs["convention"] = "cartesian_q2_coefficient_direct"
-                    f["head_wing_L"].attrs["convention"] = (
-                        "chi0(0,G) = -sum_mu (q.L)_mu conj(zeta_mu(G)); q Cartesian 1/bohr; "
-                        "V = Z^H diag(v/Omega) Z in Ry; S_cart_head = S_direct + L W(Gamma) R / Omega")
-                    f["head_wing_R"].attrs["convention"] = "chi0(G,0) = -sum_mu zeta_mu(G) (R q)_mu"
-                set_commit_state(f, True)
+                        io.write_attr(wname, wdata)
+                    io.stamp_dataset_attrs("S_cart_head_direct", {
+                        "omega_ry": 0.0,
+                        "convention": "cartesian_q2_coefficient_direct",
+                    })
+                    io.stamp_dataset_attrs("head_wing_L", {
+                        "omega_ry": 0.0,
+                        "convention": (
+                            "chi0(0,G) = -sum_mu (q.L)_mu conj(zeta_mu(G)); q Cartesian 1/bohr; "
+                            "V = Z^H diag(v/Omega) Z in Ry; S_cart_head = S_direct + L W(Gamma) R / Omega"
+                        ),
+                    })
+                    io.stamp_dataset_attrs("head_wing_R", {
+                        "omega_ry": 0.0,
+                        "convention": "chi0(G,0) = -sum_mu zeta_mu(G) (R q)_mu",
+                    })
+                # Single collective close + single rank-0 metadata commit for W0, W0_lr, and head!
+                _io_closed = True
+                io.close()
+        except BaseException as _exc:
+            if not _io_closed:
+                io.__exit__(type(_exc), _exc, _exc.__traceback__)
+            raise
+    else:
+        with _tmg.section("persist_w0.write_head"):
+            from common.collectives import rank0_transaction
+            from file_io.commit_state import open_h5_settled, set_commit_state
+            from file_io.tagged_arrays import _stamp_qirr
 
-        rank0_transaction(tensors_filename, stage="restart.W0_and_head",
-                          write=_publish_w0_and_head)
+            def _publish_w0_and_head():
+                with open_h5_settled(tensors_filename, "a") as f:
+                    set_commit_state(f, False)
+                    if qirr is not None and qirr.store_wedge:
+                        _stamp_qirr(f, qirr, int(meta.n_rmu), v_touched=False,
+                                    w0_placeholder=False, w0_data=True, w0_name="W0_qmunu")
+                    f["W0_qmunu"].attrs["W0_ready"] = True
+                    if "vhead" in f:
+                        del f["vhead"]
+                    f.create_dataset("vhead", data=vhead_val)
+                    if "whead" in f:
+                        del f["whead"]
+                    ds = f.create_dataset("whead", data=whead_host)
+                    ds.attrs["omega_grid"] = omega_host
+                    if head_corr_attr is not None:
+                        ds.attrs["head_correction"] = str(head_corr_attr)
+                    if resp_kind_attr is not None:
+                        ds.attrs["response_kind"] = str(resp_kind_attr)
+                    if head_src_attr is not None:
+                        ds.attrs["head_source"] = str(head_src_attr)
+                    if s_cart_host is not None:
+                        if "S_cart_head" in f:
+                            del f["S_cart_head"]
+                        sd = f.create_dataset("S_cart_head", data=s_cart_host)
+                        sd.attrs["convention"] = "cartesian_q2_coefficient"
+                        sd.attrs["omega_ry"] = 0.0
+                    _stamp_screening_diagrams_on_open_h5(f, config, members=stamp_members)
+                    if wings_payload is not None:
+                        S_direct_arr, L_arr, R_arr = wings_payload
+                        for wname, wdata in (("S_cart_head_direct", S_direct_arr),
+                                             ("head_wing_L", L_arr), ("head_wing_R", R_arr)):
+                            if wname in f:
+                                del f[wname]
+                            wds = f.create_dataset(wname, data=wdata)
+                            wds.attrs["omega_ry"] = 0.0
+                        f["S_cart_head_direct"].attrs["convention"] = "cartesian_q2_coefficient_direct"
+                        f["head_wing_L"].attrs["convention"] = (
+                            "chi0(0,G) = -sum_mu (q.L)_mu conj(zeta_mu(G)); q Cartesian 1/bohr; "
+                            "V = Z^H diag(v/Omega) Z in Ry; S_cart_head = S_direct + L W(Gamma) R / Omega")
+                        f["head_wing_R"].attrs["convention"] = "chi0(G,0) = -sum_mu zeta_mu(G) (R q)_mu"
+                    set_commit_state(f, True)
+
+            rank0_transaction(tensors_filename, stage="restart.W0_and_head",
+                              write=_publish_w0_and_head)
     if wings_payload is not None:
         log.debug(f"  Persisted q=0 head wings: head_wing_L/R (3 x {int(meta.n_rmu)}), "
                   f"S_cart_head_direct (docs/theory/bgw_epsmat_export.md E9)")

@@ -989,12 +989,10 @@ def _build_exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
             refit=refit, interp=interp, head_mbz=head_mbz, alpha=alpha,
             cert_idx=cert_idx, log_fn=log_fn)
     from .exchange_path import _hermitize, _place_xy, _slice_ongrid_herm, _stack_xy_fn, _tile_index
-    grid_xy = NamedSharding(mesh_xy, P("x", "y"))
     nQ = int(np.shape(Qpath)[0])
     from .exchange_path import is_gamma_q
     kgrid_vq = np.asarray(kgrid_vq, dtype=np.int64)
-    v_gamma = (device_put_process_local(V_q0, grid_xy)
-               if mesh_xy is None else _place_xy(V_q0, mesh_xy))
+    v_gamma = jnp.asarray(V_q0) if mesh_xy is None else _place_xy(V_q0, mesh_xy)
     v_gamma_h = _hermitize(v_gamma, mesh_xy)
     finite_pos = []
     finite_q_tiles = []
@@ -1014,15 +1012,10 @@ def _build_exchange_tiles(Qpath, *, route, mesh_xy, V_q0, V_ongrid, kgrid_vq,
         V_rows[iQ] = _hermitize(V_refit, mesh_xy)
     for iQ in cert_idx:
         ix, iy, iz = _tile_index(exchange_tile_momentum(Qpath[iQ]), kgrid_vq)
-        if mesh_xy is None and not hasattr(V_ongrid, "unfold"):
-            V_rows.append(_hermitize(
-                device_put_process_local(V_ongrid[:, :, ix, iy, iz], grid_xy), None))
-        else:
-            V_rows.append(_slice_ongrid_herm(
-                V_ongrid, ix, iy, iz, mesh_xy, kgrid_vq=kgrid_vq))
+        V_rows.append(_slice_ongrid_herm(
+            V_ongrid, ix, iy, iz, mesh_xy, kgrid_vq=kgrid_vq))
     if mesh_xy is None:
-        V_stack = device_put_process_local(
-            jnp.stack(V_rows, axis=0), NamedSharding(mesh_xy, P(None, "x", "y")))
+        V_stack = jnp.stack(V_rows, axis=0)
     else:
         V_stack = _stack_xy_fn(mesh_xy)(tuple(V_rows))
     return V_stack, None, [], len(finite_pos)
@@ -2834,8 +2827,8 @@ def _estimate_exb_n_mu(params: dict, args) -> int:
         if os.path.exists(path):
             try:
                 if path.endswith((".h5", ".hdf5")):
-                    import h5py
-                    with h5py.File(path, "r") as fh:
+                    from file_io.commit_state import open_h5_settled
+                    with open_h5_settled(path, "r") as fh:
                         for key in ("centroids_frac", "centroids", "r_mu"):
                             if key in fh:
                                 return max(1, int(fh[key].shape[0]))

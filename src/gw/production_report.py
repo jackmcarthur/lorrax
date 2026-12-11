@@ -1548,7 +1548,8 @@ def _peak_reader(rows):
 #: The stage each timing row belongs to, by its label (first match wins); a row
 #: that matches none is a stage of its own.
 _STAGE_OF = (
-    ("setup", ("runtime bring-up", "pre-main + imports", "input + run setup")),
+    ("setup", ("runtime bring-up", "pre-main + imports", "pre-main & imports",
+               "input + run setup", "input & deck setup")),
     ("ISDF basis and bare Coulomb", (
         "restart load", "wavefunction I/O", "wavefunctions", "wavefunctions + I/O",
         "ISDF setup + I/O", "fit ISDF basis zeta_q,mu(G)", "fit transverse zeta_q,mu(G)",
@@ -2619,7 +2620,9 @@ class GWProductionReport(ProductionReport):
                 [("static W(0) persist (BSE)", w0_persist_band)]
             )
             stages = [
-                ("setup", setup_rt + setup_imp + setup_in),
+                ("runtime bring-up", setup_rt),
+                ("pre-main & imports", setup_imp),
+                ("input & deck setup", setup_in),
                 ("restart load", restart_load),
                 ("wavefunction I/O", isdf_support),
                 ("fit ISDF basis zeta_q,mu(G)", zeta),

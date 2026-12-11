@@ -1927,7 +1927,7 @@ BSE_DECK_KEYS = (
     "full_bse", "full_bse_solver", "full_bse_instability",
     "spin_singlet", "spin_triplet", "local_fields", "spinor",
     "number_eigenvalues",
-    "write_eigenvectors", "helicity_table", "solver", "solver_max_iter",
+    "write_eigenvectors", "write_noeh_transitions", "helicity_table", "solver", "solver_max_iter",
     "davidson_precond", "davidson_tol_mev", "davidson_margin",
     "davidson_margin_tol_mev", "davidson_olsen", "davidson_eps_shift",
     "davidson_m_max",

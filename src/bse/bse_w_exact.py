@@ -44,12 +44,6 @@ from functools import lru_cache, partial
 import numpy as np
 import h5py
 
-# Canonical JAX GPU/CPU bootstrap — single-sourced in runtime.bootstrap()
-# (env defaults + jax.distributed init + CPU fallback; all idempotent).
-# MUST run before this module's own `import jax`.
-from runtime import bootstrap
-bootstrap()
-
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -74,8 +68,6 @@ import common.timing as timing
 from common.log import get_logger
 
 log = get_logger(__name__)
-
-jax.config.update("jax_enable_x64", True)
 
 # Cache the compiled per-column-scan block-GMRES engine per operator structure.
 # Keyed on (id(matvec), max_iter, tol, dtype) — NOT on the per-q data — so the
@@ -996,6 +988,9 @@ def run_w_omega_chain_compare(
 
 def main(argv=None) -> None:
     import argparse
+    from runtime import bootstrap
+
+    bootstrap()
 
     parser = argparse.ArgumentParser(allow_abbrev=False,
         description="Exact W_c(omega) via the non-TDA RPA density resolvent")

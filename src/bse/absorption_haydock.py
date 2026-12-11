@@ -49,12 +49,6 @@ if __name__ == "__main__":  # retired entry point: refuse before importing jax
         "checks the main driver makes.  Fix: add `haydock = true` (with `number_iterations`, "
         "`energy_resolution`, `dipole_file`) to the input file and run `python -m bse.bse_jax`.")
 
-# Canonical JAX GPU/CPU bootstrap — single-sourced in runtime.bootstrap()
-# (env defaults + jax.distributed init + CPU fallback; all idempotent).
-# MUST run before this module's own `import jax`.
-from runtime import bootstrap
-bootstrap()
-
 from functools import lru_cache, partial
 from pathlib import Path
 
@@ -75,7 +69,12 @@ from common.log import get_logger
 log = get_logger(__name__)
 
 
-def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=lambda x: x):
+def _identity(x):
+    return x
+
+
+@jax.jit(static_argnames=("matvec_block", "n_iter", "constrain"))
+def haydock_recursion_block(matvec_block, d_block, n_iter, constrain=_identity):
     """Run a block Haydock recurrence (no reorthogonalisation).
 
     Parameters

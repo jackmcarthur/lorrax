@@ -75,6 +75,34 @@ _LEGACY_MULTIAXIS_ARANGE_RATCHET: dict[str, int] = {
     "src/gw/qsgw_utils.py": 1,
 }
 
+#: Upper-bound ratchet for legacy immediately-invoked ``shard_map(...)(...)`` sites
+#: outside ``@jax.jit`` / ``@cuda_lhs_jit`` (mostly traced helpers called inside
+#: outer JITs).  ``src/gw/tangential_reduction.py``, ``unfold_load.py``, and every
+#: other module are held strictly at ZERO; counts may only shrink toward 0.
+_LEGACY_UNJITTED_SHARD_MAP_RATCHET: dict[str, int] = {
+    "src/bandstructure/fh_interp.py": 5,
+    "src/bse/bse_davidson_helpers.py": 2,
+    "src/bse/bse_preconditioner.py": 1,
+    "src/common/collectives.py": 1,
+    "src/common/staged_reshard.py": 2,
+    "src/common/wfn_transforms.py": 2,
+    "src/common/zeta_projection.py": 2,
+    "src/file_io/parallel_transport.py": 1,
+    "src/gw/cd/sigma.py": 1,
+    "src/gw/downfold.py": 1,
+    "src/gw/mpa/sigma.py": 1,
+    "src/gw/plane_wave_screening.py": 2,
+    "src/gw/ppm_accumulators.py": 1,
+    "src/gw/ppm_tau_kernel.py": 1,
+    "src/gw/subtile_stream.py": 4,
+    "src/gw/tangential_directions.py": 3,
+    "src/gw/tangential_gates.py": 1,
+    "src/gw/tangential_head.py": 6,
+    "src/gw/tangential_pencil.py": 1,
+    "src/isdf/galerkin.py": 1,
+    "src/isdf/zeta_mubatch.py": 2,
+}
+
 
 def _repo_sources(root: Path = ROOT) -> list[Path]:
     """List tracked Python sources under ``src/`` and ``services/*/src`` via git."""
@@ -599,6 +627,194 @@ def test_no_high_arity_jnp_einsum():
     )
 
 
+# ---------------------------------------------------------------------------
+# Rule 6 (Wave 27C R2): No immediately-invoked un-jitted shard_map(...)
+# ---------------------------------------------------------------------------
+
+_SHARD_MAP_NAMES = frozenset({
+    "shard_map",
+    "jax.shard_map",
+    "_shard_map_fn",
+    "jax.experimental.shard_map.shard_map",
+})
+
+
+def _is_jit_or_cuda_lhs_decorator(dec: ast.expr) -> bool:
+    if _is_jit_decorator(dec):
+        return True
+    u = ast.unparse(dec)
+    if "cuda_lhs_jit" in u:
+        return True
+    # Match local jit aliases such as ``@_mom_jit`` or ``@partial(_mom_jit, ...)``.
+    if isinstance(dec, ast.Name) and dec.id.endswith("_jit"):
+        return True
+    if isinstance(dec, ast.Call):
+        fn_u = ast.unparse(dec.func)
+        if fn_u.endswith("_jit"):
+            return True
+        if fn_u in ("partial", "functools.partial") and dec.args:
+            a0 = ast.unparse(dec.args[0])
+            if a0.endswith("_jit") or "cuda_lhs_jit" in a0:
+                return True
+    return False
+
+
+def _iter_scope_stmts(stmts: list[ast.stmt]):
+    """Yield statements in the current function/module scope, descending into compound blocks
+    (if/for/while/with/try) without descending into nested FunctionDef/ClassDef bodies."""
+    for s in stmts:
+        yield s
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        for attr in ("body", "orelse", "finalbody"):
+            sub = getattr(s, attr, None)
+            if isinstance(sub, list):
+                yield from _iter_scope_stmts(sub)
+        handlers = getattr(s, "handlers", None)
+        if isinstance(handlers, list):
+            for h in handlers:
+                yield from _iter_scope_stmts(h.body)
+
+
+def _walk_without_nested_defs(node: ast.AST):
+    """Yield AST nodes inside ``node`` excluding nested FunctionDef/ClassDef subtrees."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield child
+        yield from _walk_without_nested_defs(child)
+
+
+def _collect_scope_jitted_helpers(stmts: list[ast.stmt]) -> set[str]:
+    """Local function names wrapped by ``jax.jit(f)`` / ``cuda_lhs_jit(f)`` or only called inside jitted siblings."""
+    scope_stmts = list(_iter_scope_stmts(stmts))
+    local_defs = {
+        s.name: s for s in scope_stmts
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    if not local_defs:
+        return set()
+    jitted: set[str] = set()
+    for name, fn in local_defs.items():
+        if any(_is_jit_or_cuda_lhs_decorator(d) for d in fn.decorator_list):
+            jitted.add(name)
+    # Functions passed directly as first arg to jax.jit(f) / cuda_lhs_jit(f) / _fused_jit(f)
+    for s in scope_stmts:
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for sub in _walk_without_nested_defs(s):
+            if isinstance(sub, ast.Call) and sub.args:
+                fn_u = ast.unparse(sub.func)
+                if _is_jit_call(sub) or "cuda_lhs_jit" in fn_u or fn_u.endswith("_jit"):
+                    a0 = sub.args[0]
+                    if isinstance(a0, ast.Name) and a0.id in local_defs:
+                        jitted.add(a0.id)
+    # Local helpers called ONLY from inside already-jitted siblings (never directly outside jit)
+    eager_called: set[str] = set()
+    jit_called: set[str] = set()
+    for s in scope_stmts:
+        if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            target_set = jit_called if s.name in jitted else eager_called
+            for sub in ast.walk(s):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in local_defs:
+                    target_set.add(sub.func.id)
+        else:
+            for sub in _walk_without_nested_defs(s):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in local_defs:
+                    eager_called.add(sub.func.id)
+    # Fixed-point propagation through jitted helpers
+    changed = True
+    while changed:
+        changed = False
+        for name in list(local_defs):
+            if name not in jitted and name in jit_called and name not in eager_called:
+                jitted.add(name)
+                changed = True
+                for sub in ast.walk(local_defs[name]):
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in local_defs:
+                        jit_called.add(sub.func.id)
+    return jitted
+
+
+def scan_unjitted_shard_map_calls(source: str, relpath: str) -> list[tuple[int, str, str]]:
+    """Flag immediately-invoked ``shard_map(...)(...)`` outside ``@jax.jit`` / ``@cuda_lhs_jit``."""
+    tree = ast.parse(source, filename=relpath)
+    lines = source.splitlines()
+    hits: list[tuple[int, str, str]] = []
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.fn_stack: list[str] = []
+            self.jit_depth = 0
+            self.scope_jitted_stack: list[set[str]] = [_collect_scope_jitted_helpers(tree.body)]
+
+        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            is_j = (
+                any(_is_jit_or_cuda_lhs_decorator(d) for d in node.decorator_list)
+                or node.name in self.scope_jitted_stack[-1]
+            )
+            self.fn_stack.append(node.name)
+            self.scope_jitted_stack.append(_collect_scope_jitted_helpers(node.body))
+            if is_j:
+                self.jit_depth += 1
+            for stmt in node.body:
+                self.visit(stmt)
+            if is_j:
+                self.jit_depth -= 1
+            self.scope_jitted_stack.pop()
+            self.fn_stack.pop()
+
+        visit_FunctionDef = _visit_fn
+        visit_AsyncFunctionDef = _visit_fn
+
+        def visit_Call(self, node: ast.Call) -> None:
+            fn_u = ast.unparse(node.func)
+            if _is_jit_call(node) or fn_u.endswith("cuda_lhs_jit"):
+                self.jit_depth += 1
+                for arg in node.args:
+                    self.visit(arg)
+                for kw in node.keywords:
+                    self.visit(kw.value)
+                self.jit_depth -= 1
+                return
+            if self.jit_depth == 0 and isinstance(node.func, ast.Call):
+                inner_u = ast.unparse(node.func.func)
+                if inner_u in _SHARD_MAP_NAMES:
+                    chain = ">".join(self.fn_stack) or "<module>"
+                    hits.append((node.lineno, chain, lines[node.lineno - 1].strip()))
+            self.generic_visit(node)
+
+    _Visitor().visit(tree)
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def test_no_immediately_invoked_unjitted_shard_map():
+    """Zero new immediately-invoked un-jitted shard_map(...)(...) calls outside @jit."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        if "shard_map" not in text:
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        hits = scan_unjitted_shard_map_calls(text, rel)
+        budget = _LEGACY_UNJITTED_SHARD_MAP_RATCHET.get(rel, 0)
+        if len(hits) > budget:
+            detail = "; ".join(f"L{ln} ({ch}): {s}" for ln, ch, s in hits)
+            violations.append(f"{rel} ({len(hits)} site(s), budget {budget}): {detail}")
+
+    assert not violations, (
+        "GATE compile-no-unjitted-shard-map: got immediately-invoked un-jitted shard_map(...)(...) ["
+        + " | ".join(violations) + "]; "
+        "want every shard_map wrapped in @jax.jit / @cuda_lhs_jit or cached jax.jit(shard_map(...)); "
+        "why eager shard_map(...)(...) re-traces and recompiles on every invocation; "
+        "fix wrap shard_map in a cached jax.jit program or enclose inside @jax.jit."
+    )
+
+
 # ===========================================================================
 # Negative & positive control self-tests (prove every rule actually fires)
 # ===========================================================================
@@ -709,6 +925,26 @@ def test_control_high_arity_einsum():
     )
     hits = scan_high_arity_einsum(bad, "src/gw/bad_einsum.py")
     assert [ln for ln, _ in hits] == [4], hits
+
+
+def test_control_unjitted_shard_map():
+    bad = (
+        "import jax\n"
+        "from jax import shard_map\n"
+        "def eager_bad(x, mesh):\n"
+        "    return shard_map(lambda a: a, mesh=mesh, in_specs=None, out_specs=None)(x)\n"
+        "@jax.jit\n"
+        "def jitted_ok(x, mesh):\n"
+        "    return shard_map(lambda a: a, mesh=mesh, in_specs=None, out_specs=None)(x)\n"
+        "@cuda_lhs_jit\n"
+        "def cuda_ok(x, mesh):\n"
+        "    return shard_map(lambda a: a, mesh=mesh, in_specs=None, out_specs=None)(x)\n"
+        "def cached_ok(x, mesh):\n"
+        "    fn = jax.jit(shard_map(lambda a: a, mesh=mesh, in_specs=None, out_specs=None))\n"
+        "    return fn(x)\n"
+    )
+    hits = scan_unjitted_shard_map_calls(bad, "src/gw/bad_sm.py")
+    assert [ln for ln, _, _ in hits] == [4], hits
 
 
 # ===========================================================================

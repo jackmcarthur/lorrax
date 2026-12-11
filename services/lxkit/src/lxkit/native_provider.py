@@ -45,6 +45,7 @@ PINNED PROPERTY: stdlib only.  This module is safe before JAX or MPI startup.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -180,16 +181,65 @@ def _read_disk_sha_file(path: Path) -> dict[str, str]:
         return {}
 
 
-def _ensure_disk_sha_loaded() -> None:
+@contextlib.contextmanager
+def _disk_sha_flock(cache_path: Path | None):
+    """Hold node-local exclusive ``fcntl.flock`` on ``native_sha256_v1.lock``."""
+    if cache_path is None:
+        yield False
+        return
+    lock_fh = None
+    try:
+        import fcntl
+        lock_path = cache_path.with_suffix(".lock")
+        lock_fh = open(lock_path, "a", encoding="utf-8")
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        lock_fh.close()
+
+
+def _ensure_disk_sha_loaded(*, force_reload: bool = False) -> None:
     global _DISK_SHA_LOADED
-    if _DISK_SHA_LOADED:
+    if _DISK_SHA_LOADED and not force_reload:
         return
     cache_path = _disk_sha_cache_path()
     data = _read_disk_sha_file(cache_path) if cache_path is not None else {}
     with _SHA_LOCK:
-        if not _DISK_SHA_LOADED:
+        if force_reload or not _DISK_SHA_LOADED:
             _DISK_SHA_CACHE.update(data)
             _DISK_SHA_LOADED = True
+
+
+def _write_disk_sha_locked(cache_path: Path, updates: Mapping[str, str]) -> None:
+    """Merge ``updates`` into ``cache_path`` atomically (caller holds ``_disk_sha_flock``)."""
+    if not updates:
+        return
+    merged = _read_disk_sha_file(cache_path)
+    merged.update(updates)
+    if len(merged) > _DISK_SHA_MAX_ENTRIES:
+        items = list(merged.items())[-_DISK_SHA_MAX_ENTRIES:]
+        merged = dict(items)
+    tmp = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        tmp.write_text(
+            json.dumps({"schema": 1, "entries": merged}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(tmp, cache_path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _flush_disk_sha_entries(updates: Mapping[str, str]) -> None:
@@ -198,30 +248,9 @@ def _flush_disk_sha_entries(updates: Mapping[str, str]) -> None:
     cache_path = _disk_sha_cache_path()
     if cache_path is None:
         return
-    try:
-        import fcntl
-        lock_path = cache_path.with_suffix(".lock")
-        with open(lock_path, "a", encoding="utf-8") as lock_fh:
-            fcntl.flock(lock_fh, fcntl.LOCK_EX)
-            merged = _read_disk_sha_file(cache_path)
-            merged.update(updates)
-            if len(merged) > _DISK_SHA_MAX_ENTRIES:
-                items = list(merged.items())[-_DISK_SHA_MAX_ENTRIES:]
-                merged = dict(items)
-            tmp = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-            try:
-                tmp.write_text(
-                    json.dumps({"schema": 1, "entries": merged}, separators=(",", ":")),
-                    encoding="utf-8",
-                )
-                os.replace(tmp, cache_path)
-            except OSError:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-    except (ImportError, OSError):
-        pass
+    with _disk_sha_flock(cache_path) as locked:
+        if locked:
+            _write_disk_sha_locked(cache_path, updates)
 
 
 def _digest_file(path: Path) -> str:
@@ -252,6 +281,24 @@ def _sha256(path: Path, *, _persist: bool = True) -> str:
                 if dhit is not None:
                     _SHA256_CACHE[sig] = dhit
                     return dhit
+            # On a fresh node, serialize large-file misses under node-local flock
+            # so peer ranks immediately read the warm JSON entry written by rank 0.
+            cache_path = _disk_sha_cache_path()
+            with _disk_sha_flock(cache_path) as locked:
+                if locked and cache_path is not None:
+                    _ensure_disk_sha_loaded(force_reload=True)
+                    with _SHA_LOCK:
+                        dhit = _DISK_SHA_CACHE.get(skey)
+                        if dhit is not None:
+                            _SHA256_CACHE[sig] = dhit
+                            return dhit
+                digest = _digest_file(path)
+                with _SHA_LOCK:
+                    _SHA256_CACHE[sig] = digest
+                    _DISK_SHA_CACHE[skey] = digest
+                if _persist and locked and cache_path is not None:
+                    _write_disk_sha_locked(cache_path, {skey: digest})
+                return digest
     digest = _digest_file(path)
     if sig is not None:
         with _SHA_LOCK:
@@ -263,19 +310,11 @@ def _sha256(path: Path, *, _persist: bool = True) -> str:
     return digest
 
 
-def _prefetch_sha256(paths: Sequence[Path]) -> None:
-    """Parallel-hash >= 2 uncached large (>= 1 MiB) files across up to 4 threads."""
-    _ensure_disk_sha_loaded()
+def _collect_sha_misses(
+    candidates: Sequence[tuple[Path, tuple[str, int, int, int, int, int]]],
+) -> list[tuple[Path, tuple[str, int, int, int, int, int]]]:
     misses: list[tuple[Path, tuple[str, int, int, int, int, int]]] = []
-    seen: set[str] = set()
-    for p in paths:
-        try:
-            sig = _stat_sig(p)
-        except OSError:
-            continue
-        if sig is None or sig[3] < _DISK_SHA_MIN_BYTES or sig[0] in seen:
-            continue
-        seen.add(sig[0])
+    for p, sig in candidates:
         skey = _sig_key(sig)
         with _SHA_LOCK:
             if sig in _SHA256_CACHE:
@@ -285,29 +324,80 @@ def _prefetch_sha256(paths: Sequence[Path]) -> None:
                 _SHA256_CACHE[sig] = dhit
                 continue
         misses.append((p, sig))
-    if len(misses) < 2:
-        return
-    import concurrent.futures
+    return misses
 
-    def _work(item: tuple[Path, tuple[str, int, int, int, int, int]]):
-        p, sig = item
+
+def _prefetch_sha256(paths: Sequence[Path]) -> None:
+    """Hash uncached large (>= 1 MiB) files once per node under node-local flock.
+
+    Holds ``fcntl.flock`` on ``/tmp/lorrax-<uid>/native_sha256_v1.lock`` across
+    reload + miss hashing + atomic flush so on fresh nodes local rank 0 hashes
+    once (up to 4 threads) and local ranks 1..3 immediately read the warm JSON
+    cache without issuing concurrent CFS/DVS SHA-256 storms.
+    """
+    candidates: list[tuple[Path, tuple[str, int, int, int, int, int]]] = []
+    seen: set[str] = set()
+    for p in paths:
         try:
-            return sig, _digest_file(p)
+            sig = _stat_sig(p)
         except OSError:
-            return sig, None
+            continue
+        if sig is None or sig[3] < _DISK_SHA_MIN_BYTES or sig[0] in seen:
+            continue
+        seen.add(sig[0])
+        candidates.append((p, sig))
+    if not candidates:
+        return
 
-    updates: dict[str, str] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(misses))) as pool:
-        for sig, digest in pool.map(_work, misses):
-            if digest is None:
-                continue
-            skey = _sig_key(sig)
-            with _SHA_LOCK:
-                _SHA256_CACHE[sig] = digest
-                _DISK_SHA_CACHE[skey] = digest
-            updates[skey] = digest
-    if updates:
-        _flush_disk_sha_entries(updates)
+    # Fast path when disk cache is already loaded and every candidate hits.
+    _ensure_disk_sha_loaded()
+    misses = _collect_sha_misses(candidates)
+    if not misses:
+        return
+
+    cache_path = _disk_sha_cache_path()
+    with _disk_sha_flock(cache_path) as locked:
+        if locked and cache_path is not None:
+            _ensure_disk_sha_loaded(force_reload=True)
+            misses = _collect_sha_misses(candidates)
+            if not misses:
+                return
+        if len(misses) < 2:
+            if len(misses) == 1:
+                p, sig = misses[0]
+                try:
+                    digest = _digest_file(p)
+                except OSError:
+                    return
+                skey = _sig_key(sig)
+                with _SHA_LOCK:
+                    _SHA256_CACHE[sig] = digest
+                    _DISK_SHA_CACHE[skey] = digest
+                if locked and cache_path is not None:
+                    _write_disk_sha_locked(cache_path, {skey: digest})
+            return
+
+        import concurrent.futures
+
+        def _work(item: tuple[Path, tuple[str, int, int, int, int, int]]):
+            p, sig = item
+            try:
+                return sig, _digest_file(p)
+            except OSError:
+                return sig, None
+
+        updates: dict[str, str] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(misses))) as pool:
+            for sig, digest in pool.map(_work, misses):
+                if digest is None:
+                    continue
+                skey = _sig_key(sig)
+                with _SHA_LOCK:
+                    _SHA256_CACHE[sig] = digest
+                    _DISK_SHA_CACHE[skey] = digest
+                updates[skey] = digest
+        if updates and locked and cache_path is not None:
+            _write_disk_sha_locked(cache_path, updates)
 
 
 def _canonical_manifest_id(doc: Mapping[str, object]) -> str:

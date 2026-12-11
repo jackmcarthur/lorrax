@@ -103,6 +103,21 @@ class ParentW:
 _W_TABLES = {}
 
 
+def clear_sector_w_tables() -> int:
+    """Release cached sector-sigma W unfold tables (including any retained arrays)."""
+    n = len(_W_TABLES)
+    if n:
+        seen: set[int] = set()
+        for entry in list(_W_TABLES.values()):
+            for leaf in jax.tree.leaves(entry):
+                if isinstance(leaf, jax.Array) and id(leaf) not in seen:
+                    seen.add(id(leaf))
+                    if not leaf.is_deleted():
+                        leaf.delete()
+    _W_TABLES.clear()
+    return n
+
+
 def _w_tables(headers, bases, syms, mesh_xy):
     """The W q-plan of an endpoint class: ``(plan, particle tables, hole tables)``, cached by content.
 

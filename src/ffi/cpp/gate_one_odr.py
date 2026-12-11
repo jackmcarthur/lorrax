@@ -67,83 +67,88 @@ def check(name, ok, detail=""):
         FAILS.append(name)
 
 
-# x64 and JAX_PLATFORMS come from the runtime owner, before jax is imported
-# (release 2026-09-24: without the module's JAX lines this gate's SlabIO
-# int64 handle canonicalized to int32).
-from runtime import set_default_env                          # noqa: E402
-set_default_env()
-import jax                                                    # noqa: E402
-from jax.sharding import Mesh, PartitionSpec as P             # noqa: E402
-import h5py                                                   # noqa: E402
+def main() -> int:
+    FAILS.clear()
+    # x64 and JAX_PLATFORMS come from the runtime owner, before jax is imported
+    # (release 2026-09-24: without the module's JAX lines this gate's SlabIO
+    # int64 handle canonicalized to int32).
+    from runtime import set_default_env
+    set_default_env()
+    import jax
+    from jax.sharding import Mesh
 
-backend = jax.default_backend()
-check("the process is CUDA-capable", backend in ("gpu", "cuda"),
-      f"jax.default_backend()={backend!r}")
+    backend = jax.default_backend()
+    check("the process is CUDA-capable", backend in ("gpu", "cuda"),
+          f"jax.default_backend()={backend!r}")
 
-from ffi.common import ffi_loader                             # noqa: E402
-from file_io.slab_io import SlabIO                            # noqa: E402
-from file_io.commit_state import open_h5_settled              # noqa: E402
+    from ffi.common import ffi_loader
+    from file_io.slab_io import SlabIO
+    from file_io.commit_state import open_h5_settled
 
-# Touching the cpu library is what triggers the pre-open of the CUDA one.
-ffi_loader.get_lib("cpu")
-order = ffi_loader.loaded_platforms_in_order()
-check("both platform libraries are open, CUDA first", order == ["CUDA", "cpu"],
-      f"loaded_platforms_in_order()={order}")
-for plat in order:
-    print(f"PROBE: info  {plat} <- {ffi_loader.loaded_lib_path(plat)}",
+    # Touching the cpu library is what triggers the pre-open of the CUDA one.
+    ffi_loader.get_lib("cpu")
+    order = ffi_loader.loaded_platforms_in_order()
+    check("both platform libraries are open, CUDA first", order == ["CUDA", "cpu"],
+          f"loaded_platforms_in_order()={order}")
+    for plat in order:
+        print(f"PROBE: info  {plat} <- {ffi_loader.loaded_lib_path(plat)}",
+              flush=True)
+
+    # The host leg's C ABI carries the `_host` suffix; the loader binds it under
+    # the plain name.  Both must be true or the rename silently did nothing.
+    host = ffi_loader.get_lib("cpu")
+    cuda = ffi_loader.get_lib("CUDA")
+    check("host lib exports the leg-suffixed C ABI",
+          hasattr(host, "lrx_phdf5_open_host"))
+    check("CUDA lib does NOT export the host-suffixed C ABI",
+          not hasattr(cuda, "lrx_phdf5_open_host"))
+
+    cpu_devs = jax.devices("cpu")
+    check("cpu devices are available in this process", len(cpu_devs) >= 1,
+          f"{len(cpu_devs)} cpu device(s)")
+    mesh = Mesh(np.asarray(cpu_devs[:1]).reshape(1, 1), axis_names=("x", "y"))
+
+    path = os.path.join(os.environ.get("PROBE_DIR", "."), "gate_one_odr.h5")
+    if os.path.exists(path):
+        os.remove(path)
+
+    truth = (np.arange(6 * 8, dtype=np.float64).reshape(6, 8) * 0.25 + 0.19)
+
+    # WRITE through the host library (PhdfWriteHostFfi), CPU mesh.
+    with SlabIO(path, mode="w", mesh=mesh) as io:
+        io.create_dataset("payload", shape=truth.shape, dtype=truth.dtype)
+        io.write_slab("payload", jax.numpy.asarray(truth), offset=(0, 0))
+    check("the file was created", os.path.exists(path))
+
+    with open_h5_settled(path, "r") as f:
+        on_disk = np.asarray(f["payload"])
+    check("host WRITE landed the right bytes",
+          np.allclose(on_disk, truth),
+          f"max|d|={np.max(np.abs(on_disk - truth)):.3e}")
+
+    # READ back through the host library (PhdfReadHostFfi), CPU mesh.  This is
+    # the handler that reads PhdfCtx's fields; a cross-layout ctx shows up as
+    # garbage `offset_base` / `ctx_handle is null` / an abort.
+    with SlabIO(path, mode="r", mesh=mesh) as io:
+        got = np.asarray(io.read_slab("payload", as_numpy=True))
+    check("host READ returned the right bytes",
+          got.shape == truth.shape and np.allclose(got, truth),
+          f"shape={got.shape} max|d|={np.max(np.abs(got - truth)):.3e}"
+          if got.shape == truth.shape else f"shape={got.shape}")
+
+    # A partial slab, so the offset/valid_shape path (the one whose garbage
+    # `offset_base=[0,0,0,4596944070643295330]` is L1's signature) is exercised.
+    with SlabIO(path, mode="r", mesh=mesh) as io:
+        sub = np.asarray(io.read_slab("payload", shape=(3, 4), offset=(2, 3),
+                                      as_numpy=True))
+    check("host READ of an OFFSET slab returned the right bytes",
+          sub.shape == (3, 4) and np.allclose(sub, truth[2:5, 3:7]),
+          f"shape={sub.shape}")
+
+    print(f"PROBE: {'ALL PASS' if not FAILS else 'FAILURES: ' + ','.join(FAILS)}",
           flush=True)
+    return 1 if FAILS else 0
 
-# The host leg's C ABI carries the `_host` suffix; the loader binds it under
-# the plain name.  Both must be true or the rename silently did nothing.
-host = ffi_loader.get_lib("cpu")
-cuda = ffi_loader.get_lib("CUDA")
-check("host lib exports the leg-suffixed C ABI",
-      hasattr(host, "lrx_phdf5_open_host"))
-check("CUDA lib does NOT export the host-suffixed C ABI",
-      not hasattr(cuda, "lrx_phdf5_open_host"))
 
-cpu_devs = jax.devices("cpu")
-check("cpu devices are available in this process", len(cpu_devs) >= 1,
-      f"{len(cpu_devs)} cpu device(s)")
-mesh = Mesh(np.asarray(cpu_devs[:1]).reshape(1, 1), axis_names=("x", "y"))
-
-path = os.path.join(os.environ.get("PROBE_DIR", "."), "gate_one_odr.h5")
-if os.path.exists(path):
-    os.remove(path)
-
-truth = (np.arange(6 * 8, dtype=np.float64).reshape(6, 8) * 0.25 + 0.19)
-
-# WRITE through the host library (PhdfWriteHostFfi), CPU mesh.
-with SlabIO(path, mode="w", mesh=mesh) as io:
-    io.create_dataset("payload", shape=truth.shape, dtype=truth.dtype)
-    io.write_slab("payload", jax.numpy.asarray(truth), offset=(0, 0))
-check("the file was created", os.path.exists(path))
-
-with open_h5_settled(path, "r") as f:
-    on_disk = np.asarray(f["payload"])
-check("host WRITE landed the right bytes",
-      np.allclose(on_disk, truth),
-      f"max|d|={np.max(np.abs(on_disk - truth)):.3e}")
-
-# READ back through the host library (PhdfReadHostFfi), CPU mesh.  This is
-# the handler that reads PhdfCtx's fields; a cross-layout ctx shows up as
-# garbage `offset_base` / `ctx_handle is null` / an abort.
-with SlabIO(path, mode="r", mesh=mesh) as io:
-    got = np.asarray(io.read_slab("payload", as_numpy=True))
-check("host READ returned the right bytes",
-      got.shape == truth.shape and np.allclose(got, truth),
-      f"shape={got.shape} max|d|={np.max(np.abs(got - truth)):.3e}"
-      if got.shape == truth.shape else f"shape={got.shape}")
-
-# A partial slab, so the offset/valid_shape path (the one whose garbage
-# `offset_base=[0,0,0,4596944070643295330]` is L1's signature) is exercised.
-with SlabIO(path, mode="r", mesh=mesh) as io:
-    sub = np.asarray(io.read_slab("payload", shape=(3, 4), offset=(2, 3),
-                                  as_numpy=True))
-check("host READ of an OFFSET slab returned the right bytes",
-      sub.shape == (3, 4) and np.allclose(sub, truth[2:5, 3:7]),
-      f"shape={sub.shape}")
-
-print(f"PROBE: {'ALL PASS' if not FAILS else 'FAILURES: ' + ','.join(FAILS)}",
-      flush=True)
-sys.exit(1 if FAILS else 0)
+if __name__ == "__main__":
+    raise SystemExit(main())

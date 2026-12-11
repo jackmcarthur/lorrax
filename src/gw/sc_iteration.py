@@ -1689,8 +1689,8 @@ def _place(x, mesh: Mesh, spec: P | None = None) -> jax.Array:
     """
     nd = int(np.ndim(x))
     sh = NamedSharding(mesh, P(*([None] * nd)) if spec is None else spec)
-    if isinstance(x, jax.Array):
-        return jax.device_put(x, sh)
+    if isinstance(x, jax.Array) and getattr(x, "sharding", None) == sh:
+        return x
     return device_put_process_local(x, sh)
 
 
@@ -2004,7 +2004,11 @@ def _hartree_density_embed_kernel(mesh_xy: Mesh, nb_full: int):
     """
     from .wavefunction_bundle import _face_embed_active_U
 
-    @jax.jit(out_shardings=NamedSharding(mesh_xy, P(None, 'x', 'y')))
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    can_xy = (int(nb_full) % px == 0 and int(nb_full) % py == 0)
+    out_sh = NamedSharding(mesh_xy, P(None, 'x', 'y') if can_xy else P(None, None, None))
+
+    @jax.jit(out_shardings=out_sh)
     def kernel(active):
         return _face_embed_active_U(
             active, nb_full=nb_full, a_lo=0, mesh_xy=mesh_xy)

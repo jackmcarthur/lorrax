@@ -39,7 +39,8 @@ __all__ = [
     "KDFT_KCONV_KLEAD_TARGET", "KDFT_KFFT_KLEAD_TARGET", "kdft_refusal", "rocm_klead_target",
     "KDFT_KCONV_KMINOR_TARGET", "KDFT_KFFT_KMINOR_TARGET", "kdft_kminor_refusal",
     "kminor_workspace_bytes",
-    "kconv_backend", "require_kconv", "mathdx_root", "cubin_cache_dir", "conv_kpair_scale",
+    "kconv_backend", "require_kconv", "has_valid_kconv_ready_stamp", "wait_nvrtc_headers_cufftdx",
+    "mathdx_root", "cubin_cache_dir", "conv_kpair_scale",
     "make_fused_conv_kpair", "make_fused_conv_kparent", "make_fused_conv_kplane",
     "KCONV_PLANE_TARGET",
     "KConvStored", "make_kconv_klead", "make_kconv_klead_unfold", "KCONV_KLEAD_UNFOLD_TARGET", "klead_unfold_kf",
@@ -1309,12 +1310,51 @@ def _write_kconv_ready_stamp(cubin_dir: str, payload: dict | None) -> None:
             pass
 
 
+def wait_nvrtc_headers_cufftdx(staged: str, *, timeout_s: float = 15.0) -> bool:
+    """Wait on the cold-cache path for Phase-1 cuFFTDx headers in ``staged`` (bounded by ``timeout_s``)."""
+    import os
+    import time
+
+    if not staged:
+        return False
+    done_cufftdx = os.path.join(staged, ".complete_cufftdx")
+    done_all = os.path.join(staged, ".complete")
+    if os.path.exists(done_all) or os.path.exists(done_cufftdx):
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while not (os.path.exists(done_all) or os.path.exists(done_cufftdx)):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+    return True
+
+
+def has_valid_kconv_ready_stamp(mesh: Mesh) -> bool:
+    """Return True iff the content-keyed mathdx readiness stamp is already valid on disk."""
+    try:
+        dev = _local_mesh_dev(mesh)
+        cubin_dir = cubin_cache_dir()
+        stamp_payload = _kconv_ready_stamp_payload(dev)
+        return _has_valid_kconv_ready_stamp(cubin_dir, stamp_payload)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _probe_kconv_compile(mesh: Mesh) -> None:
-    """Compile/run one 2x1x1 mathdx kernel at startup, skipped when the content-keyed readiness stamp matches."""
+    """Compile/run one 2x1x1 mathdx probe at startup on rank 0 only, skipped on valid readiness stamp.
+
+    On a cold cache (stamp miss) at ``P > 1``, only process rank 0 runs
+    ``probe_toolchain()`` and writes ``.kconv_probe_ready_*.json`` atomically;
+    peer ranks skip concurrent NVRTC compiles over CFS/DVS and receive the
+    pass/fail verdict from rank 0 through ``_demote_if_any_failed``'s
+    control-store collective.
+    """
     dev = _local_mesh_dev(mesh)
     cubin_dir = cubin_cache_dir()
     stamp_payload = _kconv_ready_stamp_payload(dev)
     if _has_valid_kconv_ready_stamp(cubin_dir, stamp_payload):
+        return
+    if int(jax.process_count()) > 1 and int(jax.process_index()) != 0:
         return
     try:
         with jax.default_device(dev):

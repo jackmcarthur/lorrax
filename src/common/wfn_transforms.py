@@ -50,6 +50,7 @@ __all__ = [
     "iter_psi_rchunk_bandwise",
     "load_centroids_band_chunked",
     "load_psi_gflat_padded",
+    "clear_gindex_dev_cache",
 ]
 
 
@@ -137,6 +138,22 @@ _GINDEX_DEV_CACHE: dict = {}
 # hold a strong reference to the numpy array — that would keep a
 # 0.16 GB host table alive past its loader.
 _GINDEX_DEV_BY_ID: dict = {}
+
+
+def clear_gindex_dev_cache() -> int:
+    """Release all cached device-resident ``g_index`` buffers to free GPU HBM."""
+    n = len(_GINDEX_DEV_CACHE)
+    if n or _GINDEX_DEV_BY_ID:
+        seen: set[int] = set()
+        for entry in (*_GINDEX_DEV_CACHE.values(), *_GINDEX_DEV_BY_ID.values()):
+            for leaf in jax.tree.leaves(entry):
+                if isinstance(leaf, jax.Array) and id(leaf) not in seen:
+                    seen.add(id(leaf))
+                    if not leaf.is_deleted():
+                        leaf.delete()
+    _GINDEX_DEV_CACHE.clear()
+    _GINDEX_DEV_BY_ID.clear()
+    return n
 
 
 def _cached_gindex_dev(g_arr) -> "jax.Array":
@@ -2267,7 +2284,9 @@ def load_psi_gflat_padded(
     """One capped + zero-padded ψ(G-flat) load — THE shared load dance; see docs/architecture/zeta_fit_face_psi_cct.md."""
     b_lo, b_hi = int(bands[0]), int(bands[1])
     nb_total = b_hi - b_lo
-    target = max(nb_total, int(pad_to)) if pad_to is not None else nb_total
+    divisor = spec_divisor(mesh_xy, sharding, axis=1)
+    raw_target = max(nb_total, int(pad_to)) if pad_to is not None else nb_total
+    target = -(-raw_target // divisor) * divisor if divisor > 1 else raw_target
     file_nbands = int(loader.nbands)
     b_hi_in_file = min(b_hi, file_nbands)
     if b_lo >= b_hi_in_file:
@@ -2326,7 +2345,7 @@ def prepare_rchunk_carrier(
         product_reshard = band_to_product_r_reshard(mesh_xy)
         out_r = NamedSharding(mesh_xy, product_r_spec)
     else:
-        r_pad_divisor = 1
+        r_pad_divisor = spec_divisor(mesh_xy, P(None, None, None, 'y'), axis=3)
         out_r = out_y
 
     logical_extent = r_end - r_start
@@ -2851,38 +2870,70 @@ def _centroid_face_kernels(
             lambda: _reshard_centroid_tile)
 
     nb_user_in_range = max(0, int(meta.b_id_4_user) - int(b_start))
+    div_y_band = spec_divisor(mesh, out_Y.spec, axis=1)
+    div_x_band = spec_divisor(mesh, out_X.spec, axis=2) if not cand_only else 1
+    nb_slice_y = (
+        nb_total if (div_y_band <= 1 or nb_total % div_y_band == 0)
+        else -(-nb_total // div_y_band) * div_y_band
+    )
+    nb_slice_x = (
+        nb_total if (div_x_band <= 1 or nb_total % div_x_band == 0)
+        else -(-nb_total // div_x_band) * div_x_band
+    )
+    if nb_slice_y != nb_total or nb_slice_x != nb_total:
+        _LOG.warning(
+            "_finish_faces: logical nb_total=%d is not divisible by face band "
+            "sharding divisor (Y=%d, X=%d); keeping mesh-padded band carrier "
+            "(Y=%d, X=%d) with zeroed pad rows to avoid IndivisibleError.",
+            nb_total, div_y_band, div_x_band, nb_slice_y, nb_slice_x,
+        )
+
+    def _shape_divisible_for(shape, sharding) -> bool:
+        for ax in range(len(shape)):
+            d = spec_divisor(sharding.mesh, sharding.spec, axis=ax)
+            if d > 1 and int(shape[ax]) % d != 0:
+                return False
+        return True
+
     def _finish_faces(psi_rmu_all, psi_rmuT_all, nk_result):
         # Remove fixed-shape stream/loader pad rows before returning the
-        # public logical k and band extents.
+        # public logical k and band extents (preserving mesh divisibility
+        # whenever a face shards the band axis).
         nk_result = int(nk_result)
         if int(psi_rmu_all.shape[0]) > nk_result:
             psi_rmu_all = psi_rmu_all[:nk_result]
             if not cand_only:
                 psi_rmuT_all = psi_rmuT_all[:nk_result]
-        if int(psi_rmu_all.shape[1]) > nb_total:
-            psi_rmu_all = psi_rmu_all[:, :nb_total, :, :]
-            if not cand_only:
-                psi_rmuT_all = psi_rmuT_all[:, :, :nb_total, :]
+        if int(psi_rmu_all.shape[1]) > nb_slice_y:
+            psi_rmu_all = psi_rmu_all[:, :nb_slice_y, :, :]
+        if not cand_only and int(psi_rmuT_all.shape[2]) > nb_slice_x:
+            psi_rmuT_all = psi_rmuT_all[:, :, :nb_slice_x, :]
         # A matching concrete face needs no copy; slices still reshard when needed.
         from distrib_la import ensure_sharding
-        psi_rmu_all = ensure_sharding(psi_rmu_all, out_Y)
-        if not cand_only:
+        if _shape_divisible_for(psi_rmu_all.shape, out_Y):
+            psi_rmu_all = ensure_sharding(psi_rmu_all, out_Y)
+        if not cand_only and _shape_divisible_for(psi_rmuT_all.shape, out_X):
             psi_rmuT_all = ensure_sharding(psi_rmuT_all, out_X)
 
-        # Zero user-band-pad rows (unchanged contract).
-        if nb_user_in_range < nb_total:
+        # Zero user-band-pad rows and any retained mesh-pad rows past nb_total.
+        zero_lo = min(nb_user_in_range, nb_total)
+        nb_cur_y = int(psi_rmu_all.shape[1])
+        if zero_lo < nb_cur_y:
             zero_y = jnp.zeros_like(
-                psi_rmu_all[:, nb_user_in_range:nb_total, :, :])
+                psi_rmu_all[:, zero_lo:nb_cur_y, :, :])
             psi_rmu_all = psi_rmu_all.at[
-                :, nb_user_in_range:nb_total, :, :].set(zero_y)
-            if not cand_only:
+                :, zero_lo:nb_cur_y, :, :].set(zero_y)
+        if not cand_only:
+            nb_cur_x = int(psi_rmuT_all.shape[2])
+            if zero_lo < nb_cur_x:
                 zero_x = jnp.zeros_like(
-                    psi_rmuT_all[:, :, nb_user_in_range:nb_total, :])
+                    psi_rmuT_all[:, :, zero_lo:nb_cur_x, :])
                 psi_rmuT_all = psi_rmuT_all.at[
-                    :, :, nb_user_in_range:nb_total, :].set(zero_x)
+                    :, :, zero_lo:nb_cur_x, :].set(zero_x)
         return psi_rmu_all, psi_rmuT_all
     _finish_faces = _cached_jit('centroid_finish_body',
-        (nb_total, nb_user_in_range, out_Y, out_X), lambda: _finish_faces)
+        (nb_total, nb_slice_y, nb_slice_x, nb_user_in_range, out_Y, out_X),
+        lambda: _finish_faces)
     return _reshard_centroid_tile, _finish_faces
 
 

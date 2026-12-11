@@ -21,12 +21,6 @@ from __future__ import annotations
 from functools import lru_cache
 import numpy as np
 
-# Canonical JAX GPU/CPU bootstrap — single-sourced in runtime.bootstrap()
-# (env defaults + jax.distributed init + CPU fallback; all idempotent).
-# MUST run before this module's own `import jax`.
-from runtime import bootstrap
-bootstrap()
-
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -38,8 +32,6 @@ from .bse_preconditioner import compute_pair_amplitude
 from .bse_davidson_helpers import build_bse_exact_diagonal
 from common.units import RYD_TO_EV
 from .bse_io import make_w_densifier
-
-jax.config.update("jax_enable_x64", True)
 
 
 #: Ry -> eV, from ``common.units``.  Name kept: ``bse_w_exact`` imports
@@ -396,6 +388,7 @@ def harvest_spectral_deflation(matvec, diag_h, z, operands, seed, *,
     return (U, np.ascontiguousarray(C, dtype=np.complex128)), ritz
 
 
+@jax.jit(static_argnames=("matvec", "max_iter", "resid_relative_to", "rhs_axis"))
 def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
                       x0=None, resid_relative_to: str = "b", deflation=None,
                       rhs_axis: int | None = None):
@@ -638,6 +631,7 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
     return x, k_final
 
 
+@jax.jit(static_argnames=("matvec", "max_iter", "rhs_axis", "resid_relative_to"))
 def gmres_solve_block(matvec, b, diag_h, z, operands, max_iter, tol, *,
                       rhs_axis: int = 0, x0=None,
                       resid_relative_to: str = "b", deflation=None):

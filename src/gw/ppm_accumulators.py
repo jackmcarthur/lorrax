@@ -28,7 +28,7 @@ the same window runner with a ``(capacity, n_omega)`` coefficient
 
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, partial
 
 
 import jax
@@ -333,8 +333,65 @@ def _deferred_window_finish_local(z_mats_loc, z_diags_loc, *, px: int, py: int):
     return tuple(m_out[i] for i in range(n_mat)), tuple(d_out[j] for j in range(n_cnt))
 
 
+_SLAB_LOCAL_ACC_MAX_BYTES = 512 * 1024 * 1024
+
+
+@lru_cache(maxsize=16)
+def _slab_local_zeros_program(mesh, mat_shapes_dtypes, diag_shapes_dtypes):
+    """Allocate one zeroed rank-local deferred accumulator (zero collectives)."""
+    mat_loc_sh = NamedSharding(mesh, P(None, ("x", "y"), None, None))
+    diag_loc_sh = NamedSharding(mesh, P(None, ("x", "y"), None))
+
+    @jax.jit
+    def _zeros():
+        mats = tuple(
+            jax.lax.with_sharding_constraint(jnp.zeros(sh, dt), mat_loc_sh)
+            for sh, dt in mat_shapes_dtypes
+        )
+        diags = tuple(
+            jax.lax.with_sharding_constraint(jnp.zeros(sh, dt), diag_loc_sh)
+            for sh, dt in diag_shapes_dtypes
+        )
+        return mats, diags
+
+    return _zeros
+
+
+@lru_cache(maxsize=16)
+def _slab_local_finish_program(sharding, n_mat: int, n_cnt: int):
+    """Reduce one accumulated rank-local partial into band-sharded ``total`` via ONE collective."""
+    mesh = sharding.mesh
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    mat_loc_spec = P(None, ("x", "y"), None, None)
+    diag_loc_spec = P(None, ("x", "y"), None)
+    loc_specs = ((mat_loc_spec,) * int(n_mat), (diag_loc_spec,) * int(n_cnt))
+    out_specs = ((P(None, None, "x", "y"),) * int(n_mat), (P(None, None, "x", "y"),) * int(n_cnt))
+    finish_window = jax.shard_map(
+        lambda zm, zd: _deferred_window_finish_local(zm, zd, px=px, py=py),
+        mesh=mesh, in_specs=loc_specs, out_specs=out_specs, check_vma=False,
+    )
+
+    def pinned(tree):
+        return jax.tree.map(lambda a: jax.lax.with_sharding_constraint(a, sharding), tree)
+
+    @partial(jax.jit, donate_argnums=(0,))
+    def _finish(total, z_mats_loc, z_diags_loc, antihermitian):
+        anti = jnp.asarray(antihermitian, dtype=jnp.bool_)
+        Z = finish_window(z_mats_loc, z_diags_loc)
+        delta = jax.lax.cond(
+            anti,
+            lambda z: pinned(_on_shell_antihermitian_delta(z, sharding)),
+            lambda z: pinned(z),
+            Z,
+        )
+        return pinned(jax.tree.map(lambda a, d: a + d, total, delta))
+
+    return _finish
+
+
 def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=False,
-                          omega_axis=None, deferred_reduce=None, lhs=None):
+                          omega_axis=None, deferred_reduce=None, lhs=None,
+                          defer_slab_finish: bool = False):
     """Cached window runner shared across ``antihermitian=False/True`` (traced 7th arg)."""
     del antihermitian
     mesh_xy = getattr(sharding, "mesh", None)
@@ -344,12 +401,14 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
     eff_lhs = False if overlap else use_lhs
     return _device_window_runner_cached(
         tau_kernel, sharding, reduce, overlap=bool(overlap),
-        omega_axis=omega_axis, deferred_reduce=deferred_reduce, lhs=eff_lhs)
+        omega_axis=omega_axis, deferred_reduce=deferred_reduce, lhs=eff_lhs,
+        defer_slab_finish=bool(defer_slab_finish))
 
 
 @lru_cache(maxsize=16)
 def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
-                                 omega_axis=None, deferred_reduce=None, lhs=False):
+                                 omega_axis=None, deferred_reduce=None, lhs=False,
+                                 defer_slab_finish: bool = False):
     """ONE executable for a whole quadrature window: loop the time nodes on device.
 
     ``pack`` is the window's on-shell coefficient pack (``alpha`` padded to
@@ -382,6 +441,7 @@ def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
     """
     grid = omega_axis is not None
     deferred = (deferred_reduce is not None) and (not grid)
+    amortized_slab = bool(defer_slab_finish) and deferred
     mesh_xy = getattr(sharding, "mesh", None)
     if overlap and _is_rocm_target(mesh_xy):
         overlap = False
@@ -410,7 +470,8 @@ def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
             n_ranks = px * py
             t_mats, t_diags = total
             n_mat, n_cnt = len(t_mats), len(t_diags)
-            n_parent = int(t_mats[0].shape[1])
+            n_parent = (int(t_mats[0].shape[1]) // n_ranks if amortized_slab
+                        else int(t_mats[0].shape[1]))
             nb = int(t_mats[0].shape[2])
             n_slot = int(t_diags[0].shape[0])
             mat_loc_spec = P(None, ("x", "y"), None, None)
@@ -477,6 +538,11 @@ def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
 
         if grid:
             return _grid_window_tail(total, nodes, anti, reduce, sharding, pinned)
+        if amortized_slab:
+            # Cross-slab amortized deferred finish: fold straight into the
+            # donated rank-local accumulator with ZERO collectives; the caller
+            # finishes once after the final (c, b) slab via <= 2 collectives.
+            return nodes(total)
         if deferred:
             z_zero = (
                 tuple(jax.lax.with_sharding_constraint(
@@ -585,6 +651,12 @@ class DeviceOmegaAccumulator:
         # block of the two band axes.
         totals = _allocate_totals(sharding, shapes)
         self._total = (totals[:len(shape[0])], totals[len(shape[0]):])
+        self._slab_amortized = False
+        self._slab_reg_acc = None
+        self._slab_anti_acc = None
+        self._slab_has_reg = False
+        self._slab_has_anti = False
+        self._slab_finish_collectives = 0
 
     @classmethod
     def grid(cls, omega_vec, *, shape, sharding, omega_axis, reduce=None):
@@ -622,12 +694,106 @@ class DeviceOmegaAccumulator:
         n_matrix = 1 if reduce is None else len(shape[0])
         self._total = (totals[0] if reduce is None else
                        (totals[:n_matrix], totals[n_matrix:]))
+        self._slab_amortized = False
+        self._slab_reg_acc = None
+        self._slab_anti_acc = None
+        self._slab_has_reg = False
+        self._slab_has_anti = False
+        self._slab_finish_collectives = 0
         return self
 
     @property
     def is_grid(self) -> bool:
         """Whether this accumulator folds onto the omega grid (:meth:`grid`)."""
         return self._omega_axis is not None
+
+    @property
+    def amortized_slab_finish_active(self) -> bool:
+        """Whether cross-slab deferred finish amortization is currently active."""
+        return bool(self._slab_amortized)
+
+    @property
+    def slab_finish_collectives(self) -> int:
+        """Number of ``ordered_psum_scatter`` collectives issued by amortized slab finishes."""
+        return int(self._slab_finish_collectives)
+
+    def local_acc_bytes(self) -> int:
+        """Per-rank bytes of one rank-local deferred accumulator (reg or anti)."""
+        if self._deferred_reduce is None or self.is_grid:
+            return 0
+        t_mats, t_diags = self._total
+        total_b = 0
+        for m in t_mats:
+            total_b += 2 * int(m.shape[1]) * int(m.shape[2]) * int(m.shape[3]) * int(m.dtype.itemsize)
+        for d in t_diags:
+            total_b += int(d.shape[0]) * int(d.shape[1]) * int(d.shape[2]) * int(d.dtype.itemsize)
+        return int(total_b)
+
+    def begin_slab_accumulation(self, *, max_bytes: int = _SLAB_LOCAL_ACC_MAX_BYTES) -> bool:
+        """Enable cross-slab amortized ``finish()`` when ``2 * local_acc_bytes <= max_bytes``.
+
+        Keeps rank-local ``(reg, anti)`` partial accumulators across all ``(c, b)``
+        slabs and all windows, reducing once after the final slab via at most 2
+        ``ordered_psum_scatter`` collectives instead of ``N_mu * N_nu * n_windows``.
+        Returns ``False`` (clean fallback to per-window finish) if grid, non-deferred,
+        or ``2 * local_acc_bytes > max_bytes``.
+        """
+        if self._deferred_reduce is None or self.is_grid:
+            return False
+        if self._slab_amortized:
+            return True
+        if 2 * self.local_acc_bytes() > int(max_bytes):
+            return False
+        mesh = self._sharding.mesh
+        n_ranks = int(mesh.shape["x"]) * int(mesh.shape["y"])
+        t_mats, t_diags = self._total
+        mat_sd = tuple(
+            ((2, n_ranks * int(m.shape[1]), int(m.shape[2]), int(m.shape[3])), m.dtype)
+            for m in t_mats
+        )
+        diag_sd = tuple(
+            ((int(d.shape[0]), n_ranks * int(d.shape[1]), int(d.shape[2])), d.dtype)
+            for d in t_diags
+        )
+        z_fn = _slab_local_zeros_program(mesh, mat_sd, diag_sd)
+        self._slab_reg_acc = z_fn()
+        self._slab_anti_acc = z_fn()
+        self._slab_has_reg = False
+        self._slab_has_anti = False
+        self._slab_amortized = True
+        return True
+
+    def abort_slab_accumulation(self) -> None:
+        """Delete rank-local slab partials and reset flags with zero collectives (exception-safe)."""
+        for acc in (self._slab_reg_acc, self._slab_anti_acc):
+            if acc is not None:
+                for leaf in jax.tree.leaves(acc):
+                    if isinstance(leaf, jax.Array) and not leaf.is_deleted():
+                        leaf.delete()
+        self._slab_reg_acc = None
+        self._slab_anti_acc = None
+        self._slab_has_reg = False
+        self._slab_has_anti = False
+        self._slab_amortized = False
+
+    def finish_slab_accumulation(self):
+        """Reduce accumulated rank-local slab partials into ``self._total`` (<= 2 collectives)."""
+        if not self._slab_amortized:
+            return self._total
+        t_mats, t_diags = self._total
+        fin = _slab_local_finish_program(self._sharding, len(t_mats), len(t_diags))
+        try:
+            if self._slab_has_reg and self._slab_reg_acc is not None:
+                f_d = device_put_process_local_cached(np.bool_(False), self._replicated)
+                self._total = fin(self._total, self._slab_reg_acc[0], self._slab_reg_acc[1], f_d)
+                self._slab_finish_collectives += 1
+            if self._slab_has_anti and self._slab_anti_acc is not None:
+                t_d = device_put_process_local_cached(np.bool_(True), self._replicated)
+                self._total = fin(self._total, self._slab_anti_acc[0], self._slab_anti_acc[1], t_d)
+                self._slab_finish_collectives += 1
+        finally:
+            self.abort_slab_accumulation()
+        return self._total
 
     def integrate_window(self, tau_kernel, tau_arguments, t, alpha, *,
                          active_count, capacity, omega_sign, prefactor,
@@ -783,14 +949,21 @@ class DeviceOmegaAccumulator:
     def run_window(self, tau_kernel, tau_arguments, t_pad, pack, n_active, active_count, *,
                    antihermitian=False, overlap=False, compile_only=False):
         """Run (or, ``compile_only``, compile) one window from its device operands."""
+        amortized = bool(self._slab_amortized)
         run = _device_window_runner(
             tau_kernel, self._sharding, None, self._reduce,
             bool(overlap) and self._gpu, self._omega_axis, self._deferred_reduce,
-            lhs=bool(getattr(tau_kernel, "_uses_face_summa", False)))
+            lhs=bool(getattr(tau_kernel, "_uses_face_summa", False)),
+            defer_slab_finish=amortized)
+        anti_flag = bool(antihermitian)
         anti_d = device_put_process_local_cached(
-            np.bool_(antihermitian), self._replicated)
+            np.bool_(False if amortized else anti_flag), self._replicated)
         coeff = pack if self.is_grid else dict(pack, omega=self._omega)
-        arguments = (self._total, tuple(tau_arguments), t_pad, coeff, n_active,
+        acc_in = (
+            (self._slab_anti_acc if anti_flag else self._slab_reg_acc)
+            if amortized else self._total
+        )
+        arguments = (acc_in, tuple(tau_arguments), t_pad, coeff, n_active,
                      active_count, anti_d)
         key = (run, jax.tree.structure(arguments),
                tuple((tuple(x.shape), str(x.dtype), getattr(x, 'format', x.sharding))
@@ -800,8 +973,19 @@ class DeviceOmegaAccumulator:
             compiled = _WINDOW_COMPILED[key] = run.lower(*arguments).compile()
         if compile_only:
             return compiled
-        self._total = compiled(*arguments)
+        out = compiled(*arguments)
+        if amortized:
+            if anti_flag:
+                self._slab_anti_acc = out
+                self._slab_has_anti = True
+            else:
+                self._slab_reg_acc = out
+                self._slab_has_reg = True
+            return out
+        self._total = out
         return self._total
 
     def finalize(self):
+        if self._slab_amortized:
+            self.finish_slab_accumulation()
         return self._total

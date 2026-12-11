@@ -45,6 +45,9 @@ __all__ = [
     "batched_distributed_potrs",
     "batched_distributed_solve_lu",
     "cholesky_handle_to_natural_L",
+    "cholesky_handle_to_relabeled_L",
+    "potrf_effective_block",
+    "potrf_relabel_block",
     "distributed_eigh",
     "context_key",
     "get_or_init_context",
@@ -1019,7 +1022,42 @@ def batched_distributed_potrs(
     return jit_potrs(L.raw, B)
 
 
-def cholesky_handle_to_natural_L(L_handle: CusolverMpBatchedLowerL) -> jax.Array:
+#: Exact mirrors of ``cusolvermp::kPotrfBlockMax/Min/ForceRelabelAbove`` in
+#: ``src/ffi/cpp/cusolvermp/mp_plan_cache.h`` so Python callers know whether
+#: ``batched_potrf_ffi.cc`` block-cyclically relabeled a square Cholesky handle.
+_POTRF_BLOCK_MAX = 256
+_POTRF_BLOCK_MIN = 32
+_POTRF_FORCE_RELABEL_ABOVE = 2048
+
+
+def potrf_relabel_block(local: int) -> int:
+    """Exact Python mirror of ``cusolvermp::relabel_block`` (``mp_plan_cache.h``)."""
+    local_i = int(local)
+    if local_i <= _POTRF_BLOCK_MAX:
+        return local_i
+    best = 1
+    for b in range(_POTRF_BLOCK_MAX, 0, -1):
+        if local_i % b == 0:
+            best = b
+            break
+    return best if (best >= _POTRF_BLOCK_MIN or local_i > _POTRF_FORCE_RELABEL_ABOVE) else local_i
+
+
+def potrf_effective_block(n: int, mb: int, nb: int, px: int, py: int) -> int:
+    """Return the effective block edge ``mb_eff`` used by ``batched_potrf_ffi.cc``."""
+    n_i, mb_i, nb_i, px_i, py_i = int(n), int(mb), int(nb), int(px), int(py)
+    if px_i == py_i and px_i > 1 and n_i % px_i == 0:
+        local = n_i // px_i
+        if mb_i == local and nb_i == local and local > _POTRF_BLOCK_MAX:
+            return potrf_relabel_block(local)
+    return mb_i
+
+
+def cholesky_handle_to_natural_L(
+    L_handle: CusolverMpBatchedLowerL,
+    *,
+    allow_pivoted: bool = False,
+) -> jax.Array:
     """Materialize the opaque Cholesky handle into a regular ``jax.Array``.
 
     The handle wraps ``L_raw_T`` sharded ``P(None, 'y', 'x')`` whose bytes
@@ -1031,20 +1069,43 @@ def cholesky_handle_to_natural_L(L_handle: CusolverMpBatchedLowerL) -> jax.Array
     cuSOLVERMp leaves untouched (it's whatever was in A's upper when A
     was donated).
 
-    Needed by consumers that want a conventional ``L`` jax.Array (e.g.
-    the symmetric W-solve path: ``W = X H⁻¹ X†`` formed via matmul).
+    When ``batched_potrf_ffi.cc`` block-cyclically relabeled a square grid
+    (``mb_eff = potrf_effective_block(...) != L_handle.mb``), the handle holds
+    ``L_rel`` satisfying ``L_rel L_rel^H = Pi A Pi^T`` rather than the natural
+    lower-triangular Cholesky factor of ``A``.  With the default
+    ``allow_pivoted=False`` this function raises ``ValueError`` rather than
+    silently returning a non-triangular or corrupted matrix; pass
+    ``allow_pivoted=True`` to extract the exact pivoted factor
+    ``F = Pi^T L_rel Pi`` (satisfying ``F F^H = A`` with zero data movement,
+    NOT lower-triangular), or call :func:`cholesky_handle_to_relabeled_L` for
+    a strictly lower-triangular ``L_rel``.
 
     Returns
     -------
     L : jax.Array
         Shape ``(Nq, N, N)``, sharded ``P(None, 'x', 'y')``; ``L[q]`` is
-        the lower-triangular Cholesky factor of the original ``A[q]``,
-        row-major, with the upper triangle zeroed.
+        the lower-triangular Cholesky factor of the original ``A[q]`` when
+        not relabeled, or the exact pivoted factor ``Pi^T L_rel Pi`` when
+        ``allow_pivoted=True``.
     """
     mesh = L_handle.mesh
+    Px = int(mesh.shape["x"])
+    Py = int(mesh.shape["y"])
     mb = L_handle.mb   # N/Px
     nb = L_handle.nb   # N/Py
-    key = ("to_natural", _mesh_key(mesh), L_handle.raw.dtype, L_handle.nbatch, mb, nb)
+    mb_eff = potrf_effective_block(L_handle.n, mb, nb, Px, Py)
+    relabeled = (mb_eff != mb)
+    if relabeled and not allow_pivoted:
+        raise ValueError(
+            f"cholesky_handle_to_natural_L: handle (n={L_handle.n}, mesh={Px}x{Py}) "
+            f"was block-cyclically relabeled by batched_potrf (mb_eff={mb_eff} != local={mb}), "
+            "so its bytes hold L_rel satisfying L_rel L_rel^H = Pi A Pi^T rather than the "
+            "natural lower-triangular Cholesky factor of A. Use batched_distributed_potrs(L_handle, B) "
+            "to solve A X = B directly, cholesky_handle_to_relabeled_L(L_handle) for a strictly "
+            "lower-triangular L_rel with explicit Pi/Pi^T permutation around triangular solves, "
+            "or pass allow_pivoted=True for the exact non-triangular factor F = Pi^T L_rel Pi (F F^H = A)."
+        )
+    key = ("to_natural", _mesh_key(mesh), L_handle.raw.dtype, L_handle.nbatch, mb, nb, mb_eff)
     jit_fn = _JIT_CACHE.get(key)
     if jit_fn is None:
         @partial(shard_map, mesh=mesh,
@@ -1053,14 +1114,75 @@ def cholesky_handle_to_natural_L(L_handle: CusolverMpBatchedLowerL) -> jax.Array
                  check_vma=False)
         def _to_natural(L_raw_T):
             L = jnp.transpose(L_raw_T, (0, 2, 1))
-            rows = jnp.arange(mb) + jax.lax.axis_index("x") * mb
-            cols = jnp.arange(nb) + jax.lax.axis_index("y") * nb
+            rx = jax.lax.axis_index("x")
+            ry = jax.lax.axis_index("y")
+            if relabeled:
+                i = jnp.arange(mb)
+                j = jnp.arange(nb)
+                rows = ((i // mb_eff) * Px + rx) * mb_eff + (i % mb_eff)
+                cols = ((j // mb_eff) * Py + ry) * mb_eff + (j % mb_eff)
+            else:
+                rows = jnp.arange(mb) + rx * mb
+                cols = jnp.arange(nb) + ry * nb
             tril = (rows[:, None] >= cols[None, :]).astype(L.dtype)
             return L * tril[None, :, :]
 
         jit_fn = _JIT_CACHE[key] = jax.jit(_to_natural)
 
     return jit_fn(L_handle.raw)
+
+
+def cholesky_handle_to_relabeled_L(
+    L_handle: CusolverMpBatchedLowerL,
+) -> Tuple[jax.Array, int]:
+    """Materialize a strictly lower-triangular ``L_rel`` and its block edge ``mb_eff``.
+
+    Returns ``(L_rel, mb_eff)`` where ``L_rel`` has shape ``(Nq, N, N)`` in
+    ``P(None, 'x', 'y')``, has its strict upper triangle zeroed, and satisfies
+    ``L_rel L_rel^H = Pi A Pi^T`` for the block-cyclic permutation ``Pi`` of
+    block edge ``mb_eff`` (with ``Pi = I`` when ``mb_eff == L_handle.mb``).
+    For any right-hand side ``r``, ``A^{-1} r = Pi^T L_rel^{-H} L_rel^{-1} Pi r``.
+    """
+    mesh = L_handle.mesh
+    Px = int(mesh.shape["x"])
+    Py = int(mesh.shape["y"])
+    n = L_handle.n
+    mb = L_handle.mb
+    nb = L_handle.nb
+    nq = L_handle.nbatch
+    mb_eff = potrf_effective_block(n, mb, nb, Px, Py)
+    if mb_eff == mb:
+        return cholesky_handle_to_natural_L(L_handle), mb_eff
+
+    key = ("to_relabeled", _mesh_key(mesh), L_handle.raw.dtype, nq, n, mb, nb, mb_eff)
+    jit_fn = _JIT_CACHE.get(key)
+    if jit_fn is None:
+        @partial(shard_map, mesh=mesh,
+                 in_specs=P(None, "y", "x"),
+                 out_specs=P(None, "x", "y"),
+                 check_vma=False)
+        def _to_relabeled(L_raw_T):
+            L = jnp.transpose(L_raw_T, (0, 2, 1))
+            rx = jax.lax.axis_index("x")
+            ry = jax.lax.axis_index("y")
+            i = jnp.arange(mb)
+            j = jnp.arange(nb)
+            rows = ((i // mb_eff) * Px + rx) * mb_eff + (i % mb_eff)
+            cols = ((j // mb_eff) * Py + ry) * mb_eff + (j % mb_eff)
+            tril = (rows[:, None] >= cols[None, :]).astype(L.dtype)
+            L = L * tril[None, :, :]
+            # Un-permute block-cyclic rows (axis 1 over 'x') and cols (axis 2 over 'y')
+            # into contiguous relabeled order so L_rel is strictly lower-triangular.
+            L_r = jnp.transpose(L, (1, 0, 2)).reshape(mb, nq * nb)
+            L_r = cyclic_to_block(L_r, n=n, p=Px, mb=mb_eff, axis="x")
+            L = jnp.transpose(L_r.reshape(mb, nq, nb), (1, 0, 2))
+            L_c = jnp.transpose(L, (2, 0, 1)).reshape(nb, nq * mb)
+            L_c = cyclic_to_block(L_c, n=n, p=Py, mb=mb_eff, axis="y")
+            return jnp.transpose(L_c.reshape(nb, nq, mb), (1, 2, 0))
+
+        jit_fn = _JIT_CACHE[key] = jax.jit(_to_relabeled)
+
+    return jit_fn(L_handle.raw), mb_eff
 
 
 def batched_distributed_solve_lu(

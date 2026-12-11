@@ -21,11 +21,6 @@ from typing import Callable, Iterable, Optional
 
 import numpy as np
 
-# Canonical JAX GPU/CPU bootstrap — single-sourced in runtime.bootstrap().
-# MUST run before this module's own `import jax` (same rule as bse_w_exact).
-from runtime import bootstrap
-bootstrap()
-
 import jax
 import jax.numpy as jnp
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -90,8 +85,6 @@ def ladder_static_head_identity(restart_path, input_file, *, cell_volume):
                 whead_ry_bohr3=[value.real, value.imag], cell_volume_bohr3=volume,
                 kgrid=list(grid), q0_head_ry=q0_head_diagonal(value, volume, np.prod(grid)),
                 g0_shape=list(g0.shape), g0_sha256=hashlib.sha256(g0.tobytes()).hexdigest())
-
-jax.config.update("jax_enable_x64", True)
 
 
 def require_rpa_rung(restart_path, *, print_fn=None) -> dict:

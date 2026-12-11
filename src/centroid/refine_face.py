@@ -381,13 +381,14 @@ def _gram_program(mesh, left, right, n_log: int, ridge_rel: float, stream: bool 
 
 # ── the q owners: one Cholesky, two solves, the caps and the cotangent of X ─────────────────────────────────────────
 def _q_program(mesh, left, right, n_occ: int, n_log: int, ridge_rel: float, factored: bool = False,
-               grad: bool = True):
+               grad: bool = True, relabel_block: int = 0):
     """``factored``: the stack handed in is the lower Cholesky factor (the whole-mesh route), not ``G + lam``.
 
     ``grad=True`` (an evaluation of the descent): ``(caps (2,), dS/dX)``, both replicated.  ``grad=False`` (the
     solve of the estimate): one Cholesky and one solve per q, no second solve and no gradient; returns ``(caps,
     a_b)`` with ``a_b (n_q', N, P)`` the fit coefficients ``(G + lam)^-1 b`` in the batch layout of the q owners."""
-    key = ("q", mesh, tuple(left), tuple(right), int(n_occ), int(n_log), float(ridge_rel), bool(factored), bool(grad))
+    rb = int(relabel_block) if factored else 0
+    key = ("q", mesh, tuple(left), tuple(right), int(n_occ), int(n_log), float(ridge_rel), bool(factored), bool(grad), rb)
     if key in _PROGRAMS:
         return _PROGRAMS[key]
     axes = tuple(mesh.axis_names)
@@ -418,6 +419,13 @@ def _q_program(mesh, left, right, n_occ: int, n_log: int, ridge_rel: float, fact
 
             def cs(r):
                 r_pad = jnp.pad(r, ((0, n_pad - n_log), (0, 0)))
+                if rb > 0:
+                    px_m = int(mesh.shape["x"])
+                    c_blk = (n_pad // px_m) // rb
+                    r_in = r_pad.reshape(px_m, c_blk, rb, -1).swapaxes(0, 1).reshape(n_pad, -1)
+                    y = jax.scipy.linalg.solve_triangular(chol, r_in, lower=True)
+                    x_rel = jax.scipy.linalg.solve_triangular(chol, y, lower=True, trans="C")
+                    return x_rel.reshape(c_blk, px_m, rb, -1).swapaxes(0, 1).reshape(n_pad, -1)[:n_log]
                 y = jax.scipy.linalg.solve_triangular(chol, r_pad, lower=True)
                 return jax.scipy.linalg.solve_triangular(chol, y, lower=True, trans="C")[:n_log]
             a = cs(b)
@@ -661,10 +669,13 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
     g_face = _gram_program(mesh, left, right, n_log, ridge, stream)(x, t["kq"], t["idx_x"], t["idx_y"])
     if int(mesh.devices.size) > 1 and tuple(g_face.sharding.spec) != (None, "x", "y"):
         g_face = _as_face(mesh)(g_face)             # a mesh axis of extent 1: see _as_face
+    relabel_b = 0
     if how == "mesh":
         from distrib_la import backend_module
         mod = backend_module("cusolvermp")
-        l_face = mod.cholesky_handle_to_natural_L(mod.batched_distributed_cholesky(g_face, mesh=mesh))
+        l_face, mb_eff = mod.cholesky_handle_to_relabeled_L(mod.batched_distributed_cholesky(g_face, mesh=mesh))
+        if mb_eff != t["n_pad"] // px:
+            relabel_b = int(mb_eff)
         g_b = batch_layout(l_face, mesh)
         l_face.delete()
     else:
@@ -675,7 +686,7 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
     q_key = (mesh, left, right, int(problem.n_occ), n_log, ridge, how == "mesh")
     grad_host = a_b = None
     if grad:
-        caps, gx = _q_program(*q_key)(*q_args)
+        caps, gx = _q_program(*q_key, relabel_block=relabel_b)(*q_args)
         g_b.delete()
         key = ("pull", mesh)
         if key not in _PROGRAMS:
@@ -684,7 +695,7 @@ def _evaluate(problem: RefineProblem, rows, lattice, mesh, orbitals, chunk_bytes
                 out_specs=P(), check_vma=False))
         grad_host = np.asarray(_PROGRAMS[key](gx, dx_rep).addressable_data(0), dtype=np.float64)
     else:
-        caps, a_b = _q_program(*q_key, grad=False)(*q_args)
+        caps, a_b = _q_program(*q_key, grad=False, relabel_block=relabel_b)(*q_args)
         g_b.delete()
     del q_args
     caps_h = np.asarray(caps.addressable_data(0), dtype=np.float64)

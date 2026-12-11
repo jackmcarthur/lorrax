@@ -1907,6 +1907,109 @@ def _on_grid_ref_comp_kernel(mesh_xy: Mesh):
         out_specs=P(), check_vma=False))
 
 
+@lru_cache(maxsize=16)
+def _on_grid_state_metrics_mesh_kernel(
+    mesh_xy: Mesh, nb_fit: int, nbp: int, has_state_c: bool
+):
+    """Distributed on-grid overlap ``W = C_k^* U_q``, defect, and ``sigma(W_S)``.
+
+    Contracts over the mesh-sharded ``rank`` axis via ``ordered_psum`` so
+    neither ``C_sub`` nor ``U_sub`` is ever gathered onto one device or host.
+    Emits ``(W_x, W_y, state_dev, defect)`` directly on ``mesh_xy``.
+    """
+    from jax import shard_map
+    from lxkit import ordered_psum
+
+    p_size = int(mesh_xy.size)
+    c_sh = NamedSharding(mesh_xy, P(None, None, ("x", "y")))
+    u_sh = NamedSharding(mesh_xy, P(None, ("x", "y"), None))
+    wx_sh = NamedSharding(mesh_xy, P(None, "x", None))
+    wy_sh = NamedSharding(mesh_xy, P(None, "y", None))
+    rep_sh = NamedSharding(mesh_xy, P())
+
+    def _local(c_l, u_l, cs_l, co_l, fi_l, mask_l):
+        c_sub = c_l[co_l]
+        u_sub = u_l[fi_l]
+        W = ordered_psum(
+            jnp.einsum("nma,nai->nmi", jnp.conj(c_sub), u_sub), ("x", "y")
+        )
+        if has_state_c:
+            cs_sub = cs_l[co_l]
+            W_state = ordered_psum(
+                jnp.einsum("nma,nai->nmi", jnp.conj(cs_sub), u_sub), ("x", "y")
+            )
+        else:
+            W_state = W
+        gram = ordered_psum(
+            jnp.einsum("nma,npa->nmp", c_sub, jnp.conj(c_sub)), ("x", "y")
+        )
+        defect = jnp.max(
+            jnp.abs(gram - jnp.eye(nb_fit, dtype=gram.dtype)[None])
+        )
+        masked = jnp.where(mask_l[:, :, None], W_state, 0.0)
+        sigmas = jax.vmap(lambda m: jnp.linalg.svd(m, compute_uv=False))(masked)
+        state_dev = jnp.max(jnp.abs(sigmas - 1.0))
+        return W, state_dev, defect
+
+    sm = shard_map(
+        _local,
+        mesh=mesh_xy,
+        in_specs=(
+            P(None, None, ("x", "y")),
+            P(None, ("x", "y"), None),
+            P(None, None, ("x", "y")),
+            P(),
+            P(),
+            P(),
+        ),
+        out_specs=(P(), P(), P()),
+        check_vma=False,
+    )
+
+    @partial(jax.jit, out_shardings=(wx_sh, wy_sh, rep_sh, rep_sh))
+    def _run(C_all, U_all, C_state_all, co_idx_dev, fi_idx_dev, row_mask_dev):
+        rank = int(C_all.shape[2])
+        rem = rank % p_size
+        if rem:
+            pad = p_size - rem
+            C_all = jnp.pad(C_all, ((0, 0), (0, 0), (0, pad)))
+            U_all = jnp.pad(U_all, ((0, 0), (0, pad), (0, 0)))
+            if has_state_c:
+                C_state_all = jnp.pad(C_state_all, ((0, 0), (0, 0), (0, pad)))
+        C_sh = jax.lax.with_sharding_constraint(C_all, c_sh)
+        U_sh = jax.lax.with_sharding_constraint(U_all, u_sh)
+        CS_sh = (
+            jax.lax.with_sharding_constraint(C_state_all, c_sh)
+            if has_state_c else C_sh
+        )
+        W, state_dev, defect = sm(
+            C_sh, U_sh, CS_sh, co_idx_dev, fi_idx_dev, row_mask_dev
+        )
+        pad_b = nbp - nb_fit
+        W_pad = jnp.pad(W, ((0, 0), (0, pad_b), (0, 0))) if pad_b else W
+        W_x = jax.lax.with_sharding_constraint(W_pad, wx_sh)
+        W_y = jax.lax.with_sharding_constraint(W_pad, wy_sh)
+        return W_x, W_y, state_dev, defect
+
+    return _run
+
+
+@lru_cache(maxsize=16)
+def _on_grid_rel_mesh_kernel(mesh_xy: Mesh):
+    """Compute max relative on-grid operator deviation on ``mesh_xy`` (zero dev0 gather)."""
+    rep_sh = NamedSharding(mesh_xy, P())
+
+    @partial(jax.jit, out_shardings=rep_sh)
+    def _rel(out_check, fi_idx_dev, ref_blocks):
+        o_sub = out_check[fi_idx_dev]
+        n = int(o_sub.shape[0])
+        scale = jnp.linalg.norm(ref_blocks.reshape(n, -1), axis=1)
+        dev = jnp.linalg.norm((o_sub - ref_blocks).reshape(n, -1), axis=1)
+        return jnp.max(dev / jnp.where(scale > 0.0, scale, 1.0))
+
+    return _rel
+
+
 @partial(jax.jit, static_argnames=("has_state_c",))
 def _on_grid_state_metrics_jit(C, U, C_state, row_mask, *, has_state_c: bool):
     """Batched on-device ``W``, ``C C^H - I`` defect, and masked singular values ``sigma(W_S)``."""
@@ -1962,7 +2065,8 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
                       qp_states: bool = False, pair_rule: str = "mask",
                       pair_gap_ev: float = 0.05,
                       mixing_receipt: bool = False, probe=None,
-                      state_ctilde=None) -> dict:
+                      state_ctilde=None,
+                      use_low_mem_eigh: bool = False) -> dict:
     r"""r-form dipoles of a ``kgrid_fine`` bundle, in the gauge of its own ψ.
 
     ``state_ctilde``: the compact rows of the coarse states the fH was built
@@ -2222,55 +2326,58 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
             int(q_probe.shape[0]), mesh_xy, name="dipole probe q carrier").carrier,
             mesh_xy)
 
-    # Precompute on-grid shared k-point states W = C_k^* U_q once, so each
-    # streamed 2D-sharded operator component contracts its on-grid reference
-    # block directly on device before being deleted (zero (4, nk, nbp, nbp)
-    # host or replicated-HBM allocation).
+    # Precompute on-grid shared k-point states W = C_k^* U_q distributed over
+    # the sharded rank axis via ordered_psum (zero dev0 gather and zero
+    # (n_shared, nb_fit, rank) host/single-GPU allocation).
+    rep = NamedSharding(mesh_xy, P())
     q_check = q_frac if probe is None else q_probe
     coeffs_check = fine.coeffs_fi if probe is None else probe.coeffs_fi
     fi_idx, co_idx = _match_shared_k_pairs(sym.unfolded_kpts, q_check)
-    dev0 = jax.local_devices()[0]
-    U_sub = jnp.asarray(np.asarray(gather_to_host(coeffs_check[fi_idx])), device=dev0)
-    C_sub = jnp.asarray(np.asarray(gather_to_host(basis.ctilde[co_idx])), device=dev0)
+    n_shared = int(fi_idx.size)
     has_state_c = state_ctilde is not None
-    C_state_sub = (
-        jnp.asarray(np.asarray(gather_to_host(state_ctilde[co_idx])), device=dev0)
-        if has_state_c else C_sub
+    p_size = int(mesh_xy.size)
+
+    def _ensure_rank_sharded(arr, rank_axis: int):
+        if isinstance(arr, jax.Array):
+            return arr
+        arr_np = np.asarray(arr, dtype=np.complex128)
+        rem = int(arr_np.shape[rank_axis]) % p_size
+        if rem:
+            pad_cfg = [(0, 0)] * arr_np.ndim
+            pad_cfg[rank_axis] = (0, p_size - rem)
+            arr_np = np.pad(arr_np, pad_cfg)
+        spec_list: list = [None] * arr_np.ndim
+        spec_list[rank_axis] = ("x", "y")
+        return device_put_process_local(arr_np, NamedSharding(mesh_xy, P(*spec_list)))
+
+    C_all_dev = _ensure_rank_sharded(basis.ctilde, 2)
+    U_all_dev = _ensure_rank_sharded(coeffs_check, 1)
+    C_state_dev = (
+        _ensure_rank_sharded(state_ctilde, 2) if has_state_c else C_all_dev
     )
-    row_mask = jnp.asarray(
+    nb_fi = int(U_all_dev.shape[2])
+    co_dev = device_put_process_local(co_idx.astype(np.int32), rep)
+    fi_dev = device_put_process_local(fi_idx.astype(np.int32), rep)
+    row_mask_dev = device_put_process_local(
         _window_row_mask(np.asarray(fh_energies, dtype=np.float64)[co_idx],
-                         int(window_start), int(U_sub.shape[2])),
-        device=dev0,
+                         int(window_start), nb_fi),
+        rep,
     )
-    W_dev, state_dev_jax, defect_jax = _on_grid_state_metrics_jit(
-        C_sub, U_sub, C_state_sub, row_mask, has_state_c=has_state_c)
-    W_np, state_dev_h, defect_h = jax.device_get((W_dev, state_dev_jax, defect_jax))
-    W_np = np.asarray(W_np, dtype=np.complex128)
-    n_shared, _, nb_fi = W_np.shape
-    del U_sub, C_sub, C_state_sub, row_mask, W_dev
+    W_x, W_y, state_dev_jax, defect_jax = _on_grid_state_metrics_mesh_kernel(
+        mesh_xy, nb_fit, nbp, has_state_c
+    )(C_all_dev, U_all_dev, C_state_dev, co_dev, fi_dev, row_mask_dev)
+    state_dev_h, defect_h = jax.device_get((state_dev_jax, defect_jax))
+    del row_mask_dev
+    if C_all_dev is not basis.ctilde:
+        del C_all_dev
+    if U_all_dev is not coeffs_check:
+        del U_all_dev
+    if has_state_c and C_state_dev is not state_ctilde:
+        del C_state_dev
 
-    def _w_tile(idx, _w=W_np):
-        n_sl, b_sl, i_sl = idx
-        n0, n1, _ = n_sl.indices(n_shared)
-        b0_i, b1_i, _ = b_sl.indices(nbp)
-        i0, i1, _ = i_sl.indices(nb_fi)
-        tile = np.zeros((n1 - n0, b1_i - b0_i, i1 - i0), dtype=np.complex128)
-        vb1 = min(b1_i, nb_fit)
-        if vb1 > b0_i:
-            tile[:, :vb1 - b0_i, :] = _w[n0:n1, b0_i:vb1, i0:i1]
-        return tile
-
-    W_x = device_put_process_tiles(
-        (n_shared, nbp, nb_fi), NamedSharding(mesh_xy, P(None, "x", None)), _w_tile)
-    W_y = device_put_process_tiles(
-        (n_shared, nbp, nb_fi), NamedSharding(mesh_xy, P(None, "y", None)), _w_tile)
-    del W_np, _w_tile
-
-    rep = NamedSharding(mesh_xy, P())
     take_dev = device_put_process_local(irr_k.astype(np.int32), rep)
     trs_dev = device_put_process_local(trs_k, rep)
     rot_dev = device_put_process_local(rotations, rep)
-    co_dev = device_put_process_local(co_idx.astype(np.int32), rep)
     f_pad = np.zeros((nk_co, nbp), dtype=np.float64)
     f_pad[:, :nb_fit] = f_full
     f_pad_dev = device_put_process_local(f_pad, rep)
@@ -2294,10 +2401,11 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
     out = interpolate_band_operator(
         op_4, basis.ctilde, coeffs, q_frac,
         tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes,
-        image_record_fn=_record)
+        image_record_fn=_record, use_low_mem_eigh=use_low_mem_eigh)
     out_probe = (interpolate_band_operator(
         op_4, basis.ctilde, coeffs_probe, q_probe,
-        tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes)
+        tuple(coarse_grid), mesh_xy, B_at_mu=basis.basis_at_nodes,
+        use_low_mem_eigh=use_low_mem_eigh)
         if probe is not None else None)
     ref_blocks = ref_comp_fn(op_4, co_dev, W_x, W_y)
     op_4.delete()
@@ -2400,11 +2508,11 @@ def densified_dipoles(velocity, *, sym, basis, fine, fh_energies,
                f"CrI3-type) call for dipole_position_fix")
 
     out_check = out if probe is None else out_probe
-    O_sub = jnp.asarray(np.asarray(gather_to_host(out_check[fi_idx])), device=dev0)
-    ref_sub = jnp.asarray(np.asarray(gather_to_host(ref_blocks)), device=dev0)
-    on_grid_rel = float(_on_grid_rel_dev_jit(O_sub, ref_sub))
+    on_grid_rel = float(jax.device_get(
+        _on_grid_rel_mesh_kernel(mesh_xy)(out_check, fi_dev, ref_blocks)
+    ))
     state_dev, defect, n_on_grid = float(state_dev_h), float(defect_h), int(n_shared)
-    del O_sub, ref_sub, ref_blocks
+    del fi_dev, ref_blocks
     if probe is not None:
         del out_probe
     v_window = v_win if full_window else None                   # (3, nq, nb, nb)
@@ -2766,6 +2874,7 @@ def _interpolate_bse_data_to_grid(
     from bandstructure import fh_interp as ht
     from bandstructure.bse_setup import compute_wfns_fi
     from gw.gw_config import (
+        linalg_resolution,
         read_lorrax_input,
         resolve_band_request,
         resolve_distrib_la_batched_route,
@@ -2793,6 +2902,7 @@ def _interpolate_bse_data_to_grid(
     params = read_lorrax_input(input_file)
     _distrib_la_batched_route = resolve_distrib_la_batched_route(
         params, override=distrib_la_batched_route)
+    _use_low_mem_eigh = (linalg_resolution(params).layout == "distributed")
     # The deck's Sigma window: number_bands_protected resolves as in gw.
     from .bse_window import _parse_wfn_path
     if wfn is not None:
@@ -2927,9 +3037,11 @@ def _interpolate_bse_data_to_grid(
         band_window_fi=(b_min, b_max), mesh_xy=mesh_xy, log_fn=log_fn,
         a_band_index=htransform_a_band,
         batch_size=int(params.get("wfn_fi_q_chunk", 0)),
+        use_low_mem_eigh=_use_low_mem_eigh,
         htransform_quality_record_fn=htransform_quality_record_fn,
         return_coeffs=velocity is not None, n_mu_out=n_rmu_pad,
         need_x=False)
+    htransform_layout = getattr(bundle, "layout", None)
     dipoles = None
     if velocity is not None:
         from common.collectives import gather_to_host
@@ -2943,6 +3055,7 @@ def _interpolate_bse_data_to_grid(
                 band_window_fi=(b_min, b_max), mesh_xy=mesh_xy, log_fn=log_fn,
                 a_band_index=htransform_a_band,
                 batch_size=int(params.get("wfn_fi_q_chunk", 0)),
+                use_low_mem_eigh=_use_low_mem_eigh,
                 return_coeffs=True, n_mu_out=n_rmu_pad,
                 need_x=False)
         dipoles = densified_dipoles(
@@ -2956,7 +3069,8 @@ def _interpolate_bse_data_to_grid(
             pair_rule=velocity_pair_rule, pair_gap_ev=velocity_pair_gap_ev,
             mixing_receipt=eqp_file is not None or qp_rotations_file is not None,
             probe=probe,
-            state_ctilde=None if qp_rotations_file is None else ctilde)
+            state_ctilde=None if qp_rotations_file is None else ctilde,
+            use_low_mem_eigh=_use_low_mem_eigh)
         del probe
         del bundle.coeffs_fi, velocity
 
@@ -2989,9 +3103,10 @@ def _interpolate_bse_data_to_grid(
             / max(1, int(mesh_xy.size)) / 1e9,
         )
     # Fine states, M and optional dipoles retain the interpolation results.
-    # Drop the fitted basis and unsplit bundle
-    # before the V/W interpolation allocates its outputs and scratch.
+    # Drop the fitted basis, unsplit bundle, and cached WS pair-code tables
+    # before V/W interpolation and BSE Davidson/Haydock allocate HBM.
     del basis, ctilde, B_at_mu, enk_sigma, bundle
+    ht.clear_node_tables()
 
     # ── V_Q exchange q=0 tile on the fine grid ────────────────────────────
     # A Q=0 exciton's exchange kernel is DENSE in (k,k') through the ONE q=0
@@ -3182,5 +3297,6 @@ def _interpolate_bse_data_to_grid(
         # The fine window dipoles in this bundle's ψ gauge, or None: a
         # densified bundle never slices a dipole file (window_dipoles).
         "dipoles": dipoles,
+        "htransform_layout": htransform_layout,
     })
     return out

@@ -23,8 +23,8 @@ Every stage in GWJAX is tracked across **six concurrent hardware/memory lanes**:
 |---|---|---|
 | **1. GPU HBM Live Set** | Accelerator DRAM (per rank, budget `B`) | `lxkit.memory.room()`, `admit()`, `donate_argnums`, explicit `.delete()` |
 | **2. GPU Compute** | CUDA / ROCm default stream (or CPU BLAS/FFTW) | XLA GEMMs, `distrib_la` (cuSOLVERMp / rocSOLVER / ELPA / ScaLAPACK), `ffi.fft` (`kconv` modes 0–11) |
-| **3. PCIe H2D** | Async host → device DMA (capped `<= 512 MiB` chunks) | `common.collectives.put_local_device_shards`, `slice_host_spill`, `restore_q_host_spill_streaming`, `stream_q_host_row_slab_4d`, `RouteGHostPipeline` |
-| **4. PCIe D2H** | Async device → host DMA | `common.collectives.AsyncQHostWriter` (PJRT `copy_to_host_async`), `spill_to_q_host`, Tier-2 `load_parent_psi_G` `pending_host`, `ZStore` host slabs |
+| **3. PCIe H2D** | Async host → device DMA (capped `<= 512 MiB` chunks) | `common.collectives.put_local_device_shards`, `slice_host_spill`, `restore_q_host_spill_streaming`, `stream_q_host_row_slab_4d`, `stream_q_host_subtile_4d`, `RouteGHostPipeline` |
+| **4. PCIe D2H** | Async device → host DMA | `common.collectives.AsyncQHostWriter` (PJRT `copy_to_host_async`), `spill_to_q_host`, `write_q_host_subtile` (`<= 512 MiB` strips), Tier-2 `load_parent_psi_G` `pending_host`, `ZStore` host slabs |
 | **5. Host RAM & PJRT Pinned Pool** | Per-rank process RSS (budget `H_rank`) | `QHostSpill`, `HostSpill`, `ZStore`, `PsiGStore`, `_H2D_CHUNK_BYTES = 512 MiB` PJRT BFC cap, `release_q_slice` progressive free |
 | **6. Collective HDF5** | Parallel Lustre / NVMe (`SlabIO`) | `WfnLoader` (`WFN.h5`), `isdf_tensors_<N>.h5` (`V_q`, `W0_qmunu` via `DirectW0SlabWriter`, `W0_lr`), `read_1q_face_sharded` (`256 MiB` strips), optional `zeta_q.h5` |
 
@@ -43,7 +43,7 @@ zero CUDA-specific host-staging APIs):
 | `put_local_device_shards` (`collectives.py:1004`) | Assembles a global `jax.Array` from per-local-device host buffers with zero collectives and zero `np.ascontiguousarray` copy when already C-contiguous; initiates async H2D via `jax.device_put(arr_np, dev)`. | **GPU:** async H2D. **CPU:** direct shard wrap. |
 | `slice_host_spill` (`collectives.py:1059`) | Uploads `[q0:q1)` from `QHostSpill` or `HostSpill` onto `spill.sharding` with zero collectives. On non-CPU accelerators, whenever the slice exceeds `_H2D_CHUNK_BYTES = 512 MiB`, automatically delegates to `_stream_q_host_slice_to_device` (`collectives.py:1265`, `<= 512 MiB` row strips with per-strip `block_until_ready`, Wave 25), bounding PJRT's pinned BFC pool even on `5.33 GB` 1-q faces (`73k` centroids). | **GPU:** async H2D `<= 512 MiB` direct or strip-streamed `> 512 MiB`. **CPU:** slice copy. |
 | `_H2D_CHUNK_BYTES = 512 MiB` & `PINNED_BURST_FLUSH_BYTES` (`collectives.py:637,642`) / `restore_q_host_spill_streaming` (`collectives.py:1383`) | Shared `_stream_q_host_slice_to_device` helper rebuilds `(nq, ...)` or 1-q GPU arrays in **`<= 512 MiB` row strips** via a cached `shard_map` `dynamic_update_slice` + `jax.block_until_ready(out)` per strip. `PINNED_BURST_FLUSH_BYTES` also flushes `q-1` async D2H before `q` H2D across Dyson (`w_isdf.py:1983,2035`), 1-q `C_q` eigh (`isdf/core.py:1512`), and 1-q `V_q` finalize (`zeta_mubatch.py:2898`). | **GPU:** **Caps PJRT's permanent `host_memory_allocator_` pinned BFC pool at `<= 512 MiB`** instead of locking `2×–4×` full tensors (`~8–38 GB/rank` on 8×8!). **CPU:** zero-copy assembly. |
-| `stream_q_host_row_slab_4d` (`collectives.py:1509`) | Streams a 4-D pole row slab `[s0:s1)` across `q = 0..Q-1` directly from `QHostSpill` onto GPU in `<= 512 MiB` strips (`0 B` host `np.concatenate` spike; `consume=True` when `K=1` frees host pole slots *before* `Sigma_c` XLA compile!). | **GPU:** eliminates the `+17–35 GB/rank` host-RAM OOM spike during `Sigma_c` slab staging on 8×8. **CPU:** direct NumPy slice. |
+| `stream_q_host_row_slab_4d` & `stream_q_host_subtile_4d` / `write_q_host_subtile` (`collectives.py`) | Streams a 1-D row slab `[s0:s1)` or 2-D sub-tile `[rs:rs+S_mu, cs:cs+S_nu]` across `q = 0..Q-1` between `QHostSpill` and GPU in contiguous strips strictly `<= 512 MiB` with per-strip `block_until_ready` and explicit `strip.delete()` (`0 B` host `np.concatenate` spike; `allocate_q_host_spill(..., preallocate=True)` allocates writable `np.empty` buffers, never mutating read-only PJRT views; `consume=True` ONLY on the final `(c, b)` tile). | **GPU:** bounds PJRT pinned pool `<= 512 MiB` for both `Sigma_c` 2D pole-subtile H2D and `chi0` 2D sub-tile D2H (zero monolithic `26.8 GB` GPU `acc0` or D2H). **CPU:** direct NumPy slice. |
 | `QHostSpill` lifecycle helpers (`collectives.py:1035,1432,1471,1492`) | `ensure_q_host_spill`, `restore_any_host_spill`, `release_host_spill`, and `q_host_spill_nbytes` unify spilling, restoring, idempotent teardown, and byte accounting across Stages 1–3 (`-200 LOC` boilerplate in W24L). | **All platforms:** single source of truth for per-q host buffers. |
 | Unified 1-q Dyson (`w_isdf.py:1986`, `_run_1q_host_staged_dyson`) | Single pipelined 1-q host-staged Dyson driver serving both `local` and `distributed` (`cuSOLVERMp`/`rocSOLVER`/`ELPA`/`ScaLAPACK`) backends with pluggable `async_writer` (`AsyncQHostWriter` or `DirectW0SlabWriter`), `v_slice_fn` (`disk_backed_v`), `pass_v_to_callback`, `LoopProgress`, and `_PINNED_BURST_FLUSH_BYTES` guard. | **All platforms:** zero duplicated 1-q Dyson loops (W24L/W25/W26). |
 | Direct 1-q disk streaming (`restart_bundle.py:2319`, `gw_output.py:494`) | `read_1q_face_sharded` (`strip_bytes = 256 MiB`, `<= _H2D_CHUNK_BYTES`) reads 1-q `V_qmunu` / `W0_qmunu` straight to `P(None,'x','y')`. `DirectW0SlabWriter` streams 1-q `W0_q` directly GPU → `SlabIO` (`0 B` `W0_host` in RAM, atomic `W0_ready=False` guard until `persist_w0_and_head`, optional `overlap_dyson=True`). | **GPU (tight host RAM):** drops static screening host RAM to `1*QM` (`disk_backed_v` + `disk_backed_w0`) and eliminates D2H/H2D round-trips (W25/W26). |
@@ -148,7 +148,11 @@ non-double-counting in `GWProductionReport.timings()`).
   re-reads off-diagonal right-band blocks from `WFN.h5`.
   - **Tier 1 (`placement="device"` / `"none"`):** Depth-1 `pending` throttle
     overlaps chunk `b`'s GPU FFT+faces(+insert) with chunk `b+1`'s HDF5 read
-    (`jax.block_until_ready(pending)` runs after read `b+1`).
+    (`jax.block_until_ready(pending)` runs after read `b+1`). *Empirical 16-GPU
+    `nsys` note (§5.4):* releasing chunk `b`'s pinned host staging buffer invokes
+    `cudaFreeHost_v3020`, which performs an implicit `cudaDeviceSynchronize()`
+    waiting on active `a2a_faces` kernels (`98%` GPU-busy time, not unpinning
+    overhead), partially serializing chunk `b+1` read behind chunk `b`.
   - **Tier 2 (`placement="host"`, Wave 26):** Initiates `buf.copy_to_host_async()`
     on every addressable shard of `g_chunk` (`psi_G_store.py:1580`) and stores
     `pending_host = (g_chunk, _pending_shards, src, dst)`. Chunk `b`'s GPU FFT +
@@ -292,6 +296,11 @@ Time (Tier 2/3 RouteGHostPipeline, per mu-batch) ──────────�
     - `_make_restart_session_closer` captures only plain shape tuples (zero array
       retention), emits `emit_file_written` reliably on both immediate and deferred
       close, and `_managed_restart_sessions(isdf)` guarantees exception-safe cleanup.
+    - *Empirical 16-GPU `nsys` note (§5.4):* overlapping background Lustre writes
+      against CPU-heavy `minimax_quadrature` slowed quadrature `10.6×`
+      (`3.8 → 40.21 s`) for only `~2 s` net wall savings; keep deferred close
+      strictly scoped to its current boundary and do **not** expand it to other
+      stages.
 
 ```text
 Time (_contract_v_face_1q_host, 1*M < 512 MiB) ─────────────────────────────►
@@ -346,7 +355,11 @@ Time (_contract_v_face_1q_host, 1*M < 512 MiB) ───────────
       write **overlaps `LU Dyson q`**, draining strictly inside `submit(q)`
       before unpacking/submitting `W0_q` (zero use-after-free).
     - **`overlap_dyson=False`** when `disk_v` is active or HBM is tight: drains
-      `W0_{q-1}` before iteration `q` (`0 B` extra HBM).
+      `W0_{q-1}` before iteration `q` (`0 B` extra HBM). *Empirical 16-GPU `nsys`
+      note (§5.4):* when `flush_before_h2d=True`, `DirectW0SlabWriter` executes
+      synchronously (`41.70 s` billed inside `W.exec` on Run B, `~8.34 s/q`);
+      this is **intentionally NOT background-threaded with Dyson/NCCL** to avoid
+      MPI/Slingshot thread-safety deadlocks.
     - **Shared single `SlabIO` handle:** when `disk_backed_v + disk_backed_w0`
       co-activate on the same `tensors_filename`, static Dyson opens **one**
       shared `SlabIO(mode="a")` handle (and probe Dyson opens one shared
@@ -494,6 +507,37 @@ Time (Stage 2B, Fused 1-q Probe Dyson + GN-PPM Fit) ─────────�
      Perlmutter CUPTI proves **`65.2%` NCCL overlap** in `"face"` `chi.exec`
      (`10.48 → 8.43 s`, `-19.6%`) and **`41.7%` NCCL overlap** in `"face"`
      `sigma.tau_sweep` (`64.68 → 57.04 s`, `-11.8%`, `95.7%` GPU busy)!
+  5. **Wave 27C Hybrid 2D `(μ_b, ν_c)` Sub-Tile `"axis"` Engine (Scheme D, `greens_function_kernel.py` + `subtile_stream.py` + `ppm_tau_kernel.py` + `ppm_accumulators.py` + `mpa/sigma.py` + `w_isdf.py`):**
+     On `16×A100` (`MoS₂ 8×8` Run B), dropping from `"axis"` to `"face"` layout
+     caused a **`6.2–6.8×` AllGather slowdown** (`Sigma_c` `158.85 s → 980.06 s`,
+     `chi0` `9.45 s → 64.59 s`), while `1×1` `"axis"` scales as `O(sqrt(P))` in
+     HBM and fails at `80 Ry` (`73k μ, 20k b`) and `P = 64..256`. Wave 27C
+     eliminates BOTH failure modes with zero user knobs and zero C++ FFI changes:
+     - **`conj_b=True` Zero-Spike Placement (`1.00×` peak):** `lorrax_active_gemm_device(..., conj_b=True)`
+       conjugates `B` in registers on load (CUDA DMMA & ROCm MFMA), antiunitary `Gt`
+       uses `conj(A diag(conj w) conj(B))`, and local transpose/merge runs on the
+       `1/p` face shard **before** `all_gather` (eliminating the `+psi_1` spike:
+       `-29.2 GB` on `80 Ry`, `-4.57 GB` on `50 Ry`).
+     - **Col-Outer `ν_c` / Row-Inner `μ_b` 2D Orbit-Aligned Sub-Tiles (`N_nu <= N_mu`):**
+       When `1×1` `"axis"` does not fit, automatically selects `(N_mu, N_nu)`
+       minimizing `(N_nu, N_mu * N_nu)` along intersection orbit cuts
+       (`lsrc` & `rsrc`, masking dead entries to `-1` via `window_load_2d` and
+       dead `proj_right` columns to `0.0`). Outer `c` gathers `S_nu` columns once
+       (`1.0×` inter-node `'x'` traffic total); inner `b` gathers `S_mu` rows over
+       node-local `'y'`, streams `(Omega_bc, B_bc, B_odd_bc)` in `<= 512 MiB` strips,
+       shares **1 compiled XLA executable** (`0%` wasted FLOPs), hoists per-window
+       metadata once outside `(c, b)`, and amortizes `DeviceOmegaAccumulator.finish()`
+       across all `(c, b)` slabs into `<= 2` `ordered_psum_scatter` collectives when
+       `2 * local_acc_bytes <= 512 MiB`.
+     - **Direct 2D Sub-Tile `chi0` → `QHostSpill`:** Under T2 host-staged screening
+       (`return_host_spill=True`), `chi0` shrinks both `psi` banks and `acc_sub`
+       by `1/(N_mu * N_nu)` (`26.8 GB → 1.67 GB` at `4×4` on `80 Ry`) and streams
+       live `[rlo:rhi, clo:chi]` directly into pre-allocated writable `QHostSpill`
+       via `write_q_host_subtile` (`<= 512 MiB` strips, zero monolithic GPU `acc0`).
+     - **Clean Fallback & Terse Receipts:** Falls back to `"face"` (SUMMA) only if
+       indivisible orbits prevent any `(N_mu, N_nu)` fit, and always prints a terse
+       `layout` row in `gwjax.out` (`axis (4x2 sub-tiles, S=4563x9125, R=202)` or
+       `face (SUMMA, ...)`).
 
 ```text
 Time (Stage 3, Zero-PCIe Threaded Prep + slab-outer <=512 MiB K-Slab + Face Prefetch) ►
@@ -511,7 +555,7 @@ Time (Stage 3, Zero-PCIe Threaded Prep + slab-outer <=512 MiB K-Slab + Face Pref
 Every blocking synchronization, collective metadata gather, or pinned-pool flush
 in the offloading pipeline exists for **one specific correctness, liveness, or
 HBM/host-RAM ceiling contract**. Do not remove or reorder any row without proving
-the invariant holds at both `P = 4` and `P = 16`:
+the invariant holds across the supported `P = 1..256` square meshes (including `P = 4` and `P = 16`):
 
 | Stage / Site (`file:line`) | Sync / Barrier Mechanism | Collective? | Mandatory Contract (What Breaks If Removed/Moved) |
 |---|---|---|---|
@@ -589,6 +633,25 @@ Measured on `4×A100-80GB` (`n4_4p9G_face` warm `nsys`, `4.9 GB` budget forcing 
   - **`CrI₃ b1120` (magnetic TRS-broken, GN-PPM, `4×MI250X`):** `49.0 GB` Resident (`24.53 GB` peak, `140.85 s`) vs `2.0 GB` Tight (`2.98 GB` peak — **8.2× HBM cut**, `eqp0` mean `1.72e-8 eV`, `eqp1` mean `2.71e-8 eV`, `H(QP)` gap `3.059 eV` exact) vs `1.5 GB` Ultra-Tight (`3-slab` poles, `Sigma_c` `1.91 → 0.89 GB`, **bit-exact `0.000e+00 eV`** vs `2.0 GB`).
   - **`Si 1092` Tangential (`head_correction=full`, `4×MI250X`):** `49.0 GB` Resident (`11.40 GB` peak, **`89.84 s`** vs `125.69 s` W21) vs `2.0 GB` Tight (**`1.98 GB` peak = `99%` of budget**, `5.76×` HBM cut, `~88 s` compute, `H(QP)` gap `1.194 vs 1.194 eV`).
 
+### 5.4 Empirical 16-GPU Perlmutter `nsys` Validation (`b8d213f65`, Jobs `63011643` & `63026793`)
+
+Full-run `nsys` CUPTI timelines on `16×A100-SXM4-80GB` (`MoS₂ 8×8`, `192` atoms,
+`5,057` bands, `45,120` centroids, `3×3×1` $k$, `25 Ry`) comparing **Run A**
+(Resident `66.0 GB` device / `54.7 GB` host, job `63011643`, GW `636.6 s`) and
+**Run B** (Tight Staged `19.0 GB` device / `17.5 GB` host forcing `disk_v +
+disk_w0`, job `63026793`, GW `1,668.4 s`, `eqp1` parity `5.73e-10 eV` vs Run A)
+empirically validated every Wave 26 offload contract and surfaced four key hardware
+rules:
+
+| Mechanism / Stage | Evidence Tag | Measured 16-GPU Perlmutter Result (`b8d213f65`) | Architectural Takeaway |
+|---|---|---|---|
+| `ZStore` D2H/disk overlap (`Route-G`) | `nsys` CUPTI (Run A & B) | **`95.6%` overlap**, **`98.4%` GPU busy** over `87.4 s`; `RouteGHostPipeline` moved **`1,014.14 GB`** in `101` batches (`2.61 s` enqueue) | Tier-2/Route-G host offload is completely compute-bound — zero PCIe bottleneck. |
+| `DirectW0SlabWriter` (`disk_v + disk_w0`) | `nsys` + `Stage Timer` (Run B) | `flush_before_h2d=True` ran synchronously (**`41.70 s`** billed in `W.exec`, `~8.34 s/q`), `0 B` `W0_host` RAM | **Intentionally NOT threaded with Dyson/NCCL:** preserves single-threaded MPI/Slingshot safety and avoids collective deadlocks. |
+| `cudaFreeHost_v3020` in Tier-1 `load_parent_psi_G` | `nsys` CUDA API (Run A) | Implicit `cudaDeviceSynchronize()` waited on active `a2a_faces` kernels (`98%` active GPU time, not unpinning cost) | Freeing pinned staging buffers synchronizes the stream, capping chunk `b+1` read overlap behind chunk `b` `a2a_faces`. |
+| Deferred `_AsyncRestartWriteSession.close()` | `Stage Timer` (Run A) | Background Lustre write contended with `minimax_quadrature` (`3.8 → 40.21 s`, `10.6×`), net wall savings only `~2 s` | Keep deferred close bounded to its existing Stage-1D site; do **not** expand to other stages. |
+| Wave 26 threaded Stage-3 host-pole prep | `Stage Timer` (Run B) | **`< 14 s` total** (`_count_invalid` `0.14 s`, `_mask_live_poles` `0.31 s`, `summarize_host_staged` `4.45 s`, `finalize_host_staged_gn_ppm_fit` `5.36 s`, `K=2` `restore_q_host_spill_streaming` `3.69 s`) | Threaded `16 MiB`-chunk host prep completely eliminated the `56 s` single-thread CPU bottleneck. |
+| `"axis"` vs `"face"` layout (`chi0`, `Sigma_c`) | `nsys` CUPTI (Run A vs B) | Dropping `"axis"` → `"face"` on `P=16` cost **`6.2–6.8×`** (`Sigma_c` `158.85 → 980.06 s`, `chi0` `9.45 → 64.59 s`, `62%` NCCL AllGather) | **Wave 27C 2D `(μ_b, ν_c)` Sub-Tile `"axis"` (Scheme D):** `conj_b=True` zero-spike placement + Col-Outer/Row-Inner `(N_mu, N_nu)` `"axis"` sub-tiling keeps strict `O(1)` HBM (`0%` wasted FLOPs, `1.0×` `'x'` traffic, `<= 2` amortized finish collectives, direct `chi0` `QHostSpill` streaming) across `50 Ry`, `80 Ry` (`P=16..256`), and Frontier `CrI₃`, falling back to `"face"` only on indivisible orbits. |
+
 ---
 
 ## 6. Completed Simplifications, Remaining Seams & Architectural HBM Floor {#known-seams}
@@ -638,12 +701,12 @@ Measured on `4×A100-80GB` (`n4_4p9G_face` warm `nsys`, `4.9 GB` budget forcing 
 
 ### Architectural HBM Floor (Where to Stop)
 
-Every GW stage now sits at the natural single-`q` / single-copy architectural
-floor without disk-backed `(μ, ν)` sub-tiling of `χ₀` and `Σ_c`:
+Every GW stage now sits at the strict `O(1)`-HBM architectural floor across
+`P = 1..256` without disk-backed `(μ, ν)` sub-tiling of `χ₀` and `Σ_c`:
 
 - **ISDF & `V(q)`:** `F + 2*M + g_tile` (or `F + 256 MiB + μ-batch` during Route-G).
-- **Screening & GN-PPM:** `F + 4*M + cuSOLVERMp/rocSOLVER ws + ctx` (or `+ 1*M` when `DirectW0SlabWriter(overlap_dyson=True)` or `pass_v_to_callback=True` is active within budget).
-- **Self-Energy `Σ_c`:** `F + 1.5*Q*M/K + row_pass`.
+- **Screening & GN-PPM:** `chi0` `F + (psi_left/N_mu + psi_right/N_nu) + Q*M/(N_mu*N_nu) + row_pass(R(S_nu))` (direct `QHostSpill` `<= 512 MiB` strips) and Dyson `F + 4*M + cuSOLVERMp/rocSOLVER ws + ctx` (or `+ 1*M` when `DirectW0SlabWriter(overlap_dyson=True)` or `pass_v_to_callback=True` is active within budget).
+- **Self-Energy `Σ_c`:** `F + (psi_left/N_mu + psi_right/N_nu) + 1.5*Q*M/(N_mu*N_nu) + row_pass(R(S_nu))` (`conj_b=True` `1.00×` placement, `<= 2` amortized finish collectives, `<= 512 MiB` 2D H2D strips).
 - **Host RAM:** `HOST_BASE + 3*Q*M + ng_zeta` (or `max(psi_slab, Q*M) + ZStore` in ISDF; `<= 2*Q*M` with `disk_backed_w0` + `DirectW0SlabWriter` `0 B` `W0_host`, and `<= 1*Q*M` in static Dyson / `1.56*Q*M` in TRS GN-PPM with automatic `disk_backed_v` reading 1-q `V_qmunu` from `isdf_tensors_<N>.h5` via `SlabIO` when `2*Q*M > host_budget`; `<= 512 MiB` PJRT pinned pool).
 
 Going below `F + 1*M` HBM or `Q*M` host RAM would require disk-backed `(μ, ν)`

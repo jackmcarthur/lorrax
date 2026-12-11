@@ -37,6 +37,7 @@ import numpy as np
 from symmetry_maps.maps import certify_endpoint_locality
 
 __all__ = ["QirrOperator", "DeviceLoadTables", "DEVICE_LOAD_SPECS", "device_load_tables",
+           "clear_device_load_cache",
            "UnfoldLoadTables", "unfold_load_tables", "local_unfold_load_tables", "umklapp_phase",
            "apply_unfold_load_tables_local"]
 
@@ -482,12 +483,12 @@ class QirrOperator:
                 return jnp.take_along_axis(
                     permuted_x, gp_y[:, None, :], axis=2, mode="promise_in_bounds")
 
-            mapped = jax.shard_map(
+            mapped = jax.jit(jax.shard_map(
                 _partner_local, mesh=mesh_xy,
                 in_specs=_P(None, "x", "y"),
                 out_specs=_P(None, "x", "y"),
                 check_vma=False,
-            )
+            ))
 
         def partner(mask):
             mask_b = jnp.asarray(mask, dtype=jnp.bool_)
@@ -1098,6 +1099,22 @@ _device_load_cache: dict = {}
 _host_load_cache: dict = {}
 _partner_cache: dict = {}
 _q_conjugate_stats_cache: dict = {}
+
+
+def clear_device_load_cache() -> int:
+    """Release cached device-resident ``DeviceLoadTables`` entries to free GPU HBM."""
+    n = len(_device_load_cache)
+    if n:
+        import jax
+        seen: set[int] = set()
+        for entry in list(_device_load_cache.values()):
+            for leaf in jax.tree.leaves(entry):
+                if isinstance(leaf, jax.Array) and id(leaf) not in seen:
+                    seen.add(id(leaf))
+                    if not leaf.is_deleted():
+                        leaf.delete()
+    _device_load_cache.clear()
+    return n
 
 
 class _WedgeKey:

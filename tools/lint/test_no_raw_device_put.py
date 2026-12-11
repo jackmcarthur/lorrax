@@ -37,13 +37,10 @@ _LEGACY_RATCHET: dict[str, int] = {
     "services/distrib_la/src/distrib_la/_result_check.py": 1,
     "services/symmetry_maps/src/symmetry_maps/density_symmetry_check.py": 3,
     "services/symmetry_maps/src/symmetry_maps/maps.py": 1,
-    "services/wfn_loader/src/wfn_loader/loader.py": 3,
-    "src/bandstructure/fh_interp.py": 3,
-    "src/bse/vq_interp.py": 1,
+    "services/wfn_loader/src/wfn_loader/loader.py": 2,
     "src/common/ws_images.py": 2,
     "src/gw/qsgw_head.py": 1,
     "src/gw/response_pencil.py": 11,
-    "src/gw/sc_iteration.py": 3,
     "src/gw/tangential_head_scalar.py": 1,
     "src/isdf/core.py": 2,
     "src/mixing/acceleration.py": 1,
@@ -131,6 +128,114 @@ def test_lint_catches_raw_device_put_and_import():
     hits = _raw_device_put_hits(bad, root=tmp_dir)
     lines = [int(h.split(":")[1]) for h in hits]
     assert lines == [2, 5, 6], hits
+
+
+def _is_scalar_expr(node: ast.expr) -> bool:
+    """True only for provably 0-D scalar literals or scalar casts like ``float(x)`` / ``int(x)``."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, complex, bool)):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        return _is_scalar_expr(node.operand)
+    if isinstance(node, ast.Tuple) and len(node.elts) == 0:
+        return True
+    if isinstance(node, ast.Call):
+        fn = node.func
+        name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else None)
+        if name in ("int", "float", "complex", "bool", "int32", "int64", "float32", "float64", "complex128"):
+            return True
+    return False
+
+
+def _gather_reput_and_local_device_hits(source: str, relpath: str) -> list[tuple[int, str, str]]:
+    """Flag ``jnp.asarray(gather_to_host(...), device=...)`` and non-scalar ``device=jax.local_devices()[0]``."""
+    tree = ast.parse(source, filename=relpath)
+    lines = source.splitlines()
+    hits: list[tuple[int, str, str]] = []
+
+    def _is_jnp_ctor(node: ast.Call) -> bool:
+        fn = node.func
+        if isinstance(fn, ast.Attribute) and fn.attr in (
+            "asarray", "array", "zeros", "ones", "full", "empty",
+        ):
+            val = fn.value
+            if isinstance(val, ast.Name) and val.id == "jnp":
+                return True
+            if isinstance(val, ast.Attribute) and val.attr in ("numpy", "jnp"):
+                return True
+        return False
+
+    def _has_gather_to_host(expr: ast.AST) -> bool:
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Call):
+                fn = sub.func
+                if (isinstance(fn, ast.Name) and fn.id == "gather_to_host") or (
+                    isinstance(fn, ast.Attribute) and fn.attr == "gather_to_host"
+                ):
+                    return True
+        return False
+
+    def _is_local_devices_0(expr: ast.expr) -> bool:
+        src = ast.unparse(expr)
+        return "local_devices()[0]" in src
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not _is_jnp_ctor(node):
+            continue
+        dev_kw = next((kw for kw in node.keywords if kw.arg == "device"), None)
+        if dev_kw is None:
+            continue
+        first_arg = node.args[0] if node.args else None
+        snippet = lines[node.lineno - 1].strip()
+        if first_arg is not None and _has_gather_to_host(first_arg):
+            hits.append((node.lineno, "gather_to_host-reput", snippet))
+        elif _is_local_devices_0(dev_kw.value) and (first_arg is None or not _is_scalar_expr(first_arg)):
+            hits.append((node.lineno, "nonscalar-local_devices[0]", snippet))
+
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def test_no_gather_reput_or_nonscalar_local_devices_put():
+    """Ban ``jnp.asarray(gather_to_host(...), device=...)`` and non-scalar ``device=jax.local_devices()[0]``."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in SANCTIONED_OWNERS:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if "device=" not in text:
+            continue
+        for ln, kind, snippet in _gather_reput_and_local_device_hits(text, rel):
+            violations.append(f"{rel}:{ln} [{kind}]: {snippet}")
+
+    assert not violations, (
+        "GATE device-put-no-gather-reput: got forbidden single-device placement(s) ["
+        + " | ".join(violations) + "]; "
+        "want zero jnp.asarray(gather_to_host(...), device=...) or non-scalar device=jax.local_devices()[0]; "
+        "why gathering to host and re-putting onto local_devices()[0] breaks multi-process sharding and wastes HBM; "
+        "fix keep tensors sharded on mesh or place with device_put_process_local(..., NamedSharding(mesh, spec))."
+    )
+
+
+def test_lint_catches_gather_reput_and_nonscalar_local_devices():
+    """Control variant: verifies the AST scanner flags gather_to_host re-puts and non-scalar local_devices()[0]."""
+    bad = (
+        "import jax, jax.numpy as jnp, numpy as np\n"
+        "def f(x, dev0):\n"
+        "    a = jnp.asarray(np.asarray(gather_to_host(x)), device=dev0)\n"
+        "    b = jnp.asarray(x, device=jax.local_devices()[0])\n"
+        "    c = jnp.asarray(0.0, device=jax.local_devices()[0])\n"
+        "    d = jnp.asarray(float(x), device=jax.local_devices()[0])\n"
+        "    return a, b, c, d\n"
+    )
+    hits = _gather_reput_and_local_device_hits(bad, "src/bse/sample.py")
+    assert [(ln, k) for ln, k, _ in hits] == [
+        (3, "gather_to_host-reput"),
+        (4, "nonscalar-local_devices[0]"),
+    ], hits
 
 
 def _main() -> int:

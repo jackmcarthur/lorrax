@@ -41,6 +41,8 @@ Run one rank per GPU: `-N n -n 4n --gpus-per-node=4`, with
 srun -N 1 -n 4 --gpus-per-node=4 src/ffi/cpp/select_gpu.sh python -u -m gw.gw_jax -i deck.in
 ```
 
+For a single-GPU run (`P = 1`), pass `-N 1 -n 1 --gpus-per-node=1`; for an odd square mesh (`P = s²`, e.g., `P = 9` on 3 nodes or `P = 25` on 7 nodes), request `ceil(P / 4)` nodes with `-n P --gpus-per-node=4` (e.g., `srun -N 3 -n 9 --gpus-per-node=4 ...` or `srun -N 7 -n 25 --gpus-per-node=4 ...`).
+
 `select_gpu.sh` sets each rank's `CUDA_VISIBLE_DEVICES` to one GPU, the
 rank's entry in the list Slurm assigned the step (`LORRAX_GPU_DEVICE`
 overrides the list). The runtime passes `local_device_ids` accordingly, so

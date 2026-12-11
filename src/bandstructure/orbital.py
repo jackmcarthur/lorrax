@@ -356,7 +356,8 @@ def _pad_parents_2d_kernel(mesh, nb_pad: int):
 
 def path_orbital_moments(parents, sym, window, source_coefficients,
                          path_coefficients, kpath, kgrid, mesh, energies,
-                         deps_tol_ry, *, B_at_mu):
+                         deps_tol_ry, *, B_at_mu,
+                         use_low_mem_eigh: bool = False):
     """Wavepacket moments ``(q, 3, band)`` mu_B of the path states.
 
     Streams one Cartesian velocity component at a time 2D-sharded on
@@ -414,7 +415,7 @@ def path_orbital_moments(parents, sym, window, source_coefficients,
         v_a = unfold_fn(p_win_2d, irr_dev, trs_dev, rot_a)
         vp_a = interpolate_band_operator(
             v_a, source_coefficients, path_coefficients, kpath_np,
-            kgrid, mesh, B_at_mu=B_at_mu)
+            kgrid, mesh, B_at_mu=B_at_mu, use_low_mem_eigh=use_low_mem_eigh)
         v_a.delete()
         v_parts.append(np.asarray(gather_to_host(vp_a))[:n_q_ret])
         vp_a.delete()
@@ -506,7 +507,8 @@ def _check_shapes(operator_cart, source_coefficients, kgrid):
 
 def interpolate_band_operator(operator_cart, source_coefficients,
                               path_coefficients, kpath, kgrid, mesh, *,
-                              B_at_mu, image_record_fn=None):
+                              B_at_mu, image_record_fn=None,
+                              use_low_mem_eigh: bool = False):
     """Return (q_carrier,component,band,band) matrices in the path basis.
 
     ``operator_cart`` is (component,k,n,n), ``source_coefficients`` is
@@ -521,8 +523,9 @@ def interpolate_band_operator(operator_cart, source_coefficients,
     caller can take a receipt of it (``fh_interp.image_locality``) without a
     second image ever being resident.
     """
-    from bandstructure.fh_interp import (admit_node_route, node_fourier,
-                                         node_pair_table, node_route_map)
+    from bandstructure.fh_interp import (NODE_ROUTES, admit_node_route,
+                                         node_fourier, node_pair_table,
+                                         node_route_map)
     _check_shapes(operator_cart, source_coefficients, kgrid)
     rank = int(source_coefficients.shape[2])
     nq_carrier = int(path_coefficients.shape[0])
@@ -588,7 +591,9 @@ def interpolate_band_operator(operator_cart, source_coefficients,
                 f"band operator on the path ({width} x {rank}^2)",
                 _program_batch,
                 (q_tab, path_coefficients, operator_R, table["code"]),
-                rank=rank, mesh_xy=mesh, cache_key=scan_cache_key)
+                rank=rank, mesh_xy=mesh,
+                routes=("face",) if use_low_mem_eigh else NODE_ROUTES,
+                cache_key=scan_cache_key)
         parts.append(jax.block_until_ready(
             scans[width](q_tab, path_coefficients, operator_R, table["code"])))
         operator_R.delete()
@@ -660,19 +665,61 @@ def _grid_moments_expect_grid_kernel(mesh, route: str, table: dict,
         _build)
 
 
+def _grid_moments_expect_compact_kernel(mesh, route: str, table: dict,
+                                        n_comp: int):
+    """Component-batched compact ``node_fourier`` expectation kernel (no WS-box)."""
+    def _build():
+        from bandstructure.fh_interp import node_fourier, node_route_map
+
+        @partial(jax.jit, out_shardings=NamedSharding(mesh, P(None, None, ("x", "y"), None)))
+        def _expect_batch(O_R, code, V, Qz):
+            def one_plane(_, xs):
+                qz, v = xs
+                if route == "q-batched":
+                    O_q = node_fourier(
+                        qz, O_R, code, table, mesh, route="q-batched")
+                    out = jnp.einsum(
+                        "qan,qcab,qbn->cqn", jnp.conj(v), O_q, v,
+                        optimize=True).real
+                    return None, out
+
+                def one_q(q_one, v_one):
+                    O_q = node_fourier(
+                        q_one, O_R, code, table, mesh, route="face")
+                    return jnp.einsum(
+                        "qan,qcab,qbn->qcn", jnp.conj(v_one), O_q, v_one,
+                        optimize=True).real
+
+                d_q = node_route_map(route, one_q, qz, v)
+                return None, jnp.swapaxes(d_q, 0, 1)
+
+            _, D = jax.lax.scan(one_plane, None, (Qz, V), unroll=1)
+            return jnp.swapaxes(D, 0, 1)
+        return _expect_batch
+
+    return _cached_kernel(
+        ("grid_moments_expect_compact", _mesh_key(mesh), route,
+         table["_cache_key"], int(n_comp)),
+        _build)
+
+
 def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
-                 n_states, mesh, *, B_at_mu, ctilde, log_fn=None):
+                 n_states, mesh, *, B_at_mu, ctilde, log_fn=None,
+                 use_low_mem_eigh: bool = False):
     """Energies and band diagonals of the fitted states on a uniform q grid.
 
     Returns ``(E (Nq, n_states) Ry, D (n_op, Nq, n_states), newton
     residual)`` with q in C order over ``grid``.  Each ``q_z`` plane uses
-    a WS-box-pruned 2D FFT on the compact folded WS box (``O(Nx Ny log(Nx Ny))``
-    with zero FFT collectives) and component-batched operator evaluation.
+    a WS-box-pruned 2D FFT on the compact folded WS box when the grid plan
+    uses an FFT regime and fits within the 45% room guard, or compact
+    ``node_fourier`` summation otherwise.
     """
     from bandstructure.fh_interp import (
-        admit_node_route, coarse_start_block, log_top_block, newton_inv,
-        node_fold_box, node_fourier_grid, node_pair_table, node_route_map,
-        pair_ws_grid_plan, start_columns, top_block_eigh)
+        NODE_ROUTES, admit_node_route, coarse_start_block, log_top_block,
+        newton_inv, node_fold_box, node_fourier, node_fourier_grid,
+        node_pair_table, node_route_map, pair_ws_grid_plan,
+        pair_ws_grid_plan_uses_fft, start_columns, top_block_eigh)
+    from common.gpu_utils import shared_device_room
     a_f, n_f, shift = f_params
     Nx, Ny, Nz = (int(v) for v in grid)
     n_plane = Nx * Ny
@@ -697,8 +744,35 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
         np.array([a_f, n_f, shift], dtype=np.float64), rep)
     rank = int(fH_R.shape[-1])
     nk = int(fH_R.shape[0])
-    box_fH = node_fold_box(fH_R, code, grid_plan, mesh)
-    fH_R.delete()
+    _p_dev = max(1, int(mesh.size))
+    analytic_plane_bytes = (
+        float(carrier // _p_dev) * 16.0
+        * (3.0 * float(rank) * float(rank)
+           + 5.0 * float(rank) * float(int(ctilde.shape[1]) + 32)))
+    _qbat_room = shared_device_room("grid_moments.qbat_route")
+    _qbat_room_f = (float(_qbat_room)
+                    if isinstance(_qbat_room, (int, float, np.integer, np.floating))
+                    else 0.0)
+    _force_face = bool(use_low_mem_eigh) or (
+        _qbat_room_f > 0.0 and analytic_plane_bytes > 0.90 * _qbat_room_f
+    )
+    _n_box = int(grid_plan["n_box"])
+    _box_fH_b = 16.0 * float(_n_box) * float(rank) * float(rank) / float(_p_dev)
+    _fold_peak_need = 2.0 * _box_fH_b
+    _ws_room = shared_device_room("grid_moments.ws_box")
+    _ws_room_f = (float(_ws_room)
+                  if isinstance(_ws_room, (int, float, np.integer, np.floating))
+                  else 0.0)
+    _fft_q_count = 1 if _force_face else carrier
+    use_grid_fft = (
+        pair_ws_grid_plan_uses_fft(grid_plan, _fft_q_count, aligned_start=True)
+        and not (_ws_room_f > 0.0 and _fold_peak_need > 0.45 * _ws_room_f)
+    )
+    if use_grid_fft:
+        box_fH = node_fold_box(fH_R, code, grid_plan, mesh)
+        fH_R.delete()
+    else:
+        box_fH = None
 
     def _solve_program(route):
         p_idx = jnp.arange(carrier, dtype=jnp.int32) % n_plane
@@ -724,33 +798,73 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                            P(), P(), P()),
                 check_vma=False)
 
+            if use_grid_fft:
+                @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
+                def _solve_q(box_in, ctilde_in, columns_in, Qz_in, iz_in, fp):
+                    def one_plane(_, xs):
+                        qz, iz = xs
+                        x0 = jax.lax.with_sharding_constraint(
+                            coarse_start_block(ctilde_in, kgrid, qz, columns_in),
+                            q_mat_sh)
+                        fH_q_raw = node_fourier_grid(
+                            box_in, grid_plan, table, mesh, route="q-batched",
+                            hermitian=False, iz_slice=iz, iz_pad_to=carrier)
+                        return None, _sharded_plane(fH_q_raw, x0, fp)
+
+                    _, (E, V, res, steps, block_res) = jax.lax.scan(
+                        one_plane, None, (Qz_in, iz_in), unroll=1)
+                    return E, V, jnp.max(res), jnp.max(steps), jnp.max(block_res)
+                return _solve_q
+
             @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
-            def _solve_q(box_in, ctilde_in, columns_in, Qz_in, iz_in, fp):
-                def one_plane(_, xs):
-                    qz, iz = xs
+            def _solve_q_compact(fH_in, code_in, ctilde_in, columns_in, Qz_in, fp):
+                def one_plane(_, qz):
                     x0 = jax.lax.with_sharding_constraint(
                         coarse_start_block(ctilde_in, kgrid, qz, columns_in),
                         q_mat_sh)
-                    fH_q_raw = node_fourier_grid(
-                        box_in, grid_plan, table, mesh, route="q-batched",
-                        hermitian=False, iz_slice=iz, iz_pad_to=carrier)
+                    fH_q_raw = node_fourier(
+                        qz, fH_in, code_in, table, mesh, route="q-batched",
+                        hermitian=False)
                     return None, _sharded_plane(fH_q_raw, x0, fp)
+
+                _, (E, V, res, steps, block_res) = jax.lax.scan(
+                    one_plane, None, Qz_in, unroll=1)
+                return E, V, jnp.max(res), jnp.max(steps), jnp.max(block_res)
+            return _solve_q_compact
+
+        if use_grid_fft:
+            @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
+            def _solve(box_in, ctilde_in, columns_in, Qz_in, iz_in, fp):
+                def one_plane(_, xs):
+                    qz, iz = xs
+
+                    def one_q(q_one, q_idx):
+                        x0 = coarse_start_block(ctilde_in, kgrid, q_one, columns_in)
+                        fH_q = node_fourier_grid(
+                            box_in, grid_plan, table, mesh, route="face",
+                            q_start=q_idx[0], q_count=1)
+                        values, vectors, steps, block_res = top_block_eigh(
+                            fH_q, x0, (0, n_states))
+                        energies, residual = newton_inv(
+                            fp[0], fp[1], fp[2], values[:, :n_states].real)
+                        return (energies, vectors[:, :, :n_states], residual,
+                                steps, block_res)
+
+                    q_indices = p_idx * Nz + iz
+                    return None, node_route_map(route, one_q, qz, q_indices)
 
                 _, (E, V, res, steps, block_res) = jax.lax.scan(
                     one_plane, None, (Qz_in, iz_in), unroll=1)
                 return E, V, jnp.max(res), jnp.max(steps), jnp.max(block_res)
-            return _solve_q
+            return _solve
 
         @partial(jax.jit, out_shardings=(plane_q, plane_v, rep, rep, rep))
-        def _solve(box_in, ctilde_in, columns_in, Qz_in, iz_in, fp):
-            def one_plane(_, xs):
-                qz, iz = xs
-
-                def one_q(q_one, q_idx):
+        def _solve_compact(fH_in, code_in, ctilde_in, columns_in, Qz_in, fp):
+            def one_plane(_, qz):
+                def one_q(q_one):
                     x0 = coarse_start_block(ctilde_in, kgrid, q_one, columns_in)
-                    fH_q = node_fourier_grid(
-                        box_in, grid_plan, table, mesh, route="face",
-                        q_start=q_idx[0], q_count=1)
+                    fH_q = node_fourier(
+                        q_one, fH_in, code_in, table, mesh, route="face")
                     values, vectors, steps, block_res = top_block_eigh(
                         fH_q, x0, (0, n_states))
                     energies, residual = newton_inv(
@@ -758,73 +872,106 @@ def grid_moments(fH_R, f_params, operator_R_builders, kgrid, grid,
                     return (energies, vectors[:, :, :n_states], residual,
                             steps, block_res)
 
-                q_indices = p_idx * Nz + iz
-                return None, node_route_map(route, one_q, qz, q_indices)
+                return None, node_route_map(route, one_q, qz)
 
             _, (E, V, res, steps, block_res) = jax.lax.scan(
-                one_plane, None, (Qz_in, iz_in), unroll=1)
+                one_plane, None, Qz_in, unroll=1)
             return E, V, jnp.max(res), jnp.max(steps), jnp.max(block_res)
-        return _solve
+        return _solve_compact
 
     columns = device_put_process_local(start_columns(
         rank, int(ctilde.shape[1])), rep)
-    analytic_plane_bytes = (
-        float(carrier // max(int(mesh.size), 1)) * 16.0
-        * (4.0 * float(rank) * float(rank)
-           + 4.0 * float(rank) * float(int(ctilde.shape[1]) + 32)))
+    if use_grid_fft:
+        solve_args = (box_fH, ctilde, columns, Qz, iz_arr, f_params_dev)
+        solve_tag = f"moment grid fH(q) WS-FFT top block ({rank}^2)"
+        solve_key = ("grid_moments_solve_wsfft", _mesh_key(mesh),
+                     tuple(int(v) for v in kgrid), grid_plan["cache_key"],
+                     int(n_states))
+    else:
+        solve_args = (fH_R, code, ctilde, columns, Qz, f_params_dev)
+        solve_tag = f"moment grid fH(q) compact top block ({rank}^2)"
+        solve_key = ("grid_moments_solve_compact", _mesh_key(mesh),
+                     tuple(int(v) for v in kgrid), table["_cache_key"],
+                     int(n_states))
     route, _solve = admit_node_route(
-        f"moment grid fH(q) WS-FFT top block ({rank}^2)", _solve_program,
-        (box_fH, ctilde, columns, Qz, iz_arr, f_params_dev), rank=rank,
-        mesh_xy=mesh,
-        cache_key=("grid_moments_solve_wsfft", _mesh_key(mesh),
-                   tuple(int(v) for v in kgrid), grid_plan["cache_key"],
-                   int(n_states)),
-        analytic_bytes=analytic_plane_bytes)
+        solve_tag, _solve_program, solve_args, rank=rank, mesh_xy=mesh,
+        routes=("face",) if _force_face else NODE_ROUTES,
+        cache_key=solve_key,
+        analytic_bytes=None if _force_face else analytic_plane_bytes)
 
-    E, V, residual, steps, block_res = _solve(
-        box_fH, ctilde, columns, Qz, iz_arr, f_params_dev)
+    E, V, residual, steps, block_res = _solve(*solve_args)
     if log_fn is not None:
         steps_h, block_res_h = jax.device_get((steps, block_res))
         log_top_block(log_fn, "moments grid", int(ctilde.shape[1]),
                       steps_h, block_res_h)
     jax.block_until_ready(E)
-    box_fH.delete()
+    if box_fH is not None:
+        box_fH.delete()
+    else:
+        fH_R.delete()
 
     # Component-batched operator evaluation: accept either a single callable
     # returning (nk, n_op, rank, rank) or a sequence of per-component builders.
+    def _can_fold_o(width: int) -> bool:
+        if not (use_grid_fft and route == "q-batched"):
+            return False
+        if not pair_ws_grid_plan_uses_fft(grid_plan, carrier, aligned_start=True):
+            return False
+        o_room = shared_device_room("grid_moments.ws_box_op")
+        o_room_f = (float(o_room)
+                    if isinstance(o_room, (int, float, np.integer, np.floating))
+                    else 0.0)
+        box_o_b = 16.0 * float(_n_box) * float(width) * float(rank) * float(rank) / float(_p_dev)
+        return not (o_room_f > 0.0 and 2.0 * box_o_b > 0.45 * o_room_f)
+
     D_parts = []
     if callable(operator_R_builders):
         O_all = operator_R_builders()
         n_op = int(O_all.shape[1])
         b_comp = _component_batch_size(
-            n_op, int(grid_plan["n_box"]), rank, mesh,
+            n_op, int(grid_plan["n_box"]) if use_grid_fft else nk, rank, mesh,
             "orbital grid moments operator batch")
         for c0 in range(0, n_op, b_comp):
             c1 = min(c0 + b_comp, n_op)
-            box_O = node_fold_box(O_all[:, c0:c1], code, grid_plan, mesh)
-            expect_fn = _grid_moments_expect_grid_kernel(
-                mesh, route, table, grid_plan, n_plane, carrier, c1 - c0)
-            D_parts.append(jax.block_until_ready(expect_fn(box_O, V, iz_arr)))
-            box_O.delete()
+            width = c1 - c0
+            if _can_fold_o(width):
+                box_O = node_fold_box(O_all[:, c0:c1], code, grid_plan, mesh)
+                expect_fn = _grid_moments_expect_grid_kernel(
+                    mesh, route, table, grid_plan, n_plane, carrier, width)
+                D_parts.append(jax.block_until_ready(expect_fn(box_O, V, iz_arr)))
+                box_O.delete()
+            else:
+                expect_fn = _grid_moments_expect_compact_kernel(
+                    mesh, route, table, width)
+                D_parts.append(jax.block_until_ready(
+                    expect_fn(O_all[:, c0:c1], code, V, Qz)))
         O_all.delete()
     else:
         builders = list(operator_R_builders)
         n_op = len(builders)
         b_comp = _component_batch_size(
-            n_op, max(nk, int(grid_plan["n_box"])), rank, mesh,
-            "orbital grid moments operator batch")
+            n_op, max(nk, int(grid_plan["n_box"])) if use_grid_fft else nk,
+            rank, mesh, "orbital grid moments operator batch")
         for c0 in range(0, n_op, b_comp):
             c1 = min(c0 + b_comp, n_op)
+            width = c1 - c0
             O_list = [b() for b in builders[c0:c1]]
             O_batch = jnp.stack(O_list, axis=1)
             for arr in O_list:
                 arr.delete()
-            box_O = node_fold_box(O_batch, code, grid_plan, mesh)
-            O_batch.delete()
-            expect_fn = _grid_moments_expect_grid_kernel(
-                mesh, route, table, grid_plan, n_plane, carrier, c1 - c0)
-            D_parts.append(jax.block_until_ready(expect_fn(box_O, V, iz_arr)))
-            box_O.delete()
+            if _can_fold_o(width):
+                box_O = node_fold_box(O_batch, code, grid_plan, mesh)
+                O_batch.delete()
+                expect_fn = _grid_moments_expect_grid_kernel(
+                    mesh, route, table, grid_plan, n_plane, carrier, width)
+                D_parts.append(jax.block_until_ready(expect_fn(box_O, V, iz_arr)))
+                box_O.delete()
+            else:
+                expect_fn = _grid_moments_expect_compact_kernel(
+                    mesh, route, table, width)
+                D_parts.append(jax.block_until_ready(
+                    expect_fn(O_batch, code, V, Qz)))
+                O_batch.delete()
     del V
     D = D_parts[0] if len(D_parts) == 1 else jnp.concatenate(D_parts, axis=0)
     # C order over (x, y, z): pass index is z, plane row i*Ny + j.

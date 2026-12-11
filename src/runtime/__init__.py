@@ -168,6 +168,8 @@ __all__ = [
     "VERBOSE_FLAG",
     "VERBOSE_DECK_KEY",
     "DEBUG_PRINT_ENV",
+    "release_stage_caches",
+    "register_stage_cache_hook",
     "finalize_process",
     "run_main_and_finalize",
     "RuntimeStack",
@@ -2821,6 +2823,131 @@ def _enforce_cpu_mpi_thread_multiple(say) -> None:
         f"({provided.value}), queried through {wrapper}.")
 
 
+def _local_node_rank() -> int:
+    """Process-local rank on this compute node (0 when unknown or single-rank)."""
+    for var in (
+        "SLURM_LOCALID",
+        "OMPI_COMM_WORLD_LOCAL_RANK",
+        "PMI_LOCAL_RANK",
+        "MV2_COMM_WORLD_LOCAL_RANK",
+        "PALS_LOCAL_RANKID",
+    ):
+        raw = os.environ.get(var)
+        if raw is not None and raw.strip():
+            try:
+                return int(raw.strip())
+            except ValueError:
+                pass
+    return 0
+
+
+def _stage_nvrtc_headers_node_local(mesh, *, timeout_s: float = 15.0) -> str:
+    """Stage cuFFTDx/NVRTC headers node-locally before NVRTC compiles.
+
+    Warm cache (``.kconv_probe_ready_*.json`` stamp hit): launches
+    ``stage_nvrtc_headers()`` strictly asynchronously in the background on
+    local rank 0 with ZERO sleep/wait and ZERO global barrier.
+
+    Cold cache (stamp miss): launches ``stage_nvrtc_headers()`` on local rank 0
+    of EVERY node (so worker nodes stage their node-local headers in parallel),
+    and waits via ``wait_nvrtc_headers_cufftdx(...)`` ONLY on global rank 0
+    before rank-0-only ``probe_toolchain()``.  No barrier is needed here
+    because ``require_kconv(mesh)`` runs ``_demote_if_any_failed`` global sync;
+    omitting the barrier avoids any multi-node warm/cold stamp skew deadlock.
+    """
+    import sys
+    from ffi.fft import (
+        has_valid_kconv_ready_stamp,
+        kconv_backend,
+        stage_nvrtc_headers,
+        wait_nvrtc_headers_cufftdx,
+    )
+
+    if kconv_backend(mesh) != "mathdx":
+        return ""
+    spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+    main_name = spec.name if spec is not None else ""
+    if main_name and not main_name.startswith(("gw.", "bse.", "bandstructure.")):
+        return ""
+
+    # Warm-cache fast path: readiness stamp already valid -> fire-and-forget
+    # background staging on local rank 0 only, zero sleep and zero barrier.
+    if has_valid_kconv_ready_stamp(mesh):
+        return stage_nvrtc_headers() if _local_node_rank() == 0 else ""
+
+    # Cold-cache path: local rank 0 on EVERY node starts background staging so
+    # worker nodes are staged before later compiles, while ONLY global rank 0
+    # waits ahead of rank-0-only probe_toolchain().  Zero global barrier here
+    # (require_kconv() already synchronizes via _demote_if_any_failed).
+    staged = ""
+    if _local_node_rank() == 0:
+        staged = stage_nvrtc_headers()
+        if staged and _resolve_proc_id() == 0:
+            wait_nvrtc_headers_cufftdx(staged, timeout_s=timeout_s)
+    return staged
+
+
+#: Canonical ``(module_name, hook_name)`` stage-cache clear hooks invoked by
+#: :func:`release_stage_caches`.  Resolved via ``sys.modules`` only so
+#: ``runtime`` (L3) never eagerly imports physics or driver modules.
+_STAGE_CACHE_HOOK_SPECS: tuple[tuple[str, str], ...] = (
+    ("symmetry_maps.unfold_load", "clear_device_load_cache"),
+    ("common.wfn_transforms", "clear_gindex_dev_cache"),
+    ("gw.mpa.sector_sigma", "clear_sector_w_tables"),
+    ("gw.photon_sigma", "clear_photon_class_tables"),
+    ("bandstructure.fh_interp", "clear_node_tables"),
+    ("gw.mpa.sigma", "clear_w_loads"),
+)
+
+_REGISTERED_STAGE_CACHE_HOOKS: dict[str, object] = {}
+
+
+def register_stage_cache_hook(name: str, hook) -> None:
+    """Register a ``clear_*`` callable to be invoked by :func:`release_stage_caches`."""
+    if not callable(hook):
+        raise TypeError(f"register_stage_cache_hook: hook for {name!r} must be callable")
+    _REGISTERED_STAGE_CACHE_HOOKS[str(name)] = hook
+
+
+def release_stage_caches() -> tuple[str, ...]:
+    """Release all loaded module-level device-array stage caches cleanly.
+
+    Uses ``sys.modules`` lookups for canonical module hooks (never eagerly
+    importing unloaded drivers/services) plus any explicitly registered hooks.
+    Returns the tuple of hook names that were invoked.
+    """
+    import sys
+
+    invoked: list[str] = []
+    seen_fns: set[int] = set()
+
+    for mod_name, attr_name in _STAGE_CACHE_HOOK_SPECS:
+        mod = sys.modules.get(mod_name) or sys.modules.get(f"src.{mod_name}")
+        if mod is None:
+            continue
+        fn = getattr(mod, attr_name, None)
+        if not callable(fn) or id(fn) in seen_fns:
+            continue
+        seen_fns.add(id(fn))
+        try:
+            fn()
+            invoked.append(f"{mod_name}.{attr_name}")
+        except ImportError:
+            continue
+
+    for name, fn in list(_REGISTERED_STAGE_CACHE_HOOKS.items()):
+        if not callable(fn) or id(fn) in seen_fns:
+            continue
+        seen_fns.add(id(fn))
+        try:
+            fn()
+            invoked.append(name)
+        except ImportError:
+            continue
+
+    return tuple(invoked)
+
+
 def _enforce_required_ffi(mesh, *, announce: bool = True) -> None:
     """Startup enforcement of the FFI routes this platform selects — step 6b
     of :func:`initialize_communicator_stack`.
@@ -2840,24 +2967,19 @@ def _enforce_required_ffi(mesh, *, announce: bool = True) -> None:
     log.  An import failure of the gate modules themselves is a broken
     build and propagates for the same reason.
     """
-    from ffi.fft import require_fourier_plan, require_kconv, stage_nvrtc_headers
+    from ffi.fft import require_fourier_plan, require_kconv
     from ffi.gemm import GATE as _GEMM_GATE
 
     _GEMM_GATE.enforce(mesh, announce=announce)
+    # Stage cuFFTDx/NVRTC headers once per node (local rank 0 only) BEFORE
+    # require_kconv or prewarm runs any NVRTC compile so peer ranks read /tmp
+    # instead of opening thousands of headers concurrently over CFS/DVS.
+    _stage_nvrtc_headers_node_local(mesh)
     # The k-convolution router has no dial: it resolves by device vendor.  On
     # CUDA a missing nvidia-mathdx wheel or family target refuses here, and a
     # probe compile that fails on any rank sends every rank to the XLA
     # backend (docs/architecture/kconv.md#router).
-    backend = require_kconv(mesh, announce=announce)
-    # Kick off non-blocking NVRTC header staging only for GW/BSE drivers that
-    # actually run cuFFTDx; other drivers (kmeans_cli, kin_ion, dipole, ...)
-    # avoid staging 5,000+ headers unless they lazily enter a mathdx factory.
-    if backend == "mathdx":
-        import sys
-        spec = getattr(sys.modules.get("__main__"), "__spec__", None)
-        main_name = spec.name if spec is not None else ""
-        if main_name.startswith(("gw.", "bse.")):
-            stage_nvrtc_headers()
+    require_kconv(mesh, announce=announce)
     # LocalFourierPlan's CUDA leg is one custom call in the same library.
     require_fourier_plan(mesh, announce=announce)
 

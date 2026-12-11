@@ -196,19 +196,22 @@ def screening_host_staging_plan(
     mode_s = str(getattr(mode, "value", mode)).strip().lower()
     is_ppm = mode_s in ("gn_ppm", "hl_ppm")
 
-    qc = (int(qc_res) if qc_res is not None
+    qc = (max(1, min(n_q_i, int(qc_res))) if qc_res is not None
           else dyson_q_chunk(
               n_mu_i, n_q_i, ranks_i, budget, contexts=ctx,
               allocator_room=max(0.0, budget - 2.0 * QM - F),
           ))
     lu_res = max(0.0, float(lu_ws_res_bytes))
     lu_t2 = lu_res if lu_ws_t2_bytes is None else max(0.0, float(lu_ws_t2_bytes))
+    qb = max(1, min(qc, (128 << 20) // max(1, int(M))))
+    build_over_res = max(0.0, float(6 * qb - qc - 2) * M - lu_res)
+    build_over_t2 = max(0.0, 3.0 * M - lu_t2)
 
     slab_cap = float(256 << 20)
     persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
     n_w_persist = 2 if is_ppm else 1
 
-    resident_dyson = 2.0 * QM + float(2 * qc + 2) * M + F + lu_res + ctx
+    resident_dyson = 2.0 * QM + float(2 * qc + 2) * M + F + lu_res + ctx + build_over_res
     resident_persist = (
         (float(1 + n_w_persist) * QM + F + persist_stage) if persist_w0 else 0.0
     )
@@ -217,7 +220,7 @@ def screening_host_staging_plan(
     )
     resident_peak = max(resident_dyson, resident_persist, resident_fit)
 
-    dyson_t2 = 4.0 * M + F + lu_t2 + ctx
+    dyson_t2 = 4.0 * M + F + lu_t2 + ctx + build_over_t2
 
     def _resident(reason: str) -> ScreeningHostStagingPlan:
         return ScreeningHostStagingPlan(
@@ -971,7 +974,11 @@ def compute_screening(
     # Log route once rather than opening an outer LoopProgress bar that would
     # nest with lr_channels.begin/finish progress cards on n_q > 1 decks.
     from .production_report import log_stage_row
-    log_stage_row("screening route", "resident (batched)")
+    _res_nq = int(V_q.shape[0]) if hasattr(V_q, "shape") else int(getattr(meta, "nk_tot", 1))
+    _res_dyson = _dyson_la_route_label(
+        getattr(config.backend, "w_dyson_solver", "auto"),
+        meta, _res_nq, mesh_xy, host_staged_tier=0)
+    log_stage_row("screening route", f"resident (batched) · Dyson {_res_dyson}")
     n_requests = len(requests)
 
     def _store_role(role: str, idx: int, W: jax.Array) -> None:
@@ -1531,6 +1538,20 @@ def _resolve_direct_w0_spec(
     )
 
 
+def _dyson_la_route_label(dyson_solver, meta, nq: int, mesh_xy, *, host_staged_tier: int = 0) -> str:
+    """Return terse Dyson LA route tag (``'local-batch'`` or ``'dist-face'``) without raising."""
+    try:
+        from .w_isdf import _dyson_route_plan
+        n_rmu = int(getattr(meta, "n_rmu_padded", getattr(meta, "n_rmu", 1)))
+        route, _, _ = _dyson_route_plan(
+            dyson_solver, n_rmu, max(1, int(nq)), mesh_xy,
+            host_staged_tier=int(host_staged_tier),
+        )
+        return "local-batch" if route == "local" else "dist-face"
+    except Exception:
+        return "dist-face" if str(dyson_solver or "").strip().lower() == "distributed" else "local-batch"
+
+
 def _compute_static_w_host_staged(
     wfns,
     V_op_host,
@@ -1599,15 +1620,18 @@ def _compute_static_w_host_staged(
                 with timing.section("chi.compile", announce=True,
                                     label=f"{_w} chi0 compile"):
                     precompile_chi0(wfns, quad, meta, mesh_xy,
-                                    energy_reference=e_ref, selected_q=q_sel)
+                                    energy_reference=e_ref, selected_q=q_sel,
+                                    return_host_spill=True)
                 with timing.section(
                         "chi.exec", announce=True,
                         label=f"{_w} chi0 build "
                               f"({len(np.asarray(quad.tau))} tau nodes, "
                               f"{nq_solve if use_ibz_w else int(meta.nk_tot)} q, mu={_mu})"):
                     chi0_q = compute_chi0(wfns, quad, meta, mesh_xy,
-                                          energy_reference=e_ref, selected_q=q_sel)
-                    timing.stage_wait(chi0_q)
+                                          energy_reference=e_ref, selected_q=q_sel,
+                                          return_host_spill=True)
+                    if not collectives.is_host_spill(chi0_q):
+                        timing.stage_wait(chi0_q)
                 chi0_on_ibz = use_ibz_w
 
             static_disk_rows = None
@@ -1637,7 +1661,8 @@ def _compute_static_w_host_staged(
                         chi0_q_solve = slice_q_full_to_ibz(
                             chi0_q, sym.q_irr_full_idx, out_sharding=nat)
                     del chi0_q
-                    chi0_q_solve.block_until_ready()
+                    if not collectives.is_host_spill(chi0_q_solve):
+                        chi0_q_solve.block_until_ready()
             else:
                 if not V_op_host.is_whole_zone():
                     raise ValueError(
@@ -1651,9 +1676,12 @@ def _compute_static_w_host_staged(
 
             # Spill chi0(0) to QHostSpill BEFORE lr_channels.begin so full-Q chi0
             # is freed from GPU HBM before W.lr_channels runs 1-q contractions;
-            # slots remain intact in chi0_host until Tier-2 Dyson consumes them.
-            with timing.section("chi.spill_to_host"):
-                chi0_host = collectives.spill_to_q_host(chi0_q_solve, delete=True)
+            # when 2D sub-tile chi0 streamed directly into QHostSpill, reuse it directly.
+            if collectives.is_host_spill(chi0_q_solve):
+                chi0_host = chi0_q_solve
+            else:
+                with timing.section("chi.spill_to_host"):
+                    chi0_host = collectives.spill_to_q_host(chi0_q_solve, delete=True)
             del chi0_q_solve
             try:
                 from . import lr_channels
@@ -2107,13 +2135,16 @@ def compute_screening_host_staged(
 
     _disk_notes = []
     if disk_v is not None:
-        _disk_notes.append("disk_v")
+        _disk_notes.append("disk-V")
     if host_plan.disk_backed_w0:
-        _disk_notes.append("disk_w0")
-    _disk_suffix = f", {'+'.join(_disk_notes)}" if _disk_notes else ""
+        _disk_notes.append("direct-W0")
+    _disk_tag = "+".join(_disk_notes) if _disk_notes else "host-staged"
+    _hs_dyson = _dyson_la_route_label(
+        getattr(config.backend, "w_dyson_solver", "auto"),
+        meta, int(_v_shape_in[0]), mesh_xy, host_staged_tier=int(host_plan.dyson_tier))
     log_stage_row(
         "screening route",
-        f"host-staged 1-q (Dyson T{host_plan.dyson_tier}{_disk_suffix}, {host_plan.reason})",
+        f"1-q {_disk_tag} · Dyson {_hs_dyson}",
     )
 
     # Step 1: Static role
@@ -2263,27 +2294,33 @@ def compute_screening_host_staged(
                                     label=f"{_w} chi0 compile (ordered orientations)"):
                     precompile_chi0_imag_ordered(
                         wfns, quad_used, meta, mesh_xy, q_neg_index=_q_neg,
-                        energy_reference=e_ref, selected_q=q_sel_probe)
+                        energy_reference=e_ref, selected_q=q_sel_probe,
+                        return_host_spill=True)
                 with timing.section(
                         "chi.exec", announce=True,
                         label=f"{_w} chi0 build ORDERED ORIENTATIONS "
                               f"({nq_probe} q, mu={_mu})"):
                     chi0_probe = compute_chi0_imag_ordered(
                         wfns, quad_used, meta, mesh_xy, q_neg_index=_q_neg,
-                        energy_reference=e_ref, selected_q=q_sel_probe)
-                    timing.stage_wait(chi0_probe)
+                        energy_reference=e_ref, selected_q=q_sel_probe,
+                        return_host_spill=True)
+                    if not collectives.is_host_spill(chi0_probe):
+                        timing.stage_wait(chi0_probe)
             else:
                 with timing.section("chi.compile", announce=True,
                                     label=f"{_w} chi0 compile"):
                     precompile_chi0(wfns, quad_used, meta, mesh_xy,
-                                    energy_reference=e_ref, selected_q=q_sel_probe)
+                                    energy_reference=e_ref, selected_q=q_sel_probe,
+                                    return_host_spill=True)
                 with timing.section(
                         "chi.exec", announce=True,
                         label=f"{_w} chi0 build ({len(np.asarray(quad_used.tau))} tau nodes, "
                               f"{nq_probe} q, mu={_mu})"):
                     chi0_probe = compute_chi0(wfns, quad_used, meta, mesh_xy,
-                                              energy_reference=e_ref, selected_q=q_sel_probe)
-                    timing.stage_wait(chi0_probe)
+                                              energy_reference=e_ref, selected_q=q_sel_probe,
+                                              return_host_spill=True)
+                    if not collectives.is_host_spill(chi0_probe):
+                        timing.stage_wait(chi0_probe)
 
             # Determine whether the fit runs on W0's wedge (GN-PPM with IBZ) or full zone (HL-PPM / nosym).
             on_wedge_fit = (
@@ -2542,8 +2579,11 @@ def compute_screening_host_staged(
                 return None
 
             batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
-            with timing.section("chi.spill_to_host"):
-                chi_probe_in = collectives.spill_to_q_host(chi0_probe, delete=True)
+            if collectives.is_host_spill(chi0_probe):
+                chi_probe_in = chi0_probe
+            else:
+                with timing.section("chi.spill_to_host"):
+                    chi_probe_in = collectives.spill_to_q_host(chi0_probe, delete=True)
             del chi0_probe
 
             probe_progress_title = f"probe Dyson + {model_label} fit (1-q host-staged)"

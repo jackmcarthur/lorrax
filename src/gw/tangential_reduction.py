@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from functools import partial
 
 from distrib_la import Plan, diagonal_like, eigh_local, face_sharding, hermitian_part, mesh_platform, on_face
@@ -107,32 +108,48 @@ def _local_batch_plan(eigh, mesh):
     return None
 
 
-def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget, rounding,
-                             local_carrier, density_gram=False):
-    """Run even tangential reduction rank-locally via 1 all_to_all in and 1 all_to_all out."""
+_LOCAL_BATCH_EVEN_CACHE: dict = {}
+_LOCAL_BATCH_ORDERED_CACHE: dict = {}
+_FACE_DIAG_CACHE: dict = {}
+_GRAM_ROUNDING_CACHE: dict = {}
+
+
+def _mesh_cache_key(mesh):
+    return (
+        tuple(mesh.axis_names),
+        tuple(int(d.id) for d in np.asarray(mesh.devices).flat),
+        tuple(int(s) for s in mesh.devices.shape),
+    )
+
+
+def _freeze_key(obj):
+    if isinstance(obj, dict):
+        return tuple((str(k), _freeze_key(v)) for k, v in sorted(obj.items()))
+    if isinstance(obj, (list, tuple)):
+        return tuple(_freeze_key(v) for v in obj)
+    if isinstance(obj, np.generic):
+        return obj.item()
+    return obj
+
+
+def _get_even_local_batch_fn(mesh, *, has_rounding: bool, r_rows: int, gates,
+                             keep_budget, local_carrier, density_gram):
+    key = (
+        _mesh_cache_key(mesh),
+        bool(has_rounding),
+        int(r_rows),
+        _freeze_key(gates),
+        None if keep_budget is None else int(keep_budget),
+        None if local_carrier is None else int(local_carrier),
+        _freeze_key(density_gram),
+    )
+    fn = _LOCAL_BATCH_EVEN_CACHE.get(key)
+    if fn is not None:
+        return fn
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
 
-    g, h, output = pencil
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    ranks = px * py
-    nb = int(g.shape[0])
-    pad = (-nb) % ranks
-
-    g_p = _pad_batch_clone(g, nb, pad)
-    h_p = _pad_batch_clone(h, nb, pad)
-    o_p = _pad_batch_clone(output, nb, pad)
-    act_p = _pad_batch_clone(active_columns, nb, pad)
-    has_rounding = rounding is not None
-    if has_rounding:
-        r_pts_p = _pad_batch_clone(jnp.asarray(rounding["points"], jnp.complex128), nb, pad)
-        r_dnorm_p = _pad_batch_clone(jnp.asarray(rounding["derivative_norm"], jnp.float64), nb, pad)
-        r_rows = int(rounding["rows"])
-    else:
-        r_pts_p = jnp.zeros((nb + pad, 1), jnp.complex128)
-        r_dnorm_p = jnp.zeros((nb + pad, 1), jnp.float64)
-        r_rows = 0
-
     face = P(None, "x", "y")
     batch_1d = P(("x", "y"), None)
     rep = P()
@@ -159,11 +176,45 @@ def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget
         return (b_face, poles_rep, active_rep), diag_rep, coeff_face
 
     out_specs = ((face, rep, rep), rep, face)
-    (b_f, poles_r, active_r), diag_r, coeff_f = shard_map(
+    fn = jax.jit(shard_map(
         _work, mesh=mesh,
         in_specs=(face, face, face, batch_1d, batch_1d, batch_1d),
         out_specs=out_specs, check_vma=False,
-    )(g_p, h_p, o_p, act_p, r_pts_p, r_dnorm_p)
+    ))
+    _LOCAL_BATCH_EVEN_CACHE[key] = fn
+    return fn
+
+
+def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget, rounding,
+                             local_carrier, density_gram=False):
+    """Run even tangential reduction rank-locally via 1 all_to_all in and 1 all_to_all out."""
+    g, h, output = pencil
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ranks = px * py
+    nb = int(g.shape[0])
+    pad = (-nb) % ranks
+
+    g_p = _pad_batch_clone(g, nb, pad)
+    h_p = _pad_batch_clone(h, nb, pad)
+    o_p = _pad_batch_clone(output, nb, pad)
+    act_p = _pad_batch_clone(active_columns, nb, pad)
+    has_rounding = rounding is not None
+    if has_rounding:
+        r_pts_p = _pad_batch_clone(jnp.asarray(rounding["points"], jnp.complex128), nb, pad)
+        r_dnorm_p = _pad_batch_clone(jnp.asarray(rounding["derivative_norm"], jnp.float64), nb, pad)
+        r_rows = int(rounding["rows"])
+    else:
+        r_pts_p = jnp.zeros((nb + pad, 1), jnp.complex128)
+        r_dnorm_p = jnp.zeros((nb + pad, 1), jnp.float64)
+        r_rows = 0
+
+    fn = _get_even_local_batch_fn(
+        mesh, has_rounding=has_rounding, r_rows=r_rows, gates=gates,
+        keep_budget=keep_budget, local_carrier=local_carrier,
+        density_gram=density_gram,
+    )
+    (b_f, poles_r, active_r), diag_r, coeff_f = fn(
+        g_p, h_p, o_p, act_p, r_pts_p, r_dnorm_p)
     if pad:
         b_f = b_f[:nb]
         poles_r = poles_r[:nb]
@@ -173,31 +224,28 @@ def _reduce_even_local_batch(pencil, active_columns, *, mesh, gates, keep_budget
     return (b_f, poles_r, active_r), diag_r, coeff_f
 
 
-def _reduce_ordered_local_batch(pencil, active_columns, *, mesh, gates, keep_budget,
-                                retain_span, gram_keep, local_carrier,
-                                density_gram=False):
-    """Run ordered tangential reduction rank-locally via 1 all_to_all in and 1 all_to_all out."""
+def _get_ordered_local_batch_fn(mesh, *, full_sizes: tuple[int, int, int, int], half: int,
+                                gates, keep_budget, retain_span: bool, gram_keep,
+                                local_carrier, density_gram):
+    key = (
+        _mesh_cache_key(mesh),
+        tuple(int(s) for s in full_sizes),
+        int(half),
+        _freeze_key(gates),
+        None if keep_budget is None else int(keep_budget),
+        bool(retain_span),
+        _freeze_key(gram_keep),
+        None if local_carrier is None else int(local_carrier),
+        _freeze_key(density_gram),
+    )
+    fn = _LOCAL_BATCH_ORDERED_CACHE.get(key)
+    if fn is not None:
+        return fn
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
 
-    g, h, output, points = pencil
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    ranks = px * py
     p = py
-    nb = int(g.shape[0])
-    side = int(g.shape[-1])
-    finite = int(points.shape[-1])
-    half = finite // 2
-    n_inf = (side - finite) // 2
-    full_sizes = (half, half, n_inf, n_inf)
-    pad = (-nb) % ranks
-
-    g_p = _pad_batch_clone(g, nb, pad)
-    h_p = _pad_batch_clone(h, nb, pad)
-    o_p = _pad_batch_clone(output, nb, pad)
-    pts_p = _pad_batch_clone(points, nb, pad)
-    act_p = _pad_batch_clone(active_columns, nb, pad)
-
     face = P(None, "x", "y")
     batch_1d = P(("x", "y"), None)
     rep = P()
@@ -234,11 +282,42 @@ def _reduce_ordered_local_batch(pencil, active_columns, *, mesh, gates, keep_bud
 
     out_specs = (((face, rep, rep), (face, rep, rep), rep, face)
                  if retain_span else ((face, rep, rep), (face, rep, rep), rep))
-    res = shard_map(
+    fn = jax.jit(shard_map(
         _work, mesh=mesh,
         in_specs=(face, face, face, batch_1d, batch_1d),
         out_specs=out_specs, check_vma=False,
-    )(g_p, h_p, o_p, pts_p, act_p)
+    ))
+    _LOCAL_BATCH_ORDERED_CACHE[key] = fn
+    return fn
+
+
+def _reduce_ordered_local_batch(pencil, active_columns, *, mesh, gates, keep_budget,
+                                retain_span, gram_keep, local_carrier,
+                                density_gram=False):
+    """Run ordered tangential reduction rank-locally via 1 all_to_all in and 1 all_to_all out."""
+    g, h, output, points = pencil
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    ranks = px * py
+    nb = int(g.shape[0])
+    side = int(g.shape[-1])
+    finite = int(points.shape[-1])
+    half = finite // 2
+    n_inf = (side - finite) // 2
+    full_sizes = (half, half, n_inf, n_inf)
+    pad = (-nb) % ranks
+
+    g_p = _pad_batch_clone(g, nb, pad)
+    h_p = _pad_batch_clone(h, nb, pad)
+    o_p = _pad_batch_clone(output, nb, pad)
+    pts_p = _pad_batch_clone(points, nb, pad)
+    act_p = _pad_batch_clone(active_columns, nb, pad)
+
+    fn = _get_ordered_local_batch_fn(
+        mesh, full_sizes=full_sizes, half=half, gates=gates,
+        keep_budget=keep_budget, retain_span=retain_span, gram_keep=gram_keep,
+        local_carrier=local_carrier, density_gram=density_gram,
+    )
+    res = fn(g_p, h_p, o_p, pts_p, act_p)
     if pad:
         res = jax.tree.map(lambda x: x[:nb], res)
     return res
@@ -254,16 +333,13 @@ def _face_mesh_for(a, matrix_sharding=None):
     return None
 
 
-def _face_diagonal_real(a, matrix_sharding=None):
-    """Real diagonal ``[b, R]`` of ``[b, R, R]`` without gathering a face-sharded matrix."""
-    mesh = _face_mesh_for(a, matrix_sharding)
-    side = int(a.shape[-1])
-    if mesh is None:
-        return jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1))
+def _get_face_diagonal_real_fn(mesh, side: int):
+    key = (_mesh_cache_key(mesh), int(side))
+    fn = _FACE_DIAG_CACHE.get(key)
+    if fn is not None:
+        return fn
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
-    if side % px or side % py:
-        return jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1))
-    rx, ry = side // px, side // py
+    rx, ry = int(side) // px, int(side) // py
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
 
@@ -275,8 +351,22 @@ def _face_diagonal_real(a, matrix_sharding=None):
         diag_x = jax.lax.psum(loc, "y")  # exact-reduce: at most one y-rank owns each diagonal entry
         return jax.lax.all_gather(diag_x, "x", axis=-1, tiled=True)
 
-    return shard_map(_local, mesh=mesh, in_specs=P(None, "x", "y"),
-                     out_specs=P(), check_vma=False)(a)
+    fn = jax.jit(shard_map(_local, mesh=mesh, in_specs=P(None, "x", "y"),
+                           out_specs=P(), check_vma=False))
+    _FACE_DIAG_CACHE[key] = fn
+    return fn
+
+
+def _face_diagonal_real(a, matrix_sharding=None):
+    """Real diagonal ``[b, R]`` of ``[b, R, R]`` without gathering a face-sharded matrix."""
+    mesh = _face_mesh_for(a, matrix_sharding)
+    side = int(a.shape[-1])
+    if mesh is None:
+        return jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1))
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if side % px or side % py:
+        return jnp.real(jnp.diagonal(a, axis1=-2, axis2=-1))
+    return _get_face_diagonal_real_fn(mesh, side)(a)
 
 
 def _metric_inverse_root(metric, *, matmul, tolerance, matrix_sharding=None, reference_side=None):
@@ -324,7 +414,7 @@ def _metric_inverse_root(metric, *, matmul, tolerance, matrix_sharding=None, ref
 
 
 
-_UNIT_ROUNDOFF = float(jnp.finfo(jnp.float64).eps) / 2
+_UNIT_ROUNDOFF = float(np.finfo(np.float64).eps) / 2
 
 
 def _frobenius_by_rows(entry, rows, block=512):
@@ -353,6 +443,49 @@ def _divided_difference_scale(x, xr, o, orow, d, drow):
     conf = den <= 8 * jnp.finfo(jnp.float64).eps * mag
     return jnp.where(conf, 0.5 * (drow[:, :, None] + d[:, None, :]),
                      (orow[:, :, None] + o[:, None, :]) / jnp.where(conf, 1.0, den))
+
+
+def _get_gram_rounding_sharded_fn(mesh, side: int, finite: int):
+    key = (_mesh_cache_key(mesh), int(side), int(finite))
+    fn = _GRAM_ROUNDING_CACHE.get(key)
+    if fn is not None:
+        return fn
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    world = int(mesh.size)
+    py = int(mesh.shape["y"])
+    per_rank = -(-int(side) // world)
+    blk = min(512, max(1, per_rank))
+
+    def _sharded(sc, x_arr, d_arr, o_arr):
+        inf = jnp.arange(side) >= finite
+        starts = jnp.arange(-(-per_rank // blk)) * blk
+        rank = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
+        row0 = rank * per_rank
+
+        def one(start):
+            idx = row0 + start + jnp.arange(blk)
+            valid = (idx < side) & ((start + jnp.arange(blk)) < per_rank)
+            clamped = jnp.minimum(idx, side - 1)
+            ri, ci = inf[clamped][None, :, None], inf[None, None, :]
+            orow = o_arr[:, clamped]
+            finite_block = _divided_difference_scale(
+                x_arr, x_arr[:, clamped], o_arr, orow, d_arr, d_arr[:, clamped])
+            mixed = jnp.where(ri, o_arr[:, None, :], orow[:, :, None])
+            moments = 0.5 * (orow[:, :, None] + o_arr[:, None, :])
+            value = jnp.where(ri & ci, moments, jnp.where(ri | ci, mixed, finite_block))
+            val = sc[:, clamped][:, :, None] * value * sc[:, None, :]
+            return jnp.sum(jnp.where(valid[None, :, None], val, 0.0) ** 2, axis=(-2, -1))
+
+        loc = jnp.sum(jax.lax.map(one, starts), axis=0)
+        return jnp.sqrt(ordered_psum(loc, ("x", "y")))
+
+    fn = jax.jit(shard_map(
+        _sharded, mesh=mesh, in_specs=(P(), P(), P(), P()),
+        out_specs=P(), check_vma=False))
+    _GRAM_ROUNDING_CACHE[key] = fn
+    return fn
 
 
 def gram_rounding_floor(scale, rounding, output_norm, *, finite, matrix_sharding=None):
@@ -396,30 +529,7 @@ def gram_rounding_floor(scale, rounding, output_norm, *, finite, matrix_sharding
 
     mesh = _face_mesh_for(scale, matrix_sharding)
     if mesh is not None:
-        from jax import shard_map
-        from jax.sharding import PartitionSpec as P
-        world = int(mesh.size)
-        py = int(mesh.shape["y"])
-        per_rank = -(-side // world)
-        blk = min(512, max(1, per_rank))
-        starts = jnp.arange(-(-per_rank // blk)) * blk
-
-        def _sharded(sc, x_arr, d_arr, o_arr):
-            rank = jax.lax.axis_index("x") * py + jax.lax.axis_index("y")
-            row0 = rank * per_rank
-
-            def one(start):
-                idx = row0 + start + jnp.arange(blk)
-                valid = (idx < side) & ((start + jnp.arange(blk)) < per_rank)
-                val = _entry_rows(sc, x_arr, d_arr, o_arr, jnp.minimum(idx, side - 1))
-                return jnp.sum(jnp.where(valid[None, :, None], val, 0.0) ** 2, axis=(-2, -1))
-
-            loc = jnp.sum(jax.lax.map(one, starts), axis=0)
-            return jnp.sqrt(ordered_psum(loc, ("x", "y")))
-
-        return gamma_n * shard_map(
-            _sharded, mesh=mesh, in_specs=(P(), P(), P(), P()),
-            out_specs=P(), check_vma=False)(scale, x, d, o)
+        return gamma_n * _get_gram_rounding_sharded_fn(mesh, side, int(finite))(scale, x, d, o)
 
     return gamma_n * _frobenius_by_rows(lambda idx: _entry_rows(scale, x, d, o, idx), side)
 

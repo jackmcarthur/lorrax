@@ -651,7 +651,10 @@ def _face_embed_active_U(U_active, *, nb_full: int, a_lo: int, mesh_xy: Mesh):
     """
     U_active = jnp.asarray(U_active, dtype=jnp.complex128)
     nk = int(U_active.shape[0])
-    sharding = NamedSharding(mesh_xy, P(None, 'x', 'y'))
+    nb_full = int(nb_full)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    can_xy = (nb_full % px == 0 and nb_full % py == 0)
+    sharding = NamedSharding(mesh_xy, P(None, 'x', 'y') if can_xy else P(None, None, None))
     eye = jax.lax.with_sharding_constraint(jnp.broadcast_to(
         jnp.eye(nb_full, dtype=jnp.complex128)[None, :, :],
         (nk, nb_full, nb_full)), sharding)

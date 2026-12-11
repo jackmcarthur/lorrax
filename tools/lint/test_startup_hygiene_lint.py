@@ -692,6 +692,150 @@ def test_no_top_level_numpy_in_cli_preruntimes():
     )
 
 
+# ---------------------------------------------------------------------------
+# Rule 8 (Wave 27C R1): No top-level bootstrap(), jax.config.update(),
+# eager jax.*/jnp.* calls, or time.sleep() on warm startup path in runtime
+# ---------------------------------------------------------------------------
+
+#: Top-level ``jax.*`` / ``jnp.*`` call targets allowed at module import time.
+_ALLOWED_TOP_LEVEL_JAX_CALLS = frozenset({
+    "jax.jit",
+    "jax.sharding.PartitionSpec",
+    "jax.tree_util.register_pytree_node",
+    "jax.tree_util.register_pytree_node_class",
+    "jax.tree_util.register_dataclass",
+    "jnp.dtype",
+    "jax.numpy.dtype",
+})
+
+
+def scan_top_level_startup_and_jax_hazards(
+    source: str,
+    relpath: str,
+) -> list[tuple[int, str, str]]:
+    """Return ``[(lineno, kind, snippet)]`` for import-time startup/JAX hazards.
+
+    Flags top-level (outside ``def``/``class``/``if __name__ == '__main__':``/
+    ``if TYPE_CHECKING:``):
+    - ``bootstrap()`` calls;
+    - ``jax.config.update(...)`` / ``config.update(...)`` calls;
+    - ``jax.*`` / ``jnp.*`` / ``jax.numpy.*`` calls outside
+      :data:`_ALLOWED_TOP_LEVEL_JAX_CALLS`.
+    """
+    tree = ast.parse(source, filename=relpath)
+    lines = source.splitlines()
+    hits: list[tuple[int, str, str]] = []
+
+    def _walk(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.If) and (
+            _is_main_guard(node.test) or _is_type_checking_guard(node.test)
+        ):
+            for stmt in node.orelse:
+                _walk(stmt)
+            return
+        if isinstance(node, ast.Call):
+            fn_src = ast.unparse(node.func)
+            snippet = lines[node.lineno - 1].strip()
+            if fn_src == "bootstrap" or fn_src.endswith(".bootstrap"):
+                hits.append((node.lineno, "top-level bootstrap()", snippet))
+            elif fn_src in ("jax.config.update", "config.update") or fn_src.endswith(".config.update"):
+                hits.append((node.lineno, "top-level jax.config.update()", snippet))
+            elif fn_src.startswith(("jax.", "jnp.")) and fn_src not in _ALLOWED_TOP_LEVEL_JAX_CALLS:
+                hits.append((node.lineno, f"top-level {fn_src}()", snippet))
+        for child in ast.iter_child_nodes(node):
+            _walk(child)
+
+    for stmt in tree.body:
+        _walk(stmt)
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def scan_runtime_sleep_on_warm_startup(
+    source: str,
+    relpath: str = "src/runtime/__init__.py",
+) -> list[tuple[int, str]]:
+    """Flag any ``time.sleep(...)`` / ``sleep(...)`` call in ``src/runtime/__init__.py``
+    and verify ``_stage_nvrtc_headers_node_local`` checks ``has_valid_kconv_ready_stamp``
+    before any ``barrier`` or wait call."""
+    tree = ast.parse(source, filename=relpath)
+    lines = source.splitlines()
+    hits: list[tuple[int, str]] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = _call_name(node)
+            if name == "sleep":
+                hits.append((node.lineno, lines[node.lineno - 1].strip()))
+
+    funcs = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_stage_nvrtc_headers_node_local"
+    ]
+    if not funcs:
+        hits.append((-1, "missing def _stage_nvrtc_headers_node_local"))
+    else:
+        fn = funcs[0]
+        stamp_lines: list[int] = []
+        barrier_lines: list[int] = []
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Call):
+                cname = _call_name(node)
+                if cname == "has_valid_kconv_ready_stamp":
+                    stamp_lines.append(node.lineno)
+                elif cname == "barrier":
+                    barrier_lines.append(node.lineno)
+        if not stamp_lines:
+            hits.append((fn.lineno, "_stage_nvrtc_headers_node_local must check has_valid_kconv_ready_stamp(mesh) first"))
+        elif barrier_lines and min(stamp_lines) >= min(barrier_lines):
+            hits.append((min(stamp_lines), "has_valid_kconv_ready_stamp must precede barrier()"))
+
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def test_no_top_level_bootstrap_config_or_jax_calls():
+    """Zero top-level bootstrap(), jax.config.update(), or eager jax.*/jnp.* calls repo-wide."""
+    files = _repo_sources(ROOT)
+    assert len(files) > 200, f"scanned only {len(files)} files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding="utf-8")
+        if not any(tok in text for tok in ("bootstrap", "config.update", "jax.", "jnp.")):
+            continue
+        for ln, kind, snippet in scan_top_level_startup_and_jax_hazards(text, rel):
+            violations.append(f"{rel}:{ln} [{kind}]: {snippet}")
+
+    assert not violations, (
+        "GATE startup-no-top-level-jax-or-bootstrap: got top-level startup/JAX hazard(s) ["
+        + " | ".join(violations) + "]; "
+        "want zero top-level bootstrap(), jax.config.update(), or eager jax.*/jnp.* calls; "
+        "why import-time JAX calls trigger backend init or XLA compiles ahead of runtime startup; "
+        "fix move bootstrap() into main(), rely on runtime JAX_ENABLE_X64=1, and use numpy for host constants."
+    )
+
+
+def test_no_sleep_on_warm_startup_path_in_runtime():
+    """Zero time.sleep() in src/runtime/__init__.py; warm stamp hit skips waits and barriers."""
+    path = ROOT / "src" / "runtime" / "__init__.py"
+    hits = scan_runtime_sleep_on_warm_startup(
+        path.read_text(encoding="utf-8"),
+        path.relative_to(ROOT).as_posix(),
+    )
+    assert not hits, (
+        "GATE startup-no-warm-sleep: got sleep/ordering violation(s) in src/runtime/__init__.py ["
+        + " | ".join(f"L{ln}: {s}" for ln, s in hits) + "]; "
+        "want zero time.sleep() in src/runtime/__init__.py and has_valid_kconv_ready_stamp() "
+        "checked first in _stage_nvrtc_headers_node_local; "
+        "why polling sleep on warm caches adds seconds of startup latency and global barrier overhead; "
+        "fix check the readiness stamp first and launch stage_nvrtc_headers() strictly async on hit."
+    )
+
+
 # ===========================================================================
 # Negative & positive control self-tests (prove every rule actually fires)
 # ===========================================================================
@@ -860,6 +1004,50 @@ def test_control_no_top_level_numpy_in_preruntimes():
     )
     lazy_hits = scan_pre_runtime_driver_heavy_imports(bad_lazy_driver, "src/gw/bad_lazy_cli.py")
     assert [ln for ln, _ in lazy_hits] == [5], lazy_hits
+
+
+def test_control_no_top_level_bootstrap_config_or_jax_calls():
+    bad = (
+        "from runtime import bootstrap\n"
+        "import jax\n"
+        "import jax.numpy as jnp\n"
+        "from jax import config\n"
+        "bootstrap()\n"
+        "jax.config.update('jax_enable_x64', True)\n"
+        "config.update('jax_enable_x64', True)\n"
+        "EPS = float(jnp.finfo(jnp.float64).eps)\n"
+        "DEV = jax.devices()\n"
+        "DT = (jnp.dtype(jnp.float64),)\n"
+        "jax.tree_util.register_dataclass(object)\n"
+        "def ok():\n"
+        "    bootstrap()\n"
+        "    jax.config.update('jax_enable_x64', True)\n"
+        "    return jnp.zeros(1)\n"
+        "if __name__ == '__main__':\n"
+        "    bootstrap()\n"
+    )
+    hits = scan_top_level_startup_and_jax_hazards(bad, "src/bse/bad_top.py")
+    assert [ln for ln, _, _ in hits] == [5, 6, 7, 8, 9], hits
+
+
+def test_control_no_sleep_on_warm_startup_path():
+    bad = (
+        "import time\n"
+        "def _stage_nvrtc_headers_node_local(mesh):\n"
+        "    time.sleep(0.02)\n"
+        "    barrier('nvrtc_header_stage')\n"
+    )
+    hits = scan_runtime_sleep_on_warm_startup(bad, "src/runtime/__init__.py")
+    assert len(hits) == 2, hits
+
+    good = (
+        "def _stage_nvrtc_headers_node_local(mesh):\n"
+        "    if has_valid_kconv_ready_stamp(mesh):\n"
+        "        return stage_nvrtc_headers()\n"
+        "    barrier('nvrtc_header_stage')\n"
+        "    return ''\n"
+    )
+    assert scan_runtime_sleep_on_warm_startup(good, "src/runtime/__init__.py") == []
 
 
 # ===========================================================================

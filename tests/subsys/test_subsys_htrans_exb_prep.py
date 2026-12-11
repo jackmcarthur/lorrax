@@ -229,7 +229,8 @@ def test_htransform_svqb_ws_fft_q_local_parseval_and_galerkin_cache(mesh2x2, tmp
     hlo_a = exe_a.as_text()
     assert _while_body_collectives(hlo_a) == [] and not [ln for ln in hlo_a.splitlines() if "all-reduce(" in ln and re.search(r"\b[us](32|64)\b", ln)]
     # admit_node_route analytic fast path skips agreed_chunk
-    with wf.patched(aot_memory, agreed_chunk=lambda *a, **k: (_ for _ in ()).throw(AssertionError("skip"))):
+    from lxkit import memory as _lx_mem
+    with wf.patched(_lx_mem, room=lambda **k: 1 << 30), wf.patched(aot_memory, agreed_chunk=lambda *a, **k: (_ for _ in ()).throw(AssertionError("skip"))):
         rt, fn_r = fh_interp.admit_node_route("an_fast", lambda _: jax.jit(lambda v: v * 2.0), (wf.put_rep(np.ones(4), mesh2x2),), rank=16, mesh_xy=mesh2x2, cache_key=("an_k", 1), analytic_bytes=1024.0)
         assert rt == "q-batched" and fh_interp.admit_node_route("an_fast", lambda _: jax.jit(lambda v: v * 2.0), (wf.put_rep(np.ones(4), mesh2x2),), rank=16, mesh_xy=mesh2x2, cache_key=("an_k", 1), analytic_bytes=1024.0)[1] is fn_r
 
@@ -253,7 +254,7 @@ def test_htransform_svqb_ws_fft_q_local_parseval_and_galerkin_cache(mesh2x2, tmp
     write_galerkin_basis(gh5, bi, wfn=wfn_g, meta=meta_g, centroid_indices=c_idx, bispinor=False, refit_rcond=1e-3, mesh_xy=mesh2x2)
     slabs, orig_rs = [], SlabIO.read_slab
     with patch.object(SlabIO, "read_slab", lambda self, name, *a, **kw: (slabs.append(name), orig_rs(self, name, *a, **kw))[1]):
-        bl = read_galerkin_basis(gh5, wfn=wfn_g, meta=meta_g, centroid_indices=c_idx, node_indices=n_idx, band_range=(0, 4), bispinor=False, refit_rcond=1e-3, mesh_xy=mesh2x2, need_backmap=False, ctilde_spec=P(None, None, "x"))
+        bl = read_galerkin_basis(gh5, wfn=wfn_g, meta=meta_g, centroid_indices=c_idx, node_indices=n_idx, band_range=(0, 4), bispinor=False, refit_rcond=1e-3, mesh_xy=mesh2x2, need_backmap=False, ctilde_spec=P(None, None, ("x", "y")))
     assert slabs == ["galerkin_ctilde"] and bl.loewdin is None and bl.basis_at_nodes.nodal is None and fh_interp.compact_galerkin_state(bl.ctilde, mesh2x2, log_fn=lambda *_: None) is bl.ctilde
     # resolve_qp_hamiltonian_state SlabIO & non-unitary refusal
     U_qp = np.stack([np.linalg.qr(wf.cgrand(rng, 4, 4))[0] for _ in range(nk)])

@@ -652,10 +652,10 @@ class PsiGStore:
         # that device only: the collectives service's zero-collective
         # per-device restore, never a replicated or gathered payload.
         from common.collectives import (
-            HostSpill, device_put_process_local, restore_from_host)
+            HostSpill, _ordered_local_devices, device_put_process_local, restore_from_host)
         row_sharding = NamedSharding(self.mesh, P(("x", "y"), None, None))
         shards = []
-        for dev in row_sharding.addressable_devices:
+        for dev in _ordered_local_devices(row_sharding, list(self.mesh.local_devices)):
             o, _ = owners[dev]
             pick = np.flatnonzero(owner == o)
             block = np.zeros((n_loc, ns, ngkmax), dtype=np.complex128)

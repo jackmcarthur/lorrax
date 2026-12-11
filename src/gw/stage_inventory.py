@@ -165,7 +165,8 @@ def validation_width(d: Deck, P: int, *, budget: float | None = None) -> int:
 def chi0_route(d: Deck, P: int, *, budget: float | None = None,
                tile_bytes: int | None = None,
                mesh_shape: tuple[int, int] | None = None,
-               v_on_host: bool = False) -> dict:
+               v_on_host: bool = False,
+               platform: str = "CUDA") -> dict:
     """χ₀'s sum-band layout and its bytes (subtile_stream.prepare_green_operands, the fused minimax
     kernel w_isdf._get_chi_minimax_kernel_fused), per rank.
 
@@ -197,6 +198,39 @@ def chi0_route(d: Deck, P: int, *, budget: float | None = None,
                     banks=banks, acc0=acc0, window=window,
                     source=f"axis banks (px+py)/2 F + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
                            "row window")
+    is_cpu = str(platform or "CUDA").strip().upper() == "CPU"
+    if not is_cpu:
+        # Wave 27C: 2D (mu_b, nu_c) sub-tile "axis" shrinks psi banks by (1/N_mu, 1/N_nu);
+        # when v_on_host=True, acc0 also streams directly into QHostSpill (shrinking acc0 by
+        # 1/(N_mu*N_nu)), whereas resident screening keeps acc0 resident on GPU.
+        room = lim - residents
+        if room > 0.0:
+            mu_loc = max(1, mu // px)
+            nu_loc = max(1, mu // py)
+            max_n_mu = min(32, mu_loc)
+            max_n_nu = min(32, nu_loc)
+            candidates = sorted(
+                (n_mu * n_nu, n_nu, n_mu)
+                for n_nu in range(1, max_n_nu + 1)
+                for n_mu in range(n_nu, max_n_mu + 1)
+                if not (n_mu == 1 and n_nu == 1)
+            )
+            for _area, n_nu, n_mu in candidates:
+                s_mu = max(1, math.ceil(mu_loc / n_mu))
+                s_nu = max(1, math.ceil(nu_loc / n_nu))
+                psi_sub = C16 * d.n_parent * d.ns * nb * (s_mu + s_nu)
+                acc_sub = C16 * d.nq * s_mu * s_nu if v_on_host else acc0
+                row_sub = C16 * (2 * d.n_parent * d.ns * d.ns * s_nu + 2 * d.nk * s_nu + d.n_parent * d.ns * nb)
+                win_sub = min(tile, s_mu * row_sub)
+                if psi_sub + acc_sub + win_sub <= 0.90 * room:
+                    spill_tag = ", host-spill" if v_on_host else ", resident acc0"
+                    return dict(
+                        layout="axis", subtile_2d=(n_mu, n_nu),
+                        residents=residents, xla=psi_sub + acc_sub + win_sub,
+                        banks=psi_sub, acc0=acc_sub, window=win_sub,
+                        source=(f"axis {n_mu}x{n_nu} sub-tiles (S={s_mu}x{s_nu}{spill_tag}) "
+                                f"+ one {win_sub / GB:.2f} GB row window"),
+                    )
     return dict(layout="face", residents=residents, xla=consumer,
                 banks=0.0, acc0=acc0, window=window,
                 source=f"face (borrowed canonical faces) + chi0 [nq, mu, mu] + one {window / GB:.2f} GB "
@@ -284,8 +318,96 @@ def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
     price = sigma_pass_bytes(
         **sizes, R=R, passes=len(windows), sum_layout=sum_layout,
         stores_rows_in_kernel=stores_rows_in_kernel, fused_w=fused_w,
+        conj_on_load=(plat_u in ("CUDA", "ROCM")),
         scratch=scratch_fn)
     return price["new"]
+
+
+def sigma_subtile_2d_route(
+    d: Deck,
+    P: int,
+    *,
+    base_no_poles: float,
+    pole_store: float,
+    budget: float,
+    platform: str = "CUDA",
+    mesh_shape: tuple[int, int] | None = None,
+) -> dict | None:
+    """Analytical 2D ``(N_mu, N_nu)`` sub-tile ``"axis"`` Sigma route mirroring ``choose_sigma_pole_slabs``."""
+    from gw.ppm_tau_kernel import sigma_pass_bytes, sigma_row_plan
+    from ffi.fft import kdft_kbox_refusal, kdft_refusal, klead_unfold_scratch_bytes
+
+    plat_u = str(platform or "CUDA").strip().upper()
+    if plat_u == "CPU":
+        return None
+    room_before_poles = float(budget) - float(base_no_poles)
+    if room_before_poles <= 0.0:
+        return None
+    px, py = _mesh_shape(P, mesh_shape)
+    u = _units(d, P)
+    mu_loc = max(1, u["mu"] // px)
+    nu_loc = max(1, u["mu"] // py)
+    fused_w = plat_u == "CUDA"
+    rocm_kbox_ok = (plat_u == "ROCM") and (kdft_kbox_refusal(d.kgrid, d.ns) == "")
+    stores_rows_in_kernel = fused_w or rocm_kbox_ok
+    rocm_hipfft_fallback = (
+        (plat_u == "ROCM")
+        and (not rocm_kbox_ok)
+        and (kdft_refusal(d.kgrid) != "")
+    )
+    sizes = dict(
+        nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=u["nb"], nb_sig=_pad(d.nb_qp, P),
+        n_rmu=u["mu"], ns=d.ns, px=px, py=py, partner=int(d.trs), static=False,
+    )
+    g = max(1, -(-mu_loc // 256))
+    cuts_fn = lambda: range(g, mu_loc, g)
+
+    def _scratch_for(nu_val: int):
+        if fused_w:
+            return lambda rows: klead_unfold_scratch_bytes(
+                d.kgrid, d.ns, int(rows) * int(nu_val), optin=OPTIN_SMEM, fused_w=True)
+        if rocm_hipfft_fallback:
+            return lambda rows: klead_unfold_scratch_bytes(
+                d.kgrid, d.ns, int(rows) * int(nu_val), optin=0, fused_w=False)
+        return lambda _rows: 0
+
+    max_n_mu = min(32, mu_loc)
+    max_n_nu = min(32, nu_loc)
+    candidates = sorted(
+        (n_mu * n_nu, n_nu, n_mu)
+        for n_nu in range(1, max_n_nu + 1)
+        for n_mu in range(n_nu, max_n_mu + 1)
+        if not (n_mu == 1 and n_nu == 1)
+    )
+    row_plan_cache: dict[int, tuple[int, int]] = {}
+    target_room = 0.92 * room_before_poles
+    for _area, n_nu, n_mu in candidates:
+        s_mu = max(1, math.ceil(mu_loc / n_mu))
+        s_nu = max(1, math.ceil(nu_loc / n_nu))
+        rp = row_plan_cache.get(s_nu)
+        if rp is None:
+            r_e, w_e = sigma_row_plan(**sizes, cuts=cuts_fn, fused_w=fused_w, nu_override=s_nu)
+            rp = row_plan_cache[s_nu] = (int(r_e), len(w_e))
+        r_est, p_est = rp
+        pass_est = sigma_pass_bytes(
+            **sizes, R=r_est, passes=p_est, sum_layout="axis",
+            stores_rows_in_kernel=stores_rows_in_kernel, fused_w=fused_w,
+            conj_on_load=(plat_u in ("CUDA", "ROCM")),
+            local_rows_override=s_mu, nu_override=s_nu,
+            scratch=_scratch_for(s_nu),
+        )
+        poles_sub = float(pole_store) * (float(s_mu) / float(mu_loc)) * (float(s_nu) / float(nu_loc))
+        pass_new = float(pass_est["new"])
+        if poles_sub + pass_new <= target_room:
+            return dict(
+                subtile_2d=(n_mu, n_nu),
+                s_mu=s_mu,
+                s_nu=s_nu,
+                R=r_est,
+                poles_sub=poles_sub,
+                pass_new=pass_new,
+            )
+    return None
 
 
 @lru_cache(maxsize=4096)

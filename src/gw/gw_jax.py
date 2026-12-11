@@ -755,6 +755,39 @@ def _managed_restart_sessions(isdf):
         _close_isdf_restart_sessions(isdf, error=err)
 
 
+def _format_isdf_layout_receipt(isdf, records) -> str:
+    """Terse one-line summary of ISDF Route-G tier, eigh route, and V_q staging."""
+    from common.collectives import is_host_spill
+    names = {str(r.get("name", "")) for r in (records or ())}
+    if any("restart_load" in n for n in names):
+        return "restart load (V_q + psi faces)"
+    if any("zeta_fit.tier3" in n for n in names):
+        tier = "Tier-3 host-passes"
+    elif any("zeta_fit.mubatch.host_stage0" in n for n in names):
+        tier = "Tier-2 host-psi(G)"
+    else:
+        tier = "Tier-1 resident"
+    eigh_host = any("cplus.1q_" in n for n in names)
+    eigh_la = None
+    try:
+        from distrib_la import routing_decisions
+        for dec in reversed(routing_decisions()):
+            if getattr(dec, "op", None) == "eigh":
+                br = str(getattr(dec, "batched_route", "") or getattr(dec, "backend", ""))
+                eigh_la = "local-batch" if ("batch_reshard" in br or "local" in br) else "dist-face"
+                break
+    except Exception:
+        eigh_la = None
+    eigh_tag = ("1-q host" if eigh_host else "batched") + (f" {eigh_la}" if eigh_la else "")
+    v_vals = getattr(isdf.V_qmunu, "values", isdf.V_qmunu)
+    vq_tag = (
+        "1-q host"
+        if (is_host_spill(v_vals) or any("v_q.1q" in n or "contract_v_1q" in n for n in names))
+        else "resident"
+    )
+    return f"{tier} · eigh {eigh_tag} · V_q {vq_tag}"
+
+
 def _prepare_isdf_carriers(
         band_slices, bgw_v_grid_fn, centroid_indices, config, material_class, mesh_xy, meta,
         mode, print0, qp_solver, sym, tensors_filename, tmp_dir, wfn, enk_dft, *,
@@ -782,6 +815,8 @@ def _prepare_isdf_carriers(
         _v_shape = np.shape(getattr(isdf.V_qmunu, "values", isdf.V_qmunu))
         _n_q, _n_mu = (int(v) for v in _v_shape[:2])
         _q_tag = "IBZ q" if _n_q < int(sym.nk_tot) else "q"
+        from .production_report import log_stage_row
+        log_stage_row("layout", _format_isdf_layout_receipt(isdf, timing.records()))
         _stage.result(f"ISDF basis zeta_q,mu(G) and V_q ready ({_n_mu} sites, {_n_q} {_q_tag})")
     try:
         V_qmunu = isdf.V_qmunu

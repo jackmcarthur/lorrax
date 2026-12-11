@@ -204,6 +204,31 @@ def window_tables(tables, R, side, ns):
                            mph=np.asarray(tables.mph)[:, cols])
 
 
+def window_tables_2d(tables, R, S_nu, px, py, ns, nr=None):
+    """Host load tables of an ``(R, S_nu)`` 2D sub-tile window: the shapes a kernel factory reads.
+
+    Cuts both left (``lsrc``/``mph`` to ``(nk, px*R*ns)``) and right
+    (``rsrc``/``nph`` to ``(nk, py*S_nu*nr)``) so k-convolution factories
+    validate rectangular sub-tile Green and interaction shapes cleanly.
+    The content each pass reads comes from the placed tables cut by
+    :func:`window_load_2d`.
+    """
+    ns_i = int(ns)
+    nr_i = ns_i if nr is None else int(nr)
+    lsrc = np.asarray(tables.lsrc)
+    rsrc = np.asarray(tables.rsrc)
+    lwidth = lsrc.shape[1] // int(px)
+    rwidth = rsrc.shape[1] // int(py)
+    lcols = np.concatenate([s * lwidth + np.arange(int(R) * ns_i) for s in range(int(px))])
+    rcols = np.concatenate([s * rwidth + np.arange(int(S_nu) * nr_i) for s in range(int(py))])
+    return tables._replace(
+        lsrc=np.full((lsrc.shape[0], lcols.size), -1, np.int32),
+        mph=np.asarray(tables.mph)[:, lcols],
+        rsrc=np.full((rsrc.shape[0], rcols.size), -1, np.int32),
+        nph=np.asarray(tables.nph)[:, rcols],
+    )
+
+
 def window_load(load, mesh, s, lo, hi, R, ns=1):
     """Placed load tables (``symmetry_maps.DeviceLoadTables``) cut to every X shard's window ``[s, s + R)``.
 
@@ -223,6 +248,43 @@ def window_load(load, mesh, s, lo, hi, R, ns=1):
     lsrc, mph = jax.shard_map(cut, mesh=mesh, in_specs=(spec, spec, P(), P(), P()),
                               out_specs=(spec, spec), check_vma=False)(load.lsrc, load.mph, s, lo, hi)
     return load._replace(lsrc=lsrc, mph=mph)
+
+
+def window_load_2d(load, mesh, rs, rlo, rhi, R, cs, clo, chi, S_nu, ns=1, nr=None):
+    """Placed load tables cut to every X shard's row window ``[rs, rs + R)``
+    and every Y shard's column window ``[cs, cs + S_nu)``.
+
+    ``rs, rlo, rhi, cs, clo, chi`` are traced. Left sources outside ``[rlo, rhi)``
+    and right sources outside ``[clo, chi)`` are masked to ``-1`` (read as exact
+    zeros across CUDA MathDx, ROCm kdft, and XLA unfold kernels); both windows
+    are unions of whole centroid orbits so no live source leaves its window.
+    """
+    ns_i = int(ns)
+    nr_i = ns_i if nr is None else int(nr)
+    lwidth = int(R) * ns_i
+    rwidth = int(S_nu) * nr_i
+
+    def cut(lsrc, mph, rsrc, nph, rs_, rlo_, rhi_, cs_, clo_, chi_):
+        rows = jax.lax.dynamic_slice_in_dim(lsrc, rs_ * ns_i, lwidth, axis=1)
+        rlive = (jnp.arange(lwidth) // ns_i >= rlo_) & (jnp.arange(lwidth) // ns_i < rhi_)
+        rows = jnp.where((rows >= 0) & rlive[None, :], rows - rs_ * ns_i, -1).astype(lsrc.dtype)
+        mph_out = jax.lax.dynamic_slice_in_dim(mph, rs_ * ns_i, lwidth, axis=1)
+
+        cols = jax.lax.dynamic_slice_in_dim(rsrc, cs_ * nr_i, rwidth, axis=1)
+        clive = (jnp.arange(rwidth) // nr_i >= clo_) & (jnp.arange(rwidth) // nr_i < chi_)
+        cols = jnp.where((cols >= 0) & clive[None, :], cols - cs_ * nr_i, -1).astype(rsrc.dtype)
+        nph_out = jax.lax.dynamic_slice_in_dim(nph, cs_ * nr_i, rwidth, axis=1)
+        return rows, mph_out, cols, nph_out
+
+    lspec = P(None, "x")
+    rspec = P(None, "y")
+    lsrc, mph, rsrc, nph = jax.shard_map(
+        cut, mesh=mesh,
+        in_specs=(lspec, lspec, rspec, rspec, P(), P(), P(), P(), P(), P()),
+        out_specs=(lspec, lspec, rspec, rspec),
+        check_vma=False,
+    )(load.lsrc, load.mph, load.rsrc, load.nph, rs, rlo, rhi, cs, clo, chi)
+    return load._replace(lsrc=lsrc, mph=mph, rsrc=rsrc, nph=nph)
 
 
 def window_rows(a, mesh, s, R, axis, spec=None, live=None):
@@ -333,21 +395,29 @@ def projection_complete(psi_left, psi_right, mesh):
 
 
 @lru_cache(maxsize=None)
-def green_operand_program(mesh, sum_layout):
+def green_operand_program(mesh, sum_layout, *, conj_on_load: bool | None = None):
     """Place the newly owned Green/projection operands once per dispatch.
 
     Input Green faces are ``(parent, spin, μ, band)`` and
     ``(parent, band, spin, ν)``. Axis outputs have every band local: left
-    μ-major (:func:`green_rows`), right conjugated and merged as the Green
-    product reads it. Face consumers borrow both canonical Green faces;
-    they form the right contraction's conjugation/layout inside their own
-    program, so its workspace is neither copied nor retained by placement.
-    Optional projection faces use :func:`projection_complete` in either layout.
-    The cache holds programs and geometry, never ψ values.
+    μ-major (:func:`green_rows`), right centroid-merged ``(parent, band, ν·s)``
+    (unconjugated on CUDA/ROCm where ``lorrax_active_gemm_device(..., conj_b=True)``
+    conjugates on load in registers; pre-conjugated on CPU). Local transpose
+    and spin-centroid merge run on the ``1/p`` face shard BEFORE the band
+    all-gather so GPU placement peak == retained size (1.00x, zero ``+psi_1``
+    copy spike for all ``ns in {1, 2, 4}``). Face consumers borrow both
+    canonical Green faces; they form the right contraction's conjugation/layout
+    inside their own program, so its workspace is neither copied nor retained
+    by placement. Optional projection faces use :func:`projection_complete` in
+    either layout. The cache holds programs and geometry, never ψ values.
     """
-    from .greens_function_kernel import green_right_operand
+    from common.contract_bands import merge_spin_centroid
+    from .greens_function_kernel import uses_device_conj_b
     if sum_layout not in ("axis", "face"):
         raise ValueError(f"Green sum-band layout must be face or axis, got {sum_layout!r}")
+    conj_flag = uses_device_conj_b(mesh) if conj_on_load is None else bool(conj_on_load)
+    px = int(mesh.shape["x"])
+    py = int(mesh.shape["y"])
 
     @jax.jit
     def place(left, right, *projection):
@@ -356,10 +426,321 @@ def green_operand_program(mesh, sum_layout):
         tail = projection_complete(*projection, mesh) if projection else ()
         if sum_layout == "face":
             return tail
-        left, right = band_complete(left, right, mesh)
-        left = green_rows(left, mesh)
-        return left, green_right_operand(right), *tail
+        # Transpose left (ns, mu) -> (mu, ns) and merge/(optional conj) right
+        # (ns, nu) -> (nu*ns) on the 1/p local face slice BEFORE all-gathering
+        # bands over 'y' / 'x'.
+        if int(left.shape[3]) % py == 0:
+            def _gather_left(x):
+                return jax.lax.all_gather(jnp.transpose(x, (0, 2, 1, 3)), "y", axis=3, tiled=True)
+            left_out = jax.shard_map(
+                _gather_left, mesh=mesh,
+                in_specs=P(None, None, "x", "y"), out_specs=GREEN_ROWS_SPEC,
+                check_vma=False,
+            )(left)
+        else:
+            left_out = green_rows(
+                jax.lax.with_sharding_constraint(left, NamedSharding(mesh, P(None, None, "x", None))),
+                mesh,
+            )
+
+        if int(right.shape[1]) % px == 0:
+            def _gather_right(x):
+                xr = x if (conj_flag or not jnp.issubdtype(x.dtype, jnp.complexfloating)) else jnp.conj(x)
+                xm = jnp.swapaxes(xr, 2, 3).reshape(xr.shape[0], xr.shape[1], xr.shape[2] * xr.shape[3])
+                return jax.lax.all_gather(xm, "x", axis=1, tiled=True)
+            right_out = jax.shard_map(
+                _gather_right, mesh=mesh,
+                in_specs=P(None, "x", None, "y"), out_specs=P(None, None, "y"),
+                check_vma=False,
+            )(right)
+        else:
+            xr = right if (conj_flag or not jnp.issubdtype(right.dtype, jnp.complexfloating)) else jnp.conj(right)
+            right_out = jax.lax.with_sharding_constraint(
+                merge_spin_centroid(xr, 2, 3), NamedSharding(mesh, P(None, None, "y")),
+            )
+        return left_out, right_out, *tail
     return place
+
+
+@lru_cache(maxsize=None)
+def gather_col_slab_program(mesh, S_nu: int, ns: int, has_proj: bool = True,
+                            conj_on_load: bool | None = None, *,
+                            proj_nb: int | None = None,
+                            proj_logical: int | None = None,
+                            input_layout: str = "face",
+                            proj_sharding_kind: str = "yn"):
+    """Cached ``@jax.jit`` column-slab gather for 2D ``(μ_b, ν_c)`` sub-tile ``"axis"``.
+
+    Slices ``[cs : cs + S_nu]`` locally along every Y shard's ``ν`` axis from
+    ``psi_nmu`` ``(n_par, nb, ns, py*nu_loc)``, merges ``(ns, S_nu) -> (S_nu*ns)``
+    (conjugating only when ``not conj_on_load``) on the ``1/px`` local shard
+    BEFORE ``all_gather`` over ``'x'``.
+
+    When ``has_proj=True``:
+      - If ``proj_nb`` is provided: derives ``proj_right_c`` ``(n_par, ns, py*S_nu, proj_nb)``
+        at ``P(None, None, 'y', None)`` directly from the gathered column slab
+        (zero second ``'x'`` all-gather) and masks columns outside ``[clo, chi)`` to ``0.0``.
+      - If ``proj_nb is None``: accepts an explicit ``psi_proj_yn`` as the second
+        argument, slices ``[cs : cs + S_nu]``, gathers bands over ``'x'``, and
+        masks columns outside ``[clo, chi)`` to ``0.0``.
+
+    Fixed padded ``S_nu`` with traced ``(cs, clo, chi)`` yields compile count == 1
+    across all column slabs ``c``.
+    """
+    from .greens_function_kernel import uses_device_conj_b
+    S_nu_i = int(S_nu)
+    ns_i = int(ns)
+    has_proj_b = bool(has_proj)
+    conj_flag = uses_device_conj_b(mesh) if conj_on_load is None else bool(conj_on_load)
+    proj_nb_i = None if proj_nb is None else int(proj_nb)
+    proj_log_i = proj_nb_i if proj_logical is None else int(proj_logical)
+    if proj_nb_i is not None and proj_log_i is not None and (proj_log_i < 0 or proj_log_i > proj_nb_i):
+        raise ValueError(
+            f"gather_col_slab_program: require 0 <= proj_logical <= proj_nb, "
+            f"got proj_logical={proj_log_i}, proj_nb={proj_nb_i}"
+        )
+    if input_layout not in ("face", "axis"):
+        raise ValueError(f"gather_col_slab_program: input_layout must be 'face' or 'axis', got {input_layout!r}")
+    if proj_sharding_kind not in ("yn", "face_mun", "axis"):
+        raise ValueError(f"gather_col_slab_program: unknown proj_sharding_kind={proj_sharding_kind!r}")
+    if proj_sharding_kind == "face_mun" and int(mesh.shape["x"]) != int(mesh.shape["y"]):
+        raise ValueError(
+            f"gather_col_slab_program: proj_sharding_kind='face_mun' requires a square mesh, "
+            f"got {dict(mesh.shape)!r}"
+        )
+
+    def _gather_right_only(psi_nmu, cs):
+        in_spec = P(None, "x", None, "y") if input_layout == "face" else P(None, None, None, "y")
+
+        def _local(x, c0):
+            sl = jax.lax.dynamic_slice_in_dim(x, c0, S_nu_i, axis=3)
+            if not conj_flag and jnp.issubdtype(sl.dtype, jnp.complexfloating):
+                sl = jnp.conj(sl)
+            xm = jnp.swapaxes(sl, 2, 3).reshape(sl.shape[0], sl.shape[1], S_nu_i * ns_i)
+            if input_layout == "face":
+                return jax.lax.all_gather(xm, "x", axis=1, tiled=True)
+            return xm
+
+        return jax.shard_map(
+            _local, mesh=mesh, in_specs=(in_spec, P()), out_specs=P(None, None, "y"),
+            check_vma=False,
+        )(psi_nmu, cs)
+
+    def _mask_proj_cols(proj_r, clo, chi):
+        def _mask_local(p, lo_, hi_):
+            live = (jnp.arange(S_nu_i, dtype=jnp.int32) >= lo_) & (jnp.arange(S_nu_i, dtype=jnp.int32) < hi_)
+            return jnp.where(live[None, None, :, None], p, jnp.zeros((), p.dtype))
+
+        return jax.shard_map(
+            _mask_local, mesh=mesh,
+            in_specs=(P(None, None, "y", None), P(), P()),
+            out_specs=P(None, None, "y", None),
+            check_vma=False,
+        )(proj_r, clo, chi)
+
+    if not has_proj_b:
+        @jax.jit
+        def _run_no_proj(psi_nmu, cs, clo=0, chi=S_nu_i):
+            del clo, chi
+            return _gather_right_only(psi_nmu, cs)
+        return _run_no_proj
+
+    if proj_nb_i is not None:
+        @jax.jit
+        def _run_derived_proj(psi_nmu, cs, clo, chi):
+            in_spec = P(None, "x", None, "y") if input_layout == "face" else P(None, None, None, "y")
+
+            def _local(x, c0, lo_, hi_):
+                sl = jax.lax.dynamic_slice_in_dim(x, c0, S_nu_i, axis=3)
+                is_cplx = jnp.issubdtype(sl.dtype, jnp.complexfloating)
+                sl_g = sl if (conj_flag or not is_cplx) else jnp.conj(sl)
+                xm = jnp.swapaxes(sl_g, 2, 3).reshape(sl_g.shape[0], sl_g.shape[1], S_nu_i * ns_i)
+                psi_r = jax.lax.all_gather(xm, "x", axis=1, tiled=True) if input_layout == "face" else xm
+                nb_tot = int(psi_r.shape[1])
+                take = min(nb_tot, proj_log_i)
+                pr = psi_r[:, :take, :]
+                if (not conj_flag) and is_cplx:
+                    pr = jnp.conj(pr)
+                if proj_nb_i > take:
+                    pr = jnp.pad(pr, ((0, 0), (0, proj_nb_i - take), (0, 0)))
+                pr = pr.reshape(pr.shape[0], proj_nb_i, S_nu_i, ns_i)
+                pr = jnp.transpose(pr, (0, 3, 2, 1))
+                live = (jnp.arange(S_nu_i, dtype=jnp.int32) >= lo_) & (jnp.arange(S_nu_i, dtype=jnp.int32) < hi_)
+                pr = jnp.where(live[None, None, :, None], pr, jnp.zeros((), pr.dtype))
+                return psi_r, pr
+
+            return jax.shard_map(
+                _local, mesh=mesh,
+                in_specs=(in_spec, P(), P(), P()),
+                out_specs=(P(None, None, "y"), P(None, None, "y", None)),
+                check_vma=False,
+            )(psi_nmu, cs, clo, chi)
+        return _run_derived_proj
+
+    @jax.jit
+    def _run_explicit_proj(psi_nmu, psi_proj_yn, cs, clo, chi):
+        psi_r = _gather_right_only(psi_nmu, cs)
+        if proj_sharding_kind == "yn":
+            def _proj_local(p, c0):
+                sl = jax.lax.dynamic_slice_in_dim(p, c0, S_nu_i, axis=2)
+                return jax.lax.all_gather(sl, "x", axis=3, tiled=True)
+            proj_r = jax.shard_map(
+                _proj_local, mesh=mesh,
+                in_specs=(P(None, None, "y", "x"), P()),
+                out_specs=P(None, None, "y", None),
+                check_vma=False,
+            )(psi_proj_yn, cs)
+        elif proj_sharding_kind == "axis":
+            def _proj_local(p, c0):
+                return jax.lax.dynamic_slice_in_dim(p, c0, S_nu_i, axis=2)
+            proj_r = jax.shard_map(
+                _proj_local, mesh=mesh,
+                in_specs=(P(None, None, "y", None), P()),
+                out_specs=P(None, None, "y", None),
+                check_vma=False,
+            )(psi_proj_yn, cs)
+        else:  # "face_mun": P(None, None, 'x', 'y') on square mesh
+            def _proj_local(p, c0):
+                return jax.lax.dynamic_slice_in_dim(p, c0, S_nu_i, axis=2)
+            proj_sl = jax.shard_map(
+                _proj_local, mesh=mesh,
+                in_specs=(P(None, None, "x", "y"), P()),
+                out_specs=P(None, None, "x", "y"),
+                check_vma=False,
+            )(psi_proj_yn, cs)
+            proj_r = jax.lax.with_sharding_constraint(
+                proj_sl, NamedSharding(mesh, P(None, None, "y", None)),
+            )
+        proj_r = _mask_proj_cols(proj_r, clo, chi)
+        return psi_r, proj_r
+    return _run_explicit_proj
+
+
+@lru_cache(maxsize=None)
+def gather_row_slab_program(mesh, S_mu: int, ns: int, has_proj: bool = True, *,
+                            proj_nb: int | None = None,
+                            proj_logical: int | None = None,
+                            input_layout: str = "face",
+                            proj_sharding_kind: str = "xr"):
+    """Cached ``@jax.jit`` row-slab gather for 2D ``(μ_b, ν_c)`` sub-tile ``"axis"``.
+
+    Slices ``[rs : rs + S_mu]`` locally along every X shard's ``μ`` axis from
+    ``psi_mun`` ``(n_par, ns, px*mu_loc, nb)``, transposes ``(ns, S_mu) -> (S_mu, ns)``
+    on the ``1/py`` local shard BEFORE ``all_gather`` over ``'y'``, returning
+    ``psi_left_b`` ``(n_par, px*S_mu, ns, nb)`` at :data:`GREEN_ROWS_SPEC`.
+
+    When ``has_proj=True``:
+      - If ``proj_nb`` is provided: derives ``proj_left_b`` ``(n_par, proj_nb, ns, px*S_mu)``
+        at ``P(None, None, None, 'x')`` directly from ``psi_left_b`` (zero second
+        ``'y'`` all-gather).
+      - If ``proj_nb is None``: accepts an explicit ``psi_proj_xr`` as the second
+        argument, slices ``[rs : rs + S_mu]``, and gathers bands onto
+        ``P(None, None, None, 'x')``.
+
+    Fixed padded ``S_mu`` with traced ``rs`` yields compile count == 1 across
+    all row slabs ``b``.
+    """
+    S_mu_i = int(S_mu)
+    del ns
+    has_proj_b = bool(has_proj)
+    proj_nb_i = None if proj_nb is None else int(proj_nb)
+    proj_log_i = proj_nb_i if proj_logical is None else int(proj_logical)
+    if proj_nb_i is not None and proj_log_i is not None and (proj_log_i < 0 or proj_log_i > proj_nb_i):
+        raise ValueError(
+            f"gather_row_slab_program: require 0 <= proj_logical <= proj_nb, "
+            f"got proj_logical={proj_log_i}, proj_nb={proj_nb_i}"
+        )
+    if input_layout not in ("face", "axis"):
+        raise ValueError(f"gather_row_slab_program: input_layout must be 'face' or 'axis', got {input_layout!r}")
+    if proj_sharding_kind not in ("xr", "face_nmu", "axis"):
+        raise ValueError(f"gather_row_slab_program: unknown proj_sharding_kind={proj_sharding_kind!r}")
+    if proj_sharding_kind == "face_nmu" and int(mesh.shape["x"]) != int(mesh.shape["y"]):
+        raise ValueError(
+            f"gather_row_slab_program: proj_sharding_kind='face_nmu' requires a square mesh, "
+            f"got {dict(mesh.shape)!r}"
+        )
+
+    def _gather_left_only(psi_mun, rs):
+        in_spec = P(None, None, "x", "y") if input_layout == "face" else P(None, None, "x", None)
+
+        def _local(x, r0):
+            sl = jax.lax.dynamic_slice_in_dim(x, r0, S_mu_i, axis=2)
+            xt = jnp.transpose(sl, (0, 2, 1, 3))
+            if input_layout == "face":
+                return jax.lax.all_gather(xt, "y", axis=3, tiled=True)
+            return xt
+
+        return jax.shard_map(
+            _local, mesh=mesh, in_specs=(in_spec, P()), out_specs=GREEN_ROWS_SPEC,
+            check_vma=False,
+        )(psi_mun, rs)
+
+    if not has_proj_b:
+        @jax.jit
+        def _run_no_proj(psi_mun, rs):
+            return _gather_left_only(psi_mun, rs)
+        return _run_no_proj
+
+    if proj_nb_i is not None:
+        @jax.jit
+        def _run_derived_proj(psi_mun, rs):
+            in_spec = P(None, None, "x", "y") if input_layout == "face" else P(None, None, "x", None)
+
+            def _local(x, r0):
+                sl = jax.lax.dynamic_slice_in_dim(x, r0, S_mu_i, axis=2)
+                xt = jnp.transpose(sl, (0, 2, 1, 3))
+                psi_l = jax.lax.all_gather(xt, "y", axis=3, tiled=True) if input_layout == "face" else xt
+                nb_tot = int(psi_l.shape[3])
+                take = min(nb_tot, proj_log_i)
+                pl = psi_l[:, :, :, :take]
+                if proj_nb_i > take:
+                    pl = jnp.pad(pl, ((0, 0), (0, 0), (0, 0), (0, proj_nb_i - take)))
+                pl = jnp.transpose(pl, (0, 3, 2, 1))
+                return psi_l, pl
+
+            return jax.shard_map(
+                _local, mesh=mesh, in_specs=(in_spec, P()),
+                out_specs=(GREEN_ROWS_SPEC, P(None, None, None, "x")),
+                check_vma=False,
+            )(psi_mun, rs)
+        return _run_derived_proj
+
+    @jax.jit
+    def _run_explicit_proj(psi_mun, psi_proj_xr, rs):
+        psi_l = _gather_left_only(psi_mun, rs)
+        if proj_sharding_kind == "xr":
+            def _proj_local(p, r0):
+                sl = jax.lax.dynamic_slice_in_dim(p, r0, S_mu_i, axis=3)
+                return jax.lax.all_gather(sl, "y", axis=1, tiled=True)
+            proj_l = jax.shard_map(
+                _proj_local, mesh=mesh,
+                in_specs=(P(None, "y", None, "x"), P()),
+                out_specs=P(None, None, None, "x"),
+                check_vma=False,
+            )(psi_proj_xr, rs)
+        elif proj_sharding_kind == "axis":
+            def _proj_local(p, r0):
+                return jax.lax.dynamic_slice_in_dim(p, r0, S_mu_i, axis=3)
+            proj_l = jax.shard_map(
+                _proj_local, mesh=mesh,
+                in_specs=(P(None, None, None, "x"), P()),
+                out_specs=P(None, None, None, "x"),
+                check_vma=False,
+            )(psi_proj_xr, rs)
+        else:  # "face_nmu": P(None, 'x', None, 'y') on square mesh
+            def _proj_local(p, r0):
+                return jax.lax.dynamic_slice_in_dim(p, r0, S_mu_i, axis=3)
+            proj_sl = jax.shard_map(
+                _proj_local, mesh=mesh,
+                in_specs=(P(None, "x", None, "y"), P()),
+                out_specs=P(None, "x", None, "y"),
+                check_vma=False,
+            )(psi_proj_xr, rs)
+            proj_l = jax.lax.with_sharding_constraint(
+                proj_sl, NamedSharding(mesh, P(None, None, None, "x")),
+            )
+        return psi_l, proj_l
+    return _run_explicit_proj
 
 
 def _with_borrowed_green_faces(layout, operands, placed):

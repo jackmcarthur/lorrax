@@ -85,6 +85,24 @@ def _announce_read_layout(path: str) -> None:
     if not debug_print_enabled() and nbytes < _LARGE_READ_LAYOUT_BYTES:
         return
     _READ_LAYOUT_ANNOUNCED.add(canonical)
+    if nbytes >= _LARGE_READ_LAYOUT_BYTES:
+        try:
+            from .paths import dvs_reason
+            why_dvs = dvs_reason(canonical)
+        except Exception:  # noqa: BLE001
+            why_dvs = None
+        if why_dvs:
+            gb = nbytes / float(1 << 30)
+            log.warning(
+                f"{os.path.basename(path)} ({gb:.2f} GiB) resolves onto CFS/DVS "
+                f"({why_dvs}); collective MPI-IO reads over DVS serialize at stripe "
+                "width 1 and stall WFN/restart loads — stage large inputs onto "
+                "Lustre $SCRATCH",
+                extra=log_message(
+                    "slabio_dvs_large_read",
+                    found=("input_path", f"{canonical} ({gb:.2f} GiB, DVS)"),
+                    fix="stage large WFN.h5 / restart files onto Lustre $SCRATCH "
+                        "before launching compute jobs"))
     layout = file_stripe_layout(path)
     if layout is None:
         log.debug(

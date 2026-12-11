@@ -2517,6 +2517,7 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
             f"f-shoulder row convicts, and there is nothing below it.")
 
     from gw.gw_config import (
+        linalg_resolution,
         read_lorrax_input,
         resolve_distrib_la_batched_route,
     )
@@ -2549,6 +2550,7 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
     params = read_lorrax_input(input_file)
     _distrib_la_batched_route = resolve_distrib_la_batched_route(
         params, override=distrib_la_batched_route)
+    _use_low_mem_eigh = linalg_resolution(params).layout == "distributed"
     (wfn, sym, meta, _, basis, enk_sigma) = initialize_wfns(
         input_file, params, log_fn, mesh_xy=mesh_xy,
         n_guard_bands=n_guard, centroid_subset_idx=keep_idx,
@@ -2748,6 +2750,7 @@ def refit_prepare(input_file: str, mesh_xy: Mesh, zx, log_fn=log.debug,
             "galerkin_rel_zeta": gal_zeta,
             "rank": rank,
             "distrib_la_batched_route": _distrib_la_batched_route,
+            "use_low_mem_eigh": _use_low_mem_eigh,
             "v_on_set": v_on_set}
 
 
@@ -2819,7 +2822,7 @@ def refit_ongrid_null(zx, rst, V_stored, kgrid_vq, mesh_xy, log_fn=log.debug,
                 V_stored.unfold(mesh_xy, rows=np.asarray([q_flat], dtype=np.int32)),
                 device_put_process_local(np.int32(0), NamedSharding(mesh_xy, P())))
         else:
-            V_ref = jax.device_put(
+            V_ref = device_put_process_local(
                 V_stored[:, :, ix % kg[0], iy % kg[1], iz % kg[2]], sh)
         V_new = refit_vq(zx, rst, qfr, mesh_xy, log_fn=lambda *_: None,
                         n_mu_out=int(V_ref.shape[0]))
@@ -3284,6 +3287,7 @@ def refit_vq_batch(zx, rst, q_tile_list, mesh_xy: Mesh, log_fn=log.debug,
                     ctilde=rst["ctilde"], B_at_mu=rst["B_at_mu"],
                     enk_sigma=rst["enk_sigma"], kgrid_co=rst["kgrid_co"],
                     band_window_fi=(0, nb), mesh_xy=mesh_xy, q_list=qm_uniq,
+                    use_low_mem_eigh=bool(rst.get("use_low_mem_eigh", False)),
                     return_coeffs=True, n_mu_out=n_mu)
                 psi_u = jnp.asarray(bundle.psi_rmu_Y)
                 c_u = jnp.asarray(bundle.coeffs_fi)

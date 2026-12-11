@@ -1603,7 +1603,12 @@ def _quadrature_metric(phi, labels, *, block_bytes: int = QUADRATURE_BLOCK_BYTES
         mesh_xy = getattr(getattr(phi, 'sharding', None), 'mesh', None)
     mesh_xy = mesh_xy if mesh_xy is not None else single_device_mesh()
     if not isinstance(phi, jax.Array):
-        phi = device_put_process_local(phi, NamedSharding(
+        phi_arr = np.asarray(phi)
+        py = int(mesh_xy.shape["y"])
+        rem = int(phi_arr.shape[3]) % py
+        if rem:
+            phi_arr = np.pad(phi_arr, ((0, 0), (0, 0), (0, 0), (0, py - rem)))
+        phi = device_put_process_local(phi_arr, NamedSharding(
             mesh_xy, P(None, None, None, 'y')))
     n_orb = int(np.max(labels)) + 1
     a, b, order = _quadrature_normal(phi, labels, mesh_xy, block_bytes,
@@ -1617,11 +1622,13 @@ def _quadrature_metric(phi, labels, *, block_bytes: int = QUADRATURE_BLOCK_BYTES
     return w, _weighted_gram(phi, w, mesh_xy)
 
 
-def _loewdin(gram, *, mesh_xy=None, n_bands=None):
+def _loewdin(gram, *, mesh_xy=None, n_bands=None, batched_route: str = "auto"):
     """Distributed ``G^{-1/2}`` per k and ``max_k ||G_k - 1||_2``.
 
     A Gram whose smallest eigenvalue is within ``nb`` ulp of its largest
     is singular to roundoff and is refused. Dummy band pads have G=1.
+    ``batched_route='face'`` forces whole-mesh distributed eigensolves (honoring
+    ``linalg = distributed``) without local ``batch_reshard``.
     """
     from common.collectives import single_device_mesh
     from common.gpu_utils import shared_device_room
@@ -1632,9 +1639,12 @@ def _loewdin(gram, *, mesh_xy=None, n_bands=None):
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     if not isinstance(gram, jax.Array):
         gram = device_put_process_local(gram, face)
+    route_norm = str(batched_route).strip().lower()
+    plan_route = "auto" if route_norm == "face" else route_norm
+    plan_room = None if route_norm == "face" else shared_device_room('nodal band Gram eigh')
     vals, vecs = linalg_plan('eigh', mesh_xy, backend='distributed',
-        n=int(gram.shape[-1]), batched_route='auto',
-        budget_bytes=shared_device_room('nodal band Gram eigh')).batched(gram)
+        n=int(gram.shape[-1]), batched_route=plan_route,
+        budget_bytes=plan_room).batched(gram)
     vals_host = np.asarray(gather_to_host(vals))
     floor = nb * np.finfo(np.float64).eps * np.abs(vals_host).max(axis=-1)
     if not np.all(vals_host > floor[:, None]):
@@ -1672,19 +1682,23 @@ def _orbit_labels(indices, lattice, sym, what: str):
     return permutation_orbit_labels(perm), int(sym_matrices.shape[0])
 
 
-@lru_cache(maxsize=16)
-def _reshard_psi_y_fn(mesh_xy: Mesh):
-    """Cached JIT reshard onto ``P(None, None, None, 'y')`` (zero jit-lambda)."""
+@lru_cache(maxsize=32)
+def _reshard_psi_y_fn(mesh_xy: Mesh, nb_keep: int | None = None):
+    """Cached JIT reshard onto ``P(None, None, None, 'y')`` (with optional band crop)."""
     out_sh = NamedSharding(mesh_xy, P(None, None, None, 'y'))
 
     def _op(a):
+        a = jax.lax.with_sharding_constraint(a, out_sh)
+        if nb_keep is not None and int(a.shape[1]) > nb_keep:
+            a = a[:, :nb_keep, :, :]
         return a
 
     return jax.jit(_op, out_shardings=out_sh)
 
 
 def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
-            band_chunk_size, *, k_domain: str = "full_bz", on_chunk=None):
+            band_chunk_size, *, k_domain: str = "full_bz", on_chunk=None,
+            extra_indices=None, extra_lattice=None):
     """Mesh-legal ``(nk,nb,ns,n_pad)`` y-face samples, without a host gather.
 
     ``psi_{nk,s}(rows / lattice)`` at either IBZ parent k (``k_domain="ibz"``)
@@ -1692,24 +1706,60 @@ def _sample(wfn, meta, indices, lattice, bispinor, mesh_xy, band_range,
     (``common.psi_G_store.load_parent_psi_G``: one ψ(G) read, a direct sum over
     each rank's G slots), on the FFT box or off it; returned at
     ``P(None, None, None, 'y')``.
+
+    When ``nb % lcm(px, py) != 0``, ``band_range`` is rounded up to a
+    mesh-divisible ``nb_pad`` for ``load_parent_psi_G``'s ``P(None,'x',None,'y')``
+    accumulator (capped/zero-padded inside ``load_psi_gflat_padded`` if past
+    ``wfn.nbands``), then cropped to ``[:, :nb, :, :]`` AFTER gathering off
+    ``'x'`` onto ``P(None, None, None, 'y')``.
+
+    When ``extra_indices`` is supplied, both point families are sampled in ONE
+    ``WFN.h5`` read and all-to-all (via ``extra_centroid_families``) and
+    ``(psi_y, extra_psi_y)`` is returned.
     """
     from common.psi_G_store import load_parent_psi_G
-    nb = int(band_range[1]) - int(band_range[0])
-    psi_y, psi_x = load_parent_psi_G(
+    from runtime.padding import round_up
+    b0, b1 = int(band_range[0]), int(band_range[1])
+    nb = b1 - b0
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    band_div = math.lcm(px, py)
+    nb_pad = round_up(nb, band_div)
+    b1_req = b0 + nb_pad
+    extra_families = ()
+    if extra_indices is not None:
+        ext_lat = tuple(int(v) for v in (lattice if extra_lattice is None else extra_lattice))
+        extra_families = ({
+            "meta": meta,
+            "centroid_indices": np.asarray(extra_indices, dtype=np.int64),
+            "centroid_lattice": ext_lat,
+        },)
+    loaded = load_parent_psi_G(
         wfn=wfn, mesh_xy=mesh_xy, meta=meta,
-        band_range=tuple(int(v) for v in band_range),
+        band_range=(b0, b1_req),
         band_chunk=int(band_chunk_size),
         centroid_indices=np.asarray(indices, dtype=np.int64),
         centroid_lattice=tuple(int(v) for v in lattice), placement="none",
         bispinor=bool(bispinor), k_domain=str(k_domain),
-        on_chunk=on_chunk, print_fn=log.debug).faces
+        on_chunk=on_chunk, extra_centroid_families=extra_families,
+        print_fn=log.debug)
+    nb_crop = nb if nb_pad > nb else None
+    psi_y, psi_x = loaded.faces
     del psi_x
-    psi_y = _reshard_psi_y_fn(mesh_xy)(psi_y)
+    psi_y = _reshard_psi_y_fn(mesh_xy, nb_crop)(psi_y)
     if int(psi_y.shape[2]) != int(meta.nspinor) or int(psi_y.shape[1]) != nb:
         raise ValueError(
             f"fit_galerkin_basis: centroid faces {tuple(psi_y.shape)} do "
             f"not carry ({nb} bands, {int(meta.nspinor)} spinor components)")
-    return psi_y
+    if extra_indices is None:
+        return psi_y
+    extra_y, extra_x = loaded.extra_faces[0]
+    del extra_x
+    extra_y = _reshard_psi_y_fn(mesh_xy, nb_crop)(extra_y)
+    if int(extra_y.shape[2]) != int(meta.nspinor) or int(extra_y.shape[1]) != nb:
+        raise ValueError(
+            f"fit_galerkin_basis: target centroid faces {tuple(extra_y.shape)} do "
+            f"not carry ({nb} bands, {int(meta.nspinor)} spinor components)")
+    return psi_y, extra_y
 
 
 def spinor_band_count(n_bands: int, nspinor: int) -> int:
@@ -2055,6 +2105,7 @@ def fit_galerkin_basis(
         extra_rank_pad: int = 0,
         rank_record_fn=None,
         k_storage: str = "ibz",
+        batched_route: str = "auto",
         progress_fn=None,
 ) -> GalerkinBasis:
     """Sample the fitted window at the nodes (module docstring).
@@ -2145,20 +2196,42 @@ def fit_galerkin_basis(
             _done_chunks[0] += 1
             _bar.step()
 
+    _fused_target_phi = None
     with timing.section("ht.wfn_read"):
-        phi = _sample(wfn, meta, nodes, node_lat, bispinor, mesh_xy,
-                      (b_start, b_end), band_chunk_size,
-                      k_domain=sample_k_domain,
-                      on_chunk=_on_chunk)              # (nk_irr|nk_tot, nb, ns, n_mu)
+        if same:
+            phi = _sample(wfn, meta, nodes, node_lat, bispinor, mesh_xy,
+                          (b_start, b_end), band_chunk_size,
+                          k_domain=sample_k_domain,
+                          on_chunk=_on_chunk)              # (nk_irr|nk_tot, nb, ns, n_mu)
+        else:
+            # Fuse node and ISDF-centroid target sampling into ONE WFN.h5 read
+            # and G-slot all-to-all via load_parent_psi_G(extra_centroid_families).
+            phi, _fused_target_phi = _sample(
+                wfn, meta, nodes, node_lat, bispinor, mesh_xy,
+                (b_start, b_end), band_chunk_size,
+                k_domain=sample_k_domain,
+                on_chunk=_on_chunk,
+                extra_indices=centroids,
+                extra_lattice=cent_lat,
+            )
     if _done_chunks[0] < n_chunks:
         _bar.step(count=n_chunks - _done_chunks[0])
     _bar.finish()
     t_sample = time.perf_counter() - t0
+    fused_target = None
     with timing.section("ht.galerkin_fit"):
+        if _fused_target_phi is not None:
+            # Compact target samples onto P(None, 'x', 'y') immediately and
+            # release the y-face buffer so peak HBM during Gram/Loewdin stays flat.
+            _target_face = _nodal_face(_fused_target_phi, np.arange(len(centroids)), mesh_xy)
+            fused_target = _compact_rows(_target_face, nb, mesh_xy)
+            del _target_face
+            _fused_target_phi = None
         try:
             w, gram = _quadrature_metric(phi, labels, mesh_xy=mesh_xy,
                                          k_weights=k_weights)
-            inv_half, eps = _loewdin(gram, mesh_xy=mesh_xy, n_bands=nb)
+            inv_half, eps = _loewdin(
+                gram, mesh_xy=mesh_xy, n_bands=nb, batched_route=batched_route)
             del gram
         except ValueError:
             if not can_expand:
@@ -2191,7 +2264,8 @@ def fit_galerkin_basis(
                         exp_phi, exp_labels, mesh_xy=mesh_xy,
                         k_weights=k_weights)
                     exp_inv_half, exp_eps = _loewdin(
-                        exp_gram, mesh_xy=mesh_xy, n_bands=nb)
+                        exp_gram, mesh_xy=mesh_xy, n_bands=nb,
+                        batched_route=batched_route)
                     del exp_gram
                 except ValueError:
                     del exp_phi
@@ -2246,18 +2320,24 @@ def fit_galerkin_basis(
                       and np.array_equal(requested, centroids))
     target = None
     if not same:
-        if from_centroids:
-            target_phi = phi
+        if fused_target is not None:
+            target = fused_target
+            fused_target = None
         else:
-            with timing.section("ht.wfn_read"):
-                target_phi = _sample(
-                    wfn, meta, centroids, cent_lat, bispinor, mesh_xy,
-                    (b_start, b_end), band_chunk_size,
-                    k_domain=sample_k_domain)
-        with timing.section("ht.galerkin_fit"):
-            target_face = _nodal_face(target_phi, np.arange(len(centroids)), mesh_xy)
-            target = _compact_rows(target_face, nb, mesh_xy)
-            del target_phi, target_face
+            if from_centroids:
+                target_phi = phi
+            else:
+                with timing.section("ht.wfn_read"):
+                    target_phi = _sample(
+                        wfn, meta, centroids, cent_lat, bispinor, mesh_xy,
+                        (b_start, b_end), band_chunk_size,
+                        k_domain=sample_k_domain)
+            with timing.section("ht.galerkin_fit"):
+                target_face = _nodal_face(target_phi, np.arange(len(centroids)), mesh_xy)
+                target = _compact_rows(target_face, nb, mesh_xy)
+                del target_phi, target_face
+    if fused_target is not None:
+        del fused_target
     del phi
     loewdin = inv_half
     ibz_unfold = (build_galerkin_ibz_unfold(
@@ -2363,12 +2443,14 @@ def _psi_matrix(psi, mesh, bands):
 
 
 def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
-                      coefficient_blocks=None):
+                      coefficient_blocks=None, batched_route: str = "auto"):
     """Face factor ``B B^H = G^+`` of the coefficient node Gram.
 
     Coefficient blocks, normal products, eigensystems and the inverse factor
     stay tiled over the mesh. Only the linear diagonal and eigenvalues are
     replicated. The relative eigenvalue cutoff remains ``refit_rcond**2``.
+    ``batched_route='face'`` forces whole-mesh distributed eigensolves (honoring
+    ``linalg = distributed``) without local ``batch_reshard``.
     """
     from common.gpu_utils import shared_device_room
     from distrib_la import plan as linalg_plan
@@ -2384,9 +2466,11 @@ def _node_gram_factor(basis: GalerkinBasis, *, nspinor: int, mesh_xy: Mesh,
         gram = _run_priced('Galerkin refit node Gram', add_gram,
                            (block, gram), mesh_xy)
     unit, scale = _normalize_gram_kernel(mesh_xy, n_nodes)(gram)
+    route_norm = str(batched_route).strip().lower()
+    plan_route = "auto" if route_norm == "face" else route_norm
+    plan_room = None if route_norm == "face" else shared_device_room('Galerkin node Gram eigh')
     lam, vec = linalg_plan('eigh', mesh_xy, backend='distributed', n=n,
-                           batched_route='auto', budget_bytes=shared_device_room(
-                               'Galerkin node Gram eigh')).batched(unit)
+                           batched_route=plan_route, budget_bytes=plan_room).batched(unit)
     cut = jnp.asarray(float(basis.refit_rcond) ** 2, dtype=jnp.float64)
     return _gram_factor_kernel(mesh_xy, n_nodes)(lam, vec, scale, cut)
 
@@ -2412,7 +2496,8 @@ def _zeta_kernel(mesh: Mesh, nspinor: int):
 def iter_galerkin_rchunks(
         source, basis: GalerkinBasis, meta, mesh_xy: Mesh, *,
         r_chunk_ranges, retained_band_range: tuple[int, int],
-        receipt: dict | None = None):
+        receipt: dict | None = None,
+        batched_route: str = "auto"):
     """Yield bounded basis rows and requested WFN rows together.
 
     The least-squares rows of the coefficient space on the grid,
@@ -2462,7 +2547,8 @@ def iter_galerkin_rchunks(
         band_range=(int(lo) - b_start, int(hi) - b_start), band_carrier=bc)
         for lo, hi in source.band_chunk_ranges]
     factor = _node_gram_factor(basis, nspinor=nspinor, mesh_xy=mesh_xy,
-                               coefficient_blocks=phis)
+                               coefficient_blocks=phis,
+                               batched_route=batched_route)
     n_face = int(factor.shape[1])
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     p = int(mesh_xy.shape['x'])
