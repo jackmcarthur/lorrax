@@ -1449,6 +1449,27 @@ def load_parent_psi_G(
             finish_pending.append(_start_ahead(_fin_kern, (accs[2 * i], accs[2 * i + 1])))
     zero_i32 = device_put_process_local_cached(np.int32(0), rep)
     pending = None
+    pending_host = None
+
+    def _drain_pending_host() -> float:
+        nonlocal pending_host
+        if pending_host is None:
+            return 0.0
+        _g_prev, _shards_prev, _src_prev, _dst_prev = pending_host
+        pending_host = None
+        _tk0 = _time.perf_counter()
+        try:
+            with timing.section("psi_G_store.gslot.keep"):
+                for _xy, _buf in _shards_prev:
+                    _arr = np.asarray(_buf)[:, _src_prev]
+                    if store_conj:
+                        np.conjugate(_arr, out=host_tiles[_xy][:, _dst_prev])
+                    else:
+                        host_tiles[_xy][:, _dst_prev] = _arr
+        finally:
+            del _g_prev, _shards_prev
+        return _time.perf_counter() - _tk0
+
     _show_progress = (on_g_chunk is None) if show_progress is None else bool(show_progress)
     _n_chunks = len(range(b0, min(b0 + nb_c, int(loader.nbands)), w))
     _read_prog = None
@@ -1462,105 +1483,120 @@ def load_parent_psi_G(
             quiet_single=True,
         ).start()
     _chunk_idx = 0
-    for lo in range(b0, b0 + nb_c, w):
-        if lo >= int(loader.nbands):
-            continue                 # preserve the no-read path for wholly padded bands
-        _chunk_idx += 1
-        wc = min(w, b0 + nb_c - lo)     # the tail chunk: a P multiple, ≤ w
-        _hi_band = max(lo + 1, min(lo + wc, b1, int(loader.nbands)))
-        first, last = max(lo, keep0), min(lo + wc, keep1)
-        n_copy = last - first
-        chunk_bytes = nk * wc * ns * ngk_c * 16 // P_
-        # Overlap XLA compilation of a2a_faces (and insert) with the HDF5 read below.
-        consumer_pending = None
-        if wc not in consumers:
-            kern = _gslot_face_kernel(mesh_xy, fft_grid, nk, wc, ns, ngk_c,
-                                      fam_specs, ngk_in=ngk_in)
-            abstract = jax.ShapeDtypeStruct((nk, wc, ns, ngk_in), jnp.complex128,
-                sharding=NamedSharding(mesh_xy, band_sphere_spec()))
-            args = (abstract, sidx, kvecs_dev, zero_i32, *rw_args, *accs)
-            consumer_pending = _start_ahead(kern, args)
-        insert_pending = None
-        if alloc_store and n_copy > 0 and (wc, n_copy) not in inserts:
-            g_abs = jax.ShapeDtypeStruct((nk, wc, ns, ngk_c), jnp.complex128, sharding=gspec)
-            insert_pending = _start_ahead(
-                _gslot_insert_kernel(mesh_xy, n_copy),
-                (store, g_abs, zero_i32, zero_i32))
-        t0 = _time.perf_counter()
-        with timing.section("psi_G_store.gslot.read"):
-            chunk = load_psi_gflat_padded(
-                loader, (lo, min(lo + wc, b1)), mesh_xy=mesh_xy,
-                bispinor=bispinor, pad_to=wc, k=k_spec,
-                sharding=band_sphere_spec(), bispinor_lift=bispinor_lift)
-            if chunk is None:          # wholly past the file's bands: zeros
-                if _read_prog is not None:
-                    _read_prog.step(
-                        note=f"bands {lo + 1}..{_hi_band} ({_chunk_idx}/{_n_chunks})")
-                continue
-        t1 = _time.perf_counter()
-        if consumer_pending is not None:
-            consumers[wc] = _finish_priced(
-                *consumer_pending, "psi_G_store.gslot.a2a_faces", extra=chunk_bytes)
-        if insert_pending is not None:
-            inserts[(wc, n_copy)] = _finish_priced(
-                *insert_pending, "psi_G_store.gslot.keep", extra=chunk_bytes)
-        if on_chunk is not None:
-            on_chunk(lo, wc, chunk)
-        if pending is not None:
-            # Depth-1 throttle: previous chunk's GPU work overlapped this read;
-            # drain it now so at most one extra chunk is ever live on device.
-            jax.block_until_ready(pending)
-            pending = None
-        lo_i32 = zero_i32 if lo == b0 else device_put_process_local_cached(np.int32(lo - b0), rep)
-        args = (chunk, sidx, kvecs_dev, lo_i32, *rw_args, *accs)
-        executable = consumers[wc]
-        with timing.section("psi_G_store.gslot.a2a_faces"):
-            out = executable(*args)
-            g_chunk, accs = out[0], tuple(out[1:])
-            del args, chunk, out
-        t2 = _time.perf_counter()
-        if on_g_chunk_observe is not None:
-            on_g_chunk_observe(lo, wc, g_chunk)
-        with timing.section("psi_G_store.gslot.keep"):
-            if on_g_chunk is not None:
-                if with_faces:
-                    jax.block_until_ready(accs)
-                g_box = [g_chunk]
-                del g_chunk
-                on_g_chunk(lo, wc, g_box)
-                g_box.clear()
-                g_chunk = None
-            elif placement != "none" and n_copy > 0:
-                if placement == "device":
-                    if single_chunk_keep:
-                        store = g_chunk
-                        g_chunk = None
-                    else:
-                        store = inserts[(wc, n_copy)](
-                            store, g_chunk,
-                            device_put_process_local_cached(np.int32(first - lo), rep),
-                            device_put_process_local_cached(np.int32(first - keep0), rep))
-                    pending = (store, *accs) if with_faces else store
-                elif placement == "host":
-                    dst = slice(first - keep0, last - keep0)
-                    src = slice(first - lo, last - lo)
-                    for shard in g_chunk.addressable_shards:
-                        arr = np.asarray(jax.device_get(shard.data))[:, src]
-                        xy = coords[id(shard.device)]
-                        if store_conj:
-                            np.conjugate(arr, out=host_tiles[xy][:, dst])
+    try:
+        for lo in range(b0, b0 + nb_c, w):
+            if lo >= int(loader.nbands):
+                continue                 # preserve the no-read path for wholly padded bands
+            _chunk_idx += 1
+            wc = min(w, b0 + nb_c - lo)     # the tail chunk: a P multiple, ≤ w
+            _hi_band = max(lo + 1, min(lo + wc, b1, int(loader.nbands)))
+            first, last = max(lo, keep0), min(lo + wc, keep1)
+            n_copy = last - first
+            chunk_bytes = nk * wc * ns * ngk_c * 16 // P_
+            # Overlap XLA compilation of a2a_faces (and insert) with the HDF5 read below.
+            consumer_pending = None
+            if wc not in consumers:
+                kern = _gslot_face_kernel(mesh_xy, fft_grid, nk, wc, ns, ngk_c,
+                                          fam_specs, ngk_in=ngk_in)
+                abstract = jax.ShapeDtypeStruct((nk, wc, ns, ngk_in), jnp.complex128,
+                    sharding=NamedSharding(mesh_xy, band_sphere_spec()))
+                args = (abstract, sidx, kvecs_dev, zero_i32, *rw_args, *accs)
+                consumer_pending = _start_ahead(kern, args)
+            insert_pending = None
+            if alloc_store and n_copy > 0 and (wc, n_copy) not in inserts:
+                g_abs = jax.ShapeDtypeStruct((nk, wc, ns, ngk_c), jnp.complex128, sharding=gspec)
+                insert_pending = _start_ahead(
+                    _gslot_insert_kernel(mesh_xy, n_copy),
+                    (store, g_abs, zero_i32, zero_i32))
+            t0 = _time.perf_counter()
+            with timing.section("psi_G_store.gslot.read"):
+                chunk = load_psi_gflat_padded(
+                    loader, (lo, min(lo + wc, b1)), mesh_xy=mesh_xy,
+                    bispinor=bispinor, pad_to=wc, k=k_spec,
+                    sharding=band_sphere_spec(), bispinor_lift=bispinor_lift)
+                if chunk is None:          # wholly past the file's bands: zeros
+                    if _read_prog is not None:
+                        _read_prog.step(
+                            note=f"bands {lo + 1}..{_hi_band} ({_chunk_idx}/{_n_chunks})")
+                    continue
+            t1 = _time.perf_counter()
+            # Depth-1 async D2H drain: previous chunk's GPU FFT + copy_to_host_async
+            # overlapped this read; materialize it into host_tiles and drop the
+            # device buffer BEFORE finishing any tail-chunk compilation/admission
+            # (_finish_priced) or launching the next chunk's GPU kernel so at most
+            # two chunks (prev_g_chunk during read, then chunk + g_chunk during FFT)
+            # are ever live on device.
+            _t_host_drain = _drain_pending_host()
+            if consumer_pending is not None:
+                consumers[wc] = _finish_priced(
+                    *consumer_pending, "psi_G_store.gslot.a2a_faces", extra=chunk_bytes)
+            if insert_pending is not None:
+                inserts[(wc, n_copy)] = _finish_priced(
+                    *insert_pending, "psi_G_store.gslot.keep", extra=chunk_bytes)
+            if on_chunk is not None:
+                on_chunk(lo, wc, chunk)
+            if pending is not None:
+                # Depth-1 throttle: previous chunk's GPU work overlapped this read;
+                # drain it now so at most one extra chunk is ever live on device.
+                jax.block_until_ready(pending)
+                pending = None
+            lo_i32 = zero_i32 if lo == b0 else device_put_process_local_cached(np.int32(lo - b0), rep)
+            args = (chunk, sidx, kvecs_dev, lo_i32, *rw_args, *accs)
+            executable = consumers[wc]
+            with timing.section("psi_G_store.gslot.a2a_faces"):
+                out = executable(*args)
+                g_chunk, accs = out[0], tuple(out[1:])
+                del args, chunk, out
+            t2 = _time.perf_counter()
+            if on_g_chunk_observe is not None:
+                on_g_chunk_observe(lo, wc, g_chunk)
+            with timing.section("psi_G_store.gslot.keep"):
+                if on_g_chunk is not None:
+                    if with_faces:
+                        jax.block_until_ready(accs)
+                    g_box = [g_chunk]
+                    del g_chunk
+                    on_g_chunk(lo, wc, g_box)
+                    g_box.clear()
+                    g_chunk = None
+                elif placement != "none" and n_copy > 0:
+                    if placement == "device":
+                        if single_chunk_keep:
+                            store = g_chunk
+                            g_chunk = None
                         else:
-                            host_tiles[xy][:, dst] = arr
-            elif with_faces:
-                pending = accs
-            del g_chunk
-        t3 = _time.perf_counter()
-        t_read += t1 - t0
-        t_xform += t2 - t1
-        t_keep += t3 - t2
-        if _read_prog is not None:
-            _read_prog.step(
-                note=f"bands {lo + 1}..{_hi_band} ({_chunk_idx}/{_n_chunks})")
+                            store = inserts[(wc, n_copy)](
+                                store, g_chunk,
+                                device_put_process_local_cached(np.int32(first - lo), rep),
+                                device_put_process_local_cached(np.int32(first - keep0), rep))
+                        pending = (store, *accs) if with_faces else store
+                    elif placement == "host":
+                        dst = slice(first - keep0, last - keep0)
+                        src = slice(first - lo, last - lo)
+                        _pending_shards = []
+                        for shard in g_chunk.addressable_shards:
+                            _buf = shard.data
+                            if hasattr(_buf, "copy_to_host_async"):
+                                _buf.copy_to_host_async()
+                            _pending_shards.append((coords[id(shard.device)], _buf))
+                        pending_host = (g_chunk, _pending_shards, src, dst)
+                        g_chunk = None
+                        if with_faces:
+                            pending = accs
+                elif with_faces:
+                    pending = accs
+                del g_chunk
+            t3 = _time.perf_counter()
+            t_read += t1 - t0
+            t_xform += max(0.0, (t2 - t1) - _t_host_drain)
+            t_keep += _t_host_drain + (t3 - t2)
+            if _read_prog is not None:
+                _read_prog.step(
+                    note=f"bands {lo + 1}..{_hi_band} ({_chunk_idx}/{_n_chunks})")
+        t_keep += _drain_pending_host()
+    except BaseException:
+        pending_host = None
+        raise
     if _read_prog is not None:
         _read_prog.finish()
     finished_faces = []

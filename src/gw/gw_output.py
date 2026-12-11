@@ -442,6 +442,293 @@ def _canonicalize_capture_meta(capture):
     return _dc.replace(capture, sym_perm=perm, L_table=L, mu_basis=None), basis
 
 
+def _resolve_w0_slab_layout(
+    src_shape: tuple[int, ...],
+    w_dtype,
+    *,
+    n_rmu_logical: int,
+    mesh,
+    mu_basis=None,
+    name: str = "W0_qmunu",
+    check_carrier_extent: bool = True,
+):
+    """Validate ``W0`` slab geometry and return ``(basis, padded_shape, shape, mu_tag, shape_attrs)``."""
+    import jax
+    from file_io.tagged_arrays import _mu_logical_shape, _shape_receipt_attrs
+    from runtime.padding import padded_mu_axis
+
+    src_shape_t = tuple(int(s) for s in src_shape)
+    ndim = len(src_shape_t)
+    basis = None if (mu_basis is None or mu_basis.is_identity) else mu_basis
+    if basis is not None:
+        if (ndim != 3
+                or src_shape_t[1] != int(basis.n_packed)
+                or src_shape_t[2] != int(basis.n_packed)):
+            raise ValueError(
+                f"_stream_write_w0_slab({name!r}): packed W shape {src_shape_t} "
+                f"does not match basis n_packed={basis.n_packed}")
+        n_can = int(basis.n_canonical)
+        padded_shape = (src_shape_t[0], n_can, n_can)
+    else:
+        padded_shape = src_shape_t
+
+    shape = _mu_logical_shape(
+        padded_shape, (-2, -1), n_rmu_logical,
+        where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+    mu_tag = padded_mu_axis(
+        int(n_rmu_logical),
+        mesh if mesh is not None else int(jax.device_count()))
+    if check_carrier_extent and (
+        padded_shape[-2] != int(mu_tag.carrier)
+        or padded_shape[-1] != int(mu_tag.carrier)
+    ):
+        raise ValueError(
+            f"write_w0_qmunu_to_h5 dataset {name!r}: canonical extent "
+            f"{padded_shape[-2:]} disagrees with padded_mu_axis {mu_tag.carrier}")
+    shape_attrs = _shape_receipt_attrs(
+        padded_shape, shape,
+        axis_receipts=((ndim - 2, mu_tag), (ndim - 1, mu_tag)))
+    return basis, padded_shape, shape, mu_tag, shape_attrs
+
+
+class DirectW0SlabWriter:
+    """Stream 1-q GPU ``W0_q`` slices directly into ``SlabIO`` without ``W0_host``.
+
+    Implements the ``AsyncQHostWriter`` protocol (``submit`` / ``flush`` /
+    ``discard``) so ``w_isdf._run_1q_host_staged_dyson`` hands each solved 1-q
+    device slice directly to ``SlabIO.write_slab`` (unpacking non-identity
+    ``mu_basis`` on GPU in place) rather than spilling to a full ``Q * M`` host
+    buffer and re-uploading it afterwards.
+
+    Device buffer lifetime contract
+    -------------------------------
+    * On asynchronous ``SlabIO`` backends (``retained_previous_write_inputs > 0``),
+      ``_FfiBackend._dispatch_write`` captures the submitted ``jax.Array`` in a
+      background worker closure.  A submitted device slab is NEVER deleted until
+      ``io.sync_writes()`` has completed.
+    * When ``overlap_dyson=True``, mid-loop ``flush()`` calls (while
+      ``written_count < nq``) return without blocking so ``W0_{q-1}``'s MPI-IO
+      ``H5Dwrite`` overlaps with iteration ``q``'s Dyson solve; ``submit(q)``
+      drains and deletes ``W0_{q-1}`` right before unpacking/submitting
+      ``W0_q`` (at most one slab live in flight).
+    * When ``overlap_dyson=False`` (e.g. ``disk_v`` reads ``V_qmunu`` from HDF5
+      at the top of iteration ``q``, or tight GPU HBM budget), ``flush()``
+      drains and deletes ``W0_{q-1}`` before iteration ``q`` begins (0 B extra
+      GPU HBM peak).
+    * ``discard()`` and ``__exit__`` ALWAYS drain ``io.sync_writes()`` before
+      deleting any pending device buffer, preventing use-after-free on error.
+    """
+
+    def __init__(
+        self,
+        filename: str,
+        *,
+        src_shape: tuple[int, ...],
+        dtype=np.complex128,
+        n_rmu_logical: int,
+        mesh,
+        mu_basis=None,
+        name: str = "W0_qmunu",
+        slab_io=None,
+        overlap_dyson: bool = True,
+    ) -> None:
+        self._filename = str(filename)
+        self._dtype = np.dtype(dtype)
+        self._n_rmu_logical = int(n_rmu_logical)
+        self._mesh = mesh
+        self._name = str(name)
+        self._nq = int(src_shape[0])
+        (
+            self._basis,
+            self._padded_shape,
+            self._shape,
+            self._mu_tag,
+            self._shape_attrs,
+        ) = _resolve_w0_slab_layout(
+            src_shape,
+            self._dtype,
+            n_rmu_logical=self._n_rmu_logical,
+            mesh=mesh,
+            mu_basis=mu_basis,
+            name=self._name,
+            check_carrier_extent=True,
+        )
+        self._external_io = slab_io
+        self._owns_io = slab_io is None
+        self._overlap_dyson = bool(overlap_dyson)
+        self._io = None
+        self._t0: float = 0.0
+        self._pending_slab = None
+        self._has_pending_write: bool = False
+        self._written_count: int = 0
+        self._logged: bool = False
+
+    @property
+    def canonical_mu(self) -> int:
+        return int(self._padded_shape[1])
+
+    @property
+    def basis(self):
+        return self._basis
+
+    @property
+    def written_count(self) -> int:
+        return self._written_count
+
+    @property
+    def overlap_dyson(self) -> bool:
+        return self._overlap_dyson
+
+    def __enter__(self) -> "DirectW0SlabWriter":
+        import sys
+        import time
+        from file_io.slab_io import SlabIO
+
+        io = (
+            SlabIO(self._filename, mode="a", mesh=self._mesh)
+            if self._external_io is None
+            else self._external_io
+        )
+        self._io = io
+        self._t0 = time.time()
+        try:
+            create_attrs = (
+                {**self._shape_attrs, "W0_ready": False}
+                if self._name == "W0_qmunu"
+                else self._shape_attrs
+            )
+            io.create_dataset(
+                self._name,
+                shape=self._shape,
+                dtype=self._dtype,
+                attrs=create_attrs,
+            )
+        except BaseException:
+            self._io = None
+            if self._owns_io:
+                io.__exit__(*sys.exc_info())
+            raise
+        return self
+
+    def _drain_pending_slab(self) -> None:
+        import jax
+        from common import timing
+
+        slab = self._pending_slab
+        had_write = self._has_pending_write
+        self._pending_slab = None
+        self._has_pending_write = False
+        try:
+            if had_write and self._io is not None:
+                with timing.section("persist_w0.write_slab_sync"):
+                    self._io.sync_writes()
+        finally:
+            if slab is not None and isinstance(slab, jax.Array) and not slab.is_deleted():
+                slab.delete()
+
+    def submit(
+        self,
+        spill,
+        q0: int,
+        arr,
+        *,
+        delete: bool = True,
+        overlap: bool = True,
+        flush_prior: bool = True,
+    ) -> None:
+        """Stream device slice ``arr`` at leading offset ``q0`` directly into ``SlabIO``."""
+        import jax
+        from common import timing
+        from runtime.padding import authenticate_axis
+
+        del spill  # W0_host is intentionally untouched (0 B host spill).
+        if self._io is None:
+            raise RuntimeError(
+                f"DirectW0SlabWriter({self._name!r}): submit called outside context manager"
+            )
+        # Always finish and free the previous slab BEFORE unpacking/submitting the
+        # next one so at most one slab is live in flight and unpack_operator never
+        # coexists with a prior pending slab on GPU.
+        if flush_prior or self._pending_slab is not None or self._has_pending_write:
+            self._drain_pending_slab()
+
+        q_i = int(q0)
+        w = int(arr.shape[0])
+        slab = arr
+        owns_slab = bool(delete)
+        try:
+            with timing.section("persist_w0.write_slab_q"):
+                if self._basis is not None:
+                    slab = self._basis.unpack_operator(slab, consume=owns_slab)
+                    owns_slab = True
+                if q_i == 0:
+                    authenticate_axis(
+                        slab, self._mu_tag, axis=-2,
+                        where=f"write_w0_qmunu_to_h5 dataset {self._name!r}",
+                    )
+                    authenticate_axis(
+                        slab, self._mu_tag, axis=-1,
+                        where=f"write_w0_qmunu_to_h5 dataset {self._name!r}",
+                    )
+                self._io.write_slab(self._name, slab, offset=(q_i, 0, 0))
+        except BaseException:
+            # Drain any partially enqueued write before releasing device buffers.
+            try:
+                self._io.sync_writes()
+            except BaseException:
+                pass
+            if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
+                slab.delete()
+            if delete and slab is not arr and isinstance(arr, jax.Array) and not arr.is_deleted():
+                arr.delete()
+            raise
+
+        self._written_count += w
+        is_async = int(getattr(self._io, "retained_previous_write_inputs", 0)) > 0
+        if is_async:
+            self._has_pending_write = True
+            self._pending_slab = slab if owns_slab else None
+            if not overlap:
+                self._drain_pending_slab()
+        else:
+            if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
+                slab.delete()
+
+    def flush(self, *, force: bool = False) -> None:
+        """Drain pending async writes when required by overlap policy or at loop end."""
+        if self._pending_slab is None and not self._has_pending_write:
+            return
+        if force or (not self._overlap_dyson) or (self._written_count >= self._nq):
+            self._drain_pending_slab()
+
+    def discard(self) -> None:
+        """Exception-safe teardown: ALWAYS drain ``SlabIO`` before deleting GPU buffers."""
+        self._drain_pending_slab()
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        import time
+        from file_io.tagged_arrays import _log_restart_write
+
+        try:
+            self._drain_pending_slab()
+            if exc_type is None and self._written_count >= self._nq and not self._logged:
+                self._logged = True
+                _log_restart_write(
+                    self._name, self._shape, self._dtype, time.time() - self._t0
+                )
+        finally:
+            if self._owns_io and self._io is not None:
+                io = self._io
+                self._io = None
+                if exc_type is not None:
+                    io.__exit__(exc_type, exc, tb)
+                else:
+                    io.close()
+            else:
+                self._io = None
+        return False
+
+
 def _stream_write_w0_slab(
     filename: str,
     W_src,
@@ -465,12 +752,8 @@ def _stream_write_w0_slab(
     import jax
     from common import collectives as _coll
     from file_io.slab_io import SlabIO
-    from file_io.tagged_arrays import (
-        _log_restart_write,
-        _mu_logical_shape,
-        _shape_receipt_attrs,
-    )
-    from runtime.padding import authenticate_axis, padded_mu_axis
+    from file_io.tagged_arrays import _log_restart_write
+    from runtime.padding import authenticate_axis
 
     if W_src is None and not (qirr is not None and qirr.store_wedge):
         raise ValueError(
@@ -505,25 +788,18 @@ def _stream_write_w0_slab(
     else:
         w_dtype = np.dtype(W_src.dtype)
 
-    basis = None if (mu_basis is None or mu_basis.is_identity) else mu_basis
     nq = int(W_src.shape[0])
-    ndim = len(W_src.shape)
-    if basis is not None:
-        if ndim != 3 or int(W_src.shape[1]) != int(basis.n_packed) or int(W_src.shape[2]) != int(basis.n_packed):
-            raise ValueError(
-                f"_stream_write_w0_slab({name!r}): packed W shape {W_src.shape} "
-                f"does not match basis n_packed={basis.n_packed}")
-        n_can = int(basis.n_canonical)
-        padded_shape = (nq, n_can, n_can)
-    else:
-        padded_shape = tuple(int(s) for s in W_src.shape)
-
-    shape = _mu_logical_shape(
-        padded_shape, (-2, -1), n_rmu_logical,
-        where=f"write_w0_qmunu_to_h5 dataset {name!r}")
-    mu_tag = padded_mu_axis(
-        int(n_rmu_logical),
-        mesh if mesh is not None else int(jax.device_count()))
+    basis, padded_shape, shape, mu_tag, shape_attrs = _resolve_w0_slab_layout(
+        tuple(int(s) for s in W_src.shape),
+        w_dtype,
+        n_rmu_logical=int(n_rmu_logical),
+        mesh=mesh,
+        mu_basis=mu_basis,
+        name=name,
+        check_carrier_extent=(
+            (mu_basis is not None and not mu_basis.is_identity) or is_spill
+        ),
+    )
     if basis is None and not is_spill:
         authenticate_axis(
             W_src, mu_tag, axis=-2,
@@ -531,13 +807,6 @@ def _stream_write_w0_slab(
         authenticate_axis(
             W_src, mu_tag, axis=-1,
             where=f"write_w0_qmunu_to_h5 dataset {name!r}")
-    elif padded_shape[-2] != int(mu_tag.carrier) or padded_shape[-1] != int(mu_tag.carrier):
-        raise ValueError(
-            f"write_w0_qmunu_to_h5 dataset {name!r}: canonical extent "
-            f"{padded_shape[-2:]} disagrees with padded_mu_axis {mu_tag.carrier}")
-    shape_attrs = _shape_receipt_attrs(
-        padded_shape, shape,
-        axis_receipts=((ndim - 2, mu_tag), (ndim - 1, mu_tag)))
 
     ranks = int(mesh.size) if mesh is not None else max(1, int(jax.device_count()))
     q_bytes_per_rank = (

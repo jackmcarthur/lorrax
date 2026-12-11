@@ -145,8 +145,10 @@ operator, the links and the artifact are owned by
 
 Reads the deck (`wfn_file`, `nval`, `ncond`, `nband`, `bispinor`) and the
 `*.upf` files (deck directory, then `../qe/scf`, `../qe/nscf`). Writes
-`dipole.h5` (`file_io.dipole`): `dipole_cart` `(3, nk, nb, nb)`,
-`band_energies` `(nk, nb)` (readers derive $E_b - E_{b'}$), and root provenance attributes (`prov_wfn_sha256` and its
+`dipole.h5` (`file_io.dipole`): `dipole_cart` `(3, nk, nb_rows, nb)` (square
+`nb_rows = nb` by default, or rectangular `nb_rows = N` with
+`--dipole-band-rows N`, stamped as root attribute `dipole_band_rows` =
+`DIPOLE_BAND_ROWS_ATTR`), `band_energies` `(nk, nb)` (readers derive $E_b - E_{b'}$), and root provenance attributes (`prov_wfn_sha256` and its
 fingerprint scheme, `prov_{nval,ncond,nband,nb_written,wfn_file}`, the
 representation, V_NL and $q\to0$-operator schemes) and `format_version` (2).
 Every reader refuses a file without format version 2 (`GATE
@@ -164,6 +166,7 @@ Invoke: `python3 -m psp.get_dipole_mtxels -i deck.in [--out dipole.h5]`.
 | `--pseudo-dir` | deck directory | where the `*.upf` live |
 | `--with-finite-q` / `--iq-list` | off / all | also write the `finite_q/` group (`rho_cvkq`, symmetrized `v_cvkq`, `kminq_idx`); its conduction axis is sized by the producer's `ncond` |
 | `--parallel-transport-out` | `parallel_transport.h5` beside `--out` | the Berry curvature and velocity artifact for the QSGW commutator $[\mathbf{A}_{\mathbf{k}}, \Sigma_{\mathbf{k}}]$ read by `sc_head_update` ([its schema](theory/qp-velocity.md#9-the-artifact-parallel_transporth5)). `--no-parallel-transport` skips it; `--parallel-transport-velocity-only` writes only the velocity stage |
+| `--dipole-band-rows` | `0` (square `nb × nb`) | write only the leading `N` band rows to `dipole_cart` `(3, nk, N, nb)` and stamp `dipole_band_rows = N` (`DIPOLE_BAND_ROWS_ATTR`); sufficient for one-shot GW DFT heads (`N >= n_occ_hi`, avoiding `O(nb^2)` disk/HBM on 10k–20k-band decks) and automatically caps default parallel transport unless `--parallel-transport-bands` is given. Consumers requiring rows past `N` (e.g. full-square QP-rotated BSE or self-consistent heads) refuse with a clear hint to increase or omit `--dipole-band-rows` |
 | `--parallel-transport-bands` | `0`: min(WFN bands, ⌈1.25 × deck bands⌉) | outer band set of the links ([why](theory/qp-velocity.md#4-links-and-the-covariant-derivative)) |
 | `--parallel-transport-validation-rtol`, `--parallel-transport-rcond` | 5e-3, 1e-10 | the link-error warning threshold and the polar-factor cutoff ([link error](theory/qp-velocity.md#6-the-link-error-and-what-it-means)) |
 

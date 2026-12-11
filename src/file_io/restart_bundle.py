@@ -2325,11 +2325,12 @@ def read_1q_face_sharded(
     mesh_xy,
     *,
     dtype=np.complex128,
-    strip_bytes: int = 64 * 1024 * 1024,
+    strip_bytes: int = 256 * 1024 * 1024,
 ):
     """Read ONE ``q`` face ``(1, mu_logical, mu_logical)`` directly into ``P(None, 'x', 'y')``.
 
-    When ``mu_logical * mu_logical * itemsize / P > strip_bytes`` (default 64 MiB),
+    When ``mu_logical * mu_logical * itemsize / P > strip_bytes`` (default 256 MiB,
+    strictly ``<= _H2D_CHUNK_BYTES = 512 MiB`` so PJRT pinned-pool bursts stay bounded),
     reads in contiguous ``P``-aligned row strips at ``P(None, ('x', 'y'), None)``
     (keeping per-rank host RAM and device staging ``<= strip_bytes``) and scatters
     each strip via ``all_to_all('y')`` into the pre-allocated ``(1, mu_pad/px, mu_pad/py)``

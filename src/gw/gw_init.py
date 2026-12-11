@@ -4730,9 +4730,63 @@ def _prepare_restart_isdf(
         _to_run_order, basis_T, cfg, mesh_xy, meta, photon_g0_vectors, tmp_dir)
     return (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt)
 
+def _make_restart_session_closer(
+        sessions,
+        *,
+        tensors_filename: str,
+        shape_box: dict[str, tuple[int, ...] | None],
+):
+    """Return an idempotent ``close(error=None)`` callback for async restart sessions.
+
+    Drains every open :class:`_AsyncRestartWriteSession` once, captures only
+    plain shape tuples (never holding array references), and emits
+    ``emit_file_written`` when closed without error.
+    """
+    closed = [False]
+
+    def _close(*, error: BaseException | None = None) -> bool:
+        if closed[0]:
+            return False
+        closed[0] = True
+        pending = list(sessions)
+        sessions.clear()
+        if not pending:
+            return False
+        t0 = time.perf_counter()
+        first_err = None
+        for sess in pending:
+            try:
+                sess.close(error=error)
+            except BaseException as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
+        if error is None:
+            from common.production_report import emit_file_written
+            dim_parts = []
+            v_sh = shape_box.get("v_shape")
+            if v_sh is not None:
+                dim_parts.append(f"V_q ({' x '.join(str(int(d)) for d in v_sh)})")
+            p_sh = shape_box.get("psi_shape")
+            if p_sh is not None:
+                dim_parts.append(f"psi_mu ({' x '.join(str(int(d)) for d in p_sh)})")
+            emit_file_written(
+                os.path.basename(tensors_filename),
+                os.path.abspath(tensors_filename),
+                note="V_q, psi_mu",
+                elapsed_s=time.perf_counter() - t0,
+                dims=", ".join(dim_parts),
+            )
+        return True
+
+    return _close
+
+
 def prepare_isdf_and_wavefunctions(
 	*, cfg, wfn, sym, meta, centroid_indices, band_slices,
 	mesh_xy, tmp_dir, tensors_filename, print0, bgw_v_grid_fn=None,
+	defer_restart_close: bool = False,
 ):
 	"""Produce authenticated ISDF state; see docs/architecture/zeta_fit_face_psi_cct.md."""
 	from file_io import write_restart_state_to_h5
@@ -4772,6 +4826,18 @@ def prepare_isdf_and_wavefunctions(
 			array = basis.unpack_axis(array, axis)
 		return array
 	_restart_sessions = []
+	_restart_shapes: dict[str, tuple[int, ...] | None] = {
+		"v_shape": None,
+		"psi_shape": None,
+	}
+	_can_defer_restart = bool(defer_restart_close) and (
+		_mu_basis is None or bool(getattr(_mu_basis, "is_identity", False))
+	)
+	_close_restart = _make_restart_session_closer(
+		_restart_sessions,
+		tensors_filename=tensors_filename,
+		shape_box=_restart_shapes,
+	)
 	_session_error = None
 	try:
 		if not cfg.restart:
@@ -4786,12 +4852,22 @@ def prepare_isdf_and_wavefunctions(
 		        WavefunctionBasisReceipt, _basis_band_interval, _to_run_order, band_slices, basis_T,
 		        centroid_indices, cfg, charge_basis_receipt, mesh_xy, meta, photon_g0_vectors, print0,
 		        sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn)
+		if _restart_sessions:
+			_restart_shapes["v_shape"] = tuple(
+				int(d) for d in np.shape(getattr(V_qmunu, "values", V_qmunu)))
+			if (sigma_parent_carrier is not None
+					and getattr(sigma_parent_carrier, "psi_nmu", None) is not None):
+				_restart_shapes["psi_shape"] = tuple(
+					int(d) for d in np.shape(sigma_parent_carrier.psi_nmu))
 		# Both fresh and restart inputs remain canonical through validation/I/O.
-		# Drain async restart writes before packing so canonical V_qmunu has no
-		# background reader left and _coulomb_on_wedge can donate/consume it.
-		for _sess in _restart_sessions:
-			_sess.close()
-		_restart_sessions.clear()
+		# When packing may donate/consume canonical V_qmunu (non-identity mu_basis)
+		# or caller did not opt into deferred close, drain async restart writes now
+		# so canonical V_qmunu has no background reader left.  Under identity mu_basis
+		# (or None), _coulomb_on_wedge neither donates nor mutates V_qmunu/psi_nmu,
+		# allowing the driver to overlap Lustre writes with early Sigma_x,
+		# minimax_quadrature, and gw.head_dft before closing.
+		if not _can_defer_restart:
+			_close_restart()
 		V_qmunu, _coulomb_q_tables = _select_coulomb_q_rows(
 		    V_qmunu, sym=sym, centroid_indices=centroid_indices, meta=meta)
 		from common.collectives import _is_cpu_array
@@ -4827,26 +4903,13 @@ def prepare_isdf_and_wavefunctions(
 		_session_error = _exc
 		raise
 	finally:
-		_t_rc = time.perf_counter()
-		for _sess in _restart_sessions:
-			_sess.close(error=_session_error)
-		from distrib_la import backend_module, mesh_platform
-		if mesh_platform(mesh_xy) == "CUDA":
-			backend_module("cusolvermp").release_cusolvermp_workspace()
-		if _restart_sessions and _session_error is None:
-			from common.production_report import emit_file_written
-			_v_sh = tuple(int(d) for d in np.shape(getattr(V_qmunu, "values", V_qmunu)))
-			_dim_parts = [f"V_q ({' x '.join(str(d) for d in _v_sh)})"]
-			if sigma_parent_carrier is not None and getattr(sigma_parent_carrier, "psi_nmu", None) is not None:
-				_p_sh = tuple(int(d) for d in np.shape(sigma_parent_carrier.psi_nmu))
-				_dim_parts.append(f"psi_mu ({' x '.join(str(d) for d in _p_sh)})")
-			emit_file_written(
-				os.path.basename(tensors_filename),
-				os.path.abspath(tensors_filename),
-				note="V_q, psi_mu",
-				elapsed_s=time.perf_counter() - _t_rc,
-				dims=", ".join(_dim_parts),
-			)
+		try:
+			if _session_error is not None or not _can_defer_restart:
+				_close_restart(error=_session_error)
+		finally:
+			from distrib_la import backend_module, mesh_platform
+			if mesh_platform(mesh_xy) == "CUDA":
+				backend_module("cusolvermp").release_cusolvermp_workspace()
 	return SimpleNamespace(
 		V_qmunu=V_qmunu,
 		wf_bundle=wfns,
@@ -4864,6 +4927,7 @@ def prepare_isdf_and_wavefunctions(
 		wf_binding_transverse=transverse_basis_binding,
 		head_channel=head_channel,
 		photon_g0_vectors=photon_g0_vectors,
+		close_restart_sessions=_close_restart,
 	)
 
 

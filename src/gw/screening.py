@@ -110,7 +110,9 @@ class ScreeningHostStagingPlan:
     ``QHostSpill``, strictly 1-q Dyson solve).  ``disk_backed_w0`` is True when
     the live host-RAM working set (``3 * QM`` for PPM: ``V_host + W0_host +
     chi0_probe_host``) exceeds the per-process host RAM budget and ``persist_w0``
-    is active so ``W0_qmunu`` streams through the restart HDF5 file.
+    is active so ``W0_qmunu`` streams directly from GPU into the restart HDF5
+    file during static 1-q Dyson (0 B ``W0_host`` resident in RAM, eliminating
+    D2H/H2D round-trips).
     ``disk_backed_v`` is True when ``2 * QM`` still exceeds the per-process host
     RAM budget and ``V_qmunu`` is already persisted on disk in the restart HDF5
     file, releasing ``V_op_host`` and streaming 1-q ``V_qmunu`` from disk so
@@ -127,6 +129,28 @@ class ScreeningHostStagingPlan:
     budget_bytes: float
     host_bytes: float
     disk_backed_v: bool = False
+
+
+def _screening_host_bytes(
+    qm_bytes: float,
+    *,
+    is_ppm: bool,
+    trs_allowed: bool,
+    disk_backed_v: bool,
+    disk_backed_w0: bool,
+) -> float:
+    """Per-rank live host-RAM peak (bytes) for host-staged screening."""
+    if is_ppm:
+        v_live = 0.0 if disk_backed_v else 1.0
+        if disk_backed_w0:
+            # Direct 1-q GPU -> SlabIO streaming holds 0 * QM for W0_host during
+            # static Dyson: static peak is V_host + chi0_host = (v_live + 1)*QM
+            # (chi0_host shrinks monotonically per q), probe peak is out_peak*QM.
+            out_peak = 1.5625 if trs_allowed else 2.5625
+            return max((v_live + 1.0) * qm_bytes, out_peak * qm_bytes)
+        out_peak = 2.0 if trs_allowed else 2.5625
+        return (v_live + out_peak) * qm_bytes
+    return (1.0 if disk_backed_v else 2.0) * qm_bytes
 
 
 def screening_host_staging_plan(
@@ -251,21 +275,20 @@ def screening_host_staging_plan(
         and (2.0 * QM > float(host_budget_bytes))
     )
     staged_dyson = dyson_t2
-    staged_persist = (M + F + persist_stage) if persist_w0 else 0.0
+    staged_persist = (
+        0.0 if disk_backed_w0 else ((M + F + persist_stage) if persist_w0 else 0.0)
+    )
     staged_fit = (
         max(staged_dyson, 0.75 * QM + F, 1.0 * QM + 2.0 * F) if is_ppm else staged_dyson
     )
     staged_peak = max(staged_dyson, staged_persist, staged_fit)
-    if is_ppm:
-        v_live = 0.0 if disk_backed_v else 1.0
-        if disk_backed_w0:
-            out_peak = 1.5625 if trs_allowed else 2.5625
-            host_bytes = max((v_live + 1.0) * QM, out_peak * QM)
-        else:
-            out_peak = 2.0 if trs_allowed else 2.5625
-            host_bytes = (v_live + out_peak) * QM
-    else:
-        host_bytes = (1.0 if disk_backed_v else 2.0) * QM
+    host_bytes = _screening_host_bytes(
+        QM,
+        is_ppm=is_ppm,
+        trs_allowed=trs_allowed,
+        disk_backed_v=disk_backed_v,
+        disk_backed_w0=disk_backed_w0,
+    )
     reason = (
         f"forced_host_staged(T{dyson_tier})"
         if _force_host_staged is True
@@ -351,6 +374,7 @@ def screening_host_staging_plan_for_run(
     persist_w0 = (
         driver_persists_w0(mode, config)
         and bool(getattr(config, "write_restart_tensors", True))
+        and (os.path.exists(tensors_filename) if tensors_filename is not None else True)
     )
     persist_v = (
         bool(_disk_v_restart_allowed(config, tensors_filename) and os.path.exists(tensors_filename))
@@ -1113,9 +1137,9 @@ def _q_conj_pair_stats_1q(w_q, w_mq):
 
 
 def _q_conjugate_pair_stats_host_staged(
-    W_host, W_template, kgrid, mesh_xy, *, q_indices=None
+    W_host, W_template, kgrid, mesh_xy, *, q_indices=None, fetch_row_fn=None
 ) -> tuple[float, float]:
-    """1-q host-staged ``(max|W_q - conj(W_{-q})|, max|W_q|)`` peaking at ``<= 2 * M`` GPU."""
+    """1-q host-staged (or disk-backed) ``(max|W_q - conj(W_{-q})|, max|W_q|)`` peaking at ``<= 2 * M`` GPU."""
     from symmetry_maps import q_negation_index
     from symmetry_maps import unfold_isdf_operator
 
@@ -1125,23 +1149,26 @@ def _q_conjugate_pair_stats_host_staged(
     qs = list(range(nq)) if q_indices is None else [int(q) for q in q_indices]
     if not qs:
         return 0.0, 0.0
+    fetch = (
+        (lambda idx: collectives.slice_host_spill(W_host, int(idx), int(idx) + 1))
+        if fetch_row_fn is None else fetch_row_fn
+    )
     q_neg = np.asarray(q_negation_index(tuple(int(v) for v in kgrid)), dtype=np.int64)
     qn = q_neg[np.asarray(W_template.full_rows, dtype=np.int64)]
     whole = W_template.is_whole_zone()
     stats_dev = []
     for q in qs:
-        w_q = collectives.slice_host_spill(W_host, q, q + 1)
+        w_q = fetch(q)
         if whole:
             mq = int(qn[q])
-            w_mq = w_q if mq == q else collectives.slice_host_spill(W_host, mq, mq + 1)
+            w_mq = w_q if mq == q else fetch(mq)
             stats_dev.append(_q_conj_pair_stats_1q(w_q, w_mq))
             if w_mq is not w_q and isinstance(w_mq, jax.Array) and not w_mq.is_deleted():
                 w_mq.delete()
         else:
             parent_mq = int(W_template.irr_idx[int(qn[q])])
             sym_mq = int(W_template.sym_idx[int(qn[q])])
-            w_par = (w_q if parent_mq == q
-                     else collectives.slice_host_spill(W_host, parent_mq, parent_mq + 1))
+            w_par = (w_q if parent_mq == q else fetch(parent_mq))
             w_mq = unfold_isdf_operator(
                 w_par,
                 irr_idx=np.asarray([0], dtype=np.int32),
@@ -1403,6 +1430,107 @@ def _unfold_1q_packed_row(op_meta, row_1q, q_full: int, parent_idx: int, *, mesh
     return out
 
 
+@dataclass(frozen=True)
+class _DirectW0Spec:
+    """Validated descriptor for direct 1-q GPU -> ``SlabIO`` streaming of ``W0_qmunu``."""
+
+    path: str
+    basis: object | None
+    n_can: int
+    overlap_dyson: bool
+
+
+def _resolve_direct_w0_spec(
+    direct_w0_path: str | None,
+    *,
+    chi0_shape: tuple[int, ...],
+    use_ibz_w: bool,
+    tables: dict | None,
+    config,
+    sym,
+    centroid_indices,
+    meta,
+    mesh_xy,
+    disk_v: _DiskVSpec | None,
+    host_plan: ScreeningHostStagingPlan | None,
+    print_fn: Callable = print,
+) -> _DirectW0Spec | None:
+    """Return a validated :class:`_DirectW0Spec` when direct 1-q W0 streaming applies, else ``None``."""
+    if not direct_w0_path or not os.path.exists(direct_w0_path):
+        return None
+    if len(chi0_shape) != 3:
+        return None
+    from runtime.padding import padded_mu_axis
+    from .gw_output import restart_tensor_writes_enabled
+    from .restart_q_storage import resolve_restart_q_storage_for_run
+
+    if not restart_tensor_writes_enabled(config, direct_w0_path):
+        return None
+    mu_basis_raw = getattr(meta, "mu_basis", None)
+    lattice = (
+        None if (centroid_indices is None or mu_basis_raw is None)
+        else getattr(mu_basis_raw, "lattice", None)
+    )
+    qirr_res = resolve_restart_q_storage_for_run(
+        config, sym=sym, centroid_indices=centroid_indices,
+        lattice=lattice, print_fn=print_fn, context="W0 early disk-backed flush")
+    if use_ibz_w and tables is not None:
+        irr = np.asarray(tables["irr_idx"])
+        sidx = np.asarray(tables["sym_idx"])
+        is_whole_zone_w = (
+            int(chi0_shape[0]) == int(irr.shape[0])
+            and np.array_equal(irr, np.arange(int(irr.shape[0])))
+            and not np.any(sidx)
+        )
+    else:
+        is_whole_zone_w = True
+    if not (qirr_res.store_wedge or is_whole_zone_w):
+        return None
+
+    w0_basis = (
+        None if (mu_basis_raw is None or getattr(mu_basis_raw, "is_identity", False))
+        else mu_basis_raw
+    )
+    if w0_basis is not None:
+        if not (
+            hasattr(w0_basis, "unpack_operator")
+            and hasattr(w0_basis, "n_packed")
+            and hasattr(w0_basis, "n_canonical")
+        ):
+            return None
+        if (int(chi0_shape[1]) != int(w0_basis.n_packed)
+                or int(chi0_shape[2]) != int(w0_basis.n_packed)):
+            return None
+        n_can = int(w0_basis.n_canonical)
+    else:
+        n_can = int(chi0_shape[1])
+        if int(chi0_shape[2]) != n_can:
+            return None
+
+    mu_tag = padded_mu_axis(int(meta.n_rmu), mesh_xy)
+    if n_can != int(mu_tag.carrier):
+        return None
+
+    ranks_i = max(1, int(mesh_xy.size))
+    m_bytes = (
+        16.0
+        * float(max(int(chi0_shape[1]) * int(chi0_shape[2]), n_can * n_can))
+        / float(ranks_i)
+    )
+    has_overlap_room = (
+        host_plan is None
+        or float(host_plan.budget_bytes) <= 0.0
+        or (float(host_plan.dyson_t2_bytes) + m_bytes) <= float(host_plan.budget_bytes)
+    )
+    overlap_dyson = bool(disk_v is None and has_overlap_room)
+    return _DirectW0Spec(
+        path=os.fspath(direct_w0_path),
+        basis=w0_basis,
+        n_can=n_can,
+        overlap_dyson=overlap_dyson,
+    )
+
+
 def _compute_static_w_host_staged(
     wfns,
     V_op_host,
@@ -1415,6 +1543,9 @@ def _compute_static_w_host_staged(
     meta,
     mesh_xy,
     disk_v: _DiskVSpec | None = None,
+    direct_w0_path: str | None = None,
+    host_plan: ScreeningHostStagingPlan | None = None,
+    direct_w0_state: dict | None = None,
     fermi_surface_swap: jax.Array | None = None,
     occupation_state=None,
     print_fn: Callable = print,
@@ -1533,7 +1664,6 @@ def _compute_static_w_host_staged(
                         mesh_xy=mesh_xy)
 
                 batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
-                W0_host = collectives.allocate_q_host_spill(chi0_host.shape, np.complex128, nat)
                 fchiw_slices: list = []
                 cov_deferred: list = []
                 removed_dev_vals: list = []
@@ -1541,6 +1671,7 @@ def _compute_static_w_host_staged(
                 conj_dev_list: list = []
                 deferred_conj_qs: list[int] = []
                 herm0_dev_box: list = [None]
+                W0_gamma_box: list = [None]
                 do_sanity = sanity.sanity_enabled()
                 q_neg_full = np.asarray(
                     q_negation_index(tuple(int(v) for v in meta.kgrid)), dtype=np.int64
@@ -1570,6 +1701,37 @@ def _compute_static_w_host_staged(
                     full_rows_s = irr_idx_s = sym_idx_s = None
                     identity_sym0 = False
 
+                direct_w0 = _resolve_direct_w0_spec(
+                    direct_w0_path,
+                    chi0_shape=tuple(int(s) for s in chi0_host.shape),
+                    use_ibz_w=use_ibz_w,
+                    tables=tables,
+                    config=config,
+                    sym=sym,
+                    centroid_indices=centroid_indices,
+                    meta=meta,
+                    mesh_xy=mesh_xy,
+                    disk_v=disk_v,
+                    host_plan=host_plan,
+                    print_fn=print_fn,
+                )
+                if direct_w0 is not None:
+                    # 0 B metadata-only QHostSpill shell (never populates q_shards);
+                    # avoids allocate_q_host_spill and skips the full Q*M W0_host RAM buffer.
+                    W0_host = collectives.QHostSpill(
+                        shape=tuple(int(s) for s in chi0_host.shape),
+                        dtype=np.dtype(np.complex128),
+                        sharding=nat,
+                        q_shards=[None] * int(chi0_host.shape[0]),
+                    )
+                    log.info(
+                        f"  [screening disk_backed_w0] direct-streaming 1-q W0_qmunu GPU -> "
+                        f"{os.path.basename(direct_w0.path)} (0 B W0_host, "
+                        f"overlap_dyson={direct_w0.overlap_dyson})"
+                    )
+                else:
+                    W0_host = collectives.allocate_q_host_spill(chi0_host.shape, np.complex128, nat)
+
                 def _on_static_q(q: int, W_c: jax.Array):
                     if lr is not None:
                         fchiw_slices.append(lr_channels.fchiw_slice(lr, q, W_c, admit=(q == 0)))
@@ -1587,6 +1749,8 @@ def _compute_static_w_host_staged(
                             defer_host_sync=True)
                         if rem_dev_q is not None:
                             removed_dev_vals.append(rem_dev_q)
+                    if direct_w0 is not None and q == 0:
+                        W0_gamma_box[0] = collectives.spill_to_q_host(W_c, delete=False)
                     if do_sanity:
                         finite_dev_list.append((
                             q, int(W_c.size),
@@ -1630,34 +1794,79 @@ def _compute_static_w_host_staged(
                                 deferred_conj_qs.append(q)
                     return W_c
 
+                _route_notes = []
+                if disk_v is not None:
+                    _route_notes.append("disk_v")
+                if direct_w0 is not None:
+                    _route_notes.append("direct_w0")
+                _route_suffix = f", {'+'.join(_route_notes)}" if _route_notes else ""
+                _progress_title = (
+                    "static Dyson W(0) (1-q disk-V + direct W0)"
+                    if (disk_v is not None and direct_w0 is not None) else
+                    "static Dyson W(0) (1-q direct W0)"
+                    if direct_w0 is not None else
+                    "static Dyson W(0) (1-q disk-V)"
+                    if disk_v is not None else
+                    "static Dyson W(0) (1-q host-staged)"
+                )
                 with timing.section(
                         "W.exec", announce=True,
                         label=f"{_w} Dyson solve T2 1-q host-staged ({nq_solve} q, mu={_mu}, "
-                              f"{'IBZ wedge' if use_ibz_w else 'full BZ'}"
-                              f"{', disk_v' if disk_v is not None else ''})"):
-                    if disk_v is not None:
-                        from file_io.slab_io import SlabIO
-                        with SlabIO(disk_v.path, mode="r", mesh=mesh_xy) as _v_sio:
-                            solve_w(
-                                None, chi0_host, meta, mesh_xy,
-                                dyson_solver=config.backend.w_dyson_solver,
-                                distrib_la_batched_route=batched_route,
-                                v_slice_fn=lambda q: _read_v_row_packed(
-                                    _v_sio, disk_v, int(static_disk_rows[int(q)]),
-                                    mesh_xy=mesh_xy),
-                                on_q_solved=_on_static_q, out_host=W0_host,
-                                release_chi=True, write_output=True, host_staged_tier=2,
-                                progress_title="static Dyson W(0) (1-q disk-V)")
-                    else:
+                              f"{'IBZ wedge' if use_ibz_w else 'full BZ'}{_route_suffix})"):
+                    import contextlib as _cl
+                    with _cl.ExitStack() as _static_stack:
+                        _v_sio = None
+                        _w0_writer = None
+                        if direct_w0 is not None:
+                            from file_io.slab_io import SlabIO
+                            from .gw_output import DirectW0SlabWriter
+                            _w0_sio = _static_stack.enter_context(
+                                SlabIO(direct_w0.path, mode="a", mesh=mesh_xy))
+                            _w0_writer = _static_stack.enter_context(
+                                DirectW0SlabWriter(
+                                    direct_w0.path,
+                                    src_shape=tuple(int(s) for s in chi0_host.shape),
+                                    dtype=np.complex128,
+                                    n_rmu_logical=int(meta.n_rmu),
+                                    mesh=mesh_xy,
+                                    mu_basis=direct_w0.basis,
+                                    name="W0_qmunu",
+                                    slab_io=_w0_sio,
+                                    overlap_dyson=direct_w0.overlap_dyson,
+                                ))
+                            if disk_v is not None:
+                                if os.path.abspath(disk_v.path) == os.path.abspath(direct_w0.path):
+                                    _v_sio = _w0_sio
+                                else:
+                                    _v_sio = _static_stack.enter_context(
+                                        SlabIO(disk_v.path, mode="r", mesh=mesh_xy))
+                        elif disk_v is not None:
+                            from file_io.slab_io import SlabIO
+                            _v_sio = _static_stack.enter_context(
+                                SlabIO(disk_v.path, mode="r", mesh=mesh_xy))
+                        _v_slice_fn = (
+                            (lambda q, _sio=_v_sio: _read_v_row_packed(
+                                _sio, disk_v, int(static_disk_rows[int(q)]),
+                                mesh_xy=mesh_xy))
+                            if disk_v is not None else None
+                        )
                         solve_w(
-                            V_solve_spill, chi0_host, meta, mesh_xy,
+                            None if disk_v is not None else V_solve_spill,
+                            chi0_host, meta, mesh_xy,
                             dyson_solver=config.backend.w_dyson_solver,
                             distrib_la_batched_route=batched_route,
+                            v_slice_fn=_v_slice_fn,
                             on_q_solved=_on_static_q, out_host=W0_host,
                             release_chi=True, write_output=True, host_staged_tier=2,
-                            progress_title="static Dyson W(0) (1-q host-staged)")
+                            async_writer=_w0_writer,
+                            progress_title=_progress_title)
             except BaseException:
                 collectives.release_host_spill(chi0_host)
+                if W0_gamma_box[0] is not None:
+                    collectives.release_host_spill(W0_gamma_box[0])
+                for sl in fchiw_slices:
+                    if isinstance(sl, jax.Array) and not sl.is_deleted():
+                        sl.delete()
                 raise
 
             # ONE batched host sync for all deferred per-q scalars.
@@ -1712,22 +1921,50 @@ def _compute_static_w_host_staged(
                         dev = float(np.maximum(dev, float(st_arr[0])))
                         scale = float(np.maximum(scale, float(st_arr[1])))
                     if deferred_conj_qs:
-                        dev_rem, scale_rem = _q_conjugate_pair_stats_host_staged(
-                            W0_host, W0_op_host, tuple(meta.kgrid), mesh_xy,
-                            q_indices=deferred_conj_qs)
+                        if direct_w0 is not None:
+                            from file_io.restart_bundle import read_1q_face_sharded
+                            from file_io.slab_io import SlabIO
+                            with SlabIO(direct_w0.path, mode="r", mesh=mesh_xy) as _conj_sio:
+                                def _fetch_w0_disk_row(row_idx: int):
+                                    w0_sl = read_1q_face_sharded(
+                                        _conj_sio, "W0_qmunu", int(row_idx),
+                                        mu_logical=int(meta.n_rmu),
+                                        mu_pad=direct_w0.n_can,
+                                        mesh_xy=mesh_xy,
+                                        dtype=np.complex128,
+                                    )
+                                    if direct_w0.basis is not None:
+                                        w0_pk = direct_w0.basis.pack_operator(
+                                            w0_sl, spec=P(None, "x", "y"))
+                                        if isinstance(w0_sl, jax.Array) and not w0_sl.is_deleted():
+                                            w0_sl.delete()
+                                        w0_sl = w0_pk
+                                    return w0_sl
+
+                                dev_rem, scale_rem = _q_conjugate_pair_stats_host_staged(
+                                    W0_host, W0_op_host, tuple(meta.kgrid), mesh_xy,
+                                    q_indices=deferred_conj_qs,
+                                    fetch_row_fn=_fetch_w0_disk_row)
+                        else:
+                            dev_rem, scale_rem = _q_conjugate_pair_stats_host_staged(
+                                W0_host, W0_op_host, tuple(meta.kgrid), mesh_xy,
+                                q_indices=deferred_conj_qs)
                         dev = float(np.maximum(dev, dev_rem))
                         scale = float(np.maximum(scale, scale_rem))
                     sanity.report_q_conjugate_residual(
                         f"{_w}[all q]", dev, scale, rtol=1e-5, print_fn=print_fn)
-            W0_gamma = (
-                collectives.QHostSpill(
-                    shape=(1, *W0_host.shape[1:]),
-                    dtype=W0_host.dtype,
-                    sharding=W0_host.sharding,
-                    q_shards=[dict(W0_host.q_shards[0])],
+            if direct_w0 is not None:
+                W0_gamma = W0_gamma_box[0]
+            else:
+                W0_gamma = (
+                    collectives.QHostSpill(
+                        shape=(1, *W0_host.shape[1:]),
+                        dtype=W0_host.dtype,
+                        sharding=W0_host.sharding,
+                        q_shards=[dict(W0_host.q_shards[0])],
+                    )
+                    if W0_host.q_shards and W0_host.q_shards[0] is not None else None
                 )
-                if W0_host.q_shards and W0_host.q_shards[0] is not None else None
-            )
 
             if use_ibz_w:
                 from .restart_q_storage import deposit_pre_unfold
@@ -1741,6 +1978,9 @@ def _compute_static_w_host_staged(
                     L_table=tables["L_table"],
                     n_sym_spatial=tables["n_sym_spatial"],
                     mu_basis=getattr(meta, "mu_basis", None))
+
+            if direct_w0 is not None and direct_w0_state is not None:
+                direct_w0_state["spec"] = direct_w0
 
     release_cusolvermp_workspace(mesh_xy)
     return W0_op_host, W0_gamma
@@ -1827,6 +2067,13 @@ def compute_screening_host_staged(
     )
 
     V_op_in = QirrOperator.of(V_q)
+    _v_shape_in = tuple(int(s) for s in V_op_in.values.shape)
+    _qm_live = (
+        16.0 * float(_v_shape_in[0]) * float(_v_shape_in[1]) * float(_v_shape_in[2])
+        / float(max(1, int(mesh_xy.size)))
+        if len(_v_shape_in) == 3
+        else 0.0
+    )
     disk_v = (
         _probe_disk_v(tensors_filename, V_op_in, meta, mesh_xy)
         if (bool(getattr(host_plan, "disk_backed_v", False))
@@ -1877,12 +2124,22 @@ def compute_screening_host_staged(
         W_by_role["_v_disk_backed"] = True
     gamma_rows: dict = {}
 
+    direct_w0_state: dict = {}
     if static_req is not None:
+        _want_direct_w0 = (
+            host_plan.disk_backed_w0
+            and probe_req is not None
+            and tensors_filename is not None
+            and os.path.exists(tensors_filename)
+        )
         W0_op_host, W0_gamma = _compute_static_w_host_staged(
             wfns, V_op_host, quad,
             e_ref=e_ref, sym=sym, centroid_indices=centroid_indices,
             config=config, meta=meta, mesh_xy=mesh_xy,
             disk_v=disk_v,
+            direct_w0_path=(tensors_filename if _want_direct_w0 else None),
+            host_plan=host_plan,
+            direct_w0_state=direct_w0_state,
             fermi_surface_swap=static_fermi_surface_swap(
                 iteration_head_response, wfns, occupation_state,
                 meta=meta, mesh=mesh_xy),
@@ -1893,15 +2150,37 @@ def compute_screening_host_staged(
 
     if probe_req is None:
         # COHSEX or static_only: restore W0 to GPU if single static role and not deferred.
+        if _qm_live > 0.0:
+            record_host_hold(
+                "screening.host_staged",
+                _screening_host_bytes(
+                    _qm_live,
+                    is_ppm=False,
+                    trs_allowed=(_trs_verdict(sym) is not False),
+                    disk_backed_v=(disk_v is not None),
+                    disk_backed_w0=False,
+                ),
+            )
         W_by_role["_gamma_rows"] = gamma_rows
         return W_by_role
 
     # Optional disk-backed W0 flush for ultra-tight host RAM (2*QM > host_budget).
+    # Direct streaming inside _compute_static_w_host_staged already wrote W0_qmunu
+    # straight from GPU into SlabIO with 0 B W0_host; fall back cleanly to
+    # _stream_write_w0_slab only if direct streaming did not apply.
     disk_w0_active = False
     disk_w0_path = None
     disk_w0_basis = None
     disk_w0_n_can = None
-    if (host_plan.disk_backed_w0
+    _direct_spec = direct_w0_state.get("spec")
+    if _direct_spec is not None and static_req is not None:
+        disk_w0_active = True
+        disk_w0_path = _direct_spec.path
+        disk_w0_basis = _direct_spec.basis
+        disk_w0_n_can = _direct_spec.n_can
+        W_by_role["_w0_flushed_to_disk"] = True
+        W_by_role["_w0_direct_streamed"] = True
+    elif (host_plan.disk_backed_w0
             and tensors_filename is not None
             and os.path.exists(tensors_filename)
             and static_req is not None):
@@ -1930,6 +2209,17 @@ def compute_screening_host_staged(
 
     # Step 2: Probe role + fused 1-q Dyson + 1-q raw GN/HL-PPM fit
     trs_allowed = _trs_verdict(sym)
+    if _qm_live > 0.0:
+        record_host_hold(
+            "screening.host_staged",
+            _screening_host_bytes(
+                _qm_live,
+                is_ppm=True,
+                trs_allowed=(trs_allowed is not False),
+                disk_backed_v=(disk_v is not None),
+                disk_backed_w0=bool(disk_w0_active),
+            ),
+        )
     _tr_odd = trs_allowed is False
     on_imag = abs(probe_req.omega_ry.imag) > 0.0
     on_real = abs(probe_req.omega_ry.real) > 0.0

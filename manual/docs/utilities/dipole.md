@@ -160,6 +160,12 @@ Write $\hat p_a = 2(\bk+\bG)_a$ alone, without the nonlocal commutator (Berkeley
 For comparison only: the GW head refuses such a file. Needs no pseudopotentials and writes no `parallel_transport.h5`.
 {: .kw-details }
 
+### `--dipole-band-rows` {: .kw data-type="int" data-default="0 (full square)" }
+Optional cap on the leading band rows written to `dipole_cart`, producing a rectangular `(3, nk, N, nb)` dataset and stamping root attribute `dipole_band_rows = N` (`file_io.dipole.DIPOLE_BAND_ROWS_ATTR`).
+
+`0` (the default) writes the full square `(3, nk, nb, nb)` matrix. On large band counts (10k–20k bands) for one-shot GW DFT heads, setting `N >= n_occ_hi` (e.g. `n_occ + ncond`) eliminates writing unused empty–empty blocks and caps the default parallel-transport sweep unless `--parallel-transport-bands` is specified; consumers that need rows beyond `N` (such as QP-rotated BSE or full-square QSGW heads) refuse with a message naming `--dipole-band-rows`.
+{: .kw-details }
+
 ### `--parallel-transport-out` {: .kw data-type="path" data-default="parallel_transport.h5 beside --out" }
 Link and connection artifact. Naming it makes every failure of the link stage refuse instead of dropping the file.
 
@@ -226,10 +232,11 @@ Generated from `file_io.dipole.write_dipole` and `psp.get_dipole_mtxels.dipole_p
 
 ```tree
 dipole.h5
-  dipole_cart                    complex128[3, nk, nb, nb]
-  band_energies                  float64[nk, nb]          E_nk of the star parent, Ry
+  dipole_cart                    complex128[3, nk, nb_rows, nb]   nb_rows = nb (default) or --dipole-band-rows
+  band_energies                  float64[nk, nb]                  E_nk of the star parent, Ry
   @nbands                        int         bands in WFN.h5
   @nk                            int         full-BZ k count
+  @dipole_band_rows              int         optional (present when --dipole-band-rows < nb; DIPOLE_BAND_ROWS_ATTR)
   @skip_vnl                      bool
   @note                          str         operator
   @basis                         str         "dft" or "qp"

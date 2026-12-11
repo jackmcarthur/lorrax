@@ -1684,6 +1684,456 @@ def _mpa_sweep_kwargs(sigma_cfg, mpa_cfg, screening_diagrams, *,
     )
 
 
+_PPM_CPU_CHUNK_BYTES = 16 * 1024 * 1024
+_PPM_CPU_BATCH_BYTES = 128 * 1024 * 1024
+
+
+def _ppm_row_slices(
+    arr: np.ndarray,
+    chunk_bytes: int = _PPM_CPU_CHUNK_BYTES,
+) -> list[tuple]:
+    """Disjoint row-chunk index tuples bounding host temporaries to ``chunk_bytes``."""
+    if arr.size == 0 or arr.ndim != 3 or int(arr.shape[0]) != 1:
+        return [()]
+    local_rows = int(arr.shape[1])
+    local_cols = int(arr.shape[2])
+    chunk_rows = max(1, int(chunk_bytes) // max(1, local_cols * 16))
+    return [
+        (slice(None), slice(r0, min(local_rows, r0 + chunk_rows)), slice(None))
+        for r0 in range(0, local_rows, chunk_rows)
+    ]
+
+
+def _count_invalid_qhost_chunk(
+    om_c: np.ndarray,
+    val_c: np.ndarray | None,
+) -> tuple[int, int]:
+    """Count ``(n_total, n_invalid)`` for one bounded host chunk of ``Omega_q``."""
+    om_real = om_c.real if np.iscomplexobj(om_c) else om_c
+    om_f64 = om_real if om_real.dtype == np.float64 else np.asarray(om_real, dtype=np.float64)
+    raw = om_f64 > 1.0e-14
+    nt = int(np.count_nonzero(raw))
+    if val_c is None or nt == 0:
+        return nt, 0
+    val_b = val_c if val_c.dtype == np.bool_ else np.asarray(val_c, dtype=bool)
+    if bool(val_b.all()):
+        return nt, 0
+    return nt, int(np.count_nonzero(raw & (~val_b)))
+
+
+def _count_invalid_qhost_spills(
+    omega_q,
+    valid_mask_q,
+    *,
+    chunk_bytes: int = _PPM_CPU_CHUNK_BYTES,
+    max_workers: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Threaded, bounded-chunk local ``(n_total_q, n_invalid_q)`` count on ``QHostSpill``s."""
+    from concurrent.futures import ThreadPoolExecutor
+    from .mpa.sigma import _cpu_pool_workers
+
+    nq_h = int(omega_q.shape[0])
+    n_total_q = np.zeros(nq_h, dtype=np.int64)
+    n_invalid_q = np.zeros(nq_h, dtype=np.int64)
+    has_valid_mask = valid_mask_q is not None
+    tasks: list[tuple[int, np.ndarray, np.ndarray | None]] = []
+    total_bytes = 0
+    for q in range(nq_h):
+        om_slot = omega_q.q_shards[q]
+        if om_slot is None:
+            raise RuntimeError(
+                f"ppm_sigma: Omega_q QHostSpill slot q={q} is unallocated or was already released"
+            )
+        val_slot = valid_mask_q.q_shards[q] if has_valid_mask else None
+        if has_valid_mask and val_slot is None:
+            raise RuntimeError(
+                f"ppm_sigma: valid_mask_q QHostSpill slot q={q} is unallocated or was already released"
+            )
+        for dev, om_buf in om_slot.items():
+            om_arr = np.asarray(om_buf)
+            val_arr = np.asarray(val_slot[dev]) if val_slot is not None else None
+            total_bytes += int(om_arr.nbytes) + (0 if val_arr is None else int(val_arr.nbytes))
+            for sl in _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes):
+                om_c = om_arr[sl] if sl else om_arr
+                val_c = (val_arr[sl] if sl else val_arr) if val_arr is not None else None
+                tasks.append((q, om_c, val_c))
+    n_workers = (
+        max(1, min(int(max_workers), len(tasks)))
+        if (max_workers is not None and len(tasks) > 0)
+        else _cpu_pool_workers(len(tasks), total_bytes)
+    )
+    if n_workers > 1:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            results = list(pool.map(lambda t: _count_invalid_qhost_chunk(t[1], t[2]), tasks))
+    else:
+        results = [_count_invalid_qhost_chunk(t[1], t[2]) for t in tasks]
+    for (q, _, _), (nt_c, ni_c) in zip(tasks, results):
+        n_total_q[q] += nt_c
+        n_invalid_q[q] += ni_c
+    return n_total_q, n_invalid_q
+
+
+def _mask_live_chunk_inplace_or_probe(
+    om_c: np.ndarray,
+    b_c: np.ndarray,
+    d_c: np.ndarray | None,
+    val_c: np.ndarray | None,
+    *,
+    keep_invalid: bool,
+    om_inplace: bool,
+    b_inplace: bool,
+    d_inplace: bool,
+) -> tuple[bool, bool, bool]:
+    """Mask writeable buffers in-place and return ``(om_dirty, b_dirty, d_dirty)`` for non-inplace ones."""
+    om_real = om_c.real if np.iscomplexobj(om_c) else om_c
+    om_f64 = om_real if om_real.dtype == np.float64 else np.asarray(om_real, dtype=np.float64)
+    if val_c is not None and not keep_invalid:
+        val_b = val_c if val_c.dtype == np.bool_ else np.asarray(val_c, dtype=bool)
+        live = (om_f64 > 1.0e-14) & val_b
+    else:
+        live = om_f64 > 1.0e-14
+    if bool(live.all()):
+        return False, False, False
+    not_live = ~live
+    om_dirty = False
+    b_dirty = False
+    d_dirty = False
+    if om_inplace:
+        om_c[not_live] = 0.0
+    else:
+        om_dirty = bool(np.any(om_c[not_live] != 0.0))
+    if b_inplace:
+        b_c[not_live] = 0.0 + 0.0j
+    else:
+        b_dirty = bool(np.any(b_c[not_live] != 0))
+    if d_c is not None:
+        if d_inplace:
+            d_c[not_live] = 0.0 + 0.0j
+        else:
+            d_dirty = bool(np.any(d_c[not_live] != 0))
+    return om_dirty, b_dirty, d_dirty
+
+
+def _mask_live_chunk_write_out(
+    om_c: np.ndarray,
+    b_c: np.ndarray,
+    d_c: np.ndarray | None,
+    val_c: np.ndarray | None,
+    om_dst_c: np.ndarray | None,
+    b_dst_c: np.ndarray | None,
+    d_dst_c: np.ndarray | None,
+    *,
+    keep_invalid: bool,
+) -> None:
+    """Write masked ``float64``/``complex128`` values into preallocated chunk slices."""
+    om_real = om_c.real if np.iscomplexobj(om_c) else om_c
+    om_f64 = om_real if om_real.dtype == np.float64 else np.asarray(om_real, dtype=np.float64)
+    if val_c is not None and not keep_invalid:
+        val_b = val_c if val_c.dtype == np.bool_ else np.asarray(val_c, dtype=bool)
+        live = (om_f64 > 1.0e-14) & val_b
+    else:
+        live = om_f64 > 1.0e-14
+    if bool(live.all()):
+        if om_dst_c is not None:
+            om_dst_c[...] = om_f64
+        if b_dst_c is not None:
+            b_dst_c[...] = (
+                b_c if b_c.dtype == np.complex128 else np.asarray(b_c, dtype=np.complex128)
+            )
+        if d_dst_c is not None and d_c is not None:
+            d_dst_c[...] = (
+                d_c if d_c.dtype == np.complex128 else np.asarray(d_c, dtype=np.complex128)
+            )
+        return
+    if om_dst_c is not None:
+        om_dst_c[...] = np.where(live, om_f64, 0.0)
+    if b_dst_c is not None:
+        b_c128 = b_c if b_c.dtype == np.complex128 else np.asarray(b_c, dtype=np.complex128)
+        b_dst_c[...] = np.where(live, b_c128, 0.0 + 0.0j)
+    if d_dst_c is not None and d_c is not None:
+        d_c128 = d_c if d_c.dtype == np.complex128 else np.asarray(d_c, dtype=np.complex128)
+        d_dst_c[...] = np.where(live, d_c128, 0.0 + 0.0j)
+
+
+def _mask_live_poles_qhost_spills(
+    omega_q,
+    b_q,
+    b_odd_q,
+    valid_mask_q,
+    om_out_host,
+    b_out_host,
+    d_out_host,
+    *,
+    keep_invalid: bool,
+    consume_ppm: bool,
+    chunk_bytes: int = _PPM_CPU_CHUNK_BYTES,
+    batch_bytes: int = _PPM_CPU_BATCH_BYTES,
+    max_workers: int | None = None,
+) -> None:
+    """Threaded, bounded-chunk live-pole masking on host ``QHostSpill`` containers.
+
+    When ``consume_ppm=True``:
+      * writeable ``float64``/``complex128`` shards are masked in-place in disjoint
+        row chunks across threads (zero full-shard copy);
+      * read-only PJRT host buffers take a zero-copy fast path whenever no
+        invalid/dead nonzero entries exist in a shard, and copy-mask in bounded
+        parallel chunks only for buffers that actually need mutation or dtype cast;
+      * ``valid_mask_q`` slices are released progressively per ``q`` batch.
+    """
+    import contextlib
+    from concurrent.futures import ThreadPoolExecutor
+    from common import collectives as _coll
+    from .mpa.sigma import _cpu_pool_workers
+
+    nq_h = int(omega_q.shape[0])
+    has_valid_mask = valid_mask_q is not None
+    has_odd = b_odd_q is not None
+    keep_inv = bool(keep_invalid)
+
+    # Validate all q slots up front and plan bounded-RAM q batches.
+    q_bytes: list[int] = []
+    total_chunks = 0
+    total_bytes = 0
+    for q in range(nq_h):
+        om_slot = omega_q.q_shards[q]
+        b_slot = b_q.q_shards[q]
+        val_slot = valid_mask_q.q_shards[q] if has_valid_mask else None
+        d_slot = b_odd_q.q_shards[q] if has_odd else None
+        if om_slot is None:
+            raise RuntimeError(
+                f"ppm_sigma: Omega_q QHostSpill slot q={q} is unallocated or was already released"
+            )
+        if b_slot is None:
+            raise RuntimeError(
+                f"ppm_sigma: B_q QHostSpill slot q={q} is unallocated or was already released"
+            )
+        if has_valid_mask and val_slot is None:
+            raise RuntimeError(
+                f"ppm_sigma: valid_mask_q QHostSpill slot q={q} is unallocated or was already released"
+            )
+        if has_odd and d_slot is None:
+            raise RuntimeError(
+                f"ppm_sigma: B_odd_q QHostSpill slot q={q} is unallocated or was already released"
+            )
+        qb = 0
+        for dev, om_buf in om_slot.items():
+            om_arr = np.asarray(om_buf)
+            b_arr = np.asarray(b_slot[dev])
+            qb += int(om_arr.nbytes) + int(b_arr.nbytes)
+            if d_slot is not None:
+                qb += int(np.asarray(d_slot[dev]).nbytes)
+            if val_slot is not None and not keep_inv:
+                qb += int(np.asarray(val_slot[dev]).nbytes)
+            total_chunks += len(_ppm_row_slices(om_arr, chunk_bytes=chunk_bytes))
+        q_bytes.append(qb)
+        total_bytes += qb
+
+    batches: list[list[int]] = []
+    cur_batch: list[int] = []
+    cur_bytes = 0
+    for q in range(nq_h):
+        if cur_batch and cur_bytes + q_bytes[q] > int(batch_bytes):
+            batches.append(cur_batch)
+            cur_batch = [q]
+            cur_bytes = q_bytes[q]
+        else:
+            cur_batch.append(q)
+            cur_bytes += q_bytes[q]
+    if cur_batch:
+        batches.append(cur_batch)
+
+    n_workers = (
+        max(1, min(int(max_workers), total_chunks))
+        if (max_workers is not None and total_chunks > 0)
+        else _cpu_pool_workers(total_chunks, total_bytes)
+    )
+
+    with contextlib.ExitStack() as stack:
+        pool = (
+            stack.enter_context(ThreadPoolExecutor(max_workers=n_workers))
+            if n_workers > 1 else None
+        )
+
+        def _run_map(fn, items):
+            if not items:
+                return []
+            if pool is not None and len(items) > 1:
+                return list(pool.map(fn, items))
+            return [fn(it) for it in items]
+
+        for q_batch in batches:
+            if consume_ppm:
+                shard_records = []
+                probe_tasks = []
+                for q in q_batch:
+                    om_slot = omega_q.q_shards[q]
+                    b_slot = b_q.q_shards[q]
+                    val_slot = valid_mask_q.q_shards[q] if has_valid_mask else None
+                    d_slot = b_odd_q.q_shards[q] if has_odd else None
+                    for dev, om_buf in list(om_slot.items()):
+                        om_arr = np.asarray(om_buf)
+                        b_arr = np.asarray(b_slot[dev])
+                        d_arr = np.asarray(d_slot[dev]) if d_slot is not None else None
+                        val_arr = (
+                            np.asarray(val_slot[dev])
+                            if (val_slot is not None and not keep_inv) else None
+                        )
+                        om_wrong = bool(np.iscomplexobj(om_arr) or om_arr.dtype != np.float64)
+                        b_wrong = bool(b_arr.dtype != np.complex128)
+                        d_wrong = bool(d_arr is not None and d_arr.dtype != np.complex128)
+                        om_inp = (not om_wrong) and bool(om_arr.flags.writeable)
+                        b_inp = (not b_wrong) and bool(b_arr.flags.writeable)
+                        d_inp = (
+                            d_arr is not None and (not d_wrong) and bool(d_arr.flags.writeable)
+                        )
+                        slices = _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes)
+                        rec_idx = len(shard_records)
+                        shard_records.append((
+                            q, dev, om_slot, b_slot, d_slot,
+                            om_arr, b_arr, d_arr, val_arr,
+                            om_wrong, b_wrong, d_wrong,
+                            om_inp, b_inp, d_inp, slices,
+                        ))
+                        for sl in slices:
+                            om_c = om_arr[sl] if sl else om_arr
+                            b_c = b_arr[sl] if sl else b_arr
+                            d_c = (d_arr[sl] if sl else d_arr) if d_arr is not None else None
+                            val_c = (
+                                (val_arr[sl] if sl else val_arr) if val_arr is not None else None
+                            )
+                            probe_tasks.append((
+                                rec_idx, om_c, b_c, d_c, val_c, om_inp, b_inp, d_inp,
+                            ))
+
+                probe_res = _run_map(
+                    lambda t: _mask_live_chunk_inplace_or_probe(
+                        t[1], t[2], t[3], t[4],
+                        keep_invalid=keep_inv,
+                        om_inplace=t[5], b_inplace=t[6], d_inplace=t[7],
+                    ),
+                    probe_tasks,
+                )
+                dirty_flags = [[False, False, False] for _ in shard_records]
+                for (rec_idx, *_), (od, bd, dd) in zip(probe_tasks, probe_res):
+                    fl = dirty_flags[rec_idx]
+                    if od:
+                        fl[0] = True
+                    if bd:
+                        fl[1] = True
+                    if dd:
+                        fl[2] = True
+
+                copy_tasks = []
+                replacements = []
+                for rec_idx, rec in enumerate(shard_records):
+                    (
+                        _q, dev, om_slot, b_slot, d_slot,
+                        om_arr, b_arr, d_arr, val_arr,
+                        om_wrong, b_wrong, d_wrong,
+                        om_inp, b_inp, d_inp, slices,
+                    ) = rec
+                    od, bd, dd = dirty_flags[rec_idx]
+                    need_om = (not om_inp) and (om_wrong or od)
+                    need_b = (not b_inp) and (b_wrong or bd)
+                    need_d = (d_arr is not None) and (not d_inp) and (d_wrong or dd)
+                    if not (need_om or need_b or need_d):
+                        continue
+                    om_new = (
+                        np.empty(om_arr.shape, dtype=np.float64, order="C") if need_om else None
+                    )
+                    b_new = (
+                        np.empty(b_arr.shape, dtype=np.complex128, order="C") if need_b else None
+                    )
+                    d_new = (
+                        np.empty(d_arr.shape, dtype=np.complex128, order="C") if need_d else None
+                    )
+                    replacements.append((dev, om_slot, b_slot, d_slot, om_new, b_new, d_new))
+                    for sl in slices:
+                        copy_tasks.append((
+                            om_arr[sl] if sl else om_arr,
+                            b_arr[sl] if sl else b_arr,
+                            (d_arr[sl] if sl else d_arr) if d_arr is not None else None,
+                            (val_arr[sl] if sl else val_arr) if val_arr is not None else None,
+                            (om_new[sl] if sl else om_new) if om_new is not None else None,
+                            (b_new[sl] if sl else b_new) if b_new is not None else None,
+                            (d_new[sl] if sl else d_new) if d_new is not None else None,
+                        ))
+                if copy_tasks:
+                    _run_map(
+                        lambda t: _mask_live_chunk_write_out(
+                            t[0], t[1], t[2], t[3], t[4], t[5], t[6],
+                            keep_invalid=keep_inv,
+                        ),
+                        copy_tasks,
+                    )
+                for dev, om_slot, b_slot, d_slot, om_new, b_new, d_new in replacements:
+                    if om_new is not None:
+                        om_slot[dev] = om_new
+                    if b_new is not None:
+                        b_slot[dev] = b_new
+                    if d_new is not None and d_slot is not None:
+                        d_slot[dev] = d_new
+                if has_valid_mask:
+                    for q in q_batch:
+                        _coll.release_q_slice(valid_mask_q, q, q + 1)
+            else:
+                copy_tasks = []
+                for q in q_batch:
+                    om_slot = omega_q.q_shards[q]
+                    b_slot = b_q.q_shards[q]
+                    val_slot = valid_mask_q.q_shards[q] if has_valid_mask else None
+                    d_slot = b_odd_q.q_shards[q] if has_odd else None
+                    om_new_slot = {}
+                    b_new_slot = {}
+                    d_new_slot = {} if has_odd else None
+                    for dev, om_buf in om_slot.items():
+                        om_arr = np.asarray(om_buf)
+                        b_arr = np.asarray(b_slot[dev])
+                        d_arr = np.asarray(d_slot[dev]) if d_slot is not None else None
+                        val_arr = (
+                            np.asarray(val_slot[dev])
+                            if (val_slot is not None and not keep_inv) else None
+                        )
+                        om_new = np.empty(om_arr.shape, dtype=np.float64, order="C")
+                        b_new = np.empty(b_arr.shape, dtype=np.complex128, order="C")
+                        d_new = (
+                            np.empty(d_arr.shape, dtype=np.complex128, order="C")
+                            if d_arr is not None else None
+                        )
+                        om_new_slot[dev] = om_new
+                        b_new_slot[dev] = b_new
+                        if has_odd and d_new_slot is not None:
+                            d_new_slot[dev] = d_new
+                        for sl in _ppm_row_slices(om_arr, chunk_bytes=chunk_bytes):
+                            copy_tasks.append((
+                                om_arr[sl] if sl else om_arr,
+                                b_arr[sl] if sl else b_arr,
+                                (d_arr[sl] if sl else d_arr) if d_arr is not None else None,
+                                (val_arr[sl] if sl else val_arr) if val_arr is not None else None,
+                                om_new[sl] if sl else om_new,
+                                b_new[sl] if sl else b_new,
+                                (d_new[sl] if sl else d_new) if d_new is not None else None,
+                            ))
+                    om_out_host.q_shards[q] = om_new_slot
+                    b_out_host.q_shards[q] = b_new_slot
+                    if has_odd and d_out_host is not None:
+                        d_out_host.q_shards[q] = d_new_slot
+                if copy_tasks:
+                    _run_map(
+                        lambda t: _mask_live_chunk_write_out(
+                            t[0], t[1], t[2], t[3], t[4], t[5], t[6],
+                            keep_invalid=keep_inv,
+                        ),
+                        copy_tasks,
+                    )
+
+    if consume_ppm:
+        om_out_host.dtype = np.dtype(np.float64)
+        b_out_host.dtype = np.dtype(np.complex128)
+        if has_odd and d_out_host is not None:
+            d_out_host.dtype = np.dtype(np.complex128)
+
+
 def compute_sigma_c_ppm_omega_grid(
     wfns,
     ppm,
@@ -1870,29 +2320,9 @@ def compute_sigma_c_ppm_omega_grid(
                      or _coll.process_count() <= 1)
             )
             if _cpu_count_disjoint:
-                for q in range(nq_h):
-                    om_slot = ppm.Omega_q.q_shards[q]
-                    if om_slot is None:
-                        raise RuntimeError(
-                            f"ppm_sigma: Omega_q QHostSpill slot q={q} is unallocated or was already released"
-                        )
-                    val_slot = ppm.valid_mask_q.q_shards[q] if has_valid_mask else None
-                    if has_valid_mask and val_slot is None:
-                        raise RuntimeError(
-                            f"ppm_sigma: valid_mask_q QHostSpill slot q={q} is unallocated or was already released"
-                        )
-                    nt_loc = 0
-                    ni_loc = 0
-                    for dev, om_buf in om_slot.items():
-                        om_arr = np.asarray(om_buf)
-                        om_real = om_arr.real if np.iscomplexobj(om_arr) else om_arr
-                        raw = np.asarray(om_real, dtype=np.float64) > 1.0e-14
-                        nt_loc += int(np.count_nonzero(raw))
-                        if val_slot is not None:
-                            val_arr = np.asarray(val_slot[dev], dtype=bool)
-                            ni_loc += int(np.count_nonzero(raw & (~val_arr)))
-                    n_total_q[q] = nt_loc
-                    n_invalid_q[q] = ni_loc
+                n_total_q, n_invalid_q = _count_invalid_qhost_spills(
+                    ppm.Omega_q, ppm.valid_mask_q if has_valid_mask else None
+                )
                 counts_all = _coll.all_gather_processes(
                     np.stack([n_total_q, n_invalid_q], axis=0)
                 )
@@ -2050,106 +2480,17 @@ def compute_sigma_c_ppm_omega_grid(
         )
         with timing.section("sigma.mask_live_poles"):
             if _cpu_mask_qhost:
-                for q in range(nq_h):
-                    om_slot = ppm.Omega_q.q_shards[q]
-                    b_slot = ppm.B_q.q_shards[q]
-                    val_slot = ppm.valid_mask_q.q_shards[q] if has_valid_mask else None
-                    d_slot = ppm.B_odd_q.q_shards[q] if has_odd else None
-                    if om_slot is None:
-                        raise RuntimeError(
-                            f"ppm_sigma: Omega_q QHostSpill slot q={q} is unallocated or was already released"
-                        )
-                    if b_slot is None:
-                        raise RuntimeError(
-                            f"ppm_sigma: B_q QHostSpill slot q={q} is unallocated or was already released"
-                        )
-                    if has_valid_mask and val_slot is None:
-                        raise RuntimeError(
-                            f"ppm_sigma: valid_mask_q QHostSpill slot q={q} is unallocated or was already released"
-                        )
-                    if has_odd and d_slot is None:
-                        raise RuntimeError(
-                            f"ppm_sigma: B_odd_q QHostSpill slot q={q} is unallocated or was already released"
-                        )
-                    if consume_ppm:
-                        for dev, om_buf in list(om_slot.items()):
-                            om_arr = np.asarray(om_buf)
-                            om_real = om_arr.real if np.iscomplexobj(om_arr) else om_arr
-                            om_abs = np.maximum(np.asarray(om_real, dtype=np.float64), 0.0)
-                            if val_slot is not None:
-                                val_arr = np.asarray(val_slot[dev], dtype=bool)
-                                live = (om_abs > 1.0e-14) & (val_arr | bool(keep_invalid))
-                            else:
-                                live = om_abs > 1.0e-14
-                            not_live = ~live
-                            if np.any(not_live):
-                                if (om_buf.dtype == np.float64 and om_buf.flags.writeable
-                                        and not np.iscomplexobj(om_buf)):
-                                    om_buf[not_live] = 0.0
-                                elif (np.iscomplexobj(om_buf) or om_buf.dtype != np.float64
-                                      or np.any(not_live & (om_buf != 0.0))):
-                                    om_slot[dev] = np.ascontiguousarray(
-                                        np.where(live, om_abs, 0.0), dtype=np.float64)
-                                b_buf = b_slot[dev]
-                                if b_buf.dtype == np.complex128 and b_buf.flags.writeable:
-                                    b_buf[not_live] = 0.0 + 0.0j
-                                elif (b_buf.dtype != np.complex128
-                                      or np.any(not_live & (b_buf != 0))):
-                                    b_slot[dev] = np.ascontiguousarray(
-                                        np.where(live, np.asarray(b_buf, dtype=np.complex128), 0.0 + 0.0j),
-                                        dtype=np.complex128)
-                                if has_odd:
-                                    d_buf = d_slot[dev]
-                                    if d_buf.dtype == np.complex128 and d_buf.flags.writeable:
-                                        d_buf[not_live] = 0.0 + 0.0j
-                                    elif (d_buf.dtype != np.complex128
-                                          or np.any(not_live & (d_buf != 0))):
-                                        d_slot[dev] = np.ascontiguousarray(
-                                            np.where(live, np.asarray(d_buf, dtype=np.complex128), 0.0 + 0.0j),
-                                            dtype=np.complex128)
-                            else:
-                                if np.iscomplexobj(om_buf) or om_buf.dtype != np.float64:
-                                    om_slot[dev] = np.ascontiguousarray(om_abs, dtype=np.float64)
-                                b_buf = b_slot[dev]
-                                if b_buf.dtype != np.complex128:
-                                    b_slot[dev] = np.ascontiguousarray(b_buf, dtype=np.complex128)
-                                if has_odd:
-                                    d_buf = d_slot[dev]
-                                    if d_buf.dtype != np.complex128:
-                                        d_slot[dev] = np.ascontiguousarray(d_buf, dtype=np.complex128)
-                        if has_valid_mask:
-                            _coll.release_q_slice(ppm.valid_mask_q, q, q + 1)
-                    else:
-                        om_new_slot = {}
-                        b_new_slot = {}
-                        d_new_slot = {} if has_odd else None
-                        for dev, om_buf in om_slot.items():
-                            om_arr = np.asarray(om_buf)
-                            om_real = om_arr.real if np.iscomplexobj(om_arr) else om_arr
-                            om_abs = np.maximum(np.asarray(om_real, dtype=np.float64), 0.0)
-                            if val_slot is not None:
-                                val_arr = np.asarray(val_slot[dev], dtype=bool)
-                                live = (om_abs > 1.0e-14) & (val_arr | bool(keep_invalid))
-                            else:
-                                live = om_abs > 1.0e-14
-                            om_new_slot[dev] = np.ascontiguousarray(
-                                np.where(live, om_abs, 0.0), dtype=np.float64)
-                            b_new_slot[dev] = np.ascontiguousarray(
-                                np.where(live, np.asarray(b_slot[dev], dtype=np.complex128), 0.0 + 0.0j),
-                                dtype=np.complex128)
-                            if has_odd:
-                                d_new_slot[dev] = np.ascontiguousarray(
-                                    np.where(live, np.asarray(d_slot[dev], dtype=np.complex128), 0.0 + 0.0j),
-                                    dtype=np.complex128)
-                        om_out_host.q_shards[q] = om_new_slot
-                        b_out_host.q_shards[q] = b_new_slot
-                        if has_odd:
-                            d_out_host.q_shards[q] = d_new_slot
-                if consume_ppm:
-                    om_out_host.dtype = np.dtype(np.float64)
-                    b_out_host.dtype = np.dtype(np.complex128)
-                    if has_odd and d_out_host is not None:
-                        d_out_host.dtype = np.dtype(np.complex128)
+                _mask_live_poles_qhost_spills(
+                    ppm.Omega_q,
+                    ppm.B_q,
+                    ppm.B_odd_q if has_odd else None,
+                    ppm.valid_mask_q if has_valid_mask else None,
+                    om_out_host,
+                    b_out_host,
+                    d_out_host,
+                    keep_invalid=bool(keep_invalid),
+                    consume_ppm=bool(consume_ppm),
+                )
             else:
                 rep0 = NamedSharding(mesh_xy, P())
                 keep_inv_dev = _coll.device_put_process_local(np.bool_(keep_invalid), rep0)

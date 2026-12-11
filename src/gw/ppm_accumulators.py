@@ -173,6 +173,40 @@ _WINDOW_COMPILED = {}
 # and rematerialization is off for every program (runtime.disable_xla_rematerialization).
 WINDOW_OVERLAP = {"xla_gpu_enable_latency_hiding_scheduler": True}
 
+
+def _is_rocm_target(mesh=None) -> bool:
+    """True when ``mesh`` (or the default backend when ``mesh is None``) targets ROCm."""
+    if mesh is not None:
+        import distrib_la
+        return str(distrib_la.mesh_platform(mesh)).upper() == "ROCM"
+    if str(jax.default_backend()).lower() != "gpu":
+        return False
+    from lxkit import device_vendor
+    devs = jax.local_devices()
+    return bool(devs) and device_vendor(devs[0]) == "rocm"
+
+
+def _is_cuda_target(mesh=None) -> bool:
+    """True iff ``mesh`` (or default backend when ``mesh is None``) targets CUDA (never ROCm/CPU)."""
+    if mesh is not None:
+        import distrib_la
+        plat = str(distrib_la.mesh_platform(mesh)).upper()
+        if plat == "ROCM":
+            return False
+        if plat == "CUDA":
+            return True
+        return bool(distrib_la.cuda_lhs_compiler_options(mesh))
+    if str(jax.default_backend()).lower() != "gpu":
+        return False
+    from lxkit import device_vendor
+    devs = jax.local_devices()
+    return bool(devs) and device_vendor(devs[0]) == "cuda"
+
+
+def window_overlap_options(mesh=None) -> dict[str, bool] | None:
+    """CUDA-only XLA compiler options for the overlapped Σ window (``None`` on ROCm/CPU)."""
+    return dict(WINDOW_OVERLAP) if _is_cuda_target(mesh) else None
+
 #: Whether the Σ window pairs two τ nodes per trip, by ``lxkit`` leg key (no row:
 #: one node per trip, the plain schedule).  The pairing pays only where one node's
 #: W exchange can run beside the other's compute, i.e. with asynchronous collectives.
@@ -304,9 +338,8 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
     """Cached window runner shared across ``antihermitian=False/True`` (traced 7th arg)."""
     del antihermitian
     mesh_xy = getattr(sharding, "mesh", None)
-    if overlap and mesh_xy is not None:
-        from distrib_la import mesh_platform
-        overlap = bool(overlap) and (mesh_platform(mesh_xy) != "ROCM")
+    if overlap and _is_rocm_target(mesh_xy):
+        overlap = False
     use_lhs = bool(getattr(tau_kernel, "_uses_face_summa", False)) if lhs is None else bool(lhs)
     eff_lhs = False if overlap else use_lhs
     return _device_window_runner_cached(
@@ -350,9 +383,8 @@ def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
     grid = omega_axis is not None
     deferred = (deferred_reduce is not None) and (not grid)
     mesh_xy = getattr(sharding, "mesh", None)
-    if overlap and mesh_xy is not None:
-        from distrib_la import mesh_platform
-        overlap = bool(overlap) and (mesh_platform(mesh_xy) != "ROCM")
+    if overlap and _is_rocm_target(mesh_xy):
+        overlap = False
 
     def pinned(tree):
         return jax.tree.map(
@@ -467,10 +499,10 @@ def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
         return pinned(jax.tree.map(lambda a, d: a + d, total, delta))
 
     if overlap:
-        options = WINDOW_OVERLAP
-    elif lhs and getattr(sharding, "mesh", None) is not None:
+        options = window_overlap_options(mesh_xy)
+    elif lhs and mesh_xy is not None:
         from distrib_la import cuda_lhs_compiler_options
-        options = cuda_lhs_compiler_options(sharding.mesh)
+        options = cuda_lhs_compiler_options(mesh_xy)
     else:
         options = None
     if grid and reduce is None:
@@ -533,7 +565,7 @@ class DeviceOmegaAccumulator:
         self._omega_axis = None
         self._replicated = NamedSharding(sharding.mesh, P())
         from lxkit import device_vendor
-        self._gpu = device_vendor(sharding.mesh.devices.flat[0]) in ("cuda", "rocm")
+        self._gpu = device_vendor(sharding.mesh.devices.flat[0]) == "cuda"
         self._frequencies = np.asarray(request.frequencies_ry, np.float64)
         pad = int(carrier) - int(request.parent_ry.shape[-1])
         if pad < 0:
@@ -571,7 +603,7 @@ class DeviceOmegaAccumulator:
         self._deferred_reduce = None
         self._replicated = NamedSharding(sharding.mesh, P())
         from lxkit import device_vendor
-        self._gpu = device_vendor(sharding.mesh.devices.flat[0]) in ("cuda", "rocm")
+        self._gpu = device_vendor(sharding.mesh.devices.flat[0]) == "cuda"
         self._grid_omega = np.asarray(jax.device_get(omega_vec), np.complex128)
         self._omega_axis = int(omega_axis)
         shapes = ((shape,) if reduce is None else (*shape[0], *shape[1]))

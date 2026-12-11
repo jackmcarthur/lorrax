@@ -734,6 +734,27 @@ def _report_sampling_and_bands(
     return (enk_dft)
 
 
+def _close_isdf_restart_sessions(isdf, *, error: BaseException | None = None) -> bool:
+    """Drain any deferred Stage-1 async restart write session on ``isdf`` (idempotent)."""
+    closer = getattr(isdf, "close_restart_sessions", None)
+    if callable(closer):
+        return bool(closer(error=error))
+    return False
+
+
+@contextlib.contextmanager
+def _managed_restart_sessions(isdf):
+    """Guarantee any deferred Stage-1 async restart write session closes on exit or error."""
+    err = None
+    try:
+        yield
+    except BaseException as exc:
+        err = exc
+        raise
+    finally:
+        _close_isdf_restart_sessions(isdf, error=err)
+
+
 def _prepare_isdf_carriers(
         band_slices, bgw_v_grid_fn, centroid_indices, config, material_class, mesh_xy, meta,
         mode, print0, qp_solver, sym, tensors_filename, tmp_dir, wfn, enk_dft, *,
@@ -755,171 +776,187 @@ def _prepare_isdf_carriers(
             tensors_filename=tensors_filename,
             print0=print0,
             bgw_v_grid_fn=bgw_v_grid_fn,
+            defer_restart_close=True,
         )
         # V is a QirrOperator on the q wedge (its array in .values) or a plain array.
         _v_shape = np.shape(getattr(isdf.V_qmunu, "values", isdf.V_qmunu))
         _n_q, _n_mu = (int(v) for v in _v_shape[:2])
         _q_tag = "IBZ q" if _n_q < int(sym.nk_tot) else "q"
         _stage.result(f"ISDF basis zeta_q,mu(G) and V_q ready ({_n_mu} sites, {_n_q} {_q_tag})")
-    V_qmunu = isdf.V_qmunu
-    wfns = isdf.wf_bundle
-    green_parent_carrier = getattr(isdf, 'green_parent_carrier', None)
-    wfns_sigma = wfns
-    wfns_screening = wfns
-    oneshot_occupation_state = (
-        solve_oneshot_occupations(
-            config, wfn, wfns, material_class, mesh_xy=mesh_xy, print_fn=print0)
-        if (qp_solver is not QPSolver.SELF_CONSISTENT
-            and (mode.is_pole_route or mode is ComputeMode.X_ONLY)) else None)
-    if oneshot_occupation_state is not None:
-        from common.production_report import emit_milestone
-        log.debug(
-            f"  one-shot occupations: fixed-N {oneshot_occupation_state.smearing_family} state, "
-            f"mu={oneshot_occupation_state.mu_ry * RYD_TO_EV:.8f} eV, "
-            f"width={oneshot_occupation_state.smearing_width_ry:.10f} Ry, "
-            f"occ_hash={oneshot_occupation_state.occ_hash}")
-        if material_class == "metal":
-            emit_milestone(
-                "Solved fixed-N metallic occupations",
-                details=(
-                    ("chemical pot.", f"mu = {oneshot_occupation_state.mu_ry * RYD_TO_EV:.5f} eV "
-                                      f"({oneshot_occupation_state.smearing_family}, "
-                                      f"width {oneshot_occupation_state.smearing_width_ry * RYD_TO_EV:.4f} eV)"),
-                ),
-            )
-    if config.sigma.w_model == "tangential" and qp_solver is not QPSolver.SELF_CONSISTENT:
-        from .sc_iteration import resolve_map_tangential_recipe
-        energy, states, frame_mu_ev = _oneshot_requested(
-            config, enk_dft, wfn, oneshot_occupation_state, material_class)
-        _, census_inputs, support_reads_ev, required_reads_ev = resolve_map_tangential_recipe(
-            config, wfns, meta, mesh_xy=mesh_xy, sym=sym, wfn=wfn,
-            energy_ev=energy, states_mask=states, frame_mu_ev=frame_mu_ev,
-            occupation_state=oneshot_occupation_state, print_fn=print0)
-        from .ppm_pipeline import observing_window_source, publish_window_source
-        if observing_window_source():
-            publish_window_source(recipe_inputs=dict(
-                census_inputs, support_reads_ev=np.array(support_reads_ev, np.float64),
-                required_reads_ev=required_reads_ev))
-    wfns_transverse = getattr(isdf, 'wf_bundle_transverse', None)
-    if config.bispinor and wfns_transverse is None:
-        raise RuntimeError(
-            "bispinor = true but no transverse-centroid Wfns bundle was "
-            "produced (Σ^B would be silently dropped).  Check "
-            "centroids_file_current and, on restart, that the restart "
-            "file carries psi_parent_y_transverse.")
-    from .v_q_bispinor import bispinor_v_source
-    # The V file, or under write_restart_tensors = false the V this process
-    # holds for that path (v_q_bispinor.ResidentBispinorV).
-    bispinor_v_q_path = (
-        bispinor_v_source(os.path.join(tmp_dir, 'v_q_bispinor.h5'))
-        if wfns_transverse is not None else None
-    )
-    if isinstance(bispinor_v_q_path, str) and not os.path.exists(bispinor_v_q_path):
-        raise RuntimeError(
-            f"bispinor: {bispinor_v_q_path} is missing.  The V^{{i,j}} "
-            f"tile file is written by the non-restart pipeline "
-            f"(compute_V_q); on restart it must still be present in "
-            f"tmp/.  Rerun with restart = false to regenerate it.")
+    try:
+        V_qmunu = isdf.V_qmunu
+        wfns = isdf.wf_bundle
+        green_parent_carrier = getattr(isdf, 'green_parent_carrier', None)
+        wfns_sigma = wfns
+        wfns_screening = wfns
+        oneshot_occupation_state = (
+            solve_oneshot_occupations(
+                config, wfn, wfns, material_class, mesh_xy=mesh_xy, print_fn=print0)
+            if (qp_solver is not QPSolver.SELF_CONSISTENT
+                and (mode.is_pole_route or mode is ComputeMode.X_ONLY)) else None)
+        if oneshot_occupation_state is not None:
+            from common.production_report import emit_milestone
+            log.debug(
+                f"  one-shot occupations: fixed-N {oneshot_occupation_state.smearing_family} state, "
+                f"mu={oneshot_occupation_state.mu_ry * RYD_TO_EV:.8f} eV, "
+                f"width={oneshot_occupation_state.smearing_width_ry:.10f} Ry, "
+                f"occ_hash={oneshot_occupation_state.occ_hash}")
+            if material_class == "metal":
+                emit_milestone(
+                    "Solved fixed-N metallic occupations",
+                    details=(
+                        ("chemical pot.", f"mu = {oneshot_occupation_state.mu_ry * RYD_TO_EV:.5f} eV "
+                                          f"({oneshot_occupation_state.smearing_family}, "
+                                          f"width {oneshot_occupation_state.smearing_width_ry * RYD_TO_EV:.4f} eV)"),
+                    ),
+                )
+        if config.sigma.w_model == "tangential" and qp_solver is not QPSolver.SELF_CONSISTENT:
+            from .sc_iteration import resolve_map_tangential_recipe
+            energy, states, frame_mu_ev = _oneshot_requested(
+                config, enk_dft, wfn, oneshot_occupation_state, material_class)
+            _, census_inputs, support_reads_ev, required_reads_ev = resolve_map_tangential_recipe(
+                config, wfns, meta, mesh_xy=mesh_xy, sym=sym, wfn=wfn,
+                energy_ev=energy, states_mask=states, frame_mu_ev=frame_mu_ev,
+                occupation_state=oneshot_occupation_state, print_fn=print0)
+            from .ppm_pipeline import observing_window_source, publish_window_source
+            if observing_window_source():
+                publish_window_source(recipe_inputs=dict(
+                    census_inputs, support_reads_ev=np.array(support_reads_ev, np.float64),
+                    required_reads_ev=required_reads_ev))
+        wfns_transverse = getattr(isdf, 'wf_bundle_transverse', None)
+        if config.bispinor and wfns_transverse is None:
+            raise RuntimeError(
+                "bispinor = true but no transverse-centroid Wfns bundle was "
+                "produced (Σ^B would be silently dropped).  Check "
+                "centroids_file_current and, on restart, that the restart "
+                "file carries psi_parent_y_transverse.")
+        from .v_q_bispinor import bispinor_v_source
+        # The V file, or under write_restart_tensors = false the V this process
+        # holds for that path (v_q_bispinor.ResidentBispinorV).
+        bispinor_v_q_path = (
+            bispinor_v_source(os.path.join(tmp_dir, 'v_q_bispinor.h5'))
+            if wfns_transverse is not None else None
+        )
+        if isinstance(bispinor_v_q_path, str) and not os.path.exists(bispinor_v_q_path):
+            raise RuntimeError(
+                f"bispinor: {bispinor_v_q_path} is missing.  The V^{{i,j}} "
+                f"tile file is written by the non-restart pipeline "
+                f"(compute_V_q); on restart it must still be present in "
+                f"tmp/.  Rerun with restart = false to regenerate it.")
+    except BaseException as _exc:
+        _close_isdf_restart_sessions(isdf, error=_exc)
+        raise
     return (V_qmunu, bispinor_v_q_path, green_parent_carrier, isdf, oneshot_occupation_state, wfns, wfns_screening, wfns_sigma, wfns_transverse)
 
 
 def _prepare_oneshot_response(
         config, do_screened, input_dir, material_class, mesh_xy, meta, mode, print0,
         qp_solver, wfn, wfns, wfns_sigma, *, occupation_state=None, stages,
-        host_staging_inputs=None):
+        host_staging_inputs=None, isdf=None):
     """Produce host-staging, quadrature and direct head-response inputs for one-shot screening.
 
     On a metal ``occupation_state`` is the one fixed-N state the body and
     Sigma consume; the head takes it too, with its intraband term."""
     quad, e_ref = None, None
-    if stages.one_shot and do_screened and stages.current is None:
-        # Stage 2 is the ``gw_jax.screening`` section: early bare exchange & V_q
-        # spill (when host-staged), the minimax rule, the head response, chi0 -> W,
-        # the head fold and the W persist.
-        stages.open(
-            2,
-            ("Static screened interaction W(q, 0)"
-             if mode is ComputeMode.COHSEX else "Screened interaction W(q, omega)"),
-            name="gw_jax.screening",
-        )
-    oneshot_host_staging = (
-        _prepare_oneshot_host_staging(
-            config=config, do_screened=do_screened, mesh_xy=mesh_xy,
-            meta=meta, mode=mode, oneshot_occupation_state=occupation_state,
-            qp_solver=qp_solver, wfns_sigma=wfns_sigma, **host_staging_inputs)
-        if host_staging_inputs is not None else None
+    _isdf_ref = (
+        isdf if isdf is not None else
+        (host_staging_inputs.get("isdf") if host_staging_inputs is not None else None)
     )
-    if do_screened:
-        with timing.section("gw_jax.minimax_quadrature", announce=True,
-                            label="minimax tau-axis") as _sec_mm:
-            with warnings.catch_warnings():
-                if jax.process_index() != 0:
-                    warnings.simplefilter("ignore", RuntimeWarning)
-                quad, e_ref = build_static_quadrature(
-                    wfns, config.minimax_config,
-                    occupation_width_ry=(
-                        float(config.occ_broadening_ry)
-                        if getattr(config, "occ_smearing_family", None)
-                        else None),
-                    print_fn=print0)
-            quadrature_log.record_minimax(
-                "static", quad, target=config.minimax_config.target_error)
-        if stages.one_shot:
-            from .production_report import log_chi_rules
-            log_chi_rules(elapsed_s=_sec_mm.elapsed)
-    oneshot_head_response = None
-    oneshot_head_requests = None
-    oneshot_mpa_plan = None
-    # The four-current sector bank builds its own direct CC/CT/TC/TT head
-    # (``gw.photon_direct_head``) and consumes no scalar head response, as on
-    # the SC route (``sc_iteration``).
-    if (do_screened
-            and folds_scalar_head(config)
-            and config.screening.diagrams is ScreeningDiagrams.W_RPA
-            # screening_source = bgw_epsmat installs BerkeleyGW's head instead
-            # (gw.screening.read_imported_screening): no DFT head response.
-            and config.screening.source == "compute"
-            and not packed_photon_replaces_charge_sigma(config)
-            and qp_solver is not QPSolver.SELF_CONSISTENT):
-        from .qsgw_head import build_dft_head_response
-        from .sc_iteration import _sc_head_frequency_plan
-        _reqs, oneshot_mpa_plan, _head_omegas = _sc_head_frequency_plan(
-            config, quad, material_class=material_class,
-            tangential_recipe=getattr(meta, "tangential_recipe", None),
-            include_static_g0=False)
-        oneshot_head_requests = None if mode.is_pole_route else _reqs
-        oneshot_omegas = np.asarray(_head_omegas, dtype=np.complex128)
-        reused_mpa_fit_owns_head = (
-            mode.is_pole_route
-            and config.mpa.fit_reuse_file is not None)
-        if oneshot_omegas.size and not reused_mpa_fit_owns_head:
-            with timing.section("gw.head_dft"):
-                oneshot_head_response = build_dft_head_response(
-                    wfns_sigma, oneshot_omegas,
-                    input_dir=input_dir, mesh=mesh_xy,
-                    wfn=wfn, meta=meta, config=config,
-                    occupation_state=(occupation_state
-                                      if material_class == "metal" else None))
-            if material_class == "metal":
-                from common.production_report import emit_milestone
-                from .qsgw_head import metal_head_summary
-                _ms = metal_head_summary(oneshot_head_response, occupation_state)
-                log.info("  " + _ms)
-                emit_milestone("Built metallic Drude q->0 head response", details=(_ms,))
-            log.debug(
-                "  head_correction=full: built direct DFT response and "
-                "head/body wings on the chi0 transition manifold; finalizing "
-                "once against the resident W(Gamma).")
-        elif oneshot_omegas.size:
-            from common.production_report import emit_milestone
-            log.info(
-                "  MPA fit reuse: deferring to the stored finalized full head; "
-                "skipped the redundant direct DFT head/body-wing allocation. "
-                "The live fit and sampling plan will still be authenticated.")
-            emit_milestone(
-                "Reused certified MPA head fit",
-                details=(("source", os.path.basename(str(config.mpa.fit_reuse_file))),),
+    try:
+        if stages.one_shot and do_screened and stages.current is None:
+            # Stage 2 is the ``gw_jax.screening`` section: early bare exchange & V_q
+            # spill (when host-staged), the minimax rule, the head response, chi0 -> W,
+            # the head fold and the W persist.
+            stages.open(
+                2,
+                ("Static screened interaction W(q, 0)"
+                 if mode is ComputeMode.COHSEX else "Screened interaction W(q, omega)"),
+                name="gw_jax.screening",
             )
+        oneshot_host_staging = (
+            _prepare_oneshot_host_staging(
+                config=config, do_screened=do_screened, mesh_xy=mesh_xy,
+                meta=meta, mode=mode, oneshot_occupation_state=occupation_state,
+                qp_solver=qp_solver, wfns_sigma=wfns_sigma, **host_staging_inputs)
+            if host_staging_inputs is not None else None
+        )
+        if do_screened:
+            with timing.section("gw_jax.minimax_quadrature", announce=True,
+                                label="minimax tau-axis") as _sec_mm:
+                with warnings.catch_warnings():
+                    if jax.process_index() != 0:
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                    quad, e_ref = build_static_quadrature(
+                        wfns, config.minimax_config,
+                        occupation_width_ry=(
+                            float(config.occ_broadening_ry)
+                            if getattr(config, "occ_smearing_family", None)
+                            else None),
+                        print_fn=print0)
+                quadrature_log.record_minimax(
+                    "static", quad, target=config.minimax_config.target_error)
+            if stages.one_shot:
+                from .production_report import log_chi_rules
+                log_chi_rules(elapsed_s=_sec_mm.elapsed)
+        oneshot_head_response = None
+        oneshot_head_requests = None
+        oneshot_mpa_plan = None
+        # The four-current sector bank builds its own direct CC/CT/TC/TT head
+        # (``gw.photon_direct_head``) and consumes no scalar head response, as on
+        # the SC route (``sc_iteration``).
+        if (do_screened
+                and folds_scalar_head(config)
+                and config.screening.diagrams is ScreeningDiagrams.W_RPA
+                # screening_source = bgw_epsmat installs BerkeleyGW's head instead
+                # (gw.screening.read_imported_screening): no DFT head response.
+                and config.screening.source == "compute"
+                and not packed_photon_replaces_charge_sigma(config)
+                and qp_solver is not QPSolver.SELF_CONSISTENT):
+            from .qsgw_head import build_dft_head_response
+            from .sc_iteration import _sc_head_frequency_plan
+            _reqs, oneshot_mpa_plan, _head_omegas = _sc_head_frequency_plan(
+                config, quad, material_class=material_class,
+                tangential_recipe=getattr(meta, "tangential_recipe", None),
+                include_static_g0=False)
+            oneshot_head_requests = None if mode.is_pole_route else _reqs
+            oneshot_omegas = np.asarray(_head_omegas, dtype=np.complex128)
+            reused_mpa_fit_owns_head = (
+                mode.is_pole_route
+                and config.mpa.fit_reuse_file is not None)
+            if oneshot_omegas.size and not reused_mpa_fit_owns_head:
+                with timing.section("gw.head_dft"):
+                    oneshot_head_response = build_dft_head_response(
+                        wfns_sigma, oneshot_omegas,
+                        input_dir=input_dir, mesh=mesh_xy,
+                        wfn=wfn, meta=meta, config=config,
+                        occupation_state=(occupation_state
+                                          if material_class == "metal" else None))
+                if material_class == "metal":
+                    from common.production_report import emit_milestone
+                    from .qsgw_head import metal_head_summary
+                    _ms = metal_head_summary(oneshot_head_response, occupation_state)
+                    log.info("  " + _ms)
+                    emit_milestone("Built metallic Drude q->0 head response", details=(_ms,))
+                log.debug(
+                    "  head_correction=full: built direct DFT response and "
+                    "head/body wings on the chi0 transition manifold; finalizing "
+                    "once against the resident W(Gamma).")
+            elif oneshot_omegas.size:
+                from common.production_report import emit_milestone
+                log.info(
+                    "  MPA fit reuse: deferring to the stored finalized full head; "
+                    "skipped the redundant direct DFT head/body-wing allocation. "
+                    "The live fit and sampling plan will still be authenticated.")
+                emit_milestone(
+                    "Reused certified MPA head fit",
+                    details=(("source", os.path.basename(str(config.mpa.fit_reuse_file))),),
+                )
+        # Drain any still-open Stage-1 async restart write session strictly before
+        # Stage-2 screening, disk_backed_v/w0 readers, or SlabIO(mode='a') appends.
+        _close_isdf_restart_sessions(_isdf_ref)
+    except BaseException as _exc:
+        _close_isdf_restart_sessions(_isdf_ref, error=_exc)
+        raise
     return (
         quad, e_ref, oneshot_head_response, oneshot_head_requests,
         oneshot_mpa_plan, oneshot_host_staging,
@@ -975,6 +1012,8 @@ def _run_oneshot_screening(
             qp_solver=qp_solver, sym=sym, tensors_filename=tensors_filename,
             wfns_screening=wfns_screening, wfns_sigma=wfns_sigma,
             wfns_transverse=wfns_transverse)
+    # Guard direct callers of _run_oneshot_screening (idempotent no-op if already closed).
+    _close_isdf_restart_sessions(isdf)
     (V_q, precomputed_sigma_x, host_staging_plan, release_v, release_w0,
      cohsex_v_host_op) = host_staging
     photon_response = None
@@ -2247,104 +2286,114 @@ def _prepare_oneshot_host_staging(
     release_v = False
     release_w0 = False
     cohsex_v_host_op = None
-    if (qp_solver is not QPSolver.SELF_CONSISTENT
-            and do_screened
-            and not uses_static_photon_response(config)):
-        from .screening import (
-            _disk_v_restart_allowed,
-            _probe_disk_v,
-            screening_host_staging_plan_for_run,
-        )
-        host_staging_plan = screening_host_staging_plan_for_run(
-            mode, config, meta, mesh_xy,
-            wfns=wfns_screening, V_q=V_q, sym=sym,
-            head_channel=getattr(isdf, "head_channel", None),
-            tensors_filename=tensors_filename,
-        )
-        if (host_staging_plan.mode == "host_staged"
-                and mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM)):
-            from .gw_output import restart_tensor_writes_enabled
-            from .ppm_pipeline import observing_window_source
-            from .sigma_dispatch import compute_bare_exchange_channel
-            bare_head = (
-                _compute_static_head(
-                    head_resolver, meta, do_screened,
-                    require_screened=False,
+    try:
+        if (qp_solver is not QPSolver.SELF_CONSISTENT
+                and do_screened
+                and not uses_static_photon_response(config)):
+            from .screening import (
+                _disk_v_restart_allowed,
+                _probe_disk_v,
+                screening_host_staging_plan_for_run,
+            )
+            host_staging_plan = screening_host_staging_plan_for_run(
+                mode, config, meta, mesh_xy,
+                wfns=wfns_screening, V_q=V_q, sym=sym,
+                head_channel=getattr(isdf, "head_channel", None),
+                tensors_filename=tensors_filename,
+            )
+            if (host_staging_plan.mode == "host_staged"
+                    and mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM)):
+                from .gw_output import restart_tensor_writes_enabled
+                from .ppm_pipeline import observing_window_source
+                from .sigma_dispatch import compute_bare_exchange_channel
+                bare_head = (
+                    _compute_static_head(
+                        head_resolver, meta, do_screened,
+                        require_screened=False,
+                        occupation_state=oneshot_occupation_state,
+                    )
+                    if (config.do_G0 and not packed_photon_replaces_charge_sigma(config))
+                    else None
+                )
+                precomputed_sigma_x = compute_bare_exchange_channel(
+                    wfns_sigma, V_q, meta, mesh_xy,
+                    config=config, mode=mode,
+                    static_head_terms=bare_head,
+                    wfns_transverse=wfns_transverse,
+                    bispinor_v_q_path=bispinor_v_q_path,
+                    mu_bases=isdf.mu_bases,
                     occupation_state=oneshot_occupation_state,
                 )
-                if (config.do_G0 and not packed_photon_replaces_charge_sigma(config))
-                else None
-            )
-            precomputed_sigma_x = compute_bare_exchange_channel(
-                wfns_sigma, V_q, meta, mesh_xy,
-                config=config, mode=mode,
-                static_head_terms=bare_head,
-                wfns_transverse=wfns_transverse,
-                bispinor_v_q_path=bispinor_v_q_path,
-                mu_bases=isdf.mu_bases,
-                occupation_state=oneshot_occupation_state,
-            )
-            jax.block_until_ready(
-                precomputed_sigma_x[0] if precomputed_sigma_x[1] is None
-                else precomputed_sigma_x
-            )
-            release_v = not observing_window_source()
-            will_persist_w0 = (
-                driver_persists_w0(mode, config)
-                and restart_tensor_writes_enabled(config, tensors_filename)
-                and os.path.exists(tensors_filename)
-            )
-            release_w0 = not will_persist_w0
-            import dataclasses as _dc
-            from common import collectives as _coll
-            from symmetry_maps import QirrOperator as _QOp
-            v_op = _QOp.of(V_q)
-            _can_drop_v_for_disk = (
-                release_v
-                and bool(getattr(host_staging_plan, "disk_backed_v", False))
-                and tensors_filename is not None
-                and _disk_v_restart_allowed(config, tensors_filename)
-                and _probe_disk_v(tensors_filename, v_op, meta, mesh_xy) is not None
-            )
-            if _can_drop_v_for_disk:
-                v_shape_in = tuple(int(s) for s in v_op.values.shape)
-                v_dtype_in = np.dtype(v_op.values.dtype)
-                v_sh_in = v_op.values.sharding
-                _was_spill = _coll.is_host_spill(v_op.values)
-                _coll.release_host_spill(v_op.values)
-                V_q = (
-                    v_op if isinstance(v_op.values, _coll.QHostSpill)
-                    else _dc.replace(
-                        v_op,
-                        values=_coll.allocate_q_host_spill(v_shape_in, v_dtype_in, v_sh_in),
+                jax.block_until_ready(
+                    precomputed_sigma_x[0] if precomputed_sigma_x[1] is None
+                    else precomputed_sigma_x
+                )
+                # Drain deferred Stage-1 async restart write session strictly BEFORE
+                # probing tensors_filename (_probe_disk_v) or releasing/spilling V_q.
+                _close_isdf_restart_sessions(isdf)
+                release_v = not observing_window_source()
+                will_persist_w0 = (
+                    driver_persists_w0(mode, config)
+                    and restart_tensor_writes_enabled(config, tensors_filename)
+                    and os.path.exists(tensors_filename)
+                )
+                release_w0 = not will_persist_w0
+                import dataclasses as _dc
+                from common import collectives as _coll
+                from symmetry_maps import QirrOperator as _QOp
+                v_op = _QOp.of(V_q)
+                _can_drop_v_for_disk = (
+                    release_v
+                    and bool(getattr(host_staging_plan, "disk_backed_v", False))
+                    and tensors_filename is not None
+                    and _disk_v_restart_allowed(config, tensors_filename)
+                    and _probe_disk_v(tensors_filename, v_op, meta, mesh_xy) is not None
+                )
+                if _can_drop_v_for_disk:
+                    v_shape_in = tuple(int(s) for s in v_op.values.shape)
+                    v_dtype_in = np.dtype(v_op.values.dtype)
+                    v_sh_in = v_op.values.sharding
+                    _was_spill = _coll.is_host_spill(v_op.values)
+                    _coll.release_host_spill(v_op.values)
+                    V_q = (
+                        v_op if isinstance(v_op.values, _coll.QHostSpill)
+                        else _dc.replace(
+                            v_op,
+                            values=_coll.allocate_q_host_spill(v_shape_in, v_dtype_in, v_sh_in),
+                        )
                     )
-                )
-                if hasattr(isdf, "V_qmunu"):
-                    isdf.V_qmunu = None
-                log.info(
-                    f"  [screening disk_backed_v] dropped V_q "
-                    f"({'host spill' if _was_spill else 'GPU HBM directly, 0 B D2H'}); "
-                    f"Stage 2 will stream 1-q V_qmunu from {os.path.basename(tensors_filename)}"
-                )
-            elif not _coll.is_host_spill(v_op.values):
-                V_q = _dc.replace(
-                    v_op,
-                    values=_coll.ensure_q_host_spill(v_op.values, consume=bool(release_v)),
-                )
-                if release_v and hasattr(isdf, "V_qmunu"):
-                    isdf.V_qmunu = None
-        elif (host_staging_plan.mode == "host_staged"
-              and mode is ComputeMode.COHSEX):
-            import dataclasses as _dc
-            from common import collectives as _coll
-            from symmetry_maps import QirrOperator as _QOp
-            v_op = _QOp.of(V_q)
-            if not _coll.is_host_spill(v_op.values):
-                cohsex_v_host_op = _dc.replace(
-                    v_op, values=_coll.ensure_q_host_spill(v_op.values, consume=True))
-                V_q = cohsex_v_host_op
-                if hasattr(isdf, "V_qmunu"):
-                    isdf.V_qmunu = None
+                    if hasattr(isdf, "V_qmunu"):
+                        isdf.V_qmunu = None
+                    log.info(
+                        f"  [screening disk_backed_v] dropped V_q "
+                        f"({'host spill' if _was_spill else 'GPU HBM directly, 0 B D2H'}); "
+                        f"Stage 2 will stream 1-q V_qmunu from {os.path.basename(tensors_filename)}"
+                    )
+                elif not _coll.is_host_spill(v_op.values):
+                    V_q = _dc.replace(
+                        v_op,
+                        values=_coll.ensure_q_host_spill(v_op.values, consume=bool(release_v)),
+                    )
+                    if release_v and hasattr(isdf, "V_qmunu"):
+                        isdf.V_qmunu = None
+            elif (host_staging_plan.mode == "host_staged"
+                  and mode is ComputeMode.COHSEX):
+                # Drain deferred Stage-1 async restart write session strictly BEFORE
+                # spilling/consuming canonical V_q.
+                _close_isdf_restart_sessions(isdf)
+                import dataclasses as _dc
+                from common import collectives as _coll
+                from symmetry_maps import QirrOperator as _QOp
+                v_op = _QOp.of(V_q)
+                if not _coll.is_host_spill(v_op.values):
+                    cohsex_v_host_op = _dc.replace(
+                        v_op, values=_coll.ensure_q_host_spill(v_op.values, consume=True))
+                    V_q = cohsex_v_host_op
+                    if hasattr(isdf, "V_qmunu"):
+                        isdf.V_qmunu = None
+    except BaseException as _exc:
+        _close_isdf_restart_sessions(isdf, error=_exc)
+        raise
     return (V_q, precomputed_sigma_x, host_staging_plan, release_v, release_w0, cohsex_v_host_op)
 
 
@@ -2406,7 +2455,7 @@ def _run_gw_stages(args, _t_main, _pre_main, opened):
 	    centroid_basis=centroid_basis)
 	# Stages 2-4 of the main log (one-shot: Screening, Self-energy, QP bands;
 	# QSGW: its driver, QP bands), each opened by the helper that starts it.
-	with _GWStages(qp_solver, mode=mode) as stages:
+	with _managed_restart_sessions(isdf), _GWStages(qp_solver, mode=mode) as stages:
 		(
 		    quad, e_ref, oneshot_head_response, oneshot_head_requests, oneshot_mpa_plan,
 		    oneshot_host_staging) = _prepare_oneshot_response(
