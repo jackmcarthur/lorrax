@@ -301,8 +301,9 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         minimum resident configuration fits within ``0.85 * target`` and
         ``fits == True`` (bit-for-bit identical to the legacy resident path).
       * **Tier 2** (``source='host'``, GPU only): ``ψ(G)`` resides on host
-        NumPy tiles and streams band chunks via ``io_callback`` (``<= TILE_BYTES/2``
-        on GPU) whenever Tier 1 exceeds GPU headroom and ``PsiG <= 0.85 * host_budget``.
+        NumPy tiles and streams band chunks via :class:`RouteGHostPipeline`
+        (``<= 3 * TILE_BYTES / 8`` on GPU) whenever Tier 1 exceeds GPU headroom
+        and ``PsiG <= 0.85 * host_budget``.
       * **Tier 3** (``source='host_passes'`` on GPU, ``source='device_passes'`` on CPU):
         partitions the right band window into ``M >= 2`` disjoint passes so
         ``psi_L + psi_R_slab + ZStore`` stays strictly inside host/CPU RAM with
@@ -380,15 +381,21 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         streaming_host = tier_source in ('host', 'host_passes')
 
         def in_flight(n_pc, b_val):
-            xb_per_band = max(1.0, _c128(n_pc, 1, ns, b_val))
-            xb_bytes = min(_c128(n_pc, nb_stage0, ns, b_val),
-                           max(xb_per_band, float(TILE_BYTES // 8)))
+            # Match isdf.zeta_mubatch.route_g_band_chunk_widths and
+            # route_g_host_stage0_peak_bytes: one shared nb_cap caps both X_B
+            # (<= TILE_BYTES // 8) and psi_c (<= TILE_BYTES // 8 for host
+            # streaming so 2 in-flight H2D chunks + conj(psi_c) <= 384 MiB, or
+            # <= TILE_BYTES // 4 on resident paths).
+            xb_per_band = max(1, _C128 * int(n_pc) * ns * int(b_val))
+            psi_per_band = max(1, _C128 * int(n_pc) * ns * max(1, Gp))
+            psi_cap = (TILE_BYTES // 8) if streaming_host else (TILE_BYTES // 4)
+            nb_cap = max(1, min((TILE_BYTES // 8) // xb_per_band,
+                                psi_cap // psi_per_band))
+            nb_c = min(int(nb_stage0), nb_cap)
+            xb_bytes = _c128(n_pc, nb_c, ns, b_val)
             if streaming_host:
-                psi_per_band = max(1.0, _c128(n_pc, 1, ns, Gp))
-                psi_chunk_bytes = min(
-                    _c128(n_pc, nb_stage0, ns, Gp),
-                    max(psi_per_band, float(TILE_BYTES // 4)))
-                x_c = 3 * xb_bytes + 2.0 * psi_chunk_bytes + _c128(n_pc, Gp, b_val)
+                psi_chunk_bytes = _c128(n_pc, nb_c, ns, Gp)
+                x_c = 3 * xb_bytes + 3.0 * psi_chunk_bytes + _c128(n_pc, Gp, b_val)
             else:
                 x_c = 3 * xb_bytes + _c128(n_pc, Gp, b_val)
             d_c = n_lr * _c128(n_pc, ns, b_val, ns, Gp)

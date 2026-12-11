@@ -1096,14 +1096,20 @@ def _measured_rounds(p, A, args, single: bool = False):
             bool(single), tuple(candidates))
     costs = _MEASURED.get(mkey)
     if costs is None:
+        from distrib_la._result_check import _in_phase
         face = NamedSharding(p.mesh, P("x", "y") if single else P(None, "x", "y"))
         abstract = tuple(jax.ShapeDtypeStruct(s, d, sharding=face)
                          for s, d in zip(shapes, dtypes))
         costs = {}
         for r in candidates:
-            fn = ((lambda *o: p(*o, _rounds=1)) if single
-                  else (lambda *o, _r=r: p.batched(*o, _rounds=_r)))
-            c_r = _program_bytes(fn, abstract)
+            # Trace inside a checked-program first-phase context so
+            # raise_if_failed returns status in-graph rather than logging
+            # HOST CALLBACK / emitting jax.debug.callback (which breaks JAX
+            # 0.9.1 persistent compile caching on Frontier) and without
+            # entering in_checked_retry() (which would clear _rounds on eigh).
+            probe = ((lambda *o: p(*o, _rounds=1)) if single
+                     else (lambda *o, _r=r: p.batched(*o, _rounds=_r)))
+            c_r = _program_bytes(_in_phase(probe, "first"), abstract)
             if c_r is not None and platform == "CUDA":
                 from distrib_la import workspace as _ws
                 if p.op == "solve_lu":
