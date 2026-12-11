@@ -1381,12 +1381,19 @@ def _restore_orbit_pool(indices, fft_grid, weight, Rinv, tau, target):
 # it can reach a different Lloyd local minimum.
 
 _KPP_SKIP_FRACTION = 0.10
+_KPP_MAX_CENTROIDS = 8192
 _DENSE_WARN_FRACTION = 0.25
 
 
 def _decide_init_method(n_c: int, n_rtot: int,
                         threshold: float = _KPP_SKIP_FRACTION,
+                        max_kpp_centroids: int = _KPP_MAX_CENTROIDS,
                         ) -> tuple[str, str | None]:
+    if n_c > int(max_kpp_centroids):
+        return ('random',
+                f"n_centroids = {n_c} > {int(max_kpp_centroids)} = "
+                f"max_kpp_centroids; using density-weighted random init "
+                f"to avoid {n_c} sequential multi-rank k-means++ steps.")
     if n_c > int(n_rtot * threshold):
         return ('random',
                 f"n_centroids = {n_c} > {int(n_rtot * threshold)} = "

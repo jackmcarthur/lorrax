@@ -107,7 +107,10 @@ def test_preflight_memory_banner_uses_n_parent_and_exposes_all_stages():
         )
         prices_rocm = inv.stage_prices(deck, 4, budget=48.99e9, platform="ROCM")
         assert "W persist" in prices_rocm
-        assert dict(prices_rocm["W"])["distributed"].outside.fixed == pytest.approx(3.6e9)
+        # Wave 25B: ROCm BFC pool_reservation already withholds distributed_context outside bytes_limit.
+        assert dict(prices_rocm["W"])["distributed"].outside.fixed == pytest.approx(0.0)
+        prices_cuda = inv.stage_prices(deck, 4, budget=63.4e9, platform="CUDA")
+        assert dict(prices_cuda["W"])["distributed"].outside.fixed == pytest.approx(3.6e9)
         assert memory._HOOK.get("sink") is sentinel
     finally:
         memory.set_sink(saved_sink)

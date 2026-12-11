@@ -19,6 +19,7 @@ log = get_logger(__name__)
 
 from common.bispinor_init import NO_PAIR_DIRAC_CURRENT_MODEL
 from common.collectives import (
+    PINNED_BURST_FLUSH_BYTES,
     device_put_process_local,
     device_put_process_local_cached,
     device_put_process_tiles,
@@ -1979,7 +1980,7 @@ def dyson_q_chunk(n: int, stack: int, ranks: int, budget: float | None = None,
 #: When a single 1-q local shard (``1 * M``) meets or exceeds 512 MiB, drain
 #: ``q - 1`` async D2H before issuing ``q`` H2D so multi-GB D2H and H2D bursts
 #: never overlap inside PJRT's pinned host BFC pool.
-_PINNED_BURST_FLUSH_BYTES = 512 * 1024 * 1024
+_PINNED_BURST_FLUSH_BYTES = PINNED_BURST_FLUSH_BYTES
 
 
 def _run_1q_host_staged_dyson(
@@ -1992,6 +1993,7 @@ def _run_1q_host_staged_dyson(
     n_ext: int,
     v_slice_fn=None,
     on_q_solved=None,
+    pass_v_to_callback: bool = False,
     out_host=None,
     release_v_on_consume: bool = False,
     release_chi_on_consume: bool = False,
@@ -2081,17 +2083,26 @@ def _run_1q_host_staged_dyson(
                             writer.flush()
                     with timing.section("dyson.1q_solve"):
                         W_c = solve_1q_fn(V_c, chi_c, pref)
-                    if owns_v_c and W_c is not V_c:
-                        collectives.release_host_spill(V_c)
                     if W_c is not chi_c:
                         collectives.release_host_spill(chi_c)
-                    V_c = chi_c = None
+                    chi_c = None
+                    if not pass_v_to_callback:
+                        if owns_v_c and W_c is not V_c:
+                            collectives.release_host_spill(V_c)
+                        V_c = None
                     if on_q_solved is not None:
-                        res = on_q_solved(q0, W_c)
+                        res = (
+                            on_q_solved(q0, W_c, V_c) if pass_v_to_callback
+                            else on_q_solved(q0, W_c)
+                        )
                         if res is not None:
                             if res is not W_c:
                                 collectives.release_host_spill(W_c)
                             W_c = res
+                    if pass_v_to_callback:
+                        if owns_v_c and W_c is not V_c:
+                            collectives.release_host_spill(V_c)
+                        V_c = None
                     if write_output and out_spill is not None:
                         with timing.section("dyson.1q_d2h"):
                             writer.submit(out_spill, q0, W_c, delete=True, overlap=True)
@@ -2278,7 +2289,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
             fn = chunk_write_cache[width] = _write
         return fn
 
-    def _post_dyson_chunk_room(eff_qc: int) -> bool:
+    def _post_dyson_chunk_room(eff_qc: int, *, keep_v: bool = False) -> bool:
         if p.backend != "cusolvermp":
             return False
         from distrib_la import ROUTE_BATCH_RESHARD, lu_workspace_query
@@ -2321,7 +2332,8 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                     if (lim is not None and bud is not None) else 0
                 )
             avail_room = max(
-                0, live_free - 2 * int(eff_qc) * tile_bytes - rm_scratch - unres_ctx
+                0,
+                live_free - (3 if keep_v else 2) * int(eff_qc) * tile_bytes - rm_scratch - unres_ctx,
             )
         elif room_key is not None:
             avail_room = max(0, int(room_key) - rm_scratch)
@@ -2358,7 +2370,9 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
             raise
 
     def _solve_dist(V_flat, chi_flat, pref: jax.Array, *,
-                    v_slice_fn=None, on_q_solved=None, out_host=None,
+                    v_slice_fn=None, on_q_solved=None,
+                    pass_v_to_callback: bool = False,
+                    out_host=None,
                     release_v: bool = False, release_chi: bool = False,
                     write_output: bool = True, async_writer=None,
                     progress_title: str | None = None):
@@ -2381,7 +2395,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
             eff_qc = dyson_q_chunk(n_ext, nb, px * py, allocator_room=room_key)
         else:
             eff_qc = nb
-        posted = _post_dyson_chunk_room(eff_qc)
+        posted = _post_dyson_chunk_room(eff_qc, keep_v=bool(pass_v_to_callback and chi_spilled))
         out_arr = None
         try:
             if not host_staged and eff_qc >= nb:
@@ -2390,7 +2404,12 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                 return out_arr
             if chi_spilled:
                 def _dist_solve_1q(V_c, chi_c, pref_c):
-                    A_c, B_c = _ab_1q_donate(V_c, chi_c, pref_c)
+                    # When pass_v_to_callback=True, keep V_c intact (donate only chi_c
+                    # via _prepare_ab) so on_q_solved reuses V_c without a 2nd disk read.
+                    if pass_v_to_callback:
+                        A_c, B_c = _prepare_ab(V_c, chi_c, pref_c)
+                    else:
+                        A_c, B_c = _ab_1q_donate(V_c, chi_c, pref_c)
                     del V_c, chi_c
                     try:
                         W_c = p.batched(A_c, B_c)
@@ -2409,13 +2428,15 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
                     solve_1q_fn=_dist_solve_1q,
                     mesh_xy=mesh_xy, n_ext=n_ext,
                     v_slice_fn=v_slice_fn,
-                    on_q_solved=on_q_solved, out_host=out_host,
+                    on_q_solved=on_q_solved,
+                    pass_v_to_callback=bool(pass_v_to_callback),
+                    out_host=out_host,
                     release_v_on_consume=release_v,
                     release_chi_on_consume=release_chi,
                     write_output=write_output,
                     async_writer=async_writer,
                     progress_title=progress_title,
-                    donate_v=True,
+                    donate_v=not bool(pass_v_to_callback),
                     sync_last_when_no_output=bool(posted),
                 )
                 return out_arr
@@ -2776,7 +2797,9 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
             distrib_la_batched_route: str = "batch_reshard",
             pref=None, axis=None,
             v_slice_fn=None,
-            on_q_solved=None, out_host=None,
+            on_q_solved=None,
+            pass_v_to_callback: bool = False,
+            out_host=None,
             release_v: bool = False,
             release_chi: bool = False, write_output: bool = True,
             host_staged_tier: int | None = None,
@@ -2834,7 +2857,9 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
                 solve_1q_fn=solve_1q,
                 mesh_xy=mesh_xy, n_ext=int(chi0_q.shape[1]),
                 v_slice_fn=v_slice_fn,
-                on_q_solved=on_q_solved, out_host=out_host,
+                on_q_solved=on_q_solved,
+                pass_v_to_callback=bool(pass_v_to_callback),
+                out_host=out_host,
                 release_v_on_consume=release_v,
                 release_chi_on_consume=release_chi,
                 write_output=write_output,
@@ -2844,7 +2869,9 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
             res = solve_fn(
                 V_q, chi0_q, pref,
                 v_slice_fn=v_slice_fn,
-                on_q_solved=on_q_solved, out_host=out_host,
+                on_q_solved=on_q_solved,
+                pass_v_to_callback=bool(pass_v_to_callback),
+                out_host=out_host,
                 release_v=release_v,
                 release_chi=release_chi, write_output=write_output,
                 async_writer=async_writer, progress_title=progress_title)

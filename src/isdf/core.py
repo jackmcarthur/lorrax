@@ -1487,8 +1487,8 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         use_1q_host_spill = bool(consume and nq > 1 and _force_1q_host_spill)
     if use_1q_host_spill:
         from common.collectives import (
-            AsyncQHostWriter, release_q_slice, restore_q_host_spill,
-            slice_host_spill, spill_to_q_host,
+            AsyncQHostWriter, PINNED_BURST_FLUSH_BYTES, release_q_slice,
+            restore_q_host_spill, slice_host_spill, spill_to_q_host,
         )
         from common.host_read import host_tree
         from common.progress import LoopProgress
@@ -1507,6 +1507,9 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
             step_fn = program.runner(get_phase('first'))
         qm_bytes = nq * slice_bytes
         overlap = bool((agreed_room + qm_bytes) >= (chosen_bytes + slice_bytes))
+        # Drain q-1 async D2H before q H2D when 1*M >= 512 MiB so multi-GB D2H
+        # and H2D transfers never overlap inside PJRT's pinned host BFC pool.
+        flush_before_h2d = bool(slice_bytes >= int(PINNED_BURST_FLUSH_BYTES))
         log.info(
             f"  [ISDF 1-q factor spill] spilling C_q ({qm_bytes / 1e9:.2f} GB/rank) "
             f"to QHostSpill across {nq} 1-q eigh solves (need {chosen_bytes / 1e9:.2f} GB "
@@ -1529,6 +1532,9 @@ def _factor_c_q_face(C_q, mesh_xy, n_rmu_logical, zeta_rcond=ZETA_RCOND_DEFAULT,
         try:
             with AsyncQHostWriter() as writer:
                 for q in range(nq):
+                    if flush_before_h2d and q > 0:
+                        with timing.section("cplus.1q_d2h"):
+                            writer.flush()
                     with timing.section("cplus.1q_h2d"):
                         c_q = slice_host_spill(C_q_host, q, q + 1)
                     with timing.section("cplus.1q_eigh"):

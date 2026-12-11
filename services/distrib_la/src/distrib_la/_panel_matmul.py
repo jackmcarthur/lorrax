@@ -74,7 +74,10 @@ def cuda_lhs_jit(mesh, fn=None, **jit_kwargs):
     """Wrap ``fn`` in ``jax.jit`` with top-level-only CUDA LHS and trace-safe donation."""
     def _wrap(target):
         opts = cuda_lhs_compiler_options(mesh)
-        has_donate = bool(jit_kwargs.get("donate_argnums")) or bool(jit_kwargs.get("donate_argnames"))
+        has_donate = (
+            jit_kwargs.get("donate_argnums") not in (None, (), [])
+            or jit_kwargs.get("donate_argnames") not in (None, (), [], "")
+        )
         if opts is None and not has_donate:
             return jax.jit(target, **jit_kwargs)
         return _CudaLhsJit(target, opts or {}, jit_kwargs)

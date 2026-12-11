@@ -303,6 +303,10 @@ def _device_window_runner(tau_kernel, sharding, antihermitian, reduce, overlap=F
                           omega_axis=None, deferred_reduce=None, lhs=None):
     """Cached window runner shared across ``antihermitian=False/True`` (traced 7th arg)."""
     del antihermitian
+    mesh_xy = getattr(sharding, "mesh", None)
+    if overlap and mesh_xy is not None:
+        from distrib_la import mesh_platform
+        overlap = bool(overlap) and (mesh_platform(mesh_xy) != "ROCM")
     use_lhs = bool(getattr(tau_kernel, "_uses_face_summa", False)) if lhs is None else bool(lhs)
     eff_lhs = False if overlap else use_lhs
     return _device_window_runner_cached(
@@ -345,6 +349,10 @@ def _device_window_runner_cached(tau_kernel, sharding, reduce, overlap=False,
     """
     grid = omega_axis is not None
     deferred = (deferred_reduce is not None) and (not grid)
+    mesh_xy = getattr(sharding, "mesh", None)
+    if overlap and mesh_xy is not None:
+        from distrib_la import mesh_platform
+        overlap = bool(overlap) and (mesh_platform(mesh_xy) != "ROCM")
 
     def pinned(tree):
         return jax.tree.map(

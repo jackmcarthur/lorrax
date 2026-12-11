@@ -2793,6 +2793,7 @@ class ZetaG:
         """1-q ``QHostSpill`` face finalize: keeps ``B`` and ``V`` from coexisting on GPU."""
         from common.collectives import (
             AsyncQHostWriter,
+            PINNED_BURST_FLUSH_BYTES,
             QHostSpill,
             allocate_q_host_spill,
             device_put_process_local,
@@ -2887,7 +2888,16 @@ class ZetaG:
                 f"zeta face 1-q host finalize G tile {st.g_tile}")
             if admitted_peak_1q is None:
                 admitted_peak_1q = int(_local_bytes((B_1q_abs, *carry_1q)) + peak_1q)
+            slice_bytes_1q = (
+                max(int(_local_bytes(B_1q_abs)), int(_local_bytes(v_1q_out)))
+                if with_v else int(_local_bytes(B_1q_abs))
+            )
             overlap = bool(with_v and (live_room_1q >= int(admitted_peak_1q)))
+            # Drain q async D2H before q+1 H2D when 1*M >= 512 MiB so multi-GB
+            # D2H and H2D bursts never overlap in PJRT's pinned host BFC pool.
+            flush_before_h2d = bool(
+                with_v and (slice_bytes_1q >= int(PINNED_BURST_FLUSH_BYTES))
+            )
 
             _v_title = (
                 "Coulomb <zeta|V_q|zeta> (1-q host-staged)"
@@ -2914,10 +2924,10 @@ class ZetaG:
                         nxt = st.read_tile(0, q_idx=q)
                     # Flush previous q's async D2H after B_q and tile-0 H2D overlap,
                     # before q's compute allocates carry/peak HBM (<= 0 B net peak rise).
-                    if with_v and q > 0:
+                    if with_v and q > 0 and not flush_before_h2d:
                         with timing.section("v_q.1q_v_d2h"):
                             v_writer.flush()
-                    else:
+                    elif not flush_before_h2d:
                         v_writer.flush()
                     V_q, S_q = zeros_1q()
                     for t in range(st.n_Gt):
@@ -2962,6 +2972,9 @@ class ZetaG:
                             v_writer.submit(V_host, q, V_q, delete=True, overlap=overlap)
                         del V_q
                     if q + 1 < Q:
+                        if flush_before_h2d:
+                            with timing.section("v_q.1q_v_d2h"):
+                                v_writer.flush()
                         with timing.section("v_q.1q_b_stage"):
                             B_next = slice_host_spill(B_host, q + 1, q + 2)
                     S_rows.append(S_q)

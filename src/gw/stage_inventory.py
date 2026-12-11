@@ -33,12 +33,36 @@ C16 = 16.0
 GB = 1e9
 #: A100-80GB (docs/architecture/memory-model.md "The rule"): local and distributed budgets.
 BUDGET = {"local": 66.35 * GB, "distributed": 63.4 * GB}
+#: Frontier MI250X GCD planning budget (68.70 GB total -> 60.18 GB BFC limit -> 48.99 GB
+#: after reserve, with distributed_context already withheld in pool_reservation).
+ROCM_BUDGET = 48.99 * GB
 #: lxkit.legs CUDA distributed context (cuSOLVERMp/NCCL), outside the pool.
 CONTEXT = 3.6 * GB
 #: lxkit.legs CUDA second_context: 0.0 (all cuSOLVERMp callers share one row-major grid).
 SECOND_CONTEXT = 0.0
 #: A100 opt-in shared memory per block: the mathdx mode-7 single arm (no run-time scratch).
 OPTIN_SMEM = 166912
+#: Host bytes per rank beside the Z store: MoS2/hBN N_mu 3264-16320 at P = 4 measured
+#: 5.7-8.8 GB/rank above it (the process, the psi(G) read staging); the CUDA planner's
+#: host share is 0.8 of a Perlmutter GPU node's 256 GB over its 4 ranks, while ROCm/Frontier
+#: uses 0.8 of a 512 GiB node over its 8 GCDs (~54.98 GB/rank).
+HOST_BASE, HOST_SHARE = 9e9, 0.8 * 256e9 / 4
+ROCM_HOST_SHARE = 0.8 * 512.0 * (1024.0 ** 3) / 8.0
+
+
+def host_share_for_platform(platform: str = "CUDA") -> float:
+    """Default per-rank host RAM share for ``platform`` (Frontier 8-GCD vs Perlmutter 4-GPU)."""
+    if str(platform or "CUDA").strip().upper() == "ROCM":
+        return float(ROCM_HOST_SHARE)
+    return float(HOST_SHARE)
+
+
+def default_budget_for_platform(platform: str = "CUDA", linalg: str = "auto") -> float:
+    """Default per-rank device planning budget for ``platform`` and ``linalg``."""
+    if str(platform or "CUDA").strip().upper() == "ROCM":
+        return float(ROCM_BUDGET)
+    layout = str(linalg or "auto").strip().lower()
+    return float(BUDGET["distributed"] if layout == "distributed" else BUDGET["local"])
 
 
 @dataclasses.dataclass(frozen=True)
@@ -224,10 +248,21 @@ def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
                mesh_shape: tuple[int, int] | None = None) -> float:
     """The Σ node's new bytes (``ppm_tau_kernel.sigma_pass_bytes``), every local row a cut."""
     from gw.ppm_tau_kernel import sigma_pass_bytes, sigma_row_plan
-    from ffi.fft import klead_unfold_scratch_bytes
+    from ffi.fft import kdft_kbox_refusal, kdft_refusal, klead_unfold_scratch_bytes
     px, py = _mesh_shape(P, mesh_shape)
     u = _units(d, P)
-    fused_w = str(platform or "CUDA").strip().upper() == "CUDA"
+    plat_u = str(platform or "CUDA").strip().upper()
+    fused_w = plat_u == "CUDA"
+    # Match runtime mpa/sigma.py:3094-3108: ROCm k-box stores rows in kernel when
+    # kdft_kbox_refusal is empty (64 KiB LDS single arm); beyond kdft's verified
+    # range, ROCm falls back to hipFFT whose plan workspace prices one FFT batch.
+    rocm_kbox_ok = (plat_u == "ROCM") and (kdft_kbox_refusal(d.kgrid, d.ns) == "")
+    stores_rows_in_kernel = fused_w or rocm_kbox_ok
+    rocm_hipfft_fallback = (
+        (plat_u == "ROCM")
+        and (not rocm_kbox_ok)
+        and (kdft_refusal(d.kgrid) != "")
+    )
     # Wave 23 Sigma_x slices sum bands to occupied states (bounded by nb_qp).
     nb_eff = min(u["nb"], _pad(max(1, d.nb_qp), P)) if static else u["nb"]
     sizes = dict(nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=_pad(d.nb_qp, P),
@@ -238,14 +273,17 @@ def _sigma_new(d: Deck, P: int, *, static: bool, sum_layout: str = "face",
     L = u["mu"] // px
     g = max(1, -(-L // 256))
     R, windows = sigma_row_plan(**sizes, cuts=lambda: range(g, L, g), fused_w=fused_w)
-    scratch_fn = (
-        (lambda rows: klead_unfold_scratch_bytes(d.kgrid, d.ns, rows * (u["mu"] // py),
-                                                 optin=OPTIN_SMEM, fused_w=True))
-        if fused_w else (lambda _rows: 0)
-    )
+    if fused_w:
+        scratch_fn = lambda rows: klead_unfold_scratch_bytes(
+            d.kgrid, d.ns, rows * (u["mu"] // py), optin=OPTIN_SMEM, fused_w=True)
+    elif rocm_hipfft_fallback:
+        scratch_fn = lambda rows: klead_unfold_scratch_bytes(
+            d.kgrid, d.ns, rows * (u["mu"] // py), optin=0, fused_w=False)
+    else:
+        scratch_fn = lambda _rows: 0
     price = sigma_pass_bytes(
         **sizes, R=R, passes=len(windows), sum_layout=sum_layout,
-        stores_rows_in_kernel=fused_w, fused_w=fused_w,
+        stores_rows_in_kernel=stores_rows_in_kernel, fused_w=fused_w,
         scratch=scratch_fn)
     return price["new"]
 
@@ -258,7 +296,7 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
     from types import SimpleNamespace
     from gw.gflat_memory_model import plan_zeta_route_g
     u = _units(d, P)
-    lim = BUDGET["local"] if budget is None else float(budget)
+    lim = default_budget_for_platform(platform, "local") if budget is None else float(budget)
     plat_u = str(platform or "CUDA").strip().upper()
     is_cpu = plat_u == "CPU"
     meta = SimpleNamespace(nk_tot=d.nk, nspinor=d.ns, n_rmu_padded=u["mu"], n_rmu=u["mu"],
@@ -266,7 +304,9 @@ def zeta_plan(d: Deck, P: int, *, budget: float | None = None,
     r = (3.0 * d.ng / (4.0 * math.pi)) ** (1.0 / 3.0)
     n_a = max(d.fft)
     n_col = min(math.prod(d.fft) // n_a, math.ceil(1.2 * math.pi * r * r))
-    hb = None if is_cpu else (HOST_SHARE if host_budget is None else float(host_budget))
+    hb = None if is_cpu else (
+        host_share_for_platform(platform) if host_budget is None else float(host_budget)
+    )
     if mesh_shape is not None:
         px, py = _mesh_shape(P, mesh_shape)
         mesh_arg = SimpleNamespace(shape={"x": px, "y": py}, size=int(P))
@@ -376,12 +416,12 @@ def _get_stage_model(d: Deck, P: int, *, budget: float | None = None,
     ranks = int(P)
     px, py = _mesh_shape(ranks, mesh_shape)
     layout = str(linalg or "auto").strip().lower()
+    plat = str(platform or "CUDA").strip().upper()
     if budget is None:
-        eff_budget = BUDGET["distributed"] if layout == "distributed" else BUDGET["local"]
+        eff_budget = default_budget_for_platform(plat, layout)
     else:
         eff_budget = float(budget)
     tile = float(TILE_BYTES) if tile_bytes is None else float(tile_bytes)
-    plat = str(platform or "CUDA").strip().upper()
     return _stage_model(d, ranks, eff_budget, plat, tile, (px, py), layout, bool(restart))
 
 
@@ -416,17 +456,12 @@ def stage_bytes(d: Deck, P: int, *, budget: float | None = None,
                                       linalg=str(linalg)):
         rows = [(r, p.bytes(),
                  (float(budget) if budget is not None
-                  else BUDGET["distributed" if r == "distributed" else "local"]))
+                  else default_budget_for_platform(
+                      platform, "distributed" if r == "distributed" else "local")))
                 for r, p in routes]
         fit = [r for r in rows if r[1] <= r[2]]
         out[name] = (fit or sorted(rows, key=lambda r: r[1] - r[2]))[0]
     return out
-
-
-#: Host bytes per rank beside the Z store: MoS2/hBN N_mu 3264-16320 at P = 4 measured
-#: 5.7-8.8 GB/rank above it (the process, the psi(G) read staging); the planner's host share
-#: is 0.8 of a Perlmutter GPU node's 256 GB over its 4 ranks.
-HOST_BASE, HOST_SHARE = 9e9, 0.8 * 256e9 / 4
 
 
 def host_bytes(d: Deck, P: int, *, budget: float | None = None,

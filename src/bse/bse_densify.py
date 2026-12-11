@@ -1852,7 +1852,8 @@ def _read_stored_velocity_sharded(path, *, wfn, wfn_path, sym, mesh, band_range)
     nb_fit = b1 - b0
     nbp = int(padded_axis(nb_fit, mesh, name="densified velocity bands").carrier)
     parents_sh = read_dipole_parent_window(
-        path, rows, b0, b1, nk_full=int(sym.nk_tot), mesh=mesh, carrier=nbp)
+        path, rows, b0, b1, nk_full=int(sym.nk_tot), mesh=mesh, carrier=nbp,
+        require_square=True)
     return _ShardedVelocityParents(parents_sh, nb_fit), energies[rows], label, path
 
 
@@ -2551,6 +2552,108 @@ def _split_pad_kernel(mesh_xy: Mesh, n_val: int, n_cond: int,
     return _split_pad
 
 
+#: Minimum verified global sub-gap (eV) for tightening the coarse H-transform
+#: valence window on downfolded bundles (Kohn-analytic exponential localization:
+#: < 0.1 meV off-grid H-transform error while strictly refusing entangled bands
+#: or split multiplets).
+DOWNFOLD_LOWER_MANIFOLD_MIN_GAP_EV = 0.5
+
+
+def _resolve_coarse_valence_window(
+    params: dict,
+    *,
+    wfn,
+    n_val: int,
+    qp_rotations_file: str | None,
+    is_downfolded: bool,
+    htransform_a_band: int | None = None,
+    log_fn=log.debug,
+) -> dict:
+    """Optionally tighten ``params['nval']`` across verified multiplet-clean global gaps.
+
+    Skipped whenever ``qp_rotations_file is not None`` or an explicit
+    window-relative ``htransform_a_band is not None`` is supplied (since
+    shifting ``params['nval']`` would silently shift a window-relative band
+    index).
+
+    1. For all diagonal-QP / DFT fine-grid runs with ``params['nval'] == wfn.nelec``
+       and ``n_val < wfn.nelec``, isolates the upper valence manifold above any
+       verified ``>= 3.0 eV`` deep semicore gap (``LOWER_MANIFOLD_MIN_GAP_EV``).
+    2. On downfolded bundles (``is_downfolded=True``, ``decouple_galerkin_nodes=True``)
+       when ``params['nval'] > n_val``, also searches for a higher verified
+       multiplet-clean global sub-gap ``>= DOWNFOLD_LOWER_MANIFOLD_MIN_GAP_EV``
+       (0.5 eV) at or below ``nelec - n_val``.
+       Absolute band alignment for ``eqp_co_corrections`` and ``dipole.h5`` is exact
+       because ``initialize_wfns`` indexes ``[nelec - nval, nelec + ncond)`` in
+       absolute WFN band numbers and ``b_min = params['nval'] - n_val`` tracks the
+       same shift.
+    """
+    _wfn_nelec = getattr(wfn, "nelec", None)
+    _energies = getattr(wfn, "energies", None)
+    if (qp_rotations_file is not None
+            or htransform_a_band is not None
+            or _wfn_nelec is None
+            or _energies is None):
+        return params
+    nelec = int(_wfn_nelec)
+    cur_nval = int(params["nval"])
+    if int(n_val) >= cur_nval or int(n_val) >= nelec:
+        return params
+
+    from isdf.galerkin import find_gapped_lower_manifold_split
+    occs = getattr(wfn, "occs", None)
+    req_b_min = nelec - int(n_val)
+    cur_b_start = max(0, nelec - cur_nval)
+
+    # Tier 1: verified >= 3.0 eV deep semicore isolation (native + downfolded)
+    if cur_nval == nelec:
+        _split = find_gapped_lower_manifold_split(
+            _energies,
+            requested_b_min=req_b_min,
+            nelec=nelec,
+            occs=occs,
+        )
+        if _split.isolated and int(_split.b_split) > cur_b_start:
+            new_nval = nelec - int(_split.b_split)
+            log_fn(
+                f"  [kgrid_fine] isolating upper valence manifold above verified "
+                f"{_split.global_gap_ev:.2f} eV semicore gap: "
+                f"nval {cur_nval} -> {new_nval} "
+                f"(omitting deep semicore [0, {int(_split.b_split)}))"
+            )
+            params = dict(params, nval=new_nval)
+            cur_nval = new_nval
+            cur_b_start = int(_split.b_split)
+
+    # Tier 2: downfolded bundles with tight BSE fine window (n_val < cur_nval)
+    if bool(is_downfolded) and cur_nval > int(n_val):
+        _sub = find_gapped_lower_manifold_split(
+            _energies,
+            requested_b_min=req_b_min,
+            nelec=nelec,
+            occs=occs,
+            min_gap_ev=DOWNFOLD_LOWER_MANIFOLD_MIN_GAP_EV,
+        )
+        if _sub.isolated and int(_sub.b_split) > cur_b_start:
+            new_nval = nelec - int(_sub.b_split)
+            log_fn(
+                f"  [kgrid_fine] downfolded bundle: tightening coarse valence fit "
+                f"window above verified {_sub.global_gap_ev:.2f} eV multiplet-clean "
+                f"global sub-gap: nval {cur_nval} -> {new_nval} "
+                f"(fitting valence [{int(_sub.b_split)}, {nelec}), "
+                f"BSE fine window needs {int(n_val)}v)"
+            )
+            params = dict(params, nval=new_nval)
+        elif cur_nval > 2 * int(n_val):
+            log_fn(
+                f"  [kgrid_fine] downfolded bundle: retaining nval={cur_nval} "
+                f"(BSE fine window needs {int(n_val)}v) — no verified >= "
+                f"{DOWNFOLD_LOWER_MANIFOLD_MIN_GAP_EV:.1f} eV multiplet-clean global "
+                f"sub-gap inside [{cur_b_start}, {req_b_min}]"
+            )
+    return params
+
+
 def _interpolate_bse_data_to_grid(
     data: dict,
     fine_grid: tuple[int, int, int],
@@ -2697,33 +2800,24 @@ def _interpolate_bse_data_to_grid(
     else:
         wfn_sym = ht.setup_wfn_and_sym(_parse_wfn_path(input_file), mesh_xy=mesh_xy)
     resolve_band_request(params, wfn_sym[0], log_fn)
-    # Isolate the upper valence manifold above any verified >= 2 eV deep semicore
-    # gap when running diagonal-QP / DFT fine-grid interpolation (qp_rotations
-    # retains the full QP block).  Avoids fitting deep semicore states that the
-    # BSE window never uses — especially critical on downfolded bundles whose
-    # ISDF centroids target only the BSE window.
-    _wfn_nelec = getattr(wfn_sym[0], "nelec", None)
-    if (qp_rotations_file is None
-            and _wfn_nelec is not None
-            and int(params["nval"]) == int(_wfn_nelec)
-            and int(n_val) < int(_wfn_nelec)
-            and getattr(wfn_sym[0], "energies", None) is not None):
-        from isdf.galerkin import find_gapped_lower_manifold_split
-        _split = find_gapped_lower_manifold_split(
-            wfn_sym[0].energies,
-            requested_b_min=int(_wfn_nelec) - int(n_val),
-            nelec=int(_wfn_nelec),
-            occs=getattr(wfn_sym[0], "occs", None),
-        )
-        if _split.isolated and int(_split.b_split) > 0:
-            _new_nval = int(_wfn_nelec) - int(_split.b_split)
-            log_fn(
-                f"  [kgrid_fine] isolating upper valence manifold above verified "
-                f"{_split.global_gap_ev:.2f} eV semicore gap: "
-                f"nval {int(params['nval'])} -> {_new_nval} "
-                f"(omitting deep semicore [0, {int(_split.b_split)}))"
-            )
-            params = dict(params, nval=_new_nval)
+    from file_io.restart_bundle import read_downfold_provenance
+    _is_downfolded = (
+        restart_file is not None
+        and os.path.isfile(os.fspath(restart_file))
+        and read_downfold_provenance(restart_file) is not None
+    )
+    # Isolate the upper valence manifold above verified multiplet-clean global gaps
+    # (deep semicore >= 3.0 eV always; downfolded sub-manifold >= 0.5 eV when
+    # tight BSE fine windows sit far above deeper valence manifolds).
+    params = _resolve_coarse_valence_window(
+        params,
+        wfn=wfn_sym[0],
+        n_val=int(n_val),
+        qp_rotations_file=qp_rotations_file,
+        is_downfolded=bool(_is_downfolded),
+        htransform_a_band=htransform_a_band,
+        log_fn=log_fn,
+    )
     fine_shift = tuple(float(x) for x in fine_shift)
     nc_coarse = coarse_conduction_count(params, n_cond, log_fn=log_fn)
     n_extra_guard = 0
@@ -2754,12 +2848,6 @@ def _interpolate_bse_data_to_grid(
     # with an index error that names neither the downfold nor the basis.
     # Same defect class as PIPELINE_HEALTH row 4, which closed this for
     # exciton_bands and never reached the ``kgrid_fine`` path.
-    from file_io.restart_bundle import read_downfold_provenance
-    _is_downfolded = (
-        restart_file is not None
-        and os.path.isfile(os.fspath(restart_file))
-        and read_downfold_provenance(restart_file) is not None
-    )
     from .exciton_bands import resolve_isdf_basis
     centroids_path, keep_idx = resolve_isdf_basis(
         restart_file, params, input_file, n_rmu_bundle=n_rmu, log=log_fn,
@@ -2840,7 +2928,8 @@ def _interpolate_bse_data_to_grid(
         a_band_index=htransform_a_band,
         batch_size=int(params.get("wfn_fi_q_chunk", 0)),
         htransform_quality_record_fn=htransform_quality_record_fn,
-        return_coeffs=velocity is not None, n_mu_out=n_rmu_pad)
+        return_coeffs=velocity is not None, n_mu_out=n_rmu_pad,
+        need_x=False)
     dipoles = None
     if velocity is not None:
         from common.collectives import gather_to_host
@@ -2854,7 +2943,8 @@ def _interpolate_bse_data_to_grid(
                 band_window_fi=(b_min, b_max), mesh_xy=mesh_xy, log_fn=log_fn,
                 a_band_index=htransform_a_band,
                 batch_size=int(params.get("wfn_fi_q_chunk", 0)),
-                return_coeffs=True, n_mu_out=n_rmu_pad)
+                return_coeffs=True, n_mu_out=n_rmu_pad,
+                need_x=False)
         dipoles = densified_dipoles(
             velocity, sym=sym, basis=basis, fine=bundle,
             fh_energies=np.asarray(gather_to_host(enk_sigma)).T,

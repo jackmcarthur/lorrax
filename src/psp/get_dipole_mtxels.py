@@ -381,7 +381,8 @@ def _q0_dipole_ops(geom, *, wfn, vnl_setup, hubbard_setup, skip_vnl: bool,
 
 
 def _run_q0_dipole_sweep(psi_G, *, ops_spec, geom, sym, gtab_file, wfn,
-                         k_spec="ibz", star=None):
+                         k_spec="ibz", star=None, nb_rows: int | None = None,
+                         donate_psi: bool = False):
     """Run ``sweep_matrix_elements`` once on the star wedge and return ``(H_v, [H_p])`` unfolded."""
     mode, ops = ops_spec
     if star is None and getattr(sym, "parent_k_domain", "ibz") != "full_bz":
@@ -391,7 +392,9 @@ def _run_q0_dipole_sweep(psi_G, *, ops_spec, geom, sym, gtab_file, wfn,
         psi_G, operator=ops, geom=geom,
         gvecs=gtab_file.gvecs, gmask=gtab_file.mask,
         box_index=wfn.box_index(k=k_spec),
-        kvecs=np.asarray(gtab_file.kvecs))
+        kvecs=np.asarray(gtab_file.kvecs),
+        nb_rows=nb_rows,
+        donate_psi=donate_psi)
 
     def _unfold(x):
         return (x if star is None else unfold_vector(
@@ -421,15 +424,17 @@ def should_stream_dipole_k(
     *,
     want_kinetic: bool = False,
     threshold: float = 0.25,
+    nb_rows: int | None = None,
 ) -> bool:
     """True when holding full-IBZ ``psi_G`` + full-BZ ``H_v`` exceeds ``0.25 * budget``."""
     nk_i = int(nk_ibz)
     if nk_i <= 1 or float(budget_bytes) <= 0.0:
         return False
     P_ = max(1, int(n_ranks))
+    nr = int(nb) if nb_rows is None else int(nb_rows)
     psi_bytes = float(nk_i) * float(nb) * float(ns) * float(ngkmax) * 16.0 / P_
     hv_mult = 2.0 if want_kinetic else 1.0
-    hv_bytes = hv_mult * float(nk_full) * 3.0 * float(nb) * float(nb) * 16.0 / P_
+    hv_bytes = hv_mult * float(nk_full) * 3.0 * float(nr) * float(nb) * 16.0 / P_
     return (psi_bytes + hv_bytes) > (float(threshold) * float(budget_bytes))
 
 
@@ -443,12 +448,14 @@ def dipole_ibz_k_tile(
     *,
     max_star_size: int = 1,
     peak_cap_bytes: int = _DIPOLE_STREAM_PEAK_CAP_BYTES,
+    nb_rows: int | None = None,
 ) -> int:
     """IBZ k-points per streamed dipole tile, keeping per-GPU peak ``<= min(16 GiB, 0.25 * budget)``."""
     nk_i = max(1, int(nk_ibz))
     P_ = max(1, int(n_ranks))
+    nr = int(nb) if nb_rows is None else int(nb_rows)
     psi_per_k = float(nb) * float(ns) * float(ngkmax) * 16.0 / P_
-    hv_per_k = 3.0 * float(nb) * float(nb) * 16.0 / P_
+    hv_per_k = 3.0 * float(nr) * float(nb) * 16.0 / P_
     per_ibz_k = psi_per_k + (1.0 + float(max(1, int(max_star_size)))) * hv_per_k
     cap = float(peak_cap_bytes)
     if float(budget_bytes) > 0.0:
@@ -540,7 +547,8 @@ def stream_q0_dipole_to_h5(
             budget_bytes = float(device_budget_bytes())
         k_tile = dipole_ibz_k_tile(
             n_wedge, nb, int(meta.nspinor), int(wfn.ngkmax),
-            int(mesh.size), float(budget_bytes), max_star_size=max_star)
+            int(mesh.size), float(budget_bytes), max_star_size=max_star,
+            nb_rows=nb_rows)
     k_tile = max(1, min(int(k_tile), max(1, n_wedge)))
     log.debug(
         f"  [dipole star-wedge k-stream] streaming {n_wedge} star-wedge k-points "
@@ -578,7 +586,9 @@ def stream_q0_dipole_to_h5(
                     gvecs=gtab_file.gvecs[g_sel],
                     gmask=gtab_file.mask[g_sel],
                     box_index=wfn.box_index(k=k_spec),
-                    kvecs=kvecs_all[g_sel])[0]
+                    kvecs=kvecs_all[g_sel],
+                    nb_rows=nb_rows,
+                    donate_psi=True)[0]
                 del psi_tile
                 if star is not None:
                     full_rows, unfolded = unfold_ibz_k_slice_polar_matrix(
@@ -1177,14 +1187,23 @@ def _complete_parallel_transport(args, pt_path, **kwargs):
     return final
 
 
-def _parallel_transport_outer_bands(args, wfn, head_nbands, parser):
+def _parallel_transport_outer_bands(
+    args, wfn, head_nbands, parser,
+    *,
+    protected_nbands: int | None = None,
+    cap_to_protected: bool | None = None,
+):
     """``(sweep extent, head extent)``: the outer set when links are written.
 
     A defaulted artifact (``args.parallel_transport_defaulted``) is dropped
     here when the k grid has no link stencil on some axis
-    (``common.parallel_transport.undersampled_link_axes``).  Its outer set
-    defaults to ``min(WFN bands, ceil(1.25 x head))``: a buffer that holds the
-    outer edge's link collapse (Fe 4^3: head 35, outer 44).
+    (``common.parallel_transport.undersampled_link_axes``).  On small decks its
+    outer set defaults to ``min(WFN bands, ceil(1.25 x head))``: a buffer that
+    holds the outer edge's link collapse (Fe 4^3: head 35, outer 44).  When the
+    default artifact would force a monolithic bulk load of a large sum-band
+    window (``cap_to_protected`` and ``head_nbands > protected_nbands``), its
+    default band set is capped to ``protected_nbands`` (e.g. ``nelec + ncond``)
+    so ``pt_capped = True`` and ``dipole.h5`` continues to k-stream within HBM.
 
     The head is the deck's band set (``head_nbands``); the links run on an
     outer set above it (``--parallel-transport-bands``, default every WFN
@@ -1214,7 +1233,25 @@ def _parallel_transport_outer_bands(args, wfn, head_nbands, parser):
         args.parallel_transport_head_bands = int(head_nbands)
         return int(head_nbands), int(head_nbands)
     req = int(getattr(args, "parallel_transport_bands", 0))
-    outer = req or min(int(wfn.nbands), -(-5 * int(head_nbands) // 4))
+    eff_protected = protected_nbands
+    dip_rows_req = int(getattr(args, "dipole_band_rows", 0))
+    if 0 < dip_rows_req < int(head_nbands):
+        eff_protected = (dip_rows_req if eff_protected is None
+                         else min(int(eff_protected), dip_rows_req))
+    do_cap = ((eff_protected is not None) if cap_to_protected is None
+              else bool(cap_to_protected))
+    if (req == 0
+            and getattr(args, "parallel_transport_defaulted", False)
+            and do_cap
+            and eff_protected is not None
+            and int(head_nbands) > int(eff_protected) >= 1):
+        outer = min(int(wfn.nbands), max(int(eff_protected), 1))
+        log.info(
+            f"  Berry curvature (default): capping parallel_transport bands to "
+            f"protected window [1, {outer}] (of {int(head_nbands)} dipole bands) "
+            "so q=0 dipole streams within device HBM.")
+    else:
+        outer = req or min(int(wfn.nbands), -(-5 * int(head_nbands) // 4))
     if not 1 <= outer <= int(wfn.nbands):
         parser.error(
             f"--parallel-transport-bands={outer} must lie in "
@@ -1238,6 +1275,34 @@ def _resolve_dipole_nb_written(wfn, *, ncond, nband) -> int:
     return min(
         int(wfn.nbands),
         max(int(wfn.nelec) + int(ncond), int(nband)),
+    )
+
+
+def _should_cap_default_pt(
+    args, *, params, wfn, sym, head_nbands: int, bispinor: bool, mesh,
+) -> bool:
+    """Return True when default PT should be capped to the protected window."""
+    deck_mem_gb = float((params or {}).get("memory_per_device_gb") or 0.0)
+    if deck_mem_gb > 0.0:
+        try:
+            from common.gpu_utils import resolve_device_budget_gb
+            resolve_device_budget_gb(deck_mem_gb)
+        except Exception:  # noqa: BLE001
+            pass
+    from common.gpu_utils import device_budget_bytes
+    budget_est = float(device_budget_bytes())
+    _, star_est, wl_est = _dipole_wedge_spec(wfn, sym)
+    nw_est = int(wl_est.size) if star_est is not None else int(sym.nk_tot)
+    ns_est = 4 if bispinor else int(wfn.nspinor)
+    P_est = max(1, int(mesh.size))
+    outer_default = min(int(wfn.nbands), -(-5 * int(head_nbands) // 4))
+    psi_est = (float(nw_est) * float(outer_default) * float(ns_est)
+               * float(wfn.ngkmax) * 16.0 / P_est)
+    hv_est = (2.0 * float(sym.nk_tot) * 3.0 * float(outer_default)
+              * float(outer_default) * 16.0 / P_est)
+    return bool(
+        (budget_est > 0.0 and (psi_est + hv_est) > 0.25 * budget_est)
+        or (0 < int(args.dipole_band_rows) < int(head_nbands))
     )
 
 
@@ -1739,7 +1804,8 @@ def _run_analytic_q0_stage(
                   and should_stream_dipole_k(
                       n_wedge, nk, head_nbands, int(meta.nspinor),
                       int(wfn.ngkmax), int(mesh.size),
-                      dip_budget, want_kinetic=False))
+                      dip_budget, want_kinetic=False,
+                      nb_rows=dipole_nb_rows))
     pt_path = None
     pt_velocity = None
     pt_collapsed_pos = None
@@ -1762,16 +1828,19 @@ def _run_analytic_q0_stage(
                              ngkmax=int(psi_G.shape[3]), nb=nb,
                              ns=int(psi_G.shape[2]), nk=n_wedge,
                              cell_volume=float(wfn.cell_volume))
+        want_pt_here = (args.parallel_transport_out is not None
+                        and not pt_capped)
         ops = _q0_dipole_ops(
             geom, wfn=wfn, vnl_setup=vnl_setup,
             hubbard_setup=hubbard_setup, skip_vnl=args.skip_vnl,
-            want_kinetic=(args.parallel_transport_out is not None
-                          and not pt_capped))
+            want_kinetic=want_pt_here)
         with timing.section("dipole_sweep") as sweep:
             H_v, *H_p = _run_q0_dipole_sweep(
                 psi_G, ops_spec=ops, geom=geom, sym=sym,
                 gtab_file=gtab_wedge, wfn=wfn,
-                k_spec=k_spec_wedge, star=star)
+                k_spec=k_spec_wedge, star=star,
+                nb_rows=(None if want_pt_here else dipole_nb_rows),
+                donate_psi=(not want_pt_here))
             sweep.watch(H_v)
         if args.parallel_transport_out is not None and not pt_capped:
             pt_path, pt_collapsed_pos = _publish_dft_velocity(
@@ -2037,7 +2106,12 @@ def main(argv=None):
 		# ψ is NOT loaded here — see the k sweep below.
 		nband_eff, head_nbands = _parallel_transport_outer_bands(
 			args, wfn, _resolve_dipole_nb_written(wfn, ncond=ncond, nband=nband),
-			parser)
+			parser,
+			protected_nbands=min(int(wfn.nbands), max(int(wfn.nelec) + int(ncond), 1)),
+			cap_to_protected=_should_cap_default_pt(
+				args, params=params, wfn=wfn, sym=sym,
+				head_nbands=_resolve_dipole_nb_written(wfn, ncond=ncond, nband=nband),
+				bispinor=bispinor, mesh=RUNTIME.mesh))
 		pt_sweep_bands = int(getattr(args, "parallel_transport_sweep_bands", nband_eff))
 		pt_head_bands = int(getattr(args, "parallel_transport_head_bands", head_nbands))
 		dipole_nb_rows = (int(head_nbands) if int(args.dipole_band_rows) == 0

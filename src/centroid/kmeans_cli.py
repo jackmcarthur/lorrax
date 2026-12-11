@@ -934,9 +934,6 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
         raise ValueError(
             f"requested {N_c} centroids but the FFT grid contains only "
             f"{n_rtot} distinct points; request fewer centroids or a finer FFT grid")
-    init_method, init_msg = _decide_init_method(N_c, n_rtot)
-    if init_msg is not None:
-        log.debug(init_msg)
     dense_warn = _warn_dense_grid_regime(M_cand, N_c, n_rtot)
     if dense_warn is not None:
         log.warning(
@@ -985,6 +982,9 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             f"Capping k-means initialization from {kmeans_target} to "
             f"{n_rtot} logical FFT-grid points")
         kmeans_target = n_rtot
+    init_method, init_msg = _decide_init_method(kmeans_target, n_rtot)
+    if init_msg is not None:
+        log.debug(init_msg)
 
     # A set keeps a memory of its k-means seed through the refinement
     # (orbits are never created or merged).  Seeds are placed lazily one by

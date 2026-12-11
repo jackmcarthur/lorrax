@@ -287,20 +287,46 @@ class StaticGaugeHallTransaction:
 
 
 def _pad_head_band_manifold(v, e, f, surface, *, mesh: Mesh, width: int | None = None,
-                            place_tables: bool = False):
-    """Zero-pad a logical head manifold to ``width`` (or mesh-divisible carrier) and place ``v``."""
-    nb = int(v.shape[-1])
+                            place_tables: bool = False,
+                            pad_v_to_width: bool = True):
+    """Zero-pad a logical head manifold to ``width`` (or mesh-divisible carrier) and place ``v``.
+
+    Supports both square ``(n_v, nk, nb, nb)`` and rectangular ``(n_v, nk, nr, nb)``
+    with ``nr < nb``: rectangular inputs pad axis 2 only to a ``px``-divisible row
+    carrier (never expanding rows to ``width``) while columns and 1-D band tables
+    pad to ``width`` (or, when ``pad_v_to_width=False``, ``v`` stays at its own
+    minimal ``(px, py)``-aligned carrier and only ``e, f, surface`` pad to ``width``).
+    """
+    nr, nc = int(v.shape[-2]), int(v.shape[-1])
+    if nr > nc:
+        raise ValueError(
+            f"_pad_head_band_manifold: velocity rows {nr} exceed columns {nc}")
+    from runtime.padding import padded_axis
     if width is None:
-        from runtime.padding import padded_axis
         width = padded_axis(
-            nb, mesh, name="QSGW head band carrier",
+            nc, mesh, name="QSGW head band carrier",
             specs=((P(None, None, "x", None), 2),
                    (P(None, None, None, "y"), 3))).carrier
-    elif int(width) < nb:
-        raise ValueError(f"_pad_head_band_manifold: width={width} < v extent {nb}")
-    pad = int(width) - nb
-    if pad:
-        v = jnp.pad(v, ((0, 0), (0, 0), (0, pad), (0, pad)))
+    elif int(width) < nc:
+        raise ValueError(f"_pad_head_band_manifold: width={width} < v extent {nc}")
+    if pad_v_to_width:
+        pad_c = int(width) - nc
+        if nr == nc:
+            pad_r = pad_c
+        else:
+            ax_x, _ = _mesh_xy(mesh)
+            px = int(mesh.shape[ax_x])
+            nr_carrier = padded_axis(nr, px, name="QSGW head row carrier").carrier
+            pad_r = int(nr_carrier) - nr
+    else:
+        ax_x, ax_y = _mesh_xy(mesh)
+        px, py = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
+        nr_carrier = padded_axis(nr, px, name="QSGW head row carrier").carrier
+        nc_carrier = padded_axis(nc, py, name="QSGW head col carrier").carrier
+        pad_r = int(nr_carrier) - nr
+        pad_c = int(nc_carrier) - nc
+    if pad_r or pad_c:
+        v = jnp.pad(v, ((0, 0), (0, 0), (0, pad_r), (0, pad_c)))
     v = device_put_process_local(v, NamedSharding(mesh, P(None, None, "x", "y")))
     e, f, surface = (
         (_host_or_device(a).pad(a, ((0, 0), (0, int(width) - int(a.shape[-1]))))
@@ -912,7 +938,7 @@ def load_dft_dipole_head(input_dir, *, mesh: Mesh, wfn, meta, config):
     return DftVelocityHeadData(
         velocity_dft_cart=read_authenticated_dipole_velocity(
             os.path.join(input_dir, "dipole.h5"), wfn=wfn, meta=meta,
-            config=config, mesh=mesh),
+            config=config, mesh=mesh, require_square=True),
         nb_logical=nb,
         reciprocal_lattice_cart=np.asarray(wfn.bvec) * float(wfn.blat),
     )
@@ -1878,6 +1904,40 @@ def _v_window_pair_slicer_krows(mesh: Mesh, x0: int, x_len: int, x_pad: int,
     return _slice
 
 
+@lru_cache(maxsize=64)
+def _v_window_hermitian_pair_slicer(mesh: Mesh, x0: int, x_len: int, x_pad: int,
+                                    y0: int, y_len: int, y_pad: int):
+    """Cached 2-D slice+pad of ``(v[x, y], conj(v[x, y]))`` for rectangular Hermitian ``v``."""
+    out_sh = NamedSharding(mesh, P(None, None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=(out_sh, out_sh))
+    def _slice(v):
+        v_ou = jax.lax.slice_in_dim(
+            jax.lax.slice_in_dim(v, x0, x0 + x_len, axis=2), y0, y0 + y_len, axis=3)
+        if x_pad > x_len or y_pad > y_len:
+            v_ou = jnp.pad(v_ou, ((0, 0), (0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
+        return v_ou, jnp.conj(v_ou)
+
+    return _slice
+
+
+@lru_cache(maxsize=64)
+def _v_window_hermitian_pair_slicer_krows(mesh: Mesh, x0: int, x_len: int, x_pad: int,
+                                          y0: int, y_len: int, y_pad: int):
+    """Fused k-row gather + 2-D slice+pad of ``(v[:, r, x, y], conj(v[:, r, x, y]))``."""
+    out_sh = NamedSharding(mesh, P(None, None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=(out_sh, out_sh))
+    def _slice(v, r):
+        v_ou = jnp.take(jax.lax.slice_in_dim(
+            jax.lax.slice_in_dim(v, x0, x0 + x_len, axis=2), y0, y0 + y_len, axis=3), r, axis=1)
+        if x_pad > x_len or y_pad > y_len:
+            v_ou = jnp.pad(v_ou, ((0, 0), (0, 0), (0, x_pad - x_len), (0, y_pad - y_len)))
+        return v_ou, jnp.conj(v_ou)
+
+    return _slice
+
+
 #: Canonical frequency carrier covering n_omega = 1, 16, 24, 40, 41, 48 in ONE compile.
 _HEAD_OMEGA_CARRIER = 48
 
@@ -2678,12 +2738,15 @@ def head_wings_sharded(
     body_bra_wfns=None,
     body_ket_wfns=None,
     pair_split: "MetalPairSplit | None" = None,
+    nb_rows_logical: int | None = None,
 ):
     """Contract energy-scaled velocity jets with centroid vertices on canonical faces or parents.
 
     A metal (``surface_weight_kn``) passes the :class:`MetalPairSplit` its
     S and D kernels use; the wings split its pairs the same way
-    (:func:`_head_wing_kernel_face`).
+    (:func:`_head_wing_kernel_face`).  Rectangular Hermitian ``velocity_cart``
+    of shape ``(3, nk, row_carrier, col_carrier)`` is supported whenever every
+    occupied / partially-occupied state lies strictly inside ``[0, nb_rows_logical)``.
     """
     if getattr(wfns, "layout", None) not in ("face", "axis"):
         raise ValueError("head_wings_sharded requires a canonical face or axis layout")
@@ -2708,7 +2771,7 @@ def head_wings_sharded(
         mesh=mesh, nb_logical=nb_logical, nk_tot=nk_tot, nspin=nspin,
         nspinor=nspinor, eta_ry=eta_ry, surface_weight_kn=surface_weight_kn,
         body_bra_wfns=body_bra_wfns, body_ket_wfns=body_ket_wfns,
-        metal_split=split)
+        metal_split=split, nb_rows_logical=nb_rows_logical)
 
 
 def _head_wings_sharded_face(
@@ -2728,6 +2791,7 @@ def _head_wings_sharded_face(
     body_bra_wfns=None,
     body_ket_wfns=None,
     metal_split=None,
+    nb_rows_logical: int | None = None,
     _classes=None,
     _transport=None,
     _v_k_rows=None,
@@ -2773,7 +2837,8 @@ def _head_wings_sharded_face(
             v_all, parents, take_host(energies_kn_ry),
             take_host(occupations_kn), omegas_ry, mesh=mesh, nb_logical=nb_logical,
             nk_tot=nk_tot, nspin=nspin, nspinor=nspinor, eta_ry=eta_ry,
-            surface_weight_kn=take_host(surface_weight_kn), _classes=classes,
+            surface_weight_kn=take_host(surface_weight_kn),
+            nb_rows_logical=nb_rows_logical, _classes=classes,
             _transport=(np.asarray(classes.local_perm, dtype=np.int32), mix),
             _v_k_rows=parent_rows,
             metal_split=None if metal_split is None else (
@@ -2834,14 +2899,27 @@ def _head_wings_sharded_face(
         dtype=np.complex128))
     nk_v_eff = int(_v_k_rows.size) if _v_k_rows is not None else int(v.shape[1])
     if (v.ndim != 4 or int(v.shape[0]) not in _HEAD_VERTEX_WIDTHS
-            or v.shape[2] != v.shape[3]):
+            or not (0 < int(v.shape[2]) <= int(v.shape[3]))):
         raise ValueError(
-            "velocity_cart must be (n_vertex,nk,nb,nb) with canonical "
-            f"n_vertex in {_HEAD_VERTEX_WIDTHS}; got {v.shape}.")
-    if e.shape != f.shape or tuple(e.shape) != (nk_v_eff, int(v.shape[2])):
+            "velocity_cart must be (n_vertex,nk,nb_rows,nb) with canonical "
+            f"n_vertex in {_HEAD_VERTEX_WIDTHS} and 0 < nb_rows <= nb; got {v.shape}.")
+    if e.shape != f.shape or tuple(e.shape) != (nk_v_eff, int(v.shape[3])):
         raise ValueError(
             f"energy/occupation shapes {e.shape}/{f.shape} do not match "
-            f"velocity (nk,nb)={(nk_v_eff, int(v.shape[2]))}.")
+            f"velocity (nk,nb)={(nk_v_eff, int(v.shape[3]))}.")
+    is_rect = (int(v.shape[2]) < int(v.shape[3])
+               or (nb_rows_logical is not None and int(nb_rows_logical) < int(nb_logical)))
+    nb_rows_eff = (min(int(nb_logical), int(v.shape[2]))
+                   if nb_rows_logical is None else int(nb_rows_logical))
+    if is_rect:
+        if int(v.shape[0]) != 3:
+            raise ValueError(
+                "rectangular velocity_cart is admitted only for Hermitian "
+                f"width-3 Cartesian velocity; got width {int(v.shape[0])}.")
+        if not (0 < nb_rows_eff <= int(v.shape[2])):
+            raise ValueError(
+                f"need 0 < nb_rows_logical <= stored rows, got "
+                f"{nb_rows_eff}, {int(v.shape[2])}.")
     nk_mun, s_mun, _mu_x, n_mun = wfns.psi_mun.shape
     nk_nmu, n_nmu, s_nmu, _mu_y = wfns.psi_nmu.shape
     if nk_mun != nk_v_eff or nk_nmu != nk_v_eff:
@@ -2857,6 +2935,10 @@ def _head_wings_sharded_face(
     if nb_full < int(v.shape[-1]):
         raise ValueError("centroid wavefunctions do not cover the head manifold")
     include_surface = surface_weight_kn is not None
+    if is_rect and include_surface:
+        raise ValueError(
+            "rectangular velocity_cart is not supported with metallic "
+            "surface_weight_kn/pair_split; build square dipole.h5 for metals.")
     surface = (
         np.asarray(jax.device_get(surface_weight_kn) if isinstance(surface_weight_kn, jax.Array) else surface_weight_kn, dtype=np.float64)
         if include_surface else np.zeros(e.shape, np.float64))
@@ -2864,7 +2946,8 @@ def _head_wings_sharded_face(
         raise ValueError(
             f"surface_weight_kn shape {surface.shape} does not match {e.shape}.")
     v, e, f, surface = _pad_head_band_manifold(
-        v, e, f, surface, mesh=mesh, width=nb_full, place_tables=True)
+        v, e, f, surface, mesh=mesh, width=nb_full, place_tables=True,
+        pad_v_to_width=(not is_rect))
     replicated = NamedSharding(mesh, P())
     split_base = ()
     qv_source = None
@@ -2912,6 +2995,11 @@ def _head_wings_sharded_face(
     same_end = bra_wfns is ket_wfns
     n_occ_hi, n_unocc_lo = _active_occupation_windows(
         f, int(nb_logical), surface if include_surface else None)
+    if is_rect and n_occ_hi > nb_rows_eff:
+        raise ValueError(
+            f"rectangular velocity_cart covers rows [0,{nb_rows_eff}) but "
+            f"occupied/partially-occupied states reach band {n_occ_hi}; "
+            f"regenerate dipole.h5 with --dipole-band-rows >= {n_occ_hi}.")
     ax_x, ax_y = _mesh_xy(mesh)
     p_side = int(mesh.shape[ax_x])
     n_classes = 0 if _classes is None else int(_classes.ops.size)
@@ -2943,16 +3031,21 @@ def _head_wings_sharded_face(
     pref_surface_a = device_put_process_local_cached(np.complex128(pref_surface), replicated)
     eta_a = device_put_process_local_cached(np.float64(eta_ry), replicated)
     mu_loc = -(-mu_tot // p_side)
-    if 2 * n_occ_pad * n_unocc_pad < nb_full * nb_full:
+    if is_rect or (2 * n_occ_pad * n_unocc_pad < nb_full * nb_full):
         # Fuse (occ, unocc) and its partner (unocc, occ) into ONE 2-D ring scan:
         # 1 giant XLA compile instead of 2 and half the ring traffic; mask the
         # Fermi-surface overlap box once on the partner rectangle.
+        # For rectangular Hermitian velocity_cart, v_uo^T = conj(v_ou) directly.
         if _v_k_rows is not None:
             r_dev = device_put_process_local_cached(_v_k_rows, NamedSharding(mesh, P(None)))
-            v_ou, v_uo_t = _v_window_pair_slicer_krows(
+            slicer_k = (_v_window_hermitian_pair_slicer_krows if is_rect
+                        else _v_window_pair_slicer_krows)
+            v_ou, v_uo_t = slicer_k(
                 mesh, 0, n_occ_hi, n_occ_pad, n_unocc_lo, n_unocc_len, n_unocc_pad)(v, r_dev)
         else:
-            v_ou, v_uo_t = _v_window_pair_slicer(
+            slicer = (_v_window_hermitian_pair_slicer if is_rect
+                      else _v_window_pair_slicer)
+            v_ou, v_uo_t = slicer(
                 mesh, 0, n_occ_hi, n_occ_pad, n_unocc_lo, n_unocc_len, n_unocc_pad)(v)
         if include_surface:
             if qv_source is not None:
@@ -4153,6 +4246,7 @@ def head_s_tensor_sharded(
     surface_weight_kn=None,
     pair_split: "MetalPairSplit | None" = None,
     drude_tensor=None,
+    nb_rows_logical: int | None = None,
 ):
     """Build interband plus optional Drude ``S(omega)`` from current velocity.
 
@@ -4161,8 +4255,11 @@ def head_s_tensor_sharded(
 
     The contraction runs over every pair in ``[0, nb_logical)`` and uses
     the signed factor ``f_nk - f_mk``.  There is deliberately no integer
-    occupied-band boundary in this API.  If ``surface_weight_kn`` is supplied,
-    the diagonal-velocity Fermi-surface tensor is added as
+    occupied-band boundary in this API.  Rectangular Hermitian ``velocity_cart``
+    of shape ``(3, nk, row_carrier, col_carrier)`` is supported whenever every
+    occupied / partially-occupied state lies strictly in ``[0, nb_rows_logical)``,
+    using exact Hermiticity ``v_{n,m} = conj(v_{m,n})``.  If ``surface_weight_kn``
+    is supplied, the diagonal-velocity Fermi-surface tensor is added as
     ``D/(omega+i*eta)^2``.  This is the dynamic q->0 intraband limit; the
     strictly static metallic limit has a different order of limits.
 
@@ -4190,21 +4287,39 @@ def head_s_tensor_sharded(
     n_omega_i = int(omega_np.shape[0])
     if v.ndim != 4 or int(v.shape[0]) not in _HEAD_VERTEX_WIDTHS:
         raise ValueError(
-            "velocity_cart must be (n_vertex,nk,nb,nb) with canonical "
+            "velocity_cart must be (n_vertex,nk,nb_rows,nb) with canonical "
             f"n_vertex in {_HEAD_VERTEX_WIDTHS}; got {v.shape}.")
-    if e.shape != f.shape or tuple(e.shape) != tuple(v.shape[1:3]):
+    if not (0 < int(v.shape[2]) <= int(v.shape[3])):
+        raise ValueError(
+            f"velocity band matrices must satisfy 0 < nb_rows <= nb, got {v.shape}.")
+    if e.shape != f.shape or tuple(e.shape) != (int(v.shape[1]), int(v.shape[3])):
         raise ValueError(
             f"energy/occupation shapes {e.shape}/{f.shape} do not match "
-            f"velocity (nk,nb)={v.shape[1:3]}."
+            f"velocity (nk,nb)={(int(v.shape[1]), int(v.shape[3]))}."
         )
-    if v.shape[2] != v.shape[3]:
-        raise ValueError("velocity band matrices must be square.")
-    if not (0 < int(nb_logical) <= int(v.shape[2])):
+    if not (0 < int(nb_logical) <= int(v.shape[3])):
         raise ValueError(
             f"need 0 < nb_logical <= stored nb, got "
-            f"{nb_logical}, {v.shape[2]}."
+            f"{nb_logical}, {v.shape[3]}."
         )
+    is_rect = (int(v.shape[2]) < int(v.shape[3])
+               or (nb_rows_logical is not None and int(nb_rows_logical) < int(nb_logical)))
+    nb_rows_eff = (min(int(nb_logical), int(v.shape[2]))
+                   if nb_rows_logical is None else int(nb_rows_logical))
+    if is_rect:
+        if int(v.shape[0]) != 3:
+            raise ValueError(
+                "rectangular velocity_cart is admitted only for Hermitian "
+                f"width-3 Cartesian velocity; got width {int(v.shape[0])}.")
+        if not (0 < nb_rows_eff <= int(v.shape[2])):
+            raise ValueError(
+                f"need 0 < nb_rows_logical <= stored rows, got "
+                f"{nb_rows_eff}, {int(v.shape[2])}.")
     include_surface = surface_weight_kn is not None
+    if is_rect and include_surface:
+        raise ValueError(
+            "rectangular velocity_cart is not supported with metallic "
+            "surface_weight_kn/Drude terms; build square dipole.h5 for metals.")
     surface = (
         np.asarray(jax.device_get(surface_weight_kn) if isinstance(surface_weight_kn, jax.Array) else surface_weight_kn, dtype=np.float64)
         if include_surface else np.zeros_like(e))
@@ -4223,9 +4338,14 @@ def head_s_tensor_sharded(
     replicated = NamedSharding(mesh, P())
     n_occ_hi, n_unocc_lo = _active_occupation_windows(
         f, int(nb_logical), surface if include_surface else None)
+    if is_rect and n_occ_hi > nb_rows_eff:
+        raise ValueError(
+            f"rectangular velocity_cart covers rows [0,{nb_rows_eff}) but "
+            f"occupied/partially-occupied states reach band {n_occ_hi}; "
+            f"regenerate dipole.h5 with --dipole-band-rows >= {n_occ_hi}.")
     ax_x, ax_y = _mesh_xy(mesh)
     px, py = int(mesh.shape[ax_x]), int(mesh.shape[ax_y])
-    nb_full_s = int(v.shape[2])
+    nb_full_s = int(v.shape[3])
     w_cap = _head_omega_carrier(n_omega_i)
     omega_pad_np = (omega_np if n_omega_i == w_cap
                     else np.pad(omega_np, (0, w_cap - n_omega_i), constant_values=1.0j))
@@ -4241,7 +4361,7 @@ def head_s_tensor_sharded(
         n_occ_pad_x = padded_axis(n_occ_hi, px, name="head S occ x").carrier
         n_unocc_len = int(nb_logical) - n_unocc_lo
         n_unocc_pad_y = padded_axis(n_unocc_len, py, name="head S unocc y").carrier
-        if 2 * n_occ_pad_x * n_unocc_pad_y < nb_full_s * nb_full_s:
+        if is_rect or (2 * n_occ_pad_x * n_unocc_pad_y < nb_full_s * nb_full_s):
             def _slice_pad_host(arr, axis, st, ln, pd, spec):
                 sl = np.take(arr, np.arange(st, st + ln), axis=axis)
                 if pd > ln:
@@ -4250,7 +4370,9 @@ def head_s_tensor_sharded(
                     sl = np.pad(sl, pads)
                 return device_put_process_local(np.ascontiguousarray(sl), NamedSharding(mesh, spec))
 
-            v_ou, v_uo_t = _v_window_pair_slicer(
+            slicer = (_v_window_hermitian_pair_slicer if is_rect
+                      else _v_window_pair_slicer)
+            v_ou, v_uo_t = slicer(
                 mesh, 0, n_occ_hi, n_occ_pad_x, n_unocc_lo, n_unocc_len, n_unocc_pad_y)(v)
             e_x = _slice_pad_host(e, 1, 0, n_occ_hi, n_occ_pad_x, P(None, "x"))
             e_y = _slice_pad_host(e, 1, n_unocc_lo, n_unocc_len, n_unocc_pad_y, P(None, "y"))
@@ -5933,22 +6055,51 @@ def head_dipole_operator_stamps(config, *, wfn, meta, fallback_dir) -> dict:
             caller="dft head dipole velocity"))
 
 
+@lru_cache(maxsize=16)
+def _unfold_dipole_parent_tiles_kernel(mesh: Mesh):
+    """Unfold 2D-sharded parent velocity ``(3, n_parent, r, c) -> (3, nk, r, c)`` on device.
+
+    Runs one k-point per ``lax.fori_loop`` step into a preallocated output tile
+    so neither host RAM nor PJRT pinned staging allocates a multi-GB full-BZ copy.
+    """
+    def _local(p_loc, irr_loc, anti_loc, rot_loc):
+        r_loc, c_loc = int(p_loc.shape[2]), int(p_loc.shape[3])
+        nk_loc = int(irr_loc.shape[0])
+        init = jnp.zeros((3, nk_loc, r_loc, c_loc), dtype=p_loc.dtype)
+
+        def _step(k, acc):
+            pk = p_loc[:, irr_loc[k]]
+            pk = jnp.where(anti_loc[k], jnp.conj(pk), pk)
+            vk = jnp.einsum("ab,bmc->amc", rot_loc[k].astype(pk.real.dtype), pk)
+            return jax.lax.dynamic_update_slice_in_dim(acc, vk[:, None], k, axis=1)
+
+        return jax.lax.fori_loop(0, nk_loc, _step, init)
+
+    return jax.jit(shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(P(None, None, "x", "y"), P(), P(), P()),
+        out_specs=P(None, None, "x", "y"),
+        check_vma=False,
+    ))
+
+
 def read_authenticated_dipole_velocity(
     dipole_path, *, wfn, meta, config, mesh: Mesh, wfn_fingerprint_binding=None,
+    require_square: bool = False,
 ):
     """Read file-wedge velocities and restore their polar time-odd full-k action.
 
-    Returns ``(3, nk, S, S)`` at ``P(None, None, 'x', 'y')`` on the head
-    carrier ``S = head_storage_extent(mesh, nb)``, zero past ``nb``: the
-    array ``_pad_head_band_manifold`` placed from the whole host table.  Each
-    process unfolds the parent rows one bounded block of full-BZ k at a
-    time and keeps only its own band tile, so no ``(3, nk, nb, nb)`` table
-    (48 nk nb^2 B: 13 GB at Fe 20^3 with 184 bands) is on any host.
+    Returns ``(3, nk, row_carrier, S)`` at ``P(None, None, 'x', 'y')`` on the head
+    carrier ``S = head_storage_extent(mesh, nb)``, zero past valid band extents
+    (``row_carrier == S`` for square ``dipole.h5``; minimal ``px``-aligned carrier
+    for rectangular ``dipole.h5``).  The polar time-odd star unfold runs on device
+    per band tile with zero host round-trip and zero raw ``jax.device_put`` calls.
 
     COLLECTIVE over ``mesh``: the parent rows are read through SlabIO, each
     rank its band tile (``file_io.restart_bundle.read_dipole_parent_window``).
     """
-    from symmetry_maps import unfold_file_wedge_polar_matrix
+    from symmetry_maps import star_tables_of
 
     # Fail before the host read and every sharded head allocation.  Shape does
     # not identify a velocity artifact: in particular, a two-spinor dipole and
@@ -5957,6 +6108,7 @@ def read_authenticated_dipole_velocity(
     # rather than mirroring its convention here.
     from file_io.restart_bundle import (
         check_dipole_provenance,
+        read_dipole_parent_window,
     )
     if not check_dipole_provenance(
             dipole_path,
@@ -5978,31 +6130,30 @@ def read_authenticated_dipole_velocity(
     nb = b4 - b0
     nk = int(sym.nk_tot)
     carrier = head_storage_extent(mesh, nb)
-    from file_io.restart_bundle import read_dipole_parent_window
     parents = read_dipole_parent_window(
         dipole_path, sym.kirr_fullids, b0, b4, nk_full=nk, mesh=mesh,
-        carrier=carrier)
-    # Each device already holds only its (1/P) band tile (3, n_parent, r_loc, c_loc)
-    # zero-padded past nb; unfold each local tile through the single symmetry owner
-    # without ever gathering full (nb, nb) matrices on any rank.
-    sharding = NamedSharding(mesh, P(None, None, "x", "y"))
-    tiles = {shard.device: np.moveaxis(np.asarray(shard.data), 1, 0)
-             for shard in parents.addressable_shards}
+        carrier=carrier, require_square=require_square)
+    irr, sidx, nss = star_tables_of(sym)
+    irr_np = np.asarray(irr, dtype=np.int32)
+    sidx_np = np.asarray(sidx, dtype=np.int32)
+    anti_np = np.asarray(sidx_np >= int(nss), dtype=bool)
+    rot_np = np.asarray(
+        sym.cartesian_action(sidx_np, axial=False, time_odd=True),
+        dtype=np.float64)
+    if (int(parents.shape[1]) == nk
+            and np.array_equal(irr_np, np.arange(nk, dtype=np.int32))
+            and not np.any(anti_np)
+            and np.allclose(rot_np, np.eye(3, dtype=np.float64)[None], rtol=0.0, atol=1.0e-15)):
+        return parents
+    rep = NamedSharding(mesh, P())
+    out = _unfold_dipole_parent_tiles_kernel(mesh)(
+        parents,
+        device_put_process_local(irr_np, rep),
+        device_put_process_local(anti_np, rep),
+        device_put_process_local(rot_np, rep),
+    )
     del parents
-    local_arrays = []
-    for dev in mesh.local_devices:
-        p_tile = tiles.pop(dev)                         # (n_parent, 3, r_loc, c_loc)
-        r_loc, c_loc = p_tile.shape[-2], p_tile.shape[-1]
-        step = max(1, (1 << 28) // max(1, 48 * r_loc * c_loc))
-        out = np.empty((3, nk, r_loc, c_loc), dtype=np.complex128)
-        for k0 in range(0, nk, step):
-            k1 = min(nk, k0 + step)
-            block = unfold_file_wedge_polar_matrix(sym, p_tile, rows=np.arange(k0, k1))
-            out[:, k0:k1] = np.moveaxis(block, 1, 0)
-        local_arrays.append(jax.device_put(out, dev))
-        del p_tile, out
-    return jax.make_array_from_single_device_arrays(
-        (3, nk, carrier, carrier), sharding, local_arrays)
+    return out
 
 
 #: Conduction bands a dense head sum set must hold above the occupied ones
@@ -6263,6 +6414,10 @@ def build_dft_head_response(
             raise FileNotFoundError(
                 "head_correction=full requires dipole.h5 to build the direct "
                 f"head and wings; missing {dipole_path}.")
+        from file_io.restart_bundle import read_dipole_metadata
+        dip_meta = read_dipole_metadata(dipole_path)
+        stored_rows = int(dip_meta.get("stored_band_rows", dip_meta["stored_bands"]))
+        nb_rows_logical = min(nb_logical, max(0, stored_rows - b0))
         # The one velocity owner at DeltaH = 0 and U = I: v_DFT, no Sigma
         # term (the SC dft_velocity head on the DFT states).  Held on the
         # devices, band-sharded on the head carrier, as the frozen part it is.
@@ -6273,12 +6428,20 @@ def build_dft_head_response(
             occupations, mesh=mesh, nb_logical=nb_logical).dft_cart
     else:
         velocity_cart = parts["velocity_cart"]
+        nb_rows_logical = int(parts.get("nb_rows_logical", min(nb_logical, int(velocity_cart.shape[2]))))
     carrier = head_storage_extent(mesh, nb_logical)
-    if velocity_cart.shape[1:] != (int(meta.nk_tot), carrier, carrier):
+    if nb_rows_logical < nb_logical:
+        from runtime.padding import padded_axis
+        expected_row_carrier = int(padded_axis(
+            nb_rows_logical, int(mesh.shape[_mesh_xy(mesh)[0]]),
+            name="dipole parent band rows").carrier)
+    else:
+        expected_row_carrier = carrier
+    if velocity_cart.shape[1:] != (int(meta.nk_tot), expected_row_carrier, carrier):
         raise ValueError(
             "dipole/chi head manifold mismatch: sliced velocity has "
             f"{velocity_cart.shape}, expected "
-            f"(3,{int(meta.nk_tot)},{carrier},{carrier}) for global "
+            f"(3,{int(meta.nk_tot)},{expected_row_carrier},{carrier}) for global "
             f"bands [{b0},{b4}) on the head carrier.")
 
     def on_carrier(a):
@@ -6296,6 +6459,11 @@ def build_dft_head_response(
     static_chi_fs_swap = static_chi_fs_swap_key = None
     drude_tensor = fermi_surface = pair_split = None
     if occupation_state is not None:
+        if nb_rows_logical < nb_logical:
+            raise ValueError(
+                "metal head requires square dipole velocity covering all "
+                f"{nb_logical} bands (got rectangular {nb_rows_logical}x{nb_logical}); "
+                "regenerate dipole.h5 without --dipole-band-rows.")
         if b0 != 0:
             raise ValueError(
                 "metal head requires a band manifold starting at 0, got "
@@ -6354,6 +6522,7 @@ def build_dft_head_response(
         frozen_parts.clear()
         frozen_parts[parts_key] = dict(
             velocity_cart=velocity_cart,
+            nb_rows_logical=int(nb_rows_logical),
             metal=(surface, drude_tensor, fermi_surface, pair_split,
                    static_kappa2, static_Y_x, static_Z_y, static_chi_fs,
                    static_chi_fs_swap, static_chi_fs_swap_key),
@@ -6365,20 +6534,24 @@ def build_dft_head_response(
         cell_volume=float(meta.cell_volume), nk_tot=int(meta.nk_tot),
         nspin=int(wfn.nspin), nspinor=normalization_nspinor,
         eta_ry=float(config.head.wcoul0_eta), surface_weight_kn=surface_c,
-        pair_split=pair_split, drude_tensor=drude_tensor)
+        pair_split=pair_split, drude_tensor=drude_tensor,
+        nb_rows_logical=nb_rows_logical)
     Y_x, Z_y = head_wings_sharded(
         velocity_cart, wfns, on_carrier(energies), on_carrier(occupations), nodes,
         mesh=mesh, nb_logical=nb_logical, nk_tot=int(meta.nk_tot),
         nspin=int(wfn.nspin), nspinor=normalization_nspinor,
         eta_ry=float(config.head.wcoul0_eta), surface_weight_kn=surface_c,
-        pair_split=pair_split)
+        pair_split=pair_split, nb_rows_logical=nb_rows_logical)
     fold_scale = None
     if sum_set is not None:
         # The sum set's direct head on the same kernel and nodes, normalized
         # by its own N_k; the GW mesh's S stays only as the fold's ratio.
+        from file_io.restart_bundle import read_dipole_metadata
         from gw.head_correction import head_fold_scale
         v_sum, e_sum = sum_set
         nb_sum = int(e_sum.shape[1])
+        sum_meta = read_dipole_metadata(source.velocity_path)
+        sum_rows = min(nb_sum, max(0, int(sum_meta.get("stored_band_rows", sum_meta["stored_bands"])) - b0))
         f_sum = np.zeros_like(e_sum)
         f_sum[:, :max(0, int(meta.nelec) - b0)] = 1.0
         pad = head_storage_extent(mesh, nb_sum) - nb_sum
@@ -6389,7 +6562,8 @@ def build_dft_head_response(
             mesh=mesh, nb_logical=nb_sum,
             cell_volume=float(meta.cell_volume), nk_tot=int(source.nk_sum),
             nspin=int(wfn.nspin), nspinor=normalization_nspinor,
-            eta_ry=float(config.head.wcoul0_eta))
+            eta_ry=float(config.head.wcoul0_eta),
+            nb_rows_logical=sum_rows)
         fold_scale = head_fold_scale(S, S_cell)
     # Hard lifetime boundary: this module previously had zero
     # ``block_until_ready`` calls (unlike ``screening.py``'s per-stage

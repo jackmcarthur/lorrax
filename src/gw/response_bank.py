@@ -5827,7 +5827,8 @@ def compute_photon_bank(wfns, wfns_transverse, meta, config, *, mesh_xy, sym,
                 velocity = read_authenticated_dipole_velocity(
                     os.path.join(config.input_dir, "dipole.h5"), wfn=wfn,
                     meta=meta, config=config, mesh=mesh_xy,
-                    wfn_fingerprint_binding=wfn_fingerprint_binding)
+                    wfn_fingerprint_binding=wfn_fingerprint_binding,
+                    require_square=True)
                 cache["direct_photon_velocity"] = velocity
             if rotation is not None:
                 from .qsgw_head import rotate_velocity_active_to_qp

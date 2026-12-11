@@ -193,14 +193,15 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     assert "host" in w_t12.bottleneck.lower() and "local-batch" not in w_t12.bottleneck.lower()
     assert w_t12.peak_bytes < 63.4e9
 
-    # Aud3 #11: ROCm / CPU Sigma must not include CUDA cuFFTDx scratch.
+    # Aud3 #11 / Wave 25B: ROCm / CPU Sigma must not include CUDA cuFFTDx scratch;
+    # compare at equal budget since ROCm's default fallback is MI250X 48.99 GB.
     d_bigk = Deck(
         nk=3072, n_parent=512, nq=512, ns=1, nb=200, nb_qp=40, ng=10000,
         fft=(32, 32, 32), nmu=4096, kgrid=(16, 16, 12), trs=True, sys_dim=3,
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
     )
-    inv_rocm = stage_prices(d_bigk, 4, mesh_shape=(2, 2), platform="ROCM")
-    inv_cpu = stage_prices(d_bigk, 4, mesh_shape=(2, 2), platform="CPU")
+    inv_rocm = stage_prices(d_bigk, 4, budget=66.35e9, mesh_shape=(2, 2), platform="ROCM")
+    inv_cpu = stage_prices(d_bigk, 4, budget=66.35e9, mesh_shape=(2, 2), platform="CPU")
     assert min(p.bytes() for _, p in inv_rocm["Sigma tau sweep"]) == min(
         p.bytes() for _, p in inv_cpu["Sigma tau sweep"])
 

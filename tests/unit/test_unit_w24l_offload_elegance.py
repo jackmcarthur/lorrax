@@ -87,7 +87,7 @@ def test_w24l_collectives_host_spill_helpers_cpu_and_gpu_mocked(monkeypatch):
     assert np.allclose(np.asarray(jax.device_get(hs_res)), raw, atol=0.0, rtol=0.0)
     assert len(hs_keep.shards) > 0
 
-    # CPU QHostSpill delegates to restore_q_host_spill (not streaming)
+    # CPU QHostSpill delegates to restore_q_host_spill; GPU QHostSpill to streaming
     calls: list[tuple[str, bool]] = []
     orig_restore_q = collectives.restore_q_host_spill
 
@@ -102,9 +102,32 @@ def test_w24l_collectives_host_spill_helpers_cpu_and_gpu_mocked(monkeypatch):
     monkeypatch.setattr(collectives, "restore_q_host_spill", _spy_restore_q)
     monkeypatch.setattr(collectives, "restore_q_host_spill_streaming", _spy_restore_stream)
 
-    out_cpu = collectives.restore_any_host_spill(qs_from_arr_keep, consume=False)
+    is_cpu_host = all(str(getattr(d, "platform", "")).lower() == "cpu" for d in jax.local_devices())
+    out_host = collectives.restore_any_host_spill(qs_from_arr_keep, consume=False)
+    if is_cpu_host:
+        assert calls == [("direct", False)]
+        assert np.allclose(np.asarray(jax.device_get(out_host)), raw, atol=0.0, rtol=0.0)
+    else:
+        assert calls == [("streaming", False)]
+        assert out_host == "GPU_STREAMED_SENTINEL"
+
+    # Explicit CPU-mocked QHostSpill always routes to restore_q_host_spill (even on GPU hosts)
+    class _FakeCpuDev:
+        platform = "cpu"
+        id = 0
+
+    fake_cpu = _FakeCpuDev()
+    fake_cpu_spill = collectives.QHostSpill(
+        shape=(2, 4, 4),
+        dtype=np.dtype(np.complex128),
+        sharding=nat,
+        q_shards=[{fake_cpu: np.zeros((1, 2, 2), dtype=np.complex128)} for _ in range(2)],
+    )
+    calls.clear()
+    monkeypatch.setattr(collectives, "restore_q_host_spill", lambda sp, *, consume=False: (calls.append(("direct", bool(consume))), "CPU_DIRECT_SENTINEL")[1])
+    out_cpu_mock = collectives.restore_any_host_spill(fake_cpu_spill, consume=False)
+    assert out_cpu_mock == "CPU_DIRECT_SENTINEL"
     assert calls == [("direct", False)]
-    assert np.allclose(np.asarray(jax.device_get(out_cpu)), raw, atol=0.0, rtol=0.0)
 
     # GPU-mocked QHostSpill routes explicitly to restore_q_host_spill_streaming
     class _FakeGpuDev:
@@ -403,6 +426,7 @@ def test_w24l_choose_sigma_pole_slabs_mos2_operating_points_and_live_room():
             patch("gw.greens_function_kernel.has_antiunitary_rows", return_value=True),
             patch("common.fft_helpers.kconv_backend", return_value="mathdx"),
             patch("ffi.fft.rocm_kbox_target", return_value=None),
+            patch("ffi.fft._optin_smem_bytes", return_value=164 * 1024),
             patch("gw.subtile_stream.orbit_cuts", return_value=list(range(0, n_rmu // px + 1))),
             patch("gw.ppm_tau_kernel.plan_sigma_pole_slabs", side_effect=_fake_plan),
         ):

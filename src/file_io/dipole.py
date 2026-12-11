@@ -59,11 +59,14 @@ DIPOLE_FORMAT_VERSION = 2
 #: written before the stamp holds ``[0, nb_stored)``.
 DIPOLE_BAND_MIN_ATTR = "band_min"
 DIPOLE_BAND_MAX_ATTR = "band_max"
+#: Optional root attribute on rectangular ``dipole_cart`` files: leading row count.
+DIPOLE_BAND_ROWS_ATTR = "dipole_band_rows"
 
 __all__ = [
     "BAND_ENERGIES_DATASET",
     "DIPOLE_BAND_MAX_ATTR",
     "DIPOLE_BAND_MIN_ATTR",
+    "DIPOLE_BAND_ROWS_ATTR",
     "DIPOLE_BASIS_ATTR",
     "DIPOLE_DATASET",
     "DIPOLE_FORMAT_ATTR",
@@ -441,7 +444,7 @@ class DipoleSlabWriter:
             DIPOLE_BAND_MAX_ATTR: self.nb,
         }
         if self.nb_rows != self.nb:
-            root_attrs["dipole_band_rows"] = int(self.nb_rows)
+            root_attrs[DIPOLE_BAND_ROWS_ATTR] = int(self.nb_rows)
         self._io.stamp_dataset_attrs("/", root_attrs)
         self._finalized = True
 

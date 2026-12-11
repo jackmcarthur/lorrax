@@ -304,6 +304,10 @@ class Operator(NamedTuple):
     #: Separable projector terms: slab coefficients and their coupling.
     coeffs: Callable | None = None
     couple: Callable | None = None
+    #: Diagonal-in-G weight ``diag_g(gvec, gmask, kvec, *consts)`` -> ``(g_slab,)``
+    #: or ``(g_slab, ncomp)``.  Fused onto the small bra panel inside the row-panel
+    #: contraction loop so no full ``(K, nb, ns, g_slab, ncomp)`` ket is materialized.
+    diag_g: Callable | None = None
 
 
 def _operator_key(op: "Operator") -> tuple:
@@ -333,7 +337,8 @@ def _operator_key(op: "Operator") -> tuple:
     while the entry lives.
     """
     return tuple(op.key) if op.key else (
-        'id', id(op.apply), id(op.apply_g), id(op.coeffs), id(op.couple))
+        'id', id(op.apply), id(op.apply_g), id(op.diag_g),
+        id(op.coeffs), id(op.couple))
 
 
 def kinetic_operator(geom: SweepGeometry, bdot) -> Operator:
@@ -730,14 +735,12 @@ def _make_vnl_velocity_separable(geom: SweepGeometry, vnl_setup, *, scale=None):
 
     def coeffs(psi, gvec, gmask, kvec, *_unused_consts):
         del gmask, _unused_consts          # ψ arrives masked
-        kdata = vnl_ops.build_vnl_kdata_traced(
-            kvec, gvec, vnl_setup, compute_dZ=True)
-        return (vnl_ops.projector_coefficients_stacked(
-            psi[:, :ns_e], kdata.Z_dZ),)
+        return (vnl_ops.projector_coefficients_stacked_chunked(
+            psi[:, :ns_e], kvec, gvec, vnl_setup),)
 
     def couple(bra, ket, *_unused_consts):
         del _unused_consts
-        if use_herm:
+        if use_herm and int(bra[0].shape[-1]) == int(ket[0].shape[-1]):
             T = vnl_ops.vnl_velocity_half_block_from_stacked(
                 bra[0], ket[0], coupling)
             T_other = (T if transpose_perm is None
@@ -769,8 +772,8 @@ def vnl_operator(geom: SweepGeometry, vnl_setup) -> Operator:
 
     def coeffs(psi, gvec, gmask, kvec):
         del gmask                      # ψ arrives masked
-        Z = vnl_ops.build_vnl_kdata_traced(kvec, gvec, vnl_setup).Z
-        c, _ = vnl_ops.projector_coefficients(psi[:, :ns_e], Z)
+        c = vnl_ops.projector_coefficients_chunked(
+            psi[:, :ns_e], kvec, gvec, vnl_setup)
         return (c,)
 
     def couple(bra, ket):
@@ -838,17 +841,14 @@ def dipole_operator(geom: SweepGeometry, *, bvec, blat,
     saturations.  The per-(ψ, G-list) projector contraction reproduces
     Quantum ESPRESSO to ~10 significant figures.
     """
-    from psp.dft_operators import apply_kinetic_velocity_to_ket
-    from psp import vnl_ops
-
-
     B = jnp.asarray(np.asarray(bvec, dtype=np.float64) * float(blat),
                     dtype=jnp.float64)
 
-    def op_g(psi, gvec, gmask, kvec, B):
-        # p = 2(k+G)_cart: diagonal in G, applied on the slab.
-        return jnp.moveaxis(
-            apply_kinetic_velocity_to_ket(psi, gvec, kvec, B), 0, -1)
+    def diag_p(gvec, gmask, kvec, B):
+        # p = 2(k+G)_cart: diagonal in G, fused onto the small bra panel inside
+        # the row-panel contraction loop (zero full-band (nb, ns, g_slab, 3) ket).
+        K_cart = (gvec.astype(jnp.float64) + kvec[None, :]) @ B
+        return (2.0 * K_cart) * gmask[:, None]
 
     separable = (
         _make_vnl_velocity_separable(geom, vnl_setup)
@@ -871,7 +871,7 @@ def dipole_operator(geom: SweepGeometry, *, bvec, blat,
 
         hub = dict(apply=op_u)
 
-    return Operator(apply_g=op_g, post=1.0, ncomp=3, consts=(B,),
+    return Operator(diag_g=diag_p, post=1.0, ncomp=3, consts=(B,),
                     key=('dipole', geom.ngkmax, geom.ns, float(blat),
                          None if vnl_setup is None else id(vnl_setup))
                     + (() if hubbard is None else (('hubbard', id(hubbard)),)),
@@ -1269,6 +1269,7 @@ def sum_operators(*ops: Operator) -> Operator:
             return acc
 
     return Operator(apply=_ket_sum('apply'), apply_g=_ket_sum('apply_g'),
+                    diag_g=_ket_sum('diag_g'),
                     coeffs=coeffs, couple=couple, post=1.0, ncomp=ncomp,
                     consts=all_consts,
                     key=('sum',) + tuple(_operator_key(o) for o in ops))
@@ -1352,12 +1353,12 @@ def _step_bytes(geom: SweepGeometry, ops: tuple) -> tuple[int, float]:
     c = sum(
         max(int(o.ncomp), 1)
         for o in ops
-        if o.apply is not None or o.apply_g is not None
+        if o.apply is not None or o.apply_g is not None or o.diag_g is not None
     )
     c_sep = sum(
         max(int(o.ncomp), 1)
         for o in ops
-        if o.apply is None and o.apply_g is None
+        if o.apply is None and o.apply_g is None and o.diag_g is None
     )
     ket_copies = sum(
         (2 * max(int(o.ncomp), 1) if o.apply is not None else 0)
@@ -1409,7 +1410,9 @@ A2A_BANDWIDTH_BLOCK_BYTES = 1 << 20
 
 
 def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
-                plan: SweepPlan, *, use_scan: bool):
+                plan: SweepPlan, *, use_scan: bool,
+                nb_rows_logical: int | None = None,
+                nb_rows_pad: int | None = None):
     """The per-rank program: scan k tiles; per tile, band → G split, GEMM,
     reduce-scatter.
 
@@ -1418,7 +1421,7 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
     ngkmax, 3)`` and ``gmask`` ``(nk, ngkmax)`` — each rank cuts its own G
     slab from them per tile, so no padded ``(nk, g_carrier)`` table ever
     exists — and, for a band-layout operator, the replicated ``bidx``.
-    Returns one ``(nk, [ncomp,] nb/p_x, nb/p_y)`` block of
+    Returns one ``(nk, [ncomp,] nb_rows_pad/p_x, nb/p_y)`` block of
     ``P(None, [None,] 'x', 'y')`` per operator, in order.  Operators share
     the ψ all-to-all and the G slabs; each keeps its own ket, contraction
     and reduction, so its arithmetic is the same as in a sweep of its own.
@@ -1438,11 +1441,16 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
     px, py = int(geom.mesh.shape["x"]), int(geom.mesh.shape["y"])
     n_ranks = px * py
     nb, ngk = geom.nb, geom.ngkmax
-    nbx, nby = nb // px, nb // py
+    nr_log = geom.nb_logical if nb_rows_logical is None else int(nb_rows_logical)
+    nr_pad = nb if nb_rows_pad is None else int(nb_rows_pad)
+    is_rect = nr_log < geom.nb_logical
+    nbx, nby = nr_pad // px, nb // py
     gc, K = plan.g_carrier, plan.k_tile
+    g_slab = gc // n_ranks
     n_tiles = geom.nk // K
-    need_gvec_s = any(o.apply_g is not None or o.coeffs is not None
-                      for o in operators)
+    need_gvec_s = any(
+        o.apply_g is not None or o.diag_g is not None or o.coeffs is not None
+        for o in operators)
 
     def to_g_split(a):
         """(K, nb/P, ns, ngkmax, …) band layout → (K, nb, ns, gc/P, …)."""
@@ -1507,7 +1515,7 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
             jnp.pad(a, pad), jax.lax.axis_index(axes) * gs, gs, axis=1)
 
     def op_block(operator, t, psi_g, gv_s, gm_s, consts):
-        """One operator's (K, [c,] nb/p_x, nb/p_y) block of one tile."""
+        """One operator's (K, [c,] nb_rows_pad/p_x, nb/p_y) block of one tile."""
         contraction = ("kmsg,knsg->kmn" if not operator.ncomp
                        else "kmsg,knsgc->kcmn")
         ket = None
@@ -1517,31 +1525,64 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
             kg = per_k(operator.apply_g, consts)(
                 psi_g, gv_s, gm_s, t["kvec"])
             ket = kg if ket is None else ket + kg
+        diag_w = None
+        diag_w_c = None
+        if operator.diag_g is not None:
+            diag_w = per_k(operator.diag_g, consts)(gv_s, gm_s, t["kvec"])
+            if operator.ncomp:
+                # (K, g_slab, ncomp) -> (K, ncomp, g_slab) for contiguous bra weighting.
+                diag_w_c = jnp.moveaxis(diag_w, -1, 1)
         blk = None
-        if ket is not None:
+        if ket is not None or diag_w is not None:
             # A whole Nb-by-Nb G-slab partial does not shrink with P. Bound
-            # it and its block-ordered reduce-scatter copy by one fixed tile.
+            # it, its block-ordered reduce-scatter copy, and any bra-fused
+            # diagonal panel by one fixed tile.
             # Each panel contains the SAME local rows of every x block, so
             # the existing reducer gives rank (x,y) its next contiguous rows.
             from runtime.tiles import tile_units
             components = max(int(operator.ncomp), 1)
             row_bytes = 2 * K * components * px * nb * 16
+            if diag_w is not None:
+                row_bytes += K * components * px * geom.ns * g_slab * 16
             fit = tile_units(row_bytes, nbx)
             n_panels = -(-nbx // fit)
             width = -(-nbx // n_panels)
             extent = n_panels * width
-            rows = psi_g.reshape(K, px, nbx, *psi_g.shape[2:])
+            psi_bra_src = psi_g if nr_pad == nb else psi_g[:, :nr_pad]
+            rows = psi_bra_src.reshape(K, px, nbx, *psi_g.shape[2:])
             shape = ((K, extent, nby) if not operator.ncomp else
                      (K, int(operator.ncomp), extent, nby))
+            m_pan = px * width
+            sG = int(geom.ns) * g_slab
+            psi_ket_2d = psi_g.reshape(K, nb, sG) if diag_w is not None else None
 
             def panel(j, acc):
                 indices = j * width + jnp.arange(width, dtype=jnp.int32)
                 # Fill only this panel's tail, not a second full G-slab WFN.
                 bra = jnp.take(rows, indices, axis=2, mode='fill',
                                fill_value=0).reshape(
-                                   K, px * width, *psi_g.shape[2:])
-                part = jnp.einsum(contraction, jnp.conj(bra), ket,
-                                  optimize=True)
+                                   K, m_pan, *psi_g.shape[2:])
+                bra_c = jnp.conj(bra)
+                part = None
+                if ket is not None:
+                    part = jnp.einsum(contraction, bra_c, ket, optimize=True)
+                if diag_w is not None:
+                    if not operator.ncomp:
+                        bra_w = bra_c * diag_w[:, None, None, :]
+                        part_d = jax.lax.dot_general(
+                            bra_w.reshape(K, m_pan, sG),
+                            psi_ket_2d,
+                            (((2,), (2,)), ((0,), (0,))),
+                        ).reshape(K, m_pan, nb)
+                    else:
+                        ncomp = int(operator.ncomp)
+                        bra_w = bra_c[:, None, :, :, :] * diag_w_c[:, :, None, None, :]
+                        part_d = jax.lax.dot_general(
+                            bra_w.reshape(K, ncomp * m_pan, sG),
+                            psi_ket_2d,
+                            (((2,), (2,)), ((0,), (0,))),
+                        ).reshape(K, ncomp, m_pan, nb)
+                    part = part_d if part is None else part + part_d
                 return jax.lax.dynamic_update_slice_in_dim(
                     acc, to_blocks(part), j * width, axis=acc.ndim - 2)
 
@@ -1557,7 +1598,12 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                 psi_g, gv_s, gm_s, t["kvec"])
             leaves, treedef = jax.tree_util.tree_flatten(raw_co)
             if not leaves or (px == 1 and py == 1):
-                bra_co, ket_co = raw_co, raw_co
+                if not leaves or nr_pad == nb:
+                    bra_co, ket_co = raw_co, raw_co
+                else:
+                    bra_co = jax.tree_util.tree_map(
+                        lambda v: v[..., :nr_pad], raw_co)
+                    ket_co = raw_co
             else:
                 by_dtype = {}
                 for idx, v in enumerate(leaves):
@@ -1573,18 +1619,37 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                         if len(idxs) == 1 else jnp.concatenate(
                             [leaves[i].reshape(sz, nb_ax)
                              for i, sz in zip(idxs, sizes)], axis=0))
-                    if square_transpose_perm is not None:
-                        vc = ordered_psum_scatter(
-                            packed, axes, scatter_dimension=1, tiled=True)
-                        b_pk = jax.lax.all_gather(vc, "y", axis=1, tiled=True)
-                        k_pk = jax.lax.ppermute(
-                            b_pk, axes, square_transpose_perm)
+                    if nr_pad == nb:
+                        if square_transpose_perm is not None:
+                            vc = ordered_psum_scatter(
+                                packed, axes, scatter_dimension=1, tiled=True)
+                            b_pk = jax.lax.all_gather(vc, "y", axis=1, tiled=True)
+                            k_pk = jax.lax.ppermute(
+                                b_pk, axes, square_transpose_perm)
+                        else:
+                            co = ordered_psum(packed, axes)
+                            b_pk = jax.lax.dynamic_slice_in_dim(
+                                co, jax.lax.axis_index("x") * nbx, nbx, axis=1)
+                            k_pk = jax.lax.dynamic_slice_in_dim(
+                                co, jax.lax.axis_index("y") * nby, nby, axis=1)
                     else:
-                        co = ordered_psum(packed, axes)
-                        b_pk = jax.lax.dynamic_slice_in_dim(
-                            co, jax.lax.axis_index("x") * nbx, nbx, axis=1)
-                        k_pk = jax.lax.dynamic_slice_in_dim(
-                            co, jax.lax.axis_index("y") * nby, nby, axis=1)
+                        # Rectangular bra rows [0, nr_pad) on 'x', full ket [0, nb) on 'y'.
+                        packed_b = packed[:, :nr_pad]
+                        b_y = ordered_psum(packed_b, "y") if py > 1 else packed_b
+                        b_pk = (ordered_psum_scatter(
+                            b_y, "x", scatter_dimension=1, tiled=True)
+                            if px > 1 else b_y)
+                        if square_transpose_perm is not None:
+                            vc = ordered_psum_scatter(
+                                packed, axes, scatter_dimension=1, tiled=True)
+                            k_pk = jax.lax.ppermute(
+                                jax.lax.all_gather(vc, "y", axis=1, tiled=True),
+                                axes, square_transpose_perm)
+                        else:
+                            k_y = (ordered_psum_scatter(
+                                packed, "y", scatter_dimension=1, tiled=True)
+                                if py > 1 else packed)
+                            k_pk = ordered_psum(k_y, "x") if px > 1 else k_y
                     off = 0
                     for i, shp, sz in zip(idxs, shapes, sizes):
                         bra_leaves[i] = b_pk[off:off + sz].reshape(*shp, nbx)
@@ -1594,6 +1659,11 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                 ket_co = treedef.unflatten(ket_leaves)
             sb = per_k(operator.couple, consts)(bra_co, ket_co)
             blk = sb if blk is None else blk + sb
+        if is_rect and nr_log < nr_pad:
+            row_idx = jax.lax.axis_index("x") * nbx + jnp.arange(nbx, dtype=jnp.int32)
+            row_valid = (row_idx < nr_log).reshape(
+                (1,) * (blk.ndim - 2) + (nbx, 1))
+            blk = jnp.where(row_valid, blk, jnp.zeros((), blk.dtype))
         return blk * operator.post
 
     def tile(t, consts):
@@ -1648,6 +1718,8 @@ def sweep_matrix_elements(
     box_index,
     kvecs,
     use_scan: bool = True,
+    nb_rows: int | None = None,
+    donate_psi: bool = False,
 ):
     """``H[k, m, n] = Σ_{s,G} conj(ψ_mk) (O ∘ ψ)_nk`` for every k.
 
@@ -1746,13 +1818,27 @@ def sweep_matrix_elements(
     single = isinstance(operator, Operator)
     operators = (operator,) if single else tuple(operator)
     for o in operators:
-        if o.apply is None and o.apply_g is None and o.coeffs is None:
+        if (o.apply is None and o.apply_g is None
+                and o.diag_g is None and o.coeffs is None):
             raise ValueError(
                 "sweep_matrix_elements: an operator fills no slot")
         if (o.coeffs is None) != (o.couple is None):
             raise ValueError(
                 "sweep_matrix_elements: a separable operator needs both "
                 "coeffs and couple")
+
+    nr_log = geom.nb_logical if nb_rows is None else int(nb_rows)
+    if not 1 <= nr_log <= geom.nb_logical:
+        raise ValueError(
+            f"sweep_matrix_elements: nb_rows={nr_log} must lie in "
+            f"[1, {geom.nb_logical}]")
+    if nr_log < geom.nb_logical:
+        from runtime.padding import padded_axis
+        nr_pad = int(padded_axis(
+            nr_log, int(mesh.shape["x"]),
+            name="matrix-element sweep bra row carrier").carrier)
+    else:
+        nr_pad = geom.nb
 
     # THE BAND PAD, applied here so no caller states it (SlabIO ruling,
     # decisions.md 2026-08-04: padding is the infrastructure's business).
@@ -1788,7 +1874,8 @@ def sweep_matrix_elements(
 
     out_spec = tuple(geom.spec_block_for(int(o.ncomp)) for o in operators)
     body = _sweep_body(geom, operators, tuple(spans), plan,
-                       use_scan=bool(use_scan))
+                       use_scan=bool(use_scan),
+                       nb_rows_logical=nr_log, nb_rows_pad=nr_pad)
 
     def _run(psi, gvecs_, gmask_, kvecs_, bidx_, *consts_):
         ops = {"psi": jax.lax.with_sharding_constraint(
@@ -1805,11 +1892,14 @@ def sweep_matrix_elements(
             out_specs=out_spec, check_vma=False)
         return per_rank(ops, *consts_)
 
-    # NO ``donate_argnums``: ψ's lifetime belongs to the CALLER —
-    # ``gw.sc_iteration._PSI_G_CACHE`` holds the SAME ψ across every
-    # density-SC iteration, so a blanket donation would invalidate a buffer
-    # the next iteration reads.
+    # Opt-in buffer donation: default ``donate_psi=False`` preserves caller-owned
+    # ψ buffers (e.g. ``gw.sc_iteration._PSI_G_CACHE``).  Streaming callers that
+    # discard ``psi_G`` immediately (e.g. ``stream_q0_dipole_to_h5``) pass
+    # ``donate_psi=True`` so XLA can reclaim ψ's HBM buffer once consumed.
     from distrib_la import cuda_lhs_jit
+    do_donate = bool(donate_psi)
+    jit_kw = {"donate_argnums": (0,)} if do_donate else {}
+    row_key = None if (nr_log == geom.nb_logical and nr_pad == geom.nb) else (nr_log, nr_pad)
     fn = _cached_jit(
         'sweep_matrix_elements',
         (psi.shape, geom.ngkmax, geom.ns, nk, bool(use_scan),
@@ -1819,8 +1909,8 @@ def sweep_matrix_elements(
          None if bidx_j is None else tuple(bidx_j.shape),
          tuple((tuple(int(d) for d in c.shape), str(c.dtype))
                for c in op_consts),
-         sphere_key),
-        lambda: cuda_lhs_jit(mesh, _run))
+         sphere_key, row_key, do_donate),
+        lambda: cuda_lhs_jit(mesh, _run, **jit_kw))
     with compact_sphere_context(sphere_tx):
         blocks = fn(psi, gvecs_j, gmask_j, kvecs_j, bidx_j, *op_consts)
     return blocks[0] if single else blocks
@@ -1854,7 +1944,8 @@ def _host_chunk_bytes() -> int:
     return _owner_gather_chunk_bytes()
 
 
-def blocks_to_host(H, *, nb: int, owner_only: bool = False):
+def blocks_to_host(H, *, nb: int, nb_rows: int | None = None,
+                   owner_only: bool = False):
     """Sharded ``H[k, …, m_X, n_Y]`` → a host ``numpy`` array.
 
     THE BOUNDARY IS EXPLICIT AND IT IS NOT FREE.  ``sweep_matrix_elements``
@@ -1898,7 +1989,7 @@ def blocks_to_host(H, *, nb: int, owner_only: bool = False):
             'mtxel_replicate', (chunk.shape, _sharding_key(chunk)),
             lambda: jax.jit(
                 lambda x: jax.lax.with_sharding_constraint(x, rep)))
-        blk = gather_to_host(fn(chunk))[..., :nb, :nb]
+        blk = gather_to_host(fn(chunk))[..., :(nb if nb_rows is None else int(nb_rows)), :nb]
         if keep:
             if out is None:
                 out = np.empty((nk,) + blk.shape[1:], dtype=blk.dtype)

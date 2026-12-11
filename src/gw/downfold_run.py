@@ -38,10 +38,11 @@ from jax.sharding import NamedSharding, PartitionSpec as P
 from common import timing
 from common.collectives import barrier, device_put_process_local, gather_to_host, process_rank, rank0_transaction
 from common.log import get_logger, message
-from file_io.commit_state import open_h5_settled, set_commit_state
+from file_io.commit_state import open_h5_settled, rank0_read_payload, set_commit_state
 from file_io.restart_bundle import (
     _psi_nmu_to_mun_program,
     read_downfold_geometry,
+    read_downfold_provenance,
     read_interaction_orbits,
     read_lr_channels_meta,
     read_lr_channels_q_slice,
@@ -412,6 +413,50 @@ def dress_w0_lr_q_slice(F_q, chi0_q, W0_q, v_q, pref: float, mesh_xy):
     return device_put_process_local(np.asarray(Ft_h, dtype=np.complex128), sh_out), np.asarray(P_h, dtype=np.complex128)
 
 
+#: Threshold above which ``mu_small = auto`` warns about downstream fine-grid BSE W_R HBM.
+AUTO_MU_SMALL_BSE_WARN_THRESHOLD = 10_000
+
+
+def _warn_if_auto_mu_small_large(
+    n_mu_pred: int,
+    n_ranks: int,
+    *,
+    threshold: int = AUTO_MU_SMALL_BSE_WARN_THRESHOLD,
+    ref_fine_nk: int = 400,
+) -> bool:
+    """Log an actionable OOM-risk warning when ``mu_small = auto`` predicts huge ``N_mu_df``.
+
+    Returns ``True`` iff the warning was emitted.
+    """
+    n_mu = int(n_mu_pred)
+    ranks = max(1, int(n_ranks))
+    if n_mu <= int(threshold):
+        return False
+    w_r_fine_bytes = 8.0 * float(n_mu) * float(n_mu) * float(ref_fine_nk) / float(ranks)
+    w_r_fine_gb = w_r_fine_bytes / 1e9
+    log.warning(
+        f"mu_small = auto predicted N_mu_df={n_mu} (> {int(threshold)}); "
+        f"a 20x20x1 fine-grid BSE W_R_fine (float64, {int(ref_fine_nk)} k-pts) would require "
+        f"{w_r_fine_gb:.1f} GB/rank at P={ranks} "
+        f"(8 * {n_mu}^2 * {int(ref_fine_nk)} / {ranks} bytes), which risks OOM in fine-grid BSE. "
+        "Set an explicit mu_small (e.g. 16x, 24x, or an integer <= 8192) or raise "
+        "downfold_tolerance_mev / P.",
+        extra=message(
+            "downfold_auto_mu_small_bse_oom_risk",
+            found=(
+                "mu_small=auto predicted N_mu_df",
+                f"{n_mu} (W_R_fine@20x20x1 ~ {w_r_fine_gb:.1f} GB/rank at P={ranks})",
+            ),
+            needs=(
+                f"N_mu_df <= {int(threshold)} (or larger P) so fine-grid BSE W_R_fine "
+                "fits comfortably in device HBM"
+            ),
+            fix="set explicit mu_small (e.g. 16x, 24x, or an integer) or raise downfold_tolerance_mev / P",
+        ),
+    )
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Auto-generation of fresh orbit-closed BSE-window centroids (mode = "overlap")
 # ---------------------------------------------------------------------------
@@ -477,7 +522,8 @@ def _generate_small_centroids_for_window(
         metric_diag = symmetrize_on_grid(metric_diag, R, tau)
     weight = np.sqrt(np.maximum(metric_diag, 0.0))
 
-    if isinstance(target_n, str) and target_n.strip().lower() == "auto":
+    is_auto = isinstance(target_n, str) and target_n.strip().lower() == "auto"
+    if is_auto:
         rule, _ = count_rule_for_windows(
             left=window.left,
             right=window.right,
@@ -493,13 +539,15 @@ def _generate_small_centroids_for_window(
     else:
         N_c = int(target_n)
     N_c = max(1, min(N_c, n_rtot))
+    if is_auto:
+        _warn_if_auto_mu_small_large(N_c, int(mesh_xy.size))
     M_cand = min(n_rtot, int(np.ceil(N_c * float(oversample))) if oversample > 1.0 else N_c)
     if orbit_aware:
         kmeans_target = max(1, min(n_rtot, int(np.ceil(M_cand / n_sym))))
     else:
         kmeans_target = max(1, min(n_rtot, M_cand))
 
-    init_method, _ = _decide_init_method(N_c, n_rtot)
+    init_method, _ = _decide_init_method(kmeans_target, n_rtot)
     _, cent_dev, _, _ = weighted_kmeans_jax(
         avec_ang, weight, N_c=kmeans_target, seed=int(seed),
         mesh=mesh_xy, mesh_axis=("x", "y"), init_method=init_method,
@@ -740,9 +788,13 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
     stg = stages if has_stages else _NoStages()
     emit_row = stage_row if has_stages else (lambda _lbl, _val: None)
 
-    if float(getattr(cfg, "memory_per_device_gb", 0.0) or 0.0) > 0.0:
-        from lxkit import memory
-        memory.set_budget(int(float(cfg.memory_per_device_gb) * (1 << 30)))
+    mem_gb = float(getattr(cfg, "memory_per_device_gb", 0.0) or 0.0)
+    if mem_gb > 0.0:
+        from common.gpu_utils import resolve_device_budget_gb
+        resolve_device_budget_gb(mem_gb)
+    else:
+        from common.gpu_utils import device_budget_bytes
+        device_budget_bytes()
 
     src = resolve_restart_file(cfg.source_restart)
     mode = str(getattr(cfg, "mode", "overlap")).strip().lower()
@@ -758,6 +810,22 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
     stg.begin(1, "Parent metadata & symmetry", name="downfold.stage_meta")
     with timing.section("downfold.load_meta", announce=True, label="parent bundle metadata"):
         geom = read_downfold_geometry(src, mesh=mesh_xy)
+
+        def _read_parent_psi_pop_range():
+            prov = read_downfold_provenance(src)
+            if not prov or prov.get("psi_populated_band_range") is None:
+                return None
+            arr = np.asarray(prov["psi_populated_band_range"], dtype=np.int64).reshape(-1)
+            if arr.size < 2:
+                return None
+            return (int(arr[0]), int(arr[1]))
+
+        parent_pop_range = rank0_read_payload(
+            src,
+            stage="downfold.parent_psi_populated_band_range",
+            read=_read_parent_psi_pop_range,
+            mesh=mesh_xy,
+        )
         mu_L = int(geom["n_rmu_logical"])
         mu_L_pad = int(padded_mu_extent(mu_L, mesh_xy))
         kgrid = tuple(int(v) for v in geom["kgrid"])
@@ -821,6 +889,26 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                 "why: parent restart omits frozen bands below b0_parent; "
                 "fix: narrow the downfold window inside the parent's stored band range."
             )
+        if parent_pop_range is not None:
+            pop_lo = max(b0_parent, int(parent_pop_range[0]))
+            pop_hi = min(nb_abs_hi, int(parent_pop_range[1]))
+            if pop_lo >= pop_hi:
+                raise ValueError(
+                    f"GATE downfold_parent_populated_empty: got: parent psi_populated_band_range "
+                    f"[{parent_pop_range[0]}, {parent_pop_range[1]}) outside parent band span "
+                    f"[{b0_parent}, {nb_abs_hi}); want: non-empty overlap; "
+                    "why: parent bundle carries an invalid populated band window."
+                )
+        else:
+            pop_lo, pop_hi = b0_parent, nb_abs_hi
+        if b_lo < pop_lo or b_hi > pop_hi:
+            raise ValueError(
+                f"GATE downfold_window_outside_parent_populated: got: [{b_lo}, {b_hi}) vs "
+                f"parent populated psi band range [{pop_lo}, {pop_hi}); "
+                f"want: {pop_lo} <= b_lo < b_hi <= {pop_hi}; "
+                "why: parent downfolded bundle only populated psi_parent_y on [pop_lo, pop_hi); "
+                "fix: narrow the downfold window inside the parent's populated band range."
+            )
 
         log.info(
             f"  [downfold] parent: mu_L={mu_L} (pad {mu_L_pad}), "
@@ -875,7 +963,7 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
 
         # ---- Stage 3: Select / load / generate small basis R^S -----------
         stg.begin(3, "Small ISDF basis selection", name="downfold.stage_small_basis")
-        psi_S_nmu_all_canon = None
+        psi_S_nmu_win_canon = None
         if mode == "overlap":
             with timing.section("downfold.select_overlap", announce=True, label="fresh small centroids"):
                 cent_small_in = str(getattr(cfg, "centroids_file_small", "") or "").strip()
@@ -919,21 +1007,29 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                 sym_use, indices_S, lattice_S, mesh_xy,
                 nspinor=ns, parent_k_frac=parent_k_frac, layout=basis_S.layout)
 
-            # Sample psi^S directly from WFN.h5 on exact raw-parent k-domain in band chunks
+            # Sample psi^S directly from WFN.h5 ONLY on the retained band window [b_lo, b_hi)
+            # (padded to nb_win_pad so the band axis tiles mesh_xy['x'] with exact zero-pad tail
+            # past b_hi via meta_S.b_id_4_user).  Avoids reading/projecting unused parent bands
+            # outside zeta_fit_windows (e.g. 256 bands vs 20,000 bands = 78x less WFN I/O).
             with timing.section("downfold.sample_psi_small", announce=True, label="sample psi at small centroids"):
+                nb_win = int(b_hi - b_lo)
+                log.info(
+                    f"  [downfold] sampling psi^S on retained window [{b_lo}:{b_hi}) "
+                    f"({nb_win} of {nb_parent} parent bands)"
+                )
                 meta_S = SimpleNamespace(
                     nspinor=ns,
                     nk_tot=nk_tot,
                     fft_grid=fft_grid,
-                    b_id_4_user=b0_parent + nb_parent,
+                    b_id_4_user=b_hi,
                     memory_per_device_gb=float(getattr(cfg, "memory_per_device_gb", 0.0) or 0.0),
                 )
-                band_chunk = min(max(int(mesh_divisor(mesh_xy)), 256), max(int(mesh_divisor(mesh_xy)), nb_parent))
+                band_chunk = min(max(int(mesh_divisor(mesh_xy)), 256), max(int(mesh_divisor(mesh_xy)), nb_win_pad))
                 loaded_psi_S = load_parent_psi_G(
                     wfn=wfn,
                     mesh_xy=mesh_xy,
                     meta=meta_S,
-                    band_range=(b0_parent, b0_parent + nb_parent),
+                    band_range=(b_lo, b_lo + nb_win_pad),
                     band_chunk=band_chunk,
                     centroid_indices=indices_S,
                     centroid_lattice=lattice_S,
@@ -942,15 +1038,10 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                     k_domain=sym_use.parent_k_domain,
                     print_fn=print_fn,
                 )
-                psi_S_nmu_all_canon, psi_S_mun_all_unused = loaded_psi_S.faces
-                if psi_S_mun_all_unused is not None:
-                    psi_S_mun_all_unused.delete()
-                psi_S_nmu_win_canon = _slice_band_window_nmu_program(
-                    mesh_xy, b_lo - b0_parent, b_hi - b0_parent, nb_win_pad
-                )(psi_S_nmu_all_canon)
+                psi_S_nmu_win_canon, psi_S_mun_win_unused = loaded_psi_S.faces
+                if psi_S_mun_win_unused is not None:
+                    psi_S_mun_win_unused.delete()
                 psi_S_nmu_win = basis_S.pack_axis(psi_S_nmu_win_canon, 3)
-                if psi_S_nmu_win is not psi_S_nmu_win_canon:
-                    psi_S_nmu_win_canon.delete()
                 psi_S_mun_win = _psi_nmu_to_mun_program(
                     mesh_xy, P(None, None, "x", "y"))(psi_S_nmu_win)
         else:
@@ -1222,24 +1313,29 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
             dst_io.write_slab("enk_full", enk_pad, valid_shape=(nk_tot, nb_parent))
             dst_io.sync_writes()
 
-            # Write child psi_parent_y (already sampled in overlap mode, or band-chunk streamed in cur mode)
+            # Write child psi_parent_y (retained [b_lo, b_hi) hyperslab in overlap mode,
+            # preserving parent dataset geometry/band_window while avoiding unused bands;
+            # band-chunk streamed from parent HDF5 in cur mode)
             with timing.section("downfold.write_psi", announce=True, label="write child psi_parent_y"):
                 if mode == "overlap":
                     dst_io.write_slab(
-                        "psi_parent_y", psi_S_nmu_all_canon,
-                        offset=(0, 0, 0, 0),
+                        "psi_parent_y", psi_S_nmu_win_canon,
+                        offset=(0, b_lo - b0_parent, 0, 0),
                         global_shape=(nk_parent, nb_parent, ns, mu_S),
-                        valid_shape=(nk_parent, nb_parent, ns, mu_S),
+                        valid_shape=(nk_parent, b_hi - b_lo, ns, mu_S),
                     )
                     dst_io.sync_writes()
-                    psi_S_nmu_all_canon.delete()
-                    psi_S_nmu_all_canon = None
+                    if psi_S_nmu_win is not psi_S_nmu_win_canon:
+                        psi_S_nmu_win_canon.delete()
+                    psi_S_nmu_win_canon = None
                 else:
                     px_m, py_m = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
                     b_div = int(np.lcm(px_m, py_m))
                     b_chunk = max(b_div, (256 // b_div) * b_div)
-                    for bc0 in range(0, nb_parent, b_chunk):
-                        bc1 = min(nb_parent, bc0 + b_chunk)
+                    pop_rel_lo = int(pop_lo - b0_parent)
+                    pop_rel_hi = int(pop_hi - b0_parent)
+                    for bc0 in range(pop_rel_lo, pop_rel_hi, b_chunk):
+                        bc1 = min(pop_rel_hi, bc0 + b_chunk)
                         n_loc = bc1 - bc0
                         n_pad_c = int(padded_axis(n_loc, b_div, name="cur psi chunk").carrier)
                         psi_c_L = src_io.read_slab(
@@ -1597,6 +1693,10 @@ def run_downfold(cfg, mesh_xy, *, print_fn=print, stages=None) -> DownfoldResult
                 g.attrs["downfold_select_tol"] = np.float64(sel.select_tol)
                 g.attrs["window"] = np.asarray(
                     [window.left[0], window.left[1], window.right[0], window.right[1]],
+                    dtype=np.int64,
+                )
+                g.attrs["psi_populated_band_range"] = np.asarray(
+                    ([b_lo, b_hi] if mode == "overlap" else [pop_lo, pop_hi]),
                     dtype=np.int64,
                 )
                 g.attrs["eigen_rank_pool"] = np.int64(sel.eigen_rank_pool)

@@ -525,10 +525,12 @@ def require_dipole_not_short(attrs, nb_stored: int, band_hi: int, *,
 
 
 def slice_dipole_to_bse_window(dipole_cart, deltaE, n_occ, n_val, n_cond):
-    """Slice (nb, nb) dipole tables → BSE (nc, nv) sub-block.
+    """Slice ``(nb_rows, nb)`` dipole tables → BSE ``(nc, nv)`` sub-block.
 
     Convention: ``dipole_cart[α, k, m, n] = ⟨mk|v̂_α|nk⟩``.
-    For the dipole oscillator we need ⟨ck|v̂|vk⟩ ⇒ m=c, n=v.
+    For the dipole oscillator we need ⟨ck|v̂|vk⟩ ⇒ m=c, n=v.  Rectangular
+    Hermitian tables with ``n_occ <= nb_rows < n_occ + n_cond`` reconstruct
+    ``v_{cv} = conj(v_{vc})`` from the stored ``(v, c)`` block.
 
     Returns
     -------
@@ -538,12 +540,31 @@ def slice_dipole_to_bse_window(dipole_cart, deltaE, n_occ, n_val, n_cond):
     from file_io.dipole import require_dipole_bands
     val_lo = n_occ - n_val
     cond_hi = n_occ + n_cond
-    require_dipole_not_short({}, int(dipole_cart.shape[-1]), cond_hi,
+    nb_rows = int(dipole_cart.shape[-2])
+    nb_cols = int(dipole_cart.shape[-1])
+    require_dipole_not_short({}, nb_cols, cond_hi,
                              dipole_path="dipole_cart")
-    require_dipole_bands({}, int(dipole_cart.shape[-1]), val_lo, cond_hi,
+    require_dipole_bands({}, nb_cols, val_lo, cond_hi,
                          dipole_path="dipole_cart", where="BSE window")
-    v_cv = dipole_cart[:, :, n_occ:cond_hi, val_lo:n_occ]   # (3, nk, nc, nv)
-    de_cv = deltaE[:, n_occ:cond_hi, val_lo:n_occ]          # (nk, nc, nv)
+    if nb_rows >= cond_hi:
+        v_cv = dipole_cart[:, :, n_occ:cond_hi, val_lo:n_occ]   # (3, nk, nc, nv)
+    elif nb_rows >= n_occ:
+        v_cv = dipole_cart[:, :, val_lo:n_occ, n_occ:cond_hi].swapaxes(-1, -2).conj()
+    else:
+        raise ValueError(
+            f"GATE dipole_band_window: rectangular dipole_cart has {nb_rows} "
+            f"rows < n_occ={n_occ}; cannot form BSE ({n_occ}:{cond_hi}, "
+            f"{val_lo}:{n_occ}) block.")
+    de_rows = int(deltaE.shape[-2])
+    if de_rows >= cond_hi:
+        de_cv = deltaE[:, n_occ:cond_hi, val_lo:n_occ]          # (nk, nc, nv)
+    elif de_rows >= n_occ:
+        de_cv = -deltaE[:, val_lo:n_occ, n_occ:cond_hi].swapaxes(-1, -2)
+    else:
+        raise ValueError(
+            f"GATE dipole_band_window: rectangular deltaE has {de_rows} rows "
+            f"< n_occ={n_occ}; cannot form BSE ({n_occ}:{cond_hi}, "
+            f"{val_lo}:{n_occ}) energy differences.")
     d_alpha = v_cv / de_cv[None]
     return d_alpha, de_cv
 

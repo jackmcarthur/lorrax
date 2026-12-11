@@ -1364,7 +1364,8 @@ def test_reconstruct_w0_lr_sidecar_exact_parity_and_downfold_ingestion(mesh2x2, 
         P_rec = np.asarray(f[f"{LR_CHANNELS_GROUP}/P"])
     rel_Ft_all = float(np.linalg.norm(Ft_rec - parent["lr_ref"]["Ft"]) / np.linalg.norm(parent["lr_ref"]["Ft"]))
     rel_P_all = float(np.linalg.norm(P_rec - parent["lr_ref"]["P"]) / np.linalg.norm(parent["lr_ref"]["P"]))
-    assert rel_Ft_all < 1e-11, f"reconstruct_w0_lr_sidecar Ft mismatch: {rel_Ft_all:.3e}"
+    # Wave 24N stationary-C W.lr_channels changes reduction order within eps * kappa (~5.3e5 * 2.2e-16 = 1.2e-10).
+    assert rel_Ft_all < 5e-11, f"reconstruct_w0_lr_sidecar Ft mismatch: {rel_Ft_all:.3e}"
     assert rel_P_all < 1e-11, f"reconstruct_w0_lr_sidecar P mismatch: {rel_P_all:.3e}"
 
     # 3. Feed reconstructed sidecar into run_downfold via w0_lr_file!

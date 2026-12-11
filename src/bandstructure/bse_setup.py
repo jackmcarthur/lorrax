@@ -409,6 +409,7 @@ def compute_wfns_fi(
     log_fn=None,
     sym=None,
     ibz_fine: bool = False,
+    need_x: bool = True,
 ):
     """Recover ψ at the ISDF centroids on a finer uniform k-grid — or on an
     EXPLICIT list of arbitrary q (the arbitrary-Q generalization,
@@ -453,6 +454,12 @@ def compute_wfns_fi(
         return_coeffs: also return the eigenvector coefficients
                    ``.coeffs_fi`` (nk_fi, rank, nb_fi), rank-sharded over
                    all mesh ranks (y,x) (the canonical Galerkin rank carrier).
+        need_x:    when ``True`` (default), also build the X-sharded transpose
+                   view ``.psi_rmuT_X`` ``(nk_fi, mu_out, nb_fi, ns)`` at
+                   ``P(None, 'x', None, None)``.  Pass ``False`` when the
+                   consumer reads only ``.psi_rmu_Y`` (e.g. ``bse_densify``),
+                   skipping the second all-to-all and returning
+                   ``.psi_rmuT_X = None``.
         use_low_mem_eigh: the deck's ``linalg = distributed``: no rank may
                    hold a whole (rank, rank) matrix, so only the face route
                    is admitted.  Otherwise ``lxkit.memory`` admits the
@@ -898,9 +905,10 @@ def compute_wfns_fi(
     out_Y = _fit(mesh_xy, P(None, None, None, 'y'),
                  (nq, nb_fi, nspinor, mu_out),
                  "bse_setup.psi_rmu_Y")
-    out_X = _fit(mesh_xy, P(None, 'x', None, None),
-                 (nq, mu_out, nb_fi, nspinor),
-                 "bse_setup.psi_rmuT_X")
+    out_X = (_fit(mesh_xy, P(None, 'x', None, None),
+                  (nq, mu_out, nb_fi, nspinor),
+                  "bse_setup.psi_rmuT_X")
+             if need_x else None)
 
     coeff_sh = NamedSharding(mesh_xy, P(None, ('y', 'x'), None))
 
@@ -920,11 +928,14 @@ def compute_wfns_fi(
             # Face first, then gather only bands; mu remains split throughout.
             py = jax.lax.with_sharding_constraint(to_face(packed),
                 NamedSharding(mesh_xy, P(None, None, 'y')))
-            px = jax.lax.with_sharding_constraint(
-                to_face(jnp.swapaxes(packed, -1, -2)),
-                NamedSharding(mesh_xy, P(None, 'x', None)))
             psi_Y = py[:nq, :band_spin].reshape(nq, nb_fi, nspinor, mu_out)
-            psi_X = px[:nq, :, :band_spin].reshape(nq, mu_out, nb_fi, nspinor)
+            if out_X is not None:
+                px = jax.lax.with_sharding_constraint(
+                    to_face(jnp.swapaxes(packed, -1, -2)),
+                    NamedSharding(mesh_xy, P(None, 'x', None)))
+                psi_X = px[:nq, :, :band_spin].reshape(nq, mu_out, nb_fi, nspinor)
+            else:
+                psi_X = None
             if return_coeffs:
                 cp = jnp.pad(jnp.swapaxes(coeffs, -1, -2),
                     ((0, 0), (0, coeff_bands-nb_fi), (0, 0)))
@@ -939,7 +950,7 @@ def compute_wfns_fi(
 
     # Every closed-over carrier/output choice belongs to this geometry key.
     bundle_key = ("make_bundle", _mesh_id, int(nq), int(nb_fi), int(nspinor),
-                  int(mu_out), int(rank), bool(return_coeffs))
+                  int(mu_out), int(rank), bool(return_coeffs), bool(need_x))
     arguments = (psi_fi, energies_fi, lam_fi, coeffs_fi)
     executable, needed = compile_and_price(bundle_key, _build_bundle, arguments)
     from lxkit import memory
@@ -950,7 +961,8 @@ def compute_wfns_fi(
     psi_rmu_Y, psi_rmuT_X, energies_fi, lam_fi, coeffs_fi = executable(*arguments)
     del arguments, psi_fi
 
-    log(f"  bundle: psi_rmu_Y={psi_rmu_Y.shape}, psi_rmuT_X={psi_rmuT_X.shape}")
+    x_desc = "None (need_x=False)" if psi_rmuT_X is None else str(psi_rmuT_X.shape)
+    log(f"  bundle: psi_rmu_Y={psi_rmu_Y.shape}, psi_rmuT_X={x_desc}")
     out = SimpleNamespace(
         n_mu_logical=n_mu, n_mu_carrier=mu_out,
         psi_rmu_Y=psi_rmu_Y,

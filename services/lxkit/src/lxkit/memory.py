@@ -656,12 +656,16 @@ def pool_reservation(total: float, leg) -> float:
 
 def contexts(layouts: int = 1) -> Term:
     """The providers' contexts a route opens where the budget did not withhold them: the first
-    (the leg's ``distributed_context``) under ``linalg = local | auto``; each of ``layouts - 1``
-    further contexts (the leg's ``second_context``: cuSOLVERMp's other grid layout) always."""
+    (the leg's ``distributed_context``) under ``linalg = local | auto`` unless the enforced
+    BFC pool reservation already withheld it; each of ``layouts - 1`` further contexts
+    (the leg's ``second_context``: cuSOLVERMp's other grid layout) always."""
     leg = _leg()
     size, src = getattr(leg, "distributed_context", (0.0, "")) if leg.accelerator else (0.0, "")
     more, more_src = getattr(leg, "second_context", (0.0, "")) if leg.accelerator else (0.0, "")
-    first = size if _RUN.get("linalg", "local") in ("local", "auto") else 0.0
+    first = (
+        0.0 if _RUN.get("first_withheld", False)
+        else (size if _RUN.get("linalg", "local") in ("local", "auto") else 0.0)
+    )
     already_withheld = float(_RUN.get("second_context", 0.0)) > 0.0
     extra = 0.0 if already_withheld else max(0, int(layouts) - 1) * float(more)
     if not extra:
@@ -697,10 +701,12 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[f
     _HOOK["agree"] = agree
     leg, device = _leg(), jax.local_devices()[0]
     stats = device.memory_stats() or {}
+    is_enforced_bfc = False
     if leg is None or not leg.accelerator:
         lim, pending = float(total or 0.0) / max(1, jax.local_device_count()), 0.0
     elif enforced(stats) or not total:
         lim, pending = float(stats.get("bytes_limit", 0)), 0.0
+        is_enforced_bfc = bool(enforced(stats))
     else:
         lim = float(total) - max(float(outside or 0.0), _outside(leg))
         pending = _outside(leg, linalg) - _outside(leg)
@@ -719,7 +725,7 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[f
     reset()
     set_budget(min(deck, rule) if deck > 0 else rule, limit_bytes=lim, linalg=linalg,
                per_node=per_node, platform=str(getattr(device, "device_kind", "") or "cpu"),
-               second_context=second_ctx)
+               second_context=second_ctx, first_withheld=is_enforced_bfc)
     # A smaller user deck limits JAX allocations, not physical host capacity.
     # Withhold only the platform reserve from the live host reader.
     host_reserve = max(0.0, lim - rule)
@@ -730,19 +736,20 @@ def resolve(deck_bytes: float = 0.0, linalg: str = "local", *, total: Optional[f
 
 def set_budget(budget: float, *, limit_bytes: Optional[float] = None, per_node: int = 1,
                platform: str = "test", linalg: str = "local",
-               second_context: float = 0.0) -> None:
+               second_context: float = 0.0, first_withheld: bool = False) -> None:
     """Record the run's figures (:func:`resolve`, or a replay that fakes the card)."""
     lim = float(budget if limit_bytes is None else limit_bytes)
     _RUN.clear()
     _RUN.update(limit=lim, budget=float(budget), reserve=max(0.0, lim - float(budget)),
                 linalg=str(linalg), per_node=int(per_node), platform=str(platform),
-                second_context=max(0.0, float(second_context)))
+                second_context=max(0.0, float(second_context)),
+                first_withheld=bool(first_withheld))
     _HOOK["available"] = None
 
 
 def run() -> dict:
     """The run's figures (empty before :func:`resolve`): limit, budget (the planning budget per
-    device), reserve, linalg, per_node, platform, nmu, second_context."""
+    device), reserve, linalg, per_node, platform, nmu, second_context, first_withheld."""
     return dict(_RUN)
 
 

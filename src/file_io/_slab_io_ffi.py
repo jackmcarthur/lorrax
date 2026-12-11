@@ -117,23 +117,16 @@ def _announce_read_layout(path: str) -> None:
 @contextmanager
 def _large_read_progress(path: str, name: str, *, global_bytes: int,
                          local_bytes: int):
-    """Make a large-file H5Dread distinguishable from a frozen process, without waiting for it.
+    """Make a large H5Dread distinguishable from a frozen process, without waiting for it.
 
-    Rank 0, a file of at least ``_LARGE_READ_LAYOUT_BYTES``: START at dispatch, then a daemon
-    thread polls the result (``is_ready``: no stream synchronization) and prints PROGRESS every
-    ``_READ_HEARTBEAT_SECONDS`` and COMPLETE once the bytes have landed (elapsed from dispatch).
-    Yields ``watch(result)``; the read is never waited for here, so the caller's thread runs on.
-    A dispatch that raises prints FAILED.
+    Rank 0, a read of at least ``_LARGE_READ_LAYOUT_BYTES`` (``global_bytes``): START at
+    dispatch, then a daemon thread polls the result (``is_ready``: no stream synchronization)
+    and prints PROGRESS every ``_READ_HEARTBEAT_SECONDS`` and COMPLETE once the bytes have
+    landed (elapsed from dispatch).  Yields ``watch(result)``; the read is never waited for
+    here, so the caller's thread runs on.  A dispatch that raises prints FAILED.
     """
     pending: list = []
-    if not _rank0():
-        yield pending.append
-        return
-    try:
-        file_bytes = int(os.path.getsize(path))
-    except OSError:
-        file_bytes = -1
-    if file_bytes < _LARGE_READ_LAYOUT_BYTES:
+    if not _rank0() or int(global_bytes) < _LARGE_READ_LAYOUT_BYTES:
         yield pending.append
         return
 

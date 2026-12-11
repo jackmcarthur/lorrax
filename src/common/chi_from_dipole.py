@@ -237,12 +237,17 @@ def read_dipole_h5(
         def _meta():
             with open_h5_settled(str(path), "r") as h5:
                 require_dipole_format(h5.attrs, dipole_path=path)
-                _, nk_l, nb_l, _ = (int(s) for s in h5[DIPOLE_DATASET].shape)
+                sh = tuple(int(s) for s in h5[DIPOLE_DATASET].shape)
+                if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
+                    raise ValueError(
+                        f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
+                        f"1 <= nb_rows <= nb, got {sh}")
+                _, nk_l, nb_rows_l, nb_l = sh
                 has_e = BAND_ENERGIES_DATASET in h5
                 e_np = np.asarray(h5[BAND_ENERGIES_DATASET][:], dtype=np.float64) if has_e else None
-                return nk_l, nb_l, has_e, e_np
+                return nk_l, nb_rows_l, nb_l, has_e, e_np
 
-        nk, nb, has_e, energies_np = rank0_read_payload(
+        nk, nb_rows_file, nb, has_e, energies_np = rank0_read_payload(
             str(path), stage="chi_from_dipole.read_dipole_h5/meta",
             read=_meta, mesh=mesh)
         if nelec is not None and band_rows is None and band_cols is None:
@@ -250,7 +255,7 @@ def read_dipole_h5(
             rows = (nv, nb)
             cols = (0, nv)
         else:
-            rows = (0, nb) if band_rows is None else (int(band_rows[0]), int(band_rows[1]))
+            rows = (0, nb_rows_file) if band_rows is None else (int(band_rows[0]), int(band_rows[1]))
             cols = (0, nb) if band_cols is None else (int(band_cols[0]), int(band_cols[1]))
         nr, nc = rows[1] - rows[0], cols[1] - cols[0]
         if nr <= 0 or nc <= 0:
@@ -258,18 +263,40 @@ def read_dipole_h5(
             if energies_only and has_e:
                 return v_empty, replicate_to_mesh(energies_np, mesh)
             return v_empty, jnp.zeros((nk, max(nr, 0), max(nc, 0)), dtype=jnp.float64)
+        herm_transpose = False
+        if rows[1] > nb_rows_file:
+            if cols[1] <= nb_rows_file and rows[1] <= nb:
+                herm_transpose = True
+            else:
+                raise ValueError(
+                    f"GATE dipole_band_window: {path!s} stores rectangular rows "
+                    f"[0,{nb_rows_file}) x cols [0,{nb}); requested rows={rows}, "
+                    f"cols={cols} cannot be served directly or by Hermiticity.")
         spec = P(None, None, "x", "y")
         rp = int(padded_axis(nr, mesh, name="dipole rows", spec=spec, axis=2).carrier)
         cp = int(padded_axis(nc, mesh, name="dipole cols", spec=spec, axis=3).carrier)
         with SlabIO(str(path), mode="r", mesh=mesh) as io:
-            dipole_sh = io.read_slab(
-                DIPOLE_DATASET,
-                shape=(3, nk, rp, cp),
-                offset=(0, 0, rows[0], cols[0]),
-                valid_shape=(3, nk, nr, nc),
-                dtype=np.complex128,
-                partition_spec=spec,
-            )
+            if herm_transpose:
+                from file_io.restart_bundle import _conj_transpose_yx_to_xy_program
+                v_yx = io.read_slab(
+                    DIPOLE_DATASET,
+                    shape=(3, nk, cp, rp),
+                    offset=(0, 0, cols[0], rows[0]),
+                    valid_shape=(3, nk, nc, nr),
+                    dtype=np.complex128,
+                    partition_spec=P(None, None, "y", "x"),
+                )
+                dipole_sh = _conj_transpose_yx_to_xy_program(mesh)(v_yx)
+                del v_yx
+            else:
+                dipole_sh = io.read_slab(
+                    DIPOLE_DATASET,
+                    shape=(3, nk, rp, cp),
+                    offset=(0, 0, rows[0], cols[0]),
+                    valid_shape=(3, nk, nr, nc),
+                    dtype=np.complex128,
+                    partition_spec=spec,
+                )
         if energies_only:
             if not has_e:
                 raise KeyError(
@@ -290,17 +317,32 @@ def read_dipole_h5(
 
     with open_h5_settled(str(path), "r") as h5:
         require_dipole_format(h5.attrs, dipole_path=path)
-        _, nk, nb, _ = (int(s) for s in h5[DIPOLE_DATASET].shape)
+        sh = tuple(int(s) for s in h5[DIPOLE_DATASET].shape)
+        if len(sh) != 4 or sh[0] != 3 or not (1 <= sh[2] <= sh[3]):
+            raise ValueError(
+                f"{path}: dipole_cart must be (3, nk, nb_rows, nb) with "
+                f"1 <= nb_rows <= nb, got {sh}")
+        _, nk, nb_rows_file, nb = sh
         if nelec is not None and band_rows is None and band_cols is None:
             nv = max(0, min(int(nelec), nb))
             rows = (nv, nb)
             cols = (0, nv)
         else:
-            rows = (0, nb) if band_rows is None else (int(band_rows[0]), int(band_rows[1]))
+            rows = (0, nb_rows_file) if band_rows is None else (int(band_rows[0]), int(band_rows[1]))
             cols = (0, nb) if band_cols is None else (int(band_cols[0]), int(band_cols[1]))
         r_sl = slice(rows[0], rows[1])
         c_sl = slice(cols[0], cols[1])
-        dipole_np = np.asarray(h5[DIPOLE_DATASET][:, :, r_sl, c_sl], dtype=np.complex128)
+        if rows[1] > nb_rows_file:
+            if cols[1] <= nb_rows_file and rows[1] <= nb:
+                v_vc = np.asarray(h5[DIPOLE_DATASET][:, :, c_sl, r_sl], dtype=np.complex128)
+                dipole_np = np.ascontiguousarray(np.conj(np.swapaxes(v_vc, -1, -2)))
+            else:
+                raise ValueError(
+                    f"GATE dipole_band_window: {path!s} stores rectangular rows "
+                    f"[0,{nb_rows_file}) x cols [0,{nb}); requested rows={rows}, "
+                    f"cols={cols} cannot be served directly or by Hermiticity.")
+        else:
+            dipole_np = np.asarray(h5[DIPOLE_DATASET][:, :, r_sl, c_sl], dtype=np.complex128)
         if energies_only:
             if BAND_ENERGIES_DATASET not in h5:
                 raise KeyError(
@@ -317,19 +359,26 @@ def read_dipole_h5(
     return jnp.asarray(dipole_np, dtype=jnp.complex128), jnp.asarray(deltaE_np, dtype=jnp.float64)
 
 
-@functools.partial(jax.jit, static_argnames=('nelec', 'nb', 'omegas_is_scalar', 'delta_is_2d'))
+@functools.partial(jax.jit, static_argnames=('nelec', 'nb', 'omegas_is_scalar', 'delta_is_2d', 'use_vc_herm'))
 def _compute_S_omega_jit(
     dipole_cart, deltaE, f_nk, omegas, pref_c, eta_c,
     *, nelec: int, nb: int, omegas_is_scalar: bool, delta_is_2d: bool,
+    use_vc_herm: bool = False,
 ):
-    """JIT'd body — supports both 3D ``deltaE (nk, nb, nb)`` and 2D ``band_energies (nk, nb)``."""
+    """JIT'd body — supports square or rectangular ``dipole_cart`` and 2D/3D ``deltaE``."""
     c_idx = jnp.arange(nelec, nb)
     v_idx = jnp.arange(0, nelec)
 
-    v_cvk = dipole_cart[:, :, c_idx[:, None], v_idx[None, :]]  # (3,nk,nc,nv)
+    if use_vc_herm:
+        v_vck = dipole_cart[:, :, v_idx[:, None], c_idx[None, :]]  # (3,nk,nv,nc)
+        v_cvk = jnp.conj(jnp.swapaxes(v_vck, -1, -2))              # (3,nk,nc,nv)
+    else:
+        v_cvk = dipole_cart[:, :, c_idx[:, None], v_idx[None, :]]  # (3,nk,nc,nv)
     if delta_is_2d:
         # Compute E_c - E_v on the fly from (nk, nb) band_energies without a full (nk, nb, nb) cube.
         dE_cv = deltaE[:, c_idx, None] - deltaE[:, None, v_idx]
+    elif use_vc_herm:
+        dE_cv = -jnp.swapaxes(deltaE[:, v_idx[:, None], c_idx[None, :]], -1, -2)
     else:
         dE_cv = deltaE[:, c_idx[:, None], v_idx[None, :]]      # (nk,nc,nv)
     f_v = f_nk[:, v_idx]
@@ -340,8 +389,8 @@ def _compute_S_omega_jit(
 
 
 def _S_from_cv(v_cvk, dE_cv, fv_minus_fc, omegas, pref_c, eta_c, *,
-               omegas_is_scalar: bool, mask=None):
-    """S(ω) from the (c, v) block: the one body all entry points trace."""
+               omegas_is_scalar: bool, mask=None, swap_conj: bool = False):
+    """S(ω) from the (c, v) block (or Hermitian-partner (v, c) when ``swap_conj=True``)."""
     v_use = v_cvk if mask is None else jnp.where(mask[None, :, :, :], v_cvk, 0.0 + 0.0j)
 
     def S_one(omega_val):
@@ -351,6 +400,8 @@ def _S_from_cv(v_cvk, dE_cv, fv_minus_fc, omegas, pref_c, eta_c, *,
         denom = de * (w_c * w_c - de * de)
         W = jnp.where(live & (jnp.abs(denom) > 1e-16), fv_minus_fc / denom, 0.0 + 0.0j)
         W = pref_c * W
+        if swap_conj:
+            return jnp.einsum('ancv,ncv,bncv->ab', v_use, W, jnp.conj(v_use), optimize=True)
         return jnp.einsum('ancv,ncv,bncv->ab', jnp.conj(v_use), W, v_use, optimize=True)
 
     if omegas_is_scalar:
@@ -361,6 +412,7 @@ def _S_from_cv(v_cvk, dE_cv, fv_minus_fc, omegas, pref_c, eta_c, *,
 @functools.lru_cache(maxsize=16)
 def _compute_S_omega_sharded_kernel(
     mesh, nelec: int, nb: int, omegas_is_scalar: bool, delta_mode: str,
+    use_vc_herm: bool = False,
 ):
     """2D-sharded ``compute_S_omega`` kernel: zero band-square replication, reduces only ``(nw, 3, 3)``."""
     delta_spec = P(None, "x", "y") if delta_mode == "sharded_3d" else P()
@@ -372,22 +424,33 @@ def _compute_S_omega_sharded_kernel(
         c_off = jax.lax.axis_index("y") * tc
         r_idx = r_off + jnp.arange(tr, dtype=jnp.int32)
         c_idx = c_off + jnp.arange(tc, dtype=jnp.int32)
-        pair_mask = ((r_idx >= nelec) & (r_idx < nb))[None, :, None] & (
-            (c_idx >= 0) & (c_idx < nelec)
-        )[None, None, :]
+        if use_vc_herm:
+            pair_mask = ((r_idx >= 0) & (r_idx < nelec))[None, :, None] & (
+                (c_idx >= nelec) & (c_idx < nb)
+            )[None, None, :]
+        else:
+            pair_mask = ((r_idx >= nelec) & (r_idx < nb))[None, :, None] & (
+                (c_idx >= 0) & (c_idx < nelec)
+            )[None, None, :]
         r_safe = jnp.clip(r_idx, 0, max(nb - 1, 0))
         c_safe = jnp.clip(c_idx, 0, max(nb - 1, 0))
         if delta_mode == "energies_2d":
-            dE_loc = de_in[:, r_safe, None] - de_in[:, None, c_safe]
+            dE_loc = (de_in[:, None, c_safe] - de_in[:, r_safe, None]
+                      if use_vc_herm
+                      else de_in[:, r_safe, None] - de_in[:, None, c_safe])
         elif delta_mode == "sharded_3d":
-            dE_loc = de_in
+            dE_loc = -de_in if use_vc_herm else de_in
         else:
             # Replicated 3D fallback: index only the local (tr, tc) slice.
-            dE_loc = de_in[:, r_safe[:, None], c_safe[None, :]]
-        fv_minus_fc = f_nk[:, None, c_safe] - f_nk[:, r_safe, None]
+            raw_de = de_in[:, r_safe[:, None], c_safe[None, :]]
+            dE_loc = -raw_de if use_vc_herm else raw_de
+        fv_minus_fc = (f_nk[:, r_safe, None] - f_nk[:, None, c_safe]
+                       if use_vc_herm
+                       else f_nk[:, None, c_safe] - f_nk[:, r_safe, None])
         S_local = _S_from_cv(
             v_loc, dE_loc, fv_minus_fc, omegas, pref_c, eta_c,
             omegas_is_scalar=omegas_is_scalar, mask=pair_mask,
+            swap_conj=use_vc_herm,
         )
         return lxkit.ordered_psum(S_local, ("x", "y"))
 
@@ -524,17 +587,31 @@ def compute_S_omega(
     nspinor: int,
     omegas: jnp.ndarray,
     eta: float = 0.0,
+    nb_rows_logical: int | None = None,
 ) -> jnp.ndarray:
     """Compute ``S_{αβ}(ω)`` from full ``dipole_cart`` and either ``deltaE (nk, nb, nb)`` or ``band_energies (nk, nb)``.
 
     When ``dipole_cart`` is 2D-sharded at ``P(None, None, 'x', 'y')`` on a
     multi-device mesh, runs inside ``shard_map`` and reduces only the
     ``(n_omega, 3, 3)`` S-tensor via ``lxkit.ordered_psum`` (zero band-square
-    replication).
+    replication).  Pass ``nb_rows_logical`` when ``dipole_cart`` was loaded
+    from a rectangular ``dipole.h5`` whose ``px``-padded row carrier equals
+    ``nb`` (``nb - px < nb_rows_logical < nb``).
     """
     nb = int(f_nk.shape[1])
     occ0 = jnp.asarray(f_nk[0], dtype=jnp.float64)
     nelec = int(jnp.clip(jnp.sum(occ0 > 0.5), 0, nb))
+    nb_rows_in = int(dipole_cart.shape[2])
+    nb_rows_eff = (min(nb, nb_rows_in) if nb_rows_logical is None
+                   else int(nb_rows_logical))
+    use_vc_herm = (nb_rows_in < nb) or (
+        nb_rows_logical is not None and nb_rows_eff < nb
+    )
+    if use_vc_herm and (nb_rows_eff < nelec or nb_rows_in < nelec):
+        raise ValueError(
+            f"compute_S_omega: rectangular dipole_cart covers {nb_rows_eff} "
+            f"logical rows ({nb_rows_in} stored) < nelec={nelec}; occupied "
+            "states must lie inside stored rows.")
 
     pref = 4.0 / (float(cell_volume) * float(nk_tot) * float(max(nspin, 1)) * float(max(nspinor, 1)))
     omegas_arr = jnp.asarray(omegas, dtype=jnp.complex128)
@@ -556,7 +633,7 @@ def compute_S_omega(
         pref_arg = _ensure_replicated(pref, mesh, dtype=jnp.complex128)
         eta_arg = _ensure_replicated(1j * float(eta), mesh, dtype=jnp.complex128)
         return _compute_S_omega_sharded_kernel(
-            mesh, nelec, nb, omegas_is_scalar, delta_mode,
+            mesh, nelec, nb, omegas_is_scalar, delta_mode, use_vc_herm,
         )(dipole_cart, de_arg, f_arg, w_arg, pref_arg, eta_arg)
 
     pref_c = jnp.asarray(pref, dtype=jnp.complex128)
@@ -564,7 +641,7 @@ def compute_S_omega(
     return _compute_S_omega_jit(
         dipole_cart, deltaE, f_nk, omegas_arr, pref_c, eta_c,
         nelec=nelec, nb=nb, omegas_is_scalar=omegas_is_scalar,
-        delta_is_2d=(deltaE.ndim == 2),
+        delta_is_2d=(deltaE.ndim == 2), use_vc_herm=use_vc_herm,
     )
 
 

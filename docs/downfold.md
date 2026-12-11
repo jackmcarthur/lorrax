@@ -112,7 +112,13 @@ $P = p^2$ on the mesh `('x','y')`; a single device is its $P = 1$ case.
   scatter into `P(None,'x','y')`).
 - **Never loads full parent $\psi$ onto device:** reads only the fit-window
   band slice `[b_lo, b_hi)` of raw-parent `psi_parent_y` (`nk_parent` rows,
-  never unfolded to `nk_tot` in memory).
+  never unfolded to `nk_tot` in memory), and stamps `downfold_provenance/psi_populated_band_range`
+  on the child bundle so narrow-window reads (`WFN.h5` Stage 3) never touch
+  unused bands and downstream readers refuse out-of-window accesses loudly.
+- **Fine-grid `mu_small = auto` budget guard:** when `mu_small = auto` produces
+  a basis large enough to pressure dense `kgrid_fine` BSE memory, the driver
+  warns explicitly so users can choose a compact BSE-window basis (e.g.
+  `mu_small = 24x` or an explicit count) before launching `bse.bse_jax`.
 - **Rectangular Mode-1 parent pair-density Grams:** `S_SS(q)` and `S_SL(q)`
   are computed directly from raw-parent wavefunctions via rectangular
   `isdf.core.c_q_from_psi_sm` (`CUDA` `mathdx` Mode-1 with `equal_windows`,

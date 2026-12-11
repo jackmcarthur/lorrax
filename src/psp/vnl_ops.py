@@ -1909,6 +1909,215 @@ def apply_vnl(psi_G, Z, E_super):
     return _apply_vnl_impl(psi_G, Z, E_super)
 
 
+#: Projector block size for chunked ``[Z, dZ]`` assembly + projection.
+#: Above this threshold (e.g. 192-atom supercells with ``total_R = 2176..3456``),
+#: projector assembly and ``psi_G`` contraction loop over ``R_chunk`` blocks so
+#: peak HBM stays O(R_chunk * nG) instead of materializing full ``(4, total_R, nG)``.
+_VNL_PROJ_CHUNK = 512
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=('l_max', 'eigts_half', 'include_phase_deriv', 'r_chunk', 'total_R'),
+)
+def _project_Z_dZ_chunked_jit(
+    psi_G,
+    kvec, Gk_int,
+    B, dq, G_table, Gp_table,
+    row_beta_idx, row_l, row_m, row_atom_idx, row_cil,
+    atom_tau, atom_tau_cart, eigts_x, eigts_y, eigts_z,
+    *, l_max: int, eigts_half: tuple[int, int, int],
+    include_phase_deriv: bool = False,
+    r_chunk: int = _VNL_PROJ_CHUNK,
+    total_R: int,
+):
+    """Chunked ``[Z, dZ]† psi_G`` -> ``(4, total_R, ns, nb)`` bounded to ``r_chunk`` rows."""
+    nb, ns, nG = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
+    K_crys = Gk_int.astype(jnp.float64) + kvec[None, :]
+    K_cart = K_crys @ B
+    q2 = jnp.sum(K_cart * K_cart, axis=1)
+    nonzero = q2 > 0.0
+    q_safe = jnp.sqrt(jnp.where(nonzero, q2, 1.0))
+    q = jnp.where(nonzero, q_safe, 0.0)
+    K_over_q = jnp.where(nonzero[:, None], K_cart / q_safe[:, None], 0.0)
+
+    G_all, Gp_all = _table_interp_pair(q, dq, G_table, Gp_table)
+    S_all, dS_all = _all_solid_harmonics_and_grad(K_cart, l_max=l_max)
+    phase_atom = _atom_phase_factors(
+        kvec, Gk_int, K_crys, atom_tau, eigts_x, eigts_y, eigts_z,
+        eigts_half=eigts_half)
+
+    psi_2d = psi_G.reshape(nb * ns, nG)
+    R_tot = int(total_R)
+    chunk_R = min(R_tot, max(1, int(r_chunk)))
+    n_blocks = (R_tot + chunk_R - 1) // chunk_R
+    acc_init = jnp.zeros((4, R_tot, ns, nb), dtype=psi_G.dtype)
+
+    def _block(bi, acc):
+        r0 = jnp.minimum(bi * chunk_R, R_tot - chunk_R)
+        rb = jax.lax.dynamic_slice_in_dim(row_beta_idx, r0, chunk_R, axis=0)
+        rl = jax.lax.dynamic_slice_in_dim(row_l, r0, chunk_R, axis=0)
+        rm = jax.lax.dynamic_slice_in_dim(row_m, r0, chunk_R, axis=0)
+        ra = jax.lax.dynamic_slice_in_dim(row_atom_idx, r0, chunk_R, axis=0)
+        rc = jax.lax.dynamic_slice_in_dim(row_cil, r0, chunk_R, axis=0)
+
+        G_r = G_all[rb]
+        Gp_r = Gp_all[rb]
+        S_r = S_all[rl, rm]
+        dS_r = dS_all[:, rl, rm]
+        pref_phase_r = rc[:, None] * phase_atom[ra]
+
+        Z_c = pref_phase_r * (G_r * S_r)
+        GpS_r = Gp_r * S_r
+        dZ_c = pref_phase_r[None, :, :] * (
+            GpS_r[None, :, :] * K_over_q.T[:, None, :]
+            + G_r[None, :, :] * dS_r
+        )
+        if include_phase_deriv:
+            tau_cart_r = atom_tau_cart[ra]
+            dZ_c = dZ_c + (-2j * jnp.pi) * tau_cart_r.T[:, :, None] * Z_c[None, :, :]
+
+        Z_dZ_c = jnp.concatenate([Z_c[None, :, :], dZ_c], axis=0)
+        proj_c = jax.lax.dot_general(
+            jnp.conj(Z_dZ_c.reshape(4 * chunk_R, nG)),
+            psi_2d,
+            (((1,), (1,)), ((), ())),
+        ).reshape(4, chunk_R, nb, ns)
+        proj_c = (proj_c.reshape(4, chunk_R, ns, nb) if ns == 1
+                  else jnp.swapaxes(proj_c, -2, -1))
+        return jax.lax.dynamic_update_slice_in_dim(acc, proj_c, r0, axis=1)
+
+    return jax.lax.fori_loop(0, n_blocks, _block, acc_init)
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=('l_max', 'eigts_half', 'r_chunk', 'total_R'),
+)
+def _project_Z_chunked_jit(
+    psi_G,
+    kvec, Gk_int,
+    B, dq, G_table, Gp_table,
+    row_beta_idx, row_l, row_m, row_atom_idx, row_cil,
+    atom_tau, eigts_x, eigts_y, eigts_z,
+    *, l_max: int, eigts_half: tuple[int, int, int],
+    r_chunk: int = _VNL_PROJ_CHUNK,
+    total_R: int,
+):
+    """Chunked ``Z† psi_G`` -> ``(total_R, ns, nb)`` bounded to ``r_chunk`` rows."""
+    nb, ns, nG = int(psi_G.shape[0]), int(psi_G.shape[1]), int(psi_G.shape[2])
+    K_crys = Gk_int.astype(jnp.float64) + kvec[None, :]
+    K_cart = K_crys @ B
+    G_all = _reduced_radial_values_on_cart(
+        K_cart, dq, G_table, deriv_table=Gp_table)
+    S_all = _all_solid_harmonics(K_cart, l_max=l_max)
+    phase_atom = _atom_phase_factors(
+        kvec, Gk_int, K_crys, atom_tau, eigts_x, eigts_y, eigts_z,
+        eigts_half=eigts_half)
+
+    psi_2d = psi_G.reshape(nb * ns, nG)
+    R_tot = int(total_R)
+    chunk_R = min(R_tot, max(1, int(r_chunk)))
+    n_blocks = (R_tot + chunk_R - 1) // chunk_R
+    acc_init = jnp.zeros((R_tot, ns, nb), dtype=psi_G.dtype)
+
+    def _block(bi, acc):
+        r0 = jnp.minimum(bi * chunk_R, R_tot - chunk_R)
+        rb = jax.lax.dynamic_slice_in_dim(row_beta_idx, r0, chunk_R, axis=0)
+        rl = jax.lax.dynamic_slice_in_dim(row_l, r0, chunk_R, axis=0)
+        rm = jax.lax.dynamic_slice_in_dim(row_m, r0, chunk_R, axis=0)
+        ra = jax.lax.dynamic_slice_in_dim(row_atom_idx, r0, chunk_R, axis=0)
+        rc = jax.lax.dynamic_slice_in_dim(row_cil, r0, chunk_R, axis=0)
+
+        Z_c = (rc[:, None] * phase_atom[ra]) * (G_all[rb] * S_all[rl, rm])
+        proj_c = jax.lax.dot_general(
+            jnp.conj(Z_c), psi_2d, (((1,), (1,)), ((), ())),
+        ).reshape(chunk_R, nb, ns)
+        proj_c = (proj_c.reshape(chunk_R, ns, nb) if ns == 1
+                  else jnp.swapaxes(proj_c, -2, -1))
+        return jax.lax.dynamic_update_slice_in_dim(acc, proj_c, r0, axis=0)
+
+    return jax.lax.fori_loop(0, n_blocks, _block, acc_init)
+
+
+def projector_coefficients_stacked_chunked(
+    psi_G,
+    kvec,
+    Gk_int,
+    setup: VNLSetup,
+    *,
+    r_chunk: int = _VNL_PROJ_CHUNK,
+    include_phase_deriv: bool = False,
+):
+    """Project ``[Z, dZ]† psi_G`` -> ``(4, total_R, ns, nb)`` without full ``Z_dZ`` peak.
+
+    For ``total_R <= r_chunk``, delegates to the single-ZGEMM unchunked path.
+    Above ``r_chunk``, streams projector assembly and contraction in ``r_chunk``
+    blocks via ``lax.fori_loop``, matching the unchunked result to machine
+    precision while keeping transient ``Z_dZ`` HBM bounded by ``4 * r_chunk * nG``.
+    """
+    if setup.Gp_table is None:
+        raise ValueError(
+            "VNLSetup was built with derivatives=False (Gp_table is None); "
+            "rebuild with derivatives=True to compute dZ")
+    nb, ns = int(psi_G.shape[0]), int(psi_G.shape[1])
+    total_R = int(setup.total_R)
+    if not setup.channels or total_R == 0:
+        return jnp.zeros((4, 0, ns, nb), dtype=psi_G.dtype)
+    if total_R <= int(r_chunk):
+        kdata = build_vnl_kdata_traced(
+            kvec, Gk_int, setup, compute_dZ=True,
+            include_phase_deriv=include_phase_deriv)
+        return projector_coefficients_stacked(psi_G, kdata.Z_dZ)
+    return _project_Z_dZ_chunked_jit(
+        psi_G,
+        jnp.asarray(kvec, dtype=jnp.float64),
+        jnp.asarray(Gk_int, dtype=jnp.int32),
+        setup.B_dev, setup.dq_dev, setup.G_table, setup.Gp_table,
+        setup.row_beta_idx, setup.row_l, setup.row_m,
+        setup.row_atom_idx, setup.row_cil,
+        setup.atom_tau, setup.atom_tau_cart,
+        setup.eigts_x, setup.eigts_y, setup.eigts_z,
+        l_max=int(setup.l_max),
+        eigts_half=setup.eigts_half,
+        include_phase_deriv=bool(include_phase_deriv),
+        r_chunk=int(r_chunk),
+        total_R=total_R,
+    )
+
+
+def projector_coefficients_chunked(
+    psi_G,
+    kvec,
+    Gk_int,
+    setup: VNLSetup,
+    *,
+    r_chunk: int = _VNL_PROJ_CHUNK,
+):
+    """Project ``Z† psi_G`` -> ``(total_R, ns, nb)`` with bounded ``r_chunk`` peak."""
+    nb, ns = int(psi_G.shape[0]), int(psi_G.shape[1])
+    total_R = int(setup.total_R)
+    if not setup.channels or total_R == 0:
+        return jnp.zeros((0, ns, nb), dtype=psi_G.dtype)
+    if total_R <= int(r_chunk):
+        Z = build_vnl_kdata_traced(kvec, Gk_int, setup, compute_dZ=False).Z
+        c, _ = projector_coefficients(psi_G, Z)
+        return c
+    return _project_Z_chunked_jit(
+        psi_G,
+        jnp.asarray(kvec, dtype=jnp.float64),
+        jnp.asarray(Gk_int, dtype=jnp.int32),
+        setup.B_dev, setup.dq_dev, setup.G_table, setup.Gp_table,
+        setup.row_beta_idx, setup.row_l, setup.row_m,
+        setup.row_atom_idx, setup.row_cil,
+        setup.atom_tau, setup.eigts_x, setup.eigts_y, setup.eigts_z,
+        l_max=int(setup.l_max),
+        eigts_half=setup.eigts_half,
+        r_chunk=int(r_chunk),
+        total_R=total_R,
+    )
+
+
 def projector_coefficients_stacked(psi_G, Z_dZ):
     """Fused single-ZGEMM projection ``[Z, dZ]† psi_G`` → ``(4, R, ns, nb)``.
 

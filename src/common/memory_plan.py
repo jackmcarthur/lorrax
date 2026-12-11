@@ -175,10 +175,20 @@ def device_memory_limits(
         b = 0.8 * tot
     if lim <= 0.0 and b > 0.0:
         lim = b
-    backend = str(facts.get("backend") or "CPU").upper()
-    if backend == "GPU":
+    ffi_plat = str(facts.get("ffi_platform") or "").strip().upper()
+    raw_backend = str(facts.get("backend") or "").strip().upper()
+    if ffi_plat in ("ROCM", "CUDA"):
+        backend = ffi_plat
+    elif raw_backend == "GPU":
         kind = str(facts.get("device_kind") or "").upper()
-        backend = "ROCM" if ("MI2" in kind or "MI3" in kind or "AMD" in kind) else "CUDA"
+        backend = (
+            "ROCM"
+            if ("MI2" in kind or "MI3" in kind or "AMD" in kind
+                or "GFX" in kind or "RADEON" in kind)
+            else "CUDA"
+        )
+    else:
+        backend = raw_backend or "CPU"
     raw_mesh = facts.get("mesh_shape")
     if raw_mesh is None and runtime is not None and getattr(runtime, "mesh", None) is not None:
         try:
@@ -471,9 +481,13 @@ def _evaluate_gw_stage_model(
     M, QM, F, PsiG, n2 = u["M"], u["QM"], u["F"], u["PsiG"], u["n2"]
     bisp_extra_f = (2.0 * c128 * n_par * int(u["nb"]) * max(ns, 2) * mu_t / ranks) if bispinor else 0.0
     bisp_extra_v = (6.0 * c128 * nq * mu_t * mu_t / ranks) if bispinor else 0.0
-    ctx1, ctx2 = inv._platform_contexts(backend)
-    is_cpu = str(backend or "CUDA").strip().upper() == "CPU"
-    ctx1_pending = 0.0 if layout == "distributed" else ctx1
+    plat_u = str(backend or "CUDA").strip().upper()
+    ctx1, ctx2 = inv._platform_contexts(plat_u)
+    is_cpu = plat_u == "CPU"
+    is_rocm = plat_u == "ROCM"
+    # On ROCm/Frontier (BFC arena), pool_reservation already withheld distributed_context
+    # outside bytes_limit, so ctx1 is never pending at stage time.
+    ctx1_pending = 0.0 if (layout == "distributed" or is_rocm) else ctx1
     tiles_mesh = (mu_raw % px == 0 and mu_raw % py == 0)
     trace = "Wave 24 calibrated inventory"
     st_inv: dict[str, tuple[tuple[str, object], ...]] = {}
@@ -708,7 +722,7 @@ def _evaluate_gw_stage_model(
                 d_rm = dyson_room(mu, nq, ranks, budget, dyson_contexts, ar_t,
                                   q_chunk=qc_t, host_staged_tier=tier)
                 with inv._quiet():
-                    return dyson_lu_workspace(mu, px, py, platform=backend, room=d_rm)
+                    return dyson_lu_workspace(mu, px, py, platform=plat_u, room=d_rm)
             except ValueError:
                 return None
             except RuntimeError:
@@ -718,12 +732,17 @@ def _evaluate_gw_stage_model(
         lu_ws_t2 = _query_lu_ws(2)
         lu_ws_bytes = float(lu_ws.at(ranks)) if lu_ws is not None else 0.0
         lu_ws_t2_bytes = float(lu_ws_t2.at(ranks)) if lu_ws_t2 is not None else None
+        host_share = (
+            None if is_cpu
+            else max(0.0, inv.host_share_for_platform(plat_u) - inv.HOST_BASE)
+        )
         scr_plan = screening_host_staging_plan(
             n_mu=mu, n_q=nq, ranks=ranks, F_bytes=F, budget_bytes=budget,
-            platform=backend, mode=mode, trs_allowed=trs_allowed,
-            persist_w0=persist_w0, contexts_bytes=dyson_contexts,
+            platform=plat_u, mode=mode, trs_allowed=trs_allowed,
+            persist_w0=persist_w0, persist_v=bool(persist_w0 or restart),
+            contexts_bytes=dyson_contexts,
             lu_ws_res_bytes=lu_ws_bytes, lu_ws_t2_bytes=lu_ws_t2_bytes,
-            qc_res=qc, host_budget_bytes=(None if is_cpu else inv.HOST_SHARE),
+            qc_res=qc, host_budget_bytes=host_share,
         )
         scr_host_staged = (scr_plan.mode == "host_staged")
         if scr_host_staged and not is_cpu:
@@ -1597,19 +1616,44 @@ def build_dipole_memory_plan(
     tile = _tile_bytes_default()
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
-        # q=0 velocity sweep (streamed by k-tile when large)
-        vel_out = c128 * nk * ncomp * nb * nb / p
-        k_tile = min(tile, c128 * nb * ns * ng / max(1, p))
+        # q=0 velocity sweep (matches get_dipole_mtxels.should_stream_dipole_k /
+        # dipole_ibz_k_tile + mtxel_sweep psi_tile + psi_g + ket/diag_g panel).
+        p_i = max(1, int(p))
+        psi_per_k = c128 * nb * ns * ng / p_i
+        vel_per_k = c128 * ncomp * nb * nb / p_i
+        max_star = max(1, (nk + nki - 1) // max(1, nki))
+        stream_needed = (
+            nki > 1
+            and float(budget_bytes) > 0.0
+            and (nki * psi_per_k + nk * vel_per_k) > 0.25 * float(budget_bytes)
+        )
+        if stream_needed:
+            cap = min(float(16 << 30), 0.25 * float(budget_bytes))
+            per_ibz_k = psi_per_k + (1.0 + float(max_star)) * vel_per_k
+            kt = max(1, min(nki, int(cap // max(per_ibz_k, 1.0))))
+        else:
+            kt = nki
+        psi_tile_b = float(kt) * psi_per_k
+        # Live inside sweep_matrix_elements: psi_tile + 1-k G-split psi_g +
+        # ket/bra-fused diag_g panel + raw_tile + panel reduce-scatter.
+        ket_panel = min(float(ncomp) * psi_per_k, max(psi_per_k, tile))
+        sweep_ws = (
+            psi_tile_b + psi_per_k + ket_panel
+            + float(kt) * vel_per_k + min(tile, 2.0 * vel_per_k)
+        )
+        unfold_ws = (float(kt) + float(min(nk, kt * max_star))) * vel_per_k
+        vel_peak = max(sweep_ws, unfold_ws)
         out = [
-            StageEstimate("1. q=0 velocity sweep", min(2.0 * tile, vel_out) + k_tile, "O(1)",
-                          f"<mk|v|nk> [{ncomp},{nb},{nb}] + k-tile"),
+            StageEstimate("1. q=0 velocity sweep", vel_peak, "O(1)",
+                          f"psi({kt}k)+diag_g+<v> [{ncomp},{nb},{nb}]"),
         ]
         if with_finite_q:
-            fq_ws = min(2.0 * tile, c128 * nki * nb * nb / p + k_tile)
-            out.append(StageEstimate("2. Finite-q overlap", fq_ws, "O(1)", "e^{iq.r} k-tiles (TILE cap)"))
+            fq_ws = psi_per_k + c128 * nki * nb * nb / p_i + min(tile, c128 * nb * nb / p_i)
+            out.append(StageEstimate("2. Finite-q overlap", fq_ws, "O(1)",
+                                     "psi(1k) + e^{iq.r} overlap"))
         if with_parallel_transport:
             npt = max(1, int(nb_pt or nb))
-            pt_ws = min(2.0 * tile, 6.0 * c128 * npt * npt / p + k_tile)
+            pt_ws = psi_per_k + 6.0 * c128 * npt * npt / p_i
             out.append(StageEstimate(f"{len(out) + 1}. Berry curvature", pt_ws, "O(1)",
                                      f"Berry overlaps U_k [{npt},{npt}]"))
         return tuple(out)
@@ -1643,6 +1687,7 @@ def build_downfold_memory_plan(
     nb_window: int,
     nb_parent: int,
     nspinor: int,
+    nb_projected: int | None = None,
     mode: str = "overlap",
     report_residual: bool = False,
     mesh_shape: tuple[int, int] = (1, 1),
@@ -1665,6 +1710,10 @@ def build_downfold_memory_plan(
     nb_par = max(1, int(nb_parent))
     ns = max(1, int(nspinor))
     is_cur = str(mode or "overlap").strip().lower() == "cur"
+    nb_proj = max(
+        1,
+        int((nb_par if is_cur else nb_win) if nb_projected is None else nb_projected),
+    )
     need_res = bool(report_residual)
     strip_bytes = float(64 << 20)
     tile = _tile_bytes_default()
@@ -1680,14 +1729,18 @@ def build_downfold_memory_plan(
         # Live fit-window wavefunctions: nmu (+ mun when S_LL needed) on L, nmu+mun on S.
         psi_live = (2.0 if (is_cur or need_res) else 1.0) * psi_l_one + 2.0 * psi_s_one
 
-        # 1. Fit-window psi & small basis selection/sampling.
+        # 1. Fit-window psi & small basis selection/sampling (Stage-3 band-chunk buffer).
+        b_chunk = min(256, nb_proj)
         if is_cur:
-            # 1-q S_LL(q=0) for orbit-closed CUR selection alongside fit-window psi.
-            s1 = psi_live + m_ll
+            # 1-q S_LL(q=0) for orbit-closed CUR selection alongside fit-window psi,
+            # or band-chunked parent->child psi_parent_y stream (psi_c_L + psi_c_S).
+            cur_psi_chunk = c128 * b_chunk * nk_p * ns * (mu_l + mu_s) / p
+            s1 = psi_live + max(m_ll, cur_psi_chunk)
             s1_lbl = "psi_win + 1-q S_LL(q=0)/P"
         else:
-            # Fresh psi_S sampling chunk min(256, nb_parent) alongside fit-window psi.
-            psi_s_chunk = c128 * min(256, nb_par) * nk_p * ns * mu_s / p
+            # Fresh psi_S sampling band-chunk buffer: both (nmu, mun) chunk faces of
+            # min(256, nb_projected) bands alongside fit-window psi.
+            psi_s_chunk = 2.0 * c128 * b_chunk * nk_p * ns * mu_s / p
             s1 = psi_live + psi_s_chunk
             s1_lbl = "psi_win + fresh psi_S chunk/P"
 

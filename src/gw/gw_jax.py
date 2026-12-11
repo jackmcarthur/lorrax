@@ -2250,11 +2250,16 @@ def _prepare_oneshot_host_staging(
     if (qp_solver is not QPSolver.SELF_CONSISTENT
             and do_screened
             and not uses_static_photon_response(config)):
-        from .screening import screening_host_staging_plan_for_run
+        from .screening import (
+            _disk_v_restart_allowed,
+            _probe_disk_v,
+            screening_host_staging_plan_for_run,
+        )
         host_staging_plan = screening_host_staging_plan_for_run(
             mode, config, meta, mesh_xy,
             wfns=wfns_screening, V_q=V_q, sym=sym,
             head_channel=getattr(isdf, "head_channel", None),
+            tensors_filename=tensors_filename,
         )
         if (host_staging_plan.mode == "host_staged"
                 and mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM)):
@@ -2294,7 +2299,34 @@ def _prepare_oneshot_host_staging(
             from common import collectives as _coll
             from symmetry_maps import QirrOperator as _QOp
             v_op = _QOp.of(V_q)
-            if not _coll.is_host_spill(v_op.values):
+            _can_drop_v_for_disk = (
+                release_v
+                and bool(getattr(host_staging_plan, "disk_backed_v", False))
+                and tensors_filename is not None
+                and _disk_v_restart_allowed(config, tensors_filename)
+                and _probe_disk_v(tensors_filename, v_op, meta, mesh_xy) is not None
+            )
+            if _can_drop_v_for_disk:
+                v_shape_in = tuple(int(s) for s in v_op.values.shape)
+                v_dtype_in = np.dtype(v_op.values.dtype)
+                v_sh_in = v_op.values.sharding
+                _was_spill = _coll.is_host_spill(v_op.values)
+                _coll.release_host_spill(v_op.values)
+                V_q = (
+                    v_op if isinstance(v_op.values, _coll.QHostSpill)
+                    else _dc.replace(
+                        v_op,
+                        values=_coll.allocate_q_host_spill(v_shape_in, v_dtype_in, v_sh_in),
+                    )
+                )
+                if hasattr(isdf, "V_qmunu"):
+                    isdf.V_qmunu = None
+                log.info(
+                    f"  [screening disk_backed_v] dropped V_q "
+                    f"({'host spill' if _was_spill else 'GPU HBM directly, 0 B D2H'}); "
+                    f"Stage 2 will stream 1-q V_qmunu from {os.path.basename(tensors_filename)}"
+                )
+            elif not _coll.is_host_spill(v_op.values):
                 V_q = _dc.replace(
                     v_op,
                     values=_coll.ensure_q_host_spill(v_op.values, consume=bool(release_v)),

@@ -648,8 +648,8 @@ def qp_window_dipoles(dipole_cart, delta_e, qp, *, mesh_xy, output_shape):
     q0, q1 = (int(b) for b in qp["band_range"])
     split, logical = int(qp["n_occ"]) - q0, q1 - q0
     nc, nv = map(int, output_shape)
-    width = int(dipole_cart.shape[-1])
-    if dipole_cart.shape[-2] != width or width < logical:
+    row_w, col_w = int(dipole_cart.shape[-2]), int(dipole_cart.shape[-1])
+    if row_w < logical or col_w < logical:
         raise ValueError("QP dipoles require the complete active band square")
     face = NamedSharding(mesh_xy, P(None, "x", "y"))
     rep = NamedSharding(mesh_xy, P())
@@ -694,8 +694,8 @@ def qp_window_dipoles(dipole_cart, delta_e, qp, *, mesh_xy, output_shape):
         ev_host = np.asarray(qp["eps_v"], dtype=np.float64)
 
     u_val, u_cond = (device_put_process_local(np.pad(u_arr,
-        ((0, 0), (0, width - logical), (0, n - int(u_arr.shape[-1])))), face)
-        for u_arr, n in ((u_val_host, nv), (u_cond_host, nc)))
+        ((0, 0), (0, w_ax - logical), (0, n - int(u_arr.shape[-1])))), face)
+        for u_arr, w_ax, n in ((u_val_host, col_w, nv), (u_cond_host, row_w, nc)))
     args = (v_run, de_run, u_cond, u_val,
             device_put_process_local(ec_host, rep),
             device_put_process_local(ev_host, rep))
@@ -706,8 +706,8 @@ def qp_window_dipoles(dipole_cart, delta_e, qp, *, mesh_xy, output_shape):
     executable = _compiled_qp_dipole_program(
         mesh_xy, split, logical, int(qp["n_cond"]), int(qp["n_val"]), signature)
     batch = 3 * int(v_run.shape[1])
-    shapes = (((batch, width, width), (batch, width, nv)),
-              ((batch, nc, width), (batch, width, nv)))
+    shapes = (((batch, row_w, col_w), (batch, col_w, nv)),
+              ((batch, nc, row_w), (batch, row_w, nv)))
     # Both terms of (3) contain these two GEMMs. Charge every queried
     # native workspace, even if independent branches may execute together.
     scratch = 2 * sum(matmul_workspace_bytes_per_rank(mesh_xy, pair, np.complex128,
@@ -737,15 +737,16 @@ def _qp_dipole_program(mesh_xy, split, logical, nc, nv):
         return dla.matmul(a, b, mesh=mesh_xy, transa=transa,
                           backend="distributed", batched_route="auto")
     def compute(v, de, uc, uv, ec, ev):
-        nk, width = int(v.shape[1]), int(v.shape[-1])
-        i, j = jnp.arange(width)[:, None], jnp.arange(width)[None, :]
+        nk = int(v.shape[1])
+        row_w, col_w = int(v.shape[-2]), int(v.shape[-1])
+        i, j = jnp.arange(row_w)[:, None], jnp.arange(col_w)[None, :]
         physical = (i < logical) & (j < logical)
         cross = physical & ((i < split) != (j < split))
         w = jnp.where(cross[None, None], v / jnp.where(cross[None], de, 1.)[None], 0.)
         same = jnp.where((physical & ~cross)[None, None], v, 0.)
         repeat = lambda u: jnp.broadcast_to(u[None], (3, *u.shape)).reshape(3 * nk, *u.shape[1:])
         uv, uc = repeat(uv), repeat(uc)
-        rotate = lambda a: product(uc, product(a.reshape(3 * nk, width, width), uv), "C").reshape(3, nk, uc.shape[-1], uv.shape[-1])
+        rotate = lambda a: product(uc, product(a.reshape(3 * nk, row_w, col_w), uv), "C").reshape(3, nk, uc.shape[-1], uv.shape[-1])
         delta = jnp.pad(ec, ((0, 0), (0, uc.shape[-1] - nc)))[:, :, None] - jnp.pad(ev, ((0, 0), (0, uv.shape[-1] - nv)))[:, None, :]
         live = (jnp.arange(uc.shape[-1])[:, None] < nc) & (jnp.arange(uv.shape[-1])[None, :] < nv)
         delta = jnp.where(live[None], delta, jnp.inf)
