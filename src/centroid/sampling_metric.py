@@ -362,7 +362,7 @@ def build_feature_metric_diagonal(
     distinct symmetry row accumulates its weighted parent fields, and the
     FFT-grid pullback of that row is applied once at the end.
 
-    ``band_sink`` (EXPERIMENT, charge mode only; default ``None``: nothing of
+    ``band_sink`` (the refinement's face step, charge mode only; default ``None``: nothing of
     it runs and the sweep is what it was).  The Coulomb refinement's face
     step needs random combinations of the same bands this sweep loads
     (:mod:`centroid.refine_sketch`), so it is shown every band chunk here

@@ -1,13 +1,13 @@
 """The weight sweep of the sampling stage shows its band chunks to the face step's mixer, on the real loader.
 
-``sampling_metric.build_feature_metric_diagonal(band_sink=...)`` (EXPERIMENT, ``kmeans_cli --refine-step face``)
+``sampling_metric.build_feature_metric_diagonal(band_sink=...)`` (the face step, the default of ``kmeans_cli``)
 runs here on the hsuite fixture (9 raw k rows, 9 bands, two spinor components) behind a real ``WfnLoader`` (eager
 backend) on an emulated 2 x 2 mesh in one process, with the sweep's own chunk plan (one k chunk, one load per band
 segment: bands [0, 3), [3, 5), [5, 9) on this file) and with a plan of 3 k and 2 bands per load.
 
 (a) The sink changes nothing of the sweep: with and without it the loads are the same calls in the same order,
     and the weight and the two window densities are the same bit for bit.  Without the argument no sink code
-    runs (the function's default), which is every run but ``--refine-step face``.
+    runs (the function's default): every run without refinement, and ``--refine-step kernel``.
 (b) The bands a ``refine_sketch.ChunkMixer`` forms from the sweep's chunks are the bands the intake's own read
     of the file returns (``mix_band_chunks`` on the loader's band-sharded read of the raw rows), and the host
     product of the mixing rows with the bands; the window of the refinement lies inside the sweep's bands.
@@ -16,6 +16,14 @@ segment: bands [0, 3), [3, 5), [5, 9) on this file) and with a plan of 3 k and 2
 (d) The kernel step's stash of the whole window (``retain_psi_out``) and the sink exclude each other; the stash
     alone is made as before.
 (e) The driver's own call of the sweep (``kmeans_cli._resolve_weight``) hands the sink through.
+(f) The TIMING table of such a run shows the feature weight with its two parts, the band chunks read and the band
+    sink (``kmeans_cli.BAND_SINK_STAGES`` on the sweep's own timing sections).
+(g) Which files feed the sink (``refine_stage.full_grid_rows``), on small synthetic files behind the real loader:
+    a file whose rows are the grid's k is one whether it wrote its k inside the first zone or, as Quantum
+    ESPRESSO's automatic grids do, between -1/2 and 1/2 (the symmetry service lists the grid in [0, 1), so the
+    k and the plane-wave tables of such rows differ from the grid's by a reciprocal vector while the coefficients
+    are the same slot by slot), and whatever the order of its rows.  A file whose header carries an operation
+    that maps rows onto each other is read through the loader's unfolding, and the line says so.
 """
 from __future__ import annotations
 
@@ -26,6 +34,54 @@ import numpy as np
 import pytest
 
 FIXTURE = Path(__file__).resolve().parents[1] / "hsuite" / "fixture" / "WFN.h5"
+NA_FIXTURE = Path(__file__).resolve().parents[1] / "hsuite" / "fixture_na" / "WFN.h5"
+
+
+def _full_grid_file(out_path, grid, *, order="grid", ntran=1, nb=4):
+    """A small ``WFN.h5`` whose rows are the full ``grid`` of k (the recipe of
+    ``tests/gates/gate_kmeans_capacity_cli.py`` on the header of the Na fixture): ``nb`` orthonormal bands (two
+    occupied) on five plane waves per k.  ``order``: ``"grid"`` (k in [0, 1), the last index fastest: the order
+    of the symmetry service), ``"wrapped"`` (the same order, components above 1/2 written negative), ``"first"``
+    (the first index fastest).  ``ntran = 2`` adds the inversion to the header."""
+    import h5py
+    kpts = np.array(list(np.ndindex(*grid)), dtype=np.float64) / np.array(grid, dtype=np.float64)
+    if order == "first":
+        kpts = np.array([idx[::-1] for idx in np.ndindex(*grid[::-1])], dtype=np.float64) / np.array(grid, float)
+    elif order == "wrapped":
+        kpts = np.where(kpts > 0.5, kpts - 1.0, kpts)
+    nk, ng = len(kpts), 5
+    gvec = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0]], np.int32)
+    rng = np.random.default_rng(7)
+    coeff = rng.standard_normal((nb, 1, nk * ng, 2))
+    for k in range(nk):                         # orthonormal bands at every k
+        c = coeff[:, 0, k * ng:(k + 1) * ng, 0] + 1j * coeff[:, 0, k * ng:(k + 1) * ng, 1]
+        q, _ = np.linalg.qr(c.T)
+        coeff[:, 0, k * ng:(k + 1) * ng, 0], coeff[:, 0, k * ng:(k + 1) * ng, 1] = q.T.real, q.T.imag
+    with h5py.File(NA_FIXTURE, "r") as source, h5py.File(out_path, "w") as out:
+        source.copy("mf_header", out)
+
+        def replace(name, value):
+            if name in out:
+                del out[name]
+            out.create_dataset(name, data=value)
+        replace("mf_header/gspace/FFTgrid", np.array([6, 6, 6], np.int32))
+        replace("mf_header/gspace/components", gvec)
+        replace("mf_header/gspace/ng", np.int32(ng))
+        el = np.tile(np.linspace(-0.5, 0.5, nb)[None, None, :], (1, nk, 1))
+        occ = np.tile((np.arange(nb) < 2).astype(np.float64)[None, None, :], (1, nk, 1))
+        for name, value in dict(
+                nrk=np.int32(nk), mnband=np.int32(nb), nspin=np.int32(1), nspinor=np.int32(1),
+                ngk=np.full(nk, ng, np.int32), ngkmax=np.int32(ng), kgrid=np.array(grid, np.int32),
+                shift=np.zeros(3), w=np.full(nk, 1.0 / nk), rk=kpts,
+                ifmin=np.ones((1, nk), np.int32), ifmax=np.full((1, nk), 2, np.int32), el=el, occ=occ).items():
+            replace("mf_header/kpoints/" + name, value)
+        ops = np.stack([np.eye(3, dtype=np.int32), -np.eye(3, dtype=np.int32)])[:ntran]
+        replace("mf_header/symmetry/ntran", np.int32(ntran))
+        replace("mf_header/symmetry/mtrx", ops)
+        replace("mf_header/symmetry/tnp", np.zeros((ntran, 3)))
+        out.create_dataset("wfns/gvecs", data=np.tile(gvec, (nk, 1)))
+        out.create_dataset("wfns/coeffs", data=coeff)
+    return str(out_path)
 
 
 def _mesh22():
@@ -141,7 +197,8 @@ def test_the_drivers_weight_call_hands_the_sink_to_the_sweep(tmp_path, monkeypat
     chain.ensure_auto_refine_deck(tmp_path / "h2")
     monkeypatch.chdir(tmp_path / "h2")
     stage = {name: argv for name, _, argv in chain.STAGES}["kmeans_auto_refine"]
-    args = cli.build_parser().parse_args(list(stage) + ["--refine-step", "face"])
+    args = cli.build_parser().parse_args(list(stage))        # the stage's own arguments: the face step by default
+    assert args.refine_step == "face"
     cli._load_deps()
     args.sigma_ncond = None
     args.sigma_deck, wfn_path = cli._resolve_deck(args)
@@ -174,9 +231,87 @@ def test_the_drivers_weight_call_hands_the_sink_to_the_sweep(tmp_path, monkeypat
         assert fed[3] == plain[3] == occupied
         got = mixer.result()
         assert mixer.declined is None and got.shape == (nk, rows.shape[0], ns, ng) and np.abs(got).max() > 1e-3
+        # (f) the sweep timed its reads and the sink under the names the driver's TIMING rows read
+        from common import timing
+        from runtime.run_session import RunSession
+        from types import SimpleNamespace
+        assert {"metric.load", "metric.band_sink"} <= {str(r["name"]) for r in timing.records()}
+        with timing.section("setup.weight"):
+            weight(band_sink=ChunkMixer(rows, h0, nk, ns, ng, mesh))
+        stages = list(cli.BAND_SINK_STAGES) + list(cli.KMEANS_STAGES[1:])
+        table = RunSession.stage_rows(SimpleNamespace(_stages=stages, prefix="kmeans", debug=True))
+        assert [(r[0], r[3]) for r in table[1:5]] == [
+            ("wavefunction setup", 0), ("feature weight", 0), ("band chunks read", 1),
+            ("band sink: the refinement's bands mixed", 1)]
+        seconds = {r[0]: r[1] for r in table}
+        assert seconds["feature weight"] > 0.0 and seconds["band sink: the refinement's bands mixed"] > 0.0
+        assert seconds["band chunks read"] > 0.0
         with pytest.raises(ValueError, match="exclude each other"):
             weight(band_sink=ChunkMixer(rows, h0, nk, ns, ng, mesh), psi_stash={})
         stash = {}
         stashed = weight(psi_stash=stash)                                     # the kernel step's call, as before
         np.testing.assert_array_equal(stashed[0], plain[0])
         assert stash["union_lo"] <= h0 and stash["union_hi"] >= h1
+
+
+def test_files_that_hold_the_full_grid_feed_the_sink_however_they_wrote_their_k(tmp_path):
+    """(g) ``full_grid_rows`` behind the real loader, then ``keep_face_bands``, the real sweep and ``face_bands``:
+    the bands handed to the face step are the loader's own unfolded bands of every k of the grid, and the line
+    says where they came from."""
+    from types import SimpleNamespace
+
+    from wfn_loader import IBZRows, WfnLoader
+
+    from centroid import refine_stage
+    from centroid.sampling_metric import build_feature_metric_diagonal
+
+    if not NA_FIXTURE.exists():
+        pytest.skip("the hsuite Na fixture is not in this checkout")
+    mesh = _mesh22()
+    nb = 4
+    args = SimpleNamespace(refine_sketch="0,0,0", refine_step="face", seed=3)      # every block exact: bands as read
+    windows = ((0, nb), (0, nb))
+    geometry = dict(hull=(0, nb), left_rel=(0, nb), right_rel=(0, nb), n_occ_rel=2, n_points=40)
+    cases = (("grid", 1, list(range(9)), None, True),
+             ("wrapped", 1, list(range(9)), None, True),
+             ("first", 1, [0, 3, 6, 1, 4, 7, 2, 5, 8], None, False),
+             ("grid", 2, None, "the symmetry maps reach the 9 k of the grid from 5 rows of the file by operations of "
+                               "the crystal", False))
+    for order, ntran, rows_want, why_want, sweeps in cases:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            wfn = WfnLoader(_full_grid_file(tmp_path / f"{order}_{ntran}.h5", (3, 3, 1), order=order, ntran=ntran))
+            wfn.adopt_mesh(mesh)
+            sym = wfn.symmetry()
+            k_full = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
+            cells = np.asarray(wfn.box_index(k="full_bz"))
+            nk = len(k_full)
+            assert nk == 9 and int(wfn.nkpts) == 9
+            rows, why = refine_stage.full_grid_rows(wfn, sym, k_full, cells)
+            assert why == why_want and (None if rows is None else rows.tolist()) == rows_want, (order, ntran)
+            raw = IBZRows(tuple(range(nk)))
+            if order == "wrapped":
+                # what the file wrote is not what the service lists, and the tables of those rows are shifted
+                assert np.abs(np.asarray(wfn.kvecs(k=raw)) - k_full).max() == 1.0
+                assert not np.array_equal(np.asarray(wfn.box_index(k=raw)), cells)
+            kept = refine_stage.keep_face_bands(args, wfn, sym, mesh, windows=windows, deck=None)
+            assert (kept is None) == (rows is None)
+            if sweeps:                          # the driver's order: the sweep feeds the mixer, the stage takes it
+                build_feature_metric_diagonal(wfn, sym, (0, 2), (0, 2), gamma_mode="charge", dist_mesh=mesh,
+                                              verbose=False, return_densities=True, density_windows=windows,
+                                              band_sink=kept.mixer)
+            elif kept is not None:
+                kept.drop()                     # (the weight sweep of this tree refuses a file in another row order)
+                kept = None
+            got = refine_stage.face_bands(args, wfn, sym, mesh, kvecs_full=k_full, cells=cells, kept=kept, **geometry)
+            unfolded = np.stack([np.asarray(wfn.load_process_local(bands=(0, nb), k=[i]))[0] for i in range(nk)])
+        np.testing.assert_array_equal(got.carried[:, :nb], unfolded)               # the left block: the bands as read
+        text = got.text()
+        if sweeps:
+            assert "read as the bands the weight sweep kept (its band-sharded chunks, mixed on the devices there" in text
+        elif rows is not None:
+            assert text.endswith("read as band-sharded chunks of the file, mixed on the devices")
+        else:
+            assert text.endswith("read as each process the window of its own k (unfolded by the loader), mixed on "
+                                 f"its device ({why_want})")
+

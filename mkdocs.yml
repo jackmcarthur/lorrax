@@ -139,6 +139,7 @@ nav:
       - Charge zeta fit (route G): architecture/zeta_fit_mubatch.md
       - Face-psi zeta fitting: architecture/zeta_fit_face_psi_cct.md
       - Fractional chi0 response face: architecture/fractional_chi0_response_face.md
+      - Coulomb refinement, the face step: architecture/refine_face.md
       - Tangential W (implementation): architecture/tangential_model.md
       - Tangential W for bispinor sectors: architecture/bispinor_tangential_w.md
       - Four-current wiring: architecture/four_current_wiring.md

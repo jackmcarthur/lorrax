@@ -150,7 +150,8 @@ def test_first_columns_of_a_wider_sketch_are_the_sketch():
 
 
 def test_parser_and_the_rule():
-    from centroid.refine_sketch import default_sketch, fitted_sketch, parse_sketch
+    from centroid.refine_sketch import (default_sketch, fitted_sketch, floor_sketch, pairs_per_point,
+                                        parse_sketch)
     assert parse_sketch(None) is None and parse_sketch('') is None
     assert parse_sketch('0,0,0') == (0, 0, 0)                                  # every block exact, not "unset"
     assert parse_sketch('64,32,128') == (64, 32, 128) and parse_sketch(' 0, 0 ,96') == (0, 0, 96)
@@ -177,6 +178,19 @@ def test_parser_and_the_rule():
     assert fitted_sketch(17496, 9, fits_below(0)) == ((32, 32, 64), 64)        # nothing fits: the smallest, as is
     assert tried == [(64, 64, 128), (48, 48, 96)]                              # K = 32 is not asked: the caller's
     assert fitted_sketch(2187, 9, fits_below(0)) == ((32, 32, 64), None)       # the rule's K is already the smallest
+    # ... and never below 1.5 pairs per point: K x 3 K x n_k >= 1.5 N (9 k: 32 up to 18432 points, then 48)
+    assert [floor_sketch(n, 9) for n in (10, 17496, 18432, 18433, 21870, 41472, 41473)] == [32, 32, 32, 48, 48, 48, 64]
+    for n, nk in ((17496, 9), (21870, 9), (30000, 1), (200000, 8)):
+        k = floor_sketch(n, nk)
+        assert k % 16 == 0 and k >= 32 and k * 3 * k * nk >= 1.5 * n
+        assert k == 32 or (k - 16) * 3 * (k - 16) * nk < 1.5 * n
+        assert k <= default_sketch(n, nk)[0]
+    del tried[:]
+    assert fitted_sketch(21870, 9, fits_below(0)) == ((48, 48, 96), 64)        # the floor, not 32: the caller's
+    assert tried == [(64, 64, 128)]
+    assert fitted_sketch(21870, 9, fits_below(1000)) == ((64, 64, 128), None)
+    # the pairs of the runs that hold at K = 32 on 9 k
+    assert [round(pairs_per_point(9, 32, 96, n), 1) for n in (13122, 15309, 17496)] == [2.1, 1.8, 1.6]
 
 
 def test_only_the_empty_block_shares_the_exact_bands():
@@ -416,11 +430,14 @@ class _Loader:
 
     ``full``: the file stores every full-zone k as its own raw row (identity operation).  Otherwise the file is
     symmetry-reduced (half as many raw rows) and only the loader's unfolding serves a full-zone k.  ``shuffled``:
-    the tables say "full grid" but the raw G lists are not the full-zone ones."""
+    the tables say "full grid" but the raw G lists are not the full-zone ones.  ``row_of_k``: the file row that
+    holds each k of the grid (the file wrote its k in another order than the symmetry service lists them)."""
 
-    def __init__(self, psi, mesh, *, full=True, shuffled=False):
+    def __init__(self, psi, mesh, *, full=True, shuffled=False, row_of_k=None):
         self.psi, self.mesh, self.full, self.shuffled = psi, mesh, full, shuffled
         nk = psi.shape[0]
+        self.row_of_k = np.arange(nk) if row_of_k is None else np.asarray(row_of_k)
+        self.k_of_row = np.argsort(self.row_of_k)
         self.nkpts = nk if full else nk // 2
         self.nspinor, self.ngkmax = psi.shape[2], psi.shape[3]
         self._kvecs = np.arange(3 * nk, dtype=np.float64).reshape(nk, 3) / (3 * nk)
@@ -431,12 +448,13 @@ class _Loader:
         from types import SimpleNamespace
         nk = self.psi.shape[0]
         if self.full:
-            return SimpleNamespace(irr_idx_k=np.arange(nk), sym_idx_k=np.zeros(nk, dtype=np.int64))
+            return SimpleNamespace(irr_idx_k=self.row_of_k.copy(), sym_idx_k=np.zeros(nk, dtype=np.int64))
         return SimpleNamespace(irr_idx_k=np.arange(nk) // 2, sym_idx_k=np.arange(nk) % 2)
 
     def _rows(self, k):
+        """The k of the grid behind the file rows asked for (``None``: the full zone was asked)."""
         from wfn_loader import IBZRows
-        return list(k.rows) if isinstance(k, IBZRows) else None
+        return [int(self.k_of_row[r]) for r in k.rows] if isinstance(k, IBZRows) else None
 
     def kvecs(self, *, k="full_bz"):
         rows = self._rows(k)
@@ -469,7 +487,7 @@ class _Loader:
 def test_stage_intake_reads_band_sharded_chunks_or_each_process_its_own_k():
     from types import SimpleNamespace
     from centroid.refine_sketch import apply_sketch, sketch_plan
-    from centroid.refine_stage import face_bands, file_holds_full_grid
+    from centroid.refine_stage import face_bands, file_holds_full_grid, full_grid_rows
     mesh = _mesh22()
     rng = np.random.default_rng(21)
     nk, ns, ng = 6, 2, 17
@@ -480,10 +498,18 @@ def test_stage_intake_reads_band_sharded_chunks_or_each_process_its_own_k():
     want_sk = np.stack([apply_sketch(psi[k, 4:47], blocks) for k in range(nk)])
     near = np.arange(10) >= 6                                   # the upper four of the ten left bands are judged
     exact_file_bands = [4 + 2 + 6, 4 + 2 + 7, 4 + 2 + 8, 4 + 2 + 9] + list(range(4, 13))    # then the 9 occupied
-    for kind, kw in (("full", {}), ("reduced", dict(full=False)), ("shuffled", dict(shuffled=True))):
+    reasons = dict(full=None, permuted=None,
+                   reduced="the file stores 3 k for the 6 k of the grid",
+                   shuffled="the plane-wave lists of the file's rows are not those of the grid's k slot by slot")
+    for kind, kw in (("full", {}), ("permuted", dict(row_of_k=[4, 0, 5, 2, 1, 3])), ("reduced", dict(full=False)),
+                     ("shuffled", dict(shuffled=True))):
         wfn = _Loader(psi, mesh, **kw)
         sym = wfn.symmetry()
-        assert file_holds_full_grid(wfn, sym, wfn.kvecs(), wfn.box_index()) == (kind == "full")
+        rows_found, why = full_grid_rows(wfn, sym, wfn.kvecs(), wfn.box_index())
+        assert why == reasons[kind] and (rows_found is None) == (kind in ("reduced", "shuffled"))
+        if rows_found is not None:                                  # the file row of each k of the grid
+            assert rows_found.tolist() == ([4, 0, 5, 2, 1, 3] if kind == "permuted" else list(range(nk)))
+        assert file_holds_full_grid(wfn, sym, wfn.kvecs(), wfn.box_index()) == (kind in ("full", "permuted"))
         got = face_bands(args, wfn, sym, mesh, hull=hull, left_rel=left_rel, right_rel=right_rel,
                          n_occ_rel=n_occ_rel, kvecs_full=wfn.kvecs(), cells=wfn.box_index(), n_points=2187,
                          near=near)
@@ -498,12 +524,14 @@ def test_stage_intake_reads_band_sharded_chunks_or_each_process_its_own_k():
         np.testing.assert_array_equal(got.read_sketch(3), got.carried[3, :16])
         np.testing.assert_array_equal(got.read_exact(5), got.carried[5, 16:])
         kinds = {c[0] for c in wfn.calls}
-        assert kinds == ({"load"} if kind == "full" else {"local"})
+        assert kinds == ({"load"} if kind in ("full", "permuted") else {"local"})
         assert all(4 <= c[1] < c[2] <= 47 for c in wfn.calls)                        # only the hull is ever read
-        if kind == "full":
-            assert "band-sharded chunks of the file" in got.text()
-        else:
-            assert sorted(c[3][0] for c in wfn.calls) == list(range(nk)) and "its own k" in got.text()
+        if kind in ("full", "permuted"):
+            assert got.text().endswith("read as band-sharded chunks of the file, mixed on the devices")
+        else:                                   # ... and the line says which condition of the full grid failed
+            assert sorted(c[3][0] for c in wfn.calls) == list(range(nk))
+            assert got.text().endswith("read as each process the window of its own k (unfolded by the loader), "
+                                       f"mixed on its device ({reasons[kind]})")
         assert "blocks of 10, 9 and 34 bands as 5, 4 and 7 (random combinations/random combinations/random " \
                "combinations; sizes 5,4,7 from --refine-sketch); 16 bands in the descent" in got.text()
         assert "the estimate on the 4 left bands within 10 eV of the gap x 9 occupied right bands, exact" \
@@ -557,8 +585,10 @@ def test_bands_kept_from_the_weight_sweep_are_the_intakes(monkeypatch):
     windows = ((2, 52), (0, 120))                # 50 left bands, 40 occupied and 80 empty right bands
     geometry = dict(hull=(0, 120), left_rel=(2, 52), right_rel=(0, 120), n_occ_rel=40)
 
+    row_of_k = []                               # the file row of each k of the grid; [] = the grid's own order
+
     def loader(**kw):
-        wfn = _Loader(psi, mesh, **kw)
+        wfn = _Loader(psi, mesh, **dict(dict(row_of_k=row_of_k or None), **kw))
         wfn.occs = np.repeat([[1.0] * 40 + [0.0] * 80], nk, axis=0)
         return wfn
 
@@ -648,11 +678,27 @@ def test_bands_kept_from_the_weight_sweep_are_the_intakes(monkeypatch):
     assert reads > 0 and "were not used: a k chunk of 3 k needs " in got.text()
     monkeypatch.undo()
 
+    # a file whose rows hold the grid's k in another order: the sweep shows file rows (0, 1, 2, ...), the mixer
+    # files each under the k it holds, and the bands handed over are again the intake's, with nothing read after
+    row_of_k[:] = [4, 0, 5, 2, 1, 3]
+    ref, got, reads = both(rule)
+    same_bands(ref, got)
+    assert reads == 0 and "read as the bands the weight sweep kept" in got.text()
+    plain = _Loader(psi, mesh)
+    plain.occs = np.repeat([[1.0] * 40 + [0.0] * 80], nk, axis=0)
+    in_order = face_bands(rule, plain, plain.symmetry(), mesh, kvecs_full=plain.kvecs(), cells=plain.box_index(),
+                          n_points=100, **geometry)
+    np.testing.assert_allclose(got.carried[:, :got.n_sketch], in_order.carried[:, :in_order.n_sketch],
+                               rtol=1e-12, atol=1e-12)              # the bands of the grid's k, whatever the file order
+    del row_of_k[:]
+
     # nothing is kept, and nothing runs, where the sweep's chunks cannot serve
     wfn = loader()
     keep = lambda args, w=wfn: keep_face_bands(args, w, w.symmetry(), mesh, windows=windows, deck=None)
     assert keep(SimpleNamespace(refine_sketch=None, refine_step="kernel", seed=3)) is None
-    assert keep(SimpleNamespace(seed=3)) is None                               # no --refine-step: the kernel
+    bare = keep(SimpleNamespace(seed=3))                                       # no --refine-step: the face step
+    assert bare is not None and bare.mixer is not None
+    bare.drop()
     assert keep(rule, loader(full=False)) is None                              # each process reads its own k
     assert keep(rule, loader(shuffled=True)) is None
     kept = keep(rule)
@@ -661,8 +707,15 @@ def test_bands_kept_from_the_weight_sweep_are_the_intakes(monkeypatch):
     assert kept.mixer is None and kept.take(blocks=[], bands=kept.bands, seed=3, **geometry)[3] == \
         "they were taken before"
     monkeypatch.setattr(refine_sketch, "KEEP_HOST_BYTES", nk * 260 * ns * ng * 16 - 1)
-    assert keep(rule) is None                                                  # above the host allowance
+    over = keep(rule)                                                          # above the host allowance: no mixer,
+    assert over is not None and over.mixer is None                             # and the reason for the line
+    assert over.declined == "they would take 0.0 GiB on the host of every process, above the 0 GiB kept"
     assert not wfn.calls                                                       # deciding reads no band
+    common = dict(kvecs_full=wfn.kvecs(), cells=wfn.box_index(), n_points=100, **geometry)
+    read = face_bands(rule, wfn, wfn.symmetry(), mesh, kept=over, **common)
+    assert read.text().endswith("read as band-sharded chunks of the file, mixed on the devices (the bands of the "
+                                "weight sweep were not used: they would take 0.0 GiB on the host of every "
+                                "process, above the 0 GiB kept)")
 
 
 def test_where_the_orbitals_come_from():
