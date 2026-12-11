@@ -670,9 +670,9 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
         tail_t_arg = (plan_tables[1:],) if traced_tables else ()
 
         def tile(c, beta):
-            beta = jax.lax.optimization_barrier(beta)
-            pn_l_tile = take_columns(pn_l, beta, *mu_t_arg)
-            pn_r_tile = take_columns(pn_r, beta, *mu_t_arg) if separate_lr else pn_l_tile
+            pn_l_tile = jax.lax.optimization_barrier(take_columns(pn_l, beta, *mu_t_arg))
+            pn_r_tile = (jax.lax.optimization_barrier(take_columns(pn_r, beta, *mu_t_arg))
+                         if separate_lr else pn_l_tile)
 
             def projector(pm_src, pn_src, t_gemm, w, h, g):
                 left = (jax.lax.dynamic_slice_in_dim(pm_src, 2*h, 2, axis=1) if ns == 4 else pm_src)
@@ -693,7 +693,9 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                         fl0 = tfl_all[grp[0]]
                         same_lr = eq_hoist and (fl_pair == (0, 0))
                         def quarter_grp(total, hg, grp=grp, fl0=fl0, same_lr=same_lr):
-                            h, g = jax.lax.optimization_barrier(hg)
+                            # Keep opt-barrier off integer scan indices (hg/h/g) so XLA GPU's
+                            # HloEvaluator never encounters opt-barrier on slice/compare offsets.
+                            h, g = hg
                             uh, ug = h ^ fl0[0], g ^ fl0[1]
                             dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, h, g)
                             dr = dl if same_lr else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, uh, ug)
@@ -701,16 +703,18 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                             for ti in grp:
                                 g_ti = (tp_all[ti], tph_all[ti], tfl_all[ti])
                                 acc = acc + tw_all[ti] * tail(dl, dr, beta, h, g, g_ti, qrows, partners, *tail_t_arg)
-                            return acc, None
+                            return jax.lax.optimization_barrier(acc), None
                         u = jax.lax.scan(quarter_grp, u, jnp.asarray(((0,0),(0,1),(1,0),(1,1)), jnp.int32),
                                          unroll=1)[0]
                 else:
                     def quarter(total, hg):
-                        h, g = jax.lax.optimization_barrier(hg)
+                        h, g = hg
                         uh, ug = h ^ gamma[2][0], g ^ gamma[2][1]
                         dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, h, g)
                         dr = dl if eq_hoist else projector(pm_r_use, pn_r_tile, tiled_gemm_r, wr, uh, ug)
-                        return total + tail(dl, dr, beta, h, g, gamma, qrows, partners, *tail_t_arg), None
+                        return jax.lax.optimization_barrier(
+                            total + tail(dl, dr, beta, h, g, gamma, qrows, partners, *tail_t_arg)
+                        ), None
                     u = jax.lax.scan(quarter, zero, jnp.asarray(((0,0),(0,1),(1,0),(1,1)), jnp.int32), unroll=1)[0]
             else:
                 dl = projector(pm_l, pn_l_tile, tiled_gemm_l, wl, 0, 0)
@@ -718,7 +722,7 @@ def _c_q_parent_program(plan, kgrid, gemm, shape, dtype, nq, complete, width,
                 u = tail(dl, dr, beta, 0, 0, gamma, qrows, partners, *tail_t_arg)
                 if multi_term:
                     u = jnp.sum(gamma[0]) * u
-            return put_columns(c, u, beta, *mu_t_arg), None
+            return jax.lax.optimization_barrier(put_columns(c, u, beta, *mu_t_arg)), None
         return jax.lax.scan(tile, c0, jnp.arange(nt, dtype=jnp.int32), unroll=1)[0]
 
     from distrib_la import cuda_lhs_jit

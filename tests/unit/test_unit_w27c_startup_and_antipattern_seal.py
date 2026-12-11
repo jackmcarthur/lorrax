@@ -677,3 +677,24 @@ def test_w27c_class8_slab_io_dvs_large_read_warning(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="file_io._slab_io_ffi"):
         slab_ffi._announce_read_layout("/pscratch/sd/j/jackm/WFN.h5")
     assert not any("CFS/DVS" in r.message for r in caplog.records)
+
+
+def test_w27c_cuda_lhs_scan_indices_avoid_hlo_evaluator_opt_barrier():
+    """Never wrap integer scan/loop indices in optimization_barrier under cuda_lhs_jit.
+
+    XLA GPU's HloEvaluator does not implement opt-barrier; wrapping constant-sliced
+    scan indices (hg, beta, index) triggers UNIMPLEMENTED on CUDA bispinor/metal compiles.
+    """
+    import inspect
+    from isdf import core as isdf_core
+    from gw import w_isdf
+
+    cq_src = inspect.getsource(isdf_core._c_q_parent_program)
+    assert "optimization_barrier(hg)" not in cq_src
+    assert "optimization_barrier(beta)" not in cq_src
+
+    chi_face_src = inspect.getsource(w_isdf._get_chi_minimax_kernel_face)
+    assert "index = jax.lax.optimization_barrier(index)" not in chi_face_src
+
+    chi_frac_src = inspect.getsource(w_isdf._get_chi_fractional_contour_kernel_face)
+    assert "index = jax.lax.optimization_barrier(index)" not in chi_frac_src

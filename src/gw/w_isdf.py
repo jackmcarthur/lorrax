@@ -801,9 +801,9 @@ def _get_chi_minimax_kernel_face(mesh_xy, kgrid, nk, n_out, complex_contour,
             Gv_R, Gc_R = _Gv_fftn(Gv_k), _Gc_fftn(Gc_k)
 
             def vertex_step(index, acc):
-                index = jax.lax.optimization_barrier(index)
                 operands = None if tables is None else tuple(table[index] for table in tables)
-                previous = jax.lax.dynamic_index_in_dim(acc, index, axis=1, keepdims=False)
+                previous = jax.lax.optimization_barrier(
+                    jax.lax.dynamic_index_in_dim(acc, index, axis=1, keepdims=False))
                 if fermi_dirac:
                     forward, reverse = _contract_chi_orientations(
                         Gv_R, Gc_R, operands, identities)
@@ -2220,11 +2220,12 @@ def _get_chi_fractional_contour_kernel_face(
             initial = jax.lax.with_sharding_constraint(
                 jnp.zeros((nk, n_mu, n_mu), jnp.complex128), chi_R_shard)
             def orientation(carry, index):
-                index = jax.lax.optimization_barrier(index)
-                value = spin_correlation(occ_f[index], -time, energy_reference[0],
-                                         occ_u[index], time, energy_reference[1])
+                occ_f_i, occ_u_i = jax.lax.optimization_barrier((occ_f[index], occ_u[index]))
+                value = spin_correlation(occ_f_i, -time, energy_reference[0],
+                                         occ_u_i, time, energy_reference[1])
                 even, odd = carry
-                return (even + jnp.where(index == 0, value, -value), odd + value), None
+                return jax.lax.optimization_barrier(
+                    (even + jnp.where(index == 0, value, -value), odd + value)), None
             result, _ = jax.lax.scan(orientation, (initial, initial), jnp.arange(2), unroll=1)
             return result
 
