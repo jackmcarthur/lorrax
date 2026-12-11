@@ -32,7 +32,7 @@ order; the restart group is ``W0_lr`` (``file_io.tagged_arrays.write_lr_channels
 from __future__ import annotations
 
 import os
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import numpy as np
 from common.log import get_logger
@@ -372,38 +372,60 @@ _LR_COMPILED_MAX = 32
 
 @lru_cache(maxsize=None)
 def _lr_programs(mesh_xy):
-    """The skinny contractions and one Woodbury equation (ordered_psum, donated FchiW)."""
+    """Stationary-C skinny contractions (tiny O(n_L*mu) collectives) and Woodbury solve."""
     import jax
     import jax.numpy as jnp
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
-    from distrib_la import matmul
-    from lxkit import ordered_psum
+    from distrib_la import cuda_lhs_jit
+    from lxkit import ordered_psum, ordered_psum_scatter
 
     row = NamedSharding(mesh_xy, P(None, None, ('x', 'y')))
     column = NamedSharding(mesh_xy, P(None, ('x', 'y'), None))
     face = NamedSharding(mesh_xy, P(None, 'x', 'y'))
     row_yx = NamedSharding(mesh_xy, P(None, None, ('y', 'x')))
     px, py = int(mesh_xy.shape['x']), int(mesh_xy.shape['y'])
-    lcm_xy = int(np.lcm(px, py))
 
-    def channel_face(f):
-        n = int(f.shape[1])
-        pad = -(-n // lcm_xy) * lcm_xy
-        return jax.lax.with_sharding_constraint(
-            jnp.pad(f, ((0, 0), (0, pad - n), (0, 0))), face)
+    # Direct stationary-C skinny contractions keep the large (q, mu, mu) matrix
+    # C untouched on P(None,'x','y') and only gather/scatter the O(n_L * mu)
+    # channel rows — avoiding distrib_la.matmul's tiny output-tile panel loop
+    # (thousands of NCCLs for n_L << mu) and eliminating n_L padding.
+    @partial(
+        shard_map,
+        mesh=mesh_xy,
+        in_specs=(row.spec, face.spec, P()),
+        out_specs=row_yx.spec,
+        check_vma=False,
+    )
+    def _left_body(f_loc, c_loc, p_loc):
+        # f_loc is sharded on ('x','y'); gathering 'y' aligns axis 2 with c_loc's 'x' rows.
+        f_x = jax.lax.all_gather(f_loc, 'y', axis=2, tiled=True) if py > 1 else f_loc
+        part = jnp.matmul(f_x, c_loc)
+        out_yx = ordered_psum_scatter(part, 'x', scatter_dimension=2, tiled=True) if px > 1 else part
+        return p_loc * out_yx
 
     def left(f, c, p):
-        out = matmul(channel_face(f), c, mesh=mesh_xy, batched_route='auto')
-        out = jax.lax.with_sharding_constraint(out, row_yx)
-        return p * out[:, :f.shape[1]]
+        out = _left_body(f, c, p)
+        return jax.lax.with_sharding_constraint(out, row) if (px > 1 or py > 1) else out
+
+    @partial(
+        shard_map,
+        mesh=mesh_xy,
+        in_specs=(face.spec, row_yx.spec, P()),
+        out_specs=column.spec,
+        check_vma=False,
+    )
+    def _right_body(c_loc, f_yx_loc, p_loc):
+        # f_yx_loc is sharded on ('y','x'); gathering 'x' aligns axis 2 with c_loc's 'y' cols.
+        f_y = jax.lax.all_gather(f_yx_loc, 'x', axis=2, tiled=True) if px > 1 else f_yx_loc
+        part = jnp.matmul(c_loc, jnp.swapaxes(jnp.conj(f_y), -1, -2))
+        out_xy = ordered_psum_scatter(part, 'y', scatter_dimension=1, tiled=True) if py > 1 else part
+        return p_loc * out_xy
 
     def right(c, f, p):
-        out = matmul(c, channel_face(f), transb='C', mesh=mesh_xy, batched_route='auto')
-        out = jax.lax.with_sharding_constraint(out, column)
-        return p * out[:, :, :f.shape[1]]
+        f_yx = jax.lax.with_sharding_constraint(f, row_yx) if (px > 1 or py > 1) else f
+        return _right_body(c, f_yx, p)
 
-    from distrib_la import cuda_lhs_jit
     # One compiled left-product serves both F*chi (p=pref) and (F*chi)*W (p=1.0).
     fchi = cuda_lhs_jit(mesh_xy, left, out_shardings=row)
     chif = cuda_lhs_jit(mesh_xy, right, out_shardings=column)
@@ -453,10 +475,14 @@ def _concat_q_program(mesh_xy, spec, n_q: int):
 
 def _run_lr_program(name, program, *operands, admit: bool = True):
     """Admit and run the cached skinny-row executable; all large fields stay on device."""
+    from common.collectives import warm_mesh_cliques
     from common.gpu_utils import device_budget_bytes
     from runtime.aot_memory import agreed_chunk, compiled_new_bytes
     from lxkit import memory
     device_budget_bytes()
+    mesh_xy = getattr(getattr(operands[0], 'sharding', None), 'mesh', None)
+    if mesh_xy is not None:
+        warm_mesh_cliques(mesh_xy)
     key = (program, tuple(
         (tuple(x.shape), str(x.dtype), getattr(x, 'sharding', None))
         if hasattr(x, 'shape') else type(x)

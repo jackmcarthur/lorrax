@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
-
 import gc
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import lru_cache, partial
 
@@ -4023,6 +4024,249 @@ def _active_mu_fn(sharding, consume=False):
                    donate_argnums=(0,) if consume else ())
 
 
+def _cpu_pool_workers(n_tasks: int, total_bytes: int) -> int:
+    """Affinity-respecting worker count for GIL-free NumPy pole scans."""
+    if n_tasks <= 1 or total_bytes < 8 * 1024 * 1024:
+        return 1
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        avail = os.cpu_count() or 1
+    return min(8, max(1, int(avail)), int(n_tasks))
+
+
+def _array_all_finite(arr: np.ndarray) -> bool:
+    """Fast contiguous-view finiteness check (1 sequential SIMD pass on complex)."""
+    if np.iscomplexobj(arr):
+        if arr.ndim > 0 and arr.flags.c_contiguous and arr.dtype in (np.complex128, np.complex64):
+            real_dt = np.float64 if arr.dtype == np.complex128 else np.float32
+            return bool(np.isfinite(arr.view(real_dt)).all())
+        return bool(np.isfinite(arr.real).all() and np.isfinite(arr.imag).all())
+    return bool(np.isfinite(arr).all())
+
+
+def _nonzero_mask_finite(arr: np.ndarray) -> np.ndarray:
+    """Exact ``|arr| > 0`` mask for finite arrays without ``hypot()``."""
+    if np.iscomplexobj(arr):
+        return (arr.real != 0.0) | (arr.imag != 0.0)
+    return arr != 0.0
+
+
+def _validate_pole_chunk(
+    om_c: np.ndarray, b_c: np.ndarray, d_c: np.ndarray | None,
+) -> tuple[int, int]:
+    """Return ``(n_nonfinite, n_bad_live_omega)`` for one host pole chunk."""
+    om_is_c = np.iscomplexobj(om_c)
+    if (
+        _array_all_finite(om_c)
+        and _array_all_finite(b_c)
+        and (d_c is None or _array_all_finite(d_c))
+    ):
+        bad_om = (
+            ((om_c.real <= 0.0) | (om_c.imag > 0.0))
+            if om_is_c else (om_c <= 0.0)
+        )
+        if not np.any(bad_om):
+            return 0, 0
+        b_bad = b_c[bad_om]
+        if d_c is None:
+            return 0, int(np.count_nonzero(_nonzero_mask_finite(b_bad)))
+        d_bad = d_c[bad_om]
+        live_bad = _nonzero_mask_finite(b_bad + d_bad) | _nonzero_mask_finite(b_bad - d_bad)
+        return 0, int(np.count_nonzero(live_bad))
+
+    # Rare non-finite error path: exact elementwise counts (NaN/Inf safe).
+    b_is_c = np.iscomplexobj(b_c)
+    finite = (
+        (np.isfinite(om_c.real) & np.isfinite(om_c.imag))
+        if om_is_c else np.isfinite(om_c)
+    )
+    finite = finite & (
+        (np.isfinite(b_c.real) & np.isfinite(b_c.imag))
+        if b_is_c else np.isfinite(b_c)
+    )
+    if d_c is None:
+        live = np.abs(b_c) > 0.0
+    else:
+        d_is_c = np.iscomplexobj(d_c)
+        finite = finite & (
+            (np.isfinite(d_c.real) & np.isfinite(d_c.imag))
+            if d_is_c else np.isfinite(d_c)
+        )
+        live = (np.abs(b_c + d_c) > 0.0) | (np.abs(b_c - d_c) > 0.0)
+    bad_om = (
+        ((om_c.real <= 0.0) | (om_c.imag > 0.0))
+        if om_is_c else (om_c <= 0.0)
+    )
+    return int(np.count_nonzero(~finite)), int(np.count_nonzero(live & bad_om))
+
+
+def _census_pole_chunk(
+    om_c: np.ndarray,
+    b_c: np.ndarray,
+    d_c: np.ndarray | None,
+    sel_bounds: tuple[np.ndarray, ...],
+    real_g_ok: tuple[bool, ...],
+):
+    """Exact per-chunk pole census with clean-chunk & selector-range short-circuits."""
+    n_sel = len(sel_bounds)
+    has_sel = np.zeros(n_sel, dtype=bool)
+    a_min = np.full(n_sel, np.inf, dtype=np.float64)
+    a_max = np.full(n_sel, -np.inf, dtype=np.float64)
+    g_min = np.full(n_sel, np.inf, dtype=np.float64)
+    g_max = np.full(n_sel, -np.inf, dtype=np.float64)
+    om_is_c = np.iscomplexobj(om_c)
+
+    fast_ok = _array_all_finite(om_c) and _array_all_finite(b_c)
+    if fast_ok and d_c is not None:
+        fast_ok = _array_all_finite(d_c)
+    cached_pm = None
+    if fast_ok:
+        nf_om = nf_b = nf_d = nf_bres = 0
+        if d_c is None:
+            live = _nonzero_mask_finite(b_c)
+        else:
+            plus = b_c + d_c
+            minus = b_c - d_c
+            if _array_all_finite(plus) and _array_all_finite(minus):
+                live = _nonzero_mask_finite(plus) | _nonzero_mask_finite(minus)
+            else:
+                cached_pm = (plus, minus)
+                fast_ok = False
+    if fast_ok:
+        a_c = om_c.real if om_is_c else om_c
+        if bool(live.all()):
+            a_live = a_c.ravel()
+            g_live = (-om_c.imag).ravel() if om_is_c else None
+        else:
+            a_live = a_c[live]
+            g_live = (-om_c.imag[live]) if om_is_c else None
+        if a_live.size == 0:
+            return 0, 0, 0, 0, 0, has_sel, a_min, a_max, g_min, g_max
+        a_lo = float(a_live.min())
+        a_hi = float(a_live.max())
+        if om_is_c:
+            g_lo = float(g_live.min())
+            g_hi = float(g_live.max())
+            n_bad = (
+                0 if (a_lo > 0.0 and g_lo >= 0.0)
+                else int(np.count_nonzero((a_live <= 0.0) | (g_live < 0.0)))
+            )
+            for s_idx, bnd in enumerate(sel_bounds):
+                if (
+                    a_hi <= bnd[0] or a_lo > bnd[1]
+                    or g_hi < bnd[2] or g_hi <= bnd[3]
+                    or g_lo >= bnd[4] or g_lo > bnd[5]
+                ):
+                    continue
+                if (
+                    a_lo > bnd[0] and a_hi <= bnd[1]
+                    and g_lo >= bnd[2] and g_lo > bnd[3]
+                    and g_hi < bnd[4] and g_hi <= bnd[5]
+                ):
+                    has_sel[s_idx] = True
+                    a_min[s_idx], a_max[s_idx] = a_lo, a_hi
+                    g_min[s_idx], g_max[s_idx] = g_lo, g_hi
+                    continue
+                m = (
+                    (a_live > bnd[0]) & (a_live <= bnd[1])
+                    & (g_live >= bnd[2]) & (g_live > bnd[3])
+                    & (g_live < bnd[4]) & (g_live <= bnd[5])
+                )
+                if np.any(m):
+                    has_sel[s_idx] = True
+                    am = a_live[m]
+                    gm = g_live[m]
+                    a_min[s_idx], a_max[s_idx] = float(am.min()), float(am.max())
+                    g_min[s_idx], g_max[s_idx] = float(gm.min()), float(gm.max())
+        else:
+            n_bad = 0 if a_lo > 0.0 else int(np.count_nonzero(a_live <= 0.0))
+            for s_idx, bnd in enumerate(sel_bounds):
+                if not real_g_ok[s_idx] or a_hi <= bnd[0] or a_lo > bnd[1]:
+                    continue
+                if a_lo > bnd[0] and a_hi <= bnd[1]:
+                    has_sel[s_idx] = True
+                    a_min[s_idx], a_max[s_idx] = a_lo, a_hi
+                    g_min[s_idx], g_max[s_idx] = 0.0, 0.0
+                    continue
+                m = (a_live > bnd[0]) & (a_live <= bnd[1])
+                if np.any(m):
+                    has_sel[s_idx] = True
+                    am = a_live[m]
+                    a_min[s_idx], a_max[s_idx] = float(am.min()), float(am.max())
+                    g_min[s_idx], g_max[s_idx] = 0.0, 0.0
+        return nf_om, nf_b, nf_d, nf_bres, n_bad, has_sel, a_min, a_max, g_min, g_max
+
+    # Rare non-finite error path: exact elementwise accounting.
+    b_is_c = np.iscomplexobj(b_c)
+    fin_om = (
+        (np.isfinite(om_c.real) & np.isfinite(om_c.imag))
+        if om_is_c else np.isfinite(om_c)
+    )
+    nf_om = int(np.count_nonzero(~fin_om))
+    fin_b = (
+        (np.isfinite(b_c.real) & np.isfinite(b_c.imag))
+        if b_is_c else np.isfinite(b_c)
+    )
+    nf_b = int(np.count_nonzero(~fin_b))
+    nf_d = 0
+    if d_c is None:
+        b_res_c = b_c
+        fin_bres = fin_b
+    else:
+        d_is_c = np.iscomplexobj(d_c)
+        fin_d = (
+            (np.isfinite(d_c.real) & np.isfinite(d_c.imag))
+            if d_is_c else np.isfinite(d_c)
+        )
+        nf_d = int(np.count_nonzero(~fin_d))
+        if cached_pm is not None:
+            plus, minus = cached_pm
+        else:
+            plus = b_c + d_c
+            minus = b_c - d_c
+        b_res_c = np.where(np.abs(plus) > 0.0, plus, minus)
+        fin_bres = (
+            (np.isfinite(b_res_c.real) & np.isfinite(b_res_c.imag))
+            if np.iscomplexobj(b_res_c) else np.isfinite(b_res_c)
+        )
+    nf_bres = int(np.count_nonzero(~fin_bres))
+    live = fin_bres & (np.abs(b_res_c) > 0.0)
+    a_c = om_c.real if om_is_c else om_c
+    if om_is_c:
+        g_c = -om_c.imag
+        n_bad = int(np.count_nonzero(live & ((a_c <= 0.0) | (g_c < 0.0))))
+    else:
+        n_bad = int(np.count_nonzero(live & (a_c <= 0.0)))
+    a_live = a_c[live]
+    if a_live.size > 0:
+        if om_is_c:
+            g_live = g_c[live]
+            for s_idx, bnd in enumerate(sel_bounds):
+                m = (
+                    (a_live > bnd[0]) & (a_live <= bnd[1])
+                    & (g_live >= bnd[2]) & (g_live > bnd[3])
+                    & (g_live < bnd[4]) & (g_live <= bnd[5])
+                )
+                if np.any(m):
+                    has_sel[s_idx] = True
+                    am = a_live[m]
+                    gm = g_live[m]
+                    a_min[s_idx], a_max[s_idx] = float(am.min()), float(am.max())
+                    g_min[s_idx], g_max[s_idx] = float(gm.min()), float(gm.max())
+        else:
+            for s_idx, bnd in enumerate(sel_bounds):
+                if not real_g_ok[s_idx]:
+                    continue
+                m = (a_live > bnd[0]) & (a_live <= bnd[1])
+                if np.any(m):
+                    has_sel[s_idx] = True
+                    am = a_live[m]
+                    a_min[s_idx], a_max[s_idx] = float(am.min()), float(am.max())
+                    g_min[s_idx], g_max[s_idx] = 0.0, 0.0
+    return nf_om, nf_b, nf_d, nf_bres, n_bad, has_sel, a_min, a_max, g_min, g_max
+
+
 class MemoryPoleSource:
     """Fitted poles handed to the Sigma executor in memory: PoleReader's batch interface, no store.
 
@@ -4161,6 +4405,8 @@ class MemoryPoleSource:
 
                 _CPU_CHUNK_BYTES = 16 * 1024 * 1024
                 local_counts = np.zeros((nq_tot, 2), dtype=np.int64)
+                val_tasks: list[tuple[int, np.ndarray, np.ndarray, np.ndarray | None]] = []
+                total_scan_bytes = 0
                 for q in range(nq_tot):
                     om_slot = Omega_p.q_shards[q]
                     b_slot = B_p.q_shards[q]
@@ -4174,8 +4420,6 @@ class MemoryPoleSource:
                         b_dst.q_shards[q] = {}
                         if d_dst is not None:
                             d_dst.q_shards[q] = {}
-                    nf_q = 0
-                    bc_q = 0
                     for dev, om_buf in om_slot.items():
                         rm, cm, all_r, all_c = dev_masks[dev]
                         om_arr = _apply_host_mask(om_buf, rm, cm, all_r, all_c, bool(consume))
@@ -4192,38 +4436,29 @@ class MemoryPoleSource:
                         local_rows = int(om_arr.shape[1])
                         local_cols = int(om_arr.shape[2])
                         chunk_rows = max(1, _CPU_CHUNK_BYTES // max(1, local_cols * 16))
-                        om_is_c = np.iscomplexobj(om_arr)
-                        b_is_c = np.iscomplexobj(b_arr)
-                        d_is_c = (d_arr is not None) and np.iscomplexobj(d_arr)
+                        total_scan_bytes += (
+                            int(om_arr.nbytes) + int(b_arr.nbytes)
+                            + (0 if d_arr is None else int(d_arr.nbytes))
+                        )
                         for r0 in range(0, local_rows, chunk_rows):
                             r1 = min(local_rows, r0 + chunk_rows)
-                            om_c = om_arr[:, r0:r1, :]
-                            b_c = b_arr[:, r0:r1, :]
-                            finite = (
-                                (np.isfinite(om_c.real) & np.isfinite(om_c.imag))
-                                if om_is_c else np.isfinite(om_c)
-                            )
-                            finite = finite & (
-                                (np.isfinite(b_c.real) & np.isfinite(b_c.imag))
-                                if b_is_c else np.isfinite(b_c)
-                            )
-                            if d_arr is None:
-                                live = np.abs(b_c) > 0.0
-                            else:
-                                d_c = d_arr[:, r0:r1, :]
-                                finite = finite & (
-                                    (np.isfinite(d_c.real) & np.isfinite(d_c.imag))
-                                    if d_is_c else np.isfinite(d_c)
-                                )
-                                live = (np.abs(b_c + d_c) > 0.0) | (np.abs(b_c - d_c) > 0.0)
-                            bad_om = (
-                                ((om_c.real <= 0.0) | (om_c.imag > 0.0))
-                                if om_is_c else (om_c <= 0.0)
-                            )
-                            nf_q += int(np.count_nonzero(~finite))
-                            bc_q += int(np.count_nonzero(live & bad_om))
-                    local_counts[q, 0] = nf_q
-                    local_counts[q, 1] = bc_q
+                            val_tasks.append((
+                                q,
+                                om_arr[:, r0:r1, :],
+                                b_arr[:, r0:r1, :],
+                                None if d_arr is None else d_arr[:, r0:r1, :],
+                            ))
+                n_workers = _cpu_pool_workers(len(val_tasks), total_scan_bytes)
+                if n_workers > 1:
+                    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                        val_results = list(
+                            pool.map(lambda t: _validate_pole_chunk(t[1], t[2], t[3]), val_tasks)
+                        )
+                else:
+                    val_results = [_validate_pole_chunk(t[1], t[2], t[3]) for t in val_tasks]
+                for (q, *_), (nf_c, bc_c) in zip(val_tasks, val_results):
+                    local_counts[q, 0] += nf_c
+                    local_counts[q, 1] += bc_c
                 local_totals = np.asarray(
                     [int(local_counts[:, 0].sum()), int(local_counts[:, 1].sum())],
                     dtype=np.int64,
@@ -4360,6 +4595,10 @@ class MemoryPoleSource:
                         selectors[key] = sel_b
             sel_names = tuple(selectors.keys())
             sel_bounds = tuple(np.asarray(selectors[k], dtype=np.float64) for k in sel_names)
+            real_g_ok = tuple(
+                bool(0.0 >= bnd[2] and 0.0 > bnd[3] and 0.0 < bnd[4] and 0.0 <= bnd[5])
+                for bnd in sel_bounds
+            )
             n_sel = len(sel_names)
             nf_om = nf_b = nf_d = nf_bres = n_bad = 0
             has_sel = np.zeros(n_sel, dtype=bool)
@@ -4369,6 +4608,8 @@ class MemoryPoleSource:
             g_max = np.full(n_sel, -np.inf, dtype=np.float64)
             _CPU_CHUNK_BYTES = 16 * 1024 * 1024
 
+            census_tasks: list[tuple[np.ndarray, np.ndarray, np.ndarray | None]] = []
+            total_census_bytes = 0
             for q in range(nq):
                 om_slot = self.Omega.q_shards[q]
                 b_slot = self.B.q_shards[q]
@@ -4384,92 +4625,42 @@ class MemoryPoleSource:
                     local_rows = int(om_arr.shape[1])
                     local_cols = int(om_arr.shape[2])
                     chunk_rows = max(1, _CPU_CHUNK_BYTES // max(1, local_cols * 16))
-                    om_is_c = np.iscomplexobj(om_arr)
-                    b_is_c = np.iscomplexobj(b_arr)
-                    d_is_c = (d_arr is not None) and np.iscomplexobj(d_arr)
+                    total_census_bytes += (
+                        int(om_arr.nbytes) + int(b_arr.nbytes)
+                        + (0 if d_arr is None else int(d_arr.nbytes))
+                    )
                     for r0 in range(0, local_rows, chunk_rows):
                         r1 = min(local_rows, r0 + chunk_rows)
-                        om_c = om_arr[:, r0:r1, :]
-                        b_c = b_arr[:, r0:r1, :]
-                        fin_om = (
-                            (np.isfinite(om_c.real) & np.isfinite(om_c.imag))
-                            if om_is_c else np.isfinite(om_c)
-                        )
-                        nf_om += int(np.count_nonzero(~fin_om))
-                        fin_b = (
-                            (np.isfinite(b_c.real) & np.isfinite(b_c.imag))
-                            if b_is_c else np.isfinite(b_c)
-                        )
-                        nf_b += int(np.count_nonzero(~fin_b))
-                        if d_arr is None:
-                            b_res_c = b_c
-                            fin_bres = fin_b
-                        else:
-                            d_c = d_arr[:, r0:r1, :]
-                            fin_d = (
-                                (np.isfinite(d_c.real) & np.isfinite(d_c.imag))
-                                if d_is_c else np.isfinite(d_c)
-                            )
-                            nf_d += int(np.count_nonzero(~fin_d))
-                            plus = b_c + d_c
-                            minus = b_c - d_c
-                            b_res_c = np.where(np.abs(plus) > 0.0, plus, minus)
-                            fin_bres = (
-                                (np.isfinite(b_res_c.real) & np.isfinite(b_res_c.imag))
-                                if np.iscomplexobj(b_res_c) else np.isfinite(b_res_c)
-                            )
-                        nf_bres += int(np.count_nonzero(~fin_bres))
-                        live = fin_bres & (np.abs(b_res_c) > 0.0)
-                        a_c = om_c.real if om_is_c else om_c
-                        if om_is_c:
-                            g_c = -om_c.imag
-                            n_bad += int(np.count_nonzero(live & ((a_c <= 0.0) | (g_c < 0.0))))
-                        else:
-                            n_bad += int(np.count_nonzero(live & (a_c <= 0.0)))
-                        a_live = a_c[live]
-                        if a_live.size == 0:
-                            continue
-                        if om_is_c:
-                            g_live = g_c[live]
-                            for s_idx, bnd in enumerate(sel_bounds):
-                                m = (
-                                    (a_live > bnd[0]) & (a_live <= bnd[1])
-                                    & (g_live >= bnd[2]) & (g_live > bnd[3])
-                                    & (g_live < bnd[4]) & (g_live <= bnd[5])
-                                )
-                                if np.any(m):
-                                    has_sel[s_idx] = True
-                                    am = a_live[m]
-                                    gm = g_live[m]
-                                    lo_a = float(am.min())
-                                    hi_a = float(am.max())
-                                    lo_g = float(gm.min())
-                                    hi_g = float(gm.max())
-                                    if lo_a < a_min[s_idx]:
-                                        a_min[s_idx] = lo_a
-                                    if hi_a > a_max[s_idx]:
-                                        a_max[s_idx] = hi_a
-                                    if lo_g < g_min[s_idx]:
-                                        g_min[s_idx] = lo_g
-                                    if hi_g > g_max[s_idx]:
-                                        g_max[s_idx] = hi_g
-                        else:
-                            for s_idx, bnd in enumerate(sel_bounds):
-                                if not (0.0 >= bnd[2] and 0.0 > bnd[3]
-                                        and 0.0 < bnd[4] and 0.0 <= bnd[5]):
-                                    continue
-                                m = (a_live > bnd[0]) & (a_live <= bnd[1])
-                                if np.any(m):
-                                    has_sel[s_idx] = True
-                                    am = a_live[m]
-                                    lo_a = float(am.min())
-                                    hi_a = float(am.max())
-                                    if lo_a < a_min[s_idx]:
-                                        a_min[s_idx] = lo_a
-                                    if hi_a > a_max[s_idx]:
-                                        a_max[s_idx] = hi_a
-                                    g_min[s_idx] = 0.0
-                                    g_max[s_idx] = 0.0
+                        census_tasks.append((
+                            om_arr[:, r0:r1, :],
+                            b_arr[:, r0:r1, :],
+                            None if d_arr is None else d_arr[:, r0:r1, :],
+                        ))
+            n_workers = _cpu_pool_workers(len(census_tasks), total_census_bytes)
+            if n_workers > 1:
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    census_results = list(pool.map(
+                        lambda t: _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok),
+                        census_tasks,
+                    ))
+            else:
+                census_results = [
+                    _census_pole_chunk(t[0], t[1], t[2], sel_bounds, real_g_ok)
+                    for t in census_tasks
+                ]
+            for (c_nf_om, c_nf_b, c_nf_d, c_nf_bres, c_n_bad,
+                 c_has, c_amin, c_amax, c_gmin, c_gmax) in census_results:
+                nf_om += c_nf_om
+                nf_b += c_nf_b
+                nf_d += c_nf_d
+                nf_bres += c_nf_bres
+                n_bad += c_n_bad
+                if n_sel and bool(np.any(c_has)):
+                    has_sel |= c_has
+                    np.minimum(a_min, c_amin, out=a_min)
+                    np.maximum(a_max, c_amax, out=a_max)
+                    np.minimum(g_min, c_gmin, out=g_min)
+                    np.maximum(g_max, c_gmax, out=g_max)
 
             # Fuse error counts (row 0) and per-selector bounds (rows 1..n_sel)
             # into ONE process all-gather.

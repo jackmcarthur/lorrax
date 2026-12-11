@@ -527,33 +527,19 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
             # while double-buffering live panels in an unconditional while_loop
             # so XLA's LatencyHidingScheduler overlaps gather(j_next) with product(j).
             zero_tile = lambda: jnp.zeros((q, m // p, n // p), a.dtype)
-            if c0 is not None:
-                if beta0_c != 1.0:
-                    b_sc = jnp.asarray(
-                        beta0_c.real if c0.dtype.kind != 'c' else beta0_c, c0.dtype)
-                    cs = (b_sc * c0,)
-                else:
-                    cs = (c0,)
-            else:
-                cs = (zero_tile(), zero_tile()) if partner else (zero_tile(),)
+            empty_acc = lambda: (zero_tile(), zero_tile()) if partner else (zero_tile(),)
 
             bnds = jax.vmap(interval)(jnp.arange(n_panel, dtype=jnp.int32))
             live_mask = jnp.any(bnds[:, :, 1] > bnds[:, :, 0], axis=1)
             live_idx = jnp.nonzero(live_mask, size=n_panel, fill_value=0)[0].astype(jnp.int32)
             n_live = jnp.sum(live_mask).astype(jnp.int32)
 
-            def run_live(acc):
-                j0 = live_idx[0]
-                if n_panel == 1:
-                    return product(acc, gather(j0), j0, bnd=bnds[j0], first_panel=False)
-
-                def run_multi(acc):
+            def _run_active(acc_in):
+                def run_live(acc):
+                    j0 = live_idx[0]
                     p0 = gather(j0)
-                    j1 = live_idx[1]
-                    p1 = gather(j1)
-                    acc = product(acc, p0, j0, bnd=bnds[j0], first_panel=False)
-                    if n_panel == 2:
-                        return product(acc, p1, j1, bnd=bnds[j1], first_panel=False)
+                    if n_panel == 1:
+                        return product(acc, p0, j0, bnd=bnds[j0], first_panel=False)
 
                     def step(state):
                         k, acc, panel, jk = state
@@ -564,17 +550,27 @@ def _interleaved_kernel(mesh, q, m, k, n, width, active=False, weighted=False, p
 
                     _, acc, last_p, last_j = lax.while_loop(
                         lambda st: st[0] < n_live - 1, step,
-                        (jnp.int32(1), acc, p1, j1))
+                        (jnp.int32(0), acc, p0, j0))
                     return product(acc, last_p, last_j, bnd=bnds[last_j], first_panel=False)
 
+                if acc_in is not None:
+                    return lax.cond(n_live > 0, run_live, lambda a0: a0, acc_in)
                 return lax.cond(
-                    n_live > 1,
-                    run_multi,
-                    lambda a0: product(a0, gather(j0), j0, bnd=bnds[j0], first_panel=False),
-                    acc,
+                    n_live > 0,
+                    lambda _: run_live(empty_acc()),
+                    lambda _: empty_acc(),
+                    operand=None,
                 )
 
-            cs = lax.cond(n_live > 0, run_live, lambda a0: a0, cs)
+            if c0 is not None:
+                if beta0_c != 1.0:
+                    b_sc = jnp.asarray(
+                        beta0_c.real if c0.dtype.kind != 'c' else beta0_c, c0.dtype)
+                    cs = _run_active((b_sc * c0,))
+                else:
+                    cs = _run_active((c0,))
+            else:
+                cs = _run_active(None)
             return cs if partner else cs[0]
 
         # One scan over the middle panels, every step the same program: gather panel j+1,

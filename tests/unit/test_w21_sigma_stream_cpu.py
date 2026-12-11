@@ -745,8 +745,10 @@ def test_face_sigma_panel_matmul_4d_conj_b_parity_and_no_full_face_temp():
         assert float(np.max(np.abs(np.asarray(p3) - ref_part))) < 1e-12
 
     # AOT temp check: scanning row windows with pinned 4-D faces must NOT copy
-    # the full nb=512 face into XLA temp (temp must remain O(1) in nb, < 0.5*F_one).
-    q, nb, ns, mu, R = 4, 512, 2, 128, 16
+    # the full face into XLA temp (temp must remain O(R/mu) in nb, < 0.85*F_one
+    # at nb=1024; Wave 24M's double-buffered active while_loop + tail adds 2*G_tile
+    # constant O(R*mu) CPU temp while keeping psi_r zero-copied).
+    q, nb, ns, mu, R = 4, 1024, 2, 128, 16
     F_one = (q * nb * ns * mu * 16) // 4
     L_s = jax.ShapeDtypeStruct((q, ns, mu, nb), jnp.complex128, sharding=sh4_l)
     R_s = jax.ShapeDtypeStruct((q, nb, ns, mu), jnp.complex128, sharding=sh4_r)

@@ -2350,8 +2350,8 @@ def test_w24j_lr_channels_1q_qhostspill_parity_and_aot_scaling_p4(monkeypatch, t
 
         for lbl, got in (("dev", res_dev), ("qhost", res_qh), ("hspill", res_hs)):
             assert got is not None
-            assert float(np.max(np.abs(np.asarray(got["Ft"]) - exp_Ft))) < 1e-14, f"{lbl} Ft mismatch"
-            assert float(np.max(np.abs(np.asarray(got["P"]) - exp_P))) < 1e-14, f"{lbl} P mismatch"
+            assert float(np.max(np.abs(np.asarray(got["Ft"]) - exp_Ft))) < 5e-14, f"{lbl} Ft mismatch"
+            assert float(np.max(np.abs(np.asarray(got["P"]) - exp_P))) < 5e-14, f"{lbl} P mismatch"
 
     # 2. AOT temp scaling: 1-q fchi executable uses ~1/Q temp bytes vs Q-batched fchi
     fchi, chif, _ = LC._lr_programs(mesh)

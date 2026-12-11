@@ -122,10 +122,31 @@ def _zeros(shape, dtype, sharding):
         jnp.zeros(shape, dtype=dtype), sharding)
 
 
+_PANEL_FLOOR_CAP_BYTES = 16 * 1024 * 1024  # 16 MiB cap for skinny-output panel floor
+
+
+def _panel_budget_bytes(
+    item: int, nb: int, a_shape: tuple[int, ...], b_shape: tuple[int, ...],
+    m: int, n: int, px: int, py: int,
+) -> int:
+    """Per-rank panel budget for :func:`_panel` and :func:`route_bytes`.
+
+    Equals one output face tile for square/large outputs, and floors skinny
+    outputs (e.g. ``(w, mu) @ (mu, w)``) at up to ``min(a_tile + b_tile, 16 MiB)``
+    so tiny output tiles never fragment long contractions into thousands of
+    tiny NCCL panels while keeping large-square HBM identical.
+    """
+    out_tile = item * nb * (-(-m // px)) * (-(-n // py))
+    a_tile = item * nb * (-(-int(a_shape[-2]) // px)) * (-(-int(a_shape[-1]) // py))
+    b_tile = item * nb * (-(-int(b_shape[-2]) // px)) * (-(-int(b_shape[-1]) // py))
+    return max(out_tile, min(a_tile + b_tile, _PANEL_FLOOR_CAP_BYTES))
+
+
 def _panel(mesh, A, B, C, *, alpha, beta, transa, transb, out_shape=None):
     """The face GEMM: :func:`distrib_la.panel_matmul`, ``alpha·op(A)·op(B) + beta·C``.
     Transposed operands ride the square-mesh panel route (one ``ppermute`` per
-    operand); the panel budget is one output tile per rank.  With ``beta != 0``
+    operand); the panel budget is one output tile per rank (floored for skinny
+    outputs by :func:`_panel_budget_bytes`).  With ``beta != 0``
     the panels accumulate into ``C`` (applying ``beta`` on panel 0 and ``alpha``
     in each local product; ``C`` is donated), so no output-sized product is
     held beside ``C``.  ``C`` may be ``None`` when ``beta == 0``; ``out_shape``
@@ -133,9 +154,11 @@ def _panel(mesh, A, B, C, *, alpha, beta, transa, transb, out_shape=None):
     from distrib_la._panel_matmul import panel_matmul
     px, py = _mesh_shape(mesh)
     nq, m, n = (int(v) for v in (C.shape if C is not None else out_shape))
-    tile = int(A.dtype.itemsize) * nq * (m // px) * (n // py)
+    panel_cap = _panel_budget_bytes(
+        int(A.dtype.itemsize), nq, tuple(int(v) for v in A.shape),
+        tuple(int(v) for v in B.shape), m, n, px, py)
     return panel_matmul(
-        A, B, mesh=mesh, panel_bytes=tile, transa=transa, transb=transb,
+        A, B, mesh=mesh, panel_bytes=panel_cap, transa=transa, transb=transb,
         c=C if beta != 0 else None, alpha=alpha, beta=beta)
 
 
@@ -260,7 +283,8 @@ def route_bytes(mesh, a_shape, b_shape, dtype, transa="N", transb="N",
         return float(whole + c_whole + trans + stage + face_out)
     m_loc, n_loc = -(-m // px), -(-n // py)
     per_col = item * nb * (m_loc + n_loc)
-    limit = max(1, face_out // max(1, per_col))
+    panel_cap = _panel_budget_bytes(item, nb, a_s, b_s, m, n, px, py)
+    limit = max(1, panel_cap // max(1, per_col))
     width = _interleaved_width(max(px, k), px, limit)
     two_panels = 2 * px * width * per_col
     trans_face = ((nb * m_loc * (-(-k // py)) if ta != "N" else 0)
