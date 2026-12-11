@@ -97,6 +97,7 @@ def test_w25_slice_host_spill_streaming_parity_and_chunking_p4(monkeypatch):
     monkeypatch.setattr(jax, "block_until_ready", _spy_block)
 
     # 1a. CPU path stays on the direct fast path even with tiny _H2D_CHUNK_BYTES.
+    monkeypatch.setattr(collectives, "_is_cpu_devices", lambda _devs: True)
     monkeypatch.setattr(collectives, "_H2D_CHUNK_BYTES", 2 * row_bytes)
     sl_cpu = collectives.slice_host_spill(spill, 1, 2)
     np.testing.assert_array_equal(np.asarray(sl_cpu), arr_np[1:2])
