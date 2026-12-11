@@ -202,6 +202,26 @@ from distrib_la.chol_qr import (
     distributed_chol_qr2,
 )
 
+_LAZY_CHOLESKY_FACE = frozenset({
+    "cholesky_factor",
+    "cholesky_handle_raw",
+    "cholesky_solve",
+    "cholesky_workspace_bytes",
+    "potrf_effective_block",
+    "potrf_padded_extent",
+    "potrf_padded_tile",
+    "potrf_relabel_block",
+    "resolve_cholesky_face_backend",
+    "wrap_cholesky_handle",
+})
+
+
+def __getattr__(name: str):
+    if name in _LAZY_CHOLESKY_FACE:
+        from distrib_la import _cholesky_face
+        return getattr(_cholesky_face, name)
+    raise AttributeError(f"module 'distrib_la' has no attribute {name!r}")
+
 __all__ = [
     "solve_nonnegative_quadratic",
     "eigh_local", "eigh_route", "COMPLEX_EIGH_ROUTE",
@@ -254,4 +274,8 @@ __all__ = [
     # backend-neutral batched and distributed 2-pass Cholesky-QR
     "chol_qr2", "batched_chol_qr2", "batched_gram_right_svd",
     "batched_hermitian_subspace_eigh", "distributed_chol_qr2",
+    # distributed face Cholesky factor + repeated triangular solves (potrf + potrs)
+    "cholesky_factor", "cholesky_solve", "cholesky_workspace_bytes",
+    "cholesky_handle_raw", "wrap_cholesky_handle", "resolve_cholesky_face_backend",
+    "potrf_padded_extent", "potrf_padded_tile", "potrf_relabel_block", "potrf_effective_block",
 ]

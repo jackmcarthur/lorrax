@@ -180,7 +180,7 @@ def test_whole_mesh_route_is_the_owners_route(monkeypatch):
             # route, a room), made once
             assert [m[0] for m in made] == ["solve_lu"] and made[0][1]["backend"] == "native2d"
             assert made[0][1]["n"] == n_pad and made[0][1]["batched_route"] == "auto"
-            held = 16.0 * 5 * 8 * 7 * 1 * len(rows) + rf._STATE["source_bytes"]
+            held = 16.0 * 2 * 8 * 7 * 1 * len(rows) + rf._STATE["source_bytes"]
             room = max(0, int(card - held - (rf.MESH_FACE_COPIES * width - 2) * tile))
             assert made[0][1]["budget_bytes"] == (room if room < (1 << 28) else (room >> 28) << 28)
             # two solves per group (a, then z), face stacks of the group's q with the padded right-hand sides

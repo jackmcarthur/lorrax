@@ -47,6 +47,7 @@ _KERNEL: dict = {}          # 1-slot: projection program of the present reader, 
 _PROBE_C_CACHE: dict = {}   # 1-slot: cached device-resident (cr_arg, cl_arg)
 _PROBE_TBL_CACHE: dict = {} # 1-slot: cached device probe index tables
 _SLICE_Q_CACHE: dict = {}   # bounded jitted slice c_pad[:nq] when nq % n_dev != 0 and keep_padded=False
+_SHARDED_PROBE_CACHE: dict = {}  # bounded compiled kernels for lockstep ShardedCarriedBands probe projection
 
 
 def release_probe_caches() -> None:
@@ -55,6 +56,7 @@ def release_probe_caches() -> None:
     _PROBE_C_CACHE.clear()
     _PROBE_TBL_CACHE.clear()
     _SLICE_Q_CACHE.clear()
+    _SHARDED_PROBE_CACHE.clear()
 
 
 def _blocks(nl: int, nq: int, ns: int, m_r: int, n_p: int, *,
@@ -709,22 +711,374 @@ def _kernel(read_psi_G, mesh, grid, shapes, left, right, nq: int, nq_pad: int, n
     return f
 
 
-def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=None, keep_padded: bool = False):
+def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, lb_loc: int, pb: int, nbt: int,
+                           n_p: int, nr_loc: int, nr: int):
+    """Compiled constant-shape lockstep ``shard_map`` kernels for :func:`project_probes_sharded`."""
+    w_sups, l_sups, r_sups = supports
+    sup_key = tuple(tuple(a.tobytes() for a in s) for s in (w_sups, l_sups, r_sups))
+    key = (mesh, tuple(int(x) for x in grid), sup_key, int(ns), int(ng), int(lb_loc),
+           int(pb), int(nbt), int(n_p), int(nr_loc), int(nr))
+    hit = _SHARDED_PROBE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    if len(_SHARDED_PROBE_CACHE) >= 8:
+        _SHARDED_PROBE_CACHE.clear()
+
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    m_r = int(np.prod(grid))
+    w_sh = tuple(int(len(a)) for a in w_sups)
+    l_sh = tuple(int(len(a)) for a in l_sups)
+    r_sh = tuple(int(len(a)) for a in r_sups)
+    mw, ml_box, mr_out = int(np.prod(w_sh)), int(np.prod(l_sh)), int(np.prod(r_sh))
+
+    plan_w = LocalFourierPlan(
+        grid, (-3, -2, -1), sign=+1, norm="backward",
+        in_support={-3: w_sups[0], -2: w_sups[1], -1: w_sups[2]}, mesh=mesh)
+    plan_ul = LocalFourierPlan(
+        grid, (-3, -2, -1), sign=+1, norm="backward",
+        in_support={-3: l_sups[0], -2: l_sups[1], -1: l_sups[2]}, mesh=mesh)
+    plan_r = LocalFourierPlan(
+        grid, (-3, -2, -1), sign=-1, norm="backward",
+        out_support={-3: r_sups[0], -2: r_sups[1], -1: r_sups[2]}, mesh=mesh)
+
+    sh_sp, rep_sp = PartitionSpec(axes), PartitionSpec()
+
+    def _make_w_q(xi_q, i_s):
+        # xi_q: (nbt, pb, ng_p) -> w_q: (nbt, pb, n1, n2, n3)
+        def one_b(xb):
+            wb = jnp.zeros((pb, mw), xb.dtype).at[:, i_s].add(xb)
+            return plan_w(wb.reshape(pb, w_sh[0], w_sh[1], w_sh[2]))
+        return lax.map(one_b, xi_q) if nbt > 1 else one_b(xi_q[0])[None]
+
+    def _make_ul(cl_loc, il_k):
+        # cl_loc: (lb_loc, ns, ng) -> u_l: (lb_loc, ns, n1, n2, n3)
+        box = jnp.zeros((lb_loc, ns, ml_box), cl_loc.dtype).at[:, :, il_k].add(cl_loc)
+        return plan_ul(box.reshape(lb_loc, ns, l_sh[0], l_sh[1], l_sh[2]))
+
+    def _project_one_q(u_l, w_q, ir_j, crc_loc):
+        # u_l: (lb_loc, ns, n1, n2, n3) [sharded by lb], w_q: (nbt, pb, n1, n2, n3) [rep],
+        # ir_j: (ng,) [rep], crc_loc: (nr_loc, ns*ng) [sharded by nr]
+        # -> returns (n_p, lb_loc*n_dev, nr) replicated!
+        def one_b(w_b):
+            f = plan_r(w_b[:, None, None] * u_l[None]).reshape(pb * lb_loc, ns, mr_out)
+            t_g_loc = jnp.take(f, ir_j, axis=-1, mode="clip").reshape(pb, lb_loc, ns * ng)
+            t_g_all = lax.all_gather(t_g_loc, axes, axis=1, tiled=True) if n_dev > 1 else t_g_loc
+            c_loc = m_r * lax.dot_general(t_g_all, crc_loc, (((2,), (1,)), ((), ())))
+            return lax.all_gather(c_loc, axes, axis=2, tiled=True) if n_dev > 1 else c_loc
+
+        out = lax.map(one_b, w_q) if nbt > 1 else one_b(w_q[0])[None]
+        return out.reshape(nbt * pb, lb_loc * n_dev, nr_loc * n_dev)[:n_p, :, :nr]
+
+    fns = (
+        jax.jit(shard_map(_make_w_q, mesh=mesh, in_specs=(rep_sp, rep_sp), out_specs=rep_sp, check_vma=False)),
+        jax.jit(shard_map(_make_ul, mesh=mesh, in_specs=(sh_sp, rep_sp), out_specs=sh_sp, check_vma=False)),
+        jax.jit(shard_map(_project_one_q, mesh=mesh, in_specs=(sh_sp, rep_sp, rep_sp, sh_sp),
+                          out_specs=rep_sp, check_vma=False)),
+    )
+    _SHARDED_PROBE_CACHE[key] = fns
+    return fns
+
+
+def _update_c_q_shard(dev):
+    """In-place donated ``dynamic_update_slice`` filling ``(nq_loc, n_p, nk, nl, nr)`` without 2x HBM."""
+    key = ("upd_c_q", id(dev))
+    hit = _SHARDED_PROBE_CACHE.get(key)
+    if hit is not None:
+        return hit
+
+    def _upd(dst, blk, qi, ki, mi):
+        # blk: (n_p, m_blk, nr) -> dst[qi, :, ki, mi:mi+m_blk, :]
+        return lax.dynamic_update_slice(dst, blk[None, :, None, :, :], (qi, 0, ki, mi, 0))
+
+    fn = jax.jit(_upd, donate_argnums=(0,))
+    _SHARDED_PROBE_CACHE[key] = fn
+    return fn
+
+
+def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, keep_padded: bool = False,
+                           card_bytes: float | None = None):
+    """Lockstep, zero-``io_callback``, row-sharded probe projection for :class:`ShardedCarriedBands` (closes P0-4).
+
+    Eliminates every per-rank collective mismatch and PJRT > 512 MiB staging spike on 1+ TB WFN runs:
+    * All ``P`` GPUs compute ``plan_ul`` and ``plan_r`` in parallel across left-band blocks ``lb_tot = lb_loc * P``;
+    * Right bands stay row-sharded ``nr_loc = ceil(nr / P)`` per GPU (e.g. ``52`` bands = ``603 MB`` on 80 Ry MoS2);
+    * All host gathers and H2D transfers stay strictly ``<= 256 MiB``;
+    * Output is assembled directly on the owning ``by_q`` devices via donated in-place slice updates.
+    """
+    from jax.sharding import SingleDeviceSharding
+    from .refine_sketch import apply_trs_G
+
+    carrier = problem.read_psi_G.sharded_carrier
+    carried, row_off, _, slot_of_k, is_conj_of_k, k_par_of_k = carrier
+    left = tuple(int(a) for a in problem.left)
+    right = tuple(int(a) for a in problem.right)
+    (l0, l1), (r0, r1) = left, right
+    nl, nr = l1 - l0, r1 - r0
+    n_dev = int(mesh.devices.size)
+    axes = tuple(mesh.axis_names)
+    budget = float(card_bytes) if card_bytes else _rank_hbm_budget_bytes(mesh)
+
+    miller = np.asarray(problem.miller)
+    live = np.asarray(problem.live, bool)
+    kpts = np.asarray(problem.kpts, dtype=np.float64)
+    kq = np.asarray(problem.kq, dtype=np.int32)
+    pm = np.asarray(probe_miller, np.int64)
+    n_k, n_g_sph = live.shape
+    nq, n_p, ng_p = xi.shape
+    n_s = int(carried.n_s)
+    nq_pad = -(-nq // n_dev) * n_dev
+
+    kinv, g0 = _umklapp(kpts, qpts, kq)
+    grid = _alias_free_box(miller, live, pm, kinv, g0, fft_grid)
+    ar_g = miller[None] - g0[:, :, None, :]
+    ar_mask = np.broadcast_to(live[None], (nq, n_k, n_g_sph))
+    w_sups = _axis_supports(pm, None, grid)
+    l_sups = _axis_supports(miller, live, grid)
+    r_sups = _axis_supports(ar_g, ar_mask, grid)
+    i_s_h = _flat_compact(pm, grid, w_sups)
+    a_l_h = _flat_compact(miller, grid, l_sups, mask=live)          # (nk, n_G)
+    a_r_h = _flat_compact(ar_g, grid, r_sups, mask=ar_mask)         # (nq, nk, n_G)
+    m_r = int(np.prod(grid))
+
+    nr_pad = -(-nr // n_dev) * n_dev
+    nr_loc = nr_pad // n_dev
+    # Choose lb_loc so u_l (lb_loc * ns * m_r * 16) <= min(512 MiB, 0.08*budget) and lb_tot * ns * ng * 16 <= 256 MiB
+    lb_by_grid = max(1, int(min(512 << 20, 0.08 * budget) // max(1, n_s * m_r * 16)))
+    lb_by_g = max(1, int((256 << 20) // max(1, n_dev * n_s * n_g_sph * 16)))
+    lb_loc = max(1, min(-(-nl // n_dev), lb_by_grid, lb_by_g))
+    lb_tot = lb_loc * n_dev
+    # Choose probe batch pb so t_g_all (pb * lb_tot * ns * ng * 16 <= 256 MiB) and plan_r box <= min(1.5 GiB, 0.12*budget)
+    pb_by_tg = max(1, int((256 << 20) // max(1, lb_tot * n_s * n_g_sph * 16)))
+    pb_by_fft = max(1, int(min(1536 << 20, 0.12 * budget) // max(1, lb_loc * n_s * m_r * 16)))
+    pb_cap = max(1, min(n_p, pb_by_tg, pb_by_fft))
+    nbt = -(-n_p // pb_cap)
+    pb = -(-n_p // nbt)
+
+    make_w_fn, make_ul_fn, proj_q_fn = _sharded_probe_kernels(
+        mesh, grid, (w_sups, l_sups, r_sups), n_s, n_g_sph, lb_loc, pb, nbt, n_p, nr_loc, nr)
+
+    sh_by_ax = NamedSharding(mesh, PartitionSpec(axes))
+    rep = NamedSharding(mesh, PartitionSpec())
+    i_s_d = device_put_process_local(np.ascontiguousarray(i_s_h), rep)
+    xi_b = np.zeros((nq, nbt * pb, ng_p), dtype=np.complex128)
+    xi_b[:, :n_p] = xi
+    xi_b = xi_b.reshape(nq, nbt, pb, ng_p)
+
+    # Hoist all w_q on GPU if total <= 0.18 * budget (e.g. 5*8*239 MB = 9.5 GB <= 12 GB on MoS2), else build per q
+    hoist_w_all = (nq * nbt * pb * m_r * 16) <= int(0.18 * budget)
+    w_q_list = []
+    if hoist_w_all:
+        for q in range(nq):
+            xi_qd = device_put_process_local(np.ascontiguousarray(xi_b[q]), rep)
+            w_q_list.append(make_w_fn(xi_qd, i_s_d))
+            xi_qd.delete()
+
+    # Pre-stage conj(cr_loc) sharded P(axes) across right bands for all kp if total <= 0.20 * budget (5.4 GB on MoS2!)
+    flat_devs = list(mesh.devices.flat)
+    local_devs = [(i, d) for i, d in enumerate(flat_devs) if d.process_index == jax.process_index()]
+
+    def _stage_crc_kp(kp: int):
+        sl_kp = int(slot_of_k[kp])
+        is_c = bool(is_conj_of_k[kp])
+        k_par = int(k_par_of_k[kp])
+        b_step = max(1, min(nr, int((256 << 20) // max(1, n_s * n_g_sph * 16))))
+        # Allocate only each local device's nr_loc rows on host (<= 603 MB on MoS2!)
+        dev_bufs = {oi: np.zeros((nr_loc, n_s * n_g_sph), dtype=np.complex128) for oi, _ in local_devs}
+        for b0 in range(0, nr, b_step):
+            b1 = min(nr, b0 + b_step)
+            chunk = carried.gather_rows_lockstep(sl_kp, row_off + r0 + b0, row_off + r0 + b1)
+            for oi, _ in local_devs:
+                lo_d, hi_d = oi * nr_loc, min(nr, (oi + 1) * nr_loc)
+                ov0, ov1 = max(b0, lo_d), min(b1, hi_d)
+                if ov0 < ov1:
+                    sub = chunk[ov0 - b0:ov1 - b0]
+                    if is_c:
+                        sub = apply_trs_G(sub, miller[k_par], live[k_par], kpts[k_par],
+                                          miller[kp], live[kp], kpts[kp])
+                    sub = np.where(live[kp][None, None, :], sub, 0.0)
+                    dev_bufs[oi][ov0 - lo_d:ov1 - lo_d] = np.conj(sub.reshape(ov1 - ov0, n_s * n_g_sph))
+            del chunk
+        # Stage each local device's nr_loc buffer onto GPU in <= 256 MiB slices via donated updates
+        shards = []
+        r_stage = max(1, min(nr_loc, int((256 << 20) // max(1, n_s * n_g_sph * 16))))
+        for oi, dev in local_devs:
+            sd = SingleDeviceSharding(dev)
+            buf = dev_bufs.pop(oi)
+            with jax.default_device(dev):
+                if r_stage >= nr_loc:
+                    shards.append(device_put_process_local(np.ascontiguousarray(buf), sd))
+                else:
+                    parts = [device_put_process_local(np.ascontiguousarray(buf[i0:min(nr_loc, i0 + r_stage)]), sd)
+                             for i0 in range(0, nr_loc, r_stage)]
+                    shards.append(jnp.concatenate(parts, axis=0))
+                    for _p in parts:
+                        _p.delete()
+            del buf
+        return jax.make_array_from_single_device_arrays((nr_pad, n_s * n_g_sph), sh_by_ax, shards)
+
+    hoist_cr_all = (n_k * nr_loc * n_s * n_g_sph * 16) <= int(0.20 * budget)
+    cr_all = [_stage_crc_kp(kp) for kp in range(n_k)] if hoist_cr_all else None
+
+    # Pre-allocate output shards directly in by_q sharding (nq_pad, n_p, n_k, nl, nr) on owning devices!
+    shape_c = (nq_pad, n_p, n_k, nl, nr)
+    dev_q_ranges = []
+    q_owners: dict[int, list] = {}
+    c_dev_shards: dict = {}
+    for dev, idx in sh_by_ax.addressable_devices_indices_map(shape_c).items():
+        q0 = 0 if idx[0].start is None else int(idx[0].start)
+        q1 = nq_pad if idx[0].stop is None else int(idx[0].stop)
+        dev_q_ranges.append((dev, q0, q1))
+        with jax.default_device(dev):
+            c_dev_shards[dev] = jnp.zeros((q1 - q0, n_p, n_k, nl, nr), dtype=jnp.complex128)
+        for q in range(q0, min(q1, nq)):
+            q_owners.setdefault(q, []).append((dev, q - q0))
+
+    def _stage_cl_block(k_l: int, m0: int, m1: int):
+        sl_kl = int(slot_of_k[k_l])
+        is_c = bool(is_conj_of_k[k_l])
+        k_par = int(k_par_of_k[k_l])
+        chunk = carried.gather_rows_lockstep(sl_kl, row_off + l0 + m0, row_off + l0 + m1)
+        m_real = m1 - m0
+        shards = []
+        for oi, dev in local_devs:
+            lo_d, hi_d = oi * lb_loc, min(m_real, (oi + 1) * lb_loc)
+            buf = np.zeros((lb_loc, n_s, n_g_sph), dtype=np.complex128)
+            if lo_d < hi_d:
+                sub = chunk[lo_d:hi_d]
+                if is_c:
+                    sub = apply_trs_G(sub, miller[k_par], live[k_par], kpts[k_par],
+                                      miller[k_l], live[k_l], kpts[k_l])
+                buf[:hi_d - lo_d] = np.where(live[k_l][None, None, :], sub, 0.0)
+            shards.append(device_put_process_local(np.ascontiguousarray(buf), SingleDeviceSharding(dev)))
+        del chunk
+        return jax.make_array_from_single_device_arrays((lb_tot, n_s, n_g_sph), sh_by_ax, shards)
+
+    if hoist_cr_all:
+        # Optimal order: outer k_l (nk iters) -> m0 (ceil(nl/lb_tot) iters) -> q (nq iters):
+        # gathers each left band and computes plan_ul ONLY ONCE across all q!
+        for k_l in range(n_k):
+            il_kd = device_put_process_local(np.ascontiguousarray(a_l_h[k_l]), rep)
+            for m0 in range(0, nl, lb_tot):
+                m1 = min(nl, m0 + lb_tot)
+                m_real = m1 - m0
+                cl_d = _stage_cl_block(k_l, m0, m1)
+                u_l = make_ul_fn(cl_d, il_kd)
+                cl_d.delete()
+                for q in range(nq):
+                    kp = int(kq[q, k_l])
+                    ir_qd = device_put_process_local(np.ascontiguousarray(a_r_h[q, kp]), rep)
+                    if hoist_w_all:
+                        w_q = w_q_list[q]
+                        c_blk = proj_q_fn(u_l, w_q, ir_qd, cr_all[kp])
+                    else:
+                        xi_qd = device_put_process_local(np.ascontiguousarray(xi_b[q]), rep)
+                        w_q = make_w_fn(xi_qd, i_s_d)
+                        xi_qd.delete()
+                        c_blk = proj_q_fn(u_l, w_q, ir_qd, cr_all[kp])
+                        w_q.delete()
+                    ir_qd.delete()
+                    owners = q_owners.get(q, ())
+                    if owners:
+                        c_blk_h = np.ascontiguousarray(np.asarray(c_blk.addressable_data(0))[:, :m_real, :])
+                        for dev, qi_loc in owners:
+                            upd = _update_c_q_shard(dev)
+                            with jax.default_device(dev):
+                                blk_d = device_put_process_local(c_blk_h, SingleDeviceSharding(dev))
+                                c_dev_shards[dev] = upd(c_dev_shards[dev], blk_d, qi_loc, k_l, m0)
+                                blk_d.delete()
+                        del c_blk_h
+                    c_blk.delete()
+                u_l.delete()
+            il_kd.delete()
+        for _cr in cr_all:
+            _cr.delete()
+    else:
+        # Streaming fallback when all nk cr_loc exceed 20% budget: stream one kp at a time
+        for kp in range(n_k):
+            crc_kp = _stage_crc_kp(kp)
+            for q in range(nq):
+                k_l = int(kinv[q, kp])
+                il_kd = device_put_process_local(np.ascontiguousarray(a_l_h[k_l]), rep)
+                ir_qd = device_put_process_local(np.ascontiguousarray(a_r_h[q, kp]), rep)
+                if hoist_w_all:
+                    w_q = w_q_list[q]
+                else:
+                    xi_qd = device_put_process_local(np.ascontiguousarray(xi_b[q]), rep)
+                    w_q = make_w_fn(xi_qd, i_s_d)
+                    xi_qd.delete()
+                for m0 in range(0, nl, lb_tot):
+                    m1 = min(nl, m0 + lb_tot)
+                    m_real = m1 - m0
+                    cl_d = _stage_cl_block(k_l, m0, m1)
+                    u_l = make_ul_fn(cl_d, il_kd)
+                    cl_d.delete()
+                    c_blk = proj_q_fn(u_l, w_q, ir_qd, crc_kp)
+                    u_l.delete()
+                    owners = q_owners.get(q, ())
+                    if owners:
+                        c_blk_h = np.ascontiguousarray(np.asarray(c_blk.addressable_data(0))[:, :m_real, :])
+                        for dev, qi_loc in owners:
+                            upd = _update_c_q_shard(dev)
+                            with jax.default_device(dev):
+                                blk_d = device_put_process_local(c_blk_h, SingleDeviceSharding(dev))
+                                c_dev_shards[dev] = upd(c_dev_shards[dev], blk_d, qi_loc, k_l, m0)
+                                blk_d.delete()
+                        del c_blk_h
+                    c_blk.delete()
+                if not hoist_w_all:
+                    w_q.delete()
+                il_kd.delete()
+                ir_qd.delete()
+            crc_kp.delete()
+
+    for _w in w_q_list:
+        _w.delete()
+    i_s_d.delete()
+
+    c_pad = jax.make_array_from_single_device_arrays(
+        shape_c, sh_by_ax, [c_dev_shards.pop(dev) for dev, _, _ in dev_q_ranges])
+    if nq_pad == nq or keep_padded:
+        return c_pad
+    if n_dev > 1 and n_k % n_dev == 0:
+        out_spec = PartitionSpec(None, None, axes)
+    elif n_dev > 1 and n_p % n_dev == 0:
+        out_spec = PartitionSpec(None, axes)
+    else:
+        out_spec = PartitionSpec()
+    slice_key = (mesh, int(nq), out_spec)
+    if slice_key not in _SLICE_Q_CACHE:
+        if len(_SLICE_Q_CACHE) >= 8:
+            _SLICE_Q_CACHE.clear()
+        _SLICE_Q_CACHE[slice_key] = jax.jit(lambda a: a[:nq], out_shardings=NamedSharding(mesh, out_spec))
+    c_out = _SLICE_Q_CACHE[slice_key](c_pad)
+    c_pad.delete()
+    return c_out
+
+
+def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=None, keep_padded: bool = False,
+                   card_bytes: float | None = None):
     """Couplings ``c (n_q, P, n_k, L, B) complex128`` of the probes ``xi (n_q, P, n_g)`` (Eq. 6).
 
     ``c[q, p, k, m, n] = (1 / N_r) sum_r psi_mk(r) conj(psi_n,k+q(r)) w_p(r)``,
     ``w_p(r) = sum_G xi[q, p, G] exp(2 pi i (q + G) . r)``, evaluated on the exact ``3h + |g0| + 1``
     alias-free box via GWJAX's :class:`common.fourier_plan.LocalFourierPlan` with tight G-sphere supports,
     IBZ-parent ``u_l`` pullback, and zero-WFN-re-read GPU reconstruction from ``_RESIDENT_K`` / ``_IBZ_PSI_CACHE``.
+    ``card_bytes``: agreed per-card memory limit across all processes (prevents multi-node compile divergence);
+    falls back to :func:`_rank_hbm_budget_bytes` when omitted.
     When ``keep_padded=True`` (used by ``refine_stage`` -> ``refine_objective._q_side``), returns the
     zero-padded ``(nq_pad, P, n_k, L, B)`` array sharded ``by_q`` directly with zero copy or replication.
     Otherwise trims to ``n_q`` while preserving sharding across ``n_k`` or ``P`` whenever divisible (releasing
     the padded buffer immediately so two copies never coexist in HBM); never gathered to host.
     """
+    if getattr(problem.read_psi_G, "sharded_carrier", None) is not None:
+        return project_probes_sharded(
+            problem, qpts, probe_miller, xi, fft_grid=fft_grid, mesh=mesh,
+            keep_padded=keep_padded, card_bytes=card_bytes)
     left = tuple(int(a) for a in problem.left)
     right = tuple(int(a) for a in problem.right)
     n_dev = int(mesh.devices.size)
-    budget = _rank_hbm_budget_bytes(mesh)
+    budget = float(card_bytes) if card_bytes else _rank_hbm_budget_bytes(mesh)
     n_k, n_g_sph = np.asarray(problem.live, bool).shape
     nq, n_p, ng = xi.shape
     n_band, n_s = _psi_shape_cached(problem)[:2]
@@ -785,7 +1139,18 @@ def project_probes(problem, qpts, probe_miller, xi, *, fft_grid, mesh, batch=Non
     hoist_w = w_bytes <= int(_W_HOIST_HBM_FRACTION * budget)
 
     rep = NamedSharding(mesh, PartitionSpec())
-    xi_d = device_put_process_local(xi_b.reshape(nq, nbt, pb, ng), rep)
+    xi_reshaped = np.ascontiguousarray(xi_b.reshape(nq, nbt, pb, ng))
+    if xi_reshaped.nbytes <= (512 << 20):
+        xi_d = device_put_process_local(xi_reshaped, rep)
+    else:
+        # Stage probe sphere H2D in <= 512 MiB q-slices to respect PJRT's non-shrinking pinned host pool.
+        q_step = max(1, int((512 << 20) // max(1, nbt * pb * ng * 16)))
+        xi_parts = [device_put_process_local(np.ascontiguousarray(xi_reshaped[q0:min(nq, q0 + q_step)]), rep)
+                    for q0 in range(0, nq, q_step)]
+        xi_d = jnp.concatenate(xi_parts, axis=0)
+        for _p in xi_parts:
+            _p.delete()
+        del xi_parts
 
     # Populate / reuse _IBZ_PSI_CACHE when IBZ table has scalar gauge (zero WFN.h5 re-reads!)
     tbl = getattr(problem, "ibz_table", None)

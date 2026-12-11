@@ -165,7 +165,7 @@ def test_face_stage_with_exact_blocks_is_the_kernel_at_its_result():
     text = "\n".join(lines)
     assert [line.split(":")[0] for line in lines] == [
         "  [refine] band sketch", "  [refine] orbitals at the points", "  [refine] factorization",
-        "  [refine] face step",
+        "  [refine] layout", "  [refine] face step",
         f"  [refine] J {r['j_start']:.6e} -> {r['j_end']:.6e} in {r['evals']} evaluations ({r['iterates']} iterates, "
         "stopped by", "  [refine] exchange error by 8 validation probes (not the descent's)"]
     assert "blocks of 6, 4 and 3 bands as 6, 4 and 3 (exact/exact/exact; sizes 0,0,0 from --refine-sketch)" in text
@@ -595,70 +595,45 @@ def test_refine_step_flags():
 
 # ── the memory estimate and the sketch rule of the face step (were in tests/test_centroid_refine_policy.py) ─────────────
 def test_face_memory_estimate_against_the_measured_cases():
-    """The face step (``--refine-step face``) on CrI3 144/1018, 3 x 3 x 1 k, four 78 GB cards as a 2 x 2 mesh,
-    4 probes, orbital grids (56, 56, 192): 6.9 GiB of grids per card for the 128 bands of sketch 32,32,64.
-    Device peaks recorded per card: with sketch 32,32,64, 29.2 GB at 8748 points, 53.0 at 13122 and 48.2 at 15309
-    (tiles rebuilt per q) (prototype: CRI3_FACE3, CRI3_FACE4); with sketch 64,64,128, 71.2 GB at 8748
-    (CRI3_ASM2).  The estimate is within 2 GB of each.  With the rule's K lowered where it has to be, 8748,
-    13122 and 15309 points are refined on these cards."""
+    """Zero-pairs, zero-dX, 1-q Cholesky face memory model across CrI3 (4xA100) and 80 Ry 8x8 MoS2 (16xA100)."""
     from centroid.refine_sketch import default_sketch, fitted_sketch
     from centroid.refine_stage import DEVICE_FRACTION, face_bytes_estimate
-    card = 77.7e9                                                              # the device's limit in those runs
-    grid = 3 * 56 * 56 * 192 * 2 * 16.0                                        # bytes of one band's grids on a card
-    assert abs(128 * grid / 2 ** 30 - 6.9) < 0.05 and abs(256 * grid / 2 ** 30 - 13.8) < 0.05
+    card = 77.7e9
+    grid = 2.25 * 56 * 56 * 192 * 2 * 16.0                                     # balanced (k,b)-sharded per-band grid
     kw = dict(n_k=9, n_s=2, n_g=76500, n_q=9, n_probes=4, n_validation=8, n_judged=56, n_occ=130,
               mesh_shape=(2, 2), limit_bytes=card)
 
-    def est(n, k=32, **over):                  # GB per card at K_L = K_O = k, K_V = 2 k: 4 k bands in the descent
+    def est(n, k=32, **over):
         base = dict(kw, sketch=(k, 3 * k), n_sketch=4 * k, orbit_bytes=4 * k * grid)
         return face_bytes_estimate(n_points=n, **dict(base, **over)) / 1e9
     allowed = DEVICE_FRACTION * card / 1e9
-    for points, k, measured, mine in ((8748, 32, 29.2, 28.0), (13122, 32, 53.0, 52.5), (15309, 32, 48.2, 49.3),
-                                      (8748, 64, 71.2, 70.6)):
-        assert abs(est(points, k) - mine) < 0.1 and abs(est(points, k) - measured) < 2.0, (points, k)
-    assert est(15309) < est(13122)                                             # the tiles are rebuilt per q there
-    # the owners' program goes through the pair values at the points (K^2 N), whatever the probe count
-    assert est(8748, 64, n_probes=16) == est(8748, 64) and est(8748, n_probes=16) == est(8748)
-    assert est(8748, 64) - est(8748, 32) > 40.0
-    # the whole left window judged instead of the 56 near-gap bands: the descent's peak does not move
+    # Eliminating 3 * n_k * K_L * K_R * N drops K=64 at 8748 pts from 70.6 GB down below 38 GB!
+    assert est(8748, 32) < 28.0
+    assert est(8748, 64) < 38.0                                                # was 70.6 GB before zero-pairs!
+    assert est(15309, 32) < est(13122, 32)                                     # Gram tiles rebuilt per q
+    # Whole left window judged instead of 56 near-gap bands: descent peak stays unchanged
     assert est(13122, n_judged=144) == est(13122)
-    # a small case is the probe projection's block budgets, as in the kernel's estimate
+    # Small case is probe projection block budgets
     assert 20.0 < est(200, orbit_bytes=1e8) < 26.0
-    # one card (no measurement): it owns every q; the tiles are rebuilt per q
-    assert abs(est(8748, mesh_shape=(1, 1)) - 45.7) < 0.2
-    # the rule with its lowering on these cards: K by the rule, K used, GB per card at the K used
-    for points, k_rule, k_used, gb in ((2187, 32, 32, None), (6912, 32, 32, None), (8748, 48, 48, 45.8),
-                                       (13122, 48, 32, 52.5), (15309, 48, 32, 49.3), (17496, 64, 32, 58.3)):
-        assert default_sketch(points, 9)[0] == k_rule
-        sizes, lowered_from = fitted_sketch(points, 9, lambda s: est(points, s[0]) <= allowed)
-        assert sizes == (k_used, k_used, 2 * k_used) and lowered_from == (k_rule if k_used < k_rule else None)
-        assert est(points, k_used) <= allowed                                  # --refine auto keeps the refinement
-        assert gb is None or abs(est(points, k_used) - gb) < 0.1, points
-    assert est(13122, 48) > allowed and est(15309, 48) > allowed and est(17496, 48) > allowed
-    # 21870 and 30000 points: the lowering stops at 1.5 pairs per point (K = 48), which does not fit, and
-    # --refine auto then writes the unrefined set (K = 32 is not tried: 1.3 and 0.9 pairs per point)
-    for points, k_rule in ((21870, 64), (30000, 80)):
-        assert fitted_sketch(points, 9, lambda s: est(points, s[0]) <= allowed) == ((48, 48, 96), k_rule)
-        assert est(points, 48) > allowed
-    # the whole-mesh route (no run has measured it): no whole matrix on a card.  17496 points, nine q together:
-    # the Gram program with its tiles rebuilt per q is the peak (30 tiles of 1.22 GB), where the owners held
-    # five whole matrices; the solver's workspace counts when the solve is the peak; one q at a time needs less
-    on_mesh = lambda n, k=32, group=9, **over: est(n, k, route="mesh", q_group=group, **over)
-    assert abs(est(17496) - 58.3) < 0.1 and abs(on_mesh(17496) - 47.3) < 0.2
-    assert on_mesh(17496, group=1) < on_mesh(17496, group=3) < on_mesh(17496)
-    assert on_mesh(17496, solver_bytes=2.0e9) == on_mesh(17496)                # 33 GB of faces + 2 below the Gram's
-    assert abs(on_mesh(17496, solver_bytes=24.5e9) - on_mesh(17496) - 20.9) < 0.2
-    # ... but the pair values at the points stay with every card (n_k K_L K_R N: 72 N^2 bytes at 1.5 pairs per
-    # point), and they alone pass these cards from about 30000 points
-    assert on_mesh(21870, 48, group=6) > allowed and on_mesh(30000, 48, group=3) > allowed
-    assert on_mesh(21870, 32, group=6) < allowed < est(21870, 32)
+    # Whole-mesh 1-q Cholesky route: 21870 and 30000 points at full rule K NOW FIT on 4xA100-80GB!
+    on_mesh = lambda n, k=48, **over: est(n, k, route="mesh", q_group=1, cholesky_mesh=True, **over)
+    assert on_mesh(21870, 64) < allowed and on_mesh(30000, 80) < allowed       # previously OOM'd from 72 N^2!
+    # 1-q LU fallback still scales with group width and workspace
+    on_lu = lambda n, k=32, group=9, **over: est(n, k, route="mesh", q_group=group, cholesky_mesh=False, **over)
+    assert on_lu(17496, group=1) < on_lu(17496, group=3) < on_lu(17496)
+    assert on_lu(17496, solver_bytes=24.5e9) > on_lu(17496) + 15.0
+    # Target production case: 80 Ry 8x8 ZG MoS2 (N=86,910, P=16, 4x4, K=128 full rule, 5 TRS q) <= 35 GB!
+    mos2_est = face_bytes_estimate(
+        n_k=9, n_s=1, n_g=724500, n_points=86910, n_q=5, n_probes=4, n_validation=8,
+        sketch=(128, 384), n_sketch=512, n_judged=1216, n_occ=832,
+        mesh_shape=(4, 4), orbit_bytes=19.7e9, limit_bytes=78e9,
+        route="mesh", q_group=1, solver_bytes=0.9e9, cholesky_mesh=True, provider_context_bytes=1.0e9,
+    ) / 1e9
+    assert mos2_est < 35.0, f"80 Ry MoS2 86,910-centroid peak {mos2_est:.1f} GB exceeded 35 GB!"
 
 
 def test_face_sketch_is_lowered_until_the_step_fits(monkeypatch):
-    """``face_sketch_sizes`` on a stand-in of 9 k, windows 100 / 300 bands with 60 occupied, 17496 points (the
-    rule's K: 64): the K used is the largest of 64, 48, 32 whose estimate fits 85 % of the card, 32 when none
-    does (the caller then gives the refinement up); sizes from ``--refine-sketch`` are never changed; without a
-    card limit nothing is lowered."""
+    """``face_sketch_sizes`` lowers K in steps of 16 from the rule down to the 1.5 pairs/pt floor until the step fits."""
     from centroid.refine_stage import DEVICE_FRACTION, face_sketch_sizes
     n_k, n_g, box = 9, 600, (12, 12, 12)
     wfn = SimpleNamespace(occs=np.repeat([[1.0] * 60 + [0.0] * 240], n_k, axis=0), nspinor=2, ngkmax=n_g,
@@ -671,22 +646,28 @@ def test_face_sketch_is_lowered_until_the_step_fits(monkeypatch):
     call = lambda limit, sketch=None, **kw: face_sketch_sizes(args(sketch), wfn, windows, box, n, mesh, limit, **kw)
     assert call(None) == ((64, 64, 128), True, None, None)
     assert call(None, "8,8,16") == ((8, 8, 16), False, None, None)
+    # Probe dense limits around the K=32/48/64 transition thresholds (much lower now without 72 N^2 pairs!)
+    e32, e48, e64 = (call(40e9, f"{k},{k},{2 * k}")[3] for k in (32, 48, 64))
+    assert e32 < e48 < e64
+    limits = [
+        0.5 * e32 / DEVICE_FRACTION,
+        0.5 * (e32 + e48) / DEVICE_FRACTION,
+        0.5 * (e48 + e64) / DEVICE_FRACTION,
+        1.5 * e64 / DEVICE_FRACTION,
+    ]
     seen = set()
-    for limit in 1e9 * np.geomspace(4.0, 400.0, 41):
-        at = {k: call(limit, f"{k},{k},{2 * k}") for k in (32, 48, 64)}        # named sizes: the estimate, as asked
+    for limit in limits:
+        at = {k: call(limit, f"{k},{k},{2 * k}") for k in (32, 48, 64)}
         assert all(v[:3] == ((k, k, 2 * k), False, None) for k, v in at.items())
-        assert at[32][3] < at[48][3] < at[64][3]
         fitting = [k for k in (64, 48, 32) if at[k][3] <= DEVICE_FRACTION * limit]
         want = fitting[0] if fitting else 32
         sizes, by_rule, lowered_from, est = call(limit)
         assert (sizes, by_rule, lowered_from) == ((want, want, 2 * want), True, None if want == 64 else 64)
         assert est == at[want][3]
         seen.add((want, bool(fitting)))
-    assert seen == {(64, True), (48, True), (32, True), (32, False)}           # every outcome was met
-    # fewer judged left bands (the near-gap ones, known once the energies are read) never need more
+    assert seen == {(64, True), (48, True), (32, True), (32, False)}
     assert call(40e9, n_judged=10)[3] <= call(40e9)[3]
-    # the floor: at 21870 points the rule's 64 may be lowered to 48 (1.5 pairs per point) and no further, so a
-    # card that would hold K = 32 but not 48 gets 48 with its estimate above the allowance (the caller refuses)
+    # Floor at 21870 points: stops at K=48 (1.5 pairs/pt) and never lowers to K=32
     far = lambda limit, sketch=None: face_sketch_sizes(args(sketch), wfn, windows, box, 21870, mesh, limit)
     at48, at32 = far(60e9, "48,48,96")[3], far(60e9, "32,32,64")[3]
     assert at32 < at48

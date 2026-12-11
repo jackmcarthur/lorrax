@@ -1,0 +1,151 @@
+"""Public face-Cholesky factor + repeated-solve surface (``potrf`` + ``potrs``).
+
+Re-exported at the top level of :mod:`distrib_la` so callers in L1 drivers
+(such as ``centroid.refine_face``) never import ``distrib_la._cusolvermp``
+or ``distrib_la._native2d`` directly.
+"""
+from __future__ import annotations
+
+import math
+
+import jax
+from jax.sharding import Mesh
+
+from distrib_la._cusolvermp import (
+    CusolverMpBatchedLowerL,
+    _POTRF_TARGET,
+    _POTRS_TARGET,
+    batched_distributed_cholesky,
+    batched_distributed_potrs,
+    potrf_effective_block,
+    potrf_padded_tile,
+    potrf_relabel_block,
+)
+from distrib_la._native2d import (
+    batched_distributed_potrs as native2d_potrs,
+    cholesky as native2d_cholesky,
+)
+from distrib_la.loader import has_target
+from distrib_la.resolve import mesh_platform
+
+
+def potrf_padded_extent(n: int, mesh: Mesh, *, for_mesh: bool = True) -> int:
+    """Pad ``n`` for 2D face Cholesky + point-sharded contractions.
+
+    * Always divisible by ``lcm(Px, Py)`` (and by ``P = Px * Py`` when ``for_mesh``
+      is True so ``N_pad / P`` point sharding is exact).
+    * On square meshes ``Px == Py > 1`` with ``local = N_pad / Px > 256``, pads
+      ``local`` via :func:`potrf_padded_tile` so ``batched_potrf_ffi.cc`` never
+      collapses to prime/rough block sizes ``mb = 1..7``.
+    """
+    n_i = max(1, int(n))
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if not for_mesh:
+        m = px * py // math.gcd(px, py)
+        return -(-n_i // m) * m
+    p_tot = px * py
+    n_pad = -(-n_i // p_tot) * p_tot
+    if px == py and px > 1:
+        local = n_pad // px
+        if local > 256:
+            local = potrf_padded_tile(local, multiple=py, min_block=128)
+            n_pad = local * px
+    return int(n_pad)
+
+
+def resolve_cholesky_face_backend(mesh: Mesh, requested: str = "auto") -> str:
+    """Resolve the face Cholesky + ``potrs`` backend for ``mesh``."""
+    req = str(requested or "auto").lower()
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if req in ("auto", "distributed"):
+        import jax
+        if (mesh_platform(mesh) == "CUDA" and px == py
+                and px * py == jax.process_count()
+                and has_target(_POTRF_TARGET, "CUDA")
+                and has_target(_POTRS_TARGET, "CUDA")):
+            return "cusolvermp"
+        return "native2d"
+    if req in ("cusolvermp", "native2d"):
+        if req == "cusolvermp" and px != py:
+            raise ValueError(
+                f"cholesky_factor(backend='cusolvermp') requires a square mesh; got {px}x{py}")
+        return req
+    raise ValueError(f"unknown cholesky face backend {requested!r}; expected auto, cusolvermp, or native2d")
+
+
+def cholesky_workspace_bytes(mesh: Mesh, n_pad: int) -> float:
+    """Conservative per-rank device workspace estimate for distributed ``potrf`` + ``potrs``."""
+    if mesh_platform(mesh) != "CUDA":
+        return 0.0
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if px != py:
+        return 0.0
+    local = max(1, int(n_pad) // max(1, px))
+    mb = potrf_effective_block(int(n_pad), local, local, px, py)
+    # Relabeled cuSOLVERMp potrf workspace scales O((local + mb) * mb); floor at 512 MiB
+    # to cover cuSOLVERMp internal descriptors/scratch buffers on A100-80GB.
+    return float(max(512 << 20, int(10 * (local + mb) * mb * 16)))
+
+
+def cholesky_factor(
+    A: jax.Array,
+    *,
+    mesh: Mesh,
+    backend: str = "auto",
+    transposed: bool = False,
+):
+    """Factor Hermitian positive-definite stack ``A (nq, N, N)`` on the 2D face.
+
+    Returns ``(L_handle, backend_name)``.  Pass ``L_handle`` directly into
+    :func:`cholesky_solve` for repeated triangular solves with zero extra
+    factorizations and zero permutation mismatch.
+    """
+    bk = resolve_cholesky_face_backend(mesh, backend)
+    if bk == "cusolvermp":
+        return batched_distributed_cholesky(A, mesh=mesh, transposed=bool(transposed)), "cusolvermp"
+    if transposed:
+        raise ValueError("cholesky_factor(transposed=True) is only supported on backend='cusolvermp'")
+    return native2d_cholesky(A, mesh=mesh), "native2d"
+
+
+def cholesky_solve(
+    L,
+    B: jax.Array,
+    *,
+    mesh: Mesh,
+    backend: str = "auto",
+) -> jax.Array:
+    """Solve ``A[q] X[q] = B[q]`` on ``P(None, 'x', 'y')`` reusing ``L`` from :func:`cholesky_factor`."""
+    if isinstance(L, CusolverMpBatchedLowerL):
+        return batched_distributed_potrs(L, B, mesh=mesh)
+    return native2d_potrs(L, B, mesh=mesh)
+
+
+def cholesky_handle_raw(L) -> tuple[jax.Array, bool]:
+    """Return ``(raw_device_array, is_cusolvermp_handle)`` for host-staging / recycling."""
+    if isinstance(L, CusolverMpBatchedLowerL):
+        return L.raw, True
+    return L, False
+
+
+def wrap_cholesky_handle(raw: jax.Array, *, mesh: Mesh, n: int, nbatch: int, is_cusolvermp: bool):
+    """Re-wrap a host-restored device array back into a handle accepted by :func:`cholesky_solve`."""
+    if not is_cusolvermp:
+        return raw
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    return CusolverMpBatchedLowerL(
+        raw=raw, mesh=mesh, n=int(n), mb=int(n) // px, nb=int(n) // py, nbatch=int(nbatch))
+
+
+__all__ = [
+    "cholesky_factor",
+    "cholesky_solve",
+    "cholesky_workspace_bytes",
+    "cholesky_handle_raw",
+    "wrap_cholesky_handle",
+    "resolve_cholesky_face_backend",
+    "potrf_padded_extent",
+    "potrf_padded_tile",
+    "potrf_relabel_block",
+    "potrf_effective_block",
+]

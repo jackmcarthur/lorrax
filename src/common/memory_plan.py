@@ -1461,6 +1461,12 @@ def build_kmeans_memory_plan(
     n_centroids: int,
     oversample: float = 1.0,
     refine: bool = False,
+    refine_step: str = "face",
+    nk_ibz: int | None = None,
+    n_occ: int = 0,
+    n_judged: int = 0,
+    n_probes: int = 4,
+    g_bounds: tuple[int, int, int] | None = None,
     n_windows: int = 1,
     mesh_shape: tuple[int, int] = (1, 1),
     budget_bytes: float = 0.0,
@@ -1469,11 +1475,12 @@ def build_kmeans_memory_plan(
     backend: str = "CPU",
     linalg: str = "auto",
 ) -> MemoryPlan:
-    """Build the universal ``kmeans_cli`` :class:`MemoryPlan`."""
+    """Build the universal ``kmeans_cli`` :class:`MemoryPlan` (unified with ``refine_stage``)."""
     px, py = max(1, int(mesh_shape[0])), max(1, int(mesh_shape[1]))
     ranks = px * py
     c128 = 16.0
     nk = max(1, int(nk_tot))
+    nk_stored = max(1, min(nk, int(nk_ibz))) if nk_ibz else nk
     nb = max(1, int(nb_window))
     ns = max(1, int(nspinor))
     ng = max(1, int(ngkmax))
@@ -1482,6 +1489,72 @@ def build_kmeans_memory_plan(
     m_cand = max(nc, int(math.ceil(float(oversample) * nc)))
     nw = max(1, int(n_windows))
     tile = _tile_bytes_default()
+    step_mode = str(refine_step or "face").strip().lower()
+    lim_ref = float(limit_bytes or total_bytes or budget_bytes or (80e9))
+    is_cuda = str(backend).upper() == "CUDA"
+
+    def _face_refine_bytes(p: int) -> tuple[float, str, str]:
+        from centroid.refine_face import _EXACT_PHASE_BYTES, grid_bytes_per_device
+        from centroid.refine_sketch import default_sketch, floor_sketch
+        from centroid.refine_stage import FACE_GRID_FRACTION, FACE_GRID_MIN_PW, FACE_NUFFT, VALIDATION_PROBES, face_bytes_estimate
+
+        if p == ranks:
+            m_px, m_py = px, py
+        else:
+            side = max(1, int(round(math.sqrt(p))))
+            m_px, m_py = (side, side) if side * side == p else (p, 1)
+        nd = m_px * m_py
+        k_rule = default_sketch(nc, nk)[0]
+        k_floor = floor_sketch(nc, nk)
+        n_occ_eff = int(n_occ) if n_occ > 0 else min(nb, max(1, nb // 4))
+        n_j_eff = int(n_judged) if n_judged > 0 else min(nb, max(1, n_occ_eff))
+        # Determine route (owners vs 1-q mesh Cholesky)
+        lcm = math.lcm(m_px, m_py)
+        n_pad_own = -(-nc // lcm) * lcm
+        on_mesh = (4.0 * c128 * n_pad_own * n_pad_own) > (0.5 * lim_ref)
+        route = "mesh" if on_mesh else "owners"
+        use_chol = on_mesh and (m_px == m_py) and is_cuda
+        ws_b = 0.0
+        ctx_b = 0.0
+        if on_mesh and is_cuda:
+            local = max(1, -(-nc // nd) * m_py)
+            ws_b = float(max(512 << 20, 10 * (local + 256) * 256 * 16))
+            ctx_b = float(1.0e9 if use_chol else 2.0e9)
+        # Estimate g_bounds when not explicitly provided (cube-root of FFT box / 4)
+        if g_bounds is not None:
+            gb = tuple(int(v) for v in g_bounds)
+        elif ng > 0:
+            # Plane-wave cutoff sphere has |G| <= g_max ~ (3*ng / (4*pi))^(1/3)
+            r_sph = max(2, int(round((3.0 * ng / (4.0 * math.pi)) ** (1.0 / 3.0))))
+            gb = (r_sph, r_sph, max(2, r_sph))
+        else:
+            gb = (4, 4, 4)
+
+        def _est_for_k(k_val: int) -> float:
+            n_sk = min(nb, 4 * k_val)
+            w_n, sig_n = FACE_NUFFT
+            if ng >= FACE_GRID_MIN_PW:
+                g_b = float(grid_bytes_per_device(nk_stored, n_sk * ns, gb, nd, w_n, sig_n))
+                orb_b = g_b if g_b <= FACE_GRID_FRACTION * lim_ref else (
+                    c128 * (-(-nk_stored // nd)) * n_sk * ns * ng + min(48.0 * ng * nc, float(_EXACT_PHASE_BYTES)))
+            else:
+                orb_b = c128 * (-(-nk_stored // nd)) * n_sk * ns * ng + min(48.0 * ng * nc, float(_EXACT_PHASE_BYTES))
+            return face_bytes_estimate(
+                n_k=nk, n_s=ns, n_g=ng, n_points=nc, n_q=nk_stored, n_probes=int(n_probes),
+                n_validation=VALIDATION_PROBES, sketch=(min(n_j_eff, k_val), min(nb, 3 * k_val)),
+                n_sketch=n_sk, n_judged=n_j_eff, n_occ=n_occ_eff, mesh_shape=(m_px, m_py),
+                orbit_bytes=orb_b, limit_bytes=lim_ref, route=route, q_group=1,
+                solver_bytes=ws_b, cholesky_mesh=use_chol, provider_context_bytes=ctx_b,
+            )
+
+        k_use = k_rule
+        est = _est_for_k(k_use)
+        while k_use > k_floor and est > 0.85 * lim_ref:
+            k_use -= 16
+            est = _est_for_k(k_use)
+        note = (f"1-q face Cholesky (K={k_use}, {nk_stored} q)" if use_chol else
+                f"face {route} (K={k_use}, {nk_stored} q)")
+        return est, "O(1)" if on_mesh else "O(P)", note
 
     def _stages_for_p(p: int) -> tuple[StageEstimate, ...]:
         # 1. Feature metric sweep (sampling_metric.py:294-310)
@@ -1501,13 +1574,20 @@ def build_kmeans_memory_plan(
             r_sk = nc + max(64, int(math.ceil(0.1 * nc)))
             s_qrcp = c128 * r_sk * m_cand / p + 2.0 * tile + c128 * ns * nb * m_cand / p
             out.append(StageEstimate("3. Sketched QRCP", s_qrcp, "O(1)", f"sketch Y [{r_sk},{m_cand}]/P"))
-        # 4. Coulomb refinement (refine_stage.device_bytes_estimate)
+        # 4. Coulomb refinement (unified with refine_stage.face_bytes_estimate / device_bytes_estimate)
         if refine:
-            psi_dev = c128 * nk * nb * ns * nc / p
-            grams = 2.0 * c128 * nc * nc / p
-            s_ref = 1.3 * (grams + psi_dev + 2.0 * c128 * nk * nb * ns * nc / p)
-            out.append(StageEstimate(f"{len(out) + 1}. Coulomb refine", s_ref, "O(1)",
-                                     "psi(k,b,mu)/P + Coulomb Grams"))
+            if step_mode == "face":
+                s_ref, order_ref, note_ref = _face_refine_bytes(p)
+            else:
+                nq_loc = -(-nk // p)
+                nb_eff = min(nb, (int(n_judged) or min(nb, 1216)) + 256)
+                grams = 4.0 * nq_loc * c128 * nc * nc
+                psi_dev = (-(-nk // p)) * c128 * nb_eff * ns * ng
+                at_pts = 2.0 * nk * c128 * nb_eff * ns * nc
+                s_ref = 1.3 * (grams + psi_dev + at_pts)
+                order_ref = "O(P)"
+                note_ref = "kernel owners Grams + psi(k,b,mu)"
+            out.append(StageEstimate(f"{len(out) + 1}. Coulomb refine", s_ref, order_ref, note_ref))
         return tuple(out)
 
     stages = _stages_for_p(ranks)

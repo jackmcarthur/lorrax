@@ -898,6 +898,7 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             sys_dim=deck.get("sys_dim"), include_time_reversal=False,
         )
         budget_b, limit_b, total_b, backend, mesh_shape = device_memory_limits(report.runtime)
+        from .refine_stage import occupied_count, probe_count, refine_step as _resolve_refine_step
         plan = build_kmeans_memory_plan(
             nk_tot=int(sym.nk_tot),
             nb_window=int(prune_right_init[1]) - int(prune_right_init[0]),
@@ -905,6 +906,12 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             ngkmax=int(getattr(wfn, "ngkmax", 0) or 0),
             fft_points=n_rtot, n_centroids=int(n_est),
             oversample=oversample, refine=refine,
+            refine_step=_resolve_refine_step(args) if refine else "face",
+            nk_ibz=((int(sym.nk_tot) + 1) // 2 if bool(getattr(sym, "trs_allowed", False)) else int(sym.nk_tot)),
+            n_occ=(int(occupied_count(wfn.occs)) if (refine and hasattr(wfn, "occs"))
+                   else int(getattr(wfn, "nelec", 0) or 0)),
+            n_judged=int(prune_left_init[1]) - int(prune_left_init[0]),
+            n_probes=int(probe_count(args)) if refine else 4,
             n_windows=2 if args.density_mode == "scalar" else 3,
             mesh_shape=mesh_shape, budget_bytes=budget_b,
             limit_bytes=limit_b, total_bytes=total_b,
@@ -932,7 +939,8 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
             kept_bands = keep_face_bands(
                 args, wfn, sym, mesh,
                 windows=prune_band_ranges(args, n_val, n_cond)[:2],
-                deck=getattr(args, "sigma_deck", None))
+                deck=getattr(args, "sigma_deck", None),
+                n_points_hint=_points_hint(args, wfn))
             if kept_bands is not None and kept_bands.mixer is not None:
                 weight_kw["band_sink"] = kept_bands.mixer
     with timing.section("setup.weight"):

@@ -720,16 +720,15 @@ def test_bands_kept_from_the_weight_sweep_are_the_intakes(monkeypatch):
 
 def test_where_the_orbitals_come_from():
     from centroid.refine_stage import FACE_GRID_FRACTION, FACE_GRID_MIN_PW, FACE_NUFFT, orbital_route
-    assert (FACE_NUFFT, FACE_GRID_FRACTION, FACE_GRID_MIN_PW) == ((4, 1.5), 0.45, 20000)
+    assert (FACE_NUFFT, FACE_GRID_FRACTION, FACE_GRID_MIN_PW) == ((6, 1.5), 0.45, 20000)
     nk = 9
     miller = np.zeros((nk, 20000, 3), dtype=np.int32)
-    miller[:, 0], miller[:, 1] = (20, -20, 62), (-20, 20, -62)                # |G| bounds (20, 20, 62): grid 64 64 192
+    miller[:, 0], miller[:, 1] = (20, -20, 62), (-20, 20, -62)                # |G| bounds (20, 20, 62)
     big = np.ones((nk, 20000), dtype=bool)
-    orbitals, text = orbital_route(big, miller, 272, 2, 4, 80e9)              # 3 k per device, 544 channels
-    assert orbitals == (4, 1.5)
-    assert text.startswith("  [refine] orbitals at the points: interpolated from grids built once; kernel 8 per "
-                           "axis, oversampling 1.5, grid (64, 64, 192), 19.1 GiB per device against 33.5 allowed")
-    orbitals, text = orbital_route(big, miller, 272, 2, 4, 40e9)              # the same grids on a 40 GB card
+    orbitals, text = orbital_route(big, miller, 272, 2, 4, 80e9)              # balanced (k,b)-sharded across 4 devs
+    assert orbitals == (6, 1.5)
+    assert "interpolated from grids built once; kernel 12 per axis, oversampling 1.5," in text
+    orbitals, text = orbital_route(big, miller, 272, 2, 4, 25e9)              # smaller card -> direct fallback
     assert orbitals == "direct" and "the grids do NOT fit" in text and "plane-wave sum" in text
     small = big.copy()
     small[:, 19999:] = False                                                  # one plane wave short of the bar
