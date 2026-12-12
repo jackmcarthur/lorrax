@@ -1,0 +1,116 @@
+"""Cubic screening backend (``gw.screening_compressed``, route (d)) against K's exact chi_H.
+
+Fixture: K's V1 deck (``test_unit_high_band_response.si``: LORRAX H of Si at
+12 Ry, Gamma-centred 3x3x3, dense eigh at every k, n_occ 4).  The reference is
+``gw.high_band_response.apply_chi_high`` (Chebyshev backend, certified to
+1e-12), i.e. the action the current ``screening_high_band = chebyshev|sternheimer``
+backends close with; it shares nothing with the compressed path but the
+context (H, retained set, intervals).
+
+What is checked (WSL CPU, jax 0.12):
+  * with N_xi above the product rank (ISDF exact) the point-space forms
+    Q_F^dag K Q_F (B6), the back-projected K Q_F (B7) and the two-block
+    Galerkin B_H - V equal their exact counterparts to the kernel tolerance;
+  * with N_xi below the product rank they do NOT (the compression is real);
+  * the separable kernel + Chebyshev rows reproduce R_u on every interval.
+What would make it fail: a dropped Bloch/umklapp phase (G~ or eta~), the
+k-correlation direction (k+q vs k-q), conj on the wrong side of a source,
+a missing n_deg/N_k, sqrt(N) normalisations, a frequency/term mix-up.
+"""
+import numpy as np
+import pytest
+
+from tests.unit.test_unit_high_band_response import si, QVECS, WP  # noqa: F401  (K's fixture)
+
+import jax.numpy as jnp  # noqa: E402
+
+FREQS = (0.0, WP)
+
+
+def _fields(si, m=6, seed=3):
+    """F = v^1/2 Z on each q's density sphere (ctx rows), Z random."""
+    ctx, cr = si["ctx"], si["cr"]
+    rng = np.random.default_rng(seed)
+    out = []
+    for iq, q in enumerate(QVECS):
+        nq = int(ctx["ngk_q"][iq])
+        G = np.asarray(ctx["arr"]["rho_G"][iq]).T[:nq]
+        qG = G + q
+        g2 = np.einsum("gi,ij,gj->g", qG, cr.bdot, qG)
+        v = np.where(g2 > 1e-12, 8 * np.pi / (cr.cell_volume * np.maximum(g2, 1e-300)), 0.0)
+        Z = rng.standard_normal((nq, m)) + 1j * rng.standard_normal((nq, m))
+        s = np.sqrt(v)
+        out.append(dict(q_frac=q, gvecs=G.astype(np.int32), sqrt_v=s, F=jnp.asarray(s[:, None] * Z)))
+    return out
+
+
+def _K(si, iq, u, X, s):
+    """Exact K X = -v^1/2 chi_H(iu) v^1/2 X on the q sphere rows."""
+    ctx, hbr = si["ctx"], si["hbr"]
+    nq = X.shape[0]
+    phi = np.zeros((ctx["D"], X.shape[1]), complex)
+    phi[:nq] = s[:, None] * np.asarray(X)
+    rho = np.asarray(hbr.apply_chi_high(ctx, iq, 1j * u, phi, backend="chebyshev", tol=1e-12))
+    return -s[:, None] * rho[:nq]
+
+
+def _rel(a, b):
+    return float(np.linalg.norm(np.asarray(a) - np.asarray(b)) / np.linalg.norm(np.asarray(b)))
+
+
+def test_separable_kernel_rows_reproduce_the_paired_resolvent(si):
+    import gw.screening_compressed as sc
+    ctx = si["ctx"]
+    a, b = np.asarray(ctx["arr"]["a"]), np.asarray(ctx["arr"]["b"])
+    e_occ = np.asarray(ctx["arr"]["e_occ"])
+    kern = sc.separable_kernel(e_occ, a, b, FREQS, rtol=1e-9)
+    worst = 0.0
+    for k in (0, 5, 13):
+        lam = np.linspace(a[k], b[k], 301)
+        x = (lam - 0.5 * (a[k] + b[k])) / (0.5 * (b[k] - a[k]))
+        T = np.cos(np.outer(np.arange(kern["coef"].shape[-1]), np.arccos(np.clip(x, -1, 1))))
+        A = kern["coef"][:, k] @ T                                   # (N_s, n_lam)
+        for iu, u in enumerate(FREQS):
+            sel = kern["freq"] == iu
+            approx = np.einsum("sl,sv->lv", A[sel], kern["B"][sel, k])
+            d = lam[:, None] - e_occ[k][None, :]
+            exact = 2 * d / (d * d + u * u)
+            worst = max(worst, float(np.abs(approx - exact).max() / np.abs(exact).max()))
+    assert worst < 1e-8, worst
+    assert all(2 <= n <= 12 for n in kern["n_terms"]), kern["n_terms"]
+
+
+@pytest.mark.parametrize("n_xi,exact", [(64, True), (20, False)])
+def test_compressed_closure_matches_exact_chi_high(si, n_xi, exact):
+    import gw.screening_compressed as sc
+    from gw.screening_sternheimer import _range_basis
+    ctx = si["ctx"]
+    fields = _fields(si)                       # 2 q x 6 fields; products per k' = 2 x 4 x 6 = 48
+    rep = {}
+    corr, st = sc.compressed_closure(ctx, fields, FREQS, n_xi=n_xi, kernel_rtol=1e-10,
+                                     report=rep, block=8)
+    err = {}
+    for iq, f in enumerate(fields):
+        s = np.asarray(f["sqrt_v"])
+        Q, SVh = (np.asarray(x) for x in _range_basis(f["F"]))
+        r = Q.shape[1]
+        for iu, u in enumerate(FREQS):
+            KQ = _K(si, iq, u, Q, s)
+            err[("K11", iq, iu)] = _rel(st["forms_j1"][iu][iq], Q.conj().T @ KQ)
+            err[("KQ", iq, iu)] = _rel(st["KQ"][iu][iq], KQ)
+            # exact two-block Galerkin on [Q, orth(P_perp K Q)]
+            P = KQ - Q @ (Q.conj().T @ KQ)
+            Uo, so, _ = np.linalg.svd(P, full_matrices=False)
+            Wm = np.concatenate([Q, Uo[:, so > 1e-10 * np.linalg.norm(KQ, axis=0).max()]], 1)
+            KW = Wm.conj().T @ _K(si, iq, u, Wm, s)
+            Ainv = np.linalg.inv(np.eye(Wm.shape[1]) + 0.5 * (KW + KW.conj().T))[:r, :r]
+            ref = SVh.conj().T @ (Ainv - np.eye(r)) @ SVh
+            err[("BH", iq, iu)] = _rel(corr[float(u)][iq], ref)
+    worst = max(err.values())
+    print(f"N_xi {n_xi}: source rank {st['source_rank1']}, terms {st['n_terms']}, "
+          f"degree {st['degree']}, block-2 dims {st.get('block2_dims')}; "
+          + ", ".join(f"{k}: {v:.1e}" for k, v in sorted(err.items())))
+    if exact:
+        assert worst < 1e-7, err
+    else:
+        assert max(v for k, v in err.items() if k[0] == "K11") > 1e-4, err

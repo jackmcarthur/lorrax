@@ -348,9 +348,26 @@ def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
         raise ValueError(
             "GATE high_band_real_axis: got a real-axis role; the completion "
             "serves the imaginary-axis GN samples only")
+    t_role = time.perf_counter()
+    if hb.get("compressed") is not None:
+        from .screening_compressed import wedge_corrections
+        corr = wedge_corrections(hb["compressed"], z, stats=hb["stats"], role=role)
+    else:
+        corr = _krylov_corrections(V_wedge, hb, z, role)
+    face = V_wedge.sharding
+    dB = jax.jit(lambda *xs: jnp.stack(xs), out_shardings=face)(*corr)
+    dB, removed = hb["policy"].project_fixed_q(dB, q_full_idx)
+    B_H = jax.jit(lambda v, d: v + d, out_shardings=face)(V_wedge, dB)
+    log.info(f"  [high-band] W[{role}] B_H on {len(corr)} wedge q in "
+             f"{time.perf_counter() - t_role:.2f} s"
+             + ("" if removed is None else f"; fixed-q anti-Theta removed {removed:.2e}"))
+    return B_H
+
+
+def _krylov_corrections(V_wedge, hb, z, role):
+    """F^dag dY of (S4) per wedge q through the chi_H action (block-Krylov Galerkin)."""
     tol = float(hb["tol"])
     corr = []
-    t_role = time.perf_counter()
     for iq, fq in enumerate(hb["fields"]):
         t0 = time.perf_counter()
         sv = jnp.asarray(fq["sqrt_v"])
@@ -411,18 +428,11 @@ def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
                  f"{true_bound:.1e}, "
                  f"|F^dag dY|/|V| = {hb['stats'][-1]['rel_correction']:.3e}, "
                  f"{dt:.2f} s")
-    face = V_wedge.sharding
-    dB = jax.jit(lambda *xs: jnp.stack(xs), out_shardings=face)(*corr)
-    dB, removed = hb["policy"].project_fixed_q(dB, q_full_idx)
-    B_H = jax.jit(lambda v, d: v + d, out_shardings=face)(V_wedge, dB)
-    log.info(f"  [high-band] W[{role}] B_H on {len(corr)} wedge q in "
-             f"{time.perf_counter() - t_role:.2f} s"
-             + ("" if removed is None else f"; fixed-q anti-Theta removed {removed:.2e}"))
-    return B_H
+    return corr
 
 
 #: screening_high_band value -> gw.high_band_response backend.
-_BACKENDS = {"chebyshev": "chebyshev", "sternheimer": "cg"}
+_BACKENDS = {"chebyshev": "chebyshev", "sternheimer": "cg"}    # compressed: no action
 
 
 def _resolve_path(config, path: str) -> str:
@@ -431,7 +441,7 @@ def _resolve_path(config, path: str) -> str:
     return os.path.join(getattr(config, "input_dir", "") or ".", path)
 
 
-def _chi_high_provider(wfn, meta, config, fields):
+def _chi_high_provider(wfn, meta, config, fields, *, context_only: bool = False):
     """``apply(iq, z, phi) -> rho``: chi_H on wedge q ``iq`` (the backend seam).
 
     ``phi`` and ``rho`` are (D_q, r) complex128 on ``fields[iq]['gvecs']``
@@ -462,6 +472,20 @@ def _chi_high_provider(wfn, meta, config, fields):
             "want 0 (every occupied band in C_L); why: chi_H sums every "
             "occupied band, so frozen-core transitions would enter only its "
             "half; fix: nval = all occupied bands")
+    if context_only:
+        return _high_band_context(hbr, wfn, meta, config, fields)
+    return chi_action_on_spheres(
+        hbr, _high_band_context(hbr, wfn, meta, config, fields), fields,
+        backend=_BACKENDS[high_band_mode(config)],
+        tol=float(config.screening.high_band_tol),
+        maxiter=int(config.screening.high_band_inner_max_iter),
+        field_block=int(config.screening.high_band_field_block) or None,
+        max_degree=int(config.screening.high_band_max_degree))
+
+
+def _high_band_context(hbr, wfn, meta, config, fields):
+    """``gw.high_band_response`` context on the wedge q of ``fields`` (gates the retained set)."""
+    n_ret = int(meta.b_id_4_chi_user)
     scr = config.screening
     ctx = hbr.build_high_band_context(
         wfn, meta, config, n_retained=n_ret,
@@ -477,11 +501,7 @@ def _chi_high_provider(wfn, meta, config, fields):
             "bands between the two edges would be in neither C_L nor chi_H "
             "(a degenerate multiplet cut by the chi window); fix: move "
             "number_bands_chi to a multiplet edge")
-    return chi_action_on_spheres(
-        hbr, ctx, fields, backend=_BACKENDS[high_band_mode(config)],
-        tol=float(scr.high_band_tol), maxiter=int(scr.high_band_inner_max_iter),
-        field_block=int(scr.high_band_field_block) or None,
-        max_degree=int(scr.high_band_max_degree))
+    return ctx
 
 
 def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_block,
@@ -577,11 +597,19 @@ def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None
              f"{max(f['F'].shape[0] for f in fields)}, m = {fields[0]['F'].shape[1]}) "
              f"in {time.perf_counter() - t0:.2f} s; backend {high_band_mode(config)}")
     t0 = time.perf_counter()
-    apply_chi = _chi_high_provider(wfn, meta, config, fields)
+    compressed = None
+    if high_band_mode(config) == "compressed":
+        from . import screening_compressed
+        compressed = screening_compressed.prepare_state(
+            _chi_high_provider(wfn, meta, config, fields, context_only=True),
+            fields, config)
+        apply_chi = None
+    else:
+        apply_chi = _chi_high_provider(wfn, meta, config, fields)
     log.info(f"  [high-band] chi_H context in {time.perf_counter() - t0:.2f} s")
     scr = config.screening
     return dict(
-        fields=fields, policy=wedge[1], apply_chi=apply_chi,
+        fields=fields, policy=wedge[1], apply_chi=apply_chi, compressed=compressed,
         tol=float(scr.high_band_tol),
         outer_max_iter=int(scr.high_band_outer_max_iter),
         stats=[])
