@@ -2419,13 +2419,20 @@ def compute_screening_host_staged(
                     raise NotImplementedError(
                         "GATE ppm_fit_modes: the mode-resolved GN fit is GN-only and "
                         "TRS-only (got an HL deck or a broken-TR deck)")
-                from .ppm_modes import GNModeFitAccumulator
+                import dataclasses as _dc
+                from .ppm_modes import GNModeFitAccumulator, little_group_projector
+                mode_rows = (np.asarray(W0_op_host.full_rows) if on_wedge_fit
+                             else np.arange(nq_probe))
                 mode_acc = GNModeFitAccumulator(
                     nq_probe, int(probe_shape[-1]), float(config.ppm.omega_p),
                     active_mask=mu_mask_raw, n_mu_logical=int(meta.n_rmu),
-                    full_rows=(np.asarray(W0_op_host.full_rows) if on_wedge_fit
-                               else np.arange(nq_probe)),
-                    q_star=(stars_np if on_wedge_fit else None))
+                    full_rows=mode_rows, q_star=(stars_np if on_wedge_fit else None),
+                    # P2: the consumer's projection per row, the physical floor, the weak
+                    # treatment and the wedge of the static remainder (as the resident fit).
+                    project=little_group_projector(meta, sym, mesh_xy, mode_rows),
+                    q_wedge=(_dc.replace(W0_op_host, values=None, load=None)
+                             if on_wedge_fit else None),
+                    sigma_phys=float(config.ppm.mode_sigma_phys), weak=config.ppm.mode_weak)
 
             if use_ibz_probe:
                 tables_p, policy_p = wedge_probe
