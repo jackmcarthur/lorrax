@@ -362,7 +362,7 @@ def _occ_cells(ctx):
     return jnp.moveaxis(u.reshape(nk, nocc * ns, -1), 1, 2)
 
 
-def select_points(ctx, fset, n_xi, *, seed=11, oversample=32, mesh=None):
+def select_points(ctx, fset, n_xi, *, seed=11, oversample=32, mesh=None, orbit=None):
     """(C1) points from a Khatri-Rao sketch of the products, summed over wedge q.
 
     Column j of the sketch is sum_q (sum_{k v sigma} g e^{iG0 r} u_vk sigma)(r)
@@ -370,24 +370,23 @@ def select_points(ctx, fset, n_xi, *, seed=11, oversample=32, mesh=None):
     every product of the wedge, at O(N_r (N_k N_v + m) n_sketch) per q.
     ``fset`` : list over wedge q of :func:`field_set` entries; the cells
     c_qb(r) (m_q x N_r) of one q exist at a time.
+    ``orbit`` : (N_r,) symmetry-orbit label of every box point
+    (``complement_green.box_point_orbits``) — whole orbits are taken, so the
+    point set is closed under the run's group; None: every point its own orbit.
     Several processes (``mesh``, one device each): every process builds the sketch
-    rows of its own block of box points only and the pivoted Gram-Schmidt runs
-    distributed over the blocks (:func:`_points_distributed`, the same pivots).
+    rows of its own block of box points only and the pivoting runs distributed over
+    the blocks (:func:`_pivot_points`, the same pivots as one block).
+    Returns the sorted flat box indices (n >= n_xi with orbits).
     """
     rng = np.random.default_rng(seed)
     n_sk = int(n_xi) + oversample
     grid = ctx["grid"]
     uc = _occ_cells(ctx)                                  # (nk, N_r, nocc ns)
     nk, n_r, n_o = uc.shape
-    import os
-    dist = (jax.process_count() > 1 and mesh is not None
-            and os.environ.get("LORRAX_L3_POINTS", "") != "replicated")
-    if dist:
-        nb, b = _point_block(mesh)
-        nc = -(-n_r // nb)
-        cols = np.arange(b * nc, min(n_r, (b + 1) * nc))
-    else:
-        cols = np.arange(n_r)
+    dist = jax.process_count() > 1 and mesh is not None
+    nb, b = _point_block(mesh) if dist else (1, 0)
+    nc = -(-n_r // nb)
+    cols = np.arange(b * nc, min(n_r, (b + 1) * nc))
     cj = jnp.asarray(cols)
     sk = jnp.zeros((cols.size, n_sk), jnp.complex128)
     for iq, fq in enumerate(fset):
@@ -403,13 +402,7 @@ def select_points(ctx, fset, n_xi, *, seed=11, oversample=32, mesh=None):
             A = jnp.einsum("kr,kro,kos->rs", ph, uc, jnp.asarray(g))
             sk = sk + A * (c.T @ jnp.asarray(h))
         del c
-    if dist:
-        return _points_distributed(sk.T, int(n_xi), mesh, n_r, nc)
-    pts = cg.product_points(np.asarray(sk).T, int(n_xi))
-    if jax.process_count() > 1:
-        from common.collectives import all_gather_processes
-        pts = np.asarray(all_gather_processes(np.asarray(pts, np.int64))[0])
-    return pts
+    return _pivot_points(sk.T, int(n_xi), mesh if dist else None, n_r, nc, orbit)
 
 
 def _crc(pts):
@@ -428,66 +421,116 @@ def _point_block(mesh):
     return len(flat), mine[0]
 
 
+def _orbit_tables(orbit, n_r):
+    """``(orbit_of (N_r,), members (n_orbits, s_max))`` int32, members ascending, -1 padded;
+    ``orbit = None``: singletons."""
+    if orbit is None:
+        return np.arange(n_r, dtype=np.int32), np.arange(n_r, dtype=np.int32)[:, None]
+    lab = np.asarray(orbit)
+    uniq, oid = np.unique(lab, return_inverse=True)
+    order = np.argsort(oid, kind="stable")
+    counts = np.bincount(oid, minlength=uniq.size)
+    members = -np.ones((uniq.size, int(counts.max())), np.int32)
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    for o in range(uniq.size):
+        members[o, :counts[o]] = order[starts[o]:starts[o] + counts[o]]
+    return oid.astype(np.int32), members
+
+
 _POINTS_FNS = {}
 
 
-def _points_distributed(Yl, n_xi, mesh, n_r, nc):
-    """Businger-Golub pivoted Gram-Schmidt (``complement_green.product_points``) with the box
-    points split in blocks of ``nc`` over the processes of ``mesh``.
+def _pivot_body(Y, base, orbit_of, members, *, n_xi, n_r, nc, axes):
+    """Businger-Golub pivoted Gram-Schmidt over whole orbits on one block of box points
+    (``complement_green.product_points`` semantics: the orbit holding the largest residual
+    norm, all its members in ascending order; norms downdated, the chosen retired).
 
-    Per pivot: every block proposes its largest residual norm and that column (one
-    all-gather of n_s + 2 numbers per process), the global maximum (lowest index on a
-    tie, as ``argmax``) is orthogonalised against the chosen ones (replicated) and
-    downdates the residual norms of every block locally.  Same pivots as the one-device
-    routine in exact arithmetic; per-pivot traffic P (n_s + 2) x 16 B.  Returns the
-    sorted flat box indices.
+    ``axes``: mesh axes the blocks are split over (None: one block).  Per pivot the blocks
+    exchange their best (norm, index) and the pivot column (one all-gather of n_s + 2
+    numbers per block).  Returns ``(piv (n_cap,), count)``.
     """
+    n_s = Y.shape[0]
+    s_max = members.shape[1]
+    n_cap = n_xi + s_max - 1
+    idx = base + jnp.arange(nc)
+    norms = jnp.where(idx < n_r, jnp.sum(jnp.abs(Y) ** 2, axis=0), -jnp.inf)
+    Q = jnp.zeros((n_s, n_cap), Y.dtype)
+    piv = jnp.zeros(n_cap, jnp.int32)
+
+    def gather(x):
+        return x[None] if axes is None else lax.all_gather(x, axes)
+
+    def cond(st):
+        _, _, _, t, queue, qpos = st
+        more = (qpos < s_max) & (jnp.take(queue, jnp.minimum(qpos, s_max - 1)) >= 0)
+        return ((t < n_xi) | more) & (t < n_cap)
+
+    def step(st):
+        Q, norms, piv, t, queue, qpos = st
+        il = jnp.argmax(norms)
+        more = (qpos < s_max) & (jnp.take(queue, jnp.minimum(qpos, s_max - 1)) >= 0)
+        # the best proposal of every block (only read when a new orbit starts)
+        best = gather(jnp.stack([norms[il].astype(Y.dtype), (base + il).astype(Y.dtype)]))
+        o = jnp.argmax(jnp.real(best[:, 0]))
+        p_new = jnp.real(best[o, 1]).astype(jnp.int32)
+        queue = jnp.where(more, queue, members[orbit_of[p_new]])
+        qpos = jnp.where(more, qpos, 0)
+        p = queue[qpos]
+        own = (p >= base) & (p < base + nc)
+        col = jnp.where(own, Y[:, jnp.clip(p - base, 0, nc - 1)], 0.0)
+        y = jnp.sum(gather(col), axis=0)                          # the owner's column
+        for _ in range(2):                                        # re-orthogonalise once
+            y = y - Q @ (jnp.conj(Q).T @ y)
+        y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
+        Q = Q.at[:, t].set(y)
+        norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
+        norms = jnp.where(idx == p, -jnp.inf, norms)
+        return Q, norms, piv.at[t].set(p), t + 1, queue, qpos + 1
+
+    st = (Q, norms, piv, jnp.int32(0), -jnp.ones(s_max, jnp.int32), jnp.int32(s_max))
+    _, _, piv, t, _, _ = lax.while_loop(cond, step, st)
+    return piv, t
+
+
+def _pivot_points(Yl, n_xi, mesh, n_r, nc, orbit):
+    """The points of :func:`_pivot_body` (jitted; distributed over ``mesh`` when given)."""
+    from functools import partial
+    orbit_of, members = _orbit_tables(orbit, n_r)
+    n_s = int(Yl.shape[0])
+    Yl = _pad_axis(Yl, nc, 1)
+    if mesh is None:
+        key = ("one", n_s, nc, n_xi, members.shape)
+        fn = _POINTS_FNS.get(key)
+        if fn is None:
+            fn = jax.jit(lambda Y, o, m: _pivot_body(Y, 0, o, m, n_xi=n_xi, n_r=n_r, nc=nc,
+                                                     axes=None))
+            _POINTS_FNS[key] = fn
+        piv, t = fn(Yl, jnp.asarray(orbit_of), jnp.asarray(members))
+        return np.sort(np.asarray(piv)[:int(t)])
     from jax import shard_map
     from jax.sharding import NamedSharding, PartitionSpec as P
     from common.collectives import put_local_device_shards
     axes = tuple(mesh.axis_names)
     nb, b = _point_block(mesh)
-    n_s = int(Yl.shape[0])
-    Yl = _pad_axis(Yl, nc, 1)
-    key = (id(mesh), n_s, nc, n_xi)
+    key = (id(mesh), n_s, nc, n_xi, members.shape)
     fn = _POINTS_FNS.get(key)
     if fn is None:
-        def body(Y, base):
-            Y = Y
-            base = base[0]
-            idx = base + jnp.arange(nc)
-            norms = jnp.where(idx < n_r, jnp.sum(jnp.abs(Y) ** 2, axis=0), -jnp.inf)
-            Q = jnp.zeros((n_s, n_xi), Y.dtype)
-            piv = jnp.zeros(n_xi, jnp.int32)
-
-            def step(t, st):
-                Q, norms, piv = st
-                il = jnp.argmax(norms)
-                prop = jnp.concatenate([Y[:, il], jnp.stack([norms[il].astype(Y.dtype),
-                                                             (base + il).astype(Y.dtype)])])
-                allp = lax.all_gather(prop, axes)                  # (P, n_s + 2)
-                o = jnp.argmax(jnp.real(allp[:, n_s]))
-                y = allp[o, :n_s]
-                p = jnp.real(allp[o, n_s + 1]).astype(jnp.int32)
-                for _ in range(2):                                 # re-orthogonalise once
-                    y = y - Q @ (jnp.conj(Q).T @ y)
-                y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
-                Q = Q.at[:, t].set(y)
-                norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
-                norms = jnp.where(idx == p, -jnp.inf, norms)
-                return Q, norms, piv.at[t].set(p)
-
-            _, _, piv = lax.fori_loop(0, n_xi, step, (Q, norms, piv))
-            return piv[None]
-        fn = jax.jit(shard_map(body, mesh=mesh, in_specs=(P(None, axes), P(axes)),
-                               out_specs=P(axes), check_vma=False))
+        def body(Y, base, o, m):
+            piv, t = _pivot_body(Y, base[0], o, m, n_xi=n_xi, n_r=n_r, nc=nc, axes=axes)
+            return piv[None], t[None]
+        fn = jax.jit(shard_map(body, mesh=mesh, in_specs=(P(None, axes), P(axes), P(), P()),
+                               out_specs=(P(axes), P(axes)), check_vma=False))
         _POINTS_FNS[key] = fn
     dev = [d for d in mesh.devices.flat if d.process_index == jax.process_index()][0]
     Yg = put_local_device_shards((n_s, nc * nb), NamedSharding(mesh, P(None, axes)), [(dev, Yl)])
     bg = put_local_device_shards((nb,), NamedSharding(mesh, P(axes)),
                                  [(dev, np.array([b * nc], np.int32))])
-    piv = fn(Yg, bg)
-    return np.sort(np.asarray(piv.addressable_data(0))[0])
+    rep = NamedSharding(mesh, P())
+    og = put_local_device_shards(orbit_of.shape, rep, [(dev, orbit_of)])
+    mg = put_local_device_shards(members.shape, rep, [(dev, members)])
+    piv, t = fn(Yg, bg, og, mg)
+    t = int(np.asarray(t.addressable_data(0))[0])
+    return np.sort(np.asarray(piv.addressable_data(0))[0][:t])
 
 
 @jax.jit
@@ -967,7 +1010,7 @@ def kprime_pass(ctx, kern, U, R, slots, weight, pts, fields_pts, *, n_u, tile, c
 
 
 def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None, block=None,
-                       two_blocks=True, report=None, mesh=None, slots=None):
+                       two_blocks=True, report=None, mesh=None, slots=None, orbit=None):
     """B_H - V on every wedge q for every GN frequency u in ``freqs`` (Ry).
 
     Parameters
@@ -984,6 +1027,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         over it.  Every process reduces its own k' rows (:func:`owned_kprimes`).
     slots : ``(rows, weight)`` override of :func:`owned_kprimes` (single-process tests of
         the partition; the outputs are then this subset's partial sums, unreduced).
+    orbit : (N_r,) orbit labels of the box points under the run's group
+        (``complement_green.box_point_orbits``): orbit-closed points (:func:`select_points`).
 
     Returns
     -------
@@ -1049,8 +1094,9 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     # ---- pass 1: sources trained on v^1/2 F, Chebyshev, forms, back-projection
     t0 = time.perf_counter()
     fset = field_set(y_train, fields, grid)
-    pts1 = select_points(ctx, fset, n_xi, mesh=mesh if slots is None else None)
+    pts1 = select_points(ctx, fset, n_xi, mesh=mesh if slots is None else None, orbit=orbit)
     st["points_crc"] = [_crc(pts1)]
+    st["n_points"] = [int(len(pts1))]
     t0 = tick("points1", t0)
     U1, R1, rk1 = build_sources(ctx, fset, pts1, kidx=rows)
     del fset
@@ -1112,8 +1158,10 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             U1h = np.asarray(U1)
             del U1
             fset2 = field_set([jnp.concatenate(ys, axis=1) for ys in y2], fields, grid)
-            pts2 = select_points(ctx, fset2, n_xi, seed=23, mesh=mesh if slots is None else None)
+            pts2 = select_points(ctx, fset2, n_xi, seed=23, mesh=mesh if slots is None else None,
+                                 orbit=orbit)
             st["points_crc"].append(_crc(pts2))
+            st["n_points"].append(int(len(pts2)))
             t0 = tick("points2", t0)
             U2, R2, rk2 = build_sources(ctx, fset2, pts2, kidx=rows)
             del fset2
@@ -1184,7 +1232,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
              f"{st.get('block2_dims')}, H-applies {st['h_applies1']} + "
              f"{st.get('h_applies2', 0)}, k' rows {st['kprime_rows']} of {nk} on process "
              f"{jax.process_index()}/{jax.process_count()}, plan {st['plan']}, points crc "
-             f"{st['points_crc']}, all-reduced {st['allreduce_bytes'] / 2 ** 20:.0f} MiB, device peak "
+             f"{st['points_crc']} ({st['n_points']} points{', orbit-closed' if orbit is not None else ''}), all-reduced {st['allreduce_bytes'] / 2 ** 20:.0f} MiB, device peak "
              f"per process {st['device_peak_gib']} GiB, "
              f"{st['seconds']:.1f} s ({', '.join(f'{k} {v:.1f}' for k, v in st['times'].items())})")
     return corr, st
@@ -1199,7 +1247,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
 VECTOR_BATCH = 32
 
 
-def prepare_state(ctx, fields, config, *, mesh=None):
+def prepare_state(ctx, fields, config, *, mesh=None, sym=None):
     """Backend state for :func:`wedge_corrections`: every GN frequency of the run at once.
 
     The frequencies are the imaginary-axis screening requests of the deck
@@ -1212,11 +1260,16 @@ def prepare_state(ctx, fields, config, *, mesh=None):
     if ctx.get("vector_batch") is None:
         ctx["vector_batch"] = VECTOR_BATCH
     # The products are psi_v x (range of F): rank F <= min(N_mu, D_q) fields per q.
-    n_mu = min(int(fields[0]["F"].shape[1]), max(int(f["F"].shape[0]) for f in fields))
+    # N_mu = the nonzero columns of F: the packed mu axis is padded to a multiple of the
+    # process count (504 for 500 at P = 4), which must not change N_xi.
+    from common.collectives import gather_to_host
+    n_live = int(np.sum(np.linalg.norm(gather_to_host(fields[0]["F"]), axis=0) > 0))
+    n_mu = min(n_live, max(int(f["F"].shape[0]) for f in fields))
     ratio = float(config.screening.high_band_xi_per_mu)
     grid_n = int(np.prod(ctx["grid"]))
     n_xi = min(int(round(ratio * n_mu)), grid_n)
-    return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={}, mesh=mesh,
+    orbit = None if sym is None else cg.box_point_orbits(sym, ctx["grid"])
+    return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={}, mesh=mesh, orbit=orbit,
                 kernel_rtol=min(1e-9, float(config.screening.high_band_tol)))
 
 
@@ -1235,14 +1288,16 @@ def wedge_corrections(state, z, *, stats=None, role=""):
         rep = {}
         corr, st = compressed_closure(state["ctx"], state["fields"], state["freqs"],
                                       n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
-                                      report=rep, mesh=state.get("mesh"))
+                                      report=rep, mesh=state.get("mesh"),
+                                      orbit=state.get("orbit"))
         import os
         if os.environ.get("LORRAX_L3_SELFCHECK", "") and jax.process_count() > 1:
             # debug: the one-process closure on the SAME inputs, on every process
             nk = int(state["ctx"]["nk"])
             ref, st1 = compressed_closure(state["ctx"], state["fields"], state["freqs"],
                                           n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
-                                          slots=(np.arange(nk), np.ones(nk)))
+                                          slots=(np.arange(nk), np.ones(nk)),
+                                          orbit=state.get("orbit"))
             worst = max(float(np.linalg.norm(corr[u][iq] - ref[u][iq])
                               / max(np.linalg.norm(ref[u][iq]), 1e-300))
                         for u in ref for iq in range(len(ref[u])))
