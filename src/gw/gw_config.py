@@ -710,7 +710,7 @@ def refuse_unsupported_screening_source(config) -> None:
 
 
 #: screening_high_band values: off, or the inner backend of chi_H.
-SCREENING_HIGH_BAND_BACKENDS = ("off", "chebyshev", "sternheimer")
+SCREENING_HIGH_BAND_BACKENDS = ("off", "chebyshev", "sternheimer", "compressed")
 #: sigma_high_band values: off, or the basis of the Sigma_c tail.
 #: Degree limit of gw.high_band_response.plan_chi_chebyshev as called by
 #: apply_chi_high (its default); high_band_max_degree may not exceed it.
@@ -1740,6 +1740,11 @@ _DEFAULTS = {
     #        inner response backend (resolvent Chebyshev / preconditioned
     #        Sternheimer).  compute_mode = gn_ppm or cohsex, w_rpa, one-shot,
     #        insulator, measured time reversal (GATE high_band_*).
+    #        "compressed": the same B_H in O(N^3) (gw.screening_compressed:
+    #        product-ISDF sources, separable kernel, k-grid convolution,
+    #        two-block Galerkin closure); approximate to the ISDF fit.
+    #   high_band_xi_per_mu: interpolation points of the compressed backend
+    #        per field (N_xi = ratio x min(N_mu, D_q), the rank bound of F).
     #   sigma_high_band: "off" (DEFAULT) | "zeta" | "planewave" -- add the
     #        Sigma_c intermediate-state tail over the same excluded bands
     #        (zeta: Coulomb-metric fit on the ISDF basis; planewave: the
@@ -1770,6 +1775,7 @@ _DEFAULTS = {
     "high_band_outer_max_iter": 200,
     "high_band_inner_max_iter": 2000,
     "high_band_max_degree": 5000,
+    "high_band_xi_per_mu": 4.0,
     #   high_band_qe_save: the QE .save directory whose SCF density built the
     #        WFN's Hamiltonian (V_scf for the H applications); relative paths
     #        are deck-relative.  Required with screening_high_band != off.
@@ -3006,6 +3012,7 @@ def _input_response(
         high_band_outer_max_iter=int(params["high_band_outer_max_iter"]),
         high_band_inner_max_iter=int(params["high_band_inner_max_iter"]),
         high_band_max_degree=int(params["high_band_max_degree"]),
+        high_band_xi_per_mu=float(params["high_band_xi_per_mu"]),
         high_band_qe_save=str(params["high_band_qe_save"] or "").strip(),
         high_band_pseudo_dir=str(params["high_band_pseudo_dir"] or "").strip(),
     )
@@ -4486,6 +4493,8 @@ class ScreeningConfig:
     high_band_outer_max_iter: int = 200
     high_band_inner_max_iter: int = 2000
     high_band_max_degree: int = 5000
+    # compressed backend: interpolation points per centroid (N_xi / N_mu).
+    high_band_xi_per_mu: float = 4.0
     # The QE .save of the WFN's Hamiltonian and its pseudopotentials ("" =
     # the .save); deck-relative paths resolve against config.input_dir.
     high_band_qe_save: str = ""
@@ -4501,6 +4510,10 @@ class ScreeningConfig:
                 f"why: the value names the inner response backend of the "
                 f"empty-band-free completion, and a misspelling must not "
                 f"silently run the finite-band W; fix: set one of them")
+        if not float(self.high_band_xi_per_mu) > 0.0:
+            raise ValueError(
+                f"GATE high_band_xi_per_mu_range: got high_band_xi_per_mu = "
+                f"{self.high_band_xi_per_mu}; want > 0 (N_xi / N_mu)")
         if not 0.0 < float(self.high_band_tol) < 1.0:
             raise ValueError(
                 f"GATE high_band_tol_range: got high_band_tol = "
