@@ -709,6 +709,87 @@ def refuse_unsupported_screening_source(config) -> None:
             f"screening_source = compute" for gid, got, want, why in bad))
 
 
+#: screening_high_band values: off, or the inner backend of chi_H.
+SCREENING_HIGH_BAND_BACKENDS = ("off", "chebyshev", "sternheimer")
+#: sigma_high_band values: off, or the basis of the Sigma_c tail.
+SIGMA_HIGH_BAND_BASES = ("off", "zeta", "planewave")
+
+
+def refuse_unsupported_high_band(config) -> None:
+    """``GATE high_band_*``: what the empty-band-free GN-PPM completion serves.
+
+    ``screening_high_band != off`` replaces the bare Coulomb operand of the
+    GN-PPM Dyson solve by B_H = Z^dag (1 - v chi_H)^-1 v Z, chi_H the
+    response of every band above the chi window (``gw.screening_sternheimer``).
+    The proof of concept covers one-shot RPA GN-PPM on a gapped,
+    time-reversal-symmetric DFT start; every other combination is named here
+    rather than run on the finite-band W.  The time-reversal verdict is
+    measured from the WFN and is refused at screening entry
+    (``GATE high_band_trs``); this parse-time gate sees only the deck.
+    """
+    scr = getattr(config, "screening", None)
+    screening_hb = getattr(scr, "high_band", "off")
+    sigma_hb = getattr(getattr(config, "sigma", None), "high_band", "off")
+    bad = []
+    if sigma_hb != "off" and screening_hb == "off":
+        bad.append(("high_band_sigma_needs_screening",
+                    f"sigma_high_band = {sigma_hb} with screening_high_band = off",
+                    "screening_high_band = chebyshev or sternheimer",
+                    "the Sigma_c tail is evaluated on the completed W; on the "
+                    "finite-band W it pairs a complete band sum with an "
+                    "incomplete screening"))
+    if (sigma_hb != "off"
+            and bool(getattr(config.sigma, "band_extrapolation", False))):
+        bad.append(("high_band_sigma_band_extrapolation",
+                    "use_band_extrapolation = true (the default on PPM decks)",
+                    "use_band_extrapolation = false",
+                    "the spectral-shell tail models the same excluded-band "
+                    "Sigma_c the explicit tail computes: both would count it"))
+    if screening_hb != "off":
+        if config.compute_mode is not ComputeMode.GN_PPM:
+            bad.append(("high_band_mode", f"compute_mode = {config.compute_mode.value}",
+                        "compute_mode = gn_ppm",
+                        "the completion returns W at 0 and i omega_p only, the "
+                        "two Godby-Needs samples"))
+        if scr.diagrams is not ScreeningDiagrams.W_RPA:
+            bad.append(("high_band_diagrams",
+                        f"screening_diagrams = {scr.diagrams.value}",
+                        "screening_diagrams = w_rpa",
+                        "chi_H is the independent-particle (RPA) response"))
+        if getattr(scr, "source", "compute") != "compute":
+            bad.append(("high_band_source", f"screening_source = {scr.source}",
+                        "screening_source = compute",
+                        "an imported W has no chi to complete"))
+        if config.qp_solver is QPSolver.SELF_CONSISTENT:
+            bad.append(("high_band_sc", "qp_solver = self_consistent",
+                        "a one-shot",
+                        "chi_H applies the DFT Hamiltonian; QP-rotated "
+                        "eigenpairs are not its eigenpairs"))
+        if (getattr(config, "occ_smearing_width_ry", None) is not None
+                or float(getattr(scr, "occ_broadening_ev", 0.0)) > 0.0):
+            bad.append(("high_band_metal",
+                        "fractional occupations (occ_smearing_width_ry or "
+                        "occ_broadening set)",
+                        "a gapped insulator with step occupations",
+                        "the high resolvent needs every occupied level below "
+                        "the excluded spectrum (no intraband or Fermi-surface "
+                        "term is implemented)"))
+        if bool(getattr(config, "bispinor", False)):
+            bad.append(("high_band_bispinor", "bispinor = true", "bispinor = false",
+                        "the completion is the charge response only"))
+        if str(getattr(config.head, "mc_average_placement", "off")) != "off":
+            bad.append(("high_band_mc_average_placement",
+                        f"mc_average_placement = {config.head.mc_average_placement}",
+                        "mc_average_placement = off",
+                        "the two Coulomb arms would each need their own B_H "
+                        "solve; not wired in the proof of concept"))
+    if bad:
+        raise ValueError("; ".join(
+            f"GATE {gid}: got {got}; want {want}; why: {why}; fix: set {want} or "
+            f"turn the completion off (screening_high_band = off, "
+            f"sigma_high_band = off)" for gid, got, want, why in bad))
+
+
 def refuse_unsupported_head_dense(config) -> None:
     """Refuse ``head_dense_file`` where the head is not the scalar DFT charge response, at PARSE time.
 
@@ -1633,6 +1714,36 @@ _DEFAULTS = {
     #        restart = true, screening_diagrams = w_rpa
     #        (GATE screening_source_*).
     "screening_source": "compute",
+    # EMPTY-BAND-FREE COMPLETION OF GN-PPM (Sternheimer campaign 2026-12-11).
+    # Orthogonal to screening_method (which keeps meaning the minimax chi0
+    # quadrature the retained part C_L still uses).
+    #   screening_high_band: "off" (DEFAULT, every existing deck bit for bit)
+    #        | "chebyshev" | "sternheimer" -- complete chi with the response
+    #        of every band above the chi window [b0, b4_chi), chi = chi_H +
+    #        Z C_L Z^dag, solved without the empty bands; the value names the
+    #        inner response backend (resolvent Chebyshev / preconditioned
+    #        Sternheimer).  compute_mode = gn_ppm, w_rpa, one-shot, insulator,
+    #        measured time reversal (GATE high_band_*).
+    #   sigma_high_band: "off" (DEFAULT) | "zeta" | "planewave" -- add the
+    #        Sigma_c intermediate-state tail over the same excluded bands
+    #        (zeta: Coulomb-metric fit on the ISDF basis; planewave: the
+    #        density-sphere reference arm).  Requires screening_high_band
+    #        != off and use_band_extrapolation = false (no double count).
+    #   high_band_tol: relative residual target of the outer screened solve
+    #        and of the inner response action.
+    #   high_band_field_block: ISDF columns per outer block solve; 0 = all
+    #        N_mu columns in one block (the PoC default).
+    #   high_band_outer_max_iter / high_band_inner_max_iter /
+    #   high_band_max_degree: explicit caps (outer block-CG iterations,
+    #        inner Krylov iterations, Chebyshev polynomial degree); reaching
+    #        one refuses rather than returning an unconverged W.
+    "screening_high_band": "off",
+    "sigma_high_band": "off",
+    "high_band_tol": 1e-8,
+    "high_band_field_block": 0,
+    "high_band_outer_max_iter": 200,
+    "high_band_inner_max_iter": 2000,
+    "high_band_max_degree": 20000,
     # w_bse / w_rpa_resolvent only: probe columns of the mu^2 ladder tile
     # solved per block.
     # 0 (default) = a bounded automatic tile, checked against compiled
@@ -2028,6 +2139,8 @@ _NORMALIZE_STR = {
     "wcoul0_source", "head_correction", "screening_method",
     "screening_diagrams",
     "screening_source",
+    "screening_high_band",
+    "sigma_high_band",
     "band_extrapolation_estimator",
     "band_extrapolation_bracket_scheme",
     "linalg",
@@ -2847,6 +2960,12 @@ def _input_response(
         diagrams=coerce_screening_diagrams(params["screening_diagrams"]),
         ladder_probe_chunk=int(params["ladder_probe_chunk"]),
         source=str(params["screening_source"]).strip().lower(),
+        high_band=str(params["screening_high_band"]).strip().lower(),
+        high_band_tol=float(params["high_band_tol"]),
+        high_band_field_block=int(params["high_band_field_block"]),
+        high_band_outer_max_iter=int(params["high_band_outer_max_iter"]),
+        high_band_inner_max_iter=int(params["high_band_inner_max_iter"]),
+        high_band_max_degree=int(params["high_band_max_degree"]),
     )
     ppm = PPMConfig(
         model=str(params["ppm_model"]).strip().lower(),
@@ -2911,6 +3030,7 @@ def _input_response(
         window_edge_factor=float(params["sigma_window_edge_factor"]),
         quadrature_eps=float(params["sigma_quadrature_eps"]),
         sigma_at_dft_energies=bool(params["sigma_at_dft_energies"]),
+        high_band=str(params["sigma_high_band"]).strip().lower(),
         omega_patches_ev=str(params["sigma_omega_patches_ev"]).strip(),
         band_extrapolation_estimator=str(
             params["band_extrapolation_estimator"]
@@ -3317,6 +3437,7 @@ def _apply_input_envelope(
     refuse_unsupported_bgw_metal_q0_treatment(resolved)
     refuse_unsupported_screening_diagrams(resolved)
     refuse_unsupported_screening_source(resolved)
+    refuse_unsupported_high_band(resolved)
     refuse_unsupported_head_dense(resolved)
     refuse_unsupported_bispinor_gw(resolved)
     refuse_unsupported_bispinor_transverse_terms(resolved)
@@ -4303,10 +4424,44 @@ class ScreeningConfig:
     # "bgw_epsmat" (BerkeleyGW's epsilon projected into the restart file
     # by gw.epsmat_cli mode = project).  Deck key: screening_source.
     source: str = "compute"
+    # EMPTY-BAND-FREE COMPLETION: "off" (every existing deck), "chebyshev"
+    # or "sternheimer" (the inner chi_H backend).  Deck key:
+    # screening_high_band; consumer gw.screening_sternheimer.  The cross-key
+    # family is refused by :func:`refuse_unsupported_high_band`.
+    high_band: str = "off"
+    # Relative residual target (outer screened solve and inner action),
+    # ISDF columns per outer block (0 = all), and the explicit caps.
+    high_band_tol: float = 1e-8
+    high_band_field_block: int = 0
+    high_band_outer_max_iter: int = 200
+    high_band_inner_max_iter: int = 2000
+    high_band_max_degree: int = 20000
 
     def __post_init__(self):
         if self.occ_broadening_ev < 0.0:
             raise ValueError("occ_broadening must be >= 0 eV.")
+        if self.high_band not in SCREENING_HIGH_BAND_BACKENDS:
+            raise ValueError(
+                f"GATE screening_high_band_value: got screening_high_band = "
+                f"{self.high_band!r}; want one of {SCREENING_HIGH_BAND_BACKENDS}; "
+                f"why: the value names the inner response backend of the "
+                f"empty-band-free completion, and a misspelling must not "
+                f"silently run the finite-band W; fix: set one of them")
+        if not 0.0 < float(self.high_band_tol) < 1.0:
+            raise ValueError(
+                f"GATE high_band_tol_range: got high_band_tol = "
+                f"{self.high_band_tol}; want 0 < tol < 1 (a relative residual)")
+        for _name in ("high_band_field_block",):
+            if int(getattr(self, _name)) < 0:
+                raise ValueError(
+                    f"GATE {_name}_range: got {_name} = "
+                    f"{getattr(self, _name)}; want >= 0 (0 = all ISDF columns)")
+        for _name in ("high_band_outer_max_iter", "high_band_inner_max_iter",
+                      "high_band_max_degree"):
+            if int(getattr(self, _name)) < 1:
+                raise ValueError(
+                    f"GATE {_name}_range: got {_name} = "
+                    f"{getattr(self, _name)}; want >= 1 (an explicit cap)")
         if int(self.ladder_probe_chunk) < 0:
             raise ValueError(
                 f"ladder_probe_chunk = {self.ladder_probe_chunk} must be "
@@ -4426,6 +4581,10 @@ class DynamicSigmaConfig:
     cd_band_tile: int = 0
     cd_own_energy_band_min: int = 1
     cd_checkpoint: str = "off"
+    #: ``sigma_high_band``: off | zeta | planewave -- the Sigma_c tail over
+    #: the bands above the chi window (consumer ``gw.sigma_high_band``).
+    #: Cross-key refusals: :func:`refuse_unsupported_high_band`.
+    high_band: str = "off"
     #: ``sigma_w_support_sites_ev``: "" (default, the tangential
     #: resolver's own ladders) or "<line eV list> | <imaginary eV list>",
     #: an explicit support geometry for support-rule studies.  Parsed and
@@ -4475,6 +4634,12 @@ class DynamicSigmaConfig:
     def __post_init__(self):
         if self.omega_step_ev <= 0.0:
             raise ValueError("sigma_omega_step_ev must be > 0.")
+        if self.high_band not in SIGMA_HIGH_BAND_BASES:
+            raise ValueError(
+                f"GATE sigma_high_band_value: got sigma_high_band = "
+                f"{self.high_band!r}; want one of {SIGMA_HIGH_BAND_BASES}; "
+                f"why: the value names the basis of the Sigma_c tail over the "
+                f"excluded bands; fix: set one of them")
         lo, hi = self.requested_edges_ev()
         if hi < lo:
             raise ValueError("sigma_omega_max_ev must be >= sigma_omega_min_ev.")
