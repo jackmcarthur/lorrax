@@ -6542,6 +6542,15 @@ def build_dft_head_response(
         nspin=int(wfn.nspin), nspinor=normalization_nspinor,
         eta_ry=float(config.head.wcoul0_eta), surface_weight_kn=surface_c,
         pair_split=pair_split, nb_rows_logical=nb_rows_logical)
+    from gw.high_band_head import add_high_band_head_complement, high_band_head_enabled
+    if high_band_head_enabled(config):
+        # Bands above the chi window (THEORY_ADDENDUM §3): their (v, c) pairs
+        # join S_direct and Y/Z here, so finalize_screening_head folds the
+        # window and the complement through W_body(Gamma) once, together.
+        S, Y_x, Z_y = add_high_band_head_complement(
+            S, Y_x, Z_y, nodes, wfns=wfns, wfn=wfn, meta=meta, config=config,
+            input_dir=input_dir, nspinor=normalization_nspinor,
+            dense_source=bool(source.dense), metal=metal)
     fold_scale = None
     if sum_set is not None:
         # The sum set's direct head on the same kernel and nodes, normalized
