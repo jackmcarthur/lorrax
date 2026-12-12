@@ -274,23 +274,40 @@ def _cells_rows(Y, G, rfrac):
 #  sizes come from one budget agreed across processes): the cross-rank compile
 #  agreement of docs/architecture/compilation.md.
 
-def owned_kprimes(nk, world=None, rank=None):
-    """``(slots, weight)``: the k' rows (list order) this process reduces.
+def owned_kprimes(nk, world=None, rank=None, group=None):
+    """``(slots, weight, member, group)``: the k' rows (list order) this process reduces.
 
-    Contiguous blocks of ``ceil(nk / world)`` rows; a short block repeats its
-    last row at weight 0 (computed and multiplied by zero) so every process has
-    the same number of slots.  One process: every row at weight 1.
+    The processes form ``world // group`` groups of ``group`` consecutive ranks; group
+    ``rank // group`` owns a contiguous block of ``ceil(nk / n_groups)`` rows, a short block
+    repeating its last row at weight 0 (computed, multiplied by zero) so every process has
+    the same slots; ``member = rank % group`` selects the member's panel of the k' source
+    basis (:func:`kprime_pass`).  ``group`` None: 1, or ``world // nk`` when there are more
+    processes than k' rows (Gamma-only / few-k supercells keep every process busy).
+    One process: every row at weight 1, member 0 of 1.
     """
     from common.collectives import process_count, process_rank
     world = process_count() if world is None else int(world)
     rank = process_rank() if rank is None else int(rank)
-    per = -(-int(nk) // world)
-    rows = np.arange(rank * per, min(int(nk), (rank + 1) * per))
+    g = (max(1, world // int(nk)) if group is None else int(group))
+    if world % g:
+        raise ValueError(f"GATE high_band_compressed_group: {world} processes do not split into "
+                         f"groups of {g}")
+    n_groups = world // g
+    gid, member = rank // g, rank % g
+    per = -(-int(nk) // n_groups)
+    rows = np.arange(gid * per, min(int(nk), (gid + 1) * per))
     pad = per - rows.size
     fill = rows[-1] if rows.size else 0
     slots = np.concatenate([rows, np.full(pad, fill, np.int64)]).astype(np.int64)
     weight = np.concatenate([np.ones(rows.size), np.zeros(pad)])
-    return slots, weight
+    return slots, weight, member, g
+
+
+def _group_override():
+    """Debug (lane L3 A/B): ``LORRAX_L3_GROUP`` processes per k' row (default: automatic)."""
+    import os
+    v = os.environ.get("LORRAX_L3_GROUP", "")
+    return int(v) if v else None
 
 
 def _allreduce(x, mesh):
@@ -754,22 +771,24 @@ def spans_q_space(ctx, ranks, kidx=None):
 # ═══════════════════════════════════════════════════════════════════════
 
 @functools.partial(jax.jit, static_argnames=("ns", "n_u", "tile"), donate_argnames=("forms",))
-def _forms_kp(forms, w, M, Rt, psi_q, B_q, fidx, Yt, t0, *, ns, n_u, tile):
+def _forms_kp(forms, w, M, Rtp, Rt, psi_q, B_q, fidx, Yt, t0, *, ns, n_u, tile):
     """``forms[u, q] += w Yt^dag kappa_k'(:, tile) Yt[tile]`` for one k' and a tile of points.
 
     kappa_k'(nu, nu') = sum_s sum_{sigma sigma'} G~_s(k')(nu sigma, nu' sigma')
     Gocc_s(k' - q)(nu sigma, nu' sigma'), G~_s = Rt^dag M_s Rt (Rt = R e^{-ik'.r_nu}),
     Gocc_s(k) = sum_v B_s(e_vk) conj(psi_vk) psi_vk^T at the points: the k' term of
-    sum_k G~_s(k+q) o Gocc_s(k).  M (N_s, r, r); Rt (r, X); psi_q (nq, nocc, X) at
-    k' - q; B_q (N_s, nq, nocc); fidx (N_s,) frequency of each term; Yt (n_u, nq,
-    N_xi, w) the field point values; ``t0`` first point of the tile.
+    sum_k G~_s(k+q) o Gocc_s(k).  M (N_s, r_p, r) the rows of a panel of the source basis
+    (every row: the whole M_s) and Rtp (r_p, X) the same rows of Rt (r, X): G~_s is then
+    the panel's share Rtp^dag (M_s Rt) (the panels of a k' sum to G~_s).
+    psi_q (nq, nocc, X) at k' - q; B_q (N_s, nq, nocc); fidx (N_s,) frequency of each term;
+    Yt (n_u, nq, N_xi, w) the field point values; ``t0`` first point of the tile.
     """
     nq = psi_q.shape[0]
     nxi = Rt.shape[1] // ns
     Rc = lax.dynamic_slice_in_dim(Rt, t0 * ns, tile * ns, axis=1)
     psic = lax.dynamic_slice_in_dim(psi_q, t0 * ns, tile * ns, axis=2)
     pc = jnp.conj(psi_q)
-    RtH = jnp.conj(Rt).T
+    RtH = jnp.conj(Rtp).T
 
     def term(kap, s):
         G = RtH @ (M[s] @ Rc)                                             # (X, T)
@@ -795,7 +814,8 @@ def _backproj_kp(out, w, vec, M, R, flat, mask, ph_box, ph, ucon_q, psi_q, B_q, 
     ``nb`` points from ``b0`` (B7, before the n_deg/N_k and v^1/2 factors).
 
     T_q(nu, r) = sum_s sum_{sigma sigma'} gocc_s(k'-q)(r sigma, nu sigma') eta~_s(k')(nu sigma', r sigma),
-    eta_s(k') = V_s C_s (spanning basis: V = U, C_s = M_s R; vector pass: V = eta_s, C = R),
+    eta_s(k') = V_s C_s (spanning basis: V = U, C_s = M_s R; vector pass: V = eta_s, C = R;
+    on a panel of the source basis V and the rows of M or R are the panel's, a partial sum),
     eta~ = e^{ik'.(r - r_nu)} IFFT_o[eta], gocc_s(k) = sum_v B_s(e_vk) conj(psi_vk(r)) psi_vk(r_nu):
     the k' term of sum_k gocc_s(k) o eta~_s(k+q).  vec (N_v, r, ns, ngk); M (N_s, r, r);
     R (r, X_pad); flat/mask (ngk,) of k'; ph_box (N_r,) e^{ik'.r}; ph (X_pad,) e^{ik'.r_nu};
@@ -921,8 +941,29 @@ def _rup(n, m):
     return -(-int(n) // int(m)) * int(m)
 
 
+def propagator_panel(ctx, U, cols, coef, *, block_bytes=4e9):
+    """Column panel ``cols`` of the vector pass: ``(eta (N_s, n, c, ns, ngk) = Q A_s Q U[:, cols],
+    M (N_s, n, r, c) = U^dag eta)`` — p H-applications per panel vector (no doubling; a
+    group of processes shares a k' by panels).  ``ctx``: the k' subset of ``U``."""
+    from . import high_band_response as hbr
+    arr = ctx["arr"]
+    coef = jnp.asarray(coef)
+    Ub = U[:, jnp.asarray(cols)]
+    etas, Ms = [], []
+    per_col = 16.0 * int(U.shape[0]) * int(U.shape[2]) * int(U.shape[3]) * (int(coef.shape[0]) + 4)
+    nb = _balanced(len(cols), max(1, int(block_bytes // per_col)))
+    for i in range(0, len(cols), nb):
+        e, m = _pass_vectors(U, _pad_axis(Ub[:, i:i + nb], nb, 1), coef, arr["a"], arr["b"],
+                             hbr._h_args(arr), arr["psi_L"], arr["e_L"], arr["lam_star"],
+                             sphere_tx=ctx["sphere_tx"], vector_batch=ctx["vector_batch"])
+        etas.append(e)
+        Ms.append(m)
+    c = len(cols)
+    return jnp.concatenate(etas, axis=2)[:, :, :c], jnp.concatenate(Ms, axis=3)[..., :c]
+
+
 def kprime_pass(ctx, kern, U, R, slots, weight, pts, fields_pts, *, n_u, tile, chunk,
-                budget=None, back=None, keep_m=False, M_of=None, spans=True):
+                budget=None, back=None, keep_m=False, M_of=None, spans=True, panel=(0, 1)):
     """Reduce this process's k' rows ``slots`` into the point-space forms (B6) and, with
     ``back``, the back-projection (B7).  Partial sums only: the caller all-reduces.
 
@@ -932,6 +973,11 @@ def kprime_pass(ctx, kern, U, R, slots, weight, pts, fields_pts, *, n_u, tile, c
     M_of : callable ``chunk rows -> M (N_s, n, r, r)`` (pass 2 reusing pass 1's propagator),
         else the moments (``spans``) or the vector pass (not ``spans``: eta for the back-projection).
     keep_m : return every chunk's M on the host (pass 1 -> pass 2 reuse).
+    panel : ``(member, group)`` — a group of processes shares each k' row: member p takes
+        the rows ``[p c, (p + 1) c)`` of the source basis (c = ceil(r / group)), propagates
+        them by the vector pass (:func:`propagator_panel`) and reduces its share of G~_s and
+        of the back-projection (every output is linear in the rows of M_s); group 1: the
+        whole basis by the moments.
 
     Returns ``(forms (n_u, nq, w, w) local partial, back_out [q] (n_u, D_q, m) or None,
     kept [host M per chunk], h_applies (local))``.
@@ -970,6 +1016,15 @@ def kprime_pass(ctx, kern, U, R, slots, weight, pts, fields_pts, *, n_u, tile, c
         out = [jnp.zeros((n_u, len(back["flat_q"][iq]), m_), jnp.complex128) for iq in range(nq)]
     kept, n_app = [], 0
     nkp = len(slots)
+    member, g = (int(x) for x in panel)
+    r = int(R.shape[1])                          # the basis M_s lives in (pass 2 reuse: U1's)
+    cbw = -(-r // g)
+    if g > 1:                                    # every member's panel has cbw rows
+        R = _pad_axis(R, g * cbw, 1)
+        if M_of is None:
+            U = _pad_axis(U, g * cbw, 1)
+    prow = np.arange(member * cbw, (member + 1) * cbw) if g > 1 else np.arange(r)
+    prow_j = jnp.asarray(prow)
     tm = {"moments": 0.0, "forms": 0.0, "backproj": 0.0}
     t1 = time.perf_counter()
 
@@ -984,6 +1039,13 @@ def kprime_pass(ctx, kern, U, R, slots, weight, pts, fields_pts, *, n_u, tile, c
         Uc = U[jnp.asarray(cs)]
         if M_of is not None:
             M, vec, per_term = M_of(cs), None, False
+        elif g > 1:
+            eta, Mc = propagator_panel(_k_subset(ctx, kidx), Uc, prow, coef[:, kidx])
+            M = jnp.conj(jnp.swapaxes(Mc, -1, -2))          # rows of the Hermitian M_s
+            del Mc
+            vec, per_term = (eta if back is not None else None), True
+            del eta
+            n_app += len(cs) * cbw * int(kern["degree"])
         elif spans:
             M = propagator_moments(ctx, Uc, coef, kidx=kidx, memory_budget=budget)
             vec, per_term = None, False
@@ -1000,14 +1062,15 @@ def kprime_pass(ctx, kern, U, R, slots, weight, pts, fields_pts, *, n_u, tile, c
             kq = jnp.asarray(kmq[kp])
             B_q = B[:, kq]
             Rt = _pad_axis(R[j] * jnp.conj(ph[kp])[None, :], nf * ns, 1)
+            Rtp = Rt if g == 1 else Rt[prow_j]
             psi_q = psi_f[kq]
             for t0 in range(0, nf, tile):
-                forms = _forms_kp(forms, wj, Mj, Rt, psi_q, B_q, fidx, Yt, jnp.int32(t0),
+                forms = _forms_kp(forms, wj, Mj, Rtp, Rt, psi_q, B_q, fidx, Yt, jnp.int32(t0),
                                   ns=ns, n_u=n_u, tile=tile)
             lap("forms", forms)
             if back is not None:
                 Vj = vec[:, jj] if per_term else Uc[jj][None]
-                Rj = _pad_axis(R[j], nbp * ns, 1)
+                Rj = _pad_axis(R[j] if g == 1 else R[j][prow_j], nbp * ns, 1)
                 for b0 in range(0, nbp, blk):
                     out = _backproj_kp(out, wj, Vj, Mj, Rj, flat[kp], mask[kp], ph_box[kp],
                                        ph_b[kp], ucon[kq], psi_b[kq], B_q, fidx, box_q,
@@ -1070,11 +1133,14 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     nu_f = len(freqs)
     qv = np.asarray(ctx["qvecs"])
     if slots is None:
-        rows, weight = owned_kprimes(nk)
+        rows, weight, member, group = owned_kprimes(nk, group=_group_override())
         reduce = (lambda x: _allreduce(x, mesh))
     else:
-        rows, weight = (np.asarray(x) for x in slots)
+        rows, weight = (np.asarray(x) for x in slots[:2])
+        member, group = (tuple(slots[2:4]) + (0, 1))[:2] if len(slots) > 2 else (0, 1)
         reduce = np.asarray
+    panel = (int(member), int(group))
+    st["kprime_group"] = int(group)
     st["kprime_rows"] = [int(rows[0]), int(rows[-1])]
     flat_q, sv, Qf, SVh, y_train, y_con = [], [], [], [], [], []
     for iq, f in enumerate(fields):
@@ -1127,7 +1193,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     forms1, KQ, kept, n_app1 = kprime_pass(ctx, kern, U1, R1, rows, weight, pts1, [fp1] * nu_f,
                                            n_u=nu_f, tile=tile_, chunk=chunk, budget=budget,
                                            back=back, keep_m=two_blocks,
-                                           spans=invariant or not two_blocks)
+                                           spans=invariant or not two_blocks, panel=panel)
     del R1
     st["allreduce_bytes"] = int(forms1.nbytes)
     forms1 = pref * reduce(forms1)
@@ -1200,12 +1266,12 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
                 M_of = (lambda cs: jnp.asarray(by_chunk.pop(int(cs[0]))))
                 forms2, _, _, n_app2 = kprime_pass(ctx, kern, U2, R2, rows, weight, pts2, fp2,
                                                    n_u=nu_f, tile=tile_, chunk=chunk,
-                                                   budget=budget, M_of=M_of)
+                                                   budget=budget, M_of=M_of, panel=panel)
             else:
                 del R2r, kept
                 forms2, _, _, n_app2 = kprime_pass(ctx, kern, U2, R2, rows, weight, pts2, fp2,
                                                    n_u=nu_f, tile=tile_, chunk=chunk,
-                                                   budget=budget, spans=True)
+                                                   budget=budget, spans=True, panel=panel)
             st["h_applies2"] = int(_agree(np.array(n_app2), np.sum)) if slots is None else n_app2
             del U2, R2
             st["allreduce_bytes"] += int(forms2.nbytes)
@@ -1242,7 +1308,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     log.info(f"  [high-band compressed] N_xi {n_xi}, terms {kern['n_terms']} (degree "
              f"{kern['degree']}), source rank {st['source_rank1']}, block-2 dims "
              f"{st.get('block2_dims')}, H-applies {st['h_applies1']} + "
-             f"{st.get('h_applies2', 0)}, k' rows {st['kprime_rows']} of {nk} on process "
+             f"{st.get('h_applies2', 0)}, k' rows {st['kprime_rows']} of {nk} (group {group}) on process "
              f"{jax.process_index()}/{jax.process_count()}, plan {st['plan']}, points crc "
              f"{st['points_crc']} ({st['n_points']} points{', orbit-closed' if orbit is not None else ''}), all-reduced {st['allreduce_bytes'] / 2 ** 20:.0f} MiB, device peak "
              f"per process {st['device_peak_gib']} GiB, "

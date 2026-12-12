@@ -178,7 +178,9 @@ def test_kprime_blocks_reduce_to_the_whole(si):
     """Lane L3 layout: every process reduces its own k' rows (``owned_kprimes``: equal blocks,
     a short block padded with its last row at weight 0) into the point-space forms (B6) and
     the back-projection (B7); the blocks of 4 emulated processes add up to the one-process
-    result (one all-reduce in a run).  Odd tile/block sizes exercise the point padding.
+    result (one all-reduce in a run), also when groups of 2 or 3 processes share each k'
+    row by panels of its source basis (vector pass per panel).  Odd tile/block sizes
+    exercise the point padding.
     Fails if: a k' - q table entry is wrong (k' + q), the pad row is not weighted to 0, the
     forms/back-projection mix rows of different k', a padded point leaks into a sum."""
     import gw.screening_compressed as sc
@@ -200,23 +202,26 @@ def test_kprime_blocks_reduce_to_the_whole(si):
     spans = sc.spans_q_space(ctx, rk)
     kw = dict(n_u=2, tile=7, chunk=5, spans=spans)
 
-    def run(rows, w):
+    def run(rows, w, member=0, group=1):
         idx = jnp.asarray(rows)
         f, b, _, _ = sc.kprime_pass(ctx, kern, U[idx], R[idx], rows, w, pts, [fp, fp],
-                                    back=dict(Y=fp, flat_q=flat_q, block=6), **kw)
+                                    back=dict(Y=fp, flat_q=flat_q, block=6),
+                                    panel=(member, group), **kw)
         return np.asarray(f), [np.asarray(x) for x in b]
     f_all, b_all = run(np.arange(nk), np.ones(nk))
-    f_sum, b_sum = 0.0, [0.0] * len(b_all)
-    pads = 0
-    for rank in range(4):
-        rows, w = sc.owned_kprimes(nk, world=4, rank=rank)
-        pads += int(np.sum(w == 0))
-        f, b = run(rows, w)
-        f_sum = f_sum + f
-        b_sum = [x + y_ for x, y_ in zip(b_sum, b)]
-    assert pads == 1                                             # 27 rows on 4 blocks of 7
-    assert _rel(f_sum, f_all) < 1e-12, _rel(f_sum, f_all)
-    assert max(_rel(x, y_) for x, y_ in zip(b_sum, b_all)) < 1e-12
+    for world, group, n_pad in ((4, 1, 1), (4, 2, 0), (3, 3, 0)):
+        f_sum, b_sum = 0.0, [0.0] * len(b_all)
+        pads = 0
+        for rank in range(world):
+            rows, w, member, g = sc.owned_kprimes(nk, world=world, rank=rank, group=group)
+            assert g == group
+            pads += int(np.sum(w == 0)) if member == 0 else 0
+            f, b = run(rows, w, member, g)
+            f_sum = f_sum + f
+            b_sum = [x + y_ for x, y_ in zip(b_sum, b)]
+        assert pads == n_pad                      # 27 rows on 4 blocks of 7; 2 x 14; 1 x 27
+        assert _rel(f_sum, f_all) < 1e-12, (world, group, _rel(f_sum, f_all))
+        assert max(_rel(x, y_) for x, y_ in zip(b_sum, b_all)) < 1e-12, (world, group)
     assert np.linalg.norm(f_all) > 0 and min(np.linalg.norm(x) for x in b_all) > 0
     kmq = sc.k_minus_q_rows(ctx)
     kgrid, gidx, _, _ = sc.kgrid_tables(ctx["kvecs"])

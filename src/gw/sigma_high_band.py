@@ -1208,7 +1208,7 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     # only its own target rows k' (one process: every row) and the per-entry amplitudes are
     # all-reduced; a short block repeats its last row (same entries, same values).
     from .screening_compressed import owned_kprimes, _allreduce, _agreed_budget, _k_subset
-    own, _ = owned_kprimes(nk)
+    own, w_own, _, _ = owned_kprimes(nk, group=1)
     X = n_xi * ns
     ngk = int(psi.shape[-1])
     S = []
@@ -1250,12 +1250,15 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
             cs = np.arange(c0, min(len(own), c0 + n_chunk))
             kidx = own[cs]
             sel = np.concatenate([by_target[kt] for kt in kidx])
-            loc = np.repeat(np.arange(cs.size), [len(by_target[kt]) for kt in kidx])
+            cnt = [len(by_target[kt]) for kt in kidx]
+            loc = np.repeat(np.arange(cs.size), cnt)
+            w_e = np.repeat(w_own[cs], cnt)          # pad rows (repeats) weigh 0
             G = hbr.chebyshev_moments_high(_k_subset(ctx, kidx), S[jnp.asarray(cs)],
                                            coef=coef[:, jnp.asarray(kidx)], gram=True,
                                            memory_budget=budget)
-            A_e[:, sel, :] = np.asarray(_t3_contract_stored(
+            val = np.asarray(_t3_contract_stored(
                 jnp.asarray(G), chi[sel], Wall, jnp.asarray(loc, jnp.int32), e_r[sel]))
+            np.add.at(A_e, (slice(None), sel), val * w_e[None, :, None])
             del G
         A_e = _allreduce(A_e, mesh_xy)
     elif route == "stored":
