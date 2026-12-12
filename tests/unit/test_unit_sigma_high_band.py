@@ -903,3 +903,27 @@ def test_product_points_matches_lapack_qrcp():
     got = product_points(Y, n_xi)
     assert set(got.tolist()) == set(piv[:n_xi].tolist())
     assert len(set(got.tolist())) == n_xi
+
+
+def test_product_points_orbit_closed():
+    """Orbit-closed point selection (executor prerequisite): whole orbits, nothing else.
+
+    Box points of a 6^3 grid under inversion r -> -r (orbits of size 1 or 2);
+    the chosen set must be a union of orbits, reach n_xi, and with every orbit
+    a singleton reduce to the plain pivots.  What would make it fail: taking
+    the pivot without its partner, or labels that do not merge i with -i.
+    """
+    from gw.complement_green import grid_orbits, product_points
+    n = 6
+    idx = np.arange(n ** 3)
+    ijk = np.stack(np.unravel_index(idx, (n,) * 3), -1)
+    inv = np.ravel_multi_index(tuple(((-ijk) % n).T), (n,) * 3)
+    orbit = grid_orbits(np.stack([idx, inv]))
+    assert all(orbit[i] == orbit[inv[i]] for i in idx)
+    rng = np.random.default_rng(1)
+    Y = rng.normal(size=(80, n ** 3)) + 1j * rng.normal(size=(80, n ** 3))
+    got = product_points(Y, 31, orbit=orbit)
+    s = set(got.tolist())
+    assert len(s) >= 31 and all(int(inv[i]) in s for i in s)
+    plain = product_points(Y, 31)
+    assert set(product_points(Y, 31, orbit=np.arange(n ** 3)).tolist()) == set(plain.tolist())

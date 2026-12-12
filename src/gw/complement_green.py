@@ -149,19 +149,75 @@ def flat_box_index(miller, grid):
 
 
 
-def product_points(sketch, n_xi):
+def product_points(sketch, n_xi, *, orbit=None):
     """(C1) points: column-pivoted QR of a sketch of the products, on the device.
 
     ``sketch (n_s, n_r)`` (rows: random combinations of the products, columns:
-    box points) -> ``(n_xi,)`` sorted flat box indices.  Businger–Golub pivoting
-    by modified Gram–Schmidt with downdated column norms (re-orthogonalised
-    once): at step t the column of largest residual norm is taken, normalised
-    against the chosen ones and removed from every residual norm.
-    Cost ``n_xi · n_s · n_r`` (one ``q† Y`` per step); same pivots as LAPACK
-    ``geqp3`` in exact arithmetic (tested).
+    box points) -> sorted flat box indices.  Businger–Golub pivoting by modified
+    Gram–Schmidt with downdated column norms (re-orthogonalised once): at step
+    t the column of largest residual norm is taken, normalised against the
+    chosen ones and removed from every residual norm.  Cost ``n_xi · n_s · n_r``;
+    same pivots as LAPACK ``geqp3`` in exact arithmetic (tested).
+
+    ``orbit (n_r,)`` int, optional: symmetry-orbit label of every box point
+    (:func:`grid_orbits`).  Then whole orbits are taken — the orbit holding the
+    largest residual norm, all its members in turn — until at least ``n_xi``
+    points are chosen, so the set is closed under the group and the executor's
+    unfold tables exist for it (the Laplace-window executor needs orbit-closed
+    centroids).  Returns ``(n,)`` with ``n >= n_xi``.
     """
     Y = jnp.asarray(sketch, jnp.complex128)
-    return np.sort(np.asarray(_pivoted_gram_schmidt(Y, int(n_xi))))
+    if orbit is None:
+        return np.sort(np.asarray(_pivoted_gram_schmidt(Y, int(n_xi))))
+    orbit = np.asarray(orbit)
+    members = {}
+    for i, o in enumerate(orbit):
+        members.setdefault(int(o), []).append(i)
+    n_cap = int(n_xi) + max(len(m) for m in members.values())
+    Q = jnp.zeros((Y.shape[0], n_cap), Y.dtype)
+    norms = jnp.sum(jnp.abs(Y) ** 2, axis=0)
+    chosen, t = [], 0
+    while len(chosen) < int(n_xi):
+        p = int(jnp.argmax(norms))
+        for i in members[int(orbit[p])]:
+            Q, norms = _gs_step(Y, Q, norms, jnp.int32(i), jnp.int32(t))
+            chosen.append(i)
+            t += 1
+    return np.sort(np.asarray(chosen))
+
+
+def grid_orbits(pullback):
+    """Orbit labels of the box points under a group: ``pullback (n_ops, n_r)`` int
+    (``SymMaps.fft_grid_pullback``: the point each operation sends r to) -> ``(n_r,)``.
+    Union–find over every operation's point map."""
+    pb = np.asarray(pullback)
+    parent = np.arange(pb.shape[1])
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for row in pb:
+        for i, j in enumerate(row):
+            a, b = find(i), find(int(j))
+            if a != b:
+                parent[max(a, b)] = min(a, b)
+    return np.array([find(i) for i in range(pb.shape[1])])
+
+
+@jax.jit
+def _gs_step(Y, Q, norms, p, t):
+    """One pivot: orthonormalise column ``p`` of Y against Q[:, :t] (twice), store it at t,
+    downdate every residual norm and retire p."""
+    y = Y[:, p]
+    for _ in range(2):
+        y = y - Q @ (jnp.conj(Q).T @ y)
+    y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
+    Q = Q.at[:, t].set(y)
+    norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
+    return Q, norms.at[p].set(-jnp.inf)
 
 
 @functools.partial(jax.jit, static_argnames=("n_xi",))
