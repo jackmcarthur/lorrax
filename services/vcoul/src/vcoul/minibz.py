@@ -81,6 +81,7 @@ import collections
 from dataclasses import InitVar, dataclass, field
 import functools
 import hashlib
+import math
 from typing import NamedTuple
 import warnings
 
@@ -98,6 +99,7 @@ __all__ = [
     "minibz_frac_to_cart",
     "minibz_cell_affine",
     "minibz_voronoi_batches",
+    "set_draw_store",
     "sample_minibz_qpoints",
     "minibz_inscribed_sphere_r2",
     "minibz_average",
@@ -487,6 +489,67 @@ def _iter_minibz_voronoi_batches(
 _DRAW_CACHE: "collections.OrderedDict" = collections.OrderedDict()
 _DRAW_CACHE_ENTRIES = 4
 
+#: Optional persistent store for the same draws across runs: ``(load, save)``
+#: with ``load(name) -> ndarray | None`` and ``save(name, ndarray)``, installed
+#: by the caller (:func:`set_draw_store`; this service owns no cache tree).
+#: The draw costs the ``scipy.stats`` import plus 10 x 2^18 Sobol points
+#: through the Voronoi fold on the host, every run, inside the screening stage
+#: (3-10 s GPU-idle on Perlmutter's CFS venv, PA profile 2026-12-11).
+_DRAW_STORE = None
+
+
+def set_draw_store(load, save) -> None:
+    """Install (or, with ``None, None``, remove) the persistent draw store.
+
+    The stored array is exactly the tuple :func:`minibz_voronoi_batches` would
+    return, stacked (float64 ``.npy`` round trip: bit for bit).  Its name hashes
+    the cache key, the source of the sampler (any edit to the draw or the
+    fold changes the name: a stale file is never read) and the scipy version
+    (the scrambled-Sobol stream).  A ``method='auto'`` draw that resolved to
+    Sobol is the ``'sobol'`` draw and is stored and looked up under that key.
+    """
+    global _DRAW_STORE
+    _DRAW_STORE = None if load is None else (load, save)
+
+
+@functools.lru_cache(maxsize=None)
+def _sampler_fingerprint() -> str:
+    import inspect
+    src = "".join(inspect.getsource(f) for f in (
+        _iter_minibz_voronoi_batches, _wrap_unit_box_to_minibz_np, minibz_cell_affine))
+    try:
+        from importlib.metadata import version
+        sv = version("scipy")
+    except Exception:                                       # noqa: BLE001
+        sv = "none"
+    return hashlib.sha256((src + "|scipy " + sv).encode()).hexdigest()[:16]
+
+
+def _store_name(key) -> str:
+    return "minibz_draw_" + hashlib.sha256(
+        (repr(key) + "|" + _sampler_fingerprint()).encode()).hexdigest()[:32]
+
+
+def _store_load(key):
+    if _DRAW_STORE is None:
+        return None
+    try:
+        arr = _DRAW_STORE[0](_store_name(key))
+    except Exception:                                       # noqa: BLE001
+        return None
+    if arr is None or arr.ndim != 3 or arr.shape[-1] != 3 or arr.dtype != np.float64:
+        return None
+    return tuple(np.ascontiguousarray(a) for a in arr)
+
+
+def _store_save(key, draw) -> None:
+    if _DRAW_STORE is None:
+        return
+    try:
+        _DRAW_STORE[1](_store_name(key), np.stack(draw))
+    except Exception:                                       # noqa: BLE001
+        pass                                    # a store is an optimisation only
+
 
 def minibz_voronoi_batches(
     bvec, kgrid, *,
@@ -537,10 +600,23 @@ def minibz_voronoi_batches(
            int(seed_offset))
     draw = _DRAW_CACHE.get(key)
     if draw is None:
-        draw = tuple(_iter_minibz_voronoi_batches(
-            bvec, kgrid, nsamples=nsamples, method=method,
-            qmc_reps=qmc_reps, nmax=nmax, is_2d=is_2d,
-            seed_offset=seed_offset))
+        # 'auto' that resolves to Sobol IS the 'sobol' draw: one entry for both.
+        sobol_key = key[:3] + ("sobol",) + key[4:] if key[3] == "auto" else key
+        draw = _DRAW_CACHE.get(sobol_key)
+        if draw is None and key[3] in ("sobol", "auto"):
+            draw = _store_load(sobol_key)
+        if draw is None:
+            draw = tuple(_iter_minibz_voronoi_batches(
+                bvec, kgrid, nsamples=nsamples, method=method,
+                qmc_reps=qmc_reps, nmax=nmax, is_2d=is_2d,
+                seed_offset=seed_offset))
+            n_sob = 2 ** max(1, int(math.floor(math.log2(max(2, int(nsamples))))))
+            sobol_drawn = key[3] == "sobol" or (
+                key[3] == "auto" and not _SOBOL_DEMOTION_ANNOUNCED
+                and len(draw) == max(1, int(qmc_reps))
+                and all(int(d.shape[0]) == n_sob for d in draw))
+            if sobol_drawn:
+                _store_save(sobol_key, draw)
         _DRAW_CACHE[key] = draw
         while len(_DRAW_CACHE) > _DRAW_CACHE_ENTRIES:
             _DRAW_CACHE.popitem(last=False)

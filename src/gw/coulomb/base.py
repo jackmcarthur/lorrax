@@ -48,6 +48,36 @@ from vcoul import (                                        # noqa: E402,F401
     minibz_voronoi_batches,
 )
 
+def _install_minibz_draw_store():
+    """Persist the q=0 mini-BZ draw (``vcoul.set_draw_store``) under the per-user
+    LORRAX cache tree (``lxkit.cache``: ``<LORRAX_CACHE_ROOT>/minibz_draws``).
+
+    The draw is deterministic and run-independent for a cell and q grid; without
+    the store every GW run re-imported ``scipy.stats`` and re-drew 10 x 2^18
+    Sobol points inside the screening stage (3-10 s GPU-idle per run on
+    Perlmutter, PA profile 2026-12-11).  Files are published whole
+    (``atomic_write_bytes``); the name binds the sampler source and the scipy
+    version, so the stored array is the one a redraw makes, bit for bit."""
+    import io
+    from lxkit.cache import atomic_write_bytes, user_cache_dir
+
+    def path(name):
+        return user_cache_dir("minibz_draws") / f"{name}.npy"
+
+    def load(name):
+        p = path(name)
+        return np.load(p, allow_pickle=False) if p.is_file() else None
+
+    def save(name, arr):
+        buf = io.BytesIO()
+        np.save(buf, np.ascontiguousarray(arr, dtype=np.float64), allow_pickle=False)
+        atomic_write_bytes(path(name), buf.getvalue())
+
+    vcoul.set_draw_store(load, save)
+
+
+_install_minibz_draw_store()
+
 __all__ = [
     "SysDim", "CoulombKernel", "get_kernel", "v_qG_table", "v_qG_single",
     "minibz_voronoi_batches", "sample_minibz_qpoints",
