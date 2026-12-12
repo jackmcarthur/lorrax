@@ -1910,6 +1910,13 @@ _DEFAULTS = {
     # span(zeta)), and evaluates Sigma_c with the tangential executor.  GN,
     # time-reversal-symmetric decks only (compute_mode = gn_ppm).
     "ppm_fit": "elementwise",
+    # ppm_fit = modes only: weakly screened directions, sigma = eig(1 - eps^-1) in the
+    # Coulomb frame below ppm_mode_sigma_phys x sigma_max (or below 100x the samples'
+    # measured error), are not fitted: their two-sample poles are noise-set.  They are
+    # served by ppm_mode_weak: 'static' (static limit, as ppm_invalid_mode = static_limit)
+    # or 'pole' (one pole per q at the weighted mean Omega of the fitted modes).
+    "ppm_mode_sigma_phys": 1.0e-4,
+    "ppm_mode_weak": "static",
     # Band-convergence extrapolation of Sigma_c (gw.band_extrapolation).
     # ON by default since 2026-08-16 (owner ruling).  ON evaluates the
     # Sigma_c band sum at THREE band counts in one pass.  The default
@@ -2185,6 +2192,7 @@ _NORMALIZE_STR = {
     "linalg",
     "ppm_invalid_mode",
     "ppm_fit",
+    "ppm_mode_weak",
     "ppm_model",
     # ``restart_q_storage`` normalises here and is VALIDATED at parse time.
     "restart_q_storage",
@@ -3018,7 +3026,14 @@ def _input_response(
             if params["ppm_head_omega_h_ry"] is not None else None),
         invalid_mode=str(params["ppm_invalid_mode"] or "static_limit").strip().lower(),
         fit=str(params["ppm_fit"]).strip().lower(),
+        mode_sigma_phys=float(params["ppm_mode_sigma_phys"]),
+        mode_weak=str(params["ppm_mode_weak"]).strip().lower(),
     )
+    named_ppm = set(_named_keys or ())
+    if ppm.fit != "modes" and ({"ppm_mode_sigma_phys", "ppm_mode_weak"} & set(named_ppm)):
+        raise ValueError(
+            "GATE ppm_fit_applicability: ppm_mode_sigma_phys / ppm_mode_weak got ppm_fit = "
+            f"{ppm.fit!r}; want ppm_fit = modes; why: they configure the mode fit only")
     if (ppm.fit == "modes"
             and str(params.get("compute_mode") or "auto").strip().lower() != "gn_ppm"):
         raise ValueError(
@@ -4864,10 +4879,16 @@ class PPMConfig:
     head_omega_h_ry: float | None # override Ω_h directly (BGW comparisons)
     invalid_mode: str             # "zero" | "2ry" | "static_limit" | "infinity"(alias)
     fit: str = "elementwise"      # "elementwise" | "modes" (gw.ppm_modes)
+    mode_sigma_phys: float = 1.0e-4   # modes: relative sigma floor of the fitted subspace
+    mode_weak: str = "static"         # modes: "static" | "pole" for the unfitted subspace
 
     def __post_init__(self):
         if self.fit not in ("elementwise", "modes"):
             raise ValueError(f"ppm_fit: unknown value {self.fit!r}; want elementwise | modes")
+        if self.mode_weak not in ("static", "pole"):
+            raise ValueError(f"ppm_mode_weak: unknown value {self.mode_weak!r}; want static | pole")
+        if not (0.0 <= float(self.mode_sigma_phys) < 1.0):
+            raise ValueError(f"ppm_mode_sigma_phys: got {self.mode_sigma_phys!r}; want [0, 1)")
         # Validate scalar knobs once, at the parse site (values are already
         # normalized in ``from_input_file``).  Capability gating for
         # invalid_mode ('imaginary' → NotImplementedError, needs a

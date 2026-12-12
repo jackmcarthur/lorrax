@@ -366,9 +366,9 @@ def test_noise_floor_cut_makes_weak_noisy_directions_stable():
     N = Vh @ (N + N.conj().T) @ Vh / np.linalg.norm(N + N.conj().T, 2)
     Bn = B + 1e-8 * N                                        # noisy probe sample
     info = {}
-    lam_r, _, ret, _, n_cut = pencil_modes(A, Bn, V=V, extra=info)
+    lam_r, _, ret, _, n_cut = pencil_modes(A, Bn, V=V, sigma_phys=0.0, extra=info)
     assert 1e-9 < info["loewner"] < 1e-7 and n_cut == 4, (info, n_cut)
-    lam_raw, _, ret0, _, _ = pencil_modes(A, Bn, V=V, noise_factor=0.0)
+    lam_raw, _, ret0, _, _ = pencil_modes(A, Bn, V=V, noise_factor=0.0, sigma_phys=0.0)
     assert np.abs(lam_raw[ret0]).max() > 1.5                 # the bare cut keeps noise modes
     eps, occ, c = _states(n, rng)
     D = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
@@ -379,8 +379,9 @@ def test_noise_floor_cut_makes_weak_noisy_directions_stable():
         old = M.MODE_NOISE_FACTOR
         try:
             M.MODE_NOISE_FACTOR = nf
-            f0 = fit_gn_modes((-A)[None], (-Bn)[None], OMEGA_P, metric_q=V[None])
-            f1 = fit_gn_modes((-A)[None], (-(Bn + 1e-10 * D))[None], OMEGA_P, metric_q=V[None])
+            f0 = fit_gn_modes((-A)[None], (-Bn)[None], OMEGA_P, metric_q=V[None], sigma_phys=0.0)
+            f1 = fit_gn_modes((-A)[None], (-(Bn + 1e-10 * D))[None], OMEGA_P, metric_q=V[None],
+                              sigma_phys=0.0)
         finally:
             M.MODE_NOISE_FACTOR = old
         moved[nf] = max(abs(sigma_modes(f1, 0, E, eps, occ, c) - sigma_modes(f0, 0, E, eps, occ, c))
@@ -422,10 +423,43 @@ def test_static_remainder_reproduces_wc0_and_measured_error_sets_the_cut():
         A = A0 + eps * np.linalg.norm(A0, 2) * D / np.linalg.norm(D, 2)
         B = B0 + eps * np.linalg.norm(B0, 2) * D / np.linalg.norm(D, 2)
         fit = fit_gn_modes(jnp.asarray(-A)[None], jnp.asarray(-B)[None], OMEGA_P,
-                           metric_q=jnp.asarray(V)[None], project=project)
+                           metric_q=jnp.asarray(V)[None], project=project, sigma_phys=0.0)
         counts.append(fit.census["counts"]["cut"])
         Wc0_fit = _model(fit, 0, 0.0) + fit.wc0_cut[0]
         np.testing.assert_allclose(Wc0_fit, -P_np(A), rtol=0, atol=1e-12 * np.abs(A).max())
         assert fit.census["per_q"][0]["asym"] < 2 * eps * np.linalg.norm(A0, 2) + 1e-15
     assert counts[0] == 0 and counts[1] >= 1, counts
+
+
+def test_physical_floor_and_weak_pole_option():
+    """sigma_phys cuts weakly screened directions (sigma < sigma_phys * sigma_max); with
+    weak = "pole" they get one pole per q at the V^-1-weighted mean Omega of the fitted modes,
+    with weak = "static" they go to the static remainder; W_c(0) is exact either way.
+
+    Fails if: the physical floor were not relative to max(sigma), the pole's Omega were not a
+    weighted mean of the fitted ones (outside their range), or either option lost W_c(0).
+    """
+    rng = np.random.default_rng(43)
+    n = 10
+    V = _coulomb(n, rng)
+    w, Pv = np.linalg.eigh(V)
+    Vh = (Pv * np.sqrt(w)) @ Pv.conj().T
+    Q, _ = np.linalg.qr(rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)))
+    sig = np.r_[1e-6, 5e-6, 2e-5, rng.uniform(0.05, 0.9, n - 3)]
+    lam = rng.uniform(0.1, 0.9, n)
+    A = Vh @ (Q * sig) @ Q.conj().T @ Vh
+    B = Vh @ (Q * (sig * lam)) @ Q.conj().T @ Vh
+    fits = {}
+    for weak in ("static", "pole"):
+        f = fit_gn_modes((-A)[None], (-B)[None], OMEGA_P, metric_q=V[None], sigma_phys=1e-4,
+                         weak=weak)
+        fits[weak] = f
+        assert f.census["counts"]["cut"] == 3
+        np.testing.assert_allclose(_model(f, 0, 0.0) + f.wc0_cut[0], -A, rtol=0,
+                                   atol=1e-12 * np.abs(A).max())
+    st, po = fits["static"], fits["pole"]
+    assert int(st.K[0]) == n - 3 and int(po.K[0]) == n
+    om_w = po.census["per_q"][0]["omega_weak"]
+    assert st.omega[0, :n - 3].min() < om_w < st.omega[0, :n - 3].max()
+    assert np.abs(po.wc0_cut).max() < 1e-12 * np.abs(A).max() < np.abs(st.wc0_cut).max()
 
