@@ -1,0 +1,809 @@
+"""gw/high_band_response.py — the occupied→excluded-space density response χ_H
+applied to fields, with no empty bands: the H-apply engine of the Sternheimer
+GN-PPM proof of concept.
+
+Physics (rectangular GN-PPM handoff §4, §6; THEORY_ADDENDUM §1)
+---------------------------------------------------------------
+Retained states Ψ_L,k (all occupied + a few protected conduction bands, complete
+multiplets) split every orbital space; Q_k = 1 − Ψ_L,k Ψ_L,k^† is the excluded
+("high") space.  For a time-reversal-invariant insulator the high part of the
+independent-particle response at momentum q and frequency z acts on a field
+φ(r) = Σ_G φ_G e^{i(q+G)·r} as
+
+    χ_H(z) φ = −(n_deg/N_k) Σ_{k,v} D_vkq^† R_vkq(z) D_vkq φ,                   (χ_H)
+    D_vkq φ  = Q_{k+q}[ψ_vk φ]                       (source map, k+q sphere)
+    R_vkq(z) = (Δ_vkq − z)^{-1} + (Δ_vkq + z)^{-1},  Δ_vkq = H_{k+q}|_Q − ε_vk   (TRS pair)
+
+applied to the FULL complex source (no real part taken), so χ_H is
+complex-linear.  In plane-wave components this is the explicit sum over every
+excluded band h at k+q (the V1 oracle):
+
+    χ_H(q+G', q+G; z) = (n_deg/N_k) Σ_{k v h} M_vh(G') conj(M_vh(G))
+                        [1/(ε_vk − ε_h,k+q + z) + 1/(ε_vk − ε_h,k+q − z)],
+    M_vh(G') = ⟨h,k+q| e^{i(q+G')·r} |v,k⟩ = Σ_G c*_vk(G) c_h,k+q(G + G' + G0),
+
+with unit-normalised plane-wave coefficients (Σ_G |c|² = 1), k+q = k' + G0
+(k' on the grid), n_deg = 2 for nspinor = 1 and 1 for nspinor = 2.
+
+NORMALISATION (the convention returned by :func:`apply_chi_high`): this χ is
+the LORRAX G-space χ of ``epsmat_export``/reports/B E2 — the one for which
+ε^{-1}(G,G') − δ = v(q+G) [χ_full](G,G') with v = 8π/|q+G|²/Ω in Ry (1/Ω
+inside v).  It equals Ω·χ_BGW, where χ_BGW is the per-volume response
+δn(q+G') = (1/V)∫ δn e^{-i(q+G')·r} = Σ_G χ_BGW(G',G) φ_G.  It has units
+Ry^-1 and no Ω, N_r or √N_k inside.  (The retained part in the same
+convention would be A C_L A^H with C_L = _w_solve_pref_scalar·χ0_raw.)
+
+Grid form (ortho FFTs, u = cell-periodic part on the FFT grid with
+Σ_r |u|² = 1, N = N_r):  D φ = Q gather_{k'}FFT_o[e^{iG0·r} u_vk · φ_cell],
+φ_cell = √N·IFFT_o[φ];  D^† x = √N·gather_q FFT_o[e^{-iG0·r} conj(u_vk) IFFT_o[x]].
+
+Scope (PoC, owner ruling 2026-12-11): one device, every array resident; TRS
+insulators; nspinor 1 or 2 (non-magnetic); no bispinor, no metals.  Reuses
+the LORRAX H exactly (``psp.dft_operators.apply_H_k_from_G``, vmapped over k).
+
+Public API
+----------
+``assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal, ...)``
+    core builder from explicit per-k Hamiltonians and retained eigenpairs (H order).
+``build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin, ...)``
+    production front end: QE .save potential + WFN retained bands.
+``apply_h_stack / apply_h_lifted / project_high``  — H, H_lift, Q (one k or all k).
+``source_map / density_map``  — D and D^† at one q (adjoint pair).
+``apply_chi_high(ctx, iq, z, phi, *, backend, tol)`` — χ_H(q, z) φ.
+"""
+from __future__ import annotations
+
+import functools
+import math
+import time
+
+import numpy as np
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+from common.log import get_logger
+from solvers.high_band_resolvent import (
+    chebyshev_apply,
+    multishift_cg,
+    paired_resolvent_chebyshev_coefficients,
+    projected_pcg,
+    shifted_solve,
+)
+
+log = get_logger(__name__)
+
+_REFUSE = "high-band response (Sternheimer GN-PPM PoC): "
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Context
+# ═══════════════════════════════════════════════════════════════════════
+
+def _nonlocal_lambda_max(vnl_Z_k, E_super):
+    """λ_max(V_NL) at one k, exactly, from an (ns·R)² problem.
+
+    V_NL = (I_s ⊗ B)^† E (I_s ⊗ B) with B = conj(Z) (R, ngk) (``vnl_ops``:
+    P = conj(Z) ψ, out = Z^T E P).  Its nonzero spectrum is that of
+    S^{1/2} E S^{1/2}, S = I_s ⊗ B B^†, so λ_max(V_NL) = max(λ_max(S^{1/2} E
+    S^{1/2}), 0).  ``E_super`` is the dense ``(ns, ns, R, R)`` coupling.
+    """
+    Z = np.asarray(vnl_Z_k)
+    E = np.asarray(E_super, dtype=np.complex128)
+    ns, R = E.shape[0], E.shape[-1]
+    if R == 0:
+        return 0.0
+    BB = np.conj(Z @ Z.conj().T)
+    w, U = np.linalg.eigh(0.5 * (BB + BB.conj().T))
+    half = (U * np.sqrt(np.clip(w, 0.0, None))) @ U.conj().T
+    Sh = np.kron(np.eye(ns), half)
+    Em = E.transpose(0, 2, 1, 3).reshape(ns * R, ns * R)
+    M = Sh @ Em @ Sh
+    return max(float(np.linalg.eigvalsh(0.5 * (M + M.conj().T))[-1]), 0.0)
+
+
+def _kpq_tables(kvecs, qvec):
+    """For each k: index of k+q on the list and G0 = k + q − k_{k+q} (integers)."""
+    kv = np.asarray(kvecs, dtype=np.float64)
+    target = kv + np.asarray(qvec, dtype=np.float64)[None, :]
+    diff = target[:, None, :] - kv[None, :, :]
+    hit = np.all(np.abs(diff - np.round(diff)) < 1e-6, axis=-1)
+    if not np.all(hit.sum(axis=1) == 1):
+        raise ValueError(_REFUSE + f"q={qvec} does not map the k list onto itself "
+                         "(q must be a k-grid vector and the k list a full grid)")
+    kpq = np.argmax(hit, axis=1)
+    G0 = np.round(target - kv[kpq]).astype(np.int32)
+    return kpq.astype(np.int32), G0
+
+
+def _check_trs_closed(kvecs):
+    kv = np.asarray(kvecs, dtype=np.float64)
+    diff = -kv[:, None, :] - kv[None, :, :]
+    ok = np.all(np.any(np.all(np.abs(diff - np.round(diff)) < 1e-6, axis=-1), axis=1))
+    if not ok:
+        raise ValueError(_REFUSE + "the k list is not closed under k -> -k; the "
+                         "TRS-paired response needs a time-reversal-closed full grid")
+
+
+def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
+                               qvecs=None, rho_cutoff_ry=None, e_next=None,
+                               spectral_margin: float = 0.0,
+                               degenerate_tol: float = 1e-6,
+                               vector_batch: int | None = None,
+                               vnl_setup=None):
+    """Assemble the resident high-band context from explicit per-k operands.
+
+    Parameters
+    ----------
+    H_list : list of ``psp.dft_operators.HamiltonianK``, length ``nk``
+        One per full-BZ k (crystal ``kvecs``), all padded to one ``ngkmax`` and
+        sharing ``V_scf`` and the nonlocal coupling (built with
+        ``setup_H_k_from_kvec(..., ngkmax=...)``).
+    kvecs : ``(nk, 3)`` float — crystal k of each H (the representative whose
+        sphere ``|k+G|² ≤ ecutwfc`` the H holds).
+    psi_L : ``(nk, n_L, ns, ngkmax)`` complex128 — retained eigenvectors in each
+        H's G order (pad slots zero); orthonormal; the lowest ``n_L`` states.
+    e_L : ``(nk, n_L)`` float — their energies, Ry.
+    n_occ : int — occupied bands (the first ``n_occ`` of ``psi_L``).
+    crystal : object with ``bdot, bvec, blat, fft_grid, ecutwfc, cell_volume``.
+    qvecs : ``(nq, 3)`` crystal q (signed representatives), default: every
+        k-grid vector in BGW's signed representation.
+    rho_cutoff_ry : density/ζ sphere cutoff |q+G|² ≤ cutoff (Ry), default
+        ``crystal.ecutwfc`` (LORRAX's ζ default).
+    e_next : ``(nk,)`` optional — lowest excluded eigenvalue estimate per k
+        (tightens the lower end ``a_k``; default ``e_L[:, -1]``, the certified
+        bound when the retained set is the complete lowest block).
+    spectral_margin : float, Ry — extra margin subtracted from ``a_k``.
+    degenerate_tol : float, Ry — refuse when ``e_next − e_L[:, -1]`` is below it.
+    vector_batch : int or None — vectors per k in one vmapped H application.
+    vnl_setup : optional ``VNLSetup`` (for the nonlocal coupling bound);
+        defaults to the HamiltonianK coupling.
+
+    Returns
+    -------
+    ctx : dict — arrays (jnp, resident) under ``ctx["arr"]``, static objects
+        and diagnostics at the top level.  Keys documented inline.
+    """
+    from common.wfn_transforms import CompactSphereTransform
+    from common.coulomb_sphere import compute_per_q_bare_coulomb_components
+
+    nk = len(H_list)
+    kvecs = np.asarray(kvecs, dtype=np.float64).reshape(nk, 3)
+    psi_L = jnp.asarray(psi_L, dtype=jnp.complex128)
+    e_L = np.asarray(e_L, dtype=np.float64)
+    nL, ns, ngk = int(psi_L.shape[1]), int(psi_L.shape[2]), int(psi_L.shape[3])
+    if ns == 4:
+        raise ValueError(_REFUSE + "bispinor (ns=4) wavefunctions are out of PoC scope; "
+                         "the DFT H takes 2-spinors")
+    V_scf = H_list[0].V_scf
+    if V_scf.ndim != 3:
+        raise ValueError(_REFUSE + "magnetic (spin-matrix) V_scf breaks time reversal; "
+                         "the ordered non-TRS response is not implemented")
+    if not 0 < n_occ < nL:
+        raise ValueError(_REFUSE + f"need 0 < n_occ={n_occ} < n_retained={nL} "
+                         "(a protected conduction buffer certifies the gap)")
+    if np.max(e_L[:, n_occ - 1]) >= np.min(e_L[:, n_occ]):
+        raise ValueError(_REFUSE + "no gap between the occupied and the first "
+                         "retained conduction states: metals are out of PoC scope")
+    _check_trs_closed(kvecs)
+    for H in H_list:
+        if int(H.mask.shape[0]) != ngk:
+            raise ValueError(_REFUSE + "all H_k must share one ngkmax (pass ngkmax= "
+                             "to setup_H_k_from_kvec)")
+
+    stack = lambda name: jnp.stack([getattr(H, name) for H in H_list], axis=0)
+    T = stack("T_diag")
+    Gx, Gy, Gz = stack("Gx"), stack("Gy"), stack("Gz")
+    Z = stack("vnl_Z")
+    mask = stack("mask")
+    vnl_E = H_list[0].vnl_E
+    grid = tuple(int(v) for v in H_list[0].fft_grid)
+    sphere_tx = CompactSphereTransform.from_gvecs(Gx, Gy, Gz, grid, mask=mask)
+
+    arr = dict(T=T, Gx=Gx, Gy=Gy, Gz=Gz, Z=Z, mask=mask, V_scf=V_scf,
+               vnl_E=vnl_E, psi_L=psi_L * mask[:, None, None, :].astype(psi_L.dtype),
+               e_L=jnp.asarray(e_L))
+    ctx = dict(arr=arr, nk=nk, n_occ=int(n_occ), n_L=nL, ns=ns, ngkmax=ngk,
+               grid=grid, N=int(np.prod(grid)), sphere_tx=sphere_tx,
+               kvecs=kvecs, vol=float(crystal.cell_volume),
+               n_deg=2 if ns == 1 else 1, vector_batch=vector_batch)
+
+    # ── spectral interval per k: a_k from the retained/excluded split ──
+    t0 = time.perf_counter()
+    HPsi = apply_h_stack(ctx, arr["psi_L"])
+    resid = jnp.sqrt(jnp.sum(jnp.abs(HPsi - arr["e_L"][:, :, None, None] * arr["psi_L"]) ** 2,
+                             axis=(2, 3)))                             # (nk, nL)
+    gram = jnp.einsum("kasg,kbsg->kab", jnp.conj(arr["psi_L"]), arr["psi_L"])
+    orth = jnp.max(jnp.abs(gram - jnp.eye(nL)[None]), axis=(1, 2))
+    resid = np.asarray(resid)
+    orth = np.asarray(orth)
+    eig_margin = resid.max(axis=1)                                     # Ritz → eigenvalue
+    if e_next is None:
+        a = e_L[:, -1] - eig_margin - spectral_margin
+    else:
+        e_next = np.asarray(e_next, dtype=np.float64)
+        if np.any(e_next - e_L[:, -1] < degenerate_tol):
+            bad = np.nonzero(e_next - e_L[:, -1] < degenerate_tol)[0]
+            raise ValueError(_REFUSE + f"the retained set splits a degenerate multiplet "
+                             f"at k={bad.tolist()} (gap < {degenerate_tol} Ry); "
+                             "change n_retained")
+        a = e_next - eig_margin - spectral_margin
+    if np.any(a <= e_L[:, n_occ - 1].max()):
+        raise ValueError(_REFUSE + "the high-interval lower bound a_k does not clear the "
+                         "occupied manifold; retain more conduction states")
+
+    # ── certified upper bound b_k = T_max + max V + λ_max(E)⁺ λ_max(Z Z†) ──
+    T_np = np.asarray(T)
+    m_np = np.asarray(mask)
+    T_max = np.array([T_np[k][m_np[k]].max() for k in range(nk)])
+    V_max = float(jnp.max(V_scf))
+    E_super = _dense_coupling(vnl_E if vnl_setup is None else vnl_setup)
+    nl = np.array([_nonlocal_lambda_max(np.asarray(Z[k]), E_super) for k in range(nk)])
+    b = T_max + V_max + nl
+    b = b + 1e-9 * np.abs(b)
+    arr["a"] = jnp.asarray(a)
+    arr["b"] = jnp.asarray(b)
+    arr["lam_star"] = jnp.asarray(a)          # lifted retained eigenvalues sit at a_k
+
+    # ── Q Ψ_L (must vanish) ──
+    QPsi = project_high_stack(ctx, arr["psi_L"])
+    qpsi = np.asarray(jnp.sqrt(jnp.sum(jnp.abs(QPsi) ** 2, axis=(1, 2, 3))))
+    ctx["diagnostics"] = dict(
+        orthonormality_max=float(orth.max()),
+        eigen_residual_max=float(resid.max()),
+        eigen_residual_per_k=resid.max(axis=1),
+        Q_psi_frobenius_max=float(qpsi.max()),
+        a=a, b=b, T_max=T_max, V_max=V_max, nonlocal_bound=nl,
+        e_occ_max=float(e_L[:, n_occ - 1].max()), setup_s=time.perf_counter() - t0)
+
+    # ── occupied u_vk(r) on the grid (source side), kinetic scale for TPA ──
+    psi_occ = arr["psi_L"][:, :n_occ]
+    arr["u_occ_r"] = _sphere_to_r(ctx, psi_occ)                      # (nk, nocc, ns, *grid)
+    arr["e_occ"] = arr["e_L"][:, :n_occ]
+    arr["kbar2"] = jnp.einsum("kvsg,kg->kv", jnp.abs(psi_occ) ** 2,
+                              jnp.where(mask, T, 0.0))
+
+    # ── q tables: k+q map, umklapp, density sphere ──
+    if qvecs is None:
+        from symmetry_maps import bgw_signed_q_representative
+        qvecs = bgw_signed_q_representative(np.mod(kvecs - kvecs[0], 1.0))
+    qvecs = np.asarray(qvecs, dtype=np.float64).reshape(-1, 3)
+    cutoff = float(crystal.ecutwfc if rho_cutoff_ry is None else rho_cutoff_ry)
+    bvec_cart = np.asarray(crystal.bvec, dtype=np.float64) * float(crystal.blat)
+    if not np.allclose(bvec_cart @ bvec_cart.T, np.asarray(crystal.bdot), rtol=1e-8, atol=1e-10):
+        raise ValueError(_REFUSE + "crystal.bvec·blat does not reproduce bdot")
+    sph = compute_per_q_bare_coulomb_components(grid, bvec_cart, qvecs, cutoff)
+    comps = np.asarray(sph["gvec_components_padded"])                # (nq, 3, D)
+    ngk_q = np.asarray(sph["ngk_per_q"])
+    D = int(sph["ngkmax"])
+    rho_mask = np.arange(D)[None, :] < ngk_q[:, None]
+    rho_tx = CompactSphereTransform.from_gvecs(
+        comps[:, 0], comps[:, 1], comps[:, 2], grid, mask=rho_mask)
+    kpq, G0, kmq, G0t = [], [], [], []
+    for q in qvecs:
+        p, g = _kpq_tables(kvecs, q)
+        inv = np.empty_like(p)
+        inv[p] = np.arange(nk, dtype=np.int32)          # target j ← source inv[j]
+        kpq.append(p); G0.append(g); kmq.append(inv); G0t.append(g[inv])
+    ctx.update(qvecs=qvecs, rho_cutoff_ry=cutoff, rho_tx=rho_tx, D=D,
+               ngk_q=ngk_q, kpq=np.stack(kpq), G0=np.stack(G0))
+    arr["rho_G"] = jnp.asarray(comps, dtype=jnp.int32)
+    arr["rho_mask"] = jnp.asarray(rho_mask)
+    arr["kmq"] = jnp.asarray(np.stack(kmq))                         # (nq, nk) source of target j
+    arr["G0t"] = jnp.asarray(np.stack(G0t))                          # (nq, nk, 3)
+    return ctx
+
+
+def _dense_coupling(vnl):
+    """Dense ``(ns, ns, R, R)`` nonlocal coupling from a ``VNLSetup`` or a dense array."""
+    if hasattr(vnl, "channels"):
+        import psp.vnl_ops as vnl_ops
+        return np.asarray(vnl_ops.build_dense_E_super(vnl))
+    if hasattr(vnl, "shape"):
+        return np.asarray(vnl)
+    raise ValueError(_REFUSE + "pass vnl_setup= (the compact coupling has no dense form "
+                     "for the nonlocal spectral bound)")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  H, lifted H, projector — batched over k
+# ═══════════════════════════════════════════════════════════════════════
+
+def _h_stack(X, T, Gx, Gy, Gz, Z, mask, V_scf, vnl_E, *, sphere_tx, vector_batch):
+    """H_k X_k for every k at once: ``X`` (nk, nvec, ns, ngk) → same.
+
+    ``psp.dft_operators.apply_H_k_from_G`` (the NSCF/Sternheimer H) vmapped
+    over the leading k axis, the union ``sphere_tx`` passed explicitly so the
+    pruned FFT survives tracing.  ``vector_batch`` splits the vector axis
+    into a ``lax.map`` of vmapped blocks to bound the FFT working set.
+    """
+    from psp.dft_operators import apply_H_k_from_G
+
+    def per_k(x, t, gx, gy, gz, z, m):
+        return apply_H_k_from_G(x, t, V_scf, gx, gy, gz, z, vnl_E, m,
+                                sphere_tx=sphere_tx)
+
+    f = jax.vmap(per_k)
+    nk, nvec = X.shape[0], X.shape[1]
+    if vector_batch is None or vector_batch >= nvec:
+        return f(X, T, Gx, Gy, Gz, Z, mask)
+    nchunk = -(-nvec // vector_batch)
+    pad = nchunk * vector_batch - nvec
+    Xp = jnp.pad(X, ((0, 0), (0, pad), (0, 0), (0, 0)))
+    Xc = jnp.moveaxis(Xp.reshape(nk, nchunk, vector_batch, *X.shape[2:]), 1, 0)
+    Y = lax.map(lambda xc: f(xc, T, Gx, Gy, Gz, Z, mask), Xc)
+    return jnp.moveaxis(Y, 0, 1).reshape(nk, nchunk * vector_batch, *X.shape[2:])[:, :nvec]
+
+
+def _lift(X, HX, psi_L, e_L, lam_star):
+    """H_lift X = H X + Ψ_L (λ* − E_L) Ψ_L^† X   (handoff §4), per k."""
+    ov = jnp.einsum("kbsg,kvsg->kvb", jnp.conj(psi_L), X)
+    w = (lam_star[:, None] - e_L)[:, None, :]
+    return HX + jnp.einsum("kvb,kbsg->kvsg", ov * w, psi_L)
+
+
+def _project(X, psi_L):
+    """Q X = X − Ψ_L (Ψ_L^† X), per k.  X (nk, nvec, ns, ngk)."""
+    ov = jnp.einsum("kbsg,kvsg->kvb", jnp.conj(psi_L), X)
+    return X - jnp.einsum("kvb,kbsg->kvsg", ov, psi_L)
+
+
+def _h_args(arr):
+    return (arr["T"], arr["Gx"], arr["Gy"], arr["Gz"], arr["Z"], arr["mask"],
+            arr["V_scf"], arr["vnl_E"])
+
+
+@functools.partial(jax.jit, static_argnames=("sphere_tx", "vector_batch"))
+def _h_stack_jit(X, hargs, *, sphere_tx, vector_batch):
+    return _h_stack(X, *hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
+
+
+@functools.partial(jax.jit, static_argnames=("sphere_tx", "vector_batch"))
+def _h_lifted_stack_jit(X, hargs, psi_L, e_L, lam_star, *, sphere_tx, vector_batch):
+    HX = _h_stack(X, *hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
+    return _lift(X, HX, psi_L, e_L, lam_star)
+
+
+def apply_h_stack(ctx, X):
+    """H_k X_k for all k: ``X`` (nk, nvec, ns, ngkmax) complex128 → same (Ry)."""
+    return _h_stack_jit(jnp.asarray(X, jnp.complex128), _h_args(ctx["arr"]),
+                        sphere_tx=ctx["sphere_tx"], vector_batch=ctx["vector_batch"])
+
+
+def apply_h_lifted_stack(ctx, X):
+    """H_lift,k X_k for all k (retained eigenvalues moved to a_k)."""
+    arr = ctx["arr"]
+    return _h_lifted_stack_jit(jnp.asarray(X, jnp.complex128), _h_args(arr),
+                               arr["psi_L"], arr["e_L"], arr["lam_star"],
+                               sphere_tx=ctx["sphere_tx"],
+                               vector_batch=ctx["vector_batch"])
+
+
+def project_high_stack(ctx, X):
+    """Q_k X_k for all k."""
+    return jax.jit(_project)(jnp.asarray(X, jnp.complex128), ctx["arr"]["psi_L"])
+
+
+def _one_k(ctx, ik, X, fn):
+    X = jnp.asarray(X, jnp.complex128)
+    full = jnp.zeros((ctx["nk"],) + X.shape, X.dtype).at[ik].set(X)
+    return fn(ctx, full)[ik]
+
+
+def apply_h_lifted(ctx, ik, X):
+    """H_lift at one k: ``X`` (nvec, ns, ngkmax) in H_k's G order → same.
+
+    Convenience for tests/consumers; the batched :func:`apply_h_lifted_stack`
+    is the production form (this one pays a whole-stack apply)."""
+    return _one_k(ctx, ik, X, apply_h_lifted_stack)
+
+
+def project_high(ctx, ik, X):
+    """Q_k X at one k: ``X`` (nvec, ns, ngkmax) → same."""
+    X = jnp.asarray(X, jnp.complex128)
+    return _project(X[None], ctx["arr"]["psi_L"][ik:ik + 1])[0]
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Sphere ↔ grid and the source/density maps
+# ═══════════════════════════════════════════════════════════════════════
+
+def _sphere_to_r_core(X, Gx, Gy, Gz, mask, *, sphere_tx):
+    """IFFT_ortho of per-k sphere vectors: (nk, *lead, ngk) → (nk, *lead, *grid)."""
+    def one(x, gx, gy, gz, m):
+        return sphere_tx.plan_to_rbox(norm="ortho")(
+            sphere_tx.scatter_gvecs(x, gx, gy, gz, mask=m))
+    return jax.vmap(one)(X, Gx, Gy, Gz, mask)
+
+
+def _r_to_sphere_core(Xr, Gx, Gy, Gz, mask, *, sphere_tx):
+    """FFT_ortho then gather on each k's sphere: (nk, *lead, *grid) → (nk, *lead, ngk)."""
+    def one(x, gx, gy, gz, m):
+        return sphere_tx.gather_gvecs(sphere_tx.plan_to_gsphere(norm="ortho")(x),
+                                      gx, gy, gz, mask=m)
+    return jax.vmap(one)(Xr, Gx, Gy, Gz, mask)
+
+
+def _sphere_to_r(ctx, X):
+    arr = ctx["arr"]
+    f = jax.jit(functools.partial(_sphere_to_r_core, sphere_tx=ctx["sphere_tx"]))
+    return f(X, arr["Gx"], arr["Gy"], arr["Gz"], arr["mask"])
+
+
+def _umklapp_phase(G0, grid, sign):
+    """exp(sign·2πi G0·r) on the grid r_j = j/N: (nk, 3) int → (nk, *grid)."""
+    out = None
+    for ax, n in enumerate(grid):
+        ph = jnp.exp(sign * 2j * jnp.pi * G0[:, ax:ax + 1].astype(jnp.float64)
+                     * jnp.arange(n, dtype=jnp.float64)[None, :] / n)
+        shape = [G0.shape[0], 1, 1, 1]
+        shape[1 + ax] = n
+        ph = ph.reshape(shape)
+        out = ph if out is None else out * ph
+    return out
+
+
+def _source_core(phi, u_src, G0t, rho_G, rho_mask_q, hsph, psi_L, *,
+                 sphere_tx, rho_tx, grid):
+    """D φ for every target k (target-major), before nothing else: Q applied.
+
+    phi : (D, r); u_src : (nk, nocc, ns, *grid) = u at the source k of target j.
+    Returns (nk, nocc, r, ns, ngk).
+    """
+    N = int(np.prod(grid))
+    gx, gy, gz = rho_G[0], rho_G[1], rho_G[2]
+    phi_cell = math.sqrt(N) * rho_tx.plan_to_rbox(norm="ortho")(
+        rho_tx.scatter_gvecs(phi.T, gx, gy, gz, mask=rho_mask_q))      # (r, *grid)
+    ph = _umklapp_phase(G0t, grid, +1)                                 # (nk, *grid)
+    Gx, Gy, Gz, mask = hsph
+
+    def per_k(u_k, ph_k, gxk, gyk, gzk, mk):
+        prod = (u_k * ph_k)[:, None] * phi_cell[None, :, None]         # (nocc, r, ns, *grid)
+        return sphere_tx.gather_gvecs(sphere_tx.plan_to_gsphere(norm="ortho")(prod),
+                                      gxk, gyk, gzk, mask=mk)
+    S = lax.map(lambda a: per_k(*a), (u_src, ph, Gx, Gy, Gz, mask))
+    nk, nocc, r = S.shape[0], S.shape[1], S.shape[2]
+    S = _project(S.reshape(nk, nocc * r, *S.shape[3:]), psi_L)
+    return S.reshape(nk, nocc, r, *S.shape[2:])
+
+
+def _density_core(X, u_src, G0t, rho_G, rho_mask_q, hsph, psi_L, *,
+                  sphere_tx, rho_tx, grid):
+    """D^† x summed over (k, v, s): X (nk, nocc, r, ns, ngk) → (D, r)."""
+    N = int(np.prod(grid))
+    nk, nocc, r = X.shape[0], X.shape[1], X.shape[2]
+    X = _project(X.reshape(nk, nocc * r, *X.shape[3:]), psi_L).reshape(X.shape)
+    ph = _umklapp_phase(G0t, grid, -1)
+    Gx, Gy, Gz, mask = hsph
+
+    def per_k(acc, a):
+        x_k, u_k, ph_k, gxk, gyk, gzk, mk = a
+        xr = sphere_tx.plan_to_rbox(norm="ortho")(
+            sphere_tx.scatter_gvecs(x_k, gxk, gyk, gzk, mask=mk))      # (nocc, r, ns, *grid)
+        return acc + jnp.einsum("vs...,vrs...->r...", jnp.conj(u_k) * ph_k, xr), None
+
+    acc0 = jnp.zeros((r,) + tuple(grid), jnp.complex128)
+    rho_r, _ = lax.scan(per_k, acc0, (X, u_src, ph, Gx, Gy, Gz, mask))
+    gx, gy, gz = rho_G[0], rho_G[1], rho_G[2]
+    rho = math.sqrt(N) * rho_tx.gather_gvecs(rho_tx.plan_to_gsphere(norm="ortho")(rho_r),
+                                             gx, gy, gz, mask=rho_mask_q)  # (r, D)
+    return rho.T
+
+
+def _q_operands(ctx, iq):
+    arr = ctx["arr"]
+    kmq = arr["kmq"][iq]
+    return dict(u_src=arr["u_occ_r"][kmq], e_src=arr["e_occ"][kmq],
+                kbar2=arr["kbar2"][kmq], G0t=arr["G0t"][iq],
+                rho_G=arr["rho_G"][iq], rho_mask_q=arr["rho_mask"][iq],
+                hsph=(arr["Gx"], arr["Gy"], arr["Gz"], arr["mask"]))
+
+
+def source_map(ctx, iq, phi):
+    """D φ = Q_{k+q}[ψ_vk φ] for every (target k', v): ``phi`` (D, r) → (nk, nocc, r, ns, ngkmax).
+
+    Row j is the target k' = k+q of source k = ``ctx['arr']['kmq'][iq, j]``,
+    on H_{k'}'s sphere.  Complex-linear in ``phi``."""
+    o = _q_operands(ctx, iq)
+    f = jax.jit(functools.partial(_source_core, sphere_tx=ctx["sphere_tx"],
+                                  rho_tx=ctx["rho_tx"], grid=ctx["grid"]))
+    return f(jnp.asarray(phi, jnp.complex128), o["u_src"], o["G0t"], o["rho_G"],
+             o["rho_mask_q"], o["hsph"], ctx["arr"]["psi_L"])
+
+
+def density_map(ctx, iq, X):
+    """D^† X summed over (k, v, spin): (nk, nocc, r, ns, ngkmax) → (D, r); the adjoint of :func:`source_map`."""
+    o = _q_operands(ctx, iq)
+    f = jax.jit(functools.partial(_density_core, sphere_tx=ctx["sphere_tx"],
+                                  rho_tx=ctx["rho_tx"], grid=ctx["grid"]))
+    return f(jnp.asarray(X, jnp.complex128), o["u_src"], o["G0t"], o["rho_G"],
+             o["rho_mask_q"], o["hsph"], ctx["arr"]["psi_L"])
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  χ_H(q, z) φ
+# ═══════════════════════════════════════════════════════════════════════
+
+def _resolvent_chebyshev(S, coef, a, b, hargs, psi_L, e_L, lam_star, *, sphere_tx,
+                         vector_batch):
+    nk, nocc, r = S.shape[:3]
+
+    def apply_lift(X):
+        Xf = X.reshape(nk, nocc * r, *X.shape[3:])
+        HX = _h_stack(Xf, *hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
+        return _lift(Xf, HX, psi_L, e_L, lam_star).reshape(X.shape)
+
+    return chebyshev_apply(apply_lift, S, a, b, coef[None])[0]
+
+
+def _delta_op(hargs, psi_L, e_L, lam_star, e_src, shape, *, sphere_tx, vector_batch):
+    nk, nocc, r = shape[:3]
+
+    def op(X):
+        Xf = X.reshape(nk, nocc * r, *X.shape[3:])
+        HX = _h_stack(Xf, *hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
+        return (_lift(Xf, HX, psi_L, e_L, lam_star).reshape(X.shape)
+                - e_src[:, :, None, None, None] * X)
+    return op
+
+
+def _tpa(T, kbar2):
+    """TPA weights (nk, nocc, 1, 1, ngk) from target T (nk, ngk) and source K̄² (nk, nocc)."""
+    x = T[:, None, None, None, :] / jnp.where(kbar2 > 0, kbar2, 1.0)[:, :, None, None, None]
+    num = 27.0 + x * (18.0 + x * (12.0 + x * 8.0))
+    return num / (num + 16.0 * x ** 4)
+
+
+@functools.partial(jax.jit, static_argnames=(
+    "sphere_tx", "rho_tx", "grid", "vector_batch", "backend", "z", "tol", "maxiter",
+    "prefactor"))
+def _chi_jit(phi, coef, a, b, ops, hargs, psi_L, e_L, lam_star, *, sphere_tx, rho_tx,
+             grid, vector_batch, backend, z, tol, maxiter, prefactor):
+    kw = dict(sphere_tx=sphere_tx, rho_tx=rho_tx, grid=grid)
+    S = _source_core(phi, ops["u_src"], ops["G0t"], ops["rho_G"], ops["rho_mask_q"],
+                     ops["hsph"], psi_L, **kw)
+    info = {}
+    if backend == "chebyshev":
+        X = _resolvent_chebyshev(S, coef, a, b, hargs, psi_L, e_L, lam_star,
+                                 sphere_tx=sphere_tx, vector_batch=vector_batch)
+    else:
+        op = _delta_op(hargs, psi_L, e_L, lam_star, ops["e_src"], S.shape,
+                       sphere_tx=sphere_tx, vector_batch=vector_batch)
+        w = _tpa(hargs[0], ops["kbar2"]).astype(jnp.complex128)
+        M = lambda v: w * v
+        if z == 0:
+            x, info = projected_pcg(op, S, M, tol=tol, maxiter=maxiter, ncol_axes=3)
+            X = 2.0 * x
+        elif backend == "cg":
+            xs, info = multishift_cg(op, S, [-z, z], tol=tol, maxiter=maxiter, ncol_axes=3)
+            X = xs[0] + xs[1]
+        else:
+            xm, im = shifted_solve(op, S, -z, M, tol=tol, maxiter=maxiter, ncol_axes=3)
+            xp, ip = shifted_solve(op, S, z, M, tol=tol, maxiter=maxiter, ncol_axes=3)
+            X = xm + xp
+            info = {k: jnp.stack([im[k], ip[k]]) for k in im}
+    rho = _density_core(X, ops["u_src"], ops["G0t"], ops["rho_G"], ops["rho_mask_q"],
+                        ops["hsph"], psi_L, **kw)
+    return prefactor * rho, info
+
+
+def plan_chi_chebyshev(ctx, iq, z, *, rtol=1e-10, degree_limit=5000):
+    """Host plan of the paired-resolvent coefficients for (q, z).
+
+    Returns ``(coef (nk, nocc, p+1), tail (nk, nocc), degree)``: rows are
+    target-major sources (target k' = k+q, source energy ε_vk), interval
+    ``[a_{k'}, b_{k'}]``; ``rtol`` is relative to min|kernel| on the interval
+    (the handoff §7 positivity certificate)."""
+    arr = ctx["arr"]
+    kmq = np.asarray(arr["kmq"][iq])
+    e_src = np.asarray(arr["e_occ"])[kmq]
+    a = np.asarray(arr["a"])[:, None]
+    b = np.asarray(arr["b"])[:, None]
+    coef, tail = paired_resolvent_chebyshev_coefficients(
+        a, b, e_src, complex(z), rtol=rtol, degree_limit=degree_limit)
+    return coef, tail, int(coef.shape[-1] - 1)
+
+
+def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1000,
+                   field_block=None, return_info=False):
+    """χ_H(q, z) φ — the excluded-space density response applied to fields.
+
+    Equation (χ_H) of the module docstring, LORRAX G-space convention
+    (= Ω·χ_BGW; ε^{-1} − 1 = v χ with v = 8π/|q+G|²/Ω):
+
+        ρ(G') = Σ_G χ_H(q+G', q+G; z) φ(G)
+              = −(n_deg/N_k) Σ_{k,v} [D^† ((Δ−z)^{-1} + (Δ+z)^{-1}) D φ](G').
+
+    Parameters
+    ----------
+    ctx : from :func:`assemble_high_band_context` / :func:`build_high_band_context`.
+    iq : int — index into ``ctx['qvecs']``.
+    z : complex — probe frequency in Ry; 0 (static) or ``1j*u`` (GN probe
+        ``u = ω_p``); any z with ε_v ± z outside every [a_k, b_k].
+    phi : ``(D, r)`` complex — field coefficients φ(G) on q's density sphere
+        (``ctx['D']`` rows: ascending flat FFT-box index, G = 0 at row 0, the
+        ``common.coulomb_sphere`` / ζ order; rows ≥ ``ctx['ngk_q'][iq]`` are
+        pad and ignored), r fields.
+    backend : ``"chebyshev"`` (certified polynomial, ``tol`` = relative
+        coefficient accuracy on the interval), ``"cg"`` (static: TPA-PCG;
+        iu: unpreconditioned multi-shift CG serving ±iu from one Krylov space),
+        or ``"bicgstab"`` (static: TPA-PCG; iu: two TPA-BiCGStab solves).
+        Iterative ``tol`` = relative residual per source column.
+    field_block : int or None — fields per batched pass (memory knob).
+    return_info : also return the solver/plan report.
+
+    Returns
+    -------
+    rho : ``(D, r)`` complex128 (pad rows zero); with ``return_info``,
+        ``(rho, info)``.
+    """
+    phi = jnp.asarray(phi, jnp.complex128)
+    if phi.ndim != 2 or phi.shape[0] != ctx["D"]:
+        raise ValueError(f"phi must be (D={ctx['D']}, r); got {phi.shape}")
+    if backend not in ("chebyshev", "cg", "bicgstab"):
+        raise ValueError(f"backend must be chebyshev|cg|bicgstab, got {backend!r}")
+    z = complex(z)
+    arr = ctx["arr"]
+    ops = _q_operands(ctx, iq)
+    info = dict(backend=backend, z=z)
+    if backend == "chebyshev":
+        coef, tail, degree = plan_chi_chebyshev(ctx, iq, z, rtol=tol)
+        coef_j = jnp.asarray(coef)
+        info.update(degree=degree, tail_max=float(tail.max()))
+    else:
+        coef_j = jnp.zeros((1, 1, 1))
+    pref = -float(ctx["n_deg"]) / float(ctx["nk"])
+    r = phi.shape[1]
+    blk = r if field_block is None else int(field_block)
+    outs, sinfo = [], []
+    t0 = time.perf_counter()
+    for s in range(0, r, blk):
+        rho, si = _chi_jit(phi[:, s:s + blk], coef_j, arr["a"], arr["b"], ops,
+                           _h_args(arr), arr["psi_L"], arr["e_L"], arr["lam_star"],
+                           sphere_tx=ctx["sphere_tx"], rho_tx=ctx["rho_tx"],
+                           grid=ctx["grid"], vector_batch=ctx["vector_batch"],
+                           backend=backend, z=z, tol=float(tol), maxiter=int(maxiter),
+                           prefactor=pref)
+        outs.append(rho)
+        sinfo.append(si)
+    rho = jnp.concatenate(outs, axis=1) if len(outs) > 1 else outs[0]
+    if return_info:
+        rho.block_until_ready()
+        info["wall_s"] = time.perf_counter() - t0
+        if backend != "chebyshev":
+            info["solver"] = sinfo
+        return rho, info
+    return rho
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Production front end: QE .save potential + WFN retained bands
+# ═══════════════════════════════════════════════════════════════════════
+
+def regather_to_h_order(psi_file, gvecs_file, H, fft_grid):
+    """Re-gather WFN-order coefficients onto ``H``'s G order via the FFT box.
+
+    psi_file : (nb, ns, ngk_file) in the loader's G order; gvecs_file :
+    (ngk_file, 3) Miller indices (pad rows = sentinel, masked by the caller's
+    ``ngk``).  Returns (nb, ns, ngkmax_H)."""
+    nx, ny, nz = fft_grid
+    g = np.asarray(gvecs_file) % np.asarray([nx, ny, nz])
+    box = jnp.zeros(psi_file.shape[:2] + (nx, ny, nz), jnp.complex128)
+    box = box.at[:, :, g[:, 0], g[:, 1], g[:, 2]].add(psi_file)
+    out = box[:, :, np.asarray(H.Gx) % nx, np.asarray(H.Gy) % ny, np.asarray(H.Gz) % nz]
+    return out * H.mask[None, None, :].astype(out.dtype)
+
+
+def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.0,
+                            save_dir=None, pseudo_dir=None, n_occ=None, qvecs=None,
+                            rho_cutoff_ry=None, vector_batch=None,
+                            rayleigh_ritz=True):
+    """Resident high-band context for a GW run (PoC: one device).
+
+    Builds V_scf from the QE SCF density of ``save_dir`` (``psp.scf_potential.
+    build_dft_potentials``, the ``run_nscf``/``run_dense_h`` route), one
+    ``HamiltonianK`` per full-BZ k of ``wfn`` at the loader's own k
+    representatives, and the retained bands ``[0, n_retained)`` from the WFN,
+    re-gathered into H order.  With ``rayleigh_ritz`` the retained block is
+    rotated to the Ritz pairs of LORRAX's H in its span (a QE WFN is not an
+    exact eigenbasis of LORRAX's H; the residual is measured and enters
+    ``a_k``).  ``n_retained`` grows to close a degenerate multiplet when the
+    WFN carries the next band.
+
+    Parameters
+    ----------
+    wfn : ``wfn_loader.WfnLoader``.
+    meta : ``common.Meta`` (``nelec`` = occupied band count when ``n_occ`` is None).
+    config : GW config or None; ``save_dir``/``pseudo_dir`` override its fields
+        ``qe_save_dir``/``pseudo_dir`` when given.
+    n_retained : int — occupied + protected conduction bands.
+    spectral_margin : float (Ry) — extra margin below the excluded spectrum.
+    """
+    from file_io import CrystalData
+    from psp.pseudos import load_pseudopotentials
+    from psp.scf_potential import build_dft_potentials
+    from psp.dft_operators import setup_H_k_from_kvec
+    from psp.gvec_utils import compute_ngkmax
+
+    save_dir = save_dir or getattr(config, "qe_save_dir", None)
+    if save_dir is None:
+        raise ValueError(_REFUSE + "needs the QE .save directory (save_dir=) for V_scf")
+    pseudo_dir = pseudo_dir or getattr(config, "pseudo_dir", None) or save_dir
+    n_occ = int(meta.nelec if n_occ is None else n_occ)
+    crystal = CrystalData.from_qe_save(save_dir)
+    if getattr(crystal, "domag", False):
+        raise ValueError(_REFUSE + "magnetic runs break time reversal (non-TRS ordered "
+                         "response not implemented)")
+    if int(crystal.nspinor) not in (1, 2):
+        raise ValueError(_REFUSE + f"nspinor={crystal.nspinor} unsupported")
+    pseudos = load_pseudopotentials(pseudo_dir)
+    rho_val = jnp.asarray(crystal.load_charge_density()[0], jnp.float64)
+    V_scf, V_loc, vnl_setup = build_dft_potentials(
+        crystal, pseudos, rho_val, truncation_2d=crystal.assume_isolated == "2D")
+
+    sym = wfn.symmetry()
+    kvecs = np.asarray(wfn.kvecs(k="full_bz"))
+    nk = kvecs.shape[0]
+    irk = np.asarray(sym.irr_idx_k)
+    en = np.asarray(wfn.energies[0], dtype=np.float64)[irk]          # (nk, nb_file)
+    nb_file = en.shape[1]
+    nL = int(n_retained)
+    while nL < nb_file and np.min(en[:, nL] - en[:, nL - 1]) < 1e-5:
+        nL += 1
+    e_next = en[:, nL] if nL < nb_file else None
+    ngkmax = compute_ngkmax(kvecs, crystal.bdot, crystal.ecutwfc, crystal.fft_grid)
+    H_list = [setup_H_k_from_kvec(kvecs[k], V_scf, vnl_setup, crystal, None,
+                                  V_loc_r=V_loc, ngkmax=ngkmax) for k in range(nk)]
+    psi = wfn.load_process_local(bands=(0, nL), k="full_bz")
+    gv = np.asarray(wfn.gvecs(k="full_bz"))
+    ngk_file = np.asarray(wfn.ngk_valid(k="full_bz"))
+    psi_L = jnp.stack([
+        regather_to_h_order(psi[k, :, :, :ngk_file[k]], gv[k, :ngk_file[k]], H_list[k],
+                            crystal.fft_grid) for k in range(nk)])
+    for k in range(nk):
+        if int(H_list[k].nG) != int(ngk_file[k]):
+            raise ValueError(_REFUSE + f"k={k}: H sphere holds {H_list[k].nG} G, the WFN "
+                             f"{ngk_file[k]}; the .save and WFN are not one calculation")
+    e_L = en[:, :nL]
+    if rayleigh_ritz:
+        psi_L, e_L = _rayleigh_ritz(H_list, psi_L)
+    return assemble_high_band_context(
+        H_list, kvecs, psi_L, e_L, n_occ=n_occ, crystal=crystal, qvecs=qvecs,
+        rho_cutoff_ry=rho_cutoff_ry, e_next=e_next, spectral_margin=spectral_margin,
+        vector_batch=vector_batch, vnl_setup=vnl_setup)
+
+
+def _rayleigh_ritz(H_list, psi_L):
+    """Orthonormalise Ψ per k and rotate it to the Ritz pairs of H in its span."""
+    from psp.dft_operators import apply_H_k_from_G
+    out_psi, out_e = [], []
+    for H, P in zip(H_list, psi_L):
+        nb, ns, ng = P.shape
+        Pm = P.reshape(nb, ns * ng)
+        S = Pm.conj() @ Pm.T
+        L = jnp.linalg.cholesky(S)
+        Pm = jax.scipy.linalg.solve_triangular(L, Pm, lower=True)
+        P = Pm.reshape(nb, ns, ng)
+        HP = apply_H_k_from_G(P, H.T_diag, H.V_scf, H.Gx, H.Gy, H.Gz, H.vnl_Z,
+                              H.vnl_E, H.mask)
+        Hs = P.reshape(nb, -1).conj() @ HP.reshape(nb, -1).T
+        w, U = jnp.linalg.eigh(0.5 * (Hs + Hs.conj().T))
+        out_psi.append(jnp.einsum("ab,asg->bsg", U, P))
+        out_e.append(w)
+    return jnp.stack(out_psi), np.asarray(jnp.stack(out_e))
+
+
+__all__ = [
+    "assemble_high_band_context",
+    "build_high_band_context",
+    "apply_h_stack",
+    "apply_h_lifted_stack",
+    "apply_h_lifted",
+    "project_high",
+    "project_high_stack",
+    "source_map",
+    "density_map",
+    "plan_chi_chebyshev",
+    "apply_chi_high",
+    "regather_to_h_order",
+]
