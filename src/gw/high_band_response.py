@@ -1675,6 +1675,15 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
         raise ValueError(_REFUSE + "needs the QE .save directory (save_dir=) for V_scf")
     pseudo_dir = pseudo_dir or getattr(config, "pseudo_dir", None) or save_dir
     n_occ = int(meta.nelec if n_occ is None else n_occ)
+    whole = not (mesh is not None and mesh.devices.size > 1)
+    base_key = (int(n_retained), str(save_dir), str(pseudo_dir), n_occ, bool(rayleigh_ritz))
+    base = _whole_base_lookup(wfn, base_key) if whole else None
+    if base is not None:
+        return assemble_high_band_context(
+            *base["args"], n_occ=n_occ, crystal=base["crystal"], qvecs=qvecs,
+            rho_cutoff_ry=rho_cutoff_ry, e_next=base["e_next"],
+            spectral_margin=spectral_margin, vector_batch=vector_batch,
+            vnl_setup=base["vnl_setup"])
     crystal = CrystalData.from_qe_save(save_dir)
     if getattr(crystal, "domag", False):
         raise ValueError(_REFUSE + "magnetic runs break time reversal (non-TRS ordered "
@@ -1748,10 +1757,48 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
     e_L = en[:, :nL]
     if rayleigh_ritz:
         psi_L, e_L = _rayleigh_ritz(H_list, psi_L)
+    _whole_base_store(wfn, base_key, dict(args=(H_list, kvecs, psi_L, e_L), crystal=crystal,
+                                          e_next=e_next, vnl_setup=vnl_setup))
     return assemble_high_band_context(
         H_list, kvecs, psi_L, e_L, n_occ=n_occ, crystal=crystal, qvecs=qvecs,
         rho_cutoff_ry=rho_cutoff_ry, e_next=e_next, spectral_margin=spectral_margin,
         vector_batch=vector_batch, vnl_setup=vnl_setup)
+
+
+#: The run's whole-context inputs (V_scf, one HamiltonianK per k, the Rayleigh-Ritz
+#: retained block), shared by every consumer that asks for the same retained set
+#: and .save: the screening action, the q->0 head complement and the Sigma tail
+#: each called :func:`build_high_band_context` and rebuilt them (3 builds, 12.6 s
+#: on Si SOC 4x4x4, PA profile 2026-12-11).  Keyed by the WFN reader (weakly:
+#: a new reader never sees another's entry) and the arguments the inputs depend
+#: on; the per-call q tables, cutoff, margin and vector batch are assembled
+#: fresh, so a hit returns the context a rebuild would make, bit for bit.  The
+#: distributed (multi-device) build is not memoised.
+_WHOLE_BASE: dict = {}
+
+
+def _whole_base_lookup(wfn, key):
+    import weakref
+    for k in [k for k, (ref, _) in _WHOLE_BASE.items() if ref() is None]:
+        del _WHOLE_BASE[k]                                # readers that are gone
+    try:
+        ref, base = _WHOLE_BASE.get((id(wfn),) + key, (None, None))
+    except TypeError:
+        return None
+    return base if (ref is not None and ref() is wfn) else None
+
+
+def _whole_base_store(wfn, key, base):
+    import weakref
+    try:
+        _WHOLE_BASE[(id(wfn),) + key] = (weakref.ref(wfn), base)
+    except TypeError:                                      # reader not weak-referenceable
+        pass
+
+
+def release_high_band_contexts():
+    """Drop the memoised whole-context inputs (device arrays) of this process."""
+    _WHOLE_BASE.clear()
 
 
 def _rayleigh_ritz(H_list, psi_L, sphere_tx=None):
@@ -1782,6 +1829,7 @@ __all__ = [
     "assemble_high_band_context",
     "assemble_high_band_context_sharded",
     "build_high_band_context",
+    "release_high_band_contexts",
     "apply_h_stack",
     "apply_h_lifted_stack",
     "apply_h_lifted",
