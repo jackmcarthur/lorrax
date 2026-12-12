@@ -1194,6 +1194,12 @@ def compute_ppm_sigma_pipeline(
         observing = observing_window_source()
         consume_ppm = bool(consume_screening) and not observing
         screening_source = {}
+        # ppm_fit = modes (gw.ppm_modes): the same two samples, one shared pole set per q.
+        modes = config.ppm.fit == "modes"
+        if modes and (is_hl or prefitted_ppm is not None or observing):
+            raise NotImplementedError(
+                "GATE ppm_fit_modes: the mode-resolved GN fit needs both W samples on the "
+                "wedge (not an HL deck, a host-staged fused fit, or a TD window observer)")
         if prefitted_ppm is not None:
             ppm = prefitted_ppm
             _maybe_release_v_after_fit()
@@ -1264,11 +1270,24 @@ def compute_ppm_sigma_pipeline(
                     _v_fit.delete()
                 _maybe_release_v_after_fit()
 
-            ppm = fit_pole_model(
-                fit_inputs[0], fit_inputs[1], fit_plan,
-                print_fn=print_fn, consume_supports=consume_supports,
-                on_v_consumed=_release_v_once if consume_ppm else None,
-            )
+            if modes:
+                if ordered:
+                    raise NotImplementedError(
+                        "GATE ppm_fit_modes: time reversal is broken; the mode fit is TRS-only")
+                from .ppm_modes import fit_gn_modes
+                ppm = fit_gn_modes(
+                    fit_inputs[0], fit_inputs[1], float(config.ppm.omega_p), V_q=fit_inputs[2],
+                    active_mask=getattr(meta, 'mu_active_mask', None),
+                    n_mu_logical=int(meta.n_rmu),
+                    full_rows=(W0_op.full_rows if on_wedge
+                               else np.arange(int(fit_inputs[0].shape[0]))),
+                    q_star=wedge_kw.get("q_star"), print_fn=print_fn)
+            else:
+                ppm = fit_pole_model(
+                    fit_inputs[0], fit_inputs[1], fit_plan,
+                    print_fn=print_fn, consume_supports=consume_supports,
+                    on_v_consumed=_release_v_once if consume_ppm else None,
+                )
             if any(obs.screening for obs in _WINDOW_SOURCE_OBSERVERS):
                 screening_source = dict(fit_plan=fit_plan, W_supports=(
                     jnp.copy(fit_inputs[0]), jnp.copy(fit_inputs[1])))
@@ -1287,32 +1306,44 @@ def compute_ppm_sigma_pipeline(
         plan = plan_sigma_band_brackets(
             config, wfns, meta, print_fn=print_fn,
             where="ppm_pipeline plan seam")
+        request_for = (
+            None if bool(config.debug.sigma_omega_grid_debug) else
+            lambda efermi_ry: sigma_on_shell_request(
+                config, e_eval_ev=e_qp_ev, wfn=wfn, sym=sym, meta=meta,
+                band_slices=band_slices, efermi_ry=efermi_ry, print_fn=print_fn))
         with timing.section("sigma.exec"):
-            sigma_omega = compute_sigma_c_ppm_omega_grid(
-                wfns, ppm, meta, mesh_xy,
-                consume_ppm=consume_ppm, ppm_cfg=config.ppm,
-                sigma_cfg=config.sigma,
-                mpa_cfg=config.mpa,
-                # The omega grid only under sigma_omega_grid_debug; on shell
-                # the windows are planned on the request's frequencies.
-                omega_grid_ry=(config.omega_grid_ry
-                               if bool(config.debug.sigma_omega_grid_debug) else None),
-                ansatz=config.compute_mode,
-                screening_diagrams=config.screening.diagrams,
-                occupation_state=occupation_state,
-                plan=plan,
-                fixed_quadrature_session=(
-                    None if fixed_quadrature_session is None else
-                    fixed_quadrature_session.setdefault("primary", {})),
-                request_for=(
-                    None if bool(config.debug.sigma_omega_grid_debug) else
-                    lambda efermi_ry: sigma_on_shell_request(
-                        config, e_eval_ev=e_qp_ev, wfn=wfn, sym=sym, meta=meta,
-                        band_slices=band_slices, efermi_ry=efermi_ry, print_fn=print_fn)),
-                coarse_windows_ev=(getattr(config, "sc_coarse_windows_ev", None) or None),
-                e_eval_ev=e_qp_ev,
-                print_fn=print_fn,
-            )
+            if modes:
+                from .ppm_modes import compute_sigma_c_modes_omega_grid
+                sigma_omega = compute_sigma_c_modes_omega_grid(
+                    wfns, ppm, meta, sym, mesh_xy, config=config, plan=plan,
+                    fixed_quadrature_session=(
+                        None if fixed_quadrature_session is None else
+                        fixed_quadrature_session.setdefault("primary", {})),
+                    request_for=request_for,
+                    omega_grid_ry=(config.omega_grid_ry if request_for is None else None),
+                    print_fn=print_fn)
+            else:
+                sigma_omega = compute_sigma_c_ppm_omega_grid(
+                    wfns, ppm, meta, mesh_xy,
+                    consume_ppm=consume_ppm, ppm_cfg=config.ppm,
+                    sigma_cfg=config.sigma,
+                    mpa_cfg=config.mpa,
+                    # The omega grid only under sigma_omega_grid_debug; on shell
+                    # the windows are planned on the request's frequencies.
+                    omega_grid_ry=(config.omega_grid_ry
+                                   if bool(config.debug.sigma_omega_grid_debug) else None),
+                    ansatz=config.compute_mode,
+                    screening_diagrams=config.screening.diagrams,
+                    occupation_state=occupation_state,
+                    plan=plan,
+                    fixed_quadrature_session=(
+                        None if fixed_quadrature_session is None else
+                        fixed_quadrature_session.setdefault("primary", {})),
+                    request_for=request_for,
+                    coarse_windows_ev=(getattr(config, "sc_coarse_windows_ev", None) or None),
+                    e_eval_ev=e_qp_ev,
+                    print_fn=print_fn,
+                )
         # THE BLAST RADIUS STOPS HERE.  ``sigma_omega.sigma_c_kij`` carries
         # the band-count points; everything downstream of this line —
         # the head injection, the eqp interpolation, sigma_mnk.h5, the QSGW
