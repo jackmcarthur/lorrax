@@ -190,3 +190,28 @@ Code owners:
 - `gw.v_q_g_flat`: the V consumers and the unfold;
 - `symmetry_maps`: closure and transport;
 - `file_io.SlabIO`: distributed bytes.
+
+## 7. The second fit: interpolating vectors ξ of product families
+
+The empty-band-free stages (compressed screening, the Σ tail T3) interpolate
+products of a low-energy orbital and a smooth field at product momentum
+\(\mathbf k'\),
+
+$$
+f(\mathbf r)=e^{i\mathbf G_0\cdot\mathbf r}\,u_{l\mathbf k}(\mathbf r)\,c_{jb}(\mathbf r),
+\qquad \mathbf k+\mathbf m_j=\mathbf k'+\mathbf G_0,
+$$
+
+with occupied orbitals and the fields \(v^{1/2}F\) at \(\mathbf m=\mathbf q\)
+(screening) or window orbitals and \(\bar g_{j\mathbf q}\) at
+\(\mathbf m=-\mathbf q\) (T3). `isdf.xi_fit` fits them with the algebra of
+§1–3, the right projector \(D^R\) built from the fields instead of orbitals:
+\(Z_{\mathbf k'}(\mathbf r,\nu)=\sum_j e^{i\mathbf G_0\cdot(\mathbf r-\mathbf r_\nu)}
+D^L_{\mathbf k}(\mathbf r,\nu)D^R_j(\mathbf r,\nu)\) is one k-grid
+convolution, \(C_{\mathbf k'}\) is \(Z\) on the point rows, \(\tilde Z\) is
+accumulated in G space on each \(\mathbf k'\) orbital sphere and
+\(\tilde\xi=\overline{C^+}\tilde Z\) with \(C^+\) from `isdf.cplus`. The
+points come from the centroid prune's orbit-blocked QRCP
+(`centroid.sketch_select`) on a Khatri–Rao sketch of the products. The ξ file
+has the `zeta_q_G` layout with \(\mathbf k'\) on the q axis and is read by
+`zeta_loader`.

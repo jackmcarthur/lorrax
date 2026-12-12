@@ -15,7 +15,7 @@ without N_v x m sources per (k, q):
      field b at q lives at k' = k + q (= kvecs[k'] + G0); its cell part
      p(r) = e^{iG0.r} u_vk(r) c_b(r), c_b(r) = sum_G Y(G, b) e^{iG.r} (Y = v^1/2 F),
      is interpolated as p(r) ~ sum_nu xi_{nu,k'}(r) p(r_nu) with one point set
-     {r_nu} for every k' and q (``complement_green`` C1, C2).  The orbital
+     {r_nu} for every k' and q (the second fit, ``isdf.xi_fit`` X1-X3).  The orbital
      sources are S_{nu sigma, k'} = Q FFT[xi_nu e_sigma] on the k' sphere.
 (B4) Separable kernel: the TRS-paired resolvent of ``gw.high_band_response``,
      R_u(e_h - e_v) = 2(e_h - e_v)/((e_h - e_v)^2 + u^2) ~ sum_s A_s(e_h) B_s(e_v),
@@ -66,6 +66,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 import time
 
 import numpy as np
@@ -73,11 +74,11 @@ import jax
 import jax.numpy as jnp
 
 from common.log import get_logger
+from isdf import xi_fit as xf
 from . import complement_green as cg
 
 log = get_logger(__name__)
 
-_RANGE_RTOL = 1e-12          # source range compression (relative singular value)
 _BLOCK_DROP_RTOL = 1e-10     # second Galerkin block (relative to |K Q_F|)
 
 
@@ -167,54 +168,6 @@ def separable_kernel(e_occ, a, b, freqs, *, rtol=1e-9, n_fit=1024, n_cheb=1024):
 #  Grid / k-grid bookkeeping
 # ═══════════════════════════════════════════════════════════════════════
 
-def kgrid_tables(kvecs):
-    """Gamma-centred k grid of the context's full-zone list.
-
-    Returns ``(kgrid, gidx, order, refl_order)``: ``gidx[k]`` the C-order grid
-    index of k; ``order[g]`` the list index at grid index g; ``refl_order[g]``
-    the list index of -k(g) (so ``X[refl_order]`` is X(-k) in grid order).
-    """
-    kv = np.asarray(kvecs, np.float64)
-    nk = kv.shape[0]
-    kgrid = []
-    for ax in range(3):
-        vals = np.unique(np.round(np.mod(kv[:, ax], 1.0), 8) % 1.0)
-        kgrid.append(len(vals))
-    kgrid = tuple(int(n) for n in kgrid)
-    n = kv * np.asarray(kgrid)
-    if int(np.prod(kgrid)) != nk or np.abs(n - np.rint(n)).max() > 1e-6:
-        raise ValueError(
-            "GATE high_band_compressed_kgrid: the context's k list is not a full "
-            f"Gamma-centred grid (kgrid {kgrid}, nk {nk}); the k sum is a k-grid convolution")
-    ni = np.mod(np.rint(n).astype(np.int64), kgrid)
-    gidx = np.ravel_multi_index(tuple(ni.T), kgrid)
-    if len(np.unique(gidx)) != nk:
-        raise ValueError("GATE high_band_compressed_kgrid: duplicate k on the grid")
-    order = np.empty(nk, np.int64)
-    order[gidx] = np.arange(nk)
-    gm = np.ravel_multi_index(tuple(np.mod(-ni, kgrid).T), kgrid)   # grid index of -k, per k
-    refl_order = np.empty(nk, np.int64)
-    refl_order[gidx] = order[gm]
-    return kgrid, gidx, order, refl_order
-
-
-def q_grid_index(qvecs, kgrid):
-    n = np.asarray(qvecs, np.float64) * np.asarray(kgrid)
-    if np.abs(n - np.rint(n)).max() > 1e-6:
-        raise ValueError("GATE high_band_compressed_kgrid: a wedge q is not a k-grid vector")
-    return np.ravel_multi_index(tuple(np.mod(np.rint(n).astype(np.int64), kgrid).T), kgrid)
-
-
-def _grid_frac(pts, grid):
-    return np.stack(np.unravel_index(np.asarray(pts), tuple(grid)), -1) / np.asarray(grid, float)
-
-
-def _box_phase(kfrac, grid):
-    """``e^{2 pi i k.r}`` on the whole box, ``kfrac (n, 3)`` -> ``(n, N_r)``."""
-    r = _grid_frac(np.arange(int(np.prod(grid))), grid)
-    return np.exp(2j * np.pi * np.asarray(kfrac) @ r.T)
-
-
 def _sphere_flat(ctx):
     """Flat box index of every k sphere slot (pad slots -> 0, masked), ``(nk, ngkmax)``."""
     arr = ctx["arr"]
@@ -236,7 +189,7 @@ def field_cells(Y, flat_q, grid):
 def field_points(Y, flat_q, grid, q, pts):
     """``Yt[nu, b] = e^{iq.r_nu} c_b(r_nu)``, ``(N_xi, m)``."""
     c = field_cells(Y, flat_q, grid)
-    ph = jnp.asarray(cg.point_phase(np.asarray(q)[None], pts, grid)[0])
+    ph = jnp.asarray(xf.point_phase(np.asarray(q)[None], pts, grid)[0])
     return ph[:, None] * c[:, jnp.asarray(pts)].T
 
 
@@ -251,130 +204,68 @@ def _occ_cells(ctx):
     return jnp.moveaxis(u.reshape(nk, nocc * ns, -1), 1, 2)
 
 
-def select_points(ctx, cells, n_xi, *, seed=11, oversample=32):
-    """(C1) points from a Khatri-Rao sketch of the products, summed over wedge q.
+def _family(ctx, cells):
+    """(B3) the chi source products as the second fit's family: left = occupied u_vk sigma
+    at every k, right = the field cells c_qb at each wedge q (``isdf.xi_fit`` (P))."""
+    return _occ_cells(ctx), [(q, c) for q, c in zip(np.asarray(ctx["qvecs"]), cells)]
 
-    Column j of the sketch is sum_q (sum_{k v sigma} g e^{iG0 r} u_vk sigma)(r)
-    (sum_b h c_qb)(r) with independent Gaussians g, h: a random combination of
-    every product of the wedge, at O(N_r (N_k N_v + m) n_sketch) per q.
+
+def _retained_cells(ctx):
+    """The retained orbitals u_lk(r) on the box, ``(nk, N_r, n_L ns)``, normalised as
+    ``u_occ_r`` (sum_r |u|^2 = 1)."""
+    flat, _ = _sphere_flat(ctx)
+    psi = ctx["arr"]["psi_L"]
+    nk, nL, ns = psi.shape[:3]
+    n_r = int(np.prod(ctx["grid"]))
+    box = jnp.stack([cg.scatter_to_box(psi[k], flat[k], ctx["grid"]).reshape(nL * ns, n_r)
+                     for k in range(nk)]) / math.sqrt(n_r)
+    return jnp.swapaxes(box, 1, 2)
+
+
+def select_points(ctx, cells, n_xi, *, seed=11, orbit=None, mesh=None, sigma=False):
+    """(C1) points of the chi source products: ``isdf.xi_fit.select_points`` on the
+    Khatri-Rao sketch of every (k, wedge q) product (``isdf.xi_fit.product_sketch``).
     ``cells`` : list over wedge q of ``(m_q, N_r)`` field cells.
+
+    ``sigma``: one point set shared with the Sigma tail (T3, ``oracle/SCREENING_SCALING.md``
+    §4 item 5): the sketch adds the Sigma products' proxy, retained orbitals x conj(c_qb)
+    at -q (the T3 mode functions g_jq lie in the span of the same fields v Z_q).
     """
-    rng = np.random.default_rng(seed)
-    n_sk = int(n_xi) + oversample
-    grid = ctx["grid"]
-    uc = _occ_cells(ctx)                                  # (nk, N_r, nocc ns)
-    nk, n_r, n_o = uc.shape
-    sk = jnp.zeros((n_r, n_sk), jnp.complex128)
-    for iq, c in enumerate(cells):
-        G0 = np.asarray(ctx["G0"][iq])                     # (nk, 3) per source k
-        ph = jnp.asarray(_box_phase(G0, grid))             # (nk, N_r) e^{iG0.r}
-        g = rng.standard_normal((nk, n_o, n_sk)) + 1j * rng.standard_normal((nk, n_o, n_sk))
-        A = jnp.einsum("kr,kro,kos->rs", ph, uc, jnp.asarray(g))
-        h = rng.standard_normal((c.shape[0], n_sk)) + 1j * rng.standard_normal((c.shape[0], n_sk))
-        sk = sk + A * (c.T @ jnp.asarray(h))
-    return cg.product_points(np.asarray(sk).T, int(n_xi))
+    left, right = _family(ctx, cells)
+    n_rows = int(n_xi) + 32
+    sk = xf.product_sketch(left, right, n_rows, kvecs=ctx["kvecs"], grid=ctx["grid"], seed=seed)
+    if sigma:
+        sk = sk + xf.product_sketch(_retained_cells(ctx), [(-m, jnp.conj(c)) for m, c in right],
+                                    n_rows, kvecs=ctx["kvecs"], grid=ctx["grid"], seed=seed + 1)
+    return xf.select_points(sk, int(n_xi), orbit=orbit, mesh=mesh)
 
 
-@functools.partial(jax.jit, static_argnames=("kgrid",))
-def _fit_gram_rows(rows, uc, upts, ph_box_k, ph_pts_k, cells, cpts, ph_box_q, ph_pts_q, qg,
-                   order, gidx, *, kgrid):
-    """(B3') the fit cross-Gram F P^dag of every k' on a slab of grid rows, as ONE k-grid convolution.
-
-    F P^dag_{k'}(r, nu) = sum_q e^{iG0.(r - r_nu)} rho_{k'-q}(r, nu) B_q(r, nu),
-    rho_k = sum_{v sigma} u_vk(r) conj(u_vk(r_nu)),  B_q = sum_b c_qb(r) conj(c_qb(r_nu)),
-    and with k + q = k' + G0:  e^{iG0.d} = e^{ik.d} e^{iq.d} e^{-ik'.d}  (d = r - r_nu), so
-    F P^dag_{k'} = e^{-ik'.d} sum_q rho~_{k'-q} B~_q,  rho~_k = e^{ik.d} rho_k,  B~_q = e^{iq.d} B_q:
-    a cyclic convolution over the k grid (B~_q = 0 off the wedge rows).  Returns (nk, n, N_xi),
-    list order of k'.
-    """
-    rho = jnp.einsum("kro,kno->krn", uc[:, rows], jnp.conj(upts))
-    rho = rho * ph_box_k[:, rows, None] * jnp.conj(ph_pts_k)[:, None, :]
-    Bt = jnp.zeros(rho.shape, rho.dtype)
-    for iq in range(len(cells)):
-        b = cells[iq][:, rows].T @ jnp.conj(cpts[iq])
-        Bt = Bt.at[qg[iq]].set(b * ph_box_q[iq, rows][:, None] * jnp.conj(ph_pts_q[iq])[None, :])
-    conv = cg.kgrid_convolution(rho[order], Bt, kgrid)            # grid order of k' = k + q
-    return conv[gidx] * jnp.conj(ph_box_k[:, rows, None]) * ph_pts_k[:, None, :]
-
-
-@functools.partial(jax.jit, static_argnames=("ns",))
-def _sources_q_svd(Sg, psi_L_k, *, ns):
-    """(N_xi, ngk) sphere vectors xi_nu -> Q (xi_nu e_sigma), (N_xi ns, ns, ngk)."""
-    nxi, ngk = Sg.shape
-    S = jnp.zeros((nxi, ns, ns, ngk), jnp.complex128)
-    for s in range(ns):
-        S = S.at[:, s, s, :].set(Sg)                               # (nu, sigma) -> sigma slot
-    S = S.reshape(nxi * ns, ns, ngk)
-    ov = jnp.einsum("bsg,jsg->jb", jnp.conj(psi_L_k), S)
-    return S - jnp.einsum("jb,bsg->jsg", ov, psi_L_k)
-
-
-def build_sources(ctx, cells, pts, *, rcond=1e-12, slab_bytes=5e8):
-    """(B3) interpolating vectors of every k' at once, mapped to the k' spheres, Q-projected,
-    compressed to an orthonormal range basis.
-
-    The least-squares fit Xi_{k'} = (F P^dag)_{k'} (P P^dag)_{k'}^+ (ISDF Hadamard-Gram form)
-    with both Grams from :func:`_fit_gram_rows` (one k-grid FFT convolution per slab of grid
-    rows: N_r N_xi N_k log N_k, no (k', q) pair loop); the sphere coefficients
-    S_{k'}(nu, G) = N^-1/2 sum_r Xi_{k'}(r, nu) e^{-iG.r} accumulate slab by slab (a DFT GEMM,
-    N_G N_r N_xi per k'), so no k' ever holds Xi on the whole grid.
+def build_sources(ctx, cells, pts, *, slab_bytes=5e8, mesh=None, xi_io=None, family="chi",
+                  star=None):
+    """(B3) the sources of every k': the second fit's interpolating vectors
+    (``isdf.xi_fit.fit_or_read_xi`` on the chi family; ``xi_io`` from
+    ``complement_green.xi_file_io``: the file ``tmp/xi_<family>.h5``), Q-projected and
+    compressed to an orthonormal basis per k' (``complement_green.source_basis``: the
+    range, at most N_xi ns / ``isdf.xi_fit.XI_OVERSAMPLE`` vectors, weight
+    W = (T_G + Delta_k)^-1/2 with Delta_k = a_k - max e_occ).
 
     Returns ``U (nk, r, ns, ngkmax)``, ``R (nk, r, N_xi ns)`` (S = U R per k'), ``ranks (nk,)``.
     """
-    grid = ctx["grid"]
     ns = int(ctx["ns"])
-    nk = int(ctx["nk"])
-    n_r = int(np.prod(grid))
-    kgrid, gidx, order, _ = kgrid_tables(ctx["kvecs"])
-    qv = np.asarray(ctx["qvecs"])
-    qg = jnp.asarray(q_grid_index(qv, kgrid))
-    kv = np.asarray(ctx["kvecs"])
-    pts = np.asarray(pts)
-    nxi = len(pts)
-    uc = _occ_cells(ctx)                                           # (nk, N_r, nocc ns)
-    pts_j = jnp.asarray(pts)
-    upts = uc[:, pts_j]
-    cells = [jnp.asarray(c) for c in cells]
-    cpts = [c[:, pts_j] for c in cells]
-    ph_box_k = jnp.asarray(_box_phase(kv, grid))
-    ph_pts_k = jnp.asarray(cg.point_phase(kv, pts, grid))
-    ph_box_q = jnp.asarray(_box_phase(qv, grid))
-    ph_pts_q = jnp.asarray(cg.point_phase(qv, pts, grid))
-    ops = (uc, upts, ph_box_k, ph_pts_k, cells, cpts, ph_box_q, ph_pts_q, qg,
-           jnp.asarray(order), jnp.asarray(gidx))
-    slab = max(1, int(slab_bytes // (16.0 * nk * nxi)))
-    # P P^dag per k' (rows = the points), then its pseudo-inverse
-    PP = jnp.concatenate([_fit_gram_rows(pts_j[i:i + slab], *ops, kgrid=kgrid)
-                          for i in range(0, nxi, slab)], axis=1)   # (nk, N_xi, N_xi)
-    Pinv = jnp.stack([cg.herm_pinv_power(PP[k], -1.0, rcond) for k in range(nk)])
-    del PP
     arr = ctx["arr"]
-    G = jnp.stack([arr["Gx"], arr["Gy"], arr["Gz"]], -1).astype(jnp.float64)   # (nk, ngk, 3)
-    mask = arr["mask"]
-    rfrac = jnp.asarray(_grid_frac(np.arange(n_r), grid))
-    Sg = jnp.zeros((nk, int(ctx["ngkmax"]), nxi), jnp.complex128)
-    for i in range(0, n_r, slab):
-        rows = jnp.arange(i, min(n_r, i + slab))
-        Xi = _fit_gram_rows(rows, *ops, kgrid=kgrid) @ Pinv                     # (nk, n, N_xi)
-        E = jnp.exp(-2j * jnp.pi * jnp.einsum("kgi,ri->kgr", G, rfrac[rows]))
-        Sg = Sg + (E * mask[:, :, None]) @ Xi
-    Sg = Sg / math.sqrt(n_r)
-    psi_L = arr["psi_L"]
-    Us, Rs, ranks = [], [], []
-    for kp in range(nk):
-        S = _sources_q_svd(Sg[kp].T, psi_L[kp], ns=ns)
-        Sm = S.reshape(S.shape[0], -1).T                           # (ns ngk, N_xi ns)
-        Uk, sv, Vh = jnp.linalg.svd(Sm, full_matrices=False)
-        sv_h = np.asarray(sv)
-        r = int(np.sum(sv_h > _RANGE_RTOL * sv_h[0]))
-        Us.append(Uk[:, :r].T)
-        Rs.append(sv[:r, None] * Vh[:r])
-        ranks.append(r)
-    rmax = max(ranks)
-    U = jnp.stack([jnp.pad(u, ((0, rmax - u.shape[0]), (0, 0))) for u in Us])
-    R = jnp.stack([jnp.pad(x, ((0, rmax - x.shape[0]), (0, 0))) for x in Rs])
-    ngk = int(ctx["ngkmax"])
-    return U.reshape(U.shape[0], rmax, ns, ngk), R, np.asarray(ranks)
+    left, right = _family(ctx, cells)
+    G = np.stack([np.asarray(arr["Gx"]), np.asarray(arr["Gy"]), np.asarray(arr["Gz"])], -1)
+    io = dict(xi_io or {})
+    tmp = io.pop("tmp", None)
+    fit = xf.fit_or_read_xi(left, right, pts, kvecs=ctx["kvecs"], grid=ctx["grid"], sphere_G=G,
+                            sphere_mask=np.asarray(arr["mask"]), slab_bytes=slab_bytes,
+                            mesh=mesh, family=family, star=star,
+                            path=None if tmp is None else os.path.join(tmp, f"xi_{family}.h5"),
+                            **io)
+    delta = np.asarray(arr["a"]) - float(np.max(np.asarray(arr["e_occ"])))
+    w = jnp.where(arr["mask"], 1.0 / jnp.sqrt(jnp.maximum(arr["T"], 0.0) + delta[:, None]), 1.0)
+    return cg.source_basis(fit["xi"], arr["psi_L"], ns=ns, weight=w, chalf=fit["chalf"],
+                           rank_cap=len(pts) * ns // xf.XI_OVERSAMPLE)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -493,12 +384,12 @@ def point_forms(ctx, M, R, pts, kern, field_pts, *, tile=None, tile_bytes=1e9):
     ns = int(ctx["ns"])
     nk = int(ctx["nk"])
     grid = ctx["grid"]
-    kgrid, _, order, refl_order = kgrid_tables(ctx["kvecs"])
-    qg = jnp.asarray(q_grid_index(ctx["qvecs"], kgrid))
+    kgrid, _, order, refl_order = xf.kgrid_tables(ctx["kvecs"])
+    qg = jnp.asarray(xf.q_grid_index(ctx["qvecs"], kgrid))
     nxi = len(pts)
     if tile is None:
         tile = max(1, min(nxi, int(tile_bytes // (16.0 * nk * nxi * ns * ns))))
-    ph1 = cg.point_phase(np.asarray(ctx["kvecs"]), pts, grid)       # (nk, N_xi)
+    ph1 = xf.point_phase(np.asarray(ctx["kvecs"]), pts, grid)       # (nk, N_xi)
     ph = jnp.asarray(np.repeat(ph1, ns, axis=1))                     # (nk, X) (nu, sigma)
     uc = ctx["arr"]["u_occ_r"]
     nocc = uc.shape[1]
@@ -596,17 +487,17 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=N
     nk = int(ctx["nk"])
     grid = ctx["grid"]
     n = int(np.prod(grid))
-    kgrid, _, order, refl_order = kgrid_tables(ctx["kvecs"])
+    kgrid, _, order, refl_order = xf.kgrid_tables(ctx["kvecs"])
     qv = np.asarray(ctx["qvecs"])
-    qg = jnp.asarray(q_grid_index(qv, kgrid))
+    qg = jnp.asarray(xf.q_grid_index(qv, kgrid))
     nxi = len(pts)
     if block is None:
         if block_bytes is None:
             block_bytes = _backproj_block_bytes()
         block = max(1, min(nxi, int(block_bytes // (16.0 * nk * ns * ns * n))))
     kv = np.asarray(ctx["kvecs"])
-    ph_box = jnp.asarray(_box_phase(kv, grid))                        # (nk, N_r)
-    ph1 = cg.point_phase(kv, pts, grid)
+    ph_box = jnp.asarray(xf.box_phase(kv, grid))                        # (nk, N_r)
+    ph1 = xf.point_phase(kv, pts, grid)
     ph = jnp.asarray(np.repeat(ph1, ns, axis=1))                      # (nk, X)
     uc = ctx["arr"]["u_occ_r"]
     nocc = uc.shape[1]
@@ -618,7 +509,7 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=N
     freq = np.asarray(kern["freq"])
     nu_f = int(freq.max()) + 1
     nq = len(qv)
-    box_q = [jnp.asarray(_box_phase(-qv[iq][None], grid)[0]) for iq in range(nq)]   # e^{-iq.r}
+    box_q = [jnp.asarray(xf.box_phase(-qv[iq][None], grid)[0]) for iq in range(nq)]   # e^{-iq.r}
     out = [[jnp.zeros((len(sphere_flat_q[iq]), field_pts[iq].shape[1]), jnp.complex128)
             for iq in range(nq)] for _ in range(nu_f)]
     order_j, refl_j = jnp.asarray(order), jnp.asarray(refl_order)
@@ -682,7 +573,8 @@ def _reuse_basis(U1, U2, R2, tol=1e-9):
 
 
 def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None, block=None,
-                       two_blocks=True, report=None, mesh=None):
+                       two_blocks=True, report=None, mesh=None, xi_io=None, orbit=None,
+                       shared=False, sigma=False, star=None):
     """B_H - V on every wedge q for every GN frequency u in ``freqs`` (Ry).
 
     Parameters
@@ -745,9 +637,9 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     # ---- pass 1: sources trained on v^1/2 F, vector Chebyshev, forms, back-projection
     t0 = time.perf_counter()
     cells = [field_cells(y, fl, grid) for y, fl in zip(y_train, flat_q)]
-    pts1 = select_points(ctx, cells, n_xi)
+    pts1 = select_points(ctx, cells, n_xi, orbit=orbit, sigma=sigma)
     t0 = tick("points1", t0)
-    U1, R1, rk1 = build_sources(ctx, cells, pts1)
+    U1, R1, rk1 = build_sources(ctx, cells, pts1, xi_io=xi_io, family="chi_pass1", star=star)
     del cells
     t0 = tick("sources1", t0)
     invariant = spans_q_space(ctx, rk1)
@@ -804,9 +696,11 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             del M1, R1
             cells2 = [field_cells(jnp.concatenate(ys, axis=1), fl, grid)
                       for ys, fl in zip(y2, flat_q)]
-            pts2 = select_points(ctx, cells2, n_xi, seed=23)
+            pts2 = (pts1 if shared else
+                    select_points(ctx, cells2, n_xi, seed=23, orbit=orbit))
             t0 = tick("points2", t0)
-            U2, R2, rk2 = build_sources(ctx, cells2, pts2)
+            U2, R2, rk2 = build_sources(ctx, cells2, pts2, xi_io=xi_io, family="chi_pass2",
+                                        star=star)
             del cells2
             t0 = tick("sources2", t0)
             st["source_rank2"] = [int(rk2.min()), int(rk2.max())]
@@ -856,12 +750,14 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
 VECTOR_BATCH = 32
 
 
-def prepare_state(ctx, fields, config, *, mesh=None):
+def prepare_state(ctx, fields, config, *, mesh=None, wfn=None, sym=None, wedge_tables=None):
     """Backend state for :func:`wedge_corrections`: every GN frequency of the run at once.
 
     The frequencies are the imaginary-axis screening requests of the deck
     (``gw.screening.screening_requests_for``: 0, and i omega_p for GN-PPM);
-    N_xi = ``high_band_xi_per_mu`` x min(N_mu, max D_q) (the rank bound of the fields).
+    N_xi = ``high_band_xi_per_mu`` x min(N_mu, max D_q) (the rank bound of the fields), or
+    the Sigma tail's ``sigma_high_band_xi_ratio`` x the same when larger: ONE point set
+    serves both passes and T3.
     """
     from .screening import screening_requests_for
     us = sorted({float(abs(r.omega_ry.imag)) for r in screening_requests_for(config.compute_mode, config)
@@ -872,9 +768,26 @@ def prepare_state(ctx, fields, config, *, mesh=None):
     n_mu = min(int(fields[0]["F"].shape[1]), max(int(f["F"].shape[0]) for f in fields))
     ratio = float(config.screening.high_band_xi_per_mu)
     grid_n = int(np.prod(ctx["grid"]))
-    n_xi = min(int(round(ratio * n_mu)), grid_n)
-    return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={}, mesh=mesh,
-                kernel_rtol=min(1e-9, float(config.screening.high_band_tol)))
+    n_xi = int(round(ratio * n_mu))
+    # one point set for both passes and the Sigma tail (T3 reads it from tmp/xi_chi_pass1.h5)
+    sig = getattr(config, "sigma", None)
+    t3 = (str(getattr(sig, "high_band", "off")) == "zeta"
+          and float(getattr(sig, "high_band_xi_ratio", 0.0)) > 0.0)
+    if t3:
+        n_xi = max(n_xi, int(round(float(sig.high_band_xi_ratio) * n_mu)))
+    # symmetric fit: orbit-closed points and the whole star of every wedge field
+    # (``isdf.xi_fit.XI_ORBIT_CLOSED``), gated on the occupied projector
+    orbit = star = None
+    if sym is not None and xf.XI_ORBIT_CLOSED:
+        orbit = cg.box_point_orbits(sym, ctx["grid"])
+        if wedge_tables is not None:
+            star = cg.field_star(sym, wedge_tables, ctx["grid"])
+            miss = cg.check_field_star(star, ctx["kvecs"], _occ_cells(ctx), ctx["grid"])
+            log.info(f"  [high-band compressed] field star: {len(star['parent'])} images of "
+                     f"{len(fields)} wedge rows, projector transport miss {miss:.1e}")
+    return dict(ctx=ctx, fields=fields, freqs=us, n_xi=min(n_xi, grid_n), cache={}, mesh=mesh,
+                kernel_rtol=min(1e-9, float(config.screening.high_band_tol)),
+                xi_io=cg.xi_file_io(config, wfn), shared=True, sigma=t3, orbit=orbit, star=star)
 
 
 def wedge_corrections(state, z, *, stats=None, role=""):
@@ -892,7 +805,10 @@ def wedge_corrections(state, z, *, stats=None, role=""):
         rep = {}
         corr, st = compressed_closure(state["ctx"], state["fields"], state["freqs"],
                                       n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
-                                      report=rep, mesh=state.get("mesh"))
+                                      report=rep, mesh=state.get("mesh"),
+                                      xi_io=state.get("xi_io"), shared=state.get("shared", False),
+                                      sigma=state.get("sigma", False), orbit=state.get("orbit"),
+                                      star=state.get("star"))
         state["cache"].update(corr)
         if stats is not None:
             stats.append(dict(role=role, backend="compressed",
