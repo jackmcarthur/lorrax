@@ -279,7 +279,6 @@ def _band_free_epm(run, k, bands_a, model, basis, E, eta, *, flip=None):
     import _epm_si as epm
     import jax.numpy as jnp
     from gw import sigma_high_band as X
-    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
     L = run.n_retained
     grid = run.grid
     phi_a = jnp.asarray(epm.box(run, k, run.U[k][:, bands_a].T).reshape((-1, 1) + grid))
@@ -310,11 +309,13 @@ def _band_free_epm(run, k, bands_a, model, basis, E, eta, *, flip=None):
         Hl = jnp.asarray(run.H[kp] + (run.U[kp][:, :L] * (a_q[q] - run.E[kp][:L]))
                          @ run.U[kp][:, :L].conj().T)
         apply_H = lambda Xv, Hl=Hl: jnp.einsum("gh,kmsh->kmsg", Hl, Xv)
-        coef, _ = exponential_chebyshev_coefficients(a_q[q], b_q[q], tau, e_ref, rtol=1e-13)
+        om_min = min(np.min(Om[np.abs(R) > 0]) for Om, R, _ in model)
+        coef = X.node_coefficients(a_q[q], b_q[q], tau, alpha, e_ref, om_min, x_min,
+                                   rel_tol=1e-11)
         F = X.node_factors(tuple(jnp.asarray(m) for m in model[q]), tau, e_ref, e_ref)
         Aq, Cq = X.chebyshev_node_amplitudes(S[None], apply_H, a_q[q:q + 1], b_q[q:q + 1],
                                              coef[:, None, :], F, jnp.asarray(model[q][2]))
-        n_apply += -(-coef.shape[-1] // 2) * S.shape[0] * S.shape[1]
+        n_apply += (coef.shape[-1] // 2) * S.shape[0] * S.shape[1]
         A += np.asarray(Aq[0])
         C += np.asarray(Cq[0])
     value, deriv = X.evaluate_on_shell(A[:, None, :], C[:, None], tau, alpha, E,

@@ -263,6 +263,25 @@ def node_factors(model, tau, e0, e_ref):
     return jnp.asarray(R)[None] * jnp.exp(-t * (jnp.asarray(Om)[None] + (e0 - e_ref)))
 
 
+def node_coefficients(a, b, tau, alpha, e_ref, omega_min, x_min, *, rel_tol=1e-10):
+    """Chebyshev rows of ``e^{−τ_j(λ − e_ref)}`` on ``[a, b]``, each to its OWN tolerance.
+
+    Node j enters Σ^H weighted by α_j e^{−τ_j Ω} ≤ α_j e^{−τ_j Ω_min}; asking every
+    row for the same relative accuracy wastes degree on the long-τ nodes
+    (oracle §7 C4).  Row j is cut at the absolute tail
+    ``rel_tol / (x_min α_j e^{−τ_j Ω_min})``, i.e. ``rel_tol`` relative to the
+    kernel's largest value 1/x_min.  Returns ``(n_tau, p+1)`` zero-padded.
+    """
+    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
+    rows = []
+    for t, al in zip(np.asarray(tau), np.asarray(alpha)):
+        atol = float(rel_tol) / (float(x_min) * abs(float(al)) * np.exp(-t * float(omega_min)))
+        rows.append(exponential_chebyshev_coefficients(float(a), float(b), float(t), e_ref,
+                                                       atol=atol)[0])
+    p1 = max(len(r) for r in rows)
+    return np.stack([np.pad(r, (0, p1 - len(r))) for r in rows])
+
+
 def chebyshev_node_amplitudes(S, apply_H, a, b, coef, F, W_inv):
     """(X5) by streamed Chebyshev moments with doubling (THEORY_ADDENDUM §5 E5).
 
@@ -273,7 +292,8 @@ def chebyshev_node_amplitudes(S, apply_H, a, b, coef, F, W_inv):
         A_{a,j} = Σ_ℓ coef_{jℓ} Σ_{βγ} F^j_{βγ} μ_ℓ,aβγ,     C_a = ½ Σ_{βγ} W^inv_{βγ} μ_0,aβγ
 
     so Γ^j = Σ_ℓ coef_jℓ μ_ℓ = S† e^{−τ_j(H−e0)} S is never stored, and the cost is
-    ⌈(p+1)/2⌉ applications of H per source (p the coefficient degree).
+    ⌊(p+1)/2⌋ applications of H per source (p the coefficient degree).  The
+    moment stream is ``solvers.high_band_resolvent.chebyshev_moments`` (Gram).
     Memory: three source blocks plus ``n_tau N_b²`` per (k, a).
 
     Parameters
@@ -292,48 +312,28 @@ def chebyshev_node_amplitudes(S, apply_H, a, b, coef, F, W_inv):
     -------
     A : complex ``(nk, n_a, n_tau)``;  C : complex ``(nk, n_a)`` (½ included).
     """
+    from solvers.high_band_resolvent import chebyshev_moments
     coef = jnp.asarray(coef, jnp.complex128)
     nk, n_a, n_b = S.shape[:3]
     vec = S.shape[3:]
-    ax = "".join("uvwxyz"[i] for i in range(len(vec)))
-    nd = S.ndim
-    p1 = int(coef.shape[-1])
-    n_half = max(1, -(-p1 // 2))               # V_0..V_n_half give μ_0..μ_{2 n_half − 1} ⊇ μ_0..μ_p
-    coef = jnp.pad(coef, ((0, 0), (0, 0), (0, 2 * n_half - p1)))
-    a = jnp.asarray(a, jnp.float64)
-    b = jnp.asarray(b, jnp.float64)
-    shp = (nk,) + (1,) * (nd - 1)
-    center = (0.5 * (a + b)).reshape(shp)
-    half = 0.5 * (b - a)
-    inv_half = jnp.where(half > 0, 1.0 / jnp.where(half > 0, half, 1.0), 0.0).reshape(shp)
 
-    def scaled(X):
-        Y = apply_H(X.reshape((nk, n_a * n_b) + vec)).reshape(X.shape)
-        return (Y - center * X) * inv_half
+    def apply_flat(X):
+        return apply_H(X.reshape((nk, n_a * n_b) + vec)).reshape(X.shape)
 
-    def gram(X, Y):
-        return jnp.einsum(f"kab{ax},kac{ax}->kabc", jnp.conj(X), Y)
-
-    def contract(mu, ell):
+    def contract(A, ell, mu):                    # μ_ℓ (nk, n_a, N_b, N_b) -> A (nk, n_a, n_tau)
         cl = lax.dynamic_index_in_dim(coef, ell, axis=2, keepdims=False)     # (n_tau, nk)
-        return jnp.einsum("jk,jbc,kabc->kaj", cl, F, mu)
+        return A + jnp.einsum("jk,jbc,kabc->kaj", cl, F, mu)
 
-    mu0 = gram(S, S)
-    V1 = scaled(S)
-    mu1 = gram(S, V1)
-    A = contract(mu0, 0) + contract(mu1, 1)
+    def first(carry, ell, mu):
+        A, C = carry
+        if isinstance(ell, int) and ell == 0:
+            C = 0.5 * jnp.einsum("bc,kabc->ka", jnp.asarray(W_inv), mu)
+        return contract(A, ell, mu), C
 
-    def body(ell, carry):
-        Vm, Vl, A = carry                       # V_{ℓ-1}, V_ℓ
-        Vp = 2.0 * scaled(Vl) - Vm
-        A = A + contract(2.0 * gram(Vl, Vl) - mu0, 2 * ell)
-        A = A + contract(2.0 * gram(Vp, Vl) - mu1, 2 * ell + 1)
-        return Vl, Vp, A
-
-    if n_half >= 2:
-        _, _, A = lax.fori_loop(1, n_half, body, (S, V1, A))
-    C = 0.5 * jnp.einsum("bc,kabc->ka", jnp.asarray(W_inv), mu0)
-    return A, C
+    init = (jnp.zeros((nk, n_a, coef.shape[0]), jnp.complex128),
+            jnp.zeros((nk, n_a), jnp.complex128))
+    return chebyshev_moments(apply_flat, S, a, b, int(coef.shape[-1]), gram=True,
+                             vec_ndim=len(vec), consume=first, init=init)
 
 
 def laplace_x_range(a, b, model_rows, E):
@@ -418,7 +418,8 @@ def chebyshev_diagonal_moments(S, apply_H, a, b, degree):
     """(X5m) ``m_ℓ = ⟨s|T_ℓ(Ĥ)|s⟩``, ℓ = 0..degree, by doubling (E5, diagonal form).
 
     m_2ℓ = 2‖V_ℓ‖² − m_0,  m_2ℓ+1 = 2⟨V_ℓ+1|V_ℓ⟩ − m_1, V_ℓ = T_ℓ(Ĥ) s:
-    ⌈(degree+1)/2⌉ applications of H per source.
+    ⌊(degree+1)/2⌋ applications of H per source
+    (``solvers.high_band_resolvent.chebyshev_moments``, diagonal).
 
     Parameters
     ----------
@@ -429,37 +430,10 @@ def chebyshev_diagonal_moments(S, apply_H, a, b, degree):
 
     Returns complex ``(nk, n_s, degree+1)`` (real up to rounding for Hermitian H).
     """
-    nk, n_s = S.shape[:2]
-    vax = tuple(range(2, S.ndim))
-    n_half = max(1, -(-(degree + 1) // 2))
-    a = jnp.asarray(a, jnp.float64)
-    b = jnp.asarray(b, jnp.float64)
-    shp = (nk,) + (1,) * (S.ndim - 1)
-    center = (0.5 * (a + b)).reshape(shp)
-    half = 0.5 * (b - a)
-    inv_half = jnp.where(half > 0, 1.0 / jnp.where(half > 0, half, 1.0), 0.0).reshape(shp)
-
-    def scaled(X):
-        return (apply_H(X) - center * X) * inv_half
-
-    def dot(X, Y):
-        return jnp.sum(jnp.conj(X) * Y, axis=vax)
-
-    m0 = dot(S, S)
-    V1 = scaled(S)
-    m1 = dot(S, V1)
-    out = jnp.zeros((nk, n_s, 2 * n_half), jnp.complex128).at[..., 0].set(m0).at[..., 1].set(m1)
-
-    def body(ell, carry):
-        Vm, Vl, out = carry
-        Vp = 2.0 * scaled(Vl) - Vm
-        out = lax.dynamic_update_index_in_dim(out, 2.0 * dot(Vl, Vl) - m0, 2 * ell, axis=2)
-        out = lax.dynamic_update_index_in_dim(out, 2.0 * dot(Vp, Vl) - m1, 2 * ell + 1, axis=2)
-        return Vl, Vp, out
-
-    if n_half >= 2:
-        _, _, out = lax.fori_loop(1, n_half, body, (S, V1, out))
-    return out[..., :degree + 1]
+    from solvers.high_band_resolvent import chebyshev_moments
+    mu = chebyshev_moments(apply_H, S, a, b, int(degree) + 1, gram=False,
+                           vec_ndim=S.ndim - 2)
+    return jnp.moveaxis(mu, 0, -1)
 
 
 def evaluate_modes_on_shell(moments, Omega, w_static, a, b, E, *, eta, nk, rtol=1e-12,
@@ -647,7 +621,6 @@ def sigma_high_band_tail(rows, qp_k, *, kvecs, star_of, e_qp, orbital_box, spher
     dict with ``kind`` and the data :func:`evaluate_tail` needs; ``n_apply``
     (H applications per source summed over rows) for the cost report.
     """
-    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
     kinds = {r["model"][0] for r in rows}
     if len(kinds) != 1:
         raise ValueError(f"sigma_high_band_tail: mixed model kinds {kinds}")
@@ -664,6 +637,8 @@ def sigma_high_band_tail(rows, qp_k, *, kvecs, star_of, e_qp, orbital_box, spher
                                        np.array([E_min, E_max]))
         tau, alpha, _ = tail_laplace_rule(x_min, x_max, rel_tol=rel_tol)
         e_ref = E_max
+        om_min = min(float(np.min(np.asarray(r["model"][1][0])[np.abs(np.asarray(r["model"][1][1])) > 0]))
+                     for r in rows)
         A = np.zeros((n_out, n_a, len(tau)), np.complex128)
         C = np.zeros((n_out, n_a), np.complex128)
     else:
@@ -682,8 +657,8 @@ def sigma_high_band_tail(rows, qp_k, *, kvecs, star_of, e_qp, orbital_box, spher
         aH = lambda X, kt=kt: apply_H(kt, X)
         if kind == "elementwise":
             model = tuple(jnp.asarray(x) for x in r["model"][1])
-            rows_c = [exponential_chebyshev_coefficients(a_t[j], b_t[j], tau, e_ref,
-                                                         rtol=rel_tol)[0] for j in range(n_e)]
+            rows_c = [node_coefficients(a_t[j], b_t[j], tau, alpha, e_ref, om_min, x_min,
+                                        rel_tol=rel_tol) for j in range(n_e)]
             p1 = max(c.shape[-1] for c in rows_c)
             coef = np.stack([np.pad(c, ((0, 0), (0, p1 - c.shape[-1]))) for c in rows_c], 1)
             F = node_factors(model, tau, e_ref, e_ref)
@@ -692,7 +667,7 @@ def sigma_high_band_tail(rows, qp_k, *, kvecs, star_of, e_qp, orbital_box, spher
             Ce = multiplet_mean(np.asarray(Ce), np.asarray(e_qp)[ks], tol=degenerate_tol)
             np.add.at(A, out, float(r["m"]) * w[:, None, None] * Ae)
             np.add.at(C, out, float(r["m"]) * w[:, None] * Ce)
-            n_apply += -(-p1 // 2) * n_e * n_a * n_b
+            n_apply += (p1 // 2) * n_e * n_a * n_b
         else:
             Om, U, ws = (np.asarray(x) for x in r["model"][1])
             Sm = mode_sources(S, U)                                        # (n_e, n_a, n_m, …)
@@ -704,7 +679,7 @@ def sigma_high_band_tail(rows, qp_k, *, kvecs, star_of, e_qp, orbital_box, spher
             mom.append(m); out_e.append(out); w_e.append(float(r["m"]) * w)
             Om_e.append(np.broadcast_to(Om, (n_e, n_m))); ws_e.append(np.broadcast_to(ws, (n_e, n_m)))
             a_e.append(a_t); b_e.append(b_t)
-            n_apply += max(1, -(-(p + 1) // 2)) * n_e * n_a * n_m
+            n_apply += ((p + 1) // 2) * n_e * n_a * n_m
         if print_fn is not None:
             print_fn(f"    sigma_high_band: row q={np.round(np.asarray(r['q'], float), 4).tolist()} "
                      f"m={r['m']}: {n_e} targets x {S.shape[1] * S.shape[2]} sources")
