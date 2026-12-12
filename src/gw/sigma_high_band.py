@@ -1115,13 +1115,14 @@ def _pack_points(x, inverse, axis):
 
 
 def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-12,
-                     green_bytes=24e9, lap=lambda *a: None):
+                     green_bytes=None, lap=lambda *a: None):
     """T3 Σ^H on the executor (block comment above) from :func:`_tail_setup`'s run objects.
 
     ``coef_of(kidx) -> (n_tau, len(kidx), p+1)`` the per-node Chebyshev rows of
     the k' rows ``kidx`` (on each k's [a_k, b_k], E₀ = ``e_ref``); ``tau, alpha``
-    the planner's Laplace window (:func:`tail_laplace_rule`).  One process (the
-    faces and operands are placed from this process's arrays).  Returns the
+    the planner's Laplace window (:func:`tail_laplace_rule`).  ``green_bytes``: the
+    room the parent Greens are sized against (default: ``gpu_utils.shared_device_room``).
+    One process (the faces and operands are placed from this process's arrays).  Returns the
     ``kind = 't3'`` tail of :func:`t3_on_shell`, one output row per k parent
     (= k star: ``st['star_of']`` must be the parent index).
     """
@@ -1223,22 +1224,34 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
         S.append(Sk.reshape(X, ns, ngk))
     S = jnp.stack(S)
     lap("xi fit at the parents (every q's products) + sources", S)
-    # (5)-(6) G^l between ξ at the parents (K's Gram moments), Bloch phase
+    # (5)-(6) G^l between ξ at the parents (K's Gram moments), in parent chunks whose output
+    # takes at most 40 % of the device room; held on the device when every parent fits at once,
+    # else each chunk is moved to host RAM and one node's tile comes back per kernel call
     coef = jnp.asarray(coef_of(parents))
     p1 = int(coef.shape[-1])
-    n_chunk = max(1, min(n_par, int(float(green_bytes) // (16.0 * n_tau * X * X))))
-    G = []
+    from common.gpu_utils import shared_device_room
+    room = (shared_device_room("sigma_high_band T3 parent Greens") if green_bytes is None
+            else green_bytes)
+    room = float(room) if isinstance(room, (int, float)) else 0.0   # RoomExhausted: one parent
+    per_parent = 16.0 * n_tau * X * X
+    n_chunk = max(1, min(n_par, int(0.4 * room // per_parent)))
+    on_device = n_chunk == n_par
+    G = None if on_device else np.empty((n_tau, n_par, X, X), np.complex128)
     for c0 in range(0, n_par, n_chunk):
         sel = np.arange(c0, min(n_par, c0 + n_chunk))
-        G.append(jnp.asarray(hbr.chebyshev_moments_high(
-            k_subset_context(ctx, parents[sel]), S[sel], coef=coef[:, sel], gram=True)))
-    G = jnp.concatenate(G, axis=1)                                         # (n_tau, n_par, X, X)
+        g = jnp.asarray(hbr.chebyshev_moments_high(
+            k_subset_context(ctx, parents[sel]), S[sel], coef=coef[:, sel], gram=True))
+        if on_device:
+            G = g                                                          # (n_tau, n_par, X, X)
+        else:
+            G[:, sel] = np.asarray(g)
+        del g
     del S
     ph = jnp.asarray(point_phase(kvecs[parents], pts, grid))               # (n_par, n_ν)
-    pp = jnp.repeat(ph, ns, axis=-1)
-    G = G * (pp[:, :, None] * jnp.conj(pp)[:, None, :])[None]
+    pp = jnp.repeat(ph, ns, axis=-1)                                       # Bloch phase per (ν, σ)
     n_apply = (p1 // 2) * n_par * X
-    lap("G between xi at the parents (moments)", G)
+    lap(f"G between xi at the parents (moments; {-(-n_par // n_chunk)} chunk(s), "
+        f"{'device' if on_device else 'host'})", *([G] if on_device else []))
     # (7) W̃ at ν on the wedge rows (modes padded to one K, zero fields); (8) ψ faces at ν
     k_max = max(int(r["K"]) for r in rows)
     g_nu = jnp.stack([jnp.pad(gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None],
@@ -1270,10 +1283,11 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
     w_sh, g_sh = NamedSharding(mesh, P(None, "x", "y")), NamedSharding(mesh, GREEN_OPERAND_SPEC)
 
     @partial(jax.jit, out_shardings=(w_sh, w_sh, g_sh))
-    def node_operands(G_l, g_nu, om, tau_l, inverse):
-        # (T3-3) W̃^l on the wedge rows and the parent Green G^l, both packed to the ν carrier
+    def node_operands(G_l, pp, g_nu, om, tau_l, inverse):
+        # (T3-3) W̃^l on the wedge rows and the Bloch-phased parent Green G̃^l, packed to ν
         W = jax.vmap(lambda g, o: t3_w_tilde(g, o, tau_l[None])[0][0])(g_nu, om)
         W = _pack_points(_pack_points(W, inverse, 1), inverse, 2)
+        G_l = G_l * (pp[:, :, None] * jnp.conj(pp)[:, None, :])
         Gl = _pack_points(_pack_points(G_l.reshape(n_par, n_nu, ns, n_nu, ns), inverse, 1),
                           inverse, 3)
         return W, jnp.conj(W), Gl
@@ -1283,7 +1297,8 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
     A = np.zeros((n_par, n_a, n_tau), np.complex128)
     lap("W~ / faces / kernel setup", *prepared)
     for l in range(n_tau):
-        W, Wt, Gl = node_operands(G[l], g_nu, om, jnp.float64(tau[l]), inverse_d)
+        W, Wt, Gl = node_operands(G[l] if on_device else jnp.asarray(G[l]), pp, g_nu, om,
+                                  jnp.float64(tau[l]), inverse_d)
         out = kern(*prepared, E0, M0, e_ref_d, put(np.complex128(-1j * tau[l])), W,
                    Wt if partner else None, load, g_load, Gl)
         A[:, :, l] = -float(nk) * np.einsum("pii->pi", np.asarray(gather_to_host(out)))[:, :n_a]
@@ -1297,7 +1312,7 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
 
 def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy,
                        xi_ratio=3.0, print_fn=print, e_margin_ry=0.05, rcond=1e-12,
-                       vector_batch=16, seed=0, rel_tol=1e-10, green_bytes=24e9):
+                       vector_batch=16, seed=0, rel_tol=1e-10, green_bytes=None):
     """T3 Σ^H (§7) for every Σ-window state on every k parent: the run route.
 
     The run objects (:func:`_tail_setup`), the planner's excluded-spectrum Laplace

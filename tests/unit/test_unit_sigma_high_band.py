@@ -1119,7 +1119,8 @@ def test_t3_executor_matches_explicit_and_plain_zone_epm_si(monkeypatch):
     above the zone product rank (27 q x 4 modes x 4 bands), so T3 is exact and must
     agree with the reference to 1e-8.  Below the rank (N_ξ ~ 150) it must still equal,
     to 1e-8, the plain-array T3 (``t3_amplitudes``, no symmetry: ξ and G at all 27 k')
-    on the same points — the covariance of the parent fit, exactly.  (The retired
+    on the same points — the covariance of the parent fit, exactly (that run holds the
+    parent Greens in host RAM, chunked; the first on the device).  (The retired
     own-contraction route on this fixture: reports/X2_progress.md.)  What would make
     it fail: the G operand's Bloch phase dropped (``point_phase`` -> 1), or the field
     unfold to the other q skipped (fields zero off the wedge: the ξ at a parent no
@@ -1148,12 +1149,12 @@ def test_t3_executor_matches_explicit_and_plain_zone_epm_si(monkeypatch):
     meta = NS(n_rmu=200)
     parents = np.asarray(case.sym.kirr_fullids)
 
-    def run(n_xi_ratio=3.0):
+    def run(n_xi_ratio=3.0, green_bytes=None):
         with F.xla_reference():
             tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta, wfn=None,
                                         sym=None, band_slices=None, mesh_xy=None,
                                         xi_ratio=n_xi_ratio, print_fn=lambda *a: None,
-                                        rel_tol=1e-11)
+                                        rel_tol=1e-11, green_bytes=green_bytes)
         val, _ = X.t3_on_shell(tail, 0.0, eta=eta).on_shell(case.e_qp)
         return val[parents], tail
     scale = float(np.max(np.abs(ref)))
@@ -1165,7 +1166,9 @@ def test_t3_executor_matches_explicit_and_plain_zone_epm_si(monkeypatch):
     assert err < 1e-8
     # below the product rank: the executor (G at 14 parents, unfolded) == the plain-array T3
     # on its own points at every k' of the zone (no symmetry) — the covariance of ξ, exactly
-    got_lo, tail_lo = run(n_xi_ratio=0.75)
+    # (the parent Greens in chunks of ~3 parents through host RAM: green_bytes sizes them)
+    got_lo, tail_lo = run(n_xi_ratio=0.75, green_bytes=2.5e7)
+    assert "host" in " ".join(tail_lo["profile"])
     plain = _t3_plain_zone(case, tail_lo["pts"], tail_lo["tau"], tail_lo["alpha"],
                            tail_lo["e_ref"], eta)
     err_lo = float(np.max(np.abs(got_lo - plain))) / scale
