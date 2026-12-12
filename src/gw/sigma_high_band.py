@@ -47,6 +47,10 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from .complement_green import (flat_box_index, gather_from_box, herm_pinv_power,
+                               k_minus_q_tables, kgrid_convolution, node_coefficients,
+                               scatter_to_box, tail_laplace_rule, umklapp_phase)
+
 
 # ═══════════════════════════════════════════════════════════════════════
 #  (X1) explicit band sum — the reference every band-free number is gated on
@@ -89,57 +93,9 @@ def explicit_sigma_high(c_qhb, e_qh, model_q, E, *, eta, nk):
 # ═══════════════════════════════════════════════════════════════════════
 #  (X2)/(X3) coefficient basis, dual functions and pair sources on the FFT box
 #
-#  Box conventions (one owner for both routes, so they are the same sum):
-#    φ(r)  = Σ_G u(G) e^{iG·r}            (inverse transform, norm='forward')
-#    f̃(G) = (1/N) Σ_r f(r) e^{−iG·r}     (forward transform, norm='forward')
-#  so ρ̃_ah(G) = f̃[φ_a φ*_h e^{iG₀·r}](G) is the dimensionless pair
-#  convolution of unit-normalised coefficient vectors that V = Z†vZ with
-#  v = 8π/(Ω|q+G|²) expects (BerkeleyGW's M_nm(G)).
+#  Box conventions and the box maps: ``gw.complement_green`` (shared with the
+#  cubic screening backend).
 # ═══════════════════════════════════════════════════════════════════════
-
-def _plan(grid, sign):
-    from common.fourier_plan import LocalFourierPlan
-    return LocalFourierPlan(tuple(int(n) for n in grid), (-3, -2, -1), sign=sign,
-                            norm="forward")
-
-
-def scatter_to_box(coef, flat_idx, grid):
-    """``(…, nG)`` sphere coefficients -> ``(…, *grid)`` box function φ(r).
-
-    ``flat_idx (nG,)`` int: each sphere G's flat box index (G mod N, C order);
-    pad slots must carry zero coefficients (``.add`` keeps them harmless).
-    """
-    n = int(np.prod(grid))
-    lead = coef.shape[:-1]
-    box = jnp.zeros(lead + (n,), dtype=jnp.complex128).at[..., flat_idx].add(coef)
-    return _plan(grid, +1)(box.reshape(lead + tuple(grid)))
-
-
-def gather_from_box(f_box, flat_idx, grid, mask=None):
-    """``(…, *grid)`` f(r) -> ``(…, nG)`` f̃(G) at the sphere's flat indices."""
-    lead = f_box.shape[:-3]
-    ft = _plan(grid, -1)(f_box.astype(jnp.complex128)).reshape(lead + (-1,))
-    out = ft[..., flat_idx]
-    return out if mask is None else out * mask
-
-
-def umklapp_phase(G0, grid):
-    """``e^{iG₀·r}`` on the box, ``G0 (3,)`` int Miller (crystal) components."""
-    axes = [np.arange(int(n)) / float(n) for n in grid]
-    rr = np.meshgrid(*axes, indexing="ij")
-    arg = 2.0 * np.pi * sum(float(G0[i]) * rr[i] for i in range(3))
-    return jnp.asarray(np.exp(1j * arg))
-
-
-def _herm_pinv_power(M, power, rcond):
-    """``M^power`` on the eigen-range of Hermitian PSD ``M`` (relative cutoff ``rcond``)."""
-    from distrib_la import eigh_local
-    M = 0.5 * (M + jnp.conj(M).T)
-    w, U = eigh_local(M)
-    keep = w > rcond * jnp.max(w)
-    wp = jnp.where(keep, jnp.where(keep, w, 1.0) ** power, 0.0)
-    return (U * wp[None, :]) @ jnp.conj(U).T
-
 
 def dual_basis(Z, v, *, metric="l2", rcond=1e-12):
     """(X2)/(X3) T1 dual coefficients ``Ẑ (D, N_b)``: the fit is ``c = Ẑ† ρ̃``.
@@ -163,11 +119,11 @@ def dual_basis(Z, v, *, metric="l2", rcond=1e-12):
     V = jnp.conj(Z).T @ vZ
     V = 0.5 * (V + jnp.conj(V).T)
     if metric == "l2":
-        return Z @ _herm_pinv_power(jnp.conj(Z).T @ Z, -1.0, rcond), V
+        return Z @ herm_pinv_power(jnp.conj(Z).T @ Z, -1.0, rcond), V
     if metric == "coulomb":
-        return vZ @ _herm_pinv_power(V, -1.0, rcond), V
+        return vZ @ herm_pinv_power(V, -1.0, rcond), V
     if metric == "coulomb_orthonormal":
-        return vZ @ _herm_pinv_power(V, -0.5, rcond), V
+        return vZ @ herm_pinv_power(V, -0.5, rcond), V
     raise ValueError(f"dual_basis: metric must be l2 | coulomb | coulomb_orthonormal, got {metric!r}")
 
 
@@ -184,7 +140,7 @@ def orthonormal_basis_model(V, Wc0, Wcp, probe_omega, *, fallback_omega=2.0,
     Returns the model ``(Omega, R, W_inv)`` in the rotated basis, each ``(N, N)``.
     """
     from .minimax_screening import fit_gn_ppm_from_wc_pair
-    Vm = _herm_pinv_power(jnp.asarray(V), -0.5, rcond)
+    Vm = herm_pinv_power(jnp.asarray(V), -0.5, rcond)
     rot = lambda W: (Vm @ jnp.asarray(W) @ Vm)[None]
     n = int(Vm.shape[0])
     fit = fit_gn_ppm_from_wc_pair(rot(Wc0), rot(Wcp), complex(probe_omega),
@@ -225,28 +181,6 @@ def pair_density(phi_a, phi_h, phase, flat_idx, grid):
 #  (X4) the Laplace rule on the non-crossing tail interval
 # ═══════════════════════════════════════════════════════════════════════
 
-def tail_laplace_rule(x_min, x_max, *, rel_tol=1e-9, max_nodes=64):
-    """(X4) ``1/x ≈ Σ_j α_j e^{−τ_j x}`` on ``[x_min, x_max]`` Ry, x_min > 0.
-
-    Owner: ``minimax_screening.solve_laplace_minimax_interval`` (the χ0 rule's
-    planner).  Its target is absolute on 1/x; ``rel_tol`` is relative to
-    1/x_min, the largest value of the kernel on the interval.
-
-    Returns ``(tau, alpha, max_abs_err)``, float64 ``(n_tau,)``.
-    """
-    if not (x_max > x_min > 0.0):
-        raise ValueError(
-            f"GATE sigma_high_band_noncrossing: got x in [{x_min:.6g}, {x_max:.6g}] Ry; "
-            "want 0 < x_min < x_max (every excluded band above every evaluation "
-            "energy); fix: raise the retained band count or lower the evaluation window")
-    from .minimax_screening import solve_laplace_minimax_interval
-    rule = solve_laplace_minimax_interval(
-        float(x_min), float(x_max), target_error=float(rel_tol) / float(x_min),
-        max_nodes=int(max_nodes))
-    return (np.asarray(rule.tau, np.float64), np.asarray(rule.alpha, np.float64),
-            float(rule.max_error))
-
-
 # ═══════════════════════════════════════════════════════════════════════
 #  (X5) band-free node amplitudes for one (k, q)
 # ═══════════════════════════════════════════════════════════════════════
@@ -261,25 +195,6 @@ def node_factors(model, tau, e0, e_ref):
     Om, R, _ = model
     t = jnp.asarray(tau)[:, None, None]
     return jnp.asarray(R)[None] * jnp.exp(-t * (jnp.asarray(Om)[None] + (e0 - e_ref)))
-
-
-def node_coefficients(a, b, tau, alpha, e_ref, omega_min, x_min, *, rel_tol=1e-10):
-    """Chebyshev rows of ``e^{−τ_j(λ − e_ref)}`` on ``[a, b]``, each to its OWN tolerance.
-
-    Node j enters Σ^H weighted by α_j e^{−τ_j Ω} ≤ α_j e^{−τ_j Ω_min}; asking every
-    row for the same relative accuracy wastes degree on the long-τ nodes
-    (oracle §7 C4).  Row j is cut at the absolute tail
-    ``rel_tol / (x_min α_j e^{−τ_j Ω_min})``, i.e. ``rel_tol`` relative to the
-    kernel's largest value 1/x_min.  Returns ``(n_tau, p+1)`` zero-padded.
-    """
-    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
-    rows = []
-    for t, al in zip(np.asarray(tau), np.asarray(alpha)):
-        atol = float(rel_tol) / (float(x_min) * abs(float(al)) * np.exp(-t * float(omega_min)))
-        rows.append(exponential_chebyshev_coefficients(float(a), float(b), float(t), e_ref,
-                                                       atol=atol)[0])
-    p1 = max(len(r) for r in rows)
-    return np.stack([np.pad(r, (0, p1 - len(r))) for r in rows])
 
 
 def chebyshev_node_amplitudes(S, apply_H, a, b, coef, F, W_inv):
@@ -498,23 +413,6 @@ def evaluate_modes_on_shell(moments, Omega, w_static, a, b, E, *, eta, nk, rtol=
 #  wedge's own row — no ζ, V or pole field is unfolded.
 # ═══════════════════════════════════════════════════════════════════════
 
-def k_minus_q_tables(kvecs, q, *, tol=1e-8):
-    """``kvecs[k] − q = kvecs[kp[k]] + G0[k]``: ``kp (nk,)`` int, ``G0 (nk, 3)`` int.
-
-    ``kvecs (nk, 3)`` crystal (the loader's representatives), ``q (3,)`` crystal.
-    Refuses a k − q that is not on the list (``GATE sigma_high_band_kq``).
-    """
-    kv = np.asarray(kvecs, np.float64)
-    d = kv - np.asarray(q, np.float64)[None]
-    diff = d[:, None, :] - kv[None, :, :]
-    hit = np.all(np.abs(diff - np.rint(diff)) < tol, axis=-1)
-    if not np.all(hit.sum(axis=1) == 1):
-        raise ValueError("GATE sigma_high_band_kq: k − q is not a unique grid point "
-                         f"for q = {np.asarray(q).tolist()}")
-    kp = np.argmax(hit, axis=1)
-    return kp, np.rint(d - kv[kp]).astype(np.int64)
-
-
 def gn_model_arrays(Omega, B, valid, invalid_mode):
     """(X1) model ``(Omega, R, W_inv)`` from GN fit fields, the executor's policy.
 
@@ -551,12 +449,6 @@ def wedge_model(ppm, invalid_mode):
     return gn_model_arrays(np.asarray(ppm.Omega_q), np.asarray(ppm.B_q),
                            None if ppm.valid_mask_q is None else np.asarray(ppm.valid_mask_q),
                            invalid_mode)
-
-
-def flat_box_index(miller, grid):
-    """``(…, 3)`` signed Miller rows -> flat C-order index of ``G mod N`` on ``grid``."""
-    m = np.mod(np.asarray(miller, np.int64), np.asarray(grid, np.int64))
-    return np.ravel_multi_index(tuple(np.moveaxis(m, -1, 0)), tuple(int(n) for n in grid))
 
 
 def star_entries(kvecs, star_of, qp_k, q):
@@ -821,7 +713,7 @@ def sigma_high_band_modes_reference(*, fit, V_wedge, config, meta, wfn, sym, ban
         K = int(fit.K[iq])
         sv = np.asarray(f["sqrt_v"])
         vZ = sv[:, None] * np.asarray(f["F"])                              # v ζ̃ (D, μ_p)
-        Vp = np.asarray(_herm_pinv_power(jnp.asarray(V_host[iq]), -1.0, rcond))
+        Vp = np.asarray(herm_pinv_power(jnp.asarray(V_host[iq]), -1.0, rcond))
         g = vZ @ (Vp @ np.asarray(fit.u[iq, :, :K]))                       # (D, K)
         rows.append(dict(q=np.asarray(f["q_frac"]), m=int(m_r[iq]), K=K,
                          omega=np.asarray(fit.omega[iq, :K], np.float64),
@@ -995,39 +887,6 @@ def add_sigma_high_band(sigma_c_body, *, fit, V_wedge, config, meta, wfn, sym, b
 #  G⁰ = ⟨ξ|Q|ξ⟩ and W̃ from the static modes (w_j).
 # ═══════════════════════════════════════════════════════════════════════
 
-def t3_points(sketch, n_xi):
-    """(T3-1) points: pivoted QR of a sketch of the products, ``sketch (n_s, n_r)`` -> ``(n_xi,)`` flat box indices."""
-    import scipy.linalg as sla
-    _, _, piv = sla.qr(np.asarray(sketch), mode="economic", pivoting=True)
-    return np.sort(piv[:int(n_xi)])
-
-
-def t3_fit_xi(A_list, B_list, pts, *, rcond=1e-12):
-    """(T3-1) least-squares interpolating vectors at one k' from separable products.
-
-    The products are ``A_p(r, j) B_p(r, b)`` over pairs ``p``: ``A_p (n_r, m_A)``,
-    ``B_p (n_r, m_B)`` (e.g. e^{iG₀·r} ĝ*_j and û_aσ).  With the Hadamard Gram
-    identities (ISDF): F P† = Σ_p (A_p A_p[pts]†) ∘ (B_p B_p[pts]†),
-    P P† = Σ_p (A_p[pts] A_p[pts]†) ∘ (B_p[pts] B_p[pts]†);  Ξ = (F P†)(P P†)⁺.
-    Returns ``Ξ (n_r, n_xi)``.
-    """
-    FP, PP = None, None
-    for A, B in zip(A_list, B_list):
-        A, B = jnp.asarray(A), jnp.asarray(B)
-        Ap, Bp = A[pts], B[pts]
-        fp = (A @ jnp.conj(Ap).T) * (B @ jnp.conj(Bp).T)
-        pp = (Ap @ jnp.conj(Ap).T) * (Bp @ jnp.conj(Bp).T)
-        FP = fp if FP is None else FP + fp
-        PP = pp if PP is None else PP + pp
-    return FP @ _herm_pinv_power(PP, -1.0, rcond)
-
-
-def t3_point_phase(kfrac, pts, grid):
-    """``e^{ik·r_ν}`` at the points, ``kfrac (…, 3)`` crystal -> ``(…, n_xi)``."""
-    r = np.stack(np.unravel_index(np.asarray(pts), tuple(grid)), -1) / np.asarray(grid, float)
-    return np.exp(2j * np.pi * np.asarray(kfrac) @ r.T)
-
-
 def t3_w_tilde(g_pts, omega, tau, w_static=None):
     """(T3-3) ``W̃^l (n_tau, n_xi, n_xi)`` and the static ``W̃^st`` from one q's modes.
 
@@ -1050,17 +909,14 @@ def t3_amplitudes(G_l, G_0, W_l, W_st, psi_pts, kgrid):
     Σ_q G̃_{k−q} ∘ W̃_q is formed as IFFT(FFT G̃ · FFT W̃) over the grid axes.
     """
     kg = tuple(int(n) for n in kgrid)
-    nk = int(np.prod(kg))
     X = int(G_0.shape[-1])
     ns = X // int(W_st.shape[-1])
 
     def spin(W):                              # (…, n_xi, n_xi) -> (…, X, X): same W for every σ, σ'
         return jnp.repeat(jnp.repeat(W, ns, axis=-2), ns, axis=-1)
 
-    def conv(G, W):                           # (nk, X, X) ⊛ (nk, X, X) on the grid
-        Gf = jnp.fft.fftn(G.reshape(kg + G.shape[1:]), axes=(0, 1, 2))
-        Wf = jnp.fft.fftn(spin(W).reshape(kg + (X, X)), axes=(0, 1, 2))
-        return jnp.fft.ifftn(Gf * Wf, axes=(0, 1, 2)).reshape((nk, X, X))   # Σ_q G[k−q] W[q]
+    def conv(G, W):                           # Σ_q G̃_{k−q} ∘ W̃_q
+        return kgrid_convolution(G, spin(W), kg)
 
     psi = jnp.asarray(psi_pts)
     A = jnp.stack([jnp.einsum("kan,knm,kam->ka", jnp.conj(psi), conv(G_l[l], W_l[l]), psi)

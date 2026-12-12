@@ -667,6 +667,7 @@ def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
     import _epm_si as epm
     import jax.numpy as jnp
     from gw import sigma_high_band as X
+    from gw import complement_green as CG
     from solvers.high_band_resolvent import chebyshev_moment_sum
     L, grid, nk = run.n_retained, run.grid, run.nk
     n_r = int(np.prod(grid))
@@ -686,7 +687,7 @@ def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
             A = ph(run.G0[q, k])[:, None] * np.conj(g[q]).T
             for _ in range(n_draw):
                 sk.append((A @ rng.normal(size=A.shape[1])) * (u[k].T @ rng.normal(size=u.shape[1])))
-    pts = X.t3_points(np.stack(sk), n_xi)
+    pts = CG.product_points(np.stack(sk), n_xi)
     kf = run.kfrac
     a_k = np.array([run.E[k][L] for k in range(nk)])
     b_k = np.array([run.E[k][-1] for k in range(nk)]) + 1e-3
@@ -696,7 +697,7 @@ def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
     e_ref = float(E.max())
     Gl, G0 = [], []
     for kp in range(nk):
-        Xi = X.t3_fit_xi([ph(run.G0[q, k])[:, None] * np.conj(g[q]).T for k, q in pairs[kp]],
+        Xi = CG.fit_interpolating_vectors([ph(run.G0[q, k])[:, None] * np.conj(g[q]).T for k, q in pairs[kp]],
                          [u[k].T for k, q in pairs[kp]], pts)                   # (n_r, n_xi)
         S = np.asarray(X.gather_from_box(jnp.asarray(Xi.T).reshape((-1,) + grid),
                                          run.sph[kp].flat, grid))               # (n_xi, nG)
@@ -708,7 +709,7 @@ def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
         gl = chebyshev_moment_sum(lambda V, Hl=jnp.asarray(Hl): jnp.einsum("gh,...h->...g", Hl, V),
                                   jnp.asarray(S)[None], a_k[kp], b_k[kp], jnp.asarray(coef)[:, None],
                                   gram=True, vec_ndim=1)[:, 0]                  # (n_tau, n_xi, n_xi)
-        phk = X.t3_point_phase(kf[kp], pts, grid)
+        phk = CG.point_phase(kf[kp], pts, grid)
         if flip == "no_kphase":
             phk = np.ones_like(phk)
         pp = phk[:, None] * np.conj(phk)[None, :]
@@ -718,13 +719,13 @@ def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
     G0 = np.stack(G0)
     Wl, Wst = [], []
     for q in range(nk):
-        gq = g[q][:, pts] * X.t3_point_phase(kf[q], pts, grid)[None]
+        gq = g[q][:, pts] * CG.point_phase(kf[q], pts, grid)[None]
         if flip == "conj_g":
             gq = np.conj(gq)
         wl, wst = X.t3_w_tilde(gq, modes[q][0], tau, modes[q][2])
         Wl.append(np.asarray(wl)); Wst.append(np.asarray(wst))
     Wl = np.moveaxis(np.stack(Wl), 0, 1)
-    psi = u[:, :, pts] * X.t3_point_phase(kf, pts, grid)[:, None, :]
+    psi = u[:, :, pts] * CG.point_phase(kf, pts, grid)[:, None, :]
     A, C = X.t3_amplitudes(jnp.asarray(Gl), jnp.asarray(G0), jnp.asarray(Wl), jnp.asarray(np.stack(Wst)),
                            jnp.asarray(psi), run.kgrid)
     return X.evaluate_on_shell(np.asarray(A)[:, :, None, :], np.asarray(C)[:, :, None], tau, alpha,
