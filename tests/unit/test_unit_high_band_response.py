@@ -382,3 +382,45 @@ def test_field_blocks_are_exact_and_memory_bounded(si):
     assert _rel(np.asarray(rb), ref) < 1e-13
     assert rq0["field_block"] == ib["field_block"]
     assert len(ctx["_chi_exec"]) == n_exec            # q = 0 reuses q = 1's kernel
+
+
+def test_mesh_paths_match_single_device(si):
+    """k'-row sharding over a 2x2 mesh (27 k padded to 28) = the single-device kernels.
+
+    Fails if: a row's H operands do not travel with it (wrong H on a shard), padded
+    rows contribute (non-zero sources or operands), the χ_H density is not summed over
+    devices or summed twice, the coefficient rows are mis-sharded, or the moments
+    output axis is assembled out of k order."""
+    from jax.sharding import Mesh
+    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
+    if len(jax.devices()) < 4:
+        pytest.skip("needs 4 devices (tests/conftest.py emulates 4 CPU devices)")
+    ctx, hbr = si["ctx"], si["hbr"]
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    nk, ngk = ctx["nk"], ctx["ngkmax"]
+    rng = np.random.default_rng(5)
+    S = (rng.normal(size=(nk, 3, 1, ngk)) + 1j * rng.normal(size=(nk, 3, 1, ngk)))
+    S = S * np.asarray(ctx["arr"]["mask"])[:, None, None, :]
+    a, b = np.asarray(ctx["arr"]["a"]), np.asarray(ctx["arr"]["b"])
+    cs = [exponential_chebyshev_coefficients(a[k], b[k], 0.7, a[k], rtol=1e-12)[0]
+          for k in range(nk)]
+    p1 = max(len(c) for c in cs)
+    coef = np.stack([np.pad(c, (0, p1 - len(c))) for c in cs])[None]   # (1, nk, p1)
+    G1 = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True))
+    G4 = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True, mesh=mesh))
+    em = _rel(G4, G1)
+    phi, nq = _fields(si, 1, r=3, seed=8)
+    errs = []
+    for z, backend in ((0.0, "cg"), (2j, "cg"), (2j, "chebyshev")):
+        r1, i1 = hbr.apply_chi_high(ctx, 1, z, phi, backend=backend, tol=1e-10,
+                                    return_info=True)
+        r4, i4 = hbr.apply_chi_high(ctx, 1, z, phi, backend=backend, tol=1e-10,
+                                    return_info=True, mesh=mesh)
+        errs.append(_rel(np.asarray(r4), np.asarray(r1)))
+        if backend == "cg":
+            assert int(i4["solver"][0]["iterations"]) == int(
+                np.max(i1["solver"][0]["iterations"]))
+            assert int(i4["solver"][0]["converged"]) == 1
+    print(f"V1 mesh 2x2 vs 1 device: moments {em:.1e}; chi_H {', '.join(f'{e:.1e}' for e in errs)}")
+    assert em < 1e-12
+    assert max(errs) < 1e-12

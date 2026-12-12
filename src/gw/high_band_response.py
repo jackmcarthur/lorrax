@@ -409,10 +409,8 @@ def project_high(ctx, ik, X):
     return _project(X[None], ctx["arr"]["psi_L"][ik:ik + 1])[0]
 
 
-@functools.partial(jax.jit, static_argnames=(
-    "sphere_tx", "vector_batch", "gram", "n_moments", "consume"))
-def _moments_high_jit(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx,
-                      vector_batch, gram, n_moments, consume):
+def _moments_high_core(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx,
+                       vector_batch, gram, n_moments, consume):
     S = _project(S, psi_L)
 
     def apply_lift(X):
@@ -424,8 +422,12 @@ def _moments_high_jit(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, spher
                              consume=consume, init=init)
 
 
+_moments_high_jit = jax.jit(_moments_high_core, static_argnames=(
+    "sphere_tx", "vector_batch", "gram", "n_moments", "consume"))
+
+
 def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
-                           consume=None, init=None):
+                           consume=None, init=None, mesh=None):
     """Streamed Chebyshev moments of the lifted H on Q-projected sources, all k at once.
 
     ``μ_ℓ = (QS)^† T_ℓ(Ĥ_k) (QS)`` with ``Ĥ_k = (H_lift,k − c_k)/s_k`` on the
@@ -450,9 +452,24 @@ def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
         (mode, energy).  ``f(λ)`` must be expanded on ``[a_k, b_k]``.
     gram : diagonal ``(nk, n_src)`` or Gram ``(nk, n_src, n_src)`` moments.
 
+    mesh : ``jax.sharding.Mesh`` or None — multi-device: the k axis is
+        sharded over ALL mesh devices (rows padded to a multiple of the device
+        count with zero sources, which cost applies but contribute zero); per-k
+        H operands are sharded with it, ``V_scf`` and the nonlocal coupling
+        replicated.  Every k is independent: no collective inside the
+        recurrence.  Supports ``coef=`` or the stacked moments (no
+        ``consume``).  Returns a global array sharded on the k axis
+        (axis 1 with ``coef``, else axis 1 of the stacked ``(n, nk, …)``).
+        ``S`` / ``coef`` are process-local full arrays (every process holds
+        them) or global arrays already sharded on this mesh.  None (default):
+        the single-device kernel, bit-identical to the pre-mesh code.
+
     ``μ_0 = (QS)^†(QS)`` is the ``⟨s|Q|s⟩`` of the static-limit complement.
     """
     arr = ctx["arr"]
+    if mesh is not None and mesh.devices.size > 1:
+        return _moments_high_mesh(ctx, S, coef=coef, n_moments=n_moments, gram=gram,
+                                  consume=consume, mesh=mesh)
     S = jnp.asarray(S, jnp.complex128)
     if coef is not None:
         coef = jnp.asarray(coef)
@@ -615,11 +632,11 @@ def _tpa(T, kbar2):
     return num / (num + 16.0 * x ** 4)
 
 
-@functools.partial(jax.jit, static_argnames=(
-    "sphere_tx", "rho_tx", "grid", "vector_batch", "backend", "z", "tol", "maxiter",
-    "prefactor"))
-def _chi_jit(phi, coef, a, b, ops, hargs, psi_L, e_L, lam_star, *, sphere_tx, rho_tx,
-             grid, vector_batch, backend, z, tol, maxiter, prefactor):
+def _chi_core(phi, coef, a, b, ops, hargs, psi_L, e_L, lam_star, *, sphere_tx, rho_tx,
+              grid, vector_batch, backend, z, tol, maxiter, prefactor, reduce_axes=None):
+    """χ_H block on the rows (target k') present; ``reduce_axes``: the mesh axes
+    the rows are sharded over (inside ``shard_map``) — the density is summed over
+    them (one ordered psum) and the solver report reduced to replicated scalars."""
     kw = dict(sphere_tx=sphere_tx, rho_tx=rho_tx, grid=grid)
     S = _source_core(phi, ops["u_src"], ops["G0t"], ops["rho_G"], ops["rho_mask_q"],
                      ops["hsph"], psi_L, **kw)
@@ -650,7 +667,22 @@ def _chi_jit(phi, coef, a, b, ops, hargs, psi_L, e_L, lam_star, *, sphere_tx, rh
             info = {k: jnp.stack([im[k], ip[k]]) for k in im}
     rho = _density_core(X, ops["u_src"], ops["G0t"], ops["rho_G"], ops["rho_mask_q"],
                         ops["hsph"], psi_L, **kw)
-    return prefactor * rho, info
+    if reduce_axes is None:
+        return prefactor * rho, info
+    import lxkit
+    rho = lxkit.ordered_psum(prefactor * rho, reduce_axes)
+    if info:
+        info = dict(
+            iterations=lax.pmax(jnp.max(info["iterations"]), reduce_axes),
+            relative_residual=lax.pmax(jnp.max(info["relative_residual"]), reduce_axes),
+            residual=lax.pmax(jnp.max(info["residual"]), reduce_axes),
+            converged=lax.pmin(jnp.min(info["converged"].astype(jnp.int32)), reduce_axes))
+    return rho, info
+
+
+_chi_jit = jax.jit(_chi_core, static_argnames=(
+    "sphere_tx", "rho_tx", "grid", "vector_batch", "backend", "z", "tol", "maxiter",
+    "prefactor"))
 
 
 def plan_chi_chebyshev(ctx, iq, z, *, rtol=1e-10, degree_limit=5000):
@@ -670,28 +702,203 @@ def plan_chi_chebyshev(ctx, iq, z, *, rtol=1e-10, degree_limit=5000):
     return coef, tail, int(coef.shape[-1] - 1)
 
 
+# ═══════════════════════════════════════════════════════════════════════
+#  Multi-device paths: the target-k axis sharded over every mesh device
+# ═══════════════════════════════════════════════════════════════════════
+#
+# Both kernels act row by row on a stack of target k' (moments: the sources'
+# own k'; χ_H: k' = k + q).  The mesh paths shard that row axis over ALL mesh
+# devices (flattened ('x', 'y')), padding it to a multiple of the device count;
+# each row's H operands (T, G, Z, mask, Ψ_L, E_L, λ*, a, b) travel with it,
+# V_scf and the nonlocal coupling are replicated.  The recurrence / Krylov
+# loops are row-local: no collective inside.  χ_H closes with ONE ordered psum
+# of the (D, fb) density per field block (+ pmax/pmin of four solver
+# scalars).  The single-device kernels are untouched.
+
+_ROW_KEYS = ("T", "Gx", "Gy", "Gz", "Z", "mask", "psi_L", "e_L", "lam_star", "a", "b")
+
+
+def _mesh_axes(mesh):
+    return tuple(mesh.axis_names), int(mesh.devices.size)
+
+
+def _mesh_put(x, mesh, spec):
+    """A global array on ``mesh`` with ``spec`` from a process-local full array."""
+    from jax.sharding import NamedSharding
+    sh = NamedSharding(mesh, spec)
+    if isinstance(x, jax.Array) and x.sharding == sh:
+        return x
+    xh = np.asarray(x)
+    return jax.make_array_from_callback(xh.shape, sh, lambda idx: xh[idx])
+
+
+def _pad_axis(x, n, axis=0, zero=False):
+    """Pad ``axis`` to length ``n`` with zeros or copies of entry 0 (valid operands)."""
+    x = np.asarray(x)
+    m = x.shape[axis]
+    if m == n:
+        return x
+    if zero:
+        shape = list(x.shape)
+        shape[axis] = n - m
+        pad = np.zeros(shape, x.dtype)
+    else:
+        pad = np.repeat(np.take(x, [0], axis=axis), n - m, axis=axis)
+    return np.concatenate([x, pad], axis=axis)
+
+
+def _mesh_operands(ctx, mesh):
+    """``(nk_pad, rows, rep)``: per-k operands row-sharded, V_scf / coupling replicated."""
+    from jax.sharding import PartitionSpec as P
+    cache = ctx.setdefault("_mesh_ops", {})
+    if mesh in cache:
+        return cache[mesh]
+    axes, nd = _mesh_axes(mesh)
+    nkp = -(-ctx["nk"] // nd) * nd
+    arr = ctx["arr"]
+    rows = {k: _mesh_put(_pad_axis(arr[k], nkp), mesh, P(axes)) for k in _ROW_KEYS}
+    rep = dict(V_scf=_mesh_put(arr["V_scf"], mesh, P()),
+               vnl_E=jax.tree_util.tree_map(lambda v: _mesh_put(v, mesh, P()),
+                                            arr["vnl_E"]))
+    cache[mesh] = (nkp, rows, rep)
+    return cache[mesh]
+
+
+def _mesh_hargs(rows, rep):
+    return (rows["T"], rows["Gx"], rows["Gy"], rows["Gz"], rows["Z"], rows["mask"],
+            rep["V_scf"], rep["vnl_E"])
+
+
+def _mesh_specs(mesh, e_treedef):
+    from jax.sharding import PartitionSpec as P
+    axes, _ = _mesh_axes(mesh)
+    K, R = P(axes), P()
+    E = jax.tree_util.tree_unflatten(e_treedef, [R] * e_treedef.num_leaves)
+    return axes, K, R, (K, K, K, K, K, K, R, E)
+
+
+@functools.lru_cache(maxsize=None)
+def _moments_mesh_fn(mesh, sphere_tx, vector_batch, gram, n_moments, coef_mode, e_treedef):
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    axes, K, R, hspec = _mesh_specs(mesh, e_treedef)
+    coef_spec = P(None, axes) if coef_mode == "rows" else R
+
+    def body(S, coef, hargs, psi_L, e_L, lam_star, a, b):
+        return _moments_high_core(S, coef if coef_mode else None, None, hargs, psi_L, e_L,
+                                  lam_star, a, b, sphere_tx=sphere_tx,
+                                  vector_batch=vector_batch, gram=gram,
+                                  n_moments=n_moments, consume=None)
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(K, coef_spec, hspec, K, K, K, K, K),
+                             out_specs=P(None, axes), check_vma=False))
+
+
+def _moments_high_mesh(ctx, S, *, coef, n_moments, gram, consume, mesh):
+    from jax.sharding import PartitionSpec as P
+    if consume is not None:
+        raise ValueError("chebyshev_moments_high(mesh=...): pass coef= (or neither, for "
+                         "the stacked moments); a consume hook is not sharded")
+    axes, _ = _mesh_axes(mesh)
+    nk = ctx["nk"]
+    nkp, rows, rep = _mesh_operands(ctx, mesh)
+    S_g = _mesh_put(_pad_axis(np.asarray(S, np.complex128), nkp, zero=True), mesh, P(axes))
+    if coef is not None:
+        c = np.asarray(coef)
+        n_moments = int(c.shape[-1])
+        if c.ndim >= 3 and c.shape[1] == nk:
+            mode = "rows"
+            coef_g = _mesh_put(_pad_axis(c, nkp, axis=1, zero=True), mesh, P(None, axes))
+        elif c.ndim == 2:
+            mode = "shared"
+            coef_g = _mesh_put(c, mesh, P())
+        else:
+            raise ValueError(f"coef of shape {c.shape}: want (n_acc, p+1) or (n_acc, nk={nk}, "
+                             "…, p+1) on the mesh path")
+    elif n_moments is None:
+        raise ValueError("give n_moments or coef")
+    else:
+        mode = None
+        coef_g = _mesh_put(np.zeros((1,)), mesh, P())
+    fn = _moments_mesh_fn(mesh, ctx["sphere_tx"], ctx["vector_batch"], bool(gram),
+                          int(n_moments), mode, jax.tree_util.tree_structure(rep["vnl_E"]))
+    out = fn(S_g, coef_g, _mesh_hargs(rows, rep), rows["psi_L"], rows["e_L"],
+             rows["lam_star"], rows["a"], rows["b"])
+    return out if nkp == nk else out[:, :nk]
+
+
+@functools.lru_cache(maxsize=None)
+def _chi_mesh_fn(mesh, sphere_tx, rho_tx, grid, vector_batch, backend, z, tol, maxiter,
+                 prefactor, e_treedef):
+    from jax import shard_map
+    axes, K, R, hspec = _mesh_specs(mesh, e_treedef)
+    ops_spec = dict(u_src=K, e_src=K, kbar2=K, G0t=K, rho_G=R, rho_mask_q=R,
+                    hsph=(K, K, K, K))
+    coef_spec = K if backend == "chebyshev" else R
+
+    def body(phi, coef, a, b, ops, hargs, psi_L, e_L, lam_star):
+        return _chi_core(phi, coef, a, b, ops, hargs, psi_L, e_L, lam_star,
+                         sphere_tx=sphere_tx, rho_tx=rho_tx, grid=grid,
+                         vector_batch=vector_batch, backend=backend, z=z, tol=tol,
+                         maxiter=maxiter, prefactor=prefactor, reduce_axes=axes)
+    return jax.jit(shard_map(body, mesh=mesh,
+                             in_specs=(R, coef_spec, K, K, ops_spec, hspec, K, K, K),
+                             out_specs=(R, R), check_vma=False))
+
+
+def _chi_mesh_args(ctx, iq, coef, mesh):
+    """Row-sharded χ_H operands for wedge q ``iq`` (the last q is cached: u_src is big)."""
+    from jax.sharding import PartitionSpec as P
+    axes, _ = _mesh_axes(mesh)
+    nkp, rows, rep = _mesh_operands(ctx, mesh)
+    cache = ctx.setdefault("_mesh_q", {})
+    if (mesh, iq) not in cache:
+        o = _q_operands(ctx, iq)
+        K = P(axes)
+        ops = dict(u_src=_mesh_put(_pad_axis(o["u_src"], nkp, zero=True), mesh, K),
+                   e_src=_mesh_put(_pad_axis(o["e_src"], nkp, zero=True), mesh, K),
+                   kbar2=_mesh_put(_pad_axis(o["kbar2"], nkp), mesh, K),
+                   G0t=_mesh_put(_pad_axis(o["G0t"], nkp, zero=True), mesh, K),
+                   rho_G=_mesh_put(o["rho_G"], mesh, P()),
+                   rho_mask_q=_mesh_put(o["rho_mask_q"], mesh, P()),
+                   hsph=(rows["Gx"], rows["Gy"], rows["Gz"], rows["mask"]))
+        cache.clear()
+        cache[(mesh, iq)] = ops
+    ops = cache[(mesh, iq)]
+    c = np.asarray(coef)
+    coef_g = (_mesh_put(_pad_axis(c, nkp, zero=True), mesh, P(axes)) if c.ndim == 3
+              and c.shape[0] == ctx["nk"] and c.shape[-1] > 1 else _mesh_put(c, mesh, P()))
+    return (None, coef_g, rows["a"], rows["b"], ops, _mesh_hargs(rows, rep), rows["psi_L"],
+            rows["e_L"], rows["lam_star"])
+
+
 _SOLVER_VECTORS = {("chebyshev", False): 5, ("chebyshev", True): 5, ("cg", False): 7,
                    ("cg", True): 11, ("bicgstab", False): 7, ("bicgstab", True): 12}
 
 
-def _device_budget(memory_budget):
-    """Bytes a χ_H block may use: ``memory_budget`` or 80 % of the device's free pool.
+def _device_budget(memory_budget, mesh=None):
+    """Bytes a χ_H block may use per device: ``memory_budget`` or 80 % of the
+    smallest free pool among the (local) devices used.
 
     None when the backend reports no memory statistics (CPU): no blocking."""
     if memory_budget is not None:
         return float(memory_budget)
-    try:
-        st = jax.local_devices()[0].memory_stats()
-    except Exception:                                     # noqa: BLE001
-        st = None
-    if not st or "bytes_limit" not in st:
-        return None
-    return 0.8 * float(st["bytes_limit"] - st.get("bytes_in_use", 0))
+    devs = ([d for d in mesh.devices.flat if d.process_index == jax.process_index()]
+            if mesh is not None else jax.local_devices()[:1])
+    free = []
+    for d in devs:
+        try:
+            st = d.memory_stats()
+        except Exception:                                 # noqa: BLE001
+            st = None
+        if not st or "bytes_limit" not in st:
+            return None
+        free.append(float(st["bytes_limit"] - st.get("bytes_in_use", 0)))
+    return 0.8 * min(free) if free else None
 
 
-def _guess_field_block(ctx, backend, z, budget):
+def _guess_field_block(ctx, backend, z, budget, rows=None):
     """First guess of fields per block from a per-field byte model (verified by XLA)."""
-    nsrc = ctx["nk"] * ctx["n_occ"]
+    nsrc = (ctx["nk"] if rows is None else rows) * ctx["n_occ"]
     nv = _SOLVER_VECTORS[(backend, z != 0)]
     per_field = 16.0 * nsrc * ctx["ns"] * (nv * ctx["ngkmax"] + 3 * ctx["N"])
     return max(1, int(budget // per_field))
@@ -705,17 +912,27 @@ def _compiled_need(compiled):
         return None
 
 
-def _chi_executable(ctx, args, *, backend, z, tol, maxiter, fb, vb, prefactor):
-    """AOT-compiled ``_chi_jit`` for a (D, fb) field block, cached on the context."""
+def _chi_executable(ctx, args, *, backend, z, tol, maxiter, fb, vb, prefactor, mesh=None):
+    """AOT-compiled χ_H kernel for a (D, fb) field block, cached on the context
+    (``_chi_jit``, or the row-sharded ``shard_map`` kernel on ``mesh``)."""
     cache = ctx.setdefault("_chi_exec", {})
-    key = (backend, z, tol, maxiter, fb, vb, tuple(args[1].shape))
+    key = (backend, z, tol, maxiter, fb, vb, tuple(args[1].shape), mesh)
     if key not in cache:
         t0 = time.perf_counter()
-        spec = jax.ShapeDtypeStruct((ctx["D"], fb), jnp.complex128)
-        compiled = _chi_jit.lower(
-            spec, *args[1:], sphere_tx=ctx["sphere_tx"], rho_tx=ctx["rho_tx"],
-            grid=ctx["grid"], vector_batch=vb, backend=backend, z=z, tol=tol,
-            maxiter=maxiter, prefactor=prefactor).compile()
+        if mesh is None:
+            spec = jax.ShapeDtypeStruct((ctx["D"], fb), jnp.complex128)
+            compiled = _chi_jit.lower(
+                spec, *args[1:], sphere_tx=ctx["sphere_tx"], rho_tx=ctx["rho_tx"],
+                grid=ctx["grid"], vector_batch=vb, backend=backend, z=z, tol=tol,
+                maxiter=maxiter, prefactor=prefactor).compile()
+        else:
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            spec = jax.ShapeDtypeStruct((ctx["D"], fb), jnp.complex128,
+                                        sharding=NamedSharding(mesh, P()))
+            fn = _chi_mesh_fn(mesh, ctx["sphere_tx"], ctx["rho_tx"], ctx["grid"], vb,
+                              backend, z, tol, maxiter, prefactor,
+                              jax.tree_util.tree_structure(args[5][7]))
+            compiled = fn.lower(spec, *args[1:]).compile()
         cache[key] = (compiled, _compiled_need(compiled), time.perf_counter() - t0)
     return cache[key]
 
@@ -732,7 +949,7 @@ def _call_block(r, fb):
 
 
 def _chi_plan(ctx, args, r, *, backend, z, tol, maxiter, field_block, memory_budget,
-              prefactor):
+              prefactor, mesh=None):
     """(field block, executable) whose compiled footprint fits the device budget.
 
     The block CAP is chosen once per (backend, z, tol) from XLA's own memory
@@ -742,25 +959,25 @@ def _chi_plan(ctx, args, r, *, backend, z, tol, maxiter, field_block, memory_bud
     (:func:`_call_block`).  Shrinks the field block, then the H-apply vector
     chunk (``vector_batch``), until the kernel fits; refuses when one field
     with one vector per k does not."""
-    budget = _device_budget(memory_budget)
+    budget = _device_budget(memory_budget, mesh)
+    xkw = dict(backend=backend, z=z, tol=tol, maxiter=maxiter, prefactor=prefactor,
+               mesh=mesh)
     if budget is None and not field_block:                  # no memory statistics (CPU)
-        compiled, need, _ = _chi_executable(ctx, args, backend=backend, z=z, tol=tol,
-                                            maxiter=maxiter, fb=r, vb=ctx["vector_batch"],
-                                            prefactor=prefactor)
+        compiled, need, _ = _chi_executable(ctx, args, fb=r, vb=ctx["vector_batch"], **xkw)
         return r, ctx["vector_batch"], compiled, need
+    rows = None if mesh is None else _mesh_operands(ctx, mesh)[0] // _mesh_axes(mesh)[1]
     plans = ctx.setdefault("_chi_plans", {})
     pkey = (backend, z, tol, maxiter, field_block, None if budget is None else
-            round(budget / 2 ** 30), tuple(args[1].shape))
+            round(budget / 2 ** 30), tuple(args[1].shape), mesh)
     if pkey in plans:
         fb, vb = plans[pkey]
     else:
         vb = ctx["vector_batch"]
-        fb = int(field_block) if field_block else _guess_field_block(ctx, backend, z, budget)
+        fb = (int(field_block) if field_block
+              else _guess_field_block(ctx, backend, z, budget, rows))
         for _ in range(12):
             # test the cap itself: every later call's block is <= fb
-            compiled, need, tc = _chi_executable(ctx, args, backend=backend, z=z, tol=tol,
-                                                 maxiter=maxiter, fb=fb, vb=vb,
-                                                 prefactor=prefactor)
+            compiled, need, tc = _chi_executable(ctx, args, fb=fb, vb=vb, **xkw)
             if budget is None or need is None or need <= budget:
                 break
             if fb > 1:
@@ -782,13 +999,12 @@ def _chi_plan(ctx, args, r, *, backend, z, tol, maxiter, field_block, memory_bud
                  f"compile {tc:.1f} s")
         plans[pkey] = (fb, vb)
     fb_c = _call_block(r, fb)
-    compiled, need, _ = _chi_executable(ctx, args, backend=backend, z=z, tol=tol,
-                                        maxiter=maxiter, fb=fb_c, vb=vb, prefactor=prefactor)
+    compiled, need, _ = _chi_executable(ctx, args, fb=fb_c, vb=vb, **xkw)
     return fb_c, vb, compiled, need
 
 
 def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1000,
-                   field_block=None, memory_budget=None, return_info=False):
+                   field_block=None, memory_budget=None, return_info=False, mesh=None):
     """χ_H(q, z) φ — the excluded-space density response applied to fields.
 
     Equation (χ_H) of the module docstring, LORRAX G-space convention
@@ -824,6 +1040,15 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
     memory_budget : float or None — bytes the kernel may use (default: 80 %
         of the device's free pool).
     return_info : also return the solver/plan report.
+    mesh : ``jax.sharding.Mesh`` or None — multi-device: the target-k rows of
+        every block are sharded over all mesh devices (padded to a multiple of
+        the device count), the density is summed with one ordered psum per
+        field block, the field block is planned per device, and ``info['solver']``
+        holds replicated scalars (max iterations / residuals, all-converged)
+        instead of per-column arrays.  ``rho`` is a replicated global array.
+        The context is still built whole on every process (``u_occ_r`` and the
+        per-k operands are re-sharded from it).  None: the single-device
+        kernel, unchanged.
 
     Returns
     -------
@@ -837,7 +1062,6 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
         raise ValueError(f"backend must be chebyshev|cg|bicgstab, got {backend!r}")
     z = complex(z)
     arr = ctx["arr"]
-    ops = _q_operands(ctx, iq)
     info = dict(backend=backend, z=z)
     if backend == "chebyshev":
         coef, tail, degree = plan_chi_chebyshev(ctx, iq, z, rtol=tol)
@@ -847,22 +1071,33 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
         coef_j = jnp.zeros((1, 1, 1))
     pref = -float(ctx["n_deg"]) / float(ctx["nk"])
     r = phi.shape[1]
-    args = (phi, coef_j, arr["a"], arr["b"], ops, _h_args(arr), arr["psi_L"], arr["e_L"],
-            arr["lam_star"])
+    multi = mesh is not None and mesh.devices.size > 1
+    if multi:
+        args = (phi,) + _chi_mesh_args(ctx, iq, coef_j, mesh)[1:]
+    else:
+        mesh = None
+        ops = _q_operands(ctx, iq)
+        args = (phi, coef_j, arr["a"], arr["b"], ops, _h_args(arr), arr["psi_L"],
+                arr["e_L"], arr["lam_star"])
     t0 = time.perf_counter()
     fb, vb, compiled, need = _chi_plan(ctx, args, r, backend=backend, z=z, tol=float(tol),
                                        maxiter=int(maxiter), field_block=field_block,
-                                       memory_budget=memory_budget, prefactor=pref)
+                                       memory_budget=memory_budget, prefactor=pref,
+                                       mesh=mesh)
     info.update(field_block=fb, vector_batch=vb, kernel_bytes=need)
     pad = (-r) % fb
     phi_p = jnp.pad(phi, ((0, 0), (0, pad))) if pad else phi
     outs, sinfo = [], []
     t0 = time.perf_counter()
     for s in range(0, r + pad, fb):
-        rho, si = compiled(phi_p[:, s:s + fb], *args[1:])
+        blk = phi_p[:, s:s + fb]
+        if multi:
+            from jax.sharding import PartitionSpec as P
+            blk = _mesh_put(blk, mesh, P())
+        rho, si = compiled(blk, *args[1:])
         outs.append(rho)
         n_valid = min(fb, r - s)
-        if n_valid < fb and si:
+        if n_valid < fb and si and not multi:
             si = jax.tree_util.tree_map(lambda v: v[..., :n_valid], si)
         sinfo.append(si)
     rho = jnp.concatenate(outs, axis=1) if len(outs) > 1 else outs[0]
