@@ -1744,7 +1744,7 @@ _DEFAULTS = {
     #        product-ISDF sources, separable kernel, k-grid convolution,
     #        two-block Galerkin closure); approximate to the ISDF fit.
     #   high_band_xi_per_mu: interpolation points of the compressed backend
-    #        per ISDF centroid (N_xi = ratio x N_mu).
+    #        per field (N_xi = ratio x min(N_mu, D_q), the rank bound of F).
     #   sigma_high_band: "off" (DEFAULT) | "zeta" | "planewave" -- add the
     #        Sigma_c intermediate-state tail over the same excluded bands
     #        (zeta: Coulomb-metric fit on the ISDF basis; planewave: the

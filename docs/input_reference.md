@@ -129,7 +129,7 @@ the QE-schema receipt and the occupied two-component DFT states
 | `high_band_outer_max_iter` | int | `200` | Cap on the Krylov blocks of the `screening_high_band` Galerkin closure (each block = one batch of field applications); reaching it unconverged refuses (`GATE high_band_outer_cap`). |
 | `high_band_inner_max_iter` | int | `2000` | Cap on the inner Krylov iterations of the `sternheimer` backend; an inner solve whose true relative residual exceeds `high_band_tol` at the cap refuses (`GATE high_band_inner_unconverged`). |
 | `high_band_max_degree` | int | `5000` | Cap on the Chebyshev degree of the `chebyshev` screening backend; a planned degree above it refuses (`GATE high_band_max_degree`). At most 5000, the planner limit of `gw.high_band_response.apply_chi_high`. |
-| `high_band_xi_per_mu` | float | `4.0` | Interpolation points of the `screening_high_band = compressed` backend per ISDF centroid (N_ξ = ratio·N_μ, one point set per Galerkin pass); > 0. |
+| `high_band_xi_per_mu` | float | `4.0` | Interpolation points of the `screening_high_band = compressed` backend per field (N_ξ = ratio·min(N_μ, D_q), the rank bound of v^½Z; one point set per Galerkin pass); > 0. |
 | `high_band_qe_save` | str | `""` | The QE `.save` directory whose SCF density built the WFN's Hamiltonian; `screening_high_band` builds V_scf from it and applies that H (`GATE high_band_qe_save` when unset). Deck-relative. |
 | `high_band_pseudo_dir` | str | `""` | Pseudopotentials of `high_band_qe_save` (empty: the `.save` itself). |
 | `minimax_target_error` | float | `1e-6` | Target error of the χ0 time/frequency quadrature. MPA applies it to the static, imaginary-axis and damped-line samples. |

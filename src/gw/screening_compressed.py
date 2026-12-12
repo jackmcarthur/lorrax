@@ -621,6 +621,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         y_train.append(s[:, None] * Q * nrm[None, :])          # v^1/2 Fp
         y_con.append(s[:, None] * Q)                           # v^1/2 Q_F
     st["ranks_F"] = [int(Q.shape[1]) for Q in Qf]
+    if all(int(Q.shape[1]) == int(Q.shape[0]) for Q in Qf):
+        two_blocks = False            # span F = the whole density sphere: j = 1 is exact
 
     def tick(name, t0):
         st["times"][name] = st["times"].get(name, 0.0) + time.perf_counter() - t0
@@ -730,14 +732,15 @@ def prepare_state(ctx, fields, config):
 
     The frequencies are the imaginary-axis screening requests of the deck
     (``gw.screening.screening_requests_for``: 0, and i omega_p for GN-PPM);
-    N_xi = ``high_band_xi_per_mu`` x the fields' column count (N_mu).
+    N_xi = ``high_band_xi_per_mu`` x min(N_mu, max D_q) (the rank bound of the fields).
     """
     from .screening import screening_requests_for
     us = sorted({float(abs(r.omega_ry.imag)) for r in screening_requests_for(config.compute_mode, config)
                  if r.omega_ry.real == 0.0})
     if ctx.get("vector_batch") is None:
         ctx["vector_batch"] = VECTOR_BATCH
-    n_mu = int(fields[0]["F"].shape[1])
+    # The products are psi_v x (range of F): rank F <= min(N_mu, D_q) fields per q.
+    n_mu = min(int(fields[0]["F"].shape[1]), max(int(f["F"].shape[0]) for f in fields))
     ratio = float(config.screening.high_band_xi_per_mu)
     grid_n = int(np.prod(ctx["grid"]))
     n_xi = min(int(round(ratio * n_mu)), grid_n)
