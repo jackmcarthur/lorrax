@@ -1401,20 +1401,18 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
         nloc = nk // nd
         c = max(1, min(nloc, int(float(green_bytes) // (16.0 * len(tau) * X * X))))
         contract = scm._rows_fn(_t3_contract_body, mesh, ("C1", "C1", "R"), "C2")
-        coef_g = put(np.asarray(coef), "C1")
         A_t = np.zeros((len(tau), nrows, nk, n_a), np.complex128)
         for j0 in range(0, nloc, c):
             j1 = min(nloc, j0 + c)
             sub = ctx if c == nloc else _t3_row_chunk_context(ctx, mesh, j0, j1)
             one = c == nloc
-            G = hbr.chebyshev_moments_high(
+            kt = (np.arange(nd)[:, None] * nloc + np.arange(j0, j1)[None, :]).ravel()
+            G = hbr.chebyshev_moments_high(                   # coef: host rows (K's contract)
                 sub, S if one else _t3_row_chunk(S, mesh, j0, j1, "K"),
-                coef=coef_g if one else _t3_row_chunk(coef_g, mesh, j0, j1, "C1"),
-                gram=True, mesh=mesh, source_axes=())
+                coef=np.asarray(coef)[:, kt], gram=True, mesh=mesh, source_axes=())
             A_c = scm._host(contract(G, chi_t if one else _t3_row_chunk(chi_t, mesh, j0, j1, "C1"),
                                      Wall))
             del G
-            kt = (np.arange(nd)[:, None] * nloc + np.arange(j0, j1)[None, :]).ravel()
             A_t[:, :, kt, :] = A_c                           # sub row d c + i = k' d nloc + j0 + i
         A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)
         for e, (ir, k, kt, g0) in enumerate(entries):
