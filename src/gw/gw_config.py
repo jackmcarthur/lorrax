@@ -2033,6 +2033,11 @@ _DEFAULTS = {
     # +/-0.5 eV central-difference Z, the C(omega) eqp receipt, the grid
     # sweep checkpoint and the DFT-basis Sigma_c(E_DFT) of an SC run.
     "sigma_omega_grid_debug": False,
+    # Screening route override (debug / parity testing): ``auto`` lets the
+    # memory planner choose resident vs host-staged
+    # (gw.screening.screening_host_staging_plan_for_run); ``force`` takes the
+    # host-staged 1-q route on any device, ``resident`` the resident route.
+    "screening_host_staging": "auto",
     # QP wavefunction file dump.  Default True: end-of-run write of
     # ``WFN_qp.h5`` (BGW format, ψ rotated by the final U, energies
     # replaced by E_QP).  Fires for both one-shot and SC; set False to
@@ -3206,6 +3211,7 @@ def _input_storage(
         sigma_freq_debug_file=str(params["sigma_freq_debug_file"]),
         sigma_lorentz_debug_output=bool(params["sigma_lorentz_debug_output"]),
         sigma_omega_grid_debug=bool(params["sigma_omega_grid_debug"]),
+        screening_host_staging=_screening_host_staging(params["screening_host_staging"]),
         write_wfn_h5=bool(params["write_wfn_h5"]),
         write_w=bool(params["write_w"]),
         diagnostics=diag,
@@ -5121,6 +5127,14 @@ class BackendConfig:
         return f"backend: linalg={self.linalg} ({self.linalg_provenance})"
 
 
+def _screening_host_staging(value) -> str:
+    v = str(value).strip().lower()
+    if v not in ("auto", "force", "resident"):
+        raise ValueError(f"screening_host_staging: unknown value {value!r}; want "
+                         "auto | force | resident")
+    return v
+
+
 @dataclass(frozen=True)
 class DebugConfig:
     """Debug-only flags + auxiliary output filenames."""
@@ -5135,6 +5149,14 @@ class DebugConfig:
     write_w: bool
     #: Unified diagnostics level (``off | trace | strict``), mapped from env / ``verbose``.
     diagnostics: str = "off"
+    #: Screening route override (``auto | force | resident``; deck key
+    #: ``screening_host_staging``): the planner's ``_force_host_staged``.
+    screening_host_staging: str = "auto"
+
+    @property
+    def force_host_staged(self):
+        """``_force_host_staged`` for :func:`gw.screening.screening_host_staging_plan_for_run`."""
+        return {"auto": None, "force": True, "resident": False}[self.screening_host_staging]
 
 
 @dataclass(frozen=True)
