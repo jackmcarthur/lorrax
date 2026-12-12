@@ -298,6 +298,14 @@ def _agree(x, op):
     return op(all_gather_processes(np.asarray(x)), axis=0)
 
 
+def _peak_gib():
+    """This process's device peak (GiB) so far; nan without memory statistics."""
+    try:
+        return jax.local_devices()[0].memory_stats()["peak_bytes_in_use"] / 2 ** 30
+    except Exception:                                       # noqa: BLE001
+        return float("nan")
+
+
 def _agreed_budget():
     """The high-band device budget (80 % of the free pool), the smallest over processes;
     None without memory statistics (CPU)."""
@@ -339,33 +347,123 @@ def _occ_cells(ctx):
     return jnp.moveaxis(u.reshape(nk, nocc * ns, -1), 1, 2)
 
 
-def select_points(ctx, cells, n_xi, *, seed=11, oversample=32):
+def select_points(ctx, cells, n_xi, *, seed=11, oversample=32, mesh=None):
     """(C1) points from a Khatri-Rao sketch of the products, summed over wedge q.
 
     Column j of the sketch is sum_q (sum_{k v sigma} g e^{iG0 r} u_vk sigma)(r)
     (sum_b h c_qb)(r) with independent Gaussians g, h: a random combination of
     every product of the wedge, at O(N_r (N_k N_v + m) n_sketch) per q.
     ``cells`` : list over wedge q of ``(m_q, N_r)`` field cells.
-    Every process computes the same sketch; rank 0's pivots are taken.
+    Several processes (``mesh``, one device each): every process builds the sketch
+    rows of its own block of box points only and the pivoted Gram-Schmidt runs
+    distributed over the blocks (:func:`_points_distributed`, the same pivots).
     """
     rng = np.random.default_rng(seed)
     n_sk = int(n_xi) + oversample
     grid = ctx["grid"]
     uc = _occ_cells(ctx)                                  # (nk, N_r, nocc ns)
     nk, n_r, n_o = uc.shape
-    sk = jnp.zeros((n_r, n_sk), jnp.complex128)
+    dist = jax.process_count() > 1 and mesh is not None
+    if dist:
+        nb, b = _point_block(mesh)
+        nc = -(-n_r // nb)
+        cols = np.arange(b * nc, min(n_r, (b + 1) * nc))
+    else:
+        cols = np.arange(n_r)
+    cj = jnp.asarray(cols)
+    sk = jnp.zeros((cols.size, n_sk), jnp.complex128)
     for iq, c in enumerate(cells):
         G0 = np.asarray(ctx["G0"][iq])                     # (nk, 3) per source k
         ph = jnp.asarray(_box_phase(G0, grid))             # (nk, N_r) e^{iG0.r}
         g = rng.standard_normal((nk, n_o, n_sk)) + 1j * rng.standard_normal((nk, n_o, n_sk))
-        A = jnp.einsum("kr,kro,kos->rs", ph, uc, jnp.asarray(g))
         h = rng.standard_normal((c.shape[0], n_sk)) + 1j * rng.standard_normal((c.shape[0], n_sk))
-        sk = sk + A * (c.T @ jnp.asarray(h))
-    pts = cg.product_points(np.asarray(sk).T, int(n_xi))
-    if jax.process_count() > 1:
-        from common.collectives import all_gather_processes
-        pts = np.asarray(all_gather_processes(np.asarray(pts, np.int64))[0])
-    return pts
+        if dist:
+            A = jnp.einsum("kr,kro,kos->rs", ph[:, cj], uc[:, cj], jnp.asarray(g))
+            sk = sk + A * (c[:, cj].T @ jnp.asarray(h))
+        else:
+            A = jnp.einsum("kr,kro,kos->rs", ph, uc, jnp.asarray(g))
+            sk = sk + A * (c.T @ jnp.asarray(h))
+    if dist:
+        return _points_distributed(sk.T, int(n_xi), mesh, n_r, nc)
+    return cg.product_points(np.asarray(sk).T, int(n_xi))
+
+
+def _crc(pts):
+    """Checksum of a point set (the run log compares layouts by it)."""
+    import zlib
+    return int(zlib.crc32(np.asarray(pts, np.int64).tobytes()))
+
+
+def _point_block(mesh):
+    """``(n_blocks, block)``: this process's position in the flattened mesh (one device each)."""
+    flat = list(mesh.devices.flat)
+    mine = [i for i, d in enumerate(flat) if d.process_index == jax.process_index()]
+    if len(mine) != 1:
+        raise ValueError("GATE high_band_compressed_mesh: want one mesh device per process, "
+                         f"this process holds {len(mine)}")
+    return len(flat), mine[0]
+
+
+_POINTS_FNS = {}
+
+
+def _points_distributed(Yl, n_xi, mesh, n_r, nc):
+    """Businger-Golub pivoted Gram-Schmidt (``complement_green.product_points``) with the box
+    points split in blocks of ``nc`` over the processes of ``mesh``.
+
+    Per pivot: every block proposes its largest residual norm and that column (one
+    all-gather of n_s + 2 numbers per process), the global maximum (lowest index on a
+    tie, as ``argmax``) is orthogonalised against the chosen ones (replicated) and
+    downdates the residual norms of every block locally.  Same pivots as the one-device
+    routine in exact arithmetic; per-pivot traffic P (n_s + 2) x 16 B.  Returns the
+    sorted flat box indices.
+    """
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import put_local_device_shards
+    axes = tuple(mesh.axis_names)
+    nb, b = _point_block(mesh)
+    n_s = int(Yl.shape[0])
+    Yl = _pad_axis(Yl, nc, 1)
+    key = (id(mesh), n_s, nc, n_xi)
+    fn = _POINTS_FNS.get(key)
+    if fn is None:
+        def body(Y, base):
+            Y = Y
+            base = base[0]
+            idx = base + jnp.arange(nc)
+            norms = jnp.where(idx < n_r, jnp.sum(jnp.abs(Y) ** 2, axis=0), -jnp.inf)
+            Q = jnp.zeros((n_s, n_xi), Y.dtype)
+            piv = jnp.zeros(n_xi, jnp.int32)
+
+            def step(t, st):
+                Q, norms, piv = st
+                il = jnp.argmax(norms)
+                prop = jnp.concatenate([Y[:, il], jnp.stack([norms[il].astype(Y.dtype),
+                                                             (base + il).astype(Y.dtype)])])
+                allp = lax.all_gather(prop, axes)                  # (P, n_s + 2)
+                o = jnp.argmax(jnp.real(allp[:, n_s]))
+                y = allp[o, :n_s]
+                p = jnp.real(allp[o, n_s + 1]).astype(jnp.int32)
+                for _ in range(2):                                 # re-orthogonalise once
+                    y = y - Q @ (jnp.conj(Q).T @ y)
+                y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
+                Q = Q.at[:, t].set(y)
+                norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
+                norms = jnp.where(idx == p, -jnp.inf, norms)
+                return Q, norms, piv.at[t].set(p)
+
+            _, _, piv = lax.fori_loop(0, n_xi, step, (Q, norms, piv))
+            return piv[None]
+        fn = jax.jit(shard_map(body, mesh=mesh, in_specs=(P(None, axes), P(axes)),
+                               out_specs=P(axes), check_vma=False))
+        _POINTS_FNS[key] = fn
+    dev = [d for d in mesh.devices.flat if d.process_index == jax.process_index()][0]
+    Yg = put_local_device_shards((n_s, nc * nb), NamedSharding(mesh, P(None, axes)), [(dev, Yl)])
+    bg = put_local_device_shards((nb,), NamedSharding(mesh, P(axes)),
+                                 [(dev, np.array([b * nc], np.int32))])
+    piv = fn(Yg, bg)
+    return np.sort(np.asarray(piv.addressable_data(0))[0])
 
 
 @jax.jit
@@ -900,7 +998,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     # ---- pass 1: sources trained on v^1/2 F, Chebyshev, forms, back-projection
     t0 = time.perf_counter()
     cells = [field_cells(y, fl, grid) for y, fl in zip(y_train, flat_q)]
-    pts1 = select_points(ctx, cells, n_xi)
+    pts1 = select_points(ctx, cells, n_xi, mesh=mesh if slots is None else None)
+    st["points_crc"] = [_crc(pts1)]
     t0 = tick("points1", t0)
     U1, R1, rk1 = build_sources(ctx, cells, pts1, kidx=rows)
     del cells
@@ -961,7 +1060,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             del U1
             cells2 = [field_cells(jnp.concatenate(ys, axis=1), fl, grid)
                       for ys, fl in zip(y2, flat_q)]
-            pts2 = select_points(ctx, cells2, n_xi, seed=23)
+            pts2 = select_points(ctx, cells2, n_xi, seed=23, mesh=mesh if slots is None else None)
+            st["points_crc"].append(_crc(pts2))
             t0 = tick("points2", t0)
             U2, R2, rk2 = build_sources(ctx, cells2, pts2, kidx=rows)
             del cells2
@@ -1011,13 +1111,17 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             out.append(np.asarray(0.5 * (X + jnp.conj(X).T)))
         corr[float(u)] = out
     st["seconds"] = time.perf_counter() - t_all
+    from common.collectives import all_gather_processes
+    st["device_peak_gib"] = [round(float(x), 2) for x in
+                             np.ravel(all_gather_processes(np.array([_peak_gib()])))]
     if report is not None:
         report.update(st)
     log.info(f"  [high-band compressed] N_xi {n_xi}, terms {kern['n_terms']} (degree "
              f"{kern['degree']}), source rank {st['source_rank1']}, block-2 dims "
              f"{st.get('block2_dims')}, H-applies {st['h_applies1']} + "
              f"{st.get('h_applies2', 0)}, k' rows {st['kprime_rows']} of {nk} on process "
-             f"{jax.process_index()}/{jax.process_count()}, plan {st['plan']}, "
+             f"{jax.process_index()}/{jax.process_count()}, plan {st['plan']}, points crc "
+             f"{st['points_crc']}, device peak per process {st['device_peak_gib']} GiB, "
              f"{st['seconds']:.1f} s ({', '.join(f'{k} {v:.1f}' for k, v in st['times'].items())})")
     return corr, st
 
