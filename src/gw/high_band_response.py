@@ -639,8 +639,13 @@ def _chi_jit(phi, coef, a, b, ops, hargs, psi_L, e_L, lam_star, *, sphere_tx, rh
             xs, info = multishift_cg(op, S, [-z, z], tol=tol, maxiter=maxiter, ncol_axes=3)
             X = xs[0] + xs[1]
         else:
-            xm, im = shifted_solve(op, S, -z, M, tol=tol, maxiter=maxiter, ncol_axes=3)
-            xp, ip = shifted_solve(op, S, z, M, tol=tol, maxiter=maxiter, ncol_axes=3)
+            # shifted kinetic diagonal 1/(T_G + a_k' − ε_v ∓ z): half the applies of TPA here
+            dg = (hargs[0][:, None, None, None, :]
+                  + (a[:, None] - ops["e_src"])[:, :, None, None, None]).astype(jnp.complex128)
+            xm, im = shifted_solve(op, S, -z, lambda v: v / (dg - z), tol=tol,
+                                   maxiter=maxiter, ncol_axes=3)
+            xp, ip = shifted_solve(op, S, z, lambda v: v / (dg + z), tol=tol,
+                                   maxiter=maxiter, ncol_axes=3)
             X = xm + xp
             info = {k: jnp.stack([im[k], ip[k]]) for k in im}
     rho = _density_core(X, ops["u_src"], ops["G0t"], ops["rho_G"], ops["rho_mask_q"],
@@ -665,8 +670,118 @@ def plan_chi_chebyshev(ctx, iq, z, *, rtol=1e-10, degree_limit=5000):
     return coef, tail, int(coef.shape[-1] - 1)
 
 
+_SOLVER_VECTORS = {("chebyshev", False): 5, ("chebyshev", True): 5, ("cg", False): 7,
+                   ("cg", True): 11, ("bicgstab", False): 7, ("bicgstab", True): 12}
+
+
+def _device_budget(memory_budget):
+    """Bytes a χ_H block may use: ``memory_budget`` or 80 % of the device's free pool.
+
+    None when the backend reports no memory statistics (CPU): no blocking."""
+    if memory_budget is not None:
+        return float(memory_budget)
+    try:
+        st = jax.local_devices()[0].memory_stats()
+    except Exception:                                     # noqa: BLE001
+        st = None
+    if not st or "bytes_limit" not in st:
+        return None
+    return 0.8 * float(st["bytes_limit"] - st.get("bytes_in_use", 0))
+
+
+def _guess_field_block(ctx, backend, z, budget):
+    """First guess of fields per block from a per-field byte model (verified by XLA)."""
+    nsrc = ctx["nk"] * ctx["n_occ"]
+    nv = _SOLVER_VECTORS[(backend, z != 0)]
+    per_field = 16.0 * nsrc * ctx["ns"] * (nv * ctx["ngkmax"] + 3 * ctx["N"])
+    return max(1, int(budget // per_field))
+
+
+def _compiled_need(compiled):
+    try:
+        ma = compiled.memory_analysis()
+        return float(ma.temp_size_in_bytes + ma.output_size_in_bytes)
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
+def _chi_executable(ctx, args, *, backend, z, tol, maxiter, fb, vb, prefactor):
+    """AOT-compiled ``_chi_jit`` for a (D, fb) field block, cached on the context."""
+    cache = ctx.setdefault("_chi_exec", {})
+    key = (backend, z, tol, maxiter, fb, vb, tuple(args[1].shape))
+    if key not in cache:
+        t0 = time.perf_counter()
+        spec = jax.ShapeDtypeStruct((ctx["D"], fb), jnp.complex128)
+        compiled = _chi_jit.lower(
+            spec, *args[1:], sphere_tx=ctx["sphere_tx"], rho_tx=ctx["rho_tx"],
+            grid=ctx["grid"], vector_batch=vb, backend=backend, z=z, tol=tol,
+            maxiter=maxiter, prefactor=prefactor).compile()
+        cache[key] = (compiled, _compiled_need(compiled), time.perf_counter() - t0)
+    return cache[key]
+
+
+def _call_block(r, fb):
+    """Block used for an r-field call: the plan's block, or r rounded up to 8 when smaller."""
+    return fb if r >= fb else min(fb, -(-r // 8) * 8)
+
+
+def _chi_plan(ctx, args, r, *, backend, z, tol, maxiter, field_block, memory_budget,
+              prefactor):
+    """(field block, executable) whose compiled footprint fits the device budget.
+
+    The block is chosen once per (backend, z, tol) from XLA's own memory
+    analysis of the compiled kernel (temp + output bytes) against the free
+    device pool, and reused for every q (one compile for all q: the operand
+    shapes are q-independent).  Shrinks the field block, then the H-apply
+    vector chunk (``vector_batch``), until the kernel fits; refuses when one
+    field with one vector per k does not."""
+    budget = _device_budget(memory_budget)
+    plans = ctx.setdefault("_chi_plans", {})
+    pkey = (backend, z, tol, maxiter, field_block, None if budget is None else
+            round(budget / 2 ** 30), tuple(args[1].shape))
+    if pkey in plans:
+        fb, vb = plans[pkey]
+    else:
+        vb = ctx["vector_batch"]
+        if field_block:
+            fb = int(field_block)
+        elif budget is None:
+            fb = r
+        else:
+            fb = _guess_field_block(ctx, backend, z, budget)
+        for _ in range(12):
+            fb_c = _call_block(r, fb)
+            compiled, need, tc = _chi_executable(ctx, args, backend=backend, z=z, tol=tol,
+                                                 maxiter=maxiter, fb=fb_c, vb=vb,
+                                                 prefactor=prefactor)
+            if budget is None or need is None or need <= budget:
+                break
+            if fb > 1:
+                fb = max(1, min(fb - 1, int(fb * 0.9 * budget / need)))
+            else:
+                per_k = ctx["n_occ"]
+                cur = per_k if vb is None else vb
+                if cur <= 1:
+                    raise ValueError(
+                        f"GATE high_band_memory: one field with one vector per k needs "
+                        f"{need / 2**30:.1f} GiB; want <= {budget / 2**30:.1f} GiB of free "
+                        "device memory; fix: fewer k points per device or a smaller cutoff")
+                vb = max(1, cur // 2)
+        else:
+            raise ValueError("GATE high_band_memory: block search did not converge")
+        log.info(f"  [high-band] chi_H kernel {backend} z={z}: field block {fb}, vector "
+                 f"batch {vb}, compiled footprint {need / 2**30 if need else float('nan'):.1f}"
+                 f" GiB (budget {budget / 2**30 if budget else float('nan'):.1f} GiB), "
+                 f"compile {tc:.1f} s")
+        plans[pkey] = (fb, vb)
+    fb_c = _call_block(r, fb)
+    compiled, need, _ = _chi_executable(ctx, args, backend=backend, z=z, tol=tol,
+                                        maxiter=maxiter, fb=fb_c, vb=vb, prefactor=prefactor)
+    return fb_c, vb, compiled, need
+
+
 def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1000,
-                   field_block=None, return_info=False):
+                   field_block=None, memory_budget=None, return_info=False):
     """χ_H(q, z) φ — the excluded-space density response applied to fields.
 
     Equation (χ_H) of the module docstring, LORRAX G-space convention
@@ -688,9 +803,18 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
     backend : ``"chebyshev"`` (certified polynomial, ``tol`` = relative
         coefficient accuracy on the interval), ``"cg"`` (static: TPA-PCG;
         iu: unpreconditioned multi-shift CG serving ±iu from one Krylov space),
-        or ``"bicgstab"`` (static: TPA-PCG; iu: two TPA-BiCGStab solves).
+        or ``"bicgstab"`` (static: TPA-PCG; iu: two BiCGStab solves with the
+        shifted kinetic diagonal ``1/(T_G + a_k − ε_v ∓ iu)``).
         Iterative ``tol`` = relative residual per source column.
-    field_block : int or None — fields per batched pass (memory knob).
+    field_block : int or None — fields per compiled block.  None: chosen from
+        the device's free memory (``memory_budget`` bytes when given) by XLA's
+        memory analysis of the compiled kernel, once per (backend, z, tol)
+        and reused for every q; on a backend without memory statistics (CPU)
+        all r fields go in one block.  An explicit block that does not fit is
+        shrunk (logged).  Blocks are fixed-shape (the last one zero-padded),
+        so the kernel compiles once for all q and all r.
+    memory_budget : float or None — bytes the kernel may use (default: 80 %
+        of the device's free pool).
     return_info : also return the solver/plan report.
 
     Returns
@@ -715,19 +839,27 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
         coef_j = jnp.zeros((1, 1, 1))
     pref = -float(ctx["n_deg"]) / float(ctx["nk"])
     r = phi.shape[1]
-    blk = r if field_block is None else int(field_block)
+    args = (phi, coef_j, arr["a"], arr["b"], ops, _h_args(arr), arr["psi_L"], arr["e_L"],
+            arr["lam_star"])
+    t0 = time.perf_counter()
+    fb, vb, compiled, need = _chi_plan(ctx, args, r, backend=backend, z=z, tol=float(tol),
+                                       maxiter=int(maxiter), field_block=field_block,
+                                       memory_budget=memory_budget, prefactor=pref)
+    info.update(field_block=fb, vector_batch=vb, kernel_bytes=need)
+    pad = (-r) % fb
+    phi_p = jnp.pad(phi, ((0, 0), (0, pad))) if pad else phi
     outs, sinfo = [], []
     t0 = time.perf_counter()
-    for s in range(0, r, blk):
-        rho, si = _chi_jit(phi[:, s:s + blk], coef_j, arr["a"], arr["b"], ops,
-                           _h_args(arr), arr["psi_L"], arr["e_L"], arr["lam_star"],
-                           sphere_tx=ctx["sphere_tx"], rho_tx=ctx["rho_tx"],
-                           grid=ctx["grid"], vector_batch=ctx["vector_batch"],
-                           backend=backend, z=z, tol=float(tol), maxiter=int(maxiter),
-                           prefactor=pref)
+    for s in range(0, r + pad, fb):
+        rho, si = compiled(phi_p[:, s:s + fb], *args[1:])
         outs.append(rho)
+        n_valid = min(fb, r - s)
+        if n_valid < fb and si:
+            si = jax.tree_util.tree_map(lambda v: v[..., :n_valid], si)
         sinfo.append(si)
     rho = jnp.concatenate(outs, axis=1) if len(outs) > 1 else outs[0]
+    if pad:
+        rho = rho[:, :r]
     if return_info:
         rho.block_until_ready()
         info["wall_s"] = time.perf_counter() - t0
