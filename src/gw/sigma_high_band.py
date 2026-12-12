@@ -930,7 +930,7 @@ def add_sigma_high_band(sigma_c_body, *, fit, V_wedge, config, meta, wfn, sym, b
             band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn)
         head = high_band_on_shell(tail, efermi_ry, eta=eta)
     req = sigma_c_body.request
-    if "dft0" in tuple(req.names):
+    if "dft0" in tuple(req.names) or "dft0" in getattr(req, "aliases", {}):   # dft0 may alias pair
         val, der = head.on_shell(req.tables_ry[req.slot("dft0")])
         import os
         if jax.process_index() == 0:
