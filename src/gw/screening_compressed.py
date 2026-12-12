@@ -434,6 +434,13 @@ def _take_program(mesh, axis):
 
 
 @functools.lru_cache(maxsize=None)
+def _conj_t_program(mesh, xp):
+    """``R^dag`` per k' row, ``(nkp, r, X) -> (nkp, xp, r)`` (first xp columns), k'-rows layout."""
+    return jax.jit(lambda R: jnp.conj(jnp.swapaxes(R[:, :, :xp], 1, 2)),
+                   out_shardings=_sharding(mesh, _ax(mesh)))
+
+
+@functools.lru_cache(maxsize=None)
 def _stack_program(mesh, spec):
     return jax.jit(lambda *xs: jnp.stack(xs), out_shardings=_sharding(mesh, *spec))
 
@@ -798,7 +805,7 @@ def propagator_vectors(ctx, U, coef, *, mesh=None, block_bytes=6e9):
     rows = {k: (v if int(v.shape[0]) == nkp else _pad_program(mesh, nkp, 0, (ax,))(v))
             for k, v in rows.items()} if nkp != nk else rows
     hargs = hbr._mesh_hargs(rows, rep)
-    prog = _vectors_program(mesh, ctx["sphere_tx"], int(ctx["vector_batch"]),
+    prog = _vectors_program(mesh, ctx["sphere_tx"], ctx["vector_batch"],
                             jax.tree_util.tree_structure(rep["vnl_E"]))
     cf = _place(np.pad(coef, ((0, 0), (0, nkp - coef.shape[1]), (0, 0))), mesh, None, ax)
     per_col = 16.0 * (nkp // nd) * int(U.shape[2]) * int(U.shape[3]) * (n_s + 4)
@@ -886,28 +893,34 @@ def _forms_program(mesh, kgrid, ns, nk, nq, nu_f, nt, xp):
     px, py = _pxy(mesh)
     xt = nt * ns
 
-    def body(acc, M, R, b, ph_r, ph_c, psi_r, psi_c, B, freq, Y_r, Y_c, order, refl, qg):
+    def body(acc, M, R, Rh, b, ph_r, ph_c, psi_r, psi_c, B, freq, Y_r, Y_c, order, refl, qg):
         Rc = lax.dynamic_slice_in_dim(R, b * xt, xt, 2)                     # (nkl, r, Xt)
         pc, qc = ph_c[:, b, 0], psi_c[:, :, b, 0]                          # this rank's columns
         n_i = int(ph_r.shape[1]) // ns
+        n_s = int(M.shape[0])
 
-        def term(s, kap):
-            G = jnp.einsum("kai,kaj->kij", jnp.conj(R[:, :, :xp]),
-                           jnp.einsum("kab,kbj->kaj", M[s], Rc))
+        def g_rows(s):                                                      # this rank's k'
+            return jnp.einsum("kia,kaj->kij", Rh, jnp.einsum("kab,kbj->kaj", M[s], Rc))
+
+        def term(s, carry):
+            # software pipeline: the k' rows of term s + 1 are built while term s's
+            # all_to_all is in flight (independent work in the same step)
+            kap, G = carry
+            G_next = g_rows(jnp.minimum(s + 1, n_s - 1))
             G = _rows_to_tiles(G, px, py, ax)[:nk]                          # (nk, Xp/px, Xt/py)
             Gt = ph_r[:, :, None] * G * jnp.conj(pc)[:, None, :]
             Go = jnp.einsum("kv,kvi,kvj->kij", B[s].astype(jnp.complex128), jnp.conj(psi_r), qc)
             corr = cg.kgrid_convolution(Gt[order], Go[refl], kgrid)         # sum_k G~[k+q] Go[k]
             c = corr[qg]
             c = c.reshape(nq, n_i, ns, c.shape[2] // ns, ns).sum(axis=(2, 4))
-            return kap.at[freq[s]].add(c)
+            return kap.at[freq[s]].add(c), G_next
         kap = jnp.zeros((nu_f, nq, n_i, nt // py), jnp.complex128)
-        kap = lax.fori_loop(0, int(M.shape[0]), term, kap)
+        kap, _ = lax.fori_loop(0, n_s, term, (kap, g_rows(0)))
         part = jnp.einsum("uqim,uqij,uqjn->uqmn", jnp.conj(Y_r), kap, Y_c[:, :, b, 0])
         return acc + part[None]
     K, R_ = P(None, ax), P(ax)
     return jax.jit(shard_map(body, mesh=mesh, in_specs=(
-        P(ax), K, R_, P(), P(None, "x"), P(None, None, "y"), P(None, None, "x"),
+        P(ax), K, R_, R_, P(), P(None, "x"), P(None, None, "y"), P(None, None, "x"),
         P(None, None, None, "y"), P(), P(), P(None, None, "x", None),
         P(None, None, None, "y"), P(), P(), P()), out_specs=P(ax), check_vma=False),
         donate_argnums=(0,))
@@ -966,8 +979,10 @@ def point_forms(ctx, M, R, pts, kern, field_pts, *, mesh=None, tile=None, tile_b
             _place(Y_c, mesh, None, None, None, "y"), _place(jnp.asarray(order), mesh),
             _place(jnp.asarray(refl_order), mesh), _place(qg, mesh))
     acc = _zeros_rows(mesh, (nu_f, nq, mmax, mmax))
+    Rh = _conj_t_program(mesh, nxp * ns)(R)                      # (nkp, Xp, r), once per pass
     for ib in range(nblk):
-        acc = prog(acc, args[0], args[1], _place(np.int32(ib), mesh), *args[3:])
+        acc = prog(acc, args[0], args[1], Rh, _place(np.int32(ib), mesh), *args[3:])
+    del Rh
     _comm("G_s k' rows -> tiles (B6)", 16.0 * int(M.shape[0]) * nblk * (int(R.shape[0]) // nd)
           * nxp * ns * nt * ns, mesh, "all_to_all")
     tot = _rank_sum(acc, mesh, "forms rank sum (B6)")
