@@ -1067,13 +1067,19 @@ def _t3_consume(carry, ell, mu):
     A, chi, Wall, coef, e_kt, e_r, ns = carry
     cl = lax.dynamic_index_in_dim(coef, ell, axis=2, keepdims=False)      # (n_tau, nk)
     nsp = ns.shape[0]
+    nx = Wall.shape[-1]
 
     def body(e, A):
-        mu_e = mu[e_kt[e]]
-        W = Wall[e_r[e]]                                                   # (n_tau, n_xi, n_xi)
-        W = jnp.repeat(jnp.repeat(W, nsp, axis=-2), nsp, axis=-1)
-        c = chi[e]
-        q = jnp.einsum("ax,lxy,ay->la", jnp.conj(c), mu_e[None] * W, c)
+        # q_la = Σ_{νσ,ν'σ'} conj(χ_aνσ) μ_{νσ,ν'σ'} W̃^l_{νν'} χ_aν'σ' = Σ_{νν'} W̃^l_{νν'} B_{νν'a},
+        # B_{νν'a} = Σ_{σσ'} conj(χ_aνσ) μ_{νσ,ν'σ'} χ_aν'σ' (spin sum first: B is n_a n_ξ², not
+        # the n_τ (n_ξ ns)² Hadamard product, and no ns-repeated W̃), then a GEMM batched over ν
+        # (one skinny K = n_ξ² GEMM ran ~1.3x slower).  PA 2026-12-11: 2.5 vs 4.7 ms per entry.
+        mu4 = mu[e_kt[e]].reshape(nx, nsp, nx, nsp)                         # (ν, σ, ν', σ')
+        c = jnp.transpose(chi[e].reshape(-1, nx, nsp), (1, 2, 0))           # (ν, σ, a)
+        cc = jnp.conj(c)
+        B = sum(cc[:, s, None, :] * mu4[:, s, :, t, None] * c[None, :, t, :]
+                for s in range(nsp) for t in range(nsp))                     # (ν, ν', a)
+        q = jnp.einsum("lvw,vwa->vla", Wall[e_r[e]], B).sum(axis=0)          # (n_tau, n_a)
         return A.at[:, e, :].add(cl[:, e_kt[e]][:, None] * q)
 
     A = lax.fori_loop(0, A.shape[1], body, A)
