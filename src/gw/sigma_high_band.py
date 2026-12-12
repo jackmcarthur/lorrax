@@ -1236,17 +1236,17 @@ def _t3_row_chunk_context(ctx, mesh, j0, j1):
     nd = int(mesh.devices.size)
     arr = {k: _t3_row_chunk(v, mesh, j0, j1, "K") for k, v in rows.items()}
     arr.update(V_scf=rep["V_scf"], vnl_E=rep["vnl_E"])
-    sub = dict(arr=arr, nk=nd * (j1 - j0), nk_pad=nd * (j1 - j0), sharded=True, mesh=mesh,
-               ns=ctx["ns"], ngkmax=ctx["ngkmax"], grid=ctx["grid"], sphere_tx=ctx["sphere_tx"],
-               vector_batch=ctx.get("vector_batch"))
-    for key in ("spectral_backend", "dense_max_dim", "dense_cache_bytes"):   # K6's route keys
-        if key in ctx:
-            sub[key] = ctx[key]
+    # every scalar / static key of the parent (n_L, n_occ, route keys, transforms, ...);
+    # per-row data, host tables and caches are the chunk's own
+    sub = {k: v for k, v in ctx.items() if not str(k).startswith("_")
+           and k not in ("arr", "host", "diagnostics", "dense_diag")}
+    sub.update(arr=arr, nk=nd * (j1 - j0), nk_pad=nd * (j1 - j0), sharded=True, mesh=mesh)
     nloc = int(nkp) // nd                                 # host tables of the chunk's rows
     kt = (np.arange(nd)[:, None] * nloc + np.arange(j0, j1)[None, :]).ravel()
     kt = np.minimum(kt, int(ctx["nk"]) - 1)
     sub["host"] = {key: np.asarray(hbr._host(ctx, key))[kt]
                    for key in ("a", "b", "e_L", "e_occ", "mask", "Gx", "Gy", "Gz")}
+    sub["kvecs"] = np.asarray(ctx["kvecs"])[kt]
     sub["_mom_exec"] = ctx.setdefault("_mom_exec", {})
     sub["_mom_plans"] = ctx.setdefault("_mom_plans", {})
     return sub
