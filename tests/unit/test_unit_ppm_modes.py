@@ -308,8 +308,8 @@ def test_projected_samples_give_an_invariant_model_second_order_close():
     def P_np(F):
         return sum(g.conj().T @ F @ g for g in group) / len(group)
 
-    def project(F):
-        return jnp.asarray(np.stack([P_np(np.asarray(f)) for f in np.asarray(F)]))
+    def project(iq, f):                                      # row separable, like the realizer
+        return P_np(np.asarray(f))
 
     wc = _rpa_like(n, 40, rng)
     A0, B0 = P_np(-wc(0.0)), P_np(-wc(1j * OMEGA_P))         # exactly invariant samples
@@ -405,7 +405,7 @@ def test_static_remainder_reproduces_wc0_and_measured_error_sets_the_cut():
         ph = np.exp(2j * np.pi * rng.uniform())
         G[i, i + 1], G[i + 1, i] = ph, np.conj(ph)
     P_np = lambda F: 0.5 * (F + G.conj().T @ F @ G)
-    project = lambda F: jnp.asarray(np.stack([P_np(np.asarray(f)) for f in np.asarray(F)]))
+    project = lambda iq, f: P_np(np.asarray(f))
     V = P_np(_coulomb(n, rng))
     w, Pv = np.linalg.eigh(V)
     Vh = (Pv * np.sqrt(w)) @ Pv.conj().T
@@ -463,3 +463,36 @@ def test_physical_floor_and_weak_pole_option():
     assert st.omega[0, :n - 3].min() < om_w < st.omega[0, :n - 3].max()
     assert np.abs(po.wc0_cut).max() < 1e-12 * np.abs(A).max() < np.abs(st.wc0_cut).max()
 
+
+
+def test_accumulator_with_p2_options_is_row_order_independent():
+    """GNModeFitAccumulator with the row projector, the physical floor, weak = pole and the
+    static remainder, rows in shuffled order == fit_gn_modes on the stack, bit for bit.
+
+    Fails if: a P2 per-row step (projection, cut, weak pole, remainder) leaked state across
+    rows or into finish's arrival order."""
+    from gw.ppm_modes import GNModeFitAccumulator
+    rng = np.random.default_rng(47)
+    nq, n = 3, 8
+    G = np.zeros((n, n), complex)
+    for i in range(0, n, 2):
+        ph = np.exp(2j * np.pi * rng.uniform())
+        G[i, i + 1], G[i + 1, i] = ph, np.conj(ph)
+    P_np = lambda F: 0.5 * (F + G.conj().T @ F @ G)
+    project = lambda iq, f: P_np(np.asarray(f))
+    W0, Wp, V = (np.zeros((nq, n, n), complex) for _ in range(3))
+    for q in range(nq):
+        wc = _rpa_like(n, 30, rng)
+        Vq = _coulomb(n, rng)
+        V[q], W0[q], Wp[q] = Vq, Vq + wc(0.0), Vq + wc(1j * OMEGA_P)
+    kw = dict(project=project, sigma_phys=1e-2, weak="pole", full_rows=np.array([0, 2, 5]),
+              q_star=np.array([1, 3, 4]))
+    ref = fit_gn_modes(W0, Wp, OMEGA_P, V_q=V, **kw)
+    acc = GNModeFitAccumulator(nq, n, OMEGA_P, **kw)
+    for q in (2, 0, 1):
+        acc.add_row(q, W0[q], Wp[q], V_row=V[q])
+    got = acc.finish()
+    for name in ("omega", "u", "K", "lam", "full_rows", "wc0_cut"):
+        assert np.array_equal(getattr(got, name), getattr(ref, name), equal_nan=True), name
+    assert got.census["counts"] == ref.census["counts"]
+    assert got.census["input_asymmetry"] == ref.census["input_asymmetry"]

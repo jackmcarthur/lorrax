@@ -502,7 +502,8 @@ def _centroid_check(wfns, ctx, centroids, n_occ):
         mine.append(np.asarray(jnp.sum(jnp.abs(ur) ** 2, axis=(0, 1))))
     occ = (jnp.arange(shape[1]) < n_occ)[None, :, None, None]
     theirs = jax.jit(lambda p: jnp.sum(jnp.where(occ, jnp.abs(p) ** 2, 0.0), axis=(1, 2)))(psi)
-    theirs = np.asarray(jax.device_get(theirs))                         # (nk_face, mu)
+    from common.collectives import gather_to_host
+    theirs = np.asarray(gather_to_host(theirs))                         # (nk_face, mu); faces may span processes
     mine = np.stack(mine)
     rel = float(np.max(np.abs(mine - theirs)) / max(float(np.max(np.abs(theirs))), 1e-300))
     if rel > 1e-6:

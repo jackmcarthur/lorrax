@@ -2568,8 +2568,14 @@ class _FfiBackend(_DatasetGeometry):
                 and int(A.nbytes) <= _DEFERRED_REPL_WRITE_BYTES
                 and self._deferred_slab_bytes + int(A.nbytes) <= _DEFERRED_REPL_WRITE_TOTAL):
             if math.prod(vshape) > 0:
+                # SlabIO keeps its OWN copy: the write is published at close, and
+                # a caller may delete its array right after write_slab returns
+                # (gw_output._stream_write_w0_slab's 1-q host stream does; on a
+                # one-device mesh every slab is replicated, so the deferred
+                # reference was a deleted buffer at the metadata commit:
+                # "Array has been deleted", GATE io_global_commit).
                 self._deferred_slab_writes.append(
-                    (name, off, vshape, A, bool(require_finite)))
+                    (name, off, vshape, jnp.copy(A), bool(require_finite)))
                 self._deferred_slab_bytes += int(A.nbytes)
                 self._deferred_slab_names.add(name)
             return

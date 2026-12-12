@@ -686,7 +686,8 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     tables, _ = wedge
     if not np.array_equal(np.asarray(tables["full_rows"]), np.asarray(fit.full_rows)):
         raise ValueError("GATE sigma_high_band_wedge: the mode fit's rows are not the ζ wedge rows")
-    V_host = np.asarray(V_wedge)
+    from common.collectives import gather_to_host
+    V_host = np.asarray(gather_to_host(V_wedge))     # V_wedge spans processes on P > 1
     fields = high_band_fields(jnp.asarray(V_host), config=config, meta=meta, sym=sym,
                               wedge=wedge, mesh_xy=mesh_xy)
     scr = config.screening
@@ -1026,8 +1027,9 @@ def add_coh_high_band(sig_coh, *, W_static, V_q, config, meta, wfn, sym, band_sl
     V_op = interaction_operator(V_q)
     if W0_op.is_whole_zone():
         raise ValueError("GATE sigma_high_band_wedge: COH complement reads W on the q wedge")
-    W0 = np.asarray(W0_op.values)
-    Vw = np.asarray(V_op.restrict(W0_op).values)
+    from common.collectives import gather_to_host
+    W0 = np.asarray(gather_to_host(W0_op.values))                # spans processes on P > 1
+    Vw = np.asarray(gather_to_host(V_op.restrict(W0_op).values))
     model = static_modes(W0 - Vw, W0_op.full_rows)
     lo, hi = int(meta.b_id_0), int(meta.b_id_3)
     tail = sigma_high_band_modes_reference(
@@ -1071,13 +1073,19 @@ def _t3_consume(carry, ell, mu):
     A, chi, Wall, coef, e_kt, e_r, ns = carry
     cl = lax.dynamic_index_in_dim(coef, ell, axis=2, keepdims=False)      # (n_tau, nk)
     nsp = ns.shape[0]
+    nx = Wall.shape[-1]
 
     def body(e, A):
-        mu_e = mu[e_kt[e]]
-        W = Wall[e_r[e]]                                                   # (n_tau, n_xi, n_xi)
-        W = jnp.repeat(jnp.repeat(W, nsp, axis=-2), nsp, axis=-1)
-        c = chi[e]
-        q = jnp.einsum("ax,lxy,ay->la", jnp.conj(c), mu_e[None] * W, c)
+        # q_la = Σ_{νσ,ν'σ'} conj(χ_aνσ) μ_{νσ,ν'σ'} W̃^l_{νν'} χ_aν'σ' = Σ_{νν'} W̃^l_{νν'} B_{νν'a},
+        # B_{νν'a} = Σ_{σσ'} conj(χ_aνσ) μ_{νσ,ν'σ'} χ_aν'σ' (spin sum first: B is n_a n_ξ², not
+        # the n_τ (n_ξ ns)² Hadamard product, and no ns-repeated W̃), then a GEMM batched over ν
+        # (one skinny K = n_ξ² GEMM ran ~1.3x slower).  PA 2026-12-11: 2.5 vs 4.7 ms per entry.
+        mu4 = mu[e_kt[e]].reshape(nx, nsp, nx, nsp)                         # (ν, σ, ν', σ')
+        c = jnp.transpose(chi[e].reshape(-1, nx, nsp), (1, 2, 0))           # (ν, σ, a)
+        cc = jnp.conj(c)
+        B = sum(cc[:, s, None, :] * mu4[:, s, :, t, None] * c[None, :, t, :]
+                for s in range(nsp) for t in range(nsp))                     # (ν, ν', a)
+        q = jnp.einsum("lvw,vwa->vla", Wall[e_r[e]], B).sum(axis=0)          # (n_tau, n_a)
         return A.at[:, e, :].add(cl[:, e_kt[e]][:, None] * q)
 
     A = lax.fori_loop(0, A.shape[1], body, A)
@@ -1097,9 +1105,33 @@ def _t3_contract_stored(G, chi, Wall, e_kt, e_r):
     return jnp.moveaxis(lax.map(one, jnp.arange(chi.shape[0])), 0, 1)
 
 
+_PER_K_ARRAYS = ("T", "Gx", "Gy", "Gz", "Z", "mask", "psi_L", "e_L", "lam_star", "a", "b")
+
+
+def k_subset_context(ctx, kidx):
+    """K's high-band context restricted to the k rows ``kidx`` (absolute, kept in ``k_rows``).
+
+    Per-k operands (H, sphere, retained block, interval) are sliced; ``V_scf``, the
+    nonlocal coupling and the union sphere transform are shared.  Lets the T3
+    Green be built and contracted k' chunk by chunk (bounded memory, every k'
+    applied once)."""
+    kidx = np.asarray(kidx)
+    sub = {k: v for k, v in ctx.items() if not str(k).startswith("_mom")}
+    if "arr" in ctx:
+        arr = dict(ctx["arr"])
+        for name in _PER_K_ARRAYS:
+            if name in arr:
+                arr[name] = arr[name][kidx]
+        sub["arr"] = arr
+    sub["nk"] = int(kidx.size)
+    sub["k_rows"] = np.asarray(ctx.get("k_rows", np.arange(int(ctx.get("nk", kidx.max() + 1)))))[kidx]
+    return sub
+
+
 def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy,
                        xi_ratio=3.0, print_fn=print, e_margin_ry=0.05, rcond=1e-12,
-                       vector_batch=16, seed=0, rel_tol=1e-10, green="auto"):
+                       vector_batch=16, seed=0, rel_tol=1e-10, green="auto",
+                       green_bytes=24e9):
     """T3 Σ^H (§7) for every Σ-window state at every k: returns the elementwise-kind tail.
 
     Points: QRCP of a sketch of the products e^{iG₀·r} ĝ*_j(r) û_{aσ}(r) over every
@@ -1197,8 +1229,27 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     e_kt = jnp.asarray([ent[2] for ent in entries], jnp.int32)
     e_r = jnp.asarray([ent[0] for ent in entries], jnp.int32)
     multi = mesh_xy is not None and int(getattr(mesh_xy, "devices", np.zeros(1)).size) > 1
-    route = ("stored" if multi else "stream") if green == "auto" else str(green)
-    if route == "stored":
+    # One process seeing several devices: the stored G is a global array this process
+    # addresses whole.  Several processes: G would span processes while chi/W~ are
+    # process-local, so every process runs the single-device chunked route (replicated).
+    route = (("stored" if multi and jax.process_count() == 1 else "chunked")
+             if green == "auto" else str(green))
+    if route == "chunked":
+        n_chunk = max(1, min(nk, int(float(green_bytes) // (16.0 * len(tau) * X * X))))
+        A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)
+        ekt = np.asarray(e_kt)
+        for c0 in range(0, nk, n_chunk):
+            kidx = np.arange(c0, min(nk, c0 + n_chunk))
+            sel = np.flatnonzero((ekt >= kidx[0]) & (ekt <= kidx[-1]))
+            if sel.size == 0:
+                continue
+            G = hbr.chebyshev_moments_high(k_subset_context(ctx, kidx), S[kidx],
+                                           coef=coef[:, kidx], gram=True)
+            A_e[:, sel, :] = np.asarray(_t3_contract_stored(
+                jnp.asarray(G), chi[sel], Wall, jnp.asarray(ekt[sel] - kidx[0], jnp.int32),
+                e_r[sel]))
+            del G
+    elif route == "stored":
         G = hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True,
                                        mesh=mesh_xy if multi else None)  # (n_tau, nk, X, X)
         A_e = np.asarray(_t3_contract_stored(jnp.asarray(G), chi, Wall, e_kt, e_r))
@@ -1210,7 +1261,8 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
             init=(A0, chi, Wall, coef, e_kt, e_r, jnp.zeros(ns)))
         A_e = np.asarray(carry[0])                                           # (n_tau, n_e, n_a)
     else:
-        raise ValueError(f"sigma_high_band_t3: green must be auto | stream | stored, got {green!r}")
+        raise ValueError(f"sigma_high_band_t3: green must be auto | chunked | stream | stored, "
+                         f"got {green!r}")
     lap(f"G between xi ({route}: moments + contraction)")
     n_apply = (p1 // 2) * nk * X
     # (X7) assembly
