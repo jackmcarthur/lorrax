@@ -1313,7 +1313,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     st["seconds"] = time.perf_counter() - t_all
     st["comm_bytes_per_rank"] = comm_report()
     for u in corr:                         # fingerprint for cross-run / cross-layout parity
-        v = np.random.default_rng(0).standard_normal(int(corr[u][0].shape[0]))
+        v = np.random.default_rng(0).standard_normal(1 << 16)[:int(corr[u][0].shape[0])]
         fp = [float(np.real(v @ np.asarray(c) @ v)) for c in corr[u]]
         log.info(f"  [high-band compressed] v^T (B_H - V) v (v = default_rng(0)) at u = {u:.6g} "
                  "Ry per wedge q: " + " ".join(f"{x:.15e}" for x in fp))
