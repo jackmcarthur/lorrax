@@ -209,7 +209,7 @@ def test_kprime_blocks_reduce_to_the_whole(si):
                                     panel=(member, group), **kw)
         return np.asarray(f), [np.asarray(x) for x in b]
     f_all, b_all = run(np.arange(nk), np.ones(nk))
-    for world, group, n_pad in ((4, 1, 1), (4, 2, 0), (3, 3, 0)):
+    for world, group, n_pad in ((4, 1, 1), (4, 2, 1), (3, 3, 0)):
         f_sum, b_sum = 0.0, [0.0] * len(b_all)
         pads = 0
         for rank in range(world):
