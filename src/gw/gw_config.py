@@ -1769,7 +1769,9 @@ _DEFAULTS = {
     #   sigma_high_band_xi_ratio: N_xi / N_mu of the tail's product-ISDF points
     #        (THEORY_ADDENDUM §7, T3: cubic); 0 = the exact per-(state, mode)
     #        reference arm (quartic, small systems and validation only).
-    "sigma_high_band_xi_ratio": 3.0,
+    #        Default 4 (owner, 2026-12-12; Si SOC 4x4x4 vs the pre-executor
+    #        tail: ratio 3 0.055, 4 0.014, 5 0.005 meV, reports/X2_progress.md).
+    "sigma_high_band_xi_ratio": 4.0,
     "high_band_tol": 1e-8,
     "high_band_field_block": 0,
     "high_band_outer_max_iter": 200,
@@ -4709,7 +4711,7 @@ class DynamicSigmaConfig:
     high_band: str = "off"
     #: ``sigma_high_band_xi_ratio``: N_ξ/N_μ of the tail's T3 points; 0 = the
     #: exact per-(state, mode) reference arm (``gw.sigma_high_band``).
-    high_band_xi_ratio: float = 3.0
+    high_band_xi_ratio: float = 4.0
     #: ``sigma_w_support_sites_ev``: "" (default, the tangential
     #: resolver's own ladders) or "<line eV list> | <imaginary eV list>",
     #: an explicit support geometry for support-rule studies.  Parsed and

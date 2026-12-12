@@ -214,4 +214,10 @@ accumulated in G space on each \(\mathbf k'\) orbital sphere and
 points come from the centroid prune's orbit-blocked QRCP
 (`centroid.sketch_select`) on a Khatri–Rao sketch of the products. The ξ file
 has the `zeta_q_G` layout with \(\mathbf k'\) on the q axis and is read by
-`zeta_loader`.
+`zeta_loader`. With whole symmetry orbits as points and every wedge field's
+star in the training set (pull-back gathers of the wedge cells,
+`gw.complement_green.field_star`), \(\xi_{S\mathbf k'}\) is the image of
+\(\xi_{\mathbf k'}\): the screening's W keeps the little-group symmetry, and
+T3 on the Σ τ executor keeps only the \(\mathbf k'\) parent rows (the kernel
+unfolds the Green between them). One point set serves both families when the
+run has compressed screening.

@@ -77,30 +77,6 @@ def herm_pinv_power(M, power, rcond):
 
 
 
-def tail_laplace_rule(x_min, x_max, *, rel_tol=1e-9, max_nodes=64):
-    """(X4) ``1/x ≈ Σ_j α_j e^{−τ_j x}`` on ``[x_min, x_max]`` Ry, x_min > 0.
-
-    Owner: ``minimax_screening.solve_laplace_minimax_interval`` (the χ0 rule's
-    planner).  Its target is absolute on 1/x; ``rel_tol`` is relative to
-    1/x_min, the largest value of the kernel on the interval.
-
-    Returns ``(tau, alpha, max_abs_err)``, float64 ``(n_tau,)``.
-    """
-    if not (x_max > x_min > 0.0):
-        raise ValueError(
-            f"GATE sigma_high_band_noncrossing: got x in [{x_min:.6g}, {x_max:.6g}] Ry; "
-            "want 0 < x_min < x_max (every excluded band above every evaluation "
-            "energy); fix: raise the retained band count or lower the evaluation window")
-    from .minimax_screening import solve_laplace_minimax_interval
-    rule = solve_laplace_minimax_interval(
-        float(x_min), float(x_max), target_error=float(rel_tol) / float(x_min),
-        max_nodes=int(max_nodes))
-    return (np.asarray(rule.tau, np.float64), np.asarray(rule.alpha, np.float64),
-            float(rule.max_error))
-
-
-
-
 def node_coefficients(a, b, tau, alpha, e_ref, omega_min, x_min, *, rel_tol=1e-10):
     """Chebyshev rows of ``e^{−τ_j(λ − e_ref)}`` on ``[a, b]``, each to its OWN tolerance.
 

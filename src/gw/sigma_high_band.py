@@ -51,9 +51,19 @@ from common.log import get_logger
 
 from .complement_green import (flat_box_index, gather_from_box, herm_pinv_power,
                                k_minus_q_tables, kgrid_convolution, node_coefficients,
-                               scatter_to_box, tail_laplace_rule, umklapp_phase)
+                               scatter_to_box, umklapp_phase)
 
 log = get_logger(__name__)
+
+
+def tail_laplace_rule(x_min, x_max, *, rel_tol=1e-9, e_ref=0.0):
+    """(X4) ``(tau, alpha, max_abs_err)`` of the planner's excluded-spectrum Laplace
+    window (:func:`gw.sigma_box_plan.plan_excluded_laplace_window`): 1/x ≈ Σ_j α_j
+    e^{−τ_j x} on ``[x_min, x_max]`` Ry, ``rel_tol`` relative to 1/x_min."""
+    from .sigma_box_plan import plan_excluded_laplace_window
+    win = plan_excluded_laplace_window(x_min, x_max, e_ref_a=e_ref, rel_tol=rel_tol)
+    return (np.real(1j * np.asarray(win.nodes.t)), np.real(np.asarray(win.nodes.alpha)),
+            float(win.max_error))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -639,7 +649,7 @@ def _group_gate(kvecs, star_of, tables, kgrid):
             "fix: an orbit-closed centroid set (full q reduction) or sigma_high_band = off")
 
 
-def static_modes(Wc0_wedge, full_rows, *, rcond=1e-10):
+def static_modes(Wc0_wedge, full_rows, *, rcond=1e-10, floor=0.0):
     """COHSEX complement model: W^c(0) = −Σ_j u_j u_j† per wedge row (static modes).
 
     ``Wc0_wedge (nq, μ_p, μ_p)`` = W(0) − V on the wedge rows (Hermitian,
@@ -647,7 +657,9 @@ def static_modes(Wc0_wedge, full_rows, *, rcond=1e-10):
     ``GNModeFit``-shaped namespace (``omega`` unused, ``u``, ``K``, ``full_rows``)
     with every mode static: :func:`sigma_high_band_modes_reference` with
     ``static_only=True`` then gives COH_H = ½ Σ_q Σ_{h∉L} ⟨ah|W^c(0)|ha⟩
-    = −½ Σ_q Σ_j ⟨s_j|Q|s_j⟩ (no H application).
+    = −½ Σ_q Σ_j ⟨s_j|Q|s_j⟩ (no H application).  ``floor`` (Ry): an absolute
+    eigenvalue floor beside the relative ``rcond`` (a remainder that is roundoff of
+    a larger model keeps no mode: the T3 tail's W_c^cut(0), :func:`_tail_setup`).
     """
     from types import SimpleNamespace
     from distrib_la import eigh_local
@@ -658,10 +670,30 @@ def static_modes(Wc0_wedge, full_rows, *, rcond=1e-10):
     for iq in range(nq):
         A = -0.5 * (W[iq] + W[iq].conj().T)
         w, U = (np.asarray(x) for x in eigh_local(jnp.asarray(A)))
-        keep = w > rcond * max(float(w.max()), 1e-300)
+        keep = w > max(rcond * max(float(w.max()), 1e-300), float(floor))
         K[iq] = int(keep.sum())
         u[iq, :, :K[iq]] = U[:, keep] * np.sqrt(w[keep])[None, :]
     return SimpleNamespace(omega=np.ones((nq, n)), u=u, K=K, full_rows=np.asarray(full_rows))
+
+
+def static_remainder_model(fit, *, rel_floor=1e-10):
+    """The mode fit's static remainder W_c^cut(0) = −Σ_j r_j r_j† as static modes, or None.
+
+    P2c (``ppm_mode_weak = static``): the weakly screened directions are not fitted with
+    poles; ``fit.wc0_cut`` ``(nq_wedge, μ_p, μ_p)`` Ry (packed, rows ``fit.full_rows``,
+    Hermitian ≤ 0, Eq. M4) serves them statically.  The excluded bands' part of that
+    static term is the E6 complement ½ W_cut ∘ ⟨s|Q|s⟩ = −½ Σ_j ⟨s_j|Q|s_j⟩, i.e. static
+    modes of weight −1 (:func:`static_modes`), floored at ``rel_floor`` × the pole model's
+    static scale max_j |u_j|² so a remainder that is roundoff (``ppm_mode_weak = pole``)
+    keeps no mode.  None when the fit carries no remainder.
+    """
+    wcut = getattr(fit, "wc0_cut", None)
+    if wcut is None:
+        return None
+    nq = int(np.asarray(fit.K).shape[0])
+    scale = max(float(np.max(np.sum(np.abs(np.asarray(fit.u[iq, :, :int(fit.K[iq])])) ** 2,
+                                    axis=0), initial=0.0)) for iq in range(nq))
+    return static_modes(wcut, fit.full_rows, floor=float(rel_floor) * scale)
 
 
 def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, print_fn,
@@ -720,8 +752,11 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     n_a, ns = int(psi.shape[1]), int(psi.shape[2])
     a_k, b_k = np.asarray(arr["a"]), np.asarray(arr["b"])
 
-    # rows: mode dual functions g_j = Ẑ u_j on the box, star sizes
+    # rows: mode dual functions g_j = Ẑ u_j on the box, star sizes; and the static
+    # remainder of the weakly screened directions (:func:`static_remainder_model`) as
+    # static fields g^st = Ẑ r (weight −1: the E6 term ½ W_cut ∘ ⟨s|Q|s⟩, excluded bands)
     m_r = np.bincount(np.asarray(tables["irr_idx"]), minlength=len(fields))
+    wcut = None if static_only else static_remainder_model(fit)
     rows = []
     for iq, f in enumerate(fields):
         K = int(fit.K[iq])
@@ -729,9 +764,16 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
         vZ = sv[:, None] * np.asarray(f["F"])                              # v ζ̃ (D, μ_p)
         Vp = np.asarray(herm_pinv_power(jnp.asarray(V_host[iq]), -1.0, rcond))
         g = vZ @ (Vp @ np.asarray(fit.u[iq, :, :K]))                       # (D, K)
+        K_st = 0 if wcut is None else int(wcut.K[iq])
+        g_st = vZ @ (Vp @ np.asarray(wcut.u[iq, :, :K_st])) if K_st else np.zeros((len(sv), 0))
         rows.append(dict(q=np.asarray(f["q_frac"]), m=int(m_r[iq]), K=K,
                          omega=np.asarray(fit.omega[iq, :K], np.float64),
-                         g=jnp.asarray(g.T), flat=flat_box_index(np.asarray(f["gvecs"]), grid)))
+                         g=jnp.asarray(g.T), K_st=K_st, g_st=jnp.asarray(g_st.T),
+                         flat=flat_box_index(np.asarray(f["gvecs"]), grid),
+                         miller=np.asarray(f["gvecs"], np.int64)))
+    if wcut is not None:
+        print_fn(f"  sigma_high_band: static remainder W_c^cut(0) -> "
+                 f"{sum(r['K_st'] for r in rows)} static modes on {len(rows)} wedge rows")
     om_min = min(float(r["omega"].min()) for r in rows if r["K"])
     E_max = float(e_qp.max()) + float(e_margin_ry)
     w_mode = -1.0 if static_only else 0.0          # static modes: W^c = −u u†, weight −1
@@ -751,7 +793,8 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
                 e_qp=e_qp, grid=grid, flat=flat, mask=mask, psi=psi, n_a=n_a, ns=ns, a_k=a_k,
                 kin=arr["T"], psi_L=arr["psi_L"],
                 b_k=b_k, rows=rows, om_min=om_min, E_max=E_max, w_mode=w_mode, entries=entries,
-                p=p, tables=tables)
+                p=p, tables=tables, sym=sym, kgrid=tuple(int(v) for v in meta.kgrid),
+                mesh_xy=mesh_xy)
 
 
 def sigma_high_band_modes_reference(*, fit, V_wedge, config, meta, wfn, sym, band_slices,
@@ -924,7 +967,7 @@ def add_sigma_high_band(sigma_c_body, *, fit, V_wedge, config, meta, wfn, sym, b
         raise ValueError("GATE sigma_high_band_grid: sigma_omega_grid_debug cubes are not "
                          "served; the tail is evaluated on the on-shell tables")
     eta = float(config.sigma.regularization_ev) / RYD_TO_EV
-    ratio = float(getattr(config.sigma, "high_band_xi_ratio", 3.0))
+    ratio = float(getattr(config.sigma, "high_band_xi_ratio", 4.0))
     if ratio > 0.0:                       # T3, the production (cubic) route
         tail = sigma_high_band_t3(
             fit=fit, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
@@ -935,6 +978,20 @@ def add_sigma_high_band(sigma_c_body, *, fit, V_wedge, config, meta, wfn, sym, b
             fit=fit, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
             band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn)
         head = high_band_on_shell(tail, efermi_ry, eta=eta)
+        remainder = static_remainder_model(fit)
+        if remainder is not None and int(np.sum(remainder.K)):
+            # the static remainder's excluded-band term, E-independent (as add_coh_high_band)
+            st_tail = sigma_high_band_modes_reference(
+                fit=remainder, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
+                band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn, static_only=True)
+            st_val = static_tail_values(st_tail)[st_tail["star_of"]]
+            dynamic = head
+
+            def with_static(omega_kn_ry):
+                val, der = dynamic.on_shell(omega_kn_ry)
+                return val + st_val, der
+            from types import SimpleNamespace
+            head = SimpleNamespace(on_shell=with_static)
     req = sigma_c_body.request
     if "dft0" in tuple(req.names) or "dft0" in getattr(req, "aliases", {}):   # dft0 may alias pair
         val, der = head.on_shell(req.tables_ry[req.slot("dft0")])
@@ -1059,62 +1116,6 @@ def add_coh_high_band(sig_coh, *, W_static, V_q, config, meta, wfn, sym, band_sl
     return out
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  T3 in a run (THEORY_ADDENDUM §7, the production route): (X7) entries, the
-#  points and ξ of ``gw.complement_green``, G between ξ streamed as Chebyshev
-#  moments and contracted at once (no G^l is stored):
-#
-#  A_l(e, a) = Σ_ℓ coef_{l,k'_e,ℓ} χ_{e,a}† (μ_ℓ(k'_e) ∘ W̃^l_{r_e}) χ_{e,a},
-#  χ_{e,a}(νσ) = e^{i(k − k')·r_ν} û_{akσ}(r_ν),   μ_ℓ(k') = R† (B† T_ℓ(Ĥ_{k'}) B) R,
-#  S_{k'} = {ξ_{ν,k'} e_σ} ≈ B R (``complement_green.source_basis``: Q, the range, the rank cap).
-#  Cost: ⌊(p+1)/2⌋ r_{k'} H-applications per k', r_{k'} <= min(N_ξ ns, dim Q_{k'}).
-# ═══════════════════════════════════════════════════════════════════════
-
-def _t3_consume(carry, ell, mu):
-    """``chebyshev_moments`` consumer: fold μ_ℓ (between the basis B, (nk, r, r)) into
-    A (n_tau, n_e, n_a) through the source coefficients R (nk, r, X)."""
-    A, chi, Wall, coef, e_kt, e_r, ns, R = carry
-    cl = lax.dynamic_index_in_dim(coef, ell, axis=2, keepdims=False)      # (n_tau, nk)
-    nsp = ns.shape[0]
-    nx = Wall.shape[-1]
-
-    def body(e, A):
-        # q_la = Σ_{νσ,ν'σ'} conj(χ_aνσ) μ_{νσ,ν'σ'} W̃^l_{νν'} χ_aν'σ' = Σ_{νν'} W̃^l_{νν'} B_{νν'a},
-        # B_{νν'a} = Σ_{σσ'} conj(χ_aνσ) μ_{νσ,ν'σ'} χ_aν'σ' (spin sum first: B is n_a n_ξ², not
-        # the n_τ (n_ξ ns)² Hadamard product, and no ns-repeated W̃), then a GEMM batched over ν
-        # (one skinny K = n_ξ² GEMM ran ~1.3x slower).  PA 2026-12-11: 2.5 vs 4.7 ms per entry.
-        Rk = R[e_kt[e]]
-        mu4 = (jnp.conj(Rk).T @ mu[e_kt[e]] @ Rk).reshape(nx, nsp, nx, nsp)  # (ν, σ, ν', σ')
-        c = jnp.transpose(chi[e].reshape(-1, nx, nsp), (1, 2, 0))           # (ν, σ, a)
-        cc = jnp.conj(c)
-        B = sum(cc[:, s, None, :] * mu4[:, s, :, t, None] * c[None, :, t, :]
-                for s in range(nsp) for t in range(nsp))                     # (ν, ν', a)
-        q = jnp.einsum("lvw,vwa->vla", Wall[e_r[e]], B).sum(axis=0)          # (n_tau, n_a)
-        return A.at[:, e, :].add(cl[:, e_kt[e]][:, None] * q)
-
-    A = lax.fori_loop(0, A.shape[1], body, A)
-    return A, chi, Wall, coef, e_kt, e_r, ns, R
-
-
-@jax.jit
-def _t3_sources_green(G, R):
-    """G between the sources from G between the basis: ``R† G R`` per node and k'."""
-    return jnp.einsum("kax,lkab,kby->lkxy", jnp.conj(R), G, R)
-
-
-@jax.jit
-def _t3_contract_stored(G, chi, Wall, e_kt, e_r):
-    """``A (n_tau, n_e, n_a)`` from stored G^l (``(n_tau, nk, X, X)``, the mesh route):
-    A_l(e, a) = χ_{e,a}† (G^l_{k'_e} ∘ W̃^l_{r_e}) χ_{e,a}."""
-    nsp = G.shape[-1] // Wall.shape[-1]
-
-    def one(e):
-        W = jnp.repeat(jnp.repeat(Wall[e_r[e]], nsp, axis=-2), nsp, axis=-1)
-        return jnp.einsum("ax,lxy,ay->la", jnp.conj(chi[e]), G[:, e_kt[e]] * W, chi[e])
-
-    return jnp.moveaxis(lax.map(one, jnp.arange(chi.shape[0])), 0, 1)
-
-
 _PER_K_ARRAYS = ("T", "Gx", "Gy", "Gz", "Z", "mask", "psi_L", "e_L", "lam_star", "a", "b")
 
 
@@ -1138,33 +1139,313 @@ def k_subset_context(ctx, kidx):
     return sub
 
 
-def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy,
-                       xi_ratio=3.0, print_fn=print, e_margin_ry=0.05, rcond=1e-12,
-                       vector_batch=16, seed=0, rel_tol=1e-10, green="auto",
-                       green_bytes=24e9):
-    """T3 Σ^H (§7) for every Σ-window state at every k: returns the elementwise-kind tail.
+# ═══════════════════════════════════════════════════════════════════════
+#  T3 on the Laplace-window executor (THEORY_ADDENDUM §7 item 4): the q sum
+#  as the executor's Hadamard + lattice FFT, G and W on their IRREDUCIBLE
+#  rows, unfolded on the convolution's load (``ppm_tau_kernel``):
+#
+#  ν          orbit-closed points (whole orbits of the box under the group), a
+#             centroid basis: packing, k-unfold plan and q wedge of their own; the
+#             compressed screening's point set when this run has one (ONE set for χ and Σ)
+#  ξ_{ν,k'}   the second ISDF fit (``isdf.xi_fit``) ONCE on the Σ family of the WHOLE zone:
+#             the wedge rows' fields and their star images (``complement_green.field_star``),
+#             so ξ_{Sk'}(Sr+τ) = ξ_{k'}(r); only the k' PARENT rows are kept, and G^l_{Sk'}
+#             is G^l_{k'}'s unfold.  Sources ξ_ν e_σ propagated as their range basis B R
+#             (``complement_green.source_basis``)
+#  G^l_{k'}   ⟨ξ_ν e_σ| Q e^{−τ_l(H−E₀)} Q |ξ_ν' e_σ'⟩ e^{ik'·(r_ν−r_ν')} (Bloch), the
+#             kernel's precomputed Green operand (``green_operand``)
+#  W̃^l_q     Σ_j (Ω_j/2) e^{−τ_l Ω_j} g̃_jq(r_ν) g̃*_jq(r_ν') on the wedge rows
+#  ψ̃_ak(r_ν) the QP faces at the k parents;  A_l(k, a) = −N_k · kernel(τ_l)_aa
+#  C(k, a)    the static remainder W_c^cut(0) (P2c): −N_k · kernel(G⁰, W̃^st)_aa with the
+#             static Gram G⁰ = (QS)†(QS) (T_0 alone) and W̃^st = −½ Σ_j g̃^st g̃^st†
+# ═══════════════════════════════════════════════════════════════════════
 
-    Points and ξ per k': the second fit ``isdf.xi_fit`` on the products
-    e^{iG₀·r} ĝ*_j(r) û_{aσ}(r) of every (row, k) entry, ``N_ξ = round(xi_ratio · N_μ)``
-    (production QRCP of the product sketch); the Laplace rule and per-node
-    Chebyshev rows of the reference elementwise route; the mode model gives
-    W̃^l_r = Σ_j (Ω_j/2) e^{−τ_l Ω_j} g̃_j g̃_j†.  Returns a dict with ``A (n_out,
-    n_a, n_tau)``, ``tau``, ``alpha``, ``e_ref``, the star map and cost figures.
+@jax.jit
+def _t3_sources_green(G, R):
+    """G between the sources from G between their basis: ``R† G R`` per node and k'
+    (``G (n_g, n_k, r, r)``, ``R (n_k, r, X)`` -> ``(n_g, n_k, X, X)``)."""
+    return jnp.einsum("kax,lkab,kby->lkxy", jnp.conj(R), G, R)
+
+
+def _pack_points(x, inverse, axis):
+    """Logical ν axis -> packed (``inverse``: the packed slot's logical point, n_ν for a pad)."""
+    pad = [(0, 0)] * x.ndim
+    pad[axis] = (0, 1)
+    return jnp.take(jnp.pad(x, pad), jnp.asarray(inverse), axis=axis)
+
+
+def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-12,
+                     green_bytes=None, xi_io=None, shared_points=None, lap=lambda *a: None):
+    """T3 Σ^H on the executor (block comment above) from :func:`_tail_setup`'s run objects.
+
+    ``coef_of(kidx) -> (n_tau, len(kidx), p+1)`` the per-node Chebyshev rows of
+    the k' rows ``kidx`` (on each k's [a_k, b_k], E₀ = ``e_ref``); ``tau, alpha``
+    the planner's Laplace window (:func:`tail_laplace_rule`).  ``green_bytes``: the
+    room the parent Greens are sized against (default: ``gpu_utils.shared_device_room``).
+    ``xi_io``: the ξ file keywords of ``isdf.xi_fit.fit_or_read_xi`` (``path``, ``restart``,
+    ``write``, ...; None: fit only).  ``shared_points``: the compressed screening's ξ file
+    (``tmp/xi_chi_pass1.h5``) whose points this tail reuses when they are whole orbits
+    (None, unreadable or not orbit-closed: own selection, ``N_ξ <= n_xi`` whole orbits).
+    One process (the faces and operands are placed from this process's arrays).  Returns the
+    ``kind = 't3'`` tail of :func:`t3_on_shell`, one output row per k parent
+    (= k star: ``st['star_of']`` must be the parent index).
+    """
+    import dataclasses
+    from types import SimpleNamespace
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.centroid_basis import PackedCentroidBasis
+    from functools import partial
+    from common.collectives import device_put_process_local, gather_to_host
+    from common.wfn_layout import PSI_MUN_SPEC, PSI_NMU_SPEC
+    from symmetry_maps import QirrOperator
+    from .centroid_k_unfold import build_centroid_k_unfold_plan
+    from centroid.sketch_select import sketch_rows_default
+    from isdf import xi_fit as xf
+    from .complement_green import box_point_orbits, check_field_star, field_star, source_basis
+    from .ppm_tau_kernel import GREEN_OPERAND_SPEC, _get_sigma_kij_kernel, sigma_kconv_tables
+    from .subtile_stream import green_operand_program
+    from .v_q_g_flat import q_wedge
+    if jax.process_count() > 1:
+        raise ValueError("GATE sigma_high_band_t3_processes: the executor T3 route places its "
+                         "operands from one process; run it on one process (any local mesh)")
+    hbr, ctx, nk, rows = st["hbr"], st["ctx"], st["nk"], st["rows"]
+    grid, flat, mask, psi = st["grid"], st["flat"], st["mask"], st["psi"]
+    n_a, ns, e_qp, kvecs = st["n_a"], st["ns"], st["e_qp"], np.asarray(st["kvecs"])
+    sym, kgrid, mesh = st["sym"], tuple(int(v) for v in st["kgrid"]), st["mesh_xy"]
+    n_r, n_tau = int(np.prod(grid)), len(tau)
+    kg = np.asarray(kgrid)
+    kint = np.mod(np.rint(kvecs * kg), kg).astype(np.int64)
+    if not np.array_equal(kint, np.mod(np.asarray(sym.kvecs_asints, np.int64), kg)):
+        raise ValueError("GATE sigma_high_band_korder: the context's k rows are not the "
+                         "symmetry tables' full-zone order")
+    # every row's fields: the K poles' then the K_st static remainder's (``_tail_setup``);
+    # the sketch and the ξ fit see both, W̃ splits them again
+    K_st = [int(r.get("K_st", 0)) for r in rows]
+    rows_all = [dict(r, g=(jnp.concatenate([jnp.asarray(r["g"]), jnp.asarray(r["g_st"])])
+                           if ks else r["g"])) for r, ks in zip(rows, K_st)]
+    gbox = [scatter_to_box(r["g"], jnp.asarray(r["flat"]), grid).reshape(-1, n_r)
+            for r in rows_all]
+
+    def ubox(k):
+        return scatter_to_box(psi[k], flat[k], grid).reshape(n_a * ns, n_r)
+    # the Σ family of the second fit (``isdf.xi_fit`` (P)): left = the window u_akσ at every
+    # k, right = conj(ĝ_jq) at m = −q on the wedge rows (k − q = k' + G₀)
+    left = jnp.stack([ubox(k).T for k in range(nk)])                       # (nk, n_r, n_a ns)
+    right = [(-np.asarray(r["q"], np.float64), jnp.conj(g)) for r, g in zip(rows_all, gbox)]
+    lap("box functions (g, u)", left, *gbox)
+    # (1) ν: whole orbits of the box (the executor's unfold tables need them).  The compressed
+    # screening's set when it is (ONE point set for χ and Σ, its sketch holds the Σ products'
+    # proxy), else the production QRCP (``isdf.xi_fit.select_points``) of the wedge products
+    orbit = box_point_orbits(sym, grid)
+    pts = None if shared_points is None else xf.read_xi_points(shared_points, grid)
+    source = "shared with the screening"
+    if pts is not None and int(np.isin(orbit, orbit[pts]).sum()) != int(pts.size):
+        log.warning(f"sigma_high_band T3: the screening's points ({shared_points}) are not "
+                    "whole symmetry orbits; selecting the tail's own")
+        pts = None
+    if pts is None:
+        sk = xf.product_sketch(left, right, sketch_rows_default(n_xi), kvecs=kvecs, grid=grid,
+                               seed=seed)
+        pts = xf.select_points(sk, n_xi, orbit=orbit)
+        del sk
+        source = "own orbit-closed QRCP"
+    n_nu = int(pts.size)
+    lap(f"points ({source})")
+    # (2) ν as a centroid basis: packing, k-unfold plan, q wedge
+    idx = np.stack(np.unravel_index(pts, tuple(grid)), -1).astype(np.int32)
+    basis = PackedCentroidBasis.build(idx, sym, grid, mesh)
+    plan = build_centroid_k_unfold_plan(sym, idx, grid, mesh, nspinor=ns, layout=basis.layout)
+    wedge = q_wedge(sym=sym, centroid_indices=idx,
+                    meta=SimpleNamespace(kgrid=kgrid, mu_basis=basis),
+                    context="sigma_high_band T3 nu wedge")
+    if wedge is None:
+        raise ValueError("GATE sigma_high_band_wedge: no q wedge for the T3 points")
+    tables = wedge[0]
+    if not np.array_equal(np.asarray(tables["full_rows"]), np.asarray(st["tables"]["full_rows"])):
+        raise ValueError("GATE sigma_high_band_wedge: the T3 points' q wedge is not the mode "
+                         "fit's wedge")
+    parents = np.asarray(plan.parent_full_rows, np.int64)
+    n_par = int(parents.size)
+    star_of = np.asarray(st["star_of"])
+    if not np.array_equal(star_of[parents], np.arange(n_par)):
+        raise ValueError("GATE sigma_high_band_star: the k stars are not the unfold plan's parents")
+    canon = np.asarray(basis.layout.axis.canonical_to_packed, np.int64)
+    nu_p = int(basis.n_packed)
+    inverse = np.full(nu_p, n_nu, np.int64)
+    inverse[canon] = np.arange(n_nu)
+    lap("nu basis (packing, k plan, q wedge)")
+    # (3)-(4) ξ: the second fit ONCE on the whole zone's Σ family — the wedge rows and their
+    # star images (pull-back gathers of the wedge cells at m = S(−q_p): the χ star of
+    # ``field_star`` with its momenta negated, the right cells being conj(ĝ) at −q), gated on
+    # the occupied projector's transport — and only the k' parent rows kept
+    star = field_star(sym, tables, grid)
+    u_occ = ctx["arr"]["u_occ_r"]                                       # (nk, nocc, ns, *grid)
+    miss = check_field_star(star, kvecs, jnp.moveaxis(
+        jnp.reshape(u_occ, u_occ.shape[:1] + (-1, n_r)), 1, 2), grid)
+    star = dict(star, m=-np.asarray(star["m"]))
+    G3 = np.stack(np.unravel_index(np.asarray(flat), grid), -1)          # G mod N: same e^{-iG.r}
+    io = dict(xi_io or {})
+    fit = xf.fit_or_read_xi(left, right, pts, kvecs=kvecs, grid=grid, sphere_G=G3,
+                            sphere_mask=np.asarray(mask) > 0, rcond=rcond, family="sigma_t3",
+                            star=star, **io)
+    del left
+    X = n_nu * ns
+    par = jnp.asarray(parents)
+    # sources ξ_ν e_σ (``gather_from_box``'s norm='forward': ξ̃ / N_r^{1/2}) at the parents as
+    # B R: Q, the range, at most X / XI_OVERSAMPLE vectors, weight W = (T_G + x_k)^{-1/2} with
+    # x_k = a_k + Ω_min − E_max (the kernel's 1/x floor)
+    xk = np.asarray(st["a_k"])[parents] + float(st["om_min"]) - float(st["E_max"])
+    w = jnp.where(mask[par] > 0, 1.0 / jnp.sqrt(jnp.maximum(jnp.asarray(st["kin"])[par], 0.0)
+                                               + jnp.asarray(xk)[:, None]), 1.0)
+    Bv, R, ranks = source_basis(
+        jnp.asarray(fit["xi"])[par] / np.sqrt(n_r), jnp.asarray(st["psi_L"])[par], ns=ns,
+        weight=w, chalf=None if fit["chalf"] is None else jnp.asarray(fit["chalf"])[par],
+        rank_cap=X // xf.XI_OVERSAMPLE)
+    del fit
+    lap(f"xi fit (whole zone: {len(star['parent'])} right blocks; star transport miss "
+        f"{miss:.0e}; parents kept) + source basis (rank {int(ranks.min())}-{int(ranks.max())})",
+        Bv, R)
+    # (5)-(6) G^l between ξ at the parents (K's Gram moments), in parent chunks whose output
+    # takes at most 40 % of the device room; held on the device when every parent fits at once,
+    # else each chunk is moved to host RAM and one node's tile comes back per kernel call
+    coef = jnp.asarray(coef_of(parents))
+    p1 = int(coef.shape[-1])
+    static = any(K_st)
+    if static:                     # one more row, T_0 alone: the static Gram G⁰ = (QS)†(QS)
+        coef = jnp.concatenate([coef, jnp.zeros((1,) + coef.shape[1:], coef.dtype)
+                                .at[0, :, 0].set(1.0)])
+    n_g = int(coef.shape[0])
+    from common.gpu_utils import shared_device_room
+    room = (shared_device_room("sigma_high_band T3 parent Greens") if green_bytes is None
+            else green_bytes)
+    room = float(room) if isinstance(room, (int, float)) else 0.0   # RoomExhausted: one parent
+    per_parent = 16.0 * n_g * (X * X + int(Bv.shape[1]) ** 2)
+    n_chunk = max(1, min(n_par, int(0.4 * room // per_parent)))
+    on_device = n_chunk == n_par
+    G = None if on_device else np.empty((n_g, n_par, X, X), np.complex128)
+    for c0 in range(0, n_par, n_chunk):
+        sel = np.arange(c0, min(n_par, c0 + n_chunk))
+        g = _t3_sources_green(jnp.asarray(hbr.chebyshev_moments_high(
+            k_subset_context(ctx, parents[sel]), Bv[sel], coef=coef[:, sel], gram=True)),
+            R[sel])
+        if on_device:
+            G = g                                                          # (n_g, n_par, X, X)
+        else:
+            G[:, sel] = np.asarray(g)
+        del g
+    del Bv, R
+    ph = jnp.asarray(xf.point_phase(kvecs[parents], pts, grid))            # (n_par, n_ν)
+    pp = jnp.repeat(ph, ns, axis=-1)                                       # Bloch phase per (ν, σ)
+    n_apply = (p1 // 2) * int(np.sum(ranks))
+    lap(f"G between xi at the parents (moments; {-(-n_par // n_chunk)} chunk(s), "
+        f"{'device' if on_device else 'host'})", *([G] if on_device else []))
+    # (7) W̃ at ν on the wedge rows (modes padded to one K, zero fields); (8) ψ faces at ν
+    g_pts = [gbox[ir][:, pts] * jnp.asarray(xf.point_phase(r["q"], pts, grid))[None]
+             for ir, r in enumerate(rows)]
+    k_max = max(int(r["K"]) for r in rows)
+    g_nu = jnp.stack([jnp.pad(g[:int(r["K"])], ((0, k_max - int(r["K"])), (0, 0)))
+                      for g, r in zip(g_pts, rows)])
+    om = jnp.asarray(np.stack([np.pad(np.asarray(r["omega"], np.float64), (0, k_max - int(r["K"])),
+                                      constant_values=1.0) for r in rows]))
+    side = int(mesh.shape["x"])
+    nb = -(-n_a // side) * side
+    u = jnp.stack([ubox(int(kp))[:, pts].reshape(n_a, ns, n_nu) for kp in parents])
+    u = u * ph[:, None, None, :]
+    u = _pack_points(jnp.pad(u, ((0, 0), (0, nb - n_a), (0, 0), (0, 0))), inverse, 3)
+    nmu, mun = jax.jit(lambda a: (a, jnp.transpose(a, (0, 2, 3, 1))), out_shardings=(
+        NamedSharding(mesh, PSI_NMU_SPEC), NamedSharding(mesh, PSI_MUN_SPEC)))(u)
+    prepared = green_operand_program(mesh, "axis")(mun, nmu, nmu, mun)
+    del u, nmu, mun
+    # (9) the executor's Σ node per Laplace node
+    q_op = QirrOperator(values=None, trs_rule="pair_transpose", **{
+        name: tables[name] for name in ("irr_idx", "sym_idx", "sym_perm", "L_table",
+                                        "q_irr_frac", "n_sym_spatial", "full_rows")})
+    kern = _get_sigma_kij_kernel(
+        mesh_xy=mesh, kgrid=kgrid, brackets=None, layout="face",
+        face_shape=(n_par, nb, nu_p, ns), face_band_extent=nb, k_unfold_plan=plan,
+        q_wedge=q_op, sum_layout="axis", green_operand=True)
+    pair = dataclasses.replace(q_op, values=None, load=None, trs_rule="pair_transpose")
+    load = pair.with_load(mesh).load
+    partner = bool(np.any(np.asarray(pair.load_tables(mesh).trs)))
+    g_load = sigma_kconv_tables(mesh, plan)
+    rep = NamedSharding(mesh, P())
+    w_sh, g_sh = NamedSharding(mesh, P(None, "x", "y")), NamedSharding(mesh, GREEN_OPERAND_SPEC)
+
+    @partial(jax.jit, out_shardings=(w_sh, w_sh, g_sh))
+    def node_operands(G_l, pp, g_nu, om, tau_l, inverse):
+        # (T3-3) W̃^l on the wedge rows and the Bloch-phased parent Green G̃^l, packed to ν
+        W = jax.vmap(lambda g, o: t3_w_tilde(g, o, tau_l[None])[0][0])(g_nu, om)
+        W = _pack_points(_pack_points(W, inverse, 1), inverse, 2)
+        G_l = G_l * (pp[:, :, None] * jnp.conj(pp)[:, None, :])
+        Gl = _pack_points(_pack_points(G_l.reshape(n_par, n_nu, ns, n_nu, ns), inverse, 1),
+                          inverse, 3)
+        return W, jnp.conj(W), Gl
+    @partial(jax.jit, out_shardings=(w_sh, w_sh, g_sh))
+    def static_operands(G_0, pp, g_st, inverse):
+        # the static remainder's W̃^st = ½ Σ_j (−1) g̃^st_j g̃^st_j† and the static Gram G⁰
+        W = jax.vmap(lambda g: t3_w_tilde(g, jnp.ones(g.shape[0]), jnp.zeros(1),
+                                          -jnp.ones(g.shape[0]))[1])(g_st)
+        W = _pack_points(_pack_points(W, inverse, 1), inverse, 2)
+        G_0 = G_0 * (pp[:, :, None] * jnp.conj(pp)[:, None, :])
+        G0 = _pack_points(_pack_points(G_0.reshape(n_par, n_nu, ns, n_nu, ns), inverse, 1),
+                          inverse, 3)
+        return W, jnp.conj(W), G0
+    put = lambda x: device_put_process_local(np.asarray(x), rep)
+    # one node's parent Green, replicated on the mesh: from host RAM, or resharded from the
+    # device it was formed on (the fit's arrays are committed to their own one-device mesh)
+    g_tile = lambda i: device_put_process_local(G[i], rep)
+    E0, M0, e_ref_d = put(np.zeros((n_par, nb))), put(np.zeros((n_par, nb), bool)), put(e_ref)
+    inverse_d = jnp.asarray(inverse)
+    A = np.zeros((n_par, n_a, n_tau), np.complex128)
+    lap("W~ / faces / kernel setup", *prepared)
+    for l in range(n_tau):
+        W, Wt, Gl = node_operands(g_tile(l), pp, g_nu, om, jnp.float64(tau[l]), inverse_d)
+        out = kern(*prepared, E0, M0, e_ref_d, put(np.complex128(-1j * tau[l])), W,
+                   Wt if partner else None, load, g_load, Gl)
+        A[:, :, l] = -float(nk) * np.einsum("pii->pi", np.asarray(gather_to_host(out)))[:, :n_a]
+    C = np.zeros((n_par, n_a), np.complex128)
+    if static:                     # C(k, a) = ψ̃†[G⁰ ⋆ W̃^st]ψ̃: one more kernel call at t = 0
+        ks_max = max(K_st)
+        g_st = jnp.stack([jnp.pad(g[int(r["K"]):], ((0, ks_max - ks), (0, 0)))
+                          for g, r, ks in zip(g_pts, rows, K_st)])
+        W, Wt, G0 = static_operands(g_tile(n_tau), pp, g_st, inverse_d)
+        out = kern(*prepared, E0, M0, e_ref_d, put(np.complex128(0.0)), W,
+                   Wt if partner else None, load, g_load, G0)
+        C = -float(nk) * np.einsum("pii->pi", np.asarray(gather_to_host(out)))[:, :n_a]
+    lap("executor Sigma nodes (Hadamard + k-FFT + projection)")
+    for p_, kp in enumerate(parents):
+        A[p_] = multiplet_mean(A[p_][None], e_qp[kp][None])[0]
+        C[p_] = multiplet_mean(C[p_][None, :, None], e_qp[kp][None])[0, :, 0]
+    return dict(kind="t3", A=A, C=C, tau=tau, alpha=alpha, e_ref=e_ref, nk=nk, star_of=star_of,
+                lo=st["lo"], hi=st["hi"], n_apply=n_apply, n_xi=n_nu, n_out=n_par, X=X,
+                p1=p1, pts=pts, n_static=int(sum(K_st)), points=source,
+                rank_min=int(ranks.min()), rank_max=int(ranks.max()))
+
+
+def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy,
+                       xi_ratio=4.0, print_fn=print, e_margin_ry=0.05, rcond=1e-12,
+                       vector_batch=16, seed=0, rel_tol=1e-10, green_bytes=None):
+    """T3 Σ^H (§7) for every Σ-window state on every k parent: the run route.
+
+    The run objects (:func:`_tail_setup`), the planner's excluded-spectrum Laplace
+    window (:func:`tail_laplace_rule`; x = ε_h + Ω_j − E over the excluded
+    enclosures [a_k, b_k], the valid poles and the window energies + ``e_margin_ry``),
+    each k's per-node Chebyshev rows (:func:`node_coefficients`, E₀ = E_max), then
+    :func:`t3_executor_tail` with ``N_ξ = round(xi_ratio · N_μ)`` (whole orbits: at
+    most that many points), or the compressed screening's point set when this run's
+    screening wrote one (``tmp/xi_chi_pass1.h5``; ``complement_green.xi_file_io``), and
+    the ξ file ``tmp/xi_sigma_t3.h5``.  Returns its tail (``A (n_parent, n_a, n_tau)``,
+    ``tau``, ``alpha``, ``e_ref``, the star map) with the stage ``profile``.
     """
     import os
     import time
-    from isdf import xi_fit as xf
-    from isdf.xi_fit import point_phase
-    from . import complement_green as cg
-    from centroid.sketch_select import sketch_rows_default
+    from .complement_green import xi_file_io
     st = _tail_setup(fit=fit, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
                      band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn,
                      e_margin_ry=e_margin_ry, rcond=rcond, static_only=False,
                      band_range=None, vector_batch=vector_batch, label="T3")
-    hbr, ctx, nk, rows, entries = st["hbr"], st["ctx"], st["nk"], st["rows"], st["entries"]
-    grid, flat, mask, psi = st["grid"], st["flat"], st["mask"], st["psi"]
-    n_a, ns, a_k, b_k, e_qp = st["n_a"], st["ns"], st["a_k"], st["b_k"], st["e_qp"]
-    kvecs, star_of, E_max, om_min = st["kvecs"], st["star_of"], st["E_max"], st["om_min"]
+    nk, rows, grid, e_qp = st["nk"], st["rows"], st["grid"], st["e_qp"]
+    a_k, b_k, E_max, om_min = st["a_k"], st["b_k"], st["E_max"], st["om_min"]
     prof = {"setup (fields, H context, gates)": time.perf_counter() - st["t0"]}
     t0 = time.perf_counter()
 
@@ -1179,121 +1460,40 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     n_xi = int(round(float(xi_ratio) * int(meta.n_rmu)))
     if not 0 < n_xi <= n_r:
         raise ValueError(f"GATE sigma_high_band_xi: N_xi = {n_xi} outside (0, {n_r}]")
-    # Laplace rule (valid Ω only: every mode is a pole) and per-node Chebyshev rows per k'
+    # Laplace window (valid Ω only: every mode is a pole) and per-node Chebyshev rows per k'
     E_min = float(e_qp.min()) - float(e_margin_ry)
     om_max = max(float(r["omega"].max()) for r in rows if r["K"])
     x_min = float(a_k.min()) + om_min - E_max
     x_max = float(b_k.max()) + om_max - E_min
-    tau, alpha, _ = tail_laplace_rule(x_min, x_max, rel_tol=rel_tol)
     e_ref = E_max
+    tau, alpha, _ = tail_laplace_rule(x_min, x_max, rel_tol=rel_tol, e_ref=e_ref)
     rows_c = [node_coefficients(a_k[t], b_k[t], tau, alpha, e_ref, om_min, x_min,
                                 rel_tol=rel_tol) for t in range(nk)]
     p1 = max(c.shape[-1] for c in rows_c)
     coef = jnp.asarray(np.stack([np.pad(c, ((0, 0), (0, p1 - c.shape[-1]))) for c in rows_c], 1))
-    lap("Laplace rule + Chebyshev rows (host)", coef)
-    # box functions
-    gbox = [scatter_to_box(r["g"], jnp.asarray(r["flat"]), grid).reshape(r["K"], n_r)
-            for r in rows]
-    ubox = [scatter_to_box(psi[k], flat[k], grid).reshape(n_a * ns, n_r) for k in range(nk)]
-    lap("box functions (g, u)", *gbox, *ubox)
-    # (C1)-(C2) the second fit (``isdf.xi_fit``) on the Σ family: left = window u_akσ at
-    # every k, right = conj(ĝ_jq) at m = −q (k − q = k' + G₀): points from the product
-    # sketch, ξ per k' on its sphere (unitary convention), sources ξ_ν e_σ
-    left = jnp.stack([u.T for u in ubox])                                  # (nk, n_r, n_a ns)
-    right = [(-np.asarray(r["q"], np.float64), jnp.conj(g)) for r, g in zip(rows, gbox)]
-    io = cg.xi_file_io(config, wfn)
+    lap("Laplace window + Chebyshev rows (host)", coef)
+    # ξ files beside zeta_q.h5; ONE point set with this run's compressed screening
+    io = xi_file_io(config, wfn)
     tmp = io.pop("tmp")
-    # ONE point set with the compressed screening when this run wrote it (its sketch holds
-    # the Sigma products' proxy, ``screening_compressed.select_points(sigma=True)``)
-    pts = xf.read_xi_points(os.path.join(tmp, "xi_chi_pass1.h5"), grid) if io["write"] else None
-    if pts is None:
-        sk = xf.product_sketch(left, right, sketch_rows_default(n_xi), kvecs=kvecs, grid=grid,
-                               seed=seed)
-        pts = xf.select_points(sk, n_xi)
-        del sk
-    n_xi = len(pts)
-    lap("points (shared with the screening, or pivoted QR)")
-    G3 = np.stack(np.unravel_index(np.asarray(flat), grid), -1)          # G mod N: same e^{-iG.r}
-    fit = xf.fit_or_read_xi(left, right, pts, kvecs=kvecs, grid=grid, sphere_G=G3,
-                            sphere_mask=np.asarray(mask) > 0, rcond=rcond, family="sigma_t3",
-                            path=os.path.join(tmp, "xi_sigma_t3.h5"), **io)
-    X = n_xi * ns
-    # sources ξ_ν e_σ (FFT norm='forward') as B R: Q, the range, at most X / XI_OVERSAMPLE,
-    # weight W = (T_G + x_k)^{-1/2} with x_k = a_k + Ω_min − E_max (the kernel's 1/x floor)
-    w = jnp.where(mask > 0, 1.0 / jnp.sqrt(jnp.maximum(jnp.asarray(st["kin"]), 0.0)
-                                          + jnp.asarray(a_k + om_min - E_max)[:, None]), 1.0)
-    Bv, R, ranks = cg.source_basis(fit["xi"] / np.sqrt(n_r), st["psi_L"], ns=ns, weight=w,
-                                   chalf=fit["chalf"], rank_cap=X // xf.XI_OVERSAMPLE)
-    lap("xi fit + sources per k'", Bv, R)
-    # W̃^l per row at the points, χ per entry
-    Wall = jnp.stack([t3_w_tilde(gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None],
-                                 r["omega"], tau)[0] for ir, r in enumerate(rows)])
-    ph_k = jnp.asarray(point_phase(kvecs, pts, grid))                       # (nk, n_xi)
-    chi = []
-    for ir, k, kt, g0 in entries:
-        u = ubox[k][:, pts].reshape(n_a, ns, n_xi)
-        u = u * (ph_k[k] * jnp.conj(ph_k[kt]))[None, None, :]
-        chi.append(jnp.transpose(u, (0, 2, 1)).reshape(n_a, X))
-    chi = jnp.stack(chi)
-    lap("W~ (modes at the points) + chi", Wall, chi)
-    e_kt = jnp.asarray([ent[2] for ent in entries], jnp.int32)
-    e_r = jnp.asarray([ent[0] for ent in entries], jnp.int32)
-    multi = mesh_xy is not None and int(getattr(mesh_xy, "devices", np.zeros(1)).size) > 1
-    # One process seeing several devices: the stored G is a global array this process
-    # addresses whole.  Several processes: G would span processes while chi/W~ are
-    # process-local, so every process runs the single-device chunked route (replicated).
-    route = (("stored" if multi and jax.process_count() == 1 else "chunked")
-             if green == "auto" else str(green))
-    if route == "chunked":
-        n_chunk = max(1, min(nk, int(float(green_bytes) // (16.0 * len(tau) * X * X))))
-        A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)
-        ekt = np.asarray(e_kt)
-        for c0 in range(0, nk, n_chunk):
-            kidx = np.arange(c0, min(nk, c0 + n_chunk))
-            sel = np.flatnonzero((ekt >= kidx[0]) & (ekt <= kidx[-1]))
-            if sel.size == 0:
-                continue
-            G = _t3_sources_green(hbr.chebyshev_moments_high(
-                k_subset_context(ctx, kidx), Bv[kidx], coef=coef[:, kidx], gram=True), R[kidx])
-            A_e[:, sel, :] = np.asarray(_t3_contract_stored(
-                jnp.asarray(G), chi[sel], Wall, jnp.asarray(ekt[sel] - kidx[0], jnp.int32),
-                e_r[sel]))
-            del G
-    elif route == "stored":
-        G = _t3_sources_green(hbr.chebyshev_moments_high(
-            ctx, Bv, coef=coef, gram=True, mesh=mesh_xy if multi else None), R)  # (n_tau, nk, X, X)
-        A_e = np.asarray(_t3_contract_stored(jnp.asarray(G), chi, Wall, e_kt, e_r))
-        del G
-    elif route == "stream":
-        A0 = jnp.zeros((len(tau), len(entries), n_a), jnp.complex128)
-        carry = hbr.chebyshev_moments_high(
-            ctx, Bv, n_moments=p1, gram=True, consume=_t3_consume,
-            init=(A0, chi, Wall, coef, e_kt, e_r, jnp.zeros(ns), R))
-        A_e = np.asarray(carry[0])                                           # (n_tau, n_e, n_a)
-    else:
-        raise ValueError(f"sigma_high_band_t3: green must be auto | chunked | stream | stored, "
-                         f"got {green!r}")
-    lap(f"G between xi ({route}: moments + contraction)")
-    n_apply = (p1 // 2) * int(np.sum(ranks))
-    # (X7) assembly
-    n_out = int(star_of.max()) + 1
-    star_size = np.bincount(star_of)
-    A = np.zeros((n_out, n_a, len(tau)), np.complex128)
-    for e, (ir, k, kt, g0) in enumerate(entries):
-        Ae = multiplet_mean(np.moveaxis(A_e[:, e, :], 0, -1)[None], e_qp[k][None])[0]
-        A[int(star_of[k])] += float(rows[ir]["m"]) / float(star_size[star_of[k]]) * Ae
-    lap("(X7) assembly (host)")
+    scr = str(getattr(getattr(config, "screening", None), "high_band", "off"))
+    shared = (os.path.join(tmp, "xi_chi_pass1.h5")
+              if scr == "compressed" and (io["write"] or io["restart"]) else None)
+    tail = t3_executor_tail(st, n_xi=n_xi, tau=tau, alpha=alpha, e_ref=e_ref,
+                            coef_of=lambda kidx: coef[:, np.asarray(kidx)], seed=seed,
+                            rcond=rcond, green_bytes=green_bytes,
+                            xi_io=dict(io, path=os.path.join(tmp, "xi_sigma_t3.h5")),
+                            shared_points=shared, lap=lap)
     wall = time.perf_counter() - st["t0"]
-    msg = (f"sigma_high_band (T3, {route} G): N_xi {n_xi} ({xi_ratio:g} N_mu), X {X}, "
-           f"source rank {int(ranks.min())}-{int(ranks.max())}, "
-           f"{len(tau)} Laplace nodes, degree {p1 - 1}, {len(entries)} entries, "
-           f"{n_apply} H-applications, total {wall:.1f} s; "
+    msg = (f"sigma_high_band (T3, executor): N_xi {tail['n_xi']} ({xi_ratio:g} N_mu, "
+           f"orbit-closed, {tail['points']}), X {tail['X']}, source rank "
+           f"{tail['rank_min']}-{tail['rank_max']}, {len(tau)} Laplace nodes, degree "
+           f"{tail['p1'] - 1}, {tail['n_out']} k parents, {tail['n_apply']} H-applications, "
+           f"total {wall:.1f} s; "
            + "; ".join(f"{k} {v:.1f} s" for k, v in prof.items()))
     log.info(msg)
     print_fn("  " + msg)
-    return dict(kind="t3", A=A, tau=tau, alpha=alpha, e_ref=e_ref, nk=nk, star_of=star_of,
-                lo=st["lo"], hi=st["hi"], n_apply=n_apply, wall_s=wall, n_xi=n_xi, n_out=n_out,
-                profile=prof)
+    tail.update(wall_s=wall, profile=prof)
+    return tail
 
 
 def t3_on_shell(tail, efermi_ry, *, eta):
@@ -1305,7 +1505,8 @@ def t3_on_shell(tail, efermi_ry, *, eta):
     def on_shell(omega_kn_ry):
         E_abs = np.asarray(omega_kn_ry, np.float64) + float(efermi_ry)
         rep = np.array([np.flatnonzero(star_of == s)[0] for s in range(tail["n_out"])])
-        val, der = evaluate_on_shell(tail["A"][:, :, None, :], np.zeros(tail["A"].shape[:2] + (1,)),
+        C = tail.get("C", np.zeros(tail["A"].shape[:2]))
+        val, der = evaluate_on_shell(tail["A"][:, :, None, :], np.asarray(C)[:, :, None],
                                      tail["tau"], tail["alpha"], E_abs[rep][:, :, None],
                                      e0=tail["e_ref"], eta=eta, nk=tail["nk"])
         return val[star_of][:, :, 0], der[star_of][:, :, 0]

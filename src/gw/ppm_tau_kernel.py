@@ -495,7 +495,8 @@ def plan_sigma_pole_slabs(
 def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_extent,
                           energy_windows, k_unfold_plan, q_wedge, static=False,
                           sum_layout="axis", defer_finish=False,
-                          pole_slab_spec: tuple[int, int, int] | None = None):
+                          pole_slab_spec: tuple[int, int, int] | None = None,
+                          green_operand: bool = False):
     """Σ_k(τ) for W(τ) on the q wedge, row pass by row pass (``gw.subtile_stream``).
 
         Σ_mn(k) = Σ_{μ ∈ passes} Σ_ν ψ*_m(μ) [G ⋆ W](k)_{μν} ψ_n(ν)
@@ -529,6 +530,15 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     read the interaction by the wedge's conj rule (no partner tile, ``W_pt``
     None) and the Green's real weights give its partner as conj(G) on the
     mode-7 load (no partner GEMM).
+
+    ``green_operand`` (``sigma_high_band``'s T3 tail only): the kernel takes a
+    trailing operand ``G_H`` ``(n_parent, n_rmu, ns, n_rmu, ns)`` at
+    ``P(None, 'x', None, 'y', None)``, a precomputed parent Green (the excluded
+    spectrum between interpolating vectors, ``gw.sigma_high_band``) that each
+    pass cuts to its rows and ADDS to the band Green, G = G_bands + G_H.
+    ``G_H`` must be Hermitian (a real Laplace node), so its antiunitary partner
+    is ``conj(G_H)``.  Dynamic, unbracketed, full-window kernels only; with the
+    flag off the program is the one above.
     """
     from common.contract_bands import contract_bands_block_reshard
     from common.fft_helpers import (kconv_backend, klead_unfold_scratch_bytes,
@@ -557,6 +567,10 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             f"the Green's {g_tables.lsrc.shape[1]}; the faces carry {n_rmu} centroids x {ns}")
     partner = int(has_antiunitary_rows(k_unfold_plan) and not static)
     n_w = int(w_tables.n_parent)
+    if green_operand and (static or energy_windows or brackets is not None
+                          or pole_slab_spec is not None):
+        raise ValueError("Sigma tau: a precomputed Green operand (green_operand) is served "
+                         "by the dynamic, unbracketed, full-window kernel only")
     selectors = (None,) if brackets is None else tuple(
         (int(lo), None if hi is None else int(hi)) for lo, hi in brackets)
     n_br = len(selectors)
@@ -622,7 +636,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
 
     def _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                     E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load,
-                    pass_w_fn, slab_windows=None):
+                    pass_w_fn, slab_windows=None, G_H=None):
         if load is None or g_load is None:
             raise ValueError("Sigma tau: W on the q wedge and the Green kconv call need their device "
                              "load tables (load, g_load = sigma_kconv_tables)")
@@ -653,9 +667,10 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
             (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
 
-        def one_pass(accs, W, Wt, rows, left, w_load, g_pass, rows_live=None):
+        def one_pass(accs, W, Wt, rows, left, w_load, g_pass, rows_live=None, gh=None):
             # ``rows_live``: a padded window's live rows [lo, hi); the
             # k-convolutions skip the rest and return them zero.
+            # ``gh``: the pass's rows of the precomputed Green operand (green_operand).
             # With use_fused_w=True, Mode 9 scalar W unfold+IFFT is fused directly
             # into Mode 7 (zero W_R HBM materialization!).
             w_prep = None if use_fused_w else kconv9(W, Wt, w_load, live=rows_live)
@@ -674,6 +689,8 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                     phases=phases_all, layout=sum_layout, gemm=gemm,
                     k_unfold_plan=k_unfold_plan, real_weights=static_rw,
                     band_range=bounds_b, right=g_right if sum_layout == "axis" else None)
+                if gh is not None:
+                    G = _add_green_operand(G, gh)
                 if output_blocks == (None,):
                     sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
                                        live_in=rows_live)
@@ -752,7 +769,8 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             accs, _ = jax.lax.scan(_slab_step, accs, slab_windows, unroll=1)
         elif whole:
             Wp, Wtp = pass_w_fn(None)
-            accs = one_pass(accs, Wp, Wtp, green_window(), jnp.conj(left_all), load, g_load)
+            accs = one_pass(accs, Wp, Wtp, green_window(), jnp.conj(left_all), load, g_load,
+                            gh=G_H)
         else:
             def step(s, lo, hi, accs):
                 # The pass's window: W's and the ψ rows, the projection rows
@@ -764,7 +782,9 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                                 jnp.conj(window_rows(left_all, mesh_xy, s, R, axis=3, live=(lo, hi))),
                                 window_load(load, mesh_xy, s, lo, hi, R),
                                 window_load(g_load, mesh_xy, s, lo, hi, R, ns),
-                                jnp.stack([lo, hi]).astype(jnp.int32))
+                                jnp.stack([lo, hi]).astype(jnp.int32),
+                                gh=None if G_H is None else window_rows(
+                                    G_H, mesh_xy, s, R, axis=1, spec=GREEN_OPERAND_SPEC))
             accs = scan_passes(windows, step, accs)
         if defer_finish:
             if brackets is None:
@@ -791,6 +811,21 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
 
     from distrib_la import cuda_lhs_jit
     _sig_jit = (partial(cuda_lhs_jit, mesh_xy) if sum_layout == "face" else jax.jit)
+    if green_operand:
+        @partial(_sig_jit, donate_argnums=(8, 12))
+        def kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                   E_A, mask_A, E_ref_A, t_node, W_q, W_pt, load, g_load, G_H):
+            def _pass_w(s):
+                if s is None:
+                    return W_q, W_pt
+                return (window_rows(W_q, mesh_xy, s, R, axis=1, spec=w_spec),
+                        None if W_pt is None else window_rows(W_pt, mesh_xy, s, R, axis=1,
+                                                              spec=w_spec))
+            G_H = jax.lax.with_sharding_constraint(G_H, NamedSharding(mesh_xy, GREEN_OPERAND_SPEC))
+            return _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                               E_A, mask_A, None, None, E_ref_A, t_node, load, g_load, _pass_w,
+                               G_H=G_H)
+        return kernel, price
     if energy_windows:
         kernel = partial(_sig_jit, donate_argnums=(10,))(_kernel_impl)
     else:
@@ -830,6 +865,22 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     return kernel, price
 
 
+#: Placement of a precomputed parent Green operand ``(n_parent, μ, s, ν, s')``:
+#: μ on X, ν on Y, the Green build's own centroid-major order.
+GREEN_OPERAND_SPEC = P(None, "x", None, "y", None)
+
+
+def _add_green_operand(G, gh):
+    """``G + G_H`` for the band Green ``G`` (:class:`ParentGreen`) and a Hermitian
+    precomputed parent tile ``gh`` of the same rows: the partner an antiunitary
+    row reads gains ``conj(G_H)`` (``G_H`` is a real-node Green, its weights are real)."""
+    from .greens_function_kernel import ParentGreen
+    gh = gh.astype(G.G.dtype)
+    if G.transpose is None:
+        return ParentGreen(G.G + gh, None, G.conj_partner)
+    return ParentGreen(G.G + gh, G.transpose + jnp.conj(gh), False)
+
+
 def _get_sigma_kij_kernel(
     *, mesh_xy: Mesh, kgrid: tuple[int, int, int],
     brackets: tuple[tuple[int, int], ...] | None = _NO_BRACKETS,
@@ -841,6 +892,7 @@ def _get_sigma_kij_kernel(
     sum_layout: str = "axis",
     defer_finish: bool = False,
     pole_slab_spec: tuple[int, int, int] | None = None,
+    green_operand: bool = False,
 ) -> Callable[..., jax.Array]:
     """Cache the bounded scalar spatial node with runtime Green/W load tables.
 
@@ -848,7 +900,9 @@ def _get_sigma_kij_kernel(
     table for a full-zone source. The public scalar executor creates that
     identity metadata without changing the source's storage or read. W and
     its complex antiunitary partner remain runtime operands; every row's
-    W preparation serves all band brackets.
+    W preparation serves all band brackets.  ``green_operand``: the kernel
+    also takes a precomputed Hermitian parent Green ``G_H`` added to the band
+    Green (:func:`_sigma_subtile_kernel`; the T3 Σ tail).
     """
     if layout not in ("face", "axis") or face_shape is None or k_unfold_plan is None:
         raise ValueError("Sigma tau requires canonical face shapes and a typed parent unfold plan.")
@@ -863,14 +917,15 @@ def _get_sigma_kij_kernel(
            ffi_dial_key(), kconv_backend(mesh_xy, kgrid), brackets, layout, face_shape,
            face_band_extent, bool(energy_windows),
            k_unfold_plan, q_wedge.wedge_key(), bool(static), sum_layout, defer_finish,
-           slab_key)
+           slab_key) + (("green_operand",) if green_operand else ())
     if key in _sigma_kij_kernel_cache:
         return _sigma_kij_kernel_cache[key]
     kernel, price = _sigma_subtile_kernel(
         mesh_xy=mesh_xy, kgrid=kgrid, brackets=brackets, face_shape=face_shape,
         face_band_extent=face_band_extent, energy_windows=energy_windows,
         k_unfold_plan=k_unfold_plan, q_wedge=q_wedge, static=static, sum_layout=sum_layout,
-        defer_finish=defer_finish, pole_slab_spec=slab_key)
+        defer_finish=defer_finish, pole_slab_spec=slab_key,
+        **({"green_operand": True} if green_operand else {}))
     kernel.price = price
     kernel._uses_face_summa = (sum_layout == "face")
     _sigma_kij_kernel_cache[key] = kernel
