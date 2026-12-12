@@ -659,8 +659,9 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         y_train.append(s[:, None] * Q * nrm[None, :])          # v^1/2 Fp
         y_con.append(s[:, None] * Q)                           # v^1/2 Q_F
     st["ranks_F"] = [int(Q.shape[1]) for Q in Qf]
-    if all(int(Q.shape[1]) == int(Q.shape[0]) for Q in Qf):
-        two_blocks = False            # span F = the whole density sphere: j = 1 is exact
+    if all(int(Q.shape[1]) == int(np.sum(np.asarray(f["sqrt_v"]) > 0))
+           for Q, f in zip(Qf, fields)):
+        two_blocks = False            # span F = every v > 0 row (range of K): j = 1 is exact
 
     def tick(name, t0):
         st["times"][name] = st["times"].get(name, 0.0) + time.perf_counter() - t0
