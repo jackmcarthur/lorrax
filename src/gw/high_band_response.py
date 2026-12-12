@@ -876,10 +876,15 @@ _SOLVER_VECTORS = {("chebyshev", False): 5, ("chebyshev", True): 5, ("cg", False
 
 
 def _device_budget(memory_budget, mesh=None):
-    """Bytes a χ_H block may use per device: ``memory_budget`` or 80 % of the
-    smallest free pool among the (local) devices used.
+    """Bytes a χ_H block may use per device: ``memory_budget`` or 80 % (60 % on a
+    mesh) of the smallest free pool among the (local) devices used.
 
-    None when the backend reports no memory statistics (CPU): no blocking."""
+    The mesh fraction is lower because an allocation failure on ONE device
+    leaves the others waiting in the density psum (a hang, not an error):
+    measured 2026-12-11, MoS2 2-GPU χ_H(2i) at 80 % failed a 26.5 GiB temp
+    allocation on device 1 under on-demand allocation and stalled device 0 in
+    the NCCL rendezvous.  None when the backend reports no memory statistics
+    (CPU): no blocking."""
     if memory_budget is not None:
         return float(memory_budget)
     devs = ([d for d in mesh.devices.flat if d.process_index == jax.process_index()]
@@ -893,7 +898,7 @@ def _device_budget(memory_budget, mesh=None):
         if not st or "bytes_limit" not in st:
             return None
         free.append(float(st["bytes_limit"] - st.get("bytes_in_use", 0)))
-    return 0.8 * min(free) if free else None
+    return (0.8 if mesh is None else 0.6) * min(free) if free else None
 
 
 def _guess_field_block(ctx, backend, z, budget, rows=None):
