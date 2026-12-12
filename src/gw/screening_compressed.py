@@ -45,22 +45,27 @@ F^dag K F of that module's chi_H when the ISDF is exact (more points than the
 rank of the products), and (B7) is exactly its K F.
 
 Cost (N ~ system size; the per-k' and per-q pieces):
-  ISDF fit  N_r N_xi N_v per k + N_r N_xi m per wedge q + N_r N_xi N_k log N_k (the
-            cross-Grams are one k-grid convolution, B~_q = 0 off the wedge) + N_xi^3 and
-            N_G N_r N_xi per k' (pseudo-inverse, slab DFT to the sphere)      N^3, N_k log N_k
-  Chebyshev p * min(2 N_xi, ns N_G) H-applications per k'    N^3 (pass 1: p, pass 2: p/2)
+  ISDF fit  N_r N_xi N_v per k + N_r N_xi m per wedge q + N_q N_r N_xi per k' (the
+            cross-Grams as a direct wedge-q sum, B~_q = 0 off the wedge) + N_xi^3 and
+            N_G N_r N_xi per k' (pseudo-inverse, slab DFT to the sphere)      N^3
+  Chebyshev p/2 * min(2 N_xi, ns N_G) H-applications per k' (moments)       N^3
   G_s tiles N_s (r^2 + 2 N_xi r) 2 N_xi per k'               N^3
-  kappa     N_s (2 N_xi)^2 N_k log N_k (FFT over the k grid)
-  back-proj N_s ns^2 N_r N_xi N_k log N_k + N_xi N_r log N_r + D N_xi m per q
-Memory: sources N_xi x N_G per k', M_s r^2 per k' and term (and eta_s r x N_G in pass 1),
-kappa tiles.  The PoC keeps M_s for every k' and term because the range compression
-r = rank S_k' < 2 N_xi saves H-applications on small cells; the memory-class layout
-streams column tiles of S through the vector recurrence instead (G_s(:, tile) = S^dag
-eta_s(tile), back-projection of the same tile), memory N_k (2 N_xi + N_s n_tile) N_G,
-H-applications N_k 2 N_xi p: the same O(N^3).
+  kappa     N_s N_q (n_occ + 1) (2 N_xi)^2 per k' (direct wedge sum)
+  back-proj N_s N_q ns^2 n_occ N_r N_xi per k' + N_u N_q N_xi N_r log N_r per k'
+Layout (campaign lane L3, "k'-owner streaming, reduce-only"): every stage after the
+points is per k' or a k-sum that is LINEAR in the per-k' objects and ends in a small
+output (forms m x m, back-projection D x m per (u, q)); the kappa and back-projection
+k-sums are direct sums over (owned k', wedge q), k = k' - q.  Process p reduces its own
+block of k' rows (:func:`owned_kprimes`; groups of processes share a row by panels of its
+source basis when P > N_k) and ONE all-reduce per pass sums the outputs; the k' of a block
+are streamed in chunks under :data:`LAYOUT_BYTES` (M_s, eta, G tiles, back-projection
+blocks exist for one chunk), pass 1's M_s waits in host RAM for pass 2.  Per process:
+the context (u_occ on the box at every k), the fields, the sources of its own rows, the
+forms/back-projection accumulators.  The points: a gauge-invariant sketch, orbit-closed,
+pivoted Gram-Schmidt split over the processes' box-point blocks.
 
-Scope: the proof of concept of the campaign (one device, every k' resident,
-TRS gapped decks, Gamma-centred full k grid), as ``gw.high_band_response``.
+Scope: the proof of concept of the campaign (TRS gapped decks, Gamma-centred full k grid),
+as ``gw.high_band_response``; the whole context on every process.
 """
 from __future__ import annotations
 
