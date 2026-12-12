@@ -30,11 +30,17 @@ pair-density coefficient ``c -> T^-1 c`` is invariant.
 Numerical policy (documented constants below; each class is counted in the
 census, never silently):
 
-* range: ``A`` is equilibrated, ``D A D`` with ``D = diag(A)^-1/2``, and its
-  eigen-directions below ``MODE_RCOND`` times the largest are the numerical
-  null space of the static sample (cut, weight reported).  The cut is the only
-  basis-dependent step; it acts on directions whose static weight is
-  ``<= MODE_RCOND`` of the largest.
+* range (covariant, the default when the bare V is given): on the range of V
+  (eigenvalues of V above ``MODE_V_RCOND`` times the largest: the structural
+  null space of the Coulomb Gram, e.g. centroids beyond the n_G of the Coulomb
+  sphere), solve ``A w = sigma V w``; ``sigma`` are the eigenvalues of
+  ``1 - eps^-1`` in the Coulomb-orthonormal frame, dimensionless and basis
+  independent, and directions with ``sigma <= MODE_SIGMA_THR`` are cut (weight
+  reported).  This is the campaign oracle's covariant regularisation
+  (``SIGMA_HIGH_RESULTS.md`` §9.1: 3e-9 basis dependence in a PW sphere, against
+  1e-5 for a threshold on the eigenvalues of A itself).  Without V the fallback
+  cuts the equilibrated spectrum of A (``D A D``, ``D = diag(A)^-1/2``) at
+  ``MODE_RCOND`` of its largest: not covariant for directions near the cut.
 * ``lambda > 1 - MODE_STATIC_DELTA`` (including Loewner violations
   ``lambda > 1``) is static-like: ``lambda := 1 - MODE_STATIC_DELTA``, i.e.
   the pole is capped at ``Omega_cap = w_p sqrt((1 - delta)/delta)``; the
@@ -60,6 +66,10 @@ log = get_logger(__name__)
 #: ``D (-W_c(0)) D``: the numerical null space of span(Z) under the static
 #: response.  ~3 decades above the eigensolver's ``n eps`` at N_mu ~ 2000.
 MODE_RCOND = 1.0e-10
+#: Relative cut on the spectrum of the bare V (its structural null space).
+MODE_V_RCOND = 1.0e-12
+#: Absolute cut on sigma = eig(1 - eps^-1) in the Coulomb frame (oracle METRIC_THR).
+MODE_SIGMA_THR = 1.0e-12
 #: ``1 - lambda`` below which a mode is static-like and its pole is capped.
 MODE_STATIC_DELTA = 1.0e-4
 #: Pole frequency (Ry) below which a mode is soft and dropped.
@@ -129,17 +139,48 @@ def _pencil_modes_fn(n):
     return jax.jit(run)
 
 
+def _pencil_metric_fn(n):
+    """The covariant (M1)-(M2) kernel: the range of ``A`` cut on ``A w = sigma V w``."""
+    from distrib_la import eigh_local
+
+    def run(A, B, V, v_rcond, s_thr):
+        A = 0.5 * (A + jnp.conj(A.T))
+        B = 0.5 * (B + jnp.conj(B.T))
+        V = 0.5 * (V + jnp.conj(V.T))
+        nu, P = eigh_local(V)
+        kv = nu > v_rcond * jnp.max(nu)
+        Vm = P * jnp.where(kv, 1.0 / jnp.sqrt(jnp.where(kv, nu, 1.0)), 0.0)[None, :]
+        S = jnp.conj(Vm.T) @ A @ Vm                                           # V-frame A
+        S = 0.5 * (S + jnp.conj(S.T)) + jnp.diag(jnp.where(kv, 0.0, _CUT_SENTINEL))
+        sig, Q = eigh_local(S)
+        keep = sig > s_thr
+        Y = (Vm @ Q) * jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, sig, 1.0)), 0.0)[None, :]
+        C = jnp.conj(Y.T) @ B @ Y                                             # Y^dag A Y = 1
+        C = 0.5 * (C + jnp.conj(C.T)) + jnp.diag(jnp.where(keep, 0.0, _CUT_SENTINEL))
+        lam, U = eigh_local(C)
+        u = A @ (Y @ U)                                                       # u = A x, x = Y U
+        retained = lam > 0.5 * _CUT_SENTINEL
+        trace_a = jnp.sum(jnp.maximum(jnp.real(jnp.diagonal(A)), 0.0))
+        return lam, u, retained, trace_a, jnp.sum(~keep), jnp.sum(~kv)
+    del n
+    return jax.jit(run)
+
+
 _PENCIL_FNS: dict = {}
+_METRIC_FNS: dict = {}
 
 
-def pencil_modes(A, B, *, rcond: float = MODE_RCOND):
+def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
+                 v_rcond: float = MODE_V_RCOND, sigma_thr: float = MODE_SIGMA_THR):
     """Eqs. (M1)-(M2) on one q's active block.
 
     Parameters
     ----------
     A, B : (n, n) complex, Ry — ``-W_c(0)`` and ``-W_c(i w_p)`` on the logical
         centroids (Hermitian up to rounding; Hermitized here).
-    rcond : relative cut on the equilibrated spectrum of ``A``.
+    V : (n, n) complex, Ry, optional — the bare Coulomb matrix on the same block:
+        selects the covariant range cut (``sigma > sigma_thr`` on ``A w = sigma V w``,
+        on the range of V above ``v_rcond``).  None: the equilibrated cut ``rcond``.
 
     Returns
     -------
@@ -152,11 +193,19 @@ def pencil_modes(A, B, *, rcond: float = MODE_RCOND):
     n_cut : int.
     """
     n = int(np.shape(A)[0])
-    fn = _PENCIL_FNS.get(n)
-    if fn is None:
-        fn = _PENCIL_FNS[n] = _pencil_modes_fn(n)
-    out = fn(jnp.asarray(A, jnp.complex128), jnp.asarray(B, jnp.complex128),
-             jnp.asarray(float(rcond), jnp.float64))
+    if V is None:
+        fn = _PENCIL_FNS.get(n)
+        if fn is None:
+            fn = _PENCIL_FNS[n] = _pencil_modes_fn(n)
+        out = fn(jnp.asarray(A, jnp.complex128), jnp.asarray(B, jnp.complex128),
+                 jnp.asarray(float(rcond), jnp.float64))
+    else:
+        fn = _METRIC_FNS.get(n)
+        if fn is None:
+            fn = _METRIC_FNS[n] = _pencil_metric_fn(n)
+        out = fn(jnp.asarray(A, jnp.complex128), jnp.asarray(B, jnp.complex128),
+                 jnp.asarray(V, jnp.complex128), jnp.asarray(float(v_rcond), jnp.float64),
+                 jnp.asarray(float(sigma_thr), jnp.float64))
     lam, u, retained, trace_a, n_cut, _ = jax.device_get(out)
     return (np.asarray(lam, np.float64), np.asarray(u, np.complex128),
             np.asarray(retained, bool), float(trace_a), int(n_cut))
@@ -205,7 +254,8 @@ def _agree_across_processes(arr):
     return np.asarray(multihost_utils.broadcast_one_to_all(arr), dtype=arr.dtype)
 
 
-def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, active_mask=None, n_mu_logical=None,
+def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, active_mask=None,
+                 n_mu_logical=None,
                  full_rows=None, q_star=None, rcond: float = MODE_RCOND,
                  static_delta: float = MODE_STATIC_DELTA,
                  soft_omega_ry: float = MODE_SOFT_OMEGA_RY, print_fn=None) -> GNModeFit:
@@ -219,7 +269,11 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, active_mask=None, n_
         required (Hermitian samples); the caller refuses broken TR.
     V_q : optional, same shape: the bare V; when given, ``Wc0_q``/``Wci_q`` are the
         full W(0), W(i omega_p) and W^c = W - V is formed one q row at a time on
-        the host (no extra device field).
+        the host (no extra device field), and V is the metric of the covariant range
+        cut (:func:`pencil_modes`).
+    metric_q : optional, same shape: the Coulomb metric when ``Wc0_q``/``Wci_q`` are
+        already W^c (no subtraction); None with ``V_q`` None selects the
+        equilibrated, non-covariant cut.
     omega_p : the probe's imaginary frequency, Ry.
     active_mask : (n_mu_pad,) bool, the logical centroid slots of the packed
         carrier (default: the prefix ``n_mu_logical``).
@@ -248,7 +302,10 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, active_mask=None, n_
         v = 0.0 if V_q is None else np.asarray(_host_row(V_q, iq))[np.ix_(act, act)]
         A = v - np.asarray(_host_row(Wc0_q, iq))[np.ix_(act, act)]
         B = v - np.asarray(_host_row(Wci_q, iq))[np.ix_(act, act)]
-        lam, u, retained, trace_a, n_cut = pencil_modes(A, B, rcond=rcond)
+        metric = None
+        if V_q is not None or metric_q is not None:
+            metric = v if metric_q is None else np.asarray(_host_row(metric_q, iq))[np.ix_(act, act)]
+        lam, u, retained, trace_a, n_cut = pencil_modes(A, B, V=metric, rcond=rcond)
         lam, u = _agree_across_processes(lam), _agree_across_processes(u)
         lam_r, u_r = lam[retained], u[:, retained]
         omega, keep, cls = mode_poles(lam_r, omega_p, static_delta=static_delta,
@@ -288,7 +345,9 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, active_mask=None, n_
         lam_min=lam_min, lam_max=lam_max,
         omega_min_ry=float(kept_omega.min()) if kept_omega.size else np.nan,
         omega_max_ry=float(kept_omega.max()) if kept_omega.size else np.nan,
-        rcond=float(rcond), static_delta=float(static_delta), soft_omega_ry=float(soft_omega_ry),
+        range_cut=("metric" if (V_q is not None or metric_q is not None) else "equilibrated"),
+        rcond=float(rcond), v_rcond=MODE_V_RCOND, sigma_thr=MODE_SIGMA_THR,
+        static_delta=float(static_delta), soft_omega_ry=float(soft_omega_ry),
         per_q=per_q)
     fit = GNModeFit(omega=omega_out, u=u_out, K=K, lam=np.asarray(lams), full_rows=rows,
                     omega_p=float(omega_p), census=census)
@@ -362,7 +421,8 @@ def resident_mode_model(fit: GNModeFit, meta, sym, mesh_xy, *, eta_ev: float,
     meta_t = fresh_tangential_capacity(meta, mesh_xy)
     recipe = dict(operator_realization="little-group-reynolds-v1", eta_ev=float(eta_ev),
                   pole_model="gn-ppm-modes-v1", omega_p_ry=float(fit.omega_p),
-                  rcond=fit.census["rcond"], static_delta=fit.census["static_delta"],
+                  range_cut=fit.census["range_cut"], rcond=fit.census["rcond"],
+                  sigma_thr=fit.census["sigma_thr"], static_delta=fit.census["static_delta"],
                   soft_omega_ry=fit.census["soft_omega_ry"])
     meta_t.tangential_recipe = recipe
     identity = _identity(fit)

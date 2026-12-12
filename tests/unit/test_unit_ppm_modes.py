@@ -222,3 +222,64 @@ def test_padded_carrier_and_rows():
     assert not np.any(fp.u[0, ~mask])
     np.testing.assert_allclose(_model(fp, 0, 0.3j)[np.ix_(mask, mask)], _model(f0, 0, 0.3j),
                                atol=1e-12)
+
+
+def _coulomb(n, rng):
+    """A well-conditioned Hermitian positive-definite 'bare V' on the toy basis."""
+    X = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    return X @ X.conj().T / n + np.eye(n)
+
+
+def test_metric_range_cut_is_covariant_and_matches_when_nothing_is_cut():
+    """The default range cut (A w = sigma V w, sigma > 1e-12 on the range of V) is covariant:
+    with three directions at sigma = 1e-14 (cut) and a rank-deficient V (structural null
+    direction), Sigma moves < 1e-10 under Z -> Z T and the cut count is the same in both
+    bases; with nothing to cut the metric and equilibrated fits coincide.
+
+    Fails if: V's null space leaked into the pencil (the structural-null case would keep
+    n modes or lose the static value), sigma were not V-relative (the 1e-14 directions
+    would survive or the count would differ between bases), or u were built from the
+    wrong side (u = V w instead of A x: the static value and Sigma would move).  Scope:
+    on this toy the equilibrated (non-covariant) cut is ALSO invariant to <= 2e-12 (it
+    drops <= 1e-11 of the weight); the oracle's PW-sphere case (SIGMA_HIGH_RESULTS §9.1:
+    1e-5 vs 3e-9) is where the two cuts differ, and it is not reproduced here.
+    """
+    rng = np.random.default_rng(17)
+    n = 9
+    V = _coulomb(n, rng)
+    # A = V^1/2 S V^1/2 with sigma spectrum: 3 tiny (cut) + 6 physical; B = A^1/2-ish chain.
+    w, P = np.linalg.eigh(V)
+    Vh = (P * np.sqrt(w)) @ P.conj().T
+    Q, _ = np.linalg.qr(rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)))
+    sig = np.r_[1e-14, 1e-14, 1e-14, rng.uniform(0.05, 0.9, n - 3)]
+    lam = np.r_[0.5, 0.5, 0.5, rng.uniform(0.1, 0.9, n - 3)]
+    A = Vh @ (Q * sig) @ Q.conj().T @ Vh
+    B = Vh @ (Q * (sig * lam)) @ Q.conj().T @ Vh
+    eps, occ, c = _states(n, rng)
+    T = np.eye(n) + 0.4 * (rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))) / np.sqrt(n)
+    Ti = np.linalg.inv(T)
+    cong = lambda M: T.conj().T @ M @ T
+    f0 = fit_gn_modes((-A)[None], (-B)[None], OMEGA_P, metric_q=V[None])
+    f1 = fit_gn_modes((-cong(A))[None], (-cong(B))[None], OMEGA_P, metric_q=cong(V)[None])
+    assert f0.census["range_cut"] == "metric"
+    assert f0.census["counts"]["cut"] == f1.census["counts"]["cut"] == 3
+    for E in (-0.6, 0.9):
+        s0 = sigma_modes(f0, 0, E, eps, occ, c)
+        s1 = sigma_modes(f1, 0, E, eps, occ, c @ Ti.T)
+        assert abs(s1 - s0) / abs(s0) < 1e-10, (E, s0, s1)
+    # Nothing to cut: metric and equilibrated fits are the same model.
+    wc = _rpa_like(n, 40, rng)
+    Wc0, Wcp = wc(0.0), wc(1j * OMEGA_P)
+    fm = fit_gn_modes(Wc0[None], Wcp[None], OMEGA_P, metric_q=V[None])
+    fe = _fit(Wc0, Wcp)
+    assert fm.census["counts"]["cut"] == fe.census["counts"]["cut"] == 0
+    for z in (0.0, 0.7j, 1j * OMEGA_P):
+        np.testing.assert_allclose(_model(fm, 0, z), _model(fe, 0, z), rtol=0, atol=1e-11)
+    # A structural null direction of V (and of A, B): cut by the V range, not by sigma.
+    Pn = np.eye(n)[:, :-1]
+    Vs = Pn @ (Pn.conj().T @ V @ Pn) @ Pn.conj().T
+    As, Bs = Pn @ (Pn.conj().T @ (-Wc0) @ Pn) @ Pn.conj().T, Pn @ (Pn.conj().T @ (-Wcp) @ Pn) @ Pn.conj().T
+    fs = fit_gn_modes((-As)[None], (-Bs)[None], OMEGA_P, metric_q=Vs[None])
+    assert fs.census["counts"]["cut"] == 1 and int(fs.K[0]) == n - 1
+    np.testing.assert_allclose(-_model(fs, 0, 0.0), As, atol=1e-11)
+
