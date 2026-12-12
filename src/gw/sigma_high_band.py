@@ -686,9 +686,10 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     tables, _ = wedge
     if not np.array_equal(np.asarray(tables["full_rows"]), np.asarray(fit.full_rows)):
         raise ValueError("GATE sigma_high_band_wedge: the mode fit's rows are not the ζ wedge rows")
-    V_host = np.asarray(V_wedge)
-    fields = high_band_fields(jnp.asarray(V_host), config=config, meta=meta, sym=sym,
-                              wedge=wedge, mesh_xy=mesh_xy)
+    from common.collectives import gather_to_host
+    V_host = gather_to_host(V_wedge)              # every process: the whole wedge V (host)
+    fields = high_band_fields(V_wedge if jax.process_count() > 1 else jnp.asarray(V_host),
+                              config=config, meta=meta, sym=sym, wedge=wedge, mesh_xy=mesh_xy)
     scr = config.screening
     ctx = hbr.build_high_band_context(
         wfn, meta, config, n_retained=n_sig,
@@ -725,11 +726,11 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     for iq, f in enumerate(fields):
         K = int(fit.K[iq])
         sv = np.asarray(f["sqrt_v"])
-        vZ = sv[:, None] * np.asarray(f["F"])                              # v ζ̃ (D, μ_p)
+        vZ = sv[:, None] * gather_to_host(f["F"])                          # v ζ̃ (D, μ_p)
         Vp = np.asarray(herm_pinv_power(jnp.asarray(V_host[iq]), -1.0, rcond))
-        g = vZ @ (Vp @ np.asarray(fit.u[iq, :, :K]))                       # (D, K)
+        g = vZ @ (Vp @ gather_to_host(fit.u)[iq, :, :K])                   # (D, K)
         rows.append(dict(q=np.asarray(f["q_frac"]), m=int(m_r[iq]), K=K,
-                         omega=np.asarray(fit.omega[iq, :K], np.float64),
+                         omega=gather_to_host(fit.omega)[iq, :K].astype(np.float64),
                          g=jnp.asarray(g.T), flat=flat_box_index(np.asarray(f["gvecs"]), grid)))
     om_min = min(float(r["omega"].min()) for r in rows if r["K"])
     E_max = float(e_qp.max()) + float(e_margin_ry)
@@ -1196,13 +1197,21 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     lap("sketch")
     pts = product_points(np.concatenate(sk), n_xi)
     del sk
+    if jax.process_count() > 1:                    # every process sketched the same; take rank 0's
+        from common.collectives import all_gather_processes
+        pts = np.asarray(all_gather_processes(np.asarray(pts, np.int64))[0])
     lap("points (pivoted QR)")
     # (C2) ξ per k' and the sources ξ_ν e_σ on each k' sphere
     by_target = [[e for e, ent in enumerate(entries) if ent[2] == kt] for kt in range(nk)]
+    # k'-owner layout (lane L3, as gw.screening_compressed): each process fits and propagates
+    # only its own target rows k' (one process: every row) and the per-entry amplitudes are
+    # all-reduced; a short block repeats its last row (same entries, same values).
+    from .screening_compressed import owned_kprimes, _allreduce, _agreed_budget, _k_subset
+    own, _ = owned_kprimes(nk)
     X = n_xi * ns
     ngk = int(psi.shape[-1])
     S = []
-    for kt in range(nk):
+    for kt in own:
         Xi = fit_interpolating_vectors([A_of(e).T for e in by_target[kt]],
                                        [ubox[entries[e][1]].T for e in by_target[kt]],
                                        jnp.asarray(pts), rcond=rcond)        # (n_r, n_xi)
@@ -1228,27 +1237,36 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     e_r = jnp.asarray([ent[0] for ent in entries], jnp.int32)
     multi = mesh_xy is not None and int(getattr(mesh_xy, "devices", np.zeros(1)).size) > 1
     route = ("stored" if multi else "chunked") if green == "auto" else str(green)
+    if jax.process_count() > 1:
+        route = "chunked"                     # owner rows per process, one all-reduce of A
     if route == "chunked":
-        n_chunk = max(1, min(nk, int(float(green_bytes) // (16.0 * len(tau) * X * X))))
+        n_chunk = max(1, min(len(own), int(float(green_bytes) // (16.0 * len(tau) * X * X))))
         A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)
-        ekt = np.asarray(e_kt)
-        for c0 in range(0, nk, n_chunk):
-            kidx = np.arange(c0, min(nk, c0 + n_chunk))
-            sel = np.flatnonzero((ekt >= kidx[0]) & (ekt <= kidx[-1]))
-            if sel.size == 0:
-                continue
-            G = hbr.chebyshev_moments_high(k_subset_context(ctx, kidx), S[kidx],
-                                           coef=coef[:, kidx], gram=True)
+        budget = _agreed_budget()
+        for c0 in range(0, len(own), n_chunk):
+            cs = np.arange(c0, min(len(own), c0 + n_chunk))
+            kidx = own[cs]
+            sel = np.concatenate([by_target[kt] for kt in kidx])
+            loc = np.repeat(np.arange(cs.size), [len(by_target[kt]) for kt in kidx])
+            G = hbr.chebyshev_moments_high(_k_subset(ctx, kidx), S[jnp.asarray(cs)],
+                                           coef=coef[:, jnp.asarray(kidx)], gram=True,
+                                           memory_budget=budget)
             A_e[:, sel, :] = np.asarray(_t3_contract_stored(
-                jnp.asarray(G), chi[sel], Wall, jnp.asarray(ekt[sel] - kidx[0], jnp.int32),
-                e_r[sel]))
+                jnp.asarray(G), chi[sel], Wall, jnp.asarray(loc, jnp.int32), e_r[sel]))
             del G
+        A_e = _allreduce(A_e, mesh_xy)
     elif route == "stored":
+        if len(own) != nk:
+            raise ValueError("sigma_high_band_t3: the stored route needs every k' row on "
+                             "this process")
         G = hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True,
                                        mesh=mesh_xy if multi else None)  # (n_tau, nk, X, X)
         A_e = np.asarray(_t3_contract_stored(jnp.asarray(G), chi, Wall, e_kt, e_r))
         del G
     elif route == "stream":
+        if len(own) != nk:
+            raise ValueError("sigma_high_band_t3: the stream route needs every k' row on "
+                             "this process")
         A0 = jnp.zeros((len(tau), len(entries), n_a), jnp.complex128)
         carry = hbr.chebyshev_moments_high(
             ctx, S, n_moments=p1, gram=True, consume=_t3_consume,

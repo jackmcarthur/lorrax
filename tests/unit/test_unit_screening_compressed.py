@@ -172,3 +172,56 @@ def test_kgrid_convolution_fit_equals_the_per_pair_fit(si):
         S_old = sc._sources_q_svd(xg, ctx["arr"]["psi_L"][kp], ns=int(ctx["ns"]))
         worst = max(worst, _rel(S_new[kp], S_old))
     assert worst < 1e-10, worst
+
+
+def test_kprime_blocks_reduce_to_the_whole(si):
+    """Lane L3 layout: every process reduces its own k' rows (``owned_kprimes``: equal blocks,
+    a short block padded with its last row at weight 0) into the point-space forms (B6) and
+    the back-projection (B7); the blocks of 4 emulated processes add up to the one-process
+    result (one all-reduce in a run).  Odd tile/block sizes exercise the point padding.
+    Fails if: a k' - q table entry is wrong (k' + q), the pad row is not weighted to 0, the
+    forms/back-projection mix rows of different k', a padded point leaks into a sum."""
+    import gw.screening_compressed as sc
+    from gw.screening_sternheimer import _range_basis
+    ctx = si["ctx"]
+    grid = ctx["grid"]
+    nk = int(ctx["nk"])
+    fields = _fields(si)
+    kern = sc.separable_kernel(np.asarray(ctx["arr"]["e_occ"]), np.asarray(ctx["arr"]["a"]),
+                               np.asarray(ctx["arr"]["b"]), FREQS, rtol=1e-10)
+    flat_q = [sc._flat_unique(f["gvecs"], grid) for f in fields]
+    Q = [_range_basis(f["F"])[0] for f in fields]
+    y = [jnp.asarray(f["sqrt_v"])[:, None] * q for f, q in zip(fields, Q)]
+    cells = [sc.field_cells(yy, fl, grid) for yy, fl in zip(y, flat_q)]
+    pts = sc.select_points(ctx, cells, 40)
+    fp = [sc.field_points(yy, fl, grid, ctx["qvecs"][iq], pts) for iq, (yy, fl) in
+          enumerate(zip(y, flat_q))]
+    U, R, rk = sc.build_sources(ctx, cells, pts)
+    spans = sc.spans_q_space(ctx, rk)
+    kw = dict(n_u=2, tile=7, chunk=5, spans=spans)
+
+    def run(rows, w):
+        idx = jnp.asarray(rows)
+        f, b, _, _ = sc.kprime_pass(ctx, kern, U[idx], R[idx], rows, w, pts, [fp, fp],
+                                    back=dict(Y=fp, flat_q=flat_q, block=6), **kw)
+        return np.asarray(f), [np.asarray(x) for x in b]
+    f_all, b_all = run(np.arange(nk), np.ones(nk))
+    f_sum, b_sum = 0.0, [0.0] * len(b_all)
+    pads = 0
+    for rank in range(4):
+        rows, w = sc.owned_kprimes(nk, world=4, rank=rank)
+        pads += int(np.sum(w == 0))
+        f, b = run(rows, w)
+        f_sum = f_sum + f
+        b_sum = [x + y_ for x, y_ in zip(b_sum, b)]
+    assert pads == 1                                             # 27 rows on 4 blocks of 7
+    assert _rel(f_sum, f_all) < 1e-12, _rel(f_sum, f_all)
+    assert max(_rel(x, y_) for x, y_ in zip(b_sum, b_all)) < 1e-12
+    assert np.linalg.norm(f_all) > 0 and min(np.linalg.norm(x) for x in b_all) > 0
+    kmq = sc.k_minus_q_rows(ctx)
+    kgrid, gidx, _, _ = sc.kgrid_tables(ctx["kvecs"])
+    qg = sc.q_grid_index(ctx["qvecs"], kgrid)
+    lhs = np.stack(np.unravel_index(gidx[kmq], kgrid), -1)
+    rhs = np.mod(np.stack(np.unravel_index(gidx, kgrid), -1)[:, None]
+                 - np.stack(np.unravel_index(qg, kgrid), -1)[None], kgrid)
+    assert np.array_equal(lhs, rhs)
