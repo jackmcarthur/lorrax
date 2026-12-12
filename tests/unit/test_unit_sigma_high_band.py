@@ -840,17 +840,19 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
 
     def moments_high(ctx, S, *, n_moments=None, gram, consume=None, init=None, coef=None,
                      mesh=None):
+        rows = np.asarray(ctx["k_rows"])                      # the (sub)context's k rows
         S = jnp.asarray(S)
-        S = S - jnp.einsum("kgl,kxsl->kxsg", ULj, jnp.einsum("kgl,kxsg->kxsl", ULj.conj(), S))
-        apply_H = lambda V: jnp.einsum("kgh,kxsh->kxsg", Hj, V)
+        U, H = ULj[rows], Hj[rows]
+        S = S - jnp.einsum("kgl,kxsl->kxsg", U, jnp.einsum("kgl,kxsg->kxsl", U.conj(), S))
+        apply_H = lambda V: jnp.einsum("kgh,kxsh->kxsg", H, V)
         if coef is not None:
-            return chebyshev_moment_sum(apply_H, S, a_k, b_k, jnp.asarray(coef), gram=gram,
-                                        vec_ndim=2)
-        return chebyshev_moments(apply_H, S, a_k, b_k, n_moments, gram=gram, vec_ndim=2,
-                                 consume=consume, init=init)
+            return chebyshev_moment_sum(apply_H, S, a_k[rows], b_k[rows], jnp.asarray(coef),
+                                        gram=gram, vec_ndim=2)
+        return chebyshev_moments(apply_H, S, a_k[rows], b_k[rows], n_moments, gram=gram,
+                                 vec_ndim=2, consume=consume, init=init)
 
     st = dict(t0=0.0, hbr=NS(chebyshev_moments_high=moments_high), lo=bands[0], hi=bands[-1] + 1,
-              ctx=None, kvecs=run.kfrac, nk=nk, star_of=np.arange(nk), e_qp=e_qp, grid=grid,
+              ctx={"k_rows": np.arange(nk), "nk": nk}, kvecs=run.kfrac, nk=nk, star_of=np.arange(nk), e_qp=e_qp, grid=grid,
               flat=jnp.asarray(flat), mask=jnp.asarray(mask), psi=jnp.asarray(psi),
               n_a=len(bands), ns=1, a_k=a_k, b_k=b_k, rows=rows,
               om_min=min(float(m[0].min()) for m in modes), E_max=float(e_qp.max()) + 0.05,
@@ -875,14 +877,16 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     ref = X.multiplet_mean(ref[:, :, None], e_qp)[:, :, 0]
     efermi = 0.0
     errs = {}
-    for ratio, green in ((3.0, "stream"), (9.0, "stream"), (9.0, "stored")):
+    for ratio, green in ((3.0, "stream"), (9.0, "stream"), (9.0, "stored"), (9.0, "chunked")):
         tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta, wfn=None,
                                     sym=None, band_slices=None, mesh_xy=None, xi_ratio=ratio,
-                                    print_fn=lambda *a: None, rel_tol=1e-11, green=green)
+                                    print_fn=lambda *a: None, rel_tol=1e-11, green=green,
+                                    green_bytes=3 * 16 * 324 * 324 * 12)   # 3 k' per chunk
         val, der = X.t3_on_shell(tail, efermi, eta=eta).on_shell(e_qp - efermi)
         errs[(ratio, green)] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
     print(f"T3 in-run route rel err: {errs}  (max |Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV:.3f} eV)")
     assert errs[(9.0, "stream")] < 1e-6 and errs[(9.0, "stored")] < 1e-6
+    assert errs[(9.0, "chunked")] < 1e-6
 
 
 def test_product_points_matches_lapack_qrcp():
