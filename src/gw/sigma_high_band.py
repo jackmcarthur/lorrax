@@ -1276,7 +1276,10 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     del gb, ub, phs
     lap("sketch")
     sc._comm("pivot all_gathers (C1)", 16.0 * (int(Y.shape[0]) + 2) * n_xi, mesh, "all_gather")
-    pts = product_points(Y, n_xi, mesh=mesh, n_valid=n_r)
+    from .complement_green import box_point_orbits
+    orbit = None if sym is None else box_point_orbits(sym, grid)   # orbit-closed points
+    pts = product_points(Y, n_xi, mesh=mesh, n_valid=n_r, orbit=orbit)
+    n_xi = len(pts)                                                     # whole orbits: >= N_xi
     del Y
     lap("points (pivoted QR)")
     # (C2) ξ and the sources ξ_ν e_σ, only on this rank's k' rows (k'-rows layout)

@@ -166,48 +166,54 @@ def product_points(sketch, n_xi, *, orbit=None, mesh=None, n_valid=None):
     unfold tables exist for it (the Laplace-window executor needs orbit-closed
     centroids).  Returns ``(n,)`` with ``n >= n_xi``.
 
-    ``mesh`` (plain pivoting): the box points (columns) are split over every rank of
-    the run's ('x', 'y') mesh, ``P(None, ('x', 'y'))``; ``sketch`` may already be a
-    global array in that layout (columns zero-padded to a multiple of the rank count,
-    ``n_valid`` the real column count).  Per pivot ONE all_gather of every rank's best
-    column (with its residual norm and index) picks and broadcasts the pivot; the norm
-    downdate is rank-local.  None: one device.
+    ``mesh``: the box points (columns) are split over every rank of the run's
+    ('x', 'y') mesh, ``P(None, ('x', 'y'))``; ``sketch`` may already be a global array in
+    that layout (columns zero-padded to a multiple of the rank count, ``n_valid`` the
+    real column count).  Plain pivoting: per pivot ONE all_gather of every rank's best
+    column (with its residual norm and index) picks and broadcasts the pivot.  Orbit
+    pivoting: one all_gather of (norm, index) picks the orbit, then each member column
+    comes from its owner (an exact single-contributor sum).  The norm downdate is
+    rank-local.  None: one device (the same programs on a 1 x 1 mesh).
     """
+    if mesh is None:
+        from common.collectives import single_device_mesh
+        mesh = single_device_mesh()
+    nd = int(mesh.devices.size)
+    n_valid = int(sketch.shape[1]) if n_valid is None else int(n_valid)
+    Y = sketch
+    if not (isinstance(Y, jax.Array) and not Y.is_fully_addressable):
+        Y = jnp.asarray(Y, jnp.complex128)
+        ncol = -(-int(Y.shape[1]) // nd) * nd
+        if ncol != int(Y.shape[1]):
+            Y = jnp.pad(Y, ((0, 0), (0, ncol - int(Y.shape[1]))))
+        from lxkit import device_put_process_local
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        Y = device_put_process_local(Y, NamedSharding(mesh, P(None, tuple(mesh.axis_names))))
     if orbit is None:
-        if mesh is None:
-            from common.collectives import single_device_mesh
-            mesh = single_device_mesh()
-        nd = int(mesh.devices.size)
-        n_valid = int(sketch.shape[1]) if n_valid is None else int(n_valid)
-        Y = sketch
-        if not (isinstance(Y, jax.Array) and not Y.is_fully_addressable):
-            Y = jnp.asarray(Y, jnp.complex128)
-            ncol = -(-int(Y.shape[1]) // nd) * nd
-            if ncol != int(Y.shape[1]):
-                Y = jnp.pad(Y, ((0, 0), (0, ncol - int(Y.shape[1]))))
-            from lxkit import device_put_process_local
-            from jax.sharding import NamedSharding, PartitionSpec as P
-            Y = device_put_process_local(Y, NamedSharding(mesh, P(None, tuple(mesh.axis_names))))
         n = min(int(n_xi), n_valid)
         piv = _pivoted_gram_schmidt_program(mesh, n, n_valid)(Y)
         piv = piv.addressable_data(0) if not piv.is_fully_addressable else piv
         return np.sort(np.asarray(piv))
-    Y = jnp.asarray(sketch, jnp.complex128)
-    orbit = np.asarray(orbit)
-    members = {}
-    for i, o in enumerate(orbit):
-        members.setdefault(int(o), []).append(i)
-    n_cap = int(n_xi) + max(len(m) for m in members.values())
-    Q = jnp.zeros((Y.shape[0], n_cap), Y.dtype)
-    norms = jnp.sum(jnp.abs(Y) ** 2, axis=0)
-    chosen, t = [], 0
-    while len(chosen) < int(n_xi):
-        p = int(jnp.argmax(norms))
-        for i in members[int(orbit[p])]:
-            Q, norms = _gs_step(Y, Q, norms, jnp.int32(i), jnp.int32(t))
-            chosen.append(i)
-            t += 1
-    return np.sort(np.asarray(chosen))
+    lab = np.asarray(orbit)[:n_valid]
+    _, dense = np.unique(lab, return_inverse=True)
+    sizes = np.bincount(dense)
+    max_orbit = int(sizes.max())
+    order = np.argsort(dense, kind="stable")                      # members in index order
+    members = np.full((len(sizes), max_orbit), -1, np.int32)
+    starts = np.concatenate([[0], np.cumsum(sizes)[:-1]])
+    for o in range(len(sizes)):
+        members[o, :sizes[o]] = order[starts[o]:starts[o] + sizes[o]]
+    label = np.zeros(int(Y.shape[1]), np.int32)
+    label[:n_valid] = dense
+    from lxkit import device_put_process_local
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    rep = NamedSharding(mesh, P())
+    piv, t = _orbit_gram_schmidt_program(mesh, int(n_xi), n_valid, int(n_xi) + max_orbit,
+                                         max_orbit)(Y, device_put_process_local(label, rep),
+                                                    device_put_process_local(members, rep))
+    piv = piv.addressable_data(0) if not piv.is_fully_addressable else piv
+    t = int(np.asarray(t.addressable_data(0) if not t.is_fully_addressable else t))
+    return np.sort(np.asarray(piv)[:t])
 
 
 def grid_orbits(pullback):
@@ -251,17 +257,59 @@ def box_point_orbits(sym, grid):
     return np.asarray(permutation_orbit_labels(perm))
 
 
-@jax.jit
-def _gs_step(Y, Q, norms, p, t):
-    """One pivot: orthonormalise column ``p`` of Y against Q[:, :t] (twice), store it at t,
-    downdate every residual norm and retire p."""
-    y = Y[:, p]
-    for _ in range(2):
-        y = y - Q @ (jnp.conj(Q).T @ y)
-    y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
-    Q = Q.at[:, t].set(y)
-    norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
-    return Q, norms.at[p].set(-jnp.inf)
+@functools.lru_cache(maxsize=None)
+def _orbit_gram_schmidt_program(mesh, n_xi, n_valid, n_cap, max_orbit):
+    """Orbit-closed pivoted Gram-Schmidt over the columns of ``Y`` split over every rank:
+    the orbit of the largest residual norm, all its members in index order, until at
+    least ``n_xi`` points.  Returns ``(piv (n_cap,), count)``, replicated."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    from lxkit import ordered_psum
+    ax = tuple(mesh.axis_names)
+
+    def body(Y, label, members):
+        n_s, n_loc = Y.shape
+        me = jax.lax.axis_index(ax)
+        col = me * n_loc + jnp.arange(n_loc)
+        norms = jnp.where(col < n_valid, jnp.sum(jnp.abs(Y) ** 2, axis=0), -jnp.inf)
+
+        def member(i, c):
+            t, Q, norms, piv, mem = c
+            m = mem[i]
+            ok = m >= 0
+            mm = jnp.maximum(m, 0)
+            loc = jnp.clip(mm - me * n_loc, 0, n_loc - 1)
+            mine = (mm // n_loc) == me
+            y = ordered_psum(jnp.where(mine, Y[:, loc], 0.0), ax)   # one nonzero term: exact
+
+            def take(c):
+                t, Q, norms, piv = c
+                z = y
+                for _ in range(2):                          # re-orthogonalise once
+                    z = z - Q @ (jnp.conj(Q).T @ z)
+                z = z / jnp.maximum(jnp.linalg.norm(z), 1e-300)
+                Q = Q.at[:, t].set(z)
+                norms = norms - jnp.abs(jnp.conj(z) @ Y) ** 2
+                norms = jnp.where(mine, norms.at[loc].set(-jnp.inf), norms)
+                return t + 1, Q, norms, piv.at[t].set(mm)
+            t, Q, norms, piv = jax.lax.cond(ok, take, lambda c: c, (t, Q, norms, piv))
+            return t, Q, norms, piv, mem
+
+        def outer(c):
+            t, Q, norms, piv = c
+            j = jnp.argmax(norms)
+            cand = jax.lax.all_gather(jnp.stack([norms[j], col[j].astype(norms.dtype)]), ax)
+            p = cand[jnp.argmax(cand[:, 0]), 1].astype(jnp.int32)  # first rank holding the max
+            t, Q, norms, piv, _ = jax.lax.fori_loop(0, max_orbit, member,
+                                                    (t, Q, norms, piv, members[label[p]]))
+            return t, Q, norms, piv
+
+        init = (jnp.int32(0), jnp.zeros((n_s, n_cap), Y.dtype), norms,
+                jnp.full(n_cap, -1, jnp.int32))
+        t, _, _, piv = jax.lax.while_loop(lambda c: c[0] < n_xi, outer, init)
+        return piv, t
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(P(None, ax), P(), P()),
+                             out_specs=(P(), P()), check_vma=False))
 
 
 @functools.lru_cache(maxsize=None)

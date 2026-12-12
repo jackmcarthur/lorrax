@@ -684,7 +684,7 @@ def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None
         from . import screening_compressed
         compressed = screening_compressed.prepare_state(
             _chi_high_provider(wfn, meta, config, fields, context_only=True),
-            fields, config, mesh=mesh_xy)
+            fields, config, mesh=mesh_xy, sym=sym)
         apply_chi = None
     else:
         apply_chi = _chi_high_provider(wfn, meta, config, fields, mesh=mesh_xy)

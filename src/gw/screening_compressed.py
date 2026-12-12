@@ -504,7 +504,8 @@ def _sketch_program(mesh, nq):
                              out_specs=P(None, ax), check_vma=False))
 
 
-def select_points(ctx, cells, n_xi, *, mesh=None, seed=11, oversample=32, m_q=None):
+def select_points(ctx, cells, n_xi, *, mesh=None, seed=11, oversample=32, m_q=None,
+                  orbit=None):
     """(C1) points from a Khatri-Rao sketch of the products, summed over wedge q.
 
     Column j of the sketch is sum_q (sum_{k v sigma} g e^{iG0 r} u_vk sigma)(r)
@@ -512,7 +513,9 @@ def select_points(ctx, cells, n_xi, *, mesh=None, seed=11, oversample=32, m_q=No
     every product of the wedge, at O(N_r (N_k N_v + m) n_sketch) per q.
     ``cells`` : ``(nq, m_max, N_r_pad)`` field cells in the box-rows layout
     (:func:`cells_box_rows`); ``m_q`` the true field count per q (the rest is zero
-    padding; the Gaussians are drawn for m_q rows).  Sketch columns (box points) and
+    padding; the Gaussians are drawn for m_q rows).  ``orbit (N_r,)``: symmetry-orbit
+    label of every box point (``complement_green.box_point_orbits``): whole orbits are
+    taken, so the point set (>= n_xi points) is closed under the run's group.  Sketch columns (box points) and
     the pivoted QR are distributed over the ranks (``complement_green.product_points``).
     """
     mesh = _run_mesh(mesh)
@@ -537,7 +540,7 @@ def select_points(ctx, cells, n_xi, *, mesh=None, seed=11, oversample=32, m_q=No
         _place(np.pad(np.stack(ph), ((0, 0), (0, 0), (0, nrp - n_r))), mesh, None, None, ax),
         cells, _place(np.stack(gs), mesh), _place(np.stack(hs), mesh))
     _comm("pivot all_gathers (C1)", 16.0 * (n_sk + 2) * int(n_xi), mesh, "all_gather")
-    return cg.product_points(Y, int(n_xi), mesh=mesh, n_valid=n_r)
+    return cg.product_points(Y, int(n_xi), mesh=mesh, n_valid=n_r, orbit=orbit)
 
 
 def _fit_gram(ur, pkr, cr, pqr, uc, pkc, cc, pqc, qg, order, gidx, kgrid):
@@ -1212,7 +1215,7 @@ def _reuse_basis(U1, U2, R2, tol=1e-9, *, mesh=None):
 
 
 def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None, block=None,
-                       two_blocks=True, report=None, mesh=None):
+                       two_blocks=True, report=None, mesh=None, orbit=None):
     """B_H - V on every wedge q for every GN frequency u in ``freqs`` (Ry).
 
     Parameters
@@ -1222,7 +1225,10 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         (D_q,), ``gvecs`` (D_q, 3) Miller rows of the density sphere
         (:func:`gw.screening_sternheimer.high_band_fields`).
     freqs : sequence of u >= 0 (z = i u), Ry.
-    n_xi : int — interpolation points per pass (N_xi).
+    n_xi : int — interpolation points per pass (N_xi; whole orbits with ``orbit``: >= N_xi).
+    orbit : (N_r,) int or None — symmetry-orbit labels of the box points: orbit-closed
+        point sets (the run's little groups act on them; plain pivoting breaks the
+        symmetry of B_H at the 1e-4 level, agent P's Si8 measurement).
     mesh : Mesh or None — the run's ('x', 'y') mesh (None: one device).  Layout per
         stage in the "Layout" section above: k' rows for sources, Chebyshev passes and
         (B7); box rows for the sketch and the fit rows; (nu, nu') tiles for (B6).
@@ -1277,9 +1283,11 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     # ---- pass 1: sources trained on v^1/2 F, vector Chebyshev, forms, back-projection
     t0 = time.perf_counter()
     cells = cells_box_rows(y_train, flat_q, grid, mesh)
-    pts1 = select_points(ctx, cells, n_xi, mesh=mesh, m_q=[int(y.shape[1]) for y in y_train])
+    pts1 = select_points(ctx, cells, n_xi, mesh=mesh, m_q=[int(y.shape[1]) for y in y_train],
+                         orbit=orbit)
     import zlib
     st["points_crc"] = [zlib.crc32(np.asarray(pts1, np.int64).tobytes())]
+    st["n_points"] = [len(pts1)]
     t0 = tick("points1", t0)
     U1, R1, rk1 = build_sources(ctx, cells, pts1, mesh=mesh)
     del cells
@@ -1339,9 +1347,10 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             y2c = [jnp.concatenate(ys, axis=1) for ys in y2]
             cells2 = cells_box_rows(y2c, flat_q, grid, mesh)
             pts2 = select_points(ctx, cells2, n_xi, seed=23, mesh=mesh,
-                                 m_q=[int(y.shape[1]) for y in y2c])
+                                 m_q=[int(y.shape[1]) for y in y2c], orbit=orbit)
             del y2c
             st["points_crc"].append(zlib.crc32(np.asarray(pts2, np.int64).tobytes()))
+            st["n_points"].append(len(pts2))
             t0 = tick("points2", t0)
             U2, R2, rk2 = build_sources(ctx, cells2, pts2, mesh=mesh)
             del cells2
@@ -1384,7 +1393,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
                  + " | ".join(fp))
     if report is not None:
         report.update(st)
-    log.info(f"  [high-band compressed] N_xi {n_xi}, terms {kern['n_terms']} (degree "
+    log.info(f"  [high-band compressed] N_xi {n_xi} (points {st['n_points']}"
+             f"{', orbit-closed' if orbit is not None else ''}), terms {kern['n_terms']} (degree "
              f"{kern['degree']}), source rank {st['source_rank1']}, block-2 dims "
              f"{st.get('block2_dims')}, H-applies {st['h_applies1']} + "
              f"{st.get('h_applies2', 0)}, {st['seconds']:.1f} s "
@@ -1405,7 +1415,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
 VECTOR_BATCH = 32
 
 
-def prepare_state(ctx, fields, config, *, mesh=None):
+def prepare_state(ctx, fields, config, *, mesh=None, sym=None):
     """Backend state for :func:`wedge_corrections`: every GN frequency of the run at once.
 
     The frequencies are the imaginary-axis screening requests of the deck
@@ -1425,7 +1435,8 @@ def prepare_state(ctx, fields, config, *, mesh=None):
     ratio = float(config.screening.high_band_xi_per_mu)
     grid_n = int(np.prod(ctx["grid"]))
     n_xi = min(int(round(ratio * n_mu)), grid_n)
-    return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={}, mesh=mesh,
+    orbit = None if sym is None else cg.box_point_orbits(sym, ctx["grid"])
+    return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={}, mesh=mesh, orbit=orbit,
                 kernel_rtol=min(1e-9, float(config.screening.high_band_tol)))
 
 
@@ -1444,7 +1455,8 @@ def wedge_corrections(state, z, *, stats=None, role=""):
         rep = {}
         corr, st = compressed_closure(state["ctx"], state["fields"], state["freqs"],
                                       n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
-                                      report=rep, mesh=state.get("mesh"))
+                                      report=rep, mesh=state.get("mesh"),
+                                      orbit=state.get("orbit"))
         state["cache"].update(corr)
         if _layout_check_requested() and int(_run_mesh(state.get("mesh")).devices.size) > 1:
             _layout_check(state, corr, st)
@@ -1471,7 +1483,7 @@ def _layout_check(state, corr, st):
     turns roundoff into a different point set)."""
     ref, st1 = compressed_closure(state["ctx"], state["fields"], state["freqs"],
                                   n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
-                                  mesh=_mesh1())
+                                  mesh=_mesh1(), orbit=state.get("orbit"))
     rel = max(float(np.linalg.norm(np.asarray(corr[u][iq]) - np.asarray(ref[u][iq]))
                     / max(float(np.linalg.norm(np.asarray(ref[u][iq]))), 1e-300))
               for u in corr for iq in range(len(corr[u])))

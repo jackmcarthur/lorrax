@@ -921,7 +921,7 @@ def test_product_points_matches_lapack_qrcp(cpu_mesh_2x2):
     assert on_mesh.tolist() == got.tolist()
 
 
-def test_product_points_orbit_closed():
+def test_product_points_orbit_closed(cpu_mesh_2x2):
     """Orbit-closed point selection (executor prerequisite): whole orbits, nothing else.
 
     Box points of a 6^3 grid under inversion r -> -r (orbits of size 1 or 2);
@@ -943,6 +943,9 @@ def test_product_points_orbit_closed():
     assert len(s) >= 31 and all(int(inv[i]) in s for i in s)
     plain = product_points(Y, 31)
     assert set(product_points(Y, 31, orbit=np.arange(n ** 3)).tolist()) == set(plain.tolist())
+    # box points split over an emulated 2x2 mesh (216 columns): the same orbit-closed set
+    on_mesh = product_points(Y, 31, orbit=orbit, mesh=cpu_mesh_2x2)
+    assert on_mesh.tolist() == got.tolist()
 
 
 def _epm_inversion_sym(run):
