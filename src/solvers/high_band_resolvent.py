@@ -413,9 +413,8 @@ def chebyshev_apply(apply_H: Callable, X, a, b, coef):
 def _moment_inner(gram, vec_ndim):
     if gram:
         def ip(x, y):
-            lead = x.shape[:x.ndim - vec_ndim]
-            x2 = x.reshape(lead + (-1,))
-            y2 = y.reshape(lead + (-1,))
+            x2 = x.reshape(x.shape[:x.ndim - vec_ndim] + (-1,))
+            y2 = y.reshape(y.shape[:y.ndim - vec_ndim] + (-1,))      # ket may be gathered
             return jnp.einsum("...ig,...jg->...ij", jnp.conj(x2), y2)
     else:
         def ip(x, y):

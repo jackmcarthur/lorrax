@@ -768,9 +768,14 @@ def _moments_plan(ctx, key, build, rows, n_src, budget, k_block, vb, out_bytes):
     Shrinks the row chunk first, then the H-apply vector chunk; the returned
     output itself is a floor (refused when it alone exceeds the budget)."""
     cache = ctx.setdefault("_mom_exec", {})
-    bkey = None if budget is None else round(budget / 2 ** 30)
+    bkey = None if budget is None else round(budget / 2 ** 20)
     pk = key + (bkey, k_block, vb)
     plans = ctx.setdefault("_mom_plans", {})
+    if budget is not None and out_bytes > budget:
+        raise ValueError(
+            f"GATE high_band_memory: the moments output alone is {out_bytes / 2**30:.3g} GiB "
+            f"per device; want <= {budget / 2**30:.3g} GiB; fix: call with a subset of k' "
+            "rows or of the coefficient rows (tau nodes) per pass, or more devices")
 
     def get(kb, vb_):
         k = key + (kb, vb_)
@@ -783,11 +788,6 @@ def _moments_plan(ctx, key, build, rows, n_src, budget, k_block, vb, out_bytes):
         kb, vb_ = plans[pk]
         c, need, _ = get(kb, vb_)
         return kb, vb_, c, need
-    if budget is not None and out_bytes > budget:
-        raise ValueError(
-            f"GATE high_band_memory: the moments output alone is {out_bytes / 2**30:.1f} GiB "
-            f"per device; want <= {budget / 2**30:.1f} GiB; fix: call with a subset of k' "
-            "rows or of the coefficient rows (tau nodes) per pass, or more devices")
     kb = int(k_block) if k_block else rows
     vb_ = vb
     for _ in range(24):
