@@ -157,7 +157,9 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
     degenerate_tol : float, Ry — refuse when ``e_next − e_L[:, -1]`` is below it.
     vector_batch : int or None — vectors per k in one vmapped H application.
     vnl_setup : optional ``VNLSetup`` (for the nonlocal coupling bound);
-        defaults to the HamiltonianK coupling.
+        defaults to the HamiltonianK coupling.  Kept as ``ctx['vnl_setup']``
+        (None when not given) for consumers that need the radial projector
+        tables, e.g. the k·p head source (∂V_NL/∂k).
 
     Returns
     -------
@@ -206,7 +208,8 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
     ctx = dict(arr=arr, nk=nk, n_occ=int(n_occ), n_L=nL, ns=ns, ngkmax=ngk,
                grid=grid, N=int(np.prod(grid)), sphere_tx=sphere_tx,
                kvecs=kvecs, vol=float(crystal.cell_volume),
-               n_deg=2 if ns == 1 else 1, vector_batch=vector_batch)
+               n_deg=2 if ns == 1 else 1, vector_batch=vector_batch,
+               vnl_setup=vnl_setup)
 
     # ── spectral interval per k: a_k from the retained/excluded split ──
     t0 = time.perf_counter()
