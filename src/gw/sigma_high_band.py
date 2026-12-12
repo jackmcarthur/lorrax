@@ -1243,7 +1243,9 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     route = (("stored" if multi and jax.process_count() == 1 else "chunked")
              if green == "auto" else str(green))
     if route == "chunked":
-        n_chunk = max(1, min(len(own), int(float(green_bytes) // (16.0 * len(tau) * X * X))))
+        from .screening_compressed import LAYOUT_BYTES, _balanced
+        cap = min(float(green_bytes), 0.5 * float(LAYOUT_BYTES))   # G^l of one chunk (memory)
+        n_chunk = _balanced(len(own), max(1, int(cap // (16.0 * len(tau) * X * X))))
         A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)
         budget = _agreed_budget()
         for c0 in range(0, len(own), n_chunk):
