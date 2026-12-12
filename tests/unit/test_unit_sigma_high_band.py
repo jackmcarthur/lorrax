@@ -883,3 +883,23 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
         errs[(ratio, green)] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
     print(f"T3 in-run route rel err: {errs}  (max |Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV:.3f} eV)")
     assert errs[(9.0, "stream")] < 1e-6 and errs[(9.0, "stored")] < 1e-6
+
+
+def test_product_points_matches_lapack_qrcp():
+    """complement_green.product_points (device pivoted Gram–Schmidt) == LAPACK geqp3 pivots.
+
+    A random complex (n_s × n_r) sketch with a decaying column scale (distinct
+    pivots); the first n_xi pivots must coincide as sets.  What would make it
+    fail: not downdating the residual norms (the same column wins twice or the
+    order follows the raw norms), or no orthogonalisation against the chosen set.
+    """
+    import scipy.linalg as sla
+    from gw.complement_green import product_points
+    rng = np.random.default_rng(0)
+    n_s, n_r, n_xi = 60, 400, 40
+    Y = (rng.normal(size=(n_s, n_r)) + 1j * rng.normal(size=(n_s, n_r))) * np.exp(-np.linspace(0, 3, n_r))[None]
+    Y = Y[:, rng.permutation(n_r)]
+    _, _, piv = sla.qr(Y, mode="economic", pivoting=True)
+    got = product_points(Y, n_xi)
+    assert set(got.tolist()) == set(piv[:n_xi].tolist())
+    assert len(set(got.tolist())) == n_xi

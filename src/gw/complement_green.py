@@ -24,7 +24,10 @@ unit-normalised coefficient vectors that V = Z†vZ with v = 8π/(Ω|q+G|²) exp
 """
 from __future__ import annotations
 
+import functools
+
 import numpy as np
+import jax
 import jax.numpy as jnp
 
 
@@ -147,10 +150,41 @@ def flat_box_index(miller, grid):
 
 
 def product_points(sketch, n_xi):
-    """(C1) points: pivoted QR of a sketch of the products, ``sketch (n_s, n_r)`` -> ``(n_xi,)`` flat box indices."""
-    import scipy.linalg as sla
-    _, _, piv = sla.qr(np.asarray(sketch), mode="economic", pivoting=True)
-    return np.sort(piv[:int(n_xi)])
+    """(C1) points: column-pivoted QR of a sketch of the products, on the device.
+
+    ``sketch (n_s, n_r)`` (rows: random combinations of the products, columns:
+    box points) -> ``(n_xi,)`` sorted flat box indices.  Businger–Golub pivoting
+    by modified Gram–Schmidt with downdated column norms (re-orthogonalised
+    once): at step t the column of largest residual norm is taken, normalised
+    against the chosen ones and removed from every residual norm.
+    Cost ``n_xi · n_s · n_r`` (one ``q† Y`` per step); same pivots as LAPACK
+    ``geqp3`` in exact arithmetic (tested).
+    """
+    Y = jnp.asarray(sketch, jnp.complex128)
+    return np.sort(np.asarray(_pivoted_gram_schmidt(Y, int(n_xi))))
+
+
+@functools.partial(jax.jit, static_argnames=("n_xi",))
+def _pivoted_gram_schmidt(Y, n_xi):
+    n_s, n_r = Y.shape
+    norms = jnp.sum(jnp.abs(Y) ** 2, axis=0)
+    Q = jnp.zeros((n_s, n_xi), Y.dtype)
+    piv = jnp.zeros(n_xi, jnp.int32)
+
+    def step(t, st):
+        Q, norms, piv = st
+        p = jnp.argmax(norms)
+        y = Y[:, p]
+        for _ in range(2):                                  # re-orthogonalise once
+            y = y - Q @ (jnp.conj(Q).T @ y)
+        y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
+        Q = Q.at[:, t].set(y)
+        norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
+        norms = norms.at[p].set(-jnp.inf)
+        return Q, norms, piv.at[t].set(p)
+
+    _, _, piv = jax.lax.fori_loop(0, n_xi, step, (Q, norms, piv))
+    return piv
 
 
 def fit_interpolating_vectors(A_list, B_list, pts, *, rcond=1e-12):
