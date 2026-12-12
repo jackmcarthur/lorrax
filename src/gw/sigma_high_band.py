@@ -1404,10 +1404,11 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
         # L1: G^l (n_tau, k', X, X) with its k' rows on their devices; each device contracts
         # the entries targeting its own k' (no G^l element leaves its device).  The local
         # rows go in chunks of c per device (every device its j-th..(j+c)-th row at once):
-        # G^l per device n_tau c X^2 <= green_bytes, as the one-device chunked route.
+        # G^l per device n_tau c X^2 <= green_bytes / P (the one-device chunk budget, split).
         nd = int(mesh.devices.size)
         nloc = nk // nd
-        c = max(1, min(nloc, int(float(green_bytes) // (16.0 * len(tau) * X * X))))
+        # the one-device G budget split over the devices: per-rank memory falls with P
+        c = max(1, min(nloc, int(float(green_bytes) / nd // (16.0 * len(tau) * X * X))))
         contract = scm._rows_fn(_t3_contract_body, mesh, ("C1", "C1", "R"), "C2")
         A_t = np.zeros((len(tau), nrows, nk, n_a), np.complex128)
         for j0 in range(0, nloc, c):
