@@ -386,9 +386,30 @@ def propagator_vectors(ctx, U, coef, *, block_bytes=6e9):
     return eta, M
 
 
-def propagator_moments(ctx, U, coef):
-    """Pass-2 form: ``M (N_s, nk, r, r)`` from Gram moments (doubling: p/2 H-applications)."""
-    return cg.complement_green_nodes(ctx, U, jnp.asarray(coef))
+def propagator_moments(ctx, U, coef, *, mesh=None):
+    """``M (N_s, nk, r, r)`` from Gram moments (doubling: p/2 H-applications per vector).
+
+    ``gw.high_band_response.chebyshev_moments_high`` with ``mesh``: the k' rows
+    are sharded over every device of the mesh (one device: the single-device
+    kernel).  The result is brought back to the default device for the
+    point-space stages (proof of concept).
+    """
+    from . import high_band_response as hbr
+    M = hbr.chebyshev_moments_high(ctx, U, coef=jnp.asarray(coef), gram=True, mesh=mesh)
+    if mesh is not None and mesh.devices.size > 1:
+        M = jax.device_put(M, jax.devices()[0])
+    return M
+
+
+def spans_q_space(ctx, ranks):
+    """True when every k' source basis U spans the whole excluded space Q_k'.
+
+    Then Q A_s(H) Q U = U M_s exactly (U U^dag = Q on the k' sphere): the
+    back-projection needs no vector accumulators (small cells, 2 N_xi >= ns N_G).
+    """
+    ngk = np.asarray(ctx["arr"]["mask"]).sum(axis=1)
+    dim_q = int(ctx["ns"]) * ngk - int(ctx["n_L"])
+    return bool(np.all(np.asarray(ranks) == dim_q))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -486,13 +507,17 @@ def _backproj_block(eta_s, Rb, flat, mask, ph_box, phb, ucon, psib, B_s, order, 
 
 
 def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=None,
-                    block_bytes=1e9):
+                    block_bytes=1e9, M=None):
     """(B7) ``K X`` restricted to the density spheres, before the v^1/2 factor.
 
     ``field_pts[iq]`` (N_xi, m) points of Y = v^1/2 X; ``sphere_flat_q[iq]``
     (D_q,) flat box index of the density sphere rows.  Returns per frequency u
     and wedge q the D_q x m array (n_deg/N_k) sum_r e^{-i(q+G).r} sum_nu Yt T_q,
     i.e. -chi_H(iu) Y on the sphere (multiply by v^1/2 for K X).
+
+    ``eta`` : (N_s, nk, r, ns, ngk) the vectors Q A_s Q U; or, with ``M``
+    (N_s, nk, r, r) given, the basis U itself (eta_s = U M_s, valid when U
+    spans the k' Q space, :func:`spans_q_space`).
     """
     ns = int(ctx["ns"])
     nk = int(ctx["nk"])
@@ -527,8 +552,12 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=N
         cols = jnp.arange(t0 * ns, t1 * ns)
         Rb, phb, psib = R[:, :, cols], ph[:, cols], psi[:, :, cols]
         T = [None] * nu_f
-        for s in range(eta.shape[0]):
-            c = _backproj_block(eta[s], Rb, flat, mask, ph_box, phb, ucon, psib, B[s],
+        for s in range(B.shape[0]):
+            if M is None:
+                e_s, Rs = eta[s], Rb
+            else:
+                e_s, Rs = eta, jnp.einsum("kab,kbj->kaj", M[s], Rb)
+            c = _backproj_block(e_s, Rs, flat, mask, ph_box, phb, ucon, psib, B[s],
                                 order_j, refl_j, qg, kgrid=kgrid, grid=grid, ns=ns)
             iu = int(freq[s])
             T[iu] = c if T[iu] is None else T[iu] + c
@@ -578,7 +607,7 @@ def _reuse_basis(U1, U2, R2, tol=1e-9):
 
 
 def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None, block=None,
-                       two_blocks=True, report=None):
+                       two_blocks=True, report=None, mesh=None):
     """B_H - V on every wedge q for every GN frequency u in ``freqs`` (Ry).
 
     Parameters
@@ -589,6 +618,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         (:func:`gw.screening_sternheimer.high_band_fields`).
     freqs : sequence of u >= 0 (z = i u), Ry.
     n_xi : int — interpolation points per pass (N_xi).
+    mesh : Mesh or None — the Chebyshev passes shard the k' rows over it
+        (``chebyshev_moments_high(mesh=)``); the other stages run on one device.
 
     Returns
     -------
@@ -636,11 +667,19 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     U1, R1, rk1 = build_sources(ctx, cells, pts1)
     del cells
     t0 = tick("sources1", t0)
-    eta, M1 = propagator_vectors(ctx, U1, kern["coef"])
+    invariant = spans_q_space(ctx, rk1)
+    if invariant:
+        M1 = propagator_moments(ctx, U1, kern["coef"], mesh=mesh)
+        eta = U1
+        n_app = (int(kern["degree"]) + 1) // 2
+    else:
+        eta, M1 = propagator_vectors(ctx, U1, kern["coef"])
+        n_app = int(kern["degree"])
     M1.block_until_ready()
     t0 = tick("chebyshev1", t0)
     st["source_rank1"] = [int(rk1.min()), int(rk1.max())]
-    st["h_applies1"] = int(ctx["nk"]) * int(U1.shape[1]) * int(kern["degree"])
+    st["sources_span_Q"] = invariant
+    st["h_applies1"] = int(ctx["nk"]) * int(U1.shape[1]) * n_app
     nu_f = len(freqs)
     fp1 = [field_points(y, fl, grid, qv[iq], pts1) for iq, (y, fl) in enumerate(zip(y_con, flat_q))]
     forms1 = point_forms(ctx, M1, R1, pts1, kern, [fp1] * nu_f, tile=tile)
@@ -650,7 +689,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         del eta
         forms, W = forms1, [[Q for Q in Qf] for _ in range(nu_f)]
     else:
-        KQ = back_projection(ctx, eta, R1, pts1, kern, fp1, flat_q, block=block)
+        KQ = back_projection(ctx, eta, R1, pts1, kern, fp1, flat_q, block=block,
+                             M=M1 if invariant else None)
         del eta
         t0 = tick("backproj1", t0)
         st["KQ"] = [[sv[iq][:, None] * KQ[iu][iq] for iq in range(nq)] for iu in range(nu_f)]
@@ -689,7 +729,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
                 st["h_applies2"] = 0
             else:
                 del M1
-                M2 = propagator_moments(ctx, U2, kern["coef"])
+                M2 = propagator_moments(ctx, U2, kern["coef"], mesh=mesh)
                 st["h_applies2"] = int(ctx["nk"]) * int(U2.shape[1]) * (int(kern["degree"]) + 1) // 2
             M2.block_until_ready()
             t0 = tick("chebyshev2", t0)
@@ -727,7 +767,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
 VECTOR_BATCH = 32
 
 
-def prepare_state(ctx, fields, config):
+def prepare_state(ctx, fields, config, *, mesh=None):
     """Backend state for :func:`wedge_corrections`: every GN frequency of the run at once.
 
     The frequencies are the imaginary-axis screening requests of the deck
@@ -744,7 +784,7 @@ def prepare_state(ctx, fields, config):
     ratio = float(config.screening.high_band_xi_per_mu)
     grid_n = int(np.prod(ctx["grid"]))
     n_xi = min(int(round(ratio * n_mu)), grid_n)
-    return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={},
+    return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={}, mesh=mesh,
                 kernel_rtol=min(1e-9, float(config.screening.high_band_tol)))
 
 
@@ -763,7 +803,7 @@ def wedge_corrections(state, z, *, stats=None, role=""):
         rep = {}
         corr, st = compressed_closure(state["ctx"], state["fields"], state["freqs"],
                                       n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
-                                      report=rep)
+                                      report=rep, mesh=state.get("mesh"))
         state["cache"].update(corr)
         if stats is not None:
             stats.append(dict(role=role, backend="compressed",

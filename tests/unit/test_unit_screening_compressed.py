@@ -116,3 +116,27 @@ def test_compressed_closure_matches_exact_chi_high(si, n_xi, exact):
         assert worst < 1e-7, err
     else:
         assert max(v for k, v in err.items() if k[0] == "K11") > 1e-4, err
+
+
+def test_moment_pass_equals_vector_pass_on_the_whole_q_space(si):
+    """When U spans Q_k' the Gram-moment pass (p/2 applies, mesh API) gives the same M_s
+    as the vector pass, and Q A_s Q U = U M_s (the back-projection's invariant form).
+    U = the excluded eigenvectors of the dense H at every k (pad columns zero)."""
+    import gw.screening_compressed as sc
+    ctx = si["ctx"]
+    nL = si["nL"]
+    dims = [C.shape[0] - nL for C in si["C"]]
+    r = max(dims)
+    U = np.zeros((len(si["C"]), r) + si["C"][0].shape[1:], complex)
+    for k, C in enumerate(si["C"]):
+        U[k, :dims[k]] = C[nL:]
+    U = jnp.asarray(U)
+    assert sc.spans_q_space(ctx, np.asarray(dims))
+    assert not sc.spans_q_space(ctx, np.asarray(dims) - 1)
+    kern = sc.separable_kernel(np.asarray(ctx["arr"]["e_occ"]), np.asarray(ctx["arr"]["a"]),
+                               np.asarray(ctx["arr"]["b"]), FREQS, rtol=1e-10)
+    eta, Mv = sc.propagator_vectors(ctx, U, kern["coef"])
+    Mm = sc.propagator_moments(ctx, U, kern["coef"])
+    assert _rel(Mm, Mv) < 1e-10, _rel(Mm, Mv)
+    UM = jnp.einsum("kasg,ckab->ckbsg", U, Mv)
+    assert _rel(UM, eta) < 1e-10, _rel(UM, eta)
