@@ -444,7 +444,8 @@ def assemble_high_band_context_sharded(row_inputs, kvecs, *, n_occ, crystal, mes
                V_scf=replicate_to_mesh(np.asarray(V_scf), mesh),
                vnl_E=jax.tree_util.tree_map(lambda v: replicate_to_mesh(np.asarray(v), mesh),
                                             vnl_E))
-    host = dict(e_L=eL_all, e_occ=eL_all[:, :n_occ], kbar2=kbar2_all, a=a_all, b=b_all)
+    host = dict(e_L=eL_all, e_occ=eL_all[:, :n_occ], kbar2=kbar2_all, a=a_all, b=b_all,
+                mask=m_all, Gx=G_all[0], Gy=G_all[1], Gz=G_all[2])
     ctx = dict(arr=arr, host=host, nk=nk, nk_pad=nkp, sharded=True, mesh=mesh,
                n_occ=int(n_occ), n_L=nL, ns=ns, ngkmax=ngk, grid=grid,
                N=int(np.prod(grid)), sphere_tx=sphere_tx, kvecs=kvecs,
