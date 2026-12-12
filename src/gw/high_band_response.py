@@ -65,6 +65,8 @@ from jax import lax
 from common.log import get_logger
 from solvers.high_band_resolvent import (
     chebyshev_apply,
+    chebyshev_moment_sum,
+    chebyshev_moments,
     multishift_cg,
     paired_resolvent_chebyshev_coefficients,
     projected_pcg,
@@ -157,7 +159,9 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
     degenerate_tol : float, Ry — refuse when ``e_next − e_L[:, -1]`` is below it.
     vector_batch : int or None — vectors per k in one vmapped H application.
     vnl_setup : optional ``VNLSetup`` (for the nonlocal coupling bound);
-        defaults to the HamiltonianK coupling.
+        defaults to the HamiltonianK coupling.  Kept as ``ctx['vnl_setup']``
+        (None when not given) for consumers that need the radial projector
+        tables, e.g. the k·p head source (∂V_NL/∂k).
 
     Returns
     -------
@@ -206,7 +210,8 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
     ctx = dict(arr=arr, nk=nk, n_occ=int(n_occ), n_L=nL, ns=ns, ngkmax=ngk,
                grid=grid, N=int(np.prod(grid)), sphere_tx=sphere_tx,
                kvecs=kvecs, vol=float(crystal.cell_volume),
-               n_deg=2 if ns == 1 else 1, vector_batch=vector_batch)
+               n_deg=2 if ns == 1 else 1, vector_batch=vector_batch,
+               vnl_setup=vnl_setup)
 
     # ── spectral interval per k: a_k from the retained/excluded split ──
     t0 = time.perf_counter()
@@ -402,6 +407,62 @@ def project_high(ctx, ik, X):
     """Q_k X at one k: ``X`` (nvec, ns, ngkmax) → same."""
     X = jnp.asarray(X, jnp.complex128)
     return _project(X[None], ctx["arr"]["psi_L"][ik:ik + 1])[0]
+
+
+@functools.partial(jax.jit, static_argnames=(
+    "sphere_tx", "vector_batch", "gram", "n_moments", "consume"))
+def _moments_high_jit(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx,
+                      vector_batch, gram, n_moments, consume):
+    S = _project(S, psi_L)
+
+    def apply_lift(X):
+        HX = _h_stack(X, *hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
+        return _lift(X, HX, psi_L, e_L, lam_star)
+    if coef is not None:
+        return chebyshev_moment_sum(apply_lift, S, a, b, coef, gram=gram, vec_ndim=2)
+    return chebyshev_moments(apply_lift, S, a, b, n_moments, gram=gram, vec_ndim=2,
+                             consume=consume, init=init)
+
+
+def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
+                           consume=None, init=None):
+    """Streamed Chebyshev moments of the lifted H on Q-projected sources, all k at once.
+
+    ``μ_ℓ = (QS)^† T_ℓ(Ĥ_k) (QS)`` with ``Ĥ_k = (H_lift,k − c_k)/s_k`` on the
+    certified per-k interval ``[a_k, b_k]`` (``ctx['arr']['a'|'b']``):
+    :func:`solvers.high_band_resolvent.chebyshev_moments` with the doubling
+    identity, ``⌊n/2⌋`` H-applications per source.  Because the sources are
+    Q-projected and the retained states are lifted to ``a_k``, these are the
+    moments of the EXCLUDED spectrum only: ``μ_ℓ = Σ_{h∉L} s^†|h⟩ T_ℓ(ε̂_h) ⟨h|s``.
+
+    Parameters
+    ----------
+    S : ``(nk, n_src, ns, ngkmax)`` complex — sources on each k's H sphere
+        (H G order; row k is acted on by H_k).  Pad rows/columns cost applies.
+    n_moments : int — with ``consume``/``init`` (or neither: stacked moments).
+        ``consume(carry, ℓ, μ_ℓ)`` is a static argument of the jitted kernel:
+        pass a stable callable (module-level function) or every call
+        recompiles.
+    coef : ``(n_acc, *C, p+1)`` — instead of ``consume``: returns
+        ``Σ_ℓ coef[j, …, ℓ] μ_ℓ`` (``C`` a prefix of the moment shape
+        ``(nk, n_src)`` or ``(nk, n_src, n_src)``), e.g. exponential
+        coefficients per Laplace node or resolvent coefficients per
+        (mode, energy).  ``f(λ)`` must be expanded on ``[a_k, b_k]``.
+    gram : diagonal ``(nk, n_src)`` or Gram ``(nk, n_src, n_src)`` moments.
+
+    ``μ_0 = (QS)^†(QS)`` is the ``⟨s|Q|s⟩`` of the static-limit complement.
+    """
+    arr = ctx["arr"]
+    S = jnp.asarray(S, jnp.complex128)
+    if coef is not None:
+        coef = jnp.asarray(coef)
+        n_moments = int(coef.shape[-1])
+    elif n_moments is None:
+        raise ValueError("give n_moments (with consume/init) or coef")
+    return _moments_high_jit(S, coef, init, _h_args(arr), arr["psi_L"], arr["e_L"],
+                             arr["lam_star"], arr["a"], arr["b"],
+                             sphere_tx=ctx["sphere_tx"], vector_batch=ctx["vector_batch"],
+                             gram=bool(gram), n_moments=int(n_moments), consume=consume)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -802,6 +863,7 @@ __all__ = [
     "apply_h_lifted",
     "project_high",
     "project_high_stack",
+    "chebyshev_moments_high",
     "source_map",
     "density_map",
     "plan_chi_chebyshev",
