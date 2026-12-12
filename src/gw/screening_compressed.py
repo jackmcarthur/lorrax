@@ -52,7 +52,12 @@ Cost (N ~ system size; the per-k' and per-q pieces):
   G_s tiles N_s (r^2 + 2 N_xi r) 2 N_xi per k'               N^3
   kappa     N_s (2 N_xi)^2 N_k log N_k (FFT over the k grid)
   back-proj N_s ns^2 N_r N_xi N_k log N_k + N_xi N_r log N_r + D N_xi m per q
-Memory: sources N_xi x N_G per k', M_s r^2 per k' and term, kappa tiles.
+Memory: sources N_xi x N_G per k', M_s r^2 per k' and term (and eta_s r x N_G in pass 1),
+kappa tiles.  The PoC keeps M_s for every k' and term because the range compression
+r = rank S_k' < 2 N_xi saves H-applications on small cells; the memory-class layout
+streams column tiles of S through the vector recurrence instead (G_s(:, tile) = S^dag
+eta_s(tile), back-projection of the same tile), memory N_k (2 N_xi + N_s n_tile) N_G,
+H-applications N_k 2 N_xi p: the same O(N^3).
 
 Scope: the proof of concept of the campaign (one device, every k' resident,
 TRS gapped decks, Gamma-centred full k grid), as ``gw.high_band_response``.
