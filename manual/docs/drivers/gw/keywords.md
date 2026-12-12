@@ -160,6 +160,40 @@ Frequency treatment of $\chi^0$. `minimax` is the only value.
 Any other value refuses, `ctsp` included.
 {: .kw-details }
 
+### `screening_high_band` {: .kw data-type="enum" data-default="off" }
+Completes GN-PPM screening with the response of every band above the $\chi$ window, without computing those bands.
+
+The response is split as $\chi = \chi_H + Z C_L Z^\dagger$: $C_L$ is the usual minimax $\chi^0$ over the computed bands, and $\chi_H$ is applied through the DFT Hamiltonian (`chebyshev`: resolvent Chebyshev; `sternheimer`: preconditioned Sternheimer solves). The two Godby–Needs samples are then solved with $B_H = Z^\dagger(1-v\chi_H)^{-1}vZ$ in place of $V$. One-shot RPA `gn_ppm` (both samples) or `cohsex` (the static $W$) on a gapped, time-reversal-symmetric start only; every other combination refuses by name (`GATE high_band_*`).
+{: .kw-details }
+
+`off` `chebyshev` `sternheimer`
+{: .kw-values }
+
+### `sigma_high_band` {: .kw data-type="enum" data-default="off" }
+Adds the $\Sigma_c$ tail over the same excluded bands, on the completed $W$.
+
+`zeta` fits each pair density on the ISDF basis in the Coulomb metric; `planewave` is the density-sphere reference arm for small systems. Requires `compute_mode = gn_ppm`, `screening_high_band` and `use_band_extrapolation = false`.
+{: .kw-details }
+
+`off` `zeta` `planewave`
+{: .kw-values }
+
+### `high_band_tol` {: .kw data-type="float" data-default="1e-8" }
+Relative residual target of the `screening_high_band` outer solve and its inner response action.
+{: .kw-details }
+
+### `high_band_qe_save` {: .kw data-type="string" data-default="(empty)" }
+The QE `.save` directory whose SCF density built the WFN's Hamiltonian; required by `screening_high_band`. `high_band_pseudo_dir` names its pseudopotentials when they are not in the `.save`.
+{: .kw-details }
+
+### `high_band_field_block` {: .kw data-type="int" data-default="0" }
+ISDF columns per outer block solve; `0` solves all columns at once.
+{: .kw-details }
+
+### `high_band_outer_max_iter` {: .kw data-type="int" data-default="200" }
+Caps on the high-band solves: outer block-CG iterations (`high_band_outer_max_iter`), inner Krylov iterations (`high_band_inner_max_iter`, default 2000) and Chebyshev degree (`high_band_max_degree`, default 20000). Reaching a cap refuses.
+{: .kw-details }
+
 **Quasiparticles and self-consistency**
 {: #qp }
 

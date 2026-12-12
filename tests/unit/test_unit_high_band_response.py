@@ -1,0 +1,350 @@
+"""V1 of the Sternheimer GN-PPM campaign: the empty-band-free χ_H action
+(``gw.high_band_response``) against an explicit sum over EVERY excluded band.
+
+Fixture: bulk Si (``tests/fixtures/si_save_30ry``), LORRAX's own DFT H
+(``psp.scf_potential.build_dft_potentials`` + ``setup_H_k_from_kvec``) at a
+12 Ry orbital cutoff on a Γ-centred 3×3×3 grid (27 k, 181–194 PW).  The
+complete basis comes from ``psp.dft_operators.dense_matrix_k`` + ``eigh`` at
+every k; its lowest ``n_L`` states are the retained set, the rest the excluded
+complement.
+
+The oracle is independent of everything under test: plane-wave matrix
+elements by exact G-space index arithmetic (no FFT, no grid, no aliasing),
+and the UNPAIRED ordered Adler–Wiser sum (k+q term with +z, k−q term with −z),
+so the time-reversal pairing, the umklapp bookkeeping, the sphere ordering and
+the normalisation are all checked rather than shared:
+
+    χ(G',G) = (n_deg/N_k) Σ_{k v h∉L} [ M M^*/(ε_v−ε_h+z) + N N^*/(ε_v−ε_h−z) ],
+    M_vh(G') = Σ_G c*_vk(G) c_h,k+q(G+G'+G0),  N_vh(G') = Σ_G c_vk(G) c*_h,k−q(G+G1−G').
+
+CPU, minutes.  Needs ``jax_xc`` (PBE) for the potential.
+"""
+import dataclasses
+import os
+
+import runtime  # noqa: F401  (before numpy: the repo's bootstrap)
+import numpy as np
+import pytest
+
+pytest.importorskip("jax_xc")
+
+import jax  # noqa: E402
+import jax.numpy as jnp  # noqa: E402
+
+jax.config.update("jax_enable_x64", True)
+
+SAVE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                    "fixtures", "si_save_30ry")
+ECUT_H = 12.0          # Ry: the H basis of this test (the .save is a 30 Ry SCF)
+NKG = 3                # Γ-centred NKG³ grid: k and −k distinct, so the TRS pairing is real
+N_OCC = 4
+WP = 2.0               # Ry: the GN probe ω_p default
+QVECS = np.array([[1.0 / NKG, 0.0, 0.0],             # simple
+                  [1.0 / NKG, 1.0 / NKG, -1.0 / NKG]])  # wraps (G0 ≠ 0) for most k
+Z_LIST = (0.0, 1j * WP)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Fixture: H, complete basis, context, oracle χ matrices
+# ═══════════════════════════════════════════════════════════════════════
+
+def _rho_sphere(crystal, q, cutoff):
+    """{G : |q+G|² ≤ cutoff}, ascending flat FFT-box index (the ζ/χ order)."""
+    fx = [np.fft.fftfreq(n, 1.0 / n).astype(int) for n in crystal.fft_grid]
+    G = np.stack(np.meshgrid(*fx, indexing="ij"), -1).reshape(-1, 3)
+    qG = G + q
+    return G[np.einsum("gi,ij,gj->g", qG, crystal.bdot, qG) <= cutoff]
+
+
+@pytest.fixture(scope="module")
+def si():
+    from file_io import CrystalData
+    from psp.pseudos import load_pseudopotentials
+    from psp.scf_potential import build_dft_potentials
+    from psp.dft_operators import setup_H_k_from_kvec, dense_matrix_k, compute_ngkmax
+    import gw.high_band_response as hbr
+
+    cr = dataclasses.replace(CrystalData.from_qe_save(SAVE), ecutwfc=ECUT_H)
+    ps = load_pseudopotentials(SAVE)
+    V, Vloc, vnl = build_dft_potentials(cr, ps, jnp.asarray(cr.load_charge_density()[0]),
+                                        truncation_2d=False, verbose=False)
+    g = np.arange(NKG) / NKG
+    kv = np.stack(np.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
+    ngk = compute_ngkmax(kv, cr.bdot, cr.ecutwfc, cr.fft_grid)
+    H_list = [setup_H_k_from_kvec(k, V, vnl, cr, None, V_loc_r=Vloc, ngkmax=ngk) for k in kv]
+    ns = int(cr.nspinor)
+    E_all, C_all = [], []
+    for H in H_list:
+        Hd, _ = dense_matrix_k(H.T_diag, H.V_scf, H.Gx, H.Gy, H.Gz, H.vnl_Z, H.vnl_E,
+                               H.mask, nspinor=ns)
+        idx = np.concatenate([s * ngk + np.arange(H.nG) for s in range(ns)])
+        Hp = np.asarray(Hd)[np.ix_(idx, idx)]
+        w, U = np.linalg.eigh(0.5 * (Hp + Hp.conj().T))
+        C = np.zeros((len(w), ns, ngk), complex)
+        C[:, :, :H.nG] = U.T.reshape(len(w), ns, H.nG)
+        E_all.append(w)
+        C_all.append(C)
+    nL = 2 * N_OCC
+    while min(E[nL] - E[nL - 1] for E in E_all) < 1e-5:      # complete multiplets
+        nL += 1
+    ctx = hbr.assemble_high_band_context(
+        H_list, kv, np.stack([C[:nL] for C in C_all]), np.stack([E[:nL] for E in E_all]),
+        n_occ=N_OCC, crystal=cr, qvecs=QVECS, e_next=np.array([E[nL] for E in E_all]),
+        vnl_setup=vnl)
+    return dict(cr=cr, kv=kv, H_list=H_list, E=E_all, C=C_all, nL=nL, ctx=ctx, hbr=hbr,
+                vnl=vnl, chi={})
+
+
+def _oracle_chi(si, iq, z):
+    """Explicit ordered sum over all excluded bands (cached per (iq, z))."""
+    key = (iq, complex(z))
+    if key in si["chi"]:
+        return si["chi"][key]
+    cr, kv, H_list, E, C, nL = (si[k] for k in ("cr", "kv", "H_list", "E", "C", "nL"))
+    q = QVECS[iq]
+    Gq = _rho_sphere(cr, q, si["ctx"]["rho_cutoff_ry"])
+    nk = len(kv)
+    M = 40
+    tabs, Gk = [], []
+    for H in H_list:
+        G = np.stack([np.asarray(H.Gx), np.asarray(H.Gy), np.asarray(H.Gz)], -1)[:H.nG]
+        t = -np.ones((2 * M + 1,) * 3, int)
+        t[G[:, 0] + M, G[:, 1] + M, G[:, 2] + M] = np.arange(H.nG)
+        tabs.append(t)
+        Gk.append(G)
+
+    def kindex(kq):
+        d = kv - kq[None]
+        hit = np.nonzero(np.all(np.abs(d - np.round(d)) < 1e-8, -1))[0]
+        assert len(hit) == 1
+        return int(hit[0]), np.round(kq - kv[hit[0]]).astype(int)
+
+    chi = np.zeros((len(Gq), len(Gq)), complex)
+    for k in range(nk):
+        nG = H_list[k].nG
+        Cv = C[k][:N_OCC, :, :nG]
+        for sign in (+1, -1):
+            j, G0 = kindex(kv[k] + sign * q)
+            nGj = H_list[j].nG
+            tgt = Gk[k][None] + sign * Gq[:, None] + G0[None, None]
+            idx = tabs[j][tgt[..., 0] + M, tgt[..., 1] + M, tgt[..., 2] + M]
+            Ch = C[j][nL:, :, :nGj]
+            Ch = np.concatenate([Ch, np.zeros(Ch.shape[:2] + (1,), complex)], -1)
+            Chg = Ch[:, :, np.where(idx < 0, nGj, idx)]                # (h, s, D, nG)
+            ev, eh = E[k][:N_OCC], E[j][nL:]
+            if sign > 0:
+                Mx = np.einsum("vsg,hsdg->vhd", Cv.conj(), Chg)
+                den = ev[:, None] - eh[None, :] + z
+            else:
+                Mx = np.einsum("vsg,hsdg->vhd", Cv, Chg.conj())
+                den = ev[:, None] - eh[None, :] - z
+            chi += np.einsum("vhd,vhe->de", Mx / den[:, :, None], Mx.conj())
+    chi *= si["ctx"]["n_deg"] / nk
+    si["chi"][key] = (chi, Gq)
+    return chi, Gq
+
+
+def _fields(si, iq, r=3, seed=0):
+    rng = np.random.default_rng(seed + 17 * iq)
+    ctx = si["ctx"]
+    nq = int(ctx["ngk_q"][iq])
+    phi = np.zeros((ctx["D"], r), complex)
+    phi[:nq] = rng.normal(size=(nq, r)) + 1j * rng.normal(size=(nq, r))
+    return phi, nq
+
+
+def _rel(a, b):
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Tests
+# ═══════════════════════════════════════════════════════════════════════
+
+@pytest.mark.parametrize("iq", [0, 1])
+@pytest.mark.parametrize("z", Z_LIST)
+def test_chebyshev_chi_matches_explicit_complement_sum(si, iq, z):
+    """Certified Chebyshev χ_H(q, z)φ vs the explicit all-excluded-band sum, rel < 1e-8.
+
+    Fails if: the umklapp phase is dropped (iq=1 wraps; see the umklapp test),
+    the TRS pair uses the wrong sign of z or a Re() of the vector (z = 2i),
+    the density map is antilinear (conj on the wrong side), the ζ/χ sphere
+    order or the n_deg/N_k normalisation differs from the docstring, the
+    retained bands leak into the action (Q or the lift wrong), or the
+    spectral interval does not enclose the lifted spectrum (the recurrence
+    diverges)."""
+    ctx, hbr = si["ctx"], si["hbr"]
+    chi, Gq = _oracle_chi(si, iq, z)
+    comps = np.asarray(ctx["arr"]["rho_G"][iq]).T[: ctx["ngk_q"][iq]]
+    assert np.array_equal(comps, Gq), "density sphere is not the ascending-flat-index |q+G|² sphere"
+    phi, nq = _fields(si, iq)
+    rho, info = hbr.apply_chi_high(ctx, iq, z, phi, backend="chebyshev", tol=1e-11,
+                                   return_info=True)
+    rho = np.asarray(rho)
+    err = _rel(rho[:nq], chi @ phi[:nq])
+    print(f"V1 chebyshev iq={iq} z={z}: rel err {err:.2e}, degree {info['degree']}, "
+          f"tail {info['tail_max']:.1e}")
+    assert err < 1e-8
+    assert np.all(rho[nq:] == 0)
+
+
+@pytest.mark.parametrize("backend", ["cg", "bicgstab"])
+@pytest.mark.parametrize("z", Z_LIST)
+def test_iterative_backends_track_their_tolerance(si, backend, z):
+    """TPA-PCG (static), multi-shift CG / TPA-BiCGStab (±iu) at tol 1e-8: rel err < 1e-6.
+
+    Fails if: a solver reports convergence it did not reach (the TRUE residual
+    is recomputed in the report), the preconditioner is not HPD, the shift
+    sign is flipped (x(Δ−iu) and x(Δ+iu) swapped is harmless for the sum but a
+    missing one is not), or the lifted operator is not positive (λ* below ε_v)."""
+    ctx, hbr = si["ctx"], si["hbr"]
+    iq = 1
+    chi, _ = _oracle_chi(si, iq, z)
+    phi, nq = _fields(si, iq)
+    rho, info = hbr.apply_chi_high(ctx, iq, z, phi, backend=backend, tol=1e-8,
+                                   return_info=True)
+    s = info["solver"][0]
+    err = _rel(np.asarray(rho)[:nq], chi @ phi[:nq])
+    print(f"V1 {backend} z={z}: rel err {err:.2e}, iterations max "
+          f"{int(np.max(s['iterations']))}, max true rel residual "
+          f"{float(np.max(s['relative_residual'])):.1e}")
+    assert bool(np.all(s["converged"]))
+    assert err < 1e-6
+
+
+@pytest.mark.parametrize("z", Z_LIST)
+def test_complex_linearity_and_hermiticity(si, z):
+    """χ(iφ) = iχ(φ) to 1e-12, and ⟨φ1, χφ2⟩ = conj⟨φ2, χφ1⟩ (TRS: χ(0), χ(iu) Hermitian).
+
+    Fails if: the density contracts u·conj(x) instead of conj(u)·x (the
+    antilinear ``accumulate_chi_density`` convention: χ(iφ) = −iχ(φ)), or the
+    Chebyshev coefficients of the pair are not real for z = iu."""
+    ctx, hbr = si["ctx"], si["hbr"]
+    iq = 1
+    phi, nq = _fields(si, iq, r=2, seed=5)
+    rho = np.asarray(hbr.apply_chi_high(ctx, iq, z, phi))
+    rho_i = np.asarray(hbr.apply_chi_high(ctx, iq, z, 1j * phi))
+    lin = _rel(rho_i, 1j * rho)
+    a12 = np.vdot(phi[:, 0], rho[:, 1])
+    a21 = np.vdot(phi[:, 1], rho[:, 0])
+    herm = abs(a12 - np.conj(a21)) / (np.linalg.norm(phi) * np.linalg.norm(rho))
+    print(f"V1 linearity z={z}: {lin:.1e}; hermiticity {herm:.1e}")
+    assert lin < 1e-12
+    assert herm < 1e-12
+
+
+def test_source_density_maps_are_adjoint(si):
+    """⟨D φ, x⟩ = ⟨φ, D^† x⟩ to 1e-12 for random φ (density sphere) and x (orbital spheres).
+
+    Fails if: a sphere scatter/gather pair is not mutually adjoint (pad slots
+    counted, sentinel rows not masked), the two umklapp phases are not
+    conjugate, or the √N factors of the φ-cell and density legs disagree."""
+    ctx, hbr = si["ctx"], si["hbr"]
+    iq = 1
+    phi, nq = _fields(si, iq, r=2, seed=9)
+    rng = np.random.default_rng(3)
+    S = np.asarray(hbr.source_map(ctx, iq, phi))
+    x = rng.normal(size=S.shape) + 1j * rng.normal(size=S.shape)
+    x = x * np.asarray(ctx["arr"]["mask"])[:, None, None, None, :]
+    lhs = np.vdot(S, x)
+    rhs = np.vdot(phi, np.asarray(hbr.density_map(ctx, iq, x)))
+    err = abs(lhs - rhs) / abs(lhs)
+    print(f"V1 adjointness: {err:.1e}")
+    assert err < 1e-12
+
+
+def test_retained_space_and_spectral_enclosure(si):
+    """Q Ψ_L, ‖Ψ^†Ψ − I‖, ‖HΨ − ΨE‖ at roundoff; [a_k, b_k] encloses the excluded spectrum.
+
+    Fails if: the retained vectors are not re-gathered into H's G order (the
+    eigen residual jumps to O(1)), the nonlocal or local term of the certified
+    upper bound b_k is wrong in sign or scale (b_k < λ_max of the dense H), or
+    a_k sits above the first excluded eigenvalue."""
+    ctx = si["ctx"]
+    d = ctx["diagnostics"]
+    print("V1 diagnostics:", {k: d[k] for k in ("orthonormality_max", "eigen_residual_max",
+                                               "Q_psi_frobenius_max")})
+    assert d["Q_psi_frobenius_max"] < 1e-12
+    assert d["orthonormality_max"] < 1e-12
+    assert d["eigen_residual_max"] < 1e-10
+    lam_max = np.array([E[-1] for E in si["E"]])
+    first_excl = np.array([E[si["nL"]] for E in si["E"]])
+    assert np.all(d["b"] >= lam_max)
+    assert np.all(d["a"] <= first_excl)
+    print(f"V1 b_k looseness: max (b − λ_max) = {np.max(d['b'] - lam_max):.2f} Ry "
+          f"(λ_max {lam_max.min():.2f}–{lam_max.max():.2f} Ry)")
+
+
+def test_dropping_the_umklapp_phase_fails_the_wrapping_q(si):
+    """The failure construction for the wrapping q: with G0 forced to 0 the action is wrong.
+
+    This is the case the docstring of the Chebyshev test names; it must FAIL
+    (rel err ≫ 1e-8) or that test is not sensitive to the umklapp bookkeeping."""
+    ctx, hbr = si["ctx"], si["hbr"]
+    iq = 1
+    assert np.any(np.asarray(ctx["arr"]["G0t"][iq]) != 0), "q does not wrap any k"
+    chi, _ = _oracle_chi(si, iq, 0.0)
+    phi, nq = _fields(si, iq)
+    bad = dict(ctx, arr=dict(ctx["arr"], G0t=jnp.zeros_like(ctx["arr"]["G0t"])))
+    rho = np.asarray(hbr.apply_chi_high(bad, iq, 0.0, phi, tol=1e-11))
+    err = _rel(rho[:nq], chi @ phi[:nq])
+    print(f"V1 without umklapp phase: rel err {err:.2e}")
+    assert err > 1e-3
+
+
+def test_refuses_out_of_scope_decks(si):
+    """One-line refusals: a k list not closed under k → −k, and no occupied/retained gap."""
+    hbr, H_list = si["hbr"], si["H_list"]
+    nL = si["nL"]
+    psi = np.stack([C[:nL] for C in si["C"]])
+    e = np.stack([E[:nL] for E in si["E"]])
+    with pytest.raises(ValueError, match="k -> -k"):
+        hbr.assemble_high_band_context(H_list, si["kv"] + np.array([0.1, 0.0, 0.0]), psi, e,
+                                       n_occ=N_OCC, crystal=si["cr"], vnl_setup=si["vnl"])
+    e_metal = e.copy()
+    e_metal[0, N_OCC - 1] = e[:, N_OCC].min() + 0.01
+    with pytest.raises(ValueError, match="metals"):
+        hbr.assemble_high_band_context(H_list, si["kv"], psi, e_metal, n_occ=N_OCC,
+                                       crystal=si["cr"], vnl_setup=si["vnl"])
+
+
+def test_chebyshev_moments_high_match_excluded_band_sum(si):
+    """Q-projected Gram moments of the lifted H, contracted with exponential and paired-resolvent
+    coefficients, = Σ_{h∉L} S^†|h⟩ f(ε_h) ⟨h|S| per k (complete basis), rel < 1e-10.
+
+    The Σ_H primitive in the LORRAX H (THEORY_ADDENDUM §5 E5).  Fails if: Q is not
+    applied to the sources (retained states leak in at λ* = a_k), the per-k interval
+    is not broadcast over the k stack, the lifted H moves an excluded state, or the
+    doubling identity is fed a non-Hermitian apply."""
+    from solvers.high_band_resolvent import (exponential_chebyshev_coefficients,
+                                             paired_resolvent_chebyshev_coefficients)
+    ctx, hbr = si["ctx"], si["hbr"]
+    nk, ngk = ctx["nk"], ctx["ngkmax"]
+    rng = np.random.default_rng(11)
+    S = (rng.normal(size=(nk, 3, 1, ngk)) + 1j * rng.normal(size=(nk, 3, 1, ngk)))
+    S = S * np.asarray(ctx["arr"]["mask"])[:, None, None, :]
+    a, b = np.asarray(ctx["arr"]["a"]), np.asarray(ctx["arr"]["b"])
+    e0 = np.asarray(ctx["arr"]["e_occ"])[:, -1]
+    rows, fns = [], []
+    for tau in (0.4, 2.0):
+        cs = [exponential_chebyshev_coefficients(a[k], b[k], tau, a[k], rtol=1e-13)[0]
+              for k in range(nk)]
+        rows.append(cs)
+        fns.append(lambda lam, k, tau=tau: np.exp(-tau * (lam - a[k])))
+    cz, _ = paired_resolvent_chebyshev_coefficients(a, b, e0, 2.0j, rtol=1e-12)
+    rows.append(list(cz))
+    fns.append(lambda lam, k: 1 / (lam - e0[k] - 2j) + 1 / (lam - e0[k] + 2j))
+    p1 = max(len(c) for r in rows for c in r)
+    coef = np.stack([np.stack([np.pad(c, (0, p1 - len(c))) for c in r]) for r in rows])
+    G = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True))
+    worst = 0.0
+    for k in range(nk):
+        Ch = si["C"][k][si["nL"]:].reshape(-1, ngk)            # excluded, (h, ngk), ns = 1
+        lam = si["E"][k][si["nL"]:]
+        W = Ch.conj() @ S[k].reshape(3, ngk).T                  # ⟨h|s⟩ (h, src)
+        for j, f in enumerate(fns):
+            ref = W.conj().T @ (f(lam, k)[:, None] * W)
+            worst = max(worst, np.max(np.abs(G[j, k] - ref)) / np.max(np.abs(ref)))
+    print(f"V1 moments (lifted H, Q S): rel err {worst:.1e}, degree {p1 - 1}, "
+          f"H-applications {p1 // 2}")
+    assert worst < 1e-10
