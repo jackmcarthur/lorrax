@@ -1242,6 +1242,11 @@ def _t3_row_chunk_context(ctx, mesh, j0, j1):
     for key in ("spectral_backend", "dense_max_dim", "dense_cache_bytes"):   # K6's route keys
         if key in ctx:
             sub[key] = ctx[key]
+    nloc = int(nkp) // nd                                 # host tables of the chunk's rows
+    kt = (np.arange(nd)[:, None] * nloc + np.arange(j0, j1)[None, :]).ravel()
+    kt = np.minimum(kt, int(ctx["nk"]) - 1)
+    sub["host"] = {key: np.asarray(hbr._host(ctx, key))[kt]
+                   for key in ("a", "b", "e_L", "e_occ", "mask", "Gx", "Gy", "Gz")}
     sub["_mom_exec"] = ctx.setdefault("_mom_exec", {})
     sub["_mom_plans"] = ctx.setdefault("_mom_plans", {})
     return sub
