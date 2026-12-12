@@ -187,11 +187,11 @@ The QE `.save` directory whose SCF density built the WFN's Hamiltonian; required
 {: .kw-details }
 
 ### `high_band_field_block` {: .kw data-type="int" data-default="0" }
-ISDF columns per outer block solve; `0` solves all columns at once.
+Fields per batched χ_H pass (a memory knob: each field carries one source per k and occupied band); `0` applies all rank(F) fields of a q in one pass. The outer block CG always solves every column at once.
 {: .kw-details }
 
 ### `high_band_outer_max_iter` {: .kw data-type="int" data-default="200" }
-Caps on the high-band solves: outer block-CG iterations (`high_band_outer_max_iter`), inner Krylov iterations (`high_band_inner_max_iter`, default 2000) and Chebyshev degree (`high_band_max_degree`, default 20000). Reaching a cap refuses.
+Caps on the high-band solves: outer block-CG iterations (`high_band_outer_max_iter`), inner Krylov iterations of the `sternheimer` backend (`high_band_inner_max_iter`, default 2000; an inner solve still above `high_band_tol` refuses with `GATE high_band_inner_unconverged`) and Chebyshev degree of the `chebyshev` backend (`high_band_max_degree`, default and maximum 5000). Reaching a cap refuses.
 {: .kw-details }
 
 **Quasiparticles and self-consistency**

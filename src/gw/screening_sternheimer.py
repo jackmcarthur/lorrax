@@ -458,10 +458,12 @@ def _chi_high_provider(wfn, meta, config, fields):
     return chi_action_on_spheres(
         hbr, ctx, fields, backend=_BACKENDS[high_band_mode(config)],
         tol=float(scr.high_band_tol), maxiter=int(scr.high_band_inner_max_iter),
-        field_block=int(scr.high_band_field_block) or None)
+        field_block=int(scr.high_band_field_block) or None,
+        max_degree=int(scr.high_band_max_degree))
 
 
-def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_block):
+def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_block,
+                          max_degree: int = 5000):
     """``apply(iq, z, phi)`` on the zeta spheres from a ``gw.high_band_response`` context.
 
     The context's density sphere at wedge q ``iq`` (Miller rows
@@ -469,6 +471,13 @@ def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_bloc
     ``fields[iq]['gvecs']`` by Miller index; phi (D_q, r) is embedded (zero
     elsewhere), the action applied, and the zeta rows read back, i.e.
     P chi_H P^T with P the zeta-sphere selection.
+
+    Every application is checked: an iterative backend whose inner solve
+    ends above ``tol`` (TRUE relative residual, recomputed by the solver)
+    refuses (``GATE high_band_inner_unconverged``) -- the outer true
+    residual uses the same action and could not see it; the Chebyshev
+    backend is planned once per (q, z) with ``degree_limit = max_degree``
+    and refuses above it (``GATE high_band_max_degree``).
     """
     rows = []
     for iq, f in enumerate(fields):
@@ -483,12 +492,44 @@ def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_bloc
         rows.append(jnp.asarray(idx))
     D_ctx = int(ctx["D"])
 
+    planned = set()
+
     def apply(iq, z, phi):
+        if backend == "chebyshev" and (iq, complex(z)) not in planned:
+            try:
+                hbr.plan_chi_chebyshev(ctx, iq, z, rtol=tol, degree_limit=max_degree)
+            except ValueError as exc:
+                raise ValueError(
+                    f"GATE high_band_max_degree: wedge q {iq}, z = {complex(z)}: "
+                    f"{exc}; want a degree <= high_band_max_degree = {max_degree}; "
+                    "fix: screening_high_band = sternheimer, or loosen "
+                    "high_band_tol") from exc
+            planned.add((iq, complex(z)))
         full = jnp.zeros((D_ctx, phi.shape[1]), jnp.complex128).at[rows[iq]].set(phi)
-        rho = hbr.apply_chi_high(ctx, iq, z, full, backend=backend, tol=tol,
-                                 maxiter=maxiter, field_block=field_block)
+        rho, info = hbr.apply_chi_high(ctx, iq, z, full, backend=backend, tol=tol,
+                                       maxiter=maxiter, field_block=field_block,
+                                       return_info=True)
+        _refuse_unconverged(info, iq=iq, z=z, tol=tol, maxiter=maxiter)
         return rho[rows[iq]]
     return apply
+
+
+def _refuse_unconverged(info, *, iq, z, tol, maxiter):
+    """Refuse an inner solve that ended above ``tol`` (its own true residual)."""
+    worst, iters, bad = 0.0, 0, False
+    for si in info.get("solver", ()) or ():
+        rel = np.asarray(si["relative_residual"])
+        worst = max(worst, float(rel.max()) if rel.size else 0.0)
+        iters = max(iters, int(np.asarray(si["iterations"]).max()))
+        bad = bad or not bool(np.all(np.asarray(si["converged"])))
+    if bad:
+        raise ValueError(
+            f"GATE high_band_inner_unconverged: wedge q {iq}, z = {complex(z)}: "
+            f"an inner {info.get('backend')} solve ended at true relative residual "
+            f"{worst:.3e} after {iters} iterations (cap high_band_inner_max_iter = "
+            f"{maxiter}); want <= high_band_tol = {tol:.1e}; why: the outer block "
+            "CG and its residual check use this action and cannot see its error; "
+            "fix: raise high_band_inner_max_iter or loosen high_band_tol")
 
 
 def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None):

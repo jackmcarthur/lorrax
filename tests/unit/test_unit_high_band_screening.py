@@ -40,6 +40,8 @@ def test_high_band_keys_parse_default_off_and_refuse_by_name(tmp_path):
         _SAVE + "screening_high_band = lanczos\n": "GATE screening_high_band_value",
         _SAVE + "screening_high_band = chebyshev\nsigma_high_band = gauss\n": "GATE sigma_high_band_value",
         _SAVE + "screening_high_band = chebyshev\nhigh_band_tol = 2\n": "GATE high_band_tol_range",
+        _SAVE + "screening_high_band = chebyshev\nhigh_band_max_degree = 5001\n":
+            "GATE high_band_max_degree_range",
         _SAVE + "screening_high_band = chebyshev\nhigh_band_max_degree = 0\n":
             "GATE high_band_max_degree_range",
         "sigma_high_band = zeta\nuse_band_extrapolation = false\n":
@@ -215,6 +217,58 @@ def test_block_cg_refuses_at_cap_and_drops_dependent_columns(cpu_mesh_2x2):
         block_cg_correction(lambda y: jnp.asarray(C) @ y, jnp.asarray(F), tol=1e-14, max_iter=2)
 
 
+def test_chi_action_maps_spheres_and_refuses_unconverged_inner_and_degree():
+    """The backend seam: Miller-index sphere map, inner convergence, degree cap.
+
+    A fake backend (2 x identity on its own sphere, rows in REVERSED order of
+    the zeta sphere, one pad row) reports per-column inner status.  Fails if:
+    the sphere map is the identity instead of by Miller index (the output
+    comes back permuted), the inner ``converged`` flags are not read (the
+    unconverged case passes silently), or ``high_band_max_degree`` is not
+    passed to the Chebyshev planner (the degree case passes).
+    """
+    from gw import screening_sternheimer as ss
+    G = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+    ctx = {"arr": {"rho_G": [G.T]}, "ngk_q": [3], "D": 4}
+    fields = [dict(gvecs=G[::-1].copy())]
+
+    class FakeBackend:
+        conv = True
+
+        def plan_chi_chebyshev(self, ctx, iq, z, *, rtol, degree_limit):
+            if degree_limit < 120:
+                raise ValueError(f"resolvent degree 120 exceeds degree_limit={degree_limit}")
+
+        def apply_chi_high(self, ctx, iq, z, phi, *, backend, tol, maxiter, field_block,
+                           return_info):
+            assert phi.shape[0] == ctx["D"] and np.all(np.asarray(phi[3]) == 0)
+            info = dict(backend=backend, z=z)
+            if backend != "chebyshev":
+                info["solver"] = [dict(
+                    relative_residual=np.array([1e-12, 1e-12 if self.conv else 3e-6]),
+                    iterations=np.array([5, maxiter]),
+                    converged=np.array([True, self.conv]))]
+            return 2.0 * phi * np.arange(1, 5)[:, None], info
+
+    fake = FakeBackend()
+    phi = np.array([[1.0 + 1j], [2.0], [3.0]])
+    act = ss.chi_action_on_spheres(fake, ctx, fields, backend="cg", tol=1e-8,
+                                   maxiter=7, field_block=None)
+    # zeta row j is backend row 2 - j; the fake scales backend row i by 2 (i + 1)
+    np.testing.assert_array_equal(np.asarray(act(0, 0.0, phi)),
+                                  2.0 * phi * np.array([[3], [2], [1]]))
+    fake.conv = False
+    with pytest.raises(ValueError, match=r"GATE high_band_inner_unconverged.*3\.000e-06.*7"):
+        act(0, 2j, phi)
+    cheb = ss.chi_action_on_spheres(fake, ctx, fields, backend="chebyshev", tol=1e-8,
+                                    maxiter=7, field_block=None, max_degree=50)
+    with pytest.raises(ValueError, match="GATE high_band_max_degree"):
+        cheb(0, 0.0, phi)
+    ok = ss.chi_action_on_spheres(fake, ctx, fields, backend="chebyshev", tol=1e-8,
+                                  maxiter=7, field_block=None, max_degree=5000)
+    assert np.asarray(ok(0, 0.0, phi)).shape == (3, 1)
+
+
 # ---------------------------------------------------------------------------
 # V2 (Si, real H): B(0), B(i w_p) through the production operand with agent K's
 # chi_H action vs the explicit all-band sum on the same H.  Needs
@@ -224,8 +278,8 @@ def test_block_cg_refuses_at_cap_and_drops_dependent_columns(cpu_mesh_2x2):
 try:
     from tests.unit.test_unit_high_band_response import si  # noqa: F401  (K's fixture)
     import tests.unit.test_unit_high_band_response as _k1
-except Exception:          # noqa: BLE001  (module, jax_xc or K's backend absent)
-    _k1 = None
+except (Exception, pytest.skip.Exception):   # noqa: BLE001  (module / jax_xc absent:
+    _k1 = None                              # its importorskip must not skip this module)
 
 
 @pytest.mark.skipif(_k1 is None, reason="gw.high_band_response / its V1 fixture not in this tree")

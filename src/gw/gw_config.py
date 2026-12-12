@@ -712,6 +712,9 @@ def refuse_unsupported_screening_source(config) -> None:
 #: screening_high_band values: off, or the inner backend of chi_H.
 SCREENING_HIGH_BAND_BACKENDS = ("off", "chebyshev", "sternheimer")
 #: sigma_high_band values: off, or the basis of the Sigma_c tail.
+#: Degree limit of gw.high_band_response.plan_chi_chebyshev as called by
+#: apply_chi_high (its default); high_band_max_degree may not exceed it.
+HIGH_BAND_PLANNER_DEGREE_LIMIT = 5000
 SIGMA_HIGH_BAND_BASES = ("off", "zeta", "planewave")
 
 
@@ -1744,19 +1747,23 @@ _DEFAULTS = {
     #        != off and use_band_extrapolation = false (no double count).
     #   high_band_tol: relative residual target of the outer screened solve
     #        and of the inner response action.
-    #   high_band_field_block: ISDF columns per outer block solve; 0 = all
-    #        N_mu columns in one block (the PoC default).
+    #   high_band_field_block: fields per batched chi_H pass (a memory
+    #        knob: each field carries one source per (k, occupied band));
+    #        0 = all rank(F) fields of a q in one pass.  The outer block CG
+    #        always solves every column at once.
     #   high_band_outer_max_iter / high_band_inner_max_iter /
     #   high_band_max_degree: explicit caps (outer block-CG iterations,
-    #        inner Krylov iterations, Chebyshev polynomial degree); reaching
-    #        one refuses rather than returning an unconverged W.
+    #        inner Krylov iterations of the sternheimer backend, Chebyshev
+    #        degree of the chebyshev backend, <= 5000 = the backend
+    #        planner's own limit); reaching one refuses rather than
+    #        returning an unconverged W.
     "screening_high_band": "off",
     "sigma_high_band": "off",
     "high_band_tol": 1e-8,
     "high_band_field_block": 0,
     "high_band_outer_max_iter": 200,
     "high_band_inner_max_iter": 2000,
-    "high_band_max_degree": 20000,
+    "high_band_max_degree": 5000,
     #   high_band_qe_save: the QE .save directory whose SCF density built the
     #        WFN's Hamiltonian (V_scf for the H applications); relative paths
     #        are deck-relative.  Required with screening_high_band != off.
@@ -4456,7 +4463,7 @@ class ScreeningConfig:
     high_band_field_block: int = 0
     high_band_outer_max_iter: int = 200
     high_band_inner_max_iter: int = 2000
-    high_band_max_degree: int = 20000
+    high_band_max_degree: int = 5000
     # The QE .save of the WFN's Hamiltonian and its pseudopotentials ("" =
     # the .save); deck-relative paths resolve against config.input_dir.
     high_band_qe_save: str = ""
@@ -4480,13 +4487,23 @@ class ScreeningConfig:
             if int(getattr(self, _name)) < 0:
                 raise ValueError(
                     f"GATE {_name}_range: got {_name} = "
-                    f"{getattr(self, _name)}; want >= 0 (0 = all ISDF columns)")
+                    f"{getattr(self, _name)}; want >= 0 (0 = all fields of a q "
+                    f"in one chi_H pass)")
         for _name in ("high_band_outer_max_iter", "high_band_inner_max_iter",
                       "high_band_max_degree"):
             if int(getattr(self, _name)) < 1:
                 raise ValueError(
                     f"GATE {_name}_range: got {_name} = "
                     f"{getattr(self, _name)}; want >= 1 (an explicit cap)")
+        if int(self.high_band_max_degree) > HIGH_BAND_PLANNER_DEGREE_LIMIT:
+            raise ValueError(
+                f"GATE high_band_max_degree_range: got high_band_max_degree = "
+                f"{self.high_band_max_degree}; want <= "
+                f"{HIGH_BAND_PLANNER_DEGREE_LIMIT}; why: "
+                f"gw.high_band_response.apply_chi_high plans with that limit, so "
+                f"a larger cap would be refused there without this gate's name; "
+                f"fix: high_band_max_degree <= {HIGH_BAND_PLANNER_DEGREE_LIMIT} or "
+                f"screening_high_band = sternheimer")
         if int(self.ladder_probe_chunk) < 0:
             raise ValueError(
                 f"ladder_probe_chunk = {self.ladder_probe_chunk} must be "
