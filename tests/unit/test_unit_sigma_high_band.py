@@ -839,7 +839,7 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     Hj, ULj = jnp.asarray(Hp), jnp.asarray(ULp)
 
     def moments_high(ctx, S, *, n_moments=None, gram, consume=None, init=None, coef=None,
-                     mesh=None):
+                     mesh=None, memory_budget=None):
         rows = np.asarray(ctx["k_rows"])                      # the (sub)context's k rows
         S = jnp.asarray(S)
         U, H = ULj[rows], Hj[rows]
