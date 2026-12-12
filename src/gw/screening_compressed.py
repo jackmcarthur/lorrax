@@ -550,8 +550,9 @@ def build_sources(ctx, cells, pts, *, rcond=1e-12, slab_bytes=5e8, mesh=None):
     ops = (uc, jnp.take(uc, jnp.asarray(pts), axis=1) if _axes(mesh) is None else
            _rows_fn(_take_pts_body, mesh, ("K", "R"), "K", axis=1)(uc, rep(pts)),
            _put(_box_phase(kv, grid), mesh, "K"), _put(cg.point_phase(kv, pts, grid), mesh, "K"),
-           [rep(c) for c in cells], [rep(np.asarray(_host(c))[:, pts]) if _axes(mesh) else
-                                     c[:, jnp.asarray(pts)] for c in cells],
+           [rep(c) for c in cells],
+           [_rows_fn(_take_pts_body, mesh, ("R", "R"), "R", axis=1)(c, rep(pts)) if _axes(mesh)
+            else c[:, jnp.asarray(pts)] for c in cells],              # on the devices (no host copy)
            rep(_box_phase(qv, grid)), rep(cg.point_phase(qv, pts, grid)), rep(qg),
            rep(order), rep(gidx))
     slab = max(1, int(slab_bytes // (16.0 * nloc * nxi))) * nd
