@@ -29,6 +29,7 @@ import functools
 import numpy as np
 import jax
 import jax.numpy as jnp
+from jax import lax
 
 
 def _plan(grid, sign):
@@ -168,7 +169,8 @@ def product_points(sketch, n_xi, *, orbit=None):
     """
     Y = jnp.asarray(sketch, jnp.complex128)
     if orbit is None:
-        return np.sort(np.asarray(_pivoted_gram_schmidt(Y, int(n_xi))))
+        n = min(int(n_xi), int(Y.shape[1]))
+        return np.sort(np.asarray(_pivoted_gram_schmidt(Y, n)))
     orbit = np.asarray(orbit)
     members = {}
     for i, o in enumerate(orbit):
