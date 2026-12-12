@@ -14,7 +14,31 @@ import numpy as np
 import pytest
 from types import SimpleNamespace as NS
 
-from test_unit_high_band_screening import _paired_chi, _toy   # noqa: E402  (same directory)
+
+
+def _paired_chi(rho, gaps, u):
+    """TRS-paired response -sum_t rho_t rho_t^H 2 Delta_t / (Delta_t^2 + u^2) (D x D)
+    (the fixture of tests/unit/test_unit_high_band_screening.py)."""
+    w = 2.0 * gaps / (gaps ** 2 + u ** 2)
+    return -(rho * w[None, :]) @ rho.conj().T
+
+
+def _toy(seed=7, n_q=3, D=48, m_log=10, m_pad=12, n_high=60, n_low=14):
+    rng = np.random.default_rng(seed)
+    qs = []
+    for iq in range(n_q):
+        Z = np.zeros((D, m_pad), complex)
+        Z[:, :m_log] = (rng.normal(size=(D, m_log)) + 1j * rng.normal(size=(D, m_log))) / np.sqrt(D)
+        v = rng.uniform(0.3, 3.0, size=D)
+        if iq == 0:
+            v[0] = 0.0
+        rho_h = (rng.normal(size=(D, n_high)) + 1j * rng.normal(size=(D, n_high))) / np.sqrt(D)
+        gap_h = rng.uniform(1.5, 12.0, size=n_high)
+        c_l = np.zeros((m_pad, n_low), complex)
+        c_l[:m_log] = (rng.normal(size=(m_log, n_low)) + 1j * rng.normal(size=(m_log, n_low)))
+        gap_l = rng.uniform(0.4, 1.5, size=n_low)
+        qs.append(dict(Z=Z, v=v, rho_h=rho_h, gap_h=gap_h, c_l=c_l, gap_l=gap_l, m_log=m_log))
+    return qs
 
 
 def test_host_staged_operand_and_tier2_dyson_match_resident(cpu_mesh_2x2):
