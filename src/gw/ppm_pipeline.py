@@ -1199,10 +1199,16 @@ def compute_ppm_sigma_pipeline(
         # sigma_high_band (gw.sigma_high_band): the run's wedge V, kept for the tail's ζ gate.
         high_band = getattr(getattr(config, "sigma", None), "high_band", "off")
         hb_V = None
-        if modes and (is_hl or prefitted_ppm is not None or observing):
+        from .ppm_modes import GNModeFit
+        prefitted_modes = isinstance(prefitted_ppm, GNModeFit)
+        if prefitted_modes and not modes:
+            raise ValueError("GATE ppm_fit_modes: got a mode-resolved prefitted model on an "
+                             "elementwise deck")
+        if modes and (is_hl or observing or (prefitted_ppm is not None and not prefitted_modes)):
             raise NotImplementedError(
                 "GATE ppm_fit_modes: the mode-resolved GN fit needs both W samples on the "
-                "wedge (not an HL deck, a host-staged fused fit, or a TD window observer)")
+                "wedge (not an HL deck, an elementwise prefitted model, or a TD window "
+                "observer); the host-staged route fits the modes in its fused 1-q loop")
         if prefitted_ppm is not None:
             ppm = prefitted_ppm
             _maybe_release_v_after_fit()
@@ -1286,7 +1292,8 @@ def compute_ppm_sigma_pipeline(
                                else np.arange(int(fit_inputs[0].shape[0]))),
                     q_star=wedge_kw.get("q_star"), print_fn=print_fn)
                 if high_band != "off" and on_wedge:
-                    hb_V = np.asarray(fit_inputs[2])
+                    from common.collectives import gather_to_host
+                    hb_V = np.asarray(gather_to_host(fit_inputs[2]))   # spans processes on P > 1
             else:
                 ppm = fit_pole_model(
                     fit_inputs[0], fit_inputs[1], fit_plan,

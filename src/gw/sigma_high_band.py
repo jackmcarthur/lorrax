@@ -687,9 +687,9 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     if not np.array_equal(np.asarray(tables["full_rows"]), np.asarray(fit.full_rows)):
         raise ValueError("GATE sigma_high_band_wedge: the mode fit's rows are not the ζ wedge rows")
     from common.collectives import gather_to_host
-    V_host = gather_to_host(V_wedge)              # every process: the whole wedge V (host)
-    fields = high_band_fields(V_wedge if jax.process_count() > 1 else jnp.asarray(V_host),
-                              config=config, meta=meta, sym=sym, wedge=wedge, mesh_xy=mesh_xy)
+    V_host = np.asarray(gather_to_host(V_wedge))     # V_wedge spans processes on P > 1
+    fields = high_band_fields(jnp.asarray(V_host), config=config, meta=meta, sym=sym,
+                              wedge=wedge, mesh_xy=mesh_xy)
     scr = config.screening
     ctx = hbr.build_high_band_context(
         wfn, meta, config, n_retained=n_sig,
@@ -1027,8 +1027,9 @@ def add_coh_high_band(sig_coh, *, W_static, V_q, config, meta, wfn, sym, band_sl
     V_op = interaction_operator(V_q)
     if W0_op.is_whole_zone():
         raise ValueError("GATE sigma_high_band_wedge: COH complement reads W on the q wedge")
-    W0 = np.asarray(W0_op.values)
-    Vw = np.asarray(V_op.restrict(W0_op).values)
+    from common.collectives import gather_to_host
+    W0 = np.asarray(gather_to_host(W0_op.values))                # spans processes on P > 1
+    Vw = np.asarray(gather_to_host(V_op.restrict(W0_op).values))
     model = static_modes(W0 - Vw, W0_op.full_rows)
     lo, hi = int(meta.b_id_0), int(meta.b_id_3)
     tail = sigma_high_band_modes_reference(
@@ -1236,9 +1237,11 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     e_kt = jnp.asarray([ent[2] for ent in entries], jnp.int32)
     e_r = jnp.asarray([ent[0] for ent in entries], jnp.int32)
     multi = mesh_xy is not None and int(getattr(mesh_xy, "devices", np.zeros(1)).size) > 1
-    route = ("stored" if multi else "chunked") if green == "auto" else str(green)
-    if jax.process_count() > 1:
-        route = "chunked"                     # owner rows per process, one all-reduce of A
+    # One process seeing several devices: the stored G is a global array this process
+    # addresses whole.  Several processes: each process propagates its OWN k' rows
+    # (chunked, owner rows) and the amplitudes are all-reduced once.
+    route = (("stored" if multi and jax.process_count() == 1 else "chunked")
+             if green == "auto" else str(green))
     if route == "chunked":
         n_chunk = max(1, min(len(own), int(float(green_bytes) // (16.0 * len(tau) * X * X))))
         A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)

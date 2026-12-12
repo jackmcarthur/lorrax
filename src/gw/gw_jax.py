@@ -2300,6 +2300,8 @@ def _prepare_oneshot_host_staging(
                 wfns=wfns_screening, V_q=V_q, sym=sym,
                 head_channel=getattr(isdf, "head_channel", None),
                 tensors_filename=tensors_filename,
+                _force_host_staged=getattr(getattr(config, "debug", None),
+                                           "force_host_staged", None),
             )
             if (host_staging_plan.mode == "host_staged"
                     and mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM)):
