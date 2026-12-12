@@ -59,8 +59,13 @@ streams column tiles of S through the vector recurrence instead (G_s(:, tile) = 
 eta_s(tile), back-projection of the same tile), memory N_k (2 N_xi + N_s n_tile) N_G,
 H-applications N_k 2 N_xi p: the same O(N^3).
 
-Scope: the proof of concept of the campaign (one device, every k' resident,
-TRS gapped decks, Gamma-centred full k grid), as ``gw.high_band_response``.
+Layout: the run's square ('x', 'y') mesh, one rank per GPU (section "Layout" below):
+k' rows for the sphere objects, box rows for the sketch and the fit rows, (nu, nu')
+tiles with every k on the rank for the point-space forms (B6); the k-grid FFT is
+rank-local.  One device is the 1 x 1 mesh of the same programs.
+
+Scope: the proof of concept of the campaign (TRS gapped decks, Gamma-centred full k
+grid, the whole high-band context on every process), as ``gw.high_band_response``.
 """
 from __future__ import annotations
 
