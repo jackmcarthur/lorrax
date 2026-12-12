@@ -1014,9 +1014,7 @@ def add_coh_high_band(sig_coh, *, W_static, V_q, config, meta, wfn, sym, band_sl
         path = os.path.join(getattr(config, "input_dir", "") or ".", "sigma_high_band.dat")
         with open(path, "w") as fh:
             fh.write("# sigma_high_band COHSEX Coulomb-hole complement COH_H (static modes of "
-                     "W_c(0), excluded bands)
-# k  band  Re COH_H(eV)  Im COH_H(eV)
-")
+                     "W_c(0), excluded bands)\n# k  band  Re COH_H(eV)  Im COH_H(eV)\n")
             for k in range(coh_h.shape[0]):
                 for n in range(nb):
                     fh.write(f"{k:4d} {lo + n + 1:5d} {coh_h[k, n].real * RYD_TO_EV:12.6f} "
