@@ -101,7 +101,7 @@ def _toy(seed=7, n_q=3, D=48, m_log=10, m_pad=12, n_high=60, n_low=14):
         c_l = np.zeros((m_pad, n_low), complex)
         c_l[:m_log] = (rng.normal(size=(m_log, n_low)) + 1j * rng.normal(size=(m_log, n_low)))
         gap_l = rng.uniform(0.4, 1.5, size=n_low)
-        qs.append(dict(Z=Z, v=v, rho_h=rho_h, gap_h=gap_h, c_l=c_l, gap_l=gap_l))
+        qs.append(dict(Z=Z, v=v, rho_h=rho_h, gap_h=gap_h, c_l=c_l, gap_l=gap_l, m_log=m_log))
     return qs
 
 
@@ -115,7 +115,8 @@ def _closure_case(mesh, qs, *, u, chi_h_scale=1.0, chi_l_scale=1.0, tol=1e-11,
     from gw.w_isdf import _w_solve_pref_scalar, solve_w
 
     n_q = len(qs)
-    meta = NS(n_rmu=10, nk_tot=n_q, kgrid=(n_q, 1, 1), nspin=1, nspinor=1, nspinor_wfnfile=1)
+    meta = NS(n_rmu=qs[0]["m_log"], nk_tot=n_q, kgrid=(n_q, 1, 1), nspin=1, nspinor=1,
+              nspinor_wfnfile=1)
     pref = _w_solve_pref_scalar(meta)
     face = NamedSharding(mesh, P(None, "x", "y"))
     rep = NamedSharding(mesh, P())
@@ -158,16 +159,19 @@ def test_high_band_operand_closes_to_dense_reference(cpu_mesh_2x2):
     comparison resolves a 1e-4-level discrepancy.
     """
     mesh = cpu_mesh_2x2
-    qs = _toy()
-    for u in (0.0, 0.73):           # z = 0 and z = i omega_p (Ry)
-        W_new, W_ref, B_H, V, _, hb = _closure_case(mesh, qs, u=u)
-        err = _rel(W_new, W_ref)
-        assert err < 1e-8, (u, err)
-        # A_H >= I: block CG converges in at most a few dozen block steps here.
-        assert all(s["iterations"] <= 60 for s in hb["stats"])
-        assert max(s["true_rel_res"] for s in hb["stats"]) < 1e-9
-        # The completion is not a no-op in this fixture.
-        assert _rel(B_H, V) > 1e-2
+    # m < D: block CG; m > D (rank(F) = #(v > 0)): the invariant dense solve.
+    for qs, solve in ((_toy(), "block_cg"),
+                      (_toy(D=10, m_log=12, m_pad=12, n_high=30), "invariant")):
+        for u in (0.0, 0.73):           # z = 0 and z = i omega_p (Ry)
+            W_new, W_ref, B_H, V, _, hb = _closure_case(mesh, qs, u=u)
+            err = _rel(W_new, W_ref)
+            assert err < 1e-8, (u, solve, err)
+            assert {s["solve"] for s in hb["stats"]} == {solve}
+            # A_H >= I: block CG converges in at most a few dozen block steps here.
+            assert all(s["iterations"] <= 60 for s in hb["stats"])
+            assert max(s["true_rel_res"] for s in hb["stats"]) < 1e-9
+            # The completion is not a no-op in this fixture.
+            assert _rel(B_H, V) > 1e-2
     # Negative control: the same comparison FAILS when chi_H is off by 1e-3.
     W_bad, W_ref, *_ = _closure_case(mesh, qs, u=0.73, stub_scale=1.0 + 1e-3)
     assert _rel(W_bad, W_ref) > 1e-5

@@ -310,6 +310,22 @@ def block_cg_correction(apply_C, F, *, tol: float, max_iter: int, label: str = "
 _RANGE_RTOL = 1e-13
 
 
+def _invariant_correction(apply_C, Q):
+    """(S3) on an invariant range basis: one pass of C, then a dense solve.
+
+    Returns ``(Y, CQ, stats, R)`` with R the true residual -L (I + M).
+    """
+    r = int(Q.shape[1])
+    CQ = apply_C(Q)
+    Cq = jnp.conj(Q).T @ CQ
+    Cq = 0.5 * (Cq + jnp.conj(Cq).T)
+    eye = jnp.eye(r, dtype=Cq.dtype)
+    M = -jnp.linalg.solve(eye + Cq, Cq)
+    Y = Q @ M
+    R = -(CQ - Q @ Cq) @ (eye + M)
+    return Y, CQ, dict(iterations=0, applies=r, max_rel_res=0.0, solve="invariant"), R
+
+
 def _range_basis(F):
     """``(Q, S Vh)`` with F = Q (S Vh), Q orthonormal on F's numerical range."""
     U, s, Vh = jnp.linalg.svd(F, full_matrices=False)
@@ -363,29 +379,49 @@ def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
         # sphere size D on small cells).  Directions below _RANGE_RTOL * s_max
         # are dropped (their weight in F^dag dY is below that, relatively).
         Q, SVh = _range_basis(F)
-        Y, CQ, st = block_cg_correction(apply_C, Q, tol=tol,
-                                        max_iter=int(hb["outer_max_iter"]),
-                                        label=f"W[{role}] q {iq}")
-        # Handoff section 9: the true residual of the correction equation,
-        # R = -Y - C_H (Q + Y), relative to the right-hand side C_H Q (both
-        # on the range basis; F's residual is R S Vh).  Same action as the
-        # solve: the action's own error is the backend's certificate.
-        R = -Y - CQ - apply_C(Y)
+        n_v = int(np.sum(np.asarray(fq["sqrt_v"]) > 0))
+        if int(Q.shape[1]) >= n_v:
+            # range(Q) = range(v^1/2) contains range(C): the subspace is
+            # invariant, so ONE pass CQ determines C there and the solve is
+            # dense, Y = Q M with (I + Q^dag C Q) M = -Q^dag C Q.  The true
+            # residual R = -Y - CQ - C Y = -L (I + M), with C Y = (CQ) M by
+            # linearity of the (convergence-gated) action and L = CQ - Q Q^dag CQ
+            # the leakage out of the subspace.
+            Y, CQ, st, R = _invariant_correction(apply_C, Q)
+        else:
+            Y, CQ, st = block_cg_correction(apply_C, Q, tol=tol,
+                                            max_iter=int(hb["outer_max_iter"]),
+                                            label=f"W[{role}] q {iq}")
+            # Handoff section 9: the true residual of the correction equation,
+            # R = -Y - C_H (Q + Y), relative to the right-hand side C_H Q (both
+            # on the range basis; F's residual is R S Vh).  Same action as the
+            # solve: the action's own error is the backend's certificate.
+            R = -Y - CQ - apply_C(Y)
         r_rel = float(jnp.linalg.norm(R) / jnp.maximum(jnp.linalg.norm(CQ), 1e-300))
+        if r_rel > max(tol, 1e-12) * 10.0:
+            raise ValueError(
+                f"GATE high_band_true_residual: W[{role}] q {iq}: true relative "
+                f"residual {r_rel:.3e} of (I + C_H) dY = -C_H F; want <= 10 x "
+                f"high_band_tol = {10 * tol:.1e}; fix: tighten high_band_tol "
+                "(the inner action) or report the deck")
         X = jnp.conj(SVh).T @ ((jnp.conj(Q).T @ Y) @ SVh)
         X = 0.5 * (X + jnp.conj(X).T)
         corr.append(X)
         dt = time.perf_counter() - t0
         hb["stats"].append(dict(role=role, iq=iq, z=z, iterations=st["iterations"],
+                                solve=st.get("solve", "block_cg"),
                                 rank=int(Q.shape[1]),
-                                applies=st["applies"] + int(Q.shape[1]),
+                                applies=st["applies"] + (
+                                    0 if st.get("solve") == "invariant" else int(Q.shape[1])),
                                 max_rel_res=st["max_rel_res"], true_rel_res=r_rel,
                                 rel_correction=float(
                                     jnp.linalg.norm(X) / jnp.maximum(
                                         jnp.linalg.norm(V_wedge[iq]), 1e-300)),
                                 seconds=dt))
+        how = ("invariant (dense) solve" if st.get("solve") == "invariant"
+               else f"block CG {st['iterations']} it")
         log.info(f"  [high-band] W[{role}] q {iq} (D={F.shape[0]}, m={F.shape[1]}, "
-                 f"rank {Q.shape[1]}): block CG {st['iterations']} it, "
+                 f"rank {Q.shape[1]}): {how}, "
                  f"{hb['stats'][-1]['applies']} field applies, |R|/|C Q| = {r_rel:.2e}, "
                  f"|F^dag dY|/|V| = {hb['stats'][-1]['rel_correction']:.3e}, "
                  f"{dt:.2f} s")
