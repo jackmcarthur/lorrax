@@ -47,9 +47,13 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from common.log import get_logger
+
 from .complement_green import (flat_box_index, gather_from_box, herm_pinv_power,
                                k_minus_q_tables, kgrid_convolution, node_coefficients,
                                scatter_to_box, tail_laplace_rule, umklapp_phase)
+
+log = get_logger(__name__)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1115,7 +1119,16 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     grid, flat, mask, psi = st["grid"], st["flat"], st["mask"], st["psi"]
     n_a, ns, a_k, b_k, e_qp = st["n_a"], st["ns"], st["a_k"], st["b_k"], st["e_qp"]
     kvecs, star_of, E_max, om_min = st["kvecs"], st["star_of"], st["E_max"], st["om_min"]
+    prof = {"setup (fields, H context, gates)": time.perf_counter() - st["t0"]}
     t0 = time.perf_counter()
+
+    def lap(name, *arrays):
+        nonlocal t0
+        for a in arrays:
+            jax.block_until_ready(a)
+        prof[name] = prof.get(name, 0.0) + time.perf_counter() - t0
+        t0 = time.perf_counter()
+
     n_r = int(np.prod(grid))
     n_xi = int(round(float(xi_ratio) * int(meta.n_rmu)))
     if not 0 < n_xi <= n_r:
@@ -1131,12 +1144,14 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
                                 rel_tol=rel_tol) for t in range(nk)]
     p1 = max(c.shape[-1] for c in rows_c)
     coef = jnp.asarray(np.stack([np.pad(c, ((0, 0), (0, p1 - c.shape[-1]))) for c in rows_c], 1))
+    lap("Laplace rule + Chebyshev rows (host)", coef)
     # box functions
     gbox = [scatter_to_box(r["g"], jnp.asarray(r["flat"]), grid).reshape(r["K"], n_r)
             for r in rows]
     ubox = [scatter_to_box(psi[k], flat[k], grid).reshape(n_a * ns, n_r) for k in range(nk)]
     phase = {tuple(int(x) for x in g0): umklapp_phase(g0, grid).reshape(n_r)
              for _, _, _, g0 in entries}
+    lap("box functions (g, u, umklapp phases)", *gbox, *ubox)
     A_of = lambda e: phase[tuple(int(x) for x in entries[e][3])][None, :] * jnp.conj(
         gbox[entries[e][0]])                                                 # (K, n_r)
     # (C1) points from a sketch of every entry's products
@@ -1148,9 +1163,10 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
         w1 = jnp.asarray(key.normal(size=(n_draw, K)) + 1j * key.normal(size=(n_draw, K)))
         w2 = jnp.asarray(key.normal(size=(n_draw, n_a * ns)) + 1j * key.normal(size=(n_draw, n_a * ns)))
         sk.append(np.asarray((w1 @ A_of(e)) * (w2 @ ubox[k])))
+    lap("sketch")
     pts = product_points(np.concatenate(sk), n_xi)
     del sk
-    t_pts = time.perf_counter() - t0
+    lap("points (pivoted QR)")
     # (C2) ξ per k' and the sources ξ_ν e_σ on each k' sphere
     by_target = [[e for e, ent in enumerate(entries) if ent[2] == kt] for kt in range(nk)]
     X = n_xi * ns
@@ -1166,7 +1182,7 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
             Sk = Sk.at[:, sgm, sgm, :].set(src)
         S.append(Sk.reshape(X, ns, ngk))
     S = jnp.stack(S)
-    t_xi = time.perf_counter() - t0 - t_pts
+    lap("xi fit + sources per k'", S)
     # W̃^l per row at the points, χ per entry
     Wall = jnp.stack([t3_w_tilde(gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None],
                                  r["omega"], tau)[0] for ir, r in enumerate(rows)])
@@ -1177,6 +1193,7 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
         u = u * (ph_k[k] * jnp.conj(ph_k[kt]))[None, None, :]
         chi.append(jnp.transpose(u, (0, 2, 1)).reshape(n_a, X))
     chi = jnp.stack(chi)
+    lap("W~ (modes at the points) + chi", Wall, chi)
     e_kt = jnp.asarray([ent[2] for ent in entries], jnp.int32)
     e_r = jnp.asarray([ent[0] for ent in entries], jnp.int32)
     multi = mesh_xy is not None and int(getattr(mesh_xy, "devices", np.zeros(1)).size) > 1
@@ -1194,6 +1211,7 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
         A_e = np.asarray(carry[0])                                           # (n_tau, n_e, n_a)
     else:
         raise ValueError(f"sigma_high_band_t3: green must be auto | stream | stored, got {green!r}")
+    lap(f"G between xi ({route}: moments + contraction)")
     n_apply = (p1 // 2) * nk * X
     # (X7) assembly
     n_out = int(star_of.max()) + 1
@@ -1202,12 +1220,17 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     for e, (ir, k, kt, g0) in enumerate(entries):
         Ae = multiplet_mean(np.moveaxis(A_e[:, e, :], 0, -1)[None], e_qp[k][None])[0]
         A[int(star_of[k])] += float(rows[ir]["m"]) / float(star_size[star_of[k]]) * Ae
+    lap("(X7) assembly (host)")
     wall = time.perf_counter() - st["t0"]
-    print_fn(f"  sigma_high_band (T3, {route} G): N_xi {n_xi} ({xi_ratio:g} N_mu), {len(tau)} Laplace nodes, "
-             f"degree {p1 - 1}, {n_apply} H-applications, points {t_pts:.1f} s, xi {t_xi:.1f} s, "
-             f"total {wall:.1f} s")
+    msg = (f"sigma_high_band (T3, {route} G): N_xi {n_xi} ({xi_ratio:g} N_mu), X {X}, "
+           f"{len(tau)} Laplace nodes, degree {p1 - 1}, {len(entries)} entries, "
+           f"{n_apply} H-applications, total {wall:.1f} s; "
+           + "; ".join(f"{k} {v:.1f} s" for k, v in prof.items()))
+    log.info(msg)
+    print_fn("  " + msg)
     return dict(kind="t3", A=A, tau=tau, alpha=alpha, e_ref=e_ref, nk=nk, star_of=star_of,
-                lo=st["lo"], hi=st["hi"], n_apply=n_apply, wall_s=wall, n_xi=n_xi, n_out=n_out)
+                lo=st["lo"], hi=st["hi"], n_apply=n_apply, wall_s=wall, n_xi=n_xi, n_out=n_out,
+                profile=prof)
 
 
 def t3_on_shell(tail, efermi_ry, *, eta):
