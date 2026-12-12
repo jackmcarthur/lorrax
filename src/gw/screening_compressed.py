@@ -724,6 +724,11 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         if max(max(d) for d in st["block2_dims"]) == 0:
             forms = forms1                              # span F is K-invariant: j = 1 exact
         else:
+            from common.collectives import spill_to_host, restore_from_host
+            # M_1 (N_s N_k r^2, the largest array) waits in host RAM while the
+            # pass-2 sources are fitted; it comes back if span S2 ⊂ span S1.
+            M1_host = spill_to_host(M1)
+            del M1, R1
             cells2 = [field_cells(jnp.concatenate(ys, axis=1), fl, grid)
                       for ys, fl in zip(y2, flat_q)]
             pts2 = select_points(ctx, cells2, n_xi, seed=23)
@@ -735,13 +740,14 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             R2r, res = _reuse_basis(U1, U2, R2)
             st["pass2_basis_residual"] = res
             if R2r is not None:
-                M2, R2 = M1, R2r                        # span S2 ⊂ span S1: same propagator
+                M2, R2 = restore_from_host(M1_host, consume=True), R2r   # same propagator
                 st["h_applies2"] = 0
             else:
-                del M1
+                del M1_host
                 M2 = propagator_moments(ctx, U2, kern["coef"], mesh=mesh)
                 st["h_applies2"] = int(ctx["nk"]) * int(U2.shape[1]) * (int(kern["degree"]) + 1) // 2
             M2.block_until_ready()
+            del U1, U2
             t0 = tick("chebyshev2", t0)
             fp2 = [[field_points(sv[iq][:, None] * W[iu][iq], flat_q[iq], grid, qv[iq], pts2)
                     for iq in range(nq)] for iu in range(nu_f)]
