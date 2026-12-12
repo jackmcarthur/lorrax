@@ -149,7 +149,7 @@ def flat_box_index(miller, grid):
 
 
 
-def product_points(sketch, n_xi, *, orbit=None):
+def product_points(sketch, n_xi, *, orbit=None, mesh=None, n_valid=None):
     """(C1) points: column-pivoted QR of a sketch of the products, on the device.
 
     ``sketch (n_s, n_r)`` (rows: random combinations of the products, columns:
@@ -165,11 +165,34 @@ def product_points(sketch, n_xi, *, orbit=None):
     points are chosen, so the set is closed under the group and the executor's
     unfold tables exist for it (the Laplace-window executor needs orbit-closed
     centroids).  Returns ``(n,)`` with ``n >= n_xi``.
+
+    ``mesh`` (plain pivoting): the box points (columns) are split over every rank of
+    the run's ('x', 'y') mesh, ``P(None, ('x', 'y'))``; ``sketch`` may already be a
+    global array in that layout (columns zero-padded to a multiple of the rank count,
+    ``n_valid`` the real column count).  Per step one gather of the ranks' largest
+    residual norms and one (exact, single-contributor) sum broadcast the pivot column;
+    the norm downdate is rank-local.  None: one device.
     """
-    Y = jnp.asarray(sketch, jnp.complex128)
     if orbit is None:
-        n = min(int(n_xi), int(Y.shape[1]))
-        return np.sort(np.asarray(_pivoted_gram_schmidt(Y, n)))
+        if mesh is None:
+            from jax.sharding import Mesh
+            mesh = Mesh(np.asarray(jax.local_devices()[:1]).reshape(1, 1), ("x", "y"))
+        nd = int(mesh.devices.size)
+        n_valid = int(sketch.shape[1]) if n_valid is None else int(n_valid)
+        Y = sketch
+        if not (isinstance(Y, jax.Array) and not Y.is_fully_addressable):
+            Y = jnp.asarray(Y, jnp.complex128)
+            ncol = -(-int(Y.shape[1]) // nd) * nd
+            if ncol != int(Y.shape[1]):
+                Y = jnp.pad(Y, ((0, 0), (0, ncol - int(Y.shape[1]))))
+            from lxkit import device_put_process_local
+            from jax.sharding import NamedSharding, PartitionSpec as P
+            Y = device_put_process_local(Y, NamedSharding(mesh, P(None, tuple(mesh.axis_names))))
+        n = min(int(n_xi), n_valid)
+        piv = _pivoted_gram_schmidt_program(mesh, n, n_valid)(Y)
+        piv = piv.addressable_data(0) if not piv.is_fully_addressable else piv
+        return np.sort(np.asarray(piv))
+    Y = jnp.asarray(sketch, jnp.complex128)
     orbit = np.asarray(orbit)
     members = {}
     for i, o in enumerate(orbit):
@@ -241,27 +264,44 @@ def _gs_step(Y, Q, norms, p, t):
     return Q, norms.at[p].set(-jnp.inf)
 
 
-@functools.partial(jax.jit, static_argnames=("n_xi",))
-def _pivoted_gram_schmidt(Y, n_xi):
-    n_s, n_r = Y.shape
-    norms = jnp.sum(jnp.abs(Y) ** 2, axis=0)
-    Q = jnp.zeros((n_s, n_xi), Y.dtype)
-    piv = jnp.zeros(n_xi, jnp.int32)
+@functools.lru_cache(maxsize=None)
+def _pivoted_gram_schmidt_program(mesh, n_xi, n_valid):
+    """Column-pivoted Gram-Schmidt over the columns of ``Y (n_s, n_r)`` split over every
+    rank (``P(None, ('x', 'y'))``); returns the ``n_xi`` pivots (global column index),
+    replicated.  One rank: the serial algorithm, operation for operation."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    from lxkit import ordered_psum
+    ax = tuple(mesh.axis_names)
 
-    def step(t, st):
-        Q, norms, piv = st
-        p = jnp.argmax(norms)
-        y = Y[:, p]
-        for _ in range(2):                                  # re-orthogonalise once
-            y = y - Q @ (jnp.conj(Q).T @ y)
-        y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
-        Q = Q.at[:, t].set(y)
-        norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
-        norms = norms.at[p].set(-jnp.inf)
-        return Q, norms, piv.at[t].set(p)
+    def body(Y):
+        n_s, n_loc = Y.shape
+        me = jax.lax.axis_index(ax)
+        col = me * n_loc + jnp.arange(n_loc)
+        norms = jnp.where(col < n_valid, jnp.sum(jnp.abs(Y) ** 2, axis=0), -jnp.inf)
+        Q = jnp.zeros((n_s, n_xi), Y.dtype)
+        piv = jnp.zeros(n_xi, jnp.int32)
 
-    _, _, piv = jax.lax.fori_loop(0, n_xi, step, (Q, norms, piv))
-    return piv
+        def step(t, st):
+            Q, norms, piv = st
+            j = jnp.argmax(norms)
+            vals = jax.lax.all_gather(norms[j], ax)                 # every rank's best
+            w = jnp.argmax(vals)                                    # first rank holding the max
+            p = jax.lax.all_gather(col[j].astype(jnp.int32), ax)[w]
+            mine = w == me
+            y = ordered_psum(jnp.where(mine, Y[:, j], 0.0), ax)     # one nonzero term: exact
+            for _ in range(2):                                  # re-orthogonalise once
+                y = y - Q @ (jnp.conj(Q).T @ y)
+            y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
+            Q = Q.at[:, t].set(y)
+            norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
+            norms = jnp.where(mine, norms.at[j].set(-jnp.inf), norms)
+            return Q, norms, piv.at[t].set(p)
+
+        _, _, piv = jax.lax.fori_loop(0, n_xi, step, (Q, norms, piv))
+        return piv
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=P(None, ax), out_specs=P(),
+                             check_vma=False))
 
 
 def fit_interpolating_vectors(A_list, B_list, pts, *, rcond=1e-12):

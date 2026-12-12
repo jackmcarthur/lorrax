@@ -40,6 +40,7 @@ diagonal Σ only, evaluation energies below the excluded spectrum.
 """
 from __future__ import annotations
 
+import functools
 from typing import Callable
 
 import numpy as np
@@ -686,8 +687,14 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     tables, _ = wedge
     if not np.array_equal(np.asarray(tables["full_rows"]), np.asarray(fit.full_rows)):
         raise ValueError("GATE sigma_high_band_wedge: the mode fit's rows are not the ζ wedge rows")
-    V_host = np.asarray(V_wedge)
-    fields = high_band_fields(jnp.asarray(V_host), config=config, meta=meta, sym=sym,
+    from .screening_compressed import _local, _place
+    if isinstance(V_wedge, jax.Array) and not V_wedge.is_fully_addressable:
+        from common.collectives import gather_to_host
+        V_host, V_mesh = np.asarray(gather_to_host(V_wedge)), V_wedge
+    else:
+        V_host = np.asarray(V_wedge)
+        V_mesh = _place(V_host, mesh_xy, None, "x", "y")
+    fields = high_band_fields(V_mesh, config=config, meta=meta, sym=sym,
                               wedge=wedge, mesh_xy=mesh_xy)
     scr = config.screening
     ctx = hbr.build_high_band_context(
@@ -725,7 +732,7 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     for iq, f in enumerate(fields):
         K = int(fit.K[iq])
         sv = np.asarray(f["sqrt_v"])
-        vZ = sv[:, None] * np.asarray(f["F"])                              # v ζ̃ (D, μ_p)
+        vZ = sv[:, None] * np.asarray(_local(f["F"]))                      # v ζ̃ (D, μ_p)
         Vp = np.asarray(herm_pinv_power(jnp.asarray(V_host[iq]), -1.0, rcond))
         g = vZ @ (Vp @ np.asarray(fit.u[iq, :, :K]))                       # (D, K)
         rows.append(dict(q=np.asarray(f["q_frac"]), m=int(m_r[iq]), K=K,
@@ -1090,17 +1097,68 @@ def _t3_consume(carry, ell, mu):
     return A, chi, Wall, coef, e_kt, e_r, ns
 
 
-@jax.jit
-def _t3_contract_stored(G, chi, Wall, e_kt, e_r):
-    """``A (n_tau, n_e, n_a)`` from stored G^l (``(n_tau, nk, X, X)``, the mesh route):
-    A_l(e, a) = χ_{e,a}† (G^l_{k'_e} ∘ W̃^l_{r_e}) χ_{e,a}."""
-    nsp = G.shape[-1] // Wall.shape[-1]
+@functools.lru_cache(maxsize=None)
+def _t3_sketch_program(mesh):
+    """(C1) sketch rows of every (row, k) entry on this rank's box points:
+    ``(w1_e A_e) o (w2_e û_k)``, A_e = e^{iG₀·r} ĝ*_j (rows (entry, draw), columns r)."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    ax = tuple(mesh.axis_names)
 
-    def one(e):
-        W = jnp.repeat(jnp.repeat(Wall[e_r[e]], nsp, axis=-2), nsp, axis=-1)
-        return jnp.einsum("ax,lxy,ay->la", jnp.conj(chi[e]), G[:, e_kt[e]] * W, chi[e])
+    def body(gb, ub, phs, w1, w2, tab):
+        def one(e):
+            A = phs[tab[e, 2]][None, :] * jnp.conj(gb[tab[e, 0]])          # (K, n_r local)
+            return (w1[e] @ A) * (w2[e] @ ub[tab[e, 1]])
+        out = lax.map(one, jnp.arange(tab.shape[0]))
+        return out.reshape(-1, out.shape[-1])
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(
+        P(None, None, ax), P(None, None, ax), P(None, ax), P(), P(), P()),
+        out_specs=P(None, ax), check_vma=False))
 
-    return jnp.moveaxis(lax.map(one, jnp.arange(chi.shape[0])), 0, 1)
+
+@functools.lru_cache(maxsize=None)
+def _t3_w_tiles_program(mesh):
+    """(T3-3) W̃^l_r(ν, ν') = Σ_j (Ω_j/2) e^{−τ_l Ω_j} g̃_j(ν) g̃*_j(ν') on (ν, ν') tiles,
+    ``(n_rows, n_tau, N_ξ/px, N_ξ/py)`` at ``P(None, None, 'x', 'y')``."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+
+    def body(g_i, g_j, om, tau):
+        f = 0.5 * om[:, None, :] * jnp.exp(-tau[None, :, None] * om[:, None, :])   # (r, l, j)
+        return jnp.einsum("rlj,rjn,rjm->rlnm", f, g_i, jnp.conj(g_j))
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(
+        P(None, None, "x"), P(None, None, "y"), P(), P()),
+        out_specs=P(None, None, "x", "y"), check_vma=False))
+
+
+@functools.lru_cache(maxsize=None)
+def _t3_contract_program(mesh, ns):
+    """(T3-4) per entry A_l(e, a) = χ_{e,a}† (G^l_{k'_e} ∘ W̃^l_{r_e}) χ_{e,a} on this rank's
+    (νσ, ν'σ') tile, for the k' chunk ``G (n_tau, n_c, X, X)`` (k' rows -> tiles: one
+    all_to_all), added to this rank's partial ``(n_tau, n_e + 1, n_a)`` (row n_e: pad slots)."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    from .screening_compressed import _pxy, _rows_to_tiles
+    ax = tuple(mesh.axis_names)
+    px, py = _pxy(mesh)
+
+    def body(acc, G, Wt, chi, e_pad, loc_k, r_e):
+        Gt = _rows_to_tiles(G, px, py, ax)                                  # (n_tau, n_c, a, b)
+        xa, xb = int(Gt.shape[-2]), int(Gt.shape[-1])
+        i0, j0 = lax.axis_index("x") * xa, lax.axis_index("y") * xb
+        n_e = int(chi.shape[0])
+
+        def one(t):
+            c = chi[jnp.minimum(e_pad[t], n_e - 1)]                         # (n_a, X)
+            cI = lax.dynamic_slice_in_dim(c, i0, xa, 1)
+            cJ = lax.dynamic_slice_in_dim(c, j0, xb, 1)
+            W = jnp.repeat(jnp.repeat(Wt[r_e[t]], ns, axis=-2), ns, axis=-1)
+            return jnp.einsum("ax,lxy,ay->la", jnp.conj(cI), Gt[:, loc_k[t]] * W, cJ)
+        vals = lax.map(one, jnp.arange(e_pad.shape[0]))                      # (n_sel, n_tau, n_a)
+        return acc.at[0, :, e_pad, :].add(jnp.moveaxis(vals, 0, 1))
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(
+        P(ax), P(None, ax), P(None, None, "x", "y"), P(), P(), P(), P()),
+        out_specs=P(ax), check_vma=False), donate_argnums=(0,))
 
 
 _PER_K_ARRAYS = ("T", "Gx", "Gy", "Gz", "Z", "mask", "psi_L", "e_L", "lam_star", "a", "b")
@@ -1114,7 +1172,8 @@ def k_subset_context(ctx, kidx):
     Green be built and contracted k' chunk by chunk (bounded memory, every k'
     applied once)."""
     kidx = np.asarray(kidx)
-    sub = {k: v for k, v in ctx.items() if not str(k).startswith("_mom")}
+    sub = {k: v for k, v in ctx.items()
+           if not str(k).startswith(("_mom", "_mesh_ops", "_row_ops"))}
     if "arr" in ctx:
         arr = dict(ctx["arr"])
         for name in _PER_K_ARRAYS:
@@ -1184,79 +1243,145 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     lap("box functions (g, u, umklapp phases)", *gbox, *ubox)
     A_of = lambda e: phase[tuple(int(x) for x in entries[e][3])][None, :] * jnp.conj(
         gbox[entries[e][0]])                                                 # (K, n_r)
-    # (C1) points from a sketch of every entry's products
+    # (C1) points from a sketch of every entry's products; sketch columns (box points)
+    # and the pivoted QR split over the ranks
+    from . import screening_compressed as sc
+    mesh = sc._run_mesh(mesh_xy)
+    ax = sc._ax(mesh)
+    px, py = sc._pxy(mesh)
+    nd = px * py
     key = np.random.default_rng(seed)
     n_draw = max(2, -(-2 * n_xi // len(entries)))
-    sk = []
+    g0s = sorted(phase)
+    w1s, w2s = [], []
     for e, (ir, k, kt, g0) in enumerate(entries):
         K = rows[ir]["K"]
-        w1 = jnp.asarray(key.normal(size=(n_draw, K)) + 1j * key.normal(size=(n_draw, K)))
-        w2 = jnp.asarray(key.normal(size=(n_draw, n_a * ns)) + 1j * key.normal(size=(n_draw, n_a * ns)))
-        sk.append(np.asarray((w1 @ A_of(e)) * (w2 @ ubox[k])))
+        w1 = key.normal(size=(n_draw, K)) + 1j * key.normal(size=(n_draw, K))
+        w2 = key.normal(size=(n_draw, n_a * ns)) + 1j * key.normal(size=(n_draw, n_a * ns))
+        w1s.append(np.pad(w1, ((0, 0), (0, max(r["K"] for r in rows) - K))))
+        w2s.append(w2)
+    nrp = sc._box_rows_pad(n_r, mesh)
+    Kmax = max(r["K"] for r in rows)
+    gb = jnp.stack([sc._pad_to(sc._pad_to(gx, Kmax, 0), nrp, 1) for gx in gbox])   # (nq, K, N_r)
+    ub = sc._pad_to(jnp.stack(ubox), nrp, 2)                                       # (nk, n_a ns, N_r)
+    phs = sc._pad_to(jnp.stack([phase[g] for g in g0s]), nrp, 1)                   # (n_G0, N_r)
+    e_tab = np.asarray([(ir, k, g0s.index(tuple(int(x) for x in g0)))
+                        for ir, k, kt, g0 in entries], np.int32)
+    Y = _t3_sketch_program(mesh)(sc._place(gb, mesh, None, None, ax),
+                                 sc._place(ub, mesh, None, None, ax),
+                                 sc._place(phs, mesh, None, ax),
+                                 sc._place(np.stack(w1s), mesh), sc._place(np.stack(w2s), mesh),
+                                 sc._place(e_tab, mesh))
+    del gb, ub, phs
     lap("sketch")
-    pts = product_points(np.concatenate(sk), n_xi)
-    del sk
+    pts = product_points(Y, n_xi, mesh=mesh, n_valid=n_r)
+    del Y
     lap("points (pivoted QR)")
-    # (C2) ξ per k' and the sources ξ_ν e_σ on each k' sphere
+    # (C2) ξ and the sources ξ_ν e_σ, only on this rank's k' rows (k'-rows layout)
     by_target = [[e for e, ent in enumerate(entries) if ent[2] == kt] for kt in range(nk)]
+    nxp = -(-n_xi // px) * px
     X = n_xi * ns
+    Xp = nxp * ns
     ngk = int(psi.shape[-1])
-    S = []
-    for kt in range(nk):
-        Xi = fit_interpolating_vectors([A_of(e).T for e in by_target[kt]],
-                                       [ubox[entries[e][1]].T for e in by_target[kt]],
-                                       jnp.asarray(pts), rcond=rcond)        # (n_r, n_xi)
-        src = gather_from_box(Xi.T.reshape((n_xi,) + tuple(grid)), flat[kt], grid, mask[kt])
-        Sk = jnp.zeros((n_xi, ns, ns, ngk), jnp.complex128)
-        for sgm in range(ns):
-            Sk = Sk.at[:, sgm, sgm, :].set(src)
-        S.append(Sk.reshape(X, ns, ngk))
-    S = jnp.stack(S)
-    lap("xi fit + sources per k'", S)
-    # W̃^l per row at the points, χ per entry
-    Wall = jnp.stack([t3_w_tilde(gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None],
-                                 r["omega"], tau)[0] for ir, r in enumerate(rows)])
+    nkp = -(-nk // nd) * nd
+    S_loc = {}
+    for dev, r0, r1 in sc._row_shards(nkp, mesh):
+        blk = []
+        for kt in range(r0, r1):
+            if kt >= nk:
+                blk.append(sc._on(np.zeros((Xp, ns, ngk), np.complex128), dev))
+                continue
+            Xi = fit_interpolating_vectors([sc._on(A_of(e).T, dev) for e in by_target[kt]],
+                                           [sc._on(ubox[entries[e][1]].T, dev)
+                                            for e in by_target[kt]],
+                                           sc._on(jnp.asarray(pts), dev), rcond=rcond)
+            src = gather_from_box(Xi.T.reshape((n_xi,) + tuple(grid)), sc._on(flat[kt], dev),
+                                  grid, sc._on(mask[kt], dev))
+            Sk = jnp.zeros((nxp, ns, ns, ngk), jnp.complex128)
+            for sgm in range(ns):
+                Sk = Sk.at[:n_xi, sgm, sgm, :].set(src)
+            blk.append(Sk.reshape(Xp, ns, ngk))
+        S_loc[dev] = jnp.stack(blk)
+    lap("xi fit + sources per k'", *S_loc.values())
+    # W̃ at the points: the modes g̃_j(r_ν) per row (W̃ tiles are formed on the ranks); χ per entry
+    gpts = np.zeros((len(rows), Kmax, nxp), np.complex128)
+    om = np.zeros((len(rows), Kmax))
+    for ir, r in enumerate(rows):
+        gpts[ir, :r["K"], :n_xi] = np.asarray(
+            gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None])
+        om[ir, :r["K"]] = r["omega"]
     ph_k = jnp.asarray(point_phase(kvecs, pts, grid))                       # (nk, n_xi)
     chi = []
     for ir, k, kt, g0 in entries:
         u = ubox[k][:, pts].reshape(n_a, ns, n_xi)
         u = u * (ph_k[k] * jnp.conj(ph_k[kt]))[None, None, :]
-        chi.append(jnp.transpose(u, (0, 2, 1)).reshape(n_a, X))
-    chi = jnp.stack(chi)
-    lap("W~ (modes at the points) + chi", Wall, chi)
-    e_kt = jnp.asarray([ent[2] for ent in entries], jnp.int32)
-    e_r = jnp.asarray([ent[0] for ent in entries], jnp.int32)
-    multi = mesh_xy is not None and int(getattr(mesh_xy, "devices", np.zeros(1)).size) > 1
-    route = ("stored" if multi else "chunked") if green == "auto" else str(green)
+        chi.append(sc._pad_to(jnp.transpose(u, (0, 2, 1)), nxp, 1).reshape(n_a, Xp))
+    chi = np.asarray(jnp.stack(chi))                                         # (n_e, n_a, Xp)
+    Wt = _t3_w_tiles_program(mesh)(sc._place(gpts, mesh), sc._place(gpts, mesh),
+                                   sc._place(om, mesh), sc._place(np.asarray(tau), mesh))
+    lap("W~ (modes at the points) + chi", Wt)
+    multi = nd > 1
+    route = "chunked" if green == "auto" else str(green)
     if route == "chunked":
-        n_chunk = max(1, min(nk, int(float(green_bytes) // (16.0 * len(tau) * X * X))))
-        A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)
-        ekt = np.asarray(e_kt)
-        for c0 in range(0, nk, n_chunk):
-            kidx = np.arange(c0, min(nk, c0 + n_chunk))
-            sel = np.flatnonzero((ekt >= kidx[0]) & (ekt <= kidx[-1]))
-            if sel.size == 0:
-                continue
-            G = hbr.chebyshev_moments_high(k_subset_context(ctx, kidx), S[kidx],
-                                           coef=coef[:, kidx], gram=True)
-            A_e[:, sel, :] = np.asarray(_t3_contract_stored(
-                jnp.asarray(G), chi[sel], Wall, jnp.asarray(ekt[sel] - kidx[0], jnp.int32),
-                e_r[sel]))
+        # k' chunks: m local rows of every rank at a time (every k' applied once); G^l of
+        # the chunk on k' rows -> (ν, ν') tiles (one all_to_all), contracted there.
+        nl = nkp // nd
+        per_row = 16.0 * len(tau) * Xp * Xp * (1 if nd == 1 else 2)
+        m = max(1, min(nl, int(float(green_bytes) // per_row)))
+        n_ch = -(-nl // m)
+        m = -(-nl // n_ch)
+        ekt = np.asarray([ent[2] for ent in entries])
+        n_sel = len(rows) * nd * m
+        acc = sc._zeros_rows(mesh, (len(tau), len(entries) + 1, n_a))
+        prog = _t3_contract_program(mesh, ns)
+        chi_g = sc._place(chi, mesh)
+        for c in range(n_ch):
+            loc = [i for i in range(c * m, min(nl, (c + 1) * m))]
+            mc = len(loc)
+            kidx = np.asarray([d * nl + i for d in range(nd) for i in loc])   # chunk rows, rank-major
+            kreal = np.minimum(kidx, nk - 1)
+            S_c = sc._rows_global(mesh, {dev: S_loc[dev][loc[0]:loc[-1] + 1] for dev in S_loc},
+                                  nd * mc)
+            sub = k_subset_context(ctx, kreal)
+            cf = coef[:, kreal]
+            if multi:
+                G = hbr.chebyshev_moments_high(sub, S_c, coef=np.asarray(cf), gram=True,
+                                               mesh=mesh, source_axes=())
+            else:
+                G = hbr.chebyshev_moments_high(sub, jnp.asarray(S_c), coef=cf, gram=True)
+            pos = {int(kk): i for i, kk in enumerate(kidx) if kk < nk}
+            sel = [e for e in range(len(entries)) if int(ekt[e]) in pos]
+            e_pad = np.full(n_sel, len(entries), np.int32)                     # pad -> dump row
+            e_pad[:len(sel)] = sel
+            loc_k = np.zeros(n_sel, np.int32)
+            loc_k[:len(sel)] = [pos[int(ekt[e])] for e in sel]
+            r_e = np.zeros(n_sel, np.int32)
+            r_e[:len(sel)] = [entries[e][0] for e in sel]
+            acc = prog(acc, G, Wt, chi_g, sc._place(e_pad, mesh), sc._place(loc_k, mesh),
+                       sc._place(r_e, mesh))
             del G
-    elif route == "stored":
-        G = hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True,
-                                       mesh=mesh_xy if multi else None)  # (n_tau, nk, X, X)
-        A_e = np.asarray(_t3_contract_stored(jnp.asarray(G), chi, Wall, e_kt, e_r))
-        del G
+        A_e = np.asarray(sc._rank_sum(acc, mesh))[:, :len(entries)]
     elif route == "stream":
+        if multi:
+            raise ValueError("sigma_high_band_t3: green = stream is single-device (a consume "
+                             "hook is not sharded); use chunked")
+        Wall = jnp.stack([t3_w_tilde(jnp.asarray(gpts[ir, :r["K"], :n_xi]), r["omega"], tau)[0]
+                          for ir, r in enumerate(rows)])
+        S = jnp.concatenate([S_loc[d] for d in S_loc])[:nk]
+        chi_x = jnp.asarray(chi).reshape(len(entries), n_a, nxp, ns)[:, :, :n_xi].reshape(
+            len(entries), n_a, X)
+        S = S.reshape(nk, nxp, ns, ns, ngk)[:, :n_xi].reshape(nk, X, ns, ngk)
         A0 = jnp.zeros((len(tau), len(entries), n_a), jnp.complex128)
+        e_kt = jnp.asarray([ent[2] for ent in entries], jnp.int32)
+        e_r = jnp.asarray([ent[0] for ent in entries], jnp.int32)
         carry = hbr.chebyshev_moments_high(
             ctx, S, n_moments=p1, gram=True, consume=_t3_consume,
-            init=(A0, chi, Wall, coef, e_kt, e_r, jnp.zeros(ns)))
+            init=(A0, chi_x, Wall, coef, e_kt, e_r, jnp.zeros(ns)))
         A_e = np.asarray(carry[0])                                           # (n_tau, n_e, n_a)
     else:
-        raise ValueError(f"sigma_high_band_t3: green must be auto | chunked | stream | stored, "
+        raise ValueError(f"sigma_high_band_t3: green must be auto | chunked | stream, "
                          f"got {green!r}")
+    del ax
     lap(f"G between xi ({route}: moments + contraction)")
     n_apply = (p1 // 2) * nk * X
     # (X7) assembly

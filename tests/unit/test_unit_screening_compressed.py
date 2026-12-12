@@ -154,10 +154,12 @@ def test_kgrid_convolution_fit_equals_the_per_pair_fit(si):
     ctx = si["ctx"]
     grid = ctx["grid"]
     fields = _fields(si)
-    cells = [sc.field_cells(jnp.asarray(f["sqrt_v"])[:, None] * f["F"],
-                            sc._flat_unique(f["gvecs"], grid), grid) for f in fields]
-    pts = sc.select_points(ctx, cells, 40)
-    U, R, _ = sc.build_sources(ctx, cells, pts, slab_bytes=2e6)        # several slabs
+    ys = [jnp.asarray(f["sqrt_v"])[:, None] * f["F"] for f in fields]
+    flats = [sc._flat_unique(f["gvecs"], grid) for f in fields]
+    cells = [sc.field_cells(y, fl, grid) for y, fl in zip(ys, flats)]
+    rows = sc.cells_box_rows(ys, flats, grid, sc._mesh1())
+    pts = sc.select_points(ctx, rows, 40, m_q=[y.shape[1] for y in ys])
+    U, R, _ = sc.build_sources(ctx, rows, pts, slab_bytes=2e6)         # several slabs
     S_new = jnp.einsum("kasg,kax->kxsg", U, R)
     uc = sc._occ_cells(ctx)
     flat, mask = sc._sphere_flat(ctx)
@@ -172,3 +174,30 @@ def test_kgrid_convolution_fit_equals_the_per_pair_fit(si):
         S_old = sc._sources_q_svd(xg, ctx["arr"]["psi_L"][kp], ns=int(ctx["ns"]))
         worst = max(worst, _rel(S_new[kp], S_old))
     assert worst < 1e-10, worst
+
+
+def test_compressed_closure_on_a_2x2_mesh_equals_one_device(si, cpu_mesh_2x2):
+    """The L2 layout (k' rows / box rows / (nu, nu') tiles, emulated 2x2 CPU mesh; 27 k'
+    padded to 28 rows, every transition exercised) gives the one-device closure: same
+    points, B_H - V, the j = 1 forms (B6) and K Q (B7) to roundoff.  Fails if a tile is
+    mis-addressed in an all_to_all, a rank's partial is dropped from a sum or a padded
+    k' row contributes."""
+    import gw.screening_compressed as sc
+    ctx = si["ctx"]
+    fields = _fields(si)
+    out = {}
+    for name, mesh in (("one", None), ("mesh", cpu_mesh_2x2)):
+        rep = {}
+        corr, st = sc.compressed_closure(ctx, fields, FREQS, n_xi=64, kernel_rtol=1e-10,
+                                         report=rep, block=8, tile=16, mesh=mesh)
+        out[name] = (corr, st)
+    (c1, s1), (c4, s4) = out["one"], out["mesh"]
+    err = {}
+    for iu, u in enumerate(FREQS):
+        for iq in range(len(fields)):
+            err[("BH", iq, iu)] = _rel(c4[float(u)][iq], c1[float(u)][iq])
+            err[("K11", iq, iu)] = _rel(s4["forms_j1"][iu][iq], s1["forms_j1"][iu][iq])
+            err[("KQ", iq, iu)] = _rel(s4["KQ"][iu][iq], s1["KQ"][iu][iq])
+    print("2x2 mesh vs one device: " + ", ".join(f"{k}: {v:.1e}" for k, v in sorted(err.items())))
+    assert s4["source_rank1"] == s1["source_rank1"]
+    assert max(err.values()) < 1e-9, err

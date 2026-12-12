@@ -782,7 +782,7 @@ def test_t3_converges_to_mode_tail_epm_si():
 
 
 
-def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
+def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch, cpu_mesh_2x2):
     """The in-run T3 route (``sigma_high_band_t3``: sketch points, ξ per k', streamed
     Gram moments folded by ``_t3_consume``, (X7) assembly, ``t3_on_shell``) on EPM Si.
 
@@ -792,8 +792,9 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     (Q-projected, same consume/init contract).  Reference: the explicit band sum
     of the mode model with Coulomb-fit coefficients.  With N_ξ above the
     products' rank (280 per k') T3 is exact; at N_ξ = 3 N_mu it is an
-    approximation whose size is printed.  Both G routes (streamed moments, stored
-    G^l for the mesh) are checked.  What would make it fail: a wrong χ
+    approximation whose size is printed.  Both G routes (streamed moments; k'-chunked
+    G^l moved to (ν, ν') tiles and contracted there, one device and an emulated 2x2
+    mesh with the k' rows of each chunk on the four devices) are checked.  What would make it fail: a wrong χ
     phase (e^{i(k−k')·r}), the spin/ν order of the sources vs χ, the node rows
     misread inside the consumer, or the star/multiplet assembly.
     """
@@ -839,7 +840,7 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     Hj, ULj = jnp.asarray(Hp), jnp.asarray(ULp)
 
     def moments_high(ctx, S, *, n_moments=None, gram, consume=None, init=None, coef=None,
-                     mesh=None):
+                     mesh=None, source_axes=None):
         rows = np.asarray(ctx["k_rows"])                      # the (sub)context's k rows
         S = jnp.asarray(S)
         U, H = ULj[rows], Hj[rows]
@@ -877,16 +878,23 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     ref = X.multiplet_mean(ref[:, :, None], e_qp)[:, :, 0]
     efermi = 0.0
     errs = {}
-    for ratio, green in ((3.0, "stream"), (9.0, "stream"), (9.0, "stored"), (9.0, "chunked")):
+    vals = {}
+    for ratio, green, mesh in ((3.0, "stream", None), (9.0, "stream", None),
+                               (9.0, "chunked", None), (9.0, "chunked", cpu_mesh_2x2)):
         tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta, wfn=None,
-                                    sym=None, band_slices=None, mesh_xy=None, xi_ratio=ratio,
+                                    sym=None, band_slices=None, mesh_xy=mesh, xi_ratio=ratio,
                                     print_fn=lambda *a: None, rel_tol=1e-11, green=green,
                                     green_bytes=3 * 16 * 324 * 324 * 12)   # 3 k' per chunk
         val, der = X.t3_on_shell(tail, efermi, eta=eta).on_shell(e_qp - efermi)
-        errs[(ratio, green)] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
-    print(f"T3 in-run route rel err: {errs}  (max |Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV:.3f} eV)")
-    assert errs[(9.0, "stream")] < 1e-6 and errs[(9.0, "stored")] < 1e-6
-    assert errs[(9.0, "chunked")] < 1e-6
+        key = (ratio, green, mesh is not None)
+        vals[key] = val
+        errs[key] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
+    mesh_vs_one = float(np.max(np.abs(vals[(9.0, "chunked", True)] - vals[(9.0, "chunked", False)]))
+                        / np.max(np.abs(ref)))
+    print(f"T3 in-run route rel err: {errs}; 2x2 mesh vs one device {mesh_vs_one:.1e}  "
+          f"(max |Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV:.3f} eV)")
+    assert errs[(9.0, "stream", False)] < 1e-6 and errs[(9.0, "chunked", False)] < 1e-6
+    assert errs[(9.0, "chunked", True)] < 1e-6 and mesh_vs_one < 1e-10
 
 
 def test_product_points_matches_lapack_qrcp():

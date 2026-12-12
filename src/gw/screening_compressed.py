@@ -71,6 +71,7 @@ import time
 import numpy as np
 import jax
 import jax.numpy as jnp
+from jax import lax
 
 from common.log import get_logger
 from . import complement_green as cg
@@ -241,6 +242,179 @@ def field_points(Y, flat_q, grid, q, pts):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  Layout on the run's ('x', 'y') mesh (P = px x py ranks, square)
+# ═══════════════════════════════════════════════════════════════════════
+#
+#  Three layouts, one per kind of object:
+#    k' rows   P(('x','y'), ...)     objects of one k' sphere (U, R, M_s, Sg, Pinv, eta):
+#                                    the Chebyshev passes, pseudo-inverses, range SVDs,
+#                                    G_s = R^dag M_s R and the back-projection (B7)
+#    box rows  P(..., ('x','y'))     the grid r of the box: the sketch columns (C1) and
+#                                    the rows of the fit cross-Gram (B3')
+#    tiles     P(None, 'x', 'y')     point-space (nu, nu') objects with EVERY k on the
+#                                    rank (PP_k', G~_s o Gocc_s, kappa_q), the layout of
+#                                    LORRAX's N_mu x N_mu operators: the k-grid FFT of
+#                                    (B6) is rank-local and no N_xi^2 object is replicated
+#  Transitions: k' rows -> tiles, one all_to_all per (term, column block) of (B6);
+#  tiles -> k' rows, one all_to_all for PP; box rows -> k' rows, one reduce-scatter of
+#  the fit (B3').  Outputs that are small (m x m forms, D_q x m back-projections) are
+#  summed over ranks once (``lxkit.ordered_psum``); the Galerkin closure is replicated.
+#  A 1 x 1 mesh is the single-device run: the same programs, no collective emitted.
+
+@functools.lru_cache(maxsize=None)
+def _mesh1():
+    """The 1 x 1 ('x', 'y') mesh on the default device (single-device callers)."""
+    from jax.sharding import Mesh
+    return Mesh(np.asarray(jax.local_devices()[:1]).reshape(1, 1), ("x", "y"))
+
+
+def _run_mesh(mesh):
+    return _mesh1() if mesh is None else mesh
+
+
+def _ax(mesh):
+    return tuple(mesh.axis_names)
+
+
+def _pxy(mesh):
+    s = dict(zip(mesh.axis_names, mesh.devices.shape))
+    return int(s["x"]), int(s["y"])
+
+
+def _sharding(mesh, *spec):
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    return NamedSharding(mesh, P(*spec))
+
+
+def _place(x, mesh, *spec):
+    """A process-identical value (host or process-local device array) as a global
+    array on ``mesh`` with ``P(*spec)``: each rank keeps its own shard, no collective."""
+    from lxkit import device_put_process_local
+    return device_put_process_local(x, _sharding(mesh, *spec))
+
+
+def _on(x, dev):
+    """A process-local array on one local device (multi-device processes)."""
+    from jax.sharding import SingleDeviceSharding
+    from lxkit import device_put_process_local
+    if isinstance(x, jax.Array) and x.devices() == {dev}:
+        return x
+    return device_put_process_local(x, SingleDeviceSharding(dev))
+
+
+def _local(x):
+    """Process-local full value of a global array (replicated: the local copy)."""
+    if isinstance(x, jax.Array) and not x.is_fully_addressable:
+        if x.sharding.is_fully_replicated:
+            return x.addressable_data(0)
+        from common.collectives import gather_to_host
+        return jnp.asarray(gather_to_host(x))
+    return x
+
+
+def _pad_to(x, n, axis):
+    x = jnp.asarray(x)
+    m = int(x.shape[axis])
+    if m == n:
+        return x
+    w = [(0, 0)] * x.ndim
+    w[axis] = (0, n - m)
+    return jnp.pad(x, w)
+
+
+def _row_shards(nkp, mesh):
+    """``[(device, row0, row1)]`` of this process's devices in the k'-rows layout."""
+    sh = _sharding(mesh, _ax(mesh))
+    out = []
+    for dev, idx in sh.addressable_devices_indices_map((int(nkp),)).items():
+        s = idx[0]
+        out.append((dev, int(s.start or 0), int(nkp if s.stop is None else s.stop)))
+    return sorted(out, key=lambda t: t[1])
+
+
+def _rows_global(mesh, pieces, nkp):
+    """The k'-rows global array from ``{device: (n_local, ...)}`` local blocks."""
+    sh = _sharding(mesh, _ax(mesh))
+    devs = list(pieces)
+    shape = (int(nkp),) + tuple(pieces[devs[0]].shape[1:])
+    return jax.make_array_from_single_device_arrays(shape, sh, [pieces[d] for d in devs])
+
+
+def _row_blocks(x):
+    """``{device: local block}`` of a k'-rows array."""
+    return {s.device: s.data for s in x.addressable_shards}
+
+
+def _rows_to_tiles(g, px, py, ax):
+    """Inside ``shard_map``: the k'-row block ``(..., n_r, A, B)`` of this rank ->
+    its tile ``(..., P n_r, A/px, B/py)`` of every row (rank (i, j): A-tile i, B-tile j).
+    One ``all_to_all`` over every rank."""
+    lead = tuple(g.shape[:-3])
+    nr, A, B = (int(n) for n in g.shape[-3:])
+    nl = len(lead)
+    g = g.reshape(lead + (nr, px, A // px, py, B // py))
+    perm = (nl + 1, nl + 3) + tuple(range(nl)) + (nl, nl + 2, nl + 4)
+    g = jnp.transpose(g, perm).reshape((px * py,) + lead + (nr, A // px, B // py))
+    g = lax.all_to_all(g, ax, 0, 0)                       # [c] = row block c's tile
+    g = jnp.moveaxis(g, 0, nl)
+    return g.reshape(lead + (px * py * nr, A // px, B // py))
+
+
+def _tiles_to_rows(t, px, py, ax):
+    """Inside ``shard_map``: the tile ``(nkp, a, b)`` -> the k'-row block
+    ``(nkp/P, a px, b py)`` (inverse of :func:`_rows_to_tiles`)."""
+    nkp, a, b = (int(n) for n in t.shape)
+    n = px * py
+    t = lax.all_to_all(t.reshape(n, nkp // n, a, b), ax, 0, 0)   # [c] = tile c of my rows
+    t = t.reshape(px, py, nkp // n, a, b)
+    return jnp.transpose(t, (2, 0, 3, 1, 4)).reshape(nkp // n, px * a, py * b)
+
+
+@functools.lru_cache(maxsize=None)
+def _rank_sum_program(mesh):
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    from lxkit import ordered_psum
+    ax = _ax(mesh)
+    return jax.jit(shard_map(lambda a: ordered_psum(a[0], ax), mesh=mesh, in_specs=P(ax),
+                             out_specs=P(), check_vma=False))
+
+
+def _rank_sum(acc, mesh):
+    """``(P, ...)`` per-rank partials (k'-rows layout of the leading axis) -> their sum,
+    replicated, as a process-local array (``lxkit.ordered_psum``)."""
+    return _local(_rank_sum_program(mesh)(acc))
+
+
+@functools.lru_cache(maxsize=None)
+def _zeros_program(mesh, shape):
+    return jax.jit(lambda: jnp.zeros(shape, jnp.complex128),
+                   out_shardings=_sharding(mesh, _ax(mesh)))
+
+
+def _zeros_rows(mesh, tail):
+    """``(P, *tail)`` zeros, one block per rank (accumulators of per-rank partials)."""
+    return _zeros_program(mesh, (int(mesh.devices.size),) + tuple(int(t) for t in tail))()
+
+
+@functools.lru_cache(maxsize=None)
+def _pad_program(mesh, n, axis, spec):
+    """Zero-pad ``axis`` to ``n`` keeping the layout ``P(*spec)``."""
+    return jax.jit(lambda x: _pad_to(x, n, axis), out_shardings=_sharding(mesh, *spec))
+
+
+@functools.lru_cache(maxsize=None)
+def _take_program(mesh, axis):
+    """``x[..., idx, ...]`` along ``axis``, replicated (point values of a box-rows array)."""
+    return jax.jit(lambda x, i: jnp.take(x, i, axis=axis), out_shardings=_sharding(mesh))
+
+
+@functools.lru_cache(maxsize=None)
+def _stack_program(mesh, spec):
+    return jax.jit(lambda *xs: jnp.stack(xs), out_shardings=_sharding(mesh, *spec))
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  (B3) points, interpolating vectors, sources
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -251,50 +425,158 @@ def _occ_cells(ctx):
     return jnp.moveaxis(u.reshape(nk, nocc * ns, -1), 1, 2)
 
 
-def select_points(ctx, cells, n_xi, *, seed=11, oversample=32):
+def _box_rows_pad(n_r, mesh):
+    nd = int(mesh.devices.size)
+    return -(-int(n_r) // nd) * nd
+
+
+def cells_box_rows(ys, flats, grid, mesh):
+    """Field cells c_qb(r) of every wedge q in the box-rows layout.
+
+    ``ys[iq] (D_q, m_q)`` fields on the density sphere, ``flats[iq] (D_q,)`` their
+    flat box index.  Returns ``(nq, m_max, N_r_pad)`` complex128 at
+    ``P(None, None, ('x', 'y'))`` (zero rows past m_q, zero columns past N_r).  Each
+    q's cells are formed on the process (m_q x N_r, transient) and only this rank's
+    box rows are kept.
+    """
+    n_r = int(np.prod(grid))
+    nrp = _box_rows_pad(n_r, mesh)
+    mmax = max(int(y.shape[1]) for y in ys)
+    rows = []
+    for y, fl in zip(ys, flats):
+        c = field_cells(y, fl, grid)
+        c = _pad_to(_pad_to(c, mmax, 0), nrp, 1)
+        rows.append(_place(c, mesh, None, _ax(mesh)))
+        del c
+    return _stack_program(mesh, (None, None, _ax(mesh)))(*rows)
+
+
+@functools.lru_cache(maxsize=None)
+def _sketch_program(mesh, nq):
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    ax = _ax(mesh)
+
+    def body(uc, ph, cells, g, h):
+        sk = None
+        for iq in range(nq):
+            A = jnp.einsum("kr,kro,kos->rs", ph[iq], uc, g[iq])
+            t = A * (cells[iq].T @ h[iq])
+            sk = t if sk is None else sk + t
+        return sk.T                                           # (n_sk, n_r local)
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(P(None, ax, None), P(None, None, ax),
+                                                        P(None, None, ax), P(), P()),
+                             out_specs=P(None, ax), check_vma=False))
+
+
+def select_points(ctx, cells, n_xi, *, mesh=None, seed=11, oversample=32, m_q=None):
     """(C1) points from a Khatri-Rao sketch of the products, summed over wedge q.
 
     Column j of the sketch is sum_q (sum_{k v sigma} g e^{iG0 r} u_vk sigma)(r)
     (sum_b h c_qb)(r) with independent Gaussians g, h: a random combination of
     every product of the wedge, at O(N_r (N_k N_v + m) n_sketch) per q.
-    ``cells`` : list over wedge q of ``(m_q, N_r)`` field cells.
+    ``cells`` : ``(nq, m_max, N_r_pad)`` field cells in the box-rows layout
+    (:func:`cells_box_rows`); ``m_q`` the true field count per q (the rest is zero
+    padding; the Gaussians are drawn for m_q rows).  Sketch columns (box points) and
+    the pivoted QR are distributed over the ranks (``complement_green.product_points``).
     """
+    mesh = _run_mesh(mesh)
     rng = np.random.default_rng(seed)
     n_sk = int(n_xi) + oversample
     grid = ctx["grid"]
     uc = _occ_cells(ctx)                                  # (nk, N_r, nocc ns)
     nk, n_r, n_o = uc.shape
-    sk = jnp.zeros((n_r, n_sk), jnp.complex128)
-    for iq, c in enumerate(cells):
+    nq, mmax, nrp = (int(n) for n in cells.shape)
+    m_q = [mmax] * nq if m_q is None else [int(m) for m in m_q]
+    ph, gs, hs = [], [], []
+    for iq in range(nq):
         G0 = np.asarray(ctx["G0"][iq])                     # (nk, 3) per source k
-        ph = jnp.asarray(_box_phase(G0, grid))             # (nk, N_r) e^{iG0.r}
+        ph.append(_box_phase(G0, grid))                    # (nk, N_r) e^{iG0.r}
         g = rng.standard_normal((nk, n_o, n_sk)) + 1j * rng.standard_normal((nk, n_o, n_sk))
-        A = jnp.einsum("kr,kro,kos->rs", ph, uc, jnp.asarray(g))
-        h = rng.standard_normal((c.shape[0], n_sk)) + 1j * rng.standard_normal((c.shape[0], n_sk))
-        sk = sk + A * (c.T @ jnp.asarray(h))
-    return cg.product_points(np.asarray(sk).T, int(n_xi))
+        h = rng.standard_normal((m_q[iq], n_sk)) + 1j * rng.standard_normal((m_q[iq], n_sk))
+        gs.append(g)
+        hs.append(np.pad(h, ((0, mmax - m_q[iq]), (0, 0))))
+    ax = _ax(mesh)
+    Y = _sketch_program(mesh, nq)(
+        _place(_pad_to(uc, nrp, 1), mesh, None, ax, None),
+        _place(np.pad(np.stack(ph), ((0, 0), (0, 0), (0, nrp - n_r))), mesh, None, None, ax),
+        cells, _place(np.stack(gs), mesh), _place(np.stack(hs), mesh))
+    return cg.product_points(Y, int(n_xi), mesh=mesh, n_valid=n_r)
 
 
-@functools.partial(jax.jit, static_argnames=("kgrid",))
-def _fit_gram_rows(rows, uc, upts, ph_box_k, ph_pts_k, cells, cpts, ph_box_q, ph_pts_q, qg,
-                   order, gidx, *, kgrid):
-    """(B3') the fit cross-Gram F P^dag of every k' on a slab of grid rows, as ONE k-grid convolution.
+def _fit_gram(ur, pkr, cr, pqr, uc, pkc, cc, pqc, qg, order, gidx, kgrid):
+    """(B3') the fit cross-Gram F P^dag of every k' between a set of rows and of
+    columns (points), as ONE k-grid convolution.
 
     F P^dag_{k'}(r, nu) = sum_q e^{iG0.(r - r_nu)} rho_{k'-q}(r, nu) B_q(r, nu),
     rho_k = sum_{v sigma} u_vk(r) conj(u_vk(r_nu)),  B_q = sum_b c_qb(r) conj(c_qb(r_nu)),
     and with k + q = k' + G0:  e^{iG0.d} = e^{ik.d} e^{iq.d} e^{-ik'.d}  (d = r - r_nu), so
     F P^dag_{k'} = e^{-ik'.d} sum_q rho~_{k'-q} B~_q,  rho~_k = e^{ik.d} rho_k,  B~_q = e^{iq.d} B_q:
-    a cyclic convolution over the k grid (B~_q = 0 off the wedge rows).  Returns (nk, n, N_xi),
-    list order of k'.
+    a cyclic convolution over the k grid (B~_q = 0 off the wedge rows).
+
+    Rows: ``ur (nk, n, n_o)`` u at the rows, ``pkr (nk, n)`` e^{ik.r}, ``cr (nq, m, n)``
+    field cells, ``pqr (nq, n)`` e^{iq.r}; columns ``uc, pkc, cc, pqc`` the same at the
+    points.  Returns ``(nk, n, n_c)``, list order of k'.
     """
-    rho = jnp.einsum("kro,kno->krn", uc[:, rows], jnp.conj(upts))
-    rho = rho * ph_box_k[:, rows, None] * jnp.conj(ph_pts_k)[:, None, :]
-    Bt = jnp.zeros(rho.shape, rho.dtype)
-    for iq in range(len(cells)):
-        b = cells[iq][:, rows].T @ jnp.conj(cpts[iq])
-        Bt = Bt.at[qg[iq]].set(b * ph_box_q[iq, rows][:, None] * jnp.conj(ph_pts_q[iq])[None, :])
+    rho = jnp.einsum("kro,kno->krn", ur, jnp.conj(uc))
+    rho = rho * pkr[:, :, None] * jnp.conj(pkc)[:, None, :]
+    b = jnp.einsum("qmr,qmn->qrn", cr, jnp.conj(cc))
+    b = b * pqr[:, :, None] * jnp.conj(pqc)[:, None, :]
+    Bt = jnp.zeros(rho.shape, rho.dtype).at[qg].set(b)
     conv = cg.kgrid_convolution(rho[order], Bt, kgrid)            # grid order of k' = k + q
-    return conv[gidx] * jnp.conj(ph_box_k[:, rows, None]) * ph_pts_k[:, None, :]
+    return conv[gidx] * jnp.conj(pkr)[:, :, None] * pkc[:, None, :]
+
+
+@functools.lru_cache(maxsize=None)
+def _pp_program(mesh, kgrid, nkp):
+    """PP_{k'} (B3' on the points) on (nu, nu') tiles, then moved to k' rows."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    ax = _ax(mesh)
+    px, py = _pxy(mesh)
+
+    def body(u_r, u_c, c_r, c_c, pk_r, pk_c, pq_r, pq_c, qg, order, gidx):
+        t = _fit_gram(u_r, pk_r, c_r, pq_r, u_c, pk_c, c_c, pq_c, qg, order, gidx, kgrid)
+        return _tiles_to_rows(_pad_to(t, nkp, 0), px, py, ax)
+    X, Y = P(None, "x", None), P(None, "y", None)
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(
+        X, Y, P(None, None, "x"), P(None, None, "y"), P(None, "x"), P(None, "y"),
+        P(None, "x"), P(None, "y"), P(), P(), P()), out_specs=P(ax), check_vma=False))
+
+
+@functools.lru_cache(maxsize=None)
+def _fit_rows_program(mesh, kgrid, nkp, slab, n_chunks):
+    """sum_r E_k'(G, r) F P^dag_k'(r, nu) over this rank's box rows (slabs of ``slab``
+    rows, a scan), then reduce-scattered over the ranks onto k' rows."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    from lxkit import ordered_psum_scatter
+    ax = _ax(mesh)
+
+    def body(uc, pk, cells, pq, rf, upts, pk_p, cpts, pq_p, G, mask, qg, order, gidx):
+        n_loc = int(uc.shape[1])
+        n_pad = slab * n_chunks
+        uc, pk = _pad_to(uc, n_pad, 1), _pad_to(pk, n_pad, 1)
+        cells, pq, rf = _pad_to(cells, n_pad, 2), _pad_to(pq, n_pad, 1), _pad_to(rf, n_pad, 0)
+        del n_loc
+
+        def step(acc, c):
+            s = c * slab
+            ur = lax.dynamic_slice_in_dim(uc, s, slab, 1)
+            fp = _fit_gram(ur, lax.dynamic_slice_in_dim(pk, s, slab, 1),
+                           lax.dynamic_slice_in_dim(cells, s, slab, 2),
+                           lax.dynamic_slice_in_dim(pq, s, slab, 1),
+                           upts, pk_p, cpts, pq_p, qg, order, gidx, kgrid)   # (nk, slab, N_xi)
+            r = lax.dynamic_slice_in_dim(rf, s, slab, 0)
+            E = jnp.exp(-2j * jnp.pi * jnp.einsum("kgi,ri->kgr", G, r))
+            return acc + (E * mask[:, :, None]) @ fp, None
+        acc0 = jnp.zeros((int(G.shape[0]), int(G.shape[1]), int(upts.shape[1])), jnp.complex128)
+        acc, _ = lax.scan(step, acc0, jnp.arange(n_chunks))
+        return ordered_psum_scatter(_pad_to(acc, nkp, 0), ax, scatter_dimension=0, tiled=True)
+    R = P()
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(
+        P(None, ax, None), P(None, ax), P(None, None, ax), P(None, ax), P(ax, None),
+        R, R, R, R, R, R, R, R, R), out_specs=P(ax), check_vma=False))
 
 
 @functools.partial(jax.jit, static_argnames=("ns",))
@@ -309,72 +591,114 @@ def _sources_q_svd(Sg, psi_L_k, *, ns):
     return S - jnp.einsum("jb,bsg->jsg", ov, psi_L_k)
 
 
-def build_sources(ctx, cells, pts, *, rcond=1e-12, slab_bytes=5e8):
+def build_sources(ctx, cells, pts, *, mesh=None, rcond=1e-12, slab_bytes=5e8):
     """(B3) interpolating vectors of every k' at once, mapped to the k' spheres, Q-projected,
     compressed to an orthonormal range basis.
 
     The least-squares fit Xi_{k'} = (F P^dag)_{k'} (P P^dag)_{k'}^+ (ISDF Hadamard-Gram form)
-    with both Grams from :func:`_fit_gram_rows` (one k-grid FFT convolution per slab of grid
-    rows: N_r N_xi N_k log N_k, no (k', q) pair loop); the sphere coefficients
-    S_{k'}(nu, G) = N^-1/2 sum_r Xi_{k'}(r, nu) e^{-iG.r} accumulate slab by slab (a DFT GEMM,
-    N_G N_r N_xi per k'), so no k' ever holds Xi on the whole grid.
+    with both Grams from :func:`_fit_gram` (one k-grid FFT convolution: N_r N_xi N_k log
+    N_k, no (k', q) pair loop).  P P^dag is formed on (nu, nu') tiles and moved to k' rows
+    for the pseudo-inverse; F P^dag is formed on this rank's box rows and folded at once
+    into the sphere coefficients S F_{k'}(G, nu) = sum_r e^{-iG.r} (F P^dag)_{k'}(r, nu) (a DFT
+    GEMM, N_G N_r N_xi per k'), reduce-scattered onto k' rows; then per k' row
+    S_{k'} = N^-1/2 S F_{k'} (P P^dag)_{k'}^+, Q (xi_nu e_sigma), thin SVD.  No rank ever
+    holds Xi on the whole grid or any k' it does not own.
 
-    Returns ``U (nk, r, ns, ngkmax)``, ``R (nk, r, N_xi ns)`` (S = U R per k'), ``ranks (nk,)``.
+    ``cells`` : ``(nq, m_max, N_r_pad)`` box-rows layout (:func:`cells_box_rows`).
+    Returns ``U (nkp, r, ns, ngkmax)``, ``R (nkp, r, N_xp ns)`` in the k'-rows layout
+    (S = U R per k'; zero rows past nk, zero columns past N_xi ns), ``ranks (nk,)``.
     """
+    mesh = _run_mesh(mesh)
+    ax = _ax(mesh)
+    px, py = _pxy(mesh)
+    nd = px * py
     grid = ctx["grid"]
     ns = int(ctx["ns"])
     nk = int(ctx["nk"])
     n_r = int(np.prod(grid))
+    nkp = -(-nk // nd) * nd
     kgrid, gidx, order, _ = kgrid_tables(ctx["kvecs"])
     qv = np.asarray(ctx["qvecs"])
     qg = jnp.asarray(q_grid_index(qv, kgrid))
     kv = np.asarray(ctx["kvecs"])
     pts = np.asarray(pts)
     nxi = len(pts)
+    nxp = -(-nxi // px) * px
+    nrp = int(cells.shape[-1])
     uc = _occ_cells(ctx)                                           # (nk, N_r, nocc ns)
     pts_j = jnp.asarray(pts)
-    upts = uc[:, pts_j]
-    cells = [jnp.asarray(c) for c in cells]
-    cpts = [c[:, pts_j] for c in cells]
-    ph_box_k = jnp.asarray(_box_phase(kv, grid))
-    ph_pts_k = jnp.asarray(cg.point_phase(kv, pts, grid))
-    ph_box_q = jnp.asarray(_box_phase(qv, grid))
-    ph_pts_q = jnp.asarray(cg.point_phase(qv, pts, grid))
-    ops = (uc, upts, ph_box_k, ph_pts_k, cells, cpts, ph_box_q, ph_pts_q, qg,
-           jnp.asarray(order), jnp.asarray(gidx))
-    slab = max(1, int(slab_bytes // (16.0 * nk * nxi)))
-    # P P^dag per k' (rows = the points), then its pseudo-inverse
-    PP = jnp.concatenate([_fit_gram_rows(pts_j[i:i + slab], *ops, kgrid=kgrid)
-                          for i in range(0, nxi, slab)], axis=1)   # (nk, N_xi, N_xi)
-    Pinv = jnp.stack([cg.herm_pinv_power(PP[k], -1.0, rcond) for k in range(nk)])
+    upts = _pad_to(uc[:, pts_j], nxp, 1)
+    cpts = _pad_to(_local(_take_program(mesh, 2)(cells, _place(pts_j, mesh))), nxp, 2)
+    pk_p = _pad_to(jnp.asarray(cg.point_phase(kv, pts, grid)), nxp, 1)
+    pq_p = _pad_to(jnp.asarray(cg.point_phase(qv, pts, grid)), nxp, 1)
+    tabs = (qg, jnp.asarray(order), jnp.asarray(gidx))
+    # P P^dag on tiles -> k' rows, pseudo-inverse per k' row
+    upts, cpts, pk_p, pq_p = (_place(x, mesh) for x in (upts, cpts, pk_p, pq_p))
+    tabs = tuple(_place(t, mesh) for t in tabs)
+    PP = _pp_program(mesh, kgrid, nkp)(upts, upts, cpts, cpts, pk_p, pk_p, pq_p, pq_p, *tabs)
+    Pinv = {}
+    for dev, blk in _row_blocks(PP).items():
+        Pinv[dev] = jnp.stack([cg.herm_pinv_power(blk[i], -1.0, rcond)
+                               for i in range(int(blk.shape[0]))])
     del PP
+    # F P^dag on box rows, summed into the k' spheres, reduce-scattered to k' rows
     arr = ctx["arr"]
     G = jnp.stack([arr["Gx"], arr["Gy"], arr["Gz"]], -1).astype(jnp.float64)   # (nk, ngk, 3)
-    mask = arr["mask"]
-    rfrac = jnp.asarray(_grid_frac(np.arange(n_r), grid))
-    Sg = jnp.zeros((nk, int(ctx["ngkmax"]), nxi), jnp.complex128)
-    for i in range(0, n_r, slab):
-        rows = jnp.arange(i, min(n_r, i + slab))
-        Xi = _fit_gram_rows(rows, *ops, kgrid=kgrid) @ Pinv                     # (nk, n, N_xi)
-        E = jnp.exp(-2j * jnp.pi * jnp.einsum("kgi,ri->kgr", G, rfrac[rows]))
-        Sg = Sg + (E * mask[:, :, None]) @ Xi
-    Sg = Sg / math.sqrt(n_r)
+    n_loc = nrp // nd
+    slab = max(1, min(n_loc, int(slab_bytes // (16.0 * nk * nxp))))
+    n_chunks = -(-n_loc // slab)
+    rfrac = np.pad(_grid_frac(np.arange(n_r), grid), ((0, nrp - n_r), (0, 0)))
+    SgF = _fit_rows_program(mesh, kgrid, nkp, slab, n_chunks)(
+        _place(_pad_to(uc, nrp, 1), mesh, None, ax, None),
+        _place(np.pad(_box_phase(kv, grid), ((0, 0), (0, nrp - n_r))), mesh, None, ax),
+        cells, _place(np.pad(_box_phase(qv, grid), ((0, 0), (0, nrp - n_r))), mesh, None, ax),
+        _place(rfrac, mesh, ax, None), upts, pk_p, cpts, pq_p, _place(G, mesh),
+        _place(arr["mask"], mesh), *tabs)
+    # per k' row: S = Q (xi e_sigma), its range basis
     psi_L = arr["psi_L"]
-    Us, Rs, ranks = [], [], []
-    for kp in range(nk):
-        S = _sources_q_svd(Sg[kp].T, psi_L[kp], ns=ns)
-        Sm = S.reshape(S.shape[0], -1).T                           # (ns ngk, N_xi ns)
-        Uk, sv, Vh = jnp.linalg.svd(Sm, full_matrices=False)
-        sv_h = np.asarray(sv)
-        r = int(np.sum(sv_h > _RANGE_RTOL * sv_h[0]))
-        Us.append(Uk[:, :r].T)
-        Rs.append(sv[:r, None] * Vh[:r])
-        ranks.append(r)
-    rmax = max(ranks)
-    U = jnp.stack([jnp.pad(u, ((0, rmax - u.shape[0]), (0, 0))) for u in Us])
-    R = jnp.stack([jnp.pad(x, ((0, rmax - x.shape[0]), (0, 0))) for x in Rs])
+    blocks = _row_blocks(SgF)
+    rows = {dev: (r0, r1) for dev, r0, r1 in _row_shards(nkp, mesh)}
+    loc = {}
+    for dev, sgf in blocks.items():
+        r0, r1 = rows[dev]
+        out = []
+        for i, kp in enumerate(range(r0, r1)):
+            if kp >= nk:
+                out.append(None)
+                continue
+            Sg = (sgf[i] @ Pinv[dev][i]) / math.sqrt(n_r)           # (ngk, N_xp)
+            S = _sources_q_svd(Sg.T, _on(psi_L[kp], dev), ns=ns)
+            Sm = S.reshape(S.shape[0], -1).T                        # (ns ngk, N_xp ns)
+            Uk, sv, Vh = jnp.linalg.svd(Sm, full_matrices=False)
+            sv_h = np.asarray(sv)
+            r = int(np.sum(sv_h > _RANGE_RTOL * sv_h[0]))
+            out.append((Uk[:, :r].T, sv[:r, None] * Vh[:r], r))
+        loc[dev] = out
+    del SgF, Pinv
+    rk = np.zeros(nkp, np.int64)
+    for dev, (r0, r1) in rows.items():
+        for i, o in enumerate(loc[dev]):
+            if o is not None:
+                rk[r0 + i] = o[2]
+    if jax.process_count() > 1:
+        from common.collectives import all_gather_processes
+        rk = np.asarray(all_gather_processes(rk)).max(axis=0)
+    rmax = int(rk.max())
     ngk = int(ctx["ngkmax"])
-    return U.reshape(U.shape[0], rmax, ns, ngk), R, np.asarray(ranks)
+    Xp = nxp * ns
+    Ub, Rb = {}, {}
+    for dev, out in loc.items():
+        us, rs = [], []
+        for o in out:
+            if o is None:
+                us.append(_on(np.zeros((rmax, ns * ngk), np.complex128), dev))
+                rs.append(_on(np.zeros((rmax, Xp), np.complex128), dev))
+            else:
+                us.append(_pad_to(o[0], rmax, 0))
+                rs.append(_pad_to(o[1], rmax, 0))
+        Ub[dev] = _on(jnp.stack(us).reshape(len(us), rmax, ns, ngk), dev)
+        Rb[dev] = _on(jnp.stack(rs), dev)
+    return _rows_global(mesh, Ub, nkp), _rows_global(mesh, Rb, nkp), rk[:nk]
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -410,12 +734,13 @@ def propagator_vectors(ctx, U, coef, *, block_bytes=6e9):
     """Pass-1 form: ``(eta (N_s, nk, r, ns, ngk), M (N_s, nk, r, r))``; p H-applications per vector.
 
     The Chebyshev recurrence runs on column blocks of U (independent columns),
-    sized so the block's accumulators fit ``block_bytes``.
+    sized so the block's accumulators fit ``block_bytes``.  Single device.
     """
     from . import high_band_response as hbr
     arr = ctx["arr"]
     coef = jnp.asarray(coef)
     n_s = int(coef.shape[0])
+    U = jnp.asarray(U)[:int(ctx["nk"])]
     nk, r = int(U.shape[0]), int(U.shape[1])
     per_col = 16.0 * nk * int(U.shape[2]) * int(U.shape[3]) * (n_s + 4)
     nb = max(1, min(r, int(block_bytes // per_col)))
@@ -436,19 +761,23 @@ def propagator_vectors(ctx, U, coef, *, block_bytes=6e9):
 
 
 def propagator_moments(ctx, U, coef, *, mesh=None):
-    """``M (N_s, nk, r, r)`` from Gram moments (doubling: p/2 H-applications per vector).
+    """``M (N_s, nkp, r, r)`` from Gram moments (doubling: p/2 H-applications per vector).
 
-    ``gw.high_band_response.chebyshev_moments_high`` with ``mesh``: the k' rows
-    are sharded over every device of the mesh (one device: the single-device
-    kernel).  The k'-sharded result is gathered to every process
-    (``common.collectives.gather_to_host``) for the point-space stages, which
-    run process-locally in this proof of concept.
+    ``gw.high_band_response.chebyshev_moments_high`` on the k'-rows layout of ``U``
+    (``mesh=``, rows only: every k' is independent, no collective in the recurrence);
+    the result stays in the k'-rows layout for (B6) and (B7).
     """
     from . import high_band_response as hbr
-    M = hbr.chebyshev_moments_high(ctx, U, coef=jnp.asarray(coef), gram=True, mesh=mesh)
-    if mesh is not None and mesh.devices.size > 1:
-        from common.collectives import gather_to_host
-        M = jnp.asarray(gather_to_host(M))          # every process: the whole M (PoC)
+    mesh = _run_mesh(mesh)
+    if int(mesh.devices.size) == 1:
+        return hbr.chebyshev_moments_high(ctx, jnp.asarray(U)[:int(ctx["nk"])],
+                                          coef=jnp.asarray(coef), gram=True)
+    nk, nkp = int(ctx["nk"]), int(U.shape[0])
+    M = hbr.chebyshev_moments_high(ctx, U, coef=np.asarray(coef), gram=True, mesh=mesh,
+                                   source_axes=())
+    if int(M.shape[1]) != nkp:                     # K pads to the device count and slices
+        M = _pad_program(mesh, nkp, 1, (None, _ax(mesh)))(M)
+    del nk
     return M
 
 
@@ -464,97 +793,177 @@ def spans_q_space(ctx, ranks):
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  (B6) point-space forms
+#  (B6) point-space forms on (nu, nu') tiles
 # ═══════════════════════════════════════════════════════════════════════
 
-@functools.partial(jax.jit, static_argnames=("kgrid", "ns"))
-def _kappa_tile(M_s, R, Rc, ph, phc, psi, psic, B_s, order, refl_order, qg, *, kgrid, ns):
-    """sum_{sigma sigma'} sum_k G~_s(k+q) o Gocc_s(k) on a column tile, wedge q rows.
+@functools.lru_cache(maxsize=None)
+def _forms_program(mesh, kgrid, ns, nk, nq, nu_f, nt, xp):
+    """One column block of (B6): every term, then the forms' partial sums of this rank.
 
-    M_s (nk, r, r); R (nk, r, X); Rc (nk, r, Xt); ph (nk, X), phc (nk, Xt) the
-    e^{ik.r_nu} per (nu, sigma) row/column; psi (nk, nocc, X), psic the point
-    values psi_vk sigma(r_nu); B_s (nk, nocc).  Returns (nq_w, X/ns, Xt/ns).
+    k' rows: G_s(k') = R^dag M_s R[:, block] (this rank's k'); one all_to_all moves it to
+    the (nu, nu' in block) tile with every k; on the tile: G~_s o Gocc_s, the k-grid
+    FFT correlation (rank-local), the wedge q rows, the spin sum -> kappa_u,q tiles;
+    then Yt_u,q[nu]^dag kappa Yt_u,q[nu'] of the tile, added to this rank's partials.
     """
-    G = jnp.einsum("kai,kaj->kij", jnp.conj(R), jnp.einsum("kab,kbj->kaj", M_s, Rc))
-    Gt = ph[:, :, None] * G * jnp.conj(phc)[:, None, :]
-    Go = jnp.einsum("kv,kvi,kvj->kij", B_s.astype(jnp.complex128), jnp.conj(psi), psic)
-    corr = cg.kgrid_convolution(Gt[order], Go[refl_order], kgrid)    # sum_k G~[k+q] Go[k]
-    c = corr[qg]
-    nq = c.shape[0]
-    return c.reshape(nq, c.shape[1] // ns, ns, c.shape[2] // ns, ns).sum(axis=(2, 4))
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    ax = _ax(mesh)
+    px, py = _pxy(mesh)
+    xt = nt * ns
+
+    def body(acc, M, R, b, ph_r, ph_c, psi_r, psi_c, B, freq, Y_r, Y_c, order, refl, qg):
+        Rc = lax.dynamic_slice_in_dim(R, b * xt, xt, 2)                     # (nkl, r, Xt)
+        pc, qc = ph_c[:, b, 0], psi_c[:, :, b, 0]                          # this rank's columns
+        n_i = int(ph_r.shape[1]) // ns
+
+        def term(s, kap):
+            G = jnp.einsum("kai,kaj->kij", jnp.conj(R[:, :, :xp]),
+                           jnp.einsum("kab,kbj->kaj", M[s], Rc))
+            G = _rows_to_tiles(G, px, py, ax)[:nk]                          # (nk, Xp/px, Xt/py)
+            Gt = ph_r[:, :, None] * G * jnp.conj(pc)[:, None, :]
+            Go = jnp.einsum("kv,kvi,kvj->kij", B[s].astype(jnp.complex128), jnp.conj(psi_r), qc)
+            corr = cg.kgrid_convolution(Gt[order], Go[refl], kgrid)         # sum_k G~[k+q] Go[k]
+            c = corr[qg]
+            c = c.reshape(nq, n_i, ns, c.shape[2] // ns, ns).sum(axis=(2, 4))
+            return kap.at[freq[s]].add(c)
+        kap = jnp.zeros((nu_f, nq, n_i, nt // py), jnp.complex128)
+        kap = lax.fori_loop(0, int(M.shape[0]), term, kap)
+        part = jnp.einsum("uqim,uqij,uqjn->uqmn", jnp.conj(Y_r), kap, Y_c[:, :, b, 0])
+        return acc + part[None]
+    K, R_ = P(None, ax), P(ax)
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(
+        P(ax), K, R_, P(), P(None, "x"), P(None, None, "y"), P(None, None, "x"),
+        P(None, None, None, "y"), P(), P(), P(None, None, "x", None),
+        P(None, None, None, "y"), P(), P(), P()), out_specs=P(ax), check_vma=False),
+        donate_argnums=(0,))
 
 
-def point_forms(ctx, M, R, pts, kern, field_pts, *, tile=None, tile_bytes=1e9):
+def point_forms(ctx, M, R, pts, kern, field_pts, *, mesh=None, tile=None, tile_bytes=1e9):
     """(B6) ``Yt_u,q^dag kappa_u,q Yt_u,q`` for every frequency u and wedge q.
 
-    ``field_pts[u][iq]`` : (N_xi, m) point values of the fields Y = v^1/2 X
-    contracted at frequency u (B6).  Returns ``forms[u][iq]`` (m, m).
+    ``M (N_s, nkp, r, r)`` and ``R (nkp, r, N_xp ns)`` in the k'-rows layout;
+    ``field_pts[u][iq]`` : (N_xi, m) point values of the fields Y = v^1/2 X contracted
+    at frequency u (process-local).  kappa lives on (nu, nu') tiles with every k on the
+    rank (:func:`_forms_program`), in column blocks of ``tile`` points.  Returns
+    ``forms[u][iq]`` (m, m), process-local.
     """
+    mesh = _run_mesh(mesh)
+    px, py = _pxy(mesh)
+    nd = px * py
     ns = int(ctx["ns"])
     nk = int(ctx["nk"])
     grid = ctx["grid"]
     kgrid, _, order, refl_order = kgrid_tables(ctx["kvecs"])
     qg = jnp.asarray(q_grid_index(ctx["qvecs"], kgrid))
     nxi = len(pts)
-    if tile is None:
-        tile = max(1, min(nxi, int(tile_bytes // (16.0 * nk * nxi * ns * ns))))
-    ph1 = cg.point_phase(np.asarray(ctx["kvecs"]), pts, grid)       # (nk, N_xi)
-    ph = jnp.asarray(np.repeat(ph1, ns, axis=1))                     # (nk, X) (nu, sigma)
+    nxp = int(R.shape[2]) // ns
+    nq = len(ctx["qvecs"])
+    nu_f = len(field_pts)
+    if tile is None:              # per-rank bytes of one (k, nu, nu') tile ~ tile_bytes
+        tile = int(tile_bytes * nd // (16.0 * nk * nxp * ns * ns))
+    nt = max(py, min(-(-nxp // py) * py, (int(tile) // py) * py))
+    nblk = -(-nxp // nt)
+    ncol = nblk * nt
+    if ncol != nxp:
+        R = _pad_program(mesh, ncol * ns, 2, (_ax(mesh),))(R)
+    kv = np.asarray(ctx["kvecs"])
+    ph1 = cg.point_phase(kv, pts, grid)                                   # (nk, N_xi)
+    ph = np.repeat(np.pad(ph1, ((0, 0), (0, ncol - nxi))), ns, axis=1)   # (nk, X) (nu, sigma)
     uc = ctx["arr"]["u_occ_r"]
     nocc = uc.shape[1]
-    up = uc.reshape(nk, nocc, ns, -1)[:, :, :, jnp.asarray(pts)]     # (nk, nocc, ns, N_xi)
-    psi = jnp.moveaxis(up, 2, 3).reshape(nk, nocc, nxi * ns) * ph[:, None, :]
+    up = uc.reshape(nk, nocc, ns, -1)[:, :, :, jnp.asarray(pts)]          # (nk, nocc, ns, N_xi)
+    psi = jnp.moveaxis(_pad_to(up, ncol, 3), 2, 3).reshape(nk, nocc, ncol * ns) * jnp.asarray(ph)[:, None, :]
+    xc = nt * ns // py
+    ph_c = ph.reshape(nk, nblk, py, xc)
+    psi_c = psi.reshape(nk, nocc, nblk, py, xc)
+    mmax = max(int(f.shape[1]) for fu in field_pts for f in fu)
+    Y = jnp.stack([jnp.stack([_pad_to(_pad_to(_local(f), ncol, 0), mmax, 1) for f in fu])
+                   for fu in field_pts])                                   # (nu_f, nq, ncol, m)
+    Y_c = Y.reshape(nu_f, nq, nblk, py, nt // py, mmax)
+    freq = jnp.asarray(np.asarray(kern["freq"]), jnp.int32)
     B = jnp.asarray(kern["B"])
-    freq = np.asarray(kern["freq"])
-    nu_f = len(field_pts)
-    nq = len(ctx["qvecs"])
-    forms = [[0.0 for _ in range(nq)] for _ in range(nu_f)]
+    ax = _ax(mesh)
+    prog = _forms_program(mesh, kgrid, ns, nk, nq, nu_f, nt, nxp * ns)
+    args = (M, R, None, _place(ph[:, :nxp * ns], mesh, None, "x"),
+            _place(ph_c, mesh, None, None, "y"), _place(psi[:, :, :nxp * ns], mesh, None, None, "x"),
+            _place(psi_c, mesh, None, None, None, "y"), _place(B, mesh), _place(freq, mesh),
+            _place(Y[:, :, :nxp], mesh, None, None, "x", None),
+            _place(Y_c, mesh, None, None, None, "y"), _place(jnp.asarray(order), mesh),
+            _place(jnp.asarray(refl_order), mesh), _place(qg, mesh))
+    acc = _zeros_rows(mesh, (nu_f, nq, mmax, mmax))
+    for ib in range(nblk):
+        acc = prog(acc, args[0], args[1], _place(np.int32(ib), mesh), *args[3:])
+    tot = _rank_sum(acc, mesh)
     pref = float(ctx["n_deg"]) / nk
-    order_j, refl_j = jnp.asarray(order), jnp.asarray(refl_order)
-    for t0 in range(0, nxi, tile):
-        t1 = min(nxi, t0 + tile)
-        cols = jnp.arange(t0 * ns, t1 * ns)
-        Rc, phc, psic = R[:, :, cols], ph[:, cols], psi[:, :, cols]
-        kap = [None] * nu_f
-        for s in range(M.shape[0]):
-            c = _kappa_tile(M[s], R, Rc, ph, phc, psi, psic, B[s], order_j, refl_j, qg,
-                            kgrid=kgrid, ns=ns)
-            iu = int(freq[s])
-            kap[iu] = c if kap[iu] is None else kap[iu] + c
-        for iu in range(nu_f):
-            if kap[iu] is None:
-                continue
-            for iq in range(nq):
-                Yq = field_pts[iu][iq]
-                forms[iu][iq] = forms[iu][iq] + jnp.conj(Yq).T @ (kap[iu][iq] @ Yq[t0:t1])
-    return [[pref * f for f in fu] for fu in forms]
+    del ax
+    return [[pref * tot[iu, iq, :field_pts[iu][iq].shape[1], :field_pts[iu][iq].shape[1]]
+             for iq in range(nq)] for iu in range(nu_f)]
 
 
 # ═══════════════════════════════════════════════════════════════════════
-#  (B7) back-projection of the first block
+#  (B7) back-projection of the first block, on k' rows
 # ═══════════════════════════════════════════════════════════════════════
 
-@functools.partial(jax.jit, static_argnames=("kgrid", "grid", "ns"))
-def _backproj_block(eta_s, Rb, flat, mask, ph_box, phb, ucon, psib, B_s, order, refl_order,
-                    qg, *, kgrid, grid, ns):
-    """T_q(nu, r) of (B7) for one term and one block of points (both sigma').
+@functools.lru_cache(maxsize=None)
+def _backproj_program(mesh, grid, ns, nq, nu_f, nb, vectors):
+    """One point block of (B7) on this rank's k' rows, every term and wedge q.
 
-    eta_s (nk, r, ns, ngk); Rb (nk, r, Xb); ph_box (nk, N_r) e^{ik.r}; phb (nk, Xb)
-    e^{ik.r_nu}; ucon (nk, nocc, ns, N_r) conj(psi_vk sigma(r)) = conj(e^{ik.r} u);
-    psib (nk, nocc, Xb) psi_vk sigma'(r_nu).  Returns (nq_w, N_r, Xb/ns).
+    eta~_s(k')(nu sigma', r sigma) on the box for this rank's k' (from U M_s R_b, or the
+    vector accumulators), and for every wedge q the rank-local part of
+    T_q(nu, r) = sum_{k'} sum_{sigma sigma'} gocc_s(k'-q)(r sigma, nu sigma') eta~_s(k')(nu sigma', r sigma)
+    (gocc from the replicated occupied cells): the k sum is a sum over this rank's k'
+    (direct, wedge q only, no k-grid transform and no collective).  Then, per u and q,
+    the sphere gather and the contraction with the block's field points, added to this
+    rank's partial (D_q, m) sums.
     """
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    ax = _ax(mesh)
     n = int(np.prod(grid))
-    nk = eta_s.shape[0]
-    eS = jnp.einsum("kasg,kaj->kjsg", eta_s, Rb) * mask[:, None, None, :]
-    er = jax.vmap(lambda c, f: cg.scatter_to_box(c, f, grid))(eS, flat)
-    er = er.reshape(nk, eS.shape[1], ns, n) / math.sqrt(n)                # IFFT_o
-    et = er * ph_box[:, None, None, :] * jnp.conj(phb)[:, :, None, None]   # (nk, Xb, ns, N_r)
-    et = jnp.moveaxis(et, 1, 3)                                            # (nk, ns, N_r, Xb)
-    go = jnp.einsum("kv,kvsr,kvj->ksrj", B_s.astype(jnp.complex128), ucon, psib)
-    corr = cg.kgrid_convolution(et[order], go[refl_order], kgrid)        # sum_k go[k] et[k+q]
-    c = corr[qg].sum(axis=1)                                               # sigma: (nq, N_r, Xb)
-    nq = c.shape[0]
-    return c.reshape(nq, n, c.shape[2] // ns, ns).sum(axis=3)
+    xb = nb * ns
+
+    def body(acc, E, R, M, b, flat, mask, ph_box, phb, ucon, psi, B, kmq, freq, box_q,
+             sph, Yb):
+        Rb = lax.dynamic_slice_in_dim(R, b * xb, xb, 2)                     # (nkl, r, Xb)
+        pb = lax.dynamic_slice_in_dim(phb, b * xb, xb, 1)                   # (nkl, Xb)
+        psib = lax.dynamic_slice_in_dim(psi, b * xb, xb, 2)                 # (nk, nocc, Xb)
+        nkl = int(R.shape[0])
+
+        def term(s, T):
+            if vectors:
+                e_s, Rs = E[s], Rb
+            else:
+                e_s, Rs = E, jnp.einsum("kab,kbj->kaj", M[s], Rb)
+            eS = jnp.einsum("kasg,kaj->kjsg", e_s, Rs) * mask[:, None, None, :]
+            er = jax.vmap(lambda c, f: cg.scatter_to_box(c, f, grid))(eS, flat)
+            er = er.reshape(nkl, xb, ns, n) / math.sqrt(n)                  # IFFT_o
+            et = er * ph_box[:, None, None, :] * jnp.conj(pb)[:, :, None, None]
+            et = jnp.moveaxis(et, 1, 3)                                     # (nkl, ns, N_r, Xb)
+            Bs = B[s].astype(jnp.complex128)
+            cs = []
+            for iq in range(nq):
+                kk = kmq[:, iq]                                             # k = k' - q
+                go = jnp.einsum("kv,kvsr,kvj->ksrj", Bs[kk], ucon[kk], psib[kk])
+                c = jnp.einsum("ksrj,ksrj->rj", go, et)
+                cs.append(c.reshape(n, nb, ns).sum(axis=2))
+            return T.at[freq[s]].add(jnp.stack(cs))
+        T = jnp.zeros((nu_f, nq, n, nb), jnp.complex128)
+        T = lax.fori_loop(0, int(B.shape[0]), term, T)
+        yb = lax.dynamic_slice_in_dim(Yb, b * nb, nb, 1)                    # (nq, nb, m)
+        outs = []
+        for iu in range(nu_f):
+            ou = []
+            for iq in range(nq):
+                f = jnp.moveaxis(T[iu, iq], 0, 1) * box_q[iq][None, :]      # (nb, N_r)
+                Zq = n * cg.gather_from_box(f.reshape((nb,) + tuple(grid)), sph[iq], grid)
+                ou.append(Zq.T @ yb[iq])                                    # (D_max, m)
+            outs.append(jnp.stack(ou))
+        return acc + jnp.stack(outs)[None]
+    K = P(ax)
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(
+        K, P(None, ax) if vectors else K, K, P() if vectors else P(None, ax), P(), K, K, K,
+        K, P(), P(), P(), K, P(), P(), P(), P()), out_specs=K, check_vma=False),
+        donate_argnums=(0,))
 
 
 #: Box bytes per back-projection block (one (nk, ns, ns, N_r) slab per point): the floor
@@ -579,71 +988,82 @@ def _backproj_block_bytes():
     return nbytes
 
 
-def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=None,
-                    block_bytes=None, M=None):
+def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, mesh=None,
+                    block=None, block_bytes=None, M=None):
     """(B7) ``K X`` restricted to the density spheres, before the v^1/2 factor.
 
     ``field_pts[iq]`` (N_xi, m) points of Y = v^1/2 X; ``sphere_flat_q[iq]``
     (D_q,) flat box index of the density sphere rows.  Returns per frequency u
     and wedge q the D_q x m array (n_deg/N_k) sum_r e^{-i(q+G).r} sum_nu Yt T_q,
-    i.e. -chi_H(iu) Y on the sphere (multiply by v^1/2 for K X).
+    i.e. -chi_H(iu) Y on the sphere (multiply by v^1/2 for K X), process-local.
 
-    ``eta`` : (N_s, nk, r, ns, ngk) the vectors Q A_s Q U; or, with ``M``
-    (N_s, nk, r, r) given, the basis U itself (eta_s = U M_s, valid when U
-    spans the k' Q space, :func:`spans_q_space`).
+    ``eta`` : (N_s, nkp, r, ns, ngk) the vectors Q A_s Q U (one device); or, with ``M``
+    (N_s, nkp, r, r) given, the basis U itself (eta_s = U M_s, valid when U spans the
+    k' Q space, :func:`spans_q_space`).  ``eta``/``U``, ``R``, ``M`` in the k'-rows
+    layout; each rank works on its own k' (:func:`_backproj_program`) and the
+    (D_q, m) partials are summed over the ranks once.
     """
+    mesh = _run_mesh(mesh)
+    nd = int(mesh.devices.size)
     ns = int(ctx["ns"])
     nk = int(ctx["nk"])
-    grid = ctx["grid"]
+    grid = tuple(int(g) for g in ctx["grid"])
     n = int(np.prod(grid))
-    kgrid, _, order, refl_order = kgrid_tables(ctx["kvecs"])
     qv = np.asarray(ctx["qvecs"])
-    qg = jnp.asarray(q_grid_index(qv, kgrid))
+    nq = len(qv)
     nxi = len(pts)
+    nxp = int(R.shape[2]) // ns
+    nkp = int(R.shape[0])
     if block is None:
         if block_bytes is None:
             block_bytes = _backproj_block_bytes()
-        block = max(1, min(nxi, int(block_bytes // (16.0 * nk * ns * ns * n))))
+        block = max(1, min(nxp, int(block_bytes * nd // (16.0 * nkp * ns * ns * n))))
+    nb = int(block)
+    nblk = -(-nxp // nb)
+    ncol = nblk * nb
     kv = np.asarray(ctx["kvecs"])
-    ph_box = jnp.asarray(_box_phase(kv, grid))                        # (nk, N_r)
-    ph1 = cg.point_phase(kv, pts, grid)
-    ph = jnp.asarray(np.repeat(ph1, ns, axis=1))                      # (nk, X)
+    ph_box = np.pad(_box_phase(kv, grid), ((0, nkp - nk), (0, 0)))         # (nkp, N_r)
+    ph1 = np.pad(cg.point_phase(kv, pts, grid), ((0, nkp - nk), (0, ncol - nxi)))
+    phb = np.repeat(ph1, ns, axis=1)                                      # (nkp, X)
     uc = ctx["arr"]["u_occ_r"]
     nocc = uc.shape[1]
-    ucon = jnp.conj(uc.reshape(nk, nocc, ns, n) * ph_box[:, None, None, :])
+    ucon = jnp.conj(uc.reshape(nk, nocc, ns, n) * jnp.asarray(_box_phase(kv, grid))[:, None, None, :])
     up = uc.reshape(nk, nocc, ns, n)[:, :, :, jnp.asarray(pts)]
-    psi = jnp.moveaxis(up, 2, 3).reshape(nk, nocc, nxi * ns) * ph[:, None, :]
+    psi = (jnp.moveaxis(_pad_to(up, ncol, 3), 2, 3).reshape(nk, nocc, ncol * ns)
+           * jnp.asarray(phb[:nk])[:, None, :])
     flat, mask = _sphere_flat(ctx)
+    flat, mask = _pad_to(flat, nkp, 0), _pad_to(mask, nkp, 0)
     B = jnp.asarray(kern["B"])
-    freq = np.asarray(kern["freq"])
-    nu_f = int(freq.max()) + 1
-    nq = len(qv)
-    box_q = [jnp.asarray(_box_phase(-qv[iq][None], grid)[0]) for iq in range(nq)]   # e^{-iq.r}
-    out = [[jnp.zeros((len(sphere_flat_q[iq]), field_pts[iq].shape[1]), jnp.complex128)
-            for iq in range(nq)] for _ in range(nu_f)]
-    order_j, refl_j = jnp.asarray(order), jnp.asarray(refl_order)
-    for t0 in range(0, nxi, block):
-        t1 = min(nxi, t0 + block)
-        cols = jnp.arange(t0 * ns, t1 * ns)
-        Rb, phb, psib = R[:, :, cols], ph[:, cols], psi[:, :, cols]
-        T = [None] * nu_f
-        for s in range(B.shape[0]):
-            if M is None:
-                e_s, Rs = eta[s], Rb
-            else:
-                e_s, Rs = eta, jnp.einsum("kab,kbj->kaj", M[s], Rb)
-            c = _backproj_block(e_s, Rs, flat, mask, ph_box, phb, ucon, psib, B[s],
-                                order_j, refl_j, qg, kgrid=kgrid, grid=grid, ns=ns)
-            iu = int(freq[s])
-            T[iu] = c if T[iu] is None else T[iu] + c
-        for iu in range(nu_f):
-            for iq in range(nq):
-                f = jnp.moveaxis(T[iu][iq], 0, 1) * box_q[iq][None, :]       # (nb, N_r)
-                Zq = n * cg.gather_from_box(f.reshape((-1,) + tuple(grid)),
-                                            sphere_flat_q[iq], grid)          # (nb, D_q)
-                out[iu][iq] = out[iu][iq] + Zq.T @ field_pts[iq][t0:t1]
+    freq = jnp.asarray(np.asarray(kern["freq"]), jnp.int32)
+    nu_f = int(np.asarray(kern["freq"]).max()) + 1
+    kmq = np.zeros((nkp, nq), np.int64)
+    for iq in range(nq):
+        kmq[:nk, iq] = cg.k_minus_q_tables(kv, qv[iq])[0]
+    box_q = np.stack([_box_phase(-qv[iq][None], grid)[0] for iq in range(nq)])   # e^{-iq.r}
+    dmax = max(len(f) for f in sphere_flat_q)
+    sph = np.stack([np.pad(np.asarray(f), (0, dmax - len(f))) for f in sphere_flat_q])
+    mmax = max(int(f.shape[1]) for f in field_pts)
+    Yb = jnp.stack([_pad_to(_pad_to(_local(f), ncol, 0), mmax, 1) for f in field_pts])
+    vectors = M is None
+    if vectors and nd > 1:
+        raise ValueError("GATE high_band_compressed_vectors: the vector-accumulator "
+                         "back-projection (sources not spanning Q_k') is single-device")
+    ax = _ax(mesh)
+    if ncol * ns != int(R.shape[2]):
+        R = _pad_program(mesh, ncol * ns, 2, (ax,))(R)
+    prog = _backproj_program(mesh, grid, ns, nq, nu_f, nb, vectors)
+    Mg = M if M is not None else _place(np.zeros((1,), np.complex128), mesh)
+    args = (eta, R, Mg, None, _place(flat, mesh, ax), _place(mask, mesh, ax),
+            _place(ph_box, mesh, ax), _place(phb, mesh, ax), _place(ucon, mesh),
+            _place(psi, mesh), _place(B, mesh), _place(kmq, mesh, ax), _place(freq, mesh),
+            _place(box_q, mesh), _place(sph, mesh), _place(Yb, mesh))
+    acc = _zeros_rows(mesh, (nu_f, nq, dmax, mmax))
+    for ib in range(nblk):
+        acc = prog(acc, args[0], args[1], args[2], _place(np.int32(ib), mesh), *args[4:])
+    tot = _rank_sum(acc, mesh)
     pref = float(ctx["n_deg"]) / nk
-    return [[pref * o for o in ou] for ou in out]
+    return [[pref * tot[iu, iq, :len(sphere_flat_q[iq]), :field_pts[iq].shape[1]]
+             for iq in range(nq)] for iu in range(nu_f)]
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -670,15 +1090,29 @@ def _orth_new(Q, B, rtol):
     return U[:, :k]
 
 
-def _reuse_basis(U1, U2, R2, tol=1e-9):
-    """R2 in U1's basis when span U2 ⊂ span U1 on every k' (else None)."""
-    C = jnp.einsum("kisg,kjsg->kij", jnp.conj(U1), U2)                # (nk, r1, r2)
-    res = U2 - jnp.einsum("kisg,kij->kjsg", U1, C)
-    n2 = jnp.sqrt(jnp.maximum(jnp.sum(jnp.abs(U2) ** 2, axis=(1, 2, 3)), 1e-300))
-    rel = np.asarray(jnp.sqrt(jnp.sum(jnp.abs(res) ** 2, axis=(1, 2, 3))) / n2)
+@functools.lru_cache(maxsize=None)
+def _reuse_program(mesh):
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    K = P(_ax(mesh))
+
+    def body(U1, U2, R2):
+        C = jnp.einsum("kisg,kjsg->kij", jnp.conj(U1), U2)            # (nk, r1, r2)
+        res = U2 - jnp.einsum("kisg,kij->kjsg", U1, C)
+        n2 = jnp.sqrt(jnp.maximum(jnp.sum(jnp.abs(U2) ** 2, axis=(1, 2, 3)), 1e-300))
+        rel = jnp.sqrt(jnp.sum(jnp.abs(res) ** 2, axis=(1, 2, 3))) / n2
+        return jnp.einsum("kij,kjx->kix", C, R2), rel
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(K, K, K), out_specs=(K, K),
+                             check_vma=False))
+
+
+def _reuse_basis(U1, U2, R2, tol=1e-9, *, mesh=None):
+    """R2 in U1's basis when span U2 ⊂ span U1 on every k' (else None); k'-rows layout."""
+    R2r, rel = _reuse_program(_run_mesh(mesh))(U1, U2, R2)
+    rel = np.asarray(_local(rel))
     if float(rel.max()) > tol:
         return None, float(rel.max())
-    return jnp.einsum("kij,kjx->kix", C, R2), float(rel.max())
+    return R2r, float(rel.max())
 
 
 def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None, block=None,
@@ -693,8 +1127,9 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         (:func:`gw.screening_sternheimer.high_band_fields`).
     freqs : sequence of u >= 0 (z = i u), Ry.
     n_xi : int — interpolation points per pass (N_xi).
-    mesh : Mesh or None — the Chebyshev passes shard the k' rows over it
-        (``chebyshev_moments_high(mesh=)``); the other stages run on one device.
+    mesh : Mesh or None — the run's ('x', 'y') mesh (None: one device).  Layout per
+        stage in the "Layout" section above: k' rows for sources, Chebyshev passes and
+        (B7); box rows for the sketch and the fit rows; (nu, nu') tiles for (B6).
 
     Returns
     -------
@@ -702,13 +1137,14 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     stats : dict (timings, ranks, H-applications, kernel terms, j = 1 forms).
     """
     from .screening_sternheimer import _range_basis
+    mesh = _run_mesh(mesh)
     if ctx.get("sharded"):
         raise ValueError(
             "GATE high_band_compressed_sharded: got a high-band context distributed over "
-            "processes (build_high_band_context(mesh=)); want the whole context on one "
-            "process; why: the point-space stages (ISDF fit, G_s tiles, the k-grid FFT and "
-            "the back-projection) are single-process in this proof of concept; fix: one "
-            "rank, or screening_high_band = sternheimer")
+            "processes (build_high_band_context(mesh=)); want the whole context on every "
+            "process; why: the box/point tables (u_occ on the box, psi_L per k') are read "
+            "by every rank and only re-laid out here; fix: build_high_band_context without "
+            "mesh=")
     grid = ctx["grid"]
     t_all = time.perf_counter()
     st = dict(n_xi=int(n_xi), times={})
@@ -725,7 +1161,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
                              "the fields' wedge rows")
         fl = _flat_unique(f["gvecs"], grid)
         s = jnp.asarray(f["sqrt_v"])
-        Q, sh = _range_basis(jnp.asarray(f["F"]))
+        Q, sh = _range_basis(jnp.asarray(_local(f["F"])))
         flat_q.append(fl)
         sv.append(s)
         Qf.append(Q)
@@ -744,10 +1180,10 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
 
     # ---- pass 1: sources trained on v^1/2 F, vector Chebyshev, forms, back-projection
     t0 = time.perf_counter()
-    cells = [field_cells(y, fl, grid) for y, fl in zip(y_train, flat_q)]
-    pts1 = select_points(ctx, cells, n_xi)
+    cells = cells_box_rows(y_train, flat_q, grid, mesh)
+    pts1 = select_points(ctx, cells, n_xi, mesh=mesh, m_q=[int(y.shape[1]) for y in y_train])
     t0 = tick("points1", t0)
-    U1, R1, rk1 = build_sources(ctx, cells, pts1)
+    U1, R1, rk1 = build_sources(ctx, cells, pts1, mesh=mesh)
     del cells
     t0 = tick("sources1", t0)
     invariant = spans_q_space(ctx, rk1)
@@ -756,6 +1192,13 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         eta = U1
         n_app = (int(kern["degree"]) + 1) // 2
     else:
+        if int(mesh.devices.size) > 1:
+            raise ValueError(
+                "GATE high_band_compressed_vectors: got sources that do not span Q_k' "
+                f"(ranks {int(rk1.min())}-{int(rk1.max())}) on {int(mesh.devices.size)} "
+                "ranks; want the moment path (2 N_xi >= ns N_G); why: the vector "
+                "accumulators eta_s (N_s nk r ns N_G) are single-device in this route; "
+                "fix: one rank, or raise high_band_xi_per_mu")
         eta, M1 = propagator_vectors(ctx, U1, kern["coef"])
         n_app = int(kern["degree"])
     M1.block_until_ready()
@@ -765,14 +1208,14 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     st["h_applies1"] = int(ctx["nk"]) * int(U1.shape[1]) * n_app
     nu_f = len(freqs)
     fp1 = [field_points(y, fl, grid, qv[iq], pts1) for iq, (y, fl) in enumerate(zip(y_con, flat_q))]
-    forms1 = point_forms(ctx, M1, R1, pts1, kern, [fp1] * nu_f, tile=tile)
+    forms1 = point_forms(ctx, M1, R1, pts1, kern, [fp1] * nu_f, mesh=mesh, tile=tile)
     t0 = tick("forms1", t0)
     st["forms_j1"] = forms1
     if not two_blocks:
         del eta
         forms, W = forms1, [[Q for Q in Qf] for _ in range(nu_f)]
     else:
-        KQ = back_projection(ctx, eta, R1, pts1, kern, fp1, flat_q, block=block,
+        KQ = back_projection(ctx, eta, R1, pts1, kern, fp1, flat_q, mesh=mesh, block=block,
                              M=M1 if invariant else None)
         del eta
         t0 = tick("backproj1", t0)
@@ -802,15 +1245,17 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             # pass-2 sources are fitted; it comes back if span S2 ⊂ span S1.
             M1_host = spill_to_host(M1)
             del M1, R1
-            cells2 = [field_cells(jnp.concatenate(ys, axis=1), fl, grid)
-                      for ys, fl in zip(y2, flat_q)]
-            pts2 = select_points(ctx, cells2, n_xi, seed=23)
+            y2c = [jnp.concatenate(ys, axis=1) for ys in y2]
+            cells2 = cells_box_rows(y2c, flat_q, grid, mesh)
+            pts2 = select_points(ctx, cells2, n_xi, seed=23, mesh=mesh,
+                                 m_q=[int(y.shape[1]) for y in y2c])
+            del y2c
             t0 = tick("points2", t0)
-            U2, R2, rk2 = build_sources(ctx, cells2, pts2)
+            U2, R2, rk2 = build_sources(ctx, cells2, pts2, mesh=mesh)
             del cells2
             t0 = tick("sources2", t0)
             st["source_rank2"] = [int(rk2.min()), int(rk2.max())]
-            R2r, res = _reuse_basis(U1, U2, R2)
+            R2r, res = _reuse_basis(U1, U2, R2, mesh=mesh)
             st["pass2_basis_residual"] = res
             if R2r is not None:
                 M2, R2 = restore_from_host(M1_host, consume=True), R2r   # same propagator
@@ -824,7 +1269,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             t0 = tick("chebyshev2", t0)
             fp2 = [[field_points(sv[iq][:, None] * W[iu][iq], flat_q[iq], grid, qv[iq], pts2)
                     for iq in range(nq)] for iu in range(nu_f)]
-            forms = point_forms(ctx, M2, R2, pts2, kern, fp2, tile=tile)
+            forms = point_forms(ctx, M2, R2, pts2, kern, fp2, mesh=mesh, tile=tile)
             t0 = tick("forms2", t0)
     corr = {}
     for iu, u in enumerate(freqs):
@@ -898,4 +1343,5 @@ def wedge_corrections(state, z, *, stats=None, role=""):
             stats.append(dict(role=role, backend="compressed",
                               **{k: v for k, v in st.items()
                                  if k not in ("forms_j1", "KQ")}))
-    return state["cache"][key]
+    mesh = _run_mesh(state.get("mesh"))
+    return [_place(c, mesh) for c in state["cache"][key]]     # replicated on the run's mesh
