@@ -59,7 +59,7 @@ def _install_minibz_draw_store():
     (``atomic_write_bytes``); the name binds the sampler source and the scipy
     version, so the stored array is the one a redraw makes, bit for bit."""
     import io
-    from lxkit.cache import atomic_write_bytes, user_cache_dir
+    from lxkit import atomic_write_bytes, user_cache_dir
 
     def path(name):
         return user_cache_dir("minibz_draws") / f"{name}.npy"
