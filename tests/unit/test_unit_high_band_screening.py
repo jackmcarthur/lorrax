@@ -159,17 +159,18 @@ def test_high_band_operand_closes_to_dense_reference(cpu_mesh_2x2):
     comparison resolves a 1e-4-level discrepancy.
     """
     mesh = cpu_mesh_2x2
-    # m < D: block CG; m > D (rank(F) = #(v > 0)): the invariant dense solve.
-    for qs, solve in ((_toy(), "block_cg"),
-                      (_toy(D=10, m_log=12, m_pad=12, n_high=30), "invariant")):
+    # m < D: the Krylov space grows (>= 2 blocks); m > D (rank(F) = #(v > 0)):
+    # range(Q) is invariant, one block, exact.
+    for qs, one_block in ((_toy(), False),
+                          (_toy(D=10, m_log=12, m_pad=12, n_high=30), True)):
         for u in (0.0, 0.73):           # z = 0 and z = i omega_p (Ry)
             W_new, W_ref, B_H, V, _, hb = _closure_case(mesh, qs, u=u)
             err = _rel(W_new, W_ref)
-            assert err < 1e-8, (u, solve, err)
-            assert {s["solve"] for s in hb["stats"]} == {solve}
-            # A_H >= I: block CG converges in at most a few dozen block steps here.
-            assert all(s["iterations"] <= 60 for s in hb["stats"])
-            assert max(s["true_rel_res"] for s in hb["stats"]) < 1e-9
+            assert err < 1e-8, (u, one_block, err)
+            blocks = {s["iterations"] for s in hb["stats"]}
+            assert blocks == {1} if one_block else min(blocks) >= 2, blocks
+            # the re-applied residual certifies the closure (entry error bound)
+            assert max(s["form_bound"] for s in hb["stats"]) < 1e-10
             # The completion is not a no-op in this fixture.
             assert _rel(B_H, V) > 1e-2
     # Negative control: the same comparison FAILS when chi_H is off by 1e-3.
@@ -189,36 +190,46 @@ def test_high_band_operand_limits_are_exact(cpu_mesh_2x2):
     W_new, _, B_H, V, W_fin, hb = _closure_case(mesh, qs, u=0.5, chi_h_scale=0.0)
     assert np.array_equal(B_H, V)
     assert np.array_equal(W_new, W_fin)
-    assert all(s["iterations"] == 0 for s in hb["stats"])
+    assert all(s["form_bound"] == 0.0 and s["iterations"] == 1 for s in hb["stats"])
     W_new, W_ref, B_H, *_ = _closure_case(mesh, qs, u=0.5, chi_l_scale=0.0)
     np.testing.assert_allclose(W_new, B_H, rtol=0, atol=1e-13 * np.abs(B_H).max())
     assert _rel(W_new, W_ref) < 1e-8
 
 
-def test_block_cg_refuses_at_cap_and_drops_dependent_columns(cpu_mesh_2x2):
-    """A rank-deficient right-hand side converges (dropped directions); the cap refuses.
+def test_galerkin_closure_rank_deficient_fields_invariant_space_and_cap(cpu_mesh_2x2):
+    """F with a duplicated and a zero column; a full-space basis; the block cap.
 
-    What would make this fail: a plain block CG dividing by a singular
-    P^H A P (NaN on duplicated columns), or a cap that returns the
-    unconverged iterate instead of refusing.
+    F^dag dY from the range basis + Galerkin equals the dense
+    F^dag (-(I + C)^-1 C F); a Q spanning the whole space closes in one block;
+    the cap refuses instead of returning an unconverged closure.  Fails if:
+    the range compression keeps the dependent/zero columns as directions
+    (singular Galerkin Gram, NaN), the reconstruction F^dag dY = (S Vh)^dag
+    Q^dag Y (S Vh) is wrong, the invariant case keeps adding blocks, or the
+    cap is ignored.
     """
     import jax.numpy as jnp
-    from gw.screening_sternheimer import block_cg_correction
+    from gw.screening_sternheimer import _range_basis, galerkin_correction
     rng = np.random.default_rng(3)
     D = 30
     a = rng.normal(size=(D, D)) + 1j * rng.normal(size=(D, D))
     C = a @ a.conj().T / D
+    act = lambda y: jnp.asarray(C) @ y                                   # noqa: E731
     F = rng.normal(size=(D, 6)) + 0j
     F[:, 3] = F[:, 0]               # duplicated column
     F[:, 5] = 0.0                   # zero column
-    dY, CF, st = block_cg_correction(lambda y: jnp.asarray(C) @ y, jnp.asarray(F),
-                                     tol=1e-12, max_iter=100)
-    ref = np.linalg.solve(np.eye(D) + C, -C @ F)
-    assert np.all(np.isfinite(np.asarray(dY)))
-    assert _rel(np.asarray(dY), ref) < 1e-10
-    assert np.array_equal(np.asarray(dY)[:, 5], np.zeros(D))
+    Q, SVh = _range_basis(jnp.asarray(F))
+    assert Q.shape[1] == 4
+    Y, CQ, st = galerkin_correction(act, Q, tol=1e-12, max_blocks=100)
+    X = np.asarray(jnp.conj(SVh).T @ ((jnp.conj(Q).T @ Y) @ SVh))
+    ref = F.conj().T @ np.linalg.solve(np.eye(D) + C, -C @ F)
+    assert np.all(np.isfinite(X)) and _rel(X, ref) < 1e-10
+    assert np.array_equal(X[:, 5], np.zeros(6)) and st["iterations"] >= 2
+    Qf, _ = np.linalg.qr(rng.normal(size=(D, D)) + 1j * rng.normal(size=(D, D)))
+    Y, _, st = galerkin_correction(act, jnp.asarray(Qf), tol=1e-12, max_blocks=100)
+    assert st["iterations"] == 1
+    assert _rel(np.asarray(Y), np.linalg.solve(np.eye(D) + C, -C @ Qf)) < 1e-12
     with pytest.raises(ValueError, match="GATE high_band_outer_cap"):
-        block_cg_correction(lambda y: jnp.asarray(C) @ y, jnp.asarray(F), tol=1e-14, max_iter=2)
+        galerkin_correction(act, Q, tol=1e-30, max_blocks=2)
 
 
 def test_chi_action_maps_spheres_and_refuses_unconverged_inner_and_degree():

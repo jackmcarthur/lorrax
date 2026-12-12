@@ -13,7 +13,7 @@ and never formed.  With v the diagonal Coulomb V carries (1/Omega folded in,
 the mini-BZ head slot, v(q+G=0)=0)::
 
     F = v^1/2 Z  (D x m),   C_H = -v^1/2 chi_H v^1/2,   A_H = I + C_H       (S2)
-    A_H dY = -C_H F           (block CG over all m columns; A_H >= I)      (S3)
+    A_H dY = -C_H F           (block-Krylov Galerkin, all columns; A_H >= I) (S3)
     B_H = V + F^dag dY  = Z^dag (1 - v chi_H)^-1 v Z                       (S4)
     W   = (I - B_H C_L)^-1 B_H = solve_w(B_H, chi0_raw)                    (S5)
 
@@ -22,6 +22,15 @@ fixed-q projection, the GN fit and the Sigma consumer are unchanged
 (``gw.screening.compute_static_w``).  B_H = V exactly when chi_H = 0, and
 W = B_H when C_L = 0.  Theory: campaign handoff section 5 (algebra), 9
 (residual R = -dY - C_H (F + dY)); THEORY_ADDENDUM section 1.
+
+(S3) is closed by a Galerkin projection on the block Krylov space
+span{Q, CQ, C^2 Q, ...} of the range basis Q of F (oracle
+SCREENING_SCALING.md: span{F, KF} gives B to 2-3e-8 at both GN
+frequencies).  Since A_H >= I, the error of every entry of Q^dag dY -- the
+only part of dY that reaches B_H -- is bounded by ||R_i|| ||R_j||, the
+product of two column residuals; blocks are added until
+max_i ||R_i||^2 / max_i ||(CQ)_i|| <= high_band_tol (one block when
+range(Q) is invariant, e.g. N_mu >= D; two on the small-window decks).
 
 Scope (proof of concept, 2026-12-11): time-reversal-symmetric gapped decks,
 TRS-paired chi_H (A_H Hermitian positive definite at z = 0 and z = i omega_p),
@@ -46,9 +55,10 @@ log = get_logger(__name__)
 #: |Z^dag v Z - V| / |V| per wedge q; the epsilon export's tolerance for the
 #: same identity (``gw.epsmat_export.V_RECONSTRUCTION_TOL``).
 V_IDENTITY_TOL = 1.0e-9
-#: Directions of the block-CG search space with singular value below this
-#: fraction of the largest are dropped (breakdown-free block CG).
-_BLOCK_DROP_RTOL = 1.0e-12
+#: A new Krylov block keeps directions whose singular value (after
+#: projecting out the current space) exceeds this fraction of the block's
+#: largest column norm; none left = the space is invariant.
+_BLOCK_DROP_RTOL = 1.0e-10
 
 
 def high_band_mode(config) -> str:
@@ -223,109 +233,85 @@ def _gate_v_identity(fields, V_wedge, *, policy, sym, mesh_xy):
 # Block CG for the correction equation (S3)
 # ---------------------------------------------------------------------------
 
-@jax.jit
-def _orth_directions(M):
-    """Orthonormal basis of span(M) (D x m) with near-null directions zeroed.
-
-    Returns ``(Pm, keep)``: ``Pm`` (D, m) has orthonormal kept columns and zero
-    dropped ones; ``keep`` (m,) float mask.  Breakdown-free block CG (Ji & Li
-    2017): a rank-deficient residual block drops directions instead of
-    dividing by a singular Gram.
-    """
-    U, s, _ = jnp.linalg.svd(M, full_matrices=False)
-    keep = (s > _BLOCK_DROP_RTOL * jnp.maximum(s[0], 1e-300)) & (s > 0)
-    keep = keep.astype(M.real.dtype)
-    return U * keep[None, :], keep
-
-
-@jax.jit
-def _block_step(Pm, AP, R, X, keep):
-    """One A-conjugate block update; returns (X, R, beta-direction input, col norms)."""
-    G = jnp.conj(Pm).T @ AP
-    G = 0.5 * (G + jnp.conj(G).T) + jnp.diag(1.0 - keep).astype(G.dtype)
-    alpha = jnp.linalg.solve(G, jnp.conj(Pm).T @ R)
-    X = X + Pm @ alpha
-    R = R - AP @ alpha
-    beta = -jnp.linalg.solve(G, jnp.conj(AP).T @ R)
-    return X, R, R + Pm @ beta, jnp.linalg.norm(R, axis=0)
-
-
-def block_cg_correction(apply_C, F, *, tol: float, max_iter: int, label: str = ""):
-    """Solve (I + C) dY = -C F, every column at once (S3).
-
-    Parameters
-    ----------
-    apply_C : callable, (D, r) complex128 -> (D, r) complex128
-        The Hermitian positive semidefinite C_H = -v^1/2 chi_H v^1/2 action
-        (A = I + C >= I).
-    F : (D, m) complex128 jax.Array
-        Right-hand-side fields of (S2).
-    tol : float
-        Relative residual per column, ||(I + C) dY_j + C F_j|| <= tol ||C F_j||
-        (zero right-hand sides return zero columns).
-    max_iter : int
-        Cap on block iterations; reaching it without convergence refuses.
-
-    Returns
-    -------
-    dY : (D, m) complex128
-    CF : (D, m) complex128
-        C F, the right-hand side up to sign (reused by the residual check).
-    stats : dict
-        ``iterations``, ``applies`` (columns of C applied), ``max_rel_res``.
-    """
-    B = -apply_C(F)
-    bnorm = jnp.linalg.norm(B, axis=0)
-    scale = jnp.where(bnorm > 0, bnorm, 1.0)
-    R = B / scale[None, :]
-    X = jnp.zeros_like(R)
-    m = int(F.shape[1])
-    applies = m
-    rel = float(jnp.max(jnp.where(bnorm > 0, 1.0, 0.0)))
-    it = 0
-    if rel > tol:
-        Pm, keep = _orth_directions(R)
-        while True:
-            it += 1
-            AP = Pm + apply_C(Pm)
-            applies += m
-            X, R, M, norms = _block_step(Pm, AP, R, X, keep)
-            rel = float(jnp.max(jnp.where(bnorm > 0, norms, 0.0)))
-            if rel <= tol:
-                break
-            if it >= max_iter:
-                raise ValueError(
-                    f"GATE high_band_outer_cap: block CG {label} reached "
-                    f"high_band_outer_max_iter = {max_iter} at max relative "
-                    f"residual {rel:.3e}; want <= high_band_tol = {tol:.1e}; fix: "
-                    "raise the cap or loosen the tolerance")
-            Pm, keep = _orth_directions(M)
-    return X * scale[None, :], -B, dict(iterations=it, applies=applies, max_rel_res=rel)
-
-
-# ---------------------------------------------------------------------------
-# B_H on the wedge (S4), consumed by compute_static_w in V's place
-# ---------------------------------------------------------------------------
-
 _RANGE_RTOL = 1e-13
-#: Columns of the block-CG path's true-residual check (handoff section 9).
+#: Columns of the fresh (re-applied) true-residual check per q and role.
 _RESIDUAL_COLUMNS = 64
 
 
-def _invariant_correction(apply_C, Q):
-    """(S3) on an invariant range basis: one pass of C, then a dense solve.
+def _new_block(W, B):
+    """Orthonormal directions of B outside span(W) (two Gram-Schmidt passes)."""
+    for _ in range(2):
+        B = B - W @ (jnp.conj(W).T @ B)
+    U, s, _ = jnp.linalg.svd(B, full_matrices=False)
+    s_h = np.asarray(s)
+    ref = float(np.max(np.asarray(jnp.linalg.norm(B, axis=0)), initial=0.0))
+    k = int(np.sum(s_h > _BLOCK_DROP_RTOL * max(ref, 1e-300)))
+    return U[:, :k]
 
-    Returns ``(Y, CQ, stats, R)`` with R the true residual -L (I + M).
+
+def galerkin_correction(apply_C, Q, *, tol: float, max_blocks: int, label: str = ""):
+    """(S3) on the range basis: (I + C) Y = -C Q by block-Krylov Galerkin.
+
+    Parameters
+    ----------
+    apply_C : callable, (D, b) complex128 -> (D, b) complex128
+        The Hermitian positive semidefinite C_H = -v^1/2 chi_H v^1/2 action
+        (A = I + C >= I); each call is one batch of field applications.
+    Q : (D, r) complex128, orthonormal columns.
+    tol : float
+        Closure tolerance: blocks are added until the bound on the error of
+        Q^dag Y, max_i ||R_i||^2 / max_i ||(CQ)_i||, is <= tol.
+    max_blocks : int
+        Cap on Krylov blocks (``high_band_outer_max_iter``); reaching it
+        unconverged refuses (GATE high_band_outer_cap).
+
+    Returns
+    -------
+    Y : (D, r) the Galerkin solution in span{Q, CQ, ...}.
+    CQ : (D, r)
+    stats : dict -- ``iterations`` (blocks), ``applies``, ``max_rel_res``
+        (largest column residual / ||CQ|| from linearity, R = -Y - CQ - (CW) a),
+        ``form_bound`` (the stopping quantity), ``dims`` (Krylov dimension).
+
+    Notes
+    -----
+    Galerkin orthogonality W^dag R = 0 with Q + Y in span(W) gives
+    Q_i^dag e_j = e_i^dag R_j, and ||e|| <= ||R|| since A >= I: the error of
+    Q^dag Y entry (i, j) is at most ||R_i|| ||R_j||.
     """
     r = int(Q.shape[1])
-    CQ = apply_C(Q)
-    Cq = jnp.conj(Q).T @ CQ
-    Cq = 0.5 * (Cq + jnp.conj(Cq).T)
-    eye = jnp.eye(r, dtype=Cq.dtype)
-    M = -jnp.linalg.solve(eye + Cq, Cq)
-    Y = Q @ M
-    R = -(CQ - Q @ Cq) @ (eye + M)
-    return Y, CQ, dict(iterations=0, applies=r, max_rel_res=0.0, solve="invariant"), R
+    W, CW = Q, apply_C(Q)
+    CQ = CW
+    applies, blocks = r, 1
+    cq_scale = float(jnp.max(jnp.linalg.norm(CQ, axis=0)))
+    last = CW
+    while True:
+        G = jnp.conj(W).T @ CW
+        G = 0.5 * (G + jnp.conj(G).T)
+        a = -jnp.linalg.solve(jnp.eye(G.shape[0], dtype=G.dtype) + G, G[:, :r])
+        Y = W @ a
+        R = -Y - CQ - CW @ a
+        rn = np.asarray(jnp.linalg.norm(R, axis=0))
+        rel = float(rn.max(initial=0.0)) / max(cq_scale, 1e-300)
+        bound = float(rn.max(initial=0.0)) ** 2 / max(cq_scale, 1e-300)
+        if bound <= tol:
+            break
+        Bn = _new_block(W, last)
+        if Bn.shape[1] == 0:
+            break                     # invariant: the Galerkin solution is exact
+        if blocks >= max_blocks:
+            raise ValueError(
+                f"GATE high_band_outer_cap: {label} reached high_band_outer_max_iter "
+                f"= {max_blocks} Krylov blocks with closure bound {bound:.3e} (column "
+                f"residual {rel:.3e}); want <= high_band_tol = {tol:.1e}; fix: raise "
+                "the cap or loosen the tolerance")
+        last = apply_C(Bn)
+        applies += int(Bn.shape[1])
+        blocks += 1
+        W = jnp.concatenate([W, Bn], axis=1)
+        CW = jnp.concatenate([CW, last], axis=1)
+    return Y, CQ, dict(iterations=blocks, applies=applies, max_rel_res=rel,
+                       form_bound=bound, dims=int(W.shape[1]))
 
 
 def _range_basis(F):
@@ -381,57 +367,48 @@ def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
         # sphere size D on small cells).  Directions below _RANGE_RTOL * s_max
         # are dropped (their weight in F^dag dY is below that, relatively).
         Q, SVh = _range_basis(F)
-        n_v = int(np.sum(np.asarray(fq["sqrt_v"]) > 0))
-        if int(Q.shape[1]) >= n_v:
-            # range(Q) = range(v^1/2) contains range(C): the subspace is
-            # invariant, so ONE pass CQ determines C there and the solve is
-            # dense, Y = Q M with (I + Q^dag C Q) M = -Q^dag C Q.  The true
-            # residual R = -Y - CQ - C Y = -L (I + M), with C Y = (CQ) M by
-            # linearity of the (convergence-gated) action and L = CQ - Q Q^dag CQ
-            # the leakage out of the subspace.
-            Y, CQ, st, R = _invariant_correction(apply_C, Q)
-        else:
-            Y, CQ, st = block_cg_correction(apply_C, Q, tol=tol,
-                                            max_iter=int(hb["outer_max_iter"]),
-                                            label=f"W[{role}] q {iq}")
-            # Handoff section 9: the true residual of the correction equation,
-            # R = -Y - C_H (Q + Y), relative to the right-hand side C_H Q (both
-            # on the range basis; F's residual is R S Vh), on _RESIDUAL_COLUMNS
-            # evenly spaced columns (a fresh application each; the full pass
-            # would cost r more field applications).  Same action as the
-            # solve: the action's own error is gated per application.
-            cols = np.unique(np.linspace(0, int(Q.shape[1]) - 1,
-                                         min(int(Q.shape[1]), _RESIDUAL_COLUMNS)).astype(int))
-            R = -Y[:, cols] - CQ[:, cols] - apply_C(Y[:, cols])
-            st["applies"] = st["applies"] + int(cols.size)
-            st["residual_columns"] = int(cols.size)
-        CQ_ref = CQ if st.get("solve") == "invariant" else CQ[:, cols]
-        r_rel = float(jnp.linalg.norm(R) / jnp.maximum(jnp.linalg.norm(CQ_ref), 1e-300))
-        if r_rel > max(tol, 1e-12) * 10.0:
+        Y, CQ, st = galerkin_correction(apply_C, Q, tol=tol,
+                                        max_blocks=int(hb["outer_max_iter"]),
+                                        label=f"W[{role}] q {iq}")
+        # Handoff section 9: the TRUE residual R = -Y - C_H (Q + Y), with a
+        # fresh application on _RESIDUAL_COLUMNS evenly spaced columns (a full
+        # pass would cost r more field applications).  It certifies the
+        # closure through the same bound as the solve: entry errors of
+        # Q^dag Y <= ||R_i|| ||R_j||.
+        cols = np.unique(np.linspace(0, int(Q.shape[1]) - 1,
+                                     min(int(Q.shape[1]), _RESIDUAL_COLUMNS)).astype(int))
+        R = -Y[:, cols] - CQ[:, cols] - apply_C(Y[:, cols])
+        st["applies"] += int(cols.size)
+        rn = np.asarray(jnp.linalg.norm(R, axis=0))
+        cq_scale = float(jnp.max(jnp.linalg.norm(CQ, axis=0)))
+        r_rel = float(rn.max(initial=0.0)) / max(cq_scale, 1e-300)
+        true_bound = float(rn.max(initial=0.0)) ** 2 / max(cq_scale, 1e-300)
+        if true_bound > 10.0 * tol:
             raise ValueError(
-                f"GATE high_band_true_residual: W[{role}] q {iq}: true relative "
-                f"residual {r_rel:.3e} of (I + C_H) dY = -C_H F; want <= 10 x "
-                f"high_band_tol = {10 * tol:.1e}; fix: tighten high_band_tol "
-                "(the inner action) or report the deck")
+                f"GATE high_band_true_residual: W[{role}] q {iq}: re-applied residual "
+                f"of (I + C_H) dY = -C_H F gives closure bound {true_bound:.3e} (column "
+                f"residual {r_rel:.3e}, {cols.size} columns); want <= 10 x "
+                f"high_band_tol = {10 * tol:.1e}; why: the action is not the one "
+                "the Galerkin space was built with (inner accuracy); fix: tighten "
+                "high_band_tol or report the deck")
         X = jnp.conj(SVh).T @ ((jnp.conj(Q).T @ Y) @ SVh)
         X = 0.5 * (X + jnp.conj(X).T)
         corr.append(X)
         dt = time.perf_counter() - t0
         hb["stats"].append(dict(role=role, iq=iq, z=z, iterations=st["iterations"],
-                                solve=st.get("solve", "block_cg"),
-                                rank=int(Q.shape[1]),
-                                applies=st["applies"],
-                                residual_columns=st.get("residual_columns", int(Q.shape[1])),
+                                rank=int(Q.shape[1]), krylov_dim=st["dims"],
+                                applies=st["applies"], residual_columns=int(cols.size),
                                 max_rel_res=st["max_rel_res"], true_rel_res=r_rel,
+                                form_bound=true_bound,
                                 rel_correction=float(
                                     jnp.linalg.norm(X) / jnp.maximum(
                                         jnp.linalg.norm(V_wedge[iq]), 1e-300)),
                                 seconds=dt))
-        how = ("invariant (dense) solve" if st.get("solve") == "invariant"
-               else f"block CG {st['iterations']} it")
         log.info(f"  [high-band] W[{role}] q {iq} (D={F.shape[0]}, m={F.shape[1]}, "
-                 f"rank {Q.shape[1]}): {how}, "
-                 f"{hb['stats'][-1]['applies']} field applies, |R|/|C Q| = {r_rel:.2e}, "
+                 f"rank {Q.shape[1]}): Galerkin {st['iterations']} block(s), Krylov dim "
+                 f"{st['dims']}, {hb['stats'][-1]['applies']} field applies, true "
+                 f"|R|/|C Q| = {r_rel:.2e} ({cols.size} cols), closure bound "
+                 f"{true_bound:.1e}, "
                  f"|F^dag dY|/|V| = {hb['stats'][-1]['rel_correction']:.3e}, "
                  f"{dt:.2f} s")
     face = V_wedge.sharding
