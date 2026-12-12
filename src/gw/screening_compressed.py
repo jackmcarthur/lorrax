@@ -1002,65 +1002,68 @@ def point_forms(ctx, M, R, pts, kern, field_pts, *, mesh=None, tile=None, tile_b
 # ═══════════════════════════════════════════════════════════════════════
 
 @functools.lru_cache(maxsize=None)
-def _backproj_program(mesh, grid, ns, nq, nu_f, nb, vectors):
-    """One point block of (B7) on this rank's k' rows, every term and wedge q.
+def _backproj_program(mesh, grid, kgrid, ns, nk, nq, nu_f, nb, vectors):
+    """One point block of (B7), every term: k' rows -> point columns with every k.
 
-    eta~_s(k')(nu sigma', r sigma) on the box for this rank's k' (from U M_s R_b, or the
-    vector accumulators), and for every wedge q the rank-local part of
-    T_q(nu, r) = sum_{k'} sum_{sigma sigma'} gocc_s(k'-q)(r sigma, nu sigma') eta~_s(k')(nu sigma', r sigma)
-    (gocc from the replicated occupied cells): the k sum is a sum over this rank's k'
-    (direct, wedge q only, no k-grid transform and no collective).  Then, per u and q,
-    the sphere gather and the contraction with the block's field points, added to this
-    rank's partial (D_q, m) sums.
+    k' rows: the sphere vectors eS_s(k') = [Q A_s Q S]_{block} = U (M_s R_b) (or the vector
+    accumulators) of this rank's k'; ONE all_to_all moves them to this rank's slice of the
+    block's points (nu, sigma') with EVERY k' (sphere vectors, N_G per point: N_r/N_G
+    cheaper than moving box arrays).  Then, rank-locally and exactly as on one device:
+    box IFFT, eta~_s(k')(nu sigma', r sigma), gocc_s(k) for every k on the slice, the
+    k-grid FFT correlation T_q(nu, r) = sum_k gocc_s(k) o eta~_s(k+q) on the wedge q, and
+    per u and q the sphere gather and the contraction with the slice's field points,
+    added to this rank's partial (D_q, m) sums.
     """
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
     ax = _ax(mesh)
+    nd = int(mesh.devices.size)
     n = int(np.prod(grid))
     xb = nb * ns
+    xs = xb // nd                                     # this rank's (nu, sigma') columns
+    ns_pts = nb // nd
 
-    def body(acc, E, R, M, b, flat, mask, ph_box, phb, ucon, psi, B, kmq, freq, box_q,
-             sph, Yb):
+    def body(acc, E, R, M, b, flat, mask, ph_box, phb, ucon, psi, B, freq, order, refl,
+             qg, box_q, sph, Yb):
+        me = lax.axis_index(ax)
         Rb = lax.dynamic_slice_in_dim(R, b * xb, xb, 2)                     # (nkl, r, Xb)
-        pb = lax.dynamic_slice_in_dim(phb, b * xb, xb, 1)                   # (nkl, Xb)
-        psib = lax.dynamic_slice_in_dim(psi, b * xb, xb, 2)                 # (nk, nocc, Xb)
-        nkl = int(R.shape[0])
+        c0 = b * xb + me * xs                                               # my columns
+        pb = lax.dynamic_slice_in_dim(phb, c0, xs, 1)                       # (nk, xs)
+        psib = lax.dynamic_slice_in_dim(psi, c0, xs, 2)                     # (nk, nocc, xs)
 
         def term(s, T):
             if vectors:
                 e_s, Rs = E[s], Rb
             else:
                 e_s, Rs = E, jnp.einsum("kab,kbj->kaj", M[s], Rb)
-            eS = jnp.einsum("kasg,kaj->kjsg", e_s, Rs) * mask[:, None, None, :]
+            eS = jnp.einsum("kasg,kaj->kjsg", e_s, Rs)                     # (nkl, Xb, ns, ngk)
+            eS = lax.all_to_all(eS, ax, 1, 0, tiled=True)[:nk]              # (nk, xs, ns, ngk)
+            eS = eS * mask[:, None, None, :]
             er = jax.vmap(lambda c, f: cg.scatter_to_box(c, f, grid))(eS, flat)
-            er = er.reshape(nkl, xb, ns, n) / math.sqrt(n)                  # IFFT_o
+            er = er.reshape(nk, xs, ns, n) / math.sqrt(n)                   # IFFT_o
             et = er * ph_box[:, None, None, :] * jnp.conj(pb)[:, :, None, None]
-            et = jnp.moveaxis(et, 1, 3)                                     # (nkl, ns, N_r, Xb)
-            Bs = B[s].astype(jnp.complex128)
-
-            def one_q(iq, T):                                               # one gocc alive
-                kk = kmq[:, iq]                                             # k = k' - q
-                go = jnp.einsum("kv,kvsr,kvj->ksrj", Bs[kk], ucon[kk], psib[kk])
-                c = jnp.einsum("ksrj,ksrj->rj", go, et)
-                return T.at[freq[s], iq].add(c.reshape(n, nb, ns).sum(axis=2))
-            return lax.fori_loop(0, nq, one_q, T)
-        T = jnp.zeros((nu_f, nq, n, nb), jnp.complex128)
+            et = jnp.moveaxis(et, 1, 3)                                     # (nk, ns, N_r, xs)
+            go = jnp.einsum("kv,kvsr,kvj->ksrj", B[s].astype(jnp.complex128), ucon, psib)
+            corr = cg.kgrid_convolution(et[order], go[refl], kgrid)         # sum_k go[k] et[k+q]
+            c = corr[qg].sum(axis=1)                                        # sigma: (nq, N_r, xs)
+            return T.at[freq[s]].add(c.reshape(nq, n, ns_pts, ns).sum(axis=3))
+        T = jnp.zeros((nu_f, nq, n, ns_pts), jnp.complex128)
         T = lax.fori_loop(0, int(B.shape[0]), term, T)
-        yb = lax.dynamic_slice_in_dim(Yb, b * nb, nb, 1)                    # (nq, nb, m)
+        yb = lax.dynamic_slice_in_dim(Yb, b * nb + me * ns_pts, ns_pts, 1)   # (nq, my points, m)
         outs = []
         for iu in range(nu_f):
             ou = []
             for iq in range(nq):
-                f = jnp.moveaxis(T[iu, iq], 0, 1) * box_q[iq][None, :]      # (nb, N_r)
-                Zq = n * cg.gather_from_box(f.reshape((nb,) + tuple(grid)), sph[iq], grid)
+                f = jnp.moveaxis(T[iu, iq], 0, 1) * box_q[iq][None, :]      # (my points, N_r)
+                Zq = n * cg.gather_from_box(f.reshape((ns_pts,) + tuple(grid)), sph[iq], grid)
                 ou.append(Zq.T @ yb[iq])                                    # (D_max, m)
             outs.append(jnp.stack(ou))
         return acc + jnp.stack(outs)[None]
     K = P(ax)
     return jax.jit(shard_map(body, mesh=mesh, in_specs=(
-        K, P(None, ax) if vectors else K, K, P() if vectors else P(None, ax), P(), K, K, K,
-        K, P(), P(), P(), K, P(), P(), P(), P()), out_specs=K, check_vma=False),
-        donate_argnums=(0,))
+        K, P(None, ax) if vectors else K, K, P() if vectors else P(None, ax), P(), P(), P(),
+        P(), P(), P(), P(), P(), P(), P(), P(), P(), P(), P(), P()), out_specs=K,
+        check_vma=False), donate_argnums=(0,))
 
 
 #: Box bytes per back-projection block (one (nk, ns, ns, N_r) slab per point): the floor
@@ -1094,11 +1097,11 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, mesh=No
     and wedge q the D_q x m array (n_deg/N_k) sum_r e^{-i(q+G).r} sum_nu Yt T_q,
     i.e. -chi_H(iu) Y on the sphere (multiply by v^1/2 for K X), process-local.
 
-    ``eta`` : (N_s, nkp, r, ns, ngk) the vectors Q A_s Q U (one device); or, with ``M``
+    ``eta`` : (N_s, nkp, r, ns, ngk) the vectors Q A_s Q U; or, with ``M``
     (N_s, nkp, r, r) given, the basis U itself (eta_s = U M_s, valid when U spans the
     k' Q space, :func:`spans_q_space`).  ``eta``/``U``, ``R``, ``M`` in the k'-rows
-    layout; each rank works on its own k' (:func:`_backproj_program`) and the
-    (D_q, m) partials are summed over the ranks once.
+    layout; per point block the sphere vectors move to point-column ownership with every
+    k (:func:`_backproj_program`) and the (D_q, m) partials are summed over the ranks once.
     """
     mesh = _run_mesh(mesh)
     nd = int(mesh.devices.size)
@@ -1106,7 +1109,9 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, mesh=No
     nk = int(ctx["nk"])
     grid = tuple(int(g) for g in ctx["grid"])
     n = int(np.prod(grid))
+    kgrid, _, order, refl_order = kgrid_tables(ctx["kvecs"])
     qv = np.asarray(ctx["qvecs"])
+    qg = q_grid_index(qv, kgrid)
     nq = len(qv)
     nxi = len(pts)
     nxp = int(R.shape[2]) // ns
@@ -1114,28 +1119,24 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, mesh=No
     if block is None:
         if block_bytes is None:
             block_bytes = _backproj_block_bytes()
-        block = max(1, min(nxp, int(block_bytes * nd // (16.0 * nkp * ns * ns * n))))
-    nb = int(block)
+        block = max(1, min(nxp, int(block_bytes * nd // (16.0 * nk * ns * ns * n))))
+    nb = -(-int(block) // nd) * nd                     # every rank gets nb / P points
     nblk = -(-nxp // nb)
     ncol = nblk * nb
     kv = np.asarray(ctx["kvecs"])
-    ph_box = np.pad(_box_phase(kv, grid), ((0, nkp - nk), (0, 0)))         # (nkp, N_r)
-    ph1 = np.pad(cg.point_phase(kv, pts, grid), ((0, nkp - nk), (0, ncol - nxi)))
-    phb = np.repeat(ph1, ns, axis=1)                                      # (nkp, X)
+    ph_box = _box_phase(kv, grid)                                         # (nk, N_r)
+    ph1 = np.pad(cg.point_phase(kv, pts, grid), ((0, 0), (0, ncol - nxi)))
+    phb = np.repeat(ph1, ns, axis=1)                                      # (nk, X)
     uc = ctx["arr"]["u_occ_r"]
     nocc = uc.shape[1]
-    ucon = jnp.conj(uc.reshape(nk, nocc, ns, n) * jnp.asarray(_box_phase(kv, grid))[:, None, None, :])
+    ucon = jnp.conj(uc.reshape(nk, nocc, ns, n) * jnp.asarray(ph_box)[:, None, None, :])
     up = uc.reshape(nk, nocc, ns, n)[:, :, :, jnp.asarray(pts)]
     psi = (jnp.moveaxis(_pad_to(up, ncol, 3), 2, 3).reshape(nk, nocc, ncol * ns)
-           * jnp.asarray(phb[:nk])[:, None, :])
+           * jnp.asarray(phb)[:, None, :])
     flat, mask = _sphere_flat(ctx)
-    flat, mask = _pad_to(flat, nkp, 0), _pad_to(mask, nkp, 0)
     B = jnp.asarray(kern["B"])
     freq = jnp.asarray(np.asarray(kern["freq"]), jnp.int32)
     nu_f = int(np.asarray(kern["freq"]).max()) + 1
-    kmq = np.zeros((nkp, nq), np.int64)
-    for iq in range(nq):
-        kmq[:nk, iq] = cg.k_minus_q_tables(kv, qv[iq])[0]
     box_q = np.stack([_box_phase(-qv[iq][None], grid)[0] for iq in range(nq)])   # e^{-iq.r}
     dmax = max(len(f) for f in sphere_flat_q)
     sph = np.stack([np.pad(np.asarray(f), (0, dmax - len(f))) for f in sphere_flat_q])
@@ -1145,15 +1146,17 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, mesh=No
     ax = _ax(mesh)
     if ncol * ns != int(R.shape[2]):
         R = _pad_program(mesh, ncol * ns, 2, (ax,))(R)
-    prog = _backproj_program(mesh, grid, ns, nq, nu_f, nb, vectors)
+    prog = _backproj_program(mesh, grid, kgrid, ns, nk, nq, nu_f, nb, vectors)
     Mg = M if M is not None else _place(np.zeros((1,), np.complex128), mesh)
-    args = (eta, R, Mg, None, _place(flat, mesh, ax), _place(mask, mesh, ax),
-            _place(ph_box, mesh, ax), _place(phb, mesh, ax), _place(ucon, mesh),
-            _place(psi, mesh), _place(B, mesh), _place(kmq, mesh, ax), _place(freq, mesh),
-            _place(box_q, mesh), _place(sph, mesh), _place(Yb, mesh))
+    rep = [_place(x, mesh) for x in (flat, mask, ph_box, phb, ucon, psi, B, freq,
+                                     jnp.asarray(order), jnp.asarray(refl_order),
+                                     jnp.asarray(qg), box_q, sph, Yb)]
     acc = _zeros_rows(mesh, (nu_f, nq, dmax, mmax))
     for ib in range(nblk):
-        acc = prog(acc, args[0], args[1], args[2], _place(np.int32(ib), mesh), *args[4:])
+        acc = prog(acc, eta, R, Mg, _place(np.int32(ib), mesh), *rep)
+    n_s = int(B.shape[0])
+    _comm("eta sphere vectors k' rows -> point columns (B7)",
+          16.0 * n_s * nblk * (nkp // nd) * nb * ns * ns * int(ctx["ngkmax"]), mesh, "all_to_all")
     tot = _rank_sum(acc, mesh, "back-projection rank sum (B7)")
     pref = float(ctx["n_deg"]) / nk
     return [[pref * tot[iu, iq, :len(sphere_flat_q[iq]), :field_pts[iq].shape[1]]
