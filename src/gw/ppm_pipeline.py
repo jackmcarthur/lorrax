@@ -1285,6 +1285,7 @@ def compute_ppm_sigma_pipeline(
                     active_mask=getattr(meta, 'mu_active_mask', None),
                     n_mu_logical=int(meta.n_rmu), full_rows=mode_rows,
                     project=little_group_projector(meta, sym, mesh_xy, mode_rows),
+                    q_wedge=wedge_kw.get("q_wedge"),
                     q_star=wedge_kw.get("q_star"), print_fn=print_fn)
                 if high_band != "off" and on_wedge:
                     hb_V = np.asarray(fit_inputs[2])

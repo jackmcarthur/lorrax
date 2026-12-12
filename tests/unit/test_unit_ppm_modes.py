@@ -317,6 +317,8 @@ def test_projected_samples_give_an_invariant_model_second_order_close():
     D = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
     D = D + D.conj().T
     gaps = []
+    import gw.ppm_modes as M
+    nf, M.MODE_NOISE_FACTOR = M.MODE_NOISE_FACTOR, 0.0     # this test isolates the projection
     for delta in (1e-3, 1e-4):
         A, B = A0 + delta * D * np.linalg.norm(A0), B0 + 0.5 * delta * D * np.linalg.norm(B0)
         fixed = fit_gn_modes(jnp.asarray(-A)[None], jnp.asarray(-B)[None], OMEGA_P,
@@ -334,6 +336,7 @@ def test_projected_samples_give_an_invariant_model_second_order_close():
                     / np.linalg.norm(_model(fixed, 0, 0.7)))
         np.testing.assert_allclose(_model(fixed, 0, z), Wold, rtol=0,
                                    atol=1e-12 * np.abs(Wold).max())   # both samples kept exactly
+    M.MODE_NOISE_FACTOR = nf
     assert 30.0 < gaps[0] / gaps[1] < 300.0, gaps                    # second order in delta
 
 
@@ -364,7 +367,7 @@ def test_noise_floor_cut_makes_weak_noisy_directions_stable():
     Bn = B + 1e-8 * N                                        # noisy probe sample
     info = {}
     lam_r, _, ret, _, n_cut = pencil_modes(A, Bn, V=V, extra=info)
-    assert 1e-9 < info["noise"] < 1e-7 and n_cut == 4, (info, n_cut)
+    assert 1e-9 < info["loewner"] < 1e-7 and n_cut == 4, (info, n_cut)
     lam_raw, _, ret0, _, _ = pencil_modes(A, Bn, V=V, noise_factor=0.0)
     assert np.abs(lam_raw[ret0]).max() > 1.5                 # the bare cut keeps noise modes
     eps, occ, c = _states(n, rng)
@@ -383,3 +386,46 @@ def test_noise_floor_cut_makes_weak_noisy_directions_stable():
         moved[nf] = max(abs(sigma_modes(f1, 0, E, eps, occ, c) - sigma_modes(f0, 0, E, eps, occ, c))
                         / abs(sigma_modes(f0, 0, E, eps, occ, c)) for E in (-0.6, 0.9))
     assert moved[100.0] < 1e-7, moved
+
+
+def test_static_remainder_reproduces_wc0_and_measured_error_sets_the_cut():
+    """Eq. (M4): poles at z = 0 plus the static remainder give W_c(0) EXACTLY on the whole block,
+    whatever is cut; the cut rises with the samples' measured non-invariant part ((I - P) S in
+    the Coulomb frame, x100), and with a negligible error nothing physical is cut.
+
+    Fails if: the remainder dropped the cut subspace (or the dropped soft / lambda<0 modes),
+    had the wrong sign (W_c^cut(0) = -(A - sum u u^dag)), or the cut ignored the measured
+    asymmetry (cut count unchanged when the samples carry a 1e-4 non-invariant part).
+    """
+    rng = np.random.default_rng(41)
+    n = 8
+    G = np.zeros((n, n), complex)
+    for i in range(0, n, 2):
+        ph = np.exp(2j * np.pi * rng.uniform())
+        G[i, i + 1], G[i + 1, i] = ph, np.conj(ph)
+    P_np = lambda F: 0.5 * (F + G.conj().T @ F @ G)
+    project = lambda F: jnp.asarray(np.stack([P_np(np.asarray(f)) for f in np.asarray(F)]))
+    V = P_np(_coulomb(n, rng))
+    w, Pv = np.linalg.eigh(V)
+    Vh = (Pv * np.sqrt(w)) @ Pv.conj().T
+    Q, _ = np.linalg.qr(rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)))
+    Q = np.linalg.qr(P_np(Q @ np.diag(rng.uniform(1, 2, n)) @ Q.conj().T))[0]
+    sig = np.r_[1e-7, 3e-6, rng.uniform(0.05, 0.9, n - 2)]
+    lam = rng.uniform(0.1, 0.9, n)
+    A0 = P_np(Vh @ (Q * sig) @ Q.conj().T @ Vh)
+    B0 = P_np(Vh @ (Q * (sig * lam)) @ Q.conj().T @ Vh)
+    D = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    D = D + D.conj().T
+    D = D - P_np(D)                                          # purely non-invariant
+    counts = []
+    for eps in (1e-14, 1e-4):
+        A = A0 + eps * np.linalg.norm(A0, 2) * D / np.linalg.norm(D, 2)
+        B = B0 + eps * np.linalg.norm(B0, 2) * D / np.linalg.norm(D, 2)
+        fit = fit_gn_modes(jnp.asarray(-A)[None], jnp.asarray(-B)[None], OMEGA_P,
+                           metric_q=jnp.asarray(V)[None], project=project)
+        counts.append(fit.census["counts"]["cut"])
+        Wc0_fit = _model(fit, 0, 0.0) + fit.wc0_cut[0]
+        np.testing.assert_allclose(Wc0_fit, -P_np(A), rtol=0, atol=1e-12 * np.abs(A).max())
+        assert fit.census["per_q"][0]["asym"] < 2 * eps * np.linalg.norm(A0, 2) + 1e-15
+    assert counts[0] == 0 and counts[1] >= 1, counts
+
