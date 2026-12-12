@@ -68,35 +68,55 @@ def _decks():
     return out
 
 
-def _dense_system(deck):
-    """H per full-BZ k from ``build_head_context``, then its complete eigenbasis."""
+def _operators(deck, nband):
+    """Test stub: LORRAX's DFT H per full-BZ k, V_scf from the WFN's own density.
+
+    (Production builds the context from a QE .save, ``gw.high_band_response.
+    build_high_band_context``; these decks carry a WFN and UPFs only, and the
+    identity under test holds for any one H.)
+    """
     from wfn_loader import WfnLoader
-    from gw.high_band_head import build_head_context
-    from psp.dft_operators import dense_matrix_k
+    from common import Meta
+    from psp.dft_operators import compute_ngkmax, setup_H_k_from_kvec
+    from psp.pseudos import load_pseudopotentials
+    from psp.scf_potential import build_dft_potentials, build_rho_val_from_wfn
 
     wfn = WfnLoader(str(deck["path"] / deck.get("wfn", "WFN.h5")))
-    nk = int(wfn.symmetry().nk_tot)
-    ctx, vnl = build_head_context(wfn, pseudo_dir=str(deck["path"]),
-                                  n_retained=deck["n_R"], k_rows=range(nk),
-                                  n_occ=deck["n_occ"])
-    arr = ctx["arr"]
-    ns = int(arr["psi_L"].shape[2])
-    ngk = int(arr["T"].shape[1])
+    sym = wfn.symmetry()
+    n_occ = deck["n_occ"]
+    meta = Meta.from_system(wfn, sym, nval=n_occ, ncond=nband - n_occ, nband=nband,
+                            n_rmu=0, bispinor=False)
+    rho = build_rho_val_from_wfn(wfn, sym, meta, n_occ, verbose=False)
+    V, V_loc, vnl = build_dft_potentials(wfn, load_pseudopotentials(str(deck["path"])),
+                                         rho, truncation_2d=False, verbose=False)
+    kv = np.asarray(wfn.kvecs(k="full_bz"), dtype=np.float64)
+    ngk = int(compute_ngkmax(kv, np.asarray(wfn.bdot), float(wfn.ecutwfc),
+                             tuple(wfn.fft_grid)))
+    H = [setup_H_k_from_kvec(k, V, vnl, wfn, meta, V_loc_r=V_loc, ngkmax=ngk) for k in kv]
+    return wfn, sym, meta, kv, H, vnl
+
+
+def _dense_system(deck):
+    """Complete eigenbasis of every H_k, and agent K's context on its lowest n_R."""
+    from gw import high_band_response as hbr
+    from psp.dft_operators import dense_matrix_k
+
+    wfn, _, _, kv, H_list, vnl = _operators(deck, deck["n_R"])
+    ns = int(wfn.nspinor)
     lam, W = [], []
-    for k in range(nk):
-        H, _ = dense_matrix_k(arr["T"][k], arr["V_scf"], arr["Gx"][k], arr["Gy"][k],
-                              arr["Gz"][k], arr["Z"][k], arr["vnl_E"], arr["mask"][k],
-                              nspinor=ns)
+    for Hk in H_list:
+        H, _ = dense_matrix_k(Hk.T_diag, Hk.V_scf, Hk.Gx, Hk.Gy, Hk.Gz, Hk.vnl_Z,
+                              Hk.vnl_E, Hk.mask, nspinor=ns)
         H = np.asarray(H)
         assert np.abs(H - H.conj().T).max() < 1e-10 * np.abs(H).max()
         e, v = np.linalg.eigh(0.5 * (H + H.conj().T))
         lam.append(e)
-        W.append(v.T.reshape(-1, ns, ngk))            # (N, ns, nG), spinor-major rows
+        W.append(v.T.reshape(-1, ns, int(Hk.mask.shape[0])))   # (N, ns, nG), spinor-major
     lam, W = np.stack(lam), np.stack(W)
-    n_R, n_occ = deck["n_R"], deck["n_occ"]
-    arr["psi_L"] = jnp.asarray(W[:, :n_R])
-    arr["e_L"] = jnp.asarray(lam[:, :n_R])
-    ctx["n_occ"] = n_occ
+    n_R = deck["n_R"]
+    ctx = hbr.assemble_high_band_context(
+        H_list, kv, W[:, :n_R], lam[:, :n_R], n_occ=deck["n_occ"], crystal=wfn,
+        qvecs=np.zeros((1, 3)), e_next=lam[:, n_R], vnl_setup=vnl)
     return wfn, ctx, vnl, lam, W
 
 
@@ -263,30 +283,39 @@ def test_high_band_head_and_wings_complete_the_window(deck):
 def test_si_kp_source_is_the_dipole_velocity():
     """B⁻¹·(∂H/∂k_crys) equals dipole.h5's i[H, r] on the Si deck (gauge-invariant).
 
+    Uses the WFN's own states (not this test's eigenbasis), so it also checks
+    that the WFN is an eigenbasis of the operator the head differentiates.
     Fails if the source dropped ∂V_NL/∂k, or the crystal→Cartesian frame were
     B^T instead of B⁻¹: both change Σ_{v,c} conj(v_a) v_b at the 1e-2 level.
     """
     if not (_SI / "dipole.h5").exists():
         pytest.skip("LORRAX_SI_HEAD_DECK absent")
     import h5py
-    from wfn_loader import WfnLoader
-    from gw.high_band_head import build_head_context, kp_source
+    from common.wfn_transforms import load_kpoint_fftbox
+    from gw.high_band_head import kp_source
+    from psp.dft_operators import apply_H_k_from_G
 
-    wfn = WfnLoader(str(_SI / "WFN.h5"))
     with h5py.File(_SI / "dipole.h5", "r") as fh:
         dip = fh["dipole_cart"][()]
     nb = int(dip.shape[-1])
-    rows = [0, 1, 7, 20]
-    ctx, vnl = build_head_context(wfn, pseudo_dir=str(_SI), n_retained=nb, k_rows=rows)
-    assert ctx["diagnostics"]["eigen_residual_max"] < 1e-5
-    arr, n_occ = ctx["arr"], int(ctx["n_occ"])
+    n_occ = 4
+    wfn, sym, meta, kv, H_list, vnl = _operators(dict(path=_SI, n_occ=n_occ), nb)
+    nx, ny, nz = (int(v) for v in wfn.fft_grid)
     Binv = np.linalg.inv(float(wfn.blat) * np.asarray(wfn.bvec))
-    for j, k in enumerate(rows):
-        G = jnp.stack([arr["Gx"][j], arr["Gy"][j], arr["Gz"][j]], axis=-1)
-        psi = np.asarray(arr["psi_L"][j])
-        dHu = np.asarray(kp_source(ctx["kvecs"][j], G, arr["mask"][j], psi[:n_occ],
+    for k in [0, 1, 7, 20]:
+        Hk = H_list[k]
+        box = np.asarray(load_kpoint_fftbox(wfn, sym, meta, k, nb))
+        psi = box[..., np.asarray(Hk.Gx) % nx, np.asarray(Hk.Gy) % ny,
+                  np.asarray(Hk.Gz) % nz] * np.asarray(Hk.mask)
+        e = np.asarray(wfn.energies[0])[np.asarray(sym.irr_idx_k)[k], :nb]
+        r = np.asarray(apply_H_k_from_G(jnp.asarray(psi), Hk.T_diag, Hk.V_scf, Hk.Gx,
+                                        Hk.Gy, Hk.Gz, Hk.vnl_Z, Hk.vnl_E, Hk.mask))
+        assert np.max(np.linalg.norm((r - e[:, None, None] * psi).reshape(nb, -1),
+                                     axis=1)) < 1e-5
+        G = jnp.stack([Hk.Gx, Hk.Gy, Hk.Gz], axis=-1)
+        dHu = np.asarray(kp_source(kv[k], G, Hk.mask, psi[:n_occ],
                                    bdot=np.asarray(wfn.bdot), vnl_setup=vnl,
-                                   vnl_E=arr["vnl_E"]))
+                                   vnl_E=Hk.vnl_E))
         v = np.einsum("ai,csg,ivsg->acv", Binv, psi.conj(), dHu)[:, n_occ:nb]
         ref = dip[:, k, n_occ:nb, :n_occ]
         P = lambda x: np.einsum("acv,bcv->ab", np.conj(x), x)

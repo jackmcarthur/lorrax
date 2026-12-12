@@ -306,3 +306,79 @@ def test_refuses_out_of_scope_decks(si):
     with pytest.raises(ValueError, match="metals"):
         hbr.assemble_high_band_context(H_list, si["kv"], psi, e_metal, n_occ=N_OCC,
                                        crystal=si["cr"], vnl_setup=si["vnl"])
+
+
+def test_chebyshev_moments_high_match_excluded_band_sum(si):
+    """Q-projected Gram moments of the lifted H, contracted with exponential and paired-resolvent
+    coefficients, = Σ_{h∉L} S^†|h⟩ f(ε_h) ⟨h|S| per k (complete basis), rel < 1e-10.
+
+    The Σ_H primitive in the LORRAX H (THEORY_ADDENDUM §5 E5).  Fails if: Q is not
+    applied to the sources (retained states leak in at λ* = a_k), the per-k interval
+    is not broadcast over the k stack, the lifted H moves an excluded state, or the
+    doubling identity is fed a non-Hermitian apply."""
+    from solvers.high_band_resolvent import (exponential_chebyshev_coefficients,
+                                             paired_resolvent_chebyshev_coefficients)
+    ctx, hbr = si["ctx"], si["hbr"]
+    nk, ngk = ctx["nk"], ctx["ngkmax"]
+    rng = np.random.default_rng(11)
+    S = (rng.normal(size=(nk, 3, 1, ngk)) + 1j * rng.normal(size=(nk, 3, 1, ngk)))
+    S = S * np.asarray(ctx["arr"]["mask"])[:, None, None, :]
+    a, b = np.asarray(ctx["arr"]["a"]), np.asarray(ctx["arr"]["b"])
+    e0 = np.asarray(ctx["arr"]["e_occ"])[:, -1]
+    rows, fns = [], []
+    for tau in (0.4, 2.0):
+        cs = [exponential_chebyshev_coefficients(a[k], b[k], tau, a[k], rtol=1e-13)[0]
+              for k in range(nk)]
+        rows.append(cs)
+        fns.append(lambda lam, k, tau=tau: np.exp(-tau * (lam - a[k])))
+    cz, _ = paired_resolvent_chebyshev_coefficients(a, b, e0, 2.0j, rtol=1e-12)
+    rows.append(list(cz))
+    fns.append(lambda lam, k: 1 / (lam - e0[k] - 2j) + 1 / (lam - e0[k] + 2j))
+    p1 = max(len(c) for r in rows for c in r)
+    coef = np.stack([np.stack([np.pad(c, (0, p1 - len(c))) for c in r]) for r in rows])
+    G = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True))
+    worst = 0.0
+    for k in range(nk):
+        Ch = si["C"][k][si["nL"]:].reshape(-1, ngk)            # excluded, (h, ngk), ns = 1
+        lam = si["E"][k][si["nL"]:]
+        W = Ch.conj() @ S[k].reshape(3, ngk).T                  # ⟨h|s⟩ (h, src)
+        for j, f in enumerate(fns):
+            ref = W.conj().T @ (f(lam, k)[:, None] * W)
+            worst = max(worst, np.max(np.abs(G[j, k] - ref)) / np.max(np.abs(ref)))
+    print(f"V1 moments (lifted H, Q S): rel err {worst:.1e}, degree {p1 - 1}, "
+          f"H-applications {p1 // 2}")
+    assert worst < 1e-10
+
+
+def test_field_blocks_are_exact_and_memory_bounded(si):
+    """Fixed-shape field blocks (zero-padded tail) give the unblocked action; a memory budget
+    picks the block from XLA's compiled footprint and one compile serves every q.
+
+    Fails if: the padded tail columns leak into the result or the info, block
+    boundaries reorder columns, the plan ignores the budget (footprint > budget), or
+    a second q recompiles the kernel."""
+    ctx, hbr = si["ctx"], si["hbr"]
+    phi, nq = _fields(si, 1, r=5, seed=21)
+    ref = np.asarray(hbr.apply_chi_high(ctx, 1, 2j, phi, backend="cg", tol=1e-10))
+    blk, info = hbr.apply_chi_high(ctx, 1, 2j, phi, backend="cg", tol=1e-10, field_block=2,
+                                   return_info=True)
+    assert info["field_block"] == 2 and len(info["solver"]) == 3
+    assert info["solver"][-1]["iterations"].shape[-1] == 1
+    err = _rel(np.asarray(blk), ref)
+    one = hbr.apply_chi_high(ctx, 1, 2j, phi[:, :1], backend="cg", tol=1e-10, field_block=4,
+                             return_info=True)[1]
+    need4 = one["kernel_bytes"]
+    budget = 0.6 * need4                       # forces a block below 4
+    rb, ib = hbr.apply_chi_high(ctx, 1, 2j, phi, backend="cg", tol=1e-10,
+                                memory_budget=budget, return_info=True)
+    n_exec = len(ctx["_chi_exec"])
+    rq0 = hbr.apply_chi_high(ctx, 0, 2j, phi, backend="cg", tol=1e-10,
+                             memory_budget=budget, return_info=True)[1]
+    print(f"V1 field blocks: exact {err:.1e}; budget {budget / 2**20:.0f} MiB -> block "
+          f"{ib['field_block']} ({ib['kernel_bytes'] / 2**20:.0f} MiB); executables after "
+          f"a second q {n_exec} -> {len(ctx['_chi_exec'])}")
+    assert err < 1e-13
+    assert ib["kernel_bytes"] <= budget and ib["field_block"] < 4
+    assert _rel(np.asarray(rb), ref) < 1e-13
+    assert rq0["field_block"] == ib["field_block"]
+    assert len(ctx["_chi_exec"]) == n_exec            # q = 0 reuses q = 1's kernel

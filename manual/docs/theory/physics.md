@@ -200,6 +200,7 @@ Each fact has one home page. The table follows the workflow.
 | $\bq\to0$ head | G10 | [the q → 0 head](q0-head.md) |
 | Fractional occupations | G14 | [metals](metals.md) |
 | Band tail of $\Sigma^c$ | G16 | [band extrapolation](band-extrapolation.md) |
+| $\chi$ and $\Sigma^c$ over every empty band, without empty bands | — | [empty-band-free GW](empty-band-free-gw.md) |
 | One-shot and QSGW Hamiltonian | G11, G12 | [quasiparticle self-consistency](qsgw.md) |
 | QP velocity in QSGW | — | [velocity operator](velocity-operator.md) |
 | Space-group action on ψ, ζ, $V$, $W$ | — | [symmetry](symmetry.md) |
