@@ -308,14 +308,14 @@ def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch):
     C_L = Z^+ chi_L Z^+dag, the model's own low coefficient, on a Z of m = 8
     non-orthogonal columns.  Backend: the production one
     (screening_high_band = sternheimer -> K's "cg", inner tol 1e-10).  q = 0 (body: v(G=0) = 0 passes through),
-    q = (1/3,0,0) and a wrapping q.  The production block CG, bare_operand
+    q = (1/3,0,0) and a wrapping q.  The production Galerkin closure, bare_operand
     and solve_w run on K's action with the zeta-sphere rows in a SHUFFLED
     order (the Miller-index map is exercised).
 
     What would make this fail: any convention mismatch between K's chi_H
     and the G-space chi of Z C_L Z^dag (factor n_deg/N_k, Omega, sign, the
     conj side of M), the sphere map, a missing v^1/2, the TRS pairing at
-    i w_p, an unconverged block CG, or a closure that ignores B_H.  The
+    i w_p, an unconverged closure, or a Dyson solve that ignores B_H.  The
     finite-band W (B_H replaced by V) differs from the reference by O(1e-1)
     here, so the comparison resolves the completion.
     """
@@ -386,7 +386,7 @@ def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch):
             err, fin, allb = _rel(W_new[iq], W_ref), _rel(W_fin[iq], W_ref), _rel(W_all, W_ref)
             st = hb["stats"][iq]
             print(f"V2 Si {backend} q={qv[iq]} z={z}: |W-W_ref|/|W_ref| = {err:.2e}; finite-band "
-                  f"{fin:.2e}; all-band SOS vs model {allb:.2e}; block CG {st['iterations']} it, "
+                  f"{fin:.2e}; all-band SOS vs model {allb:.2e}; Galerkin {st['iterations']} blocks, "
                   f"true res {st['true_rel_res']:.1e}, {st['seconds']:.1f} s")
             assert err < gate, (iq, z, err)
             assert fin > 1e-3

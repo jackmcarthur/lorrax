@@ -189,29 +189,43 @@ def head_tensor_k(d, xs, index):
     return -0.5 * (ov[idx[:, 0]] + ov[idx[:, 1]])
 
 
-def centroid_phase(G_int, mask, centroid_idx, active, fft_grid):
-    """Ortho inverse-transform rows at the centroids: ``E[μ, G] = e^{2πi G·r_μ/N}/√N_r``.
+def centroid_phase(G_int, mask, centroid_idx, active, fft_grid, lattice=None):
+    """Ortho inverse-transform rows at the centroids: ``E[μ, G] = e^{2πi G·r_μ/M}/√N_r``.
+
+    The centroid ``μ`` sits at ``centroid_idx[μ] / M`` (crystal) on its table's
+    lattice ``M`` (``meta.mu_basis.lattice``), which is the FFT grid only for
+    box-cell tables: k-means/Coulomb-refined tables live on a finer invariant
+    lattice.  The phase is ``common.gvec_fft_box.lattice_phase_tile`` (exact
+    integer residues), the kernel the run's own face loader
+    (``psi_G_store._gslot_face_kernel``) samples ψ with, at the same
+    ``1/√N_r`` normalisation (``N_r`` = FFT-grid points).
 
     Parameters
     ----------
     G_int : (nG, 3) int — signed Miller indices of the H order.
     mask : (nG,) bool.
-    centroid_idx : (n_mu, 3) int — FFT-grid coordinates in the packed order
-        (``meta.mu_basis.packed_indices``).
+    centroid_idx : (n_mu, 3) int — rows on ``lattice`` in the packed order
+        (``meta.mu_basis.packed_indices``), in ``[0, M_a)``.
     active : (n_mu,) bool — live slots (``mu_basis.active_mask``); pads give 0.
-    fft_grid : (3,) int.
+    fft_grid : (3,) int — the FFT box (normalisation).
+    lattice : (3,) int or None — the centroid lattice ``M``; None = ``fft_grid``.
 
     Returns
     -------
-    (n_mu, nG) complex128 — ``u(r_μ) = Σ_G E[μ,G] u_G``, the same samples as
-    ``gflat_to_rmu(norm='ortho')`` without the Bloch phase.  An
-    ``N_μ × N_G`` intermediate (THEORY_ADDENDUM §0(c)).
+    (n_mu, nG) complex128 — ``u(r_μ) = Σ_G E[μ,G] u_G``: the run's centroid
+    samples without the Bloch phase ``e^{2πi k·r_μ}`` (which cancels in every
+    same-k product).  An ``N_μ × N_G`` intermediate (THEORY_ADDENDUM §0(c)).
     """
-    grid = jnp.asarray(fft_grid, dtype=jnp.float64)
-    r = jnp.asarray(centroid_idx, dtype=jnp.float64) / grid[None, :]
-    phase = 2.0 * jnp.pi * (r @ jnp.asarray(G_int, dtype=jnp.float64).T)
-    E = jnp.exp(1j * phase) / jnp.sqrt(jnp.prod(grid))
-    return E * (jnp.asarray(mask)[None, :] & jnp.asarray(active)[:, None])
+    from common.gvec_fft_box import lattice_phase_tile, refuse_residue_overflow
+
+    lat = tuple(int(v) for v in np.asarray(fft_grid if lattice is None else lattice).reshape(3))
+    refuse_residue_overflow(tuple(int(v) for v in np.asarray(fft_grid).reshape(3)), lat,
+                            "high_band_head.centroid_phase")
+    E = lattice_phase_tile(jnp.asarray(G_int, dtype=jnp.int32), jnp.asarray(mask),
+                           jnp.asarray(centroid_idx, dtype=jnp.int32),
+                           jnp.asarray(lat, dtype=jnp.int32))           # (nG, n_mu)
+    n_r = float(np.prod(np.asarray(fft_grid, dtype=np.float64)))
+    return E.T * (jnp.asarray(active)[:, None] / np.sqrt(n_r))
 
 
 def wing_tensors_k(E, u_occ, xs, index):
@@ -334,8 +348,8 @@ def high_band_head_complement(ctx, nodes, *, vnl_setup, crystal, nspin, nspinor,
     solver : ``solve(ik, X, eps_cols, shifts) -> (n_shift, *X.shape)`` —
         :func:`krylov_resolvent` or a test backend.
     k_rows : iterable of int — the rows of ``ctx`` this call sums (default all).
-    centroids : None, or ``(centroid_idx (n_mu, 3), active (n_mu,))`` to also
-        return the wings.
+    centroids : None, or ``(centroid_idx (n_mu, 3), active (n_mu,)[, lattice (3,)])``
+        to also return the wings (lattice default: the FFT grid).
 
     Returns
     -------
@@ -357,7 +371,8 @@ def high_band_head_complement(ctx, nodes, *, vnl_setup, crystal, nspin, nspinor,
     M_sum = np.zeros((nodes.size, 3, 3), np.complex128)
     Y_sum = Z_sum = None
     if centroids is not None:
-        c_idx, c_act = centroids
+        c_idx, c_act = centroids[:2]
+        c_lat = centroids[2] if len(centroids) > 2 else None
         n_mu = int(np.shape(c_idx)[0])
         Y_sum = np.zeros((nodes.size, 3, n_mu), np.complex128)
         Z_sum = np.zeros((nodes.size, n_mu, 3), np.complex128)
@@ -375,7 +390,7 @@ def high_band_head_complement(ctx, nodes, *, vnl_setup, crystal, nspin, nspinor,
         xs = solver(ik, d, eps_cols, shifts)
         M_sum += np.asarray(head_tensor_k(d, xs, index))
         if centroids is not None:
-            E = centroid_phase(G_int, arr["mask"][ik], c_idx, c_act, ctx["grid"])
+            E = centroid_phase(G_int, arr["mask"][ik], c_idx, c_act, ctx["grid"], c_lat)
             Yk, Zk = wing_tensors_k(E, u_occ, xs, index)
             Y_sum += np.asarray(Yk)
             Z_sum += np.asarray(Zk)
@@ -407,9 +422,8 @@ def head_context(wfn, meta, config, *, n_retained, save_dir, pseudo_dir=None, n_
     Returns
     -------
     ctx : dict — K's layout (``ctx["arr"]``, ``kvecs``, ``n_occ``, ``nk``, ...).
-    vnl_setup : ``psp.vnl_ops.VNLSetup`` — ``ctx["vnl_setup"]`` when K's context
-        carries it; until then (INTERIM, orchestrator 2026-12-11) rebuilt from
-        the same .save and UPFs by the call ``build_dft_potentials`` makes.
+    vnl_setup : ``psp.vnl_ops.VNLSetup`` — ``ctx["vnl_setup"]``, the setup the
+        context's H was built with.
     """
     from gw import high_band_response as hbr
 
@@ -424,15 +438,7 @@ def head_context(wfn, meta, config, *, n_retained, save_dir, pseudo_dir=None, n_
             f"{n_ctx} bands; want the chi window's {n_retained}; why: pairs (v, c) "
             "with c between the two edges would be in neither S_direct nor the "
             "complement; fix: move number_bands_chi to a multiplet edge")
-    vnl_setup = ctx.get("vnl_setup")
-    if vnl_setup is None:
-        from file_io import CrystalData
-        from psp.pseudos import load_pseudopotentials
-        from psp.vnl_ops import build_vnl_setup
-        cr = CrystalData.from_qe_save(save_dir)
-        vnl_setup = build_vnl_setup(
-            cr, pseudos=load_pseudopotentials(pseudo_dir or save_dir),
-            nspinor=int(cr.nspinor), q_max=float(np.sqrt(float(cr.ecutwfc))) * 1.01)
+    vnl_setup = ctx["vnl_setup"]
     return ctx, vnl_setup
 
 
@@ -490,7 +496,8 @@ def _centroid_check(wfns, ctx, centroids, n_occ):
     mine = []
     for j in rows:
         G_int = jnp.stack([arr["Gx"][j], arr["Gy"][j], arr["Gz"][j]], axis=-1)
-        E = centroid_phase(G_int, arr["mask"][j], *centroids, ctx["grid"])
+        E = centroid_phase(G_int, arr["mask"][j], centroids[0], centroids[1], ctx["grid"],
+                           centroids[2] if len(centroids) > 2 else None)
         ur = jnp.einsum("mg,vsg->vsm", E, arr["psi_L"][j][:n_occ])
         mine.append(np.asarray(jnp.sum(jnp.abs(ur) ** 2, axis=(0, 1))))
     occ = (jnp.arange(shape[1]) < n_occ)[None, :, None, None]
@@ -545,7 +552,8 @@ def add_high_band_head_complement(S, Y_x, Z_y, nodes, *, wfns, wfn, meta, config
                          "packed centroid basis (meta.mu_basis); the wing complement "
                          "needs the centroid order of W_body(Gamma)")
     centroids = (np.asarray(mu_basis.packed_indices, dtype=np.int32),
-                 np.asarray(mu_basis.active_mask, dtype=bool))
+                 np.asarray(mu_basis.active_mask, dtype=bool),
+                 tuple(int(v) for v in mu_basis.lattice))
     if int(Y_x.shape[-1]) != int(centroids[0].shape[0]):
         raise ValueError(_REFUSE + f"wing carrier {tuple(Y_x.shape)} does not match "
                          f"the packed centroid table ({centroids[0].shape[0]})")
