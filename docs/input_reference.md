@@ -240,6 +240,7 @@ with `head_correction`, and a deck that names the key refuses at parse.
 | `write_wfn_h5` | bool | `true` | Writes `WFN_qp.h5` at the end of the run (ψ rotated by the final U, QP energies). `qp_wfn_rotations.h5` is written regardless. |
 | `write_qsgw_datasets` | bool | `false` | Adds `sigma_xc_qsgw_kij_ev`, `qp_omega0_ev` (only under `sigma_omega_grid_debug = true`; on shell it is omitted by name) and (only under `compute_mode = cohsex`) `qp_static_cohsex_ev` to `sigma_mnk.h5` on its own k set. The cost is one (nk, nb, nb) eigh. |
 | `write_poles` | bool | `false` | `compute_mode = tangential` only: exports `tmp/mpa/<map>_poles.h5` with `b[q, μ, spin, j]`, Λ = Ω² (`poles2_ry2[q, j]`) and the active columns `K[q]`, where W_c(z) = b(z² − Λ)⁻¹b†. It is complete for a static-W consumer: W(0) = v − bΛ⁻¹b†. Existing outputs are immutable. |
+| `screening_host_staging` | str | `auto` | Debug / parity testing: `auto` lets the memory planner choose the resident or the host-staged 1-q screening route (`gw.screening.screening_host_staging_plan_for_run`); `force` takes the host-staged route on any device; `resident` the resident one. Everything else about the run is unchanged. |
 | `write_w` | bool | `false` | Debug, `compute_mode = tangential` only: writes the full W_c sample bank to `tmp/mpa/<map>_w.h5`, about 16× the pole export. BSE does not need it; use `write_poles`. |
 
 ## BSE and band interpolation
