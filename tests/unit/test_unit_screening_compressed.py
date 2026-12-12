@@ -154,10 +154,10 @@ def test_kgrid_convolution_fit_equals_the_per_pair_fit(si):
     ctx = si["ctx"]
     grid = ctx["grid"]
     fields = _fields(si)
-    cells = [sc.field_cells(jnp.asarray(f["sqrt_v"])[:, None] * f["F"],
-                            sc._flat_unique(f["gvecs"], grid), grid) for f in fields]
-    pts = sc.select_points(ctx, cells, 40)
-    U, R, _ = sc.build_sources(ctx, cells, pts, slab_bytes=2e6)        # several slabs
+    fset = sc.field_set([jnp.asarray(f["sqrt_v"])[:, None] * f["F"] for f in fields], fields, grid)
+    cells = [sc.field_cells(f["Y"], f["flat"], grid) for f in fset]
+    pts = sc.select_points(ctx, fset, 40)
+    U, R, _ = sc.build_sources(ctx, fset, pts, slab_bytes=2e6)        # several slabs
     S_new = jnp.einsum("kasg,kax->kxsg", U, R)
     uc = sc._occ_cells(ctx)
     flat, mask = sc._sphere_flat(ctx)
@@ -192,11 +192,11 @@ def test_kprime_blocks_reduce_to_the_whole(si):
     flat_q = [sc._flat_unique(f["gvecs"], grid) for f in fields]
     Q = [_range_basis(f["F"])[0] for f in fields]
     y = [jnp.asarray(f["sqrt_v"])[:, None] * q for f, q in zip(fields, Q)]
-    cells = [sc.field_cells(yy, fl, grid) for yy, fl in zip(y, flat_q)]
-    pts = sc.select_points(ctx, cells, 40)
+    fset = sc.field_set(y, fields, grid)
+    pts = sc.select_points(ctx, fset, 40)
     fp = [sc.field_points(yy, fl, grid, ctx["qvecs"][iq], pts) for iq, (yy, fl) in
           enumerate(zip(y, flat_q))]
-    U, R, rk = sc.build_sources(ctx, cells, pts)
+    U, R, rk = sc.build_sources(ctx, fset, pts)
     spans = sc.spans_q_space(ctx, rk)
     kw = dict(n_u=2, tile=7, chunk=5, spans=spans)
 

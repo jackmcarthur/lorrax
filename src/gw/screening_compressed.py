@@ -241,6 +241,21 @@ def field_points(Y, flat_q, grid, q, pts):
     return ph[:, None] * c[:, jnp.asarray(pts)].T
 
 
+def field_set(ys, fields, grid):
+    """Per wedge q the fields Y (D_q, m_q) on the density sphere with its Miller rows and
+    flat box indices: what the sketch (cells by FFT, one q at a time) and the fit (cells
+    on a slab of box rows by a DFT GEMM, :func:`_cells_rows`) read instead of holding
+    every q's cells (N_q m N_r) at once."""
+    return [dict(Y=jnp.asarray(y), G=jnp.asarray(np.asarray(f["gvecs"]), jnp.float64),
+                 flat=_flat_unique(f["gvecs"], grid)) for y, f in zip(ys, fields)]
+
+
+def _cells_rows(Y, G, rfrac):
+    """``c_b(r) = sum_G Y(G, b) e^{iG.r}`` on the box rows ``rfrac (n, 3)`` (crystal):
+    ``(m, n)``, a DFT GEMM (same values as :func:`field_cells` up to roundoff)."""
+    return (jnp.exp(2j * jnp.pi * (rfrac @ G.T)) @ Y).T
+
+
 # ═══════════════════════════════════════════════════════════════════════
 #  Layout: k'-owner streaming, reduce-only (campaign lane L3)
 # ═══════════════════════════════════════════════════════════════════════
@@ -347,13 +362,14 @@ def _occ_cells(ctx):
     return jnp.moveaxis(u.reshape(nk, nocc * ns, -1), 1, 2)
 
 
-def select_points(ctx, cells, n_xi, *, seed=11, oversample=32, mesh=None):
+def select_points(ctx, fset, n_xi, *, seed=11, oversample=32, mesh=None):
     """(C1) points from a Khatri-Rao sketch of the products, summed over wedge q.
 
     Column j of the sketch is sum_q (sum_{k v sigma} g e^{iG0 r} u_vk sigma)(r)
     (sum_b h c_qb)(r) with independent Gaussians g, h: a random combination of
     every product of the wedge, at O(N_r (N_k N_v + m) n_sketch) per q.
-    ``cells`` : list over wedge q of ``(m_q, N_r)`` field cells.
+    ``fset`` : list over wedge q of :func:`field_set` entries; the cells
+    c_qb(r) (m_q x N_r) of one q exist at a time.
     Several processes (``mesh``, one device each): every process builds the sketch
     rows of its own block of box points only and the pivoted Gram-Schmidt runs
     distributed over the blocks (:func:`_points_distributed`, the same pivots).
@@ -374,7 +390,8 @@ def select_points(ctx, cells, n_xi, *, seed=11, oversample=32, mesh=None):
         cols = np.arange(n_r)
     cj = jnp.asarray(cols)
     sk = jnp.zeros((cols.size, n_sk), jnp.complex128)
-    for iq, c in enumerate(cells):
+    for iq, fq in enumerate(fset):
+        c = field_cells(fq["Y"], fq["flat"], grid)
         G0 = np.asarray(ctx["G0"][iq])                     # (nk, 3) per source k
         ph = jnp.asarray(_box_phase(G0, grid))             # (nk, N_r) e^{iG0.r}
         g = rng.standard_normal((nk, n_o, n_sk)) + 1j * rng.standard_normal((nk, n_o, n_sk))
@@ -385,6 +402,7 @@ def select_points(ctx, cells, n_xi, *, seed=11, oversample=32, mesh=None):
         else:
             A = jnp.einsum("kr,kro,kos->rs", ph, uc, jnp.asarray(g))
             sk = sk + A * (c.T @ jnp.asarray(h))
+        del c
     if dist:
         return _points_distributed(sk.T, int(n_xi), mesh, n_r, nc)
     pts = cg.product_points(np.asarray(sk).T, int(n_xi))
@@ -473,7 +491,7 @@ def _points_distributed(Yl, n_xi, mesh, n_r, nc):
 
 
 @jax.jit
-def _fit_gram_rows(rows, uc, upts, ph_box_k, ph_pts_k, cells, cpts, ph_box_q, ph_pts_q,
+def _fit_gram_rows(rows, uc, upts, ph_box_k, ph_pts_k, fset, rfrac, cpts, ph_box_q, ph_pts_q,
                    kmq, ph_box_kp, ph_pts_kp):
     """(B3') the fit cross-Gram F P^dag of the k' rows ``kmq`` stands for, on a slab of grid
     rows, as a direct sum over the wedge q.
@@ -488,8 +506,8 @@ def _fit_gram_rows(rows, uc, upts, ph_box_k, ph_pts_k, cells, cpts, ph_box_q, ph
     rho = jnp.einsum("kro,kno->krn", uc[:, rows], jnp.conj(upts))
     rho = rho * ph_box_k[:, rows, None] * jnp.conj(ph_pts_k)[:, None, :]
     acc = jnp.zeros((kmq.shape[0],) + rho.shape[1:], rho.dtype)
-    for iq in range(len(cells)):
-        b = cells[iq][:, rows].T @ jnp.conj(cpts[iq])
+    for iq in range(len(fset)):
+        b = _cells_rows(fset[iq]["Y"], fset[iq]["G"], rfrac[rows]).T @ jnp.conj(cpts[iq])
         acc = acc + rho[kmq[:, iq]] * (b * ph_box_q[iq, rows][:, None]
                                        * jnp.conj(ph_pts_q[iq])[None, :])[None]
     return acc * jnp.conj(ph_box_kp[:, rows, None]) * ph_pts_kp[:, None, :]
@@ -507,7 +525,7 @@ def _sources_q_svd(Sg, psi_L_k, *, ns):
     return S - jnp.einsum("jb,bsg->jsg", ov, psi_L_k)
 
 
-def build_sources(ctx, cells, pts, *, kidx=None, rcond=1e-12, slab_bytes=5e8):
+def build_sources(ctx, fset, pts, *, kidx=None, rcond=1e-12, slab_bytes=5e8):
     """(B3) interpolating vectors of the k' rows ``kidx`` (default: all), mapped to the k'
     spheres, Q-projected, compressed to an orthonormal range basis.
 
@@ -533,16 +551,18 @@ def build_sources(ctx, cells, pts, *, kidx=None, rcond=1e-12, slab_bytes=5e8):
     uc = _occ_cells(ctx)                                           # (nk, N_r, nocc ns)
     pts_j = jnp.asarray(pts)
     upts = uc[:, pts_j]
-    cells = [jnp.asarray(c) for c in cells]
-    cpts = [c[:, pts_j] for c in cells]
+    rfrac = jnp.asarray(_grid_frac(np.arange(n_r), grid))
+    fset = [dict(Y=f["Y"], G=f["G"]) for f in fset]
+    cpts = [_cells_rows(f["Y"], f["G"], rfrac[pts_j]) for f in fset]
     ph_box_k = jnp.asarray(_box_phase(kv, grid))
     ph_pts_k = jnp.asarray(cg.point_phase(kv, pts, grid))
     ph_box_q = jnp.asarray(_box_phase(qv, grid))
     ph_pts_q = jnp.asarray(cg.point_phase(qv, pts, grid))
     kmq = jnp.asarray(k_minus_q_rows(ctx)[kidx])
-    ops = (uc, upts, ph_box_k, ph_pts_k, cells, cpts, ph_box_q, ph_pts_q, kmq,
+    ops = (uc, upts, ph_box_k, ph_pts_k, fset, rfrac, cpts, ph_box_q, ph_pts_q, kmq,
            ph_box_k[jnp.asarray(kidx)], ph_pts_k[jnp.asarray(kidx)])
-    slab = max(1, int(slab_bytes // (16.0 * (nk + 2 * nkp + len(cells)) * nxi)))
+    mq = max(int(f["Y"].shape[0]) + int(f["Y"].shape[1]) for f in fset)
+    slab = max(1, int(slab_bytes // (16.0 * ((nk + 2 * nkp + len(fset)) * nxi + mq))))
     # P P^dag per k' (rows = the points), then its pseudo-inverse
     PP = jnp.concatenate([_fit_gram_rows(pts_j[i:i + slab], *ops)
                           for i in range(0, nxi, slab)], axis=1)   # (n_kp, N_xi, N_xi)
@@ -551,7 +571,6 @@ def build_sources(ctx, cells, pts, *, kidx=None, rcond=1e-12, slab_bytes=5e8):
     arr = ctx["arr"]
     G = jnp.stack([arr["Gx"], arr["Gy"], arr["Gz"]], -1).astype(jnp.float64)[jnp.asarray(kidx)]
     mask = arr["mask"][jnp.asarray(kidx)]
-    rfrac = jnp.asarray(_grid_frac(np.arange(n_r), grid))
     Sg = jnp.zeros((nkp, int(ctx["ngkmax"]), nxi), jnp.complex128)
     for i in range(0, n_r, slab):
         rows = jnp.arange(i, min(n_r, i + slab))
@@ -1029,12 +1048,12 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
 
     # ---- pass 1: sources trained on v^1/2 F, Chebyshev, forms, back-projection
     t0 = time.perf_counter()
-    cells = [field_cells(y, fl, grid) for y, fl in zip(y_train, flat_q)]
-    pts1 = select_points(ctx, cells, n_xi, mesh=mesh if slots is None else None)
+    fset = field_set(y_train, fields, grid)
+    pts1 = select_points(ctx, fset, n_xi, mesh=mesh if slots is None else None)
     st["points_crc"] = [_crc(pts1)]
     t0 = tick("points1", t0)
-    U1, R1, rk1 = build_sources(ctx, cells, pts1, kidx=rows)
-    del cells
+    U1, R1, rk1 = build_sources(ctx, fset, pts1, kidx=rows)
+    del fset
     t0 = tick("sources1", t0)
     invariant = bool(_agree(np.array(spans_q_space(ctx, rk1, rows)), np.all))
     st["source_rank1"] = [int(_agree(np.array(rk1.min()), np.min)),
@@ -1092,13 +1111,12 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             # pass 1's M and U wait in host RAM while the pass-2 sources are fitted
             U1h = np.asarray(U1)
             del U1
-            cells2 = [field_cells(jnp.concatenate(ys, axis=1), fl, grid)
-                      for ys, fl in zip(y2, flat_q)]
-            pts2 = select_points(ctx, cells2, n_xi, seed=23, mesh=mesh if slots is None else None)
+            fset2 = field_set([jnp.concatenate(ys, axis=1) for ys in y2], fields, grid)
+            pts2 = select_points(ctx, fset2, n_xi, seed=23, mesh=mesh if slots is None else None)
             st["points_crc"].append(_crc(pts2))
             t0 = tick("points2", t0)
-            U2, R2, rk2 = build_sources(ctx, cells2, pts2, kidx=rows)
-            del cells2
+            U2, R2, rk2 = build_sources(ctx, fset2, pts2, kidx=rows)
+            del fset2
             t0 = tick("sources2", t0)
             st["source_rank2"] = [int(_agree(np.array(rk2.min()), np.min)),
                                   int(_agree(np.array(rk2.max()), np.max))]
