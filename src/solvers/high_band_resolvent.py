@@ -30,6 +30,12 @@ Contents
     Jittable forward three-term recurrence ``T_ℓ(Ĥ) X``, ``Ĥ = (H − c)/s``,
     accumulating several coefficient rows (per source vector, per frequency,
     per Laplace node) on ONE shared recurrence.
+``chebyshev_moments(apply_H, S, a, b, n_moments, consume=…)``
+    Streamed moments ``⟨s_j|T_ℓ(Ĥ)|s_j⟩`` (diagonal) or ``S^† T_ℓ(Ĥ) S``
+    (Gram) with the doubling identity: ``⌊n/2⌋`` H-applications for ``n``
+    moments, each moment handed to a ``consume`` hook as it is formed
+    (THEORY_ADDENDUM §5 E5).  ``chebyshev_moment_sum`` contracts them with
+    coefficient rows (``⟨s|f(H)|s⟩`` / ``S^† f(H) S``).
 ``projected_pcg(apply_op, b, precond)``
     Preconditioned CG for Hermitian positive-definite operators, per-column
     convergence, returns residual norms, iteration counts and a converged flag.
@@ -332,6 +338,20 @@ def _lead(x, ndim):
     return jnp.reshape(x, jnp.shape(x) + (1,) * (ndim - jnp.ndim(x)))
 
 
+def _scaled_operator(apply_H, a, b, nd):
+    """``x -> Ĥ x = (H x − c x)/s`` with per-source ``c = (a+b)/2``, ``s = (b−a)/2``
+    (``a``, ``b`` prefix-shaped; zero-width rows map to 0)."""
+    a = jnp.asarray(a, dtype=jnp.float64)
+    b = jnp.asarray(b, dtype=jnp.float64)
+    center = _lead(0.5 * (a + b), nd)
+    half = 0.5 * (b - a)
+    inv_half = _lead(jnp.where(half > 0, 1.0 / jnp.where(half > 0, half, 1.0), 0.0), nd)
+
+    def scaled(x):
+        return (apply_H(x) - center * x) * inv_half
+    return scaled
+
+
 def chebyshev_apply(apply_H: Callable, X, a, b, coef):
     """Accumulate ``Y_j = Σ_ℓ coef[j, …, ℓ] T_ℓ(Ĥ) X`` on one shared recurrence.
 
@@ -363,14 +383,7 @@ def chebyshev_apply(apply_H: Callable, X, a, b, coef):
     nd = X.ndim
     dtype = jnp.result_type(X.dtype, coef.dtype)
     X = X.astype(dtype)
-    a = jnp.asarray(a, dtype=jnp.float64)
-    b = jnp.asarray(b, dtype=jnp.float64)
-    center = _lead(0.5 * (a + b), nd)
-    half = 0.5 * (b - a)
-    inv_half = _lead(jnp.where(half > 0, 1.0 / jnp.where(half > 0, half, 1.0), 0.0), nd)
-
-    def scaled(x):
-        return (apply_H(x) - center * x) * inv_half
+    scaled = _scaled_operator(apply_H, a, b, nd)
 
     def c_at(ell):
         c = lax.dynamic_index_in_dim(coef, ell, axis=coef.ndim - 1, keepdims=False)
@@ -391,6 +404,134 @@ def chebyshev_apply(apply_H: Callable, X, a, b, coef):
 
     _, _, acc = lax.fori_loop(2, p1, body, (X, t1, acc))
     return acc
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Streamed Chebyshev moments (doubling identity)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _moment_inner(gram, vec_ndim):
+    if gram:
+        def ip(x, y):
+            lead = x.shape[:x.ndim - vec_ndim]
+            x2 = x.reshape(lead + (-1,))
+            y2 = y.reshape(lead + (-1,))
+            return jnp.einsum("...ig,...jg->...ij", jnp.conj(x2), y2)
+    else:
+        def ip(x, y):
+            return jnp.sum(jnp.conj(x) * y, axis=tuple(range(x.ndim - vec_ndim, x.ndim)))
+    return ip
+
+
+def chebyshev_moments(apply_H: Callable, S, a, b, n_moments: int, *, gram: bool = False,
+                      vec_ndim: int = 1, consume: Callable | None = None, init=None):
+    """Streamed Chebyshev moments ``μ_ℓ = S^† T_ℓ(Ĥ) S``, ``ℓ = 0 … n_moments−1``.
+
+    ``Ĥ = (H − c)/s`` on ``[a, b]`` as in :func:`chebyshev_apply`; ``H``
+    Hermitian.  With the doubling identities (``T_{2ℓ} = 2T_ℓ² − T_0``,
+    ``T_{2ℓ+1} = 2T_{ℓ+1}T_ℓ − T_1``)
+
+        μ_{2ℓ}   = 2 ⟨v_ℓ | v_ℓ⟩     − μ_0,
+        μ_{2ℓ+1} = 2 ⟨v_{ℓ+1} | v_ℓ⟩ − μ_1,      v_ℓ = T_ℓ(Ĥ) S,
+
+    so ``n_moments`` moments cost ``⌊n_moments/2⌋`` applications of ``H`` to
+    ``S`` (half of the accumulator recurrence), with three source blocks live.
+    Each moment is handed to ``consume`` as soon as it is formed, in
+    ascending ``ℓ``; nothing of size ``n_moments × …`` is stored unless the
+    default collector is used.
+
+    Parameters
+    ----------
+    apply_H : callable ``X -> H X`` (same shape), jittable, Hermitian on the
+        span of ``S`` with spectrum inside ``[a, b]`` (lifted/projected).
+    S : ``(*B, n_src, *V)`` complex — sources; ``V`` = the last ``vec_ndim``
+        axes (one vector).  For ``gram=False`` any leading layout works.
+    a, b : scalar or prefix-shaped (e.g. ``(nk,)`` for per-k intervals).
+    n_moments : int (static) — ``p + 1`` for a degree-``p`` expansion.
+    gram : False → diagonal moments ``μ_ℓ[…, j] = ⟨s_j|T_ℓ|s_j⟩``, shape
+        ``S.shape[:-vec_ndim]``; True → Gram moments
+        ``M_ℓ[…, β, γ] = ⟨s_β|T_ℓ|s_γ⟩``, shape ``(*B, n_src, n_src)``.
+    consume : ``(carry, ℓ, μ_ℓ) -> carry`` or None.  ``ℓ`` is a Python int
+        for ``ℓ ∈ {0, 1, n_moments−1}`` and a traced int32 inside the loop:
+        index coefficient tables with ``lax.dynamic_index_in_dim`` or
+        ``table[..., ℓ]``.  None stacks every moment (tests; memory
+        ``n_moments × |μ|``).
+    init : initial carry for ``consume``.
+
+    Returns
+    -------
+    The final carry (or the stacked ``(n_moments, *μ.shape)`` moments).
+    Moments are complex; for Hermitian ``H`` diagonal moments are real up
+    to rounding.
+
+    Call inside the caller's ``jax.jit`` (a ``lax.fori_loop`` carries the
+    recurrence; ``consume`` is traced once).
+    """
+    n = int(n_moments)
+    if n < 1:
+        raise ValueError(f"n_moments must be >= 1, got {n}")
+    vec_ndim = int(vec_ndim)
+    if vec_ndim < 1 or S.ndim < vec_ndim + (1 if gram else 0):
+        raise ValueError(f"S of shape {S.shape} has no source axis before {vec_ndim} "
+                         "vector axes")
+    ip = _moment_inner(gram, vec_ndim)
+    scaled = _scaled_operator(apply_H, a, b, S.ndim)
+    mu0 = ip(S, S)
+    if consume is None:
+        init = jnp.zeros((n,) + mu0.shape, mu0.dtype)
+
+        def consume(acc, ell, mu):
+            return lax.dynamic_update_index_in_dim(acc, mu.astype(acc.dtype), ell, 0)
+    carry = consume(init, 0, mu0)
+    if n == 1:
+        return carry
+    v1 = scaled(S)
+    mu1 = ip(v1, S)
+    carry = consume(carry, 1, mu1)
+    n_full = (n - 2) // 2
+
+    def body(ell, st):
+        vm, vl, c = st
+        vp = 2.0 * scaled(vl) - vm
+        c = consume(c, 2 * ell, 2.0 * ip(vl, vl) - mu0)
+        c = consume(c, 2 * ell + 1, 2.0 * ip(vp, vl) - mu1)
+        return vl, vp, c
+
+    _, vl, carry = lax.fori_loop(1, n_full + 1, body, (S, v1, carry))
+    if n % 2 == 1:
+        carry = consume(carry, n - 1, 2.0 * ip(vl, vl) - mu0)
+    return carry
+
+
+def chebyshev_moment_sum(apply_H: Callable, S, a, b, coef, *, gram: bool = False,
+                         vec_ndim: int = 1):
+    """``Σ_ℓ coef[j, …, ℓ] μ_ℓ`` from streamed moments (:func:`chebyshev_moments`).
+
+    The scalar/matrix analogue of :func:`chebyshev_apply`: with resolvent or
+    exponential coefficients it returns ``⟨s|f(H)|s⟩`` (diagonal) or
+    ``S^† f(H) S`` (Gram) for every accumulator row ``j`` at
+    ``⌊(p+1)/2⌋`` H-applications instead of ``p``.
+
+    ``coef`` : ``(n_acc, *C, p+1)`` with ``C`` a prefix of the moment shape
+    (``S.shape[:-vec_ndim]`` diagonal; ``(*B, n_src, n_src)`` Gram — e.g.
+    per-element coefficients at ``z = E − Ω_βγ``).  Returns
+    ``(n_acc, *moment_shape)``.  Memory: ``n_acc × |μ|`` plus three source
+    blocks.
+    """
+    coef = jnp.asarray(coef)
+    n = int(coef.shape[-1])
+    lead = S.shape[:S.ndim - vec_ndim]
+    mshape = (lead[:-1] + (lead[-1], lead[-1])) if gram else lead
+    nd = 1 + len(mshape)
+    dtype = jnp.result_type(S.dtype, coef.dtype)
+
+    def consume(acc, ell, mu):
+        c = lax.dynamic_index_in_dim(coef, ell, axis=coef.ndim - 1, keepdims=False)
+        return acc + _lead(c, nd).astype(dtype) * mu[None]
+
+    init = jnp.zeros((coef.shape[0],) + mshape, dtype)
+    return chebyshev_moments(apply_H, S, a, b, n, gram=gram, vec_ndim=vec_ndim,
+                             consume=consume, init=init)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -667,6 +808,8 @@ __all__ = [
     "paired_resolvent_chebyshev_coefficients",
     "exponential_chebyshev_coefficients",
     "chebyshev_apply",
+    "chebyshev_moments",
+    "chebyshev_moment_sum",
     "projected_pcg",
     "shifted_solve",
     "multishift_cg",

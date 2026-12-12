@@ -30,6 +30,7 @@
 - [Band extrapolation](https://jackmcarthur.github.io/lorrax/theory/band-extrapolation/): manual/docs/theory/band-extrapolation.md
 - [Centroid selection](https://jackmcarthur.github.io/lorrax/theory/centroid-selection/): manual/docs/theory/centroid-selection.md
 - [Contour deformation](https://jackmcarthur.github.io/lorrax/theory/contour-deformation/): manual/docs/theory/contour-deformation.md
+- [Empty-band-free GW](https://jackmcarthur.github.io/lorrax/theory/empty-band-free-gw/): manual/docs/theory/empty-band-free-gw.md
 - [Frequency treatments of Σ](https://jackmcarthur.github.io/lorrax/theory/frequency-treatments/): manual/docs/theory/frequency-treatments.md
 - [ISDF and V(q)](https://jackmcarthur.github.io/lorrax/theory/isdf/): manual/docs/theory/isdf.md
 - [Ladder vertex corrections](https://jackmcarthur.github.io/lorrax/theory/ladder-w/): manual/docs/theory/ladder-w.md
