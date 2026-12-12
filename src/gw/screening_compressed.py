@@ -975,6 +975,18 @@ def _orth_new(Q, B, rtol):
     return U[:, :k]
 
 
+def _m1_spills(M1, mesh):
+    """Spill M_1 to host RAM while the pass-2 sources are fitted when it holds more than a
+    quarter of the device budget (Si8 on one A100: 42 GiB); on a mesh (1/P per device) it
+    usually stays resident.  Same decision on every process (the budget is agreed)."""
+    from . import high_band_response as hbr
+    budget = hbr._device_budget(None, mesh)
+    if budget is None:
+        return True
+    per_dev = 16.0 * float(np.prod(M1.shape)) / _nd(mesh)
+    return per_dev > 0.25 * budget
+
+
 def _reuse_basis(U1, U2, R2, tol=1e-9):
     """R2 in U1's basis when span U2 ⊂ span U1 on every k' (else None)."""
     C = jnp.einsum("kisg,kjsg->kij", jnp.conj(U1), U2)                # (nk, r1, r2)
@@ -1100,7 +1112,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             from common.collectives import spill_to_host, restore_from_host
             # M_1 (N_s N_k r^2, the largest array) waits in host RAM while the
             # pass-2 sources are fitted; it comes back if span S2 ⊂ span S1.
-            M1_host = spill_to_host(M1)
+            M1_host = spill_to_host(M1) if _m1_spills(M1, mesh) else M1
             del M1, R1
             cells2 = _field_cells([jnp.concatenate(ys, axis=1) for ys in y2], flat_q, grid, mesh)
             pts2 = select_points(ctx, cells2, n_xi, seed=23, mesh=mesh)
@@ -1112,7 +1124,9 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             R2r, res = _reuse_basis(U1, U2, R2)
             st["pass2_basis_residual"] = res
             if R2r is not None:
-                M2, R2 = restore_from_host(M1_host, consume=True), R2r   # same propagator
+                M2 = (M1_host if isinstance(M1_host, jax.Array)
+                      else restore_from_host(M1_host, consume=True))   # same propagator
+                R2 = R2r
                 st["h_applies2"] = 0
             else:
                 del M1_host
