@@ -289,11 +289,10 @@ def comm_report(clear=True):
     return out
 
 
-@functools.lru_cache(maxsize=None)
 def _mesh1():
-    """The 1 x 1 ('x', 'y') mesh on the default device (single-device callers)."""
-    from jax.sharding import Mesh
-    return Mesh(np.asarray(jax.local_devices()[:1]).reshape(1, 1), ("x", "y"))
+    """The 1 x 1 ('x', 'y') mesh on this process's device (single-device callers)."""
+    from common.collectives import single_device_mesh
+    return single_device_mesh()
 
 
 def _run_mesh(mesh):

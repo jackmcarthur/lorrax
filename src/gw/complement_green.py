@@ -175,8 +175,8 @@ def product_points(sketch, n_xi, *, orbit=None, mesh=None, n_valid=None):
     """
     if orbit is None:
         if mesh is None:
-            from jax.sharding import Mesh
-            mesh = Mesh(np.asarray(jax.local_devices()[:1]).reshape(1, 1), ("x", "y"))
+            from common.collectives import single_device_mesh
+            mesh = single_device_mesh()
         nd = int(mesh.devices.size)
         n_valid = int(sketch.shape[1]) if n_valid is None else int(n_valid)
         Y = sketch
