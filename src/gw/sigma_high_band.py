@@ -702,3 +702,280 @@ def evaluate_tail(tail, E):
                                    tail["a"], tail["b"], E, eta=tail["eta"], nk=tail["nk"],
                                    out_index=tail["out_index"], weight=tail["weight"],
                                    n_out=tail["n_out"])
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  LORRAX run adapter — the mode-model REFERENCE arm (THEORY_ADDENDUM §6, §7)
+#
+#  Exact per-(state, mode) sources: O(N^4), small systems only (owner ruling
+#  §7).  Reads the run's own objects: the mode fit (``gw.ppm_modes.
+#  GNModeFit``), V and ζ on the wedge (``screening_sternheimer.
+#  high_band_fields``, gated Z†vZ == V), and K's high-band context (lifted H,
+#  Q, [a_k, b_k]) with the retained set = the executor's Σ band sum.
+#  Coefficients: the Coulomb fit (E2 option) — the fields carry v^{1/2} ζ̃,
+#  which is exactly what Ẑ = v Z V⁺ needs.
+# ═══════════════════════════════════════════════════════════════════════
+
+def _group_gate(kvecs, star_of, tables, kgrid):
+    """``GATE sigma_high_band_group``: k stars and q stars come from one group.
+
+    (X7) averages each wedge row over the k-star of the QP state; that is
+    exact when the k stars are the orbits of the group that reduced q.  The
+    two orbit partitions are compared point by point on the common grid.
+    """
+    kg = np.asarray(kgrid, np.int64)
+    kint = np.mod(np.rint(np.asarray(kvecs) * kg), kg).astype(np.int64)
+    k_flat = np.ravel_multi_index(tuple(kint.T), tuple(kg))
+    k_size = np.bincount(np.asarray(star_of))[np.asarray(star_of)]
+    from symmetry_maps import bgw_integer_q_to_fractional  # noqa: F401  (service on path)
+    q_irr = np.asarray(tables["irr_idx"])
+    q_size = np.bincount(q_irr)[q_irr]
+    if q_size.shape[0] != k_size.shape[0]:
+        raise ValueError("GATE sigma_high_band_group: q grid and k grid sizes differ")
+    # q rows are the full grid in symmetry-maps order; compare star SIZES by grid point
+    by_point_k = np.zeros(int(np.prod(kg)), np.int64)
+    by_point_k[k_flat] = k_size
+    if not np.array_equal(np.sort(by_point_k), np.sort(q_size)):
+        raise ValueError(
+            "GATE sigma_high_band_group: the WFN k stars and the q wedge stars differ "
+            f"(sizes {np.bincount(by_point_k).tolist()} vs {np.bincount(q_size).tolist()}); "
+            "why: (X7) averages each wedge row over the k-star of the group that reduced q; "
+            "fix: an orbit-closed centroid set (full q reduction) or sigma_high_band = off")
+
+
+def sigma_high_band_modes_reference(*, fit, V_wedge, config, meta, wfn, sym, band_slices,
+                                    mesh_xy, print_fn=print, source_chunk=2048,
+                                    mode_chunk=64, e_margin_ry=0.05, rcond=1e-12):
+    """(X5m)–(X7) Σ^H for every Σ-window state at every k of the run, mode model.
+
+    Parameters
+    ----------
+    fit : ``gw.ppm_modes.GNModeFit`` on the wedge rows (``omega (nq, Kmax)`` Ry,
+        ``u (nq, μ_pad, Kmax)`` packed μ, ``K``, ``full_rows``).
+    V_wedge : ``(nq, μ_pad, μ_pad)`` the run's V on the same rows (host or device).
+    config, meta, wfn, sym, band_slices, mesh_xy : run scaffolding;
+        ``config.screening.high_band_qe_save`` names the .save of H.
+    source_chunk : sources per k per moment pass (memory: 3 blocks of
+        ``nk × source_chunk × ns × ngkmax`` complex).
+    mode_chunk : modes per pair-source box pass (memory ``n_a × mode_chunk × ns × N_r``).
+
+    Returns
+    -------
+    dict ``tail`` with the moment data and ``on_shell(omega_kn_ry, efermi_ry)``
+    -> ``(value, dvalue)`` host ``(nk, nb_window)`` Ry, plus cost figures.
+    """
+    import time
+    from . import high_band_response as hbr
+    from .v_q_g_flat import q_wedge
+    from .screening_sternheimer import high_band_fields, _resolve_path
+    t0 = time.perf_counter()
+    lo, hi = (int(x) for x in band_slices.sigma_range)
+    n_sig = int(meta.b_id_4_sigma_user)
+    if hi > n_sig:
+        raise ValueError(f"GATE sigma_high_band_window: Σ window [{lo}, {hi}) exceeds the "
+                         f"Σ band sum {n_sig}; the QP states must be retained")
+    wedge = q_wedge(sym=sym, centroid_indices=meta.mu_basis.canonical_indices, meta=meta,
+                    context="sigma_high_band ζ rows")
+    if wedge is None:
+        raise ValueError("GATE sigma_high_band_wedge: no q wedge (full-zone W); the "
+                         "reference arm reads ζ on the wedge rows")
+    tables, _ = wedge
+    if not np.array_equal(np.asarray(tables["full_rows"]), np.asarray(fit.full_rows)):
+        raise ValueError("GATE sigma_high_band_wedge: the mode fit's rows are not the ζ wedge rows")
+    V_host = np.asarray(V_wedge)
+    fields = high_band_fields(jnp.asarray(V_host), config=config, meta=meta, sym=sym,
+                              wedge=wedge, mesh_xy=mesh_xy)
+    scr = config.screening
+    ctx = hbr.build_high_band_context(
+        wfn, meta, config, n_retained=n_sig,
+        save_dir=_resolve_path(config, scr.high_band_qe_save),
+        pseudo_dir=_resolve_path(config, scr.high_band_pseudo_dir) or None)
+    arr = ctx["arr"]
+    if int(arr["psi_L"].shape[1]) != n_sig:
+        raise ValueError(f"GATE sigma_high_band_retained: the context retains "
+                         f"{int(arr['psi_L'].shape[1])} bands, the executor sums {n_sig}; "
+                         "move number_bands_sigma to a multiplet edge")
+    kvecs = np.asarray(ctx["kvecs"])
+    nk = kvecs.shape[0]
+    star_of = np.asarray(wfn.symmetry().irr_idx_k)
+    _group_gate(kvecs, star_of, tables, meta.kgrid)
+    from common.wfn_transforms import get_enk_bandrange
+    enk = np.asarray(get_enk_bandrange(wfn, sym, (lo, hi), (lo, hi),
+                                       nspinor=meta.nspinor)[0], np.float64)
+    e_qp = np.asarray(arr["e_L"])[:, lo:hi]
+    if enk.shape != e_qp.shape or np.max(np.abs(enk - e_qp)) > 1e-5:
+        raise ValueError("GATE sigma_high_band_korder: the context's energies are not the "
+                         f"run's on the Σ window (max diff {np.max(np.abs(enk - e_qp)):.2e} Ry)")
+    grid = tuple(int(n) for n in ctx["grid"])
+    G = np.stack([np.asarray(arr["Gx"]), np.asarray(arr["Gy"]), np.asarray(arr["Gz"])], -1)
+    flat = jnp.asarray(flat_box_index(G, grid))
+    mask = jnp.asarray(arr["mask"]).astype(jnp.float64)
+    psi = jnp.asarray(arr["psi_L"])[:, lo:hi] * mask[:, None, None, :]   # (nk, n_a, ns, ngk)
+    n_a, ns = int(psi.shape[1]), int(psi.shape[2])
+    a_k, b_k = np.asarray(arr["a"]), np.asarray(arr["b"])
+
+    # rows: mode dual functions g_j = Ẑ u_j on the box, star sizes
+    m_r = np.bincount(np.asarray(tables["irr_idx"]), minlength=len(fields))
+    rows = []
+    for iq, f in enumerate(fields):
+        K = int(fit.K[iq])
+        sv = np.asarray(f["sqrt_v"])
+        vZ = sv[:, None] * np.asarray(f["F"])                              # v ζ̃ (D, μ_p)
+        Vp = np.asarray(_herm_pinv_power(jnp.asarray(V_host[iq]), -1.0, rcond))
+        g = vZ @ (Vp @ np.asarray(fit.u[iq, :, :K]))                       # (D, K)
+        rows.append(dict(q=np.asarray(f["q_frac"]), m=int(m_r[iq]), K=K,
+                         omega=np.asarray(fit.omega[iq, :K], np.float64),
+                         g=jnp.asarray(g.T), flat=flat_box_index(np.asarray(f["gvecs"]), grid)))
+    om_min = min(float(r["omega"].min()) for r in rows if r["K"])
+    E_max = float(e_qp.max()) + float(e_margin_ry)
+    # entries: (row, QP k) -> target k' ; every k is a QP k (the tables cover the zone)
+    entries = []
+    for ir, r in enumerate(rows):
+        kp, G0 = k_minus_q_tables(kvecs, r["q"])
+        for k in range(nk):
+            entries.append((ir, k, int(kp[k]), G0[k]))
+    p = max(modes_degree(a_k[t], b_k[t], E_max, om_min, eta=1e-3, rtol=1e-10)
+            for t in range(nk))
+    print_fn(f"  sigma_high_band (modes reference): {len(rows)} wedge rows, "
+             f"{sum(r['K'] for r in rows)} modes, {n_a} window bands x {nk} k, "
+             f"{len(entries)} (row, k) entries, Chebyshev degree {p}, "
+             f"a_k in [{a_k.min():.4f}, {a_k.max():.4f}] Ry, E_max {E_max:.4f} Ry")
+    # sources packed by target k: queue of (entry, mode range)
+    queues = [[] for _ in range(nk)]
+    for ie, (ir, k, kt, g0) in enumerate(entries):
+        K = rows[ir]["K"]
+        for j0 in range(0, K, mode_chunk):
+            queues[kt].append((ie, j0, min(K, j0 + mode_chunk)))
+    mom = [np.zeros((n_a, rows[ir]["K"], p + 1)) for ir, *_ in entries]
+    n_apply = 0
+    ngk = int(psi.shape[-1])
+    while any(queues):
+        blocks, placed = [], [[] for _ in range(nk)]
+        for kt in range(nk):
+            fill, parts = 0, []
+            while queues[kt]:
+                ie, j0, j1 = queues[kt][0]
+                n_src = n_a * (j1 - j0)
+                if fill + n_src > source_chunk:
+                    if fill == 0:
+                        raise ValueError("sigma_high_band: source_chunk < n_a x mode_chunk")
+                    break
+                queues[kt].pop(0)
+                ir, k, _, g0 = entries[ie]
+                r = rows[ir]
+                phi = scatter_to_box(psi[k], flat[k], grid)                 # (n_a, ns, *grid)
+                dual = scatter_to_box(r["g"][j0:j1], jnp.asarray(r["flat"]), grid)
+                s = pair_sources(phi, dual, umklapp_phase(g0, grid), flat[kt], grid, mask[kt])
+                parts.append(s.reshape((n_src, ns, ngk)))
+                placed[kt].append((ie, j0, j1, fill))
+                fill += n_src
+            parts.append(jnp.zeros((source_chunk - fill, ns, ngk), jnp.complex128))
+            blocks.append(jnp.concatenate(parts, axis=0))
+        S = jnp.stack(blocks)
+        del blocks
+        mu = np.asarray(hbr.chebyshev_moments_high(ctx, S, n_moments=p + 1).real)  # (p+1, nk, src)
+        n_apply += (p + 1) // 2 * nk * source_chunk
+        for kt in range(nk):
+            for ie, j0, j1, fill in placed[kt]:
+                blk = mu[:, kt, fill:fill + n_a * (j1 - j0)].reshape(p + 1, n_a, j1 - j0)
+                mom[ie][:, j0:j1] = np.moveaxis(blk, 0, -1)
+    # (X7) assembly: multiplet mean at each k, star mean, star size; out row = star label
+    n_star = int(star_of.max()) + 1
+    tail = dict(rows=rows, entries=entries, a=a_k, b=b_k, degree=p, nk=nk, star_of=star_of,
+                lo=lo, hi=hi, n_apply=n_apply, wall_s=time.perf_counter() - t0, kvecs=kvecs)
+    star_size = np.bincount(star_of)
+    moments, Om_e, ws_e, a_e, b_e, out_e, w_e = [], [], [], [], [], [], []
+    for ie, (ir, k, kt, _) in enumerate(entries):
+        r = rows[ir]
+        m = multiplet_mean(mom[ie][None], e_qp[k][None])[0]               # (n_a, K, p+1)
+        moments.append(m); Om_e.append(r["omega"]); ws_e.append(np.zeros(r["K"]))
+        a_e.append(a_k[kt]); b_e.append(b_k[kt]); out_e.append(int(star_of[k]))
+        w_e.append(float(r["m"]) / float(star_size[star_of[k]]))
+    Kmax = max(r["K"] for r in rows)
+    # pad every entry to Kmax modes: zero moments, a far pole (contributes 0)
+    tail.update(moments=np.stack([np.pad(m, ((0, 0), (0, Kmax - m.shape[1]), (0, 0)))
+                                  for m in moments]),
+                Omega=np.stack([np.pad(o, (0, Kmax - len(o)), constant_values=1e6) for o in Om_e]),
+                w_static=np.stack([np.pad(w, (0, Kmax - len(w))) for w in ws_e]),
+                a_e=np.asarray(a_e), b_e=np.asarray(b_e), out_index=np.asarray(out_e),
+                weight=np.asarray(w_e), n_out=n_star, wall_s=time.perf_counter() - t0)
+    print_fn(f"  sigma_high_band (modes reference): {n_apply} H-applications, "
+             f"{tail['wall_s']:.1f} s")
+    return tail
+
+
+def high_band_on_shell(tail, efermi_ry, *, eta):
+    """The duck-typed head object for ``OnShellSigma.with_head``: ``on_shell(omega_kn_ry)``.
+
+    ``omega_kn_ry`` ``(nk, nb_window)`` are the request's frequencies measured
+    from ``efermi_ry`` (``HeadSigmaDiag.on_shell``'s frame); each k reads its
+    star's Σ^H at its own energies (stars share energies; checked).
+    """
+    from types import SimpleNamespace
+    star_of = tail["star_of"]
+
+    def on_shell(omega_kn_ry):
+        omega = np.asarray(omega_kn_ry, np.float64)
+        E_abs = omega + float(efermi_ry)
+        rep = np.array([np.flatnonzero(star_of == s)[0] for s in range(tail["n_out"])])
+        E = E_abs[rep][:, :, None]                                            # (n_out, n_a, 1)
+        spread = max(float(np.ptp(E_abs[star_of == s], axis=0).max()) for s in range(tail["n_out"]))
+        if spread > 1e-6:
+            raise ValueError(f"sigma_high_band: star members carry different energies ({spread:.2e} Ry)")
+        val, der = evaluate_modes_on_shell(
+            tail["moments"], tail["Omega"], tail["w_static"], tail["a_e"], tail["b_e"], E,
+            eta=eta, nk=tail["nk"], out_index=tail["out_index"], weight=tail["weight"],
+            n_out=tail["n_out"], rtol=1e-10)
+        return val[star_of][:, :, 0], der[star_of][:, :, 0]
+
+    return SimpleNamespace(on_shell=on_shell)
+
+
+def add_sigma_high_band(sigma_c_body, *, fit, V_wedge, config, meta, wfn, sym, band_slices,
+                        mesh_xy, efermi_ry, print_fn=print):
+    """The ``ppm_pipeline`` call site: Σ_c body + Σ^H (``sigma_high_band != off``).
+
+    Adds the band-diagonal tail to every on-shell table (``OnShellSigma.with_head``),
+    and writes ``sigma_high_band.dat`` (the separate ``sigC_high`` column: Σ^H at
+    E_DFT per k and window band, eV) next to the deck.  Refuses what the
+    reference arm does not serve: the elementwise fit (in-run tail needs
+    ``ppm_fit = modes``), the plane-wave basis (test-only), the ω-grid debug
+    cube.
+    """
+    from common.units import RYD_TO_EV
+    from .ppm_sigma import is_on_shell
+    basis = getattr(getattr(config, "sigma", None), "high_band", "off")
+    if basis != "zeta":
+        raise ValueError(f"GATE sigma_high_band_basis: got sigma_high_band = {basis}; the "
+                         "run serves zeta (planewave is the test-only reference, T2)")
+    if fit is None or not hasattr(fit, "u"):
+        raise ValueError("GATE sigma_high_band_model: the in-run tail is the mode model's "
+                         "reference arm; set ppm_fit = modes (the elementwise tail is test-only)")
+    if V_wedge is None:
+        raise ValueError("GATE sigma_high_band_model: no wedge V was kept at the fit")
+    if not is_on_shell(sigma_c_body):
+        raise ValueError("GATE sigma_high_band_grid: sigma_omega_grid_debug cubes are not "
+                         "served; the tail is evaluated on the on-shell tables")
+    eta = float(config.sigma.regularization_ev) / RYD_TO_EV
+    tail = sigma_high_band_modes_reference(
+        fit=fit, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
+        band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn)
+    head = high_band_on_shell(tail, efermi_ry, eta=eta)
+    req = sigma_c_body.request
+    if "dft0" in tuple(req.names):
+        val, der = head.on_shell(req.tables_ry[req.slot("dft0")])
+        import os
+        if jax.process_index() == 0:
+            path = os.path.join(getattr(config, "input_dir", "") or ".", "sigma_high_band.dat")
+            e_dft = (np.asarray(req.tables_ry[req.slot("dft0")]) + float(efermi_ry)) * RYD_TO_EV
+            with open(path, "w") as fh:
+                fh.write("# sigma_high_band (mode-model reference arm): Sigma_H at E_DFT\n"
+                         "# k  band  E_DFT(eV)  Re sigC_high(eV)  Im sigC_high(eV)  dRe/dE\n")
+                for k in range(val.shape[0]):
+                    for n in range(val.shape[1]):
+                        fh.write(f"{k:4d} {tail['lo'] + n + 1:5d} {e_dft[k, n]:12.6f} "
+                                 f"{val[k, n].real * RYD_TO_EV:12.6f} "
+                                 f"{val[k, n].imag * RYD_TO_EV:12.6f} {der[k, n].real:10.6f}\n")
+            print_fn(f"  sigma_high_band: wrote {path}; Re Sigma_H at E_DFT in "
+                     f"[{val.real.min() * RYD_TO_EV:.4f}, {val.real.max() * RYD_TO_EV:.4f}] eV")
+    return sigma_c_body.with_head(head)
