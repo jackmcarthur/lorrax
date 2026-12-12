@@ -380,11 +380,17 @@ def _occ_cells(ctx):
 
 
 def select_points(ctx, fset, n_xi, *, seed=11, oversample=32, mesh=None, orbit=None):
-    """(C1) points from a Khatri-Rao sketch of the products, summed over wedge q.
+    """(C1) points from a gauge-invariant Khatri-Rao sketch of the products, summed over wedge q.
 
-    Column j of the sketch is sum_q (sum_{k v sigma} g e^{iG0 r} u_vk sigma)(r)
-    (sum_b h c_qb)(r) with independent Gaussians g, h: a random combination of
-    every product of the wedge, at O(N_r (N_k N_v + m) n_sketch) per q.
+    Column j of the sketch is sum_q [sum_k g_kj e^{iG0.r} rho_k(r, r_j)] [sum_b c_qb(r)
+    conj(c_qb(r'_j))], rho_k(r, r') = sum_{v sigma} u_vk sigma(r) conj(u_vk sigma(r')), at random
+    box points r_j, r'_j with Gaussian g: a random sample of the product space that is
+    INVARIANT under any unitary mixing of the occupied orbitals at a k (degenerate
+    multiplets come out of Rayleigh-Ritz in a roundoff-determined gauge) and of the fields
+    within a degenerate singular block, so the points depend on the physics, not on the
+    gauge (a Gaussian combination of the orbitals themselves picked 329 of 3200 common
+    points between two runs of the same deck, L1 2026-12-11).  O(N_r (N_k N_v + m) n_sketch)
+    per q.
     ``fset`` : list over wedge q of :func:`field_set` entries; the cells
     c_qb(r) (m_q x N_r) of one q exist at a time.
     ``orbit`` : (N_r,) symmetry-orbit label of every box point
@@ -410,15 +416,13 @@ def select_points(ctx, fset, n_xi, *, seed=11, oversample=32, mesh=None, orbit=N
         c = field_cells(fq["Y"], fq["flat"], grid)
         G0 = np.asarray(ctx["G0"][iq])                     # (nk, 3) per source k
         ph = jnp.asarray(_box_phase(G0, grid))             # (nk, N_r) e^{iG0.r}
-        g = rng.standard_normal((nk, n_o, n_sk)) + 1j * rng.standard_normal((nk, n_o, n_sk))
-        h = rng.standard_normal((c.shape[0], n_sk)) + 1j * rng.standard_normal((c.shape[0], n_sk))
-        if dist:
-            A = jnp.einsum("kr,kro,kos->rs", ph[:, cj], uc[:, cj], jnp.asarray(g))
-            sk = sk + A * (c[:, cj].T @ jnp.asarray(h))
-        else:
-            A = jnp.einsum("kr,kro,kos->rs", ph, uc, jnp.asarray(g))
-            sk = sk + A * (c.T @ jnp.asarray(h))
-        del c
+        g = jnp.asarray(rng.standard_normal((nk, n_sk)) + 1j * rng.standard_normal((nk, n_sk)))
+        rj = jnp.asarray(rng.integers(0, n_r, n_sk))       # rho_k(., r_j)
+        rf = jnp.asarray(rng.integers(0, n_r, n_sk))       # field kernel (., r'_j)
+        uj = jnp.conj(uc[:, rj]) * g[:, :, None]           # (nk, n_sk, n_o)
+        A = jnp.einsum("kr,kro,kso->rs", ph[:, cj], uc[:, cj], uj)
+        sk = sk + A * (c[:, cj].T @ jnp.conj(c[:, rf]))
+        del c, A
     return _pivot_points(sk.T, int(n_xi), mesh if dist else None, n_r, nc, orbit)
 
 

@@ -255,3 +255,34 @@ def test_pivot_points_match_product_points_and_split_over_blocks(cpu_mesh_2x2):
     for orb, want in ((None, ref), (orbit, ref_o)):
         got = sc._pivot_points(jnp.asarray(Y), n_xi, cpu_mesh_2x2, n_r, nc, orb, whole=True)
         assert np.array_equal(got, want), (orb is None, got, want)
+
+
+def test_points_are_gauge_invariant():
+    """(C1) the sketch samples the product space through rho_k(r, r_j) and the field kernel
+    sum_b c_b(r) conj(c_b(r'_j)): a unitary mixing of the occupied orbitals at a k (the
+    roundoff-determined gauge of degenerate multiplets) or of the field columns leaves the
+    points unchanged.  Fails if the sketch weights orbitals or fields individually (a
+    Gaussian combination of u_vk picks another point set after the rotation)."""
+    import gw.screening_compressed as sc
+    rng = np.random.default_rng(7)
+    grid, nk, nocc, ns, nq = (4, 4, 4), 2, 3, 2, 2
+    n_r = int(np.prod(grid))
+
+    def crand(*shape):
+        return rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+    u = crand(nk, nocc, ns, n_r)
+    ctx = dict(grid=grid, arr=dict(u_occ_r=jnp.asarray(u)), G0=np.zeros((nq, nk, 3), int))
+    G = np.stack(np.meshgrid(*[np.arange(-1, 2)] * 3, indexing="ij"), -1).reshape(-1, 3)[:20]
+    flat = sc._flat_unique(G, grid)
+    Ys = [crand(20, 5) for _ in range(nq)]
+    fset = [dict(Y=jnp.asarray(Y), flat=flat) for Y in Ys]
+    pts = sc.select_points(ctx, fset, 15)
+    # mix the occupied orbitals (both spinor components) at k = 1 and the fields of q = 0
+    Uo = np.linalg.qr(crand(nocc, nocc))[0]
+    u2 = u.copy()
+    u2[1] = np.einsum("ab,bsr->asr", Uo, u[1])
+    Uf = np.linalg.qr(crand(5, 5))[0]
+    fset2 = [dict(Y=jnp.asarray(Ys[0] @ Uf), flat=flat), fset[1]]
+    ctx2 = dict(ctx, arr=dict(u_occ_r=jnp.asarray(u2)))
+    pts2 = sc.select_points(ctx2, fset2, 15)
+    assert len(pts) == 15 and np.array_equal(pts, pts2), (pts, pts2)
