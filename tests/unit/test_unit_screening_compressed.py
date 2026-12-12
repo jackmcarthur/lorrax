@@ -225,3 +225,28 @@ def test_kprime_blocks_reduce_to_the_whole(si):
     rhs = np.mod(np.stack(np.unravel_index(gidx, kgrid), -1)[:, None]
                  - np.stack(np.unravel_index(qg, kgrid), -1)[None], kgrid)
     assert np.array_equal(lhs, rhs)
+
+
+def test_pivot_points_match_product_points_and_split_over_blocks(cpu_mesh_2x2):
+    """Lane L3 point selection (one jitted orbit-aware pivoted Gram-Schmidt) gives
+    ``complement_green.product_points``'s pivots, plain and orbit-closed, on one block and
+    with the box points split over the 4 devices of a 2x2 mesh (per pivot: one all-gather
+    of each block's best (norm, index) and of the pivot column).  Fails if: the global
+    argmax tie-break or the owner column is wrong, a retired point is re-picked, an orbit
+    is cut, or a pad column (N_r not a multiple of the blocks) is ever chosen."""
+    import gw.complement_green as cg
+    import gw.screening_compressed as sc
+    rng = np.random.default_rng(5)
+    n_s, n_r, n_xi = 48, 301, 30
+    Y = rng.standard_normal((n_s, n_r)) + 1j * rng.standard_normal((n_s, n_r))
+    Y = Y * np.exp(-np.arange(n_r) / 120.0)[None, :]             # graded column norms
+    orbit = rng.permutation(np.repeat(np.arange(n_r // 3 + 1), 3)[:n_r])
+    ref = cg.product_points(Y, n_xi)
+    ref_o = cg.product_points(Y, n_xi, orbit=orbit)
+    assert np.array_equal(sc._pivot_points(jnp.asarray(Y), n_xi, None, n_r, n_r, None), ref)
+    got_o = sc._pivot_points(jnp.asarray(Y), n_xi, None, n_r, n_r, orbit)
+    assert np.array_equal(got_o, ref_o) and len(got_o) >= n_xi
+    nc = -(-n_r // 4)
+    for orb, want in ((None, ref), (orbit, ref_o)):
+        got = sc._pivot_points(jnp.asarray(Y), n_xi, cpu_mesh_2x2, n_r, nc, orb, whole=True)
+        assert np.array_equal(got, want), (orb is None, got, want)

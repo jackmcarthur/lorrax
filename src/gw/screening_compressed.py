@@ -492,8 +492,12 @@ def _pivot_body(Y, base, orbit_of, members, *, n_xi, n_r, nc, axes):
     return piv, t
 
 
-def _pivot_points(Yl, n_xi, mesh, n_r, nc, orbit):
-    """The points of :func:`_pivot_body` (jitted; distributed over ``mesh`` when given)."""
+def _pivot_points(Yl, n_xi, mesh, n_r, nc, orbit, *, whole=False):
+    """The points of :func:`_pivot_body` (jitted; distributed over ``mesh`` when given).
+
+    ``Yl`` is this process's block of ``nc`` box points (one device per process); with
+    ``whole`` it is the whole ``(n_s, N_r)`` sketch and every local device of ``mesh``
+    gets its block (one process, several devices: the unit test of the split)."""
     from functools import partial
     orbit_of, members = _orbit_tables(orbit, n_r)
     n_s = int(Yl.shape[0])
@@ -511,7 +515,14 @@ def _pivot_points(Yl, n_xi, mesh, n_r, nc, orbit):
     from jax.sharding import NamedSharding, PartitionSpec as P
     from common.collectives import put_local_device_shards
     axes = tuple(mesh.axis_names)
-    nb, b = _point_block(mesh)
+    flat = list(mesh.devices.flat)
+    nb = len(flat)
+    if whole:
+        Yl = _pad_axis(Yl, nc * nb, 1)
+        local = [(i, d) for i, d in enumerate(flat) if d.process_index == jax.process_index()]
+    else:
+        local = [(_point_block(mesh)[1], [d for d in flat
+                                          if d.process_index == jax.process_index()][0])]
     key = (id(mesh), n_s, nc, n_xi, members.shape)
     fn = _POINTS_FNS.get(key)
     if fn is None:
@@ -521,13 +532,14 @@ def _pivot_points(Yl, n_xi, mesh, n_r, nc, orbit):
         fn = jax.jit(shard_map(body, mesh=mesh, in_specs=(P(None, axes), P(axes), P(), P()),
                                out_specs=(P(axes), P(axes)), check_vma=False))
         _POINTS_FNS[key] = fn
-    dev = [d for d in mesh.devices.flat if d.process_index == jax.process_index()][0]
-    Yg = put_local_device_shards((n_s, nc * nb), NamedSharding(mesh, P(None, axes)), [(dev, Yl)])
+    blk = (lambda i: np.asarray(Yl[:, i * nc:(i + 1) * nc])) if whole else (lambda i: Yl)
+    Yg = put_local_device_shards((n_s, nc * nb), NamedSharding(mesh, P(None, axes)),
+                                 [(d, blk(i)) for i, d in local])
     bg = put_local_device_shards((nb,), NamedSharding(mesh, P(axes)),
-                                 [(dev, np.array([b * nc], np.int32))])
+                                 [(d, np.array([i * nc], np.int32)) for i, d in local])
     rep = NamedSharding(mesh, P())
-    og = put_local_device_shards(orbit_of.shape, rep, [(dev, orbit_of)])
-    mg = put_local_device_shards(members.shape, rep, [(dev, members)])
+    og = put_local_device_shards(orbit_of.shape, rep, [(d, orbit_of) for _, d in local])
+    mg = put_local_device_shards(members.shape, rep, [(d, members) for _, d in local])
     piv, t = fn(Yg, bg, og, mg)
     t = int(np.asarray(t.addressable_data(0))[0])
     return np.sort(np.asarray(piv.addressable_data(0))[0][:t])
