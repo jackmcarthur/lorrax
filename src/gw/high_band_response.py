@@ -606,25 +606,63 @@ def project_high(ctx, ik, X):
     return _project(X[None], ctx["arr"]["psi_L"][ik:ik + 1])[0]
 
 
-def _moments_high_core(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx,
-                       vector_batch, gram, n_moments, consume):
+def _moments_rows(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx,
+                  vector_batch, gram, n_moments, consume, ket_gather=None):
     S = _project(S, psi_L)
 
     def apply_lift(X):
         HX = _h_stack(X, *hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
         return _lift(X, HX, psi_L, e_L, lam_star)
     if coef is not None:
-        return chebyshev_moment_sum(apply_lift, S, a, b, coef, gram=gram, vec_ndim=2)
+        return chebyshev_moment_sum(apply_lift, S, a, b, coef, gram=gram, vec_ndim=2,
+                                    ket_gather=ket_gather)
     return chebyshev_moments(apply_lift, S, a, b, n_moments, gram=gram, vec_ndim=2,
-                             consume=consume, init=init)
+                             consume=consume, init=init, ket_gather=ket_gather)
+
+
+def _moments_high_core(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx,
+                       vector_batch, gram, n_moments, consume, k_block=None,
+                       ket_gather=None):
+    """Moments of the rows present; ``k_block`` < rows: a ``lax.map`` over row chunks
+    (memory: one chunk's recurrence + FFT working set, plus the whole output)."""
+    kw = dict(sphere_tx=sphere_tx, vector_batch=vector_batch, gram=gram,
+              n_moments=n_moments, consume=consume, ket_gather=ket_gather)
+    n = int(S.shape[0])
+    if not k_block or k_block >= n:
+        return _moments_rows(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, **kw)
+    nch = -(-n // k_block)
+    npad = nch * k_block - n
+
+    def chunks(x, zero=False):
+        if npad:
+            tail = jnp.zeros_like(x[:npad]) if zero else jnp.repeat(x[-1:], npad, axis=0)
+            x = jnp.concatenate([x, tail], axis=0)
+        return x.reshape((nch, k_block) + x.shape[1:])
+    T, Gx, Gy, Gz, Z, mask, V_scf, vnl_E = hargs
+    coef_rows = coef is not None and coef.ndim >= 3 and int(coef.shape[1]) == n
+    xs = dict(S=chunks(S, True), T=chunks(T), Gx=chunks(Gx), Gy=chunks(Gy), Gz=chunks(Gz),
+              Z=chunks(Z), mask=chunks(mask), psi=chunks(psi_L), eL=chunks(e_L),
+              lam=chunks(lam_star), a=chunks(a), b=chunks(b))
+    if coef_rows:
+        xs["coef"] = chunks(jnp.moveaxis(coef, 1, 0))
+
+    def one(c):
+        cf = jnp.moveaxis(c["coef"], 0, 1) if coef_rows else coef
+        return _moments_rows(c["S"], cf, init, (c["T"], c["Gx"], c["Gy"], c["Gz"], c["Z"],
+                                                 c["mask"], V_scf, vnl_E),
+                             c["psi"], c["eL"], c["lam"], c["a"], c["b"], **kw)
+    out = jnp.moveaxis(lax.map(one, xs), 0, 1)          # (n_lead, nch, k_block, ...)
+    out = out.reshape((out.shape[0], nch * k_block) + out.shape[3:])
+    return out[:, :n]
 
 
 _moments_high_jit = jax.jit(_moments_high_core, static_argnames=(
-    "sphere_tx", "vector_batch", "gram", "n_moments", "consume"))
+    "sphere_tx", "vector_batch", "gram", "n_moments", "consume", "k_block", "ket_gather"))
 
 
 def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
-                           consume=None, init=None, mesh=None):
+                           consume=None, init=None, mesh=None, k_block=None,
+                           vector_batch=None, memory_budget=None, source_axes="auto"):
     """Streamed Chebyshev moments of the lifted H on Q-projected sources, all k at once.
 
     ``μ_ℓ = (QS)^† T_ℓ(Ĥ_k) (QS)`` with ``Ĥ_k = (H_lift,k − c_k)/s_k`` on the
@@ -661,24 +699,118 @@ def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
         them) or global arrays already sharded on this mesh.  None (default):
         the single-device kernel, bit-identical to the pre-mesh code.
 
+    k_block, vector_batch : memory knobs — k′ rows per chunk of an in-kernel
+        ``lax.map`` (per device on a mesh) and vectors per chunk of the H apply
+        (FFT working set).  None: planned from XLA's memory analysis of the
+        compiled kernel against ``memory_budget`` bytes (default 80 % of the
+        free device pool; 60 % on a mesh, agreed across processes); the whole
+        output must fit (it is returned) — the plan refuses
+        (``GATE high_band_memory``) when it alone does not, and the caller
+        must then stream k′ subsets or τ rows.  Without memory statistics
+        (CPU): no chunking.  Not with ``consume``.
+    source_axes : mesh only — ``"auto"`` (default), a tuple of mesh axis names
+        or ``()``: the source axis is sharded over these axes and the k′ rows
+        over the others.  Gram moments then gather the ket side over
+        ``source_axes`` once per recurrence step (``lax.all_gather``) and the
+        output is the row panel ``(…, n_src_local, n_src)`` sharded on axis 2.
+        ``"auto"`` picks the split with the least row padding (rows only
+        when ``nk`` fills the devices).
+
     ``μ_0 = (QS)^†(QS)`` is the ``⟨s|Q|s⟩`` of the static-limit complement.
     """
     arr = ctx["arr"]
     if ctx.get("sharded"):
         _check_ctx_mesh(ctx, mesh)
+    if consume is not None and k_block:
+        raise ValueError("k_block chunks the rows; a consume hook carries across them — "
+                         "pass coef= instead")
     if mesh is not None and mesh.devices.size > 1:
         return _moments_high_mesh(ctx, S, coef=coef, n_moments=n_moments, gram=gram,
-                                  consume=consume, mesh=mesh)
+                                  consume=consume, mesh=mesh, k_block=k_block,
+                                  vector_batch=vector_batch, memory_budget=memory_budget,
+                                  source_axes=source_axes)
     S = jnp.asarray(S, jnp.complex128)
     if coef is not None:
         coef = jnp.asarray(coef)
         n_moments = int(coef.shape[-1])
     elif n_moments is None:
         raise ValueError("give n_moments (with consume/init) or coef")
-    return _moments_high_jit(S, coef, init, _h_args(arr), arr["psi_L"], arr["e_L"],
-                             arr["lam_star"], arr["a"], arr["b"],
-                             sphere_tx=ctx["sphere_tx"], vector_batch=ctx["vector_batch"],
-                             gram=bool(gram), n_moments=int(n_moments), consume=consume)
+    vb = ctx["vector_batch"] if vector_batch is None else int(vector_batch)
+    budget = _device_budget(memory_budget)
+    args = (S, coef, init, _h_args(arr), arr["psi_L"], arr["e_L"], arr["lam_star"],
+            arr["a"], arr["b"])
+    static = dict(sphere_tx=ctx["sphere_tx"], gram=bool(gram), n_moments=int(n_moments),
+                  consume=consume)
+    if consume is not None or (budget is None and not k_block):
+        return _moments_high_jit(*args, vector_batch=vb, k_block=k_block, **static)
+    rows = int(S.shape[0])
+    out_bytes = _moments_out_bytes(S, coef, n_moments, gram, rows)
+    key = ("single", tuple(S.shape), None if coef is None else tuple(coef.shape),
+           bool(gram), int(n_moments))
+
+    def build(kb, vb_):
+        return _moments_high_jit.lower(*args, vector_batch=vb_, k_block=kb,
+                                       **static).compile()
+    _, _, compiled, _ = _moments_plan(ctx, key, build, rows, int(S.shape[1]), budget,
+                                      k_block, vb, out_bytes)
+    return compiled(*args)
+
+
+def _moments_out_bytes(S, coef, n_moments, gram, rows):
+    n_src = int(S.shape[1])
+    lead = int(coef.shape[0]) if coef is not None else int(n_moments)
+    return 16.0 * lead * rows * n_src * (n_src if gram else 1)
+
+
+def _moments_plan(ctx, key, build, rows, n_src, budget, k_block, vb, out_bytes):
+    """``(k_block, vector_batch, compiled, need)`` whose compiled footprint fits ``budget``.
+
+    Shrinks the row chunk first, then the H-apply vector chunk; the returned
+    output itself is a floor (refused when it alone exceeds the budget)."""
+    cache = ctx.setdefault("_mom_exec", {})
+    bkey = None if budget is None else round(budget / 2 ** 30)
+    pk = key + (bkey, k_block, vb)
+    plans = ctx.setdefault("_mom_plans", {})
+
+    def get(kb, vb_):
+        k = key + (kb, vb_)
+        if k not in cache:
+            t0 = time.perf_counter()
+            c = build(kb, vb_)
+            cache[k] = (c, _compiled_need(c), time.perf_counter() - t0)
+        return cache[k]
+    if pk in plans:
+        kb, vb_ = plans[pk]
+        c, need, _ = get(kb, vb_)
+        return kb, vb_, c, need
+    if budget is not None and out_bytes > budget:
+        raise ValueError(
+            f"GATE high_band_memory: the moments output alone is {out_bytes / 2**30:.1f} GiB "
+            f"per device; want <= {budget / 2**30:.1f} GiB; fix: call with a subset of k' "
+            "rows or of the coefficient rows (tau nodes) per pass, or more devices")
+    kb = int(k_block) if k_block else rows
+    vb_ = vb
+    for _ in range(24):
+        c, need, tc = get(kb, vb_)
+        if budget is None or need is None or need <= budget:
+            break
+        frac = max(0.0, (budget - out_bytes)) / max(need - out_bytes, 1.0)
+        if kb > 1 and not k_block:
+            kb = max(1, min(kb - 1, int(kb * 0.9 * frac)))
+        elif (vb_ or n_src) > 1:
+            vb_ = max(1, (vb_ or n_src) // 2)
+        else:
+            raise ValueError(
+                f"GATE high_band_memory: one k' row with one vector per chunk needs "
+                f"{need / 2**30:.1f} GiB; want <= {budget / 2**30:.1f} GiB")
+    else:
+        raise ValueError("GATE high_band_memory: moments block search did not converge")
+    log.info(f"  [high-band] moments kernel: k_block {kb}/{rows}, vector batch {vb_}, "
+             f"compiled footprint {need / 2**30 if need else float('nan'):.1f} GiB "
+             f"(output {out_bytes / 2**30:.2f} GiB, budget "
+             f"{budget / 2**30 if budget else float('nan'):.1f} GiB), compile {tc:.1f} s")
+    plans[pk] = (kb, vb_)
+    return kb, vb_, c, need
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1469,9 +1601,16 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
     e_next = en[:, nL] if nL < nb_file else None
     ngkmax = compute_ngkmax(kvecs, crystal.bdot, crystal.ecutwfc, crystal.fft_grid)
     if mesh is not None and mesh.devices.size > 1:
+        # Every rank builds H for EVERY k (small: T, G lists, projectors) so that all
+        # ranks issue the same compile sequence (GATE cross_rank_compile_agreement:
+        # per-k shapes differ, a rank-dependent k subset would compile different
+        # programs); the heavy per-k work below (Ψ_L read, Rayleigh-Ritz, u_occ_r)
+        # runs on the rank's own rows only, at uniform padded shapes.
+        H_all = [setup_H_k_from_kvec(kvecs[k], V_scf, vnl_setup, crystal, None,
+                                     V_loc_r=V_loc, ngkmax=ngkmax) for k in range(nk)]
+
         def row_inputs(ks):
-            Hs = [setup_H_k_from_kvec(kvecs[k], V_scf, vnl_setup, crystal, None,
-                                      V_loc_r=V_loc, ngkmax=ngkmax) for k in ks]
+            Hs = [H_all[k] for k in ks]
             ps = wfn.load_process_local(bands=(0, nL), k=list(ks))
             gvl = np.asarray(wfn.gvecs(k=list(ks)))
             ngf = np.asarray(wfn.ngk_valid(k=list(ks)))
@@ -1479,8 +1618,11 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
                 if int(Hs[i].nG) != int(ngf[i]):
                     raise ValueError(_REFUSE + f"k={k}: H sphere holds {Hs[i].nG} G, the "
                                      f"WFN {ngf[i]}; the .save and WFN are not one calculation")
-            P_ = jnp.stack([regather_to_h_order(ps[i, :, :, :ngf[i]], gvl[i, :ngf[i]], Hs[i],
-                                                crystal.fft_grid) for i in range(len(ks))])
+            valid = np.arange(gvl.shape[1])[None, :] < ngf[:, None]          # (len, ngk_file)
+            gvl = np.where(valid[..., None], gvl, 0)
+            ps = ps * jnp.asarray(valid)[:, None, None, :].astype(ps.dtype)
+            P_ = jnp.stack([regather_to_h_order(ps[i], gvl[i], Hs[i], crystal.fft_grid)
+                            for i in range(len(ks))])
             E_ = en[np.asarray(ks), :nL]
             if rayleigh_ritz:
                 P_, E_ = _rayleigh_ritz(Hs, P_)

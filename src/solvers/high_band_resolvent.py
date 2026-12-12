@@ -424,7 +424,8 @@ def _moment_inner(gram, vec_ndim):
 
 
 def chebyshev_moments(apply_H: Callable, S, a, b, n_moments: int, *, gram: bool = False,
-                      vec_ndim: int = 1, consume: Callable | None = None, init=None):
+                      vec_ndim: int = 1, consume: Callable | None = None, init=None,
+                      ket_gather: Callable | None = None):
     """Streamed Chebyshev moments ``μ_ℓ = S^† T_ℓ(Ĥ) S``, ``ℓ = 0 … n_moments−1``.
 
     ``Ĥ = (H − c)/s`` on ``[a, b]`` as in :func:`chebyshev_apply`; ``H``
@@ -456,7 +457,13 @@ def chebyshev_moments(apply_H: Callable, S, a, b, n_moments: int, *, gram: bool 
         index coefficient tables with ``lax.dynamic_index_in_dim`` or
         ``table[..., ℓ]``.  None stacks every moment (tests; memory
         ``n_moments × |μ|``).
-    init : initial carry for ``consume``.
+    init : initial carry for ``consume``, or a callable ``init(μ_0)`` returning it
+        (when the moment shape is only known once ``μ_0`` exists).
+    ket_gather : Gram only — ``v -> v_all``: the KET side of every inner
+        product is ``ket_gather(v)`` (e.g. a ``lax.all_gather`` of the source
+        axis inside ``shard_map``), so ``S`` may hold a source shard and the
+        moments are the ``(n_src_local, n_src_all)`` panel.  One gather per
+        recurrence step (``v_ℓ``; both doubling formulas reuse it).
 
     Returns
     -------
@@ -475,36 +482,44 @@ def chebyshev_moments(apply_H: Callable, S, a, b, n_moments: int, *, gram: bool 
         raise ValueError(f"S of shape {S.shape} has no source axis before {vec_ndim} "
                          "vector axes")
     ip = _moment_inner(gram, vec_ndim)
+    if gram and ket_gather is not None:
+        ket = ket_gather
+    else:
+        ket = lambda v: v
     scaled = _scaled_operator(apply_H, a, b, S.ndim)
-    mu0 = ip(S, S)
+    S_k = ket(S)
+    mu0 = ip(S, S_k)
     if consume is None:
         init = jnp.zeros((n,) + mu0.shape, mu0.dtype)
 
         def consume(acc, ell, mu):
             return lax.dynamic_update_index_in_dim(acc, mu.astype(acc.dtype), ell, 0)
+    elif callable(init):
+        init = init(mu0)
     carry = consume(init, 0, mu0)
     if n == 1:
         return carry
     v1 = scaled(S)
-    mu1 = ip(v1, S)
+    mu1 = ip(v1, S_k)
     carry = consume(carry, 1, mu1)
     n_full = (n - 2) // 2
 
     def body(ell, st):
         vm, vl, c = st
         vp = 2.0 * scaled(vl) - vm
-        c = consume(c, 2 * ell, 2.0 * ip(vl, vl) - mu0)
-        c = consume(c, 2 * ell + 1, 2.0 * ip(vp, vl) - mu1)
+        vl_k = ket(vl)
+        c = consume(c, 2 * ell, 2.0 * ip(vl, vl_k) - mu0)
+        c = consume(c, 2 * ell + 1, 2.0 * ip(vp, vl_k) - mu1)
         return vl, vp, c
 
     _, vl, carry = lax.fori_loop(1, n_full + 1, body, (S, v1, carry))
     if n % 2 == 1:
-        carry = consume(carry, n - 1, 2.0 * ip(vl, vl) - mu0)
+        carry = consume(carry, n - 1, 2.0 * ip(vl, ket(vl)) - mu0)
     return carry
 
 
 def chebyshev_moment_sum(apply_H: Callable, S, a, b, coef, *, gram: bool = False,
-                         vec_ndim: int = 1):
+                         vec_ndim: int = 1, ket_gather: Callable | None = None):
     """``Σ_ℓ coef[j, …, ℓ] μ_ℓ`` from streamed moments (:func:`chebyshev_moments`).
 
     The scalar/matrix analogue of :func:`chebyshev_apply`: with resolvent or
@@ -529,9 +544,12 @@ def chebyshev_moment_sum(apply_H: Callable, S, a, b, coef, *, gram: bool = False
         c = lax.dynamic_index_in_dim(coef, ell, axis=coef.ndim - 1, keepdims=False)
         return acc + _lead(c, nd).astype(dtype) * mu[None]
 
-    init = jnp.zeros((coef.shape[0],) + mshape, dtype)
+    if gram and ket_gather is not None:
+        init = lambda mu0: jnp.zeros((coef.shape[0],) + mu0.shape, dtype)
+    else:
+        init = jnp.zeros((coef.shape[0],) + mshape, dtype)
     return chebyshev_moments(apply_H, S, a, b, n, gram=gram, vec_ndim=vec_ndim,
-                             consume=consume, init=init)
+                             consume=consume, init=init, ket_gather=ket_gather)
 
 
 # ═══════════════════════════════════════════════════════════════════════
