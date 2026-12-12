@@ -378,6 +378,40 @@ def resident_mode_model(fit: GNModeFit, meta, sym, mesh_xy, *, eta_ev: float,
     return handle, meta_t
 
 
+#: Largest relative Frobenius difference allowed between the store's own W_c(0)
+#: (read back through the tangential readers) and -sum_j u_j u_j^dag of the fit.
+READBACK_TOL = 1.0e-8
+
+
+def model_readback(fit: GNModeFit, handle, meta_t, mesh_xy, *, print_fn=None) -> float:
+    """The carrier check: W_c(q, 0) of the written store, read back on the fitted rows by
+    the tangential consumer's own synthesis (``gw.mpa.sigma.tangential_static_wc``: factor
+    read, canonical->packed order, little-group and fixed-q projections), against
+    ``-sum_j u_j u_j^dag`` of the fit (Eq. M3 at z = 0).  A transposed or conjugated
+    factor, a q-row or centroid-order mismatch, a wrong ``b`` normalization or a model
+    the projections change all fail it.  Returns the max relative Frobenius error and
+    stores it in ``fit.census['readback_rel']``; refuses above :data:`READBACK_TOL`.
+    """
+    from common.collectives import gather_to_host
+    from .mpa.sigma import tangential_static_wc
+    got = gather_to_host(tangential_static_wc(handle, meta_t, mesh_xy=mesh_xy,
+                                              rows=fit.full_rows))
+    worst = 0.0
+    for iq in range(int(fit.omega.shape[0])):
+        u = fit.u[iq, :, :int(fit.K[iq])]
+        ref = -(u @ u.conj().T)
+        worst = max(worst, float(np.linalg.norm(got[iq] - ref) / max(np.linalg.norm(ref), 1e-300)))
+    fit.census["readback_rel"] = worst
+    if print_fn is not None:
+        log.info(f"  GN-PPM mode store read-back: max_q |W_c,store(0) - W_c,fit(0)|_F / |.|_F = "
+                 f"{worst:.3e} (gate {READBACK_TOL:.0e})")
+    if not worst <= READBACK_TOL:
+        raise ValueError(
+            f"GATE gn_modes_readback: the tangential store reads back W_c(0) {worst:.3e} away "
+            "from the fit; want the carrier to hold the fitted model")
+    return worst
+
+
 def compute_sigma_c_modes_omega_grid(wfns, fit: GNModeFit, meta, sym, mesh_xy, *, config,
                                      plan=None, fixed_quadrature_session=None,
                                      request_for=None, omega_grid_ry=None, print_fn=print):
@@ -406,6 +440,7 @@ def compute_sigma_c_modes_omega_grid(wfns, fit: GNModeFit, meta, sym, mesh_xy, *
         ansatz=str(getattr(config.compute_mode, "value", config.compute_mode))).resolved_ry
     handle, meta_t = resident_mode_model(fit, meta, sym, mesh_xy, eta_ev=reg * RYD_TO_EV)
     mesh_xy = meta.mu_basis.mesh_xy
+    model_readback(fit, handle, meta_t, mesh_xy, print_fn=print_fn)
     efermi_dev, E_cond, H_val, cond_mask, val_mask = _prepare_energy_only_state(enk_full, occ_full)
     efermi_ry = float(jax.device_get(efermi_dev))
     request = None if request_for is None else request_for(efermi_ry)
