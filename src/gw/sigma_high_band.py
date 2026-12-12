@@ -1239,7 +1239,7 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     n_a, n_tau)``, ``tau``, ``alpha``, ``e_ref``, the star map and cost figures.
     """
     import time
-    from .complement_green import fit_interpolating_vectors, point_phase, product_points
+    from .complement_green import point_phase, product_points
     st = _tail_setup(fit=fit, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
                      band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn,
                      e_margin_ry=e_margin_ry, rcond=rcond, static_only=False,
@@ -1392,7 +1392,9 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
         A[int(star_of[k])] += float(rows[ir]["m"]) / float(star_size[star_of[k]]) * Ae
     lap("(X7) assembly (host)")
     wall = time.perf_counter() - st["t0"]
+    from .screening_compressed import _digest
     msg = (f"sigma_high_band (T3, {route} G): N_xi {n_xi} ({xi_ratio:g} N_mu), X {X}, "
+           f"points {_digest(pts)}, "
            f"{len(tau)} Laplace nodes, degree {p1 - 1}, {len(entries)} entries, "
            f"{n_apply} H-applications, total {wall:.1f} s; "
            + "; ".join(f"{k} {v:.1f} s" for k, v in prof.items()))

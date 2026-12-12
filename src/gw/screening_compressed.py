@@ -868,6 +868,27 @@ def _backproj_block_bytes():
     return nbytes
 
 
+def _admit_block(fn, args_of, block, nd, budget, label):
+    """The largest point block (a multiple of ``nd``, <= ``block``) whose compiled per-device
+    footprint (XLA memory analysis: temporaries + output) fits ``budget`` bytes: the stage
+    is priced by the program that runs it (AGENTS.md, memory).  None budget: ``block``."""
+    from . import high_band_response as hbr
+    if budget is None:
+        return block
+    for _ in range(16):
+        need = hbr._compiled_need(fn.lower(*args_of(block)).compile())
+        if need is None or need <= budget:
+            log.info(f"  [high-band compressed] {label}: {block} points per block, compiled "
+                     f"footprint {(need or 0) / 2**30:.1f} GiB per device (budget "
+                     f"{budget / 2**30:.1f} GiB)")
+            return block
+        if block <= nd:
+            raise ValueError(f"GATE high_band_memory: {label} needs {need / 2**30:.1f} GiB per "
+                             f"device at {nd} points per block; budget {budget / 2**30:.1f} GiB")
+        block = max(nd, int(block * 0.9 * budget / need) // nd * nd)
+    return block
+
+
 def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=None,
                     block_bytes=None, M=None, mesh=None):
     """(B7) ``K X`` restricted to the density spheres, before the v^1/2 factor.
@@ -883,6 +904,7 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=N
     k'-sharded; per block and term one all-to-all of the sphere vectors (k' rows ->
     points), the partial (D_q, m) of each device's points summed once at the end.
     """
+    from . import high_band_response as hbr
     ns = int(ctx["ns"])
     nk = int(ctx["nk"])
     nd = _nd(mesh)
@@ -894,6 +916,7 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=N
     nxi = len(pts)
     if nxi % nd:
         raise ValueError(f"GATE high_band_compressed_rows: {nxi} points on {nd} devices")
+    auto_block = block is None
     if block is None:
         if block_bytes is None:
             block_bytes = _backproj_block_bytes()
@@ -930,19 +953,24 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=N
     conv = _rows_fn(_backproj_body, mesh, ("K", "K", "K", "R", "R", "R", "R", "R", "R", "R",
                                            "R", "R", "R"), "C2", kgrid=kgrid, grid=grid, ns=ns)
     proj = _rows_fn(_bproj_body, mesh, ("C2", "R", "R", "R"), "K", grid=grid)
+    def conv_args(t0, t1, s):
+        cols = jnp.arange(t0 * ns, t1 * ns)
+        Rb, phb, psib = R[:, :, cols], ph[:, cols], psi[:, :, cols]
+        if M is None:
+            e_s, Rs = eta[s], Rb
+        else:
+            e_s, Rs = eta, jnp.einsum("kab,kbj->kaj", M[s], Rb)
+        return (e_s, Rs, mask, flat, mask_all, ph_box, phb, ucon, psib, B[s], order_j, refl_j, qg)
+    if auto_block:
+        block = _admit_block(conv, lambda b: conv_args(0, b, 0), block, nd,
+                             hbr._device_budget(None, mesh if _axes(mesh) else None),
+                             "back-projection")
     out = None
     for t0 in range(0, nxi, block):
         t1 = min(nxi, t0 + block)
-        cols = jnp.arange(t0 * ns, t1 * ns)
-        Rb, phb, psib = R[:, :, cols], ph[:, cols], psi[:, :, cols]
         T = [None] * nu_f
         for s in range(B.shape[0]):
-            if M is None:
-                e_s, Rs = eta[s], Rb
-            else:
-                e_s, Rs = eta, jnp.einsum("kab,kbj->kaj", M[s], Rb)
-            c = conv(e_s, Rs, mask, flat, mask_all, ph_box, phb, ucon, psib, B[s],
-                     order_j, refl_j, qg)
+            c = conv(*conv_args(t0, t1, s))
             iu = int(freq[s])
             T[iu] = c if T[iu] is None else T[iu] + c
         part = proj(T, [Y[t0:t1] for Y in Yq], flat_q, box_q)
@@ -973,6 +1001,12 @@ def _orth_new(Q, B, rtol):
     s_h = np.asarray(s)
     k = int(np.sum(s_h > rtol))
     return U[:, :k]
+
+
+def _digest(pts):
+    """Short fingerprint of a point set (compare runs: same digest = same points)."""
+    import hashlib
+    return hashlib.sha1(np.asarray(pts, np.int64).tobytes()).hexdigest()[:10]
 
 
 def _m1_spills(M1, mesh):
@@ -1058,6 +1092,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     t0 = time.perf_counter()
     cells = _field_cells(y_train, flat_q, grid, mesh)
     pts1 = select_points(ctx, cells, n_xi, mesh=mesh)
+    st["points_digest"] = [_digest(pts1)]
     t0 = tick("points1", t0)
     U1, R1, rk1 = build_sources(ctx, cells, pts1, mesh=mesh)
     del cells
@@ -1116,6 +1151,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             del M1, R1
             cells2 = _field_cells([jnp.concatenate(ys, axis=1) for ys in y2], flat_q, grid, mesh)
             pts2 = select_points(ctx, cells2, n_xi, seed=23, mesh=mesh)
+            st["points_digest"].append(_digest(pts2))
             t0 = tick("points2", t0)
             U2, R2, rk2 = build_sources(ctx, cells2, pts2, mesh=mesh)
             del cells2
@@ -1155,7 +1191,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     log.info(f"  [high-band compressed] {_nd(mesh)} device(s), N_xi {n_xi}, terms {kern['n_terms']} (degree "
              f"{kern['degree']}), source rank {st['source_rank1']}, block-2 dims "
              f"{st.get('block2_dims')}, H-applies {st['h_applies1']} + "
-             f"{st.get('h_applies2', 0)}, {st['seconds']:.1f} s "
+             f"{st.get('h_applies2', 0)}, points {st['points_digest']}, {st['seconds']:.1f} s "
              f"({', '.join(f'{k} {v:.1f}' for k, v in st['times'].items())})")
     return corr, st
 
