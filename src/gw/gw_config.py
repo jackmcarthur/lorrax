@@ -1750,8 +1750,9 @@ _DEFAULTS = {
     #        inner response action's relative residual.
     #   high_band_field_block: fields per batched chi_H pass (a memory
     #        knob: each field carries one source per (k, occupied band));
-    #        0 = all rank(F) fields of a q in one pass.  The outer Galerkin closure
-    #        always solves every column at once.
+    #        0 = chosen by the backend from the compiled footprint vs free
+    #        device memory (CPU: one block); an explicit block is shrunk
+    #        to fit.  The outer Galerkin closure always treats every column.
     #   high_band_outer_max_iter / high_band_inner_max_iter /
     #   high_band_max_degree: explicit caps (outer Galerkin Krylov blocks,
     #        inner Krylov iterations of the sternheimer backend, Chebyshev
