@@ -817,16 +817,29 @@ def _stack_fields(fp, nxi_pad, width):
                                  for f in fu]) for fu in fp])
 
 
+#: Device bytes the k' streaming plans for (moments chunk, forms tiles, back-projection
+#: blocks): the per-process working set above the replicated context and fields.  The
+#: lane-L3 memory knob — lower it for lower peaks at more kernel launches.
+LAYOUT_BYTES = 16 * 2 ** 30
+
+
+def _balanced(n, cap):
+    """The smallest equal split of ``n`` into pieces of at most ``cap``: the piece size."""
+    cap = max(1, min(int(n), int(cap)))
+    return -(-int(n) // (-(-int(n) // cap)))
+
+
 def _plan_sizes(budget, *, n_s, nkp, r, X, nq, n_u, n_r, ns, nxi, tile, block):
-    """k' chunk (moments), forms tile and back-projection block (points), from one budget
-    (agreed over processes, so every process compiles the same shapes)."""
+    """k' chunk (moments), forms tile and back-projection block (points), balanced (equal
+    pieces, padding < one piece), from one budget agreed over processes (every process
+    compiles the same shapes)."""
     if budget is None:                       # CPU: no memory statistics
         return nkp, int(tile or nxi), int(block or min(nxi, 64))
-    chunk = max(1, min(nkp, int(0.25 * budget // (16.0 * n_s * r * r))))
+    chunk = _balanced(nkp, 0.4 * budget // (16.0 * n_s * r * r))
     col = 16.0 * X * (2 * nq + 3)
-    t = int(tile or max(1, min(nxi, int(0.08 * budget // (col * ns)))))
+    t = int(tile or _balanced(nxi, 0.15 * budget // (col * ns)))
     per_pt = 16.0 * n_r * (4 * ns * ns + 2 * nq * ns * ns + nq * ns + n_u * nq)
-    b = int(block or max(1, min(nxi, int(0.08 * budget // per_pt))))
+    b = int(block or _balanced(nxi, 0.15 * budget // per_pt))
     return chunk, t, b
 
 
@@ -1007,6 +1020,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
            for Q, f in zip(Qf, fields)):
         two_blocks = False            # span F = every v > 0 row (range of K): j = 1 is exact
     budget = _agreed_budget()
+    budget = None if budget is None else min(budget, float(LAYOUT_BYTES))
     pref = float(ctx["n_deg"]) / nk
 
     def tick(name, t0):
@@ -1200,6 +1214,18 @@ def wedge_corrections(state, z, *, stats=None, role=""):
         corr, st = compressed_closure(state["ctx"], state["fields"], state["freqs"],
                                       n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
                                       report=rep, mesh=state.get("mesh"))
+        import os
+        if os.environ.get("LORRAX_L3_SELFCHECK", "") and jax.process_count() > 1:
+            # debug: the one-process closure on the SAME inputs, on every process
+            nk = int(state["ctx"]["nk"])
+            ref, st1 = compressed_closure(state["ctx"], state["fields"], state["freqs"],
+                                          n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
+                                          slots=(np.arange(nk), np.ones(nk)))
+            worst = max(float(np.linalg.norm(corr[u][iq] - ref[u][iq])
+                              / max(np.linalg.norm(ref[u][iq]), 1e-300))
+                        for u in ref for iq in range(len(ref[u])))
+            log.info(f"  [high-band compressed] L3 self-check: max |dB_P - dB_1|/|dB_1| = "
+                     f"{worst:.3e}; points crc P {st['points_crc']} vs 1 {st1['points_crc']}")
         state["cache"].update(corr)
         if stats is not None:
             stats.append(dict(role=role, backend="compressed",
