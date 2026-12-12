@@ -606,7 +606,7 @@ def _sources_q_svd(Sg, psi_L_k, *, ns):
     return S - jnp.einsum("jb,bsg->jsg", ov, psi_L_k)
 
 
-def build_sources(ctx, fset, pts, *, kidx=None, rcond=1e-12, slab_bytes=5e8):
+def build_sources(ctx, fset, pts, *, kidx=None, rcond=1e-12, slab_bytes=None):
     """(B3) interpolating vectors of the k' rows ``kidx`` (default: all), mapped to the k'
     spheres, Q-projected, compressed to an orthonormal range basis.
 
@@ -645,6 +645,7 @@ def build_sources(ctx, fset, pts, *, kidx=None, rcond=1e-12, slab_bytes=5e8):
     mq = max(int(f["Y"].shape[0]) + int(f["Y"].shape[1]) for f in fset)
     # slab rows independent of the number of rows a process owns: the per-k' arithmetic
     # (and its roundoff, which the pseudo-inverse amplifies) is the same for every layout
+    slab_bytes = 0.1 * LAYOUT_BYTES if slab_bytes is None else float(slab_bytes)
     slab = max(1, int(slab_bytes // (16.0 * ((3 * nk + len(fset)) * nxi + mq))))
     # P P^dag per k' (rows = the points), then its pseudo-inverse
     PP = jnp.concatenate([_fit_gram_rows(pts_j[i:i + slab], *ops)
