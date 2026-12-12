@@ -86,6 +86,99 @@ def explicit_sigma_high(c_qhb, e_qh, model_q, E, *, eta, nk):
 
 
 # ═══════════════════════════════════════════════════════════════════════
+#  (X2)/(X3) coefficient basis, dual functions and pair sources on the FFT box
+#
+#  Box conventions (one owner for both routes, so they are the same sum):
+#    φ(r)  = Σ_G u(G) e^{iG·r}            (inverse transform, norm='forward')
+#    f̃(G) = (1/N) Σ_r f(r) e^{−iG·r}     (forward transform, norm='forward')
+#  so ρ̃_ah(G) = f̃[φ_a φ*_h e^{iG₀·r}](G) is the dimensionless pair
+#  convolution of unit-normalised coefficient vectors that V = Z†vZ with
+#  v = 8π/(Ω|q+G|²) expects (BerkeleyGW's M_nm(G)).
+# ═══════════════════════════════════════════════════════════════════════
+
+def _plan(grid, sign):
+    from common.fourier_plan import LocalFourierPlan
+    return LocalFourierPlan(tuple(int(n) for n in grid), (-3, -2, -1), sign=sign,
+                            norm="forward")
+
+
+def scatter_to_box(coef, flat_idx, grid):
+    """``(…, nG)`` sphere coefficients -> ``(…, *grid)`` box function φ(r).
+
+    ``flat_idx (nG,)`` int: each sphere G's flat box index (G mod N, C order);
+    pad slots must carry zero coefficients (``.add`` keeps them harmless).
+    """
+    n = int(np.prod(grid))
+    lead = coef.shape[:-1]
+    box = jnp.zeros(lead + (n,), dtype=jnp.complex128).at[..., flat_idx].add(coef)
+    return _plan(grid, +1)(box.reshape(lead + tuple(grid)))
+
+
+def gather_from_box(f_box, flat_idx, grid, mask=None):
+    """``(…, *grid)`` f(r) -> ``(…, nG)`` f̃(G) at the sphere's flat indices."""
+    lead = f_box.shape[:-3]
+    ft = _plan(grid, -1)(f_box.astype(jnp.complex128)).reshape(lead + (-1,))
+    out = ft[..., flat_idx]
+    return out if mask is None else out * mask
+
+
+def umklapp_phase(G0, grid):
+    """``e^{iG₀·r}`` on the box, ``G0 (3,)`` int Miller (crystal) components."""
+    axes = [np.arange(int(n)) / float(n) for n in grid]
+    rr = np.meshgrid(*axes, indexing="ij")
+    arg = 2.0 * np.pi * sum(float(G0[i]) * rr[i] for i in range(3))
+    return jnp.asarray(np.exp(1j * arg))
+
+
+def coulomb_dual_basis(Z, v, *, rcond=1e-12):
+    """(X3) T1 dual coefficients ``Ẑ = diag(v) Z V⁺`` with ``V = Z† diag(v) Z``.
+
+    ``Z (D, N_b)`` ζ̃_q on the density sphere at q, ``v (D,)`` v(q+G) (Ry, 1/Ω
+    inside, 0 at q+G = 0).  ``c = Ẑ† ρ̃`` is then the Coulomb-metric fit
+    ``V⁻¹ Z† v ρ̃`` (X2).  V⁺ is the eigen-pseudo-inverse with relative cutoff
+    ``rcond`` (V_q=0 has no head, so it can be singular along a constant).
+    Returns ``(Ẑ (D, N_b), V (N_b, N_b))``.
+    """
+    from distrib_la import eigh_local
+    Z = jnp.asarray(Z)
+    vZ = jnp.asarray(v)[:, None] * Z
+    V = jnp.conj(Z).T @ vZ
+    V = 0.5 * (V + jnp.conj(V).T)
+    w, U = eigh_local(V)
+    keep = w > rcond * jnp.max(w)
+    winv = jnp.where(keep, 1.0 / jnp.where(keep, w, 1.0), 0.0)
+    Vp = (U * winv[None, :]) @ jnp.conj(U).T
+    return vZ @ Vp, V
+
+
+def pair_sources(phi_a, dual_box, phase, flat_idx, grid, mask=None):
+    """(X3) ``s_{aβ}(G') = f̃[φ_a e^{iG₀·r} conj(ẑ_β)](G')`` on the target sphere.
+
+    Parameters
+    ----------
+    phi_a : ``(n_a, ns, *grid)`` — QP orbitals at k on the box (cell parts).
+    dual_box : ``(N_b, *grid)`` — the dual basis functions ẑ_β(r) at q.
+    phase : ``(*grid)`` — ``e^{iG₀·r}`` for k − q = k' + G₀.
+    flat_idx, mask : the orbital sphere at k' (``(nG,)``).
+
+    Returns ``(n_a, N_b, ns, nG)``; ⟨u_h|s_{aβ}⟩ = c_{ah,β} for every u_h on
+    that sphere (Parseval on the box), before any projection.
+    """
+    prod = (phi_a * phase)[:, None] * jnp.conj(dual_box)[None, :, None]
+    return gather_from_box(prod, flat_idx, grid, mask)
+
+
+def pair_density(phi_a, phi_h, phase, flat_idx, grid):
+    """ρ̃_ah(G) = f̃[Σ_s φ_{a,s} φ*_{h,s} e^{iG₀·r}](G) on a density sphere.
+
+    ``phi_a (n_a, ns, *grid)``, ``phi_h (n_h, ns, *grid)`` -> ``(n_a, n_h, nD)``.
+    The reference route for (X2): it never forms a dual function.
+    """
+    prod = jnp.einsum("as...,hs...->ah...", phi_a, jnp.conj(phi_h)) * phase
+    return gather_from_box(prod, flat_idx, grid)
+
+
+# ═══════════════════════════════════════════════════════════════════════
 #  (X4) the Laplace rule on the non-crossing tail interval
 # ═══════════════════════════════════════════════════════════════════════
 
