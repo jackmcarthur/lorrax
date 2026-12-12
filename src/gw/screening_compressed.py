@@ -271,7 +271,8 @@ def _comm(name, nbytes, mesh, kind):
     n = int(mesh.devices.size)
     if n == 1:
         return
-    f = {"all_to_all": (n - 1) / n, "reduce_scatter": (n - 1) / n, "all_reduce": 2.0 * (n - 1) / n}[kind]
+    f = {"all_to_all": (n - 1) / n, "reduce_scatter": (n - 1) / n, "all_reduce": 2.0 * (n - 1) / n,
+         "all_gather": float(n - 1)}[kind]                       # all_gather: nbytes = own block
     _COMM[name] = _COMM.get(name, 0.0) + f * float(nbytes)
 
 
@@ -524,7 +525,7 @@ def select_points(ctx, cells, n_xi, *, mesh=None, seed=11, oversample=32, m_q=No
         _place(_pad_to(uc, nrp, 1), mesh, None, ax, None),
         _place(np.pad(np.stack(ph), ((0, 0), (0, 0), (0, nrp - n_r))), mesh, None, None, ax),
         cells, _place(np.stack(gs), mesh), _place(np.stack(hs), mesh))
-    _comm("pivot broadcasts (C1)", 16.0 * (n_sk + 2) * int(n_xi), mesh, "all_reduce")
+    _comm("pivot all_gathers (C1)", 16.0 * (n_sk + 2) * int(n_xi), mesh, "all_gather")
     return cg.product_points(Y, int(n_xi), mesh=mesh, n_valid=n_r)
 
 

@@ -1274,7 +1274,7 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
                                  sc._place(e_tab, mesh))
     del gb, ub, phs
     lap("sketch")
-    sc._comm("pivot broadcasts (C1)", 16.0 * (int(Y.shape[0]) + 2) * n_xi, mesh, "all_reduce")
+    sc._comm("pivot all_gathers (C1)", 16.0 * (int(Y.shape[0]) + 2) * n_xi, mesh, "all_gather")
     pts = product_points(Y, n_xi, mesh=mesh, n_valid=n_r)
     del Y
     lap("points (pivoted QR)")

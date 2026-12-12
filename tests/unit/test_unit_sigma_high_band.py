@@ -897,7 +897,7 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch, cpu_mesh_2x2):
     assert errs[(9.0, "chunked", True)] < 1e-6 and mesh_vs_one < 1e-10
 
 
-def test_product_points_matches_lapack_qrcp():
+def test_product_points_matches_lapack_qrcp(cpu_mesh_2x2):
     """complement_green.product_points (device pivoted Gram–Schmidt) == LAPACK geqp3 pivots.
 
     A random complex (n_s × n_r) sketch with a decaying column scale (distinct
@@ -915,6 +915,10 @@ def test_product_points_matches_lapack_qrcp():
     got = product_points(Y, n_xi)
     assert set(got.tolist()) == set(piv[:n_xi].tolist())
     assert len(set(got.tolist())) == n_xi
+    # columns split over an emulated 2x2 mesh (402 -> 404 padded columns): same pivots
+    Yp = np.concatenate([Y, np.zeros((n_s, 2))], axis=1)
+    on_mesh = product_points(Yp, n_xi, mesh=cpu_mesh_2x2, n_valid=n_r)
+    assert on_mesh.tolist() == got.tolist()
 
 
 def test_product_points_orbit_closed():

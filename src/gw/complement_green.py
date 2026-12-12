@@ -169,9 +169,9 @@ def product_points(sketch, n_xi, *, orbit=None, mesh=None, n_valid=None):
     ``mesh`` (plain pivoting): the box points (columns) are split over every rank of
     the run's ('x', 'y') mesh, ``P(None, ('x', 'y'))``; ``sketch`` may already be a
     global array in that layout (columns zero-padded to a multiple of the rank count,
-    ``n_valid`` the real column count).  Per step one gather of the ranks' largest
-    residual norms and one (exact, single-contributor) sum broadcast the pivot column;
-    the norm downdate is rank-local.  None: one device.
+    ``n_valid`` the real column count).  Per pivot ONE all_gather of every rank's best
+    column (with its residual norm and index) picks and broadcasts the pivot; the norm
+    downdate is rank-local.  None: one device.
     """
     if orbit is None:
         if mesh is None:
@@ -271,7 +271,6 @@ def _pivoted_gram_schmidt_program(mesh, n_xi, n_valid):
     replicated.  One rank: the serial algorithm, operation for operation."""
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
-    from lxkit import ordered_psum
     ax = tuple(mesh.axis_names)
 
     def body(Y):
@@ -285,11 +284,13 @@ def _pivoted_gram_schmidt_program(mesh, n_xi, n_valid):
         def step(t, st):
             Q, norms, piv = st
             j = jnp.argmax(norms)
-            vals = jax.lax.all_gather(norms[j], ax)                 # every rank's best
-            w = jnp.argmax(vals)                                    # first rank holding the max
-            p = jax.lax.all_gather(col[j].astype(jnp.int32), ax)[w]
+            # ONE collective per pivot: every rank's best column with its norm and index
+            mine_best = jnp.concatenate([Y[:, j], jnp.stack([norms[j], col[j]]).astype(Y.dtype)])
+            cand = jax.lax.all_gather(mine_best, ax)                # (P, n_s + 2)
+            w = jnp.argmax(jnp.real(cand[:, n_s]))                  # first rank holding the max
+            p = jnp.real(cand[w, n_s + 1]).astype(jnp.int32)
             mine = w == me
-            y = ordered_psum(jnp.where(mine, Y[:, j], 0.0), ax)     # one nonzero term: exact
+            y = cand[w, :n_s]                                       # the owner's column, exact
             for _ in range(2):                                  # re-orthogonalise once
                 y = y - Q @ (jnp.conj(Q).T @ y)
             y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
