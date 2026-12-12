@@ -348,3 +348,37 @@ def test_chebyshev_moments_high_match_excluded_band_sum(si):
     print(f"V1 moments (lifted H, Q S): rel err {worst:.1e}, degree {p1 - 1}, "
           f"H-applications {p1 // 2}")
     assert worst < 1e-10
+
+
+def test_field_blocks_are_exact_and_memory_bounded(si):
+    """Fixed-shape field blocks (zero-padded tail) give the unblocked action; a memory budget
+    picks the block from XLA's compiled footprint and one compile serves every q.
+
+    Fails if: the padded tail columns leak into the result or the info, block
+    boundaries reorder columns, the plan ignores the budget (footprint > budget), or
+    a second q recompiles the kernel."""
+    ctx, hbr = si["ctx"], si["hbr"]
+    phi, nq = _fields(si, 1, r=5, seed=21)
+    ref = np.asarray(hbr.apply_chi_high(ctx, 1, 2j, phi, backend="cg", tol=1e-10))
+    blk, info = hbr.apply_chi_high(ctx, 1, 2j, phi, backend="cg", tol=1e-10, field_block=2,
+                                   return_info=True)
+    assert info["field_block"] == 2 and len(info["solver"]) == 3
+    assert info["solver"][-1]["iterations"].shape[-1] == 1
+    err = _rel(np.asarray(blk), ref)
+    one = hbr.apply_chi_high(ctx, 1, 2j, phi[:, :1], backend="cg", tol=1e-10, field_block=4,
+                             return_info=True)[1]
+    need4 = one["kernel_bytes"]
+    budget = 0.6 * need4                       # forces a block below 4
+    rb, ib = hbr.apply_chi_high(ctx, 1, 2j, phi, backend="cg", tol=1e-10,
+                                memory_budget=budget, return_info=True)
+    n_exec = len(ctx["_chi_exec"])
+    rq0 = hbr.apply_chi_high(ctx, 0, 2j, phi, backend="cg", tol=1e-10,
+                             memory_budget=budget, return_info=True)[1]
+    print(f"V1 field blocks: exact {err:.1e}; budget {budget / 2**20:.0f} MiB -> block "
+          f"{ib['field_block']} ({ib['kernel_bytes'] / 2**20:.0f} MiB); executables after "
+          f"a second q {n_exec} -> {len(ctx['_chi_exec'])}")
+    assert err < 1e-13
+    assert ib["kernel_bytes"] <= budget and ib["field_block"] < 4
+    assert _rel(np.asarray(rb), ref) < 1e-13
+    assert rq0["field_block"] == ib["field_block"]
+    assert len(ctx["_chi_exec"]) == n_exec            # q = 0 reuses q = 1's kernel
