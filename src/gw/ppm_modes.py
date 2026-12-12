@@ -91,7 +91,7 @@ MODE_NOISE_FACTOR = 100.0
 #: Physical floor of the cut (relative to the largest sigma): weakly screened directions
 #: below it are not fitted (their two-sample poles are noise-set, at low Omega inside the
 #: QP window); they are served by ``MODE_WEAK`` (config ``ppm_mode_sigma_phys``).
-MODE_SIGMA_PHYS = 1.0e-4
+MODE_SIGMA_PHYS = 1.0e-5   # sweep 2026-12-11: smallest value stable vs the next (Si2 1072: 0.00 meV)
 #: Treatment of the unfitted subspace: "static" (static limit, the elementwise route's
 #: ppm_invalid_mode = static_limit) or "pole" (one non-fitted pole per q at the
 #: V^-1-weighted mean Omega of the resolved modes; config ``ppm_mode_weak``).

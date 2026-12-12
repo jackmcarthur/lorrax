@@ -1915,7 +1915,7 @@ _DEFAULTS = {
     # measured error), are not fitted: their two-sample poles are noise-set.  They are
     # served by ppm_mode_weak: 'static' (static limit, as ppm_invalid_mode = static_limit)
     # or 'pole' (one pole per q at the weighted mean Omega of the fitted modes).
-    "ppm_mode_sigma_phys": 1.0e-4,
+    "ppm_mode_sigma_phys": 1.0e-5,
     "ppm_mode_weak": "static",
     # Band-convergence extrapolation of Sigma_c (gw.band_extrapolation).
     # ON by default since 2026-08-16 (owner ruling).  ON evaluates the
@@ -4879,7 +4879,7 @@ class PPMConfig:
     head_omega_h_ry: float | None # override Ω_h directly (BGW comparisons)
     invalid_mode: str             # "zero" | "2ry" | "static_limit" | "infinity"(alias)
     fit: str = "elementwise"      # "elementwise" | "modes" (gw.ppm_modes)
-    mode_sigma_phys: float = 1.0e-4   # modes: relative sigma floor of the fitted subspace
+    mode_sigma_phys: float = 1.0e-5   # modes: relative sigma floor of the fitted subspace
     mode_weak: str = "static"         # modes: "static" | "pole" for the unfitted subspace
 
     def __post_init__(self):
