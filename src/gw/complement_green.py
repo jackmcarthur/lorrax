@@ -77,30 +77,6 @@ def herm_pinv_power(M, power, rcond):
 
 
 
-def tail_laplace_rule(x_min, x_max, *, rel_tol=1e-9, max_nodes=64):
-    """(X4) ``1/x ≈ Σ_j α_j e^{−τ_j x}`` on ``[x_min, x_max]`` Ry, x_min > 0.
-
-    Owner: ``minimax_screening.solve_laplace_minimax_interval`` (the χ0 rule's
-    planner).  Its target is absolute on 1/x; ``rel_tol`` is relative to
-    1/x_min, the largest value of the kernel on the interval.
-
-    Returns ``(tau, alpha, max_abs_err)``, float64 ``(n_tau,)``.
-    """
-    if not (x_max > x_min > 0.0):
-        raise ValueError(
-            f"GATE sigma_high_band_noncrossing: got x in [{x_min:.6g}, {x_max:.6g}] Ry; "
-            "want 0 < x_min < x_max (every excluded band above every evaluation "
-            "energy); fix: raise the retained band count or lower the evaluation window")
-    from .minimax_screening import solve_laplace_minimax_interval
-    rule = solve_laplace_minimax_interval(
-        float(x_min), float(x_max), target_error=float(rel_tol) / float(x_min),
-        max_nodes=int(max_nodes))
-    return (np.asarray(rule.tau, np.float64), np.asarray(rule.alpha, np.float64),
-            float(rule.max_error))
-
-
-
-
 def node_coefficients(a, b, tau, alpha, e_ref, omega_min, x_min, *, rel_tol=1e-10):
     """Chebyshev rows of ``e^{−τ_j(λ − e_ref)}`` on ``[a, b]``, each to its OWN tolerance.
 
@@ -302,6 +278,50 @@ def kgrid_convolution(X, Y, kgrid):
     Xf = jnp.fft.fftn(jnp.reshape(X, kg + tail), axes=(0, 1, 2))
     Yf = jnp.fft.fftn(jnp.reshape(Y, kg + tuple(Y.shape[1:])), axes=(0, 1, 2))
     return jnp.reshape(jnp.fft.ifftn(Xf * Yf, axes=(0, 1, 2)), (nk,) + tuple(jnp.broadcast_shapes(tail, tuple(Y.shape[1:]))))
+
+
+def unfold_mode_fields(rows, sym, tables, kgrid):
+    """The mode fields g_jq on EVERY q of the zone from the wedge rows (T3's symmetric ξ fit).
+
+    ``rows`` per wedge row: ``q`` (3,) crystal (the wedge representative,
+    ``tables['q_irr_frac']``), ``g`` ``(K, D)`` sphere coefficients and ``miller``
+    ``(D, 3)`` their G labels.  g̃_jq(r) = e^{iq·r} ĝ_jq(r) is a scalar field of
+    momentum q in the kernel W_c(r, r'; q) = Σ_j (…) g̃_j(r) g̃*_j(r'), and
+    W_c(Sr + τ, Sr' + τ; Sq) = W_c(r, r'; q), W_c(r, r'; −q) = conj W_c(r, r'; q):
+    it transforms as an ns = 1 wavefunction.  So the field at full q is the
+    service's own action ``SymMaps.unfold_wavefunction`` on its wedge parent with
+    the q table's operation row (``tables['irr_idx']``, ``tables['sym_idx']``), on
+    the carriers ``unfold_reciprocal_carriers(S, G, q − S q_parent)`` (the WFN
+    loader's convention).  The modes at q are those of W at q up to a unitary
+    mixing of degenerate poles, which no consumer sees.
+
+    Returns ``[(q (3,), coef (K, D) complex, miller (D, 3) int)]`` in full-zone
+    order (``sym.kvecs_asints``); q is the BGW-wrapped representative.
+    """
+    from symmetry_maps import bgw_integer_q_to_fractional, unfold_reciprocal_carriers
+    kg = np.asarray(kgrid, np.int64).reshape(3)
+    q_full = bgw_integer_q_to_fractional(np.asarray(sym.kvecs_asints, np.int64), kg)
+    irr = np.asarray(tables["irr_idx"], np.int64)
+    ops = np.asarray(tables["sym_idx"], np.int64)
+    S_all = np.asarray(sym.sym_mats_k, np.int64)
+    if irr.shape != (q_full.shape[0],) or ops.shape != irr.shape:
+        raise ValueError("unfold_mode_fields: the q tables do not cover the zone")
+    out = []
+    for iq in range(q_full.shape[0]):
+        r = rows[int(irr[iq])]
+        S = S_all[int(ops[iq])]
+        shift = q_full[iq] - S @ np.asarray(r["q"], np.float64)
+        umklapp = np.rint(shift).astype(np.int64)
+        if not np.allclose(shift, umklapp, atol=1e-8):
+            raise ValueError(f"unfold_mode_fields: operation {int(ops[iq])} does not map the "
+                             f"wedge row of q {iq} onto it (q - S q_par = {shift.tolist()})")
+        g = np.asarray(r["g"])[:, None, :]
+        coef = np.asarray(sym.unfold_wavefunction(g, row=int(ops[iq]),
+                                                  g_parent=np.asarray(r["miller"])))[:, 0, :]
+        miller = np.asarray(unfold_reciprocal_carriers(S, np.asarray(r["miller"]), umklapp),
+                            np.int64)
+        out.append((q_full[iq], coef, miller))
+    return out
 
 
 def complement_green_nodes(ctx, sources, coef):

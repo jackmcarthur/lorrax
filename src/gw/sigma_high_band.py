@@ -51,9 +51,19 @@ from common.log import get_logger
 
 from .complement_green import (flat_box_index, gather_from_box, herm_pinv_power,
                                k_minus_q_tables, kgrid_convolution, node_coefficients,
-                               scatter_to_box, tail_laplace_rule, umklapp_phase)
+                               scatter_to_box, umklapp_phase)
 
 log = get_logger(__name__)
+
+
+def tail_laplace_rule(x_min, x_max, *, rel_tol=1e-9, e_ref=0.0):
+    """(X4) ``(tau, alpha, max_abs_err)`` of the planner's excluded-spectrum Laplace
+    window (:func:`gw.sigma_box_plan.plan_excluded_laplace_window`): 1/x ≈ Σ_j α_j
+    e^{−τ_j x} on ``[x_min, x_max]`` Ry, ``rel_tol`` relative to 1/x_min."""
+    from .sigma_box_plan import plan_excluded_laplace_window
+    win = plan_excluded_laplace_window(x_min, x_max, e_ref_a=e_ref, rel_tol=rel_tol)
+    return (np.real(1j * np.asarray(win.nodes.t)), np.real(np.asarray(win.nodes.alpha)),
+            float(win.max_error))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -730,7 +740,8 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
         g = vZ @ (Vp @ np.asarray(fit.u[iq, :, :K]))                       # (D, K)
         rows.append(dict(q=np.asarray(f["q_frac"]), m=int(m_r[iq]), K=K,
                          omega=np.asarray(fit.omega[iq, :K], np.float64),
-                         g=jnp.asarray(g.T), flat=flat_box_index(np.asarray(f["gvecs"]), grid)))
+                         g=jnp.asarray(g.T), flat=flat_box_index(np.asarray(f["gvecs"]), grid),
+                         miller=np.asarray(f["gvecs"], np.int64)))
     om_min = min(float(r["omega"].min()) for r in rows if r["K"])
     E_max = float(e_qp.max()) + float(e_margin_ry)
     w_mode = -1.0 if static_only else 0.0          # static modes: W^c = −u u†, weight −1
@@ -749,7 +760,8 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     return dict(t0=t0, hbr=hbr, lo=lo, hi=hi, ctx=ctx, kvecs=kvecs, nk=nk, star_of=star_of,
                 e_qp=e_qp, grid=grid, flat=flat, mask=mask, psi=psi, n_a=n_a, ns=ns, a_k=a_k,
                 b_k=b_k, rows=rows, om_min=om_min, E_max=E_max, w_mode=w_mode, entries=entries,
-                p=p, tables=tables)
+                p=p, tables=tables, sym=sym, kgrid=tuple(int(v) for v in meta.kgrid),
+                mesh_xy=mesh_xy)
 
 
 def sigma_high_band_modes_reference(*, fit, V_wedge, config, meta, wfn, sym, band_slices,
@@ -1056,53 +1068,6 @@ def add_coh_high_band(sig_coh, *, W_static, V_q, config, meta, wfn, sym, band_sl
     return out
 
 
-# ═══════════════════════════════════════════════════════════════════════
-#  T3 in a run (THEORY_ADDENDUM §7, the production route): (X7) entries, the
-#  points and ξ of ``gw.complement_green``, G between ξ streamed as Chebyshev
-#  moments and contracted at once (no G^l is stored):
-#
-#  A_l(e, a) = Σ_ℓ coef_{l,k'_e,ℓ} χ_{e,a}† (μ_ℓ(k'_e) ∘ W̃^l_{r_e}) χ_{e,a},
-#  χ_{e,a}(νσ) = e^{i(k − k')·r_ν} û_{akσ}(r_ν),   μ_ℓ(k') = (QS_{k'})† T_ℓ(Ĥ_{k'}) (QS_{k'}),
-#  S_{k'} = {ξ_{ν,k'} e_σ}.  Cost: ⌊(p+1)/2⌋ N_ξ·ns H-applications per k'.
-# ═══════════════════════════════════════════════════════════════════════
-
-def _t3_consume(carry, ell, mu):
-    """``chebyshev_moments`` consumer: fold μ_ℓ (nk, X, X) into A (n_tau, n_e, n_a)."""
-    A, chi, Wall, coef, e_kt, e_r, ns = carry
-    cl = lax.dynamic_index_in_dim(coef, ell, axis=2, keepdims=False)      # (n_tau, nk)
-    nsp = ns.shape[0]
-    nx = Wall.shape[-1]
-
-    def body(e, A):
-        # q_la = Σ_{νσ,ν'σ'} conj(χ_aνσ) μ_{νσ,ν'σ'} W̃^l_{νν'} χ_aν'σ' = Σ_{νν'} W̃^l_{νν'} B_{νν'a},
-        # B_{νν'a} = Σ_{σσ'} conj(χ_aνσ) μ_{νσ,ν'σ'} χ_aν'σ' (spin sum first: B is n_a n_ξ², not
-        # the n_τ (n_ξ ns)² Hadamard product, and no ns-repeated W̃), then a GEMM batched over ν
-        # (one skinny K = n_ξ² GEMM ran ~1.3x slower).  PA 2026-12-11: 2.5 vs 4.7 ms per entry.
-        mu4 = mu[e_kt[e]].reshape(nx, nsp, nx, nsp)                         # (ν, σ, ν', σ')
-        c = jnp.transpose(chi[e].reshape(-1, nx, nsp), (1, 2, 0))           # (ν, σ, a)
-        cc = jnp.conj(c)
-        B = sum(cc[:, s, None, :] * mu4[:, s, :, t, None] * c[None, :, t, :]
-                for s in range(nsp) for t in range(nsp))                     # (ν, ν', a)
-        q = jnp.einsum("lvw,vwa->vla", Wall[e_r[e]], B).sum(axis=0)          # (n_tau, n_a)
-        return A.at[:, e, :].add(cl[:, e_kt[e]][:, None] * q)
-
-    A = lax.fori_loop(0, A.shape[1], body, A)
-    return A, chi, Wall, coef, e_kt, e_r, ns
-
-
-@jax.jit
-def _t3_contract_stored(G, chi, Wall, e_kt, e_r):
-    """``A (n_tau, n_e, n_a)`` from stored G^l (``(n_tau, nk, X, X)``, the mesh route):
-    A_l(e, a) = χ_{e,a}† (G^l_{k'_e} ∘ W̃^l_{r_e}) χ_{e,a}."""
-    nsp = G.shape[-1] // Wall.shape[-1]
-
-    def one(e):
-        W = jnp.repeat(jnp.repeat(Wall[e_r[e]], nsp, axis=-2), nsp, axis=-1)
-        return jnp.einsum("ax,lxy,ay->la", jnp.conj(chi[e]), G[:, e_kt[e]] * W, chi[e])
-
-    return jnp.moveaxis(lax.map(one, jnp.arange(chi.shape[0])), 0, 1)
-
-
 _PER_K_ARRAYS = ("T", "Gx", "Gy", "Gz", "Z", "mask", "psi_L", "e_L", "lam_star", "a", "b")
 
 
@@ -1126,29 +1091,230 @@ def k_subset_context(ctx, kidx):
     return sub
 
 
+# ═══════════════════════════════════════════════════════════════════════
+#  T3 on the Laplace-window executor (THEORY_ADDENDUM §7 item 4): the q sum
+#  as the executor's Hadamard + lattice FFT, G and W on their IRREDUCIBLE
+#  rows, unfolded on the convolution's load (``ppm_tau_kernel``):
+#
+#  ν          orbit-closed points (whole orbits of the box under the group), a
+#             centroid basis: packing, k-unfold plan and q wedge of their own
+#  ξ_{ν,k'}   at the k' PARENTS, fitted on the products of EVERY q of the zone
+#             (g_jq unfolded from the wedge rows, ``unfold_mode_fields``), so
+#             ξ_{Sk'}(Sr+τ) = ξ_{k'}(r) and G^l_{Sk'} is G^l_{k'}'s unfold
+#  G^l_{k'}   ⟨ξ_ν e_σ| Q e^{−τ_l(H−E₀)} Q |ξ_ν' e_σ'⟩ e^{ik'·(r_ν−r_ν')} (Bloch), the
+#             kernel's precomputed Green operand (``green_operand``)
+#  W̃^l_q     Σ_j (Ω_j/2) e^{−τ_l Ω_j} g̃_jq(r_ν) g̃*_jq(r_ν') on the wedge rows
+#  ψ̃_ak(r_ν) the QP faces at the k parents;  A_l(k, a) = −N_k · kernel(τ_l)_aa
+# ═══════════════════════════════════════════════════════════════════════
+
+def _pack_points(x, inverse, axis):
+    """Logical ν axis -> packed (``inverse``: the packed slot's logical point, n_ν for a pad)."""
+    pad = [(0, 0)] * x.ndim
+    pad[axis] = (0, 1)
+    return jnp.take(jnp.pad(x, pad), jnp.asarray(inverse), axis=axis)
+
+
+def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-12,
+                     green_bytes=24e9, lap=lambda *a: None):
+    """T3 Σ^H on the executor (block comment above) from :func:`_tail_setup`'s run objects.
+
+    ``coef_of(kidx) -> (n_tau, len(kidx), p+1)`` the per-node Chebyshev rows of
+    the k' rows ``kidx`` (on each k's [a_k, b_k], E₀ = ``e_ref``); ``tau, alpha``
+    the planner's Laplace window (:func:`tail_laplace_rule`).  One process (the
+    faces and operands are placed from this process's arrays).  Returns the
+    ``kind = 't3'`` tail of :func:`t3_on_shell`, one output row per k parent
+    (= k star: ``st['star_of']`` must be the parent index).
+    """
+    import dataclasses
+    from types import SimpleNamespace
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.centroid_basis import PackedCentroidBasis
+    from functools import partial
+    from common.collectives import device_put_process_local, gather_to_host
+    from common.wfn_layout import PSI_MUN_SPEC, PSI_NMU_SPEC
+    from symmetry_maps import QirrOperator
+    from .centroid_k_unfold import build_centroid_k_unfold_plan
+    from .complement_green import (box_point_orbits, fit_interpolating_vectors, point_phase,
+                                   product_points, unfold_mode_fields)
+    from .ppm_tau_kernel import GREEN_OPERAND_SPEC, _get_sigma_kij_kernel, sigma_kconv_tables
+    from .subtile_stream import green_operand_program
+    from .v_q_g_flat import q_wedge
+    if jax.process_count() > 1:
+        raise ValueError("GATE sigma_high_band_t3_processes: the executor T3 route places its "
+                         "operands from one process; run it on one process (any local mesh)")
+    hbr, ctx, nk, rows, entries = st["hbr"], st["ctx"], st["nk"], st["rows"], st["entries"]
+    grid, flat, mask, psi = st["grid"], st["flat"], st["mask"], st["psi"]
+    n_a, ns, e_qp, kvecs = st["n_a"], st["ns"], st["e_qp"], np.asarray(st["kvecs"])
+    sym, kgrid, mesh = st["sym"], tuple(int(v) for v in st["kgrid"]), st["mesh_xy"]
+    n_r, n_tau = int(np.prod(grid)), len(tau)
+    kg = np.asarray(kgrid)
+    kint = np.mod(np.rint(kvecs * kg), kg).astype(np.int64)
+    if not np.array_equal(kint, np.mod(np.asarray(sym.kvecs_asints, np.int64), kg)):
+        raise ValueError("GATE sigma_high_band_korder: the context's k rows are not the "
+                         "symmetry tables' full-zone order")
+    k_at = {tuple(v): i for i, v in enumerate(kint)}
+    gbox = [scatter_to_box(r["g"], jnp.asarray(r["flat"]), grid).reshape(r["K"], n_r)
+            for r in rows]
+
+    def ubox(k):
+        return scatter_to_box(psi[k], flat[k], grid).reshape(n_a * ns, n_r)
+    lap("box functions (g, u)", *gbox)
+    # (1) ν: pivots of a sketch of the wedge entries' products, closed under the group
+    rng = np.random.default_rng(seed)
+    n_draw = max(2, -(-2 * n_xi // len(entries)))
+    sk = []
+    for ir, k, kt, g0 in entries:
+        K = rows[ir]["K"]
+        w1 = jnp.asarray(rng.normal(size=(n_draw, K)) + 1j * rng.normal(size=(n_draw, K)))
+        w2 = jnp.asarray(rng.normal(size=(n_draw, n_a * ns)) + 1j * rng.normal(size=(n_draw, n_a * ns)))
+        A_e = umklapp_phase(g0, grid).reshape(n_r)[None, :] * jnp.conj(gbox[ir])
+        sk.append(np.asarray((w1 @ A_e) * (w2 @ ubox(k))))
+    pts = product_points(np.concatenate(sk), n_xi, orbit=box_point_orbits(sym, grid))
+    del sk
+    n_nu = int(pts.size)
+    lap("points (orbit-closed pivoted QR)")
+    # (2) ν as a centroid basis: packing, k-unfold plan, q wedge
+    idx = np.stack(np.unravel_index(pts, tuple(grid)), -1).astype(np.int32)
+    basis = PackedCentroidBasis.build(idx, sym, grid, mesh)
+    plan = build_centroid_k_unfold_plan(sym, idx, grid, mesh, nspinor=ns, layout=basis.layout)
+    wedge = q_wedge(sym=sym, centroid_indices=idx,
+                    meta=SimpleNamespace(kgrid=kgrid, mu_basis=basis),
+                    context="sigma_high_band T3 nu wedge")
+    if wedge is None:
+        raise ValueError("GATE sigma_high_band_wedge: no q wedge for the T3 points")
+    tables = wedge[0]
+    if not np.array_equal(np.asarray(tables["full_rows"]), np.asarray(st["tables"]["full_rows"])):
+        raise ValueError("GATE sigma_high_band_wedge: the T3 points' q wedge is not the mode "
+                         "fit's wedge")
+    parents = np.asarray(plan.parent_full_rows, np.int64)
+    n_par = int(parents.size)
+    star_of = np.asarray(st["star_of"])
+    if not np.array_equal(star_of[parents], np.arange(n_par)):
+        raise ValueError("GATE sigma_high_band_star: the k stars are not the unfold plan's parents")
+    canon = np.asarray(basis.layout.axis.canonical_to_packed, np.int64)
+    nu_p = int(basis.n_packed)
+    inverse = np.full(nu_p, n_nu, np.int64)
+    inverse[canon] = np.arange(n_nu)
+    lap("nu basis (packing, k plan, q wedge)")
+    # (3)-(4) ξ at each parent k' from every q's products, and the sources ξ_ν e_σ
+    fields = unfold_mode_fields(rows, sym, tables, kgrid)
+    X = n_nu * ns
+    ngk = int(psi.shape[-1])
+    S = []
+    for kp in parents:
+        pair_k, pair_g0 = [], []
+        for q, _, _ in fields:
+            k = k_at[tuple(np.mod(np.rint((kvecs[kp] + q) * kg), kg).astype(np.int64))]
+            g0 = np.rint(kvecs[k] - q - kvecs[kp]).astype(np.int64)
+            if not np.allclose(kvecs[k] - q - kvecs[kp], g0, atol=1e-8):
+                raise ValueError("GATE sigma_high_band_kq: k' + q is not a grid point")
+            pair_k.append(k)
+            pair_g0.append(g0)
+        A_it = (umklapp_phase(g0, grid).reshape(n_r)[:, None] * jnp.conj(scatter_to_box(
+                    jnp.asarray(coef), jnp.asarray(flat_box_index(miller, grid)), grid)
+                    .reshape(-1, n_r)).T
+                for (_, coef, miller), g0 in zip(fields, pair_g0))
+        B_it = (ubox(k).T for k in pair_k)
+        Xi = fit_interpolating_vectors(A_it, B_it, jnp.asarray(pts), rcond=rcond)  # (n_r, n_ν)
+        src = gather_from_box(Xi.T.reshape((n_nu,) + tuple(grid)), flat[kp], grid, mask[kp])
+        Sk = jnp.zeros((n_nu, ns, ns, ngk), jnp.complex128)
+        for sgm in range(ns):
+            Sk = Sk.at[:, sgm, sgm, :].set(src)
+        S.append(Sk.reshape(X, ns, ngk))
+    S = jnp.stack(S)
+    lap("xi fit at the parents (every q's products) + sources", S)
+    # (5)-(6) G^l between ξ at the parents (K's Gram moments), Bloch phase
+    coef = jnp.asarray(coef_of(parents))
+    p1 = int(coef.shape[-1])
+    n_chunk = max(1, min(n_par, int(float(green_bytes) // (16.0 * n_tau * X * X))))
+    G = []
+    for c0 in range(0, n_par, n_chunk):
+        sel = np.arange(c0, min(n_par, c0 + n_chunk))
+        G.append(jnp.asarray(hbr.chebyshev_moments_high(
+            k_subset_context(ctx, parents[sel]), S[sel], coef=coef[:, sel], gram=True)))
+    G = jnp.concatenate(G, axis=1)                                         # (n_tau, n_par, X, X)
+    del S
+    ph = jnp.asarray(point_phase(kvecs[parents], pts, grid))               # (n_par, n_ν)
+    pp = jnp.repeat(ph, ns, axis=-1)
+    G = G * (pp[:, :, None] * jnp.conj(pp)[:, None, :])[None]
+    n_apply = (p1 // 2) * n_par * X
+    lap("G between xi at the parents (moments)", G)
+    # (7) W̃ at ν on the wedge rows (modes padded to one K, zero fields); (8) ψ faces at ν
+    k_max = max(int(r["K"]) for r in rows)
+    g_nu = jnp.stack([jnp.pad(gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None],
+                              ((0, k_max - int(r["K"])), (0, 0))) for ir, r in enumerate(rows)])
+    om = jnp.asarray(np.stack([np.pad(np.asarray(r["omega"], np.float64), (0, k_max - int(r["K"])),
+                                      constant_values=1.0) for r in rows]))
+    side = int(mesh.shape["x"])
+    nb = -(-n_a // side) * side
+    u = jnp.stack([ubox(int(kp))[:, pts].reshape(n_a, ns, n_nu) for kp in parents])
+    u = u * ph[:, None, None, :]
+    u = _pack_points(jnp.pad(u, ((0, 0), (0, nb - n_a), (0, 0), (0, 0))), inverse, 3)
+    nmu, mun = jax.jit(lambda a: (a, jnp.transpose(a, (0, 2, 3, 1))), out_shardings=(
+        NamedSharding(mesh, PSI_NMU_SPEC), NamedSharding(mesh, PSI_MUN_SPEC)))(u)
+    prepared = green_operand_program(mesh, "axis")(mun, nmu, nmu, mun)
+    del u, nmu, mun
+    # (9) the executor's Σ node per Laplace node
+    q_op = QirrOperator(values=None, trs_rule="pair_transpose", **{
+        name: tables[name] for name in ("irr_idx", "sym_idx", "sym_perm", "L_table",
+                                        "q_irr_frac", "n_sym_spatial", "full_rows")})
+    kern = _get_sigma_kij_kernel(
+        mesh_xy=mesh, kgrid=kgrid, brackets=None, layout="face",
+        face_shape=(n_par, nb, nu_p, ns), face_band_extent=nb, k_unfold_plan=plan,
+        q_wedge=q_op, sum_layout="axis", green_operand=True)
+    pair = dataclasses.replace(q_op, values=None, load=None, trs_rule="pair_transpose")
+    load = pair.with_load(mesh).load
+    partner = bool(np.any(np.asarray(pair.load_tables(mesh).trs)))
+    g_load = sigma_kconv_tables(mesh, plan)
+    rep = NamedSharding(mesh, P())
+    w_sh, g_sh = NamedSharding(mesh, P(None, "x", "y")), NamedSharding(mesh, GREEN_OPERAND_SPEC)
+
+    @partial(jax.jit, out_shardings=(w_sh, w_sh, g_sh))
+    def node_operands(G_l, g_nu, om, tau_l, inverse):
+        # (T3-3) W̃^l on the wedge rows and the parent Green G^l, both packed to the ν carrier
+        W = jax.vmap(lambda g, o: t3_w_tilde(g, o, tau_l[None])[0][0])(g_nu, om)
+        W = _pack_points(_pack_points(W, inverse, 1), inverse, 2)
+        Gl = _pack_points(_pack_points(G_l.reshape(n_par, n_nu, ns, n_nu, ns), inverse, 1),
+                          inverse, 3)
+        return W, jnp.conj(W), Gl
+    put = lambda x: device_put_process_local(np.asarray(x), rep)
+    E0, M0, e_ref_d = put(np.zeros((n_par, nb))), put(np.zeros((n_par, nb), bool)), put(e_ref)
+    inverse_d = jnp.asarray(inverse)
+    A = np.zeros((n_par, n_a, n_tau), np.complex128)
+    lap("W~ / faces / kernel setup", *prepared)
+    for l in range(n_tau):
+        W, Wt, Gl = node_operands(G[l], g_nu, om, jnp.float64(tau[l]), inverse_d)
+        out = kern(*prepared, E0, M0, e_ref_d, put(np.complex128(-1j * tau[l])), W,
+                   Wt if partner else None, load, g_load, Gl)
+        A[:, :, l] = -float(nk) * np.einsum("pii->pi", np.asarray(gather_to_host(out)))[:, :n_a]
+    lap("executor Sigma nodes (Hadamard + k-FFT + projection)")
+    for p_, kp in enumerate(parents):
+        A[p_] = multiplet_mean(A[p_][None], e_qp[kp][None])[0]
+    return dict(kind="t3", A=A, tau=tau, alpha=alpha, e_ref=e_ref, nk=nk, star_of=star_of,
+                lo=st["lo"], hi=st["hi"], n_apply=n_apply, n_xi=n_nu, n_out=n_par, X=X,
+                p1=p1, pts=pts)
+
+
 def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy,
                        xi_ratio=3.0, print_fn=print, e_margin_ry=0.05, rcond=1e-12,
-                       vector_batch=16, seed=0, rel_tol=1e-10, green="auto",
-                       green_bytes=24e9):
-    """T3 Σ^H (§7) for every Σ-window state at every k: returns the elementwise-kind tail.
+                       vector_batch=16, seed=0, rel_tol=1e-10, green_bytes=24e9):
+    """T3 Σ^H (§7) for every Σ-window state on every k parent: the run route.
 
-    Points: QRCP of a sketch of the products e^{iG₀·r} ĝ*_j(r) û_{aσ}(r) over every
-    (row, k) entry, ``N_ξ = round(xi_ratio · N_μ)``; ξ per k' by
-    ``complement_green.fit_interpolating_vectors``; the Laplace rule and per-node
-    Chebyshev rows of the reference elementwise route; the mode model gives
-    W̃^l_r = Σ_j (Ω_j/2) e^{−τ_l Ω_j} g̃_j g̃_j†.  Returns a dict with ``A (n_out,
-    n_a, n_tau)``, ``tau``, ``alpha``, ``e_ref``, the star map and cost figures.
+    The run objects (:func:`_tail_setup`), the planner's excluded-spectrum Laplace
+    window (:func:`tail_laplace_rule`; x = ε_h + Ω_j − E over the excluded
+    enclosures [a_k, b_k], the valid poles and the window energies + ``e_margin_ry``),
+    each k's per-node Chebyshev rows (:func:`node_coefficients`, E₀ = E_max), then
+    :func:`t3_executor_tail` with ``N_ξ = round(xi_ratio · N_μ)`` (orbit-closed: at
+    least that many points).  Returns its tail (``A (n_parent, n_a, n_tau)``,
+    ``tau``, ``alpha``, ``e_ref``, the star map) with the stage ``profile``.
     """
     import time
-    from .complement_green import fit_interpolating_vectors, point_phase, product_points
     st = _tail_setup(fit=fit, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
                      band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn,
                      e_margin_ry=e_margin_ry, rcond=rcond, static_only=False,
                      band_range=None, vector_batch=vector_batch, label="T3")
-    hbr, ctx, nk, rows, entries = st["hbr"], st["ctx"], st["nk"], st["rows"], st["entries"]
-    grid, flat, mask, psi = st["grid"], st["flat"], st["mask"], st["psi"]
-    n_a, ns, a_k, b_k, e_qp = st["n_a"], st["ns"], st["a_k"], st["b_k"], st["e_qp"]
-    kvecs, star_of, E_max, om_min = st["kvecs"], st["star_of"], st["E_max"], st["om_min"]
+    nk, rows, grid, e_qp = st["nk"], st["rows"], st["grid"], st["e_qp"]
+    a_k, b_k, E_max, om_min = st["a_k"], st["b_k"], st["E_max"], st["om_min"]
     prof = {"setup (fields, H context, gates)": time.perf_counter() - st["t0"]}
     t0 = time.perf_counter()
 
@@ -1163,120 +1329,30 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     n_xi = int(round(float(xi_ratio) * int(meta.n_rmu)))
     if not 0 < n_xi <= n_r:
         raise ValueError(f"GATE sigma_high_band_xi: N_xi = {n_xi} outside (0, {n_r}]")
-    # Laplace rule (valid Ω only: every mode is a pole) and per-node Chebyshev rows per k'
+    # Laplace window (valid Ω only: every mode is a pole) and per-node Chebyshev rows per k'
     E_min = float(e_qp.min()) - float(e_margin_ry)
     om_max = max(float(r["omega"].max()) for r in rows if r["K"])
     x_min = float(a_k.min()) + om_min - E_max
     x_max = float(b_k.max()) + om_max - E_min
-    tau, alpha, _ = tail_laplace_rule(x_min, x_max, rel_tol=rel_tol)
     e_ref = E_max
+    tau, alpha, _ = tail_laplace_rule(x_min, x_max, rel_tol=rel_tol, e_ref=e_ref)
     rows_c = [node_coefficients(a_k[t], b_k[t], tau, alpha, e_ref, om_min, x_min,
                                 rel_tol=rel_tol) for t in range(nk)]
     p1 = max(c.shape[-1] for c in rows_c)
     coef = jnp.asarray(np.stack([np.pad(c, ((0, 0), (0, p1 - c.shape[-1]))) for c in rows_c], 1))
-    lap("Laplace rule + Chebyshev rows (host)", coef)
-    # box functions
-    gbox = [scatter_to_box(r["g"], jnp.asarray(r["flat"]), grid).reshape(r["K"], n_r)
-            for r in rows]
-    ubox = [scatter_to_box(psi[k], flat[k], grid).reshape(n_a * ns, n_r) for k in range(nk)]
-    phase = {tuple(int(x) for x in g0): umklapp_phase(g0, grid).reshape(n_r)
-             for _, _, _, g0 in entries}
-    lap("box functions (g, u, umklapp phases)", *gbox, *ubox)
-    A_of = lambda e: phase[tuple(int(x) for x in entries[e][3])][None, :] * jnp.conj(
-        gbox[entries[e][0]])                                                 # (K, n_r)
-    # (C1) points from a sketch of every entry's products
-    key = np.random.default_rng(seed)
-    n_draw = max(2, -(-2 * n_xi // len(entries)))
-    sk = []
-    for e, (ir, k, kt, g0) in enumerate(entries):
-        K = rows[ir]["K"]
-        w1 = jnp.asarray(key.normal(size=(n_draw, K)) + 1j * key.normal(size=(n_draw, K)))
-        w2 = jnp.asarray(key.normal(size=(n_draw, n_a * ns)) + 1j * key.normal(size=(n_draw, n_a * ns)))
-        sk.append(np.asarray((w1 @ A_of(e)) * (w2 @ ubox[k])))
-    lap("sketch")
-    pts = product_points(np.concatenate(sk), n_xi)
-    del sk
-    lap("points (pivoted QR)")
-    # (C2) ξ per k' and the sources ξ_ν e_σ on each k' sphere
-    by_target = [[e for e, ent in enumerate(entries) if ent[2] == kt] for kt in range(nk)]
-    X = n_xi * ns
-    ngk = int(psi.shape[-1])
-    S = []
-    for kt in range(nk):
-        Xi = fit_interpolating_vectors([A_of(e).T for e in by_target[kt]],
-                                       [ubox[entries[e][1]].T for e in by_target[kt]],
-                                       jnp.asarray(pts), rcond=rcond)        # (n_r, n_xi)
-        src = gather_from_box(Xi.T.reshape((n_xi,) + tuple(grid)), flat[kt], grid, mask[kt])
-        Sk = jnp.zeros((n_xi, ns, ns, ngk), jnp.complex128)
-        for sgm in range(ns):
-            Sk = Sk.at[:, sgm, sgm, :].set(src)
-        S.append(Sk.reshape(X, ns, ngk))
-    S = jnp.stack(S)
-    lap("xi fit + sources per k'", S)
-    # W̃^l per row at the points, χ per entry
-    Wall = jnp.stack([t3_w_tilde(gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None],
-                                 r["omega"], tau)[0] for ir, r in enumerate(rows)])
-    ph_k = jnp.asarray(point_phase(kvecs, pts, grid))                       # (nk, n_xi)
-    chi = []
-    for ir, k, kt, g0 in entries:
-        u = ubox[k][:, pts].reshape(n_a, ns, n_xi)
-        u = u * (ph_k[k] * jnp.conj(ph_k[kt]))[None, None, :]
-        chi.append(jnp.transpose(u, (0, 2, 1)).reshape(n_a, X))
-    chi = jnp.stack(chi)
-    lap("W~ (modes at the points) + chi", Wall, chi)
-    e_kt = jnp.asarray([ent[2] for ent in entries], jnp.int32)
-    e_r = jnp.asarray([ent[0] for ent in entries], jnp.int32)
-    multi = mesh_xy is not None and int(getattr(mesh_xy, "devices", np.zeros(1)).size) > 1
-    route = ("stored" if multi else "chunked") if green == "auto" else str(green)
-    if route == "chunked":
-        n_chunk = max(1, min(nk, int(float(green_bytes) // (16.0 * len(tau) * X * X))))
-        A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)
-        ekt = np.asarray(e_kt)
-        for c0 in range(0, nk, n_chunk):
-            kidx = np.arange(c0, min(nk, c0 + n_chunk))
-            sel = np.flatnonzero((ekt >= kidx[0]) & (ekt <= kidx[-1]))
-            if sel.size == 0:
-                continue
-            G = hbr.chebyshev_moments_high(k_subset_context(ctx, kidx), S[kidx],
-                                           coef=coef[:, kidx], gram=True)
-            A_e[:, sel, :] = np.asarray(_t3_contract_stored(
-                jnp.asarray(G), chi[sel], Wall, jnp.asarray(ekt[sel] - kidx[0], jnp.int32),
-                e_r[sel]))
-            del G
-    elif route == "stored":
-        G = hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True,
-                                       mesh=mesh_xy if multi else None)  # (n_tau, nk, X, X)
-        A_e = np.asarray(_t3_contract_stored(jnp.asarray(G), chi, Wall, e_kt, e_r))
-        del G
-    elif route == "stream":
-        A0 = jnp.zeros((len(tau), len(entries), n_a), jnp.complex128)
-        carry = hbr.chebyshev_moments_high(
-            ctx, S, n_moments=p1, gram=True, consume=_t3_consume,
-            init=(A0, chi, Wall, coef, e_kt, e_r, jnp.zeros(ns)))
-        A_e = np.asarray(carry[0])                                           # (n_tau, n_e, n_a)
-    else:
-        raise ValueError(f"sigma_high_band_t3: green must be auto | chunked | stream | stored, "
-                         f"got {green!r}")
-    lap(f"G between xi ({route}: moments + contraction)")
-    n_apply = (p1 // 2) * nk * X
-    # (X7) assembly
-    n_out = int(star_of.max()) + 1
-    star_size = np.bincount(star_of)
-    A = np.zeros((n_out, n_a, len(tau)), np.complex128)
-    for e, (ir, k, kt, g0) in enumerate(entries):
-        Ae = multiplet_mean(np.moveaxis(A_e[:, e, :], 0, -1)[None], e_qp[k][None])[0]
-        A[int(star_of[k])] += float(rows[ir]["m"]) / float(star_size[star_of[k]]) * Ae
-    lap("(X7) assembly (host)")
+    lap("Laplace window + Chebyshev rows (host)", coef)
+    tail = t3_executor_tail(st, n_xi=n_xi, tau=tau, alpha=alpha, e_ref=e_ref,
+                            coef_of=lambda kidx: coef[:, np.asarray(kidx)], seed=seed,
+                            rcond=rcond, green_bytes=green_bytes, lap=lap)
     wall = time.perf_counter() - st["t0"]
-    msg = (f"sigma_high_band (T3, {route} G): N_xi {n_xi} ({xi_ratio:g} N_mu), X {X}, "
-           f"{len(tau)} Laplace nodes, degree {p1 - 1}, {len(entries)} entries, "
-           f"{n_apply} H-applications, total {wall:.1f} s; "
+    msg = (f"sigma_high_band (T3, executor): N_xi {tail['n_xi']} ({xi_ratio:g} N_mu, "
+           f"orbit-closed), X {tail['X']}, {len(tau)} Laplace nodes, degree {tail['p1'] - 1}, "
+           f"{tail['n_out']} k parents, {tail['n_apply']} H-applications, total {wall:.1f} s; "
            + "; ".join(f"{k} {v:.1f} s" for k, v in prof.items()))
     log.info(msg)
     print_fn("  " + msg)
-    return dict(kind="t3", A=A, tau=tau, alpha=alpha, e_ref=e_ref, nk=nk, star_of=star_of,
-                lo=st["lo"], hi=st["hi"], n_apply=n_apply, wall_s=wall, n_xi=n_xi, n_out=n_out,
-                profile=prof)
+    tail.update(wall_s=wall, profile=prof)
+    return tail
 
 
 def t3_on_shell(tail, efermi_ry, *, eta):

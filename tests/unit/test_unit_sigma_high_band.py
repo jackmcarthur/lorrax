@@ -782,113 +782,6 @@ def test_t3_converges_to_mode_tail_epm_si():
 
 
 
-def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
-    """The in-run T3 route (``sigma_high_band_t3``: sketch points, ξ per k', streamed
-    Gram moments folded by ``_t3_consume``, (X7) assembly, ``t3_on_shell``) on EPM Si.
-
-    The run objects are EPM stand-ins: ``_tail_setup`` returns the EPM rows
-    (every q a row, m = 1, no star reduction) and K's ``chebyshev_moments_high``
-    is the dense lifted H through ``solvers.high_band_resolvent.chebyshev_moments``
-    (Q-projected, same consume/init contract).  Reference: the explicit band sum
-    of the mode model with Coulomb-fit coefficients.  With N_ξ above the
-    products' rank (280 per k') T3 is exact; at N_ξ = 3 N_mu it is an
-    approximation whose size is printed.  Both G routes (streamed moments, stored
-    G^l for the mesh) are checked.  What would make it fail: a wrong χ
-    phase (e^{i(k−k')·r}), the spin/ν order of the sources vs χ, the node rows
-    misread inside the consumer, or the star/multiplet assembly.
-    """
-    import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from types import SimpleNamespace as NS
-    import _epm_si as epm
-    import jax.numpy as jnp
-    from gw import sigma_high_band as X
-    from gw import complement_green as CG
-    from solvers.high_band_resolvent import chebyshev_moments, chebyshev_moment_sum
-    from common.units import RYD_TO_EV
-    run = epm.build()
-    rng = np.random.default_rng(4)
-    eta = 0.25 / RYD_TO_EV
-    bands = [1, 2, 3, 4, 5]
-    L, grid, nk = run.n_retained, run.grid, run.nk
-    modes = [_synthetic_modes(rng, run.Z[q].shape[1]) for q in range(nk)]
-    for m in modes:
-        m[2][:] = 0.0                                   # T3 in a run serves pole modes only
-    ng = max(len(s.flat) for s in run.sph)
-    flat = np.zeros((nk, ng), np.int64)
-    mask = np.zeros((nk, ng))
-    psi = np.zeros((nk, len(bands), 1, ng), complex)
-    Hp = np.zeros((nk, ng, ng), complex)
-    ULp = np.zeros((nk, ng, L), complex)
-    a_k = np.array([run.E[k][L] for k in range(nk)])
-    b_k = np.array([run.E[k][-1] for k in range(nk)]) + 1e-3
-    for k in range(nk):
-        n = len(run.sph[k].flat)
-        flat[k, :n], mask[k, :n] = run.sph[k].flat, 1.0
-        psi[k, :, 0, :n] = run.U[k][:, bands].T
-        Hp[k, :n, :n] = run.H[k] + (run.U[k][:, :L] * (a_k[k] - run.E[k][:L])) @ run.U[k][:, :L].conj().T
-        ULp[k, :n] = run.U[k][:, :L]
-    rows = []
-    for q in range(nk):
-        Zhat = np.asarray(X.dual_basis(run.Z[q], run.v[q], metric="coulomb")[0])
-        g = Zhat @ modes[q][1]                                                  # (D, K)
-        rows.append(dict(q=run.kfrac[q], m=1, K=g.shape[1], omega=modes[q][0],
-                         g=jnp.asarray(g.T), flat=run.dsph[q].flat))
-    entries = [(q, k, int(run.kmq[q, k]), run.G0[q, k]) for q in range(nk) for k in range(nk)]
-    e_qp = np.stack([run.E[k][bands] for k in range(nk)])
-    Hj, ULj = jnp.asarray(Hp), jnp.asarray(ULp)
-
-    def moments_high(ctx, S, *, n_moments=None, gram, consume=None, init=None, coef=None,
-                     mesh=None):
-        rows = np.asarray(ctx["k_rows"])                      # the (sub)context's k rows
-        S = jnp.asarray(S)
-        U, H = ULj[rows], Hj[rows]
-        S = S - jnp.einsum("kgl,kxsl->kxsg", U, jnp.einsum("kgl,kxsg->kxsl", U.conj(), S))
-        apply_H = lambda V: jnp.einsum("kgh,kxsh->kxsg", H, V)
-        if coef is not None:
-            return chebyshev_moment_sum(apply_H, S, a_k[rows], b_k[rows], jnp.asarray(coef),
-                                        gram=gram, vec_ndim=2)
-        return chebyshev_moments(apply_H, S, a_k[rows], b_k[rows], n_moments, gram=gram,
-                                 vec_ndim=2, consume=consume, init=init)
-
-    st = dict(t0=0.0, hbr=NS(chebyshev_moments_high=moments_high), lo=bands[0], hi=bands[-1] + 1,
-              ctx={"k_rows": np.arange(nk), "nk": nk}, kvecs=run.kfrac, nk=nk, star_of=np.arange(nk), e_qp=e_qp, grid=grid,
-              flat=jnp.asarray(flat), mask=jnp.asarray(mask), psi=jnp.asarray(psi),
-              n_a=len(bands), ns=1, a_k=a_k, b_k=b_k, rows=rows,
-              om_min=min(float(m[0].min()) for m in modes), E_max=float(e_qp.max()) + 0.05,
-              w_mode=0.0, entries=entries, p=0, tables=None)
-    monkeypatch.setattr(X, "_tail_setup", lambda **kw: st)
-    meta = NS(n_rmu=run.Z[0].shape[1])
-    # reference: explicit mode-model band sum, Coulomb-fit coefficients
-    ref = np.zeros((nk, len(bands)), complex)
-    for k in range(nk):
-        phi = epm.box(run, k, run.U[k][:, bands].T)
-        for q in range(nk):
-            kp = run.kmq[q, k]
-            prod = phi[:, None] * np.conj(epm.box(run, kp, run.U[kp][:, L:].T))[None] \
-                * epm.phase(run, run.G0[q, k])
-            ft = np.fft.fftn(prod.reshape(prod.shape[:2] + grid), axes=(-3, -2, -1),
-                             norm="forward").reshape(prod.shape)[..., run.dsph[q].flat]
-            c = _ref_coefficients(ft, run.Z[q], run.v[q], "coulomb")
-            for ia in range(len(bands)):
-                ref[k, ia] += X.explicit_sigma_high_modes(
-                    c[ia][None], run.E[kp][L:][None], tuple(m[None] for m in modes[q]),
-                    e_qp[k, ia], eta=eta, nk=nk)[0]
-    ref = X.multiplet_mean(ref[:, :, None], e_qp)[:, :, 0]
-    efermi = 0.0
-    errs = {}
-    for ratio, green in ((3.0, "stream"), (9.0, "stream"), (9.0, "stored"), (9.0, "chunked")):
-        tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta, wfn=None,
-                                    sym=None, band_slices=None, mesh_xy=None, xi_ratio=ratio,
-                                    print_fn=lambda *a: None, rel_tol=1e-11, green=green,
-                                    green_bytes=3 * 16 * 324 * 324 * 12)   # 3 k' per chunk
-        val, der = X.t3_on_shell(tail, efermi, eta=eta).on_shell(e_qp - efermi)
-        errs[(ratio, green)] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
-    print(f"T3 in-run route rel err: {errs}  (max |Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV:.3f} eV)")
-    assert errs[(9.0, "stream")] < 1e-6 and errs[(9.0, "stored")] < 1e-6
-    assert errs[(9.0, "chunked")] < 1e-6
-
-
 def test_product_points_matches_lapack_qrcp():
     """complement_green.product_points (device pivoted Gram–Schmidt) == LAPACK geqp3 pivots.
 
@@ -1017,3 +910,282 @@ def test_nu_basis_green_unfold_epm_si():
           f"{len(pts)} points, {len(parents)} parents of {nk}")
     assert min(errs.values()) < 1e-12
     assert max(errs.values()) > 1e-3
+
+
+def _t3_symmetric_case(n_modes=2, bands=(0, 1, 2, 3), seed=5):
+    """EPM Si 3x3x3 under {E, I} + TRS on the executor's carriers: the run objects of
+    ``sigma_high_band._tail_setup`` in the symmetry tables' full-zone order, synthetic
+    modes on the q WEDGE only, made invariant under each wedge row's little group
+    (Reynolds: the modes' images under every operation that fixes q, same poles)."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import jax.numpy as jnp
+    import _epm_si as epm
+    from types import SimpleNamespace as NS
+    from symmetry_maps import unfold_reciprocal_carriers
+    from gw import complement_green as CG
+    from gw.v_q_g_flat import q_wedge
+    from common.centroid_basis import PackedCentroidBasis
+    cpu = jax.devices("cpu")
+    mesh = Mesh(np.asarray(cpu[:4]).reshape(2, 2), ("x", "y"))
+    run = epm.build(kgrid=(3, 3, 3))
+    sym, system = _epm_inversion_sym(run)
+    grid, nk, L = run.grid, run.nk, run.n_retained
+    kg = np.asarray(run.kgrid)
+    kint = np.rint(run.kfrac * kg).astype(int) % kg
+    full = np.asarray(sym.kvecs_asints) % kg
+    epm_of = np.array([int(np.flatnonzero(np.all(kint == r, axis=1))[0]) for r in full])
+    # μ-free q wedge tables (any centroid set gives the same rows; the tail reads q, irr, sym)
+    probe = np.zeros((1, 3), np.int32)
+    tables = q_wedge(sym=sym, centroid_indices=probe,
+                     meta=NS(kgrid=tuple(run.kgrid),
+                             mu_basis=PackedCentroidBasis.build(probe, sym, grid, mesh)),
+                     context="test")[0]
+    rng = np.random.default_rng(seed)
+    S_all = np.asarray(sym.sym_mats_k)
+    rows = []
+    m_r = np.bincount(np.asarray(tables["irr_idx"]), minlength=len(tables["q_irr_frac"]))
+    for ir, q in enumerate(np.asarray(tables["q_irr_frac"])):
+        miller, flat, _ = epm._sphere(q, run.bvec, grid, run.ecut_rho)
+        D = len(flat)
+        g0 = (rng.normal(size=(n_modes, D)) + 1j * rng.normal(size=(n_modes, D))) / np.sqrt(D)
+        om0 = np.sort(0.5 + 1.2 * rng.random(n_modes))
+        little = [r for r in range(S_all.shape[0])
+                  if np.allclose(np.mod(S_all[r] @ q - q + 0.5, 1.0) - 0.5, 0.0, atol=1e-9)]
+        gs, oms = [], []
+        slot = {tuple(m): i for i, m in enumerate(miller)}
+        for r in little:
+            umk = np.rint(q - S_all[r] @ q).astype(int)
+            img = np.asarray(sym.unfold_wavefunction(g0[:, None, :], row=r, g_parent=miller))[:, 0]
+            Gp = np.asarray(unfold_reciprocal_carriers(S_all[r], miller, umk))
+            out = np.zeros_like(img)
+            out[:, [slot[tuple(m)] for m in Gp]] = img
+            gs.append(out / np.sqrt(len(little)))
+            oms.append(om0)
+        g = np.concatenate(gs)
+        rows.append(dict(q=q, m=int(m_r[ir]), K=g.shape[0], omega=np.concatenate(oms),
+                         g=jnp.asarray(g), flat=flat, miller=miller))
+    # orbitals, lifted H and the retained block in the tables' k order
+    bands = list(bands)
+    ng = max(len(run.sph[e].flat) for e in epm_of)
+    flat = np.zeros((nk, ng), np.int64)
+    msk = np.zeros((nk, ng))
+    psi = np.zeros((nk, len(bands), 1, ng), complex)
+    Hp = np.zeros((nk, ng, ng), complex)
+    ULp = np.zeros((nk, ng, L), complex)
+    a_k = np.array([run.E[e][L] for e in epm_of])
+    b_k = np.array([run.E[e][-1] for e in epm_of]) + 1e-3
+    for s, e in enumerate(epm_of):
+        n = len(run.sph[e].flat)
+        flat[s, :n], msk[s, :n] = run.sph[e].flat, 1.0
+        psi[s, :, 0, :n] = run.U[e][:, bands].T
+        Hp[s, :n, :n] = run.H[e] + (run.U[e][:, :L] * (a_k[s] - run.E[e][:L])) @ run.U[e][:, :L].conj().T
+        ULp[s, :n] = run.U[e][:, :L]
+    kvecs = run.kfrac[epm_of]
+    e_qp = np.stack([run.E[e][bands] for e in epm_of])
+    entries = []
+    for ir, r in enumerate(rows):
+        kp, G0 = CG.k_minus_q_tables(kvecs, r["q"])
+        entries += [(ir, k, int(kp[k]), G0[k]) for k in range(nk)]
+    Hj, ULj = jnp.asarray(Hp), jnp.asarray(ULp)
+
+    def moments_high(ctx, S, *, n_moments=None, gram, consume=None, init=None, coef=None,
+                     mesh=None):
+        from solvers.high_band_resolvent import chebyshev_moments, chebyshev_moment_sum
+        sel = np.asarray(ctx["k_rows"])
+        S = jnp.asarray(S)
+        U, H = ULj[sel], Hj[sel]
+        S = S - jnp.einsum("kgl,kxsl->kxsg", U, jnp.einsum("kgl,kxsg->kxsl", U.conj(), S))
+        apply_H = lambda V: jnp.einsum("kgh,kxsh->kxsg", H, V)
+        if coef is not None:
+            return chebyshev_moment_sum(apply_H, S, a_k[sel], b_k[sel], jnp.asarray(coef),
+                                        gram=gram, vec_ndim=2)
+        return chebyshev_moments(apply_H, S, a_k[sel], b_k[sel], n_moments, gram=gram,
+                                 vec_ndim=2, consume=consume, init=init)
+
+    import time
+    st = dict(t0=time.perf_counter(), hbr=NS(chebyshev_moments_high=moments_high), lo=bands[0],
+              hi=bands[-1] + 1, ctx={"k_rows": np.arange(nk), "nk": nk}, kvecs=kvecs, nk=nk,
+              star_of=np.asarray(sym.irr_idx_k), e_qp=e_qp, grid=grid, flat=jnp.asarray(flat),
+              mask=jnp.asarray(msk), psi=jnp.asarray(psi), n_a=len(bands), ns=1, a_k=a_k,
+              b_k=b_k, rows=rows, om_min=min(float(r["omega"].min()) for r in rows),
+              E_max=float(e_qp.max()) + 0.05, w_mode=0.0, entries=entries, p=0,
+              tables=dict(full_rows=np.asarray(sym.q_irr_full_idx)), sym=sym,
+              kgrid=tuple(run.kgrid), mesh_xy=mesh)
+    return NS(run=run, sym=sym, mesh=mesh, st=st, tables=tables, epm_of=epm_of, kvecs=kvecs,
+              rows=rows, bands=bands, e_qp=e_qp)
+
+
+def _t3_symmetric_reference(case, eta):
+    """Σ^H at E = ε_a, every k parent: the explicit excluded-band sum of the mode model over
+    EVERY q of the zone (fields at non-wedge q from ``unfold_mode_fields``), multiplet-averaged."""
+    import _epm_si as epm
+    from gw import sigma_high_band as X
+    from gw import complement_green as CG
+    run, sym, st = case.run, case.sym, case.st
+    grid, L, nk = run.grid, run.n_retained, run.nk
+    n_r = int(np.prod(grid))
+    kg = np.asarray(run.kgrid)
+    kint = np.rint(case.kvecs * kg).astype(int) % kg
+    fields = CG.unfold_mode_fields(case.rows, sym, case.tables, run.kgrid)
+    parents = np.asarray(sym.kirr_fullids)
+    ref = np.zeros((len(parents), len(case.bands)), complex)
+    for p, kp in enumerate(parents):
+        ua = epm.box(run, case.epm_of[kp], run.U[case.epm_of[kp]][:, case.bands].T)
+        for (q, coef, miller), qom in zip(fields, [case.rows[i]["omega"]
+                                                    for i in np.asarray(case.tables["irr_idx"])]):
+            k2 = int(np.flatnonzero(np.all(kint == np.rint((case.kvecs[kp] - q) * kg).astype(int) % kg,
+                                           axis=1))[0])
+            G0 = np.rint(case.kvecs[kp] - q - case.kvecs[k2]).astype(int)
+            gb = np.zeros((coef.shape[0], n_r), complex)
+            gb[:, CG.flat_box_index(miller, grid)] = coef
+            gb = np.fft.ifftn(gb.reshape((-1,) + grid), axes=(-3, -2, -1),
+                              norm="forward").reshape(-1, n_r)
+            uh = epm.box(run, case.epm_of[k2], run.U[case.epm_of[k2]][:, L:].T)
+            o = np.einsum("hr,jr,ar->ajh", np.conj(uh), np.conj(gb) * epm.phase(run, G0)[None],
+                          ua) / n_r
+            eh = run.E[case.epm_of[k2]][L:]
+            for ia in range(len(case.bands)):
+                den = case.e_qp[kp, ia] - eh[None, :] - qom[:, None] + 1j * eta
+                ref[p, ia] += np.sum(0.5 * qom[:, None] * np.abs(o[ia]) ** 2 / den) / nk
+    return X.multiplet_mean(ref[:, :, None], case.e_qp[parents])[:, :, 0]
+
+
+def _t3_plain_zone(case, pts, tau, alpha, e_ref, eta):
+    """The plain-array T3 (``t3_amplitudes``: no symmetry, every k' and q of the zone) on the
+    executor's own points: ξ fitted at EVERY k' on every q's products, G at every k', W at
+    every q from the unfolded fields, one FFT convolution.  Σ^H at E = ε_a on the parents."""
+    import jax.numpy as jnp
+    from gw import sigma_high_band as X
+    from gw import complement_green as CG
+    from solvers.high_band_resolvent import chebyshev_moment_sum
+    run, sym, st = case.run, case.sym, case.st
+    grid, nk, kg = run.grid, run.nk, np.asarray(run.kgrid)
+    n_r = int(np.prod(grid))
+    kint = np.rint(case.kvecs * kg).astype(int) % kg
+    cord = np.ravel_multi_index(tuple(kint.T), tuple(kg))            # sym row -> C-order index
+    fields = CG.unfold_mode_fields(case.rows, sym, case.tables, run.kgrid)
+    om = [case.rows[i]["omega"] for i in np.asarray(case.tables["irr_idx"])]
+    gbox = [np.asarray(CG.scatter_to_box(jnp.asarray(c), jnp.asarray(CG.flat_box_index(m, grid)), grid)
+                       ).reshape(-1, n_r) for _, c, m in fields]
+    ubox = [np.asarray(CG.scatter_to_box(st["psi"][k], st["flat"][k], grid)).reshape(-1, n_r)
+            for k in range(nk)]
+    n_xi = len(pts)
+    G_l = np.zeros((len(tau), nk, n_xi, n_xi), complex)
+    for kp in range(nk):
+        ks, g0s = [], []
+        for q, _, _ in fields:
+            k = int(np.flatnonzero(np.all(kint == np.rint((case.kvecs[kp] + q) * kg).astype(int) % kg,
+                                          axis=1))[0])
+            ks.append(k)
+            g0s.append(np.rint(case.kvecs[k] - q - case.kvecs[kp]).astype(int))
+        Xi = CG.fit_interpolating_vectors(
+            [np.asarray(CG.umklapp_phase(g0, grid)).reshape(n_r)[:, None] * np.conj(gb).T
+             for g0, gb in zip(g0s, gbox)], [ubox[k].T for k in ks], jnp.asarray(pts))
+        S = np.asarray(CG.gather_from_box(jnp.asarray(np.asarray(Xi).T).reshape((-1,) + grid),
+                                          st["flat"][kp], grid, st["mask"][kp]))
+        coef = X.node_coefficients(st["a_k"][kp], st["b_k"][kp], tau, alpha, e_ref, st["om_min"],
+                                   st["a_k"].min() + st["om_min"] - st["E_max"], rel_tol=1e-11)
+        g = np.asarray(st["hbr"].chebyshev_moments_high(
+            {"k_rows": np.array([kp])}, jnp.asarray(S)[None, :, None, :], coef=coef[:, None],
+            gram=True))[:, 0]
+        ph = CG.point_phase(case.kvecs[kp], pts, grid)
+        G_l[:, cord[kp]] = g * (ph[:, None] * np.conj(ph)[None, :])[None]
+    W_l = np.zeros((len(tau), nk, n_xi, n_xi), complex)
+    for iq, ((q, _, _), gb, o) in enumerate(zip(fields, gbox, om)):
+        iqc = int(np.ravel_multi_index(tuple(np.rint(q * kg).astype(int) % kg), tuple(kg)))
+        W_l[:, iqc] = np.asarray(X.t3_w_tilde(gb[:, pts] * CG.point_phase(q, pts, grid)[None], o, tau)[0])
+    psi = np.zeros((nk, case.st["n_a"], n_xi), complex)
+    for k in range(nk):
+        psi[cord[k]] = ubox[k][:, pts] * CG.point_phase(case.kvecs[k], pts, grid)[None]
+    A, _ = X.t3_amplitudes(jnp.asarray(G_l), jnp.asarray(G_l[0] * 0), jnp.asarray(W_l),
+                           jnp.zeros((nk, n_xi, n_xi), complex), jnp.asarray(psi), run.kgrid)
+    parents = np.asarray(sym.kirr_fullids)
+    A = np.asarray(A)[cord[parents]]
+    A = X.multiplet_mean(A, case.e_qp[parents])
+    return X.evaluate_on_shell(A, np.zeros(A.shape[:2]), tau, alpha, case.e_qp[parents],
+                               e0=e_ref, eta=eta, nk=nk)[0]
+
+
+def test_t3_executor_matches_explicit_and_plain_zone_epm_si(monkeypatch):
+    """T3 on the Laplace-window executor (``sigma_high_band_t3`` -> ``t3_executor_tail``) ==
+    the explicit mode tail, and == the plain-array zone T3, on EPM Si 3x3x3 with symmetry
+    {E, I} + TRS.
+
+    The executor holds G at the 14 k PARENTS only and W on the 14 q-wedge rows; the
+    kernel unfolds both on its convolution's load (antiunitary rows included).  The
+    model lives on the wedge only; the reference sums every q of the zone with the
+    fields at the other q from ``unfold_mode_fields``.  N_ξ (600, orbit-closed) is
+    above the zone product rank (27 q x 4 modes x 4 bands), so T3 is exact and must
+    agree with the reference to 1e-8.  Below the rank (N_ξ ~ 150) it must still equal,
+    to 1e-8, the plain-array T3 (``t3_amplitudes``, no symmetry: ξ and G at all 27 k')
+    on the same points — the covariance of the parent fit, exactly.  (The retired
+    own-contraction route on this fixture: reports/X2_progress.md.)  What would make
+    it fail: the G operand's Bloch phase dropped (``point_phase`` -> 1), or the field
+    unfold to the other q skipped (fields zero off the wedge: the ξ at a parent no
+    longer interpolates its star's products; below the rank) — asserted below.
+    """
+    if len(jax.devices("cpu")) < 4:
+        pytest.skip("needs four virtual CPU devices")
+    from types import SimpleNamespace as NS
+    from gw import sigma_high_band as X
+    from gw import complement_green as CG
+    from common.units import RYD_TO_EV
+    from ffi import fft as F
+    from gw.sigma_box_plan import plan_excluded_laplace_window
+    # the planner's excluded-spectrum window: 1/x within its stated error; a crossing refused
+    win = plan_excluded_laplace_window(0.2, 9.0, e_ref_a=0.3, rel_tol=1e-9)
+    x = np.linspace(0.2, 9.0, 2001)
+    tau_w = np.real(1j * np.asarray(win.nodes.t))
+    approx = np.exp(-np.outer(x, tau_w)) @ np.real(np.asarray(win.nodes.alpha))
+    assert np.max(np.abs(approx - 1 / x)) <= 1.5 * win.max_error < 1e-8 / 0.2
+    with pytest.raises(ValueError, match="sigma_high_band_noncrossing"):
+        plan_excluded_laplace_window(-0.05, 9.0, e_ref_a=0.3)
+    case = _t3_symmetric_case()
+    eta = 0.25 / RYD_TO_EV
+    ref = _t3_symmetric_reference(case, eta)
+    monkeypatch.setattr(X, "_tail_setup", lambda **kw: case.st)
+    meta = NS(n_rmu=200)
+    parents = np.asarray(case.sym.kirr_fullids)
+
+    def run(n_xi_ratio=3.0):
+        with F.xla_reference():
+            tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta, wfn=None,
+                                        sym=None, band_slices=None, mesh_xy=None,
+                                        xi_ratio=n_xi_ratio, print_fn=lambda *a: None,
+                                        rel_tol=1e-11)
+        val, _ = X.t3_on_shell(tail, 0.0, eta=eta).on_shell(case.e_qp)
+        return val[parents], tail
+    scale = float(np.max(np.abs(ref)))
+    got, tail = run()
+    err = float(np.max(np.abs(got - ref))) / scale
+    print(f"T3 executor vs explicit {err:.2e} (N_xi {tail['n_xi']}, {tail['n_out']} parents, "
+          f"max |Sigma_H| {scale * RYD_TO_EV:.3f} eV)")
+    assert scale > 1e-4
+    assert err < 1e-8
+    # below the product rank: the executor (G at 14 parents, unfolded) == the plain-array T3
+    # on its own points at every k' of the zone (no symmetry) — the covariance of ξ, exactly
+    got_lo, tail_lo = run(n_xi_ratio=0.75)
+    plain = _t3_plain_zone(case, tail_lo["pts"], tail_lo["tau"], tail_lo["alpha"],
+                           tail_lo["e_ref"], eta)
+    err_lo = float(np.max(np.abs(got_lo - plain))) / scale
+    err_lo_ref = float(np.max(np.abs(got_lo - ref))) / scale
+    print(f"T3 executor at N_xi {tail_lo['n_xi']} (below rank): vs plain-array zone T3 "
+          f"{err_lo:.2e}; vs explicit {err_lo_ref:.2e}")
+    assert err_lo < 1e-8 and err_lo_ref > 1e-6
+    # falsification
+    with monkeypatch.context() as mp:
+        mp.setattr(CG, "point_phase", lambda kfrac, pts, grid: np.ones(
+            np.asarray(kfrac).shape[:-1] + (len(pts),), complex))
+        bad, _ = run()
+        assert np.max(np.abs(bad - ref)) / scale > 1e-3
+    with monkeypatch.context() as mp:
+        # the parent fit on the wedge rows' products only (fields zero off the wedge): exact at
+        # full rank, so it is falsified where the fit matters, below the rank, against the zone T3
+        wedge = set(int(r) for r in np.asarray(case.sym.q_irr_full_idx))
+        true = CG.unfold_mode_fields
+        mp.setattr(CG, "unfold_mode_fields", lambda *a, **k: [
+            (q, c if i in wedge else 0 * c, m) for i, (q, c, m) in enumerate(true(*a, **k))])
+        bad, tail_bad = run(n_xi_ratio=0.75)
+        assert np.array_equal(tail_bad["pts"], tail_lo["pts"])
+        assert np.max(np.abs(bad - plain)) / scale > 1e-4

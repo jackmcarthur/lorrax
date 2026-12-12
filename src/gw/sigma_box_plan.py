@@ -1649,6 +1649,45 @@ def support_reads_past(omega_ry, omega_group, support_window_ry):
     return past
 
 
+def plan_excluded_laplace_window(x_min, x_max, *, e_ref_a, rel_tol=1e-9, max_nodes=64):
+    """The Laplace window of the excluded spectrum (``sigma_high_band``'s T3 tail).
+
+    The tail's denominators ``E − ε_h − Ω_j`` (``ε_h`` an excluded band, ``Ω_j``
+    a pole, ``E`` a QP energy) never cross zero: ``x = ε_h + Ω_j − E`` lies in
+    ``[x_min, x_max] ⊂ (0, ∞)`` Ry, so one real-τ rule serves every state,
+
+        1/x ≈ Σ_j α_j e^{−τ_j x},        |error| ≤ rel_tol / x_min,
+
+    (``minimax_screening.solve_laplace_minimax_interval``, the χ0 rule's
+    planner) and the window is a single sign-definite Laplace window: no box,
+    no crossing nodes.  Crossing intervals (``x_min <= 0``) are refused.
+
+    Returns a :class:`gw.ppm_windows._SigmaWindow` in the executor's node
+    convention ``t = −iτ`` (the Green phase ``e^{−i(E − E_ref)t}`` is then the
+    real ``e^{−τ(E − E_ref)}``), ``alpha`` the real weights, ``E_ref_A = e_ref_a``,
+    ``E_ref_B = 0``, ``prefactor = −1`` (Σ = −Σ_j α_j e^{τ_j(E − E_ref)} A_j) and
+    ``max_error`` the rule's absolute error on 1/x.
+    """
+    from .minimax_screening import solve_laplace_minimax_interval
+    x_min, x_max = float(x_min), float(x_max)
+    if not (x_max > x_min > 0.0):
+        raise ValueError(
+            f"GATE sigma_high_band_noncrossing: got x in [{x_min:.6g}, {x_max:.6g}] Ry; "
+            "want 0 < x_min < x_max (every excluded band above every evaluation "
+            "energy); fix: raise the retained band count or lower the evaluation window")
+    rule = solve_laplace_minimax_interval(
+        x_min, x_max, target_error=float(rel_tol) / x_min, max_nodes=int(max_nodes))
+    tau = np.asarray(rule.tau, np.float64)
+    alpha = np.asarray(rule.alpha, np.float64)
+    return _SigmaWindow(
+        name="excluded-spectrum-laplace",
+        nodes=MinimaxNodes(t=np.ascontiguousarray(-1j * tau, dtype=np.complex128),
+                           alpha=np.ascontiguousarray(alpha, dtype=np.complex128)),
+        mask_A=np.zeros((0, 0), bool), E_ref_A=float(e_ref_a), E_ref_B=0.0, omega_sign=1,
+        project="full", prefactor=-1.0, crossing_kind=None, max_error=float(rule.max_error),
+        provenance=f"laplace on [{x_min:.6g}, {x_max:.6g}] Ry")
+
+
 def plan_sigma_windows(
     pole_summaries,
     branches,
