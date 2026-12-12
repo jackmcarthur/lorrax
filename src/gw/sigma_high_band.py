@@ -649,7 +649,7 @@ def _group_gate(kvecs, star_of, tables, kgrid):
             "fix: an orbit-closed centroid set (full q reduction) or sigma_high_band = off")
 
 
-def static_modes(Wc0_wedge, full_rows, *, rcond=1e-10):
+def static_modes(Wc0_wedge, full_rows, *, rcond=1e-10, floor=0.0):
     """COHSEX complement model: W^c(0) = −Σ_j u_j u_j† per wedge row (static modes).
 
     ``Wc0_wedge (nq, μ_p, μ_p)`` = W(0) − V on the wedge rows (Hermitian,
@@ -657,7 +657,9 @@ def static_modes(Wc0_wedge, full_rows, *, rcond=1e-10):
     ``GNModeFit``-shaped namespace (``omega`` unused, ``u``, ``K``, ``full_rows``)
     with every mode static: :func:`sigma_high_band_modes_reference` with
     ``static_only=True`` then gives COH_H = ½ Σ_q Σ_{h∉L} ⟨ah|W^c(0)|ha⟩
-    = −½ Σ_q Σ_j ⟨s_j|Q|s_j⟩ (no H application).
+    = −½ Σ_q Σ_j ⟨s_j|Q|s_j⟩ (no H application).  ``floor`` (Ry): an absolute
+    eigenvalue floor beside the relative ``rcond`` (a remainder that is roundoff of
+    a larger model keeps no mode: the T3 tail's W_c^cut(0), :func:`_tail_setup`).
     """
     from types import SimpleNamespace
     from distrib_la import eigh_local
@@ -668,10 +670,30 @@ def static_modes(Wc0_wedge, full_rows, *, rcond=1e-10):
     for iq in range(nq):
         A = -0.5 * (W[iq] + W[iq].conj().T)
         w, U = (np.asarray(x) for x in eigh_local(jnp.asarray(A)))
-        keep = w > rcond * max(float(w.max()), 1e-300)
+        keep = w > max(rcond * max(float(w.max()), 1e-300), float(floor))
         K[iq] = int(keep.sum())
         u[iq, :, :K[iq]] = U[:, keep] * np.sqrt(w[keep])[None, :]
     return SimpleNamespace(omega=np.ones((nq, n)), u=u, K=K, full_rows=np.asarray(full_rows))
+
+
+def static_remainder_model(fit, *, rel_floor=1e-10):
+    """The mode fit's static remainder W_c^cut(0) = −Σ_j r_j r_j† as static modes, or None.
+
+    P2c (``ppm_mode_weak = static``): the weakly screened directions are not fitted with
+    poles; ``fit.wc0_cut`` ``(nq_wedge, μ_p, μ_p)`` Ry (packed, rows ``fit.full_rows``,
+    Hermitian ≤ 0, Eq. M4) serves them statically.  The excluded bands' part of that
+    static term is the E6 complement ½ W_cut ∘ ⟨s|Q|s⟩ = −½ Σ_j ⟨s_j|Q|s_j⟩, i.e. static
+    modes of weight −1 (:func:`static_modes`), floored at ``rel_floor`` × the pole model's
+    static scale max_j |u_j|² so a remainder that is roundoff (``ppm_mode_weak = pole``)
+    keeps no mode.  None when the fit carries no remainder.
+    """
+    wcut = getattr(fit, "wc0_cut", None)
+    if wcut is None:
+        return None
+    nq = int(np.asarray(fit.K).shape[0])
+    scale = max(float(np.max(np.sum(np.abs(np.asarray(fit.u[iq, :, :int(fit.K[iq])])) ** 2,
+                                    axis=0), initial=0.0)) for iq in range(nq))
+    return static_modes(wcut, fit.full_rows, floor=float(rel_floor) * scale)
 
 
 def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, print_fn,
@@ -729,8 +751,11 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     n_a, ns = int(psi.shape[1]), int(psi.shape[2])
     a_k, b_k = np.asarray(arr["a"]), np.asarray(arr["b"])
 
-    # rows: mode dual functions g_j = Ẑ u_j on the box, star sizes
+    # rows: mode dual functions g_j = Ẑ u_j on the box, star sizes; and the static
+    # remainder of the weakly screened directions (:func:`static_remainder_model`) as
+    # static fields g^st = Ẑ r (weight −1: the E6 term ½ W_cut ∘ ⟨s|Q|s⟩, excluded bands)
     m_r = np.bincount(np.asarray(tables["irr_idx"]), minlength=len(fields))
+    wcut = None if static_only else static_remainder_model(fit)
     rows = []
     for iq, f in enumerate(fields):
         K = int(fit.K[iq])
@@ -738,10 +763,16 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
         vZ = sv[:, None] * np.asarray(f["F"])                              # v ζ̃ (D, μ_p)
         Vp = np.asarray(herm_pinv_power(jnp.asarray(V_host[iq]), -1.0, rcond))
         g = vZ @ (Vp @ np.asarray(fit.u[iq, :, :K]))                       # (D, K)
+        K_st = 0 if wcut is None else int(wcut.K[iq])
+        g_st = vZ @ (Vp @ np.asarray(wcut.u[iq, :, :K_st])) if K_st else np.zeros((len(sv), 0))
         rows.append(dict(q=np.asarray(f["q_frac"]), m=int(m_r[iq]), K=K,
                          omega=np.asarray(fit.omega[iq, :K], np.float64),
-                         g=jnp.asarray(g.T), flat=flat_box_index(np.asarray(f["gvecs"]), grid),
+                         g=jnp.asarray(g.T), K_st=K_st, g_st=jnp.asarray(g_st.T),
+                         flat=flat_box_index(np.asarray(f["gvecs"]), grid),
                          miller=np.asarray(f["gvecs"], np.int64)))
+    if wcut is not None:
+        print_fn(f"  sigma_high_band: static remainder W_c^cut(0) -> "
+                 f"{sum(r['K_st'] for r in rows)} static modes on {len(rows)} wedge rows")
     om_min = min(float(r["omega"].min()) for r in rows if r["K"])
     E_max = float(e_qp.max()) + float(e_margin_ry)
     w_mode = -1.0 if static_only else 0.0          # static modes: W^c = −u u†, weight −1
@@ -945,6 +976,20 @@ def add_sigma_high_band(sigma_c_body, *, fit, V_wedge, config, meta, wfn, sym, b
             fit=fit, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
             band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn)
         head = high_band_on_shell(tail, efermi_ry, eta=eta)
+        remainder = static_remainder_model(fit)
+        if remainder is not None and int(np.sum(remainder.K)):
+            # the static remainder's excluded-band term, E-independent (as add_coh_high_band)
+            st_tail = sigma_high_band_modes_reference(
+                fit=remainder, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
+                band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn, static_only=True)
+            st_val = static_tail_values(st_tail)[st_tail["star_of"]]
+            dynamic = head
+
+            def with_static(omega_kn_ry):
+                val, der = dynamic.on_shell(omega_kn_ry)
+                return val + st_val, der
+            from types import SimpleNamespace
+            head = SimpleNamespace(on_shell=with_static)
     req = sigma_c_body.request
     if "dft0" in tuple(req.names) or "dft0" in getattr(req, "aliases", {}):   # dft0 may alias pair
         val, der = head.on_shell(req.tables_ry[req.slot("dft0")])
@@ -1105,6 +1150,8 @@ def k_subset_context(ctx, kidx):
 #             kernel's precomputed Green operand (``green_operand``)
 #  W̃^l_q     Σ_j (Ω_j/2) e^{−τ_l Ω_j} g̃_jq(r_ν) g̃*_jq(r_ν') on the wedge rows
 #  ψ̃_ak(r_ν) the QP faces at the k parents;  A_l(k, a) = −N_k · kernel(τ_l)_aa
+#  C(k, a)    the static remainder W_c^cut(0) (P2c): −N_k · kernel(G⁰, W̃^st)_aa with the
+#             static Gram G⁰ = (QS)†(QS) (T_0 alone) and W̃^st = −½ Σ_j g̃^st g̃^st†
 # ═══════════════════════════════════════════════════════════════════════
 
 def _pack_points(x, inverse, axis):
@@ -1154,8 +1201,13 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
         raise ValueError("GATE sigma_high_band_korder: the context's k rows are not the "
                          "symmetry tables' full-zone order")
     k_at = {tuple(v): i for i, v in enumerate(kint)}
-    gbox = [scatter_to_box(r["g"], jnp.asarray(r["flat"]), grid).reshape(r["K"], n_r)
-            for r in rows]
+    # every row's fields: the K poles' then the K_st static remainder's (``_tail_setup``);
+    # the sketch and the ξ fit see both, W̃ splits them again
+    K_st = [int(r.get("K_st", 0)) for r in rows]
+    rows_all = [dict(r, g=(jnp.concatenate([jnp.asarray(r["g"]), jnp.asarray(r["g_st"])])
+                           if ks else r["g"])) for r, ks in zip(rows, K_st)]
+    gbox = [scatter_to_box(r["g"], jnp.asarray(r["flat"]), grid).reshape(-1, n_r)
+            for r in rows_all]
 
     def ubox(k):
         return scatter_to_box(psi[k], flat[k], grid).reshape(n_a * ns, n_r)
@@ -1165,7 +1217,7 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
     n_draw = max(2, -(-2 * n_xi // len(entries)))
     sk = []
     for ir, k, kt, g0 in entries:
-        K = rows[ir]["K"]
+        K = int(gbox[ir].shape[0])
         w1 = jnp.asarray(rng.normal(size=(n_draw, K)) + 1j * rng.normal(size=(n_draw, K)))
         w2 = jnp.asarray(rng.normal(size=(n_draw, n_a * ns)) + 1j * rng.normal(size=(n_draw, n_a * ns)))
         A_e = umklapp_phase(g0, grid).reshape(n_r)[None, :] * jnp.conj(gbox[ir])
@@ -1198,7 +1250,7 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
     inverse[canon] = np.arange(n_nu)
     lap("nu basis (packing, k plan, q wedge)")
     # (3)-(4) ξ at each parent k' from every q's products, and the sources ξ_ν e_σ
-    fields = unfold_mode_fields(rows, sym, tables, kgrid)
+    fields = unfold_mode_fields(rows_all, sym, tables, kgrid)
     X = n_nu * ns
     ngk = int(psi.shape[-1])
     S = []
@@ -1229,20 +1281,25 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
     # else each chunk is moved to host RAM and one node's tile comes back per kernel call
     coef = jnp.asarray(coef_of(parents))
     p1 = int(coef.shape[-1])
+    static = any(K_st)
+    if static:                     # one more row, T_0 alone: the static Gram G⁰ = (QS)†(QS)
+        coef = jnp.concatenate([coef, jnp.zeros((1,) + coef.shape[1:], coef.dtype)
+                                .at[0, :, 0].set(1.0)])
+    n_g = int(coef.shape[0])
     from common.gpu_utils import shared_device_room
     room = (shared_device_room("sigma_high_band T3 parent Greens") if green_bytes is None
             else green_bytes)
     room = float(room) if isinstance(room, (int, float)) else 0.0   # RoomExhausted: one parent
-    per_parent = 16.0 * n_tau * X * X
+    per_parent = 16.0 * n_g * X * X
     n_chunk = max(1, min(n_par, int(0.4 * room // per_parent)))
     on_device = n_chunk == n_par
-    G = None if on_device else np.empty((n_tau, n_par, X, X), np.complex128)
+    G = None if on_device else np.empty((n_g, n_par, X, X), np.complex128)
     for c0 in range(0, n_par, n_chunk):
         sel = np.arange(c0, min(n_par, c0 + n_chunk))
         g = jnp.asarray(hbr.chebyshev_moments_high(
             k_subset_context(ctx, parents[sel]), S[sel], coef=coef[:, sel], gram=True))
         if on_device:
-            G = g                                                          # (n_tau, n_par, X, X)
+            G = g                                                          # (n_g, n_par, X, X)
         else:
             G[:, sel] = np.asarray(g)
         del g
@@ -1253,9 +1310,11 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
     lap(f"G between xi at the parents (moments; {-(-n_par // n_chunk)} chunk(s), "
         f"{'device' if on_device else 'host'})", *([G] if on_device else []))
     # (7) W̃ at ν on the wedge rows (modes padded to one K, zero fields); (8) ψ faces at ν
+    g_pts = [gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None]
+             for ir, r in enumerate(rows)]
     k_max = max(int(r["K"]) for r in rows)
-    g_nu = jnp.stack([jnp.pad(gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None],
-                              ((0, k_max - int(r["K"])), (0, 0))) for ir, r in enumerate(rows)])
+    g_nu = jnp.stack([jnp.pad(g[:int(r["K"])], ((0, k_max - int(r["K"])), (0, 0)))
+                      for g, r in zip(g_pts, rows)])
     om = jnp.asarray(np.stack([np.pad(np.asarray(r["omega"], np.float64), (0, k_max - int(r["K"])),
                                       constant_values=1.0) for r in rows]))
     side = int(mesh.shape["x"])
@@ -1291,6 +1350,16 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
         Gl = _pack_points(_pack_points(G_l.reshape(n_par, n_nu, ns, n_nu, ns), inverse, 1),
                           inverse, 3)
         return W, jnp.conj(W), Gl
+    @partial(jax.jit, out_shardings=(w_sh, w_sh, g_sh))
+    def static_operands(G_0, pp, g_st, inverse):
+        # the static remainder's W̃^st = ½ Σ_j (−1) g̃^st_j g̃^st_j† and the static Gram G⁰
+        W = jax.vmap(lambda g: t3_w_tilde(g, jnp.ones(g.shape[0]), jnp.zeros(1),
+                                          -jnp.ones(g.shape[0]))[1])(g_st)
+        W = _pack_points(_pack_points(W, inverse, 1), inverse, 2)
+        G_0 = G_0 * (pp[:, :, None] * jnp.conj(pp)[:, None, :])
+        G0 = _pack_points(_pack_points(G_0.reshape(n_par, n_nu, ns, n_nu, ns), inverse, 1),
+                          inverse, 3)
+        return W, jnp.conj(W), G0
     put = lambda x: device_put_process_local(np.asarray(x), rep)
     E0, M0, e_ref_d = put(np.zeros((n_par, nb))), put(np.zeros((n_par, nb), bool)), put(e_ref)
     inverse_d = jnp.asarray(inverse)
@@ -1302,12 +1371,23 @@ def t3_executor_tail(st, *, n_xi, tau, alpha, e_ref, coef_of, seed=0, rcond=1e-1
         out = kern(*prepared, E0, M0, e_ref_d, put(np.complex128(-1j * tau[l])), W,
                    Wt if partner else None, load, g_load, Gl)
         A[:, :, l] = -float(nk) * np.einsum("pii->pi", np.asarray(gather_to_host(out)))[:, :n_a]
+    C = np.zeros((n_par, n_a), np.complex128)
+    if static:                     # C(k, a) = ψ̃†[G⁰ ⋆ W̃^st]ψ̃: one more kernel call at t = 0
+        ks_max = max(K_st)
+        g_st = jnp.stack([jnp.pad(g[int(r["K"]):], ((0, ks_max - ks), (0, 0)))
+                          for g, r, ks in zip(g_pts, rows, K_st)])
+        W, Wt, G0 = static_operands(G[n_tau] if on_device else jnp.asarray(G[n_tau]), pp, g_st,
+                                    inverse_d)
+        out = kern(*prepared, E0, M0, e_ref_d, put(np.complex128(0.0)), W,
+                   Wt if partner else None, load, g_load, G0)
+        C = -float(nk) * np.einsum("pii->pi", np.asarray(gather_to_host(out)))[:, :n_a]
     lap("executor Sigma nodes (Hadamard + k-FFT + projection)")
     for p_, kp in enumerate(parents):
         A[p_] = multiplet_mean(A[p_][None], e_qp[kp][None])[0]
-    return dict(kind="t3", A=A, tau=tau, alpha=alpha, e_ref=e_ref, nk=nk, star_of=star_of,
+        C[p_] = multiplet_mean(C[p_][None, :, None], e_qp[kp][None])[0, :, 0]
+    return dict(kind="t3", A=A, C=C, tau=tau, alpha=alpha, e_ref=e_ref, nk=nk, star_of=star_of,
                 lo=st["lo"], hi=st["hi"], n_apply=n_apply, n_xi=n_nu, n_out=n_par, X=X,
-                p1=p1, pts=pts)
+                p1=p1, pts=pts, n_static=int(sum(K_st)))
 
 
 def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy,
@@ -1379,7 +1459,8 @@ def t3_on_shell(tail, efermi_ry, *, eta):
     def on_shell(omega_kn_ry):
         E_abs = np.asarray(omega_kn_ry, np.float64) + float(efermi_ry)
         rep = np.array([np.flatnonzero(star_of == s)[0] for s in range(tail["n_out"])])
-        val, der = evaluate_on_shell(tail["A"][:, :, None, :], np.zeros(tail["A"].shape[:2] + (1,)),
+        C = tail.get("C", np.zeros(tail["A"].shape[:2]))
+        val, der = evaluate_on_shell(tail["A"][:, :, None, :], np.asarray(C)[:, :, None],
                                      tail["tau"], tail["alpha"], E_abs[rep][:, :, None],
                                      e0=tail["e_ref"], eta=eta, nk=tail["nk"])
         return val[star_of][:, :, 0], der[star_of][:, :, 0]

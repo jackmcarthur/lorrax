@@ -782,6 +782,50 @@ def test_t3_converges_to_mode_tail_epm_si():
 
 
 
+def test_t3_executor_static_complement_epm_si(monkeypatch):
+    """The static remainder W_c^cut(0) = −Σ_j r r† (P2c, ``fit.wc0_cut``, ``ppm_mode_weak =
+    static``) in the T3 tail on the executor: ½ W_cut ∘ ⟨s|Q|s⟩ over the excluded bands (the E6
+    term) as one more kernel call with the static Gram G⁰ = (QS)†(QS) at the parents.
+
+    EPM Si 3x3x3 {E, I} + TRS, the executor test's model plus one static field per wedge row
+    (symmetrized: 2 per row, 4 at Γ).  Reference: the explicit excluded-band sum with the static
+    term −½ Σ_j |⟨h| ĝ^st*_j u_a⟩|².  N_ξ (720) above the product rank: exact, < 1e-8.  What would
+    make it fail: the static term dropped (asserted: the reference without it is > 1e-3 away,
+    and so is the tail run without the static fields), a sign or the ½ wrong, G⁰ not the
+    zeroth moment alone.
+    """
+    if len(jax.devices("cpu")) < 4:
+        pytest.skip("needs four virtual CPU devices")
+    from types import SimpleNamespace as NS
+    from gw import sigma_high_band as X
+    from common.units import RYD_TO_EV
+    from ffi import fft as F
+    case = _t3_symmetric_case(n_static=1)
+    eta = 0.25 / RYD_TO_EV
+    ref = _t3_symmetric_reference(case, eta)
+    ref_dyn = _t3_symmetric_reference(case, eta, static=False)
+    parents = np.asarray(case.sym.kirr_fullids)
+    scale = float(np.max(np.abs(ref)))
+
+    def run(st):
+        monkeypatch.setattr(X, "_tail_setup", lambda **kw: st)
+        with F.xla_reference():
+            tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=NS(n_rmu=240),
+                                        wfn=None, sym=None, band_slices=None, mesh_xy=None,
+                                        xi_ratio=3.0, print_fn=lambda *a: None, rel_tol=1e-11)
+        return X.t3_on_shell(tail, 0.0, eta=eta).on_shell(case.e_qp)[0][parents], tail
+    got, tail = run(case.st)
+    err = float(np.max(np.abs(got - ref))) / scale
+    gap = float(np.max(np.abs(ref - ref_dyn))) / scale
+    print(f"T3 executor + static remainder vs explicit {err:.2e} (static term {gap:.2e} of "
+          f"max |Sigma_H|; N_xi {tail['n_xi']}, {tail['n_static']} static fields)")
+    assert tail["n_static"] > 0 and gap > 1e-3
+    assert err < 1e-8
+    bare = dict(case.st, rows=[dict(r, K_st=0, g_st=r["g_st"][:0]) for r in case.st["rows"]])
+    without, _ = run(bare)
+    assert np.max(np.abs(without - ref)) / scale > 1e-3
+
+
 def test_product_points_matches_lapack_qrcp():
     """complement_green.product_points (device pivoted Gram–Schmidt) == LAPACK geqp3 pivots.
 
@@ -912,11 +956,12 @@ def test_nu_basis_green_unfold_epm_si():
     assert max(errs.values()) > 1e-3
 
 
-def _t3_symmetric_case(n_modes=2, bands=(0, 1, 2, 3), seed=5):
+def _t3_symmetric_case(n_modes=2, bands=(0, 1, 2, 3), seed=5, n_static=0):
     """EPM Si 3x3x3 under {E, I} + TRS on the executor's carriers: the run objects of
     ``sigma_high_band._tail_setup`` in the symmetry tables' full-zone order, synthetic
     modes on the q WEDGE only, made invariant under each wedge row's little group
-    (Reynolds: the modes' images under every operation that fixes q, same poles)."""
+    (Reynolds: the modes' images under every operation that fixes q, same poles).
+    ``n_static``: static remainder fields per row (``g_st``, weight −1), symmetrized alike."""
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import jax.numpy as jnp
@@ -948,23 +993,28 @@ def _t3_symmetric_case(n_modes=2, bands=(0, 1, 2, 3), seed=5):
     for ir, q in enumerate(np.asarray(tables["q_irr_frac"])):
         miller, flat, _ = epm._sphere(q, run.bvec, grid, run.ecut_rho)
         D = len(flat)
-        g0 = (rng.normal(size=(n_modes, D)) + 1j * rng.normal(size=(n_modes, D))) / np.sqrt(D)
-        om0 = np.sort(0.5 + 1.2 * rng.random(n_modes))
         little = [r for r in range(S_all.shape[0])
                   if np.allclose(np.mod(S_all[r] @ q - q + 0.5, 1.0) - 0.5, 0.0, atol=1e-9)]
-        gs, oms = [], []
         slot = {tuple(m): i for i, m in enumerate(miller)}
-        for r in little:
-            umk = np.rint(q - S_all[r] @ q).astype(int)
-            img = np.asarray(sym.unfold_wavefunction(g0[:, None, :], row=r, g_parent=miller))[:, 0]
-            Gp = np.asarray(unfold_reciprocal_carriers(S_all[r], miller, umk))
-            out = np.zeros_like(img)
-            out[:, [slot[tuple(m)] for m in Gp]] = img
-            gs.append(out / np.sqrt(len(little)))
-            oms.append(om0)
-        g = np.concatenate(gs)
-        rows.append(dict(q=q, m=int(m_r[ir]), K=g.shape[0], omega=np.concatenate(oms),
-                         g=jnp.asarray(g), flat=flat, miller=miller))
+
+        def reynolds(g0):                  # the fields' images under the little group of q
+            gs = []
+            for r in little:
+                umk = np.rint(q - S_all[r] @ q).astype(int)
+                img = np.asarray(sym.unfold_wavefunction(g0[:, None, :], row=r, g_parent=miller))[:, 0]
+                Gp = np.asarray(unfold_reciprocal_carriers(S_all[r], miller, umk))
+                out = np.zeros_like(img)
+                out[:, [slot[tuple(m)] for m in Gp]] = img
+                gs.append(out / np.sqrt(len(little)))
+            return np.concatenate(gs)
+        g0 = (rng.normal(size=(n_modes, D)) + 1j * rng.normal(size=(n_modes, D))) / np.sqrt(D)
+        om0 = np.sort(0.5 + 1.2 * rng.random(n_modes))
+        g = reynolds(g0)
+        gst = (reynolds((rng.normal(size=(n_static, D)) + 1j * rng.normal(size=(n_static, D)))
+                        / np.sqrt(D)) if n_static else np.zeros((0, D), complex))
+        rows.append(dict(q=q, m=int(m_r[ir]), K=g.shape[0], omega=np.tile(om0, len(little)),
+                         g=jnp.asarray(g), K_st=gst.shape[0], g_st=jnp.asarray(gst),
+                         flat=flat, miller=miller))
     # orbitals, lifted H and the retained block in the tables' k order
     bands = list(bands)
     ng = max(len(run.sph[e].flat) for e in epm_of)
@@ -1016,9 +1066,10 @@ def _t3_symmetric_case(n_modes=2, bands=(0, 1, 2, 3), seed=5):
               rows=rows, bands=bands, e_qp=e_qp)
 
 
-def _t3_symmetric_reference(case, eta):
+def _t3_symmetric_reference(case, eta, static=True):
     """Σ^H at E = ε_a, every k parent: the explicit excluded-band sum of the mode model over
-    EVERY q of the zone (fields at non-wedge q from ``unfold_mode_fields``), multiplet-averaged."""
+    EVERY q of the zone (fields at non-wedge q from ``unfold_mode_fields``), multiplet-averaged;
+    with ``static``, the static remainder −½ Σ_j |⟨h| ĝ^st*_j u_a⟩|² of each row's ``g_st``."""
     import _epm_si as epm
     from gw import sigma_high_band as X
     from gw import complement_green as CG
@@ -1028,19 +1079,25 @@ def _t3_symmetric_reference(case, eta):
     kg = np.asarray(run.kgrid)
     kint = np.rint(case.kvecs * kg).astype(int) % kg
     fields = CG.unfold_mode_fields(case.rows, sym, case.tables, run.kgrid)
+    st_rows = [dict(r, g=r["g_st"]) for r in case.rows]
+    fields_st = (CG.unfold_mode_fields(st_rows, sym, case.tables, run.kgrid)
+                 if static and any(r["K_st"] for r in case.rows) else [None] * len(fields))
     parents = np.asarray(sym.kirr_fullids)
     ref = np.zeros((len(parents), len(case.bands)), complex)
+
+    def box_of(coef, miller):
+        gb = np.zeros((coef.shape[0], n_r), complex)
+        gb[:, CG.flat_box_index(miller, grid)] = coef
+        return np.fft.ifftn(gb.reshape((-1,) + grid), axes=(-3, -2, -1),
+                            norm="forward").reshape(-1, n_r)
     for p, kp in enumerate(parents):
         ua = epm.box(run, case.epm_of[kp], run.U[case.epm_of[kp]][:, case.bands].T)
-        for (q, coef, miller), qom in zip(fields, [case.rows[i]["omega"]
-                                                    for i in np.asarray(case.tables["irr_idx"])]):
+        for (q, coef, miller), fst, qom in zip(fields, fields_st, [
+                case.rows[i]["omega"] for i in np.asarray(case.tables["irr_idx"])]):
             k2 = int(np.flatnonzero(np.all(kint == np.rint((case.kvecs[kp] - q) * kg).astype(int) % kg,
                                            axis=1))[0])
             G0 = np.rint(case.kvecs[kp] - q - case.kvecs[k2]).astype(int)
-            gb = np.zeros((coef.shape[0], n_r), complex)
-            gb[:, CG.flat_box_index(miller, grid)] = coef
-            gb = np.fft.ifftn(gb.reshape((-1,) + grid), axes=(-3, -2, -1),
-                              norm="forward").reshape(-1, n_r)
+            gb = box_of(coef, miller)
             uh = epm.box(run, case.epm_of[k2], run.U[case.epm_of[k2]][:, L:].T)
             o = np.einsum("hr,jr,ar->ajh", np.conj(uh), np.conj(gb) * epm.phase(run, G0)[None],
                           ua) / n_r
@@ -1048,6 +1105,10 @@ def _t3_symmetric_reference(case, eta):
             for ia in range(len(case.bands)):
                 den = case.e_qp[kp, ia] - eh[None, :] - qom[:, None] + 1j * eta
                 ref[p, ia] += np.sum(0.5 * qom[:, None] * np.abs(o[ia]) ** 2 / den) / nk
+            if fst is not None:
+                ost = np.einsum("hr,jr,ar->ajh", np.conj(uh),
+                                np.conj(box_of(fst[1], fst[2])) * epm.phase(run, G0)[None], ua) / n_r
+                ref[p] += -0.5 * np.sum(np.abs(ost) ** 2, axis=(1, 2)) / nk
     return X.multiplet_mean(ref[:, :, None], case.e_qp[parents])[:, :, 0]
 
 
