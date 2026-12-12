@@ -1346,8 +1346,11 @@ def prepare_state(ctx, fields, config, *, mesh=None):
                  if r.omega_ry.real == 0.0})
     if ctx.get("vector_batch") is None:
         ctx["vector_batch"] = VECTOR_BATCH
-    # The products are psi_v x (range of F): rank F <= min(N_mu, D_q) fields per q.
-    n_mu = min(int(fields[0]["F"].shape[1]), max(int(f["F"].shape[0]) for f in fields))
+    # The products are psi_v x (range of F): rank F <= min(N_mu, D_q) fields per q.  N_mu is
+    # the count of nonzero columns (F is padded to the mesh: zero columns past N_mu).
+    F0 = np.asarray(_local(fields[0]["F"]))
+    n_mu = min(int(np.count_nonzero(np.abs(F0).sum(axis=0))),
+               max(int(f["F"].shape[0]) for f in fields))
     ratio = float(config.screening.high_band_xi_per_mu)
     grid_n = int(np.prod(ctx["grid"]))
     n_xi = min(int(round(ratio * n_mu)), grid_n)

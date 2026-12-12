@@ -1155,7 +1155,7 @@ def _t3_contract_program(mesh, ns):
             W = jnp.repeat(jnp.repeat(Wt[r_e[t]], ns, axis=-2), ns, axis=-1)
             return jnp.einsum("ax,lxy,ay->la", jnp.conj(cI), Gt[:, loc_k[t]] * W, cJ)
         vals = lax.map(one, jnp.arange(e_pad.shape[0]))                      # (n_sel, n_tau, n_a)
-        return acc.at[0, :, e_pad, :].add(jnp.moveaxis(vals, 0, 1))
+        return acc.at[0, :, e_pad, :].add(vals)          # advanced dims first: (n_sel, n_tau, n_a)
     return jax.jit(shard_map(body, mesh=mesh, in_specs=(
         P(ax), P(None, ax), P(None, None, "x", "y"), P(), P(), P(), P()),
         out_specs=P(ax), check_vma=False), donate_argnums=(0,))
