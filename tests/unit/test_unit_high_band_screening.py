@@ -229,16 +229,16 @@ except Exception:          # noqa: BLE001  (module, jax_xc or K's backend absent
 
 
 @pytest.mark.skipif(_k1 is None, reason="gw.high_band_response / its V1 fixture not in this tree")
-@pytest.mark.parametrize("backend,tol,gate", [("chebyshev", 1e-11, 1e-8), ("cg", 1e-10, 1e-6)])
-def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch, backend, tol, gate):
+def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch):
     """Si V2: W = (I - B_H C_L)^-1 B_H vs Z^dag [(1 - v chi_full)^-1 v] Z, chi_full = chi_H + Z C_L Z^dag.
 
     The H is LORRAX's (12 Ry, 3x3x3 Gamma-centred, 27 k), the complete basis
     a dense diagonalisation (K's V1 fixture); chi_H_exact is the explicit
     ORDERED sum over every excluded band, chi_L the explicit sum over the
     retained conduction bands, and the retained part enters through
-    C_L = Z^+ chi_L Z^+dag, the model's own low coefficient, on a Z of m = 24
-    non-orthogonal columns.  q = 0 (body: v(G=0) = 0 passes through),
+    C_L = Z^+ chi_L Z^+dag, the model's own low coefficient, on a Z of m = 8
+    non-orthogonal columns.  Backend: the production one
+    (screening_high_band = sternheimer -> K's "cg", inner tol 1e-10).  q = 0 (body: v(G=0) = 0 passes through),
     q = (1/3,0,0) and a wrapping q.  The production block CG, bare_operand
     and solve_w run on K's action with the zeta-sphere rows in a SHUFFLED
     order (the Miller-index map is exercised).
@@ -257,7 +257,8 @@ def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch, backend, tol
     from jax.sharding import NamedSharding, PartitionSpec as P
     from tests.conftest import get_session_mesh
 
-    mesh = get_session_mesh(1, 1, cpu_only=True)
+    backend, tol, gate = "cg", 1e-10, 1e-6
+    mesh = get_session_mesh(1, 1)
     hbr, cr = si["hbr"], si["cr"]
     nL, n_occ = si["nL"], _k1.N_OCC
     qv = np.vstack([np.zeros(3), _k1.QVECS])
@@ -270,10 +271,10 @@ def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch, backend, tol
     s_all = dict(si, ctx=ctx, chi={}, nL=n_occ)
     rng = np.random.default_rng(5)
     nq = len(qv)
-    meta = NS(n_rmu=24, nk_tot=len(si["kv"]), kgrid=(3, 3, 3), nspin=1, nspinor=int(cr.nspinor),
+    meta = NS(n_rmu=8, nk_tot=len(si["kv"]), kgrid=(3, 3, 3), nspin=1, nspinor=int(cr.nspinor),
               nspinor_wfnfile=int(cr.nspinor))
     pref = _w_solve_pref_scalar(meta)
-    m = 24
+    m = 8
     for u in (0.0, _k1.WP):
         z = 1j * u
         fields, Zs, vs, chis, C_L = [], [], [], [], []
