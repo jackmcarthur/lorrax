@@ -1052,6 +1052,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
                                            back=back, keep_m=two_blocks,
                                            spans=invariant or not two_blocks)
     del R1
+    st["allreduce_bytes"] = int(forms1.nbytes)
     forms1 = pref * reduce(forms1)
     st["h_applies1"] = int(_agree(np.array(n_app1), np.sum)) if slots is None else n_app1
     forms1 = [[jnp.asarray(forms1[iu, iq, :Qf[iq].shape[1], :Qf[iq].shape[1]])
@@ -1061,6 +1062,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     if not two_blocks:
         forms, W = forms1, [[Q for Q in Qf] for _ in range(nu_f)]
     else:
+        st["allreduce_bytes"] += int(sum(o.nbytes for o in KQ))
         KQ = [pref * reduce(o) for o in KQ]
         KQ = [[jnp.asarray(KQ[iq][iu][:, :Qf[iq].shape[1]]) for iq in range(nq)]
               for iu in range(nu_f)]
@@ -1128,6 +1130,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
                                                    budget=budget, spans=True)
             st["h_applies2"] = int(_agree(np.array(n_app2), np.sum)) if slots is None else n_app2
             del U2, R2
+            st["allreduce_bytes"] += int(forms2.nbytes)
             forms2 = pref * reduce(forms2)
             forms = [[jnp.asarray(forms2[iu, iq, :W[iu][iq].shape[1], :W[iu][iq].shape[1]])
                       for iq in range(nq)] for iu in range(nu_f)]
@@ -1163,7 +1166,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
              f"{st.get('block2_dims')}, H-applies {st['h_applies1']} + "
              f"{st.get('h_applies2', 0)}, k' rows {st['kprime_rows']} of {nk} on process "
              f"{jax.process_index()}/{jax.process_count()}, plan {st['plan']}, points crc "
-             f"{st['points_crc']}, device peak per process {st['device_peak_gib']} GiB, "
+             f"{st['points_crc']}, all-reduced {st['allreduce_bytes'] / 2 ** 20:.0f} MiB, device peak "
+             f"per process {st['device_peak_gib']} GiB, "
              f"{st['seconds']:.1f} s ({', '.join(f'{k} {v:.1f}' for k, v in st['times'].items())})")
     return corr, st
 
