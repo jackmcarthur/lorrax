@@ -757,34 +757,82 @@ def _put_block(eta, M, eb, mb, start, *, axis_eta, axis_m):
     return eta, M
 
 
-def propagator_vectors(ctx, U, coef, *, block_bytes=6e9):
-    """Pass-1 form: ``(eta (N_s, nk, r, ns, ngk), M (N_s, nk, r, r))``; p H-applications per vector.
+@functools.lru_cache(maxsize=None)
+def _vectors_program(mesh, sphere_tx, vector_batch, treedef):
+    """:func:`_pass_vectors` on this rank's k' rows (per-k H operands row-sharded,
+    V_scf and the nonlocal coupling replicated; no collective)."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    K, R = P(_ax(mesh)), P()
+    E = jax.tree_util.tree_unflatten(treedef, [R] * treedef.num_leaves)
+    hspec = (K, K, K, K, K, K, R, E)
+    C = P(None, _ax(mesh))
+
+    def body(U, Ub, coef, a, b, hargs, psi_L, e_L, lam_star):
+        return _pass_vectors(U, Ub, coef, a, b, hargs, psi_L, e_L, lam_star,
+                             sphere_tx=sphere_tx, vector_batch=vector_batch)
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(K, K, C, K, K, hspec, K, K, K),
+                             out_specs=(C, C), check_vma=False))
+
+
+def propagator_vectors(ctx, U, coef, *, mesh=None, block_bytes=6e9):
+    """Pass-1 form: ``(eta (N_s, nkp, r, ns, ngk), M (N_s, nkp, r, r))``; p H-applications per
+    vector, in the k'-rows layout of ``U (nkp, r, ns, ngk)``.
 
     The Chebyshev recurrence runs on column blocks of U (independent columns),
-    sized so the block's accumulators fit ``block_bytes``.  Single device.
+    sized so a rank's block accumulators fit ``block_bytes``.
     """
     from . import high_band_response as hbr
-    arr = ctx["arr"]
-    coef = jnp.asarray(coef)
+    mesh = _run_mesh(mesh)
+    nd = int(mesh.devices.size)
+    ax = _ax(mesh)
+    coef = np.asarray(coef)
     n_s = int(coef.shape[0])
-    U = jnp.asarray(U)[:int(ctx["nk"])]
-    nk, r = int(U.shape[0]), int(U.shape[1])
-    per_col = 16.0 * nk * int(U.shape[2]) * int(U.shape[3]) * (n_s + 4)
+    nkp, r = int(U.shape[0]), int(U.shape[1])
+    nk = int(ctx["nk"])
+    _, rows, rep = hbr._row_operands(ctx, mesh, ax) if nd > 1 else (None, None, None)
+    if nd == 1:
+        arr = ctx["arr"]
+        rows = {k: arr[k] for k in hbr._ROW_KEYS}
+        rep = dict(V_scf=arr["V_scf"], vnl_E=arr["vnl_E"])
+    rows = {k: (v if int(v.shape[0]) == nkp else _pad_program(mesh, nkp, 0, (ax,))(v))
+            for k, v in rows.items()} if nkp != nk else rows
+    hargs = hbr._mesh_hargs(rows, rep)
+    prog = _vectors_program(mesh, ctx["sphere_tx"], int(ctx["vector_batch"]),
+                            jax.tree_util.tree_structure(rep["vnl_E"]))
+    cf = _place(np.pad(coef, ((0, 0), (0, nkp - coef.shape[1]), (0, 0))), mesh, None, ax)
+    per_col = 16.0 * (nkp // nd) * int(U.shape[2]) * int(U.shape[3]) * (n_s + 4)
     nb = max(1, min(r, int(block_bytes // per_col)))
     nblk = -(-r // nb)
     nb = -(-r // nblk)
     pad = nblk * nb - r
-    Up = jnp.pad(U, ((0, 0), (0, pad), (0, 0), (0, 0))) if pad else U
-    eta = jnp.zeros((n_s,) + Up.shape, jnp.complex128)
-    M = jnp.zeros((n_s, nk, r, nblk * nb), jnp.complex128)
+    Up = _pad_program(mesh, r + pad, 1, (ax,))(U) if pad else U
+    eta = M = None
     for i in range(nblk):
-        eb, mb = _pass_vectors(U, Up[:, i * nb:(i + 1) * nb], coef, arr["a"], arr["b"],
-                               hbr._h_args(arr), arr["psi_L"], arr["e_L"], arr["lam_star"],
-                               sphere_tx=ctx["sphere_tx"], vector_batch=ctx["vector_batch"])
+        Ub = _cols_program(mesh, nb)(Up, _place(np.int32(i * nb), mesh))
+        eb, mb = prog(U, Ub, cf, rows["a"], rows["b"], hargs, rows["psi_L"], rows["e_L"],
+                      rows["lam_star"])
+        if eta is None:
+            eta = _zeros_like_program(mesh, (n_s,) + tuple(Up.shape))()
+            M = _zeros_like_program(mesh, (n_s, nkp, r, nblk * nb))()
         eta, M = _put_block(eta, M, eb, mb, i * nb, axis_eta=2, axis_m=3)
     if pad:
         eta, M = eta[:, :, :r], M[..., :r]
     return eta, M
+
+
+@functools.lru_cache(maxsize=None)
+def _cols_program(mesh, nb):
+    """Columns ``[c0, c0 + nb)`` of a k'-rows ``(nkp, r, ...)`` array (axis 1), k'-rows layout."""
+    return jax.jit(lambda x, c0: lax.dynamic_slice_in_dim(x, c0, nb, 1),
+                   out_shardings=_sharding(mesh, _ax(mesh)))
+
+
+@functools.lru_cache(maxsize=None)
+def _zeros_like_program(mesh, shape):
+    """Zeros ``(N_s, nkp, ...)`` in the k'-rows layout of axis 1."""
+    return jax.jit(lambda: jnp.zeros(shape, jnp.complex128),
+                   out_shardings=_sharding(mesh, None, _ax(mesh)))
 
 
 def propagator_moments(ctx, U, coef, *, mesh=None):
@@ -1074,9 +1122,6 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, mesh=No
     mmax = max(int(f.shape[1]) for f in field_pts)
     Yb = jnp.stack([_pad_to(_pad_to(_local(f), ncol, 0), mmax, 1) for f in field_pts])
     vectors = M is None
-    if vectors and nd > 1:
-        raise ValueError("GATE high_band_compressed_vectors: the vector-accumulator "
-                         "back-projection (sources not spanning Q_k') is single-device")
     ax = _ax(mesh)
     if ncol * ns != int(R.shape[2]):
         R = _pad_program(mesh, ncol * ns, 2, (ax,))(R)
@@ -1221,14 +1266,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         eta = U1
         n_app = (int(kern["degree"]) + 1) // 2
     else:
-        if int(mesh.devices.size) > 1:
-            raise ValueError(
-                "GATE high_band_compressed_vectors: got sources that do not span Q_k' "
-                f"(ranks {int(rk1.min())}-{int(rk1.max())}) on {int(mesh.devices.size)} "
-                "ranks; want the moment path (2 N_xi >= ns N_G); why: the vector "
-                "accumulators eta_s (N_s nk r ns N_G) are single-device in this route; "
-                "fix: one rank, or raise high_band_xi_per_mu")
-        eta, M1 = propagator_vectors(ctx, U1, kern["coef"])
+        eta, M1 = propagator_vectors(ctx, U1, kern["coef"], mesh=mesh)
         n_app = int(kern["degree"])
     M1.block_until_ready()
     t0 = tick("chebyshev1", t0)
