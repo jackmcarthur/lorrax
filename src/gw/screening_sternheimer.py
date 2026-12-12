@@ -562,7 +562,7 @@ def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_bloc
         full = jnp.zeros((D_ctx, phi.shape[1]), jnp.complex128).at[rows[iq]].set(phi)
         rho, info = hbr.apply_chi_high(ctx, iq, z, full, backend=backend, tol=tol,
                                        maxiter=maxiter, field_block=field_block,
-                                       return_info=True, mesh=mesh if multi else None)
+                                       return_info=True, **({"mesh": mesh} if multi else {}))
         _refuse_unconverged(info, iq=iq, z=z, tol=tol, maxiter=maxiter)
         return rho[rows[iq]]
     return apply
