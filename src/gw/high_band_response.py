@@ -721,21 +721,33 @@ def _chi_executable(ctx, args, *, backend, z, tol, maxiter, fb, vb, prefactor):
 
 
 def _call_block(r, fb):
-    """Block used for an r-field call: the plan's block, or r rounded up to 8 when smaller."""
-    return fb if r >= fb else min(fb, -(-r // 8) * 8)
+    """Balanced block for an r-field call under the plan's cap ``fb``.
+
+    ``ceil(r / ceil(r / fb))``: at most ``nblk − 1`` zero-padded columns
+    (fixed-shape blocks of the cap would pad up to ``fb − 1``, 12 % of the
+    work at r = 537, fb = 67).  Distinct r map to a handful of block sizes;
+    each compiles once (≈1 s with the persistent cache) and is reused."""
+    nblk = -(-r // fb)
+    return -(-r // nblk)
 
 
 def _chi_plan(ctx, args, r, *, backend, z, tol, maxiter, field_block, memory_budget,
               prefactor):
     """(field block, executable) whose compiled footprint fits the device budget.
 
-    The block is chosen once per (backend, z, tol) from XLA's own memory
-    analysis of the compiled kernel (temp + output bytes) against the free
-    device pool, and reused for every q (one compile for all q: the operand
-    shapes are q-independent).  Shrinks the field block, then the H-apply
-    vector chunk (``vector_batch``), until the kernel fits; refuses when one
-    field with one vector per k does not."""
+    The block CAP is chosen once per (backend, z, tol) from XLA's own memory
+    analysis of the compiled kernel (temp + output bytes) at the cap against
+    the free device pool, and reused for every q (operand shapes are
+    q-independent); a call then runs balanced blocks <= the cap
+    (:func:`_call_block`).  Shrinks the field block, then the H-apply vector
+    chunk (``vector_batch``), until the kernel fits; refuses when one field
+    with one vector per k does not."""
     budget = _device_budget(memory_budget)
+    if budget is None and not field_block:                  # no memory statistics (CPU)
+        compiled, need, _ = _chi_executable(ctx, args, backend=backend, z=z, tol=tol,
+                                            maxiter=maxiter, fb=r, vb=ctx["vector_batch"],
+                                            prefactor=prefactor)
+        return r, ctx["vector_batch"], compiled, need
     plans = ctx.setdefault("_chi_plans", {})
     pkey = (backend, z, tol, maxiter, field_block, None if budget is None else
             round(budget / 2 ** 30), tuple(args[1].shape))
@@ -743,16 +755,11 @@ def _chi_plan(ctx, args, r, *, backend, z, tol, maxiter, field_block, memory_bud
         fb, vb = plans[pkey]
     else:
         vb = ctx["vector_batch"]
-        if field_block:
-            fb = int(field_block)
-        elif budget is None:
-            fb = r
-        else:
-            fb = _guess_field_block(ctx, backend, z, budget)
+        fb = int(field_block) if field_block else _guess_field_block(ctx, backend, z, budget)
         for _ in range(12):
-            fb_c = _call_block(r, fb)
+            # test the cap itself: every later call's block is <= fb
             compiled, need, tc = _chi_executable(ctx, args, backend=backend, z=z, tol=tol,
-                                                 maxiter=maxiter, fb=fb_c, vb=vb,
+                                                 maxiter=maxiter, fb=fb, vb=vb,
                                                  prefactor=prefactor)
             if budget is None or need is None or need <= budget:
                 break
@@ -811,8 +818,9 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
         memory analysis of the compiled kernel, once per (backend, z, tol)
         and reused for every q; on a backend without memory statistics (CPU)
         all r fields go in one block.  An explicit block that does not fit is
-        shrunk (logged).  Blocks are fixed-shape (the last one zero-padded),
-        so the kernel compiles once for all q and all r.
+        shrunk (logged).  An r-field call runs ceil(r/fb) equal blocks of
+        ceil(r/nblk) fields (the last zero-padded by < nblk columns); each
+        block size compiles once and is reused across q.
     memory_budget : float or None — bytes the kernel may use (default: 80 %
         of the device's free pool).
     return_info : also return the solver/plan report.
