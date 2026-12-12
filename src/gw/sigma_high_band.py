@@ -1149,16 +1149,22 @@ def _t3_ubox_body(psi, flat, *, grid, axes):
     return jax.vmap(lambda p, f: scatter_to_box(p, f, grid).reshape(-1, n))(psi, flat)
 
 
-def _t3_sketch_body(ubox, gbox, phase, w1, w2, *, axes):
-    """(C1) sketch rows of the local source-k entries, ``(w1 @ e^{iG0.r} ĝ*) ∘ (w2 @ û_k)``
-    per (row, k): ``(nrows, nloc, n_draw, N_r)``; with ``axes`` the box columns are traded
-    for the k rows (all-to-all) -> ``(nrows nk n_draw, N_r/P)`` in entry order."""
+def _t3_sketch_body(ubox, gbox, phase, gam, r1, r2, *, axes):
+    """(C1) sketch rows of the local source-k entries, per (row, k) and draw s:
+    gam_s [sum_j g_j(r1_s) e^{iG0.r} ĝ*_j(r)] [sum_a conj(û_ak(r2_s)) û_ak(r)] —
+    both factors are kernels at random points, invariant under rotations of the modes
+    and of the window bands (degenerate multiplets: their gauge differs between a
+    resident and a distributed context).  ``(nrows, nloc, n_draw, N_r)``; with ``axes``
+    the box columns are traded for the k rows (all-to-all) -> ``(nrows nk n_draw, N_r/P)``
+    in entry order."""
     out = []
     for ir, g in enumerate(gbox):
         def one(x, g=g):
-            ph, a, b, u = x
-            return (a @ (ph[None, :] * jnp.conj(g))) * (b @ u)
-        out.append(lax.map(one, (phase[:, ir], w1[ir], w2[:, ir], ubox)))
+            ph, gm, a1, a2, u = x
+            w1 = gm[:, None] * jnp.swapaxes(g[:, a1], 0, 1)                   # (n_draw, K)
+            w2 = jnp.conj(jnp.swapaxes(u[:, a2], 0, 1))                       # (n_draw, n_a ns)
+            return (w1 @ (ph[None, :] * jnp.conj(g))) * (w2 @ u)
+        out.append(lax.map(one, (phase[:, ir], gam[:, ir], r1[:, ir], r2[:, ir], ubox)))
     sk = jnp.stack(out)
     if axes:
         sk = lax.all_to_all(sk, axes, 3, 1, tiled=True)
@@ -1325,15 +1331,13 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     # (C1) points from a sketch of every entry's products (entry order, the pre-L1 draws)
     key = np.random.default_rng(seed)
     n_draw = max(2, -(-2 * n_xi // len(entries)))
-    w1 = [np.empty((nk, n_draw, r["K"]), np.complex128) for r in rows]
-    w2 = np.empty((nk, nrows, n_draw, n_a * ns), np.complex128)
+    gam = np.empty((nk, nrows, n_draw), np.complex128)
+    r12 = np.empty((2, nk, nrows, n_draw), np.int64)
     for ir, k, kt, g0 in entries:
-        K = rows[ir]["K"]
-        w1[ir][k] = key.normal(size=(n_draw, K)) + 1j * key.normal(size=(n_draw, K))
-        w2[k, ir] = key.normal(size=(n_draw, n_a * ns)) + 1j * key.normal(size=(n_draw, n_a * ns))
-    skT = scm._rows_fn(_t3_sketch_body, mesh, ("K", "R", "K", "K", "K"), "C1")(
-        ubox, gbox, put(ph_src, "K"), [put(w, "K") for w in w1], put(w2, "K"))
-    del w1, w2
+        gam[k, ir] = key.normal(size=n_draw) + 1j * key.normal(size=n_draw)
+        r12[:, k, ir] = key.integers(0, n_r, (2, n_draw))
+    skT = scm._rows_fn(_t3_sketch_body, mesh, ("K", "R", "K", "K", "K", "K"), "C1")(
+        ubox, gbox, put(ph_src, "K"), put(gam, "K"), put(r12[0], "K"), put(r12[1], "K"))
     lap("sketch")
     from .complement_green import box_point_orbits
     orbit = None if sym is None else box_point_orbits(sym, grid)      # orbit-closed points
