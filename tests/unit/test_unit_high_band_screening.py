@@ -213,3 +213,110 @@ def test_block_cg_refuses_at_cap_and_drops_dependent_columns(cpu_mesh_2x2):
     assert np.array_equal(np.asarray(dY)[:, 5], np.zeros(D))
     with pytest.raises(ValueError, match="GATE high_band_outer_cap"):
         block_cg_correction(lambda y: jnp.asarray(C) @ y, jnp.asarray(F), tol=1e-14, max_iter=2)
+
+
+# ---------------------------------------------------------------------------
+# V2 (Si, real H): B(0), B(i w_p) through the production operand with agent K's
+# chi_H action vs the explicit all-band sum on the same H.  Needs
+# gw.high_band_response (sgw/K) and jax_xc; skips otherwise.
+# ---------------------------------------------------------------------------
+
+try:
+    from tests.unit.test_unit_high_band_response import si  # noqa: F401  (K's fixture)
+    import tests.unit.test_unit_high_band_response as _k1
+except Exception:          # noqa: BLE001  (module, jax_xc or K's backend absent)
+    _k1 = None
+
+
+@pytest.mark.skipif(_k1 is None, reason="gw.high_band_response / its V1 fixture not in this tree")
+@pytest.mark.parametrize("backend,tol,gate", [("chebyshev", 1e-11, 1e-8), ("cg", 1e-10, 1e-6)])
+def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch, backend, tol, gate):
+    """Si V2: W = (I - B_H C_L)^-1 B_H vs Z^dag [(1 - v chi_full)^-1 v] Z, chi_full = chi_H + Z C_L Z^dag.
+
+    The H is LORRAX's (12 Ry, 3x3x3 Gamma-centred, 27 k), the complete basis
+    a dense diagonalisation (K's V1 fixture); chi_H_exact is the explicit
+    ORDERED sum over every excluded band, chi_L the explicit sum over the
+    retained conduction bands, and the retained part enters through
+    C_L = Z^+ chi_L Z^+dag, the model's own low coefficient, on a Z of m = 24
+    non-orthogonal columns.  q = 0 (body: v(G=0) = 0 passes through),
+    q = (1/3,0,0) and a wrapping q.  The production block CG, bare_operand
+    and solve_w run on K's action with the zeta-sphere rows in a SHUFFLED
+    order (the Miller-index map is exercised).
+
+    What would make this fail: any convention mismatch between K's chi_H
+    and the G-space chi of Z C_L Z^dag (factor n_deg/N_k, Omega, sign, the
+    conj side of M), the sphere map, a missing v^1/2, the TRS pairing at
+    i w_p, an unconverged block CG, or a closure that ignores B_H.  The
+    finite-band W (B_H replaced by V) differs from the reference by O(1e-1)
+    here, so the comparison resolves the completion.
+    """
+    import jax.numpy as jnp
+    from gw import screening_sternheimer as ss
+    from gw.w_isdf import _w_solve_pref_scalar, solve_w
+    from common.collectives import device_put_process_local
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from tests.conftest import get_session_mesh
+
+    mesh = get_session_mesh(1, 1, cpu_only=True)
+    hbr, cr = si["hbr"], si["cr"]
+    nL, n_occ = si["nL"], _k1.N_OCC
+    qv = np.vstack([np.zeros(3), _k1.QVECS])
+    ctx = hbr.assemble_high_band_context(
+        si["H_list"], si["kv"], np.stack([C[:nL] for C in si["C"]]),
+        np.stack([E[:nL] for E in si["E"]]), n_occ=n_occ, crystal=cr, qvecs=qv,
+        e_next=np.array([E[nL] for E in si["E"]]), vnl_setup=si["vnl"])
+    monkeypatch.setattr(_k1, "QVECS", qv)
+    s_h = dict(si, ctx=ctx, chi={})
+    s_all = dict(si, ctx=ctx, chi={}, nL=n_occ)
+    rng = np.random.default_rng(5)
+    nq = len(qv)
+    meta = NS(n_rmu=24, nk_tot=len(si["kv"]), kgrid=(3, 3, 3), nspin=1, nspinor=int(cr.nspinor),
+              nspinor_wfnfile=int(cr.nspinor))
+    pref = _w_solve_pref_scalar(meta)
+    m = 24
+    for u in (0.0, _k1.WP):
+        z = 1j * u
+        fields, Zs, vs, chis, C_L = [], [], [], [], []
+        for iq in range(nq):
+            chi_h, Gq = _k1._oracle_chi(s_h, iq, z)
+            chi_full, _ = _k1._oracle_chi(s_all, iq, z)
+            chi_l = chi_full - chi_h
+            perm = rng.permutation(len(Gq))                    # zeta order != K order
+            chi_h, chi_l, Gq = chi_h[np.ix_(perm, perm)], chi_l[np.ix_(perm, perm)], Gq[perm]
+            qG = Gq + qv[iq]
+            g2 = np.einsum("gi,ij,gj->g", qG, cr.bdot, qG)
+            v = np.where(g2 > 1e-12, 8 * np.pi / np.where(g2 > 1e-12, g2, 1.0) / cr.cell_volume, 0.0)
+            chi_l0, _ = _k1._oracle_chi(s_all, iq, 0.0)
+            chi_l0 = chi_l0[np.ix_(perm, perm)] - _k1._oracle_chi(s_h, iq, 0.0)[0][np.ix_(perm, perm)]
+            w_, U = np.linalg.eigh(-chi_l0)
+            Z = U[:, -m:] @ (np.eye(m) + 0.3 * rng.normal(size=(m, m)))
+            Zp = np.linalg.pinv(Z)
+            C_L.append(Zp @ chi_l @ Zp.conj().T)
+            fields.append(dict(gvecs=Gq, sqrt_v=np.sqrt(v), F=jnp.asarray(np.sqrt(v)[:, None] * Z)))
+            Zs.append(Z), vs.append(v), chis.append((chi_h, chi_l, chi_full))
+        apply_chi = ss.chi_action_on_spheres(hbr, ctx, fields, backend=backend, tol=tol,
+                                             maxiter=2000, field_block=None)
+        hb = dict(fields=fields, policy=NS(project_fixed_q=lambda x, idx: (x, None)),
+                  apply_chi=apply_chi, tol=1e-11, outer_max_iter=200, stats=[])
+        face = NamedSharding(mesh, P(None, "x", "y"))
+        V = np.stack([(Z.conj().T * v) @ Z for Z, v in zip(Zs, vs)])
+        V_dev = device_put_process_local(V, face)
+        B_H = ss.bare_operand(V_dev, hb, omega_ry=z, q_full_idx=np.arange(nq), role="si")
+        chi0 = device_put_process_local(np.stack(C_L) / pref, face)
+        W_new = np.asarray(solve_w(B_H, chi0, meta, mesh, dyson_solver="local"))
+        W_fin = np.asarray(solve_w(V_dev, device_put_process_local(np.stack(C_L) / pref, face),
+                                   meta, mesh, dyson_solver="local"))
+        for iq in range(nq):
+            Z, v = Zs[iq], vs[iq]
+            chi_h, chi_l, chi_full = chis[iq]
+            D = v.size
+            chi_model = chi_h + Z @ C_L[iq] @ Z.conj().T
+            W_ref = Z.conj().T @ np.linalg.solve(np.eye(D) - v[:, None] * chi_model, v[:, None] * Z)
+            W_all = Z.conj().T @ np.linalg.solve(np.eye(D) - v[:, None] * chi_full, v[:, None] * Z)
+            err, fin, allb = _rel(W_new[iq], W_ref), _rel(W_fin[iq], W_ref), _rel(W_all, W_ref)
+            st = hb["stats"][iq]
+            print(f"V2 Si {backend} q={qv[iq]} z={z}: |W-W_ref|/|W_ref| = {err:.2e}; finite-band "
+                  f"{fin:.2e}; all-band SOS vs model {allb:.2e}; block CG {st['iterations']} it, "
+                  f"true res {st['true_rel_res']:.1e}, {st['seconds']:.1f} s")
+            assert err < gate, (iq, z, err)
+            assert fin > 1e-3

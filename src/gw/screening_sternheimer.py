@@ -307,6 +307,18 @@ def block_cg_correction(apply_C, F, *, tol: float, max_iter: int, label: str = "
 # B_H on the wedge (S4), consumed by compute_static_w in V's place
 # ---------------------------------------------------------------------------
 
+_RANGE_RTOL = 1e-13
+
+
+def _range_basis(F):
+    """``(Q, S Vh)`` with F = Q (S Vh), Q orthonormal on F's numerical range."""
+    U, s, Vh = jnp.linalg.svd(F, full_matrices=False)
+    s_h = np.asarray(s)
+    r = int(np.sum(s_h > _RANGE_RTOL * (s_h[0] if s_h.size else 0.0)))
+    r = max(r, 1)
+    return U[:, :r], s[:r, None] * Vh[:r]
+
+
 def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
     """B_H(z) of (S4) on every wedge row, in V's layout.
 
@@ -344,28 +356,37 @@ def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
             return -sv[:, None] * act(iq, z, sv[:, None] * Y)
 
         F = fq["F"]
-        dY, CF, st = block_cg_correction(apply_C, F, tol=tol,
-                                         max_iter=int(hb["outer_max_iter"]),
-                                         label=f"W[{role}] q {iq}")
+        # Range compression: F = Q S Vh (thin SVD).  The solve is linear in
+        # its right-hand side, so dY = Y_Q (S Vh) with (I + C) Y_Q = -C Q, and
+        # F^dag dY = (S Vh)^dag Q^dag Y_Q (S Vh): r = rank(F) <= min(D, m)
+        # field applications per pass instead of m (m = N_mu exceeds the
+        # sphere size D on small cells).  Directions below _RANGE_RTOL * s_max
+        # are dropped (their weight in F^dag dY is below that, relatively).
+        Q, SVh = _range_basis(F)
+        Y, CQ, st = block_cg_correction(apply_C, Q, tol=tol,
+                                        max_iter=int(hb["outer_max_iter"]),
+                                        label=f"W[{role}] q {iq}")
         # Handoff section 9: the true residual of the correction equation,
-        # R = -dY - C_H (F + dY), relative to the right-hand side C_H F.
-        # (Same action as the solve: the operator error of the action is
-        # the backend's certificate, reported by gw.high_band_response.)
-        R = -dY - apply_C(F + dY)
-        r_rel = float(jnp.linalg.norm(R) / jnp.maximum(jnp.linalg.norm(CF), 1e-300))
-        X = jnp.conj(F).T @ dY
+        # R = -Y - C_H (Q + Y), relative to the right-hand side C_H Q (both
+        # on the range basis; F's residual is R S Vh).  Same action as the
+        # solve: the action's own error is the backend's certificate.
+        R = -Y - CQ - apply_C(Y)
+        r_rel = float(jnp.linalg.norm(R) / jnp.maximum(jnp.linalg.norm(CQ), 1e-300))
+        X = jnp.conj(SVh).T @ ((jnp.conj(Q).T @ Y) @ SVh)
         X = 0.5 * (X + jnp.conj(X).T)
         corr.append(X)
         dt = time.perf_counter() - t0
         hb["stats"].append(dict(role=role, iq=iq, z=z, iterations=st["iterations"],
-                                applies=st["applies"] + int(F.shape[1]),
+                                rank=int(Q.shape[1]),
+                                applies=st["applies"] + int(Q.shape[1]),
                                 max_rel_res=st["max_rel_res"], true_rel_res=r_rel,
                                 rel_correction=float(
                                     jnp.linalg.norm(X) / jnp.maximum(
                                         jnp.linalg.norm(V_wedge[iq]), 1e-300)),
                                 seconds=dt))
-        log.info(f"  [high-band] W[{role}] q {iq} (D={F.shape[0]}, m={F.shape[1]}): "
-                 f"block CG {st['iterations']} it, |R|/|C F| = {r_rel:.2e}, "
+        log.info(f"  [high-band] W[{role}] q {iq} (D={F.shape[0]}, m={F.shape[1]}, "
+                 f"rank {Q.shape[1]}): block CG {st['iterations']} it, "
+                 f"{hb['stats'][-1]['applies']} field applies, |R|/|C Q| = {r_rel:.2e}, "
                  f"|F^dag dY|/|V| = {hb['stats'][-1]['rel_correction']:.3e}, "
                  f"{dt:.2f} s")
     face = V_wedge.sharding
@@ -434,6 +455,21 @@ def _chi_high_provider(wfn, meta, config, fields):
             "bands between the two edges would be in neither C_L nor chi_H "
             "(a degenerate multiplet cut by the chi window); fix: move "
             "number_bands_chi to a multiplet edge")
+    return chi_action_on_spheres(
+        hbr, ctx, fields, backend=_BACKENDS[high_band_mode(config)],
+        tol=float(scr.high_band_tol), maxiter=int(scr.high_band_inner_max_iter),
+        field_block=int(scr.high_band_field_block) or None)
+
+
+def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_block):
+    """``apply(iq, z, phi)`` on the zeta spheres from a ``gw.high_band_response`` context.
+
+    The context's density sphere at wedge q ``iq`` (Miller rows
+    ``ctx['arr']['rho_G'][iq]``, ``ctx['ngk_q'][iq]`` valid) is matched to
+    ``fields[iq]['gvecs']`` by Miller index; phi (D_q, r) is embedded (zero
+    elsewhere), the action applied, and the zeta rows read back, i.e.
+    P chi_H P^T with P the zeta-sphere selection.
+    """
     rows = []
     for iq, f in enumerate(fields):
         k_g = np.asarray(ctx["arr"]["rho_G"][iq]).T[:int(ctx["ngk_q"][iq])]
@@ -446,15 +482,11 @@ def _chi_high_provider(wfn, meta, config, fields):
                 "action would read zero there; fix: report the deck")
         rows.append(jnp.asarray(idx))
     D_ctx = int(ctx["D"])
-    backend = _BACKENDS[high_band_mode(config)]
-    tol = float(scr.high_band_tol)
-    maxiter = int(scr.high_band_inner_max_iter)
-    block = int(scr.high_band_field_block) or None
 
     def apply(iq, z, phi):
         full = jnp.zeros((D_ctx, phi.shape[1]), jnp.complex128).at[rows[iq]].set(phi)
         rho = hbr.apply_chi_high(ctx, iq, z, full, backend=backend, tol=tol,
-                                 maxiter=maxiter, field_block=block)
+                                 maxiter=maxiter, field_block=field_block)
         return rho[rows[iq]]
     return apply
 

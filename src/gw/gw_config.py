@@ -749,9 +749,10 @@ def refuse_unsupported_high_band(config) -> None:
             and config.compute_mode is not ComputeMode.GN_PPM):
         bad.append(("high_band_sigma_mode", f"compute_mode = {config.compute_mode.value}",
                     "compute_mode = gn_ppm",
-                    "the tail completes the GN-PPM band sum; the COHSEX "
-                    "Coulomb hole is already a closure and its exchange part "
-                    "sums occupied states only"))
+                    "the tail completes the GN-PPM band sum only; the COHSEX "
+                    "Coulomb hole here is a band sum over number_bands_sigma "
+                    "(cohsex_sigma.warmed_coh), not a closure, and has no "
+                    "high-band completion yet"))
     if screening_hb != "off":
         if config.compute_mode not in (ComputeMode.GN_PPM, ComputeMode.COHSEX):
             bad.append(("high_band_mode", f"compute_mode = {config.compute_mode.value}",
