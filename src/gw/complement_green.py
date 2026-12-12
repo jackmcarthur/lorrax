@@ -162,10 +162,12 @@ def product_points(sketch, n_xi, *, orbit=None, mesh=None):
     ``mesh`` (more than one device): ``sketch`` is a global array whose COLUMNS
     are block-distributed over every mesh device (``P(None, mesh axes)``,
     ``n_r`` a multiple of the device count).  Each device downdates the norms of
-    its own columns (cost ``n_xi · n_s · n_r / P``); a step adds one all-gather
-    of a (norm, index) pair per device (the global argmax, ties to the lowest
-    index as on one device) and one psum of the pivot column (``n_s``).  The
-    chosen basis ``Q (n_s, n_xi)`` is replicated.
+    its own columns (cost ``n_xi · n_s · n_r / P``); a step adds two all-gathers
+    of one scalar per device (the largest norm, then the lowest near-max index)
+    and one psum of the pivot column (``n_s``).  The chosen basis ``Q (n_s,
+    n_xi)`` is replicated.  Pivot rule (both forms): the lowest index within
+    ``PIVOT_TIE_RTOL`` of the largest residual norm (deterministic under
+    roundoff for symmetry-tied columns; geqp3 takes the first maximum).
 
     ``orbit (n_r,)`` int, optional: symmetry-orbit label of every box point
     (:func:`grid_orbits`).  Then whole orbits are taken — the orbit holding the
@@ -255,26 +257,37 @@ def _gs_step(Y, Q, norms, p, t):
     return Q, norms.at[p].set(-jnp.inf)
 
 
+#: Near-tie window of the pivot choice (relative to the largest residual norm): among the
+#: columns within it the LOWEST index is taken.  Symmetry-equivalent box points have equal
+#: residual norms in exact arithmetic, so a plain argmax picks among them by roundoff, and a
+#: roundoff-level change upstream (another device count, block size or reduction order)
+#: then selects a different point set (Si8, 1 vs 4 devices: QPs 0.07 meV apart at
+#: N_xi = 2 N_mu).  The window makes the choice a function of the norms to 1e-9.
+PIVOT_TIE_RTOL = 1e-9
+
+
 def _pgs_core(Y, n_xi, axes=None):
     """Pivots of the column-pivoted Gram-Schmidt on ``Y (n_s, n_loc)``: the whole
-    sketch (``axes`` None) or this device's column block inside ``shard_map``."""
+    sketch (``axes`` None) or this device's column block inside ``shard_map``.  Pivot:
+    the lowest index whose residual norm is within ``PIVOT_TIE_RTOL`` of the largest."""
     n_s, n_loc = Y.shape
     norms = jnp.sum(jnp.abs(Y) ** 2, axis=0)
     Q = jnp.zeros((n_s, n_xi), Y.dtype)
     piv = jnp.zeros(n_xi, jnp.int32)
-    if axes:
-        me = jax.lax.axis_index(axes)
+    me = jax.lax.axis_index(axes) if axes else 0
 
     def step(t, st):
         Q, norms, piv = st
-        pl = jnp.argmax(norms)
+        m = jnp.max(norms)
         if axes:
-            # global argmax: first device holding the largest norm = lowest index
-            cand = jax.lax.all_gather(jnp.stack([norms[pl], (pl + me * n_loc).astype(norms.dtype)]),
-                                      axes)                                   # (P, 2)
-            d = jnp.argmax(cand[:, 0])
-            p = cand[d, 1].astype(jnp.int32)
-            own = me == d
+            m = jnp.max(jax.lax.all_gather(m, axes))                    # global max
+        near = norms >= m - PIVOT_TIE_RTOL * jnp.abs(m)
+        pl = jnp.argmax(near)                                            # lowest local index
+        if axes:
+            big = jnp.iinfo(jnp.int32).max
+            cand = jnp.where(near[pl], (pl + me * n_loc).astype(jnp.int32), big)
+            p = jnp.min(jax.lax.all_gather(cand, axes))                  # lowest global index
+            own = (p // n_loc) == me
             y = jax.lax.psum(jnp.where(own, Y[:, pl], jnp.zeros_like(Y[:, pl])), axes)
         else:
             p, y = pl.astype(jnp.int32), Y[:, pl]
