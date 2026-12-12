@@ -283,3 +283,55 @@ def test_metric_range_cut_is_covariant_and_matches_when_nothing_is_cut():
     assert fs.census["counts"]["cut"] == 1 and int(fs.K[0]) == n - 1
     np.testing.assert_allclose(-_model(fs, 0, 0.0), As, atol=1e-11)
 
+
+
+def test_projected_samples_give_an_invariant_model_second_order_close():
+    """Fitting the consumer-projected samples (``project``) gives a model the projection leaves
+    unchanged, and it differs from the projection of the unprojected fit only at second order
+    in the samples' asymmetry (the Sigma the consumer evaluated before the fix).
+
+    Projector: the Reynolds average over {1, g} with g a permutation-with-phases congruence
+    (the shape of the little-group action on centroids).  Fails if: the fit were not
+    covariant under g (then P f(PA,PB) != f(PA,PB)), the asymmetry census were not the
+    measured |P F - F|/|F|, or the difference scaled linearly (ratio ~10 per decade of
+    asymmetry instead of ~100).
+    """
+    rng = np.random.default_rng(23)
+    n = 8
+    G = np.zeros((n, n), complex)                            # involutive unitary monomial:
+    for i in range(0, n, 2):                                 # swap (i, i+1) with phases
+        ph = np.exp(2j * np.pi * rng.uniform())
+        G[i, i + 1], G[i + 1, i] = ph, np.conj(ph)
+    assert np.allclose(G @ G, np.eye(n))
+    group = [np.eye(n), G]
+
+    def P_np(F):
+        return sum(g.conj().T @ F @ g for g in group) / len(group)
+
+    def project(F):
+        return jnp.asarray(np.stack([P_np(np.asarray(f)) for f in np.asarray(F)]))
+
+    wc = _rpa_like(n, 40, rng)
+    A0, B0 = P_np(-wc(0.0)), P_np(-wc(1j * OMEGA_P))         # exactly invariant samples
+    V = P_np(_coulomb(n, rng))
+    D = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    D = D + D.conj().T
+    gaps = []
+    for delta in (1e-3, 1e-4):
+        A, B = A0 + delta * D * np.linalg.norm(A0), B0 + 0.5 * delta * D * np.linalg.norm(B0)
+        fixed = fit_gn_modes(jnp.asarray(-A)[None], jnp.asarray(-B)[None], OMEGA_P,
+                             metric_q=jnp.asarray(V)[None], project=project)
+        a = fixed.census["input_asymmetry"]
+        assert np.isclose(a["wc0"], np.linalg.norm(P_np(A) - A) / np.linalg.norm(A), rtol=1e-8)
+        assert a["v"] < 1e-14
+        old = fit_gn_modes((-A)[None], (-B)[None], OMEGA_P, metric_q=V[None])
+        for z in (0.0, 0.5j, 1.3):
+            Wf = _model(fixed, 0, z)
+            np.testing.assert_allclose(P_np(Wf), Wf, rtol=0, atol=1e-12 * np.abs(Wf).max())
+        z = 1j * OMEGA_P
+        Wold = P_np(_model(old, 0, z))
+        gaps.append(np.linalg.norm(_model(fixed, 0, 0.7) - P_np(_model(old, 0, 0.7)))
+                    / np.linalg.norm(_model(fixed, 0, 0.7)))
+        np.testing.assert_allclose(_model(fixed, 0, z), Wold, rtol=0,
+                                   atol=1e-12 * np.abs(Wold).max())   # both samples kept exactly
+    assert 30.0 < gaps[0] / gaps[1] < 300.0, gaps                    # second order in delta
