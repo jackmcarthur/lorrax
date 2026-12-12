@@ -176,13 +176,12 @@ def product_points(sketch, n_xi, *, orbit=None, mesh=None):
     unfold tables exist for it (the Laplace-window executor needs orbit-closed
     centroids).  Returns ``(n,)`` with ``n >= n_xi``.
     """
-    if mesh is not None and int(mesh.devices.size) > 1:
-        if orbit is not None:
-            raise ValueError("product_points: orbit-closed selection is single-device")
+    multi = mesh is not None and int(mesh.devices.size) > 1
+    if multi and orbit is None:
         from common.collectives import gather_to_host
         n = min(int(n_xi), int(sketch.shape[1]))
         return np.sort(gather_to_host(_pgs_mesh_fn(mesh, n)(sketch)))
-    Y = jnp.asarray(sketch, jnp.complex128)
+    Y = sketch if multi else jnp.asarray(sketch, jnp.complex128)
     if orbit is None:
         n = min(int(n_xi), int(Y.shape[1]))
         return np.sort(np.asarray(_pivoted_gram_schmidt(Y, n)))
@@ -191,13 +190,13 @@ def product_points(sketch, n_xi, *, orbit=None, mesh=None):
     for i, o in enumerate(orbit):
         members.setdefault(int(o), []).append(i)
     n_cap = int(n_xi) + max(len(m) for m in members.values())
-    Q = jnp.zeros((Y.shape[0], n_cap), Y.dtype)
-    norms = jnp.sum(jnp.abs(Y) ** 2, axis=0)
+    init, pick, step = _orbit_fns(mesh if multi else None, int(Y.shape[0]), n_cap)
+    Q, norms = init(Y)
     chosen, t = [], 0
     while len(chosen) < int(n_xi):
-        p = int(jnp.argmax(norms))
+        p = int(np.asarray(_scalar(pick(norms))))
         for i in members[int(orbit[p])]:
-            Q, norms = _gs_step(Y, Q, norms, jnp.int32(i), jnp.int32(t))
+            Q, norms = step(Y, Q, norms, np.int32(i), np.int32(t))
             chosen.append(i)
             t += 1
     return np.sort(np.asarray(chosen))
@@ -244,17 +243,61 @@ def box_point_orbits(sym, grid):
     return np.asarray(permutation_orbit_labels(perm))
 
 
-@jax.jit
-def _gs_step(Y, Q, norms, p, t):
-    """One pivot: orthonormalise column ``p`` of Y against Q[:, :t] (twice), store it at t,
-    downdate every residual norm and retire p."""
-    y = Y[:, p]
+def _scalar(x):
+    from common.collectives import gather_to_host
+    return gather_to_host(x)
+
+
+def _orbit_pick_core(norms, axes=None):
+    """Global pivot index under the tie rule (lowest index within PIVOT_TIE_RTOL of the max)."""
+    m = jnp.max(norms)
+    if axes:
+        m = jnp.max(jax.lax.all_gather(m, axes))
+    near = norms >= m - PIVOT_TIE_RTOL * jnp.abs(m)
+    pl = jnp.argmax(near)
+    if not axes:
+        return pl.astype(jnp.int32)
+    cand = jnp.where(near[pl], (pl + jax.lax.axis_index(axes) * norms.shape[0]).astype(jnp.int32),
+                     jnp.iinfo(jnp.int32).max)
+    return jnp.min(jax.lax.all_gather(cand, axes))
+
+
+def _orbit_step_core(Y, Q, norms, p, t, axes=None):
+    """One pivot: orthonormalise column ``p`` (global index) of Y against Q[:, :t] (twice),
+    store it at t, downdate every residual norm (this device's columns) and retire p."""
+    n_loc = Y.shape[1]
+    if axes:
+        me = jax.lax.axis_index(axes)
+        own, pl = (p // n_loc) == me, p % n_loc
+        y = jax.lax.psum(jnp.where(own, Y[:, pl], jnp.zeros_like(Y[:, pl])), axes)
+    else:
+        pl, y = p, Y[:, p]
     for _ in range(2):
         y = y - Q @ (jnp.conj(Q).T @ y)
     y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
     Q = Q.at[:, t].set(y)
     norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
-    return Q, norms.at[p].set(-jnp.inf)
+    if axes:
+        return Q, norms.at[pl].set(jnp.where(own, -jnp.inf, norms[pl]))
+    return Q, norms.at[pl].set(-jnp.inf)
+
+
+@functools.lru_cache(maxsize=None)
+def _orbit_fns(mesh, n_s, n_cap):
+    """``(init, pick, step)`` of the orbit-closed pivoted Gram-Schmidt: one device, or the
+    sketch columns block-distributed over ``mesh`` (norms with them, Q replicated)."""
+    def init_core(Y, axes=None):
+        return jnp.zeros((n_s, n_cap), Y.dtype), jnp.sum(jnp.abs(Y) ** 2, axis=0)
+    if mesh is None:
+        return jax.jit(init_core), jax.jit(_orbit_pick_core), jax.jit(_orbit_step_core)
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    ax = tuple(mesh.axis_names)
+    C, R, K = P(None, ax), P(), P(ax)
+    sm = lambda f, i, o: jax.jit(shard_map(functools.partial(f, axes=ax), mesh=mesh,
+                                           in_specs=i, out_specs=o, check_vma=False))
+    return (sm(init_core, (C,), (R, K)), sm(_orbit_pick_core, (K,), R),
+            sm(_orbit_step_core, (C, R, K, R, R), (R, K)))
 
 
 #: Near-tie window of the pivot choice (relative to the largest residual norm): among the

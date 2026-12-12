@@ -605,9 +605,11 @@ def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None
     compressed = None
     if high_band_mode(config) == "compressed":
         from . import screening_compressed
+        from .complement_green import box_point_orbits
+        ctx = _chi_high_provider(wfn, meta, config, fields, context_only=True, mesh=mesh_xy)
+        # orbit-closed points: a symmetric point set keeps B_H covariant under the little group
         compressed = screening_compressed.prepare_state(
-            _chi_high_provider(wfn, meta, config, fields, context_only=True, mesh=mesh_xy),
-            fields, config, mesh=mesh_xy)
+            ctx, fields, config, mesh=mesh_xy, orbit=box_point_orbits(sym, ctx["grid"]))
         apply_chi = None
     else:
         apply_chi = _chi_high_provider(wfn, meta, config, fields)

@@ -398,7 +398,7 @@ def _sketch_body(uc, ph, g, cells, h, *, axes):
     return sk.T
 
 
-def select_points(ctx, cells, n_xi, *, seed=11, oversample=32, mesh=None):
+def select_points(ctx, cells, n_xi, *, seed=11, oversample=32, mesh=None, orbit=None):
     """(C1) points from a Khatri-Rao sketch of the products, summed over wedge q.
 
     Column j of the sketch is sum_q (sum_{k v sigma} g e^{iG0 r} u_vk sigma)(r)
@@ -425,7 +425,7 @@ def select_points(ctx, cells, n_xi, *, seed=11, oversample=32, mesh=None):
     fn = _rows_fn(_sketch_body, mesh, ("K", "K", "K", "R", "R"), "C1")
     skT = fn(_ctx_rows(ctx, "u_occ_r", mesh), _put(ph, mesh, "K"), _put(g, mesh, "K"),
              [_put(c, mesh) for c in cells], [_put(x, mesh) for x in h])
-    return cg.product_points(skT, int(n_xi), mesh=mesh if _axes(mesh) else None)
+    return cg.product_points(skT, int(n_xi), mesh=mesh if _axes(mesh) else None, orbit=orbit)
 
 
 def _fit_gram_body(rows, keep, uc, upts, ph_box_k, ph_pts_k, cells, cpts, ph_box_q, ph_pts_q,
@@ -746,6 +746,20 @@ def _occ_points(ctx, pts, mesh):
     return _put(psi * np.asarray(ph)[:, None, :], mesh), _put(np.asarray(ph), mesh)
 
 
+def _pad_points(R, psi, ph, field_pts, nxi, nd, ns):
+    """Pad the point axis to a multiple of the device count with exact zeros (R columns,
+    point values, field rows): the pad points contribute 0 to every form."""
+    npad = _pad_to(nxi, nd) - nxi
+    if not npad:
+        return R, psi, ph, field_pts, nxi
+    z = ns * npad
+    pad_y = (lambda Y: jnp.pad(jnp.asarray(Y), ((0, npad), (0, 0))))
+    fp = [[pad_y(Y) for Y in fu] for fu in field_pts] if isinstance(field_pts[0], list) \
+        else [pad_y(Y) for Y in field_pts]
+    return (jnp.pad(R, ((0, 0), (0, 0), (0, z))), jnp.pad(psi, ((0, 0), (0, 0), (0, z))),
+            jnp.pad(ph, ((0, 0), (0, z))), fp, nxi + npad)
+
+
 def point_forms(ctx, M, R, pts, kern, field_pts, *, tile=None, tile_bytes=1e9, mesh=None):
     """(B6) ``Yt_u,q^dag kappa_u,q Yt_u,q`` for every frequency u and wedge q.
 
@@ -759,12 +773,10 @@ def point_forms(ctx, M, R, pts, kern, field_pts, *, tile=None, tile_bytes=1e9, m
     nd = _nd(mesh)
     kgrid, _, order, refl_order = kgrid_tables(ctx["kvecs"])
     qg = _put(q_grid_index(ctx["qvecs"], kgrid), mesh)
-    nxi = len(pts)
-    if nxi % nd:
-        raise ValueError(f"GATE high_band_compressed_rows: {nxi} points on {nd} devices")
+    psi, ph = _occ_points(ctx, pts, mesh)
+    R, psi, ph, field_pts, nxi = _pad_points(R, psi, ph, field_pts, len(pts), nd, ns)
     if tile is None:
         tile = max(1, min(nxi, int(nd * tile_bytes // (16.0 * nk * nxi * ns * ns))))
-    psi, ph = _occ_points(ctx, pts, mesh)
     phk = ph if _axes(mesh) is None else _put(_host(ph), mesh, "K")
     B = _put(np.asarray(kern["B"]), mesh)
     freq = np.asarray(kern["freq"])
@@ -913,9 +925,8 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=N
     kgrid, _, order, refl_order = kgrid_tables(ctx["kvecs"])
     qv = np.asarray(ctx["qvecs"])
     qg = _put(q_grid_index(qv, kgrid), mesh)
-    nxi = len(pts)
-    if nxi % nd:
-        raise ValueError(f"GATE high_band_compressed_rows: {nxi} points on {nd} devices")
+    psi, ph = _occ_points(ctx, pts, mesh)
+    R, psi, ph, field_pts, nxi = _pad_points(R, psi, ph, field_pts, len(pts), nd, ns)
     auto_block = block is None
     if block is None:
         if block_bytes is None:
@@ -925,7 +936,6 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=N
         block = _pad_to(block, nd)
     kv = np.asarray(ctx["kvecs"])
     ph_box_h = _box_phase(kv, grid)                                   # (nk, N_r)
-    psi, ph = _occ_points(ctx, pts, mesh)
     if _axes(mesh) is None:
         uc = ctx["arr"]["u_occ_r"]
         nocc = uc.shape[1]
@@ -1033,7 +1043,7 @@ def _reuse_basis(U1, U2, R2, tol=1e-9):
 
 
 def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None, block=None,
-                       two_blocks=True, report=None, mesh=None):
+                       two_blocks=True, report=None, mesh=None, orbit=None):
     """B_H - V on every wedge q for every GN frequency u in ``freqs`` (Ry).
 
     Parameters
@@ -1043,7 +1053,9 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         (D_q,), ``gvecs`` (D_q, 3) Miller rows of the density sphere
         (:func:`gw.screening_sternheimer.high_band_fields`).
     freqs : sequence of u >= 0 (z = i u), Ry.
-    n_xi : int — interpolation points per pass (N_xi).
+    n_xi : int — interpolation points per pass (N_xi; with ``orbit`` whole orbits, >= N_xi).
+    orbit : (N_r,) int or None — symmetry-orbit labels of the box points: orbit-closed
+        point sets (``complement_green.product_points(orbit=)``).
     mesh : Mesh or None — layout L1 (more than one device): every per-k' stage runs on
         the device owning the k' row (``ctx`` resident or distributed over this mesh,
         ``nk`` a multiple of the device count); see the L1 block at the top.
@@ -1058,7 +1070,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     _check_rows(ctx, mesh)
     grid = ctx["grid"]
     t_all = time.perf_counter()
-    st = dict(n_xi=int(n_xi), times={}, devices=_nd(mesh))
+    st = dict(n_xi=int(n_xi), times={}, devices=_nd(mesh), orbit_closed=orbit is not None)
     kern = separable_kernel(_ctx_host(ctx, "e_occ"), _ctx_host(ctx, "a"), _ctx_host(ctx, "b"),
                             list(freqs), rtol=kernel_rtol)
     st.update(n_terms=kern["n_terms"], degree=kern["degree"], sep_err=kern["sep_err"])
@@ -1091,7 +1103,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     # ---- pass 1: sources trained on v^1/2 F, vector Chebyshev, forms, back-projection
     t0 = time.perf_counter()
     cells = _field_cells(y_train, flat_q, grid, mesh)
-    pts1 = select_points(ctx, cells, n_xi, mesh=mesh)
+    pts1 = select_points(ctx, cells, n_xi, mesh=mesh, orbit=orbit)
     st["points_digest"] = [_digest(pts1)]
     t0 = tick("points1", t0)
     U1, R1, rk1 = build_sources(ctx, cells, pts1, mesh=mesh)
@@ -1150,7 +1162,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             M1_host = spill_to_host(M1) if _m1_spills(M1, mesh) else M1
             del M1, R1
             cells2 = _field_cells([jnp.concatenate(ys, axis=1) for ys in y2], flat_q, grid, mesh)
-            pts2 = select_points(ctx, cells2, n_xi, seed=23, mesh=mesh)
+            pts2 = select_points(ctx, cells2, n_xi, seed=23, mesh=mesh, orbit=orbit)
             st["points_digest"].append(_digest(pts2))
             t0 = tick("points2", t0)
             U2, R2, rk2 = build_sources(ctx, cells2, pts2, mesh=mesh)
@@ -1188,7 +1200,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     st["seconds"] = time.perf_counter() - t_all
     if report is not None:
         report.update(st)
-    log.info(f"  [high-band compressed] {_nd(mesh)} device(s), N_xi {n_xi}, terms {kern['n_terms']} (degree "
+    log.info(f"  [high-band compressed] {_nd(mesh)} device(s), N_xi {n_xi} -> {len(pts1)} points"
+             f"{' (orbit-closed)' if orbit is not None else ''}, terms {kern['n_terms']} (degree "
              f"{kern['degree']}), source rank {st['source_rank1']}, block-2 dims "
              f"{st.get('block2_dims')}, H-applies {st['h_applies1']} + "
              f"{st.get('h_applies2', 0)}, points {st['points_digest']}, {st['seconds']:.1f} s "
@@ -1205,12 +1218,15 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
 VECTOR_BATCH = 32
 
 
-def prepare_state(ctx, fields, config, *, mesh=None):
+def prepare_state(ctx, fields, config, *, mesh=None, orbit=None):
     """Backend state for :func:`wedge_corrections`: every GN frequency of the run at once.
 
     The frequencies are the imaginary-axis screening requests of the deck
     (``gw.screening.screening_requests_for``: 0, and i omega_p for GN-PPM);
     N_xi = ``high_band_xi_per_mu`` x min(N_mu, max D_q) (the rank bound of the fields).
+    ``orbit (N_r,)``: symmetry-orbit labels of the context's box points
+    (``complement_green.box_point_orbits``): the points are then whole orbits (a
+    symmetric point set keeps B_H covariant under the little group).
     """
     from .screening import screening_requests_for
     us = sorted({float(abs(r.omega_ry.imag)) for r in screening_requests_for(config.compute_mode, config)
@@ -1224,10 +1240,8 @@ def prepare_state(ctx, fields, config, *, mesh=None):
     n_mu = min(n_mu, max(int(f["F"].shape[0]) for f in fields))
     ratio = float(config.screening.high_band_xi_per_mu)
     grid_n = int(np.prod(ctx["grid"]))
-    nd = _nd(mesh)
-    # L1: the point blocks of kappa / the back-projection split over the devices
-    n_xi = min(_pad_to(int(round(ratio * n_mu)), nd), grid_n - grid_n % nd)
-    return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={}, mesh=mesh,
+    n_xi = min(int(round(ratio * n_mu)), grid_n)
+    return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={}, mesh=mesh, orbit=orbit,
                 kernel_rtol=min(1e-9, float(config.screening.high_band_tol)))
 
 
@@ -1246,7 +1260,8 @@ def wedge_corrections(state, z, *, stats=None, role=""):
         rep = {}
         corr, st = compressed_closure(state["ctx"], state["fields"], state["freqs"],
                                       n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
-                                      report=rep, mesh=state.get("mesh"))
+                                      report=rep, mesh=state.get("mesh"),
+                                      orbit=state.get("orbit"))
         state["cache"].update(corr)
         if stats is not None:
             stats.append(dict(role=role, backend="compressed",

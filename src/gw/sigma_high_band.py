@@ -1335,7 +1335,10 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
         ubox, gbox, put(ph_src, "K"), [put(w, "K") for w in w1], put(w2, "K"))
     del w1, w2
     lap("sketch")
-    pts = product_points(skT, n_xi, mesh=mesh)
+    from .complement_green import box_point_orbits
+    orbit = None if sym is None else box_point_orbits(sym, grid)      # orbit-closed points
+    pts = product_points(skT, n_xi, mesh=mesh, orbit=orbit)
+    n_xi = len(pts)
     del skT
     lap("points (pivoted QR)")
     # (C2) ξ per k' and the sources ξ_ν e_σ on each k' sphere: row k' of ubox_t[ir] holds û_k

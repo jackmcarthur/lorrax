@@ -1034,3 +1034,30 @@ def test_nu_basis_green_unfold_epm_si():
           f"{len(pts)} points, {len(parents)} parents of {nk}")
     assert min(errs.values()) < 1e-12
     assert max(errs.values()) > 1e-3
+
+
+def test_product_points_column_distributed_and_orbit_closed(mesh_2x2):
+    """product_points with the sketch COLUMNS on a 2x2 mesh (layout L1) == one device, for the
+    plain and the orbit-closed route, on a sketch whose inversion partners r, -r have EQUAL
+    norms (exact ties: the tie rule takes the lowest index on both).  Orbit route: the set is
+    closed under r -> -r.  What would make it fail: a device-local argmax taken as global,
+    the pivot column broadcast from the wrong device, a retired column not retired, ties
+    resolved by roundoff (then 1 vs 4 devices diverge)."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from gw.complement_green import product_points
+    n = 6
+    rng = np.random.default_rng(1)
+    idx = np.arange(n ** 3)
+    xyz = np.stack(np.unravel_index(idx, (n, n, n)), -1)
+    minus = np.ravel_multi_index(tuple((-xyz % n).T), (n, n, n))
+    base = rng.normal(size=(40, n ** 3)) + 1j * rng.normal(size=(40, n ** 3))
+    Y = base + base[:, minus]                                  # Y[:, r] == Y[:, -r]: exact ties
+    orbit = np.minimum(idx, minus)
+    Yg = jax.device_put(jax.numpy.asarray(Y), NamedSharding(mesh_2x2, P(None, ("x", "y"))))
+    for orb in (None, orbit):
+        one = product_points(Y, 30, orbit=orb)
+        four = product_points(Yg, 30, orbit=orb, mesh=mesh_2x2)
+        assert np.array_equal(one, four), (orb is None, one, four)
+    closed = product_points(Y, 30, orbit=orbit)
+    assert set(closed.tolist()) == set(minus[closed].tolist()) and len(closed) >= 30
