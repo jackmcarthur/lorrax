@@ -635,15 +635,45 @@ def _group_gate(kvecs, star_of, tables, kgrid):
             "fix: an orbit-closed centroid set (full q reduction) or sigma_high_band = off")
 
 
+def static_modes(Wc0_wedge, full_rows, *, rcond=1e-10):
+    """COHSEX complement model: W^c(0) = −Σ_j u_j u_j† per wedge row (static modes).
+
+    ``Wc0_wedge (nq, μ_p, μ_p)`` = W(0) − V on the wedge rows (Hermitian,
+    negative semidefinite on the logical modes; pads zero).  Returns a
+    ``GNModeFit``-shaped namespace (``omega`` unused, ``u``, ``K``, ``full_rows``)
+    with every mode static: :func:`sigma_high_band_modes_reference` with
+    ``static_only=True`` then gives COH_H = ½ Σ_q Σ_{h∉L} ⟨ah|W^c(0)|ha⟩
+    = −½ Σ_q Σ_j ⟨s_j|Q|s_j⟩ (no H application).
+    """
+    from types import SimpleNamespace
+    from distrib_la import eigh_local
+    W = np.asarray(Wc0_wedge)
+    nq, n = W.shape[0], W.shape[1]
+    u = np.zeros((nq, n, n), np.complex128)
+    K = np.zeros(nq, np.int64)
+    for iq in range(nq):
+        A = -0.5 * (W[iq] + W[iq].conj().T)
+        w, U = (np.asarray(x) for x in eigh_local(jnp.asarray(A)))
+        keep = w > rcond * max(float(w.max()), 1e-300)
+        K[iq] = int(keep.sum())
+        u[iq, :, :K[iq]] = U[:, keep] * np.sqrt(w[keep])[None, :]
+    return SimpleNamespace(omega=np.ones((nq, n)), u=u, K=K, full_rows=np.asarray(full_rows))
+
+
 def sigma_high_band_modes_reference(*, fit, V_wedge, config, meta, wfn, sym, band_slices,
-                                    mesh_xy, print_fn=print, source_chunk=2048,
-                                    mode_chunk=64, e_margin_ry=0.05, rcond=1e-12):
+                                    mesh_xy, print_fn=print, source_chunk=1024,
+                                    mode_chunk=64, e_margin_ry=0.05, rcond=1e-12,
+                                    static_only=False, band_range=None, vector_batch=16):
     """(X5m)–(X7) Σ^H for every Σ-window state at every k of the run, mode model.
 
     Parameters
     ----------
     fit : ``gw.ppm_modes.GNModeFit`` on the wedge rows (``omega (nq, Kmax)`` Ry,
-        ``u (nq, μ_pad, Kmax)`` packed μ, ``K``, ``full_rows``).
+        ``u (nq, μ_pad, Kmax)`` packed μ, ``K``, ``full_rows``), or
+        :func:`static_modes` with ``static_only=True`` (COHSEX Coulomb-hole
+        complement: only μ_0 = ⟨s|Q|s⟩, no H application, w_j = −1).
+    band_range : ``(lo, hi)`` QP bands (default ``band_slices.sigma_range``).
+    vector_batch : vectors per vmapped H application (K's FFT working-set knob).
     V_wedge : ``(nq, μ_pad, μ_pad)`` the run's V on the same rows (host or device).
     config, meta, wfn, sym, band_slices, mesh_xy : run scaffolding;
         ``config.screening.high_band_qe_save`` names the .save of H.
@@ -661,7 +691,7 @@ def sigma_high_band_modes_reference(*, fit, V_wedge, config, meta, wfn, sym, ban
     from .v_q_g_flat import q_wedge
     from .screening_sternheimer import high_band_fields, _resolve_path
     t0 = time.perf_counter()
-    lo, hi = (int(x) for x in band_slices.sigma_range)
+    lo, hi = (int(x) for x in (band_range or band_slices.sigma_range))
     n_sig = int(meta.b_id_4_sigma_user)
     if hi > n_sig:
         raise ValueError(f"GATE sigma_high_band_window: Σ window [{lo}, {hi}) exceeds the "
@@ -681,7 +711,8 @@ def sigma_high_band_modes_reference(*, fit, V_wedge, config, meta, wfn, sym, ban
     ctx = hbr.build_high_band_context(
         wfn, meta, config, n_retained=n_sig,
         save_dir=_resolve_path(config, scr.high_band_qe_save),
-        pseudo_dir=_resolve_path(config, scr.high_band_pseudo_dir) or None)
+        pseudo_dir=_resolve_path(config, scr.high_band_pseudo_dir) or None,
+        vector_batch=int(vector_batch))
     arr = ctx["arr"]
     if int(arr["psi_L"].shape[1]) != n_sig:
         raise ValueError(f"GATE sigma_high_band_retained: the context retains "
@@ -720,14 +751,15 @@ def sigma_high_band_modes_reference(*, fit, V_wedge, config, meta, wfn, sym, ban
                          g=jnp.asarray(g.T), flat=flat_box_index(np.asarray(f["gvecs"]), grid)))
     om_min = min(float(r["omega"].min()) for r in rows if r["K"])
     E_max = float(e_qp.max()) + float(e_margin_ry)
+    w_mode = -1.0 if static_only else 0.0          # static modes: W^c = −u u†, weight −1
     # entries: (row, QP k) -> target k' ; every k is a QP k (the tables cover the zone)
     entries = []
     for ir, r in enumerate(rows):
         kp, G0 = k_minus_q_tables(kvecs, r["q"])
         for k in range(nk):
             entries.append((ir, k, int(kp[k]), G0[k]))
-    p = max(modes_degree(a_k[t], b_k[t], E_max, om_min, eta=1e-3, rtol=1e-10)
-            for t in range(nk))
+    p = 0 if static_only else max(modes_degree(a_k[t], b_k[t], E_max, om_min, eta=1e-3,
+                                               rtol=1e-10) for t in range(nk))
     print_fn(f"  sigma_high_band (modes reference): {len(rows)} wedge rows, "
              f"{sum(r['K'] for r in rows)} modes, {n_a} window bands x {nk} k, "
              f"{len(entries)} (row, k) entries, Chebyshev degree {p}, "
@@ -780,7 +812,7 @@ def sigma_high_band_modes_reference(*, fit, V_wedge, config, meta, wfn, sym, ban
     for ie, (ir, k, kt, _) in enumerate(entries):
         r = rows[ir]
         m = multiplet_mean(mom[ie][None], e_qp[k][None])[0]               # (n_a, K, p+1)
-        moments.append(m); Om_e.append(r["omega"]); ws_e.append(np.zeros(r["K"]))
+        moments.append(m); Om_e.append(r["omega"]); ws_e.append(np.full(r["K"], w_mode))
         a_e.append(a_k[kt]); b_e.append(b_k[kt]); out_e.append(int(star_of[k]))
         w_e.append(float(r["m"]) / float(star_size[star_of[k]]))
     Kmax = max(r["K"] for r in rows)
@@ -790,10 +822,20 @@ def sigma_high_band_modes_reference(*, fit, V_wedge, config, meta, wfn, sym, ban
                 Omega=np.stack([np.pad(o, (0, Kmax - len(o)), constant_values=1e6) for o in Om_e]),
                 w_static=np.stack([np.pad(w, (0, Kmax - len(w))) for w in ws_e]),
                 a_e=np.asarray(a_e), b_e=np.asarray(b_e), out_index=np.asarray(out_e),
-                weight=np.asarray(w_e), n_out=n_star, wall_s=time.perf_counter() - t0)
+                weight=np.asarray(w_e), n_out=n_star, wall_s=time.perf_counter() - t0,
+                static_only=bool(static_only))
     print_fn(f"  sigma_high_band (modes reference): {n_apply} H-applications, "
              f"{tail['wall_s']:.1f} s")
     return tail
+
+
+def static_tail_values(tail):
+    """½ Σ_e weight_e Σ_j w_j μ_0 / N_k per star: ``(n_out, n_a)`` Ry (the static complement)."""
+    out = np.zeros((tail["n_out"], tail["moments"].shape[1]), np.complex128)
+    for e in range(tail["moments"].shape[0]):
+        out[tail["out_index"][e]] += tail["weight"][e] * 0.5 * np.einsum(
+            "j,aj->a", tail["w_static"][e], tail["moments"][e, :, :, 0])
+    return out / float(tail["nk"])
 
 
 def high_band_on_shell(tail, efermi_ry, *, eta):
@@ -805,6 +847,13 @@ def high_band_on_shell(tail, efermi_ry, *, eta):
     """
     from types import SimpleNamespace
     star_of = tail["star_of"]
+
+    if tail.get("static_only", False):
+        val = static_tail_values(tail)[star_of]                    # (nk, n_a), E-independent
+
+        def on_shell_static(omega_kn_ry):
+            return val, np.zeros_like(val)
+        return SimpleNamespace(on_shell=on_shell_static)
 
     def on_shell(omega_kn_ry):
         omega = np.asarray(omega_kn_ry, np.float64)
@@ -923,3 +972,56 @@ def t3_amplitudes(G_l, G_0, W_l, W_st, psi_pts, kgrid):
                    for l in range(int(G_l.shape[0]))], axis=-1)
     C = jnp.einsum("kan,knm,kam->ka", jnp.conj(psi), conv(G_0, W_st), psi)
     return A, C
+
+
+def add_coh_high_band(sig_coh, *, W_static, V_q, config, meta, wfn, sym, band_slices,
+                      mesh_xy, print_fn=print):
+    """COHSEX: Σ_COH over [0, N_σ) + COH_H = ½ Σ_q Σ_{h∉L} ⟨ah|W^c(0)|ha⟩ (diagonal).
+
+    The ``sigma_dispatch`` call site (``compute_mode = cohsex``, ``sigma_high_band
+    != off``).  LORRAX's COH is a band sum over ``number_bands_sigma``
+    (``cohsex_sigma.warmed_coh``), not a closure; the excluded bands enter here
+    through the static modes of W^c(0) = W(0) − V on the wedge
+    (:func:`static_modes`) and the Q-projected Gram μ_0 — no H application.
+    Diagonal only (Si: the window blocks are diagonal by symmetry after the
+    multiplet mean).  ``sig_coh (nk, nb, nb)`` over bands ``[b_id_0, b_id_3)``,
+    Ry; returns it with the complement on the diagonal and writes
+    ``sigma_high_band.dat`` (COH_H per k and band, eV).
+    """
+    import os
+    from common.units import RYD_TO_EV
+    from .cohsex_sigma import interaction_operator
+    W0_op = interaction_operator(W_static)
+    V_op = interaction_operator(V_q)
+    if W0_op.is_whole_zone():
+        raise ValueError("GATE sigma_high_band_wedge: COH complement reads W on the q wedge")
+    W0 = np.asarray(W0_op.values)
+    Vw = np.asarray(V_op.restrict(W0_op).values)
+    model = static_modes(W0 - Vw, W0_op.full_rows)
+    lo, hi = int(meta.b_id_0), int(meta.b_id_3)
+    tail = sigma_high_band_modes_reference(
+        fit=model, V_wedge=Vw, config=config, meta=meta, wfn=wfn, sym=sym,
+        band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn, static_only=True,
+        band_range=(lo, hi))
+    coh_h = static_tail_values(tail)[tail["star_of"]]                 # (nk, nb)
+    nb = hi - lo
+    if tuple(sig_coh.shape[-2:]) != (nb, nb) or int(sig_coh.shape[0]) != coh_h.shape[0]:
+        raise ValueError(f"GATE sigma_high_band_coh_shape: Σ_COH {tuple(sig_coh.shape)}, "
+                         f"complement {coh_h.shape}")
+    idx = jnp.arange(nb)
+    out = sig_coh.at[:, idx, idx].add(jnp.asarray(coh_h, sig_coh.dtype))
+    if jax.process_index() == 0:
+        path = os.path.join(getattr(config, "input_dir", "") or ".", "sigma_high_band.dat")
+        with open(path, "w") as fh:
+            fh.write("# sigma_high_band COHSEX Coulomb-hole complement COH_H (static modes of "
+                     "W_c(0), excluded bands)
+# k  band  Re COH_H(eV)  Im COH_H(eV)
+")
+            for k in range(coh_h.shape[0]):
+                for n in range(nb):
+                    fh.write(f"{k:4d} {lo + n + 1:5d} {coh_h[k, n].real * RYD_TO_EV:12.6f} "
+                             f"{coh_h[k, n].imag * RYD_TO_EV:12.6f}\n")
+        print_fn(f"  sigma_high_band: COH_H on bands {lo + 1}-{hi}: Re in "
+                 f"[{coh_h.real.min() * RYD_TO_EV:.4f}, {coh_h.real.max() * RYD_TO_EV:.4f}] eV; "
+                 f"wrote {path}")
+    return out

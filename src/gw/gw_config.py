@@ -746,13 +746,13 @@ def refuse_unsupported_high_band(config) -> None:
                     "the spectral-shell tail models the same excluded-band "
                     "Sigma_c the explicit tail computes: both would count it"))
     if (sigma_hb != "off"
-            and config.compute_mode is not ComputeMode.GN_PPM):
+            and config.compute_mode not in (ComputeMode.GN_PPM, ComputeMode.COHSEX)):
         bad.append(("high_band_sigma_mode", f"compute_mode = {config.compute_mode.value}",
-                    "compute_mode = gn_ppm",
-                    "the tail completes the GN-PPM band sum only; the COHSEX "
-                    "Coulomb hole here is a band sum over number_bands_sigma "
-                    "(cohsex_sigma.warmed_coh), not a closure, and has no "
-                    "high-band completion yet"))
+                    "compute_mode = gn_ppm or cohsex (the COH complement)",
+                    "the tail completes the GN-PPM band sum and the COHSEX "
+                    "Coulomb hole (a band sum over number_bands_sigma, "
+                    "cohsex_sigma.warmed_coh, completed by "
+                    "sigma_high_band.add_coh_high_band) only"))
     if screening_hb != "off":
         if config.compute_mode not in (ComputeMode.GN_PPM, ComputeMode.COHSEX):
             bad.append(("high_band_mode", f"compute_mode = {config.compute_mode.value}",
