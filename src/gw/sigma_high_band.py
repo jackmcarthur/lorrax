@@ -1190,11 +1190,19 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     key = np.random.default_rng(seed)
     n_draw = max(2, -(-2 * n_xi // len(entries)))
     sk = []
+    # gauge-invariant rows (lane L3, as gw.screening_compressed.select_points): the mode kernel
+    # sum_j g_j(r1) e^{iG0.r} conj(g_j(r)) and the band kernel
+    # sum_a conj(u_a(r2)) u_a(r) at random box points r1, r2 — invariant under any unitary
+    # mixing of degenerate modes / window bands, whose gauge is roundoff-determined (a
+    # Gaussian combination of the modes and bands themselves gave another point set on 4
+    # ranks than on 1: QPs 0.010 meV apart on Si SOC 4x4x4).
     for e, (ir, k, kt, g0) in enumerate(entries):
-        K = rows[ir]["K"]
-        w1 = jnp.asarray(key.normal(size=(n_draw, K)) + 1j * key.normal(size=(n_draw, K)))
-        w2 = jnp.asarray(key.normal(size=(n_draw, n_a * ns)) + 1j * key.normal(size=(n_draw, n_a * ns)))
-        sk.append(np.asarray((w1 @ A_of(e)) * (w2 @ ubox[k])))
+        r1 = jnp.asarray(key.integers(0, n_r, n_draw))
+        r2 = jnp.asarray(key.integers(0, n_r, n_draw))
+        Ae = A_of(e)                                                       # (K, n_r)
+        mode_k = gbox[ir][:, r1].T @ Ae          # sum_j g_j(r1) e^{iG0.r} conj(g_j(r)), (n_draw, n_r)
+        band_k = jnp.conj(ubox[k][:, r2]).T @ ubox[k]                      # (n_draw, n_r)
+        sk.append(np.asarray(mode_k * band_k))
     lap("sketch")
     pts = product_points(np.concatenate(sk), n_xi)
     del sk
