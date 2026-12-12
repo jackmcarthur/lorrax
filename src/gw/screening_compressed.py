@@ -877,6 +877,14 @@ def kprime_pass(ctx, kern, U, R, slots, weight, pts, fields_pts, *, n_u, tile, c
         out = [jnp.zeros((n_u, len(back["flat_q"][iq]), m_), jnp.complex128) for iq in range(nq)]
     kept, n_app = [], 0
     nkp = len(slots)
+    tm = {"moments": 0.0, "forms": 0.0, "backproj": 0.0}
+    t1 = time.perf_counter()
+
+    def lap(name, *xs):
+        nonlocal t1
+        jax.block_until_ready(xs)
+        tm[name] += time.perf_counter() - t1
+        t1 = time.perf_counter()
     for c0 in range(0, nkp, chunk):
         cs = np.arange(c0, min(nkp, c0 + chunk))
         kidx = slots[cs]
@@ -891,6 +899,7 @@ def kprime_pass(ctx, kern, U, R, slots, weight, pts, fields_pts, *, n_u, tile, c
             vec, M = propagator_vectors(_k_subset(ctx, kidx), Uc, coef[:, kidx])
             per_term = True
             n_app += len(cs) * int(U.shape[1]) * int(kern["degree"])
+        lap("moments", M)
         for jj, j in enumerate(cs):
             kp = int(slots[j])
             wj = jnp.asarray(float(weight[j]))
@@ -902,6 +911,7 @@ def kprime_pass(ctx, kern, U, R, slots, weight, pts, fields_pts, *, n_u, tile, c
             for t0 in range(0, nf, tile):
                 forms = _forms_kp(forms, wj, Mj, Rt, psi_q, B_q, fidx, Yt, jnp.int32(t0),
                                   ns=ns, n_u=n_u, tile=tile)
+            lap("forms", forms)
             if back is not None:
                 Vj = vec[:, jj] if per_term else Uc[jj][None]
                 Rj = _pad_axis(R[j], nbp * ns, 1)
@@ -910,9 +920,11 @@ def kprime_pass(ctx, kern, U, R, slots, weight, pts, fields_pts, *, n_u, tile, c
                                        ph_b[kp], ucon[kq], psi_b[kq], B_q, fidx, box_q,
                                        back["flat_q"], Yb, jnp.int32(b0), grid=tuple(grid),
                                        ns=ns, n_u=n_u, per_term=per_term, nb=blk)
+                lap("backproj", out)
         if keep_m:
             kept.append(np.asarray(M))
         del M, vec
+    log.info("  [high-band compressed] k' pass: " + ", ".join(f"{k} {v:.1f} s" for k, v in tm.items()))
     return forms, (out if back is not None else None), kept, n_app
 
 
