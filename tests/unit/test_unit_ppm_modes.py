@@ -335,3 +335,51 @@ def test_projected_samples_give_an_invariant_model_second_order_close():
         np.testing.assert_allclose(_model(fixed, 0, z), Wold, rtol=0,
                                    atol=1e-12 * np.abs(Wold).max())   # both samples kept exactly
     assert 30.0 < gaps[0] / gaps[1] < 300.0, gaps                    # second order in delta
+
+
+def test_noise_floor_cut_makes_weak_noisy_directions_stable():
+    """Weakly screened directions (sigma ~ 1e-9) with sample noise 1e-8 violate the Loewner chain
+    (lambda far outside [0,1]); the noise-floor cut (100 x the measured violation) removes them,
+    and Sigma then moves < 1e-7 (relative) under a 1e-10 perturbation of the samples.
+
+    Fails if: the noise floor were not measured (violation eigenvalues of S_A - S_B, S_B in
+    the Coulomb frame), the cut not raised with it, or the weak directions kept.  Scope: in
+    this 12-dim toy the bare 1e-12 cut is ALSO stable (1.3e-10): the coupling-driven
+    sensitivity seen on Si8 (1.2 meV in the +-5 eV window from a 2.7e-8 input change) and in
+    the oracle's PW sphere (§9.4) is not reproduced here; the GPU legs measure it.
+    """
+    from gw.ppm_modes import pencil_modes
+    rng = np.random.default_rng(31)
+    n = 12
+    V = _coulomb(n, rng)
+    w, P = np.linalg.eigh(V)
+    Vh = (P * np.sqrt(w)) @ P.conj().T
+    Q, _ = np.linalg.qr(rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)))
+    sig = np.r_[np.full(4, 1e-9), rng.uniform(0.05, 0.9, n - 4)]
+    lam = rng.uniform(0.2, 0.9, n)
+    A = Vh @ (Q * sig) @ Q.conj().T @ Vh
+    B = Vh @ (Q * (sig * lam)) @ Q.conj().T @ Vh
+    N = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    N = Vh @ (N + N.conj().T) @ Vh / np.linalg.norm(N + N.conj().T, 2)
+    Bn = B + 1e-8 * N                                        # noisy probe sample
+    info = {}
+    lam_r, _, ret, _, n_cut = pencil_modes(A, Bn, V=V, extra=info)
+    assert 1e-9 < info["noise"] < 1e-7 and n_cut == 4, (info, n_cut)
+    lam_raw, _, ret0, _, _ = pencil_modes(A, Bn, V=V, noise_factor=0.0)
+    assert np.abs(lam_raw[ret0]).max() > 1.5                 # the bare cut keeps noise modes
+    eps, occ, c = _states(n, rng)
+    D = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    D = Vh @ (D + D.conj().T) @ Vh / np.linalg.norm(D + D.conj().T, 2)
+    moved = {}
+    for nf in (100.0, 0.0):
+        import gw.ppm_modes as M
+        old = M.MODE_NOISE_FACTOR
+        try:
+            M.MODE_NOISE_FACTOR = nf
+            f0 = fit_gn_modes((-A)[None], (-Bn)[None], OMEGA_P, metric_q=V[None])
+            f1 = fit_gn_modes((-A)[None], (-(Bn + 1e-10 * D))[None], OMEGA_P, metric_q=V[None])
+        finally:
+            M.MODE_NOISE_FACTOR = old
+        moved[nf] = max(abs(sigma_modes(f1, 0, E, eps, occ, c) - sigma_modes(f0, 0, E, eps, occ, c))
+                        / abs(sigma_modes(f0, 0, E, eps, occ, c)) for E in (-0.6, 0.9))
+    assert moved[100.0] < 1e-7, moved

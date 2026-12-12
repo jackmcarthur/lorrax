@@ -70,6 +70,12 @@ MODE_RCOND = 1.0e-10
 MODE_V_RCOND = 1.0e-12
 #: Absolute cut on sigma = eig(1 - eps^-1) in the Coulomb frame (oracle METRIC_THR).
 MODE_SIGMA_THR = 1.0e-12
+#: The cut is raised to MODE_NOISE_FACTOR x the samples' measured noise floor: the
+#: largest Loewner-chain violation in the Coulomb frame, max(0, -eig_min(S_A - S_B),
+#: -eig_min(S_B)) with S_X = V^-1/2 X V^-1/2 (exact RPA has 0 <= S_B <= S_A).  A direction
+#: with sigma at that floor has a lambda set by noise (delta lambda ~ eps / sigma); keeping
+#: sigma > 100 eps bounds it by 1e-2 (oracle §9.4: a PW-like span needs this, ζ spans do not).
+MODE_NOISE_FACTOR = 100.0
 #: ``1 - lambda`` below which a mode is static-like and its pole is capped.
 MODE_STATIC_DELTA = 1.0e-4
 #: Pole frequency (Ry) below which a mode is soft and dropped.
@@ -143,17 +149,24 @@ def _pencil_metric_fn(n):
     """The covariant (M1)-(M2) kernel: the range of ``A`` cut on ``A w = sigma V w``."""
     from distrib_la import eigh_local
 
-    def run(A, B, V, v_rcond, s_thr):
+    def run(A, B, V, v_rcond, s_thr, noise_factor):
         A = 0.5 * (A + jnp.conj(A.T))
         B = 0.5 * (B + jnp.conj(B.T))
         V = 0.5 * (V + jnp.conj(V.T))
         nu, P = eigh_local(V)
         kv = nu > v_rcond * jnp.max(nu)
         Vm = P * jnp.where(kv, 1.0 / jnp.sqrt(jnp.where(kv, nu, 1.0)), 0.0)[None, :]
-        S = jnp.conj(Vm.T) @ A @ Vm                                           # V-frame A
-        S = 0.5 * (S + jnp.conj(S.T)) + jnp.diag(jnp.where(kv, 0.0, _CUT_SENTINEL))
+        S_raw = jnp.conj(Vm.T) @ A @ Vm                                       # V-frame A
+        S_raw = 0.5 * (S_raw + jnp.conj(S_raw.T))
+        S_b = jnp.conj(Vm.T) @ B @ Vm                                         # V-frame B
+        S_b = 0.5 * (S_b + jnp.conj(S_b.T))
+        # The samples' noise floor: their Loewner-chain violation (V-null rows are 0 here).
+        noise = jnp.maximum(0.0, -jnp.minimum(eigh_local(S_raw - S_b)[0][0],
+                                              eigh_local(S_b)[0][0]))
+        S = S_raw + jnp.diag(jnp.where(kv, 0.0, _CUT_SENTINEL))
         sig, Q = eigh_local(S)
-        keep = sig > s_thr
+        thr = jnp.maximum(s_thr, noise_factor * noise)
+        keep = sig > thr
         Y = (Vm @ Q) * jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, sig, 1.0)), 0.0)[None, :]
         C = jnp.conj(Y.T) @ B @ Y                                             # Y^dag A Y = 1
         C = 0.5 * (C + jnp.conj(C.T)) + jnp.diag(jnp.where(keep, 0.0, _CUT_SENTINEL))
@@ -161,7 +174,7 @@ def _pencil_metric_fn(n):
         u = A @ (Y @ U)                                                       # u = A x, x = Y U
         retained = lam > 0.5 * _CUT_SENTINEL
         trace_a = jnp.sum(jnp.maximum(jnp.real(jnp.diagonal(A)), 0.0))
-        return lam, u, retained, trace_a, jnp.sum(~keep), jnp.sum(~kv)
+        return lam, u, retained, trace_a, jnp.sum(~keep), (noise, thr)
     del n
     return jax.jit(run)
 
@@ -171,7 +184,8 @@ _METRIC_FNS: dict = {}
 
 
 def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
-                 v_rcond: float = MODE_V_RCOND, sigma_thr: float = MODE_SIGMA_THR):
+                 v_rcond: float = MODE_V_RCOND, sigma_thr: float = MODE_SIGMA_THR,
+                 noise_factor: float | None = None, extra=None):
     """Eqs. (M1)-(M2) on one q's active block.
 
     Parameters
@@ -181,6 +195,9 @@ def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
     V : (n, n) complex, Ry, optional — the bare Coulomb matrix on the same block:
         selects the covariant range cut (``sigma > sigma_thr`` on ``A w = sigma V w``,
         on the range of V above ``v_rcond``).  None: the equilibrated cut ``rcond``.
+    noise_factor : with V, the sigma cut is ``max(sigma_thr, noise_factor * noise)``,
+        ``noise`` the samples' Loewner violation in the Coulomb frame (:data:`MODE_NOISE_FACTOR`).
+    extra : optional dict, receives ``noise`` and the applied ``sigma_cut`` (metric path).
 
     Returns
     -------
@@ -193,6 +210,7 @@ def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
     n_cut : int.
     """
     n = int(np.shape(A)[0])
+    noise_factor = MODE_NOISE_FACTOR if noise_factor is None else noise_factor
     if V is None:
         fn = _PENCIL_FNS.get(n)
         if fn is None:
@@ -205,8 +223,11 @@ def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
             fn = _METRIC_FNS[n] = _pencil_metric_fn(n)
         out = fn(jnp.asarray(A, jnp.complex128), jnp.asarray(B, jnp.complex128),
                  jnp.asarray(V, jnp.complex128), jnp.asarray(float(v_rcond), jnp.float64),
-                 jnp.asarray(float(sigma_thr), jnp.float64))
-    lam, u, retained, trace_a, n_cut, _ = jax.device_get(out)
+                 jnp.asarray(float(sigma_thr), jnp.float64),
+                 jnp.asarray(float(noise_factor), jnp.float64))
+    lam, u, retained, trace_a, n_cut, info = jax.device_get(out)
+    if extra is not None and V is not None:
+        extra["noise"], extra["sigma_cut"] = float(info[0]), float(info[1])
     return (np.asarray(lam, np.float64), np.asarray(u, np.complex128),
             np.asarray(retained, bool), float(trace_a), int(n_cut))
 
@@ -374,7 +395,8 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
         metric = None
         if V_q is not None or metric_q is not None:
             metric = v if metric_q is None else np.asarray(_host_row(metric_q, iq))[np.ix_(act, act)]
-        lam, u, retained, trace_a, n_cut = pencil_modes(A, B, V=metric, rcond=rcond)
+        info = {}
+        lam, u, retained, trace_a, n_cut = pencil_modes(A, B, V=metric, rcond=rcond, extra=info)
         lam, u = _agree_across_processes(lam), _agree_across_processes(u)
         lam_r, u_r = lam[retained], u[:, retained]
         omega, keep, cls = mode_poles(lam_r, omega_p, static_delta=static_delta,
@@ -397,6 +419,7 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
         lam_row[act[:lam_r.size]] = lam_r          # slot order is spectral, not centroid
         lams.append(lam_row)
         per_q.append(dict(q=int(rows[iq]), K=int(keep.sum()), n_cut=n_cut,
+                          noise=info.get("noise", np.nan), sigma_cut=info.get("sigma_cut", np.nan),
                           neg=int(cls["neg"].sum()), over=int(cls["over"].sum()),
                           static=int(cls["static"].sum()), soft=int(cls["soft"].sum()),
                           lam_min=float(lam_r.min()) if lam_r.size else np.nan,
@@ -416,6 +439,8 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
         omega_max_ry=float(kept_omega.max()) if kept_omega.size else np.nan,
         range_cut=("metric" if (V_q is not None or metric_q is not None) else "equilibrated"),
         input_asymmetry=input_asymmetry,
+        noise_max=float(np.nanmax([p["noise"] for p in per_q])) if per_q else np.nan,
+        sigma_cut_max=float(np.nanmax([p["sigma_cut"] for p in per_q])) if per_q else np.nan,
         rcond=float(rcond), v_rcond=MODE_V_RCOND, sigma_thr=MODE_SIGMA_THR,
         static_delta=float(static_delta), soft_omega_ry=float(soft_omega_ry),
         per_q=per_q)
@@ -431,7 +456,8 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
             f"cut {wf['cut']:.2e} neg {wf['neg']:.2e} soft {wf['soft']:.2e} "
             f"static {wf['static']:.2e} over {wf['over']:.2e}; lambda in "
             f"[{lam_min:.6e}, {lam_max:.6e}]; Omega in [{census['omega_min_ry']:.4e}, "
-            f"{census['omega_max_ry']:.4e}] Ry")
+            f"{census['omega_max_ry']:.4e}] Ry; Loewner noise floor (Coulomb frame) max_q "
+            f"{census['noise_max']:.2e} -> sigma cut {census['sigma_cut_max']:.2e}")
         if input_asymmetry is not None:
             a = input_asymmetry
             log.info(f"  GN-PPM mode fit on little-group/fixed-q projected samples: max_q "
