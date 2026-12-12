@@ -1745,14 +1745,15 @@ _DEFAULTS = {
     #        (zeta: Coulomb-metric fit on the ISDF basis; planewave: the
     #        density-sphere reference arm).  Requires screening_high_band
     #        != off and use_band_extrapolation = false (no double count).
-    #   high_band_tol: relative residual target of the outer screened solve
-    #        and of the inner response action.
+    #   high_band_tol: closure tolerance of the outer Galerkin solve (bound
+    #        max||R||^2 / max||CQ|| on the projected correction) and the
+    #        inner response action's relative residual.
     #   high_band_field_block: fields per batched chi_H pass (a memory
     #        knob: each field carries one source per (k, occupied band));
-    #        0 = all rank(F) fields of a q in one pass.  The outer block CG
+    #        0 = all rank(F) fields of a q in one pass.  The outer Galerkin closure
     #        always solves every column at once.
     #   high_band_outer_max_iter / high_band_inner_max_iter /
-    #   high_band_max_degree: explicit caps (outer block-CG iterations,
+    #   high_band_max_degree: explicit caps (outer Galerkin Krylov blocks,
     #        inner Krylov iterations of the sternheimer backend, Chebyshev
     #        degree of the chebyshev backend, <= 5000 = the backend
     #        planner's own limit); reaching one refuses rather than
