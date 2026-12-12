@@ -653,29 +653,14 @@ def _refuse_unconverged(info, *, iq, z, tol, maxiter):
 
 
 def _little_group_projector(meta, sym, mesh_xy, full_rows):
-    """Debug (lane L3): the tangential consumer's little-group + fixed-q TRS projection
-    on wedge fields (agent P's ``ppm_modes.little_group_projector``, sgw/P2 c27529d91);
-    None when it cannot be built here."""
+    """Debug (lane L3): agent P's consumer projection (``ppm_modes.little_group_projector``)
+    on wedge fields; None when it cannot be built here."""
     try:
-        from file_io.tangential_store import _IDENTITY_KEYS, _metadata
-        from .mpa.sigma import _tangential_panel_realizer
-        from .tangential_screening import _tangential_tables
-        basis = meta.mu_basis
-        tables = _tangential_tables(meta, sym, basis.canonical_indices, basis.lattice)
-        rows = np.asarray(full_rows, np.int64)
-        if not np.array_equal(np.asarray(tables["q_irr_full_idx"], np.int64), rows):
-            return None
-        header = _metadata(meta, tables, dict(operator_realization="little-group-reynolds-v1"),
-                           {key: "gn-modes-projector" for key in _IDENTITY_KEYS}, ordered=False)
-        realize = _tangential_panel_realizer(meta, header, (0, int(rows.size)),
-                                             mesh_xy=basis.mesh_xy)
+        from .ppm_modes import little_group_projector
+        return little_group_projector(meta, sym, mesh_xy, full_rows)
     except Exception as exc:                                  # noqa: BLE001
         log.info(f"  [high-band] asymmetry projector unavailable: {exc}")
         return None
-
-    def project(field):
-        return realize(field, jnp.swapaxes(field, -1, -2))[0]
-    return project
 
 
 def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None,
