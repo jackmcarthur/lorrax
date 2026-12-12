@@ -634,7 +634,9 @@ def build_sources(ctx, fset, pts, *, kidx=None, rcond=1e-12, slab_bytes=5e8):
     ops = (uc, upts, ph_box_k, ph_pts_k, fset, rfrac, cpts, ph_box_q, ph_pts_q, kmq,
            ph_box_k[jnp.asarray(kidx)], ph_pts_k[jnp.asarray(kidx)])
     mq = max(int(f["Y"].shape[0]) + int(f["Y"].shape[1]) for f in fset)
-    slab = max(1, int(slab_bytes // (16.0 * ((nk + 2 * nkp + len(fset)) * nxi + mq))))
+    # slab rows independent of the number of rows a process owns: the per-k' arithmetic
+    # (and its roundoff, which the pseudo-inverse amplifies) is the same for every layout
+    slab = max(1, int(slab_bytes // (16.0 * ((3 * nk + len(fset)) * nxi + mq))))
     # P P^dag per k' (rows = the points), then its pseudo-inverse
     PP = jnp.concatenate([_fit_gram_rows(pts_j[i:i + slab], *ops)
                           for i in range(0, nxi, slab)], axis=1)   # (n_kp, N_xi, N_xi)
