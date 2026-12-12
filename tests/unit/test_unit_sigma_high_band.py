@@ -780,3 +780,101 @@ def test_t3_converges_to_mode_tail_epm_si():
         bad = _t3_epm(run, bands, modes, Ek, eta, 300, flip=flip)
         assert np.max(np.abs(bad - ref)) / np.max(np.abs(ref)) > 1e-3, flip
 
+
+
+def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
+    """The in-run T3 route (``sigma_high_band_t3``: sketch points, ξ per k', streamed
+    Gram moments folded by ``_t3_consume``, (X7) assembly, ``t3_on_shell``) on EPM Si.
+
+    The run objects are EPM stand-ins: ``_tail_setup`` returns the EPM rows
+    (every q a row, m = 1, no star reduction) and K's ``chebyshev_moments_high``
+    is the dense lifted H through ``solvers.high_band_resolvent.chebyshev_moments``
+    (Q-projected, same consume/init contract).  Reference: the explicit band sum
+    of the mode model with Coulomb-fit coefficients.  With N_ξ above the
+    products' rank (280 per k') T3 is exact; at N_ξ = 3 N_mu it is an
+    approximation whose size is printed.  What would make it fail: a wrong χ
+    phase (e^{i(k−k')·r}), the spin/ν order of the sources vs χ, the node rows
+    misread inside the consumer, or the star/multiplet assembly.
+    """
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from types import SimpleNamespace as NS
+    import _epm_si as epm
+    import jax.numpy as jnp
+    from gw import sigma_high_band as X
+    from gw import complement_green as CG
+    from solvers.high_band_resolvent import chebyshev_moments
+    from common.units import RYD_TO_EV
+    run = epm.build()
+    rng = np.random.default_rng(4)
+    eta = 0.25 / RYD_TO_EV
+    bands = [1, 2, 3, 4, 5]
+    L, grid, nk = run.n_retained, run.grid, run.nk
+    modes = [_synthetic_modes(rng, run.Z[q].shape[1]) for q in range(nk)]
+    for m in modes:
+        m[2][:] = 0.0                                   # T3 in a run serves pole modes only
+    ng = max(len(s.flat) for s in run.sph)
+    flat = np.zeros((nk, ng), np.int64)
+    mask = np.zeros((nk, ng))
+    psi = np.zeros((nk, len(bands), 1, ng), complex)
+    Hp = np.zeros((nk, ng, ng), complex)
+    ULp = np.zeros((nk, ng, L), complex)
+    a_k = np.array([run.E[k][L] for k in range(nk)])
+    b_k = np.array([run.E[k][-1] for k in range(nk)]) + 1e-3
+    for k in range(nk):
+        n = len(run.sph[k].flat)
+        flat[k, :n], mask[k, :n] = run.sph[k].flat, 1.0
+        psi[k, :, 0, :n] = run.U[k][:, bands].T
+        Hp[k, :n, :n] = run.H[k] + (run.U[k][:, :L] * (a_k[k] - run.E[k][:L])) @ run.U[k][:, :L].conj().T
+        ULp[k, :n] = run.U[k][:, :L]
+    rows = []
+    for q in range(nk):
+        Zhat = np.asarray(X.dual_basis(run.Z[q], run.v[q], metric="coulomb")[0])
+        g = Zhat @ modes[q][1]                                                  # (D, K)
+        rows.append(dict(q=run.kfrac[q], m=1, K=g.shape[1], omega=modes[q][0],
+                         g=jnp.asarray(g.T), flat=run.dsph[q].flat))
+    entries = [(q, k, int(run.kmq[q, k]), run.G0[q, k]) for q in range(nk) for k in range(nk)]
+    e_qp = np.stack([run.E[k][bands] for k in range(nk)])
+    Hj, ULj = jnp.asarray(Hp), jnp.asarray(ULp)
+
+    def moments_high(ctx, S, *, n_moments, gram, consume, init):
+        S = jnp.asarray(S)
+        S = S - jnp.einsum("kgl,kxsl->kxsg", ULj, jnp.einsum("kgl,kxsg->kxsl", ULj.conj(), S))
+        apply_H = lambda V: jnp.einsum("kgh,kxsh->kxsg", Hj, V)
+        return chebyshev_moments(apply_H, S, a_k, b_k, n_moments, gram=gram, vec_ndim=2,
+                                 consume=consume, init=init)
+
+    st = dict(t0=0.0, hbr=NS(chebyshev_moments_high=moments_high), lo=bands[0], hi=bands[-1] + 1,
+              ctx=None, kvecs=run.kfrac, nk=nk, star_of=np.arange(nk), e_qp=e_qp, grid=grid,
+              flat=jnp.asarray(flat), mask=jnp.asarray(mask), psi=jnp.asarray(psi),
+              n_a=len(bands), ns=1, a_k=a_k, b_k=b_k, rows=rows,
+              om_min=min(float(m[0].min()) for m in modes), E_max=float(e_qp.max()) + 0.05,
+              w_mode=0.0, entries=entries, p=0, tables=None)
+    monkeypatch.setattr(X, "_tail_setup", lambda **kw: st)
+    meta = NS(n_rmu=run.Z[0].shape[1])
+    # reference: explicit mode-model band sum, Coulomb-fit coefficients
+    ref = np.zeros((nk, len(bands)), complex)
+    for k in range(nk):
+        phi = epm.box(run, k, run.U[k][:, bands].T)
+        for q in range(nk):
+            kp = run.kmq[q, k]
+            prod = phi[:, None] * np.conj(epm.box(run, kp, run.U[kp][:, L:].T))[None] \
+                * epm.phase(run, run.G0[q, k])
+            ft = np.fft.fftn(prod.reshape(prod.shape[:2] + grid), axes=(-3, -2, -1),
+                             norm="forward").reshape(prod.shape)[..., run.dsph[q].flat]
+            c = _ref_coefficients(ft, run.Z[q], run.v[q], "coulomb")
+            for ia in range(len(bands)):
+                ref[k, ia] += X.explicit_sigma_high_modes(
+                    c[ia][None], run.E[kp][L:][None], tuple(m[None] for m in modes[q]),
+                    e_qp[k, ia], eta=eta, nk=nk)[0]
+    ref = X.multiplet_mean(ref[:, :, None], e_qp)[:, :, 0]
+    efermi = 0.0
+    errs = {}
+    for ratio in (3.0, 9.0):
+        tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta, wfn=None,
+                                    sym=None, band_slices=None, mesh_xy=None, xi_ratio=ratio,
+                                    print_fn=lambda *a: None, rel_tol=1e-11)
+        val, der = X.t3_on_shell(tail, efermi, eta=eta).on_shell(e_qp - efermi)
+        errs[ratio] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
+    print(f"T3 in-run route rel err: {errs}  (max |Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV:.3f} eV)")
+    assert errs[9.0] < 1e-6
