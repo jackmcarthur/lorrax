@@ -424,3 +424,50 @@ def test_mesh_paths_match_single_device(si):
     print(f"V1 mesh 2x2 vs 1 device: moments {em:.1e}; chi_H {', '.join(f'{e:.1e}' for e in errs)}")
     assert em < 1e-12
     assert max(errs) < 1e-12
+
+
+def test_sharded_context_matches_whole_context(si):
+    """A context BUILT distributed (each device's k rows only, 27 k → 28 rows on 2x2) gives the
+    whole context's spectral data, moments and χ_H (wrapping q: the k−q source rows cross
+    devices through the ring permutation).
+
+    Fails if: a row is built from the wrong k, the padded row contributes, the k−q
+    permutation of u_occ_r picks the wrong source row or device, the host tables
+    (e_src, kbar2, G0t) are mis-indexed, or the union sphere differs from the whole one."""
+    from jax.sharding import Mesh
+    if len(jax.devices()) < 4:
+        pytest.skip("needs 4 devices (tests/conftest.py emulates 4 CPU devices)")
+    ctx, hbr = si["ctx"], si["hbr"]
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    nL = si["nL"]
+    seen = []
+
+    def row_inputs(ks):
+        seen.append(list(ks))
+        return ([si["H_list"][k] for k in ks], np.stack([si["C"][k][:nL] for k in ks]),
+                np.stack([si["E"][k][:nL] for k in ks]))
+    cs = hbr.assemble_high_band_context_sharded(
+        row_inputs, si["kv"], n_occ=N_OCC, crystal=si["cr"], mesh=mesh, qvecs=QVECS,
+        e_next=np.array([E[nL] for E in si["E"]]), vnl_setup=si["vnl"])
+    d0, d1 = ctx["diagnostics"], cs["diagnostics"]
+    assert np.allclose(d1["a"], d0["a"], rtol=0, atol=1e-12)
+    assert np.allclose(d1["b"], d0["b"], rtol=0, atol=1e-9)
+    assert cs["sphere_tx"].bbox_shape == ctx["sphere_tx"].bbox_shape
+    nk, ngk = ctx["nk"], ctx["ngkmax"]
+    rng = np.random.default_rng(13)
+    S = (rng.normal(size=(nk, 2, 1, ngk)) + 1j * rng.normal(size=(nk, 2, 1, ngk)))
+    S = S * np.asarray(ctx["arr"]["mask"])[:, None, None, :]
+    G1 = np.asarray(hbr.chebyshev_moments_high(ctx, S, n_moments=9, gram=True))
+    G4 = np.asarray(hbr.chebyshev_moments_high(cs, S, n_moments=9, gram=True, mesh=mesh))
+    em = _rel(G4, G1)
+    phi, nq = _fields(si, 1, r=3, seed=4)
+    errs = []
+    for z in (0.0, 2j):
+        r1 = np.asarray(hbr.apply_chi_high(ctx, 1, z, phi, backend="cg", tol=1e-10))
+        r4 = np.asarray(hbr.apply_chi_high(cs, 1, z, phi, backend="cg", tol=1e-10, mesh=mesh))
+        errs.append(_rel(r4, r1))
+    with pytest.raises(ValueError, match="sharded"):
+        hbr.apply_chi_high(cs, 1, 0.0, phi)
+    print(f"V1 sharded context: rows/device {d1['rows_per_device']}, a {np.max(np.abs(d1['a'] - d0['a'])):.1e}, "
+          f"moments {em:.1e}, chi_H {errs[0]:.1e} / {errs[1]:.1e}")
+    assert em < 1e-12 and max(errs) < 1e-12

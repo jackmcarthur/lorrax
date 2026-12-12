@@ -299,6 +299,202 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
     return ctx
 
 
+def assemble_high_band_context_sharded(row_inputs, kvecs, *, n_occ, crystal, mesh,
+                                       qvecs=None, rho_cutoff_ry=None, e_next=None,
+                                       spectral_margin: float = 0.0,
+                                       degenerate_tol: float = 1e-6,
+                                       vector_batch: int | None = None,
+                                       vnl_setup=None):
+    """The high-band context with its per-k content DISTRIBUTED over ``mesh``.
+
+    Same quantities as :func:`assemble_high_band_context`, but the k rows
+    (padded to a multiple of the device count) are owned block-wise by the
+    mesh devices, and each process builds ONLY the rows of its own devices:
+    ``row_inputs(ks)`` is called with that process's distinct k indices and
+    returns ``(H_list, psi_L (len, n_L, ns, ngkmax), e_L (len, n_L))`` for
+    them (H order).  Rows past ``nk`` repeat the last k with zero occupied
+    orbitals (their sources vanish).  Per-row arrays (H operands, Ψ_L, a, b,
+    ``u_occ_r``, …) are global arrays sharded ``P(mesh axes)`` on rows;
+    ``V_scf`` and the coupling are replicated.  Small per-k tables (energies,
+    G lists, bounds, residuals; O(nk·ngkmax) ints at most) are all-gathered
+    to every process (``ctx['host']``) — the union sphere transform, the
+    gap/metal refusals and the χ_H source tables need them.  No process ever
+    holds another process's Ψ_L or ``u_occ_r``.
+
+    Only the mesh kernels accept this context (``mesh=ctx['mesh']``).
+    """
+    from common.wfn_transforms import CompactSphereTransform
+    from common.collectives import all_gather_processes, replicate_to_mesh
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    t0 = time.perf_counter()
+    axes, nd = _mesh_axes(mesh)
+    kvecs = np.asarray(kvecs, dtype=np.float64).reshape(-1, 3)
+    nk = kvecs.shape[0]
+    nkp = -(-nk // nd) * nd
+    nloc = nkp // nd
+    me = jax.process_index()
+    blocks = [b for b, d in enumerate(mesh.devices.flat) if d.process_index == me]
+    my_rows = np.array([r for b in blocks for r in range(b * nloc, (b + 1) * nloc)],
+                       dtype=np.int64)
+    pad_row = my_rows >= nk
+    keff = np.minimum(my_rows, nk - 1)
+    uniq, inv = np.unique(keff, return_inverse=True)
+    H_u, psi_u, eL_u = row_inputs([int(k) for k in uniq])
+    H_rows = [H_u[i] for i in inv]
+    psi_L = jnp.asarray(psi_u, jnp.complex128)[jnp.asarray(inv)]
+    e_L = np.asarray(eL_u, dtype=np.float64)[inv]
+    nL, ns, ngk = int(psi_L.shape[1]), int(psi_L.shape[2]), int(psi_L.shape[3])
+    if ns == 4:
+        raise ValueError(_REFUSE + "bispinor (ns=4) wavefunctions are out of PoC scope; "
+                         "the DFT H takes 2-spinors")
+    V_scf = H_rows[0].V_scf
+    if V_scf.ndim != 3:
+        raise ValueError(_REFUSE + "magnetic (spin-matrix) V_scf breaks time reversal; "
+                         "the ordered non-TRS response is not implemented")
+    if not 0 < n_occ < nL:
+        raise ValueError(_REFUSE + f"need 0 < n_occ={n_occ} < n_retained={nL} "
+                         "(a protected conduction buffer certifies the gap)")
+    _check_trs_closed(kvecs)
+
+    def gather_rows(local):
+        """Per-row values of this process → the (nkp, …) table on every process."""
+        local = np.asarray(local)
+        full = np.zeros((nkp,) + local.shape[1:], local.dtype)
+        full[my_rows] = local
+        return all_gather_processes(full).sum(axis=0).astype(local.dtype)
+
+    stack = lambda name: jnp.stack([getattr(H, name) for H in H_rows], axis=0)
+    T, Gx, Gy, Gz, Z, mask = (stack(n) for n in ("T_diag", "Gx", "Gy", "Gz", "vnl_Z", "mask"))
+    vnl_E = H_rows[0].vnl_E
+    grid = tuple(int(v) for v in H_rows[0].fft_grid)
+    G_all = [gather_rows(np.asarray(g)) for g in (Gx, Gy, Gz)]
+    m_all = gather_rows(np.asarray(mask).astype(np.int8)).astype(bool)
+    if not np.all(np.sum(m_all, axis=1) > 0):
+        raise ValueError(_REFUSE + "a k row of the sharded context has an empty sphere")
+    sphere_tx = CompactSphereTransform.from_gvecs(
+        *(jnp.asarray(g) for g in G_all), grid, mask=jnp.asarray(m_all))
+    psi_L = psi_L * mask[:, None, None, :].astype(psi_L.dtype)
+
+    hargs = (T, Gx, Gy, Gz, Z, mask, V_scf, vnl_E)
+    HPsi = _h_stack_jit(psi_L, hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
+    resid = np.asarray(jnp.sqrt(jnp.sum(jnp.abs(
+        HPsi - jnp.asarray(e_L)[:, :, None, None] * psi_L) ** 2, axis=(2, 3))))
+    gram = jnp.einsum("kasg,kbsg->kab", jnp.conj(psi_L), psi_L)
+    orth = np.asarray(jnp.max(jnp.abs(gram - jnp.eye(nL)[None]), axis=(1, 2)))
+    qpsi = np.asarray(jnp.sqrt(jnp.sum(jnp.abs(jax.jit(_project)(psi_L, psi_L)) ** 2,
+                                       axis=(1, 2, 3))))
+    eL_all = gather_rows(e_L)
+    resid_all = gather_rows(resid)
+    real = np.arange(nkp) < nk
+    if np.max(eL_all[real, n_occ - 1]) >= np.min(eL_all[real, n_occ]):
+        raise ValueError(_REFUSE + "no gap between the occupied and the first "
+                         "retained conduction states: metals are out of PoC scope")
+    eig_margin = resid_all.max(axis=1)
+    kp = np.minimum(np.arange(nkp), nk - 1)
+    if e_next is None:
+        a_all = eL_all[:, -1] - eig_margin - spectral_margin
+    else:
+        en = np.asarray(e_next, dtype=np.float64)[kp]
+        if np.any((en - eL_all[:, -1] < degenerate_tol) & real):
+            bad = np.nonzero((en - eL_all[:, -1] < degenerate_tol) & real)[0]
+            raise ValueError(_REFUSE + f"the retained set splits a degenerate multiplet "
+                             f"at k={bad.tolist()} (gap < {degenerate_tol} Ry); "
+                             "change n_retained")
+        a_all = en - eig_margin - spectral_margin
+    if np.any(a_all[real] <= eL_all[real, n_occ - 1].max()):
+        raise ValueError(_REFUSE + "the high-interval lower bound a_k does not clear the "
+                         "occupied manifold; retain more conduction states")
+    T_np, m_np = np.asarray(T), np.asarray(mask)
+    T_max = np.array([T_np[i][m_np[i]].max() for i in range(len(my_rows))])
+    V_max = float(jnp.max(V_scf))
+    E_super = _dense_coupling(vnl_E if vnl_setup is None else vnl_setup)
+    nl = np.array([_nonlocal_lambda_max(np.asarray(Z[i]), E_super)
+                   for i in range(len(my_rows))])
+    b_loc = T_max + V_max + nl
+    b_loc = b_loc + 1e-9 * np.abs(b_loc)
+    b_all = gather_rows(b_loc)
+
+    psi_occ = psi_L[:, :n_occ]
+    u_occ = jax.jit(functools.partial(_sphere_to_r_core, sphere_tx=sphere_tx))(
+        psi_occ, Gx, Gy, Gz, mask)
+    u_occ = u_occ * jnp.asarray(~pad_row)[(slice(None),) + (None,) * (u_occ.ndim - 1)]
+    kbar2 = jnp.einsum("kvsg,kg->kv", jnp.abs(psi_occ) ** 2, jnp.where(mask, T, 0.0))
+    kbar2_all = gather_rows(kbar2)
+    a_loc = a_all[my_rows]
+
+    pos = {int(r): i for i, r in enumerate(my_rows)}
+    shard = NamedSharding(mesh, P(axes))
+
+    def rows_global(local):
+        local = np.asarray(local)
+
+        def cb(idx):
+            sl = idx[0]
+            r0 = 0 if sl.start is None else sl.start
+            r1 = nkp if sl.stop is None else sl.stop
+            return local[[pos[r] for r in range(r0, r1)]]
+        return jax.make_array_from_callback((nkp,) + local.shape[1:], shard, cb)
+
+    arr = dict(T=rows_global(T), Gx=rows_global(Gx), Gy=rows_global(Gy), Gz=rows_global(Gz),
+               Z=rows_global(Z), mask=rows_global(mask), psi_L=rows_global(psi_L),
+               e_L=rows_global(e_L), a=rows_global(a_loc), b=rows_global(b_loc),
+               lam_star=rows_global(a_loc), u_occ_r=rows_global(u_occ),
+               e_occ=rows_global(e_L[:, :n_occ]), kbar2=rows_global(kbar2),
+               V_scf=replicate_to_mesh(np.asarray(V_scf), mesh),
+               vnl_E=jax.tree_util.tree_map(lambda v: replicate_to_mesh(np.asarray(v), mesh),
+                                            vnl_E))
+    host = dict(e_L=eL_all, e_occ=eL_all[:, :n_occ], kbar2=kbar2_all, a=a_all, b=b_all)
+    ctx = dict(arr=arr, host=host, nk=nk, nk_pad=nkp, sharded=True, mesh=mesh,
+               n_occ=int(n_occ), n_L=nL, ns=ns, ngkmax=ngk, grid=grid,
+               N=int(np.prod(grid)), sphere_tx=sphere_tx, kvecs=kvecs,
+               vol=float(crystal.cell_volume), n_deg=2 if ns == 1 else 1,
+               vector_batch=vector_batch, vnl_setup=vnl_setup)
+    ctx["diagnostics"] = dict(
+        orthonormality_max=float(gather_rows(orth)[real].max()),
+        eigen_residual_max=float(resid_all[real].max()),
+        eigen_residual_per_k=resid_all[real].max(axis=1),
+        Q_psi_frobenius_max=float(gather_rows(qpsi)[real].max()),
+        a=a_all[real], b=b_all[real], T_max=gather_rows(T_max)[real], V_max=V_max,
+        nonlocal_bound=gather_rows(nl)[real], e_occ_max=float(eL_all[real, n_occ - 1].max()),
+        setup_s=time.perf_counter() - t0, rows_per_device=nloc, local_rows=my_rows.tolist())
+    ctx.update(_q_tables(kvecs, crystal, grid, qvecs, rho_cutoff_ry))
+    for key in ("rho_G", "rho_mask", "kmq", "G0t"):
+        host[key] = ctx.pop("_" + key)
+    return ctx
+
+
+def _q_tables(kvecs, crystal, grid, qvecs, rho_cutoff_ry):
+    """k+q maps, umklapps and the per-q density sphere (host; shared by both builders)."""
+    from common.wfn_transforms import CompactSphereTransform
+    from common.coulomb_sphere import compute_per_q_bare_coulomb_components
+    nk = kvecs.shape[0]
+    if qvecs is None:
+        from symmetry_maps import bgw_signed_q_representative
+        qvecs = bgw_signed_q_representative(np.mod(kvecs - kvecs[0], 1.0))
+    qvecs = np.asarray(qvecs, dtype=np.float64).reshape(-1, 3)
+    cutoff = float(crystal.ecutwfc if rho_cutoff_ry is None else rho_cutoff_ry)
+    bvec_cart = np.asarray(crystal.bvec, dtype=np.float64) * float(crystal.blat)
+    if not np.allclose(bvec_cart @ bvec_cart.T, np.asarray(crystal.bdot), rtol=1e-8, atol=1e-10):
+        raise ValueError(_REFUSE + "crystal.bvec·blat does not reproduce bdot")
+    sph = compute_per_q_bare_coulomb_components(grid, bvec_cart, qvecs, cutoff)
+    comps = np.asarray(sph["gvec_components_padded"])                # (nq, 3, D)
+    ngk_q = np.asarray(sph["ngk_per_q"])
+    D = int(sph["ngkmax"])
+    rho_mask = np.arange(D)[None, :] < ngk_q[:, None]
+    rho_tx = CompactSphereTransform.from_gvecs(
+        comps[:, 0], comps[:, 1], comps[:, 2], grid, mask=rho_mask)
+    kpq, G0, kmq, G0t = [], [], [], []
+    for q in qvecs:
+        p, g = _kpq_tables(kvecs, q)
+        inv = np.empty_like(p)
+        inv[p] = np.arange(nk, dtype=np.int32)          # target j ← source inv[j]
+        kpq.append(p); G0.append(g); kmq.append(inv); G0t.append(g[inv])
+    return dict(qvecs=qvecs, rho_cutoff_ry=cutoff, rho_tx=rho_tx, D=D, ngk_q=ngk_q,
+                kpq=np.stack(kpq), G0=np.stack(G0), _rho_G=comps.astype(np.int32),
+                _rho_mask=rho_mask, _kmq=np.stack(kmq), _G0t=np.stack(G0t))
+
+
 def _dense_coupling(vnl):
     """Dense ``(ns, ns, R, R)`` nonlocal coupling from a ``VNLSetup`` or a dense array."""
     if hasattr(vnl, "channels"):
@@ -467,6 +663,8 @@ def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
     ``μ_0 = (QS)^†(QS)`` is the ``⟨s|Q|s⟩`` of the static-limit complement.
     """
     arr = ctx["arr"]
+    if ctx.get("sharded"):
+        _check_ctx_mesh(ctx, mesh)
     if mesh is not None and mesh.devices.size > 1:
         return _moments_high_mesh(ctx, S, coef=coef, n_moments=n_moments, gram=gram,
                                   consume=consume, mesh=mesh)
@@ -692,11 +890,11 @@ def plan_chi_chebyshev(ctx, iq, z, *, rtol=1e-10, degree_limit=5000):
     target-major sources (target k' = k+q, source energy ε_vk), interval
     ``[a_{k'}, b_{k'}]``; ``rtol`` is relative to min|kernel| on the interval
     (the handoff §7 positivity certificate)."""
-    arr = ctx["arr"]
-    kmq = np.asarray(arr["kmq"][iq])
-    e_src = np.asarray(arr["e_occ"])[kmq]
-    a = np.asarray(arr["a"])[:, None]
-    b = np.asarray(arr["b"])[:, None]
+    nk = ctx["nk"]
+    kmq = np.asarray(_host(ctx, "kmq")[iq])
+    e_src = np.asarray(_host(ctx, "e_occ"))[:nk][kmq]
+    a = np.asarray(_host(ctx, "a"))[:nk, None]
+    b = np.asarray(_host(ctx, "b"))[:nk, None]
     coef, tail = paired_resolvent_chebyshev_coefficients(
         a, b, e_src, complex(z), rtol=rtol, degree_limit=degree_limit)
     return coef, tail, int(coef.shape[-1] - 1)
@@ -750,6 +948,11 @@ def _pad_axis(x, n, axis=0, zero=False):
 def _mesh_operands(ctx, mesh):
     """``(nk_pad, rows, rep)``: per-k operands row-sharded, V_scf / coupling replicated."""
     from jax.sharding import PartitionSpec as P
+    if ctx.get("sharded"):
+        _check_ctx_mesh(ctx, mesh)
+        arr = ctx["arr"]
+        return (ctx["nk_pad"], {k: arr[k] for k in _ROW_KEYS},
+                dict(V_scf=arr["V_scf"], vnl_E=arr["vnl_E"]))
     cache = ctx.setdefault("_mesh_ops", {})
     if mesh in cache:
         return cache[mesh]
@@ -801,7 +1004,11 @@ def _moments_high_mesh(ctx, S, *, coef, n_moments, gram, consume, mesh):
     axes, _ = _mesh_axes(mesh)
     nk = ctx["nk"]
     nkp, rows, rep = _mesh_operands(ctx, mesh)
-    S_g = _mesh_put(_pad_axis(np.asarray(S, np.complex128), nkp, zero=True), mesh, P(axes))
+    if isinstance(S, jax.Array) and S.shape[0] == nkp and not S.is_fully_addressable:
+        S_g = S                                   # already a global row-sharded array
+    else:
+        S_g = _mesh_put(_pad_axis(np.asarray(S, np.complex128), nkp, zero=True), mesh,
+                        P(axes))
     if coef is not None:
         c = np.asarray(coef)
         n_moments = int(c.shape[-1])
@@ -851,6 +1058,9 @@ def _chi_mesh_args(ctx, iq, coef, mesh):
     axes, _ = _mesh_axes(mesh)
     nkp, rows, rep = _mesh_operands(ctx, mesh)
     cache = ctx.setdefault("_mesh_q", {})
+    if (mesh, iq) not in cache and ctx.get("sharded"):
+        cache.clear()
+        cache[(mesh, iq)] = _chi_sharded_q_operands(ctx, iq, mesh, rows)
     if (mesh, iq) not in cache:
         o = _q_operands(ctx, iq)
         K = P(axes)
@@ -869,6 +1079,57 @@ def _chi_mesh_args(ctx, iq, coef, mesh):
               and c.shape[0] == ctx["nk"] and c.shape[-1] > 1 else _mesh_put(c, mesh, P()))
     return (None, coef_g, rows["a"], rows["b"], ops, _mesh_hargs(rows, rep), rows["psi_L"],
             rows["e_L"], rows["lam_star"])
+
+
+def _host(ctx, key):
+    """A small per-k / per-q table on the host (sharded ctx: ``ctx['host']``)."""
+    if ctx.get("sharded"):
+        return ctx["host"][key]
+    return np.asarray(ctx["arr"][key])
+
+
+def _check_ctx_mesh(ctx, mesh):
+    if mesh is None or mesh != ctx["mesh"]:
+        raise ValueError(_REFUSE + "this context is sharded over its build mesh; pass that "
+                         "mesh (mesh=ctx['mesh']) — the single-device kernels need a whole "
+                         "context")
+
+
+@functools.lru_cache(maxsize=None)
+def _permute_rows_fn(mesh):
+    """Rows of a row-sharded array reordered by a replicated source map, ring-wise
+    (``lxkit.permute_rows_local``: only local banks are ever held)."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    import lxkit
+    axes, nd = _mesh_axes(mesh)
+
+    def body(local, src):
+        return lxkit.permute_rows_local(local[None], src[None], mesh_axis=axes, parts=nd,
+                                        is_local=False)[0]
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(P(axes), P()), out_specs=P(axes),
+                             check_vma=False))
+
+
+def _chi_sharded_q_operands(ctx, iq, mesh, rows):
+    """χ_H operands for q from a SHARDED context: u_src = u_occ_r[k − q] moved between
+    devices by the ring permutation; the small tables come from the host copies."""
+    from jax.sharding import PartitionSpec as P
+    axes, nd = _mesh_axes(mesh)
+    nk, nkp = ctx["nk"], ctx["nk_pad"]
+    h = ctx["host"]
+    kmq = np.concatenate([np.asarray(h["kmq"][iq]), np.arange(nk, nkp)]).astype(np.int32)
+    u_src = _permute_rows_fn(mesh)(ctx["arr"]["u_occ_r"],
+                                   _mesh_put(kmq, mesh, P()))
+    K = P(axes)
+    G0t = _pad_axis(np.asarray(h["G0t"][iq]), nkp, zero=True)
+    return dict(u_src=u_src,
+                e_src=_mesh_put(np.asarray(h["e_occ"])[kmq], mesh, K),
+                kbar2=_mesh_put(np.asarray(h["kbar2"])[kmq], mesh, K),
+                G0t=_mesh_put(G0t, mesh, K),
+                rho_G=_mesh_put(np.asarray(h["rho_G"][iq]), mesh, P()),
+                rho_mask_q=_mesh_put(np.asarray(h["rho_mask"][iq]), mesh, P()),
+                hsph=(rows["Gx"], rows["Gy"], rows["Gz"], rows["mask"]))
 
 
 _SOLVER_VECTORS = {("chebyshev", False): 5, ("chebyshev", True): 5, ("cg", False): 7,
@@ -898,7 +1159,14 @@ def _device_budget(memory_budget, mesh=None):
         if not st or "bytes_limit" not in st:
             return None
         free.append(float(st["bytes_limit"] - st.get("bytes_in_use", 0)))
-    return (0.8 if mesh is None else 0.6) * min(free) if free else None
+    if not free:
+        return None
+    budget = (0.8 if mesh is None else 0.6) * min(free)
+    if mesh is not None and jax.process_count() > 1:
+        # every process must compile the SAME program: agree on the smallest budget
+        from common.collectives import all_gather_processes
+        budget = float(np.min(all_gather_processes(np.array([budget]))))
+    return budget
 
 
 def _guess_field_block(ctx, backend, z, budget, rows=None):
@@ -1076,6 +1344,8 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
         coef_j = jnp.zeros((1, 1, 1))
     pref = -float(ctx["n_deg"]) / float(ctx["nk"])
     r = phi.shape[1]
+    if ctx.get("sharded"):
+        _check_ctx_mesh(ctx, mesh)
     multi = mesh is not None and mesh.devices.size > 1
     if multi:
         args = (phi,) + _chi_mesh_args(ctx, iq, coef_j, mesh)[1:]
@@ -1138,7 +1408,7 @@ def regather_to_h_order(psi_file, gvecs_file, H, fft_grid):
 def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.0,
                             save_dir=None, pseudo_dir=None, n_occ=None, qvecs=None,
                             rho_cutoff_ry=None, vector_batch=None,
-                            rayleigh_ritz=True):
+                            rayleigh_ritz=True, mesh=None):
     """Resident high-band context for a GW run (PoC: one device).
 
     Builds V_scf from the QE SCF density of ``save_dir`` (``psp.scf_potential.
@@ -1159,6 +1429,10 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
         ``qe_save_dir``/``pseudo_dir`` when given.
     n_retained : int — occupied + protected conduction bands.
     spectral_margin : float (Ry) — extra margin below the excluded spectrum.
+    mesh : ``jax.sharding.Mesh`` or None — with more than one device, build the
+        DISTRIBUTED context (:func:`assemble_high_band_context_sharded`): each
+        process builds H, reads Ψ_L and forms ``u_occ_r`` only for the k rows
+        of its own devices.  Call on every process.
     """
     from file_io import CrystalData
     from psp.pseudos import load_pseudopotentials
@@ -1193,6 +1467,27 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
         nL += 1
     e_next = en[:, nL] if nL < nb_file else None
     ngkmax = compute_ngkmax(kvecs, crystal.bdot, crystal.ecutwfc, crystal.fft_grid)
+    if mesh is not None and mesh.devices.size > 1:
+        def row_inputs(ks):
+            Hs = [setup_H_k_from_kvec(kvecs[k], V_scf, vnl_setup, crystal, None,
+                                      V_loc_r=V_loc, ngkmax=ngkmax) for k in ks]
+            ps = wfn.load_process_local(bands=(0, nL), k=list(ks))
+            gvl = np.asarray(wfn.gvecs(k=list(ks)))
+            ngf = np.asarray(wfn.ngk_valid(k=list(ks)))
+            for i, k in enumerate(ks):
+                if int(Hs[i].nG) != int(ngf[i]):
+                    raise ValueError(_REFUSE + f"k={k}: H sphere holds {Hs[i].nG} G, the "
+                                     f"WFN {ngf[i]}; the .save and WFN are not one calculation")
+            P_ = jnp.stack([regather_to_h_order(ps[i, :, :, :ngf[i]], gvl[i, :ngf[i]], Hs[i],
+                                                crystal.fft_grid) for i in range(len(ks))])
+            E_ = en[np.asarray(ks), :nL]
+            if rayleigh_ritz:
+                P_, E_ = _rayleigh_ritz(Hs, P_)
+            return Hs, P_, E_
+        return assemble_high_band_context_sharded(
+            row_inputs, kvecs, n_occ=n_occ, crystal=crystal, mesh=mesh, qvecs=qvecs,
+            rho_cutoff_ry=rho_cutoff_ry, e_next=e_next, spectral_margin=spectral_margin,
+            vector_batch=vector_batch, vnl_setup=vnl_setup)
     H_list = [setup_H_k_from_kvec(kvecs[k], V_scf, vnl_setup, crystal, None,
                                   V_loc_r=V_loc, ngkmax=ngkmax) for k in range(nk)]
     psi = wfn.load_process_local(bands=(0, nL), k="full_bz")
@@ -1237,6 +1532,7 @@ def _rayleigh_ritz(H_list, psi_L):
 
 __all__ = [
     "assemble_high_band_context",
+    "assemble_high_band_context_sharded",
     "build_high_band_context",
     "apply_h_stack",
     "apply_h_lifted_stack",
