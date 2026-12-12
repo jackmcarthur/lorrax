@@ -1199,10 +1199,16 @@ def compute_ppm_sigma_pipeline(
         # sigma_high_band (gw.sigma_high_band): the run's wedge V, kept for the tail's ζ gate.
         high_band = getattr(getattr(config, "sigma", None), "high_band", "off")
         hb_V = None
-        if modes and (is_hl or prefitted_ppm is not None or observing):
+        from .ppm_modes import GNModeFit
+        prefitted_modes = isinstance(prefitted_ppm, GNModeFit)
+        if prefitted_modes and not modes:
+            raise ValueError("GATE ppm_fit_modes: got a mode-resolved prefitted model on an "
+                             "elementwise deck")
+        if modes and (is_hl or observing or (prefitted_ppm is not None and not prefitted_modes)):
             raise NotImplementedError(
                 "GATE ppm_fit_modes: the mode-resolved GN fit needs both W samples on the "
-                "wedge (not an HL deck, a host-staged fused fit, or a TD window observer)")
+                "wedge (not an HL deck, an elementwise prefitted model, or a TD window "
+                "observer); the host-staged route fits the modes in its fused 1-q loop")
         if prefitted_ppm is not None:
             ppm = prefitted_ppm
             _maybe_release_v_after_fit()
@@ -1285,6 +1291,8 @@ def compute_ppm_sigma_pipeline(
                     active_mask=getattr(meta, 'mu_active_mask', None),
                     n_mu_logical=int(meta.n_rmu), full_rows=mode_rows,
                     project=little_group_projector(meta, sym, mesh_xy, mode_rows),
+                    q_wedge=wedge_kw.get("q_wedge"),
+                    sigma_phys=float(config.ppm.mode_sigma_phys), weak=config.ppm.mode_weak,
                     q_star=wedge_kw.get("q_star"), print_fn=print_fn)
                 if high_band != "off" and on_wedge:
                     from common.collectives import gather_to_host

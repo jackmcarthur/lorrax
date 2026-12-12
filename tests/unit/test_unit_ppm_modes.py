@@ -308,8 +308,8 @@ def test_projected_samples_give_an_invariant_model_second_order_close():
     def P_np(F):
         return sum(g.conj().T @ F @ g for g in group) / len(group)
 
-    def project(F):
-        return jnp.asarray(np.stack([P_np(np.asarray(f)) for f in np.asarray(F)]))
+    def project(iq, f):                                      # row separable, like the realizer
+        return P_np(np.asarray(f))
 
     wc = _rpa_like(n, 40, rng)
     A0, B0 = P_np(-wc(0.0)), P_np(-wc(1j * OMEGA_P))         # exactly invariant samples
@@ -317,6 +317,8 @@ def test_projected_samples_give_an_invariant_model_second_order_close():
     D = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
     D = D + D.conj().T
     gaps = []
+    import gw.ppm_modes as M
+    nf, M.MODE_NOISE_FACTOR = M.MODE_NOISE_FACTOR, 0.0     # this test isolates the projection
     for delta in (1e-3, 1e-4):
         A, B = A0 + delta * D * np.linalg.norm(A0), B0 + 0.5 * delta * D * np.linalg.norm(B0)
         fixed = fit_gn_modes(jnp.asarray(-A)[None], jnp.asarray(-B)[None], OMEGA_P,
@@ -334,6 +336,7 @@ def test_projected_samples_give_an_invariant_model_second_order_close():
                     / np.linalg.norm(_model(fixed, 0, 0.7)))
         np.testing.assert_allclose(_model(fixed, 0, z), Wold, rtol=0,
                                    atol=1e-12 * np.abs(Wold).max())   # both samples kept exactly
+    M.MODE_NOISE_FACTOR = nf
     assert 30.0 < gaps[0] / gaps[1] < 300.0, gaps                    # second order in delta
 
 
@@ -363,9 +366,9 @@ def test_noise_floor_cut_makes_weak_noisy_directions_stable():
     N = Vh @ (N + N.conj().T) @ Vh / np.linalg.norm(N + N.conj().T, 2)
     Bn = B + 1e-8 * N                                        # noisy probe sample
     info = {}
-    lam_r, _, ret, _, n_cut = pencil_modes(A, Bn, V=V, extra=info)
-    assert 1e-9 < info["noise"] < 1e-7 and n_cut == 4, (info, n_cut)
-    lam_raw, _, ret0, _, _ = pencil_modes(A, Bn, V=V, noise_factor=0.0)
+    lam_r, _, ret, _, n_cut = pencil_modes(A, Bn, V=V, sigma_phys=0.0, extra=info)
+    assert 1e-9 < info["loewner"] < 1e-7 and n_cut == 4, (info, n_cut)
+    lam_raw, _, ret0, _, _ = pencil_modes(A, Bn, V=V, noise_factor=0.0, sigma_phys=0.0)
     assert np.abs(lam_raw[ret0]).max() > 1.5                 # the bare cut keeps noise modes
     eps, occ, c = _states(n, rng)
     D = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
@@ -376,10 +379,120 @@ def test_noise_floor_cut_makes_weak_noisy_directions_stable():
         old = M.MODE_NOISE_FACTOR
         try:
             M.MODE_NOISE_FACTOR = nf
-            f0 = fit_gn_modes((-A)[None], (-Bn)[None], OMEGA_P, metric_q=V[None])
-            f1 = fit_gn_modes((-A)[None], (-(Bn + 1e-10 * D))[None], OMEGA_P, metric_q=V[None])
+            f0 = fit_gn_modes((-A)[None], (-Bn)[None], OMEGA_P, metric_q=V[None], sigma_phys=0.0)
+            f1 = fit_gn_modes((-A)[None], (-(Bn + 1e-10 * D))[None], OMEGA_P, metric_q=V[None],
+                              sigma_phys=0.0)
         finally:
             M.MODE_NOISE_FACTOR = old
         moved[nf] = max(abs(sigma_modes(f1, 0, E, eps, occ, c) - sigma_modes(f0, 0, E, eps, occ, c))
                         / abs(sigma_modes(f0, 0, E, eps, occ, c)) for E in (-0.6, 0.9))
     assert moved[100.0] < 1e-7, moved
+
+
+def test_static_remainder_reproduces_wc0_and_measured_error_sets_the_cut():
+    """Eq. (M4): poles at z = 0 plus the static remainder give W_c(0) EXACTLY on the whole block,
+    whatever is cut; the cut rises with the samples' measured non-invariant part ((I - P) S in
+    the Coulomb frame, x100), and with a negligible error nothing physical is cut.
+
+    Fails if: the remainder dropped the cut subspace (or the dropped soft / lambda<0 modes),
+    had the wrong sign (W_c^cut(0) = -(A - sum u u^dag)), or the cut ignored the measured
+    asymmetry (cut count unchanged when the samples carry a 1e-4 non-invariant part).
+    """
+    rng = np.random.default_rng(41)
+    n = 8
+    G = np.zeros((n, n), complex)
+    for i in range(0, n, 2):
+        ph = np.exp(2j * np.pi * rng.uniform())
+        G[i, i + 1], G[i + 1, i] = ph, np.conj(ph)
+    P_np = lambda F: 0.5 * (F + G.conj().T @ F @ G)
+    project = lambda iq, f: P_np(np.asarray(f))
+    V = P_np(_coulomb(n, rng))
+    w, Pv = np.linalg.eigh(V)
+    Vh = (Pv * np.sqrt(w)) @ Pv.conj().T
+    Q, _ = np.linalg.qr(rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)))
+    Q = np.linalg.qr(P_np(Q @ np.diag(rng.uniform(1, 2, n)) @ Q.conj().T))[0]
+    sig = np.r_[1e-7, 3e-6, rng.uniform(0.05, 0.9, n - 2)]
+    lam = rng.uniform(0.1, 0.9, n)
+    A0 = P_np(Vh @ (Q * sig) @ Q.conj().T @ Vh)
+    B0 = P_np(Vh @ (Q * (sig * lam)) @ Q.conj().T @ Vh)
+    D = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    D = D + D.conj().T
+    D = D - P_np(D)                                          # purely non-invariant
+    counts = []
+    for eps in (1e-14, 1e-4):
+        A = A0 + eps * np.linalg.norm(A0, 2) * D / np.linalg.norm(D, 2)
+        B = B0 + eps * np.linalg.norm(B0, 2) * D / np.linalg.norm(D, 2)
+        fit = fit_gn_modes(jnp.asarray(-A)[None], jnp.asarray(-B)[None], OMEGA_P,
+                           metric_q=jnp.asarray(V)[None], project=project, sigma_phys=0.0)
+        counts.append(fit.census["counts"]["cut"])
+        Wc0_fit = _model(fit, 0, 0.0) + fit.wc0_cut[0]
+        np.testing.assert_allclose(Wc0_fit, -P_np(A), rtol=0, atol=1e-12 * np.abs(A).max())
+        assert fit.census["per_q"][0]["asym"] < 2 * eps * np.linalg.norm(A0, 2) + 1e-15
+    assert counts[0] == 0 and counts[1] >= 1, counts
+
+
+def test_physical_floor_and_weak_pole_option():
+    """sigma_phys cuts weakly screened directions (sigma < sigma_phys * sigma_max); with
+    weak = "pole" they get one pole per q at the V^-1-weighted mean Omega of the fitted modes,
+    with weak = "static" they go to the static remainder; W_c(0) is exact either way.
+
+    Fails if: the physical floor were not relative to max(sigma), the pole's Omega were not a
+    weighted mean of the fitted ones (outside their range), or either option lost W_c(0).
+    """
+    rng = np.random.default_rng(43)
+    n = 10
+    V = _coulomb(n, rng)
+    w, Pv = np.linalg.eigh(V)
+    Vh = (Pv * np.sqrt(w)) @ Pv.conj().T
+    Q, _ = np.linalg.qr(rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)))
+    sig = np.r_[1e-6, 5e-6, 2e-5, rng.uniform(0.05, 0.9, n - 3)]
+    lam = rng.uniform(0.1, 0.9, n)
+    A = Vh @ (Q * sig) @ Q.conj().T @ Vh
+    B = Vh @ (Q * (sig * lam)) @ Q.conj().T @ Vh
+    fits = {}
+    for weak in ("static", "pole"):
+        f = fit_gn_modes((-A)[None], (-B)[None], OMEGA_P, metric_q=V[None], sigma_phys=1e-4,
+                         weak=weak)
+        fits[weak] = f
+        assert f.census["counts"]["cut"] == 3
+        np.testing.assert_allclose(_model(f, 0, 0.0) + f.wc0_cut[0], -A, rtol=0,
+                                   atol=1e-12 * np.abs(A).max())
+    st, po = fits["static"], fits["pole"]
+    assert int(st.K[0]) == n - 3 and int(po.K[0]) == n
+    om_w = po.census["per_q"][0]["omega_weak"]
+    assert st.omega[0, :n - 3].min() < om_w < st.omega[0, :n - 3].max()
+    assert np.abs(po.wc0_cut).max() < 1e-12 * np.abs(A).max() < np.abs(st.wc0_cut).max()
+
+
+
+def test_accumulator_with_p2_options_is_row_order_independent():
+    """GNModeFitAccumulator with the row projector, the physical floor, weak = pole and the
+    static remainder, rows in shuffled order == fit_gn_modes on the stack, bit for bit.
+
+    Fails if: a P2 per-row step (projection, cut, weak pole, remainder) leaked state across
+    rows or into finish's arrival order."""
+    from gw.ppm_modes import GNModeFitAccumulator
+    rng = np.random.default_rng(47)
+    nq, n = 3, 8
+    G = np.zeros((n, n), complex)
+    for i in range(0, n, 2):
+        ph = np.exp(2j * np.pi * rng.uniform())
+        G[i, i + 1], G[i + 1, i] = ph, np.conj(ph)
+    P_np = lambda F: 0.5 * (F + G.conj().T @ F @ G)
+    project = lambda iq, f: P_np(np.asarray(f))
+    W0, Wp, V = (np.zeros((nq, n, n), complex) for _ in range(3))
+    for q in range(nq):
+        wc = _rpa_like(n, 30, rng)
+        Vq = _coulomb(n, rng)
+        V[q], W0[q], Wp[q] = Vq, Vq + wc(0.0), Vq + wc(1j * OMEGA_P)
+    kw = dict(project=project, sigma_phys=1e-2, weak="pole", full_rows=np.array([0, 2, 5]),
+              q_star=np.array([1, 3, 4]))
+    ref = fit_gn_modes(W0, Wp, OMEGA_P, V_q=V, **kw)
+    acc = GNModeFitAccumulator(nq, n, OMEGA_P, **kw)
+    for q in (2, 0, 1):
+        acc.add_row(q, W0[q], Wp[q], V_row=V[q])
+    got = acc.finish()
+    for name in ("omega", "u", "K", "lam", "full_rows", "wc0_cut"):
+        assert np.array_equal(getattr(got, name), getattr(ref, name), equal_nan=True), name
+    assert got.census["counts"] == ref.census["counts"]
+    assert got.census["input_asymmetry"] == ref.census["input_asymmetry"]

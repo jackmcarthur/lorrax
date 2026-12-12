@@ -1033,8 +1033,9 @@ def add_coh_high_band(sig_coh, *, W_static, V_q, config, meta, wfn, sym, band_sl
     V_op = interaction_operator(V_q)
     if W0_op.is_whole_zone():
         raise ValueError("GATE sigma_high_band_wedge: COH complement reads W on the q wedge")
-    W0 = np.asarray(W0_op.values)
-    Vw = np.asarray(V_op.restrict(W0_op).values)
+    from common.collectives import gather_to_host
+    W0 = np.asarray(gather_to_host(W0_op.values))                # spans processes on P > 1
+    Vw = np.asarray(gather_to_host(V_op.restrict(W0_op).values))
     model = static_modes(W0 - Vw, W0_op.full_rows)
     lo, hi = int(meta.b_id_0), int(meta.b_id_3)
     tail = sigma_high_band_modes_reference(

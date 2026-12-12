@@ -34,8 +34,10 @@ range(Q) is invariant, e.g. N_mu >= D; two on the small-window decks).
 
 Scope (proof of concept, 2026-12-11): time-reversal-symmetric gapped decks,
 TRS-paired chi_H (A_H Hermitian positive definite at z = 0 and z = i omega_p),
-the resident screening route on the IBZ wedge, F replicated on every device
-(small systems).  Every other case refuses by a named GATE.
+the IBZ wedge, F replicated on every device (small systems).  Both screening
+routes: resident (:func:`bare_operand`, all wedge rows at once) and
+host-staged (:func:`bare_operand_1q`, one q per Tier-2 Dyson step, the
+``v_slice_fn`` of ``w_isdf.solve_w``).  Every other case refuses by a named GATE.
 """
 from __future__ import annotations
 
@@ -92,14 +94,17 @@ def refuse_runtime(*, sym, use_ibz_w: bool, v_is_spill: bool) -> None:
 # Fields: F = v^1/2 Z per wedge q, and the V identity gate
 # ---------------------------------------------------------------------------
 
-def high_band_fields(V_wedge, *, config, meta, sym, wedge, mesh_xy):
+def high_band_fields(V_wedge, *, config, meta, sym, wedge, mesh_xy, mu_pad=None):
     """Per wedge q the fields F = v^1/2 Z of (S2), gated by Z^dag v Z == V.
 
     Parameters
     ----------
-    V_wedge : (n_q_ibz, mu_pad, mu_pad) complex128 jax.Array, P(None, 'x', 'y')
+    V_wedge : (n_q_ibz, mu_pad, mu_pad) complex128 jax.Array, P(None, 'x', 'y'), or None
         The run's bare Coulomb on the wedge rows (packed centroid order,
         fixed-q projected), the operand the finite-band Dyson solve uses.
+        None (host-staged route, V spilled): pass ``mu_pad``; the V identity
+        gate then runs per row when the row is first used
+        (:func:`bare_operand_1q`).
     config, meta, sym
         Run scaffolding; ``config.input_dir`` locates ``tmp/zeta_q.h5``.
     wedge : (tables, policy)
@@ -131,7 +136,7 @@ def high_band_fields(V_wedge, *, config, meta, sym, wedge, mesh_xy):
     tables, policy = wedge
     q_frac = np.asarray(tables["q_irr_frac"], dtype=np.float64)
     n_q = int(q_frac.shape[0])
-    if int(V_wedge.shape[0]) != n_q:
+    if V_wedge is not None and int(V_wedge.shape[0]) != n_q:
         raise ValueError(
             f"GATE high_band_zeta_rows: V carries {V_wedge.shape[0]} wedge rows, "
             f"the wedge tables {n_q}")
@@ -147,7 +152,7 @@ def high_band_fields(V_wedge, *, config, meta, sym, wedge, mesh_xy):
             "LORRAX Coulomb kernel; why: F must carry the v that V carries and "
             "the overlay is not reproduced here; fix: use_bgw_vcoul = false")
     basis = getattr(meta, "mu_basis", None)
-    mu_pad = int(V_wedge.shape[-1])
+    mu_pad = int(V_wedge.shape[-1]) if V_wedge is not None else int(mu_pad)
     n_can = mu_pad if (basis is None or basis.is_identity) else int(basis.n_canonical)
     lattice = (None if basis is None
                else off_box_lattice(basis.lattice, meta.fft_grid))
@@ -187,7 +192,8 @@ def high_band_fields(V_wedge, *, config, meta, sym, wedge, mesh_xy):
             fields.append(dict(q_frac=q_frac[iq].copy(),
                                gvecs=np.ascontiguousarray(gcomp[iq, :, :n_g].T),
                                sqrt_v=sqrt_v, F=F, zeta_cutoff_ry=zeta_cutoff))
-    _gate_v_identity(fields, V_wedge, policy=policy, sym=sym, mesh_xy=mesh_xy)
+    if V_wedge is not None:
+        _gate_v_identity(fields, V_wedge, policy=policy, sym=sym, mesh_xy=mesh_xy)
     return fields
 
 
@@ -229,13 +235,38 @@ def _gate_v_identity(fields, V_wedge, *, policy, sym, mesh_xy):
             "head slot and fixed-q projection); fix: report the deck")
 
 
+def _gate_v_row(hb, iq: int, V_row):
+    """``GATE high_band_v_identity`` for one wedge row, once (host-staged route)."""
+    gated = hb.setdefault("_v_gated", set())
+    if hb.get("v_gated_all") or iq in gated:
+        return
+    mesh_xy = hb["mesh_xy"]
+    f = hb["fields"][iq]
+    face = NamedSharding(mesh_xy, P(None, "x", "y"))
+    rec = jax.jit(lambda g: g[None], out_shardings=face)(_gram_program(mesh_xy)(f["F"], f["F"]))
+    rec, _ = hb["policy"].project_fixed_q(rec, np.asarray(hb["q_full_idx"])[iq:iq + 1])
+    err = float(np.asarray(jax.device_get(
+        jnp.linalg.norm(rec[0] - V_row[0])
+        / jnp.maximum(jnp.linalg.norm(V_row[0]), 1e-300))))
+    log.info(f"  [high-band] Z^dag v Z vs V at wedge q {iq}: rel {err:.2e} "
+             f"(gate {V_IDENTITY_TOL:.0e})")
+    if not np.isfinite(err) or err > V_IDENTITY_TOL:
+        raise ValueError(
+            f"GATE high_band_v_identity: got |Z^dag v Z - V|/|V| = {err:.3e} at wedge q "
+            f"{iq}; want <= {V_IDENTITY_TOL:.0e}; why: B_H = V + F^dag dY is exact only "
+            "when F^dag F is the V of the Dyson solve; fix: report the deck")
+    gated.add(iq)
+
+
 # ---------------------------------------------------------------------------
 # Block CG for the correction equation (S3)
 # ---------------------------------------------------------------------------
 
 _RANGE_RTOL = 1e-13
-#: Columns of the fresh (re-applied) true-residual check per q and role.
-_RESIDUAL_COLUMNS = 64
+#: Columns of the fresh (re-applied) true-residual check per q and role.  16 evenly
+#: spaced columns certify the same closure bound; 64 cost ~10 % of the field
+#: applications of a q on the Si SOC 4x4x4 decks (PA profile 2026-12-11).
+_RESIDUAL_COLUMNS = 16
 
 
 def _new_block(W, B):
@@ -323,6 +354,82 @@ def _range_basis(F):
     return U[:, :r], s[:r, None] * Vh[:r]
 
 
+def _correction(hb, iq: int, z: complex, role: str, v_norm):
+    """F^dag dY of (S4) at wedge q ``iq`` (mu_pad x mu_pad, Hermitian), with its stats row.
+
+    ``v_norm``: ||V_q|| (Frobenius) for the relative-correction statistic only.
+    """
+    tol = float(hb["tol"])
+    t0 = time.perf_counter()
+    fq = hb["fields"][iq]
+    sv = jnp.asarray(fq["sqrt_v"])
+    act = hb["apply_chi"]
+
+    def apply_C(Y, iq=iq, sv=sv, act=act):
+        return -sv[:, None] * act(iq, z, sv[:, None] * Y)
+
+    F = fq["F"]
+    # Range compression: F = Q S Vh (thin SVD).  The solve is linear in
+    # its right-hand side, so dY = Y_Q (S Vh) with (I + C) Y_Q = -C Q, and
+    # F^dag dY = (S Vh)^dag Q^dag Y_Q (S Vh): r = rank(F) <= min(D, m)
+    # field applications per pass instead of m (m = N_mu exceeds the
+    # sphere size D on small cells).  Directions below _RANGE_RTOL * s_max
+    # are dropped (their weight in F^dag dY is below that, relatively).
+    Q, SVh = _range_basis(F)
+    Y, CQ, st = galerkin_correction(apply_C, Q, tol=tol,
+                                    max_blocks=int(hb["outer_max_iter"]),
+                                    label=f"W[{role}] q {iq}")
+    # Handoff section 9: the TRUE residual R = -Y - C_H (Q + Y), with a
+    # fresh application on _RESIDUAL_COLUMNS evenly spaced columns (a full
+    # pass would cost r more field applications).  It certifies the
+    # closure through the same bound as the solve: entry errors of
+    # Q^dag Y <= ||R_i|| ||R_j||.
+    cols = np.unique(np.linspace(0, int(Q.shape[1]) - 1,
+                                 min(int(Q.shape[1]), _RESIDUAL_COLUMNS)).astype(int))
+    R = -Y[:, cols] - CQ[:, cols] - apply_C(Y[:, cols])
+    st["applies"] += int(cols.size)
+    rn = np.asarray(jnp.linalg.norm(R, axis=0))
+    cq_scale = float(jnp.max(jnp.linalg.norm(CQ, axis=0)))
+    r_rel = float(rn.max(initial=0.0)) / max(cq_scale, 1e-300)
+    true_bound = float(rn.max(initial=0.0)) ** 2 / max(cq_scale, 1e-300)
+    if true_bound > 10.0 * tol:
+        raise ValueError(
+            f"GATE high_band_true_residual: W[{role}] q {iq}: re-applied residual "
+            f"of (I + C_H) dY = -C_H F gives closure bound {true_bound:.3e} (column "
+            f"residual {r_rel:.3e}, {cols.size} columns); want <= 10 x "
+            f"high_band_tol = {10 * tol:.1e}; why: the action is not the one "
+            "the Galerkin space was built with (inner accuracy); fix: tighten "
+            "high_band_tol or report the deck")
+    X = jnp.conj(SVh).T @ ((jnp.conj(Q).T @ Y) @ SVh)
+    X = 0.5 * (X + jnp.conj(X).T)
+    dt = time.perf_counter() - t0
+    hb["stats"].append(dict(role=role, iq=iq, z=z, iterations=st["iterations"],
+                            rank=int(Q.shape[1]), krylov_dim=st["dims"],
+                            applies=st["applies"], residual_columns=int(cols.size),
+                            max_rel_res=st["max_rel_res"], true_rel_res=r_rel,
+                            form_bound=true_bound,
+                            rel_correction=float(
+                                jnp.linalg.norm(X) / jnp.maximum(v_norm, 1e-300)),
+                            seconds=dt))
+    log.info(f"  [high-band] W[{role}] q {iq} (D={F.shape[0]}, m={F.shape[1]}, "
+             f"rank {Q.shape[1]}): Galerkin {st['iterations']} block(s), Krylov dim "
+             f"{st['dims']}, {hb['stats'][-1]['applies']} field applies, true "
+             f"|R|/|C Q| = {r_rel:.2e} ({cols.size} cols), closure bound "
+             f"{true_bound:.1e}, "
+             f"|F^dag dY|/|V| = {hb['stats'][-1]['rel_correction']:.3e}, "
+             f"{dt:.2f} s")
+    return X
+
+
+def _check_role(omega_ry):
+    z = complex(omega_ry)
+    if z.real != 0.0:
+        raise ValueError(
+            "GATE high_band_real_axis: got a real-axis role; the completion "
+            "serves the imaginary-axis GN samples only")
+    return z
+
+
 def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
     """B_H(z) of (S4) on every wedge row, in V's layout.
 
@@ -343,17 +450,14 @@ def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
         Theta-projected at fixed q.  The correction is exactly zero where
         chi_H applies as zero, so B_H == V bit for bit there.
     """
-    z = complex(omega_ry)
-    if z.real != 0.0:
-        raise ValueError(
-            "GATE high_band_real_axis: got a real-axis role; the completion "
-            "serves the imaginary-axis GN samples only")
+    z = _check_role(omega_ry)
     t_role = time.perf_counter()
     if hb.get("compressed") is not None:
         from .screening_compressed import wedge_corrections
         corr = wedge_corrections(hb["compressed"], z, stats=hb["stats"], role=role)
     else:
-        corr = _krylov_corrections(V_wedge, hb, z, role)
+        corr = [_correction(hb, iq, z, role, jnp.linalg.norm(V_wedge[iq]))
+                for iq in range(len(hb["fields"]))]
     face = V_wedge.sharding
     dB = jax.jit(lambda *xs: jnp.stack(xs), out_shardings=face)(*corr)
     dB, removed = hb["policy"].project_fixed_q(dB, q_full_idx)
@@ -364,71 +468,28 @@ def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
     return B_H
 
 
-def _krylov_corrections(V_wedge, hb, z, role):
-    """F^dag dY of (S4) per wedge q through the chi_H action (block-Krylov Galerkin)."""
-    tol = float(hb["tol"])
-    corr = []
-    for iq, fq in enumerate(hb["fields"]):
-        t0 = time.perf_counter()
-        sv = jnp.asarray(fq["sqrt_v"])
-        act = hb["apply_chi"]
+def bare_operand_1q(V_row, hb, iq: int, *, omega_ry: complex, q_full_idx, role: str):
+    """B_H(z) of (S4) at ONE wedge row: the host-staged route's per-q Dyson operand.
 
-        def apply_C(Y, iq=iq, sv=sv, act=act):
-            return -sv[:, None] * act(iq, z, sv[:, None] * Y)
-
-        F = fq["F"]
-        # Range compression: F = Q S Vh (thin SVD).  The solve is linear in
-        # its right-hand side, so dY = Y_Q (S Vh) with (I + C) Y_Q = -C Q, and
-        # F^dag dY = (S Vh)^dag Q^dag Y_Q (S Vh): r = rank(F) <= min(D, m)
-        # field applications per pass instead of m (m = N_mu exceeds the
-        # sphere size D on small cells).  Directions below _RANGE_RTOL * s_max
-        # are dropped (their weight in F^dag dY is below that, relatively).
-        Q, SVh = _range_basis(F)
-        Y, CQ, st = galerkin_correction(apply_C, Q, tol=tol,
-                                        max_blocks=int(hb["outer_max_iter"]),
-                                        label=f"W[{role}] q {iq}")
-        # Handoff section 9: the TRUE residual R = -Y - C_H (Q + Y), with a
-        # fresh application on _RESIDUAL_COLUMNS evenly spaced columns (a full
-        # pass would cost r more field applications).  It certifies the
-        # closure through the same bound as the solve: entry errors of
-        # Q^dag Y <= ||R_i|| ||R_j||.
-        cols = np.unique(np.linspace(0, int(Q.shape[1]) - 1,
-                                     min(int(Q.shape[1]), _RESIDUAL_COLUMNS)).astype(int))
-        R = -Y[:, cols] - CQ[:, cols] - apply_C(Y[:, cols])
-        st["applies"] += int(cols.size)
-        rn = np.asarray(jnp.linalg.norm(R, axis=0))
-        cq_scale = float(jnp.max(jnp.linalg.norm(CQ, axis=0)))
-        r_rel = float(rn.max(initial=0.0)) / max(cq_scale, 1e-300)
-        true_bound = float(rn.max(initial=0.0)) ** 2 / max(cq_scale, 1e-300)
-        if true_bound > 10.0 * tol:
-            raise ValueError(
-                f"GATE high_band_true_residual: W[{role}] q {iq}: re-applied residual "
-                f"of (I + C_H) dY = -C_H F gives closure bound {true_bound:.3e} (column "
-                f"residual {r_rel:.3e}, {cols.size} columns); want <= 10 x "
-                f"high_band_tol = {10 * tol:.1e}; why: the action is not the one "
-                "the Galerkin space was built with (inner accuracy); fix: tighten "
-                "high_band_tol or report the deck")
-        X = jnp.conj(SVh).T @ ((jnp.conj(Q).T @ Y) @ SVh)
-        X = 0.5 * (X + jnp.conj(X).T)
-        corr.append(X)
-        dt = time.perf_counter() - t0
-        hb["stats"].append(dict(role=role, iq=iq, z=z, iterations=st["iterations"],
-                                rank=int(Q.shape[1]), krylov_dim=st["dims"],
-                                applies=st["applies"], residual_columns=int(cols.size),
-                                max_rel_res=st["max_rel_res"], true_rel_res=r_rel,
-                                form_bound=true_bound,
-                                rel_correction=float(
-                                    jnp.linalg.norm(X) / jnp.maximum(
-                                        jnp.linalg.norm(V_wedge[iq]), 1e-300)),
-                                seconds=dt))
-        log.info(f"  [high-band] W[{role}] q {iq} (D={F.shape[0]}, m={F.shape[1]}, "
-                 f"rank {Q.shape[1]}): Galerkin {st['iterations']} block(s), Krylov dim "
-                 f"{st['dims']}, {hb['stats'][-1]['applies']} field applies, true "
-                 f"|R|/|C Q| = {r_rel:.2e} ({cols.size} cols), closure bound "
-                 f"{true_bound:.1e}, "
-                 f"|F^dag dY|/|V| = {hb['stats'][-1]['rel_correction']:.3e}, "
-                 f"{dt:.2f} s")
-    return corr
+    ``V_row``: (1, mu_pad, mu_pad) bare V of wedge row ``iq`` (device, the
+    Tier-2 1-q layout); ``q_full_idx``: the full ``sym.q_irr_full_idx`` (row
+    ``iq`` is used).  Same correction and fixed-q projection as
+    :func:`bare_operand` applied row by row (the projection is row-separable),
+    so the operand equals the resident one's row ``iq``.
+    """
+    z = _check_role(omega_ry)
+    _gate_v_row(hb, iq, V_row)
+    if hb.get("compressed") is not None:
+        raise ValueError(
+            "GATE high_band_host_staged_compressed: screening_high_band = compressed "
+            "builds every wedge q in one pass and has no per-q host-staged operand yet; "
+            "fix: screening_host_staging = resident, or use the sternheimer backend")
+    X = _correction(hb, iq, z, role, jnp.linalg.norm(V_row[0]))
+    face = V_row.sharding
+    dB = jax.jit(lambda x: x[None], out_shardings=face)(X)
+    q_idx = np.asarray(q_full_idx)[iq:iq + 1]
+    dB, _ = hb["policy"].project_fixed_q(dB, q_idx)
+    return jax.jit(lambda v, d: v + d, out_shardings=face)(V_row, dB)
 
 
 #: screening_high_band value -> gw.high_band_response backend.
@@ -481,7 +542,7 @@ def _chi_high_provider(wfn, meta, config, fields, *, context_only: bool = False,
         tol=float(config.screening.high_band_tol),
         maxiter=int(config.screening.high_band_inner_max_iter),
         field_block=int(config.screening.high_band_field_block) or None,
-        max_degree=int(config.screening.high_band_max_degree))
+        max_degree=int(config.screening.high_band_max_degree), mesh=mesh)
 
 
 def _high_band_context(hbr, wfn, meta, config, fields, mesh=None):
@@ -510,7 +571,7 @@ def _high_band_context(hbr, wfn, meta, config, fields, mesh=None):
 
 
 def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_block,
-                          max_degree: int = 5000):
+                          max_degree: int = 5000, mesh=None):
     """``apply(iq, z, phi)`` on the zeta spheres from a ``gw.high_band_response`` context.
 
     The context's density sphere at wedge q ``iq`` (Miller rows
@@ -525,7 +586,16 @@ def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_bloc
     residual uses the same action and could not see it; the Chebyshev
     backend is planned once per (q, z) with ``degree_limit = max_degree``
     and refuses above it (``GATE high_band_max_degree``).
+
+    ``mesh`` (the run's device mesh): with more than one device the action runs
+    on K's multi-device kernels (``apply_chi_high(mesh=)``: target-k rows
+    sharded over every device, one psum of the density per field block), so a
+    multi-process run applies chi_H once over all ranks instead of handing a
+    process-spanning field block to a single-device executable; the fields
+    and the result are replicated, as the Galerkin glue holds them.  One
+    device: the single-device kernel, unchanged.
     """
+    multi = mesh is not None and int(mesh.devices.size) > 1
     rows = []
     for iq, f in enumerate(fields):
         k_g = np.asarray(ctx["arr"]["rho_G"][iq]).T[:int(ctx["ngk_q"][iq])]
@@ -555,7 +625,7 @@ def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_bloc
         full = jnp.zeros((D_ctx, phi.shape[1]), jnp.complex128).at[rows[iq]].set(phi)
         rho, info = hbr.apply_chi_high(ctx, iq, z, full, backend=backend, tol=tol,
                                        maxiter=maxiter, field_block=field_block,
-                                       return_info=True)
+                                       return_info=True, **({"mesh": mesh} if multi else {}))
         _refuse_unconverged(info, iq=iq, z=z, tol=tol, maxiter=maxiter)
         return rho[rows[iq]]
     return apply
@@ -579,11 +649,16 @@ def _refuse_unconverged(info, *, iq, z, tol, maxiter):
             "fix: raise high_band_inner_max_iter or loosen high_band_tol")
 
 
-def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None):
+def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None,
+            host_staged: bool = False):
     """Shared state of both GN roles: wedge, fields, chi_H action, knobs.
 
-    Called once per screening by :func:`gw.screening.compute_screening`;
-    ``wfn`` is the run's WFN reader (the retained bands of the context).
+    Called once per screening by :func:`gw.screening.compute_screening`
+    (resident) or :func:`gw.screening.compute_screening_model` before the
+    host-staged route (``host_staged=True``: V may be host-spilled; the
+    operand is then built one q at a time by :func:`bare_operand_1q` and the
+    V identity gate runs per row); ``wfn`` is the run's WFN reader (the
+    retained bands of the context).
     """
     from symmetry_maps import QirrOperator
     from .v_q_g_flat import q_wedge
@@ -592,11 +667,17 @@ def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None
                     context="W[high-band] q wedge")
     v_op = QirrOperator.of(V_q)
     v_spill = collectives.is_host_spill(v_op.values)
-    refuse_runtime(sym=sym, use_ibz_w=wedge is not None, v_is_spill=v_spill)
-    V_wedge = v_op.restrict(QirrOperator(values=None, **wedge[0])).values
+    refuse_runtime(sym=sym, use_ibz_w=wedge is not None,
+                   v_is_spill=(v_spill and not host_staged))
     t0 = time.perf_counter()
-    fields = high_band_fields(V_wedge, config=config, meta=meta, sym=sym,
-                              wedge=wedge, mesh_xy=mesh_xy)
+    if host_staged:
+        V_wedge = None
+        fields = high_band_fields(None, config=config, meta=meta, sym=sym, wedge=wedge,
+                                  mesh_xy=mesh_xy, mu_pad=int(v_op.values.shape[-1]))
+    else:
+        V_wedge = v_op.restrict(QirrOperator(values=None, **wedge[0])).values
+        fields = high_band_fields(V_wedge, config=config, meta=meta, sym=sym,
+                                  wedge=wedge, mesh_xy=mesh_xy)
     log.info(f"  [high-band] fields F = v^1/2 Z on {len(fields)} wedge q "
              f"(D = {min(f['F'].shape[0] for f in fields)}..."
              f"{max(f['F'].shape[0] for f in fields)}, m = {fields[0]['F'].shape[1]}) "
@@ -612,11 +693,12 @@ def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None
             ctx, fields, config, mesh=mesh_xy, orbit=box_point_orbits(sym, ctx["grid"]))
         apply_chi = None
     else:
-        apply_chi = _chi_high_provider(wfn, meta, config, fields)
+        apply_chi = _chi_high_provider(wfn, meta, config, fields, mesh=mesh_xy)
     log.info(f"  [high-band] chi_H context in {time.perf_counter() - t0:.2f} s")
     scr = config.screening
     return dict(
         fields=fields, policy=wedge[1], apply_chi=apply_chi, compressed=compressed,
         tol=float(scr.high_band_tol),
         outer_max_iter=int(scr.high_band_outer_max_iter),
-        stats=[])
+        stats=[], mesh_xy=mesh_xy, q_full_idx=np.asarray(sym.q_irr_full_idx),
+        v_gated_all=not host_staged)

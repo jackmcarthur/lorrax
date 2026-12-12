@@ -1924,6 +1924,13 @@ _DEFAULTS = {
     # span(zeta)), and evaluates Sigma_c with the tangential executor.  GN,
     # time-reversal-symmetric decks only (compute_mode = gn_ppm).
     "ppm_fit": "elementwise",
+    # ppm_fit = modes only: weakly screened directions, sigma = eig(1 - eps^-1) in the
+    # Coulomb frame below ppm_mode_sigma_phys x sigma_max (or below 100x the samples'
+    # measured error), are not fitted: their two-sample poles are noise-set.  They are
+    # served by ppm_mode_weak: 'static' (static limit, as ppm_invalid_mode = static_limit)
+    # or 'pole' (one pole per q at the weighted mean Omega of the fitted modes).
+    "ppm_mode_sigma_phys": 1.0e-5,
+    "ppm_mode_weak": "static",
     # Band-convergence extrapolation of Sigma_c (gw.band_extrapolation).
     # ON by default since 2026-08-16 (owner ruling).  ON evaluates the
     # Sigma_c band sum at THREE band counts in one pass.  The default
@@ -2041,6 +2048,11 @@ _DEFAULTS = {
     # +/-0.5 eV central-difference Z, the C(omega) eqp receipt, the grid
     # sweep checkpoint and the DFT-basis Sigma_c(E_DFT) of an SC run.
     "sigma_omega_grid_debug": False,
+    # Screening route override (debug / parity testing): ``auto`` lets the
+    # memory planner choose resident vs host-staged
+    # (gw.screening.screening_host_staging_plan_for_run); ``force`` takes the
+    # host-staged 1-q route on any device, ``resident`` the resident route.
+    "screening_host_staging": "auto",
     # QP wavefunction file dump.  Default True: end-of-run write of
     # ``WFN_qp.h5`` (BGW format, ψ rotated by the final U, energies
     # replaced by E_QP).  Fires for both one-shot and SC; set False to
@@ -2200,6 +2212,7 @@ _NORMALIZE_STR = {
     "linalg",
     "ppm_invalid_mode",
     "ppm_fit",
+    "ppm_mode_weak",
     "ppm_model",
     # ``restart_q_storage`` normalises here and is VALIDATED at parse time.
     "restart_q_storage",
@@ -3036,7 +3049,14 @@ def _input_response(
             if params["ppm_head_omega_h_ry"] is not None else None),
         invalid_mode=str(params["ppm_invalid_mode"] or "static_limit").strip().lower(),
         fit=str(params["ppm_fit"]).strip().lower(),
+        mode_sigma_phys=float(params["ppm_mode_sigma_phys"]),
+        mode_weak=str(params["ppm_mode_weak"]).strip().lower(),
     )
+    named_ppm = set(_named_keys or ())
+    if ppm.fit != "modes" and ({"ppm_mode_sigma_phys", "ppm_mode_weak"} & set(named_ppm)):
+        raise ValueError(
+            "GATE ppm_fit_applicability: ppm_mode_sigma_phys / ppm_mode_weak got ppm_fit = "
+            f"{ppm.fit!r}; want ppm_fit = modes; why: they configure the mode fit only")
     if (ppm.fit == "modes"
             and str(params.get("compute_mode") or "auto").strip().lower() != "gn_ppm"):
         raise ValueError(
@@ -3217,6 +3237,7 @@ def _input_storage(
         sigma_freq_debug_file=str(params["sigma_freq_debug_file"]),
         sigma_lorentz_debug_output=bool(params["sigma_lorentz_debug_output"]),
         sigma_omega_grid_debug=bool(params["sigma_omega_grid_debug"]),
+        screening_host_staging=_screening_host_staging(params["screening_host_staging"]),
         write_wfn_h5=bool(params["write_wfn_h5"]),
         write_w=bool(params["write_w"]),
         diagnostics=diag,
@@ -4901,10 +4922,16 @@ class PPMConfig:
     head_omega_h_ry: float | None # override Ω_h directly (BGW comparisons)
     invalid_mode: str             # "zero" | "2ry" | "static_limit" | "infinity"(alias)
     fit: str = "elementwise"      # "elementwise" | "modes" (gw.ppm_modes)
+    mode_sigma_phys: float = 1.0e-5   # modes: relative sigma floor of the fitted subspace
+    mode_weak: str = "static"         # modes: "static" | "pole" for the unfitted subspace
 
     def __post_init__(self):
         if self.fit not in ("elementwise", "modes"):
             raise ValueError(f"ppm_fit: unknown value {self.fit!r}; want elementwise | modes")
+        if self.mode_weak not in ("static", "pole"):
+            raise ValueError(f"ppm_mode_weak: unknown value {self.mode_weak!r}; want static | pole")
+        if not (0.0 <= float(self.mode_sigma_phys) < 1.0):
+            raise ValueError(f"ppm_mode_sigma_phys: got {self.mode_sigma_phys!r}; want [0, 1)")
         # Validate scalar knobs once, at the parse site (values are already
         # normalized in ``from_input_file``).  Capability gating for
         # invalid_mode ('imaginary' → NotImplementedError, needs a
@@ -5145,6 +5172,14 @@ class BackendConfig:
         return f"backend: linalg={self.linalg} ({self.linalg_provenance})"
 
 
+def _screening_host_staging(value) -> str:
+    v = str(value).strip().lower()
+    if v not in ("auto", "force", "resident"):
+        raise ValueError(f"screening_host_staging: unknown value {value!r}; want "
+                         "auto | force | resident")
+    return v
+
+
 @dataclass(frozen=True)
 class DebugConfig:
     """Debug-only flags + auxiliary output filenames."""
@@ -5159,6 +5194,14 @@ class DebugConfig:
     write_w: bool
     #: Unified diagnostics level (``off | trace | strict``), mapped from env / ``verbose``.
     diagnostics: str = "off"
+    #: Screening route override (``auto | force | resident``; deck key
+    #: ``screening_host_staging``): the planner's ``_force_host_staged``.
+    screening_host_staging: str = "auto"
+
+    @property
+    def force_host_staged(self):
+        """``_force_host_staged`` for :func:`gw.screening.screening_host_staging_plan_for_run`."""
+        return {"auto": None, "force": True, "resident": False}[self.screening_host_staging]
 
 
 @dataclass(frozen=True)

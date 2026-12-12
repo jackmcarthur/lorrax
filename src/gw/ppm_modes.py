@@ -46,7 +46,19 @@ census, never silently):
   the pole is capped at ``Omega_cap = w_p sqrt((1 - delta)/delta)``; the
   static value ``-u u^dag`` is kept exactly.
 * ``Omega < MODE_SOFT_OMEGA_RY`` (including violations ``lambda < 0``) is a
-  soft mode with residue ``Omega/2 u u^dag`` below the floor: dropped.
+  soft mode with residue ``Omega/2 u u^dag`` below the floor: dropped from the poles.
+* the cut is data driven: ``MODE_NOISE_FACTOR`` (100) times the samples' measured
+  error in the Coulomb frame (spectral norm of their non-invariant part ``(I - P) S``,
+  their Loewner violation, the eigensolver resolution ``n eps max sigma``).
+* Everything of ``A`` the poles do not carry (the cut subspace, dropped modes) is the
+  static remainder, served in the static limit like an invalid elementwise pole
+  (``ppm_invalid_mode = static_limit``):
+
+    W_c(z) ~= sum_j b_j b_j^dag / (z^2 - Omega_j^2) + W_c^cut(0),
+    W_c^cut(0) = W_c(0) + sum_j u_j u_j^dag,                                 (M4)
+
+  so the model reproduces W_c(0) exactly on the whole block and W_c(i w_p) on the
+  resolved subspace.
 """
 from __future__ import annotations
 
@@ -76,6 +88,14 @@ MODE_SIGMA_THR = 1.0e-12
 #: with sigma at that floor has a lambda set by noise (delta lambda ~ eps / sigma); keeping
 #: sigma > 100 eps bounds it by 1e-2 (oracle §9.4: a PW-like span needs this, ζ spans do not).
 MODE_NOISE_FACTOR = 100.0
+#: Physical floor of the cut (relative to the largest sigma): weakly screened directions
+#: below it are not fitted (their two-sample poles are noise-set, at low Omega inside the
+#: QP window); they are served by ``MODE_WEAK`` (config ``ppm_mode_sigma_phys``).
+MODE_SIGMA_PHYS = 1.0e-5   # sweep 2026-12-11: smallest value stable vs the next (Si2 1072: 0.00 meV)
+#: Treatment of the unfitted subspace: "static" (static limit, the elementwise route's
+#: ppm_invalid_mode = static_limit) or "pole" (one non-fitted pole per q at the
+#: V^-1-weighted mean Omega of the resolved modes; config ``ppm_mode_weak``).
+MODE_WEAK = "static"
 #: ``1 - lambda`` below which a mode is static-like and its pole is capped.
 MODE_STATIC_DELTA = 1.0e-4
 #: Pole frequency (Ry) below which a mode is soft and dropped.
@@ -105,6 +125,11 @@ class GNModeFit:
     full_rows: np.ndarray
     omega_p: float
     census: dict
+    #: (nq, n_mu_pad, n_mu_pad) Ry: the static remainder W_c^cut(0) = W_c(0) - (modes at z = 0),
+    #: Eq. (M4), served in the static limit (ppm_invalid_mode = static_limit machinery).
+    wc0_cut: np.ndarray | None = None
+    #: The wedge (QirrOperator tables, no values) the rows live on; None = full zone.
+    q_wedge: object = None
     # PPMOutputs reads these two off the pole model of a GN run.
     probe_hermiticity_residual: float | None = None
     odd_even_residue_ratio: float | None = None
@@ -149,10 +174,14 @@ def _pencil_metric_fn(n):
     """The covariant (M1)-(M2) kernel: the range of ``A`` cut on ``A w = sigma V w``."""
     from distrib_la import eigh_local
 
-    def run(A, B, V, v_rcond, s_thr, noise_factor):
+    def run(A, B, V, DA, DB, v_rcond, s_thr, noise_factor, sigma_phys):
         A = 0.5 * (A + jnp.conj(A.T))
         B = 0.5 * (B + jnp.conj(B.T))
         V = 0.5 * (V + jnp.conj(V.T))
+
+        def spec(X):                                     # spectral norm of a Hermitian X
+            ev = eigh_local(0.5 * (X + jnp.conj(X.T)))[0]
+            return jnp.maximum(jnp.abs(ev[0]), jnp.abs(ev[-1]))
         nu, P = eigh_local(V)
         kv = nu > v_rcond * jnp.max(nu)
         Vm = P * jnp.where(kv, 1.0 / jnp.sqrt(jnp.where(kv, nu, 1.0)), 0.0)[None, :]
@@ -160,12 +189,16 @@ def _pencil_metric_fn(n):
         S_raw = 0.5 * (S_raw + jnp.conj(S_raw.T))
         S_b = jnp.conj(Vm.T) @ B @ Vm                                         # V-frame B
         S_b = 0.5 * (S_b + jnp.conj(S_b.T))
-        # The samples' noise floor: their Loewner-chain violation (V-null rows are 0 here).
-        noise = jnp.maximum(0.0, -jnp.minimum(eigh_local(S_raw - S_b)[0][0],
-                                              eigh_local(S_b)[0][0]))
+        # The samples' measured error in the Coulomb frame (V-null rows are 0 here):
+        # their Loewner-chain violation and their non-invariant part (I - P) S.
+        loewner = jnp.maximum(0.0, -jnp.minimum(eigh_local(S_raw - S_b)[0][0],
+                                                eigh_local(S_b)[0][0]))
+        asym = jnp.maximum(spec(jnp.conj(Vm.T) @ DA @ Vm), spec(jnp.conj(Vm.T) @ DB @ Vm))
         S = S_raw + jnp.diag(jnp.where(kv, 0.0, _CUT_SENTINEL))
         sig, Q = eigh_local(S)
-        thr = jnp.maximum(s_thr, noise_factor * noise)
+        eig_floor = n_dim * jnp.finfo(jnp.float64).eps * jnp.max(sig)   # eigensolver resolution
+        noise = jnp.maximum(jnp.maximum(loewner, asym), eig_floor)
+        thr = jnp.maximum(jnp.maximum(s_thr, noise_factor * noise), sigma_phys * jnp.max(sig))
         keep = sig > thr
         Y = (Vm @ Q) * jnp.where(keep, 1.0 / jnp.sqrt(jnp.where(keep, sig, 1.0)), 0.0)[None, :]
         C = jnp.conj(Y.T) @ B @ Y                                             # Y^dag A Y = 1
@@ -174,8 +207,9 @@ def _pencil_metric_fn(n):
         u = A @ (Y @ U)                                                       # u = A x, x = Y U
         retained = lam > 0.5 * _CUT_SENTINEL
         trace_a = jnp.sum(jnp.maximum(jnp.real(jnp.diagonal(A)), 0.0))
-        return lam, u, retained, trace_a, jnp.sum(~keep), (noise, thr)
-    del n
+        wv = jnp.sum(jnp.abs(jnp.conj(Vm.T) @ u) ** 2, axis=0)              # u^dag V^-1 u (covariant)
+        return lam, u, retained, trace_a, jnp.sum(~keep), (loewner, asym, eig_floor, thr, wv)
+    n_dim = float(n)
     return jax.jit(run)
 
 
@@ -184,8 +218,9 @@ _METRIC_FNS: dict = {}
 
 
 def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
-                 v_rcond: float = MODE_V_RCOND, sigma_thr: float = MODE_SIGMA_THR,
-                 noise_factor: float | None = None, extra=None):
+                 v_rcond: float = MODE_V_RCOND, sigma_thr: float | None = None,
+                 noise_factor: float | None = None, sigma_phys: float | None = None,
+                 DA=None, DB=None, extra=None):
     """Eqs. (M1)-(M2) on one q's active block.
 
     Parameters
@@ -195,9 +230,16 @@ def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
     V : (n, n) complex, Ry, optional — the bare Coulomb matrix on the same block:
         selects the covariant range cut (``sigma > sigma_thr`` on ``A w = sigma V w``,
         on the range of V above ``v_rcond``).  None: the equilibrated cut ``rcond``.
-    noise_factor : with V, the sigma cut is ``max(sigma_thr, noise_factor * noise)``,
-        ``noise`` the samples' Loewner violation in the Coulomb frame (:data:`MODE_NOISE_FACTOR`).
-    extra : optional dict, receives ``noise`` and the applied ``sigma_cut`` (metric path).
+    noise_factor : with V, the sigma cut is ``max(sigma_thr, noise_factor * noise)``
+        (:data:`MODE_NOISE_FACTOR`), ``noise`` the largest of the samples' measured errors in
+        the Coulomb frame: their Loewner violation, the spectral norm of their
+        non-invariant parts ``DA``, ``DB`` (``(I - P) A``, ``(I - P) B``; zero if not given)
+        and the eigensolver resolution ``n eps max(sigma)``.
+    sigma_phys : with V, the physical floor of the cut, ``sigma_phys * max(sigma)``
+        (:data:`MODE_SIGMA_PHYS`): weakly screened directions below it are not fitted.
+    DA, DB : (n, n), optional — the samples' non-invariant parts on the same block.
+    extra : optional dict, receives ``loewner``, ``asym``, ``eig_floor`` and the applied
+        ``sigma_cut`` (metric path).
 
     Returns
     -------
@@ -211,6 +253,8 @@ def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
     """
     n = int(np.shape(A)[0])
     noise_factor = MODE_NOISE_FACTOR if noise_factor is None else noise_factor
+    sigma_thr = MODE_SIGMA_THR if sigma_thr is None else sigma_thr
+    sigma_phys = MODE_SIGMA_PHYS if sigma_phys is None else sigma_phys
     if V is None:
         fn = _PENCIL_FNS.get(n)
         if fn is None:
@@ -222,12 +266,17 @@ def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
         if fn is None:
             fn = _METRIC_FNS[n] = _pencil_metric_fn(n)
         out = fn(jnp.asarray(A, jnp.complex128), jnp.asarray(B, jnp.complex128),
-                 jnp.asarray(V, jnp.complex128), jnp.asarray(float(v_rcond), jnp.float64),
+                 jnp.asarray(V, jnp.complex128),
+                 jnp.asarray(0.0 if DA is None else DA, jnp.complex128) * jnp.ones((n, n)),
+                 jnp.asarray(0.0 if DB is None else DB, jnp.complex128) * jnp.ones((n, n)),
+                 jnp.asarray(float(v_rcond), jnp.float64),
                  jnp.asarray(float(sigma_thr), jnp.float64),
-                 jnp.asarray(float(noise_factor), jnp.float64))
+                 jnp.asarray(float(noise_factor), jnp.float64),
+                 jnp.asarray(float(sigma_phys), jnp.float64))
     lam, u, retained, trace_a, n_cut, info = jax.device_get(out)
     if extra is not None and V is not None:
-        extra["noise"], extra["sigma_cut"] = float(info[0]), float(info[1])
+        extra.update(loewner=float(info[0]), asym=float(info[1]), eig_floor=float(info[2]),
+                     sigma_cut=float(info[3]), weight_v=np.asarray(info[4], np.float64))
     return (np.asarray(lam, np.float64), np.asarray(u, np.complex128),
             np.asarray(retained, bool), float(trace_a), int(n_cut))
 
@@ -257,6 +306,13 @@ def mode_poles(lam, omega_p: float, *, static_delta: float = MODE_STATIC_DELTA,
     return omega, keep, dict(neg=neg, soft=soft, over=over, static=static, ok=ok)
 
 
+def _remainder_eigh(R):
+    """Eigenpairs of the Hermitian static remainder through the eigensolver owner."""
+    from distrib_la import eigh_local
+    ev, Q = jax.device_get(eigh_local(jnp.asarray(R, jnp.complex128)))
+    return np.asarray(ev, np.float64), np.asarray(Q, np.complex128)
+
+
 def _host_row(x, iq):
     """Row ``iq`` of a (nq, n, n) operand on every process's host."""
     if isinstance(x, np.ndarray):
@@ -276,15 +332,18 @@ def _agree_across_processes(arr):
 
 
 def little_group_projector(meta, sym, mesh_xy, full_rows):
-    """The tangential Sigma consumer's parent projection as a callable on wedge fields.
+    """The tangential Sigma consumer's parent projection, one q row at a time.
 
     ``gw.mpa.sigma._tangential_panel_realizer`` (little-group Reynolds average over every
     authorized stabilizer of each parent q, fused with the fixed-q TRS average
     ``(W + W^T)/2`` on self-negative q), built from the same tables and header fields the
-    mode store gets (:func:`resident_mode_model`).  Returns ``project(F) -> P F`` for
-    ``F`` (nq, n_packed, n_packed) at ``P(None, 'x', 'y')`` in the packed order, or
+    mode store gets (:func:`resident_mode_model`).  The average is per parent q, so it is
+    row separable: returns ``project(iq, F_row) -> P F_row`` for one (n_packed, n_packed)
+    host row of wedge row ``iq`` in the packed order (one realizer per row, cached), or
     ``None`` when ``full_rows`` are not the run's raw parents (the store refuses those).
     """
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local, gather_to_host
     from file_io.tangential_store import _IDENTITY_KEYS, _metadata
     from .mpa.sigma import _tangential_panel_realizer
     from .tangential_screening import _tangential_tables
@@ -298,41 +357,27 @@ def little_group_projector(meta, sym, mesh_xy, full_rows):
         return None
     header = _metadata(meta, tables, dict(operator_realization="little-group-reynolds-v1"),
                        {key: "gn-modes-projector" for key in _IDENTITY_KEYS}, ordered=False)
-    realize = _tangential_panel_realizer(meta, header, (0, int(rows.size)),
-                                         mesh_xy=basis.mesh_xy)
+    sharding = NamedSharding(basis.mesh_xy, P(None, "x", "y"))
+    realizers = {}
 
-    def project(field):
-        return realize(field, jnp.swapaxes(field, -1, -2))[0]
+    def project(iq, field_row):
+        iq = int(iq)
+        if iq not in realizers:
+            realizers[iq] = _tangential_panel_realizer(meta, header, (iq, iq + 1),
+                                                       mesh_xy=basis.mesh_xy)
+        f = device_put_process_local(np.ascontiguousarray(np.asarray(field_row)[None]), sharding)
+        out = realizers[iq](f, jnp.swapaxes(f, -1, -2))[0]
+        return gather_to_host(out)[0]
     return project
 
 
-def _project_samples(project, Wc0_q, Wci_q, V_q, metric_q):
-    """``P(W^c(0))``, ``P(W^c(i w_p))``, ``P(metric)`` on the devices and the inputs'
-    asymmetry (max over q of ``|P F - F|_F / |F|_F``) of each.  With ``V_q`` the first two
-    are full W and ``W^c = W - V`` is formed here; the metric is then ``V``."""
-    def rel(Pf, f):
-        num = jnp.linalg.norm(Pf - f, axis=(1, 2))
-        den = jnp.maximum(jnp.linalg.norm(f, axis=(1, 2)), 1e-300)
-        return float(jax.device_get(jnp.max(num / den)))
-
-    metric = V_q if V_q is not None else metric_q
-    fields = [Wc0_q, Wci_q] if V_q is None else [Wc0_q - V_q, Wci_q - V_q]
-    out, asym = [], {}
-    for name, f in zip(("wc0", "wcp"), fields):
-        Pf = project(f)
-        asym[name] = rel(Pf, f)
-        out.append(Pf)
-    Pm = None
-    if metric is not None:
-        Pm = project(metric)
-        asym["v"] = rel(Pm, metric)
-    else:
-        asym["v"] = float("nan")
-    return out[0], out[1], Pm, asym
+def _rel_change(pf, f):
+    """``|P F - F|_F / |F|_F`` of one host row."""
+    return float(np.linalg.norm(pf - f) / max(np.linalg.norm(f), 1e-300))
 
 
 def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, active_mask=None,
-                 n_mu_logical=None, project=None,
+                 n_mu_logical=None, project=None, q_wedge=None, sigma_phys=None, weak=None,
                  full_rows=None, q_star=None, rcond: float = MODE_RCOND,
                  static_delta: float = MODE_STATIC_DELTA,
                  soft_omega_ry: float = MODE_SOFT_OMEGA_RY, print_fn=None) -> GNModeFit:
@@ -354,12 +399,14 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
     omega_p : the probe's imaginary frequency, Ry.
     active_mask : (n_mu_pad,) bool, the logical centroid slots of the packed
         carrier (default: the prefix ``n_mu_logical``).
-    project : optional callable on (nq, m, m) wedge fields, the Sigma consumer's own parent
-        projection (:func:`little_group_projector`).  Given, the fit runs on the projected
-        samples ``P(W^c(0))``, ``P(W^c(i omega_p))`` with metric ``P(V)`` (all formed on
-        the devices), so the fitted model is little-group / fixed-q invariant and the
-        consumer's projection of it is the identity; the samples' own asymmetry
-        ``|P F - F|_F / |F|_F`` (max over q) is recorded in ``census['input_asymmetry']``.
+    project : optional ``project(iq, F_row) -> P F_row`` on one (n_pad, n_pad) host row, the
+        Sigma consumer's own parent projection (:func:`little_group_projector`; a per-q
+        little-group Reynolds average, so row separable).  Given, the fit runs on the
+        projected samples ``P(W^c(0))``, ``P(W^c(i omega_p))`` with metric ``P(V)``, so the
+        fitted model is little-group / fixed-q invariant and the consumer's projection of
+        it is the identity; the samples' asymmetry ``|P F - F|_F / |F|_F`` (max over q)
+        is recorded in ``census['input_asymmetry']`` and their non-invariant parts set the
+        error-based cut (:func:`pencil_modes`).
         To first order in that asymmetry this is the model the consumer evaluates anyway
         (the fit is covariant, so ``f(P A, P B) = P f(A, B) + O(asym^2)``).
     full_rows : (nq,) the full-zone q index of each row (carried to the store).
@@ -373,97 +420,206 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
     extreme raw lambdas and the kept Omega range.
     """
     nq, n_pad = int(Wc0_q.shape[0]), int(Wc0_q.shape[1])
-    input_asymmetry = None
-    if project is not None:
-        Wc0_q, Wci_q, metric_q, input_asymmetry = _project_samples(
-            project, Wc0_q, Wci_q, V_q, metric_q)
-        V_q = None
-    if active_mask is None:
-        n_log = n_pad if n_mu_logical is None else int(n_mu_logical)
-        active_mask = np.arange(n_pad) < n_log
-    act = np.flatnonzero(np.asarray(active_mask, bool))
-    stars = np.ones(nq) if q_star is None else np.asarray(q_star, np.float64)
-    rows = np.arange(nq) if full_rows is None else np.asarray(full_rows, np.int64)
-    omegas, us, lams = [], [], []
-    tallies = {k: 0.0 for k in ("modes", "cut", "neg", "soft", "over", "static", "ok")}
-    weights = {k: 0.0 for k in ("cut", "neg", "soft", "over", "static", "ok")}
-    trace_total, lam_min, lam_max, per_q = 0.0, np.inf, -np.inf, []
+    acc = GNModeFitAccumulator(
+        nq, n_pad, omega_p, active_mask=active_mask, n_mu_logical=n_mu_logical,
+        full_rows=full_rows, q_star=q_star, rcond=rcond, static_delta=static_delta,
+        soft_omega_ry=soft_omega_ry, project=project, q_wedge=q_wedge,
+        sigma_phys=sigma_phys, weak=weak,
+        range_cut=("metric" if (V_q is not None or metric_q is not None) else "equilibrated"))
     for iq in range(nq):
-        v = 0.0 if V_q is None else np.asarray(_host_row(V_q, iq))[np.ix_(act, act)]
-        A = v - np.asarray(_host_row(Wc0_q, iq))[np.ix_(act, act)]
-        B = v - np.asarray(_host_row(Wci_q, iq))[np.ix_(act, act)]
-        metric = None
-        if V_q is not None or metric_q is not None:
-            metric = v if metric_q is None else np.asarray(_host_row(metric_q, iq))[np.ix_(act, act)]
+        acc.add_row(iq, _host_row(Wc0_q, iq), _host_row(Wci_q, iq),
+                    V_row=None if V_q is None else _host_row(V_q, iq),
+                    metric_row=None if metric_q is None else _host_row(metric_q, iq))
+    return acc.finish(print_fn=print_fn)
+
+
+class GNModeFitAccumulator:
+    """:func:`fit_gn_modes` one q row at a time (the host-staged fused fit's form).
+
+    Rows may arrive in any order, each exactly once; :meth:`finish` assembles
+    the same :class:`GNModeFit` (bit for bit) as :func:`fit_gn_modes` on the
+    stacked rows.  ``range_cut``: ``"metric"`` when the rows carry V (or a
+    metric), ``"equilibrated"`` otherwise (census label only).  ``project``,
+    ``q_wedge``, ``sigma_phys``, ``weak``: as :func:`fit_gn_modes`; every per-row
+    step (projection, error-based and physical cut, weak treatment, static
+    remainder Eq. M4) happens in :meth:`add_row`, the census in :meth:`finish`.
+    """
+
+    def __init__(self, nq: int, n_pad: int, omega_p: float, *, active_mask=None,
+                 n_mu_logical=None, full_rows=None, q_star=None,
+                 rcond: float = MODE_RCOND, static_delta: float = MODE_STATIC_DELTA,
+                 soft_omega_ry: float = MODE_SOFT_OMEGA_RY, range_cut: str = "metric",
+                 project=None, q_wedge=None, sigma_phys=None, weak=None):
+        self.nq, self.n_pad, self.omega_p = int(nq), int(n_pad), float(omega_p)
+        if active_mask is None:
+            n_log = n_pad if n_mu_logical is None else int(n_mu_logical)
+            active_mask = np.arange(n_pad) < n_log
+        self.act = np.flatnonzero(np.asarray(active_mask, bool))
+        self.stars = np.ones(nq) if q_star is None else np.asarray(q_star, np.float64)
+        self.rows = np.arange(nq) if full_rows is None else np.asarray(full_rows, np.int64)
+        self.rcond, self.static_delta, self.soft_omega_ry = rcond, static_delta, soft_omega_ry
+        self.range_cut = range_cut
+        self.project, self.q_wedge = project, q_wedge
+        self.sigma_phys = float(MODE_SIGMA_PHYS if sigma_phys is None else sigma_phys)
+        self.weak = MODE_WEAK if weak is None else str(weak)
+        if self.weak not in ("static", "pole"):
+            raise ValueError(f"ppm_mode_weak: got {self.weak!r}; want static | pole")
+        self._row = [None] * self.nq
+
+    def add_row(self, iq: int, Wc0_row, Wci_row, *, V_row=None, metric_row=None):
+        """Fit q row ``iq`` from its (n_pad, n_pad) samples (host or device arrays).
+
+        With ``V_row`` the samples are full W and ``W^c = W - V`` is formed here."""
+        act, iq = self.act, int(iq)
+        v_full = None if V_row is None else np.asarray(V_row)
+        wc0 = np.asarray(Wc0_row) - (0.0 if v_full is None else v_full)
+        wcp = np.asarray(Wci_row) - (0.0 if v_full is None else v_full)
+        m_full = v_full if metric_row is None else np.asarray(metric_row)
+        asym = DA = DB = None
+        if self.project is not None:
+            pw0, pwp = self.project(iq, wc0), self.project(iq, wcp)
+            pm = None if m_full is None else self.project(iq, m_full)
+            asym = dict(wc0=_rel_change(pw0, wc0), wcp=_rel_change(pwp, wcp),
+                        v=np.nan if pm is None else _rel_change(pm, m_full))
+            DA = (pw0 - wc0)[np.ix_(act, act)]          # the samples' non-invariant parts
+            DB = (pwp - wcp)[np.ix_(act, act)]
+            wc0, wcp, m_full = pw0, pwp, pm
+        A = -wc0[np.ix_(act, act)]
+        B = -wcp[np.ix_(act, act)]
+        metric = None if m_full is None else m_full[np.ix_(act, act)]
         info = {}
-        lam, u, retained, trace_a, n_cut = pencil_modes(A, B, V=metric, rcond=rcond, extra=info)
+        lam, u, retained, trace_a, n_cut = pencil_modes(
+            A, B, V=metric, rcond=self.rcond, sigma_phys=self.sigma_phys, DA=DA, DB=DB,
+            extra=info)
+        del DA, DB
         lam, u = _agree_across_processes(lam), _agree_across_processes(u)
         lam_r, u_r = lam[retained], u[:, retained]
-        omega, keep, cls = mode_poles(lam_r, omega_p, static_delta=static_delta,
-                                      soft_omega_ry=soft_omega_ry)
-        w = np.sum(np.abs(u_r) ** 2, axis=0)
-        s = stars[iq]
-        trace_total += s * trace_a
-        tallies["modes"] += s * len(act)
-        tallies["cut"] += s * n_cut
-        weights["cut"] += s * max(trace_a - float(np.sum(w)), 0.0)
-        for name, m in cls.items():
-            tallies[name] += s * int(np.count_nonzero(m))
-            weights[name] += s * float(np.sum(w[m]))
-        if lam_r.size:
-            lam_min, lam_max = min(lam_min, float(lam_r.min())), max(lam_max, float(lam_r.max()))
-        order = np.argsort(omega[keep], kind="stable")
-        omegas.append(omega[keep][order])
-        us.append(u_r[:, keep][:, order])
-        lam_row = np.full(n_pad, np.nan)
-        lam_row[act[:lam_r.size]] = lam_r          # slot order is spectral, not centroid
-        lams.append(lam_row)
-        per_q.append(dict(q=int(rows[iq]), K=int(keep.sum()), n_cut=n_cut,
-                          noise=info.get("noise", np.nan), sigma_cut=info.get("sigma_cut", np.nan),
-                          neg=int(cls["neg"].sum()), over=int(cls["over"].sum()),
-                          static=int(cls["static"].sum()), soft=int(cls["soft"].sum()),
-                          lam_min=float(lam_r.min()) if lam_r.size else np.nan,
-                          lam_max=float(lam_r.max()) if lam_r.size else np.nan))
-    K = np.asarray([len(o) for o in omegas], np.int64)
-    kmax = int(K.max(initial=0))
-    omega_out = np.zeros((nq, kmax))
-    u_out = np.zeros((nq, n_pad, kmax), np.complex128)
-    for iq in range(nq):
-        omega_out[iq, :K[iq]] = omegas[iq]
-        u_out[iq][np.ix_(act, np.arange(K[iq]))] = us[iq]
-    kept_omega = np.concatenate([o for o in omegas if o.size]) if kmax else np.zeros(0)
-    census = dict(
-        counts=tallies, weight_fraction={k: v / max(trace_total, 1e-300) for k, v in weights.items()},
-        lam_min=lam_min, lam_max=lam_max,
-        omega_min_ry=float(kept_omega.min()) if kept_omega.size else np.nan,
-        omega_max_ry=float(kept_omega.max()) if kept_omega.size else np.nan,
-        range_cut=("metric" if (V_q is not None or metric_q is not None) else "equilibrated"),
-        input_asymmetry=input_asymmetry,
-        noise_max=float(np.nanmax([p["noise"] for p in per_q])) if per_q else np.nan,
-        sigma_cut_max=float(np.nanmax([p["sigma_cut"] for p in per_q])) if per_q else np.nan,
-        rcond=float(rcond), v_rcond=MODE_V_RCOND, sigma_thr=MODE_SIGMA_THR,
-        static_delta=float(static_delta), soft_omega_ry=float(soft_omega_ry),
-        per_q=per_q)
-    fit = GNModeFit(omega=omega_out, u=u_out, K=K, lam=np.asarray(lams), full_rows=rows,
-                    omega_p=float(omega_p), census=census)
-    if print_fn is not None:
-        c, wf = census["counts"], census["weight_fraction"]
-        log.info(
-            f"  GN-PPM mode fit (ppm_fit = modes): {int(c['modes'])} full-zone directions; "
-            f"kept {int(c['ok'] + c['static'])} (static-capped {int(c['static'])}, "
-            f"of which lambda>1 {int(c['over'])}); dropped soft {int(c['soft'])}, "
-            f"lambda<0 {int(c['neg'])}, cut {int(c['cut'])}; static weight fractions "
-            f"cut {wf['cut']:.2e} neg {wf['neg']:.2e} soft {wf['soft']:.2e} "
-            f"static {wf['static']:.2e} over {wf['over']:.2e}; lambda in "
-            f"[{lam_min:.6e}, {lam_max:.6e}]; Omega in [{census['omega_min_ry']:.4e}, "
-            f"{census['omega_max_ry']:.4e}] Ry; Loewner noise floor (Coulomb frame) max_q "
-            f"{census['noise_max']:.2e} -> sigma cut {census['sigma_cut_max']:.2e}")
-        if input_asymmetry is not None:
-            a = input_asymmetry
-            log.info(f"  GN-PPM mode fit on little-group/fixed-q projected samples: max_q "
-                     f"|P F - F|_F/|F|_F = {a['wc0']:.3e} (W_c(0)), {a['wcp']:.3e} (W_c(i w_p)), "
-                     f"{a['v']:.3e} (V)")
-    return fit
+        omega, keep, cls = mode_poles(lam_r, self.omega_p, static_delta=self.static_delta,
+                                      soft_omega_ry=self.soft_omega_ry)
+        om_k, u_k = omega[keep], u_r[:, keep]
+        n_weak, om_w = 0, np.nan
+        # Eq. (M4): the static remainder.  Everything of A the dynamic modes do not carry
+        # (the cut subspace, dropped soft / lambda<0 modes) enters Sigma in the static limit,
+        # so the model reproduces W_c(0) exactly on the whole block.
+        R = A - u_k @ u_k.conj().T
+        R = 0.5 * (R + R.conj().T)
+        if self.weak == "pole" and om_k.size:
+            # (b): one non-fitted pole for the unfitted subspace at the V^-1-weighted mean
+            # Omega of the resolved modes (the elementwise fit's fallback_omega analogue);
+            # its residues are the remainder's positive spectrum, the rest stays static.
+            wv = info.get("weight_v")
+            wv = (np.ones(len(lam)) if wv is None else wv)[retained][keep]
+            om_w = float(np.sum(wv * om_k) / max(np.sum(wv), 1e-300))
+            ev, Q = _remainder_eigh(R)
+            pos = ev > 1e-12 * max(float(np.abs(A).max()), 1e-300)     # above roundoff of A
+            r = Q[:, pos] * np.sqrt(ev[pos])[None, :]
+            n_weak = int(pos.sum())
+            om_k = np.concatenate([om_k, np.full(n_weak, om_w)])
+            u_k = np.concatenate([u_k, r], axis=1)
+            R = R - r @ r.conj().T
+            R = 0.5 * (R + R.conj().T)
+        self._row[iq] = dict(lam_r=lam_r, u_r=u_r, cls=cls, trace_a=trace_a, n_cut=n_cut,
+                             om_k=om_k, u_k=u_k, R=R, n_weak=n_weak, om_w=om_w, info=info,
+                             asym=asym)
+
+    def finish(self, print_fn=None) -> GNModeFit:
+        missing = [i for i, r in enumerate(self._row) if r is None]
+        if missing:
+            raise ValueError(f"GNModeFitAccumulator: q rows {missing} were never fitted")
+        nq, n_pad, act, stars, rows = self.nq, self.n_pad, self.act, self.stars, self.rows
+        omegas, us, lams, wcuts = [], [], [], []
+        tallies = {k: 0.0 for k in ("modes", "cut", "neg", "soft", "over", "static", "ok")}
+        weights = {k: 0.0 for k in ("cut", "neg", "soft", "over", "static", "ok")}
+        trace_total, lam_min, lam_max, per_q = 0.0, np.inf, -np.inf, []
+        asyms = []
+        for iq in range(nq):
+            r = self._row[iq]
+            lam_r, u_r, cls, trace_a, n_cut = r["lam_r"], r["u_r"], r["cls"], r["trace_a"], r["n_cut"]
+            info = r["info"]
+            w = np.sum(np.abs(u_r) ** 2, axis=0)
+            s = stars[iq]
+            trace_total += s * trace_a
+            tallies["modes"] += s * len(act)
+            tallies["cut"] += s * n_cut
+            weights["cut"] += s * max(trace_a - float(np.sum(w)), 0.0)
+            for name, m in cls.items():
+                tallies[name] += s * int(np.count_nonzero(m))
+                weights[name] += s * float(np.sum(w[m]))
+            if lam_r.size:
+                lam_min, lam_max = min(lam_min, float(lam_r.min())), max(lam_max, float(lam_r.max()))
+            order = np.argsort(r["om_k"], kind="stable")
+            omegas.append(r["om_k"][order])
+            us.append(r["u_k"][:, order])
+            wcut = np.zeros((n_pad, n_pad), np.complex128)
+            wcut[np.ix_(act, act)] = -r["R"]
+            wcuts.append(wcut)
+            weights["remainder"] = weights.get("remainder", 0.0) + s * float(np.real(np.trace(r["R"])))
+            if r["asym"] is not None:
+                asyms.append(r["asym"])
+            lam_row = np.full(n_pad, np.nan)
+            lam_row[act[:lam_r.size]] = lam_r          # slot order is spectral, not centroid
+            lams.append(lam_row)
+            per_q.append(dict(q=int(rows[iq]), K=int(cls["ok"].sum() + cls["static"].sum()),
+                              n_cut=n_cut,
+                              loewner=info.get("loewner", np.nan), asym=info.get("asym", np.nan),
+                              eig_floor=info.get("eig_floor", np.nan),
+                              sigma_cut=info.get("sigma_cut", np.nan), n_weak_pole=r["n_weak"],
+                              omega_weak=r["om_w"],
+                              neg=int(cls["neg"].sum()), over=int(cls["over"].sum()),
+                              static=int(cls["static"].sum()), soft=int(cls["soft"].sum()),
+                              lam_min=float(lam_r.min()) if lam_r.size else np.nan,
+                              lam_max=float(lam_r.max()) if lam_r.size else np.nan))
+        K = np.asarray([len(o) for o in omegas], np.int64)
+        kmax = int(K.max(initial=0))
+        omega_out = np.zeros((nq, kmax))
+        u_out = np.zeros((nq, n_pad, kmax), np.complex128)
+        for iq in range(nq):
+            omega_out[iq, :K[iq]] = omegas[iq]
+            u_out[iq][np.ix_(act, np.arange(K[iq]))] = us[iq]
+        kept_omega = np.concatenate([o for o in omegas if o.size]) if kmax else np.zeros(0)
+        input_asymmetry = (None if not asyms else
+                           {k: float(np.nanmax([a[k] for a in asyms])) for k in ("wc0", "wcp", "v")})
+        census = dict(
+            counts=tallies, weight_fraction={k: v / max(trace_total, 1e-300) for k, v in weights.items()},
+            lam_min=lam_min, lam_max=lam_max,
+            omega_min_ry=float(kept_omega.min()) if kept_omega.size else np.nan,
+            omega_max_ry=float(kept_omega.max()) if kept_omega.size else np.nan,
+            range_cut=self.range_cut,
+            input_asymmetry=input_asymmetry, weak=self.weak, sigma_phys=self.sigma_phys,
+            noise_max=float(np.nanmax([max(p["loewner"], p["asym"], p["eig_floor"])
+                                       for p in per_q])) if per_q else np.nan,
+            sigma_cut_max=float(np.nanmax([p["sigma_cut"] for p in per_q])) if per_q else np.nan,
+            rcond=float(self.rcond), v_rcond=MODE_V_RCOND, sigma_thr=float(MODE_SIGMA_THR),
+            static_delta=float(self.static_delta), soft_omega_ry=float(self.soft_omega_ry),
+            per_q=per_q)
+        fit = GNModeFit(omega=omega_out, u=u_out, K=K, lam=np.asarray(lams), full_rows=rows,
+                        omega_p=float(self.omega_p), census=census, wc0_cut=np.stack(wcuts),
+                        q_wedge=self.q_wedge)
+        if print_fn is not None:
+            c, wf = census["counts"], census["weight_fraction"]
+            log.info(
+                f"  GN-PPM mode fit (ppm_fit = modes): {int(c['modes'])} full-zone directions; "
+                f"kept {int(c['ok'] + c['static'])} (static-capped {int(c['static'])}, "
+                f"of which lambda>1 {int(c['over'])}); dropped soft {int(c['soft'])}, "
+                f"lambda<0 {int(c['neg'])}, cut {int(c['cut'])}; static weight fractions "
+                f"cut {wf['cut']:.2e} neg {wf['neg']:.2e} soft {wf['soft']:.2e} "
+                f"static {wf['static']:.2e} over {wf['over']:.2e}; lambda in "
+                f"[{lam_min:.6e}, {lam_max:.6e}]; Omega in [{census['omega_min_ry']:.4e}, "
+                f"{census['omega_max_ry']:.4e}] Ry; sample error (Coulomb frame) max_q "
+                f"{census['noise_max']:.2e} -> sigma cut {census['sigma_cut_max']:.2e}; static "
+                f"remainder weight {census['weight_fraction'].get('remainder', 0.0):.2e}; "
+                f"unfitted subspace (sigma < {census['sigma_phys']:.0e} sigma_max or the error cut) "
+                f"-> {self.weak}"
+                + ("" if self.weak != "pole" else
+                   f" ({sum(p['n_weak_pole'] for p in per_q)} residues at Omega_w in "
+                   f"[{np.nanmin([p['omega_weak'] for p in per_q]):.4f}, "
+                   f"{np.nanmax([p['omega_weak'] for p in per_q]):.4f}] Ry)"))
+            if input_asymmetry is not None:
+                a = input_asymmetry
+                log.info(f"  GN-PPM mode fit on little-group/fixed-q projected samples: max_q "
+                         f"|P F - F|_F/|F|_F = {a['wc0']:.3e} (W_c(0)), {a['wcp']:.3e} (W_c(i w_p)), "
+                         f"{a['v']:.3e} (V)")
+        return fit
 
 
 # ---------------------------------------------------------------------------
@@ -577,6 +733,38 @@ def model_readback(fit: GNModeFit, handle, meta_t, mesh_xy, *, print_fn=None) ->
     return worst
 
 
+def _static_remainder_sigma(wfns, fit, meta, mesh_xy, plan):
+    """Sigma of the static remainder W_c^cut(0) (Eq. M4) in the static limit: the
+    ``ppm_invalid_mode = static_limit`` term of the elementwise route
+    (:func:`gw.ppm_sigma._compute_invalid_static_sigma`: SX over the occupied bands plus
+    the Coulomb hole over the Sigma band sum, i.e. the Omega -> infinity limit of a pole
+    with that W_c(0)), on the fit's wedge.  Returns ``(sigma_static, coh_at_counts)``
+    as the elementwise route does (``coh_at_counts`` only with band brackets)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local
+    from .ppm_sigma import (_compute_invalid_static_sigma, _diag_to_compat_cube,
+                            _invalid_static_coh_by_bracket)
+    W = device_put_process_local(np.ascontiguousarray(fit.wc0_cut),
+                                 NamedSharding(mesh_xy, P(None, "x", "y")))
+    kw = dict(q_wedge=fit.q_wedge, already_masked=True)
+    cache, coh_at_counts = {}, None
+    try:
+        if plan.n_brackets > 1:
+            sx = _compute_invalid_static_sigma(wfns, W, None, meta, mesh_xy, coulomb_hole=False,
+                                               green_cache=cache, **kw)
+            coh = _invalid_static_coh_by_bracket(wfns, W, None, meta, mesh_xy, plan.bounds,
+                                                 return_total=True, green_cache=cache, **kw)
+            if isinstance(coh, tuple):
+                coh_diags, coh_total = coh
+                return sx + coh_total, _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+            return sx, np.cumsum(coh, axis=0)
+        return _compute_invalid_static_sigma(wfns, W, None, meta, mesh_xy, coulomb_hole=True,
+                                             green_cache=cache, **kw), coh_at_counts
+    finally:
+        cache.clear()
+        W.delete()
+
+
 def compute_sigma_c_modes_omega_grid(wfns, fit: GNModeFit, meta, sym, mesh_xy, *, config,
                                      plan=None, fixed_quadrature_session=None,
                                      request_for=None, omega_grid_ry=None, print_fn=print):
@@ -621,8 +809,14 @@ def compute_sigma_c_modes_omega_grid(wfns, fit: GNModeFit, meta, sym, mesh_xy, *
                             branches=branches, fixed_quadrature_session=fixed_quadrature_session,
                             keep_branches=False, print_fn=print_fn, regularization_width_ry=reg),
         band_brackets=plan.bounds, band_counts=plan.counts, odd_reference=False)
+    sigma_c_kij, static_coh_at_counts = result.sigma_c_kij, None
+    if fit.wc0_cut is not None and np.any(fit.wc0_cut):
+        from .ppm_sigma import _add_static_ppm_term
+        sigma_static, static_coh_at_counts = _static_remainder_sigma(
+            wfns, fit, meta, mesh_xy, plan)
+        sigma_c_kij = _add_static_ppm_term(sigma_c_kij, sigma_static, mesh_xy, result.band_axis)
     return SigmaOmegaResult(
-        sigma_c_kij=result.sigma_c_kij, band_axis=result.band_axis,
+        sigma_c_kij=sigma_c_kij, band_axis=result.band_axis,
         sigma_c_odd_kij=result.sigma_c_odd_kij, band_counts=result.band_counts,
-        static_coh_at_counts=None, odd_even_residue_ratio=None, efermi_ry=efermi_ry,
+        static_coh_at_counts=static_coh_at_counts, odd_even_residue_ratio=None, efermi_ry=efermi_ry,
         omega_ry=result.omega_ry, omega_ev=result.omega_ev, branches=result.branches)

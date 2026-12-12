@@ -1571,6 +1571,32 @@ def _resolve_direct_w0_spec(
     )
 
 
+def _high_band_slice_fn(high_band, bare_slice_fn, V_spill, *, sym, use_ibz: bool,
+                        omega_ry: complex, role: str):
+    """The host-staged route's 1-q Dyson operand under ``screening_high_band``.
+
+    ``v_slice_fn(q) -> B_H(q, omega)`` (:func:`gw.screening_sternheimer.bare_operand_1q`)
+    on wedge row ``q``, from the bare row the route would have staged
+    (``bare_slice_fn`` -- disk-backed V -- or the host spill ``V_spill``).
+    """
+    from . import screening_sternheimer
+    if not use_ibz:
+        screening_sternheimer.refuse_runtime(sym=sym, use_ibz_w=False, v_is_spill=False)
+    q_full_idx = np.asarray(jax.device_get(sym.q_irr_full_idx), dtype=np.int64)
+
+    def slice_fn(q):
+        q = int(q)
+        V_row = (bare_slice_fn(q) if bare_slice_fn is not None
+                 else collectives.slice_host_spill(V_spill, q, q + 1))
+        with timing.section("W.high_band", announce=False):
+            B_row = screening_sternheimer.bare_operand_1q(
+                V_row, high_band, q, omega_ry=omega_ry, q_full_idx=q_full_idx, role=role)
+        if isinstance(V_row, jax.Array) and V_row is not B_row and not V_row.is_deleted():
+            V_row.delete()
+        return B_row
+    return slice_fn
+
+
 def _compute_static_w_host_staged(
     wfns,
     V_op_host,
@@ -1589,8 +1615,16 @@ def _compute_static_w_host_staged(
     fermi_surface_swap: jax.Array | None = None,
     occupation_state=None,
     print_fn: Callable = print,
+    high_band=None,
 ):
-    """Host-staged static role: ``chi0(0)`` -> ``chi0_host`` -> ``lr_channels`` -> 1-q Dyson -> ``W0_host``."""
+    """Host-staged static role: ``chi0(0)`` -> ``chi0_host`` -> ``lr_channels`` -> 1-q Dyson -> ``W0_host``.
+
+    ``high_band`` (``screening_high_band != off``): the state of
+    :func:`gw.screening_sternheimer.prepare` (``host_staged=True``); the 1-q
+    Dyson operand is then B_H(0) of each wedge row
+    (:func:`gw.screening_sternheimer.bare_operand_1q` as ``v_slice_fn``) and the
+    dressed long-range channels are not built (as on the resident route).
+    """
     from common import sanity
     from ffi import _services
     _services.ensure_on_path()
@@ -1697,11 +1731,15 @@ def _compute_static_w_host_staged(
             del chi0_q_solve
             try:
                 from . import lr_channels
-                with timing.section("W.lr_channels"):
-                    lr = lr_channels.begin(
-                        chi0_host, config=config, meta=meta, sym=sym,
-                        centroid_indices=centroid_indices, wedge=wedge,
-                        mesh_xy=mesh_xy)
+                lr = None
+                # The dressed channels assume W = (1 - V chi0)^-1 V with the bare V;
+                # under the high-band completion they are not built (resident rule).
+                if high_band is None:
+                    with timing.section("W.lr_channels"):
+                        lr = lr_channels.begin(
+                            chi0_host, config=config, meta=meta, sym=sym,
+                            centroid_indices=centroid_indices, wedge=wedge,
+                            mesh_xy=mesh_xy)
 
                 batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
                 fchiw_slices: list = []
@@ -1890,8 +1928,13 @@ def _compute_static_w_host_staged(
                                 mesh_xy=mesh_xy))
                             if disk_v is not None else None
                         )
+                        _v_solve = None if disk_v is not None else V_solve_spill
+                        if high_band is not None:
+                            _v_slice_fn, _v_solve = _high_band_slice_fn(
+                                high_band, _v_slice_fn, V_solve_spill, sym=sym,
+                                use_ibz=use_ibz_w, omega_ry=0.0, role="static"), None
                         solve_w(
-                            None if disk_v is not None else V_solve_spill,
+                            _v_solve,
                             chi0_host, meta, mesh_xy,
                             dyson_solver=config.backend.w_dyson_solver,
                             distrib_la_batched_route=batched_route,
@@ -2046,8 +2089,16 @@ def compute_screening_host_staged(
     iteration_head_response=None,
     occupation_state=None,
     _coarsen_extreme_tails: bool | None = None,
+    high_band=None,
 ) -> dict:
     """Automatic host-staged screening + 1-q Dyson + fused 1-q GN/HL-PPM fit.
+
+    ``high_band``: :func:`gw.screening_sternheimer.prepare` state
+    (``host_staged=True``) -- both roles' 1-q Dyson operands become B_H(q, z);
+    the fused fit keeps the bare V for W_c = W - V.  ``config.ppm.fit = modes``
+    feeds the same 1-q W(0), W(i omega_p), V rows to the mode-resolved fit
+    (:class:`gw.ppm_modes.GNModeFitAccumulator`) instead of the elementwise one;
+    ``ppm_prefitted`` is then a :class:`gw.ppm_modes.GNModeFit`.
 
     ``V_q`` may be a live ``QirrOperator``/``jax.Array`` (which is immediately
     spilled to ``QHostSpill`` when ``release_v=True`` or copied to ``QHostSpill``
@@ -2184,6 +2235,7 @@ def compute_screening_host_staged(
                 iteration_head_response, wfns, occupation_state,
                 meta=meta, mesh=mesh_xy),
             occupation_state=occupation_state, print_fn=print_fn,
+            high_band=high_band,
         )
         W_by_role["static"] = W0_op_host
         gamma_rows["static"] = W0_gamma
@@ -2359,6 +2411,28 @@ def compute_screening_host_staged(
                 )
                 for i in range(nq_probe)
             ]
+            # ppm_fit = modes: the mode-resolved fit of the same 1-q samples
+            # (gw.ppm_modes), in place of the elementwise kernel.
+            mode_acc = None
+            if str(getattr(getattr(config, "ppm", None), "fit", "elementwise")) == "modes":
+                if is_hl or ordered:
+                    raise NotImplementedError(
+                        "GATE ppm_fit_modes: the mode-resolved GN fit is GN-only and "
+                        "TRS-only (got an HL deck or a broken-TR deck)")
+                import dataclasses as _dc
+                from .ppm_modes import GNModeFitAccumulator, little_group_projector
+                mode_rows = (np.asarray(W0_op_host.full_rows) if on_wedge_fit
+                             else np.arange(nq_probe))
+                mode_acc = GNModeFitAccumulator(
+                    nq_probe, int(probe_shape[-1]), float(config.ppm.omega_p),
+                    active_mask=mu_mask_raw, n_mu_logical=int(meta.n_rmu),
+                    full_rows=mode_rows, q_star=(stars_np if on_wedge_fit else None),
+                    # P2: the consumer's projection per row, the physical floor, the weak
+                    # treatment and the wedge of the static remainder (as the resident fit).
+                    project=little_group_projector(meta, sym, mesh_xy, mode_rows),
+                    q_wedge=(_dc.replace(W0_op_host, values=None, load=None)
+                             if on_wedge_fit else None),
+                    sigma_phys=float(config.ppm.mode_sigma_phys), weak=config.ppm.mode_weak)
 
             if use_ibz_probe:
                 tables_p, policy_p = wedge_probe
@@ -2528,6 +2602,21 @@ def compute_screening_host_staged(
                                 _slice_or_unfold_q_host(
                                     V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
                             )
+                        if mode_acc is not None:
+                            with timing.section("gn_ppm.fit.1q_modes"):
+                                mode_acc.add_row(
+                                    q, collectives.gather_to_host(W0_q[0]),
+                                    collectives.gather_to_host(W_probe_q[0]),
+                                    V_row=collectives.gather_to_host(V_c[0]))
+                            for _a in (W0_q, V_c):
+                                if isinstance(_a, jax.Array) and not _a.is_deleted():
+                                    _a.delete()
+                            W0_q = V_c = None
+                            if can_release_v_per_q:
+                                collectives.release_q_slice(V_op_host.values, q, q + 1)
+                            if can_release_w0_per_q:
+                                collectives.release_q_slice(W0_op_host.values, q, q + 1)
+                            return None
                         with timing.section("gn_ppm.fit.1q_kernel"):
                             (o_q, b_q, g_q, anti_q, ng_q, nm_q,
                              omin_q, omax_q, rmin_q) = _gn_ppm_fit_1q_from_w(
@@ -2615,6 +2704,16 @@ def compute_screening_host_staged(
                             V_op_host, q, on_wedge=False, mesh_xy=mesh_xy))
                     )
                 )
+                _probe_v_solve = V_probe_spill
+                _probe_pass_v = bool(_hl_v_slice_fn is not None)
+                if high_band is not None:
+                    # B_H(q, i omega_p) is the Dyson operand; the fused fit reads
+                    # the BARE row itself (W_c = W - V), so V is not passed on.
+                    _hl_v_slice_fn = _high_band_slice_fn(
+                        high_band, _hl_v_slice_fn, V_probe_spill, sym=sym,
+                        use_ibz=use_ibz_probe, omega_ry=complex(probe_req.omega_ry),
+                        role="probe")
+                    _probe_v_solve, _probe_pass_v = None, False
                 _probe_label = (
                     f"{_w} fused 1-q Dyson + {model_label} fit (T2, {nq_probe} q, mu={_mu}"
                     f"{', disk_v' if disk_v is not None else ''})"
@@ -2623,12 +2722,12 @@ def compute_screening_host_staged(
                 )
                 with timing.section("W.exec", announce=True, label=_probe_label):
                     solve_w(
-                        V_probe_spill, chi_probe_in, meta, mesh_xy,
+                        _probe_v_solve, chi_probe_in, meta, mesh_xy,
                         dyson_solver=config.backend.w_dyson_solver,
                         distrib_la_batched_route=batched_route,
                         v_slice_fn=_hl_v_slice_fn,
                         on_q_solved=_on_probe_q,
-                        pass_v_to_callback=bool(_hl_v_slice_fn is not None),
+                        pass_v_to_callback=_probe_pass_v,
                         release_chi=True,
                         write_output=False,
                         host_staged_tier=2,
@@ -2693,6 +2792,15 @@ def compute_screening_host_staged(
 
     release_cusolvermp_workspace(mesh_xy)
     gamma_rows["probe"] = W_probe_gamma_box[0]
+
+    if mode_acc is not None:
+        with timing.section("gn_ppm.fit"):
+            W_by_role["ppm_prefitted"] = mode_acc.finish(print_fn=print_fn)
+        collectives.release_host_spill(Omega_host)
+        collectives.release_host_spill(B_host)
+        collectives.release_host_spill(valid_host)
+        W_by_role["_gamma_rows"] = gamma_rows
+        return W_by_role
 
     # Step 3: Global tail coarsening + 1-q odd residue (0.75 * QM GPU peak)
     n_valid = int(n_good_tot)
@@ -3009,9 +3117,8 @@ def compute_screening_model(
     plan = host_staging_plan
     from .screening_sternheimer import high_band_mode
     _high_band = high_band_mode(config) != "off"
-    if _high_band and _force_host_staged is None:
-        # The completion runs on the resident route only (proof of concept).
-        _force_host_staged = False
+    if _force_host_staged is None:
+        _force_host_staged = getattr(getattr(config, "debug", None), "force_host_staged", None)
     if plan is None and requests:
         plan = screening_host_staging_plan_for_run(
             mode, config, meta, mesh_xy,
@@ -3019,12 +3126,18 @@ def compute_screening_model(
             tensors_filename=tensors_filename,
             _force_host_staged=_force_host_staged,
         )
-    if _high_band and plan is not None and plan.mode == "host_staged":
-        raise ValueError(
-            "GATE high_band_host_staged: got the host-staged screening route "
-            f"({plan.reason}); want the resident route; why: the empty-band-free "
-            "completion replaces the Dyson operand on the resident wedge only "
-            "(proof of concept); fix: more devices, or screening_high_band = off")
+    high_band_hs = None
+    if _high_band and plan is not None and plan.mode == "host_staged" and requests:
+        # Host-staged route: the completion's operand B_H(q, z) is built one
+        # wedge q at a time inside the Tier-2 Dyson (v_slice_fn); the fields
+        # and the chi_H context are prepared here, before V is spilled.
+        from . import screening_sternheimer
+        with timing.section("W.high_band_prepare", announce=True,
+                            label="W high-band fields F = v^1/2 Z + chi_H context (host-staged)"):
+            high_band_hs = screening_sternheimer.prepare(
+                wfns, V_q, config=config, meta=meta, sym=sym,
+                centroid_indices=centroid_indices, mesh_xy=mesh_xy, wfn=wfn,
+                host_staged=True)
     if (plan is not None
             and plan.mode == "host_staged"
             and requests
@@ -3039,6 +3152,7 @@ def compute_screening_model(
             iteration_head_response=iteration_head_response,
             occupation_state=occupation_state,
             _coarsen_extreme_tails=_coarsen_extreme_tails,
+            high_band=high_band_hs,
         )
     if (plan is not None
             and plan.mode == "host_staged"
@@ -3089,7 +3203,7 @@ def compute_screening_model(
             mesh_xy=mesh_xy,
             disk_v=disk_v_static,
             fermi_surface_swap=fs_swap, occupation_state=occupation_state,
-            print_fn=print_fn,
+            print_fn=print_fn, high_band=high_band_hs,
         )
         W0_dev = dataclasses.replace(
             W0_op_host,
