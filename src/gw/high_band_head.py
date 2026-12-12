@@ -464,42 +464,46 @@ def _refuse_unserved(*, meta, wfn, dense_source, metal):
 
 
 def _centroid_check(wfns, ctx, centroids, n_occ):
-    """GATE high_band_head_centroids: Σ_k Σ_v |u_v(r_μ)|² from (H5)'s transform
+    """GATE high_band_head_centroids: per k, Σ_v |u_v(r_μ)|² from (H5)'s transform
     must equal the run's own centroid faces, so the wings' μ order and
-    normalisation are the fold's.  Returns ``(rel, None)`` or ``(None, why
-    skipped)``."""
+    normalisation are the fold's.  Reads the full-k faces, or the raw-parent
+    faces at ``plan.parent_full_rows``.  Returns ``(rel, None)`` or
+    ``(None, why skipped)``."""
     arr = ctx["arr"]
     nk = int(arr["psi_L"].shape[0])
     n_mu = int(np.shape(centroids[0])[0])
-    psi = getattr(wfns, "psi_nmu", None)
-    if psi is not None:                                   # (nk, n, s, mu)
-        k_ax, n_ax, mu_ax, sum_axes = 0, 1, 3, (0, 1, 2)
-    else:
-        psi = getattr(wfns, "psi_mun", None)              # (nk, s, mu, n)
-        k_ax, n_ax, mu_ax, sum_axes = 0, 3, 2, (0, 1, 3)
+    carrier = getattr(wfns, "green_parent", None)
+    src = wfns if getattr(wfns, "psi_nmu", None) is not None else carrier
+    psi = None if src is None else getattr(src, "psi_nmu", None)   # (nk_face, n, s, mu)
     if psi is None:
-        return None, "no psi_nmu/psi_mun face"
+        return None, "no psi_nmu face"
+    if src is wfns:
+        rows = np.arange(int(psi.shape[0]))
+    else:
+        rows = getattr(getattr(carrier, "plan", None), "parent_full_rows", None)
+        if rows is None:
+            return None, "parent faces without parent_full_rows"
+        rows = np.asarray(rows, dtype=np.int64)
     shape = tuple(int(v) for v in psi.shape)
-    if shape[k_ax] != nk or shape[mu_ax] != n_mu or shape[n_ax] < n_occ:
-        return None, f"face {shape} vs nk {nk}, n_mu {n_mu}, n_occ {n_occ}"
-    mine = 0.0
-    for j in range(nk):
+    if shape[0] != rows.size or shape[3] != n_mu or shape[1] < n_occ or rows.max() >= nk:
+        return None, f"face {shape} vs rows {rows.size}, nk {nk}, n_mu {n_mu}"
+    mine = []
+    for j in rows:
         G_int = jnp.stack([arr["Gx"][j], arr["Gy"][j], arr["Gz"][j]], axis=-1)
         E = centroid_phase(G_int, arr["mask"][j], *centroids, ctx["grid"])
         ur = jnp.einsum("mg,vsg->vsm", E, arr["psi_L"][j][:n_occ])
-        mine = mine + jnp.sum(jnp.abs(ur) ** 2, axis=(0, 1))
-    occ = jnp.arange(shape[n_ax]) < n_occ
-    occ = occ.reshape([-1 if a == n_ax else 1 for a in range(4)])
-    theirs = jax.jit(lambda p: jnp.sum(jnp.where(occ, jnp.abs(p) ** 2, 0.0), axis=sum_axes))(psi)
-    theirs = np.asarray(jax.device_get(theirs))
-    mine = np.asarray(mine)
+        mine.append(np.asarray(jnp.sum(jnp.abs(ur) ** 2, axis=(0, 1))))
+    occ = (jnp.arange(shape[1]) < n_occ)[None, :, None, None]
+    theirs = jax.jit(lambda p: jnp.sum(jnp.where(occ, jnp.abs(p) ** 2, 0.0), axis=(1, 2)))(psi)
+    theirs = np.asarray(jax.device_get(theirs))                         # (nk_face, mu)
+    mine = np.stack(mine)
     rel = float(np.max(np.abs(mine - theirs)) / max(float(np.max(np.abs(theirs))), 1e-300))
     if rel > 1e-6:
         raise ValueError(
             _REFUSE + f"GATE high_band_head_centroids: the wing transform's occupied "
             f"density at the centroids differs from the run's faces by {rel:.2e} "
-            "(relative); want <= 1e-6; why: the wing complement would sit on another "
-            "centroid order or normalisation than W_body(Gamma)")
+            f"(relative, {rows.size} k rows); want <= 1e-6; why: the wing complement "
+            "would sit on another centroid order or normalisation than W_body(Gamma)")
     return rel, None
 
 
