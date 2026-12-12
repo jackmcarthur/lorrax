@@ -20,40 +20,196 @@ def _config(tmp_path, extra="", *, mode="gn_ppm"):
                                        runtime_platform="cpu", print_fn=lambda *_a: None)
 
 
+_SAVE = "high_band_qe_save = si.save\n"
+
+
 def test_high_band_keys_parse_default_off_and_refuse_by_name(tmp_path):
     base = _config(tmp_path)
     assert base.screening.high_band == "off" and base.sigma.high_band == "off"
-    on = _config(tmp_path, "screening_high_band = Chebyshev\nhigh_band_tol = 1e-9\n"
+    on = _config(tmp_path, _SAVE + "screening_high_band = Chebyshev\nhigh_band_tol = 1e-9\n"
                  "high_band_field_block = 16\nhigh_band_outer_max_iter = 7\n")
     assert on.screening.high_band == "chebyshev"
     assert on.screening.high_band_tol == 1e-9
     assert on.screening.high_band_field_block == 16
     assert on.screening.high_band_outer_max_iter == 7
-    tail = _config(tmp_path, "screening_high_band = sternheimer\nsigma_high_band = zeta\n"
+    tail = _config(tmp_path, _SAVE + "screening_high_band = sternheimer\nsigma_high_band = zeta\n"
                    "use_band_extrapolation = false\n")
     assert tail.sigma.high_band == "zeta" and tail.screening.high_band == "sternheimer"
 
     refusals = {
-        "screening_high_band = lanczos\n": "GATE screening_high_band_value",
-        "screening_high_band = chebyshev\nsigma_high_band = gauss\n": "GATE sigma_high_band_value",
-        "screening_high_band = chebyshev\nhigh_band_tol = 2\n": "GATE high_band_tol_range",
-        "screening_high_band = chebyshev\nhigh_band_max_degree = 0\n":
+        _SAVE + "screening_high_band = lanczos\n": "GATE screening_high_band_value",
+        _SAVE + "screening_high_band = chebyshev\nsigma_high_band = gauss\n": "GATE sigma_high_band_value",
+        _SAVE + "screening_high_band = chebyshev\nhigh_band_tol = 2\n": "GATE high_band_tol_range",
+        _SAVE + "screening_high_band = chebyshev\nhigh_band_max_degree = 0\n":
             "GATE high_band_max_degree_range",
         "sigma_high_band = zeta\nuse_band_extrapolation = false\n":
             "GATE high_band_sigma_needs_screening",
+        "screening_high_band = chebyshev\n": "GATE high_band_qe_save",
         # The band-extrapolation default is ON for PPM: the tail must be turned
         # off explicitly, not silently double counted.
-        "screening_high_band = chebyshev\nsigma_high_band = planewave\n":
+        _SAVE + "screening_high_band = chebyshev\nsigma_high_band = planewave\n":
             "GATE high_band_sigma_band_extrapolation",
-        "screening_high_band = chebyshev\nscreening_diagrams = w_rpa_resolvent\n":
+        _SAVE + "screening_high_band = chebyshev\nscreening_diagrams = w_rpa_resolvent\n":
             "GATE high_band_diagrams",
-        "screening_high_band = chebyshev\nqp_solver = self_consistent\n": "GATE high_band_sc",
-        "screening_high_band = chebyshev\nocc_smearing_width_ry = 0.01\n": "GATE high_band_metal",
-        "screening_high_band = chebyshev\nmc_average_placement = bgw\n":
+        _SAVE + "screening_high_band = chebyshev\nqp_solver = self_consistent\n": "GATE high_band_sc",
+        _SAVE + "screening_high_band = chebyshev\nocc_smearing_width_ry = 0.01\n": "GATE high_band_metal",
+        _SAVE + "screening_high_band = chebyshev\nmc_average_placement = bgw\n":
             "GATE high_band_mc_average_placement",
     }
     for extra, gate in refusals.items():
         with pytest.raises(ValueError, match=gate):
             _config(tmp_path, extra)
+    # COHSEX takes the completed static W (orchestrator scope change 2026-12-11);
+    # its Coulomb hole is a closure, so the Sigma tail refuses there.
+    assert _config(tmp_path, _SAVE + "screening_high_band = chebyshev\n",
+                   mode="cohsex").screening.high_band == "chebyshev"
+    with pytest.raises(ValueError, match="GATE high_band_sigma_mode"):
+        _config(tmp_path, _SAVE + "screening_high_band = chebyshev\nsigma_high_band = zeta\n"
+                "use_band_extrapolation = false\n", mode="cohsex")
     with pytest.raises(ValueError, match="GATE high_band_mode"):
-        _config(tmp_path, "screening_high_band = chebyshev\n", mode="cohsex")
+        _config(tmp_path, _SAVE + "screening_high_band = chebyshev\n", mode="mpa")
+
+
+# ---------------------------------------------------------------------------
+# V2 (algebra): the production B_H operand + the production Dyson closure
+# against a dense G-space reference, on a synthetic TRS-paired response.
+# ---------------------------------------------------------------------------
+
+import numpy as np  # noqa: E402
+from types import SimpleNamespace as NS  # noqa: E402
+
+
+def _paired_chi(rho, gaps, u):
+    """TRS-paired response -sum_t rho_t rho_t^H 2 Delta_t / (Delta_t^2 + u^2) (D x D)."""
+    w = 2.0 * gaps / (gaps ** 2 + u ** 2)
+    return -(rho * w[None, :]) @ rho.conj().T
+
+
+def _toy(seed=7, n_q=3, D=48, m_log=10, m_pad=12, n_high=60, n_low=14):
+    rng = np.random.default_rng(seed)
+    qs = []
+    for iq in range(n_q):
+        Z = np.zeros((D, m_pad), complex)
+        Z[:, :m_log] = (rng.normal(size=(D, m_log)) + 1j * rng.normal(size=(D, m_log))) / np.sqrt(D)
+        v = rng.uniform(0.3, 3.0, size=D)
+        if iq == 0:
+            v[0] = 0.0          # the q = 0 body: v(q+G=0) = 0 passes through
+        rho_h = (rng.normal(size=(D, n_high)) + 1j * rng.normal(size=(D, n_high))) / np.sqrt(D)
+        gap_h = rng.uniform(1.5, 12.0, size=n_high)
+        c_l = np.zeros((m_pad, n_low), complex)
+        c_l[:m_log] = (rng.normal(size=(m_log, n_low)) + 1j * rng.normal(size=(m_log, n_low)))
+        gap_l = rng.uniform(0.4, 1.5, size=n_low)
+        qs.append(dict(Z=Z, v=v, rho_h=rho_h, gap_h=gap_h, c_l=c_l, gap_l=gap_l))
+    return qs
+
+
+def _closure_case(mesh, qs, *, u, chi_h_scale=1.0, chi_l_scale=1.0, tol=1e-11,
+                  stub_scale=1.0):
+    """Returns (W_new, W_ref, B_H, V, W_finite) as numpy (n_q, m, m)."""
+    import jax
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import device_put_process_local
+    from gw import screening_sternheimer as ss
+    from gw.w_isdf import _w_solve_pref_scalar, solve_w
+
+    n_q = len(qs)
+    meta = NS(n_rmu=10, nk_tot=n_q, kgrid=(n_q, 1, 1), nspin=1, nspinor=1, nspinor_wfnfile=1)
+    pref = _w_solve_pref_scalar(meta)
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    rep = NamedSharding(mesh, P())
+    V = np.stack([(q["Z"].conj().T * q["v"]) @ q["Z"] for q in qs])
+    chi_h = [chi_h_scale * _paired_chi(q["rho_h"], q["gap_h"], u) for q in qs]
+    # C_L = pref * chi0_raw, both orientations paired (Hermitian at both z).
+    C_L = np.stack([chi_l_scale * _paired_chi(q["c_l"], q["gap_l"], u) for q in qs])
+    chi0_raw = C_L / pref
+    fields = [dict(sqrt_v=np.sqrt(q["v"]),
+                   F=device_put_process_local(np.sqrt(q["v"])[:, None] * q["Z"], rep))
+              for q in qs]
+    hb = dict(fields=fields, policy=NS(project_fixed_q=lambda x, idx: (x, None)),
+              apply_chi=lambda iq, z, phi: jax.numpy.asarray(stub_scale * chi_h[iq]) @ phi,
+              tol=tol, outer_max_iter=200, stats=[])
+    V_dev = device_put_process_local(V, face)
+    B_H = ss.bare_operand(V_dev, hb, omega_ry=1j * u, q_full_idx=np.arange(n_q), role="t")
+    W_new = solve_w(B_H, device_put_process_local(chi0_raw, face), meta, mesh, dyson_solver="local")
+    W_fin = solve_w(V_dev, device_put_process_local(chi0_raw, face), meta, mesh, dyson_solver="local")
+    W_ref = []
+    for iq, q in enumerate(qs):
+        chi = chi_h[iq] + q["Z"] @ C_L[iq] @ q["Z"].conj().T          # (S1)
+        D = q["v"].size
+        W_ref.append(q["Z"].conj().T @ np.linalg.solve(
+            np.eye(D) - q["v"][:, None] * chi, q["v"][:, None] * q["Z"]))
+    return (np.asarray(W_new), np.stack(W_ref), np.asarray(B_H), V, np.asarray(W_fin), hb)
+
+
+def _rel(a, b):
+    return float(np.linalg.norm(a - b) / np.linalg.norm(b))
+
+
+def test_high_band_operand_closes_to_dense_reference(cpu_mesh_2x2):
+    """B(0), B(i w_p) from (S3)-(S5) vs Z^dag [(1 - v chi_full)^-1 v] Z, chi_full = chi_H + Z C_L Z^dag.
+
+    What would make this fail: a wrong sign or a missing v^1/2 in C_H, an
+    unscaled block-CG column, the closure fed V instead of B_H, the pref
+    applied twice or not at all, a v = 0 slot not passing through, a padded
+    centroid column leaking -- each moves W by O(1) relative.  The negative
+    control below (chi_H scaled by 1 + 1e-3 in the new path only) proves the
+    comparison resolves a 1e-4-level discrepancy.
+    """
+    mesh = cpu_mesh_2x2
+    qs = _toy()
+    for u in (0.0, 0.73):           # z = 0 and z = i omega_p (Ry)
+        W_new, W_ref, B_H, V, _, hb = _closure_case(mesh, qs, u=u)
+        err = _rel(W_new, W_ref)
+        assert err < 1e-8, (u, err)
+        # A_H >= I: block CG converges in at most a few dozen block steps here.
+        assert all(s["iterations"] <= 60 for s in hb["stats"])
+        assert max(s["true_rel_res"] for s in hb["stats"]) < 1e-9
+        # The completion is not a no-op in this fixture.
+        assert _rel(B_H, V) > 1e-2
+    # Negative control: the same comparison FAILS when chi_H is off by 1e-3.
+    W_bad, W_ref, *_ = _closure_case(mesh, qs, u=0.73, stub_scale=1.0 + 1e-3)
+    assert _rel(W_bad, W_ref) > 1e-5
+
+
+def test_high_band_operand_limits_are_exact(cpu_mesh_2x2):
+    """chi_H = 0: B_H == V and W == the finite-band W bit for bit; C_L = 0: W == B_H.
+
+    What would make this fail: any arithmetic on V when the correction is
+    zero (a rescale, a Hermitize of V, a re-stack in another precision), or a
+    closure that does not reduce to the identity at C_L = 0.
+    """
+    mesh = cpu_mesh_2x2
+    qs = _toy(seed=11)
+    W_new, _, B_H, V, W_fin, hb = _closure_case(mesh, qs, u=0.5, chi_h_scale=0.0)
+    assert np.array_equal(B_H, V)
+    assert np.array_equal(W_new, W_fin)
+    assert all(s["iterations"] == 0 for s in hb["stats"])
+    W_new, W_ref, B_H, *_ = _closure_case(mesh, qs, u=0.5, chi_l_scale=0.0)
+    np.testing.assert_allclose(W_new, B_H, rtol=0, atol=1e-13 * np.abs(B_H).max())
+    assert _rel(W_new, W_ref) < 1e-8
+
+
+def test_block_cg_refuses_at_cap_and_drops_dependent_columns(cpu_mesh_2x2):
+    """A rank-deficient right-hand side converges (dropped directions); the cap refuses.
+
+    What would make this fail: a plain block CG dividing by a singular
+    P^H A P (NaN on duplicated columns), or a cap that returns the
+    unconverged iterate instead of refusing.
+    """
+    import jax.numpy as jnp
+    from gw.screening_sternheimer import block_cg_correction
+    rng = np.random.default_rng(3)
+    D = 30
+    a = rng.normal(size=(D, D)) + 1j * rng.normal(size=(D, D))
+    C = a @ a.conj().T / D
+    F = rng.normal(size=(D, 6)) + 0j
+    F[:, 3] = F[:, 0]               # duplicated column
+    F[:, 5] = 0.0                   # zero column
+    dY, CF, st = block_cg_correction(lambda y: jnp.asarray(C) @ y, jnp.asarray(F),
+                                     tol=1e-12, max_iter=100)
+    ref = np.linalg.solve(np.eye(D) + C, -C @ F)
+    assert np.all(np.isfinite(np.asarray(dY)))
+    assert _rel(np.asarray(dY), ref) < 1e-10
+    assert np.array_equal(np.asarray(dY)[:, 5], np.zeros(D))
+    with pytest.raises(ValueError, match="GATE high_band_outer_cap"):
+        block_cg_correction(lambda y: jnp.asarray(C) @ y, jnp.asarray(F), tol=1e-14, max_iter=2)

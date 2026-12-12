@@ -719,9 +719,9 @@ def refuse_unsupported_high_band(config) -> None:
     """``GATE high_band_*``: what the empty-band-free GN-PPM completion serves.
 
     ``screening_high_band != off`` replaces the bare Coulomb operand of the
-    GN-PPM Dyson solve by B_H = Z^dag (1 - v chi_H)^-1 v Z, chi_H the
+    GN-PPM (and COHSEX static) Dyson solve by B_H = Z^dag (1 - v chi_H)^-1 v Z, chi_H the
     response of every band above the chi window (``gw.screening_sternheimer``).
-    The proof of concept covers one-shot RPA GN-PPM on a gapped,
+    The proof of concept covers one-shot RPA GN-PPM and COHSEX on a gapped,
     time-reversal-symmetric DFT start; every other combination is named here
     rather than run on the finite-band W.  The time-reversal verdict is
     measured from the WFN and is refused at screening entry
@@ -745,12 +745,19 @@ def refuse_unsupported_high_band(config) -> None:
                     "use_band_extrapolation = false",
                     "the spectral-shell tail models the same excluded-band "
                     "Sigma_c the explicit tail computes: both would count it"))
+    if (sigma_hb != "off"
+            and config.compute_mode is not ComputeMode.GN_PPM):
+        bad.append(("high_band_sigma_mode", f"compute_mode = {config.compute_mode.value}",
+                    "compute_mode = gn_ppm",
+                    "the tail completes the GN-PPM band sum; the COHSEX "
+                    "Coulomb hole is already a closure and its exchange part "
+                    "sums occupied states only"))
     if screening_hb != "off":
-        if config.compute_mode is not ComputeMode.GN_PPM:
+        if config.compute_mode not in (ComputeMode.GN_PPM, ComputeMode.COHSEX):
             bad.append(("high_band_mode", f"compute_mode = {config.compute_mode.value}",
-                        "compute_mode = gn_ppm",
-                        "the completion returns W at 0 and i omega_p only, the "
-                        "two Godby-Needs samples"))
+                        "compute_mode = gn_ppm or cohsex",
+                        "the completion returns W at 0 (COHSEX) and at 0 and "
+                        "i omega_p (the two Godby-Needs samples) only"))
         if scr.diagrams is not ScreeningDiagrams.W_RPA:
             bad.append(("high_band_diagrams",
                         f"screening_diagrams = {scr.diagrams.value}",
@@ -765,6 +772,11 @@ def refuse_unsupported_high_band(config) -> None:
                         "a one-shot",
                         "chi_H applies the DFT Hamiltonian; QP-rotated "
                         "eigenpairs are not its eigenpairs"))
+        if not str(getattr(scr, "high_band_qe_save", "") or ""):
+            bad.append(("high_band_qe_save", "high_band_qe_save unset",
+                        "high_band_qe_save = <the QE .save of the WFN's SCF>",
+                        "chi_H applies the DFT Hamiltonian, whose V_scf is built "
+                        "from that density (the same H the WFN diagonalises)"))
         if (getattr(config, "occ_smearing_width_ry", None) is not None
                 or float(getattr(scr, "occ_broadening_ev", 0.0)) > 0.0):
             bad.append(("high_band_metal",
@@ -1722,8 +1734,8 @@ _DEFAULTS = {
     #        of every band above the chi window [b0, b4_chi), chi = chi_H +
     #        Z C_L Z^dag, solved without the empty bands; the value names the
     #        inner response backend (resolvent Chebyshev / preconditioned
-    #        Sternheimer).  compute_mode = gn_ppm, w_rpa, one-shot, insulator,
-    #        measured time reversal (GATE high_band_*).
+    #        Sternheimer).  compute_mode = gn_ppm or cohsex, w_rpa, one-shot,
+    #        insulator, measured time reversal (GATE high_band_*).
     #   sigma_high_band: "off" (DEFAULT) | "zeta" | "planewave" -- add the
     #        Sigma_c intermediate-state tail over the same excluded bands
     #        (zeta: Coulomb-metric fit on the ISDF basis; planewave: the
@@ -1744,6 +1756,12 @@ _DEFAULTS = {
     "high_band_outer_max_iter": 200,
     "high_band_inner_max_iter": 2000,
     "high_band_max_degree": 20000,
+    #   high_band_qe_save: the QE .save directory whose SCF density built the
+    #        WFN's Hamiltonian (V_scf for the H applications); relative paths
+    #        are deck-relative.  Required with screening_high_band != off.
+    #   high_band_pseudo_dir: its pseudopotentials ("" = the .save itself).
+    "high_band_qe_save": "",
+    "high_band_pseudo_dir": "",
     # w_bse / w_rpa_resolvent only: probe columns of the mu^2 ladder tile
     # solved per block.
     # 0 (default) = a bounded automatic tile, checked against compiled
@@ -2966,6 +2984,8 @@ def _input_response(
         high_band_outer_max_iter=int(params["high_band_outer_max_iter"]),
         high_band_inner_max_iter=int(params["high_band_inner_max_iter"]),
         high_band_max_degree=int(params["high_band_max_degree"]),
+        high_band_qe_save=str(params["high_band_qe_save"] or "").strip(),
+        high_band_pseudo_dir=str(params["high_band_pseudo_dir"] or "").strip(),
     )
     ppm = PPMConfig(
         model=str(params["ppm_model"]).strip().lower(),
@@ -4436,6 +4456,10 @@ class ScreeningConfig:
     high_band_outer_max_iter: int = 200
     high_band_inner_max_iter: int = 2000
     high_band_max_degree: int = 20000
+    # The QE .save of the WFN's Hamiltonian and its pseudopotentials ("" =
+    # the .save); deck-relative paths resolve against config.input_dir.
+    high_band_qe_save: str = ""
+    high_band_pseudo_dir: str = ""
 
     def __post_init__(self):
         if self.occ_broadening_ev < 0.0:

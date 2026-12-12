@@ -520,8 +520,17 @@ def compute_static_w(
     head_channel=None,
     ordered_orientations: bool = False,
     occupation_state=None,
+    high_band=None,
+    high_band_omega: complex = 0.0,
 ):
     """W = (1 − Vχ₀)⁻¹V, solved and KEPT on the IBZ wedge when legal.
+
+    ``high_band`` (``screening_high_band != off``): the shared state of
+    :func:`gw.screening_sternheimer.prepare`.  The Dyson operand V is then
+    replaced on the wedge by B_H(``high_band_omega``) = Z^dag (1 - v chi_H)^-1
+    v Z, so W = (I - B_H C_L)^-1 B_H completes chi over the excluded bands
+    (``gw.screening_sternheimer`` S4-S5); ``None`` is the finite-band W, bit
+    for bit.
 
     ``ordered_orientations`` (probe roles on a measured-broken-TR deck):
     build χ₀ through :func:`gw.w_isdf.compute_chi0_imag_ordered`, which
@@ -743,6 +752,21 @@ def compute_static_w(
                 else:
                     V_q_solve = _v_op_csw.unfold(mesh_xy)
                 chi0_q_solve = chi0_q
+            if high_band is not None:
+                # EMPTY-BAND-FREE COMPLETION: B_H(z) in V's place, on the same
+                # wedge rows; everything below (Dyson solve, fixed-q
+                # projection, tables, gates) is the finite-band route's.
+                from . import screening_sternheimer
+                screening_sternheimer.refuse_runtime(
+                    sym=sym, use_ibz_w=use_ibz_w, v_is_spill=_v_is_spill)
+                with timing.section(
+                        "W.high_band", announce=True,
+                        label=f"{_w} high-band operand B_H "
+                              f"({config.screening.high_band}, {nq_solve} q)"):
+                    V_q_solve = screening_sternheimer.bare_operand(
+                        V_q_solve, high_band, omega_ry=high_band_omega,
+                        q_full_idx=sym.q_irr_full_idx, role=role)
+                    timing.stage_wait(V_q_solve)
             with timing.section("W.compile", announce=True,
                                 label=f"{_w} Dyson compile"):
                 precompile_solve_w(V_q_solve, chi0_q_solve, meta, mesh_xy,
@@ -757,7 +781,9 @@ def compute_static_w(
                 # (gw.lr_channels): χ₀'s two skinny products are taken here,
                 # before the solve donates it.
                 lr = None
-                if role == "static":
+                # The dressed channels assume W = (1 - V chi0)^-1 V with the
+                # bare V; under the high-band completion they are not built.
+                if role == "static" and high_band is None:
                     from . import lr_channels
                     with timing.section("W.lr_channels"):
                         lr = lr_channels.begin(
@@ -905,6 +931,7 @@ def compute_screening(
     head_channel=None,
     iteration_head_response=None,
     occupation_state=None,
+    wfn=None,
 ) -> dict[str, jax.Array]:
     """Evaluate W at each requested frequency.
 
@@ -973,6 +1000,17 @@ def compute_screening(
     from .production_report import log_stage_row
     log_stage_row("screening route", "resident (batched)")
     n_requests = len(requests)
+    # EMPTY-BAND-FREE COMPLETION (screening_high_band): the fields
+    # F = v^1/2 Z and the chi_H action are shared by both GN roles.
+    high_band = None
+    from .screening_sternheimer import high_band_mode
+    if high_band_mode(config) != "off":
+        from . import screening_sternheimer
+        with timing.section("W.high_band_prepare", announce=True,
+                            label="W high-band fields F = v^1/2 Z + chi_H context"):
+            high_band = screening_sternheimer.prepare(
+                wfns, V_q, config=config, meta=meta, sym=sym,
+                centroid_indices=centroid_indices, mesh_xy=mesh_xy, wfn=wfn)
 
     def _store_role(role: str, idx: int, W: jax.Array) -> None:
         """Bound the cross-role live set (see the docstring's LIVE-SET
@@ -1003,7 +1041,8 @@ def compute_screening(
                 occupation_state=occupation_state,
                 fermi_surface_swap=static_fermi_surface_swap(
                     iteration_head_response, wfns, occupation_state,
-                    meta=meta, mesh=mesh_xy))
+                    meta=meta, mesh=mesh_xy),
+                high_band=high_band, high_band_omega=0.0)
             with timing.section("W.gate"):
                 # On the wedge: the reciprocity half reads each wedge row's
                 # -q partner from the unfold tables, not the full zone.
@@ -1067,7 +1106,8 @@ def compute_screening(
             config=config, meta=meta, mesh_xy=mesh_xy,
             role=req.role, force_full_bz=bool(on_real), section="chi0_W_probe",
             head_channel=head_channel,
-            ordered_orientations=bool(_tr_odd and on_imag))
+            ordered_orientations=bool(_tr_odd and on_imag),
+            high_band=high_band, high_band_omega=complex(req.omega_ry))
         with timing.section("W.gate"):
             _gate_w(W, req, mesh_xy=mesh_xy, print_fn=print_fn,
                     trs_allowed=_trs_verdict(sym))
@@ -2967,6 +3007,11 @@ def compute_screening_model(
         requests = [request for request in requests
                     if request.role == "static"]
     plan = host_staging_plan
+    from .screening_sternheimer import high_band_mode
+    _high_band = high_band_mode(config) != "off"
+    if _high_band and _force_host_staged is None:
+        # The completion runs on the resident route only (proof of concept).
+        _force_host_staged = False
     if plan is None and requests:
         plan = screening_host_staging_plan_for_run(
             mode, config, meta, mesh_xy,
@@ -2974,6 +3019,12 @@ def compute_screening_model(
             tensors_filename=tensors_filename,
             _force_host_staged=_force_host_staged,
         )
+    if _high_band and plan is not None and plan.mode == "host_staged":
+        raise ValueError(
+            "GATE high_band_host_staged: got the host-staged screening route "
+            f"({plan.reason}); want the resident route; why: the empty-band-free "
+            "completion replaces the Dyson operand on the resident wedge only "
+            "(proof of concept); fix: more devices, or screening_high_band = off")
     if (plan is not None
             and plan.mode == "host_staged"
             and requests
@@ -3050,7 +3101,7 @@ def compute_screening_model(
         centroid_indices=centroid_indices, config=config, meta=meta,
         mesh_xy=mesh_xy, print_fn=print_fn, head_channel=head_channel,
         iteration_head_response=iteration_head_response,
-        occupation_state=occupation_state)
+        occupation_state=occupation_state, wfn=wfn)
 
 
 def read_imported_screening(requests, V_q, *, config, sym, meta, mesh_xy, tensors_filename,
