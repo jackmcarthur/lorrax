@@ -184,7 +184,7 @@ _METRIC_FNS: dict = {}
 
 
 def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
-                 v_rcond: float = MODE_V_RCOND, sigma_thr: float = MODE_SIGMA_THR,
+                 v_rcond: float = MODE_V_RCOND, sigma_thr: float | None = None,
                  noise_factor: float | None = None, extra=None):
     """Eqs. (M1)-(M2) on one q's active block.
 
@@ -211,6 +211,7 @@ def pencil_modes(A, B, *, V=None, rcond: float = MODE_RCOND,
     """
     n = int(np.shape(A)[0])
     noise_factor = MODE_NOISE_FACTOR if noise_factor is None else noise_factor
+    sigma_thr = MODE_SIGMA_THR if sigma_thr is None else sigma_thr
     if V is None:
         fn = _PENCIL_FNS.get(n)
         if fn is None:
@@ -441,7 +442,7 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
         input_asymmetry=input_asymmetry,
         noise_max=float(np.nanmax([p["noise"] for p in per_q])) if per_q else np.nan,
         sigma_cut_max=float(np.nanmax([p["sigma_cut"] for p in per_q])) if per_q else np.nan,
-        rcond=float(rcond), v_rcond=MODE_V_RCOND, sigma_thr=MODE_SIGMA_THR,
+        rcond=float(rcond), v_rcond=MODE_V_RCOND, sigma_thr=float(MODE_SIGMA_THR),
         static_delta=float(static_delta), soft_omega_ry=float(soft_omega_ry),
         per_q=per_q)
     fit = GNModeFit(omega=omega_out, u=u_out, K=K, lam=np.asarray(lams), full_rows=rows,
