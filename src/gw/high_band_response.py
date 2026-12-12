@@ -132,7 +132,9 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
                                spectral_margin: float = 0.0,
                                degenerate_tol: float = 1e-6,
                                vector_batch: int | None = None,
-                               vnl_setup=None):
+                               vnl_setup=None, spectral: str = "auto",
+                               dense_max_dim: int | None = None,
+                               dense_cache_bytes: float | None = None):
     """Assemble the resident high-band context from explicit per-k operands.
 
     Parameters
@@ -162,6 +164,11 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
         defaults to the HamiltonianK coupling.  Kept as ``ctx['vnl_setup']``
         (None when not given) for consumers that need the radial projector
         tables, e.g. the k·p head source (∂V_NL/∂k).
+    spectral, dense_max_dim, dense_cache_bytes : the spectral route of the
+        moments / χ_H kernels (``ctx['spectral_backend']``: auto | dense |
+        chebyshev; :func:`spectral_backend`), the auto threshold on
+        ns·ngkmax (default :data:`DENSE_MAX_DIM`) and the per-device bytes the
+        cached dense eigenvectors may hold (default :data:`DENSE_CACHE_BYTES`).
 
     Returns
     -------
@@ -211,7 +218,8 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
                grid=grid, N=int(np.prod(grid)), sphere_tx=sphere_tx,
                kvecs=kvecs, vol=float(crystal.cell_volume),
                n_deg=2 if ns == 1 else 1, vector_batch=vector_batch,
-               vnl_setup=vnl_setup)
+               vnl_setup=vnl_setup, **_spectral_keys(spectral, dense_max_dim,
+                                                     dense_cache_bytes))
 
     # ── spectral interval per k: a_k from the retained/excluded split ──
     t0 = time.perf_counter()
@@ -304,7 +312,9 @@ def assemble_high_band_context_sharded(row_inputs, kvecs, *, n_occ, crystal, mes
                                        spectral_margin: float = 0.0,
                                        degenerate_tol: float = 1e-6,
                                        vector_batch: int | None = None,
-                                       vnl_setup=None):
+                                       vnl_setup=None, spectral: str = "auto",
+                                       dense_max_dim: int | None = None,
+                                       dense_cache_bytes: float | None = None):
     """The high-band context with its per-k content DISTRIBUTED over ``mesh``.
 
     Same quantities as :func:`assemble_high_band_context`, but the k rows
@@ -450,7 +460,8 @@ def assemble_high_band_context_sharded(row_inputs, kvecs, *, n_occ, crystal, mes
                n_occ=int(n_occ), n_L=nL, ns=ns, ngkmax=ngk, grid=grid,
                N=int(np.prod(grid)), sphere_tx=sphere_tx, kvecs=kvecs,
                vol=float(crystal.cell_volume), n_deg=2 if ns == 1 else 1,
-               vector_batch=vector_batch, vnl_setup=vnl_setup)
+               vector_batch=vector_batch, vnl_setup=vnl_setup,
+               **_spectral_keys(spectral, dense_max_dim, dense_cache_bytes))
     ctx["diagnostics"] = dict(
         orthonormality_max=float(gather_rows(orth)[real].max()),
         eigen_residual_max=float(resid_all[real].max()),
@@ -463,6 +474,16 @@ def assemble_high_band_context_sharded(row_inputs, kvecs, *, n_occ, crystal, mes
     for key in ("rho_G", "rho_mask", "kmq", "G0t"):
         host[key] = ctx.pop("_" + key)
     return ctx
+
+
+def _spectral_keys(spectral, dense_max_dim, dense_cache_bytes):
+    spectral = str(spectral or "auto").strip().lower()
+    if spectral not in SPECTRAL_BACKENDS:
+        raise ValueError(f"GATE high_band_spectral_value: got {spectral!r}; want one of "
+                         f"{SPECTRAL_BACKENDS}")
+    return dict(spectral_backend=spectral,
+                dense_max_dim=int(dense_max_dim or DENSE_MAX_DIM),
+                dense_cache_bytes=float(dense_cache_bytes or DENSE_CACHE_BYTES))
 
 
 def _q_tables(kvecs, crystal, grid, qvecs, rho_cutoff_ry):
@@ -662,7 +683,8 @@ _moments_high_jit = jax.jit(_moments_high_core, static_argnames=(
 
 def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
                            consume=None, init=None, mesh=None, k_block=None,
-                           vector_batch=None, memory_budget=None, source_axes="auto"):
+                           vector_batch=None, memory_budget=None, source_axes="auto",
+                           backend=None):
     """Streamed Chebyshev moments of the lifted H on Q-projected sources, all k at once.
 
     ``μ_ℓ = (QS)^† T_ℓ(Ĥ_k) (QS)`` with ``Ĥ_k = (H_lift,k − c_k)/s_k`` on the
@@ -716,9 +738,22 @@ def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
         ``"auto"`` picks the split with the least row padding (rows only
         when ``nk`` fills the devices).
 
+    backend : ``None`` (the context's ``spectral_backend``), ``"auto"``,
+        ``"dense"`` or ``"chebyshev"`` (:func:`spectral_backend`).  Dense: the
+        same sums from the exact eigenpairs of the dense H_lift,k' — the
+        series ``Σ_ℓ coef_ℓ T_ℓ`` evaluated at the eigenvalues, no H
+        applications (module section "Dense spectral backend"); every form
+        above is served (``consume``/per-source tables on one device); the
+        k' rows of a mesh are sharded over all its devices (``source_axes``,
+        ``k_block``, ``vector_batch`` are Chebyshev-only knobs and ignored).
+
     ``μ_0 = (QS)^†(QS)`` is the ``⟨s|Q|s⟩`` of the static-limit complement.
     """
     arr = ctx["arr"]
+    if spectral_backend(ctx, backend) == "dense":
+        return _dense_moments(ctx, S, n_moments=n_moments, coef=coef, gram=gram,
+                              consume=consume, init=init, mesh=mesh,
+                              memory_budget=memory_budget)
     if ctx.get("sharded"):
         _check_ctx_mesh(ctx, mesh)
     if consume is not None and k_block:
@@ -975,6 +1010,8 @@ def _chi_core(phi, coef, a, b, ops, hargs, psi_L, e_L, lam_star, *, sphere_tx, r
     if backend == "chebyshev":
         X = _resolvent_chebyshev(S, coef, a, b, hargs, psi_L, e_L, lam_star,
                                  sphere_tx=sphere_tx, vector_batch=vector_batch)
+    elif backend == "dense":
+        X = _dense_resolvent(S, coef, ops["e_src"], z)       # coef = cached (w, U, valid)
     else:
         op = _delta_op(hargs, psi_L, e_L, lam_star, ops["e_src"], S.shape,
                        sphere_tx=sphere_tx, vector_batch=vector_batch)
@@ -1270,7 +1307,7 @@ def _chi_mesh_fn(mesh, sphere_tx, rho_tx, grid, vector_batch, backend, z, tol, m
     axes, K, R, hspec = _mesh_specs(mesh, e_treedef)
     ops_spec = dict(u_src=K, e_src=K, kbar2=K, G0t=K, rho_G=R, rho_mask_q=R,
                     hsph=(K, K, K, K))
-    coef_spec = K if backend == "chebyshev" else R
+    coef_spec = K if backend in ("chebyshev", "dense") else R
 
     def body(phi, coef, a, b, ops, hargs, psi_L, e_L, lam_star):
         return _chi_core(phi, coef, a, b, ops, hargs, psi_L, e_L, lam_star,
@@ -1362,7 +1399,8 @@ def _chi_sharded_q_operands(ctx, iq, mesh, rows):
                 hsph=(rows["Gx"], rows["Gy"], rows["Gz"], rows["mask"]))
 
 
-_SOLVER_VECTORS = {("chebyshev", False): 5, ("chebyshev", True): 5, ("cg", False): 7,
+_SOLVER_VECTORS = {("dense", False): 4, ("dense", True): 4,
+                   ("chebyshev", False): 5, ("chebyshev", True): 5, ("cg", False): 7,
                    ("cg", True): 11, ("bicgstab", False): 7, ("bicgstab", True): 12}
 
 
@@ -1419,7 +1457,7 @@ def _chi_executable(ctx, args, *, backend, z, tol, maxiter, fb, vb, prefactor, m
     """AOT-compiled χ_H kernel for a (D, fb) field block, cached on the context
     (``_chi_jit``, or the row-sharded ``shard_map`` kernel on ``mesh``)."""
     cache = ctx.setdefault("_chi_exec", {})
-    key = (backend, z, tol, maxiter, fb, vb, tuple(args[1].shape), mesh)
+    key = (backend, z, tol, maxiter, fb, vb, _shape_key(args[1]), mesh)
     if key not in cache:
         t0 = time.perf_counter()
         if mesh is None:
@@ -1471,7 +1509,7 @@ def _chi_plan(ctx, args, r, *, backend, z, tol, maxiter, field_block, memory_bud
     rows = None if mesh is None else _mesh_operands(ctx, mesh)[0] // _mesh_axes(mesh)[1]
     plans = ctx.setdefault("_chi_plans", {})
     pkey = (backend, z, tol, maxiter, field_block, None if budget is None else
-            round(budget / 2 ** 30), tuple(args[1].shape), mesh)
+            round(budget / 2 ** 30), _shape_key(args[1]), mesh)
     if pkey in plans:
         fb, vb = plans[pkey]
     else:
@@ -1526,8 +1564,13 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
         (``ctx['D']`` rows: ascending flat FFT-box index, G = 0 at row 0, the
         ``common.coulomb_sphere`` / ζ order; rows ≥ ``ctx['ngk_q'][iq]`` are
         pad and ignored), r fields.
-    backend : ``"chebyshev"`` (certified polynomial, ``tol`` = relative
-        coefficient accuracy on the interval), ``"cg"`` (static: TPA-PCG;
+    backend : ``"chebyshev"`` (the spectral route: certified polynomial,
+        ``tol`` = relative coefficient accuracy on the interval — served by the
+        exact dense eigenbasis instead when the context's spectral backend
+        resolves to ``dense`` (:func:`spectral_backend`) and the eigenvectors
+        of every row fit ``ctx['dense_cache_bytes']``), ``"dense"`` (that
+        eigenbasis, exact: ``U diag(1/(λ−ε−z) + 1/(λ−ε+z)) U^†``, refused when
+        it does not fit), ``"cg"`` (static: TPA-PCG;
         iu: unpreconditioned multi-shift CG serving ±iu from one Krylov space),
         or ``"bicgstab"`` (static: TPA-PCG; iu: two BiCGStab solves with the
         shifted kinetic diagonal ``1/(T_G + a_k − ε_v ∓ iu)``).
@@ -1561,10 +1604,26 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
     phi = jnp.asarray(phi, jnp.complex128)
     if phi.ndim != 2 or phi.shape[0] != ctx["D"]:
         raise ValueError(f"phi must be (D={ctx['D']}, r); got {phi.shape}")
-    if backend not in ("chebyshev", "cg", "bicgstab"):
-        raise ValueError(f"backend must be chebyshev|cg|bicgstab, got {backend!r}")
+    if backend not in ("chebyshev", "cg", "bicgstab", "dense"):
+        raise ValueError(f"backend must be chebyshev|cg|bicgstab|dense, got {backend!r}")
     z = complex(z)
     arr = ctx["arr"]
+    if ctx.get("sharded"):
+        _check_ctx_mesh(ctx, mesh)
+    multi = mesh is not None and mesh.devices.size > 1
+    eig = None
+    if backend == "dense" or (backend == "chebyshev" and spectral_backend(ctx) == "dense"):
+        eig = dense_spectrum(ctx, mesh if multi else None)
+        if eig is not None:
+            backend = "dense"
+        elif backend == "dense":
+            n = int(ctx["ns"]) * int(ctx["ngkmax"])
+            raise ValueError(
+                f"GATE high_band_dense_memory: the eigenvectors of every k' row (n = {n}) "
+                f"exceed dense_cache_bytes = "
+                f"{float(ctx.get('dense_cache_bytes') or DENSE_CACHE_BYTES) / 2**30:.2f} GiB "
+                "per device; chi_H reuses them for every q, z and field block; fix: more "
+                "devices, a larger dense_cache_bytes, or backend chebyshev")
     info = dict(backend=backend, z=z)
     if backend == "chebyshev":
         coef, tail, degree = plan_chi_chebyshev(ctx, iq, z, rtol=tol)
@@ -1574,16 +1633,15 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
         coef_j = jnp.zeros((1, 1, 1))
     pref = -float(ctx["n_deg"]) / float(ctx["nk"])
     r = phi.shape[1]
-    if ctx.get("sharded"):
-        _check_ctx_mesh(ctx, mesh)
-    multi = mesh is not None and mesh.devices.size > 1
     if multi:
         args = (phi,) + _chi_mesh_args(ctx, iq, coef_j, mesh)[1:]
+        if eig is not None:
+            args = (phi, eig) + args[2:]
     else:
         mesh = None
         ops = _q_operands(ctx, iq)
-        args = (phi, coef_j, arr["a"], arr["b"], ops, _h_args(arr), arr["psi_L"],
-                arr["e_L"], arr["lam_star"])
+        args = (phi, coef_j if eig is None else eig, arr["a"], arr["b"], ops, _h_args(arr),
+                arr["psi_L"], arr["e_L"], arr["lam_star"])
     t0 = time.perf_counter()
     fb, vb, compiled, need = _chi_plan(ctx, args, r, backend=backend, z=z, tol=float(tol),
                                        maxiter=int(maxiter), field_block=field_block,
@@ -1611,10 +1669,540 @@ def apply_chi_high(ctx, iq, z, phi, *, backend="chebyshev", tol=1e-10, maxiter=1
     if return_info:
         rho.block_until_ready()
         info["wall_s"] = time.perf_counter() - t0
-        if backend != "chebyshev":
+        if backend in ("cg", "bicgstab"):
             info["solver"] = sinfo
         return rho, info
     return rho
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Dense spectral backend: exact eigenpairs of H_lift,k (small cells)
+# ═══════════════════════════════════════════════════════════════════════
+#
+# When ns·ngkmax is small (Si SOC 4×4×4: 1176; Si8: ≈4700) the excluded space
+# is small enough to DIAGONALISE.  A dense H_lift,k' — the operator the
+# Chebyshev recurrence applies, built column by column from the same
+# ``_h_stack`` applications plus the same lift — and one eigh per k' replace
+# ⌊p/2⌋ H applications per source of the moments, and the polynomial / Krylov
+# solves of χ_H.  With P = U^†(QS) (all physical eigenpairs, U the eigenvectors):
+#
+#     Σ_ℓ c_jℓ μ_ℓ = P^† diag(f_j(λ)) P,      f_j(λ) = Σ_ℓ c_jℓ T_ℓ(λ̂)
+#
+# — the SAME series at the exact eigenvalues (parity with the Chebyshev route
+# at rounding) — or with an exact kernel A(λ) (:func:`spectral_sum_high`, no
+# polynomial).  The n_L lifted retained eigenpairs are kept: QS has no
+# component on them, while dropping them by overlap would cut an excluded
+# partner that is near-degenerate with λ* = a_k.  Nothing goes to disk.  The
+# eigenvectors are discarded after each k' unless the whole set fits
+# ``ctx['dense_cache_bytes']`` per device (default 4 GiB): then it stays in
+# device memory for the life of the context, and χ_H reuses it for every q, z
+# and field block.
+
+SPECTRAL_BACKENDS = ("auto", "dense", "chebyshev")
+#: ``auto``: dense when ns·ngkmax is at most this (memory ~ 3 (ns·ngkmax)² · 16 B
+#: per device for one k'; eigh ~ 10 (ns·ngkmax)³ flops per k').
+DENSE_MAX_DIM = 8000
+DENSE_CACHE_BYTES = 4 * 2 ** 30
+DENSE_COL_CHUNK = 128
+_DENSE_ENCLOSURE_TOL = 1e-6
+_DENSE_LAM_WINDOW = 1e-6          # Ry: the λ* eigenspace of the retained-set check
+_DENSE_DIAG = ("x_min", "x_max", "retained_leak", "retained_dlam", "n_window",
+               "first_excluded", "n_physical", "retained_resid")
+
+
+def spectral_backend(ctx, backend=None):
+    """``"dense"`` or ``"chebyshev"``: the route of the spectral kernels on this context.
+
+    ``backend`` (default ``ctx['spectral_backend']``, else ``"auto"``):
+    ``"auto"`` is dense when ``ns·ngkmax ≤ ctx['dense_max_dim']``
+    (default :data:`DENSE_MAX_DIM`)."""
+    b = str(backend or ctx.get("spectral_backend") or "auto").strip().lower()
+    if b not in SPECTRAL_BACKENDS:
+        raise ValueError(f"GATE high_band_spectral_value: got {b!r}; want one of "
+                         f"{SPECTRAL_BACKENDS}")
+    if b == "auto":
+        n = int(ctx["ns"]) * int(ctx["ngkmax"])
+        b = "dense" if n <= int(ctx.get("dense_max_dim") or DENSE_MAX_DIM) else "chebyshev"
+    return b
+
+
+def _dense_h_row(c, V_scf, vnl_E, *, ns, sphere_tx, vector_batch, col_chunk):
+    """Dense H_k (n, n), n = ns·ngkmax, of ONE row: column j = ``_h_stack`` of e_j."""
+    ngk = int(c["T"].shape[-1])
+    n = ns * ngk
+    cc = max(1, min(int(col_chunk), n))
+    nch = -(-n // cc)
+    hargs = (c["T"][None], c["Gx"][None], c["Gy"][None], c["Gz"][None], c["Z"][None],
+             c["mask"][None], V_scf, vnl_E)
+
+    def chunk(i):
+        j = i * cc + jnp.arange(cc)
+        E = (j[:, None] == jnp.arange(n)[None, :]).astype(jnp.complex128)
+        HE = _h_stack(E.reshape(1, cc, ns, ngk), *hargs, sphere_tx=sphere_tx,
+                      vector_batch=vector_batch)
+        return HE.reshape(cc, n)
+    cols = lax.map(chunk, jnp.arange(nch)).reshape(nch * cc, n)[:n]
+    return cols.T
+
+
+def _dense_eig_row(c, V_scf, vnl_E, *, ns, sphere_tx, vector_batch, col_chunk):
+    """``(w, U, valid, diag)`` of H_lift on one row's sphere.
+
+    Pad slots (``mask`` false) are decoupled and parked above ``b_k``;
+    ``valid`` marks the physical eigenvectors (weight > ½ on the sphere).
+    ``diag`` (:data:`_DENSE_DIAG`): the physical spectrum on the row's
+    Chebyshev variable (x_min, x_max; [−1, 1] when [a_k, b_k] encloses it);
+    the retained-set consistency, insensitive to an excluded state
+    degenerate with λ* = a_k: ψ_L outside the λ* eigenspace
+    (max_b ‖(1 − Π_{|λ−λ*|≤δ})ψ_b‖², δ = :data:`_DENSE_LAM_WINDOW`), the n_L
+    lowest eigenvalues vs λ* (max |λ_i − λ*|, i < n_L — the lifted retained
+    eigenvalues), the eigenspace size, and the lifted residual
+    max_b ‖(H_lift − λ*)ψ_b‖ (= ‖Hψ_b − ε_b ψ_b‖); the first excluded
+    eigenvalue λ_{n_L}; the physical count."""
+    from distrib_la import eigh_local
+    H = _dense_h_row(c, V_scf, vnl_E, ns=ns, sphere_tx=sphere_tx,
+                     vector_batch=vector_batch, col_chunk=col_chunk)
+    n = H.shape[0]
+    psi = c["psi_L"]
+    Pm = psi.reshape(psi.shape[0], n).T                                  # (n, n_L)
+    lift = (c["lam_star"] - c["e_L"]).astype(H.dtype)
+    H = H + (Pm * lift[None, :]) @ jnp.conj(Pm).T
+    m = jnp.tile(c["mask"], ns)
+    H = jnp.where(m[:, None] & m[None, :], H, 0.0)
+    H = 0.5 * (H + jnp.conj(H).T)
+    a, b = c["a"], c["b"]
+    H = H + jnp.diag(jnp.where(m, 0.0, 2.0 * jnp.abs(b) + 1.0).astype(H.dtype))
+    w, U = eigh_local(H)
+    valid = jnp.sum(jnp.where(m[:, None], jnp.abs(U) ** 2, 0.0), axis=0) > 0.5
+    O2 = jnp.abs(jnp.conj(U).T @ Pm) ** 2                                # (n, n_L)
+    nL = int(Pm.shape[1])
+    lam = c["lam_star"]
+    win = (jnp.abs(w - lam) <= _DENSE_LAM_WINDOW) & valid
+    half = 0.5 * (b - a)
+    x = (w - 0.5 * (a + b)) / jnp.where(half > 0, half, 1.0)
+    leak = jnp.max(1.0 - jnp.sum(jnp.where(win[:, None], O2, 0.0), axis=0))
+    resid = jnp.sqrt(jnp.max(jnp.sum(jnp.where(valid, (w - lam) ** 2, 0.0)[:, None] * O2,
+                                     axis=0)))
+    diag = jnp.stack([
+        jnp.min(jnp.where(valid, x, jnp.inf)), jnp.max(jnp.where(valid, x, -jnp.inf)),
+        leak, jnp.max(jnp.abs(w[:nL] - lam)), jnp.sum(win).astype(jnp.float64),
+        w[nL], jnp.sum(valid).astype(jnp.float64), resid])
+    return w, U, valid, diag
+
+
+def _cheb_table(x, p1):
+    """``T_ℓ(x)`` for ℓ < p1: (p1, *x.shape)."""
+    t0 = jnp.ones_like(x)
+    if p1 == 1:
+        return t0[None]
+
+    def step(carry, _):
+        tm, t = carry
+        tn = 2.0 * x * t - tm
+        return (t, tn), tn
+    _, rest = lax.scan(step, (t0, x), None, length=p1 - 2)
+    return jnp.concatenate([t0[None], x[None], rest], axis=0)
+
+
+def _dense_weights(w, valid, a, b, coef_row, kernel):
+    """``(n_acc, n)``: the kernel at the eigenvalues (``kernel(λ)``, exact) or the
+    Chebyshev series ``coef_row (n_acc, p+1)`` on [a, b]; pad entries are finite."""
+    if kernel is not None:
+        return kernel(jnp.where(valid, w, a))
+    half = 0.5 * (b - a)
+    x = jnp.where(valid, (w - 0.5 * (a + b)) / jnp.where(half > 0, half, 1.0), 0.0)
+    T = _cheb_table(x, int(coef_row.shape[-1]))
+    return jnp.einsum("jl,ln->jn", coef_row, T.astype(coef_row.dtype))
+
+
+def _dense_contract(P, F, gram):
+    """``P^† diag(F_j) P`` per row j of F (gram) or ``Σ_n F_jn |P_n·|²``."""
+    if gram:
+        return lax.map(lambda f: jnp.conj(P).T @ (f[:, None] * P), F)
+    return F @ (jnp.abs(P) ** 2)
+
+
+def _dense_rows_core(S, coef, rows, rep, eig, *, ns, sphere_tx, vector_batch, col_chunk,
+                     gram, coef_mode, kernel):
+    """Dense moment sums of the rows present: ``((n_acc, rows, …), diag (rows, 7))``.
+
+    ``eig`` = cached ``(w, U, valid)`` rows, or None (each row decomposed in
+    turn, its eigenvectors dropped before the next)."""
+    nrow, r = int(S.shape[0]), int(S.shape[1])
+    S = _project(S, rows["psi_L"]).reshape(nrow, r, -1)
+    xs = dict(rows, S=S)
+    if eig is not None:
+        xs = dict(S=S, a=rows["a"], b=rows["b"], w=eig[0], U=eig[1], valid=eig[2])
+    if coef_mode == "rows":
+        xs["coef"] = jnp.moveaxis(coef, 1, 0)
+    kw = dict(ns=ns, sphere_tx=sphere_tx, vector_batch=vector_batch, col_chunk=col_chunk)
+
+    def one(c):
+        if eig is None:
+            w, U, valid, dg = _dense_eig_row(c, rep[0], rep[1], **kw)
+        else:
+            w, U, valid = c["w"], c["U"], c["valid"]
+            dg = jnp.zeros((len(_DENSE_DIAG),), jnp.float64)
+        P = jnp.where(valid[:, None], jnp.conj(U).T @ c["S"].T, 0.0)
+        cr = c["coef"] if coef_mode == "rows" else coef
+        F = _dense_weights(w, valid, c["a"], c["b"], cr, kernel)
+        return _dense_contract(P, F, gram).astype(jnp.complex128), dg
+    out, dg = lax.map(one, xs)
+    return jnp.moveaxis(out, 0, 1), dg
+
+
+_DENSE_STATIC = ("ns", "sphere_tx", "vector_batch", "col_chunk")
+_dense_rows_jit = jax.jit(_dense_rows_core, static_argnames=_DENSE_STATIC + (
+    "gram", "coef_mode", "kernel"))
+
+
+def _dense_eig_core(rows, rep, *, ns, sphere_tx, vector_batch, col_chunk):
+    kw = dict(ns=ns, sphere_tx=sphere_tx, vector_batch=vector_batch, col_chunk=col_chunk)
+    return lax.map(lambda c: _dense_eig_row(c, rep[0], rep[1], **kw), dict(rows))
+
+
+_dense_eig_jit = jax.jit(_dense_eig_core, static_argnames=_DENSE_STATIC)
+
+
+def _dense_project_core(S, rows, rep, eig, *, ns, sphere_tx, vector_batch, col_chunk):
+    """``(P (rows, n, r), x (rows, n), diag)`` for the streamed forms (one device)."""
+    nrow, r = int(S.shape[0]), int(S.shape[1])
+    S = _project(S, rows["psi_L"]).reshape(nrow, r, -1)
+    xs = dict(rows, S=S)
+    if eig is not None:
+        xs = dict(S=S, a=rows["a"], b=rows["b"], w=eig[0], U=eig[1], valid=eig[2])
+    kw = dict(ns=ns, sphere_tx=sphere_tx, vector_batch=vector_batch, col_chunk=col_chunk)
+
+    def one(c):
+        if eig is None:
+            w, U, valid, dg = _dense_eig_row(c, rep[0], rep[1], **kw)
+        else:
+            w, U, valid = c["w"], c["U"], c["valid"]
+            dg = jnp.zeros((len(_DENSE_DIAG),), jnp.float64)
+        P = jnp.where(valid[:, None], jnp.conj(U).T @ c["S"].T, 0.0)
+        half = 0.5 * (c["b"] - c["a"])
+        x = jnp.where(valid, (w - 0.5 * (c["a"] + c["b"])) / jnp.where(half > 0, half, 1.0),
+                      0.0)
+        return P, x, dg
+    return lax.map(one, xs)
+
+
+_dense_project_jit = jax.jit(_dense_project_core, static_argnames=_DENSE_STATIC)
+
+
+def _dense_stream_core(P, x, coef, init, *, n, gram, consume):
+    """:func:`solvers.high_band_resolvent.chebyshev_moments`'s contract (``consume``
+    called in ascending ℓ; ℓ a Python int at 0, 1 and n−1) from the eigenbasis."""
+    from solvers.high_band_resolvent import _lead
+    absP = None if gram else jnp.abs(P) ** 2
+
+    def mu(t):
+        if gram:
+            return jnp.einsum("kni,knj->kij", jnp.conj(P), t[..., None] * P)
+        return jnp.einsum("kn,kni->ki", t, absP).astype(jnp.complex128)
+    t0 = jnp.ones_like(x)
+    mu0 = mu(t0)
+    if coef is not None:
+        nd = 1 + mu0.ndim
+
+        def consume(acc, ell, m):
+            cl = lax.dynamic_index_in_dim(coef, ell, axis=coef.ndim - 1, keepdims=False)
+            return acc + _lead(cl, nd).astype(acc.dtype) * m[None]
+        init = jnp.zeros((coef.shape[0],) + mu0.shape, jnp.complex128)
+    elif consume is None:
+        init = jnp.zeros((n,) + mu0.shape, mu0.dtype)
+
+        def consume(acc, ell, m):
+            return lax.dynamic_update_index_in_dim(acc, m.astype(acc.dtype), ell, 0)
+    carry = consume(init, 0, mu0)
+    if n == 1:
+        return carry
+    carry = consume(carry, 1, mu(x))
+    if n == 2:
+        return carry
+
+    def body(ell, st):
+        tm, t, c = st
+        tn = 2.0 * x * t - tm
+        return t, tn, consume(c, ell, mu(tn))
+    tm, t, carry = lax.fori_loop(2, n - 1, body, (t0, x, carry))
+    return consume(carry, n - 1, mu(2.0 * x * t - tm))
+
+
+_dense_stream_jit = jax.jit(_dense_stream_core, static_argnames=("n", "gram", "consume"))
+
+
+def _dense_knobs(ctx):
+    return dict(ns=int(ctx["ns"]), sphere_tx=ctx["sphere_tx"],
+                vector_batch=ctx["vector_batch"],
+                col_chunk=int(ctx.get("dense_col_chunk") or DENSE_COL_CHUNK))
+
+
+def _dense_operands(ctx, mesh):
+    """``(n_rows, rows, rep)``: the whole context, or row-sharded on ``mesh`` (all axes)."""
+    if mesh is None:
+        arr = ctx["arr"]
+        return ctx["nk"], {k: arr[k] for k in _ROW_KEYS}, (arr["V_scf"], arr["vnl_E"])
+    nkp, rows, rep = _mesh_operands(ctx, mesh)
+    return nkp, rows, (rep["V_scf"], rep["vnl_E"])
+
+
+@functools.lru_cache(maxsize=None)
+def _dense_eig_mesh_fn(mesh, e_treedef, ns, sphere_tx, vector_batch, col_chunk):
+    from jax import shard_map
+    axes, K, R, _ = _mesh_specs(mesh, e_treedef)
+    E = jax.tree_util.tree_unflatten(e_treedef, [R] * e_treedef.num_leaves)
+    kw = dict(ns=ns, sphere_tx=sphere_tx, vector_batch=vector_batch, col_chunk=col_chunk)
+    return jax.jit(shard_map(lambda rows, rep: _dense_eig_core(rows, rep, **kw), mesh=mesh,
+                             in_specs=({k: K for k in _ROW_KEYS}, (R, E)),
+                             out_specs=(K, K, K, K), check_vma=False))
+
+
+@functools.lru_cache(maxsize=None)
+def _dense_rows_mesh_fn(mesh, e_treedef, cached, gram, coef_mode, kernel, ns, sphere_tx,
+                        vector_batch, col_chunk):
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    axes, K, R, _ = _mesh_specs(mesh, e_treedef)
+    E = jax.tree_util.tree_unflatten(e_treedef, [R] * e_treedef.num_leaves)
+    kw = dict(ns=ns, sphere_tx=sphere_tx, vector_batch=vector_batch, col_chunk=col_chunk,
+              gram=gram, coef_mode=coef_mode, kernel=kernel)
+    coef_spec = P(None, axes) if coef_mode == "rows" else R
+    rows_spec = {k: K for k in _ROW_KEYS}
+    if cached:
+        def body(S, coef, rows, eig):
+            return _dense_rows_core(S, coef, rows, None, eig, **kw)
+        last = (K, K, K)
+    else:
+        def body(S, coef, rows, rep):
+            return _dense_rows_core(S, coef, rows, rep, None, **kw)
+        last = (R, E)
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(K, coef_spec, rows_spec, last),
+                             out_specs=(P(None, axes), K), check_vma=False))
+
+
+def _dense_host_diag(dg):
+    if isinstance(dg, jax.Array) and not dg.is_fully_addressable:
+        from common.collectives import gather_to_host
+        return np.asarray(gather_to_host(dg))
+    return np.asarray(dg)
+
+
+def _dense_record(ctx, dg, wall, *, what):
+    """Summarise the per-row checks (real rows only) into ``ctx['dense_diag']`` and log."""
+    nk = int(ctx["nk"])
+    d = _dense_host_diag(dg)[:nk]
+    a = np.asarray(_host(ctx, "a"))[:nk]
+    rep = dict(rows=nk, n=int(ctx["ns"]) * int(ctx["ngkmax"]),
+               x_min=float(d[:, 0].min()), x_max=float(d[:, 1].max()),
+               retained_leak_max=float(d[:, 2].max()),
+               retained_dlam_max=float(d[:, 3].max()),
+               retained_resid_max=float(d[:, 7].max()),
+               n_window=(int(d[:, 4].min()), int(d[:, 4].max())),
+               n_physical=(int(d[:, 6].min()), int(d[:, 6].max())),
+               first_excluded_minus_a=(float((d[:, 5] - a).min()),
+                                       float((d[:, 5] - a).max())),
+               wall_s=float(wall), what=what)
+    ctx["dense_diag"] = rep
+    msg = (f"  [high-band] dense spectrum ({what}): {nk} k' x n {rep['n']}, "
+           f"{wall:.1f} s; retained check (n_L {ctx['n_L']}): lowest n_L eigenvalues - lam* "
+           f"<= {rep['retained_dlam_max']:.1e} Ry, ||(H_lift - lam*) psi_L|| <= "
+           f"{rep['retained_resid_max']:.1e} Ry, psi_L outside the lam* eigenspace (dim "
+           f"{rep['n_window'][0]}..{rep['n_window'][1]}) <= {rep['retained_leak_max']:.1e}; "
+           f"physical spectrum on [a,b]: x in [{rep['x_min']:.9f}, {rep['x_max']:.9f}]; "
+           f"first excluded - a_k in [{rep['first_excluded_minus_a'][0]:.2e}, "
+           f"{rep['first_excluded_minus_a'][1]:.2e}] Ry")
+    log.info(msg)
+    if rep["retained_dlam_max"] > 1e-6 or rep["retained_leak_max"] > 1e-6:
+        log.warning("  [high-band] dense spectrum: the retained Psi_L is not an eigenbasis of "
+                    "this H to 1e-6 (the Chebyshev route computes the same lifted object)")
+    return rep
+
+
+def _dense_gate_enclosure(ctx):
+    """Polynomial (``coef``) forms only: the series is certified on [a, b]."""
+    rep = ctx.get("dense_diag")
+    if rep and (rep["x_min"] < -1.0 - _DENSE_ENCLOSURE_TOL
+                or rep["x_max"] > 1.0 + _DENSE_ENCLOSURE_TOL):
+        raise ValueError(
+            f"GATE high_band_dense_enclosure: the dense spectrum of H_lift lies on "
+            f"x in [{rep['x_min']:.9f}, {rep['x_max']:.9f}] of the certified [a_k, b_k]; "
+            f"want [-1, 1] to {_DENSE_ENCLOSURE_TOL:g}; why: the Chebyshev coefficients "
+            "are certified only inside it (the Chebyshev route would diverge too); fix: "
+            "report the deck (the interval bound is wrong)")
+
+
+def _shape_key(x):
+    return tuple(tuple(v.shape) for v in jax.tree_util.tree_leaves(x))
+
+
+def dense_spectrum(ctx, mesh=None, *, force=False):
+    """Cached eigenpairs ``(w (rows, n), U (rows, n, n), valid (rows, n))`` of H_lift for
+    every k' row, or None when they exceed ``ctx['dense_cache_bytes']`` per device
+    (default :data:`DENSE_CACHE_BYTES`; ``force`` ignores it).
+
+    Built once per (context, mesh) and kept in device memory (never on disk);
+    the per-row checks land in ``ctx['dense_diag']``.  ``mesh``: rows sharded
+    over all its devices (padded like the Chebyshev mesh path)."""
+    mesh = mesh if (mesh is not None and mesh.devices.size > 1) else None
+    if ctx.get("sharded"):
+        _check_ctx_mesh(ctx, mesh)
+    cache = ctx.setdefault("_mom_dense", {})
+    if mesh in cache:
+        return cache[mesh]
+    nkp, rows, rep = _dense_operands(ctx, mesh)
+    n = int(ctx["ns"]) * int(ctx["ngkmax"])
+    nd = 1 if mesh is None else int(mesh.devices.size)
+    per_dev = 16.0 * (nkp // nd) * n * n
+    limit = float(ctx.get("dense_cache_bytes") or DENSE_CACHE_BYTES)
+    if per_dev > limit and not force:
+        return None
+    t0 = time.perf_counter()
+    kw = _dense_knobs(ctx)
+    if mesh is None:
+        w, U, valid, dg = _dense_eig_jit(rows, rep, **kw)
+    else:
+        fn = _dense_eig_mesh_fn(mesh, jax.tree_util.tree_structure(rep[1]), kw["ns"],
+                                kw["sphere_tx"], kw["vector_batch"], kw["col_chunk"])
+        w, U, valid, dg = fn(rows, rep)
+    U.block_until_ready()
+    _dense_record(ctx, dg, time.perf_counter() - t0,
+                  what=f"cached, {per_dev / 2**30:.2f} GiB/device")
+    cache[mesh] = (w, U, valid)
+    return cache[mesh]
+
+
+def _dense_moments(ctx, S, *, n_moments, coef, gram, consume, init, mesh, kernel=None,
+                   memory_budget=None):
+    """The dense route of :func:`chebyshev_moments_high` / :func:`spectral_sum_high`."""
+    multi = mesh is not None and mesh.devices.size > 1
+    mesh = mesh if multi else None
+    if ctx.get("sharded"):
+        _check_ctx_mesh(ctx, mesh)
+    nk = int(ctx["nk"])
+    if kernel is not None:
+        mode = None
+    elif coef is None:
+        if n_moments is None:
+            raise ValueError("give n_moments (with consume/init) or coef")
+        if consume is None:
+            coef, mode = np.eye(int(n_moments)), "shared"      # stacked = identity rows
+        else:
+            mode = "stream"
+    else:
+        coef = jnp.asarray(coef)
+        if coef.ndim == 3 and int(coef.shape[1]) == 1:
+            coef = coef[:, 0]
+        if coef.ndim == 2:
+            mode = "shared"
+        elif coef.ndim == 3 and int(coef.shape[1]) == nk:
+            mode = "rows"
+        else:
+            mode = "stream"                                    # per-source / per-element rows
+    if consume is not None and kernel is not None:
+        raise ValueError("pass kernel= or consume=, not both")
+    if mode != "stream" and consume is not None:
+        raise ValueError("consume= takes no coef")
+    kw = _dense_knobs(ctx)
+    eig = dense_spectrum(ctx, mesh)
+    if mode is not None:
+        if eig is not None:
+            _dense_gate_enclosure(ctx)
+    t0 = time.perf_counter()
+    if mode == "stream":
+        if multi:
+            raise ValueError("chebyshev_moments_high(mesh=..., dense): a consume hook or a "
+                             "per-source coefficient table runs on one device")
+        _, rows, rep = _dense_operands(ctx, None)
+        P, x, dg = _dense_project_jit(jnp.asarray(S, jnp.complex128), rows,
+                                      None if eig is not None else rep, eig, **kw)
+        if eig is None:
+            _dense_record(ctx, dg, time.perf_counter() - t0, what="per k', not kept")
+            _dense_gate_enclosure(ctx)
+        n = int(coef.shape[-1]) if coef is not None else int(n_moments)
+        return _dense_stream_jit(P, x, None if coef is None else jnp.asarray(coef), init,
+                                 n=n, gram=bool(gram), consume=consume)
+    coef_j = jnp.zeros((1,)) if mode is None else jnp.asarray(coef)
+    n_src = int(S.shape[1])
+    lead = 1 if mode is None else int(coef_j.shape[0])
+    budget = _device_budget(memory_budget, mesh)
+    nd = 1 if mesh is None else int(mesh.devices.size)
+    out_bytes = 16.0 * lead * (-(-nk // nd)) * n_src * (n_src if gram else 1)
+    if budget is not None and out_bytes > budget:
+        raise ValueError(
+            f"GATE high_band_memory: the moments output alone is {out_bytes / 2**30:.3g} GiB "
+            f"per device; want <= {budget / 2**30:.3g} GiB; fix: call with a subset of k' "
+            "rows or of the coefficient rows (tau nodes) per pass, or more devices")
+    if mesh is None:
+        _, rows, rep = _dense_operands(ctx, None)
+        out, dg = _dense_rows_jit(jnp.asarray(S, jnp.complex128), coef_j, rows,
+                                  None if eig is not None else rep, eig, gram=bool(gram),
+                                  coef_mode=mode, kernel=kernel, **kw)
+    else:
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        axes, _ = _mesh_axes(mesh)
+        nkp, rows, rep = _dense_operands(ctx, mesh)
+        if isinstance(S, jax.Array) and not S.is_fully_addressable:
+            if int(S.shape[0]) != nkp:
+                raise ValueError(f"dense moments on a mesh: a global S needs {nkp} rows "
+                                 f"(nk padded to the device count), got {S.shape[0]}")
+            S_g = jax.jit(lambda v: v, out_shardings=NamedSharding(mesh, P(axes)))(S)
+        else:
+            S_g = _mesh_put(_pad_axis(np.asarray(S, np.complex128), nkp, zero=True), mesh,
+                            P(axes))
+        if mode == "rows":
+            coef_g = _mesh_put(_pad_axis(np.asarray(coef_j), nkp, axis=1, zero=True), mesh,
+                               P(None, axes))
+        else:
+            coef_g = _mesh_put(np.asarray(coef_j), mesh, P())
+        fn = _dense_rows_mesh_fn(mesh, jax.tree_util.tree_structure(rep[1]), eig is not None,
+                                 bool(gram), mode, kernel, kw["ns"], kw["sphere_tx"],
+                                 kw["vector_batch"], kw["col_chunk"])
+        out, dg = fn(S_g, coef_g, rows, eig if eig is not None else rep)
+        if nkp != nk:
+            out = out[:, :nk]
+    if eig is None:
+        _dense_record(ctx, dg, time.perf_counter() - t0, what="per k', not kept")
+        if mode is not None:
+            _dense_gate_enclosure(ctx)
+    return out
+
+
+def spectral_sum_high(ctx, S, kernel, *, gram=True, mesh=None, memory_budget=None):
+    """EXACT spectral sums ``(QS)^† A_j(H_lift) (QS)`` from the dense eigenbasis.
+
+    ``kernel(λ) -> (n_acc, n)``: the kernel values at the eigenvalues ``λ (n,)``
+    of one k' row (e.g. ``exp(−τ_j(λ − e_ref))`` per Laplace node, or the
+    separable A_s(λ)); a stable (module-level / ``functools.partial``)
+    callable — it is a static argument of the compiled kernel.  No polynomial,
+    no H applications.  Returns ``(n_acc, nk, n_src, n_src)`` (gram) or
+    ``(n_acc, nk, n_src)``; ``S``, ``mesh`` as in :func:`chebyshev_moments_high`.
+    Refuses on a context whose spectral backend resolves to chebyshev."""
+    if spectral_backend(ctx) != "dense":
+        raise ValueError(
+            f"GATE high_band_spectral_kernel: exact kernels need the dense backend; this "
+            f"context resolves to chebyshev (ns*ngkmax = {ctx['ns'] * ctx['ngkmax']}, "
+            f"dense_max_dim = {ctx.get('dense_max_dim') or DENSE_MAX_DIM}); fix: Chebyshev "
+            "coefficients through chebyshev_moments_high(coef=), or high_band_spectral = dense")
+    return _dense_moments(ctx, S, n_moments=None, coef=None, gram=gram, consume=None,
+                          init=None, mesh=mesh, kernel=kernel, memory_budget=memory_budget)
+
+
+def _dense_resolvent(S, eig, e_src, z):
+    """``X = U diag(1/(λ−ε_v−z) + 1/(λ−ε_v+z)) U^† S`` per target row (χ_H, dense)."""
+    w, U, valid = eig
+    nk, nocc, r = S.shape[:3]
+    n = int(U.shape[-1])
+
+    def one(c):
+        Sf = c["S"].reshape(nocc * r, n)
+        Pm = jnp.conj(c["U"]).T @ Sf.T                                  # (n, nocc r)
+        d = c["w"][:, None] - c["e"][None, :]                           # (n, nocc)
+        g = (1.0 / (d - z) + 1.0 / (d + z)) if z != 0 else 2.0 / d
+        g = jnp.where(c["valid"][:, None], g, 0.0)
+        Y = c["U"] @ (jnp.repeat(g, r, axis=1) * Pm)
+        return Y.T.reshape((nocc, r) + tuple(S.shape[3:]))
+    return lax.map(one, dict(S=S, U=U, w=w, valid=valid, e=e_src))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1638,7 +2226,8 @@ def regather_to_h_order(psi_file, gvecs_file, H, fft_grid):
 def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.0,
                             save_dir=None, pseudo_dir=None, n_occ=None, qvecs=None,
                             rho_cutoff_ry=None, vector_batch=None,
-                            rayleigh_ritz=True, mesh=None):
+                            rayleigh_ritz=True, mesh=None, spectral=None,
+                            dense_max_dim=None):
     """Resident high-band context for a GW run (PoC: one device).
 
     Builds V_scf from the QE SCF density of ``save_dir`` (``psp.scf_potential.
@@ -1663,6 +2252,10 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
         DISTRIBUTED context (:func:`assemble_high_band_context_sharded`): each
         process builds H, reads Ψ_L and forms ``u_occ_r`` only for the k rows
         of its own devices.  Call on every process.
+    spectral, dense_max_dim : the spectral route (auto | dense | chebyshev) and
+        its auto threshold on ns·ngkmax; None: the deck keys
+        ``high_band_spectral`` / ``high_band_dense_max_dim`` of
+        ``config.screening`` (defaults auto / :data:`DENSE_MAX_DIM`).
     """
     from file_io import CrystalData
     from psp.pseudos import load_pseudopotentials
@@ -1675,6 +2268,9 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
         raise ValueError(_REFUSE + "needs the QE .save directory (save_dir=) for V_scf")
     pseudo_dir = pseudo_dir or getattr(config, "pseudo_dir", None) or save_dir
     n_occ = int(meta.nelec if n_occ is None else n_occ)
+    scr = getattr(config, "screening", None)
+    skw = dict(spectral=spectral or getattr(scr, "high_band_spectral", None) or "auto",
+               dense_max_dim=dense_max_dim or getattr(scr, "high_band_dense_max_dim", None))
     crystal = CrystalData.from_qe_save(save_dir)
     if getattr(crystal, "domag", False):
         raise ValueError(_REFUSE + "magnetic runs break time reversal (non-TRS ordered "
@@ -1732,7 +2328,7 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
         return assemble_high_band_context_sharded(
             row_inputs, kvecs, n_occ=n_occ, crystal=crystal, mesh=mesh, qvecs=qvecs,
             rho_cutoff_ry=rho_cutoff_ry, e_next=e_next, spectral_margin=spectral_margin,
-            vector_batch=vector_batch, vnl_setup=vnl_setup)
+            vector_batch=vector_batch, vnl_setup=vnl_setup, **skw)
     H_list = [setup_H_k_from_kvec(kvecs[k], V_scf, vnl_setup, crystal, None,
                                   V_loc_r=V_loc, ngkmax=ngkmax) for k in range(nk)]
     psi = wfn.load_process_local(bands=(0, nL), k="full_bz")
@@ -1751,7 +2347,7 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
     return assemble_high_band_context(
         H_list, kvecs, psi_L, e_L, n_occ=n_occ, crystal=crystal, qvecs=qvecs,
         rho_cutoff_ry=rho_cutoff_ry, e_next=e_next, spectral_margin=spectral_margin,
-        vector_batch=vector_batch, vnl_setup=vnl_setup)
+        vector_batch=vector_batch, vnl_setup=vnl_setup, **skw)
 
 
 def _rayleigh_ritz(H_list, psi_L, sphere_tx=None):
@@ -1788,6 +2384,9 @@ __all__ = [
     "project_high",
     "project_high_stack",
     "chebyshev_moments_high",
+    "spectral_backend",
+    "spectral_sum_high",
+    "dense_spectrum",
     "source_map",
     "density_map",
     "plan_chi_chebyshev",
