@@ -979,3 +979,91 @@ def add_sigma_high_band(sigma_c_body, *, fit, V_wedge, config, meta, wfn, sym, b
             print_fn(f"  sigma_high_band: wrote {path}; Re Sigma_H at E_DFT in "
                      f"[{val.real.min() * RYD_TO_EV:.4f}, {val.real.max() * RYD_TO_EV:.4f}] eV")
     return sigma_c_body.with_head(head)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  T3 — product-ISDF of the Σ^H sources (THEORY_ADDENDUM §7; oracle §10)
+#
+#  ŝ_{jaσ}(r) = e^{iG₀·r} ĝ*_{jq}(r) û_{akσ}(r)  (periodic part of the source at k' = k − q)
+#  (T3-1)  ŝ(r) ≈ Σ_ν ξ̂_{ν,k'}(r) ŝ(r_ν)          points r_ν shared by every k'
+#  (T3-2)  G^l_{k'}(νσ, ν'σ') = ⟨ξ̂_ν e_σ| Q e^{−τ_l(H−E₀)} Q |ξ̂_ν' e_σ'⟩,  G̃ = e^{ik'·(r_ν−r_ν')} G
+#  (T3-3)  W̃^l_q(ν, ν') = Σ_j (Ω_jq/2) e^{−τ_l Ω_jq} g̃_jq(r_ν) g̃*_jq(r_ν'),   g̃ = e^{iq·r} ĝ
+#  (T3-4)  A_l(k, a) = Σ_{νσν'σ'} conj(ψ̃_{akσ}(r_ν)) ψ̃_{akσ'}(r_ν') [Σ_q G̃^l_{k−q} ∘ W̃^l_q](νσ, ν'σ')
+#          Σ^H_a(k, E) = (1/N_k)[ −Σ_l α_l e^{τ_l(E + iη − E₀)} A_l(k, a) + C(k, a) ]     (X6 form)
+#  ψ̃ = e^{ik·r} û.  The q sum is a cyclic convolution on the k grid (FFT), so no
+#  (k, q) pair is ever formed: N_ξ sources per k', cubic.  C is the same with
+#  G⁰ = ⟨ξ|Q|ξ⟩ and W̃ from the static modes (w_j).
+# ═══════════════════════════════════════════════════════════════════════
+
+def t3_points(sketch, n_xi):
+    """(T3-1) points: pivoted QR of a sketch of the products, ``sketch (n_s, n_r)`` -> ``(n_xi,)`` flat box indices."""
+    import scipy.linalg as sla
+    _, _, piv = sla.qr(np.asarray(sketch), mode="economic", pivoting=True)
+    return np.sort(piv[:int(n_xi)])
+
+
+def t3_fit_xi(A_list, B_list, pts, *, rcond=1e-12):
+    """(T3-1) least-squares interpolating vectors at one k' from separable products.
+
+    The products are ``A_p(r, j) B_p(r, b)`` over pairs ``p``: ``A_p (n_r, m_A)``,
+    ``B_p (n_r, m_B)`` (e.g. e^{iG₀·r} ĝ*_j and û_aσ).  With the Hadamard Gram
+    identities (ISDF): F P† = Σ_p (A_p A_p[pts]†) ∘ (B_p B_p[pts]†),
+    P P† = Σ_p (A_p[pts] A_p[pts]†) ∘ (B_p[pts] B_p[pts]†);  Ξ = (F P†)(P P†)⁺.
+    Returns ``Ξ (n_r, n_xi)``.
+    """
+    FP, PP = None, None
+    for A, B in zip(A_list, B_list):
+        A, B = jnp.asarray(A), jnp.asarray(B)
+        Ap, Bp = A[pts], B[pts]
+        fp = (A @ jnp.conj(Ap).T) * (B @ jnp.conj(Bp).T)
+        pp = (Ap @ jnp.conj(Ap).T) * (Bp @ jnp.conj(Bp).T)
+        FP = fp if FP is None else FP + fp
+        PP = pp if PP is None else PP + pp
+    return FP @ _herm_pinv_power(PP, -1.0, rcond)
+
+
+def t3_point_phase(kfrac, pts, grid):
+    """``e^{ik·r_ν}`` at the points, ``kfrac (…, 3)`` crystal -> ``(…, n_xi)``."""
+    r = np.stack(np.unravel_index(np.asarray(pts), tuple(grid)), -1) / np.asarray(grid, float)
+    return np.exp(2j * np.pi * np.asarray(kfrac) @ r.T)
+
+
+def t3_w_tilde(g_pts, omega, tau, w_static=None):
+    """(T3-3) ``W̃^l (n_tau, n_xi, n_xi)`` and the static ``W̃^st`` from one q's modes.
+
+    ``g_pts (K, n_xi)`` g̃_jq(r_ν) (phase included), ``omega (K,)`` Ry.
+    """
+    g = jnp.asarray(g_pts)
+    f = 0.5 * jnp.asarray(omega)[None, :] * jnp.exp(-jnp.asarray(tau)[:, None] * jnp.asarray(omega)[None, :])
+    Wl = jnp.einsum("lj,jn,jm->lnm", f, g, jnp.conj(g))
+    ws = (jnp.zeros(g.shape[0]) if w_static is None else jnp.asarray(w_static))
+    Wst = 0.5 * jnp.einsum("j,jn,jm->nm", ws, g, jnp.conj(g))
+    return Wl, Wst
+
+
+def t3_amplitudes(G_l, G_0, W_l, W_st, psi_pts, kgrid):
+    """(T3-4) ``A (nk, n_a, n_tau)``, ``C (nk, n_a)`` by a cyclic k-grid convolution.
+
+    ``G_l (n_tau, nk, X, X)`` and ``G_0 (nk, X, X)`` the phased Greens G̃ per k'
+    (X = n_xi·ns, index (ν, σ)); ``W_l (n_tau, nq, n_xi, n_xi)``, ``W_st (nq, n_xi, n_xi)``
+    per q on the same grid order (C-order over ``kgrid``); ``psi_pts (nk, n_a, X)`` ψ̃_akσ(r_ν).
+    Σ_q G̃_{k−q} ∘ W̃_q is formed as IFFT(FFT G̃ · FFT W̃) over the grid axes.
+    """
+    kg = tuple(int(n) for n in kgrid)
+    nk = int(np.prod(kg))
+    X = int(G_0.shape[-1])
+    ns = X // int(W_st.shape[-1])
+
+    def spin(W):                              # (…, n_xi, n_xi) -> (…, X, X): same W for every σ, σ'
+        return jnp.repeat(jnp.repeat(W, ns, axis=-2), ns, axis=-1)
+
+    def conv(G, W):                           # (nk, X, X) ⊛ (nk, X, X) on the grid
+        Gf = jnp.fft.fftn(G.reshape(kg + G.shape[1:]), axes=(0, 1, 2))
+        Wf = jnp.fft.fftn(spin(W).reshape(kg + (X, X)), axes=(0, 1, 2))
+        return jnp.fft.ifftn(Gf * Wf, axes=(0, 1, 2)).reshape((nk, X, X))   # Σ_q G[k−q] W[q]
+
+    psi = jnp.asarray(psi_pts)
+    A = jnp.stack([jnp.einsum("kan,knm,kam->ka", jnp.conj(psi), conv(G_l[l], W_l[l]), psi)
+                   for l in range(int(G_l.shape[0]))], axis=-1)
+    C = jnp.einsum("kan,knm,kam->ka", jnp.conj(psi), conv(G_0, W_st), psi)
+    return A, C

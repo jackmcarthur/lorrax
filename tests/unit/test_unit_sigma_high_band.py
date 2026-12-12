@@ -660,3 +660,122 @@ def test_star_wedge_assembly_x7(basis, kind):
     for flip in ("no_m", "no_star"):
         bad = tail(flip)[0]
         assert np.max(np.abs(bad - ref)) / np.max(np.abs(ref)) > 1e-3, flip
+
+
+def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
+    """T3 (THEORY_ADDENDUM §7) on EPM Si over the full zone, E ``(nk, n_a, n_E)``: Σ of that shape."""
+    import _epm_si as epm
+    import jax.numpy as jnp
+    from gw import sigma_high_band as X
+    from solvers.high_band_resolvent import chebyshev_moment_sum
+    L, grid, nk = run.n_retained, run.grid, run.nk
+    n_r = int(np.prod(grid))
+    u = np.stack([epm.box(run, k, run.U[k][:, bands].T) for k in range(nk)])   # (nk, n_a, n_r)
+    g = []
+    for q in range(nk):
+        Zhat = np.asarray(X.dual_basis(run.Z[q], run.v[q], metric="l2")[0])
+        dual = np.asarray(X.scatter_to_box(jnp.asarray(Zhat).T, run.dsph[q].flat, grid)).reshape(-1, n_r)
+        g.append(modes[q][1].T @ dual)                                         # ĝ_jq (K, n_r)
+    pairs = [[(k, q) for k in range(nk) for q in range(nk) if run.kmq[q, k] == kp] for kp in range(nk)]
+    ph = lambda G0: epm.phase(run, G0)
+    rng = np.random.default_rng(seed)
+    sk = []
+    n_draw = max(2, -(-2 * n_xi // (nk * nk)))                      # sketch rows >= 2 N_xi
+    for kp in range(nk):
+        for k, q in pairs[kp]:
+            A = ph(run.G0[q, k])[:, None] * np.conj(g[q]).T
+            for _ in range(n_draw):
+                sk.append((A @ rng.normal(size=A.shape[1])) * (u[k].T @ rng.normal(size=u.shape[1])))
+    pts = X.t3_points(np.stack(sk), n_xi)
+    kf = run.kfrac
+    a_k = np.array([run.E[k][L] for k in range(nk)])
+    b_k = np.array([run.E[k][-1] for k in range(nk)]) + 1e-3
+    om = np.concatenate([m[0] for m in modes])
+    x_min, x_max = a_k.min() + om.min() - E.max(), b_k.max() + om.max() - E.min()
+    tau, alpha, _ = X.tail_laplace_rule(x_min, x_max, rel_tol=1e-11)
+    e_ref = float(E.max())
+    Gl, G0 = [], []
+    for kp in range(nk):
+        Xi = X.t3_fit_xi([ph(run.G0[q, k])[:, None] * np.conj(g[q]).T for k, q in pairs[kp]],
+                         [u[k].T for k, q in pairs[kp]], pts)                   # (n_r, n_xi)
+        S = np.asarray(X.gather_from_box(jnp.asarray(Xi.T).reshape((-1,) + grid),
+                                         run.sph[kp].flat, grid))               # (n_xi, nG)
+        UL = run.U[kp][:, :L]
+        S = S - (S @ UL.conj()) @ UL.T
+        Hl = run.H[kp] + (UL * (a_k[kp] - run.E[kp][:L])) @ UL.conj().T
+        coef = X.node_coefficients(a_k[kp], b_k[kp], tau, alpha, e_ref, om.min(), x_min,
+                                   rel_tol=1e-11)
+        gl = chebyshev_moment_sum(lambda V, Hl=jnp.asarray(Hl): jnp.einsum("gh,...h->...g", Hl, V),
+                                  jnp.asarray(S)[None], a_k[kp], b_k[kp], jnp.asarray(coef)[:, None],
+                                  gram=True, vec_ndim=1)[:, 0]                  # (n_tau, n_xi, n_xi)
+        phk = X.t3_point_phase(kf[kp], pts, grid)
+        if flip == "no_kphase":
+            phk = np.ones_like(phk)
+        pp = phk[:, None] * np.conj(phk)[None, :]
+        Gl.append(np.asarray(gl) * pp[None])
+        G0.append((np.conj(S) @ S.T) * pp)
+    Gl = np.moveaxis(np.stack(Gl), 0, 1)
+    G0 = np.stack(G0)
+    Wl, Wst = [], []
+    for q in range(nk):
+        gq = g[q][:, pts] * X.t3_point_phase(kf[q], pts, grid)[None]
+        if flip == "conj_g":
+            gq = np.conj(gq)
+        wl, wst = X.t3_w_tilde(gq, modes[q][0], tau, modes[q][2])
+        Wl.append(np.asarray(wl)); Wst.append(np.asarray(wst))
+    Wl = np.moveaxis(np.stack(Wl), 0, 1)
+    psi = u[:, :, pts] * X.t3_point_phase(kf, pts, grid)[:, None, :]
+    A, C = X.t3_amplitudes(jnp.asarray(Gl), jnp.asarray(G0), jnp.asarray(Wl), jnp.asarray(np.stack(Wst)),
+                           jnp.asarray(psi), run.kgrid)
+    return X.evaluate_on_shell(np.asarray(A)[:, :, None, :], np.asarray(C)[:, :, None], tau, alpha,
+                               E, e0=e_ref, eta=eta, nk=nk)[0]
+
+
+def test_t3_converges_to_mode_tail_epm_si():
+    """T3 (§7): product-ISDF Σ^H on a k-grid convolution == the exact mode tail as N_ξ grows.
+
+    EPM Si 2x2x2, synthetic modes (7 per q, one static) in the L2 ζ dual basis,
+    QP bands 1-5 at every k.  The reference is the explicit band sum of the
+    mode model with L2-fitted coefficients (``explicit_sigma_high_modes``).  With
+    N_ξ at the products' rank the interpolation is exact, so T3 must agree to
+    ~1e-8; the ladder must decrease.  What would make it fail: dropping the
+    Bloch phase e^{ik'·(r_ν−r_ν')} on G (the k-convolution then mixes
+    gauges), or g instead of conj(g) in W̃ — flips asserted.
+    """
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import _epm_si as epm
+    from gw import sigma_high_band as X
+    from common.units import RYD_TO_EV
+    run = epm.build()
+    rng = np.random.default_rng(4)
+    eta = 0.25 / RYD_TO_EV
+    bands = [1, 2, 3, 4, 5]
+    modes = [_synthetic_modes(rng, run.Z[q].shape[1]) for q in range(run.nk)]
+    L = run.n_retained
+    Ek = np.stack([np.stack([run.E[k][b] + np.array([0.0]) for b in bands]) for k in range(run.nk)])
+    ref = np.zeros((run.nk, len(bands), 1), complex)
+    for k in range(run.nk):
+        phi = epm.box(run, k, run.U[k][:, bands].T)
+        for q in range(run.nk):
+            kp = run.kmq[q, k]
+            prod = phi[:, None] * np.conj(epm.box(run, kp, run.U[kp][:, L:].T))[None] \
+                * epm.phase(run, run.G0[q, k])
+            ft = np.fft.fftn(prod.reshape(prod.shape[:2] + run.grid), axes=(-3, -2, -1),
+                             norm="forward").reshape(prod.shape)[..., run.dsph[q].flat]
+            c = _ref_coefficients(ft, run.Z[q], run.v[q], "l2")
+            for ia in range(len(bands)):
+                ref[k, ia] += X.explicit_sigma_high_modes(
+                    c[ia][None], run.E[kp][L:][None], tuple(m[None] for m in modes[q]),
+                    Ek[k, ia], eta=eta, nk=run.nk)
+    errs = {}
+    for n_xi in (24, 48, 96, 300):
+        got = _t3_epm(run, bands, modes, Ek, eta, n_xi)
+        errs[n_xi] = float(np.max(np.abs(got - ref)) / np.max(np.abs(ref)))
+    print("T3 rel err by N_xi:", errs)
+    assert errs[300] < 1e-6
+    assert errs[24] > errs[96]
+    for flip in ("no_kphase", "conj_g"):
+        bad = _t3_epm(run, bands, modes, Ek, eta, 300, flip=flip)
+        assert np.max(np.abs(bad - ref)) / np.max(np.abs(ref)) > 1e-3, flip
+
