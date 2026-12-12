@@ -254,8 +254,64 @@ def _agree_across_processes(arr):
     return np.asarray(multihost_utils.broadcast_one_to_all(arr), dtype=arr.dtype)
 
 
+def little_group_projector(meta, sym, mesh_xy, full_rows):
+    """The tangential Sigma consumer's parent projection as a callable on wedge fields.
+
+    ``gw.mpa.sigma._tangential_panel_realizer`` (little-group Reynolds average over every
+    authorized stabilizer of each parent q, fused with the fixed-q TRS average
+    ``(W + W^T)/2`` on self-negative q), built from the same tables and header fields the
+    mode store gets (:func:`resident_mode_model`).  Returns ``project(F) -> P F`` for
+    ``F`` (nq, n_packed, n_packed) at ``P(None, 'x', 'y')`` in the packed order, or
+    ``None`` when ``full_rows`` are not the run's raw parents (the store refuses those).
+    """
+    from file_io.tangential_store import _IDENTITY_KEYS, _metadata
+    from .mpa.sigma import _tangential_panel_realizer
+    from .tangential_screening import _tangential_tables
+
+    basis = meta.mu_basis
+    if mesh_xy != basis.mesh_xy:
+        raise ValueError("GATE gn_modes_mesh: the Sigma mesh must be meta.mu_basis.mesh_xy")
+    tables = _tangential_tables(meta, sym, basis.canonical_indices, basis.lattice)
+    rows = np.asarray(full_rows, np.int64)
+    if not np.array_equal(np.asarray(tables["q_irr_full_idx"], np.int64), rows):
+        return None
+    header = _metadata(meta, tables, dict(operator_realization="little-group-reynolds-v1"),
+                       {key: "gn-modes-projector" for key in _IDENTITY_KEYS}, ordered=False)
+    realize = _tangential_panel_realizer(meta, header, (0, int(rows.size)),
+                                         mesh_xy=basis.mesh_xy)
+
+    def project(field):
+        return realize(field, jnp.swapaxes(field, -1, -2))[0]
+    return project
+
+
+def _project_samples(project, Wc0_q, Wci_q, V_q, metric_q):
+    """``P(W^c(0))``, ``P(W^c(i w_p))``, ``P(metric)`` on the devices and the inputs'
+    asymmetry (max over q of ``|P F - F|_F / |F|_F``) of each.  With ``V_q`` the first two
+    are full W and ``W^c = W - V`` is formed here; the metric is then ``V``."""
+    def rel(Pf, f):
+        num = jnp.linalg.norm(Pf - f, axis=(1, 2))
+        den = jnp.maximum(jnp.linalg.norm(f, axis=(1, 2)), 1e-300)
+        return float(jax.device_get(jnp.max(num / den)))
+
+    metric = V_q if V_q is not None else metric_q
+    fields = [Wc0_q, Wci_q] if V_q is None else [Wc0_q - V_q, Wci_q - V_q]
+    out, asym = [], {}
+    for name, f in zip(("wc0", "wcp"), fields):
+        Pf = project(f)
+        asym[name] = rel(Pf, f)
+        out.append(Pf)
+    Pm = None
+    if metric is not None:
+        Pm = project(metric)
+        asym["v"] = rel(Pm, metric)
+    else:
+        asym["v"] = float("nan")
+    return out[0], out[1], Pm, asym
+
+
 def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, active_mask=None,
-                 n_mu_logical=None,
+                 n_mu_logical=None, project=None,
                  full_rows=None, q_star=None, rcond: float = MODE_RCOND,
                  static_delta: float = MODE_STATIC_DELTA,
                  soft_omega_ry: float = MODE_SOFT_OMEGA_RY, print_fn=None) -> GNModeFit:
@@ -277,6 +333,14 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
     omega_p : the probe's imaginary frequency, Ry.
     active_mask : (n_mu_pad,) bool, the logical centroid slots of the packed
         carrier (default: the prefix ``n_mu_logical``).
+    project : optional callable on (nq, m, m) wedge fields, the Sigma consumer's own parent
+        projection (:func:`little_group_projector`).  Given, the fit runs on the projected
+        samples ``P(W^c(0))``, ``P(W^c(i omega_p))`` with metric ``P(V)`` (all formed on
+        the devices), so the fitted model is little-group / fixed-q invariant and the
+        consumer's projection of it is the identity; the samples' own asymmetry
+        ``|P F - F|_F / |F|_F`` (max over q) is recorded in ``census['input_asymmetry']``.
+        To first order in that asymmetry this is the model the consumer evaluates anyway
+        (the fit is covariant, so ``f(P A, P B) = P f(A, B) + O(asym^2)``).
     full_rows : (nq,) the full-zone q index of each row (carried to the store).
     q_star : (nq,) star sizes, the census's full-zone weights (default 1).
 
@@ -288,6 +352,11 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
     extreme raw lambdas and the kept Omega range.
     """
     nq, n_pad = int(Wc0_q.shape[0]), int(Wc0_q.shape[1])
+    input_asymmetry = None
+    if project is not None:
+        Wc0_q, Wci_q, metric_q, input_asymmetry = _project_samples(
+            project, Wc0_q, Wci_q, V_q, metric_q)
+        V_q = None
     if active_mask is None:
         n_log = n_pad if n_mu_logical is None else int(n_mu_logical)
         active_mask = np.arange(n_pad) < n_log
@@ -346,6 +415,7 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
         omega_min_ry=float(kept_omega.min()) if kept_omega.size else np.nan,
         omega_max_ry=float(kept_omega.max()) if kept_omega.size else np.nan,
         range_cut=("metric" if (V_q is not None or metric_q is not None) else "equilibrated"),
+        input_asymmetry=input_asymmetry,
         rcond=float(rcond), v_rcond=MODE_V_RCOND, sigma_thr=MODE_SIGMA_THR,
         static_delta=float(static_delta), soft_omega_ry=float(soft_omega_ry),
         per_q=per_q)
@@ -362,6 +432,11 @@ def fit_gn_modes(Wc0_q, Wci_q, omega_p: float, *, V_q=None, metric_q=None, activ
             f"static {wf['static']:.2e} over {wf['over']:.2e}; lambda in "
             f"[{lam_min:.6e}, {lam_max:.6e}]; Omega in [{census['omega_min_ry']:.4e}, "
             f"{census['omega_max_ry']:.4e}] Ry")
+        if input_asymmetry is not None:
+            a = input_asymmetry
+            log.info(f"  GN-PPM mode fit on little-group/fixed-q projected samples: max_q "
+                     f"|P F - F|_F/|F|_F = {a['wc0']:.3e} (W_c(0)), {a['wcp']:.3e} (W_c(i w_p)), "
+                     f"{a['v']:.3e} (V)")
     return fit
 
 
