@@ -1292,7 +1292,8 @@ def compute_ppm_sigma_pipeline(
                                else np.arange(int(fit_inputs[0].shape[0]))),
                     q_star=wedge_kw.get("q_star"), print_fn=print_fn)
                 if high_band != "off" and on_wedge:
-                    hb_V = np.asarray(fit_inputs[2])
+                    from common.collectives import gather_to_host
+                    hb_V = np.asarray(gather_to_host(fit_inputs[2]))   # spans processes on P > 1
             else:
                 ppm = fit_pole_model(
                     fit_inputs[0], fit_inputs[1], fit_plan,

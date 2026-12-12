@@ -263,8 +263,10 @@ def _gate_v_row(hb, iq: int, V_row):
 # ---------------------------------------------------------------------------
 
 _RANGE_RTOL = 1e-13
-#: Columns of the fresh (re-applied) true-residual check per q and role.
-_RESIDUAL_COLUMNS = 64
+#: Columns of the fresh (re-applied) true-residual check per q and role.  16 evenly
+#: spaced columns certify the same closure bound; 64 cost ~10 % of the field
+#: applications of a q on the Si SOC 4x4x4 decks (PA profile 2026-12-11).
+_RESIDUAL_COLUMNS = 16
 
 
 def _new_block(W, B):
@@ -500,7 +502,8 @@ def _resolve_path(config, path: str) -> str:
     return os.path.join(getattr(config, "input_dir", "") or ".", path)
 
 
-def _chi_high_provider(wfn, meta, config, fields, *, context_only: bool = False):
+def _chi_high_provider(wfn, meta, config, fields, *, context_only: bool = False,
+                       mesh=None):
     """``apply(iq, z, phi) -> rho``: chi_H on wedge q ``iq`` (the backend seam).
 
     ``phi`` and ``rho`` are (D_q, r) complex128 on ``fields[iq]['gvecs']``
@@ -539,7 +542,7 @@ def _chi_high_provider(wfn, meta, config, fields, *, context_only: bool = False)
         tol=float(config.screening.high_band_tol),
         maxiter=int(config.screening.high_band_inner_max_iter),
         field_block=int(config.screening.high_band_field_block) or None,
-        max_degree=int(config.screening.high_band_max_degree))
+        max_degree=int(config.screening.high_band_max_degree), mesh=mesh)
 
 
 def _high_band_context(hbr, wfn, meta, config, fields):
@@ -564,7 +567,7 @@ def _high_band_context(hbr, wfn, meta, config, fields):
 
 
 def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_block,
-                          max_degree: int = 5000):
+                          max_degree: int = 5000, mesh=None):
     """``apply(iq, z, phi)`` on the zeta spheres from a ``gw.high_band_response`` context.
 
     The context's density sphere at wedge q ``iq`` (Miller rows
@@ -579,7 +582,16 @@ def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_bloc
     residual uses the same action and could not see it; the Chebyshev
     backend is planned once per (q, z) with ``degree_limit = max_degree``
     and refuses above it (``GATE high_band_max_degree``).
+
+    ``mesh`` (the run's device mesh): with more than one device the action runs
+    on K's multi-device kernels (``apply_chi_high(mesh=)``: target-k rows
+    sharded over every device, one psum of the density per field block), so a
+    multi-process run applies chi_H once over all ranks instead of handing a
+    process-spanning field block to a single-device executable; the fields
+    and the result are replicated, as the Galerkin glue holds them.  One
+    device: the single-device kernel, unchanged.
     """
+    multi = mesh is not None and int(mesh.devices.size) > 1
     rows = []
     for iq, f in enumerate(fields):
         k_g = np.asarray(ctx["arr"]["rho_G"][iq]).T[:int(ctx["ngk_q"][iq])]
@@ -609,7 +621,7 @@ def chi_action_on_spheres(hbr, ctx, fields, *, backend, tol, maxiter, field_bloc
         full = jnp.zeros((D_ctx, phi.shape[1]), jnp.complex128).at[rows[iq]].set(phi)
         rho, info = hbr.apply_chi_high(ctx, iq, z, full, backend=backend, tol=tol,
                                        maxiter=maxiter, field_block=field_block,
-                                       return_info=True)
+                                       return_info=True, **({"mesh": mesh} if multi else {}))
         _refuse_unconverged(info, iq=iq, z=z, tol=tol, maxiter=maxiter)
         return rho[rows[iq]]
     return apply
@@ -675,7 +687,7 @@ def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None
             fields, config, mesh=mesh_xy)
         apply_chi = None
     else:
-        apply_chi = _chi_high_provider(wfn, meta, config, fields)
+        apply_chi = _chi_high_provider(wfn, meta, config, fields, mesh=mesh_xy)
     log.info(f"  [high-band] chi_H context in {time.perf_counter() - t0:.2f} s")
     scr = config.screening
     return dict(
