@@ -749,13 +749,13 @@ def refuse_unsupported_high_band(config) -> None:
                     "the spectral-shell tail models the same excluded-band "
                     "Sigma_c the explicit tail computes: both would count it"))
     if (sigma_hb != "off"
-            and config.compute_mode is not ComputeMode.GN_PPM):
+            and config.compute_mode not in (ComputeMode.GN_PPM, ComputeMode.COHSEX)):
         bad.append(("high_band_sigma_mode", f"compute_mode = {config.compute_mode.value}",
-                    "compute_mode = gn_ppm",
-                    "the tail completes the GN-PPM band sum only; the COHSEX "
-                    "Coulomb hole here is a band sum over number_bands_sigma "
-                    "(cohsex_sigma.warmed_coh), not a closure, and has no "
-                    "high-band completion yet"))
+                    "compute_mode = gn_ppm or cohsex (the COH complement)",
+                    "the tail completes the GN-PPM band sum and the COHSEX "
+                    "Coulomb hole (a band sum over number_bands_sigma, "
+                    "cohsex_sigma.warmed_coh, completed by "
+                    "sigma_high_band.add_coh_high_band) only"))
     if screening_hb != "off":
         if config.compute_mode not in (ComputeMode.GN_PPM, ComputeMode.COHSEX):
             bad.append(("high_band_mode", f"compute_mode = {config.compute_mode.value}",
@@ -1766,6 +1766,10 @@ _DEFAULTS = {
     #        returning an unconverged W.
     "screening_high_band": "off",
     "sigma_high_band": "off",
+    #   sigma_high_band_xi_ratio: N_xi / N_mu of the tail's product-ISDF points
+    #        (THEORY_ADDENDUM §7, T3: cubic); 0 = the exact per-(state, mode)
+    #        reference arm (quartic, small systems and validation only).
+    "sigma_high_band_xi_ratio": 3.0,
     "high_band_tol": 1e-8,
     "high_band_field_block": 0,
     "high_band_outer_max_iter": 200,
@@ -3083,6 +3087,7 @@ def _input_response(
         quadrature_eps=float(params["sigma_quadrature_eps"]),
         sigma_at_dft_energies=bool(params["sigma_at_dft_energies"]),
         high_band=str(params["sigma_high_band"]).strip().lower(),
+        high_band_xi_ratio=float(params["sigma_high_band_xi_ratio"]),
         omega_patches_ev=str(params["sigma_omega_patches_ev"]).strip(),
         band_extrapolation_estimator=str(
             params["band_extrapolation_estimator"]
@@ -4657,6 +4662,9 @@ class DynamicSigmaConfig:
     #: the bands above the chi window (consumer ``gw.sigma_high_band``).
     #: Cross-key refusals: :func:`refuse_unsupported_high_band`.
     high_band: str = "off"
+    #: ``sigma_high_band_xi_ratio``: N_ξ/N_μ of the tail's T3 points; 0 = the
+    #: exact per-(state, mode) reference arm (``gw.sigma_high_band``).
+    high_band_xi_ratio: float = 3.0
     #: ``sigma_w_support_sites_ev``: "" (default, the tangential
     #: resolver's own ladders) or "<line eV list> | <imaginary eV list>",
     #: an explicit support geometry for support-rule studies.  Parsed and
@@ -4712,6 +4720,10 @@ class DynamicSigmaConfig:
                 f"{self.high_band!r}; want one of {SIGMA_HIGH_BAND_BASES}; "
                 f"why: the value names the basis of the Sigma_c tail over the "
                 f"excluded bands; fix: set one of them")
+        if not self.high_band_xi_ratio >= 0.0:
+            raise ValueError(
+                f"GATE sigma_high_band_xi_ratio: got {self.high_band_xi_ratio!r}; want >= 0 "
+                f"(0 = the reference arm); fix: a non-negative ratio")
         lo, hi = self.requested_edges_ev()
         if hi < lo:
             raise ValueError("sigma_omega_max_ev must be >= sigma_omega_min_ev.")
