@@ -261,6 +261,28 @@ def field_points(Y, flat_q, grid, q, pts):
 #  summed over ranks once (``lxkit.ordered_psum``); the Galerkin closure is replicated.
 #  A 1 x 1 mesh is the single-device run: the same programs, no collective emitted.
 
+#: Bytes each rank SENDS in the collectives of this module (analytic, from the program
+#: shapes: all_to_all (P-1)/P of the block, reduce-scatter (P-1)/P, all-reduce 2(P-1)/P),
+#: by transition; ``comm_report()`` returns and clears it.  Zero on one device.
+_COMM: dict = {}
+
+
+def _comm(name, nbytes, mesh, kind):
+    n = int(mesh.devices.size)
+    if n == 1:
+        return
+    f = {"all_to_all": (n - 1) / n, "reduce_scatter": (n - 1) / n, "all_reduce": 2.0 * (n - 1) / n}[kind]
+    _COMM[name] = _COMM.get(name, 0.0) + f * float(nbytes)
+
+
+def comm_report(clear=True):
+    """``{transition: bytes sent per rank}`` since the last report."""
+    out = dict(_COMM)
+    if clear:
+        _COMM.clear()
+    return out
+
+
 @functools.lru_cache(maxsize=None)
 def _mesh1():
     """The 1 x 1 ('x', 'y') mesh on the default device (single-device callers)."""
@@ -380,9 +402,10 @@ def _rank_sum_program(mesh):
                              out_specs=P(), check_vma=False))
 
 
-def _rank_sum(acc, mesh):
+def _rank_sum(acc, mesh, name="rank sums"):
     """``(P, ...)`` per-rank partials (k'-rows layout of the leading axis) -> their sum,
     replicated, as a process-local array (``lxkit.ordered_psum``)."""
+    _comm(name, 16.0 * np.prod(acc.shape[1:]), mesh, "all_reduce")
     return _local(_rank_sum_program(mesh)(acc))
 
 
@@ -501,6 +524,7 @@ def select_points(ctx, cells, n_xi, *, mesh=None, seed=11, oversample=32, m_q=No
         _place(_pad_to(uc, nrp, 1), mesh, None, ax, None),
         _place(np.pad(np.stack(ph), ((0, 0), (0, 0), (0, nrp - n_r))), mesh, None, None, ax),
         cells, _place(np.stack(gs), mesh), _place(np.stack(hs), mesh))
+    _comm("pivot broadcasts (C1)", 16.0 * (n_sk + 2) * int(n_xi), mesh, "all_reduce")
     return cg.product_points(Y, int(n_xi), mesh=mesh, n_valid=n_r)
 
 
@@ -591,6 +615,28 @@ def _sources_q_svd(Sg, psi_L_k, *, ns):
     return S - jnp.einsum("jb,bsg->jsg", ov, psi_L_k)
 
 
+@functools.partial(jax.jit, static_argnames=("ns", "n_r"))
+def _range_rows(sgf, pinv, psi, valid, *, ns, n_r):
+    """Per k' row of this rank's block: Sg = N^-1/2 S F Pinv, S = Q (xi_nu e_sigma), thin
+    SVD; the range basis U and R = S V of the numerical rank, masked (not sliced), so every
+    rank compiles the same program.  ``valid`` False (pad rows): rank 0."""
+    def one(a):
+        sg, pv, ps, ok = a
+        Sg = (sg @ pv) / math.sqrt(n_r)                               # (ngk, N_xp)
+        S = _sources_q_svd(Sg.T, ps, ns=ns)
+        Sm = S.reshape(S.shape[0], -1).T                              # (ns ngk, N_xp ns)
+        Uk, sv, Vh = jnp.linalg.svd(Sm, full_matrices=False)
+        keep = (sv > _RANGE_RTOL * sv[0]) & ok                        # a prefix: sv descends
+        return (Uk * keep[None, :]).T, (sv * keep)[:, None] * Vh, jnp.sum(keep)
+    return lax.map(one, (sgf, pinv, psi, valid))
+
+
+@functools.partial(jax.jit, static_argnames=("rmax", "ns"))
+def _rank_cut(U, R, *, rmax, ns):
+    """The first ``rmax`` (global max rank) range directions, U as (n, rmax, ns, ngk)."""
+    return U[:, :rmax].reshape(U.shape[0], rmax, ns, -1), R[:, :rmax]
+
+
 def build_sources(ctx, cells, pts, *, mesh=None, rcond=1e-12, slab_bytes=5e8):
     """(B3) interpolating vectors of every k' at once, mapped to the k' spheres, Q-projected,
     compressed to an orthonormal range basis.
@@ -636,6 +682,7 @@ def build_sources(ctx, cells, pts, *, mesh=None, rcond=1e-12, slab_bytes=5e8):
     upts, cpts, pk_p, pq_p = (_place(x, mesh) for x in (upts, cpts, pk_p, pq_p))
     tabs = tuple(_place(t, mesh) for t in tabs)
     PP = _pp_program(mesh, kgrid, nkp)(upts, upts, cpts, cpts, pk_p, pk_p, pq_p, pq_p, *tabs)
+    _comm("PP tiles -> k' rows (B3')", 16.0 * nkp * nxp * nxp / nd, mesh, "all_to_all")
     Pinv = {}
     for dev, blk in _row_blocks(PP).items():
         Pinv[dev] = jnp.stack([cg.herm_pinv_power(blk[i], -1.0, rcond)
@@ -654,6 +701,8 @@ def build_sources(ctx, cells, pts, *, mesh=None, rcond=1e-12, slab_bytes=5e8):
         cells, _place(np.pad(_box_phase(qv, grid), ((0, 0), (0, nrp - n_r))), mesh, None, ax),
         _place(rfrac, mesh, ax, None), upts, pk_p, cpts, pq_p, _place(G, mesh),
         _place(arr["mask"], mesh), *tabs)
+    _comm("fit rows -> k' rows reduce-scatter (B3')", 16.0 * nkp * int(G.shape[1]) * nxp, mesh,
+          "reduce_scatter")
     # per k' row: S = Q (xi e_sigma), its range basis
     psi_L = arr["psi_L"]
     blocks = _row_blocks(SgF)
@@ -661,43 +710,20 @@ def build_sources(ctx, cells, pts, *, mesh=None, rcond=1e-12, slab_bytes=5e8):
     loc = {}
     for dev, sgf in blocks.items():
         r0, r1 = rows[dev]
-        out = []
-        for i, kp in enumerate(range(r0, r1)):
-            if kp >= nk:
-                out.append(None)
-                continue
-            Sg = (sgf[i] @ Pinv[dev][i]) / math.sqrt(n_r)           # (ngk, N_xp)
-            S = _sources_q_svd(Sg.T, _on(psi_L[kp], dev), ns=ns)
-            Sm = S.reshape(S.shape[0], -1).T                        # (ns ngk, N_xp ns)
-            Uk, sv, Vh = jnp.linalg.svd(Sm, full_matrices=False)
-            sv_h = np.asarray(sv)
-            r = int(np.sum(sv_h > _RANGE_RTOL * sv_h[0]))
-            out.append((Uk[:, :r].T, sv[:r, None] * Vh[:r], r))
-        loc[dev] = out
+        kps = np.arange(r0, r1)
+        loc[dev] = _range_rows(sgf, Pinv[dev], _on(psi_L[jnp.asarray(np.minimum(kps, nk - 1))], dev),
+                               _on(jnp.asarray(kps < nk), dev), ns=ns, n_r=n_r)
     del SgF, Pinv
     rk = np.zeros(nkp, np.int64)
     for dev, (r0, r1) in rows.items():
-        for i, o in enumerate(loc[dev]):
-            if o is not None:
-                rk[r0 + i] = o[2]
+        rk[r0:r1] = np.asarray(loc[dev][2])
     if jax.process_count() > 1:
         from common.collectives import all_gather_processes
         rk = np.asarray(all_gather_processes(rk)).max(axis=0)
     rmax = int(rk.max())
-    ngk = int(ctx["ngkmax"])
-    Xp = nxp * ns
     Ub, Rb = {}, {}
-    for dev, out in loc.items():
-        us, rs = [], []
-        for o in out:
-            if o is None:
-                us.append(_on(np.zeros((rmax, ns * ngk), np.complex128), dev))
-                rs.append(_on(np.zeros((rmax, Xp), np.complex128), dev))
-            else:
-                us.append(_pad_to(o[0], rmax, 0))
-                rs.append(_pad_to(o[1], rmax, 0))
-        Ub[dev] = _on(jnp.stack(us).reshape(len(us), rmax, ns, ngk), dev)
-        Rb[dev] = _on(jnp.stack(rs), dev)
+    for dev, (U_, R_, _) in loc.items():
+        Ub[dev], Rb[dev] = _rank_cut(U_, R_, rmax=rmax, ns=ns)
     return _rows_global(mesh, Ub, nkp), _rows_global(mesh, Rb, nkp), rk[:nk]
 
 
@@ -893,7 +919,9 @@ def point_forms(ctx, M, R, pts, kern, field_pts, *, mesh=None, tile=None, tile_b
     acc = _zeros_rows(mesh, (nu_f, nq, mmax, mmax))
     for ib in range(nblk):
         acc = prog(acc, args[0], args[1], _place(np.int32(ib), mesh), *args[3:])
-    tot = _rank_sum(acc, mesh)
+    _comm("G_s k' rows -> tiles (B6)", 16.0 * int(M.shape[0]) * nblk * (int(R.shape[0]) // nd)
+          * nxp * ns * nt * ns, mesh, "all_to_all")
+    tot = _rank_sum(acc, mesh, "forms rank sum (B6)")
     pref = float(ctx["n_deg"]) / nk
     del ax
     return [[pref * tot[iu, iq, :field_pts[iu][iq].shape[1], :field_pts[iu][iq].shape[1]]
@@ -1060,7 +1088,7 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, mesh=No
     acc = _zeros_rows(mesh, (nu_f, nq, dmax, mmax))
     for ib in range(nblk):
         acc = prog(acc, args[0], args[1], args[2], _place(np.int32(ib), mesh), *args[4:])
-    tot = _rank_sum(acc, mesh)
+    tot = _rank_sum(acc, mesh, "back-projection rank sum (B7)")
     pref = float(ctx["n_deg"]) / nk
     return [[pref * tot[iu, iq, :len(sphere_flat_q[iq]), :field_pts[iq].shape[1]]
              for iq in range(nq)] for iu in range(nu_f)]
@@ -1282,13 +1310,18 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             out.append(0.5 * (X + jnp.conj(X).T))
         corr[float(u)] = out
     st["seconds"] = time.perf_counter() - t_all
+    st["comm_bytes_per_rank"] = comm_report()
     if report is not None:
         report.update(st)
     log.info(f"  [high-band compressed] N_xi {n_xi}, terms {kern['n_terms']} (degree "
              f"{kern['degree']}), source rank {st['source_rank1']}, block-2 dims "
              f"{st.get('block2_dims')}, H-applies {st['h_applies1']} + "
              f"{st.get('h_applies2', 0)}, {st['seconds']:.1f} s "
-             f"({', '.join(f'{k} {v:.1f}' for k, v in st['times'].items())})")
+             f"({', '.join(f'{k} {v:.1f}' for k, v in st['times'].items())}); "
+             f"ranks {int(mesh.devices.size)}, sent per rank "
+             f"{sum(st['comm_bytes_per_rank'].values()) / 2**30:.2f} GiB ("
+             + ", ".join(f"{k} {v / 2**30:.3f}" for k, v in st["comm_bytes_per_rank"].items())
+             + ")")
     return corr, st
 
 

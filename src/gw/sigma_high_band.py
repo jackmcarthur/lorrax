@@ -1274,6 +1274,7 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
                                  sc._place(e_tab, mesh))
     del gb, ub, phs
     lap("sketch")
+    sc._comm("pivot broadcasts (C1)", 16.0 * (int(Y.shape[0]) + 2) * n_xi, mesh, "all_reduce")
     pts = product_points(Y, n_xi, mesh=mesh, n_valid=n_r)
     del Y
     lap("points (pivoted QR)")
@@ -1287,10 +1288,8 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     S_loc = {}
     for dev, r0, r1 in sc._row_shards(nkp, mesh):
         blk = []
-        for kt in range(r0, r1):
-            if kt >= nk:
-                blk.append(sc._on(np.zeros((Xp, ns, ngk), np.complex128), dev))
-                continue
+        for kt_row in range(r0, r1):
+            kt = min(kt_row, nk - 1)          # pad rows: same programs, zero result
             Xi = fit_interpolating_vectors([sc._on(A_of(e).T, dev) for e in by_target[kt]],
                                            [sc._on(ubox[entries[e][1]].T, dev)
                                             for e in by_target[kt]],
@@ -1300,7 +1299,7 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
             Sk = jnp.zeros((nxp, ns, ns, ngk), jnp.complex128)
             for sgm in range(ns):
                 Sk = Sk.at[:n_xi, sgm, sgm, :].set(src)
-            blk.append(Sk.reshape(Xp, ns, ngk))
+            blk.append(Sk.reshape(Xp, ns, ngk) * float(kt_row < nk))
         S_loc[dev] = jnp.stack(blk)
     lap("xi fit + sources per k'", *S_loc.values())
     # W̃ at the points: the modes g̃_j(r_ν) per row (W̃ tiles are formed on the ranks); χ per entry
@@ -1359,8 +1358,10 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
             r_e[:len(sel)] = [entries[e][0] for e in sel]
             acc = prog(acc, G, Wt, chi_g, sc._place(e_pad, mesh), sc._place(loc_k, mesh),
                        sc._place(r_e, mesh))
+            sc._comm("G^l k' rows -> tiles (T3)", 16.0 * len(tau) * mc * Xp * Xp, mesh,
+                     "all_to_all")
             del G
-        A_e = np.asarray(sc._rank_sum(acc, mesh))[:, :len(entries)]
+        A_e = np.asarray(sc._rank_sum(acc, mesh, "A rank sum (T3)"))[:, :len(entries)]
     elif route == "stream":
         if multi:
             raise ValueError("sigma_high_band_t3: green = stream is single-device (a consume "
@@ -1393,7 +1394,11 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
         A[int(star_of[k])] += float(rows[ir]["m"]) / float(star_size[star_of[k]]) * Ae
     lap("(X7) assembly (host)")
     wall = time.perf_counter() - st["t0"]
-    msg = (f"sigma_high_band (T3, {route} G): N_xi {n_xi} ({xi_ratio:g} N_mu), X {X}, "
+    comm = sc.comm_report()
+    msg = (f"sigma_high_band (T3, {route} G, {nd} ranks, sent per rank "
+           f"{sum(comm.values()) / 2**30:.2f} GiB: "
+           + ", ".join(f"{k} {v / 2**30:.3f}" for k, v in comm.items())
+           + f"): N_xi {n_xi} ({xi_ratio:g} N_mu), X {X}, "
            f"{len(tau)} Laplace nodes, degree {p1 - 1}, {len(entries)} entries, "
            f"{n_apply} H-applications, total {wall:.1f} s; "
            + "; ".join(f"{k} {v:.1f} s" for k, v in prof.items()))
