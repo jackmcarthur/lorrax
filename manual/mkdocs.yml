@@ -122,6 +122,7 @@ nav:
       - Short- and long-range W: theory/w-range-splitting.md
       - Metals: theory/metals.md
       - Band extrapolation: theory/band-extrapolation.md
+      - Empty-band-free GW: theory/empty-band-free-gw.md
       - Quasiparticle self-consistency: theory/qsgw.md
       - ISDF and V(q): theory/isdf.md
       - Centroid selection: theory/centroid-selection.md
