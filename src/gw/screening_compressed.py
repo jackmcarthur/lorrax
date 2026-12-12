@@ -557,8 +557,30 @@ def _backproj_block(eta_s, Rb, flat, mask, ph_box, phb, ucon, psib, B_s, order, 
     return c.reshape(nq, n, c.shape[2] // ns, ns).sum(axis=3)
 
 
+#: Box bytes per back-projection block (one (nk, ns, ns, N_r) slab per point): the floor
+#: and cap of the free-memory sizing.  The fixed 1e9 it replaces gave 17-point blocks on
+#: Si SOC 4x4x4 (118 blocks x 16 terms = 1888 jit calls + 1888 x (2 u x 8 q) eager
+#: gather/FFT/GEMM sequences): 18.6 s of 81.8 s GPU-idle in dispatch (PA nsys 2026-12-11).
+_BACKPROJ_BYTES_MIN, _BACKPROJ_BYTES_MAX = 1e9, 6e9
+
+
+def _backproj_block_bytes():
+    """Box bytes per back-projection block: 1/8 of the high-band budget (80 % of the
+    free device pool; the block's temporaries are a few box slabs), clamped to
+    [_BACKPROJ_BYTES_MIN, _BACKPROJ_BYTES_MAX]; the floor when the backend reports
+    no memory statistics.  Every process takes the smallest (one compiled block shape)."""
+    from . import high_band_response as hbr
+    budget = hbr._device_budget(None)
+    nbytes = (_BACKPROJ_BYTES_MIN if budget is None else
+              float(min(_BACKPROJ_BYTES_MAX, max(_BACKPROJ_BYTES_MIN, budget / 8.0))))
+    if jax.process_count() > 1:
+        from common.collectives import all_gather_processes
+        nbytes = float(np.min(all_gather_processes(np.array([nbytes]))))
+    return nbytes
+
+
 def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=None,
-                    block_bytes=1e9, M=None):
+                    block_bytes=None, M=None):
     """(B7) ``K X`` restricted to the density spheres, before the v^1/2 factor.
 
     ``field_pts[iq]`` (N_xi, m) points of Y = v^1/2 X; ``sphere_flat_q[iq]``
@@ -579,6 +601,8 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=N
     qg = jnp.asarray(q_grid_index(qv, kgrid))
     nxi = len(pts)
     if block is None:
+        if block_bytes is None:
+            block_bytes = _backproj_block_bytes()
         block = max(1, min(nxi, int(block_bytes // (16.0 * nk * ns * ns * n))))
     kv = np.asarray(ctx["kvecs"])
     ph_box = jnp.asarray(_box_phase(kv, grid))                        # (nk, N_r)

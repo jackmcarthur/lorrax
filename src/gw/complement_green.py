@@ -29,7 +29,6 @@ import functools
 import numpy as np
 import jax
 import jax.numpy as jnp
-from jax import lax
 
 
 def _plan(grid, sign):
