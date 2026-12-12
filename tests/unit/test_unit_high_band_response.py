@@ -90,7 +90,7 @@ def si():
     ctx = hbr.assemble_high_band_context(
         H_list, kv, np.stack([C[:nL] for C in C_all]), np.stack([E[:nL] for E in E_all]),
         n_occ=N_OCC, crystal=cr, qvecs=QVECS, e_next=np.array([E[nL] for E in E_all]),
-        vnl_setup=vnl)
+        vnl_setup=vnl, spectral="chebyshev")        # the polynomial route; dense tests opt in
     return dict(cr=cr, kv=kv, H_list=H_list, E=E_all, C=C_all, nL=nL, ctx=ctx, hbr=hbr,
                 vnl=vnl, chi={})
 
@@ -448,7 +448,7 @@ def test_sharded_context_matches_whole_context(si):
                 np.stack([si["E"][k][:nL] for k in ks]))
     cs = hbr.assemble_high_band_context_sharded(
         row_inputs, si["kv"], n_occ=N_OCC, crystal=si["cr"], mesh=mesh, qvecs=QVECS,
-        e_next=np.array([E[nL] for E in si["E"]]), vnl_setup=si["vnl"])
+        e_next=np.array([E[nL] for E in si["E"]]), vnl_setup=si["vnl"], spectral="chebyshev")
     d0, d1 = ctx["diagnostics"], cs["diagnostics"]
     assert np.allclose(d1["a"], d0["a"], rtol=0, atol=1e-12)
     assert np.allclose(d1["b"], d0["b"], rtol=0, atol=1e-9)
@@ -515,3 +515,181 @@ def test_moments_memory_blocking_and_source_sharding(si):
           + "; ".join(f"{k}: gram {v[0]:.1e} diag {v[1]:.1e}" for k, v in errs.items()))
     assert e_kb < 1e-13 and e_plan < 1e-13
     assert all(max(v) < 1e-13 for v in errs.values())
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  K6: the dense spectral backend (exact eigenpairs of the dense H_lift)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _dense_ctx(si, **kw):
+    """The fixture context on the dense route (fresh caches)."""
+    ctx = {k: v for k, v in si["ctx"].items() if not str(k).startswith("_")}
+    ctx.update(spectral_backend="dense", **kw)
+    return ctx
+
+
+def _exp(tau, e0, lam):
+    return jnp.exp(-tau * (lam - e0))[None]
+
+
+def test_dense_moments_match_chebyshev_and_complete_basis(si):
+    """Dense moments (cached and per-k' eigenvectors; gram, diagonal, stacked, streamed)
+    = the Chebyshev route with the same coefficients (rounding) and the complete-basis
+    sum; the exact kernel (no polynomial) = the complete-basis sum; the retained-set
+    check reports Ψ_L as the lifted eigenbasis.
+
+    Fails if: the dense H is not the operator of the recurrence (V_NL, spinor order,
+    pad slots), the lift or Q is missing (retained states leak at λ* = a_k), the
+    series is evaluated on the wrong interval, P^†diag(f)P is transposed/conjugated,
+    a row's eigenvectors pair with another row's sources or coefficients, or the
+    streamed / stacked contracts drift from the Chebyshev ones."""
+    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
+    ctx, hbr = si["ctx"], si["hbr"]
+    nk, ngk, nL = ctx["nk"], ctx["ngkmax"], si["nL"]
+    rng = np.random.default_rng(23)
+    S = (rng.normal(size=(nk, 4, 1, ngk)) + 1j * rng.normal(size=(nk, 4, 1, ngk)))
+    S = S * np.asarray(ctx["arr"]["mask"])[:, None, None, :]
+    a, b = np.asarray(ctx["arr"]["a"]), np.asarray(ctx["arr"]["b"])
+    e0 = float(a.min())
+    taus = (0.4, 2.0)
+    rows = [[exponential_chebyshev_coefficients(a[k], b[k], t, e0, rtol=1e-13)[0]
+             for k in range(nk)] for t in taus]
+    p1 = max(len(c) for r in rows for c in r)
+    coef = np.stack([np.stack([np.pad(c, (0, p1 - len(c))) for c in r]) for r in rows])
+    cheb = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True))
+    chebd = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=False))
+    stk = np.asarray(hbr.chebyshev_moments_high(ctx, S, n_moments=7, gram=False))
+    errs = {}
+    for label, kw in (("cached", {}), ("per-k'", dict(dense_cache_bytes=1.0))):
+        dc = _dense_ctx(si, **kw)
+        assert hbr.spectral_backend(dc) == "dense"
+        G = np.asarray(hbr.chebyshev_moments_high(dc, S, coef=coef, gram=True))
+        Gd = np.asarray(hbr.chebyshev_moments_high(dc, S, coef=coef, gram=False))
+        st = np.asarray(hbr.chebyshev_moments_high(dc, S, n_moments=7, gram=False))
+        sm = np.asarray(hbr.chebyshev_moments_high(dc, S, coef=coef[..., None, :] * np.ones(
+            (1, 1, 4, 1)), gram=False))                      # per-source table: streamed form
+        errs[label] = (_rel(G, cheb), _rel(Gd, chebd), _rel(st, stk), _rel(sm, chebd))
+        assert (dc.get("_mom_dense", {}).get(None) is not None) == (label == "cached")
+        rep = dc["dense_diag"]
+        assert rep["n_window"][0] >= nL and rep["n_physical"][0] > nL
+        assert rep["retained_leak_max"] < 1e-10 and rep["retained_dlam_max"] < 1e-9
+        assert rep["retained_resid_max"] < 1e-9
+        assert -1.0 - 1e-9 <= rep["x_min"] and rep["x_max"] <= 1.0 + 1e-9
+    dc = _dense_ctx(si)
+    ex = np.asarray(hbr.spectral_sum_high(
+        dc, S, __import__("functools").partial(_exp, taus[1], e0), gram=True))[0]
+    worst_ex = worst_cb = 0.0
+    for k in range(nk):
+        Ch = si["C"][k][nL:].reshape(-1, ngk)
+        lam = si["E"][k][nL:]
+        W = Ch.conj() @ S[k].reshape(4, ngk).T
+        ref = W.conj().T @ (np.exp(-taus[1] * (lam - e0))[:, None] * W)
+        worst_ex = max(worst_ex, np.max(np.abs(ex[k] - ref)) / np.max(np.abs(ref)))
+        worst_cb = max(worst_cb, np.max(np.abs(cheb[1, k] - ref)) / np.max(np.abs(ref)))
+    print("V1 dense vs Chebyshev (gram, diag, stacked, per-source streamed): "
+          + "; ".join(f"{k} " + ", ".join(f"{e:.1e}" for e in v) for k, v in errs.items())
+          + f"; exact kernel vs complete basis {worst_ex:.1e} (Chebyshev {worst_cb:.1e}); "
+          f"retained check {dc['dense_diag']}")
+    assert max(max(v) for v in errs.values()) < 1e-11
+    assert worst_ex < 1e-11
+
+
+def test_dense_chi_matches_complete_basis(si):
+    """χ_H(q, z) from the dense eigenbasis = the explicit ordered sum over every excluded
+    band (wrapping q included) and = the Chebyshev route; ``chebyshev`` on a dense
+    context is served by the eigenbasis.
+
+    Fails if: the TRS pair 1/(λ−ε−z) + 1/(λ−ε+z) is mis-signed, the row's occupied
+    energies pair with the wrong target row, the eigenvectors of k' act on a source
+    of another k', or the density adjoint is skipped."""
+    hbr = si["hbr"]
+    dc = _dense_ctx(si)
+    worst = []
+    for iq in (0, 1):
+        for z in Z_LIST:
+            chi, Gq = _oracle_chi(si, iq, z)
+            phi, nq = _fields(si, iq, r=3, seed=3)
+            rho, info = hbr.apply_chi_high(dc, iq, z, phi, backend="chebyshev",
+                                           return_info=True)
+            assert info["backend"] == "dense" and "solver" not in info
+            ref = chi @ phi[:nq]
+            worst.append(_rel(np.asarray(rho)[:nq], ref))
+    ctx = si["ctx"]
+    phi, nq = _fields(si, 1, r=3, seed=9)
+    rc = np.asarray(hbr.apply_chi_high(ctx, 1, 2j, phi, backend="chebyshev", tol=1e-12))
+    rd = np.asarray(hbr.apply_chi_high(dc, 1, 2j, phi, backend="dense"))
+    print(f"V1 dense chi_H vs complete basis: {', '.join(f'{e:.1e}' for e in worst)}; "
+          f"vs Chebyshev {_rel(rd, rc):.1e}")
+    assert max(worst) < 1e-10 and _rel(rd, rc) < 1e-10
+
+
+def test_dense_mesh_and_auto_choice(si):
+    """Dense on a 2x2 mesh (27 rows padded to 28; cached and per-k') = one device;
+    ``auto`` resolves by ns·ngkmax; an exact kernel on a Chebyshev context refuses.
+
+    Fails if: a padded row contributes, the cached eigenvectors are mis-sharded against
+    the sources, or the auto threshold is read the wrong way round."""
+    from jax.sharding import Mesh
+    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
+    hbr = si["hbr"]
+    ctx = si["ctx"]
+    n = ctx["ns"] * ctx["ngkmax"]
+    assert hbr.spectral_backend(dict(ctx, spectral_backend="auto", dense_max_dim=n)) == "dense"
+    assert hbr.spectral_backend(dict(ctx, spectral_backend="auto",
+                                     dense_max_dim=n - 1)) == "chebyshev"
+    with pytest.raises(ValueError, match="high_band_spectral_kernel"):
+        hbr.spectral_sum_high(ctx, np.zeros((ctx["nk"], 1, 1, ctx["ngkmax"])),
+                              __import__("functools").partial(_exp, 1.0, 0.0))
+    if len(jax.devices()) < 4:
+        pytest.skip("needs 4 devices (tests/conftest.py emulates 4 CPU devices)")
+    mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+    nk, ngk = ctx["nk"], ctx["ngkmax"]
+    rng = np.random.default_rng(29)
+    S = (rng.normal(size=(nk, 3, 1, ngk)) + 1j * rng.normal(size=(nk, 3, 1, ngk)))
+    S = S * np.asarray(ctx["arr"]["mask"])[:, None, None, :]
+    a, b = np.asarray(ctx["arr"]["a"]), np.asarray(ctx["arr"]["b"])
+    cs = [exponential_chebyshev_coefficients(a[k], b[k], 0.7, a[k], rtol=1e-12)[0]
+          for k in range(nk)]
+    p1 = max(len(c) for c in cs)
+    coef = np.stack([np.pad(c, (0, p1 - len(c))) for c in cs])[None]
+    phi, nq = _fields(si, 1, r=3, seed=8)
+    out = {}
+    for label, kw in (("cached", {}), ("per-k'", dict(dense_cache_bytes=1.0))):
+        dc = _dense_ctx(si, **kw)
+        G1 = np.asarray(hbr.chebyshev_moments_high(dc, S, coef=coef, gram=True))
+        G4 = np.asarray(hbr.chebyshev_moments_high(dc, S, coef=coef, gram=True, mesh=mesh))
+        out[label] = [_rel(G4, G1)]
+        if label == "cached":
+            r1 = np.asarray(hbr.apply_chi_high(dc, 1, 2j, phi))
+            r4 = np.asarray(hbr.apply_chi_high(dc, 1, 2j, phi, mesh=mesh))
+            out[label].append(_rel(r4, r1))
+    print("V1 dense mesh 2x2 vs 1 device: "
+          + "; ".join(f"{k} " + ", ".join(f"{e:.1e}" for e in v) for k, v in out.items()))
+    assert max(max(v) for v in out.values()) < 1e-12
+
+
+def test_dense_checks_fail_when_they_should(si):
+    """The two dense checks are falsifiable: a shrunken upper bound b_k trips the
+    enclosure gate for polynomial forms; a retained set rotated into the excluded
+    space is reported (leak ≈ the rotation weight)."""
+    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
+    hbr = si["hbr"]
+    ctx = si["ctx"]
+    nk, ngk, nL = ctx["nk"], ctx["ngkmax"], si["nL"]
+    bad = _dense_ctx(si)
+    bad["arr"] = dict(ctx["arr"], b=ctx["arr"]["b"] * 0.5)
+    S = np.ones((nk, 1, 1, ngk)) * np.asarray(ctx["arr"]["mask"])[:, None, None, :]
+    with pytest.raises(ValueError, match="high_band_dense_enclosure"):
+        hbr.chebyshev_moments_high(bad, S, n_moments=4, gram=True)
+    rot = _dense_ctx(si)
+    psi = np.array(ctx["arr"]["psi_L"])
+    th = 0.3
+    exc = si["C"][0][nL][None]
+    psi[0, nL - 1] = np.cos(th) * psi[0, nL - 1] + np.sin(th) * exc[0]
+    rot["arr"] = dict(ctx["arr"], psi_L=jnp.asarray(psi))
+    hbr.dense_spectrum(rot)
+    rd = rot["dense_diag"]
+    print(f"V1 dense checks: enclosure gate fired; rotated psi_L: outside the lam* "
+          f"eigenspace {rd['retained_leak_max']:.3f}, residual {rd['retained_resid_max']:.2e} Ry, "
+          f"lowest n_L - lam* {rd['retained_dlam_max']:.2e} Ry (sin^2 = {np.sin(th) ** 2:.3f})")
+    assert rd["retained_leak_max"] > 1e-3 and rd["retained_resid_max"] > 1e-3

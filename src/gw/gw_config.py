@@ -1776,6 +1776,14 @@ _DEFAULTS = {
     "high_band_inner_max_iter": 2000,
     "high_band_max_degree": 5000,
     "high_band_xi_per_mu": 4.0,
+    #   high_band_spectral: "auto" (DEFAULT) | "dense" | "chebyshev" -- the
+    #        spectral route of the Chebyshev / compressed / Sigma-tail kernels:
+    #        dense = one eigendecomposition of the dense lifted H per k'
+    #        (exact; no H applications), chebyshev = the polynomial
+    #        recurrence; auto = dense when nspinor*ngkmax <=
+    #        high_band_dense_max_dim.
+    "high_band_spectral": "auto",
+    "high_band_dense_max_dim": 8000,
     #   high_band_qe_save: the QE .save directory whose SCF density built the
     #        WFN's Hamiltonian (V_scf for the H applications); relative paths
     #        are deck-relative.  Required with screening_high_band != off.
@@ -2191,6 +2199,7 @@ _NORMALIZE_STR = {
     "screening_source",
     "screening_high_band",
     "sigma_high_band",
+    "high_band_spectral",
     "band_extrapolation_estimator",
     "band_extrapolation_bracket_scheme",
     "linalg",
@@ -3018,6 +3027,8 @@ def _input_response(
         high_band_inner_max_iter=int(params["high_band_inner_max_iter"]),
         high_band_max_degree=int(params["high_band_max_degree"]),
         high_band_xi_per_mu=float(params["high_band_xi_per_mu"]),
+        high_band_spectral=str(params["high_band_spectral"]).strip().lower(),
+        high_band_dense_max_dim=int(params["high_band_dense_max_dim"]),
         high_band_qe_save=str(params["high_band_qe_save"] or "").strip(),
         high_band_pseudo_dir=str(params["high_band_pseudo_dir"] or "").strip(),
     )
@@ -4501,6 +4512,10 @@ class ScreeningConfig:
     high_band_max_degree: int = 5000
     # compressed backend: interpolation points per centroid (N_xi / N_mu).
     high_band_xi_per_mu: float = 4.0
+    # Spectral route of the high-band kernels (auto | dense | chebyshev) and
+    # the auto threshold on nspinor*ngkmax (gw.high_band_response.spectral_backend).
+    high_band_spectral: str = "auto"
+    high_band_dense_max_dim: int = 8000
     # The QE .save of the WFN's Hamiltonian and its pseudopotentials ("" =
     # the .save); deck-relative paths resolve against config.input_dir.
     high_band_qe_save: str = ""
@@ -4516,6 +4531,15 @@ class ScreeningConfig:
                 f"why: the value names the inner response backend of the "
                 f"empty-band-free completion, and a misspelling must not "
                 f"silently run the finite-band W; fix: set one of them")
+        if self.high_band_spectral not in ("auto", "dense", "chebyshev"):
+            raise ValueError(
+                f"GATE high_band_spectral_value: got high_band_spectral = "
+                f"{self.high_band_spectral!r}; want auto | dense | chebyshev; fix: "
+                f"set one of them")
+        if int(self.high_band_dense_max_dim) < 1:
+            raise ValueError(
+                f"GATE high_band_dense_max_dim_range: got high_band_dense_max_dim = "
+                f"{self.high_band_dense_max_dim}; want >= 1 (nspinor*ngkmax)")
         if not float(self.high_band_xi_per_mu) > 0.0:
             raise ValueError(
                 f"GATE high_band_xi_per_mu_range: got high_band_xi_per_mu = "
