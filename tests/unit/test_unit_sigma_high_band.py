@@ -219,108 +219,123 @@ def _synthetic_model(rng, nq, nb, n_bad=3):
     return Om, R, Wi
 
 
-def _explicit_epm(run, k, bands_a, model, basis, E, eta):
-    """(X1) over EVERY excluded band at every q, coefficients by the reference route.
+def _ref_coefficients(rho, Z, v, basis):
+    """Reference fits of ``rho (…, D)`` -> ``(…, N_b)`` by NumPy least squares (no dual).
 
-    ρ̃_ah(G) on the density sphere by a NumPy FFT of the pair product, then the
-    Coulomb-metric fit by a least-squares solve (T1) or ρ̃ itself (T2): no dual
-    function, no source, no projector.
+    l2: argmin ‖Z c − ρ̃‖;  coulomb: V c = Z† v ρ̃;  coulomb_orthonormal: V^{1/2}
+    times the Coulomb fit;  planewave: ρ̃ itself.
+    """
+    if basis == "planewave":
+        return rho
+    flat = rho.reshape(-1, rho.shape[-1]).T                              # (D, m)
+    if basis == "l2":
+        c = np.linalg.lstsq(Z, flat, rcond=1e-12)[0]
+    else:
+        V = Z.conj().T @ (v[:, None] * Z)
+        c = np.linalg.lstsq(V, Z.conj().T @ (v[:, None] * flat), rcond=1e-12)[0]
+        if basis == "coulomb_orthonormal":
+            w, U = np.linalg.eigh(0.5 * (V + V.conj().T))
+            c = (U * np.sqrt(np.clip(w, 0, None))) @ U.conj().T @ c
+    return c.T.reshape(rho.shape[:-1] + (Z.shape[1],))
+
+
+def _explicit_epm(run, k, bands_a, model, basis, E, eta, *, lo=None, hi=None,
+                  coef="fit"):
+    """(X1) over the excluded bands ``[lo, hi)`` (default: all) at every q.
+
+    ρ̃_ah(G) on the density sphere by a NumPy FFT of the pair product, then
+    :func:`_ref_coefficients` — no dual function, no source, no projector.
+    ``coef="interp"`` uses the centroid samples ψ_a(r_μ)ψ*_h(r_μ)e^{iG₀·r_μ}
+    instead (design (i), the negative control).
     """
     import _epm_si as epm
     from gw.sigma_high_band import explicit_sigma_high
-    L = run.n_retained
+    lo = run.n_retained if lo is None else lo
     phi_a = epm.box(run, k, run.U[k][:, bands_a].T)                      # (n_a, n_r)
-    c_all, e_all = [], []
-    for q in range(run.nk):
-        kp = run.kmq[q, k]
-        phi_h = epm.box(run, kp, run.U[kp][:, L:].T)
-        prod = phi_a[:, None] * np.conj(phi_h)[None] * epm.phase(run, run.G0[q, k])
-        ft = np.fft.fftn(prod.reshape(prod.shape[:2] + run.grid), axes=(-3, -2, -1),
-                         norm="forward").reshape(prod.shape)
-        rho = ft[..., run.dsph[q].flat]                                  # (n_a, n_h, D)
-        if basis == "zeta":
-            Z, v = run.Z[q], run.v[q]
-            V = Z.conj().T @ (v[:, None] * Z)
-            rhs = np.einsum("gb,g,ahg->bah", Z.conj(), v, rho)
-            c = np.linalg.lstsq(V, rhs.reshape(V.shape[0], -1), rcond=1e-12)[0]
-            c = c.reshape(rhs.shape).transpose(1, 2, 0)                  # (n_a, n_h, N_b)
-        else:
-            c = rho
-        c_all.append(c)
-        e_all.append(run.E[kp][L:])
     out = np.zeros((len(bands_a), E.shape[-1]), complex)
-    for ia in range(len(bands_a)):
-        for q in range(run.nk):                      # ragged spheres: one q at a time
-            out[ia] += explicit_sigma_high(c_all[q][ia][None], e_all[q][None],
+    for q in range(run.nk):                          # ragged spheres: one q at a time
+        kp = run.kmq[q, k]
+        phi_h = epm.box(run, kp, run.U[kp][:, lo:hi].T)
+        prod = phi_a[:, None] * np.conj(phi_h)[None] * epm.phase(run, run.G0[q, k])
+        if coef == "interp":
+            c = prod[..., run.centroids]
+        else:
+            ft = np.fft.fftn(prod.reshape(prod.shape[:2] + run.grid), axes=(-3, -2, -1),
+                             norm="forward").reshape(prod.shape)
+            c = _ref_coefficients(ft[..., run.dsph[q].flat], run.Z[q], run.v[q], basis)
+        for ia in range(len(bands_a)):
+            out[ia] += explicit_sigma_high(c[ia][None], run.E[kp][lo:hi][None],
                                            tuple(m[None] for m in model[q]), E[ia],
                                            eta=eta, nk=run.nk)
     return out
 
 
-def _dense_exp(UH, eH, tau, e0):
-    """Test-only stub of ``Q e^{-tau_j (H - E0)} Q`` from the complete eigenbasis."""
-    import jax.numpy as jnp
-    UH = jnp.asarray(UH)
-    d = jnp.asarray(np.exp(-np.outer(tau, eH - e0)))                     # (n_tau, n_h)
-
-    def apply_exp(Xv):
-        proj = jnp.einsum("gh,msg->msh", UH.conj(), Xv)
-        return jnp.einsum("gh,jh,msh->jmsg", UH, d, proj)
-    return apply_exp
-
-
 def _band_free_epm(run, k, bands_a, model, basis, E, eta, *, flip=None):
-    """(X3)-(X6) through ``gw.sigma_high_band``'s production functions."""
+    """(X3)-(X6) through ``gw.sigma_high_band``'s production functions.
+
+    The H is the dense EPM H_k' LIFTED (retained eigenvalues moved to a), the
+    exponential is K's Chebyshev planner, (X5) the streamed-moment contraction.
+    """
     import _epm_si as epm
     import jax.numpy as jnp
     from gw import sigma_high_band as X
+    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
     L = run.n_retained
     grid = run.grid
     phi_a = jnp.asarray(epm.box(run, k, run.U[k][:, bands_a].T).reshape((-1, 1) + grid))
-    a_min = min(run.E[run.kmq[q, k]][L] for q in range(run.nk))
-    b_max = max(run.E[run.kmq[q, k]][-1] for q in range(run.nk))
-    om_live = np.concatenate([Om[np.abs(R) > 0] for Om, R, _ in model])
-    x_min = a_min + om_live.min() - np.max(E)
-    x_max = b_max + om_live.max() - np.min(E)
+    a_q = np.array([run.E[run.kmq[q, k]][L] for q in range(run.nk)])
+    b_q = np.array([run.E[run.kmq[q, k]][-1] for q in range(run.nk)]) + 1e-3
+    x_min, x_max = X.laplace_x_range(a_q, b_q, model, E)
     if flip == "interval":                        # a rule that misses the pole support
-        x_max = a_min + om_live.min() - np.min(E) + 0.05
+        x_max = x_min + 0.05
     tau, alpha, _ = X.tail_laplace_rule(x_min, x_max, rel_tol=1e-11)
-    e0 = a_min
+    e_ref = float(np.max(E))
     A = np.zeros((len(bands_a), len(tau)), complex)
     C = np.zeros(len(bands_a), complex)
+    n_apply = 0
     for q in range(run.nk):
         kp = run.kmq[q, k]
         G0 = run.G0[q, k] if flip != "umklapp" else -run.G0[q, k]
-        if basis == "zeta":
-            Zhat = (X.coulomb_dual_basis(run.Z[q], run.v[q])[0] if flip != "dual"
-                    else jnp.asarray(run.Z[q]))
-        else:
+        if basis == "planewave":
             Zhat = jnp.eye(len(run.v[q]), dtype=complex)
+        elif flip == "dual":
+            Zhat = jnp.asarray(run.Z[q])
+        else:
+            Zhat = X.dual_basis(run.Z[q], run.v[q], metric=basis)[0]
         dual = X.scatter_to_box(jnp.asarray(Zhat).T, run.dsph[q].flat, grid)
         S = X.pair_sources(phi_a, dual, X.umklapp_phase(G0, grid), run.sph[kp].flat, grid)
         UL = jnp.asarray(run.U[kp][:, :L])
         if flip != "no_Q":
             S = S - jnp.einsum("gl,absl->absg", UL, jnp.einsum("gl,absg->absl", UL.conj(), S))
-        n_q = len(run.E[kp]) - (L if flip != "no_Q" else 0)
-        apply_exp = _dense_exp(run.U[kp][:, -n_q:], run.E[kp][-n_q:], tau, e0)
-        Aq, Cq = X.node_amplitudes(S, apply_exp, tuple(jnp.asarray(m) for m in model[q]),
-                                   jnp.asarray(tau))
-        A += np.asarray(Aq)
-        C += np.asarray(Cq)
-    return X.evaluate_on_shell(A[:, None, :], C[:, None], tau, alpha, E,
-                               e0=e0, eta=eta, nk=run.nk)
+        Hl = jnp.asarray(run.H[kp] + (run.U[kp][:, :L] * (a_q[q] - run.E[kp][:L]))
+                         @ run.U[kp][:, :L].conj().T)
+        apply_H = lambda Xv, Hl=Hl: jnp.einsum("gh,kmsh->kmsg", Hl, Xv)
+        coef, _ = exponential_chebyshev_coefficients(a_q[q], b_q[q], tau, e_ref, rtol=1e-13)
+        F = X.node_factors(tuple(jnp.asarray(m) for m in model[q]), tau, e_ref, e_ref)
+        Aq, Cq = X.chebyshev_node_amplitudes(S[None], apply_H, a_q[q:q + 1], b_q[q:q + 1],
+                                             coef[:, None, :], F, jnp.asarray(model[q][2]))
+        n_apply += -(-coef.shape[-1] // 2) * S.shape[0] * S.shape[1]
+        A += np.asarray(Aq[0])
+        C += np.asarray(Cq[0])
+    value, deriv = X.evaluate_on_shell(A[:, None, :], C[:, None], tau, alpha, E,
+                                       e0=e_ref, eta=eta, nk=run.nk)
+    return value, deriv, n_apply
 
 
-@pytest.mark.parametrize("basis", ["zeta", "planewave"])
+@pytest.mark.parametrize("basis", ["l2", "coulomb", "coulomb_orthonormal", "planewave"])
 def test_band_free_equals_explicit_epm_si(basis):
     """V3: (X6) == (X1) summed over every excluded band, rel. err < 1e-6.
 
     EPM silicon (2x2x2, 5 Ry, all ~50 bands per k by dense eigh), 8 retained
-    bands, QP states VBM-1..CBM+1 at Γ and an X-like k.  What would make it
-    fail: a wrong umklapp phase or k − q sphere (the two routes build ρ̃ and
-    the sources on different spheres), the dual basis not the Coulomb fit,
-    Q missing (retained bands leak in), a Laplace interval that misses the
-    pole support, or a wrong node scalar — flips asserted below.
+    bands, QP states VBM-1..CBM+1 at Γ and an X-like k; T1 under each fit
+    metric (E2, E4) and T2.  The band-free side runs the production chain:
+    dual basis, sources, Q, K's exponential Chebyshev on the LIFTED H, the
+    streamed-moment contraction with doubling (E5), the static_limit
+    complement (E6) and the valid-Ω Laplace range.  What would make it fail:
+    a wrong umklapp phase or k − q sphere, the dual not matching the metric,
+    Q missing (retained bands leak in and the Chebyshev interval no longer
+    encloses the spectrum), a Laplace interval that misses the pole support,
+    or a wrong node scalar — flips asserted below.
     """
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -332,22 +347,315 @@ def test_band_free_equals_explicit_epm_si(basis):
     bands_a = [2, 3, 4, 5]
     for k in (0, 5):
         model = [tuple(m[0] for m in _synthetic_model(
-            rng, 1, run.Z[q].shape[1] if basis == "zeta" else len(run.v[q])))
+            rng, 1, len(run.v[q]) if basis == "planewave" else run.Z[q].shape[1]))
             for q in range(run.nk)]
         E = np.stack([run.E[k][b] + np.array([-0.05, 0.0, 0.04]) for b in bands_a])
         ref = _explicit_epm(run, k, bands_a, model, basis, E, eta)
-        got, der = _band_free_epm(run, k, bands_a, model, basis, E, eta)
+        got, der, n_apply = _band_free_epm(run, k, bands_a, model, basis, E, eta)
         err = np.max(np.abs(got - ref)) / np.max(np.abs(ref))
         print(f"V3 {basis} k={k}: max|Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV * 1e3:.3f} meV, "
-              f"rel err {err:.2e}")
+              f"rel err {err:.2e}, H-applications {n_apply}")
         assert err < 1e-6, err
-        for flip in (("umklapp", "no_Q", "interval") + (("dual",) if basis == "zeta" else ())):
+        flips = ("umklapp", "no_Q", "interval") + (("dual",) if basis != "planewave" else ())
+        for flip in flips:
             if flip == "umklapp" and not np.any(run.G0[:, k]):
                 continue
-            bad, _ = _band_free_epm(run, k, bands_a, model, basis, E, eta, flip=flip)
-            # no_Q blows up (occupied levels below E0 under e^{-tau(H-E0)}): a nan fails too
+            bad = _band_free_epm(run, k, bands_a, model, basis, E, eta, flip=flip)[0]
+            # no_Q diverges (retained levels outside [a, b]): a nan fails too
             assert not np.max(np.abs(bad - ref)) / np.max(np.abs(ref)) <= 1e-3, flip
         h = 1e-5
         fd = (_explicit_epm(run, k, bands_a, model, basis, E + h, eta)
               - _explicit_epm(run, k, bands_a, model, basis, E - h, eta)) / (2 * h)
         assert np.max(np.abs(der - fd)) / np.max(np.abs(fd)) < 1e-5
+
+
+def test_interpolation_negative_control_cutoff_ladder():
+    """E1: naive centroid interpolation of excluded pairs diverges; the T1 fit converges.
+
+    Cutoff ladder at FIXED N_mu = 36 and fixed ζ: EPM Si at 8 Ry (complete,
+    108 bands), one synthetic μ-basis model, the excluded sum cut at band 32,
+    64 and 108 (55, 82, 109 eV — equal-width rungs).  The fitted tail's
+    increment shrinks (measured ratio 0.43, asserted < 0.6) while the
+    interpolated one does not (0.93, asserted > 0.8): its excess grows like
+    √E_cut.  A single cutoff with generous N_mu can hide the divergence
+    (oracle §7 C1), hence the ladder.  What would make it fail: T1
+    coefficients taken as centroid samples (the fit ratio is then 0.93).
+    """
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import _epm_si as epm
+    run = epm.build(ecut_wfc=8.0, ecut_rho=32.0, grid=(18,) * 3, n_mu=36)
+    nb = min(len(e) for e in run.E)
+    model = [tuple(m[0] for m in _synthetic_model(np.random.default_rng(5), 1, 36))
+             for _ in range(run.nk)]
+    E = np.array([[run.E[0][b]] for b in (1, 2, 3)])
+    tail = {c: [_explicit_epm(run, 0, [1, 2, 3], model, "l2", E, 0.018, hi=hi,
+                              coef=c).mean().real for hi in (32, 64, nb)]
+            for c in ("fit", "interp")}
+    ratio = {c: (t[2] - t[1]) / (t[1] - t[0]) for c, t in tail.items()}
+    print(f"E1 ladder (Ry): {tail}; increment ratios {ratio}")
+    assert ratio["fit"] < 0.6
+    assert ratio["interp"] > 0.8
+
+
+def test_orthonormal_basis_model_round_trip():
+    """E4 option: the GN fit in the v-orthonormal basis Z V^{-1/2} reproduces its data.
+
+    Rotating the model back, V^{1/2} W̃^model(0) V^{1/2} must equal the μ-basis
+    W^c(0) on every element; on live elements Ω² is the real-part rule of the
+    rotated pair, and on the (real) diagonal the probe W̃(iω_p) is matched.  What would make it fail: rotating with
+    V^{+1/2} or V^{-1}, rotating only one side, or the model mis-assembled
+    (R/W_inv swapped) — the z = 0 identity then misses by O(1).
+    """
+    from gw.sigma_high_band import orthonormal_basis_model
+    rng = np.random.default_rng(2)
+    n, wp = 12, 1.3
+    Zr = rng.normal(size=(40, n)) + 1j * rng.normal(size=(40, n))
+    V = Zr.conj().T @ (np.linspace(0.2, 3.0, 40)[:, None] * Zr)
+    u = rng.normal(size=(n, 30)) + 1j * rng.normal(size=(n, 30))
+    om = np.linspace(0.4, 3.0, 30)
+    Wc = lambda z: (u / (z * z - om ** 2)) @ u.conj().T * 0.05
+    Om, R, Wi = orthonormal_basis_model(V, Wc(0.0), Wc(1j * wp), 1j * wp)
+    w, U = np.linalg.eigh(V)
+    Vh, Vmh = (U * np.sqrt(w)) @ U.conj().T, (U / np.sqrt(w)) @ U.conj().T
+    live = np.abs(R) > 0
+    back0 = Vh @ (np.where(live, -2.0 * R / np.where(live, Om, 1.0), 0.0) + Wi) @ Vh
+    assert np.max(np.abs(back0 - Wc(0.0))) / np.max(np.abs(Wc(0.0))) < 1e-10
+    Wt0, Wtp = Vmh @ Wc(0.0) @ Vmh, Vmh @ Wc(1j * wp) @ Vmh
+    assert live.mean() > 0.3
+    om2 = np.real(wp ** 2 * Wtp / (Wt0 - Wtp))                          # the fit's real-part rule
+    assert np.max(np.abs((Om ** 2 - om2)[live])) / np.max(om2[live]) < 1e-10
+    d = np.diag(live)                                # real ratio: the probe is matched exactly
+    model_p = np.diag(2.0 * R * Om / ((1j * wp) ** 2 - Om ** 2))
+    assert d.any() and np.max(np.abs((model_p - np.diag(Wtp))[d])) / np.max(np.abs(Wtp)) < 1e-10
+
+
+def _synthetic_modes(rng, nb, n_m=7):
+    """Mode model (THEORY_ADDENDUM §6): Ω_j > 0, complex u_j, one static mode."""
+    Om = np.sort(0.4 + 1.5 * rng.random(n_m))
+    U = (rng.normal(size=(nb, n_m)) + 1j * rng.normal(size=(nb, n_m))) * 0.3 / np.sqrt(nb)
+    ws = np.zeros(n_m)
+    ws[-1] = -0.7
+    return Om, U, ws
+
+
+def _modes_epm(run, k, bands_a, modes, basis, E, eta, *, flip=None):
+    """(X1m) explicit and (X5m)-(X6m) band-free, for one k: returns (ref, got, der)."""
+    import _epm_si as epm
+    import jax.numpy as jnp
+    from gw import sigma_high_band as X
+    L = run.n_retained
+    grid = run.grid
+    phi = epm.box(run, k, run.U[k][:, bands_a].T)
+    phi_a = jnp.asarray(phi.reshape((-1, 1) + grid))
+    a_q = np.array([run.E[run.kmq[q, k]][L] for q in range(run.nk)])
+    b_q = np.array([run.E[run.kmq[q, k]][-1] for q in range(run.nk)]) + 1e-3
+    p = max(X.modes_degree(a_q[q], b_q[q], E.max(), modes[q][0].min(), eta=eta, rtol=1e-13)
+            for q in range(run.nk))
+    ref = np.zeros((len(bands_a), E.shape[-1]), complex)
+    mom = []
+    for q in range(run.nk):
+        kp = run.kmq[q, k]
+        prod = phi[:, None] * np.conj(epm.box(run, kp, run.U[kp][:, L:].T))[None] \
+            * epm.phase(run, run.G0[q, k])
+        ft = np.fft.fftn(prod.reshape(prod.shape[:2] + grid), axes=(-3, -2, -1),
+                         norm="forward").reshape(prod.shape)
+        c = _ref_coefficients(ft[..., run.dsph[q].flat], run.Z[q], run.v[q], basis)
+        for ia in range(len(bands_a)):
+            ref[ia] += X.explicit_sigma_high_modes(c[ia][None], run.E[kp][L:][None],
+                                                   tuple(m[None] for m in modes[q]), E[ia],
+                                                   eta=eta, nk=run.nk)
+        G0 = run.G0[q, k] if flip != "umklapp" else -run.G0[q, k]
+        Zhat = (jnp.eye(len(run.v[q]), dtype=complex) if basis == "planewave"
+                else X.dual_basis(run.Z[q], run.v[q], metric=basis)[0])
+        dual = X.scatter_to_box(jnp.asarray(Zhat).T, run.dsph[q].flat, grid)
+        S = X.pair_sources(phi_a, dual, X.umklapp_phase(G0, grid), run.sph[kp].flat, grid)
+        UL = jnp.asarray(run.U[kp][:, :L])
+        if flip != "no_Q":
+            S = S - jnp.einsum("gl,absl->absg", UL, jnp.einsum("gl,absg->absl", UL.conj(), S))
+        U = modes[q][1] if flip != "mode_conj" else np.conj(modes[q][1])
+        Sm = X.mode_sources(S[None], U)[0]
+        Hl = jnp.asarray(run.H[kp] + (run.U[kp][:, :L] * (a_q[q] - run.E[kp][:L]))
+                         @ run.U[kp][:, :L].conj().T)
+        apply_H = lambda Xv, Hl=Hl: jnp.einsum("gh,kmsh->kmsg", Hl, Xv)
+        m = X.chebyshev_diagonal_moments(Sm.reshape((1, -1) + Sm.shape[2:]), apply_H,
+                                         a_q[q:q + 1], b_q[q:q + 1], p)
+        mom.append(np.asarray(m[0]).reshape(Sm.shape[0], Sm.shape[1], p + 1))
+    got, der = X.evaluate_modes_on_shell(
+        np.stack(mom), np.stack([m[0] for m in modes]), np.stack([m[2] for m in modes]),
+        a_q, b_q, E[None], eta=eta, nk=run.nk, rtol=1e-13)
+    return ref, got[0], der[0], p
+
+
+@pytest.mark.parametrize("basis", ["l2", "planewave"])
+def test_band_free_modes_equals_explicit_epm_si(basis):
+    """V3 for the mode-resolved GN model (THEORY_ADDENDUM §6): (X6m) == (X1m), < 1e-6.
+
+    Same EPM silicon as the elementwise V3; synthetic modes (7 per q, one
+    static).  Diagonal Chebyshev moments with doubling on the lifted H, then
+    per-mode resolvent coefficients at E + iη − Ω_j.  What would make it fail:
+    the mode source built with u instead of conj(u) (the overlap becomes
+    u^T c), a wrong umklapp, or Q missing — flips asserted below.  The
+    derivative is checked against a finite difference of the explicit sum.
+    """
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import _epm_si as epm
+    from common.units import RYD_TO_EV
+    run = epm.build()
+    rng = np.random.default_rng(4)
+    eta = 0.25 / RYD_TO_EV
+    bands_a = [2, 3, 4, 5]
+    for k in (0, 5):
+        modes = [_synthetic_modes(rng, len(run.v[q]) if basis == "planewave" else run.Z[q].shape[1])
+                 for q in range(run.nk)]
+        E = np.stack([run.E[k][b] + np.array([-0.05, 0.0, 0.04]) for b in bands_a])
+        ref, got, der, p = _modes_epm(run, k, bands_a, modes, basis, E, eta)
+        err = np.max(np.abs(got - ref)) / np.max(np.abs(ref))
+        print(f"V3m {basis} k={k}: max|Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV * 1e3:.3f} meV, "
+              f"rel err {err:.2e}, degree {p}")
+        assert err < 1e-6, err
+        for flip in ("mode_conj", "umklapp", "no_Q"):
+            if flip == "umklapp" and not np.any(run.G0[:, k]):
+                continue
+            # EPM H_k is real symmetric in G (V real and even), so T2 sources are
+            # real and u vs conj(u) cannot be told apart there: the flip is blind.
+            if flip == "mode_conj" and basis == "planewave":
+                continue
+            bad = _modes_epm(run, k, bands_a, modes, basis, E, eta, flip=flip)[1]
+            assert not np.max(np.abs(bad - ref)) / np.max(np.abs(ref)) <= 1e-3, flip
+        h = 1e-5
+        fd = (_modes_epm(run, k, bands_a, modes, basis, E + h, eta)[0]
+              - _modes_epm(run, k, bands_a, modes, basis, E - h, eta)[0]) / (2 * h)
+        assert np.max(np.abs(der - fd)) / np.max(np.abs(fd)) < 1e-5
+
+
+def _x7_case(basis, model_kind, rng):
+    """EPM Si on a 3x3x3 grid with the group {E, I·Θ}: stars {k, −k}, wedge rows ±q.
+
+    The basis and model at −q are the inversion images of the wedge row's
+    (G -> −G on the density sphere), so the full-zone sum is symmetric.
+    """
+    import _epm_si as epm
+    run = epm.build(kgrid=(3, 3, 3))
+    nk = run.nk
+    neg = np.array([run.kmq[q, 0] for q in range(nk)])               # index of −q
+    wedge = [q for q in range(nk) if q <= neg[q]]
+    basis_q, model_q = {}, {}
+    for q in wedge:
+        nb = len(run.v[q]) if basis == "planewave" else run.Z[q].shape[1]
+        model = (tuple(m[0] for m in _synthetic_model(rng, 1, nb)) if model_kind == "elementwise"
+                 else _synthetic_modes(rng, nb))
+        Z = run.Z[q]
+        gw = np.rint(run.kfrac[q] + run.kfrac[neg[q]]).astype(int)   # q_neg + G = −(q + G'')
+        if q == neg[q]:                       # a TRIM row is its own image: make it invariant
+            src0 = {tuple(m): i for i, m in enumerate(run.dsph[q].miller)}
+            P = np.eye(len(run.v[q]))[[src0[tuple(-m - gw)] for m in run.dsph[q].miller]]
+            Z = Z + P @ Z                                             # inversion-even columns
+            if basis == "planewave":
+                model = (tuple(0.5 * (m + P @ m @ P.T) for m in model) if model_kind == "elementwise"
+                         else (np.concatenate([model[0]] * 2),
+                               np.concatenate([model[1], P @ model[1]], 1) / np.sqrt(2.0),
+                               np.concatenate([model[2]] * 2)))
+        for qq, sign in ((q, 1), (neg[q], -1)):
+            mill = run.dsph[qq].miller
+            src = {tuple(m): i for i, m in enumerate(run.dsph[q].miller)}
+            perm = np.array([src[tuple(m if sign > 0 else -m - gw)] for m in mill])
+            if basis == "planewave":
+                P = np.eye(len(mill))[perm]                               # G -> ±G permutation
+                mq = (tuple(P @ m @ P.T for m in model) if model_kind == "elementwise"
+                      else (model[0], P @ model[1], model[2]))
+                basis_q[qq] = None
+            else:
+                mq = model
+                basis_q[qq] = Z[perm]
+            model_q[qq] = mq
+    return run, neg, wedge, basis_q, model_q
+
+
+@pytest.mark.parametrize("basis,kind", [("l2", "elementwise"), ("planewave", "elementwise"),
+                                        ("l2", "modes")])
+def test_star_wedge_assembly_x7(basis, kind):
+    """(X7): the wedge sum with star sizes and the k-star/multiplet mean == the full-zone sum.
+
+    EPM Si 3x3x3, group {E, I·Θ} (stars {k, −k}); the reference sums every q
+    of the zone explicitly, the driver ``sigma_high_band_tail`` sums only the
+    wedge rows (m = 2 off the TRIM points) through the production band-free
+    chain (lifted H, Q, Chebyshev).  What would make it fail: dropping the
+    star size m, or evaluating only k itself instead of the k-star mean
+    (f(k, −q) = f(−k, q) ≠ f(k, q)) — both flips asserted.  A QP window that
+    cuts a degenerate multiplet also breaks it (measured 1e-3 with bands 1–6
+    at this k, where 6 and 7 are a pair): the adapter must gate on that.
+    """
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import _epm_si as epm
+    import jax.numpy as jnp
+    from gw import sigma_high_band as X
+    from common.units import RYD_TO_EV
+    rng = np.random.default_rng(9)
+    run, neg, wedge, basis_q, model_q = _x7_case(basis, kind, rng)
+    L, grid, nk = run.n_retained, run.grid, run.nk
+    eta = 0.25 / RYD_TO_EV
+    bands = [1, 2, 3, 4, 5]                    # whole multiplets at k0 (6 and 7 are a pair)
+    k0 = 4                                                     # a generic k, −k distinct
+    E = np.stack([run.E[k0][b] + np.array([-0.03, 0.0]) for b in bands])
+    # reference: every q of the zone, multiplet mean at k0
+    ref = np.zeros(E.shape, complex)
+    phi = epm.box(run, k0, run.U[k0][:, bands].T)
+    for q in range(nk):
+        kp = run.kmq[q, k0]
+        prod = phi[:, None] * np.conj(epm.box(run, kp, run.U[kp][:, L:].T))[None] \
+            * epm.phase(run, run.G0[q, k0])
+        ft = np.fft.fftn(prod.reshape(prod.shape[:2] + grid), axes=(-3, -2, -1),
+                         norm="forward").reshape(prod.shape)[..., run.dsph[q].flat]
+        c = ft if basis == "planewave" else _ref_coefficients(ft, basis_q[q], run.v[q], basis)
+        for ia in range(len(bands)):
+            f = X.explicit_sigma_high if kind == "elementwise" else X.explicit_sigma_high_modes
+            ref[ia] += f(c[ia][None], run.E[kp][L:][None], tuple(m[None] for m in model_q[q]),
+                         E[ia], eta=eta, nk=nk)
+    ref = X.multiplet_mean(ref[None], run.E[k0][bands][None])[0]
+    # the driver on the wedge
+    ng = max(len(s.flat) for s in run.sph)
+    flat = np.zeros((nk, ng), np.int64)
+    mask = np.zeros((nk, ng))
+    Hp = np.zeros((nk, ng, ng), complex)
+    UL = np.zeros((nk, ng, L), complex)
+    a_k = np.array([run.E[k][L] for k in range(nk)])
+    b_k = np.array([run.E[k][-1] for k in range(nk)]) + 1e-3
+    for k in range(nk):
+        n = len(run.sph[k].flat)
+        flat[k, :n], mask[k, :n] = run.sph[k].flat, 1.0
+        Hp[k, :n, :n] = run.H[k] + (run.U[k][:, :L] * (a_k[k] - run.E[k][:L])) @ run.U[k][:, :L].conj().T
+        UL[k, :n] = run.U[k][:, :L]
+    Hp, ULj = jnp.asarray(Hp), jnp.asarray(UL)
+    apply_H = lambda kt, Xv: jnp.einsum("tgh,tmsh->tmsg", Hp[kt], Xv)
+    project = lambda kt, Xv: Xv - jnp.einsum("tgl,tmsl->tmsg", ULj[kt],
+                                             jnp.einsum("tgl,tmsg->tmsl", ULj[kt].conj(), Xv))
+
+    def tail(flip=None):
+        rows = []
+        for q in (wedge if flip != "full" else range(nk)):
+            Zhat = (jnp.eye(len(run.v[q]), dtype=complex) if basis == "planewave"
+                    else X.dual_basis(basis_q[q], run.v[q], metric=basis)[0])
+            m = 1 if (q == neg[q] or flip in ("no_m", "full")) else 2
+            rows.append(dict(q=run.kfrac[q], m=m, model=(kind, model_q[q]),
+                             dual_box=X.scatter_to_box(jnp.asarray(Zhat).T, run.dsph[q].flat, grid)))
+        star_of = (np.minimum(np.arange(nk), neg) if flip not in ("no_star", "full")
+                   else np.arange(nk))
+        e_qp = np.stack([run.E[k][bands] for k in range(nk)])
+        t = X.sigma_high_band_tail(
+            rows, np.array([k0]), kvecs=run.kfrac, star_of=star_of, e_qp=e_qp,
+            orbital_box=lambda k: epm.box(run, k, run.U[k][:, bands].T).reshape((-1, 1) + grid),
+            sphere=lambda kt: (flat[kt], mask[kt]), apply_H=apply_H, project=project,
+            interval=lambda kt: (a_k[kt], b_k[kt]), E_range=(E.min(), E.max()),
+            eta=eta, nk=nk, rel_tol=1e-12)
+        return X.evaluate_tail(t, E[None])[0][0], t["n_apply"]
+    got, n_apply = tail()
+    err = np.max(np.abs(got - ref)) / np.max(np.abs(ref))
+    print(f"X7 {basis}/{kind}: {len(wedge)} wedge rows of {nk}, rel err {err:.2e}, "
+          f"H-applications {n_apply}")
+    assert err < 1e-6, err
+    for flip in ("no_m", "no_star"):
+        bad = tail(flip)[0]
+        assert np.max(np.abs(bad - ref)) / np.max(np.abs(ref)) > 1e-3, flip
