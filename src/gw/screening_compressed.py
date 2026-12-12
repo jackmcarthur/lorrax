@@ -874,7 +874,8 @@ def prepare_state(ctx, fields, config, *, mesh=None):
     grid_n = int(np.prod(ctx["grid"]))
     n_xi = min(int(round(ratio * n_mu)), grid_n)
     return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={}, mesh=mesh,
-                kernel_rtol=min(1e-9, float(config.screening.high_band_tol)))
+                kernel_rtol=(float(getattr(config.screening, "high_band_kernel_rtol", 0.0))
+                             or min(1e-9, float(config.screening.high_band_tol))))
 
 
 def wedge_corrections(state, z, *, stats=None, role=""):

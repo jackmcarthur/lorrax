@@ -925,9 +925,12 @@ def add_sigma_high_band(sigma_c_body, *, fit, V_wedge, config, meta, wfn, sym, b
     eta = float(config.sigma.regularization_ev) / RYD_TO_EV
     ratio = float(getattr(config.sigma, "high_band_xi_ratio", 3.0))
     if ratio > 0.0:                       # T3, the production (cubic) route
+        krt = float(getattr(getattr(config, "screening", None), "high_band_kernel_rtol", 0.0)
+                    or 0.0)
         tail = sigma_high_band_t3(
             fit=fit, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
-            band_slices=band_slices, mesh_xy=mesh_xy, xi_ratio=ratio, print_fn=print_fn)
+            band_slices=band_slices, mesh_xy=mesh_xy, xi_ratio=ratio, print_fn=print_fn,
+            **({"rel_tol": krt} if krt > 0 else {}))
         head = t3_on_shell(tail, efermi_ry, eta=eta)
     else:                                 # the exact per-(state, mode) reference arm
         tail = sigma_high_band_modes_reference(

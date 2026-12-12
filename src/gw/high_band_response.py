@@ -134,7 +134,8 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
                                vector_batch: int | None = None,
                                vnl_setup=None, spectral: str = "auto",
                                dense_max_dim: int | None = None,
-                               dense_cache_bytes: float | None = None):
+                               dense_cache_bytes: float | None = None,
+                               h_precision: str = "fp64"):
     """Assemble the resident high-band context from explicit per-k operands.
 
     Parameters
@@ -219,7 +220,7 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
                kvecs=kvecs, vol=float(crystal.cell_volume),
                n_deg=2 if ns == 1 else 1, vector_batch=vector_batch,
                vnl_setup=vnl_setup, **_spectral_keys(spectral, dense_max_dim,
-                                                     dense_cache_bytes))
+                                                     dense_cache_bytes, h_precision))
 
     # ── spectral interval per k: a_k from the retained/excluded split ──
     t0 = time.perf_counter()
@@ -314,7 +315,8 @@ def assemble_high_band_context_sharded(row_inputs, kvecs, *, n_occ, crystal, mes
                                        vector_batch: int | None = None,
                                        vnl_setup=None, spectral: str = "auto",
                                        dense_max_dim: int | None = None,
-                                       dense_cache_bytes: float | None = None):
+                                       dense_cache_bytes: float | None = None,
+                                       h_precision: str = "fp64"):
     """The high-band context with its per-k content DISTRIBUTED over ``mesh``.
 
     Same quantities as :func:`assemble_high_band_context`, but the k rows
@@ -461,7 +463,7 @@ def assemble_high_band_context_sharded(row_inputs, kvecs, *, n_occ, crystal, mes
                N=int(np.prod(grid)), sphere_tx=sphere_tx, kvecs=kvecs,
                vol=float(crystal.cell_volume), n_deg=2 if ns == 1 else 1,
                vector_batch=vector_batch, vnl_setup=vnl_setup,
-               **_spectral_keys(spectral, dense_max_dim, dense_cache_bytes))
+               **_spectral_keys(spectral, dense_max_dim, dense_cache_bytes, h_precision))
     ctx["diagnostics"] = dict(
         orthonormality_max=float(gather_rows(orth)[real].max()),
         eigen_residual_max=float(resid_all[real].max()),
@@ -476,12 +478,16 @@ def assemble_high_band_context_sharded(row_inputs, kvecs, *, n_occ, crystal, mes
     return ctx
 
 
-def _spectral_keys(spectral, dense_max_dim, dense_cache_bytes):
+def _spectral_keys(spectral, dense_max_dim, dense_cache_bytes, h_precision="fp64"):
     spectral = str(spectral or "auto").strip().lower()
+    h_precision = str(h_precision or "fp64").strip().lower()
+    if h_precision not in H_PRECISIONS:
+        raise ValueError(f"GATE high_band_h_precision_value: got {h_precision!r}; want one "
+                         f"of {H_PRECISIONS}")
     if spectral not in SPECTRAL_BACKENDS:
         raise ValueError(f"GATE high_band_spectral_value: got {spectral!r}; want one of "
                          f"{SPECTRAL_BACKENDS}")
-    return dict(spectral_backend=spectral,
+    return dict(spectral_backend=spectral, h_precision=h_precision,
                 dense_max_dim=int(dense_max_dim or DENSE_MAX_DIM),
                 dense_cache_bytes=float(dense_cache_bytes or DENSE_CACHE_BYTES))
 
@@ -627,13 +633,46 @@ def project_high(ctx, ik, X):
     return _project(X[None], ctx["arr"]["psi_L"][ik:ik + 1])[0]
 
 
+H_PRECISIONS = ("fp64", "fp32")
+
+
+def _cast_hargs(hargs, precision):
+    """The H operands at the apply precision (``fp32``: complex64 / float32; ints kept)."""
+    if precision == "fp64":
+        return hargs
+
+    def cast(x):
+        x = jnp.asarray(x)
+        if jnp.issubdtype(x.dtype, jnp.complexfloating):
+            return x.astype(jnp.complex64)
+        if jnp.issubdtype(x.dtype, jnp.floating):
+            return x.astype(jnp.float32)
+        return x
+    T, Gx, Gy, Gz, Z, mask, V_scf, vnl_E = hargs
+    return (cast(T), Gx, Gy, Gz, cast(Z), mask, cast(V_scf),
+            jax.tree_util.tree_map(cast, vnl_E))
+
+
+def _h_apply_at(hargs, precision, *, sphere_tx, vector_batch):
+    """``X -> H X``: the H application at ``precision`` (``fp32``: the vectors and
+    operands in single precision — FFTs, local potential, projectors — and the
+    result returned in X's double precision; the recurrence, lift, projector and
+    every inner product stay FP64)."""
+    if precision == "fp64":
+        return lambda X: _h_stack(X, *hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
+    h32 = _cast_hargs(hargs, precision)
+    return lambda X: _h_stack(X.astype(jnp.complex64), *h32, sphere_tx=sphere_tx,
+                              vector_batch=vector_batch).astype(X.dtype)
+
+
 def _moments_rows(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx,
-                  vector_batch, gram, n_moments, consume, ket_gather=None):
+                  vector_batch, gram, n_moments, consume, ket_gather=None,
+                  h_precision="fp64"):
     S = _project(S, psi_L)
+    h_apply = _h_apply_at(hargs, h_precision, sphere_tx=sphere_tx, vector_batch=vector_batch)
 
     def apply_lift(X):
-        HX = _h_stack(X, *hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
-        return _lift(X, HX, psi_L, e_L, lam_star)
+        return _lift(X, h_apply(X), psi_L, e_L, lam_star)
     if coef is not None:
         return chebyshev_moment_sum(apply_lift, S, a, b, coef, gram=gram, vec_ndim=2,
                                     ket_gather=ket_gather)
@@ -643,11 +682,12 @@ def _moments_rows(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx
 
 def _moments_high_core(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphere_tx,
                        vector_batch, gram, n_moments, consume, k_block=None,
-                       ket_gather=None):
+                       ket_gather=None, h_precision="fp64"):
     """Moments of the rows present; ``k_block`` < rows: a ``lax.map`` over row chunks
     (memory: one chunk's recurrence + FFT working set, plus the whole output)."""
     kw = dict(sphere_tx=sphere_tx, vector_batch=vector_batch, gram=gram,
-              n_moments=n_moments, consume=consume, ket_gather=ket_gather)
+              n_moments=n_moments, consume=consume, ket_gather=ket_gather,
+              h_precision=h_precision)
     n = int(S.shape[0])
     if not k_block or k_block >= n:
         return _moments_rows(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, **kw)
@@ -678,7 +718,8 @@ def _moments_high_core(S, coef, init, hargs, psi_L, e_L, lam_star, a, b, *, sphe
 
 
 _moments_high_jit = jax.jit(_moments_high_core, static_argnames=(
-    "sphere_tx", "vector_batch", "gram", "n_moments", "consume", "k_block", "ket_gather"))
+    "sphere_tx", "vector_batch", "gram", "n_moments", "consume", "k_block", "ket_gather",
+    "h_precision"))
 
 
 def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
@@ -738,6 +779,12 @@ def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
         ``"auto"`` picks the split with the least row padding (rows only
         when ``nk`` fills the devices).
 
+    ``ctx['h_precision']`` (``fp64`` default | ``fp32``; deck key
+    ``high_band_h_precision``): the Chebyshev route applies H in single
+    precision (vectors and operands cast per application, result promoted;
+    recurrence, lift, projector and inner products FP64).  The dense route
+    ignores it.
+
     backend : ``None`` (the context's ``spectral_backend``), ``"auto"``,
         ``"dense"`` or ``"chebyshev"`` (:func:`spectral_backend`).  Dense: the
         same sums from the exact eigenpairs of the dense H_lift,k' — the
@@ -775,13 +822,13 @@ def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
     args = (S, coef, init, _h_args(arr), arr["psi_L"], arr["e_L"], arr["lam_star"],
             arr["a"], arr["b"])
     static = dict(sphere_tx=ctx["sphere_tx"], gram=bool(gram), n_moments=int(n_moments),
-                  consume=consume)
+                  consume=consume, h_precision=_h_precision(ctx))
     if consume is not None or (budget is None and not k_block):
         return _moments_high_jit(*args, vector_batch=vb, k_block=k_block, **static)
     rows = int(S.shape[0])
     out_bytes = _moments_out_bytes(S, coef, n_moments, gram, rows)
     key = ("single", tuple(S.shape), None if coef is None else tuple(coef.shape),
-           bool(gram), int(n_moments))
+           bool(gram), int(n_moments), _h_precision(ctx))
 
     def build(kb, vb_):
         return _moments_high_jit.lower(*args, vector_batch=vb_, k_block=kb,
@@ -789,6 +836,13 @@ def chebyshev_moments_high(ctx, S, *, n_moments=None, coef=None, gram=False,
     _, _, compiled, _ = _moments_plan(ctx, key, build, rows, int(S.shape[1]), budget,
                                       k_block, vb, out_bytes)
     return compiled(*args)
+
+
+def _h_precision(ctx):
+    p = str(ctx.get("h_precision") or "fp64").strip().lower()
+    if p not in H_PRECISIONS:
+        raise ValueError(f"GATE high_band_h_precision_value: got {p!r}; want one of {H_PRECISIONS}")
+    return p
 
 
 def _moments_out_bytes(S, coef, n_moments, gram, rows):
@@ -1152,7 +1206,7 @@ def _mesh_specs(mesh, e_treedef):
 
 @functools.lru_cache(maxsize=None)
 def _moments_mesh_fn(mesh, sphere_tx, vector_batch, gram, n_moments, coef_mode, e_treedef,
-                     k_block=None, row_axes=None, src_axes=()):
+                     k_block=None, row_axes=None, src_axes=(), h_precision="fp64"):
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
     axes, _, R, _ = _mesh_specs(mesh, e_treedef)
@@ -1173,7 +1227,7 @@ def _moments_mesh_fn(mesh, sphere_tx, vector_batch, gram, n_moments, coef_mode, 
                                   lam_star, a, b, sphere_tx=sphere_tx,
                                   vector_batch=vector_batch, gram=gram,
                                   n_moments=n_moments, consume=None, k_block=k_block,
-                                  ket_gather=ket_gather)
+                                  ket_gather=ket_gather, h_precision=h_precision)
     return jax.jit(shard_map(body, mesh=mesh, in_specs=(S_spec, coef_spec, hspec, K, K, K, K, K),
                              out_specs=out_spec, check_vma=False))
 
@@ -1276,7 +1330,7 @@ def _moments_high_mesh(ctx, S, *, coef, n_moments, gram, consume, mesh, k_block=
 
     def build(kb, vb_):
         fn = _moments_mesh_fn(mesh, ctx["sphere_tx"], vb_, bool(gram), int(n_moments), mode,
-                              treedef, kb, row_axes, src_axes)
+                              treedef, kb, row_axes, src_axes, _h_precision(ctx))
         return fn.lower(*args).compile()
     budget = _device_budget(memory_budget, mesh)
     rows_dev = nkp // n_row_dev
@@ -1284,10 +1338,10 @@ def _moments_high_mesh(ctx, S, *, coef, n_moments, gram, consume, mesh, k_block=
     lead = int(coef_g.shape[0]) if mode else int(n_moments)
     out_bytes = 16.0 * lead * rows_dev * src_dev * (int(S_g.shape[1]) if gram else 1)
     key = ("mesh", mesh, row_axes, src_axes, tuple(S_g.shape), tuple(coef_g.shape),
-           bool(gram), int(n_moments))
+           bool(gram), int(n_moments), _h_precision(ctx))
     if budget is None and not k_block:
         fn = _moments_mesh_fn(mesh, ctx["sphere_tx"], vb, bool(gram), int(n_moments), mode,
-                              treedef, None, row_axes, src_axes)
+                              treedef, None, row_axes, src_axes, _h_precision(ctx))
         out = fn(*args)
     else:
         _, _, compiled, _ = _moments_plan(ctx, key, build, rows_dev, src_dev, budget,
@@ -2270,7 +2324,8 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
     n_occ = int(meta.nelec if n_occ is None else n_occ)
     scr = getattr(config, "screening", None)
     skw = dict(spectral=spectral or getattr(scr, "high_band_spectral", None) or "auto",
-               dense_max_dim=dense_max_dim or getattr(scr, "high_band_dense_max_dim", None))
+               dense_max_dim=dense_max_dim or getattr(scr, "high_band_dense_max_dim", None),
+               h_precision=getattr(scr, "high_band_h_precision", None) or "fp64")
     whole = not (mesh is not None and mesh.devices.size > 1)
     base_key = (int(n_retained), str(save_dir), str(pseudo_dir), n_occ, bool(rayleigh_ritz))
     base = _whole_base_lookup(wfn, base_key) if whole else None

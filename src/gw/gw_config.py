@@ -1784,6 +1784,14 @@ _DEFAULTS = {
     #        high_band_dense_max_dim.
     "high_band_spectral": "auto",
     "high_band_dense_max_dim": 8000,
+    #   high_band_h_precision: "fp64" (DEFAULT) | "fp32" -- precision of the H
+    #        application inside the Chebyshev recurrence (accumulation FP64).
+    #   high_band_kernel_rtol: 0 (DEFAULT: each consumer's validation
+    #        tolerance, compressed 1e-9 / Sigma tail 1e-10) or the relative
+    #        accuracy of the compressed separable kernel and the Sigma-tail
+    #        Laplace rule + Chebyshev rows (a 5 meV budget: 1e-4).
+    "high_band_h_precision": "fp64",
+    "high_band_kernel_rtol": 0.0,
     #   high_band_qe_save: the QE .save directory whose SCF density built the
     #        WFN's Hamiltonian (V_scf for the H applications); relative paths
     #        are deck-relative.  Required with screening_high_band != off.
@@ -2207,6 +2215,7 @@ _NORMALIZE_STR = {
     "screening_high_band",
     "sigma_high_band",
     "high_band_spectral",
+    "high_band_h_precision",
     "band_extrapolation_estimator",
     "band_extrapolation_bracket_scheme",
     "linalg",
@@ -3037,6 +3046,8 @@ def _input_response(
         high_band_xi_per_mu=float(params["high_band_xi_per_mu"]),
         high_band_spectral=str(params["high_band_spectral"]).strip().lower(),
         high_band_dense_max_dim=int(params["high_band_dense_max_dim"]),
+        high_band_h_precision=str(params["high_band_h_precision"]).strip().lower(),
+        high_band_kernel_rtol=float(params["high_band_kernel_rtol"]),
         high_band_qe_save=str(params["high_band_qe_save"] or "").strip(),
         high_band_pseudo_dir=str(params["high_band_pseudo_dir"] or "").strip(),
     )
@@ -4531,6 +4542,10 @@ class ScreeningConfig:
     # the auto threshold on nspinor*ngkmax (gw.high_band_response.spectral_backend).
     high_band_spectral: str = "auto"
     high_band_dense_max_dim: int = 8000
+    # Chebyshev-route H-apply precision (fp64 | fp32) and the kernel/Laplace
+    # tolerance of the compressed and Sigma-tail kernels (0 = their defaults).
+    high_band_h_precision: str = "fp64"
+    high_band_kernel_rtol: float = 0.0
     # The QE .save of the WFN's Hamiltonian and its pseudopotentials ("" =
     # the .save); deck-relative paths resolve against config.input_dir.
     high_band_qe_save: str = ""
@@ -4551,6 +4566,14 @@ class ScreeningConfig:
                 f"GATE high_band_spectral_value: got high_band_spectral = "
                 f"{self.high_band_spectral!r}; want auto | dense | chebyshev; fix: "
                 f"set one of them")
+        if self.high_band_h_precision not in ("fp64", "fp32"):
+            raise ValueError(
+                f"GATE high_band_h_precision_value: got high_band_h_precision = "
+                f"{self.high_band_h_precision!r}; want fp64 | fp32")
+        if not 0.0 <= float(self.high_band_kernel_rtol) < 1.0:
+            raise ValueError(
+                f"GATE high_band_kernel_rtol_range: got high_band_kernel_rtol = "
+                f"{self.high_band_kernel_rtol}; want 0 (consumer defaults) or 0 < rtol < 1")
         if int(self.high_band_dense_max_dim) < 1:
             raise ValueError(
                 f"GATE high_band_dense_max_dim_range: got high_band_dense_max_dim = "

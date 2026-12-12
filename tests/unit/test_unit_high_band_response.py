@@ -693,3 +693,29 @@ def test_dense_checks_fail_when_they_should(si):
           f"eigenspace {rd['retained_leak_max']:.3f}, residual {rd['retained_resid_max']:.2e} Ry, "
           f"lowest n_L - lam* {rd['retained_dlam_max']:.2e} Ry (sin^2 = {np.sin(th) ** 2:.3f})")
     assert rd["retained_leak_max"] > 1e-3 and rd["retained_resid_max"] > 1e-3
+
+
+def test_fp32_h_apply_in_the_recurrence(si):
+    """``h_precision = fp32``: the Chebyshev moments with H applied in single precision stay
+    within single-precision accuracy of FP64 and differ from it (the FP32 path really ran).
+
+    Fails if: the cast is skipped (difference 0), the recurrence or the inner products drop
+    to FP32 (error ~1e-4 after ~60 steps), or the operands are cast inconsistently."""
+    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
+    ctx, hbr = si["ctx"], si["hbr"]
+    nk, ngk = ctx["nk"], ctx["ngkmax"]
+    rng = np.random.default_rng(31)
+    S = (rng.normal(size=(nk, 3, 1, ngk)) + 1j * rng.normal(size=(nk, 3, 1, ngk)))
+    S = S * np.asarray(ctx["arr"]["mask"])[:, None, None, :]
+    a, b = np.asarray(ctx["arr"]["a"]), np.asarray(ctx["arr"]["b"])
+    cs = [exponential_chebyshev_coefficients(a[k], b[k], 1.0, a[k], rtol=1e-12)[0]
+          for k in range(nk)]
+    p1 = max(len(c) for c in cs)
+    coef = np.stack([np.pad(c, (0, p1 - len(c))) for c in cs])[None]
+    G64 = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True))
+    c32 = {k: v for k, v in ctx.items() if not str(k).startswith("_")}
+    c32["h_precision"] = "fp32"
+    G32 = np.asarray(hbr.chebyshev_moments_high(c32, S, coef=coef, gram=True))
+    err = _rel(G32, G64)
+    print(f"V1 fp32 H-apply in the recurrence: rel diff vs fp64 {err:.1e} (degree {p1 - 1})")
+    assert 1e-10 < err < 1e-5
