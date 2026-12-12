@@ -468,21 +468,29 @@ def _centroid_check(wfns, ctx, centroids, n_occ):
     must equal the run's own centroid faces, so the wings' μ order and
     normalisation are the fold's.  Returns ``(rel, None)`` or ``(None, why
     skipped)``."""
-    psi_nmu = getattr(wfns, "psi_nmu", None)
     arr = ctx["arr"]
     nk = int(arr["psi_L"].shape[0])
-    if psi_nmu is None:
-        return None, "no psi_nmu face"
-    shape = tuple(int(v) for v in psi_nmu.shape)
-    if shape[0] != nk or shape[-1] != int(np.shape(centroids[0])[0]) or shape[1] < n_occ:
-        return None, f"psi_nmu {shape} vs nk {nk}, n_mu {np.shape(centroids[0])[0]}"
+    n_mu = int(np.shape(centroids[0])[0])
+    psi = getattr(wfns, "psi_nmu", None)
+    if psi is not None:                                   # (nk, n, s, mu)
+        k_ax, n_ax, mu_ax, sum_axes = 0, 1, 3, (0, 1, 2)
+    else:
+        psi = getattr(wfns, "psi_mun", None)              # (nk, s, mu, n)
+        k_ax, n_ax, mu_ax, sum_axes = 0, 3, 2, (0, 1, 3)
+    if psi is None:
+        return None, "no psi_nmu/psi_mun face"
+    shape = tuple(int(v) for v in psi.shape)
+    if shape[k_ax] != nk or shape[mu_ax] != n_mu or shape[n_ax] < n_occ:
+        return None, f"face {shape} vs nk {nk}, n_mu {n_mu}, n_occ {n_occ}"
     mine = 0.0
     for j in range(nk):
         G_int = jnp.stack([arr["Gx"][j], arr["Gy"][j], arr["Gz"][j]], axis=-1)
         E = centroid_phase(G_int, arr["mask"][j], *centroids, ctx["grid"])
         ur = jnp.einsum("mg,vsg->vsm", E, arr["psi_L"][j][:n_occ])
         mine = mine + jnp.sum(jnp.abs(ur) ** 2, axis=(0, 1))
-    theirs = jax.jit(lambda p: jnp.sum(jnp.abs(p[:, :n_occ]) ** 2, axis=(0, 1, 2)))(psi_nmu)
+    occ = jnp.arange(shape[n_ax]) < n_occ
+    occ = occ.reshape([-1 if a == n_ax else 1 for a in range(4)])
+    theirs = jax.jit(lambda p: jnp.sum(jnp.where(occ, jnp.abs(p) ** 2, 0.0), axis=sum_axes))(psi)
     theirs = np.asarray(jax.device_get(theirs))
     mine = np.asarray(mine)
     rel = float(np.max(np.abs(mine - theirs)) / max(float(np.max(np.abs(theirs))), 1e-300))
