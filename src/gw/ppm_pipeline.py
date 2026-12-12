@@ -1283,13 +1283,16 @@ def compute_ppm_sigma_pipeline(
                 if ordered:
                     raise NotImplementedError(
                         "GATE ppm_fit_modes: time reversal is broken; the mode fit is TRS-only")
-                from .ppm_modes import fit_gn_modes
+                from .ppm_modes import fit_gn_modes, little_group_projector
+                mode_rows = (W0_op.full_rows if on_wedge
+                             else np.arange(int(fit_inputs[0].shape[0])))
                 ppm = fit_gn_modes(
                     fit_inputs[0], fit_inputs[1], float(config.ppm.omega_p), V_q=fit_inputs[2],
                     active_mask=getattr(meta, 'mu_active_mask', None),
-                    n_mu_logical=int(meta.n_rmu),
-                    full_rows=(W0_op.full_rows if on_wedge
-                               else np.arange(int(fit_inputs[0].shape[0]))),
+                    n_mu_logical=int(meta.n_rmu), full_rows=mode_rows,
+                    project=little_group_projector(meta, sym, mesh_xy, mode_rows),
+                    q_wedge=wedge_kw.get("q_wedge"),
+                    sigma_phys=float(config.ppm.mode_sigma_phys), weak=config.ppm.mode_weak,
                     q_star=wedge_kw.get("q_star"), print_fn=print_fn)
                 if high_band != "off" and on_wedge:
                     from common.collectives import gather_to_host
