@@ -6,7 +6,7 @@
 <div class="section-cards"></div>
 
 !!! warning "Proof of concept"
-    This route is a proof of concept (December 2026): one device, time-reversal-symmetric insulators, one-shot GN-PPM or static COHSEX screening. The algebra below is implemented and checked against explicit band sums; the end-to-end quasiparticle comparisons are still running and are marked <span class="status in-progress">Pending</span> where they appear. Interfaces and keys may change.
+    This route is a proof of concept (December 2026): one device, time-reversal-symmetric insulators, one-shot GN-PPM or static COHSEX screening. The algebra below is implemented and checked against explicit band sums, and the completed static screening reproduces an all-band run on Si to 0.2 meV in the gap; the GN-PPM comparisons are still running and are marked <span class="status in-progress">Pending</span> where they appear. Interfaces and keys may change.
 
 <!-- Sources (maintainers' audit trail, stripped from the rendered page):
      campaign ~/projects/sternheimer_gw_20261211 (WSL): theory/THEORY_ADDENDUM.md §0–6,
@@ -14,8 +14,11 @@
      REFERENCES.md; reports/{B,K,S,X,H,R}_progress.md.
      Code: feat/sternheimer-gnppm-20261211 @ f813de69f (solvers/high_band_resolvent.py,
      gw/high_band_response.py, gw/high_band_head.py); sgw/S @ 8b1eb1a05 (gw/screening_sternheimer.py);
-     sgw/X @ 0f1194bfd + working copy (gw/sigma_high_band.py). Sigma sign pinned by
-     tests/unit/test_unit_sigma_high_band.py::test_remove_k_bands_parity (sgw/X). -->
+     sgw/X @ 0f1194bfd + working copy (gw/sigma_high_band.py); sgw/K2 @ 7c0e9ae73
+     (chebyshev_moments); sgw/P @ 6b7b374b4 (gw/ppm_modes.py, ppm_fit = modes); sgw/H @ bfaf76a05.
+     Sigma sign pinned by tests/unit/test_unit_sigma_high_band.py::test_remove_k_bands_parity (sgw/X).
+     COHSEX end-to-end: Perlmutter JID 63047637, $C/runs/S/si_cx/{chi16_cg,chi16_cg_H,chi16_off} vs
+     $C/runs/R/lx1072_cx (S_progress 2026-12-11). Validation numbers as of the refresh of 2026-12-11 ~17:50. -->
 
 ## <span class="n">1</span> The truncation and the goal {: #problem }
 
@@ -38,7 +41,7 @@ Both sums reach far. On two-atom Si (spin–orbit, $4^3$, 25 Ry) the LORRAX COHS
 
 The ζ fit trains on every pair the two sums consume ([ISDF §1.2](isdf.md#isdf-windows)), and its size $N_\mu$ grows with the band window ([ISDF §4.1](isdf.md#isdf-budget)). At the complete basis it reaches the number of plane waves in the density sphere ([ISDF §4.3](isdf.md#isdf-complete)): ISDF compresses a truncated band sum, not the complete one. Pair densities of bands above the fit window are not in the span of ζ, which is why [band extrapolation](band-extrapolation.md#trunc-scope) never extends $\chi^0$.
 
-On the Si example, the 1072-band reference uses $N_\mu=2190$; a 16-band window reaches 0.29 meV RMS in $\Sigma^x$ near the gap with 450 Coulomb-refined points ([Centroid selection](centroid-selection.md)).
+On the Si example the 1072-band reference uses $N_\mu=2190$. The $N_\mu$ that a window of 16 or 24 bands needs is being measured: <span class="status in-progress">Pending</span>.
 
 ### <span class="n">1.3</span> The goal {: #pr-goal }
 
@@ -179,7 +182,7 @@ The solve, per irreducible $\bq$ and frequency:
 - **Stopping.** Each column stops at $\|(I+C_H)\Delta Y_j+C_HF_j\|\le\epsilon\,\|C_HF_j\|$, with $\epsilon=$ `high_band_tol` (default $10^{-8}$). Reaching `high_band_outer_max_iter` refuses.
 - **Receipt.** The true residual (3.5) is recomputed and logged with $\|F^\dagger\Delta Y\|/\|V\|$. $F^\dagger\Delta Y$ is made Hermitian and projected at time-reversal-fixed $\bq$ like $V$.
 
-The workspace is a few $D\times r$ arrays per $\bq$, beside $Z$, $V$ and $B$.
+The workspace is a few $D\times r$ arrays per $\bq$, beside $Z$, $V$ and $B$. When $N_\mu\ge D$, as on small cells, the range of $F$ is the whole density sphere: the first block of search directions spans it, the block iteration converges in one step, and the work is that of $D$ field actions, the cost of building $\chi_H$ in plane waves. On the Si example ($N_\mu=2190$, $D$ = 536–588 per $\bq$) the static solve took one iteration per $\bq$ with a true residual of at most $7.7\times10^{-11}$, and $\|F^\dagger\Delta Y\|/\|V\|$ = 0.11–0.21. With $r<D$ (eight fields on Si at 12 Ry) it took 7–9 iterations.
 
 !!! note
     The residual (3.5) is measured with the same action that the solve uses. With the `sternheimer` backend that action is itself converged only to `high_band_tol`, so (3.5) bounds the outer error for that action, not the action's own error; Herbst and Sun analyse the nesting [4]. The `chebyshev` backend has a certified uniform error and is the cross-check.
@@ -352,13 +355,13 @@ $$
 c_{ah,\beta}=\big\langle\psi_{h\bk-\bq}\big|s_{a\beta}\big\rangle,\qquad s_{a\beta}=Q_{\bk-\bq}\big[\psi_{a\bk}\,\hat\zeta^*_\beta\big],\qquad \hat\zeta_\beta(\br)=\sum_\bG\hat Z_{\bG\beta}\,e^{i(\bq+\bG)\cdot\br} \tag{5.5}
 $$
 
-(the inner product on the FFT box, with the umklapp phase of §4.1). The band sum of (5.4) is then a matrix function of $H$ between sources, $\sum_h\overline{c_{ah,\beta}}\,f(E_h)\,c_{ah,\gamma}=\langle s_{a\beta}|Q\,f(H)\,Q|s_{a\gamma}\rangle$. Every element has its own shift $\Omega_\bq(\beta,\gamma)$, so no single resolvent serves them. A Laplace rule separates the band, the element and the energy. Every excluded band lies above every evaluation energy (`GATE sigma_high_band_noncrossing`), so $x=E_h+\Omega-E>0$ and
+(the inner product on the FFT box, with the umklapp phase of §4.1). The band sum of (5.4) is then a matrix function of $H$ between sources, $\sum_h\overline{c_{ah,\beta}}\,f(E_h)\,c_{ah,\gamma}=\langle s_{a\beta}|Q\,f(H)\,Q|s_{a\gamma}\rangle$. Every element has its own shift $\Omega_\bq(\beta,\gamma)$, so no single resolvent serves them. A Laplace rule separates the band, the element and the energy. It needs $x=E_h+\Omega-E>0$ for every excluded band and live pole, that is, every evaluation energy below $a+\Omega_{\min}$ (`GATE sigma_high_band_noncrossing`). Then
 
 $$
 \frac{1}{E+i\eta-E_h-\Omega}\approx-\sum_j\alpha_j\,e^{\tau_j(E+i\eta-E_0)}\,e^{-\tau_j(E_h-E_0)}\,e^{-\tau_j\Omega},\qquad \frac1x\approx\sum_j\alpha_je^{-\tau_jx},\quad x\in[x_{\min},x_{\max}] \tag{5.6}
 $$
 
-with the minimax planner of $\chi^0$ ([Time–frequency transforms §3.4](time-frequency.md#exp-minimax)) and $[x_{\min},x_{\max}]$ built from the valid poles only. Then
+with the minimax planner of $\chi^0$ ([Time–frequency transforms §3.4](time-frequency.md#exp-minimax)) and $[x_{\min},x_{\max}]$ built from the valid poles only. On the Si example, with the Σ window at bands 1–16 (the smallest that holds the conduction minimum without cutting a multiplet), 24 retained bands put the bottom of the excluded spectrum 1.15 eV above the highest Σ state; with 16 retained bands the Σ states lie up to 3.6 eV above it, and only the pole energy keeps $x$ positive. Then
 
 $$
 \Sigma^H_a(E)=\frac{1}{N_k}\Big[-\sum_j\alpha_j\,e^{\tau_j(E+i\eta-E_0)}A_{a,j}+C_a\Big],\qquad A_{a,j}=\sum_\bq\sum_{\beta\gamma}R_\bq(\beta,\gamma)\,e^{-\tau_j\Omega_\bq(\beta,\gamma)}\,\Gamma^j_{a,\beta\gamma},\qquad \Gamma^j_a=S_a^\dagger\,Q\,e^{-\tau_j(H-E_0)}\,Q\,S_a \tag{5.7}
@@ -378,7 +381,7 @@ $$
 \mathcal M_{2\ell}=2V_\ell^\dagger V_\ell-\mathcal M_0,\qquad \mathcal M_{2\ell+1}=2V_{\ell+1}^\dagger V_\ell-\mathcal M_1 \tag{5.9}
 $$
 
-so degree $p$ costs $\lceil(p+1)/2\rceil$ applications of $H$ per source, half the count of accumulating each node's vector. Each $\mathcal M_\ell$ is contracted as it is formed with the node factors $R\circ e^{-\tau_j(\Omega+E_0-E_{\mathrm{ref}})}$, so $\Gamma^j$ is never stored; the memory is $n_\tau N_\mu^2$ plus three source blocks.
+so degree $p$ costs about $p/2$ applications of $H$ per source, half the count of accumulating each node's vector. Each $\mathcal M_\ell$ is contracted as it is formed with the node factors $R\circ e^{-\tau_j(\Omega+E_0-E_{\mathrm{ref}})}$, so $\Gamma^j$ is never stored; the memory is $n_\tau N_\mu^2$ plus three source blocks.
 
 ### <span class="n">5.5</span> The static-limit term {: #ta-static }
 
@@ -415,10 +418,10 @@ LORRAX's GN fit is elementwise in $(\mu,\nu)$ and BerkeleyGW's in $(\bG,\bG')$, 
 
 ### <span class="n">6.2</span> Mode-resolved GN {: #mo-pencil }
 
-`gw.sigma_high_band`
+`gw.ppm_modes`
 {: .in-code }
 
-<span class="status in-progress">In progress</span> With $B^c(z)=B(z)-V=Z^\dagger W^c(z)Z$, time reversal and the RPA, $-W^c(iu)=\sum_S2\Omega_Sb_Sb_S^\dagger/(\Omega_S^2+u^2)$ ([Analytic structure of W §3](w-structure.md#positivity)) is positive semidefinite and decreases with $u$. The two samples therefore form a Loewner chain, which every congruence preserves:
+`ppm_fit = modes` <span class="status in-progress">In progress</span>. With $B^c(z)=B(z)-V=Z^\dagger W^c(z)Z$, time reversal and the RPA, $-W^c(iu)=\sum_S2\Omega_Sb_Sb_S^\dagger/(\Omega_S^2+u^2)$ ([Analytic structure of W §3](w-structure.md#positivity)) is positive semidefinite and decreases with $u$. The two samples therefore form a Loewner chain, which every congruence preserves:
 
 $$
 -B^c(0)\ \succeq\ -B^c(i\omega_p)\ \succeq\ 0 \tag{6.1}
@@ -441,13 +444,13 @@ $$
 
 - **Both samples are reproduced.** $\sum_ju_ju_j^\dagger=-B^c(0)$ by completeness of the $x_j$ in the metric $-B^c(0)$, and at $z=i\omega_p$ each mode carries $\Omega_j^2/(\omega_p^2+\Omega_j^2)=\lambda_j$, so the sum is $-B^c(i\omega_p)$.
 - **It is GN in the right basis.** For one element, $\lambda=B^c(i\omega_p)/B^c(0)$ and (6.3) gives $\Omega^2=\omega_p^2W^c(i\omega_p)/[W^c(0)-W^c(i\omega_p)]$, the Godby–Needs formula. The mode model is the elementwise fit done in the basis that diagonalizes both samples at once.
-- **Physical residues.** Each residue $(\Omega_j/2)\,u_ju_j^\dagger$ is positive semidefinite. When (6.1) holds there are no invalid modes; $\lambda_j\to1$ is a static mode ($\Omega_j\to\infty$, served by its static limit) and $\lambda_j\to0$ a soft one. The null space of $-B^c(0)$, padding and the head direction at $\bq=0$, is dropped.
-- **Basis independent.** Under $Z\to ZT$ the $\lambda_j$ are unchanged, $x_j\to T^{-1}x_j$ and $u_j\to T^\dagger u_j$, while the coefficients of (5.3) go to $T^{-1}c$. Every $u_j^\dagger c$, and so $\Sigma$, is invariant within the span.
-- **A shared-pole model.** (6.3) is the stored form of the [tangential model (2.1)](tangential-w.md#model-form) with $b_j=(\Omega_j/2)^{1/2}u_j$ and at most $N_\mu$ poles: its two-sample member, from one $N_\mu\times N_\mu$ generalized eigenproblem per $\bq$. Like the models of von der Linden and Horsch [7] and Engel and Farid [8], it takes the poles from eigenmodes of the screening rather than from each matrix element.
+- **Physical residues.** Each residue $(\Omega_j/2)\,u_ju_j^\dagger$ is positive semidefinite, and when (6.1) holds there are no invalid modes, so there is no static-limit term. Near the ends of $[0,1]$ the fit follows a fixed policy and counts every mode it changes. $\lambda_j>1-\delta$, with $\delta=10^{-4}$ and including violations $\lambda_j>1$, is a static mode: its pole is capped at $\Omega_{\mathrm{cap}}=\omega_p\sqrt{(1-\delta)/\delta}$ (200 Ry at $\omega_p=2$ Ry) and its static value is kept exactly. A mode with $\Omega_j<10^{-3}$ Ry, including $\lambda_j<0$, is dropped.
+- **Basis independent.** Under $Z\to ZT$ the $\lambda_j$ are unchanged, $x_j\to T^{-1}x_j$ and $u_j\to T^\dagger u_j$, while the coefficients of (5.3) go to $T^{-1}c$. Every $u_j^\dagger c$, and so $\Sigma$, is invariant within the span. The one basis-dependent step is the cut of the numerical null space of $-B^c(0)$ (padding, the head direction at $\bq=0$): $-B^c(0)$ is equilibrated by its diagonal, and directions below $10^{-10}$ of the largest eigenvalue are dropped with their weight reported. In a unit test that rotates the basis by random $T$ of condition number below 20, the mode $\Sigma$ moves by at most $7\times10^{-16}$ relative and the elementwise $\Sigma$ by 0.9–87 %.
+- **A shared-pole model.** (6.3) is the form of the [tangential model (2.1)](tangential-w.md#model-form) with $b_j=(\Omega_j/2)^{1/2}u_j$ and at most $N_\mu$ poles; the store `file_io.tangential_store` holds it as $\sum_jb_jb_j^\dagger/(z^2-\Omega_j^2)$ with $b_j=\Omega_ju_j$. The retained-band $\Sigma^L$ therefore runs on the existing tangential executor, with the GN route's frame and band plan, and no new Σ kernel. The model is the two-sample member of the shared-pole family, from one $N_\mu\times N_\mu$ generalized eigenproblem per $\bq$. Like the models of von der Linden and Horsch [7] and Engel and Farid [8], it takes the poles from eigenmodes of the screening rather than from each matrix element.
 
 ### <span class="n">6.4</span> The tail with modes {: #mo-tail }
 
-`gw.sigma_high_band.chebyshev_diagonal_moments`
+`gw.sigma_high_band.chebyshev_diagonal_moments`, `solvers.high_band_resolvent.chebyshev_moments`
 {: .in-code }
 
 Every residue of (6.3) has rank one and a single shift, so (5.4) becomes a sum of diagonal resolvent elements with one source per mode:
@@ -462,17 +465,17 @@ $$
 \Sigma^H_a(E)=-\frac{1}{N_k}\sum_\bq\sum_j\frac{\Omega_j}{2}\sum_\ell c_\ell\big(E+i\eta-\Omega_j\big)\,m_{aj,\ell},\qquad m_{aj,\ell}=\big\langle s_{aj}\big|T_\ell(\hat H)\big|s_{aj}\big\rangle \tag{6.5}
 $$
 
-The moments do not depend on $E$; they are diagonal, as in the kernel polynomial method [9], and (5.9) gives them at $\lceil(p+1)/2\rceil$ applications of $H$ per source. No Gram matrix of $N_\mu^2$ elements and no Laplace rule are needed; each energy costs a few scalars per mode and degree. Static modes add $\tfrac12$ of their static weight times $m_{aj,0}$, as in (5.10).
+The moments do not depend on $E$; they are diagonal, as in the kernel polynomial method [9], and (5.9) gives them at about $p/2$ applications of $H$ per source. No Gram matrix of $N_\mu^2$ elements and no Laplace rule are needed; each energy costs a few scalars per mode and degree. The band-free (6.5) equals the explicit sum over every excluded band of a model Si to $4.6\times10^{-15}$.
 
 !!! note "Pending"
-    The mode fit of (6.2)–(6.3) and the tail (6.5) are being implemented. Their measurement on the Si example, against the BerkeleyGW GN-PPM and full-frequency anchors of §6.1, is <span class="status in-progress">Pending</span>.
+    The mode fit (6.2)–(6.3) and its retained-band $\Sigma$ are implemented and unit-tested; the tail (6.5) is implemented and checked against the explicit sum. Their measurement on the Si example, from 100 to 1072 bands, against LORRAX's elementwise GN and the BerkeleyGW GN-PPM and full-frequency anchors of §6.1, is <span class="status in-progress">Pending</span>.
 
 ## <span class="n">7</span> The q → 0 head and wings {: #head }
 
 `gw.high_band_head`
 {: .in-code }
 
-The head and wings of $\chi$ at $\bq\to0$ are a separate channel: the tensor $S_{ab}(z)$ and the wings $Y$, $Z$ of [The q → 0 head §1.2–1.3](q0-head.md#s-tensor), summed over the $\chi$ band window and then folded through the Γ body of this run's $W$. With `screening_high_band` on, the complement of every band above the window is added to $S$, $Y$ and $Z$ before that fold, so the fold sees window and complement once. The source is a $k\cdot p$ Sternheimer tangent $d_{v,a}=-\Delta_v^{-1}Q\,(\partial_{k_a}H)\,u_v$, with the nonlocal part of $\partial_kH$, solved by the backends of §4 at $0$ and $i\omega_p$. On Si it is 1.07 % of $\mathrm{tr}\,S$ at $z=0$ and 7.9 % at $z=2i$ Ry (four occupied and four protected bands). The head of $\Sigma$ is band-diagonal and has no tail.
+The head and wings of $\chi$ at $\bq\to0$ are a separate channel: the tensor $S_{ab}(z)$ and the wings $Y$, $Z$ of [The q → 0 head §1.2–1.3](q0-head.md#s-tensor), summed over the $\chi$ band window and then folded through the Γ body of this run's $W$. With `screening_high_band` on, the complement of every band above the window is added to $S$, $Y$ and $Z$ before that fold, so the fold sees window and complement once. The source is a $k\cdot p$ Sternheimer tangent $d_{v,a}=-\Delta_v^{-1}Q\,(\partial_{k_a}H)\,u_v$, with the nonlocal part of $\partial_kH$, solved by the backends of §4 at $0$ and $i\omega_p$. On the Si example it is 1.07 % of $\mathrm{tr}\,S$ at $z=0$ and 7.9 % at $z=2i$ Ry with 16 retained bands, 0.07 % and 1.9 % with 24, and it moves the gap by +0.4 meV. The head of $\Sigma$ is band-diagonal and has no tail.
 
 ## <span class="n">8</span> Cost, validation and scope {: #status }
 
@@ -486,16 +489,16 @@ With $p$ the polynomial degree or Krylov iteration count, $n_{\mathrm{out}}$ the
 | Stage | Applications of $H$ | Workspace |
 |---|---|---|
 | Screening, per irreducible $\bq$ and frequency | $N_kN_v\,r\,p\,n_{\mathrm{out}}$ | a few $D\times r$ arrays; one block of $N_kN_v r$ orbital vectors |
-| $\Sigma^H$, elementwise model, per QP $\bk$ | $N_aN_q\,N_\mu\lceil(p+1)/2\rceil$, and a Gram of $N_\mu^2S$ per moment | $n_\tau N_\mu^2$ and three source blocks |
-| $\Sigma^H$, mode model, per QP $\bk$ | $N_aN_q\,K\lceil(p+1)/2\rceil$ | $K(p+1)$ moments and three source blocks |
+| $\Sigma^H$, elementwise model, per QP $\bk$ | $N_aN_q\,N_\mu\,p/2$, and a Gram of $N_\mu^2S$ per moment | $n_\tau N_\mu^2$ and three source blocks |
+| $\Sigma^H$, mode model, per QP $\bk$ | $N_aN_q\,K\,p/2$ | $K(p+1)$ moments and three source blocks |
 
-One application of $H$ costs $\mathcal O(N_r\log N_r)$ for the local part and $\mathcal O\big(S(N_{\mathrm{proj}}+|L|)\big)$ for the nonlocal part and the projector. Since $N_kN_v$, $r$ and $N_r$ all grow with the system, the screening is $\mathcal O(N^4)$, like other Sternheimer and density-matrix GW methods, and not cubic. No $D\times D$ or $S\times S$ array is formed; $W^c(\bG,\bG')$ appears only in the `planewave` reference arm and in tests.
+One application of $H$ costs $\mathcal O(N_r\log N_r)$ for the local part and $\mathcal O\big(S(N_{\mathrm{proj}}+|L|)\big)$ for the nonlocal part and the projector. Since $N_kN_v$, $r$ and $N_r$ all grow with the system, the screening is $\mathcal O(N^4)$, like other Sternheimer and density-matrix GW methods, and not cubic. No $S\times S$ array and no plane-wave matrix of $\chi$, $\varepsilon$ or $W$ is formed; $W^c(\bG,\bG')$ appears only in the `planewave` reference arm and in tests. The field block is $D\times D$ only when $N_\mu\ge D$ (§3.4).
 
 Measured on one A100, whole $H$ vectorized over $\bk$: Si at 30 Ry applies 385 000 vectors per second and MoS₂ with SOC at 15 Ry 96 000. The FFTs are 71–73 % of an application, the nonlocal part 6–7 % and the projector 5–11 %; the application is bound by memory bandwidth (about 70 % of the HBM peak), and the GPU is busy 94–100 % of the time inside the $\chi_H$ loops.
 
-In the proof of concept every operand is resident on one device, including $u_{v\bk}(\br)$ on the full grid ($N_kN_vn_sN_r$ complex numbers; 0.35 GB for MoS₂ $3\times3\times1$).
+In the proof of concept every operand is resident on one device, including $u_{v\bk}(\br)$ on the full grid ($N_kN_vn_sN_r$ complex numbers; 0.35 GB for MoS₂ $3\times3\times1$). The largest array is the source block of one $\chi_H$ action, $N_kN_v$ orbital vectors per field. With every field in one pass it can exceed a GPU: on Si with spin–orbit coupling and 24 retained bands the compiled action asked for 163 GB. `high_band_field_block` bounds the fields per pass.
 
-Wall time and $N_\mu$ against a finite-band run with about ten times as many empty as occupied bands: <span class="status in-progress">Pending</span>.
+On the Si example the static screening of the COHSEX run of §8.2 took 603 s for 8 irreducible $\bq$ on one A100 (73–78 s per $\bq$, after a 22 s setup), and the whole run 828 s, against 91 s for the same run without the completion. Wall time and $N_\mu$ against a finite-band run with about ten times as many empty as occupied bands: <span class="status in-progress">Pending</span>.
 
 ### <span class="n">8.2</span> Validation {: #st-valid }
 
@@ -508,20 +511,23 @@ Each check compares against an explicit sum over every excluded band of a dense 
 | Linearity, adjointness, Hermiticity | — | $1.3\times10^{-16}$, $1.5\times10^{-15}$, $3\times10^{-17}$ |
 | Real WFN, Si SOC 25 Ry, 64 $\bk$ | retained eigen-residual in LORRAX's $H$; the two backends against each other | $2.3\times10^{-8}$ Ry; $9.6\times10^{-12}$ ($z=0$), $6.1\times10^{-12}$ ($2i$ Ry) |
 | Closure (3.3) | dense $Z^\dagger[(1-v\chi_{\mathrm{model}})^{-1}v]Z$, synthetic | $2.3\times10^{-15}$ ($z=0$), $1.7\times10^{-15}$ ($z=0.73i$) |
-| Closure on LORRAX's $\chi_H$ | all-band ordered sum, Si 12 Ry, $\bq=0$ and three $\bq$, $z=0$, $2i$ Ry | gate $10^{-6}$; value <span class="status in-progress">Pending</span> |
-| Head complement $S$, $Y$, $Z$ | all-band sum, Si $4^3$ 25 Ry | $8.2\times10^{-14}$ (scalar), $4.9\times10^{-14}$ (SOC) |
-| $\Sigma^H$ band-free (5.7) | explicit excluded-band sum, model Si $2^3$ 5 Ry | $\le5\times10^{-12}$ |
+| Closure on LORRAX's $\chi_H$ (Sternheimer backend) | all-band ordered sum, Si 12 Ry, $\bq=0$ and two $\bq$ (one wrapping), $z=0$, $2i$ Ry | $\le3.3\times10^{-13}$; finite-band $W$ 0.12–0.31 away |
+| Head complement $S$, $Y$, $Z$ | all-band sum over a dense $H$, Si $4^3$ 25 Ry | $8.2\times10^{-14}$ (scalar), $4.9\times10^{-14}$ (SOC) |
+| $\Sigma^H$ band-free (5.7), L2 / Coulomb / plane-wave | explicit excluded-band sum, model Si | $4.3\times10^{-12}$ / $4.3\times10^{-12}$ / $7.7\times10^{-13}$ |
+| $\Sigma^H$ band-free with modes (6.5) | same | $4.6\times10^{-15}$ |
+| Cutoff ladder at fixed $N_\mu$ and ζ (§5.2), model Si | ratio of successive increments of $\Sigma^H$ | 0.93 interpolated (no convergence); 0.43 projected |
 | $\Sigma^H$ convention (5.1) | executor with $N$ and $N-K$ bands | $3.9\times10^{-14}$ |
 | Projected against plane-wave GN | model Si, §5.3 | 2.9–6.5 % at $N_\mu=64$; floor 1.3–2 % |
-| COHSEX, $\chi$ window 16, Σ window 1072 | all-band LORRAX COHSEX gap, 1.7573 eV | <span class="status in-progress">Pending</span> |
+| Mode fit (6.3) | both samples; basis rotation | $<10^{-12}$; $\le7\times10^{-16}$ (elementwise: 0.9–87 %) |
+| COHSEX, $\chi$ window 16 + completion, Σ window 1072, $N_\mu=2190$ | all-band LORRAX COHSEX, gap 1.7573 eV, 192 states | gap −0.2 meV (+0.2 meV with the head complement); states −0.94 meV mean, 0.08 std, 1.09 max (finite-band 16: gap −309 meV) |
 | GN-PPM, 16 and 24 retained bands, screening and tail | all-band LORRAX GN-PPM gap, 1.2651 eV (eqp1 1.1371) | <span class="status in-progress">Pending</span> |
 | Mode-resolved GN | BerkeleyGW GN-PPM 1.3099 eV; full frequency 1.3702 / 1.3679 eV | <span class="status in-progress">Pending</span> |
 
-An all-band LORRAX run is the reference for the completion; BerkeleyGW also tests the plasmon-pole model (§6.1). LORRAX's COHSEX Coulomb hole is a band sum over the Σ window ([Frequency treatments (3.2)](frequency-treatments.md#static-cohsex)), not a closure, so a COHSEX run that shrinks both windows cannot isolate the screening: the clean test shrinks the $\chi$ window and keeps the Σ window at the complete basis.
+An all-band LORRAX run is the reference for the completion; BerkeleyGW also tests the plasmon-pole model (§6.1). The 1072-band reference is complete only at Γ: elsewhere its top 66–102 states are cropped, worth about 1 meV in the gap; the uniform −0.9 meV of the COHSEX row is within it. LORRAX's COHSEX Coulomb hole is a band sum over the Σ window ([Frequency treatments (3.2)](frequency-treatments.md#static-cohsex)), not a closure, so a COHSEX run that shrinks both windows cannot isolate the screening: the clean test shrinks the $\chi$ window and keeps the Σ window at the complete basis.
 
-<!-- PENDING (refresh when R/S/X/P report): Si V2 value (S, tests/unit/test_unit_high_band_screening.py::test_si_v2_*),
-     V4 COHSEX legs $C/runs/S/si_cx/{chi16_cg,chi16_off,chi1072_off}, GN legs (R: prep_s16/prep_s24 vs lx1072_gn),
-     mode-GN (P), wall time vs the 100-band baseline (R). -->
+<!-- PENDING (refresh when R/S/X/P report): N_mu scans for the 16/24-band windows (R; the first s16/s24 scans
+     with left window 0:12 are void), GN legs (R: prep_s16/prep_s24, Sigma window 1-16, vs lx1072_gn; H's e2e3 run
+     stopped at GATE xla_rematerialization, 163 GB), mode-GN 100->1072 (P), wall time vs the 100-band baseline (R). -->
 
 ### <span class="n">8.3</span> Scope and refusals {: #st-scope }
 
@@ -541,6 +547,7 @@ An all-band LORRAX run is the reference for the completion; BerkeleyGW also test
     - `sigma_high_band` without `screening_high_band`, or with `use_band_extrapolation = true`, its default: the spectral-shell tail models the same $\Sigma^c$. Set it to `false`.
     - An evaluation energy at or above the bottom of the excluded spectrum plus the smallest pole (`GATE sigma_high_band_noncrossing`). Retain more bands.
     - For the head complement: `head_dense_file`, or `nspin` ≠ 1 (`GATE high_band_head_scope`).
+    - `ppm_fit = modes` outside `compute_mode = gn_ppm`, on a host-staged fused fit, with time-domain observers, or on a WFN whose measured time reversal is broken.
 
 Not covered: DFT+U (the Hamiltonian has no $U$ term), quasiparticle self-consistency, metals, the ordered response of a magnet, off-diagonal $\Sigma^H$, and distribution over several devices. The elementwise plasmon-pole floor of §6.1 remains unless the mode model is used.
 
@@ -561,6 +568,7 @@ The keys below change what this page computes. Full entries are on the [GW input
 | [`use_band_extrapolation`](../drivers/gw/keywords.md#use_band_extrapolation) | unset → `true` | Must be `false` with `sigma_high_band`. |
 | [`ppm_omega_p`](../drivers/gw/keywords.md#ppm_omega_p) | `2.0` Ry | The probe $i\omega_p$ of §4.2 and §6. |
 | [`ppm_invalid_mode`](../drivers/gw/keywords.md#ppm_invalid_mode) | `static_limit` | Whether the static term of §5.5 is present. |
+| `ppm_fit` | `elementwise` | `modes`: the mode-resolved fit of §6.2, evaluated by the tangential executor. |
 
 ## Notation {: #notation }
 
