@@ -118,9 +118,10 @@ def test_compressed_closure_matches_exact_chi_high(si, n_xi, exact):
         assert max(v for k, v in err.items() if k[0] == "K11") > 1e-4, err
 
 
-def test_moment_pass_equals_vector_pass_on_the_whole_q_space(si):
+def test_moment_pass_equals_vector_pass_on_the_whole_q_space(si, cpu_mesh_2x2):
     """When U spans Q_k' the Gram-moment pass (p/2 applies, mesh API) gives the same M_s
-    as the vector pass, and Q A_s Q U = U M_s (the back-projection's invariant form).
+    as the vector pass (also with the k' rows sharded over an emulated 2x2 CPU mesh),
+    and Q A_s Q U = U M_s (the back-projection's invariant form).
     U = the excluded eigenvectors of the dense H at every k (pad columns zero)."""
     import gw.screening_compressed as sc
     ctx = si["ctx"]
@@ -138,5 +139,7 @@ def test_moment_pass_equals_vector_pass_on_the_whole_q_space(si):
     eta, Mv = sc.propagator_vectors(ctx, U, kern["coef"])
     Mm = sc.propagator_moments(ctx, U, kern["coef"])
     assert _rel(Mm, Mv) < 1e-10, _rel(Mm, Mv)
+    Mmesh = sc.propagator_moments(ctx, U, kern["coef"], mesh=cpu_mesh_2x2)   # k' rows on 4 devices
+    assert _rel(Mmesh, Mm) < 1e-12, _rel(Mmesh, Mm)
     UM = jnp.einsum("kasg,ckab->ckbsg", U, Mv)
     assert _rel(UM, eta) < 1e-10, _rel(UM, eta)
