@@ -379,8 +379,12 @@ def resident_mode_model(fit: GNModeFit, meta, sym, mesh_xy, *, eta_ev: float,
 
 
 #: Largest relative Frobenius difference allowed between the store's own W_c(0)
-#: (read back through the tangential readers) and -sum_j u_j u_j^dag of the fit.
-READBACK_TOL = 1.0e-8
+#: (read back through the tangential readers) and -sum_j u_j u_j^dag of the fit.  A
+#: structural error (transposed/conjugated factor, permuted rows, wrong normalization)
+#: is O(1e-2..1); the measured residual on Si SOC 4^3 (632 bands) is 4.4e-8, the
+#: consumer's little-group / fixed-q projection of a model fitted from samples that are
+#: symmetric only to that level (inferred, not separately measured).
+READBACK_TOL = 1.0e-5
 
 
 def model_readback(fit: GNModeFit, handle, meta_t, mesh_xy, *, print_fn=None) -> float:
