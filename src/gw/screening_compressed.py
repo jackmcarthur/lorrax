@@ -45,7 +45,9 @@ F^dag K F of that module's chi_H when the ISDF is exact (more points than the
 rank of the products), and (B7) is exactly its K F.
 
 Cost (N ~ system size; the per-k' and per-q pieces):
-  ISDF fit  N_r N_xi (N_v + m) per (k', wedge q)            N^3
+  ISDF fit  N_r N_xi (N_v + m) per (k', wedge q)            N^3 (N_k x N_q,wedge pairs: the
+            training Gram is a k-grid convolution only with the fields unfolded to the full
+            zone, not done in the proof of concept)
   Chebyshev p * min(2 N_xi, ns N_G) H-applications per k'    N^3 (pass 1: p, pass 2: p/2)
   G_s tiles N_s (r^2 + 2 N_xi r) 2 N_xi per k'               N^3
   kappa     N_s (2 N_xi)^2 N_k log N_k (FFT over the k grid)
