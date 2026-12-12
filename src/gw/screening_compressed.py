@@ -1279,6 +1279,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     t0 = time.perf_counter()
     cells = cells_box_rows(y_train, flat_q, grid, mesh)
     pts1 = select_points(ctx, cells, n_xi, mesh=mesh, m_q=[int(y.shape[1]) for y in y_train])
+    import zlib
+    st["points_crc"] = [zlib.crc32(np.asarray(pts1, np.int64).tobytes())]
     t0 = tick("points1", t0)
     U1, R1, rk1 = build_sources(ctx, cells, pts1, mesh=mesh)
     del cells
@@ -1340,6 +1342,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             pts2 = select_points(ctx, cells2, n_xi, seed=23, mesh=mesh,
                                  m_q=[int(y.shape[1]) for y in y2c])
             del y2c
+            st["points_crc"].append(zlib.crc32(np.asarray(pts2, np.int64).tobytes()))
             t0 = tick("points2", t0)
             U2, R2, rk2 = build_sources(ctx, cells2, pts2, mesh=mesh)
             del cells2
@@ -1444,9 +1447,36 @@ def wedge_corrections(state, z, *, stats=None, role=""):
                                       n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
                                       report=rep, mesh=state.get("mesh"))
         state["cache"].update(corr)
+        if _layout_check_requested() and int(_run_mesh(state.get("mesh")).devices.size) > 1:
+            _layout_check(state, corr, st)
         if stats is not None:
             stats.append(dict(role=role, backend="compressed",
                               **{k: v for k, v in st.items()
                                  if k not in ("forms_j1", "KQ")}))
     mesh = _run_mesh(state.get("mesh"))
     return [_place(c, mesh) for c in state["cache"][key]]     # replicated on the run's mesh
+
+
+def _layout_check_requested():
+    import os
+    return os.environ.get("LORRAX_HIGH_BAND_LAYOUT_CHECK", "").strip().lower() not in (
+        "", "0", "false", "no", "off")
+
+
+def _layout_check(state, corr, st):
+    """Diagnostic (``LORRAX_HIGH_BAND_LAYOUT_CHECK=1``, P > 1): every rank re-runs the whole
+    closure on ONE device (1 x 1 mesh on its own GPU) on the SAME inputs (context, fields)
+    and logs max |dB_P - dB_1| / |dB_1| over (u, q) and both runs' point checksums: the
+    layout's own error, separated from upstream differences between a P-rank and a 1-rank
+    run (the zeta fit is itself P-dependent at roundoff, and the pivoted point selection
+    turns roundoff into a different point set)."""
+    ref, st1 = compressed_closure(state["ctx"], state["fields"], state["freqs"],
+                                  n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
+                                  mesh=_mesh1())
+    rel = max(float(np.linalg.norm(np.asarray(corr[u][iq]) - np.asarray(ref[u][iq]))
+                    / max(float(np.linalg.norm(np.asarray(ref[u][iq]))), 1e-300))
+              for u in corr for iq in range(len(corr[u])))
+    st["layout_check_rel"] = rel
+    log.info(f"  [high-band compressed] LAYOUT CHECK ({int(_run_mesh(state.get('mesh')).devices.size)} "
+             f"ranks vs one device, same inputs): max |dB_P - dB_1|/|dB_1| = {rel:.3e}; points "
+             f"crc {st.get('points_crc')} vs {st1.get('points_crc')}")
