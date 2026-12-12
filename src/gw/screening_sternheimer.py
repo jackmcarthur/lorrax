@@ -602,7 +602,7 @@ def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None
         from . import screening_compressed
         compressed = screening_compressed.prepare_state(
             _chi_high_provider(wfn, meta, config, fields, context_only=True),
-            fields, config, mesh=mesh_xy)
+            fields, config, mesh=mesh_xy, wfn=wfn, sym=sym, wedge_tables=wedge[0])
         apply_chi = None
     else:
         apply_chi = _chi_high_provider(wfn, meta, config, fields)

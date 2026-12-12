@@ -667,7 +667,8 @@ def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
     import _epm_si as epm
     import jax.numpy as jnp
     from gw import sigma_high_band as X
-    from gw import complement_green as CG
+    from isdf import xi_fit as XF
+    from ffi.fft import xla_reference
     from solvers.high_band_resolvent import chebyshev_moment_sum
     L, grid, nk = run.n_retained, run.grid, run.nk
     n_r = int(np.prod(grid))
@@ -687,7 +688,16 @@ def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
             A = ph(run.G0[q, k])[:, None] * np.conj(g[q]).T
             for _ in range(n_draw):
                 sk.append((A @ rng.normal(size=A.shape[1])) * (u[k].T @ rng.normal(size=u.shape[1])))
-    pts = CG.product_points(np.stack(sk), n_xi)
+    pts = XF.select_points(np.stack(sk), n_xi)
+    ng = max(len(sp.flat) for sp in run.sph)
+    flat = np.zeros((nk, ng), np.int64)
+    mask = np.zeros((nk, ng), bool)
+    for kp in range(nk):
+        flat[kp, :len(run.sph[kp].flat)], mask[kp, :len(run.sph[kp].flat)] = run.sph[kp].flat, True
+    with xla_reference():
+        fit = XF.fit_xi(np.moveaxis(u, 1, 2), [(-run.kfrac[q], np.conj(g[q])) for q in range(nk)],
+                        pts, kvecs=run.kfrac, grid=grid,
+                        sphere_G=np.stack(np.unravel_index(flat, grid), -1), sphere_mask=mask)
     kf = run.kfrac
     a_k = np.array([run.E[k][L] for k in range(nk)])
     b_k = np.array([run.E[k][-1] for k in range(nk)]) + 1e-3
@@ -697,10 +707,7 @@ def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
     e_ref = float(E.max())
     Gl, G0 = [], []
     for kp in range(nk):
-        Xi = CG.fit_interpolating_vectors([ph(run.G0[q, k])[:, None] * np.conj(g[q]).T for k, q in pairs[kp]],
-                         [u[k].T for k, q in pairs[kp]], pts)                   # (n_r, n_xi)
-        S = np.asarray(X.gather_from_box(jnp.asarray(Xi.T).reshape((-1,) + grid),
-                                         run.sph[kp].flat, grid))               # (n_xi, nG)
+        S = np.asarray(fit["xi"][kp][:, :len(run.sph[kp].flat)]) / np.sqrt(n_r)   # (n_xi, nG)
         UL = run.U[kp][:, :L]
         S = S - (S @ UL.conj()) @ UL.T
         Hl = run.H[kp] + (UL * (a_k[kp] - run.E[kp][:L])) @ UL.conj().T
@@ -709,7 +716,7 @@ def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
         gl = chebyshev_moment_sum(lambda V, Hl=jnp.asarray(Hl): jnp.einsum("gh,...h->...g", Hl, V),
                                   jnp.asarray(S)[None], a_k[kp], b_k[kp], jnp.asarray(coef)[:, None],
                                   gram=True, vec_ndim=1)[:, 0]                  # (n_tau, n_xi, n_xi)
-        phk = CG.point_phase(kf[kp], pts, grid)
+        phk = XF.point_phase(kf[kp], pts, grid)
         if flip == "no_kphase":
             phk = np.ones_like(phk)
         pp = phk[:, None] * np.conj(phk)[None, :]
@@ -719,13 +726,13 @@ def _t3_epm(run, bands, modes, E, eta, n_xi, *, flip=None, seed=0):
     G0 = np.stack(G0)
     Wl, Wst = [], []
     for q in range(nk):
-        gq = g[q][:, pts] * CG.point_phase(kf[q], pts, grid)[None]
+        gq = g[q][:, pts] * XF.point_phase(kf[q], pts, grid)[None]
         if flip == "conj_g":
             gq = np.conj(gq)
         wl, wst = X.t3_w_tilde(gq, modes[q][0], tau, modes[q][2])
         Wl.append(np.asarray(wl)); Wst.append(np.asarray(wst))
     Wl = np.moveaxis(np.stack(Wl), 0, 1)
-    psi = u[:, :, pts] * CG.point_phase(kf, pts, grid)[:, None, :]
+    psi = u[:, :, pts] * XF.point_phase(kf, pts, grid)[:, None, :]
     A, C = X.t3_amplitudes(jnp.asarray(Gl), jnp.asarray(G0), jnp.asarray(Wl), jnp.asarray(np.stack(Wst)),
                            jnp.asarray(psi), run.kgrid)
     return X.evaluate_on_shell(np.asarray(A)[:, :, None, :], np.asarray(C)[:, :, None], tau, alpha,
@@ -803,7 +810,6 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     import _epm_si as epm
     import jax.numpy as jnp
     from gw import sigma_high_band as X
-    from gw import complement_green as CG
     from solvers.high_band_resolvent import chebyshev_moments, chebyshev_moment_sum
     from common.units import RYD_TO_EV
     run = epm.build()
@@ -855,6 +861,7 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
               ctx={"k_rows": np.arange(nk), "nk": nk}, kvecs=run.kfrac, nk=nk, star_of=np.arange(nk), e_qp=e_qp, grid=grid,
               flat=jnp.asarray(flat), mask=jnp.asarray(mask), psi=jnp.asarray(psi),
               n_a=len(bands), ns=1, a_k=a_k, b_k=b_k, rows=rows,
+              kin=np.zeros((nk, ng)), psi_L=jnp.asarray(np.moveaxis(ULp, 2, 1)[:, :, None, :]),
               om_min=min(float(m[0].min()) for m in modes), E_max=float(e_qp.max()) + 0.05,
               w_mode=0.0, entries=entries, p=0, tables=None)
     monkeypatch.setattr(X, "_tail_setup", lambda **kw: st)
@@ -877,11 +884,14 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     ref = X.multiplet_mean(ref[:, :, None], e_qp)[:, :, 0]
     efermi = 0.0
     errs = {}
+    from ffi.fft import xla_reference
     for ratio, green in ((3.0, "stream"), (9.0, "stream"), (9.0, "stored"), (9.0, "chunked")):
-        tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta, wfn=None,
-                                    sym=None, band_slices=None, mesh_xy=None, xi_ratio=ratio,
-                                    print_fn=lambda *a: None, rel_tol=1e-11, green=green,
-                                    green_bytes=3 * 16 * 324 * 324 * 12)   # 3 k' per chunk
+        with xla_reference():
+            tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta,
+                                        wfn=None, sym=None, band_slices=None, mesh_xy=None,
+                                        xi_ratio=ratio, print_fn=lambda *a: None, rel_tol=1e-11,
+                                        green=green,
+                                        green_bytes=3 * 16 * 324 * 324 * 12)   # 3 k' per chunk
         val, der = X.t3_on_shell(tail, efermi, eta=eta).on_shell(e_qp - efermi)
         errs[(ratio, green)] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
     print(f"T3 in-run route rel err: {errs}  (max |Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV:.3f} eV)")
@@ -889,48 +899,37 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     assert errs[(9.0, "chunked")] < 1e-6
 
 
-def test_product_points_matches_lapack_qrcp():
-    """complement_green.product_points (device pivoted Gram–Schmidt) == LAPACK geqp3 pivots.
+def test_select_points_matches_lapack_qrcp():
+    """``isdf.xi_fit.select_points`` (the production orbit-blocked QRCP,
+    ``centroid.sketch_select``) in its sequential order == LAPACK geqp3 pivots, and
+    whole orbits (blocked default order) when orbit labels are given.
 
-    A random complex (n_s × n_r) sketch with a decaying column scale (distinct
-    pivots); the first n_xi pivots must coincide as sets.  What would make it
-    fail: not downdating the residual norms (the same column wins twice or the
-    order follows the raw norms), or no orthogonalisation against the chosen set.
+    A random complex (n_s x n_r) sketch with a decaying column scale (distinct
+    pivots): singleton groups must give the first n_xi geqp3 pivots as a set.  Box
+    points of a 6^3 grid under inversion r -> -r (orbits of size 1 or 2): the chosen
+    set must be a union of orbits within the budget.  What would make it fail: not
+    deflating the residual (the same column wins twice or the order follows the raw
+    norms), or taking a pivot without its orbit partner.
     """
     import scipy.linalg as sla
-    from gw.complement_green import product_points
+    from isdf.xi_fit import select_points
     rng = np.random.default_rng(0)
     n_s, n_r, n_xi = 60, 400, 40
     Y = (rng.normal(size=(n_s, n_r)) + 1j * rng.normal(size=(n_s, n_r))) * np.exp(-np.linspace(0, 3, n_r))[None]
     Y = Y[:, rng.permutation(n_r)]
     _, _, piv = sla.qr(Y, mode="economic", pivoting=True)
-    got = product_points(Y, n_xi)
+    got = select_points(Y, n_xi, block_orbits=1, gamma=1.0)
     assert set(got.tolist()) == set(piv[:n_xi].tolist())
     assert len(set(got.tolist())) == n_xi
-
-
-def test_product_points_orbit_closed():
-    """Orbit-closed point selection (executor prerequisite): whole orbits, nothing else.
-
-    Box points of a 6^3 grid under inversion r -> -r (orbits of size 1 or 2);
-    the chosen set must be a union of orbits, reach n_xi, and with every orbit
-    a singleton reduce to the plain pivots.  What would make it fail: taking
-    the pivot without its partner, or labels that do not merge i with -i.
-    """
-    from gw.complement_green import grid_orbits, product_points
     n = 6
     idx = np.arange(n ** 3)
     ijk = np.stack(np.unravel_index(idx, (n,) * 3), -1)
     inv = np.ravel_multi_index(tuple(((-ijk) % n).T), (n,) * 3)
-    orbit = grid_orbits(np.stack([idx, inv]))
-    assert all(orbit[i] == orbit[inv[i]] for i in idx)
-    rng = np.random.default_rng(1)
+    orbit = np.minimum(idx, inv)
     Y = rng.normal(size=(80, n ** 3)) + 1j * rng.normal(size=(80, n ** 3))
-    got = product_points(Y, 31, orbit=orbit)
-    s = set(got.tolist())
-    assert len(s) >= 31 and all(int(inv[i]) in s for i in s)
-    plain = product_points(Y, 31)
-    assert set(product_points(Y, 31, orbit=np.arange(n ** 3)).tolist()) == set(plain.tolist())
+    got = select_points(Y, 31, orbit=orbit)
+    s_ = set(got.tolist())
+    assert 30 <= len(s_) <= 31 and all(int(inv[i]) in s_ for i in s_)
 
 
 def _epm_inversion_sym(run):
@@ -974,6 +973,7 @@ def test_nu_basis_green_unfold_epm_si():
     from common.centroid_basis import PackedCentroidBasis
     from gw.centroid_k_unfold import build_centroid_k_unfold_plan
     from gw import complement_green as CG
+    from isdf.xi_fit import select_points
     cpu = jax.devices("cpu")
     if len(cpu) < 4:
         pytest.skip("needs four virtual CPU devices")
@@ -984,7 +984,7 @@ def test_nu_basis_green_unfold_epm_si():
     orbit = CG.box_point_orbits(sym, grid)
     rng = np.random.default_rng(3)
     Y = rng.normal(size=(64, int(np.prod(grid)))) + 1j * rng.normal(size=(64, int(np.prod(grid))))
-    pts = CG.product_points(Y, 30, orbit=orbit)
+    pts = select_points(Y, 30, orbit=orbit)
     idx = np.stack(np.unravel_index(pts, grid), -1).astype(np.int32)
     packed = PackedCentroidBasis.build(idx, sym, grid, mesh)
     plan = build_centroid_k_unfold_plan(sym, idx, grid, mesh, nspinor=1,

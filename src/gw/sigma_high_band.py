@@ -748,6 +748,7 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
              f"a_k in [{a_k.min():.4f}, {a_k.max():.4f}] Ry, E_max {E_max:.4f} Ry")
     return dict(t0=t0, hbr=hbr, lo=lo, hi=hi, ctx=ctx, kvecs=kvecs, nk=nk, star_of=star_of,
                 e_qp=e_qp, grid=grid, flat=flat, mask=mask, psi=psi, n_a=n_a, ns=ns, a_k=a_k,
+                kin=arr["T"], psi_L=arr["psi_L"],
                 b_k=b_k, rows=rows, om_min=om_min, E_max=E_max, w_mode=w_mode, entries=entries,
                 p=p, tables=tables)
 
@@ -1062,13 +1063,15 @@ def add_coh_high_band(sig_coh, *, W_static, V_q, config, meta, wfn, sym, band_sl
 #  moments and contracted at once (no G^l is stored):
 #
 #  A_l(e, a) = Σ_ℓ coef_{l,k'_e,ℓ} χ_{e,a}† (μ_ℓ(k'_e) ∘ W̃^l_{r_e}) χ_{e,a},
-#  χ_{e,a}(νσ) = e^{i(k − k')·r_ν} û_{akσ}(r_ν),   μ_ℓ(k') = (QS_{k'})† T_ℓ(Ĥ_{k'}) (QS_{k'}),
-#  S_{k'} = {ξ_{ν,k'} e_σ}.  Cost: ⌊(p+1)/2⌋ N_ξ·ns H-applications per k'.
+#  χ_{e,a}(νσ) = e^{i(k − k')·r_ν} û_{akσ}(r_ν),   μ_ℓ(k') = R† (B† T_ℓ(Ĥ_{k'}) B) R,
+#  S_{k'} = {ξ_{ν,k'} e_σ} ≈ B R (``complement_green.source_basis``: Q, the range, the rank cap).
+#  Cost: ⌊(p+1)/2⌋ r_{k'} H-applications per k', r_{k'} <= min(N_ξ ns, dim Q_{k'}).
 # ═══════════════════════════════════════════════════════════════════════
 
 def _t3_consume(carry, ell, mu):
-    """``chebyshev_moments`` consumer: fold μ_ℓ (nk, X, X) into A (n_tau, n_e, n_a)."""
-    A, chi, Wall, coef, e_kt, e_r, ns = carry
+    """``chebyshev_moments`` consumer: fold μ_ℓ (between the basis B, (nk, r, r)) into
+    A (n_tau, n_e, n_a) through the source coefficients R (nk, r, X)."""
+    A, chi, Wall, coef, e_kt, e_r, ns, R = carry
     cl = lax.dynamic_index_in_dim(coef, ell, axis=2, keepdims=False)      # (n_tau, nk)
     nsp = ns.shape[0]
     nx = Wall.shape[-1]
@@ -1078,7 +1081,8 @@ def _t3_consume(carry, ell, mu):
         # B_{νν'a} = Σ_{σσ'} conj(χ_aνσ) μ_{νσ,ν'σ'} χ_aν'σ' (spin sum first: B is n_a n_ξ², not
         # the n_τ (n_ξ ns)² Hadamard product, and no ns-repeated W̃), then a GEMM batched over ν
         # (one skinny K = n_ξ² GEMM ran ~1.3x slower).  PA 2026-12-11: 2.5 vs 4.7 ms per entry.
-        mu4 = mu[e_kt[e]].reshape(nx, nsp, nx, nsp)                         # (ν, σ, ν', σ')
+        Rk = R[e_kt[e]]
+        mu4 = (jnp.conj(Rk).T @ mu[e_kt[e]] @ Rk).reshape(nx, nsp, nx, nsp)  # (ν, σ, ν', σ')
         c = jnp.transpose(chi[e].reshape(-1, nx, nsp), (1, 2, 0))           # (ν, σ, a)
         cc = jnp.conj(c)
         B = sum(cc[:, s, None, :] * mu4[:, s, :, t, None] * c[None, :, t, :]
@@ -1087,7 +1091,13 @@ def _t3_consume(carry, ell, mu):
         return A.at[:, e, :].add(cl[:, e_kt[e]][:, None] * q)
 
     A = lax.fori_loop(0, A.shape[1], body, A)
-    return A, chi, Wall, coef, e_kt, e_r, ns
+    return A, chi, Wall, coef, e_kt, e_r, ns, R
+
+
+@jax.jit
+def _t3_sources_green(G, R):
+    """G between the sources from G between the basis: ``R† G R`` per node and k'."""
+    return jnp.einsum("kax,lkab,kby->lkxy", jnp.conj(R), G, R)
 
 
 @jax.jit
@@ -1132,15 +1142,19 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
                        green_bytes=24e9):
     """T3 Σ^H (§7) for every Σ-window state at every k: returns the elementwise-kind tail.
 
-    Points: QRCP of a sketch of the products e^{iG₀·r} ĝ*_j(r) û_{aσ}(r) over every
-    (row, k) entry, ``N_ξ = round(xi_ratio · N_μ)``; ξ per k' by
-    ``complement_green.fit_interpolating_vectors``; the Laplace rule and per-node
+    Points and ξ per k': the second fit ``isdf.xi_fit`` on the products
+    e^{iG₀·r} ĝ*_j(r) û_{aσ}(r) of every (row, k) entry, ``N_ξ = round(xi_ratio · N_μ)``
+    (production QRCP of the product sketch); the Laplace rule and per-node
     Chebyshev rows of the reference elementwise route; the mode model gives
     W̃^l_r = Σ_j (Ω_j/2) e^{−τ_l Ω_j} g̃_j g̃_j†.  Returns a dict with ``A (n_out,
     n_a, n_tau)``, ``tau``, ``alpha``, ``e_ref``, the star map and cost figures.
     """
+    import os
     import time
-    from .complement_green import fit_interpolating_vectors, point_phase, product_points
+    from isdf import xi_fit as xf
+    from isdf.xi_fit import point_phase
+    from . import complement_green as cg
+    from centroid.sketch_select import sketch_rows_default
     st = _tail_setup(fit=fit, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
                      band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn,
                      e_margin_ry=e_margin_ry, rcond=rcond, static_only=False,
@@ -1179,40 +1193,36 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     gbox = [scatter_to_box(r["g"], jnp.asarray(r["flat"]), grid).reshape(r["K"], n_r)
             for r in rows]
     ubox = [scatter_to_box(psi[k], flat[k], grid).reshape(n_a * ns, n_r) for k in range(nk)]
-    phase = {tuple(int(x) for x in g0): umklapp_phase(g0, grid).reshape(n_r)
-             for _, _, _, g0 in entries}
-    lap("box functions (g, u, umklapp phases)", *gbox, *ubox)
-    A_of = lambda e: phase[tuple(int(x) for x in entries[e][3])][None, :] * jnp.conj(
-        gbox[entries[e][0]])                                                 # (K, n_r)
-    # (C1) points from a sketch of every entry's products
-    key = np.random.default_rng(seed)
-    n_draw = max(2, -(-2 * n_xi // len(entries)))
-    sk = []
-    for e, (ir, k, kt, g0) in enumerate(entries):
-        K = rows[ir]["K"]
-        w1 = jnp.asarray(key.normal(size=(n_draw, K)) + 1j * key.normal(size=(n_draw, K)))
-        w2 = jnp.asarray(key.normal(size=(n_draw, n_a * ns)) + 1j * key.normal(size=(n_draw, n_a * ns)))
-        sk.append(np.asarray((w1 @ A_of(e)) * (w2 @ ubox[k])))
-    lap("sketch")
-    pts = product_points(np.concatenate(sk), n_xi)
-    del sk
-    lap("points (pivoted QR)")
-    # (C2) ξ per k' and the sources ξ_ν e_σ on each k' sphere
-    by_target = [[e for e, ent in enumerate(entries) if ent[2] == kt] for kt in range(nk)]
+    lap("box functions (g, u)", *gbox, *ubox)
+    # (C1)-(C2) the second fit (``isdf.xi_fit``) on the Σ family: left = window u_akσ at
+    # every k, right = conj(ĝ_jq) at m = −q (k − q = k' + G₀): points from the product
+    # sketch, ξ per k' on its sphere (unitary convention), sources ξ_ν e_σ
+    left = jnp.stack([u.T for u in ubox])                                  # (nk, n_r, n_a ns)
+    right = [(-np.asarray(r["q"], np.float64), jnp.conj(g)) for r, g in zip(rows, gbox)]
+    io = cg.xi_file_io(config, wfn)
+    tmp = io.pop("tmp")
+    # ONE point set with the compressed screening when this run wrote it (its sketch holds
+    # the Sigma products' proxy, ``screening_compressed.select_points(sigma=True)``)
+    pts = xf.read_xi_points(os.path.join(tmp, "xi_chi_pass1.h5"), grid) if io["write"] else None
+    if pts is None:
+        sk = xf.product_sketch(left, right, sketch_rows_default(n_xi), kvecs=kvecs, grid=grid,
+                               seed=seed)
+        pts = xf.select_points(sk, n_xi)
+        del sk
+    n_xi = len(pts)
+    lap("points (shared with the screening, or pivoted QR)")
+    G3 = np.stack(np.unravel_index(np.asarray(flat), grid), -1)          # G mod N: same e^{-iG.r}
+    fit = xf.fit_or_read_xi(left, right, pts, kvecs=kvecs, grid=grid, sphere_G=G3,
+                            sphere_mask=np.asarray(mask) > 0, rcond=rcond, family="sigma_t3",
+                            path=os.path.join(tmp, "xi_sigma_t3.h5"), **io)
     X = n_xi * ns
-    ngk = int(psi.shape[-1])
-    S = []
-    for kt in range(nk):
-        Xi = fit_interpolating_vectors([A_of(e).T for e in by_target[kt]],
-                                       [ubox[entries[e][1]].T for e in by_target[kt]],
-                                       jnp.asarray(pts), rcond=rcond)        # (n_r, n_xi)
-        src = gather_from_box(Xi.T.reshape((n_xi,) + tuple(grid)), flat[kt], grid, mask[kt])
-        Sk = jnp.zeros((n_xi, ns, ns, ngk), jnp.complex128)
-        for sgm in range(ns):
-            Sk = Sk.at[:, sgm, sgm, :].set(src)
-        S.append(Sk.reshape(X, ns, ngk))
-    S = jnp.stack(S)
-    lap("xi fit + sources per k'", S)
+    # sources ξ_ν e_σ (FFT norm='forward') as B R: Q, the range, at most X / XI_OVERSAMPLE,
+    # weight W = (T_G + x_k)^{-1/2} with x_k = a_k + Ω_min − E_max (the kernel's 1/x floor)
+    w = jnp.where(mask > 0, 1.0 / jnp.sqrt(jnp.maximum(jnp.asarray(st["kin"]), 0.0)
+                                          + jnp.asarray(a_k + om_min - E_max)[:, None]), 1.0)
+    Bv, R, ranks = cg.source_basis(fit["xi"] / np.sqrt(n_r), st["psi_L"], ns=ns, weight=w,
+                                   chalf=fit["chalf"], rank_cap=X // xf.XI_OVERSAMPLE)
+    lap("xi fit + sources per k'", Bv, R)
     # W̃^l per row at the points, χ per entry
     Wall = jnp.stack([t3_w_tilde(gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None],
                                  r["omega"], tau)[0] for ir, r in enumerate(rows)])
@@ -1237,28 +1247,28 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
             sel = np.flatnonzero((ekt >= kidx[0]) & (ekt <= kidx[-1]))
             if sel.size == 0:
                 continue
-            G = hbr.chebyshev_moments_high(k_subset_context(ctx, kidx), S[kidx],
-                                           coef=coef[:, kidx], gram=True)
+            G = _t3_sources_green(hbr.chebyshev_moments_high(
+                k_subset_context(ctx, kidx), Bv[kidx], coef=coef[:, kidx], gram=True), R[kidx])
             A_e[:, sel, :] = np.asarray(_t3_contract_stored(
                 jnp.asarray(G), chi[sel], Wall, jnp.asarray(ekt[sel] - kidx[0], jnp.int32),
                 e_r[sel]))
             del G
     elif route == "stored":
-        G = hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True,
-                                       mesh=mesh_xy if multi else None)  # (n_tau, nk, X, X)
+        G = _t3_sources_green(hbr.chebyshev_moments_high(
+            ctx, Bv, coef=coef, gram=True, mesh=mesh_xy if multi else None), R)  # (n_tau, nk, X, X)
         A_e = np.asarray(_t3_contract_stored(jnp.asarray(G), chi, Wall, e_kt, e_r))
         del G
     elif route == "stream":
         A0 = jnp.zeros((len(tau), len(entries), n_a), jnp.complex128)
         carry = hbr.chebyshev_moments_high(
-            ctx, S, n_moments=p1, gram=True, consume=_t3_consume,
-            init=(A0, chi, Wall, coef, e_kt, e_r, jnp.zeros(ns)))
+            ctx, Bv, n_moments=p1, gram=True, consume=_t3_consume,
+            init=(A0, chi, Wall, coef, e_kt, e_r, jnp.zeros(ns), R))
         A_e = np.asarray(carry[0])                                           # (n_tau, n_e, n_a)
     else:
         raise ValueError(f"sigma_high_band_t3: green must be auto | chunked | stream | stored, "
                          f"got {green!r}")
     lap(f"G between xi ({route}: moments + contraction)")
-    n_apply = (p1 // 2) * nk * X
+    n_apply = (p1 // 2) * int(np.sum(ranks))
     # (X7) assembly
     n_out = int(star_of.max()) + 1
     star_size = np.bincount(star_of)
@@ -1269,6 +1279,7 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     lap("(X7) assembly (host)")
     wall = time.perf_counter() - st["t0"]
     msg = (f"sigma_high_band (T3, {route} G): N_xi {n_xi} ({xi_ratio:g} N_mu), X {X}, "
+           f"source rank {int(ranks.min())}-{int(ranks.max())}, "
            f"{len(tau)} Laplace nodes, degree {p1 - 1}, {len(entries)} entries, "
            f"{n_apply} H-applications, total {wall:.1f} s; "
            + "; ".join(f"{k} {v:.1f} s" for k, v in prof.items()))

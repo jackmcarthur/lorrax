@@ -87,10 +87,12 @@ def test_compressed_closure_matches_exact_chi_high(si, n_xi, exact):
     ctx = si["ctx"]
     # 2 q x 6 fields: products per k' = 2 x 4 x 6 = 48 in pass 1 and 2 x 4 x 18 = 144 in pass 2
     # ([F, P_perp K F(0), P_perp K F(i w_p)]), so N_xi = 160 interpolates both exactly.
+    from ffi.fft import xla_reference
     fields = _fields(si)
     rep = {}
-    corr, st = sc.compressed_closure(ctx, fields, FREQS, n_xi=n_xi, kernel_rtol=1e-10,
-                                     report=rep, block=8)
+    with xla_reference():
+        corr, st = sc.compressed_closure(ctx, fields, FREQS, n_xi=n_xi, kernel_rtol=1e-10,
+                                         report=rep, block=8)
     err = {}
     for iq, f in enumerate(fields):
         s = np.asarray(f["sqrt_v"])
@@ -145,10 +147,31 @@ def test_moment_pass_equals_vector_pass_on_the_whole_q_space(si, cpu_mesh_2x2):
     assert _rel(UM, eta) < 1e-10, _rel(UM, eta)
 
 
-def test_kgrid_convolution_fit_equals_the_per_pair_fit(si):
-    """(B3') the k-grid-convolution Grams give the same sources as the (k', wedge q) pair
-    loop of complement_green.fit_interpolating_vectors (G0 phases built explicitly there)."""
+def _per_pair_least_squares(A_list, B_list, pts, rcond=1e-12):
+    """The literal least-squares interpolating vectors from separable products
+    (test-owned reference): F P^dag = sum_p (A_p A_p[pts]^dag) o (B_p B_p[pts]^dag),
+    P P^dag the same on the point rows, Xi = (F P^dag)(P P^dag)^+ (eigen-range cut)."""
+    FP = sum((A @ A[pts].conj().T) * (B @ B[pts].conj().T) for A, B in zip(A_list, B_list))
+    PP = sum((A[pts] @ A[pts].conj().T) * (B[pts] @ B[pts].conj().T)
+             for A, B in zip(A_list, B_list))
+    w, V = np.linalg.eigh(0.5 * (PP + PP.conj().T))
+    keep = w > rcond * w.max()
+    return FP @ ((V[:, keep] / w[keep]) @ V[:, keep].conj().T)
+
+
+def test_xi_fit_equals_the_per_pair_least_squares(si, cpu_mesh_2x2):
+    """(B3) the second fit (``isdf.xi_fit``: k-grid-convolution Grams, sphere DFT slab by
+    slab, C^+ from ``isdf.cplus``) gives the sources of the literal per-(k', wedge q)
+    least-squares fit (umklapp phases built explicitly here, one pair per (k, q)), and
+    the same xi with nu columns / k' rows owned across an emulated 2x2 CPU mesh (N_xi 41
+    and 27 k': both padded to the 4 owners), and star blocks (pull-back gathers, conjugated
+    images) equal to the same images passed as explicit cells.
+    What would make it fail: the k-convolution direction (k+q vs k-q), a dropped Bloch
+    or umklapp phase, conj(C^+) vs C^+, the 1/sqrt(N_r) sphere convention; on the mesh,
+    pad columns entering C (they would take weight from the real points) or a k' owner
+    reading another owner's C."""
     import math
+    from ffi.fft import xla_reference
     import gw.complement_green as cg
     import gw.screening_compressed as sc
     ctx = si["ctx"]
@@ -156,19 +179,50 @@ def test_kgrid_convolution_fit_equals_the_per_pair_fit(si):
     fields = _fields(si)
     cells = [sc.field_cells(jnp.asarray(f["sqrt_v"])[:, None] * f["F"],
                             sc._flat_unique(f["gvecs"], grid), grid) for f in fields]
-    pts = sc.select_points(ctx, cells, 40)
-    U, R, _ = sc.build_sources(ctx, cells, pts, slab_bytes=2e6)        # several slabs
+    with xla_reference():
+        pts = sc.select_points(ctx, cells, 40)
+        U, R, _ = sc.build_sources(ctx, cells, pts, slab_bytes=2e6)    # several slabs
     S_new = jnp.einsum("kasg,kax->kxsg", U, R)
-    uc = sc._occ_cells(ctx)
+    uc = np.asarray(sc._occ_cells(ctx))
     flat, mask = sc._sphere_flat(ctx)
     kmq, G0t = np.asarray(ctx["arr"]["kmq"]), np.asarray(ctx["arr"]["G0t"])
     worst = 0.0
     for kp in (0, 7, 20):
-        A = [jnp.asarray(cg.umklapp_phase(G0t[iq, kp], grid)).reshape(-1)[:, None]
+        A = [np.asarray(cg.umklapp_phase(G0t[iq, kp], grid)).reshape(-1)[:, None]
              * uc[int(kmq[iq, kp])] for iq in range(len(cells))]
-        Xi = cg.fit_interpolating_vectors(A, [c.T for c in cells], jnp.asarray(pts))
+        Xi = _per_pair_least_squares(A, [np.asarray(c).T for c in cells], np.asarray(pts))
         xg = math.sqrt(int(np.prod(grid))) * cg.gather_from_box(
-            Xi.T.reshape((-1,) + tuple(grid)), flat[kp], grid, mask[kp])
-        S_old = sc._sources_q_svd(xg, ctx["arr"]["psi_L"][kp], ns=int(ctx["ns"]))
+            jnp.asarray(Xi.T).reshape((-1,) + tuple(grid)), flat[kp], grid, mask[kp])
+        S_old = cg._q_sources(xg, ctx["arr"]["psi_L"][kp], ns=int(ctx["ns"]))
         worst = max(worst, _rel(S_new[kp], S_old))
     assert worst < 1e-10, worst
+    import isdf.xi_fit as xf
+    arr = ctx["arr"]
+    G = np.stack([np.asarray(arr["Gx"]), np.asarray(arr["Gy"]), np.asarray(arr["Gz"])], -1)
+    left, right = sc._family(ctx, cells)
+    pts41 = np.sort(np.concatenate([np.asarray(pts), [int(np.setdiff1d(np.arange(50), pts)[0])]]))
+    with xla_reference():
+        one = xf.fit_xi(left, right, pts41, kvecs=ctx["kvecs"], grid=grid, sphere_G=G,
+                        sphere_mask=arr["mask"], slab_bytes=2e6)
+        four = xf.fit_xi(left, right, pts41, kvecs=ctx["kvecs"], grid=grid, sphere_G=G,
+                         sphere_mask=arr["mask"], slab_bytes=2e6, mesh=cpu_mesh_2x2)
+    from common.collectives import gather_to_host
+    assert _rel(gather_to_host(four["xi"]), one["xi"]) < 1e-12
+    assert np.array_equal(four["n_keep"], one["n_keep"])
+    # star blocks (images read through a pull-back gather, conjugated on antiunitary
+    # images) == the same images handed over as explicit cell arrays
+    n_r = int(np.prod(grid))
+    rng = np.random.default_rng(2)
+    perm = np.stack([np.arange(n_r), np.arange(n_r), rng.permutation(n_r), rng.permutation(n_r)])
+    conj = np.array([False, False, True, False])
+    par = np.array([0, 1, 0, 1])
+    m = np.stack([right[0][0], right[1][0], -np.asarray(right[0][0]), np.asarray(right[1][0])])
+    explicit = [(m[b], (jnp.conj if conj[b] else (lambda z: z))(right[par[b]][1][:, perm[b]]))
+                for b in range(4)]
+    with xla_reference():
+        a = xf.fit_xi(left, explicit, pts41, kvecs=ctx["kvecs"], grid=grid, sphere_G=G,
+                      sphere_mask=arr["mask"], slab_bytes=2e6)
+        b = xf.fit_xi(left, right, pts41, kvecs=ctx["kvecs"], grid=grid, sphere_G=G,
+                      sphere_mask=arr["mask"], slab_bytes=2e6,
+                      star=dict(parent=par, perm=perm, conj=conj, m=m))
+    assert _rel(b["xi"], a["xi"]) < 1e-12

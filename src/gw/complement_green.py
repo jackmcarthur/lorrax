@@ -8,9 +8,9 @@ The idea (§7): never sample excluded states at points; interpolate the LOW-ener
 products that feed them and take the excluded-space propagator between the
 interpolating vectors:
 
-    (C1) points r_ν: pivoted QR of a sketch of the products f(r) (shared by every k')
-    (C2) f(r) ≈ Σ_ν ξ_{ν,k'}(r) f(r_ν),  Ξ = (F P†)(P P†)⁺  with separable products
-         f = A·B (Hadamard Gram identities, as in ISDF)
+    (C1) points r_ν and (C2) the interpolating vectors ξ_{ν,k'} of the products:
+         the second ISDF fit, ``isdf.xi_fit`` (one fit for both product families;
+         the orbit labels of an orbit-closed point set: :func:`box_point_orbits`)
     (C3) G^l_{k'}(νσ, ν'σ') = ⟨ξ_ν e_σ| Q e^{−τ_l(H − E₀)} Q |ξ_ν' e_σ'⟩
          (Chebyshev moments of the lifted H, ``solvers.high_band_resolvent``),
          phased G̃ = e^{ik'·(r_ν − r_ν')} G so the q sum is a k-grid convolution
@@ -149,65 +149,6 @@ def flat_box_index(miller, grid):
 
 
 
-def product_points(sketch, n_xi, *, orbit=None):
-    """(C1) points: column-pivoted QR of a sketch of the products, on the device.
-
-    ``sketch (n_s, n_r)`` (rows: random combinations of the products, columns:
-    box points) -> sorted flat box indices.  Businger–Golub pivoting by modified
-    Gram–Schmidt with downdated column norms (re-orthogonalised once): at step
-    t the column of largest residual norm is taken, normalised against the
-    chosen ones and removed from every residual norm.  Cost ``n_xi · n_s · n_r``;
-    same pivots as LAPACK ``geqp3`` in exact arithmetic (tested).
-
-    ``orbit (n_r,)`` int, optional: symmetry-orbit label of every box point
-    (:func:`grid_orbits`).  Then whole orbits are taken — the orbit holding the
-    largest residual norm, all its members in turn — until at least ``n_xi``
-    points are chosen, so the set is closed under the group and the executor's
-    unfold tables exist for it (the Laplace-window executor needs orbit-closed
-    centroids).  Returns ``(n,)`` with ``n >= n_xi``.
-    """
-    Y = jnp.asarray(sketch, jnp.complex128)
-    if orbit is None:
-        n = min(int(n_xi), int(Y.shape[1]))
-        return np.sort(np.asarray(_pivoted_gram_schmidt(Y, n)))
-    orbit = np.asarray(orbit)
-    members = {}
-    for i, o in enumerate(orbit):
-        members.setdefault(int(o), []).append(i)
-    n_cap = int(n_xi) + max(len(m) for m in members.values())
-    Q = jnp.zeros((Y.shape[0], n_cap), Y.dtype)
-    norms = jnp.sum(jnp.abs(Y) ** 2, axis=0)
-    chosen, t = [], 0
-    while len(chosen) < int(n_xi):
-        p = int(jnp.argmax(norms))
-        for i in members[int(orbit[p])]:
-            Q, norms = _gs_step(Y, Q, norms, jnp.int32(i), jnp.int32(t))
-            chosen.append(i)
-            t += 1
-    return np.sort(np.asarray(chosen))
-
-
-def grid_orbits(pullback):
-    """Orbit labels of the box points under a group: ``pullback (n_ops, n_r)`` int
-    (``SymMaps.fft_grid_pullback``: the point each operation sends r to) -> ``(n_r,)``.
-    Union–find over every operation's point map."""
-    pb = np.asarray(pullback)
-    parent = np.arange(pb.shape[1])
-
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for row in pb:
-        for i, j in enumerate(row):
-            a, b = find(i), find(int(j))
-            if a != b:
-                parent[max(a, b)] = min(a, b)
-    return np.array([find(i) for i in range(pb.shape[1])])
-
-
 def box_point_orbits(sym, grid):
     """Orbit labels of every box point under the run's group, in the CENTROID convention.
 
@@ -226,68 +167,6 @@ def box_point_orbits(sym, grid):
         idx, np.asarray(sym.sym_matrices)[:n_spatial], np.asarray(sym.translations)[:n_spatial],
         np.asarray(grid, dtype=np.int32), extend_trs=True, validate=False)
     return np.asarray(permutation_orbit_labels(perm))
-
-
-@jax.jit
-def _gs_step(Y, Q, norms, p, t):
-    """One pivot: orthonormalise column ``p`` of Y against Q[:, :t] (twice), store it at t,
-    downdate every residual norm and retire p."""
-    y = Y[:, p]
-    for _ in range(2):
-        y = y - Q @ (jnp.conj(Q).T @ y)
-    y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
-    Q = Q.at[:, t].set(y)
-    norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
-    return Q, norms.at[p].set(-jnp.inf)
-
-
-@functools.partial(jax.jit, static_argnames=("n_xi",))
-def _pivoted_gram_schmidt(Y, n_xi):
-    n_s, n_r = Y.shape
-    norms = jnp.sum(jnp.abs(Y) ** 2, axis=0)
-    Q = jnp.zeros((n_s, n_xi), Y.dtype)
-    piv = jnp.zeros(n_xi, jnp.int32)
-
-    def step(t, st):
-        Q, norms, piv = st
-        p = jnp.argmax(norms)
-        y = Y[:, p]
-        for _ in range(2):                                  # re-orthogonalise once
-            y = y - Q @ (jnp.conj(Q).T @ y)
-        y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
-        Q = Q.at[:, t].set(y)
-        norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
-        norms = norms.at[p].set(-jnp.inf)
-        return Q, norms, piv.at[t].set(p)
-
-    _, _, piv = jax.lax.fori_loop(0, n_xi, step, (Q, norms, piv))
-    return piv
-
-
-def fit_interpolating_vectors(A_list, B_list, pts, *, rcond=1e-12):
-    """(C2) least-squares interpolating vectors at one k' from separable products.
-
-    The products are ``A_p(r, j) B_p(r, b)`` over pairs ``p``: ``A_p (n_r, m_A)``,
-    ``B_p (n_r, m_B)`` (e.g. e^{iG₀·r} ĝ*_j and û_aσ).  With the Hadamard Gram
-    identities (ISDF): F P† = Σ_p (A_p A_p[pts]†) ∘ (B_p B_p[pts]†),
-    P P† = Σ_p (A_p[pts] A_p[pts]†) ∘ (B_p[pts] B_p[pts]†);  Ξ = (F P†)(P P†)⁺.
-    Returns ``Ξ (n_r, n_xi)``.
-    """
-    FP, PP = None, None
-    for A, B in zip(A_list, B_list):
-        A, B = jnp.asarray(A), jnp.asarray(B)
-        Ap, Bp = A[pts], B[pts]
-        fp = (A @ jnp.conj(Ap).T) * (B @ jnp.conj(Bp).T)
-        pp = (Ap @ jnp.conj(Ap).T) * (Bp @ jnp.conj(Bp).T)
-        FP = fp if FP is None else FP + fp
-        PP = pp if PP is None else PP + pp
-    return FP @ herm_pinv_power(PP, -1.0, rcond)
-
-
-def point_phase(kfrac, pts, grid):
-    """``e^{ik·r_ν}`` at the points, ``kfrac (…, 3)`` crystal -> ``(…, n_xi)``."""
-    r = np.stack(np.unravel_index(np.asarray(pts), tuple(grid)), -1) / np.asarray(grid, float)
-    return np.exp(2j * np.pi * np.asarray(kfrac) @ r.T)
 
 
 def kgrid_convolution(X, Y, kgrid):
@@ -314,3 +193,168 @@ def complement_green_nodes(ctx, sources, coef):
     """
     from . import high_band_response as hbr
     return hbr.chebyshev_moments_high(ctx, sources, coef=coef, gram=True)
+
+
+def xi_file_io(config, wfn):
+    """Where and whether the second fit's ξ files go (``isdf.xi_fit.fit_or_read_xi``).
+
+    Beside ``zeta_q.h5`` in the run's ``tmp/``; written under
+    ``write_restart_tensors`` and read back under ``restart`` when their
+    provenance matches; neither without the WFN path (its ``mf_header`` heads
+    the file).  Returns the keyword dict of ``fit_or_read_xi`` minus ``path``,
+    plus ``tmp``.
+    """
+    import os
+    wfn_path = getattr(wfn, "path", None)
+    on = wfn_path is not None and config is not None
+    return dict(tmp=os.path.join(getattr(config, "input_dir", "") or ".", "tmp"),
+                restart=on and bool(getattr(config, "restart", False)),
+                write=on and bool(getattr(config, "write_restart_tensors", False)),
+                wfn_path=wfn_path, cutoff_ry=float(getattr(wfn, "ecutwfc", 0.0) or 0.0))
+
+
+@functools.partial(jax.jit, static_argnames=("ns",))
+def _q_sources(xi, psi_L_k, *, ns):
+    """``(N, ngk)`` sphere vectors ξ̃_ν -> Q (ξ̃_ν e_σ), ``(N ns, ns, ngk)`` (row ν ns + σ)."""
+    nxi, ngk = xi.shape
+    S = jnp.zeros((nxi, ns, ns, ngk), jnp.complex128)
+    for s in range(ns):
+        S = S.at[:, s, s, :].set(xi)
+    S = S.reshape(nxi * ns, ns, ngk)
+    ov = jnp.einsum("bsg,jsg->jb", jnp.conj(psi_L_k), S)
+    return S - jnp.einsum("jb,bsg->jsg", ov, psi_L_k)
+
+
+@functools.partial(jax.jit, static_argnames=("ns",))
+def _weighted_svd(S, w, chalf, *, ns):
+    """SVD of W S (C^{1/2} ⊗ 1_σ): ``S (N ns, ns, ngk)`` -> ``(U (ns ngk, N ns), s)``."""
+    Sm = S.reshape(S.shape[0], -1).T                                   # (ns ngk, N ns)
+    n = chalf.shape[0]
+    A = jnp.einsum("gvs,vw->gws", (w[:, None] * Sm).reshape(-1, n, ns), chalf).reshape(Sm.shape)
+    U, s, _ = jnp.linalg.svd(A, full_matrices=False)
+    return U, s
+
+
+@functools.partial(jax.jit, static_argnames=("ns", "r"))
+def _truncated_basis(S, U, w, *, ns, r):
+    """Orthonormal basis of span W^{-1} U_r and the coefficients of the W-weighted rank-r
+    approximant S_r = W^{-1} U_r U_r^H W S in it: ``(B (r, ns, ngk), R (r, N ns))``."""
+    Sm = S.reshape(S.shape[0], -1).T
+    Ur = U[:, :r]
+    B, T = jnp.linalg.qr(Ur / w[:, None])
+    R = T @ (jnp.conj(Ur).T @ (w[:, None] * Sm))
+    return B.T.reshape(r, ns, -1), R
+
+
+def source_basis(xi, psi_L, *, ns, weight, chalf=None, rank_cap=None, rtol=1e-12):
+    """The propagated basis of every k''s sources (``oracle/SCREENING_SCALING.md`` §4 (d)).
+
+    The sources S_{k'} = Q (ξ̃_{k'ν} e_σ) are represented by the W-weighted rank-r
+    approximant S_r = W^{-1} U_r U_r^H W S, U_r the top-r left singular vectors of
+    W S (C^{1/2} ⊗ 1_σ): W = ``weight`` (T_G + Δ)^{-1/2} diagonal on the sphere, C^{1/2}
+    the fit's point Gram factor (``isdf.xi_fit``: sources weighted by how strongly the
+    products load on them).  r = min(``rank_cap``, #(s > rtol s_max)); without a cap
+    S_r = S (the range compression), with the oversampled points of the fit the cap
+    L ns keeps the H-applications at L per k' (§4 (d): the ceiling within one step).
+
+    Parameters
+    ----------
+    xi : (nk, N, ngk) — the fit's ξ̃ (unitary sphere convention).
+    psi_L : (nk, n_L, ns, ngk) — the retained orbitals (Q = 1 − Ψ_L Ψ_L†).
+    weight : (nk, ngk) float > 0 — W on each sphere (pad slots: any positive value).
+    chalf : (nk, N, N) or None — C^{1/2} factor (None: identity).
+    rank_cap : int or None — at most this many basis vectors per k'.
+
+    Returns ``B (nk, r_max, ns, ngk)`` (orthonormal rows, zero pad rows), ``R (nk, r_max,
+    N ns)`` (S_r = B^T R per k'), ``ranks (nk,)``.
+    """
+    nk, nxi = int(xi.shape[0]), int(xi.shape[1])
+    eye = jnp.eye(nxi, dtype=jnp.complex128)
+    Bs, Rs, ranks = [], [], []
+    for kp in range(nk):
+        S = _q_sources(xi[kp], psi_L[kp], ns=ns)
+        w = jnp.tile(jnp.asarray(weight[kp], jnp.float64), ns)             # (ns ngk,)
+        U, s = _weighted_svd(S, w, eye if chalf is None else chalf[kp], ns=ns)
+        s_h = np.asarray(s)
+        r = int(np.sum(s_h > rtol * s_h[0]))
+        if rank_cap is not None:
+            r = min(r, int(rank_cap))
+        B, R = _truncated_basis(S, U, w, ns=ns, r=r)
+        Bs.append(B)
+        Rs.append(R)
+        ranks.append(r)
+    rmax = max(ranks)
+    B = jnp.stack([jnp.pad(b, ((0, rmax - b.shape[0]), (0, 0), (0, 0))) for b in Bs])
+    R = jnp.stack([jnp.pad(x, ((0, rmax - x.shape[0]), (0, 0))) for x in Rs])
+    return B, R, np.asarray(ranks)
+
+
+def field_star(sym, tables, grid):
+    """Every full-zone q of a wedge as an image of its wedge row, for box functions.
+
+    ``tables`` : the wedge tables of ``gw.v_q_g_flat.q_wedge`` (``irr_idx``, ``sym_idx``
+    (augmented operation rows: antiunitary ones at ``>= n_sym_spatial``), ``q_irr_frac``).
+    A Bloch function of wedge row p transforms under the row's operation {S|τ} as
+    ψ_{Sq}(r) = ψ_q(S^{-1}(r − τ)) (conjugated on antiunitary rows), so its cell part at the
+    image is the parent's cell part pulled back on the box, up to a constant phase, at the
+    EXACT momentum m = S q_p (``SymMaps.operation_rows``' reciprocal action; the fit
+    carries the umklapp of m against the k list).  Returns ``dict(parent (n_q,), m (n_q, 3),
+    perm (n_q, N_r) int32 (``SymMaps.fft_grid_pullback``: c_q(r) = c_p(r[perm])), conj (n_q,))``,
+    the ``star`` argument of ``isdf.xi_fit.fit_xi``.  :func:`check_field_star` gates it.
+    """
+    rows = np.asarray(tables["sym_idx"], np.int32)
+    idx = np.asarray(tables["irr_idx"], np.int64)
+    qp = np.asarray(tables["q_irr_frac"], np.float64)
+    S_k, _, trs = sym.operation_rows(rows)
+    m = np.einsum("fij,fj->fi", np.asarray(S_k, np.float64), qp[idx])
+    perm = np.asarray(sym.fft_grid_pullback(rows, tuple(int(n) for n in grid)), np.int32)
+    return dict(parent=idx, m=m, perm=perm, conj=np.asarray(trs, bool), q_parent=qp)
+
+
+def check_field_star(star, kvecs, u_cells, grid, *, n_pairs=48, tol=1e-8, seed=7):
+    """GATE xi_star_convention: the star's gathers transport the occupied projector.
+
+    For every image q_f of parent q_p (both are k-points of ``kvecs``, the context's
+    full list), D_{q_f}(r, r') = e^{iG₀·(r − r')} D_{q_p}(r[perm], r'[perm]) (conjugated on
+    antiunitary rows), D_k(r, r') = Σ_v u_vk(r) conj u_vk(r') the spin-summed occupied
+    projector (gauge, degeneracy and spinor-rotation invariant), G₀ = m − q_f.  The same
+    gathers then transport the fields, which are scalar Bloch functions.  ``u_cells``
+    ``(nk, N_r, n_o)``.  Returns the largest relative miss; refuses above ``tol``.
+    """
+    kv = np.asarray(kvecs, np.float64)
+    rng = np.random.default_rng(seed)
+    n_r = int(np.prod(grid))
+    a, b = rng.integers(0, n_r, n_pairs), rng.integers(0, n_r, n_pairs)
+    x = np.stack(np.unravel_index(np.arange(n_r), tuple(grid)), -1) / np.asarray(grid, float)
+
+    def k_index(v):
+        d = kv - np.asarray(v)[None]
+        hit = np.flatnonzero(np.all(np.abs(d - np.rint(d)) < 1e-8, axis=1))
+        if hit.size != 1:
+            raise ValueError("GATE xi_star_convention: a star momentum is not on the k list")
+        return int(hit[0])
+
+    worst = 0.0
+    for f in range(len(star["parent"])):
+        kf = k_index(star["m"][f])
+        G0 = np.rint(np.asarray(star["m"][f]) - kv[kf])
+        p = int(star["parent"][f])
+        q_p = np.asarray(star["q_parent"][p], np.float64)
+        kp = k_index(q_p)
+        G_p = np.rint(q_p - kv[kp])                      # the parent's cells ride q_p, not kv[kp]
+        u_f = np.asarray(u_cells[kf])
+        u_p = np.asarray(u_cells[kp])
+        D_f = np.einsum("io,io->i", u_f[a], np.conj(u_f[b]))
+        pa, pb = np.asarray(star["perm"][f])[a], np.asarray(star["perm"][f])[b]
+        D_p = np.einsum("io,io->i", u_p[pa], np.conj(u_p[pb])) * np.exp(
+            -2j * np.pi * (x[pa] - x[pb]) @ G_p)                 # D at the momentum q_p
+        if star["conj"][f]:
+            D_p = np.conj(D_p)
+        pred = np.exp(2j * np.pi * (x[a] - x[b]) @ G0) * D_p
+        worst = max(worst, float(np.abs(D_f - pred).max() / max(np.abs(D_f).max(), 1e-300)))
+    if worst > tol:
+        raise ValueError(
+            f"GATE xi_star_convention: the star's pull-back gathers miss the occupied "
+            f"projector by {worst:.2e} (want <= {tol:g}); the field images would not be the "
+            "symmetry images of the wedge fields (operation / pull-back convention)")
+    return worst
