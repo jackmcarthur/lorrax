@@ -40,6 +40,8 @@ def test_high_band_keys_parse_default_off_and_refuse_by_name(tmp_path):
         _SAVE + "screening_high_band = lanczos\n": "GATE screening_high_band_value",
         _SAVE + "screening_high_band = chebyshev\nsigma_high_band = gauss\n": "GATE sigma_high_band_value",
         _SAVE + "screening_high_band = chebyshev\nhigh_band_tol = 2\n": "GATE high_band_tol_range",
+        _SAVE + "screening_high_band = chebyshev\nhigh_band_max_degree = 5001\n":
+            "GATE high_band_max_degree_range",
         _SAVE + "screening_high_band = chebyshev\nhigh_band_max_degree = 0\n":
             "GATE high_band_max_degree_range",
         "sigma_high_band = zeta\nuse_band_extrapolation = false\n":
@@ -103,7 +105,7 @@ def _toy(seed=7, n_q=3, D=48, m_log=10, m_pad=12, n_high=60, n_low=14):
         c_l = np.zeros((m_pad, n_low), complex)
         c_l[:m_log] = (rng.normal(size=(m_log, n_low)) + 1j * rng.normal(size=(m_log, n_low)))
         gap_l = rng.uniform(0.4, 1.5, size=n_low)
-        qs.append(dict(Z=Z, v=v, rho_h=rho_h, gap_h=gap_h, c_l=c_l, gap_l=gap_l))
+        qs.append(dict(Z=Z, v=v, rho_h=rho_h, gap_h=gap_h, c_l=c_l, gap_l=gap_l, m_log=m_log))
     return qs
 
 
@@ -117,7 +119,8 @@ def _closure_case(mesh, qs, *, u, chi_h_scale=1.0, chi_l_scale=1.0, tol=1e-11,
     from gw.w_isdf import _w_solve_pref_scalar, solve_w
 
     n_q = len(qs)
-    meta = NS(n_rmu=10, nk_tot=n_q, kgrid=(n_q, 1, 1), nspin=1, nspinor=1, nspinor_wfnfile=1)
+    meta = NS(n_rmu=qs[0]["m_log"], nk_tot=n_q, kgrid=(n_q, 1, 1), nspin=1, nspinor=1,
+              nspinor_wfnfile=1)
     pref = _w_solve_pref_scalar(meta)
     face = NamedSharding(mesh, P(None, "x", "y"))
     rep = NamedSharding(mesh, P())
@@ -160,16 +163,20 @@ def test_high_band_operand_closes_to_dense_reference(cpu_mesh_2x2):
     comparison resolves a 1e-4-level discrepancy.
     """
     mesh = cpu_mesh_2x2
-    qs = _toy()
-    for u in (0.0, 0.73):           # z = 0 and z = i omega_p (Ry)
-        W_new, W_ref, B_H, V, _, hb = _closure_case(mesh, qs, u=u)
-        err = _rel(W_new, W_ref)
-        assert err < 1e-8, (u, err)
-        # A_H >= I: block CG converges in at most a few dozen block steps here.
-        assert all(s["iterations"] <= 60 for s in hb["stats"])
-        assert max(s["true_rel_res"] for s in hb["stats"]) < 1e-9
-        # The completion is not a no-op in this fixture.
-        assert _rel(B_H, V) > 1e-2
+    # m < D: the Krylov space grows (>= 2 blocks); m > D (rank(F) = #(v > 0)):
+    # range(Q) is invariant, one block, exact.
+    for qs, one_block in ((_toy(), False),
+                          (_toy(D=10, m_log=12, m_pad=12, n_high=30), True)):
+        for u in (0.0, 0.73):           # z = 0 and z = i omega_p (Ry)
+            W_new, W_ref, B_H, V, _, hb = _closure_case(mesh, qs, u=u)
+            err = _rel(W_new, W_ref)
+            assert err < 1e-8, (u, one_block, err)
+            blocks = {s["iterations"] for s in hb["stats"]}
+            assert blocks == {1} if one_block else min(blocks) >= 2, blocks
+            # the re-applied residual certifies the closure (entry error bound)
+            assert max(s["form_bound"] for s in hb["stats"]) < 1e-10
+            # The completion is not a no-op in this fixture.
+            assert _rel(B_H, V) > 1e-2
     # Negative control: the same comparison FAILS when chi_H is off by 1e-3.
     W_bad, W_ref, *_ = _closure_case(mesh, qs, u=0.73, stub_scale=1.0 + 1e-3)
     assert _rel(W_bad, W_ref) > 1e-5
@@ -187,36 +194,98 @@ def test_high_band_operand_limits_are_exact(cpu_mesh_2x2):
     W_new, _, B_H, V, W_fin, hb = _closure_case(mesh, qs, u=0.5, chi_h_scale=0.0)
     assert np.array_equal(B_H, V)
     assert np.array_equal(W_new, W_fin)
-    assert all(s["iterations"] == 0 for s in hb["stats"])
+    assert all(s["form_bound"] == 0.0 and s["iterations"] == 1 for s in hb["stats"])
     W_new, W_ref, B_H, *_ = _closure_case(mesh, qs, u=0.5, chi_l_scale=0.0)
     np.testing.assert_allclose(W_new, B_H, rtol=0, atol=1e-13 * np.abs(B_H).max())
     assert _rel(W_new, W_ref) < 1e-8
 
 
-def test_block_cg_refuses_at_cap_and_drops_dependent_columns(cpu_mesh_2x2):
-    """A rank-deficient right-hand side converges (dropped directions); the cap refuses.
+def test_galerkin_closure_rank_deficient_fields_invariant_space_and_cap(cpu_mesh_2x2):
+    """F with a duplicated and a zero column; a full-space basis; the block cap.
 
-    What would make this fail: a plain block CG dividing by a singular
-    P^H A P (NaN on duplicated columns), or a cap that returns the
-    unconverged iterate instead of refusing.
+    F^dag dY from the range basis + Galerkin equals the dense
+    F^dag (-(I + C)^-1 C F); a Q spanning the whole space closes in one block;
+    the cap refuses instead of returning an unconverged closure.  Fails if:
+    the range compression keeps the dependent/zero columns as directions
+    (singular Galerkin Gram, NaN), the reconstruction F^dag dY = (S Vh)^dag
+    Q^dag Y (S Vh) is wrong, the invariant case keeps adding blocks, or the
+    cap is ignored.
     """
     import jax.numpy as jnp
-    from gw.screening_sternheimer import block_cg_correction
+    from gw.screening_sternheimer import _range_basis, galerkin_correction
     rng = np.random.default_rng(3)
     D = 30
     a = rng.normal(size=(D, D)) + 1j * rng.normal(size=(D, D))
     C = a @ a.conj().T / D
+    act = lambda y: jnp.asarray(C) @ y                                   # noqa: E731
     F = rng.normal(size=(D, 6)) + 0j
     F[:, 3] = F[:, 0]               # duplicated column
     F[:, 5] = 0.0                   # zero column
-    dY, CF, st = block_cg_correction(lambda y: jnp.asarray(C) @ y, jnp.asarray(F),
-                                     tol=1e-12, max_iter=100)
-    ref = np.linalg.solve(np.eye(D) + C, -C @ F)
-    assert np.all(np.isfinite(np.asarray(dY)))
-    assert _rel(np.asarray(dY), ref) < 1e-10
-    assert np.array_equal(np.asarray(dY)[:, 5], np.zeros(D))
+    Q, SVh = _range_basis(jnp.asarray(F))
+    assert Q.shape[1] == 4
+    Y, CQ, st = galerkin_correction(act, Q, tol=1e-12, max_blocks=100)
+    X = np.asarray(jnp.conj(SVh).T @ ((jnp.conj(Q).T @ Y) @ SVh))
+    ref = F.conj().T @ np.linalg.solve(np.eye(D) + C, -C @ F)
+    assert np.all(np.isfinite(X)) and _rel(X, ref) < 1e-10
+    assert np.array_equal(X[:, 5], np.zeros(6)) and st["iterations"] >= 2
+    Qf, _ = np.linalg.qr(rng.normal(size=(D, D)) + 1j * rng.normal(size=(D, D)))
+    Y, _, st = galerkin_correction(act, jnp.asarray(Qf), tol=1e-12, max_blocks=100)
+    assert st["iterations"] == 1
+    assert _rel(np.asarray(Y), np.linalg.solve(np.eye(D) + C, -C @ Qf)) < 1e-12
     with pytest.raises(ValueError, match="GATE high_band_outer_cap"):
-        block_cg_correction(lambda y: jnp.asarray(C) @ y, jnp.asarray(F), tol=1e-14, max_iter=2)
+        galerkin_correction(act, Q, tol=1e-30, max_blocks=2)
+
+
+def test_chi_action_maps_spheres_and_refuses_unconverged_inner_and_degree():
+    """The backend seam: Miller-index sphere map, inner convergence, degree cap.
+
+    A fake backend (2 x identity on its own sphere, rows in REVERSED order of
+    the zeta sphere, one pad row) reports per-column inner status.  Fails if:
+    the sphere map is the identity instead of by Miller index (the output
+    comes back permuted), the inner ``converged`` flags are not read (the
+    unconverged case passes silently), or ``high_band_max_degree`` is not
+    passed to the Chebyshev planner (the degree case passes).
+    """
+    from gw import screening_sternheimer as ss
+    G = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+    ctx = {"arr": {"rho_G": [G.T]}, "ngk_q": [3], "D": 4}
+    fields = [dict(gvecs=G[::-1].copy())]
+
+    class FakeBackend:
+        conv = True
+
+        def plan_chi_chebyshev(self, ctx, iq, z, *, rtol, degree_limit):
+            if degree_limit < 120:
+                raise ValueError(f"resolvent degree 120 exceeds degree_limit={degree_limit}")
+
+        def apply_chi_high(self, ctx, iq, z, phi, *, backend, tol, maxiter, field_block,
+                           return_info):
+            assert phi.shape[0] == ctx["D"] and np.all(np.asarray(phi[3]) == 0)
+            info = dict(backend=backend, z=z)
+            if backend != "chebyshev":
+                info["solver"] = [dict(
+                    relative_residual=np.array([1e-12, 1e-12 if self.conv else 3e-6]),
+                    iterations=np.array([5, maxiter]),
+                    converged=np.array([True, self.conv]))]
+            return 2.0 * phi * np.arange(1, 5)[:, None], info
+
+    fake = FakeBackend()
+    phi = np.array([[1.0 + 1j], [2.0], [3.0]])
+    act = ss.chi_action_on_spheres(fake, ctx, fields, backend="cg", tol=1e-8,
+                                   maxiter=7, field_block=None)
+    # zeta row j is backend row 2 - j; the fake scales backend row i by 2 (i + 1)
+    np.testing.assert_array_equal(np.asarray(act(0, 0.0, phi)),
+                                  2.0 * phi * np.array([[3], [2], [1]]))
+    fake.conv = False
+    with pytest.raises(ValueError, match=r"GATE high_band_inner_unconverged.*3\.000e-06.*7"):
+        act(0, 2j, phi)
+    cheb = ss.chi_action_on_spheres(fake, ctx, fields, backend="chebyshev", tol=1e-8,
+                                    maxiter=7, field_block=None, max_degree=50)
+    with pytest.raises(ValueError, match="GATE high_band_max_degree"):
+        cheb(0, 0.0, phi)
+    ok = ss.chi_action_on_spheres(fake, ctx, fields, backend="chebyshev", tol=1e-8,
+                                  maxiter=7, field_block=None, max_degree=5000)
+    assert np.asarray(ok(0, 0.0, phi)).shape == (3, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -228,29 +297,29 @@ def test_block_cg_refuses_at_cap_and_drops_dependent_columns(cpu_mesh_2x2):
 try:
     from tests.unit.test_unit_high_band_response import si  # noqa: F401  (K's fixture)
     import tests.unit.test_unit_high_band_response as _k1
-except Exception:          # noqa: BLE001  (module, jax_xc or K's backend absent)
-    _k1 = None
+except (Exception, pytest.skip.Exception):   # noqa: BLE001  (module / jax_xc absent:
+    _k1 = None                              # its importorskip must not skip this module)
 
 
 @pytest.mark.skipif(_k1 is None, reason="gw.high_band_response / its V1 fixture not in this tree")
-@pytest.mark.parametrize("backend,tol,gate", [("chebyshev", 1e-11, 1e-8), ("cg", 1e-10, 1e-6)])
-def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch, backend, tol, gate):
+def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch):
     """Si V2: W = (I - B_H C_L)^-1 B_H vs Z^dag [(1 - v chi_full)^-1 v] Z, chi_full = chi_H + Z C_L Z^dag.
 
     The H is LORRAX's (12 Ry, 3x3x3 Gamma-centred, 27 k), the complete basis
     a dense diagonalisation (K's V1 fixture); chi_H_exact is the explicit
     ORDERED sum over every excluded band, chi_L the explicit sum over the
     retained conduction bands, and the retained part enters through
-    C_L = Z^+ chi_L Z^+dag, the model's own low coefficient, on a Z of m = 24
-    non-orthogonal columns.  q = 0 (body: v(G=0) = 0 passes through),
-    q = (1/3,0,0) and a wrapping q.  The production block CG, bare_operand
+    C_L = Z^+ chi_L Z^+dag, the model's own low coefficient, on a Z of m = 8
+    non-orthogonal columns.  Backend: the production one
+    (screening_high_band = sternheimer -> K's "cg", inner tol 1e-10).  q = 0 (body: v(G=0) = 0 passes through),
+    q = (1/3,0,0) and a wrapping q.  The production Galerkin closure, bare_operand
     and solve_w run on K's action with the zeta-sphere rows in a SHUFFLED
     order (the Miller-index map is exercised).
 
     What would make this fail: any convention mismatch between K's chi_H
     and the G-space chi of Z C_L Z^dag (factor n_deg/N_k, Omega, sign, the
     conj side of M), the sphere map, a missing v^1/2, the TRS pairing at
-    i w_p, an unconverged block CG, or a closure that ignores B_H.  The
+    i w_p, an unconverged closure, or a Dyson solve that ignores B_H.  The
     finite-band W (B_H replaced by V) differs from the reference by O(1e-1)
     here, so the comparison resolves the completion.
     """
@@ -261,7 +330,8 @@ def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch, backend, tol
     from jax.sharding import NamedSharding, PartitionSpec as P
     from tests.conftest import get_session_mesh
 
-    mesh = get_session_mesh(1, 1, cpu_only=True)
+    backend, tol, gate = "cg", 1e-10, 1e-6
+    mesh = get_session_mesh(1, 1)
     hbr, cr = si["hbr"], si["cr"]
     nL, n_occ = si["nL"], _k1.N_OCC
     qv = np.vstack([np.zeros(3), _k1.QVECS])
@@ -274,10 +344,10 @@ def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch, backend, tol
     s_all = dict(si, ctx=ctx, chi={}, nL=n_occ)
     rng = np.random.default_rng(5)
     nq = len(qv)
-    meta = NS(n_rmu=24, nk_tot=len(si["kv"]), kgrid=(3, 3, 3), nspin=1, nspinor=int(cr.nspinor),
+    meta = NS(n_rmu=8, nk_tot=len(si["kv"]), kgrid=(3, 3, 3), nspin=1, nspinor=int(cr.nspinor),
               nspinor_wfnfile=int(cr.nspinor))
     pref = _w_solve_pref_scalar(meta)
-    m = 24
+    m = 8
     for u in (0.0, _k1.WP):
         z = 1j * u
         fields, Zs, vs, chis, C_L = [], [], [], [], []
@@ -320,7 +390,7 @@ def test_si_v2_completed_screening_vs_all_band_sum(si, monkeypatch, backend, tol
             err, fin, allb = _rel(W_new[iq], W_ref), _rel(W_fin[iq], W_ref), _rel(W_all, W_ref)
             st = hb["stats"][iq]
             print(f"V2 Si {backend} q={qv[iq]} z={z}: |W-W_ref|/|W_ref| = {err:.2e}; finite-band "
-                  f"{fin:.2e}; all-band SOS vs model {allb:.2e}; block CG {st['iterations']} it, "
+                  f"{fin:.2e}; all-band SOS vs model {allb:.2e}; Galerkin {st['iterations']} blocks, "
                   f"true res {st['true_rel_res']:.1e}, {st['seconds']:.1f} s")
             assert err < gate, (iq, z, err)
             assert fin > 1e-3

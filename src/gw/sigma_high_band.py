@@ -1080,9 +1080,22 @@ def _t3_consume(carry, ell, mu):
     return A, chi, Wall, coef, e_kt, e_r, ns
 
 
+@jax.jit
+def _t3_contract_stored(G, chi, Wall, e_kt, e_r):
+    """``A (n_tau, n_e, n_a)`` from stored G^l (``(n_tau, nk, X, X)``, the mesh route):
+    A_l(e, a) = χ_{e,a}† (G^l_{k'_e} ∘ W̃^l_{r_e}) χ_{e,a}."""
+    nsp = G.shape[-1] // Wall.shape[-1]
+
+    def one(e):
+        W = jnp.repeat(jnp.repeat(Wall[e_r[e]], nsp, axis=-2), nsp, axis=-1)
+        return jnp.einsum("ax,lxy,ay->la", jnp.conj(chi[e]), G[:, e_kt[e]] * W, chi[e])
+
+    return jnp.moveaxis(lax.map(one, jnp.arange(chi.shape[0])), 0, 1)
+
+
 def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy,
                        xi_ratio=3.0, print_fn=print, e_margin_ry=0.05, rcond=1e-12,
-                       vector_batch=16, seed=0, rel_tol=1e-10):
+                       vector_batch=16, seed=0, rel_tol=1e-10, green="auto"):
     """T3 Σ^H (§7) for every Σ-window state at every k: returns the elementwise-kind tail.
 
     Points: QRCP of a sketch of the products e^{iG₀·r} ĝ*_j(r) û_{aσ}(r) over every
@@ -1166,11 +1179,21 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     chi = jnp.stack(chi)
     e_kt = jnp.asarray([ent[2] for ent in entries], jnp.int32)
     e_r = jnp.asarray([ent[0] for ent in entries], jnp.int32)
-    A0 = jnp.zeros((len(tau), len(entries), n_a), jnp.complex128)
-    carry = hbr.chebyshev_moments_high(
-        ctx, S, n_moments=p1, gram=True, consume=_t3_consume,
-        init=(A0, chi, Wall, coef, e_kt, e_r, jnp.zeros(ns)))
-    A_e = np.asarray(carry[0])                                               # (n_tau, n_e, n_a)
+    multi = mesh_xy is not None and int(getattr(mesh_xy, "devices", np.zeros(1)).size) > 1
+    route = ("stored" if multi else "stream") if green == "auto" else str(green)
+    if route == "stored":
+        G = hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True,
+                                       mesh=mesh_xy if multi else None)  # (n_tau, nk, X, X)
+        A_e = np.asarray(_t3_contract_stored(jnp.asarray(G), chi, Wall, e_kt, e_r))
+        del G
+    elif route == "stream":
+        A0 = jnp.zeros((len(tau), len(entries), n_a), jnp.complex128)
+        carry = hbr.chebyshev_moments_high(
+            ctx, S, n_moments=p1, gram=True, consume=_t3_consume,
+            init=(A0, chi, Wall, coef, e_kt, e_r, jnp.zeros(ns)))
+        A_e = np.asarray(carry[0])                                           # (n_tau, n_e, n_a)
+    else:
+        raise ValueError(f"sigma_high_band_t3: green must be auto | stream | stored, got {green!r}")
     n_apply = (p1 // 2) * nk * X
     # (X7) assembly
     n_out = int(star_of.max()) + 1
@@ -1180,7 +1203,7 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
         Ae = multiplet_mean(np.moveaxis(A_e[:, e, :], 0, -1)[None], e_qp[k][None])[0]
         A[int(star_of[k])] += float(rows[ir]["m"]) / float(star_size[star_of[k]]) * Ae
     wall = time.perf_counter() - st["t0"]
-    print_fn(f"  sigma_high_band (T3): N_xi {n_xi} ({xi_ratio:g} N_mu), {len(tau)} Laplace nodes, "
+    print_fn(f"  sigma_high_band (T3, {route} G): N_xi {n_xi} ({xi_ratio:g} N_mu), {len(tau)} Laplace nodes, "
              f"degree {p1 - 1}, {n_apply} H-applications, points {t_pts:.1f} s, xi {t_xi:.1f} s, "
              f"total {wall:.1f} s")
     return dict(kind="t3", A=A, tau=tau, alpha=alpha, e_ref=e_ref, nk=nk, star_of=star_of,

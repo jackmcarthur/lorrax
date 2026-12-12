@@ -792,7 +792,8 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     (Q-projected, same consume/init contract).  Reference: the explicit band sum
     of the mode model with Coulomb-fit coefficients.  With N_ξ above the
     products' rank (280 per k') T3 is exact; at N_ξ = 3 N_mu it is an
-    approximation whose size is printed.  What would make it fail: a wrong χ
+    approximation whose size is printed.  Both G routes (streamed moments, stored
+    G^l for the mesh) are checked.  What would make it fail: a wrong χ
     phase (e^{i(k−k')·r}), the spin/ν order of the sources vs χ, the node rows
     misread inside the consumer, or the star/multiplet assembly.
     """
@@ -803,7 +804,7 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     import jax.numpy as jnp
     from gw import sigma_high_band as X
     from gw import complement_green as CG
-    from solvers.high_band_resolvent import chebyshev_moments
+    from solvers.high_band_resolvent import chebyshev_moments, chebyshev_moment_sum
     from common.units import RYD_TO_EV
     run = epm.build()
     rng = np.random.default_rng(4)
@@ -837,10 +838,14 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     e_qp = np.stack([run.E[k][bands] for k in range(nk)])
     Hj, ULj = jnp.asarray(Hp), jnp.asarray(ULp)
 
-    def moments_high(ctx, S, *, n_moments, gram, consume, init):
+    def moments_high(ctx, S, *, n_moments=None, gram, consume=None, init=None, coef=None,
+                     mesh=None):
         S = jnp.asarray(S)
         S = S - jnp.einsum("kgl,kxsl->kxsg", ULj, jnp.einsum("kgl,kxsg->kxsl", ULj.conj(), S))
         apply_H = lambda V: jnp.einsum("kgh,kxsh->kxsg", Hj, V)
+        if coef is not None:
+            return chebyshev_moment_sum(apply_H, S, a_k, b_k, jnp.asarray(coef), gram=gram,
+                                        vec_ndim=2)
         return chebyshev_moments(apply_H, S, a_k, b_k, n_moments, gram=gram, vec_ndim=2,
                                  consume=consume, init=init)
 
@@ -870,11 +875,11 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     ref = X.multiplet_mean(ref[:, :, None], e_qp)[:, :, 0]
     efermi = 0.0
     errs = {}
-    for ratio in (3.0, 9.0):
+    for ratio, green in ((3.0, "stream"), (9.0, "stream"), (9.0, "stored")):
         tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta, wfn=None,
                                     sym=None, band_slices=None, mesh_xy=None, xi_ratio=ratio,
-                                    print_fn=lambda *a: None, rel_tol=1e-11)
+                                    print_fn=lambda *a: None, rel_tol=1e-11, green=green)
         val, der = X.t3_on_shell(tail, efermi, eta=eta).on_shell(e_qp - efermi)
-        errs[ratio] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
+        errs[(ratio, green)] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
     print(f"T3 in-run route rel err: {errs}  (max |Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV:.3f} eV)")
-    assert errs[9.0] < 1e-6
+    assert errs[(9.0, "stream")] < 1e-6 and errs[(9.0, "stored")] < 1e-6
