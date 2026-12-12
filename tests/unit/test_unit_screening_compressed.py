@@ -172,3 +172,35 @@ def test_kgrid_convolution_fit_equals_the_per_pair_fit(si):
         S_old = sc._sources_q_svd(xg, ctx["arr"]["psi_L"][kp], ns=int(ctx["ns"]))
         worst = max(worst, _rel(S_new[kp], S_old))
     assert worst < 1e-10, worst
+
+
+def test_l1_mesh_layout_matches_one_device(si):
+    """Layout L1 (k' rows over the devices): every stage of the compressed closure on a
+    3-device mesh (27 k' rows, 30^3 box points, 24 points: all multiples of 3) equals the
+    one-device run — points (psum-scattered sketch + column-distributed pivoted QR), the
+    fit Grams (all-to-all around the k-grid FFT), the vector Chebyshev pass, kappa and the
+    back-projection (all-to-all, partial forms summed once).  N_xi 24 < product rank, so
+    the pass-2 sources and the vector pass run.  What would make it fail: a missing
+    reduction of the partial sketch / forms / back-projection (factor ~3), the all-to-all
+    split and concat axes swapped, a point or row block read at another device's offset."""
+    import jax
+    from jax.sharding import Mesh
+    import gw.screening_compressed as sc
+    devs = jax.devices()
+    if len(devs) < 3:
+        pytest.skip("needs 3 devices (tests/conftest.py emulates 4 CPU devices)")
+    mesh = Mesh(np.array(devs[:3]).reshape(3, 1), ("x", "y"))
+    ctx = si["ctx"]
+    fields = _fields(si)
+    ref, st1 = sc.compressed_closure(ctx, fields, FREQS, n_xi=24, kernel_rtol=1e-10, block=9)
+    got, st3 = sc.compressed_closure(ctx, fields, FREQS, n_xi=24, kernel_rtol=1e-10, block=9,
+                                     mesh=mesh)
+    assert st3["devices"] == 3 and st3["block2_dims"] == st1["block2_dims"]
+    err = {}
+    for iu, u in enumerate(FREQS):
+        for iq in range(len(fields)):
+            err[("BH", iu, iq)] = _rel(got[float(u)][iq], ref[float(u)][iq])
+            err[("K11", iu, iq)] = _rel(st3["forms_j1"][iu][iq], st1["forms_j1"][iu][iq])
+            err[("KQ", iu, iq)] = _rel(st3["KQ"][iu][iq], st1["KQ"][iu][iq])
+    print("L1 mesh vs one device: " + ", ".join(f"{k}: {v:.1e}" for k, v in sorted(err.items())))
+    assert max(err.values()) < 1e-12, err
