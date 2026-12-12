@@ -1210,6 +1210,34 @@ def _t3_chi_body(ubox_t, pts, ph_e, *, ns, axes):
     return jnp.swapaxes(u, 3, 4).reshape(nrows, nloc, u.shape[2], -1)
 
 
+def _slice_rows_body(x, *, j0, j1, axis, axes):
+    return lax.slice_in_dim(x, j0, j1, axis=axis)
+
+
+def _t3_row_chunk(x, mesh, j0, j1, code):
+    """Local k' rows ``j0:j1`` of every device of a k'-sharded array (axis 0 ``K`` or 1 ``C1``):
+    a sub-array whose row ``d (j1 - j0) + i`` is global row ``d nloc + j0 + i`` (no transfer)."""
+    from . import screening_compressed as scm
+    return scm._rows_fn(_slice_rows_body, mesh, (code,), code, j0=int(j0), j1=int(j1),
+                        axis=0 if code == "K" else 1)(x)
+
+
+def _t3_row_chunk_context(ctx, mesh, j0, j1):
+    """K's high-band context restricted to the local k' rows ``j0:j1`` of every device (the
+    distributed-context form :func:`_t3_row_chunk` indexes); executables shared with ``ctx``."""
+    from . import high_band_response as hbr
+    nkp, rows, rep = hbr._mesh_operands(ctx, mesh)
+    nd = int(mesh.devices.size)
+    arr = {k: _t3_row_chunk(v, mesh, j0, j1, "K") for k, v in rows.items()}
+    arr.update(V_scf=rep["V_scf"], vnl_E=rep["vnl_E"])
+    sub = dict(arr=arr, nk=nd * (j1 - j0), nk_pad=nd * (j1 - j0), sharded=True, mesh=mesh,
+               ns=ctx["ns"], ngkmax=ctx["ngkmax"], grid=ctx["grid"], sphere_tx=ctx["sphere_tx"],
+               vector_batch=ctx.get("vector_batch"))
+    sub["_mom_exec"] = ctx.setdefault("_mom_exec", {})
+    sub["_mom_plans"] = ctx.setdefault("_mom_plans", {})
+    return sub
+
+
 def _t3_contract_body(G, chi, Wall, *, axes):
     """``A (n_tau, nrows, nloc, n_a)`` of the local k' entries from stored G^l
     (``(n_tau, nloc, X, X)``): A_l(e, a) = χ_{e,a}† (G^l_{k'_e} ∘ W̃^l_{r_e}) χ_{e,a}."""
@@ -1358,13 +1386,29 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
                 e_r[sel]))
             del G
     elif route == "stored" and multi:
-        # L1: G^l (n_tau, nk, X, X) with its k' rows on their devices; each device contracts
-        # the entries targeting its own k' (no G^l element leaves its device)
-        G = hbr.chebyshev_moments_high(ctx, S, coef=np.asarray(coef), gram=True, mesh=mesh,
-                                       source_axes=())
-        A_t = scm._host(scm._rows_fn(_t3_contract_body, mesh, ("C1", "C1", "R"), "C2")(
-            G, chi_t, Wall))                                                 # (n_tau, nrows, nk, n_a)
-        del G
+        # L1: G^l (n_tau, k', X, X) with its k' rows on their devices; each device contracts
+        # the entries targeting its own k' (no G^l element leaves its device).  The local
+        # rows go in chunks of c per device (every device its j-th..(j+c)-th row at once):
+        # G^l per device n_tau c X^2 <= green_bytes, as the one-device chunked route.
+        nd = int(mesh.devices.size)
+        nloc = nk // nd
+        c = max(1, min(nloc, int(float(green_bytes) // (16.0 * len(tau) * X * X))))
+        contract = scm._rows_fn(_t3_contract_body, mesh, ("C1", "C1", "R"), "C2")
+        coef_g = put(np.asarray(coef), "C1")
+        A_t = np.zeros((len(tau), nrows, nk, n_a), np.complex128)
+        for j0 in range(0, nloc, c):
+            j1 = min(nloc, j0 + c)
+            sub = ctx if c == nloc else _t3_row_chunk_context(ctx, mesh, j0, j1)
+            one = c == nloc
+            G = hbr.chebyshev_moments_high(
+                sub, S if one else _t3_row_chunk(S, mesh, j0, j1, "K"),
+                coef=coef_g if one else _t3_row_chunk(coef_g, mesh, j0, j1, "C1"),
+                gram=True, mesh=mesh, source_axes=())
+            A_c = scm._host(contract(G, chi_t if one else _t3_row_chunk(chi_t, mesh, j0, j1, "C1"),
+                                     Wall))
+            del G
+            kt = (np.arange(nd)[:, None] * nloc + np.arange(j0, j1)[None, :]).ravel()
+            A_t[:, :, kt, :] = A_c                           # sub row d c + i = k' d nloc + j0 + i
         A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)
         for e, (ir, k, kt, g0) in enumerate(entries):
             A_e[:, e, :] = A_t[:, ir, kt, :]

@@ -880,19 +880,25 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch, mesh_2x2):
     efermi = 0.0
     errs = {}
     vals = {}
+    nloc = nk // 4
+    monkeypatch.setattr(X, "_t3_row_chunk_context", lambda ctx, mesh, j0, j1: {
+        "k_rows": (np.arange(4)[:, None] * nloc + np.arange(j0, j1)[None, :]).ravel(),
+        "nk": 4 * (j1 - j0)})                    # the stand-in moments read k_rows
     for ratio, green in ((3.0, "stream"), (9.0, "stream"), (9.0, "stored"), (9.0, "chunked"),
-                         (9.0, "L1 mesh")):
+                         (9.0, "L1 mesh"), (9.0, "L1 mesh chunked")):
+        mesh = green.startswith("L1")
         tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta, wfn=None,
                                     sym=None, band_slices=None,
-                                    mesh_xy=mesh_2x2 if green == "L1 mesh" else None,
+                                    mesh_xy=mesh_2x2 if mesh else None,
                                     xi_ratio=ratio, print_fn=lambda *a: None, rel_tol=1e-11,
-                                    green="auto" if green == "L1 mesh" else green,
-                                    green_bytes=3 * 16 * 324 * 324 * 12)   # 3 k' per chunk
+                                    green="auto" if mesh else green,
+                                    green_bytes=(16 * 324 * 324 * 12 if green.endswith("chunked")
+                                                 else 3 * 16 * 324 * 324 * 12))   # 1 / 3 k' per chunk
         val, der = X.t3_on_shell(tail, efermi, eta=eta).on_shell(e_qp - efermi)
         vals[(ratio, green)] = val
         errs[(ratio, green)] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
-    mesh_vs_one = float(np.max(np.abs(vals[(9.0, "L1 mesh")] - vals[(9.0, "stored")]))
-                        / np.max(np.abs(ref)))
+    mesh_vs_one = max(float(np.max(np.abs(vals[(9.0, g)] - vals[(9.0, "stored")])))
+                      for g in ("L1 mesh", "L1 mesh chunked")) / float(np.max(np.abs(ref)))
     print(f"T3 in-run route rel err: {errs}; L1 mesh vs one device {mesh_vs_one:.1e}  "
           f"(max |Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV:.3f} eV)")
     assert errs[(9.0, "stream")] < 1e-6 and errs[(9.0, "stored")] < 1e-6
