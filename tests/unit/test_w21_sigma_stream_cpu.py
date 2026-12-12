@@ -241,6 +241,94 @@ def test_b1_row_streamed_w_tau_parity_p4(monkeypatch, use_trs, multi_pass, real_
         np.testing.assert_allclose(got, want, rtol=1e-13, atol=1e-13)
 
 
+@pytest.mark.parametrize("use_trs", [True, False])
+@pytest.mark.parametrize("multi_pass", [True, False])
+def test_green_operand_adds_to_band_green_p4(monkeypatch, use_trs, multi_pass):
+    """``green_operand`` (the T3 Σ tail's precomputed parent Green): G = G_bands + G_H.
+
+    A real Laplace node t = -iτ.  The band set is split in two: the kernel run
+    with the first half in its band mask and the second half handed over as a
+    precomputed parent tile G_H = Σ_n ψ_n(μ) e^{-τ(E_n - E_ref)} conj(ψ_n(ν))
+    must equal the plain kernel over every band, to roundoff, with antiunitary
+    rows (the partner conj(G_H)) and with row passes (the tile cut per pass).
+    What would make it fail: G_H rows not cut to the pass's window, the partner
+    of G_H taken as G_H (not its conjugate), or G_H replacing the band Green
+    instead of adding to it — the last two are asserted to miss below.
+    """
+    import dataclasses
+    from ffi import fft as F
+    from gw import ppm_tau_kernel as K
+    from gw.subtile_stream import green_operand_program
+    import runtime.tiles as tiles
+
+    mesh = _mesh4()
+    fx = _make_sigma_fixture(mesh, kgrid=(3, 1, 1), mu=16, nb=8, nb_sig=4, ns=2,
+                             use_trs_wedge=use_trs, seed=2301 + int(use_trs))
+    rng = fx["rng"]
+    nq, mu, nb, ns, n_par = fx["n_q_irr"], fx["mu"], fx["nb"], fx["ns"], fx["n_par"]
+    tau, e_ref = 0.7, 0.4
+    B = rng.normal(size=(nq, mu, mu)) + 1j * rng.normal(size=(nq, mu, mu))
+    B = 0.5 * (B + B.conj().transpose(0, 2, 1))
+    Om = rng.uniform(0.3, 2.5, size=(nq, mu, mu))
+    Om = 0.5 * (Om + Om.transpose(0, 2, 1))
+    W_host = B * np.exp(-tau * Om)
+    w_sh = NamedSharding(mesh, P(None, "x", "y"))
+    rep_sh = NamedSharding(mesh, P())
+    W_t = jax.device_put(W_host, w_sh)
+    W_pt = jax.device_put(np.conj(W_host), w_sh) if use_trs else None
+    E = rng.uniform(0.1, 1.5, (n_par, nb))
+    half = np.zeros((n_par, nb), bool)
+    half[:, : nb // 2] = True
+    psi = np.asarray(fx["faces"][1])                               # (n_par, nb, ns, mu)
+    w = np.where(~half, np.exp(-tau * (E - e_ref)), 0.0)
+    G_H = np.einsum("pnsm,pn,pnto->pmsot", psi, w, psi.conj())     # (n_par, mu, s, mu, s')
+    gh_sh = NamedSharding(mesh, K.GREEN_OPERAND_SPEC)
+    E_A = jax.device_put(E, rep_sh)
+    t_node = jax.device_put(np.complex128(-1j * tau), rep_sh)
+    e_ref_d = jax.device_put(np.float64(e_ref), rep_sh)
+    load = dataclasses.replace(fx["q_wedge"], values=None, load=None,
+                               trs_rule="pair_transpose").with_load(mesh).load
+
+    monkeypatch.setattr(tiles, "TILE_BYTES", 4096 if multi_pass else (1 << 30))
+    monkeypatch.setattr(K, "_sigma_kij_kernel_cache", {})
+    prepared = green_operand_program(mesh, "axis")(*fx["faces"])
+    kw = dict(mesh_xy=mesh, kgrid=fx["kgrid"], brackets=None, layout="face",
+              face_shape=(n_par, nb, mu, ns), face_band_extent=fx["nb_sig"],
+              k_unfold_plan=fx["kplan"], q_wedge=fx["q_wedge"], sum_layout="axis")
+    with F.xla_reference():
+        plain = K._get_sigma_kij_kernel(**kw)
+        added = K._get_sigma_kij_kernel(**kw, green_operand=True)
+        assert (K.sigma_pass_price(added)["passes"] > 1) is multi_pass
+
+        def run_plain(mask):
+            return np.asarray(plain(*prepared, E_A, jax.device_put(mask, rep_sh), e_ref_d,
+                                    t_node, W_t + 0, None if W_pt is None else W_pt + 0, load,
+                                    fx["g_load"]))
+
+        def run_added(mask, gh):
+            return np.asarray(added(*prepared, E_A, jax.device_put(mask, rep_sh), e_ref_d,
+                                    t_node, W_t + 0, None if W_pt is None else W_pt + 0, load,
+                                    fx["g_load"], jax.device_put(gh, gh_sh)))
+        want = run_plain(np.ones((n_par, nb), bool))
+        got = run_added(half, G_H)
+        scale = np.max(np.abs(want))
+        assert scale > 1e-3
+        np.testing.assert_allclose(got, want, rtol=0, atol=1e-12 * scale)
+        # Falsification: G_H alone (no band half) misses; with antiunitary rows, a
+        # partner rule that reads G_H itself instead of conj(G_H) misses.
+        assert np.max(np.abs(run_added(np.zeros_like(half), G_H) - want)) > 1e-3 * scale
+        if use_trs:
+            from gw.greens_function_kernel import ParentGreen
+
+            def wrong(G, gh):
+                pt = G.partner()
+                return ParentGreen(G.G + gh, pt + gh, False)
+            monkeypatch.setattr(K, "_add_green_operand", wrong)
+            monkeypatch.setattr(K, "_sigma_kij_kernel_cache", {})
+            added = K._get_sigma_kij_kernel(**kw, green_operand=True)
+            assert np.max(np.abs(run_added(half, G_H) - want)) > 1e-3 * scale
+
+
 def test_b1_aot_memory_eliminates_full_face_w_temps_p4(monkeypatch):
     """AOT compiled.memory_analysis() proves full-face 3*QM temp is eliminated in multi-pass."""
     import dataclasses
