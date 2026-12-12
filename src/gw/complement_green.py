@@ -149,7 +149,7 @@ def flat_box_index(miller, grid):
 
 
 
-def product_points(sketch, n_xi, *, orbit=None):
+def product_points(sketch, n_xi, *, orbit=None, mesh=None):
     """(C1) points: column-pivoted QR of a sketch of the products, on the device.
 
     ``sketch (n_s, n_r)`` (rows: random combinations of the products, columns:
@@ -159,6 +159,14 @@ def product_points(sketch, n_xi, *, orbit=None):
     chosen ones and removed from every residual norm.  Cost ``n_xi · n_s · n_r``;
     same pivots as LAPACK ``geqp3`` in exact arithmetic (tested).
 
+    ``mesh`` (more than one device): ``sketch`` is a global array whose COLUMNS
+    are block-distributed over every mesh device (``P(None, mesh axes)``,
+    ``n_r`` a multiple of the device count).  Each device downdates the norms of
+    its own columns (cost ``n_xi · n_s · n_r / P``); a step adds one all-gather
+    of a (norm, index) pair per device (the global argmax, ties to the lowest
+    index as on one device) and one psum of the pivot column (``n_s``).  The
+    chosen basis ``Q (n_s, n_xi)`` is replicated.
+
     ``orbit (n_r,)`` int, optional: symmetry-orbit label of every box point
     (:func:`grid_orbits`).  Then whole orbits are taken — the orbit holding the
     largest residual norm, all its members in turn — until at least ``n_xi``
@@ -166,6 +174,12 @@ def product_points(sketch, n_xi, *, orbit=None):
     unfold tables exist for it (the Laplace-window executor needs orbit-closed
     centroids).  Returns ``(n,)`` with ``n >= n_xi``.
     """
+    if mesh is not None and int(mesh.devices.size) > 1:
+        if orbit is not None:
+            raise ValueError("product_points: orbit-closed selection is single-device")
+        from common.collectives import gather_to_host
+        n = min(int(n_xi), int(sketch.shape[1]))
+        return np.sort(gather_to_host(_pgs_mesh_fn(mesh, n)(sketch)))
     Y = jnp.asarray(sketch, jnp.complex128)
     if orbit is None:
         n = min(int(n_xi), int(Y.shape[1]))
@@ -241,27 +255,53 @@ def _gs_step(Y, Q, norms, p, t):
     return Q, norms.at[p].set(-jnp.inf)
 
 
-@functools.partial(jax.jit, static_argnames=("n_xi",))
-def _pivoted_gram_schmidt(Y, n_xi):
-    n_s, n_r = Y.shape
+def _pgs_core(Y, n_xi, axes=None):
+    """Pivots of the column-pivoted Gram-Schmidt on ``Y (n_s, n_loc)``: the whole
+    sketch (``axes`` None) or this device's column block inside ``shard_map``."""
+    n_s, n_loc = Y.shape
     norms = jnp.sum(jnp.abs(Y) ** 2, axis=0)
     Q = jnp.zeros((n_s, n_xi), Y.dtype)
     piv = jnp.zeros(n_xi, jnp.int32)
+    if axes:
+        me = jax.lax.axis_index(axes)
 
     def step(t, st):
         Q, norms, piv = st
-        p = jnp.argmax(norms)
-        y = Y[:, p]
+        pl = jnp.argmax(norms)
+        if axes:
+            # global argmax: first device holding the largest norm = lowest index
+            cand = jax.lax.all_gather(jnp.stack([norms[pl], (pl + me * n_loc).astype(norms.dtype)]),
+                                      axes)                                   # (P, 2)
+            d = jnp.argmax(cand[:, 0])
+            p = cand[d, 1].astype(jnp.int32)
+            own = me == d
+            y = jax.lax.psum(jnp.where(own, Y[:, pl], jnp.zeros_like(Y[:, pl])), axes)
+        else:
+            p, y = pl.astype(jnp.int32), Y[:, pl]
         for _ in range(2):                                  # re-orthogonalise once
             y = y - Q @ (jnp.conj(Q).T @ y)
         y = y / jnp.maximum(jnp.linalg.norm(y), 1e-300)
         Q = Q.at[:, t].set(y)
         norms = norms - jnp.abs(jnp.conj(y) @ Y) ** 2
-        norms = norms.at[p].set(-jnp.inf)
+        norms = norms.at[pl].set(jnp.where(own, -jnp.inf, norms[pl]) if axes else -jnp.inf)
         return Q, norms, piv.at[t].set(p)
 
     _, _, piv = jax.lax.fori_loop(0, n_xi, step, (Q, norms, piv))
     return piv
+
+
+_pivoted_gram_schmidt = jax.jit(_pgs_core, static_argnames=("n_xi", "axes"))
+
+
+@functools.lru_cache(maxsize=None)
+def _pgs_mesh_fn(mesh, n_xi):
+    """The column-distributed pivoted Gram-Schmidt (``product_points(mesh=)``)."""
+    from jax import shard_map
+    from jax.sharding import PartitionSpec as P
+    axes = tuple(mesh.axis_names)
+    return jax.jit(shard_map(functools.partial(_pgs_core, n_xi=int(n_xi), axes=axes),
+                             mesh=mesh, in_specs=P(None, axes), out_specs=P(),
+                             check_vma=False))
 
 
 def fit_interpolating_vectors(A_list, B_list, pts, *, rcond=1e-12):

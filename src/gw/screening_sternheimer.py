@@ -441,7 +441,8 @@ def _resolve_path(config, path: str) -> str:
     return os.path.join(getattr(config, "input_dir", "") or ".", path)
 
 
-def _chi_high_provider(wfn, meta, config, fields, *, context_only: bool = False):
+def _chi_high_provider(wfn, meta, config, fields, *, context_only: bool = False,
+                       mesh=None):
     """``apply(iq, z, phi) -> rho``: chi_H on wedge q ``iq`` (the backend seam).
 
     ``phi`` and ``rho`` are (D_q, r) complex128 on ``fields[iq]['gvecs']``
@@ -473,7 +474,7 @@ def _chi_high_provider(wfn, meta, config, fields, *, context_only: bool = False)
             "occupied band, so frozen-core transitions would enter only its "
             "half; fix: nval = all occupied bands")
     if context_only:
-        return _high_band_context(hbr, wfn, meta, config, fields)
+        return _high_band_context(hbr, wfn, meta, config, fields, mesh=mesh)
     return chi_action_on_spheres(
         hbr, _high_band_context(hbr, wfn, meta, config, fields), fields,
         backend=_BACKENDS[high_band_mode(config)],
@@ -483,8 +484,11 @@ def _chi_high_provider(wfn, meta, config, fields, *, context_only: bool = False)
         max_degree=int(config.screening.high_band_max_degree))
 
 
-def _high_band_context(hbr, wfn, meta, config, fields):
-    """``gw.high_band_response`` context on the wedge q of ``fields`` (gates the retained set)."""
+def _high_band_context(hbr, wfn, meta, config, fields, mesh=None):
+    """``gw.high_band_response`` context on the wedge q of ``fields`` (gates the retained set).
+
+    ``mesh`` with more than one device: the DISTRIBUTED context (each process builds
+    only its devices' k rows; the compressed backend's layout L1)."""
     n_ret = int(meta.b_id_4_chi_user)
     scr = config.screening
     ctx = hbr.build_high_band_context(
@@ -492,7 +496,8 @@ def _high_band_context(hbr, wfn, meta, config, fields):
         save_dir=_resolve_path(config, scr.high_band_qe_save),
         pseudo_dir=_resolve_path(config, scr.high_band_pseudo_dir) or None,
         qvecs=np.stack([f["q_frac"] for f in fields]),
-        rho_cutoff_ry=float(fields[0]["zeta_cutoff_ry"]))
+        rho_cutoff_ry=float(fields[0]["zeta_cutoff_ry"]),
+        mesh=mesh if mesh is not None and int(mesh.devices.size) > 1 else None)
     n_ctx = int(ctx["arr"]["psi_L"].shape[1])
     if n_ctx != n_ret:
         raise ValueError(
@@ -601,7 +606,7 @@ def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None
     if high_band_mode(config) == "compressed":
         from . import screening_compressed
         compressed = screening_compressed.prepare_state(
-            _chi_high_provider(wfn, meta, config, fields, context_only=True),
+            _chi_high_provider(wfn, meta, config, fields, context_only=True, mesh=mesh_xy),
             fields, config, mesh=mesh_xy)
         apply_chi = None
     else:

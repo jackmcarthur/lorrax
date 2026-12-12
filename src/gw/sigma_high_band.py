@@ -665,9 +665,12 @@ def static_modes(Wc0_wedge, full_rows, *, rcond=1e-10):
 
 
 def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, print_fn,
-                e_margin_ry, rcond, static_only, band_range, vector_batch, label):
+                e_margin_ry, rcond, static_only, band_range, vector_batch, label,
+                distributed=False):
     """The run objects every in-run tail route reads (reference arm and T3); see
-    :func:`sigma_high_band_modes_reference` for the gates."""
+    :func:`sigma_high_band_modes_reference` for the gates.  ``distributed`` (T3 on more
+    than one device, layout L1): the high-band context is built distributed over
+    ``mesh_xy`` (each process its own k rows) and ``psi`` stays k-row-sharded."""
     import time
     from . import high_band_response as hbr
     from .v_q_g_flat import q_wedge
@@ -686,16 +689,19 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     tables, _ = wedge
     if not np.array_equal(np.asarray(tables["full_rows"]), np.asarray(fit.full_rows)):
         raise ValueError("GATE sigma_high_band_wedge: the mode fit's rows are not the ζ wedge rows")
-    V_host = np.asarray(V_wedge)
-    fields = high_band_fields(jnp.asarray(V_host), config=config, meta=meta, sym=sym,
+    from common.collectives import gather_to_host
+    V_host = gather_to_host(V_wedge)              # global (mesh) or host / one device
+    fields = high_band_fields(V_host if distributed else jnp.asarray(V_host), config=config,
+                              meta=meta, sym=sym,
                               wedge=wedge, mesh_xy=mesh_xy)
     scr = config.screening
     ctx = hbr.build_high_band_context(
         wfn, meta, config, n_retained=n_sig,
         save_dir=_resolve_path(config, scr.high_band_qe_save),
         pseudo_dir=_resolve_path(config, scr.high_band_pseudo_dir) or None,
-        vector_batch=int(vector_batch))
+        vector_batch=int(vector_batch), mesh=mesh_xy if distributed else None)
     arr = ctx["arr"]
+    host = lambda key: np.asarray(hbr._host(ctx, key))[:int(ctx["nk"])]
     if int(arr["psi_L"].shape[1]) != n_sig:
         raise ValueError(f"GATE sigma_high_band_retained: the context retains "
                          f"{int(arr['psi_L'].shape[1])} bands, the executor sums {n_sig}; "
@@ -707,17 +713,18 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     from common.wfn_transforms import get_enk_bandrange
     enk = np.asarray(get_enk_bandrange(wfn, sym, (lo, hi), (lo, hi),
                                        nspinor=meta.nspinor)[0], np.float64)
-    e_qp = np.asarray(arr["e_L"])[:, lo:hi]
+    e_qp = host("e_L")[:, lo:hi]
     if enk.shape != e_qp.shape or np.max(np.abs(enk - e_qp)) > 1e-5:
         raise ValueError("GATE sigma_high_band_korder: the context's energies are not the "
                          f"run's on the Σ window (max diff {np.max(np.abs(enk - e_qp)):.2e} Ry)")
     grid = tuple(int(n) for n in ctx["grid"])
-    G = np.stack([np.asarray(arr["Gx"]), np.asarray(arr["Gy"]), np.asarray(arr["Gz"])], -1)
+    G = np.stack([host("Gx"), host("Gy"), host("Gz")], -1)
     flat = jnp.asarray(flat_box_index(G, grid))
-    mask = jnp.asarray(arr["mask"]).astype(jnp.float64)
-    psi = jnp.asarray(arr["psi_L"])[:, lo:hi] * mask[:, None, None, :]   # (nk, n_a, ns, ngk)
+    mask = jnp.asarray(host("mask")).astype(jnp.float64)
+    # (nk, n_a, ns, ngk); distributed: k-row-sharded like the context
+    psi = jnp.asarray(arr["psi_L"])[:, lo:hi] * (arr["mask"] if distributed else mask)[:, None, None, :]
     n_a, ns = int(psi.shape[1]), int(psi.shape[2])
-    a_k, b_k = np.asarray(arr["a"]), np.asarray(arr["b"])
+    a_k, b_k = host("a"), host("b")
 
     # rows: mode dual functions g_j = Ẑ u_j on the box, star sizes
     m_r = np.bincount(np.asarray(tables["irr_idx"]), minlength=len(fields))
@@ -725,7 +732,7 @@ def _tail_setup(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy, p
     for iq, f in enumerate(fields):
         K = int(fit.K[iq])
         sv = np.asarray(f["sqrt_v"])
-        vZ = sv[:, None] * np.asarray(f["F"])                              # v ζ̃ (D, μ_p)
+        vZ = sv[:, None] * gather_to_host(f["F"])                          # v ζ̃ (D, μ_p)
         Vp = np.asarray(herm_pinv_power(jnp.asarray(V_host[iq]), -1.0, rcond))
         g = vZ @ (Vp @ np.asarray(fit.u[iq, :, :K]))                       # (D, K)
         rows.append(dict(q=np.asarray(f["q_frac"]), m=int(m_r[iq]), K=K,
@@ -1126,6 +1133,98 @@ def k_subset_context(ctx, kidx):
     return sub
 
 
+# ── layout L1 bodies of the T3 route: per-k arrays on their k row's device ──
+# (``gw.screening_compressed._rows_fn``: a shard_map over every mesh device with
+# the k rows block-distributed, or the plain body on one device)
+
+def _t3_gbox_body(g, flat, *, grid, axes):
+    """ĝ_jq(r) of every wedge row on the box: ``g[ir] (K, D)`` -> ``(K, N_r)`` (replicated)."""
+    n = int(np.prod(grid))
+    return [scatter_to_box(gi, fi, grid).reshape(gi.shape[0], n) for gi, fi in zip(g, flat)]
+
+
+def _t3_ubox_body(psi, flat, *, grid, axes):
+    """û_{a k σ}(r) of the local k rows: ``psi (nloc, n_a, ns, ngk)`` -> ``(nloc, n_a ns, N_r)``."""
+    n = int(np.prod(grid))
+    return jax.vmap(lambda p, f: scatter_to_box(p, f, grid).reshape(-1, n))(psi, flat)
+
+
+def _t3_sketch_body(ubox, gbox, phase, w1, w2, *, axes):
+    """(C1) sketch rows of the local source-k entries, ``(w1 @ e^{iG0.r} ĝ*) ∘ (w2 @ û_k)``
+    per (row, k): ``(nrows, nloc, n_draw, N_r)``; with ``axes`` the box columns are traded
+    for the k rows (all-to-all) -> ``(nrows nk n_draw, N_r/P)`` in entry order."""
+    out = []
+    for ir, g in enumerate(gbox):
+        def one(x, g=g):
+            ph, a, b, u = x
+            return (a @ (ph[None, :] * jnp.conj(g))) * (b @ u)
+        out.append(lax.map(one, (phase[:, ir], w1[ir], w2[:, ir], ubox)))
+    sk = jnp.stack(out)
+    if axes:
+        sk = lax.all_to_all(sk, axes, 3, 1, tiled=True)
+    return sk.reshape(-1, sk.shape[-1])
+
+
+def _t3_permute_rows(x, src, mesh):
+    """Row k' of the result = row ``src[k']`` of the k-row array ``x`` (a ring
+    permutation between devices on a mesh, K4's ``_permute_rows_fn``)."""
+    if mesh is None:
+        return x[jnp.asarray(src)]
+    from . import high_band_response as hbr
+    from jax.sharding import PartitionSpec as P
+    return hbr._permute_rows_fn(mesh)(x, hbr._mesh_put(np.asarray(src, np.int32), mesh, P()))
+
+
+def _t3_fit_body(gbox, phase_t, ubox_t, pts, flat, mask, *, grid, ns, rcond, axes):
+    """(C2) ξ per local k' and its sources ξ_ν e_σ on the k' sphere: the products of the
+    entries (row ir, k) targeting k' are ``e^{iG0.r} ĝ*_ir`` x ``û_k`` (``phase_t (nloc, nrows,
+    N_r)``, ``ubox_t (nrows, nloc, n_a ns, N_r)``).  Returns ``(nloc, N_xi ns, ns, ngk)``."""
+    from .complement_green import fit_interpolating_vectors
+    n_xi = int(pts.shape[0])
+
+    def one(x):
+        ph, u, fl, m = x
+        Xi = fit_interpolating_vectors([(ph[ir][None, :] * jnp.conj(g)).T for ir, g in enumerate(gbox)],
+                                       [u[ir].T for ir in range(len(gbox))], pts, rcond=rcond)
+        src = gather_from_box(Xi.T.reshape((n_xi,) + tuple(grid)), fl, grid, m)
+        Sk = jnp.zeros((n_xi, ns, ns, src.shape[-1]), jnp.complex128)
+        for sgm in range(ns):
+            Sk = Sk.at[:, sgm, sgm, :].set(src)
+        return Sk.reshape(n_xi * ns, ns, -1)
+    return lax.map(one, (phase_t, jnp.moveaxis(ubox_t, 0, 1), flat, mask))
+
+
+def _t3_wall_body(gbox, pts, qph, omega, tau, *, axes):
+    """(T3-3) ``W̃^l (nrows, n_tau, N_xi, N_xi)`` of every wedge row (replicated)."""
+    return jnp.stack([t3_w_tilde(g[:, pts] * ph[None], om, tau)[0]
+                      for g, ph, om in zip(gbox, qph, omega)])
+
+
+def _t3_chi_body(ubox_t, pts, ph_e, *, ns, axes):
+    """χ_{e,a}(νσ) = e^{i(k − k')·r_ν} û_{akσ}(r_ν) of the local k' entries:
+    ``ubox_t (nrows, nloc, n_a ns, N_r)``, ``ph_e (nloc, nrows, N_xi)`` ->
+    ``(nrows, nloc, n_a, N_xi ns)`` ((ν, σ) columns)."""
+    nrows, nloc = ubox_t.shape[:2]
+    u = ubox_t[:, :, :, pts].reshape(nrows, nloc, -1, ns, pts.shape[0])
+    u = u * jnp.moveaxis(ph_e, 0, 1)[:, :, None, None, :]
+    return jnp.swapaxes(u, 3, 4).reshape(nrows, nloc, u.shape[2], -1)
+
+
+def _t3_contract_body(G, chi, Wall, *, axes):
+    """``A (n_tau, nrows, nloc, n_a)`` of the local k' entries from stored G^l
+    (``(n_tau, nloc, X, X)``): A_l(e, a) = χ_{e,a}† (G^l_{k'_e} ∘ W̃^l_{r_e}) χ_{e,a}."""
+    nsp = G.shape[-1] // Wall.shape[-1]
+    nrows, nloc = chi.shape[:2]
+
+    def one(i):
+        ir, kt = i // nloc, i % nloc
+        W = jnp.repeat(jnp.repeat(Wall[ir], nsp, axis=-2), nsp, axis=-1)
+        c = chi[ir, kt]
+        return jnp.einsum("ax,lxy,ay->la", jnp.conj(c), G[:, kt] * W, c)
+    A = lax.map(one, jnp.arange(nrows * nloc))                          # (nrows nloc, n_tau, n_a)
+    return jnp.moveaxis(A.reshape((nrows, nloc) + A.shape[1:]), 2, 0)
+
+
 def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mesh_xy,
                        xi_ratio=3.0, print_fn=print, e_margin_ry=0.05, rcond=1e-12,
                        vector_batch=16, seed=0, rel_tol=1e-10, green="auto",
@@ -1144,7 +1243,8 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     st = _tail_setup(fit=fit, V_wedge=V_wedge, config=config, meta=meta, wfn=wfn, sym=sym,
                      band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn,
                      e_margin_ry=e_margin_ry, rcond=rcond, static_only=False,
-                     band_range=None, vector_batch=vector_batch, label="T3")
+                     band_range=None, vector_batch=vector_batch, label="T3",
+                     distributed=mesh_xy is not None and int(mesh_xy.devices.size) > 1)
     hbr, ctx, nk, rows, entries = st["hbr"], st["ctx"], st["nk"], st["rows"], st["entries"]
     grid, flat, mask, psi = st["grid"], st["flat"], st["mask"], st["psi"]
     n_a, ns, a_k, b_k, e_qp = st["n_a"], st["ns"], st["a_k"], st["b_k"], st["e_qp"]
@@ -1175,59 +1275,73 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
     p1 = max(c.shape[-1] for c in rows_c)
     coef = jnp.asarray(np.stack([np.pad(c, ((0, 0), (0, p1 - c.shape[-1]))) for c in rows_c], 1))
     lap("Laplace rule + Chebyshev rows (host)", coef)
-    # box functions
-    gbox = [scatter_to_box(r["g"], jnp.asarray(r["flat"]), grid).reshape(r["K"], n_r)
-            for r in rows]
-    ubox = [scatter_to_box(psi[k], flat[k], grid).reshape(n_a * ns, n_r) for k in range(nk)]
-    phase = {tuple(int(x) for x in g0): umklapp_phase(g0, grid).reshape(n_r)
-             for _, _, _, g0 in entries}
-    lap("box functions (g, u, umklapp phases)", *gbox, *ubox)
-    A_of = lambda e: phase[tuple(int(x) for x in entries[e][3])][None, :] * jnp.conj(
-        gbox[entries[e][0]])                                                 # (K, n_r)
-    # (C1) points from a sketch of every entry's products
+    # box functions; layout L1 on a mesh: every per-k array on its k row's device
+    # (k rows block-distributed over all devices), modes / points replicated
+    from . import screening_compressed as scm
+    multi = mesh_xy is not None and int(getattr(mesh_xy, "devices", np.zeros(1)).size) > 1
+    mesh = mesh_xy if multi else None
+    put = lambda x, code="R": scm._put(x, mesh, code)
+    nrows = len(rows)
+    src_k = np.full((nrows, nk), -1, np.int64)        # src_k[ir, k'] = k of the entry (ir, k) -> k'
+    ph_src = np.zeros((nk, nrows, n_r), np.complex128)  # e^{iG0.r} of the entry (ir, k), by k
+    for ir, k, kt, g0 in entries:
+        src_k[ir, kt] = k
+        ph_src[k, ir] = np.asarray(umklapp_phase(g0, grid)).reshape(n_r)
+    if (src_k < 0).any() or len(entries) != nrows * nk:
+        raise ValueError("sigma_high_band_t3: the (row, k) entries are not one per row and k")
+    gbox = scm._rows_fn(_t3_gbox_body, mesh, ("R", "R"), "R", grid=tuple(grid))(
+        [put(np.asarray(r["g"])) for r in rows], [put(np.asarray(r["flat"])) for r in rows])
+    ubox = scm._rows_fn(_t3_ubox_body, mesh, ("K", "K"), "K", grid=tuple(grid))(
+        psi, put(np.asarray(flat), "K"))                                     # (nk, n_a ns, N_r)
+    lap("box functions (g, u, umklapp phases)", gbox, ubox)
+    # (C1) points from a sketch of every entry's products (entry order, the pre-L1 draws)
     key = np.random.default_rng(seed)
     n_draw = max(2, -(-2 * n_xi // len(entries)))
-    sk = []
-    for e, (ir, k, kt, g0) in enumerate(entries):
-        K = rows[ir]["K"]
-        w1 = jnp.asarray(key.normal(size=(n_draw, K)) + 1j * key.normal(size=(n_draw, K)))
-        w2 = jnp.asarray(key.normal(size=(n_draw, n_a * ns)) + 1j * key.normal(size=(n_draw, n_a * ns)))
-        sk.append(np.asarray((w1 @ A_of(e)) * (w2 @ ubox[k])))
-    lap("sketch")
-    pts = product_points(np.concatenate(sk), n_xi)
-    del sk
-    lap("points (pivoted QR)")
-    # (C2) ξ per k' and the sources ξ_ν e_σ on each k' sphere
-    by_target = [[e for e, ent in enumerate(entries) if ent[2] == kt] for kt in range(nk)]
-    X = n_xi * ns
-    ngk = int(psi.shape[-1])
-    S = []
-    for kt in range(nk):
-        Xi = fit_interpolating_vectors([A_of(e).T for e in by_target[kt]],
-                                       [ubox[entries[e][1]].T for e in by_target[kt]],
-                                       jnp.asarray(pts), rcond=rcond)        # (n_r, n_xi)
-        src = gather_from_box(Xi.T.reshape((n_xi,) + tuple(grid)), flat[kt], grid, mask[kt])
-        Sk = jnp.zeros((n_xi, ns, ns, ngk), jnp.complex128)
-        for sgm in range(ns):
-            Sk = Sk.at[:, sgm, sgm, :].set(src)
-        S.append(Sk.reshape(X, ns, ngk))
-    S = jnp.stack(S)
-    lap("xi fit + sources per k'", S)
-    # W̃^l per row at the points, χ per entry
-    Wall = jnp.stack([t3_w_tilde(gbox[ir][:, pts] * jnp.asarray(point_phase(r["q"], pts, grid))[None],
-                                 r["omega"], tau)[0] for ir, r in enumerate(rows)])
-    ph_k = jnp.asarray(point_phase(kvecs, pts, grid))                       # (nk, n_xi)
-    chi = []
+    w1 = [np.empty((nk, n_draw, r["K"]), np.complex128) for r in rows]
+    w2 = np.empty((nk, nrows, n_draw, n_a * ns), np.complex128)
     for ir, k, kt, g0 in entries:
-        u = ubox[k][:, pts].reshape(n_a, ns, n_xi)
-        u = u * (ph_k[k] * jnp.conj(ph_k[kt]))[None, None, :]
-        chi.append(jnp.transpose(u, (0, 2, 1)).reshape(n_a, X))
-    chi = jnp.stack(chi)
-    lap("W~ (modes at the points) + chi", Wall, chi)
+        K = rows[ir]["K"]
+        w1[ir][k] = key.normal(size=(n_draw, K)) + 1j * key.normal(size=(n_draw, K))
+        w2[k, ir] = key.normal(size=(n_draw, n_a * ns)) + 1j * key.normal(size=(n_draw, n_a * ns))
+    skT = scm._rows_fn(_t3_sketch_body, mesh, ("K", "R", "K", "K", "K"), "C1")(
+        ubox, gbox, put(ph_src, "K"), [put(w, "K") for w in w1], put(w2, "K"))
+    del w1, w2
+    lap("sketch")
+    pts = product_points(skT, n_xi, mesh=mesh)
+    del skT
+    lap("points (pivoted QR)")
+    # (C2) ξ per k' and the sources ξ_ν e_σ on each k' sphere: row k' of ubox_t[ir] holds û_k
+    # of the entry (ir, k) targeting k' (a ring permutation of the k rows on a mesh)
+    X = n_xi * ns
+    ubox_t = jnp.stack([_t3_permute_rows(ubox, src_k[ir], mesh) for ir in range(nrows)])
+    del ubox
+    S = scm._rows_fn(_t3_fit_body, mesh, ("R", "K", "C1", "R", "K", "K"), "K", grid=tuple(grid),
+                     ns=ns, rcond=float(rcond))(
+        gbox, put(ph_src[src_k.T, np.arange(nrows)[None, :]], "K"), ubox_t, put(pts),
+        put(np.asarray(flat), "K"), put(np.asarray(mask), "K"))              # (nk, X, ns, ngk)
+    lap("xi fit + sources per k'", S)
+    # W̃^l per row at the points, χ per entry ((row, k') order, k' on its device)
+    Wall = scm._rows_fn(_t3_wall_body, mesh, ("R", "R", "R", "R", "R"), "R")(
+        gbox, put(pts), [put(point_phase(r["q"], pts, grid)) for r in rows],
+        [put(r["omega"]) for r in rows], put(tau))
+    del gbox
+    ph_k = point_phase(kvecs, pts, grid)                                     # (nk, n_xi)
+    if mesh is None:
+        ph_k = jnp.asarray(ph_k)
+        ph_e = jnp.stack([ph_k[src_k[ir]] * jnp.conj(ph_k) for ir in range(nrows)], 1)
+    else:
+        ph_e = put(np.stack([ph_k[src_k[ir]] * np.conj(ph_k) for ir in range(nrows)], 1), "K")
+    chi_t = scm._rows_fn(_t3_chi_body, mesh, ("C1", "R", "K"), "C1", ns=ns)(
+        ubox_t, put(pts), ph_e)                                              # (nrows, nk, n_a, X)
+    del ubox_t
+    lap("W~ (modes at the points) + chi", Wall, chi_t)
     e_kt = jnp.asarray([ent[2] for ent in entries], jnp.int32)
     e_r = jnp.asarray([ent[0] for ent in entries], jnp.int32)
-    multi = mesh_xy is not None and int(getattr(mesh_xy, "devices", np.zeros(1)).size) > 1
     route = ("stored" if multi else "chunked") if green == "auto" else str(green)
+    if multi and route != "stored":
+        raise ValueError(f"sigma_high_band_t3: layout L1 (more than one device) serves the "
+                         f"stored route (k' rows of G^l on their devices), got {route!r}")
+    chi = None if multi else chi_t[e_r, e_kt]                               # entry order
     if route == "chunked":
         n_chunk = max(1, min(nk, int(float(green_bytes) // (16.0 * len(tau) * X * X))))
         A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)
@@ -1243,9 +1357,19 @@ def sigma_high_band_t3(*, fit, V_wedge, config, meta, wfn, sym, band_slices, mes
                 jnp.asarray(G), chi[sel], Wall, jnp.asarray(ekt[sel] - kidx[0], jnp.int32),
                 e_r[sel]))
             del G
+    elif route == "stored" and multi:
+        # L1: G^l (n_tau, nk, X, X) with its k' rows on their devices; each device contracts
+        # the entries targeting its own k' (no G^l element leaves its device)
+        G = hbr.chebyshev_moments_high(ctx, S, coef=np.asarray(coef), gram=True, mesh=mesh,
+                                       source_axes=())
+        A_t = scm._host(scm._rows_fn(_t3_contract_body, mesh, ("C1", "C1", "R"), "C2")(
+            G, chi_t, Wall))                                                 # (n_tau, nrows, nk, n_a)
+        del G
+        A_e = np.zeros((len(tau), len(entries), n_a), np.complex128)
+        for e, (ir, k, kt, g0) in enumerate(entries):
+            A_e[:, e, :] = A_t[:, ir, kt, :]
     elif route == "stored":
-        G = hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True,
-                                       mesh=mesh_xy if multi else None)  # (n_tau, nk, X, X)
+        G = hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True)        # (n_tau, nk, X, X)
         A_e = np.asarray(_t3_contract_stored(jnp.asarray(G), chi, Wall, e_kt, e_r))
         del G
     elif route == "stream":
