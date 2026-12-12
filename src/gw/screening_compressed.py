@@ -1129,6 +1129,16 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
             out.append(np.asarray(0.5 * (X + jnp.conj(X).T)))
         corr[float(u)] = out
     st["seconds"] = time.perf_counter() - t_all
+    import os
+    dump = os.environ.get("LORRAX_L3_DUMP", "")
+    if dump and jax.process_index() == 0:          # debug: layout parity at the array level
+        np.savez(dump, pts1=pts1, pts2=locals().get("pts2", np.zeros(0)),
+                 **{f"forms1_{iu}_{iq}": np.asarray(forms1[iu][iq]) for iu in range(nu_f)
+                    for iq in range(nq)},
+                 **{f"KQ_{iu}_{iq}": np.asarray(st["KQ"][iu][iq]) for iu in range(nu_f)
+                    for iq in range(nq) if "KQ" in st},
+                 **{f"corr_{iu}_{iq}": corr[float(u)][iq] for iu, u in enumerate(freqs)
+                    for iq in range(nq)})
     from common.collectives import all_gather_processes
     st["device_peak_gib"] = [round(float(x), 2) for x in
                              np.ravel(all_gather_processes(np.array([_peak_gib()])))]
