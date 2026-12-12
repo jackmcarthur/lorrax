@@ -363,7 +363,9 @@ def select_points(ctx, cells, n_xi, *, seed=11, oversample=32, mesh=None):
     grid = ctx["grid"]
     uc = _occ_cells(ctx)                                  # (nk, N_r, nocc ns)
     nk, n_r, n_o = uc.shape
-    dist = jax.process_count() > 1 and mesh is not None
+    import os
+    dist = (jax.process_count() > 1 and mesh is not None
+            and os.environ.get("LORRAX_L3_POINTS", "") != "replicated")
     if dist:
         nb, b = _point_block(mesh)
         nc = -(-n_r // nb)
@@ -385,7 +387,11 @@ def select_points(ctx, cells, n_xi, *, seed=11, oversample=32, mesh=None):
             sk = sk + A * (c.T @ jnp.asarray(h))
     if dist:
         return _points_distributed(sk.T, int(n_xi), mesh, n_r, nc)
-    return cg.product_points(np.asarray(sk).T, int(n_xi))
+    pts = cg.product_points(np.asarray(sk).T, int(n_xi))
+    if jax.process_count() > 1:
+        from common.collectives import all_gather_processes
+        pts = np.asarray(all_gather_processes(np.asarray(pts, np.int64))[0])
+    return pts
 
 
 def _crc(pts):
