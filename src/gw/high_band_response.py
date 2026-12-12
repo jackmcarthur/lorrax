@@ -775,6 +775,7 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
 
 def _rayleigh_ritz(H_list, psi_L):
     """Orthonormalise Ψ per k and rotate it to the Ritz pairs of H in its span."""
+    from distrib_la import eigh_local
     from psp.dft_operators import apply_H_k_from_G
     out_psi, out_e = [], []
     for H, P in zip(H_list, psi_L):
@@ -787,7 +788,7 @@ def _rayleigh_ritz(H_list, psi_L):
         HP = apply_H_k_from_G(P, H.T_diag, H.V_scf, H.Gx, H.Gy, H.Gz, H.vnl_Z,
                               H.vnl_E, H.mask)
         Hs = P.reshape(nb, -1).conj() @ HP.reshape(nb, -1).T
-        w, U = jnp.linalg.eigh(0.5 * (Hs + Hs.conj().T))
+        w, U = eigh_local(0.5 * (Hs + Hs.conj().T))
         out_psi.append(jnp.einsum("ab,asg->bsg", U, P))
         out_e.append(w)
     return jnp.stack(out_psi), np.asarray(jnp.stack(out_e))
