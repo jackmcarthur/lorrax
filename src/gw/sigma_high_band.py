@@ -1239,6 +1239,9 @@ def _t3_row_chunk_context(ctx, mesh, j0, j1):
     sub = dict(arr=arr, nk=nd * (j1 - j0), nk_pad=nd * (j1 - j0), sharded=True, mesh=mesh,
                ns=ctx["ns"], ngkmax=ctx["ngkmax"], grid=ctx["grid"], sphere_tx=ctx["sphere_tx"],
                vector_batch=ctx.get("vector_batch"))
+    for key in ("spectral_backend", "dense_max_dim", "dense_cache_bytes"):   # K6's route keys
+        if key in ctx:
+            sub[key] = ctx[key]
     sub["_mom_exec"] = ctx.setdefault("_mom_exec", {})
     sub["_mom_plans"] = ctx.setdefault("_mom_plans", {})
     return sub
