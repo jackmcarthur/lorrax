@@ -337,8 +337,9 @@ def resident_mode_model(fit: GNModeFit, meta, sym, mesh_xy, *, eta_ev: float,
     from .tangential_screening import _tangential_tables
 
     basis = meta.mu_basis
-    if mesh_xy is not basis.mesh_xy:
+    if mesh_xy != basis.mesh_xy:
         raise ValueError("GATE gn_modes_mesh: the Sigma mesh must be meta.mu_basis.mesh_xy")
+    mesh_xy = basis.mesh_xy        # the store binds its reader to this very object
     tables = _tangential_tables(meta, sym, basis.canonical_indices, basis.lattice)
     qids = np.asarray(tables["q_irr_full_idx"], np.int64)
     if not np.array_equal(qids, np.asarray(fit.full_rows, np.int64)):
@@ -404,6 +405,7 @@ def compute_sigma_c_modes_omega_grid(wfns, fit: GNModeFit, meta, sym, mesh_xy, *
         requested_ry=float(config.sigma.regularization_ev) / RYD_TO_EV,
         ansatz=str(getattr(config.compute_mode, "value", config.compute_mode))).resolved_ry
     handle, meta_t = resident_mode_model(fit, meta, sym, mesh_xy, eta_ev=reg * RYD_TO_EV)
+    mesh_xy = meta.mu_basis.mesh_xy
     efermi_dev, E_cond, H_val, cond_mask, val_mask = _prepare_energy_only_state(enk_full, occ_full)
     efermi_ry = float(jax.device_get(efermi_dev))
     request = None if request_for is None else request_for(efermi_ry)
