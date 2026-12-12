@@ -391,13 +391,15 @@ def propagator_moments(ctx, U, coef, *, mesh=None):
 
     ``gw.high_band_response.chebyshev_moments_high`` with ``mesh``: the k' rows
     are sharded over every device of the mesh (one device: the single-device
-    kernel).  The result is brought back to the default device for the
-    point-space stages (proof of concept).
+    kernel).  The k'-sharded result is gathered to every process
+    (``common.collectives.gather_to_host``) for the point-space stages, which
+    run process-locally in this proof of concept.
     """
     from . import high_band_response as hbr
     M = hbr.chebyshev_moments_high(ctx, U, coef=jnp.asarray(coef), gram=True, mesh=mesh)
     if mesh is not None and mesh.devices.size > 1:
-        M = jax.device_put(M, jax.devices()[0])
+        from common.collectives import gather_to_host
+        M = jnp.asarray(gather_to_host(M))          # every process: the whole M (PoC)
     return M
 
 
