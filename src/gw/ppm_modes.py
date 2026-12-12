@@ -332,7 +332,7 @@ def resident_mode_model(fit: GNModeFit, meta, sym, mesh_xy, *, eta_ev: float,
     """
     from jax.sharding import NamedSharding, PartitionSpec as P
     from file_io.tangential_store import ResidentSectorModel, write_tangential_model
-    from lxkit.placement import device_put_process_local
+    from common.collectives import device_put_process_local
     from .ppm_sigma import fresh_tangential_capacity
     from .tangential_screening import _tangential_tables
 
