@@ -471,3 +471,47 @@ def test_sharded_context_matches_whole_context(si):
     print(f"V1 sharded context: rows/device {d1['rows_per_device']}, a {np.max(np.abs(d1['a'] - d0['a'])):.1e}, "
           f"moments {em:.1e}, chi_H {errs[0]:.1e} / {errs[1]:.1e}")
     assert em < 1e-12 and max(errs) < 1e-12
+
+
+def test_moments_memory_blocking_and_source_sharding(si):
+    """k'-row chunks (explicit and budget-planned) and source-axis sharding (ket all-gather)
+    reproduce the one-shot moments; an output larger than the budget refuses.
+
+    Fails if: a chunk's coefficient rows or operands are misaligned with its source
+    rows, padded chunk rows leak, the ket gather assembles the Gram panel out of
+    source order, the panel rows are mis-sharded, or the plan exceeds its budget."""
+    from jax.sharding import Mesh
+    from solvers.high_band_resolvent import exponential_chebyshev_coefficients
+    ctx, hbr = si["ctx"], si["hbr"]
+    nk, ngk = ctx["nk"], ctx["ngkmax"]
+    rng = np.random.default_rng(17)
+    S = (rng.normal(size=(nk, 6, 1, ngk)) + 1j * rng.normal(size=(nk, 6, 1, ngk)))
+    S = S * np.asarray(ctx["arr"]["mask"])[:, None, None, :]
+    a, b = np.asarray(ctx["arr"]["a"]), np.asarray(ctx["arr"]["b"])
+    rows = [[exponential_chebyshev_coefficients(a[k], b[k], t, a[k], rtol=1e-12)[0]
+             for k in range(nk)] for t in (0.3, 1.2)]
+    p1 = max(len(c) for r in rows for c in r)
+    coef = np.stack([np.stack([np.pad(c, (0, p1 - len(c))) for c in r]) for r in rows])
+    ref = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True))
+    refd = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=False))
+    e_kb = _rel(np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True,
+                                                      k_block=5)), ref)
+    out_bytes = 16.0 * 2 * nk * 6 * 6
+    plan = hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True,
+                                      memory_budget=out_bytes + 2e6)
+    e_plan = _rel(np.asarray(plan), ref)
+    with pytest.raises(ValueError, match="high_band_memory"):
+        hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True, memory_budget=out_bytes / 2)
+    errs = {}
+    if len(jax.devices()) >= 4:
+        mesh = Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("x", "y"))
+        for src in (("y",), ("x", "y")):
+            g = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=True, mesh=mesh,
+                                                      source_axes=src))
+            d = np.asarray(hbr.chebyshev_moments_high(ctx, S, coef=coef, gram=False, mesh=mesh,
+                                                      source_axes=src))
+            errs[src] = (_rel(g, ref), _rel(d, refd))
+    print(f"V1 moments blocking: k_block 5 {e_kb:.1e}, planned {e_plan:.1e}; source-sharded "
+          + "; ".join(f"{k}: gram {v[0]:.1e} diag {v[1]:.1e}" for k, v in errs.items()))
+    assert e_kb < 1e-13 and e_plan < 1e-13
+    assert all(max(v) < 1e-13 for v in errs.values())

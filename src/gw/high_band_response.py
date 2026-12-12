@@ -1705,6 +1705,11 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
         # runs on the rank's own rows only, at uniform padded shapes.
         H_all = [setup_H_k_from_kvec(kvecs[k], V_scf, vnl_setup, crystal, None,
                                      V_loc_r=V_loc, ngkmax=ngkmax) for k in range(nk)]
+        from common.wfn_transforms import CompactSphereTransform
+        union_tx = CompactSphereTransform.from_gvecs(
+            *(jnp.stack([getattr(H, n) for H in H_all]) for n in ("Gx", "Gy", "Gz")),
+            tuple(int(v) for v in H_all[0].fft_grid),
+            mask=jnp.stack([H.mask for H in H_all]))
 
         def row_inputs(ks):
             Hs = [H_all[k] for k in ks]
@@ -1722,7 +1727,7 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
                             for i in range(len(ks))])
             E_ = en[np.asarray(ks), :nL]
             if rayleigh_ritz:
-                P_, E_ = _rayleigh_ritz(Hs, P_)
+                P_, E_ = _rayleigh_ritz(Hs, P_, sphere_tx=union_tx)
             return Hs, P_, E_
         return assemble_high_band_context_sharded(
             row_inputs, kvecs, n_occ=n_occ, crystal=crystal, mesh=mesh, qvecs=qvecs,
@@ -1749,8 +1754,11 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
         vector_batch=vector_batch, vnl_setup=vnl_setup)
 
 
-def _rayleigh_ritz(H_list, psi_L):
-    """Orthonormalise Ψ per k and rotate it to the Ritz pairs of H in its span."""
+def _rayleigh_ritz(H_list, psi_L, sphere_tx=None):
+    """Orthonormalise Ψ per k and rotate it to the Ritz pairs of H in its span.
+
+    ``sphere_tx``: one transform for every k (the multi-process build passes the
+    union sphere so every rank compiles the same H program)."""
     from distrib_la import eigh_local
     from psp.dft_operators import apply_H_k_from_G
     out_psi, out_e = [], []
@@ -1762,7 +1770,7 @@ def _rayleigh_ritz(H_list, psi_L):
         Pm = jax.scipy.linalg.solve_triangular(L, Pm, lower=True)
         P = Pm.reshape(nb, ns, ng)
         HP = apply_H_k_from_G(P, H.T_diag, H.V_scf, H.Gx, H.Gy, H.Gz, H.vnl_Z,
-                              H.vnl_E, H.mask)
+                              H.vnl_E, H.mask, sphere_tx=sphere_tx)
         Hs = P.reshape(nb, -1).conj() @ HP.reshape(nb, -1).T
         w, U = eigh_local(0.5 * (Hs + Hs.conj().T))
         out_psi.append(jnp.einsum("ab,asg->bsg", U, P))
