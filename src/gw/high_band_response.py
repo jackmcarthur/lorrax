@@ -1114,40 +1114,113 @@ def _mesh_specs(mesh, e_treedef):
 
 
 @functools.lru_cache(maxsize=None)
-def _moments_mesh_fn(mesh, sphere_tx, vector_batch, gram, n_moments, coef_mode, e_treedef):
+def _moments_mesh_fn(mesh, sphere_tx, vector_batch, gram, n_moments, coef_mode, e_treedef,
+                     k_block=None, row_axes=None, src_axes=()):
     from jax import shard_map
     from jax.sharding import PartitionSpec as P
-    axes, K, R, hspec = _mesh_specs(mesh, e_treedef)
-    coef_spec = P(None, axes) if coef_mode == "rows" else R
+    axes, _, R, _ = _mesh_specs(mesh, e_treedef)
+    row_axes = axes if row_axes is None else tuple(row_axes)
+    src_axes = tuple(src_axes)
+    K = P(row_axes if row_axes else None)
+    E = jax.tree_util.tree_unflatten(e_treedef, [R] * e_treedef.num_leaves)
+    hspec = (K, K, K, K, K, K, R, E)
+    S_spec = P(row_axes if row_axes else None, src_axes) if src_axes else K
+    coef_spec = P(None, row_axes if row_axes else None) if coef_mode == "rows" else R
+    out_spec = (P(None, row_axes if row_axes else None, src_axes) if src_axes
+                else P(None, row_axes if row_axes else None))
+    ket_gather = ((lambda v: lax.all_gather(v, src_axes, axis=1, tiled=True))
+                  if (gram and src_axes) else None)
 
     def body(S, coef, hargs, psi_L, e_L, lam_star, a, b):
         return _moments_high_core(S, coef if coef_mode else None, None, hargs, psi_L, e_L,
                                   lam_star, a, b, sphere_tx=sphere_tx,
                                   vector_batch=vector_batch, gram=gram,
-                                  n_moments=n_moments, consume=None)
-    return jax.jit(shard_map(body, mesh=mesh, in_specs=(K, coef_spec, hspec, K, K, K, K, K),
-                             out_specs=P(None, axes), check_vma=False))
+                                  n_moments=n_moments, consume=None, k_block=k_block,
+                                  ket_gather=ket_gather)
+    return jax.jit(shard_map(body, mesh=mesh, in_specs=(S_spec, coef_spec, hspec, K, K, K, K, K),
+                             out_specs=out_spec, check_vma=False))
 
 
-def _moments_high_mesh(ctx, S, *, coef, n_moments, gram, consume, mesh):
-    from jax.sharding import PartitionSpec as P
+def _split_axes(mesh, nk, source_axes):
+    """``(row_axes, src_axes)`` for the moments kernel (see chebyshev_moments_high)."""
+    names = tuple(mesh.axis_names)
+    shape = dict(zip(names, mesh.devices.shape))
+    if source_axes != "auto":
+        src = tuple(source_axes or ())
+        return tuple(a for a in names if a not in src), src
+    # fewest source devices first (each costs a ket all-gather per step); take the
+    # first split whose row padding wastes < 10 %, else the least-padded one
+    best = None
+    options = [(names, ())] + [(tuple(a for a in names if a not in (s,)), (s,))
+                               for s in names[::-1]] + [((), names)]
+    for rows, src in options:
+        n_row = int(np.prod([shape[a] for a in rows])) if rows else 1
+        eff = nk / (-(-nk // n_row) * n_row)
+        if eff >= 0.9:
+            return rows, src
+        if best is None or eff > best[0] + 1e-12:
+            best = (eff, rows, src)
+    return best[1], best[2]
+
+
+def _row_operands(ctx, mesh, row_axes):
+    """Per-k operands sharded on ``row_axes`` only (replicated over the rest)."""
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    axes, nd = _mesh_axes(mesh)
+    if tuple(row_axes) == axes:
+        return _mesh_operands(ctx, mesh)
+    cache = ctx.setdefault("_row_ops", {})
+    key = (mesh, tuple(row_axes))
+    if key in cache:
+        return cache[key]
+    spec = P(tuple(row_axes) if row_axes else None)
+    if ctx.get("sharded"):
+        nkp, rows, rep = _mesh_operands(ctx, mesh)
+        sh = NamedSharding(mesh, spec)
+        rows = {k: jax.jit(lambda x: x, out_shardings=sh)(v) for k, v in rows.items()}
+    else:
+        n_row = int(np.prod([dict(zip(mesh.axis_names, mesh.devices.shape))[a]
+                             for a in row_axes])) if row_axes else 1
+        nkp = -(-ctx["nk"] // n_row) * n_row
+        arr = ctx["arr"]
+        rows = {k: _mesh_put(_pad_axis(arr[k], nkp), mesh, spec) for k in _ROW_KEYS}
+        rep = _mesh_operands(ctx, mesh)[2]
+    cache[key] = (nkp, rows, rep)
+    return cache[key]
+
+
+def _moments_high_mesh(ctx, S, *, coef, n_moments, gram, consume, mesh, k_block=None,
+                       vector_batch=None, memory_budget=None, source_axes="auto"):
+    from jax.sharding import NamedSharding, PartitionSpec as P
     if consume is not None:
         raise ValueError("chebyshev_moments_high(mesh=...): pass coef= (or neither, for "
                          "the stacked moments); a consume hook is not sharded")
-    axes, _ = _mesh_axes(mesh)
     nk = ctx["nk"]
-    nkp, rows, rep = _mesh_operands(ctx, mesh)
-    if isinstance(S, jax.Array) and S.shape[0] == nkp and not S.is_fully_addressable:
-        S_g = S                                   # already a global row-sharded array
+    row_axes, src_axes = _split_axes(mesh, nk, source_axes)
+    nkp, rows, rep = _row_operands(ctx, mesh, row_axes)
+    shape = dict(zip(mesh.axis_names, mesh.devices.shape))
+    n_src_dev = int(np.prod([shape[a] for a in src_axes])) if src_axes else 1
+    n_row_dev = int(np.prod([shape[a] for a in row_axes])) if row_axes else 1
+    rspec = row_axes if row_axes else None
+    S_spec = P(rspec, src_axes) if src_axes else P(rspec)
+    if isinstance(S, jax.Array) and not S.is_fully_addressable:
+        S_g = S                                   # already a global array on this mesh
+        n_src = int(S.shape[1])
     else:
-        S_g = _mesh_put(_pad_axis(np.asarray(S, np.complex128), nkp, zero=True), mesh,
-                        P(axes))
+        Sh = np.asarray(S, np.complex128)
+        n_src = int(Sh.shape[1])
+        nsp = -(-n_src // n_src_dev) * n_src_dev
+        Sh = _pad_axis(_pad_axis(Sh, nkp, zero=True), nsp, axis=1, zero=True)
+        S_g = _mesh_put(Sh, mesh, S_spec)
     if coef is not None:
         c = np.asarray(coef)
         n_moments = int(c.shape[-1])
         if c.ndim >= 3 and c.shape[1] == nk:
+            if src_axes and c.ndim > 3:
+                raise ValueError("per-element coefficient tables are not source-sharded; "
+                                 "pass source_axes=()")
             mode = "rows"
-            coef_g = _mesh_put(_pad_axis(c, nkp, axis=1, zero=True), mesh, P(None, axes))
+            coef_g = _mesh_put(_pad_axis(c, nkp, axis=1, zero=True), mesh, P(None, rspec))
         elif c.ndim == 2:
             mode = "shared"
             coef_g = _mesh_put(c, mesh, P())
@@ -1159,11 +1232,35 @@ def _moments_high_mesh(ctx, S, *, coef, n_moments, gram, consume, mesh):
     else:
         mode = None
         coef_g = _mesh_put(np.zeros((1,)), mesh, P())
-    fn = _moments_mesh_fn(mesh, ctx["sphere_tx"], ctx["vector_batch"], bool(gram),
-                          int(n_moments), mode, jax.tree_util.tree_structure(rep["vnl_E"]))
-    out = fn(S_g, coef_g, _mesh_hargs(rows, rep), rows["psi_L"], rows["e_L"],
-             rows["lam_star"], rows["a"], rows["b"])
-    return out if nkp == nk else out[:, :nk]
+    vb = ctx["vector_batch"] if vector_batch is None else int(vector_batch)
+    treedef = jax.tree_util.tree_structure(rep["vnl_E"])
+    args = (S_g, coef_g, _mesh_hargs(rows, rep), rows["psi_L"], rows["e_L"],
+            rows["lam_star"], rows["a"], rows["b"])
+
+    def build(kb, vb_):
+        fn = _moments_mesh_fn(mesh, ctx["sphere_tx"], vb_, bool(gram), int(n_moments), mode,
+                              treedef, kb, row_axes, src_axes)
+        return fn.lower(*args).compile()
+    budget = _device_budget(memory_budget, mesh)
+    rows_dev = nkp // n_row_dev
+    src_dev = int(S_g.shape[1]) // n_src_dev
+    lead = int(coef_g.shape[0]) if mode else int(n_moments)
+    out_bytes = 16.0 * lead * rows_dev * src_dev * (int(S_g.shape[1]) if gram else 1)
+    key = ("mesh", mesh, row_axes, src_axes, tuple(S_g.shape), tuple(coef_g.shape),
+           bool(gram), int(n_moments))
+    if budget is None and not k_block:
+        fn = _moments_mesh_fn(mesh, ctx["sphere_tx"], vb, bool(gram), int(n_moments), mode,
+                              treedef, None, row_axes, src_axes)
+        out = fn(*args)
+    else:
+        _, _, compiled, _ = _moments_plan(ctx, key, build, rows_dev, src_dev, budget,
+                                          k_block, vb, out_bytes)
+        out = compiled(*args)
+    if nkp != nk:
+        out = out[:, :nk]
+    if int(S_g.shape[1]) != n_src:
+        out = out[:, :, :n_src, :n_src] if gram else out[:, :, :n_src]
+    return out
 
 
 @functools.lru_cache(maxsize=None)
