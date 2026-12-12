@@ -462,6 +462,13 @@ def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
     dB = jax.jit(lambda *xs: jnp.stack(xs), out_shardings=face)(*corr)
     dB, removed = hb["policy"].project_fixed_q(dB, q_full_idx)
     B_H = jax.jit(lambda v, d: v + d, out_shardings=face)(V_wedge, dB)
+    if hb.get("lg_project") is not None:
+        def rel(f):
+            Pf = hb["lg_project"](f)
+            return float(jax.device_get(jnp.max(jnp.linalg.norm(Pf - f, axis=(1, 2)) / jnp.maximum(
+                jnp.linalg.norm(f, axis=(1, 2)), 1e-300))))
+        log.info(f"  [high-band] W[{role}] little-group/fixed-q asymmetry |P X - X|/|X| "
+                 f"(max over q): B_H {rel(B_H):.3e}, B_H - V {rel(dB):.3e}, V {rel(V_wedge):.3e}")
     log.info(f"  [high-band] W[{role}] B_H on {len(corr)} wedge q in "
              f"{time.perf_counter() - t_role:.2f} s"
              + ("" if removed is None else f"; fixed-q anti-Theta removed {removed:.2e}"))
@@ -645,6 +652,32 @@ def _refuse_unconverged(info, *, iq, z, tol, maxiter):
             "fix: raise high_band_inner_max_iter or loosen high_band_tol")
 
 
+def _little_group_projector(meta, sym, mesh_xy, full_rows):
+    """Debug (lane L3): the tangential consumer's little-group + fixed-q TRS projection
+    on wedge fields (agent P's ``ppm_modes.little_group_projector``, sgw/P2 c27529d91);
+    None when it cannot be built here."""
+    try:
+        from file_io.tangential_store import _IDENTITY_KEYS, _metadata
+        from .mpa.sigma import _tangential_panel_realizer
+        from .tangential_screening import _tangential_tables
+        basis = meta.mu_basis
+        tables = _tangential_tables(meta, sym, basis.canonical_indices, basis.lattice)
+        rows = np.asarray(full_rows, np.int64)
+        if not np.array_equal(np.asarray(tables["q_irr_full_idx"], np.int64), rows):
+            return None
+        header = _metadata(meta, tables, dict(operator_realization="little-group-reynolds-v1"),
+                           {key: "gn-modes-projector" for key in _IDENTITY_KEYS}, ordered=False)
+        realize = _tangential_panel_realizer(meta, header, (0, int(rows.size)),
+                                             mesh_xy=basis.mesh_xy)
+    except Exception as exc:                                  # noqa: BLE001
+        log.info(f"  [high-band] asymmetry projector unavailable: {exc}")
+        return None
+
+    def project(field):
+        return realize(field, jnp.swapaxes(field, -1, -2))[0]
+    return project
+
+
 def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None,
             host_staged: bool = False):
     """Shared state of both GN roles: wedge, fields, chi_H action, knobs.
@@ -690,7 +723,11 @@ def prepare(wfns, V_q, *, config, meta, sym, centroid_indices, mesh_xy, wfn=None
         apply_chi = _chi_high_provider(wfn, meta, config, fields, mesh=mesh_xy)
     log.info(f"  [high-band] chi_H context in {time.perf_counter() - t0:.2f} s")
     scr = config.screening
+    lg_project = None
+    if os.environ.get("LORRAX_L3_ASYM", ""):      # debug: B_H little-group/TRS asymmetry
+        lg_project = _little_group_projector(meta, sym, mesh_xy, wedge[0]["full_rows"])
     return dict(
+        lg_project=lg_project,
         fields=fields, policy=wedge[1], apply_chi=apply_chi, compressed=compressed,
         tol=float(scr.high_band_tol),
         outer_max_iter=int(scr.high_band_outer_max_iter),

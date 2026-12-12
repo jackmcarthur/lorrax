@@ -1268,7 +1268,9 @@ def prepare_state(ctx, fields, config, *, mesh=None, sym=None):
     ratio = float(config.screening.high_band_xi_per_mu)
     grid_n = int(np.prod(ctx["grid"]))
     n_xi = min(int(round(ratio * n_mu)), grid_n)
-    orbit = None if sym is None else cg.box_point_orbits(sym, ctx["grid"])
+    import os
+    no_orbit = os.environ.get("LORRAX_L3_ASYM", "") == "noorbit"     # debug A/B of the points
+    orbit = None if (sym is None or no_orbit) else cg.box_point_orbits(sym, ctx["grid"])
     return dict(ctx=ctx, fields=fields, freqs=us, n_xi=n_xi, cache={}, mesh=mesh, orbit=orbit,
                 kernel_rtol=min(1e-9, float(config.screening.high_band_tol)))
 
