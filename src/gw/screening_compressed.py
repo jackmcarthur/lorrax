@@ -968,13 +968,13 @@ def _backproj_program(mesh, grid, ns, nq, nu_f, nb, vectors):
             et = er * ph_box[:, None, None, :] * jnp.conj(pb)[:, :, None, None]
             et = jnp.moveaxis(et, 1, 3)                                     # (nkl, ns, N_r, Xb)
             Bs = B[s].astype(jnp.complex128)
-            cs = []
-            for iq in range(nq):
+
+            def one_q(iq, T):                                               # one gocc alive
                 kk = kmq[:, iq]                                             # k = k' - q
                 go = jnp.einsum("kv,kvsr,kvj->ksrj", Bs[kk], ucon[kk], psib[kk])
                 c = jnp.einsum("ksrj,ksrj->rj", go, et)
-                cs.append(c.reshape(n, nb, ns).sum(axis=2))
-            return T.at[freq[s]].add(jnp.stack(cs))
+                return T.at[freq[s], iq].add(c.reshape(n, nb, ns).sum(axis=2))
+            return lax.fori_loop(0, nq, one_q, T)
         T = jnp.zeros((nu_f, nq, n, nb), jnp.complex128)
         T = lax.fori_loop(0, int(B.shape[0]), term, T)
         yb = lax.dynamic_slice_in_dim(Yb, b * nb, nb, 1)                    # (nq, nb, m)
