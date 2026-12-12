@@ -209,6 +209,26 @@ def grid_orbits(pullback):
     return np.array([find(i) for i in range(pb.shape[1])])
 
 
+def box_point_orbits(sym, grid):
+    """Orbit labels of every box point under the run's group, in the CENTROID convention.
+
+    ``symmetry_maps.centroid_source_map_and_wrap`` on all ``prod(grid)`` points
+    (BGW r-action, TRS-extended exactly as ``PackedCentroidBasis.build`` uses it)
+    and ``permutation_orbit_labels``: a union of these orbits is a point set the
+    centroid packing / k-unfold / q-wedge machinery accepts.  Returns ``(n_r,)``.
+    """
+    from ffi import _services
+    _services.ensure_on_path()
+    from symmetry_maps import centroid_source_map_and_wrap, permutation_orbit_labels
+    grid = tuple(int(v) for v in np.asarray(grid).reshape(3))
+    idx = np.stack(np.unravel_index(np.arange(int(np.prod(grid))), grid), -1).astype(np.int32)
+    n_spatial = int(np.asarray(sym.sym_matrices).shape[0])
+    perm, _ = centroid_source_map_and_wrap(
+        idx, np.asarray(sym.sym_matrices)[:n_spatial], np.asarray(sym.translations)[:n_spatial],
+        np.asarray(grid, dtype=np.int32), extend_trs=True, validate=False)
+    return np.asarray(permutation_orbit_labels(perm))
+
+
 @jax.jit
 def _gs_step(Y, Q, norms, p, t):
     """One pivot: orthonormalise column ``p`` of Y against Q[:, :t] (twice), store it at t,

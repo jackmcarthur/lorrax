@@ -840,17 +840,19 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
 
     def moments_high(ctx, S, *, n_moments=None, gram, consume=None, init=None, coef=None,
                      mesh=None):
+        rows = np.asarray(ctx["k_rows"])                      # the (sub)context's k rows
         S = jnp.asarray(S)
-        S = S - jnp.einsum("kgl,kxsl->kxsg", ULj, jnp.einsum("kgl,kxsg->kxsl", ULj.conj(), S))
-        apply_H = lambda V: jnp.einsum("kgh,kxsh->kxsg", Hj, V)
+        U, H = ULj[rows], Hj[rows]
+        S = S - jnp.einsum("kgl,kxsl->kxsg", U, jnp.einsum("kgl,kxsg->kxsl", U.conj(), S))
+        apply_H = lambda V: jnp.einsum("kgh,kxsh->kxsg", H, V)
         if coef is not None:
-            return chebyshev_moment_sum(apply_H, S, a_k, b_k, jnp.asarray(coef), gram=gram,
-                                        vec_ndim=2)
-        return chebyshev_moments(apply_H, S, a_k, b_k, n_moments, gram=gram, vec_ndim=2,
-                                 consume=consume, init=init)
+            return chebyshev_moment_sum(apply_H, S, a_k[rows], b_k[rows], jnp.asarray(coef),
+                                        gram=gram, vec_ndim=2)
+        return chebyshev_moments(apply_H, S, a_k[rows], b_k[rows], n_moments, gram=gram,
+                                 vec_ndim=2, consume=consume, init=init)
 
     st = dict(t0=0.0, hbr=NS(chebyshev_moments_high=moments_high), lo=bands[0], hi=bands[-1] + 1,
-              ctx=None, kvecs=run.kfrac, nk=nk, star_of=np.arange(nk), e_qp=e_qp, grid=grid,
+              ctx={"k_rows": np.arange(nk), "nk": nk}, kvecs=run.kfrac, nk=nk, star_of=np.arange(nk), e_qp=e_qp, grid=grid,
               flat=jnp.asarray(flat), mask=jnp.asarray(mask), psi=jnp.asarray(psi),
               n_a=len(bands), ns=1, a_k=a_k, b_k=b_k, rows=rows,
               om_min=min(float(m[0].min()) for m in modes), E_max=float(e_qp.max()) + 0.05,
@@ -875,14 +877,16 @@ def test_t3_run_route_matches_mode_tail_epm_si(monkeypatch):
     ref = X.multiplet_mean(ref[:, :, None], e_qp)[:, :, 0]
     efermi = 0.0
     errs = {}
-    for ratio, green in ((3.0, "stream"), (9.0, "stream"), (9.0, "stored")):
+    for ratio, green in ((3.0, "stream"), (9.0, "stream"), (9.0, "stored"), (9.0, "chunked")):
         tail = X.sigma_high_band_t3(fit=None, V_wedge=None, config=None, meta=meta, wfn=None,
                                     sym=None, band_slices=None, mesh_xy=None, xi_ratio=ratio,
-                                    print_fn=lambda *a: None, rel_tol=1e-11, green=green)
+                                    print_fn=lambda *a: None, rel_tol=1e-11, green=green,
+                                    green_bytes=3 * 16 * 324 * 324 * 12)   # 3 k' per chunk
         val, der = X.t3_on_shell(tail, efermi, eta=eta).on_shell(e_qp - efermi)
         errs[(ratio, green)] = float(np.max(np.abs(val - ref)) / np.max(np.abs(ref)))
     print(f"T3 in-run route rel err: {errs}  (max |Sigma_H| {np.max(np.abs(ref)) * RYD_TO_EV:.3f} eV)")
     assert errs[(9.0, "stream")] < 1e-6 and errs[(9.0, "stored")] < 1e-6
+    assert errs[(9.0, "chunked")] < 1e-6
 
 
 def test_product_points_matches_lapack_qrcp():
@@ -927,3 +931,89 @@ def test_product_points_orbit_closed():
     assert len(s) >= 31 and all(int(inv[i]) in s for i in s)
     plain = product_points(Y, 31)
     assert set(product_points(Y, 31, orbit=np.arange(n ** 3)).tolist()) == set(plain.tolist())
+
+
+def _epm_inversion_sym(run):
+    """A SymMaps on the EPM Si grid with the group {E, I} (inversion about the origin) + TRS."""
+    import warnings
+    from types import SimpleNamespace as NS
+    from symmetry_maps import SymMaps
+    kg = np.asarray(run.kgrid)
+    coords = np.indices(tuple(kg)).reshape(3, -1).T
+    reps = np.asarray(sorted({min(tuple(k), tuple((-k) % kg)) for k in coords}))
+    a = 10.26
+    avec = 0.5 * a * np.array([[0, 1, 1], [1, 0, 1], [1, 1, 0]], float)
+    system = NS(kgrid=kg, shift=np.zeros(3), kpoints=reps / kg, nkpts=len(reps), ntran=2,
+                sym_matrices=np.asarray([np.eye(3, dtype=np.int32), -np.eye(3, dtype=np.int32)]),
+                translations=np.zeros((2, 3)), trs_holds=True, avec=avec,
+                bvec=2 * np.pi * np.linalg.inv(avec).T, nspinor=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return SymMaps(system), system
+
+
+def test_nu_basis_green_unfold_epm_si():
+    """Executor step 1: an orbit-closed ν point set is a centroid basis whose k-unfold
+    transports the excluded-band Green from k parents to the full zone.
+
+    EPM Si 3x3x3, group {E, I} + TRS (stars {k, −k}).  ν: whole orbits of the box
+    points (``box_point_orbits``, the centroid convention) chosen by pivoting.
+    G_k(ν, ν') = Σ_{h∉L} w_h u_hk(r_ν) conj(u_hk(r_ν')) (periodic parts) is built at
+    the parents only, packed, unfolded by ``build_centroid_k_unfold_plan(...)
+    .unfold_operator`` and compared with the direct G at every k.  What would make it
+    fail: a ν set that is not closed (no plan), or the Green in the wrong phase
+    convention for the centroid unfold (Bloch vs periodic) — the failing variant is
+    asserted to miss.
+    """
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import _epm_si as epm
+    from common.centroid_basis import PackedCentroidBasis
+    from gw.centroid_k_unfold import build_centroid_k_unfold_plan
+    from gw import complement_green as CG
+    cpu = jax.devices("cpu")
+    if len(cpu) < 4:
+        pytest.skip("needs four virtual CPU devices")
+    mesh = Mesh(np.asarray(cpu[:4]).reshape(2, 2), ("x", "y"))
+    run = epm.build(kgrid=(3, 3, 3))
+    sym, system = _epm_inversion_sym(run)
+    grid, nk, L = run.grid, run.nk, run.n_retained
+    orbit = CG.box_point_orbits(sym, grid)
+    rng = np.random.default_rng(3)
+    Y = rng.normal(size=(64, int(np.prod(grid)))) + 1j * rng.normal(size=(64, int(np.prod(grid))))
+    pts = CG.product_points(Y, 30, orbit=orbit)
+    idx = np.stack(np.unravel_index(pts, grid), -1).astype(np.int32)
+    packed = PackedCentroidBasis.build(idx, sym, grid, mesh)
+    plan = build_centroid_k_unfold_plan(sym, idx, grid, mesh, nspinor=1,
+                                        parent_k_frac=system.kpoints, layout=packed.layout)
+    kint = np.rint(run.kfrac * np.asarray(run.kgrid)).astype(int)
+    full_int = np.asarray(sym.kvecs_asints) % np.asarray(run.kgrid)
+    order = [int(np.flatnonzero(np.all(full_int == k, axis=1))[0]) for k in kint]   # epm k -> sym row
+
+    def green(k, bloch):
+        u = epm.box(run, k, run.U[k][:, L:].T)[:, pts]                       # (n_h, n_ν)
+        if bloch:
+            r = idx / np.asarray(grid, float)
+            u = u * np.exp(2j * np.pi * (r @ run.kfrac[k]))[None]
+        w = np.exp(-0.3 * run.E[k][L:])
+        return np.einsum("h,hm,hn->mn", w, u, np.conj(u))
+
+    parents = np.asarray(plan.parent_full_rows)
+    epm_of_sym = {s: e for e, s in enumerate(order)}
+    errs = {}
+    for bloch in (False, True):
+        face = np.stack([green(epm_of_sym[int(s)], bloch) for s in parents])[:, :, None, :, None]
+        face = packed.pack_host(packed.pack_host(face, axis=1), axis=3)
+        dev = jax.device_put(jnp.asarray(face), NamedSharding(mesh, P(None, "x", None, "y", None)))
+        full = np.asarray(plan.unfold_operator(dev))
+        full = packed.unpack_host(packed.unpack_host(full, axis=1), axis=3)[:, :, 0, :, 0]
+        ref = np.stack([green(e, bloch) for e in range(nk)])
+        errs[bloch] = max(float(np.max(np.abs(full[order[e]] - ref[e]))) for e in range(nk)) \
+            / float(np.max(np.abs(ref)))
+    print(f"nu-basis Green unfold rel err: periodic {errs[False]:.2e}, Bloch {errs[True]:.2e}; "
+          f"{len(pts)} points, {len(parents)} parents of {nk}")
+    assert min(errs.values()) < 1e-12
+    assert max(errs.values()) > 1e-3
