@@ -2049,6 +2049,13 @@ def compute_sigma_xc(
             Gij, V_q, W_by_role, bispinor_v_q_path, config, hartree_basis_rotation, mesh_xy, meta,
             mode, mu_bases, occupation_state, photon_response, print_fn, static_head_terms, wfns,
             wfns_transverse, precomputed_sigma_x=precomputed_sigma_x)
+        if (mode is ComputeMode.COHSEX and sig_coh is not None
+                and getattr(getattr(config, "sigma", None), "high_band", "off") != "off"):
+            from .sigma_high_band import add_coh_high_band      # COH over the excluded bands
+            with timing.section("sigma.high_band"):
+                sig_coh = add_coh_high_band(
+                    sig_coh, W_static=W_static, V_q=V_q, config=config, meta=meta, wfn=wfn,
+                    sym=sym, band_slices=band_slices, mesh_xy=mesh_xy, print_fn=print_fn)
         if photon_response is not None:
             # The packed static photon response is consumed: its static channels were its
             # last reader, so its V and W end here, before Hartree and the tau sweep (3.1 GB

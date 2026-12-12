@@ -1196,6 +1196,9 @@ def compute_ppm_sigma_pipeline(
         screening_source = {}
         # ppm_fit = modes (gw.ppm_modes): the same two samples, one shared pole set per q.
         modes = config.ppm.fit == "modes"
+        # sigma_high_band (gw.sigma_high_band): the run's wedge V, kept for the tail's ζ gate.
+        high_band = getattr(getattr(config, "sigma", None), "high_band", "off")
+        hb_V = None
         if modes and (is_hl or prefitted_ppm is not None or observing):
             raise NotImplementedError(
                 "GATE ppm_fit_modes: the mode-resolved GN fit needs both W samples on the "
@@ -1282,6 +1285,8 @@ def compute_ppm_sigma_pipeline(
                     full_rows=(W0_op.full_rows if on_wedge
                                else np.arange(int(fit_inputs[0].shape[0]))),
                     q_star=wedge_kw.get("q_star"), print_fn=print_fn)
+                if high_band != "off" and on_wedge:
+                    hb_V = np.asarray(fit_inputs[2])
             else:
                 ppm = fit_pole_model(
                     fit_inputs[0], fit_inputs[1], fit_plan,
@@ -1367,6 +1372,14 @@ def compute_ppm_sigma_pipeline(
         # ``sigma_c_body_omega``.
         sigma_c_body_omega = sigma_c_body_omega_n3
         sigma_c_body_omega_unextrap = None
+        if high_band != "off":            # the Σ_c tail over the excluded bands
+            from .sigma_high_band import add_sigma_high_band
+            with timing.section("sigma.high_band"):
+                sigma_c_body_omega = add_sigma_high_band(
+                    sigma_c_body_omega, fit=ppm if modes else None, V_wedge=hb_V,
+                    config=config, meta=meta, wfn=wfn, sym=sym, band_slices=band_slices,
+                    mesh_xy=mesh_xy, efermi_ry=sigma_omega.efermi_ry, print_fn=print_fn)
+            sigma_c_body_omega_n3 = sigma_c_body_omega
 
         # Step 3: q→0 head construction (analytic, mini-BZ-averaged)
         head_gn = _fit_head_correction(

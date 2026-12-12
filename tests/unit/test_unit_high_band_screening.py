@@ -62,12 +62,16 @@ def test_high_band_keys_parse_default_off_and_refuse_by_name(tmp_path):
         with pytest.raises(ValueError, match=gate):
             _config(tmp_path, extra)
     # COHSEX takes the completed static W (orchestrator scope change 2026-12-11);
-    # its Coulomb hole is a closure, so the Sigma tail refuses there.
+    # its Coulomb hole is a band sum over number_bands_sigma, completed by the
+    # Sigma tail's COH complement (orchestrator ruling, agent X), so it parses;
+    # a mode with no tail (mpa) still refuses.
     assert _config(tmp_path, _SAVE + "screening_high_band = chebyshev\n",
                    mode="cohsex").screening.high_band == "chebyshev"
+    assert _config(tmp_path, _SAVE + "screening_high_band = chebyshev\nsigma_high_band = zeta\n"
+                   "use_band_extrapolation = false\n", mode="cohsex").sigma.high_band == "zeta"
     with pytest.raises(ValueError, match="GATE high_band_sigma_mode"):
         _config(tmp_path, _SAVE + "screening_high_band = chebyshev\nsigma_high_band = zeta\n"
-                "use_band_extrapolation = false\n", mode="cohsex")
+                "use_band_extrapolation = false\n", mode="mpa")
     with pytest.raises(ValueError, match="GATE high_band_mode"):
         _config(tmp_path, _SAVE + "screening_high_band = chebyshev\n", mode="mpa")
 
