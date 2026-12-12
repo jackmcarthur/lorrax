@@ -627,6 +627,13 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     stats : dict (timings, ranks, H-applications, kernel terms, j = 1 forms).
     """
     from .screening_sternheimer import _range_basis
+    if ctx.get("sharded"):
+        raise ValueError(
+            "GATE high_band_compressed_sharded: got a high-band context distributed over "
+            "processes (build_high_band_context(mesh=)); want the whole context on one "
+            "process; why: the point-space stages (ISDF fit, G_s tiles, the k-grid FFT and "
+            "the back-projection) are single-process in this proof of concept; fix: one "
+            "rank, or screening_high_band = sternheimer")
     grid = ctx["grid"]
     t_all = time.perf_counter()
     st = dict(n_xi=int(n_xi), times={})
