@@ -320,3 +320,34 @@ def test_si_kp_source_is_the_dipole_velocity():
         ref = dip[:, k, n_occ:nb, :n_occ]
         P = lambda x: np.einsum("acv,bcv->ab", np.conj(x), x)
         assert _rel(P(v), P(ref)) < 1e-6, (k, _rel(P(v), P(ref)))
+
+
+def test_centroid_phase_reads_the_table_lattice():
+    """Centroid rows live on ``mu_basis.lattice``, not the FFT grid.
+
+    k-means / Coulomb-refined tables sit on a finer invariant lattice M; the
+    run's face loader samples ψ at ``rows / M``.  Fails if ``centroid_phase``
+    divides by the FFT grid (the defect that made GATE high_band_head_centroids
+    refuse every refined centroid set at 0.885 / 0.979): the even rows of a 2N
+    lattice would then sit at twice their position.
+    """
+    from gw.high_band_head import centroid_phase
+    rng = np.random.default_rng(7)
+    grid = np.array([24, 24, 24])
+    lat = 2 * grid
+    G = rng.integers(-5, 6, size=(40, 3)).astype(np.int32)
+    mask = np.ones(40, bool)
+    mask[-3:] = False
+    rows = np.stack([rng.integers(0, m, 30) for m in lat], axis=1).astype(np.int32)
+    active = np.ones(30, bool)
+    active[-1] = False
+    E = np.asarray(centroid_phase(G, mask, rows, active, grid, lat))
+    ref = np.exp(2j * np.pi * (rows / lat) @ G.T) / np.sqrt(np.prod(grid))
+    ref = ref * mask[None, :] * active[:, None]
+    assert np.max(np.abs(E - ref)) < 1e-12
+    even = 2 * (rows // 2)
+    E_fine = np.asarray(centroid_phase(G, mask, even, active, grid, lat))
+    E_box = np.asarray(centroid_phase(G, mask, even // 2, active, grid))
+    assert np.max(np.abs(E_fine - E_box)) < 1e-12
+    E_wrong = np.asarray(centroid_phase(G, mask, rows, active, grid))   # old reading
+    assert np.max(np.abs(E_wrong - ref)) > 1e-2
