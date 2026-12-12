@@ -24,8 +24,12 @@ unit-normalised coefficient vectors that V = Z†vZ with v = 8π/(Ω|q+G|²) exp
 """
 from __future__ import annotations
 
+import functools
+
 import numpy as np
+import jax
 import jax.numpy as jnp
+from jax import lax
 
 
 def _plan(grid, sign):
@@ -147,10 +151,37 @@ def flat_box_index(miller, grid):
 
 
 def product_points(sketch, n_xi):
-    """(C1) points: pivoted QR of a sketch of the products, ``sketch (n_s, n_r)`` -> ``(n_xi,)`` flat box indices."""
-    import scipy.linalg as sla
-    _, _, piv = sla.qr(np.asarray(sketch), mode="economic", pivoting=True)
-    return np.sort(piv[:int(n_xi)])
+    """(C1) points: pivoted QR of a sketch of the products, ``sketch (n_s, n_r)`` -> ``(n_xi,)`` flat box indices.
+
+    The first ``n_xi`` column pivots of Businger-Golub QRCP, computed on the
+    device by column-pivoted Gram-Schmidt (:func:`_column_pivots`): n_xi
+    rank-1 steps over the sketch, O(n_xi n_s n_r) and memory-bound, instead
+    of a host LAPACK geqp3 (27 s per call at 2032 x 13824 on a Perlmutter GPU
+    node, agent C 2026-12-11).
+    """
+    A = jnp.asarray(sketch, dtype=jnp.complex128)
+    n = min(int(n_xi), int(A.shape[1]))
+    return np.sort(np.asarray(_column_pivots(A, n)))
+
+
+@functools.partial(jax.jit, static_argnames=("n",))
+def _column_pivots(A, n):
+    """Pivots of column-pivoted Gram-Schmidt: at each step the column of largest
+    residual norm, then that direction projected out of every column."""
+    norms = jnp.sum(jnp.abs(A) ** 2, axis=0)
+    taken = jnp.zeros(A.shape[1], bool)
+
+    def body(i, st):
+        A, norms, taken, piv = st
+        j = jnp.argmax(jnp.where(taken, -1.0, norms))
+        a = A[:, j]
+        q = a / jnp.maximum(jnp.linalg.norm(a), 1e-300)
+        A = A - jnp.outer(q, jnp.conj(q) @ A)
+        return (A, jnp.sum(jnp.abs(A) ** 2, axis=0), taken.at[j].set(True),
+                piv.at[i].set(j.astype(jnp.int32)))
+
+    st = (A, norms, taken, jnp.zeros(n, jnp.int32))
+    return lax.fori_loop(0, n, body, st)[3]
 
 
 def fit_interpolating_vectors(A_list, B_list, pts, *, rcond=1e-12):
