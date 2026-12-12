@@ -80,12 +80,14 @@ def test_separable_kernel_rows_reproduce_the_paired_resolvent(si):
     assert all(2 <= n <= 12 for n in kern["n_terms"]), kern["n_terms"]
 
 
-@pytest.mark.parametrize("n_xi,exact", [(64, True), (20, False)])
+@pytest.mark.parametrize("n_xi,exact", [(160, True), (24, False)])
 def test_compressed_closure_matches_exact_chi_high(si, n_xi, exact):
     import gw.screening_compressed as sc
     from gw.screening_sternheimer import _range_basis
     ctx = si["ctx"]
-    fields = _fields(si)                       # 2 q x 6 fields; products per k' = 2 x 4 x 6 = 48
+    # 2 q x 6 fields: products per k' = 2 x 4 x 6 = 48 in pass 1 and 2 x 4 x 18 = 144 in pass 2
+    # ([F, P_perp K F(0), P_perp K F(i w_p)]), so N_xi = 160 interpolates both exactly.
+    fields = _fields(si)
     rep = {}
     corr, st = sc.compressed_closure(ctx, fields, FREQS, n_xi=n_xi, kernel_rtol=1e-10,
                                      report=rep, block=8)

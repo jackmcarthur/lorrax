@@ -326,30 +326,57 @@ def build_sources(ctx, cells, pts, *, rcond=1e-12):
 # ═══════════════════════════════════════════════════════════════════════
 
 @functools.partial(jax.jit, static_argnames=("sphere_tx", "vector_batch"))
-def _pass_vectors(U, coef, a, b, hargs, psi_L, e_L, lam_star, *, sphere_tx, vector_batch):
-    """eta_s = Q A_s(H_lift) Q U (vector accumulators) and M_s = U^dag eta_s."""
+def _pass_vectors(U, Ub, coef, a, b, hargs, psi_L, e_L, lam_star, *, sphere_tx, vector_batch):
+    """eta_s = Q A_s(H_lift) Q U_b on a column block and M_s[:, :, b] = U^dag eta_s."""
     from solvers.high_band_resolvent import chebyshev_apply
     from . import high_band_response as hbr
 
-    QU = hbr._project(U, psi_L)
+    QU = hbr._project(Ub, psi_L)
 
     def apply_lift(X):
         HX = hbr._h_stack(X, *hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
         return hbr._lift(X, HX, psi_L, e_L, lam_star)
 
-    eta = chebyshev_apply(apply_lift, QU, a, b, coef)            # (N_s, nk, r, ns, ngk)
+    eta = chebyshev_apply(apply_lift, QU, a, b, coef)            # (N_s, nk, nb, ns, ngk)
     eta = jax.vmap(lambda x: hbr._project(x, psi_L))(eta)
-    M = jnp.einsum("kisg,akjsg->akij", jnp.conj(QU), eta)
+    M = jnp.einsum("kisg,akjsg->akij", jnp.conj(U), eta)
     return eta, M
 
 
-def propagator_vectors(ctx, U, coef):
-    """Pass-1 form: ``(eta (N_s, nk, r, ns, ngk), M (N_s, nk, r, r))``; p H-applications per vector."""
+@functools.partial(jax.jit, donate_argnums=(0, 1), static_argnames=("axis_eta", "axis_m"))
+def _put_block(eta, M, eb, mb, start, *, axis_eta, axis_m):
+    eta = jax.lax.dynamic_update_slice_in_dim(eta, eb, start, axis_eta)
+    M = jax.lax.dynamic_update_slice_in_dim(M, mb, start, axis_m)
+    return eta, M
+
+
+def propagator_vectors(ctx, U, coef, *, block_bytes=6e9):
+    """Pass-1 form: ``(eta (N_s, nk, r, ns, ngk), M (N_s, nk, r, r))``; p H-applications per vector.
+
+    The Chebyshev recurrence runs on column blocks of U (independent columns),
+    sized so the block's accumulators fit ``block_bytes``.
+    """
     from . import high_band_response as hbr
     arr = ctx["arr"]
-    return _pass_vectors(U, jnp.asarray(coef), arr["a"], arr["b"], hbr._h_args(arr),
-                         arr["psi_L"], arr["e_L"], arr["lam_star"],
-                         sphere_tx=ctx["sphere_tx"], vector_batch=ctx["vector_batch"])
+    coef = jnp.asarray(coef)
+    n_s = int(coef.shape[0])
+    nk, r = int(U.shape[0]), int(U.shape[1])
+    per_col = 16.0 * nk * int(U.shape[2]) * int(U.shape[3]) * (n_s + 4)
+    nb = max(1, min(r, int(block_bytes // per_col)))
+    nblk = -(-r // nb)
+    nb = -(-r // nblk)
+    pad = nblk * nb - r
+    Up = jnp.pad(U, ((0, 0), (0, pad), (0, 0), (0, 0))) if pad else U
+    eta = jnp.zeros((n_s,) + Up.shape, jnp.complex128)
+    M = jnp.zeros((n_s, nk, r, nblk * nb), jnp.complex128)
+    for i in range(nblk):
+        eb, mb = _pass_vectors(U, Up[:, i * nb:(i + 1) * nb], coef, arr["a"], arr["b"],
+                               hbr._h_args(arr), arr["psi_L"], arr["e_L"], arr["lam_star"],
+                               sphere_tx=ctx["sphere_tx"], vector_batch=ctx["vector_batch"])
+        eta, M = _put_block(eta, M, eb, mb, i * nb, axis_eta=2, axis_m=3)
+    if pad:
+        eta, M = eta[:, :, :r], M[..., :r]
+    return eta, M
 
 
 def propagator_moments(ctx, U, coef):
@@ -378,7 +405,7 @@ def _kappa_tile(M_s, R, Rc, ph, phc, psi, psic, B_s, order, refl_order, qg, *, k
     return c.reshape(nq, c.shape[1] // ns, ns, c.shape[2] // ns, ns).sum(axis=(2, 4))
 
 
-def point_forms(ctx, M, R, pts, kern, field_pts, *, tile=64):
+def point_forms(ctx, M, R, pts, kern, field_pts, *, tile=None, tile_bytes=1e9):
     """(B6) ``Yt_u,q^dag kappa_u,q Yt_u,q`` for every frequency u and wedge q.
 
     ``field_pts[u][iq]`` : (N_xi, m) point values of the fields Y = v^1/2 X
@@ -390,6 +417,8 @@ def point_forms(ctx, M, R, pts, kern, field_pts, *, tile=64):
     kgrid, _, order, refl_order = kgrid_tables(ctx["kvecs"])
     qg = jnp.asarray(q_grid_index(ctx["qvecs"], kgrid))
     nxi = len(pts)
+    if tile is None:
+        tile = max(1, min(nxi, int(tile_bytes // (16.0 * nk * nxi * ns * ns))))
     ph1 = cg.point_phase(np.asarray(ctx["kvecs"]), pts, grid)       # (nk, N_xi)
     ph = jnp.asarray(np.repeat(ph1, ns, axis=1))                     # (nk, X) (nu, sigma)
     uc = ctx["arr"]["u_occ_r"]
@@ -449,7 +478,8 @@ def _backproj_block(eta_s, Rb, flat, mask, ph_box, phb, ucon, psib, B_s, order, 
     return c.reshape(nq, n, c.shape[2] // ns, ns).sum(axis=3)
 
 
-def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=8):
+def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=None,
+                    block_bytes=1e9):
     """(B7) ``K X`` restricted to the density spheres, before the v^1/2 factor.
 
     ``field_pts[iq]`` (N_xi, m) points of Y = v^1/2 X; ``sphere_flat_q[iq]``
@@ -465,6 +495,8 @@ def back_projection(ctx, eta, R, pts, kern, field_pts, sphere_flat_q, *, block=8
     qv = np.asarray(ctx["qvecs"])
     qg = jnp.asarray(q_grid_index(qv, kgrid))
     nxi = len(pts)
+    if block is None:
+        block = max(1, min(nxi, int(block_bytes // (16.0 * nk * ns * ns * n))))
     kv = np.asarray(ctx["kvecs"])
     ph_box = jnp.asarray(_box_phase(kv, grid))                        # (nk, N_r)
     ph1 = cg.point_phase(kv, pts, grid)
@@ -538,7 +570,7 @@ def _reuse_basis(U1, U2, R2, tol=1e-9):
     return jnp.einsum("kij,kjx->kix", C, R2), float(rel.max())
 
 
-def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=64, block=8,
+def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None, block=None,
                        two_blocks=True, report=None):
     """B_H - V on every wedge q for every GN frequency u in ``freqs`` (Ry).
 
