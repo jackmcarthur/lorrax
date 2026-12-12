@@ -931,3 +931,89 @@ def test_product_points_orbit_closed():
     assert len(s) >= 31 and all(int(inv[i]) in s for i in s)
     plain = product_points(Y, 31)
     assert set(product_points(Y, 31, orbit=np.arange(n ** 3)).tolist()) == set(plain.tolist())
+
+
+def _epm_inversion_sym(run):
+    """A SymMaps on the EPM Si grid with the group {E, I} (inversion about the origin) + TRS."""
+    import warnings
+    from types import SimpleNamespace as NS
+    from symmetry_maps import SymMaps
+    kg = np.asarray(run.kgrid)
+    coords = np.indices(tuple(kg)).reshape(3, -1).T
+    reps = np.asarray(sorted({min(tuple(k), tuple((-k) % kg)) for k in coords}))
+    a = 10.26
+    avec = 0.5 * a * np.array([[0, 1, 1], [1, 0, 1], [1, 1, 0]], float)
+    system = NS(kgrid=kg, shift=np.zeros(3), kpoints=reps / kg, nkpts=len(reps), ntran=2,
+                sym_matrices=np.asarray([np.eye(3, dtype=np.int32), -np.eye(3, dtype=np.int32)]),
+                translations=np.zeros((2, 3)), trs_holds=True, avec=avec,
+                bvec=2 * np.pi * np.linalg.inv(avec).T, nspinor=1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return SymMaps(system), system
+
+
+def test_nu_basis_green_unfold_epm_si():
+    """Executor step 1: an orbit-closed ν point set is a centroid basis whose k-unfold
+    transports the excluded-band Green from k parents to the full zone.
+
+    EPM Si 3x3x3, group {E, I} + TRS (stars {k, −k}).  ν: whole orbits of the box
+    points (``box_point_orbits``, the centroid convention) chosen by pivoting.
+    G_k(ν, ν') = Σ_{h∉L} w_h u_hk(r_ν) conj(u_hk(r_ν')) (periodic parts) is built at
+    the parents only, packed, unfolded by ``build_centroid_k_unfold_plan(...)
+    .unfold_operator`` and compared with the direct G at every k.  What would make it
+    fail: a ν set that is not closed (no plan), or the Green in the wrong phase
+    convention for the centroid unfold (Bloch vs periodic) — the failing variant is
+    asserted to miss.
+    """
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import _epm_si as epm
+    from common.centroid_basis import PackedCentroidBasis
+    from gw.centroid_k_unfold import build_centroid_k_unfold_plan
+    from gw import complement_green as CG
+    cpu = jax.devices("cpu")
+    if len(cpu) < 4:
+        pytest.skip("needs four virtual CPU devices")
+    mesh = Mesh(np.asarray(cpu[:4]).reshape(2, 2), ("x", "y"))
+    run = epm.build(kgrid=(3, 3, 3))
+    sym, system = _epm_inversion_sym(run)
+    grid, nk, L = run.grid, run.nk, run.n_retained
+    orbit = CG.box_point_orbits(sym, grid)
+    rng = np.random.default_rng(3)
+    Y = rng.normal(size=(64, int(np.prod(grid)))) + 1j * rng.normal(size=(64, int(np.prod(grid))))
+    pts = CG.product_points(Y, 30, orbit=orbit)
+    idx = np.stack(np.unravel_index(pts, grid), -1).astype(np.int32)
+    packed = PackedCentroidBasis.build(idx, sym, grid, mesh)
+    plan = build_centroid_k_unfold_plan(sym, idx, grid, mesh, nspinor=1,
+                                        parent_k_frac=system.kpoints, layout=packed.layout)
+    kint = np.rint(run.kfrac * np.asarray(run.kgrid)).astype(int)
+    full_int = np.asarray(sym.kvecs_asints) % np.asarray(run.kgrid)
+    order = [int(np.flatnonzero(np.all(full_int == k, axis=1))[0]) for k in kint]   # epm k -> sym row
+
+    def green(k, bloch):
+        u = epm.box(run, k, run.U[k][:, L:].T)[:, pts]                       # (n_h, n_ν)
+        if bloch:
+            r = idx / np.asarray(grid, float)
+            u = u * np.exp(2j * np.pi * (r @ run.kfrac[k]))[None]
+        w = np.exp(-0.3 * run.E[k][L:])
+        return np.einsum("h,hm,hn->mn", w, u, np.conj(u))
+
+    parents = np.asarray(plan.parent_full_rows)
+    epm_of_sym = {s: e for e, s in enumerate(order)}
+    errs = {}
+    for bloch in (False, True):
+        face = np.stack([green(epm_of_sym[int(s)], bloch) for s in parents])[:, :, None, :, None]
+        face = packed.pack_host(packed.pack_host(face, axis=1), axis=3)
+        dev = jax.device_put(jnp.asarray(face), NamedSharding(mesh, P(None, "x", None, "y", None)))
+        full = np.asarray(plan.unfold_operator(dev))
+        full = packed.unpack_host(packed.unpack_host(full, axis=1), axis=3)[:, :, 0, :, 0]
+        ref = np.stack([green(e, bloch) for e in range(nk)])
+        errs[bloch] = max(float(np.max(np.abs(full[order[e]] - ref[e]))) for e in range(nk)) \
+            / float(np.max(np.abs(ref)))
+    print(f"nu-basis Green unfold rel err: periodic {errs[False]:.2e}, Bloch {errs[True]:.2e}; "
+          f"{len(pts)} points, {len(parents)} parents of {nk}")
+    assert min(errs.values()) < 1e-12
+    assert max(errs.values()) > 1e-3
