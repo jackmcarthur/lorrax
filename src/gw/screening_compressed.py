@@ -45,9 +45,9 @@ F^dag K F of that module's chi_H when the ISDF is exact (more points than the
 rank of the products), and (B7) is exactly its K F.
 
 Cost (N ~ system size; the per-k' and per-q pieces):
-  ISDF fit  N_r N_xi (N_v + m) per (k', wedge q)            N^3 (N_k x N_q,wedge pairs: the
-            training Gram is a k-grid convolution only with the fields unfolded to the full
-            zone, not done in the proof of concept)
+  ISDF fit  N_r N_xi N_v per k + N_r N_xi m per wedge q + N_r N_xi N_k log N_k (the
+            cross-Grams are one k-grid convolution, B~_q = 0 off the wedge) + N_xi^3 and
+            N_G N_r N_xi per k' (pseudo-inverse, slab DFT to the sphere)      N^3, N_k log N_k
   Chebyshev p * min(2 N_xi, ns N_G) H-applications per k'    N^3 (pass 1: p, pass 2: p/2)
   G_s tiles N_s (r^2 + 2 N_xi r) 2 N_xi per k'               N^3
   kappa     N_s (2 N_xi)^2 N_k log N_k (FFT over the k grid)
@@ -275,45 +275,94 @@ def select_points(ctx, cells, n_xi, *, seed=11, oversample=32):
     return cg.product_points(np.asarray(sk).T, int(n_xi))
 
 
-@functools.partial(jax.jit, static_argnames=("grid", "ns"))
-def _sources_k(Xi, flat_k, mask_k, psi_L_k, *, grid, ns):
-    """Q FFT_o[xi_nu e_sigma] on one k' sphere: ``Xi (N_r, N_xi)`` -> ``(N_xi ns, ns, ngk)``."""
-    n = int(np.prod(grid))
-    xg = cg.gather_from_box(Xi.T.reshape((-1,) + tuple(grid)), flat_k, grid, mask_k)
-    xg = math.sqrt(n) * xg                                         # FFT_o
-    nxi, ngk = xg.shape
+@functools.partial(jax.jit, static_argnames=("kgrid",))
+def _fit_gram_rows(rows, uc, upts, ph_box_k, ph_pts_k, cells, cpts, ph_box_q, ph_pts_q, qg,
+                   order, gidx, *, kgrid):
+    """(B3') the fit cross-Gram F P^dag of every k' on a slab of grid rows, as ONE k-grid convolution.
+
+    F P^dag_{k'}(r, nu) = sum_q e^{iG0.(r - r_nu)} rho_{k'-q}(r, nu) B_q(r, nu),
+    rho_k = sum_{v sigma} u_vk(r) conj(u_vk(r_nu)),  B_q = sum_b c_qb(r) conj(c_qb(r_nu)),
+    and with k + q = k' + G0:  e^{iG0.d} = e^{ik.d} e^{iq.d} e^{-ik'.d}  (d = r - r_nu), so
+    F P^dag_{k'} = e^{-ik'.d} sum_q rho~_{k'-q} B~_q,  rho~_k = e^{ik.d} rho_k,  B~_q = e^{iq.d} B_q:
+    a cyclic convolution over the k grid (B~_q = 0 off the wedge rows).  Returns (nk, n, N_xi),
+    list order of k'.
+    """
+    rho = jnp.einsum("kro,kno->krn", uc[:, rows], jnp.conj(upts))
+    rho = rho * ph_box_k[:, rows, None] * jnp.conj(ph_pts_k)[:, None, :]
+    Bt = jnp.zeros(rho.shape, rho.dtype)
+    for iq in range(len(cells)):
+        b = cells[iq][:, rows].T @ jnp.conj(cpts[iq])
+        Bt = Bt.at[qg[iq]].set(b * ph_box_q[iq, rows][:, None] * jnp.conj(ph_pts_q[iq])[None, :])
+    conv = cg.kgrid_convolution(rho[order], Bt, kgrid)            # grid order of k' = k + q
+    return conv[gidx] * jnp.conj(ph_box_k[:, rows, None]) * ph_pts_k[:, None, :]
+
+
+@functools.partial(jax.jit, static_argnames=("ns",))
+def _sources_q_svd(Sg, psi_L_k, *, ns):
+    """(N_xi, ngk) sphere vectors xi_nu -> Q (xi_nu e_sigma), (N_xi ns, ns, ngk)."""
+    nxi, ngk = Sg.shape
     S = jnp.zeros((nxi, ns, ns, ngk), jnp.complex128)
     for s in range(ns):
-        S = S.at[:, s, s, :].set(xg)                               # (nu, sigma) -> sigma slot
+        S = S.at[:, s, s, :].set(Sg)                               # (nu, sigma) -> sigma slot
     S = S.reshape(nxi * ns, ns, ngk)
     ov = jnp.einsum("bsg,jsg->jb", jnp.conj(psi_L_k), S)
     return S - jnp.einsum("jb,bsg->jsg", ov, psi_L_k)
 
 
-def build_sources(ctx, cells, pts, *, rcond=1e-12):
-    """(B3) per k': fit xi (Hadamard-Gram LS over the wedge q), map to the k' sphere,
-    project Q, and compress to an orthonormal range basis.
+def build_sources(ctx, cells, pts, *, rcond=1e-12, slab_bytes=5e8):
+    """(B3) interpolating vectors of every k' at once, mapped to the k' spheres, Q-projected,
+    compressed to an orthonormal range basis.
 
-    Returns ``U (nk, r, ns, ngkmax)``, ``R (nk, r, N_xi ns)`` (S = U R per k'),
-    ``ranks (nk,)``.
+    The least-squares fit Xi_{k'} = (F P^dag)_{k'} (P P^dag)_{k'}^+ (ISDF Hadamard-Gram form)
+    with both Grams from :func:`_fit_gram_rows` (one k-grid FFT convolution per slab of grid
+    rows: N_r N_xi N_k log N_k, no (k', q) pair loop); the sphere coefficients
+    S_{k'}(nu, G) = N^-1/2 sum_r Xi_{k'}(r, nu) e^{-iG.r} accumulate slab by slab (a DFT GEMM,
+    N_G N_r N_xi per k'), so no k' ever holds Xi on the whole grid.
+
+    Returns ``U (nk, r, ns, ngkmax)``, ``R (nk, r, N_xi ns)`` (S = U R per k'), ``ranks (nk,)``.
     """
     grid = ctx["grid"]
     ns = int(ctx["ns"])
-    uc = _occ_cells(ctx)
-    flat, mask = _sphere_flat(ctx)
-    psi_L = ctx["arr"]["psi_L"]
-    kmq = np.asarray(ctx["arr"]["kmq"])                   # (nq, nk) source k of target k'
-    G0t = np.asarray(ctx["arr"]["G0t"])                   # (nq, nk, 3)
-    cT = [jnp.asarray(c).T for c in cells]                # (N_r, m_q)
+    nk = int(ctx["nk"])
+    n_r = int(np.prod(grid))
+    kgrid, gidx, order, _ = kgrid_tables(ctx["kvecs"])
+    qv = np.asarray(ctx["qvecs"])
+    qg = jnp.asarray(q_grid_index(qv, kgrid))
+    kv = np.asarray(ctx["kvecs"])
+    pts = np.asarray(pts)
+    nxi = len(pts)
+    uc = _occ_cells(ctx)                                           # (nk, N_r, nocc ns)
     pts_j = jnp.asarray(pts)
+    upts = uc[:, pts_j]
+    cells = [jnp.asarray(c) for c in cells]
+    cpts = [c[:, pts_j] for c in cells]
+    ph_box_k = jnp.asarray(_box_phase(kv, grid))
+    ph_pts_k = jnp.asarray(cg.point_phase(kv, pts, grid))
+    ph_box_q = jnp.asarray(_box_phase(qv, grid))
+    ph_pts_q = jnp.asarray(cg.point_phase(qv, pts, grid))
+    ops = (uc, upts, ph_box_k, ph_pts_k, cells, cpts, ph_box_q, ph_pts_q, qg,
+           jnp.asarray(order), jnp.asarray(gidx))
+    slab = max(1, int(slab_bytes // (16.0 * nk * nxi)))
+    # P P^dag per k' (rows = the points), then its pseudo-inverse
+    PP = jnp.concatenate([_fit_gram_rows(pts_j[i:i + slab], *ops, kgrid=kgrid)
+                          for i in range(0, nxi, slab)], axis=1)   # (nk, N_xi, N_xi)
+    Pinv = jnp.stack([cg.herm_pinv_power(PP[k], -1.0, rcond) for k in range(nk)])
+    del PP
+    arr = ctx["arr"]
+    G = jnp.stack([arr["Gx"], arr["Gy"], arr["Gz"]], -1).astype(jnp.float64)   # (nk, ngk, 3)
+    mask = arr["mask"]
+    rfrac = jnp.asarray(_grid_frac(np.arange(n_r), grid))
+    Sg = jnp.zeros((nk, int(ctx["ngkmax"]), nxi), jnp.complex128)
+    for i in range(0, n_r, slab):
+        rows = jnp.arange(i, min(n_r, i + slab))
+        Xi = _fit_gram_rows(rows, *ops, kgrid=kgrid) @ Pinv                     # (nk, n, N_xi)
+        E = jnp.exp(-2j * jnp.pi * jnp.einsum("kgi,ri->kgr", G, rfrac[rows]))
+        Sg = Sg + (E * mask[:, :, None]) @ Xi
+    Sg = Sg / math.sqrt(n_r)
+    psi_L = arr["psi_L"]
     Us, Rs, ranks = [], [], []
-    for kp in range(int(ctx["nk"])):
-        A_list = []
-        for iq in range(len(cells)):
-            ph = jnp.asarray(cg.umklapp_phase(G0t[iq, kp], grid)).reshape(-1)
-            A_list.append(ph[:, None] * uc[int(kmq[iq, kp])])
-        Xi = cg.fit_interpolating_vectors(A_list, cT, pts_j, rcond=rcond)
-        S = _sources_k(Xi, flat[kp], mask[kp], psi_L[kp], grid=grid, ns=ns)
+    for kp in range(nk):
+        S = _sources_q_svd(Sg[kp].T, psi_L[kp], ns=ns)
         Sm = S.reshape(S.shape[0], -1).T                           # (ns ngk, N_xi ns)
         Uk, sv, Vh = jnp.linalg.svd(Sm, full_matrices=False)
         sv_h = np.asarray(sv)

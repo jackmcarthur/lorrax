@@ -143,3 +143,32 @@ def test_moment_pass_equals_vector_pass_on_the_whole_q_space(si, cpu_mesh_2x2):
     assert _rel(Mmesh, Mm) < 1e-12, _rel(Mmesh, Mm)
     UM = jnp.einsum("kasg,ckab->ckbsg", U, Mv)
     assert _rel(UM, eta) < 1e-10, _rel(UM, eta)
+
+
+def test_kgrid_convolution_fit_equals_the_per_pair_fit(si):
+    """(B3') the k-grid-convolution Grams give the same sources as the (k', wedge q) pair
+    loop of complement_green.fit_interpolating_vectors (G0 phases built explicitly there)."""
+    import math
+    import gw.complement_green as cg
+    import gw.screening_compressed as sc
+    ctx = si["ctx"]
+    grid = ctx["grid"]
+    fields = _fields(si)
+    cells = [sc.field_cells(jnp.asarray(f["sqrt_v"])[:, None] * f["F"],
+                            sc._flat_unique(f["gvecs"], grid), grid) for f in fields]
+    pts = sc.select_points(ctx, cells, 40)
+    U, R, _ = sc.build_sources(ctx, cells, pts, slab_bytes=2e6)        # several slabs
+    S_new = jnp.einsum("kasg,kax->kxsg", U, R)
+    uc = sc._occ_cells(ctx)
+    flat, mask = sc._sphere_flat(ctx)
+    kmq, G0t = np.asarray(ctx["arr"]["kmq"]), np.asarray(ctx["arr"]["G0t"])
+    worst = 0.0
+    for kp in (0, 7, 20):
+        A = [jnp.asarray(cg.umklapp_phase(G0t[iq, kp], grid)).reshape(-1)[:, None]
+             * uc[int(kmq[iq, kp])] for iq in range(len(cells))]
+        Xi = cg.fit_interpolating_vectors(A, [c.T for c in cells], jnp.asarray(pts))
+        xg = math.sqrt(int(np.prod(grid))) * cg.gather_from_box(
+            Xi.T.reshape((-1,) + tuple(grid)), flat[kp], grid, mask[kp])
+        S_old = sc._sources_q_svd(xg, ctx["arr"]["psi_L"][kp], ns=int(ctx["ns"]))
+        worst = max(worst, _rel(S_new[kp], S_old))
+    assert worst < 1e-10, worst
