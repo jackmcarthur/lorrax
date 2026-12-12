@@ -308,6 +308,8 @@ def block_cg_correction(apply_C, F, *, tol: float, max_iter: int, label: str = "
 # ---------------------------------------------------------------------------
 
 _RANGE_RTOL = 1e-13
+#: Columns of the block-CG path's true-residual check (handoff section 9).
+_RESIDUAL_COLUMNS = 64
 
 
 def _invariant_correction(apply_C, Q):
@@ -394,10 +396,17 @@ def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
                                             label=f"W[{role}] q {iq}")
             # Handoff section 9: the true residual of the correction equation,
             # R = -Y - C_H (Q + Y), relative to the right-hand side C_H Q (both
-            # on the range basis; F's residual is R S Vh).  Same action as the
-            # solve: the action's own error is the backend's certificate.
-            R = -Y - CQ - apply_C(Y)
-        r_rel = float(jnp.linalg.norm(R) / jnp.maximum(jnp.linalg.norm(CQ), 1e-300))
+            # on the range basis; F's residual is R S Vh), on _RESIDUAL_COLUMNS
+            # evenly spaced columns (a fresh application each; the full pass
+            # would cost r more field applications).  Same action as the
+            # solve: the action's own error is gated per application.
+            cols = np.unique(np.linspace(0, int(Q.shape[1]) - 1,
+                                         min(int(Q.shape[1]), _RESIDUAL_COLUMNS)).astype(int))
+            R = -Y[:, cols] - CQ[:, cols] - apply_C(Y[:, cols])
+            st["applies"] = st["applies"] + int(cols.size)
+            st["residual_columns"] = int(cols.size)
+        CQ_ref = CQ if st.get("solve") == "invariant" else CQ[:, cols]
+        r_rel = float(jnp.linalg.norm(R) / jnp.maximum(jnp.linalg.norm(CQ_ref), 1e-300))
         if r_rel > max(tol, 1e-12) * 10.0:
             raise ValueError(
                 f"GATE high_band_true_residual: W[{role}] q {iq}: true relative "
@@ -411,8 +420,8 @@ def bare_operand(V_wedge, hb, *, omega_ry: complex, q_full_idx, role: str):
         hb["stats"].append(dict(role=role, iq=iq, z=z, iterations=st["iterations"],
                                 solve=st.get("solve", "block_cg"),
                                 rank=int(Q.shape[1]),
-                                applies=st["applies"] + (
-                                    0 if st.get("solve") == "invariant" else int(Q.shape[1])),
+                                applies=st["applies"],
+                                residual_columns=st.get("residual_columns", int(Q.shape[1])),
                                 max_rel_res=st["max_rel_res"], true_rel_res=r_rel,
                                 rel_correction=float(
                                     jnp.linalg.norm(X) / jnp.maximum(
