@@ -187,7 +187,7 @@ The QE `.save` directory whose SCF density built the WFN's Hamiltonian; required
 {: .kw-details }
 
 ### `high_band_field_block` {: .kw data-type="int" data-default="0" }
-Fields per batched χ_H pass (a memory knob: each field carries one source per k and occupied band); `0` applies all rank(F) fields of a q in one pass. The outer Galerkin closure always treats every column at once.
+Fields per batched χ_H pass (a memory knob: each field carries one source per k and occupied band); `0` lets the backend choose the block from XLA's compiled footprint against the device's free memory (all fields in one block on CPU); an explicit block that does not fit is shrunk (logged). The outer Galerkin closure always treats every column at once.
 {: .kw-details }
 
 ### `high_band_outer_max_iter` {: .kw data-type="int" data-default="200" }
