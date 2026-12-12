@@ -154,7 +154,8 @@ def product_points(sketch, n_xi, *, orbit=None, mesh=None, n_valid=None):
 
     ``sketch (n_s, n_r)`` (rows: random combinations of the products, columns:
     box points) -> sorted flat box indices.  Businger–Golub pivoting by modified
-    Gram–Schmidt with downdated column norms (re-orthogonalised once): at step
+    Gram–Schmidt with downdated column norms (re-orthogonalised once; pivot ties within
+    ``PIVOT_TIE_RTOL`` of the largest norm go to the lowest box index): at step
     t the column of largest residual norm is taken, normalised against the
     chosen ones and removed from every residual norm.  Cost ``n_xi · n_s · n_r``;
     same pivots as LAPACK ``geqp3`` in exact arithmetic (tested).
@@ -257,6 +258,26 @@ def box_point_orbits(sym, grid):
     return np.asarray(permutation_orbit_labels(perm))
 
 
+#: Pivot tie rule: among the columns whose residual norm is within this RELATIVE
+#: distance of the largest, take the lowest box index.  Symmetry-equivalent box points
+#: have equal norms in exact arithmetic, so a bare argmax picks among them by roundoff
+#: and any roundoff-level change upstream (a P-rank zeta fit, another block size)
+#: selects another point set (agent L1's finding on Si8; with orbit-closed points a
+#: different orbit, a different N_xi).  Shared by the plain and the orbit pivoting.
+PIVOT_TIE_RTOL = 1e-9
+
+
+def _tie_pivot(norms, col, ax):
+    """Inside the pivot programs: this rank's lowest column (local position, global index)
+    with residual norm >= (1 - PIVOT_TIE_RTOL) x the largest over every rank; the global
+    index is ``2^30`` when none here.  One all_gather of P scalars."""
+    big = jnp.int32(1 << 30)
+    m = jnp.max(jax.lax.all_gather(jnp.max(norms), ax))
+    ok = norms >= m - PIVOT_TIE_RTOL * jnp.abs(m)
+    j = jnp.argmax(ok)
+    return j, jnp.where(ok[j], col[j].astype(jnp.int32), big)
+
+
 @functools.lru_cache(maxsize=None)
 def _orbit_gram_schmidt_program(mesh, n_xi, n_valid, n_cap, max_orbit):
     """Orbit-closed pivoted Gram-Schmidt over the columns of ``Y`` split over every rank:
@@ -297,9 +318,8 @@ def _orbit_gram_schmidt_program(mesh, n_xi, n_valid, n_cap, max_orbit):
 
         def outer(c):
             t, Q, norms, piv = c
-            j = jnp.argmax(norms)
-            cand = jax.lax.all_gather(jnp.stack([norms[j], col[j].astype(norms.dtype)]), ax)
-            p = cand[jnp.argmax(cand[:, 0]), 1].astype(jnp.int32)  # first rank holding the max
+            _, gidx = _tie_pivot(norms, col, ax)
+            p = jnp.min(jax.lax.all_gather(gidx, ax))               # lowest qualifying index
             t, Q, norms, piv, _ = jax.lax.fori_loop(0, max_orbit, member,
                                                     (t, Q, norms, piv, members[label[p]]))
             return t, Q, norms, piv
@@ -331,12 +351,11 @@ def _pivoted_gram_schmidt_program(mesh, n_xi, n_valid):
 
         def step(t, st):
             Q, norms, piv = st
-            j = jnp.argmax(norms)
-            # ONE collective per pivot: every rank's best column with its norm and index
-            mine_best = jnp.concatenate([Y[:, j], jnp.stack([norms[j], col[j]]).astype(Y.dtype)])
-            cand = jax.lax.all_gather(mine_best, ax)                # (P, n_s + 2)
-            w = jnp.argmax(jnp.real(cand[:, n_s]))                  # first rank holding the max
-            p = jnp.real(cand[w, n_s + 1]).astype(jnp.int32)
+            j, gidx = _tie_pivot(norms, col, ax)
+            # every rank's candidate column with its global index (2^30: none here)
+            cand = jax.lax.all_gather(jnp.concatenate([Y[:, j], gidx[None].astype(Y.dtype)]), ax)
+            w = jnp.argmin(jnp.real(cand[:, n_s]))                  # lowest qualifying index
+            p = jnp.real(cand[w, n_s]).astype(jnp.int32)
             mine = w == me
             y = cand[w, :n_s]                                       # the owner's column, exact
             for _ in range(2):                                  # re-orthogonalise once
