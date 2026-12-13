@@ -155,12 +155,13 @@ def test_p03_strip_sync_in_refine_face_and_refine_sketch_loaders(monkeypatch):
             mixer.add(0, nb20, jax.device_put(np.ascontiguousarray(psi20[k:k + 1]), sh_b))
             mixer.end()
         carried = mixer.result()
-        # 4 k * 4 shards * 3 strips = 48 D2H strip syncs, and 1 compile per device for fixed-shape row_slab_slice!
+        # 4 k * 4 shards * 3 strips = 48 D2H strip syncs, and 1 mesh-wide compile for fixed-shape g_to_row_slab!
         assert ready_calls["n"] >= nk * 4 * 3
-        slab_progs = [v for k, v in rs._PROGRAMS.items() if isinstance(k, tuple) and k[0] == "row_slab_slice"]
-        assert len(slab_progs) == 4
-        for fn in slab_progs:
-            assert fn._cache_size() == 1, f"Expected 1 compile for ChunkMixer.end fixed-shape slice, got {fn._cache_size()}"
+        slab_progs = [v[4] for k, v in rs._PROGRAMS.items() if isinstance(k, tuple) and k[0] == "mix_sharded_g"]
+        assert len(slab_progs) == 1
+        assert slab_progs[0]._cache_size() == 1, (
+            f"Expected 1 compile for ChunkMixer.end fixed-shape g_to_row_slab, got {slab_progs[0]._cache_size()}"
+        )
 
         ready_calls["n"] = 0
         k_dev = carried.to_k_sharded_device(

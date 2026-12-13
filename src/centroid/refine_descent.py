@@ -179,7 +179,11 @@ def _lbfgs_dir_np(g: np.ndarray, S: np.ndarray, Y: np.ndarray, RHO: np.ndarray, 
 
 def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
                   stop: tuple[int, float], multiplicity_precond: bool = True,
-                  accept_cap: bool = False, met: Callable | None = None) -> RefineResult:
+                  accept_cap: bool = False, met: Callable | None = None,
+                  phase_a_objective: Callable | None = None,
+                  phase_a_max_iters: int | None = None,
+                  phase_a_stop: tuple[int, float] | None = None,
+                  on_phase_switch: Callable | None = None) -> RefineResult:
     """Zero-SciPy two-loop L-BFGS descent of ``objective`` over the reduced variables of an orbit-closed set.
 
     Parameters
@@ -198,6 +202,26 @@ def refine_points(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_l
     Uses ``log(J)`` scaling when ``J(x0) > 0`` (with ``stop`` checked on raw ``J``) and safeguarded cubic weak-Wolfe
     line search.  Refuses ``GATE centroid_orbit_closure``, ``GATE refine_point_count``, and ``GATE refine_not_converged``.
     """
+    obj_a = phase_a_objective if phase_a_objective is not None else getattr(objective, "phase_a", None)
+    if obj_a is not None and int(max_iters) >= 8:
+        return refine_points_two_phase(
+            obj_a, objective, rows, lattice, Rinv, tau, avec,
+            fine_lattice=fine_lattice, max_iters=max_iters, stop=stop,
+            phase_a_max_iters=phase_a_max_iters, phase_a_stop=phase_a_stop,
+            method="host", multiplicity_precond=multiplicity_precond,
+            accept_cap=accept_cap, met=met,
+            on_phase_switch=on_phase_switch or getattr(objective, "on_phase_switch", None),
+        )
+    return _refine_points_host_single(
+        objective, rows, lattice, Rinv, tau, avec, fine_lattice=fine_lattice,
+        max_iters=max_iters, stop=stop, multiplicity_precond=multiplicity_precond,
+        accept_cap=accept_cap, met=met,
+    )
+
+
+def _refine_points_host_single(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
+                               stop: tuple[int, float], multiplicity_precond: bool = True,
+                               accept_cap: bool = False, met: Callable | None = None) -> RefineResult:
     from symmetry_maps import snap_representatives_to_lattice
 
     (fine, m, Rinv_arr, tau_arr, rows0, orbit_id, rep_index, stabilizer, _, _, u0,
@@ -389,9 +413,79 @@ class _Stop(Exception):
     pass
 
 
+def refine_points_two_phase(
+    objective_a: Callable,
+    objective_b: Callable,
+    rows,
+    lattice,
+    Rinv,
+    tau,
+    avec,
+    *,
+    fine_lattice,
+    max_iters: int,
+    stop: tuple[int, float],
+    phase_a_max_iters: int | None = None,
+    phase_a_stop: tuple[int, float] | None = None,
+    method: str = "scipy",
+    multiplicity_precond: bool = True,
+    accept_cap: bool = False,
+    met: Callable | None = None,
+    on_phase_switch: Callable | None = None,
+) -> RefineResult:
+    """Deterministic 2-phase continuation: Phase A warm-start -> fresh L-BFGS-B reset -> Phase B exact polish.
+
+    Phase A descends on ``objective_a`` (e.g. 2-q ``[Gamma, diag-edge]`` at ``ridge = 1e-5``) with an explicit
+    iteration/drop cap (``accept_cap=True``), invokes ``on_phase_switch()`` if provided, and then launches a
+    brand-new L-BFGS instance (zero stale curvature) on exact ``objective_b`` (all IBZ ``q``, ``ridge = 1e-9``)
+    from Phase A's snapped orbit-closed rows.  Returns the Phase B :class:`RefineResult` with combined ``n_evals``.
+    """
+    descend = _refine_points_scipy_single if str(method).lower() == "scipy" else _refine_points_host_single
+    total_iters = int(max_iters)
+    window, rel = int(stop[0]), float(stop[1])
+    if total_iters < 8:
+        return descend(
+            objective_b, rows, lattice, Rinv, tau, avec,
+            fine_lattice=fine_lattice, max_iters=total_iters, stop=stop,
+            multiplicity_precond=multiplicity_precond, accept_cap=accept_cap, met=met,
+        )
+    if phase_a_max_iters is None:
+        a_iters = max(2, min(8, total_iters // 3))
+    else:
+        a_iters = max(1, min(int(phase_a_max_iters), max(1, total_iters - 2)))
+    if phase_a_stop is None:
+        a_stop = (min(3, max(1, window)), max(0.08, 2.0 * rel))
+    else:
+        a_stop = (int(phase_a_stop[0]), float(phase_a_stop[1]))
+
+    res_a = descend(
+        objective_a, rows, lattice, Rinv, tau, avec,
+        fine_lattice=fine_lattice, max_iters=a_iters, stop=a_stop,
+        multiplicity_precond=multiplicity_precond, accept_cap=True, met=None,
+    )
+    if on_phase_switch is not None:
+        on_phase_switch()
+
+    used_a = max(0, len(res_a.history) - 1)
+    b_iters = max(window + 2, total_iters - used_a)
+    res_b = descend(
+        objective_b, res_a.rows, res_a.lattice, Rinv, tau, avec,
+        fine_lattice=fine_lattice, max_iters=b_iters, stop=stop,
+        multiplicity_precond=multiplicity_precond, accept_cap=accept_cap, met=met,
+    )
+    return RefineResult(
+        res_b.rows, res_b.lattice, res_b.value_start, res_b.value,
+        int(res_a.n_evals) + int(res_b.n_evals), res_b.history, res_b.stop,
+    )
+
+
 def refine_points_scipy(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
                         stop: tuple[int, float], multiplicity_precond: bool = True,
-                        accept_cap: bool = False, met: Callable | None = None) -> RefineResult:
+                        accept_cap: bool = False, met: Callable | None = None,
+                        phase_a_objective: Callable | None = None,
+                        phase_a_max_iters: int | None = None,
+                        phase_a_stop: tuple[int, float] | None = None,
+                        on_phase_switch: Callable | None = None) -> RefineResult:
     """:func:`refine_points` with SciPy's L-BFGS-B on ``J`` itself (no ``log J`` scaling, SciPy's own line search):
     the host descent of main before the Wave 20 kernel, kept for the face step of the refinement, which was
     measured with it.  Same arguments, same reduced variables (:func:`_orbit_setup`), same stop rule on the same
@@ -403,6 +497,26 @@ def refine_points_scipy(objective: Callable, rows, lattice, Rinv, tau, avec, *, 
     A trial step that would make two points coincide is a large constant to the line search, which backs off.
     ``n_evals`` counts the calls SciPy made, a trial served from the small cache included.
     """
+    obj_a = phase_a_objective if phase_a_objective is not None else getattr(objective, "phase_a", None)
+    if obj_a is not None and int(max_iters) >= 8:
+        return refine_points_two_phase(
+            obj_a, objective, rows, lattice, Rinv, tau, avec,
+            fine_lattice=fine_lattice, max_iters=max_iters, stop=stop,
+            phase_a_max_iters=phase_a_max_iters, phase_a_stop=phase_a_stop,
+            method="scipy", multiplicity_precond=multiplicity_precond,
+            accept_cap=accept_cap, met=met,
+            on_phase_switch=on_phase_switch or getattr(objective, "on_phase_switch", None),
+        )
+    return _refine_points_scipy_single(
+        objective, rows, lattice, Rinv, tau, avec, fine_lattice=fine_lattice,
+        max_iters=max_iters, stop=stop, multiplicity_precond=multiplicity_precond,
+        accept_cap=accept_cap, met=met,
+    )
+
+
+def _refine_points_scipy_single(objective: Callable, rows, lattice, Rinv, tau, avec, *, fine_lattice, max_iters: int,
+                                stop: tuple[int, float], multiplicity_precond: bool = True,
+                                accept_cap: bool = False, met: Callable | None = None) -> RefineResult:
     from scipy.optimize import minimize
     from symmetry_maps import snap_representatives_to_lattice
 

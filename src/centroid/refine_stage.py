@@ -676,6 +676,10 @@ class FaceBands:
     judged: np.ndarray | None = None
     lowered_from: int | None = None
     pairs_per_point: float | None = None        # n_k x left x right bands of the descent per point
+    unique_exact_bands: np.ndarray | None = None
+    judged_in_unique: np.ndarray | None = None
+    occ_in_unique: np.ndarray | None = None
+    occ_in_judged: np.ndarray | None = None
 
     @property
     def n_sketch(self) -> int:
@@ -806,6 +810,10 @@ class KeptBands:
     n_occ_rel: int
     seed: int
     declined: str | None = None         # why nothing is kept (``mixer`` is then ``None`` from the start)
+    unique_bands: np.ndarray | None = None
+    judged_in_unique: np.ndarray | None = None
+    occ_in_unique: np.ndarray | None = None
+    occ_in_judged: np.ndarray | None = None
 
     def take(self, *, hull, left_rel, right_rel, n_occ_rel, seed, blocks, bands):
         """``(carried, n_sketch, exact_at, text)`` for the sketch ``blocks`` (``refine_sketch.sketch_plan``) and
@@ -838,8 +846,16 @@ class KeptBands:
         if why is not None:
             mixer.drop()
             return None, 0, 0, why
-        exact_at = int(mixer.n_rows) - len(self.bands)
         if isinstance(carried, ShardedCarriedBands):
+            if self.unique_bands is not None and self.judged_in_unique is not None and self.occ_in_unique is not None:
+                raw_exact_at = int(mixer.n_rows) - len(self.unique_bands)
+                carried = carried.with_exact_dedup(
+                    raw_exact_at, self.unique_bands, self.judged_in_unique, self.occ_in_unique,
+                    occ_in_judged=self.occ_in_judged,
+                )
+                exact_at = raw_exact_at
+            else:
+                exact_at = int(mixer.n_rows) - len(self.bands)
             needs_narrow = any(
                 hi > lo and ((mk is None) != (mt is None)
                              or (mk is not None and mt is not None and int(mk.shape[0]) != int(mt.shape[0])))
@@ -850,6 +866,7 @@ class KeptBands:
             else:
                 n_sketch = exact_at
         else:
+            exact_at = int(mixer.n_rows) - len(self.bands)
             n_sketch = narrow_kept(carried, self.blocks, blocks)
         mixer.out = None                                # the array now belongs to the caller
         kept = ",".join(str(int(v)) for v in self.sizes)
@@ -1030,7 +1047,7 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
     if refine_step(args) != "face":
         return None
     from .refine_sketch import (KEEP_DEVICE_BYTES, KEEP_HOST_BYTES, SKETCH_KEPT, ChunkMixer, carried_rows,
-                                default_sketch, exact_bands, parse_sketch, sketch_plan)
+                                default_sketch, exact_bands, parse_sketch, sketch_plan, unique_exact_bands)
 
     (l0, l1), (r0, r1) = windows
     h0, h1 = min(l0, r0), max(l1, r1)
@@ -1059,6 +1076,7 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
     blocks, _, _, _ = sketch_plan(left_rel, right_rel, n_occ_rel, sizes, seed=int(args.seed), real=use_real)
     judged, occupied = exact_bands(left_rel, right_rel, n_occ_rel, near)
     bands = np.concatenate([judged, occupied])
+    unique_bands, judged_in_unique, occ_in_unique, occ_in_judged = unique_exact_bands(judged, occupied)
     limit = _device_limit(deck)
     on_device = float(KEEP_DEVICE_BYTES) if not limit else min(float(KEEP_DEVICE_BYTES), FACE_KEEP_FRACTION * limit)
     n_k_mix = len(rows)
@@ -1070,17 +1088,22 @@ def keep_face_bands(args, wfn, sym, mesh, *, windows, deck, n_points_hint: int |
     else:
         slot_of_row = np.empty(len(rows), dtype=np.int64)
         slot_of_row[rows] = np.arange(len(rows))
-    m_rows = carried_rows(blocks, h1 - h0, bands)
-    n_rows = int(m_rows.shape[0])
-    rep_host_bytes = n_k_mix * n_rows * int(wfn.nspinor) * int(wfn.ngkmax) * 16
-    rep_dev_1k = 3 * n_rows * int(wfn.nspinor) * int(wfn.ngkmax) * 16
+    n_sk_rows = sum((hi - lo) if mix is None else int(mix.shape[0]) for lo, hi, mix in blocks if hi > lo)
+    n_rows_rep = n_sk_rows + len(bands)
+    rep_host_bytes = n_k_mix * n_rows_rep * int(wfn.nspinor) * int(wfn.ngkmax) * 16
+    rep_dev_1k = 3 * n_rows_rep * int(wfn.nspinor) * int(wfn.ngkmax) * 16
     use_sharded = int(mesh.devices.size) > 1 and (rep_host_bytes > KEEP_HOST_BYTES or rep_dev_1k > on_device)
+    m_rows = carried_rows(blocks, h1 - h0, unique_bands if use_sharded else bands)
     mixer = ChunkMixer(m_rows, h0, n_k_mix, int(wfn.nspinor), int(wfn.ngkmax), mesh,
                        device_bytes=on_device,
                        row_slots=None if np.array_equal(slot_of_row, np.arange(n_k_mix)) else slot_of_row,
                        sharded=use_sharded)
     kept = KeptBands(mixer=mixer, blocks=blocks, sizes=tuple(int(v) for v in sizes), bands=bands, hull=(h0, h1),
-                     left_rel=left_rel, right_rel=right_rel, n_occ_rel=int(n_occ_rel), seed=int(args.seed))
+                     left_rel=left_rel, right_rel=right_rel, n_occ_rel=int(n_occ_rel), seed=int(args.seed),
+                     unique_bands=(unique_bands if use_sharded else None),
+                     judged_in_unique=(judged_in_unique if use_sharded else None),
+                     occ_in_unique=(occ_in_unique if use_sharded else None),
+                     occ_in_judged=(occ_in_judged if use_sharded else None))
     kept.trs_ibz = trs_ibz
     kept.real_sketch = use_real
     if mixer.host_bytes > KEEP_HOST_BYTES:
@@ -1104,7 +1127,7 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     """
     from .refine_sketch import (KEEP_HOST_BYTES, ShardedCarriedBands, apply_trs_G, carried_rows, default_sketch,
                                 exact_bands, mix_band_chunks, parse_sketch, sketch_plan, spread_mixed,
-                                trs_pair_trim_blocks)
+                                trs_pair_trim_blocks, unique_exact_bands)
 
     h0, h1 = (int(v) for v in hull)
     nk = int(len(kvecs_full))
@@ -1128,6 +1151,7 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
     use_trs = real_sketch and not has_odd_sketch
     judged, occupied = exact_bands(left_rel, right_rel, n_occ_rel, near)
     bands = np.concatenate([judged, occupied])
+    unique_bands, judged_in_unique, occ_in_unique, occ_in_judged = unique_exact_bands(judged, occupied)
     ns, ng = int(wfn.nspinor), int(wfn.ngkmax)
     n_sk = max(int(left[1]), int(right[1]))
     n_ex = len(bands)
@@ -1161,10 +1185,14 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
         def load(lo, hi, rows):
             return wfn.load(bands=(int(lo), int(hi)), k=IBZRows(tuple(int(r) for r in rows)), sharding=spec)
 
-        m_mat = carried_rows(blocks, h1 - h0, bands)
-        rep_bytes = len(read_rows) * int(m_mat.shape[0]) * ns * ng * 16
+        rep_bytes = len(read_rows) * (n_sk + len(bands)) * ns * ng * 16
         use_sharded = int(mesh.devices.size) > 1 and rep_bytes > KEEP_HOST_BYTES
+        m_mat = carried_rows(blocks, h1 - h0, unique_bands if use_sharded else bands)
         carried = mix_band_chunks(load, m_mat, h0, read_rows, ns, ng, mesh, sharded=use_sharded)
+        if use_sharded:
+            carried = carried.with_exact_dedup(
+                n_sk, unique_bands, judged_in_unique, occ_in_unique, occ_in_judged=occ_in_judged,
+            )
         tag = " (TRS IBZ rows, row-sharded)" if (stored_is_trs_ibz and use_sharded) else (
             " (TRS IBZ rows)" if stored_is_trs_ibz else (" (row-sharded)" if use_sharded else ""))
         intake = f"band-sharded chunks of the file{tag}, mixed on the devices" + not_kept
@@ -1308,11 +1336,17 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
 
     read_sketch.psi_shape = (n_sk, ns, ng)
     read_exact.psi_shape = (n_ex, ns, ng)
+    read_exact.exact_dedup = (unique_bands, judged_in_unique, occ_in_unique, occ_in_judged)
     if storage_trs_meta is not None and len(storage_trs_meta[0]) < nk:
         read_sketch.trs_k_indices = storage_trs_meta[0]
         read_sketch.trs_k_parent_pos = storage_trs_meta[1]
         read_sketch.trs_k_is_conj = storage_trs_meta[2]
         read_sketch.trs_k_minus = storage_trs_meta[4]
+        if isinstance(carried, ShardedCarriedBands) or stored_is_trs_ibz:
+            read_exact.trs_k_indices = storage_trs_meta[0]
+            read_exact.trs_k_parent_pos = storage_trs_meta[1]
+            read_exact.trs_k_is_conj = storage_trs_meta[2]
+            read_exact.trs_k_minus = storage_trs_meta[4]
 
     summary = tuple((hi - lo, (hi - lo) if mix is None else int(mix.shape[0]), mix is None)
                     for lo, hi, mix in blocks)
@@ -1321,7 +1355,9 @@ def face_bands(args, wfn, sym, mesh, *, hull, left_rel, right_rel, n_occ_rel, kv
                    n_occ=int(n_occ), left_e=(0, n_j), right_e=(n_j, n_j + n_o), n_occ_e=n_j + n_o,
                    sizes=tuple(int(v) for v in sizes), by_rule=asked is None, blocks=summary, intake=intake,
                    judged=judged - int(left_rel[0]),
-                   lowered_from=None if lowered_from is None else int(lowered_from))
+                   lowered_from=None if lowered_from is None else int(lowered_from),
+                   unique_exact_bands=unique_bands, judged_in_unique=judged_in_unique,
+                   occ_in_unique=occ_in_unique, occ_in_judged=occ_in_judged)
     fb.trs_k_meta = trs_k_meta
     fb.use_trs = bool(trs_k_meta is not None and len(trs_k_meta[0]) < nk)
     return fb
@@ -2496,10 +2532,9 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     from common.collectives import all_gather_processes
     from symmetry_maps import CLOSURE_TOL_DEFAULT, verify_centroid_orbit_closure
 
-    from . import refine_descent as _descent
     from . import refine_face as _face
     from .refine_objective import RefineProblem, release_refine_caches
-    from .refine_probes import draw_probes, project_probes
+    from .refine_probes import draw_probes, project_probes, split_probe_couplings
 
     face = ctx.face
     Rinv, tau, fine = ctx.Rinv, ctx.tau, ctx.fine
@@ -2532,12 +2567,13 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
             couplings=None, q_weight=weights, left=face.left, right=face.right, n_occ=face.n_occ,
             ridge_rel=RIDGE_REL)
         t_p0 = time.perf_counter()
-        validation = problem._replace(
-            couplings=project_probes(problem, qpts, probe_miller, xi_val, fft_grid=fft_grid, mesh=mesh,
-                                     keep_padded=keep_pad_c, card_bytes=ctx.card_bytes))
-        problem = problem._replace(
-            couplings=project_probes(problem, qpts, probe_miller, xi, fft_grid=fft_grid, mesh=mesh,
-                                     keep_padded=keep_pad_c, card_bytes=ctx.card_bytes))
+        # Fuse Call 1 (validation probes) + Call 2 (descent probes) into ONE sweep over the sketched rows!
+        xi_both = np.concatenate([xi_val, xi], axis=1)
+        c_both = project_probes(problem, qpts, probe_miller, xi_both, fft_grid=fft_grid, mesh=mesh,
+                                keep_padded=keep_pad_c, card_bytes=ctx.card_bytes)
+        c_val, c_des = split_probe_couplings(c_both, int(xi_val.shape[1]), mesh, keep_padded=keep_pad_c)
+        validation = problem._replace(couplings=c_val)
+        problem = problem._replace(couplings=c_des)
         exact = None
         if face.n_exact > face.n_judged:
             exact = RefineProblem(
@@ -2583,19 +2619,15 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
             estimated[key] = got
         return estimated[key]
 
-    def objective(trial, lattice):          # an evaluation of the descent: the sketched bands and nothing else
-        t_e = time.perf_counter()
-        out = _face.value_and_grad_face(problem, trial, lattice, mesh=mesh, orbitals=ctx.orbitals,
-                                        route=face_route, budget=ctx.card_bytes)
-        dt = time.perf_counter() - t_e
+    def on_eval(phase: str, trial, out, dt: float) -> None:
         if t_face["evals"] == 0:
             t_face["first"] = dt
         t_face["seconds"] += dt
         t_face["evals"] += 1
-        if len(last_eval) >= 32:
-            last_eval.pop(next(iter(last_eval)))
-        last_eval[key_of(trial)] = (float(out.j_v), float(out.j_x))
-        return out.value, out.grad
+        if phase == "b":
+            if len(last_eval) >= 32:
+                last_eval.pop(next(iter(last_eval)))
+            last_eval[key_of(trial)] = (float(out.j_v), float(out.j_x))
 
     # the estimate costs an evaluation and the exact bands' sum: at every STOP_CHECK_EVERY-th accepted iterate
     accepted = [0]
@@ -2609,10 +2641,16 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
 
     met = estimate_meets if stop_at > 0.0 else None
     t_desc = time.perf_counter()
-    # the descent the face step was measured with: SciPy's L-BFGS-B on J (FACE_DESCENT)
-    descend = _descent.refine_points_scipy if FACE_DESCENT == "scipy" else _descent.refine_points
-    res = descend(objective, rows, fft_grid, Rinv, tau, ctx.avec, fine_lattice=fine,
-                  max_iters=int(args.refine_iterations), stop=STOP_RULE, accept_cap=accept_cap, met=met)
+    # Deterministic 2-phase continuation ([Gamma, diag-edge]@1e-5 -> all-q@1e-9) when enabled
+    # (n_q >= 3, max_iters >= 8, and refine_face.FACE_TWO_PHASE / args.refine_two_phase not False),
+    # descending with SciPy's L-BFGS-B on J (FACE_DESCENT) and keeping L_host warm for final validation.
+    res = _face.refine_face_two_phase(
+        problem, rows, fft_grid, Rinv, tau, ctx.avec,
+        mesh=mesh, fine_lattice=fine, max_iters=int(args.refine_iterations), stop=STOP_RULE,
+        orbitals=ctx.orbitals, route=face_route, budget=ctx.card_bytes, method=FACE_DESCENT,
+        accept_cap=accept_cap, met=met, two_phase=getattr(args, "refine_two_phase", None),
+        on_eval=on_eval,
+    )
     t_desc = time.perf_counter() - t_desc
     # every rank ran the host descent on the replicated J and gradient: one set, or a refusal (32-byte digests)
     every = all_gather_processes(np.frombuffer(hashlib.sha256(np.ascontiguousarray(
@@ -2685,7 +2723,8 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
                    step="face", sketch=tuple(face.sizes), sketch_bands=int(face.n_sketch),
                    exact_bands=int(face.n_exact), x_bands=np.asarray(face.judged, dtype=np.int64),
                    validation_probes=(VALIDATION_PROBES - N_DETERMINISTIC_PROBES, N_DETERMINISTIC_PROBES),
-                   j_v_validation=j_v_val, j_x_validation=j_x_val, estimates=int(t_face["estimates"]))
+                   j_v_validation=j_v_val, j_x_validation=j_x_val, estimates=int(t_face["estimates"]),
+                   two_phase=bool((_face._STATE.get("last_two_phase") or {}).get("used", False)))
     log.info(f"  [refine] J {res.value_start:.6e} -> {res.value:.6e} in {res.n_evals} evaluations "
              f"({len(hist) - 1} iterates, stopped by: {res.stop}; last {STOP_RULE[0]}-iterate decrease {last:.3g}, "
              f"rule < {STOP_RULE[1]:g}); "
