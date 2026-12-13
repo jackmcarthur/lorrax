@@ -19,7 +19,10 @@ acts on μ only, so it is applied afterwards on the sphere, G tile by G tile:
 """
 from __future__ import annotations
 
+import contextlib
 import math
+import os
+import sys
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -2085,6 +2088,629 @@ def _single_pass_peak(tile, read_peak, step_peak, tail_peak, writer, zeta_io):
 
 _DEFAULT_ZSTORE_ASYNC_STAGE_BYTES = 256 << 20
 _MAX_ZSTORE_ASYNC_STAGE_BYTES = 512 << 20
+_ZSTORE_POSIX_IO_CHUNK_BYTES = 16 * 1024 * 1024  # 16 MiB (16x Lustre 1 MiB stripe)
+
+
+def _zstore_is_native_byteorder(dtype: np.dtype) -> bool:
+    bo = np.dtype(dtype).byteorder
+    if bo in ("=", "|"):
+        return True
+    return bo == ("<" if sys.byteorder == "little" else ">")
+
+
+def _zstore_pread_exact(fd: int, dst_arr: np.ndarray, file_offset: int, nbytes: int) -> None:
+    """Read exactly ``nbytes`` from ``fd`` at ``file_offset`` into ``dst_arr`` (pure POSIX, zero-copy)."""
+    if nbytes <= 0:
+        return
+    mv = memoryview(dst_arr).cast("B")
+    if mv.nbytes < nbytes:
+        raise ValueError(f"_zstore_pread_exact: buffer too small ({mv.nbytes} < {nbytes})")
+    use_preadv = hasattr(os, "preadv")
+    pos = 0
+    while pos < nbytes:
+        want = min(_ZSTORE_POSIX_IO_CHUNK_BYTES, nbytes - pos)
+        if use_preadv:
+            got = os.preadv(fd, [mv[pos : pos + want]], file_offset + pos)
+            if got <= 0:
+                raise EOFError(
+                    f"Short POSIX preadv at offset {file_offset + pos} "
+                    f"(read {pos}/{nbytes} bytes)"
+                )
+            pos += got
+        else:
+            chunk = os.pread(fd, want, file_offset + pos)
+            if not chunk:
+                raise EOFError(
+                    f"Short POSIX pread at offset {file_offset + pos} "
+                    f"(read {pos}/{nbytes} bytes)"
+                )
+            mv[pos : pos + len(chunk)] = chunk
+            pos += len(chunk)
+
+
+def _probe_contiguous_zstore_dataset(
+    path: str,
+    expected_shape: tuple[int, int, int, int],
+    *,
+    expected_dtype=np.complex128,
+    mesh: Mesh | None = None,
+) -> dict | None:
+    """Collectively probe whether ``ZStore`` dataset ``'Z'`` is raw contiguous native-endian.
+
+    Performs ONE rank-0 ``open_h5_settled`` read and broadcasts metadata to all ranks.
+    Returns ``{'offset': int, 'shape': (n_Gt, Q, slots, g_tile), 'dtype': str}`` or
+    ``None`` when chunked, filtered, non-native endian, uncommitted, or short.
+    """
+    from file_io.commit_state import assert_committed, open_h5_settled, rank0_read_payload
+
+    path_s = os.fspath(path)
+    want_shape = tuple(int(s) for s in expected_shape)
+    want_dt = np.dtype(expected_dtype)
+
+    def _read():
+        if not os.path.exists(path_s):
+            return None
+        try:
+            with open_h5_settled(path_s, "r") as f:
+                assert_committed(f, path=path_s)
+                if "Z" not in f:
+                    return None
+                ds = f["Z"]
+                if ds.ndim != 4 or tuple(int(s) for s in ds.shape) != want_shape:
+                    return None
+                if (ds.chunks is not None
+                        or ds.compression is not None
+                        or bool(ds.fletcher32)
+                        or bool(ds.shuffle)
+                        or ds.scaleoffset is not None):
+                    return None
+                dt = np.dtype(ds.dtype)
+                if not _zstore_is_native_byteorder(dt) or dt != want_dt:
+                    return None
+                off = ds.id.get_offset()
+                if off is None or int(off) < 0:
+                    return None
+                need = int(off) + math.prod(want_shape) * int(dt.itemsize)
+                if int(os.stat(path_s).st_size) < need:
+                    return None
+                return {
+                    "offset": int(off),
+                    "shape": want_shape,
+                    "dtype": dt.str,
+                }
+        except Exception:
+            return None
+
+    return rank0_read_payload(
+        path_s, stage="zstore.posix_probe", read=_read, mesh=mesh,
+    )
+
+
+def _slice_bounds(sl, extent: int) -> tuple[int, int]:
+    if isinstance(sl, slice):
+        start, stop, step = sl.indices(int(extent))
+        if step != 1:
+            raise ValueError(f"ZStore POSIX prefetcher requires contiguous slice step=1, got {sl!r}")
+        return int(start), int(stop)
+    idx = int(sl)
+    return idx, idx + 1
+
+
+class _ZStorePosixTilePrefetcher:
+    """Double-buffered pure-POSIX ``os.pread`` background tile prefetcher for ``ZStore``.
+
+    Zero MPI, zero HDF5, and zero JAX/NCCL calls execute on the single worker thread:
+    the worker fills the inactive host NumPy buffer slot for ``tile(t + 1)`` via
+    ``_zstore_pread_exact`` while the main thread transfers ``tile(t)`` through
+    ``common.collectives.restore_from_host`` (``<= 256-512 MiB`` strip-chunked H2D)
+    and runs GPU tile compute.
+    """
+
+    def __init__(
+        self,
+        path: str,
+        *,
+        file_offset: int,
+        n_Gt: int,
+        Q: int,
+        Q_pad: int,
+        slots: int,
+        g_tile: int,
+        P_: int,
+        mesh: Mesh,
+        face_layout: bool,
+        single_q: bool,
+        global_shape: tuple[int, int, int, int],
+        sharding: NamedSharding,
+        dev_plans: list[tuple[object, int, int, int, int, tuple[int, int, int, int]]],
+        dtype=np.complex128,
+    ) -> None:
+        self._path = os.fspath(path)
+        self._file_offset = int(file_offset)
+        self._n_Gt = int(n_Gt)
+        self._Q = int(Q)
+        self._Q_pad = int(Q_pad)
+        self._slots = int(slots)
+        self._g_tile = int(g_tile)
+        self._P = int(P_)
+        self._mesh = mesh
+        self._face_layout = bool(face_layout)
+        self._single_q = bool(single_q)
+        self.mode_key = (self._face_layout, self._single_q)
+        self._global_shape = tuple(int(s) for s in global_shape)
+        self._sharding = sharding
+        self._dev_plans = list(dev_plans)
+        self._dtype = np.dtype(dtype)
+        self._itemsize = int(self._dtype.itemsize)
+        self._is_cpu = any(getattr(d, "platform", "cpu") == "cpu" for d in mesh.local_devices)
+        self._fd: int | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._buf_slots: tuple[list[tuple[object, np.ndarray]], list[tuple[object, np.ndarray]]] | None = None
+        self._active_slot: int = 0
+        self._pending: tuple[tuple[int, int | None], int, object] | None = None
+        self._closed = False
+        self.tiles_prefetched: int = 0
+        self.tiles_served_from_prefetch: int = 0
+
+    @classmethod
+    def try_open(
+        cls,
+        store: "ZStore",
+        *,
+        single_q: bool,
+        host_avail_bytes: float | None = None,
+    ) -> "_ZStorePosixTilePrefetcher | None":
+        """Collectively probe dataset contiguity and host RAM headroom; return unopened prefetcher or ``None``."""
+        dt = np.dtype(np.complex128)
+        if not _zstore_is_native_byteorder(dt):
+            return None
+        face_layout = getattr(store, "_read_layout", "q") == "face"
+        single_q_b = bool(single_q)
+        slots = int(store.n_batch) * int(store.b)
+        if face_layout:
+            global_shape = (1, 1 if single_q_b else int(store.Q), slots, int(store.g_tile))
+            spec = P(None, None, _XY, None)
+        else:
+            global_shape = (1, int(store.P) if single_q_b else int(store.Q_pad), slots, int(store.g_tile))
+            spec = P(None, _XY, None, None)
+        sharding = NamedSharding(store.mesh, spec)
+        try:
+            idx_map = sharding.devices_indices_map(global_shape)
+        except Exception:
+            return None
+        dev_plans = []
+        tile_bytes_proc = 0
+        for dev in store.mesh.local_devices:
+            sl = idx_map[dev]
+            if len(sl) != 4:
+                return None
+            t_lo, t_hi = _slice_bounds(sl[0], global_shape[0])
+            q_lo, q_hi = _slice_bounds(sl[1], global_shape[1])
+            mu_lo, mu_hi = _slice_bounds(sl[2], global_shape[2])
+            g_lo, g_hi = _slice_bounds(sl[3], global_shape[3])
+            if (t_lo, t_hi) != (0, 1) or (g_lo, g_hi) != (0, int(store.g_tile)):
+                return None
+            loc_shape = (1, q_hi - q_lo, mu_hi - mu_lo, int(store.g_tile))
+            dev_plans.append((dev, q_lo, q_hi, mu_lo, mu_hi, loc_shape))
+            tile_bytes_proc += math.prod(loc_shape) * int(dt.itemsize)
+        if not dev_plans or tile_bytes_proc <= 0:
+            return None
+        if host_avail_bytes is None:
+            from common.gpu_utils import host_bytes_per_process
+            avail = float(host_bytes_per_process(0.9))
+        else:
+            avail = float(host_avail_bytes)
+        # Need room for 2 reusable host tile buffers plus comfortable headroom.
+        if avail < 2.5 * float(tile_bytes_proc):
+            return None
+        ds_shape = (int(store.n_Gt), int(store.Q), slots, int(store.g_tile))
+        info = _probe_contiguous_zstore_dataset(
+            store.path, ds_shape, expected_dtype=dt, mesh=store.mesh,
+        )
+        if info is None:
+            return None
+        return cls(
+            store.path,
+            file_offset=int(info["offset"]),
+            n_Gt=int(store.n_Gt),
+            Q=int(store.Q),
+            Q_pad=int(store.Q_pad),
+            slots=slots,
+            g_tile=int(store.g_tile),
+            P_=int(store.P),
+            mesh=store.mesh,
+            face_layout=face_layout,
+            single_q=single_q_b,
+            global_shape=global_shape,
+            sharding=sharding,
+            dev_plans=dev_plans,
+            dtype=dt,
+        )
+
+    def __enter__(self) -> "_ZStorePosixTilePrefetcher":
+        self._fd = os.open(self._path, os.O_RDONLY)
+        try:
+            slot0 = [(dev, np.empty(sh, dtype=self._dtype, order="C"))
+                     for dev, _, _, _, _, sh in self._dev_plans]
+            slot1 = [(dev, np.empty(sh, dtype=self._dtype, order="C"))
+                     for dev, _, _, _, _, sh in self._dev_plans]
+            self._buf_slots = (slot0, slot1)
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="zstore-pread",
+            )
+            self._closed = False
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close(suppress_error=(exc_type is not None))
+
+    def _read_into_slot(self, slot_idx: int, t: int, q_idx: int | None) -> None:
+        fd = self._fd
+        slots_pair = self._buf_slots
+        if fd is None or slots_pair is None:
+            raise RuntimeError("_ZStorePosixTilePrefetcher is closed")
+        bufs = slots_pair[slot_idx]
+        row_bytes = self._g_tile * self._itemsize
+        q_stride = self._slots * row_bytes
+        t_stride = self._Q * q_stride
+        t_base = self._file_offset + t * t_stride
+        if self._face_layout:
+            if self._single_q:
+                q_base = t_base + int(q_idx) * q_stride
+                for (_, _, _, mu_lo, mu_hi, _), (_, buf) in zip(self._dev_plans, bufs):
+                    _zstore_pread_exact(
+                        fd, buf, q_base + mu_lo * row_bytes, (mu_hi - mu_lo) * row_bytes,
+                    )
+            else:
+                for (_, _, _, mu_lo, mu_hi, _), (_, buf) in zip(self._dev_plans, bufs):
+                    if mu_lo == 0 and mu_hi == self._slots:
+                        _zstore_pread_exact(fd, buf, t_base, self._Q * q_stride)
+                    else:
+                        nbytes = (mu_hi - mu_lo) * row_bytes
+                        for qi in range(self._Q):
+                            _zstore_pread_exact(
+                                fd, buf[0, qi],
+                                t_base + qi * q_stride + mu_lo * row_bytes,
+                                nbytes,
+                            )
+        else:
+            if self._single_q:
+                q_base = t_base + int(q_idx) * q_stride
+                for (_, q_lo, _, _, _, _), (_, buf) in zip(self._dev_plans, bufs):
+                    if q_lo == 0:
+                        _zstore_pread_exact(fd, buf, q_base, q_stride)
+                    else:
+                        buf.fill(0)
+            else:
+                for (_, q_lo, q_hi, _, _, _), (_, buf) in zip(self._dev_plans, bufs):
+                    valid_q = max(0, min(q_hi, self._Q) - q_lo)
+                    if valid_q > 0:
+                        _zstore_pread_exact(
+                            fd, buf[0, :valid_q],
+                            t_base + q_lo * q_stride,
+                            valid_q * q_stride,
+                        )
+                    if valid_q < (q_hi - q_lo):
+                        buf[0, valid_q:] = 0
+
+    def _drain_pending(self, *, suppress_error: bool = False) -> None:
+        pending = self._pending
+        self._pending = None
+        if pending is not None:
+            _, _, fut = pending
+            try:
+                fut.result()
+            except BaseException:
+                if not suppress_error:
+                    raise
+
+    def _validate_key(self, t: int, q_idx: int | None) -> tuple[int, int | None]:
+        t_i = int(t)
+        if not (0 <= t_i < self._n_Gt):
+            raise IndexError(f"ZStore tile t={t_i} out of range [0, {self._n_Gt})")
+        if self._single_q:
+            if q_idx is None:
+                raise ValueError("ZStore single-q prefetcher requires q_idx")
+            q_i = int(q_idx)
+            if not (0 <= q_i < self._Q):
+                raise IndexError(f"ZStore q_idx={q_i} out of range [0, {self._Q})")
+            return t_i, q_i
+        if q_idx is not None:
+            raise ValueError("ZStore multi-q prefetcher cannot take q_idx")
+        return t_i, None
+
+    def prefetch(self, t: int, q_idx: int | None = None) -> None:
+        """Schedule pure-POSIX background read of ``(t, q_idx)`` into the inactive buffer slot."""
+        key = self._validate_key(t, q_idx)
+        if self._pending is not None:
+            if self._pending[0] == key:
+                return
+            self._drain_pending()
+        if self._executor is None or self._closed:
+            raise RuntimeError("_ZStorePosixTilePrefetcher.prefetch called on closed prefetcher")
+        next_slot = 1 - self._active_slot
+        fut = self._executor.submit(self._read_into_slot, next_slot, key[0], key[1])
+        self._pending = (key, next_slot, fut)
+        self.tiles_prefetched += 1
+
+    def take_to_device(self, t: int, q_idx: int | None = None) -> jax.Array:
+        """Await (or synchronously read) ``(t, q_idx)`` and place onto device via ``restore_from_host``."""
+        from common.collectives import HostSpill, restore_from_host
+
+        key = self._validate_key(t, q_idx)
+        if self._pending is not None and self._pending[0] == key:
+            _, slot_idx, fut = self._pending
+            self._pending = None
+            fut.result()
+            self._active_slot = slot_idx
+            self.tiles_served_from_prefetch += 1
+        else:
+            self._drain_pending()
+            slot_idx = 1 - self._active_slot
+            self._read_into_slot(slot_idx, key[0], key[1])
+            self._active_slot = slot_idx
+        if self._buf_slots is None:
+            raise RuntimeError("_ZStorePosixTilePrefetcher is closed")
+        slot_bufs = self._buf_slots[self._active_slot]
+        if self._is_cpu:
+            shards = [(dev, buf.copy()) for dev, buf in slot_bufs]
+        else:
+            shards = list(slot_bufs)
+        return restore_from_host(
+            HostSpill(
+                shape=self._global_shape,
+                sharding=self._sharding,
+                shards=shards,
+            ),
+            consume=True,
+        )
+
+    def close(self, *, suppress_error: bool = False) -> None:
+        if self._closed and self._fd is None and self._executor is None:
+            return
+        self._closed = True
+        drain_err = None
+        try:
+            self._drain_pending(suppress_error=suppress_error)
+        except BaseException as exc:
+            drain_err = exc
+        finally:
+            if self._executor is not None:
+                try:
+                    self._executor.shutdown(wait=True)
+                finally:
+                    self._executor = None
+            if self._fd is not None:
+                fd = self._fd
+                self._fd = None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._buf_slots = None
+        if drain_err is not None and not suppress_error:
+            raise drain_err
+
+
+class _ZStorePosixBatchPrefetcher:
+    """1-buffer pure-POSIX ``os.pread`` prefetcher for Tier-3 Pass-2 ``write_batch(accumulate=True)``."""
+
+    def __init__(
+        self,
+        path: str,
+        *,
+        file_offset: int,
+        n_Gt: int,
+        Q: int,
+        n_batch: int,
+        b: int,
+        g_tile: int,
+        mesh: Mesh,
+        global_shape: tuple[int, int, int, int],
+        sharding: NamedSharding,
+        dev_plans: list[tuple[object, int, int, tuple[int, int, int, int]]],
+        dtype=np.complex128,
+    ) -> None:
+        self._path = os.fspath(path)
+        self._file_offset = int(file_offset)
+        self._n_Gt = int(n_Gt)
+        self._Q = int(Q)
+        self._n_batch = int(n_batch)
+        self._b = int(b)
+        self._slots = self._n_batch * self._b
+        self._g_tile = int(g_tile)
+        self._mesh = mesh
+        self._global_shape = tuple(int(s) for s in global_shape)
+        self._sharding = sharding
+        self._dev_plans = list(dev_plans)
+        self._dtype = np.dtype(dtype)
+        self._itemsize = int(self._dtype.itemsize)
+        self._is_cpu = any(getattr(d, "platform", "cpu") == "cpu" for d in mesh.local_devices)
+        self._fd: int | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._bufs: list[tuple[object, np.ndarray]] | None = None
+        self._pending: tuple[int, object] | None = None
+        self._closed = False
+        self.batches_prefetched: int = 0
+        self.batches_served_from_prefetch: int = 0
+
+    @classmethod
+    def try_open(
+        cls,
+        store: "ZStore",
+        *,
+        host_avail_bytes: float | None = None,
+    ) -> "_ZStorePosixBatchPrefetcher | None":
+        dt = np.dtype(np.complex128)
+        if not _zstore_is_native_byteorder(dt):
+            return None
+        global_shape = (int(store.n_Gt), int(store.Q), int(store.b), int(store.g_tile))
+        sharding = NamedSharding(store.mesh, P(None, None, _XY, None))
+        try:
+            idx_map = sharding.devices_indices_map(global_shape)
+        except Exception:
+            return None
+        dev_plans = []
+        batch_bytes_proc = 0
+        for dev in store.mesh.local_devices:
+            sl = idx_map[dev]
+            if len(sl) != 4:
+                return None
+            mu_lo, mu_hi = _slice_bounds(sl[2], global_shape[2])
+            loc_shape = (int(store.n_Gt), int(store.Q), mu_hi - mu_lo, int(store.g_tile))
+            dev_plans.append((dev, mu_lo, mu_hi, loc_shape))
+            batch_bytes_proc += math.prod(loc_shape) * int(dt.itemsize)
+        if not dev_plans or batch_bytes_proc <= 0:
+            return None
+        if host_avail_bytes is None:
+            from common.gpu_utils import host_bytes_per_process
+            avail = float(host_bytes_per_process(0.9))
+        else:
+            avail = float(host_avail_bytes)
+        if avail < 2.5 * float(batch_bytes_proc):
+            return None
+        slots = int(store.n_batch) * int(store.b)
+        info = _probe_contiguous_zstore_dataset(
+            store.path,
+            (int(store.n_Gt), int(store.Q), slots, int(store.g_tile)),
+            expected_dtype=dt,
+            mesh=store.mesh,
+        )
+        if info is None:
+            return None
+        return cls(
+            store.path,
+            file_offset=int(info["offset"]),
+            n_Gt=int(store.n_Gt),
+            Q=int(store.Q),
+            n_batch=int(store.n_batch),
+            b=int(store.b),
+            g_tile=int(store.g_tile),
+            mesh=store.mesh,
+            global_shape=global_shape,
+            sharding=sharding,
+            dev_plans=dev_plans,
+            dtype=dt,
+        )
+
+    def __enter__(self) -> "_ZStorePosixBatchPrefetcher":
+        self._fd = os.open(self._path, os.O_RDONLY)
+        try:
+            self._bufs = [
+                (dev, np.empty(sh, dtype=self._dtype, order="C"))
+                for dev, _, _, sh in self._dev_plans
+            ]
+            self._executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="zstore-batch-pread",
+            )
+            self._closed = False
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close(suppress_error=(exc_type is not None))
+
+    def _read_batch_into_bufs(self, beta: int) -> None:
+        fd = self._fd
+        bufs = self._bufs
+        if fd is None or bufs is None:
+            raise RuntimeError("_ZStorePosixBatchPrefetcher is closed")
+        row_bytes = self._g_tile * self._itemsize
+        q_stride = self._slots * row_bytes
+        t_stride = self._Q * q_stride
+        base_mu = int(beta) * self._b
+        for (_, mu_lo, mu_hi, _), (_, buf) in zip(self._dev_plans, bufs):
+            nbytes = (mu_hi - mu_lo) * row_bytes
+            mu_off = (base_mu + mu_lo) * row_bytes
+            for t in range(self._n_Gt):
+                t_base = self._file_offset + t * t_stride + mu_off
+                for qi in range(self._Q):
+                    _zstore_pread_exact(fd, buf[t, qi], t_base + qi * q_stride, nbytes)
+
+    def _drain_pending(self, *, suppress_error: bool = False) -> None:
+        pending = self._pending
+        self._pending = None
+        if pending is not None:
+            _, fut = pending
+            try:
+                fut.result()
+            except BaseException:
+                if not suppress_error:
+                    raise
+
+    def prefetch(self, beta: int) -> None:
+        beta_i = int(beta)
+        if not (0 <= beta_i < self._n_batch):
+            raise IndexError(f"ZStore batch beta={beta_i} out of range [0, {self._n_batch})")
+        if self._pending is not None:
+            if self._pending[0] == beta_i:
+                return
+            self._drain_pending()
+        if self._executor is None or self._closed:
+            raise RuntimeError("_ZStorePosixBatchPrefetcher.prefetch called on closed prefetcher")
+        fut = self._executor.submit(self._read_batch_into_bufs, beta_i)
+        self._pending = (beta_i, fut)
+        self.batches_prefetched += 1
+
+    def take_to_device(self, beta: int) -> jax.Array:
+        from common.collectives import HostSpill, restore_from_host
+
+        beta_i = int(beta)
+        if not (0 <= beta_i < self._n_batch):
+            raise IndexError(f"ZStore batch beta={beta_i} out of range [0, {self._n_batch})")
+        if self._pending is not None and self._pending[0] == beta_i:
+            _, fut = self._pending
+            self._pending = None
+            fut.result()
+            self.batches_served_from_prefetch += 1
+        else:
+            self._drain_pending()
+            self._read_batch_into_bufs(beta_i)
+        if self._bufs is None:
+            raise RuntimeError("_ZStorePosixBatchPrefetcher is closed")
+        if self._is_cpu:
+            shards = [(dev, buf.copy()) for dev, buf in self._bufs]
+        else:
+            shards = list(self._bufs)
+        return restore_from_host(
+            HostSpill(
+                shape=self._global_shape,
+                sharding=self._sharding,
+                shards=shards,
+            ),
+            consume=True,
+        )
+
+    def close(self, *, suppress_error: bool = False) -> None:
+        if self._closed and self._fd is None and self._executor is None:
+            return
+        self._closed = True
+        drain_err = None
+        try:
+            self._drain_pending(suppress_error=suppress_error)
+        except BaseException as exc:
+            drain_err = exc
+        finally:
+            if self._executor is not None:
+                try:
+                    self._executor.shutdown(wait=True)
+                finally:
+                    self._executor = None
+            if self._fd is not None:
+                fd = self._fd
+                self._fd = None
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            self._bufs = None
+        if drain_err is not None and not suppress_error:
+            raise drain_err
 
 
 def _safe_delete_array(arr) -> None:
@@ -2188,6 +2814,12 @@ class ZStore:
         self.t_write = 0.0
         self.t_read = 0.0
         self._is_ffi_disk = False
+        self._io = None
+        self._tile_prefetcher: _ZStorePosixTilePrefetcher | None = None
+        self._tile_prefetcher_probed: tuple[bool, bool] | None = None
+        self._batch_prefetcher: _ZStorePosixBatchPrefetcher | None = None
+        self._posix_tiles_read: int = 0
+        self._slabio_tiles_read: int = 0
         if self.placement == 'host':
             # One tile-major numpy block per addressable device, exact bytes
             # (Q·n_batch·c·N_G·16 per rank): a G tile's rows for every batch
@@ -2261,7 +2893,8 @@ class ZStore:
             self._prev_ffi_tiled = None
             t0 = time.perf_counter()
             try:
-                self._io.sync_writes()
+                if self._io is not None:
+                    self._io.sync_writes()
             except BaseException:
                 if not suppress_error:
                     raise
@@ -2355,6 +2988,160 @@ class ZStore:
                         np.copyto(buf[0, 0], np.asarray(raw_q_c_gt_g[q0, c0:c0 + cn, gt0, g0:g0 + gn_g]))
                         self._io.write_slab('Z', buf, offset=(gt0, q0, base_mu + c0, g0))
 
+    def _ensure_io(self, mode: str) -> None:
+        """Ensure disk ``self._io`` is open in a compatible mode ('r' or 'a')."""
+        if self.placement != 'disk':
+            return
+        from file_io.slab_io import SlabIO
+        from file_io._slab_io_ffi import _FfiBackend
+        if self._io is not None:
+            if mode == 'r' or getattr(self._io, 'mode', 'w') != 'r':
+                return
+            self._io.close()
+            self._io = None
+        self._io = SlabIO(self.path, mode=mode, mesh=self.mesh)
+        self._is_ffi_disk = isinstance(getattr(self._io, "_backend", None), _FfiBackend)
+        if mode != 'r':
+            self._io.create_dataset(
+                'Z',
+                shape=(self.n_Gt, self.Q, self.n_batch * self.b, self.g_tile),
+                dtype=np.complex128,
+            )
+
+    def _seal_disk_for_posix_probe(self) -> None:
+        """Flush and close any writable ``SlabIO`` handle so rank-0 HDF5 probe sees committed data."""
+        self._wait_async()
+        if self.placement == 'disk' and self._io is not None:
+            self._io.sync_writes()
+            if getattr(self._io, 'mode', 'w') != 'r':
+                self._io.close()
+                self._io = None
+
+    def open_read_prefetcher(
+        self,
+        *,
+        single_q: bool = False,
+        host_avail_bytes: float | None = None,
+    ) -> bool:
+        """Collectively probe & open the pure-POSIX double-buffered tile prefetcher.
+
+        Returns ``True`` if pure-POSIX prefetch is active, ``False`` if ``SlabIO``
+        fallback will be used (non-contiguous/filtered dataset, tight host RAM,
+        or host-placed store).
+        """
+        if self.placement != 'disk' or self._closed:
+            return False
+        face_layout = getattr(self, '_read_layout', 'q') == 'face'
+        mode_key = (bool(face_layout), bool(single_q))
+        if self._tile_prefetcher is not None:
+            if self._tile_prefetcher.mode_key == mode_key:
+                return True
+            self.close_read_prefetcher()
+        self.close_batch_prefetcher()
+        self._seal_disk_for_posix_probe()
+        pf = _ZStorePosixTilePrefetcher.try_open(
+            self, single_q=bool(single_q), host_avail_bytes=host_avail_bytes,
+        )
+        self._tile_prefetcher_probed = mode_key
+        if pf is None:
+            return False
+        pf.__enter__()
+        self._tile_prefetcher = pf
+        return True
+
+    def close_read_prefetcher(self, *, suppress_error: bool = False) -> None:
+        """Drain & close the active POSIX tile prefetcher (guaranteed ``os.close``)."""
+        pf = self._tile_prefetcher
+        self._tile_prefetcher = None
+        self._tile_prefetcher_probed = None
+        if pf is not None:
+            pf.close(suppress_error=suppress_error)
+
+    @contextlib.contextmanager
+    def read_prefetch_session(
+        self,
+        *,
+        single_q: bool = False,
+        host_avail_bytes: float | None = None,
+    ):
+        """Scoped pure-POSIX double-buffered tile prefetcher with guaranteed cleanup."""
+        active = self.open_read_prefetcher(
+            single_q=single_q, host_avail_bytes=host_avail_bytes,
+        )
+        exc_seen = False
+        try:
+            yield active
+        except BaseException:
+            exc_seen = True
+            raise
+        finally:
+            self.close_read_prefetcher(suppress_error=exc_seen)
+
+    def prefetch_tile(self, t: int, *, q_idx: int | None = None) -> bool:
+        """Schedule background pure-POSIX read of tile ``(t, q_idx)`` into the inactive host buffer."""
+        if self.placement != 'disk' or self._closed:
+            return False
+        single_q = q_idx is not None
+        face_layout = getattr(self, '_read_layout', 'q') == 'face'
+        mode_key = (bool(face_layout), bool(single_q))
+        if self._tile_prefetcher is None:
+            if self._tile_prefetcher_probed == mode_key:
+                return False
+            if not self.open_read_prefetcher(single_q=single_q):
+                return False
+        elif self._tile_prefetcher.mode_key != mode_key:
+            if not self.open_read_prefetcher(single_q=single_q):
+                return False
+        self._tile_prefetcher.prefetch(int(t), None if q_idx is None else int(q_idx))
+        return True
+
+    def open_batch_prefetcher(self, *, host_avail_bytes: float | None = None) -> bool:
+        """Collectively probe & open the 1-buffer POSIX prefetcher for Pass-2 ``accumulate=True``."""
+        if self.placement != 'disk' or self._closed:
+            return False
+        if self._batch_prefetcher is not None:
+            return True
+        self.close_read_prefetcher()
+        self._seal_disk_for_posix_probe()
+        pf = _ZStorePosixBatchPrefetcher.try_open(
+            self, host_avail_bytes=host_avail_bytes,
+        )
+        # Reopen SlabIO in append mode for Pass-2 main-thread collective writes
+        # AFTER the serial rank-0 HDF5 probe has closed (zero cross-stack conflict).
+        self._ensure_io('a')
+        if pf is None:
+            return False
+        pf.__enter__()
+        self._batch_prefetcher = pf
+        return True
+
+    def close_batch_prefetcher(self, *, suppress_error: bool = False) -> None:
+        """Drain & close the Pass-2 POSIX batch prefetcher (guaranteed ``os.close``)."""
+        pf = self._batch_prefetcher
+        self._batch_prefetcher = None
+        if pf is not None:
+            pf.close(suppress_error=suppress_error)
+
+    @contextlib.contextmanager
+    def batch_prefetch_session(self, *, host_avail_bytes: float | None = None):
+        """Scoped Pass-2 ``accumulate=True`` POSIX batch prefetcher with guaranteed cleanup."""
+        active = self.open_batch_prefetcher(host_avail_bytes=host_avail_bytes)
+        exc_seen = False
+        try:
+            yield active
+        except BaseException:
+            exc_seen = True
+            raise
+        finally:
+            self.close_batch_prefetcher(suppress_error=exc_seen)
+
+    def prefetch_batch(self, beta: int) -> bool:
+        """Schedule background pure-POSIX read of Pass-2 prior batch ``beta``."""
+        if self.placement != 'disk' or self._batch_prefetcher is None or self._closed:
+            return False
+        self._batch_prefetcher.prefetch(int(beta))
+        return True
+
     # -- write ------------------------------------------------------------
     def write_batch(self, beta: int, rows: jax.Array, *,
                     accumulate: bool = False, consume_rows: bool = False) -> None:
@@ -2362,7 +3149,7 @@ class ZStore:
 
         When ``accumulate=True`` (Tier-3 multi-pass streaming), adds ``rows``
         into the existing batch slab in place (host ``+=`` or disk
-        ``sync_writes -> read_slab -> add -> write_slab``).
+        ``sync_writes -> read_slab/POSIX prefetch -> add -> write_slab``).
 
         With ``async_write=True``, at most ONE batch is ever in flight on the
         dedicated writer thread, reusing ONE host staging buffer capped at
@@ -2374,6 +3161,11 @@ class ZStore:
         beta_i = int(beta)
         acc_b = bool(accumulate)
         consume_b = bool(consume_rows)
+        if self.placement == 'disk':
+            self.close_read_prefetcher()
+            if not acc_b:
+                self.close_batch_prefetcher()
+            self._ensure_io('a')
         if self.placement == 'host':
             shards = list(rows.addressable_shards)
             shard_elems = self.Q * self.c * self.n_Gt * self.g_tile
@@ -2428,21 +3220,32 @@ class ZStore:
                         _safe_delete_array(rows)
         else:
             if acc_b:
+                prev = None
+                tiled = None
                 try:
                     self._io.sync_writes()
-                    prev = self._io.read_slab(
-                        'Z',
-                        shape=(self.n_Gt, self.Q, self.b, self.g_tile),
-                        offset=(0, 0, beta_i * self.b, 0),
-                        mesh=self.mesh,
-                        partition_spec=P(None, None, _XY, None),
-                    )
+                    if self._batch_prefetcher is not None:
+                        prev = self._batch_prefetcher.take_to_device(beta_i)
+                    else:
+                        prev = self._io.read_slab(
+                            'Z',
+                            shape=(self.n_Gt, self.Q, self.b, self.g_tile),
+                            offset=(0, 0, beta_i * self.b, 0),
+                            mesh=self.mesh,
+                            partition_spec=P(None, None, _XY, None),
+                        )
                     tiled = _tile_rows_add(
                         self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(prev, rows)
+                    prev = None  # donated to _tile_rows_add
                     self.bytes_read += self.Q * self.b * self.n_Gt * self.g_tile * 16
                     self._io.write_slab('Z', tiled, offset=(0, 0, beta_i * self.b, 0))
                     jax.block_until_ready(tiled)
+                    if self._batch_prefetcher is not None:
+                        # Flush main-thread MPI-IO write before caller schedules next POSIX batch read.
+                        self._io.sync_writes()
                 finally:
+                    _safe_delete_array(prev)
+                    _safe_delete_array(tiled)
                     if consume_b:
                         _safe_delete_array(rows)
             elif self._is_ffi_disk:
@@ -2543,7 +3346,7 @@ class ZStore:
         multi-channel fit drains each store before the next one writes.
         """
         self._wait_async()
-        if self.placement == 'disk':
+        if self.placement == 'disk' and self._io is not None:
             self._io.sync_writes()
 
     # -- read -------------------------------------------------------------
@@ -2566,25 +3369,33 @@ class ZStore:
         face_layout = getattr(self, '_read_layout', 'q') == 'face'
         q_count = 1 if single_q else self.Q
         if self.placement == 'disk':
-            self._io.sync_writes()
-            if face_layout:
-                raw = self._io.read_slab(
-                    'Z', shape=(1, q_count, self.n_batch * self.b, self.g_tile),
-                    offset=(t, q_i if single_q else 0, 0, 0), mesh=self.mesh,
-                    partition_spec=P(None, None, _XY, None))
-            elif single_q:
-                raw = self._io.read_slab(
-                    'Z', shape=(1, self.P, self.n_batch * self.b, self.g_tile),
-                    offset=(t, q_i, 0, 0),
-                    valid_shape=(1, 1, self.n_batch * self.b, self.g_tile),
-                    mesh=self.mesh,
-                    partition_spec=P(None, _XY, None, None))
+            pf = self._tile_prefetcher
+            if pf is not None and pf.mode_key == (face_layout, single_q):
+                raw = pf.take_to_device(t, q_i if single_q else None)
+                self._posix_tiles_read += 1
             else:
-                raw = self._io.read_slab(
-                    'Z', shape=(1, self.Q_pad, self.n_batch * self.b, self.g_tile),
-                    offset=(t, 0, 0, 0), mesh=self.mesh,
-                    partition_spec=P(None, _XY, None, None))
+                self._ensure_io('r')
+                self._io.sync_writes()
+                if face_layout:
+                    raw = self._io.read_slab(
+                        'Z', shape=(1, q_count, self.n_batch * self.b, self.g_tile),
+                        offset=(t, q_i if single_q else 0, 0, 0), mesh=self.mesh,
+                        partition_spec=P(None, None, _XY, None))
+                elif single_q:
+                    raw = self._io.read_slab(
+                        'Z', shape=(1, self.P, self.n_batch * self.b, self.g_tile),
+                        offset=(t, q_i, 0, 0),
+                        valid_shape=(1, 1, self.n_batch * self.b, self.g_tile),
+                        mesh=self.mesh,
+                        partition_spec=P(None, _XY, None, None))
+                else:
+                    raw = self._io.read_slab(
+                        'Z', shape=(1, self.Q_pad, self.n_batch * self.b, self.g_tile),
+                        offset=(t, 0, 0, 0), mesh=self.mesh,
+                        partition_spec=P(None, _XY, None, None))
+                self._slabio_tiles_read += 1
             out = move(raw)
+            del raw
         else:
             nc = self.n_batch * self.c
             if single_q:
@@ -2601,6 +3412,7 @@ class ZStore:
                 self.mesh, P(None, _XY, None), (q_count, self.P * nc, self.g_tile),
                 tiles_loc)
             out = move(local)
+            del local
         # Store slot order → packed centroid order (a prefix for contiguous
         # batches, a gather for orbit batches).
         from common.collectives import device_put_process_local_cached
@@ -2623,6 +3435,10 @@ class ZStore:
         except BaseException as exc:
             write_err = exc
         finally:
+            try:
+                self.close_read_prefetcher(suppress_error=True)
+            finally:
+                self.close_batch_prefetcher(suppress_error=True)
             if self._exec_finalizer is not None:
                 self._exec_finalizer.detach()
                 self._exec_finalizer = None
@@ -2633,9 +3449,13 @@ class ZStore:
             if self.placement == 'host':
                 self._host.clear()
             else:
-                self._io.close()
+                if self._io is not None:
+                    self._io.close()
+                    self._io = None
+                else:
+                    from common.collectives import barrier
+                    barrier("zstore_posix_close_unlink")
                 if jax.process_index() == 0:
-                    import os
                     try:
                         os.unlink(self.path)
                     except OSError:
@@ -2871,6 +3691,18 @@ class ZetaG:
         # The fit owner supplies completeness/provenance after its final batch.
         self.pending_file = None
         self._precompiled_face_step_room = None
+        self._last_used_2gemm: bool = False
+
+    def _use_2gemm_face(self, *, with_v: bool, need_zt: bool,
+                        override: bool | None = None) -> bool:
+        """Use exact algebraic 2-GEMM ``V_q = conj(B M B^H)`` when ``write_zeta_file=False``."""
+        if not with_v or need_zt or self.solver_kind != 'rank_truncate':
+            return False
+        if int(self.mesh.shape['x']) != int(self.mesh.shape['y']):
+            return False
+        if override is not None:
+            return bool(override)
+        return True
 
     @property
     def factor(self):
@@ -2891,32 +3723,40 @@ class ZetaG:
     def contract_v(self, v_table, *, keep, zeta_io=None, print_fn=None, with_v=True,
                    consume_fit_factor: bool = False,
                    _force_1q_host_v: bool = False,
-                   return_host_spill: bool = False):
+                   return_host_spill: bool = False,
+                   keep_packed_v: bool = False,
+                   _use_2gemm: bool | None = None):
         """Stream every G tile once; return V (Q, μ_pad, μ_pad) at ``P(None,'x','y')`` or a ``QHostSpill``.
 
         ``v_table`` is ``(Q, ngkmax)`` v(q+G) on the stored sphere.  ``keep``
         ``(Q, n)`` names the sphere slots the head consumers read (slot 0
         first); ζ at them comes back as ``self.shell (Q, μ_pad, n)``.  V and
-        the shell are in the canonical (file) centroid order.  With
-        ``zeta_io`` the masked ζ tiles are also written to ``zeta_q_G``;
-        ``with_v=False`` (:meth:`write_file`) forms and writes ζ only;
-        ``v_table`` is unused and may be ``None``.  ``consume_fit_factor=True``
-        releases ``self.L_q`` right after the G-tile loop, before unpacking V.
-        ``return_host_spill=True`` keeps ``V`` in host RAM as a :class:`QHostSpill`
-        without restoring a monolithic ``(Q, μ, μ)`` tensor onto device.
+        the shell are in the canonical (file) centroid order unless
+        ``keep_packed_v=True`` (which retains V in ``self.mu_basis`` packed order
+        while keeping ``self.shell`` canonical).  With ``zeta_io`` the masked ζ
+        tiles are also written to ``zeta_q_G``; ``with_v=False`` (:meth:`write_file`)
+        forms and writes ζ only; ``v_table`` is unused and may be ``None``.
+        ``consume_fit_factor=True`` releases ``self.L_q`` right after the G-tile
+        loop, before unpacking V.  ``return_host_spill=True`` keeps ``V`` in host
+        RAM as a :class:`QHostSpill` without restoring a monolithic ``(Q, μ, μ)``
+        tensor onto device.
         """
         if self.pending_file is not None and with_v and zeta_io is None:
             return self._contract_v_and_write(
                 v_table, keep=keep, print_fn=print_fn,
                 consume_fit_factor=consume_fit_factor,
                 _force_1q_host_v=_force_1q_host_v,
-                return_host_spill=return_host_spill)
+                return_host_spill=return_host_spill,
+                keep_packed_v=keep_packed_v,
+                _use_2gemm=_use_2gemm)
         if self.solver_kind in _FACE_KINDS:
             return self._contract_v_face(
                 v_table, keep=keep, zeta_io=zeta_io, with_v=with_v,
                 consume_fit_factor=consume_fit_factor,
                 _force_1q_host_v=_force_1q_host_v,
-                return_host_spill=return_host_spill)
+                return_host_spill=return_host_spill,
+                keep_packed_v=keep_packed_v,
+                _use_2gemm=_use_2gemm)
         keep = np.asarray(keep, dtype=np.int32)
         if keep.ndim != 2 or keep.shape[0] != self.store.Q:
             raise ValueError(
@@ -2926,7 +3766,13 @@ class ZetaG:
             V = _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
             if return_host_spill:
                 from common.collectives import spill_to_q_host
-                return spill_to_q_host(V, delete=True)
+                stats_q6 = np.asarray(
+                    jax.device_get(_vq_per_q_gpu_stats_kernel(self.mesh)(V)),
+                    dtype=np.float64,
+                )
+                V = spill_to_q_host(V, delete=True)
+                _attach_vq_gpu_stats(V, stats_q6)
+                return V
             return V
         # Write-only (or with_v + zeta_io) path for q-local LU factors.
         st, mesh, Q = self.store, self.mesh, self.store.Q
@@ -2949,19 +3795,29 @@ class ZetaG:
         _zprog = LoopProgress(
             st.n_Gt, title="zeta G-tile write", item_name="G-tile",
             max_updates=min(st.n_Gt, 10), quiet_single=True).start()
-        nxt = st.read_tile(0)
-        for t in range(st.n_Gt):
-            Zt = nxt
-            t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep0)
-            zt = solve(self.factor, Zt, qngk, t_dev)
-            del Zt
-            if zeta_io is not None:
-                self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
-                if st.placement == 'disk':
-                    zeta_io.sync_writes()
-            del zt
-            _zprog.step()
-            nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
+        with st.read_prefetch_session(single_q=False):
+            if st.n_Gt > 0:
+                st.prefetch_tile(0)
+            nxt = st.read_tile(0)
+            if st.n_Gt > 1:
+                st.prefetch_tile(1)
+            for t in range(st.n_Gt):
+                Zt = nxt
+                t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep0)
+                zt = solve(self.factor, Zt, qngk, t_dev)
+                del Zt
+                if zeta_io is not None:
+                    self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
+                    if st.placement == 'disk':
+                        zeta_io.sync_writes()
+                del zt
+                _zprog.step()
+                if t + 1 < st.n_Gt:
+                    nxt = st.read_tile(t + 1)
+                    if t + 2 < st.n_Gt:
+                        st.prefetch_tile(t + 2)
+                else:
+                    nxt = None
         _zprog.finish()
         if not with_v:
             self.receipt = (f"  μ-batch ζ pass: {st.n_Gt} G tiles, q-local, "
@@ -2970,20 +3826,27 @@ class ZetaG:
         V = _contract_v_group_face([self], ((0, 0),), [v_table], keep, t0)[0]
         if return_host_spill:
             from common.collectives import spill_to_q_host
-            return spill_to_q_host(V, delete=True)
+            stats_q6 = np.asarray(
+                jax.device_get(_vq_per_q_gpu_stats_kernel(self.mesh)(V)),
+                dtype=np.float64,
+            )
+            V = spill_to_q_host(V, delete=True)
+            _attach_vq_gpu_stats(V, stats_q6)
+            return V
         return V
 
     def _contract_v_and_write(self, v_table, *, keep, print_fn=None,
                               consume_fit_factor: bool = False,
                               _force_1q_host_v: bool = False,
-                              return_host_spill: bool = False):
+                              return_host_spill: bool = False,
+                              keep_packed_v: bool = False,
+                              _use_2gemm: bool | None = None):
         """Persist the same ζ tiles used in V, then authenticate the closed file.
 
         The header/dataset already exist with ``zeta_is_done=False``. A failed
         or truncated pass cannot advertise a reusable file. The existing tile
         writer drains before the rank-zero metadata update; no ζ stack is kept.
         """
-        import os
         from file_io.slab_io import SlabIO
         from file_io.isdf_header import mark_zeta_done, stamp_fit_provenance
         from common.collectives import barrier, rank0_transaction
@@ -2999,7 +3862,9 @@ class ZetaG:
                 v_table, keep=keep, zeta_io=io, print_fn=print_fn,
                 consume_fit_factor=consume_fit_factor,
                 _force_1q_host_v=_force_1q_host_v,
-                return_host_spill=return_host_spill)
+                return_host_spill=return_host_spill,
+                keep_packed_v=keep_packed_v,
+                _use_2gemm=_use_2gemm)
         barrier("zeta_v_writes_complete")
         def complete():
             if pending["provenance"] is not None:
@@ -3032,9 +3897,12 @@ class ZetaG:
         S = jax.ShapeDtypeStruct
         direct_face = getattr(st, '_read_layout', 'q') == 'face'
         need_zt = bool(with_zeta_io)
+        use_2gemm = self._use_2gemm_face(with_v=bool(with_v), need_zt=need_zt)
         b_is_host_spill = isinstance(self.L_q, QHostSpill)
+        s_spec = P(None, 'y', None) if use_2gemm else P(None, _XY, None)
         carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
-                 _shape(mesh, P(None, _XY, None), (Q, mu, n_keep)))
+                 _shape(mesh, s_spec, (Q, mu, n_keep)))
+        s_out_abs = _shape(mesh, P(None, _XY, None), (Q, mu, n_keep))
         if direct_face:
             tile_shape = _shape(mesh, P(None, 'x', 'y'), (Q, mu, int(st.g_tile)))
         else:
@@ -3065,31 +3933,45 @@ class ZetaG:
             )
             self._precompiled_face_step_1q_room = room_q_1q
             _, _, tile_shape_1q, _ = _read_programs(st, single_q=True)
-            step_fn_1q = _face_step_kernel(
-                mesh, 1, st.g_tile, bool(with_v),
-                inverse=(self.solver_kind == 'inverse'),
-                direct_face=direct_face, need_zt=need_zt, room_hint=room_q_1q)
+            step_fn_1q = (
+                _face_step_2gemm_kernel(mesh, 1, st.g_tile, direct_face=direct_face)
+                if use_2gemm else _face_step_kernel(
+                    mesh, 1, st.g_tile, bool(with_v),
+                    inverse=(self.solver_kind == 'inverse'),
+                    direct_face=direct_face, need_zt=need_zt, room_hint=room_q_1q)
+            )
             B_1q_abs = _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
             v_1q_abs = S((1, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
             ngk_1q_abs = S((1,), jnp.int32, sharding=rep)
             sl_1q_abs = S((1, n_keep), jnp.int32, sharding=rep)
             carry_1q = (_shape(mesh, P(None, 'x', 'y'), (1, mu, mu)) if with_v else None,
-                        _shape(mesh, P(None, _XY, None), (1, mu, n_keep)))
+                        _shape(mesh, s_spec, (1, mu, n_keep)))
             futs = [
                 _compile_phase(step_fn_1q, B_1q_abs, tile_shape_1q, v_1q_abs, ngk_1q_abs,
                                sl_1q_abs, t_abs, *carry_1q, ahead=True),
                 _zero_program(carry_1q, ahead=True),
             ]
+            if use_2gemm:
+                futs.extend([
+                    _compile_phase(_face_2gemm_finish_shell_kernel(mesh), B_1q_abs, carry_1q[1], ahead=True),
+                    _compile_phase(_face_2gemm_step1_bm_kernel(mesh), B_1q_abs, carry_1q[0], ahead=True),
+                    _compile_phase(_face_2gemm_conj_transpose_kernel(mesh), B_1q_abs, ahead=True),
+                    _compile_phase(_face_2gemm_step2_t_bh_conj_kernel(mesh), B_1q_abs, B_1q_abs, ahead=True),
+                ])
             if with_v:
+                futs.append(_compile_phase(_vq_per_q_gpu_stats_kernel(mesh), carry_1q[0], ahead=True))
                 futs.append(_tail_program(self, carry_1q[0], shell=False, q_owned=False, ahead=True))
-                futs.append(_tail_program(self, carry[1], shell=True, q_owned=False, ahead=True))
+                futs.append(_tail_program(self, s_out_abs, shell=True, q_owned=False, ahead=True))
             return [f for f in futs if f is not None]
         room_q = _face_room(agreed_raw_room)
         self._precompiled_face_step_room = room_q
-        step_fn = _face_step_kernel(
-            mesh, Q, st.g_tile, bool(with_v),
-            inverse=(self.solver_kind == 'inverse'),
-            direct_face=direct_face, need_zt=need_zt, room_hint=room_q)
+        step_fn = (
+            _face_step_2gemm_kernel(mesh, Q, st.g_tile, direct_face=direct_face)
+            if use_2gemm else _face_step_kernel(
+                mesh, Q, st.g_tile, bool(with_v),
+                inverse=(self.solver_kind == 'inverse'),
+                direct_face=direct_face, need_zt=need_zt, room_hint=room_q)
+        )
         v_abs = S((Q, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
         ngk_abs = S((Q,), jnp.int32, sharding=rep)
         sl_abs = S((Q, n_keep), jnp.int32, sharding=rep)
@@ -3098,18 +3980,32 @@ class ZetaG:
             _compile_phase(step_fn, factor_abs, tile_shape, v_abs, ngk_abs, sl_abs, t_abs, *carry, ahead=True),
             _zero_program(carry, ahead=True),
         ]
+        if use_2gemm:
+            futs.append(_compile_phase(_face_2gemm_finish_shell_kernel(mesh), factor_abs, carry[1], ahead=True))
+            if Q == 1:
+                futs.extend([
+                    _compile_phase(_face_2gemm_step1_bm_kernel(mesh), factor_abs, carry[0], ahead=True),
+                    _compile_phase(_face_2gemm_conj_transpose_kernel(mesh), factor_abs, ahead=True),
+                    _compile_phase(_face_2gemm_step2_t_bh_conj_kernel(mesh), factor_abs, factor_abs, ahead=True),
+                ])
+            else:
+                futs.append(_compile_phase(_face_2gemm_finish_v_multiq_kernel(mesh, Q), factor_abs, carry[0], ahead=True))
         if with_v:
             futs.append(_tail_program(self, carry[0], shell=False, q_owned=False, ahead=True))
-            futs.append(_tail_program(self, carry[1], shell=True, q_owned=False, ahead=True))
+            futs.append(_tail_program(self, s_out_abs, shell=True, q_owned=False, ahead=True))
         return [f for f in futs if f is not None]
 
     def _contract_v_face(self, v_table, *, keep, zeta_io, with_v, print_fn=None,
                          consume_fit_factor: bool = False,
                          _force_1q_host_v: bool = False,
-                         return_host_spill: bool = False):
+                         return_host_spill: bool = False,
+                         keep_packed_v: bool = False,
+                         _use_2gemm: bool | None = None):
         """:meth:`contract_v` for the charge channel's face factor (:mod:`isdf.cplus`): each Z
-        tile moves to the face, ζ = B(BᴴZ) is formed there, and V and the shell accumulate in
-        their final layouts (V at ``P(None,'x','y')``), so no rank holds a whole (μ, μ) tile.
+        tile moves to the face, ζ = B(BᴴZ) is formed there (or bypassed via the exact
+        2-GEMM algebraic identity ``V_q = conj(B_q M_q B_q^H)`` when ``zeta_io is None``),
+        and V and the shell accumulate in their final layouts (V at ``P(None,'x','y')``),
+        so no rank holds a whole (μ, μ) tile.
 
         On accelerators when holding both ``B`` and ``V`` on device would exceed live
         room (``2*QM + F + M > budget``), or whenever ``self.L_q`` is already a host-staged
@@ -3137,10 +4033,20 @@ class ZetaG:
         t0_dev = device_put_process_local_cached(np.int32(0), rep)
         mu = int(st.mu_pad)
         n_keep = int(keep.shape[1])
-        carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
-                 _shape(mesh, P(None, _XY, None), (Q, mu, n_keep)))
         direct_face = getattr(st, '_read_layout', 'q') == 'face'
         need_zt = zeta_io is not None
+        use_2gemm = self._use_2gemm_face(with_v=bool(with_v), need_zt=need_zt, override=_use_2gemm)
+        self._last_used_2gemm = bool(use_2gemm)
+        skip_unpack_v = bool(
+            keep_packed_v
+            and with_v
+            and self.mu_basis is not None
+            and not self.mu_basis.is_identity
+        )
+        s_spec = P(None, 'y', None) if use_2gemm else P(None, _XY, None)
+        carry = (_shape(mesh, P(None, 'x', 'y'), (Q, mu, mu)) if with_v else None,
+                 _shape(mesh, s_spec, (Q, mu, n_keep)))
+        s_out_abs = _shape(mesh, P(None, _XY, None), (Q, mu, n_keep))
         live_room = int(shared_device_room("isdf zeta face apply"))
         _, _, tile_shape, read_peak = _read_programs(st)
         is_accel = any(getattr(d, 'platform', 'cpu') != 'cpu' for d in mesh.local_devices)
@@ -3159,8 +4065,9 @@ class ZetaG:
             return self._contract_v_face_1q_host(
                 v_np=v_np, keep=keep, zeta_io=zeta_io, with_v=bool(with_v),
                 consume_fit_factor=consume_fit_factor,
-                carry=carry, direct_face=direct_face,
-                need_zt=need_zt, t0=t0,
+                carry=carry, s_out_abs=s_out_abs, direct_face=direct_face,
+                need_zt=need_zt, use_2gemm=use_2gemm,
+                skip_unpack_v=skip_unpack_v, t0=t0,
                 qm_bytes=qm_bytes,
                 resident_need=(resident_need if with_v else _local_bytes(tile_shape)),
                 agreed_live_room=agreed_live_room,
@@ -3177,29 +4084,57 @@ class ZetaG:
         else:
             factor_op = self.factor
 
+        T_q = None
+        B_h = None
         try:
             v = device_put_process_local(np.ascontiguousarray(v_np), rep) if with_v else None
             ngk = device_put_process_local_cached(np.ascontiguousarray(self.ngk_per_q, dtype=np.int32), rep)
             sl = device_put_process_local_cached(np.ascontiguousarray(keep, dtype=np.int32), rep)
             pre_room = getattr(self, '_precompiled_face_step_room', None)
             step_room = pre_room if (pre_room is not None and live_room >= pre_room) else live_room
-            step_fn = _face_step_kernel(
-                mesh, Q, st.g_tile, bool(with_v),
-                inverse=(self.solver_kind == 'inverse'),
-                direct_face=direct_face, need_zt=need_zt, room_hint=step_room)
+            step_fn = (
+                _face_step_2gemm_kernel(mesh, Q, st.g_tile, direct_face=direct_face)
+                if use_2gemm else _face_step_kernel(
+                    mesh, Q, st.g_tile, bool(with_v),
+                    inverse=(self.solver_kind == 'inverse'),
+                    direct_face=direct_face, need_zt=need_zt, room_hint=step_room)
+            )
             # Launch fused step and tail compiles concurrently on helper threads while
             # compiling zeros synchronously on the main thread.
             _compile_phase(step_fn, factor_op, tile_shape, v, ngk, sl, t0_dev, *carry, ahead=True)
             if with_v:
-                _tail_program(self, carry[0], shell=False, q_owned=False, ahead=True)
-                _tail_program(self, carry[1], shell=True, q_owned=False, ahead=True)
+                if not skip_unpack_v:
+                    _tail_program(self, carry[0], shell=False, q_owned=False, ahead=True)
+                _tail_program(self, s_out_abs, shell=True, q_owned=False, ahead=True)
             zeros = _zero_program(carry)
             e_step, outputs = _compile_phase(step_fn, factor_op, tile_shape, v, ngk, sl, t0_dev, *carry)
             step = _new_bytes(e_step)
-            tail, tail_peak = _tail_plan([self], [carry[0]] if with_v else [],
-                                          [carry[1]] if with_v else [], q_owned=False)
+            fin_peak = 0
+            e_fin_shell = e_bm = e_conj_t = e_t_bh = e_fin_v_multiq = None
+            if use_2gemm:
+                e_fin_shell, _ = _compile_phase(
+                    _face_2gemm_finish_shell_kernel(mesh), factor_op, carry[1])
+                fin_peak = max(fin_peak, _new_bytes(e_fin_shell))
+                if Q == 1:
+                    e_bm, _ = _compile_phase(
+                        _face_2gemm_step1_bm_kernel(mesh), factor_op, carry[0])
+                    e_conj_t, _ = _compile_phase(
+                        _face_2gemm_conj_transpose_kernel(mesh), factor_op)
+                    e_t_bh, _ = _compile_phase(
+                        _face_2gemm_step2_t_bh_conj_kernel(mesh), factor_op, factor_op)
+                    fin_peak = max(fin_peak, _new_bytes(e_bm), _new_bytes(e_conj_t), _new_bytes(e_t_bh))
+                else:
+                    e_fin_v_multiq, _ = _compile_phase(
+                        _face_2gemm_finish_v_multiq_kernel(mesh, Q), factor_op, carry[0])
+                    fin_peak = max(fin_peak, _new_bytes(e_fin_v_multiq))
+            tail_v_in = [] if (not with_v or skip_unpack_v) else [carry[0]]
+            tail_s_in = [s_out_abs] if with_v else []
+            tail, tail_peak = _tail_plan([self], tail_v_in, tail_s_in, q_owned=False)
             writer = _write_program(self, outputs[2], q_owned=False) if need_zt else None
-            peak = _single_pass_peak(_local_bytes(tile_shape), read_peak, step, tail_peak, writer, zeta_io)
+            peak = max(
+                _single_pass_peak(_local_bytes(tile_shape), read_peak, step, tail_peak, writer, zeta_io),
+                fin_peak,
+            )
             _admit_finalize(mesh, carry, max(peak, _new_bytes(zeros) - _local_bytes(carry)),
                             f"zeta face finalize G tile {st.g_tile}")
             from common.progress import LoopProgress
@@ -3208,52 +4143,102 @@ class ZetaG:
                 st.n_Gt, title=_v_title, item_name="G-tile",
                 max_updates=min(st.n_Gt, 10)).start()
             V, S = zeros()
-            nxt = st.read_tile(0)
-            for t in range(st.n_Gt):
-                Zt = nxt
-                t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
-                res = e_step(factor_op, Zt, v, ngk, sl, t_dev, V, S)
-                del Zt
-                if need_zt:
-                    V, S, zt = res
-                    self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
-                    if st.placement == 'disk':
-                        zeta_io.sync_writes()
-                    del zt
-                else:
-                    V, S = res
-                del res
-                _vprog.step()
-                # Dispatch e_step(t) + async write_slab(t) before staging tile t+1
-                # so tile t's D2H/H5Dwrite enters the collective lane ahead of t+1's
-                # H2D transfer and overlaps with host->device staging of tile t+1.
-                nxt = st.read_tile(t + 1) if t + 1 < st.n_Gt else None
+            with st.read_prefetch_session(single_q=False):
+                if st.n_Gt > 0:
+                    st.prefetch_tile(0)
+                nxt = st.read_tile(0)
+                if st.n_Gt > 1:
+                    st.prefetch_tile(1)
+                for t in range(st.n_Gt):
+                    Zt = nxt
+                    t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
+                    res = e_step(factor_op, Zt, v, ngk, sl, t_dev, V, S)
+                    del Zt
+                    if need_zt:
+                        V, S, zt = res
+                        self._write_tile(zeta_io, zt, t * st.g_tile, program=writer[0])
+                        if st.placement == 'disk':
+                            zeta_io.sync_writes()
+                        del zt
+                    else:
+                        V, S = res
+                    del res
+                    _vprog.step()
+                    # Dispatch e_step(t) + async write_slab(t) before staging tile t+1
+                    # so tile t's D2H/H5Dwrite enters the collective lane ahead of t+1's
+                    # H2D transfer and overlaps with host->device staging of tile t+1.
+                    if t + 1 < st.n_Gt:
+                        nxt = st.read_tile(t + 1)
+                        if t + 2 < st.n_Gt:
+                            st.prefetch_tile(t + 2)
+                    else:
+                        nxt = None
             _vprog.finish()
-            where = f"{st.n_Gt} G tiles, on the face, {time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)"
+            if use_2gemm:
+                W_shell = S
+                S = e_fin_shell(factor_op, W_shell)
+                _safe_delete_array(W_shell)
+                del W_shell
+                if Q == 1:
+                    M_arr = V
+                    T_q = e_bm(factor_op, M_arr)
+                    jax.block_until_ready(T_q)
+                    _safe_delete_array(M_arr)
+                    del M_arr
+                    B_h = e_conj_t(factor_op)
+                    jax.block_until_ready(B_h)
+                    if consume_fit_factor or temp_restored_factor is not None:
+                        jax.block_until_ready(S)
+                        if consume_fit_factor:
+                            self.release_fit_factor()
+                        if temp_restored_factor is not None:
+                            _safe_delete_array(temp_restored_factor)
+                            temp_restored_factor = None
+                    V = e_t_bh(T_q, B_h)
+                    jax.block_until_ready(V)
+                    _safe_delete_array(T_q)
+                    _safe_delete_array(B_h)
+                    T_q = B_h = None
+                else:
+                    V = e_fin_v_multiq(factor_op, V)
+            where = (f"{st.n_Gt} G tiles, on the face"
+                     f"{' (2-GEMM)' if use_2gemm else ''}, "
+                     f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")
             if consume_fit_factor or temp_restored_factor is not None:
                 # Retire B before tail[0](V) unpacks V so B and unpacked V never coexist.
                 jax.block_until_ready((V, S) if with_v else S)
                 if consume_fit_factor:
                     self.release_fit_factor()
                 if temp_restored_factor is not None:
-                    if hasattr(temp_restored_factor, "delete") and not temp_restored_factor.is_deleted():
-                        temp_restored_factor.delete()
+                    _safe_delete_array(temp_restored_factor)
                     temp_restored_factor = None
             del factor_op
         except BaseException:
+            _safe_delete_array(T_q)
+            _safe_delete_array(B_h)
             if temp_restored_factor is not None:
-                if hasattr(temp_restored_factor, "delete") and not temp_restored_factor.is_deleted():
-                    temp_restored_factor.delete()
+                _safe_delete_array(temp_restored_factor)
             raise
         if not with_v:
             self.receipt = f"  μ-batch ζ pass: {where}; zeta file written"
             return None
-        V = tail[0](V) if tail[0] is not None else V
-        S = tail[1](S) if tail[1] is not None else S
+        if not skip_unpack_v:
+            V = tail[0](V) if tail[0] is not None else V
+            tail_s = tail[1]
+        else:
+            tail_s = tail[0]
+        S = tail_s(S) if tail_s is not None else S
         self.shell, self.shell_slots = S, keep
         if return_host_spill:
             from common.collectives import spill_to_q_host
+            stats_q6 = np.asarray(
+                jax.device_get(_vq_per_q_gpu_stats_kernel(mesh)(V)),
+                dtype=np.float64,
+            )
             V = spill_to_q_host(V, delete=True)
+            _attach_vq_gpu_stats(V, stats_q6)
+            if skip_unpack_v:
+                V._vq_packed_basis = self.mu_basis
         peak = (jax.local_devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0)
         self.receipt = (f"  μ-batch V_q: {where}; zeta file {'written' if zeta_io is not None else 'not written'}; "
                         f"device peak so far {peak / 1e9:.2f} GB")
@@ -3263,7 +4248,8 @@ class ZetaG:
     def _contract_v_face_1q_host(
         self, *, v_np, keep, zeta_io, with_v: bool = True,
         consume_fit_factor: bool,
-        carry, direct_face: bool, need_zt: bool, t0: float,
+        carry, s_out_abs, direct_face: bool, need_zt: bool,
+        use_2gemm: bool, skip_unpack_v: bool, t0: float,
         qm_bytes: int, resident_need: int, agreed_live_room: int,
         return_host_spill: bool = False,
     ):
@@ -3294,13 +4280,16 @@ class ZetaG:
         V_host = None
         B_q = None
         B_next = None
+        T_q = None
+        B_h = None
         owns_b_host = False
         if b_is_host_spill:
             B_host = self.L_q
             owns_b_host = bool(consume_fit_factor)
             log.info(
                 f"  [ISDF 1-q V_q] reusing pre-staged B_host ({qm_bytes / 1e9:.2f} GB/rank) "
-                f"from QHostSpill across Q={Q} 1-q passes (zero re-spill, with_v={bool(with_v)})"
+                f"from QHostSpill across Q={Q} 1-q passes (zero re-spill, with_v={bool(with_v)}, "
+                f"2gemm={bool(use_2gemm)})"
             )
             if consume_fit_factor:
                 # Detach ownership from self.L_q; slots are freed progressively per q below.
@@ -3309,7 +4298,7 @@ class ZetaG:
             log.info(
                 f"  [ISDF 1-q V_q] spilling fit factor ({qm_bytes / 1e9:.2f} GB/rank) to "
                 f"QHostSpill for Q={Q} 1-q passes (resident need {resident_need / 1e9:.2f} GB "
-                f"> room {agreed_live_room / 1e9:.2f} GB)"
+                f"> room {agreed_live_room / 1e9:.2f} GB, 2gemm={bool(use_2gemm)})"
             )
             with timing.section("v_q.1q_b_stage"):
                 B_host = spill_to_q_host(self.factor, delete=bool(consume_fit_factor))
@@ -3318,6 +4307,7 @@ class ZetaG:
                 self.release_fit_factor()
 
         S_rows = []
+        stats_devs = []
         try:
             # Reuse the caller's already rank-agreed room when B was already on host;
             # re-read only after spilling a device B so freed HBM is visible.
@@ -3328,37 +4318,69 @@ class ZetaG:
             pre_room_1q = getattr(self, '_precompiled_face_step_1q_room', None)
             step_room_1q = (pre_room_1q if (pre_room_1q is not None and live_room_1q >= pre_room_1q)
                             else live_room_1q)
-            step_fn_1q = _face_step_kernel(
-                mesh, 1, st.g_tile, bool(with_v),
-                inverse=(self.solver_kind == 'inverse'),
-                direct_face=direct_face, need_zt=need_zt, room_hint=step_room_1q)
+            step_fn_1q = (
+                _face_step_2gemm_kernel(mesh, 1, st.g_tile, direct_face=direct_face)
+                if use_2gemm else _face_step_kernel(
+                    mesh, 1, st.g_tile, bool(with_v),
+                    inverse=(self.solver_kind == 'inverse'),
+                    direct_face=direct_face, need_zt=need_zt, room_hint=step_room_1q)
+            )
             _, _, tile_shape_1q, read_peak_1q = _read_programs(st, single_q=True)
             S_sds = jax.ShapeDtypeStruct
             B_1q_abs = _shape(mesh, P(None, 'x', 'y'), (1, mu, mu))
             v_1q_abs = S_sds((1, int(st.g_axis.carrier)), jnp.complex128, sharding=rep) if with_v else None
             ngk_1q_abs = S_sds((1,), jnp.int32, sharding=rep)
             sl_1q_abs = S_sds((1, n_keep), jnp.int32, sharding=rep)
+            s_spec_1q = P(None, 'y', None) if use_2gemm else P(None, _XY, None)
             carry_1q = (_shape(mesh, P(None, 'x', 'y'), (1, mu, mu)) if with_v else None,
-                        _shape(mesh, P(None, _XY, None), (1, mu, n_keep)))
+                        _shape(mesh, s_spec_1q, (1, mu, n_keep)))
             zeros_1q = _zero_program(carry_1q)
             e_step_1q, outputs_1q = _compile_phase(
                 step_fn_1q, B_1q_abs, tile_shape_1q, v_1q_abs, ngk_1q_abs, sl_1q_abs,
                 t0_dev, *carry_1q)
+            fin_1q_peak = 0
+            e_fin_shell_1q = e_bm_1q = e_conj_t_1q = e_t_bh_1q = None
+            if use_2gemm:
+                e_fin_shell_1q, _ = _compile_phase(
+                    _face_2gemm_finish_shell_kernel(mesh), B_1q_abs, carry_1q[1])
+                e_bm_1q, _ = _compile_phase(
+                    _face_2gemm_step1_bm_kernel(mesh), B_1q_abs, carry_1q[0])
+                e_conj_t_1q, _ = _compile_phase(
+                    _face_2gemm_conj_transpose_kernel(mesh), B_1q_abs)
+                e_t_bh_1q, _ = _compile_phase(
+                    _face_2gemm_step2_t_bh_conj_kernel(mesh), B_1q_abs, B_1q_abs)
+                fin_1q_peak = max(
+                    _new_bytes(e_fin_shell_1q),
+                    _new_bytes(e_bm_1q),
+                    _new_bytes(e_conj_t_1q),
+                    _new_bytes(e_t_bh_1q),
+                )
             # Unpack non-identity PackedCentroidBasis per-q inside the loop (1*M temp)
-            # instead of running full-Q unpack_operator after restore (~2.82*QM GPU spike).
+            # unless keep_packed_v=True keeps V directly in packed order (0 unpack + 0 wedge repack).
+            e_vq_stats = None
             if with_v:
-                tail_1q_v, v_1q_out = _tail_program(self, carry_1q[0], shell=False, q_owned=False)
-                tail_1q_peak = _new_bytes(tail_1q_v) if tail_1q_v is not None else 0
+                if skip_unpack_v:
+                    tail_1q_v = None
+                    v_1q_out = carry_1q[0]
+                    tail_1q_peak = 0
+                else:
+                    tail_1q_v, v_1q_out = _tail_program(self, carry_1q[0], shell=False, q_owned=False)
+                    tail_1q_peak = _new_bytes(tail_1q_v) if tail_1q_v is not None else 0
                 v_canon_shape = (Q, int(v_1q_out.shape[1]), int(v_1q_out.shape[2]))
                 V_host = allocate_q_host_spill(v_canon_shape, jnp.complex128, face_sh)
+                if return_host_spill:
+                    e_vq_stats, _ = _compile_phase(_vq_per_q_gpu_stats_kernel(mesh), v_1q_out)
             else:
                 tail_1q_v = None
                 tail_1q_peak = 0
                 V_host = None
             writer_1q = _write_program(self, outputs_1q[2], q_owned=False) if need_zt else None
-            peak_1q = _single_pass_peak(
-                _local_bytes(tile_shape_1q), read_peak_1q, _new_bytes(e_step_1q),
-                tail_1q_peak, writer_1q, zeta_io)
+            peak_1q = max(
+                _single_pass_peak(
+                    _local_bytes(tile_shape_1q), read_peak_1q, _new_bytes(e_step_1q),
+                    tail_1q_peak, writer_1q, zeta_io),
+                fin_1q_peak,
+            )
             admitted_peak_1q = _admit_finalize(
                 mesh, (B_1q_abs, *carry_1q),
                 max(peak_1q, _new_bytes(zeros_1q) - _local_bytes(carry_1q)),
@@ -3377,93 +4399,136 @@ class ZetaG:
             )
 
             _v_title = (
-                "Coulomb <zeta|V_q|zeta> (1-q host-staged)"
+                f"Coulomb <zeta|V_q|zeta> (1-q host-staged{', 2-GEMM' if use_2gemm else ''})"
                 if with_v else "zeta G-tile write (1-q host-staged)"
             )
             _vprog = LoopProgress(
                 Q * st.n_Gt, title=_v_title,
                 item_name="q-G-tile", max_updates=min(Q * st.n_Gt, 10)).start()
-            with AsyncQHostWriter() as v_writer:
-                for q in range(Q):
-                    if B_next is not None:
-                        B_q = B_next
-                        B_next = None
-                    else:
-                        with timing.section("v_q.1q_b_stage"):
-                            B_q = slice_host_spill(B_host, q, q + 1)
-                    v_q = (device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
-                           if with_v else None)
-                    ngk_q = device_put_process_local_cached(
-                        np.ascontiguousarray(self.ngk_per_q[q:q + 1], dtype=np.int32), rep)
-                    sl_q = device_put_process_local_cached(
-                        np.ascontiguousarray(keep[q:q + 1], dtype=np.int32), rep)
-                    with timing.section("v_q.1q_zstore_read"):
-                        nxt = st.read_tile(0, q_idx=q)
-                    # Flush previous q's async D2H after B_q and tile-0 H2D overlap,
-                    # before q's compute allocates carry/peak HBM (<= 0 B net peak rise).
-                    if with_v and q > 0 and not flush_before_h2d:
-                        with timing.section("v_q.1q_v_d2h"):
-                            v_writer.flush()
-                    elif not flush_before_h2d:
-                        v_writer.flush()
-                    V_q, S_q = zeros_1q()
-                    for t in range(st.n_Gt):
-                        Zt_q = nxt
-                        t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
-                        with timing.section("v_q.1q_gemm") as _sec_gemm:
-                            res = e_step_1q(B_q, Zt_q, v_q, ngk_q, sl_q, t_dev, V_q, S_q)
-                            _sec_gemm.watch(res)
-                        del Zt_q
-                        if need_zt:
-                            V_q, S_q, zt_q = res
-                            with timing.section("v_q.1q_zeta_write"):
-                                self._write_tile(
-                                    zeta_io, zt_q, t * st.g_tile,
-                                    program=writer_1q[0], q_offset=q)
-                                if st.placement == 'disk':
-                                    zeta_io.sync_writes()
-                            del zt_q
+            with st.read_prefetch_session(single_q=True) as _posix_pf_active:
+                if Q > 0 and st.n_Gt > 0:
+                    st.prefetch_tile(0, q_idx=0)
+                with AsyncQHostWriter() as v_writer:
+                    for q in range(Q):
+                        if B_next is not None:
+                            B_q = B_next
+                            B_next = None
                         else:
-                            V_q, S_q = res
-                        del res
-                        _vprog.step(note=f"q {q + 1}/{Q}, G-tile {t + 1}/{st.n_Gt}")
-                        if t + 1 < st.n_Gt:
-                            with timing.section("v_q.1q_zstore_read"):
-                                nxt = st.read_tile(t + 1, q_idx=q)
-                        else:
-                            nxt = None
-                    with timing.section("v_q.1q_gemm"):
-                        jax.block_until_ready((V_q, S_q) if with_v else S_q)
-                    B_q.delete()
-                    B_q = None
-                    del v_q
-                    if owns_b_host:
-                        release_q_slice(B_host, q, q + 1)
-                    if with_v:
-                        if tail_1q_v is not None:
-                            with timing.section("v_q.1q_gemm"):
-                                V_q = tail_1q_v(V_q)
-                                if not overlap:
-                                    jax.block_until_ready(V_q)
-                        with timing.section("v_q.1q_v_d2h"):
-                            v_writer.submit(V_host, q, V_q, delete=True, overlap=overlap)
-                        del V_q
-                    if q + 1 < Q:
-                        if flush_before_h2d:
+                            with timing.section("v_q.1q_b_stage"):
+                                B_q = slice_host_spill(B_host, q, q + 1)
+                        v_q = (device_put_process_local(np.ascontiguousarray(v_np[q:q + 1]), rep)
+                               if with_v else None)
+                        ngk_q = device_put_process_local_cached(
+                            np.ascontiguousarray(self.ngk_per_q[q:q + 1], dtype=np.int32), rep)
+                        sl_q = device_put_process_local_cached(
+                            np.ascontiguousarray(keep[q:q + 1], dtype=np.int32), rep)
+                        with timing.section("v_q.1q_zstore_read"):
+                            nxt = st.read_tile(0, q_idx=q)
+                        if st.n_Gt > 1:
+                            st.prefetch_tile(1, q_idx=q)
+                        elif q + 1 < Q:
+                            st.prefetch_tile(0, q_idx=q + 1)
+                        # Flush previous q's async D2H after B_q and tile-0 H2D overlap,
+                        # before q's compute allocates carry/peak HBM (<= 0 B net peak rise).
+                        if with_v and q > 0 and not flush_before_h2d:
                             with timing.section("v_q.1q_v_d2h"):
                                 v_writer.flush()
-                        with timing.section("v_q.1q_b_stage"):
-                            B_next = slice_host_spill(B_host, q + 1, q + 2)
-                    S_rows.append(S_q)
-                if with_v:
-                    with timing.section("v_q.1q_v_d2h"):
+                        elif not flush_before_h2d:
+                            v_writer.flush()
+                        V_q, S_q = zeros_1q()
+                        for t in range(st.n_Gt):
+                            Zt_q = nxt
+                            t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
+                            with timing.section("v_q.1q_gemm") as _sec_gemm:
+                                res = e_step_1q(B_q, Zt_q, v_q, ngk_q, sl_q, t_dev, V_q, S_q)
+                                _sec_gemm.watch(res)
+                            del Zt_q
+                            if need_zt:
+                                V_q, S_q, zt_q = res
+                                with timing.section("v_q.1q_zeta_write"):
+                                    self._write_tile(
+                                        zeta_io, zt_q, t * st.g_tile,
+                                        program=writer_1q[0], q_offset=q)
+                                    if st.placement == 'disk':
+                                        zeta_io.sync_writes()
+                                del zt_q
+                            else:
+                                V_q, S_q = res
+                            del res
+                            _vprog.step(note=f"q {q + 1}/{Q}, G-tile {t + 1}/{st.n_Gt}")
+                            if t + 1 < st.n_Gt:
+                                with timing.section("v_q.1q_zstore_read"):
+                                    nxt = st.read_tile(t + 1, q_idx=q)
+                                if t + 2 < st.n_Gt:
+                                    st.prefetch_tile(t + 2, q_idx=q)
+                                elif q + 1 < Q:
+                                    st.prefetch_tile(0, q_idx=q + 1)
+                            else:
+                                nxt = None
+                        if use_2gemm:
+                            with timing.section("v_q.1q_gemm"):
+                                W_shell_q = S_q
+                                S_q = e_fin_shell_1q(B_q, W_shell_q)
+                                jax.block_until_ready(S_q)
+                                _safe_delete_array(W_shell_q)
+                                del W_shell_q
+                                M_q = V_q
+                                T_q = e_bm_1q(B_q, M_q)
+                                jax.block_until_ready(T_q)
+                                _safe_delete_array(M_q)
+                                del M_q
+                                B_h = e_conj_t_1q(B_q)
+                                jax.block_until_ready(B_h)
+                                B_q.delete()
+                                B_q = None
+                                if owns_b_host:
+                                    release_q_slice(B_host, q, q + 1)
+                                V_q = e_t_bh_1q(T_q, B_h)
+                                jax.block_until_ready(V_q)
+                                _safe_delete_array(T_q)
+                                _safe_delete_array(B_h)
+                                T_q = B_h = None
+                            del v_q
+                        else:
+                            with timing.section("v_q.1q_gemm"):
+                                jax.block_until_ready((V_q, S_q) if with_v else S_q)
+                            B_q.delete()
+                            B_q = None
+                            del v_q
+                            if owns_b_host:
+                                release_q_slice(B_host, q, q + 1)
+                        if with_v:
+                            if tail_1q_v is not None:
+                                with timing.section("v_q.1q_gemm"):
+                                    V_q = tail_1q_v(V_q)
+                                    if not overlap:
+                                        jax.block_until_ready(V_q)
+                            if e_vq_stats is not None:
+                                st_q = e_vq_stats(V_q)
+                                if not overlap:
+                                    jax.block_until_ready(st_q)
+                                stats_devs.append(st_q)
+                            with timing.section("v_q.1q_v_d2h"):
+                                v_writer.submit(V_host, q, V_q, delete=True, overlap=overlap)
+                            del V_q
+                        if q + 1 < Q:
+                            if flush_before_h2d:
+                                with timing.section("v_q.1q_v_d2h"):
+                                    v_writer.flush()
+                            with timing.section("v_q.1q_b_stage"):
+                                B_next = slice_host_spill(B_host, q + 1, q + 2)
+                        S_rows.append(S_q)
+                    if with_v:
+                        with timing.section("v_q.1q_v_d2h"):
+                            v_writer.flush()
+                    else:
                         v_writer.flush()
-                else:
-                    v_writer.flush()
             _vprog.finish(details=((
                 "route",
                 f"1-q QHostSpill (B {'reused' if b_is_host_spill else 'spilled'}, "
-                f"async_d2h={overlap}, kept_on_host={bool(return_host_spill)})",
+                f"2gemm={use_2gemm}, posix_prefetch={_posix_pf_active}, "
+                f"async_d2h={overlap}, kept_on_host={bool(return_host_spill)}, "
+                f"packed_v={skip_unpack_v})",
             ),))
             if not with_v:
                 del S_rows
@@ -3473,29 +4538,37 @@ class ZetaG:
                 return None
             S = _concat_q_mush(mesh, Q)(tuple(S_rows))
             del S_rows
-            tail_s, _ = _tail_program(self, carry[1], shell=True, q_owned=False)
+            tail_s, _ = _tail_program(self, s_out_abs, shell=True, q_owned=False)
             S = tail_s(S) if tail_s is not None else S
             self.shell, self.shell_slots = S, keep
             if return_host_spill:
+                if stats_devs:
+                    stats_q6 = np.concatenate(
+                        [np.asarray(x, dtype=np.float64) for x in jax.device_get(stats_devs)],
+                        axis=0,
+                    )
+                    _attach_vq_gpu_stats(V_host, stats_q6)
+                if skip_unpack_v:
+                    V_host._vq_packed_basis = self.mu_basis
                 log.info(
                     f"  [ISDF 1-q V_q] keeping V_q in QHostSpill ({qm_bytes / 1e9:.2f} GB/rank, "
-                    f"0 B full-V_q GPU restore)"
+                    f"0 B full-V_q GPU restore, packed={skip_unpack_v})"
                 )
                 V = V_host
             else:
                 with timing.section("v_q.1q_v_restore"):
                     V = restore_q_host_spill_streaming(V_host, consume=True)
         except BaseException:
-            for _arr in (B_q, B_next):
-                if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():
-                    _arr.delete()
+            for _arr in (B_q, B_next, T_q, B_h):
+                _safe_delete_array(_arr)
             if owns_b_host and B_host is not None:
                 release_q_slice(B_host, 0, Q)
             if V_host is not None:
                 release_q_slice(V_host, 0, Q)
             raise
 
-        where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face, "
+        where = (f"{st.n_Gt} G tiles x {Q} 1-q host-staged passes, on the face"
+                 f"{' (2-GEMM)' if use_2gemm else ''}, "
                  f"{time.perf_counter() - t0:.2f}s (store read {st.t_read:.2f}s)")
         peak = (jax.local_devices()[0].memory_stats() or {}).get("peak_bytes_in_use", 0)
         self.receipt = (f"  μ-batch V_q: {where}; zeta file {'written' if zeta_io is not None else 'not written'}; "
@@ -3751,6 +4824,294 @@ def _face_step_kernel(mesh, Q, g_tile, with_v, *, inverse=False,
     return fn
 
 
+def _face_step_2gemm_kernel(mesh, Q, g_tile, *, direct_face=False):
+    """Exact algebraic 2-GEMM face step for ``write_zeta_file=False`` (square mesh).
+
+    For ``ζ = B (B^H Z)`` with ``Y = Z^H B`` (so ``W = B^H Z = conj(Y)^T``):
+
+    1. ``y = ordered_psum(conj(all_gather(z, 'y'))^T @ b, 'x')`` (GEMM 1, local)
+    2. Mask ``y`` to ``g < ngk``, accumulate shell columns ``W_shell += conj(y) @ hit``
+    3. ``y_x = to_transpose_partner(y, p)`` (thin ``ppermute``)
+    4. ``M += conj(y_x * v_t) @ y`` (GEMM 2, 100% local, zero collectives!)
+
+    After all tiles finish, ONE final ``V = conj(B @ M @ B^H)`` and
+    ``S = B @ W_shell`` recovers ``V = Σ_G conj(ζ) v_G ζ^T`` and ``S`` to
+    machine precision (< 1e-13) for arbitrary complex non-Hermitian ``B``, ``Z``, ``v``.
+    """
+    from common.collectives import to_transpose_partner
+    from distrib_la import cuda_lhs_jit
+
+    key = ('face_step_2gemm', _mesh_id(mesh), int(Q), int(g_tile), bool(direct_face))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    p = int(mesh.shape['x'])
+    if p != int(mesh.shape['y']):
+        raise ValueError("_face_step_2gemm_kernel requires a square mesh")
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+    ws_sh = NamedSharding(mesh, P(None, 'y', None))
+    to_face = None if direct_face else _to_mu_owner(mesh, Q, 'xy')
+    n_q = int(Q)
+    g_t = int(g_tile)
+
+    def _one_q_local(b, z, v_q, ngk_q, sl_q, t, m_acc, ws_acc):
+        zx = jax.lax.all_gather(z, 'y', axis=2, tiled=True)                 # (1, mu/p, g_t)
+        y = jnp.einsum('qkg,qkn->qgn', jnp.conj(zx), b)                     # (1, g_t, mu/p)
+        y = ordered_psum(y, 'x')                                            # (1, g_t, mu/p), n in 'y'
+        g_idx = t * g_t + jnp.arange(g_t, dtype=jnp.int32)                  # (g_t,)
+        mask = g_idx[None, :] < ngk_q[:, None]                              # (1, g_t)
+        y = jnp.where(mask[:, :, None], y, jnp.zeros((), y.dtype))
+        vt = jnp.where(
+            mask,
+            jnp.take(v_q, jnp.clip(g_idx, 0, v_q.shape[-1] - 1), axis=1),
+            jnp.zeros((), v_q.dtype),
+        )                                                                   # (1, g_t)
+        hit_m = (sl_q[:, None, :] == g_idx[None, :, None]).astype(y.dtype)  # (1, g_t, n_keep)
+        ws_new = ws_acc + jnp.einsum('qgn,qgs->qns', jnp.conj(y), hit_m)    # (1, mu/p, n_keep)
+        y_x = to_transpose_partner(y, p)                                    # (1, g_t, mu/p), n in 'x'
+        lhs = jnp.conj(y_x * vt[:, :, None])                                # (1, g_t, mu/p)
+        m_new = m_acc + jnp.einsum('qgn,qgm->qnm', lhs, y)                  # (1, mu/p, mu/p)
+        return m_new, ws_new
+
+    _one_q_sm = shard_map(
+        _one_q_local,
+        mesh=mesh,
+        in_specs=(P(None, 'x', 'y'), P(None, 'x', 'y'), P(), P(), P(), P(),
+                  P(None, 'x', 'y'), P(None, 'y', None)),
+        out_specs=(P(None, 'x', 'y'), P(None, 'y', None)),
+        check_vma=False,
+    )
+
+    def step(B, Z_in, v, ngk, sl, t, M, W_shell):
+        Z_face = Z_in if to_face is None else to_face(Z_in)
+        if n_q <= 1:
+            return _one_q_sm(B, Z_face, v, ngk, sl, t, M, W_shell)
+
+        def scan_body(carry, q):
+            M_c, W_c = carry
+            B_q = jax.lax.dynamic_slice_in_dim(B, q, 1, axis=0)
+            Z_q = jax.lax.dynamic_slice_in_dim(Z_face, q, 1, axis=0)
+            v_q = jax.lax.dynamic_slice_in_dim(v, q, 1, axis=0)
+            ngk_q = jax.lax.dynamic_slice_in_dim(ngk, q, 1, axis=0)
+            sl_q = jax.lax.dynamic_slice_in_dim(sl, q, 1, axis=0)
+            M_q = jax.lax.dynamic_slice_in_dim(M_c, q, 1, axis=0)
+            W_q = jax.lax.dynamic_slice_in_dim(W_c, q, 1, axis=0)
+            M_q_new, W_q_new = _one_q_sm(B_q, Z_q, v_q, ngk_q, sl_q, t, M_q, W_q)
+            M_c = jax.lax.with_sharding_constraint(
+                jax.lax.dynamic_update_slice_in_dim(M_c, M_q_new, q, axis=0), face)
+            W_c = jax.lax.with_sharding_constraint(
+                jax.lax.dynamic_update_slice_in_dim(W_c, W_q_new, q, axis=0), ws_sh)
+            return (M_c, W_c), None
+
+        (M_out, W_out), _ = jax.lax.scan(
+            scan_body, (M, W_shell), jnp.arange(n_q, dtype=jnp.int32), unroll=1)
+        return M_out, W_out
+
+    fn = cuda_lhs_jit(mesh, step, donate_argnums=(6, 7))
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _face_2gemm_finish_shell_kernel(mesh):
+    """Form ``S = B @ W_shell`` at ``P(None, ('x', 'y'), None)`` from ``W_shell`` at ``P(None, 'y', None)``."""
+    key = ('face_2gemm_finish_shell', _mesh_id(mesh))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    py = int(mesh.shape['y'])
+
+    def _local(b, ws):
+        s_loc = jnp.einsum('qmn,qns->qms', b, ws)                           # (Q, mu/px, n_keep)
+        if py == 1:
+            return s_loc
+        return ordered_psum_scatter(s_loc, 'y', scatter_dimension=1, tiled=True)
+
+    sm = shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(P(None, 'x', 'y'), P(None, 'y', None)),
+        out_specs=P(None, _XY, None),
+        check_vma=False,
+    )
+    fn = jax.jit(sm, out_shardings=NamedSharding(mesh, P(None, _XY, None)))
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _face_2gemm_conj_transpose_kernel(mesh):
+    """Exact square-mesh ``B^H`` on ``P(None, 'x', 'y')`` via diagonal ``to_transpose_partner``."""
+    from common.collectives import to_transpose_partner
+
+    key = ('face_2gemm_conj_transpose', _mesh_id(mesh))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    px = int(mesh.shape['x'])
+
+    def _local(b):
+        return to_transpose_partner(jnp.conj(jnp.swapaxes(b, 1, 2)), px)
+
+    sm = shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=(P(None, 'x', 'y'),),
+        out_specs=P(None, 'x', 'y'),
+        check_vma=False,
+    )
+    fn = jax.jit(sm, out_shardings=NamedSharding(mesh, P(None, 'x', 'y')))
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _face_2gemm_step1_bm_kernel(mesh):
+    """Step 1 of 2-GEMM finalize: ``T = B @ M`` at ``P(None, 'x', 'y')`` (strictly ``<= 3*M + panels``)."""
+    from distrib_la import cuda_lhs_jit, matmul
+
+    key = ('face_2gemm_step1_bm', _mesh_id(mesh))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+
+    def _fn(B, M):
+        return matmul(B, M, mesh=mesh, transa='N', transb='N',
+                      batched_route='auto', budget_bytes=None)
+
+    fn = cuda_lhs_jit(mesh, _fn, out_shardings=face)
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _face_2gemm_step2_t_bh_conj_kernel(mesh):
+    """Step 2 of 2-GEMM finalize: ``V = conj(T @ B_h)`` at ``P(None, 'x', 'y')`` (strictly ``<= 3*M + panels``)."""
+    from distrib_la import cuda_lhs_jit, matmul
+
+    key = ('face_2gemm_step2_t_bh_conj', _mesh_id(mesh))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+
+    def _fn(T, B_h):
+        return jnp.conj(matmul(T, B_h, mesh=mesh, transa='N', transb='N',
+                               batched_route='auto', budget_bytes=None))
+
+    fn = cuda_lhs_jit(mesh, _fn, out_shardings=face)
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _face_2gemm_finish_v_multiq_kernel(mesh, Q):
+    """In-place per-q ``lax.scan`` finalizing ``V[q] = conj(B[q] @ M[q] @ B[q]^H)`` (O(1*M) temp)."""
+    from common.collectives import to_transpose_partner
+    from distrib_la import cuda_lhs_jit, matmul
+
+    key = ('face_2gemm_finish_v_multiq', _mesh_id(mesh), int(Q))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+    px = int(mesh.shape['x'])
+    face = NamedSharding(mesh, P(None, 'x', 'y'))
+    n_q = int(Q)
+    conj_t_sm = shard_map(
+        lambda b: to_transpose_partner(jnp.conj(jnp.swapaxes(b, 1, 2)), px),
+        mesh=mesh,
+        in_specs=(P(None, 'x', 'y'),),
+        out_specs=P(None, 'x', 'y'),
+        check_vma=False,
+    )
+
+    def _finish(B, M):
+        def scan_body(M_carry, q):
+            B_q = jax.lax.dynamic_slice_in_dim(B, q, 1, axis=0)
+            M_q = jax.lax.dynamic_slice_in_dim(M_carry, q, 1, axis=0)
+            T_q = matmul(B_q, M_q, mesh=mesh, transa='N', transb='N',
+                         batched_route='auto', budget_bytes=None)
+            B_h = conj_t_sm(B_q)
+            V_q = jnp.conj(matmul(T_q, B_h, mesh=mesh, transa='N', transb='N',
+                                  batched_route='auto', budget_bytes=None))
+            M_carry = jax.lax.with_sharding_constraint(
+                jax.lax.dynamic_update_slice_in_dim(M_carry, V_q, q, axis=0), face)
+            return M_carry, None
+
+        V_out, _ = jax.lax.scan(
+            scan_body, M, jnp.arange(n_q, dtype=jnp.int32), unroll=1)
+        return V_out
+
+    fn = cuda_lhs_jit(mesh, _finish, donate_argnums=(1,), out_shardings=face)
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _vq_per_q_gpu_stats_kernel(mesh):
+    """Exact per-q ``(Q, 6)`` = ``[n_bad, n_nan, max_abs_fin, max_abs_raw, max_2abs_imag, max_abs_real_fin]``."""
+    key = ('vq_per_q_gpu_stats', _mesh_id(mesh))
+    hit = _kernel_cache.get(key)
+    if hit is not None:
+        return hit
+
+    def _local(v):
+        if jnp.iscomplexobj(v):
+            re, im = jnp.real(v), jnp.imag(v)
+            fin = jnp.isfinite(re) & jnp.isfinite(im)
+            nan = jnp.isnan(re) | jnp.isnan(im)
+            fin_re = jnp.isfinite(re)
+            abs_v = jnp.abs(v)
+            mag_fin = jnp.where(fin, abs_v, 0.0)
+            mag_re_fin = jnp.where(fin_re, jnp.abs(re), 0.0)
+            anti = jnp.max(2.0 * jnp.abs(im), axis=(1, 2)).astype(jnp.float64)
+        else:
+            fin = jnp.isfinite(v)
+            nan = jnp.isnan(v)
+            abs_v = jnp.abs(v)
+            mag_fin = jnp.where(fin, abs_v, 0.0)
+            mag_re_fin = mag_fin
+            anti = jnp.zeros((v.shape[0],), dtype=jnp.float64)
+        counts = jax.lax.psum(  # exact-reduce: exact integer finite/NaN counts per q
+            jnp.stack((
+                jnp.sum(~fin, axis=(1, 2)).astype(jnp.int64),
+                jnp.sum(nan, axis=(1, 2)).astype(jnp.int64),
+            ), axis=1),
+            _XY,
+        ).astype(jnp.float64)
+        maxima = jax.lax.pmax(
+            jnp.stack((
+                jnp.max(mag_fin, axis=(1, 2)).astype(jnp.float64),
+                jnp.max(abs_v, axis=(1, 2)).astype(jnp.float64),
+                anti,
+                jnp.max(mag_re_fin, axis=(1, 2)).astype(jnp.float64),
+            ), axis=1),
+            _XY,
+        )
+        return jnp.concatenate((counts, maxima), axis=1)
+
+    fn = jax.jit(shard_map(
+        _local,
+        mesh=mesh,
+        in_specs=P(None, 'x', 'y'),
+        out_specs=P(),
+        check_vma=False,
+    ))
+    _kernel_cache[key] = fn
+    return fn
+
+
+def _attach_vq_gpu_stats(v_host, stats_q6: np.ndarray) -> None:
+    """Attach precomputed per-q GPU norm/finite/imag stats onto a ``QHostSpill``."""
+    arr = np.asarray(stats_q6, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape != (int(v_host.shape[0]), 6):
+        return
+    v_host._vq_gpu_stats = {
+        "shape": tuple(int(s) for s in v_host.shape),
+        "n_bad": np.ascontiguousarray(arr[:, 0], dtype=np.float64),
+        "n_nan": np.ascontiguousarray(arr[:, 1], dtype=np.float64),
+        "max_abs_fin": np.ascontiguousarray(arr[:, 2], dtype=np.float64),
+        "max_abs_raw": np.ascontiguousarray(arr[:, 3], dtype=np.float64),
+        "max_2abs_imag": np.ascontiguousarray(arr[:, 4], dtype=np.float64),
+        "max_abs_real_fin": np.ascontiguousarray(arr[:, 5], dtype=np.float64),
+    }
+
+
 def contract_v_group(zetas, pairs, v_tables, *, keep, print_fn=None):
     """Several V tiles over several ζ's in ONE pass over the G tiles."""
     t0 = time.perf_counter()
@@ -3857,18 +5218,26 @@ def _contract_v_group_face(zetas, pairs, v_tables, keep, t0):
         st0.n_Gt, title="Coulomb matrix elements <zeta|V_q|zeta>", item_name="G-tile",
         max_updates=min(st0.n_Gt, 10)).start()
     V, S = zeros()
-    for t in range(st0.n_Gt):
-        t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
-        zt = []
-        for z, (move, solve) in zip(zetas, programs):
-            Z = z.store.read_tile(t)
-            zt.append(move(solve(z.factor, Z, qngk, t_dev)) if z.solver_kind == 'lu'
-                      else solve(z.factor, Z if move is None else move(Z)))
-            del Z
-        zt = tuple(zt)
-        V, S = step(zt, v, ngk, sl, t_dev, V, S)
-        del zt
-        _gprog.step()
+    with contextlib.ExitStack() as _pf_stack:
+        for z in zetas:
+            _pf_stack.enter_context(z.store.read_prefetch_session(single_q=False))
+        if st0.n_Gt > 0:
+            for z in zetas:
+                z.store.prefetch_tile(0)
+        for t in range(st0.n_Gt):
+            t_dev = t0_dev if t == 0 else device_put_process_local_cached(np.int32(t), rep)
+            zt = []
+            for z, (move, solve) in zip(zetas, programs):
+                Z = z.store.read_tile(t)
+                if t + 1 < st0.n_Gt:
+                    z.store.prefetch_tile(t + 1)
+                zt.append(move(solve(z.factor, Z, qngk, t_dev)) if z.solver_kind == 'lu'
+                          else solve(z.factor, Z if move is None else move(Z)))
+                del Z
+            zt = tuple(zt)
+            V, S = step(zt, v, ngk, sl, t_dev, V, S)
+            del zt
+            _gprog.step()
     _gprog.finish()
     out = [ex(Vp) if ex is not None else Vp for ex, Vp in zip(tails, V)]
     for z, ex, Sa in zip(zetas, tails[len(V):], S):

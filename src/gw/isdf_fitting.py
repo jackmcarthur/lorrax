@@ -2054,6 +2054,43 @@ class _Tier3ChannelRunner:
                         _pass_prog.step()
                     with timing.section("zeta_fit.mubatch.zstore_write"):
                         st0.sync()
+                elif (
+                    accumulate
+                    and len(self._store_list) == 1
+                    and getattr(self._store_list[0], "placement", "") == "disk"
+                    and hasattr(self._store_list[0], "batch_prefetch_session")
+                ):
+                    st0 = self._store_list[0]
+                    with st0.batch_prefetch_session() as _batch_pf_active:
+                        if _batch_pf_active:
+                            if n_batch > 0:
+                                st0.prefetch_batch(0)
+                            for beta in range(n_batch):
+                                rows = launch(beta)
+                                if self.is_host_passes:
+                                    jax.block_until_ready(rows)
+                                with timing.section("zeta_fit.mubatch.zstore_write"):
+                                    st0.write_batch(
+                                        beta, rows[0], accumulate=True, consume_rows=True,
+                                    )
+                                rows = None
+                                if beta + 1 < n_batch:
+                                    st0.prefetch_batch(beta + 1)
+                                _pass_prog.step()
+                            with timing.section("zeta_fit.mubatch.zstore_write"):
+                                st0.sync()
+                        else:
+                            pending = launch(0)
+                            for beta in range(n_batch):
+                                rows = pending
+                                if self.is_host_passes:
+                                    jax.block_until_ready(rows)
+                                pending = launch(beta + 1) if beta + 1 < n_batch else None
+                                with timing.section("zeta_fit.mubatch.zstore_write"):
+                                    st0.write_batch(beta, rows[0], accumulate=True)
+                                rows = None
+                                _pass_prog.step()
+                            st0.sync()
                 else:
                     pending = launch(0)
                     for beta in range(n_batch):

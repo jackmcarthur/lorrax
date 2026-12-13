@@ -2502,9 +2502,11 @@ def _compute_photon_vq(
 
 def _compute_scalar_vq(
         bgw_v_grid_fn, bvec, centroid_indices, cfg, mesh_xy, meta, print_fn, sym,
-        vcoul_cutoff_ry, wfn, zeta_h5_path, *, return_host_spill: bool = False):
+        vcoul_cutoff_ry, wfn, zeta_h5_path, *, write_v_file: bool = True,
+        return_host_spill: bool = False):
     """Produce the scalar Coulomb operator and its live head views."""
     from .compute_vcoul import compute_all_V_q
+    from .v_q_g_flat import compute_all_V_q_g_flat
     import contextlib
     # The μ-batch fit's ZetaG (Z store + C⁺) stands in for the file reader.
     _zeta_ctx = (contextlib.nullcontext(zeta_h5_path)
@@ -2512,31 +2514,63 @@ def _compute_scalar_vq(
                  else ZetaLoader(zeta_h5_path, mesh=mesh_xy,
                                  centroid_lattice=off_box_lattice(
                                      meta.mu_basis.lattice, meta.fft_grid)))
+    _basis = getattr(meta, 'mu_basis', None)
+    _keep_packed_v = bool(
+        (not write_v_file)
+        and return_host_spill
+        and hasattr(zeta_h5_path, 'contract_v')
+        and getattr(zeta_h5_path, 'mu_basis', None) is _basis
+        and _basis is not None
+        and not getattr(_basis, 'is_identity', False)
+    )
     with timing.section("gw_jax.V_q_compute"), jax_profile.trace_section("V_q_compute"):
         with _zeta_ctx as zeta_io:
             _cent_idx_np = (
                 np.asarray(jax.device_get(centroid_indices),
                            dtype=np.int32)
                 if centroid_indices is not None else None)
-            V_q_raw, G0_all = compute_all_V_q(
-                zeta_io,
-                kgrid=meta.kgrid, fft_grid=meta.fft_grid,
-                bvec=bvec, cell_volume=meta.cell_volume,
-                mesh_xy=mesh_xy,
-                sys_dim=meta.sys_dim,
-                bdot=np.asarray(wfn.bdot, dtype=np.float64)
-                    if meta.sys_dim == 0 else None,
-                mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
-                bare_coulomb_cutoff=vcoul_cutoff_ry,
-                bgw_v_grid_fn=bgw_v_grid_fn,
-                sym=sym,
-                centroid_indices=_cent_idx_np,
-                centroid_lattice=meta.mu_basis.lattice,
-                g_chunk_size=int(cfg.memory.vq_g_chunk_size),
-                consume_fit_factor=True,
-                retain_wedge=True,
-                return_host_spill=bool(return_host_spill),
-            )
+            if _keep_packed_v and getattr(zeta_io, 'zeta_layout', None) == 'G_flat':
+                _g_chunk = int(cfg.memory.vq_g_chunk_size)
+                V_q_raw, G0_all = compute_all_V_q_g_flat(
+                    zeta_io,
+                    kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+                    bvec=bvec, cell_volume=meta.cell_volume,
+                    mesh_xy=mesh_xy,
+                    sys_dim=meta.sys_dim,
+                    bdot=np.asarray(wfn.bdot, dtype=np.float64)
+                        if meta.sys_dim == 0 else None,
+                    bare_coulomb_cutoff_ry=vcoul_cutoff_ry,
+                    bgw_v_grid_fn=bgw_v_grid_fn,
+                    mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
+                    g_chunk=(_g_chunk if _g_chunk > 0 else None),
+                    sym=sym,
+                    centroid_indices=_cent_idx_np,
+                    centroid_lattice=meta.mu_basis.lattice,
+                    consume_fit_factor=True,
+                    retain_wedge=True,
+                    return_host_spill=bool(return_host_spill),
+                    keep_packed_v=True,
+                )
+            else:
+                V_q_raw, G0_all = compute_all_V_q(
+                    zeta_io,
+                    kgrid=meta.kgrid, fft_grid=meta.fft_grid,
+                    bvec=bvec, cell_volume=meta.cell_volume,
+                    mesh_xy=mesh_xy,
+                    sys_dim=meta.sys_dim,
+                    bdot=np.asarray(wfn.bdot, dtype=np.float64)
+                        if meta.sys_dim == 0 else None,
+                    mc_average_vcoul_body=cfg.head.mc_average_vcoul_body,
+                    bare_coulomb_cutoff=vcoul_cutoff_ry,
+                    bgw_v_grid_fn=bgw_v_grid_fn,
+                    sym=sym,
+                    centroid_indices=_cent_idx_np,
+                    centroid_lattice=meta.mu_basis.lattice,
+                    g_chunk_size=int(cfg.memory.vq_g_chunk_size),
+                    consume_fit_factor=True,
+                    retain_wedge=True,
+                    return_host_spill=bool(return_host_spill),
+                )
             head_channel = _build_head_channel(
                 zeta_io, cfg=cfg, meta=meta, wfn=wfn, bvec=bvec,
                 mesh_xy=mesh_xy, sym=sym,
@@ -2635,6 +2669,12 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
         return V_full, None
     tables = wedge[0]
     if isinstance(V_full, QirrOperator):
+        basis = getattr(meta, 'mu_basis', None)
+        if (basis is not None and not getattr(basis, 'is_identity', False)
+                and getattr(V_full.values, '_vq_packed_basis', None) is basis):
+            if not V_full.same_wedge(QirrOperator(values=None, **tables)):
+                raise ValueError("GATE bare_coulomb_q_identity: packed producer tables differ")
+            return V_full.values, tables
         canonical = q_wedge(sym=sym, centroid_indices=centroid_indices, meta=meta,
                             context="canonical bare V on the q wedge", canonical=True)
         if canonical is None or not V_full.same_wedge(
@@ -2654,6 +2694,18 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
                 sharding=V_full.sharding,
                 q_shards=[V_full.q_shards[r] for r in rows_tuple],
             )
+            if hasattr(V_full, "_vq_packed_basis"):
+                selected_spill._vq_packed_basis = V_full._vq_packed_basis
+            from .v_q_g_flat import _valid_vq_gpu_stats
+            _gstats = _valid_vq_gpu_stats(V_full)
+            if _gstats is not None:
+                _rows_idx = np.asarray(rows_tuple, dtype=np.int64)
+                selected_spill._vq_gpu_stats = {
+                    "shape": tuple(int(s) for s in selected_spill.shape),
+                    **{k: np.ascontiguousarray(_gstats[k][_rows_idx], dtype=np.float64)
+                       for k in ("n_bad", "n_nan", "max_abs_fin", "max_abs_raw",
+                                 "max_2abs_imag", "max_abs_real_fin")},
+                }
             return selected_spill, tables
         from common.collectives import ensure_q_host_spill
         qh = ensure_q_host_spill(V_full, consume=False)
@@ -2685,9 +2737,11 @@ def _select_coulomb_q_rows(V_full, *, sym, centroid_indices, meta):
 def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
     """Pack selected canonical rows and attach the existing q-wedge tables."""
     from common.collectives import (
+        AsyncQHostWriter, PINNED_BURST_FLUSH_BYTES,
         allocate_q_host_spill, is_host_spill, release_q_slice,
-        slice_host_spill, write_q_host_slice,
+        slice_host_spill,
     )
+    from common.gpu_utils import shared_device_room
     from file_io.restart_bundle import is_disk_v_source
     from symmetry_maps import QirrOperator
     from lxkit import memory
@@ -2697,7 +2751,8 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
         v_lazy = V_selected.with_basis(basis)
         return (QirrOperator.of(v_lazy) if q_tables is None
                 else QirrOperator(values=v_lazy, **q_tables))
-    if basis is None or getattr(basis, 'is_identity', False):
+    if (basis is None or getattr(basis, 'is_identity', False)
+            or getattr(V_selected, '_vq_packed_basis', None) is basis):
         return (QirrOperator.of(V_selected) if q_tables is None
                 else QirrOperator(values=V_selected, **q_tables))
     spec = V_selected.sharding.spec
@@ -2719,22 +2774,57 @@ def _coulomb_on_wedge(V_selected, *, q_tables, meta, consume: bool = False):
                      [(source, memory.priced(0, source, spread=need * ranks,
                                              ranks=ranks))],
                      int(memory.room()))
+        slice_bytes = (max(n_can, n_packed) ** 2 * int(v_dtype.itemsize)) // max(1, ranks)
+        live_room = int(shared_device_room("coulomb wedge pack 1q"))
+        overlap = bool(live_room >= int(need) + 2 * int(slice_bytes))
+        flush_before_h2d = bool(slice_bytes >= int(PINNED_BURST_FLUSH_BYTES))
         packed_host = allocate_q_host_spill((nq, n_packed, n_packed), v_dtype, v_sh)
+        from .v_q_g_flat import _valid_vq_gpu_stats
+        in_stats = _valid_vq_gpu_stats(V_selected)
+        prev_vq_keep = None
         try:
-            for q in range(nq):
-                v_q = slice_host_spill(V_selected, q, q + 1)
-                if consume and hasattr(V_selected, "q_shards"):
-                    release_q_slice(V_selected, q, q + 1)
-                v_pk = compiled_1q(v_q)
-                jax.block_until_ready(v_pk)
-                if isinstance(v_q, jax.Array) and not v_q.is_deleted():
-                    v_q.delete()
-                del v_q
-                write_q_host_slice(packed_host, q, v_pk, delete=True)
-                del v_pk
+            with AsyncQHostWriter() as v_writer:
+                for q in range(nq):
+                    if q > 0 and flush_before_h2d:
+                        v_writer.flush()
+                        if prev_vq_keep is not None and not prev_vq_keep.is_deleted():
+                            prev_vq_keep.delete()
+                        prev_vq_keep = None
+                    v_q = slice_host_spill(V_selected, q, q + 1)
+                    if consume and hasattr(V_selected, "q_shards"):
+                        release_q_slice(V_selected, q, q + 1)
+                    if q > 0 and not flush_before_h2d:
+                        v_writer.flush()
+                        if prev_vq_keep is not None and not prev_vq_keep.is_deleted():
+                            prev_vq_keep.delete()
+                        prev_vq_keep = None
+                    v_pk = compiled_1q(v_q)
+                    if isinstance(v_q, jax.Array) and not v_q.is_deleted():
+                        if not overlap:
+                            jax.block_until_ready(v_pk)
+                            v_q.delete()
+                        else:
+                            prev_vq_keep = v_q
+                    del v_q
+                    v_writer.submit(packed_host, q, v_pk, delete=True, overlap=overlap)
+                    del v_pk
+                v_writer.flush()
+                if prev_vq_keep is not None and not prev_vq_keep.is_deleted():
+                    prev_vq_keep.delete()
+                prev_vq_keep = None
         except BaseException:
+            if prev_vq_keep is not None and not prev_vq_keep.is_deleted():
+                prev_vq_keep.delete()
             release_q_slice(packed_host, 0, nq)
             raise
+        packed_host._vq_packed_basis = basis
+        if in_stats is not None:
+            packed_host._vq_gpu_stats = {
+                "shape": tuple(int(s) for s in packed_host.shape),
+                **{k: np.array(in_stats[k], copy=True)
+                   for k in ("n_bad", "n_nan", "max_abs_fin", "max_abs_raw",
+                             "max_2abs_imag", "max_abs_real_fin")},
+            }
         return (QirrOperator.of(packed_host) if q_tables is None
                 else QirrOperator(values=packed_host, **q_tables))
     pack = _pack_coulomb_program(basis, spec, consume=consume)
@@ -2871,6 +2961,16 @@ def _finite_max_abs_slice(view: np.ndarray) -> tuple[int, int, float]:
 
 def _host_spill_per_parent_finite_stats(values) -> np.ndarray:
     """Exact per-parent ``(3, n_parents)`` = ``[n_bad, n_nan, max_abs]`` on host (0 B GPU)."""
+    from .v_q_g_flat import _valid_vq_gpu_stats
+
+    gpu_stats = _valid_vq_gpu_stats(values)
+    if gpu_stats is not None:
+        return np.stack((
+            gpu_stats["n_bad"],
+            gpu_stats["n_nan"],
+            gpu_stats["max_abs_fin"],
+        ), axis=0)
+
     from concurrent.futures import ThreadPoolExecutor
     from common.collectives import _host_copy_workers, all_gather_processes
 
@@ -3657,7 +3757,8 @@ def compute_V_q(zeta_h5_path, wfn, meta, mesh_xy, cfg, mem_est=None, print_fn=pr
 	else:
 	    (V_q_raw, G0_all, head_channel) = _compute_scalar_vq(
 	        bgw_v_grid_fn, bvec, centroid_indices, cfg, mesh_xy, meta, print_fn, sym,
-	        vcoul_cutoff_ry, wfn, zeta_h5_path, return_host_spill=bool(return_host_spill))
+	        vcoul_cutoff_ry, wfn, zeta_h5_path, write_v_file=write_v_file,
+	        return_host_spill=bool(return_host_spill))
 	return _finalize_vq_views(
 	    G0_all, V_q_raw, head_channel, meta, photon_g0_vectors, print_fn)
 

@@ -1039,6 +1039,7 @@ def _compute_V_q_g_flat_one_tile(
     budget_bytes: float | None = None,
     consume_fit_factor: bool = False,
     return_host_spill: bool = False,
+    keep_packed_v: bool = False,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Contract one q-parent V tile and its separately transported full-q G=0 leg.
 
@@ -1060,7 +1061,8 @@ def _compute_V_q_g_flat_one_tile(
         ibz_resolution=ibz_resolution,
         verbose=verbose, budget_bytes=budget_bytes,
         consume_fit_factor=consume_fit_factor,
-        return_host_spill=return_host_spill)[0]
+        return_host_spill=return_host_spill,
+        keep_packed_v=keep_packed_v)[0]
 
 
 def _compute_V_q_g_flat_tiles(
@@ -1070,6 +1072,7 @@ def _compute_V_q_g_flat_tiles(
     budget_bytes: float | None = None,
     consume_fit_factor: bool = False,
     return_host_spill: bool = False,
+    keep_packed_v: bool = False,
 ) -> list:
     """Several V tiles over one set of ζ loaders, each loader read ONCE per q-tile.
 
@@ -1230,6 +1233,7 @@ def _compute_V_q_g_flat_tiles(
     v_rows_sh = NamedSharding(mesh_xy, P(None, None))
     take_cols, stack_cols = _one_leg_take(mesh_xy) if one_leg_any else (None, None)
 
+    packed_v_basis = None
     if all(hasattr(ld, 'contract_v') for ld in loaders):
         # The μ-batch fit's ζ (Z store + C⁺, isdf.zeta_mubatch.ZetaG): V is
         # accumulated tile by tile as ζ is formed, and the pass keeps ζ at
@@ -1245,9 +1249,18 @@ def _compute_V_q_g_flat_tiles(
         keep = _head_shell(n_q_ibz, one_leg_cols if one_leg_any else None,
                            *head_sel, *extra_sel)
         if len(loaders) == 1 and len(specs) == 1:
-            specs[0]['V'] = loaders[0].contract_v(
-                specs[0]['v'], keep=keep, consume_fit_factor=consume_fit_factor,
-                return_host_spill=bool(return_host_spill))
+            cand_basis = getattr(loaders[0], 'mu_basis', None)
+            if (keep_packed_v and cand_basis is not None
+                    and not getattr(cand_basis, 'is_identity', False)):
+                packed_v_basis = cand_basis
+            kw_cv = dict(
+                keep=keep,
+                consume_fit_factor=consume_fit_factor,
+                return_host_spill=bool(return_host_spill),
+            )
+            if packed_v_basis is not None:
+                kw_cv['keep_packed_v'] = True
+            specs[0]['V'] = loaders[0].contract_v(specs[0]['v'], **kw_cv)
         else:
             from isdf.zeta_mubatch import contract_v_group
             Vs = contract_v_group(
@@ -1259,10 +1272,12 @@ def _compute_V_q_g_flat_tiles(
             del Vs
         from common.collectives import is_host_spill
         for s in specs:
-            if tuple(int(v) for v in s['V'].shape) != (n_q_ibz, s['nL'], s['nR']):
+            exp_L = int(packed_v_basis.n_packed) if packed_v_basis is not None else s['nL']
+            exp_R = int(packed_v_basis.n_packed) if packed_v_basis is not None else s['nR']
+            if tuple(int(v) for v in s['V'].shape) != (n_q_ibz, exp_L, exp_R):
                 raise ValueError(
                     f"_compute_V_q_g_flat_tiles[{label}]: in-memory V "
-                    f"{tuple(s['V'].shape)} != {(n_q_ibz, s['nL'], s['nR'])}")
+                    f"{tuple(s['V'].shape)} != {(n_q_ibz, exp_L, exp_R)}")
             if (not is_host_spill(s['V'])
                     and not s['V'].sharding.is_equivalent_to(V_sh, s['V'].ndim)):
                 s['V'] = jax.lax.with_sharding_constraint(s['V'], V_sh)
@@ -1398,8 +1413,52 @@ def _compute_V_q_g_flat_tiles(
             sym=sym, unfold_sym=unfold_sym,
             sym_perm=sym_perm, L_table=L_table, q_irr_frac=q_irr_frac,
             kgrid=kgrid, use_ibz=use_ibz, policy=policy,
-            full_to_irr_idx=full_to_irr_idx, g0_q0_only=True))
+            full_to_irr_idx=full_to_irr_idx, g0_q0_only=True,
+            packed_v_basis=packed_v_basis))
     return out
+
+
+def _valid_vq_gpu_stats(v_host) -> dict | None:
+    """Return validated precomputed GPU per-q stats attached to ``v_host``, or ``None``."""
+    stats = getattr(v_host, "_vq_gpu_stats", None)
+    if not isinstance(stats, dict):
+        return None
+    v_shape = tuple(int(s) for s in v_host.shape)
+    if stats.get("shape") != v_shape:
+        return None
+    nq = v_shape[0]
+    for key in ("n_bad", "n_nan", "max_abs_fin", "max_abs_raw", "max_2abs_imag", "max_abs_real_fin"):
+        arr = stats.get(key)
+        if not isinstance(arr, np.ndarray) or arr.shape != (nq,):
+            return None
+    return stats
+
+
+def _zero_imag_inplace_parallel(buf: np.ndarray) -> None:
+    """Zero imaginary component of complex128 ``buf`` in place (multi-threaded on large arrays)."""
+    if not np.iscomplexobj(buf) or not buf.size:
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    from common.collectives import _host_copy_workers
+
+    n_workers = _host_copy_workers()
+    if n_workers <= 1 or buf.nbytes < (4 << 20):
+        buf.imag = 0.0
+        return
+    view = buf.reshape(-1, buf.shape[-1]) if buf.ndim >= 2 else buf.reshape(1, -1)
+    n_rows = int(view.shape[0])
+    if n_rows <= 1:
+        buf.imag = 0.0
+        return
+    n_chunks = min(n_workers, n_rows)
+    step = (n_rows + n_chunks - 1) // n_chunks
+    slices = [view[r0:min(n_rows, r0 + step)] for r0 in range(0, n_rows, step)]
+
+    def _zero_chunk(ch: np.ndarray) -> None:
+        ch.imag = 0.0
+
+    with ThreadPoolExecutor(max_workers=len(slices)) as pool:
+        list(pool.map(_zero_chunk, slices))
 
 
 def _measure_covariance_host_spill(
@@ -1422,18 +1481,24 @@ def _measure_covariance_host_spill(
             "n_parents": 0,
         }
 
-    # Global max|V_ibz| across all wedge parents on host (0 B GPU).
-    local_scale = 0.0
-    for q in range(int(V_host.shape[0])):
-        slot = V_host.q_shards[q]
-        if slot is None:
-            continue
-        for buf in slot.values():
-            if buf.size:
-                v_max = float(np.max(np.abs(buf)))
-                if v_max > local_scale:
-                    local_scale = v_max
-    global_scale = float(np.max(all_gather_processes(np.asarray([local_scale], dtype=np.float64))))
+    # Global max|V_ibz| across all wedge parents: reuse GPU-computed per-q max
+    # when attached (0 B host scan), falling back to host scan otherwise.
+    gpu_stats = _valid_vq_gpu_stats(V_host)
+    if gpu_stats is not None:
+        raw_max = gpu_stats["max_abs_raw"]
+        global_scale = float(np.max(raw_max)) if raw_max.size else 0.0
+    else:
+        local_scale = 0.0
+        for q in range(int(V_host.shape[0])):
+            slot = V_host.q_shards[q]
+            if slot is None:
+                continue
+            for buf in slot.values():
+                if buf.size:
+                    v_max = float(np.max(np.abs(buf)))
+                    if v_max > local_scale:
+                        local_scale = v_max
+        global_scale = float(np.max(all_gather_processes(np.asarray([local_scale], dtype=np.float64))))
 
     per_p_budget = max(1, int(ops_budget) // int(keep.size))
     worst_abs = -1.0
@@ -1501,6 +1566,36 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
     if not np.any(fixed):
         return V_host, None
 
+    gpu_stats = _valid_vq_gpu_stats(V_host)
+    if gpu_stats is not None:
+        # Fast path: GPU already computed per-q max|V| and max(2*|Im(V)|);
+        # skip all non-fixed rows (zero scan of ~90% of V_host) and zero imag
+        # only on the self-negative TRIM rows.
+        raw_max = gpu_stats["max_abs_raw"]
+        global_scale = float(np.max(raw_max)) if raw_max.size else 0.0
+        global_dev = float(np.max(gpu_stats["max_2abs_imag"][fixed]))
+        invalidate_stats = False
+        for q in np.flatnonzero(fixed):
+            q_i = int(q)
+            slot = V_host.q_shards[q_i]
+            if slot is not None:
+                for dev, buf in list(slot.items()):
+                    if buf.size and np.iscomplexobj(buf):
+                        if not buf.flags.writeable:
+                            buf = np.array(buf, copy=True, order="C")
+                            slot[dev] = buf
+                        _zero_imag_inplace_parallel(buf)
+            gpu_stats["max_2abs_imag"][q_i] = 0.0
+            if gpu_stats["n_bad"][q_i] == 0.0:
+                gpu_stats["max_abs_fin"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
+                gpu_stats["max_abs_raw"][q_i] = gpu_stats["max_abs_real_fin"][q_i]
+            else:
+                invalidate_stats = True
+        if invalidate_stats:
+            V_host._vq_gpu_stats = None
+        removed = (global_dev / global_scale) if global_scale > 0.0 else global_dev
+        return V_host, removed
+
     local_dev = 0.0
     local_scale = 0.0
     for q in range(nq):
@@ -1521,7 +1616,7 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
                         if not buf.flags.writeable:
                             buf = np.array(buf, copy=True, order="C")
                             slot[dev] = buf
-                        buf.imag = 0.0
+                        _zero_imag_inplace_parallel(buf)
     gathered = np.asarray(
         all_gather_processes(np.asarray([local_dev, local_scale], dtype=np.float64)),
         dtype=np.float64,
@@ -1535,7 +1630,8 @@ def _project_fixed_q_host_spill(policy, V_host, q_full_idx):
 def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
                     one_leg_gvec, sym, unfold_sym, sym_perm,
                     L_table, q_irr_frac, kgrid, use_ibz, policy,
-                    full_to_irr_idx, g0_q0_only: bool = False):
+                    full_to_irr_idx, g0_q0_only: bool = False,
+                    packed_v_basis=None):
     """One contracted tile → ``(V_q, g0 or None)``: the one-leg unfold of its
     literal G=0 columns and, on the charge tile, the IBZ covariance report and
     the restart capture."""
@@ -1585,6 +1681,14 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
         # umklapp phase ``exp(2π i q_irr · (L_μ − L_ν))`` is essential
         # for non-cubic / non-symmorphic systems.
         n_sym_spatial = int(np.asarray(sym_perm).shape[0]) // 2
+        if packed_v_basis is not None:
+            n_log = int(packed_v_basis.n_logical)
+            sym_perm_use, L_table_use = packed_v_basis.pack_tables(
+                np.asarray(sym_perm)[:, :n_log],
+                np.asarray(L_table)[:, :n_log, :],
+            )
+        else:
+            sym_perm_use, L_table_use = sym_perm, L_table
         if is_charge_cc:
             # TIME REVERSAL IS EXPLICIT, NEVER ASSUMED HERE. This block used to
             # compose q with −q through Θ and project the self-negative
@@ -1602,8 +1706,8 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
                     policy, V_acc,
                     q_irr_frac=q_irr_frac,
                     q_irr_full_idx=sym.q_irr_full_idx,
-                    sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
-                    L_table=L_table,
+                    sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm_use,
+                    L_table=L_table_use,
                 )
                 V_acc, removed = _project_fixed_q_host_spill(
                     policy, V_acc, sym.q_irr_full_idx)
@@ -1611,8 +1715,8 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
                 cov = policy.measure_covariance(
                     V_acc, q_irr_frac=q_irr_frac,
                     q_irr_full_idx=sym.q_irr_full_idx,
-                    sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm,
-                    L_table=L_table)
+                    sym_mats_k=sym.sym_mats_k, sym_perm=sym_perm_use,
+                    L_table=L_table_use)
                 V_acc, removed = policy.project_fixed_q(
                     V_acc, sym.q_irr_full_idx, donate=True)
             if jax.process_index() == 0:
@@ -1630,8 +1734,9 @@ def _finish_vq_tile(s, *, V_sh, mesh_xy, stack_cols, unfold_isdf_one_leg,
         # A NO-OP unless a driver has opened a capture scope, so the
         # compute path takes no restart decision and this line costs a list
         # check on every other run.  Only the CC tile is offered: the
-        # bispinor CT/TT tiles are not restart tensors.
-        if is_charge_cc:
+        # bispinor CT/TT tiles are not restart tensors.  Skipped when
+        # ``packed_v_basis is not None`` (restart writes disabled).
+        if is_charge_cc and packed_v_basis is None:
             from .restart_q_storage import deposit_pre_unfold
             deposit_pre_unfold(
                 "V_qmunu", V_acc,
@@ -1708,6 +1813,7 @@ def compute_all_V_q_g_flat(
     consume_fit_factor: bool = False,
     retain_wedge: bool = False,
     return_host_spill: bool = False,
+    keep_packed_v: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """V_q^{0,0} (charge-channel CC tile) on a G-flat-on-disk ζ file.
 
@@ -1805,6 +1911,15 @@ def compute_all_V_q_g_flat(
             strict=False,
         )
 
+    _packed_basis = getattr(zeta_loader, "mu_basis", None)
+    _eff_keep_packed_v = bool(
+        keep_packed_v
+        and hasattr(zeta_loader, "contract_v")
+        and _packed_basis is not None
+        and not getattr(_packed_basis, "is_identity", False)
+        and (retain_wedge or not reduced)
+    )
+
     V_q, g0 = _compute_V_q_g_flat_one_tile(
         zeta_loader, None,
         v_per_G_builder=_bare_v_per_G,
@@ -1825,6 +1940,7 @@ def compute_all_V_q_g_flat(
         budget_bytes=budget_bytes,
         consume_fit_factor=consume_fit_factor,
         return_host_spill=return_host_spill,
+        keep_packed_v=_eff_keep_packed_v,
     )
 
     if (hasattr(zeta_loader, "contract_v")
@@ -1852,11 +1968,19 @@ def compute_all_V_q_g_flat(
     from common.collectives import is_host_spill, restore_any_host_spill
     from symmetry_maps import unfold_isdf_operator
     if reduced:
+        if _eff_keep_packed_v:
+            n_log_b = int(_packed_basis.n_logical)
+            perm_out, wraps_out = _packed_basis.pack_tables(
+                np.asarray(perm)[:, :n_log_b],
+                np.asarray(wraps)[:, :n_log_b, :],
+            )
+        else:
+            perm_out, wraps_out = perm, wraps
         if retain_wedge:
             import dataclasses as _dc
             from symmetry_maps import QirrOperator, QirrTables
             _tables = QirrTables(
-                irr, policy.unfold_sym_idx, q_frac, perm, wraps, policy.n_sym_spatial)
+                irr, policy.unfold_sym_idx, q_frac, perm_out, wraps_out, policy.n_sym_spatial)
             if is_host_spill(V_q):
                 _v_meta = jax.ShapeDtypeStruct(V_q.shape, V_q.dtype, sharding=V_q.sharding)
                 V_q = _dc.replace(QirrOperator.from_tables(_v_meta, _tables), values=V_q)
@@ -1866,7 +1990,7 @@ def compute_all_V_q_g_flat(
             V_dev = restore_any_host_spill(V_q, consume=True) if is_host_spill(V_q) else V_q
             V_q = unfold_isdf_operator(
                 V_dev, irr_idx=irr, sym_idx=policy.unfold_sym_idx,
-                sym_perm=perm, L_table=wraps, q_irr_frac=q_frac,
+                sym_perm=perm_out, L_table=wraps_out, q_irr_frac=q_frac,
                 mesh_xy=mesh_xy, n_sym_spatial=policy.n_sym_spatial)
     return V_q, g0
 
