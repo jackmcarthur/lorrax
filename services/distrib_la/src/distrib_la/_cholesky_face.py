@@ -9,7 +9,9 @@ from __future__ import annotations
 import math
 
 import jax
-from jax.sharding import Mesh
+import jax.numpy as jnp
+from jax import lax, shard_map
+from jax.sharding import Mesh, PartitionSpec as P
 
 from distrib_la._cusolvermp import (
     CusolverMpBatchedLowerL,
@@ -26,7 +28,9 @@ from distrib_la._native2d import (
     cholesky as native2d_cholesky,
 )
 from distrib_la.loader import has_target
-from distrib_la.resolve import mesh_platform
+from distrib_la.resolve import mesh_key, mesh_platform
+
+_REAL_COMPLEX_BRIDGE: dict = {}
 
 
 def potrf_padded_extent(n: int, mesh: Mesh, *, for_mesh: bool = True) -> int:
@@ -73,10 +77,11 @@ def resolve_cholesky_face_backend(mesh: Mesh, requested: str = "auto") -> str:
     raise ValueError(f"unknown cholesky face backend {requested!r}; expected auto, cusolvermp, or native2d")
 
 
-def cholesky_workspace_bytes(mesh: Mesh, n_pad: int, backend: str = "auto") -> float:
+def cholesky_workspace_bytes(mesh: Mesh, n_pad: int, backend: str = "auto", *, itemsize: int = 16) -> float:
     """Conservative per-rank device workspace estimate for distributed ``potrf`` + ``potrs``."""
     plat = mesh_platform(mesh)
     px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    elem_b = max(1, int(itemsize))
     if plat == "CUDA":
         bk = resolve_cholesky_face_backend(mesh, backend)
         if bk == "cusolvermp":
@@ -86,11 +91,11 @@ def cholesky_workspace_bytes(mesh: Mesh, n_pad: int, backend: str = "auto") -> f
             mb = potrf_effective_block(int(n_pad), local, local, px, py)
             # Relabeled cuSOLVERMp potrf workspace scales O((local + mb) * mb); floor at 512 MiB
             # to cover cuSOLVERMp internal descriptors/scratch buffers on A100-80GB.
-            return float(max(512 << 20, int(10 * (local + mb) * mb * 16)))
+            return float(max(512 << 20, int(10 * (local + mb) * mb * elem_b)))
     if plat in ("CUDA", "ROCM"):
         # native2d Cholesky (ROCm Frontier / non-cuSOLVERMp): dense_to_tiles + L_tiles + tiles_to_dense
         # holds ~2 extra face tiles alongside the dense operand during potrf.
-        tile = 16.0 * (int(n_pad) // max(1, px)) * (int(n_pad) // max(1, py))
+        tile = float(elem_b) * (int(n_pad) // max(1, px)) * (int(n_pad) // max(1, py))
         return float(2.0 * tile)
     return 0.0
 
@@ -116,6 +121,28 @@ def cholesky_factor(
     return native2d_cholesky(A, mesh=mesh), "native2d"
 
 
+def _real_complex_rhs_bridge(mesh: Mesh):
+    """Rank-local ``[Re(B), Im(B)]`` split/join on ``P(None, 'x', 'y')`` for real ``L`` + complex ``B``."""
+    key = mesh_key(mesh)
+    hit = _REAL_COMPLEX_BRIDGE.get(key)
+    if hit is None:
+        face = P(None, "x", "y")
+
+        def _split_local(b_loc):
+            return jnp.concatenate((jnp.real(b_loc), jnp.imag(b_loc)), axis=2)
+
+        def _join_local(x_re_im):
+            half = x_re_im.shape[2] // 2
+            return lax.complex(x_re_im[:, :, :half], x_re_im[:, :, half:])
+
+        hit = (
+            jax.jit(shard_map(_split_local, mesh=mesh, in_specs=face, out_specs=face, check_vma=False)),
+            jax.jit(shard_map(_join_local, mesh=mesh, in_specs=face, out_specs=face, check_vma=False)),
+        )
+        _REAL_COMPLEX_BRIDGE[key] = hit
+    return hit
+
+
 def cholesky_solve(
     L,
     B: jax.Array,
@@ -123,7 +150,31 @@ def cholesky_solve(
     mesh: Mesh,
     backend: str = "auto",
 ) -> jax.Array:
-    """Solve ``A[q] X[q] = B[q]`` on ``P(None, 'x', 'y')`` reusing ``L`` from :func:`cholesky_factor`."""
+    """Solve ``A[q] X[q] = B[q]`` on ``P(None, 'x', 'y')`` reusing ``L`` from :func:`cholesky_factor`.
+
+    When ``L`` is real ``float64`` (e.g. a real-symmetric TRIM ``q`` factor) and ``B`` is complex
+    ``complex128``, solves ``[Re(B), Im(B)]`` in one real ``dpotrs`` call with zero extra
+    communication and recombines ``Re(X) + i Im(X)``.
+    """
+    l_raw = L.raw if isinstance(L, CusolverMpBatchedLowerL) else L
+    if (jnp.issubdtype(l_raw.dtype, jnp.floating)
+            and jnp.issubdtype(B.dtype, jnp.complexfloating)):
+        split_fn, join_fn = _real_complex_rhs_bridge(mesh)
+        b_real = split_fn(B).astype(l_raw.dtype)
+        try:
+            x_real = (
+                batched_distributed_potrs(L, b_real, mesh=mesh)
+                if isinstance(L, CusolverMpBatchedLowerL)
+                else native2d_potrs(L, b_real, mesh=mesh)
+            )
+        finally:
+            if isinstance(b_real, jax.Array) and not b_real.is_deleted():
+                b_real.delete()
+        try:
+            return join_fn(x_real)
+        finally:
+            if isinstance(x_real, jax.Array) and not x_real.is_deleted():
+                x_real.delete()
     if isinstance(L, CusolverMpBatchedLowerL):
         return batched_distributed_potrs(L, B, mesh=mesh)
     return native2d_potrs(L, B, mesh=mesh)
