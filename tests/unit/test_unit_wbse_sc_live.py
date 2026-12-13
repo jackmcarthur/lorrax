@@ -497,3 +497,55 @@ def test_zeta_fit_band_ranges_widens_left_leg_for_w_bse():
         (0, 20), (0, 20))
     with pytest.raises(ValueError, match="GATE w_bse_zeta_nband"):
         zeta_fit_band_ranges(slices, 14, screening_diagrams=ScreeningDiagrams.W_BSE)
+
+
+def test_ladder_head_fit_certifies_dense_high_energy_continuum():
+    """Real solids have hundreds of discrete continuum modes above 2*gap.
+
+    Consumer-eta guards must cover [0, 2*gap] while higher-energy continuum
+    guards stay on the smooth contour height rather than dropping to Im=eta.
+    """
+    from gw.ladder_head_fit import fit_ladder_head_actions
+
+    gap = 0.18
+    # Discrete exciton + optical-edge modes plus 160 dense continuum/plasmon modes above 2*gap.
+    omega = np.concatenate([
+        np.array([0.19, 0.24, 0.31]),
+        np.linspace(0.45, 2.2, 160),
+    ])
+    residue = np.concatenate([
+        np.array([0.08, 0.12, 0.15]),
+        0.04 * np.exp(-0.5 * ((np.linspace(0.45, 2.2, 160) - 1.25) / 0.25) ** 2),
+    ])
+
+    def evaluate(z):
+        s = z[:, None] ** 2
+        w = 2.0 * omega * residue
+        return dict(
+            z=z,
+            Wc=np.sum(w / (s - omega ** 2), axis=1),
+            dWc_ds=-np.sum(w / (s - omega ** 2) ** 2, axis=1),
+            vc0=200.0,
+            M1=np.sum(omega * residue),
+            M3=np.sum(omega ** 3 * residue),
+        )
+
+    z_ry = np.array([
+        0j, 0.20 + 0.19j, 0.30 + 0.19j, 0.45 + 0.19j, 0.70 + 0.19j,
+        1.00 + 0.19j, 1.30 + 0.19j, 0.85 + 0.19j, 0.10j, 0.40j, 1.50j, 4.0j,
+    ])
+    recipe = dict(
+        accuracy="production", eta_ev=0.25, bank_rule_tolerance=1e-8,
+        direction_cutoff=1e-3, z_ry=z_ry, distinct_id=np.arange(len(z_ry)),
+        fit_ids=[0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11], held_ids=[7],
+    )
+    legacy_z = [0j, 0.35 + 0.2j, 0.70 + 0.2j, 1.25 + 0.2j, 2.0 + 0.2j, 2.0j, 2.0 + 2.0j]
+    model, _ = fit_ladder_head_actions(evaluate, recipe, legacy_z, gap=gap)
+    assert model["completion"] is True
+    assert model["diagnostics"]["certificate"]["static_relative"] <= 1e-10
+    assert model["diagnostics"]["certificate"]["inverse_m1_relative"] <= 1e-8
+    # Verify high accuracy across the sub-gap and low-energy optical edge [0, 2*gap].
+    z_check = np.linspace(0.01, 2.0 * gap, 30) + (0.25 / 13.605693122994) * 1j
+    o, b = model["Omega_p"], model["B_p"]
+    actual = np.sum(2.0 * o * b / (z_check[:, None] ** 2 - o ** 2), axis=1)
+    np.testing.assert_allclose(actual, evaluate(z_check)["Wc"], rtol=1e-3, atol=1e-6)
