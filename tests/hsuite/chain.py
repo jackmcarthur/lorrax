@@ -580,6 +580,8 @@ STAGES = (
     # refine_policy activates Coulomb refinement onto a fine invariant centroid
     # lattice.  --out-suffix _auto_refine keeps centroids_frac_6.txt and
     # kmeans.out untouched and preserves all 21 stored reference digests.
+    # The refinement runs on the default step (--refine-step face, REQUIRED_LINES
+    # below); the stage verifies itself and holds no reference of either step.
     ("kmeans_auto_refine", "centroid.kmeans_cli",
      ["auto", "-i", "gnppm.in", "--refine", "auto", "--seed", "42",
       "--out-suffix", "_auto_refine"]),
@@ -656,6 +658,8 @@ REQUIRED_LINES = {
          r"coulomb \(auto\)"),
         ("count auto resolves from count rule",
          r"auto:\s*\d+\s*=\s*the count rule"),
+        ("the refinement runs on the face step, the default --refine-step",
+         r"\[refine\] band sketch: "),
         ("Coulomb refinement descends with WFN symmetry closure",
          r"\[refine\] J .* -> .*closed under the 4 wavefunction operations: True"),
     ),

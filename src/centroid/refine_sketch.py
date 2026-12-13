@@ -1,4 +1,4 @@
-"""EXPERIMENT: the band sketch of the Coulomb refinement and the device programs of its wavefunction intake.
+"""The band sketch of the Coulomb refinement's face step and the device programs of its wavefunction intake.
 
 The refinement's cost per evaluation grows with the band counts of its two windows.  The sketch replaces each of
 three band blocks (the left window, the occupied right bands, the empty right bands) by a few random orthogonal
@@ -7,7 +7,7 @@ bilinear in the two projectors and the right-hand sides are linear in each, so w
 keep their expectation and the descent sees the same objective up to sketch noise.  How many combinations:
 :func:`default_sketch` (a rule in the point count), or the expert override of ``--refine-sketch``.
 
-Host (numpy, the same on every rank): :func:`parse_sketch`, :func:`default_sketch`, :func:`fitted_sketch`,
+Host (numpy, the same on every rank): :func:`parse_sketch`, :func:`default_sketch`, :func:`floor_sketch`, :func:`fitted_sketch`,
 :func:`sketch_plan`, :func:`block_mix`, :func:`apply_sketch`, :func:`mix_matrix`, :func:`exact_bands`,
 :func:`carried_rows`, :func:`narrow_reason`, :func:`narrow_kept`.
 
@@ -42,11 +42,15 @@ SKETCH_STREAM = 4242            # offset of the generator seed of the band sketc
 SKETCH_MIN = 32                 # smallest K of the rule
 SKETCH_STEP = 16                # K is a multiple of this
 SKETCH_PAIRS_PER_POINT = 4      # the rule: K x 3 K x n_k sketched pairs >= this many per point
-MIX_CHUNK_BYTES = 1 << 30       # mixed bands of one k chunk, and one device's share of one band chunk
-SPREAD_CHUNK_BYTES = 4 << 30    # mixed bands crossing between processes at once
-SKETCH_KEPT = 64                # K of the bands kept from the weight sweep: 64, 64 and 128 combinations
-KEEP_HOST_BYTES = 16 << 30      # the kept bands on the host of one process; above it the file is read again
+SKETCH_FLOOR_PAIRS = 1.5        # the lowering for memory never goes below this many pairs per point
+MIX_CHUNK_BYTES = 512 << 20     # mixed bands of one k chunk, and one device's share of one band chunk (<= 512 MiB PJRT)
+SPREAD_CHUNK_BYTES = 512 << 20  # mixed bands crossing between processes at once (<= 512 MiB PJRT)
+SKETCH_KEPT = 64                # minimum K of the bands kept from the weight sweep
+KEEP_HOST_BYTES = 16 << 30      # replicated host cap; above it ChunkMixer switches to row-sharded O(1/P) storage
 KEEP_DEVICE_BYTES = 12 << 30    # one k chunk of them on a device during the sweep (three arrays, ChunkMixer)
+_ROW_TILE_BYTES = 256 << 20     # max row-tile partial buffer in sharded ChunkMixer (<= 256 MiB)
+_APPLY_CHUNK_BYTES = 256 << 20  # max band-chunk pushed to device in apply_sketch (<= 256 MiB PJRT)
+_HOST_STAGE_BYTES = 256 << 20   # max H2D/D2H strip transfer chunk (<= 512 MiB PJRT pinned ceiling)
 
 _PROGRAMS: dict = {}
 
@@ -79,32 +83,51 @@ def default_sketch(n_points: int, n_k: int) -> tuple[int, int, int]:
     return k, k, 2 * k
 
 
+def floor_sketch(n_points: int, n_k: int) -> int:
+    """The smallest K the memory lowering may reach: the smallest multiple of ``SKETCH_STEP``, at least
+    ``SKETCH_MIN``, with ``K x 3 K x n_k >= SKETCH_FLOOR_PAIRS x N`` (1.5 pairs per point).  Below it the
+    sketched pair set is too small for the point count to be judged by it: the runs that hold are CrI3 on 9 k
+    at 2.1, 1.8 and 1.6 pairs per point (13122, 15309, 17496 points at K = 32)."""
+    n, nk = max(int(n_points), 1), max(int(n_k), 1)
+    k = SKETCH_MIN
+    while k * 3 * k * nk < SKETCH_FLOOR_PAIRS * n:
+        k += SKETCH_STEP
+    return k
+
+
+def pairs_per_point(n_k: int, n_left: int, n_right: int, n_points: int) -> float:
+    """Pairs of the descent per point: ``n_k x n_left x n_right / N`` (the bands of the sketched axis)."""
+    return float(int(n_k) * int(n_left) * int(n_right)) / float(max(int(n_points), 1))
+
+
 def fitted_sketch(n_points: int, n_k: int, fits) -> tuple[tuple[int, int, int], int | None]:
     """The rule's sizes, lowered for memory: ``(sizes, K of the rule when it was lowered else None)``.
 
     ``fits(sizes) -> bool``: whether the step fits a card with these sizes (the stage's memory estimate against
     its allowance).  From the K of :func:`default_sketch`, K goes down in steps of ``SKETCH_STEP`` while the
-    sizes do not fit, never below ``SKETCH_MIN``: the pair values at the points, ``n_k K x 3 K x N`` numbers,
-    are what a smaller K saves.  The sizes returned may still not fit (K = ``SKETCH_MIN``): the caller decides."""
+    sizes do not fit, never below :func:`floor_sketch` (1.5 pairs per point; at least ``SKETCH_MIN``): the
+    pair values at the points, ``n_k K x 3 K x N`` numbers, are what a smaller K saves.  The sizes returned
+    may still not fit (K at the floor): the caller then gives the refinement up."""
     k_rule = default_sketch(n_points, n_k)[0]
+    k_floor = min(k_rule, floor_sketch(n_points, n_k))
     k = k_rule
-    while k > SKETCH_MIN and not fits((k, k, 2 * k)):
+    while k > k_floor and not fits((k, k, 2 * k)):
         k -= SKETCH_STEP
     return (k, k, 2 * k), (k_rule if k < k_rule else None)
 
 
-def sketch_plan(left, right, n_occ: int, sizes, *, seed: int):
+def sketch_plan(left, right, n_occ: int, sizes, *, seed: int, real: bool = False):
     """Band blocks and mixing matrices of the stochastic-orbital sketch.
 
     ``left``, ``right``: half-open band windows on one band axis; ``n_occ``: right bands below it are occupied;
     ``sizes = (K_L, K_O, K_V)``.  The three blocks are the left window, the occupied right bands and the empty right
     bands.  A block of ``n`` bands with ``0 < K < n`` is replaced by ``K`` combinations
-    ``phi_s = sqrt(n / K) sum_b conj(Q[b, s]) psi_b`` with ``Q (n, K)`` the orthonormal columns of a complex
-    Gaussian matrix (:func:`block_mix`), the same at every k: ``E[Q Q^dag] = (K / n) 1``, so
-    ``sum_s |phi_s><phi_s|`` is an unbiased estimate of the block's projector.  The pair Gram
-    ``G_q = sum_k A^L_k o A^R_k+q`` is bilinear in the two projectors and the right-hand sides are linear in
-    each, so with independent blocks both keep their expectation.  ``K = 0`` or ``K >= n`` keeps the block as
-    it is.
+    ``phi_s = sqrt(n / K) sum_b conj(Q[b, s]) psi_b`` with ``Q (n, K)`` the orthonormal columns of a Gaussian
+    matrix (:func:`block_mix`, complex when ``real=False`` or real when ``real=True`` for TRS covariance), the
+    same at every k: ``E[Q Q^dag] = (K / n) 1``, so ``sum_s |phi_s><phi_s|`` is an unbiased estimate of the
+    block's projector.  The pair Gram ``G_q = sum_k A^L_k o A^R_k+q`` is bilinear in the two projectors and the
+    right-hand sides are linear in each, so with independent blocks both keep their expectation.  ``K = 0`` or
+    ``K >= n`` keeps the block as it is.
 
     Returns ``(blocks, left', right', n_occ')``: ``blocks`` a list of ``(lo, hi, mix or None)`` in the order left,
     occupied, empty (``mix (K, n) complex128``), and the windows of the new band axis, on which the left block comes
@@ -120,13 +143,14 @@ def sketch_plan(left, right, n_occ: int, sizes, *, seed: int):
     if k_l == 0 and k_o == 0 and l0 == r0 and 0 < k_v < r1 - keep:
         # only the empty bands above the left window are sketched: the exact bands are held once and serve the
         # left window and the bottom of the right window, as on the unsketched band axis
-        blocks = [(l0, keep, None), (keep, keep, None), (keep, r1, block_mix(seed, 2, r1 - keep, k_v))]
+        blocks = [(l0, keep, None), (keep, keep, None),
+                  (keep, r1, block_mix(seed, 2, r1 - keep, k_v, real=real))]
         return blocks, (0, l1 - l0), (0, keep - l0 + k_v), o1 - l0
     blocks, counts = [], []
     for i, ((lo, hi), k) in enumerate(zip(((l0, l1), (r0, o1), (o1, r1)), sizes)):
         n = hi - lo
         if 0 < int(k) < n:
-            blocks.append((lo, hi, block_mix(seed, i, n, int(k))))
+            blocks.append((lo, hi, block_mix(seed, i, n, int(k), real=real)))
             counts.append(int(k))
         else:
             blocks.append((lo, hi, None))
@@ -135,9 +159,10 @@ def sketch_plan(left, right, n_occ: int, sizes, *, seed: int):
     return blocks, (0, n_l), (n_l, n_l + n_o + n_v), n_l + n_o
 
 
-def block_mix(seed: int, block: int, n: int, k: int) -> np.ndarray:
+def block_mix(seed: int, block: int, n: int, k: int, *, real: bool = False) -> np.ndarray:
     """The mixing rows ``(k, n) complex128`` of block ``block`` (0 left, 1 occupied, 2 empty) of ``n`` bands:
-    ``sqrt(n / k) Q^dag`` with ``Q (n, k)`` the orthonormal columns of a complex Gaussian matrix.
+    ``sqrt(n / k) Q^dag`` with ``Q (n, k)`` the orthonormal columns of a Gaussian matrix (complex when
+    ``real=False``, real when ``real=True`` for exact TRS covariance).
 
     Each block has its own generator (``[seed + SKETCH_STREAM, block]``) and the Gaussian matrix is drawn column
     by column, so the draw of one block does not depend on the sizes of the others, and the first ``k`` columns
@@ -148,16 +173,96 @@ def block_mix(seed: int, block: int, n: int, k: int) -> np.ndarray:
     random orthonormal basis is again one, so the smaller sketch is as unbiased as one drawn for itself.
     """
     rng = np.random.default_rng([int(seed) + SKETCH_STREAM, int(block)])
+    if real:
+        g = rng.standard_normal((int(k), int(n)))
+        q, _ = np.linalg.qr(g.T)
+        return (np.sqrt(int(n) / float(k)) * q.T).astype(np.complex128)
     g = rng.standard_normal((int(k), int(n), 2))
     q, _ = np.linalg.qr((g[..., 0] + 1j * g[..., 1]).T)
     return np.sqrt(int(n) / float(k)) * q.conj().T
 
 
+def apply_trs_G(psi_k: np.ndarray, miller_src: np.ndarray, live_src: np.ndarray, k_src: np.ndarray,
+                miller_dst: np.ndarray, live_dst: np.ndarray, k_dst: np.ndarray) -> np.ndarray:
+    """Exact time-reversal operator ``T`` in plane-wave G-space: ``psi_src(k_src) -> T psi_src`` at ``k_dst ~ -k_src``.
+
+    Maps ``G_src -> G_dst = -G_src - G_0`` where ``G_0 = round(k_src + k_dst)``, conjugates coefficients, and
+    applies ``i sigma_y`` for ``n_s == 2`` spinors: ``(T psi)_0 = conj(psi_1), (T psi)_1 = -conj(psi_0)``.
+    Works for both non-TRIM pairs ``(k, -k)`` and TRIM points ``(k, k)`` where ``2 k in Z^3``.
+    """
+    from .refine_objective import _G_PACK_OFF, _pack_g_int64
+
+    psi_k = np.asarray(psi_k, dtype=np.complex128)
+    nb, ns, ng = psi_k.shape
+    lv0 = np.asarray(live_src, dtype=bool)
+    lvc = np.asarray(live_dst, dtype=bool)
+    g0 = np.asarray(miller_src, dtype=np.int64)[lv0]
+    gc = np.asarray(miller_dst, dtype=np.int64)[lvc]
+    g_shift = np.rint(np.asarray(k_src, dtype=np.float64) + np.asarray(k_dst, dtype=np.float64)).astype(np.int64)
+    gp = -g0 - g_shift[None, :]
+    if len(g0) > 0 and len(gc) > 0 and max(int(np.max(np.abs(gc))), int(np.max(np.abs(gp)))) < int(_G_PACK_OFF):
+        c_keys = _pack_g_int64(gc)
+        c_ord = np.argsort(c_keys)
+        c_sorted = c_keys[c_ord]
+        gp_keys = _pack_g_int64(gp)
+        pos = np.searchsorted(c_sorted, gp_keys, side="right") - 1
+        in_b = pos >= 0
+        safe_pos = np.where(in_b, pos, 0)
+        hit = in_b & (c_sorted[safe_pos] == gp_keys)
+        dst = np.where(hit, c_ord[safe_pos], -1)
+    else:
+        gmap = {(int(r[0]), int(r[1]), int(r[2])): j for j, r in enumerate(gc)}
+        dst = np.array([gmap.get((int(r[0]), int(r[1]), int(r[2])), -1) for r in gp], dtype=np.int64)
+    c_src = np.conj(psi_k[:, :, lv0])
+    if ns == 2:
+        c_flip = np.empty_like(c_src)
+        c_flip[:, 0, :] = c_src[:, 1, :]
+        c_flip[:, 1, :] = -c_src[:, 0, :]
+        c_src = c_flip
+    out = np.zeros_like(psi_k)
+    valid = dst >= 0
+    lvc_pos = np.flatnonzero(lvc)
+    out[:, :, lvc_pos[dst[valid]]] = c_src[:, :, valid]
+    return out
+
+
+def trs_pair_trim_blocks(psi_k: np.ndarray, blocks, miller_k: np.ndarray, live_k: np.ndarray,
+                         kvec: np.ndarray) -> np.ndarray:
+    """Apply TRS pairing to sketched blocks at a TRIM k-point (``2 k in Z^3``).
+
+    For each sketched block of even size ``K`` (built from real orthonormal ``Q``), replaces the second half of
+    the ``K`` rows by ``T(phi[:K//2])`` (the first half already carries scale ``sqrt(n / K)``, preserving
+    ``E[P_tilde] = P`` and enforcing exact ``T P_tilde T^-1 = P_tilde`` to machine precision ``1e-16`` for
+    arbitrary complex DFT phases and spinors).  Exact blocks (``mix is None``) and odd-size blocks are left unchanged.
+    """
+    out = np.array(psi_k, dtype=np.complex128, copy=True)
+    pos = 0
+    for lo, hi, mix in blocks:
+        n = hi - lo
+        if n <= 0:
+            continue
+        if mix is None:
+            pos += n
+            continue
+        k_blk = int(mix.shape[0])
+        if k_blk >= 2 and k_blk % 2 == 0:
+            half = k_blk // 2
+            # The first ``half`` rows of ``mix`` already carry scale sqrt(n / k_blk).
+            # Pairing ``phi_half`` with ``T(phi_half)`` gives E[sum_{s<half} (|phi_s><phi_s| + |T phi_s><T phi_s|)]
+            # = (n / k_blk) * (half / n) * (P + T P T^-1) = (1/2) * 2 P = P (already exact scale!).
+            phi_half = out[pos:pos + half]
+            out[pos + half:pos + k_blk] = apply_trs_G(
+                phi_half, miller_k, live_k, kvec, miller_k, live_k, kvec)
+        pos += k_blk
+    return out
+
+
 def apply_sketch(psi_k, blocks, *, on_device: bool = False) -> np.ndarray:
     """``psi_k (n_band, n_s, n_G)`` of one k -> the sketched band axis ``(sum of block sizes, n_s, n_G)``.
 
-    ``on_device``: form the combinations on this process's device (the product is ``K n n_s n_G`` operations per
-    block; on the host it took seconds per k on CrI3)."""
+    ``on_device``: form the combinations on this process's device in ``<= _APPLY_CHUNK_BYTES`` band chunks
+    (respects the 512 MiB PJRT host-pinned staging ceiling and avoids raw monolithic ``jnp.asarray`` transfers).
+    """
     parts = []
     for lo, hi, mix in blocks:
         if hi <= lo:
@@ -165,11 +270,29 @@ def apply_sketch(psi_k, blocks, *, on_device: bool = False) -> np.ndarray:
         if mix is None:
             parts.append(psi_k[lo:hi])
         elif on_device:
+            import jax
             import jax.numpy as jnp
+            from jax.sharding import SingleDeviceSharding
+            from common.collectives import device_put_process_local
+
             n, ns, ng = psi_k[lo:hi].shape
-            out = jnp.asarray(mix) @ jnp.asarray(np.ascontiguousarray(psi_k[lo:hi]).reshape(n, ns * ng))
-            parts.append(np.asarray(out).reshape(mix.shape[0], ns, ng))
-            del out
+            k_out = int(mix.shape[0])
+            dev = jax.local_devices()[0]
+            sh = SingleDeviceSharding(dev)
+            b_step = max(1, min(n, int(_APPLY_CHUNK_BYTES // max(1, ns * ng * 16))))
+            acc = np.zeros((k_out, ns * ng), dtype=np.complex128)
+            for b0 in range(0, n, b_step):
+                b1 = min(n, b0 + b_step)
+                m_d = device_put_process_local(np.ascontiguousarray(mix[:, b0:b1], dtype=np.complex128), sh)
+                x_d = device_put_process_local(
+                    np.ascontiguousarray(psi_k[lo + b0:lo + b1], dtype=np.complex128).reshape(b1 - b0, ns * ng), sh)
+                part_d = m_d @ x_d
+                jax.block_until_ready(part_d)
+                acc += np.asarray(part_d)
+                m_d.delete()
+                x_d.delete()
+                part_d.delete()
+            parts.append(acc.reshape(k_out, ns, ng))
         else:
             parts.append(np.tensordot(mix, psi_k[lo:hi], axes=(1, 0)))
     return np.concatenate(parts, axis=0)
@@ -218,17 +341,22 @@ def carried_rows(blocks, n_band: int, bands) -> np.ndarray:
     return np.concatenate([mix_matrix(blocks, n_band), keep], axis=0)
 
 
-def narrow_reason(blocks_kept, blocks) -> str | None:
+def narrow_reason(blocks_kept, blocks, *, allow_exact_to_sketch: bool = True) -> str | None:
     """Why bands mixed with ``blocks_kept`` cannot give the band axis of ``blocks`` (``None``: they can).
 
     They can when, block by block (both from :func:`sketch_plan` of the same windows and seed): the spans are
-    equal, and either the kept block is exact (any combinations of it can be formed), or both are sketched, the
-    wanted one with no more combinations, and its mixing rows are the first of the kept ones rescaled
-    (:func:`block_mix`; checked on the numbers, not assumed)."""
+    equal, and either the kept block is exact (any combinations of it can be formed when
+    ``allow_exact_to_sketch=True``), or both are sketched, the wanted one with no more combinations, and its
+    mixing rows are the first of the kept ones rescaled (:func:`block_mix`; checked on the numbers, not assumed)."""
     for name, (lo_k, hi_k, mix_k), (lo, hi, mix) in zip(("left", "occupied", "empty"), blocks_kept, blocks):
         if (lo_k, hi_k) != (lo, hi):
             return f"the {name} block spans bands [{lo}, {hi}), the kept one [{lo_k}, {hi_k})"
-        if hi <= lo or mix_k is None:
+        if hi <= lo:
+            continue
+        if mix_k is None:
+            if (not allow_exact_to_sketch) and mix is not None:
+                return (f"the {name} block was kept exact ({hi - lo} bands) and wants {int(mix.shape[0])} "
+                        "mixed combinations (row-sharded narrow_view is slice-only)")
             continue
         if mix is None:
             return f"the {name} block is wanted exact and was kept as {int(mix_k.shape[0])} combinations"
@@ -331,42 +459,689 @@ def _mix_programs(mesh, k_chunk: int, n_rows: int, n_s: int, n_g: int):
     return _PROGRAMS[key]
 
 
+def _mix_sharded_programs(mesh, k_chunk: int, n_rows_pad: int, n_s: int, n_g: int, row_step: int):
+    """Row-sharded ``ChunkMixer`` programs: ``acc`` has shape ``(k_chunk, n_rows_pad, n_s, n_g)`` sharded
+    ``P(None, axes, None, None)`` across all ``P`` ranks so device and host memory both scale ``O(1 / P)``."""
+    key = ("mix_sharded", mesh, int(k_chunk), int(n_rows_pad), int(n_s), int(n_g), int(row_step))
+    if key in _PROGRAMS:
+        return _PROGRAMS[key]
+    import jax
+    import jax.numpy as jnp
+    from jax import lax, shard_map
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    axes = tuple(mesh.axis_names)
+    n_dev = int(mesh.devices.size)
+    row_spec = PartitionSpec(None, axes, None, None)
+    r_loc = int(n_rows_pad) // n_dev
+    r_step = max(1, min(r_loc, int(row_step)))
+
+    def local_add(acc_loc, mix_loc, x_loc):
+        # acc_loc: (kc, r_loc, ns, ng), mix_loc: (n_rows_pad, b_loc), x_loc: (kc, b_loc, ns, ng)
+        kc, bl = x_loc.shape[0], x_loc.shape[1]
+        x2 = x_loc.reshape(kc, bl, n_s * n_g)
+        n_full, rem = divmod(r_loc, r_step)
+
+        def _do_tile(acc_cur, r_off, width):
+            # Gather global rows [d * r_loc + r_off : d * r_loc + r_off + width] for each rank d
+            # by slicing mix_loc shaped (n_dev, r_loc, bl) -> (n_dev * width, bl).
+            m_blk = lax.dynamic_slice_in_dim(
+                mix_loc.reshape(n_dev, r_loc, bl), r_off, width, axis=1).reshape(n_dev * width, bl)
+            part = jnp.einsum("sb,kbr->ksr", m_blk, x2).reshape(kc, n_dev * width, n_s, n_g)
+            reduced = lax.psum_scatter(part, axes, scatter_dimension=1, tiled=True) if n_dev > 1 else part
+            cur_sl = lax.dynamic_slice_in_dim(acc_cur, r_off, width, axis=1)
+            return lax.dynamic_update_slice_in_dim(acc_cur, cur_sl + reduced, r_off, axis=1)
+
+        if n_full > 0:
+            acc_loc = lax.fori_loop(
+                0, n_full, lambda i, a: _do_tile(a, i * r_step, r_step), acc_loc)
+        if rem > 0:
+            acc_loc = _do_tile(acc_loc, n_full * r_step, rem)
+        return acc_loc
+
+    zeros = jax.jit(lambda: jnp.zeros((int(k_chunk), int(n_rows_pad), int(n_s), int(n_g)), jnp.complex128),
+                    out_shardings=NamedSharding(mesh, row_spec))
+    add = jax.jit(shard_map(
+        local_add, mesh=mesh,
+        in_specs=(row_spec, PartitionSpec(None, axes), PartitionSpec(None, axes, None, None)),
+        out_specs=row_spec, check_vma=False))
+    _PROGRAMS[key] = (zeros, add)
+    return _PROGRAMS[key]
+
+
+def _psum_row_slab_program(mesh):
+    """Lockstep all-reduce over ``mesh`` summing disjoint per-device row contributions ``(n_dev, m, ns, ng)`` -> ``(m, ns, ng)``."""
+    key = ("psum_row_slab", mesh)
+    if key not in _PROGRAMS:
+        import jax
+        from jax import shard_map
+        from jax.sharding import PartitionSpec as P
+        from common.collectives import ordered_psum
+
+        axes = tuple(mesh.axis_names)
+        n_dev = int(mesh.devices.size)
+
+        def _sum_local(slab):
+            # slab: (1, m, ns, ng) on each device -> sum across all devices -> (m, ns, ng) replicated
+            return ordered_psum(slab[0], axes) if n_dev > 1 else slab[0]
+
+        _PROGRAMS[key] = jax.jit(shard_map(
+            _sum_local, mesh=mesh, in_specs=P(axes), out_specs=P(), check_vma=False))
+    return _PROGRAMS[key]
+
+
+def _grid_slot_update_program(dev):
+    """In-place donated ``dynamic_update_slice`` for building ``(n_slots_dev, N1, N2, N3, ch_loc)`` without 2x HBM."""
+    key = ("grid_slot_upd", id(dev))
+    if key not in _PROGRAMS:
+        import jax
+        from jax import lax
+
+        def _refine_update_grid_slot(dst, src, si, ci):
+            return lax.dynamic_update_slice(dst, src[None], (si, 0, 0, 0, ci))
+
+        _PROGRAMS[key] = jax.jit(_refine_update_grid_slot, donate_argnums=(0,))
+    return _PROGRAMS[key]
+
+
+def _row_slab_slice_program(dev, slice_rows: int):
+    """Fixed-shape ``lax.dynamic_slice`` along axis 1 for D2H staging of sharded carried rows (1 compile)."""
+    sr = int(slice_rows)
+    key = ("row_slab_slice", id(dev), sr)
+    if key not in _PROGRAMS:
+        import jax
+        from jax import lax
+
+        def _refine_slice_row_slab(src, r0):
+            return lax.dynamic_slice(src, (0, r0, 0, 0), (src.shape[0], sr, src.shape[2], src.shape[3]))
+
+        _PROGRAMS[key] = jax.jit(_refine_slice_row_slab)
+    return _PROGRAMS[key]
+
+
+def _k_band_update_mesh(mesh):
+    """Lockstep donated ``shard_map`` slice update into ``psi_d (nk_pad, nb, n_s, n_g)`` sharded ``P(axes)``."""
+    key = ("k_band_upd_mesh", mesh)
+    if key not in _PROGRAMS:
+        import jax
+        import jax.numpy as jnp
+        from jax import lax, shard_map
+        from jax.sharding import PartitionSpec as P
+
+        axes = tuple(mesh.axis_names)
+        by_k = P(axes)
+
+        def _refine_update_k_band_mesh(dst_loc, ch_loc, pos_i, b0_i):
+            nk_loc = dst_loc.shape[0]
+            rank = jnp.int32(0)
+            for ax in axes:
+                rank = rank * jnp.int32(int(mesh.shape[ax])) + lax.axis_index(ax)
+            k0 = rank * nk_loc
+            is_owner = (pos_i >= k0) & (pos_i < k0 + nk_loc)
+            z0 = jnp.int32(0)
+            ki = jnp.where(is_owner, pos_i - k0, z0)
+            cur = lax.dynamic_slice(dst_loc, (ki, b0_i, z0, z0), (1, ch_loc.shape[1], ch_loc.shape[2], ch_loc.shape[3]))
+            upd = jnp.where(is_owner, ch_loc, cur)
+            return lax.dynamic_update_slice(dst_loc, upd, (ki, b0_i, z0, z0))
+
+        _PROGRAMS[key] = jax.jit(
+            shard_map(
+                _refine_update_k_band_mesh, mesh=mesh,
+                in_specs=(by_k, by_k, P(), P()), out_specs=by_k, check_vma=False,
+            ),
+            donate_argnums=(0,),
+        )
+    return _PROGRAMS[key]
+
+
+class ShardedCarriedBands:
+    """Host storage for carried bands sharded along the row (band) axis across ``P`` ranks: ``O(WFN / P)`` RAM.
+
+    Process ``p`` owns local devices ``local_ords`` and stores ``local_data`` of shape
+    ``(n_k, len(local_ords) * rows_per_dev, n_s, n_g)`` representing global rows
+    ``[ord * rows_per_dev : (ord + 1) * rows_per_dev)`` for each local device ordinal ``ord``.
+    Optional ``row_map`` / ``row_scale`` enable zero-copy narrowing (:meth:`narrow_view`).
+
+    All multi-process distribution methods (:meth:`gather_rows_lockstep`, :meth:`apply_trim_pairing_inplace`,
+    :meth:`to_k_sharded_device`, :meth:`to_replicated_device`, :meth:`to_ng_sharded_device`, :meth:`build_kb_grids`)
+    execute strictly identical lockstep collectives across every process in ``<= 256 MiB`` chunks (zero NCCL
+    deadlocks, zero PJRT > 512 MiB pinned-pool spikes).
+    """
+
+    def __init__(self, local_data: np.ndarray, *, n_rows: int, rows_per_dev: int, mesh,
+                 local_ords: list[int], row_map: np.ndarray | None = None,
+                 row_scale: np.ndarray | None = None, raw_n_rows: int | None = None):
+        self.local_data = local_data
+        self.n_k = int(local_data.shape[0])
+        self.n_rows = int(n_rows)
+        self.raw_n_rows = int(n_rows if raw_n_rows is None else raw_n_rows)
+        self.rows_per_dev = int(rows_per_dev)
+        self.n_s = int(local_data.shape[2])
+        self.n_g = int(local_data.shape[3])
+        self.mesh = mesh
+        self.local_ords = list(local_ords)
+        self.n_dev = int(mesh.devices.size)
+        self.n_rows_pad = self.n_dev * self.rows_per_dev
+        self.row_map = None if row_map is None else np.asarray(row_map, dtype=np.int64)
+        self.row_scale = None if row_scale is None else np.asarray(row_scale, dtype=np.float64)
+
+    @property
+    def shape(self) -> tuple[int, int, int, int]:
+        return (self.n_k, self.n_rows, self.n_s, self.n_g)
+
+    @property
+    def host_bytes(self) -> int:
+        return int(self.local_data.nbytes)
+
+    def local_row_range(self, dev_idx: int) -> tuple[int, int]:
+        oi = self.local_ords[dev_idx]
+        return oi * self.rows_per_dev, min(self.raw_n_rows, (oi + 1) * self.rows_per_dev)
+
+    def narrow_view(self, kept_blocks, target_blocks, exact_at: int) -> tuple["ShardedCarriedBands", int, int]:
+        """Zero-copy narrowed view matching :func:`narrow_kept` for ``(kept_blocks -> target_blocks)`` plus exact rows.
+
+        Rejects exact-to-sketched blocks (``mk is None and mt is not None``) rather than silently truncating
+        raw bands.  Returns ``(view, n_sketch_new, exact_at_new)`` sharing ``self.local_data`` with zero host
+        reallocation.
+        """
+        why = narrow_reason(kept_blocks, target_blocks, allow_exact_to_sketch=False)
+        if why is not None:
+            raise ValueError(why)
+        src_idx, scales = [], []
+        src = 0
+        for (lo, hi, mk), (_, _, mt) in zip(kept_blocks, target_blocks):
+            if hi <= lo:
+                continue
+            rows_k = (hi - lo) if mk is None else int(mk.shape[0])
+            rows_t = (hi - lo) if mt is None else int(mt.shape[0])
+            sc = 1.0 if (mk is None or rows_t == rows_k) else float(np.sqrt(rows_k / float(rows_t)))
+            for j in range(rows_t):
+                r_pos = src + j
+                if self.row_map is None:
+                    src_idx.append(r_pos)
+                    scales.append(sc)
+                else:
+                    src_idx.append(int(self.row_map[r_pos]))
+                    scales.append(sc * float(self.row_scale[r_pos]))
+            src += rows_k
+        n_sk_new = len(src_idx)
+        n_ex = self.n_rows - int(exact_at)
+        for j in range(n_ex):
+            r_pos = int(exact_at) + j
+            if self.row_map is None:
+                src_idx.append(r_pos)
+                scales.append(1.0)
+            else:
+                src_idx.append(int(self.row_map[r_pos]))
+                scales.append(float(self.row_scale[r_pos]))
+        view = ShardedCarriedBands(
+            self.local_data, n_rows=len(src_idx), rows_per_dev=self.rows_per_dev,
+            mesh=self.mesh, local_ords=self.local_ords,
+            row_map=np.asarray(src_idx, dtype=np.int64),
+            row_scale=np.asarray(scales, dtype=np.float64),
+            raw_n_rows=self.raw_n_rows,
+        )
+        return view, n_sk_new, n_sk_new
+
+    def gather_rows_lockstep(self, k: int, r0: int, r1: int, *, force_collective: bool = False) -> np.ndarray:
+        """Lockstep all-gather of ONLY global rows ``[r0, r1)`` of a single ``k`` in ``<= 256 MiB`` band chunks.
+
+        Must be called by ALL processes with identical ``(k, r0, r1)``.  Never transfers unrelated rows outside
+        ``[r0, r1)`` and obeys the ``<= 512 MiB`` PJRT staging rule.
+        """
+        import jax
+        from jax.sharding import NamedSharding, PartitionSpec as P, SingleDeviceSharding
+        from common.collectives import device_put_process_local
+
+        k = int(k)
+        r0, r1 = int(r0), int(r1)
+        count = max(0, r1 - r0)
+        if count == 0:
+            return np.zeros((0, self.n_s, self.n_g), dtype=np.complex128)
+        if (not force_collective) and jax.process_count() == 1 and len(self.local_ords) == self.n_dev:
+            if self.row_map is None:
+                return np.ascontiguousarray(self.local_data[k, r0:r1])
+            rm = self.row_map[r0:r1]
+            sc = self.row_scale[r0:r1]
+            out = np.ascontiguousarray(self.local_data[k, rm])
+            if np.any(sc != 1.0):
+                out = out * sc[:, None, None]
+            return out
+
+        by_dev = NamedSharding(self.mesh, P(tuple(self.mesh.axis_names)))
+        psum_fn = _psum_row_slab_program(self.mesh)
+        flat_devs = list(self.mesh.devices.flat)
+        b_step = max(1, min(count, int(_HOST_STAGE_BYTES // max(1, self.n_s * self.n_g * 16))))
+        out = np.empty((count, self.n_s, self.n_g), dtype=np.complex128)
+        k_data = self.local_data[k]
+        for b0 in range(r0, r1, b_step):
+            b1 = min(r1, b0 + b_step)
+            m = b1 - b0
+            dev_shards = []
+            rm_b = None if self.row_map is None else self.row_map[b0:b1]
+            sc_b = None if self.row_scale is None else self.row_scale[b0:b1]
+            for di, oi in enumerate(self.local_ords):
+                dev = flat_devs[oi]
+                g_lo = oi * self.rows_per_dev
+                g_hi = min(self.raw_n_rows, (oi + 1) * self.rows_per_dev)
+                buf = np.zeros((1, m, self.n_s, self.n_g), dtype=np.complex128)
+                if rm_b is None:
+                    ov_lo, ov_hi = max(b0, g_lo), min(b1, g_hi)
+                    if ov_lo < ov_hi:
+                        src_lo = di * self.rows_per_dev + (ov_lo - g_lo)
+                        src_hi = di * self.rows_per_dev + (ov_hi - g_lo)
+                        buf[0, ov_lo - b0:ov_hi - b0] = k_data[src_lo:src_hi]
+                else:
+                    hit = np.flatnonzero((rm_b >= g_lo) & (rm_b < g_hi))
+                    if hit.size:
+                        src_idx = di * self.rows_per_dev + (rm_b[hit] - g_lo)
+                        vals = k_data[src_idx]
+                        sc_h = sc_b[hit]
+                        buf[0, hit] = vals * sc_h[:, None, None] if np.any(sc_h != 1.0) else vals
+                sh_d = device_put_process_local(buf, SingleDeviceSharding(dev))
+                jax.block_until_ready(sh_d)
+                dev_shards.append(sh_d)
+            arr = jax.make_array_from_single_device_arrays((self.n_dev, m, self.n_s, self.n_g), by_dev, dev_shards)
+            del dev_shards
+            rep = psum_fn(arr)
+            jax.block_until_ready(rep)
+            arr.delete()
+            out[b0 - r0:b1 - r0] = np.asarray(rep.addressable_data(0))
+            rep.delete()
+        return out
+
+    def gather_rows_for_k(self, k: int, r0: int, r1: int) -> np.ndarray:
+        """All-gather global rows ``[r0, r1)`` of a single ``k`` across ranks in ``<= 256 MiB`` chunks."""
+        return self.gather_rows_lockstep(k, r0, r1)
+
+    def apply_trim_pairing_inplace(self, k_slot: int, blocks, miller_k: np.ndarray, live_k: np.ndarray,
+                                   kvec: np.ndarray, *, force_collective: bool = False) -> None:
+        """Lockstep in-place TRIM TRS pairing for sketched blocks at ``k_slot`` across all ranks."""
+        k_slot = int(k_slot)
+        pos = 0
+        for lo, hi, mix in blocks:
+            n = hi - lo
+            if n <= 0:
+                continue
+            if mix is None:
+                pos += n
+                continue
+            k_blk = int(mix.shape[0])
+            if k_blk >= 2 and k_blk % 2 == 0:
+                half = k_blk // 2
+                # Lockstep gather of phi_half across all ranks (<= 256 MiB chunks, already scaled by row_scale)
+                phi_half = self.gather_rows_lockstep(k_slot, pos, pos + half, force_collective=force_collective)
+                dst_lo, dst_hi = pos + half, pos + k_blk
+                rm_d = None if self.row_map is None else self.row_map[dst_lo:dst_hi]
+                sc_d = None if self.row_scale is None else self.row_scale[dst_lo:dst_hi]
+                for di, oi in enumerate(self.local_ords):
+                    g_lo = oi * self.rows_per_dev
+                    g_hi = min(self.raw_n_rows, (oi + 1) * self.rows_per_dev)
+                    d_off = di * self.rows_per_dev
+                    if rm_d is None:
+                        ov_lo, ov_hi = max(dst_lo, g_lo), min(dst_hi, g_hi)
+                        if ov_lo < ov_hi:
+                            src_sub = phi_half[ov_lo - dst_lo:ov_hi - dst_lo]
+                            paired = apply_trs_G(src_sub, miller_k, live_k, kvec, miller_k, live_k, kvec)
+                            self.local_data[k_slot, d_off + (ov_lo - g_lo):d_off + (ov_hi - g_lo)] = paired
+                    else:
+                        hit = np.flatnonzero((rm_d >= g_lo) & (rm_d < g_hi))
+                        if hit.size:
+                            paired = apply_trs_G(phi_half[hit], miller_k, live_k, kvec, miller_k, live_k, kvec)
+                            # Divide out row_scale[dst] so later gather_rows_lockstep recovers exact paired!
+                            sc_h = sc_d[hit]
+                            if np.any(sc_h != 1.0):
+                                paired = paired / sc_h[:, None, None]
+                            self.local_data[k_slot, d_off + (rm_d[hit] - g_lo)] = paired
+                del phi_half
+            pos += k_blk
+
+    def to_k_sharded_device(self, k_slots, k_is_conj, k_src_full, k_dst_full, miller, live, kpts,
+                            r0: int, r1: int, mesh, *, force_collective: bool = False):
+        """Lockstep build of ``(nk_pad, r1 - r0, n_s, n_g)`` sharded ``P(axes)`` across ``mesh``."""
+        import jax
+        import jax.numpy as jnp
+        from jax.sharding import NamedSharding, PartitionSpec as P, SingleDeviceSharding
+        from common.collectives import device_put_process_local
+
+        r0, r1 = int(r0), int(r1)
+        nb = r1 - r0
+        nk = len(k_slots)
+        n_dev = int(mesh.devices.size)
+        nk_pad = -(-nk // n_dev) * n_dev
+        by_k = NamedSharding(mesh, P(tuple(mesh.axis_names)))
+        rep = NamedSharding(mesh, P())
+        shape_psi = (nk_pad, nb, self.n_s, self.n_g)
+
+        # Allocate 1x HBM target buffer sharded P(axes) in lockstep across all ranks
+        z_key = ("zeros_psi_k", mesh, shape_psi)
+        if z_key not in _PROGRAMS:
+            def _refine_alloc_psi_k():
+                return jnp.zeros(shape_psi, dtype=jnp.complex128)
+            _PROGRAMS[z_key] = jax.jit(_refine_alloc_psi_k, out_shardings=by_k)
+        psi_d = _PROGRAMS[z_key]()
+
+        # Map each local device -> its owned [k0, k1) range
+        dev_ranges = []
+        for dev, idx in by_k.addressable_devices_indices_map(shape_psi).items():
+            k0 = 0 if idx[0].start is None else int(idx[0].start)
+            k1 = nk_pad if idx[0].stop is None else int(idx[0].stop)
+            dev_ranges.append((dev, k0, k1))
+
+        upd_fn = _k_band_update_mesh(mesh)
+        b_step = max(1, min(nb, int(_HOST_STAGE_BYTES // max(1, self.n_s * self.n_g * 16))))
+
+        # Strict lockstep loop over ALL k and ALL band chunks across every process (1x HBM, compile-agreed)!
+        for pos in range(nk):
+            sl = int(k_slots[pos])
+            is_c = bool(k_is_conj[pos])
+            k_src = int(k_src_full[pos])
+            k_dst = int(k_dst_full[pos])
+            for b0 in range(r0, r1, b_step):
+                b1 = min(r1, b0 + b_step)
+                m = b1 - b0
+                chunk = self.gather_rows_lockstep(sl, b0, b1, force_collective=force_collective)
+                has_local_owner = any(k0 <= pos < k1 for _, k0, k1 in dev_ranges)
+                if has_local_owner and is_c and miller is not None and live is not None:
+                    chunk = apply_trs_G(chunk, miller[k_src], live[k_src], kpts[k_src],
+                                        miller[k_dst], live[k_dst], kpts[k_dst])
+                chunk_c = np.ascontiguousarray(chunk, dtype=np.complex128)[None] if has_local_owner else None
+                zeros_c = None
+                ch_shards = []
+                for dev, k0, k1 in dev_ranges:
+                    sd = SingleDeviceSharding(dev)
+                    if k0 <= pos < k1:
+                        sh_d = device_put_process_local(chunk_c, sd)
+                    else:
+                        if zeros_c is None:
+                            zeros_c = np.zeros((1, m, self.n_s, self.n_g), dtype=np.complex128)
+                        sh_d = device_put_process_local(zeros_c, sd)
+                    jax.block_until_ready(sh_d)
+                    ch_shards.append(sh_d)
+                del chunk, chunk_c, zeros_c
+                ch_arr = jax.make_array_from_single_device_arrays(
+                    (n_dev, m, self.n_s, self.n_g), by_k, ch_shards)
+                del ch_shards
+                pos_d = device_put_process_local(np.int32(pos), rep)
+                b0_d = device_put_process_local(np.int32(b0 - r0), rep)
+                psi_d = upd_fn(psi_d, ch_arr, pos_d, b0_d)
+                jax.block_until_ready(psi_d)
+                ch_arr.delete()
+                pos_d.delete()
+                b0_d.delete()
+
+        return psi_d
+
+    def to_replicated_device(self, k_slots, k_is_conj, k_src_full, k_dst_full, miller, live, kpts,
+                             r0: int, r1: int, mesh, *, force_collective: bool = False):
+        """Lockstep build of ``(nk, r1 - r0, n_s, n_g)`` replicated ``P()`` across ``mesh``."""
+        import jax
+        import jax.numpy as jnp
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        from common.collectives import device_put_process_local
+
+        r0, r1 = int(r0), int(r1)
+        nb = r1 - r0
+        nk = len(k_slots)
+        rep = NamedSharding(mesh, P())
+        b_step = max(1, min(nb, int(_HOST_STAGE_BYTES // max(1, self.n_s * self.n_g * 16))))
+        k_devs = []
+        for pos in range(nk):
+            sl = int(k_slots[pos])
+            is_c = bool(k_is_conj[pos])
+            k_src = int(k_src_full[pos])
+            k_dst = int(k_dst_full[pos])
+            sub = []
+            for b0 in range(r0, r1, b_step):
+                b1 = min(r1, b0 + b_step)
+                chunk = self.gather_rows_lockstep(sl, b0, b1, force_collective=force_collective)
+                if is_c and miller is not None and live is not None:
+                    chunk = apply_trs_G(chunk, miller[k_src], live[k_src], kpts[k_src],
+                                        miller[k_dst], live[k_dst], kpts[k_dst])
+                d_chunk = device_put_process_local(np.ascontiguousarray(chunk, dtype=np.complex128), rep)
+                jax.block_until_ready(d_chunk)
+                sub.append(d_chunk)
+                del chunk
+            if len(sub) == 1:
+                k_devs.append(sub[0])
+            else:
+                k_devs.append(jnp.concatenate(sub, axis=0))
+                for _s in sub:
+                    _s.delete()
+        out = jnp.stack(k_devs, axis=0)
+        for _k in k_devs:
+            _k.delete()
+        return out
+
+    def to_ng_sharded_device(self, k_slots, r0: int, r1: int, mesh, *, force_collective: bool = False):
+        """Lockstep build of ``(nk_slots, r1 - r0, n_s, ng_pad)`` sharded ``P(None, None, None, axes)``."""
+        import jax
+        import jax.numpy as jnp
+        from jax.sharding import NamedSharding, PartitionSpec as P, SingleDeviceSharding
+        from common.collectives import device_put_process_local
+
+        r0, r1 = int(r0), int(r1)
+        nb = r1 - r0
+        nk = len(k_slots)
+        n_dev = int(mesh.devices.size)
+        ng_pad = -(-self.n_g // n_dev) * n_dev
+        by_g = NamedSharding(mesh, P(None, None, None, tuple(mesh.axis_names)))
+        shape_g = (nk, nb, self.n_s, ng_pad)
+
+        dev_g_ranges = []
+        for dev, idx in by_g.addressable_devices_indices_map(shape_g).items():
+            g0 = 0 if idx[3].start is None else int(idx[3].start)
+            g1 = ng_pad if idx[3].stop is None else int(idx[3].stop)
+            dev_g_ranges.append((dev, g0, g1))
+
+        dev_k_parts: dict = {(dev, pos): [] for dev, _, _ in dev_g_ranges for pos in range(nk)}
+        b_step = max(1, min(nb, int(_HOST_STAGE_BYTES // max(1, self.n_s * self.n_g * 16))))
+
+        for pos in range(nk):
+            sl = int(k_slots[pos])
+            for b0 in range(r0, r1, b_step):
+                b1 = min(r1, b0 + b_step)
+                chunk = self.gather_rows_lockstep(sl, b0, b1, force_collective=force_collective)
+                for dev, g0, g1 in dev_g_ranges:
+                    g_hi = min(g1, self.n_g)
+                    if g_hi <= g0:
+                        loc = np.zeros((b1 - b0, self.n_s, g1 - g0), dtype=np.complex128)
+                    elif g1 <= self.n_g:
+                        loc = np.ascontiguousarray(chunk[:, :, g0:g1], dtype=np.complex128)
+                    else:
+                        loc = np.zeros((b1 - b0, self.n_s, g1 - g0), dtype=np.complex128)
+                        loc[:, :, :g_hi - g0] = chunk[:, :, g0:g_hi]
+                    loc_d = device_put_process_local(loc, SingleDeviceSharding(dev))
+                    jax.block_until_ready(loc_d)
+                    dev_k_parts[(dev, pos)].append(loc_d)
+                del chunk
+
+        shards = []
+        for dev, _, _ in dev_g_ranges:
+            sd = SingleDeviceSharding(dev)
+            with jax.default_device(dev):
+                k_arrs = []
+                for pos in range(nk):
+                    sub = dev_k_parts.pop((dev, pos))
+                    if len(sub) == 1:
+                        k_arrs.append(sub[0])
+                    else:
+                        k_arrs.append(jnp.concatenate(sub, axis=0))
+                        for _s in sub:
+                            _s.delete()
+                piece = jnp.stack(k_arrs, axis=0)
+                for _k in k_arrs:
+                    _k.delete()
+                shards.append(device_put_process_local(piece, sd))
+                del piece
+        out = jax.make_array_from_single_device_arrays(shape_g, by_g, shards)
+        del shards
+        return out
+
+    def build_kb_grids(self, k_slots, k_is_conj, k_src_full, k_dst_full, miller, live, kpts,
+                       r0: int, r1: int, g_bounds, mesh, w: int, sigma: float,
+                       *, n_blk: int, ch_loc: int, n_slots: int, grid: tuple[int, int, int],
+                       grid_build_bytes: int, chunk_bytes: int = 256 << 20, force_collective: bool = False):
+        """Lockstep build of ``(n_slots, N1, N2, N3, ch_loc)`` sharded ``P(axes)`` with zero collective deadlock."""
+        import jax
+        import jax.numpy as jnp
+        from jax.sharding import NamedSharding, PartitionSpec as P, SingleDeviceSharding
+        from common.collectives import device_put_process_local
+        from . import es_nufft as _en
+
+        r0, r1 = int(r0), int(r1)
+        nb = r1 - r0
+        nk_stored = len(k_slots)
+        n_ch = nb * self.n_s
+        beta = _en.default_beta(int(w), float(sigma))
+        by_slot = NamedSharding(mesh, P(tuple(mesh.axis_names)))
+        grid_t = tuple(int(v) for v in grid)
+        shape_u = (int(n_slots),) + grid_t + (int(ch_loc),)
+        per_ch = int(np.prod(grid_t)) * 16
+        raw_ch_step = int(ch_loc) if int(ch_loc) * per_ch <= grid_build_bytes else max(
+            1, int(grid_build_bytes // max(1, per_ch)))
+        # Align ch_step to a divisor of ch_loc so every rank executes ONE uniform prepare_sparse + upd shape!
+        ch_step = raw_ch_step
+        if ch_step < int(ch_loc):
+            cdiv = max(d for d in range(1, ch_step + 1) if int(ch_loc) % d == 0)
+            if cdiv > 1 and cdiv >= max(1, ch_step // 2):
+                ch_step = cdiv
+
+        # Phase A: lockstep host staging of each local device's own (slots_per_dev, ch_loc, n_g) coefficients.
+        # ZERO device compiles inside Phase A -> zero cross-rank compile-agreement deadlocks!
+        dev_slot_ranges = []
+        local_raw: dict = {}
+        local_gk: dict = {}
+        slots_for_k: dict[int, list] = {}
+        for dev, idx in by_slot.addressable_devices_indices_map(shape_u).items():
+            s0 = 0 if idx[0].start is None else int(idx[0].start)
+            s1 = int(n_slots) if idx[0].stop is None else int(idx[0].stop)
+            dev_slot_ranges.append((dev, s0, s1))
+            local_raw[dev] = np.zeros((s1 - s0, int(ch_loc), self.n_g), dtype=np.complex128)
+            local_gk[dev] = [None] * (s1 - s0)
+            for slot in range(s0, s1):
+                k_pos, blk = divmod(slot, int(n_blk))
+                k_dst = int(k_dst_full[k_pos])
+                local_gk[dev][slot - s0] = np.where(live[k_dst][:, None], miller[k_dst], 0).astype(np.int32)
+                slots_for_k.setdefault(k_pos, []).append((dev, slot, slot - s0, blk))
+
+        b_step = max(1, min(nb, int(int(chunk_bytes) // max(1, self.n_s * self.n_g * 16))))
+        for k_pos in range(nk_stored):
+            sl = int(k_slots[k_pos])
+            is_c = bool(k_is_conj[k_pos])
+            k_src = int(k_src_full[k_pos])
+            k_dst = int(k_dst_full[k_pos])
+            local_slots = slots_for_k.get(k_pos, ())
+            lv_k = live[k_dst] if local_slots else None
+            for b0 in range(r0, r1, b_step):
+                b1 = min(r1, b0 + b_step)
+                chunk = self.gather_rows_lockstep(sl, b0, b1, force_collective=force_collective)
+                if local_slots:
+                    if is_c and miller is not None and live is not None:
+                        chunk = apply_trs_G(chunk, miller[k_src], live[k_src], kpts[k_src],
+                                            miller[k_dst], live[k_dst], kpts[k_dst])
+                    ch_g0 = (b0 - r0) * self.n_s
+                    ch_g1 = (b1 - r0) * self.n_s
+                    flat_c = np.where(lv_k[None, :], chunk.reshape(ch_g1 - ch_g0, self.n_g), 0.0)
+                    for dev, _, loc_s, blk in local_slots:
+                        c0 = blk * int(ch_loc)
+                        c1 = min(n_ch, c0 + int(ch_loc))
+                        ov0, ov1 = max(c0, ch_g0), min(c1, ch_g1)
+                        if ov0 < ov1:
+                            local_raw[dev][loc_s, ov0 - c0:ov1 - c0] = flat_c[ov0 - ch_g0:ov1 - ch_g0]
+                del chunk
+
+        # Phase B: 100% uniform parallel lockstep across ALL P devices — every rank compiles identical shapes
+        # in identical order and runs all P cuFFT grid builds simultaneously!
+        shards = []
+        for dev, s0, s1 in dev_slot_ranges:
+            raw_d = local_raw.pop(dev)
+            gks_d = local_gk.pop(dev)
+            upd = _grid_slot_update_program(dev)
+            with jax.default_device(dev):
+                piece = jnp.zeros((s1 - s0,) + grid_t + (int(ch_loc),), dtype=jnp.complex128)
+                for loc_s in range(s1 - s0):
+                    g_k = gks_d[loc_s]
+                    for cs0 in range(0, int(ch_loc), ch_step):
+                        cs1 = min(int(ch_loc), cs0 + ch_step)
+                        part = _en.prepare_sparse(
+                            np.ascontiguousarray(raw_d[loc_s, cs0:cs1]),
+                            g_k, g_bounds, w=int(w), sigma=float(sigma), beta=beta)
+                        piece = upd(piece, part, loc_s, cs0)
+                        jax.block_until_ready(piece)
+                        part.delete()
+                shards.append(piece)
+            del raw_d, gks_d
+
+        out = jax.make_array_from_single_device_arrays(shape_u, by_slot, shards)
+        del shards
+        return out
+
+    def gather_k_ng_slice(self, k: int, r0: int, r1: int, g0: int, g1: int) -> np.ndarray:
+        """Gather global rows ``[r0, r1)`` on G-slice ``[g0, g1)`` across all ranks (single-process/lockstep)."""
+        full = self.gather_rows_lockstep(int(k), int(r0), int(r1))
+        return np.ascontiguousarray(full[:, :, int(g0):int(g1)])
+
+    def extract_rows_on_mesh(self, k: int, r0: int, r1: int):
+        """Return a device array ``(r_pad, n_s, n_g)`` sharded over rows without ever replicating."""
+        import jax
+        from jax.sharding import NamedSharding, PartitionSpec
+
+        r0, r1 = int(r0), int(r1)
+        n_sel = r1 - r0
+        by_row = NamedSharding(self.mesh, PartitionSpec(tuple(self.mesh.axis_names), None, None))
+        k_data = self.local_data[int(k)]
+        if self.row_map is None and r0 == 0 and r1 == self.n_rows:
+            return jax.make_array_from_process_local_data(by_row, np.ascontiguousarray(k_data))
+        if self.row_map is None and jax.process_count() == 1 and len(self.local_ords) == self.n_dev:
+            sub = np.ascontiguousarray(k_data[r0:r1])
+            pad = (-n_sel) % self.n_dev
+            if pad:
+                sub = np.pad(sub, ((0, pad), (0, 0), (0, 0)))
+            return jax.make_array_from_process_local_data(by_row, sub)
+        full = self.gather_rows_lockstep(k, r0, r1)
+        pad = (-n_sel) % self.n_dev
+        if pad:
+            full = np.pad(full, ((0, pad), (0, 0), (0, 0)))
+        r_loc = len(full) // self.n_dev
+        loc = np.concatenate([full[oi * r_loc:(oi + 1) * r_loc] for oi in self.local_ords], axis=0)
+        return jax.make_array_from_process_local_data(by_row, np.ascontiguousarray(loc))
+
+
 class ChunkMixer:
-    """``out[k] = m_rows @ psi[k, band0 : band0 + n_band]`` on the band axis, ``(n_k, n_rows, n_s, n_G)``
-    complex128 on the host of every process, accumulated on the devices from band-sharded chunks as a loop
-    reads them: per k chunk :meth:`begin`, one :meth:`add` per band chunk, :meth:`end`.
+    """``out[k] = m_rows @ psi[k, band0 : band0 + n_band]`` on the band axis, accumulated on the devices from
+    band-sharded chunks as a loop reads them: per k chunk :meth:`begin`, one :meth:`add` per band chunk,
+    :meth:`end`.
 
-    The loop is the intake's own (:func:`mix_band_chunks`) or the weight sweep of the sampling stage
-    (``sampling_metric.build_feature_metric_diagonal(band_sink=...)``), which reads the same band chunks for the
-    k-means weight: mixing them there saves the refinement a second pass over the file.  Either way the device
-    programs are :func:`_mix_programs`: every device multiplies its bands of a chunk by its columns of
-    ``m_rows`` into its own partial sum, and one rank-ordered sum per k chunk brings the mixed bands to every
-    process.  Every process runs the same calls with the same shapes.
-
-    ``m_rows (n_rows, n_band)`` complex128 (:func:`carried_rows`); ``band0`` the file band of its first column;
-    ``n_k`` the k of the output.  ``strict`` (the intake): a chunk of the wrong shape raises.  Otherwise (a
-    foreign loop) anything that would leave the sums wrong or too large sets :attr:`declined` (a phrase), frees
-    what was held and turns every later call into nothing, and :meth:`result` is ``None``: a chunk of the wrong
-    shape; a k or a band shown twice; a band of the window never shown; a k never shown; a k chunk whose kept
-    bands pass ``device_bytes`` on a device (three arrays of ``k_chunk n_rows n_s n_G`` numbers are alive in
-    :meth:`add`: the partial sums, the product and the new sums).  Bands outside the window are ignored.
+    When ``sharded=False`` (default for small/medium runs), returns a replicated host ``np.ndarray`` of shape
+    ``(n_k, n_rows, n_s, n_g)``.  When ``sharded=True`` (activated when replicated host or device storage would
+    exceed limits), accumulates ``acc`` row-sharded across all ``P`` devices via ``lax.psum_scatter`` in
+    ``<= 256 MiB`` row tiles and returns a :class:`ShardedCarriedBands` holding ``O(n_rows / P)`` per rank.
     """
 
     def __init__(self, m_rows, band0: int, n_k: int, n_s: int, n_g: int, mesh, *, strict: bool = False,
-                 device_bytes: float | None = None):
+                 device_bytes: float | None = None, row_slots=None, sharded: bool = False):
+        self.row_slots = None if row_slots is None else np.asarray(row_slots, dtype=np.int64)
         self.m_rows = np.asarray(m_rows, dtype=np.complex128)
         self.n_rows, self.n_band = (int(v) for v in self.m_rows.shape)
         self.band0, self.n_k, self.n_s, self.n_g = int(band0), int(n_k), int(n_s), int(n_g)
         self.mesh, self.strict, self.device_bytes = mesh, bool(strict), device_bytes
+        self.sharded = bool(sharded)
+        self.n_dev = int(mesh.devices.size)
+        self.n_rows_pad = -(-self.n_rows // self.n_dev) * self.n_dev if self.sharded else self.n_rows
+        self.rows_per_dev = self.n_rows_pad // self.n_dev if self.sharded else self.n_rows
         self.declined: str | None = None
-        self.out: np.ndarray | None = None
+        self.out: np.ndarray | ShardedCarriedBands | None = None
         self.seconds = 0.0                      # wall time of begin / add / end, device work and host copy included
         self._done = np.zeros(self.n_k, dtype=bool)
         self._open: dict | None = None
+        self._local_ords = process_local_device_ordinals(mesh) if self.sharded else []
 
     @property
     def host_bytes(self) -> int:
         """Bytes of the result on the host of one process."""
+        if self.sharded:
+            return self.n_k * len(self._local_ords) * self.rows_per_dev * self.n_s * self.n_g * 16
         return self.n_k * self.n_rows * self.n_s * self.n_g * 16
 
     def _decline(self, why: str) -> None:
@@ -377,23 +1152,40 @@ class ChunkMixer:
         self._open, self.out, self.declined = None, None, str(why)
 
     def begin(self, slots) -> None:
-        """Start a k chunk; ``slots``: the output k of each of its rows, in the order the chunks will hold them."""
+        """Start a k chunk; ``slots``: the output k of each of its rows, in the order the chunks will hold them
+        (with ``row_slots``: the file rows of the chunk, filed under the k each one holds)."""
         if self.declined is not None:
             return
         t0 = time.perf_counter()
         slots = [int(s) for s in slots]
         if self._open is not None:
             return self._decline("a k chunk was started before the last one ended")
+        if self.row_slots is not None:
+            if not slots or min(slots) < 0 or max(slots) >= len(self.row_slots):
+                return self._decline(f"file rows {slots} are outside the {len(self.row_slots)} rows of the file")
+            slots = [int(self.row_slots[s]) for s in slots]
         if not slots or len(set(slots)) != len(slots) or min(slots) < 0 or max(slots) >= self.n_k \
                 or self._done[slots].any():
             return self._decline(f"k rows {slots} are outside the {self.n_k} k of the grid or were read twice")
-        on_device = 3 * len(slots) * self.n_rows * self.n_s * self.n_g * 16
-        if self.device_bytes is not None and on_device > float(self.device_bytes):
-            return self._decline(f"a k chunk of {len(slots)} k needs {on_device / 2.0 ** 30:.1f} GiB per device "
-                                 f"for the kept bands, above the {float(self.device_bytes) / 2.0 ** 30:.1f} allowed")
-        zeros, add, total = _mix_programs(self.mesh, len(slots), self.n_rows, self.n_s, self.n_g)
-        self._open = dict(slots=slots, acc=zeros(), add=add, total=total,
-                          seen=np.zeros(self.n_band, dtype=bool))
+        if self.sharded:
+            per_r = len(slots) * self.n_dev * self.n_s * self.n_g * 16
+            row_step = max(1, min(self.rows_per_dev, int(_ROW_TILE_BYTES // max(1, per_r))))
+            on_device = (len(slots) * self.rows_per_dev * self.n_s * self.n_g * 16
+                         + 2 * len(slots) * self.n_dev * row_step * self.n_s * self.n_g * 16)
+            if self.device_bytes is not None and on_device > float(self.device_bytes):
+                return self._decline(f"a k chunk of {len(slots)} k needs {on_device / 2.0 ** 30:.1f} GiB per device "
+                                     f"for the kept bands, above the {float(self.device_bytes) / 2.0 ** 30:.1f} allowed")
+            zeros, add = _mix_sharded_programs(self.mesh, len(slots), self.n_rows_pad, self.n_s, self.n_g, row_step)
+            self._open = dict(slots=slots, acc=zeros(), add=add, total=None,
+                              seen=np.zeros(self.n_band, dtype=bool))
+        else:
+            on_device = 3 * len(slots) * self.n_rows * self.n_s * self.n_g * 16
+            if self.device_bytes is not None and on_device > float(self.device_bytes):
+                return self._decline(f"a k chunk of {len(slots)} k needs {on_device / 2.0 ** 30:.1f} GiB per device "
+                                     f"for the kept bands, above the {float(self.device_bytes) / 2.0 ** 30:.1f} allowed")
+            zeros, add, total = _mix_programs(self.mesh, len(slots), self.n_rows, self.n_s, self.n_g)
+            self._open = dict(slots=slots, acc=zeros(), add=add, total=total,
+                              seen=np.zeros(self.n_band, dtype=bool))
         self.seconds += time.perf_counter() - t0
 
     def add(self, lo: int, hi: int, arr) -> None:
@@ -423,10 +1215,12 @@ class ChunkMixer:
                                  f"devices, {self.n_s}, {self.n_g})")
         if cur["seen"][a - self.band0:b - self.band0].any():
             return self._decline(f"bands [{a}, {b}) were shown twice for one k chunk")
-        mix_chunk = np.zeros((self.n_rows, shape[1]), dtype=np.complex128)
-        mix_chunk[:, a - lo:b - lo] = self.m_rows[:, a - self.band0:b - self.band0]
+        mix_chunk = np.zeros((self.n_rows_pad, shape[1]), dtype=np.complex128)
+        mix_chunk[:self.n_rows, a - lo:b - lo] = self.m_rows[:, a - self.band0:b - self.band0]
         mix_sh = NamedSharding(self.mesh, PartitionSpec(None, tuple(self.mesh.axis_names)))
-        new = cur["add"](cur["acc"], device_put_process_local(mix_chunk, mix_sh), arr)
+        mix_d = device_put_process_local(mix_chunk, mix_sh)
+        new = cur["add"](cur["acc"], mix_d, arr)
+        mix_d.delete()
         cur["acc"].delete()
         cur["acc"] = new
         cur["seen"][a - self.band0:b - self.band0] = True
@@ -434,7 +1228,7 @@ class ChunkMixer:
         self.seconds += time.perf_counter() - t0
 
     def end(self) -> None:
-        """Close the k chunk: one ordered sum over the devices, then the mixed bands to this process's host."""
+        """Close the k chunk: transfer mixed bands to host (row-sharded or replicated) and release device buffer."""
         if self.declined is not None:
             return
         t0 = time.perf_counter()
@@ -446,12 +1240,48 @@ class ChunkMixer:
             return self._decline(f"bands [{int(missing[0])}, {int(missing[-1]) + 1}) of the window were never "
                                  f"shown for k rows {cur['slots']}")
         self._open = None
-        res = cur["total"](cur["acc"])
-        if self.out is None:
-            self.out = np.zeros((self.n_k, self.n_rows, self.n_s, self.n_g), dtype=np.complex128)
-        self.out[cur["slots"]] = np.asarray(res.addressable_data(0))
-        res.delete()
-        cur["acc"].delete()
+        if self.sharded:
+            if self.out is None:
+                loc_arr = np.zeros((self.n_k, len(self._local_ords) * self.rows_per_dev, self.n_s, self.n_g),
+                                   dtype=np.complex128)
+                self.out = ShardedCarriedBands(
+                    loc_arr, n_rows=self.n_rows, rows_per_dev=self.rows_per_dev,
+                    mesh=self.mesh, local_ords=self._local_ords)
+            import jax
+            shards = cur["acc"].addressable_shards
+            # Stream per-device local shard D2H in <= 256 MiB fixed-shape row slices (1 compile, PJRT safe)
+            ord_to_di = {oi: di for di, oi in enumerate(self._local_ords)}
+            r_slice = max(1, int(_HOST_STAGE_BYTES // max(1, len(cur["slots"]) * self.n_s * self.n_g * 16)))
+            for sh in shards:
+                r_start = 0 if sh.index[1].start is None else int(sh.index[1].start)
+                oi = r_start // self.rows_per_dev
+                di = ord_to_di[oi]
+                dst_off = di * self.rows_per_dev
+                if r_slice >= self.rows_per_dev:
+                    jax.block_until_ready(sh.data)
+                    self.out.local_data[cur["slots"], dst_off:dst_off + self.rows_per_dev] = np.asarray(sh.data)
+                else:
+                    with jax.default_device(sh.device):
+                        slicer = _row_slab_slice_program(sh.device, r_slice)
+                        for r0 in range(0, self.rows_per_dev, r_slice):
+                            r1 = min(self.rows_per_dev, r0 + r_slice)
+                            start = min(r0, self.rows_per_dev - r_slice)
+                            off = r0 - start
+                            sl_d = slicer(sh.data, int(start))
+                            jax.block_until_ready(sl_d)
+                            host_sl = np.asarray(sl_d)
+                            sl_d.delete()
+                            self.out.local_data[
+                                cur["slots"], dst_off + r0:dst_off + r1
+                            ] = host_sl[:, off:off + (r1 - r0)]
+            cur["acc"].delete()
+        else:
+            res = cur["total"](cur["acc"])
+            if self.out is None:
+                self.out = np.zeros((self.n_k, self.n_rows, self.n_s, self.n_g), dtype=np.complex128)
+            self.out[cur["slots"]] = np.asarray(res.addressable_data(0))
+            res.delete()
+            cur["acc"].delete()
         self._done[cur["slots"]] = True
         self.seconds += time.perf_counter() - t0
 
@@ -471,26 +1301,20 @@ class ChunkMixer:
 
 
 def mix_band_chunks(load, m_rows, band0: int, k_rows, n_s: int, n_g: int, mesh, *,
-                    chunk_bytes: int = MIX_CHUNK_BYTES) -> np.ndarray:
-    """``out[k] = m_rows @ psi[k_rows[k], band0 : band0 + n_band]`` on the band axis, ``(n_k, n_rows, n_s, n_G)``
-    complex128 on the host of every process, formed on the devices from band-sharded chunks.
-
-    ``load(lo, hi, rows)``: the loader's band-sharded read, bands ``[lo, hi)`` (absolute) of the file rows
-    ``rows`` -> a device array ``(len(rows), nb_padded, n_s, n_G)`` at ``P(None, mesh axes, None, None)`` whose
-    first ``hi - lo`` bands are real and the rest zero (``WfnLoader.load(..., sharding=band_sphere_spec())``).
-    ``m_rows (n_rows, n_band)`` complex128 (:func:`carried_rows`); ``k_rows (n_k,)`` the file row of every k.
-
-    Each chunk stays band-sharded as it was read: every device multiplies its bands by its columns of
-    ``m_rows`` into its own partial sum, and one rank-ordered sum per k chunk brings the mixed bands to every
-    process (:class:`ChunkMixer`).  Chunks follow :func:`chunk_plan`.
+                    chunk_bytes: int = MIX_CHUNK_BYTES, sharded: bool = False):
+    """``out[k] = m_rows @ psi[k_rows[k], band0 : band0 + n_band]`` on the band axis, formed on the devices from
+    band-sharded chunks (replicated ``np.ndarray`` when ``sharded=False``, :class:`ShardedCarriedBands` when
+    ``sharded=True``).
     """
     m_rows = np.asarray(m_rows, dtype=np.complex128)
     n_rows, n_band = (int(v) for v in m_rows.shape)
     k_rows = [int(v) for v in k_rows]
     nk = len(k_rows)
-    k_chunk, band_chunk = chunk_plan(nk, n_band, n_rows, n_s, n_g, int(mesh.devices.size), chunk_bytes)
+    n_dev = int(mesh.devices.size)
+    eff_rows = -(-n_rows // n_dev) if sharded else n_rows
+    k_chunk, band_chunk = chunk_plan(nk, n_band, eff_rows, n_s, n_g, n_dev, chunk_bytes)
     band0 = int(band0)
-    mixer = ChunkMixer(m_rows, band0, nk, n_s, n_g, mesh, strict=True)
+    mixer = ChunkMixer(m_rows, band0, nk, n_s, n_g, mesh, strict=True, sharded=sharded)
     for c0 in range(0, nk, k_chunk):
         mixer.begin(range(c0, c0 + k_chunk))
         for lo in range(band0, band0 + n_band, band_chunk):
@@ -519,18 +1343,10 @@ def _everywhere(mesh):
     return _PROGRAMS[key]
 
 
-def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool | None = None) -> np.ndarray:
+def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool | None = None,
+                 load_k_chunk=None) -> np.ndarray:
     """The carried bands of every k ``(n_k, n_rows, n_s, n_G)`` on every process, each process reading and mixing
-    its own k.
-
-    ``load_k(k) -> (n_band, n_s, n_G)`` host complex128: the window of one k (called on the process that owns the
-    k, one k at a time); ``blocks`` of :func:`sketch_plan`, ``bands`` the exact bands carried after the sketch
-    (indices on the same band axis, as :func:`carried_rows`); ``shape =
-    (n_band, n_s, n_G)``.  The k are dealt to the devices in the k-sharded layout (device ``i`` owns
-    ``[i n_loc, (i + 1) n_loc)``, ``n_loc = ceil(n_k / n_dev)``).  The combinations are formed on the device
-    (:func:`apply_sketch`); a padding k takes the same device products on zeros, so every process compiles the
-    same programs.  The carried bands then cross between processes on the devices, ``SPREAD_CHUNK_BYTES`` at a
-    time (``spread``: default only with more than one process), so no process reads another's k from the file.
+    its own k (band-chunked when ``load_k_chunk(k, lo, hi)`` is supplied to keep host RAM ``<= 256 MiB``).
     """
     import jax
     from jax.sharding import NamedSharding, PartitionSpec
@@ -544,15 +1360,27 @@ def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool |
     nk_loc = nk_pad // n_dev
     local_ords = process_local_device_ordinals(mesh)
     local = np.zeros((len(local_ords) * nk_loc, n_rows, ns, ng), dtype=np.complex128)
+    m_all = carried_rows(blocks, n_band, bands) if load_k_chunk is not None else None
+    b_step = max(1, min(n_band, int(_APPLY_CHUNK_BYTES // max(1, ns * ng * 16)))) if load_k_chunk is not None else n_band
     for i, oi in enumerate(local_ords):
         for j in range(nk_loc):
             ki = oi * nk_loc + j
-            if ki < int(n_k):
+            if load_k_chunk is not None:
+                if ki < int(n_k):
+                    acc = np.zeros((n_rows, ns * ng), dtype=np.complex128)
+                    for b0 in range(0, n_band, b_step):
+                        b1 = min(n_band, b0 + b_step)
+                        chunk = np.asarray(load_k_chunk(ki, b0, b1), dtype=np.complex128).reshape(b1 - b0, ns * ng)
+                        acc += m_all[:, b0:b1] @ chunk
+                        del chunk
+                    local[i * nk_loc + j] = acc.reshape(n_rows, ns, ng)
+                    del acc
+            elif ki < int(n_k):
                 psi_k = np.asarray(load_k(ki), dtype=np.complex128)
                 local[i * nk_loc + j, :n_sk] = apply_sketch(psi_k, blocks, on_device=True)
                 local[i * nk_loc + j, n_sk:] = psi_k[bands]
                 del psi_k
-            else:
+            elif not all(m is None for _, _, m in blocks):
                 # a padding k: the same device products on zeros, so every process compiles the same programs
                 apply_sketch(np.zeros((n_band, ns, ng), dtype=np.complex128), blocks, on_device=True)
     if spread is None:
@@ -568,8 +1396,15 @@ def spread_mixed(load_k, blocks, bands, n_k: int, shape, mesh, *, spread: bool |
     for b0 in range(0, n_rows, step):
         b1 = min(n_rows, b0 + step)
         arr = jax.make_array_from_process_local_data(by_k, np.ascontiguousarray(local[:, b0:b1]))
+        jax.block_until_ready(arr)
         rep = everywhere(arr)
+        jax.block_until_ready(rep)
         arr.delete()
         out[:, b0:b1] = np.asarray(rep.addressable_data(0))[:int(n_k)]
         rep.delete()
     return out
+
+
+def release_sketch_caches() -> None:
+    """Release compiled mixing programs."""
+    _PROGRAMS.clear()

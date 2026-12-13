@@ -601,3 +601,107 @@ def batched_distributed_solve_lu(A, B, *, mesh, block_size=None):
     face = NamedSharding(mesh, P(None, "x", "y"))
     return _lu_kernel(mesh, n, nrhs, width)(
         lax.with_sharding_constraint(A, face), lax.with_sharding_constraint(B, face))
+
+
+def _potrs_kernel(mesh, n: int, nrhs: int, width: int):
+    """Pure-JAX distributed Cholesky triangular solve ``L L^H X = B`` on ``P(None, 'x', 'y')``.
+
+    Works on any 2D mesh (square or rectangular, CPU or ROCm/CUDA) with O(width * n) panel
+    workspace per rank and zero matrix replication.
+    """
+    key = ("potrs", mesh_key(mesh), int(n), int(nrhs), int(width))
+    if key in _KERNEL_CACHE:
+        return _KERNEL_CACHE[key]
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    m, nc, rc = n // px, n // py, nrhs // py
+    panels = -(-n // width)
+
+    @partial(shard_map, mesh=mesh,
+             in_specs=(P(None, "x", "y"), P(None, "x", "y")),
+             out_specs=P(None, "x", "y"), check_vma=False)
+    def local(L_stack, B_stack):
+        x, y = lax.axis_index("x"), lax.axis_index("y")
+        rows = x * m + jnp.arange(m)
+        slots = jnp.arange(width)
+
+        def column_panel(mat, start):
+            col = start + slots
+            idx = col - y * nc
+            owned = (idx >= 0) & (idx < nc) & (col < n)
+            panel = jnp.take(mat, jnp.clip(idx, 0, nc - 1), axis=1)
+            return lax.psum(jnp.where(owned[None, :], panel, 0), "y")
+
+        def row_panel_x(mat, start):
+            row = start + slots
+            idx = row - x * m
+            owned = (idx >= 0) & (idx < m) & (row < n)
+            panel = jnp.take(mat, jnp.clip(idx, 0, m - 1), axis=0)
+            return lax.psum(jnp.where(owned[:, None], panel, 0), "x")
+
+        def store_rows(mat, values, start):
+            row = start + slots
+            idx = row - x * m
+            idx = jnp.where((idx >= 0) & (idx < m) & (row < n), idx, m)
+            return mat.at[idx].set(values, mode="drop")
+
+        def diag_block(panel, start):
+            block = row_panel_x(panel, start)
+            valid = start + slots < n
+            return jnp.where(valid[:, None] & valid[None, :], block,
+                             jnp.eye(width, dtype=panel.dtype))
+
+        def one(pair):
+            L, b = pair
+
+            def fwd_step(i, b_cur):
+                start = lax.optimization_barrier(i * width)
+                panel = column_panel(L, start)
+                block = diag_block(panel, start)
+                z = solve_triangular(block, row_panel_x(b_cur, start), lower=True, unit_diagonal=False)
+                below = (rows >= start + width)[:, None]
+                b_cur = b_cur - jnp.where(below, panel, 0) @ z
+                return store_rows(b_cur, z, start)
+
+            def bwd_step(i, b_cur):
+                start = lax.optimization_barrier((panels - 1 - i) * width)
+                # Gather row slab L[start:start+w, :] across 'y', then slice local row range [x*m:(x+1)*m]
+                # to form (L^H)[rows, start:start+w] = conj(L[start:start+w, rows])^T.
+                l_row = row_panel_x(L, start)                              # (width, nc)
+                l_full = lax.all_gather(l_row, "y", axis=1, tiled=True)    # (width, n)
+                # Diagonal block L[start:start+w, start:start+w]
+                col_idx = jnp.clip(start + slots, 0, n - 1)
+                valid = start + slots < n
+                block = jnp.where(valid[:, None] & valid[None, :], l_full[:, col_idx],
+                                  jnp.eye(width, dtype=L.dtype))
+                z = solve_triangular(block, row_panel_x(b_cur, start), lower=True,
+                                     trans="C", unit_diagonal=False)
+                l_for_x = lax.dynamic_slice_in_dim(l_full, x * m, m, axis=1)
+                panel_uh = jnp.conj(l_for_x).T                             # (m, width)
+                above = (rows < start)[:, None]
+                b_cur = b_cur - jnp.where(above, panel_uh, 0) @ z
+                return store_rows(b_cur, z, start)
+
+            y_sol = lax.fori_loop(0, panels, fwd_step, b)
+            return lax.fori_loop(0, panels, bwd_step, y_sol)
+
+        return lax.map(one, (L_stack, B_stack))
+
+    fn = jax.jit(local)
+    _KERNEL_CACHE[key] = fn
+    return fn
+
+
+def batched_distributed_potrs(L, B, *, mesh, block_size=None):
+    """Solve ``L[q] L[q]^H X[q] = B[q]`` for lower-triangular ``L`` on ``P(None, 'x', 'y')``."""
+    px, py = int(mesh.shape["x"]), int(mesh.shape["y"])
+    if (L.ndim != 3 or B.ndim != 3 or L.shape[0] != B.shape[0]
+            or L.shape[-1] != L.shape[-2] or L.shape[-1] != B.shape[-2]
+            or L.dtype != B.dtype):
+        raise ValueError("native2d potrs requires L(q,n,n), B(q,n,nrhs) of one dtype")
+    n, nrhs = int(L.shape[-1]), int(B.shape[-1])
+    if n < 1 or nrhs < 1 or n % px or n % py or nrhs % py:
+        raise ValueError("native2d potrs requires positive mesh-padded n and nrhs")
+    width = min(128, n, 128 if block_size is None else int(block_size))
+    face = NamedSharding(mesh, P(None, "x", "y"))
+    return _potrs_kernel(mesh, n, nrhs, width)(
+        lax.with_sharding_constraint(L, face), lax.with_sharding_constraint(B, face))

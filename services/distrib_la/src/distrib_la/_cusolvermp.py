@@ -48,6 +48,7 @@ __all__ = [
     "cholesky_handle_to_relabeled_L",
     "potrf_effective_block",
     "potrf_relabel_block",
+    "potrf_padded_tile",
     "distributed_eigh",
     "context_key",
     "get_or_init_context",
@@ -871,11 +872,14 @@ def batched_distributed_cholesky(
     A: jax.Array,
     *,
     mesh: Mesh,
+    transposed: bool = False,
 ) -> CusolverMpBatchedLowerL:
     """Factor each ``A[q]`` = ``L[q] L[q]^H`` via ``cusolverMpPotrf``.
 
-    Input sharding: ``P(None, 'x', 'y')`` — exactly the layout produced
-    by the ISDF pipeline's ``C_q_flat`` (no reshard needed).
+    Input sharding: ``P(None, 'x', 'y')`` when ``transposed=False`` (the default),
+    or already column-major per-slice ``P(None, 'y', 'x')`` with local shape
+    ``(Nq, N/Py, N/Px)`` when ``transposed=True`` (skips the inner-dim transpose
+    temporary, saving one full face tile of HBM).
     """
     if A.ndim != 3 or A.shape[1] != A.shape[2]:
         raise ValueError(
@@ -907,8 +911,9 @@ def batched_distributed_cholesky(
 
     mb = n // Px          # A's row block (per-rank local row count)
     nb = n // Py          # A's col block (per-rank local col count)
+    is_trans = bool(transposed)
 
-    key = ("potrf", _mesh_key(mesh), A.dtype, nq, n, mb, nb, int(ctx_key))
+    key = ("potrf", _mesh_key(mesh), A.dtype, nq, n, mb, nb, int(ctx_key), is_trans)
     jit_potrf = _JIT_CACHE.get(key)
     if jit_potrf is None:
         # Inner-dim transpose per slice: (Nq, N/Px, N/Py) row-major →
@@ -917,11 +922,11 @@ def batched_distributed_cholesky(
         attrs = dict(nq=nq, n=n, mb=mb, nb=nb, ctx_key=int(ctx_key))
 
         @partial(shard_map, mesh=mesh,
-                 in_specs=P(None, "x", "y"),
+                 in_specs=P(None, "y", "x") if is_trans else P(None, "x", "y"),
                  out_specs=P(None, "y", "x"),
                  check_vma=False)
         def _potrf(local_A):
-            local_A_T = jnp.transpose(local_A, (0, 2, 1))
+            local_A_T = local_A if is_trans else jnp.transpose(local_A, (0, 2, 1))
             # Alias A → L: factor in place, skip the D2D memcpy in the
             # handler.  Saves ~1 GB transient VRAM per rank at Si scale.
             return jax.ffi.ffi_call(
@@ -1051,6 +1056,30 @@ def potrf_effective_block(n: int, mb: int, nb: int, px: int, py: int) -> int:
         if mb_i == local and nb_i == local and local > _POTRF_BLOCK_MAX:
             return potrf_relabel_block(local)
     return mb_i
+
+
+def potrf_padded_tile(local: int, multiple: int = 1, *, min_block: int = 128) -> int:
+    """Smallest ``t >= local`` divisible by ``multiple`` whose ``potrf_relabel_block(t) >= min_block``.
+
+    Prevents ``batched_potrf_ffi.cc`` / ``batched_potrs_ffi.cc`` from collapsing to
+    ``mb = 1..7`` when ``local = n / Px > 2048`` is prime or rough (zero FFI change).
+    """
+    m = max(1, int(multiple))
+    t = -(-max(1, int(local)) // m) * m
+    if t <= _POTRF_BLOCK_MAX:
+        return t
+    if potrf_relabel_block(t) >= min_block:
+        return t
+    # Choose the smallest t_cand >= t divisible by lcm(m, b) for any b in [min_block, 256]
+    # preferring larger blocks (closest to 256) on ties.
+    best_t = None
+    best_b = 0
+    for b in range(_POTRF_BLOCK_MAX, min_block - 1, -1):
+        step = m * b // math.gcd(m, b)
+        cand = -(-t // step) * step
+        if best_t is None or cand < best_t or (cand == best_t and b > best_b):
+            best_t, best_b = cand, b
+    return int(best_t) if best_t is not None else t
 
 
 def cholesky_handle_to_natural_L(
