@@ -622,19 +622,31 @@ def test_wfn_loader_mds_storm_elimination_header_and_gvecs(monkeypatch):
     monkeypatch.setattr(commit_state, "rank0_read_payload", _sim_rank0_payload)
     monkeypatch.setattr(h5py, "File", _forbid_peer_open)
 
-    # Test BOTH mesh=None (like kmeans_cli.py:835) AND mesh=mesh2x2!
-    for use_mesh in (None, mesh):
-        stages_seen.clear()
-        rank0_opens = 0
-        with WfnLoader(wfn_path, mesh=use_mesh, backend="eager") as loader:
-            assert loader._file_handle is None
-            assert "wfn_loader.init/header" in stages_seen
-            assert rank0_opens == 1
-            g0 = loader.get_gvec_nk(0)
-            np.testing.assert_array_equal(g0, g0_ref)
-            assert loader._file_handle is None  # zero leaked handle!
-            assert any(s.startswith("wfn_loader.gvecs/") for s in stages_seen)
-            assert rank0_opens == 2  # 1 header + 1 gvec slice on rank 0 ONLY!
+    # Collective multi-process path (mesh is not None, incl. kmeans_cli.py:838):
+    # rank 0 reads metadata and G-vectors alone and broadcasts to all ranks.
+    stages_seen.clear()
+    rank0_opens = 0
+    with WfnLoader(wfn_path, mesh=mesh, backend="eager") as loader:
+        assert loader._file_handle is None
+        assert "wfn_loader.init/header" in stages_seen
+        assert rank0_opens == 1
+        g0 = loader.get_gvec_nk(0)
+        np.testing.assert_array_equal(g0, g0_ref)
+        assert loader._file_handle is None  # zero leaked handle!
+        assert any(s.startswith("wfn_loader.gvecs/") for s in stages_seen)
+        assert rank0_opens == 2  # 1 header + 1 gvec slice on rank 0 ONLY!
+
+    # Rank-0-only local caller inside a live MPI world (mesh=None, e.g.
+    # tests/hsuite/chain.py:1191): must NEVER enter collective rank0_read_payload
+    # (which would deadlock waiting for non-participating peer ranks).
+    def _forbid_collective(*a, **kw):
+        raise AssertionError("Deadlock hazard: mesh=None WfnLoader entered collective rank0_read_payload!")
+
+    monkeypatch.setattr(h5py, "File", orig_h5_file)
+    monkeypatch.setattr(commit_state, "rank0_read_payload", _forbid_collective)
+    with WfnLoader(wfn_path, mesh=None, backend="eager") as local_loader:
+        g0_loc = local_loader.get_gvec_nk(0)
+        np.testing.assert_array_equal(g0_loc, g0_ref)
 
 
 # ---------------------------------------------------------------------------

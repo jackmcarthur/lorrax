@@ -336,10 +336,12 @@ class WfnLoader:
         self.sync_read_staging()
         from file_io.mf_header import (
             MfHeader, bind_mf_attrs, kpt_starts, read_mf_header_from_file)
-        # Broadcast WFN metadata from rank 0 whenever running multi-process
-        # (even if mesh is None, e.g. kmeans_cli pre-adopt_mesh) so P ranks
-        # never storm Lustre MDS with concurrent serial h5py opens.
-        broadcast_header = int(jax.process_count()) > 1
+        # Broadcast WFN metadata from rank 0 whenever running collectively on a
+        # multi-process mesh so P ranks never storm Lustre MDS with concurrent
+        # serial h5py opens.  When mesh is None, WfnLoader may be constructed on
+        # a single rank inside an active MPI world (e.g. rank-0-only diagnostics
+        # or hsuite post-checks), so it must NOT enter a cross-rank collective.
+        broadcast_header = (mesh is not None) and (int(jax.process_count()) > 1)
         self._gvecs_shape: tuple[int, ...] | None = None
         self._gvecs_dtype: np.dtype | None = None
         try:
@@ -506,7 +508,7 @@ class WfnLoader:
     def _gvecs_raw(self):
         if self._gvecs_raw_override is not None:
             return self._gvecs_raw_override
-        if int(jax.process_count()) > 1:
+        if self._mesh is not None and int(jax.process_count()) > 1:
             self.sync_read_staging()
             self._gvecs_raw_override = self._broadcast_gvecs_all_rank0()
             return self._gvecs_raw_override
@@ -636,7 +638,8 @@ class WfnLoader:
     def _run_density_symmetry_check(self) -> None:
         """Check the two-component DFT reference before TRS unfolding."""
         from symmetry_maps import cached_density_symmetry_check
-        if (int(jax.process_count()) > 1
+        if (self._mesh is not None
+                and int(jax.process_count()) > 1
                 and int(getattr(self, "nspinor", 1) or 1) == 2
                 and self._gvecs_raw_override is None):
             # Populate _gvecs_raw collectively from rank 0 before the 2c TRS
@@ -1393,7 +1396,7 @@ class WfnLoader:
         end = start + int(self.ngk[ik])
         if self._gvecs_raw_override is not None:
             row = self._gvecs_raw_override[start:end]
-        elif int(jax.process_count()) > 1:
+        elif self._mesh is not None and int(jax.process_count()) > 1:
             row = self._read_gvecs_slice_rank0(start, end)
         else:
             row = self._gvecs_raw[start:end]
