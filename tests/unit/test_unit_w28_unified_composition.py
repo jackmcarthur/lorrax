@@ -593,6 +593,8 @@ def test_w28_unified_memory_plan_80ry_86k_and_60k_p16_gpu_ss11():
     assert not one_t and mb == nb == 988 and side // 4 == 21736
 
     # 1. 80 Ry 86,910 P=16 on 256 GiB gpu_ss11 (restart=True, linalg="distributed")
+    from common.memory_plan import memory_plan_warning
+
     common_80 = dict(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=1216, nb_chi=20032,
         nspinor=1, mesh_shape=(4, 4), budget_bytes=63.4e9, ngkmax=45000,
@@ -605,6 +607,9 @@ def test_w28_unified_memory_plan_80ry_86k_and_60k_p16_gpu_ss11():
     assert p86_restart.min_square_p == 16
     assert p86_restart.peak_bytes <= 50.5e9, f"86.9k GPU peak {p86_restart.peak_bytes/1e9:.2f} GB > 50.5 GB"
     assert p86_restart.peak_bytes / 63.4e9 < 0.80
+    assert memory_plan_warning(p86_restart) is None
+    assert "3x2" in p86_restart.stages[3].bottleneck
+    assert p86_restart.stages[3].peak_bytes <= 50.1e9
     assert p86_restart.host_peak_bytes <= 47.0e9, f"86.9k Host peak {p86_restart.host_peak_bytes/1e9:.2f} GB > 47.0 GB"
     assert 4.0 * p86_restart.host_peak_bytes <= 188.0e9
     assert (4.0 * p86_restart.host_peak_bytes) / (256.0 * (1 << 30)) < 0.74
@@ -617,17 +622,519 @@ def test_w28_unified_memory_plan_80ry_86k_and_60k_p16_gpu_ss11():
     # 2. 80 Ry 86,910 P=16 fresh: verify Stage 2 F-vacate charges FULL +F1 (not 0.5*F1) on Host!
     p86_fresh = build_gw_memory_plan(**common_80, n_mu=86910, restart=False)
     assert p86_fresh.peak_bytes <= 50.5e9
+    assert memory_plan_warning(p86_fresh) is None
     assert "F vacated" in p86_fresh.stages[1].bottleneck
     # Stage 2 Host peak includes HOST_BASE (9 GB) + QM (37.77 GB) + psi_during_fac + full F1 (8.71 GB)
     assert p86_fresh.stages[1].host_peak_bytes >= 9.0e9 + QM_86 + F1_86 - 1e6
 
-    # 3. 80 Ry 60,000 P=16 on 256 GiB gpu_ss11 (fresh and restart)
+    # 3. 80 Ry 60,000 P=16 on 256 GiB gpu_ss11 (fresh and restart) — P1-2: Sigma 3x1 <= 50.0 GB, ZERO warning!
     F1_60 = 16.0 * 5.0 * 20032.0 * 60000.0 / 16.0
     for rst in (False, True):
         p60 = build_gw_memory_plan(**common_80, n_mu=60000, restart=rst)
         assert p60.min_square_p == 9
-        assert p60.peak_bytes <= 60.0e9, f"60k (restart={rst}) GPU peak {p60.peak_bytes/1e9:.2f} GB > 60 GB"
+        assert "3x1" in p60.stages[3].bottleneck, f"Expected Sigma 3x1 on 60k, got {p60.stages[3].bottleneck}"
+        assert p60.stages[3].peak_bytes <= 50.0e9, (
+            f"60k (restart={rst}) Sigma peak {p60.stages[3].peak_bytes/1e9:.2f} GB > 50.0 GB"
+        )
+        assert p60.peak_bytes <= 52.5e9, f"60k (restart={rst}) GPU peak {p60.peak_bytes/1e9:.2f} GB > 52.5 GB"
+        assert memory_plan_warning(p60) is None, f"Unexpected 60k warning: {memory_plan_warning(p60)}"
         assert p60.host_peak_bytes <= 47.0e9, f"60k (restart={rst}) Host peak {p60.host_peak_bytes/1e9:.2f} GB > 47 GB"
         assert 4.0 * p60.host_peak_bytes <= 188.0e9
         assert "1*psi" in p60.stages[0].bottleneck
         assert p60.stages[0].peak_bytes == pytest.approx(F1_60, rel=1e-3)
+
+
+def test_w28_audit_p0_1_p2_3_zstore_ffi_main_thread_and_large_batch_sync(monkeypatch, tmp_path):
+    """P0-1 & P2-3: ZStore._is_ffi_disk runs write_slab on calling thread (zero AB-BA race) with
+    _prev_ffi_tiled lifecycle drained in _wait_async; large-batch fallback (> _stage_cap) runs on
+    calling thread (zero concurrent JAX device ops on zstore-write)."""
+    import threading
+
+    from common.collectives import device_put_process_local
+    from file_io._slab_io_ffi import _FfiBackend
+    from isdf.zeta_mubatch import ZStore
+    from runtime.padding import padded_axis
+
+    mesh = _mesh4()
+    main_tid = threading.get_ident()
+    q_axis = padded_axis(3, 4, name="q")
+    g_axis = padded_axis(16, 4, name="G")
+    n_mu, b = 16, 8
+    row_sh = NamedSharding(mesh, P(None, ("x", "y"), None))
+    rng = np.random.default_rng(28501)
+    batches = [
+        rng.normal(size=(q_axis.logical, b, g_axis.carrier))
+        + 1j * rng.normal(size=(q_axis.logical, b, g_axis.carrier))
+        for _ in range(n_mu // b)
+    ]
+
+    # A) P0-1: _FfiBackend disk store calls write_slab strictly on main thread & holds _prev_ffi_tiled
+    events: list[tuple] = []
+    written_slabs: list[tuple[tuple, np.ndarray]] = []
+    fail_on_sync = [False]
+
+    class _MockFfiBackend(_FfiBackend):
+        def __init__(self):
+            pass  # bypass real C++ FFI handle init
+
+    class _MockFfiSlabIO:
+        def __init__(self):
+            self._backend = _MockFfiBackend()
+
+        def write_slab(self, name, arr, *, offset):
+            events.append(("write", threading.get_ident(), arr.is_deleted(), tuple(offset)))
+            assert threading.get_ident() == main_tid, "P0-1 violated: _FfiBackend write_slab ran off main thread!"
+            assert not arr.is_deleted()
+            written_slabs.append((tuple(offset), np.asarray(jax.device_get(arr)).copy()))
+
+        def sync_writes(self):
+            events.append(("sync", threading.get_ident()))
+            assert threading.get_ident() == main_tid
+            if fail_on_sync[0]:
+                fail_on_sync[0] = False
+                raise OSError("injected FFI sync_writes error")
+
+        def close(self):
+            events.append(("close", threading.get_ident()))
+
+    # 1) async_write=True: _prev_ffi_tiled stays live until next _wait_async() calls sync_writes()
+    store_ffi = ZStore(
+        mesh=mesh, q_axis=q_axis, mu_pad=n_mu, g_axis=g_axis, b=b,
+        placement="disk", scratch_path=str(tmp_path / "ffi_async.h5"),
+        async_write=True,
+    )
+    try:
+        store_ffi._io.close()
+        store_ffi._io = _MockFfiSlabIO()
+        store_ffi._is_ffi_disk = True
+        assert isinstance(store_ffi._io._backend, _FfiBackend)
+
+        d0 = device_put_process_local(batches[0], row_sh)
+        store_ffi.write_batch(0, d0, consume_rows=True)
+        assert d0.is_deleted()
+        assert store_ffi._pending_future is None, "_is_ffi_disk must NOT use _writer_exec!"
+        prev0 = store_ffi._prev_ffi_tiled
+        assert prev0 is not None and not prev0.is_deleted()
+
+        # Writing batch 1 drains batch 0 (sync_writes BEFORE prev0.delete()) on main thread
+        d1 = device_put_process_local(batches[1], row_sh)
+        store_ffi.write_batch(1, d1, consume_rows=True)
+        assert d1.is_deleted()
+        assert prev0.is_deleted()
+        prev1 = store_ffi._prev_ffi_tiled
+        assert prev1 is not None and not prev1.is_deleted()
+
+        # sync() drains prev1 and propagates sync_writes errors cleanly without leaking prev1
+        fail_on_sync[0] = True
+        with pytest.raises(OSError, match="injected FFI sync_writes error"):
+            store_ffi.sync()
+        assert prev1.is_deleted()
+        assert store_ffi._prev_ffi_tiled is None
+        assert len(written_slabs) == 2
+        assert all(ev[1] == main_tid for ev in events)
+    finally:
+        store_ffi.close()
+
+    # 2) async_write=False: syncs and deletes tiled immediately inside write_batch
+    events.clear()
+    store_sync = ZStore(
+        mesh=mesh, q_axis=q_axis, mu_pad=n_mu, g_axis=g_axis, b=b,
+        placement="disk", scratch_path=str(tmp_path / "ffi_sync.h5"),
+        async_write=False,
+    )
+    try:
+        store_sync._io.close()
+        store_sync._io = _MockFfiSlabIO()
+        store_sync._is_ffi_disk = True
+        d0 = device_put_process_local(batches[0], row_sh)
+        store_sync.write_batch(0, d0, consume_rows=True)
+        assert d0.is_deleted()
+        assert store_sync._prev_ffi_tiled is None
+        assert [ev[0] for ev in events] == ["write", "sync"]
+    finally:
+        store_sync.close()
+
+    # B) P2-3: total_local_bytes > _stage_cap on BOTH host and serial-disk runs on calling thread
+    for placement in ("host", "disk"):
+        p_path = str(tmp_path / f"p23_{placement}.h5")
+        st = ZStore(
+            mesh=mesh, q_axis=q_axis, mu_pad=n_mu, g_axis=g_axis, b=b,
+            placement=placement, scratch_path=p_path,
+            async_write=True, async_stage_bytes=1,  # force > _stage_cap fallback!
+        )
+        ref = ZStore(
+            mesh=mesh, q_axis=q_axis, mu_pad=n_mu, g_axis=g_axis, b=b,
+            placement="host", async_write=False,
+        )
+        try:
+            submit_calls = []
+            orig_exec = st._writer_exec
+
+            class _GuardExec:
+                def submit(self, *a, **k):
+                    submit_calls.append((a, k))
+                    return orig_exec.submit(*a, **k)
+
+                def shutdown(self, wait=True):
+                    return orig_exec.shutdown(wait=wait)
+
+            st._writer_exec = _GuardExec()
+            for beta, arr in enumerate(batches):
+                d_st = device_put_process_local(arr, row_sh)
+                d_rf = device_put_process_local(arr, row_sh)
+                st.write_batch(beta, d_st, consume_rows=True)
+                ref.write_batch(beta, d_rf, consume_rows=True)
+                assert d_st.is_deleted()
+                assert st._pending_future is None
+            assert submit_calls == [], f"P2-3 violated ({placement}): large batch submitted to zstore-write!"
+            for t_idx in range(ref.n_Gt):
+                np.testing.assert_array_equal(
+                    np.asarray(jax.device_get(st.read_tile(t_idx))),
+                    np.asarray(jax.device_get(ref.read_tile(t_idx))),
+                )
+        finally:
+            st.close()
+            ref.close()
+
+
+def test_w28_audit_p0_2_p1_3_tangential_face_and_cohsex_no_materialize(monkeypatch):
+    """P1-3: COHSEX/Sigma_x face-layout keeps 1x psi_nmu without +F materialization;
+    P0-2: tangential synthesis sum_layout='face' materializes canonical psi_mun cleanly."""
+    from common.collectives import device_put_process_local
+    from gw.subtile_stream import (
+        _compiled_green_placement,
+        _with_borrowed_green_faces,
+        is_psi_nmu_sharding,
+        prepare_green_operands,
+    )
+
+    mesh = _mesh4()
+    rng = np.random.default_rng(28502)
+    n_par, nb, ns, n_mu = 2, 8, 1, 12
+    psi_mun_np = rng.normal(size=(n_par, ns, n_mu, nb)) + 1j * rng.normal(size=(n_par, ns, n_mu, nb))
+    psi_nmu_np = np.transpose(psi_mun_np, (0, 3, 1, 2)).copy()
+    psi_nmu = device_put_process_local(psi_nmu_np, NamedSharding(mesh, P(None, "x", None, "y")))
+    psi_nmu_r = device_put_process_local(
+        np.conj(psi_nmu_np), NamedSharding(mesh, P(None, "x", None, "y"))
+    )
+    operands = (psi_nmu, psi_nmu_r)
+    assert is_psi_nmu_sharding(psi_nmu)
+
+    # 1) P1-3: materialize_left_face=False (COHSEX / Sigma_x) borrows psi_nmu directly (0 B copy!)
+    seen_false = {}
+
+    def _build_false(layout, abstract):
+        seen_false["layout"] = layout
+        seen_false["left_is_nmu"] = is_psi_nmu_sharding(abstract[0])
+        prog = jax.jit(lambda x: x).lower(abstract[0]).compile()
+        return {"layout": layout}, (prog,), 0
+
+    layout_f, prepared_f, _ = prepare_green_operands(
+        operands, mesh, _build_false, label="Sigma", _force_layout="face",
+        materialize_left_face=False,
+    )
+    assert layout_f == "face"
+    assert seen_false == {"layout": "face", "left_is_nmu": True}
+    assert prepared_f[0] is psi_nmu and is_psi_nmu_sharding(prepared_f[0])
+
+    # 2) P1-3 + P0-2: materialize_left_face=True (tangential synthesis) materializes canonical psi_mun!
+    seen_true = {}
+
+    def _build_true(layout, abstract):
+        seen_true["layout"] = layout
+        seen_true["left_is_nmu"] = is_psi_nmu_sharding(abstract[0])
+        seen_true["left_shape"] = tuple(int(s) for s in abstract[0].shape)
+        prog = jax.jit(lambda x: x).lower(abstract[0]).compile()
+        return {"layout": layout}, (prog,), 0
+
+    layout_t, prepared_t, _ = prepare_green_operands(
+        operands, mesh, _build_true, label="Sigma", _force_layout="face",
+        materialize_left_face=True,
+    )
+    try:
+        assert layout_t == "face"
+        assert seen_true == {
+            "layout": "face",
+            "left_is_nmu": False,
+            "left_shape": (n_par, ns, n_mu, nb),
+        }
+        assert not is_psi_nmu_sharding(prepared_t[0])
+        assert prepared_t[0].sharding.is_equivalent_to(
+            NamedSharding(mesh, P(None, None, "x", "y")), 4
+        )
+        np.testing.assert_array_equal(np.asarray(jax.device_get(prepared_t[0])), psi_mun_np)
+    finally:
+        if prepared_t[0] is not psi_nmu and not prepared_t[0].is_deleted():
+            prepared_t[0].delete()
+
+    # 3) P0-2 exact abstract sequence mirroring gw.mpa.sigma._on_planned_window0 with sum_layout="face"
+    _mat_left = bool(is_psi_nmu_sharding(operands[0]))
+    placement = _compiled_green_placement(
+        mesh, "face", operands, materialize_left_face=_mat_left,
+    )
+    out_formats = getattr(placement, "output_formats", None)
+    placed_abs = (
+        jax.tree.map(lambda a, f: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=f),
+                     placement.out_info, out_formats)
+        if out_formats is not None else
+        jax.tree.map(lambda a: jax.ShapeDtypeStruct(
+            a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
+            placement.out_info)
+    )
+    source_abs = jax.tree.map(
+        lambda a: jax.ShapeDtypeStruct(
+            a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
+        operands,
+    )
+    prepared_abs = _with_borrowed_green_faces(
+        "face", source_abs, placed_abs, materialized_left=_mat_left,
+    )
+    assert not is_psi_nmu_sharding(prepared_abs[0])
+    assert tuple(int(s) for s in prepared_abs[0].shape) == (n_par, ns, n_mu, nb)
+    assert is_psi_nmu_sharding(prepared_abs[1])
+    assert tuple(int(s) for s in prepared_abs[1].shape) == (n_par, nb, ns, n_mu)
+
+
+def test_w28_audit_p1_1_disk_pole_source_multipole_needs_pack(monkeypatch, tmp_path):
+    """P1-1: Multi-pole (n_p=2, complex128 Omega, ordered B_odd) DiskPoleSource with needs_pack=True
+    (already_packed=False, non-identity PackedCentroidBasis) stream-packs ALL poles into a packed
+    DiskPoleSource at O(1) Host RAM (ZERO allocate_q_host_spill), matches 2-pole resident reference
+    < 1e-12 across BOTH 2D sub-tile and 1D K-slab paths, and cleanly unlinks packed scratch."""
+    from common import collectives
+    from ffi import fft as F
+    from gw.mpa.poles import DiskPoleSource, make_disk_pole_scratch_path
+    from gw.mpa.sigma import MemoryPoleSource, compute_sigma_c_mpa_omega_grid
+
+    mesh = _mesh4((2, 2))
+    fx = _build_symmetric_crystal_pair(mesh, seed=28511, trs_allowed=True)["ibz"]
+    wfns_2x, meta, V_q = fx["wfns"], fx["meta"], fx["V_q"]
+    mu_basis = meta.mu_basis
+    assert not mu_basis.is_identity, "Expected non-identity packed basis for IBZ crystal"
+    n_q = int(V_q.values.shape[0])
+    n_rmu = int(meta.n_rmu)
+    n_can = int(mu_basis.n_canonical)
+
+    # Use 1x psi_parent (psi_mun=None!)
+    wfns_1x = dataclasses.replace(
+        wfns_2x,
+        green_parent=dataclasses.replace(wfns_2x.green_parent, psi_mun=None),
+    )
+    assert wfns_1x.green_parent.psi_mun is None
+
+    # Construct 2-pole (n_p=2) complex128 Omega, B, and ordered B_odd in CANONICAL mu order
+    rng = np.random.default_rng(28512)
+    n_p = 2
+    sh_4d = NamedSharding(mesh, P(None, None, "x", "y"))
+    om_can_np = np.zeros((n_p, n_q, n_can, n_can), dtype=np.complex128)
+    b_can_np = np.zeros((n_p, n_q, n_can, n_can), dtype=np.complex128)
+    d_can_np = np.zeros((n_p, n_q, n_can, n_can), dtype=np.complex128)
+    # Distinct pole frequencies (p=0 near 0.6 Ry, p=1 near 1.7 Ry) so dropping p=1 causes huge error!
+    om_can_np[0, :, :n_rmu, :n_rmu] = (
+        0.55 + 0.25 * rng.random((n_q, n_rmu, n_rmu))
+        - 1j * (0.04 + 0.03 * rng.random((n_q, n_rmu, n_rmu)))
+    )
+    om_can_np[1, :, :n_rmu, :n_rmu] = (
+        1.50 + 0.40 * rng.random((n_q, n_rmu, n_rmu))
+        - 1j * (0.06 + 0.04 * rng.random((n_q, n_rmu, n_rmu)))
+    )
+    b_can_np[:, :, :n_rmu, :n_rmu] = (
+        rng.normal(size=(n_p, n_q, n_rmu, n_rmu))
+        + 1j * rng.normal(size=(n_p, n_q, n_rmu, n_rmu))
+    ) * 0.05
+    d_can_np[:, :, :n_rmu, :n_rmu] = (
+        rng.normal(size=(n_p, n_q, n_rmu, n_rmu))
+        + 1j * rng.normal(size=(n_p, n_q, n_rmu, n_rmu))
+    ) * 0.02
+
+    om_can_d = collectives.device_put_process_local(om_can_np, sh_4d)
+    b_can_d = collectives.device_put_process_local(b_can_np, sh_4d)
+    d_can_d = collectives.device_put_process_local(d_can_np, sh_4d)
+    prov = {"n_p": n_p, "test": "p1_1_multipole"}
+    q_wedge = dataclasses.replace(V_q, values=None)
+    e_np = np.asarray(jax.device_get(wfns_1x.enk), dtype=np.float64)
+    occ_np = np.asarray(jax.device_get(wfns_1x.occ), dtype=np.float64)
+    efermi_ry = float(0.5 * (np.max(e_np[occ_np > 0.5]) + np.min(e_np[occ_np <= 0.5])))
+    omega_grid_ry = np.linspace(-0.25, 0.25, 4, dtype=np.float64)
+    common_kw = dict(
+        omega_grid_ry=omega_grid_ry,
+        efermi_ry=efermi_ry,
+        regularization_width_ry=0.05,
+        quadrature_eps=1e-7,
+        omega_grid_step_ry=0.05,
+        pole_batch_size=1,  # force multi-batch across p=0 and p=1!
+        print_fn=lambda *a, **k: None,
+    )
+
+    # 1) Reference: resident MemoryPoleSource (already_packed=False -> _pack_pole_fields packs both poles)
+    mem_ref = MemoryPoleSource(
+        om_can_d, b_can_d, d_can_d,
+        n_mu_logical=n_rmu, mesh_xy=mesh, provenance=prov, q_wedge=q_wedge, already_packed=False,
+    )
+    with F.xla_reference():
+        sig_ref = compute_sigma_c_mpa_omega_grid(wfns_1x, mem_ref, meta, mesh, **common_kw)
+        ref_c = _extract_sigma_cube(sig_ref.sigma_c_kij)
+        ref_odd = _extract_sigma_cube(sig_ref.sigma_c_odd_kij)
+        assert np.max(np.abs(ref_c)) > 0.0
+
+        # Also verify dropping p=1 WOULD differ significantly (proves test is sensitive to both poles!)
+        mem_p0_only = MemoryPoleSource(
+            om_can_d[:1], b_can_d[:1], d_can_d[:1],
+            n_mu_logical=n_rmu, mesh_xy=mesh, provenance=prov, q_wedge=q_wedge, already_packed=False,
+        )
+        sig_p0 = compute_sigma_c_mpa_omega_grid(wfns_1x, mem_p0_only, meta, mesh, **common_kw)
+        assert float(np.max(np.abs(_extract_sigma_cube(sig_p0.sigma_c_kij) - ref_c))) > 1e-4
+
+        # 2) DiskPoleSource (already_packed=False -> needs_pack=True) across BOTH 2D sub-tile and 1D K-slab!
+        host_spill_allocs = []
+        orig_alloc = collectives.allocate_q_host_spill
+
+        def _spy_alloc(*a, **k):
+            host_spill_allocs.append((a, k))
+            return orig_alloc(*a, **k)
+
+        monkeypatch.setattr(collectives, "allocate_q_host_spill", _spy_alloc)
+        scratch_dir = tmp_path / "p1_1_disk_poles"
+        scratch_dir.mkdir()
+        for mode_kw in (dict(_force_subtile_2d=(2, 2)), dict(_force_pole_slabs=2)):
+            host_spill_allocs.clear()
+            src_path = make_disk_pole_scratch_path(str(scratch_dir), tag="unpacked_2p")
+            disk_src = DiskPoleSource.from_arrays(
+                om_can_d, b_can_d, d_can_d,
+                scratch_path=src_path, n_mu_logical=n_rmu, mesh_xy=mesh,
+                provenance=prov, q_wedge=q_wedge, consume=False, already_packed=False,
+            )
+            try:
+                with disk_src:
+                    sig_disk = compute_sigma_c_mpa_omega_grid(
+                        wfns_1x, disk_src, meta, mesh, consume_source=False, **common_kw, **mode_kw,
+                    )
+                # Temporary packed DiskPoleSource scratch file MUST already be unlinked (only src_path remains!)
+                remaining_pre_rel = [p.name for p in scratch_dir.iterdir()]
+                assert remaining_pre_rel == [os.path.basename(src_path)], (
+                    f"Packed DiskPoleSource scratch leaked before source release: {remaining_pre_rel}"
+                )
+            finally:
+                disk_src.release()
+            assert host_spill_allocs == [], f"P1-1 violated: DiskPoleSource allocated QHostSpill {host_spill_allocs}"
+            np.testing.assert_allclose(_extract_sigma_cube(sig_disk.sigma_c_kij), ref_c, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(_extract_sigma_cube(sig_disk.sigma_c_odd_kij), ref_odd, rtol=1e-12, atol=1e-12)
+            # Every scratch file (both original and temporary packed scratch) must be cleanly unlinked!
+            leftovers = list(scratch_dir.iterdir())
+            assert leftovers == [], f"Packed DiskPoleSource scratch file leaked: {leftovers}"
+
+
+def test_w28_audit_p2_1_early_alloc_reuse_no_bloat(tmp_path):
+    """P2-1: create_contiguous_3d_dataset_early_alloc reuses matching raw contiguous dataset in place
+    (same byte offset, ZERO 2x file growth) and recreates cleanly on shape/dtype/chunking mismatch."""
+    from file_io.restart_bundle import create_contiguous_3d_dataset_early_alloc
+
+    mesh = _mesh4()
+    h5_path = str(tmp_path / "w0_reuse.h5")
+    with h5py.File(h5_path, "w") as f:
+        f.attrs["init"] = 1
+
+    # 1) Initial early-alloc pre-allocation (5 x 32 x 32 complex128 = 81,920 B payload)
+    payload_bytes = 5 * 32 * 32 * 16
+    off1 = create_contiguous_3d_dataset_early_alloc(
+        h5_path, "W0_qmunu", shape=(5, 32, 32), dtype=np.complex128,
+        attrs={"version": 1, "tag": "first"}, mesh=mesh,
+    )
+    size1 = os.stat(h5_path).st_size
+    assert off1 >= 0 and size1 >= off1 + payload_bytes
+
+    # 2) Second call with identical shape/dtype reuses in place: identical offset & NO 2x payload bloat!
+    off2 = create_contiguous_3d_dataset_early_alloc(
+        h5_path, "W0_qmunu", shape=(5, 32, 32), dtype=np.complex128,
+        attrs={"version": 2, "tag": "reused"}, mesh=mesh,
+    )
+    size2 = os.stat(h5_path).st_size
+    assert off2 == off1, f"Expected in-place reuse at offset {off1}, got {off2}"
+    assert size2 - size1 < payload_bytes // 4, (
+        f"Expected in-place reuse (no 2x payload bloat); grew by {size2 - size1} B vs payload {payload_bytes} B"
+    )
+    # Third call also reuses exact same offset with only O(4 KiB) metadata overhead (NOT +80 KiB payload!)
+    off2b = create_contiguous_3d_dataset_early_alloc(
+        h5_path, "W0_qmunu", shape=(5, 32, 32), dtype=np.complex128,
+        attrs={"version": 2, "tag": "reused"}, mesh=mesh,
+    )
+    size2b = os.stat(h5_path).st_size
+    assert off2b == off1 and size2b < size1 + payload_bytes // 4
+    with h5py.File(h5_path, "r") as f:
+        assert int(f["W0_qmunu"].attrs["version"]) == 2
+        assert str(f["W0_qmunu"].attrs["tag"]) == "reused"
+
+    # 3) Shape mismatch cleanly replaces the dataset
+    off3 = create_contiguous_3d_dataset_early_alloc(
+        h5_path, "W0_qmunu", shape=(6, 32, 32), dtype=np.complex128,
+        attrs={"version": 3}, mesh=mesh,
+    )
+    assert off3 >= 0
+    with h5py.File(h5_path, "r") as f:
+        assert tuple(f["W0_qmunu"].shape) == (6, 32, 32)
+        assert int(f["W0_qmunu"].attrs["version"]) == 3
+
+    # 4) Pre-existing chunked dataset is NOT reused; replaced with raw contiguous dataset
+    chunk_path = str(tmp_path / "w0_chunked.h5")
+    with h5py.File(chunk_path, "w") as f:
+        f.create_dataset("W0_qmunu", shape=(5, 16, 16), dtype=np.complex128, chunks=(1, 16, 16))
+    off4 = create_contiguous_3d_dataset_early_alloc(
+        chunk_path, "W0_qmunu", shape=(5, 16, 16), dtype=np.complex128, mesh=mesh,
+    )
+    assert off4 >= 0
+    with h5py.File(chunk_path, "r") as f:
+        assert f["W0_qmunu"].chunks is None
+        assert int(f["W0_qmunu"].id.get_offset()) == off4
+
+
+def test_w28_audit_p2_2_disk_v_open_session_collective_host_guard(monkeypatch, tmp_path):
+    """P2-2: DiskVStaticSource.open_session queries collectively agreed host_bytes_per_process(0.9)
+    when host_avail_bytes is None, falling back cleanly to SlabIO when host RAM is tight."""
+    from common import gpu_utils
+    from file_io.commit_state import set_commit_state
+    from file_io.restart_bundle import DiskVStaticSource
+
+    mesh = _mesh4()
+    nq, n_mu = 3, 12
+    rng = np.random.default_rng(28522)
+    v_np = rng.normal(size=(nq, n_mu, n_mu)) + 1j * rng.normal(size=(nq, n_mu, n_mu))
+    h5_path = str(tmp_path / "disk_v_guard.h5")
+    with h5py.File(h5_path, "w") as f:
+        f.create_dataset("V_qmunu", data=v_np)
+        set_commit_state(f, True)
+
+    src = DiskVStaticSource(
+        path=h5_path, dataset_name="V_qmunu", shape=(nq, n_mu, n_mu),
+        dtype=np.complex128, mesh_xy=mesh, mu_logical=n_mu, n_can=n_mu,
+        disk_rows=tuple(range(nq)),
+    )
+
+    seen_fracs = []
+
+    # 1) Tight host RAM (1.0 B) -> POSIX prefetcher declines, falls back cleanly to SlabIO
+    def _tight_host(fraction=0.9):
+        seen_fracs.append(float(fraction))
+        return 1.0
+
+    monkeypatch.setattr(gpu_utils, "host_bytes_per_process", _tight_host)
+    with src.open_session(q_order=range(nq)):
+        assert seen_fracs == [0.9]
+        assert src._session_pf is None and src._session_sio is not None
+        for q in range(nq):
+            got = np.asarray(jax.device_get(src.read_1q_3d(q)))
+            np.testing.assert_allclose(got[0], v_np[q], rtol=1e-14, atol=1e-14)
+
+    # 2) Generous host RAM (1 TB) -> POSIX prefetcher opens cleanly
+    seen_fracs.clear()
+
+    def _plenty_host(fraction=0.9):
+        seen_fracs.append(float(fraction))
+        return 1e12
+
+    monkeypatch.setattr(gpu_utils, "host_bytes_per_process", _plenty_host)
+    with src.open_session(q_order=range(nq)):
+        assert seen_fracs == [0.9]
+        assert src._session_pf is not None and src._session_sio is None
+        for q in range(nq):
+            got = np.asarray(jax.device_get(src.read_1q_3d(q)))
+            np.testing.assert_allclose(got[0], v_np[q], rtol=1e-14, atol=1e-14)
+

@@ -1316,7 +1316,8 @@ def test_w27c_7_polish_regressions_proj_logical_min_area_memory_plan_and_guards(
         complex_contour=False, real_times=True, out_host_spill=True,
         budget_bytes=63.4e9, F_bytes=F_80,
     )
-    assert (sp80.n_row_slabs, sp80.n_col_slabs, sp80.R) == (2, 2, 192)
+    # With P1-2's 84% headroom target on 2x F_80 (14.6 GB), Sigma picks (3, 2, 192) to stay < 84% of 63.4 GB.
+    assert (sp80.n_row_slabs, sp80.n_col_slabs, sp80.R) == (3, 2, 192)
     assert (cp80.n_row_slabs, cp80.n_col_slabs, cp80.R) == (2, 2, 192)
 
     # SF-2: MEMORY PLAN models 2D sub-tile "axis" as O(1) with 0.0 B parity vs stage_inventory

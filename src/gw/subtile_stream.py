@@ -1287,7 +1287,8 @@ def _compiled_green_placement(mesh, layout, operands, *, ahead=False,
 
 
 def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
-                           receipt_stage=None, _force_layout=None):
+                           receipt_stage=None, _force_layout=None,
+                           materialize_left_face: bool = False):
     """Choose and admit a shared Green layout from placement and consumer AOT.
 
     ``operands`` are two canonical Green faces, optionally followed by two
@@ -1297,6 +1298,10 @@ def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
     banks. The context must contain programs/geometry, never operand values.
     ``receipt_stage`` names an already-open timing section: book the selected
     admitted price there before placement adds its retained outputs to the floor.
+    Set ``materialize_left_face=True`` only for consumers whose face fallback
+    requires canonical ``psi_mun`` (tangential synthesis ``gw.mpa.sigma._kernel``);
+    all other face consumers (including static COHSEX / ``Sigma_x``) accept 1×
+    ``psi_nmu`` natively with zero ``+F`` materialization.
     """
     from common.gpu_utils import device_budget_bytes
     from common.log import get_logger
@@ -1309,12 +1314,8 @@ def prepare_green_operands(operands, mesh, build, *, label, compile_only=False,
     # agrees the minimum across ranks.
     room = memory.room(bucketed=False)
     layouts = ("axis", "face") if _force_layout is None else (_force_layout,)
-    # Tangential synthesis face fallback (gw.mpa.sigma._kernel) requires canonical
-    # psi_mun on face layout; all other face consumers accept 1x psi_nmu natively.
     _left_is_nmu = bool(operands) and is_psi_nmu_sharding(operands[0])
-    _need_mat_left_face = bool(
-        _left_is_nmu and label == "Sigma" and receipt_stage is None
-    )
+    _need_mat_left_face = bool(_left_is_nmu and materialize_left_face)
     candidates = []
     for layout in layouts:
         mat_left = bool(layout == "face" and _need_mat_left_face)

@@ -1658,6 +1658,100 @@ class DiskPoleSource:
             self.release()
         return om, b, d
 
+    def pack_to_disk(self, mu_basis, *, consume: bool = False) -> "DiskPoleSource":
+        """Stream-pack ALL poles ``p_idx in range(n_poles)`` 1-q at a time into a packed :class:`DiskPoleSource`.
+
+        Keeps Host RAM strictly ``O(1)`` (0 B pole spills) and GPU RAM bounded to 1-q
+        while preserving every pole (single-pole PPM and multi-pole MPA ``n_p >= 1``)
+        and unlinking the scratch file cleanly on release or error.
+        """
+        if mu_basis is None or getattr(mu_basis, "is_identity", False) or self.already_packed:
+            return self
+        n_p = int(self.n_poles)
+        n_q = int(self.n_q)
+        n_pk = int(mu_basis.n_packed)
+        mu_can = int(mu_basis.n_canonical)
+        if int(self._store.n_mu_pad) != mu_can:
+            raise ValueError(
+                f"DiskPoleSource.pack_to_disk: store mu extent {int(self._store.n_mu_pad)} "
+                f"!= canonical basis extent {mu_can}"
+            )
+        elem_b = int(self._store.omega_dtype.itemsize) + (
+            2 if self._store.ordered else 1
+        ) * int(self._store.b_dtype.itemsize)
+        expected_b = n_p * n_q * n_pk * n_pk * elem_b
+        scratch_dir = os.path.dirname(os.path.abspath(self._store.path)) or "."
+        packed_path = make_disk_pole_scratch_path(
+            scratch_dir, tag="packed", expected_bytes=expected_b,
+        )
+        dst_store = DiskPoleStore(
+            packed_path,
+            n_p=n_p,
+            n_q=n_q,
+            n_mu_pad=n_pk,
+            mesh_xy=self.mesh_xy,
+            omega_dtype=self._store.omega_dtype,
+            ordered=self._store.ordered,
+            has_valid=False,
+            owned=True,
+            write_strip_cap_bytes=self._store.write_strip_cap_bytes,
+            read_strip_cap_bytes=self._store.read_strip_cap_bytes,
+        )
+        src_io, close_src = self._get_read_io()
+        try:
+            dst_store.open_write()
+            for p_idx in range(n_p):
+                for q in range(n_q):
+                    o_sl = b_sl = d_sl = None
+                    o_pk = b_pk = d_pk = None
+                    try:
+                        o_sl = self._store.read_1q_field(src_io, "Omega", q, p_idx=p_idx)
+                        b_sl = self._store.read_1q_field(src_io, "B", q, p_idx=p_idx)
+                        if self._store.ordered:
+                            d_sl = self._store.read_1q_field(src_io, "B_odd", q, p_idx=p_idx)
+                        o_pk = mu_basis.pack_operator(o_sl, consume=True)
+                        if o_pk is not o_sl:
+                            _delete_array(o_sl)
+                        o_sl = None
+                        b_pk = mu_basis.pack_operator(b_sl, consume=True)
+                        if b_pk is not b_sl:
+                            _delete_array(b_sl)
+                        b_sl = None
+                        if d_sl is not None:
+                            d_pk = mu_basis.pack_operator(d_sl, consume=True)
+                            if d_pk is not d_sl:
+                                _delete_array(d_sl)
+                            d_sl = None
+                        dst_store.write_1q(
+                            q, o_pk, b_pk, None, d_pk, p_idx=p_idx, delete=True,
+                        )
+                        o_pk = b_pk = d_pk = None
+                    finally:
+                        for _a in (o_sl, b_sl, d_sl, o_pk, b_pk, d_pk):
+                            _delete_array(_a)
+            dst_store.finish_writes()
+        except BaseException:
+            dst_store.release(unlink=True)
+            raise
+        finally:
+            if close_src:
+                self._store.close_io()
+        if consume:
+            self.release()
+        return DiskPoleSource(
+            dst_store,
+            n_mu_logical=int(self.ledger["n_mu"]),
+            provenance=dict(self.ledger.get("provenance", {})),
+            q_wedge=self.q_wedge,
+            axis=(
+                True
+                if (self.q_wedge is None and self.ledger.get("q_storage") == "ibz")
+                else None
+            ),
+            already_packed=True,
+            owns_store=True,
+        )
+
     def release(self) -> None:
         """Close ``SlabIO`` handle and unlink the owned scratch file (idempotent)."""
         if self._released:

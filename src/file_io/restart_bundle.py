@@ -3259,6 +3259,32 @@ def create_contiguous_3d_dataset_early_alloc(
                 open_h5_settled(path_s, "a") as f:
             set_commit_state(f, False)
             if dataset_name in f:
+                existing = f[dataset_name]
+                reused_off = -1
+                if isinstance(existing, h5py.Dataset):
+                    try:
+                        ed_dcpl = existing.id.get_create_plist()
+                        ed_layout = ed_dcpl.get_layout()
+                        ed_nfilters = ed_dcpl.get_nfilters()
+                        ed_dt = np.dtype(existing.dtype)
+                        ed_sh = tuple(int(s) for s in existing.shape)
+                        ed_off = int(existing.id.get_offset())
+                        if (
+                            ed_layout == h5py.h5d.CONTIGUOUS
+                            and ed_nfilters == 0
+                            and _is_native_byteorder(ed_dt)
+                            and ed_dt == dt
+                            and ed_sh == sh
+                            and ed_off >= 0
+                        ):
+                            reused_off = ed_off
+                    except Exception:
+                        reused_off = -1
+                if reused_off >= 0:
+                    for k, v in attrs_dict.items():
+                        existing.attrs[k] = np.asarray(v) if isinstance(v, (tuple, list)) else v
+                    f.flush()
+                    return reused_off
                 del f[dataset_name]
             dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
             dcpl.set_alloc_time(h5py.h5d.ALLOC_TIME_EARLY)
@@ -3922,6 +3948,13 @@ class DiskVStaticSource:
     def open_session(self, q_order=None, *, host_avail_bytes: float | None = None):
         """Open a single shared reader (POSIX prefetcher when eligible, else SlabIO) across a q-loop."""
         from .slab_io import SlabIO
+
+        if host_avail_bytes is None:
+            try:
+                from common.gpu_utils import host_bytes_per_process
+                host_avail_bytes = float(host_bytes_per_process(0.9))
+            except Exception:
+                host_avail_bytes = None
 
         pf = AsyncContiguousH5RowPrefetcher.try_open(
             self.path,

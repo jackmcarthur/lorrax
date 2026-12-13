@@ -933,9 +933,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             return _fin
 
         def _get_subtile_parent_node(chosen_sum_layout, q_wedge_obj, eff_nb: int,
-                                     pole_slab_spec, *, has_col_spec: bool):
+                                     pole_slab_spec, *, has_col_spec: bool,
+                                     left_is_nmu: bool = False):
             key = (
                 chosen_sum_layout,
+                bool(left_is_nmu),
                 q_wedge_obj.wedge_key(),
                 int(eff_nb),
                 pole_slab_spec,
@@ -952,6 +954,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     sum_layout=chosen_sum_layout,
                     pole_slab_spec=pole_slab_spec,
                 )
+                k_exec = kernel.for_left_nmu(left_is_nmu) if hasattr(kernel, "for_left_nmu") else kernel
                 from distrib_la import cuda_lhs_jit
                 _sjit = (partial(cuda_lhs_jit, mesh_xy)
                          if chosen_sum_layout == "face" else jax.jit)
@@ -959,14 +962,14 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     @_sjit
                     def _node(operands, weights, w_tile, w_load, g_load_a):
                         zero = jnp.zeros((), jnp.float64)
-                        return kernel(
+                        return k_exec(
                             *operands, jnp.zeros(weights.shape, jnp.float64), weights,
                             zero, zero, w_tile, None, w_load, g_load_a)
                 elif has_col_spec:
                     @_sjit
                     def _node(operands, weights, w_tile, w_load, g_load_a, slab_win, col_spec):
                         zero = jnp.zeros((), jnp.float64)
-                        return kernel(
+                        return k_exec(
                             *operands, jnp.zeros(weights.shape, jnp.float64), weights,
                             zero, zero, w_tile, None, w_load, g_load_a,
                             slab_windows=slab_win, col_spec=col_spec)
@@ -974,7 +977,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     @_sjit
                     def _node(operands, weights, w_tile, w_load, g_load_a, slab_win):
                         zero = jnp.zeros((), jnp.float64)
-                        return kernel(
+                        return k_exec(
                             *operands, jnp.zeros(weights.shape, jnp.float64), weights,
                             zero, zero, w_tile, None, w_load, g_load_a,
                             slab_windows=slab_win, col_spec=None)
@@ -1045,10 +1048,12 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             totals: list[jax.Array | None] = [None] * n_entries
             try:
                 if plan_2d is not None:
+                    from .subtile_stream import is_psi_nmu_sharding
                     has_col = (plan_2d.n_col_slabs > 1)
                     node = _get_subtile_parent_node(
                         plan_2d.sum_layout, interaction, eff_nb, plan_2d.spec,
                         has_col_spec=has_col,
+                        left_is_nmu=bool(plan_2d.sum_layout == "face" and is_psi_nmu_sharding(g_mun)),
                     )
                     if plan_2d.is_2d_axis:
                         _emit_static_layout_receipt(
@@ -1219,8 +1224,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     chosen_lay = "face" if sum_layout == "face" else None
 
                     def _build_1q(lay_choice, prepared_ops):
+                        from .subtile_stream import is_psi_nmu_sharding
                         nd = _get_subtile_parent_node(
-                            lay_choice, q_wedge_1q, eff_nb, None, has_col_spec=False)
+                            lay_choice, q_wedge_1q, eff_nb, None, has_col_spec=False,
+                            left_is_nmu=bool(lay_choice == "face" and is_psi_nmu_sharding(prepared_ops[0])),
+                        )
                         eff_fshape = (_face_shape[0], int(eff_nb), _face_shape[2], _face_shape[3])
                         kern = _get_sigma_kij_kernel(
                             mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
@@ -1327,7 +1335,9 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 )[0]
 
             def build(chosen_sum_layout, prepared):
-                key = (chosen_sum_layout, interaction.wedge_key(), nb_fin, eff_nb)
+                from .subtile_stream import is_psi_nmu_sharding
+                left_is_nmu = bool(chosen_sum_layout == "face" and is_psi_nmu_sharding(prepared[0]))
+                key = (chosen_sum_layout, left_is_nmu, interaction.wedge_key(), nb_fin, eff_nb)
                 if key not in static_nodes:
                     kernel = _get_sigma_kij_kernel(
                         mesh_xy=mesh_xy, kgrid=kgrid, layout=layout,
@@ -1335,6 +1345,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         face_band_extent=(nb_full if band_extent is None else band_extent),
                         k_unfold_plan=k_unfold_plan, q_wedge=interaction, static=True,
                         sum_layout=chosen_sum_layout)
+                    k_exec = kernel.for_left_nmu(left_is_nmu) if hasattr(kernel, "for_left_nmu") else kernel
                     from distrib_la import cuda_lhs_jit
                     _static_jit = (partial(cuda_lhs_jit, mesh_xy)
                                    if chosen_sum_layout == "face" else jax.jit)
@@ -1342,7 +1353,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         @_static_jit
                         def node(operands, weights, interaction, g_load, pref, _diag):
                             zero = jnp.zeros((), jnp.float64)
-                            parent_rows = kernel(
+                            parent_rows = k_exec(
                                 *operands, jnp.zeros(weights.shape, jnp.float64), weights,
                                 zero, zero, interaction.values, None, interaction.load, g_load)
                             return pref * unfold_file_wedge_band_operator(
@@ -1356,7 +1367,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         @partial(_static_jit, out_shardings=out_sh)
                         def node(operands, weights, interaction, g_load, pref, diag_kn):
                             zero = jnp.zeros((), jnp.float64)
-                            parent_rows = kernel(
+                            parent_rows = k_exec(
                                 *operands, jnp.zeros(weights.shape, jnp.float64), weights,
                                 zero, zero, interaction.values, None, interaction.load, g_load)
                             out = pref * unfold_file_wedge_band_operator(

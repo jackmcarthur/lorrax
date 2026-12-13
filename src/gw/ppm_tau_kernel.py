@@ -814,19 +814,39 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         _k_nmu = _make_kernel_impl(True)
 
         class _SigmaFaceKernelDispatch:
-            def _pick(self, psi_coh_xn):
+            def for_left_nmu(self, left_is_nmu: bool):
+                return _k_nmu if left_is_nmu else _k_mun
+
+            def _pick(self, psi_coh_xn, psi_coh_yr=None):
                 if is_psi_nmu_sharding(psi_coh_xn):
+                    return _k_nmu
+                if (
+                    getattr(psi_coh_xn, "sharding", None) is None
+                    and psi_coh_yr is not None
+                    and (
+                        psi_coh_xn is psi_coh_yr
+                        or (
+                            tuple(int(v) for v in psi_coh_xn.shape)
+                            == tuple(int(v) for v in psi_coh_yr.shape)
+                            and tuple(int(v) for v in psi_coh_xn.shape)
+                            != (n_parent, ns, int(px * local_rows), int(psi_coh_yr.shape[1]))
+                        )
+                    )
+                ):
                     return _k_nmu
                 return _k_mun
 
             def __call__(self, *args, **kwargs):
-                return self._pick(args[0])(*args, **kwargs)
+                yr = args[1] if len(args) > 1 else None
+                return self._pick(args[0], yr)(*args, **kwargs)
 
             def lower(self, *args, **kwargs):
-                return self._pick(args[0]).lower(*args, **kwargs)
+                yr = args[1] if len(args) > 1 else None
+                return self._pick(args[0], yr).lower(*args, **kwargs)
 
             def trace(self, *args, **kwargs):
-                return self._pick(args[0]).trace(*args, **kwargs)
+                yr = args[1] if len(args) > 1 else None
+                return self._pick(args[0], yr).trace(*args, **kwargs)
 
         kernel = _SigmaFaceKernelDispatch()
     else:

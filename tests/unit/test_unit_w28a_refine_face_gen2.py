@@ -478,26 +478,29 @@ def test_w28a_two_phase_continuation_and_1slot_ugrid_streaming_and_l2_cap(monkey
     assert np.isclose(float(np.sum(q_edge_vec ** 2)), 2.0 / 9.0, atol=1e-12), q_edge_vec
     np.testing.assert_allclose(w_a, [1.0, 8.0], rtol=1e-14)
 
-    # 4. End-to-end deterministic 2-phase continuation descent on n_q = 8 (> 3) synthetic crystal
+    # 4. End-to-end deterministic 2-phase continuation descent:
+    #    - n_q = 8 (>= 8) auto-triggers with two_phase=None and exact Phase A ridge 1e-9
+    #    - n_q = 5 (< 8) stays exact single-phase by default (two_phase=None), honors explicit two_phase=True
     probe_miller, xi = t.complete_probes()
     prob_8q = t._problem(t.brute_couplings(xi, probe_miller))
     W, w_tau = t._group()
     rows_start, _ = t._orbits(t.REPS_BOX, t.BOX)
+    assert rf.FACE_PHASE_A_RIDGE == pytest.approx(1e-9)
 
     rf.release()
     try:
         res_2p = rf.refine_face_two_phase(
             prob_8q, rows_start, t.BOX, W, w_tau, t.AVEC,
             mesh=mesh, fine_lattice=t.FINE, max_iters=10, stop=(3, 0.03),
-            orbitals=(6, 1.5), route="owners", accept_cap=True, two_phase=True,
+            orbitals=(6, 1.5), route="owners", accept_cap=True, two_phase=None,
         )
         info = rf._STATE["last_two_phase"]
         assert info["used"] is True and len(info["q_subset"]) == 2
-        assert info["ridge_a"] == pytest.approx(1e-5) and info["evals_a"] >= 2 and info["evals_b"] >= 2
+        assert info["ridge_a"] == pytest.approx(1e-9) and info["evals_a"] >= 2 and info["evals_b"] >= 2
         # u_grid source reused across Phase A & Phase B (only 1 source entry built!)
         assert len(rf._STATE["sources"]) == 1
         assert np.isfinite(res_2p.value) and res_2p.value < res_2p.value_start
-        # Verify two_phase=False runs single-phase cleanly
+        # Verify two_phase=False runs single-phase cleanly on n_q = 8
         rf.release()
         res_1p = rf.refine_face_two_phase(
             prob_8q, rows_start, t.BOX, W, w_tau, t.AVEC,
@@ -506,6 +509,30 @@ def test_w28a_two_phase_continuation_and_1slot_ugrid_streaming_and_l2_cap(monkey
         )
         assert rf._STATE["last_two_phase"]["used"] is False
         assert np.isfinite(res_1p.value) and res_1p.value <= res_1p.value_start
+        # Verify n_q = 5 (< 8) stays single-phase when two_phase=None (default)
+        rf.release()
+        prob_5q = prob_8q._replace(
+            kq=prob_8q.kq[:5],
+            couplings=prob_8q.couplings[:5],
+            q_weight=np.ones(5, dtype=np.float64),
+        )
+        res_5q_auto = rf.refine_face_two_phase(
+            prob_5q, rows_start, t.BOX, W, w_tau, t.AVEC,
+            mesh=mesh, fine_lattice=t.FINE, max_iters=8, stop=(3, 0.03),
+            orbitals="direct", route="owners", accept_cap=True, two_phase=None,
+        )
+        assert rf._STATE["last_two_phase"]["used"] is False
+        assert np.isfinite(res_5q_auto.value)
+        # Verify explicit two_phase=True still enables 2-phase on n_q = 5 with ridge_a = 1e-9
+        rf.release()
+        res_5q_explicit = rf.refine_face_two_phase(
+            prob_5q, rows_start, t.BOX, W, w_tau, t.AVEC,
+            mesh=mesh, fine_lattice=t.FINE, max_iters=8, stop=(3, 0.03),
+            orbitals="direct", route="owners", accept_cap=True, two_phase=True,
+        )
+        info_5q = rf._STATE["last_two_phase"]
+        assert info_5q["used"] is True and info_5q["ridge_a"] == pytest.approx(1e-9)
+        assert np.isfinite(res_5q_explicit.value)
     finally:
         rf.release()
 

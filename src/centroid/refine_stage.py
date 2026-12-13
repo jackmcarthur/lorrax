@@ -2641,8 +2641,8 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
 
     met = estimate_meets if stop_at > 0.0 else None
     t_desc = time.perf_counter()
-    # Deterministic 2-phase continuation ([Gamma, diag-edge]@1e-5 -> all-q@1e-9) when enabled
-    # (n_q >= 3, max_iters >= 8, and refine_face.FACE_TWO_PHASE / args.refine_two_phase not False),
+    # Deterministic 2-phase continuation ([Gamma, diag-edge]@1e-9 -> all-q@1e-9) when enabled
+    # (auto on dense grids n_q >= 8 & max_iters >= 8, or explicit args.refine_two_phase=True for n_q >= 3),
     # descending with SciPy's L-BFGS-B on J (FACE_DESCENT) and keeping L_host warm for final validation.
     res = _face.refine_face_two_phase(
         problem, rows, fft_grid, Rinv, tau, ctx.avec,
@@ -2686,26 +2686,36 @@ def _refine_selection_face(args, wfn, sym, rows, fft_grid, *, ctx: RefineContext
     later = (t_face["seconds"] - t_face["first"]) / max(1, t_face["evals"] - 1)
     how, streamed = _face._STATE.get("last_route", ("?", False))
     on_mesh = _face._STATE.get("last_mesh") if how == "mesh" else None
+    tp_info = _face._STATE.get("last_two_phase") or {}
+    allq_gram = bool(on_mesh is not None and int(on_mesh.get("allq_gram_passes", 0)) > 0)
     if how == "owners":
         solved = "q owners"
     elif on_mesh is None:
         solved = "whole mesh"
     elif on_mesh.get("algo") == "cholesky":
+        n_trim = int(on_mesh.get("real_trim_q", 0))
+        trim_note = f", real TRIM q {n_trim}/{len(qs)}" if n_trim > 0 else ""
         solved = (f"whole mesh (1-q Cholesky + 2x potrs by {on_mesh['provider']}, "
                   f"PCG hits {on_mesh.get('pcg_hits', 0)} / refreshes {on_mesh.get('pcg_refreshes', 0)}, "
-                  f"max res {on_mesh.get('max_rel_res', 0.0):.2e})")
+                  f"max res {on_mesh.get('max_rel_res', 0.0):.2e}{trim_note})")
     else:
         solved = (f"whole mesh (two LU solves per q by {on_mesh['provider']}, the q in {on_mesh['groups']} "
                   f"group{'s' if on_mesh['groups'] != 1 else ''})")
+    gram_note = "; all-q subtile Gram" if allq_gram else ("; Gram tiles rebuilt per q" if streamed else "")
+    tp_note = (
+        f"; two-phase ({int(tp_info.get('evals_a', 0))}+{int(tp_info.get('evals_b', 0))} evals, "
+        f"ridge_a={float(tp_info.get('ridge_a', _face.FACE_PHASE_A_RIDGE)):g})"
+        if tp_info.get("used") else ""
+    )
     grids = ctx.orbitals != "direct"
     log.info(f"  [refine] face step: {t_face['evals']} evaluations, first {t_face['first']:.2f} s (with its "
              f"compile and the {'grids' if grids else 'tables'}), then {later:.3f} s each; orbitals "
              f"{'interpolated' if grids else 'plane-wave sum'}; factorization by the {solved}"
-             f"{'; Gram tiles rebuilt per q' if streamed else ''}; the estimate "
+             f"{gram_note}; the estimate "
              + (f"at every {STOP_CHECK_EVERY}th accepted iterate and at the result" if stop_at > 0.0
                 else "once, at the result")
              + f": {t_face['estimates']} in {t_face['estimate']:.2f} s (one solve with the validation "
-               "right-hand sides and the exact bands summed over their plane waves, each)")
+               f"right-hand sides and the exact bands summed over their plane waves, each){tp_note}")
     # the sums exist for the judged (near-gap) left bands only: every row counts, there is no all-band figure
     score = exchange_score(caps_end, None, q_weight_sum=float(np.sum(weights)), k_class=None)
     score["all_rms"] = float("nan")

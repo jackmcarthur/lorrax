@@ -2156,8 +2156,8 @@ class ZStore:
             if self._async_write else None
         )
         self._pending_future = None
+        self._prev_ffi_tiled: jax.Array | None = None
         self._stage_buf: np.ndarray | None = None
-        self._ffi_warmed = False
         self._closed = False
         self._exec_finalizer = (
             weakref.finalize(self, self._writer_exec.shutdown, wait=False)
@@ -2244,19 +2244,30 @@ class ZStore:
         return self._stage_buf[:need]
 
     def _wait_async(self, *, suppress_error: bool = False) -> None:
-        """Drain the single in-flight async write future, propagating any write error."""
+        """Drain the single in-flight async write (future or FFI backend), propagating any error."""
         fut = self._pending_future
-        if fut is None:
-            return
-        self._pending_future = None
-        t0 = time.perf_counter()
-        try:
-            fut.result()
-        except BaseException:
-            if not suppress_error:
-                raise
-        finally:
-            self.t_write += time.perf_counter() - t0
+        if fut is not None:
+            self._pending_future = None
+            t0 = time.perf_counter()
+            try:
+                fut.result()
+            except BaseException:
+                if not suppress_error:
+                    raise
+            finally:
+                self.t_write += time.perf_counter() - t0
+        prev_tiled = self._prev_ffi_tiled
+        if prev_tiled is not None:
+            self._prev_ffi_tiled = None
+            t0 = time.perf_counter()
+            try:
+                self._io.sync_writes()
+            except BaseException:
+                if not suppress_error:
+                    raise
+            finally:
+                _safe_delete_array(prev_tiled)
+                self.t_write += time.perf_counter() - t0
 
     def _commit_host_stream_shard(self, dev_id: int, raw_q_c_gt_g,
                                   beta_i: int, accumulate: bool) -> None:
@@ -2405,17 +2416,16 @@ class ZStore:
 
                 self._pending_future = self._writer_exec.submit(_host_staged_worker)
             else:
-                def _host_stream_worker(_rows=rows, _shards=shards, _beta=beta_i,
-                                        _acc=acc_b, _consume=consume_b):
-                    try:
-                        for shard in _shards:
-                            raw = shard.data.reshape(self.Q, self.c, self.n_Gt, self.g_tile)
-                            self._commit_host_stream_shard(shard.device.id, raw, _beta, _acc)
-                    finally:
-                        if _consume:
-                            _safe_delete_array(_rows)
-
-                self._pending_future = self._writer_exec.submit(_host_stream_worker)
+                # Batch exceeds _stage_cap (512 MiB): run chunk-by-chunk staging on the
+                # calling thread so zstore-write never executes JAX device ops concurrently
+                # with batch beta+1's GPU compute.
+                try:
+                    for shard in shards:
+                        raw = shard.data.reshape(self.Q, self.c, self.n_Gt, self.g_tile)
+                        self._commit_host_stream_shard(shard.device.id, raw, beta_i, acc_b)
+                finally:
+                    if consume_b:
+                        _safe_delete_array(rows)
         else:
             if acc_b:
                 try:
@@ -2436,36 +2446,28 @@ class ZStore:
                     if consume_b:
                         _safe_delete_array(rows)
             elif self._is_ffi_disk:
-                tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
-                if (not self.async_write_enabled) or (not self._ffi_warmed):
-                    # Warm _lead_as_is_take + _compiled_write on the calling thread in
-                    # deterministic cross-rank order before enabling async overlap.
-                    try:
-                        if consume_b and tiled is not rows:
-                            jax.block_until_ready(tiled)
-                            _safe_delete_array(rows)
-                        self._io.write_slab('Z', tiled, offset=(0, 0, beta_i * self.b, 0))
+                # _FfiBackend owns its own async _dispatcher thread: run _tile_rows and
+                # write_slab on the calling thread in deterministic cross-rank order to
+                # eliminate AB-BA NCCL/MPI-IO races, keeping tiled alive until _wait_async.
+                tiled = None
+                try:
+                    tiled = _tile_rows(self.mesh, self.Q, self.b, self.n_Gt, self.g_tile)(rows)
+                    if consume_b and tiled is not rows:
+                        jax.block_until_ready(tiled)
+                        _safe_delete_array(rows)
+                    self._io.write_slab('Z', tiled, offset=(0, 0, beta_i * self.b, 0))
+                    if not self.async_write_enabled:
                         self._io.sync_writes()
-                        self._ffi_warmed = True
-                    finally:
                         _safe_delete_array(tiled)
-                        if consume_b:
-                            _safe_delete_array(rows)
-                else:
-                    def _disk_ffi_worker(_tiled=tiled, _rows=(rows if consume_b else None),
-                                         _beta=beta_i):
-                        try:
-                            jax.block_until_ready(_tiled)
-                            if _rows is not None and _rows is not _tiled:
-                                _safe_delete_array(_rows)
-                            self._io.write_slab('Z', _tiled, offset=(0, 0, _beta * self.b, 0))
-                            self._io.sync_writes()
-                        finally:
-                            _safe_delete_array(_tiled)
-                            if _rows is not None:
-                                _safe_delete_array(_rows)
-
-                    self._pending_future = self._writer_exec.submit(_disk_ffi_worker)
+                        tiled = None
+                    else:
+                        self._prev_ffi_tiled = tiled
+                        tiled = None
+                finally:
+                    if tiled is not None:
+                        _safe_delete_array(tiled)
+                    if consume_b:
+                        _safe_delete_array(rows)
             else:
                 if not self.async_write_enabled:
                     tiled = None
@@ -2518,19 +2520,18 @@ class ZStore:
 
                         self._pending_future = self._writer_exec.submit(_disk_serial_staged_worker)
                     else:
-                        def _disk_serial_stream_worker(_rows=rows, _uniq=uniq_shards,
-                                                       _beta=beta_i, _consume=consume_b):
-                            try:
-                                for mu0, shard in _uniq:
-                                    raw = shard.data.reshape(
-                                        self.Q, self.c, self.n_Gt, self.g_tile
-                                    )
-                                    self._commit_serial_disk_shard(mu0, raw, _beta)
-                            finally:
-                                if _consume:
-                                    _safe_delete_array(_rows)
-
-                        self._pending_future = self._writer_exec.submit(_disk_serial_stream_worker)
+                        # Batch exceeds _stage_cap (512 MiB): run chunk-by-chunk staging on
+                        # the calling thread so zstore-write never executes JAX device ops
+                        # concurrently with batch beta+1's GPU compute.
+                        try:
+                            for mu0, shard in uniq_shards:
+                                raw = shard.data.reshape(
+                                    self.Q, self.c, self.n_Gt, self.g_tile
+                                )
+                                self._commit_serial_disk_shard(mu0, raw, beta_i)
+                        finally:
+                            if consume_b:
+                                _safe_delete_array(rows)
         self.bytes_written += self.Q * self.b * self.n_Gt * self.g_tile * 16
         self.t_write += time.perf_counter() - t0
 

@@ -261,7 +261,7 @@ def test_w28a_full_integrated_refine_stage_end_to_end(monkeypatch):
     windows = ((0, 6), (0, 12))
     rows0 = _initial_points(wfn.fft_grid, n_pts=16, seed=2809)
     group = (sym.sym_matrices, sym.translations)
-    args = _stage_args()
+    args = _stage_args(refine_two_phase=True)
 
     # Enable EVERY Wave 28A mechanism simultaneously:
     # Set KEEP_HOST_BYTES strictly between deduped physical rows (10 sketch + 6 unique = 16) and
@@ -373,14 +373,21 @@ def test_w28a_full_integrated_refine_stage_end_to_end(monkeypatch):
             non_jax_warns = [w for w in caught if "xla_bridge" not in str(w.filename)]
             assert non_jax_warns == [], [f"{w.category.__name__}: {w.message}" for w in non_jax_warns]
 
-        # 3. Verify 2-phase continuation telemetry
+        # 3. Verify 2-phase continuation telemetry & accurate [refine] face step summary line
         r_opt = res_opt.receipt
         tp_info = rf._STATE.get("last_two_phase") or {}
         assert r_opt["two_phase"] is True and tp_info.get("used") is True
+        assert tp_info["ridge_a"] == pytest.approx(1e-9)
         assert len(tp_info.get("q_subset", ())) == 2
         assert tp_info["evals_a"] > 0 and tp_info["evals_b"] > 0
         assert r_opt["q_eval"] == 5 and r_opt["n_q"] == 9 and r_opt["use_ibz"] is True
         assert r_opt["closed_wfn_ops"] is True
+        face_lines = [ln for ln in lines if "[refine] face step:" in ln]
+        assert len(face_lines) == 1
+        assert "all-q subtile Gram" in face_lines[0]
+        assert "Gram tiles rebuilt per q" not in face_lines[0]
+        assert "real TRIM q " in face_lines[0]
+        assert "two-phase (" in face_lines[0]
 
         # 4. Verify real TRIM q, all-q subtile Gram, FP32 QHostSpill L_host, and zero-duplicate exact band eval
         last_mesh = rf._STATE.get("last_mesh") or {}
@@ -663,6 +670,15 @@ def test_w28a_two_phase_toggles_and_short_budget_guard(monkeypatch):
             base_args, wfn, sym, wfn.fft_grid, group=group, windows=windows,
             deck=deck, mesh=mesh, log=SimpleNamespace(info=lambda _m: None), n_points=len(rows0),
         )
+        # Case 0: n_q = 5 (< 8) with default refine_two_phase=None stays single-phase
+        out_auto_5q = rs.refine_selection(
+            _stage_args(refine_face_route="owners", refine_iterations=10, refine_two_phase=None),
+            wfn, sym, rows0, wfn.fft_grid, group=group, windows=windows,
+            deck=deck, mesh=mesh, log=SimpleNamespace(info=lambda _m: None), accept_cap=True, context=ctx,
+        )
+        assert out_auto_5q.receipt["two_phase"] is False
+        assert rf._STATE["last_two_phase"]["used"] is False
+
         # Case A: args.refine_two_phase=False overrides FACE_TWO_PHASE=True
         out_flag = rs.refine_selection(
             _stage_args(refine_face_route="owners", refine_iterations=10, refine_two_phase=False),
@@ -672,16 +688,26 @@ def test_w28a_two_phase_toggles_and_short_budget_guard(monkeypatch):
         assert out_flag.receipt["two_phase"] is False
         assert rf._STATE["last_two_phase"]["used"] is False
 
-        # Case B: max_iters < 8 skips 2-phase even when FACE_TWO_PHASE=True
+        # Case B: max_iters < 8 skips 2-phase even when refine_two_phase=True
         out_short = rs.refine_selection(
-            _stage_args(refine_face_route="owners", refine_iterations=4),
+            _stage_args(refine_face_route="owners", refine_iterations=4, refine_two_phase=True),
             wfn, sym, rows0, wfn.fft_grid, group=group, windows=windows,
             deck=deck, mesh=mesh, log=SimpleNamespace(info=lambda _m: None), accept_cap=True, context=ctx,
         )
         assert out_short.receipt["two_phase"] is False
         assert rf._STATE["last_two_phase"]["used"] is False
 
-        # Case C: FACE_TWO_PHASE=False disables 2-phase globally
+        # Case C: explicit refine_two_phase=True activates 2-phase on n_q = 5 with ridge_a = 1e-9
+        out_on = rs.refine_selection(
+            _stage_args(refine_face_route="owners", refine_iterations=10, refine_two_phase=True),
+            wfn, sym, rows0, wfn.fft_grid, group=group, windows=windows,
+            deck=deck, mesh=mesh, log=SimpleNamespace(info=lambda _m: None), accept_cap=True, context=ctx,
+        )
+        assert out_on.receipt["two_phase"] is True
+        assert rf._STATE["last_two_phase"]["used"] is True
+        assert rf._STATE["last_two_phase"]["ridge_a"] == pytest.approx(1e-9)
+
+        # Case D: FACE_TWO_PHASE=False disables automatic 2-phase globally
         monkeypatch.setattr(rf, "FACE_TWO_PHASE", False)
         out_off = rs.refine_selection(
             _stage_args(refine_face_route="owners", refine_iterations=10),

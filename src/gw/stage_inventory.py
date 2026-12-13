@@ -441,7 +441,8 @@ def sigma_subtile_2d_route(
 
     sel = select_subtile_2d_grid(
         mu_loc, nu_loc, need_bytes_fn=_need_sig_sub,
-        room_bytes=room_before_poles, safety=0.92, max_slabs=32,
+        room_bytes=room_before_poles, safety=0.90, max_slabs=32,
+        headroom_target_bytes=max(0.0, 0.84 * float(budget) - float(base_no_poles)),
     )
     if sel is None:
         return None

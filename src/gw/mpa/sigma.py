@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import gc
 import math
@@ -3045,35 +3046,8 @@ class _SpilledPole4DSubtileSource:
         n_pk = int(mu_basis.n_packed)
 
         if getattr(host_pole_source, "disk_backed", False):
-            nq = int(host_pole_source.n_q)
-
-            def _pack_1q_disk(field_name: str, desc, *, is_omega: bool):
-                if desc is None:
-                    return None, None
-                dt = np.dtype(desc.dtype)
-                should_pack = (not is_omega) or (
-                    len(desc.shape) >= 3 and tuple(int(v) for v in desc.shape[-2:]) == (mu_can, mu_can)
-                )
-                out_shape = (nq, n_pk, n_pk) if should_pack else (nq, int(desc.shape[-2]), int(desc.shape[-1]))
-                out_spill = allocate_q_host_spill(out_shape, dt, sh_3d)
-                for q in range(nq):
-                    sl = host_pole_source.read_1q(q, field=field_name, p_idx=0)
-                    packed_q = None
-                    try:
-                        packed_q = mu_basis.pack_operator(sl, consume=True) if should_pack else sl
-                        write_q_host_slice(out_spill, q, packed_q, delete=True)
-                    finally:
-                        for _a in (packed_q, sl):
-                            if isinstance(_a, jax.Array) and not _a.is_deleted():
-                                _a.delete()
-                return (sh_4d, [out_spill]), None
-
-            inst._om_spills, inst._om_passthrough = _pack_1q_disk("Omega", host_pole_source.Omega, is_omega=True)
-            inst._b_spills, inst._b_passthrough = _pack_1q_disk("B", host_pole_source.B, is_omega=False)
-            inst._d_spills, inst._d_passthrough = _pack_1q_disk("B_odd", host_pole_source.B_odd, is_omega=False)
-            if consume:
-                host_pole_source.release()
-            return inst
+            # P1-1: never materialize full host QHostSpills or drop poles p >= 1 on DiskPoleSource!
+            return host_pole_source.pack_to_disk(mu_basis, consume=bool(consume))
 
         def _pack_1q_spill(spill, *, is_omega: bool):
             if spill is None:
@@ -3574,7 +3548,7 @@ def choose_sigma_pole_slabs(
                 local_cols,
                 need_bytes_fn=_need_est,
                 room_bytes=room_before_poles,
-                safety=0.92,
+                safety=0.90,
                 max_slabs=32,
                 max_row_slabs=len(row_cuts) + 1,
                 max_col_slabs=len(col_cuts) + 1,
@@ -3593,6 +3567,7 @@ def choose_sigma_pole_slabs(
                     col_cuts=col_cuts,
                 ),
                 verify_need_fn=_verify_act,
+                headroom_target_bytes=max(0.0, 0.84 * float(budget) - float(F_bytes)),
             )
             if chosen is not None:
                 return chosen
@@ -3759,7 +3734,11 @@ def _integrate_sigma_batches(
                         _seen_f.add(id(_a))
                         _F_bytes_tot += float(int(_a.size) * int(_a.dtype.itemsize))
                 _F_bytes = _F_bytes_tot / float(_ranks)
-                _needs_pack = (not already_packed and getattr(meta, "mu_basis", None) is not None)
+                _needs_pack = (
+                    not already_packed
+                    and getattr(meta, "mu_basis", None) is not None
+                    and not getattr(meta.mu_basis, "is_identity", False)
+                )
                 slab_plan = choose_sigma_pole_slabs(
                     mesh_xy=mesh_xy,
                     kgrid=kgrid,
@@ -3772,7 +3751,10 @@ def _integrate_sigma_batches(
                     has_odd=bool((_pm or {}).get("has_odd", False)),
                     omega_is_complex=bool((_pm or {}).get("omega_is_complex", False)),
                     F_bytes=_F_bytes,
-                    poles_on_host=bool(host_pole_source is not None and not _needs_pack),
+                    poles_on_host=bool(
+                        host_pole_source is not None
+                        and (getattr(host_pole_source, "disk_backed", False) or not _needs_pack)
+                    ),
                     poles_can_spill=bool(host_pole_source is not None or consume_poles or owns_batches),
                     _force_pole_slabs=_force_pole_slabs,
                     _force_subtile_2d=_force_subtile_2d,
@@ -4018,7 +4000,8 @@ def _integrate_sigma_batches(
 
                         chosen_layout, prepared, tau_kernel = prepare_green_operands(
                             subtile_faces, mesh_xy, build, label="Sigma",
-                            receipt_stage=None if synthesis else "sigma.tau_sweep")
+                            receipt_stage=None if synthesis else "sigma.tau_sweep",
+                            materialize_left_face=bool(synthesis))
                         psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn = prepared
                         if synthesis:
                             tau_kernel._right = (psi_coh_yr, psi_proj_yn)
@@ -4275,134 +4258,158 @@ def _integrate_sigma_batches(
 
     _counter_box = [counter]
     if host_pole_source is not None and not synthesis:
-        needs_pack = (not already_packed and getattr(meta, "mu_basis", None) is not None)
+        needs_pack = (
+            not already_packed
+            and getattr(meta, "mu_basis", None) is not None
+            and not getattr(meta.mu_basis, "is_identity", False)
+        )
+        _packed_disk_src = None
+        if getattr(host_pole_source, "disk_backed", False) and needs_pack:
+            # P1-1: stream-pack ALL poles p in range(n_poles) 1-q at a time into a fresh
+            # packed DiskPoleSource (O(1) Host RAM, 1-q GPU RAM, clean unlink on exit).
+            with timing.section("tau.pole_disk_pack"):
+                _packed_disk_src = host_pole_source.pack_to_disk(
+                    meta.mu_basis, consume=bool(consume_poles),
+                )
+            host_pole_source = _packed_disk_src
+            needs_pack = False
+            consume_poles = True
         _hps_batches = (
             [(lo_p, min(int(pole_batch_size), int(n_poles) - lo_p))
              for lo_p in range(0, int(n_poles), int(pole_batch_size))]
             if getattr(host_pole_source, "disk_backed", False) and int(n_poles) > 1
             else [(0, int(n_poles))]
         )
-        if slab_plan is not None and is_subtile_2d_axis and not needs_pack:
-            for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
-                _is_last_b = (_b_i == len(_hps_batches) - 1)
-                _run_subtile_2d_axis_batch(
-                    _lo_p, _w_p, pole_source=host_pole_source,
-                    consume_last=bool(consume_poles and _is_last_b))
-            if consume_poles:
-                host_pole_source.release()
-        elif slab_plan is not None and not needs_pack:
-            # Direct K-slab streaming from QHostSpill / DiskPoleSource: full pole_store NEVER materializes on GPU!
-            for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
-                _is_last_b = (_b_i == len(_hps_batches) - 1)
-                _prepped_wins = _prepare_batch_window_meta(
-                    plan, tuple(range(_lo_p, _lo_p + _w_p)), k_unfold_plan, small)
-                if not _prepped_wins:
-                    continue
-                _all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
-                _started_amort = [acc.begin_slab_accumulation() for acc in _all_accs]
-                try:
-                    for slab_idx in range(slab_plan.n_slabs):
-                        _consume_last = bool(consume_poles and _is_last_b and slab_idx == slab_plan.n_slabs - 1)
-                        with timing.section("tau.pole_slab_h2d"):
-                            if getattr(host_pole_source, "disk_backed", False):
-                                Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
-                                    slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
-                                    include_odd=True, consume=_consume_last,
-                                    pole_slice=slice(_lo_p, _lo_p + _w_p))
-                            else:
-                                Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
-                                    slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
-                                    include_odd=True, consume=_consume_last)
-                            slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+        try:
+            _disk_ctx = (
+                _packed_disk_src if _packed_disk_src is not None
+                else contextlib.nullcontext()
+            )
+            with _disk_ctx:
+                if slab_plan is not None and is_subtile_2d_axis and not needs_pack:
+                    for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
+                        _is_last_b = (_b_i == len(_hps_batches) - 1)
+                        _run_subtile_2d_axis_batch(
+                            _lo_p, _w_p, pole_source=host_pole_source,
+                            consume_last=bool(consume_poles and _is_last_b))
+                    if consume_poles:
+                        host_pole_source.release()
+                elif slab_plan is not None and not needs_pack:
+                    # Direct K-slab streaming from QHostSpill / DiskPoleSource: full pole_store NEVER materializes on GPU!
+                    for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
+                        _is_last_b = (_b_i == len(_hps_batches) - 1)
+                        _prepped_wins = _prepare_batch_window_meta(
+                            plan, tuple(range(_lo_p, _lo_p + _w_p)), k_unfold_plan, small)
+                        if not _prepped_wins:
+                            continue
+                        _all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
+                        _started_amort = [acc.begin_slab_accumulation() for acc in _all_accs]
                         try:
-                            _run_batch_windows(
-                                _lo_p, _w_p, Omega_s, B_s, B_odd_s,
-                                slab_win_dev=slab_win_dev, slab_idx=slab_idx,
-                                prepped_windows=_prepped_wins)
-                        finally:
-                            for _arr in (Omega_s, B_s, B_odd_s):
-                                if isinstance(_arr, jax.Array) and not _arr.is_deleted():
-                                    _arr.delete()
-                        del Omega_s, B_s, B_odd_s, slab_win_dev
-                        gc.collect()
-                except BaseException:
-                    for acc, started in zip(_all_accs, _started_amort):
-                        if started:
-                            acc.abort_slab_accumulation()
-                    raise
-                for acc, started in zip(_all_accs, _started_amort):
-                    if started:
-                        acc.finish_slab_accumulation()
-            if consume_poles:
-                host_pole_source.release()
-        elif slab_plan is not None and needs_pack:
-            # SF-A: pack 1-q at a time into PJRT-safe QHostSpills so full (Q, mu, mu)
-            # never spikes unpriced on GPU during packing.
-            with timing.section("tau.pole_slab_spill"):
-                spilled_src = _SpilledPole4DSubtileSource.from_host_pole_source_packed(
-                    host_pole_source, meta.mu_basis, mesh_xy, consume=bool(consume_poles))
-            try:
-                if is_subtile_2d_axis:
-                    _run_subtile_2d_axis_batch(
-                        0, 1, pole_source=spilled_src, consume_last=True)
-                else:
-                    _prepped_wins = _prepare_batch_window_meta(plan, (0,), k_unfold_plan, small)
-                    _all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
-                    _started_amort = [acc.begin_slab_accumulation() for acc in _all_accs]
-                    try:
-                        for slab_idx in range(slab_plan.n_slabs):
-                            _is_last = bool(slab_idx == slab_plan.n_slabs - 1)
-                            with timing.section("tau.pole_slab_h2d"):
-                                Omega_s, B_s, B_odd_s = spilled_src.read_subtile_2d(
-                                    slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
-                                    0, slab_plan.S_cols, include_odd=True, consume=_is_last)
-                                slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
-                            try:
-                                _run_batch_windows(
-                                    0, 1, Omega_s, B_s, B_odd_s,
-                                    slab_win_dev=slab_win_dev, slab_idx=slab_idx,
-                                    prepped_windows=_prepped_wins)
-                            finally:
-                                for _arr, _pt in (
-                                    (Omega_s, spilled_src._om_passthrough),
-                                    (B_s, spilled_src._b_passthrough),
-                                    (B_odd_s, spilled_src._d_passthrough),
-                                ):
-                                    if isinstance(_arr, jax.Array) and _arr is not _pt and not _arr.is_deleted():
-                                        _arr.delete()
-                            del Omega_s, B_s, B_odd_s, slab_win_dev
-                            gc.collect()
-                    except BaseException:
+                            for slab_idx in range(slab_plan.n_slabs):
+                                _consume_last = bool(consume_poles and _is_last_b and slab_idx == slab_plan.n_slabs - 1)
+                                with timing.section("tau.pole_slab_h2d"):
+                                    if getattr(host_pole_source, "disk_backed", False):
+                                        Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
+                                            slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
+                                            include_odd=True, consume=_consume_last,
+                                            pole_slice=slice(_lo_p, _lo_p + _w_p))
+                                    else:
+                                        Omega_s, B_s, B_odd_s = host_pole_source.read_row_slab(
+                                            slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
+                                            include_odd=True, consume=_consume_last)
+                                    slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+                                try:
+                                    _run_batch_windows(
+                                        _lo_p, _w_p, Omega_s, B_s, B_odd_s,
+                                        slab_win_dev=slab_win_dev, slab_idx=slab_idx,
+                                        prepped_windows=_prepped_wins)
+                                finally:
+                                    for _arr in (Omega_s, B_s, B_odd_s):
+                                        if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                            _arr.delete()
+                                del Omega_s, B_s, B_odd_s, slab_win_dev
+                                gc.collect()
+                        except BaseException:
+                            for acc, started in zip(_all_accs, _started_amort):
+                                if started:
+                                    acc.abort_slab_accumulation()
+                            raise
                         for acc, started in zip(_all_accs, _started_amort):
                             if started:
-                                acc.abort_slab_accumulation()
-                        raise
-                    for acc, started in zip(_all_accs, _started_amort):
-                        if started:
-                            acc.finish_slab_accumulation()
-            finally:
-                spilled_src.release()
-                if consume_poles:
-                    host_pole_source.release()
-            del spilled_src
-            gc.collect()
-        else:
-            for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
-                _is_last_b = (_b_i == len(_hps_batches) - 1)
-                Omega_full, B_full, B_odd_full = host_pole_source.read(
-                    slice(_lo_p, _lo_p + _w_p), unfold=False, return_sharded=True, to_unit="Ry",
-                    include_odd=True, consume=bool(consume_poles and _is_last_b))
-                if needs_pack:
-                    Omega_full, B_full, B_odd_full = _pack_pole_fields(
-                        meta.mu_basis, Omega_full, B_full, B_odd_full, consume=True)
-                try:
-                    _run_batch_windows(_lo_p, _w_p, Omega_full, B_full, B_odd_full)
-                finally:
-                    for _arr in (Omega_full, B_full, B_odd_full):
-                        if isinstance(_arr, jax.Array) and not _arr.is_deleted():
-                            _arr.delete()
-                del Omega_full, B_full, B_odd_full
-                gc.collect()
+                                acc.finish_slab_accumulation()
+                    if consume_poles:
+                        host_pole_source.release()
+                elif slab_plan is not None and needs_pack:
+                    # SF-A: pack 1-q at a time into PJRT-safe QHostSpills so full (Q, mu, mu)
+                    # never spikes unpriced on GPU during packing.
+                    with timing.section("tau.pole_slab_spill"):
+                        spilled_src = _SpilledPole4DSubtileSource.from_host_pole_source_packed(
+                            host_pole_source, meta.mu_basis, mesh_xy, consume=bool(consume_poles))
+                    try:
+                        if is_subtile_2d_axis:
+                            _run_subtile_2d_axis_batch(
+                                0, 1, pole_source=spilled_src, consume_last=True)
+                        else:
+                            _prepped_wins = _prepare_batch_window_meta(plan, (0,), k_unfold_plan, small)
+                            _all_accs = list(accumulators.values()) if accumulators is not None else [accumulator]
+                            _started_amort = [acc.begin_slab_accumulation() for acc in _all_accs]
+                            try:
+                                for slab_idx in range(slab_plan.n_slabs):
+                                    _is_last = bool(slab_idx == slab_plan.n_slabs - 1)
+                                    with timing.section("tau.pole_slab_h2d"):
+                                        Omega_s, B_s, B_odd_s = spilled_src.read_subtile_2d(
+                                            slab_plan.slab_starts[slab_idx], slab_plan.S_rows,
+                                            0, slab_plan.S_cols, include_odd=True, consume=_is_last)
+                                        slab_win_dev = device_put_process_local(slab_plan.slab_windows[slab_idx], small)
+                                    try:
+                                        _run_batch_windows(
+                                            0, 1, Omega_s, B_s, B_odd_s,
+                                            slab_win_dev=slab_win_dev, slab_idx=slab_idx,
+                                            prepped_windows=_prepped_wins)
+                                    finally:
+                                        for _arr, _pt in (
+                                            (Omega_s, spilled_src._om_passthrough),
+                                            (B_s, spilled_src._b_passthrough),
+                                            (B_odd_s, spilled_src._d_passthrough),
+                                        ):
+                                            if isinstance(_arr, jax.Array) and _arr is not _pt and not _arr.is_deleted():
+                                                _arr.delete()
+                                    del Omega_s, B_s, B_odd_s, slab_win_dev
+                                    gc.collect()
+                            except BaseException:
+                                for acc, started in zip(_all_accs, _started_amort):
+                                    if started:
+                                        acc.abort_slab_accumulation()
+                                raise
+                            for acc, started in zip(_all_accs, _started_amort):
+                                if started:
+                                    acc.finish_slab_accumulation()
+                    finally:
+                        spilled_src.release()
+                        if consume_poles:
+                            host_pole_source.release()
+                    del spilled_src
+                    gc.collect()
+                else:
+                    for _b_i, (_lo_p, _w_p) in enumerate(_hps_batches):
+                        _is_last_b = (_b_i == len(_hps_batches) - 1)
+                        Omega_full, B_full, B_odd_full = host_pole_source.read(
+                            slice(_lo_p, _lo_p + _w_p), unfold=False, return_sharded=True, to_unit="Ry",
+                            include_odd=True, consume=bool(consume_poles and _is_last_b))
+                        if needs_pack:
+                            Omega_full, B_full, B_odd_full = _pack_pole_fields(
+                                meta.mu_basis, Omega_full, B_full, B_odd_full, consume=True)
+                        try:
+                            _run_batch_windows(_lo_p, _w_p, Omega_full, B_full, B_odd_full)
+                        finally:
+                            for _arr in (Omega_full, B_full, B_odd_full):
+                                if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                    _arr.delete()
+                        del Omega_full, B_full, B_odd_full
+                        gc.collect()
+        finally:
+            if _packed_disk_src is not None:
+                _packed_disk_src.release()
     else:
         for lo, Omega, B, B_odd in batches:
             if not synthesis and not already_packed and getattr(meta, 'mu_basis', None) is not None:
@@ -6200,7 +6207,10 @@ def compute_sigma_c_mpa_omega_grid(
                         and _pre_subtile_faces is not None and plan):
                     def _on_planned_window0(abs_syn):
                         from gw.subtile_stream import (
-                            _compiled_green_placement, _with_borrowed_green_faces)
+                            _compiled_green_placement,
+                            _with_borrowed_green_faces,
+                            is_psi_nmu_sharding,
+                        )
                         from gw.ppm_accumulators import _device_window_runner
                         from lxkit import device_vendor, memory
                         from runtime.aot_memory import agreed_chunk, compiled_new_bytes
@@ -6216,8 +6226,14 @@ def compute_sigma_c_mpa_omega_grid(
                         placement = _compiled_green_placement(mesh_xy, "axis", _pre_subtile_faces)
                         sum_layout = ("axis" if -agreed_chunk(-compiled_new_bytes(placement))
                                       <= memory.room(bucketed=False) else "face")
+                        _mat_left = bool(
+                            sum_layout == "face" and is_psi_nmu_sharding(_pre_subtile_faces[0])
+                        )
                         if sum_layout != "axis":
-                            placement = _compiled_green_placement(mesh_xy, sum_layout, _pre_subtile_faces)
+                            placement = _compiled_green_placement(
+                                mesh_xy, sum_layout, _pre_subtile_faces,
+                                materialize_left_face=_mat_left,
+                            )
                         out_formats = getattr(placement, "output_formats", None)
                         placed_abs = (
                             jax.tree.map(lambda a, f: jax.ShapeDtypeStruct(a.shape, a.dtype, sharding=f),
@@ -6230,7 +6246,9 @@ def compute_sigma_c_mpa_omega_grid(
                             lambda a: jax.ShapeDtypeStruct(
                                 a.shape, a.dtype, sharding=getattr(a, "format", a.sharding)),
                             _pre_subtile_faces)
-                        prepared_abs = _with_borrowed_green_faces(sum_layout, source_abs, placed_abs)
+                        prepared_abs = _with_borrowed_green_faces(
+                            sum_layout, source_abs, placed_abs, materialized_left=_mat_left,
+                        )
 
                         S = jax.ShapeDtypeStruct
                         out_sh, rep_sh = spec.output_sharding, spec.rep_sharding

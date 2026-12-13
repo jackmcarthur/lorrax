@@ -89,8 +89,8 @@ FACE_L_HOST_FP32: bool = True  # store host-cached L_q in c64/f32 (upcast to c12
 FACE_REAL_TRIM_Q: bool = True  # exact float64 dpotrf/dpotrs for real-symmetric TRIM q (2q in Z^3) under TRS
 FACE_GRAM_ALL_Q: bool = True   # subtile-outer single-pass all-q TRS Gram via QHostSpill
 FACE_U_GRID_STREAM: bool | None = None  # None: budget-gated 1-slot u_grid QHostSpill; True/False forces on/off
-FACE_TWO_PHASE: bool = True    # deterministic 2-phase continuation ([Gamma, diag-edge]@1e-5 -> all-q@1e-9)
-FACE_PHASE_A_RIDGE: float = 1e-5  # Phase A regularization for 2-phase continuation
+FACE_TWO_PHASE: bool = True    # deterministic 2-phase continuation ([Gamma, diag-edge]@1e-9 -> all-q@1e-9) for dense q (n_q >= 8)
+FACE_PHASE_A_RIDGE: float = 1e-9  # Phase A regularization for 2-phase continuation (matches exact ridge_rel)
 
 
 def _release_L_host_entry(entry) -> None:
@@ -5024,16 +5024,24 @@ def refine_face_two_phase(
     phase_a_stop: tuple[int, float] | None = None,
     on_eval=None,
 ):
-    """Run face descent with deterministic 2-phase continuation when ``n_q >= 3`` and ``max_iters >= 8``.
+    """Run face descent with deterministic 2-phase continuation.
 
-    Phase A optimizes on ``[Gamma, diag-edge]`` weighted ``[w_0, sum(w_{q>0})]`` at ``ridge = 1e-5``, then
-    resets L-BFGS-B cleanly and polishes on all IBZ ``q`` at exact ``problem.ridge_rel`` (``1e-9``), reusing
-    the already-built ``u_grid`` orbital source across both phases.
+    When ``two_phase is None`` (automatic), activates only on dense grids (``FACE_TWO_PHASE`` and ``n_q >= 8``
+    and ``max_iters >= 8``), leaving smaller grids (e.g. ``3x3x1`` ``5-q``) on exact single-phase descent.
+    Explicit ``two_phase=True`` enables 2-phase whenever ``n_q >= 3`` and ``max_iters >= 8``; explicit
+    ``two_phase=False`` disables it.
+
+    Phase A optimizes on ``[Gamma, diag-edge]`` weighted ``[w_0, sum(w_{q>0})]`` at ``FACE_PHASE_A_RIDGE``
+    (``1e-9``), then resets L-BFGS-B cleanly and polishes on all IBZ ``q`` at exact ``problem.ridge_rel``,
+    reusing the already-built ``u_grid`` orbital source across both phases.
     """
     from . import refine_descent as _descent
 
     n_q = int(np.shape(problem.kq)[0])
-    use_2p = (FACE_TWO_PHASE if two_phase is None else bool(two_phase)) and n_q >= 3 and int(max_iters) >= 8
+    if two_phase is None:
+        use_2p = bool(FACE_TWO_PHASE) and n_q >= 8 and int(max_iters) >= 8
+    else:
+        use_2p = bool(two_phase) and n_q >= 3 and int(max_iters) >= 8
     eval_counts = {"a": 0, "b": 0}
     descend = _descent.refine_points_scipy if str(method).lower() == "scipy" else _descent.refine_points
 
