@@ -590,6 +590,7 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
             coulomb_policy = _read_coulomb_policy_from_open_h5(f)
             centroid_hashes, charge_rep = (
                 _read_centroid_and_charge_stamps_from_open_h5(f))
+            bare_lr_meta = _read_bare_lr_meta_from_open_h5(f)
             return {
                 "format_version": fmt,
                 "parent_k_rows": p_k_rows,
@@ -603,6 +604,7 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                 "coulomb_policy": coulomb_policy,
                 "centroid_hashes": centroid_hashes,
                 "charge_representation": charge_rep,
+                "bare_lr_meta": bare_lr_meta,
             }
 
     meta = rank0_read_payload(
@@ -619,6 +621,7 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
     coulomb_policy = meta["coulomb_policy"]
     centroid_hashes = meta["centroid_hashes"]
     charge_representation = meta["charge_representation"]
+    bare_lr_meta = meta["bare_lr_meta"]
 
     divisor = mesh_divisor(mesh_xy)
     n_rmu_disk = int(shapes["V_qmunu"][-1])
@@ -866,6 +869,10 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                         mesh_xy, psi_mun_spec)(psi_nmu_parent_T)
         G0_mu_nu = io.read_small("G0_mu_nu") if has_G0 else None
         enk_full = io.read_small("enk_full") if has_enk else None
+        bare_lr_channels = (
+            _read_bare_lr_on_slab_io(io, bare_lr_meta, mesh_xy)
+            if bare_lr_meta is not None else None
+        )
 
     from common.collectives import is_host_spill as _is_host_spill
     _ready_leaves = [
@@ -932,6 +939,7 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
         coulomb_policy=coulomb_policy,
         centroid_hashes=centroid_hashes,
         charge_representation=charge_representation,
+        bare_lr_channels=bare_lr_channels,
     )
 
 
@@ -1030,7 +1038,8 @@ class _AsyncRestartWriteSession:
     """
 
     def __init__(self, *, filename: str, io, qirr, n_rmu_logical: int,
-                 v_touched: bool, w0_touched: bool, w0_ready: bool) -> None:
+                 v_touched: bool, w0_touched: bool, w0_ready: bool,
+                 owned_device_arrays: tuple = ()) -> None:
         self.filename = str(filename)
         self._io = io
         self._qirr = qirr
@@ -1038,6 +1047,7 @@ class _AsyncRestartWriteSession:
         self._v_touched = bool(v_touched)
         self._w0_touched = bool(w0_touched)
         self._w0_ready = bool(w0_ready)
+        self._owned_device_arrays = tuple(owned_device_arrays)
         self._closed = False
 
     def __enter__(self) -> "_AsyncRestartWriteSession":
@@ -1055,8 +1065,15 @@ class _AsyncRestartWriteSession:
         self._io = None
         if error is not None and io is not None:
             io._backend._context_error = error
-        if io is not None:
-            io.close()
+        try:
+            if io is not None:
+                io.close()
+        finally:
+            owned = self._owned_device_arrays
+            self._owned_device_arrays = ()
+            for _arr in owned:
+                if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                    _arr.delete()
         if error is not None:
             return
         if (self._qirr is not None and self._qirr.store_wedge
@@ -1104,6 +1121,7 @@ def open_restart_bundle_v3_session(
     zeta_fit_windows=None,
     bispinor_v_receipt: str | None = None,
     file_attrs: dict | None = None,
+    bare_lr_channels: dict | None = None,
 ) -> _AsyncRestartWriteSession:
     """Open ONE async schema-v3 ``SlabIO`` session for a restart bundle (``mode='w'`` or ``'a'``)."""
     import time as _time
@@ -1258,7 +1276,51 @@ def open_restart_bundle_v3_session(
         w0_attrs["W0_ready"] = False
         w0_placeholder_spec = (v_shape, v_dtype, w0_attrs)
 
+    bare_lr_plan = None
+    if bare_lr_channels is not None:
+        from .tagged_arrays import BARE_LR_CHANNELS_GROUP
+
+        f_src = bare_lr_channels.get("F_spill")
+        if f_src is None:
+            f_src = bare_lr_channels.get("F")
+        if f_src is not None:
+            lr_n_rmu = int(bare_lr_channels["n_rmu"])
+            lr_sys_dim = int(bare_lr_channels["sys_dim"])
+            lr_n_z = int(bare_lr_channels["n_z"])
+            lr_vol = float(bare_lr_channels["cell_volume"])
+            lr_q_frac = np.ascontiguousarray(bare_lr_channels["q_frac"], dtype=np.float64)
+            lr_bvec = np.ascontiguousarray(bare_lr_channels["bvec"], dtype=np.float64)
+            lr_gvec = np.ascontiguousarray(bare_lr_channels["gvec"], dtype=np.int32)
+            f_shape = tuple(int(s) for s in f_src.shape)
+            if len(f_shape) != 3:
+                raise ValueError(
+                    f"open_restart_bundle_v3_session: bare_lr_channels F has shape "
+                    f"{f_shape}; expected 3D (n_q, n_L, mu_carrier)."
+                )
+            nq_lr, nl_lr, mu_car_lr = f_shape
+            if lr_n_rmu != int(n_rmu_logical) or mu_car_lr < int(n_rmu_logical):
+                raise ValueError(
+                    f"open_restart_bundle_v3_session: bare_lr_channels n_rmu={lr_n_rmu} "
+                    f"(carrier {mu_car_lr}) disagrees with n_rmu_logical={int(n_rmu_logical)}."
+                )
+            if lr_sys_dim not in (2, 3):
+                raise ValueError(
+                    f"open_restart_bundle_v3_session: bare_lr_channels sys_dim={lr_sys_dim}; "
+                    "expected 2 or 3."
+                )
+            if (lr_q_frac.shape != (nq_lr, 3) or lr_gvec.shape != (nq_lr, nl_lr, 3)
+                    or lr_bvec.shape != (3, 3)):
+                raise ValueError(
+                    "open_restart_bundle_v3_session: bare_lr_channels metadata shapes "
+                    f"disagree with F shape {f_shape}."
+                )
+            bare_lr_plan = (
+                BARE_LR_CHANNELS_GROUP, f_src, (nq_lr, nl_lr, int(n_rmu_logical)),
+                lr_q_frac, lr_bvec, lr_gvec, lr_sys_dim, lr_n_z, lr_vol,
+            )
+
     io = SlabIO(filename, mode=mode, mesh=mesh)
+    owned_device_arrays: list = []
     try:
         if parent_k_rows is not None:
             io.write_attr("psi_parent_k_rows",
@@ -1332,6 +1394,23 @@ def open_restart_bundle_v3_session(
                     f"  [restart_write] W0_qmunu placeholder ALLOCATED "
                     f"{tuple(int(v) for v in v_shape)} {_nb / 1e9:.2f} GB "
                     f"in {_time.time() - _t0:.1f} s (no data written)")
+        if bare_lr_plan is not None:
+            (lr_grp, _, lr_disk_shape, lr_q_frac, lr_bvec, lr_gvec,
+             lr_sys_dim, lr_n_z, lr_vol) = bare_lr_plan
+            io.write_attr(f"{lr_grp}/q_frac", lr_q_frac)
+            io.write_attr(f"{lr_grp}/bvec", lr_bvec)
+            io.write_attr(f"{lr_grp}/gvec", lr_gvec)
+            io.stamp_dataset_attrs(lr_grp, {
+                "sys_dim": int(lr_sys_dim),
+                "n_z": int(lr_n_z),
+                "cell_volume": float(lr_vol),
+                "n_rmu_logical": int(n_rmu_logical),
+                "convention": (
+                    "F_a(mu) = zeta_q(mu, G_a)/sqrt(Omega) (gw.lr_channels bare rows)"
+                ),
+            })
+            io.create_dataset(
+                f"{lr_grp}/F", shape=lr_disk_shape, dtype=np.complex128)
 
         # Phase 2: enqueue EVERY slab write back-to-back onto SlabIO's async
         # writer lane without closing yet.  Host-staged QHostSpill tensors stream
@@ -1407,9 +1486,29 @@ def open_restart_bundle_v3_session(
             else:
                 io.write_slab(name, arr)
             _log_restart_write(name, shape, arr_dtype, _time.time() - _t0)
+        if bare_lr_plan is not None:
+            from common.collectives import (
+                _is_cpu_array as _is_cpu_arr,
+                restore_from_host as _restore_from_host,
+            )
+            lr_grp, f_src, lr_disk_shape, *_ = bare_lr_plan
+            _t0 = _time.time()
+            if _is_host_spill(f_src):
+                f_dev = _restore_from_host(f_src, consume=False)
+                if isinstance(f_dev, jax.Array) and not _is_cpu_arr(f_dev):
+                    owned_device_arrays.append(f_dev)
+            else:
+                f_dev = f_src
+            io.write_slab(f"{lr_grp}/F", f_dev)
+            _log_restart_write(
+                f"{lr_grp}/F", lr_disk_shape, np.dtype(np.complex128),
+                _time.time() - _t0)
     except BaseException as exc:
         io._backend._context_error = exc
         io.close()
+        for _arr in owned_device_arrays:
+            if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                _arr.delete()
         raise
 
     return _AsyncRestartWriteSession(
@@ -1420,6 +1519,7 @@ def open_restart_bundle_v3_session(
         v_touched=V_qmunu is not None,
         w0_touched=(W0_qmunu is not None or init_W0),
         w0_ready=W0_qmunu is not None,
+        owned_device_arrays=tuple(owned_device_arrays),
     )
 
 
@@ -2313,6 +2413,89 @@ def read_lr_channels(filename, *, mesh):
             shape=shape[:-1]+(padded_mu_extent(shape[-1], mesh),), dtype=dtype,
             partition_spec=P(None, None, ("x", "y")))
     return out
+
+
+def _read_bare_lr_meta_from_open_h5(f) -> dict | None:
+    """Read ``W0_lr_bare`` metadata from an already-open HDF5 handle, or ``None``."""
+    from .tagged_arrays import BARE_LR_CHANNELS_GROUP
+
+    if BARE_LR_CHANNELS_GROUP not in f:
+        return None
+    g = f[BARE_LR_CHANNELS_GROUP]
+    if ("F" not in g or "q_frac" not in g or "bvec" not in g or "gvec" not in g
+            or "sys_dim" not in g.attrs or "n_z" not in g.attrs
+            or "cell_volume" not in g.attrs):
+        return None
+    f_shape = tuple(int(s) for s in g["F"].shape)
+    if len(f_shape) != 3:
+        return None
+    n_rmu = int(g.attrs.get("n_rmu_logical", f_shape[-1]))
+    if n_rmu != f_shape[-1]:
+        return None
+    return {
+        "q_frac": np.ascontiguousarray(g["q_frac"][()], dtype=np.float64),
+        "bvec": np.ascontiguousarray(g["bvec"][()], dtype=np.float64),
+        "gvec": np.ascontiguousarray(g["gvec"][()], dtype=np.int32),
+        "sys_dim": int(g.attrs["sys_dim"]),
+        "n_z": int(g.attrs["n_z"]),
+        "cell_volume": float(g.attrs["cell_volume"]),
+        "n_rmu": n_rmu,
+        "F_shape": f_shape,
+        "F_dtype": np.dtype(g["F"].dtype),
+    }
+
+
+def _read_bare_lr_on_slab_io(io, bare_meta: dict, mesh_xy) -> dict:
+    """Read ``W0_lr_bare/F`` from an open ``SlabIO`` handle and spill immediately to host."""
+    from common.collectives import spill_to_host
+    from runtime.padding import padded_mu_extent
+    from .tagged_arrays import BARE_LR_CHANNELS_GROUP
+
+    f_shape = tuple(int(s) for s in bare_meta["F_shape"])
+    n_rmu = int(bare_meta["n_rmu"])
+    carrier = int(padded_mu_extent(n_rmu, mesh_xy))
+    F_dev = io.read_slab(
+        f"{BARE_LR_CHANNELS_GROUP}/F",
+        shape=(f_shape[0], f_shape[1], carrier),
+        dtype=bare_meta["F_dtype"],
+        mesh=mesh_xy,
+        partition_spec=P(None, None, ("x", "y")),
+    )
+    jax.block_until_ready(F_dev)
+    return {
+        "F_spill": spill_to_host(F_dev),
+        "q_frac": bare_meta["q_frac"],
+        "bvec": bare_meta["bvec"],
+        "cell_volume": float(bare_meta["cell_volume"]),
+        "sys_dim": int(bare_meta["sys_dim"]),
+        "n_z": int(bare_meta["n_z"]),
+        "gvec": bare_meta["gvec"],
+        "n_rmu": n_rmu,
+        "mesh_shape": (int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])),
+        "device_ids": tuple(int(d.id) for d in np.asarray(mesh_xy.devices).flat),
+    }
+
+
+def read_bare_lr_channels(filename, *, mesh):
+    """Bare long-range channel rows (group ``W0_lr_bare``) spilled to host, or ``None``.
+
+    Rank-0 existence check runs inside ``rank0_read_payload`` so every rank
+    takes the exact same collective branch even if ``filename`` is absent.
+    """
+    def _read_meta():
+        if not os.path.isfile(filename):
+            return None
+        with open_h5_settled(filename, "r") as f:
+            return _read_bare_lr_meta_from_open_h5(f)
+
+    bare_meta = rank0_read_payload(
+        filename, stage="restart.read_bare_lr_channels/meta",
+        read=_read_meta, mesh=mesh)
+    if bare_meta is None:
+        return None
+    from .slab_io import SlabIO
+    with SlabIO(filename, mode="r", mesh=mesh) as io:
+        return _read_bare_lr_on_slab_io(io, bare_meta, mesh)
 
 
 @functools.lru_cache(maxsize=32)

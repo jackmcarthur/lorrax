@@ -502,13 +502,15 @@ def _run_lr_program(name, program, *operands, admit: bool = True):
     return executable(*operands)
 
 
-def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
+def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy,
+          tensors_filename: str | None = None):
     """Read the channel rows and take Fχ, χFᴴ 1-q at a time before the Dyson solve.
 
     Returns the hand-off for :func:`finish`, or ``None`` when this run has no
-    long-range channels (sys_dim not 2/3, no ζ file, an unreduced q list that
-    is not the file's).  χ₀ (n_q, μ, μ) may be either a device ``jax.Array``
-    at ``P(None,'x','y')`` or a :class:`common.collectives.HostSpill` /
+    long-range channels (sys_dim not 2/3, no bare channels or ζ file, an
+    unreduced q list that is not the file's).  χ₀ (n_q, μ, μ) may be either a
+    device ``jax.Array`` at ``P(None,'x','y')`` or a
+    :class:`common.collectives.HostSpill` /
     :class:`common.collectives.QHostSpill` in the packed centroid order.
     """
     import jax
@@ -518,16 +520,43 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
         device_put_process_local_cached, is_host_spill, slice_host_spill,
     )
     from file_io.isdf_header import off_box_lattice
-    from .restart_q_storage import peek_bare_lr_channels
+    from .restart_q_storage import deposit_bare_lr_channels, peek_bare_lr_channels
     from .v_q_g_flat import _resolve_ibz_q_list
 
     sys_dim = int(getattr(meta, "sys_dim", 0) or 0)
     if sys_dim not in (2, 3):
         return None
+    n_rmu_meta = getattr(meta, "n_rmu", None)
     zeta_path = os.path.join(getattr(config, "input_dir", "") or ".", "tmp", "zeta_q.h5")
     bare = peek_bare_lr_channels()
+    if bare is None and (tensors_filename is not None or bool(getattr(config, "restart", False))):
+        cand_restart = tensors_filename
+        if not cand_restart and n_rmu_meta is not None:
+            cand_restart = os.path.join(
+                getattr(config, "input_dir", "") or ".",
+                "tmp",
+                f"isdf_tensors_{int(n_rmu_meta)}.h5",
+            )
+        if cand_restart:
+            from file_io.restart_bundle import read_bare_lr_channels
+            bare = read_bare_lr_channels(cand_restart, mesh=mesh_xy)
+            if bare is not None:
+                deposit_bare_lr_channels(bare)
     has_zeta_file = os.path.isfile(zeta_path)
     if bare is None and not has_zeta_file:
+        if bool(getattr(config, "write_restart_tensors", True)):
+            from common.log import message as _log_msg
+            log.warning(
+                f"W0_lr long-range channels skipped (sys_dim={sys_dim}): neither W0_lr_bare "
+                f"in the restart bundle nor {os.path.basename(zeta_path)} is present",
+                extra=_log_msg(
+                    "w0_lr_skipped_no_bare_channels",
+                    found=("bare LR channels", "absent (no W0_lr_bare in restart bundle and no tmp/zeta_q.h5)"),
+                    needs="W0_lr_bare in isdf_tensors_*.h5 or tmp/zeta_q.h5 to build W0_lr for fine-grid BSE (srlr) and downfold",
+                    fix="re-run Stage 1 with write_restart_tensors = true (persists W0_lr_bare even with write_zeta_file = false), "
+                        "keep tmp/zeta_q.h5, or backfill via gw.downfold_run.reconstruct_w0_lr_sidecar",
+                ),
+            )
         return None
     if wedge is not None:
         q_frac = np.asarray(wedge[0]["q_irr_frac"], dtype=np.float64)
@@ -538,7 +567,6 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
         if reduced:
             return None
         q_frac = np.asarray(q_frac, dtype=np.float64)
-    n_rmu_meta = getattr(meta, "n_rmu", None)
     mc_avg = bool(getattr(config.head, "mc_average_vcoul_body", False))
     if _bare_lr_matches(bare, q_frac=q_frac, sys_dim=sys_dim, mesh_xy=mesh_xy,
                         n_rmu_expected=n_rmu_meta):
@@ -554,6 +582,18 @@ def begin(chi0_q, *, config, meta, sym, centroid_indices, wedge, mesh_xy):
             centroid_lattice=(None if centroid_indices is None else
                               off_box_lattice(meta.mu_basis.lattice, meta.fft_grid)))
     else:
+        if bool(getattr(config, "write_restart_tensors", True)):
+            from common.log import message as _log_msg
+            log.warning(
+                f"W0_lr long-range channels skipped (sys_dim={sys_dim}): captured W0_lr_bare "
+                f"did not match the solve's q-grid/centroid basis and {os.path.basename(zeta_path)} is absent",
+                extra=_log_msg(
+                    "w0_lr_skipped_bare_mismatch",
+                    found=("bare LR channels", "geometry mismatch with static screening solve"),
+                    needs="W0_lr_bare matching this solve's q-wedge and n_rmu, or tmp/zeta_q.h5",
+                    fix="re-run Stage 1 with matching symmetry/centroids or backfill via gw.downfold_run.reconstruct_w0_lr_sidecar",
+                ),
+            )
         return None
     basis = getattr(meta, "mu_basis", None)
     F_run = basis.pack_axis(F, 2) if basis is not None else F

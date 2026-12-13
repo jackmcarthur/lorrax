@@ -1641,10 +1641,32 @@ def run_downfold(
         emit_row("layout", _downfold_layout)
         log.info(f"  layout  {_downfold_layout}")
         # Optional W0_lr & zeta_q.h5 sources
-        lr_src_path = str(getattr(cfg, "w0_lr_file", "") or "").strip()
+        explicit_lr_file = str(getattr(cfg, "w0_lr_file", "") or "").strip()
+        lr_src_path = explicit_lr_file
         if not lr_src_path and geom.get("has_w0_lr"):
             lr_src_path = src
         lr_meta = read_lr_channels_meta(lr_src_path, mesh=mesh_xy) if lr_src_path else None
+        if explicit_lr_file and lr_meta is None:
+            raise ValueError(
+                f"GATE downfold_w0_lr_file_missing_group: got: w0_lr_file={explicit_lr_file!r} "
+                "has no W0_lr group; want: an HDF5 file carrying group W0_lr; "
+                "why: w0_lr_file was explicitly specified to transport dressed long-range channels; "
+                "fix: point w0_lr_file at a valid W0_lr sidecar (e.g. from reconstruct_w0_lr_sidecar) "
+                "or unset w0_lr_file."
+            )
+        _parent_sys_dim = int(getattr(parent_gw_cfg, "sys_dim", 0) or 0)
+        if lr_meta is None and _parent_sys_dim in (2, 3):
+            log.warning(
+                f"parent bundle {os.path.basename(src)} has no W0_lr group (sys_dim={_parent_sys_dim}); "
+                "downfolded bundle will omit W0_lr (fine-grid BSE w_head_densify=srlr will refuse "
+                "with GATE srlr_downfold)",
+                extra=message(
+                    "downfold_missing_w0_lr",
+                    found=("W0_lr source", f"absent in {os.path.basename(src)} (sys_dim={_parent_sys_dim})"),
+                    needs="parent W0_lr group or w0_lr_file sidecar to enable fine-grid BSE (srlr)",
+                    fix="ensure parent GW persisted W0_lr, or run gw.downfold_run.reconstruct_w0_lr_sidecar and pass w0_lr_file",
+                ),
+            )
         lr_slot_by_qfull: dict[int, int] = {}
         q_slots_set = {int(q) for q in q_slots_full}
         if lr_meta is not None:
@@ -2491,6 +2513,53 @@ def _reshard_wfn_k0_program(mesh_xy, axis_name: str):
     return _go
 
 
+#: Fraction of live per-process ``MemAvailable`` that ``_project_lr_Z_distributed``
+#: may spend caching left-window WFN slabs ``c_L`` on host (leaving the other half
+#: free for OS page cache, MPI/HDF5 staging, gather tables, and transient spills).
+_C_L_CACHE_HOST_FRACTION = 0.50
+#: Conservative fallback cap used ONLY when ``/proc/meminfo`` ``MemAvailable`` is
+#: unreadable (so the cache is never unbounded on non-Linux hosts).
+_C_L_CACHE_FALLBACK_CAP_BYTES = float(4 << 30)
+
+
+def _resolve_c_l_host_cache_budget_bytes(
+    *,
+    host_avail_per_proc_bytes: float | None = None,
+) -> float:
+    """Return the collectively-agreed per-process host RAM cap for ``c_L`` caching.
+
+    Uses :data:`_C_L_CACHE_HOST_FRACTION` (50%) of live per-process ``MemAvailable``
+    agreed as the minimum across all ranks via ``common.gpu_utils.host_bytes_per_process``
+    so every rank takes the exact same collective ``wfn.load`` path.  Falls back to
+    4 GiB only if ``MemAvailable`` is unreadable.
+    """
+    if host_avail_per_proc_bytes is None:
+        from common.gpu_utils import host_bytes_per_process
+        budget = float(host_bytes_per_process(fraction=_C_L_CACHE_HOST_FRACTION))
+    else:
+        avail = float(host_avail_per_proc_bytes)
+        if not np.isfinite(avail) or avail >= 1e18:
+            return _C_L_CACHE_FALLBACK_CAP_BYTES
+        budget = float(_C_L_CACHE_HOST_FRACTION) * avail
+    # host_bytes_per_process returns ~1e21 (1e12 GB) when /proc/meminfo is unreadable.
+    if not np.isfinite(budget) or budget >= 1e18:
+        return _C_L_CACHE_FALLBACK_CAP_BYTES
+    return max(0.0, budget)
+
+
+def _should_cache_c_l_on_host(
+    est_c_l_host_per_proc_bytes: float,
+    *,
+    host_avail_per_proc_bytes: float | None = None,
+) -> tuple[bool, float]:
+    """Decide collectively whether ``c_L`` WFN slabs fit inside the host RAM cache budget."""
+    budget = _resolve_c_l_host_cache_budget_bytes(
+        host_avail_per_proc_bytes=host_avail_per_proc_bytes,
+    )
+    est = max(0.0, float(est_c_l_host_per_proc_bytes))
+    return (est <= budget), budget
+
+
 def _project_lr_Z_distributed(
     *,
     wfn,
@@ -2590,9 +2659,22 @@ def _project_lr_Z_distributed(
             psi_L_spills[k][mi] = spill_to_host(pk)
         p_dev.delete()
 
-    # Cache left-window WFN chunks on host ONLY when per-rank host RAM <= 4 GiB; else load on demand.
-    est_c_l_host_per_rank = (l1 - l0) * nk * ns_wfn * ngkmax * 16 / max(1, world)
-    cache_c_l = (est_c_l_host_per_rank <= float(4 << 30))
+    # Cache left-window WFN chunks on host when the per-process footprint fits within
+    # the collectively-agreed host RAM budget (50% of live per-process MemAvailable);
+    # else stream on demand so tight-RAM nodes never OOM.
+    c_l_padded_bands = sum(
+        ((m1 - m0 + b_align - 1) // b_align) * b_align for m0, m1 in m_blocks
+    )
+    local_devs = max(1, len(mesh_xy.local_devices))
+    est_c_l_host_per_rank = float(c_l_padded_bands * nk * ns_wfn * ngkmax * 16) / max(1, world)
+    est_c_l_host_per_proc = est_c_l_host_per_rank * local_devs
+    cache_c_l, c_l_host_budget = _should_cache_c_l_on_host(est_c_l_host_per_proc)
+    if process_rank() == 0:
+        log.info(
+            f"  [downfold/w0_lr] c_L host cache: {'ON' if cache_c_l else 'OFF'} "
+            f"(est {est_c_l_host_per_proc / (1 << 30):.2f} GiB/proc vs "
+            f"{c_l_host_budget / (1 << 30):.2f} GiB/proc budget)"
+        )
     c_L_spills: list[list] | None = None
     if cache_c_l:
         c_L_spills = [[None] * len(m_blocks) for _ in range(nk)]
