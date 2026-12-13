@@ -480,9 +480,10 @@ def _evaluate_gw_stage_model(
     if kgrid_ok is None:
         kgrid_ok = bool(len(kgrid_t) == 3 and all(x > 0 for x in kgrid_t))
 
-    u = inv._units(deck, ranks)
+    u = inv._units(deck, ranks, mesh_shape=(px, py))
     mu = int(u["mu"])
-    M, QM, F, PsiG, n2 = u["M"], u["QM"], u["F"], u["PsiG"], u["n2"]
+    M, QM, F, F1, PsiG, n2 = u["M"], u["QM"], u["F"], u["F1"], u["PsiG"], u["n2"]
+    has_psi_mun = not bool(u["single_face"])
     bisp_extra_f = (2.0 * c128 * n_par * int(u["nb"]) * max(ns, 2) * mu_t / ranks) if bispinor else 0.0
     bisp_extra_v = (6.0 * c128 * nq * mu_t * mu_t / ranks) if bispinor else 0.0
     plat_u = str(backend or "CUDA").strip().upper()
@@ -748,6 +749,7 @@ def _evaluate_gw_stage_model(
                 mesh_shape=(px, py),
                 host_avail_bytes=vacate_host_cap,
                 pending_host_growth_bytes=eigh_host_live,
+                has_psi_mun=has_psi_mun,
             )
         )
         if fac_vacate_f:
@@ -777,7 +779,7 @@ def _evaluate_gw_stage_model(
             if b_will_host:
                 host_extra = max(host_extra, eigh_host_live)
             if fac_vacate_f:
-                host_extra = max(host_extra, eigh_host_live + 0.5 * F)
+                host_extra = max(host_extra, eigh_host_live + F1)
 
         vq_base, vq_1q_host = inv.vq_1q_route(
             deck, ranks, budget=budget, platform=backend, mesh_shape=(px, py),
@@ -795,6 +797,7 @@ def _evaluate_gw_stage_model(
                 mesh_shape=(px, py),
                 host_avail_bytes=vacate_host_cap,
                 pending_host_growth_bytes=vq_host_live,
+                has_psi_mun=has_psi_mun,
             )
         )
         if vq_vacate_f:
@@ -803,7 +806,7 @@ def _evaluate_gw_stage_model(
             if vq_1q_host:
                 host_extra = max(host_extra, vq_host_live)
             if vq_vacate_f:
-                host_extra = max(host_extra, vq_host_live + 0.5 * F)
+                host_extra = max(host_extra, vq_host_live + F1)
         if vq_vacate_f:
             vq_lbl = (
                 "1-q V(q) face GEMM (host, F vacated)" if (vq_1q_host and v_host_staged)
@@ -892,11 +895,12 @@ def _evaluate_gw_stage_model(
                         else ("V(q) + faces (B 1-q host)" if vq_1q_host else "B + V accumulator + faces"))),
                  f"plan_zeta_route_g G tile (g_tile={g_tile_lbl}) [{trace}]")
 
+    _psi_cnt = "1*psi" if u["single_face"] else "2*psi"
     s1_bytes = (F + bisp_extra_f + bisp_extra_v) if (v_host_staged or (b_host_staged and mode == "x_only")) else res_s1_bytes
     s1_tensor = (
         f"psi_4c(npar={n_par}) + V_4c(q)/P" if bispinor
-        else (f"2*psi(npar={n_par},b,mu)/P (V(q) host-staged)" if s1_bytes < res_s1_bytes
-              else f"2*psi(npar={n_par},b,mu)/P + V(q)")
+        else (f"{_psi_cnt}(npar={n_par},b,mu)/P (V(q) host-staged)" if s1_bytes < res_s1_bytes
+              else f"{_psi_cnt}(npar={n_par},b,mu)/P + V(q)")
     )
     room = max(0.0, budget - res_s1_bytes)
     stages: list[StageEstimate] = [
@@ -978,6 +982,7 @@ def _evaluate_gw_stage_model(
                 mesh_shape=(px, py),
                 host_avail_bytes=vacate_host_cap,
                 pending_host_growth_bytes=dyson_host_live,
+                has_psi_mun=has_psi_mun,
             )
         )
         lu_ws_t2_eff = lu_ws_t2
@@ -989,7 +994,7 @@ def _evaluate_gw_stage_model(
                 w_dyson_b = max(0.0, dyson_t2_raw - F)
                 w_dyson_lbl = "1-q host Dyson T2 (F vacated)"
                 dyson_reason = "host-staged T2 (1-q, F vacated)"
-                host_extra = max(host_extra, dyson_host_live + 0.5 * F)
+                host_extra = max(host_extra, dyson_host_live + F1)
             else:
                 w_dyson_b = dyson_t2_raw
                 w_dyson_lbl = "1-q host Dyson T2 + LU+ctx"
@@ -1144,7 +1149,7 @@ def _evaluate_gw_stage_model(
             )
     else:
         sig_pass_face = min(tile, c128 * n_par * nb_s * mu * ns / ranks) + c128 * nk * nb_s * nb_s / ranks
-        sig_pass_axis = (px + py) / 2.0 * F + sig_pass_face
+        sig_pass_axis = (px + py) * F1 + sig_pass_face
         sig_pass_ex_face = sig_pass_face
         sig_pass_ex_axis = sig_pass_axis
 

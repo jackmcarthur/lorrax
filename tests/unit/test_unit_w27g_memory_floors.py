@@ -797,36 +797,40 @@ def test_w27g_6_memory_plan_80ry_p16_fits_under_63_4gb_and_mode_sync():
     )
     M = 16.0 * (86910.0 ** 2) / 16.0
     QM = 5.0 * M
-    F = 2.0 * 16.0 * 5.0 * 20032.0 * 86910.0 / 16.0
+    F1 = 16.0 * 5.0 * 20032.0 * 86910.0 / 16.0  # Wave 28B: 1x psi_parent (psi_mun removed)
 
-    # Default Perlmutter (host_budget_bytes=None): ALL 5 stages fit UNDER 63.4 GB, min_square_p=16!
+    # Default Perlmutter (host_budget_bytes=None): ALL 5 stages fit UNDER 53 GB (linalg="auto"
+    # includes +3.6 GB ctx1_pending -> 52.22 GB; linalg="distributed" -> 49.97 GB <= 50.5 GB), min_square_p=16!
     plan = build_gw_memory_plan(**base80, host_budget_bytes=None)
-    assert plan.peak_bytes < 63.4e9, f"80 Ry P=16 peak {plan.peak_bytes/1e9:.2f} GB >= 63.4 GB"
+    assert plan.peak_bytes < 53.0e9, f"80 Ry P=16 peak {plan.peak_bytes/1e9:.2f} GB >= 53.0 GB"
+    plan_dist = build_gw_memory_plan(**base80, linalg="distributed", host_budget_bytes=None)
+    assert plan_dist.peak_bytes < 50.5e9, f"80 Ry P=16 dist peak {plan_dist.peak_bytes/1e9:.2f} GB >= 50.5 GB"
     assert plan.min_square_p == 16
     assert "F vacated" in plan.stages[1].bottleneck
     # Eager head fold removes -2*M from host peak: host_peak = HOST_BASE(9.0G) + 1.5625*QM!
     assert plan.host_peak_bytes == pytest.approx(9.0e9 + 1.5625 * QM, rel=1e-3)
 
-    # When host budget comfortably accommodates +F/2 on top of Dyson host_bytes
-    # (68 GB where disk_v=True/disk_w0=True leaves 68 - 59.01 = 8.99 >= F/2 = 8.70 GB),
-    # Stage 3 W Dyson ALSO vacates F (dropping Dyson from 60.93 GB to 43.52 GB, below chi0 53.80 GB)!
-    plan_wide_host = build_gw_memory_plan(**base80, host_budget_bytes=68.0e9)
+    # With 1x psi_parent, Dyson T2 is already 52.22 GB (<= 0.85 * 63.4 GB) so no F-vacate is needed
+    # at 63.4 GB.  At a tighter GPU budget (56.0 GB -> 0.85*56 = 47.6 GB) with wide host budget
+    # (68 GB where 68 - 59.01 = 8.99 >= F1 = 8.70 GB), Stage 3 W Dyson STILL vacates 1x F cleanly!
+    base80_tight_gpu = dict(base80, budget_bytes=56.0e9)
+    plan_wide_host = build_gw_memory_plan(**base80_tight_gpu, host_budget_bytes=68.0e9)
     dyson_route_wide = [r for r in plan_wide_host.routes if "sample_dyson" in r.op][0]
     assert "F vacated" in dyson_route_wide.reason
-    assert plan_wide_host.stages[2].peak_bytes < plan.stages[2].peak_bytes - 7.0e9
+    assert plan_wide_host.stages[2].peak_bytes < plan.stages[2].peak_bytes - 5.0e9
 
     # Tight host budget suppresses dyson_vacate_f so host RAM is not oversubscribed.
-    plan_tight_host = build_gw_memory_plan(**base80, host_budget_bytes=51.2e9)
+    plan_tight_host = build_gw_memory_plan(**base80_tight_gpu, host_budget_bytes=51.2e9)
     dyson_route_tight = [r for r in plan_tight_host.routes if "sample_dyson" in r.op][0]
     assert "F vacated" not in dyson_route_tight.reason
 
-    # QSGW parity: Stage 1 keeps V(q) host-staged (GPU = F, not QM + F), while
+    # QSGW parity: Stage 1 keeps V(q) host-staged (GPU = 1x F1, not QM + F), while
     # host_peak_bytes accounts for retained V_host (+QM).
     plan_qsgw = build_gw_memory_plan(**base80, self_consistent=True, host_budget_bytes=None)
-    assert plan_qsgw.stages[0].peak_bytes == pytest.approx(F, rel=1e-3)
+    assert plan_qsgw.stages[0].peak_bytes == pytest.approx(F1, rel=1e-3)
     assert "V(q) host-staged" in plan_qsgw.stages[0].bottleneck
     assert plan_qsgw.host_peak_bytes >= plan.host_peak_bytes + 0.99 * QM
-    assert plan_qsgw.peak_bytes < 63.4e9
+    assert plan_qsgw.peak_bytes < 53.0e9
     assert plan_qsgw.min_square_p == 16
 
 

@@ -541,7 +541,8 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
                                retain_v_wedge=False,
                                return_v_host_spill: bool = False,
                                validate_window: bool = False,
-                               band_slices=None, n_rmu_logical=None):
+                               band_slices=None, n_rmu_logical=None,
+                               derive_psi_mun: bool = True):
     """Read raw parent faces (band-distributed) and canonical tensors through SlabIO.
 
     All metadata, window validation, Coulomb policy, and centroid/charge stamps
@@ -818,7 +819,7 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
         psi_mun_parent = psi_nmu_parent_T = psi_mun_parent_T = None
         psi_nmu_parent = _read_psi(io, "psi_parent_y", n_rmu_disk,
                                    spec=psi_nmu_spec)
-        if psi_nmu_parent is not None:
+        if psi_nmu_parent is not None and derive_psi_mun:
             with timing.section(
                     "gw_jax.restart.derive.psi_parent_y_mun", announce=True,
                     label="restart on-device transpose psi_parent_y_mun"):
@@ -959,7 +960,8 @@ def read_munu_tensor_from_h5(filename, name, mesh_xy, *, n_rmu_logical=None):
 
 def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
                               n_rmu_logical=None, *, retain_v_wedge=False,
-                              return_v_host_spill: bool = False):
+                              return_v_host_spill: bool = False,
+                              derive_psi_mun: bool = True):
     """Return the canonical parent state namespace at the requested band layout. All μ axes are canonical and padded; GW packs them in its authenticated basis.
 
     Window authentication, geometry, Coulomb policy, and centroid/charge
@@ -983,7 +985,8 @@ def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
         return_v_host_spill=bool(return_v_host_spill),
         validate_window=True,
         band_slices=band_slices,
-        n_rmu_logical=n_rmu_logical)
+        n_rmu_logical=n_rmu_logical,
+        derive_psi_mun=bool(derive_psi_mun))
 
 
 class _AsyncRestartWriteSession:

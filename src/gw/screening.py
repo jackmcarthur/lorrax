@@ -362,15 +362,18 @@ def screening_host_staging_plan(
 
 
 def _wfns_face_bytes_per_rank(wfns, meta, mesh_xy, *, sym=None) -> float:
-    """Exact per-rank canonical face bytes ``F`` (``psi_mun + psi_nmu``)."""
+    """Exact per-rank canonical face bytes ``F`` (1× ``psi_nmu`` or 2× ``psi_nmu + psi_mun``)."""
     ranks = max(1, int(mesh_xy.size))
     carrier = getattr(wfns, "green_parent", None) or wfns if wfns is not None else None
     if carrier is not None:
         psi_mun = getattr(carrier, "psi_mun", None)
         psi_nmu = getattr(carrier, "psi_nmu", None)
-        if psi_mun is not None and psi_nmu is not None:
-            b0 = int(np.prod(psi_mun.shape)) * int(np.dtype(psi_mun.dtype).itemsize)
+        if psi_nmu is not None:
             b1 = int(np.prod(psi_nmu.shape)) * int(np.dtype(psi_nmu.dtype).itemsize)
+            b0 = (
+                int(np.prod(psi_mun.shape)) * int(np.dtype(psi_mun.dtype).itemsize)
+                if psi_mun is not None else 0
+            )
             return float(b0 + b1) / float(ranks)
     from runtime.padding import padded_mu_extent
     n_mu = int(getattr(meta, "n_rmu_padded", 0) or padded_mu_extent(int(meta.n_rmu), mesh_xy))
@@ -385,7 +388,9 @@ def _wfns_face_bytes_per_rank(wfns, meta, mesh_xy, *, sym=None) -> float:
     b_lo = int(getattr(meta, "b_id_0", 0) or 0)
     nb = max(1, b_hi - b_lo)
     ns = max(1, int(getattr(meta, "nspinor", 1)))
-    return float(2 * 16 * n_parent * nb * ns * n_mu) / float(ranks)
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    n_faces = 1 if (px == py and ns != 4) else 2
+    return float(n_faces * 16 * n_parent * nb * ns * n_mu) / float(ranks)
 
 
 def screening_host_staging_plan_for_run(
@@ -560,14 +565,16 @@ def should_vacate_psi_faces_for_class2(
     layout: str = "face",
     room_bytes: float | None = None,
     threshold: float = 0.85,
+    has_psi_mun: bool = True,
     _force: bool | None = None,
 ) -> bool:
-    """Decide whether to vacate idle canonical ``psi`` faces (``F = psi_nmu + psi_mun``)
-    across a Class II stage (``factor_c_q``/``V_q`` or 1-q host-staged ``W`` Dyson).
+    """Decide whether to vacate idle canonical ``psi`` face(s) across a Class II stage.
 
-    Vacating drops ``psi_mun`` (``-F/2``, 0 B PCIe, 0 B host RAM) and spills only
-    ``psi_nmu`` (``+F/2`` host RAM), reclaiming the full ``+F`` GPU HBM across Class II
-    and rebuilding ``psi_mun`` via ``_psi_nmu_to_mun_program`` on exit.
+    With 2× faces (``has_psi_mun=True``): drops ``psi_mun`` (``-F/2``, 0 B PCIe)
+    and spills ``psi_nmu`` (``+F/2`` host RAM), reclaiming ``+F`` GPU HBM.
+    With 1× face (``has_psi_mun=False``): spills ``psi_nmu`` (``+F`` host RAM),
+    reclaiming ``+F`` GPU HBM and restoring ``psi_nmu`` only on exit (zero
+    ``psi_mun`` rebuild).
     """
     if _force is False:
         return False
@@ -592,10 +599,10 @@ def should_vacate_psi_faces_for_class2(
     )
     if not needs_room:
         return False
-    half_f = 0.5 * f_b
+    spill_f = (0.5 if has_psi_mun else 1.0) * f_b
     if host_avail_bytes is not None:
         headroom = float(host_avail_bytes) - max(0.0, float(pending_host_growth_bytes))
-        if headroom < half_f:
+        if headroom < spill_f:
             return False
     return True
 
@@ -614,12 +621,12 @@ def vacate_psi_faces_for_class2(
     threshold: float = 0.85,
     _force: bool | None = None,
 ):
-    """Context manager vacating idle ``F = psi_nmu + psi_mun`` across a Class II GPU stage.
+    """Context manager vacating idle ``psi`` face(s) across a Class II GPU stage.
 
-    Yields ``True`` when faces were vacated (``-F`` GPU HBM, ``+F/2`` host RAM) and
-    ``False`` when kept resident.  In ``finally:``, unconditionally restores ``psi_nmu``
-    (``consume=True``) and rebuilds ``psi_mun`` bit-identically via
-    :func:`file_io.restart_bundle._psi_nmu_to_mun_program` even if the inner stage raises.
+    Supports both 1× (``psi_mun is None``: spills and restores ``psi_nmu`` only)
+    and 2× (``psi_mun`` present: drops ``psi_mun``, spills ``psi_nmu``, and
+    rebuilds ``psi_mun`` via ``_psi_nmu_to_mun_program`` on exit).  Unconditionally
+    restores in ``finally:`` even if the inner stage raises.
     """
     if carrier_or_wfns is None or mesh_xy is None:
         yield False
@@ -636,10 +643,11 @@ def vacate_psi_faces_for_class2(
 
     psi_nmu = getattr(carrier, "psi_nmu", None)
     psi_mun = getattr(carrier, "psi_mun", None)
-    if (not isinstance(psi_nmu, jax.Array)
-            or not isinstance(psi_mun, jax.Array)
-            or psi_nmu.is_deleted()
-            or psi_mun.is_deleted()):
+    if not isinstance(psi_nmu, jax.Array) or psi_nmu.is_deleted():
+        yield False
+        return
+    has_psi_mun = psi_mun is not None
+    if has_psi_mun and (not isinstance(psi_mun, jax.Array) or psi_mun.is_deleted()):
         yield False
         return
     green_left_active = (
@@ -648,8 +656,11 @@ def vacate_psi_faces_for_class2(
     )
     layout = str(getattr(carrier, "layout", "face"))
     nmu_spec = getattr(getattr(psi_nmu, "sharding", None), "spec", None)
-    mun_spec = getattr(getattr(psi_mun, "sharding", None), "spec", None)
-    if nmu_spec != P(None, "x", None, "y") or mun_spec != P(None, None, "x", "y"):
+    mun_spec = getattr(getattr(psi_mun, "sharding", None), "spec", None) if has_psi_mun else None
+    if nmu_spec != P(None, "x", None, "y"):
+        yield False
+        return
+    if has_psi_mun and mun_spec != P(None, None, "x", "y"):
         yield False
         return
 
@@ -660,8 +671,12 @@ def vacate_psi_faces_for_class2(
     mesh_shape = (int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
     ranks = max(1, int(mesh_xy.size))
     b_nmu = int(np.prod(psi_nmu.shape)) * int(np.dtype(psi_nmu.dtype).itemsize)
-    b_mun = int(np.prod(psi_mun.shape)) * int(np.dtype(psi_mun.dtype).itemsize)
+    b_mun = (
+        int(np.prod(psi_mun.shape)) * int(np.dtype(psi_mun.dtype).itemsize)
+        if has_psi_mun else 0
+    )
     f_bytes = float(b_nmu + b_mun) / float(ranks)
+    host_spill_bytes = float(b_nmu) / float(ranks)
 
     if _force is True:
         budget = 0.0 if budget_bytes is None else float(budget_bytes)
@@ -688,44 +703,50 @@ def vacate_psi_faces_for_class2(
         layout=layout,
         room_bytes=room_bytes,
         threshold=threshold,
+        has_psi_mun=has_psi_mun,
         _force=_force,
     ):
         yield False
         return
 
-    # 1. Drop psi_mun (-F/2 GPU HBM, 0 B PCIe, 0 B host RAM).
-    carrier.psi_mun = None
-    if hasattr(psi_mun, "delete") and not psi_mun.is_deleted():
-        psi_mun.delete()
+    # 1. Drop psi_mun if present (-F/2 GPU HBM, 0 B PCIe, 0 B host RAM).
+    if has_psi_mun:
+        carrier.psi_mun = None
+        if hasattr(psi_mun, "delete") and not psi_mun.is_deleted():
+            psi_mun.delete()
     del psi_mun
 
     nmu_ref: list = [psi_nmu]
     del psi_nmu
     nmu_spill = None
     try:
-        # 2. Spill psi_nmu (F/2) to host in <= 512 MiB strips and delete on device.
+        # 2. Spill psi_nmu to host in <= 512 MiB strips and delete on device.
         carrier.psi_nmu = None
         with timing.section("vacate_F.spill"):
             nmu_spill = collectives.spill_to_host(nmu_ref[0], delete=True)
         nmu_ref[0] = None
         log.info(
-            f"  [vacate_F] vacated idle psi faces (-{f_bytes / 1e9:.2f} GB GPU, "
-            f"+{0.5 * f_bytes / 1e9:.2f} GB host) across {stage_label}"
+            f"  [vacate_F] vacated idle psi face{'s' if has_psi_mun else ''} "
+            f"(-{f_bytes / 1e9:.2f} GB GPU, +{host_spill_bytes / 1e9:.2f} GB host) "
+            f"across {stage_label}"
         )
         yield True
     finally:
-        # 3. Restore psi_nmu (consume=True) and rebuild psi_mun via point-to-point swap.
-        from file_io.restart_bundle import _psi_nmu_to_mun_program
+        # 3. Restore psi_nmu (consume=True); rebuild psi_mun only for 2× carriers.
         with timing.section("vacate_F.restore"):
             if nmu_spill is not None:
                 restored_nmu = collectives.restore_from_host(nmu_spill, consume=True)
                 jax.block_until_ready(restored_nmu)
             else:
                 restored_nmu = nmu_ref[0]
-            rebuilt_mun = _psi_nmu_to_mun_program(mesh_xy, mun_spec)(restored_nmu)
-            jax.block_until_ready(rebuilt_mun)
             carrier.psi_nmu = restored_nmu
-            carrier.psi_mun = rebuilt_mun
+            if has_psi_mun:
+                from file_io.restart_bundle import _psi_nmu_to_mun_program
+                rebuilt_mun = _psi_nmu_to_mun_program(mesh_xy, mun_spec)(restored_nmu)
+                jax.block_until_ready(rebuilt_mun)
+                carrier.psi_mun = rebuilt_mun
+            else:
+                carrier.psi_mun = None
 
 
 # ---------------------------------------------------------------------------
@@ -1681,8 +1702,8 @@ def _read_v_row_packed(sio, disk_v: _DiskVSpec, row_idx: int, *, mesh_xy):
         dtype=disk_v.dtype,
     )
     if disk_v.basis is not None:
-        v_pk = disk_v.basis.pack_operator(v_sl, spec=P(None, "x", "y"))
-        if isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
+        v_pk = disk_v.basis.pack_operator(v_sl, spec=P(None, "x", "y"), consume=True)
+        if v_pk is not v_sl and isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
             v_sl.delete()
         v_sl = v_pk
     return v_sl
@@ -2405,8 +2426,8 @@ def _compute_static_w_host_staged(
                                     )
                                     if direct_w0.basis is not None:
                                         w0_pk = direct_w0.basis.pack_operator(
-                                            w0_sl, spec=P(None, "x", "y"))
-                                        if isinstance(w0_sl, jax.Array) and not w0_sl.is_deleted():
+                                            w0_sl, spec=P(None, "x", "y"), consume=True)
+                                        if w0_pk is not w0_sl and isinstance(w0_sl, jax.Array) and not w0_sl.is_deleted():
                                             w0_sl.delete()
                                         w0_sl = w0_pk
                                     return w0_sl
@@ -2931,8 +2952,9 @@ def compute_screening_host_staged(
                         dtype=np.complex128,
                     )
                     if disk_w0_basis is not None:
-                        w0_pk = disk_w0_basis.pack_operator(w0_sl, spec=P(None, "x", "y"))
-                        if isinstance(w0_sl, jax.Array) and not w0_sl.is_deleted():
+                        w0_pk = disk_w0_basis.pack_operator(
+                            w0_sl, spec=P(None, "x", "y"), consume=True)
+                        if w0_pk is not w0_sl and isinstance(w0_sl, jax.Array) and not w0_sl.is_deleted():
                             w0_sl.delete()
                         w0_sl = w0_pk
                     if need_unfold:

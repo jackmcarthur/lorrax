@@ -264,9 +264,22 @@ def _mask_w_load_1q_program(mesh_xy: Mesh):
 
 
 @lru_cache(maxsize=16)
-def _pad_proj_faces_program(mesh_xy: Mesh, window, in_layout: str):
+def _pad_proj_faces_program(mesh_xy: Mesh, window, in_layout: str, single_face: bool = False):
     """Prepare ``(proj_xr_src, proj_yn_src)`` cut to ``window`` for explicit sub-tile gathers."""
     from runtime.padding import pad_to_axis
+
+    if single_face:
+        xr_spec = P(None, None, None, "y") if in_layout == "axis" else P(None, "x", None, "y")
+        yn_spec = P(None, None, "y", None) if in_layout == "axis" else P(None, None, "y", "x")
+        out_sh = (NamedSharding(mesh_xy, xr_spec), NamedSharding(mesh_xy, yn_spec))
+
+        @partial(jax.jit, out_shardings=out_sh)
+        def _prep_1x(psi_nmu):
+            xr = psi_nmu if window is None else pad_to_axis(psi_nmu, window, axis=1)
+            yn = xr.transpose(0, 2, 3, 1)
+            return xr, yn
+
+        return _prep_1x
 
     xr_spec = P(None, None, None, "x") if in_layout == "axis" else P(None, "y", None, "x")
     yn_spec = P(None, None, "y", None) if in_layout == "axis" else P(None, None, "y", "x")
@@ -650,18 +663,20 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         return (window is None
                 or (int(window.logical) == int(window.carrier)
                     and int(psi_left.shape[1]) == int(window.carrier)
-                    and int(psi_right.shape[3]) == int(window.carrier)))
+                    and (psi_right is None or int(psi_right.shape[3]) == int(window.carrier))))
 
     def _windowed(psi_left, psi_right):
         """The projection endpoints cut to the output window (bands on axes 1 and 3)."""
         if _window_noop(psi_left, psi_right):
             return psi_left, psi_right
         return (pad_to_axis(psi_left, window, axis=1),
-                pad_to_axis(psi_right, window, axis=3))
+                None if psi_right is None else pad_to_axis(psi_right, window, axis=3))
 
     def _windowed_eager(psi_left, psi_right):
         if _window_noop(psi_left, psi_right):
             return psi_left, psi_right
+        if psi_right is None:
+            return pad_to_axis(psi_left, window, axis=1), None
         return _windowed_pair(psi_left, psi_right)
 
     if k_unfold_plan is not None:
@@ -689,7 +704,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         static_subtile_nodes = {}
 
         def _choose_static_subtile_plan(interaction, eff_nb: int, sum_layout, *,
-                                        _force_subtile_2d: tuple[int, int] | None = None):
+                                        _force_subtile_2d: tuple[int, int] | None = None,
+                                        has_psi_mun: bool = True):
             """Select a 2D ``(μ_b, ν_c)`` ``"axis"`` or 1D ``"face"`` static sub-tile plan.
 
             Returns ``None`` only when neither row nor column orbit cuts exist (or
@@ -757,13 +773,15 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 or rocm_kbox_target(mesh_xy, kgrid_t, "kconv_klead_unfold", ns_g) is not None
             )
             use_conj_b = uses_device_conj_b(mesh_xy)
+            f_mult = 2.0 if has_psi_mun else 1.0
             f_bytes = (
-                2.0 * 16.0 * float(n_par) * float(nb_full) * float(ns_g) * float(n_mu_g)
+                f_mult * 16.0 * float(n_par) * float(nb_full) * float(ns_g) * float(n_mu_g)
                 / float(px * py)
             )
             budget = float(device_budget_bytes())
             live = float(_mem.room(bucketed=False)) if _mem.run() else None
             room = max(0.0, min(budget - f_bytes, live) if live is not None else (budget - f_bytes))
+            headroom_cap = (0.84 * budget - f_bytes) if budget > 0.0 else None
             w_full_bytes = 16.0 * float(n_w) * float(n_mu_g) * float(n_mu_g) / float(px * py)
 
             def _scratch_for(nu_val: int):
@@ -845,6 +863,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         col_cuts=col_cuts,
                     ),
                     verify_need_fn=_verify_act,
+                    headroom_target_bytes=headroom_cap,
                 )
                 if chosen is not None:
                     return chosen
@@ -990,17 +1009,30 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             eff_nb = nb_full if nb_sum is None else int(nb_sum)
             w_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
             src = _as_static_subtile_source(interaction.values, mesh_xy)
+            _has_mun = (
+                getattr(wfns.green_parent, "psi_mun", None) is not None
+                if getattr(wfns, "green_parent", None) is not None
+                else getattr(wfns, "psi_mun", None) is not None
+            )
             plan_2d = _choose_static_subtile_plan(
                 interaction, eff_nb, sum_layout, _force_subtile_2d=_force_subtile_2d,
+                has_psi_mun=_has_mun,
             )
             g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
             _in_layout_slice = getattr(wfns, "layout", "face")
             sliced = None
             if eff_nb < nb_full:
-                sliced = _slice_green_faces_program(
-                    mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice
-                )(g_mun, g_nmu)
-                g_mun, g_nmu = sliced
+                if g_mun is g_nmu:
+                    g_sl = _slice_green_faces_program(
+                        mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice, single_face=True,
+                    )(g_nmu)
+                    sliced = (g_sl,)
+                    g_mun = g_nmu = g_sl
+                else:
+                    sliced = _slice_green_faces_program(
+                        mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice
+                    )(g_mun, g_nmu)
+                    g_mun, g_nmu = sliced
 
             n_entries = len(entries)
             totals: list[jax.Array | None] = [None] * n_entries
@@ -1040,11 +1072,23 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                     proj_nb=_proj_nb, proj_logical=_proj_logical,
                                     input_layout=_in_layout)
                             else:
-                                proj_xr_src, proj_yn_src = _pad_proj_faces_program(
-                                    mesh_xy, window, _in_layout,
-                                )(_carrier.psi_mun, _carrier.psi_nmu)
-                                _p_kind_r = "axis" if _in_layout == "axis" else "xr"
-                                _p_kind_c = "axis" if _in_layout == "axis" else "yn"
+                                if _carrier.psi_mun is None:
+                                    proj_xr_src, proj_yn_src = _pad_proj_faces_program(
+                                        mesh_xy, window, _in_layout, single_face=True,
+                                    )(_carrier.psi_nmu)
+                                    _p_kind_r = "face_nmu" if _in_layout == "face" else "axis"
+                                    _p_kind_c = "axis" if _in_layout == "axis" else "yn"
+                                    if _in_layout == "axis":
+                                        from .subtile_stream import nmu_to_mun_face
+                                        proj_xr_src = nmu_to_mun_face(
+                                            proj_xr_src, mesh_xy, input_layout="axis",
+                                        ).transpose(0, 3, 1, 2)
+                                else:
+                                    proj_xr_src, proj_yn_src = _pad_proj_faces_program(
+                                        mesh_xy, window, _in_layout,
+                                    )(_carrier.psi_mun, _carrier.psi_nmu)
+                                    _p_kind_r = "axis" if _in_layout == "axis" else "xr"
+                                    _p_kind_c = "axis" if _in_layout == "axis" else "yn"
                                 col_gather = gather_col_slab_program(
                                     mesh_xy, plan_2d.S_cols, _ns, has_proj=True,
                                     proj_nb=None, input_layout=_in_layout,
@@ -1337,10 +1381,17 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             _in_layout_slice = getattr(wfns, "layout", "face")
             sliced = None
             if eff_nb < nb_full:
-                sliced = _slice_green_faces_program(
-                    mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice
-                )(g_mun, g_nmu)
-                g_mun, g_nmu = sliced
+                if g_mun is g_nmu:
+                    g_sl = _slice_green_faces_program(
+                        mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice, single_face=True,
+                    )(g_nmu)
+                    sliced = (g_sl,)
+                    g_mun = g_nmu = g_sl
+                else:
+                    sliced = _slice_green_faces_program(
+                        mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice
+                    )(g_mun, g_nmu)
+                    g_mun, g_nmu = sliced
             try:
                 faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
                 chosen_layout, prepared, compiled = prepare_green_operands(
@@ -1617,16 +1668,47 @@ def _active_band_ceiling(parent_w: np.ndarray, nb_full: int, mesh_xy: Mesh) -> i
 
 @lru_cache(maxsize=32)
 def _slice_green_faces_program(mesh_xy: Mesh, nb_full: int, nb_sum: int,
-                               input_layout: str = "face"):
-    """Slice ``(g_mun, g_nmu)`` to the leading ``nb_sum`` bands without gathering ``nb_full``.
+                               input_layout: str = "face", single_face: bool = False):
+    """Slice ``(g_mun, g_nmu)`` (or single ``g_nmu``) to the leading ``nb_sum`` bands without gathering ``nb_full``."""
+    if single_face:
+        if input_layout == "axis":
+            nmu_spec = P(None, None, None, "y")
+            nmu_sh = NamedSharding(mesh_xy, nmu_spec)
 
-    In ``"face"`` layout ``g_mun`` is ``(n_par, ns, mu, nb_full)`` at
-    ``P(None, None, 'x', 'y')`` and ``g_nmu`` is ``(n_par, nb_full, ns, mu)`` at
-    ``P(None, 'x', None, 'y')``; each rank emits only bands in ``[0, nb_sum)``
-    and scatters with native ``jax.lax.psum_scatter`` (exact: every global band
-    has a unique owner).  In ``"axis"`` layout the band axis is unsharded, so
-    slicing is purely local with zero communication.
-    """
+            @partial(jax.shard_map, mesh=mesh_xy,
+                     in_specs=(nmu_spec,), out_specs=nmu_spec, check_vma=False)
+            def _slice_axis_1x(g_nmu_loc):
+                return g_nmu_loc[:, :nb_sum, :, :]
+
+            return jax.jit(_slice_axis_1x, in_shardings=(nmu_sh,), out_shardings=nmu_sh)
+
+        px = int(mesh_xy.shape["x"])
+        nmu_spec = P(None, "x", None, "y")
+        nmu_sh = NamedSharding(mesh_xy, nmu_spec)
+        src_x = int(nb_full) // px
+        dst_x = int(nb_sum) // px
+
+        @partial(jax.shard_map, mesh=mesh_xy,
+                 in_specs=(nmu_spec,), out_specs=nmu_spec, check_vma=False)
+        def _slice_local_1x(g_nmu_loc):
+            if px == 1:
+                return g_nmu_loc[:, :nb_sum, :, :]
+            ix = jax.lax.axis_index("x")
+            g_x = jnp.arange(nb_sum, dtype=jnp.int32).reshape(px, dst_x)
+            lo_x = ix * src_x
+            mine_x = (g_x >= lo_x) & (g_x < lo_x + src_x)
+            idx_x = jnp.where(mine_x, g_x - lo_x, jnp.int32(0))
+            contrib_x = jnp.where(
+                mine_x[None, :, :, None, None],
+                jnp.take(g_nmu_loc, idx_x, axis=1),
+                jnp.zeros((), g_nmu_loc.dtype),
+            )
+            return jax.lax.psum_scatter(
+                contrib_x, "x", scatter_dimension=1, tiled=False
+            )  # exact-reduce: disjoint band owners along x, zeros elsewhere
+
+        return jax.jit(_slice_local_1x, in_shardings=(nmu_sh,), out_shardings=nmu_sh)
+
     if input_layout == "axis":
         mun_spec = P(None, None, "x", None)
         nmu_spec = P(None, None, None, "y")

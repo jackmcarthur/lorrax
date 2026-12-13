@@ -24,7 +24,8 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     )
     by = {s.name: s for s in anchor.stages}
     assert 34e9 <= by["2. ISDF zeta & V(q)"].peak_bytes <= 42e9
-    assert 32e9 <= by["4. Self-energy Sigma"].peak_bytes <= 38e9
+    # Wave 28B 1x psi_parent removes -F1 (-1.14 GB) vs Wave 23 2x anchor (32.82 -> 31.68 GB).
+    assert 30e9 <= by["4. Self-energy Sigma"].peak_bytes <= 37e9
 
     # 2. 80 Ry 20k-band 60k (L=960) on 16xA100-80GB (63.4 GB budget): fits P=16
     #    (and with Wave 27G Class II F-vacate + 5*M Dyson T2, fits down to P=9 at 57.88 GB!).
@@ -162,13 +163,13 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
         fft=(96, 96, 96), nmu=45120, kgrid=(2, 2, 1), trs=True, sys_dim=2,
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
     )
-    inv_t2w = stage_prices(d_t2w, 16, mesh_shape=(4, 4), platform="CUDA", budget=15.0e9)
+    inv_t2w = stage_prices(d_t2w, 16, mesh_shape=(4, 4), platform="CUDA", budget=14.5e9)
     inv_t2w_dist = stage_prices(
-        d_t2w, 16, mesh_shape=(4, 4), platform="CUDA", budget=15.0e9, linalg="distributed"
+        d_t2w, 16, mesh_shape=(4, 4), platform="CUDA", budget=14.5e9, linalg="distributed"
     )
     plan_t2w = mp.build_gw_memory_plan(
         nk=4, n_parent=2, nq_irr=2, nb_sigma=400, nb_chi=4000, n_mu=45120, nspinor=1,
-        mesh_shape=(4, 4), budget_bytes=15.0e9, limit_bytes=18.0e9, total_bytes=20.0e9,
+        mesh_shape=(4, 4), budget_bytes=14.5e9, limit_bytes=18.0e9, total_bytes=20.0e9,
         linalg="distributed", backend="CUDA", ngkmax=80000, compute_mode="gn_ppm",
         sys_dim=2, fft_grid=(96, 96, 96), kgrid=(2, 2, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,

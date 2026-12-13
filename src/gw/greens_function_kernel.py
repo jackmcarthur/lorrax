@@ -49,7 +49,11 @@ def face_green_product(A, B, mesh, phases, band_range, n_full=None, partner=Fals
     scheduler (``distrib_la.panel_matmul``'s lessons).  At P16 the exchange
     is most of a build (all-gathers 1.2 of 1.85 ms on CrI3).
     """
-    nq, m, nb = (int(v) for v in A.shape)
+    if A.ndim == 4:
+        nq, nb, s_a, mu_a = (int(v) for v in A.shape)
+        m = s_a * mu_a
+    else:
+        nq, m, nb = (int(v) for v in A.shape)
     n = int(B.shape[-2]) * int(B.shape[-1]) if B.ndim == 4 else int(B.shape[-1])
     weight = None if phases is None else phases.astype(A.dtype)
     bounds = None
@@ -136,7 +140,7 @@ def green_right_operand(psi_nmu):
 
 def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
                   band_range=None, prepared_active_gemm=None, n_full=None, pair=False,
-                  right=None, conj_right: bool = False):
+                  right=None, conj_right: bool = False, left_is_nmu: bool | None = None):
     """Contract band-replicated faces locally or band-distributed faces with their GEMM plan.
 
     Returns the Green ``(nk, mu_X, s, nu_Y, s')``: centroid-major, the
@@ -148,11 +152,31 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
     centroid-merged when ``conj_right=True``); ``psi_nmu`` is then not read.
     ``conj_right``: when ``True`` with ``right`` supplied, conjugate ``right``
     on load inside ``gemm.active_range(..., conj_b=True)`` (zero HBM copy on
-    CUDA DMMA and ROCm MFMA).
+    CUDA DMMA and ROCm MFMA).  When ``left_is_nmu=True`` (or ``psi_mun``
+    carries ``psi_nmu`` sharding), ``psi_mun`` is 4-D ``(nk, nb, ns, mu)``
+    passed directly to ``panel_matmul`` on face layout (zero ``psi_mun`` copy).
     """
+    from .subtile_stream import is_psi_nmu_sharding, nmu_to_mun_face
+
     if Gij is not None:
         raise NotImplementedError("Green faces support diagonal band weights, not dense Gij.")
-    nk_, s_, mu_l_, n_ = psi_mun.shape
+    if left_is_nmu is not None:
+        use_left_nmu = bool(left_is_nmu)
+    elif psi_mun is None or psi_mun is psi_nmu:
+        use_left_nmu = True
+    elif is_psi_nmu_sharding(psi_mun):
+        use_left_nmu = (
+            psi_nmu is None
+            or tuple(int(v) for v in psi_mun.shape[:3]) == tuple(int(v) for v in psi_nmu.shape[:3])
+        )
+    else:
+        use_left_nmu = False
+    if psi_mun is None:
+        psi_mun = psi_nmu
+    if use_left_nmu:
+        nk_, n_, s_, mu_l_ = psi_mun.shape
+    else:
+        nk_, s_, mu_l_, n_ = psi_mun.shape
     if right is not None:
         nk_r_, n_r_, merged_r_ = right.shape
         s_r_, mu_r_ = s_, merged_r_ // s_
@@ -165,8 +189,17 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
             f"{psi_mun.shape} and {(nk_r_, n_r_, s_r_, mu_r_)}.")
     if phases is not None and int(phases.shape[-1]) != n_:
         phases, band_range = _phases_on_face_carrier(phases, band_range, n_)
-    A = merge_spin_centroid(psi_mun, 1, 2)          # (nk, mu*s, n) P(_,'x','y')
     face = getattr(gemm, "backend", "local") != "local"
+    face_raw_a = (use_left_nmu and face and prepared_active_gemm is None)
+    if face_raw_a:
+        A = psi_mun
+    elif use_left_nmu:
+        mun_conv = nmu_to_mun_face(
+            psi_mun, mesh or gemm.mesh, input_layout=("face" if face else "axis"),
+        )
+        A = merge_spin_centroid(mun_conv, 1, 2)
+    else:
+        A = merge_spin_centroid(psi_mun, 1, 2)          # (nk, mu*s, n) P(_,'x','y')
     has_active_range = getattr(gemm, "_active_fn_with_c", None) is not None
     use_right_conj_on_load = (
         right is not None
@@ -211,7 +244,10 @@ def _build_G_face(psi_mun, psi_nmu, *, gemm, Gij=None, phases=None, mesh=None,
     from jax import lax
     in_sharding_a = getattr(gemm, "in_sharding_a", None)
     in_sharding_b = getattr(gemm, "in_sharding_b", None)
-    if in_sharding_a is not None:
+    if face_raw_a:
+        from jax.sharding import NamedSharding, PartitionSpec as P
+        A = lax.with_sharding_constraint(A, NamedSharding(gemm.mesh, P(None, "x", None, "y")))
+    elif in_sharding_a is not None:
         A = lax.with_sharding_constraint(A, in_sharding_a)
     if face_raw_b:
         from jax.sharding import NamedSharding, PartitionSpec as P
@@ -336,7 +372,8 @@ def _gt_band_range(band_range, k_unfold_plan, n_parent: int, nb: int, *,
 
 def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gemm=None,
                     k_unfold_plan, real_weights=None, band_range=None,
-                    prepared_active_gemm=None, right=None, conj_right: bool = False) -> ParentGreen:
+                    prepared_active_gemm=None, right=None, conj_right: bool = False,
+                    left_is_nmu: bool | None = None) -> ParentGreen:
     """The parent Green and its antiunitary partner, before the typed unfold (see :class:`ParentGreen`).
 
     ``right``: the right operand formed once by the caller
@@ -345,6 +382,21 @@ def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gem
     is then ``conj(A·diag(conj w)·B)``, the same two operands at conjugate
     weights, so no conjugated face is formed.
     """
+    from .subtile_stream import is_psi_nmu_sharding
+    if left_is_nmu is not None:
+        use_left_nmu = bool(left_is_nmu)
+    elif psi_xn is None or psi_xn is psi_yr:
+        use_left_nmu = True
+    elif is_psi_nmu_sharding(psi_xn):
+        use_left_nmu = (
+            psi_yr is None
+            or tuple(int(v) for v in psi_xn.shape[:3]) == tuple(int(v) for v in psi_yr.shape[:3])
+        )
+    else:
+        use_left_nmu = False
+    if psi_xn is None:
+        psi_xn = psi_yr
+    nb_xn = int(psi_xn.shape[1]) if use_left_nmu else int(psi_xn.shape[-1])
     if right is not None:
         if gemm is None or Gij is not None or phases is None:
             raise ValueError("build_G_parents(right=...) takes a GEMM plan and band phases")
@@ -356,13 +408,15 @@ def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gem
             G, partner = _build_G_face(
                 psi_xn, None, gemm=gemm, phases=phases, mesh=k_unfold_plan.mesh_xy,
                 band_range=band_range, prepared_active_gemm=prepared_active_gemm,
-                n_full=k_unfold_plan.n_full, right=right, conj_right=conj_right, pair=True)
+                n_full=k_unfold_plan.n_full, right=right, conj_right=conj_right,
+                pair=True, left_is_nmu=use_left_nmu)
             return ParentGreen(G, partner)
 
         def build(w, br=band_range):
             return _build_G_face(psi_xn, None, gemm=gemm, phases=w, mesh=k_unfold_plan.mesh_xy,
                                  band_range=br, prepared_active_gemm=prepared_active_gemm,
-                                 n_full=k_unfold_plan.n_full, right=right, conj_right=conj_right)
+                                 n_full=k_unfold_plan.n_full, right=right, conj_right=conj_right,
+                                 left_is_nmu=use_left_nmu)
         G = build(phases)
         if not has_antiunitary_rows(k_unfold_plan):
             return ParentGreen(G, None)
@@ -372,7 +426,7 @@ def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gem
         if real_weights is not False:
             raise ValueError("build_G_parents(right=...) states real_weights")
         gt_band_range = _gt_band_range(
-            band_range, k_unfold_plan, int(psi_xn.shape[0]), int(psi_xn.shape[-1]),
+            band_range, k_unfold_plan, int(psi_xn.shape[0]), nb_xn,
             gemm=gemm, prepared_active_gemm=prepared_active_gemm)
         is_real_phase = jnp.all(jnp.imag(phases) == 0)
         partner = jax.lax.cond(
@@ -396,20 +450,22 @@ def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gem
         # conj(G) exactly, so no device predicate is needed.
         G, transposed = _build_G_face(psi_xn, psi_yr, gemm=gemm, phases=phases,
                                       mesh=k_unfold_plan.mesh_xy, band_range=band_range,
-                                      n_full=k_unfold_plan.n_full, pair=True)
+                                      n_full=k_unfold_plan.n_full, pair=True,
+                                      left_is_nmu=use_left_nmu)
         return ParentGreen(G, transposed)
     G = _build_G_face(psi_xn, psi_yr, gemm=gemm, Gij=Gij, phases=phases,
                       mesh=k_unfold_plan.mesh_xy,
                       band_range=band_range,
                       prepared_active_gemm=prepared_active_gemm,
-                      n_full=k_unfold_plan.n_full)
+                      n_full=k_unfold_plan.n_full,
+                      left_is_nmu=use_left_nmu)
     transposed = None
     if antiunitary:
         if (real_weights is True or phases is None
                 or not jnp.issubdtype(phases.dtype, jnp.complexfloating)):
             return ParentGreen(G, None, conj_partner=True)
         gt_band_range = _gt_band_range(
-            band_range, k_unfold_plan, int(psi_xn.shape[0]), int(psi_xn.shape[-1]),
+            band_range, k_unfold_plan, int(psi_xn.shape[0]), nb_xn,
             gemm=gemm, prepared_active_gemm=prepared_active_gemm)
         if real_weights is False:
             is_real_phase = jnp.all(jnp.imag(phases) == 0)
@@ -421,7 +477,8 @@ def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gem
                                         mesh=k_unfold_plan.mesh_xy,
                                         band_range=gt_band_range,
                                         prepared_active_gemm=prepared_active_gemm,
-                                        n_full=k_unfold_plan.n_full),
+                                        n_full=k_unfold_plan.n_full,
+                                        left_is_nmu=use_left_nmu),
                 operand=None)
         else:
             transposed = jax.lax.cond(
@@ -432,14 +489,16 @@ def build_G_parents(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face', gem
                                         mesh=k_unfold_plan.mesh_xy,
                                         band_range=gt_band_range,
                                         prepared_active_gemm=prepared_active_gemm,
-                                        n_full=k_unfold_plan.n_full),
+                                        n_full=k_unfold_plan.n_full,
+                                        left_is_nmu=use_left_nmu),
                 lambda _: jnp.conj(G), operand=None)
     return ParentGreen(G, transposed)
 
 
 def build_G(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face',
            gemm=None, k_unfold_plan=None, right_k_unfold_plan=None, real_weights=None,
-           band_range=None, prepared_active_gemm=None, conjugate=False):
+           band_range=None, prepared_active_gemm=None, conjugate=False,
+           left_is_nmu: bool | None = None):
     """Build parent operators and transport both typed endpoints without processor exchange.
 
     The Green is centroid-major ``(nk, mu, s, nu, s')`` on parents and on
@@ -453,11 +512,13 @@ def build_G(psi_xn, psi_yr, *, Gij=None, phases=None, layout='face',
             raise ValueError("build_G requires a GEMM plan or typed parent plan-provided GEMM callable.")
         G = _build_G_face(psi_xn, psi_yr, gemm=gemm, Gij=Gij, phases=phases,
                           band_range=band_range,
-                          prepared_active_gemm=prepared_active_gemm)
+                          prepared_active_gemm=prepared_active_gemm,
+                          left_is_nmu=left_is_nmu)
         return jnp.conj(G) if conjugate else G
     pg = build_G_parents(psi_xn, psi_yr, Gij=Gij, phases=phases, layout=layout, gemm=gemm,
                          k_unfold_plan=k_unfold_plan, real_weights=real_weights,
-                         band_range=band_range, prepared_active_gemm=prepared_active_gemm)
+                         band_range=band_range, prepared_active_gemm=prepared_active_gemm,
+                         left_is_nmu=left_is_nmu)
     return k_unfold_plan.unfold_operator(
         pg.G, operator_transpose=pg.partner(), right_plan=right_k_unfold_plan,
         conjugate=conjugate)
@@ -580,7 +641,8 @@ def build_G_tau(psi_xn, psi_yr, enk, t, *, e_ref=0.0, mask=None,
                 layout='face', gemm=None, k_unfold_plan=None, band_range=None,
                 trim_zero_bands=False, prepared_active_gemm=None,
                 conjugate=False, unfold=True, right_k_unfold_plan=None,
-                real_weights=None, right=None, conj_right: bool = False):
+                real_weights=None, right=None, conj_right: bool = False,
+                left_is_nmu: bool | None = None):
     """Contract phases exp(-t*(energy-reference)) with energy windows, identity masks and signed weights.
 
     ``unfold=False`` returns the :class:`ParentGreen` pair instead of the
@@ -631,13 +693,13 @@ def build_G_tau(psi_xn, psi_yr, enk, t, *, e_ref=0.0, mask=None,
             psi_xn, psi_yr, phases=phases, layout=layout, gemm=gemm,
             k_unfold_plan=k_unfold_plan, real_weights=real_weights,
             band_range=band_range, prepared_active_gemm=prepared_active_gemm,
-            right=right, conj_right=conj_right)
+            right=right, conj_right=conj_right, left_is_nmu=left_is_nmu)
     return build_G(
         psi_xn, psi_yr, phases=phases, layout=layout, gemm=gemm,
         k_unfold_plan=k_unfold_plan, right_k_unfold_plan=right_k_unfold_plan,
         real_weights=real_weights,
         band_range=band_range, prepared_active_gemm=prepared_active_gemm,
-        conjugate=conjugate)
+        conjugate=conjugate, left_is_nmu=left_is_nmu)
 
 
 def _green_terms(*, n_parent, n_rmu, ns, n_band, mesh, n_right=None):

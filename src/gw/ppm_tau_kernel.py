@@ -486,8 +486,9 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
     from distrib_la import gemm_plan
     from .greens_function_kernel import (build_G_parents, has_antiunitary_rows,
                                          sigma_kconv_scratch, uses_device_conj_b)
-    from .subtile_stream import (GREEN_ROWS_SPEC, orbit_cuts, projection_complete,
-                                 scan_passes, window_green_rows, window_load, window_load_2d,
+    from .subtile_stream import (GREEN_ROWS_SPEC, is_psi_nmu_sharding, orbit_cuts,
+                                 projection_complete, scan_passes, window_green_rows,
+                                 window_load, window_load_2d, window_mun_rows_from_nmu,
                                  window_rows, window_tables, window_tables_2d, _window_table)
 
     kgrid = tuple(int(v) for v in kgrid)
@@ -595,13 +596,19 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
 
     def _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                     E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load,
-                    pass_w_fn, slab_windows=None, col_spec=None):
+                    pass_w_fn, slab_windows=None, col_spec=None,
+                    left_face_is_nmu: bool = False):
         if load is None or g_load is None:
             raise ValueError("Sigma tau: W on the q wedge and the Green kconv call need their device "
                              "load tables (load, g_load = sigma_kconv_tables)")
         # Axis operands arrive preformed; face operands remain the borrowed
-        # canonical arrays, including the right face's separate spin axis.
-        rows_spec = GREEN_ROWS_SPEC if sum_layout == "axis" else P(None, None, "x", "y")
+        # canonical arrays (1x psi_nmu or 2x psi_mun), including the right face's separate spin axis.
+        if sum_layout == "axis":
+            rows_spec = GREEN_ROWS_SPEC
+        elif left_face_is_nmu:
+            rows_spec = P(None, "x", None, "y")
+        else:
+            rows_spec = P(None, None, "x", "y")
         right_spec = P(None, None, "y") if sum_layout == "axis" else P(None, "x", None, "y")
         rows_all = jax.lax.with_sharding_constraint(psi_coh_xn, NamedSharding(mesh_xy, rows_spec))
         g_right = jax.lax.with_sharding_constraint(psi_coh_yr, NamedSharding(mesh_xy, right_spec))
@@ -626,7 +633,8 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
         output_bounds = (None if output_blocks == (None,) else _window_table(tuple(
             (b[0], b[0] + (b[3] - 1) * b[2] + b[1]) for b in output_blocks)))
 
-        def one_pass(accs, W, Wt, rows, left, w_load, g_pass, rows_live=None):
+        def one_pass(accs, W, Wt, rows, left, w_load, g_pass, rows_live=None,
+                     pass_left_nmu: bool = False):
             # ``rows_live``: a padded window's live rows [lo, hi); the
             # k-convolutions skip the rest and return them zero.
             # With use_fused_w=True, Mode 9 scalar W unfold+IFFT is fused directly
@@ -647,7 +655,7 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                     phases=phases_all, layout=sum_layout, gemm=gemm,
                     k_unfold_plan=k_unfold_plan, real_weights=static_rw,
                     band_range=bounds_b, right=g_right if sum_layout == "axis" else None,
-                    conj_right=use_conj_right)
+                    conj_right=use_conj_right, left_is_nmu=pass_left_nmu)
                 if output_blocks == (None,):
                     sigma = _call_conv(G.G, G.transpose, conj_partner=G.conj_partner,
                                        live_in=rows_live)
@@ -705,8 +713,12 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
 
         def green_window(s=None):
             if sum_layout == "axis":
-                return window_green_rows(rows, mesh_xy, s, None if s is None else R)
-            return rows if s is None else window_rows(rows, mesh_xy, s, R, axis=2, spec=rows_spec)
+                return window_green_rows(rows, mesh_xy, s, None if s is None else R), False
+            if left_face_is_nmu:
+                if s is None:
+                    return rows, True
+                return window_mun_rows_from_nmu(rows, mesh_xy, s, R, input_layout="face"), False
+            return (rows if s is None else window_rows(rows, mesh_xy, s, R, axis=2, spec=rows_spec)), False
 
         if slab_windows is not None:
             def _slab_step(accs_cur, row_spec):
@@ -723,12 +735,14 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                     else:
                         w_pass = window_load(load, mesh_xy, s_full, lo, hi, R)
                         g_pass = window_load(g_load, mesh_xy, s_full, lo, hi, R, ns)
+                    g_rows, g_nmu = green_window(psi_s)
                     return one_pass(
-                        a, Wp, Wtp, green_window(psi_s),
+                        a, Wp, Wtp, g_rows,
                         jnp.conj(window_rows(left_all, mesh_xy, psi_s, R, axis=3, live=(lo, hi))),
                         w_pass,
                         g_pass,
                         jnp.stack([lo, hi]).astype(jnp.int32),
+                        pass_left_nmu=g_nmu,
                     )
 
                 return jax.lax.cond(hi > lo, _do_pass, lambda a: a, accs_cur), None
@@ -736,7 +750,9 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             accs, _ = jax.lax.scan(_slab_step, accs, slab_windows, unroll=1)
         elif whole:
             Wp, Wtp = pass_w_fn(None)
-            accs = one_pass(accs, Wp, Wtp, green_window(), jnp.conj(left_all), load, g_load)
+            g_rows, g_nmu = green_window()
+            accs = one_pass(accs, Wp, Wtp, g_rows, jnp.conj(left_all), load, g_load,
+                            pass_left_nmu=g_nmu)
         else:
             def step(s, lo, hi, accs):
                 # The pass's window: W's and the ψ rows, the projection rows
@@ -744,11 +760,13 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
                 # XLA never materializes a second full left_all copy), and both
                 # tables cut there.
                 Wp, Wtp = pass_w_fn(s)
-                return one_pass(accs, Wp, Wtp, green_window(s),
+                g_rows, g_nmu = green_window(s)
+                return one_pass(accs, Wp, Wtp, g_rows,
                                 jnp.conj(window_rows(left_all, mesh_xy, s, R, axis=3, live=(lo, hi))),
                                 window_load(load, mesh_xy, s, lo, hi, R),
                                 window_load(g_load, mesh_xy, s, lo, hi, R, ns),
-                                jnp.stack([lo, hi]).astype(jnp.int32))
+                                jnp.stack([lo, hi]).astype(jnp.int32),
+                                pass_left_nmu=g_nmu)
             accs = scan_passes(windows, step, accs)
         if defer_finish:
             if brackets is None:
@@ -760,61 +778,91 @@ def _sigma_subtile_kernel(*, mesh_xy, kgrid, brackets, face_shape, face_band_ext
             return finish(accs)
         return _finish_brackets(finish, accs, n_live, live_idx, n_br, n_parent, nb_sig, mesh_xy)
 
-    def _kernel_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                     E_A, mask_A, E_min, E_max, E_ref_A, t_node, W_q, W_pt=None, load=None,
-                     g_load=None, slab_windows=None, col_spec=None):
-        def _pass_w(s):
-            if s is None:
-                return W_q, W_pt
-            return (
-                window_rows(W_q, mesh_xy, s, R, axis=1, spec=w_spec),
-                None if W_pt is None else window_rows(W_pt, mesh_xy, s, R, axis=1, spec=w_spec),
-            )
-        return _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                           E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load, _pass_w,
-                           slab_windows=slab_windows, col_spec=col_spec)
+    def _make_kernel_impl(left_face_is_nmu: bool):
+        def _kernel_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                         E_A, mask_A, E_min, E_max, E_ref_A, t_node, W_q, W_pt=None, load=None,
+                         g_load=None, slab_windows=None, col_spec=None):
+            def _pass_w(s):
+                if s is None:
+                    return W_q, W_pt
+                return (
+                    window_rows(W_q, mesh_xy, s, R, axis=1, spec=w_spec),
+                    None if W_pt is None else window_rows(W_pt, mesh_xy, s, R, axis=1, spec=w_spec),
+                )
+            return _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                               E_A, mask_A, E_min, E_max, E_ref_A, t_node, load, g_load, _pass_w,
+                               slab_windows=slab_windows, col_spec=col_spec,
+                               left_face_is_nmu=left_face_is_nmu)
 
-    from distrib_la import cuda_lhs_jit
-    _sig_jit = (partial(cuda_lhs_jit, mesh_xy) if sum_layout == "face" else jax.jit)
-    if energy_windows:
-        kernel = partial(_sig_jit, donate_argnums=(10,))(_kernel_impl)
-    else:
+        from distrib_la import cuda_lhs_jit
+        _sig_jit = (partial(cuda_lhs_jit, mesh_xy) if sum_layout == "face" else jax.jit)
+        if energy_windows:
+            return partial(_sig_jit, donate_argnums=(10,))(_kernel_impl)
         _donate_w = () if static else (8,)
 
         @partial(_sig_jit, donate_argnums=_donate_w)
-        def kernel(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                   E_A, mask_A, E_ref_A, t_node, W_q, W_pt=None, load=None, g_load=None,
-                   slab_windows=None, col_spec=None):
+        def _k(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+               E_A, mask_A, E_ref_A, t_node, W_q, W_pt=None, load=None, g_load=None,
+               slab_windows=None, col_spec=None):
             return _kernel_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                                 E_A, mask_A, None, None, E_ref_A, t_node, W_q, W_pt, load,
                                 g_load, slab_windows=slab_windows, col_spec=col_spec)
+        return _k
+
+    _k_mun = _make_kernel_impl(False)
+    if sum_layout == "face":
+        _k_nmu = _make_kernel_impl(True)
+
+        class _SigmaFaceKernelDispatch:
+            def _pick(self, psi_coh_xn):
+                if is_psi_nmu_sharding(psi_coh_xn):
+                    return _k_nmu
+                return _k_mun
+
+            def __call__(self, *args, **kwargs):
+                return self._pick(args[0])(*args, **kwargs)
+
+            def lower(self, *args, **kwargs):
+                return self._pick(args[0]).lower(*args, **kwargs)
+
+            def trace(self, *args, **kwargs):
+                return self._pick(args[0]).trace(*args, **kwargs)
+
+        kernel = _SigmaFaceKernelDispatch()
+    else:
+        kernel = _k_mun
     if not static and not energy_windows:
         w_partner_needed = bool(np.any(np.asarray(w_tables.trs)))
         w_out_sharding = NamedSharding(mesh_xy, w_spec)
 
-        def _pole_tau_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                           E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
-                           phase_real, E_ref_A, E_ref_B, load, g_load, t_node,
-                           active_count=None, slab_windows=None, col_spec=None):
-            def _pass_w(s):
-                rw = None if s is None else (s, R, mesh_xy)
-                if w_partner_needed:
-                    Wp, Wtp = build_shared_w_tau(
+        def _make_pole_tau_impl(left_face_is_nmu: bool):
+            def _pole_tau_impl(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                               E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
+                               phase_real, E_ref_A, E_ref_B, load, g_load, t_node,
+                               active_count=None, slab_windows=None, col_spec=None):
+                def _pass_w(s):
+                    rw = None if s is None else (s, R, mesh_xy)
+                    if w_partner_needed:
+                        Wp, Wtp = build_shared_w_tau(
+                            B_poles, Omega_poles, pole_indices, bounds,
+                            phase_real, E_ref_B, t_node, active_count,
+                            with_partner=True, row_window=rw)
+                        return (jax.lax.with_sharding_constraint(Wp, w_out_sharding),
+                                jax.lax.with_sharding_constraint(Wtp, w_out_sharding))
+                    Wp = build_shared_w_tau(
                         B_poles, Omega_poles, pole_indices, bounds,
                         phase_real, E_ref_B, t_node, active_count,
-                        with_partner=True, row_window=rw)
-                    return (jax.lax.with_sharding_constraint(Wp, w_out_sharding),
-                            jax.lax.with_sharding_constraint(Wtp, w_out_sharding))
-                Wp = build_shared_w_tau(
-                    B_poles, Omega_poles, pole_indices, bounds,
-                    phase_real, E_ref_B, t_node, active_count,
-                    row_window=rw)
-                return jax.lax.with_sharding_constraint(Wp, w_out_sharding), None
-            return _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                               E_A, mask_A, None, None, E_ref_A, t_node, load, g_load,
-                               _pass_w, slab_windows=slab_windows, col_spec=col_spec)
+                        row_window=rw)
+                    return jax.lax.with_sharding_constraint(Wp, w_out_sharding), None
+                return _run_passes(psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                                   E_A, mask_A, None, None, E_ref_A, t_node, load, g_load,
+                                   _pass_w, slab_windows=slab_windows, col_spec=col_spec,
+                                   left_face_is_nmu=left_face_is_nmu)
+            return _pole_tau_impl
 
-        kernel._pole_tau_kernel = _pole_tau_impl
+        kernel._pole_tau_kernel = _make_pole_tau_impl(False)
+        if sum_layout == "face":
+            kernel._pole_tau_kernel_nmu = _make_pole_tau_impl(True)
         kernel._has_col_subtile = has_col_subtile
     price["R"] = int(R)
     price["nu_eff"] = int(nu_eff)
@@ -1058,39 +1106,43 @@ def get_shared_sigma_tau_kernel(
     if _sigma_kij is None and sigma_kij in _sigma_shared_tau_kernel_cache:
         return _sigma_shared_tau_kernel_cache[sigma_kij]
     stream_tau = getattr(sigma_kij, "_pole_tau_kernel", None)
+    stream_tau_nmu = getattr(sigma_kij, "_pole_tau_kernel_nmu", None)
     has_col_subtile = bool(getattr(sigma_kij, "_has_col_subtile", False))
     if stream_tau is not None:
-        if pole_slab_spec is not None and has_col_subtile:
-            @jax.jit
-            def _tau(
-                psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
-                phase_real, E_ref_A, E_ref_B, g_load, slab_windows, col_spec,
-                t_node, active_count=None,
-            ):
-                B_vals, load = _wedge_residues(B_poles)
-                return stream_tau(
+        def _build_stream_tau(st_fn):
+            if pole_slab_spec is not None and has_col_subtile:
+                @jax.jit
+                def _t(
                     psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                    E_A, mask_A, B_vals, Omega_poles, pole_indices, bounds,
-                    phase_real, E_ref_A, E_ref_B, load, g_load, t_node,
-                    active_count, slab_windows, col_spec)
-        elif pole_slab_spec is not None:
-            @jax.jit
-            def _tau(
-                psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
-                phase_real, E_ref_A, E_ref_B, g_load, slab_windows,
-                t_node, active_count=None,
-            ):
-                B_vals, load = _wedge_residues(B_poles)
-                return stream_tau(
+                    E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
+                    phase_real, E_ref_A, E_ref_B, g_load, slab_windows, col_spec,
+                    t_node, active_count=None,
+                ):
+                    B_vals, load = _wedge_residues(B_poles)
+                    return st_fn(
+                        psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                        E_A, mask_A, B_vals, Omega_poles, pole_indices, bounds,
+                        phase_real, E_ref_A, E_ref_B, load, g_load, t_node,
+                        active_count, slab_windows, col_spec)
+                return _t
+            if pole_slab_spec is not None:
+                @jax.jit
+                def _t(
                     psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
-                    E_A, mask_A, B_vals, Omega_poles, pole_indices, bounds,
-                    phase_real, E_ref_A, E_ref_B, load, g_load, t_node,
-                    active_count, slab_windows)
-        else:
+                    E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
+                    phase_real, E_ref_A, E_ref_B, g_load, slab_windows,
+                    t_node, active_count=None,
+                ):
+                    B_vals, load = _wedge_residues(B_poles)
+                    return st_fn(
+                        psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
+                        E_A, mask_A, B_vals, Omega_poles, pole_indices, bounds,
+                        phase_real, E_ref_A, E_ref_B, load, g_load, t_node,
+                        active_count, slab_windows)
+                return _t
+
             @jax.jit
-            def _tau(
+            def _t(
                 psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                 E_A, mask_A, B_poles, Omega_poles, pole_indices, bounds,
                 phase_real, E_ref_A, E_ref_B, g_load, t_node, active_count=None,
@@ -1098,10 +1150,55 @@ def get_shared_sigma_tau_kernel(
                 # ``g_load``: the Green kconv call's placed tables on the q wedge
                 # (:func:`sigma_kconv_tables`).
                 B_vals, load = _wedge_residues(B_poles)
-                return stream_tau(
+                return st_fn(
                     psi_coh_xn, psi_coh_yr, psi_proj_xr, psi_proj_yn,
                     E_A, mask_A, B_vals, Omega_poles, pole_indices, bounds,
                     phase_real, E_ref_A, E_ref_B, load, g_load, t_node, active_count)
+            return _t
+
+        _tau_mun = _build_stream_tau(stream_tau)
+        if stream_tau_nmu is not None:
+            from .subtile_stream import is_psi_nmu_sharding
+            _tau_nmu = _build_stream_tau(stream_tau_nmu)
+            _fs_nmu = (
+                (int(face_shape[1]), int(face_shape[3]), int(face_shape[2]))
+                if face_shape is not None else None
+            )
+            _fs_mun = (
+                (int(face_shape[3]), int(face_shape[2]), int(face_shape[1]))
+                if face_shape is not None else None
+            )
+
+            class _TauFaceDispatch:
+                def _pick(self, psi_coh_xn, psi_coh_yr=None):
+                    if is_psi_nmu_sharding(psi_coh_xn):
+                        return _tau_nmu
+                    if psi_coh_yr is not None and (
+                        psi_coh_xn is psi_coh_yr
+                        or (
+                            _fs_nmu is not None
+                            and tuple(int(v) for v in psi_coh_xn.shape[1:]) == _fs_nmu
+                            and tuple(int(v) for v in psi_coh_xn.shape[1:]) != _fs_mun
+                        )
+                    ):
+                        return _tau_nmu
+                    return _tau_mun
+
+                def __call__(self, *args, **kwargs):
+                    yr = args[1] if len(args) > 1 else kwargs.get("psi_coh_yr")
+                    return self._pick(args[0], yr)(*args, **kwargs)
+
+                def lower(self, *args, **kwargs):
+                    yr = args[1] if len(args) > 1 else kwargs.get("psi_coh_yr")
+                    return self._pick(args[0], yr).lower(*args, **kwargs)
+
+                def trace(self, *args, **kwargs):
+                    yr = args[1] if len(args) > 1 else kwargs.get("psi_coh_yr")
+                    return self._pick(args[0], yr).trace(*args, **kwargs)
+
+            _tau = _TauFaceDispatch()
+        else:
+            _tau = _tau_mun
     else:
         q_mu_sharding = NamedSharding(mesh_xy, P(None, "x", "y"))
         # On the q wedge W(τ) is read by the pair-transpose rule: an antiunitary

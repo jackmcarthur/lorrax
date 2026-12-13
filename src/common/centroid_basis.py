@@ -282,26 +282,29 @@ class PackedCentroidBasis:
         return canonical[forward]
 
     @lru_cache(maxsize=None)
-    def _axis_jit(self, axis: int, spec: P, common: int, target: int):
+    def _axis_jit(self, axis: int, spec: P, common: int, target: int,
+                  consume: bool = False):
         """Keep one compiled I/O permutation per ``(basis, axis, spec, common, target)``.
 
         Passing the permutation vector as a runtime ``P()`` operand shares one
         compiled executable across ``pack_axis`` and ``unpack_axis`` whenever
         ``n_packed == n_canonical``.
         """
-        @jax.jit
+        @partial(jax.jit, donate_argnums=(0,) if consume else ())
         def kernel(arr, source):
             return _permute_sharded_axis(
                 arr, axis, source, self.mesh_xy, spec, pad_to=common,
                 crop_to=target)
         return kernel
 
-    def _axis_program(self, axis: int, spec: P, unpack: bool, *, traced: bool = False):
+    def _axis_program(self, axis: int, spec: P, unpack: bool, *,
+                      traced: bool = False, consume: bool = False):
         """Return ``(jit_kernel, (source_arg,))`` for one axis conversion."""
         n_shards = self._shards(spec, axis)
         common = max(self.n_canonical, self.n_packed) // n_shards
         target = (self.n_canonical if unpack else self.n_packed) // n_shards
-        return (self._axis_jit(axis, spec, common, target),
+        return (self._axis_jit(axis, spec, common, target,
+                               consume=bool(consume and not traced)),
                 (self._source_arg(n_shards, unpack, traced=traced),))
 
     def _axis_kernel(self, axis, spec, unpack):
@@ -417,7 +420,7 @@ class PackedCentroidBasis:
             return kernel(op, *extra)
         return _run
 
-    def pack_axis(self, arr, axis: int, *, spec=None):
+    def pack_axis(self, arr, axis: int, *, spec=None, consume: bool = False):
         """Canonical suffix-padded carrier → packed, on one sharded axis."""
         if self.is_identity:
             return arr
@@ -428,14 +431,17 @@ class PackedCentroidBasis:
                 f"centroid basis: pack_axis expects the canonical carrier "
                 f"{self.n_canonical} on axis {axis}; got {arr.shape}.")
         traced = isinstance(arr, jax.core.Tracer)
-        kernel, extra = self._axis_program(axis, spec, False, traced=traced)
-        if not traced:
-            hit = _compiled_basis_lookup(kernel, arr)
-            if hit is not None:
-                return hit(arr, *extra)
-        return kernel(arr, *extra)
+        kernel, extra = self._axis_program(
+            axis, spec, False, traced=traced, consume=consume)
+        hit = None if (traced or consume) else _compiled_basis_lookup(kernel, arr)
+        out = hit(arr, *extra) if hit is not None else kernel(arr, *extra)
+        if consume and not traced:
+            out.block_until_ready()
+            if not arr.is_deleted():
+                arr.delete()
+        return out
 
-    def unpack_axis(self, arr, axis: int, *, spec=None):
+    def unpack_axis(self, arr, axis: int, *, spec=None, consume: bool = False):
         """Packed → canonical suffix-padded carrier, on one sharded axis."""
         if self.is_identity:
             return arr
@@ -446,12 +452,15 @@ class PackedCentroidBasis:
                 f"centroid basis: unpack_axis expects the packed carrier "
                 f"{self.n_packed} on axis {axis}; got {arr.shape}.")
         traced = isinstance(arr, jax.core.Tracer)
-        kernel, extra = self._axis_program(axis, spec, True, traced=traced)
-        if not traced:
-            hit = _compiled_basis_lookup(kernel, arr)
-            if hit is not None:
-                return hit(arr, *extra)
-        return kernel(arr, *extra)
+        kernel, extra = self._axis_program(
+            axis, spec, True, traced=traced, consume=consume)
+        hit = None if (traced or consume) else _compiled_basis_lookup(kernel, arr)
+        out = hit(arr, *extra) if hit is not None else kernel(arr, *extra)
+        if consume and not traced:
+            out.block_until_ready()
+            if not arr.is_deleted():
+                arr.delete()
+        return out
 
     def pack_operator(self, op, *, spec=None, consume=False):
         """Both centroid axes of a canonical ``(..., mu, nu)`` operator.
