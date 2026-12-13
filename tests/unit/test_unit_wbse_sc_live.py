@@ -549,3 +549,13 @@ def test_ladder_head_fit_certifies_dense_high_energy_continuum():
     o, b = model["Omega_p"], model["B_p"]
     actual = np.sum(2.0 * o * b / (z_check[:, None] ** 2 - o ** 2), axis=1)
     np.testing.assert_allclose(actual, evaluate(z_check)["Wc"], rtol=1e-3, atol=1e-6)
+
+
+def test_sc_iteration_preserves_rpa_pre_unfold_capture_for_tangential_wbse():
+    """SC tangential W_BSE must not discard W0_qmunu pre-unfold capture before final persist."""
+    from pathlib import Path
+
+    src = Path("src/gw/sc_iteration.py").read_text()
+    assert "_keep_rpa_static_w = (rpa_static_w_map is not None)" in src
+    assert "if _fresh_screening and not (_keep_static_w or _keep_rpa_static_w):" in src
+
