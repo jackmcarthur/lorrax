@@ -16,7 +16,7 @@ sharded over all processors.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from typing import Callable, Iterable, Optional
 
 import numpy as np
@@ -108,7 +108,30 @@ def ladder_static_head_identity_live(whead_ry_bohr3, *, cell_volume, kgrid,
                 head_source=str(head_source))
 
 
-_LIVE_DIPOLE_EXTRACT_CACHE: dict = {}
+@lru_cache(maxsize=16)
+def _live_dipole_extract_fn(mesh_xy: Mesh, v_shape: tuple, v0: int, nv: int,
+                            c0: int, nc: int, nvp: int, ncp: int):
+    v_in_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    v_out_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
+    e_in_sh = NamedSharding(mesh_xy, P())
+    d_out_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
+
+    def _extract(v_full, ec, ev):
+        sub = v_full[:, :, c0:c1, v0:v1]
+        if ncp > nc or nvp > nv:
+            sub = jnp.pad(sub, ((0, 0), (0, 0), (0, ncp - nc), (0, nvp - nv)))
+        d = ec[:, :, None] - ev[:, None, :]
+        live = ((jnp.arange(ncp)[None, :, None] < nc)
+                & (jnp.arange(nvp)[None, None, :] < nv))
+        delta = jnp.where(live, d, jnp.inf)
+        return sub.astype(jnp.complex128), delta.astype(jnp.float64)
+
+    c1, v1 = c0 + nc, v0 + nv
+    return jax.jit(
+        _extract,
+        in_shardings=(v_in_sh, e_in_sh, e_in_sh),
+        out_shardings=(v_out_sh, d_out_sh),
+    )
 
 
 def extract_live_head_dipole(
@@ -140,30 +163,8 @@ def extract_live_head_dipole(
         raise ValueError(
             f"extract_live_head_dipole: requested rows [{c0},{c1}) x cols [{v0},{v1}) "
             f"exceed live velocity shape {tuple(v_qp_cart.shape)}")
-    key = (id(mesh_xy), tuple(int(s) for s in v_qp_cart.shape), v0, nv, c0, nc, nvp, ncp)
-    fn = _LIVE_DIPOLE_EXTRACT_CACHE.get(key)
-    if fn is None:
-        v_in_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-        v_out_sh = NamedSharding(mesh_xy, P(None, None, "x", "y"))
-        e_in_sh = NamedSharding(mesh_xy, P())
-        d_out_sh = NamedSharding(mesh_xy, P(None, "x", "y"))
-
-        def _extract(v_full, ec, ev):
-            sub = v_full[:, :, c0:c1, v0:v1]
-            if ncp > nc or nvp > nv:
-                sub = jnp.pad(sub, ((0, 0), (0, 0), (0, ncp - nc), (0, nvp - nv)))
-            d = ec[:, :, None] - ev[:, None, :]
-            live = ((jnp.arange(ncp)[None, :, None] < nc)
-                    & (jnp.arange(nvp)[None, None, :] < nv))
-            delta = jnp.where(live, d, jnp.inf)
-            return sub.astype(jnp.complex128), delta.astype(jnp.float64)
-
-        fn = jax.jit(
-            _extract,
-            in_shardings=(v_in_sh, e_in_sh, e_in_sh),
-            out_shardings=(v_out_sh, d_out_sh),
-        )
-        _LIVE_DIPOLE_EXTRACT_CACHE[key] = fn
+    fn = _live_dipole_extract_fn(
+        mesh_xy, tuple(int(s) for s in v_qp_cart.shape), v0, nv, c0, nc, nvp, ncp)
     return fn(v_qp_cart, eps_c_pad, eps_v_pad)
 
 

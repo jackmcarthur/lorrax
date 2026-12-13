@@ -1978,6 +1978,9 @@ class GWProductionReport(ProductionReport):
                 n_pole_est = max(1, int(round(frac * n_mu)))
         elif mode_str == "mpa":
             n_pole_est = int(getattr(getattr(config, "mpa", None), "n_poles", 0) or 0)
+        _scr_diag = str(getattr(getattr(config, "screening", None), "diagrams", "w_rpa") or "w_rpa")
+        _scr_diag = str(getattr(_scr_diag, "value", _scr_diag)).strip().lower()
+        _nb_zeta_left = max(nb_sigma, nb_chi) if _scr_diag == "w_bse" else nb_sigma
         plan = build_gw_memory_plan(
             nk=nk, nq_irr=nq_irr, nb_sigma=nb_sigma, nb_chi=nb_chi,
             n_mu=n_mu, nspinor=nspinor, mesh_shape=(px, py),
@@ -1992,6 +1995,7 @@ class GWProductionReport(ProductionReport):
             n_pole=n_pole_est, persist_w0=persist_w0,
             include_hartree=include_hartree, self_consistent=is_sc,
             write_zeta_file=write_zeta, restart=restart,
+            nb_zeta_left=_nb_zeta_left,
         )
         self.memory_plan(plan)
         planned = [

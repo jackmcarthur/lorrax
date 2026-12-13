@@ -1484,6 +1484,7 @@ def build_gw_memory_plan(
     write_zeta_file: bool = True,
     restart: bool = False,
     host_budget_bytes: float | None = None,
+    nb_zeta_left: int | None = None,
 ) -> MemoryPlan:
     """Build the universal GWJAX :class:`MemoryPlan`."""
     from gw import stage_inventory as inv
@@ -1504,6 +1505,7 @@ def build_gw_memory_plan(
         compute_mode=str(compute_mode or "tangential").strip().lower(),
         persist_w0=bool(persist_w0), write_zeta_file=bool(write_zeta_file),
         ng_zeta=(int(ng_zeta) if (ng_zeta is not None and int(ng_zeta) > 0) else None),
+        nb_zeta_left=(int(nb_zeta_left) if (nb_zeta_left is not None and int(nb_zeta_left) > 0) else None),
     )
     eval_kw = dict(
         deck=deck, budget_bytes=budget_bytes, linalg=linalg, backend=backend,

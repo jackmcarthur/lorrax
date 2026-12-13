@@ -1572,6 +1572,9 @@ def _solve_qp_stage(
                 ComputeMode.COHSEX,
                 ComputeMode.X_ONLY,
             )
+            and coerce_screening_diagrams(
+                getattr(config.screening, "diagrams", ScreeningDiagrams.W_RPA)
+            ) is ScreeningDiagrams.W_RPA
             and not uses_static_photon_response(config)
             and not _sc_has_hc
         )
