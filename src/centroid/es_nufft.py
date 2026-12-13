@@ -42,6 +42,7 @@ from common.fft_helpers import local_ifftn3
 from common.fourier_plan import LocalFourierPlan
 
 _DEFAULT_CHUNK_BYTES = 16 << 20   # 16 MiB virtual 4D stencil target (<= 2 MiB L2-resident 3D intermediate)
+_MAX_CHUNK_BYTES = 24 << 20       # 24 MiB hard cap so gathers stay resident inside A100's 40 MiB L2 cache
 _PLAN_CACHE: dict = {}            # bounded (max 8) LocalFourierPlan cache keyed by (device_kind, n1, n2, n3, h0, h1, h2)
 _PLAN_CACHE_MAX = 8
 
@@ -279,9 +280,10 @@ def prepare_eval_weights(pts, grid_shape, w: int = 8, beta: float | None = None,
 
 
 def _point_chunk_size(m: int, k_len: int, nc: int, itemsize: int, chunk_bytes: int) -> int:
-    """Byte-driven point chunk size ``m_blk`` so each x-slice gather ``(m_blk, K, K, C)`` fits ``chunk_bytes``."""
+    """Byte-driven point chunk size ``m_blk`` so each x-slice gather ``(m_blk, K, K, C)`` fits ``<= 24 MiB`` L2 cap."""
+    eff_bytes = min(max(1, int(chunk_bytes)), _MAX_CHUNK_BYTES)
     bytes_per_pt = max(1, int(k_len) * int(k_len) * int(nc) * int(itemsize))
-    return max(1, min(int(m), int(chunk_bytes) // bytes_per_pt))
+    return max(1, min(int(m), eff_bytes // bytes_per_pt))
 
 
 def _add2(x, y):
@@ -455,12 +457,13 @@ def eval_nufft(u_grid, pts, w: int = 8, beta: float | None = None, sigma: float 
     """Evaluate 3D ES Type-2 NUFFT at fractional points ``pts (M, 3)`` -> ``(C, M)``, with exact ``custom_vjp``."""
     w_i = int(w)
     b = default_beta(w_i, sigma) if beta is None else float(beta)
+    eff_bytes = min(max(1, int(chunk_bytes)), _MAX_CHUNK_BYTES)
     if weights is not None:
-        return _eval_nufft_raw(u_grid, pts, w_i, b, int(chunk_bytes), weights=weights)
-    key = (w_i, b, int(chunk_bytes))
+        return _eval_nufft_raw(u_grid, pts, w_i, b, eff_bytes, weights=weights)
+    key = (w_i, b, eff_bytes)
     fn = _EVAL_VJP_CACHE.get(key)
     if fn is None:
-        fn = _make_custom_vjp_eval(w_i, b, int(chunk_bytes))
+        fn = _make_custom_vjp_eval(w_i, b, eff_bytes)
         _EVAL_VJP_CACHE[key] = fn
     return fn(u_grid, pts)
 
