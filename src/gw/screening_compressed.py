@@ -786,7 +786,8 @@ def prepare_state(ctx, fields, config, *, mesh=None, wfn=None, sym=None, wedge_t
             log.info(f"  [high-band compressed] field star: {len(star['parent'])} images of "
                      f"{len(fields)} wedge rows, projector transport miss {miss:.1e}")
     return dict(ctx=ctx, fields=fields, freqs=us, n_xi=min(n_xi, grid_n), cache={}, mesh=mesh,
-                kernel_rtol=min(1e-9, float(config.screening.high_band_tol)),
+                kernel_rtol=(float(getattr(config.screening, "high_band_kernel_rtol", 0.0))
+                             or min(1e-9, float(config.screening.high_band_tol))),
                 xi_io=cg.xi_file_io(config, wfn), shared=True, sigma=t3, orbit=orbit, star=star)
 
 
