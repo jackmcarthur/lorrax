@@ -272,17 +272,19 @@ def build_sources(ctx, cells, pts, *, slab_bytes=5e8, mesh=None, xi_io=None, fam
 #  (B5) Chebyshev passes
 # ═══════════════════════════════════════════════════════════════════════
 
-@functools.partial(jax.jit, static_argnames=("sphere_tx", "vector_batch"))
-def _pass_vectors(U, Ub, coef, a, b, hargs, psi_L, e_L, lam_star, *, sphere_tx, vector_batch):
-    """eta_s = Q A_s(H_lift) Q U_b on a column block and M_s[:, :, b] = U^dag eta_s."""
+@functools.partial(jax.jit, static_argnames=("sphere_tx", "vector_batch", "h_precision"))
+def _pass_vectors(U, Ub, coef, a, b, hargs, psi_L, e_L, lam_star, *, sphere_tx, vector_batch,
+                  h_precision="fp64"):
+    """eta_s = Q A_s(H_lift) Q U_b on a column block and M_s[:, :, b] = U^dag eta_s
+    (H applied at ``h_precision``, deck ``high_band_h_precision``, as in the moments route)."""
     from solvers.high_band_resolvent import chebyshev_apply
     from . import high_band_response as hbr
 
     QU = hbr._project(Ub, psi_L)
+    h_apply = hbr._h_apply_at(hargs, h_precision, sphere_tx=sphere_tx, vector_batch=vector_batch)
 
     def apply_lift(X):
-        HX = hbr._h_stack(X, *hargs, sphere_tx=sphere_tx, vector_batch=vector_batch)
-        return hbr._lift(X, HX, psi_L, e_L, lam_star)
+        return hbr._lift(X, h_apply(X), psi_L, e_L, lam_star)
 
     eta = chebyshev_apply(apply_lift, QU, a, b, coef)            # (N_s, nk, nb, ns, ngk)
     eta = jax.vmap(lambda x: hbr._project(x, psi_L))(eta)
@@ -325,7 +327,8 @@ def propagator_vectors(ctx, U, coef, *, block_bytes=6e9, keep_eta=True):
     for i in range(nblk):
         eb, mb = _pass_vectors(U, Up[:, i * nb:(i + 1) * nb], coef, arr["a"], arr["b"],
                                hbr._h_args(arr), arr["psi_L"], arr["e_L"], arr["lam_star"],
-                               sphere_tx=ctx["sphere_tx"], vector_batch=ctx["vector_batch"])
+                               sphere_tx=ctx["sphere_tx"], vector_batch=ctx["vector_batch"],
+                               h_precision=hbr._h_precision(ctx))
         if keep_eta:
             eta, M = _put_block(eta, M, eb, mb, i * nb, axis_eta=2, axis_m=3)
         else:
