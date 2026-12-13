@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import math
 import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from typing import NamedTuple
 
@@ -1043,6 +1045,9 @@ class RouteGHostPipeline:
         self._p0_devs = [self._cached_i32(p0) for p0 in self.p0s]
         self._rings: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
         self._step_ex_cache: dict[tuple, object] = {}
+        self._executor: ThreadPoolExecutor | None = None
+        self._executor_finalizer = None
+        self._active_executor: ThreadPoolExecutor | None = None
         self.h2d_bytes: int = 0
         self.h2d_enqueue_s: float = 0.0
         self.h2d_chunks: int = 0
@@ -1077,6 +1082,14 @@ class RouteGHostPipeline:
             self._scale_ex, _ = _compile_phase(
                 _route_g_stage0_scale_kernel(mesh), d_loc_abs, f64_abs)
             self._inc_one_dev = device_put_process_local_cached(np.float64(1.0), self.rep)
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        """Lazily create and reuse ONE persistent 1-thread H2D executor across mu-batches."""
+        if self._executor is None:
+            ex = ThreadPoolExecutor(max_workers=1, thread_name_prefix="route_g_h2d")
+            self._executor = ex
+            self._executor_finalizer = weakref.finalize(self, ex.shutdown, wait=True)
+        return self._executor
 
     def _cached_i32(self, val: int):
         v = int(val)
@@ -1117,7 +1130,7 @@ class RouteGHostPipeline:
         zero_small_spinors: bool, eff_end: int | None = None,
     ):
         """Stage one ``(n_pc, width, ns, ngk_l)`` host chunk per local device asynchronously."""
-        from common.collectives import put_local_device_shards
+        from common.collectives import _advise_hugepage, put_local_device_shards
         ns_eff = self.ns
         n_pc = self.n_pc
         slot_idx = int(slot) & 1
@@ -1139,7 +1152,11 @@ class RouteGHostPipeline:
                 pair = self._rings.get(rkey)
                 if pair is None:
                     sh = (n_pc, int(width), ns_eff, self.ngk_l)
-                    pair = (np.empty(sh, dtype=np.complex128), np.empty(sh, dtype=np.complex128))
+                    b0_arr = np.empty(sh, dtype=np.complex128)
+                    b1_arr = np.empty(sh, dtype=np.complex128)
+                    _advise_hugepage(b0_arr)
+                    _advise_hugepage(b1_arr)
+                    pair = (b0_arr, b1_arr)
                     self._rings[rkey] = pair
                 buf = pair[slot_idx]
                 if avail == width:
@@ -1162,84 +1179,23 @@ class RouteGHostPipeline:
         self.h2d_chunks += 1
         return out
 
-    def _scan_segment(
-        self,
-        *,
-        acc,
-        host_tiles: dict,
-        p0: int,
-        b_start: int,
-        b_len: int,
-        active_len: int | None,
-        width: int,
-        ph,
-        live,
-        w_a,
-        w_b,
-        both: bool,
-        zero_small_spinors: bool,
-    ):
+    @staticmethod
+    def _segment_steps(
+        *, b_start: int, b_len: int, active_len: int | None, width: int,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], int]:
+        """Compute deterministic ``(abs_b0s, b_offs, eff_end)`` chunk steps for one segment."""
         eff_len = int(b_len) if active_len is None else min(int(b_len), int(active_len))
         if eff_len <= 0:
-            return acc
+            return (), (), int(b_start)
         eff_end = int(b_start) + eff_len
         if eff_len <= width:
-            abs_b0s = (int(b_start),)
-            b_offs = (0,)
-        else:
-            n_bch = -(-eff_len // width)
-            rel_starts = np.arange(n_bch, dtype=np.int32) * width
-            rel_b0s = np.minimum(rel_starts, eff_len - width).astype(np.int32)
-            b_offs = tuple(int(v) for v in (rel_starts - rel_b0s))
-            abs_b0s = tuple(int(v) for v in (rel_b0s + int(b_start)))
-        step_ex = self._get_step_ex(
-            width=width, len_w=int(w_a.shape[0]), w_dtype=w_a.dtype, both=both)
-        n_steps = len(abs_b0s)
-        b0_devs = [self._cached_i32(b0) for b0 in abs_b0s]
-        off_devs = [self._cached_i32(off) for off in b_offs]
-        hi_devs = [self._cached_i32(min(width, eff_end - b0)) for b0 in abs_b0s]
-
-        cur_chunk = self._put_chunk(
-            host_tiles, p0=p0, b0=abs_b0s[0], width=width, slot=0,
-            zero_small_spinors=zero_small_spinors, eff_end=eff_end)
-        prev_tok = None
-        prev_chunk = None
-        try:
-            for k in range(n_steps):
-                if both:
-                    acc, tok = step_ex(
-                        acc, cur_chunk, ph, live, w_a, w_b, b0_devs[k], off_devs[k], hi_devs[k])
-                else:
-                    acc, tok = step_ex(
-                        acc, cur_chunk, ph, live, w_a, b0_devs[k], off_devs[k], hi_devs[k])
-                if prev_tok is not None:
-                    prev_tok.block_until_ready()
-                    if hasattr(prev_chunk, "delete") and not prev_chunk.is_deleted():
-                        prev_chunk.delete()
-                    prev_chunk = None
-                    prev_tok = None
-                if k + 1 < n_steps:
-                    nxt_chunk = self._put_chunk(
-                        host_tiles, p0=p0, b0=abs_b0s[k + 1], width=width,
-                        slot=(k + 1) % 2, zero_small_spinors=zero_small_spinors,
-                        eff_end=eff_end)
-                else:
-                    nxt_chunk = None
-                prev_tok = tok
-                prev_chunk = cur_chunk
-                cur_chunk = nxt_chunk
-            if prev_tok is not None:
-                prev_tok.block_until_ready()
-                if hasattr(prev_chunk, "delete") and not prev_chunk.is_deleted():
-                    prev_chunk.delete()
-                prev_chunk = None
-                prev_tok = None
-        except BaseException:
-            for _c in (prev_chunk, cur_chunk):
-                if _c is not None and hasattr(_c, "delete") and not _c.is_deleted():
-                    _c.delete()
-            raise
-        return acc
+            return (int(b_start),), (0,), eff_end
+        n_bch = -(-eff_len // width)
+        rel_starts = np.arange(n_bch, dtype=np.int32) * width
+        rel_b0s = np.minimum(rel_starts, eff_len - width).astype(np.int32)
+        b_offs = tuple(int(v) for v in (rel_starts - rel_b0s))
+        abs_b0s = tuple(int(v) for v in (rel_b0s + int(b_start)))
+        return abs_b0s, b_offs, eff_end
 
     def run_batch(
         self,
@@ -1261,23 +1217,160 @@ class RouteGHostPipeline:
         r_len: int | None = None,
         zero_small_spinors: bool = False,
     ):
-        """Run Stage 0 (double-buffered async H2D) then dispatch Stages 1-4 via ``planes_ex``."""
+        """Run Stage 0 (1-thread double-buffered async H2D) then dispatch Stages 1-4 via ``planes_ex``."""
         from common.collectives import device_put_process_local_cached
 
+        # Pre-plan the flat chunk sequence across every p0 and Phase-1 -> Phase-2
+        # transition so the dedicated 1-thread H2D producer prefetches across
+        # segment and parent-chunk boundaries with strictly <= 2 chunks (<= 256 MiB)
+        # live in HBM / PJRT pinned memory at any instant.
+        need_r_seg = bool(self.split_lr_psi and (r_len is None or int(r_len) > 0))
+        if need_r_seg and host_tiles_r is None:
+            raise ValueError("RouteGHostPipeline(split_lr_psi=True) requires host_tiles_r")
+
+        chunk_tasks: list[tuple[dict, int, int, int, int]] = []
+        p_plans: list[tuple[int, int, tuple, tuple | None]] = []
+        for p_idx, p0 in enumerate(self.p0s):
+            if self.split_lr_psi:
+                s1_b0s, s1_offs, s1_end = self._segment_steps(
+                    b_start=0, b_len=self.nb_l_tot, active_len=l_len, width=self.nb_c_1)
+                lo1 = len(chunk_tasks)
+                for b0 in s1_b0s:
+                    chunk_tasks.append((host_tiles, p0, b0, self.nb_c_1, s1_end))
+                seg1 = (lo1, s1_b0s, s1_offs, s1_end, self.nb_c_1, w_l, None, False)
+                seg2 = None
+                if need_r_seg:
+                    s2_b0s, s2_offs, s2_end = self._segment_steps(
+                        b_start=0, b_len=self.nb_r_tot, active_len=r_len, width=self.nb_c_2)
+                    lo2 = len(chunk_tasks)
+                    for b0 in s2_b0s:
+                        chunk_tasks.append((host_tiles_r, p0, b0, self.nb_c_2, s2_end))
+                    seg2 = (lo2, s2_b0s, s2_offs, s2_end, self.nb_c_2, w_r, None, False)
+            elif self.equal_windows:
+                s1_b0s, s1_offs, s1_end = self._segment_steps(
+                    b_start=0, b_len=self.nb_l_tot, active_len=l_len, width=self.nb_c_1)
+                lo1 = len(chunk_tasks)
+                for b0 in s1_b0s:
+                    chunk_tasks.append((host_tiles, p0, b0, self.nb_c_1, s1_end))
+                seg1 = (lo1, s1_b0s, s1_offs, s1_end, self.nb_c_1, w_l, None, False)
+                seg2 = None
+            elif self.nb_l_split is not None and 0 < self.nb_l_split < self.nb_l_tot:
+                s1_b0s, s1_offs, s1_end = self._segment_steps(
+                    b_start=0, b_len=self.nb_l_split, active_len=None, width=self.nb_c_1)
+                lo1 = len(chunk_tasks)
+                for b0 in s1_b0s:
+                    chunk_tasks.append((host_tiles, p0, b0, self.nb_c_1, s1_end))
+                seg1 = (lo1, s1_b0s, s1_offs, s1_end, self.nb_c_1, w_l, w_r, True)
+                s2_b0s, s2_offs, s2_end = self._segment_steps(
+                    b_start=self.nb_l_split, b_len=self.nb_l_tot - self.nb_l_split,
+                    active_len=None, width=self.nb_c_2)
+                lo2 = len(chunk_tasks)
+                for b0 in s2_b0s:
+                    chunk_tasks.append((host_tiles, p0, b0, self.nb_c_2, s2_end))
+                seg2 = (lo2, s2_b0s, s2_offs, s2_end, self.nb_c_2, w_r, None, False)
+            else:
+                both_active = (
+                    None if (l_len is None or r_len is None)
+                    else max(int(l_len), int(r_len))
+                )
+                s1_b0s, s1_offs, s1_end = self._segment_steps(
+                    b_start=0, b_len=self.nb_l_tot, active_len=both_active, width=self.nb_c_1)
+                lo1 = len(chunk_tasks)
+                for b0 in s1_b0s:
+                    chunk_tasks.append((host_tiles, p0, b0, self.nb_c_1, s1_end))
+                seg1 = (lo1, s1_b0s, s1_offs, s1_end, self.nb_c_1, w_l, w_r, True)
+                seg2 = None
+            p_plans.append((p_idx, p0, seg1, seg2))
+
+        n_total = len(chunk_tasks)
+        # Pre-resolve all step executables BEFORE submitting async H2D worker
+        # tasks so worker-thread device_put never overlaps XLA compilation.
+        for _p_idx, _p0, _seg1, _seg2 in p_plans:
+            for _seg in (_seg1, _seg2):
+                if _seg is not None and _seg[1]:
+                    _, _, _, _, _w, _wa, _, _both = _seg
+                    self._get_step_ex(
+                        width=_w, len_w=int(_wa.shape[0]), w_dtype=_wa.dtype, both=_both)
+
         with timing.section("zeta_fit.mubatch.host_stage0"):
-            D = None if self.single_chunk else self._zeros_D_ex()
-            for p_idx, p0 in enumerate(self.p0s):
-                p0_dev = self._p0_devs[p_idx]
-                ph = self._ph_ex(kvecs, g3, xmu, p0_dev)
-                D_l = None
-                D_r = None
-                try:
+            executor = self._get_executor() if n_total > 0 else None
+            self._active_executor = executor
+            D = None
+            ph = None
+            D_l = None
+            D_r = None
+            prev_tok = None
+            prev_chunk = None
+            cur_chunk = None
+            nxt_fut = None
+
+            def _submit_task(g_idx: int):
+                t_tiles, t_p0, t_b0, t_w, t_end = chunk_tasks[g_idx]
+                return executor.submit(
+                    self._put_chunk,
+                    t_tiles,
+                    p0=t_p0,
+                    b0=t_b0,
+                    width=t_w,
+                    slot=(g_idx & 1),
+                    zero_small_spinors=zero_small_spinors,
+                    eff_end=t_end,
+                )
+
+            def _evict_prev() -> None:
+                nonlocal prev_tok, prev_chunk
+                if prev_tok is not None:
+                    prev_tok.block_until_ready()
+                    prev_tok = None
+                if prev_chunk is not None:
+                    if hasattr(prev_chunk, "delete") and not prev_chunk.is_deleted():
+                        prev_chunk.delete()
+                    prev_chunk = None
+
+            def _consume_segment(acc, seg_desc, ph_cur):
+                nonlocal prev_tok, prev_chunk, cur_chunk, nxt_fut
+                lo_g, abs_b0s, b_offs, eff_end, width, w_a, w_b, both = seg_desc
+                if not abs_b0s:
+                    return acc
+                step_ex = self._get_step_ex(
+                    width=width, len_w=int(w_a.shape[0]), w_dtype=w_a.dtype, both=both)
+                b0_devs = [self._cached_i32(b0) for b0 in abs_b0s]
+                off_devs = [self._cached_i32(off) for off in b_offs]
+                hi_devs = [self._cached_i32(min(width, eff_end - b0)) for b0 in abs_b0s]
+                for k in range(len(abs_b0s)):
+                    g_idx = lo_g + k
+                    cur_chunk = nxt_fut.result()
+                    nxt_fut = None
+                    if both:
+                        acc, tok = step_ex(
+                            acc, cur_chunk, ph_cur, live, w_a, w_b,
+                            b0_devs[k], off_devs[k], hi_devs[k])
+                    else:
+                        acc, tok = step_ex(
+                            acc, cur_chunk, ph_cur, live, w_a,
+                            b0_devs[k], off_devs[k], hi_devs[k])
+                    # Bounded 2-slot ring eviction: wait for chunk (g - 1) and free its
+                    # slot BEFORE submitting chunk (g + 1) into that same ring slot.
+                    # Never drains eagerly at Phase-1 -> Phase-2 or p0 -> p0+1 boundaries!
+                    _evict_prev()
+                    if g_idx + 1 < n_total:
+                        nxt_fut = _submit_task(g_idx + 1)
+                    prev_tok = tok
+                    prev_chunk = cur_chunk
+                    cur_chunk = None
+                return acc
+
+            try:
+                if n_total > 0:
+                    nxt_fut = _submit_task(0)
+                D = None if self.single_chunk else self._zeros_D_ex()
+                for p_idx, _p0, seg1, seg2 in p_plans:
+                    p0_dev = self._p0_devs[p_idx]
+                    ph = self._ph_ex(kvecs, g3, xmu, p0_dev)
+                    D_l = None
+                    D_r = None
                     if self.split_lr_psi:
-                        D_l = self._scan_segment(
-                            acc=self._zeros_d_loc_ex(), host_tiles=host_tiles, p0=p0,
-                            b_start=0, b_len=self.nb_l_tot, active_len=l_len,
-                            width=self.nb_c_1, ph=ph, live=live, w_a=w_l, w_b=None,
-                            both=False, zero_small_spinors=zero_small_spinors)
+                        D_l = _consume_segment(self._zeros_d_loc_ex(), seg1, ph)
                         inc_val = float(include_l_in_r)
                         if inc_val != 0.0:
                             inc_dev = (
@@ -1287,41 +1380,17 @@ class RouteGHostPipeline:
                             D_r = self._scale_ex(D_l, inc_dev)
                         else:
                             D_r = self._zeros_d_loc_ex()
-                        if r_len is None or int(r_len) > 0:
-                            if host_tiles_r is None:
-                                raise ValueError("RouteGHostPipeline(split_lr_psi=True) requires host_tiles_r")
-                            D_r = self._scan_segment(
-                                acc=D_r, host_tiles=host_tiles_r, p0=p0,
-                                b_start=0, b_len=self.nb_r_tot, active_len=r_len,
-                                width=self.nb_c_2, ph=ph, live=live, w_a=w_r, w_b=None,
-                                both=False, zero_small_spinors=zero_small_spinors)
+                        if seg2 is not None:
+                            D_r = _consume_segment(D_r, seg2, ph)
                     elif self.equal_windows:
-                        D_l = self._scan_segment(
-                            acc=self._zeros_d_loc_ex(), host_tiles=host_tiles, p0=p0,
-                            b_start=0, b_len=self.nb_l_tot, active_len=l_len,
-                            width=self.nb_c_1, ph=ph, live=live, w_a=w_l, w_b=None,
-                            both=False, zero_small_spinors=zero_small_spinors)
-                    elif self.nb_l_split is not None and 0 < self.nb_l_split < self.nb_l_tot:
-                        D_l, D_r = self._scan_segment(
-                            acc=(self._zeros_d_loc_ex(), self._zeros_d_loc_ex()),
-                            host_tiles=host_tiles, p0=p0, b_start=0, b_len=self.nb_l_split,
-                            active_len=None, width=self.nb_c_1, ph=ph, live=live,
-                            w_a=w_l, w_b=w_r, both=True, zero_small_spinors=zero_small_spinors)
-                        D_r = self._scan_segment(
-                            acc=D_r, host_tiles=host_tiles, p0=p0, b_start=self.nb_l_split,
-                            b_len=self.nb_l_tot - self.nb_l_split, active_len=None,
-                            width=self.nb_c_2, ph=ph, live=live, w_a=w_r, w_b=None,
-                            both=False, zero_small_spinors=zero_small_spinors)
+                        D_l = _consume_segment(self._zeros_d_loc_ex(), seg1, ph)
+                    elif seg2 is not None:
+                        D_l, D_r = _consume_segment(
+                            (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph)
+                        D_r = _consume_segment(D_r, seg2, ph)
                     else:
-                        both_active = (
-                            None if (l_len is None or r_len is None)
-                            else max(int(l_len), int(r_len))
-                        )
-                        D_l, D_r = self._scan_segment(
-                            acc=(self._zeros_d_loc_ex(), self._zeros_d_loc_ex()),
-                            host_tiles=host_tiles, p0=p0, b_start=0, b_len=self.nb_l_tot,
-                            active_len=both_active, width=self.nb_c_1, ph=ph, live=live,
-                            w_a=w_l, w_b=w_r, both=True, zero_small_spinors=zero_small_spinors)
+                        D_l, D_r = _consume_segment(
+                            (self._zeros_d_loc_ex(), self._zeros_d_loc_ex()), seg1, ph)
                     if hasattr(ph, "delete") and not ph.is_deleted():
                         ph.delete()
                     ph = None
@@ -1331,17 +1400,43 @@ class RouteGHostPipeline:
                     else:
                         D = (self._scatter_ex(D, D_l, p0_dev) if self.equal_windows
                              else self._scatter_ex(D, D_l, D_r, p0_dev))
-                    # Complete scatter and immediately free Stage-0 buffers before next chunk / planes_ex.
+                    # Complete scatter and immediately free Stage-0 buffers before next chunk / planes_ex
+                    # (while nxt_fut for p0 + 1's first chunk has already overlapped scatter!).
                     D.block_until_ready()
+                    _evict_prev()
                     for _d in (D_l, D_r):
                         if _d is not None and hasattr(_d, "delete") and not _d.is_deleted():
                             _d.delete()
                     D_l = D_r = None
-                except BaseException:
-                    for _arr in (ph, D_l, D_r, D):
-                        if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():
-                            _arr.delete()
-                    raise
+            except BaseException:
+                if nxt_fut is not None:
+                    if not nxt_fut.cancel():
+                        try:
+                            _rem = nxt_fut.result()
+                            if _rem is not None and hasattr(_rem, "delete") and not _rem.is_deleted():
+                                _rem.delete()
+                        except BaseException:
+                            pass
+                    nxt_fut = None
+                for _arr in (cur_chunk, prev_chunk, ph, D_l, D_r, D):
+                    if _arr is not None and hasattr(_arr, "delete") and not _arr.is_deleted():
+                        _arr.delete()
+                self._shutdown_executor()
+                raise
+            finally:
+                if nxt_fut is not None:
+                    if not nxt_fut.cancel():
+                        try:
+                            _rem = nxt_fut.result()
+                            if _rem is not None and hasattr(_rem, "delete") and not _rem.is_deleted():
+                                _rem.delete()
+                        except BaseException:
+                            pass
+                    nxt_fut = None
+                if prev_chunk is not None and hasattr(prev_chunk, "delete") and not prev_chunk.is_deleted():
+                    prev_chunk.delete()
+                    prev_chunk = None
+                self._active_executor = None
 
         with timing.section("zeta_fit.mubatch.planes") as _sec_planes:
             rows = self.planes_ex(D, kvecs, cyl, zt, unf, lt)
@@ -1349,8 +1444,27 @@ class RouteGHostPipeline:
         del D
         return rows
 
+    def __enter__(self) -> "RouteGHostPipeline":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def _shutdown_executor(self) -> None:
+        """Tear down the persistent H2D worker executor (if live)."""
+        self._active_executor = None
+        fin = self._executor_finalizer
+        ex = self._executor
+        self._executor_finalizer = None
+        self._executor = None
+        if fin is not None:
+            fin()
+        elif ex is not None:
+            ex.shutdown(wait=True)
+
     def close(self) -> None:
-        """Release any reusable host ring buffers."""
+        """Shut down persistent H2D worker and release reusable host ring buffers."""
+        self._shutdown_executor()
         self._rings.clear()
 
 

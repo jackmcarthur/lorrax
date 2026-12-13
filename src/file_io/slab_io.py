@@ -19,8 +19,12 @@ from common.collectives import mesh_is_emulated
 from . import h5_journal as _journal
 from .io_timing import DISABLED, SlabIOTiming, enabled as _timing_enabled, timed
 from ._slab_io_ffi import (
+    AdaptiveChunkDecision,
     _FfiBackend,
+    _with_expected_bytes,
+    adaptive_chunk_bytes,
     assert_available,
+    descend_inner_axis_plan,
     mesh_divisible_shape,
     probe_availability,
     probe_read_availability,
@@ -29,8 +33,11 @@ from ._slab_io_ffi import (
 from ._slab_io_rank import StreamedBank, remove_stale_streamed_banks
 
 __all__ = [
+    "AdaptiveChunkDecision",
     "SlabIO",
     "StreamedBank",
+    "adaptive_chunk_bytes",
+    "descend_inner_axis_plan",
     "remove_stale_streamed_banks",
     "assert_available",
     "mesh_divisible_shape",
@@ -49,9 +56,19 @@ class SlabIO:
     before opening ``SlabIO``.
     """
 
-    def __init__(self, path, *, mode: str, mesh=None) -> None:
+    def __init__(
+        self,
+        path,
+        *,
+        mode: str,
+        mesh=None,
+        expected_bytes: int | None = None,
+    ) -> None:
         self.path = str(path) if not isinstance(path, str) else path
         self.mode = mode
+        self.expected_bytes = (
+            None if expected_bytes is None else max(0, int(expected_bytes))
+        )
         if mesh is None:
             raise ValueError(
                 "SlabIO(mesh=...) is required: every slab read and write is "
@@ -71,8 +88,16 @@ class SlabIO:
             from .paths import dvs_reason
             self._dvs = dvs_reason(self.path)
         try:
-            with self._timing.measure("open"):
-                self._backend = backend_cls(self.path, mesh=mesh, mode=mode)
+            with self._timing.measure("open"), _with_expected_bytes(
+                self.expected_bytes if mode == "w" else None
+            ):
+                if backend_cls is _FfiBackend:
+                    self._backend = backend_cls(
+                        self.path, mesh=mesh, mode=mode,
+                        expected_bytes=self.expected_bytes,
+                    )
+                else:
+                    self._backend = backend_cls(self.path, mesh=mesh, mode=mode)
         except BaseException as exc:
             _journal.fail("open", self.path, exc, stack=self._stack, mode=mode)
             self._timing.finish()

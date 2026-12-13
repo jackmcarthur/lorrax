@@ -488,8 +488,9 @@ def test_kernels_keep_vectors_sharded_and_reduce_coefficients_only():
 
     Geometry chosen so a replicated block would show: capacity 24, block 2 x 4, 512 transitions, so a
     rank's basis tile has 24 x 128 = 3072 elements, a whole block 8 x 512 = 4096 and a whole basis
-    12288.  The reductions are ``lxkit.ordered_psum`` of coefficient matrices (an all-gather of the
-    per-rank partials, summed in rank order) and two all-reduces of row norms.
+    12288.  The reductions are ``lxkit.ordered_psum`` of coefficient matrices (native hardware
+    ``all-reduce`` with 0 extra slab memory; ``extend``'s two independent panel Grams fuse into one
+    tuple ``all-reduce``) and two all-reduces of row norms.
     """
     import collections
     import re
@@ -508,11 +509,11 @@ def test_kernels_keep_vectors_sharded_and_reduce_coefficients_only():
     mask = device_put_process_local(np.ones(2 * nb, bool), rep)
     i32 = np.int32
     cases = {                                       # kernel: (callable, operands, collectives)
-        "first": (alg.first, (X0, i32(8)), {"all-gather": 2}),                       # two block Grams
-        "ortho": (alg.ortho, (W, Pb, mask, i32(12), i32(8)), {"all-gather": 6}),     # 4 basis + 2 block Grams
-        "extend": (alg.extend, (W, MW, Pb, Pb, i32(12), i32(8)), {"all-gather": 2}),  # the two panels
+        "first": (alg.first, (X0, i32(8)), {"all-reduce": 2}),                       # two sequential block Grams
+        "ortho": (alg.ortho, (W, Pb, mask, i32(12), i32(8)), {"all-reduce": 6}),     # 4 basis + 2 block Grams
+        "extend": (alg.extend, (W, MW, Pb, Pb, i32(12), i32(8)), {"all-reduce": 1}),  # 2 panels fused into 1 tuple all-reduce
         "restart": (alg.restart, (W, MW, Cc, i32(12), i32(8), Pb), {}),
-        "sigma_gram": (alg.sigma_gram, (X0, X0), {"all-gather": 1}),
+        "sigma_gram": (alg.sigma_gram, (X0, X0), {"all-reduce": 1}),
         "ritz": (ops.ritz, ((), W, MW, Cc, om, i32(12), Pb), {"all-reduce": 2}),     # row norms
         "apply": (ops.apply(4), ((), Pb, Pb, i32(2)), {}),                           # the applier's own only
     }

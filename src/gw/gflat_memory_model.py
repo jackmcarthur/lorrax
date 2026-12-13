@@ -443,18 +443,39 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
 
         need_min = working_set(b_min, 1, 1, n_a)
         b_top = math.ceil(mu / P_) * P_
-        src_cap = min(0.45 * avail, 24.0 * float(TILE_BYTES))
-        fits_src = lambda c: sum(stages(P_ * c, 1, 1, 1)[0].values()) <= src_cap
-        b_val = b_min
-        if fits_src(c_orb):
+        plane = stages(b_min, 1, 1, 1)[2]
+        n_pg = _balanced(n_a, tile_units(plane["plane group"] + plane["k-conv + Z"], n_a))
+        n_grp = -(-n_a // n_pg)
+        base_src_cap = min(0.45 * avail, 24.0 * float(TILE_BYTES))
+
+        def _bisect_b(cap_bytes: float, *, check_plane: bool = False) -> int:
+            def _ok(c: int) -> bool:
+                if sum(stages(P_ * c, 1, 1, 1)[0].values()) > cap_bytes:
+                    return False
+                if check_plane and working_set(P_ * c, n_pg, 1, n_grp) > target:
+                    return False
+                return True
+
+            if not _ok(c_orb):
+                return b_min
             lo, hi = c_orb, b_top // P_
             while lo < hi:
                 mid = (lo + hi + 1) // 2
-                lo, hi = (mid, hi) if fits_src(mid) else (lo, mid - 1)
-            b_val = P_ * lo
-            b_val = max(b_min, math.ceil(math.ceil(mu / math.ceil(mu / b_val)) / P_) * P_)
-        plane = stages(b_val, 1, 1, 1)[2]
-        n_pg = _balanced(n_a, tile_units(plane["plane group"] + plane["k-conv + Z"], n_a))
+                lo, hi = (mid, hi) if _ok(mid) else (lo, mid - 1)
+            b_pick = P_ * lo
+            b_bal = max(b_min, math.ceil(math.ceil(mu / math.ceil(mu / b_pick)) / P_) * P_)
+            if check_plane and b_bal > b_min and working_set(b_bal, n_pg, 1, n_grp) > target:
+                return b_pick
+            return b_bal
+
+        b_val = _bisect_b(base_src_cap, check_plane=False)
+        if streaming_host and math.ceil(mu / b_val) > 16:
+            # High batch counts on host-streaming paths repeat psi(G) PCIe H2D
+            # every batch; unlock up to 0.70 * avail while keeping the owner's
+            # plane stage (c_out=1, n_blk=n_grp) strictly within target.
+            b_wide = _bisect_b(0.70 * avail, check_plane=True)
+            if b_wide > b_val:
+                b_val = b_wide
         plane_tile_bytes = base_total + dev_psi_bytes + min(0.45 * avail, 16.0 * float(TILE_BYTES))
         c_out, n_blk, fits = _plane_stage(
             working_set, target, c_plan=b_val // P_, c_src=b_val // P_,
@@ -522,10 +543,36 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
                 selected_source = 'resident'
                 b_host_staged = False
             elif (not is_cpu) and (psi_bytes <= _HOST_BUDGET_FRACTION * raw_host_budget):
-                selected_source = 'host'
-                b_host_staged = bool(
+                t2_b_host = bool(
                     can_spill_b and ((psi_bytes + c_fac_bytes) <= _HOST_BUDGET_FRACTION * raw_host_budget)
                 )
+                if t2_b_host or (not can_spill_b):
+                    selected_source = 'host'
+                    b_host_staged = t2_b_host
+                elif vq_will_1q:
+                    # B must be host-staged for 1-q V_q anyway; never dump B onto HBM in
+                    # Tier-2 (which crushes mu-batches and explodes H2D traffic).
+                    selected_source = 'host_passes'
+                    b_host_staged = True
+                else:
+                    # Compare Tier-2 (B on HBM) vs Tier-3 (host_passes with B on host):
+                    # promote to Tier-3 whenever Tier-2 fails to fit or moves more H2D / batches.
+                    t2_cand = _size_tier(
+                        'host', dev_psi_bytes=0.0, nb_stage0=nb, base_total=base_with_b)
+                    t3_cand = _size_tier(
+                        'host_passes', dev_psi_bytes=0.0, nb_stage0=nb, base_total=base_no_b)
+                    t2_h2d = float(t2_cand['n_batch']) * float(psi_bytes)
+                    t3_stream = (
+                        2.0 * float(psi_l_bytes) + float(psi_r_extra_bytes)
+                        if nb_r_extra_logical > 0 else 2.0 * float(psi_bytes)
+                    )
+                    t3_h2d = float(t3_cand['n_batch']) * t3_stream
+                    if (not t2_cand['fits']) or (t3_h2d <= t2_h2d) or (t3_cand['n_batch'] < t2_cand['n_batch']):
+                        selected_source = 'host_passes'
+                        b_host_staged = True
+                    else:
+                        selected_source = 'host'
+                        b_host_staged = False
             elif not is_cpu:
                 selected_source = 'host_passes'
                 b_host_staged = bool(can_spill_b)

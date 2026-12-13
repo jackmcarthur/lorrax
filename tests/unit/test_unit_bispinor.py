@@ -524,7 +524,7 @@ from types import SimpleNamespace
 import numpy as np
 
 
-def test_oneshot_writes_sector_matrices_with_identity_rotation(tmp_path):
+def test_oneshot_writes_sector_matrices_with_identity_rotation(tmp_path, caplog):
     import h5py
     from common.units import RYD_TO_EV
     from gw.gw_output import write_oneshot_sigma_lorentz
@@ -548,8 +548,9 @@ def test_oneshot_writes_sector_matrices_with_identity_rotation(tmp_path):
     set_run_provenance(four_current_carrier="pauli_charge_rkb_current_v1",
                        bispinor_transverse_terms=stamp)
     try:
-        path = write_oneshot_sigma_lorentz(cfg(True, True), str(tmp_path), result, sym,
-                                            slices, said.append)
+        with caplog.at_level("INFO", logger="lorrax.card"):
+            path = write_oneshot_sigma_lorentz(cfg(True, True), str(tmp_path), result, sym,
+                                                slices, said.append)
     finally:
         set_run_provenance()
     with h5py.File(path, "r") as h5:
@@ -561,7 +562,7 @@ def test_oneshot_writes_sector_matrices_with_identity_rotation(tmp_path):
                               np.broadcast_to(np.eye(nb), (nk, nb, nb)))
         assert h5.attrs["role"] == "one_shot" and int(h5.attrs["call_index"]) == 0
         assert list(h5.attrs["sectors"]) == ["CC", "CT+TC", "TT"]
-    assert "sigma_lorentz_oneshot.h5" in said[-1]
+    assert any("sigma_lorentz_oneshot.h5" in r.getMessage() for r in caplog.records)
 
 
 def test_debug_writer_runs_after_the_primary_outputs():

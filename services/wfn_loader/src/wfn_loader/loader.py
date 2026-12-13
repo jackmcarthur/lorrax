@@ -336,7 +336,12 @@ class WfnLoader:
         self.sync_read_staging()
         from file_io.mf_header import (
             MfHeader, bind_mf_attrs, kpt_starts, read_mf_header_from_file)
-        broadcast_header = mesh is not None and int(jax.process_count()) > 1
+        # Broadcast WFN metadata from rank 0 whenever running multi-process
+        # (even if mesh is None, e.g. kmeans_cli pre-adopt_mesh) so P ranks
+        # never storm Lustre MDS with concurrent serial h5py opens.
+        broadcast_header = int(jax.process_count()) > 1
+        self._gvecs_shape: tuple[int, ...] | None = None
+        self._gvecs_dtype: np.dtype | None = None
         try:
             if broadcast_header:
                 def _read_header():
@@ -345,9 +350,13 @@ class WfnLoader:
                         hdr_local = read_mf_header_from_file(handle)
                         src = handle.attrs.get("qp_wfn_source", "")
                         src = src.decode() if isinstance(src, bytes) else str(src)
-                    return hdr_local._asdict(), src
+                        gds = handle["wfns/gvecs"]
+                        g_shape = tuple(int(s) for s in gds.shape)
+                        g_dtype = np.dtype(gds.dtype)
+                    return hdr_local._asdict(), src, g_shape, g_dtype
 
-                hdr_dict, self._qp_wfn_source = rank0_read_payload(
+                (hdr_dict, self._qp_wfn_source,
+                 self._gvecs_shape, self._gvecs_dtype) = rank0_read_payload(
                     self._path, stage="wfn_loader.init/header",
                     read=_read_header, mesh=mesh)
                 hdr = MfHeader(**hdr_dict)
@@ -362,6 +371,8 @@ class WfnLoader:
                     self._file_handle["wfns/coeffs"]
                     if self.backend == "eager" else None)
                 self._gvecs_raw_override = self._file_handle["wfns/gvecs"]
+                self._gvecs_shape = tuple(int(s) for s in self._gvecs_raw_override.shape)
+                self._gvecs_dtype = np.dtype(self._gvecs_raw_override.dtype)
 
             # mf_header surface — same names WFNReader exposes (drop-in compat).
             bind_mf_attrs(self, hdr)
@@ -443,9 +454,61 @@ class WfnLoader:
     def _file(self, value) -> None:
         self._file_handle = value
 
+    def _read_gvecs_slice_rank0(self, start: int, end: int) -> np.ndarray:
+        """Read ``wfns/gvecs[start:end]`` on rank 0 alone and broadcast to all ranks.
+
+        Eliminates all-rank concurrent serial ``h5py`` opens (Lustre MDS storm)
+        and avoids keeping a leaked ``_file_handle`` open alongside ``_slab_io``.
+        """
+        from file_io.commit_state import open_h5_settled, rank0_read_payload
+
+        s0, s1 = int(start), int(end)
+
+        def _read_slice():
+            with open_h5_settled(self._path, "r") as handle:
+                return np.asarray(handle["wfns/gvecs"][s0:s1])
+
+        return rank0_read_payload(
+            self._path,
+            stage=f"wfn_loader.gvecs/{s0}:{s1}",
+            read=_read_slice,
+            mesh=self._mesh,
+        )
+
+    def _broadcast_gvecs_all_rank0(self) -> np.ndarray:
+        """Broadcast ``wfns/gvecs`` from rank 0 in bounded <= 64 MiB chunks."""
+        from file_io.commit_state import open_h5_settled, rank0_read_payload
+
+        shape = self._gvecs_shape
+        dtype = self._gvecs_dtype
+        if shape is None or dtype is None:
+            def _read_meta():
+                with open_h5_settled(self._path, "r") as handle:
+                    ds = handle["wfns/gvecs"]
+                    return tuple(int(s) for s in ds.shape), np.dtype(ds.dtype)
+
+            shape, dtype = rank0_read_payload(
+                self._path, stage="wfn_loader.gvecs/shape",
+                read=_read_meta, mesh=self._mesh)
+            self._gvecs_shape, self._gvecs_dtype = shape, dtype
+        total_rows = int(shape[0]) if shape else 0
+        row_bytes = max(1, int(np.dtype(dtype).itemsize) * int(np.prod(shape[1:]) if len(shape) > 1 else 1))
+        chunk_rows = max(1, (64 << 20) // row_bytes)
+        if total_rows <= chunk_rows:
+            return self._read_gvecs_slice_rank0(0, total_rows)
+        out = np.empty(shape, dtype=dtype)
+        for r0 in range(0, total_rows, chunk_rows):
+            r1 = min(r0 + chunk_rows, total_rows)
+            out[r0:r1] = self._read_gvecs_slice_rank0(r0, r1)
+        return out
+
     @property
     def _gvecs_raw(self):
         if self._gvecs_raw_override is not None:
+            return self._gvecs_raw_override
+        if int(jax.process_count()) > 1:
+            self.sync_read_staging()
+            self._gvecs_raw_override = self._broadcast_gvecs_all_rank0()
             return self._gvecs_raw_override
         handle = self._file
         if handle is None:
@@ -573,6 +636,13 @@ class WfnLoader:
     def _run_density_symmetry_check(self) -> None:
         """Check the two-component DFT reference before TRS unfolding."""
         from symmetry_maps import cached_density_symmetry_check
+        if (int(jax.process_count()) > 1
+                and int(getattr(self, "nspinor", 1) or 1) == 2
+                and self._gvecs_raw_override is None):
+            # Populate _gvecs_raw collectively from rank 0 before the 2c TRS
+            # stamp/check runs so non-0 ranks never open h5py on WFN.h5 and
+            # rank-partitioned evidence checks never issue mismatched collectives.
+            self._gvecs_raw_override = self._broadcast_gvecs_all_rank0()
         report = cached_density_symmetry_check(self)
         self.trs_reference = report
         self.density_symmetry = report
@@ -1321,7 +1391,12 @@ class WfnLoader:
         self.sync_read_staging()
         start = int(self._kpt_starts[ik])
         end = start + int(self.ngk[ik])
-        row = self._gvecs_raw[start:end]
+        if self._gvecs_raw_override is not None:
+            row = self._gvecs_raw_override[start:end]
+        elif int(jax.process_count()) > 1:
+            row = self._read_gvecs_slice_rank0(start, end)
+        else:
+            row = self._gvecs_raw[start:end]
         self._parent_g_host_cache = (ik, row)
         return row
 
@@ -1879,15 +1954,50 @@ class WfnLoader:
         # Cache misses drain prior native I/O through get_gvec_nk's owner.
         phase_rows = (self._host_phase_rows_for_full_k(k_idxs)
                       if unfold else None)
-        cnk_at_ibz = self._ensure_slab_io().read_slabs(
-            "wfns/coeffs",
-            shape=(nb, ns, ngkmax, 2),
-            offsets=offsets,
-            valid_shapes=valid_shapes,
-            partition_spec=P(("x", "y"), None, None, None),
-            window_axis=2,
-            dtype=np.float64,
+        from file_io._slab_io_ffi import (
+            _ATOMIC_OBJECT_DESCEND_BYTES,
+            adaptive_chunk_bytes,
         )
+        per_k_bytes = bands_per_rank * ns * ngkmax * 16
+        union_local_bytes = per_k_bytes * n_reads
+        decision = adaptive_chunk_bytes(
+            op="read",
+            local_bytes=union_local_bytes,
+            row_bytes=ns * n_reads * ngkmax * 16,
+            nranks=world,
+            is_1d_sharded=True,
+        )
+        slab_io = self._ensure_slab_io()
+        if (decision.descend_inner_axis
+                and union_local_bytes > _ATOMIC_OBJECT_DESCEND_BYTES
+                and n_reads > 1):
+            # Huge single band (> 512 MiB, e.g. 797 MiB 12x12 SOC): descend
+            # cleanly along the IBZ k-window axis into <= 256 MiB/rank union
+            # reads instead of pinning multi-GB host staging.
+            k_batch = max(1, decision.chunk_bytes // max(1, per_k_bytes))
+            k_parts = []
+            for r0 in range(0, n_reads, k_batch):
+                r1 = min(r0 + k_batch, n_reads)
+                k_parts.append(slab_io.read_slabs(
+                    "wfns/coeffs",
+                    shape=(nb, ns, ngkmax, 2),
+                    offsets=offsets[r0:r1],
+                    valid_shapes=valid_shapes[r0:r1],
+                    partition_spec=P(("x", "y"), None, None, None),
+                    window_axis=2,
+                    dtype=np.float64,
+                ))
+            cnk_at_ibz = jnp.concatenate(k_parts, axis=2)
+        else:
+            cnk_at_ibz = slab_io.read_slabs(
+                "wfns/coeffs",
+                shape=(nb, ns, ngkmax, 2),
+                offsets=offsets,
+                valid_shapes=valid_shapes,
+                partition_spec=P(("x", "y"), None, None, None),
+                window_axis=2,
+                dtype=np.float64,
+            )
         # cnk_at_ibz layout: per-rank
         # (bands_per_rank, ns, n_reads, ngkmax, 2) f64 sharded
         # P(('x','y'), None, None, None, None).

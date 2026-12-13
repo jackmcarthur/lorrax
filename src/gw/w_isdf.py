@@ -3594,68 +3594,89 @@ def _run_minimax_chi(wfns, meta, mesh_xy, args, *, n_out=1,
                         _tmp.delete()
             return None
 
-        nat = NamedSharding(mesh_xy, P(None, "x", "y"))
-        if return_host_spill:
-            hosts = tuple(
-                allocate_q_host_spill((n_q_out, n_rmu, n_rmu), np.complex128, nat, preallocate=True)
-                for _ in range(int(n_out))
-            )
-            accs = None
-            upd_res = None
-        else:
-            hosts = None
-            _z_fn = _get_chi_resident_zeros_fn(mesh_xy, n_q_out, n_rmu)
-            accs = [_z_fn() for _ in range(int(n_out))]
-            upd_res = _get_chi_subtile_resident_updater(mesh_xy, chi_plan.S_rows, chi_plan.S_cols)
+        from common.collectives import release_host_spill
 
-        for c_idx in range(chi_plan.n_col_slabs):
-            cs = int(chi_plan.col_starts[c_idx])
-            clo, chi_c = (int(v) for v in chi_plan.col_spans[c_idx])
-            cs_d = device_put_process_local_cached(np.int32(cs), rep0)
-            clo_d = device_put_process_local_cached(np.int32(clo), rep0)
-            chi_d = device_put_process_local_cached(np.int32(chi_c), rep0)
-            cspec_d = device_put_process_local(
-                np.asarray([cs, clo, chi_c], dtype=np.int32), rep1)
-            psi_right_c = col_gather(psi_nmu, cs_d)
-            try:
-                for b_idx in range(chi_plan.n_row_slabs):
-                    rs = int(chi_plan.row_starts[b_idx])
-                    rlo, rhi = (int(v) for v in chi_plan.row_spans[b_idx])
-                    rs_d = device_put_process_local_cached(np.int32(rs), rep0)
-                    rlo_d = device_put_process_local_cached(np.int32(rlo), rep0)
-                    rhi_d = device_put_process_local_cached(np.int32(rhi), rep0)
-                    rw_d = device_put_process_local(chi_plan.row_windows[b_idx], rep2)
-                    psi_left_b = row_gather(psi_mun, rs_d)
-                    sub_out = None
-                    try:
-                        sub_out = sub_kern(args[0], psi_left_b, psi_right_c, *args[3:], rw_d, cspec_d)
-                        sub_planes = (sub_out,) if int(n_out) == 1 else sub_out
-                        if return_host_spill:
-                            for o in range(int(n_out)):
-                                write_q_host_subtile(
-                                    hosts[o], sub_planes[o], rs, rlo, rhi, cs, clo, chi_c, delete=True)
-                        else:
-                            for o in range(int(n_out)):
-                                accs[o] = upd_res(
-                                    accs[o], sub_planes[o], rs_d, rlo_d, rhi_d, cs_d, clo_d, chi_d)
-                            jax.block_until_ready(accs)
-                    finally:
-                        for leaf in jax.tree.leaves(sub_out):
-                            if isinstance(leaf, jax.Array) and not leaf.is_deleted():
-                                leaf.delete()
-                        if isinstance(psi_left_b, jax.Array) and not psi_left_b.is_deleted():
-                            psi_left_b.delete()
-                        if isinstance(rw_d, jax.Array) and not rw_d.is_deleted():
-                            rw_d.delete()
-                    del sub_out, psi_left_b, rw_d
-            finally:
-                if isinstance(psi_right_c, jax.Array) and not psi_right_c.is_deleted():
-                    psi_right_c.delete()
-                if isinstance(cspec_d, jax.Array) and not cspec_d.is_deleted():
-                    cspec_d.delete()
-            del psi_right_c, cspec_d
+        nat = NamedSharding(mesh_xy, P(None, "x", "y"))
+        hosts: list = []
+        accs: list = []
+        upd_res = None
+        try:
+            if return_host_spill:
+                for _ in range(int(n_out)):
+                    hosts.append(
+                        allocate_q_host_spill(
+                            (n_q_out, n_rmu, n_rmu), np.complex128, nat, preallocate=True,
+                        )
+                    )
+            else:
+                _z_fn = _get_chi_resident_zeros_fn(mesh_xy, n_q_out, n_rmu)
+                for _ in range(int(n_out)):
+                    accs.append(_z_fn())
+                upd_res = _get_chi_subtile_resident_updater(
+                    mesh_xy, chi_plan.S_rows, chi_plan.S_cols,
+                )
+
+            for c_idx in range(chi_plan.n_col_slabs):
+                cs = int(chi_plan.col_starts[c_idx])
+                clo, chi_c = (int(v) for v in chi_plan.col_spans[c_idx])
+                cs_d = device_put_process_local_cached(np.int32(cs), rep0)
+                clo_d = device_put_process_local_cached(np.int32(clo), rep0)
+                chi_d = device_put_process_local_cached(np.int32(chi_c), rep0)
+                cspec_d = None
+                psi_right_c = None
+                try:
+                    cspec_d = device_put_process_local(
+                        np.asarray([cs, clo, chi_c], dtype=np.int32), rep1)
+                    psi_right_c = col_gather(psi_nmu, cs_d)
+                    for b_idx in range(chi_plan.n_row_slabs):
+                        rs = int(chi_plan.row_starts[b_idx])
+                        rlo, rhi = (int(v) for v in chi_plan.row_spans[b_idx])
+                        rs_d = device_put_process_local_cached(np.int32(rs), rep0)
+                        rlo_d = device_put_process_local_cached(np.int32(rlo), rep0)
+                        rhi_d = device_put_process_local_cached(np.int32(rhi), rep0)
+                        rw_d = None
+                        psi_left_b = None
+                        sub_out = None
+                        try:
+                            rw_d = device_put_process_local(chi_plan.row_windows[b_idx], rep2)
+                            psi_left_b = row_gather(psi_mun, rs_d)
+                            sub_out = sub_kern(args[0], psi_left_b, psi_right_c, *args[3:], rw_d, cspec_d)
+                            sub_planes = (sub_out,) if int(n_out) == 1 else sub_out
+                            if return_host_spill:
+                                for o in range(int(n_out)):
+                                    write_q_host_subtile(
+                                        hosts[o], sub_planes[o], rs, rlo, rhi, cs, clo, chi_c, delete=True)
+                            else:
+                                for o in range(int(n_out)):
+                                    accs[o] = upd_res(
+                                        accs[o], sub_planes[o], rs_d, rlo_d, rhi_d, cs_d, clo_d, chi_d)
+                                jax.block_until_ready(accs)
+                        finally:
+                            for leaf in jax.tree.leaves(sub_out):
+                                if isinstance(leaf, jax.Array) and not leaf.is_deleted():
+                                    leaf.delete()
+                            if isinstance(psi_left_b, jax.Array) and not psi_left_b.is_deleted():
+                                psi_left_b.delete()
+                            if isinstance(rw_d, jax.Array) and not rw_d.is_deleted():
+                                rw_d.delete()
+                        del sub_out, psi_left_b, rw_d
+                finally:
+                    if isinstance(psi_right_c, jax.Array) and not psi_right_c.is_deleted():
+                        psi_right_c.delete()
+                    if isinstance(cspec_d, jax.Array) and not cspec_d.is_deleted():
+                        cspec_d.delete()
+                del psi_right_c, cspec_d
+        except BaseException:
+            for h in hosts:
+                release_host_spill(h)
+            hosts.clear()
+            for a in accs:
+                if isinstance(a, jax.Array) and not a.is_deleted():
+                    a.delete()
+            accs.clear()
+            raise
         if return_host_spill:
-            return hosts[0] if int(n_out) == 1 else hosts
+            return hosts[0] if int(n_out) == 1 else tuple(hosts)
         return accs[0] if int(n_out) == 1 else tuple(accs)
 
     kernel = _get_chi_minimax_kernel(

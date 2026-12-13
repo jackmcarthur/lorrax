@@ -210,14 +210,31 @@ def deflate_zero_rows(eigh, *, constrain=None, shift=False, mesh=None):
             values, vectors = pin(eigh(_add_diagonal(mat, diagonal, mesh)))
             restored = jnp.where(values < -1.5 * bound[..., None], 0, values - s)
             # Sentinels come out first; only a negative live eigenvalue must move ahead of the zeros.
-            live_negative = jnp.any((restored < 0) & jnp.any(dead_rows, axis=-1, keepdims=True))
+            # Agree across the mesh (one 4-byte pmax) so a rank-local sign flip near zero
+            # cannot split the cross-device column reorder cond into a deadlock.
+            live_negative = _any_rank(
+                jnp.any((restored < 0) & jnp.any(dead_rows, axis=-1, keepdims=True)),
+                mesh,
+            )
 
             def reorder(operands):
                 w, v = operands
-                order = jnp.argsort(w, axis=-1, stable=True)
                 if mesh is None:
+                    order = jnp.argsort(w, axis=-1, stable=True)
                     v = jnp.take_along_axis(v, order[..., None, :], axis=-1)
                 else:
+                    axes = tuple(mesh.axis_names)
+
+                    @jax.shard_map(mesh=mesh, in_specs=P(), out_specs=P(), check_vma=False)
+                    def _agree_order(w_in):
+                        ord_loc = jnp.argsort(w_in, axis=-1, stable=True).astype(jnp.int32)
+                        is_r0 = jnp.bool_(True)
+                        for ax in axes:
+                            is_r0 = is_r0 & (jax.lax.axis_index(ax) == 0)
+                        return jax.lax.psum(jnp.where(is_r0, ord_loc, jnp.int32(0)), axes)
+
+                    order = _agree_order(w)
+
                     @jax.shard_map(mesh=mesh, in_specs=(_face(v.ndim), P()),
                                    out_specs=_face(v.ndim), check_vma=False)
                     def columns(q, source):
@@ -370,6 +387,22 @@ def _all_ranks(flag, mesh):
     reduce = shard_map(lambda f: jax.lax.pmin(f.astype(jnp.int32), axes), mesh=mesh,
                        in_specs=P(), out_specs=P(), check_vma=False)
     return reduce(flag) > 0
+
+
+def _any_rank(flag, mesh):
+    """A boolean that is true if it is true on any device (one pmax over the mesh).
+
+    Prevents rank-divergent ``lax.cond`` branches on a distributed solver's
+    unchecked ``P()`` output (e.g. a rank-local 1-ulp sign flip near zero
+    splitting ``deflate_zero_rows``'s cross-device column reorder).
+    """
+    if mesh is None:
+        return flag
+    from jax import shard_map
+    axes = tuple(mesh.axis_names)
+    reduce = shard_map(lambda f: jax.lax.pmax(f.astype(jnp.int32), axes), mesh=mesh,
+                       in_specs=P(), out_specs=P(), check_vma=False)
+    return reduce(flag) != 0
 
 
 def used_probes(values, dtype, cut=None):
@@ -547,7 +580,7 @@ def _notices(status, op, n, dtype, site, *, final):
                   f"accept {tol:.1e}); {what}", file=sys.stderr, flush=True)
 
 
-def checked(op, attempts, errors_of, operands, *, n=None, dtype=None, constrain=None, final=True):
+def checked(op, attempts, errors_of, operands, *, n=None, dtype=None, constrain=None, final=True, mesh=None):
     """Run ``attempts`` until one passes ``errors_of``: ``(result, (failed, errors))``.
 
     Each attempt maps ``operands`` to a result; ``errors_of(result)`` returns
@@ -566,6 +599,18 @@ def checked(op, attempts, errors_of, operands, *, n=None, dtype=None, constrain=
     dtype = operands[0].dtype if dtype is None else dtype
     k = len(attempts)
 
+    eff_mesh = mesh
+    if eff_mesh is None:
+        cand = getattr(constrain, "_mesh", None)
+        if isinstance(cand, jax.sharding.Mesh):
+            eff_mesh = cand
+    if eff_mesh is None and operands:
+        for op_a in operands:
+            cand = getattr(getattr(op_a, "sharding", None), "mesh", None)
+            if isinstance(cand, jax.sharding.Mesh):
+                eff_mesh = cand
+                break
+
     def verdict(errors):
         return jnp.all(errors <= accept(n, dtype))
 
@@ -578,13 +623,14 @@ def checked(op, attempts, errors_of, operands, *, n=None, dtype=None, constrain=
 
         def accepted(r):
             return pin(r), jnp.bool_(False), table
+        ok = _all_ranks(verdict(errors), eff_mesh)
         if index + 1 == k:
             def refuse(r):
                 return (pin(jax.tree.map(lambda a: jnp.full_like(a, jnp.nan if final else 0), r)),
                         jnp.bool_(True), table)
-            out, failed, table = jax.lax.cond(verdict(errors), accepted, refuse, result)
+            out, failed, table = jax.lax.cond(ok, accepted, refuse, result)
             return pin(out), failed, table
-        out, failed, table = jax.lax.cond(verdict(errors), accepted,
+        out, failed, table = jax.lax.cond(ok, accepted,
                                           lambda _: run(index + 1, table), result)
         return pin(out), failed, table
     out, failed, table = run(0, None)
@@ -595,8 +641,13 @@ def eigh_layout(mesh, ndim):
     """Pin an eigh result to the service contract: values replicated, vectors on the faces."""
     values = NamedSharding(mesh, P())
     vectors = NamedSharding(mesh, P(*([None] * (ndim - 2)), "x", "y"))
-    return lambda r: (jax.lax.with_sharding_constraint(r[0], values),
-                      jax.lax.with_sharding_constraint(r[1], vectors))
+
+    def _pin(r):
+        return (jax.lax.with_sharding_constraint(r[0], values),
+                jax.lax.with_sharding_constraint(r[1], vectors))
+
+    _pin._mesh = mesh
+    return _pin
 
 
 def checked_eigh(attempts, a, *, mesh=None, final=True, cut=None):
@@ -604,7 +655,7 @@ def checked_eigh(attempts, a, *, mesh=None, final=True, cut=None):
     in order of preference; ``(result, failed)``. A caller that keeps only ``w > c max(w)`` passes ``cut <= c``."""
     constrain = None if mesh is None else eigh_layout(mesh, a.ndim)
     return checked("eigh", attempts, lambda r: eigh_errors(a, *r, mesh=mesh, cut=cut), (a,),
-                   constrain=constrain, final=final)
+                   constrain=constrain, final=final, mesh=mesh)
 
 
 #: Inside :func:`checked_program`'s trace: (phase, entries, trace). A checked

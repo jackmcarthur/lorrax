@@ -627,7 +627,7 @@ def prepare_ladder_restart(
         f"Prepared RPA static W(0) rung for {diagram_name}",
         elapsed_s=_time.perf_counter() - _t_rung,
         details=(
-            ("tensors", f"{int(W0_rpa.shape[0])} q, n_mu = {int(meta.n_rmu)}; W0_qmunu persisted"),
+            ("tensors", f"{int(W0_rpa.shape[0])} q, n_mu = {int(getattr(meta, 'n_rmu', W0_rpa.shape[-1]))}; W0_qmunu persisted"),
             ("checks", "finite, Herm, q/-q recip PASS"),
         ),
     )

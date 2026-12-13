@@ -3077,43 +3077,40 @@ class _SpilledPole4DSubtileSource:
     def _spill_field(self, arr, *, delete: bool):
         if arr is None or int(arr.ndim) != 4:
             return None, arr
-        from common.collectives import QHostSpill, _is_cpu_array, _materialize_q_shard_host
+        from common.collectives import (
+            QHostSpill,
+            allocate_q_host_spill,
+            write_q_host_slice,
+        )
 
         n_p, n_q, n_mu, n_nu = (int(s) for s in arr.shape)
         sh_4d = arr.sharding
         sh_3d = NamedSharding(self.mesh_xy, P(None, "x", "y"))
         dt = np.dtype(arr.dtype)
-        is_cpu = _is_cpu_array(arr)
         shards = arr.addressable_shards
-        slice_1pq = None if is_cpu else _slice_1pq_4d_program()
+        slice_1pq = _slice_1pq_4d_program()
         spills: list[QHostSpill] = []
         for p in range(n_p):
-            q_shards: list[dict] = [{} for _ in range(n_q)]
-            if is_cpu:
-                for sh in shards:
-                    raw = np.asarray(sh.data)
-                    for q in range(n_q):
-                        q_shards[q][sh.device] = np.array(raw[p, q:q + 1], copy=True, order="C")
-            else:
-                p_i = np.int32(p)
-                for q in range(n_q):
-                    q_i = np.int32(q)
-                    subs = []
-                    try:
-                        for sh in shards:
-                            sub = slice_1pq(sh.data, p_i, q_i)
-                            if hasattr(sub, "copy_to_host_async"):
-                                sub.copy_to_host_async()
-                            subs.append((sh.device, sub))
-                        for dev, sub in subs:
-                            q_shards[q][dev] = _materialize_q_shard_host(sub, is_cpu=False)
-                    finally:
-                        for _, sub in subs:
-                            if hasattr(sub, "delete") and not sub.is_deleted():
-                                sub.delete()
-            spills.append(
-                QHostSpill(shape=(n_q, n_mu, n_nu), dtype=dt, sharding=sh_3d, q_shards=q_shards)
-            )
+            spill = allocate_q_host_spill((n_q, n_mu, n_nu), dt, sh_3d)
+            p_i = np.int32(p)
+            for q in range(n_q):
+                q_i = np.int32(q)
+                local_subs = []
+                pq_arr = None
+                try:
+                    for sh in shards:
+                        local_subs.append(slice_1pq(sh.data, p_i, q_i))
+                    pq_arr = jax.make_array_from_single_device_arrays(
+                        (1, n_mu, n_nu), sh_3d, local_subs,
+                    )
+                    write_q_host_slice(spill, q, pq_arr, delete=True)
+                finally:
+                    if isinstance(pq_arr, jax.Array) and not pq_arr.is_deleted():
+                        pq_arr.delete()
+                    for sub in local_subs:
+                        if isinstance(sub, jax.Array) and not sub.is_deleted():
+                            sub.delete()
+            spills.append(spill)
         if delete and not arr.is_deleted():
             arr.delete()
         return (sh_4d, spills), None
@@ -6001,13 +5998,21 @@ def compute_sigma_c_mpa_omega_grid(
                     del Omega, B, B_odd, B_res
                     gc.collect()
         # Overlap Green operand placement compilation with CPU minimax rule planning.
+        # Gate out host-staged pole sources: they take the 2D sub-tiled path so a
+        # 1x1 "axis" compile is unused and _pre_subtile_faces would pin ~1 GB HBM.
+        host_staged = (
+            isinstance(reader, MemoryPoleSource) and bool(reader.host_staged)
+        )
         _pre_subtile_faces = None
-        if (tau_kernel_factory is None and sector_context is None
+        if ((tangential or not host_staged)
+                and tau_kernel_factory is None and sector_context is None
                 and getattr(wfns, "green_parent", None) is not None):
             from gw.subtile_stream import _compiled_green_placement
             _pre_subtile_faces = _padded_sigma_faces(
                 wfns, sigma_band_axis(int(wfns.slices.nb_sigma), mesh_xy, ansatz="dynamic"))
             _compiled_green_placement(mesh_xy, "axis", _pre_subtile_faces, ahead=True)
+            if not tangential:
+                _pre_subtile_faces = None
         # Rule fitting is its own timing row: on the Si b80/c504 deck the
         # cold fits took ~180 s of a 194 s "Sigma" stage while the tau
         # sweep took 6 s (2026-09-03, runs/DEV/122), and the table
@@ -6240,6 +6245,7 @@ def compute_sigma_c_mpa_omega_grid(
                     synthesis.close(total.sigma_c_kij)
                 del synthesis
             else:
+                _pre_subtile_faces = None
                 total = integrate_sigma_store(
                     wfns, reader, n_poles, plan, request, meta, mesh_xy,
                     pole_batch_size=pole_batch_size, brackets=band_brackets,
@@ -6251,6 +6257,7 @@ def compute_sigma_c_mpa_omega_grid(
                     consume_source=(consume_source and not (ordered_residues and odd_reference)),
                     _force_pole_slabs=_force_pole_slabs,
                     _force_subtile_2d=_force_subtile_2d)
+            _pre_subtile_faces = None
         # odd_reference=False: the caller builds its own D=0 reference (the GN
         # arm does, in ppm_pipeline), so a second twin here would be a whole
         # extra sweep whose sigma_c_odd_kij nobody reads.

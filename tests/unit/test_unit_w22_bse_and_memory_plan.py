@@ -368,8 +368,9 @@ def test_gw_memory_plan_mos2_8x8_no_phantom_nv2_and_calibrated_routes():
     by_name = {s.name: s for s in plan_2d.stages}
     # Stage 2 ISDF ~35 GB (honest z_plan.hwm_bytes matching live Wave 23 38.8 GB anchor).
     assert 20e9 <= by_name["2. ISDF zeta & V(q)"].peak_bytes <= 40e9
-    # Stage 3 Screening ~35 GB (no phantom nV=2, IBZ acc0, q-chunk W persist ~33.7 GB).
-    assert 25e9 <= by_name["3. Screening chi0 & W"].peak_bytes <= 40e9
+    # Stage 3 Screening ~42.2 GB (Wave 27 calibrated resident distributed Dyson jit(_prep):
+    # 3*QM + F + (2*qc + 3.3*qb)*M = 42.19 GB est vs 44.55 GB measured on 16-GPU MoS2 8x8 Run A).
+    assert 25e9 <= by_name["3. Screening chi0 & W"].peak_bytes <= 45e9
     # Stage 4 Sigma ~33-36 GB (Wave 23 donated GN-PPM fit & clean axis/face tau sweep).
     assert 25e9 <= by_name["4. Self-energy Sigma"].peak_bytes <= 42e9
 

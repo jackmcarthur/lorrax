@@ -64,6 +64,7 @@ if __name__ == "__main__":
 
 from runtime import (
 	debug_print, debug_print_enabled, initialize_communicator_stack, rank0_print,
+	release_stage_caches,
 )
 
 import gc
@@ -773,8 +774,17 @@ def _format_isdf_layout_receipt(isdf, records) -> str:
         from distrib_la import routing_decisions
         for dec in reversed(routing_decisions()):
             if getattr(dec, "op", None) == "eigh":
-                br = str(getattr(dec, "batched_route", "") or getattr(dec, "backend", ""))
-                eigh_la = "local-batch" if ("batch_reshard" in br or "local" in br) else "dist-face"
+                rt = str(
+                    getattr(dec, "route", "")
+                    or getattr(dec, "batched_route", "")
+                    or getattr(dec, "backend", "")
+                ).strip().lower()
+                if rt:
+                    eigh_la = (
+                        "local-batch"
+                        if ("local" in rt or "batch_reshard" in rt or "one_device" in rt)
+                        else "dist-face"
+                    )
                 break
     except Exception:
         eigh_la = None
@@ -883,6 +893,7 @@ def _prepare_isdf_carriers(
     except BaseException as _exc:
         _close_isdf_restart_sessions(isdf, error=_exc)
         raise
+    release_stage_caches()
     return (V_qmunu, bispinor_v_q_path, green_parent_carrier, isdf, oneshot_occupation_state, wfns, wfns_screening, wfns_sigma, wfns_transverse)
 
 
@@ -1268,6 +1279,7 @@ def _persist_screening(
             clear_bare_lr_channels()
             from .ppm_pipeline import release_cusolvermp_workspace
             release_cusolvermp_workspace(mesh_xy)
+            release_stage_caches()
 
 
 def _prepare_static_head(config, do_screened, head_resolver, meta, mode,
@@ -1417,6 +1429,7 @@ def _run_oneshot_sigma(
                   + "  ".join(f"{sig_x_diag[0, i]:.4f}" for i in range(min(8, sig_x_diag.shape[1]))))
         from .sc_iteration import _check_sigma_stage
         _check_sigma_stage(sigma_result, print_fn=print0)
+        release_stage_caches()
     return (V_q, sigma_result, W_by_role, photon_response)
 
 

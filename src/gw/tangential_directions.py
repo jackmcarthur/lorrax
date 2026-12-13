@@ -1019,7 +1019,7 @@ def _rsvd_face_kernel(mesh, n: int, ell: int, n_power: int = _RSVD_POWER_STEPS):
         # diff_face is (b, n/px, ell/py) sharded on ('x', 'y') -> replicated (b, ell)
         sq_loc = jnp.sum(jnp.real(diff_face * jnp.conj(diff_face)), axis=-2)
         sq_x = ordered_psum(sq_loc, "x")
-        return jnp.sqrt(jax.lax.all_gather(sq_x, "y", axis=-1, tiled=True))
+        return jnp.sqrt(jax.lax.all_gather(sq_x, "y", axis=sq_x.ndim - 1, tiled=True))
 
     def _scale_face_cols(v_face, s_rep):
         iy = jax.lax.axis_index("y")

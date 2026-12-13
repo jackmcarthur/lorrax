@@ -355,13 +355,109 @@ def load_exciton_dipoles_h5(path: str | Path):
     return eig_eV / RYD2EV, raw[..., 0] + 1j * raw[..., 1]
 
 
-def load_eigenvectors_h5(path: str | Path):
+def _resolve_state_slice(
+    n_total: int,
+    state_slice: slice | tuple[int, int] | None,
+) -> tuple[int, int]:
+    """Normalize ``state_slice`` into half-open ``(s0, s1)`` inside ``[0, n_total]``."""
+    n = int(n_total)
+    if state_slice is None:
+        return 0, n
+    if isinstance(state_slice, slice):
+        s0, s1, step = state_slice.indices(n)
+        if step != 1:
+            raise ValueError(
+                f"load_eigenvectors_h5: non-unit state_slice step={step} unsupported")
+        return int(s0), int(s1)
+    if isinstance(state_slice, tuple) and len(state_slice) == 2:
+        s0, s1 = int(state_slice[0]), int(state_slice[1])
+        if s0 < 0 or s1 < s0 or s1 > n:
+            raise ValueError(
+                f"load_eigenvectors_h5: state_slice=({s0}, {s1}) outside [0, {n}]")
+        return s0, s1
+    raise TypeError(
+        "load_eigenvectors_h5: state_slice must be None, slice, or (start, stop) tuple; "
+        f"got {type(state_slice).__name__}")
+
+
+def _read_eigenvectors_meta_from_handle(f, path: str | Path):
+    """Read & validate eigenvectors.h5 header/shape before touching eigenvector bytes."""
+    use_tda = bool(int(f["exciton_header/params/use_tda"][()]))
+    if not use_tda:
+        raise NotImplementedError(
+            f"{path!s} is a NON-TDA eigenvector file (use_tda = 0): this "
+            f"reader returns the resonant amplitudes X alone, which its "
+            f"consumers (TD-aGW, dump_window_dipoles) contract as TDA "
+            f"states.  For a full-BSE solve that is wrong by the whole "
+            f"anti-resonant channel: the oscillator strength is "
+            f"|Σ_t X^S_t conj(d_t) − Σ_t Y^S_t d_t|² (the de-excitation's "
+            f"dipole is −conj(d), BerkeleyGW BSE/diag.f90:722-731).  The "
+            f"file's exciton_data/dipoles holds exactly that "
+            f"(load_exciton_dipoles_h5); for X-amplitude consumers solve with "
+            f"full_bse = false.")
+    eigvals_eV = np.asarray(f["exciton_data/eigenvalues"][:], dtype=np.float64)
+    evec_shape = tuple(int(s) for s in f["exciton_data/eigenvectors"].shape)
+    spin_kernel = int(f["exciton_header/params/spin_kernel"][()])
+    params = {
+        "nc": int(f["exciton_header/params/nc"][()]),
+        "nv": int(f["exciton_header/params/nv"][()]),
+        "ns": int(f["exciton_header/params/ns"][()]),
+        "nspinor": 2 if spin_kernel == 3 else 1,
+        "spin_kernel": spin_kernel,
+        "nk": int(f["exciton_header/kpoints/nk"][()]),
+        "kpts": np.asarray(f["exciton_header/kpoints/kpts"][:]),
+    }
+    nQ = evec_shape[0]
+    ns = params["ns"]
+    if nQ != 1 or ns != 1:
+        raise NotImplementedError(
+            f"Only nQ=ns=1 supported (got nQ={nQ}, ns={ns})")
+    return eigvals_eV, evec_shape, params
+
+
+def _raw_reim_to_complex_vflip(raw_reim: np.ndarray) -> np.ndarray:
+    """Zero-copy view ``(..., 2) float64`` as ``complex128`` with BGW valence flip."""
+    c_buf = np.ascontiguousarray(raw_reim, dtype=np.float64)
+    return c_buf.view(np.complex128)[..., 0][..., ::-1]
+
+
+def load_eigenvectors_h5(
+    path: str | Path,
+    *,
+    state_slice: slice | tuple[int, int] | None = None,
+    chunk_bytes: int | None = None,
+    mesh=None,
+    partition_spec=None,
+):
     """Load BGW-format eigenvectors.h5 (TDA, single Q, single spin assumed).
+
+    Reads ``exciton_data/eigenvectors`` in adaptive bounded chunks (``<= 256 MiB``
+    by default via :func:`file_io.slab_io.adaptive_chunk_bytes`, descending to
+    inner ``nk``/``nc``/``nv`` strips whenever a single eigenvector exceeds the
+    chunk cap) instead of materializing a monolithic ``float64`` copy alongside
+    the output ``complex128`` array.  When ``mesh`` is supplied, metadata is
+    broadcast from rank 0 and data flows through :class:`file_io.slab_io.SlabIO`.
+
+    Parameters
+    ----------
+    path : str or Path
+        Path to ``eigenvectors.h5``.
+    state_slice : slice or (start, stop), optional
+        Restrict reading to a contiguous state range ``[start, stop)``.
+    chunk_bytes : int, optional
+        Hard ceiling in bytes for each read chunk (defaults to ``SlabIO``'s
+        adaptive ``<= 256 MiB`` read policy).
+    mesh : jax.sharding.Mesh, optional
+        If provided, routes reads through ``SlabIO`` (and broadcasts header
+        metadata from rank 0 on multi-rank runs).
+    partition_spec : jax.sharding.PartitionSpec, optional
+        When provided alongside ``mesh``, returns ``A`` as a sharded
+        ``jax.Array`` on ``(mesh, partition_spec)`` of shape ``(N_sel, nk, nc, nv)``.
 
     Returns
     -------
-    eigvals : (N,) float64 — exciton energies in Ry.
-    A       : (N, nk, nc, nv) complex128 — eigenvectors in BSE basis.
+    eigvals : (N_sel,) float64 — exciton energies in Ry.
+    A       : (N_sel, nk, nc, nv) complex128 — eigenvectors in BSE basis.
     params  : dict with keys ``nc, nv, ns, nspinor, nk, kpts, spin_kernel``.
 
     Note: BGW convention ``ns`` is the spin index (=2 for collinear-spin,
@@ -379,49 +475,162 @@ def load_eigenvectors_h5(path: str | Path):
     ``exciton_data/dipoles`` (:func:`load_exciton_dipoles_h5`).
     ``kpts`` is BerkeleyGW's ``(nk, 3)``.
     """
-    from file_io.commit_state import open_h5_settled
-    with open_h5_settled(str(path), "r") as f:
-        eigvals_eV = np.asarray(f["exciton_data/eigenvalues"][:], dtype=np.float64)
-        evecs = np.asarray(f["exciton_data/eigenvectors"][:])  # (nQ,N,nk,nc,nv,ns,2)
-        use_tda = bool(int(f["exciton_header/params/use_tda"][()]))
-        if not use_tda:
-            raise NotImplementedError(
-                f"{path!s} is a NON-TDA eigenvector file (use_tda = 0): this "
-                f"reader returns the resonant amplitudes X alone, which its "
-                f"consumers (TD-aGW, dump_window_dipoles) contract as TDA "
-                f"states.  For a full-BSE solve that is wrong by the whole "
-                f"anti-resonant channel: the oscillator strength is "
-                f"|Σ_t X^S_t conj(d_t) − Σ_t Y^S_t d_t|² (the de-excitation's "
-                f"dipole is −conj(d), BerkeleyGW BSE/diag.f90:722-731).  The "
-                f"file's exciton_data/dipoles holds exactly that "
-                f"(load_exciton_dipoles_h5); for X-amplitude consumers solve with "
-                f"full_bse = false.")
-        spin_kernel = int(f["exciton_header/params/spin_kernel"][()])
-        params = {
-            "nc": int(f["exciton_header/params/nc"][()]),
-            "nv": int(f["exciton_header/params/nv"][()]),
-            "ns": int(f["exciton_header/params/ns"][()]),
-            "nspinor": 2 if spin_kernel == 3 else 1,
-            "spin_kernel": spin_kernel,
-            "nk": int(f["exciton_header/kpoints/nk"][()]),
-            "kpts": np.asarray(f["exciton_header/kpoints/kpts"][:]),
-        }
-    nQ = evecs.shape[0]
-    ns = params["ns"]
-    if nQ != 1 or ns != 1:
-        raise NotImplementedError(
-            f"Only nQ=ns=1 supported (got nQ={nQ}, ns={ns})")
-    A = evecs[..., 0] + 1j * evecs[..., 1]   # (nQ, N, nk, nc, nv, ns)
-    A = A[0, :, :, :, :, 0]                  # (N, nk, nc, nv)
-    # BGW convention: v=0 is the highest valence band (closest to gap).
-    # Our absorption-side internal convention slices the dipole as
-    # ``val_idx = n_occ - n_val .. n_occ`` (lowest-first), so flip the
-    # valence axis here on read to match.
-    A = A[:, :, :, ::-1]
-    # File stores eigenvalues in eV (BGW convention) — convert back to Ry
-    # for the rest of the absorption pipeline which works in Ry.
-    eigvals_Ry = eigvals_eV / RYD2EV
-    return eigvals_Ry, A.astype(np.complex128), params
+    from file_io.commit_state import open_h5_settled, rank0_read_payload
+    from file_io.slab_io import adaptive_chunk_bytes, descend_inner_axis_plan
+
+    path_str = str(path)
+    if mesh is not None:
+        def _read_meta():
+            with open_h5_settled(path_str, "r") as f:
+                return _read_eigenvectors_meta_from_handle(f, path)
+
+        eigvals_eV, evec_shape, params = rank0_read_payload(
+            path_str, stage="bse.load_eigenvectors_h5/meta",
+            read=_read_meta, mesh=mesh,
+        )
+        n_total, nk, nc, nv = (
+            evec_shape[1], evec_shape[2], evec_shape[3], evec_shape[4],
+        )
+        s0, s1 = _resolve_state_slice(n_total, state_slice)
+        n_sel = s1 - s0
+        eigvals_Ry = eigvals_eV[s0:s1] / RYD2EV
+        state_bytes = nk * nc * nv * 16
+        nranks = max(1, int(mesh.size))
+        decision = adaptive_chunk_bytes(
+            op="read",
+            local_bytes=max(0, (n_sel * state_bytes) // nranks),
+            row_bytes=state_bytes,
+            nranks=nranks,
+            hard_cap=chunk_bytes,
+        )
+        eff_chunk = decision.chunk_bytes
+
+        from file_io._slab_io_ffi import prechecked_ro_open
+        from file_io.slab_io import SlabIO
+
+        A_host = np.empty((n_sel, nk, nc, nv), dtype=np.complex128)
+        if n_sel > 0:
+            with prechecked_ro_open(path_str), SlabIO(path_str, mode="r", mesh=mesh) as io:
+                if not decision.descend_inner_axis:
+                    s_step = max(1, eff_chunk // max(1, state_bytes))
+                    for i0 in range(0, n_sel, s_step):
+                        i1 = min(i0 + s_step, n_sel)
+                        raw = io.read_slab(
+                            "exciton_data/eigenvectors",
+                            shape=(1, i1 - i0, nk, nc, nv, 1, 2),
+                            offset=(0, s0 + i0, 0, 0, 0, 0, 0),
+                            dtype=np.float64,
+                            as_numpy=True,
+                        )
+                        A_host[i0:i1] = _raw_reim_to_complex_vflip(raw[0, :, :, :, :, 0, :])
+                else:
+                    inner_ax, inner_step, _ = descend_inner_axis_plan(
+                        (1, nk, nc, nv), 16, eff_chunk, outer_axis=0, min_inner_axis=1)
+                    for i in range(n_sel):
+                        if inner_ax == 1:
+                            for k0 in range(0, nk, inner_step):
+                                k1 = min(k0 + inner_step, nk)
+                                raw = io.read_slab(
+                                    "exciton_data/eigenvectors",
+                                    shape=(1, 1, k1 - k0, nc, nv, 1, 2),
+                                    offset=(0, s0 + i, k0, 0, 0, 0, 0),
+                                    dtype=np.float64,
+                                    as_numpy=True,
+                                )
+                                A_host[i, k0:k1, :, :] = _raw_reim_to_complex_vflip(
+                                    raw[0, 0, :, :, :, 0, :])
+                        elif inner_ax == 2:
+                            for k_idx in range(nk):
+                                for c0 in range(0, nc, inner_step):
+                                    c1 = min(c0 + inner_step, nc)
+                                    raw = io.read_slab(
+                                        "exciton_data/eigenvectors",
+                                        shape=(1, 1, 1, c1 - c0, nv, 1, 2),
+                                        offset=(0, s0 + i, k_idx, c0, 0, 0, 0),
+                                        dtype=np.float64,
+                                        as_numpy=True,
+                                    )
+                                    A_host[i, k_idx, c0:c1, :] = _raw_reim_to_complex_vflip(
+                                        raw[0, 0, 0, :, :, 0, :])
+                        else:
+                            for k_idx in range(nk):
+                                for c_idx in range(nc):
+                                    for v0 in range(0, nv, inner_step):
+                                        v1 = min(v0 + inner_step, nv)
+                                        raw = io.read_slab(
+                                            "exciton_data/eigenvectors",
+                                            shape=(1, 1, 1, 1, v1 - v0, 1, 2),
+                                            offset=(0, s0 + i, k_idx, c_idx, v0, 0, 0),
+                                            dtype=np.float64,
+                                            as_numpy=True,
+                                        )
+                                        A_host[i, k_idx, c_idx, nv - v1:nv - v0] = _raw_reim_to_complex_vflip(
+                                            raw[0, 0, 0, 0, :, 0, :])
+        if partition_spec is not None:
+            from common.collectives import device_put_process_local
+            from jax.sharding import NamedSharding
+            return eigvals_Ry, device_put_process_local(
+                A_host, NamedSharding(mesh, partition_spec)), params
+        return eigvals_Ry, A_host, params
+
+    with open_h5_settled(path_str, "r") as f:
+        eigvals_eV, evec_shape, params = _read_eigenvectors_meta_from_handle(f, path)
+        n_total, nk, nc, nv = (
+            evec_shape[1], evec_shape[2], evec_shape[3], evec_shape[4],
+        )
+        s0, s1 = _resolve_state_slice(n_total, state_slice)
+        n_sel = s1 - s0
+        eigvals_Ry = eigvals_eV[s0:s1] / RYD2EV
+        A = np.empty((n_sel, nk, nc, nv), dtype=np.complex128)
+        if n_sel == 0:
+            return eigvals_Ry, A, params
+        state_bytes = nk * nc * nv * 16
+        decision = adaptive_chunk_bytes(
+            op="read",
+            local_bytes=n_sel * state_bytes,
+            row_bytes=state_bytes,
+            nranks=1,
+            hard_cap=chunk_bytes,
+        )
+        eff_chunk = decision.chunk_bytes
+        ds = f["exciton_data/eigenvectors"]
+        if not decision.descend_inner_axis:
+            s_step = max(1, eff_chunk // max(1, state_bytes))
+            for i0 in range(0, n_sel, s_step):
+                i1 = min(i0 + s_step, n_sel)
+                raw = np.ascontiguousarray(
+                    ds[0, s0 + i0:s0 + i1, :, :, :, 0, :], dtype=np.float64)
+                A[i0:i1] = raw.view(np.complex128)[..., 0][:, :, :, ::-1]
+        else:
+            # Single eigenvector exceeds eff_chunk (e.g. >512 MiB fine-grid state):
+            # descend cleanly into inner contiguous axis (nk -> nc -> nv) so peak
+            # read buffer never exceeds eff_chunk.
+            inner_ax, inner_step, _ = descend_inner_axis_plan(
+                (1, nk, nc, nv), 16, eff_chunk, outer_axis=0, min_inner_axis=1)
+            for i in range(n_sel):
+                if inner_ax == 1:
+                    for k0 in range(0, nk, inner_step):
+                        k1 = min(k0 + inner_step, nk)
+                        raw = np.ascontiguousarray(
+                            ds[0, s0 + i, k0:k1, :, :, 0, :], dtype=np.float64)
+                        A[i, k0:k1, :, :] = raw.view(np.complex128)[..., 0][:, :, ::-1]
+                elif inner_ax == 2:
+                    for k_idx in range(nk):
+                        for c0 in range(0, nc, inner_step):
+                            c1 = min(c0 + inner_step, nc)
+                            raw = np.ascontiguousarray(
+                                ds[0, s0 + i, k_idx, c0:c1, :, 0, :], dtype=np.float64)
+                            A[i, k_idx, c0:c1, :] = raw.view(np.complex128)[..., 0][:, ::-1]
+                else:
+                    for k_idx in range(nk):
+                        for c_idx in range(nc):
+                            for v0 in range(0, nv, inner_step):
+                                v1 = min(v0 + inner_step, nv)
+                                raw = np.ascontiguousarray(
+                                    ds[0, s0 + i, k_idx, c_idx, v0:v1, 0, :], dtype=np.float64)
+                                A[i, k_idx, c_idx, nv - v1:nv - v0] = raw.view(
+                                    np.complex128)[..., 0][::-1]
+    return eigvals_Ry, A, params
 
 
 

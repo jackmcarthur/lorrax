@@ -897,47 +897,54 @@ def prepare_w_sample_store_collective(
     if not names or len(set(names)) != len(names):
         raise ValueError(
             "prepare_w_sample_store_collective requires unique component names")
+    from common.collectives import barrier
+    from file_io.commit_state import rank0_read_payload
+
     path = os.path.abspath(os.fspath(dest))
-    present = set()
-    incompatible = None
-    if os.path.exists(path):
+
+    def _probe_existing():
+        if not os.path.exists(path):
+            return False, [], None
+        found: list[str] = []
         try:
             with _h5(path, "r") as grp:
-                present = {name for name in names if name in grp}
+                found = [name for name in names if name in grp]
             for name, spec in zip(names, specs):
-                if name in present:
+                if name in found:
                     _validate_w_component_for_resume(path, name, spec)
+            return True, found, None
         except (KeyError, TypeError, ValueError, OSError) as exc:
-            incompatible = exc
-    replace = incompatible is not None
+            return True, found, (type(exc).__name__, str(exc))
+
+    file_exists, present_list, incompatible_info = rank0_read_payload(
+        path, stage="mpa_store.prepare_w_sample/probe",
+        read=_probe_existing, mesh=mesh_xy,
+    )
+    present = set(present_list)
+    replace = incompatible_info is not None
     if replace and not bool(overwrite_incompatible):
+        exc_name, exc_msg = incompatible_info
         raise ValueError(
             "GATE mpa_partial_sample_compatible: existing partial sample "
             f"store {path} is incompatible and will not be repaired or "
             "truncated. Set mpa_overwrite_completed_artifacts = true only "
             "if destructive regeneration is intended. Cause: "
-            f"{type(incompatible).__name__}: {incompatible}") from incompatible
+            f"{exc_name}: {exc_msg}")
 
-    missing = list(names if replace or not os.path.exists(path) else
+    missing = list(names if replace or not file_exists else
                    (name for name in names if name not in present))
-    # Every rank performed serial-h5py validation above.  Transfer inode
-    # ownership only after the slowest reader has closed; otherwise a fast
-    # rank can enter SlabIO's collective writer while a peer still owns a
-    # read handle to the same file.
-    from common.collectives import barrier
     barrier("mpa_sample_resume_readers_closed")
     for index, name in enumerate(missing):
         spec = specs[names.index(name)]
-        mode = "w" if index == 0 and (replace or not os.path.exists(path)) else "a"
+        mode = "w" if index == 0 and (replace or not file_exists) else "a"
         allocate_w_omega_collective(
             path, name, mesh_xy=mesh_xy, mode=mode, **spec)
-    headers = {
-        name: read_w_header(path, name)
-        for name in names
-    }
-    # The caller's next operation is normally a collective sample write.
-    # Close these final all-rank serial header readers before returning that
-    # decision to it, including the no-missing-components resume path.
+    headers = rank0_read_payload(
+        path,
+        stage="mpa_store.prepare_w_sample/headers",
+        read=lambda: {name: read_w_header(path, name) for name in names},
+        mesh=mesh_xy,
+    )
     barrier("mpa_sample_headers_readers_closed")
     return headers
 
@@ -2079,7 +2086,11 @@ class FitWriter:
                 "FitWriter requires mode='a': allocation owns inode creation")
         self.dest = os.fspath(dest)
         self.mesh_xy = mesh_xy
-        self.ledger = fit_completion_ledger(self.dest)
+        from file_io.commit_state import rank0_read_payload
+        self.ledger = rank0_read_payload(
+            self.dest, stage="mpa_store.FitWriter/init_ledger",
+            read=lambda: fit_completion_ledger(self.dest), mesh=mesh_xy,
+        )
         if self.ledger["complete"]:
             raise ValueError("FitWriter: store is finalized")
         stamped = self.ledger.get("diagnostic_keys")
@@ -2140,18 +2151,25 @@ class FitWriter:
             raise
 
         from common.collectives import barrier, process_rank
+        from file_io.commit_state import rank0_read_payload
         barrier("mpa_fit_payload_session_closed")
         pending = tuple(self._pending)
         self._pending = []
         if not commit:
-            self.ledger = fit_completion_ledger(self.dest)
+            self.ledger = rank0_read_payload(
+                self.dest, stage="mpa_store.FitWriter/abort_ledger",
+                read=lambda: fit_completion_ledger(self.dest), mesh=self.mesh_xy,
+            )
             barrier("mpa_fit_aborted_ledger_readers_closed")
             return self.ledger
         if pending and process_rank() == 0:
             with _h5(self.dest, "a") as grp:
                 _commit_fit_blocks(_open_fit(grp), pending)
         barrier("mpa_fit_payload_session_committed")
-        self.ledger = fit_completion_ledger(self.dest)
+        self.ledger = rank0_read_payload(
+            self.dest, stage="mpa_store.FitWriter/close_ledger",
+            read=lambda: fit_completion_ledger(self.dest), mesh=self.mesh_xy,
+        )
         # The next driver operation is rank zero's final metadata write.
         # Publish that every rank's serial reader has CLOSED first; a barrier
         # before the reads would order nothing about their completion.
@@ -2988,14 +3006,48 @@ class PoleReader:
                 "batches; pole reads are collective only.")
         self.src = src
         self.mesh_xy = mesh_xy
-        with _h5(src, mode) as grp:
-            self.ledger = fit_completion_ledger(grp)
-            _refuse_unfinalized(grp, self.ledger, allow_partial, "PoleReader")
-        self.tables = (read_fit_unfold_tables(src)
-                       if self.ledger["q_storage"] == "ibz" else None)
-        self.n_poles = int(self.ledger["n_p"])
+        from file_io._slab_io_ffi import prechecked_ro_open
+        from file_io.commit_state import assert_committed, rank0_read_payload
         from file_io.slab_io import SlabIO
-        self._io = SlabIO(src, mode="r", mesh=mesh_xy)
+
+        if isinstance(src, (str, bytes, os.PathLike)):
+            import dataclasses as _dc
+            src_path = os.fspath(src)
+
+            def _read_pole_meta():
+                qs = _qs()
+                with _h5(src_path, mode) as grp:
+                    assert_committed(grp, path=src_path)
+                    ledger = fit_completion_ledger(grp)
+                    _refuse_unfinalized(grp, ledger, allow_partial, "PoleReader")
+                    tables_dict = None
+                    if (ledger["q_storage"] == "ibz"
+                            and FIT_TABLE_OWNER + qs.QIRR_TABLE_SUFFIX in grp):
+                        tbl = qs.read_tables(grp, FIT_TABLE_OWNER, mode=mode)
+                        tables_dict = _dc.asdict(tbl)
+                return ledger, tables_dict
+
+            self.ledger, tables_dict = rank0_read_payload(
+                src_path,
+                stage="mpa_store.PoleReader/meta",
+                read=_read_pole_meta,
+                mesh=mesh_xy,
+            )
+            self.tables = (
+                _qs().QirrTables(**tables_dict)
+                if tables_dict is not None else None
+            )
+            self.n_poles = int(self.ledger["n_p"])
+            with prechecked_ro_open(src_path):
+                self._io = SlabIO(src, mode="r", mesh=mesh_xy)
+        else:
+            with _h5(src, mode) as grp:
+                self.ledger = fit_completion_ledger(grp)
+                _refuse_unfinalized(grp, self.ledger, allow_partial, "PoleReader")
+            self.tables = (read_fit_unfold_tables(src)
+                           if self.ledger["q_storage"] == "ibz" else None)
+            self.n_poles = int(self.ledger["n_p"])
+            self._io = SlabIO(src, mode="r", mesh=mesh_xy)
 
     def __enter__(self):
         return self
@@ -3334,7 +3386,19 @@ def read_w_columns_collective(
     src, name, q, mu_cols, *, mesh_xy, n_cols_buffer, tile_bytes=None, header=None,
 ):
     """One-shot collective read of an all-frequency column tile."""
-    hdr = read_w_header(src, name) if header is None else header
+    if header is None:
+        if isinstance(src, (str, bytes, os.PathLike)):
+            from file_io.commit_state import rank0_read_payload
+            hdr = rank0_read_payload(
+                os.fspath(src),
+                stage=f"mpa_store.read_w_columns/{name}",
+                read=lambda: read_w_header(src, name),
+                mesh=mesh_xy,
+            )
+        else:
+            hdr = read_w_header(src, name)
+    else:
+        hdr = header
     with WColumnReader(src, mesh_xy=mesh_xy, headers={name: hdr}) as reader:
         return reader.read(name, q, mu_cols, n_cols_buffer=n_cols_buffer, tile_bytes=tile_bytes)
 
@@ -3429,10 +3493,19 @@ def read_w_header(src, name, *, mode="r"):
 def read_w_slab_collective(src, name, i_omega, *, mesh_xy, require_ready=True):
     """Read one frequency slab directly into ``P(None,'x','y')`` with canonical μ padding."""
     from jax.sharding import PartitionSpec as P
+    from file_io.commit_state import rank0_read_payload
     from file_io.slab_io import SlabIO
     from runtime.padding import padded_mu_extent
 
-    header = read_w_header(src, name)
+    if isinstance(src, (str, bytes, os.PathLike)):
+        header = rank0_read_payload(
+            os.fspath(src),
+            stage=f"mpa_store.read_w_slab/{name}",
+            read=lambda: read_w_header(src, name),
+            mesh=mesh_xy,
+        )
+    else:
+        header = read_w_header(src, name)
     i = int(i_omega)
     if not 0 <= i < header["n_omega"]:
         raise IndexError(

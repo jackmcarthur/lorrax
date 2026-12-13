@@ -76,6 +76,7 @@ __all__ = [
 
 BACKENDS: tuple[str, ...] = ("auto", "posix-direct", "slabio", "h5py-mpio", "h5py-serial")
 DEFAULT_CHUNK_MB: float = 256.0
+_MAX_DIRECT_AUTO_CHUNK_MB: float = 1024.0
 _MIN_AUTO_CHUNK_MB: float = 16.0
 _DIRECT_ALIGN_BYTES: int = 4096
 _H5_LARGE_ALIGN_BYTES: int = 4 << 20
@@ -2197,21 +2198,33 @@ def _estimate_local_ranks(mpi_size: int) -> int:
     return mpi_size
 
 
-def _local_auto_chunk_mb(chunk_mb: float | None, mpi_size: int) -> float:
+def _local_auto_chunk_mb(
+    chunk_mb: float | None,
+    mpi_size: int,
+    *,
+    band_bytes: int | None = None,
+    max_chunk_mb: float = DEFAULT_CHUNK_MB,
+) -> float:
     """Resolve per-rank streaming buffer budget in MiB.
 
     When ``chunk_mb`` is ``None``, defaults to :data:`DEFAULT_CHUNK_MB` (256 MiB)
-    and auto-clamps to ``MemAvailable / (6 * local_ranks)`` (floored at 16 MiB)
-    so dense CPU nodes (64–128 ranks/node) cannot OOM even under depth-1 pipelining.
+    and scales adaptively up to ``max_chunk_mb`` (up to 1 GiB for ``posix-direct``
+    ``O_DIRECT`` when ``band_bytes`` exceeds 256 MiB, e.g. 354-797 MiB SOC bands),
+    always clamped to ``MemAvailable / (6 * local_ranks)`` (floored at 16 MiB)
+    so dense CPU nodes (64-128 ranks/node) cannot OOM even under depth-1 pipelining.
     """
     if chunk_mb is not None:
         return float(chunk_mb)
-    cap = DEFAULT_CHUNK_MB
+    target_mb = DEFAULT_CHUNK_MB
+    if band_bytes is not None and int(band_bytes) > int(DEFAULT_CHUNK_MB * (1 << 20)):
+        band_mb = float(math.ceil(int(band_bytes) / float(1 << 20)))
+        target_mb = min(float(max_chunk_mb), max(DEFAULT_CHUNK_MB, band_mb))
+    cap = target_mb
     avail_mb = _read_mem_available_mb()
     if avail_mb is not None and avail_mb > 0.0:
         local_ranks = _estimate_local_ranks(mpi_size)
         safe_mb = avail_mb / (6.0 * float(local_ranks))
-        cap = max(_MIN_AUTO_CHUNK_MB, min(DEFAULT_CHUNK_MB, safe_mb))
+        cap = max(_MIN_AUTO_CHUNK_MB, min(target_mb, safe_mb))
     return float(cap)
 
 
@@ -2443,10 +2456,13 @@ def _posix_direct_worker_run(
     edge_writes: list[tuple[int, bytes]] = []
     use_odirect = False
 
-    # Contiguous all-k band-slab path uses O_DIRECT when supported on the filesystem.
+    # Contiguous all-k band-slab path AND flavor=2 per-k fallback both use
+    # O_DIRECT when supported on the filesystem (4 KiB-aligned body + buffered
+    # < 4 KiB head/tail edge_writes) so huge SOC bands never regress into VFS
+    # inode->i_rwsem serialization.
     use_band_slab = (flavor == 2 and band_bytes <= chunk_bytes)
     o_direct_flag = getattr(os, "O_DIRECT", 0)
-    if use_band_slab and o_direct_flag and (ds_offset % _DIRECT_ALIGN_BYTES == 0):
+    if flavor == 2 and o_direct_flag and (ds_offset % _DIRECT_ALIGN_BYTES == 0):
         try:
             out_fd = os.open(tmp_path, os.O_RDWR | o_direct_flag)
             use_odirect = True
@@ -2560,9 +2576,54 @@ def _posix_direct_worker_run(
                     if progress_cb is not None:
                         progress_cb(sb1, rnd + 1 == n_rounds)
             else:
-                # Huge-ngktot streaming fallback: disjoint bands per worker, buffered per-k pwrite.
+                # Huge-ngktot streaming fallback: disjoint bands per worker;
+                # keeps aligned O_DIRECT (+ <4 KiB edge_writes) whenever supported.
                 b_start, b_end = _split_range(mnband, worker_rank, n_workers)
                 k_order = [(step + worker_rank) % nrk for step in range(nrk)]
+                max_seg_bytes = int(np.max(ngk)) * 16 if (b_end > b_start and len(ngk) > 0) else 0
+                if use_odirect and max_seg_bytes > 0:
+                    mm_pool = mmap.mmap(-1, max_seg_bytes + 2 * _DIRECT_ALIGN_BYTES)
+
+                def _write_k_segment(seg_arr: np.ndarray, foff: int) -> None:
+                    seg_mv = memoryview(seg_arr).cast("B")
+                    try:
+                        seg_len = len(seg_mv)
+                        if seg_len <= 0:
+                            return
+                        if use_odirect and mm_pool is not None:
+                            mem_pad = foff % _DIRECT_ALIGN_BYTES
+                            mm_mv = memoryview(mm_pool)
+                            try:
+                                mm_mv[mem_pad : mem_pad + seg_len] = seg_mv
+                                head_rem = (-foff) % _DIRECT_ALIGN_BYTES
+                                head_len = min(head_rem, seg_len)
+                                body_len = ((seg_len - head_len) // _DIRECT_ALIGN_BYTES) * _DIRECT_ALIGN_BYTES
+                                tail_off = head_len + body_len
+                                tail_len = seg_len - tail_off
+                                if head_len > 0:
+                                    edge_writes.append(
+                                        (foff, bytes(mm_mv[mem_pad : mem_pad + head_len]))
+                                    )
+                                if body_len > 0:
+                                    _pwrite_all(
+                                        out_fd,
+                                        mm_mv[mem_pad + head_len : mem_pad + head_len + body_len],
+                                        foff + head_len,
+                                    )
+                                if tail_len > 0:
+                                    edge_writes.append(
+                                        (
+                                            foff + tail_off,
+                                            bytes(mm_mv[mem_pad + tail_off : mem_pad + seg_len]),
+                                        )
+                                    )
+                            finally:
+                                mm_mv.release()
+                        else:
+                            _pwrite_all(out_fd, seg_mv, foff)
+                    finally:
+                        seg_mv.release()
+
                 for step_i, ik in enumerate(k_order, start=1):
                     if b_end <= b_start:
                         continue
@@ -2584,7 +2645,7 @@ def _posix_direct_worker_run(
                                 health.check_complex_block(blk, ispin=ispin, ik=ik, b0=r_b0)
                                 for j, ib in enumerate(range(r_b0, r_b1)):
                                     foff = ds_offset + ((ib * nst + ispin) * ngktot + g_off) * 16
-                                    _pwrite_all(out_fd, memoryview(blk[j]).cast("B"), foff)
+                                    _write_k_segment(blk[j], foff)
                     else:
                         for r_b0 in range(b_start, b_end, blk_bands):
                             r_b1 = min(r_b0 + blk_bands, b_end)
@@ -2598,7 +2659,7 @@ def _posix_direct_worker_run(
                             for j, ib in enumerate(range(r_b0, r_b1)):
                                 for s_i in range(nspinor):
                                     foff = ds_offset + ((ib * nst + s_i) * ngktot + g_off) * 16
-                                    _pwrite_all(out_fd, memoryview(blk[j, s_i]).cast("B"), foff)
+                                    _write_k_segment(blk[j, s_i], foff)
                     if progress_cb is not None:
                         progress_cb(step_i, step_i == nrk)
     finally:
@@ -2817,13 +2878,18 @@ def _convert_posix_direct(
     coeffs_shape = (int(meta.mnband), nst, ngktot, int(meta.flavor))
     coeffs_bytes = int(np.prod(coeffs_shape, dtype=np.int64)) * 8
 
-    local_cmb = _local_auto_chunk_mb(chunk_mb, n_workers)
+    bytes_per_band_all_k = nst * ngktot * int(meta.flavor) * 8
+    local_cmb = _local_auto_chunk_mb(
+        chunk_mb,
+        n_workers,
+        band_bytes=bytes_per_band_all_k if int(meta.flavor) == 2 else None,
+        max_chunk_mb=_MAX_DIRECT_AUTO_CHUNK_MB,
+    )
     if chunk_mb is None and use_mpi:
         eff_chunk_mb = float(min(comm.allgather(local_cmb)))
     else:
         eff_chunk_mb = local_cmb
     chunk_bytes = max(1 << 20, int(eff_chunk_mb * (1 << 20)))
-    bytes_per_band_all_k = nst * ngktot * int(meta.flavor) * 8
     total_items = meta.nrk if meta.flavor == 1 else (
         meta.mnband if bytes_per_band_all_k <= chunk_bytes else meta.nrk
     )
@@ -3200,7 +3266,7 @@ def _convert_slabio(
             )
 
         try:
-            with SlabIO(tmp_path_str, mode="w", mesh=mesh) as io:
+            with SlabIO(tmp_path_str, mode="w", mesh=mesh, expected_bytes=coeffs_bytes) as io:
                 io.create_dataset("wfns/coeffs", shape=coeffs_shape, dtype=np.float64)
                 if rank == 0:
                     assert r0_header_tables is not None and r0_wfns_gvecs is not None

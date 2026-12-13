@@ -28,9 +28,12 @@ saying which artifact answered, and the driver prints below say it.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache, partial
+import math
 import os
+import threading
 
 import jax
 import jax.numpy as jnp
@@ -802,6 +805,7 @@ def _coarsen_gn_ppm_tail_mask_impl(
     xy_mesh=None,
     q_star=None,
     q_partner=None,
+    compute_omega_out: bool = True,
 ):
     """Single source of truth for GN-PPM extreme-tail order-statistic boundaries & orbit closure.
 
@@ -907,11 +911,14 @@ def _coarsen_gn_ppm_tail_mask_impl(
         jnp.clip(fallback, retained_min, retained_max),
         fallback,
     )
-    omega_out = jnp.where(tail, anchor_raw, omega)
-    omega_min_after = jnp.min(jnp.where(eligible, omega_out, jnp.inf))
-    omega_max_after = jnp.max(jnp.where(eligible, omega_out, -jnp.inf))
+    any_tail = jnp.any(tail)
+    omega_min_after = jnp.where(
+        any_tail, jnp.minimum(retained_min, anchor_raw), retained_min)
+    omega_max_after = jnp.where(
+        any_tail, jnp.maximum(retained_max, anchor_raw), retained_max)
     nan = jnp.asarray(jnp.nan, dtype=jnp.float64)
     anchor_reported = jnp.where(has_budget & (n_valid > 0), anchor_raw, nan)
+    omega_out = jnp.where(tail, anchor_raw, omega) if compute_omega_out else None
     return (
         tail, anchor_raw, anchor_reported,
         count(lower), count(upper),
@@ -946,6 +953,7 @@ def _coarsen_gn_ppm_tail_mask(
             omega_qmunu, valid_qmunu, q_neg_index, fallback_omega,
             tail_divisor=tail_divisor, xy_mesh=xy_mesh,
             q_star=q_star, q_partner=q_partner,
+            compute_omega_out=False,
         )
     )
     return (
@@ -1371,6 +1379,698 @@ def _slice_1q_axis0(arr, q_i32):
     return jax.lax.dynamic_slice_in_dim(arr, q_i32, 1, axis=0)
 
 
+_HOST_POOL_LOCK = threading.Lock()
+_HOST_POOL: ThreadPoolExecutor | None = None
+_HOST_POOL_WORKERS: int = 0
+_HOST_CHUNK_BYTES = 16 * 1024 * 1024
+_HOST_RADIX_EXTRACT_LIMIT = 4_000_000
+
+
+def _host_cpu_workers() -> int:
+    """Thread count for chunked GIL-free NumPy host work, respecting CPU affinity."""
+    try:
+        n_aff = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n_aff = os.cpu_count() or 1
+    try:
+        n_loc = max(1, int(jax.local_device_count()))
+    except Exception:  # noqa: BLE001
+        n_loc = 1
+    return min(8, max(1, n_aff // n_loc))
+
+
+def _get_host_cpu_pool(workers: int) -> ThreadPoolExecutor:
+    """Return a reusable host worker pool with at least ``workers`` threads."""
+    global _HOST_POOL, _HOST_POOL_WORKERS
+    with _HOST_POOL_LOCK:
+        if _HOST_POOL is None or _HOST_POOL_WORKERS < workers:
+            old = _HOST_POOL
+            _HOST_POOL = ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="lorrax_ppm_host",
+            )
+            _HOST_POOL_WORKERS = workers
+            if old is not None:
+                old.shutdown(wait=False)
+        return _HOST_POOL
+
+
+def _row_chunk_ranges(m_loc: int, n_loc: int, elem_bytes: int, chunk_bytes: int) -> list[tuple[int, int]]:
+    """Split ``m_loc`` rows into contiguous strips of at most ``chunk_bytes``."""
+    if m_loc <= 0:
+        return []
+    row_bytes = max(1, int(n_loc) * max(1, int(elem_bytes)))
+    step = max(1, int(chunk_bytes) // row_bytes)
+    return [(r0, min(m_loc, r0 + step)) for r0 in range(0, m_loc, step)]
+
+
+def _map_host_chunks(fn, tasks: list, *, workers: int, parallel: bool) -> list:
+    """Run ``fn(*task)`` across chunks in parallel when worthwhile, else inline."""
+    if not tasks:
+        return []
+    if not parallel or workers <= 1 or len(tasks) <= 1:
+        return [fn(*t) for t in tasks]
+    pool = _get_host_cpu_pool(min(workers, len(tasks)))
+    futs = [pool.submit(fn, *t) for t in tasks]
+    return [f.result() for f in futs]
+
+
+@lru_cache(maxsize=8)
+def _orbit_interior_1q_self_program(mesh):
+    """Cached 1-q uint8 orbit interior ``f & f^T`` for self-negative ``q``."""
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import to_transpose_partner
+
+    p = int(mesh.shape["x"])
+    if int(mesh.shape["y"]) != p:
+        raise ValueError(f"_orbit_interior_1q_self_program: mesh {dict(mesh.shape)} is not square")
+    spec = P(None, "x", "y")
+    sh = NamedSharding(mesh, spec)
+
+    def _local(fq):
+        fq_t = to_transpose_partner(jnp.swapaxes(fq, -1, -2), p)
+        return fq & fq_t
+
+    return jax.jit(
+        shard_map(_local, mesh=mesh, in_specs=(spec,), out_specs=spec, check_vma=False),
+        out_shardings=sh,
+    )
+
+
+@lru_cache(maxsize=8)
+def _orbit_interior_1q_pair_program(mesh):
+    """Cached 1-q uint8 orbit interior ``fq & fq^T & fmq & fmq^T`` without centroid perm."""
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import to_transpose_partner
+
+    p = int(mesh.shape["x"])
+    if int(mesh.shape["y"]) != p:
+        raise ValueError(f"_orbit_interior_1q_pair_program: mesh {dict(mesh.shape)} is not square")
+    spec = P(None, "x", "y")
+    sh = NamedSharding(mesh, spec)
+
+    def _local(fq, fmq):
+        fq_t = to_transpose_partner(jnp.swapaxes(fq, -1, -2), p)
+        fmq_t = to_transpose_partner(jnp.swapaxes(fmq, -1, -2), p)
+        return fq & fq_t & fmq & fmq_t
+
+    return jax.jit(
+        shard_map(_local, mesh=mesh, in_specs=(spec, spec), out_specs=spec, check_vma=False),
+        out_shardings=sh,
+    )
+
+
+@lru_cache(maxsize=8)
+def _orbit_interior_1q_perm_program(mesh):
+    """Cached 1-q uint8 orbit interior with non-local wedge centroid permutation."""
+    from jax import shard_map
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    from common.collectives import to_transpose_partner
+
+    p = int(mesh.shape["x"])
+    if int(mesh.shape["y"]) != p:
+        raise ValueError(f"_orbit_interior_1q_perm_program: mesh {dict(mesh.shape)} is not square")
+    spec = P(None, "x", "y")
+    sh = NamedSharding(mesh, spec)
+
+    def _local(fq, fmq, gp):
+        ml, nl = int(fmq.shape[1]), int(fmq.shape[2])
+        if p > 1 and nl % p == 0:
+            full_x = jax.lax.all_to_all(
+                fmq, "x", split_axis=2, concat_axis=1, tiled=True)
+            gathered_x = jnp.take_along_axis(
+                full_x, gp[None, :, None], axis=1, mode="promise_in_bounds")
+            permuted_x = jax.lax.all_to_all(
+                gathered_x, "x", split_axis=1, concat_axis=2, tiled=True)
+        elif p > 1:
+            full_x = jax.lax.all_gather(fmq, "x", axis=1, tiled=True)
+            x0 = jax.lax.axis_index("x") * ml
+            gx = jax.lax.dynamic_slice_in_dim(gp, x0, ml, axis=0)
+            permuted_x = jnp.take_along_axis(
+                full_x, gx[None, :, None], axis=1, mode="promise_in_bounds")
+        else:
+            permuted_x = jnp.take_along_axis(
+                fmq, gp[None, :, None], axis=1, mode="promise_in_bounds")
+
+        if p > 1 and ml % p == 0:
+            full_y = jax.lax.all_to_all(
+                permuted_x, "y", split_axis=1, concat_axis=2, tiled=True)
+            gathered_y = jnp.take_along_axis(
+                full_y, gp[None, None, :], axis=2, mode="promise_in_bounds")
+            partner = jax.lax.all_to_all(
+                gathered_y, "y", split_axis=2, concat_axis=1, tiled=True)
+        elif p > 1:
+            full_y = jax.lax.all_gather(permuted_x, "y", axis=2, tiled=True)
+            y0 = jax.lax.axis_index("y") * nl
+            gy = jax.lax.dynamic_slice_in_dim(gp, y0, nl, axis=0)
+            partner = jnp.take_along_axis(
+                full_y, gy[None, None, :], axis=2, mode="promise_in_bounds")
+        else:
+            partner = jnp.take_along_axis(
+                permuted_x, gp[None, None, :], axis=2, mode="promise_in_bounds")
+
+        fq_t = to_transpose_partner(jnp.swapaxes(fq, -1, -2), p)
+        partner_t = to_transpose_partner(jnp.swapaxes(partner, -1, -2), p)
+        return fq & fq_t & partner & partner_t
+
+    return jax.jit(
+        shard_map(
+            _local, mesh=mesh, in_specs=(spec, spec, P()), out_specs=spec, check_vma=False,
+        ),
+        out_shardings=sh,
+    )
+
+
+@partial(jax.jit, static_argnames=("xy_mesh", "q_partner"))
+def _orbit_interior_bool_full(mask, *, xy_mesh, q_partner):
+    """Fallback bool-only orbit interior for custom opaque ``q_partner`` callables."""
+    mask_mq = q_partner(mask)
+    return (
+        mask & transpose_xy(mask, xy_mesh) & mask_mq
+        & transpose_xy(mask_mq, xy_mesh)
+    )
+
+
+def _host_radix_tail_boundaries(
+    Omega_host,
+    valid_host,
+    star: np.ndarray,
+    *,
+    tail_divisor: int,
+    workers: int,
+    chunk_bytes: int = _HOST_CHUNK_BYTES,
+):
+    """Exact global order-statistic tail keys directly on host ``QHostSpill``s (0 B GPU HBM).
+
+    Uses 8-pass MSB-first byte radix selection on IEEE-754 positive-float64
+    int64 bit patterns, which recovers the bit-exact same ``(lower_key, upper_key)``
+    and tie counts ``(n_lower_le, n_upper_ge)`` as the 63-step bisection in
+    :func:`_coarsen_gn_ppm_tail_mask_impl` while scanning ``Omega_host`` in
+    threaded ``<= 16 MiB`` row chunks (typically 2-3 host scans total once the
+    target 16-bit bucket shrinks below ``_HOST_RADIX_EXTRACT_LIMIT``).
+    """
+    from common import collectives
+
+    if tail_divisor < 2:
+        raise ValueError("tail_divisor must be an integer >= 2")
+
+    nq = int(Omega_host.shape[0])
+    i64_max = int(np.iinfo(np.int64).max)
+
+    # Pre-index local 2D shard views and row chunk tasks once.
+    chunk_tasks: list[tuple[int, np.ndarray, np.ndarray, int, int]] = []
+    total_local_bytes = 0
+    for q in range(nq):
+        w_q = int(star[q])
+        om_slot = Omega_host.q_shards[q]
+        val_slot = valid_host.q_shards[q]
+        if not om_slot:
+            continue
+        for dev, om_buf in om_slot.items():
+            om_2d = np.asarray(om_buf, dtype=np.float64)[0]
+            val_2d = np.asarray(val_slot[dev], dtype=bool)[0]
+            m_loc, n_loc = int(om_2d.shape[0]), int(om_2d.shape[1])
+            total_local_bytes += m_loc * n_loc * 8
+            for r0, r1 in _row_chunk_ranges(m_loc, n_loc, 8, chunk_bytes):
+                chunk_tasks.append((w_q, om_2d, val_2d, r0, r1))
+
+    use_par = (workers > 1) and (total_local_bytes >= 2 * 1024 * 1024 or len(chunk_tasks) >= 4)
+
+    # Pass 0: top byte (bits 56..63), n_valid, min_key, max_key in one scan.
+    def _pass0_chunk(w_q: int, om_2d: np.ndarray, val_2d: np.ndarray, r0: int, r1: int):
+        om_c = om_2d[r0:r1]
+        val_c = val_2d[r0:r1]
+        elig = val_c & np.isfinite(om_c) & (om_c > 0.0)
+        if not np.any(elig):
+            return 0, i64_max, 0, None
+        k_el = om_c[elig].view(np.int64)
+        cnt = int(k_el.size) * w_q
+        mn = int(k_el.min())
+        mx = int(k_el.max())
+        h = np.bincount(k_el >> 56, minlength=256).astype(np.int64, copy=False) * w_q
+        return cnt, mn, mx, h
+
+    res0 = _map_host_chunks(_pass0_chunk, chunk_tasks, workers=workers, parallel=use_par)
+    n_valid_loc = 0
+    min_key_loc = i64_max
+    max_key_loc = 0
+    hist0_loc = np.zeros(256, dtype=np.int64)
+    for cnt, mn, mx, h in res0:
+        if cnt:
+            n_valid_loc += cnt
+            if mn < min_key_loc:
+                min_key_loc = mn
+            if mx > max_key_loc:
+                max_key_loc = mx
+            hist0_loc += h
+
+    g_meta = collectives.all_gather_processes(
+        np.asarray([n_valid_loc, min_key_loc, max_key_loc], dtype=np.int64)
+    )
+    n_valid_global = int(np.sum(g_meta[:, 0]))
+    min_key = int(np.min(g_meta[:, 1])) if n_valid_global > 0 else 0
+    max_key = int(np.max(g_meta[:, 2])) if n_valid_global > 0 else 0
+    budget = n_valid_global // int(tail_divisor)
+
+    if n_valid_global <= 0 or budget <= 0:
+        return dict(
+            n_valid_global=n_valid_global,
+            budget=budget,
+            lower_key=0,
+            upper_key=0,
+            use_le=False,
+            use_ge=False,
+            min_key=min_key,
+            max_key=max_key,
+        )
+
+    g_h0 = collectives.all_gather_processes(hist0_loc)
+    hist0 = np.sum(g_h0, axis=0, dtype=np.int64)
+    csum0 = np.cumsum(hist0)
+
+    target0 = budget
+    target1 = n_valid_global - budget + 1
+
+    b0 = int(np.searchsorted(csum0, target0, side="left"))
+    lt0 = int(csum0[b0 - 1]) if b0 > 0 else 0
+    rem0 = target0 - lt0
+    pref0 = b0
+    loc_cnt0 = int(hist0_loc[b0])
+
+    b1 = int(np.searchsorted(csum0, target1, side="left"))
+    lt1 = int(csum0[b1 - 1]) if b1 > 0 else 0
+    rem1 = target1 - lt1
+    pref1 = b1
+    loc_cnt1 = int(hist0_loc[b1])
+
+    # Extracted per-target local buckets: list[(keys_1d_int64, w_q)] once small enough.
+    ext0: list[tuple[np.ndarray, int]] | None = None
+    ext1: list[tuple[np.ndarray, int]] | None = None
+    last_h0_b0 = int(hist0[b0])
+
+    for shift in (48, 40, 32, 24, 16, 8, 0):
+        parent_shift = shift + 8
+        do_ext0 = (ext0 is None) and (loc_cnt0 <= _HOST_RADIX_EXTRACT_LIMIT) and (shift > 0)
+        do_ext1 = (ext1 is None) and (loc_cnt1 <= _HOST_RADIX_EXTRACT_LIMIT) and (shift > 0)
+
+        h0_loc = np.zeros(256, dtype=np.int64)
+        h1_loc = np.zeros(256, dtype=np.int64)
+        cand_ext0: list[tuple[np.ndarray, int]] = []
+        cand_ext1: list[tuple[np.ndarray, int]] = []
+
+        need_scan0 = ext0 is None
+        need_scan1 = ext1 is None
+        if need_scan0 or need_scan1:
+            same_pref = need_scan0 and need_scan1 and (pref0 == pref1)
+
+            def _scan_pass_chunk(
+                w_q: int, om_2d: np.ndarray, val_2d: np.ndarray, r0: int, r1: int,
+            ):
+                om_c = om_2d[r0:r1]
+                val_c = val_2d[r0:r1]
+                elig = val_c & np.isfinite(om_c) & (om_c > 0.0)
+                if not np.any(elig):
+                    return None, None, None, None
+                k_el = om_c[elig].view(np.int64)
+                k_par = k_el >> parent_shift
+                lh0 = lh1 = ex0 = ex1 = None
+                if need_scan0:
+                    m0 = (k_par == pref0)
+                    if np.any(m0):
+                        km0 = k_el[m0]
+                        lh0 = np.bincount((km0 >> shift) & 0xFF, minlength=256).astype(np.int64, copy=False) * w_q
+                        if do_ext0:
+                            ex0 = (km0, w_q)
+                        if same_pref:
+                            lh1 = lh0
+                            if do_ext1:
+                                ex1 = (km0, w_q)
+                if need_scan1 and not same_pref:
+                    m1 = (k_par == pref1)
+                    if np.any(m1):
+                        km1 = k_el[m1]
+                        lh1 = np.bincount((km1 >> shift) & 0xFF, minlength=256).astype(np.int64, copy=False) * w_q
+                        if do_ext1:
+                            ex1 = (km1, w_q)
+                return lh0, lh1, ex0, ex1
+
+            res_p = _map_host_chunks(_scan_pass_chunk, chunk_tasks, workers=workers, parallel=use_par)
+            for lh0, lh1, ex0, ex1 in res_p:
+                if lh0 is not None:
+                    h0_loc += lh0
+                if lh1 is not None:
+                    h1_loc += lh1
+                if ex0 is not None:
+                    cand_ext0.append(ex0)
+                if ex1 is not None:
+                    cand_ext1.append(ex1)
+
+        if not need_scan0:
+            for km0, w_q in ext0:
+                if km0.size:
+                    h0_loc += np.bincount((km0 >> shift) & 0xFF, minlength=256).astype(np.int64, copy=False) * w_q
+        if not need_scan1:
+            for km1, w_q in ext1:
+                if km1.size:
+                    h1_loc += np.bincount((km1 >> shift) & 0xFF, minlength=256).astype(np.int64, copy=False) * w_q
+
+        g_both = collectives.all_gather_processes(np.concatenate((h0_loc, h1_loc)))
+        h0 = np.sum(g_both[:, :256], axis=0, dtype=np.int64)
+        h1 = np.sum(g_both[:, 256:], axis=0, dtype=np.int64)
+
+        cs0 = np.cumsum(h0)
+        b0 = int(np.searchsorted(cs0, rem0, side="left"))
+        add_lt0 = int(cs0[b0 - 1]) if b0 > 0 else 0
+        lt0 += add_lt0
+        rem0 -= add_lt0
+        pref0 = (pref0 << 8) | b0
+        loc_cnt0 = int(h0_loc[b0])
+        last_h0_b0 = int(h0[b0])
+
+        cs1 = np.cumsum(h1)
+        b1 = int(np.searchsorted(cs1, rem1, side="left"))
+        add_lt1 = int(cs1[b1 - 1]) if b1 > 0 else 0
+        lt1 += add_lt1
+        rem1 -= add_lt1
+        pref1 = (pref1 << 8) | b1
+        loc_cnt1 = int(h1_loc[b1])
+
+        if not need_scan0:
+            next_ext0 = []
+            for km0, w_q in ext0:
+                filt = km0[((km0 >> shift) & 0xFF) == b0]
+                if filt.size:
+                    next_ext0.append((filt, w_q))
+            ext0 = next_ext0
+        elif do_ext0:
+            next_ext0 = []
+            for km0, w_q in cand_ext0:
+                filt = km0[((km0 >> shift) & 0xFF) == b0]
+                if filt.size:
+                    next_ext0.append((filt, w_q))
+            ext0 = next_ext0
+
+        if not need_scan1:
+            next_ext1 = []
+            for km1, w_q in ext1:
+                filt = km1[((km1 >> shift) & 0xFF) == b1]
+                if filt.size:
+                    next_ext1.append((filt, w_q))
+            ext1 = next_ext1
+        elif do_ext1:
+            next_ext1 = []
+            for km1, w_q in cand_ext1:
+                filt = km1[((km1 >> shift) & 0xFF) == b1]
+                if filt.size:
+                    next_ext1.append((filt, w_q))
+            ext1 = next_ext1
+
+    n_lower_le = lt0 + last_h0_b0
+    n_upper_ge = n_valid_global - lt1
+    return dict(
+        n_valid_global=n_valid_global,
+        budget=budget,
+        lower_key=int(pref0),
+        upper_key=int(pref1),
+        use_le=(n_lower_le <= budget),
+        use_ge=(n_upper_ge <= budget),
+        min_key=min_key,
+        max_key=max_key,
+    )
+
+
+def _permute_1q_emulated_host(
+    flags_mq: dict,
+    perm: np.ndarray,
+    xy_mesh,
+    n_mu: int,
+) -> dict:
+    """Apply ``partner[mu, nu] = flags_mq[perm[mu], perm[nu]]`` on an emulated multi-device mesh (0 B GPU)."""
+    px, py = int(xy_mesh.shape["x"]), int(xy_mesh.shape["y"])
+    m_loc, n_loc = n_mu // px, n_mu // py
+    devs = xy_mesh.devices
+    out: dict = {}
+    for ix in range(px):
+        gr = perm[ix * m_loc:(ix + 1) * m_loc]
+        src_ix = gr // m_loc
+        src_lr = gr % m_loc
+        uniq_sx = np.unique(src_ix)
+        for iy in range(py):
+            gc = perm[iy * n_loc:(iy + 1) * n_loc]
+            src_iy = gc // n_loc
+            src_lc = gc % n_loc
+            uniq_sy = np.unique(src_iy)
+            dst = np.empty((1, m_loc, n_loc), dtype=np.uint8, order="C")
+            dst2 = dst[0]
+            for sx in uniq_sx:
+                rx = np.flatnonzero(src_ix == sx)
+                slr = src_lr[rx]
+                for sy in uniq_sy:
+                    cy = np.flatnonzero(src_iy == sy)
+                    slc = src_lc[cy]
+                    src2 = flags_mq[devs[int(sx), int(sy)]][0]
+                    dst2[np.ix_(rx, cy)] = src2[np.ix_(slr, slc)]
+            out[devs[ix, iy]] = dst
+    return out
+
+
+def _orbit_interior_1q_host_or_stream(
+    flags_q: dict,
+    flags_mq: dict,
+    *,
+    is_self: bool,
+    perm: np.ndarray | None,
+    xy_mesh,
+    sharding_3d,
+    n_mu: int,
+) -> dict:
+    """Compute 1-q orbit interior ``fq & fq^T & partner & partner^T`` (0 B GPU on P=1/emulated, <=0.25*M on P>1)."""
+    from common import collectives
+
+    if xy_mesh is None or int(xy_mesh.size) <= 1:
+        out = {}
+        for dev, fq in flags_q.items():
+            fq2 = fq[0]
+            fmq2 = flags_mq[dev][0]
+            if perm is not None:
+                part2 = fmq2[perm, :][:, perm]
+                inter2 = fq2 & fq2.T & part2 & part2.T
+            elif is_self:
+                inter2 = fq2 & fq2.T
+            else:
+                inter2 = fq2 & fq2.T & fmq2 & fmq2.T
+            out[dev] = np.ascontiguousarray(inter2[None, :, :], dtype=np.uint8)
+        return out
+
+    px, py = int(xy_mesh.shape["x"]), int(xy_mesh.shape["y"])
+    if px != py:
+        raise ValueError(f"GN tail orbit interior requires square mesh, got {dict(xy_mesh.shape)}")
+
+    # Single-process emulated multi-device mesh: all shards reside in this process (0 B GPU).
+    if collectives.process_count() <= 1 and len(flags_q) == int(xy_mesh.size):
+        devs = xy_mesh.devices
+        partner_map = (
+            _permute_1q_emulated_host(flags_mq, perm, xy_mesh, n_mu)
+            if perm is not None else flags_mq
+        )
+        out = {}
+        for ix in range(px):
+            for iy in range(py):
+                d = devs[ix, iy]
+                dt = devs[iy, ix]
+                fq2 = flags_q[d][0]
+                fqt2 = flags_q[dt][0].T
+                if is_self and perm is None:
+                    inter2 = fq2 & fqt2
+                else:
+                    pm2 = partner_map[d][0]
+                    pmt2 = partner_map[dt][0].T
+                    inter2 = fq2 & fqt2 & pm2 & pmt2
+                out[d] = np.ascontiguousarray(inter2[None, :, :], dtype=np.uint8)
+        return out
+
+    # Multi-process distributed run: 1-q uint8 collective (<= 0.25 * M GPU, <= 512 MiB pinned).
+    from jax.sharding import NamedSharding, PartitionSpec as P
+
+    shape_1q = (1, n_mu, n_mu)
+    m_loc = n_mu // px
+    n_loc = n_mu // py
+    local_perm_ok = False
+    partner_local = flags_mq
+    if perm is not None:
+        idx_all = np.arange(n_mu, dtype=np.int32)
+        local_perm_ok = bool(
+            np.all((perm // m_loc) == (idx_all // m_loc))
+            and np.all((perm // n_loc) == (idx_all // n_loc))
+        )
+        if local_perm_ok:
+            # Pure shard-local permutation on CPU before 1-q ppermute.
+            devs_arr = xy_mesh.devices
+            partner_local = {}
+            for dev, fmq in flags_mq.items():
+                coords = np.argwhere(devs_arr == dev)[0]
+                ix, iy = int(coords[0]), int(coords[1])
+                x0, y0 = ix * m_loc, iy * n_loc
+                lx = perm[x0:x0 + m_loc] - x0
+                ly = perm[y0:y0 + n_loc] - y0
+                partner_local[dev] = np.ascontiguousarray(
+                    fmq[:, lx, :][:, :, ly], dtype=np.uint8,
+                )
+
+    def _put_1q(slot: dict):
+        sp = collectives.HostSpill(
+            shape=shape_1q, sharding=sharding_3d,
+            shards=[(d, np.ascontiguousarray(a, dtype=np.uint8)) for d, a in slot.items()],
+        )
+        return collectives.restore_from_host(sp, consume=True)
+
+    fq_dev = fmq_dev = gp_dev = res_dev = None
+    try:
+        fq_dev = _put_1q(flags_q)
+        if is_self and perm is None:
+            res_dev = _orbit_interior_1q_self_program(xy_mesh)(fq_dev)
+        elif perm is None or local_perm_ok:
+            fmq_dev = _put_1q(partner_local)
+            res_dev = _orbit_interior_1q_pair_program(xy_mesh)(fq_dev, fmq_dev)
+        else:
+            fmq_dev = _put_1q(flags_mq)
+            gp_dev = collectives.device_put_process_local(
+                np.ascontiguousarray(perm, dtype=np.int32), NamedSharding(xy_mesh, P()),
+            )
+            res_dev = _orbit_interior_1q_perm_program(xy_mesh)(fq_dev, fmq_dev, gp_dev)
+        sp_out = collectives.spill_to_host(res_dev, delete=True)
+        res_dev = None
+        return {d: np.asarray(buf, dtype=np.uint8) for d, buf in sp_out.shards}
+    finally:
+        for _a in (res_dev, gp_dev, fmq_dev, fq_dev):
+            if isinstance(_a, jax.Array) and not _a.is_deleted():
+                _a.delete()
+
+
+def _inplace_b_odd_cpu_host(
+    a_odd_host,
+    Omega_host,
+    B_host,
+    *,
+    z_probe: complex,
+    workers: int | None = None,
+    chunk_bytes: int = _HOST_CHUNK_BYTES,
+):
+    """Compute ``B_odd = where(Omega > 0, (1j * a_odd) * (wp^2 + Omega^2)/(2*wp), 0)`` in place.
+
+    Mutates writable ``a_odd_host`` buffers directly in ``<= 16 MiB`` row chunks
+    across ``ThreadPoolExecutor`` workers (0 B extra full-tile RAM) and computes
+    ``max|B|`` / ``max|D|`` from squared magnitudes with one ``math.sqrt`` at the end.
+    """
+    from common import collectives
+
+    nq = int(a_odd_host.shape[0])
+    omega_p = float(abs(complex(z_probe).imag))
+    wp2 = omega_p * omega_p
+    two_wp = 2.0 * omega_p
+    n_workers = _host_cpu_workers() if workers is None else max(1, int(workers))
+
+    B_odd_host = collectives.allocate_q_host_spill(
+        a_odd_host.shape, np.complex128, a_odd_host.sharding,
+    )
+    b_max_loc = 0.0
+    d_max_loc = 0.0
+
+    for q in range(nq):
+        b_slot = B_host.q_shards[q]
+        om_slot = Omega_host.q_shards[q]
+        a_slot = a_odd_host.q_shards[q]
+        d_slot = {}
+        if a_slot:
+            for dev, a_buf in a_slot.items():
+                if (isinstance(a_buf, np.ndarray)
+                        and a_buf.dtype == np.complex128
+                        and a_buf.flags.writeable
+                        and a_buf.flags.c_contiguous):
+                    d_buf = a_buf
+                else:
+                    d_buf = np.array(a_buf, dtype=np.complex128, copy=True, order="C")
+                b_buf = b_slot[dev]
+                om_buf = om_slot[dev]
+
+                if d_buf.size == 0:
+                    d_slot[dev] = d_buf
+                    continue
+
+                d_2d = d_buf.reshape(-1, int(d_buf.shape[-1]))
+                om_2d = np.asarray(om_buf, dtype=np.float64).reshape(-1, int(d_buf.shape[-1]))
+                b_2d = np.asarray(b_buf, dtype=np.complex128).reshape(-1, int(d_buf.shape[-1]))
+                m_rows, n_cols = int(d_2d.shape[0]), int(d_2d.shape[1])
+
+                # Keep per-chunk working set (d + temps) <= chunk_bytes (<= 16 MiB).
+                eff_chunk = max(16, int(chunk_bytes) // 2)
+                ranges = _row_chunk_ranges(m_rows, n_cols, 16, eff_chunk)
+                use_par = (n_workers > 1) and (len(ranges) > 1) and (d_buf.nbytes >= 2 * 1024 * 1024 or len(ranges) >= 4)
+
+                def _chunk_b_odd(r0: int, r1: int):
+                    b_c = b_2d[r0:r1]
+                    b_re = b_c.real
+                    b_im = b_c.imag
+                    b_sq = np.square(b_re)
+                    b_sq += np.square(b_im)
+                    idx_b = int(np.argmax(b_sq))
+                    b_sq_m = float(b_sq.reshape(-1)[idx_b])
+                    if (not math.isfinite(b_sq_m)) or (b_sq_m == 0.0 and np.any(b_c != 0)):
+                        b_max_c = float(np.max(np.abs(b_c)))
+                    else:
+                        b_max_c = float(np.abs(b_c.reshape(-1)[idx_b]))
+                    del b_sq
+
+                    om_c = om_2d[r0:r1]
+                    d_c = d_2d[r0:r1]
+                    pos = om_c > 0.0
+                    scale = np.square(om_c)
+                    scale += wp2
+                    scale /= two_wp
+
+                    d_re = d_c.real
+                    d_im = d_c.imag
+                    # 1j * (re + 1j * im) * scale = (-im * scale) + 1j * (re * scale)
+                    new_im = np.multiply(d_re, scale)
+                    new_im[~pos] = 0.0
+                    np.multiply(d_im, scale, out=d_re)
+                    np.negative(d_re, out=d_re)
+                    d_re[~pos] = 0.0
+                    d_im[:] = new_im
+                    del new_im, scale, pos
+
+                    d_sq = np.square(d_re)
+                    d_sq += np.square(d_im)
+                    idx_d = int(np.argmax(d_sq))
+                    d_sq_m = float(d_sq.reshape(-1)[idx_d])
+                    if (not math.isfinite(d_sq_m)) or (d_sq_m == 0.0 and np.any(d_c != 0)):
+                        d_max_c = float(np.max(np.abs(d_c)))
+                    else:
+                        d_max_c = float(np.abs(d_c.reshape(-1)[idx_d]))
+                    return b_max_c, d_max_c
+
+                chunk_res = _map_host_chunks(
+                    _chunk_b_odd, ranges, workers=n_workers, parallel=use_par,
+                )
+                for b_max_c, d_max_c in chunk_res:
+                    if b_max_c > b_max_loc:
+                        b_max_loc = b_max_c
+                    if d_max_c > d_max_loc:
+                        d_max_loc = d_max_c
+                d_slot[dev] = d_buf
+        B_odd_host.q_shards[q] = d_slot
+        a_odd_host.q_shards[q] = None
+
+    gathered = collectives.all_gather_processes(
+        np.asarray([b_max_loc, d_max_loc], dtype=np.float64)
+    )
+    b_max = float(np.max(gathered[:, 0]))
+    d_max = float(np.max(gathered[:, 1]))
+    odd_even_residue_ratio = d_max / b_max if b_max > 0.0 else d_max
+    return B_odd_host, odd_even_residue_ratio
+
+
 def finalize_host_staged_gn_ppm_fit(
     Omega_host,
     B_host,
@@ -1387,15 +2087,18 @@ def finalize_host_staged_gn_ppm_fit(
     q_neg_index=None,
     q_star=None,
     q_partner=None,
+    q_partner_table=None,
     xy_mesh=None,
+    _chunk_bytes: int = _HOST_CHUNK_BYTES,
 ):
-    """Run exact global tail coarsening + CPU odd residue on host-staged ``QHostSpill`` poles.
+    """Run exact global tail coarsening + in-place CPU odd residue on host-staged ``QHostSpill`` poles.
 
-    Peak GPU during tail coarsening is ``0.75 * QM`` (``Omega`` + ``valid`` + bool
-    masks) via zero-concat streaming restore; ``Omega_host`` stays intact on host
-    so ``Omega_dev`` is never spilled back, tail lanes are updated sparsely in-place
-    on CPU in NumPy from 1-q slices of ``tail_mask``, and ``B_odd_host`` (when
-    ``ordered=True``) is assembled on CPU per ``q`` while releasing ``a_odd_host``.
+    Quantile order-statistic boundaries run directly on ``Omega_host`` + ``valid_host``
+    in threaded ``<= 16 MiB`` row chunks (0 B GPU HBM; zero monolithic restore).
+    Orbit-interior pairing runs 1-``q`` at a time (0 B GPU on single-process/emulated
+    meshes, ``<= 0.25 * M`` GPU on multi-process runs), tail lanes update in place on
+    CPU, and ``B_odd_host`` (when ``ordered=True``) mutates ``a_odd_host`` in place
+    in ``<= 16 MiB`` threaded row chunks (0 B extra full-tile host RAM).
 
     Returns ``(Omega_host, B_host, B_odd_host, stats_dict)`` where ``stats_dict``
     carries ``n_tail_low``, ``n_tail_high``, ``omega_min_after``, ``omega_max_after``,
@@ -1404,8 +2107,17 @@ def finalize_host_staged_gn_ppm_fit(
     from common import collectives, timing
 
     nq = int(Omega_host.shape[0])
-    fb = jnp.asarray(float(fallback_omega), dtype=jnp.float64)
-    q_star_tuple = None if q_star is None else tuple(int(v) for v in np.asarray(q_star, dtype=np.int64).reshape(-1))
+    n_mu = int(Omega_host.shape[1])
+    if len(Omega_host.shape) != 3 or int(Omega_host.shape[2]) != n_mu:
+        raise ValueError(
+            "GN tail policy requires flat-q square matrix tiles; got "
+            f"shape={Omega_host.shape}."
+        )
+    star_np = (
+        np.ones(nq, dtype=np.int64) if q_star is None
+        else np.asarray(q_star, dtype=np.int64).reshape(-1)
+    )
+    workers = _host_cpu_workers()
 
     n_tail_low = 0
     n_tail_high = 0
@@ -1416,169 +2128,326 @@ def finalize_host_staged_gn_ppm_fit(
     B_odd_host = None
 
     if coarsen_extreme_tails:
-        if q_partner is None:
+        if q_partner_table is not None:
+            p_rows = np.asarray(q_partner_table[0], dtype=np.int32).reshape(-1)
+            p_perm = (
+                None if q_partner_table[1] is None
+                else np.ascontiguousarray(q_partner_table[1], dtype=np.int32)
+            )
+            if p_rows.shape != (nq,):
+                raise ValueError(
+                    "finalize_host_staged_gn_ppm_fit: q_partner_table rows length "
+                    f"{p_rows.shape} != ({nq},)."
+                )
+        elif q_partner is None:
             if q_neg_index is None:
                 raise ValueError(
                     "finalize_host_staged_gn_ppm_fit: coarsen_extreme_tails=True requires "
                     "q_neg_index (full BZ) or q_partner (q wedge)."
                 )
-            _qneg = np.asarray(q_neg_index, dtype=np.int32)
-        else:
-            _qneg = np.arange(nq, dtype=np.int32)
-
-        tail_mask = None
-        try:
-            with timing.section("gn_ppm.fit.tail_mask"):
-                Omega_dev = collectives.restore_q_host_spill_streaming(Omega_host, consume=False)
-                valid_dev = collectives.restore_q_host_spill_streaming(valid_host, consume=False)
-                try:
-                    (tail_mask, anchor_j, n_low_j, n_high_j,
-                     omega_min_after_j, omega_max_after_j) = _coarsen_gn_ppm_tail_mask(
-                        Omega_dev, valid_dev, _qneg, fb,
-                        tail_divisor=GN_PPM_EXTREME_TAIL_DIVISOR,
-                        xy_mesh=xy_mesh, q_star=q_star_tuple, q_partner=q_partner,
-                    )
-                finally:
-                    if isinstance(Omega_dev, jax.Array) and not Omega_dev.is_deleted():
-                        Omega_dev.delete()
-                    if isinstance(valid_dev, jax.Array) and not valid_dev.is_deleted():
-                        valid_dev.delete()
-                    del Omega_dev, valid_dev
-
-                _tail_scalars = (
-                    n_low_j, n_high_j, omega_min_after_j, omega_max_after_j, anchor_j,
+            p_rows = np.asarray(q_neg_index, dtype=np.int32).reshape(-1)
+            if p_rows.shape != (nq,):
+                raise ValueError(
+                    "GN tail policy q_neg_index extent must equal flat q extent; "
+                    f"got {p_rows.shape} for shape={Omega_host.shape}."
                 )
-                if all(
-                    getattr(x, "is_fully_addressable", True)
-                    or getattr(x, "is_fully_replicated", False)
-                    for x in _tail_scalars
-                ):
-                    _vals = [
-                        float(np.asarray(v, dtype=np.float64).reshape(-1)[0])
-                        for v in jax.device_get(_tail_scalars)
-                    ]
-                else:
-                    _vals = [_scalar_to_host_float(x) for x in _tail_scalars]
-                n_tail_low = int(_vals[0])
-                n_tail_high = int(_vals[1])
-                if n_valid:
-                    omega_min_after = _vals[2]
-                    omega_max_after = _vals[3]
-                tail_anchor = _vals[4]
+            p_perm = None
+        else:
+            p_rows = None
+            p_perm = None
 
-                budget = int(n_valid) // GN_PPM_EXTREME_TAIL_DIVISOR
-                if n_tail_low > budget or n_tail_high > budget:
-                    raise RuntimeError(
-                        "GATE gn_ppm_extreme_tail_budget: "
-                        f"gn_ppm_extreme_tail_counts got: low={n_tail_low}, "
-                        f"high={n_tail_high}; want: each count <= budget={budget} "
-                        f"({1.0 / GN_PPM_EXTREME_TAIL_DIVISOR:.3%} of valid modes); "
-                        "why: tail coarsening may alter only its bounded extreme-mode "
-                        "allocation.")
-                if n_valid and (
-                        omega_min_after < float(omega_min_raw)
-                        or omega_max_after > float(omega_max_raw)):
-                    raise RuntimeError(
-                        "GATE gn_ppm_extreme_tail_range: omega_support got: "
-                        f"before=[{omega_min_raw}, {omega_max_raw}], "
-                        f"after=[{omega_min_after}, {omega_max_after}]; want: "
-                        "after support contained in before support; why: tail "
-                        "coarsening may contract but must never enlarge fitted pole "
-                        "support.")
+        tail_records: list[dict] = [{} for _ in range(nq)]
+        with timing.section("gn_ppm.fit.tail_mask"):
+            binfo = _host_radix_tail_boundaries(
+                Omega_host, valid_host, star_np,
+                tail_divisor=GN_PPM_EXTREME_TAIL_DIVISOR,
+                workers=workers,
+                chunk_bytes=_chunk_bytes,
+            )
+            n_valid_global = int(binfo["n_valid_global"])
+            budget_global = int(binfo["budget"])
+            lower_key = int(binfo["lower_key"])
+            upper_key = int(binfo["upper_key"])
+            use_le = bool(binfo["use_le"])
+            use_ge = bool(binfo["use_ge"])
+            fb_f64 = float(fallback_omega)
 
-            if n_tail_low > 0 or n_tail_high > 0:
-                with timing.section("gn_ppm.fit.tail_cpu_apply"):
-                    anchor_f64 = np.float64(tail_anchor)
-                    shards = tail_mask.addressable_shards
-                    is_cpu_tail = all(
-                        getattr(s.device, "platform", "") == "cpu" for s in shards
+            if n_valid_global <= 0 or budget_global <= 0:
+                n_tail_low = 0
+                n_tail_high = 0
+                tail_anchor = float("nan")
+                if n_valid and n_valid_global > 0:
+                    omega_min_after = float(np.array([binfo["min_key"]], dtype=np.int64).view(np.float64)[0])
+                    omega_max_after = float(np.array([binfo["max_key"]], dtype=np.int64).view(np.float64)[0])
+            else:
+                def _build_flags_1q(q_idx: int) -> dict:
+                    om_slot = Omega_host.q_shards[q_idx]
+                    val_slot = valid_host.q_shards[q_idx]
+                    out_f: dict = {}
+                    for dev, om_buf in om_slot.items():
+                        om_2d = np.asarray(om_buf, dtype=np.float64)[0]
+                        val_2d = np.asarray(val_slot[dev], dtype=bool)[0]
+                        m_loc, n_loc = int(om_2d.shape[0]), int(om_2d.shape[1])
+                        flags_3d = np.zeros((1, m_loc, n_loc), dtype=np.uint8, order="C")
+                        flags_2d = flags_3d[0]
+                        ranges = _row_chunk_ranges(m_loc, n_loc, 8, _chunk_bytes)
+                        par = (workers > 1) and (m_loc * n_loc * 8 >= 2 * 1024 * 1024 or len(ranges) >= 4)
+
+                        def _fill(r0: int, r1: int) -> None:
+                            om_c = om_2d[r0:r1]
+                            val_c = val_2d[r0:r1]
+                            elig = val_c & np.isfinite(om_c) & (om_c > 0.0)
+                            if not np.any(elig):
+                                return
+                            k_el = om_c[elig].view(np.int64)
+                            lo_el = (k_el <= lower_key) if use_le else (k_el < lower_key)
+                            hi_el = (k_el >= upper_key) if use_ge else (k_el > upper_key)
+                            fl = lo_el.astype(np.uint8) | (hi_el.astype(np.uint8) << 1)
+                            flags_2d[r0:r1][elig] = fl
+
+                        _map_host_chunks(_fill, ranges, workers=workers, parallel=par)
+                        out_f[dev] = flags_3d
+                    return out_f
+
+                n_low_loc = 0
+                n_high_loc = 0
+                any_retained_loc = False
+                any_tail_loc = False
+                retained_min_loc = float("inf")
+                retained_max_loc = float("-inf")
+
+                def _absorb_q(q_idx: int, inter_slot: dict) -> None:
+                    nonlocal n_low_loc, n_high_loc, any_retained_loc, any_tail_loc
+                    nonlocal retained_min_loc, retained_max_loc
+                    w_q = int(star_np[q_idx])
+                    om_slot = Omega_host.q_shards[q_idx]
+                    val_slot = valid_host.q_shards[q_idx]
+                    for dev, inter_3d in inter_slot.items():
+                        inter_2d = inter_3d[0]
+                        om_2d = np.asarray(om_slot[dev], dtype=np.float64)[0]
+                        val_2d = np.asarray(val_slot[dev], dtype=bool)[0]
+                        m_loc, n_loc = int(om_2d.shape[0]), int(om_2d.shape[1])
+                        ranges = _row_chunk_ranges(m_loc, n_loc, 8, _chunk_bytes)
+                        par = (workers > 1) and (m_loc * n_loc * 8 >= 2 * 1024 * 1024 or len(ranges) >= 4)
+
+                        def _stat_chunk(r0: int, r1: int):
+                            in_c = inter_2d[r0:r1]
+                            om_c = om_2d[r0:r1]
+                            val_c = val_2d[r0:r1]
+                            c_lo = int(np.count_nonzero(in_c & 1))
+                            c_hi = int(np.count_nonzero(in_c & 2))
+                            tail_c = (in_c != 0)
+                            a_t = bool(np.any(tail_c))
+                            elig_c = val_c & np.isfinite(om_c) & (om_c > 0.0)
+                            ret_c = elig_c & (~tail_c)
+                            if np.any(ret_c):
+                                om_ret = om_c[ret_c]
+                                r_mn = float(om_ret.min())
+                                r_mx = float(om_ret.max())
+                                a_r = True
+                            else:
+                                r_mn = float("inf")
+                                r_mx = float("-inf")
+                                a_r = False
+                            return c_lo, c_hi, a_t, a_r, r_mn, r_mx
+
+                        s_res = _map_host_chunks(_stat_chunk, ranges, workers=workers, parallel=par)
+                        for c_lo, c_hi, a_t, a_r, r_mn, r_mx in s_res:
+                            n_low_loc += w_q * c_lo
+                            n_high_loc += w_q * c_hi
+                            if a_t:
+                                any_tail_loc = True
+                            if a_r:
+                                any_retained_loc = True
+                                if r_mn < retained_min_loc:
+                                    retained_min_loc = r_mn
+                                if r_mx > retained_max_loc:
+                                    retained_max_loc = r_mx
+
+                        tail_mask_3d = (inter_3d != 0)
+                        if np.any(tail_mask_3d):
+                            nz = np.flatnonzero(tail_mask_3d)
+                            # Keep sparse flat indices when smaller than dense 1-byte mask.
+                            if nz.size * 8 <= tail_mask_3d.nbytes:
+                                tail_records[q_idx][dev] = nz
+                            else:
+                                tail_records[q_idx][dev] = np.ascontiguousarray(tail_mask_3d, dtype=bool)
+
+                if p_rows is not None:
+                    is_involution = (
+                        p_perm is None
+                        and bool(np.array_equal(p_rows[p_rows], np.arange(nq, dtype=np.int32)))
                     )
-                    rep0 = None
-                    if not is_cpu_tail:
-                        from jax.sharding import NamedSharding, PartitionSpec as P
-                        tail_mesh = getattr(getattr(tail_mask, "sharding", None), "mesh", None)
-                        if tail_mesh is not None:
-                            rep0 = NamedSharding(tail_mesh, P())
-                        elif xy_mesh is not None:
-                            rep0 = NamedSharding(xy_mesh, P())
-                        else:
-                            rep0 = jax.sharding.SingleDeviceSharding(shards[0].device)
+                    if is_involution:
+                        for q in range(nq):
+                            mq = int(p_rows[q])
+                            if mq < q:
+                                continue
+                            fq = _build_flags_1q(q)
+                            fmq = fq if mq == q else _build_flags_1q(mq)
+                            inter = _orbit_interior_1q_host_or_stream(
+                                fq, fmq, is_self=(mq == q), perm=None,
+                                xy_mesh=xy_mesh, sharding_3d=Omega_host.sharding, n_mu=n_mu,
+                            )
+                            _absorb_q(q, inter)
+                            if mq != q:
+                                _absorb_q(mq, inter)
+                            del fq, fmq, inter
+                    else:
+                        for q in range(nq):
+                            mq = int(p_rows[q])
+                            perm_q = None if p_perm is None else p_perm[q]
+                            fq = _build_flags_1q(q)
+                            fmq = fq if mq == q else _build_flags_1q(mq)
+                            inter = _orbit_interior_1q_host_or_stream(
+                                fq, fmq, is_self=(mq == q), perm=perm_q,
+                                xy_mesh=xy_mesh, sharding_3d=Omega_host.sharding, n_mu=n_mu,
+                            )
+                            _absorb_q(q, inter)
+                            del fq, fmq, inter
+                else:
+                    # Opaque custom q_partner callable fallback: zero Omega/valid GPU restore,
+                    # evaluates bool-only lower and upper masks sequentially (0.0625 * QM each).
+                    sh_3d = Omega_host.sharding
+                    cand_all = [_build_flags_1q(q) for q in range(nq)]
+
+                    def _run_bit_mask(bit_val: int) -> dict:
+                        sp_b = collectives.allocate_q_host_spill(Omega_host.shape, bool, sh_3d)
+                        for q in range(nq):
+                            sp_b.q_shards[q] = {
+                                d: np.ascontiguousarray((a & bit_val) != 0, dtype=bool)
+                                for d, a in cand_all[q].items()
+                            }
+                        m_dev = collectives.restore_q_host_spill_streaming(sp_b, consume=True)
+                        inter_dev = None
+                        try:
+                            inter_dev = _orbit_interior_bool_full(
+                                m_dev, xy_mesh=xy_mesh, q_partner=q_partner,
+                            )
+                            sp_out = collectives.spill_to_q_host(inter_dev, delete=True)
+                            inter_dev = None
+                            return sp_out
+                        finally:
+                            for _a in (inter_dev, m_dev):
+                                if isinstance(_a, jax.Array) and not _a.is_deleted():
+                                    _a.delete()
+
+                    lo_spill = _run_bit_mask(1)
+                    hi_spill = _run_bit_mask(2)
+                    del cand_all
                     for q in range(nq):
-                        om_slot = Omega_host.q_shards[q]
-                        b_slot = B_host.q_shards[q]
-                        if is_cpu_tail:
-                            shard_pairs = [
-                                (shard.device, np.asarray(shard.data)[q:q + 1].astype(bool, copy=False))
-                                for shard in shards
-                            ]
+                        inter_q = {
+                            d: (
+                                lo_spill.q_shards[q][d].astype(np.uint8)
+                                | (hi_spill.q_shards[q][d].astype(np.uint8) << 1)
+                            )
+                            for d in lo_spill.q_shards[q]
+                        }
+                        _absorb_q(q, inter_q)
+                        collectives.release_q_slice(lo_spill, q, q + 1)
+                        collectives.release_q_slice(hi_spill, q, q + 1)
+
+                g_i = collectives.all_gather_processes(
+                    np.asarray(
+                        [n_low_loc, n_high_loc, int(any_retained_loc), int(any_tail_loc)],
+                        dtype=np.int64,
+                    )
+                )
+                g_f = collectives.all_gather_processes(
+                    np.asarray([retained_min_loc, retained_max_loc], dtype=np.float64)
+                )
+                n_tail_low = int(np.sum(g_i[:, 0]))
+                n_tail_high = int(np.sum(g_i[:, 1]))
+                any_retained = bool(np.any(g_i[:, 2] != 0))
+                any_tail = bool(np.any(g_i[:, 3] != 0))
+                retained_min = float(np.min(g_f[:, 0]))
+                retained_max = float(np.max(g_f[:, 1]))
+
+                anchor_raw = (
+                    float(np.clip(fb_f64, retained_min, retained_max))
+                    if any_retained else fb_f64
+                )
+                if n_valid:
+                    omega_min_after = (
+                        min(retained_min, anchor_raw) if any_tail else retained_min
+                    )
+                    omega_max_after = (
+                        max(retained_max, anchor_raw) if any_tail else retained_max
+                    )
+                tail_anchor = anchor_raw
+
+            budget = int(n_valid) // GN_PPM_EXTREME_TAIL_DIVISOR
+            if n_tail_low > budget or n_tail_high > budget:
+                raise RuntimeError(
+                    "GATE gn_ppm_extreme_tail_budget: "
+                    f"gn_ppm_extreme_tail_counts got: low={n_tail_low}, "
+                    f"high={n_tail_high}; want: each count <= budget={budget} "
+                    f"({1.0 / GN_PPM_EXTREME_TAIL_DIVISOR:.3%} of valid modes); "
+                    "why: tail coarsening may alter only its bounded extreme-mode "
+                    "allocation.")
+            if n_valid and (
+                    omega_min_after < float(omega_min_raw)
+                    or omega_max_after > float(omega_max_raw)):
+                raise RuntimeError(
+                    "GATE gn_ppm_extreme_tail_range: omega_support got: "
+                    f"before=[{omega_min_raw}, {omega_max_raw}], "
+                    f"after=[{omega_min_after}, {omega_max_after}]; want: "
+                    "after support contained in before support; why: tail "
+                    "coarsening may contract but must never enlarge fitted pole "
+                    "support.")
+
+        if n_tail_low > 0 or n_tail_high > 0:
+            with timing.section("gn_ppm.fit.tail_cpu_apply"):
+                anchor_f64 = np.float64(tail_anchor)
+                for q in range(nq):
+                    rec = tail_records[q]
+                    if not rec:
+                        continue
+                    om_slot = Omega_host.q_shards[q]
+                    b_slot = B_host.q_shards[q]
+                    for dev, sel in rec.items():
+                        om_buf = om_slot[dev]
+                        b_buf = b_slot[dev]
+                        if not om_buf.flags.writeable:
+                            om_buf = np.array(om_buf, copy=True, order="C")
+                            om_slot[dev] = om_buf
+                        if not b_buf.flags.writeable:
+                            b_buf = np.array(b_buf, copy=True, order="C")
+                            b_slot[dev] = b_buf
+                        if sel.dtype == bool:
+                            if om_buf.flags.c_contiguous and b_buf.flags.c_contiguous:
+                                nz = np.flatnonzero(sel)
+                                om_flat = om_buf.reshape(-1)
+                                b_flat = b_buf.reshape(-1)
+                                scale = anchor_f64 / np.asarray(om_flat[nz], dtype=np.float64)
+                                b_flat[nz] *= scale
+                                om_flat[nz] = anchor_f64
+                            else:
+                                scale = anchor_f64 / np.asarray(om_buf[sel], dtype=np.float64)
+                                b_buf[sel] *= scale
+                                om_buf[sel] = anchor_f64
                         else:
-                            q_dev = collectives.device_put_process_local_cached(np.int32(q), rep0)
-                            t_slice = _slice_1q_axis0(tail_mask, q_dev)
-                            try:
-                                slice_shards = t_slice.addressable_shards
-                                for s in slice_shards:
-                                    if hasattr(s.data, "copy_to_host_async"):
-                                        s.data.copy_to_host_async()
-                                shard_pairs = [
-                                    (s.device, np.asarray(jax.device_get(s.data), dtype=bool))
-                                    for s in slice_shards
-                                ]
-                            finally:
-                                if isinstance(t_slice, jax.Array) and not t_slice.is_deleted():
-                                    t_slice.delete()
-                                del t_slice
-                        for dev, t_np in shard_pairs:
-                            if np.any(t_np):
-                                om_buf = om_slot[dev]
-                                b_buf = b_slot[dev]
-                                if not om_buf.flags.writeable:
-                                    om_buf = np.array(om_buf, copy=True)
-                                    om_slot[dev] = om_buf
-                                if not b_buf.flags.writeable:
-                                    b_buf = np.array(b_buf, copy=True)
-                                    b_slot[dev] = b_buf
-                                scale = anchor_f64 / np.asarray(om_buf[t_np], dtype=np.float64)
-                                b_buf[t_np] *= scale
-                                om_buf[t_np] = anchor_f64
-        finally:
-            if isinstance(tail_mask, jax.Array) and not tail_mask.is_deleted():
-                tail_mask.delete()
-            del tail_mask
+                            nz = sel
+                            if om_buf.flags.c_contiguous and b_buf.flags.c_contiguous:
+                                om_flat = om_buf.reshape(-1)
+                                b_flat = b_buf.reshape(-1)
+                                scale = anchor_f64 / np.asarray(om_flat[nz], dtype=np.float64)
+                                b_flat[nz] *= scale
+                                om_flat[nz] = anchor_f64
+                            else:
+                                mask_b = np.zeros(om_buf.size, dtype=bool)
+                                mask_b[nz] = True
+                                mask_b = mask_b.reshape(om_buf.shape)
+                                scale = anchor_f64 / np.asarray(om_buf[mask_b], dtype=np.float64)
+                                b_buf[mask_b] *= scale
+                                om_buf[mask_b] = anchor_f64
 
     if ordered and a_odd_host is not None:
         with timing.section("gn_ppm.fit.b_odd_cpu"):
-            omega_p = float(abs(complex(z_probe).imag))
-            wp2 = omega_p * omega_p
-            two_wp = 2.0 * omega_p
-            B_odd_host = collectives.allocate_q_host_spill(
-                a_odd_host.shape, np.complex128, a_odd_host.sharding
+            B_odd_host, odd_even_residue_ratio = _inplace_b_odd_cpu_host(
+                a_odd_host, Omega_host, B_host,
+                z_probe=z_probe, workers=workers, chunk_bytes=_chunk_bytes,
             )
-            b_max_loc = 0.0
-            d_max_loc = 0.0
-            for q in range(nq):
-                b_slot = B_host.q_shards[q]
-                om_slot = Omega_host.q_shards[q]
-                a_slot = a_odd_host.q_shards[q]
-                d_slot = {}
-                for dev, a_buf in a_slot.items():
-                    b_buf = b_slot[dev]
-                    if b_buf.size:
-                        b_max_loc = max(b_max_loc, float(np.max(np.abs(b_buf))))
-                    om_buf = np.asarray(om_slot[dev], dtype=np.float64)
-                    a_arr = np.asarray(a_buf, dtype=np.complex128)
-                    scale = (wp2 + om_buf * om_buf) / two_wp
-                    d_arr = np.where(om_buf > 0.0, (1j * a_arr) * scale, 0.0 + 0.0j)
-                    if d_arr.size:
-                        d_max_loc = max(d_max_loc, float(np.max(np.abs(d_arr))))
-                    d_slot[dev] = np.ascontiguousarray(d_arr, dtype=np.complex128)
-                B_odd_host.q_shards[q] = d_slot
-                collectives.release_q_slice(a_odd_host, q, q + 1)
-            gathered = collectives.all_gather_processes(
-                np.asarray([b_max_loc, d_max_loc], dtype=np.float64)
-            )
-            b_max = float(np.max(gathered[:, 0]))
-            d_max = float(np.max(gathered[:, 1]))
-            odd_even_residue_ratio = d_max / b_max if b_max > 0.0 else d_max
 
     stats = dict(
         n_tail_low=n_tail_low,

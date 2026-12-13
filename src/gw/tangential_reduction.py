@@ -349,7 +349,7 @@ def _get_face_diagonal_real_fn(mesh, side: int):
         loc = jnp.sum(jnp.where(rows[:, None] == cols[None, :], tile.real, 0.0), axis=-1)
         # At most one y-rank holds the column matching each local row.
         diag_x = jax.lax.psum(loc, "y")  # exact-reduce: at most one y-rank owns each diagonal entry
-        return jax.lax.all_gather(diag_x, "x", axis=-1, tiled=True)
+        return jax.lax.all_gather(diag_x, "x", axis=diag_x.ndim - 1, tiled=True)
 
     fn = jax.jit(shard_map(_local, mesh=mesh, in_specs=P(None, "x", "y"),
                            out_specs=P(), check_vma=False))

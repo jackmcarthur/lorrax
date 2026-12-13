@@ -233,7 +233,9 @@ def test_w26_direct_stream_parity_and_zero_w0_host_ibz_and_nosym_p4(
         static_async_host_submits: list[tuple[tuple[int, ...], int]] = []
         stream_write_calls: list[str] = []
         in_static = {"flag": False}
+        in_spill = {"depth": 0}
         orig_alloc = collectives.allocate_q_host_spill
+        orig_spill = collectives.spill_to_q_host
         orig_submit = collectives.AsyncQHostWriter.submit
         orig_stream = gw_output._stream_write_w0_slab
         orig_static = _scr._compute_static_w_host_staged
@@ -245,12 +247,22 @@ def test_w26_direct_stream_parity_and_zero_w0_host_ibz_and_nosym_p4(
             finally:
                 in_static["flag"] = False
 
-        def _spy_alloc(shape, dtype, sharding):
-            rec = (tuple(int(s) for s in shape), str(np.dtype(dtype)))
-            alloc_calls.append(rec)
-            if in_static["flag"]:
-                static_alloc_calls.append(rec)
-            return orig_alloc(shape, dtype, sharding)
+        def _spy_spill(*a, **kw):
+            in_spill["depth"] += 1
+            try:
+                return orig_spill(*a, **kw)
+            finally:
+                in_spill["depth"] -= 1
+
+        def _spy_alloc(shape, dtype, sharding, *args, **kwargs):
+            # Track direct allocate_q_host_spill calls (W0_host, Omega/B/valid/a_odd/B_odd),
+            # excluding spill_to_q_host's internal container helper (chi0_host, 1-q W0_gamma, chi_probe).
+            if in_spill["depth"] == 0:
+                rec = (tuple(int(s) for s in shape), str(np.dtype(dtype)))
+                alloc_calls.append(rec)
+                if in_static["flag"]:
+                    static_alloc_calls.append(rec)
+            return orig_alloc(shape, dtype, sharding, *args, **kwargs)
 
         def _spy_submit(self, spill, q0, arr, **kw):
             if in_static["flag"]:
@@ -261,14 +273,15 @@ def test_w26_direct_stream_parity_and_zero_w0_host_ibz_and_nosym_p4(
             stream_write_calls.append(str(kw.get("name", "W0_qmunu")))
             return orig_stream(*a, **kw)
 
+        V_dir = dataclasses.replace(
+            V_q, values=collectives.spill_to_q_host(V_q.values, delete=False)
+        )
         monkeypatch.setattr(_scr, "_compute_static_w_host_staged", _spy_static)
+        monkeypatch.setattr(collectives, "spill_to_q_host", _spy_spill)
         monkeypatch.setattr(collectives, "allocate_q_host_spill", _spy_alloc)
         monkeypatch.setattr(collectives.AsyncQHostWriter, "submit", _spy_submit)
         monkeypatch.setattr(gw_output, "_stream_write_w0_slab", _spy_stream)
 
-        V_dir = dataclasses.replace(
-            V_q, values=collectives.spill_to_q_host(V_q.values, delete=False)
-        )
         with restart_q_storage.capture_scope():
             W_dir = compute_screening_host_staged(
                 wfns, V_dir, reqs,
@@ -289,7 +302,7 @@ def test_w26_direct_stream_parity_and_zero_w0_host_ibz_and_nosym_p4(
         f"Must not spill W0_q to AsyncQHostWriter during static Dyson; got {static_async_host_submits}"
     )
 
-    # Probe allocates only Omega (float64), B (complex128), valid (bool) [+ a_odd, B_odd when broken TRS].
+    # Probe allocates only Omega (float64), B (complex128), valid (bool) [+ a_odd, B_odd shell when broken TRS].
     c128_allocs = [sh for sh, dt in alloc_calls if dt == "complex128"]
     expected_probe_c128 = 1 if trs_allowed else 3
     assert len(c128_allocs) == expected_probe_c128, (
@@ -525,9 +538,11 @@ def test_w26_direct_stream_fallbacks_p4(monkeypatch, tmp_path):
         assert collectives.q_host_spill_nbytes(W_b["static"].values) > 0
         from common import gpu_utils as _gu
         _v_sh = tuple(int(s) for s in V_q.values.shape)
-        _qm_b = 16.0 * float(_v_sh[0] * _v_sh[1] * _v_sh[2]) / float(mesh.size)
-        # Fallback from disk_backed_w0=True to resident W0_host must update host hold telemetry to 3*QM.
-        assert _gu.host_holds()["screening.host_staged"] == pytest.approx(3.0 * _qm_b)
+        _m_b = 16.0 * float(_v_sh[1] * _v_sh[2]) / float(mesh.size)
+        _qm_b = float(_v_sh[0]) * _m_b
+        # Fallback from disk_backed_w0=True to resident W0_host must update host hold telemetry
+        # to 3*QM + 2*M (Wave 27F includes retained W0_gamma + W_probe_gamma rows).
+        assert _gu.host_holds()["screening.host_staged"] == pytest.approx(3.0 * _qm_b + 2.0 * _m_b)
 
         # Fallback C: write_restart_tensors=False even when tensors_filename exists
         existing_h5 = tmp_path / "untouched_no_write.h5"
@@ -920,8 +935,9 @@ def test_w26_host_staging_plan_zero_w0_host_accounting():
     from gw.gw_config import ComputeMode
     from gw.screening import screening_host_staging_plan
 
-    # 80 Ry / 73k mu MoS2 (Q=5, P=16): QM = 26.80 GB/rank
-    qm = 5.0 * 16.0 * (73216.0 ** 2) / 16.0
+    # 80 Ry / 73k mu MoS2 (Q=5, P=16): M = 5.36 GB, QM = 26.80 GB/rank
+    m = 16.0 * (73216.0 ** 2) / 16.0
+    qm = 5.0 * m
     plan = screening_host_staging_plan(
         n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
         budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.GN_PPM,
@@ -931,8 +947,8 @@ def test_w26_host_staging_plan_zero_w0_host_accounting():
     assert plan.disk_backed_w0 is True
     assert plan.disk_backed_v is True
     # Static peak is chi0_host only (1.0*QM, 0*QM W0_host, 0*QM V_host);
-    # probe peak is Omega+B+valid (1.5625*QM).
-    assert plan.host_bytes == pytest.approx(1.5625 * qm)
+    # probe peak is Omega+B+valid (1.5625*QM) plus retained W0_gamma + W_probe_gamma (+2*M).
+    assert plan.host_bytes == pytest.approx(1.5625 * qm + 2.0 * m)
 
     # Small synthetic GPU deck where staged_persist would exceed dyson_t2 if not zeroed under disk_backed_w0:
     plan_small_disk = screening_host_staging_plan(

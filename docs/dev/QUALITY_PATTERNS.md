@@ -118,15 +118,21 @@ PJRT's `host_memory_allocator_` uses a power-of-2 BFC pinned-memory pool that
 host↔device transfer in `src/` must satisfy three structural rules:
 
 1. **Strip-stream `<= 512 MiB` (`_H2D_CHUNK_BYTES` in `src/common/collectives.py`):**
-   never pass a multi-GB NumPy array directly to `device_put` or concatenate all
-   `Q` host shards on CPU before H2D. Always stream via
+   never pass a multi-GB NumPy array directly to `device_put` or unchunked
+   `.copy_to_host_async()`, and never concatenate all `Q` host shards on CPU
+   before H2D. Route every `HostSpill`/`QHostSpill` transfer through
+   `src/common/collectives.py` (`AsyncQHostWriter`, `write_q_host_slice`,
    `restore_q_host_spill_streaming`, `stream_q_host_row_slab_4d`,
-   `stream_q_host_subtile_4d`, `write_q_host_subtile`, or `slice_host_spill`
-   (which auto-strips above `512 MiB`) with per-strip `jax.block_until_ready`
-   and explicit `strip.delete()`.
-2. **Respect `PINNED_BURST_FLUSH_BYTES = 512 MiB` (`collectives.py:646`):**
-   in 1-$q$ D2H+H2D loops (`eigh`, `V_q` finalize, 1-$q$ Dyson), flush step
-   `q - 1` async D2H **strictly before** initiating step `q` H2D whenever
+   `stream_q_host_subtile_4d`, `write_q_host_subtile`, or `slice_host_spill`),
+   which centrally enforces `<= 512 MiB` strips (`_double_buf_strip_cap`),
+   advises `MADV_HUGEPAGE` on `>= 64 MiB` buffers (`LORRAX_HOST_HUGEPAGE=0`
+   kill-switch), and uses the shared threaded host-copy pool (`_get_host_copy_pool`).
+   For parallel HDF5 face writes/reads, use `write_1q_face_sharded` /
+   `read_1q_face_sharded` (`<= 256 MiB` pinned `"as-is"` Lustre strips).
+2. **Respect `PINNED_BURST_FLUSH_BYTES = 512 MiB` (`collectives.py:667`):**
+   in 1-$q$ D2H+H2D loops (`eigh`, `V_q` finalize, 1-$q$ Dyson, 1-$q$ GN-PPM probe
+   writes counting `anti_q` when `ordered=True`), flush step `q - 1` async D2H
+   **strictly before** initiating step `q` H2D whenever
    `slice_bytes >= PINNED_BURST_FLUSH_BYTES` (or `disk_backed_v` is active) so
    multi-GB D2H and H2D bursts never coexist in the pinned BFC pool.
 3. **`preallocate=True` writable-shard rule & final-tile `consume=True`:**
@@ -137,6 +143,15 @@ host↔device transfer in `src/` must satisfy three structural rules:
    sub-tiles (`stream_q_host_subtile_4d`), pass `consume=True` **strictly on the
    final `(c, b)` tile** so earlier tiles never destroy `q_shards` needed by
    remaining tiles.
+4. **Permanent `tools/lint/` AST CI seals (Wave 27F):**
+   regressions in host-transfer chunking, collective determinism, NumPy/JAX
+   mixed indexing, and HDF5/SlabIO hygiene are blocked statically on login nodes
+   by `tools/lint/test_host_transfer_chunking_lint.py`,
+   `tools/lint/test_collective_determinism_lint.py`,
+   `tools/lint/test_numpy_mixed_indexing_lint.py`, and
+   `tools/lint/test_hdf5_slab_io_hygiene.py` (alongside
+   `test_no_raw_device_put.py`, `test_compile_hygiene_lint.py`, and
+   `test_no_device_array_global_caches.py`).
 
 ### R82 + `HloEvaluator` `cuda_lhs_jit` `optimization_barrier` contract
 

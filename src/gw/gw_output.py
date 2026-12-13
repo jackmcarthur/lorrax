@@ -656,6 +656,7 @@ class DirectW0SlabWriter:
         w = int(arr.shape[0])
         slab = arr
         owns_slab = bool(delete)
+        did_sync = False
         try:
             with timing.section("persist_w0.write_slab_q"):
                 if self._basis is not None:
@@ -670,7 +671,14 @@ class DirectW0SlabWriter:
                         slab, self._mu_tag, axis=-1,
                         where=f"write_w0_qmunu_to_h5 dataset {self._name!r}",
                     )
-                self._io.write_slab(self._name, slab, offset=(q_i, 0, 0))
+                if w == 1:
+                    from file_io.restart_bundle import write_1q_face_sharded
+                    did_sync = write_1q_face_sharded(
+                        self._io, self._name, slab, self._mesh,
+                        offset_q=q_i, sync=False,
+                    )
+                else:
+                    self._io.write_slab(self._name, slab, offset=(q_i, 0, 0))
         except BaseException:
             # Drain any partially enqueued write before releasing device buffers.
             try:
@@ -684,7 +692,7 @@ class DirectW0SlabWriter:
             raise
 
         self._written_count += w
-        is_async = int(getattr(self._io, "retained_previous_write_inputs", 0)) > 0
+        is_async = (not did_sync) and int(getattr(self._io, "retained_previous_write_inputs", 0)) > 0
         if is_async:
             self._has_pending_write = True
             self._pending_slab = slab if owns_slab else None
@@ -783,27 +791,46 @@ def _stream_write_w0_slab(
                 f"{int(n_rmu_logical)}; refusing before W0 mutation.")
         W_src = qirr.capture.X_ibz
 
+    is_qirr_spill = (
+        hasattr(W_src, "values")
+        and hasattr(W_src, "n_full")
+        and _coll.is_host_spill(W_src.values)
+    )
     is_spill = _coll.is_host_spill(W_src)
-    if isinstance(W_src, _coll.QHostSpill):
+    if is_qirr_spill:
+        w_val = W_src.values
+        if isinstance(w_val, _coll.QHostSpill):
+            w_dtype = np.dtype(w_val.dtype)
+        elif isinstance(w_val, _coll.HostSpill):
+            w_dtype = np.dtype(w_val.shards[0][1].dtype) if w_val.shards else np.dtype(np.complex128)
+        else:
+            w_dtype = np.dtype(w_val.dtype)
+        src_shape = (int(W_src.n_full), int(w_val.shape[1]), int(w_val.shape[2]))
+    elif isinstance(W_src, _coll.QHostSpill):
         w_dtype = np.dtype(W_src.dtype)
+        src_shape = tuple(int(s) for s in W_src.shape)
     elif isinstance(W_src, _coll.HostSpill):
         w_dtype = np.dtype(W_src.shards[0][1].dtype) if W_src.shards else np.dtype(np.complex128)
+        src_shape = tuple(int(s) for s in W_src.shape)
     else:
         w_dtype = np.dtype(W_src.dtype)
+        src_shape = tuple(int(s) for s in W_src.shape)
 
-    nq = int(W_src.shape[0])
+    nq = int(src_shape[0])
     basis, padded_shape, shape, mu_tag, shape_attrs = _resolve_w0_slab_layout(
-        tuple(int(s) for s in W_src.shape),
+        src_shape,
         w_dtype,
         n_rmu_logical=int(n_rmu_logical),
         mesh=mesh,
         mu_basis=mu_basis,
         name=name,
         check_carrier_extent=(
-            (mu_basis is not None and not mu_basis.is_identity) or is_spill
+            (mu_basis is not None and not mu_basis.is_identity)
+            or is_spill
+            or is_qirr_spill
         ),
     )
-    if basis is None and not is_spill:
+    if basis is None and not is_spill and not is_qirr_spill:
         authenticate_axis(
             W_src, mu_tag, axis=-2,
             where=f"write_w0_qmunu_to_h5 dataset {name!r}")
@@ -815,13 +842,14 @@ def _stream_write_w0_slab(
     q_bytes_per_rank = (
         int(padded_shape[-2]) * int(padded_shape[-1]) * int(w_dtype.itemsize)
     ) // max(1, ranks)
-    if is_spill:
+    if is_spill or is_qirr_spill:
         # Strictly 1-q streaming from HostSpill / QHostSpill (<= 1*M GPU peak).
         q_chunk = 1
     else:
         q_chunk = max(1, min(nq, int(chunk_bytes) // max(1, q_bytes_per_rank))) if nq > 0 else 1
 
     import contextlib as _cl
+    from file_io.restart_bundle import write_1q_face_sharded
     io_ctx = (
         _cl.nullcontext(slab_io)
         if slab_io is not None
@@ -830,7 +858,70 @@ def _stream_write_w0_slab(
     with io_ctx as io:
         _t0 = time.time()
         io.create_dataset(name, shape=shape, dtype=w_dtype, attrs=shape_attrs)
-        if not is_spill and basis is None and q_chunk >= nq:
+        if is_qirr_spill:
+            from common import timing
+            from common.progress import LoopProgress
+            from symmetry_maps import unfold_isdf_operator as _unfold_op
+            sym_perm_arr = np.asarray(W_src.sym_perm)
+            L_tbl_arr = np.asarray(W_src.L_table)
+            q_frac_arr = np.asarray(W_src.q_irr_frac, dtype=np.float64)
+            id_perm = np.arange(int(W_src.values.shape[-1]))
+            id_sym0 = (
+                np.array_equal(sym_perm_arr[0], id_perm)
+                and not np.any(L_tbl_arr[0])
+            )
+            prog = LoopProgress(
+                nq,
+                title=f"writing {name} (1-q unfold host stream)",
+                item_name="q-slab",
+                max_updates=min(max(1, nq), 10),
+                quiet_single=True,
+            )
+            prog.start()
+            for q_full in range(nq):
+                with timing.section("persist_w0.write_slab_q"):
+                    p_i = int(W_src.irr_idx[q_full])
+                    sym_i = int(W_src.sym_idx[q_full])
+                    v_p = _coll.slice_host_spill(W_src.values, p_i, p_i + 1)
+                    row_q = v_p
+                    try:
+                        if not (sym_i == 0 and id_sym0):
+                            row_q = _unfold_op(
+                                v_p,
+                                irr_idx=np.asarray([0], dtype=np.int32),
+                                sym_idx=np.asarray([sym_i], dtype=np.int32),
+                                sym_perm=sym_perm_arr,
+                                L_table=L_tbl_arr,
+                                q_irr_frac=q_frac_arr[p_i:p_i + 1],
+                                mesh_xy=mesh,
+                                n_sym_spatial=int(W_src.n_sym_spatial),
+                                trs_rule=W_src.trs_rule,
+                            )
+                            if isinstance(v_p, jax.Array) and not v_p.is_deleted():
+                                v_p.delete()
+                        if basis is not None:
+                            row_q = basis.unpack_operator(row_q, consume=True)
+                        if q_full == 0:
+                            authenticate_axis(
+                                row_q, mu_tag, axis=-2,
+                                where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+                            authenticate_axis(
+                                row_q, mu_tag, axis=-1,
+                                where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+                        write_1q_face_sharded(
+                            io, name, row_q, mesh,
+                            offset_q=q_full, strip_bytes=int(chunk_bytes),
+                        )
+                    finally:
+                        if row_q is not v_p and isinstance(row_q, jax.Array) and not row_q.is_deleted():
+                            row_q.delete()
+                        if isinstance(v_p, jax.Array) and not v_p.is_deleted():
+                            v_p.delete()
+                        del row_q, v_p
+                prog.step()
+            prog.finish()
+        elif (not is_spill and basis is None and q_chunk >= nq
+              and q_bytes_per_rank <= int(chunk_bytes)):
             io.write_slab(name, W_src)
         else:
             from common import timing
@@ -856,21 +947,29 @@ def _stream_write_w0_slab(
                     else:
                         slab = W_src if (q0 == 0 and q1 == nq) else W_src[q0:q1]
                         owns_slab = isinstance(slab, jax.Array) and (q1 - q0 < nq) and (slab is not W_src)
-                    if basis is not None:
-                        slab = basis.unpack_operator(slab, consume=owns_slab)
-                        owns_slab = True
-                    if q0 == 0 and (basis is not None or is_spill):
-                        authenticate_axis(
-                            slab, mu_tag, axis=-2,
-                            where=f"write_w0_qmunu_to_h5 dataset {name!r}")
-                        authenticate_axis(
-                            slab, mu_tag, axis=-1,
-                            where=f"write_w0_qmunu_to_h5 dataset {name!r}")
-                    io.write_slab(name, slab, offset=(q0, 0, 0))
-                    io.sync_writes()
-                    if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
-                        slab.delete()
-                    del slab
+                    try:
+                        if basis is not None:
+                            slab = basis.unpack_operator(slab, consume=owns_slab)
+                            owns_slab = True
+                        if q0 == 0 and (basis is not None or is_spill):
+                            authenticate_axis(
+                                slab, mu_tag, axis=-2,
+                                where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+                            authenticate_axis(
+                                slab, mu_tag, axis=-1,
+                                where=f"write_w0_qmunu_to_h5 dataset {name!r}")
+                        if q1 - q0 == 1:
+                            write_1q_face_sharded(
+                                io, name, slab, mesh,
+                                offset_q=q0, strip_bytes=int(chunk_bytes),
+                            )
+                        else:
+                            io.write_slab(name, slab, offset=(q0, 0, 0))
+                            io.sync_writes()
+                    finally:
+                        if owns_slab and isinstance(slab, jax.Array) and not slab.is_deleted():
+                            slab.delete()
+                        del slab
                 if prog is not None:
                     prog.step()
             if prog is not None:
@@ -1409,14 +1508,9 @@ def persist_w0_and_head(
                 if W_op.is_whole_zone():
                     W_full = W_op.values
                 else:
-                    # Rare: forced full-zone write from a reduced wedge spill.
-                    W_dev_tmp = _coll.restore_any_host_spill(W_op.values, consume=False)
-                    import dataclasses as _dc
-                    W_full = _dc.replace(W_op, values=W_dev_tmp).unfold(mesh_xy)
-                    if (W_full is not W_dev_tmp and not W_dev_tmp.is_deleted()
-                            and (isinstance(W_op.values, _coll.QHostSpill)
-                                 or not _coll._is_cpu_array(W_dev_tmp))):
-                        W_dev_tmp.delete()
+                    # Stream 1-q unfold directly inside _stream_write_w0_slab
+                    # (<= 2*M GPU peak instead of monolithic Q_ibz*M + Q_full*M OOM).
+                    W_full = W_op
             else:
                 W_full = W_op.unfold(mesh_xy)
             unpack_basis = getattr(meta, "mu_basis", None)

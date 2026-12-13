@@ -266,15 +266,18 @@ def _p(stage, operands, xla, src_ops, src_xla, ranks):
 
 def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
                 platform: str = "CUDA",
-                mesh_shape: tuple[int, int] | None = None) -> tuple[float, bool]:
-    """Post-W22/W24 1-q scanned ``V(q)`` face-finalize ``(peak_bytes, uses_1q_host)``.
+                mesh_shape: tuple[int, int] | None = None,
+                return_host_spill: bool | None = None) -> tuple[float, bool]:
+    """Post-W22/W24/W27D 1-q scanned ``V(q)`` face-finalize ``(peak_bytes, uses_1q_host)``.
 
     Resident: ``2*QM + F + M + 16*(Q+6)*mu*g_tile/P``.
-    Wave 24B/24H automatic 1-q ``QHostSpill`` (accelerators only, when ``B`` is
+    Wave 24B/24H/27D automatic 1-q ``QHostSpill`` (accelerators only, when ``B`` is
     already ``b_host_staged`` or resident > budget and ``Q > 1``): contracts 1-q
     at a time into ``V_host`` (``F + 2*M + 16*(3/P + 4/px)*mu*g_tile`` during
-    loop including ``_b_bh``'s ``1/sqrt(P)`` all-gather intermediates, ``QM + F``
-    after restore).
+    loop including ``_b_bh``'s ``1/sqrt(P)`` all-gather intermediates).  When
+    ``return_host_spill=True`` (Wave 27D one-shot GN/HL-PPM, COHSEX, X-only),
+    ``V_q`` stays in ``QHostSpill`` and is never restored to GPU (no ``QM + F``
+    floor).
     """
     u = _units(d, P)
     fft_ok = bool(d.fft and len(d.fft) == 3 and all(int(x) > 1 for x in d.fft))
@@ -295,6 +298,12 @@ def vq_1q_route(d: Deck, P: int, *, budget: float | None = None,
         px = max(1, _mesh_shape(P, mesh_shape)[0])
         tile_1q = C16 * (3.0 / P + 4.0 / px) * u["mu"] * g_tile
         loop_peak = float(u["F"] + 2.0 * u["M"] + tile_1q)
+        stays_on_host = (
+            bool(return_host_spill) if return_host_spill is not None
+            else str(d.compute_mode or "").strip().lower() in ("gn_ppm", "hl_ppm", "cohsex", "x_only")
+        )
+        if stays_on_host:
+            return loop_peak, True
         return max(float(u["QM"] + u["F"]), loop_peak), True
     return resident, False
 
@@ -354,6 +363,8 @@ def sigma_subtile_2d_route(
     budget: float,
     platform: str = "CUDA",
     mesh_shape: tuple[int, int] | None = None,
+    static: bool = False,
+    nb_override: int | None = None,
 ) -> dict | None:
     """Analytical 2D ``(N_mu, N_nu)`` sub-tile ``"axis"`` Sigma route mirroring ``choose_sigma_pole_slabs``."""
     from gw.ppm_tau_kernel import sigma_pass_bytes, sigma_row_plan
@@ -377,9 +388,15 @@ def sigma_subtile_2d_route(
         and (not rocm_kbox_ok)
         and (kdft_refusal(d.kgrid) != "")
     )
+    if nb_override is not None:
+        nb_eff = int(nb_override)
+    elif static:
+        nb_eff = min(u["nb"], _pad(max(1, d.nb_qp), P))
+    else:
+        nb_eff = u["nb"]
     sizes = dict(
-        nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=u["nb"], nb_sig=_pad(d.nb_qp, P),
-        n_rmu=u["mu"], ns=d.ns, px=px, py=py, partner=int(d.trs), static=False,
+        nk=d.nk, n_parent=d.n_parent, n_w=d.nq, nb=nb_eff, nb_sig=_pad(d.nb_qp, P),
+        n_rmu=u["mu"], ns=d.ns, px=px, py=py, partner=int(d.trs and not static), static=bool(static),
     )
     g = max(1, -(-mu_loc // 256))
     cuts_fn = lambda: range(g, mu_loc, g)

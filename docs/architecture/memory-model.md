@@ -812,12 +812,12 @@ the static Σ channels read it, before Hartree and the τ sweep.
 | stage | resident per rank (leading terms) | priced by | over budget |
 |---|---|---|---|
 | ψ(G) and centroid faces | charge fit: conj ψ(G) on the rank's G slots, `16·N_k·N_b·n_s·N_Gψ/P`. Centroid carrier `ψ(r_μ)`: `M_face` resident; each band contraction adds its transient panels, at most one `G_tile` ([§ ψ carriers](#psi-carriers)) | `plan_zeta_route_g` | with the fit |
-| ζ fit, charge channel (route G) | **3-tier `plan_zeta_route_g`:** Tier 1 GPU `ψ(G)`, Tier 2 host `ψ(G)` (`RouteGHostPipeline` `128 MiB` H2D), or Tier 3 multi-pass; direct column-tile `C_q` → `QHostSpill` (Wave 27D, `0` monolithic `Q·M` GPU), 1-$q$ face `eigh` → `B` `QHostSpill` (`b_host_staged`), and host/disk `ZStore` (`16·Q·μ·N_G/P`) | `plan_zeta_route_g` ([§ route G](#route-g-zeta-fit)) | auto-cascades Tier 1 → 2 → 3; warns only at Tier-3 min μ-batch |
+| ζ fit, charge channel (route G) | **3-tier `plan_zeta_route_g`:** Tier 1 GPU `ψ(G)`, Tier 2 host `ψ(G)` (persistent 1-thread double-buffered `RouteGHostPipeline` `128 MiB` H2D + Tier-2 `b_host_staged=True` fix cutting 80 Ry H2D `19.75 TB → 2.31 TB`), or Tier 3 multi-pass; direct column-tile `C_q` → `QHostSpill` (`MADV_HUGEPAGE`, `0` monolithic `Q·M` GPU), 1-$q$ face `eigh` → `B` `QHostSpill` (`b_host_staged`), and host/disk `ZStore` (`16·Q·μ·N_G/P`) | `plan_zeta_route_g` ([§ route G](#route-g-zeta-fit)) | auto-cascades Tier 1 → 2 → 3; warns only at Tier-3 min μ-batch |
 | ζ fit, current channels (bispinor) | the same, at μ_T, with three factors, accumulators and Z stores | `plan_zeta_route_g(n_vertex=3)` ([§ route G](#route-g-zeta-fit)) | warns; smallest μ-batch |
-| V_q | Resident: `V_acc` `16·Q·μ_L·μ_R/P` + G panels; **1-$q$ host-staged (Wave 24–27D):** `ZetaG._contract_v_face_1q_host(..., return_host_spill=True)` + 1-$q$ `QHostSpill` streaming in `file_io.restart_bundle.open_restart_bundle_v3_session` holds `F + 2·M + g_tile` (`0` monolithic `Q·M` GPU restore), followed by 1-$q$ Coulomb validation | `vq_tile_bytes` / `vq_1q_route` ([§ V_q](#vq-g-panels-and-q-tiles)) | auto-switches to 1-$q$ `QHostSpill` + 1-$q$ restart streaming |
+| V_q | Resident: `V_acc` `16·Q·μ_L·μ_R/P` + G panels; **1-$q$ host-staged (Wave 24–27F):** `ZetaG._contract_v_face_1q_host(..., return_host_spill=True)`, `write_1q_face_sharded` (`<= 256 MiB` pinned `"as-is"` Lustre writes in `open_restart_bundle_v3_session`), and symmetric `restart=true` 1-$q$ `QHostSpill` streaming reload (`read_restart_state_from_h5(..., return_v_host_spill=True)`) hold `F + 2·M + g_tile` (`0` monolithic `Q·M` GPU restore), followed by 1-$q$ Coulomb validation | `vq_tile_bytes` / `vq_1q_route` ([§ V_q](#vq-g-panels-and-q-tiles)) | auto-switches to 1-$q$ `QHostSpill` + 1-$q$ restart write/reload |
 | V_q unfold | `16·N_k·μ²/P`, sharded `P(None,'x','y')` (full-q fallback only; reduced grids stay on IBZ wedge) | — | — |
 | tangential screening and Σ | response-bank faces, pencils, eigh workspace, then G and W tiles | the capacity ledger ([tangential model](tangential_model.md), byte model) | warns and admits, when a stage and its named concurrent stages exceed the budget |
-| static / GN-PPM screening | **`χ₀`:** `1×1` or **2D $(\mu_b, \nu_c)$ sub-tile `"axis"`** streaming directly into `QHostSpill` via `write_q_host_subtile` (`<= 512 MiB` strips, `acc_sub = Q·M/(N_μ·N_ν)`). **Dyson T2:** 1-$q$ `_run_1q_host_staged_dyson` (`F + 4·M + lu_ws + ctx`) with automatic `disk_backed_v` (`256 MiB` strips), `DirectW0SlabWriter` (GPU→`SlabIO`, `0 B` `W0_host`), and fused 1-$q$ GN-PPM fit + sparse CPU tail | `screening_host_staging_plan`, `select_subtile_2d_grid`, `w_isdf._run_minimax_chi`, `dyson_route_prices` | auto-selects T2 1-$q$ + 2D sub-tiles + `disk_v`/`disk_w0`; warns and admits |
+| static / GN-PPM screening | **`χ₀`:** `1×1` or **2D $(\mu_b, \nu_c)$ sub-tile `"axis"`** streaming directly into `QHostSpill` via `write_q_host_subtile` (`<= 512 MiB` strips, `acc_sub = Q·M/(N_μ·N_ν)`). **Dyson:** resident `jit(_prep)` (`3·QM + F + (2·qc + 3.3·qb)·M + ctx`, preserving `lu_ws` in `vendor`) or 1-$q$ T2 `_run_1q_host_staged_dyson` (`F + 4·M + lu_ws + ctx`) with automatic `disk_backed_v` (`256 MiB` strips), `DirectW0SlabWriter` (`0 B` `W0_host`), fused 1-$q$ GN-PPM fit, `+2·M` (`W0_gamma + W_probe_gamma`) & `release_v`/`release_w0` host accounting, host-direct radix bit-bisection `finalize_host_staged_gn_ppm_fit` (`0 B` GPU HBM), and in-place threaded `b_odd_cpu` | `screening_host_staging_plan`, `select_subtile_2d_grid`, `w_isdf._run_minimax_chi`, `dyson_route_prices` | auto-selects T2 1-$q$ + 2D sub-tiles + `disk_v`/`disk_w0`; warns and admits |
 | Σ(τ) sweep, `Σ_x` & `sigma.invalid_static` | `1×1` or **2D $(\mu_b, \nu_c)$ Col-Outer/Row-Inner sub-tile `"axis"`** (`SubTile2DGrid` / `select_subtile_2d_grid`, `conj_b=True` `1.00×` placement, `stream_q_host_subtile_4d` `<= 512 MiB` strips, amortized `DeviceOmegaAccumulator.finish()` `<= 2` collectives when `2·local_acc <= 512 MiB`); same 2D sub-tile path closes `Σ_x` & `sigma.invalid_static` `Q·M` cliffs in Wave 27D; `"face"` SUMMA fallback only on indivisible orbits or CPU | `subtile_stream.select_subtile_2d_grid` & `plan_windows`, `stage_inventory.sigma_subtile_2d_route` | auto-selects 2D `(N_μ, N_ν)` sub-tiles, else `"face"` |
 | matrix-element sweep (V_H, four-current) | the step's slabs, and FFT boxes `(2 + 2·n_comp)·n_s·N_r·16` per band of a band-layout operator | `mtxel_sweep.plan_sweep`: bands in the fewest chunks whose boxes fit the fixed tile | — |
 | ψ loader off the fit plan (ζ reuse, current faces) | one band tile of G-flat rows, samples and faces | `gflat_memory_model.loader_band_chunk`: the fixed tile, at least the automatic 16 | warns; one scan row |
@@ -830,8 +830,8 @@ the static Σ channels read it, before Hartree and the τ sweep.
 | head wings | `n_ends` gathered endpoint blocks `16·N_k·n_s·block·N_b` | `qsgw_head.head_wing_mu_block`: the fixed tile, at least 16 centroids | — |
 | exciton_bands C_q | P_R and its update, one ψ chunk and its Pk | `vq_interp.build_cq_q_chunk`: q rows within the fixed tile | — |
 | htransform R images | f(H)_R and the back-map L_R, `16·N_k·N_B·(N_B + N_T)/P` (`N_B` = spin × nodes, `N_T` = spin × centroids, 0 when they are the nodes), and the int16 WS code tiles `2·N_k·N_B·(N_B + N_T)/P` | `fh_interp.build_fH_R` compiled (one program); `node_pair_table` exact code extents; WS tie-mask tile's own compiled executable | warns and admits |
-| BSE coarse-to-fine W & direct `W_R` | resident coarse W plus the fine output on the centroid face, and one fixed tile of embedding/FFT scratch; BSE direct matvec stores static `W_R` in real `float64` (halving BSE `W_R` HBM capacity and bandwidth: `8·N_k·μ²/P` instead of `16·N_k·μ²/P`) and streams `srlr` directly to `output='R'` | `bse_densify.make_w_densifier` scans centroid-face blocks within `TILE_BYTES`; shared `densify_w` admits the exact executable's output and scratch beside resident arrays | warns and admits |
-| restart write | one sharded tile, `max(16·Q·μ²/P, 16·Q·μ·N_G/P)` (SlabIO writes per-rank hyperslabs) | — | — |
+| BSE coarse-to-fine W & direct `W_R` | resident coarse W plus the fine output on the centroid face, and one fixed tile of embedding/FFT scratch; BSE direct matvec (`bse_stack_matvec.py`) stores static `W_R` in real `float64` (`8·N_k·μ²/P`), streams `srlr` directly to `output='R'`, and (Wave 27F, `FFI_DIFF=0`) fuses `factorized_v` into the W-term `shard_map`, weakly caches block-major `psi_c`/`psi_v` & k-leading `W_R` on XLA, uses asymmetric `(bm, bn)` for `bt > 1`, and outer-chunks trials when `2·B·V_X > TILE_BYTES` | `bse_densify.make_w_densifier` scans centroid-face blocks within `TILE_BYTES`; shared `densify_w` admits the exact executable's output and scratch beside resident arrays; `plan_w_blocks` / `_outer_trial_chunk_width` | warns and admits |
+| downfold & restart I/O | `gw.downfold_run` hoists `_pair_density_gram_parent_hoisted` and streams `zeta_q.h5` in `<= 256 MiB` `G`-chunks (`_stream_transport_zeta_1q`); restart writes (`write_1q_face_sharded`, `write_psi_parent_sharded`) use `<= 256 MiB` pinned `"as-is"` Lustre slabs and `restart=true` reloads `V_q` 1 $q$ at a time into `QHostSpill` (`MADV_HUGEPAGE`, threaded copy pool) | `common.memory_plan.build_downfold_memory_plan`, `read_1q_face_sharded` / `write_1q_face_sharded` | streams `<= 256 MiB` strips |
 
 Replicated per-process metadata includes the TRS-augmented centroid permutation
 and lattice-wrap tables, `O(n_sym·μ)`, and q-representative tables, `O(N_k)`; it does
@@ -966,18 +966,26 @@ store    = n_v · 16·Q·μ·N_G/P                                host or disk (
    - **Tier 2 (`source='host'`, GPU only):** when Tier 1 exceeds GPU headroom
      and `Ψ <= 0.85 * host_budget`, $\psi(G)$ lives in host RAM (loaded with
      Wave 26 depth-1 async D2H/read overlap) and streams through
-     `RouteGHostPipeline` (`src/isdf/zeta_mubatch.py`) in double-buffered
-     `128 MiB` band chunks into a single static-shape compiled step kernel.
+     `RouteGHostPipeline` (`src/isdf/zeta_mubatch.py`) via a **persistent
+     1-thread double-buffered H2D executor** (`128 MiB` band chunks, `MADV_HUGEPAGE`
+     ring buffers, torn down on `close()`/`__exit__` or exception) into a single
+     static-shape compiled step kernel. In Wave 27F, `plan_zeta_route_g` unlocks
+     batch widening up to `0.70 * avail` when `n_batch > 16` and enforces the
+     Tier-2 `b_host_staged=True` rule (promoting directly to Tier-3 `host_passes`
+     whenever `vq_will_1q` holds or keeping `B` on HBM would move more H2D / batches
+     than Tier-3), cutting 80 Ry Route-G PCIe H2D volume from **`19.75 TB → 2.31 TB`**.
    - **Tier 3 (`source='host_passes'` on GPU / `'device_passes'` on CPU):**
-     when even host RAM cannot hold full $\psi(G)$, partitions the right band
-     window into `n_r_passes >= 2` disjoint passes (`max(psi_slab, b_host_bytes)`
-     reserved before placing `ZStore` in host RAM vs disk).
-3. **1-$q$ `V_q` finalize (`ZetaG._contract_v_face_1q_host(..., return_host_spill=True)` + 1-$q$ `QHostSpill` streaming in `file_io.restart_bundle.open_restart_bundle_v3_session`):**
+     when even host RAM cannot hold full $\psi(G)$ (or Tier-2 would force `B`
+     onto HBM), partitions the right band window into `n_r_passes >= 2` disjoint
+     passes (`max(psi_slab, b_host_bytes)` reserved before placing `ZStore` in
+     host RAM vs disk).
+3. **1-$q$ `V_q` finalize, `"as-is"` strip writes & symmetric `restart=true` reload (`ZetaG._contract_v_face_1q_host(..., return_host_spill=True)`, `write_1q_face_sharded`, `read_restart_state_from_h5(..., return_v_host_spill=True)`):**
    under `b_host_staged` or tight budgets, contracts `V_q` 1 $q$ at a time
    (`F + 2·M + g_tile`, 1-$q$ `g_tile` formula `4×–5×` wider) and returns
-   `QHostSpill` (streaming 1-$q$ slabs into `SlabIO` via `open_restart_bundle_v3_session`)
-   without ever restoring monolithic `Q·M` `V_q` onto GPU before 1-$q$ Coulomb
-   validation and 2D sub-tile `Σ_x`.
+   `QHostSpill` (streaming 1-$q$ slabs into `SlabIO` via `write_1q_face_sharded`
+   in `<= 256 MiB` pinned `"as-is"` Lustre strips, and reloading symmetrically via
+   1-$q$ `QHostSpill` on `restart=true`) without ever restoring monolithic `Q·M`
+   `V_q` onto GPU before 1-$q$ Coulomb validation and 2D sub-tile `Σ_x`.
 
 The stage-0 parent chunk and the plane-group width take the most units whose
 bytes fit the fixed tile: a parent's `X_B` rows, and a plane's share of the

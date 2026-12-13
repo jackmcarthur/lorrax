@@ -13,6 +13,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Sequence
 
 import jax
@@ -29,7 +30,7 @@ from runtime import debug_print_enabled
 from runtime.padding import authenticate_padded_axis, padded_axis
 
 from . import h5_journal as _journal
-from .commit_state import _resolve_striping, open_h5_settled
+from .commit_state import _resolve_striping, open_h5_settled, size_aware_stripe_policy
 
 log = get_logger(__name__)
 
@@ -41,6 +42,7 @@ def _rank0() -> bool:
     return jax.process_index() == 0
 
 
+_DVS_LARGE_READ_BYTES = 512 << 20
 _LARGE_READ_LAYOUT_BYTES = 1 << 30
 _READ_HEARTBEAT_SECONDS = 60.0
 _READ_LAYOUT_ANNOUNCED: set[str] = set()
@@ -82,10 +84,10 @@ def _announce_read_layout(path: str) -> None:
         nbytes = int(os.path.getsize(path))
     except OSError:
         nbytes = -1
-    if not debug_print_enabled() and nbytes < _LARGE_READ_LAYOUT_BYTES:
+    if not debug_print_enabled() and nbytes < _DVS_LARGE_READ_BYTES:
         return
     _READ_LAYOUT_ANNOUNCED.add(canonical)
-    if nbytes >= _LARGE_READ_LAYOUT_BYTES:
+    if nbytes >= _DVS_LARGE_READ_BYTES:
         try:
             from .paths import dvs_reason
             why_dvs = dvs_reason(canonical)
@@ -103,6 +105,8 @@ def _announce_read_layout(path: str) -> None:
                     found=("input_path", f"{canonical} ({gb:.2f} GiB, DVS)"),
                     fix="stage large WFN.h5 / restart files onto Lustre $SCRATCH "
                         "before launching compute jobs"))
+    if not debug_print_enabled() and nbytes < _LARGE_READ_LAYOUT_BYTES:
+        return
     layout = file_stripe_layout(path)
     if layout is None:
         log.debug(
@@ -179,30 +183,65 @@ def _large_read_progress(path: str, name: str, *, global_bytes: int,
                      daemon=True).start()
 
 
-def _replace_inode_for_write(path: str) -> None:
-    """Rank-0 unlink + barrier so ``mode='w'`` replaces the inode (and Lustre stripe layout)."""
-    if _rank0() and os.path.lexists(path):
-        if os.path.islink(path):
+_PENDING_EXPECTED_BYTES = threading.local()
+
+
+@contextmanager
+def _with_expected_bytes(expected_bytes: int | None):
+    """Thread-local carrier so both FFI and serial ``mode='w'`` opens honor ``expected_bytes``."""
+    prev = getattr(_PENDING_EXPECTED_BYTES, "value", None)
+    _PENDING_EXPECTED_BYTES.value = (
+        None if expected_bytes is None else max(0, int(expected_bytes))
+    )
+    try:
+        yield
+    finally:
+        _PENDING_EXPECTED_BYTES.value = prev
+
+
+def _replace_inode_for_write(
+    path: str,
+    *,
+    expected_bytes: int | None = None,
+) -> tuple[int, int] | None:
+    """Rank-0 unlink (+ optional Lustre pre-stripe) + barrier so ``mode='w'`` replaces the inode."""
+    eff_expected = (
+        max(0, int(expected_bytes))
+        if expected_bytes is not None
+        else getattr(_PENDING_EXPECTED_BYTES, "value", None)
+    )
+    stripe_info = None
+    if _rank0():
+        if os.path.lexists(path):
+            if os.path.islink(path):
+                try:
+                    target = os.readlink(path)
+                except OSError:
+                    target = "<unreadable>"
+                log.info(f"  [SlabIO] mode='w': {path} is a symlink -> "
+                         f"{target!r}; removing the LINK — the new file is "
+                         f"created at {path}, not at the old target.")
             try:
-                target = os.readlink(path)
-            except OSError:
-                target = "<unreadable>"
-            log.info(f"  [SlabIO] mode='w': {path} is a symlink -> "
-                     f"{target!r}; removing the LINK — the new file is "
-                     f"created at {path}, not at the old target.")
-        try:
-            os.remove(path)
-        except OSError as e:
-            raise OSError(
-                f"SlabIO mode='w': could not replace existing file "
-                f"{path!r}: {e}.  Refusing to open with H5F_ACC_TRUNC "
-                f"instead — truncation reuses the inode, so the file "
-                f"would silently keep its existing Lustre stripe layout "
-                f"and ignore the striping_factor/striping_unit hints "
-                f"(the 1-stripe single-OST defect, job 7876423).  "
-                f"Delete the file or fix its permissions, then rerun."
-            ) from e
+                os.remove(path)
+            except OSError as e:
+                raise OSError(
+                    f"SlabIO mode='w': could not replace existing file "
+                    f"{path!r}: {e}.  Refusing to open with H5F_ACC_TRUNC "
+                    f"instead — truncation reuses the inode, so the file "
+                    f"would silently keep its existing Lustre stripe layout "
+                    f"and ignore the striping_factor/striping_unit hints "
+                    f"(the 1-stripe single-OST defect, job 7876423).  "
+                    f"Delete the file or fix its permissions, then rerun."
+                ) from e
+        if eff_expected is not None:
+            from .commit_state import prestripe_new_file
+            stripe_info = prestripe_new_file(
+                path,
+                expected_bytes=int(eff_expected),
+                nranks=int(jax.process_count()),
+            )
     _barrier("slab_io_replace_inode")
+    return stripe_info
 
 
 _SHARED_DIRS: set[str] = set()
@@ -806,12 +845,209 @@ def _commit_zeros(sharding, count):
 # XLA's reshard transient the added staging stays near 256 MiB per rank.
 # The bytes that reach the file are the same.
 
-#: Per-rank bytes of one file-order piece.
+#: Per-rank bytes of one file-order piece (write staging cap; matches
+#: ``kMaxRetainedPinnedStaging = 64 MiB`` in current C++ ``phdf5/context.cc``
+#: to avoid ``cudaFreeHost`` churn with ``FFI_CPP_DIFF = 0``. Phase B C++ will
+#: raise this to 256-512 MiB x 2 ping-pong staging).
 _FILE_ORDER_PIECE_BYTES = 64 << 20
+_FILE_ORDER_WRITE_MAX_BYTES = 64 << 20
+#: Phase A read piece ceiling matching ``kReadRetainBudget = 256 MiB`` in
+#: current C++ ``phdf5/context.cc`` (zero ``cudaFreeHost`` churn, ``FFI_CPP_DIFF = 0``).
+_FILE_ORDER_READ_MAX_BYTES = 256 << 20
+#: Pure-host ``O_DIRECT`` ceiling (no PJRT pinned-pool cap).
+_HOST_DIRECT_MAX_BYTES = 1024 << 20
+#: Single atomic object threshold above which callers must descend into an
+#: inner contiguous axis (e.g. per-k or per-nk strips) instead of falling back
+#: to monolithic or collective transfers.
+_ATOMIC_OBJECT_DESCEND_BYTES = 512 << 20
+#: Floor for adaptive chunk sizing when memory headroom permits.
+_ADAPTIVE_CHUNK_FLOOR_BYTES = 16 << 20
+#: Per-rank device transient caps for 2D ``sharded_strip`` ``all_to_all`` exchanges.
+#: At P=16 (p_pres=4), 1 GiB allows full 256 MiB/rank read calls and 512 MiB
+#: allows full 64 MiB/rank write calls (up to P=64, p_pres=8).
+_SHARDED_STRIP_READ_TRANSIENT_CAP = 1 << 30
+_SHARDED_STRIP_WRITE_TRANSIENT_CAP = 512 << 20
 #: Shortest contiguous file run per rank that is written independently.  The
 #: P16 bench: 1.2 MB runs 4.2 GB/s independent vs 2.6 collective; 76 kB runs
 #: 0.8 vs 2.6; 12.6 kB runs 0.5 vs 4.1.
 _FILE_ORDER_MIN_RUN = 1 << 20
+
+
+@dataclass(frozen=True)
+class AdaptiveChunkDecision:
+    """Deterministic per-rank chunking decision shared across SlabIO and callers."""
+
+    chunk_bytes: int
+    descend_inner_axis: bool
+    effective_cap: int
+    stripe_count: int
+    stripe_unit: int
+    target_bytes: int
+    row_bytes: int
+    reason: str
+
+
+def _round_up_multiple(value: int, unit: int) -> int:
+    if value <= 0:
+        return 0
+    return ((int(value) + int(unit) - 1) // int(unit)) * int(unit)
+
+
+def _round_down_multiple(value: int, unit: int) -> int:
+    if value <= 0:
+        return 0
+    return (int(value) // int(unit)) * int(unit)
+
+
+def adaptive_chunk_bytes(
+    *,
+    op: str = "read",
+    local_bytes: int,
+    row_bytes: int = 0,
+    nranks: int = 1,
+    stripe_count: int | None = None,
+    stripe_unit: int | None = None,
+    hard_cap: int | None = None,
+    min_rank_room: int | None = None,
+    is_1d_sharded: bool = False,
+) -> AdaptiveChunkDecision:
+    """Deterministic adaptive per-rank chunk-sizing policy for SlabIO and callers.
+
+    Computes a stripe-aware per-rank chunk budget purely from replicated
+    inputs (guaranteeing 100% identical plans across all ranks with zero extra
+    collectives):
+
+    * ``op="read"``: scales adaptively from 64 MiB up to **256 MiB/rank**
+      (matching ``kReadRetainBudget = 256 MiB`` in ``phdf5/context.cc`` with
+      zero ``cudaFreeHost`` churn and ``FFI_CPP_DIFF = 0``), proportional to
+      dataset size and Lustre stripe width ``S_c * S_u``.
+    * ``op="write"``: keeps the safe **64 MiB/rank** staging cap today
+      (matching ``kMaxRetainedPinnedStaging = 64 MiB`` in ``phdf5/context.cc``;
+      Phase B C++ raises this to 256-512 MiB x 2 ping-pong staging).
+    * ``op="host_direct"``: scales up to **1 GiB/worker** when host RAM permits
+      for pure-host ``O_DIRECT`` exporters (no PJRT pinned-pool cap).
+    * **Never divides by ``p_pres`` on 1D shards** (which starved 64-128 x 4 MiB
+      Lustre OSTs at ``P >= 16``).
+    * When a single atomic row/object ``row_bytes`` exceeds the effective cap
+      (e.g. ``> 512 MiB`` SOC WFN band or ``1.36 GB`` BSE eigenvector), sets
+      ``descend_inner_axis=True`` so callers split an inner contiguous axis
+      (``k`` / ``nk`` / sub-row) instead of falling back to collective or
+      monolithic transfers.
+    """
+    if op not in ("read", "write", "host_direct"):
+        raise ValueError(
+            f"adaptive_chunk_bytes: op must be 'read', 'write', or 'host_direct'; got {op!r}")
+    p = max(1, int(nranks))
+    L = max(0, int(local_bytes))
+    R = max(0, int(row_bytes))
+
+    if stripe_count is None or stripe_unit is None:
+        pol_c, pol_u = size_aware_stripe_policy(p, expected_bytes=L * p)
+        S_c = max(1, int(pol_c if stripe_count is None else stripe_count))
+        S_u = max(1 << 20, int(pol_u if stripe_unit is None else stripe_unit))
+    else:
+        S_c = max(1, int(stripe_count))
+        S_u = max(1, int(stripe_unit))
+
+    if hard_cap is None:
+        if op == "read":
+            H_cap = _FILE_ORDER_READ_MAX_BYTES
+        elif op == "write":
+            # Phase A safe staging cap (kMaxRetainedPinnedStaging = 64 MiB in
+            # phdf5/context.cc). Phase B C++ 256-512 MiB x 2 ping-pong raises this.
+            H_cap = _FILE_ORDER_WRITE_MAX_BYTES
+        else:
+            H_cap = _HOST_DIRECT_MAX_BYTES
+    else:
+        H_cap = max(1, int(hard_cap))
+
+    if min_rank_room is not None:
+        room_aligned = _round_down_multiple(max(0, int(min_rank_room)), S_u)
+        floor_room = min(_ADAPTIVE_CHUNK_FLOOR_BYTES, H_cap)
+        cap = min(H_cap, max(floor_room, room_aligned))
+    else:
+        cap = H_cap
+    cap = max(1, int(cap))
+    floor_bytes = min(_ADAPTIVE_CHUNK_FLOOR_BYTES, cap)
+
+    # Target >= 2 full Lustre stripe cycles globally across P ranks, scaled by
+    # dataset size while preserving >= 4 chunks for depth-1 overlap and never
+    # starving below 1 full stripe cycle.  Never divided by p_pres on 1D shards.
+    lustre_target = _round_up_multiple(-(-(2 * S_c * S_u) // p), S_u)
+    one_cycle_rank = _round_up_multiple(-(-(S_c * S_u) // p), S_u)
+    size_target = (
+        (256 << 20) if L >= (2 << 30)
+        else ((128 << 20) if L >= (512 << 20) else (64 << 20))
+    )
+    overlap_target = _round_down_multiple(L // 4, S_u) if L > 0 else 0
+    target = max(lustre_target, min(size_target, max(overlap_target, one_cycle_rank)))
+
+    # Huge single atomic object (> cap, or > 512 MiB for non-host-direct ops):
+    # instruct caller to descend into an inner contiguous axis.
+    descend_limit = cap if op == "host_direct" else min(cap, _ATOMIC_OBJECT_DESCEND_BYTES)
+    if R > descend_limit:
+        return AdaptiveChunkDecision(
+            chunk_bytes=cap,
+            descend_inner_axis=True,
+            effective_cap=cap,
+            stripe_count=S_c,
+            stripe_unit=S_u,
+            target_bytes=target,
+            row_bytes=R,
+            reason=(
+                f"atomic row ({R} B) exceeds cap ({descend_limit} B): "
+                "descend into inner contiguous axis"
+            ),
+        )
+
+    want = max(target, _round_up_multiple(R, S_u)) if R > 0 else target
+    chunk = max(floor_bytes, min(cap, want))
+    tag = "adaptive_1d_unreduced" if is_1d_sharded else "adaptive_lustre_size_overlap"
+    return AdaptiveChunkDecision(
+        chunk_bytes=int(chunk),
+        descend_inner_axis=False,
+        effective_cap=cap,
+        stripe_count=S_c,
+        stripe_unit=S_u,
+        target_bytes=target,
+        row_bytes=R,
+        reason=tag,
+    )
+
+
+def descend_inner_axis_plan(
+    shape: Sequence[int],
+    itemsize: int,
+    budget_bytes: int,
+    *,
+    outer_axis: int = 0,
+    min_inner_axis: int | None = None,
+) -> tuple[int, int, int]:
+    """Choose ``(axis, chunk_len, chunk_bytes)`` descending into inner axes.
+
+    Used when a single outer-axis object (e.g. a ``797 MiB`` SOC WFN band or a
+    ``1.36 GB`` BSE eigenvector) exceeds ``budget_bytes`` / ``512 MiB``: finds
+    the first contiguous inner axis ``d >= min_inner_axis`` whose single slice
+    fits ``budget_bytes`` and returns how many indices of ``d`` fit per chunk.
+    """
+    dims = tuple(int(s) for s in shape)
+    n = len(dims)
+    if n == 0:
+        raise ValueError("descend_inner_axis_plan: shape must be non-empty")
+    item = max(1, int(itemsize))
+    budget = max(item, int(budget_bytes))
+    start = int(outer_axis) + 1 if min_inner_axis is None else int(min_inner_axis)
+    start = max(0, min(start, n - 1))
+    for axis in range(start, n):
+        extent = max(1, dims[axis])
+        sub_row = item * math.prod(dims[axis + 1:])
+        if sub_row <= budget:
+            chunk_len = max(1, min(extent, budget // sub_row))
+            return axis, chunk_len, chunk_len * sub_row
+    # Even the innermost single element fits because budget >= itemsize.
+    last = n - 1
+    chunk_len = max(1, min(max(1, dims[last]), budget // item))
+    return last, chunk_len, chunk_len * item
 
 
 def _spec_axes(spec, ndim: int) -> tuple:
@@ -1025,22 +1261,425 @@ def _file_order_move_supported(spec, shape, k, mesh):
     return not present or int(shape[k]) % int(mesh.size) == 0
 
 
-def _write_route(shape, vshape, spec, itemsize, mesh, ds_shape):
-    """How ``write_slab`` sends one operand: ``None``, ``"as-is"`` or a piece plan.
+def _resolve_adaptive_budget(
+    op: str,
+    shape: Sequence[int],
+    source: tuple,
+    itemsize: int,
+    mesh: Mesh,
+    *,
+    stripe_layout: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    """Resolve ``(budget_bytes, min_run_bytes)`` via :func:`adaptive_chunk_bytes`.
 
-    :func:`_file_order_plan`, demoted to the collective write (``None``) where
-    the explicit row exchange would not preserve the global order
-    (:func:`_file_order_move_supported`).  ``write_slab`` dispatches on it and
-    ``write_device_scratch`` prices it, so the two cannot disagree.
+    Preserves explicit test overrides of ``_file_order_plan.__defaults__``
+    (e.g. ``tests/gates/phdf5_read_multi_gate.py``).
+    """
+    default_budget, default_min_run = _file_order_plan.__defaults__
+    if (default_budget != _FILE_ORDER_PIECE_BYTES
+            or default_min_run != _FILE_ORDER_MIN_RUN):
+        return int(default_budget), int(default_min_run)
+    p = int(mesh.size)
+    sharded = [i for i, ax in enumerate(source) if ax is not None]
+    is_1d = len(sharded) == 1 and source[sharded[0]] == tuple(mesh.axis_names)
+    div = 1
+    for ax_tuple in source:
+        if ax_tuple:
+            for ax in ax_tuple:
+                div *= int(mesh.shape[ax])
+    global_bytes = int(itemsize) * math.prod(int(d) for d in shape)
+    local_bytes = global_bytes // max(1, div)
+    k_ref = sharded[0] if sharded else 0
+    row_bytes = int(itemsize) * math.prod(int(d) for d in shape[k_ref + 1:])
+    s_c = stripe_layout[0] if stripe_layout is not None else None
+    s_u = stripe_layout[1] if stripe_layout is not None else None
+    decision = adaptive_chunk_bytes(
+        op=op,
+        local_bytes=local_bytes,
+        row_bytes=row_bytes,
+        nranks=p,
+        stripe_count=s_c,
+        stripe_unit=s_u,
+        is_1d_sharded=is_1d,
+    )
+    return int(decision.chunk_bytes), int(default_min_run)
+
+
+def _lead_as_is_plan(
+    shape: Sequence[int],
+    vshape: Sequence[int],
+    source: tuple,
+    itemsize: int,
+    p: int,
+    mesh_axes: tuple[str, ...],
+    *,
+    budget: int,
+):
+    """Chunk leading unsharded axes of a large 1D ``as-is`` slab with zero comm.
+
+    Never divides ``budget`` by ``p_pres`` (1D shards have no orthogonal gather).
+    Returns ``("lead_as_is", j, lead)`` when chunking is beneficial, else ``None``.
+    """
+    sharded = [i for i, ax in enumerate(source) if ax is not None]
+    if len(sharded) != 1 or source[sharded[0]] != tuple(mesh_axes):
+        return None
+    j = sharded[0]
+    if j == 0 or not any(int(vshape[a]) > 1 for a in range(j)):
+        return None
+    per_single = (-(-int(shape[j]) // p)) * int(itemsize) * math.prod(
+        int(d) for d in shape[j + 1:])
+    local_total = per_single * math.prod(int(vshape[a]) for a in range(j))
+    if local_total <= int(budget):
+        return None
+    lead_axis = max(a for a in range(j) if int(vshape[a]) > 1)
+    lead = max(1, min(int(vshape[lead_axis]), int(budget) // max(1, per_single)))
+    if lead >= int(vshape[lead_axis]) and all(
+        int(vshape[a]) <= 1 for a in range(j) if a != lead_axis
+    ):
+        return None
+    return ("lead_as_is", j, lead)
+
+
+def _sharded_strip_plan(
+    shape: Sequence[int],
+    vshape: Sequence[int],
+    source: tuple,
+    itemsize: int,
+    mesh: Mesh,
+    ds_shape: Sequence[int],
+    *,
+    budget: int,
+    min_run: int = _FILE_ORDER_MIN_RUN,
+    op: str = "write",
+):
+    """Generalized bounded strip plan for sharded split axes (incl. transposed layouts).
+
+    Replaces the ``if spec[k] is not None: return None`` cliff and the
+    prefix-only ``present == axes[:len(present)]`` restriction so large 2D
+    faces (``P(None,'x','y')``, ``P(None,'y','x')``, ``P(None,'x',None,'y')``,
+    ``P(None,'y',None)``) never drop back to multi-GB ``cudaMallocHost`` +
+    2D-strided collective MPI-IO.
+
+    Returns ``("sharded_strip", k, strip_rows, lead, file_axes)`` or ``None``.
+    """
+    n = len(shape)
+    p = int(mesh.size)
+    if p <= 1:
+        return None
+    mesh_axes = tuple(mesh.axis_names)
+    k = next((i for i in range(n) if source[i] is not None), None)
+    if k is None:
+        return None
+    present = source[k]
+    p_pres = math.prod(int(mesh.shape[a]) for a in present)
+    remaining = tuple(a for a in mesh_axes if a not in present)
+    p_rem = p // max(1, p_pres)
+    if p_pres <= 1 or p_rem <= 1:
+        # 1D shards (p_rem == 1) are handled by "as-is" / "lead_as_is" and
+        # NEVER divided by p_pres.
+        return None
+    # Verify remaining axes on dims > k can be exchanged cleanly without
+    # permuting combined mesh-axis tuples.
+    seen_rem: set[str] = set()
+    for d in range(k + 1, n):
+        e = source[d]
+        if not e:
+            continue
+        if len(e) != 1 and e != remaining:
+            return None
+        for a in e:
+            if a not in remaining or a in seen_rem:
+                return None
+            seen_rem.add(a)
+    if int(shape[k]) % p_pres != 0:
+        return None
+    ml = int(shape[k]) // p_pres
+    if ml < p or int(vshape[k]) <= 0:
+        return None
+    row = int(itemsize) * math.prod(int(d) for d in shape[k + 1:])
+    if row <= 0:
+        return None
+    transient_cap = (
+        _SHARDED_STRIP_READ_TRANSIENT_CAP
+        if op == "read" else _SHARDED_STRIP_WRITE_TRANSIENT_CAP
+    )
+    # Keep stacked all_to_all(present) transient bounded without shrinking
+    # below budget when p_pres * budget <= transient_cap (e.g. P=4, P=16).
+    piece_budget = min(int(budget), max(row, transient_cap // p_pres))
+    if row > piece_budget:
+        return None
+    s = max(1, min(ml // p, piece_budget // row))
+    strip_rows = p * s
+    block = (1,) * k + (s,) + tuple(int(v) for v in vshape[k + 1:])
+    if _file_run_bytes(block, ds_shape, itemsize) < int(min_run):
+        return None
+    lead = 1
+    lead_axis = max((a for a in range(k) if int(vshape[a]) > 1), default=None)
+    if lead_axis is not None:
+        lead = max(1, min(int(vshape[lead_axis]), piece_budget // (s * row)))
+    file_axes = present + remaining
+    return ("sharded_strip", k, strip_rows, lead, file_axes)
+
+
+def _sharded_strip_schedule(k: int, vshape: Sequence[int], steps: Sequence[int],
+                            ml: int, strip_rows: int):
+    """Mixed-radix schedule over leading axes ``0..k-1`` and local axis-``k`` strip."""
+    radix = tuple(-(-int(vshape[a]) // int(steps[a])) for a in range(k))
+    lim = tuple(int(vshape[a]) - int(steps[a]) for a in range(k))
+    nc = -(-int(ml) // int(strip_rows))
+    lim_k = max(0, int(ml) - int(strip_rows))
+    return (int(k), radix, tuple(int(s) for s in steps), lim,
+            int(nc), int(strip_rows), int(lim_k), True)
+
+
+@functools.lru_cache(maxsize=None)
+def _lead_as_is_take(mesh, shape, dtype, j_axis, steps, spec, schedule):
+    """Slice leading unsharded axes of a 1D ``as-is`` array inside ``shard_map`` (0 comm)."""
+    n = len(shape)
+    source = _spec_axes(spec, n)
+    local_sizes = tuple(
+        int(steps[d]) if d < j_axis
+        else int(shape[d]) // math.prod(int(mesh.shape[a]) for a in (source[d] or ()))
+        for d in range(n)
+    )
+    out_sharding = NamedSharding(mesh, spec)
+    rep = NamedSharding(mesh, P())
+
+    def take(a, counter):
+        starts = _schedule_starts(counter, schedule, n)
+        starts[j_axis] = jnp.int32(0)
+        return jax.lax.dynamic_slice(a, [starts[d] for d in range(n)], local_sizes), counter + 1
+
+    sm = shard_map(take, mesh=mesh, in_specs=(spec, P()),
+                   out_specs=(spec, P()), check_vma=False)
+    return jax.jit(sm, in_shardings=(NamedSharding(mesh, spec), rep),
+                   out_shardings=(out_sharding, rep))
+
+
+@functools.lru_cache(maxsize=None)
+def _lead_as_is_insert(mesh, shape, dtype, j_axis, spec, schedule):
+    """Insert one leading-axis slice of a 1D ``as-is`` read into donated ``dst`` (0 comm)."""
+    n = len(shape)
+    sh = NamedSharding(mesh, spec)
+    rep = NamedSharding(mesh, P())
+
+    def insert(dst, piece, counter):
+        starts = _schedule_starts(counter, schedule, n)
+        starts[j_axis] = jnp.int32(0)
+        return jax.lax.dynamic_update_slice(dst, piece, [starts[d] for d in range(n)]), counter + 1
+
+    sm = shard_map(insert, mesh=mesh, in_specs=(spec, spec, P()),
+                   out_specs=(spec, P()), check_vma=False)
+    return jax.jit(sm, donate_argnums=(0,),
+                   in_shardings=(sh, sh, rep), out_shardings=(sh, rep))
+
+
+@functools.lru_cache(maxsize=None)
+def _sharded_strip_take(mesh, shape, dtype, k, steps, strip_rows, spec, file_axes, schedule):
+    """Extract one local strip of ``A`` and exchange into ``p_pres`` file-order pieces.
+
+    Ordering proof: ``all_to_all(present)`` splits ``strip_rows`` outermost
+    before ``remaining`` splits innermost, so each returned piece ``src_p``
+    has exact linear rank order ``file_axes = present + remaining`` matching
+    native C++ ``shard_index.h`` with 1.00x inter-node volume.
+    """
+    n = len(shape)
+    source = _spec_axes(spec, n)
+    present = source[k]
+    p_pres = math.prod(int(mesh.shape[a]) for a in present)
+    remaining = tuple(a for a in file_axes if a not in present)
+    local_a = tuple(
+        int(shape[d]) // math.prod(int(mesh.shape[a]) for a in (source[d] or ()))
+        for d in range(n)
+    )
+    local_sizes = tuple(int(s) for s in steps) + (int(strip_rows),) + local_a[k + 1:]
+    file_spec = P(*([None] * k), file_axes, *([None] * (n - k - 1)))
+    file_sharding = NamedSharding(mesh, file_spec)
+    rep = NamedSharding(mesh, P())
+
+    def take(a, counter):
+        starts = _schedule_starts(counter, schedule, n)
+        t = jax.lax.dynamic_slice(a, [starts[d] for d in range(n)], local_sizes)
+        # Prepend slot axis 0 of size 1 -> all_to_all(present) fills p_pres slots.
+        t = t[None, ...]
+        t = jax.lax.all_to_all(t, present, split_axis=k + 1, concat_axis=0, tiled=True)
+        combined_src = next(
+            (d for d in range(k + 1, n)
+             if source[d] == remaining and len(remaining) > 1),
+            None,
+        )
+        if combined_src is not None:
+            t = jax.lax.all_to_all(
+                t, remaining, split_axis=k + 1,
+                concat_axis=combined_src + 1, tiled=True)
+        else:
+            for ax in remaining:
+                src = next((d for d in range(k + 1, n) if source[d] == (ax,)), None)
+                if src is not None:
+                    t = jax.lax.all_to_all(
+                        t, ax, split_axis=k + 1, concat_axis=src + 1, tiled=True)
+                else:
+                    sz = int(mesh.shape[ax])
+                    chunk_k = t.shape[k + 1] // sz
+                    t = jax.lax.dynamic_slice_in_dim(
+                        t, jax.lax.axis_index(ax) * chunk_k, chunk_k, axis=k + 1)
+        return tuple(t[src_p] for src_p in range(p_pres)), counter + 1
+
+    sm = shard_map(
+        take, mesh=mesh, in_specs=(spec, P()),
+        out_specs=(tuple(file_spec for _ in range(p_pres)), P()),
+        check_vma=False,
+    )
+    return jax.jit(
+        sm,
+        in_shardings=(NamedSharding(mesh, spec), rep),
+        out_shardings=(tuple(file_sharding for _ in range(p_pres)), rep),
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _sharded_strip_insert(mesh, shape, dtype, spec, k, steps, strip_rows,
+                          compact_tail, file_axes, schedule):
+    """Exact inverse of :func:`_sharded_strip_take`: scatter ``p_pres`` strips into ``dst``."""
+    n = len(shape)
+    source = _spec_axes(spec, n)
+    present = source[k]
+    p_pres = math.prod(int(mesh.shape[a]) for a in present)
+    remaining = tuple(a for a in file_axes if a not in present)
+    file_spec = P(*([None] * k), file_axes, *([None] * (n - k - 1)))
+    file_sharding = NamedSharding(mesh, file_spec)
+    dst_sharding = NamedSharding(mesh, spec)
+    rep = NamedSharding(mesh, P())
+    pad_tail = tuple(int(shape[d]) - int(compact_tail[d - k - 1]) for d in range(k + 1, n))
+    need_pad = any(pv > 0 for pv in pad_tail)
+
+    def insert(dst, pieces, counter):
+        starts = _schedule_starts(counter, schedule, n)
+        t = jnp.stack(pieces, axis=0)
+        if need_pad:
+            pad = [(0, 0)] * (k + 2) + [(0, pv) for pv in pad_tail]
+            t = jnp.pad(t, pad)
+        combined_src = next(
+            (d for d in range(k + 1, n)
+             if source[d] == remaining and len(remaining) > 1),
+            None,
+        )
+        if combined_src is not None:
+            t = jax.lax.all_to_all(
+                t, remaining, split_axis=combined_src + 1,
+                concat_axis=k + 1, tiled=True)
+        else:
+            for ax in reversed(remaining):
+                src = next((d for d in range(k + 1, n) if source[d] == (ax,)), None)
+                if src is not None:
+                    t = jax.lax.all_to_all(
+                        t, ax, split_axis=src + 1, concat_axis=k + 1, tiled=True)
+                else:
+                    t = jax.lax.all_gather(t, ax, axis=k + 1, tiled=True)
+        t = jax.lax.all_to_all(t, present, split_axis=0, concat_axis=k + 1, tiled=True)
+        t = t[0]
+        return jax.lax.dynamic_update_slice(dst, t, [starts[d] for d in range(n)]), counter + 1
+
+    sm = shard_map(
+        insert, mesh=mesh,
+        in_specs=(spec, tuple(file_spec for _ in range(p_pres)), P()),
+        out_specs=(spec, P()),
+        check_vma=False,
+    )
+    return jax.jit(
+        sm,
+        donate_argnums=(0,),
+        in_shardings=(dst_sharding, tuple(file_sharding for _ in range(p_pres)), rep),
+        out_shardings=(dst_sharding, rep),
+    )
+
+
+def _sharded_strip_pieces(A, off, vshape, plan, mesh):
+    """Yield ``(piece, offset, valid_shape)`` for a ``("sharded_strip", ...)`` plan."""
+    _, k, strip_rows, lead, file_axes = plan
+    shape = tuple(int(d) for d in A.shape)
+    source = _spec_axes(A.sharding.spec, A.ndim)
+    present = source[k]
+    p_pres = math.prod(int(mesh.shape[a]) for a in present)
+    ml = shape[k] // p_pres
+    lead_axis = max((a for a in range(k) if int(vshape[a]) > 1), default=None)
+    steps = tuple(lead if a == lead_axis else 1 for a in range(k))
+    schedule = _sharded_strip_schedule(k, vshape, steps, ml, strip_rows)
+    take = _sharded_strip_take(
+        mesh, shape, A.dtype, k, steps, strip_rows,
+        A.sharding.spec, file_axes, schedule,
+    )
+    j = _piece_counter(mesh)
+    for idx in itertools.product(*(range(0, int(vshape[a]), steps[a]) for a in range(k))):
+        idx_eff = tuple(min(i, int(vshape[a]) - steps[a]) for a, i in enumerate(idx))
+        for l0 in range(0, ml, strip_rows):
+            l0_eff = min(l0, ml - strip_rows)
+            pieces, j = take(A, j)
+            for src_p, piece in enumerate(pieces):
+                g0 = src_p * ml + l0_eff
+                valid_k = max(0, min(strip_rows, int(vshape[k]) - g0))
+                if valid_k <= 0:
+                    continue
+                p_off = (
+                    tuple(int(off[a]) + idx_eff[a] for a in range(k))
+                    + (int(off[k]) + g0,)
+                    + tuple(int(o) for o in off[k + 1:])
+                )
+                p_valid = tuple(steps) + (valid_k,) + tuple(int(v) for v in vshape[k + 1:])
+                yield piece, p_off, p_valid
+
+
+def _lead_as_is_pieces(A, off, vshape, plan, mesh):
+    """Yield ``(piece, offset, valid_shape)`` for a ``("lead_as_is", j, lead)`` plan."""
+    _, j_axis, lead = plan
+    shape = tuple(int(d) for d in A.shape)
+    lead_axis = max((a for a in range(j_axis) if int(vshape[a]) > 1), default=None)
+    steps = tuple(lead if a == lead_axis else 1 for a in range(j_axis))
+    schedule = _piece_schedule(j_axis, vshape, steps, int(shape[j_axis]), clamp_k=False)
+    take = _lead_as_is_take(
+        mesh, shape, A.dtype, j_axis, steps, A.sharding.spec, schedule,
+    )
+    counter = _piece_counter(mesh)
+    for idx in itertools.product(*(range(0, int(vshape[a]), steps[a]) for a in range(j_axis))):
+        idx_eff = tuple(min(i, int(vshape[a]) - steps[a]) for a, i in enumerate(idx))
+        piece, counter = take(A, counter)
+        p_off = (
+            tuple(int(off[a]) + idx_eff[a] for a in range(j_axis))
+            + tuple(int(o) for o in off[j_axis:])
+        )
+        p_valid = tuple(steps) + tuple(int(v) for v in vshape[j_axis:])
+        yield piece, p_off, p_valid
+
+
+def _write_route(shape, vshape, spec, itemsize, mesh, ds_shape, *, stripe_layout=None):
+    """How ``write_slab`` sends one operand: ``None``, ``"as-is"``, or a piece/strip plan.
+
+    Uses :func:`adaptive_chunk_bytes` (Phase A write cap ``64 MiB/rank`` matching
+    ``kMaxRetainedPinnedStaging``; never divided by ``p_pres`` on 1D shards) and
+    extends :func:`_file_order_plan` with ``"lead_as_is"`` and ``"sharded_strip"``
+    so large sharded faces never drop to multi-GB collective staging.
+    ``write_slab`` dispatches on it and ``write_device_scratch`` prices it, so
+    the two cannot disagree.
     """
     shape = tuple(int(d) for d in shape)
-    plan = _file_order_plan(shape, tuple(int(v) for v in vshape),
-                            _spec_axes(spec, len(shape)), int(itemsize),
-                            int(mesh.size), tuple(mesh.axis_names),
-                            tuple(int(d) for d in ds_shape))
-    if plan not in (None, "as-is") and not _file_order_move_supported(spec, shape, plan[0], mesh):
-        return None
-    return plan
+    vshape_t = tuple(int(v) for v in vshape)
+    ds_t = tuple(int(d) for d in ds_shape)
+    source = _spec_axes(spec, len(shape))
+    budget, min_run = _resolve_adaptive_budget(
+        "write", shape, source, int(itemsize), mesh, stripe_layout=stripe_layout)
+    plan = _file_order_plan(shape, vshape_t, source, int(itemsize),
+                            int(mesh.size), tuple(mesh.axis_names), ds_t,
+                            budget=budget, min_run=min_run)
+    if plan == "as-is":
+        lead_plan = _lead_as_is_plan(
+            shape, vshape_t, source, int(itemsize), int(mesh.size),
+            tuple(mesh.axis_names), budget=budget)
+        return lead_plan if lead_plan is not None else "as-is"
+    if plan is not None and _file_order_move_supported(spec, shape, plan[0], mesh):
+        return plan
+    return _sharded_strip_plan(
+        shape, vshape_t, source, int(itemsize), mesh, ds_t,
+        budget=budget, min_run=min_run, op="write")
 
 
 def _file_order_piece_bytes(value, vshape, plan, mesh, write_bytes):
@@ -1114,30 +1753,43 @@ def _file_order_pieces(A, off, vshape, plan, mesh):
 
 
 
-def _file_order_read_plan(shape, vshape, spec, itemsize, mesh, ds_shape):
-    """Bounded file rows for fully distributed payloads; no replicated gather.
+def _file_order_read_plan(shape, vshape, spec, itemsize, mesh, ds_shape,
+                          *, stripe_layout=None):
+    """Bounded file rows for distributed payloads using adaptive read sizing (64->256 MiB/rank).
 
-    Reuse the writer's row budget and rank-order proof. Leading indices before
-    the split axis ``k`` must be replicated; axis ``k`` may be either replicated
-    or sharded on a prefix of ``mesh.axis_names`` (e.g. ``P(None, 'x', 'y')``
-    with ``k=1``), and the remaining mesh axes must own later dimensions.
-    Unsupported layouts retain the ordinary collective read.
+    Uses :func:`adaptive_chunk_bytes` (scaling up to ``256 MiB/rank`` matching
+    ``kReadRetainBudget = 256 MiB`` in ``phdf5/context.cc``, never dividing by
+    ``p_pres`` on 1D shards).  Handles standard prefix file-order pieces,
+    leading-axis 1D ``lead_as_is`` chunking, and generalized ``sharded_strip``
+    (including transposed ``P(None,'y','x')`` and partially-replicated
+    ``P(None,'y',None)`` layouts).
     """
     axes = tuple(mesh.axis_names)
-    source = _spec_axes(spec, len(shape))
-    plan = _file_order_plan(shape, vshape, source, itemsize, int(mesh.size),
-                            axes, ds_shape)
-    if plan is None or plan == "as-is":
-        return None
-    k = plan[0]
-    present = source[k] or ()
-    remaining = axes[len(present):]
-    used = tuple(a for e in source[k + 1:] if e for a in e)
-    if (any(source[:k]) or not remaining or len(used) != len(remaining)
-            or set(used) != set(remaining)
-            or not _file_order_move_supported(spec, shape, k, mesh)):
-        return None
-    return plan
+    shape_t = tuple(int(d) for d in shape)
+    vshape_t = tuple(int(v) for v in vshape)
+    ds_t = tuple(int(d) for d in ds_shape)
+    source = _spec_axes(spec, len(shape_t))
+    budget, min_run = _resolve_adaptive_budget(
+        "read", shape_t, source, int(itemsize), mesh, stripe_layout=stripe_layout)
+    plan = _file_order_plan(shape_t, vshape_t, source, int(itemsize),
+                            int(mesh.size), axes, ds_t,
+                            budget=budget, min_run=min_run)
+    if plan == "as-is":
+        return _lead_as_is_plan(
+            shape_t, vshape_t, source, int(itemsize), int(mesh.size),
+            axes, budget=budget)
+    if plan is not None:
+        k = plan[0]
+        present = source[k] or ()
+        remaining = axes[len(present):]
+        used = tuple(a for e in source[k + 1:] if e for a in e)
+        if (not any(source[:k]) and remaining and len(used) == len(remaining)
+                and set(used) == set(remaining)
+                and _file_order_move_supported(spec, shape_t, k, mesh)):
+            return plan
+    return _sharded_strip_plan(
+        shape_t, vshape_t, source, int(itemsize), mesh, ds_t,
+        budget=budget, min_run=min_run, op="read")
 
 
 @functools.lru_cache(maxsize=None)
@@ -2071,7 +2723,14 @@ class _FfiBackend(_DatasetGeometry):
     #: subject is which library touched the file.
     journal_stack = _J_FFI
 
-    def __init__(self, path: str, mesh: Mesh, *, mode: str) -> None:
+    def __init__(
+        self,
+        path: str,
+        mesh: Mesh,
+        *,
+        mode: str,
+        expected_bytes: int | None = None,
+    ) -> None:
         # ``mode`` carries NO DEFAULT, for the reason ``SlabIO`` and
         # ``ffi.io.open_file`` carry none: a default of ``"w"`` sends a
         # caller that forgot the keyword down the replace path (rank-0
@@ -2101,6 +2760,9 @@ class _FfiBackend(_DatasetGeometry):
         self.path = path
         self.mesh = mesh
         self.mode = mode
+        self._expected_bytes = (
+            None if expected_bytes is None else max(0, int(expected_bytes))
+        )
         if mode != "r":
             # Refuse another live context before append metadata changes or
             # mode='w' replaces the inode.  open_file checks again at the
@@ -2133,12 +2795,17 @@ class _FfiBackend(_DatasetGeometry):
             # over an old file silently keeps its stripe count and the
             # MPI_Info striping hints no-op.  _replace_inode_for_write already
             # ends with _barrier("slab_io_replace_inode").
-            _replace_inode_for_write(path)
+            _replace_inode_for_write(path, expected_bytes=self._expected_bytes)
         # Resolve (and validate) the striping policy for the log line.  The C++
         # writer derives the same layout from the world size, or reads the
         # operator's LORRAX_PHDF5_STRIPE_* itself; nothing is exported, since
         # an environment write here raced native getenv (runtime.env_guard).
-        _sc, _su = _resolve_striping()
+        if mode == "w" and self._expected_bytes is not None:
+            _sc, _su = size_aware_stripe_policy(
+                int(jax.process_count()), self._expected_bytes)
+        else:
+            _sc, _su = _resolve_striping()
+        self._stripe_layout = (int(_sc), int(_su)) if _sc > 0 else None
         if mode == "w":
             log.debug(f"  [SlabIO.phdf5_ffi] {os.path.basename(path)} mode={mode} "
                       f"ranks={jax.process_count()} stripe_count={_sc} "
@@ -2511,9 +3178,38 @@ class _FfiBackend(_DatasetGeometry):
             return compiled_new_bytes(_compiled_write(sm, x))
 
         plan = _write_route(shape, valid, value.sharding.spec,
-                            np.dtype(value.dtype).itemsize, self.mesh, ds)
+                            np.dtype(value.dtype).itemsize, self.mesh, ds,
+                            stripe_layout=getattr(self, "_stripe_layout", None))
         if plan in (None, "as-is"):
             return call(value, plan == "as-is")
+        if isinstance(plan, tuple) and plan[0] == "lead_as_is":
+            _, j_axis, lead = plan
+            lead_axis = max((a for a in range(j_axis) if int(valid[a]) > 1), default=None)
+            steps = tuple(lead if a == lead_axis else 1 for a in range(j_axis))
+            schedule = _piece_schedule(j_axis, valid, steps, int(shape[j_axis]), clamp_k=False)
+            take = _lead_as_is_take(
+                self.mesh, shape, value.dtype, j_axis, steps, value.sharding.spec, schedule)
+            counter = jax.ShapeDtypeStruct((), jnp.int32, sharding=NamedSharding(self.mesh, P()))
+            piece = jax.ShapeDtypeStruct(
+                steps + shape[j_axis:], value.dtype, sharding=value.sharding)
+            return compiled_new_bytes(take.lower(value, counter).compile()) + int(call(piece, True))
+        if isinstance(plan, tuple) and plan[0] == "sharded_strip":
+            _, k, strip_rows, lead, file_axes = plan
+            source = _spec_axes(value.sharding.spec, len(shape))
+            p_pres = math.prod(int(self.mesh.shape[a]) for a in source[k])
+            ml = shape[k] // p_pres
+            lead_axis = max((a for a in range(k) if int(valid[a]) > 1), default=None)
+            steps = tuple(lead if a == lead_axis else 1 for a in range(k))
+            schedule = _sharded_strip_schedule(k, valid, steps, ml, strip_rows)
+            take = _sharded_strip_take(
+                self.mesh, shape, value.dtype, k, steps, strip_rows,
+                value.sharding.spec, file_axes, schedule)
+            counter = jax.ShapeDtypeStruct((), jnp.int32, sharding=NamedSharding(self.mesh, P()))
+            file_sh = NamedSharding(
+                self.mesh, P(*([None] * k), file_axes, *([None] * (len(shape) - k - 1))))
+            piece = jax.ShapeDtypeStruct(
+                steps + (strip_rows,) + shape[k + 1:], value.dtype, sharding=file_sh)
+            return compiled_new_bytes(take.lower(value, counter).compile()) + int(call(piece, True))
         return _file_order_piece_bytes(value, valid, plan, self.mesh,
                                        lambda piece: call(piece, True))
 
@@ -2597,7 +3293,8 @@ class _FfiBackend(_DatasetGeometry):
         self._phdf5_written_names.add(name)
 
         plan = _write_route(A.shape, vshape, A.sharding.spec,
-                            jnp.dtype(A.dtype).itemsize, self.mesh, ds_shape)
+                            jnp.dtype(A.dtype).itemsize, self.mesh, ds_shape,
+                            stripe_layout=getattr(self, "_stripe_layout", None))
         if plan is None:
             self._dispatch_write(name, A, off, vshape, ds_shape, mesh_shape,
                                  independent=False, require_finite=require_finite)
@@ -2605,6 +3302,18 @@ class _FfiBackend(_DatasetGeometry):
         if plan == "as-is":
             self._dispatch_write(name, A, off, vshape, ds_shape, mesh_shape,
                                  independent=True, require_finite=require_finite)
+            return
+        if isinstance(plan, tuple) and plan[0] == "lead_as_is":
+            for piece, p_off, p_valid in _lead_as_is_pieces(A, off, vshape, plan, self.mesh):
+                self._dispatch_write(name, piece, p_off, p_valid, ds_shape,
+                                     mesh_shape, independent=True,
+                                     require_finite=require_finite)
+            return
+        if isinstance(plan, tuple) and plan[0] == "sharded_strip":
+            for piece, p_off, p_valid in _sharded_strip_pieces(A, off, vshape, plan, self.mesh):
+                self._dispatch_write(name, piece, p_off, p_valid, ds_shape,
+                                     mesh_shape, independent=True,
+                                     require_finite=require_finite)
             return
         for piece, p_off, p_valid in _file_order_pieces(A, off, vshape, plan,
                                                         self.mesh):
@@ -2723,8 +3432,9 @@ class _FfiBackend(_DatasetGeometry):
             self._flush_deferred_for(name)
             self._drain_for_read()
 
-        plan = _file_order_read_plan(read_shape, vshape, partition_spec,
-                                     _dtype.itemsize, mesh, ds_shape)
+        plan = _file_order_read_plan(
+            read_shape, vshape, partition_spec, _dtype.itemsize, mesh, ds_shape,
+            stripe_layout=getattr(self, "_stripe_layout", None))
         if plan is not None:
             return self._read_file_rows(name, read_shape, dtype, off, vshape,
                                         mesh, partition_spec, plan)
@@ -2775,6 +3485,10 @@ class _FfiBackend(_DatasetGeometry):
         No recursive public read: geometry/transaction admission happened at
         the caller, and each native dispatch uses its already owned handle.
         """
+        if isinstance(plan, tuple) and plan[0] == "lead_as_is":
+            return self._read_lead_as_is(name, shape, dtype, off, vshape, mesh, spec, plan)
+        if isinstance(plan, tuple) and plan[0] == "sharded_strip":
+            return self._read_sharded_strips(name, shape, dtype, off, vshape, mesh, spec, plan)
         k, rows, lead = plan
         p, n = int(mesh.size), len(shape)
         whole = _spec_axes(spec, n)[k] is not None
@@ -2837,6 +3551,132 @@ class _FfiBackend(_DatasetGeometry):
             _LANE.track_read(self._dispatcher, last_done)
         return result
 
+    def _read_lead_as_is(self, name, shape, dtype, off, vshape, mesh, spec, plan):
+        """Leading-axis chunked 1D ``as-is`` read (0 collectives, never divided by ``p_pres``)."""
+        _, j_axis, lead = plan
+        p, n = int(mesh.size), len(shape)
+        np_dt = jnp.dtype(dtype)
+        lead_axis = max((a for a in range(j_axis) if int(vshape[a]) > 1), default=None)
+        steps = tuple(lead if a == lead_axis else 1 for a in range(j_axis))
+        sh = NamedSharding(mesh, spec)
+        counts, flat = _sharding_to_axis_info(sh, n)
+        mesh_shape = tuple(int(mesh.shape[a]) for a in mesh.axis_names)
+        ctl = (self.fh, self._ds_id(name, readonly=True))
+        platform = self._platform()
+        result, = _get_destinations(mesh, (spec,), (tuple(int(s) for s in shape),), (np_dt,))()
+        schedule = _piece_schedule(j_axis, vshape, steps, int(shape[j_axis]), clamp_k=False)
+        insert = _lead_as_is_insert(mesh, tuple(int(s) for s in shape), np_dt, j_axis, spec, schedule)
+        piece_shape = steps + tuple(int(s) for s in shape[j_axis:])
+        local_piece = _local_block_shape(piece_shape, counts, flat, mesh_shape)
+        read = _get_read_sm(
+            mesh, spec, mesh_shape=mesh_shape,
+            axis_count_per_dim=counts, axis_flat=flat,
+            out_struct=jax.ShapeDtypeStruct(local_piece, np_dt),
+        )
+        counter = _piece_counter(mesh)
+        with _large_read_progress(
+            self.path, name,
+            global_bytes=math.prod(int(s) for s in shape) * np_dt.itemsize,
+            local_bytes=math.prod(int(s) for s in shape) * np_dt.itemsize // p,
+        ) as watch:
+            last_done = None
+            prev_done = None
+            for idx in itertools.product(*(range(0, int(vshape[a]), steps[a]) for a in range(j_axis))):
+                idx_eff = tuple(min(i, int(vshape[a]) - steps[a]) for a, i in enumerate(idx))
+                p_off = (
+                    tuple(int(off[a]) + idx_eff[a] for a in range(j_axis))
+                    + tuple(int(o) for o in off[j_axis:])
+                )
+                p_valid = steps + tuple(int(v) for v in vshape[j_axis:])
+                if prev_done is not None:
+                    prev_done.block_until_ready()
+                dst, = _get_destinations(mesh, (spec,), (piece_shape,), (np_dt,))()
+                piece, piece_done = _posted(
+                    platform, _local_address(dst), "read",
+                    (*ctl, *p_off, *p_valid), lambda: read(dst))
+                result, counter = insert(result, piece, counter)
+                prev_done = piece_done
+                last_done = piece_done
+            if last_done is not None:
+                watch(last_done)
+        if last_done is not None:
+            _LANE.track_read(self._dispatcher, last_done)
+        return result
+
+    def _read_sharded_strips(self, name, shape, dtype, off, vshape, mesh, spec, plan):
+        """Adaptive strip-chunked read (<= 256 MiB/rank) with exact 1.00x inverse exchange."""
+        _, k, strip_rows, lead, file_axes = plan
+        p, n = int(mesh.size), len(shape)
+        np_dt = jnp.dtype(dtype)
+        shape_t = tuple(int(s) for s in shape)
+        source = _spec_axes(spec, n)
+        present = source[k]
+        p_pres = math.prod(int(mesh.shape[a]) for a in present)
+        ml = shape_t[k] // p_pres
+        lead_axis = max((a for a in range(k) if int(vshape[a]) > 1), default=None)
+        steps = tuple(lead if a == lead_axis else 1 for a in range(k))
+        file_spec = P(*([None] * k), file_axes, *([None] * (n - k - 1)))
+        file_sh = NamedSharding(mesh, file_spec)
+        counts, flat = _sharding_to_axis_info(file_sh, n)
+        mesh_shape = tuple(int(mesh.shape[a]) for a in mesh.axis_names)
+        ctl = (self.fh, self._ds_id(name, readonly=True))
+        platform = self._platform()
+        result, = _get_destinations(mesh, (spec,), (shape_t,), (np_dt,))()
+        schedule = _sharded_strip_schedule(k, vshape, steps, ml, strip_rows)
+        compact_tail = tuple(int(v) for v in vshape[k + 1:])
+        compact = steps + (int(strip_rows),) + compact_tail
+        local = list(compact)
+        local[k] //= p
+        read = _get_read_sm(
+            mesh, file_spec, mesh_shape=mesh_shape,
+            axis_count_per_dim=counts, axis_flat=flat,
+            out_struct=jax.ShapeDtypeStruct(tuple(local), np_dt),
+        )
+        insert = _sharded_strip_insert(
+            mesh, shape_t, np_dt, spec, k, steps, strip_rows,
+            compact_tail, file_axes, schedule,
+        )
+        counter = _piece_counter(mesh)
+        with _large_read_progress(
+            self.path, name,
+            global_bytes=math.prod(shape_t) * np_dt.itemsize,
+            local_bytes=math.prod(shape_t) * np_dt.itemsize // p,
+        ) as watch:
+            last_done = None
+            prev_done = None
+            for idx in itertools.product(*(range(0, int(vshape[a]), steps[a]) for a in range(k))):
+                idx_eff = tuple(min(i, int(vshape[a]) - steps[a]) for a, i in enumerate(idx))
+                for l0 in range(0, ml, strip_rows):
+                    l0_eff = min(l0, ml - strip_rows)
+                    pieces = []
+                    for src_p in range(p_pres):
+                        g0 = src_p * ml + l0_eff
+                        valid_k = max(0, min(strip_rows, int(vshape[k]) - g0))
+                        dst, = _get_destinations(mesh, (file_spec,), (compact,), (np_dt,))()
+                        if valid_k <= 0:
+                            pieces.append(dst)
+                            continue
+                        p_off = (
+                            tuple(int(off[a]) + idx_eff[a] for a in range(k))
+                            + (int(off[k]) + g0,)
+                            + tuple(int(o) for o in off[k + 1:])
+                        )
+                        p_valid = steps + (valid_k,) + compact_tail
+                        if prev_done is not None:
+                            prev_done.block_until_ready()
+                        piece, piece_done = _posted(
+                            platform, _local_address(dst), "read",
+                            (*ctl, *p_off, *p_valid), lambda: read(dst))
+                        pieces.append(piece)
+                        prev_done = piece_done
+                        last_done = piece_done
+                    result, counter = insert(result, tuple(pieces), counter)
+            if last_done is not None:
+                watch(last_done)
+        if last_done is not None:
+            _LANE.track_read(self._dispatcher, last_done)
+        return result
+
     # ------------------------------------------------------------------
     # N datasets, ONE handler and ONE collective H5Dread_multi.  Same padding
     # contract as read_slab per request; see SlabIO.read_multi.
@@ -2890,8 +3730,9 @@ class _FfiBackend(_DatasetGeometry):
                 continue
             if name in getattr(self, "_deferred_slab_names", ()):
                 need_flush.add(name)
-            plan = _file_order_read_plan(read_shape, vshape, partition_spec,
-                                         dtype.itemsize, mesh, ds_shape)
+            plan = _file_order_read_plan(
+                read_shape, vshape, partition_spec, dtype.itemsize, mesh, ds_shape,
+                stripe_layout=getattr(self, "_stripe_layout", None))
             if plan is not None:
                 # read_slab's own route for this request: bounded file rows of
                 # a large fully distributed payload (synchronous, the same bytes).

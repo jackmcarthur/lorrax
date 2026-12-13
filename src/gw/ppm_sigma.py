@@ -1348,12 +1348,18 @@ def _update_q_2d_strip_program(sharding):
     return _upd
 
 
+_INVALID_STATIC_THREAD_COPY_MIN_BYTES = 16 * 1024 * 1024
+_INVALID_STATIC_STRIP_CAP_BYTES = 256 * 1024 * 1024
+
+
 class _InvalidStaticSubtileSource:
     """Zero-extra-host-RAM 2D sub-tile / 1-q reader reconstructing ``W_static`` from host poles.
 
-    Streams strips strictly ``<= _H2D_CHUNK_BYTES`` (512 MiB) from ``ppm.Omega_q``,
-    ``ppm.B_q``, and ``ppm.valid_mask_q`` directly into one ``(nq, px*S_mu, py*S_nu)``
-    sub-tile via ``_ppm_1q_reconstruct_invalid_static``, skipping ``q`` slots with
+    Streams strips strictly ``<= 256 MiB`` per strip with 2-strip double-buffered H2D
+    (<= 512 MiB total in flight) and reusable ping-pong host staging buffers (threaded
+    ``np.copyto`` for ``>= 16 MiB`` strips) from ``ppm.Omega_q``, ``ppm.B_q``, and
+    ``ppm.valid_mask_q`` directly into one ``(nq, px*S_mu, py*S_nu)`` sub-tile via
+    ``_ppm_1q_reconstruct_invalid_static``, skipping ``q`` slots with
     ``n_invalid_q[q] == 0``.  Never allocates full ``(Q, mu, mu)`` on GPU or host.
     """
 
@@ -1370,9 +1376,132 @@ class _InvalidStaticSubtileSource:
         self.active_q_indices = tuple(
             q for q in range(self.shape[0]) if int(self.n_invalid_q[q]) > 0
         )
+        # Two ping-pong reusable host staging slots (slot 0 / slot 1) keyed by
+        # (slot_idx, device) -> (om_buf, b_buf, val_buf), eliminating per-strip
+        # mmap/munmap page-fault churn across q and sub-tiles.
+        self._stage_bufs: dict[tuple[int, object], tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
+
+    def release_staging(self) -> None:
+        """Release reusable host staging buffers once invalid-static completes."""
+        self._stage_bufs.clear()
+
+    def _get_stage_slot(
+        self,
+        slot_idx: int,
+        dev,
+        n_elems: int,
+        *,
+        need_val: bool,
+        om_dtype,
+        b_dtype,
+        val_dtype,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        key = (int(slot_idx), dev)
+        om_dt = np.dtype(om_dtype)
+        b_dt = np.dtype(b_dtype)
+        val_dt = np.dtype(val_dtype)
+        entry = self._stage_bufs.get(key)
+        if entry is not None:
+            om_buf, b_buf, val_buf = entry
+            if (om_buf.size >= n_elems and b_buf.size >= n_elems
+                    and om_buf.dtype == om_dt and b_buf.dtype == b_dt
+                    and (not need_val or (val_buf is not None and val_buf.size >= n_elems
+                                          and val_buf.dtype == val_dt))):
+                return om_buf, b_buf, val_buf
+        om_buf = np.empty((int(n_elems),), dtype=om_dt, order="C")
+        b_buf = np.empty((int(n_elems),), dtype=b_dt, order="C")
+        val_buf = np.empty((int(n_elems),), dtype=val_dt, order="C") if need_val else None
+        self._stage_bufs[key] = (om_buf, b_buf, val_buf)
+        return om_buf, b_buf, val_buf
+
+    def _stage_strip_shards(
+        self,
+        om_slot,
+        b_slot,
+        val_slot,
+        local_devices,
+        r0: int,
+        r1: int,
+        c0: int,
+        c1: int,
+        slot_idx: int,
+        strip_elems_cap: int,
+        *,
+        executor=None,
+        n_workers: int = 1,
+    ):
+        h = r1 - r0
+        w = c1 - c0
+        n_elem = h * w
+        need_val = val_slot is not None
+        om_pairs = []
+        b_pairs = []
+        val_pairs = [] if need_val else None
+        copy_jobs: list[tuple[np.ndarray, np.ndarray]] = []
+        for d in local_devices:
+            om_src = om_slot[d][:, r0:r1, c0:c1]
+            b_src = b_slot[d][:, r0:r1, c0:c1]
+            val_src = val_slot[d][:, r0:r1, c0:c1] if need_val else None
+            need_any_copy = (
+                (not om_src.flags.c_contiguous)
+                or (not b_src.flags.c_contiguous)
+                or (need_val and not val_src.flags.c_contiguous)
+            )
+            om_buf = b_buf = val_buf = None
+            if need_any_copy:
+                om_buf, b_buf, val_buf = self._get_stage_slot(
+                    slot_idx, d, strip_elems_cap, need_val=need_val,
+                    om_dtype=om_src.dtype, b_dtype=b_src.dtype,
+                    val_dtype=(val_src.dtype if need_val else np.dtype(bool)),
+                )
+            if om_src.flags.c_contiguous:
+                om_pairs.append((d, om_src))
+            else:
+                om_dst = om_buf[:n_elem].reshape(1, h, w)
+                copy_jobs.append((om_src, om_dst))
+                om_pairs.append((d, om_dst))
+            if b_src.flags.c_contiguous:
+                b_pairs.append((d, b_src))
+            else:
+                b_dst = b_buf[:n_elem].reshape(1, h, w)
+                copy_jobs.append((b_src, b_dst))
+                b_pairs.append((d, b_dst))
+            if need_val:
+                if val_src.flags.c_contiguous:
+                    val_pairs.append((d, val_src))
+                else:
+                    val_dst = val_buf[:n_elem].reshape(1, h, w)
+                    copy_jobs.append((val_src, val_dst))
+                    val_pairs.append((d, val_dst))
+        if copy_jobs:
+            total_copy_bytes = sum(int(dst.nbytes) for _, dst in copy_jobs)
+            if (executor is not None and n_workers > 1
+                    and total_copy_bytes >= _INVALID_STATIC_THREAD_COPY_MIN_BYTES):
+                futs = []
+                for src_a, dst_a in copy_jobs:
+                    hh = int(dst_a.shape[1])
+                    if hh <= 1 or int(dst_a.nbytes) < (1 << 20):
+                        futs.append(executor.submit(np.copyto, dst_a, src_a))
+                    else:
+                        n_ch = min(int(n_workers), hh)
+                        step = (hh + n_ch - 1) // n_ch
+                        for rr0 in range(0, hh, step):
+                            rr1 = min(hh, rr0 + step)
+                            futs.append(executor.submit(
+                                np.copyto,
+                                dst_a[:, rr0:rr1, :],
+                                src_a[:, rr0:rr1, :],
+                            ))
+                for fut in futs:
+                    fut.result()
+            else:
+                for src_a, dst_a in copy_jobs:
+                    np.copyto(dst_a, src_a)
+        return om_pairs, b_pairs, val_pairs
 
     def _reconstruct_strip_into(self, dest, q_dst: int, q_src: int,
-                                rs: int, sm: int, cs: int, sn: int, sharding_3d):
+                                rs: int, sm: int, cs: int, sn: int, sharding_3d,
+                                *, executor=None, n_workers: int = 1):
         from common import collectives as _coll
 
         mesh = self.mesh_xy
@@ -1393,56 +1522,97 @@ class _InvalidStaticSubtileSource:
             if om_slot is None or b_slot is None or (self.valid_mask_q is not None and val_slot is None):
                 raise RuntimeError(f"_InvalidStaticSubtileSource: q={q_src} slot was already released")
             local_devices = _coll._ordered_local_devices(sharding_3d, list(b_slot.keys()))
-            is_cpu = _coll._is_cpu_devices(local_devices)
-            chunk_cap = max(1, int(_coll._H2D_CHUNK_BYTES))
+            # 2-strip double-buffered H2D: cap each strip at <= 256 MiB so at most
+            # 2 strips (<= 512 MiB) are ever in flight inside PJRT pinned memory.
+            strip_cap = max(
+                1, min(int(_coll._H2D_CHUNK_BYTES) // 2, _INVALID_STATIC_STRIP_CAP_BYTES),
+            )
             # 25 B/elem covers Omega (f64) + B (c128) + valid_mask (bool) simultaneously.
             elem_bytes = 25
             row_bytes = max(1, int(sn) * elem_bytes)
-            if row_bytes <= chunk_cap:
-                strip_rows = max(1, min(int(sm), chunk_cap // row_bytes))
+            if row_bytes <= strip_cap:
+                strip_rows = max(1, min(int(sm), strip_cap // row_bytes))
                 strip_cols = int(sn)
             else:
                 strip_rows = 1
-                strip_cols = max(1, min(int(sn), chunk_cap // elem_bytes))
-            for r_rel in range(0, int(sm), strip_rows):
-                h = min(strip_rows, int(sm) - r_rel)
+                strip_cols = max(1, min(int(sn), strip_cap // elem_bytes))
+            strip_elems_cap = int(strip_rows) * int(strip_cols)
+            strips = [
+                (
+                    r_rel,
+                    min(strip_rows, int(sm) - r_rel),
+                    c_rel,
+                    min(strip_cols, int(sn) - c_rel),
+                )
+                for r_rel in range(0, int(sm), strip_rows)
+                for c_rel in range(0, int(sn), strip_cols)
+            ]
+            if not strips:
+                return dest
+
+            def _launch_strip(strip_idx: int):
+                r_rel, h, c_rel, w = strips[strip_idx]
                 r0, r1 = int(rs) + r_rel, int(rs) + r_rel + h
+                c0, c1 = int(cs) + c_rel, int(cs) + c_rel + w
+                om_p, b_p, val_p = self._stage_strip_shards(
+                    om_slot, b_slot, val_slot, local_devices,
+                    r0, r1, c0, c1, strip_idx & 1, strip_elems_cap,
+                    executor=executor, n_workers=n_workers,
+                )
+                strip_shape = (1, px * h, py * w)
                 r_dev = _coll.device_put_process_local_cached(np.int32(r_rel), rep0)
-                for c_rel in range(0, int(sn), strip_cols):
-                    w = min(strip_cols, int(sn) - c_rel)
-                    c0, c1 = int(cs) + c_rel, int(cs) + c_rel + w
-                    c_dev = _coll.device_put_process_local_cached(np.int32(c_rel), rep0)
-                    strip_shape = (1, px * h, py * w)
-                    om_s = b_s = val_s = w_st = None
+                c_dev = _coll.device_put_process_local_cached(np.int32(c_rel), rep0)
+                om_s = b_s = val_s = None
+                try:
+                    om_s = _coll.put_local_device_shards(strip_shape, sharding_3d, om_p)
+                    b_s = _coll.put_local_device_shards(strip_shape, sharding_3d, b_p)
+                    if val_p is not None:
+                        val_s = _coll.put_local_device_shards(strip_shape, sharding_3d, val_p)
+                    else:
+                        val_s = jnp.ones_like(om_s, dtype=bool)
+                    return (om_s, b_s, val_s, r_dev, c_dev)
+                except BaseException:
+                    for _tmp in (om_s, b_s, val_s):
+                        if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
+                            _tmp.delete()
+                    raise
+
+            cur = None
+            nxt = None
+            w_st = None
+            try:
+                cur = _launch_strip(0)
+                for idx in range(len(strips)):
+                    om_s, b_s, val_s, r_dev, c_dev = cur
+                    cur = None
                     try:
-                        om_s = _coll.put_local_device_shards(
-                            strip_shape, sharding_3d,
-                            [(d, np.ascontiguousarray(om_slot[d][:, r0:r1, c0:c1])) for d in local_devices],
-                        )
-                        b_s = _coll.put_local_device_shards(
-                            strip_shape, sharding_3d,
-                            [(d, np.ascontiguousarray(b_slot[d][:, r0:r1, c0:c1])) for d in local_devices],
-                        )
-                        if val_slot is not None:
-                            val_s = _coll.put_local_device_shards(
-                                strip_shape, sharding_3d,
-                                [(d, np.ascontiguousarray(val_slot[d][:, r0:r1, c0:c1])) for d in local_devices],
-                            )
-                        else:
-                            val_s = jnp.ones_like(om_s, dtype=bool)
                         w_st = _ppm_1q_reconstruct_invalid_static(om_s, b_s, val_s, fb_dev)
+                    finally:
                         for _tmp in (om_s, b_s, val_s):
                             if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
                                 _tmp.delete()
-                        om_s = b_s = val_s = None
-                        dest = upd_fn(dest, w_st, q_dev, r_dev, c_dev)
-                        if not is_cpu:
-                            jax.block_until_ready(dest)
-                    finally:
-                        for _tmp in (om_s, b_s, val_s, w_st):
+                        del om_s, b_s, val_s
+                    dest = upd_fn(dest, w_st, q_dev, r_dev, c_dev)
+                    if isinstance(w_st, jax.Array) and not w_st.is_deleted():
+                        w_st.delete()
+                    w_st = None
+                    # Prefetch next strip into the alternate ping-pong buffer & async H2D
+                    # while GPU finishes strip `idx`, then drain `dest` for strip `idx`
+                    # (making slot `idx & 1` safe for `idx + 2`, and draining final strip at end of q).
+                    if idx + 1 < len(strips):
+                        nxt = _launch_strip(idx + 1)
+                    jax.block_until_ready(dest)
+                    cur = nxt
+                    nxt = None
+            finally:
+                for bundle in (cur, nxt):
+                    if bundle is not None:
+                        for _tmp in bundle[:3]:
                             if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
                                 _tmp.delete()
-                        del om_s, b_s, val_s, w_st
+                if isinstance(w_st, jax.Array) and not w_st.is_deleted():
+                    w_st.delete()
+                del cur, nxt, w_st
             return dest
 
         # Legacy HostSpill fallback: slice 1-q then crop to [rs:rs+sm, cs:cs+sn].
@@ -1479,14 +1649,28 @@ class _InvalidStaticSubtileSource:
                 if isinstance(_tmp, jax.Array) and not _tmp.is_deleted():
                     _tmp.delete()
 
+    @staticmethod
+    def _copy_pool_cm(sm: int, sn: int):
+        import contextlib
+        from concurrent.futures import ThreadPoolExecutor
+        from common import collectives as _coll
+
+        n_workers = _coll._host_copy_workers()
+        if n_workers > 1 and int(sm) * int(sn) * 25 >= _INVALID_STATIC_THREAD_COPY_MIN_BYTES:
+            return ThreadPoolExecutor(max_workers=n_workers), n_workers
+        return contextlib.nullcontext(None), 1
+
     def read_subtile_3d(self, rs: int, S_mu: int, cs: int, S_nu: int, sharding_3d) -> jax.Array:
         px, py = int(self.mesh_xy.shape["x"]), int(self.mesh_xy.shape["y"])
         W_bc = _sharded_zeros_program((self.shape[0], px * int(S_mu), py * int(S_nu)), sharding_3d)()
+        pool_cm, n_workers = self._copy_pool_cm(int(S_mu), int(S_nu))
         try:
-            for q in self.active_q_indices:
-                W_bc = self._reconstruct_strip_into(
-                    W_bc, q, q, int(rs), int(S_mu), int(cs), int(S_nu), sharding_3d,
-                )
+            with pool_cm as executor:
+                for q in self.active_q_indices:
+                    W_bc = self._reconstruct_strip_into(
+                        W_bc, q, q, int(rs), int(S_mu), int(cs), int(S_nu), sharding_3d,
+                        executor=executor, n_workers=n_workers,
+                    )
             return W_bc
         except BaseException:
             if isinstance(W_bc, jax.Array) and not W_bc.is_deleted():
@@ -1499,10 +1683,14 @@ class _InvalidStaticSubtileSource:
         W_1q = _sharded_zeros_program((1, n_mu, n_mu), sharding_3d)()
         if int(self.n_invalid_q[int(q)]) == 0:
             return W_1q
+        sm, sn = n_mu // px, n_mu // py
+        pool_cm, n_workers = self._copy_pool_cm(sm, sn)
         try:
-            return self._reconstruct_strip_into(
-                W_1q, 0, int(q), 0, n_mu // px, 0, n_mu // py, sharding_3d,
-            )
+            with pool_cm as executor:
+                return self._reconstruct_strip_into(
+                    W_1q, 0, int(q), 0, sm, 0, sn, sharding_3d,
+                    executor=executor, n_workers=n_workers,
+                )
         except BaseException:
             if isinstance(W_1q, jax.Array) and not W_1q.is_deleted():
                 W_1q.delete()
@@ -1556,6 +1744,7 @@ def _compute_invalid_static_sigma(
     green_cache=None,
     sum_layout: str | None = "face",
     _force_subtile_2d: tuple[int, int] | None = None,
+    receipt_label: str | None = "invalid_static",
 ) -> np.ndarray:
     """Static-COHSEX Σ for the invalid PPM poles (BGW ``invalid_gpp_mode=3``).
 
@@ -1608,18 +1797,19 @@ def _compute_invalid_static_sigma(
             sx_raw, coh_raw = sigma_sx._host_batch(
                 wfns, Gij, W_static, include_sx=True, coh_brackets=(None,),
                 sum_layout=sum_layout, _force_subtile_2d=_force_subtile_2d,
+                receipt_label=receipt_label,
             )
             return (_mask_band_sigma_sharded(sx_raw, wfns, mesh_xy)
                     + _mask_band_sigma_sharded(coh_raw, wfns, mesh_xy))
         sx = _mask_band_sigma_sharded(
             sigma_sx(wfns, Gij, W_static, green_cache=local_cache, sum_layout=sum_layout,
-                     _force_subtile_2d=_force_subtile_2d),
+                     _force_subtile_2d=_force_subtile_2d, receipt_label=receipt_label),
             wfns, mesh_xy)
         if not coulomb_hole:
             return sx
         coh = _mask_band_sigma_sharded(
             sigma_coh(wfns, W_static, None, green_cache=local_cache, sum_layout=sum_layout,
-                      _force_subtile_2d=_force_subtile_2d),
+                      _force_subtile_2d=_force_subtile_2d, receipt_label=""),
             wfns, mesh_xy)
         return sx + coh
     finally:
@@ -1732,6 +1922,7 @@ def _invalid_static_coh_by_bracket(
     green_cache=None,
     sum_layout: str | None = "face",
     _force_subtile_2d: tuple[int, int] | None = None,
+    receipt_label: str | None = "",
 ):
     """The static-limit term's OWN band-count series, one point per bracket.
 
@@ -1782,6 +1973,7 @@ def _invalid_static_coh_by_bracket(
             raw_list = sigma_sx._host_batch(
                 wfns, None, W_static, include_sx=False, coh_brackets=br_list,
                 sum_layout=sum_layout, _force_subtile_2d=_force_subtile_2d,
+                receipt_label=receipt_label,
             )
             for raw_b in raw_list:
                 coh_b = _mask_band_sigma_sharded(raw_b, wfns, mesh_xy)
@@ -1789,11 +1981,12 @@ def _invalid_static_coh_by_bracket(
                 if return_total:
                     coh_total = coh_b if coh_total is None else (coh_total + coh_b)
         else:
-            for lo, hi in brackets:
+            for bi, (lo, hi) in enumerate(brackets):
                 coh_b = _mask_band_sigma_sharded(
                     sigma_coh(wfns, W_static, None, ri_bands=(int(lo), int(hi)),
                               green_cache=local_cache, sum_layout=sum_layout,
-                              _force_subtile_2d=_force_subtile_2d),
+                              _force_subtile_2d=_force_subtile_2d,
+                              receipt_label=(receipt_label if bi == 0 else "")),
                     wfns, mesh_xy)
                 diags.append(_band_sigma_diag_host(coh_b, wfns, mesh_xy))
                 if return_total:
@@ -2615,8 +2808,8 @@ def compute_sigma_c_ppm_omega_grid(
             with timing.section("sigma.invalid_static"):
                 want_coh = internal is None or internal.coulomb_hole
                 # Stream W_static directly from host-staged Omega_q/B_q/valid_mask_q per 2D
-                # sub-tile (<= 512 MiB strips, zero full (Q, mu, mu) GPU allocation, zero extra
-                # host RAM copy).
+                # sub-tile (<= 256 MiB strips, 2-strip double-buffered H2D, reusable staging
+                # buffers, zero full (Q, mu, mu) GPU allocation).
                 w_static_src = _InvalidStaticSubtileSource(
                     ppm.Omega_q,
                     ppm.B_q,
@@ -2625,65 +2818,75 @@ def compute_sigma_c_ppm_omega_grid(
                     fallback_omega=fallback_val,
                     mesh_xy=mesh_xy,
                 )
-                _unpatched_static = (
-                    _compute_invalid_static_sigma is _ORIG_COMPUTE_INVALID_STATIC_SIGMA
-                    and _invalid_static_coh_by_bracket is _ORIG_INVALID_STATIC_COH_BY_BRACKET
-                )
-                sigma_sx_k, _, W_static_op = _invalid_static_kernels(
-                    wfns, w_static_src, None, meta, mesh_xy, ppm.q_wedge, already_masked=True,
-                )
-                if _unpatched_static and hasattr(sigma_sx_k, "_host_batch") and plan.n_brackets > 1:
-                    from .cohsex_sigma import _build_occ_kn
-                    Gij_st = _build_occ_kn(meta, mesh_xy, occupation_state)
-                    br_list = [(int(lo), int(hi)) for lo, hi in plan.bounds]
-                    # Single 2D sub-tile sweep computes SX + every COH bracket on each W_bc once.
-                    batch_out = sigma_sx_k._host_batch(
-                        wfns, Gij_st, W_static_op,
-                        include_sx=True, coh_brackets=br_list, sum_layout=None,
+                try:
+                    _unpatched_static = (
+                        _compute_invalid_static_sigma is _ORIG_COMPUTE_INVALID_STATIC_SIGMA
+                        and _invalid_static_coh_by_bracket is _ORIG_INVALID_STATIC_COH_BY_BRACKET
                     )
-                    sx = _mask_band_sigma_sharded(batch_out[0], wfns, mesh_xy)
-                    coh_diags_l = []
-                    coh_total = None
-                    for raw_b in batch_out[1:]:
-                        coh_b = _mask_band_sigma_sharded(raw_b, wfns, mesh_xy)
-                        coh_diags_l.append(_band_sigma_diag_host(coh_b, wfns, mesh_xy))
-                        if want_coh:
-                            coh_total = coh_b if coh_total is None else (coh_total + coh_b)
-                    coh_diags = np.stack(coh_diags_l, axis=0)
-                    sigma_static_host = (sx + coh_total) if (want_coh and coh_total is not None) else sx
-                    static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
-                elif plan.n_brackets > 1 and want_coh:
-                    sx = _compute_invalid_static_sigma(
-                        wfns, w_static_src, None, meta, mesh_xy,
-                        occupation_state=occupation_state, q_wedge=ppm.q_wedge,
-                        coulomb_hole=False, already_masked=True, sum_layout=None)
-                    coh_out = _invalid_static_coh_by_bracket(
-                        wfns, w_static_src, None, meta, mesh_xy,
-                        plan.bounds, q_wedge=ppm.q_wedge, return_total=True,
-                        already_masked=True, sum_layout=None)
-                    if isinstance(coh_out, tuple):
-                        coh_diags, coh_total = coh_out
-                        sigma_static_host = sx + coh_total
+                    if not _unpatched_static:
+                        from .production_report import log_stage_row
+                        log_stage_row(
+                            "layout",
+                            f"invalid_static: host-stream ({n_invalid}/{n_total_modes} modes)",
+                        )
+                    sigma_sx_k, _, W_static_op = _invalid_static_kernels(
+                        wfns, w_static_src, None, meta, mesh_xy, ppm.q_wedge, already_masked=True,
+                    )
+                    if _unpatched_static and hasattr(sigma_sx_k, "_host_batch") and plan.n_brackets > 1:
+                        from .cohsex_sigma import _build_occ_kn
+                        Gij_st = _build_occ_kn(meta, mesh_xy, occupation_state)
+                        br_list = [(int(lo), int(hi)) for lo, hi in plan.bounds]
+                        # Single 2D sub-tile sweep computes SX + every COH bracket on each W_bc once.
+                        batch_out = sigma_sx_k._host_batch(
+                            wfns, Gij_st, W_static_op,
+                            include_sx=True, coh_brackets=br_list, sum_layout=None,
+                            receipt_label="invalid_static",
+                        )
+                        sx = _mask_band_sigma_sharded(batch_out[0], wfns, mesh_xy)
+                        coh_diags_l = []
+                        coh_total = None
+                        for raw_b in batch_out[1:]:
+                            coh_b = _mask_band_sigma_sharded(raw_b, wfns, mesh_xy)
+                            coh_diags_l.append(_band_sigma_diag_host(coh_b, wfns, mesh_xy))
+                            if want_coh:
+                                coh_total = coh_b if coh_total is None else (coh_total + coh_b)
+                        coh_diags = np.stack(coh_diags_l, axis=0)
+                        sigma_static_host = (sx + coh_total) if (want_coh and coh_total is not None) else sx
                         static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+                    elif plan.n_brackets > 1 and want_coh:
+                        sx = _compute_invalid_static_sigma(
+                            wfns, w_static_src, None, meta, mesh_xy,
+                            occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                            coulomb_hole=False, already_masked=True, sum_layout=None)
+                        coh_out = _invalid_static_coh_by_bracket(
+                            wfns, w_static_src, None, meta, mesh_xy,
+                            plan.bounds, q_wedge=ppm.q_wedge, return_total=True,
+                            already_masked=True, sum_layout=None)
+                        if isinstance(coh_out, tuple):
+                            coh_diags, coh_total = coh_out
+                            sigma_static_host = sx + coh_total
+                            static_coh_at_counts = _diag_to_compat_cube(np.cumsum(coh_diags, axis=0))
+                        else:
+                            sigma_static_host = sx
+                            static_coh_at_counts = np.cumsum(coh_out, axis=0)
                     else:
-                        sigma_static_host = sx
-                        static_coh_at_counts = np.cumsum(coh_out, axis=0)
-                else:
-                    sigma_static_host = _compute_invalid_static_sigma(
-                        wfns, w_static_src, None, meta, mesh_xy,
-                        occupation_state=occupation_state, q_wedge=ppm.q_wedge,
-                        coulomb_hole=want_coh, already_masked=True, sum_layout=None)
-                    if plan.n_brackets > 1:
-                        static_coh_at_counts = np.cumsum(
-                            _invalid_static_coh_by_bracket(
-                                wfns, w_static_src, None, meta, mesh_xy,
-                                plan.bounds, q_wedge=ppm.q_wedge,
-                                already_masked=True, sum_layout=None),
-                            axis=0)
-                max_static_ry = float(jax.device_get(jnp.max(jnp.abs(sigma_static_host))))
-                log.debug(
-                    "  PPM invalid modes -> static COHSEX (host-streamed 2D sub-tile): "
-                    f"max|Sigma_static| = {max_static_ry * RYD_TO_EV:.4f} eV")
+                        sigma_static_host = _compute_invalid_static_sigma(
+                            wfns, w_static_src, None, meta, mesh_xy,
+                            occupation_state=occupation_state, q_wedge=ppm.q_wedge,
+                            coulomb_hole=want_coh, already_masked=True, sum_layout=None)
+                        if plan.n_brackets > 1:
+                            static_coh_at_counts = np.cumsum(
+                                _invalid_static_coh_by_bracket(
+                                    wfns, w_static_src, None, meta, mesh_xy,
+                                    plan.bounds, q_wedge=ppm.q_wedge,
+                                    already_masked=True, sum_layout=None),
+                                axis=0)
+                    max_static_ry = float(jax.device_get(jnp.max(jnp.abs(sigma_static_host))))
+                    log.debug(
+                        "  PPM invalid modes -> static COHSEX (host-streamed 2D sub-tile): "
+                        f"max|Sigma_static| = {max_static_ry * RYD_TO_EV:.4f} eV")
+                finally:
+                    w_static_src.release_staging()
 
         # Mask live poles directly on CPU when all host-staged fields are QHostSpill
         # with matching shardings (zero GPU round-trip / zero PCIe); fall back to 1-q
@@ -2814,6 +3017,12 @@ def compute_sigma_c_ppm_omega_grid(
 
         if invalid_static and n_invalid:
             want_coh = internal is None or internal.coulomb_hole
+            if _compute_invalid_static_sigma is not _ORIG_COMPUTE_INVALID_STATIC_SIGMA:
+                from .production_report import log_stage_row
+                log_stage_row(
+                    "layout",
+                    f"invalid_static: resident ({n_invalid}/{n_total_modes} modes)",
+                )
             if ppm.Wc0_q is not None:
                 W_static_arr = _mask_invalid_wc0_program(bool(consume_ppm))(
                     ppm.Wc0_q, state.invalid_mask)

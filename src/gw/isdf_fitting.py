@@ -763,6 +763,35 @@ def _fit_mubatch(
     return zetas, n_run, n_batch
 
 
+def _cct_factor_peak_bytes(
+    n_q_disk: int,
+    n_rmu_padded: int,
+    px: int,
+    py: int,
+    vertices,
+    *,
+    b_host_staged: bool,
+) -> float:
+    """Estimate per-rank GPU peak during ``zeta_fit.CCT + cholesky`` for ``psi_G`` spill check.
+
+    When ``b_host_staged=True`` (1-q host-streamed ``C_q`` + 1-q ``eigh``),
+    charge holds at most ``~5 * M`` on GPU (``C_1q + eigh workspace/vectors + B_1q``)
+    rather than ``3.5 * Q * M``, avoiding unnecessary ``psi_G`` spills.  Any
+    extra non-charge transverse channels remain full-``q`` resident.
+    """
+    one_q_tile_bytes = float((int(n_rmu_padded) // int(px)) * (int(n_rmu_padded) // int(py)) * 16)
+    verts = tuple(int(v) for v in vertices)
+    if b_host_staged and (0 in verts):
+        extra_v = sum(1 for v in verts if v != 0)
+        charge_1q_peak = 5.0 * one_q_tile_bytes
+        trans_peak = (
+            float(n_q_disk) * one_q_tile_bytes * (2.5 + extra_v)
+            if extra_v > 0 else 0.0
+        )
+        return max(charge_1q_peak, trans_peak)
+    return float(n_q_disk) * one_q_tile_bytes * (2.5 + len(verts))
+
+
 def fit_zeta_to_h5(
     wfn,
     sym,
@@ -1175,11 +1204,13 @@ def fit_zeta_to_h5(
             psi_mun_parent.size * psi_mun_parent.dtype.itemsize
             + psi_nmu_parent.size * psi_nmu_parent.dtype.itemsize
         ) / _P_sp
-        # Reflect true post-scan Stage 1 eigh peak (~3.5 * n_q * tile for scalar charge,
-        # plus 1 factor per extra vertex channel) so parent_psi.psi_G spills reliably when tight.
-        _cct_factor_bytes = float(
-            n_q_disk * (n_rmu_padded // _px_sp) * (n_rmu_padded // _py_sp)
-            * 16 * (2.5 + len(vertices))
+        _cct_factor_bytes = _cct_factor_peak_bytes(
+            n_q_disk,
+            n_rmu_padded,
+            _px_sp,
+            _py_sp,
+            vertices,
+            b_host_staged=bool(getattr(mubatch_plan, "b_host_staged", False)),
         )
         if mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0):
             _sp_budget = float(mubatch_plan.budget_bytes)

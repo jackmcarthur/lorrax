@@ -907,10 +907,12 @@ def _write_cct_tile_to_q_host_spill(
 ) -> None:
     """Stream one CCT column tile ``u (nq, mu_l, width*py)`` into ``C_host`` in ``<= 512 MiB`` strips."""
     from common.collectives import (
-        _H2D_CHUNK_BYTES,
+        _double_buf_strip_cap,
         _dynamic_slice_1q,
         _dynamic_slice_subtile_3d,
         _is_cpu_array,
+        _parallel_copy_2d,
+        _pinned_burst_cap,
         write_q_host_subtile,
     )
 
@@ -976,64 +978,90 @@ def _write_cct_tile_to_q_host_spill(
                 raw = np.asarray(data)
                 if is_contig:
                     c0 = int(lcols[0])
-                    c1 = c0 + int(lcols.size)
                     w_v = int(lcols.size)
                     for q in range(nq):
-                        C_host.q_shards[q][dev][0, :, c0:c1] = raw[q, :, :w_v]
+                        _parallel_copy_2d(
+                            C_host.q_shards[q][dev][0, :, c0:c0 + w_v],
+                            raw[q, :, :w_v],
+                        )
                 else:
                     for q in range(nq):
-                        C_host.q_shards[q][dev][0][:, lcols] = raw[q][:, src_cols]
+                        _parallel_copy_2d(
+                            C_host.q_shards[q][dev][0],
+                            raw[q],
+                            src_cols=src_cols,
+                            dst_cols=lcols,
+                        )
         else:
-            chunk_cap = max(1, int(_H2D_CHUNK_BYTES))
+            strip_cap = _double_buf_strip_cap(_pinned_burst_cap())
             row_bytes = max(1, width * itemsize)
-            strip_rows = max(1, min(ml, chunk_cap // row_bytes))
-            for q in range(nq):
-                if strip_rows >= ml:
-                    subs = []
-                    try:
-                        for dev, data, src_cols, lcols, is_contig in per_dev:
-                            if src_cols.size == 0:
-                                continue
-                            sub = _dynamic_slice_1q(data, q)
-                            if hasattr(sub, "copy_to_host_async"):
-                                sub.copy_to_host_async()
-                            subs.append((dev, sub, src_cols, lcols, is_contig))
-                        for dev, sub, src_cols, lcols, is_contig in subs:
-                            host_q = np.asarray(sub)[0]
-                            if is_contig:
-                                c0 = int(lcols[0])
-                                w_v = int(lcols.size)
-                                C_host.q_shards[q][dev][0, :, c0:c0 + w_v] = host_q[:, :w_v]
-                            else:
-                                C_host.q_shards[q][dev][0][:, lcols] = host_q[:, src_cols]
-                    finally:
-                        for _, sub, _, _, _ in subs:
+            strip_rows = max(1, min(ml, strip_cap // row_bytes))
+            tasks = (
+                [(q, 0, ml, True) for q in range(nq)]
+                if strip_rows >= ml else
+                [(q, r0, min(strip_rows, ml - r0), False)
+                 for q in range(nq) for r0 in range(0, ml, strip_rows)]
+            )
+
+            def _launch_cct_strip(task):
+                q_t, r0_t, h_t, whole_q = task
+                subs_t = []
+                try:
+                    for dev, data, src_cols, lcols, is_contig in per_dev:
+                        if src_cols.size == 0:
+                            continue
+                        sub = (
+                            _dynamic_slice_1q(data, q_t)
+                            if whole_q else
+                            _dynamic_slice_subtile_3d(data, q_t, r0_t, h_t, 0, width)
+                        )
+                        if hasattr(sub, "copy_to_host_async"):
+                            sub.copy_to_host_async()
+                        subs_t.append((dev, sub, src_cols, lcols, is_contig))
+                except BaseException:
+                    for _, sub, _, _, _ in subs_t:
+                        if hasattr(sub, "delete") and not sub.is_deleted():
+                            sub.delete()
+                    raise
+                return (q_t, r0_t, r0_t + h_t, subs_t)
+
+            cur_pkg = None
+            nxt_pkg = None
+            try:
+                cur_pkg = _launch_cct_strip(tasks[0])
+                for idx in range(len(tasks)):
+                    if idx + 1 < len(tasks):
+                        nxt_pkg = _launch_cct_strip(tasks[idx + 1])
+                    else:
+                        nxt_pkg = None
+                    q_c, r0_c, r1_c, subs_c = cur_pkg
+                    for dev, sub, src_cols, lcols, is_contig in subs_c:
+                        host_s = np.asarray(sub)[0]
+                        if is_contig:
+                            c0 = int(lcols[0])
+                            w_v = int(lcols.size)
+                            _parallel_copy_2d(
+                                C_host.q_shards[q_c][dev][0, r0_c:r1_c, c0:c0 + w_v],
+                                host_s[:, :w_v],
+                            )
+                        else:
+                            _parallel_copy_2d(
+                                C_host.q_shards[q_c][dev][0, r0_c:r1_c],
+                                host_s,
+                                src_cols=src_cols,
+                                dst_cols=lcols,
+                            )
+                    for _, sub, _, _, _ in subs_c:
+                        if hasattr(sub, "delete") and not sub.is_deleted():
+                            sub.delete()
+                    cur_pkg = nxt_pkg
+                    nxt_pkg = None
+            finally:
+                for pkg in (cur_pkg, nxt_pkg):
+                    if pkg is not None:
+                        for _, sub, _, _, _ in pkg[3]:
                             if hasattr(sub, "delete") and not sub.is_deleted():
                                 sub.delete()
-                else:
-                    for r0 in range(0, ml, strip_rows):
-                        h = min(strip_rows, ml - r0)
-                        subs = []
-                        try:
-                            for dev, data, src_cols, lcols, is_contig in per_dev:
-                                if src_cols.size == 0:
-                                    continue
-                                sub = _dynamic_slice_subtile_3d(data, q, r0, h, 0, width)
-                                if hasattr(sub, "copy_to_host_async"):
-                                    sub.copy_to_host_async()
-                                subs.append((dev, sub, src_cols, lcols, is_contig))
-                            for dev, sub, src_cols, lcols, is_contig in subs:
-                                host_s = np.asarray(sub)[0]
-                                if is_contig:
-                                    c0 = int(lcols[0])
-                                    w_v = int(lcols.size)
-                                    C_host.q_shards[q][dev][0, r0:r0 + h, c0:c0 + w_v] = host_s[:, :w_v]
-                                else:
-                                    C_host.q_shards[q][dev][0, r0:r0 + h][:, lcols] = host_s[:, src_cols]
-                        finally:
-                            for _, sub, _, _, _ in subs:
-                                if hasattr(sub, "delete") and not sub.is_deleted():
-                                    sub.delete()
     finally:
         if delete and hasattr(u, "delete") and not u.is_deleted():
             u.delete()

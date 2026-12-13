@@ -498,226 +498,26 @@ def _evaluate_gw_stage_model(
         st_inv[key] = (("only", p),)
         return p
 
-    # 1. Resident psi(n_parent) faces + bare V(q)
-    s1_bytes = QM + F + bisp_extra_f + bisp_extra_v
+    # 1. Resident psi(n_parent) faces + bare V(q) (updated below once host-staging is resolved).
+    res_s1_bytes = QM + F + bisp_extra_f + bisp_extra_v
     s1_scale = "O(1)"
-    s1_tensor = (f"psi_4c(npar={n_par}) + V_4c(q)/P" if bispinor
-                 else f"2*psi(npar={n_par},b,mu)/P + V(q)")
-
-    # 2. Stage 1: ISDF load, zeta C, zeta factor B (eigh), mu-batch, 1-q V(q), Coulomb check
-    # Unified coulomb_sqrt (eigh) route shared between Stage 2 zeta B and the LA route table.
-    single_eigh_ws = float(5.5 * n2)
-    coul_local_ws = float(max(1, q_per_rank) * 5.5 * n2)
-    fac_core_loc = F + 2.0 * QM + coul_local_ws
-    cpu_eigh_pool = (2.5 * M) if is_cpu else 0.0
-    dist_eigh_extra = (5.0 * M if nq > 1 else 6.0 * M) + ctx1_pending + cpu_eigh_pool
-    fac_core_dist_res = F + QM + dist_eigh_extra
-    fac_dist_1q_host = (not is_cpu) and (nq > 1) and (fac_core_dist_res > budget)
-    fac_core_dist = (
-        (F + dist_eigh_extra + M) if fac_dist_1q_host else fac_core_dist_res
-    )
-    if layout == "distributed":
-        coul_local_ok = False
-        coul_reason = "linalg=distributed"
-    elif layout == "local":
-        coul_local_ok = True
-        coul_reason = "linalg=local"
-    else:
-        coul_local_ok = (
-            tiles_mesh
-            and fac_core_loc <= budget
-            and not (nq < ranks and single_eigh_ws > single_dist_thresh)
-        )
-        if coul_local_ok:
-            coul_reason = f"fits budget (<= {fmt_gb(budget)})"
-        elif not tiles_mesh:
-            coul_reason = "mu not divisible by mesh"
-        elif nq < ranks and single_eigh_ws > single_dist_thresh:
-            coul_reason = "nq < P, ws > 3 GiB"
-        else:
-            coul_reason = f"ws {fmt_gb(coul_local_ws)} > budget"
-    coul_route = "local-batch" if coul_local_ok else "distributed-face"
-    coul_ws_shown = coul_local_ws if coul_local_ok else max(0.0, fac_core_dist - F)
 
     host_share_explicit = (
         None if (is_cpu or host_budget_bytes is None)
         else max(0.0, float(host_budget_bytes))
     )
-    host_extra = 0.0
-    if restart:
-        s2_bytes = QM + F + bisp_extra_f + bisp_extra_v
-        s2_scale = "O(1)"
-        s2_tensor = "restart V(q) + psi(mu) load"
-        if build_inventory:
-            rload = inv._p("ISDF load", s2_bytes, 0.0, "restart V(q) + faces", "", ranks)
-            st_inv["ISDF load"] = (("only", rload),)
-            st_inv["ISDF setup + I/O"] = (("only", rload),)
-    else:
-        if fft_ok:
-            z_plan = inv.zeta_plan(
-                deck, ranks, budget=budget, platform=backend,
-                host_budget=host_share_explicit, mesh_shape=(px, py),
-            )
-            psi_dev = (
-                PsiG if z_plan.source == "resident"
-                else (float(z_plan.breakdown.get("conj ψ(G) slice (device_passes)", 0.0))
-                      if z_plan.source == "device_passes" else 0.0)
-            )
-            z_store_host = float(z_plan.store_bytes) if z_plan.placement == "host" else 0.0
-            cpu_zstore = z_store_host if is_cpu else 0.0
-            mb_min_base = float(z_plan.min_config_bytes)
-            mb_base = mb_min_base if for_min_p else float(z_plan.hwm_bytes)
-            mubatch_b = mb_base + cpu_zstore
-            b_host_b = float(getattr(z_plan, "b_host_bytes", 0.0))
-            z_stage_host = (
-                z_store_host
-                + float(getattr(z_plan, "psi_host_bytes", 0.0))
-                + b_host_b
-            )
-            host_extra = max(host_extra, z_stage_host)
-            b_host_note = ", B host" if getattr(z_plan, "b_host_staged", False) else ""
-            if z_plan.source == "resident":
-                mb_lbl = f"zeta mu-batch (route G{b_host_note})"
-            elif z_plan.source == "host":
-                mb_lbl = (
-                    f"zeta mu-batch (host psi{b_host_note})"
-                    if b_host_note else "zeta mu-batch (host psi stream)"
-                )
-            else:
-                mb_lbl = (
-                    f"zeta mu-batch ({z_plan.n_r_passes}-pass{b_host_note})"
-                    if b_host_note else f"zeta mu-batch ({z_plan.n_r_passes}-pass stream)"
-                )
-        else:
-            z_plan = None
-            psi_dev = PsiG
-            z_store_host = 0.0
-            cpu_zstore = 0.0
-            mb_min_base = PsiG + F + 2.0 * tile
-            mubatch_b = mb_min_base
-            b_host_note = ""
-            mb_lbl = "zeta mu-batch (route G)"
 
-        load_tmp = min(3.0 * PsiG, 2.0 * tile)
-        load_b = psi_dev + F + load_tmp
-        load_lbl = (
-            "ISDF psi(G) load (host stream)" if psi_dev == 0.0
-            else "ISDF psi(G) load (chunked)"
-        )
-        cct_ws = min((nk + n_par) * (ns ** 2) * M + F, max(4.0 * tile, 2.0 * M))
-        cct_core = F + QM + cct_ws
-        # Align PsiG spill check with runtime gw_init.should_spill_parent_psi_during_cct (3.5 * QM).
-        psi_cct_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + 3.5 * QM) > 0.75 * budget)
-        cct_psi = 0.0 if psi_cct_spill else psi_dev
-        cct_b = cct_psi + cct_core
-        fac_loc_b = cct_psi + fac_core_loc
-        fac_dist_b = cct_psi + fac_core_dist
-        if coul_local_ok:
-            factor_b = fac_loc_b
-            factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
-            factor_lbl = "zeta B eigh (local 5.5*n2)"
-        else:
-            factor_b = fac_dist_b
-            factor_scale = "O(1)"
-            factor_lbl = (
-                "zeta B eigh (1-q host face)" if fac_dist_1q_host
-                else "zeta B eigh (dist 1-q)"
-            )
-            if fac_dist_1q_host:
-                host_extra = max(host_extra, QM)
-        if not is_cpu:
-            b_will_host = bool(
-                fac_dist_1q_host
-                or (z_plan is not None and getattr(z_plan, "b_host_staged", False))
-            )
-            psi_during_fac = (
-                float(getattr(z_plan, "psi_host_bytes", 0.0))
-                if (z_plan is not None and z_plan.source == "host")
-                else (psi_dev if psi_cct_spill else 0.0)
-            )
-            t3_z_live = (
-                z_store_host
-                if (z_plan is not None and z_plan.source == "host_passes")
-                else 0.0
-            )
-            if psi_cct_spill:
-                host_extra = max(host_extra, psi_dev)
-            if b_will_host:
-                host_extra = max(host_extra, psi_during_fac + QM + t3_z_live)
-
-        vq_base, vq_1q_host = inv.vq_1q_route(deck, ranks, budget=budget, platform=backend, mesh_shape=(px, py))
-        vq_b = vq_base + bisp_extra_v
-        if vq_1q_host and not is_cpu:
-            host_extra = max(host_extra, QM + z_store_host)
-        vq_lbl = "1-q V(q) face GEMM (B host)" if vq_1q_host else "1-q V(q) face GEMM (B+V+M)"
-        val_w = inv.validation_width(deck, ranks, budget=budget)
-        val_b = QM + F + inv.VALIDATION_PER_Q * val_w * M
-        s2_bytes, s2_scale, s2_tensor = max(
-            (
-                (load_b, "O(1)", load_lbl),
-                (cct_b, "O(1)", "zeta C_q column-tiled"),
-                (factor_b, factor_scale, factor_lbl),
-                (mubatch_b, "O(1)", mb_lbl),
-                (vq_b, "O(1)", vq_lbl),
-                (val_b, "O(1)", f"Coulomb check ({val_w}q x {inv.VALIDATION_PER_Q}M)"),
-            ),
-            key=lambda row: row[0],
-        )
-        if build_inventory:
-            load_p = _put(
-                "ISDF load", "ISDF load", psi_dev + F, load_tmp,
-                "psi(G) device slice + faces" if psi_dev > 0 else "faces (psi(G) on host)",
-                f"chunked band read + face exchange <= 2*TILE [{trace}]")
-            check_p = _put(
-                "Coulomb all-q validation", "Coulomb all-q validation",
-                QM + F, inv.VALIDATION_PER_Q * val_w * M, "V(q) + faces",
-                f"{inv.VALIDATION_PER_Q} M per q, width-{val_w} scan [{trace}]")
-            st_inv["ISDF setup + I/O"] = (("only", max(load_p, check_p, key=lambda p: p.bytes())),)
-            _put("zeta C = (psi psi)(psi psi)^H", "zeta CCT", cct_psi + F, QM + cct_ws,
-                 "faces (psi(G) on host)" if cct_psi == 0.0 else "psi(G) slice + faces",
-                 f"C_q + bounded column-tile ws <= max(4*TILE_BYTES, 2*M) [{trace}]")
-            st_inv["zeta factor B"] = (
-                ("local", inv._p(
-                    "zeta factor", cct_psi + F + QM, coul_local_ws + QM,
-                    "faces + C" if psi_cct_spill else "psi(G) slice + faces + C",
-                    f"5.5 whole mu^2 per q owner + B [{trace}]", ranks)),
-                ("distributed", inv._p(
-                    "zeta factor",
-                    (cct_psi + F) if fac_dist_1q_host else (cct_psi + F + QM),
-                    (dist_eigh_extra + M) if fac_dist_1q_host else dist_eigh_extra,
-                    "faces (C/B 1-q host)" if fac_dist_1q_host else "faces + C/B",
-                    ("1-q host-staged face eigh 6*M + contexts"
-                     if fac_dist_1q_host else "1-q in-place face eigh (Q+5) M + contexts"),
-                    ranks)),
-            )
-            z_src = z_plan.source if z_plan is not None else "resident"
-            z_passes = z_plan.n_r_passes if z_plan is not None else 1
-            _put("zeta mu-batch", "zeta mu-batch", F + cpu_zstore, max(0.0, mb_min_base - F),
-                 "faces + CPU ZStore" if cpu_zstore > 0 else "faces",
-                 f"plan_zeta_route_g ({z_src}, {z_passes} pass{b_host_note}) smallest config")
-            vq_res = (QM + F) if vq_1q_host else (2.0 * QM + F)
-            g_tile_lbl = z_plan.g_tile if z_plan is not None else 0
-            _put("V(q)", "V(q)", min(vq_b, vq_res), max(0.0, vq_b - min(vq_b, vq_res)),
-                 "V(q) + faces (B 1-q host)" if vq_1q_host else "B + V accumulator + faces",
-                 f"plan_zeta_route_g G tile (g_tile={g_tile_lbl}) [{trace}]")
-
-    room = max(0.0, budget - s1_bytes)
-    stages: list[StageEstimate] = [
-        StageEstimate("1. Resident psi & V(q)", s1_bytes, s1_scale, s1_tensor),
-        StageEstimate("2. ISDF zeta & V(q)", s2_bytes, s2_scale, s2_tensor),
-    ]
-    routes: list[RouteEstimate] = []
+    # Pre-resolve screening host-staging plan so Stage 1 (resident V_q), Stage 2
+    # (C_q host-stream, 1-q V_q return_host_spill, Coulomb validate), and Stage 5
+    # (2D sub-tile Sigma_x) all share the exact same host-staging decision.
     scr_host_staged = False
     scr_plan = None
-
+    dyson_contexts = ctx1_pending + ctx2
+    alloc_room_est = max(0.0, budget - 2.0 * QM - F)
+    qc = 1
+    lu_ws = None
+    lu_ws_t2 = None
     if mode != "x_only":
-        routes.append(RouteEstimate(
-            "coulomb_sqrt (eigh)", f"({nq},{mu},{mu})", coul_ws_shown, coul_route, coul_reason
-        ))
-        # 3. Screening chi0 & W (chi0 axis/face + IBZ acc0 + W Dyson + q-chunk persist_w0)
-        dyson_contexts = ctx1_pending + ctx2
-        # Wave 23 cross-role spill keeps V_q + chi0 + F live during Dyson (not 3*QM).
-        alloc_room_est = max(0.0, budget - 2.0 * QM - F)
         qc = dyson_q_chunk(mu, nq, ranks, budget, contexts=dyson_contexts,
                            allocator_room=alloc_room_est)
 
@@ -756,6 +556,283 @@ def _evaluate_gw_stage_model(
             qc_res=qc, host_budget_bytes=host_share,
         )
         scr_host_staged = (scr_plan.mode == "host_staged")
+
+    # 2. Stage 1: ISDF load, zeta C, zeta factor B (eigh), mu-batch, 1-q V(q), Coulomb check
+    # Unified coulomb_sqrt (eigh) route shared between Stage 2 zeta B and the LA route table.
+    single_eigh_ws = float(5.5 * n2)
+    coul_local_ws = float(max(1, q_per_rank) * 5.5 * n2)
+    fac_core_loc = F + 2.0 * QM + coul_local_ws
+    cpu_eigh_pool = (2.5 * M) if is_cpu else 0.0
+    dist_eigh_extra = (5.0 * M if nq > 1 else 6.0 * M) + ctx1_pending + cpu_eigh_pool
+    fac_core_dist_res = F + QM + dist_eigh_extra
+    fac_dist_1q_host = (not is_cpu) and (nq > 1) and (fac_core_dist_res > budget)
+    fac_core_dist = (
+        (F + dist_eigh_extra + M) if fac_dist_1q_host else fac_core_dist_res
+    )
+    if layout == "distributed":
+        coul_local_ok = False
+        coul_reason = "linalg=distributed"
+    elif layout == "local":
+        coul_local_ok = True
+        coul_reason = "linalg=local"
+    else:
+        coul_local_ok = (
+            tiles_mesh
+            and fac_core_loc <= budget
+            and not (nq < ranks and single_eigh_ws > single_dist_thresh)
+        )
+        if coul_local_ok:
+            coul_reason = f"fits budget (<= {fmt_gb(budget)})"
+        elif not tiles_mesh:
+            coul_reason = "mu not divisible by mesh"
+        elif nq < ranks and single_eigh_ws > single_dist_thresh:
+            coul_reason = "nq < P, ws > 3 GiB"
+        else:
+            coul_reason = f"ws {fmt_gb(coul_local_ws)} > budget"
+    coul_route = "local-batch" if coul_local_ok else "distributed-face"
+    coul_ws_shown = coul_local_ws if coul_local_ok else max(0.0, fac_core_dist - F)
+
+    host_extra = 0.0
+    is_sc = bool(self_consistent) if self_consistent is not None else False
+    b_host_staged = False
+    v_host_staged = False
+    if restart:
+        v_host_staged = bool(
+            (not is_cpu)
+            and (not bispinor)
+            and (not is_sc)
+            and (nq > 1)
+            and (
+                scr_host_staged
+                if mode in ("gn_ppm", "hl_ppm", "cohsex")
+                else ((QM + F > budget) if mode == "x_only" else False)
+            )
+        )
+        if v_host_staged:
+            # 1-q strip-chunked V_q load directly into QHostSpill (0 monolithic QM GPU alloc).
+            s2_bytes = F + 1.0 * M + bisp_extra_f + bisp_extra_v
+            s2_tensor = "restart V(q) (1-q host) + psi(mu) load"
+            host_extra = max(host_extra, QM)
+        else:
+            s2_bytes = QM + F + bisp_extra_f + bisp_extra_v
+            s2_tensor = "restart V(q) + psi(mu) load"
+        s2_scale = "O(1)"
+        if build_inventory:
+            rload = inv._p(
+                "ISDF load",
+                (F + bisp_extra_f + bisp_extra_v) if v_host_staged else s2_bytes,
+                (1.0 * M) if v_host_staged else 0.0,
+                "restart faces (V(q) 1-q host)" if v_host_staged else "restart V(q) + faces",
+                "", ranks,
+            )
+            st_inv["ISDF load"] = (("only", rload),)
+            st_inv["ISDF setup + I/O"] = (("only", rload),)
+    else:
+        if fft_ok:
+            z_plan = inv.zeta_plan(
+                deck, ranks, budget=budget, platform=backend,
+                host_budget=host_share_explicit, mesh_shape=(px, py),
+            )
+            psi_dev = (
+                PsiG if z_plan.source == "resident"
+                else (float(z_plan.breakdown.get("conj ψ(G) slice (device_passes)", 0.0))
+                      if z_plan.source == "device_passes" else 0.0)
+            )
+            z_store_host = float(z_plan.store_bytes) if z_plan.placement == "host" else 0.0
+            cpu_zstore = z_store_host if is_cpu else 0.0
+            mb_min_base = float(z_plan.min_config_bytes)
+            mb_base = mb_min_base if for_min_p else float(z_plan.hwm_bytes)
+            mubatch_b = mb_base + cpu_zstore
+            b_host_staged = bool((not is_cpu) and getattr(z_plan, "b_host_staged", False))
+            b_host_b = float(getattr(z_plan, "b_host_bytes", 0.0))
+            z_stage_host = (
+                z_store_host
+                + float(getattr(z_plan, "psi_host_bytes", 0.0))
+                + b_host_b
+            )
+            host_extra = max(host_extra, z_stage_host)
+            b_host_note = ", B host" if b_host_staged else ""
+            if z_plan.source == "resident":
+                mb_lbl = f"zeta mu-batch (route G{b_host_note})"
+            elif z_plan.source == "host":
+                mb_lbl = (
+                    f"zeta mu-batch (host psi{b_host_note})"
+                    if b_host_note else "zeta mu-batch (host psi stream)"
+                )
+            else:
+                mb_lbl = (
+                    f"zeta mu-batch ({z_plan.n_r_passes}-pass{b_host_note})"
+                    if b_host_note else f"zeta mu-batch ({z_plan.n_r_passes}-pass stream)"
+                )
+        else:
+            z_plan = None
+            psi_dev = PsiG
+            z_store_host = 0.0
+            cpu_zstore = 0.0
+            mb_min_base = PsiG + F + 2.0 * tile
+            mubatch_b = mb_min_base
+            b_host_note = ""
+            mb_lbl = "zeta mu-batch (route G)"
+
+        v_host_staged = bool(
+            (not is_cpu)
+            and (not bispinor)
+            and (not is_sc)
+            and (nq > 1)
+            and (
+                scr_host_staged
+                if mode in ("gn_ppm", "hl_ppm", "cohsex")
+                else (b_host_staged if mode == "x_only" else False)
+            )
+        )
+        c_host_stream = bool((not is_cpu) and (nq > 1) and b_host_staged)
+
+        load_tmp = min(3.0 * PsiG, 2.0 * tile)
+        load_b = psi_dev + F + load_tmp
+        load_lbl = (
+            "ISDF psi(G) load (host stream)" if psi_dev == 0.0
+            else "ISDF psi(G) load (chunked)"
+        )
+        cct_ws = min((nk + n_par) * (ns ** 2) * M + F, max(4.0 * tile, 2.0 * M))
+        # Wave 27D: when b_host_staged=True, CCT streams C_q tiles directly to QHostSpill
+        # without ever materializing full QM on GPU (GPU peak is F + cct_ws).
+        cct_core = (F + cct_ws) if c_host_stream else (F + QM + cct_ws)
+        cct_lbl = "zeta C_q host-stream" if c_host_stream else "zeta C_q column-tiled"
+        # Align PsiG spill check with runtime isdf_fitting._cct_factor_peak_bytes:
+        # 5.0 * M when c_host_stream (1-q host-streamed C_q + eigh) else 3.5 * QM.
+        cct_factor_peak = (5.0 * M) if c_host_stream else (3.5 * QM)
+        psi_cct_spill = (not is_cpu) and (psi_dev > 0.0) and ((psi_dev + F + cct_factor_peak) > 0.75 * budget)
+        cct_psi = 0.0 if psi_cct_spill else psi_dev
+        cct_b = cct_psi + cct_core
+        fac_loc_b = cct_psi + fac_core_loc
+        fac_dist_b = cct_psi + fac_core_dist
+        if coul_local_ok:
+            factor_b = fac_loc_b
+            factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
+            factor_lbl = "zeta B eigh (local 5.5*n2)"
+        else:
+            factor_b = fac_dist_b
+            factor_scale = "O(1)"
+            factor_lbl = (
+                "zeta B eigh (1-q host face)" if fac_dist_1q_host
+                else "zeta B eigh (dist 1-q)"
+            )
+            if fac_dist_1q_host:
+                host_extra = max(host_extra, QM)
+        if not is_cpu:
+            b_will_host = bool(fac_dist_1q_host or b_host_staged)
+            psi_during_fac = (
+                float(getattr(z_plan, "psi_host_bytes", 0.0))
+                if (z_plan is not None and z_plan.source == "host")
+                else (psi_dev if psi_cct_spill else 0.0)
+            )
+            t3_z_live = (
+                z_store_host
+                if (z_plan is not None and z_plan.source == "host_passes")
+                else 0.0
+            )
+            if psi_cct_spill:
+                host_extra = max(host_extra, psi_dev)
+            if b_will_host:
+                host_extra = max(host_extra, psi_during_fac + QM + t3_z_live)
+
+        vq_base, vq_1q_host = inv.vq_1q_route(
+            deck, ranks, budget=budget, platform=backend, mesh_shape=(px, py),
+            return_host_spill=v_host_staged,
+        )
+        vq_b = vq_base + bisp_extra_v
+        if vq_1q_host and not is_cpu:
+            host_extra = max(host_extra, QM + z_store_host)
+        vq_lbl = (
+            "1-q V(q) face GEMM (host-staged)" if (vq_1q_host and v_host_staged)
+            else ("1-q V(q) face GEMM (B host)" if vq_1q_host else "1-q V(q) face GEMM (B+V+M)")
+        )
+        val_w = inv.validation_width(deck, ranks, budget=budget)
+        if v_host_staged:
+            # Wave 27D: V_q stays in QHostSpill; validation runs q=0 on GPU (1*M)
+            # and all-parent finite checks on host (0 B GPU).
+            val_b = F + 1.0 * M
+            val_lbl = "Coulomb check (1-q host)"
+        else:
+            val_b = QM + F + inv.VALIDATION_PER_Q * val_w * M
+            val_lbl = f"Coulomb check ({val_w}q x {inv.VALIDATION_PER_Q}M)"
+        s2_bytes, s2_scale, s2_tensor = max(
+            (
+                (load_b, "O(1)", load_lbl),
+                (cct_b, "O(1)", cct_lbl),
+                (factor_b, factor_scale, factor_lbl),
+                (mubatch_b, "O(1)", mb_lbl),
+                (vq_b, "O(1)", vq_lbl),
+                (val_b, "O(1)", val_lbl),
+            ),
+            key=lambda row: row[0],
+        )
+        if build_inventory:
+            load_p = _put(
+                "ISDF load", "ISDF load", psi_dev + F, load_tmp,
+                "psi(G) device slice + faces" if psi_dev > 0 else "faces (psi(G) on host)",
+                f"chunked band read + face exchange <= 2*TILE [{trace}]")
+            if v_host_staged:
+                check_p = _put(
+                    "Coulomb all-q validation", "Coulomb all-q validation",
+                    F, 1.0 * M, "faces (V_q on host)",
+                    f"1-q Gamma check (1*M) + host parent scan [{trace}]")
+            else:
+                check_p = _put(
+                    "Coulomb all-q validation", "Coulomb all-q validation",
+                    QM + F, inv.VALIDATION_PER_Q * val_w * M, "V(q) + faces",
+                    f"{inv.VALIDATION_PER_Q} M per q, width-{val_w} scan [{trace}]")
+            st_inv["ISDF setup + I/O"] = (("only", max(load_p, check_p, key=lambda p: p.bytes())),)
+            _put("zeta C = (psi psi)(psi psi)^H", "zeta CCT", cct_psi + F,
+                 cct_ws if c_host_stream else (QM + cct_ws),
+                 "faces (psi(G) on host)" if cct_psi == 0.0 else "psi(G) slice + faces",
+                 (f"C_q host-stream + bounded column-tile ws <= max(4*TILE_BYTES, 2*M) [{trace}]"
+                  if c_host_stream else
+                  f"C_q + bounded column-tile ws <= max(4*TILE_BYTES, 2*M) [{trace}]"))
+            st_inv["zeta factor B"] = (
+                ("local", inv._p(
+                    "zeta factor", cct_psi + F + QM, coul_local_ws + QM,
+                    "faces + C" if psi_cct_spill else "psi(G) slice + faces + C",
+                    f"5.5 whole mu^2 per q owner + B [{trace}]", ranks)),
+                ("distributed", inv._p(
+                    "zeta factor",
+                    (cct_psi + F) if fac_dist_1q_host else (cct_psi + F + QM),
+                    (dist_eigh_extra + M) if fac_dist_1q_host else dist_eigh_extra,
+                    "faces (C/B 1-q host)" if fac_dist_1q_host else "faces + C/B",
+                    ("1-q host-staged face eigh 6*M + contexts"
+                     if fac_dist_1q_host else "1-q in-place face eigh (Q+5) M + contexts"),
+                    ranks)),
+            )
+            z_src = z_plan.source if z_plan is not None else "resident"
+            z_passes = z_plan.n_r_passes if z_plan is not None else 1
+            _put("zeta mu-batch", "zeta mu-batch", F + cpu_zstore, max(0.0, mb_min_base - F),
+                 "faces + CPU ZStore" if cpu_zstore > 0 else "faces",
+                 f"plan_zeta_route_g ({z_src}, {z_passes} pass{b_host_note}) smallest config")
+            vq_res = (F if v_host_staged else (QM + F)) if vq_1q_host else (2.0 * QM + F)
+            g_tile_lbl = z_plan.g_tile if z_plan is not None else 0
+            _put("V(q)", "V(q)", min(vq_b, vq_res), max(0.0, vq_b - min(vq_b, vq_res)),
+                 ("faces (B/V 1-q host)" if (vq_1q_host and v_host_staged)
+                  else ("V(q) + faces (B 1-q host)" if vq_1q_host else "B + V accumulator + faces")),
+                 f"plan_zeta_route_g G tile (g_tile={g_tile_lbl}) [{trace}]")
+
+    s1_bytes = (F + bisp_extra_f + bisp_extra_v) if (v_host_staged or (b_host_staged and mode == "x_only")) else res_s1_bytes
+    s1_tensor = (
+        f"psi_4c(npar={n_par}) + V_4c(q)/P" if bispinor
+        else (f"2*psi(npar={n_par},b,mu)/P (V(q) host-staged)" if s1_bytes < res_s1_bytes
+              else f"2*psi(npar={n_par},b,mu)/P + V(q)")
+    )
+    room = max(0.0, budget - res_s1_bytes)
+    stages: list[StageEstimate] = [
+        StageEstimate("1. Resident psi & V(q)", s1_bytes, s1_scale, s1_tensor),
+        StageEstimate("2. ISDF zeta & V(q)", s2_bytes, s2_scale, s2_tensor),
+    ]
+    routes: list[RouteEstimate] = []
+
+    if mode != "x_only":
+        routes.append(RouteEstimate(
+            "coulomb_sqrt (eigh)", f"({nq},{mu},{mu})", coul_ws_shown, coul_route, coul_reason
+        ))
+        # 3. Screening chi0 & W (chi0 axis/face + IBZ acc0 + W Dyson + q-chunk persist_w0)
         if scr_host_staged and not is_cpu:
             host_extra = max(host_extra, float(scr_plan.host_bytes))
 
@@ -779,7 +856,8 @@ def _evaluate_gw_stage_model(
                 f"chi0 {chi['layout']} + acc0({nq}M, V host)" if scr_host_staged
                 else f"chi0 {chi['layout']} banks + acc0({nq}M)"
             )
-        w_slice_b = (QM + F) if scr_host_staged else (2.0 * QM + F)
+        chi_to_host = bool(scr_host_staged and chi_sub is not None)
+        w_slice_b = F if chi_to_host else ((QM + F) if scr_host_staged else (2.0 * QM + F))
 
         ctx_term = _lx_mem.Term(dyson_contexts, source=f"lxkit.legs {backend} contexts")
         loc_p, dist_p = dyson_route_prices(mu, nq, ranks, ctx_term, lu_ws, q_chunk=qc)
@@ -795,7 +873,7 @@ def _evaluate_gw_stage_model(
         dyson_dist_total = (
             max(dyson_dist_raw, prep_res_total) if lu_ws is not None else dyson_local_total
         )
-        dyson_local_ws = max(0.0, dyson_local_total - s1_bytes)
+        dyson_local_ws = max(0.0, dyson_local_total - res_s1_bytes)
         dyson_local_ok = (
             layout != "distributed"
             and (layout == "local" or tiles_mesh)
@@ -855,33 +933,39 @@ def _evaluate_gw_stage_model(
         if build_inventory:
             v_src = "faces (V_q on host)" if scr_host_staged else "V(q) + faces"
             _put("chi0", "chi0", chi["residents"], chi["xla"], v_src, f"{chi['source']} [{trace}]")
-            _put("W slice to IBZ", "W slice to IBZ", F if scr_host_staged else (QM + F), QM,
-                 v_src, f"IBZ-sliced chi0 (QM) [{trace}]")
+            _put("W slice to IBZ", "W slice to IBZ",
+                 F if scr_host_staged else (QM + F),
+                 0.0 if chi_to_host else QM,
+                 v_src,
+                 (f"chi0 streamed directly to IBZ QHostSpill (0 B slice) [{trace}]"
+                  if chi_to_host else f"IBZ-sliced chi0 (QM) [{trace}]"))
             beside_p = inv._p("W", beside_b, 0.0, "faces", "", ranks)
             if scr_host_staged and staged_lu_ok:
                 staged_w_tot = float(scr_plan.dyson_t2_bytes) + bisp_extra_v
+                lu_t2_at_p = float(lu_ws_t2.at(ranks))
                 dist_price = _lx_mem.Price(
                     operands=_lx_mem.Term(float(beside_b), source="faces (1-q host Dyson)"),
                     xla=_lx_mem.Term(
-                        max(0.0, staged_w_tot - float(beside_b) - float(dyson_contexts)),
-                        source="Wave 24C host-staged 1-q Dyson T2 + LU"),
+                        max(0.0, staged_w_tot - float(beside_b) - lu_t2_at_p - float(dyson_contexts)),
+                        source="Wave 24C host-staged 1-q Dyson T2 workspace"),
+                    vendor=lu_ws_t2,
                     outside=ctx_term, ranks=ranks, label="W")
                 st_inv["W"] = (("local", loc_p + beside_p), ("distributed", dist_price))
             else:
-                if lu_ws is not None and prep_res_total > dyson_dist_raw:
-                    dist_res_price = _lx_mem.Price(
-                        operands=_lx_mem.Term(
-                            float(3.0 * QM + beside_b),
-                            source="V(q) + chi0 + W_out + faces",
-                        ),
-                        xla=_lx_mem.Term(
-                            float(prep_res_xla),
-                            source="Dyson jit(_prep) A/B build workspace",
-                        ),
-                        outside=ctx_term, ranks=ranks, label="W",
-                    )
+                if lu_ws is not None:
+                    dist_base = dist_p + beside_p
+                    if prep_res_total > dyson_dist_raw:
+                        dist_res_price = dist_base + _lx_mem.Price(
+                            xla=_lx_mem.Term(
+                                float(prep_res_total - dyson_dist_raw),
+                                source="Dyson jit(_prep) A/B build workspace beyond LU",
+                            ),
+                            ranks=ranks,
+                        )
+                    else:
+                        dist_res_price = dist_base
                 else:
-                    dist_res_price = (dist_p + beside_p) if lu_ws is not None else None
+                    dist_res_price = None
                 st_inv["W"] = (("local", loc_p + beside_p),) + (
                     () if dist_res_price is None else (("distributed", dist_res_price),))
             if persist_w0:
@@ -903,12 +987,12 @@ def _evaluate_gw_stage_model(
                 and not (nq < ranks and (8 * c128 * r_est * r_est) > single_dist_thresh and layout != "local")
             )
             if ritz_local_ok:
-                s4_bytes = s1_bytes + ritz_local_ws
+                s4_bytes = res_s1_bytes + ritz_local_ws
                 s4_tensor = f"local Gram/Ritz [{q_per_rank},R,R]"
                 ritz_route = "local-batch"
                 ritz_reason = "fits room (1 a2a in/out)"
             else:
-                s4_bytes = s1_bytes + ritz_face_ws
+                s4_bytes = res_s1_bytes + ritz_face_ws
                 s4_tensor = "face Gram/Ritz [q,R/Px,R/Py]"
                 ritz_route = "distributed-face"
                 ritz_reason = (
@@ -952,13 +1036,36 @@ def _evaluate_gw_stage_model(
         sig_pass_ex_axis = sig_pass_axis
 
     keep_v = bool(include_hartree) if self_consistent is None else bool(self_consistent)
-    v_kept = QM if keep_v else 0.0
+    v_kept = 0.0 if v_host_staged else (QM if keep_v else 0.0)
+    base_ex = F + bisp_extra_f + bisp_extra_v
     ex_res_cpu = (
         QM + (QM if (n_pole and mode != "x_only") else (2.0 * QM if is_ppm else (QM if mode != "x_only" else 0.0)))
-        + F + bisp_extra_f + bisp_extra_v
+        + base_ex
     )
-    ex_res = ex_res_cpu if is_cpu else (QM + F + bisp_extra_f + bisp_extra_v)
-    sig_ex_new = sig_pass_ex_axis if (ex_res + sig_pass_ex_axis <= budget) else sig_pass_ex_face
+    sub_ex = None
+    if v_host_staged and (not is_cpu):
+        # Wave 27D: host-staged V_q streams 2D sub-tiles directly into Sigma_x
+        # without ever materializing full 1.0 * QM on GPU.
+        if kgrid_ok and fft_ok:
+            sub_ex = inv.sigma_subtile_2d_route(
+                deck, ranks,
+                base_no_poles=base_ex,
+                pole_store=QM,
+                budget=budget,
+                platform=backend,
+                mesh_shape=(px, py),
+                static=True,
+            )
+        if sub_ex is not None:
+            ex_res = base_ex + float(sub_ex["poles_sub"])
+            sig_ex_new = float(sub_ex["pass_new"])
+        else:
+            ex_res = base_ex + M
+            sig_ex_new = sig_pass_ex_face
+    else:
+        ex_res = ex_res_cpu if is_cpu else (QM + base_ex)
+        sig_ex_new = sig_pass_ex_axis if (ex_res + sig_pass_ex_axis <= budget) else sig_pass_ex_face
+    ex_peak = ex_res + sig_ex_new
     pole_store = 0.0
     pole_host = 0.0
     fit_b = 0.0
@@ -967,10 +1074,10 @@ def _evaluate_gw_stage_model(
 
     if mode != "x_only":
         if scr_host_staged:
-            # Wave 24C/27 fused 1-q host-staged GN-PPM fit & early Sigma_x / invalid static COHSEX:
-            # early Sigma_x and sigma.invalid_static take "axis" when V_q + F + axis fits budget
-            # (calibrated on 16-GPU MoS2 8x8 Run B: 19.03 GB est vs 18.19 GB measured).
-            fit_ppm_b = max(0.75 * QM + F, 1.0 * QM + F + sig_ex_new) + bisp_extra_f + bisp_extra_v
+            # Wave 24C/27D fused 1-q host-staged GN-PPM fit & early Sigma_x / invalid static COHSEX:
+            # tail coarsening holds 0.75 * QM beside F, while early Sigma_x and invalid_static
+            # stream 2D sub-tiles when V_q is host-staged (F + subtile_x instead of QM + F + axis).
+            fit_ppm_b = max(0.75 * QM + base_ex, ex_peak)
         else:
             # Wave 23 in-place donated 1-q GN-PPM fit.
             fit_base = max(3.0 * QM + F, (2.5625 if trs_allowed else 3.5625) * QM + F + 2.0 * M)
@@ -979,9 +1086,9 @@ def _evaluate_gw_stage_model(
         fit_ppm_b = 0.0
 
     if mode == "x_only":
-        tau_res = QM + F + bisp_extra_f + bisp_extra_v
+        tau_res = ex_res if v_host_staged else (QM + base_ex)
     elif mode == "cohsex":
-        tau_res = 2.0 * QM + F + bisp_extra_f + bisp_extra_v
+        tau_res = base_ex if v_host_staged else (2.0 * QM + base_ex)
     elif is_ppm:
         fit_b = fit_ppm_b
         fit_lbl = "GN-PPM fit (1-q host-staged)" if scr_host_staged else "GN-PPM fit (Wc pair, V freed)"
@@ -1062,9 +1169,50 @@ def _evaluate_gw_stage_model(
             False,
         )
 
-    tau_res_eff, tau_xla_eff, sig_scale, sig_lbl, sig_inv_desc, poles_on_host = _select_tau_sweep(
-        tau_res, sig_pass_axis_mp, sig_pass_face_mp
-    )
+    if mode == "x_only" and v_host_staged:
+        tau_res_eff = ex_res
+        tau_xla_eff = sig_ex_new
+        sig_scale = "O(1)"
+        if sub_ex is not None:
+            n_m_x, n_n_x = sub_ex["subtile_2d"]
+            sig_lbl = f"Sigma_x axis {n_m_x}x{n_n_x} sub-tiles (V host)"
+            sig_inv_desc = f"axis {n_m_x}x{n_n_x} sub-tile + host V(q) [{trace}]"
+        else:
+            sig_lbl = "Sigma_x 1-q stream (V host)"
+            sig_inv_desc = f"1-q streamed host V(q) [{trace}]"
+        poles_on_host = False
+    elif mode == "cohsex" and v_host_staged and (not is_cpu):
+        sub_coh = (
+            inv.sigma_subtile_2d_route(
+                deck, ranks,
+                base_no_poles=base_ex,
+                pole_store=QM,
+                budget=budget,
+                platform=backend,
+                mesh_shape=(px, py),
+                static=True,
+                nb_override=int(u["nb"]),
+            )
+            if (kgrid_ok and fft_ok) else None
+        )
+        if sub_coh is not None:
+            n_m_c, n_n_c = sub_coh["subtile_2d"]
+            tau_res_eff = base_ex + float(sub_coh["poles_sub"])
+            tau_xla_eff = float(sub_coh["pass_new"])
+            sig_scale = "O(1)"
+            sig_lbl = f"COHSEX axis {n_m_c}x{n_n_c} sub-tiles (host W/V)"
+            sig_inv_desc = f"axis {n_m_c}x{n_n_c} sub-tile + host W/V [{trace}]"
+        else:
+            tau_res_eff = base_ex + M
+            tau_xla_eff = sig_pass_face_mp
+            sig_scale = "O(1)"
+            sig_lbl = "COHSEX 1-q stream (host W/V)"
+            sig_inv_desc = f"1-q streamed host W/V [{trace}]"
+        poles_on_host = False
+    else:
+        tau_res_eff, tau_xla_eff, sig_scale, sig_lbl, sig_inv_desc, poles_on_host = _select_tau_sweep(
+            tau_res, sig_pass_axis_mp, sig_pass_face_mp
+        )
     tau_sweep_b = tau_res_eff + tau_xla_eff
     if poles_on_host:
         host_extra = max(host_extra, pole_host)
@@ -1104,13 +1252,16 @@ def _evaluate_gw_stage_model(
 
     if build_inventory:
         _put("Sigma exchange", "Sigma exchange", ex_res, sig_ex_new,
-             "V(q) + faces (W spilled)" if not is_cpu else "V(q) + live W + faces",
-             f"ppm_tau_kernel.sigma_pass_bytes (static, occ slice) [{trace}]")
+             ("faces + V(q) sub-tile (QHostSpill)" if v_host_staged
+              else ("V(q) + faces (W spilled)" if not is_cpu else "V(q) + live W + faces")),
+             (f"axis {sub_ex['subtile_2d'][0]}x{sub_ex['subtile_2d'][1]} sub-tile static Sigma_x [{trace}]"
+              if (v_host_staged and sub_ex is not None)
+              else f"ppm_tau_kernel.sigma_pass_bytes (static, occ slice) [{trace}]"))
         if mode != "x_only":
             fit_ops = F if scr_host_staged else (2.0 * QM + F)
             _put("GN-PPM fit", "GN-PPM fit", fit_ops, max(0.0, fit_ppm_b - fit_ops),
                  "faces (fused 1-q host-staged GN-PPM)" if scr_host_staged else "Wc0 + Wci + faces (V_q released)",
-                 (f"0.75*QM tail mask / 1-q invalid static COHSEX [{trace}]" if scr_host_staged
+                 (f"0.75*QM tail mask / sub-tiled static COHSEX [{trace}]" if scr_host_staged
                   else f"Wave 23 donated 1-q fit + bool mask [{trace}]"))
         if is_ppm or mode in ("x_only", "cohsex"):
             inv_tau_res, inv_tau_xla, inv_tau_desc = tau_res_eff, tau_xla_eff, sig_inv_desc

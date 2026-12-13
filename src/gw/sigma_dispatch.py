@@ -1403,38 +1403,17 @@ def _static_sigma_channels(
         sig_x, sigma_lorentz = precomputed_sigma_x
         sig_sx = sig_coh = None
     else:
-        import dataclasses as _dc
-        from common import collectives as _coll
-        v_raw = getattr(V_q, "values", V_q)
-        if _coll.is_host_spill(v_raw):
-            # QSGW host-staged mode: W is already off-device; temporarily restore
-            # V_q for Sigma_x and immediately delete the device copy afterward.
-            v_dev = _coll.restore_any_host_spill(v_raw, consume=False)
-            V_eval = _dc.replace(V_q, values=v_dev) if hasattr(V_q, "values") else v_dev
-            try:
-                sig_x, sigma_lorentz = compute_bare_exchange_channel(
-                    wfns, V_eval, meta, mesh_xy,
-                    config=config, mode=mode, Gij=Gij,
-                    static_head_terms=static_head_terms,
-                    wfns_transverse=wfns_transverse,
-                    bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
-                    occupation_state=occupation_state,
-                )
-                jax.block_until_ready(sig_x if sigma_lorentz is None else (sig_x, sigma_lorentz))
-            finally:
-                if (isinstance(v_dev, jax.Array) and not v_dev.is_deleted()
-                        and (isinstance(v_raw, _coll.QHostSpill) or not _coll._is_cpu_array(v_dev))):
-                    v_dev.delete()
-                del v_dev, V_eval
-        else:
-            sig_x, sigma_lorentz = compute_bare_exchange_channel(
-                wfns, V_q, meta, mesh_xy,
-                config=config, mode=mode, Gij=Gij,
-                static_head_terms=static_head_terms,
-                wfns_transverse=wfns_transverse,
-                bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
-                occupation_state=occupation_state,
-            )
+        # Pass V_q (resident, QHostSpill, or QirrOperator(values=QHostSpill))
+        # directly to compute_bare_exchange_channel -> compute_sigma_x, which
+        # natively streams host spills in 2D sub-tiles without restoring Q*M.
+        sig_x, sigma_lorentz = compute_bare_exchange_channel(
+            wfns, V_q, meta, mesh_xy,
+            config=config, mode=mode, Gij=Gij,
+            static_head_terms=static_head_terms,
+            wfns_transverse=wfns_transverse,
+            bispinor_v_q_path=bispinor_v_q_path, mu_bases=mu_bases,
+            occupation_state=occupation_state,
+        )
         sig_sx = sig_coh = None
     return W_static, sig_x, sig_sx, sig_coh, sigma_lorentz, photon_head_sigma_diag, photon_head_sigma_basis
 

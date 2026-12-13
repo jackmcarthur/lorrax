@@ -2778,34 +2778,137 @@ def _gamma_row_and_trace(values, q0_rep: int = 0):
     return gamma, float(ordered_sum(jnp.diagonal(gamma)).real)
 
 
+def _finite_max_abs_slice(view: np.ndarray) -> tuple[int, int, float]:
+    """Exact ``(n_bad, n_nan, max_abs)`` on one host slice via L2-tiled ``re*re + im*im`` (0 extra RAM)."""
+    if not view.size:
+        return 0, 0, 0.0
+    is_cpx = np.iscomplexobj(view)
+    item_b = max(1, int(view.dtype.itemsize))
+    tile_elems = max(1, (1 << 20) // item_b)
+    rel_tol = 1.0e-6 if (is_cpx and view.real.dtype == np.float32) else 2.0e-15
+    n_bad = 0
+    n_nan = 0
+    best_abs = 0.0
+    best_mag2 = 0.0
+
+    def _scan_tile(sub: np.ndarray) -> None:
+        nonlocal n_bad, n_nan, best_abs, best_mag2
+        if not sub.size:
+            return
+        if is_cpx:
+            re = sub.real
+            im = sub.imag
+            with np.errstate(over="ignore", invalid="ignore"):
+                mag2 = re * re
+                mag2 += im * im
+            tile_max2 = float(np.max(mag2))
+            if math.isfinite(tile_max2):
+                if tile_max2 > best_mag2:
+                    best_mag2 = tile_max2
+                    cand = sub[mag2 >= tile_max2 * (1.0 - rel_tol)]
+                    m_val = float(np.max(np.abs(cand))) if cand.size else math.sqrt(tile_max2)
+                    if m_val > best_abs:
+                        best_abs = m_val
+                elif tile_max2 > 0.0 and tile_max2 >= best_mag2 * (1.0 - rel_tol):
+                    idx = int(np.argmax(mag2))
+                    m_val = float(np.abs(sub.reshape(-1)[idx]))
+                    if m_val > best_abs:
+                        best_abs = m_val
+                elif tile_max2 == 0.0 and best_abs == 0.0:
+                    if np.any(re != 0.0) or np.any(im != 0.0):
+                        m_val = float(np.max(np.abs(sub)))
+                        if m_val > best_abs:
+                            best_abs = m_val
+            else:
+                fin = np.isfinite(re) & np.isfinite(im)
+                nan = np.isnan(re) | np.isnan(im)
+                n_bad += int(re.size - np.count_nonzero(fin))
+                n_nan += int(np.count_nonzero(nan))
+                if np.any(fin):
+                    m_val = float(np.max(np.abs(sub[fin])))
+                    if m_val > best_abs:
+                        best_abs = m_val
+                        best_mag2 = m_val * m_val
+        else:
+            tile_max = float(np.max(np.abs(sub)))
+            if math.isfinite(tile_max):
+                if tile_max > best_abs:
+                    best_abs = tile_max
+            else:
+                fin = np.isfinite(sub)
+                nan = np.isnan(sub)
+                n_bad += int(sub.size - np.count_nonzero(fin))
+                n_nan += int(np.count_nonzero(nan))
+                if np.any(fin):
+                    m_val = float(np.max(np.abs(sub[fin])))
+                    if m_val > best_abs:
+                        best_abs = m_val
+
+    if view.flags.c_contiguous:
+        flat = view.reshape(-1)
+        n_tot = int(flat.size)
+        for off in range(0, n_tot, tile_elems):
+            _scan_tile(flat[off:off + tile_elems])
+    else:
+        rows = view.reshape(-1, view.shape[-1])
+        r_step = max(1, tile_elems // max(1, int(rows.shape[1])))
+        for r0 in range(0, int(rows.shape[0]), r_step):
+            _scan_tile(rows[r0:r0 + r_step])
+    return n_bad, n_nan, best_abs
+
+
 def _host_spill_per_parent_finite_stats(values) -> np.ndarray:
     """Exact per-parent ``(3, n_parents)`` = ``[n_bad, n_nan, max_abs]`` on host (0 B GPU)."""
-    from common.collectives import all_gather_processes
+    from concurrent.futures import ThreadPoolExecutor
+    from common.collectives import _host_copy_workers, all_gather_processes
 
     nq = int(values.shape[0])
     n_bad_loc = np.zeros((nq,), dtype=np.float64)
     n_nan_loc = np.zeros((nq,), dtype=np.float64)
     max_abs_loc = np.zeros((nq,), dtype=np.float64)
+    n_workers = _host_copy_workers()
+
+    tasks: list[tuple[int, np.ndarray]] = []
+    total_bytes = 0
     for q in range(nq):
         slot = values.q_shards[q]
         if slot is None:
             continue
         for buf in slot.values():
-            if not buf.size:
+            arr = np.asarray(buf)
+            if not arr.size:
                 continue
-            if np.iscomplexobj(buf):
-                re, im = buf.real, buf.imag
-                fin = np.isfinite(re) & np.isfinite(im)
-                nan = np.isnan(re) | np.isnan(im)
+            total_bytes += int(arr.nbytes)
+            if n_workers > 1 and arr.nbytes >= (4 << 20):
+                if arr.ndim >= 2 and arr.shape[0] == 1 and arr.shape[1] > 1:
+                    n_rows = int(arr.shape[1])
+                    n_chunks = min(n_workers, n_rows)
+                    step = (n_rows + n_chunks - 1) // n_chunks
+                    for r0 in range(0, n_rows, step):
+                        tasks.append((q, arr[:, r0:min(n_rows, r0 + step)]))
+                elif arr.ndim >= 1 and arr.shape[0] > 1:
+                    n_rows = int(arr.shape[0])
+                    n_chunks = min(n_workers, n_rows)
+                    step = (n_rows + n_chunks - 1) // n_chunks
+                    for r0 in range(0, n_rows, step):
+                        tasks.append((q, arr[r0:min(n_rows, r0 + step)]))
+                else:
+                    tasks.append((q, arr))
             else:
-                fin = np.isfinite(buf)
-                nan = np.isnan(buf)
-            n_bad_loc[q] += float(np.count_nonzero(~fin))
-            n_nan_loc[q] += float(np.count_nonzero(nan))
-            if np.any(fin):
-                m_val = float(np.max(np.abs(buf[fin])))
-                if m_val > max_abs_loc[q]:
-                    max_abs_loc[q] = m_val
+                tasks.append((q, arr))
+
+    if len(tasks) > 1 and n_workers > 1 and total_bytes >= (4 << 20):
+        with ThreadPoolExecutor(max_workers=min(n_workers, len(tasks))) as pool:
+            results = list(pool.map(_finite_max_abs_slice, (v for _, v in tasks)))
+    else:
+        results = [_finite_max_abs_slice(v) for _, v in tasks]
+
+    for (q, _), (nb_i, nn_i, m_val) in zip(tasks, results):
+        n_bad_loc[q] += float(nb_i)
+        n_nan_loc[q] += float(nn_i)
+        if m_val > max_abs_loc[q]:
+            max_abs_loc[q] = m_val
+
     gathered = np.asarray(
         all_gather_processes(np.stack((n_bad_loc, n_nan_loc, max_abs_loc), axis=0)),
         dtype=np.float64,
@@ -4549,6 +4652,56 @@ def _should_return_v_host_spill(
     return False
 
 
+def _should_return_v_host_spill_restart(
+        cfg, meta, mesh_xy, sym, *, return_v_host_spill=None) -> bool:
+    """Decide whether restarted scalar ``V_q`` should stream directly into ``QHostSpill``."""
+    if return_v_host_spill is not None:
+        return bool(return_v_host_spill)
+    if bool(getattr(cfg, "bispinor", False)):
+        return False
+    from .gw_config import (
+        ComputeMode, QPSolver, coerce_compute_mode, uses_static_photon_response,
+    )
+    if uses_static_photon_response(cfg):
+        return False
+    nq = (
+        int(np.asarray(sym.q_irr_full_idx).shape[0])
+        if (sym is not None and getattr(sym, "q_irr_full_idx", None) is not None)
+        else int(getattr(meta, "nk_tot", 0) or np.prod(getattr(meta, "kgrid", (1, 1, 1))))
+    )
+    if nq <= 1:
+        return False
+    is_accel = any(getattr(d, "platform", "cpu") != "cpu" for d in mesh_xy.local_devices)
+    if not is_accel:
+        return False
+    mode = coerce_compute_mode(cfg.compute_mode)
+    qp_solver = getattr(cfg, "qp_solver", QPSolver.ONE_SHOT_DFT)
+    if qp_solver is QPSolver.SELF_CONSISTENT:
+        return False
+    if mode is ComputeMode.X_ONLY:
+        from common.gpu_utils import device_budget_bytes
+        from runtime.padding import padded_mu_extent
+        mu_p = int(padded_mu_extent(int(meta.n_rmu), mesh_xy))
+        ranks = max(1, int(mesh_xy.size))
+        qm_bytes = 16.0 * float(nq) * float(mu_p) * float(mu_p) / float(ranks)
+        budget = float(device_budget_bytes())
+        return bool(budget > 0.0 and qm_bytes > 0.75 * budget)
+    if mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX):
+        head_cfg = getattr(cfg, "head", None)
+        has_hc = bool(
+            (head_cfg is not None and str(getattr(head_cfg, "mc_average_placement", "off")) != "off")
+            or (head_cfg is not None and bool(getattr(head_cfg, "uses_bgw_metal_q0shift", False)))
+        )
+        if has_hc:
+            return False
+        from .screening import screening_host_staging_plan_for_run
+        plan = screening_host_staging_plan_for_run(
+            mode, cfg, meta, mesh_xy, wfns=None, sym=sym, tensors_filename=None,
+        )
+        return bool(plan.mode == "host_staged")
+    return False
+
+
 def _prepare_fresh_coulomb(
         basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym,
         wfn, zeta_path, *, write_v_file=True, return_host_spill: bool = False):
@@ -4749,12 +4902,13 @@ def _prepare_fresh_isdf(
 
 def _read_authenticated_restart(
         _to_run_order, band_slices, cfg, load_restart_state_from_h5, mesh_xy, meta, print0,
-        tensors_filename):
+        tensors_filename, *, return_v_host_spill: bool = False):
     """Produce the validated stored tensors and their charge zeta identity."""
     with timing.section("restart_load.read_h5"):
         rs = load_restart_state_from_h5(
             tensors_filename, mesh_xy, band_slices=band_slices,
-            n_rmu_logical=int(meta.n_rmu), retain_v_wedge=True)
+            n_rmu_logical=int(meta.n_rmu), retain_v_wedge=True,
+            return_v_host_spill=bool(return_v_host_spill))
     charge_zeta_identity_receipt = rs.charge_zeta_identity
     V_qmunu = rs.V_qmunu
     log.info("  Loaded restart tensors from H5.")
@@ -4765,6 +4919,7 @@ def _read_authenticated_restart(
     else:
         log.debug(describe_coulomb_policy_match(tensors_filename, cfg, meta))
     from common import sanity
+    from common.collectives import is_host_spill
     from symmetry_maps import QirrOperator
     if isinstance(V_qmunu, QirrOperator):
         stats, _, gamma, _vq0_trace, _ = _canonical_coulomb_stats(
@@ -4773,7 +4928,17 @@ def _read_authenticated_restart(
         sanity.report_finite_stats("restart V_q", stats, print_fn=print0)
     else:
         gamma, _vq0_trace = _gamma_row_and_trace(V_qmunu, 0)
-        sanity.check_finite("restart V_q", V_qmunu, print_fn=print0)
+        if is_host_spill(V_qmunu):
+            if sanity.sanity_enabled():
+                per_q = _host_spill_per_parent_finite_stats(V_qmunu)
+                n_bad = int(np.sum(np.rint(per_q[0]).astype(np.int64)))
+                n_nan = int(np.sum(np.rint(per_q[1]).astype(np.int64)))
+                max_abs = float(np.max(per_q[2])) if per_q.shape[1] else 0.0
+                size = int(np.prod(V_qmunu.shape))
+                sanity.report_finite_stats(
+                    "restart V_q", (n_bad, n_nan, max_abs, size), print_fn=print0)
+        else:
+            sanity.check_finite("restart V_q", V_qmunu, print_fn=print0)
     sanity.check_positive(
     	"restart V_q[q=0] trace",
         _vq0_trace, print_fn=print0)
@@ -5052,7 +5217,8 @@ def _restart_gamma_vectors(
 def _prepare_restart_isdf(
         WavefunctionBasisReceipt, _basis_band_interval, _to_run_order, band_slices, basis_T,
         centroid_indices, cfg, charge_basis_receipt, mesh_xy, meta, photon_g0_vectors,
-        print0, sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn):
+        print0, sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn,
+        *, return_v_host_spill: bool | None = None):
     """Produce authenticated restarted Coulomb and wavefunction state."""
     head_channel = None
     if str(getattr(cfg.head, 'mc_average_placement', 'off')) != 'off':
@@ -5074,12 +5240,14 @@ def _prepare_restart_isdf(
     	where="gw_jax restart"))
     _restart_wfn_provenance_complete = (
     	_restart_source_record is not None)
+    _v_host_spill = _should_return_v_host_spill_restart(
+        cfg, meta, mesh_xy, sym, return_v_host_spill=return_v_host_spill)
     with timing.section(
             "gw_jax.restart_load", announce=True,
             label="restart load (metadata, SlabIO tensors, wedge, reshard)") as _sec_rl:
         (rs, charge_zeta_identity_receipt, V_qmunu) = _read_authenticated_restart(
             _to_run_order, band_slices, cfg, load_restart_state_from_h5, mesh_xy, meta, print0,
-            tensors_filename)
+            tensors_filename, return_v_host_spill=_v_host_spill)
         (_stamped, charge_basis_receipt) = _restart_charge_basis(
             WavefunctionBasisReceipt, _basis_band_interval, _restart_wfn_provenance_complete,
             basis_wfn_fingerprint_binding, centroid_indices, charge_basis_receipt, meta, print0,
@@ -5241,7 +5409,8 @@ def prepare_isdf_and_wavefunctions(
 		    (V_qmunu, wfns, wfns_transverse, sigma_parent_carrier, green_parent_carrier, basis_T, head_channel, photon_g0_vectors, basis_wfn_fingerprint_binding, charge_basis_receipt, transverse_basis_receipt, charge_zeta_identity_receipt) = _prepare_restart_isdf(
 		        WavefunctionBasisReceipt, _basis_band_interval, _to_run_order, band_slices, basis_T,
 		        centroid_indices, cfg, charge_basis_receipt, mesh_xy, meta, photon_g0_vectors, print0,
-		        sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn)
+		        sym, tensors_filename, tmp_dir, transverse_basis_receipt, wfn,
+		        return_v_host_spill=return_v_host_spill)
 		if _restart_sessions:
 			_v_val_s = getattr(V_qmunu, "values", V_qmunu)
 			_restart_shapes["v_shape"] = tuple(

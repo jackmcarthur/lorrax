@@ -177,10 +177,10 @@ def _factored_gamma_head_fold(mesh, ordered=False, has_sym=True, v_indexed=False
         return ordered_psum(local, ("x", "y"))
 
     def _gather_y(y_loc):
-        return jax.lax.all_gather(y_loc, "x", axis=-1, tiled=True)
+        return jax.lax.all_gather(y_loc, "x", axis=y_loc.ndim - 1, tiled=True)
 
     def _gather_z(z_loc):
-        return jax.lax.all_gather(z_loc, "y", axis=-2, tiled=True)
+        return jax.lax.all_gather(z_loc, "y", axis=z_loc.ndim - 2, tiled=True)
 
     def _fold_body(z_nodes, y_x, z_y, v_gamma, b, poles, counts, perms, anti, volume):
         bare = shard_map(

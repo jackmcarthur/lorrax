@@ -1,7 +1,6 @@
-"""AST lint gate (Wave 27C R4): every module-level device-array cache must export a
-``clear_*`` hook registered in ``runtime.release_stage_caches()``.
+"""AST lint gate (Wave 27C R4 + Wave 27F): global device-array cache hygiene & lifecycle seals.
 
-Guards against permanent GPU HBM leaks from unbounded module-level device caches:
+Guards against permanent GPU HBM leaks and stale-``id()`` cache corruption:
 1. Every module-level ``jax.Array`` / ``DeviceLoadTables`` / ``device_load_tables`` /
    ``_NODE_TABLES`` / ``_GINDEX_DEV_CACHE`` / ``_W_LOADS`` / ``_W_TABLES`` /
    ``_CLASS_TABLES`` / ``_device_load_cache`` global dict must have an exported
@@ -9,6 +8,12 @@ Guards against permanent GPU HBM leaks from unbounded module-level device caches
 2. Every such ``(module_name, clear_fn_name)`` must be registered in
    ``src/runtime/__init__.py::_STAGE_CACHE_HOOK_SPECS`` and invoked by
    ``runtime.release_stage_caches()``.
+3. ``src/gw/gw_jax.py`` must actively call ``release_stage_caches()`` (preventing
+   dead-hook regressions where hooks are registered but never invoked between stages).
+4. Module-level caches in ``src/gw/`` and ``src/isdf/`` must NOT use raw ``id(...)``
+   inside dict-key tuples (sealing ``_CHI_PRECOMPILED_SUBTILE_ROOM``-style stale
+   ``id()`` reuse bugs; only documented pre-existing strong-ref caches carry a
+   monotonic ratchet in :data:`_LEGACY_RAW_ID_CACHE_KEY_RATCHET`).
 
 Pure stdlib AST — no JAX, no numpy, no ``src`` imports. Runs standalone on login
 nodes (``python3 tools/lint/test_no_device_array_global_caches.py``) and under ``pytest``.
@@ -34,6 +39,29 @@ _KNOWN_STAGE_CACHE_VARS = frozenset({
 #: Tiny compile-time constant tables (e.g. 4x4 Dirac gamma matrices, < 2 KiB total).
 _TINY_CONSTANT_ALLOWLIST = frozenset({
     ("src/common/gamma_matrices.py", "_DEVICE_CACHE"),
+})
+
+#: Monotonic upper-bound ratchet ONLY for documented legacy strong-ref module-level
+#: caches in ``src/gw/`` and ``src/isdf/`` whose compiled closures or stored values
+#: retain the referenced object (``mesh``, ``plan``, ``basis``).  Every other file
+#: and every cache in :data:`_ZERO_TOLERANCE_ID_CACHES` is held strictly at ZERO.
+#: Counts may only shrink toward 0.
+_LEGACY_RAW_ID_CACHE_KEY_RATCHET: dict[str, int] = {
+    "src/gw/mpa/sector_sigma.py": 1,  # _SECTOR_NODES (strong-ref value tuple)
+    "src/gw/ppm_tau_kernel.py": 1,    # _sigma_kij_kernel_cache (id(mesh_xy))
+    "src/gw/qsgw_head.py": 20,        # _KERNEL_CACHE (id(mesh) in jit closures)
+    "src/gw/qsgw_utils.py": 3,        # _ADD_BAND_DIAG* / _QSGW_BUILD_KERNEL_CACHE
+    "src/gw/response_bank.py": 1,     # _STREAM_KERNELS (id(parent) in jit closure)
+    "src/gw/sc_iteration.py": 4,      # _DIAG_HAMILTONIAN / _KSHARD_EIGH / _SIGMA_OMEGA / _EXACT_DIAG
+    "src/gw/v_q_g_flat.py": 3,        # _Q_TILE / _Q0_ONE_LEG / _HEAD_UNFOLD_CACHE
+    "src/gw/w_isdf.py": 5,            # _chi_minimax / _CHI_SUBTILE_2D / _PARENT_UNFOLD_OPERANDS
+    "src/gw/wavefunction_bundle.py": 1,  # _FACE_ROTATE_CACHE (id(mesh))
+    "src/isdf/zeta_mubatch.py": 4,    # _BEST_ORBIT_BATCHES_CACHE / _kernel_cache
+}
+
+#: Caches explicitly sealed against raw ``id(...)`` keys even inside ratcheted files.
+_ZERO_TOLERANCE_ID_CACHES = frozenset({
+    "_CHI_PRECOMPILED_SUBTILE_ROOM",
 })
 
 
@@ -240,6 +268,220 @@ def test_every_device_array_global_cache_has_registered_clear_hook():
     )
 
 
+# ---------------------------------------------------------------------------
+# Wave 27F: Verify src/gw/gw_jax.py calls runtime.release_stage_caches()
+# ---------------------------------------------------------------------------
+
+def scan_gw_jax_release_stage_caches_calls(source: str, relpath: str) -> list[int]:
+    """Return sorted line numbers of runtime calls to ``release_stage_caches()`` inside functions."""
+    tree = ast.parse(source, filename=relpath)
+    call_lines: list[int] = []
+
+    class _Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.in_fn = 0
+
+        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            self.in_fn += 1
+            self.generic_visit(node)
+            self.in_fn -= 1
+
+        visit_FunctionDef = _visit_fn
+        visit_AsyncFunctionDef = _visit_fn
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if self.in_fn > 0:
+                fn = node.func
+                if (isinstance(fn, ast.Name) and fn.id == "release_stage_caches") or (
+                    isinstance(fn, ast.Attribute) and fn.attr == "release_stage_caches"
+                ):
+                    call_lines.append(node.lineno)
+            self.generic_visit(node)
+
+    _Visitor().visit(tree)
+    call_lines.sort()
+    return call_lines
+
+
+def test_gw_jax_calls_release_stage_caches():
+    """Wave 27F: ``src/gw/gw_jax.py`` must invoke ``release_stage_caches()`` (no dead hooks)."""
+    rel = "src/gw/gw_jax.py"
+    path = ROOT / rel
+    assert path.is_file(), f"missing expected GW driver: {rel}"
+
+    call_lines = scan_gw_jax_release_stage_caches_calls(path.read_text(encoding="utf-8"), rel)
+    assert len(call_lines) >= 1, (
+        f"GATE cache-release-wired: {rel} contains 0 runtime calls to release_stage_caches(); "
+        "want >= 1 stage-boundary call to runtime.release_stage_caches() inside gw_jax.py; "
+        "why registered stage cache clear_* hooks leak GPU HBM permanently if gw_jax never calls them; "
+        "fix invoke runtime.release_stage_caches() at stage boundaries in src/gw/gw_jax.py."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wave 27F: Forbid raw id(...) inside dict-key tuples of module-level caches
+# ---------------------------------------------------------------------------
+
+def _is_module_cache_dict_expr(val: ast.expr | None) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, ast.Dict):
+        return True
+    if isinstance(val, ast.Call):
+        fn_u = ast.unparse(val.func)
+        if fn_u in (
+            "dict",
+            "OrderedDict",
+            "collections.OrderedDict",
+            "defaultdict",
+            "collections.defaultdict",
+        ):
+            return True
+    return False
+
+
+def _is_imported_cache_symbol(name: str) -> bool:
+    return name.startswith("_") and name.isupper() and any(
+        tok in name
+        for tok in ("CACHE", "KERNEL", "PROGRAM", "TABLE", "LOAD", "NODE", "PLAN", "ROOM", "OPERAND")
+    )
+
+
+def _expr_has_raw_id(expr: ast.AST, id_vars: set[str]) -> bool:
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "id":
+        return True
+    if isinstance(expr, ast.Name) and expr.id in id_vars:
+        return True
+    for child in ast.iter_child_nodes(expr):
+        if _expr_has_raw_id(child, id_vars):
+            return True
+    return False
+
+
+def scan_raw_id_module_cache_keys(
+    source: str,
+    relpath: str,
+) -> list[tuple[int, str, str, str]]:
+    """Return ``[(lineno, cache_name, fn_name, snippet)]`` for raw ``id(...)`` dict-key tuples."""
+    tree = ast.parse(source, filename=relpath)
+    lines = source.splitlines()
+
+    mod_caches: set[str] = set()
+    id_key_helpers: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if _is_module_cache_dict_expr(stmt.value):
+                mod_caches.add(stmt.target.id)
+        elif isinstance(stmt, ast.Assign) and _is_module_cache_dict_expr(stmt.value):
+            for t in stmt.targets:
+                if isinstance(t, ast.Name):
+                    mod_caches.add(t.id)
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                nm = alias.asname or alias.name
+                if _is_imported_cache_symbol(nm):
+                    mod_caches.add(nm)
+        elif isinstance(stmt, ast.FunctionDef):
+            for sub in ast.walk(stmt):
+                if (
+                    isinstance(sub, ast.Return)
+                    and isinstance(sub.value, ast.Tuple)
+                    and _expr_has_raw_id(sub.value, set())
+                ):
+                    id_key_helpers.add(stmt.name)
+
+    if not mod_caches:
+        return []
+
+    def _is_id_tuple_key(expr: ast.expr, tuple_vars: set[str], id_vars: set[str]) -> bool:
+        if isinstance(expr, ast.Tuple):
+            return _expr_has_raw_id(expr, id_vars)
+        if isinstance(expr, ast.Name) and expr.id in tuple_vars:
+            return True
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id in id_key_helpers:
+            return True
+        return False
+
+    hits: list[tuple[int, str, str, str]] = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        id_vars: set[str] = set()
+        tuple_vars: set[str] = set()
+        for _ in range(3):
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Assign):
+                    targets = [t.id for t in n.targets if isinstance(t, ast.Name)]
+                    if not targets:
+                        continue
+                    if isinstance(n.value, ast.Tuple) and _expr_has_raw_id(n.value, id_vars):
+                        tuple_vars.update(targets)
+                    elif (
+                        isinstance(n.value, ast.Call)
+                        and isinstance(n.value.func, ast.Name)
+                        and n.value.func.id in id_key_helpers
+                    ):
+                        tuple_vars.update(targets)
+                    elif _expr_has_raw_id(n.value, id_vars):
+                        id_vars.update(targets)
+
+        seen_in_fn: set[str] = set()
+        for n in ast.walk(fn):
+            cache_name: str | None = None
+            key_expr: ast.expr | None = None
+            if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id in mod_caches:
+                cache_name, key_expr = n.value.id, n.slice
+            elif (
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute)
+                and isinstance(n.func.value, ast.Name)
+                and n.func.value.id in mod_caches
+                and n.func.attr in ("get", "pop", "setdefault")
+                and n.args
+            ):
+                cache_name, key_expr = n.func.value.id, n.args[0]
+            if cache_name is not None and key_expr is not None and _is_id_tuple_key(key_expr, tuple_vars, id_vars):
+                if cache_name not in seen_in_fn:
+                    seen_in_fn.add(cache_name)
+                    hits.append((n.lineno, cache_name, fn.name, lines[n.lineno - 1].strip()))
+
+    hits.sort(key=lambda item: item[0])
+    return hits
+
+
+def test_no_raw_id_in_module_cache_key_tuples():
+    """Wave 27F: forbid new raw ``id(...)`` dict-key tuples on module-level caches in ``src/gw/`` & ``src/isdf/``."""
+    files = [
+        p for p in _repo_sources(ROOT)
+        if p.relative_to(ROOT).as_posix().startswith(("src/gw/", "src/isdf/"))
+    ]
+    assert len(files) > 30, f"scanned only {len(files)} gw/isdf files: is ROOT right ({ROOT})?"
+
+    violations: list[str] = []
+    for path in files:
+        text = path.read_text(encoding="utf-8")
+        if "id(" not in text:
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        hits = scan_raw_id_module_cache_keys(text, rel)
+        zero_tol = [h for h in hits if h[1] in _ZERO_TOLERANCE_ID_CACHES]
+        if zero_tol:
+            detail = "; ".join(f"L{ln} {c} ({fn}): {s}" for ln, c, fn, s in zero_tol)
+            violations.append(f"{rel} (zero-tolerance sealed cache): {detail}")
+        budget = _LEGACY_RAW_ID_CACHE_KEY_RATCHET.get(rel, 0)
+        if len(hits) > budget:
+            detail = "; ".join(f"L{ln} {c} ({fn}): {s}" for ln, c, fn, s in hits)
+            violations.append(f"{rel} ({len(hits)} site(s), budget {budget}): {detail}")
+
+    assert not violations, (
+        "GATE cache-no-raw-id-key: got raw id(...) in module-level cache dict-key tuple(s) ["
+        + " | ".join(violations) + "]; "
+        "want weakref.ref(obj) + weakref.finalize eviction or value keys (_mesh_key, shape/digest); "
+        "why Python reuses memory addresses after GC so raw id(...) keys silently return stale cache entries; "
+        "fix key by weakref.ref(obj) with weakref.finalize(..., cache.pop, key, None) or immutable value keys."
+    )
+
+
 # ===========================================================================
 # Negative & positive control self-tests (prove every rule actually fires)
 # ===========================================================================
@@ -265,6 +507,47 @@ def test_control_device_array_global_cache_scanner():
     caches_ok, hooks_ok = scan_device_array_global_caches(good, "src/gw/mpa/sector_sigma.py")
     assert [name for _, name in caches_ok] == ["_W_TABLES"], caches_ok
     assert hooks_ok == {"clear_sector_w_tables": {"_W_TABLES"}}, hooks_ok
+
+
+def test_control_gw_jax_release_stage_caches():
+    dead = (
+        "from runtime import release_stage_caches\n"
+        "def run_gw():\n"
+        "    return 42\n"
+    )
+    assert scan_gw_jax_release_stage_caches_calls(dead, "src/gw/gw_jax.py") == []
+
+    live = (
+        "import runtime\n"
+        "from runtime import release_stage_caches\n"
+        "def run_gw():\n"
+        "    release_stage_caches()\n"
+        "    runtime.release_stage_caches()\n"
+    )
+    assert scan_gw_jax_release_stage_caches_calls(live, "src/gw/gw_jax.py") == [4, 5]
+
+
+def test_control_raw_id_module_cache_keys():
+    sample = (
+        "import weakref\n"
+        "_CHI_PRECOMPILED_SUBTILE_ROOM: dict = {}\n"
+        "_SAFE_CACHE: dict = {}\n"
+        "def bad_use(plan, n):\n"
+        "    pre_key = (n, id(plan))\n"
+        "    _CHI_PRECOMPILED_SUBTILE_ROOM[pre_key] = 1\n"
+        "    return _CHI_PRECOMPILED_SUBTILE_ROOM.get((n, id(plan)))\n"
+        "def good_use(plan, n):\n"
+        "    ref = weakref.ref(plan)\n"
+        "    key = (n, ref)\n"
+        "    _SAFE_CACHE[key] = 1\n"
+        "    local_seen = set()\n"
+        "    local_seen.add((id(plan), n))\n"
+        "    return _SAFE_CACHE.get(key)\n"
+    )
+    hits = scan_raw_id_module_cache_keys(sample, "src/gw/w_isdf.py")
+    assert [(ln, c, fn) for ln, c, fn, _ in hits] == [
+        (6, "_CHI_PRECOMPILED_SUBTILE_ROOM", "bad_use"),
+    ], hits
 
 
 def _main() -> int:

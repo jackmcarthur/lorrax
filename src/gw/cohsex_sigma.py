@@ -959,9 +959,20 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 node = static_subtile_nodes[key] = _node
             return node
 
+        def _emit_static_layout_receipt(label: str | None, detail: str, *, cache=None) -> None:
+            if not label:
+                return
+            if cache is not None:
+                if cache.get("_layout_logged"):
+                    return
+                cache["_layout_logged"] = True
+            from .production_report import log_stage_row
+            log_stage_row("layout", f"{label}: {detail}")
+
         def _parent_sigma_host_batch(wfns, entries, interaction, g_load, *,
                                      sum_layout=None, nb_sum=None,
-                                     _force_subtile_2d: tuple[int, int] | None = None):
+                                     _force_subtile_2d: tuple[int, int] | None = None,
+                                     receipt_label: str | None = "COHSEX"):
             """Evaluate one or more static weight sets against a host-staged interaction.
 
             Streams ``(μ_b, ν_c)`` 2D sub-tiles (``"axis"`` or 1D row-slab ``"face"``) or
@@ -998,6 +1009,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         has_col_spec=has_col,
                     )
                     if plan_2d.is_2d_axis:
+                        _emit_static_layout_receipt(
+                            receipt_label,
+                            f"axis ({plan_2d.n_row_slabs}x{plan_2d.n_col_slabs} sub-tiles, "
+                            f"S={plan_2d.S_rows}x{plan_2d.S_cols}, host-spill)",
+                        )
                         _ns = int(_face_shape[3])
                         _carrier = wfns.green_parent
                         _proj_nb = int(nb_full if window is None else window.carrier)
@@ -1079,22 +1095,26 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                                 totals[ei] = part if totals[ei] is None else (totals[ei] + part)
                                             jax.block_until_ready(totals)
                                         finally:
-                                            for _arr in (w_bc, psi_left_b, proj_left_b):
+                                            for _arr in (w_bc, psi_left_b, proj_left_b, slab_win_dev):
                                                 if isinstance(_arr, jax.Array) and not _arr.is_deleted():
                                                     _arr.delete()
                                             del w_bc, psi_left_b, proj_left_b, slab_win_dev
                                 finally:
-                                    for _arr in (psi_right_c, proj_right_c):
+                                    for _arr in (psi_right_c, proj_right_c, col_spec_dev):
                                         if isinstance(_arr, jax.Array) and not _arr.is_deleted():
                                             _arr.delete()
                                     del psi_right_c, proj_right_c, col_spec_dev
-                                gc.collect()
                         finally:
                             for _src_arr in (proj_xr_src, proj_yn_src):
                                 if isinstance(_src_arr, jax.Array) and not _src_arr.is_deleted():
                                     _src_arr.delete()
+                            gc.collect()
                     else:
                         # 1D row-slab "face" fallback: borrow canonical faces, stream S_rows strips of W.
+                        _emit_static_layout_receipt(
+                            receipt_label,
+                            f"face ({plan_2d.n_row_slabs} row-slabs, host-spill)",
+                        )
                         proj_l, proj_r = _windowed_eager(proj_nmu, proj_mun)
                         from .subtile_stream import green_operand_program
                         proj_l_ax, proj_r_ax = green_operand_program(mesh_xy, "face")(
@@ -1116,8 +1136,9 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                         totals[ei] = part if totals[ei] is None else (totals[ei] + part)
                                     jax.block_until_ready(totals)
                                 finally:
-                                    if isinstance(w_b, jax.Array) and not w_b.is_deleted():
-                                        w_b.delete()
+                                    for _arr in (w_b, slab_win_dev):
+                                        if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                            _arr.delete()
                                     del w_b, slab_win_dev
                         finally:
                             for _arr in (proj_l_ax, proj_r_ax):
@@ -1161,9 +1182,12 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                         ).compile()
                         return compiled_1q, [compiled_1q], int(sigma_pass_price(kern)["scratch"])
 
-                    _, prepared_1q, compiled_1q = prepare_green_operands(
+                    chosen_1q_lay, prepared_1q, compiled_1q = prepare_green_operands(
                         faces, mesh_xy, _build_1q, label="Sigma_1q",
                         _force_layout=chosen_lay,
+                    )
+                    _emit_static_layout_receipt(
+                        receipt_label, f"{chosen_1q_lay} (1-q host-spill)",
                     )
                     try:
                         for q_idx in q_list:
@@ -1178,8 +1202,9 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                                     totals[ei] = part if totals[ei] is None else (totals[ei] + part)
                                 jax.block_until_ready(totals)
                             finally:
-                                if isinstance(w_1q, jax.Array) and not w_1q.is_deleted():
-                                    w_1q.delete()
+                                for _arr in (w_1q, row_1q, lsrc_1q):
+                                    if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                                        _arr.delete()
                                 del w_1q, w_load_iq, row_1q, lsrc_1q
                     finally:
                         for _arr in prepared_1q:
@@ -1210,7 +1235,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
 
         def _parent_sigma(wfns, weights, interaction, prefactor, g_load, *,
                           finalize_nb=None, head_diag=None, green_cache=None,
-                          sum_layout=None, nb_sum=None, _force_subtile_2d=None):
+                          sum_layout=None, nb_sum=None, _force_subtile_2d=None,
+                          receipt_label: str | None = None):
             """One admitted static node, sharing the dynamic sum-band layout chooser."""
             from .wavefunction_bundle import parent_sigma_operands
             from .ppm_tau_kernel import sigma_pass_price
@@ -1229,6 +1255,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 diag_dev = _prepare_diag_head(head_diag, nk_tot=_nk_full, mesh_xy=mesh_xy)
 
             if _is_host_interaction(interaction):
+                _lbl = receipt_label if receipt_label is not None else "COHSEX"
                 return _parent_sigma_host_batch(
                     wfns,
                     [(weights, float(prefactor), nb_fin, diag_dev)],
@@ -1237,6 +1264,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                     sum_layout=sum_layout,
                     nb_sum=eff_nb,
                     _force_subtile_2d=_force_subtile_2d,
+                    receipt_label=_lbl,
                 )[0]
 
             def build(chosen_sum_layout, prepared):
@@ -1311,6 +1339,11 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
                 chosen_layout, prepared, compiled = prepare_green_operands(
                     faces, mesh_xy, build, label="Sigma", _force_layout=sum_layout)
+                _emit_static_layout_receipt(
+                    receipt_label if receipt_label is not None else "COHSEX",
+                    f"{chosen_layout} (resident)",
+                    cache=green_cache,
+                )
                 if green_cache is not None:
                     green_cache["layout"] = chosen_layout
                     green_cache["prepared"] = prepared
@@ -1354,7 +1387,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             return device_put_process_local_cached(mask, _rep_sh)
 
         def warmed_sx(wfns, Gij, W_q, *, finalize_nb=None, head_diag=None,
-                      green_cache=None, sum_layout=None, _force_subtile_2d=None):
+                      green_cache=None, sum_layout=None, _force_subtile_2d=None,
+                      receipt_label: str | None = "Sigma_x"):
             W, g_load = _with_tables(interaction_operator(W_q))
             parent_w = _occupied_weights_host(wfns, Gij)
             nb_sum = None
@@ -1367,22 +1401,25 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             return _parent_sigma(wfns, weights, W, 1.0, g_load,
                                  finalize_nb=finalize_nb, head_diag=head_diag,
                                  green_cache=green_cache, sum_layout=sum_layout,
-                                 nb_sum=nb_sum, _force_subtile_2d=_force_subtile_2d)
+                                 nb_sum=nb_sum, _force_subtile_2d=_force_subtile_2d,
+                                 receipt_label=receipt_label)
 
         def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, finalize_nb=None, head_diag=None,
                        green_cache=None, consume_w: bool = False, sum_layout=None,
-                       _force_subtile_2d=None):
+                       _force_subtile_2d=None, receipt_label: str | None = "COHSEX"):
             W, g_load = _with_tables(interaction_operator(W_q))
             return _parent_sigma(wfns, coh_weights(wfns, ri_bands=ri_bands),
                                  _hole_interaction(W, V_q, consume_w=consume_w, mesh_xy=mesh_xy),
                                  -0.5, g_load,
                                  finalize_nb=finalize_nb, head_diag=head_diag,
                                  green_cache=green_cache, sum_layout=sum_layout,
-                                 _force_subtile_2d=_force_subtile_2d)
+                                 _force_subtile_2d=_force_subtile_2d,
+                                 receipt_label=receipt_label)
 
         def warmed_static_host_batch(wfns, Gij, W_q, *, include_sx: bool = True,
                                      coh_brackets=None, sum_layout=None,
-                                     _force_subtile_2d=None):
+                                     _force_subtile_2d=None,
+                                     receipt_label: str | None = "COHSEX"):
             """Single-sweep host-streamed evaluation of SX and/or COH brackets on ``W_q``."""
             W, g_load = _with_tables(interaction_operator(W_q))
             empty_diag = device_put_process_local_cached(np.empty((0, 0), np.complex128), _rep_sh)
@@ -1398,6 +1435,7 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 wfns, entries, W, g_load,
                 sum_layout=sum_layout, nb_sum=nb_full,
                 _force_subtile_2d=_force_subtile_2d,
+                receipt_label=receipt_label,
             )
 
         warmed_sx._supports_fused_finalize = True
@@ -1491,15 +1529,24 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             )
         return total
 
-    def warmed_sx(wfns, Gij, W_q, *, green_cache=None, sum_layout=None, _force_subtile_2d=None):
+    def warmed_sx(wfns, Gij, W_q, *, green_cache=None, sum_layout=None,
+                  _force_subtile_2d=None, receipt_label: str | None = "Sigma_x"):
         del green_cache, sum_layout, _force_subtile_2d
-        if _is_host_interaction(W_q):
+        is_host = _is_host_interaction(W_q)
+        if receipt_label:
+            from .production_report import log_stage_row
+            log_stage_row(
+                "layout",
+                f"{receipt_label}: {layout} ({'1-q host-spill' if is_host else 'resident'})",
+            )
+        if is_host:
             op = interaction_operator(W_q)
             return _fullk_1q_eval(op, lambda op_1q: sigma_sx(wfns, Gij, op_1q))
         return sigma_sx(wfns, Gij, _convolve.warmed(W_q))
 
     def warmed_coh(wfns, W_q, V_q, *, ri_bands=None, green_cache=None,
-                   consume_w: bool = False, sum_layout=None, _force_subtile_2d=None):
+                   consume_w: bool = False, sum_layout=None, _force_subtile_2d=None,
+                   receipt_label: str | None = "COHSEX"):
         del green_cache, consume_w, sum_layout, _force_subtile_2d
         s = wfns.slices
         bands = (s.sigma_sum if ri_bands is None
@@ -1509,7 +1556,14 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
         hi_i = max(lo_i, min(nb_e, nb_e if bands.stop is None else int(bands.stop)))
         lo = device_put_process_local_cached(np.int32(lo_i), _rep_sh)
         hi = device_put_process_local_cached(np.int32(hi_i), _rep_sh)
-        if _is_host_interaction(W_q) or _is_host_interaction(V_q):
+        is_host = _is_host_interaction(W_q) or _is_host_interaction(V_q)
+        if receipt_label:
+            from .production_report import log_stage_row
+            log_stage_row(
+                "layout",
+                f"{receipt_label}: {layout} ({'1-q host-spill' if is_host else 'resident'})",
+            )
+        if is_host:
             op = _hole_interaction(interaction_operator(W_q), V_q, mesh_xy=mesh_xy)
             return _fullk_1q_eval(op, lambda op_1q: sigma_coh(wfns, op_1q, None, lo, hi))
         return sigma_coh(wfns, _convolve.warmed(W_q), V_q, lo, hi)
@@ -1774,12 +1828,14 @@ def compute_cohsex_sigma(
             coh_diag = (None if (static_head_terms is None or not do_screened)
                         else static_head_terms.sigma_coh_diag)
             sig_sx = sigma_sx_k(wfns, occ, W_q, finalize_nb=nb_sigma, head_diag=sx_diag,
-                                green_cache=green_cache, _force_subtile_2d=_force_subtile_2d)
+                                green_cache=green_cache, _force_subtile_2d=_force_subtile_2d,
+                                receipt_label="COHSEX")
             sig_coh = sigma_coh_k(wfns, W_q, V_q, finalize_nb=nb_sigma, head_diag=coh_diag,
-                                  green_cache=green_cache, _force_subtile_2d=_force_subtile_2d)
+                                  green_cache=green_cache, _force_subtile_2d=_force_subtile_2d,
+                                  receipt_label="")
         else:
-            sig_sx  = sigma_sx_k(wfns, occ, W_q)
-            sig_coh = sigma_coh_k(wfns, W_q, V_q)
+            sig_sx  = sigma_sx_k(wfns, occ, W_q, receipt_label="COHSEX")
+            sig_coh = sigma_coh_k(wfns, W_q, V_q, receipt_label="")
             sig_sx  = _finalize_band_sigma(sig_sx, nb_sigma, mesh_xy)
             sig_coh = _finalize_band_sigma(sig_coh, nb_sigma, mesh_xy)
             sig_sx, sig_coh = _add_static_head(
@@ -1795,9 +1851,10 @@ def compute_cohsex_sigma(
             if fused:
                 x_diag = None if static_head_terms is None else static_head_terms.sigma_x_diag
                 sig_x = sigma_sx_k(wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag,
-                                   green_cache=green_cache, _force_subtile_2d=_force_subtile_2d)
+                                   green_cache=green_cache, _force_subtile_2d=_force_subtile_2d,
+                                   receipt_label="")
             else:
-                sig_x = sigma_sx_k(wfns, occ, V_q)
+                sig_x = sigma_sx_k(wfns, occ, V_q, receipt_label="")
                 sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
                 if static_head_terms is not None:
                     sig_x = _add_diag_head(
@@ -1864,11 +1921,11 @@ def compute_sigma_x(
         x_diag = None if static_head_terms is None else static_head_terms.sigma_x_diag
         sig_x = sigma_sx_k(
             wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag,
-            _force_subtile_2d=_force_subtile_2d,
+            _force_subtile_2d=_force_subtile_2d, receipt_label="Sigma_x",
         )
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
     else:
-        sig_x = sigma_sx_k(wfns, occ, V_q)
+        sig_x = sigma_sx_k(wfns, occ, V_q, receipt_label="Sigma_x")
         sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)
         stage_wait(sig_x)   # a timing-only wait (LORRAX_STAGE_SYNC)
 

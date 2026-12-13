@@ -138,19 +138,29 @@ def _screening_host_bytes(
     trs_allowed: bool,
     disk_backed_v: bool,
     disk_backed_w0: bool,
+    m_bytes: float = 0.0,
+    release_v: bool = True,
+    release_w0: bool = True,
 ) -> float:
-    """Per-rank live host-RAM peak (bytes) for host-staged screening."""
+    """Per-rank live host-RAM peak (bytes) for host-staged screening.
+
+    Includes:
+    - Static / probe-start live set ``(v_live + w0_live + 1) * QM``
+    - Probe-end live set ``(v_kept + w0_kept + out_coef) * QM`` where non-releasable
+      ``V_host`` (``release_v=False``, e.g. QSGW) or ``W0_host`` (``release_w0=False``)
+      remains resident alongside ``Omega + B + valid`` (``+ a_odd`` when ``not trs_allowed``)
+    - Retained ``q = Gamma`` rows ``W0_gamma + W_probe_gamma = +2 * M`` when ``is_ppm``.
+    """
+    v_live = 0.0 if disk_backed_v else 1.0
     if is_ppm:
-        v_live = 0.0 if disk_backed_v else 1.0
-        if disk_backed_w0:
-            # Direct 1-q GPU -> SlabIO streaming holds 0 * QM for W0_host during
-            # static Dyson: static peak is V_host + chi0_host = (v_live + 1)*QM
-            # (chi0_host shrinks monotonically per q), probe peak is out_peak*QM.
-            out_peak = 1.5625 if trs_allowed else 2.5625
-            return max((v_live + 1.0) * qm_bytes, out_peak * qm_bytes)
-        out_peak = 2.0 if trs_allowed else 2.5625
-        return (v_live + out_peak) * qm_bytes
-    return (1.0 if disk_backed_v else 2.0) * qm_bytes
+        w0_live = 0.0 if disk_backed_w0 else 1.0
+        v_kept = 0.0 if (disk_backed_v or release_v) else 1.0
+        w0_kept = 0.0 if (disk_backed_w0 or release_w0) else 1.0
+        out_coef = 1.5625 if trs_allowed else 2.5625
+        start_peak = (v_live + w0_live + 1.0) * qm_bytes
+        end_peak = (v_kept + w0_kept + out_coef) * qm_bytes
+        return max(start_peak, end_peak) + 2.0 * float(m_bytes)
+    return (v_live + 1.0) * qm_bytes
 
 
 def screening_host_staging_plan(
@@ -165,6 +175,8 @@ def screening_host_staging_plan(
     trs_allowed: bool = True,
     persist_w0: bool = True,
     persist_v: bool = True,
+    release_v: bool = True,
+    release_w0: bool | None = None,
     contexts_bytes: float = 0.0,
     lu_ws_res_bytes: float = 0.0,
     lu_ws_t2_bytes: float | None = None,
@@ -262,8 +274,18 @@ def screening_host_staging_plan(
         return _resident("fits_device_budget")
 
     dyson_tier = 2
-    ppm_host_need = (
-        (3.0 if trs_allowed else 3.5625) * QM if is_ppm else 2.0 * QM
+    release_v_eff = bool(release_v)
+    release_w0_eff = (not persist_w0) if release_w0 is None else bool(release_w0)
+    gamma_bytes = (2.0 * M) if is_ppm else 0.0
+    ppm_host_need = _screening_host_bytes(
+        QM,
+        is_ppm=is_ppm,
+        trs_allowed=trs_allowed,
+        disk_backed_v=False,
+        disk_backed_w0=False,
+        m_bytes=M,
+        release_v=release_v_eff,
+        release_w0=release_w0_eff,
     )
     disk_backed_w0 = bool(
         persist_w0
@@ -273,9 +295,10 @@ def screening_host_staging_plan(
     )
     disk_backed_v = bool(
         persist_v
+        and release_v_eff
         and is_accelerator
         and host_budget_bytes is not None
-        and (2.0 * QM > float(host_budget_bytes))
+        and (2.0 * QM + gamma_bytes > float(host_budget_bytes))
     )
     staged_dyson = dyson_t2
     staged_persist = (
@@ -291,6 +314,9 @@ def screening_host_staging_plan(
         trs_allowed=trs_allowed,
         disk_backed_v=disk_backed_v,
         disk_backed_w0=disk_backed_w0,
+        m_bytes=M,
+        release_v=release_v_eff,
+        release_w0=release_w0_eff,
     )
     reason = (
         f"forced_host_staged(T{dyson_tier})"
@@ -342,6 +368,8 @@ def screening_host_staging_plan_for_run(
     head_channel=None,
     tensors_filename: str | None = None,
     budget_bytes: float | None = None,
+    release_v: bool | None = None,
+    release_w0: bool | None = None,
     _force_host_staged: bool | None = None,
 ) -> ScreeningHostStagingPlan:
     """Resolve :class:`ScreeningHostStagingPlan` for a live GW run (one-shot or SC)."""
@@ -429,6 +457,13 @@ def screening_host_staging_plan_for_run(
     except Exception:
         host_budget = None
 
+    _qp_s = str(
+        getattr(getattr(config, "qp_solver", None), "value", getattr(config, "qp_solver", ""))
+    ).strip().lower()
+    _obs = observing_window_source()
+    release_v_eff = ((not _obs) and (_qp_s != "self_consistent")) if release_v is None else bool(release_v)
+    release_w0_eff = (not persist_w0) if release_w0 is None else bool(release_w0)
+
     return screening_host_staging_plan(
         n_mu=n_mu,
         n_q=n_q,
@@ -440,12 +475,14 @@ def screening_host_staging_plan_for_run(
         trs_allowed=trs_allowed,
         persist_w0=persist_w0,
         persist_v=persist_v,
+        release_v=release_v_eff,
+        release_w0=release_w0_eff,
         contexts_bytes=ctx_bytes,
         lu_ws_res_bytes=_safe_lu_ws(0),
         lu_ws_t2_bytes=_safe_lu_ws(2),
         qc_res=qc_res,
         host_budget_bytes=host_budget,
-        observing=observing_window_source(),
+        observing=_obs,
         diagrams=diagrams,
         source=source,
         static_photon=static_photon,
@@ -975,9 +1012,11 @@ def compute_screening(
     # nest with lr_channels.begin/finish progress cards on n_q > 1 decks.
     from .production_report import log_stage_row
     _res_nq = int(V_q.shape[0]) if hasattr(V_q, "shape") else int(getattr(meta, "nk_tot", 1))
+    _cfg_backend = getattr(config, "backend", None)
     _res_dyson = _dyson_la_route_label(
-        getattr(config.backend, "w_dyson_solver", "auto"),
-        meta, _res_nq, mesh_xy, host_staged_tier=0)
+        getattr(_cfg_backend, "w_dyson_solver", "auto"),
+        meta, _res_nq, mesh_xy, host_staged_tier=0,
+        batched_route=getattr(_cfg_backend, "distrib_la_batched_route", None))
     log_stage_row("screening route", f"resident (batched) · Dyson {_res_dyson}")
     n_requests = len(requests)
 
@@ -1088,7 +1127,7 @@ def compute_screening(
         for role, val in W_by_role.items():
             if isinstance(val.values, collectives.HostSpill):
                 W_by_role[role] = dataclasses.replace(
-                    val, values=collectives.restore_from_host(val.values))
+                    val, values=collectives.restore_from_host(val.values, consume=True))
     return W_by_role
 
 
@@ -1538,17 +1577,139 @@ def _resolve_direct_w0_spec(
     )
 
 
-def _dyson_la_route_label(dyson_solver, meta, nq: int, mesh_xy, *, host_staged_tier: int = 0) -> str:
-    """Return terse Dyson LA route tag (``'local-batch'`` or ``'dist-face'``) without raising."""
+def _probe_1q_d2h_overlap_allowed(*arrays, limit_bytes: int | None = None) -> bool:
+    """Allow async D2H overlap only when all concurrent 1-q tensors fit below the pinned burst cap."""
+    cap = int(
+        collectives.PINNED_BURST_FLUSH_BYTES if limit_bytes is None else limit_bytes
+    )
+    total_bytes = 0
+    for arr in arrays:
+        if arr is None:
+            continue
+        shards = getattr(arr, "addressable_shards", None)
+        if shards:
+            total_bytes += int(shards[0].data.nbytes)
+        else:
+            total_bytes += int(getattr(arr, "nbytes", 0))
+    return total_bytes < cap
+
+
+def _submit_probe_1q_pole_writes(
+    writer,
+    q: int,
+    *,
+    Omega_host,
+    B_host,
+    valid_host,
+    a_odd_host,
+    o_q,
+    b_q,
+    g_q,
+    anti_q,
+    ordered: bool,
+) -> None:
+    """Submit 1-q GN/HL-PPM pole D2H writes while capping concurrent PJRT pinned bursts."""
+    if writer is None:
+        collectives.write_q_host_slice(Omega_host, q, o_q, delete=True)
+        collectives.write_q_host_slice(B_host, q, b_q, delete=True)
+        collectives.write_q_host_slice(valid_host, q, g_q, delete=True)
+        if ordered and anti_q is not None:
+            collectives.write_q_host_slice(a_odd_host, q, anti_q, delete=True)
+        return
+    # Overlap (Omega, B, valid[, anti_q]) only when their combined 1-q local shard
+    # bytes (~1.5625 * M, or ~2.5625 * M when ordered) stay strictly below
+    # PINNED_BURST_FLUSH_BYTES (512 MiB).  Above that threshold, serialize every
+    # submit with flush_prior=True and overlap=False so write_q_host_slice
+    # strip-chunks every tensor <= 512 MiB.
+    allow_overlap = _probe_1q_d2h_overlap_allowed(
+        o_q, b_q, g_q, anti_q if ordered else None,
+    )
+    if ordered and anti_q is not None:
+        writer.submit(
+            a_odd_host, q, anti_q,
+            delete=True, overlap=False, flush_prior=not allow_overlap)
+    if allow_overlap:
+        writer.submit(
+            Omega_host, q, o_q,
+            delete=True, overlap=True, flush_prior=False)
+        writer.submit(
+            B_host, q, b_q,
+            delete=True, overlap=True, flush_prior=False)
+        writer.submit(
+            valid_host, q, g_q,
+            delete=True, overlap=True, flush_prior=False)
+    else:
+        writer.submit(
+            Omega_host, q, o_q,
+            delete=True, overlap=False, flush_prior=True)
+        writer.submit(
+            B_host, q, b_q,
+            delete=True, overlap=False, flush_prior=True)
+        writer.submit(
+            valid_host, q, g_q,
+            delete=True, overlap=False, flush_prior=True)
+
+
+def _dyson_la_route_label(
+    dyson_solver,
+    meta,
+    nq: int,
+    mesh_xy,
+    *,
+    host_staged_tier: int = 0,
+    batched_route: str | None = None,
+) -> str:
+    """Return terse Dyson LA route tag (``'local-batch'`` or ``'dist-face'``) without raising.
+
+    Prefers any realized ``RoutingDecision.route`` for ``solve_lu`` / ``sample_dyson`` /
+    ``dyson`` recorded in ``distrib_la``; when queried ahead of ``solve_w``, resolves
+    both ``_dyson_route_plan`` and Route C (``batch_reshard`` / ``one_device``) so
+    local-batch solves are never mislabeled as ``dist-face``.
+    """
     try:
+        from distrib_la import routing_decisions
+        for dec in reversed(routing_decisions()):
+            if getattr(dec, "op", None) in ("solve_lu", "sample_dyson", "dyson"):
+                rt = str(getattr(dec, "route", "") or "").strip().lower()
+                if rt:
+                    return (
+                        "local-batch"
+                        if ("local" in rt or "batch_reshard" in rt or "one_device" in rt)
+                        else "dist-face"
+                    )
+    except Exception:
+        pass
+    try:
+        from .gw_config import normalize_w_dyson_solver
         from .w_isdf import _dyson_route_plan
         n_rmu = int(getattr(meta, "n_rmu_padded", getattr(meta, "n_rmu", 1)))
-        route, _, _ = _dyson_route_plan(
-            dyson_solver, n_rmu, max(1, int(nq)), mesh_xy,
+        dyson_norm = normalize_w_dyson_solver(dyson_solver)
+        route, room, _ = _dyson_route_plan(
+            dyson_norm, n_rmu, max(1, int(nq)), mesh_xy,
             host_staged_tier=int(host_staged_tier),
         )
-        return "local-batch" if route == "local" else "dist-face"
+        if route == "local":
+            return "local-batch"
+        eff_br = (
+            "auto" if (route != dyson_norm)
+            else str(batched_route or "auto").strip().lower()
+        )
+        if eff_br == "batch_reshard":
+            return "local-batch"
+        try:
+            from distrib_la import resolve_backend
+            resolved = str(
+                resolve_backend("solve_lu", "distributed", mesh_xy, n=n_rmu, room=room)
+            ).strip().lower()
+            if resolved == "one_device":
+                return "local-batch"
+        except Exception:
+            pass
+        return "dist-face"
     except Exception:
+        br_s = str(batched_route or "").strip().lower()
+        if br_s == "batch_reshard":
+            return "local-batch"
         return "dist-face" if str(dyson_solver or "").strip().lower() == "distributed" else "local-batch"
 
 
@@ -2102,6 +2263,7 @@ def compute_screening_host_staged(
         if len(_v_shape_in) == 3
         else 0.0
     )
+    _m_live = _qm_live / float(max(1, int(_v_shape_in[0]))) if len(_v_shape_in) == 3 else 0.0
     disk_v = (
         _probe_disk_v(tensors_filename, V_op_in, meta, mesh_xy)
         if (bool(getattr(host_plan, "disk_backed_v", False))
@@ -2141,7 +2303,8 @@ def compute_screening_host_staged(
     _disk_tag = "+".join(_disk_notes) if _disk_notes else "host-staged"
     _hs_dyson = _dyson_la_route_label(
         getattr(config.backend, "w_dyson_solver", "auto"),
-        meta, int(_v_shape_in[0]), mesh_xy, host_staged_tier=int(host_plan.dyson_tier))
+        meta, int(_v_shape_in[0]), mesh_xy, host_staged_tier=int(host_plan.dyson_tier),
+        batched_route=getattr(config.backend, "distrib_la_batched_route", None))
     log_stage_row(
         "screening route",
         f"1-q {_disk_tag} · Dyson {_hs_dyson}",
@@ -2190,6 +2353,9 @@ def compute_screening_host_staged(
                     trs_allowed=(_trs_verdict(sym) is not False),
                     disk_backed_v=(disk_v is not None),
                     disk_backed_w0=False,
+                    m_bytes=_m_live,
+                    release_v=bool(release_v),
+                    release_w0=bool(release_w0),
                 ),
             )
         W_by_role["_gamma_rows"] = gamma_rows
@@ -2249,6 +2415,9 @@ def compute_screening_host_staged(
                 trs_allowed=(trs_allowed is not False),
                 disk_backed_v=(disk_v is not None),
                 disk_backed_w0=bool(disk_w0_active),
+                m_bytes=_m_live,
+                release_v=bool(release_v),
+                release_w0=bool(release_w0),
             ),
         )
     _tr_odd = trs_allowed is False
@@ -2329,11 +2498,15 @@ def compute_screening_host_staged(
                 and not W0_op_host.is_whole_zone()
             )
             probe_shape = tuple(int(s) for s in chi0_probe.shape)
-            Omega_host = collectives.allocate_q_host_spill(probe_shape, np.float64, nat)
-            B_host = collectives.allocate_q_host_spill(probe_shape, np.complex128, nat)
-            valid_host = collectives.allocate_q_host_spill(probe_shape, bool, nat)
+            Omega_host = collectives.allocate_q_host_spill(
+                probe_shape, np.float64, nat, preallocate=True)
+            B_host = collectives.allocate_q_host_spill(
+                probe_shape, np.complex128, nat, preallocate=True)
+            valid_host = collectives.allocate_q_host_spill(
+                probe_shape, bool, nat, preallocate=True)
             a_odd_host = (
-                collectives.allocate_q_host_spill(probe_shape, np.complex128, nat)
+                collectives.allocate_q_host_spill(
+                    probe_shape, np.complex128, nat, preallocate=True)
                 if ordered else None
             )
 
@@ -2546,30 +2719,19 @@ def compute_screening_host_staged(
                         fit_scalars_dev.append((ng_q, nm_q, omin_q, omax_q, rmin_q))
 
                         with timing.section("gn_ppm.fit.1q_d2h"):
-                            writer = probe_writer_box[0]
-                            if writer is not None:
-                                # For ordered=True, write anti_q synchronously first so the
-                                # async overlap set stays (o_q, b_q, g_q) <= 1.5625*M
-                                # (<= 3.5625*M beside next q's V+chi H2D < 4M).
-                                if ordered and anti_q is not None:
-                                    writer.submit(
-                                        a_odd_host, q, anti_q,
-                                        delete=True, overlap=False, flush_prior=False)
-                                writer.submit(
-                                    Omega_host, q, o_q,
-                                    delete=True, overlap=True, flush_prior=False)
-                                writer.submit(
-                                    B_host, q, b_q,
-                                    delete=True, overlap=True, flush_prior=False)
-                                writer.submit(
-                                    valid_host, q, g_q,
-                                    delete=True, overlap=True, flush_prior=False)
-                            else:
-                                collectives.write_q_host_slice(Omega_host, q, o_q, delete=True)
-                                collectives.write_q_host_slice(B_host, q, b_q, delete=True)
-                                collectives.write_q_host_slice(valid_host, q, g_q, delete=True)
-                                if ordered and anti_q is not None:
-                                    collectives.write_q_host_slice(a_odd_host, q, anti_q, delete=True)
+                            _submit_probe_1q_pole_writes(
+                                probe_writer_box[0],
+                                q,
+                                Omega_host=Omega_host,
+                                B_host=B_host,
+                                valid_host=valid_host,
+                                a_odd_host=a_odd_host,
+                                o_q=o_q,
+                                b_q=b_q,
+                                g_q=g_q,
+                                anti_q=anti_q,
+                                ordered=ordered,
+                            )
                 except BaseException:
                     if isinstance(W0_q, jax.Array) and not W0_q.is_deleted():
                         W0_q.delete()
@@ -2713,6 +2875,21 @@ def compute_screening_host_staged(
         W0_op_host.minus_q_partner(meta.kgrid, mesh_xy)
         if on_wedge_fit else None
     )
+    q_partner_table = None
+    if on_wedge_fit:
+        _qn_full = np.asarray(
+            q_negation_index(tuple(int(v) for v in meta.kgrid)), dtype=np.int64,
+        )
+        _qn_w = _qn_full[np.asarray(W0_op_host.full_rows, dtype=np.int64)]
+        _p_rows = np.asarray(W0_op_host.irr_idx)[_qn_w].astype(np.int32)
+        _p_syms = np.asarray(W0_op_host.sym_idx)[_qn_w].astype(np.int32)
+        _sym_perm = np.asarray(W0_op_host.sym_perm, dtype=np.int32)
+        _used_perm = np.ascontiguousarray(_sym_perm[_p_syms], dtype=np.int32)
+        if W0_op_host.is_whole_zone() or np.all(
+            _used_perm == np.arange(int(_sym_perm.shape[1]), dtype=np.int32)[None, :]
+        ):
+            _used_perm = None
+        q_partner_table = (_p_rows, _used_perm)
     q_neg = None if is_hl else q_negation_index(tuple(int(v) for v in meta.kgrid))
     coarsen_tails = (not is_hl) if _coarsen_extreme_tails is None else bool(_coarsen_extreme_tails)
 
@@ -2730,6 +2907,7 @@ def compute_screening_host_staged(
             q_neg_index=q_neg,
             q_star=(stars_np if on_wedge_fit else None),
             q_partner=q_partner,
+            q_partner_table=q_partner_table,
             xy_mesh=mesh_xy,
         )
 

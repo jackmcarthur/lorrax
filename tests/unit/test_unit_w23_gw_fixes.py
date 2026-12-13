@@ -883,8 +883,8 @@ class _SyntheticZetaG:
         self.shell_slots = None
         self.recorded_keep = None
 
-    def contract_v(self, v_table, *, keep, consume_fit_factor=False):
-        from common.collectives import device_put_process_local
+    def contract_v(self, v_table, *, keep, consume_fit_factor=False, return_host_spill: bool = False):
+        from common.collectives import device_put_process_local, spill_to_q_host
         from runtime.padding import padded_mu_extent
 
         del consume_fit_factor
@@ -903,7 +903,8 @@ class _SyntheticZetaG:
             shell_np, NamedSharding(self.mesh, P(None, ("x", "y"), None))
         )
         self.shell_slots = keep_arr
-        return device_put_process_local(V_np, NamedSharding(self.mesh, P(None, "x", "y")))
+        V_dev = device_put_process_local(V_np, NamedSharding(self.mesh, P(None, "x", "y")))
+        return spill_to_q_host(V_dev, delete=True) if return_host_spill else V_dev
 
     def head_columns(self, sel):
         from isdf.zeta_mubatch import shell_positions

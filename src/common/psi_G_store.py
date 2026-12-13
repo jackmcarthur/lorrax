@@ -1039,6 +1039,42 @@ def _gslot_zeros_kernel(mesh: Mesh, shapes: tuple, specs: tuple):
     return _zeros_many
 
 
+def _separable_lattice_phase_tile(Gk, vk, r, fft_grid: tuple[int, int, int], lattice: tuple[int, int, int]):
+    """Separable 1D-table evaluation of ``exp(2πi G · r / M)`` for large off-grid lattices.
+
+    Precomputes 1D phase tables ``tx[Gx, mu]``, ``ty[Gy, mu]``, ``tz[Gz, mu]``
+    over the static FFT-box Miller ranges ``[-n_a//2, n_a - n_a//2)`` using exact
+    int64 modular arithmetic, then gathers ``E = where(vk, (tx[gx] * ty[gy]) * tz[gz], 0)``.
+    Cuts ``exp()`` evaluations from ``ngk_l * mu_t`` to ``(nx + ny + nz) * mu_t``
+    (~300x on large grids) while matching :func:`lattice_phase_tile` to ``< 1e-14``.
+    """
+    nx, ny, nz = (int(v) for v in fft_grid)
+    mx, my, mz = (int(v) for v in lattice)
+    off_x, off_y, off_z = nx // 2, ny // 2, nz // 2
+    gvals_x = jnp.arange(-off_x, nx - off_x, dtype=jnp.int64)
+    gvals_y = jnp.arange(-off_y, ny - off_y, dtype=jnp.int64)
+    gvals_z = jnp.arange(-off_z, nz - off_z, dtype=jnp.int64)
+    rx = r[:, 0].astype(jnp.int64)
+    ry = r[:, 1].astype(jnp.int64)
+    rz = r[:, 2].astype(jnp.int64)
+    tx = jnp.exp(
+        (2j * jnp.pi / float(mx))
+        * jnp.mod(gvals_x[:, None] * rx[None, :], jnp.int64(mx)).astype(jnp.float64)
+    )
+    ty = jnp.exp(
+        (2j * jnp.pi / float(my))
+        * jnp.mod(gvals_y[:, None] * ry[None, :], jnp.int64(my)).astype(jnp.float64)
+    )
+    tz = jnp.exp(
+        (2j * jnp.pi / float(mz))
+        * jnp.mod(gvals_z[:, None] * rz[None, :], jnp.int64(mz)).astype(jnp.float64)
+    )
+    gx_idx = Gk[:, 0] + jnp.int32(off_x)
+    gy_idx = Gk[:, 1] + jnp.int32(off_y)
+    gz_idx = Gk[:, 2] + jnp.int32(off_z)
+    return jnp.where(vk[:, None], (tx[gx_idx] * ty[gy_idx]) * tz[gz_idx], 0.0)
+
+
 @lru_cache(maxsize=None)
 def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                        ngk_c: int, families: tuple = (), ngk_in: int | None = None):
@@ -1124,7 +1160,8 @@ def _gslot_face_kernel(mesh: Mesh, fft_grid: tuple, nk: int, bc_w: int, ns: int,
                         ez = _tw[2][jnp.mod(Gz * r[None, :, 2], _mz)]
                         E = jnp.where(vk[:, None], (ex * ey) * ez, 0.0)
                     else:
-                        E = lattice_phase_tile(Gk, vk, r, _grid)
+                        E = _separable_lattice_phase_tile(
+                            Gk, vk, r, (nx, ny, nz), (_mx, _my, _mz))
                     bloch = jnp.exp(2j * jnp.pi * jnp.sum(
                         kv[None, :] * r_frac, axis=-1)) * w * inv_sqrt_n
                     return (_a @ E) * bloch[None, :]
@@ -1402,11 +1439,13 @@ def load_parent_psi_G(
     host_tiles = None
     coords = None
     if placement == "host":
+        from common.collectives import _advise_hugepage
         coords = _mesh_device_coords(mesh_xy)
-        host_tiles = {
-            xy: np.zeros((nk, nb_keep, ns, ngk_l), np.complex128)
-            for xy in coords.values()
-        }
+        host_tiles = {}
+        for xy in coords.values():
+            _tile_buf = np.zeros((nk, nb_keep, ns, ngk_l), np.complex128)
+            _advise_hugepage(_tile_buf)
+            host_tiles[xy] = _tile_buf
         if len(host_tiles) == 1:
             host_tile = next(iter(host_tiles.values()))
     ngk_in = int(loader.ngkmax)
@@ -1459,14 +1498,18 @@ def load_parent_psi_G(
         pending_host = None
         _tk0 = _time.perf_counter()
         try:
+            from common.collectives import _parallel_copy_2d
             with timing.section("psi_G_store.gslot.keep"):
                 for _xy, _buf in _shards_prev:
                     _arr = np.asarray(_buf)[:, _src_prev]
-                    if store_conj:
-                        np.conjugate(_arr, out=host_tiles[_xy][:, _dst_prev])
-                    else:
-                        host_tiles[_xy][:, _dst_prev] = _arr
+                    _parallel_copy_2d(
+                        host_tiles[_xy][:, _dst_prev],
+                        _arr,
+                        conj=bool(store_conj),
+                    )
         finally:
+            if _g_prev is not None and hasattr(_g_prev, "delete") and not _g_prev.is_deleted():
+                _g_prev.delete()
             del _g_prev, _shards_prev
         return _time.perf_counter() - _tk0
 
@@ -1595,6 +1638,11 @@ def load_parent_psi_G(
                     note=f"bands {lo + 1}..{_hi_band} ({_chunk_idx}/{_n_chunks})")
         t_keep += _drain_pending_host()
     except BaseException:
+        if pending_host is not None:
+            _g_prev_err = pending_host[0]
+            if (_g_prev_err is not None and hasattr(_g_prev_err, "delete")
+                    and not _g_prev_err.is_deleted()):
+                _g_prev_err.delete()
         pending_host = None
         raise
     if _read_prog is not None:

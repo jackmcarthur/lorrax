@@ -37,7 +37,11 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     assert p60.min_square_p == 16
     assert p60.peak_bytes <= 63.4e9
     by60 = {s.name: s for s in p60.stages}
-    assert by60["4. Self-energy Sigma"].peak_bytes < 45e9
+    # Wave 27: 2D (3x1) sub-tile axis Sigma fits comfortably under 60 GB (55.15 GB)
+    # with O(1) scaling instead of falling back to slow "face" layout.
+    assert by60["4. Self-energy Sigma"].peak_bytes < 60e9
+    assert "sub-tiles" in by60["4. Self-energy Sigma"].bottleneck
+    assert by60["4. Self-energy Sigma"].scaling == "O(1)"
     assert "host" in by60["3. Screening chi0 & W"].bottleneck
 
     # 3. 80 Ry 20k-band 73k (L=1216 higher protected window) on 16xA100-80GB: fits P=16!
@@ -52,7 +56,9 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     assert p73.peak_bytes <= 63.4e9
     by73 = {s.name: s for s in p73.stages}
     assert by73["4. Self-energy Sigma"].peak_bytes < 62e9
-    assert by73["3. Screening chi0 & W"].peak_bytes < 50e9
+    # Wave 27: 1-q host Dyson T2 honestly prices jit(_prep) A/B build workspace (7*M + F = 52.19 GB < 55 GB).
+    assert by73["3. Screening chi0 & W"].peak_bytes < 55e9
+    assert "T2" in by73["3. Screening chi0 & W"].bottleneck
     for verbose in (False, True):
         lines = mp.memory_plan_lines(p73, verbose=verbose)
         assert all(len(ln) <= WIDTH for ln in lines)
@@ -68,7 +74,10 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     assert p73_notrs.min_square_p == 16
     assert p73_notrs.peak_bytes <= 63.4e9
     by73_nt = {s.name: s for s in p73_notrs.stages}
-    assert "slab host poles" in by73_nt["4. Self-energy Sigma"].bottleneck
+    # Wave 27: broken-TRS 73k upgrades from face K-slab fallback to 2D (3x2) sub-tile axis host poles (57.25 GB).
+    assert "host poles" in by73_nt["4. Self-energy Sigma"].bottleneck
+    assert "sub-tiles" in by73_nt["4. Self-energy Sigma"].bottleneck
+    assert by73_nt["4. Self-energy Sigma"].scaling == "O(1)"
 
 
 def test_w24d_cpu_memory_plan_labels_and_unified_ram():
@@ -193,17 +202,43 @@ def test_w24e_audit3_memory_plan_and_stage_inventory_parity():
     assert "host" in w_t12.bottleneck.lower() and "local-batch" not in w_t12.bottleneck.lower()
     assert w_t12.peak_bytes < 63.4e9
 
-    # Aud3 #11 / Wave 25B: ROCm / CPU Sigma must not include CUDA cuFFTDx scratch;
-    # compare at equal budget since ROCm's default fallback is MI250X 48.99 GB.
+    # Aud3 #11 / Wave 25B / Wave 27: ROCm & CPU Sigma must include zero CUDA cuFFTDx scratch;
+    # on axis layout ROCm uses MFMA conj_on_load=True (saving 16*n_parent*ns*nb*(mu/py) = 3.355 GB
+    # vs CPU's pre-conjugated right operand), so at budget=66.35 GB ROCm fits axis (64.44 GB)
+    # while CPU falls back to face (57.73 GB). Verify exact face equality (zero CUDA scratch),
+    # exact axis conj_on_load delta, and exact memory_plan <-> stage_inventory parity on ROCm.
+    from gw.stage_inventory import _sigma_new
     d_bigk = Deck(
         nk=3072, n_parent=512, nq=512, ns=1, nb=200, nb_qp=40, ng=10000,
         fft=(32, 32, 32), nmu=4096, kgrid=(16, 16, 12), trs=True, sys_dim=3,
         compute_mode="gn_ppm", persist_w0=True, write_zeta_file=False,
     )
+    assert _sigma_new(d_bigk, 4, static=False, sum_layout="face", platform="ROCM", mesh_shape=(2, 2)) == (
+        _sigma_new(d_bigk, 4, static=False, sum_layout="face", platform="CPU", mesh_shape=(2, 2))
+    )
+    conj_b_saving = float(16 * d_bigk.n_parent * d_bigk.ns * d_bigk.nb * (d_bigk.nmu // 2))
+    assert (
+        _sigma_new(d_bigk, 4, static=False, sum_layout="axis", platform="CPU", mesh_shape=(2, 2))
+        - _sigma_new(d_bigk, 4, static=False, sum_layout="axis", platform="ROCM", mesh_shape=(2, 2))
+    ) == conj_b_saving
     inv_rocm = stage_prices(d_bigk, 4, budget=66.35e9, mesh_shape=(2, 2), platform="ROCM")
-    inv_cpu = stage_prices(d_bigk, 4, budget=66.35e9, mesh_shape=(2, 2), platform="CPU")
-    assert min(p.bytes() for _, p in inv_rocm["Sigma tau sweep"]) == min(
-        p.bytes() for _, p in inv_cpu["Sigma tau sweep"])
+    plan_rocm = mp.build_gw_memory_plan(
+        nk=3072, n_parent=512, nq_irr=512, nb_sigma=40, nb_chi=200, n_mu=4096, nspinor=1,
+        mesh_shape=(2, 2), budget_bytes=66.35e9, limit_bytes=75.0e9, total_bytes=85.0e9,
+        linalg="distributed", backend="ROCM", ngkmax=10000, compute_mode="gn_ppm",
+        sys_dim=3, fft_grid=(32, 32, 32), kgrid=(16, 16, 12), trs_allowed=True,
+        persist_w0=True, write_zeta_file=False,
+    )
+    plan_sig_rocm = next(s for s in plan_rocm.stages if s.name == "4. Self-energy Sigma")
+    assert min(p.bytes() for _, p in inv_rocm["Sigma tau sweep"]) == plan_sig_rocm.peak_bytes
+    assert plan_sig_rocm.peak_bytes <= 66.35e9 and "axis" in plan_sig_rocm.bottleneck
+    # At 70 GB budget both ROCm and CPU stay in axis layout and differ by exactly conj_b_saving.
+    inv_rocm_70 = stage_prices(d_bigk, 4, budget=70.0e9, mesh_shape=(2, 2), platform="ROCM")
+    inv_cpu_70 = stage_prices(d_bigk, 4, budget=70.0e9, mesh_shape=(2, 2), platform="CPU")
+    assert (
+        min(p.bytes() for _, p in inv_cpu_70["Sigma tau sweep"])
+        - min(p.bytes() for _, p in inv_rocm_70["Sigma tau sweep"])
+    ) == conj_b_saving
 
 
 def test_w24h_1q_gtile_b_host_staged_promotion_and_host_peak():

@@ -640,9 +640,11 @@ def test_w24l_ppm_sigma_submesh_guard_and_minimax_single_agreed_chunk():
     from gw import minimax_screening, ppm_sigma
 
     ppm_src = inspect.getsource(ppm_sigma.compute_sigma_c_ppm_omega_grid)
-    assert "device_put_process_local_cached(np.int32(q), rep0)" in ppm_src
+    assert "_InvalidStaticSubtileSource(" in ppm_src
     assert "_coll.process_count() <= 1" in ppm_src
     assert "int(mesh_xy.devices.size) == int(jax.device_count())" in ppm_src
+    sub_src = inspect.getsource(ppm_sigma._InvalidStaticSubtileSource)
+    assert "device_put_process_local_cached(np.int32(q_dst), rep0)" in sub_src
 
     mm_src = inspect.getsource(minimax_screening.fit_gn_ppm_from_wc_pair)
     assert "agreed_chunks(" not in mm_src

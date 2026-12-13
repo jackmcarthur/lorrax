@@ -1017,9 +1017,9 @@ def compute_V_q_bispinor_g_flat_to_h5(
     the tiles go to a :class:`ResidentBispinorV` labelled ``output_h5_path``,
     published for that path and returned in place of it.
     """
+    import contextlib
     from file_io.commit_state import open_h5_settled
     from file_io.slab_io import SlabIO
-    import h5py
     from .v_q_g_flat import _compute_V_q_g_flat_tiles, v_head_fn_in_V
 
     output_h5_path = Path(output_h5_path)
@@ -1047,12 +1047,6 @@ def compute_V_q_bispinor_g_flat_to_h5(
         raise ValueError("Bispinor V families disagree on q-IBZ rows.")
     held = (ResidentBispinorV(output_h5_path, mesh_xy=mesh_xy, kgrid=kgrid, n_rmu_C=n_rmu_C,
                               n_rmu_T=n_rmu_T, n_q_total=nq_total) if resident else None)
-    if held is None:
-        with SlabIO(output_h5_path, mode="w", mesh=mesh_xy) as io:
-            io.write_attr("kgrid", np.asarray(kgrid, dtype=np.int64))
-            io.write_attr("n_rmu_C", np.int64(n_rmu_C))
-            io.write_attr("n_rmu_T", np.int64(n_rmu_T))
-            io.write_attr("n_q_total", np.int64(nq_total))
 
     # ONE measured q-row policy for every bispinor consumer (the CC tile of
     # ``cc_tile`` was formed under the same one: a pure function of sym).
@@ -1079,104 +1073,129 @@ def compute_V_q_bispinor_g_flat_to_h5(
             print_fn=print_fn, current_basis_rows=current_basis_rows,
             v_head_fn=v_head_fn)
 
-    # CC alone, then the six TT tiles as ONE group: each ζ_T is read once
-    # per q-tile instead of once per tile that uses it (three times).
-    for group in (UNIQUE_TILES[:1], UNIQUE_TILES[1:]):
-        specs = [_tile_spec(mu_L, nu_L) for (mu_L, nu_L) in group]
-        is_CC_group = group == ((0, 0),)
-        use_ibz = specs[0]['use_ibz']
-        parked = cc_tile if is_CC_group else tt_tiles
-        if parked is not None:
-            results = parked.restore()
+    expected_bytes = sum(
+        int(np.prod(_tile_logical_shape(
+            mu_L, nu_L, n_q_total=nq_total, n_rmu_C=n_rmu_C, n_rmu_T=n_rmu_T)))
+        * np.dtype(V_QMUNU_TILE_DTYPE).itemsize
+        for (mu_L, nu_L) in UNIQUE_TILES
+    )
+    pending_stamps: list[tuple[str, bool, int]] = []
+
+    # Hold ONE collective SlabIO(mode="w") session across metadata attrs, all
+    # 7 unique tiles, and all 4 photon G=0 vectors (eliminating ~13 open/close
+    # handle-churn cycles and prestriping the inode once up front).
+    with contextlib.ExitStack() as io_stack:
+        if held is None:
+            io = io_stack.enter_context(
+                SlabIO(output_h5_path, mode="w", mesh=mesh_xy,
+                       expected_bytes=expected_bytes))
+            io.write_attr("kgrid", np.asarray(kgrid, dtype=np.int64))
+            io.write_attr("n_rmu_C", np.int64(n_rmu_C))
+            io.write_attr("n_rmu_T", np.int64(n_rmu_T))
+            io.write_attr("n_q_total", np.int64(nq_total))
         else:
-            results = _compute_V_q_g_flat_tiles(
-                specs,
-                kgrid=kgrid, fft_grid=fft_grid,
-                mesh_xy=mesh_xy,
-                g_chunk=g_chunk,
-                sym=sym if use_ibz else None,
-                centroid_indices=((centroid_C_idx if is_CC_group else centroid_T_idx)
-                                  if use_ibz else None),
-                centroid_lattice=fft_grid,
-                qgrid_policy=qgrid_policy,
-                verbose=verbose,
-            )
-            if not is_CC_group:
-                results = _cartesian_tt_results(results, current_basis_rows)
-        for (mu_L, nu_L), s_tile, (V_acc, g0_acc) in zip(group, specs, results):
-            same_zeta = (mu_L == nu_L)
-            if (same_zeta and mu_L != 0 and _use_ibz_T
-                    and g0_acc is not None):
-                tt_g0 = g0_acc if tt_g0 is None else tt_g0 + g0_acc
-                del g0_acc
-                g0_acc = None
+            io = None
 
-            # Keep the literal-G=0 view in memory at its projection owner.
-            # The transverse IBZ case is filled after its three source
-            # components are rotated and accumulated by the symmetry service
-            # below.
-            if same_zeta and g0_acc is not None:
-                g0_by_channel[mu_L] = g0_acc
+        # CC alone, then the six TT tiles as ONE group: each ζ_T is read once
+        # per q-tile instead of once per tile that uses it (three times).
+        for group in (UNIQUE_TILES[:1], UNIQUE_TILES[1:]):
+            specs = [_tile_spec(mu_L, nu_L) for (mu_L, nu_L) in group]
+            is_CC_group = group == ((0, 0),)
+            use_ibz = specs[0]['use_ibz']
+            parked = cc_tile if is_CC_group else tt_tiles
+            if parked is not None:
+                results = parked.restore()
+            else:
+                results = _compute_V_q_g_flat_tiles(
+                    specs,
+                    kgrid=kgrid, fft_grid=fft_grid,
+                    mesh_xy=mesh_xy,
+                    g_chunk=g_chunk,
+                    sym=sym if use_ibz else None,
+                    centroid_indices=((centroid_C_idx if is_CC_group else centroid_T_idx)
+                                      if use_ibz else None),
+                    centroid_lattice=fft_grid,
+                    qgrid_policy=qgrid_policy,
+                    verbose=verbose,
+                )
+                if not is_CC_group:
+                    results = _cartesian_tt_results(results, current_basis_rows)
+            for (mu_L, nu_L), s_tile, (V_acc, g0_acc) in zip(group, specs, results):
+                same_zeta = (mu_L == nu_L)
+                if (same_zeta and mu_L != 0 and _use_ibz_T
+                        and g0_acc is not None):
+                    tt_g0 = g0_acc if tt_g0 is None else tt_g0 + g0_acc
+                    del g0_acc
+                    g0_acc = None
 
-            name = tile_dataset_name(mu_L, nu_L)
-            v_logical_shape = _tile_logical_shape(
-                mu_L, nu_L, n_q_total=nq_total, n_rmu_C=n_rmu_C, n_rmu_T=n_rmu_T)
-            _require_tile_carrier(V_acc, name=name, logical_shape=v_logical_shape)
-            if held is not None:
-                from symmetry_maps import QirrTables
-                table = _ibz_C if s_tile['is_charge_cc'] else _ibz_T
-                held.add_tile(mu_L, nu_L, V_acc,
-                    tables=QirrTables(table[2], qgrid_policy.unfold_sym_idx, table[1],
-                                      table[4], table[5], qgrid_policy.n_sym_spatial),
-                    closure_verdict=table[7].verdict)
+                # Keep the literal-G=0 view in memory at its projection owner.
+                # The transverse IBZ case is filled after its three source
+                # components are rotated and accumulated by the symmetry service
+                # below.
+                if same_zeta and g0_acc is not None:
+                    g0_by_channel[mu_L] = g0_acc
+
+                name = tile_dataset_name(mu_L, nu_L)
+                v_logical_shape = _tile_logical_shape(
+                    mu_L, nu_L, n_q_total=nq_total, n_rmu_C=n_rmu_C, n_rmu_T=n_rmu_T)
+                _require_tile_carrier(V_acc, name=name, logical_shape=v_logical_shape)
+                if held is not None:
+                    from symmetry_maps import QirrTables
+                    table = _ibz_C if s_tile['is_charge_cc'] else _ibz_T
+                    held.add_tile(mu_L, nu_L, V_acc,
+                        tables=QirrTables(table[2], qgrid_policy.unfold_sym_idx, table[1],
+                                          table[4], table[5], qgrid_policy.n_sym_spatial),
+                        closure_verdict=table[7].verdict)
+                    del V_acc, g0_acc
+                    continue
+                io.create_dataset(name, shape=v_logical_shape,
+                                  dtype=V_QMUNU_TILE_DTYPE)
+                io.write_slab(name, V_acc)
+                io.sync_writes()
                 del V_acc, g0_acc
-                continue
-            with SlabIO(output_h5_path, mode="a", mesh=mesh_xy) as tile_io:
-                tile_io.create_dataset(name, shape=v_logical_shape,
-                                       dtype=V_QMUNU_TILE_DTYPE)
-                tile_io.write_slab(name, V_acc)
-            del V_acc, g0_acc
-            barrier("bispinor_V_tile_closed")
-            if jax.process_index() == 0:
-                from symmetry_maps import QirrTables, stamp_qirr_tensor
-                table = _ibz_C if s_tile['is_charge_cc'] else _ibz_T
-                stamp_qirr_tensor(output_h5_path, name,
-                    tables=QirrTables(table[2], qgrid_policy.unfold_sym_idx, table[1],
-                                      table[4], table[5], qgrid_policy.n_sym_spatial),
-                    closure_verdict=table[7].verdict, n_rmu_logical=(
-                        n_rmu_C if mu_L == 0 else n_rmu_T))
-            barrier("bispinor_V_tile_stamped")
-        del results
-    if tt_g0 is not None:
-        g0_by_channel[1:] = [tt_g0[i] for i in range(3)]
-    del tt_g0
+                pending_stamps.append(
+                    (name, bool(s_tile['is_charge_cc']), int(n_rmu_C if mu_L == 0 else n_rmu_T)))
+            del results
+        if tt_g0 is not None:
+            g0_by_channel[1:] = [tt_g0[i] for i in range(3)]
+        del tt_g0
 
-    if any(vector is None for vector in g0_by_channel):
-        raise RuntimeError("bispinor literal-G=0 projection did not produce four channels")
-    if held is not None:
-        from common.production_report import emit_milestone
-        # The Gamma vectors are returned below; only a restart reads them
-        # from the file (restart_bundle.read_photon_gamma).
-        held.seal(policy)
-        emit_milestone(
-            "Assembled 4-current bare Coulomb V_q (in-memory)",
-            details=(("tiles", f"7 tiles (CC + 6 TT), n_q = {int(nq_total)}, "
-                               f"n_mu_C = {int(n_rmu_C)}, n_mu_T = {int(n_rmu_T)}"),),
-        )
-        return held, tuple(g0_by_channel)
-    with SlabIO(output_h5_path, mode="a", mesh=mesh_xy) as head_io:
+        if any(vector is None for vector in g0_by_channel):
+            raise RuntimeError("bispinor literal-G=0 projection did not produce four channels")
+        if held is not None:
+            from common.production_report import emit_milestone
+            # The Gamma vectors are returned below; only a restart reads them
+            # from the file (restart_bundle.read_photon_gamma).
+            held.seal(policy)
+            emit_milestone(
+                "Assembled 4-current bare Coulomb V_q (in-memory)",
+                details=(("tiles", f"7 tiles (CC + 6 TT), n_q = {int(nq_total)}, "
+                                   f"n_mu_C = {int(n_rmu_C)}, n_mu_T = {int(n_rmu_T)}"),),
+            )
+            return held, tuple(g0_by_channel)
         for channel, vector in enumerate(g0_by_channel):
             name = f"photon_g0_vectors_{channel}"
             logical_mu = n_rmu_C if channel == 0 else n_rmu_T
-            head_io.create_dataset(name, shape=(1, logical_mu), dtype=V_QMUNU_TILE_DTYPE)
-            head_io.write_slab(name, vector[:1])
-    barrier("bispinor_Gamma_vectors_closed")
+            io.create_dataset(name, shape=(1, logical_mu), dtype=V_QMUNU_TILE_DTYPE)
+            io.write_slab(name, vector[:1])
 
-    # Format, canonical inventory and readiness receipt — rank-0 post-close
-    # write so BispinorVqReader can reject a torn file without rank
-    # coordination.  data_ready=True is deliberately the final mutation.
+    barrier("bispinor_V_slab_io_closed")
+
+    # Format, qirr stamps, canonical inventory and readiness receipt — ONE
+    # rank-0 post-close open so all 7 tile stamps + receipt + inventory reuse
+    # a single open h5py handle.  data_ready=True is deliberately the final mutation.
     if jax.process_index() == 0:
+        from symmetry_maps import QirrTables, stamp_qirr_tensor
         with open_h5_settled(output_h5_path, "a") as f:
+            for name, is_charge_cc, n_rmu_logical in pending_stamps:
+                table = _ibz_C if is_charge_cc else _ibz_T
+                stamp_qirr_tensor(
+                    f, name,
+                    tables=QirrTables(table[2], qgrid_policy.unfold_sym_idx, table[1],
+                                      table[4], table[5], qgrid_policy.n_sym_spatial),
+                    closure_verdict=table[7].verdict,
+                    n_rmu_logical=n_rmu_logical,
+                )
             if policy is not None:
                 import uuid
                 if V_QMUNU_RECEIPT_DATASET in f:

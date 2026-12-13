@@ -350,8 +350,11 @@ def test_w25_disk_backed_v_planning_thresholds():
     from gw.gw_config import ComputeMode
     from gw.screening import screening_host_staging_plan
 
-    # 73k centroids (Q=5, P=16): QM = 26.80 GB/rank, 2*QM = 53.61 GB > 51.2 GB (Perlmutter)
-    qm_73k = 5.0 * 16.0 * (73216.0 ** 2) / 16.0
+    # 73k centroids (Q=5, P=16): M = 5.36 GB, QM = 26.80 GB/rank.
+    # Wave 27F: PPM host accounting includes +2*M (10.72 GB) for retained W0_gamma + W_probe_gamma.
+    # 2*QM + 2*M = 64.33 GB > 51.2 GB (Perlmutter) and > 54.98 GB (Frontier ROCm).
+    m_73k = 16.0 * (73216.0 ** 2) / 16.0
+    qm_73k = 5.0 * m_73k
     plan_73k = screening_host_staging_plan(
         n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
         budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.GN_PPM,
@@ -361,9 +364,9 @@ def test_w25_disk_backed_v_planning_thresholds():
     assert plan_73k.mode == "host_staged"
     assert plan_73k.disk_backed_w0 is True
     assert plan_73k.disk_backed_v is True
-    assert plan_73k.host_bytes == pytest.approx(1.5625 * qm_73k)
+    assert plan_73k.host_bytes == pytest.approx(1.5625 * qm_73k + 2.0 * m_73k)
 
-    # Without persist_v, disk_backed_v stays False and host_bytes stays 2.0 * QM.
+    # Without persist_v, disk_backed_v stays False and host_bytes stays 2.0*QM + 2*M.
     plan_no_pv = screening_host_staging_plan(
         n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
         budget_bytes=63.4e9, platform="CUDA", mode=ComputeMode.GN_PPM,
@@ -371,15 +374,26 @@ def test_w25_disk_backed_v_planning_thresholds():
         host_budget_bytes=51.2e9,
     )
     assert plan_no_pv.disk_backed_v is False
-    assert plan_no_pv.host_bytes == pytest.approx(2.0 * qm_73k)
+    assert plan_no_pv.host_bytes == pytest.approx(2.0 * qm_73k + 2.0 * m_73k)
 
-    # On Frontier ROCm (54.98 GB host share > 53.61 GB = 2*QM): disk_backed_v stays False,
-    # disk_backed_w0 is True (3*QM = 80.4 GB > 54.98 GB).
-    plan_rocm_ok = screening_host_staging_plan(
+    # On Frontier ROCm (54.98 GB host share): 2*QM + 2*M = 64.33 GB > 54.98 GB, so
+    # BOTH disk_backed_w0 and disk_backed_v trigger (Wave 27F +2*M Gamma-row safety fix).
+    plan_rocm_frontier = screening_host_staging_plan(
         n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
         budget_bytes=48.99e9, platform="ROCM", mode=ComputeMode.GN_PPM,
         trs_allowed=True, persist_w0=True, persist_v=True,
         host_budget_bytes=54.98e9,
+    )
+    assert plan_rocm_frontier.disk_backed_w0 is True
+    assert plan_rocm_frontier.disk_backed_v is True
+
+    # Above 2*QM + 2*M = 64.33 GB (and below 3*QM + 2*M = 91.13 GB): disk_backed_v stays False,
+    # while disk_backed_w0 stays True.
+    plan_rocm_ok = screening_host_staging_plan(
+        n_mu=73216, n_q=5, ranks=16, F_bytes=12.0e9,
+        budget_bytes=48.99e9, platform="ROCM", mode=ComputeMode.GN_PPM,
+        trs_allowed=True, persist_w0=True, persist_v=True,
+        host_budget_bytes=66.0e9,
     )
     assert plan_rocm_ok.disk_backed_w0 is True
     assert plan_rocm_ok.disk_backed_v is False
@@ -946,8 +960,10 @@ def test_w25_rocm_calibration_and_dipole_downfold_memory_plans():
     assert dict(prices_rocm["W"])["distributed"].outside.fixed == 0.0
 
     # 5d. disk_backed_v propagates into memory_plan host peak at 73k (Q=5, P=16)
-    #     on BOTH Perlmutter CUDA and Frontier ROCM (since ROCM_HOST_SHARE - HOST_BASE = 45.98 GB < 53.6 GB!).
-    qm_73k = 5.0 * 16.0 * (73216.0 ** 2) / 16.0
+    #     on BOTH Perlmutter CUDA and Frontier ROCM (since 2*QM + 2*M = 64.33 GB > host share),
+    #     landing at 1.5625*QM + 2*M (Wave 27F Gamma-row host accounting).
+    m_73k = 16.0 * (73216.0 ** 2) / 16.0
+    qm_73k = 5.0 * m_73k
     d_73k = inv.Deck(
         nk=9, n_parent=5, nq=5, ns=1, nb=20032, nb_qp=1216, ng=200000,
         fft=(160, 160, 128), nmu=73216, kgrid=(3, 3, 1), trs=True, sys_dim=2,
@@ -957,12 +973,12 @@ def test_w25_rocm_calibration_and_dipole_downfold_memory_plans():
         deck=d_73k, mesh_shape=(4, 4), budget_bytes=63.4e9, linalg="distributed",
         backend="cuda", restart=True, build_inventory=False,
     )
-    assert m_73k_restart.host_extra == pytest.approx(1.5625 * qm_73k)
+    assert m_73k_restart.host_extra == pytest.approx(1.5625 * qm_73k + 2.0 * m_73k)
     m_73k_rocm = mp._evaluate_gw_stage_model(
         deck=d_73k, mesh_shape=(4, 4), budget_bytes=48.99e9, linalg="distributed",
         backend="ROCM", restart=True, build_inventory=False,
     )
-    assert m_73k_rocm.host_extra == pytest.approx(1.5625 * qm_73k)
+    assert m_73k_rocm.host_extra == pytest.approx(1.5625 * qm_73k + 2.0 * m_73k)
 
     # 5e. ROCm _sigma_new: hipFFT fallback prices scratch > 0 when kgrid exceeds kdft range!
     d_hugek = inv.Deck(

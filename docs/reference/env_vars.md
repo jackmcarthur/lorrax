@@ -76,6 +76,7 @@ and why: [Perlmutter: network transport at startup](../environment/machines/perl
 |---|---|---|---|
 | `LORRAX_COLLECTIVE_CHUNK_MB` | `128` | resource cap | Float MiB; a malformed value uses the default; `≤ 0` is unbounded (reproduction only). Upper bound on one emitted collective's payload, enforced as a host-level loop XLA cannot fuse back: ζ-fit collectives (`isdf/core.py`), the distributed W Dyson A-build (`gw/w_isdf.py`), the rank-0 owner gather of k-partitioned sweeps (`common/collectives.py::gather_indexed_blocks_to_owner`), and the V_q G-panel width (`gw/v_q_g_flat.py`). A single 1.15 GB all-gather was fatal on Gloo at P=144; on MPI at P=16 the cap costs nothing measurable. Orthogonal to the live-bytes cap below. |
 | `LORRAX_PPM_FIT_ARENA_GIB` | unset | resource cap | Float GiB. Caps the bytes the GN-PPM fit's q-block sizer (`gw/minimax_screening.py::_gn_ppm_fit_q_block`) prices against (min over processes); below one q it warns and runs one q; unset, the q block is the fixed tile (`runtime.tiles`), at least one q, with one q's footprint from the kernel compiled at q = 1. Bit-exact at any q block. |
+| `LORRAX_HOST_HUGEPAGE` | `1` (on) | machine | Stripped, case-insensitive `0`/`off`/`false`/`no` disables best-effort Linux `madvise(MADV_HUGEPAGE)` transparent-hugepage advice on `>= 64 MiB` `HostSpill`/`QHostSpill` host staging buffers (`common/collectives.py::_advise_hugepage`); unset or any other value enables it (no-op on non-Linux hosts). Never changes numerical results. |
 
 ### 2c. Numerical guards
 

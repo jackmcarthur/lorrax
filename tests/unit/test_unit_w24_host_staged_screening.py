@@ -488,7 +488,9 @@ def test_w24c_1_budget_trigger_and_hard_cpu_guard_p4():
 
     # 3. Medium-tight CUDA deck triggers Tier 2 directly (Tier 1 collapsed into Tier 2)
     # M = 16 * 16384^2 / 4 = 1.074 GB, QM = 8.590 GB -> resident ~30 GB > 20 GB -> T2
-    qm_med = 8.0 * 16.0 * (16384.0 ** 2) / 4.0
+    # Wave 27F: PPM host accounting includes +2*M for retained Gamma rows (W0_gamma + W_probe_gamma).
+    m_med = 16.0 * (16384.0 ** 2) / 4.0
+    qm_med = 8.0 * m_med
     plan_med = screening_host_staging_plan(
         n_mu=16384, n_q=8, ranks=4, F_bytes=1.0e9,
         budget_bytes=20e9, platform="cuda", mode=ComputeMode.GN_PPM,
@@ -497,9 +499,9 @@ def test_w24c_1_budget_trigger_and_hard_cpu_guard_p4():
     assert plan_med.mode == "host_staged"
     assert plan_med.dyson_tier == 2
     assert plan_med.disk_backed_w0 is False
-    assert plan_med.host_bytes == pytest.approx(3.0 * qm_med)
+    assert plan_med.host_bytes == pytest.approx(3.0 * qm_med + 2.0 * m_med)
 
-    # 3b. 3*QM host-RAM pricing: 2.5*QM host budget MUST trigger disk_backed_w0=True (2*QM live)!
+    # 3b. 3*QM + 2*M host-RAM pricing: 2.5*QM host budget MUST trigger disk_backed_w0=True (2*QM + 2*M live)!
     plan_med_25 = screening_host_staging_plan(
         n_mu=16384, n_q=8, ranks=4, F_bytes=1.0e9,
         budget_bytes=20e9, platform="cuda", mode=ComputeMode.GN_PPM,
@@ -508,7 +510,7 @@ def test_w24c_1_budget_trigger_and_hard_cpu_guard_p4():
     assert plan_med_25.mode == "host_staged"
     assert plan_med_25.dyson_tier == 2
     assert plan_med_25.disk_backed_w0 is True
-    assert plan_med_25.host_bytes == pytest.approx(2.0 * qm_med)
+    assert plan_med_25.host_bytes == pytest.approx(2.0 * qm_med + 2.0 * m_med)
 
     # 3c. COHSEX host-RAM pricing: 2*QM regardless of persist_w0 (V_host + chi0/W0_host live)
     plan_coh_p = screening_host_staging_plan(
@@ -526,21 +528,21 @@ def test_w24c_1_budget_trigger_and_hard_cpu_guard_p4():
     assert plan_coh_np.mode == "host_staged" and plan_coh_np.dyson_tier == 2
     assert plan_coh_np.host_bytes == pytest.approx(2.0 * qm_med)
 
-    # 3d. Broken-TRS PPM (trs_allowed=False) accounts for B_odd_host (+0.5625*QM -> 3.5625*QM)
+    # 3d. Broken-TRS PPM (trs_allowed=False) accounts for B_odd_host (+0.5625*QM -> 3.5625*QM + 2*M)
     plan_notrs = screening_host_staging_plan(
         n_mu=16384, n_q=8, ranks=4, F_bytes=1.0e9,
         budget_bytes=20e9, platform="cuda", mode=ComputeMode.GN_PPM,
         host_budget_bytes=4.0 * qm_med, persist_w0=True, trs_allowed=False,
     )
     assert plan_notrs.disk_backed_w0 is False
-    assert plan_notrs.host_bytes == pytest.approx(3.5625 * qm_med)
+    assert plan_notrs.host_bytes == pytest.approx(3.5625 * qm_med + 2.0 * m_med)
     plan_notrs_disk = screening_host_staging_plan(
         n_mu=16384, n_q=8, ranks=4, F_bytes=1.0e9,
         budget_bytes=20e9, platform="cuda", mode=ComputeMode.GN_PPM,
         host_budget_bytes=3.2 * qm_med, persist_w0=True, trs_allowed=False,
     )
     assert plan_notrs_disk.disk_backed_w0 is True
-    assert plan_notrs_disk.host_bytes == pytest.approx(2.5625 * qm_med)
+    assert plan_notrs_disk.host_bytes == pytest.approx(2.5625 * qm_med + 2.0 * m_med)
 
     # 4. Production 73k-site CUDA deck with realistic cuSOLVERMp workspace + contexts triggers Tier 2
     plan_t2 = screening_host_staging_plan(

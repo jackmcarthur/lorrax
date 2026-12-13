@@ -539,6 +539,7 @@ def _read_centroid_and_charge_stamps_from_open_h5(f):
 def read_restart_state_from_h5(filename, mesh_xy, *,
                                band_receipt=None, n_band_carrier=None,
                                retain_v_wedge=False,
+                               return_v_host_spill: bool = False,
                                validate_window: bool = False,
                                band_slices=None, n_rmu_logical=None):
     """Read raw parent faces (band-distributed) and canonical tensors through SlabIO.
@@ -647,9 +648,104 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
     from common.wfn_layout import psi_specs
     psi_nmu_spec, psi_mun_spec = psi_specs("face")
 
+    def _read_munu_v_host_spill(io):
+        from common.collectives import (
+            allocate_q_host_spill,
+            release_host_spill,
+            slice_host_spill,
+            write_q_host_slice,
+        )
+        ds = shapes["V_qmunu"]
+        n_q_disk = int(ds[0])
+        mu_disk = int(ds[-1])
+        dt = np.dtype(dtypes["V_qmunu"])
+        sh_v = NamedSharding(mesh_xy, P(None, "x", "y"))
+        v_spill = allocate_q_host_spill(
+            (n_q_disk, n_rmu_pad, n_rmu_pad), dt, sh_v, preallocate=False)
+        try:
+            with timing.section(
+                    "gw_jax.restart.read.V_qmunu", announce=True,
+                    label="restart 1-q host-stream read V_qmunu"):
+                for q_slot in range(n_q_disk):
+                    slab = read_1q_face_sharded(
+                        io, "V_qmunu", q_slot, mu_disk, n_rmu_pad, mesh_xy, dtype=dt)
+                    try:
+                        if q_slot == 0:
+                            authenticate_axis(
+                                slab, mu_axis, axis=-2,
+                                where="read_restart_state_from_h5 dataset 'V_qmunu'")
+                            authenticate_axis(
+                                slab, mu_axis, axis=-1,
+                                where="read_restart_state_from_h5 dataset 'V_qmunu'")
+                        write_q_host_slice(v_spill, q_slot, slab, delete=True)
+                    except BaseException:
+                        if isinstance(slab, jax.Array) and not slab.is_deleted():
+                            slab.delete()
+                        raise
+            tables = wedge_tables.get("V_qmunu")
+            if tables is None:
+                return v_spill
+            with timing.section(
+                    "gw_jax.restart.wedge_transform.V_qmunu", announce=True,
+                    label="restart wedge transform V_qmunu"):
+                t = tables.padded(int(n_rmu_pad))
+                if retain_v_wedge:
+                    from symmetry_maps import QirrOperator
+                    return QirrOperator.from_tables(v_spill, t)
+                # Unfold 1 q at a time directly into a full-zone QHostSpill (0 monolithic QM GPU alloc).
+                from symmetry_maps import unfold_isdf_operator
+                n_full = int(np.asarray(t.irr_idx_q).shape[0])
+                sym_perm_arr = np.asarray(t.sym_perm)
+                L_tbl_arr = np.asarray(t.L_table)
+                q_frac_arr = np.asarray(t.q_irr_frac, dtype=np.float64)
+                irr_arr = np.asarray(t.irr_idx_q, dtype=np.int32)
+                sym_arr = np.asarray(t.sym_idx_q, dtype=np.int32)
+                id_perm = np.arange(int(n_rmu_pad))
+                id_sym0 = (
+                    np.array_equal(sym_perm_arr[0], id_perm)
+                    and not np.any(L_tbl_arr[0])
+                )
+                full_spill = allocate_q_host_spill(
+                    (n_full, n_rmu_pad, n_rmu_pad), dt, sh_v, preallocate=False)
+                try:
+                    for q_full in range(n_full):
+                        p_i = int(irr_arr[q_full])
+                        sym_i = int(sym_arr[q_full])
+                        v_p = slice_host_spill(v_spill, p_i, p_i + 1)
+                        row_q = v_p
+                        try:
+                            if not (sym_i == 0 and id_sym0):
+                                row_q = unfold_isdf_operator(
+                                    v_p,
+                                    irr_idx=np.asarray([0], dtype=np.int32),
+                                    sym_idx=np.asarray([sym_i], dtype=np.int32),
+                                    sym_perm=sym_perm_arr,
+                                    L_table=L_tbl_arr,
+                                    q_irr_frac=q_frac_arr[p_i:p_i + 1],
+                                    mesh_xy=mesh_xy,
+                                    n_sym_spatial=int(t.n_sym_spatial),
+                                )
+                            write_q_host_slice(full_spill, q_full, row_q, delete=True)
+                        finally:
+                            if row_q is not v_p and isinstance(row_q, jax.Array) and not row_q.is_deleted():
+                                row_q.delete()
+                            if isinstance(v_p, jax.Array) and not v_p.is_deleted():
+                                v_p.delete()
+                    return full_spill
+                except BaseException:
+                    release_host_spill(full_spill)
+                    raise
+                finally:
+                    release_host_spill(v_spill)
+        except BaseException:
+            release_host_spill(v_spill)
+            raise
+
     def _read_munu(io, name):
         if name not in shapes:
             return None
+        if return_v_host_spill and name == "V_qmunu" and len(shapes[name]) == 3:
+            return _read_munu_v_host_spill(io)
         off, shape, spec = _munu_slab_request(shapes[name], n_rmu_pad)
         with timing.section(
                 f"gw_jax.restart.read.{name}", announce=True,
@@ -741,12 +837,13 @@ def read_restart_state_from_h5(filename, mesh_xy, *,
         G0_mu_nu = io.read_small("G0_mu_nu") if has_G0 else None
         enk_full = io.read_small("enk_full") if has_enk else None
 
+    from common.collectives import is_host_spill as _is_host_spill
     _ready_leaves = [
         getattr(x, "values", x)
         for x in (V_qmunu, S_qmunu, V0_noG0_munu,
                   psi_nmu_parent, psi_mun_parent,
                   psi_nmu_parent_T, psi_mun_parent_T)
-        if x is not None
+        if x is not None and not _is_host_spill(getattr(x, "values", x))
     ]
     if _ready_leaves:
         jax.block_until_ready(_ready_leaves)
@@ -861,7 +958,8 @@ def read_munu_tensor_from_h5(filename, name, mesh_xy, *, n_rmu_logical=None):
 
 
 def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
-                              n_rmu_logical=None, *, retain_v_wedge=False):
+                              n_rmu_logical=None, *, retain_v_wedge=False,
+                              return_v_host_spill: bool = False):
     """Return the canonical parent state namespace at the requested band layout. All μ axes are canonical and padded; GW packs them in its authenticated basis.
 
     Window authentication, geometry, Coulomb policy, and centroid/charge
@@ -882,6 +980,7 @@ def load_restart_state_from_h5(filename, mesh_xy, band_slices=None,
     return read_restart_state_from_h5(
         filename, mesh_xy, band_receipt=band_axis,
         retain_v_wedge=retain_v_wedge,
+        return_v_host_spill=bool(return_v_host_spill),
         validate_window=True,
         band_slices=band_slices,
         n_rmu_logical=n_rmu_logical)
@@ -1214,8 +1313,7 @@ def open_restart_bundle_v3_session(
                 for q0 in range(nq_w):
                     slab = _slice_host_spill(arr, q0, q0 + 1)
                     try:
-                        io.write_slab(name, slab, offset=(q0, 0, 0))
-                        io.sync_writes()
+                        write_1q_face_sharded(io, name, slab, mesh, offset_q=q0)
                     finally:
                         if isinstance(slab, jax.Array) and not slab.is_deleted():
                             slab.delete()
@@ -1250,14 +1348,28 @@ def open_restart_bundle_v3_session(
                                 n_sym_spatial=int(arr.n_sym_spatial),
                                 trs_rule=arr.trs_rule,
                             )
-                        io.write_slab(name, row_q, offset=(q_full, 0, 0))
-                        io.sync_writes()
+                        write_1q_face_sharded(io, name, row_q, mesh, offset_q=q_full)
                     finally:
                         if row_q is not v_p and isinstance(row_q, jax.Array) and not row_q.is_deleted():
                             row_q.delete()
                         if isinstance(v_p, jax.Array) and not v_p.is_deleted():
                             v_p.delete()
                         del row_q, v_p
+            elif (name in ("psi_parent_y", "psi_parent_y_transverse")
+                  and isinstance(arr, jax.Array) and arr.ndim == 4):
+                write_psi_parent_sharded(io, name, arr, mesh)
+            elif (name in ("V_qmunu", "S_qmunu", "V0_noG0_munu", "W0_qmunu")
+                  and isinstance(arr, jax.Array) and arr.ndim == 3
+                  and int(arr.nbytes) // max(1, int(mesh.size)) > 256 * 1024 * 1024):
+                nq_w = int(arr.shape[0])
+                for q0 in range(nq_w):
+                    slab = arr if nq_w == 1 else arr[q0:q0 + 1]
+                    try:
+                        write_1q_face_sharded(io, name, slab, mesh, offset_q=q0)
+                    finally:
+                        if slab is not arr and isinstance(slab, jax.Array) and not slab.is_deleted():
+                            slab.delete()
+                        del slab
             else:
                 io.write_slab(name, arr)
             _log_restart_write(name, shape, arr_dtype, _time.time() - _t0)
@@ -2494,6 +2606,384 @@ def read_1q_face_sharded(
                 break
             r0 = r0_eff + strip_rows
     return dst
+
+
+def _is_face_xy_spec(spec, ndim: int) -> bool:
+    """True when ``spec`` is ``P(None, 'x', 'y')`` (3D) or ``P(None, 'x', None, 'y')`` (4D)."""
+    if spec is None:
+        return False
+    raw = tuple(spec) + (None,) * max(0, ndim - len(spec))
+    def _norm(e):
+        if e is None:
+            return None
+        return (e,) if isinstance(e, str) else tuple(e)
+    normed = tuple(_norm(raw[i]) for i in range(ndim))
+    if ndim == 3:
+        return normed == (None, ("x",), ("y",))
+    if ndim == 4:
+        return normed == (None, ("x",), None, ("y",))
+    return False
+
+
+@functools.lru_cache(maxsize=32)
+def _strip_alltoall_whole_write_program(mesh_xy):
+    """Re-tile a whole ``P(None, 'x', 'y')`` 1-q face to ``P(None, ('x', 'y'), None)``."""
+    from jax import shard_map
+
+    def _local(face):
+        # face: (1, ml, nl) with ml % py == 0 -> (1, ml // py, py * nl)
+        return jax.lax.all_to_all(face, "y", split_axis=1, concat_axis=2, tiled=True)
+
+    sm = shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=P(None, "x", "y"),
+        out_specs=P(None, ("x", "y"), None),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P(None, ("x", "y"), None)))
+
+
+@functools.lru_cache(maxsize=32)
+def _strip_gather_1q_program(mesh_xy, strip_rows: int):
+    """Extract one contiguous ``P``-aligned row strip from a ``P(None, 'x', 'y')`` 1-q face."""
+    from jax import shard_map
+    from lxkit import ordered_psum_scatter
+
+    sr = int(strip_rows)
+    px = int(mesh_xy.shape["x"])
+
+    def _local(src, target_ix, local_r0):
+        # src: (1, ml, nl) at P(None, 'x', 'y') -> x_tile: (1, px * py * s, nl)
+        x_tile = jax.lax.dynamic_slice_in_dim(src, local_r0, sr, axis=1)
+        if px > 1:
+            masked = jnp.where(
+                jax.lax.axis_index("x") == target_ix,
+                x_tile,
+                jnp.zeros((), dtype=x_tile.dtype),
+            )
+            # Scatter target_ix's rows across 'x' -> (1, py * s, nl)
+            y_tile = ordered_psum_scatter(masked, "x", scatter_dimension=1, tiled=True)
+        else:
+            y_tile = x_tile
+        # Exchange 'y' -> (1, s, nu_pad) at P(None, ('x', 'y'), None)
+        return jax.lax.all_to_all(y_tile, "y", split_axis=1, concat_axis=2, tiled=True)
+
+    sm = shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, "x", "y"), P(), P()),
+        out_specs=P(None, ("x", "y"), None),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P(None, ("x", "y"), None)))
+
+
+def write_1q_face_sharded(
+    io,
+    dset: str,
+    slab_1q,
+    mesh,
+    *,
+    offset_q: int,
+    strip_bytes: int = 256 * 1024 * 1024,
+    valid_mu: int | None = None,
+    valid_nu: int | None = None,
+    sync: bool = True,
+) -> bool:
+    """Write ONE ``q`` face ``(1, mu_pad, nu_pad)`` from ``P(None, 'x', 'y')`` in bounded strips.
+
+    Mirrors :func:`read_1q_face_sharded`: splits ``mu_local`` rows into bounded
+    ``<= strip_bytes`` (default 256 MiB) ``P``-aligned row strips, exchanges into
+    ``P(None, ('x', 'y'), None)`` (contiguous file-order row ownership across all
+    ``P`` ranks), and calls ``io.write_slab(..., offset=(offset_q, r0, 0))`` so
+    ``SlabIO`` hits ``_file_order_plan == "as-is"`` independent Lustre writes with
+    bounded ``<= strip_bytes`` phdf5 staging RAM.
+
+    Returns ``True`` if all writes were synchronously drained before return, or
+    ``False`` when a small direct ``io.write_slab`` was left asynchronous
+    (``sync=False``).
+    """
+    q_idx = int(offset_q)
+    if (not isinstance(slab_1q, jax.Array) or slab_1q.ndim != 3
+            or int(slab_1q.shape[0]) != 1 or mesh is None):
+        io.write_slab(dset, slab_1q, offset=(q_idx, 0, 0))
+        if sync:
+            io.sync_writes()
+        return bool(sync)
+
+    mu_p = int(slab_1q.shape[1])
+    nu_p = int(slab_1q.shape[2])
+    px = int(mesh.shape["x"])
+    py = int(mesh.shape["y"])
+    world = px * py
+    ds_shape = getattr(getattr(io, "_backend", None), "_known_shape", lambda _n: None)(dset)
+    mu_l = (
+        int(valid_mu) if valid_mu is not None
+        else (int(ds_shape[1]) if (ds_shape is not None and len(ds_shape) == 3) else mu_p)
+    )
+    nu_l = (
+        int(valid_nu) if valid_nu is not None
+        else (int(ds_shape[2]) if (ds_shape is not None and len(ds_shape) == 3) else nu_p)
+    )
+    v_nu = min(nu_p, nu_l)
+    sh = getattr(slab_1q, "sharding", None)
+    spec = getattr(sh, "spec", None)
+    if world <= 1 or not isinstance(sh, NamedSharding) or not _is_face_xy_spec(spec, 3):
+        io.write_slab(
+            dset, slab_1q, offset=(q_idx, 0, 0),
+            valid_shape=(1, min(mu_p, mu_l), v_nu),
+        )
+        if sync:
+            io.sync_writes()
+        return bool(sync)
+
+    itemsize = int(np.dtype(slab_1q.dtype).itemsize)
+    face_bytes_per_rank = (mu_p * nu_p * itemsize) / max(world, 1)
+    # Small slabs (<= 64 MiB and <= strip_bytes) already hit _file_order_plan cleanly
+    # and preserve async overlap when sync=False.
+    if face_bytes_per_rank <= float(strip_bytes) and face_bytes_per_rank <= float(64 * 1024 * 1024):
+        io.write_slab(
+            dset, slab_1q, offset=(q_idx, 0, 0),
+            valid_shape=(1, min(mu_p, mu_l), v_nu),
+        )
+        if sync:
+            io.sync_writes()
+        return bool(sync)
+
+    if face_bytes_per_rank <= float(strip_bytes):
+        if mu_p % world == 0:
+            strip = _strip_alltoall_whole_write_program(mesh)(slab_1q)
+            try:
+                io.write_slab(
+                    dset, strip, offset=(q_idx, 0, 0),
+                    valid_shape=(1, min(mu_p, mu_l), v_nu),
+                )
+                io.sync_writes()
+            finally:
+                if isinstance(strip, jax.Array) and not strip.is_deleted():
+                    strip.delete()
+            return True
+        io.write_slab(
+            dset, slab_1q, offset=(q_idx, 0, 0),
+            valid_shape=(1, min(mu_p, mu_l), v_nu),
+        )
+        if sync:
+            io.sync_writes()
+        return bool(sync)
+
+    ml = mu_p // px
+    denom = max(1, int(px) * int(nu_p) * itemsize)
+    s_budget = max(1, int(strip_bytes) // denom)
+    if ml < world:
+        if mu_p % world != 0:
+            io.write_slab(
+                dset, slab_1q, offset=(q_idx, 0, 0),
+                valid_shape=(1, min(mu_p, mu_l), v_nu),
+            )
+            if sync:
+                io.sync_writes()
+            return bool(sync)
+        strip = _strip_alltoall_whole_write_program(mesh)(slab_1q)
+        try:
+            io.write_slab(
+                dset, strip, offset=(q_idx, 0, 0),
+                valid_shape=(1, min(mu_p, mu_l), v_nu),
+            )
+            io.sync_writes()
+        finally:
+            if isinstance(strip, jax.Array) and not strip.is_deleted():
+                strip.delete()
+        return True
+
+    s_max = max(1, ml // world)
+    s = min(s_max, s_budget)
+    strip_rows = world * s  # <= ml, multiple of P
+    gather_strip = _strip_gather_1q_program(mesh, strip_rows)
+    rep_sh = NamedSharding(mesh, P())
+    for target_ix in range(px):
+        slab_lo = target_ix * ml
+        if slab_lo >= mu_l:
+            break
+        slab_hi = slab_lo + ml
+        r0 = slab_lo
+        while r0 < min(slab_hi, mu_l):
+            r0_eff = min(r0, slab_hi - strip_rows)
+            valid_r = max(0, min(strip_rows, mu_l - r0_eff))
+            if valid_r > 0:
+                tx_dev = device_put_process_local_cached(np.int32(target_ix), rep_sh)
+                lr_dev = device_put_process_local_cached(np.int32(r0_eff - slab_lo), rep_sh)
+                strip = gather_strip(slab_1q, tx_dev, lr_dev)
+                try:
+                    io.write_slab(
+                        dset, strip, offset=(q_idx, r0_eff, 0),
+                        valid_shape=(1, valid_r, v_nu),
+                    )
+                    io.sync_writes()
+                finally:
+                    if isinstance(strip, jax.Array) and not strip.is_deleted():
+                        strip.delete()
+                    del strip
+            if r0_eff + strip_rows >= slab_hi:
+                break
+            r0 = r0_eff + strip_rows
+    return True
+
+
+@functools.lru_cache(maxsize=32)
+def _strip_alltoall_whole_psi_program(mesh_xy):
+    """Re-tile a 4D ``P(None, 'x', None, 'y')`` psi slab to ``P(None, ('x', 'y'), None, None)``."""
+    from jax import shard_map
+
+    def _local(psi_k):
+        return jax.lax.all_to_all(psi_k, "y", split_axis=1, concat_axis=3, tiled=True)
+
+    sm = shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=P(None, "x", None, "y"),
+        out_specs=P(None, ("x", "y"), None, None),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P(None, ("x", "y"), None, None)))
+
+
+@functools.lru_cache(maxsize=32)
+def _strip_gather_psi_1k_program(mesh_xy, strip_bands: int):
+    """Extract one ``P``-aligned band strip from a 1-k ``P(None, 'x', None, 'y')`` psi slab."""
+    from jax import shard_map
+    from lxkit import ordered_psum_scatter
+
+    sb = int(strip_bands)
+    px = int(mesh_xy.shape["x"])
+
+    def _local(psi_k, target_ix, local_b0):
+        x_tile = jax.lax.dynamic_slice_in_dim(psi_k, local_b0, sb, axis=1)
+        if px > 1:
+            masked = jnp.where(
+                jax.lax.axis_index("x") == target_ix,
+                x_tile,
+                jnp.zeros((), dtype=x_tile.dtype),
+            )
+            y_tile = ordered_psum_scatter(masked, "x", scatter_dimension=1, tiled=True)
+        else:
+            y_tile = x_tile
+        return jax.lax.all_to_all(y_tile, "y", split_axis=1, concat_axis=3, tiled=True)
+
+    sm = shard_map(
+        _local, mesh=mesh_xy,
+        in_specs=(P(None, "x", None, "y"), P(), P()),
+        out_specs=P(None, ("x", "y"), None, None),
+        check_vma=False,
+    )
+    return jax.jit(sm, out_shardings=NamedSharding(mesh_xy, P(None, ("x", "y"), None, None)))
+
+
+def write_psi_parent_sharded(
+    io,
+    dset: str,
+    psi,
+    mesh,
+    *,
+    strip_bytes: int = 256 * 1024 * 1024,
+) -> bool:
+    """Write 4D ``psi_parent_y`` ``(nk, nb_pad, ns, mu_pad)`` bounded by ``strip_bytes``/rank."""
+    if not isinstance(psi, jax.Array) or psi.ndim != 4 or mesh is None:
+        io.write_slab(dset, psi)
+        return False
+    nk, nb_p, ns, mu_p = (int(d) for d in psi.shape)
+    px = int(mesh.shape["x"])
+    py = int(mesh.shape["y"])
+    world = px * py
+    itemsize = int(np.dtype(psi.dtype).itemsize)
+    local_bytes = (nk * nb_p * ns * mu_p * itemsize) / max(world, 1)
+    sh = getattr(psi, "sharding", None)
+    spec = getattr(sh, "spec", None)
+    if (world <= 1 or local_bytes <= float(strip_bytes)
+            or not isinstance(sh, NamedSharding) or not _is_face_xy_spec(spec, 4)):
+        io.write_slab(dset, psi)
+        return False
+
+    ds_shape = getattr(getattr(io, "_backend", None), "_known_shape", lambda _n: None)(dset)
+    nk_l = int(ds_shape[0]) if (ds_shape is not None and len(ds_shape) == 4) else nk
+    nb_l = int(ds_shape[1]) if (ds_shape is not None and len(ds_shape) == 4) else nb_p
+    ns_l = int(ds_shape[2]) if (ds_shape is not None and len(ds_shape) == 4) else ns
+    mu_l = int(ds_shape[3]) if (ds_shape is not None and len(ds_shape) == 4) else mu_p
+    v_ns, v_mu = min(ns, ns_l), min(mu_p, mu_l)
+    per_k_bytes = (nb_p * ns * mu_p * itemsize) / max(world, 1)
+
+    if per_k_bytes <= float(strip_bytes) and nb_p % world == 0:
+        k_chunk = max(1, min(nk_l, int(strip_bytes) // max(1, int(per_k_bytes))))
+        to_rows = _strip_alltoall_whole_psi_program(mesh)
+        for k0 in range(0, nk_l, k_chunk):
+            k1 = min(nk_l, k0 + k_chunk)
+            sub = psi if (k0 == 0 and k1 == nk) else psi[k0:k1]
+            strip = None
+            try:
+                strip = to_rows(sub)
+                io.write_slab(
+                    dset, strip, offset=(k0, 0, 0, 0),
+                    valid_shape=(k1 - k0, min(nb_p, nb_l), v_ns, v_mu),
+                )
+                io.sync_writes()
+            finally:
+                if isinstance(strip, jax.Array) and not strip.is_deleted():
+                    strip.delete()
+                if sub is not psi and isinstance(sub, jax.Array) and not sub.is_deleted():
+                    sub.delete()
+        return True
+
+    nb_loc = nb_p // px
+    if nb_loc >= world:
+        denom = max(1, int(px) * int(ns) * int(mu_p) * itemsize)
+        s_budget = max(1, int(strip_bytes) // denom)
+        s = min(max(1, nb_loc // world), s_budget)
+        strip_b = world * s
+        gather_b = _strip_gather_psi_1k_program(mesh, strip_b)
+        rep_sh = NamedSharding(mesh, P())
+        for k in range(nk_l):
+            psi_k = psi if nk == 1 else psi[k:k + 1]
+            try:
+                for target_ix in range(px):
+                    slab_lo = target_ix * nb_loc
+                    if slab_lo >= nb_l:
+                        break
+                    slab_hi = slab_lo + nb_loc
+                    b0 = slab_lo
+                    while b0 < min(slab_hi, nb_l):
+                        b0_eff = min(b0, slab_hi - strip_b)
+                        valid_b = max(0, min(strip_b, nb_l - b0_eff))
+                        if valid_b > 0:
+                            tx_dev = device_put_process_local_cached(np.int32(target_ix), rep_sh)
+                            lb_dev = device_put_process_local_cached(np.int32(b0_eff - slab_lo), rep_sh)
+                            strip = gather_b(psi_k, tx_dev, lb_dev)
+                            try:
+                                io.write_slab(
+                                    dset, strip, offset=(k, b0_eff, 0, 0),
+                                    valid_shape=(1, valid_b, v_ns, v_mu),
+                                )
+                                io.sync_writes()
+                            finally:
+                                if isinstance(strip, jax.Array) and not strip.is_deleted():
+                                    strip.delete()
+                                del strip
+                        if b0_eff + strip_b >= slab_hi:
+                            break
+                        b0 = b0_eff + strip_b
+            finally:
+                if psi_k is not psi and isinstance(psi_k, jax.Array) and not psi_k.is_deleted():
+                    psi_k.delete()
+        return True
+
+    for k in range(nk_l):
+        psi_k = psi if nk == 1 else psi[k:k + 1]
+        try:
+            io.write_slab(
+                dset, psi_k, offset=(k, 0, 0, 0),
+                valid_shape=(1, min(nb_p, nb_l), v_ns, v_mu),
+            )
+            io.sync_writes()
+        finally:
+            if psi_k is not psi and isinstance(psi_k, jax.Array) and not psi_k.is_deleted():
+                psi_k.delete()
+    return True
 
 
 def read_raw_parent_psi_slice(
