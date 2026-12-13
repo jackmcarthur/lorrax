@@ -297,11 +297,17 @@ def _put_block(eta, M, eb, mb, start, *, axis_eta, axis_m):
     return eta, M
 
 
-def propagator_vectors(ctx, U, coef, *, block_bytes=6e9):
+def propagator_vectors(ctx, U, coef, *, block_bytes=6e9, keep_eta=True):
     """Pass-1 form: ``(eta (N_s, nk, r, ns, ngk), M (N_s, nk, r, r))``; p H-applications per vector.
 
     The Chebyshev recurrence runs on column blocks of U (independent columns),
-    sized so the block's accumulators fit ``block_bytes``.
+    sized so the block's accumulators fit ``block_bytes``.  ``keep_eta=False``
+    (the one-block closure on the vector route, deck ``high_band_cheb_route =
+    vectors``): each block's eta is contracted into M and dropped, so memory is
+    one block's accumulators and the returned eta is None.  Against the Gram
+    moments (:func:`propagator_moments`, ceil(p/2) applications but two r x r x n
+    inner products per step) this route pays p applications and ONE r x r x n
+    contraction per term: fewer flops once r exceeds ~(H-apply flops)/(16 n).
     """
     from . import high_band_response as hbr
     arr = ctx["arr"]
@@ -314,15 +320,20 @@ def propagator_vectors(ctx, U, coef, *, block_bytes=6e9):
     nb = -(-r // nblk)
     pad = nblk * nb - r
     Up = jnp.pad(U, ((0, 0), (0, pad), (0, 0), (0, 0))) if pad else U
-    eta = jnp.zeros((n_s,) + Up.shape, jnp.complex128)
+    eta = jnp.zeros((n_s,) + Up.shape, jnp.complex128) if keep_eta else None
     M = jnp.zeros((n_s, nk, r, nblk * nb), jnp.complex128)
     for i in range(nblk):
         eb, mb = _pass_vectors(U, Up[:, i * nb:(i + 1) * nb], coef, arr["a"], arr["b"],
                                hbr._h_args(arr), arr["psi_L"], arr["e_L"], arr["lam_star"],
                                sphere_tx=ctx["sphere_tx"], vector_batch=ctx["vector_batch"])
-        eta, M = _put_block(eta, M, eb, mb, i * nb, axis_eta=2, axis_m=3)
+        if keep_eta:
+            eta, M = _put_block(eta, M, eb, mb, i * nb, axis_eta=2, axis_m=3)
+        else:
+            del eb
+            M = jax.lax.dynamic_update_slice_in_dim(M, mb, i * nb, 3)
     if pad:
-        eta, M = eta[:, :, :r], M[..., :r]
+        eta = eta[:, :, :r] if keep_eta else None
+        M = M[..., :r]
     return eta, M
 
 
@@ -574,7 +585,7 @@ def _reuse_basis(U1, U2, R2, tol=1e-9):
 
 def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None, block=None,
                        two_blocks=True, report=None, mesh=None, xi_io=None, orbit=None,
-                       shared=False, sigma=False, star=None):
+                       shared=False, sigma=False, star=None, route="moments"):
     """B_H - V on every wedge q for every GN frequency u in ``freqs`` (Ry).
 
     Parameters
@@ -589,6 +600,9 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         moments when the sources span Q), back-projection of KF, pass 2.
         False (deck ``high_band_galerkin_blocks = 1``) — span{F} only: pass-1
         Gram moments, no back-projection, no pass 2 (B_H to ~3e-4).
+    route : ``"moments"`` (default) or ``"vectors"`` (deck ``high_band_cheb_route``):
+        how the one-block pass-1 M is formed (:func:`propagator_vectors`
+        with ``keep_eta=False``: p applications, no per-step Gram).
     mesh : Mesh or None — the Chebyshev passes shard the k' rows over it
         (``chebyshev_moments_high(mesh=)``); the other stages run on one device.
 
@@ -648,7 +662,10 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     del cells
     t0 = tick("sources1", t0)
     invariant = spans_q_space(ctx, rk1)
-    if invariant or not two_blocks:     # one block: the forms need M only (no eta)
+    if not two_blocks and route == "vectors":    # one block, vector route: M only, eta dropped
+        eta, M1 = propagator_vectors(ctx, U1, kern["coef"], keep_eta=False)
+        n_app = int(kern["degree"])
+    elif invariant or not two_blocks:     # one block: the forms need M only (no eta)
         M1 = propagator_moments(ctx, U1, kern["coef"], mesh=mesh)
         eta = U1
         n_app = (int(kern["degree"]) + 1) // 2
@@ -795,6 +812,7 @@ def prepare_state(ctx, fields, config, *, mesh=None, wfn=None, sym=None, wedge_t
                 kernel_rtol=(float(getattr(config.screening, "high_band_kernel_rtol", 0.0))
                              or min(1e-9, float(config.screening.high_band_tol))),
                 two_blocks=int(getattr(config.screening, "high_band_galerkin_blocks", 2)) >= 2,
+                route=str(getattr(config.screening, "high_band_cheb_route", "moments")),
                 xi_io=cg.xi_file_io(config, wfn), shared=True, sigma=t3, orbit=orbit, star=star)
 
 
@@ -814,6 +832,7 @@ def wedge_corrections(state, z, *, stats=None, role=""):
         corr, st = compressed_closure(state["ctx"], state["fields"], state["freqs"],
                                       n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
                                       two_blocks=state.get("two_blocks", True),
+                                      route=state.get("route", "moments"),
                                       report=rep, mesh=state.get("mesh"),
                                       xi_io=state.get("xi_io"), shared=state.get("shared", False),
                                       sigma=state.get("sigma", False), orbit=state.get("orbit"),

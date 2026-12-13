@@ -1784,6 +1784,12 @@ _DEFAULTS = {
     #        back-projection: ~1/3 of the screening H applications; B_H error
     #        ~3e-4, oracle/SCREENING_SCALING.md section 1a).
     "high_band_galerkin_blocks": 2,
+    #   high_band_cheb_route: "moments" (DEFAULT) | "vectors" -- how the
+    #        one-block compressed closure forms U^dag A_s(H) U: Gram moments
+    #        (ceil(p/2) H applications, two r x r x n inner products per step) or
+    #        the vector recurrence (p applications, one r x r x n contraction per
+    #        term at the end; streamed in column blocks, no eta kept).
+    "high_band_cheb_route": "moments",
     #   high_band_spectral: "chebyshev" (DEFAULT) | "dense" | "auto" -- the
     #        spectral route of the Chebyshev / compressed / Sigma-tail kernels:
     #        chebyshev = the polynomial recurrence (the production route: H
@@ -2231,6 +2237,7 @@ _NORMALIZE_STR = {
     "screening_high_band",
     "sigma_high_band",
     "high_band_spectral",
+    "high_band_cheb_route",
     "high_band_h_precision",
     "band_extrapolation_estimator",
     "band_extrapolation_bracket_scheme",
@@ -3061,6 +3068,7 @@ def _input_response(
         high_band_max_degree=int(params["high_band_max_degree"]),
         high_band_xi_per_mu=float(params["high_band_xi_per_mu"]),
         high_band_galerkin_blocks=int(params["high_band_galerkin_blocks"]),
+        high_band_cheb_route=str(params["high_band_cheb_route"]).strip().lower(),
         high_band_spectral=str(params["high_band_spectral"]).strip().lower(),
         high_band_dense_max_dim=int(params["high_band_dense_max_dim"]),
         high_band_h_precision=str(params["high_band_h_precision"]).strip().lower(),
@@ -4558,6 +4566,8 @@ class ScreeningConfig:
     high_band_xi_per_mu: float = 4.0
     # compressed backend: Galerkin blocks (2 = span{F, KF}; 1 = span{F}).
     high_band_galerkin_blocks: int = 2
+    # one-block pass-1 route: Gram moments | vector recurrence
+    high_band_cheb_route: str = "moments"
     # Spectral route of the high-band kernels (chebyshev = production; dense /
     # auto = validation oracles on tiny cells) and the auto threshold on
     # nspinor*ngkmax (gw.high_band_response.spectral_backend).
@@ -4609,6 +4619,10 @@ class ScreeningConfig:
             raise ValueError(
                 f"GATE high_band_cheb_adaptive_range: got high_band_cheb_adaptive = "
                 f"{self.high_band_cheb_adaptive}; want 0 (off) or a window W >= 1")
+        if self.high_band_cheb_route not in ("moments", "vectors"):
+            raise ValueError(
+                f"GATE high_band_cheb_route_value: got high_band_cheb_route = "
+                f"{self.high_band_cheb_route!r}; want moments | vectors")
         if int(self.high_band_galerkin_blocks) not in (1, 2):
             raise ValueError(
                 f"GATE high_band_galerkin_blocks_value: got high_band_galerkin_blocks = "
