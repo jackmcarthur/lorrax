@@ -1778,13 +1778,21 @@ _DEFAULTS = {
     "high_band_inner_max_iter": 2000,
     "high_band_max_degree": 5000,
     "high_band_xi_per_mu": 4.0,
-    #   high_band_spectral: "auto" (DEFAULT) | "dense" | "chebyshev" -- the
+    #   high_band_galerkin_blocks: Krylov blocks of the compressed backend's
+    #        Galerkin closure: 2 (DEFAULT) = span{F, KF} (back-projection and a
+    #        second source pass); 1 = span{F} only (pass-1 moments, no
+    #        back-projection: ~1/3 of the screening H applications; B_H error
+    #        ~3e-4, oracle/SCREENING_SCALING.md section 1a).
+    "high_band_galerkin_blocks": 2,
+    #   high_band_spectral: "chebyshev" (DEFAULT) | "dense" | "auto" -- the
     #        spectral route of the Chebyshev / compressed / Sigma-tail kernels:
+    #        chebyshev = the polynomial recurrence (the production route: H
+    #        applications on N_mu x N_G-class blocks, no N_G^2 object);
     #        dense = one eigendecomposition of the dense lifted H per k'
-    #        (exact; no H applications), chebyshev = the polynomial
-    #        recurrence; auto = dense when nspinor*ngkmax <=
-    #        high_band_dense_max_dim.
-    "high_band_spectral": "auto",
+    #        (exact; a TEST / VALIDATION ORACLE for tiny cells only, never
+    #        chosen unless set); auto = dense when nspinor*ngkmax <=
+    #        high_band_dense_max_dim (validation only, like dense).
+    "high_band_spectral": "chebyshev",
     "high_band_dense_max_dim": 8000,
     #   high_band_h_precision: "fp64" (DEFAULT) | "fp32" -- precision of the H
     #        application inside the Chebyshev recurrence (accumulation FP64).
@@ -3046,6 +3054,7 @@ def _input_response(
         high_band_inner_max_iter=int(params["high_band_inner_max_iter"]),
         high_band_max_degree=int(params["high_band_max_degree"]),
         high_band_xi_per_mu=float(params["high_band_xi_per_mu"]),
+        high_band_galerkin_blocks=int(params["high_band_galerkin_blocks"]),
         high_band_spectral=str(params["high_band_spectral"]).strip().lower(),
         high_band_dense_max_dim=int(params["high_band_dense_max_dim"]),
         high_band_h_precision=str(params["high_band_h_precision"]).strip().lower(),
@@ -4540,9 +4549,12 @@ class ScreeningConfig:
     high_band_max_degree: int = 5000
     # compressed backend: interpolation points per centroid (N_xi / N_mu).
     high_band_xi_per_mu: float = 4.0
-    # Spectral route of the high-band kernels (auto | dense | chebyshev) and
-    # the auto threshold on nspinor*ngkmax (gw.high_band_response.spectral_backend).
-    high_band_spectral: str = "auto"
+    # compressed backend: Galerkin blocks (2 = span{F, KF}; 1 = span{F}).
+    high_band_galerkin_blocks: int = 2
+    # Spectral route of the high-band kernels (chebyshev = production; dense /
+    # auto = validation oracles on tiny cells) and the auto threshold on
+    # nspinor*ngkmax (gw.high_band_response.spectral_backend).
+    high_band_spectral: str = "chebyshev"
     high_band_dense_max_dim: int = 8000
     # Chebyshev-route H-apply precision (fp64 | fp32) and the kernel/Laplace
     # tolerance of the compressed and Sigma-tail kernels (0 = their defaults).
@@ -4584,6 +4596,10 @@ class ScreeningConfig:
             raise ValueError(
                 f"GATE high_band_xi_per_mu_range: got high_band_xi_per_mu = "
                 f"{self.high_band_xi_per_mu}; want > 0 (N_xi / N_mu)")
+        if int(self.high_band_galerkin_blocks) not in (1, 2):
+            raise ValueError(
+                f"GATE high_band_galerkin_blocks_value: got high_band_galerkin_blocks = "
+                f"{self.high_band_galerkin_blocks}; want 1 (span F) or 2 (span F, KF)")
         if not 0.0 < float(self.high_band_tol) < 1.0:
             raise ValueError(
                 f"GATE high_band_tol_range: got high_band_tol = "

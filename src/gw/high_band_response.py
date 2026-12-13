@@ -132,7 +132,7 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
                                spectral_margin: float = 0.0,
                                degenerate_tol: float = 1e-6,
                                vector_batch: int | None = None,
-                               vnl_setup=None, spectral: str = "auto",
+                               vnl_setup=None, spectral: str = "chebyshev",
                                dense_max_dim: int | None = None,
                                dense_cache_bytes: float | None = None,
                                h_precision: str = "fp64"):
@@ -166,8 +166,9 @@ def assemble_high_band_context(H_list, kvecs, psi_L, e_L, *, n_occ, crystal,
         (None when not given) for consumers that need the radial projector
         tables, e.g. the k·p head source (∂V_NL/∂k).
     spectral, dense_max_dim, dense_cache_bytes : the spectral route of the
-        moments / χ_H kernels (``ctx['spectral_backend']``: auto | dense |
-        chebyshev; :func:`spectral_backend`), the auto threshold on
+        moments / χ_H kernels (``ctx['spectral_backend']``: chebyshev
+        (default, production) | dense | auto (validation oracles on tiny
+        cells); :func:`spectral_backend`), the auto threshold on
         ns·ngkmax (default :data:`DENSE_MAX_DIM`) and the per-device bytes the
         cached dense eigenvectors may hold (default :data:`DENSE_CACHE_BYTES`).
 
@@ -313,7 +314,7 @@ def assemble_high_band_context_sharded(row_inputs, kvecs, *, n_occ, crystal, mes
                                        spectral_margin: float = 0.0,
                                        degenerate_tol: float = 1e-6,
                                        vector_batch: int | None = None,
-                                       vnl_setup=None, spectral: str = "auto",
+                                       vnl_setup=None, spectral: str = "chebyshev",
                                        dense_max_dim: int | None = None,
                                        dense_cache_bytes: float | None = None,
                                        h_precision: str = "fp64"):
@@ -479,7 +480,7 @@ def assemble_high_band_context_sharded(row_inputs, kvecs, *, n_occ, crystal, mes
 
 
 def _spectral_keys(spectral, dense_max_dim, dense_cache_bytes, h_precision="fp64"):
-    spectral = str(spectral or "auto").strip().lower()
+    spectral = str(spectral or "chebyshev").strip().lower()
     h_precision = str(h_precision or "fp64").strip().lower()
     if h_precision not in H_PRECISIONS:
         raise ValueError(f"GATE high_band_h_precision_value: got {h_precision!r}; want one "
@@ -1767,10 +1768,12 @@ _DENSE_DIAG = ("x_min", "x_max", "retained_leak", "retained_dlam", "n_window",
 def spectral_backend(ctx, backend=None):
     """``"dense"`` or ``"chebyshev"``: the route of the spectral kernels on this context.
 
-    ``backend`` (default ``ctx['spectral_backend']``, else ``"auto"``):
-    ``"auto"`` is dense when ``ns·ngkmax ≤ ctx['dense_max_dim']``
-    (default :data:`DENSE_MAX_DIM`)."""
-    b = str(backend or ctx.get("spectral_backend") or "auto").strip().lower()
+    ``backend`` (default ``ctx['spectral_backend']``, else ``"chebyshev"``, the
+    production route): ``"dense"`` and ``"auto"`` (dense when ``ns·ngkmax ≤
+    ctx['dense_max_dim']``, default :data:`DENSE_MAX_DIM`) are validation
+    oracles for tiny cells — a dense H_k is an N_G² object — and run only when
+    asked for."""
+    b = str(backend or ctx.get("spectral_backend") or "chebyshev").strip().lower()
     if b not in SPECTRAL_BACKENDS:
         raise ValueError(f"GATE high_band_spectral_value: got {b!r}; want one of "
                          f"{SPECTRAL_BACKENDS}")
@@ -2323,7 +2326,7 @@ def build_high_band_context(wfn, meta, config, *, n_retained, spectral_margin=0.
     pseudo_dir = pseudo_dir or getattr(config, "pseudo_dir", None) or save_dir
     n_occ = int(meta.nelec if n_occ is None else n_occ)
     scr = getattr(config, "screening", None)
-    skw = dict(spectral=spectral or getattr(scr, "high_band_spectral", None) or "auto",
+    skw = dict(spectral=spectral or getattr(scr, "high_band_spectral", None) or "chebyshev",
                dense_max_dim=dense_max_dim or getattr(scr, "high_band_dense_max_dim", None),
                h_precision=getattr(scr, "high_band_h_precision", None) or "fp64")
     whole = not (mesh is not None and mesh.devices.size > 1)

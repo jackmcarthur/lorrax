@@ -585,6 +585,10 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
         (:func:`gw.screening_sternheimer.high_band_fields`).
     freqs : sequence of u >= 0 (z = i u), Ry.
     n_xi : int — interpolation points per pass (N_xi).
+    two_blocks : True (default) — Galerkin on span{F, KF}: pass-1 vectors (or
+        moments when the sources span Q), back-projection of KF, pass 2.
+        False (deck ``high_band_galerkin_blocks = 1``) — span{F} only: pass-1
+        Gram moments, no back-projection, no pass 2 (B_H to ~3e-4).
     mesh : Mesh or None — the Chebyshev passes shard the k' rows over it
         (``chebyshev_moments_high(mesh=)``); the other stages run on one device.
 
@@ -629,6 +633,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     if all(int(Q.shape[1]) == int(np.sum(np.asarray(f["sqrt_v"]) > 0))
            for Q, f in zip(Qf, fields)):
         two_blocks = False            # span F = every v > 0 row (range of K): j = 1 is exact
+    st["galerkin_blocks"] = 2 if two_blocks else 1
 
     def tick(name, t0):
         st["times"][name] = st["times"].get(name, 0.0) + time.perf_counter() - t0
@@ -643,7 +648,7 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     del cells
     t0 = tick("sources1", t0)
     invariant = spans_q_space(ctx, rk1)
-    if invariant:
+    if invariant or not two_blocks:     # one block: the forms need M only (no eta)
         M1 = propagator_moments(ctx, U1, kern["coef"], mesh=mesh)
         eta = U1
         n_app = (int(kern["degree"]) + 1) // 2
@@ -733,7 +738,8 @@ def compressed_closure(ctx, fields, freqs, *, n_xi, kernel_rtol=1e-9, tile=None,
     st["seconds"] = time.perf_counter() - t_all
     if report is not None:
         report.update(st)
-    log.info(f"  [high-band compressed] N_xi {n_xi}, terms {kern['n_terms']} (degree "
+    log.info(f"  [high-band compressed] N_xi {n_xi}, Galerkin blocks {st['galerkin_blocks']}, "
+             f"terms {kern['n_terms']} (degree "
              f"{kern['degree']}), source rank {st['source_rank1']}, block-2 dims "
              f"{st.get('block2_dims')}, H-applies {st['h_applies1']} + "
              f"{st.get('h_applies2', 0)}, {st['seconds']:.1f} s "
@@ -788,6 +794,7 @@ def prepare_state(ctx, fields, config, *, mesh=None, wfn=None, sym=None, wedge_t
     return dict(ctx=ctx, fields=fields, freqs=us, n_xi=min(n_xi, grid_n), cache={}, mesh=mesh,
                 kernel_rtol=(float(getattr(config.screening, "high_band_kernel_rtol", 0.0))
                              or min(1e-9, float(config.screening.high_band_tol))),
+                two_blocks=int(getattr(config.screening, "high_band_galerkin_blocks", 2)) >= 2,
                 xi_io=cg.xi_file_io(config, wfn), shared=True, sigma=t3, orbit=orbit, star=star)
 
 
@@ -806,6 +813,7 @@ def wedge_corrections(state, z, *, stats=None, role=""):
         rep = {}
         corr, st = compressed_closure(state["ctx"], state["fields"], state["freqs"],
                                       n_xi=state["n_xi"], kernel_rtol=state["kernel_rtol"],
+                                      two_blocks=state.get("two_blocks", True),
                                       report=rep, mesh=state.get("mesh"),
                                       xi_io=state.get("xi_io"), shared=state.get("shared", False),
                                       sigma=state.get("sigma", False), orbit=state.get("orbit"),
