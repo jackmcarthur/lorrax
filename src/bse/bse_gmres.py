@@ -406,15 +406,26 @@ def harvest_spectral_deflation(matvec, diag_h, z, operands, seed, *,
     Returns ``((U, C), ritz)``: ``ritz`` are the Ritz values of ``H_m`` on the
     host (for the log).  Cost: ``n_arnoldi`` matvecs once per ``(q, z)``.
     """
-    m = int(n_arnoldi)
+    n_dim = int(seed.size)
+    m = min(int(n_arnoldi), max(1, n_dim))
     program = _get_deflation_arnoldi(matvec, seed, n_arnoldi=m)
     V, H = program(seed, diag_h, jnp.asarray(z, dtype=jnp.complex128), operands)
     from common.collectives import gather_to_host
-    Hm = np.asarray(gather_to_host(H))[:m, :m]
+    H_full = np.asarray(gather_to_host(H))
+    # Truncate at happy Arnoldi breakdown so zero tail columns never pollute Ritz vectors.
+    sub = np.abs(np.diag(H_full[1:m + 1, :m]))
+    scale_h = max(float(np.max(np.abs(H_full[:m, :m]))), 1e-30)
+    bd = np.flatnonzero(sub <= 1e-13 * scale_h)
+    m_eff = int(bd[0]) + 1 if bd.size else m
+    Hm = H_full[:m_eff, :m_eff]
+    r_eff = min(int(rank), max(1, m_eff))
     ritz, S = np.linalg.eig(Hm)
-    order = np.argsort(np.abs(ritz - 1.0))[::-1][:int(rank)]
+    order = np.argsort(np.abs(ritz - 1.0))[::-1][:r_eff]
     Qk, _ = np.linalg.qr(S[:, order])
     T = Qk.conj().T @ Hm @ Qk
+    svals = np.linalg.svd(T, compute_uv=False)
+    if svals.size == 0 or svals[-1] <= 1e-12 * max(float(svals[0]), 1e-30):
+        return None, ritz
     C = np.linalg.inv(T) - np.eye(Qk.shape[1])
     # Host factors enter as numpy (replicated constants on every process),
     # never as a process-local jax.Array mixed into a global computation.
@@ -426,60 +437,40 @@ def harvest_spectral_deflation(matvec, diag_h, z, operands, seed, *,
     return (U, np.ascontiguousarray(C, dtype=np.complex128)), ritz
 
 
-@jax.jit(static_argnames=("matvec", "max_iter", "resid_relative_to", "rhs_axis"))
+DEFAULT_GMRES_RESTART = 48
+
+
+@jax.jit(static_argnames=("matvec", "max_iter", "resid_relative_to", "rhs_axis",
+                          "m_restart", "independent_batch_axis"))
 def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
                       x0=None, resid_relative_to: str = "b", deflation=None,
-                      rhs_axis: int | None = None):
-    """Diagonally right-preconditioned GMRES with a while-loop early exit.
+                      rhs_axis: int | None = None,
+                      m_restart: int | None = None,
+                      independent_batch_axis: int | None = None):
+    """Diagonally right-preconditioned restarted GMRES (single or batched independent).
 
     Pure function of its RUNTIME args ``(b, diag_h, z, operands, tol, x0)``;
-    ``matvec`` / ``max_iter`` / ``resid_relative_to`` are the static structure.
-    ``operands`` is the :func:`matvec_operands` 10-tuple — threading it as an
-    argument (not a closed-over ``data`` dict) is why one compiled solve serves
-    every q / omega (see :func:`_get_gmres_solver`).  ``tol`` may be a traced
-    scalar, so a caller may sweep it without recompiling.  Returns
-    ``(x, k_iters)``.
+    ``matvec`` / ``max_iter`` / ``resid_relative_to`` / ``m_restart`` /
+    ``independent_batch_axis`` are the static structure.
 
-    When ``rhs_axis`` is given (e.g. ``0`` for ``(p, c, v, k)`` or ``1`` for
-    ``(2, p, c, v, k)``), delegates to :func:`gmres_solve_block` so all ``p``
-    right-hand sides share one block-Krylov subspace and one matvec per step.
-
-    ``x0`` — the initial guess, RUNTIME.  ``None`` keeps the historical
-    Jacobi-shaped start ``M^{-1} b``.  That start is not always an improvement
-    on zero: on the ladder screening operator it was MEASURED to make
-    ``||r0||`` 8-11x ``||b||`` (opt_shifts, 2026-08-16), i.e. the "initial
-    guess" is an order of magnitude WORSE than starting from nothing, so a
-    caller that wants ``x0 = 0`` can now ask for it.
-
-    ``deflation`` — ``None`` (the diagonal preconditioner alone, the
-    historical program) or the ``(U, C)`` pair of
-    :func:`harvest_spectral_deflation`, applied inside the same right
-    preconditioner by :func:`apply_spectral_deflation`.  RUNTIME: one compiled
-    program per pytree shape, and every column of a ``(q, z)`` reuses it.
-
-    ``resid_relative_to`` — the denominator of the early-exit test.
-
-    * ``"b"`` (DEFAULT since 2026-08-16): exit on ``||r_k|| <= tol * ||b||``,
-      which is what every caller in this tree writes down when it passes a
-      ``tol``, and what the true-residual gates then measure.
-    * ``"r0"``: the historical behaviour — ``||r_k|| <= tol * ||r_0||`` with
-      ``r_0`` the residual of the PRECONDITIONED start above.  Because that
-      start is the bad one, callers were delivered a residual ~10x LOOSER than
-      the number they passed (measured four independent times on the ladder
-      operator: nominal 1e-9, delivered true 1.08e-8).  Kept only so the change
-      can be A/B'd; it is a defect, not a mode.
-
-    ACTIVE-PREFIX CGS2 + O(k^2) GIVENS TRIANGULAR SOLVE.  Orthogonalization
-    uses two classical Gram-Schmidt passes (CGS2) over a logarithmic
-    power-of-two active prefix ``V[:bsize]`` (reading ``<= 2*(k+1)`` rows
-    instead of all ``max_iter+1`` rows) with one collective per pass and zero
-    host round-trips.  The accumulated Givens transform maintains the exact
-    upper-triangular factor ``R = Q H`` and rotated right-hand side
-    ``g_rot = Q (beta e_0)`` on the same active prefix; at convergence
-    ``R[:k, :k] y = g_rot[:k]`` is solved in ``O(k^2)`` via active-prefix
-    ``solve_triangular`` (falling back to ``lstsq_hessenberg_local`` only on
-    rank-deficient / near-singular ``R``), and ``Z y`` reads only the active
-    prefix of ``Z``.
+    Key properties:
+    * **No ``Z`` Krylov buffer**: the right preconditioner ``P_z`` (diagonal +
+      optional deflation) is stationary and linear, so ``dx = P_z(V[:k] @ y)``
+      is applied ONCE per restart cycle instead of storing ``Z[:m]``, cutting
+      Krylov HBM by 50%.
+    * **Bounded restart ``m_restart``** (default :data:`DEFAULT_GMRES_RESTART` = 48):
+      caps Krylov storage independently of ``max_iter`` while refreshing the
+      true residual only when a cycle finishes without full convergence.
+    * **Zero default start** (``x0 is None`` -> ``x0 = 0``, ``r0 = b``): saves
+      one matvec per solve and avoids the 8-11x Jacobi initial-residual blow-up
+      on the ladder screening operator.
+    * **Batched independent lockstep mode** (``independent_batch_axis`` set, e.g.
+      ``1`` for ``(2, B, c, v, k)``): solves ``B`` independent columns (sharing
+      scalar ``z`` OR with per-column shift vector ``z`` of shape ``(B,)``) in
+      lockstep with ONE batched matvec per iteration and active masking so
+      converged/pad columns cost zero work and never divide by zero. Returns
+      ``(x, iters_per_col)`` with ``iters_per_col`` shaped ``(B,)`` int32
+      (scalar int32 when ``independent_batch_axis is None``).
     """
     if rhs_axis is not None:
         return gmres_solve_block(
@@ -490,31 +481,114 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
         raise ValueError(
             f"resid_relative_to must be 'b' or 'r0', got {resid_relative_to!r}")
     max_iter = int(max_iter)
+    is_batched = independent_batch_axis is not None
+    ba = (int(independent_batch_axis) % b.ndim) if is_batched else None
+    B = int(b.shape[ba]) if is_batched else 1
+    if is_batched and B < 1:
+        raise ValueError(f"_gmres_solve_core: independent batch width must be >= 1, got {B}")
+
+    real_dtype = jnp.finfo(b.dtype).dtype
+    zero = jnp.asarray(0.0, dtype=real_dtype)
+    one_r = jnp.asarray(1.0, dtype=real_dtype)
     one = jnp.asarray(1.0, dtype=b.dtype)
-    m_inv = one / (z - diag_h)
-    if m_inv.ndim == b.ndim - 1:
-        m_inv = m_inv[None, ...]
 
-    x0 = m_inv * b if x0 is None else x0.astype(b.dtype)
-    r0 = b - _apply_shifted_matvec(matvec, x0, z, operands).astype(b.dtype)
-    beta = jnp.linalg.norm(r0)
-    den = jnp.linalg.norm(b) if resid_relative_to == "b" else beta
+    if is_batched:
+        z_arr = jnp.asarray(z, dtype=b.dtype)
+        z_vec = jnp.broadcast_to(z_arr, (B,)) if z_arr.ndim == 0 else z_arr
+        z_bc_shape = tuple(B if ax == ba else 1 for ax in range(b.ndim))
+        z_bc = z_vec.reshape(z_bc_shape)
+        diag_b = jnp.expand_dims(diag_h, axis=ba) if diag_h.ndim == b.ndim - 1 else diag_h
+        m_inv_orig = jnp.broadcast_to(one / (z_bc - diag_b), b.shape)
+    else:
+        z_bc = jnp.asarray(z, dtype=b.dtype)
+        m_inv_orig = one / (z_bc - diag_h)
+        if m_inv_orig.ndim == b.ndim - 1:
+            m_inv_orig = m_inv_orig[None, ...]
 
-    zero = jnp.asarray(0.0, dtype=beta.dtype)
-    v0 = jnp.where(beta == zero, r0, r0 / beta)
+    def _to_b0(arr):
+        return jnp.moveaxis(arr, ba, 0) if is_batched else arr[None]
 
-    cap = max_iter + 1
-    v_shape = (cap,) + b.shape
-    z_shape = (max_iter,) + b.shape
-    V = jnp.zeros(v_shape, dtype=b.dtype).at[0].set(v0)
-    Z = jnp.zeros(z_shape, dtype=b.dtype)
-    H = jnp.zeros((cap, max_iter), dtype=b.dtype)
-    R = jnp.zeros((cap, max_iter), dtype=b.dtype)
-    g = jnp.zeros((cap,), dtype=b.dtype).at[0].set(beta)
-    g_rot = g
-    Q = jnp.eye(cap, dtype=b.dtype)
-    krylov_axes = tuple(range(1, 1 + b.ndim))
-    b_axes = tuple(range(b.ndim))
+    def _from_b0(arr):
+        return jnp.moveaxis(arr, 0, ba) if is_batched else arr[0]
+
+    def _shifted_apply_orig(x_orig):
+        return (z_bc * x_orig - matvec(x_orig, *operands)).astype(b.dtype)
+
+    b_b0 = _to_b0(b)
+    m_inv_b0 = _to_b0(m_inv_orig)
+    vec_shape = b_b0.shape[1:]
+    vec_axes = tuple(range(1, 1 + len(vec_shape)))
+    dims = "cdefghij"[:len(vec_shape)]
+    es_dot = f"kb{dims},b{dims}->bk"
+    es_comb = f"bk,kb{dims}->b{dims}"
+    b_bc_shape = (B,) + (1,) * len(vec_shape)
+
+    def _col_norms(arr_b0):
+        return jnp.sqrt(jnp.maximum(
+            jnp.real(jnp.sum(jnp.conj(arr_b0) * arr_b0, axis=vec_axes)), zero
+        )).astype(real_dtype)
+
+    def _apply_precond_b0(v_b0):
+        if deflation is None:
+            return m_inv_b0 * v_b0
+        if len(deflation) == 2:
+            U_d, C_d = deflation
+            U_p = (jnp.squeeze(U_d, axis=1 + ba)
+                   if (is_batched and U_d.ndim == b.ndim + 1) else U_d)
+            # U_p: (r, *vec_shape), v_b0: (B, *vec_shape)
+            c_d = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(U_p), v_b0)
+            corr = jnp.einsum(f"rb,r{dims}->b{dims}", C_d @ c_d, U_p).astype(v_b0.dtype)
+            return m_inv_b0 * (v_b0 + corr)
+        # z-independent two-level deflation: (U_q, W_q, T_q, S_q)
+        # A_z U_q = z U_q - W_q =: C_z; G_z = C_z^H C_z = |z|^2 I - z^* T_q - z T_q^H + S_q (HPD).
+        U_q, W_q, T_q, S_q = deflation
+        U_p = (jnp.squeeze(U_q, axis=1 + ba)
+               if (is_batched and U_q.ndim == b.ndim + 1) else U_q)
+        W_p = (jnp.squeeze(W_q, axis=1 + ba)
+               if (is_batched and W_q.ndim == b.ndim + 1) else W_q)
+        z_1d = z_vec if is_batched else z_bc.reshape((1,))
+        u_dot = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(U_p), v_b0)  # (r, B)
+        w_dot = jnp.einsum(f"r{dims},b{dims}->rb", jnp.conj(W_p), v_b0)  # (r, B)
+        # rhs_proj[r, b] = (z_b^* U_p^H - W_p^H) v_b
+        rhs_proj = jnp.conj(z_1d)[None, :] * u_dot - w_dot               # (r, B)
+
+        def _solve_gram_one(z_s, rhs_s):
+            r_dim = int(T_q.shape[0])
+            Gz = ((jnp.abs(z_s) ** 2) * jnp.eye(r_dim, dtype=b.dtype)
+                  - jnp.conj(z_s) * T_q - z_s * jnp.conj(T_q.T) + S_q)
+            Gz = 0.5 * (Gz + jnp.conj(Gz.T))
+            # Tiny diagonal ridge guards against exact pole coincidence without altering solution.
+            scale = jnp.maximum(jnp.max(jnp.abs(jnp.diag(Gz))), one_r)
+            Gz = Gz + (jnp.asarray(1e-14, dtype=real_dtype) * scale) * jnp.eye(r_dim, dtype=b.dtype)
+            return jnp.linalg.solve(Gz, rhs_s)
+
+        alpha = jax.vmap(_solve_gram_one, in_axes=(0, 1), out_axes=1)(z_1d, rhs_proj)  # (r, B)
+        u_alpha = jnp.einsum(f"rb,r{dims}->b{dims}", alpha, U_p).astype(v_b0.dtype)
+        w_alpha = jnp.einsum(f"rb,r{dims}->b{dims}", alpha, W_p).astype(v_b0.dtype)
+        # v_perp = v - (z U - W) alpha = v - z u_alpha + w_alpha
+        v_perp = v_b0 - z_1d.reshape(b_bc_shape) * u_alpha + w_alpha
+        return u_alpha + m_inv_b0 * v_perp
+
+    if x0 is None:
+        x_b0 = jnp.zeros_like(b_b0)
+        r_b0 = b_b0
+    else:
+        x_init_orig = x0.astype(b.dtype)
+        x_b0 = _to_b0(x_init_orig)
+        r_b0 = _to_b0(b - _shifted_apply_orig(x_init_orig))
+
+    if max_iter == 0:
+        out_x = _from_b0(x_b0)
+        return (out_x, jnp.zeros((B,), dtype=jnp.int32)) if is_batched else (out_x, jnp.int32(0))
+
+    beta0 = _col_norms(r_b0)
+    den = _col_norms(b_b0) if resid_relative_to == "b" else beta0
+    safe_den = jnp.where(den == zero, one_r, den)
+    rel_init = jnp.where(den == zero, zero, beta0 / safe_den)
+    outer_active0 = (den > zero) & (rel_init > tol)
+
+    m = (min(max_iter, 48) if m_restart is None else max(1, min(max_iter, int(m_restart))))
+    cap = m + 1
 
     def _prefix_buckets(limit):
         out, bw = [], min(8, limit)
@@ -525,148 +599,208 @@ def _gmres_solve_core(matvec, b, diag_h, z, operands, max_iter, tol, *,
         return tuple(out)
 
     v_buckets = _prefix_buckets(cap)
-    z_buckets = _prefix_buckets(max_iter) if max_iter > 0 else (0,)
+    z_buckets = _prefix_buckets(m)
 
     def _cgs2_branch(bsize):
         def _run(args):
             w_in, V_in = args
             Vs = V_in[:bsize]
-            h1 = jnp.tensordot(jnp.conj(Vs), w_in, axes=(krylov_axes, b_axes))
-            w1 = w_in - jnp.tensordot(h1, Vs, axes=(0, 0))
-            h2 = jnp.tensordot(jnp.conj(Vs), w1, axes=(krylov_axes, b_axes))
-            w2 = w1 - jnp.tensordot(h2, Vs, axes=(0, 0))
-            return w2, jnp.pad(h1 + h2, (0, cap - bsize))
+            h1 = jnp.einsum(es_dot, jnp.conj(Vs), w_in)
+            w1 = w_in - jnp.einsum(es_comb, h1, Vs)
+            h2 = jnp.einsum(es_dot, jnp.conj(Vs), w1)
+            w2 = w1 - jnp.einsum(es_comb, h2, Vs)
+            return w2, jnp.pad(h1 + h2, ((0, 0), (0, cap - bsize)))
         return _run
 
     def _givens_branch(bsize):
-        def _run(args):
-            k_in, hcol_in, Q_in = args
+        def _run_one(k_in, hcol_in, Q_in):
             h_act = hcol_in[:bsize]
             Q_act = Q_in[:bsize, :bsize]
             hrot = Q_act @ h_act
             a, bb = hrot[k_in], hrot[k_in + 1]
             r = jnp.sqrt(jnp.abs(a) ** 2 + jnp.abs(bb) ** 2).astype(b.dtype)
-            safe = jnp.where(r == 0, jnp.ones_like(r), r)
-            c_k = jnp.where(r == 0, jnp.ones_like(r), jnp.conj(a) / safe)
-            s_k = jnp.where(r == 0, jnp.zeros_like(r), jnp.conj(bb) / safe)
+            safe = jnp.where(r == 0, one, r)
+            c_k = jnp.where(r == 0, one, jnp.conj(a) / safe)
+            s_k = jnp.where(r == 0, jnp.asarray(0.0, dtype=b.dtype), jnp.conj(bb) / safe)
             hrot = hrot.at[k_in].set(r).at[k_in + 1].set(jnp.asarray(0.0, dtype=b.dtype))
             q_k, q_k1 = Q_act[k_in], Q_act[k_in + 1]
             Q_new = Q_in.at[k_in, :bsize].set(c_k * q_k + s_k * q_k1)
             Q_new = Q_new.at[k_in + 1, :bsize].set(
                 -jnp.conj(s_k) * q_k + jnp.conj(c_k) * q_k1)
             return jnp.pad(hrot, (0, cap - bsize)), Q_new, c_k, s_k
+
+        def _run(args):
+            k_in, hcol_b, Q_b = args
+            return jax.vmap(_run_one, in_axes=(None, 0, 0))(k_in, hcol_b, Q_b)
         return _run
+
+    def _tri_one(R_in, gr_in, H_in, g_in, kf):
+        def _tri_branch(bsize):
+            def _solve(args):
+                r_m, g_v, k_i = args
+                act = jnp.arange(bsize) < k_i
+                r_sub = jnp.where(act[:, None] & act[None, :],
+                                  r_m[:bsize, :bsize], jnp.eye(bsize, dtype=b.dtype))
+                rhs_sub = jnp.where(act, g_v[:bsize], jnp.asarray(0.0, dtype=b.dtype))
+                y_sub = jax.scipy.linalg.solve_triangular(r_sub, rhs_sub, lower=False)
+                return jnp.pad(y_sub, (0, m - bsize))
+            return _solve
+
+        tri_branches = tuple(_tri_branch(bs) for bs in z_buckets)
+        z_bidx = (jnp.int32(0) if len(z_buckets) == 1
+                  else sum((kf > bs).astype(jnp.int32) for bs in z_buckets[:-1]))
+        diag_R = jnp.abs(jnp.diag(R_in[:m, :m])).astype(real_dtype)
+        act_full = jnp.arange(m) < kf
+        max_d = jnp.max(jnp.where(act_full, diag_R, zero))
+        min_d = jnp.min(jnp.where(act_full, diag_R, jnp.asarray(jnp.inf, dtype=real_dtype)))
+        is_zero = (kf == 0) | (max_d == zero)
+        well_cond = (~is_zero) & (min_d > jnp.asarray(1e-13, dtype=real_dtype) * max_d)
+
+        def _fast(op):
+            r_m, g_v, _h_m, _g0, k_i = op
+            if len(tri_branches) == 1:
+                return tri_branches[0]((r_m, g_v, k_i))
+            return jax.lax.switch(z_bidx, tri_branches, (r_m, g_v, k_i))
+
+        def _fb(op):
+            _r_m, _g_v, h_m, g0, k_i = op
+            return jax.lax.cond(
+                is_zero,
+                lambda _: jnp.zeros((m,), dtype=b.dtype),
+                lambda arg: lstsq_hessenberg_local(arg[0], arg[1], arg[2]),
+                (h_m, g0, k_i),
+            )
+
+        y_col = jax.lax.cond(well_cond, _fast, _fb, (R_in, gr_in, H_in, g_in, kf))
+        return jnp.where(act_full, y_col, jnp.asarray(0.0, dtype=b.dtype))
 
     cgs2_branches = tuple(_cgs2_branch(bs) for bs in v_buckets)
     givens_branches = tuple(_givens_branch(bs) for bs in v_buckets)
 
-    def cond(state):
-        k, rel, *_ = state
-        return jnp.logical_and(k < max_iter, rel > tol)
-
-    def body(state):
-        k, rel, V, Z, H, R, g_rot, Q = state
-
-        v_k = V[k]
-        z_k = m_inv * (v_k if deflation is None
-                       else apply_spectral_deflation(v_k, deflation))
-        Z = Z.at[k].set(z_k)
-        w = _apply_shifted_matvec(matvec, z_k, z, operands).astype(b.dtype)
-
-        # Active-prefix CGS2 over V[:bsize] (bsize <= 2*(k+1), 2 collectives).
-        if len(cgs2_branches) == 1:
-            w, h_col = cgs2_branches[0]((w, V))
-        else:
-            bidx_cgs = sum(((k + 1) > bs).astype(jnp.int32) for bs in v_buckets[:-1])
-            w, h_col = jax.lax.switch(bidx_cgs, cgs2_branches, (w, V))
-
-        h_next = jnp.linalg.norm(w)
-        h_col = h_col.at[k + 1].set(h_next)
-        H = H.at[:, k].set(h_col)
-        v_next = jnp.where(h_next == 0.0, w, w / h_next)
-        V = V.at[k + 1].set(v_next)
-
-        # Active-prefix O(k^2) Givens update on Q[:bsize, :bsize] and R[:, k].
-        if len(givens_branches) == 1:
-            r_col, Q, c_k, s_k = givens_branches[0]((k, h_col, Q))
-        else:
-            bidx_g = sum(((k + 2) > bs).astype(jnp.int32) for bs in v_buckets[:-1])
-            r_col, Q, c_k, s_k = jax.lax.switch(bidx_g, givens_branches, (k, h_col, Q))
-
-        R = R.at[:, k].set(r_col)
-        g_k, g_k1 = g_rot[k], g_rot[k + 1]
-        g_rot = g_rot.at[k].set(c_k * g_k + s_k * g_k1).at[k + 1].set(
-            -jnp.conj(s_k) * g_k + jnp.conj(c_k) * g_k1)
-        resid = jnp.abs(g_rot[k + 1])
-        rel = jnp.where(den == zero, zero, resid / den)
-
-        return k + 1, rel, V, Z, H, R, g_rot, Q
-
-    rel0 = jnp.asarray(jnp.inf, dtype=beta.dtype)
-    init = (0, rel0, V, Z, H, R, g_rot, Q)
-    k_final, _, V, Z, H, R, g_rot, Q = jax.lax.while_loop(cond, body, init)
-
-    # O(k^2) active-prefix triangular back-substitution on R[:k_final, :k_final]
-    # obtained from unitary Givens rotations; falls back to SVD min-norm
-    # lstsq_hessenberg_local only when R is rank-deficient or near-singular.
-    def _tri_branch(bsize):
-        def _solve(args):
-            R_in, gr_in, kf = args
-            act = jnp.arange(bsize) < kf
-            R_sub = jnp.where(act[:, None] & act[None, :],
-                              R_in[:bsize, :bsize], jnp.eye(bsize, dtype=b.dtype))
-            rhs_sub = jnp.where(act, gr_in[:bsize], jnp.asarray(0.0, dtype=b.dtype))
-            y_sub = jax.scipy.linalg.solve_triangular(R_sub, rhs_sub, lower=False)
-            return jnp.pad(y_sub, (0, max_iter - bsize))
-        return _solve
-
     def _comb_branch(bsize):
         def _comb(args):
-            y_in, Z_in = args
-            return jnp.tensordot(y_in[:bsize], Z_in[:bsize], axes=(0, 0))
+            y_in, V_in = args
+            return jnp.einsum(es_comb, y_in[:, :bsize], V_in[:bsize])
         return _comb
 
-    if max_iter == 0:
-        return x0, k_final
-
-    tri_branches = tuple(_tri_branch(bs) for bs in z_buckets)
     comb_branches = tuple(_comb_branch(bs) for bs in z_buckets)
-    if len(z_buckets) == 1:
-        z_bidx = jnp.int32(0)
-    else:
-        z_bidx = sum((k_final > bs).astype(jnp.int32) for bs in z_buckets[:-1])
 
-    diag_R = jnp.abs(jnp.diag(R[:max_iter, :max_iter]))
-    act_full = jnp.arange(max_iter) < k_final
-    max_d = jnp.max(jnp.where(act_full, diag_R, jnp.asarray(0.0, dtype=beta.dtype)))
-    min_d = jnp.min(jnp.where(act_full, diag_R, jnp.asarray(jnp.inf, dtype=beta.dtype)))
-    is_zero = (k_final == 0) | (max_d == zero)
-    well_cond = (~is_zero) & (min_d > jnp.asarray(1e-13, dtype=beta.dtype) * max_d)
+    def _outer_cond(ostate):
+        total_k, outer_act, _x, _r, _iters = ostate
+        return jnp.logical_and(total_k < max_iter, jnp.any(outer_act))
 
-    def _solve_tri_y(args):
-        R_in, gr_in, _H_in, _g_in, kf = args
-        if len(tri_branches) == 1:
-            return tri_branches[0]((R_in, gr_in, kf))
-        return jax.lax.switch(z_bidx, tri_branches, (R_in, gr_in, kf))
+    def _outer_body(ostate):
+        total_k, outer_act, x_cur, r_cur, iters_col = ostate
+        step_limit = jnp.minimum(jnp.int32(m), jnp.int32(max_iter) - total_k)
+        beta = _col_norms(r_cur)
+        beta_act = jnp.where(outer_act, beta, zero)
+        safe_beta = jnp.where(beta_act == zero, one_r, beta_act)
+        v0 = jnp.where(
+            (beta_act > zero).reshape(b_bc_shape),
+            r_cur / safe_beta.reshape(b_bc_shape),
+            jnp.zeros_like(r_cur),
+        )
+        inner_act0 = outer_act & (beta_act > zero)
 
-    def _solve_fallback_y(args):
-        _R_in, _gr_in, H_in, g_in, kf = args
-        return jax.lax.cond(
-            is_zero,
-            lambda _: jnp.zeros((max_iter,), dtype=b.dtype),
-            lambda op: lstsq_hessenberg_local(op[0], op[1], op[2]),
-            (H_in, g_in, kf),
+        V = jnp.zeros((cap, B) + vec_shape, dtype=b.dtype).at[0].set(v0)
+        H = jnp.zeros((B, cap, m), dtype=b.dtype)
+        R = jnp.zeros((B, cap, m), dtype=b.dtype)
+        g = jnp.zeros((B, cap), dtype=b.dtype).at[:, 0].set(beta_act.astype(b.dtype))
+        g_rot = g
+        Q = jnp.broadcast_to(jnp.eye(cap, dtype=b.dtype)[None], (B, cap, cap)).copy()
+        k_col0 = jnp.zeros((B,), dtype=jnp.int32)
+
+        def _inner_cond(istate):
+            k, iact, *_ = istate
+            return jnp.logical_and(k < step_limit, jnp.any(iact))
+
+        def _inner_body(istate):
+            k, iact, k_col, V_, H_, R_, g_rot_, Q_ = istate
+            mask_bc = iact.reshape(b_bc_shape)
+            v_k = jnp.where(mask_bc, V_[k], jnp.zeros_like(V_[k]))
+            z_k = jnp.where(mask_bc, _apply_precond_b0(v_k), jnp.zeros_like(v_k))
+            w_orig = _shifted_apply_orig(_from_b0(z_k))
+            w = jnp.where(mask_bc, _to_b0(w_orig), jnp.zeros_like(v_k))
+
+            if len(cgs2_branches) == 1:
+                w, h_col = cgs2_branches[0]((w, V_))
+            else:
+                bidx_cgs = sum(((k + 1) > bs).astype(jnp.int32) for bs in v_buckets[:-1])
+                w, h_col = jax.lax.switch(bidx_cgs, cgs2_branches, (w, V_))
+
+            h_next = _col_norms(w)
+            h_col = h_col.at[:, k + 1].set(h_next.astype(b.dtype))
+            h_col_m = jnp.where(iact[:, None], h_col, jnp.zeros_like(h_col))
+            H_ = H_.at[:, :, k].set(h_col_m)
+            safe_hn = jnp.where(h_next == zero, one_r, h_next)
+            v_next = jnp.where(
+                (iact & (h_next > zero)).reshape(b_bc_shape),
+                w / safe_hn.reshape(b_bc_shape),
+                jnp.zeros_like(w),
+            )
+            V_ = V_.at[k + 1].set(v_next)
+
+            if len(givens_branches) == 1:
+                r_col, Q_new, c_k, s_k = givens_branches[0]((k, h_col_m, Q_))
+            else:
+                bidx_g = sum(((k + 2) > bs).astype(jnp.int32) for bs in v_buckets[:-1])
+                r_col, Q_new, c_k, s_k = jax.lax.switch(bidx_g, givens_branches, (k, h_col_m, Q_))
+
+            Q_ = jnp.where(iact[:, None, None], Q_new, Q_)
+            R_ = R_.at[:, :, k].set(jnp.where(iact[:, None], r_col, R_[:, :, k]))
+            g_k, g_k1 = g_rot_[:, k], g_rot_[:, k + 1]
+            g_new_k = jnp.where(iact, c_k * g_k + s_k * g_k1, g_k)
+            g_new_k1 = jnp.where(iact, -jnp.conj(s_k) * g_k + jnp.conj(c_k) * g_k1, g_k1)
+            g_rot_ = g_rot_.at[:, k].set(g_new_k).at[:, k + 1].set(g_new_k1)
+
+            resid_est = jnp.abs(g_new_k1).astype(real_dtype)
+            rel_est = jnp.where(den == zero, zero, resid_est / safe_den)
+            k_col_new = jnp.where(iact, k_col + jnp.int32(1), k_col)
+            # 0.5x inner Givens margin guards true-residual gates against
+            # finite-precision drift between projected Givens and ||b - A x||.
+            iact_new = iact & (rel_est > jnp.asarray(0.5, dtype=real_dtype) * tol) & (h_next > zero)
+            return k + jnp.int32(1), iact_new, k_col_new, V_, H_, R_, g_rot_, Q_
+
+        k_inner, iact_end, k_col, V, H, R, g_rot, Q = jax.lax.while_loop(
+            _inner_cond, _inner_body,
+            (jnp.int32(0), inner_act0, k_col0, V, H, R, g_rot, Q),
         )
 
-    y = jax.lax.cond(well_cond, _solve_tri_y, _solve_fallback_y,
-                     (R, g_rot, H, g, k_final))
+        y_all = jax.vmap(_tri_one, in_axes=(0, 0, 0, 0, 0))(R, g_rot, H, g, k_col)
+        k_max = jnp.max(k_col)
+        if len(comb_branches) == 1:
+            v_comb = comb_branches[0]((y_all, V))
+        else:
+            z_bidx = sum((k_max > bs).astype(jnp.int32) for bs in z_buckets[:-1])
+            v_comb = jax.lax.switch(z_bidx, comb_branches, (y_all, V))
+        dx = _apply_precond_b0(v_comb)
+        moved = (k_col > 0).reshape(b_bc_shape)
+        x_new = jnp.where(moved, x_cur + dx, x_cur)
+        iters_new = iters_col + k_col
+        total_new = total_k + jnp.maximum(k_inner, jnp.int32(1))
+        need_restart = iact_end & (total_new < max_iter) & (k_col > 0)
 
-    if len(comb_branches) == 1:
-        dx = comb_branches[0]((y, Z))
-    else:
-        dx = jax.lax.switch(z_bidx, comb_branches, (y, Z))
-    x = x0 + dx
-    return x, k_final
+        def _refresh_residual(_):
+            mask_r = need_restart.reshape(b_bc_shape)
+            x_masked = jnp.where(mask_r, x_new, jnp.zeros_like(x_new))
+            r_ref = b_b0 - _to_b0(_shifted_apply_orig(_from_b0(x_masked)))
+            r_out = jnp.where(mask_r, r_ref, r_cur)
+            rel_true = jnp.where(den == zero, zero, _col_norms(r_out) / safe_den)
+            return r_out, need_restart & (rel_true > tol)
+
+        def _keep_done(_):
+            return r_cur, jnp.zeros((B,), dtype=jnp.bool_)
+
+        r_next, outer_next = jax.lax.cond(
+            jnp.any(need_restart), _refresh_residual, _keep_done, None)
+        return total_new, outer_next, x_new, r_next, iters_new
+
+    _, _, x_final_b0, _, iters_final = jax.lax.while_loop(
+        _outer_cond, _outer_body,
+        (jnp.int32(0), outer_active0, x_b0, r_b0, jnp.zeros((B,), dtype=jnp.int32)),
+    )
+    out_x = _from_b0(x_final_b0)
+    return (out_x, iters_final) if is_batched else (out_x, iters_final[0])
 
 
 @jax.jit(static_argnames=("matvec", "max_iter", "rhs_axis", "resid_relative_to"))

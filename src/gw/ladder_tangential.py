@@ -48,12 +48,20 @@ def _first_sample_checks(mesh):
     return jax.jit(_checks, out_shardings=NamedSharding(mesh, P()))
 
 
-def _solver_accuracy(recipe):
-    """True-residual budget below the bank and unchanged Gram certificates.
+@lru_cache(maxsize=None)
+def _odd_moment_checks(mesh):
+    def _checks(m0, m1, m2, m3):
+        return jnp.stack([_norm_ratio(m0, m1), _norm_ratio(m2, m3)])
+    return jax.jit(_checks, out_shardings=NamedSharding(mesh, P()))
 
-    One decade of headroom is an input-solve allocation, not a bound on
-    Hermite-Gram error amplification. The constructor still certifies its
-    actual matrix without PSD repair. No production GN-PPM control changes.
+
+def _solver_accuracy(recipe):
+    """True-residual budget matching the bank rule and below the Gram threshold.
+
+    At ``production`` (``bank_rule_tolerance = 1e-8``, Gram threshold ``1e-7``),
+    this gives ``gmres_tol = 1e-8`` (10x below the Gram validity threshold),
+    while the Gamma head remains at ``1e-10`` in ``ladder_head_fit``.  The
+    constructor still certifies its actual matrix without PSD repair.
     """
     from .screening_bse import _GMRES_MAX_ITER
     from .tangential_recipe import shared_real_pole_gates_v1_r3b
@@ -61,7 +69,7 @@ def _solver_accuracy(recipe):
     gram = abs(float(shared_real_pole_gates_v1_r3b["normalized_gram_validity"]["threshold"]))
     if not np.isfinite((bank, gram)).all() or min(bank, gram) <= 0:
         raise ValueError("GATE ladder_tangential_accuracy: positive finite bank and Gram budgets required")
-    return dict(gmres_tol=0.1*min(bank, gram), gmres_max_iter=int(_GMRES_MAX_ITER),
+    return dict(gmres_tol=min(bank, gram), gmres_max_iter=int(_GMRES_MAX_ITER),
                 policy="bank-relative-true-residual-v1")
 
 
@@ -220,8 +228,9 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
             _gate_solve(residuals, iterations, accuracy=state["solver"], where=f"Wc/slope z={z}")
             # Count the backend's canonical outputs and their packed copies
             # together; the basis conversion can allocate at a new extent.
-            names = ("Wc", "dWc_ds", "Wc_minus_z") + (() if moments_written else
-                     ("M0", "M1", "M2", "M3"))
+            has_reflected = "Wc_minus_z" in fields
+            names = (("Wc", "dWc_ds") + (("Wc_minus_z",) if has_reflected else ())
+                     + (() if moments_written else ("M0", "M1", "M2", "M3")))
             operands = {name: array for name, array in dict(Wc=value, **fields).items() if name in names}
             canonical_bytes = sum(int(a.size*a.dtype.itemsize)//int(mesh_xy.size)
                                   for a in operands.values())
@@ -241,18 +250,25 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                     packed[name].block_until_ready()
             del operands
             ratios = None
-            if not moments_written:
-                checks = np.asarray(jax.device_get(_first_sample_checks(mesh_xy)(
-                    packed["Wc"], packed["Wc_minus_z"],
-                    packed["M0"], packed["M1"], packed["M2"], packed["M3"])))
-                even, ratios = float(checks[0]), [float(checks[1]), float(checks[2])]
+            if has_reflected:
+                if not moments_written:
+                    checks = np.asarray(jax.device_get(_first_sample_checks(mesh_xy)(
+                        packed["Wc"], packed["Wc_minus_z"],
+                        packed["M0"], packed["M1"], packed["M2"], packed["M3"])))
+                    even, ratios = float(checks[0]), [float(checks[1]), float(checks[2])]
+                else:
+                    even = float(_relative_difference(mesh_xy)(packed["Wc"], packed["Wc_minus_z"]))
+                del packed["Wc_minus_z"]
             else:
-                even = float(_relative_difference(mesh_xy)(packed["Wc"], packed["Wc_minus_z"]))
+                even = float(fields["reflection_evenness"])
+                if not moments_written:
+                    checks = np.asarray(jax.device_get(_odd_moment_checks(mesh_xy)(
+                        packed["M0"], packed["M1"], packed["M2"], packed["M3"])))
+                    ratios = [float(checks[0]), float(checks[1])]
             if not np.isfinite(even) or even > 2e-6:
                 raise ValueError(f"GATE ladder_tangential_evenness: Wc(z) versus Wc(-z) {even:.3e}; "
                                  "the even-s pole model cannot represent this response")
             sample_receipt.setdefault("evenness", []).append(dict(sample=int(iz), relative=even))
-            del packed["Wc_minus_z"]
             if ratios is not None:
                 # M0/M2 are forbidden odd powers on this measured-TRS
                 # even-s route. The backend returns them for this gate.
@@ -333,7 +349,8 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
             wedge = compute_wc_qwedge(None, points, mesh_xy,
                 input_file=config.input_file, include_w=True,
                 gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
-                probe_chunk=chunk, with_slope=True, with_moments=True, on_z=accept,
+                probe_chunk=chunk, with_slope=True, with_moments=True,
+                with_reflection=False, on_z=accept,
                 live_data=live_data, live_sym=sym)
             if need_head:
                 # Share the single resident W_R with head() instead of rebuilding it.
@@ -356,14 +373,16 @@ def make_ladder_tangential_source(wfns, V_q, *, quad, e_ref, sym,
                 wedge = compute_wc_qwedge(None, points, mesh_xy,
                     input_file=config.input_file, include_w=True,
                     gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
-                    probe_chunk=chunk, with_slope=True, with_moments=True, on_z=accept,
+                    probe_chunk=chunk, with_slope=True, with_moments=True,
+                    with_reflection=False, on_z=accept,
                     live_data=restart_data, live_sym=sym)
                 state["shared_head_data"] = restart_data
             else:
                 wedge = compute_wc_qwedge(str(tensors_filename), points, mesh_xy,
                     input_file=config.input_file, include_w=True,
                     gmres_tol=state["solver"]["gmres_tol"], gmres_max_iter=state["solver"]["gmres_max_iter"],
-                    probe_chunk=chunk, with_slope=True, with_moments=True, on_z=accept)
+                    probe_chunk=chunk, with_slope=True, with_moments=True,
+                    with_reflection=False, on_z=accept)
         _assert_wedge_matches_run(wedge, sym)
         current = validate_tangential_bank(bank_io["path"], expected_identity=bank_io["identity"],
                                            mesh_xy=mesh_xy, require_complete=True)

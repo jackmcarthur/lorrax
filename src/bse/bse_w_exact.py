@@ -491,98 +491,158 @@ def _moment_response_actions(apply_h, rhs, *, retain_branches=False):
 
 
 def _get_block_gmres_solver(matvec, sh, max_iter, tol, dtype,
-                            resid_relative_to: str = "b", *, with_slope=False, retain_branches=False):
-    """Cached jitted per-column-scan block-GMRES engine for the screening
+                            resid_relative_to: str = "b", *, with_slope=False,
+                            retain_branches=False, batch_size: int = 1,
+                            with_reflection: bool = True,
+                            omit_z0_cubed: bool = False):
+    """Cached jitted batched-column-scan block-GMRES engine for the screening
     resolvent — the stage-2 SOLVE of :func:`apply_screening_resolvent_block`.
 
-    Returns a ``jax.jit`` function ``(rhs, diag_h, z, operands) -> (s_all, resids)``
-    that scans the per-column-independent shifted GMRES over the probe axis.  The
-    operator STRUCTURE (``matvec``, ``sh``, ``max_iter``, ``tol``) is baked into
-    the compiled program; the q- and omega-dependent tensors (``rhs``, ``diag_h``,
-    ``z``, and the ``matvec_operands`` tuple ``operands``) are RUNTIME ARGUMENTS.
-    So it compiles ONCE per operator structure and every later q / omega is
-    dispatch-only — replacing the old top-level ``lax.scan`` that closed over the
-    per-q ``data`` and recompiled the ~4.8 s scan once per q.
+    Returns a ``jax.jit`` function ``(rhs, diag_h, z, operands, tol_rt, deflation=None, x0=None)``
+    that scans independent shifted GMRES in batches of ``batch_size`` over the
+    probe axis.  The operator STRUCTURE (``matvec``, ``sh``, ``max_iter``,
+    ``batch_size``, ``with_reflection``, ``omit_z0_cubed``) is baked into the
+    compiled program; ``rhs``, ``diag_h``, ``z``, ``operands``, ``tol_rt``,
+    ``deflation``, and optional ``x0`` are RUNTIME ARGUMENTS.
 
-    Cache key ``(id(matvec), max_iter, resid_relative_to, dtype, with_slope)`` keeps the
-    operator-identity safety: genuinely different structures (screening vs
-    optical, TDA vs full) carry distinct ``matvec`` objects and so distinct
-    engines.  ``tol`` is NOT in the key — it rides in as a runtime argument
-    (it appears only in the ``while_loop`` predicate), so a tolerance sweep
-    reuses one executable.  ``resid_relative_to`` IS in the key because it is
-    a different stopping rule and so a different program; see
-    :func:`bse_gmres._gmres_solve_core` for what the two mean.
+    ``batch_size > 1`` solves ``batch_size`` probe columns in lockstep inside
+    :func:`bse_gmres._gmres_solve_core` (``independent_batch_axis=1``), sharing
+    one batched matvec per iteration across the chunk while keeping memory
+    bounded by the Z-free restarted Krylov workspace.
 
-    ``with_slope`` adds exact even-s derivative and reflected-value actions.
-    Their solves share the same operator and GMRES owner. Residual/iteration
-    outputs then conservatively include every solve, not just the value leg.
+    ``with_slope`` adds exact even-s derivative actions (and reflected ``-z``
+    values when ``with_reflection=True``).  When ``omit_z0_cubed=True``, at
+    ``z == 0`` the solver stops at ``R(0)^2 rhs`` (skipping Solve 3 ``R(0)^3``)
+    so the caller can form the exact bilinear slope ``w_x X(0)^H Sigma_z X^(2)(0)``.
     """
-    key = (id(matvec), int(max_iter), str(resid_relative_to), str(dtype), bool(with_slope), bool(retain_branches))
+    batch_size = max(1, int(batch_size))
+    key = (id(matvec), int(max_iter), str(resid_relative_to), str(dtype),
+           bool(with_slope), bool(retain_branches), batch_size,
+           bool(with_reflection), bool(omit_z0_cubed))
     hit = _BLOCK_GMRES_CACHE.get(key)
     if hit is not None:
         return _bind_tol(hit[1], tol)
 
     @jax.jit
-    def _block(rhs, diag_h, z, operands, tol_rt, deflation=None):
-        # rhs: (2, nu, c, v, k) — scan the per-column GMRES over the probe axis nu.
-        # ``deflation`` is a runtime pytree: None traces the historical
-        # diagonal-preconditioned program, a ``(U, C)`` pair the spectral one
-        # (bse_gmres.apply_spectral_deflation); jit keeps one executable each.
-        rhs_scan = jnp.moveaxis(rhs, 1, 0)  # (nu, 2, c, v, k)
+    def _block(rhs, diag_h, z, operands, tol_rt, deflation=None, x0=None):
+        # rhs: (2, nu, ...) — scan independent GMRES in batches of B over probe axis nu.
+        nu = int(rhs.shape[1])
+        B = max(1, min(batch_size, nu))
+        use_batch = B > 1
+        ba_opt = 1 if use_batch else None
+        pad = (B - (nu % B)) % B
+        n_chunks = (nu + pad) // B
+        rest = rhs.shape[2:]
+        col_axes = (0,) + tuple(range(2, rhs.ndim))
 
-        def _solve_col(carry, rhs_col):
-            rhs_i = rhs_col[:, None]        # (2, 1, c, v, k) — keep the matvec batch axis
-            # ``k_used`` is the while_loop's real exit index, not the budget:
-            # ``_gmres_solve_core`` runs ``while k < max_iter and rel > tol``.
-            # It used to be dropped on the floor here, which is why this — the
-            # campaign's most-run shifted solve — was the one solver whose
-            # iteration count no log could ever show.  Carried out for LOGGING.
-            x, k_used = _gmres_solve_core(matvec, rhs_i, diag_h, z, operands,
-                                          max_iter, tol_rt,
-                                          resid_relative_to=resid_relative_to,
-                                          deflation=deflation)
-            r_true = rhs_i - _apply_shifted_matvec(matvec, x, z, operands)
-            nrhs = jnp.linalg.norm(rhs_i)
+        def _chunk_axis1(arr):
+            if pad > 0:
+                p_spec = ((0, 0), (0, pad)) + ((0, 0),) * (arr.ndim - 2)
+                arr = jnp.pad(arr, p_spec)
+            return jnp.moveaxis(arr.reshape((arr.shape[0], n_chunks, B) + rest), 1, 0)
+
+        rhs_chunks = _chunk_axis1(rhs)
+        scan_in = (rhs_chunks, _chunk_axis1(x0)) if x0 is not None else rhs_chunks
+
+        def _col_norm(arr):
+            return jnp.sqrt(jnp.maximum(
+                jnp.real(jnp.sum(jnp.conj(arr) * arr, axis=col_axes)),
+                jnp.asarray(0.0, dtype=jnp.finfo(arr.dtype).dtype),
+            ))
+
+        def _solve_chunk(carry, item):
+            if x0 is not None:
+                rhs_b, x0_b = item
+            else:
+                rhs_b, x0_b = item, None
+            x, k_used = _gmres_solve_core(
+                matvec, rhs_b, diag_h, z, operands, max_iter, tol_rt,
+                x0=x0_b, resid_relative_to=resid_relative_to,
+                deflation=deflation, independent_batch_axis=ba_opt)
+            k_used = jnp.reshape(k_used, (B,))
+            r_true = rhs_b - _apply_shifted_matvec(matvec, x, z, operands)
+            nrhs = _col_norm(rhs_b)
+            safe_nrhs = jnp.where(nrhs == 0.0, jnp.asarray(1.0, dtype=nrhs.dtype), nrhs)
             resid = jnp.where(nrhs == 0.0, jnp.asarray(0.0, dtype=nrhs.dtype),
-                              jnp.linalg.norm(r_true) / nrhs)
+                              _col_norm(r_true) / safe_nrhs)
+
             def read(value):
-                return value[:, 0] if retain_branches else (value[0] + value[1])[0]
+                return jnp.moveaxis(value, 1, 0) if retain_branches else (value[0] + value[1])
+
             s = read(x)
             if with_slope:
                 def solve(b, shift, *, reflected=False):
-                    # A deflation built at z is not the shifted preconditioner
-                    # at -z. These extra solves use the same diagonal owner.
+                    # Legacy 2-tuple (U, C) deflation is z-specific; 4-tuple
+                    # (U_q, W_q, T_q, S_q) two-level deflation works at all z including -z.
+                    defl_use = (None if (reflected and deflation is not None and len(deflation) == 2)
+                                else deflation)
                     result, count = _gmres_solve_core(
                         matvec, b, diag_h, shift, operands, max_iter, tol_rt,
                         resid_relative_to=resid_relative_to,
-                        deflation=None if reflected else deflation)
+                        deflation=defl_use, independent_batch_axis=ba_opt)
+                    count = jnp.reshape(count, (B,))
                     error = b - _apply_shifted_matvec(matvec, result, shift, operands)
-                    norm = jnp.linalg.norm(b)
+                    norm = _col_norm(b)
+                    safe_norm = jnp.where(norm == 0.0, jnp.asarray(1.0, dtype=norm.dtype), norm)
                     res = jnp.where(norm == 0.0, jnp.asarray(0.0, dtype=norm.dtype),
-                                    jnp.linalg.norm(error) / norm)
+                                    _col_norm(error) / safe_norm)
                     return result, res, count
 
-                slope, reflected, res, count = _resolvent_response_actions(
-                    solve, rhs_i, z, x)
-                fields = {"dWc_ds": read(slope), "Wc_minus_z": read(reflected)}
+                if with_reflection:
+                    if omit_z0_cubed:
+                        squared, res2, cnt2 = solve(x, z)
+
+                        def _at_zero_r(_):
+                            return squared, x, res2, cnt2
+
+                        def _away_r(_):
+                            refl, r3, c3 = solve(rhs_b, -z, reflected=True)
+                            return (-squared / (2 * z), refl,
+                                    jnp.maximum(res2, r3), jnp.maximum(cnt2, c3))
+
+                        slope, reflected, res, count = jax.lax.cond(
+                            z == 0, _at_zero_r, _away_r, operand=None)
+                    else:
+                        slope, reflected, res, count = _resolvent_response_actions(
+                            solve, rhs_b, z, x)
+                    fields = {"dWc_ds": read(slope), "Wc_minus_z": read(reflected)}
+                else:
+                    squared, res2, cnt2 = solve(x, z)
+                    if omit_z0_cubed:
+                        z_safe = jnp.where(z == 0, jnp.asarray(1.0, dtype=z.dtype), 2 * z)
+                        slope = jnp.where(z == 0, squared, -squared / z_safe)
+                        res, count = res2, cnt2
+                    else:
+                        def _at_zero_nc(_):
+                            cubed, r3, c3 = solve(squared, z)
+                            return cubed, jnp.maximum(res2, r3), jnp.maximum(cnt2, c3)
+
+                        def _away_nc(_):
+                            return -squared / (2 * z), res2, cnt2
+
+                        slope, res, count = jax.lax.cond(
+                            z == 0, _at_zero_nc, _away_nc, operand=None)
+                    fields = {"dWc_ds": read(slope)}
                 return carry, (s, jnp.maximum(resid, res),
                                jnp.maximum(k_used, count), fields)
             return carry, (s, resid, k_used)
 
-        # unroll=1: ONE Krylov workspace alive at a time.  The workspace is
-        # O(max_iter) pair-basis vectors plus an O(max_iter^2) replicated
-        # Hessenberg, so unrolling the probe axis multiplies the solve's memory
-        # peak by the unroll factor for no arithmetic saving — the ladder
-        # matvec amortises only 1.11x over a 16-wide block (measured,
-        # opt_integration 2026-08-16), i.e. the probe axis carries no width win
-        # to buy the memory with.
-        _, result = jax.lax.scan(_solve_col, None, rhs_scan, unroll=1)
-        s_all, resids, iters = result[:3]
+        # unroll=1: ONE Krylov workspace alive at a time.
+        _, result = jax.lax.scan(_solve_chunk, None, scan_in, unroll=1)
+
+        def _unchunk(arr):
+            return arr.reshape((n_chunks * B,) + arr.shape[2:])[:nu]
+
+        resids = _unchunk(result[1])
+        iters = _unchunk(result[2])
+
         def layout(value):
+            flat = _unchunk(value)
             return jax.lax.with_sharding_constraint(
-                jnp.moveaxis(value, 1, 0) if retain_branches else value,
+                jnp.moveaxis(flat, 1, 0) if retain_branches else flat,
                 sh.X_full if retain_branches else sh.X)
-        s_all = layout(s_all)
+
+        s_all = layout(result[0])
         if with_slope:
             return s_all, resids, iters, {
                 name: layout(value) for name, value in result[3].items()}
@@ -620,13 +680,67 @@ def _get_block_moment_actions(matvec, sh, dtype, *, retain_branches=False):
 
 def _bind_tol(block, tol):
     """Bind the runtime ``tol`` so callers keep the 4-argument call shape."""
-    def call(rhs, diag_h, z, operands, deflation=None):
+    def call(rhs, diag_h, z, operands, deflation=None, x0=None):
         return block(rhs, diag_h, z, operands,
-                     jnp.asarray(tol, dtype=jnp.float64), deflation)
+                     jnp.asarray(tol, dtype=jnp.float64), deflation, x0)
 
-    call.lower = lambda rhs, diag_h, z, operands, deflation=None: block.lower(
-        rhs, diag_h, z, operands, jnp.asarray(tol, dtype=jnp.float64), deflation)
+    call.lower = lambda rhs, diag_h, z, operands, deflation=None, x0=None: block.lower(
+        rhs, diag_h, z, operands, jnp.asarray(tol, dtype=jnp.float64), deflation, x0)
     return call
+
+
+_Z0_BILINEAR_CACHE = {}
+
+
+def z0_bilinear_slope_tile(
+    x_val: jax.Array,
+    x_sq: jax.Array,
+    *,
+    spin_weight: float,
+    mesh_xy: Mesh,
+) -> jax.Array:
+    """Exact ``z = 0`` bilinear slope ``w_x X(0)^H Sigma_z X^(2)(0)`` on ``P('x','y')``.
+
+    Because ``K = Sigma_z H`` is Hermitian, ``R(0)^H = Sigma_z R(0) Sigma_z``, so
+    ``V_q C_lift R_0(0)^3 B = w_x X_0(0)^H Sigma_z X_0^(2)(0)`` (and on
+    ``route='plain'``, ``C_plain R(0)^3 B = w_x X(0)^H Sigma_z X^(2)(0)``)
+    eliminating Solve 3 (``R(0)^3``) completely at ``z = 0``.  Uses two
+    ``ordered_psum_scatter`` reductions (over ``x`` for ``c`` and ``y`` for
+    ``v``) to land directly on ``NamedSharding(mesh_xy, P('x', 'y'))``.
+    """
+    from common.collectives import ordered_psum_scatter
+    px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+    sh = make_bse_shardings(mesh_xy)
+    n_probe = int(x_val.shape[1])
+    key = (sh.X_full, sh.V, tuple(int(s) for s in x_val.shape), str(x_val.dtype))
+    fn = _Z0_BILINEAR_CACHE.get(key)
+    if fn is None:
+        def _local_bilinear(xv, xs, wx):
+            xr = xv[0].reshape((n_probe, -1))
+            xa = xv[1].reshape((n_probe, -1))
+            yr = xs[0].reshape((n_probe, -1))
+            ya = xs[1].reshape((n_probe, -1))
+            g_loc = (jnp.conj(xr) @ yr.T) - (jnp.conj(xa) @ ya.T)
+            g_x = (ordered_psum_scatter(g_loc, axis_name="x", scatter_dimension=0, tiled=True)
+                   if px > 1 else g_loc)
+            g_xy = (ordered_psum_scatter(g_x, axis_name="y", scatter_dimension=1, tiled=True)
+                    if py > 1 else g_x)
+            return wx * g_xy
+
+        _mapped = jax.shard_map(
+            _local_bilinear,
+            mesh=mesh_xy,
+            in_specs=(sh.X_full.spec, sh.X_full.spec, P()),
+            out_specs=sh.V.spec,
+            check_vma=False,
+        )
+        fn = jax.jit(
+            _mapped,
+            in_shardings=(sh.X_full, sh.X_full, NamedSharding(mesh_xy, P())),
+            out_shardings=sh.V,
+        )
+        _Z0_BILINEAR_CACHE[key] = fn
+    return fn(x_val, x_sq, jnp.asarray(float(spin_weight), dtype=jnp.float64))
 
 
 _PROBE_RHS_CACHE = {}
@@ -762,7 +876,12 @@ def apply_screening_resolvent_block(G_zeta, z, data, matvec, diag_h, gen,
                                     snapshot_v=None,
                                     deflation=None,
                                     view=None,
-                                    with_slope=False):
+                                    with_slope=False,
+                                    batch_size: int = 1,
+                                    with_reflection: bool = True,
+                                    omit_z0_cubed: bool = False,
+                                    x0=None,
+                                    return_pair_solution: bool = False):
     """Screened-Coulomb resolvent on a block of probe columns — the ONE engine.
 
     ``view`` (optional) maps ``data`` to the ring layout for the two eager
@@ -856,39 +975,46 @@ def apply_screening_resolvent_block(G_zeta, z, data, matvec, diag_h, gen,
     # operand arrays flow in as runtime args, so it compiles ONCE and every later
     # q / omega is dispatch-only.  z is passed as a device scalar (not a Python
     # complex) so a different omega stays a runtime arg, never a baked constant.
-    solver = _get_block_gmres_solver(matvec, sh, max_iter, tol, rhs.dtype,
-                                     resid_relative_to, with_slope=with_slope,
-                                     retain_branches=bool(data.get("physical_branches", False)))
+    physical = bool(data.get("physical_branches", False))
+    solver = _get_block_gmres_solver(
+        matvec, sh, max_iter, tol, rhs.dtype,
+        resid_relative_to, with_slope=with_slope,
+        retain_branches=physical,
+        batch_size=int(batch_size),
+        with_reflection=bool(with_reflection),
+        omit_z0_cubed=bool(omit_z0_cubed))
     # operands_fn must match the matvec's build: matvec_operands (10) for
     # every raw-payload operator, ladder_matvec_operands (14) for a
     # ladder_rung_slots build (bse_ring_comm).
-    #
-    # ``solve_data`` / ``snapshot_v`` are the ROUTE-A seam, and they are
-    # argument substitutions rather than a second pipeline: hand the SOLVE a
-    # payload whose ``V_q0`` is zero and the PROJECT the identity, and the
-    # three stages return ``T = Pi v`` (the ring-lifted resolvent) instead of
-    # ``v Pi v``; the caller then closes with the dense
-    # ``W - v = v T (I - T)^{-1}`` Dyson.  The SEED keeps the physical ``v``
-    # either way, so ``rhs``, the residual denominator and the iteration
-    # counts mean the same thing on both routes.
-    # ``deflation`` — ``(U, C)`` from ``bse_gmres.harvest_spectral_deflation``
-    # for THIS (q, z) operator, or None (diagonal preconditioner only).  It
-    # changes the Krylov iterates, not the system: the answer moves at the
-    # solver tolerance, and the true-residual gate below is unchanged.
     result = solver(rhs, diag_h, jnp.asarray(z, dtype=jnp.complex128),
-                    operands_fn(data if solve_data is None else solve_data), deflation)
+                    operands_fn(data if solve_data is None else solve_data),
+                    deflation, x0)
     s_all, resids, iters = result[:3]
 
     # --- Stage 3: PROJECT (pair -> zeta), reduce-scatter to W(mu_X, nu_Y). ---
     actions = {"Wc": s_all}
+    z0_bilinear_sq = None
     if with_slope:
-        actions.update(result[3])
+        raw_fields = dict(result[3])
+        if omit_z0_cubed and physical and complex(z) == 0.0:
+            z0_bilinear_sq = raw_fields.pop("dWc_ds")
+        actions.update(raw_fields)
     projected = _project_screening_actions(
         actions, data, snapshot, view=view, snapshot_v=snapshot_v)
+    if z0_bilinear_sq is not None:
+        from .bse_preconditioner import exchange_spin_weight
+        w_x = exchange_spin_weight(int(data["psi_c_X"].shape[2]), "singlet")
+        projected["dWc_ds"] = z0_bilinear_slope_tile(
+            s_all, z0_bilinear_sq, spin_weight=w_x, mesh_xy=sh.V.mesh)
     W_tile = projected.pop("Wc")
     if with_slope:
+        if return_pair_solution:
+            return ((W_tile, resids, iters, projected, s_all) if return_iters
+                    else (W_tile, resids, projected, s_all))
         return ((W_tile, resids, iters, projected) if return_iters
                 else (W_tile, resids, projected))
+    if return_pair_solution:
+        return (W_tile, resids, iters, s_all) if return_iters else (W_tile, resids, s_all)
     if return_iters:
         return W_tile, resids, iters
     return W_tile, resids

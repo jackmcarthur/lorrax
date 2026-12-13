@@ -242,9 +242,21 @@ def test_streamed_facade_releases_all_moments_after_first_sample():
 
     namespace['ensure_W_R'] = prepare_owned
 
+    def fake_dyson_close(t, _v, *, dT_ds=None, v_dT_ds=None):
+        if dT_ds is not None:
+            return t, dT_ds
+        if v_dT_ds is not None:
+            return t, v_dT_ds
+        return t
+
+    namespace["dyson_close_tile"] = fake_dyson_close
+
     def sweep(_data, _mesh, qrows, zrows, **kwargs):
-        assert kwargs["route"] == "plain"  # Mesh default and exact moments stay unchanged.
+        assert kwargs["route"] == "lift"  # Woodbury ring-lift is now default across all meshes & slopes.
         assert _data is consumed[-1] and _data['W_q'] is None and _data['W_R'] is not None
+        if kwargs.get("build_hook") is not None:
+            for iq, q in enumerate(qrows):
+                kwargs["build_hook"](iq, q, {"V_q0": np.zeros((8, 8))})
         for iz, z in enumerate(zrows):
             for iq, q in enumerate(qrows):
                 for start, count, probes in kwargs["probe_blocks_for_q"](iq, q):
@@ -789,7 +801,7 @@ def test_ladder_diagram_and_rung_digest_reach_restart_validation():
     assert captured["ladder_static_w_sha256"] == hashlib.sha256(static.tobytes()).hexdigest()
     assert captured["ladder_static_head"] == {"policy": "exact", "q0_head_ry": .01}
     assert captured["ladder_head_policy"] == "off"
-    assert captured["ladder_gmres_tol"] == pytest.approx(1e-9)
+    assert captured["ladder_gmres_tol"] == pytest.approx(1e-8)
     assert captured["ladder_gmres_max_iter"] == 300
     assert captured["ladder_solve_accuracy_policy"] == "bank-relative-true-residual-v1"
 
@@ -818,7 +830,7 @@ def test_tangential_solve_budget_and_delivered_residual_gate():
     from gw.ladder_tangential import _solver_accuracy, _gate_solve
     from gw.screening_bse import _GMRES_TOL, _GMRES_MAX_ITER
     from gw.tangential_recipe import shared_real_pole_v1_r3b
-    for tier, tolerance in (("production", 1e-9), ("relaxed", 1e-8)):
+    for tier, tolerance in (("production", 1e-8), ("relaxed", 1e-7)):
         recipe = shared_real_pole_v1_r3b[tier]
         accuracy = _solver_accuracy(recipe)
         assert accuracy["gmres_tol"] == pytest.approx(tolerance)

@@ -693,3 +693,90 @@ def test_step2_unified_physical_matvec_factorized_v_precond_and_memory_gate(monk
                 np.testing.assert_allclose(v_got, v_ref, rtol=1e-13, atol=1e-13)
 
 
+def test_step3_batched_gmres_woodbury_slope_z0_bilinear_and_rademacher(monkeypatch):
+    """Step 3 verification: Z-free restarted batched GMRES (incl. multi-shift & restart),
+    Woodbury ring-lift slope (general complex z & z=0 bilinear), and zero-solve /
+    Rademacher reflection certification on 1x1 and 2x2 meshes."""
+    import common.contract_bands as cb
+    from bse.bse_gmres import _gmres_solve_core
+    from bse.bse_loading import build_live_ladder_bse_data
+    from bse.w_ladder import compute_wc_qwedge
+    from common.collectives import gather_to_host
+    from ffi.fft import xla_reference
+
+    monkeypatch.setattr(cb, "bands_gemm_ffi_enabled", lambda: False)
+
+    # 1. Z-free restarted batched GMRES: multi-shift z_vec, zero pad col, forced restarts.
+    rng = np.random.default_rng(303)
+    n = 24
+    A = 0.25 * (rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n)))
+    A = A + np.diag(np.linspace(2.0, 5.0, n))
+    H_d = jnp.asarray(A)
+    diag_d = jnp.diag(H_d).reshape(2, 1, 4, 3, 1)
+
+    def _mv(x, h):
+        xm = jnp.moveaxis(x, 1, -1).reshape(n, -1)
+        ym = h @ xm
+        return jnp.moveaxis(ym.reshape(2, 4, 3, 1, -1), -1, 1)
+
+    B = 4
+    rhs_np = rng.normal(size=(2, B, 4, 3, 1)) + 1j * rng.normal(size=(2, B, 4, 3, 1))
+    rhs_np[:, -1] = 0.0  # zero-padded column
+    z_vec = np.array([0.0 + 0.0j, 0.4j, 0.3 + 0.6j, 0.1j], dtype=np.complex128)
+    x_bat, it_bat = _gmres_solve_core(
+        _mv, jnp.asarray(rhs_np), diag_d, jnp.asarray(z_vec), (H_d,),
+        60, jnp.asarray(1e-12), m_restart=6, independent_batch_axis=1)
+    assert int(it_bat[-1]) == 0
+    np.testing.assert_array_equal(np.asarray(x_bat)[:, -1], 0.0)
+    for j in range(B - 1):
+        b_col = rhs_np[:, j].reshape(n)
+        x_ref = np.linalg.solve(z_vec[j] * np.eye(n) - A, b_col)
+        np.testing.assert_allclose(np.asarray(x_bat)[:, j].reshape(n), x_ref, rtol=1e-10, atol=1e-11)
+
+    # 2. End-to-end compute_wc_qwedge on 1x1 & 2x2:
+    #    plain(B=1, refl=True) vs lift(B=4, refl=True) vs lift(B=4, refl=False, z0_bilinear).
+    z_list = np.array([0.0 + 0.0j, 0.25j, 0.25 + 0.30j], dtype=np.complex128)
+    for mesh in _cpu_meshes():
+        b = _make_live_bundle(mesh, seed=29, permute_basis=True)
+
+        def _make_data():
+            return build_live_ladder_bse_data(
+                b["wfns"], b["V_op"], b["W_op"], meta=b["meta"], mesh_xy=mesh,
+                whead_rpa_0=10.0, cell_volume=120.0, include_w=True,
+                load_v_full=False, load_v_qirr=True, hoist_m=False)
+
+        with xla_reference():
+            w_plain = compute_wc_qwedge(
+                None, z_list, mesh, include_w=True, gmres_tol=1e-10, gmres_max_iter=100,
+                route="plain", with_slope=True, with_moments=True,
+                with_reflection=True, gmres_batch_size=1,
+                live_data=_make_data(), live_sym=b["sym"])
+            w_lift_full = compute_wc_qwedge(
+                None, z_list, mesh, include_w=True, gmres_tol=1e-10, gmres_max_iter=100,
+                route="lift", with_slope=True, with_moments=True,
+                with_reflection=True, gmres_batch_size=4,
+                live_data=_make_data(), live_sym=b["sym"])
+            w_lift_fast = compute_wc_qwedge(
+                None, z_list, mesh, include_w=True, gmres_tol=1e-10, gmres_max_iter=100,
+                route="auto", with_slope=True, with_moments=True,
+                with_reflection=False, gmres_batch_size=4,
+                live_data=_make_data(), live_sym=b["sym"])
+
+        wc_ref = np.asarray(gather_to_host(w_plain.wc))
+        ds_ref = np.asarray(gather_to_host(w_plain.response_fields["dWc_ds"]))
+        for name, w_cmp in (("lift_full", w_lift_full), ("lift_fast", w_lift_fast)):
+            wc_got = np.asarray(gather_to_host(w_cmp.wc))
+            ds_got = np.asarray(gather_to_host(w_cmp.response_fields["dWc_ds"]))
+            np.testing.assert_allclose(wc_got, wc_ref, rtol=1e-8, atol=1e-10, err_msg=name)
+            np.testing.assert_allclose(ds_got, ds_ref, rtol=1e-8, atol=1e-10, err_msg=name)
+            for m_key in ("M0", "M1", "M2", "M3"):
+                m_ref = np.asarray(gather_to_host(w_plain.response_fields[m_key]))
+                m_got = np.asarray(gather_to_host(w_cmp.response_fields[m_key]))
+                np.testing.assert_allclose(m_got, m_ref, rtol=1e-12, atol=1e-13, err_msg=f"{name}:{m_key}")
+        assert "Wc_minus_z" not in w_lift_fast.response_fields
+        evens = w_lift_fast.response_fields["reflection_evenness"]
+        assert evens.shape == (len(z_list),) and float(np.max(evens)) < 1e-9
+        assert float(evens[0]) == 0.0
+
+
+
