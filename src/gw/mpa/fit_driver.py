@@ -75,6 +75,120 @@ _FIT_EIG = "jax_qr"
 _FIT_CHECKPOINT_BLOCKS = mpa_store.FIT_IO_CHECKPOINT_BLOCKS
 
 
+def _rank0_meta_read(path, *, stage: str, read, mesh_xy):
+    """Run ``read()`` on rank 0 and broadcast metadata when ``mesh_xy is not None``.
+
+    Routes multi-rank HDF5 metadata/ledger checks through
+    :func:`file_io.commit_state.rank0_read_payload` so peer ranks never open
+    ``path`` concurrently with serial ``h5py`` (preventing Lustre MDS storms
+    and h5py/phdf5 races).  Guards ``mesh_xy is not None`` so single-rank or
+    rank-0-only callers never enter a collective wait and deadlock.
+    """
+    if mesh_xy is None or not isinstance(path, (str, bytes, os.PathLike)):
+        return read()
+    from file_io.commit_state import rank0_read_payload
+    return rank0_read_payload(
+        os.fspath(path), stage=stage, read=read, mesh=mesh_xy,
+    )
+
+
+def _read_w_header_synced(w_src, w_name, *, mesh_xy):
+    return _rank0_meta_read(
+        w_src,
+        stage=f"mpa.fit_driver/w_header/{w_name}",
+        read=lambda: _bundle_reader.read_w_header(w_src, w_name),
+        mesh_xy=mesh_xy,
+    )
+
+
+def _read_w_tables_synced(w_src, w_name, *, mesh_xy):
+    def _read():
+        tables = _bundle_reader.read_w_tables(w_src, w_name)
+        if tables is None or hasattr(tables, "irr_idx_q"):
+            return _bundle_reader._pack_qirr_tables(tables)
+        return tables
+
+    packed = _rank0_meta_read(
+        w_src,
+        stage=f"mpa.fit_driver/w_tables/{w_name}",
+        read=_read,
+        mesh_xy=mesh_xy,
+    )
+    if isinstance(packed, dict) and "irr_idx_q" in packed:
+        return _bundle_reader._unpack_qirr_tables(packed)
+    return packed
+
+
+def _read_fit_completion_ledger_synced(fit_dest, *, mesh_xy, stage: str = "mpa.fit_driver/final_ledger"):
+    return _rank0_meta_read(
+        fit_dest,
+        stage=stage,
+        read=lambda: mpa_store.fit_completion_ledger(fit_dest),
+        mesh_xy=mesh_xy,
+    )
+
+
+def _validate_fit_store_synced(
+    src, *, mesh_xy=None, expected_identity=None,
+    expected_screening_diagrams=None, mode: str = "r",
+):
+    return _rank0_meta_read(
+        src,
+        stage="mpa.fit_driver/validate_fit_store",
+        read=lambda: _bundle_reader.validate_fit_store(
+            src,
+            expected_identity=expected_identity,
+            expected_screening_diagrams=expected_screening_diagrams,
+            mode=mode,
+        ),
+        mesh_xy=mesh_xy,
+    )
+
+
+def _validate_resume_synced(
+    fit_dest, *, mesh_xy, n_q, n_mu, n_p, energy_unit, grid_hash, table_hash,
+    centroid_hash, provenance, ordered_residues, schedule,
+    occupation_state=None, overwrite_incompatible: bool = False,
+):
+    """Rank-0-only existence check + ``validate_fit_store_for_resume`` broadcast."""
+    def _check():
+        if not os.path.exists(os.fspath(fit_dest)):
+            return (True, None, None)
+        try:
+            led = _bundle_reader.validate_fit_store_for_resume(
+                fit_dest, n_q=n_q, n_mu=n_mu, n_p=n_p,
+                energy_unit=energy_unit,
+                grid_hash=grid_hash,
+                table_hash=table_hash,
+                centroid_hash=centroid_hash,
+                provenance=provenance, ordered_residues=ordered_residues,
+                schedule=schedule, occupation_state=occupation_state)
+            if led["complete"]:
+                raise ValueError(
+                    "completed MPA fit stores are write-once; consume the "
+                    "fit through mpa_fit_reuse_file or choose a new variant")
+            return (False, led, None)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            if bool(overwrite_incompatible):
+                return (True, None, None)
+            return (False, None, f"{type(exc).__name__}: {exc}")
+
+    must_allocate, ledger, resume_err = _rank0_meta_read(
+        fit_dest,
+        stage="mpa.fit_driver/validate_resume",
+        read=_check,
+        mesh_xy=mesh_xy,
+    )
+    if resume_err is not None:
+        raise ValueError(
+            "GATE mpa_partial_fit_compatible: existing fit store is "
+            "not a compatible resumable transaction and will not be "
+            "truncated. Set mpa_overwrite_completed_artifacts = true "
+            "only for destructive regeneration. Cause: "
+            f"{resume_err}")
+    return bool(must_allocate), ledger
+
+
 def _fit_eig(solve):
     return "lapack" if solve == "thiele" else _FIT_EIG
 
@@ -563,7 +677,7 @@ def fit_one_block(
     from common.collectives import device_put_process_local
 
     n = int(n_p)
-    hdr = _bundle_reader.read_w_header(w_src, w_name) if header is None else header
+    hdr = _read_w_header_synced(w_src, w_name, mesh_xy=mesh_xy) if header is None else header
     n_mu = int(hdr["n_mu"])
     cols = mpa_store.normalise_columns(mu_cols, n_mu)
     if n_cols_buffer is None:
@@ -785,11 +899,12 @@ def run_fit_driver(
             np.sqrt(np.finfo(np.float64).eps)),
     }
     t_total = time.perf_counter()
-    header = _bundle_reader.read_w_header(w_src, w_name)
+    header = _read_w_header_synced(w_src, w_name, mesh_xy=mesh_xy)
     negative_header = None
     ordered = w_negative_name is not None
     if ordered:
-        negative_header = _bundle_reader.read_w_header(w_src, w_negative_name)
+        negative_header = _read_w_header_synced(
+            w_src, w_negative_name, mesh_xy=mesh_xy)
     n_mu = header["n_mu"]
     n_omega = header["n_omega"]
     n_q = header["n_q_on_disk"]
@@ -836,35 +951,18 @@ def run_fit_driver(
     })
     schedule = tuple(tiling.fit_schedule(
         n_q, n_mu, n_omega * (2 if ordered else 1), tile_bytes))
-    ledger = None
-    must_allocate = not os.path.exists(os.fspath(fit_dest))
-    if not must_allocate:
-        try:
-            ledger = _bundle_reader.validate_fit_store_for_resume(
-                fit_dest, n_q=n_q, n_mu=n_mu, n_p=n,
-                energy_unit=header["omega_units"],
-                grid_hash=header["grid_hash"],
-                table_hash=header["table_hash"],
-                centroid_hash=header["centroid_hash"],
-                provenance=fit_provenance, ordered_residues=ordered,
-                schedule=schedule, occupation_state=occupation_state)
-            if ledger["complete"]:
-                raise ValueError(
-                    "completed MPA fit stores are write-once; consume the "
-                    "fit through mpa_fit_reuse_file or choose a new variant")
-        except (KeyError, TypeError, ValueError, OSError) as exc:
-            if not bool(overwrite_incompatible):
-                raise ValueError(
-                    "GATE mpa_partial_fit_compatible: existing fit store is "
-                    "not a compatible resumable transaction and will not be "
-                    "truncated. Set mpa_overwrite_completed_artifacts = true "
-                    "only for destructive regeneration. Cause: "
-                    f"{type(exc).__name__}: {exc}") from exc
-            must_allocate = True
+    must_allocate, ledger = _validate_resume_synced(
+        fit_dest, mesh_xy=mesh_xy, n_q=n_q, n_mu=n_mu, n_p=n,
+        energy_unit=header["omega_units"],
+        grid_hash=header["grid_hash"],
+        table_hash=header["table_hash"],
+        centroid_hash=header["centroid_hash"],
+        provenance=fit_provenance, ordered_residues=ordered,
+        schedule=schedule, occupation_state=occupation_state,
+        overwrite_incompatible=overwrite_incompatible)
     from common.collectives import barrier, process_rank
-    # ``validate_fit_store_for_resume`` is an all-rank serial-h5py read.
-    # Do not let a fast rank enter either collective allocation or an
-    # append-mode FitWriter while a slower peer still owns that reader.
+    # Transfer ownership cleanly after rank 0's resume reader closes and before
+    # entering collective allocation or append-mode FitWriter.
     barrier("mpa_fit_resume_readers_closed")
     if must_allocate:
         ledger = mpa_store.allocate_fit_store_collective(
@@ -873,13 +971,12 @@ def run_fit_driver(
             grid_hash=header["grid_hash"],
             table_hash=header["table_hash"],
             centroid_hash=header["centroid_hash"],
-            unfold_tables=_bundle_reader.read_w_tables(w_src, w_name),
+            unfold_tables=_read_w_tables_synced(w_src, w_name, mesh_xy=mesh_xy),
             provenance=fit_provenance,
             occupation_state=occupation_state,
             ordered_residues=ordered)
-    # Fresh allocation returns a final all-rank serial ledger read; resume
-    # validation does too.  No FitWriter may open append-mode until every
-    # rank has closed whichever reader produced ``ledger``.
+    # Fresh allocation returns a final ledger read; resume validation does too.
+    # No FitWriter may open append-mode until every rank completes that phase.
     barrier("mpa_fit_ledger_readers_closed")
 
     report = {
@@ -1015,11 +1112,11 @@ def run_fit_driver(
         mpa_store.finalize_fit_store(
             fit_dest, certification=certification)
     barrier("mpa_fit_finalized" if finalize else "mpa_fit_body_complete")
-    ledger = mpa_store.fit_completion_ledger(fit_dest)
+    ledger = _read_fit_completion_ledger_synced(
+        fit_dest, mesh_xy=mesh_xy, stage="mpa.fit_driver/final_ledger")
     if not finalize:
-        # Every rank just performed a serial-h5py ledger read.  Transfer
-        # ownership after the slowest reader has CLOSED, before rank zero
-        # opens the same inode to commit the receipt.
+        # Rank 0 has closed its ledger reader before broadcast; barrier cleanly
+        # before rank zero opens the same inode to commit the receipt.
         barrier("mpa_fit_body_ledger_readers_closed")
     report["seconds"]["finalize"] = time.perf_counter() - t_fin
 

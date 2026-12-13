@@ -2689,6 +2689,22 @@ def finalize_screening_head(
     from .qsgw_head import finalize_iteration_head_samples
     from common import collectives as _coll
 
+    folded_head_terms = (
+        W_by_role.get("_folded_head_terms") if isinstance(W_by_role, dict) else None
+    )
+    if (requests
+            and isinstance(folded_head_terms, dict)
+            and all(
+                req.role in folded_head_terms and folded_head_terms[req.role] is not None
+                for req in requests
+            )):
+        final_head = finalize_iteration_head_samples(
+            head_response, wfn=wfn, meta=meta, config=config, mesh=mesh_xy,
+            requests=requests, W_by_role=None, folded_head_terms=folded_head_terms)
+        log.debug("    head: consumed eagerly-folded q-linear wings from screening W_body(Gamma) "
+                  "before the mini-BZ average (0 B Gamma host retention)")
+        return final_head
+
     temp_arrays = []
     head_body = None
     if requests:
@@ -4078,7 +4094,10 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         and driver_persists_w0(inputs.config.compute_mode, inputs.config)
         and bool(getattr(inputs.config, "write_restart_tensors", True))
     )
-    _v_for_sigma = inputs.V_q
+    _cache = inputs.screening_seed_cache
+    _cached_v_host = _cache.get("_v_q_host") if _cache is not None else None
+    _live_v = _cached_v_host if _cached_v_host is not None else inputs.V_q
+    _v_for_sigma = _live_v
     if screening_reuse is not None:
         W_by_role = screening_reuse
     elif elementwise_mpa and inputs.quad is None:
@@ -4099,16 +4118,19 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
     else:
         _sc_host_plan = None
         _sc_screen_extra = {}
-        _v_for_screen = inputs.V_q
-        if inputs.config.compute_mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM):
-            _cache = inputs.screening_seed_cache
-            _cached_v_host = _cache.get("_v_q_host") if _cache is not None else None
+        _v_for_screen = _live_v
+        if inputs.config.compute_mode in (
+                ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX):
+            from common import collectives as _coll
+            _v_is_already_spill = _coll.is_host_spill(getattr(_live_v, "values", _live_v))
             _sc_host_plan = screening_host_staging_plan_for_run(
                 inputs.config.compute_mode, inputs.config, inputs.meta, inputs.mesh_xy,
                 wfns=wfns_qp,
-                V_q=(_cached_v_host if _cached_v_host is not None else inputs.V_q),
+                V_q=_live_v,
                 sym=inputs.sym,
                 head_channel=getattr(inputs, "head_channel", None),
+                iteration_head_response=iteration_head_response,
+                _force_host_staged=(True if _v_is_already_spill else None),
             )
             if _sc_host_plan.mode == "host_staged":
                 # Intermediate SC maps must not flush W0_qmunu to the restart file;
@@ -4116,17 +4138,23 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
                 if _sc_host_plan.disk_backed_w0:
                     _sc_host_plan = replace(_sc_host_plan, disk_backed_w0=False)
                 if _cached_v_host is None:
-                    from common import collectives as _coll
                     from symmetry_maps import QirrOperator
-                    _v_op_in = QirrOperator.of(inputs.V_q)
+                    _v_op_in = QirrOperator.of(_live_v)
+                    _already_spill = _coll.is_host_spill(_v_op_in.values)
                     _v_q_host = _coll.ensure_q_host_spill(
-                        _v_op_in.values, consume=(_cache is not None))
+                        _v_op_in.values,
+                        consume=(_cache is not None and not _already_spill),
+                    )
                     _cached_v_host = (
                         _v_op_in if _v_q_host is _v_op_in.values
                         else replace(_v_op_in, values=_v_q_host)
                     )
                     if _cache is not None:
                         _cache["_v_q_host"] = _cached_v_host
+                    if _cache is not None and not _already_spill:
+                        # Replace the now-deleted GPU buffer on inputs so no later site
+                        # can dereference a freed V_q array.
+                        object.__setattr__(inputs, "V_q", _cached_v_host)
                 _v_for_screen = _cached_v_host
                 _v_for_sigma = _cached_v_host
                 _sc_screen_extra = dict(
@@ -4446,8 +4474,24 @@ def gw_iteration_map(state: SCState, inputs: SCInputs) -> SCState:
         if sc_support is not None and sc_support.windows:
             _record_semicore_z(inputs, int(state.iteration), state_out.tail_z_kn,
                                sc_support.semicore)
+    if isinstance(W_by_role, dict):
+        from common import collectives as _coll
+        _sc_gamma_rows = W_by_role.pop("_gamma_rows", None)
+        if isinstance(_sc_gamma_rows, dict):
+            for _g_row in _sc_gamma_rows.values():
+                if _coll.is_host_spill(_g_row):
+                    _coll.release_host_spill(_g_row)
+            _sc_gamma_rows.clear()
+        W_by_role.pop("_folded_head_terms", None)
+        if _fresh_screening and not _keep_static_w and "static" in W_by_role:
+            _sw_drop = getattr(W_by_role["static"], "values", W_by_role["static"])
+            if _coll.is_host_spill(_sw_drop):
+                _coll.release_host_spill(_sw_drop)
+            W_by_role.pop("static", None)
     _record_sc_map_stages(inputs, state.iteration, _map_started,
                           _map_stages_before)
+    from runtime import release_stage_caches
+    release_stage_caches()
     return state_out
 
 

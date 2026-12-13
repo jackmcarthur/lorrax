@@ -2707,7 +2707,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     def _ab_from_slices(V_c, chi_c, pref, width):
         V_m = _mask_face(V_c)
         chi_m = _mask_face(pref * chi_c)
-        panel_cap = max(tile_bytes, min(int(width) * tile_bytes, 256 << 20))
+        panel_cap = max(1, min(int(width) * int(tile_bytes), 256 << 20))
         prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
         # Fresh RHS buffer (never alias caller's V_flat — p.batched donates A & B).
         B = jnp.copy(V_m) if n_log == n_ext else V_m
@@ -2737,7 +2737,7 @@ def _get_w_solve_fn(mesh_xy: Mesh, nq: int, n_rmu: int, n_rmu_logical: int, *,
     def _ab_1q_donate(V_c, chi_c, pref):
         V_m = _mask_face(V_c)
         chi_m = _mask_face(pref * chi_c)
-        panel_cap = max(tile_bytes, min(tile_bytes, 256 << 20))
+        panel_cap = max(1, min(int(tile_bytes), 256 << 20))
         prod = panel_matmul(V_m, chi_m, mesh=mesh_xy, panel_bytes=panel_cap)
         return _identity_minus(prod), V_m
 
@@ -3013,7 +3013,8 @@ def _w_solve_pref_scalar(meta) -> float:
 
 
 def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
-                       q_chunk=None, host_staged_tier: int = 0):
+                       q_chunk=None, host_staged_tier: int = 0,
+                       keep_v_live: bool = False):
     """``(local, distributed)`` :class:`lxkit.memory.Price` of the W Dyson solve of
     ``stack`` q parents at side ``n`` on ``ranks`` devices (:func:`_dyson_route`'s
     admission, and ``gw.stage_inventory``'s).  ``contexts``: the providers'
@@ -3022,14 +3023,17 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
     (:func:`dyson_lu_workspace`); ``q_chunk``: the distributed route's q-chunk
     width (default ``stack``, full batch; ``< stack`` from :func:`dyson_q_chunk`);
     ``host_staged_tier``: ``0`` resident (both V and chi0 on GPU), or ``2``
-    (any ``> 0``) host-staged 1-q (both V and chi0 on ``QHostSpill``).
+    (any ``> 0``) host-staged 1-q (both V and chi0 on ``QHostSpill``);
+    ``keep_v_live``: for ``tier > 0``, ``True`` when 1-q ``V_c`` stays live
+    across the LU solve for probe/callback (``5·M + lu_ws`` vs static ``4·M``).
 
     Local stages in rounds of at most ``P`` parents (1 whole matrix/rank/round =
     ``5·16·n²`` beside the face stacks).  Distributed peaks at the larger of its
     two phases: resident faces (``2·stack`` for tier 0, ``0`` for tier 2) plus
     ``A, B`` for ``q_chunk`` parents and one 1-q transpose scratch pair
-    ``d_A_col, d_B_col`` (``2·q_chunk + 2`` tiles) beside the vendor workspace,
-    or the A-build phase."""
+    ``d_A_col, d_B_col`` (``2·q_chunk + 2`` tiles, plus ``+1`` when ``keep_v_live``)
+    beside the vendor workspace, or the A-build phase (capped at ``256 MiB``
+    panel scratch in Tier 2)."""
     from lxkit import memory
     n2 = 16.0 * n * n
     stack = int(stack)
@@ -3043,13 +3047,26 @@ def dyson_route_prices(n, stack, ranks, contexts, lu_workspace=None, *,
     qc = (1 if tier > 0 else (stack if q_chunk is None else max(1, min(stack, int(q_chunk)))))
     qb = max(1, min(qc, (128 << 20) // max(1, int(tile))))
     ws = lu_workspace or memory.Term()
-    lu_tiles = live_stack + 2 * qc + 2
-    build_over = max(0.0, (live_stack + qc + 6 * qb) * tile - lu_tiles * tile - ws.at(int(ranks)))
+    extra_v_tile = 1 if (tier > 0 and keep_v_live) else 0
+    lu_tiles = live_stack + 2 * qc + 2 + extra_v_tile
+    if tier > 0:
+        # Tier 2 1-q Dyson: _ab_1q_donate caps panel_matmul scratch at 256 MiB
+        # (<= 2*M) while donating V_c -> B, so Phase 1 peaks at 4*M + min(2*M, 256 MiB)
+        # and Phase 2 (LU) peaks at 4*M + lu_ws (static) or 5*M + lu_ws (keep_v_live).
+        panel_cap = min(2.0 * tile, float(256 << 20))
+        build_over = max(
+            0.0,
+            (4.0 * tile + panel_cap) - lu_tiles * tile - ws.at(int(ranks)),
+        )
+        build_src = "Tier 2 1-q A-build panel cap (<= 256 MiB) beyond the LU"
+    else:
+        build_over = max(0.0, (live_stack + qc + 6 * qb) * tile - lu_tiles * tile - ws.at(int(ranks)))
+        build_src = f"A-build q block ({qb} q, 6 tiles a q) beyond the LU"
     mesh_price = memory.Price(operands=memory.Term(
         spread=lu_tiles * n2,
         source=(f"V, chi faces (tier {tier}) + A, B for q_chunk={qc}/{stack} "
                 f"+ 1-q transpose scratch ({lu_tiles} tiles)")),
-        xla=memory.Term(build_over, source=f"A-build q block ({qb} q, 6 tiles a q) beyond the LU"),
+        xla=memory.Term(build_over, source=build_src),
         vendor=ws, outside=contexts, ranks=ranks)
     return local_price, mesh_price
 
@@ -3102,7 +3119,8 @@ def dyson_room(n, stack, ranks, budget, contexts=0.0, allocator_room=None, *,
     return min(room, max(0, int(allocator_room - work_faces)))
 
 
-def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0):
+def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0,
+                      keep_v_live: bool = False):
     """``("local" | "distributed", room, q_chunk)``: shared planner for :func:`_dyson_route`
     and :func:`_resolve_w_solve_fn` so admission and execution always use the same
     ``dyson_budget``, ``contexts``, ``memory.room()`` snapshot, and ``q_chunk``."""
@@ -3138,7 +3156,8 @@ def _dyson_route_plan(dyson, n, stack, mesh_xy, *, host_staged_tier: int = 0):
             raise refused
         return "distributed", room, qc
     local_price, mesh_price = dyson_route_prices(
-        n, stack, ranks, contexts, lu_ws, q_chunk=qc, host_staged_tier=tier)
+        n, stack, ranks, contexts, lu_ws, q_chunk=qc, host_staged_tier=tier,
+        keep_v_live=bool(keep_v_live))
 
     def probe():
         from ffi import _services
@@ -3178,7 +3197,8 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
                         dyson_solver=None,
                         distrib_la_batched_route: str = "batch_reshard",
                         pref=None, nq=None, stack=None,
-                        host_staged_tier: int = 0):
+                        host_staged_tier: int = 0,
+                        keep_v_live: bool = False):
     """Return ``(solve_fn, pref)`` for the requested W plan; see docs/theory/bispinor-gw.md#dyson.
 
     ``pref``/``nq`` given (a caller with no ISDF ``meta``, e.g. the plane-wave
@@ -3190,7 +3210,8 @@ def _resolve_w_solve_fn(meta, mesh_xy, *, n_rmu, n_rmu_logical=None,
     stack_n = nq if stack is None else int(stack)
     dyson = normalize_w_dyson_solver(dyson_solver)
     routed, room, routed_qc = _dyson_route_plan(
-        dyson, int(n_rmu), stack_n, mesh_xy, host_staged_tier=int(host_staged_tier))
+        dyson, int(n_rmu), stack_n, mesh_xy, host_staged_tier=int(host_staged_tier),
+        keep_v_live=bool(keep_v_live))
     if routed != dyson:
         # The provider plan, not route (c): staged whole matrices are what did not fit.
         dyson, distrib_la_batched_route = routed, "auto"
@@ -3303,7 +3324,8 @@ def solve_w(V_q, chi0_q, meta, mesh_xy, *, dyson_solver=None,
         n_rmu_logical=n_logical, dyson_solver=dyson_solver,
         distrib_la_batched_route=distrib_la_batched_route,
         pref=pref, nq=None if meta is not None else nq_arg,
-        stack=nq_arg, host_staged_tier=tier)
+        stack=nq_arg, host_staged_tier=tier,
+        keep_v_live=bool(pass_v_to_callback))
     with jax_profile.annotation("W_solve"):
         if not chi_spilled:
             if progress_title is not None and not hasattr(solve_fn, "lower"):

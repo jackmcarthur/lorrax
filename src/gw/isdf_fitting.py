@@ -813,6 +813,7 @@ def fit_zeta_to_h5(
     k_unfold_plan=None,
     psi_nmu_parent: jax.Array | None = None,
     psi_mun_parent: jax.Array | None = None,
+    psi_faces_carrier=None,
     layout="face",
     mubatch_plan=None,
     parent_psi=None,
@@ -1290,12 +1291,123 @@ def fit_zeta_to_h5(
                 0, solver_kind,
                 n_rmu=n_rmu_solve, nq=int(C_q_flat.shape[0]))
             from isdf import cplus
+            from types import SimpleNamespace as _SimpleNamespace
+            from .screening import vacate_psi_faces_for_class2 as _vacate_psi_faces
             cplus.take_rank()                  # drop a stale rank (another fit's)
-            _factor = factor_c_q(
-                C_q_flat, mesh_xy, vertex_mu_L=v,
-                n_rmu_logical=n_rmu_solve, solver_kind=_kind,
-                zeta_rcond=zeta_rcond, consume=(v == 0),
-                return_q_host_spill=_c_host_staged)
+            _vac_carrier = None
+            if v == 0 and not bispinor and _kind == "rank_truncate":
+                if psi_faces_carrier is not None:
+                    _vac_carrier = psi_faces_carrier
+                elif (isinstance(psi_nmu_parent, jax.Array)
+                      and isinstance(psi_mun_parent, jax.Array)):
+                    _vac_carrier = _SimpleNamespace(
+                        psi_nmu=psi_nmu_parent,
+                        psi_mun=psi_mun_parent,
+                        layout=str(layout),
+                    )
+            _eigh_peak_est = 0.0
+            _eigh_budget = None
+            _eigh_host_growth = 0.0
+            _eigh_room = None
+            if _vac_carrier is not None:
+                _eigh_px, _eigh_py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
+                _eigh_ranks = max(1, _eigh_px * _eigh_py)
+                _eigh_mu = int(n_rmu_padded)
+                _eigh_n2 = 16.0 * float(_eigh_mu) * float(_eigh_mu)
+                _eigh_m = _eigh_n2 / float(_eigh_ranks)
+                _eigh_qm = float(n_q_disk) * _eigh_m
+                _c_nmu = getattr(_vac_carrier, "psi_nmu", None)
+                _c_mun = getattr(_vac_carrier, "psi_mun", None)
+                _eigh_f = (
+                    float(
+                        int(np.prod(_c_nmu.shape)) * int(np.dtype(_c_nmu.dtype).itemsize)
+                        + int(np.prod(_c_mun.shape)) * int(np.dtype(_c_mun.dtype).itemsize)
+                    ) / float(_eigh_ranks)
+                    if (isinstance(_c_nmu, jax.Array) and isinstance(_c_mun, jax.Array))
+                    else 0.0
+                )
+                _eigh_psi_dev = (
+                    float(
+                        int(np.prod(parent_psi.psi_G.shape))
+                        * int(np.dtype(parent_psi.psi_G.dtype).itemsize)
+                    ) / float(_eigh_ranks)
+                    if (parent_psi is not None
+                        and getattr(parent_psi, "psi_G", None) is not None)
+                    else 0.0
+                )
+                if mubatch_plan is not None and getattr(mubatch_plan, "budget_bytes", 0):
+                    _eigh_budget = float(mubatch_plan.budget_bytes)
+                else:
+                    from common.gpu_utils import device_budget_bytes as _dev_budget_b
+                    _eigh_budget = float(_dev_budget_b())
+                from lxkit import memory as _lx_mem
+                _eigh_ctx = float(_lx_mem.contexts().at(_eigh_ranks)) if _eigh_ranks > 1 else 0.0
+                _linalg_mode = str(_lx_mem.run().get("linalg", "auto") or "auto").strip().lower()
+                _q_per_rank = (int(n_q_disk) + _eigh_ranks - 1) // _eigh_ranks
+                _local_ws = float(max(1, _q_per_rank)) * 5.5 * _eigh_n2
+                _single_ws = 5.5 * _eigh_n2
+                _tiles_mesh = (_eigh_mu % _eigh_px == 0 and _eigh_mu % _eigh_py == 0)
+                _c_is_host = isinstance(C_q_flat, _CQHostSpill)
+                _local_ok = (
+                    _linalg_mode != "distributed"
+                    and (not _c_is_host)
+                    and _tiles_mesh
+                    and (_eigh_budget > 0.0)
+                    and (_eigh_f + 2.0 * _eigh_qm + _local_ws <= _eigh_budget)
+                    and not (n_q_disk < _eigh_ranks and _single_ws > float(3 << 30))
+                )
+                if _local_ok:
+                    _eigh_peak_est = _eigh_psi_dev + _eigh_f + 2.0 * _eigh_qm + _local_ws
+                    _eigh_host_growth = 0.0
+                else:
+                    _dist_extra = (5.0 * _eigh_m if n_q_disk > 1 else 6.0 * _eigh_m) + _eigh_ctx
+                    if _c_is_host:
+                        # C_q_flat is already in QHostSpill and consume=True reuses it
+                        # in-place for B_host (0 B net new host allocation).
+                        _eigh_peak_est = _eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m
+                        _eigh_host_growth = 0.0
+                    else:
+                        _res_est = _eigh_psi_dev + _eigh_f + _eigh_qm + _dist_extra
+                        _will_1q_spill = (
+                            n_q_disk > 1 and _eigh_budget > 0.0 and _res_est > _eigh_budget
+                        )
+                        _eigh_peak_est = (
+                            (_eigh_psi_dev + _eigh_f + _dist_extra + _eigh_m)
+                            if _will_1q_spill else _res_est
+                        )
+                        _eigh_host_growth = _eigh_qm if _will_1q_spill else 0.0
+                if not _is_cpu_mesh:
+                    try:
+                        from common.gpu_utils import shared_device_room as _shared_dev_room
+                        _raw_room = _shared_dev_room("zeta_fit.cholesky")
+                        _eigh_room = (
+                            float(max(0, int(_raw_room)))
+                            if isinstance(_raw_room, (int, float))
+                            else 0.0
+                        )
+                    except Exception:
+                        _eigh_room = None
+                psi_nmu_parent = None
+                psi_mun_parent = None
+            try:
+                with _vacate_psi_faces(
+                    _vac_carrier,
+                    mesh_xy,
+                    estimated_peak_with_f=_eigh_peak_est,
+                    budget_bytes=_eigh_budget,
+                    pending_host_growth_bytes=_eigh_host_growth,
+                    room_bytes=_eigh_room,
+                    stage_label="zeta_fit.cholesky (eigh)",
+                ):
+                    _factor = factor_c_q(
+                        C_q_flat, mesh_xy, vertex_mu_L=v,
+                        n_rmu_logical=n_rmu_solve, solver_kind=_kind,
+                        zeta_rcond=zeta_rcond, consume=(v == 0),
+                        return_q_host_spill=_c_host_staged)
+            finally:
+                if _vac_carrier is not None:
+                    psi_nmu_parent = _vac_carrier.psi_nmu
+                    psi_mun_parent = _vac_carrier.psi_mun
             if v == 0:
                 # The charge cut's kept rank, read on the host by its report.
                 _charge_rank = cplus.take_rank()
@@ -1434,7 +1546,9 @@ def _resolve_tier3_r_splits(
     nb_extra = b_r_end - b_l_end
     if nb_extra <= 0:
         return []
-    M = max(2, int(n_r_passes))
+    M = max(1, int(n_r_passes))
+    if M == 1:
+        return [(b_l_end, b_r_end)]
     if nb_extra == 1:
         # Pass 0: R_1 = L (empty extra, include_l_in_r=1.0); Pass 1: the single extra band.
         return [(b_l_end, b_l_end), (b_l_end, b_r_end)]
@@ -1951,7 +2065,7 @@ def stream_parent_psi_and_zstores(
 
     Reads ``WFN.h5`` ONCE across ``band_range_read``, continuously accumulates
     centroid faces (and Hartree ``on_chunk``) across the full read window
-    including any ``[b4_fit, b4_full)`` tail, and executes ``M >= 2`` disjoint
+    including any ``[b4_fit, b4_full)`` tail, and executes ``M >= 1`` disjoint
     right-window route-G passes into :class:`ZStore` (host or disk) while
     holding only ``psi_L + psi_R_slab`` in host RAM (``host_passes``) or CPU
     JAX arrays (``device_passes``).
@@ -2000,7 +2114,7 @@ def stream_parent_psi_and_zstores(
         from symmetry_maps import q_negation_index
         q_neg_eff = q_neg_idx if q_neg_idx is not None else q_negation_index(meta.kgrid)
         nb_total_fit = b_hi_user - b0_l
-        if nb_total_fit < 2:
+        if nb_total_fit < 2 or int(getattr(plan, "n_r_passes", 2)) <= 1:
             M = 1
             sym_blocks = [(b0_l, b_hi_user)]
         else:
@@ -2045,8 +2159,9 @@ def stream_parent_psi_and_zstores(
     # Coordinate host RAM budget across live Tier-3 psi slabs + ALL channel runners
     # (charge + transverse) so demand-paged ZStores never jointly exceed host RAM.
     _n_local_dev = max(1, len(mesh_xy.local_devices))
+    _psi_slab_bands = nb_l_car if (symmetric_mode and len(sym_blocks) == 1) else (nb_l_car + nb_r_car)
     _psi_slab_host_bytes = (
-        float(n_par * (nb_l_car + nb_r_car) * ns_load * ngk_l * 16 * _n_local_dev)
+        float(n_par * _psi_slab_bands * ns_load * ngk_l * 16 * _n_local_dev)
         if is_host_passes else 0.0
     )
     _b_host_reserve = (

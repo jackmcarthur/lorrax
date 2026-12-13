@@ -30,6 +30,7 @@ looks them up by string, so no enum/registry retrofit is needed.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 
@@ -129,6 +130,7 @@ class ScreeningHostStagingPlan:
     budget_bytes: float
     host_bytes: float
     disk_backed_v: bool = False
+    eager_head_fold: bool = False
 
 
 def _screening_host_bytes(
@@ -141,6 +143,7 @@ def _screening_host_bytes(
     m_bytes: float = 0.0,
     release_v: bool = True,
     release_w0: bool = True,
+    eager_head_fold: bool = False,
 ) -> float:
     """Per-rank live host-RAM peak (bytes) for host-staged screening.
 
@@ -149,7 +152,8 @@ def _screening_host_bytes(
     - Probe-end live set ``(v_kept + w0_kept + out_coef) * QM`` where non-releasable
       ``V_host`` (``release_v=False``, e.g. QSGW) or ``W0_host`` (``release_w0=False``)
       remains resident alongside ``Omega + B + valid`` (``+ a_odd`` when ``not trs_allowed``)
-    - Retained ``q = Gamma`` rows ``W0_gamma + W_probe_gamma = +2 * M`` when ``is_ppm``.
+    - Retained ``q = Gamma`` rows ``W0_gamma + W_probe_gamma = +2 * M`` when ``is_ppm``
+      and ``not eager_head_fold`` (0 B when eager GPU q=0 head-wing fold is active).
     """
     v_live = 0.0 if disk_backed_v else 1.0
     if is_ppm:
@@ -159,7 +163,8 @@ def _screening_host_bytes(
         out_coef = 1.5625 if trs_allowed else 2.5625
         start_peak = (v_live + w0_live + 1.0) * qm_bytes
         end_peak = (v_kept + w0_kept + out_coef) * qm_bytes
-        return max(start_peak, end_peak) + 2.0 * float(m_bytes)
+        gamma_bytes = 0.0 if eager_head_fold else 2.0 * float(m_bytes)
+        return max(start_peak, end_peak) + gamma_bytes
     return (v_live + 1.0) * qm_bytes
 
 
@@ -187,6 +192,8 @@ def screening_host_staging_plan(
     source: str = "compute",
     static_photon: bool = False,
     has_head_channel: bool = False,
+    nk_full: int | None = None,
+    eager_head_fold: bool = False,
     _force_host_staged: bool | None = None,
 ) -> ScreeningHostStagingPlan:
     """Single source of truth deciding resident vs host-staged screening (Tier 2 1-q Dyson).
@@ -199,14 +206,16 @@ def screening_host_staging_plan(
 
     ranks_i = max(1, int(ranks))
     n_mu_i = max(0, int(n_mu))
+    mode_s = str(getattr(mode, "value", mode)).strip().lower()
+    is_ppm = mode_s in ("gn_ppm", "hl_ppm")
     n_q_i = max(1, int(n_q))
+    if mode_s == "hl_ppm" and nk_full is not None:
+        n_q_i = max(n_q_i, int(nk_full))
     M = 16.0 * float(n_mu_i) * float(n_mu_i) / float(ranks_i)
     QM = float(n_q_i) * M
     F = max(0.0, float(F_bytes))
     budget = max(0.0, float(budget_bytes))
     ctx = max(0.0, float(contexts_bytes))
-    mode_s = str(getattr(mode, "value", mode)).strip().lower()
-    is_ppm = mode_s in ("gn_ppm", "hl_ppm")
 
     qc = (max(1, min(n_q_i, int(qc_res))) if qc_res is not None
           else dyson_q_chunk(
@@ -217,7 +226,6 @@ def screening_host_staging_plan(
     lu_t2 = lu_res if lu_ws_t2_bytes is None else max(0.0, float(lu_ws_t2_bytes))
     qb = max(1, min(qc, (128 << 20) // max(1, int(M))))
     build_over_res = max(0.0, float(6 * qb - qc - 2) * M - lu_res)
-    build_over_t2 = max(0.0, 3.0 * M - lu_t2)
 
     slab_cap = float(256 << 20)
     persist_stage = min(QM, max(M, slab_cap)) + min(QM, slab_cap)
@@ -232,7 +240,15 @@ def screening_host_staging_plan(
     )
     resident_peak = max(resident_dyson, resident_persist, resident_fit)
 
-    dyson_t2 = 4.0 * M + F + lu_t2 + ctx + build_over_t2
+    # Tier 2 1-q Dyson actual Phase 1 (A-build with panel_cap = 256 MiB) / Phase 2 (LU):
+    #   Static: max(4.0*M + lu_t2, 4.0*M + min(2.0*M, 256 MiB))
+    #   Probe (PPM, V_c kept live for 1-q fit / pass_v_to_callback): 5.0*M + lu_t2
+    panel_cap_t2 = min(2.0 * M, slab_cap)
+    dyson_t2_static = max(4.0 * M + lu_t2, 4.0 * M + panel_cap_t2)
+    dyson_t2_core = (
+        max(dyson_t2_static, 5.0 * M + lu_t2) if is_ppm else dyson_t2_static
+    )
+    dyson_t2 = dyson_t2_core + F + ctx
 
     def _resident(reason: str) -> ScreeningHostStagingPlan:
         return ScreeningHostStagingPlan(
@@ -245,6 +261,7 @@ def screening_host_staging_plan(
             dyson_t2_bytes=dyson_t2,
             budget_bytes=budget,
             host_bytes=0.0,
+            eager_head_fold=bool(eager_head_fold),
         )
 
     if _force_host_staged is False:
@@ -276,7 +293,8 @@ def screening_host_staging_plan(
     dyson_tier = 2
     release_v_eff = bool(release_v)
     release_w0_eff = (not persist_w0) if release_w0 is None else bool(release_w0)
-    gamma_bytes = (2.0 * M) if is_ppm else 0.0
+    eager_hf = bool(eager_head_fold)
+    gamma_bytes = 0.0 if eager_hf else ((2.0 * M) if is_ppm else 0.0)
     ppm_host_need = _screening_host_bytes(
         QM,
         is_ppm=is_ppm,
@@ -286,6 +304,7 @@ def screening_host_staging_plan(
         m_bytes=M,
         release_v=release_v_eff,
         release_w0=release_w0_eff,
+        eager_head_fold=eager_hf,
     )
     disk_backed_w0 = bool(
         persist_w0
@@ -320,6 +339,7 @@ def screening_host_staging_plan(
         m_bytes=M,
         release_v=release_v_eff,
         release_w0=release_w0_eff,
+        eager_head_fold=eager_hf,
     )
     reason = (
         f"forced_host_staged(T{dyson_tier})"
@@ -337,10 +357,11 @@ def screening_host_staging_plan(
         budget_bytes=budget,
         host_bytes=host_bytes,
         disk_backed_v=disk_backed_v,
+        eager_head_fold=eager_hf,
     )
 
 
-def _wfns_face_bytes_per_rank(wfns, meta, mesh_xy) -> float:
+def _wfns_face_bytes_per_rank(wfns, meta, mesh_xy, *, sym=None) -> float:
     """Exact per-rank canonical face bytes ``F`` (``psi_mun + psi_nmu``)."""
     ranks = max(1, int(mesh_xy.size))
     carrier = getattr(wfns, "green_parent", None) or wfns if wfns is not None else None
@@ -352,9 +373,17 @@ def _wfns_face_bytes_per_rank(wfns, meta, mesh_xy) -> float:
             b1 = int(np.prod(psi_nmu.shape)) * int(np.dtype(psi_nmu.dtype).itemsize)
             return float(b0 + b1) / float(ranks)
     from runtime.padding import padded_mu_extent
-    n_mu = int(padded_mu_extent(int(meta.n_rmu), mesh_xy))
-    n_parent = int(getattr(meta, "nk_tot", 1))
-    nb = int(getattr(meta, "nb_sigma", 1))
+    n_mu = int(getattr(meta, "n_rmu_padded", 0) or padded_mu_extent(int(meta.n_rmu), mesh_xy))
+    n_parent = (
+        int(sym.nk_red)
+        if (sym is not None
+            and getattr(sym, "parent_k_domain", "ibz") == "ibz"
+            and getattr(sym, "nk_red", None) is not None)
+        else int(getattr(meta, "nk_tot", 1))
+    )
+    b_hi = int(getattr(meta, "b_id_4", 0) or getattr(meta, "nb_sigma", 1))
+    b_lo = int(getattr(meta, "b_id_0", 0) or 0)
+    nb = max(1, b_hi - b_lo)
     ns = max(1, int(getattr(meta, "nspinor", 1)))
     return float(2 * 16 * n_parent * nb * ns * n_mu) / float(ranks)
 
@@ -369,6 +398,8 @@ def screening_host_staging_plan_for_run(
     V_q=None,
     sym=None,
     head_channel=None,
+    iteration_head_response=None,
+    eager_head_fold: bool | None = None,
     tensors_filename: str | None = None,
     budget_bytes: float | None = None,
     release_v: bool | None = None,
@@ -380,8 +411,13 @@ def screening_host_staging_plan_for_run(
     from distrib_la import mesh_platform
     from lxkit import memory as _mem
     from runtime.padding import padded_mu_extent
-    from .gw_config import uses_static_photon_response
+    from .gw_config import (
+        folds_scalar_head,
+        packed_photon_replaces_charge_sigma,
+        uses_static_photon_response,
+    )
     from .ppm_pipeline import observing_window_source
+    from .qsgw_head import can_eagerly_fold_screening_head
     from .w_isdf import (
         dyson_contexts,
         dyson_lu_workspace,
@@ -393,17 +429,21 @@ def screening_host_staging_plan_for_run(
     ranks = max(1, int(mesh_xy.size))
     budget = float(device_budget_bytes()) if budget_bytes is None else float(budget_bytes)
 
+    mode_s = str(getattr(mode, "value", mode)).strip().lower()
+    nk_full = int(getattr(meta, "nk_tot", 1))
     v_val = getattr(V_q, "values", V_q)
     if v_val is not None and hasattr(v_val, "shape") and len(v_val.shape) == 3:
-        n_q = int(v_val.shape[0])
+        n_q_v = int(v_val.shape[0])
         n_mu = int(v_val.shape[1])
     else:
-        n_q = (int(np.asarray(sym.q_irr_full_idx).shape[0])
-               if (sym is not None and getattr(sym, "q_irr_full_idx", None) is not None)
-               else int(getattr(meta, "nk_tot", 1)))
+        n_q_v = (int(np.asarray(sym.q_irr_full_idx).shape[0])
+                 if (sym is not None and getattr(sym, "q_irr_full_idx", None) is not None)
+                 else nk_full)
         n_mu = int(padded_mu_extent(int(meta.n_rmu), mesh_xy))
+    # HL-PPM probe screening and pole fit run on the full BZ (nq_probe = nk_full).
+    n_q = max(n_q_v, nk_full) if mode_s == "hl_ppm" else n_q_v
 
-    F_bytes = _wfns_face_bytes_per_rank(wfns, meta, mesh_xy)
+    F_bytes = _wfns_face_bytes_per_rank(wfns, meta, mesh_xy, sym=sym)
     trs_allowed = bool(getattr(sym, "trs_allowed", True)) if sym is not None else True
     persist_w0 = (
         driver_persists_w0(mode, config)
@@ -466,6 +506,17 @@ def screening_host_staging_plan_for_run(
     _obs = observing_window_source()
     release_v_eff = ((not _obs) and (_qp_s != "self_consistent")) if release_v is None else bool(release_v)
     release_w0_eff = (not persist_w0) if release_w0 is None else bool(release_w0)
+    if eager_head_fold is not None:
+        eager_hf_eff = bool(eager_head_fold)
+    elif iteration_head_response is not None:
+        eager_hf_eff = bool(can_eagerly_fold_screening_head(iteration_head_response, config))
+    else:
+        try:
+            eager_hf_eff = bool(
+                folds_scalar_head(config) and not packed_photon_replaces_charge_sigma(config)
+            )
+        except Exception:
+            eager_hf_eff = False
 
     return screening_host_staging_plan(
         n_mu=n_mu,
@@ -490,8 +541,191 @@ def screening_host_staging_plan_for_run(
         source=source,
         static_photon=static_photon,
         has_head_channel=has_hc,
+        nk_full=nk_full,
+        eager_head_fold=eager_hf_eff,
         _force_host_staged=_force_host_staged,
     )
+
+
+def should_vacate_psi_faces_for_class2(
+    *,
+    f_bytes: float,
+    estimated_peak_with_f: float,
+    budget_bytes: float,
+    platform: str,
+    mesh_shape: tuple[int, int],
+    host_avail_bytes: float | None = None,
+    pending_host_growth_bytes: float = 0.0,
+    green_left_active: bool = False,
+    layout: str = "face",
+    room_bytes: float | None = None,
+    threshold: float = 0.85,
+    _force: bool | None = None,
+) -> bool:
+    """Decide whether to vacate idle canonical ``psi`` faces (``F = psi_nmu + psi_mun``)
+    across a Class II stage (``factor_c_q``/``V_q`` or 1-q host-staged ``W`` Dyson).
+
+    Vacating drops ``psi_mun`` (``-F/2``, 0 B PCIe, 0 B host RAM) and spills only
+    ``psi_nmu`` (``+F/2`` host RAM), reclaiming the full ``+F`` GPU HBM across Class II
+    and rebuilding ``psi_mun`` via ``_psi_nmu_to_mun_program`` on exit.
+    """
+    if _force is False:
+        return False
+    f_b = float(f_bytes)
+    if f_b <= 0.0:
+        return False
+    if green_left_active:
+        return False
+    if str(layout or "face").strip().lower() != "face":
+        return False
+    px, py = int(mesh_shape[0]), int(mesh_shape[1])
+    if px != py:
+        return False
+    if _force is True:
+        return True
+    if str(platform or "").strip().upper() == "CPU":
+        return False
+    budget = float(budget_bytes)
+    peak_f = float(estimated_peak_with_f)
+    needs_room = (budget > 0.0 and peak_f > float(threshold) * budget) or (
+        room_bytes is not None and (peak_f - f_b) > float(room_bytes)
+    )
+    if not needs_room:
+        return False
+    half_f = 0.5 * f_b
+    if host_avail_bytes is not None:
+        headroom = float(host_avail_bytes) - max(0.0, float(pending_host_growth_bytes))
+        if headroom < half_f:
+            return False
+    return True
+
+
+@contextlib.contextmanager
+def vacate_psi_faces_for_class2(
+    carrier_or_wfns,
+    mesh_xy,
+    *,
+    estimated_peak_with_f: float,
+    budget_bytes: float | None = None,
+    host_avail_bytes: float | None = None,
+    pending_host_growth_bytes: float = 0.0,
+    room_bytes: float | None = None,
+    stage_label: str = "Class II",
+    threshold: float = 0.85,
+    _force: bool | None = None,
+):
+    """Context manager vacating idle ``F = psi_nmu + psi_mun`` across a Class II GPU stage.
+
+    Yields ``True`` when faces were vacated (``-F`` GPU HBM, ``+F/2`` host RAM) and
+    ``False`` when kept resident.  In ``finally:``, unconditionally restores ``psi_nmu``
+    (``consume=True``) and rebuilds ``psi_mun`` bit-identically via
+    :func:`file_io.restart_bundle._psi_nmu_to_mun_program` even if the inner stage raises.
+    """
+    if carrier_or_wfns is None or mesh_xy is None:
+        yield False
+        return
+    gp = getattr(carrier_or_wfns, "green_parent", None)
+    if gp is not None:
+        if (getattr(carrier_or_wfns, "psi_nmu", None) is not None
+                or getattr(carrier_or_wfns, "psi_mun", None) is not None):
+            yield False
+            return
+        carrier = gp
+    else:
+        carrier = carrier_or_wfns
+
+    psi_nmu = getattr(carrier, "psi_nmu", None)
+    psi_mun = getattr(carrier, "psi_mun", None)
+    if (not isinstance(psi_nmu, jax.Array)
+            or not isinstance(psi_mun, jax.Array)
+            or psi_nmu.is_deleted()
+            or psi_mun.is_deleted()):
+        yield False
+        return
+    green_left_active = (
+        getattr(carrier, "green_left", None) is not None
+        or getattr(carrier, "green_right", None) is not None
+    )
+    layout = str(getattr(carrier, "layout", "face"))
+    nmu_spec = getattr(getattr(psi_nmu, "sharding", None), "spec", None)
+    mun_spec = getattr(getattr(psi_mun, "sharding", None), "spec", None)
+    if nmu_spec != P(None, "x", None, "y") or mun_spec != P(None, None, "x", "y"):
+        yield False
+        return
+
+    from common.gpu_utils import device_budget_bytes, host_bytes_per_process
+    from distrib_la import mesh_platform
+
+    platform = mesh_platform(mesh_xy)
+    mesh_shape = (int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"]))
+    ranks = max(1, int(mesh_xy.size))
+    b_nmu = int(np.prod(psi_nmu.shape)) * int(np.dtype(psi_nmu.dtype).itemsize)
+    b_mun = int(np.prod(psi_mun.shape)) * int(np.dtype(psi_mun.dtype).itemsize)
+    f_bytes = float(b_nmu + b_mun) / float(ranks)
+
+    if _force is True:
+        budget = 0.0 if budget_bytes is None else float(budget_bytes)
+        h_avail = host_avail_bytes
+    else:
+        budget = float(device_budget_bytes()) if budget_bytes is None else float(budget_bytes)
+        if host_avail_bytes is None and str(platform).upper() != "CPU":
+            try:
+                h_avail = float(host_bytes_per_process(fraction=0.85))
+            except Exception:
+                h_avail = None
+        else:
+            h_avail = host_avail_bytes
+
+    if not should_vacate_psi_faces_for_class2(
+        f_bytes=f_bytes,
+        estimated_peak_with_f=estimated_peak_with_f,
+        budget_bytes=budget,
+        platform=platform,
+        mesh_shape=mesh_shape,
+        host_avail_bytes=h_avail,
+        pending_host_growth_bytes=pending_host_growth_bytes,
+        green_left_active=green_left_active,
+        layout=layout,
+        room_bytes=room_bytes,
+        threshold=threshold,
+        _force=_force,
+    ):
+        yield False
+        return
+
+    # 1. Drop psi_mun (-F/2 GPU HBM, 0 B PCIe, 0 B host RAM).
+    carrier.psi_mun = None
+    if hasattr(psi_mun, "delete") and not psi_mun.is_deleted():
+        psi_mun.delete()
+    del psi_mun
+
+    nmu_ref: list = [psi_nmu]
+    del psi_nmu
+    nmu_spill = None
+    try:
+        # 2. Spill psi_nmu (F/2) to host in <= 512 MiB strips and delete on device.
+        carrier.psi_nmu = None
+        with timing.section("vacate_F.spill"):
+            nmu_spill = collectives.spill_to_host(nmu_ref[0], delete=True)
+        nmu_ref[0] = None
+        log.info(
+            f"  [vacate_F] vacated idle psi faces (-{f_bytes / 1e9:.2f} GB GPU, "
+            f"+{0.5 * f_bytes / 1e9:.2f} GB host) across {stage_label}"
+        )
+        yield True
+    finally:
+        # 3. Restore psi_nmu (consume=True) and rebuild psi_mun via point-to-point swap.
+        from file_io.restart_bundle import _psi_nmu_to_mun_program
+        with timing.section("vacate_F.restore"):
+            if nmu_spill is not None:
+                restored_nmu = collectives.restore_from_host(nmu_spill, consume=True)
+                jax.block_until_ready(restored_nmu)
+            else:
+                restored_nmu = nmu_ref[0]
+            rebuilt_mun = _psi_nmu_to_mun_program(mesh_xy, mun_spec)(restored_nmu)
+            jax.block_until_ready(rebuilt_mun)
+            carrier.psi_nmu = restored_nmu
+            carrier.psi_mun = rebuilt_mun
 
 
 # ---------------------------------------------------------------------------
@@ -1731,6 +1965,9 @@ def _compute_static_w_host_staged(
     direct_w0_path: str | None = None,
     host_plan: ScreeningHostStagingPlan | None = None,
     direct_w0_state: dict | None = None,
+    iteration_head_response=None,
+    static_omega_ry: complex = 0.0 + 0.0j,
+    folded_head_out: dict | None = None,
     fermi_surface_swap: jax.Array | None = None,
     occupation_state=None,
     print_fn: Callable = print,
@@ -1741,6 +1978,7 @@ def _compute_static_w_host_staged(
     _services.ensure_on_path()
     from symmetry_maps import QirrOperator, q_negation_index, unfold_isdf_operator
     from .ppm_pipeline import release_cusolvermp_workspace
+    from .qsgw_head import can_eagerly_fold_screening_head, fold_screening_head_role
     from .v_q_g_flat import q_wedge
     from .w_isdf import compute_chi0, precompile_chi0, solve_w
 
@@ -1924,6 +2162,11 @@ def _compute_static_w_host_staged(
                 else:
                     W0_host = collectives.allocate_q_host_spill(chi0_host.shape, np.complex128, nat)
 
+                eager_fold_static = bool(
+                    folded_head_out is not None
+                    and can_eagerly_fold_screening_head(iteration_head_response, config)
+                )
+
                 def _on_static_q(q: int, W_c: jax.Array):
                     if lr is not None:
                         fchiw_slices.append(lr_channels.fchiw_slice(lr, q, W_c, admit=(q == 0)))
@@ -1941,8 +2184,23 @@ def _compute_static_w_host_staged(
                             defer_host_sync=True)
                         if rem_dev_q is not None:
                             removed_dev_vals.append(rem_dev_q)
-                    if direct_w0 is not None and q == 0:
-                        W0_gamma_box[0] = collectives.spill_to_q_host(W_c, delete=False)
+                    if q == 0:
+                        w0_2d = W_c[0] if (eager_fold_static or do_sanity) else None
+                        _folded_s = (
+                            fold_screening_head_role(
+                                iteration_head_response, static_omega_ry, w0_2d,
+                                meta=meta, config=config, mesh=mesh_xy,
+                            )
+                            if eager_fold_static else None
+                        )
+                        if _folded_s is not None:
+                            folded_head_out["static"] = _folded_s
+                        elif direct_w0 is not None:
+                            W0_gamma_box[0] = collectives.spill_to_q_host(W_c, delete=False)
+                        if do_sanity and w0_2d is not None:
+                            herm0_dev_box[0] = sanity._herm_stats(w0_2d)
+                        if isinstance(w0_2d, jax.Array) and not w0_2d.is_deleted():
+                            w0_2d.delete()
                     if do_sanity:
                         finite_dev_list.append((
                             q, int(W_c.size),
@@ -1950,11 +2208,6 @@ def _compute_static_w_host_staged(
                                 W_c.shape, W_c.dtype, getattr(W_c, "sharding", None)
                             )(W_c),
                         ))
-                        if q == 0:
-                            w0_2d = W_c[0]
-                            herm0_dev_box[0] = sanity._herm_stats(w0_2d)
-                            if isinstance(w0_2d, jax.Array) and not w0_2d.is_deleted():
-                                w0_2d.delete()
                         if use_ibz_w:
                             mq_full = int(q_neg_full[int(full_rows_s[q])])
                             parent_mq = int(irr_idx_s[mq_full])
@@ -2042,16 +2295,41 @@ def _compute_static_w_host_staged(
                                 mesh_xy=mesh_xy))
                             if disk_v is not None else None
                         )
-                        solve_w(
-                            None if disk_v is not None else V_solve_spill,
-                            chi0_host, meta, mesh_xy,
-                            dyson_solver=config.backend.w_dyson_solver,
-                            distrib_la_batched_route=batched_route,
-                            v_slice_fn=_v_slice_fn,
-                            on_q_solved=_on_static_q, out_host=W0_host,
-                            release_chi=True, write_output=True, host_staged_tier=2,
-                            async_writer=_w0_writer,
-                            progress_title=_progress_title)
+                        _sh_s = tuple(int(s) for s in chi0_host.shape)
+                        _qm_s = (
+                            16.0 * float(_sh_s[0]) * float(_sh_s[1]) * float(_sh_s[2])
+                            / float(max(1, int(mesh_xy.size)))
+                            if len(_sh_s) == 3 else 0.0
+                        )
+                        _m_s = _qm_s / float(max(1, _sh_s[0])) if len(_sh_s) == 3 else 0.0
+                        _static_est_f = (
+                            float(host_plan.dyson_t2_bytes)
+                            if (host_plan is not None and float(host_plan.dyson_t2_bytes) > 0.0)
+                            else (4.0 * _m_s + _wfns_face_bytes_per_rank(wfns, meta, mesh_xy, sym=sym))
+                        )
+                        _static_growth = 0.0 if direct_w0 is not None else _qm_s
+                        with vacate_psi_faces_for_class2(
+                            wfns,
+                            mesh_xy,
+                            estimated_peak_with_f=_static_est_f,
+                            budget_bytes=(
+                                float(host_plan.budget_bytes)
+                                if (host_plan is not None and float(host_plan.budget_bytes) > 0.0)
+                                else None
+                            ),
+                            pending_host_growth_bytes=_static_growth,
+                            stage_label="static 1-q Dyson W(0)",
+                        ):
+                            solve_w(
+                                None if disk_v is not None else V_solve_spill,
+                                chi0_host, meta, mesh_xy,
+                                dyson_solver=config.backend.w_dyson_solver,
+                                distrib_la_batched_route=batched_route,
+                                v_slice_fn=_v_slice_fn,
+                                on_q_solved=_on_static_q, out_host=W0_host,
+                                release_chi=True, write_output=True, host_staged_tier=2,
+                                async_writer=_w0_writer,
+                                progress_title=_progress_title)
             except BaseException:
                 collectives.release_host_spill(chi0_host)
                 if W0_gamma_box[0] is not None:
@@ -2145,7 +2423,9 @@ def _compute_static_w_host_staged(
                         scale = float(np.maximum(scale, scale_rem))
                     sanity.report_q_conjugate_residual(
                         f"{_w}[all q]", dev, scale, rtol=1e-5, print_fn=print_fn)
-            if direct_w0 is not None:
+            if folded_head_out is not None and "static" in folded_head_out:
+                W0_gamma = None
+            elif direct_w0 is not None:
                 W0_gamma = W0_gamma_box[0]
             else:
                 W0_gamma = (
@@ -2224,7 +2504,11 @@ def compute_screening_host_staged(
     from .ppm_pipeline import release_cusolvermp_workspace
     from .ppm_sigma import PPMBuildResult
     from .production_report import log_stage_row
-    from .qsgw_head import static_fermi_surface_swap
+    from .qsgw_head import (
+        can_eagerly_fold_screening_head,
+        fold_screening_head_role,
+        static_fermi_surface_swap,
+    )
     from .v_q_g_flat import q_wedge
     from .w_isdf import (
         compute_chi0,
@@ -2320,6 +2604,7 @@ def compute_screening_host_staged(
     if disk_v is not None:
         W_by_role["_v_disk_backed"] = True
     gamma_rows: dict = {}
+    folded_head_terms: dict = {}
 
     direct_w0_state: dict = {}
     if static_req is not None:
@@ -2337,16 +2622,20 @@ def compute_screening_host_staged(
             direct_w0_path=(tensors_filename if _want_direct_w0 else None),
             host_plan=host_plan,
             direct_w0_state=direct_w0_state,
+            iteration_head_response=iteration_head_response,
+            static_omega_ry=static_req.omega_ry,
+            folded_head_out=folded_head_terms,
             fermi_surface_swap=static_fermi_surface_swap(
                 iteration_head_response, wfns, occupation_state,
                 meta=meta, mesh=mesh_xy),
             occupation_state=occupation_state, print_fn=print_fn,
         )
         W_by_role["static"] = W0_op_host
-        gamma_rows["static"] = W0_gamma
+        if W0_gamma is not None:
+            gamma_rows["static"] = W0_gamma
 
     if probe_req is None:
-        # COHSEX or static_only: restore W0 to GPU if single static role and not deferred.
+        # COHSEX or static_only: keep W0 in QHostSpill; record live host hold.
         if _qm_live > 0.0:
             record_host_hold(
                 "screening.host_staged",
@@ -2359,8 +2648,11 @@ def compute_screening_host_staged(
                     m_bytes=_m_live,
                     release_v=bool(release_v),
                     release_w0=bool(release_w0),
+                    eager_head_fold=bool(folded_head_terms),
                 ),
             )
+        if folded_head_terms:
+            W_by_role["_folded_head_terms"] = folded_head_terms
         W_by_role["_gamma_rows"] = gamma_rows
         return W_by_role
 
@@ -2409,20 +2701,6 @@ def compute_screening_host_staged(
 
     # Step 2: Probe role + fused 1-q Dyson + 1-q raw GN/HL-PPM fit
     trs_allowed = _trs_verdict(sym)
-    if _qm_live > 0.0:
-        record_host_hold(
-            "screening.host_staged",
-            _screening_host_bytes(
-                _qm_live,
-                is_ppm=True,
-                trs_allowed=(trs_allowed is not False),
-                disk_backed_v=(disk_v is not None),
-                disk_backed_w0=bool(disk_w0_active),
-                m_bytes=_m_live,
-                release_v=bool(release_v),
-                release_w0=bool(release_w0),
-            ),
-        )
     _tr_odd = trs_allowed is False
     on_imag = abs(probe_req.omega_ry.imag) > 0.0
     on_real = abs(probe_req.omega_ry.real) > 0.0
@@ -2432,6 +2710,25 @@ def compute_screening_host_staged(
     ordered = bool(_tr_odd and on_imag)
     is_hl = bool(on_real)
     model_label = "HL-PPM" if is_hl else "GN-PPM"
+    eager_fold_probe = bool(can_eagerly_fold_screening_head(iteration_head_response, config))
+    if _qm_live > 0.0:
+        _qm_hold_probe = (
+            max(_qm_live, float(int(meta.nk_tot)) * _m_live) if is_hl else _qm_live
+        )
+        record_host_hold(
+            "screening.host_staged",
+            _screening_host_bytes(
+                _qm_hold_probe,
+                is_ppm=True,
+                trs_allowed=(trs_allowed is not False),
+                disk_backed_v=(disk_v is not None),
+                disk_backed_w0=bool(disk_w0_active),
+                m_bytes=_m_live,
+                release_v=bool(release_v),
+                release_w0=bool(release_w0),
+                eager_head_fold=eager_fold_probe,
+            ),
+        )
 
     if on_imag:
         quad_used = build_imag_probe_response_rule(
@@ -2664,12 +2961,23 @@ def compute_screening_host_staged(
                             removed_probe_dev.append(rem_dev_q)
 
                     if q == 0:
-                        if on_imag and do_sanity_probe:
-                            w0_2d = W_probe_q[0]
+                        w0_2d = W_probe_q[0] if ((on_imag and do_sanity_probe) or eager_fold_probe) else None
+                        if on_imag and do_sanity_probe and w0_2d is not None:
                             herm_probe0_dev[0] = sanity._herm_stats(w0_2d)
-                            if isinstance(w0_2d, jax.Array) and not w0_2d.is_deleted():
-                                w0_2d.delete()
-                        W_probe_gamma_box[0] = collectives.spill_to_q_host(W_probe_q, delete=False)
+                        _folded_p = (
+                            fold_screening_head_role(
+                                iteration_head_response, z_probe, w0_2d,
+                                meta=meta, config=config, mesh=mesh_xy,
+                            )
+                            if eager_fold_probe else None
+                        )
+                        if isinstance(w0_2d, jax.Array) and not w0_2d.is_deleted():
+                            w0_2d.delete()
+                        if _folded_p is not None:
+                            folded_head_terms["probe"] = _folded_p
+                        else:
+                            W_probe_gamma_box[0] = collectives.spill_to_q_host(
+                                W_probe_q, delete=False)
 
                     # Start async H2D for W0_q (1M) and V_c (1M, unless reused from
                     # Dyson via pass_v_to_callback) AFTER covariance, fixed-q projection,
@@ -2786,19 +3094,42 @@ def compute_screening_host_staged(
                     if (V_probe_spill is not None or disk_v is not None) else
                     f"{_w} fused 1-q full-BZ Dyson + {model_label} fit ({nq_probe} q, mu={_mu})"
                 )
+                _qm_probe_live = float(nq_probe) * _m_live
+                _probe_host_growth = max(
+                    0.0,
+                    (1.5625 if ordered else 0.5625) * _qm_probe_live
+                    - (_qm_live if can_release_v_per_q else 0.0)
+                    - (_qm_live if can_release_w0_per_q else 0.0),
+                )
                 with timing.section("W.exec", announce=True, label=_probe_label):
-                    solve_w(
-                        V_probe_spill, chi_probe_in, meta, mesh_xy,
-                        dyson_solver=config.backend.w_dyson_solver,
-                        distrib_la_batched_route=batched_route,
-                        v_slice_fn=_hl_v_slice_fn,
-                        on_q_solved=_on_probe_q,
-                        pass_v_to_callback=bool(_hl_v_slice_fn is not None),
-                        release_chi=True,
-                        write_output=False,
-                        host_staged_tier=2,
-                        async_writer=_probe_writer,
-                        progress_title=probe_progress_title)
+                    with vacate_psi_faces_for_class2(
+                        wfns,
+                        mesh_xy,
+                        estimated_peak_with_f=(
+                            float(host_plan.dyson_t2_bytes)
+                            if float(host_plan.dyson_t2_bytes) > 0.0
+                            else (5.0 * _m_live + _wfns_face_bytes_per_rank(wfns, meta, mesh_xy, sym=sym))
+                        ),
+                        budget_bytes=(
+                            float(host_plan.budget_bytes)
+                            if float(host_plan.budget_bytes) > 0.0
+                            else None
+                        ),
+                        pending_host_growth_bytes=_probe_host_growth,
+                        stage_label=f"probe 1-q Dyson {model_label}",
+                    ):
+                        solve_w(
+                            V_probe_spill, chi_probe_in, meta, mesh_xy,
+                            dyson_solver=config.backend.w_dyson_solver,
+                            distrib_la_batched_route=batched_route,
+                            v_slice_fn=_hl_v_slice_fn,
+                            on_q_solved=_on_probe_q,
+                            pass_v_to_callback=bool(_hl_v_slice_fn is not None),
+                            release_chi=True,
+                            write_output=False,
+                            host_staged_tier=2,
+                            async_writer=_probe_writer,
+                            progress_title=probe_progress_title)
                 probe_writer_box[0] = None
                 disk_v_io_box[0] = None
                 disk_w0_io_box[0] = None
@@ -2857,7 +3188,8 @@ def compute_screening_host_staged(
                 collectives.release_host_spill(W0_op_host.values)
 
     release_cusolvermp_workspace(mesh_xy)
-    gamma_rows["probe"] = W_probe_gamma_box[0]
+    if W_probe_gamma_box[0] is not None:
+        gamma_rows["probe"] = W_probe_gamma_box[0]
 
     # Step 3: Global tail coarsening + 1-q odd residue (0.75 * QM GPU peak)
     n_valid = int(n_good_tot)
@@ -2974,6 +3306,8 @@ def compute_screening_host_staged(
         host_staged=True,
     )
     W_by_role["ppm_prefitted"] = ppm_prefitted
+    if folded_head_terms:
+        W_by_role["_folded_head_terms"] = folded_head_terms
     W_by_role["_gamma_rows"] = gamma_rows
     return W_by_role
 
@@ -3192,6 +3526,7 @@ def compute_screening_model(
         plan = screening_host_staging_plan_for_run(
             mode, config, meta, mesh_xy,
             wfns=wfns, V_q=V_q, sym=sym, head_channel=head_channel,
+            iteration_head_response=iteration_head_response,
             tensors_filename=tensors_filename,
             _force_host_staged=_force_host_staged,
         )
@@ -3215,7 +3550,8 @@ def compute_screening_model(
             and len(requests) == 1
             and requests[0].role == "static"):
         # COHSEX or static_only under host-staged budget: spill V_q across chi0 + 1-q Dyson,
-        # returning resident W(0) for COHSEX Sigma.
+        # returning QirrOperator backed by QHostSpill so COHSEX Sigma streams 2D sub-tiles
+        # directly without a Q*M GPU restore spike.
         from symmetry_maps import QirrOperator
         from .qsgw_head import static_fermi_surface_swap
         V_op_in = QirrOperator.of(V_q)
@@ -3253,19 +3589,28 @@ def compute_screening_model(
         fs_swap = static_fermi_surface_swap(
             iteration_head_response, wfns, occupation_state, meta=meta, mesh=mesh_xy
         )
-        W0_op_host, _ = _compute_static_w_host_staged(
+        folded_static_head: dict = {}
+        W0_op_host, W0_gamma = _compute_static_w_host_staged(
             wfns, V_op_host, quad, e_ref=e_ref, sym=sym,
             centroid_indices=centroid_indices, config=config, meta=meta,
             mesh_xy=mesh_xy,
             disk_v=disk_v_static,
+            host_plan=plan,
+            iteration_head_response=iteration_head_response,
+            static_omega_ry=requests[0].omega_ry,
+            folded_head_out=folded_static_head,
             fermi_surface_swap=fs_swap, occupation_state=occupation_state,
             print_fn=print_fn,
         )
-        W0_dev = dataclasses.replace(
-            W0_op_host,
-            values=collectives.restore_any_host_spill(W0_op_host.values, consume=True),
-        )
-        return {"static": W0_dev}
+        out_static: dict = {
+            "static": W0_op_host,
+            "_host_staged_plan": plan,
+        }
+        if folded_static_head:
+            out_static["_folded_head_terms"] = folded_static_head
+        elif W0_gamma is not None:
+            out_static["_gamma_rows"] = {"static": W0_gamma}
+        return out_static
     return compute_screening(
         wfns, V_q, requests, quad=quad, e_ref=e_ref, sym=sym,
         centroid_indices=centroid_indices, config=config, meta=meta,
@@ -3799,6 +4144,8 @@ __all__ = [
     "ScreeningHostStagingPlan",
     "screening_host_staging_plan",
     "screening_host_staging_plan_for_run",
+    "should_vacate_psi_faces_for_class2",
+    "vacate_psi_faces_for_class2",
     "screening_requests_for",
     "compute_static_w",
     "compute_screening",

@@ -232,6 +232,7 @@ def _workspace_details(plan, op, shapes, dtype):
             from distrib_la._cusolvermp import get_or_init_context
         ctx = 0 if local else get_or_init_context(plan.mesh)
         side = n
+        d_a_col_bytes = 0
         if local:
             # jaxlib's cusolverDn syevd allocates its workspace outside the program's
             # buffers (no workspace output): the native size query, process handle.
@@ -245,18 +246,26 @@ def _workspace_details(plan, op, shapes, dtype):
             retry = retry_block(n, px)
             if retry is not None:
                 device = max(device, _vendor_query(ctx, op, (side, retry), dtype.str)[0])
+            # BatchedEighImpl (eigh_ffi.cc:205-209) allocates ws_aligned + tile_bytes
+            # inside XLA's ScratchAllocator for its reusable column-major transpose tile
+            # d_A_col (1.0 * M per rank; e.g. 7.55 GB at N=86,912 on 4x4), which
+            # lrx_eigh_workspace_bytes_block (eigh_ffi.cc:394) omits (FFI_CPP_DIFF=0).
+            # Both batched and single-matrix cusolverMp eigh dispatch through
+            # BatchedEighImpl when lorrax_cusolvermp_batched_eigh is exported.
+            d_a_col_bytes = (side // px) * (side // py) * dtype.itemsize
         # Mp's workspace is allocated outside XLA, one per member a call holds; the checked
         # chain, its padded operand and the gathered retry are XLA buffers of the compiled
         # program (distrib_la.plan.compiled_bytes), not workspace.
         batch = int(shapes[0][0]) if local and len(shapes[0]) == 3 else 1
         copies = (-(-batch // (px * py)) if not one_device and
                   plan.known_route(shapes[0], dtype) == ROUTE_BATCH_RESHARD else batch)
-        scratch = copies * device
+        scratch = copies * device + d_a_col_bytes
         return dict(device_bytes=scratch, host_bytes=host,
                     vendor_device_bytes=None if local else device, native_device_bytes=device,
-                    dynamic_xla_scratch_bytes=0, local=local,
-                    formula='cusolverMp size query (the aligned vendor workspace), one per member; '
-                            'local and XLA-held bytes are in the compiled program',
+                    dynamic_xla_scratch_bytes=d_a_col_bytes, local=local,
+                    formula='cusolverMp size query (the aligned vendor workspace) + '
+                            'BatchedEighImpl d_A_col transpose tile (1*M in ScratchAllocator), '
+                            'one per member; local and XLA-held bytes are in the compiled program',
                     checked_device_bytes=0, copies=copies,
                     provider=('cusolverDn (one_device)' if one_device else 'cusolverDn')
                     if local else 'cusolverMp')

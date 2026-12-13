@@ -529,28 +529,52 @@ class DensityScanPlan(NamedTuple):
 DENSITY_BOX_COPIES = 3
 
 
+def _resolve_agreed_room_bytes(room_bytes: float | int | None = None) -> int | None:
+    """Return positive process-agreed live device room in bytes, or ``None``."""
+    if room_bytes is not None:
+        val = int(room_bytes)
+        return val if val > 0 else None
+    from lxkit import memory
+    try:
+        val = int(memory.room(bucketed=False))
+    except (KeyError, RuntimeError):
+        return None
+    except Exception:
+        return None
+    return val if val > 0 else None
+
+
 def density_band_chunk(*, n_loc: int, k_tile: int, ns: int,
-                       n_grid: int) -> int:
-    """Bands per density step, from the fixed tile (``runtime.tiles``).
+                       n_grid: int,
+                       room_bytes: float | int | None = None) -> int:
+    """Bands per density step, bounded by ``min(TILE_BYTES, 0.25 * agreed_room)``.
 
     Unchunked, a step holds ``2·K·n_loc·ns·N_r·16`` bytes of boxes: 54 GB
     per rank at 208 local bands of a 128×128×250 spinor grid, which was the
     whole Σ Hartree peak of a 148-atom one-node run.  Bands are
-    independent, so the fewest equal chunks whose boxes fit the tile run one
-    after another; one chunk, this rank's ``n_loc``, when they fit.  From
-    the shapes alone, so every process computes the same chunk.
+    independent, so the fewest equal chunks whose boxes fit the budget-capped
+    tile run one after another (down to 1 band/chunk under tight budgets);
+    one chunk, this rank's ``n_loc``, when they fit.  Uses process-agreed
+    ``lxkit.memory.room(bucketed=False)`` when available so every rank
+    computes the same chunk.
     """
-    from runtime.tiles import tile_units
+    from runtime.tiles import TILE_BYTES
     n_loc = max(int(n_loc), 1)
+    agreed_room = _resolve_agreed_room_bytes(room_bytes)
+    cap_bytes = int(TILE_BYTES)
+    if agreed_room is not None and agreed_room > 0:
+        cap_bytes = min(cap_bytes, max(1, int(0.25 * agreed_room)))
     box = (DENSITY_BOX_COPIES * float(k_tile) * float(ns) * float(n_grid)
            * 16.0)
-    n_chunks = -(-n_loc // tile_units(box, n_loc))
+    fit = max(1, min(n_loc, int(cap_bytes // max(box, 1.0))))
+    n_chunks = -(-n_loc // fit)
     return -(-n_loc // n_chunks)
 
 
 def plan_density_scan(*, mesh: Mesh, n_k: int, nb_carrier: int,
                       n_active: int, ns: int, ngkmax: int, n_grid: int,
-                      have_U: bool, budget_bytes) -> DensityScanPlan:
+                      have_U: bool, budget_bytes,
+                      room_bytes: float | int | None = None) -> DensityScanPlan:
     """Choose the density-scan route and its static shapes.
 
     ONE SIZE COMPARISON picks the rotation: the ``g_split`` route gathers a
@@ -579,8 +603,9 @@ def plan_density_scan(*, mesh: Mesh, n_k: int, nb_carrier: int,
     n_k, nb_carrier = int(n_k), int(nb_carrier)
     n_ranks = int(mesh.devices.size)
     nb_rank = nb_carrier // n_ranks
+    agreed_room = _resolve_agreed_room_bytes(room_bytes)
     whole_rank = density_band_chunk(n_loc=nb_rank, k_tile=1, ns=ns,
-                                    n_grid=n_grid)
+                                    n_grid=n_grid, room_bytes=agreed_room)
     if not have_U:
         return DensityScanPlan("local", nb_carrier, 1, int(ngkmax),
                                whole_rank)
@@ -604,11 +629,15 @@ def plan_density_scan(*, mesh: Mesh, n_k: int, nb_carrier: int,
     step = (2.0 * n_loc * int(ns) * int(n_grid) * c128
             + (nb_rank + 2 * n_loc) * int(ns) * g_carrier * c128
             + float(nb_carrier) ** 2 * c128)
-    k_cap = max(1, int(sphere // step))
+    k_budget = sphere
+    if agreed_room is not None and agreed_room > 0:
+        k_budget = min(k_budget, 0.25 * float(agreed_room))
+    k_cap = max(1, int(k_budget // max(step, 1.0)))
     k_tile = max(1, bounded_partition_tile(n_k, k_cap, 1))
     return DensityScanPlan("g_split", n_rot, k_tile, g_carrier,
                            density_band_chunk(n_loc=n_loc, k_tile=k_tile,
-                                              ns=ns, n_grid=n_grid))
+                                              ns=ns, n_grid=n_grid,
+                                              room_bytes=agreed_room))
 
 
 def _density_components_from_psi_r(
@@ -850,7 +879,9 @@ def rho_from_wfns(psi_G, occ, kweights, *, mesh: Mesh, box_index,
                   per_k: bool = False,
                   memory_budget_bytes: float | None = None,
                   min_active_bands: int = 0, print_fn=None,
-                  projection_receipt_fn=None):
+                  projection_receipt_fn=None,
+                  sphere_tx=None,
+                  room_bytes: float | int | None = None):
     """ρ(r) = Σ_k w_k f_spin Σ_{n,s} f_nk |ψ̃_nks(r)|², scanned over k.
 
     Parameters
@@ -1032,8 +1063,9 @@ def rho_from_wfns(psi_G, occ, kweights, *, mesh: Mesh, box_index,
             f"symmetry_maps.fft_grid_pullback_perm(...).")
     w_j = jnp.asarray(kweights, dtype=jnp.float64)
     bidx_j = jnp.asarray(box_index, dtype=jnp.int32)
-    from common.wfn_transforms import CompactSphereTransform
-    sphere_tx = CompactSphereTransform.from_box_index(box_index, grid)
+    if sphere_tx is None:
+        from common.wfn_transforms import CompactSphereTransform
+        sphere_tx = CompactSphereTransform.from_box_index(box_index, grid)
     sphere_key = (sphere_tx.cache_key
                   if (sphere_tx is not None and not sphere_tx.is_full) else None)
 
@@ -1043,7 +1075,7 @@ def rho_from_wfns(psi_G, occ, kweights, *, mesh: Mesh, box_index,
                                   density_active_band_count(occ_j, w_np, f_spin)))
                   if have_U else nb_pad),
         ns=ns, ngkmax=ngkmax, n_grid=ngrid, have_U=have_U,
-        budget_bytes=memory_budget_bytes)
+        budget_bytes=memory_budget_bytes, room_bytes=room_bytes)
     rho_sharding = NamedSharding(mesh, P())
 
     def build():

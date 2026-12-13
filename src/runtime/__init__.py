@@ -2895,6 +2895,7 @@ _STAGE_CACHE_HOOK_SPECS: tuple[tuple[str, str], ...] = (
     ("common.wfn_transforms", "clear_gindex_dev_cache"),
     ("gw.mpa.sector_sigma", "clear_sector_w_tables"),
     ("gw.photon_sigma", "clear_photon_class_tables"),
+    ("gw.sigma_x_bispinor", "clear_sigma_x_bispinor_caches"),
     ("bandstructure.fh_interp", "clear_node_tables"),
     ("gw.mpa.sigma", "clear_w_loads"),
     ("centroid.refine_face", "clear_refine_face_caches"),

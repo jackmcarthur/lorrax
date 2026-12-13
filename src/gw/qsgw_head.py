@@ -5154,6 +5154,89 @@ def iteration_head_sample_terms(
     )
 
 
+def can_eagerly_fold_screening_head(response, config) -> bool:
+    """True when ``response`` carries centroid wings ready for eager q=0 fold during screening."""
+    if response is None:
+        return False
+    from gw.gw_config import HeadCorrection, coerce_head_correction
+    policy = coerce_head_correction(
+        getattr(getattr(config, "head", None), "correction", HeadCorrection.FULL))
+    if policy is not HeadCorrection.FULL:
+        return False
+    return (
+        getattr(response, "Y_x", None) is not None
+        and getattr(response, "Z_y", None) is not None
+        and bool(getattr(response, "omegas", ()))
+    )
+
+
+def fold_screening_head_role(
+    response: IterationHeadResponse,
+    omega_ry: complex,
+    W_gamma_2d: jax.Array,
+    *,
+    meta,
+    config,
+    mesh: Mesh,
+) -> dict | None:
+    """Eagerly fold one live ``(mu_X, mu_Y)`` screening ``W(q=0)`` row into its 3x3 head tensor.
+
+    Runs on GPU while ``W(q=0)`` is already resident inside 1-q host-staged
+    screening so callers never retain ``W0_gamma`` / ``W_probe_gamma`` (``2*M``)
+    in host RAM or reload/stack ``4*M`` on GPU in :func:`finalize_iteration_head_samples`.
+    Unlike :func:`iteration_head_sample_terms` (MPA/tangential), screening's
+    static ``W(q=0)`` already carries ``static_fermi_surface_swap`` on a metal
+    and is folded verbatim to match :func:`finalize_iteration_head_samples`.
+    """
+    if not can_eagerly_fold_screening_head(response, config):
+        return None
+    z = complex(omega_ry)
+    match = [i for i, om in enumerate(response.omegas) if abs(z - complex(om)) <= 1.0e-12]
+    if not match:
+        return None
+    idx = int(match[0])
+    W = jnp.asarray(W_gamma_2d)
+    if (
+        int(W.shape[-2]) != int(response.Y_x.shape[-1])
+        or int(W.shape[-1]) != int(response.Z_y.shape[-2])
+    ):
+        raise ValueError(
+            "QSGW head-wing centroid extents do not match W(Gamma): "
+            f"Y={response.Y_x.shape}, W={W.shape}, Z={response.Z_y.shape}")
+    from gw.head_correction import fold_cartesian_head_wings_sharded
+    S_eff_dev = fold_cartesian_head_wings_sharded(
+        response.S_direct[idx],
+        response.Y_x[idx],
+        W,
+        response.Z_y[idx],
+        float(meta.cell_volume),
+        mesh_xy=mesh,
+        fold_scale=(None if response.fold_scale is None else response.fold_scale[idx]),
+    )
+    timing.stage_wait(S_eff_dev)
+    S_eff_host = np.asarray(jax.device_get(S_eff_dev), dtype=np.complex128)
+    if isinstance(S_eff_dev, jax.Array) and not S_eff_dev.is_deleted():
+        S_eff_dev.delete()
+    intraband = _metal_intraband(response)
+    static_kappa2 = response.static_kappa2_bohr2
+    static_indices = np.flatnonzero(_static_rows(
+        response.omegas, config, metal=intraband is not None))
+    folded_kappa2 = None
+    if static_kappa2 is not None and static_indices.size:
+        if static_indices.size != 1:
+            raise ValueError(
+                "static metallic head requires exactly one static response row")
+        if idx == int(static_indices[0]):
+            folded_kappa2 = _fold_static_kappa2(
+                response, W, float(meta.cell_volume), mesh)
+    return dict(
+        omega_index=idx,
+        omega=complex(response.omegas[idx]),
+        S_effective=S_eff_host,
+        static_kappa2=folded_kappa2,
+    )
+
+
 def finalize_iteration_head_samples(
     response: IterationHeadResponse,
     *,
@@ -5163,6 +5246,7 @@ def finalize_iteration_head_samples(
     mesh: Mesh,
     requests=None,
     W_by_role=None,
+    folded_head_terms: dict | None = None,
 ) -> IterationHeadSamples:
     """Apply the optional body Schur fold and mini-BZ-average the head.
 
@@ -5172,8 +5256,14 @@ def finalize_iteration_head_samples(
     absent, so ``W_by_role[role][0]`` is precisely the body operand required
     by the bordered-Dyson reduction.
 
-    Passing no ``W_by_role`` intentionally produces the direct-head result.
-    This keeps the one-shot diagnostic API and X-only path unchanged.
+    ``folded_head_terms`` (optional, produced eagerly on GPU during 1-q
+    host-staged screening via :func:`fold_screening_head_role`) supplies the
+    already-folded replicated 3x3 ``S_effective`` (144 B/role) so no
+    ``W(Gamma)`` rows are retained on host or reloaded/stacked on GPU.
+
+    Passing neither ``W_by_role`` nor ``folded_head_terms`` intentionally
+    produces the direct-head result.  This keeps the one-shot diagnostic API
+    and X-only path unchanged.
     """
     from gw.gw_config import HeadCorrection, coerce_head_correction
 
@@ -5193,6 +5283,65 @@ def finalize_iteration_head_samples(
             sigma_occupations=response.sigma_occupations,
             efermi_ry=response.efermi_ry)
     S_effective = response.S_direct
+    intraband = _metal_intraband(response)
+    static_kappa2 = response.static_kappa2_bohr2
+    static_indices = np.flatnonzero(_static_rows(
+        response.omegas, config, metal=intraband is not None))
+
+    use_prefolded = (
+        policy is HeadCorrection.FULL
+        and bool(folded_head_terms)
+        and requests is not None
+        and all(
+            req.role in folded_head_terms and folded_head_terms[req.role] is not None
+            for req in requests
+        )
+    )
+    if use_prefolded:
+        reqs = tuple(requests)
+        if len(reqs) != len(response.omegas):
+            raise ValueError(
+                f"head has {len(response.omegas)} frequencies but screening "
+                f"has {len(reqs)} requests")
+        s_rows = []
+        for idx, (omega, req) in enumerate(zip(response.omegas, reqs)):
+            if abs(complex(req.omega_ry) - omega) > 1.0e-12:
+                raise ValueError(
+                    f"head/screening frequency mismatch: {omega} vs "
+                    f"{req.omega_ry} ({req.role})")
+            term = folded_head_terms[req.role]
+            if int(term["omega_index"]) != idx:
+                raise ValueError(
+                    f"prefolded head index mismatch for role {req.role!r}: "
+                    f"got {term['omega_index']}, expected {idx}")
+            s_rows.append(np.asarray(term["S_effective"], dtype=np.complex128))
+        S_effective = np.stack(s_rows, axis=0)
+        if static_kappa2 is not None and static_indices.size:
+            if static_indices.size != 1:
+                raise ValueError(
+                    "static metallic head requires exactly one static response row")
+            s_term = folded_head_terms[reqs[int(static_indices[0])].role]
+            if s_term.get("static_kappa2") is not None:
+                static_kappa2 = float(s_term["static_kappa2"])
+        samples = head_samples_from_s(
+            S_effective,
+            response.omegas,
+            wfn=wfn,
+            meta=meta,
+            config=config,
+            static_kappa2_bohr2=static_kappa2,
+            intraband=intraband,
+            response_kind="full_local_fields",
+            source_prefix="head_schur",
+        )
+        return IterationHeadSamples(
+            omegas=response.omegas,
+            samples=samples,
+            sigma_energies_ry=response.sigma_energies_ry,
+            sigma_occupations=response.sigma_occupations,
+            efermi_ry=response.efermi_ry,
+        )
+
     use_fold = policy is HeadCorrection.FULL and bool(W_by_role)
     if use_fold:
         if response.Y_x is None or response.Z_y is None:
@@ -5243,10 +5392,6 @@ def finalize_iteration_head_samples(
                 "QSGW head-wing centroid extents do not match W(Gamma): "
                 f"Y={response.Y_x.shape}, W={W_gamma.shape}, "
                 f"Z={response.Z_y.shape}")
-    intraband = _metal_intraband(response)
-    static_kappa2 = response.static_kappa2_bohr2
-    static_indices = np.flatnonzero(_static_rows(
-        response.omegas, config, metal=intraband is not None))
     if use_fold:
         # These roles' Gamma rows are screening.compute_static_w's.  On a metal
         # that row is already the static Gamma body of every route: the role

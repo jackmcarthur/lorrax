@@ -14,7 +14,7 @@ with an estimated minimum square processor grid ``P``.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Mapping
 
 from common import report_blocks as blocks
@@ -443,7 +443,10 @@ def _evaluate_gw_stage_model(
     one pass so ``common.memory_plan`` and ``gw.stage_inventory`` cannot drift.
     """
     from gw import stage_inventory as inv
-    from gw.screening import screening_host_staging_plan
+    from gw.screening import (
+        screening_host_staging_plan,
+        should_vacate_psi_faces_for_class2,
+    )
     from gw.w_isdf import dyson_lu_workspace, dyson_q_chunk, dyson_room, dyson_route_prices
     from lxkit import memory as _lx_mem
 
@@ -506,6 +509,20 @@ def _evaluate_gw_stage_model(
         None if (is_cpu or host_budget_bytes is None)
         else max(0.0, float(host_budget_bytes))
     )
+    host_share = (
+        None if is_cpu
+        else (
+            host_share_explicit if host_share_explicit is not None
+            else max(0.0, inv.host_share_for_platform(plat_u) - inv.HOST_BASE)
+        )
+    )
+    vacate_host_cap = (
+        None if is_cpu
+        else (
+            host_share_explicit if host_share_explicit is not None
+            else float(inv.host_share_for_platform(plat_u))
+        )
+    )
 
     # Pre-resolve screening host-staging plan so Stage 1 (resident V_q), Stage 2
     # (C_q host-stream, 1-q V_q return_host_spill, Coulomb validate), and Stage 5
@@ -514,21 +531,27 @@ def _evaluate_gw_stage_model(
     scr_plan = None
     is_sc = bool(self_consistent) if self_consistent is not None else False
     dyson_contexts = ctx1_pending + ctx2
-    alloc_room_est = max(0.0, budget - 2.0 * QM - F)
+    n_q_scr = nk if mode == "hl_ppm" else nq
+    QM_scr = float(n_q_scr) * M
+    alloc_room_est = max(0.0, budget - 2.0 * QM_scr - F)
     qc = 1
     lu_ws = None
     lu_ws_t2 = None
+    _query_lu_ws = None
     if mode != "x_only":
-        qc = dyson_q_chunk(mu, nq, ranks, budget, contexts=dyson_contexts,
+        qc = dyson_q_chunk(mu, n_q_scr, ranks, budget, contexts=dyson_contexts,
                            allocator_room=alloc_room_est)
 
-        def _query_lu_ws(tier: int):
+        def _query_lu_ws(tier: int, *, ar_override: float | None = None):
             if ranks <= 1:
                 return _lx_mem.Term(source="one rank")
             qc_t = qc if tier == 0 else 1
-            ar_t = alloc_room_est if tier == 0 else max(0.0, budget - F)
+            ar_t = (
+                alloc_room_est if tier == 0
+                else (float(ar_override) if ar_override is not None else max(0.0, budget - F))
+            )
             try:
-                d_rm = dyson_room(mu, nq, ranks, budget, dyson_contexts, ar_t,
+                d_rm = dyson_room(mu, n_q_scr, ranks, budget, dyson_contexts, ar_t,
                                   q_chunk=qc_t, host_staged_tier=tier)
                 with inv._quiet():
                     return dyson_lu_workspace(mu, px, py, platform=plat_u, room=d_rm)
@@ -541,21 +564,15 @@ def _evaluate_gw_stage_model(
         lu_ws_t2 = _query_lu_ws(2)
         lu_ws_bytes = float(lu_ws.at(ranks)) if lu_ws is not None else 0.0
         lu_ws_t2_bytes = float(lu_ws_t2.at(ranks)) if lu_ws_t2 is not None else None
-        host_share = (
-            None if is_cpu
-            else (
-                host_share_explicit if host_share_explicit is not None
-                else max(0.0, inv.host_share_for_platform(plat_u) - inv.HOST_BASE)
-            )
-        )
         scr_plan = screening_host_staging_plan(
-            n_mu=mu, n_q=nq, ranks=ranks, F_bytes=F, budget_bytes=budget,
+            n_mu=mu, n_q=n_q_scr, ranks=ranks, F_bytes=F, budget_bytes=budget,
             platform=plat_u, mode=mode, trs_allowed=trs_allowed,
             persist_w0=persist_w0, persist_v=bool(persist_w0 or restart),
             release_v=(not is_sc),
             contexts_bytes=dyson_contexts,
             lu_ws_res_bytes=lu_ws_bytes, lu_ws_t2_bytes=lu_ws_t2_bytes,
             qc_res=qc, host_budget_bytes=host_share,
+            nk_full=nk, eager_head_fold=True,
         )
         scr_host_staged = (scr_plan.mode == "host_staged")
 
@@ -601,7 +618,6 @@ def _evaluate_gw_stage_model(
         v_host_staged = bool(
             (not is_cpu)
             and (not bispinor)
-            and (not is_sc)
             and (nq > 1)
             and (
                 scr_host_staged
@@ -678,7 +694,6 @@ def _evaluate_gw_stage_model(
         v_host_staged = bool(
             (not is_cpu)
             and (not bispinor)
-            and (not is_sc)
             and (nq > 1)
             and (
                 scr_host_staged
@@ -707,6 +722,36 @@ def _evaluate_gw_stage_model(
         cct_b = cct_psi + cct_core
         fac_loc_b = cct_psi + fac_core_loc
         fac_dist_b = cct_psi + fac_core_dist
+        psi_during_fac = (
+            float(getattr(z_plan, "psi_host_bytes", 0.0))
+            if (z_plan is not None and z_plan.source == "host")
+            else (psi_dev if psi_cct_spill else 0.0)
+        )
+        t3_z_live = (
+            z_store_host
+            if (z_plan is not None and z_plan.source == "host_passes")
+            else 0.0
+        )
+        b_will_host = bool(fac_dist_1q_host or b_host_staged)
+        eigh_host_live = (
+            (psi_during_fac + QM + t3_z_live) if b_will_host
+            else (psi_dev if psi_cct_spill else 0.0)
+        )
+        fac_vacate_f = (
+            (not coul_local_ok)
+            and (not bispinor)
+            and should_vacate_psi_faces_for_class2(
+                f_bytes=F,
+                estimated_peak_with_f=fac_dist_b,
+                budget_bytes=budget,
+                platform=plat_u,
+                mesh_shape=(px, py),
+                host_avail_bytes=vacate_host_cap,
+                pending_host_growth_bytes=eigh_host_live,
+            )
+        )
+        if fac_vacate_f:
+            fac_dist_b = max(0.0, fac_dist_b - F)
         if coul_local_ok:
             factor_b = fac_loc_b
             factor_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
@@ -714,40 +759,62 @@ def _evaluate_gw_stage_model(
         else:
             factor_b = fac_dist_b
             factor_scale = "O(1)"
-            factor_lbl = (
-                "zeta B eigh (1-q host face)" if fac_dist_1q_host
-                else "zeta B eigh (dist 1-q)"
-            )
+            if fac_vacate_f:
+                factor_lbl = (
+                    "zeta B eigh (1-q host, F vacated)" if fac_dist_1q_host
+                    else "zeta B eigh (dist 1-q, F vacated)"
+                )
+            else:
+                factor_lbl = (
+                    "zeta B eigh (1-q host face)" if fac_dist_1q_host
+                    else "zeta B eigh (dist 1-q)"
+                )
             if fac_dist_1q_host:
                 host_extra = max(host_extra, QM)
         if not is_cpu:
-            b_will_host = bool(fac_dist_1q_host or b_host_staged)
-            psi_during_fac = (
-                float(getattr(z_plan, "psi_host_bytes", 0.0))
-                if (z_plan is not None and z_plan.source == "host")
-                else (psi_dev if psi_cct_spill else 0.0)
-            )
-            t3_z_live = (
-                z_store_host
-                if (z_plan is not None and z_plan.source == "host_passes")
-                else 0.0
-            )
             if psi_cct_spill:
                 host_extra = max(host_extra, psi_dev)
             if b_will_host:
-                host_extra = max(host_extra, psi_during_fac + QM + t3_z_live)
+                host_extra = max(host_extra, eigh_host_live)
+            if fac_vacate_f:
+                host_extra = max(host_extra, eigh_host_live + 0.5 * F)
 
         vq_base, vq_1q_host = inv.vq_1q_route(
             deck, ranks, budget=budget, platform=backend, mesh_shape=(px, py),
             return_host_spill=v_host_staged,
         )
         vq_b = vq_base + bisp_extra_v
-        if vq_1q_host and not is_cpu:
-            host_extra = max(host_extra, QM + z_store_host)
-        vq_lbl = (
-            "1-q V(q) face GEMM (host-staged)" if (vq_1q_host and v_host_staged)
-            else ("1-q V(q) face GEMM (B host)" if vq_1q_host else "1-q V(q) face GEMM (B+V+M)")
+        vq_host_live = (QM + z_store_host) if vq_1q_host else z_store_host
+        vq_vacate_f = (
+            (not bispinor)
+            and should_vacate_psi_faces_for_class2(
+                f_bytes=F,
+                estimated_peak_with_f=vq_b,
+                budget_bytes=budget,
+                platform=plat_u,
+                mesh_shape=(px, py),
+                host_avail_bytes=vacate_host_cap,
+                pending_host_growth_bytes=vq_host_live,
+            )
         )
+        if vq_vacate_f:
+            vq_b = max(0.0, vq_b - F)
+        if not is_cpu:
+            if vq_1q_host:
+                host_extra = max(host_extra, vq_host_live)
+            if vq_vacate_f:
+                host_extra = max(host_extra, vq_host_live + 0.5 * F)
+        if vq_vacate_f:
+            vq_lbl = (
+                "1-q V(q) face GEMM (host, F vacated)" if (vq_1q_host and v_host_staged)
+                else ("1-q V(q) face GEMM (B host, F vacated)" if vq_1q_host
+                      else "1-q V(q) face GEMM (F vacated)")
+            )
+        else:
+            vq_lbl = (
+                "1-q V(q) face GEMM (host-staged)" if (vq_1q_host and v_host_staged)
+                else ("1-q V(q) face GEMM (B host)" if vq_1q_host else "1-q V(q) face GEMM (B+V+M)")
+            )
         val_w = inv.validation_width(deck, ranks, budget=budget)
         if v_host_staged:
             # Wave 27D: V_q stays in QHostSpill; validation runs q=0 on GPU (1*M)
@@ -790,6 +857,11 @@ def _evaluate_gw_stage_model(
                  (f"C_q host-stream + bounded column-tile ws <= max(4*TILE_BYTES, 2*M) [{trace}]"
                   if c_host_stream else
                   f"C_q + bounded column-tile ws <= max(4*TILE_BYTES, 2*M) [{trace}]"))
+            fac_dist_ops = (
+                (cct_psi if fac_vacate_f else (cct_psi + F))
+                if fac_dist_1q_host
+                else ((cct_psi + QM) if fac_vacate_f else (cct_psi + F + QM))
+            )
             st_inv["zeta factor B"] = (
                 ("local", inv._p(
                     "zeta factor", cct_psi + F + QM, coul_local_ws + QM,
@@ -797,9 +869,10 @@ def _evaluate_gw_stage_model(
                     f"5.5 whole mu^2 per q owner + B [{trace}]", ranks)),
                 ("distributed", inv._p(
                     "zeta factor",
-                    (cct_psi + F) if fac_dist_1q_host else (cct_psi + F + QM),
+                    fac_dist_ops,
                     (dist_eigh_extra + M) if fac_dist_1q_host else dist_eigh_extra,
-                    "faces (C/B 1-q host)" if fac_dist_1q_host else "faces + C/B",
+                    ("F vacated (C/B 1-q host)" if fac_vacate_f
+                     else ("faces (C/B 1-q host)" if fac_dist_1q_host else "faces + C/B")),
                     ("1-q host-staged face eigh 6*M + contexts"
                      if fac_dist_1q_host else "1-q in-place face eigh (Q+5) M + contexts"),
                     ranks)),
@@ -810,10 +883,13 @@ def _evaluate_gw_stage_model(
                  "faces + CPU ZStore" if cpu_zstore > 0 else "faces",
                  f"plan_zeta_route_g ({z_src}, {z_passes} pass{b_host_note}) smallest config")
             vq_res = (F if v_host_staged else (QM + F)) if vq_1q_host else (2.0 * QM + F)
+            if vq_vacate_f:
+                vq_res = max(0.0, vq_res - F)
             g_tile_lbl = z_plan.g_tile if z_plan is not None else 0
             _put("V(q)", "V(q)", min(vq_b, vq_res), max(0.0, vq_b - min(vq_b, vq_res)),
-                 ("faces (B/V 1-q host)" if (vq_1q_host and v_host_staged)
-                  else ("V(q) + faces (B 1-q host)" if vq_1q_host else "B + V accumulator + faces")),
+                 ("F vacated (B/V 1-q host)" if (vq_vacate_f and vq_1q_host and v_host_staged)
+                  else ("faces (B/V 1-q host)" if (vq_1q_host and v_host_staged)
+                        else ("V(q) + faces (B 1-q host)" if vq_1q_host else "B + V accumulator + faces"))),
                  f"plan_zeta_route_g G tile (g_tile={g_tile_lbl}) [{trace}]")
 
     s1_bytes = (F + bisp_extra_f + bisp_extra_v) if (v_host_staged or (b_host_staged and mode == "x_only")) else res_s1_bytes
@@ -840,6 +916,13 @@ def _evaluate_gw_stage_model(
         chi = inv.chi0_route(deck, ranks, budget=budget, tile_bytes=int(tile),
                              mesh_shape=(px, py), v_on_host=scr_host_staged,
                              platform=plat_u)
+        if mode == "hl_ppm" and nk > nq:
+            chi_p = inv.chi0_route(
+                replace(deck, nq=nk), ranks, budget=budget, tile_bytes=int(tile),
+                mesh_shape=(px, py), v_on_host=scr_host_staged, platform=plat_u,
+            )
+            if float(chi_p["residents"] + chi_p["xla"]) > float(chi["residents"] + chi["xla"]):
+                chi = chi_p
         chi_b = float(chi["residents"] + chi["xla"])
         chi_sub = chi.get("subtile_2d")
         chi_scale = (
@@ -850,18 +933,18 @@ def _evaluate_gw_stage_model(
             n_m_c, n_n_c = chi_sub
             chi_lbl = (
                 f"chi0 axis {n_m_c}x{n_n_c} sub-tiles (acc0 host)" if scr_host_staged
-                else f"chi0 axis {n_m_c}x{n_n_c} sub-tiles + acc0({nq}M)"
+                else f"chi0 axis {n_m_c}x{n_n_c} sub-tiles + acc0({n_q_scr}M)"
             )
         else:
             chi_lbl = (
-                f"chi0 {chi['layout']} + acc0({nq}M, V host)" if scr_host_staged
-                else f"chi0 {chi['layout']} banks + acc0({nq}M)"
+                f"chi0 {chi['layout']} + acc0({n_q_scr}M, V host)" if scr_host_staged
+                else f"chi0 {chi['layout']} banks + acc0({n_q_scr}M)"
             )
         chi_to_host = bool(scr_host_staged and chi_sub is not None)
-        w_slice_b = F if chi_to_host else ((QM + F) if scr_host_staged else (2.0 * QM + F))
+        w_slice_b = F if chi_to_host else ((QM_scr + F) if scr_host_staged else (QM + QM_scr + F))
 
         ctx_term = _lx_mem.Term(dyson_contexts, source=f"lxkit.legs {backend} contexts")
-        loc_p, dist_p = dyson_route_prices(mu, nq, ranks, ctx_term, lu_ws, q_chunk=qc)
+        loc_p, dist_p = dyson_route_prices(mu, n_q_scr, ranks, ctx_term, lu_ws, q_chunk=qc)
         beside_b = F + bisp_extra_v
         dyson_local_total = float(loc_p.bytes()) + beside_b
         # Resident distributed Dyson executes jit(_prep) while V_q, chi0, and W_out
@@ -869,7 +952,7 @@ def _evaluate_gw_stage_model(
         # 16-GPU MoS2 8x8 Run A: 43.6 GB est vs 44.55 GB measured).
         qb_res = max(1, min(qc, (128 << 20) // max(1, int(M))))
         prep_res_xla = (2.0 * float(qc) + 3.3 * float(qb_res)) * M
-        prep_res_total = 3.0 * QM + beside_b + prep_res_xla + dyson_contexts
+        prep_res_total = 3.0 * QM_scr + beside_b + prep_res_xla + dyson_contexts
         dyson_dist_raw = float(dist_p.bytes()) + beside_b if lu_ws is not None else dyson_local_total
         dyson_dist_total = (
             max(dyson_dist_raw, prep_res_total) if lu_ws is not None else dyson_local_total
@@ -879,15 +962,40 @@ def _evaluate_gw_stage_model(
             layout != "distributed"
             and (layout == "local" or tiles_mesh)
             and dyson_local_ws <= room
-            and not (nq < ranks and single_eigh_ws > single_dist_thresh and layout != "local")
+            and not (n_q_scr < ranks and single_eigh_ws > single_dist_thresh and layout != "local")
         )
-        staged_lu_ok = lu_ws_t2 is not None
+        dyson_t2_raw = (float(scr_plan.dyson_t2_bytes) + bisp_extra_v) if scr_plan is not None else 0.0
+        dyson_host_live = float(scr_plan.host_bytes) if scr_plan is not None else 0.0
+        dyson_vacate_f = (
+            scr_host_staged
+            and (not dyson_local_ok)
+            and (not bispinor)
+            and should_vacate_psi_faces_for_class2(
+                f_bytes=F,
+                estimated_peak_with_f=dyson_t2_raw,
+                budget_bytes=budget,
+                platform=plat_u,
+                mesh_shape=(px, py),
+                host_avail_bytes=vacate_host_cap,
+                pending_host_growth_bytes=dyson_host_live,
+            )
+        )
+        lu_ws_t2_eff = lu_ws_t2
+        if dyson_vacate_f and lu_ws_t2_eff is None and _query_lu_ws is not None:
+            lu_ws_t2_eff = _query_lu_ws(2, ar_override=budget)
+        staged_lu_ok = lu_ws_t2_eff is not None
         if scr_host_staged and (not dyson_local_ok) and staged_lu_ok:
-            w_dyson_b = float(scr_plan.dyson_t2_bytes) + bisp_extra_v
+            if dyson_vacate_f:
+                w_dyson_b = max(0.0, dyson_t2_raw - F)
+                w_dyson_lbl = "1-q host Dyson T2 (F vacated)"
+                dyson_reason = "host-staged T2 (1-q, F vacated)"
+                host_extra = max(host_extra, dyson_host_live + 0.5 * F)
+            else:
+                w_dyson_b = dyson_t2_raw
+                w_dyson_lbl = "1-q host Dyson T2 + LU+ctx"
+                dyson_reason = "host-staged T2 (1-q)"
             w_dyson_scale = "O(1)"
-            w_dyson_lbl = "1-q host Dyson T2 + LU+ctx"
             dyson_route = "distributed-face"
-            dyson_reason = "host-staged T2 (1-q)"
         elif dyson_local_ok or lu_ws is None:
             w_dyson_b = dyson_local_total
             w_dyson_scale = "O(P)" if (ranks > 1 and nq <= ranks) else "O(1)"
@@ -942,14 +1050,18 @@ def _evaluate_gw_stage_model(
                   if chi_to_host else f"IBZ-sliced chi0 (QM) [{trace}]"))
             beside_p = inv._p("W", beside_b, 0.0, "faces", "", ranks)
             if scr_host_staged and staged_lu_ok:
-                staged_w_tot = float(scr_plan.dyson_t2_bytes) + bisp_extra_v
-                lu_t2_at_p = float(lu_ws_t2.at(ranks))
+                beside_eff = bisp_extra_v if dyson_vacate_f else beside_b
+                staged_w_tot = float(w_dyson_b)
+                lu_t2_at_p = float(lu_ws_t2_eff.at(ranks))
                 dist_price = _lx_mem.Price(
-                    operands=_lx_mem.Term(float(beside_b), source="faces (1-q host Dyson)"),
+                    operands=_lx_mem.Term(
+                        float(beside_eff),
+                        source="F vacated (1-q host Dyson)" if dyson_vacate_f else "faces (1-q host Dyson)",
+                    ),
                     xla=_lx_mem.Term(
-                        max(0.0, staged_w_tot - float(beside_b) - lu_t2_at_p - float(dyson_contexts)),
-                        source="Wave 24C host-staged 1-q Dyson T2 workspace"),
-                    vendor=lu_ws_t2,
+                        max(0.0, staged_w_tot - float(beside_eff) - lu_t2_at_p - float(dyson_contexts)),
+                        source="Wave 27G host-staged 1-q Dyson T2 workspace"),
+                    vendor=lu_ws_t2_eff,
                     outside=ctx_term, ranks=ranks, label="W")
                 st_inv["W"] = (("local", loc_p + beside_p), ("distributed", dist_price))
             else:
@@ -1073,6 +1185,7 @@ def _evaluate_gw_stage_model(
     fit_lbl = ""
     tan_info = None
 
+    qm_pole = (float(nk) * M) if mode == "hl_ppm" else QM
     if mode != "x_only":
         if scr_host_staged:
             # Wave 27F host-direct radix tail selection uses 0 B GPU + <= 0.25 * M
@@ -1081,8 +1194,11 @@ def _evaluate_gw_stage_model(
             # (base_ex + subtile_x instead of QM + base_ex + axis).
             fit_ppm_b = max(base_ex + 0.25 * M, ex_peak)
         else:
-            # Wave 23 in-place donated 1-q GN-PPM fit.
-            fit_base = max(3.0 * QM + F, (2.5625 if trs_allowed else 3.5625) * QM + F + 2.0 * M)
+            # Wave 23 in-place donated 1-q GN/HL-PPM fit (HL-PPM poles live on full BZ nk).
+            fit_base = max(
+                QM + 2.0 * qm_pole + F,
+                (2.5625 if trs_allowed else 3.5625) * qm_pole + F + 2.0 * M,
+            )
             fit_ppm_b = fit_base + v_kept + bisp_extra_f + bisp_extra_v
     else:
         fit_ppm_b = 0.0
@@ -1093,11 +1209,15 @@ def _evaluate_gw_stage_model(
         tau_res = base_ex if v_host_staged else (2.0 * QM + base_ex)
     elif is_ppm:
         fit_b = fit_ppm_b
-        fit_lbl = "GN-PPM fit (1-q host-staged)" if scr_host_staged else "GN-PPM fit (Wc pair, V freed)"
-        # Broken-TRS allocates B_branch = B +/- B_odd alongside Omega, B, B_odd (3.5*QM device;
-        # only 2.5*QM stored on host since B_branch is materialized on device per branch).
-        pole_store = (1.5 if trs_allowed else 3.5) * QM
-        pole_host = (1.5 if trs_allowed else 2.5) * QM
+        ppm_tag = "HL-PPM" if mode == "hl_ppm" else "GN-PPM"
+        fit_lbl = (
+            f"{ppm_tag} fit (1-q host-staged)" if scr_host_staged
+            else f"{ppm_tag} fit (Wc pair, V freed)"
+        )
+        # Broken-TRS allocates B_branch = B +/- B_odd alongside Omega, B, B_odd (3.5*qm_pole device;
+        # only 2.5*qm_pole stored on host since B_branch is materialized on device per branch).
+        pole_store = (1.5 if trs_allowed else 3.5) * qm_pole
+        pole_host = (1.5 if trs_allowed else 2.5) * qm_pole
         tau_res = v_kept + pole_store + F + bisp_extra_f + bisp_extra_v
     else:
         if n_pole > 0 and mode != "mpa":
@@ -1131,8 +1251,9 @@ def _evaluate_gw_stage_model(
             )
         if (not is_cpu) and is_ppm and pole_store > 0.0 and kgrid_ok and fft_ok:
             base_no_poles = res_bytes - pole_store
+            deck_sig = replace(deck, nq=nk) if mode == "hl_ppm" else deck
             sub_sig = inv.sigma_subtile_2d_route(
-                deck, ranks,
+                deck_sig, ranks,
                 base_no_poles=base_no_poles,
                 pole_store=pole_store,
                 budget=budget,
@@ -1217,7 +1338,7 @@ def _evaluate_gw_stage_model(
         )
     tau_sweep_b = tau_res_eff + tau_xla_eff
     if poles_on_host:
-        host_extra = max(host_extra, pole_host)
+        host_extra = max(host_extra, pole_host + (QM if (is_sc and v_host_staged) else 0.0))
 
     sig_cands = [(tau_sweep_b, sig_scale, sig_lbl)]
     if fit_b > 0.0:

@@ -1270,6 +1270,7 @@ def _persist_screening(
                     if _coll.is_host_spill(_g):
                         _coll.release_host_spill(_g)
                 _gamma_rows.clear()
+            W_by_role.pop("_folded_head_terms", None)
             from .tangential_screening import release_coulomb_cache
             release_coulomb_cache()
             from .restart_q_storage import (
@@ -1418,6 +1419,11 @@ def _run_oneshot_sigma(
         if can_release_v:
             _drop_v()
             V_q = None
+        if isinstance(W_by_role, dict) and "static" in W_by_role:
+            from common import collectives as _coll
+            _w0_left = getattr(W_by_role["static"], "values", W_by_role["static"])
+            if _coll.is_host_spill(_w0_left):
+                _coll.release_host_spill(_w0_left)
         W_by_role = {}
         photon_response = None
         gc.collect()
@@ -1552,7 +1558,22 @@ def _solve_qp_stage(
     if qp_solver is QPSolver.SELF_CONSISTENT:
         from common import collectives as _coll
         _v_sc = getattr(V_q, "values", V_q)
-        if _v_sc is not None and _coll.is_host_spill(_v_sc):
+        _sc_hc = getattr(isdf, "head_channel", None)
+        _sc_has_hc = (
+            _sc_hc is not None
+            and str(getattr(_sc_hc, "mode", "off")) != "off"
+        )
+        _sc_supports_v_host = (
+            config.compute_mode in (
+                ComputeMode.GN_PPM,
+                ComputeMode.HL_PPM,
+                ComputeMode.COHSEX,
+                ComputeMode.X_ONLY,
+            )
+            and not uses_static_photon_response(config)
+            and not _sc_has_hc
+        )
+        if _v_sc is not None and _coll.is_host_spill(_v_sc) and not _sc_supports_v_host:
             import dataclasses as _dc
             _v_restored = _coll.restore_any_host_spill(_v_sc, consume=True)
             V_q = _dc.replace(V_q, values=_v_restored) if hasattr(V_q, "values") else _v_restored

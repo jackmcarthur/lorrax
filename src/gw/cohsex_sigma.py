@@ -994,9 +994,12 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 interaction, eff_nb, sum_layout, _force_subtile_2d=_force_subtile_2d,
             )
             g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
+            _in_layout_slice = getattr(wfns, "layout", "face")
             sliced = None
             if eff_nb < nb_full:
-                sliced = _slice_green_faces_program(mesh_xy, nb_full, eff_nb)(g_mun, g_nmu)
+                sliced = _slice_green_faces_program(
+                    mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice
+                )(g_mun, g_nmu)
                 g_mun, g_nmu = sliced
 
             n_entries = len(entries)
@@ -1331,9 +1334,12 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                 return compiled(prepared, weights, interaction, g_load, pref_dev, diag_dev)
 
             g_mun, g_nmu, proj_nmu, proj_mun, _, _ = parent_sigma_operands(wfns)
+            _in_layout_slice = getattr(wfns, "layout", "face")
             sliced = None
             if eff_nb < nb_full:
-                sliced = _slice_green_faces_program(mesh_xy, nb_full, eff_nb)(g_mun, g_nmu)
+                sliced = _slice_green_faces_program(
+                    mesh_xy, nb_full, eff_nb, input_layout=_in_layout_slice
+                )(g_mun, g_nmu)
                 g_mun, g_nmu = sliced
             try:
                 faces = (g_mun, g_nmu, *_windowed_eager(proj_nmu, proj_mun))
@@ -1391,8 +1397,12 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
                       receipt_label: str | None = "Sigma_x"):
             W, g_load = _with_tables(interaction_operator(W_q))
             parent_w = _occupied_weights_host(wfns, Gij)
+            is_host = _is_host_interaction(W)
             nb_sum = None
-            if green_cache is None:
+            # Host-staged streaming never reads or populates ``green_cache``;
+            # always trim to the active occupied band ceiling on host-staged W
+            # (or whenever green_cache is None) to avoid gathering/GEMMing empty bands.
+            if green_cache is None or is_host:
                 nb_cand = _active_band_ceiling(parent_w, nb_full, mesh_xy)
                 if nb_cand < nb_full:
                     nb_sum = nb_cand
@@ -1400,7 +1410,8 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             weights = device_put_process_local(parent_w, _rep_sh)
             return _parent_sigma(wfns, weights, W, 1.0, g_load,
                                  finalize_nb=finalize_nb, head_diag=head_diag,
-                                 green_cache=green_cache, sum_layout=sum_layout,
+                                 green_cache=(None if is_host else green_cache),
+                                 sum_layout=sum_layout,
                                  nb_sum=nb_sum, _force_subtile_2d=_force_subtile_2d,
                                  receipt_label=receipt_label)
 
@@ -1423,17 +1434,36 @@ def _make_cohsex_kernels_face(mesh_xy: Mesh, face_shape, _convolve,
             """Single-sweep host-streamed evaluation of SX and/or COH brackets on ``W_q``."""
             W, g_load = _with_tables(interaction_operator(W_q))
             empty_diag = device_put_process_local_cached(np.empty((0, 0), np.complex128), _rep_sh)
-            entries = []
+            raw_host = []
             if include_sx:
-                w_sx = device_put_process_local(_occupied_weights_host(wfns, Gij), _rep_sh)
-                entries.append((w_sx, 1.0, None, empty_diag))
+                raw_host.append((_occupied_weights_host(wfns, Gij), 1.0))
             if coh_brackets is not None:
+                s = wfns.slices
+                n_par, nb_p = (int(v) for v in wfns.green_parent.enk.shape)
                 for br in coh_brackets:
-                    w_coh = coh_weights(wfns, ri_bands=br)
-                    entries.append((w_coh, -0.5, None, empty_diag))
+                    bands = (s.sigma_sum if br is None
+                             else slice(int(br[0]), int(br[1])))
+                    lo = int(bands.start or 0)
+                    hi = int(bands.stop if bands.stop is not None else nb_p)
+                    row = ((np.arange(nb_p) >= lo) & (np.arange(nb_p) < hi)).astype(np.float64)
+                    mask = np.broadcast_to(row[None, :], (n_par, nb_p)).copy()
+                    raw_host.append((mask, -0.5))
+            nb_sum = nb_full
+            if raw_host:
+                nb_cand = max(
+                    _active_band_ceiling(w_arr, nb_full, mesh_xy)
+                    for w_arr, _ in raw_host
+                )
+                if nb_cand < nb_full:
+                    nb_sum = nb_cand
+            entries = []
+            for w_arr, pref in raw_host:
+                w_use = np.ascontiguousarray(w_arr[:, :nb_sum]) if nb_sum < nb_full else w_arr
+                w_dev = device_put_process_local(w_use, _rep_sh)
+                entries.append((w_dev, pref, None, empty_diag))
             return _parent_sigma_host_batch(
                 wfns, entries, W, g_load,
-                sum_layout=sum_layout, nb_sum=nb_full,
+                sum_layout=sum_layout, nb_sum=nb_sum,
                 _force_subtile_2d=_force_subtile_2d,
                 receipt_label=receipt_label,
             )
@@ -1586,14 +1616,32 @@ def _active_band_ceiling(parent_w: np.ndarray, nb_full: int, mesh_xy: Mesh) -> i
 
 
 @lru_cache(maxsize=32)
-def _slice_green_faces_program(mesh_xy: Mesh, nb_full: int, nb_sum: int):
+def _slice_green_faces_program(mesh_xy: Mesh, nb_full: int, nb_sum: int,
+                               input_layout: str = "face"):
     """Slice ``(g_mun, g_nmu)`` to the leading ``nb_sum`` bands without gathering ``nb_full``.
 
-    ``g_mun`` is ``(n_par, ns, mu, nb_full)`` at ``P(None, None, 'x', 'y')`` and
-    ``g_nmu`` is ``(n_par, nb_full, ns, mu)`` at ``P(None, 'x', None, 'y')``.
-    Each rank emits only bands in ``[0, nb_sum)`` and scatters with native
-    ``jax.lax.psum_scatter`` (exact: every global band has a unique owner).
+    In ``"face"`` layout ``g_mun`` is ``(n_par, ns, mu, nb_full)`` at
+    ``P(None, None, 'x', 'y')`` and ``g_nmu`` is ``(n_par, nb_full, ns, mu)`` at
+    ``P(None, 'x', None, 'y')``; each rank emits only bands in ``[0, nb_sum)``
+    and scatters with native ``jax.lax.psum_scatter`` (exact: every global band
+    has a unique owner).  In ``"axis"`` layout the band axis is unsharded, so
+    slicing is purely local with zero communication.
     """
+    if input_layout == "axis":
+        mun_spec = P(None, None, "x", None)
+        nmu_spec = P(None, None, None, "y")
+        mun_sh = NamedSharding(mesh_xy, mun_spec)
+        nmu_sh = NamedSharding(mesh_xy, nmu_spec)
+
+        @partial(jax.shard_map, mesh=mesh_xy,
+                 in_specs=(mun_spec, nmu_spec), out_specs=(mun_spec, nmu_spec),
+                 check_vma=False)
+        def _slice_axis(g_mun_loc, g_nmu_loc):
+            return g_mun_loc[:, :, :, :nb_sum], g_nmu_loc[:, :nb_sum, :, :]
+
+        return jax.jit(_slice_axis, in_shardings=(mun_sh, nmu_sh),
+                       out_shardings=(mun_sh, nmu_sh))
+
     px, py = int(mesh_xy.shape["x"]), int(mesh_xy.shape["y"])
     mun_spec = P(None, None, "x", "y")
     nmu_spec = P(None, "x", None, "y")
@@ -1819,7 +1867,11 @@ def compute_cohsex_sigma(
     fused = bool(getattr(sigma_sx_k, "_supports_fused_finalize", False))
     occ = _resolve_Gij(Gij, meta, mesh_xy, occupation_state, compact=True, host=fused)
     nb_sigma = wfns.slices.nb_sigma
-    green_cache = {} if fused else None
+    # Only share prepared full-band Green faces across SX/COH/X when BOTH W_q
+    # and V_q are resident; when either is host-staged, host-streamed SX/X do
+    # not use green_cache and must trim to the occupied band ceiling n_occ.
+    any_host_interaction = _is_host_interaction(W_q) or _is_host_interaction(V_q)
+    green_cache = {} if (fused and not any_host_interaction) else None
     try:
         if fused:
             sx_diag = (None if static_head_terms is None else
@@ -1827,12 +1879,18 @@ def compute_cohsex_sigma(
                         else static_head_terms.sigma_x_diag))
             coh_diag = (None if (static_head_terms is None or not do_screened)
                         else static_head_terms.sigma_coh_diag)
-            sig_sx = sigma_sx_k(wfns, occ, W_q, finalize_nb=nb_sigma, head_diag=sx_diag,
-                                green_cache=green_cache, _force_subtile_2d=_force_subtile_2d,
-                                receipt_label="COHSEX")
-            sig_coh = sigma_coh_k(wfns, W_q, V_q, finalize_nb=nb_sigma, head_diag=coh_diag,
-                                  green_cache=green_cache, _force_subtile_2d=_force_subtile_2d,
-                                  receipt_label="")
+            sig_sx = sigma_sx_k(
+                wfns, occ, W_q, finalize_nb=nb_sigma, head_diag=sx_diag,
+                green_cache=(None if _is_host_interaction(W_q) else green_cache),
+                _force_subtile_2d=_force_subtile_2d,
+                receipt_label="COHSEX",
+            )
+            sig_coh = sigma_coh_k(
+                wfns, W_q, V_q, finalize_nb=nb_sigma, head_diag=coh_diag,
+                green_cache=(None if any_host_interaction else green_cache),
+                _force_subtile_2d=_force_subtile_2d,
+                receipt_label="",
+            )
         else:
             sig_sx  = sigma_sx_k(wfns, occ, W_q, receipt_label="COHSEX")
             sig_coh = sigma_coh_k(wfns, W_q, V_q, receipt_label="")
@@ -1850,9 +1908,12 @@ def compute_cohsex_sigma(
         if compute_bare_x:
             if fused:
                 x_diag = None if static_head_terms is None else static_head_terms.sigma_x_diag
-                sig_x = sigma_sx_k(wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag,
-                                   green_cache=green_cache, _force_subtile_2d=_force_subtile_2d,
-                                   receipt_label="")
+                sig_x = sigma_sx_k(
+                    wfns, occ, V_q, finalize_nb=nb_sigma, head_diag=x_diag,
+                    green_cache=(None if _is_host_interaction(V_q) else green_cache),
+                    _force_subtile_2d=_force_subtile_2d,
+                    receipt_label="",
+                )
             else:
                 sig_x = sigma_sx_k(wfns, occ, V_q, receipt_label="")
                 sig_x = _finalize_band_sigma(sig_x, nb_sigma, mesh_xy)

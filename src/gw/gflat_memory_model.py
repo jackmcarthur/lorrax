@@ -107,6 +107,10 @@ def loader_band_chunk(*, nb: int, nk: int, ns: int, ngkmax: int, n_rmu: int,
 #: (``common.gpu_utils.host_bytes_per_process``), measured at plan time, after
 #: the ψ read's staging is released.
 _ZSTORE_HOST_FRAC = 0.8
+#: Per-rank retained read staging budget in ``phdf5/context.cc`` (``kReadRetainBudget``):
+#: cap disk-placed ZStore ``g_tile`` so each 1-q face ``read_tile`` slab stays
+#: ``<= 256 MiB/rank``, eliminating repeated ``cudaMallocHost``/``cudaFreeHost`` stalls.
+_ZSTORE_DISK_READ_RETAIN_BYTES = 256 << 20
 #: Fraction of ``raw_host_budget`` available to sustained host-resident tensors
 #: (``B_host`` / Tier-2 ``ψ(G)``) that coexist with ZStore and staging buffers.
 _HOST_BUDGET_FRACTION = 0.85
@@ -155,7 +159,7 @@ class MuBatchPlan:
     n_blk: int = 1                  # c_out rows at a time, n_blk plane blocks
     plane_tile_bytes: float = 0.0   # fixed-tile working-set ceiling for row chunking
     psi_host_bytes: float = 0.0     # host-resident ψ(G) per rank (Tier 2 / Tier 3 host_passes)
-    n_r_passes: int = 1             # outer right-window passes (1 for Tiers 1-2, >=2 for Tier 3)
+    n_r_passes: int = 1             # outer right-window passes (1 for Tiers 1-2 or single-pass Z-before-B Tier 3, >=2 when split)
     r_pass_bands: int = 0           # logical bands per right-window slab in Tier 3 (0 for Tiers 1-2)
     b_host_staged: bool = False     # charge B held in QHostSpill across mu-batch -> 1-q V_q handoff
     b_host_bytes: float = 0.0       # live host B_host bytes per rank during mu-batch (0 in Tier 3)
@@ -305,9 +309,11 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
         (``<= 3 * TILE_BYTES / 8`` on GPU) whenever Tier 1 exceeds GPU headroom
         and ``PsiG <= 0.85 * host_budget``.
       * **Tier 3** (``source='host_passes'`` on GPU, ``source='device_passes'`` on CPU):
-        partitions the right band window into ``M >= 2`` disjoint passes so
-        ``psi_L + psi_R_slab + ZStore`` stays strictly inside host/CPU RAM with
-        a single ``WFN.h5`` read.
+        executes Z-before-B (freeing ``ψ(G)`` before host ``B`` is allocated) and
+        partitions the right band window into ``M >= 1`` disjoint passes (``M = 1``
+        when full ``ψ(G)`` fits host RAM alone once ``B`` is deferred, else
+        ``M >= 2``) so ``psi_L + psi_R_slab + ZStore`` stays strictly inside
+        host/CPU RAM with a single ``WFN.h5`` read.
 
     On CPU (``backend == 'cpu'``), ``ZStore``'s host budget is capped by
     ``max(0.0, target - hwm_without_store)`` so host-placed ``ZStore`` never
@@ -648,12 +654,15 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
             slab_budget = max(
                 0.0, raw_host_budget - b_host_bytes - zstore_reserve - psi_l_bytes - staging_reserve)
             if slab_budget > 0.0:
-                n_r_passes = max(2, int(math.ceil(psi_r_extra_bytes / slab_budget)))
+                # Z-before-B frees psi(G) before host B is allocated (b_host_bytes == 0),
+                # so allow a single pass (n_r_passes == 1) when all extra right bands fit
+                # inside slab_budget (0 ZStore reads, 0 ZStore re-writes).
+                n_r_passes = max(1, int(math.ceil(psi_r_extra_bytes / slab_budget)))
             else:
                 per_b = max(1.0, _c128(n_p, 1, ns, Gp))
                 n_r_passes = max(2, int(math.ceil(
                     nb_r_extra_logical / max(P_, int(max(0.25 * raw_host_budget, per_b) // per_b)))))
-            n_r_passes = min(n_r_passes, max(2, nb_r_extra_logical))
+            n_r_passes = min(n_r_passes, max(1, nb_r_extra_logical))
             r_pass_bands = max(1, int(math.ceil(nb_r_extra_logical / n_r_passes)))
             r_slab_car = padded_axis(r_pass_bands, P_, name="route-G Tier-3 right slab").carrier
             psi_host_bytes = float(psi_l_bytes + _c128(n_p, r_slab_car, ns, Gp))
@@ -666,13 +675,21 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
                 r_slab_car = padded_axis(r_pass_bands, P_, name="route-G Tier-3 right slab").carrier
                 psi_host_bytes = float(psi_l_bytes + _c128(n_p, r_slab_car, ns, Gp))
         else:
-            # Symmetric L == R block decomposition (2 slabs held in off-diagonal passes).
+            # Symmetric L == R block decomposition: allow 1 slab when whole psi fits
+            # in Z-before-B Tier-3 (0 off-diagonal re-reads), else M >= 2 blocks with
+            # 2 slabs held simultaneously in off-diagonal passes.
             avail_two = max(0.0, raw_host_budget - b_host_bytes - zstore_reserve - staging_reserve)
-            n_r_passes = max(2, int(math.ceil(2.0 * psi_bytes / max(avail_two, 1.0))))
-            n_r_passes = min(n_r_passes, max(2, nb_logical))
-            r_pass_bands = max(1, int(math.ceil(nb_logical / n_r_passes)))
-            r_slab_car = padded_axis(r_pass_bands, P_, name="route-G Tier-3 sym slab").carrier
-            psi_host_bytes = float(2.0 * _c128(n_p, r_slab_car, ns, Gp))
+            if psi_bytes <= avail_two:
+                n_r_passes = 1
+                r_pass_bands = nb_logical
+                r_slab_car = nb
+                psi_host_bytes = float(psi_bytes)
+            else:
+                n_r_passes = max(2, int(math.ceil(2.0 * psi_bytes / max(avail_two, 1.0))))
+                n_r_passes = min(n_r_passes, max(2, nb_logical))
+                r_pass_bands = max(1, int(math.ceil(nb_logical / n_r_passes)))
+                r_slab_car = padded_axis(r_pass_bands, P_, name="route-G Tier-3 sym slab").carrier
+                psi_host_bytes = float(2.0 * _c128(n_p, r_slab_car, ns, Gp))
         sel = _size_tier(
             'host_passes', dev_psi_bytes=0.0,
             nb_stage0=max(nb_l_car, r_slab_car), base_total=base_no_b)
@@ -752,6 +769,25 @@ def plan_zeta_route_g(*, meta, mesh_xy, n_q_selected: int, ngkmax: int,
     store, placement = zstore_layout(
         Q, n_batch * b, n_Gt * g_tile, n_vertex=n_v, n_ranks=P_,
         host_budget_bytes=eff_host_budget)
+    if placement == 'disk':
+        # Cap disk-ZStore g_tile so each 1-q face ZStore.read_tile slab stays
+        # <= kReadRetainBudget (256 MiB/rank), avoiding repeated synchronous
+        # cudaMallocHost/cudaFreeHost stalls and reducing peak HBM.
+        mu_slots = max(mu, n_batch * b)
+        per_g_read = _c128(1, mu_slots, 1, shard=P_)
+        max_g_read = int(_ZSTORE_DISK_READ_RETAIN_BYTES // max(per_g_read, 1.0))
+        g_step = P_ if max_g_read >= P_ else 1
+        g_disk_cap = max(1, (max_g_read // g_step) * g_step)
+        if g_tile > g_disk_cap:
+            n_Gt = math.ceil(N_G / g_disk_cap)
+            g_tile = min(
+                g_disk_cap,
+                max(g_step, math.ceil(math.ceil(N_G / n_Gt) / g_step) * g_step),
+            )
+            n_Gt = math.ceil(N_G / g_tile)
+            store, _ = zstore_layout(
+                Q, n_batch * b, n_Gt * g_tile, n_vertex=n_v, n_ranks=P_,
+                host_budget_bytes=eff_host_budget)
     if not fits:
         from lxkit import memory
         memory.admit(f"zeta mu-batch ({b // P_} centroids per owner, whole orbits of up "

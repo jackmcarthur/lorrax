@@ -26,7 +26,8 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     assert 34e9 <= by["2. ISDF zeta & V(q)"].peak_bytes <= 42e9
     assert 32e9 <= by["4. Self-energy Sigma"].peak_bytes <= 38e9
 
-    # 2. 80 Ry 20k-band 60k (L=960) on 16xA100-80GB (63.4 GB budget): fits P=16!
+    # 2. 80 Ry 20k-band 60k (L=960) on 16xA100-80GB (63.4 GB budget): fits P=16
+    #    (and with Wave 27G Class II F-vacate + 5*M Dyson T2, fits down to P=9 at 57.88 GB!).
     p60 = mp.build_gw_memory_plan(
         nk=9, n_parent=5, nq_irr=5, nb_sigma=960, nb_chi=20032, n_mu=59648, nspinor=1,
         mesh_shape=(4, 4), budget_bytes=63.4e9, limit_bytes=75.0e9, total_bytes=85.0e9,
@@ -34,7 +35,7 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
         sys_dim=2, fft_grid=(160, 160, 128), kgrid=(3, 3, 1), trs_allowed=True,
         persist_w0=True, write_zeta_file=False,
     )
-    assert p60.min_square_p == 16
+    assert p60.min_square_p == 9
     assert p60.peak_bytes <= 63.4e9
     by60 = {s.name: s for s in p60.stages}
     # Wave 27: 2D (3x1) sub-tile axis Sigma fits comfortably under 60 GB (55.15 GB)
@@ -56,9 +57,11 @@ def test_w24d_live_wave23_anchor_and_20k_80ry_p16_feasibility():
     assert p73.peak_bytes <= 63.4e9
     by73 = {s.name: s for s in p73.stages}
     assert by73["4. Self-energy Sigma"].peak_bytes < 62e9
-    # Wave 27: 1-q host Dyson T2 honestly prices jit(_prep) A/B build workspace (7*M + F = 52.19 GB < 55 GB).
+    # Wave 27G: 256 MiB panel_cap drops 1-q host Dyson T2 (5*M + lu_t2 + F) below
+    # chi0 axis 2x2 sub-tiles (acc0 host) (~51.77 GB < 55 GB); verify T2 route in routes!
     assert by73["3. Screening chi0 & W"].peak_bytes < 55e9
-    assert "T2" in by73["3. Screening chi0 & W"].bottleneck
+    assert "host" in by73["3. Screening chi0 & W"].bottleneck
+    assert any("T2" in r.reason for r in p73.routes if "dyson" in r.op)
     for verbose in (False, True):
         lines = mp.memory_plan_lines(p73, verbose=verbose)
         assert all(len(ln) <= WIDTH for ln in lines)
@@ -300,7 +303,9 @@ def test_w24h_1q_gtile_b_host_staged_promotion_and_host_peak():
     assert 26e9 <= p_73k.b_host_bytes <= 27.5e9
     assert p_73k.psi_host_bytes == 0.0
     assert "C factor" not in p_73k.breakdown
-    assert p_73k.g_tile >= 6000  # 33 G-tiles instead of 165!
+    # Wave 27G: disk-ZStore g_tile is capped by 256 MiB kReadRetainBudget (3648 <= 4096).
+    assert 3000 <= p_73k.g_tile <= 4096
+    assert max(73216, p_73k.n_batch * p_73k.b) * p_73k.g_tile * 16 / 16 <= (256 << 20)
     assert p_73k.hwm_bytes < 50e9
 
     # force_source='host' MUST NOT promote to 'resident' and MUST choose contiguous n_pc=1!

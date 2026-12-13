@@ -88,9 +88,26 @@ def test_w27_screening_host_staging_plan_build_over_exact_parity():
             memory.Term(lu_t2, source="lu_t2"),
             q_chunk=1, host_staged_tier=2,
         )
-        # In COHSEX with persist_w0=False, resident_peak == resident_dyson.
+        # In COHSEX with persist_w0=False, resident_peak == resident_dyson, and
+        # Tier 2 static matches dyson_route_prices(host_staged_tier=2, keep_v_live=False) to 0.0 B.
         assert plan.resident_peak_bytes == pytest.approx(float(p_res.bytes()) + F)
         assert plan.dyson_t2_bytes == pytest.approx(float(p_t2.bytes()) + F)
+
+        # In GN_PPM (probe keep_v_live=True), Tier 2 matches dyson_route_prices(keep_v_live=True) to 0.0 B.
+        plan_ppm = screening_host_staging_plan(
+            n_mu=n_mu, n_q=n_q, ranks=ranks, F_bytes=F,
+            budget_bytes=1.0,
+            platform="CUDA", mode=ComputeMode.GN_PPM,
+            persist_w0=False, contexts_bytes=ctx,
+            lu_ws_res_bytes=lu_res, lu_ws_t2_bytes=lu_t2, qc_res=qc,
+        )
+        _, p_t2_probe = dyson_route_prices(
+            n_mu, n_q, ranks,
+            memory.Term(ctx, source="ctx"),
+            memory.Term(lu_t2, source="lu_t2"),
+            q_chunk=1, host_staged_tier=2, keep_v_live=True,
+        )
+        assert plan_ppm.dyson_t2_bytes == pytest.approx(float(p_t2_probe.bytes()) + F)
 
 
 def test_w27_mos2_8x8_80ry_p36_and_16x16_p64_stay_host_staged():
@@ -127,7 +144,7 @@ def test_w27_mos2_8x8_80ry_p36_and_16x16_p64_stay_host_staged():
 
 
 def test_w27_direct_w0_overlap_dyson_respects_build_over_peak(tmp_path):
-    """_resolve_direct_w0_spec disables overlap_dyson when 7*M + F + ctx + M > budget."""
+    """_resolve_direct_w0_spec disables overlap_dyson when dyson_t2 + M > budget."""
     from gw.gw_config import ComputeMode
     from gw.screening import _resolve_direct_w0_spec, screening_host_staging_plan
 
@@ -135,11 +152,10 @@ def test_w27_direct_w0_overlap_dyson_respects_build_over_peak(tmp_path):
     h5_path = tmp_path / "tensors.h5"
     h5_path.write_bytes(b"")
 
-    # n_mu=4096, P=4 -> M = 16 * 4096^2 / 4 = 67.11 MB.
+    # n_mu=4096, P=4 -> M = 16 * 4096^2 / 4 = 64 MiB (2*M = 128 MiB <= 256 MiB panel_cap).
     # lu_t2 = 0, F = 0, ctx = 0:
-    #   old dyson_t2 = 4*M -> 4*M + M = 5*M
-    #   new dyson_t2 = 7*M -> 7*M + M = 8*M
-    # Set budget = 6.5 * M: old formula would have enabled overlap_dyson; new formula disables it!
+    #   Wave 27G dyson_t2 = max(4*M + min(2*M, 256 MiB), 5*M) = 6*M -> dyson_t2 + M = 7*M.
+    # Set budget = 6.5 * M: 6*M + M = 7*M > 6.5*M -> overlap_dyson MUST be False!
     n_mu = 4096
     m_bytes = 16.0 * n_mu * n_mu / 4.0
     plan = screening_host_staging_plan(
@@ -147,7 +163,7 @@ def test_w27_direct_w0_overlap_dyson_respects_build_over_peak(tmp_path):
         budget_bytes=6.5 * m_bytes, platform="CUDA", mode=ComputeMode.GN_PPM,
         persist_w0=True, contexts_bytes=0.0, lu_ws_res_bytes=0.0, lu_ws_t2_bytes=0.0,
     )
-    assert plan.dyson_t2_bytes == pytest.approx(7.0 * m_bytes)
+    assert plan.dyson_t2_bytes == pytest.approx(6.0 * m_bytes)
 
     cfg = NS(write_restart_tensors=True, restart_q_storage="full")
     meta = NS(n_rmu=n_mu, mu_basis=None)
@@ -159,10 +175,10 @@ def test_w27_direct_w0_overlap_dyson_respects_build_over_peak(tmp_path):
     assert spec_tight is not None
     assert spec_tight.overlap_dyson is False
 
-    # With budget = 8.5 * M (>= 7*M + M): overlap_dyson is safely enabled.
+    # With budget = 7.5 * M (>= 6*M + M): overlap_dyson is safely enabled.
     plan_room = screening_host_staging_plan(
         n_mu=n_mu, n_q=4, ranks=4, F_bytes=0.0,
-        budget_bytes=8.5 * m_bytes, platform="CUDA", mode=ComputeMode.GN_PPM,
+        budget_bytes=7.5 * m_bytes, platform="CUDA", mode=ComputeMode.GN_PPM,
         persist_w0=True, contexts_bytes=0.0, lu_ws_res_bytes=0.0, lu_ws_t2_bytes=0.0,
         _force_host_staged=True,
     )
@@ -392,8 +408,9 @@ def test_w27_cholesky_handle_relabeled_and_unrelabeled_parity():
 
 
 def test_w27_refine_face_q_program_relabeled_cholesky_parity():
-    """refine_face._q_program(factored=True, relabel_block=b) matches unfactored exact solve."""
-    from centroid.refine_face import _q_program
+    """refine_face._q_program matches relabeled Cholesky solve P^T L_rel^{-H} L_rel^{-1} P b."""
+    from scipy.linalg import solve_triangular as sp_solve_triangular
+    from centroid.refine_face import _q_program, _rhs
     from common.collectives import device_put_process_local
     from distrib_la import batch_layout
 
@@ -436,15 +453,25 @@ def test_w27_refine_face_q_program_relabeled_cholesky_parity():
     real_b = batch_layout(put(real_np), mesh)
 
     g_b = batch_layout(put(G), mesh)
-    l_rel_b = batch_layout(put(L_rel), mesh)
 
-    caps_ref, gx_ref = _q_program(mesh, (0, 2), (0, 2), 1, n_log, 1e-4, factored=False, grad=True)(
+    caps_ref, gx_ref = _q_program(mesh, (0, 2), (0, 2), 1, n_log, 1e-4, grad=True)(
         x_d, g_b, kq_b, c_b, wv_b, wx_b, real_b)
-    caps_got, gx_got = _q_program(mesh, (0, 2), (0, 2), 1, n_log, 1e-4, factored=True, grad=True, relabel_block=rb)(
-        x_d, l_rel_b, kq_b, c_b, wv_b, wx_b, real_b)
+    caps_val, a_b = _q_program(mesh, (0, 2), (0, 2), 1, n_log, 1e-4, grad=False)(
+        x_d, g_b, kq_b, c_b, wv_b, wx_b, real_b)
 
-    assert np.allclose(np.asarray(caps_got), np.asarray(caps_ref), rtol=1e-12, atol=1e-12)
-    assert np.allclose(np.asarray(gx_got), np.asarray(gx_ref), rtol=1e-12, atol=1e-12)
+    assert np.allclose(np.asarray(caps_val), np.asarray(caps_ref), rtol=1e-12, atol=1e-12)
+    assert np.all(np.isfinite(np.asarray(gx_ref)))
+    a_got = np.asarray(jax.device_get(a_b))
+    xl = x_np[:, 0:2]
+    for q in range(3):
+        xr = x_np[kq_np[q]][:, 0:2]
+        rhs_q = np.asarray(_rhs(jnp.asarray(xl), jnp.asarray(xr), jnp.asarray(c_np[q])))
+        rhs_pad = np.pad(rhs_q, ((0, n_pad - n_log), (0, 0)))
+        y = sp_solve_triangular(L_rel[q], rhs_pad[perm], lower=True)
+        sol_rel = sp_solve_triangular(L_rel[q], y, lower=True, trans="C")
+        sol_nat = np.empty_like(sol_rel)
+        sol_nat[perm] = sol_rel
+        assert np.allclose(a_got[q], sol_nat[:n_log], rtol=1e-12, atol=1e-12)
 
 
 # ---------------------------------------------------------------------------

@@ -960,8 +960,8 @@ def test_w25_rocm_calibration_and_dipole_downfold_memory_plans():
     assert dict(prices_rocm["W"])["distributed"].outside.fixed == 0.0
 
     # 5d. disk_backed_v propagates into memory_plan host peak at 73k (Q=5, P=16)
-    #     on BOTH Perlmutter CUDA and Frontier ROCM (since 2*QM + 2*M = 64.33 GB > host share),
-    #     landing at 1.5625*QM + 2*M (Wave 27F Gamma-row host accounting).
+    #     on BOTH Perlmutter CUDA and Frontier ROCM (since 2*QM > host share),
+    #     landing at 1.5625*QM (Wave 27G eager q=0 head-wing fold drops -2*M!).
     m_73k = 16.0 * (73216.0 ** 2) / 16.0
     qm_73k = 5.0 * m_73k
     d_73k = inv.Deck(
@@ -973,12 +973,12 @@ def test_w25_rocm_calibration_and_dipole_downfold_memory_plans():
         deck=d_73k, mesh_shape=(4, 4), budget_bytes=63.4e9, linalg="distributed",
         backend="cuda", restart=True, build_inventory=False,
     )
-    assert m_73k_restart.host_extra == pytest.approx(1.5625 * qm_73k + 2.0 * m_73k)
+    assert m_73k_restart.host_extra == pytest.approx(1.5625 * qm_73k)
     m_73k_rocm = mp._evaluate_gw_stage_model(
         deck=d_73k, mesh_shape=(4, 4), budget_bytes=48.99e9, linalg="distributed",
         backend="ROCM", restart=True, build_inventory=False,
     )
-    assert m_73k_rocm.host_extra == pytest.approx(1.5625 * qm_73k + 2.0 * m_73k)
+    assert m_73k_rocm.host_extra == pytest.approx(1.5625 * qm_73k)
 
     # 5e. ROCm _sigma_new: hipFFT fallback prices scratch > 0 when kgrid exceeds kdft range!
     d_hugek = inv.Deck(

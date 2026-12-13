@@ -2169,7 +2169,13 @@ class ZStore:
             if scratch_path is None:
                 raise ValueError("ZStore(disk) needs scratch_path")
             self.path = str(scratch_path)
-            self._io = SlabIO(self.path, mode='w', mesh=mesh)
+            expected_bytes = (
+                int(self.n_Gt) * int(self.Q) * int(self.n_batch) * int(self.b)
+                * int(self.g_tile) * 16
+            )
+            self._io = SlabIO(
+                self.path, mode='w', mesh=mesh, expected_bytes=expected_bytes
+            )
             self._io.create_dataset(
                 'Z', shape=(self.n_Gt, self.Q, self.n_batch * self.b,
                             self.g_tile), dtype=np.complex128)

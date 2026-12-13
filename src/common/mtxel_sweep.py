@@ -1298,7 +1298,32 @@ class SweepPlan(NamedTuple):
     band_chunk: int
 
 
-def plan_sweep(geom: SweepGeometry, operator) -> SweepPlan:
+def _agreed_room_bytes(room_bytes: float | int | None = None) -> int | None:
+    """Return positive process-agreed live device room in bytes, or ``None``."""
+    if room_bytes is not None:
+        val = int(room_bytes)
+        return val if val > 0 else None
+    from lxkit import memory
+    try:
+        val = int(memory.room(bucketed=False))
+    except (KeyError, RuntimeError):
+        return None
+    except Exception:
+        return None
+    return val if val > 0 else None
+
+
+def _tile_cap_bytes(agreed_room: int | None) -> int:
+    """Per-rank tile byte cap: ``min(TILE_BYTES, int(0.25 * agreed_room))`` when positive."""
+    from runtime.tiles import TILE_BYTES
+    cap = int(TILE_BYTES)
+    if agreed_room is not None and agreed_room > 0:
+        cap = min(cap, max(1, int(0.25 * agreed_room)))
+    return cap
+
+
+def plan_sweep(geom: SweepGeometry, operator, *,
+               room_bytes: float | int | None = None) -> SweepPlan:
     """The G carrier and the k tile.
 
     THE k TILE PACKS k ONLY WHILE THE ALL-TO-ALL IS LATENCY-BOUND.  A tile
@@ -1310,8 +1335,8 @@ def plan_sweep(geom: SweepGeometry, operator) -> SweepPlan:
     legs a11–a13).  So ``K`` is the SMALLEST divisor of ``nk`` whose
     per-peer all-to-all block, ``K·(nb/P)·ns·g_carrier·16 / P``, reaches
     :data:`A2A_BANDWIDTH_BLOCK_BYTES`, never more than the largest divisor
-    whose step fits in this rank's resident ψ sphere (the density scan's
-    memory rule), and ``K = 1`` at ``nk = 1``.  Measured at P16 over OFI
+    whose step fits in ``min(sphere, 0.25 * agreed_room)`` (the density
+    scan's memory rule), and ``K = 1`` at ``nk = 1``.  Measured at P16 over OFI
     (legs a22/a24): at the production window (1.2 MB per-peer blocks) the
     rule picks K = 1 and K = 2 would be ~4% faster for ~2% more executable
     memory; in a 16-band window (145 KB blocks) it picks K = 8, 12–18%
@@ -1332,13 +1357,20 @@ def plan_sweep(geom: SweepGeometry, operator) -> SweepPlan:
     nb_rank = geom.nb // n_ranks
     ops = (operator,) if isinstance(operator, Operator) else tuple(operator)
     g_carrier, step = _step_bytes(geom, ops)
+    agreed_room = _agreed_room_bytes(room_bytes)
     sphere = geom.nk * nb_rank * geom.ns * geom.ngkmax * c128
+    k_budget = sphere
+    if agreed_room is not None and agreed_room > 0:
+        k_budget = min(k_budget, 0.25 * float(agreed_room))
     k_mem = max(1, bounded_partition_tile(
-        geom.nk, max(1, int(sphere // step)), 1))
+        geom.nk, max(1, int(k_budget // max(step, 1.0))), 1))
     peer_block = nb_rank * geom.ns * g_carrier * c128 / n_ranks
     k_tile = next((k for k in range(1, k_mem + 1) if geom.nk % k == 0
                    and k * peer_block >= A2A_BANDWIDTH_BLOCK_BYTES), k_mem)
-    return SweepPlan(k_tile, g_carrier, _band_chunk(geom, ops, nb_rank, k_tile * step))
+    return SweepPlan(
+        k_tile, g_carrier,
+        _band_chunk(geom, ops, nb_rank, k_tile * step, room_bytes=agreed_room),
+    )
 
 
 def _step_bytes(geom: SweepGeometry, ops: tuple) -> tuple[int, float]:
@@ -1369,11 +1401,12 @@ def _step_bytes(geom: SweepGeometry, ops: tuple) -> tuple[int, float]:
     return g_carrier, step
 
 
-def sweep_transient_bytes(geom: SweepGeometry, operator) -> float:
+def sweep_transient_bytes(geom: SweepGeometry, operator, *,
+                          room_bytes: float | int | None = None) -> float:
     """Per-rank transient of one sweep beside its resident ψ: the planned
     k tile's step and one band chunk's FFT boxes (:func:`plan_sweep`)."""
     ops = (operator,) if isinstance(operator, Operator) else tuple(operator)
-    plan = plan_sweep(geom, ops)
+    plan = plan_sweep(geom, ops, room_bytes=room_bytes)
     _, step = _step_bytes(geom, ops)
     copies = max((2 + 2 * max(int(o.ncomp), 1) for o in ops
                   if o.apply is not None), default=0)
@@ -1381,23 +1414,27 @@ def sweep_transient_bytes(geom: SweepGeometry, operator) -> float:
     return plan.k_tile * step + boxes
 
 
-def _band_chunk(geom, ops, nb_rank: int, step_bytes: float) -> int:
+def _band_chunk(geom, ops, nb_rank: int, step_bytes: float, *,
+                room_bytes: float | int | None = None) -> int:
     """Bands per application of the band-layout operators, from the run's budget.
 
     A band operator holds FFT boxes of ``ns·N_r·16`` bytes per band: ψ(r), one
     product and one forward transform per component, ``2 + 2·max(ncomp, 1)``
     boxes (the four-current potential: six).  Its bands are independent, so
-    the fewest equal chunks whose boxes fit the fixed tile (``runtime.tiles``)
-    are applied one after another; one chunk, this rank's ``nb/P``, when they
-    fit.  From the shapes alone, so every process computes the same chunk.
+    the fewest equal chunks whose boxes fit ``min(TILE_BYTES, 0.25 * agreed_room)``
+    (down to 1 band/chunk under tight budgets) are applied one after another;
+    one chunk, this rank's ``nb/P``, when they fit.  Uses process-agreed
+    ``lxkit.memory.room(bucketed=False)`` when available so every rank
+    computes the same chunk.
     """
     copies = max((2 + 2 * max(int(o.ncomp), 1) for o in ops if o.apply is not None),
                  default=0)
     if not copies:
         return nb_rank
-    from runtime.tiles import tile_units
+    agreed_room = _agreed_room_bytes(room_bytes)
+    cap_bytes = _tile_cap_bytes(agreed_room)
     box = copies * float(geom.ns) * float(np.prod(geom.fft_grid)) * 16.0
-    fit = tile_units(box, nb_rank)
+    fit = max(1, min(nb_rank, int(cap_bytes // max(box, 1.0))))
     n_chunks = -(-nb_rank // fit)
     chunk = -(-nb_rank // n_chunks)
     return chunk
@@ -1412,7 +1449,8 @@ A2A_BANDWIDTH_BLOCK_BYTES = 1 << 20
 def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
                 plan: SweepPlan, *, use_scan: bool,
                 nb_rows_logical: int | None = None,
-                nb_rows_pad: int | None = None):
+                nb_rows_pad: int | None = None,
+                panel_cap_bytes: int | None = None):
     """The per-rank program: scan k tiles; per tile, band → G split, GEMM,
     reduce-scatter.
 
@@ -1539,12 +1577,14 @@ def _sweep_body(geom: SweepGeometry, operators: tuple, spans: tuple,
             # diagonal panel by one fixed tile.
             # Each panel contains the SAME local rows of every x block, so
             # the existing reducer gives rank (x,y) its next contiguous rows.
-            from runtime.tiles import tile_units
+            from runtime.tiles import TILE_BYTES
             components = max(int(operator.ncomp), 1)
             row_bytes = 2 * K * components * px * nb * 16
             if diag_w is not None:
                 row_bytes += K * components * px * geom.ns * g_slab * 16
-            fit = tile_units(row_bytes, nbx)
+            panel_cap = (int(TILE_BYTES) if panel_cap_bytes is None
+                         else max(1, int(panel_cap_bytes)))
+            fit = max(1, min(nbx, int(panel_cap // max(float(row_bytes), 1.0))))
             n_panels = -(-nbx // fit)
             width = -(-nbx // n_panels)
             extent = n_panels * width
@@ -1720,6 +1760,8 @@ def sweep_matrix_elements(
     use_scan: bool = True,
     nb_rows: int | None = None,
     donate_psi: bool = False,
+    sphere_tx=None,
+    room_bytes: float | int | None = None,
 ):
     """``H[k, m, n] = Σ_{s,G} conj(ψ_mk) (O ∘ ψ)_nk`` for every k.
 
@@ -1846,7 +1888,9 @@ def sweep_matrix_elements(
     # exactly zero -- the product of an exact zero, not "close to zero".
     psi = pad_axis(psi, geom.p_prod, axis=1).array
 
-    plan = plan_sweep(geom, operators)
+    agreed_room = _agreed_room_bytes(room_bytes)
+    plan = plan_sweep(geom, operators, room_bytes=agreed_room)
+    panel_cap = _tile_cap_bytes(agreed_room)
     band = any(o.apply is not None for o in operators)
     rep = P()
 
@@ -1856,11 +1900,12 @@ def sweep_matrix_elements(
     # The box index is the largest table here (nk·N_r int32, replicated —
     # 759 MiB at VI3 12x12) and only a transforming operator reads it.
     bidx_j = jnp.asarray(box_index, dtype=jnp.int32) if band else None
-    sphere_tx = None
-    if band:
+    if band and sphere_tx is None:
         tx_b = CompactSphereTransform.from_box_index(box_index, geom.fft_grid)
         tx_g = CompactSphereTransform.from_gvecs_3d(gvecs, geom.fft_grid, mask=gmask)
         sphere_tx = CompactSphereTransform.union(tx_b, tx_g)
+    elif not band:
+        sphere_tx = None
     sphere_key = (sphere_tx.cache_key
                   if (sphere_tx is not None and not sphere_tx.is_full) else None)
     # The operator's runtime operands.  They are jit ARGUMENTS, so one
@@ -1873,9 +1918,22 @@ def sweep_matrix_elements(
     op_consts = tuple(op_consts)
 
     out_spec = tuple(geom.spec_block_for(int(o.ncomp)) for o in operators)
-    body = _sweep_body(geom, operators, tuple(spans), plan,
+    # Strip runtime ``consts`` (e.g. V_H_r, V_T_r, V_loc) from the Operator
+    # descriptors closed over by ``_sweep_body``: consts enter as runtime JIT
+    # arguments ``*consts_``, so pinning them inside ``_cached_jit`` closures
+    # would leak device potential grids for the entire lifetime of the process.
+    body_ops = tuple(
+        Operator(
+            apply=o.apply, apply_g=o.apply_g, diag_g=o.diag_g,
+            coeffs=o.coeffs, couple=o.couple,
+            post=o.post, ncomp=o.ncomp, consts=(), key=o.key,
+        )
+        for o in operators
+    )
+    body = _sweep_body(geom, body_ops, tuple(spans), plan,
                        use_scan=bool(use_scan),
-                       nb_rows_logical=nr_log, nb_rows_pad=nr_pad)
+                       nb_rows_logical=nr_log, nb_rows_pad=nr_pad,
+                       panel_cap_bytes=panel_cap)
 
     def _run(psi, gvecs_, gmask_, kvecs_, bidx_, *consts_):
         ops = {"psi": jax.lax.with_sharding_constraint(
@@ -1897,9 +1955,11 @@ def sweep_matrix_elements(
     # discard ``psi_G`` immediately (e.g. ``stream_q0_dipole_to_h5``) pass
     # ``donate_psi=True`` so XLA can reclaim ψ's HBM buffer once consumed.
     from distrib_la import cuda_lhs_jit
+    from runtime.tiles import TILE_BYTES
     do_donate = bool(donate_psi)
     jit_kw = {"donate_argnums": (0,)} if do_donate else {}
     row_key = None if (nr_log == geom.nb_logical and nr_pad == geom.nb) else (nr_log, nr_pad)
+    panel_key = None if int(panel_cap) == int(TILE_BYTES) else int(panel_cap)
     fn = _cached_jit(
         'sweep_matrix_elements',
         (psi.shape, geom.ngkmax, geom.ns, nk, bool(use_scan),
@@ -1909,7 +1969,7 @@ def sweep_matrix_elements(
          None if bidx_j is None else tuple(bidx_j.shape),
          tuple((tuple(int(d) for d in c.shape), str(c.dtype))
                for c in op_consts),
-         sphere_key, row_key, do_donate),
+         sphere_key, row_key, do_donate, panel_key),
         lambda: cuda_lhs_jit(mesh, _run, **jit_kw))
     with compact_sphere_context(sphere_tx):
         blocks = fn(psi, gvecs_j, gmask_j, kvecs_j, bidx_j, *op_consts)

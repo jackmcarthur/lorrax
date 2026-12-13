@@ -331,7 +331,14 @@ def test_checked_workspace_prices_only_admitted_gathered_retry(monkeypatch):
                     included = room == need
                     assert _gathered_admitted(mesh, (n,n), dtype, room) == included
                     for primary[0] in (512, 65536):
-                        first = 0 if platform == 'ROCM' else primary[0]
+                        # Wave 27G: cusolverMp eigh honestly includes BatchedEighImpl's
+                        # +1*M d_A_col scratch ((side // px) * (side // py) * itemsize).
+                        d_a_col = (
+                            0 if platform == 'ROCM'
+                            else (n // int(mesh.shape['x'])) * (n // int(mesh.shape['y']))
+                            * np.dtype(dtype).itemsize
+                        )
+                        first = 0 if platform == 'ROCM' else primary[0] + d_a_col
                         assert workspace.workspace_bytes_per_rank(
                             policy, 'eigh', ((n,n),), dtype) == first
                         assert workspace.workspace_bytes_per_rank(

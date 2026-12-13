@@ -1854,7 +1854,7 @@ def _fit_charge_zeta_channel(
         _band_norms, _provenance, _reuse_charge, _write_ibz_only_charge, _zeta_cutoff,
         band_range_left, band_range_right, centroid_indices, cfg, chunks, k_unfold_plan,
         mesh_xy, meta, print_fn, psi_mun_parent, psi_nmu_parent, representation, sym, wfn,
-        zeta_h5_path, *, release_host_psi: bool = True):
+        zeta_h5_path, *, release_host_psi: bool = True, psi_faces_carrier=None):
     """Produce the charge fit peak and truncation verdict after its reuse stamp."""
     from gw.isdf_fitting import fit_zeta_to_h5
     if not _reuse_charge and chunks is None:
@@ -1892,6 +1892,7 @@ def _fit_charge_zeta_channel(
                 k_unfold_plan=k_unfold_plan,
                 psi_nmu_parent=psi_nmu_parent,
                 psi_mun_parent=psi_mun_parent,
+                psi_faces_carrier=psi_faces_carrier,
                 mubatch_plan=chunks.get('mubatch'),
                 parent_psi=chunks.pop('parent_psi', None),
                 precomputed_zstores=chunks.pop('precomputed_zstores', None),
@@ -2076,6 +2077,7 @@ def fit_zeta(wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices, tmp_di
              chunks, print_fn=print,
              zeta_contract=None,
              k_unfold_plan=None, psi_nmu_parent=None, psi_mun_parent=None,
+             psi_faces_carrier=None,
              preloaded_current=None):
 	"""Fit missing charge/current ζ channels from their typed parents, preserving independent reuse; see docs/architecture/zeta_fit_face_psi_cct.md."""
 	from common.gamma_matrices import set_gamma_contract_mode
@@ -2140,7 +2142,8 @@ def fit_zeta(wfn, sym, meta, centroid_indices, mesh_xy, cfg, band_slices, tmp_di
 	    _band_norms, _provenance, _reuse_charge, _write_ibz_only_charge, _zeta_cutoff,
 	    band_range_left, band_range_right, centroid_indices, cfg, chunks, k_unfold_plan,
 	    mesh_xy, meta, print_fn, psi_mun_parent, psi_nmu_parent, representation, sym, wfn,
-	    zeta_h5_path, release_host_psi=(not _shared_host_with_T))
+	    zeta_h5_path, release_host_psi=(not _shared_host_with_T),
+	    psi_faces_carrier=psi_faces_carrier)
 	_report_zeta_fit_peak(
 	    cfg, mem_est, peak_bytes, print_fn)
 	fit_v = None
@@ -4212,8 +4215,20 @@ def _prepare_fresh_parent_faces(
     		_chunks_T_pre = _planned_transverse[2]
 
     	_mb_plan_T = None if _chunks_T_pre is None else _chunks_T_pre.get('mubatch')
-    	_charge_tier3 = bool(_mb_plan is not None and int(getattr(_mb_plan, 'n_r_passes', 1)) > 1)
-    	_trans_tier3 = bool(_mb_plan_T is not None and int(getattr(_mb_plan_T, 'n_r_passes', 1)) > 1)
+    	_charge_tier3 = bool(
+    		_mb_plan is not None
+    		and (
+    			getattr(_mb_plan, 'source', None) in ('host_passes', 'device_passes')
+    			or int(getattr(_mb_plan, 'n_r_passes', 1)) > 1
+    		)
+    	)
+    	_trans_tier3 = bool(
+    		_mb_plan_T is not None
+    		and (
+    			getattr(_mb_plan_T, 'source', None) in ('host_passes', 'device_passes')
+    			or int(getattr(_mb_plan_T, 'n_r_passes', 1)) > 1
+    		)
+    	)
 
     	if _use_dual_bispinor_pass and (_charge_tier3 or _trans_tier3):
     		from common.gamma_matrices import current_fit_terms
@@ -4510,8 +4525,8 @@ def _prepare_fresh_parent_faces(
     			bispinor_lift=representation.charge_lift,
     			k_domain=sym.parent_k_domain)
     from .wavefunction_bundle import parent_faces
-    _parent_green_faces = parent_faces(parent_y, parent_x, mesh_xy=mesh_xy,
-        layout="face")
+    _parent_green_faces = list(parent_faces(parent_y, parent_x, mesh_xy=mesh_xy,
+        layout="face"))
     del parent_y, parent_x
     log.debug("  ψ storage: parents only -- "
            f"{_candidate_plan.n_parent} raw WFN parents, "
@@ -4524,19 +4539,41 @@ def _prepare_fitted_zeta(
         cfg, chunks, mesh_xy, meta, print0, representation, sym, tmp_dir, wfn, zeta_contract,
         preloaded_current=None):
     """Produce fitted zeta artifacts and the current basis receipt."""
-    zeta_path, mem_est, transverse_wfn_data = fit_zeta(
-    	wfn, sym, meta, centroid_indices, mesh_xy,
-    	cfg, band_slices, tmp_dir,
-    	chunks, print_fn=print0,
-    	zeta_contract=zeta_contract,
-    	k_unfold_plan=_parent_zeta_plan,
-    	psi_nmu_parent=(
-    		_parent_green_faces[0] if _parent_zeta_plan is not None
-    		else None),
-    	psi_mun_parent=(
-    		_parent_green_faces[1] if _parent_zeta_plan is not None
-    		else None),
-    	preloaded_current=preloaded_current)
+    _faces_carrier = (
+        SimpleNamespace(
+            psi_nmu=_parent_green_faces[0],
+            psi_mun=_parent_green_faces[1],
+            layout="face",
+        )
+        if (isinstance(_parent_green_faces, list)
+            and _parent_zeta_plan is not None
+            and not cfg.bispinor)
+        else None
+    )
+    if _faces_carrier is not None:
+        _parent_green_faces[0] = None
+        _parent_green_faces[1] = None
+    try:
+        zeta_path, mem_est, transverse_wfn_data = fit_zeta(
+        	wfn, sym, meta, centroid_indices, mesh_xy,
+        	cfg, band_slices, tmp_dir,
+        	chunks, print_fn=print0,
+        	zeta_contract=zeta_contract,
+        	k_unfold_plan=_parent_zeta_plan,
+        	psi_nmu_parent=(
+        		_faces_carrier.psi_nmu if _faces_carrier is not None
+        		else (_parent_green_faces[0] if _parent_zeta_plan is not None
+        		else None)),
+        	psi_mun_parent=(
+        		_faces_carrier.psi_mun if _faces_carrier is not None
+        		else (_parent_green_faces[1] if _parent_zeta_plan is not None
+        		else None)),
+        	psi_faces_carrier=_faces_carrier,
+        	preloaded_current=preloaded_current)
+    finally:
+        if _faces_carrier is not None:
+            _parent_green_faces[0] = _faces_carrier.psi_nmu
+            _parent_green_faces[1] = _faces_carrier.psi_mun
     transverse_basis_receipt = None
     if transverse_wfn_data is not None:
     	_meta_receipt_T = transverse_wfn_data['meta']
@@ -4620,7 +4657,7 @@ def _should_return_v_host_spill(
     if bool(getattr(cfg, "bispinor", False)) or not hasattr(zeta_path, "contract_v"):
         return False
     from .gw_config import (
-        ComputeMode, QPSolver, coerce_compute_mode, uses_static_photon_response,
+        ComputeMode, coerce_compute_mode, uses_static_photon_response,
     )
     if uses_static_photon_response(cfg):
         return False
@@ -4630,9 +4667,6 @@ def _should_return_v_host_spill(
     if not is_accel:
         return False
     mode = coerce_compute_mode(cfg.compute_mode)
-    qp_solver = getattr(cfg, "qp_solver", QPSolver.ONE_SHOT_DFT)
-    if qp_solver is QPSolver.SELF_CONSISTENT:
-        return False
     if mode is ComputeMode.X_ONLY:
         from common.collectives import QHostSpill
         return isinstance(getattr(zeta_path, "L_q", None), QHostSpill)
@@ -4660,7 +4694,7 @@ def _should_return_v_host_spill_restart(
     if bool(getattr(cfg, "bispinor", False)):
         return False
     from .gw_config import (
-        ComputeMode, QPSolver, coerce_compute_mode, uses_static_photon_response,
+        ComputeMode, coerce_compute_mode, uses_static_photon_response,
     )
     if uses_static_photon_response(cfg):
         return False
@@ -4675,17 +4709,28 @@ def _should_return_v_host_spill_restart(
     if not is_accel:
         return False
     mode = coerce_compute_mode(cfg.compute_mode)
-    qp_solver = getattr(cfg, "qp_solver", QPSolver.ONE_SHOT_DFT)
-    if qp_solver is QPSolver.SELF_CONSISTENT:
-        return False
     if mode is ComputeMode.X_ONLY:
         from common.gpu_utils import device_budget_bytes
         from runtime.padding import padded_mu_extent
-        mu_p = int(padded_mu_extent(int(meta.n_rmu), mesh_xy))
+        mu_p = int(getattr(meta, "n_rmu_padded", 0) or padded_mu_extent(int(meta.n_rmu), mesh_xy))
         ranks = max(1, int(mesh_xy.size))
         qm_bytes = 16.0 * float(nq) * float(mu_p) * float(mu_p) / float(ranks)
+        n_parent = (
+            int(sym.nk_red)
+            if (sym is not None
+                and getattr(sym, "parent_k_domain", "ibz") == "ibz"
+                and getattr(sym, "nk_red", None) is not None)
+            else int(getattr(meta, "nk_tot", 1))
+        )
+        b_hi = int(getattr(meta, "b_id_4", 0) or getattr(meta, "nb_sigma", 1))
+        b_lo = int(getattr(meta, "b_id_0", 0) or 0)
+        nb_full = max(1, b_hi - b_lo)
+        ns = max(1, int(getattr(meta, "nspinor", 1)))
+        face_bytes = (
+            2.0 * 16.0 * float(n_parent) * float(nb_full) * float(ns) * float(mu_p) / float(ranks)
+        )
         budget = float(device_budget_bytes())
-        return bool(budget > 0.0 and qm_bytes > 0.75 * budget)
+        return bool(budget > 0.0 and (qm_bytes + face_bytes) > budget)
     if mode in (ComputeMode.GN_PPM, ComputeMode.HL_PPM, ComputeMode.COHSEX):
         head_cfg = getattr(cfg, "head", None)
         has_hc = bool(
@@ -4874,10 +4919,34 @@ def _prepare_fresh_isdf(
     _v_host_spill = _should_return_v_host_spill(
         cfg, meta, mesh_xy, wfns, sym, zeta_path,
         return_v_host_spill=return_v_host_spill)
-    (V_qmunu, G0, head_channel, photon_g0_vectors) = _prepare_fresh_coulomb(
-        basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym, wfn,
-        zeta_path, write_v_file=restart_tensor_writes_enabled(cfg, tensors_filename),
-        return_host_spill=_v_host_spill)
+    from .screening import _wfns_face_bytes_per_rank, vacate_psi_faces_for_class2
+    _vq_ranks = max(1, int(mesh_xy.size))
+    _vq_mu = int(getattr(meta, "n_rmu_padded", meta.n_rmu))
+    _vq_m = 16.0 * float(_vq_mu) * float(_vq_mu) / float(_vq_ranks)
+    _vq_nq = int(
+        getattr(getattr(zeta_path, "store", None), "Q", 0)
+        or (len(sym.q_irr_full_idx) if getattr(sym, "q_irr_full_idx", None) is not None else meta.nk_tot)
+    )
+    _vq_qm = float(max(1, _vq_nq)) * _vq_m
+    _vq_f = _wfns_face_bytes_per_rank(sigma_parent_carrier, meta, mesh_xy, sym=sym)
+    from common.collectives import is_host_spill as _is_hs
+    _vq_b_host = _is_hs(getattr(zeta_path, "L_q", None))
+    _vq_peak_est = (
+        (_vq_f + (2.0 * _vq_m if _v_host_spill else max(_vq_qm, 2.0 * _vq_m)))
+        if (_v_host_spill or _vq_b_host)
+        else (_vq_f + 2.0 * _vq_qm + _vq_m)
+    )
+    with vacate_psi_faces_for_class2(
+        (None if cfg.bispinor else sigma_parent_carrier),
+        mesh_xy,
+        estimated_peak_with_f=_vq_peak_est,
+        pending_host_growth_bytes=(_vq_qm if _v_host_spill else 0.0),
+        stage_label="V_q",
+    ):
+        (V_qmunu, G0, head_channel, photon_g0_vectors) = _prepare_fresh_coulomb(
+            basis_T, bgw_v_grid_fn, centroid_indices, cfg, mem_est, mesh_xy, meta, print0, sym, wfn,
+            zeta_path, write_v_file=restart_tensor_writes_enabled(cfg, tensors_filename),
+            return_host_spill=_v_host_spill)
     restart_session = _write_fresh_restart(
         G0, V_qmunu, _candidate_plan, _to_file_order, band_slices,
         basis_wfn_fingerprint_binding, centroid_indices, cfg, charge_zeta_identity_receipt,

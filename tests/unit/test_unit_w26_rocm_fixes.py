@@ -235,7 +235,9 @@ def test_w26_p0_no_regression_on_mos2_4x4_8x8_and_80ry_73k():
     assert p_73k.b_host_staged is True
     assert p_73k.b == 2624
     assert p_73k.n_batch == 28
-    assert p_73k.g_tile >= 6000
+    # Wave 27G: disk-ZStore g_tile is capped by 256 MiB kReadRetainBudget (3648 <= 4096).
+    assert 3000 <= p_73k.g_tile <= 4096
+    assert max(73216, p_73k.n_batch * p_73k.b) * p_73k.g_tile * 16 / 16 <= (256 << 20)
     assert p_73k.hwm_bytes < 50e9
 
 

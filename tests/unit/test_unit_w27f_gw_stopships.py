@@ -1012,12 +1012,16 @@ def test_w27f_audit_p2_2_memory_plan_qsgw_passes_release_v_false():
     from common.memory_plan import _evaluate_gw_stage_model
     from gw.stage_inventory import Deck
 
-    # 80 Ry / 73k MoS2 at P=16, host_budget=51.2 GB: one-shot triggers disk_backed_v=True
-    # (host_extra ~ 1.5625*QM + 2*M), while QSGW (self_consistent=True) keeps V_host
-    # (disk_backed_v=False, host_extra ~ 2.5625*QM + 2*M -> +1.0*QM higher).
+    # 80 Ry / 73k MoS2 at P=16, host_budget=51.2 GB:
+    # Wave 27G eager_head_fold=True removes -2*M from Stage 3 screening host peak:
+    #   - restart=True: one-shot triggers disk_backed_v=True (1.5625*QM), while QSGW
+    #     (self_consistent=True) keeps V_host (2.5625*QM -> exactly +1.0*QM higher).
+    #   - restart=False (fresh): Stage 2 eigh holds PsiG + QM (~46.83 GB > 1.5625*QM = 41.88 GB)
+    #     for one-shot, while QSGW still peaks at 2.5625*QM (~68.68 GB).
     n_mu, n_q, ranks = 73216, 5, 16
     m = 16.0 * (float(n_mu) ** 2) / float(ranks)
     qm = float(n_q) * m
+    psi_g = 16.0 * 5.0 * 20032.0 * 200000.0 / float(ranks)
     deck = Deck(
         nk=9, n_parent=5, nq=n_q, ns=1, nb=20032, nb_qp=1216, ng=200000,
         fft=(160, 160, 128), nmu=n_mu, kgrid=(3, 3, 1), trs=True, sys_dim=2,
@@ -1029,10 +1033,14 @@ def test_w27f_audit_p2_2_memory_plan_qsgw_passes_release_v_false():
     )
     m_oneshot = _evaluate_gw_stage_model(**common_kw, self_consistent=False)
     m_qsgw = _evaluate_gw_stage_model(**common_kw, self_consistent=True)
+    assert m_oneshot.host_extra == pytest.approx(max(1.5625 * qm, psi_g + qm))
+    assert m_qsgw.host_extra == pytest.approx(2.5625 * qm)
 
-    assert m_oneshot.host_extra == pytest.approx(1.5625 * qm + 2.0 * m)
-    assert m_qsgw.host_extra == pytest.approx(2.5625 * qm + 2.0 * m)
-    assert m_qsgw.host_extra - m_oneshot.host_extra == pytest.approx(1.0 * qm)
+    m_oneshot_r = _evaluate_gw_stage_model(**common_kw, restart=True, self_consistent=False)
+    m_qsgw_r = _evaluate_gw_stage_model(**common_kw, restart=True, self_consistent=True)
+    assert m_oneshot_r.host_extra == pytest.approx(1.5625 * qm)
+    assert m_qsgw_r.host_extra == pytest.approx(2.5625 * qm)
+    assert m_qsgw_r.host_extra - m_oneshot_r.host_extra == pytest.approx(1.0 * qm)
 
 
 def test_w27f_audit_p2_3_advise_hugepage_non_contiguous_and_dcl_order(monkeypatch):

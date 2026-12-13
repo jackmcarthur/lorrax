@@ -1305,6 +1305,25 @@ def _resolve_adaptive_budget(
     return int(decision.chunk_bytes), int(default_min_run)
 
 
+def _lead_as_is_steps(
+    j_axis: int,
+    vshape: Sequence[int],
+    lead_or_steps,
+) -> tuple[int, ...]:
+    """Normalize ``plan[2]`` of ``("lead_as_is", j, steps)`` (or legacy scalar ``lead``)."""
+    j = int(j_axis)
+    if isinstance(lead_or_steps, (tuple, list)):
+        steps = tuple(int(s) for s in lead_or_steps)
+        if len(steps) != j:
+            raise ValueError(
+                f"lead_as_is steps length {len(steps)} != leading axes {j}"
+            )
+        return steps
+    lead = int(lead_or_steps)
+    lead_axis = max((a for a in range(j) if int(vshape[a]) > 1), default=None)
+    return tuple(lead if a == lead_axis else 1 for a in range(j))
+
+
 def _lead_as_is_plan(
     shape: Sequence[int],
     vshape: Sequence[int],
@@ -1317,27 +1336,46 @@ def _lead_as_is_plan(
 ):
     """Chunk leading unsharded axes of a large 1D ``as-is`` slab with zero comm.
 
+    Packs multiple leading axes from innermost (``j - 1``) outward toward axis
+    ``0`` up to ``budget`` bytes per rank so 4D+ 1D-sharded layouts like
+    ``ZStore`` ``(n_Gt, Q, b, g_tile)`` at ``P(None, None, ('x','y'), None)``
+    pack ``(step_Gt, Q)`` into one bounded collective read/write (e.g.
+    ``140 × 43.9 MiB -> 28 × 219.5 MiB`` at the ``256 MiB/rank`` read cap).
+
     Never divides ``budget`` by ``p_pres`` (1D shards have no orthogonal gather).
-    Returns ``("lead_as_is", j, lead)`` when chunking is beneficial, else ``None``.
+    Returns ``("lead_as_is", j, steps)`` when chunking is beneficial, else ``None``.
     """
     sharded = [i for i, ax in enumerate(source) if ax is not None]
     if len(sharded) != 1 or source[sharded[0]] != tuple(mesh_axes):
         return None
     j = sharded[0]
-    if j == 0 or not any(int(vshape[a]) > 1 for a in range(j)):
+    if j == 0 or any(int(v) <= 0 for v in vshape) or not any(int(vshape[a]) > 1 for a in range(j)):
         return None
     per_single = (-(-int(shape[j]) // p)) * int(itemsize) * math.prod(
         int(d) for d in shape[j + 1:])
     local_total = per_single * math.prod(int(vshape[a]) for a in range(j))
     if local_total <= int(budget):
         return None
-    lead_axis = max(a for a in range(j) if int(vshape[a]) > 1)
-    lead = max(1, min(int(vshape[lead_axis]), int(budget) // max(1, per_single)))
-    if lead >= int(vshape[lead_axis]) and all(
-        int(vshape[a]) <= 1 for a in range(j) if a != lead_axis
-    ):
+    steps = [1] * j
+    piece_bytes = max(1, per_single)
+    for a in reversed(range(j)):
+        va = int(vshape[a])
+        if va <= 1:
+            continue
+        fit = int(budget) // piece_bytes
+        if fit <= 1:
+            break
+        step_a = min(va, fit)
+        steps[a] = step_a
+        piece_bytes *= step_a
+        if step_a < va:
+            # Partial cut on axis a: stop packing coarser axes so each piece
+            # remains one clean contiguous rectangular slab over the packed suffix.
+            break
+    steps_t = tuple(steps)
+    if all(steps_t[a] >= int(vshape[a]) for a in range(j)):
         return None
-    return ("lead_as_is", j, lead)
+    return ("lead_as_is", j, steps_t)
 
 
 def _sharded_strip_plan(
@@ -1630,11 +1668,10 @@ def _sharded_strip_pieces(A, off, vshape, plan, mesh):
 
 
 def _lead_as_is_pieces(A, off, vshape, plan, mesh):
-    """Yield ``(piece, offset, valid_shape)`` for a ``("lead_as_is", j, lead)`` plan."""
-    _, j_axis, lead = plan
+    """Yield ``(piece, offset, valid_shape)`` for a ``("lead_as_is", j, steps)`` plan."""
+    _, j_axis, lead_or_steps = plan
     shape = tuple(int(d) for d in A.shape)
-    lead_axis = max((a for a in range(j_axis) if int(vshape[a]) > 1), default=None)
-    steps = tuple(lead if a == lead_axis else 1 for a in range(j_axis))
+    steps = _lead_as_is_steps(j_axis, vshape, lead_or_steps)
     schedule = _piece_schedule(j_axis, vshape, steps, int(shape[j_axis]), clamp_k=False)
     take = _lead_as_is_take(
         mesh, shape, A.dtype, j_axis, steps, A.sharding.spec, schedule,
@@ -3183,9 +3220,8 @@ class _FfiBackend(_DatasetGeometry):
         if plan in (None, "as-is"):
             return call(value, plan == "as-is")
         if isinstance(plan, tuple) and plan[0] == "lead_as_is":
-            _, j_axis, lead = plan
-            lead_axis = max((a for a in range(j_axis) if int(valid[a]) > 1), default=None)
-            steps = tuple(lead if a == lead_axis else 1 for a in range(j_axis))
+            _, j_axis, lead_or_steps = plan
+            steps = _lead_as_is_steps(j_axis, valid, lead_or_steps)
             schedule = _piece_schedule(j_axis, valid, steps, int(shape[j_axis]), clamp_k=False)
             take = _lead_as_is_take(
                 self.mesh, shape, value.dtype, j_axis, steps, value.sharding.spec, schedule)
@@ -3553,11 +3589,10 @@ class _FfiBackend(_DatasetGeometry):
 
     def _read_lead_as_is(self, name, shape, dtype, off, vshape, mesh, spec, plan):
         """Leading-axis chunked 1D ``as-is`` read (0 collectives, never divided by ``p_pres``)."""
-        _, j_axis, lead = plan
+        _, j_axis, lead_or_steps = plan
         p, n = int(mesh.size), len(shape)
         np_dt = jnp.dtype(dtype)
-        lead_axis = max((a for a in range(j_axis) if int(vshape[a]) > 1), default=None)
-        steps = tuple(lead if a == lead_axis else 1 for a in range(j_axis))
+        steps = _lead_as_is_steps(j_axis, vshape, lead_or_steps)
         sh = NamedSharding(mesh, spec)
         counts, flat = _sharding_to_axis_info(sh, n)
         mesh_shape = tuple(int(mesh.shape[a]) for a in mesh.axis_names)

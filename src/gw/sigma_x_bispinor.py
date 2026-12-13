@@ -14,6 +14,22 @@ import numpy as np
 _HOST_PACKED = {}
 
 
+def clear_sigma_x_bispinor_caches() -> int:
+    """Release cached host-spilled packed bare transverse V tiles (runtime hook)."""
+    n = len(_HOST_PACKED)
+    for entry in list(_HOST_PACKED.values()):
+        delete_fn = getattr(entry, "delete", None)
+        is_deleted_fn = getattr(entry, "is_deleted", None)
+        if callable(delete_fn):
+            try:
+                if not (callable(is_deleted_fn) and is_deleted_fn()):
+                    delete_fn()
+            except Exception:
+                pass
+    _HOST_PACKED.clear()
+    return n
+
+
 def _packed_key(path, plan, basis, layout, mesh_xy):
     from .v_q_bispinor import ResidentBispinorV
     digest = hashlib.sha256()
@@ -45,7 +61,7 @@ def _bare_transverse_packed(path, *, plan, mu_bases, layout, mesh_xy):
             packed = pack_photon_operator(
                 lambda a, b: reader.get_tile(a, b) if a and b else None,
                 reader.n_q_total, layout, mesh_xy)
-        _HOST_PACKED.clear()
+        clear_sigma_x_bispinor_caches()
         _HOST_PACKED[key] = spill_to_host(packed)
     return restore_from_host(_HOST_PACKED[key])
 

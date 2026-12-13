@@ -732,7 +732,7 @@ and `bse`):
 
 ## 6. Completed Simplifications, Remaining Seams & Architectural HBM Floor {#known-seams}
 
-### Completed Simplifications & Overlap Hardening (Waves 24J–27F)
+### Completed Simplifications & Overlap Hardening (Waves 24J–27G)
 
 1. **Retired legacy synchronous `io_callback` path in `make_route_g_kernel(..., psi_source='host')` (`-95 LOC`, W24J):**
    All host-staged Route-G (Tier 2 & Tier 3) now runs exclusively through
@@ -789,6 +789,13 @@ and `bse`):
    - **Downfold streaming & hoisting (`src/gw/downfold_run.py`):** `256 MiB` `G`-chunked `zeta_q.h5` transport (`_stream_transport_zeta_1q`) and hoisted `_pair_density_gram_parent_hoisted`.
    - **Pure-Python `FFI_DIFF=0` BSE matvec (`src/bse/bse_stack_matvec.py`):** fused `factorized_v` into the W-term `shard_map`, weakly-cached contiguous block-major `psi_c`/`psi_v` & block-k-leading `W_R` on XLA, asymmetric `(bm, bn)` for `bt > 1`, and outer trial chunking (`2 * B * V_X > TILE_BYTES`).
    - **Permanent `tools/lint/` CI seals:** `test_numpy_mixed_indexing_lint.py`, `test_collective_determinism_lint.py`, `test_host_transfer_chunking_lint.py`, and `test_hdf5_slab_io_hygiene.py`.
+9. **Wave 27G Memory Floors, I/O Prestriping, Eager Head Fold, Class II `F` Vacate, `V_H` 1-`k` Streaming & Mode P0 Closures (`FFI_CPP_DIFF = 0`):**
+   - **Tier-3 `Z-before-B` (`n_r_passes = 1`) & Disk-`ZStore` I/O Floor (`src/gw/gflat_memory_model.py`, `src/isdf/zeta_mubatch.py`, `src/file_io/_slab_io_ffi.py`):** allows `n_r_passes = 1` when full `ψ(G)` fits before `B` is built (zero off-diagonal WFN re-reads), passes `expected_bytes=` to `SlabIO` for `64 × 4 MiB` Lustre prestriping on disk `ZStore`, caps disk-`ZStore` `g_tile <= 256 MiB/rank` (`kReadRetainBudget`), and generalizes `_lead_as_is_plan` to pack multiple leading axes `(step_Gt, Q)` per bounded collective I/O.
+   - **`w_isdf` `256 MiB` `panel_cap` & Exact Model Sync (`src/gw/w_isdf.py`, `src/gw/screening.py`, `services/distrib_la/src/distrib_la/workspace.py`):** clamps `_ab_from_slices`/`_ab_1q_donate` `panel_cap <= 256 MiB`, aligning `dyson_route_prices` and `screening_host_staging_plan` to `0.0 B` (`max(4·M + lu_ws, 4·M + min(2·M, 256 MiB))` static / `5·M + lu_ws` probe), and honestly prices `cusolverMp` `eigh`'s `+1·M` `d_A_col` `ScratchAllocator` tile.
+   - **Eager `q=0` Head-Wing Fold (`src/gw/screening.py`, `src/gw/sc_iteration.py`):** folds `q=0` head wings eagerly on GPU inside 1-$q$ host-staged screening (`0 B` `_gamma_rows` retention, `-2·M` host peak, `-4·M` GPU in `finalize_screening_head`).
+   - **Class II `F` Vacate (`vacate_psi_faces_for_class2` in `src/gw/screening.py`, wired across `src/gw/isdf_fitting.py` `factor_c_q`, `src/gw/gw_init.py` `V_q`, and `src/gw/screening.py` 1-$q$ Dyson):** drops `psi_mun` (`-F/2`, `0 B` host/PCIe) and spills only `psi_nmu` (`+F/2` host) whenever GPU `peak + F > 0.85·budget` (or `room`) and host headroom `>= F/2`, reclaiming `-F` GPU HBM (`-17.41 GB` at `80 Ry` `86,910` `P=16`, fitting all 5 stages strictly `< 63.4 GB`) and rebuilding `psi_mun` bit-identically on exit.
+   - **`V_H` 1-$k$ Streaming & Budget-Aware FFT (`src/gw/hartree.py`, `src/gw/qsgw_density.py`, `src/common/mtxel_sweep.py`):** streams `direct_field_matrices` 1 $k$-point at a time (`_hartree_k_chunk_size`, donating `psi_G`) and caps FFT/k-tile scratch at `min(TILE_BYTES, 0.25·room)`.
+   - **`hl_ppm` / `cohsex` / `QSGW` P0 Closures (`src/gw/screening.py`, `src/gw/cohsex_sigma.py`, `src/gw/gw_init.py`, `src/gw/gw_jax.py`, `src/gw/sc_iteration.py`, `src/common/memory_plan.py`):** `hl_ppm` prices `n_q_eff = nk_full` (not `Q_ibz`), `cohsex` keeps `W_0` in `QHostSpill` with zero GPU restore, and `QSGW` (`SELF_CONSISTENT`) retains `V_q` on `QHostSpill` across self-consistent iterations (with `x_only` `restart=true` checking `Q·M + F > budget`).
 
 ### Remaining Optional Seams & Post-80 Ry Follow-Ups
 
@@ -822,10 +829,10 @@ at the strict `O(1)`-HBM architectural floor across `P = 1..256` (see the
 complete 10-stage Universal Scaling Ceiling table in
 [Execution & memory taxonomy](execution_taxonomy.md#scaling-ceiling)):
 
-- **ISDF `C_q`, `eigh(B)`, & `V(q)`:** `F + 2*M` (direct column-tile `C_q` `QHostSpill`), `F + 6*M_1q_ws + ctx` (`1-q` `eigh`), `F + 2*M + g_tile` (`1-q` `V_q` via `ZetaG._contract_v_face_1q_host(..., return_host_spill=True)` + 1-$q$ `open_restart_bundle_v3_session` streaming), and `F + 256 MiB + μ-batch` during Route-G.
-- **Screening & GN-PPM:** `chi0` `F + (psi_left/N_mu + psi_right/N_nu) + Q*M/(N_mu*N_nu) + row_pass(R(S_nu))` (direct `QHostSpill` `<= 512 MiB` strips) and Dyson `F + 4*M + cuSOLVERMp/rocSOLVER ws + ctx` (or `+ 1*M` when `DirectW0SlabWriter(overlap_dyson=True)` or `pass_v_to_callback=True` is active within budget).
+- **ISDF `C_q`, `eigh(B)`, & `V(q)`:** `F + 2*M` (direct column-tile `C_q` `QHostSpill`), `6*M + ctx` (`1-q` `eigh` with Class II `F` vacate `-F` GPU when host headroom `>= F/2`, else `+F`), `2*M + g_tile` (`1-q` `V_q` with Class II `F` vacate via `ZetaG._contract_v_face_1q_host(..., return_host_spill=True)` + 1-$q$ `open_restart_bundle_v3_session` streaming, else `+F`), and `F + 256 MiB + μ-batch` during Route-G (with `n_r_passes = 1` `Z-before-B`, disk-`ZStore` `g_tile <= 256 MiB`, and `64×4 MiB` Lustre prestriping).
+- **Screening & GN/HL-PPM/COHSEX:** `chi0` `F + (psi_left/N_mu + psi_right/N_nu) + Q*M/(N_mu*N_nu) + row_pass(R(S_nu))` (direct `QHostSpill` `<= 512 MiB` strips) and 1-$q$ Dyson `max(4*M + lu_ws, 4*M + min(2*M, 256 MiB)) + ctx` static / `5*M + lu_ws + ctx` probe (plus `F` unless Class II `F` vacate fires; eager `q=0` head-wing fold removes `-2*M` host / `-4*M` GPU).
 - **Self-Energy (`Σ_c`, `Σ_x`, `sigma.invalid_static`):** `F + (psi_left/N_mu + psi_right/N_nu) + {1.0|1.5}*Q*M/(N_mu*N_nu) + row_pass(R(S_nu))` (`conj_b=True` `1.00×` placement, `<= 2` amortized finish collectives, `<= 512 MiB` 2D H2D strips).
-- **Host RAM:** `HOST_BASE + Q*M` in ISDF (`ZStore` host or disk), `<= 1*Q*M` in static Dyson (`disk_backed_v` + `DirectW0SlabWriter` `0 B` `W0_host`), and **`1.56*Q*M`** (`59.0 GB/rank` at `86.9k, P=16`) in TRS GN-PPM poles (`<= 512 MiB` PJRT pinned pool).
+- **Host RAM:** `HOST_BASE + Q*M` in ISDF (`ZStore` host or disk, `+F/2` transiently during Class II `F` vacate), `<= 1*Q*M` in static Dyson (`disk_backed_v` + `DirectW0SlabWriter` `0 B` `W0_host`), and **`1.5625*Q*M`** (`59.01 GB/rank` at `86.9k, P=16`, `-2*M` via eager `q=0` head fold) in TRS GN-PPM poles (`<= 512 MiB` PJRT pinned pool).
 
 Going below `1.56*Q*M` host RAM on 256 GB nodes at `>= 80k` centroids (or
 broken-TRS `2.56*Q*M`) is addressed cleanly by the planned **`DiskPoleSource`**

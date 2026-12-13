@@ -16,7 +16,7 @@ chain and moves here in ARCH wave 3.
 """
 from __future__ import annotations
 
-from functools import partial
+from functools import lru_cache, partial
 import math
 from typing import NamedTuple
 import warnings
@@ -364,15 +364,14 @@ def _hartree_sweep_operator(geom, V_H_r, V_T_r, *, with_transverse: bool,
             f"{tuple(int(s) for s in V1.shape)}")
     fft_scale = deltaV * fft_norm
     alpha_vertices = tuple(gamma_perm_phase(i) for i in (1, 2, 3))
-    charge_mask = jnp.asarray(
-        np.arange(4) < c_ns, dtype=jnp.complex128).reshape(1, 1, 4, 1, 1, 1)
+    charge_mask_np = (np.arange(4) < c_ns).astype(np.complex128).reshape(1, 1, 4, 1, 1, 1)
 
     def op4(psi_n, gvec, gmask, bidx, kvec, V0, V1):
         del kvec
         box = _box_kernel(psi_n, bidx, fft_grid=geom.fft_grid)
         phi_G = _apply_four_current_potential_box(
             box, V0, V1, scale=scale, fft_scale=fft_scale,
-            charge_mask=charge_mask, alpha_vertices=alpha_vertices)
+            charge_mask=jnp.asarray(charge_mask_np), alpha_vertices=alpha_vertices)
         out = jnp.moveaxis(phi_G[..., gvec[:, 0], gvec[:, 1], gvec[:, 2]], 0, -1)
         return out * gmask[None, None, None, :, None].astype(out.dtype)
 
@@ -482,33 +481,142 @@ class ExactHartreeMatrices(NamedTuple):
     tt_metric_sign: float
 
 
+def _agreed_room_bytes() -> int | None:
+    """Return positive process-agreed live device room in bytes, or ``None``."""
+    from lxkit import memory
+    try:
+        val = int(memory.room(bucketed=False))
+    except (KeyError, RuntimeError):
+        return None
+    except Exception:
+        return None
+    return val if val > 0 else None
+
+
+def _k_sub_spec(k_spec, k0: int, k1: int):
+    """Slice a star-wedge ``k_spec`` to rows ``[k0, k1)`` for ``WfnLoader.load``."""
+    from wfn_loader import IBZRows
+    if isinstance(k_spec, IBZRows):
+        return IBZRows(tuple(int(r) for r in k_spec.rows[k0:k1]))
+    if isinstance(k_spec, str):
+        if k_spec == "ibz":
+            return IBZRows(tuple(range(k0, k1)))
+        if k_spec == "full_bz":
+            return list(range(k0, k1))
+        raise ValueError(f"unknown Hartree k_spec {k_spec!r}")
+    return [int(r) for r in k_spec[k0:k1]]
+
+
+def _hartree_k_chunk_size(*, nk_irr: int, nb_load: int, ns: int,
+                          ngkmax: int, mesh,
+                          agreed_room: int | None) -> int:
+    """Number of star-wedge k-points held resident at once in :func:`direct_field_matrices`.
+
+    Streams 1 k-point at a time whenever the full ``nk_irr`` sphere exceeds
+    ``0.25 * agreed_room`` so Hartree stays O(1) in ``nk_irr`` on dense k-grids
+    and tight-budget runs while compiling a single ``nk = 1`` executable.
+    """
+    nk_w = int(nk_irr)
+    if nk_w <= 1 or agreed_room is None or agreed_room <= 0:
+        return max(1, nk_w)
+    from common.wfn_layout import band_sphere_spec
+    from runtime.padding import padded_axis, spec_divisor
+    p_band = max(1, int(spec_divisor(mesh, band_sphere_spec(), axis=1)))
+    nb_pad = int(padded_axis(int(nb_load), p_band, name="WfnLoader.band").carrier)
+    full_sphere_bytes = (
+        nk_w * (nb_pad // p_band) * int(ns) * int(ngkmax) * 16
+    )
+    if full_sphere_bytes > int(0.25 * agreed_room):
+        return 1
+    return nk_w
+
+
+@lru_cache(maxsize=8)
+def _slice_spinor_program(mesh, charge_ns: int):
+    """Slice the leading ``charge_ns`` spinor components while preserving ``band_sphere_spec``."""
+    from jax.sharding import NamedSharding
+    from common.wfn_layout import band_sphere_spec
+    sh = NamedSharding(mesh, band_sphere_spec())
+
+    @partial(jax.jit, out_shardings=sh)
+    def _slice(psi_):
+        return jax.lax.with_sharding_constraint(psi_[:, :, :charge_ns, :], sh)
+
+    return _slice
+
+
+@lru_cache(maxsize=8)
+def _symmetrise_rho_program(mesh, with_transverse: bool):
+    """Apply space-group pullback symmetrisation once after 1-k density accumulation."""
+    from jax.sharding import NamedSharding
+    from gw.qsgw_density import symmetrise_density
+    rep = NamedSharding(mesh, P())
+
+    @partial(jax.jit, out_shardings=rep)
+    def _apply(rho_, sp_):
+        if with_transverse:
+            out = rho_.at[0].set(symmetrise_density(rho_[0], sp_))
+        else:
+            out = symmetrise_density(rho_, sp_)
+        return jax.lax.with_sharding_constraint(out, rep)
+
+    return _apply
+
+
+@lru_cache(maxsize=16)
+def _zeros_k_blocks_program(mesh, nk_irr: int, nb_pad: int):
+    """Allocate sharded ``(nk_irr, nb_pad, nb_pad)`` wedge output blocks on ``P(None,'x','y')``."""
+    from jax.sharding import NamedSharding
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    @partial(jax.jit, out_shardings=sh)
+    def _zeros():
+        return jnp.zeros((nk_irr, nb_pad, nb_pad), dtype=jnp.complex128)
+
+    return _zeros
+
+
+@lru_cache(maxsize=8)
+def _put_k_block_program(mesh):
+    """In-place donated update of one k-row into ``P(None,'x','y')`` wedge blocks."""
+    from jax.sharding import NamedSharding
+    sh = NamedSharding(mesh, P(None, "x", "y"))
+
+    @partial(jax.jit, donate_argnums=(0,), out_shardings=sh)
+    def _put(acc, blk, k_idx):
+        return jax.lax.dynamic_update_slice_in_dim(acc, blk, k_idx, axis=0)
+
+    return _put
+
+
 def _book_density_price(*, nk_w: int, nb_load: int, ns: int, ngkmax: int,
                         charge_ns: int, with_transverse: bool, grid,
-                        n_sym: int, ranks: int) -> float:
+                        n_sym: int, ranks: int,
+                        room_bytes: int | None = None) -> float:
     """Book the stage's sphere and density phase to the open section, BEFORE
     ψ is loaded, so the increment's entry reading is what precedes the stage
     (``lxkit.memory``).  Returns the density transient in bytes.
 
-    Spread over P: the ψ(G) wedge sphere, band-padded to the mesh (and its
-    charge-spinor slice when the scalar sweep takes a copy).  Replicated: the
-    fields and the star pullback table.  Transient: one density band chunk's
-    boxes (:func:`gw.qsgw_density.density_band_chunk`), bounded by the tile.
+    Spread over P: the resident ψ(G) wedge sphere (1 k when streaming, else
+    ``nk_irr``), band-padded to the mesh.  Replicated: the fields and the star
+    pullback table.  Transient: one density band chunk's boxes
+    (:func:`gw.qsgw_density.density_band_chunk`), bounded by the budget-capped tile.
     """
     from lxkit import memory
     from gw.qsgw_density import DENSITY_BOX_COPIES, density_band_chunk
 
+    del charge_ns
     c128, n_grid = 16.0, float(np.prod(grid))
     p = max(1, int(ranks))
     rank_bands = -(-int(nb_load) // p)
     sphere = float(nk_w * rank_bands * p * ngkmax) * c128
-    ns_sphere = ns + (charge_ns if not with_transverse and charge_ns != ns
-                      else 0)
     n_fields = 4 if with_transverse else 1
     fields = 3.0 * n_fields * n_grid * 8.0 + float(n_sym) * n_grid * 4.0
     density = (DENSITY_BOX_COPIES * ns * n_grid * c128 * density_band_chunk(
-        n_loc=rank_bands, k_tile=1, ns=ns, n_grid=int(n_grid)))
+        n_loc=rank_bands, k_tile=1, ns=ns, n_grid=int(n_grid),
+        room_bytes=room_bytes))
     memory.book(memory.Price(
-        operands=memory.Term(fields, sphere * ns_sphere,
+        operands=memory.Term(fields, sphere * ns,
                              "psi(G) wedge sphere + fields + star pullback"),
         xla=memory.Term(density, 0.0, "density band-chunk boxes"),
         ranks=p, label="Sigma Hartree density", increment=True))
@@ -516,7 +624,9 @@ def _book_density_price(*, nk_w: int, nb_load: int, ns: int, ngkmax: int,
 
 
 def _book_sweep_price(geom, operator, *, nk_full: int, nb: int,
-                      n_blocks: int, density_bytes: float, ranks: int):
+                      n_blocks: int, density_bytes: float, ranks: int,
+                      nk_wedge: int | None = None,
+                      room_bytes: int | None = None):
     """Book the matrix sweep's part: its output blocks (spread over P) and
     the part of its transient beyond the density phase's, so the stage's
     transient is the larger of the two
@@ -524,9 +634,10 @@ def _book_sweep_price(geom, operator, *, nk_full: int, nb: int,
     from lxkit import memory
     from common.mtxel_sweep import sweep_transient_bytes
 
-    blocks = (n_blocks * (geom.nk * float(geom.nb) ** 2
+    nk_w = geom.nk if nk_wedge is None else int(nk_wedge)
+    blocks = (n_blocks * (nk_w * float(geom.nb) ** 2
                           + nk_full * float(nb) ** 2) * 16.0)
-    sweep = sweep_transient_bytes(geom, operator)
+    sweep = sweep_transient_bytes(geom, operator, room_bytes=room_bytes)
     memory.book(memory.Price(
         operands=memory.Term(0.0, blocks, "V_H wedge + full-BZ blocks"),
         xla=memory.Term(max(0.0, sweep - density_bytes), 0.0,
@@ -612,38 +723,66 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
         raise ValueError(
             f"V_H needs the {nocc} occupied bands but only {nb} were requested")
 
-    # ---- 1. ρ(r): the SC density scan on the resident wedge sphere -------
-    # ONE ψ(G) load serves the density AND the matrix sweep (step 3): the
-    # star wedge, band-sharded, at the extent both need.  The wedge sum is
-    # weighted by star size and star-averaged by the FFT-grid pullback,
-    # exactly the SC loop's map-0 density (sc_iteration.
-    # rebuild_hartree_dft_basis) at U = 1.
+    # ---- 1. ρ(r): the SC density scan on the resident or 1-k streamed sphere ---
+    # When the full star-wedge sphere fits within 0.25 * agreed_room, ONE ψ(G)
+    # load serves both the density and the matrix sweep (step 3).  When it
+    # exceeds 0.25 * agreed_room, we stream 1 star-wedge k-point at a time so
+    # Hartree stays O(1) in nk_irr rather than O(nk_irr), deleting each ψ(G)_k
+    # immediately after its density contribution / matrix-element evaluation.
     from common.wfn_layout import band_sphere_spec
     from gw.qsgw_density import rho_from_wfns
     k_spec, _, nk_irr = star_wedge_kspec(wfn, sym)
     nb_load = max(int(nb), density_band_stop)
     grid = tuple(int(s) for s in meta.fft_grid)
     gtab = padded_gvectors(wfn, k=k_spec)
-    density_bytes = _book_density_price(
-        nk_w=nk_irr, nb_load=nb_load, ns=int(meta.nspinor),
-        ngkmax=int(gtab.gvecs.shape[1]), charge_ns=charge_ns,
-        with_transverse=with_transverse, grid=grid,
-        n_sym=len(sym.active_symmetry_rows), ranks=int(mesh.devices.size))
+    agreed_room = _agreed_room_bytes()
+    # Scalar charge-only Hartree on a bispinor meta only ever reads the leading
+    # Pauli charge block (charge_ns=2): avoid loading or holding dead small
+    # components alongside psi_charge.
+    load_bispinor = bool(bispinor and with_transverse)
+    load_lift = representation.current_lift if load_bispinor else None
+    load_ns = int(meta.nspinor) if load_bispinor else charge_ns
+    owns_psi = (psi_G is None)
     if psi_G is None:
         psi_G = _consume_retained_psi_G(
             wfn=wfn, k_spec=k_spec, nb_load=nb_load, bispinor=bispinor,
             bispinor_lift=representation.current_lift, mesh=mesh)
+    k_chunk = (
+        nk_irr if psi_G is not None else _hartree_k_chunk_size(
+            nk_irr=nk_irr, nb_load=nb_load, ns=load_ns,
+            ngkmax=int(gtab.gvecs.shape[1]), mesh=mesh,
+            agreed_room=agreed_room)
+    )
+    stream_1k = (psi_G is None and k_chunk < nk_irr)
+    density_bytes = _book_density_price(
+        nk_w=k_chunk, nb_load=nb_load,
+        ns=(charge_ns if (psi_G is not None and owns_psi and not with_transverse)
+            else (int(psi_G.shape[2]) if psi_G is not None else load_ns)),
+        ngkmax=int(gtab.gvecs.shape[1]), charge_ns=charge_ns,
+        with_transverse=with_transverse, grid=grid,
+        n_sym=len(sym.active_symmetry_rows), ranks=int(mesh.devices.size),
+        room_bytes=agreed_room)
     if psi_G is not None:
+        if owns_psi and not with_transverse and int(psi_G.shape[2]) != charge_ns:
+            psi_trimmed = _slice_spinor_program(mesh, charge_ns)(psi_G)
+            jax.block_until_ready(psi_trimmed)
+            if isinstance(psi_G, jax.Array) and not psi_G.is_deleted():
+                psi_G.delete()
+            psi_G = psi_trimmed
         log.debug(
             f"  V_H: reusing retained [0, {nb_load}) band-sharded ψ(G) sphere "
             "(0 extra WFN.h5 reads)")
-    else:
+    elif not stream_1k:
         psi_G = wfn.load(
             bands=(0, nb_load), k=k_spec, sharding=band_sphere_spec(),
-            bispinor=bispinor,
-            bispinor_lift=representation.current_lift)
+            bispinor=load_bispinor,
+            bispinor_lift=load_lift)
         if hasattr(wfn, "release_read_staging"):
             wfn.release_read_staging()
+    else:
+        log.debug(
+            f"  V_H: streaming 1-k ψ(G) across {nk_irr} star-wedge k-points "
+            f"(nb={nb_load}, ns={load_ns}, room={agreed_room} B)")
     # Any unmatched retained occupied sphere (e.g., different nb/k_spec or
     # caller-supplied psi_G) has no later consumer; drop it now rather than
     # pinning host RAM for the rest of the GW run.
@@ -664,15 +803,53 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     sym_perm = sym.fft_grid_pullback(sym.active_symmetry_rows, grid)
     rho_symmetrized = sym_perm is not None
     with timing.section("vh_rho"):
-        rho_r = rho_from_wfns(
-            psi_G, occ, kweights, mesh=mesh, box_index=box_index,
-            fft_grid=grid, cell_volume=float(wfn.cell_volume),
-            spin_degeneracy=f_spin,
-            include_dirac_current=with_transverse,
-            charge_nspinor=(charge_ns if bispinor else None),
-            sym=sym,
-            sym_perm=sym_perm,
-            projection_receipt_fn=projections.append)
+        if not stream_1k:
+            rho_r = rho_from_wfns(
+                psi_G, occ, kweights, mesh=mesh, box_index=box_index,
+                fft_grid=grid, cell_volume=float(wfn.cell_volume),
+                spin_degeneracy=f_spin,
+                include_dirac_current=with_transverse,
+                charge_nspinor=(charge_ns if int(psi_G.shape[2]) != charge_ns else None),
+                sym=sym,
+                sym_perm=sym_perm,
+                projection_receipt_fn=projections.append,
+                room_bytes=agreed_room)
+        else:
+            from common.wfn_transforms import CompactSphereTransform
+            sphere_tx_rho = CompactSphereTransform.from_box_index(box_index, grid)
+            rho_r = None
+            for k_idx in range(nk_irr):
+                k_sub = _k_sub_spec(k_spec, k_idx, k_idx + 1)
+                psi_k = wfn.load(
+                    bands=(0, nb_load), k=k_sub, sharding=band_sphere_spec(),
+                    bispinor=load_bispinor, bispinor_lift=load_lift)
+                if hasattr(wfn, "release_read_staging"):
+                    wfn.release_read_staging()
+                try:
+                    rho_k = rho_from_wfns(
+                        psi_k, occ[k_idx:k_idx + 1], kweights[k_idx:k_idx + 1],
+                        mesh=mesh, box_index=box_index[k_idx:k_idx + 1],
+                        fft_grid=grid, cell_volume=float(wfn.cell_volume),
+                        spin_degeneracy=f_spin,
+                        include_dirac_current=with_transverse,
+                        charge_nspinor=(charge_ns if load_bispinor else None),
+                        sym=None, sym_perm=None,
+                        sphere_tx=sphere_tx_rho,
+                        room_bytes=agreed_room)
+                    rho_r = rho_k if rho_r is None else (rho_r + rho_k)
+                    jax.block_until_ready(rho_r)
+                finally:
+                    if isinstance(psi_k, jax.Array) and not psi_k.is_deleted():
+                        psi_k.delete()
+                    del psi_k
+            if sym_perm is not None:
+                rho_r = _symmetrise_rho_program(mesh, with_transverse)(
+                    rho_r, jnp.asarray(sym_perm, dtype=jnp.int32))
+            if with_transverse and sym is not None:
+                from symmetry_maps import project_polar_fft_field
+                projected = project_polar_fft_field(rho_r[1:], sym)
+                rho_r = rho_r.at[1:].set(projected.field)
+                projections.append(projected)
         if not (isinstance(rho_r, jax.Array) and rho_r.dtype == jnp.float64):
             rho_r = jnp.asarray(rho_r, dtype=jnp.float64)
     del sym_perm
@@ -791,63 +968,166 @@ def direct_field_matrices(wfn, sym, meta, *, truncation_2d: bool,
     # reshard is inserted between the read and the scan.
     from common.mtxel_sweep import (SweepGeometry, blocks_to_host,
                                     sweep_matrix_elements)
-    from common.wfn_layout import band_sphere_spec
-    # The four-current operator takes its charge block by charge_nspinor
-    # from psi_G itself, so a spinor slice is needed only by the scalar
-    # sweep; in transverse mode it was a dead second copy of the sphere.
-    psi_charge = psi_G if (with_transverse
-                           or charge_ns == int(psi_G.shape[2])) \
-        else psi_G[:, :, :charge_ns, :]
-    geom_matrix = SweepGeometry(
-        mesh=mesh, fft_grid=meta.fft_grid,
-        ngkmax=int(psi_G.shape[3]), nb=nb_load,
-        ns=(int(psi_G.shape[2]) if with_transverse
-            else int(psi_charge.shape[2])),
-        nk=nk_irr, cell_volume=float(wfn.cell_volume))
     matrix_label = ("⟨mk|V_H|nk⟩ + <m|sum_i alpha_i A_i|n>"
                     if with_transverse else "⟨mk|V_H|nk⟩")
-    log.debug(f"\n{matrix_label}: one k-scan over {nk_irr} STAR-WEDGE "
-             f"k-points (broadcast to {nk} full-BZ k), "
-             f"{geom_matrix.nb} bands sharded over P={world}; "
-             f"charge nspinor={charge_ns}...")
-    matrix_psi = psi_G if with_transverse else psi_charge
-    matrix_operator = _hartree_sweep_operator(
-        geom_matrix, V_H_r, V_T_r, with_transverse=with_transverse,
-        charge_ns=charge_ns)
-    _book_sweep_price(
-        geom_matrix, matrix_operator, nk_full=nk, nb=nb,
-        n_blocks=2 if with_transverse else 1, density_bytes=density_bytes,
-        ranks=int(mesh.devices.size))
-    with timing.section("vh_matrix"):
-        H_matrix = sweep_matrix_elements(
-            matrix_psi, operator=matrix_operator, geom=geom_matrix,
-            gvecs=gtab.gvecs, gmask=gtab.mask,
-            box_index=box_index, kvecs=gtab.kvecs)
-        if with_transverse:
-            H_vh, H_vt = H_matrix[:, 0], H_matrix[:, 1]
+    if not stream_1k:
+        # The four-current operator takes its charge block by charge_nspinor
+        # from psi_G itself; scalar Hartree already owns a charge_ns sphere
+        # (unless a caller explicitly supplied a 4-spinor psi_G), so we never
+        # hold a duplicate psi_charge beside an owned 4-spinor psi_G.
+        if with_transverse or charge_ns == int(psi_G.shape[2]):
+            matrix_psi = psi_G
+            donate_matrix_psi = owns_psi
         else:
-            H_vh = H_matrix
-        del H_matrix
-        # Live GW keeps the matrix at P(None,'x','y') and star-broadcasts on
-        # device. Diagnostic callers explicitly request the host boundary.
-        if return_sharded:
-            H_charge = broadcast_star_wedge(H_vh[:, :nb, :nb], sym)
-        else:
-            H_charge = broadcast_star_wedge(
-                blocks_to_host(H_vh, nb=nb, owner_only=False), sym)
-    del H_vh
-    if not with_transverse:
-        del matrix_psi, psi_G, psi_charge
-        return H_charge
+            matrix_psi = _slice_spinor_program(mesh, charge_ns)(psi_G)
+            donate_matrix_psi = True
+        geom_matrix = SweepGeometry(
+            mesh=mesh, fft_grid=meta.fft_grid,
+            ngkmax=int(matrix_psi.shape[3]), nb=nb_load,
+            ns=int(matrix_psi.shape[2]),
+            nk=nk_irr, cell_volume=float(wfn.cell_volume))
+        log.debug(f"\n{matrix_label}: one k-scan over {nk_irr} STAR-WEDGE "
+                 f"k-points (broadcast to {nk} full-BZ k), "
+                 f"{geom_matrix.nb} bands sharded over P={world}; "
+                 f"charge nspinor={charge_ns}...")
+        matrix_operator = _hartree_sweep_operator(
+            geom_matrix, V_H_r, V_T_r, with_transverse=with_transverse,
+            charge_ns=charge_ns)
+        _book_sweep_price(
+            geom_matrix, matrix_operator, nk_full=nk, nb=nb,
+            n_blocks=2 if with_transverse else 1, density_bytes=density_bytes,
+            ranks=int(mesh.devices.size), room_bytes=agreed_room)
+        with timing.section("vh_matrix"):
+            H_matrix = sweep_matrix_elements(
+                matrix_psi, operator=matrix_operator, geom=geom_matrix,
+                gvecs=gtab.gvecs, gmask=gtab.mask,
+                box_index=box_index, kvecs=gtab.kvecs,
+                donate_psi=donate_matrix_psi,
+                room_bytes=agreed_room)
+            if donate_matrix_psi and isinstance(matrix_psi, jax.Array) and not matrix_psi.is_deleted():
+                matrix_psi.delete()
+            if owns_psi and isinstance(psi_G, jax.Array) and not psi_G.is_deleted():
+                psi_G.delete()
+            del matrix_psi, psi_G
+            if with_transverse:
+                H_vh, H_vt = H_matrix[:, 0], H_matrix[:, 1]
+            else:
+                H_vh = H_matrix
+            del H_matrix
+            # Live GW keeps the matrix at P(None,'x','y') and star-broadcasts on
+            # device. Diagnostic callers explicitly request the host boundary.
+            if return_sharded:
+                H_charge = broadcast_star_wedge(H_vh[:, :nb, :nb], sym)
+            else:
+                H_charge = broadcast_star_wedge(
+                    blocks_to_host(H_vh, nb=nb, owner_only=False), sym)
+        del H_vh
+        if not with_transverse:
+            return H_charge
 
-    with timing.section("vh_transverse_matrix_boundary"):
-        if return_sharded:
-            H_transverse = broadcast_star_wedge(
-                H_vt[:, :nb, :nb], sym)
-        else:
-            H_transverse = broadcast_star_wedge(
-                blocks_to_host(H_vt, nb=nb, owner_only=False), sym)
-    del H_vt, matrix_psi, psi_G, psi_charge, V_T_r
+        with timing.section("vh_transverse_matrix_boundary"):
+            if return_sharded:
+                H_transverse = broadcast_star_wedge(
+                    H_vt[:, :nb, :nb], sym)
+            else:
+                H_transverse = broadcast_star_wedge(
+                    blocks_to_host(H_vt, nb=nb, owner_only=False), sym)
+        del H_vt, V_T_r
+    else:
+        from jax.sharding import NamedSharding
+        from common.collectives import device_put_process_local_cached
+        from common.wfn_transforms import CompactSphereTransform
+
+        geom_k = SweepGeometry(
+            mesh=mesh, fft_grid=meta.fft_grid,
+            ngkmax=int(gtab.gvecs.shape[1]), nb=nb_load,
+            ns=load_ns, nk=1, cell_volume=float(wfn.cell_volume))
+        log.debug(f"\n{matrix_label}: 1-k streamed scan over {nk_irr} STAR-WEDGE "
+                 f"k-points (broadcast to {nk} full-BZ k), "
+                 f"{geom_k.nb} bands sharded over P={world}; "
+                 f"charge nspinor={charge_ns}...")
+        matrix_operator = _hartree_sweep_operator(
+            geom_k, V_H_r, V_T_r, with_transverse=with_transverse,
+            charge_ns=charge_ns)
+        _book_sweep_price(
+            geom_k, matrix_operator, nk_full=nk, nb=nb,
+            n_blocks=2 if with_transverse else 1, density_bytes=density_bytes,
+            ranks=int(mesh.devices.size), nk_wedge=nk_irr,
+            room_bytes=agreed_room)
+        sphere_tx_sweep = CompactSphereTransform.union(
+            CompactSphereTransform.from_box_index(box_index, grid),
+            CompactSphereTransform.from_gvecs_3d(gtab.gvecs, grid, mask=gtab.mask),
+        )
+        rep_sh = NamedSharding(mesh, P())
+        with timing.section("vh_matrix"):
+            if return_sharded:
+                H_vh = _zeros_k_blocks_program(mesh, nk_irr, geom_k.nb)()
+                H_vt = (_zeros_k_blocks_program(mesh, nk_irr, geom_k.nb)()
+                        if with_transverse else None)
+                put_k = _put_k_block_program(mesh)
+            else:
+                H_vh_host = np.empty((nk_irr, int(nb), int(nb)), dtype=np.complex128)
+                H_vt_host = (np.empty((nk_irr, int(nb), int(nb)), dtype=np.complex128)
+                             if with_transverse else None)
+            for k_idx in range(nk_irr):
+                k_sub = _k_sub_spec(k_spec, k_idx, k_idx + 1)
+                psi_k = wfn.load(
+                    bands=(0, nb_load), k=k_sub, sharding=band_sphere_spec(),
+                    bispinor=load_bispinor, bispinor_lift=load_lift)
+                if hasattr(wfn, "release_read_staging"):
+                    wfn.release_read_staging()
+                try:
+                    H_k = sweep_matrix_elements(
+                        psi_k, operator=matrix_operator, geom=geom_k,
+                        gvecs=gtab.gvecs[k_idx:k_idx + 1],
+                        gmask=gtab.mask[k_idx:k_idx + 1],
+                        box_index=box_index[k_idx:k_idx + 1],
+                        kvecs=gtab.kvecs[k_idx:k_idx + 1],
+                        donate_psi=True,
+                        sphere_tx=sphere_tx_sweep,
+                        room_bytes=agreed_room)
+                finally:
+                    if isinstance(psi_k, jax.Array) and not psi_k.is_deleted():
+                        psi_k.delete()
+                    del psi_k
+                if with_transverse:
+                    H_vh_k, H_vt_k = H_k[:, 0], H_k[:, 1]
+                else:
+                    H_vh_k, H_vt_k = H_k, None
+                if return_sharded:
+                    k_dev = device_put_process_local_cached(np.int32(k_idx), rep_sh)
+                    H_vh = put_k(H_vh, H_vh_k, k_dev)
+                    jax.block_until_ready(H_vh)
+                    if with_transverse:
+                        H_vt = put_k(H_vt, H_vt_k, k_dev)
+                        jax.block_until_ready(H_vt)
+                else:
+                    H_vh_host[k_idx:k_idx + 1] = blocks_to_host(
+                        H_vh_k, nb=nb, owner_only=False)
+                    if with_transverse:
+                        H_vt_host[k_idx:k_idx + 1] = blocks_to_host(
+                            H_vt_k, nb=nb, owner_only=False)
+                for _arr in (H_vh_k, H_vt_k, H_k):
+                    if isinstance(_arr, jax.Array) and not _arr.is_deleted():
+                        _arr.delete()
+                del H_vh_k, H_vt_k, H_k
+            if return_sharded:
+                H_charge = broadcast_star_wedge(H_vh[:, :nb, :nb], sym)
+                del H_vh
+            else:
+                H_charge = broadcast_star_wedge(H_vh_host, sym)
+                del H_vh_host
+        if not with_transverse:
+            return H_charge
+
+        with timing.section("vh_transverse_matrix_boundary"):
+            if return_sharded:
+                H_transverse = broadcast_star_wedge(H_vt[:, :nb, :nb], sym)
+                del H_vt
+            else:
+                H_transverse = broadcast_star_wedge(H_vt_host, sym)
+                del H_vt_host
+        del V_T_r
     return ExactHartreeMatrices(
         charge=H_charge,
         transverse=H_transverse,

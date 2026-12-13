@@ -697,9 +697,10 @@ def test_w27d_should_return_v_host_spill_policy_and_disk_backed_v_drop(monkeypat
         cfg_ppm, meta, fake_gpu_mesh, None, None, zeta_gpu, return_v_host_spill=False
     ) is False
 
-    # SELF_CONSISTENT, Q=1, head_channel active, and MPA -> False; X_ONLY with L_q spill -> True.
+    # QSGW SELF_CONSISTENT (GN_PPM/HL_PPM/COHSEX) -> True (Wave 27G P0-3);
+    # Q=1, head_channel active, and MPA -> False; X_ONLY with L_q spill -> True.
     cfg_sc = SimpleNamespace(**{**vars(cfg_ppm), "qp_solver": QPSolver.SELF_CONSISTENT})
-    assert gw_init._should_return_v_host_spill(cfg_sc, meta, fake_gpu_mesh, None, None, zeta_gpu) is False
+    assert gw_init._should_return_v_host_spill(cfg_sc, meta, fake_gpu_mesh, None, None, zeta_gpu) is True
     zeta_q1 = SimpleNamespace(contract_v=zeta_gpu.contract_v, store=SimpleNamespace(Q=1), L_q=l_q_spill)
     assert gw_init._should_return_v_host_spill(cfg_ppm, meta, fake_gpu_mesh, None, None, zeta_q1) is False
     cfg_hc = SimpleNamespace(**{
