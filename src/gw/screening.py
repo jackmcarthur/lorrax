@@ -2207,6 +2207,9 @@ def _compute_static_w_host_staged(
                 with timing.section("chi.spill_to_host"):
                     chi0_host = collectives.spill_to_q_host(chi0_q_solve, delete=True)
             del chi0_q_solve
+            W0_host = None
+            fchiw_slices: list = []
+            W0_gamma_box: list = [None]
             try:
                 from . import lr_channels
                 _lr_restart_path = (
@@ -2220,14 +2223,12 @@ def _compute_static_w_host_staged(
                         mesh_xy=mesh_xy, tensors_filename=_lr_restart_path)
 
                 batched_route = getattr(config.backend, "distrib_la_batched_route", "batch_reshard")
-                fchiw_slices: list = []
                 cov_deferred: list = []
                 removed_dev_vals: list = []
                 finite_dev_list: list = []
                 conj_dev_list: list = []
                 deferred_conj_qs: list[int] = []
                 herm0_dev_box: list = [None]
-                W0_gamma_box: list = [None]
                 do_sanity = sanity.sanity_enabled()
                 q_neg_full = np.asarray(
                     q_negation_index(tuple(int(v) for v in meta.kgrid)), dtype=np.int64
@@ -2499,8 +2500,9 @@ def _compute_static_w_host_staged(
                                 if q_i + 1 < nq_solve:
                                     _pf.prefetch(int(static_disk_rows[q_i + 1]))
                                 if disk_v.basis is not None:
-                                    v_pk = disk_v.basis.pack_operator(v_sl, spec=P(None, "x", "y"))
-                                    if isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
+                                    v_pk = disk_v.basis.pack_operator(
+                                        v_sl, spec=P(None, "x", "y"), consume=True)
+                                    if v_pk is not v_sl and isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
                                         v_sl.delete()
                                     v_sl = v_pk
                                 return v_sl
@@ -2544,7 +2546,8 @@ def _compute_static_w_host_staged(
                                 progress_title=_progress_title)
             except BaseException:
                 collectives.release_host_spill(chi0_host)
-                collectives.release_host_spill(W0_host)
+                if W0_host is not None:
+                    collectives.release_host_spill(W0_host)
                 if W0_gamma_box[0] is not None:
                     collectives.release_host_spill(W0_gamma_box[0])
                 for sl in fchiw_slices:
@@ -3230,8 +3233,9 @@ def compute_screening_host_staged(
                     if q_i + 1 < nq_probe:
                         v_pf.prefetch(_probe_v_disk_row(q_i + 1))
                     if disk_v.basis is not None:
-                        v_pk = disk_v.basis.pack_operator(v_sl, spec=P(None, "x", "y"))
-                        if isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
+                        v_pk = disk_v.basis.pack_operator(
+                            v_sl, spec=P(None, "x", "y"), consume=True)
+                        if v_pk is not v_sl and isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
                             v_sl.delete()
                         v_sl = v_pk
                     if probe_v_disk_rows is None:

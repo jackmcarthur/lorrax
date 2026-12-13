@@ -3869,6 +3869,24 @@ class DiskVStaticSource:
         self._session_pf: AsyncContiguousH5RowPrefetcher | None = None
         self._session_q_next: dict[int, int] = {}
 
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def size(self) -> int:
+        return int(np.prod(self.shape))
+
+    @property
+    def nbytes(self) -> int:
+        return self.size * int(self.dtype.itemsize)
+
+    def is_deleted(self) -> bool:
+        return False
+
+    def delete(self) -> None:
+        return None
+
     def select_rows(self, rows) -> "DiskVStaticSource":
         rows_i = tuple(int(r) for r in np.asarray(rows, dtype=np.int64).reshape(-1))
         sel_disk = tuple(self.disk_rows[r] for r in rows_i)
@@ -3969,8 +3987,8 @@ class DiskVStaticSource:
                     dtype=self.dtype,
                 )
         if self.mu_basis is not None and not getattr(self.mu_basis, "is_identity", False):
-            v_pk = self.mu_basis.pack_operator(v_sl, spec=P(None, "x", "y"))
-            if isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
+            v_pk = self.mu_basis.pack_operator(v_sl, spec=P(None, "x", "y"), consume=True)
+            if v_pk is not v_sl and isinstance(v_sl, jax.Array) and not v_sl.is_deleted():
                 v_sl.delete()
             v_sl = v_pk
         return v_sl

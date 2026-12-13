@@ -4148,10 +4148,21 @@ def _integrate_sigma_batches(
                     proj_nb=_proj_nb, proj_logical=_proj_logical, input_layout=_in_layout)
             else:
                 # TD-aGW rotated Green faces: keep canonical carrier faces oriented on x/y.
-                proj_xr_src = pad_to_axis(_carrier.psi_mun, sigma_axis, axis=3).transpose(0, 3, 1, 2)
-                proj_yn_src = pad_to_axis(_carrier.psi_nmu, sigma_axis, axis=1).transpose(0, 2, 3, 1)
-                _p_kind_r = "axis" if _in_layout == "axis" else "xr"
-                _p_kind_c = "axis" if _in_layout == "axis" else "yn"
+                if _carrier.psi_mun is None:
+                    proj_xr_src = pad_to_axis(_carrier.psi_nmu, sigma_axis, axis=1)
+                    proj_yn_src = proj_xr_src.transpose(0, 2, 3, 1)
+                    _p_kind_r = "face_nmu" if _in_layout == "face" else "axis"
+                    _p_kind_c = "axis" if _in_layout == "axis" else "yn"
+                    if _in_layout == "axis":
+                        from gw.subtile_stream import nmu_to_mun_face
+                        proj_xr_src = nmu_to_mun_face(
+                            proj_xr_src, mesh_xy, input_layout="axis",
+                        ).transpose(0, 3, 1, 2)
+                else:
+                    proj_xr_src = pad_to_axis(_carrier.psi_mun, sigma_axis, axis=3).transpose(0, 3, 1, 2)
+                    proj_yn_src = pad_to_axis(_carrier.psi_nmu, sigma_axis, axis=1).transpose(0, 2, 3, 1)
+                    _p_kind_r = "axis" if _in_layout == "axis" else "xr"
+                    _p_kind_c = "axis" if _in_layout == "axis" else "yn"
                 col_gather = gather_col_slab_program(
                     mesh_xy, slab_plan.S_cols, _ns, has_proj=True,
                     proj_nb=None, input_layout=_in_layout, proj_sharding_kind=_p_kind_c)
