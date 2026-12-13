@@ -1060,3 +1060,17 @@ def test_w27g_8_memory_plan_never_invokes_lxkit_memory_room(monkeypatch):
     # Tight budget clamps Hartree density_band_chunk strictly <= ample budget's chunk.
     assert p_tight.stages[-2].peak_bytes <= p_ample.stages[-2].peak_bytes
 
+
+def test_w27g_9_head_wing_mu_block_respects_tight_room():
+    """head_wing_mu_block preserves TILE_BYTES at >= 5 GiB room and tightens at <= 3.2 GB / 0 B."""
+    from gw.qsgw_head import _HEAD_WING_MU_MIN, head_wing_mu_block
+
+    kw = dict(mu_local=5640, nk=9, ns=1, nb_full=1264, n_ends=2)
+    b_ample = head_wing_mu_block(**kw, room_bytes=60.0e9)
+    b_tight = head_wing_mu_block(**kw, room_bytes=1.5e9)
+    b_zero = head_wing_mu_block(**kw, room_bytes=0.0)
+    assert b_ample > b_tight
+    assert b_zero == _HEAD_WING_MU_MIN
+    assert b_tight >= _HEAD_WING_MU_MIN
+
+

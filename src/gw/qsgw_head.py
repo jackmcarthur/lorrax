@@ -199,17 +199,38 @@ _HEAD_WING_FREQUENCY_BLOCK = 2
 _HEAD_WING_MU_MIN = 16
 
 
-def head_wing_mu_block(*, mu_local, nk, ns, nb_full, n_ends):
-    """Centroids per face head-wing step, from the run budget's room.
+def head_wing_mu_block(*, mu_local, nk, ns, nb_full, n_ends, room_bytes=None):
+    """Centroids per face head-wing step, capped by ``TILE_BYTES`` and tight room.
 
     One step holds ``n_ends`` gathered endpoint blocks of
-    ``16·nk·ns·block·nb_full`` bytes per rank; the widest block whose set fits
-    the fixed tile (``runtime.tiles``) wins, at least ``_HEAD_WING_MU_MIN`` (or
-    the whole tile when it is narrower) and at most the rank's whole mu tile.
+    ``16·nk·ns·block·nb_full`` bytes per rank alongside contraction temporaries
+    (``~3–4×`` the gathered endpoints).  On normal budgets (``room >= 5 GiB``),
+    this equals the fixed ``TILE_BYTES`` bound; under tight budgets (e.g.
+    ``<= 3.2 GB``), it tightens to ``min(TILE_BYTES, max(1, int(0.20 * room)))``
+    using process-agreed ``lxkit.memory.room(bucketed=False)`` so ``gw.head_dft``
+    never blows past ``memory_per_device_gb``.
     """
-    from runtime.tiles import tile_units
+    from runtime.tiles import TILE_BYTES, tile_units
+
+    n_units = int(mu_local)
     per_mu = 16.0 * int(nk) * int(ns) * int(nb_full) * int(n_ends)
-    block = tile_units(per_mu, int(mu_local), floor=_HEAD_WING_MU_MIN)
+    block = tile_units(per_mu, n_units, floor=_HEAD_WING_MU_MIN)
+    agreed_room = None
+    if room_bytes is not None:
+        val = float(room_bytes)
+        if val >= 0.0:
+            agreed_room = int(val)
+    else:
+        try:
+            from lxkit import memory as _lx_mem
+            agreed_room = max(0, int(_lx_mem.room(bucketed=False)))
+        except (KeyError, RuntimeError):
+            agreed_room = None
+    if agreed_room is not None:
+        cap = min(int(TILE_BYTES), max(1, int(0.20 * agreed_room)))
+        if cap < int(TILE_BYTES):
+            fit = int(cap // max(per_mu, 1.0))
+            block = min(block, max(min(_HEAD_WING_MU_MIN, n_units), min(n_units, fit)))
     return block
 # Width three is the incumbent Rydberg velocity.  Width eight has the same
 # energy-denominator contract: for a literal long-wave transition derivative
