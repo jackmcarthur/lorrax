@@ -481,3 +481,19 @@ def test_q_conjugate_pair_stats_infers_mesh_on_sharded_whole_zone():
         op = QirrOperator.whole_zone(device_put_process_local(arr, sh), trs_rule="conj")
         dev, scale = op.q_conjugate_pair_stats((2, 1, 1), mesh_xy=None)
         assert dev < 1e-14 and scale > 0.0
+
+
+def test_zeta_fit_band_ranges_widens_left_leg_for_w_bse():
+    """w_bse requires c x c' pairs over [b0, b4_chi), even when nval+ncond < nband."""
+    from gw.gw_config import ScreeningDiagrams
+    from gw.gw_init import zeta_fit_band_ranges
+    from gw.wavefunction_bundle import BandSlices
+
+    slices = BandSlices.from_band_edges(
+        0, 0, 4, 8, 20, b4_chi=20, b4_sigma=20, b4_logical=20)
+    assert zeta_fit_band_ranges(slices, None, screening_diagrams=ScreeningDiagrams.W_RPA) == (
+        (0, 8), (0, 20))
+    assert zeta_fit_band_ranges(slices, None, screening_diagrams=ScreeningDiagrams.W_BSE) == (
+        (0, 20), (0, 20))
+    with pytest.raises(ValueError, match="GATE w_bse_zeta_nband"):
+        zeta_fit_band_ranges(slices, 14, screening_diagrams=ScreeningDiagrams.W_BSE)
