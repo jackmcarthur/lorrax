@@ -1935,8 +1935,14 @@ def _resolve_direct_w0_spec(
     )
 
 
-def _probe_1q_d2h_overlap_allowed(*arrays, limit_bytes: int | None = None) -> bool:
-    """Allow async D2H overlap only when all concurrent 1-q tensors fit below the pinned burst cap."""
+def _probe_1q_d2h_overlap_allowed(
+    *arrays,
+    limit_bytes: int | None = None,
+    writer=None,
+) -> bool:
+    """Allow async D2H overlap when tensors fit the pinned burst cap or ``writer`` enforces bounded strips."""
+    if writer is not None and bool(getattr(writer, "supports_strip_overlap", False)):
+        return True
     cap = int(
         collectives.PINNED_BURST_FLUSH_BYTES if limit_bytes is None else limit_bytes
     )
@@ -1974,18 +1980,24 @@ def _submit_probe_1q_pole_writes(
         if ordered and anti_q is not None:
             collectives.write_q_host_slice(a_odd_host, q, anti_q, delete=True)
         return
-    # Overlap (Omega, B, valid[, anti_q]) only when their combined 1-q local shard
-    # bytes (~1.5625 * M, or ~2.5625 * M when ordered) stay strictly below
-    # PINNED_BURST_FLUSH_BYTES (512 MiB).  Above that threshold, serialize every
-    # submit with flush_prior=True and overlap=False so write_q_host_slice
-    # strip-chunks every tensor <= 512 MiB.
+    # Overlap (Omega, B, valid[, anti_q]) whenever either:
+    # (a) writer enforces bounded <= 2 * 256 MiB <= 512 MiB strip-chunked overlap
+    #     (AsyncQHostWriter.supports_strip_overlap=True), OR
+    # (b) their combined 1-q local shard bytes stay strictly below
+    #     PINNED_BURST_FLUSH_BYTES (512 MiB).
+    # Otherwise serialize every submit with flush_prior=True and overlap=False.
+    strip_overlap = bool(getattr(writer, "supports_strip_overlap", False))
     allow_overlap = _probe_1q_d2h_overlap_allowed(
         o_q, b_q, g_q, anti_q if ordered else None,
+        writer=writer,
     )
     if ordered and anti_q is not None:
         writer.submit(
             a_odd_host, q, anti_q,
-            delete=True, overlap=False, flush_prior=not allow_overlap)
+            delete=True,
+            overlap=bool(strip_overlap and allow_overlap),
+            flush_prior=not allow_overlap,
+        )
     if allow_overlap:
         writer.submit(
             Omega_host, q, o_q,
@@ -2738,7 +2750,10 @@ def compute_screening_host_staged(
     from symmetry_maps import QirrOperator, q_negation_index
     from .minimax_screening import (
         GN_PPM_EXTREME_TAIL_DIVISOR,
+        _accumulate_hist16_int64,
+        _extract_local_hist16_host,
         _gn_ppm_fit_1q_from_w,
+        _scale_hist16_int64,
         build_imag_probe_response_rule,
         build_real_quadrature,
         finalize_host_staged_gn_ppm_fit,
@@ -3086,6 +3101,13 @@ def compute_screening_host_staged(
                     tag=("hl_ppm" if is_hl else "gn_ppm"),
                     expected_bytes=_elems_pole * _bpe_pole,
                 )
+                _pole_host_avail = None
+                if _force_posix_io is not False:
+                    try:
+                        from common.gpu_utils import host_bytes_per_process
+                        _pole_host_avail = float(host_bytes_per_process(0.9))
+                    except Exception:
+                        _pole_host_avail = None
                 disk_pole_store = DiskPoleStore(
                     _pole_path,
                     n_p=1,
@@ -3096,11 +3118,14 @@ def compute_screening_host_staged(
                     ordered=bool(ordered),
                     has_valid=True,
                     owned=True,
+                    use_posix=(None if _force_posix_io is None else bool(_force_posix_io)),
+                    host_avail_bytes=_pole_host_avail,
                 )
                 disk_pole_store.open_write()
+                _pole_io_tag = "async POSIX pwrite" if disk_pole_store.posix_write_active else "SlabIO"
                 log.info(
                     f"  [screening disk_backed_poles] streaming {model_label} poles directly to "
-                    f"{os.path.basename(_pole_path)} (0 B pole Host RAM; "
+                    f"{os.path.basename(_pole_path)} via {_pole_io_tag} (0 B pole Host RAM; "
                     f"{disk_pole_store.expected_bytes / 1e9:.2f} GB global)"
                 )
             else:
@@ -3207,6 +3232,9 @@ def compute_screening_host_staged(
             fit_scalars_dev: list = []
             anti_stats_dev: list = []
             herm_probe0_dev: list = [None]
+            want_hist16_gpu = (not is_hl) if _coarsen_extreme_tails is None else bool(_coarsen_extreme_tails)
+            hist16_acc_box: list = [None]
+            hist16_loc_host: np.ndarray | None = None
             do_sanity_probe = sanity.sanity_enabled()
             disk_w0_io_box: list = [None]
             disk_v_io_box: list = [None]
@@ -3352,11 +3380,29 @@ def compute_screening_host_staged(
                                     V_op_host, q, on_wedge=False, mesh_xy=mesh_xy)
                             )
                         with timing.section("gn_ppm.fit.1q_kernel"):
-                            (o_q, b_q, g_q, anti_q, ng_q, nm_q,
-                             omin_q, omax_q, rmin_q) = _gn_ppm_fit_1q_from_w(
-                                W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
-                                n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
-                            )
+                            if want_hist16_gpu:
+                                (o_q, b_q, g_q, anti_q, ng_q, nm_q,
+                                 omin_q, omax_q, rmin_q, hist16_q) = _gn_ppm_fit_1q_from_w(
+                                    W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
+                                    n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
+                                    return_hist16=True,
+                                )
+                                try:
+                                    if hist16_acc_box[0] is None:
+                                        hist16_acc_box[0] = _scale_hist16_int64(hist16_q, stars_dev_list[q])
+                                    else:
+                                        hist16_acc_box[0] = _accumulate_hist16_int64(
+                                            hist16_acc_box[0], hist16_q, stars_dev_list[q],
+                                        )
+                                finally:
+                                    if isinstance(hist16_q, jax.Array) and not hist16_q.is_deleted():
+                                        hist16_q.delete()
+                            else:
+                                (o_q, b_q, g_q, anti_q, ng_q, nm_q,
+                                 omin_q, omax_q, rmin_q) = _gn_ppm_fit_1q_from_w(
+                                    W0_q, W_probe_q, V_c, z_j, fb_j, mu_mask_dev, stars_dev_list[q],
+                                    n_log=int(meta.n_rmu), ordered=ordered, xy_mesh=mesh_xy,
+                                )
                         if isinstance(W0_q, jax.Array) and not W0_q.is_deleted():
                             W0_q.delete()
                         W0_q = None
@@ -3565,6 +3611,13 @@ def compute_screening_host_staged(
                     disk_w0_pf_box[0] = None
                 if disk_pole_store is not None:
                     disk_pole_store.finish_writes()
+                if hist16_acc_box[0] is not None:
+                    try:
+                        hist16_loc_host = _extract_local_hist16_host(hist16_acc_box[0])
+                    finally:
+                        if isinstance(hist16_acc_box[0], jax.Array) and not hist16_acc_box[0].is_deleted():
+                            hist16_acc_box[0].delete()
+                        hist16_acc_box[0] = None
 
                 # ONE batched host sync for ALL deferred probe-loop scalars.
                 _cov_p_idxs = [i for i, (d, _) in enumerate(cov_probe_deferred) if d is not None]
@@ -3614,6 +3667,10 @@ def compute_screening_host_staged(
                         sanity.report_parent_covariance(
                             f"W[{_w}] IBZ parents", cov_p, removed=rem_p)
             except BaseException:
+                if hist16_acc_box[0] is not None:
+                    if isinstance(hist16_acc_box[0], jax.Array) and not hist16_acc_box[0].is_deleted():
+                        hist16_acc_box[0].delete()
+                    hist16_acc_box[0] = None
                 if chi_probe_in is not None:
                     collectives.release_host_spill(chi_probe_in)
                 for _sp in (Omega_host, B_host, valid_host, a_odd_host):
@@ -3688,6 +3745,7 @@ def compute_screening_host_staged(
                     q_partner=q_partner,
                     q_partner_table=q_partner_table,
                     xy_mesh=mesh_xy,
+                    hist16_loc=hist16_loc_host,
                 )
             except BaseException:
                 disk_pole_store.release(unlink=True)
@@ -3710,6 +3768,7 @@ def compute_screening_host_staged(
                     q_partner=q_partner,
                     q_partner_table=q_partner_table,
                     xy_mesh=mesh_xy,
+                    hist16_loc=hist16_loc_host,
                 )
             except BaseException:
                 for _sp in (Omega_host, B_host, valid_host, a_odd_host):
