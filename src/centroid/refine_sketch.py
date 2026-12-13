@@ -500,13 +500,18 @@ def _mix_programs(mesh, k_chunk: int, n_rows: int, n_s: int, n_g: int):
     return _PROGRAMS[key]
 
 
-def _mix_sharded_g_programs(mesh, k_chunk: int, n_rows_pad: int, n_s: int, n_g: int, r_blk: int):
+def _mix_sharded_g_programs(mesh, k_chunk: int, n_rows_pad: int, n_s: int, n_g: int, r_blk: int,
+                            r_step: int | None = None):
     """G-sharded ``ChunkMixer`` programs: ``acc`` stays sharded along G ``P(None, None, None, axes)`` during
     accumulation so each band chunk runs ONE ``lax.all_to_all`` (``band -> G``) followed by purely local GEMMs
     on active dense row tiles and local sparse scatters for 1-hot exact rows (zero per-chunk ``psum_scatter``
-    and zero floating-point reduction across ranks!).  At :meth:`ChunkMixer.end`, ONE ``lax.all_to_all``
-    (``G -> row``) delivers row-sharded slabs ``P(None, axes, None, None)`` for D2H staging."""
-    key = ("mix_sharded_g", mesh, int(k_chunk), int(n_rows_pad), int(n_s), int(n_g), int(r_blk))
+    and zero floating-point reduction across ranks!).  At :meth:`ChunkMixer.end`, slabbed ``g_to_row_slab``
+    runs bounded ``<= 256 MiB/dev`` ``lax.all_to_all`` (``G -> row``) slabs directly into host staging, keeping
+    peak HBM at ``~1x acc + <= 512 MiB`` instead of ``3x acc``."""
+    n_dev = int(mesh.devices.size)
+    rows_per_dev = int(n_rows_pad) // n_dev
+    rs = rows_per_dev if r_step is None else max(1, min(rows_per_dev, int(r_step)))
+    key = ("mix_sharded_g", mesh, int(k_chunk), int(n_rows_pad), int(n_s), int(n_g), int(r_blk), rs)
     if key in _PROGRAMS:
         return _PROGRAMS[key]
     import jax
@@ -515,7 +520,6 @@ def _mix_sharded_g_programs(mesh, k_chunk: int, n_rows_pad: int, n_s: int, n_g: 
     from jax.sharding import NamedSharding, PartitionSpec
 
     axes = tuple(mesh.axis_names)
-    n_dev = int(mesh.devices.size)
     ng_pad = -(-int(n_g) // n_dev) * n_dev
     ng_loc = ng_pad // n_dev
     g_spec = PartitionSpec(None, None, None, axes)
@@ -540,8 +544,11 @@ def _mix_sharded_g_programs(mesh, k_chunk: int, n_rows_pad: int, n_s: int, n_g: 
         x_masked = jnp.where(dst_mask[None, :, None, None], x_g_loc, jnp.zeros_like(x_g_loc))
         return acc_loc.at[:, dst_idx].add(x_masked)
 
-    def _g_to_row_local(acc_loc):
-        r_pad = lax.all_to_all(acc_loc, axes, split_axis=1, concat_axis=3, tiled=True) if n_dev > 1 else acc_loc
+    def _g_to_row_slab_local(acc_loc, r0):
+        kc = acc_loc.shape[0]
+        acc_5d = acc_loc.reshape(kc, n_dev, rows_per_dev, ns_i, ng_loc)
+        sl = lax.dynamic_slice_in_dim(acc_5d, r0, rs, axis=2).reshape(kc, n_dev * rs, ns_i, ng_loc)
+        r_pad = lax.all_to_all(sl, axes, split_axis=1, concat_axis=3, tiled=True) if n_dev > 1 else sl
         return r_pad[:, :, :, :ng_i]
 
     zeros = jax.jit(
@@ -560,9 +567,9 @@ def _mix_sharded_g_programs(mesh, k_chunk: int, n_rows_pad: int, n_s: int, n_g: 
                   out_specs=g_spec, check_vma=False),
         donate_argnums=(0,),
     )
-    g_to_row = jax.jit(shard_map(
-        _g_to_row_local, mesh=mesh, in_specs=(g_spec,), out_specs=row_spec, check_vma=False))
-    _PROGRAMS[key] = (zeros, band_to_g, add_dense, add_exact, g_to_row)
+    g_to_row_slab = jax.jit(shard_map(
+        _g_to_row_slab_local, mesh=mesh, in_specs=(g_spec, rep_spec), out_specs=row_spec, check_vma=False))
+    _PROGRAMS[key] = (zeros, band_to_g, add_dense, add_exact, g_to_row_slab)
     return _PROGRAMS[key]
 
 
@@ -598,21 +605,6 @@ def _grid_slot_update_program(dev):
             return lax.dynamic_update_slice(dst, src[None], (si, 0, 0, 0, ci))
 
         _PROGRAMS[key] = jax.jit(_refine_update_grid_slot, donate_argnums=(0,))
-    return _PROGRAMS[key]
-
-
-def _row_slab_slice_program(dev, slice_rows: int):
-    """Fixed-shape ``lax.dynamic_slice`` along axis 1 for D2H staging of sharded carried rows (1 compile)."""
-    sr = int(slice_rows)
-    key = ("row_slab_slice", id(dev), sr)
-    if key not in _PROGRAMS:
-        import jax
-        from jax import lax
-
-        def _refine_slice_row_slab(src, r0):
-            return lax.dynamic_slice(src, (0, r0, 0, 0), (src.shape[0], sr, src.shape[2], src.shape[3]))
-
-        _PROGRAMS[key] = jax.jit(_refine_slice_row_slab)
     return _PROGRAMS[key]
 
 
@@ -1363,15 +1355,17 @@ class ChunkMixer:
             ng_loc = ng_pad // self.n_dev
             acc_bytes = len(slots) * self.n_rows_pad * self.n_s * ng_loc * 16
             tile_bytes = len(slots) * self._r_blk * self.n_s * ng_loc * 16
-            on_device = 2 * acc_bytes + tile_bytes
+            r_slice = max(1, int(_HOST_STAGE_BYTES // max(1, len(slots) * self.n_s * self.n_g * 16)))
+            r_step = min(self.rows_per_dev, r_slice)
+            on_device = acc_bytes + max(tile_bytes, 2 * min(acc_bytes, _HOST_STAGE_BYTES))
             if self.device_bytes is not None and on_device > float(self.device_bytes):
                 return self._decline(f"a k chunk of {len(slots)} k needs {on_device / 2.0 ** 30:.1f} GiB per device "
                                      f"for the kept bands, above the {float(self.device_bytes) / 2.0 ** 30:.1f} allowed")
-            zeros, band_to_g, add_dense, add_exact, g_to_row = _mix_sharded_g_programs(
-                self.mesh, len(slots), self.n_rows_pad, self.n_s, self.n_g, self._r_blk)
+            zeros, band_to_g, add_dense, add_exact, g_to_row_slab = _mix_sharded_g_programs(
+                self.mesh, len(slots), self.n_rows_pad, self.n_s, self.n_g, self._r_blk, r_step)
             self._open = dict(slots=slots, acc=zeros(), band_to_g=band_to_g,
-                              add_dense=add_dense, add_exact=add_exact, g_to_row=g_to_row,
-                              total=None, seen=np.zeros(self.n_band, dtype=bool))
+                              add_dense=add_dense, add_exact=add_exact, g_to_row_slab=g_to_row_slab,
+                              r_step=r_step, total=None, seen=np.zeros(self.n_band, dtype=bool))
         else:
             on_device = 3 * len(slots) * self.n_rows * self.n_s * self.n_g * 16
             if self.device_bytes is not None and on_device > float(self.device_bytes):
@@ -1488,35 +1482,36 @@ class ChunkMixer:
                     loc_arr, n_rows=self.n_rows, rows_per_dev=self.rows_per_dev,
                     mesh=self.mesh, local_ords=self._local_ords)
             import jax
-            row_acc = cur["g_to_row"](cur["acc"])
-            cur["acc"].delete()
-            shards = row_acc.addressable_shards
-            # Stream per-device local shard D2H in <= 256 MiB fixed-shape row slices (1 compile, PJRT safe)
+            from jax.sharding import NamedSharding, PartitionSpec
+            from common.collectives import device_put_process_local
+
+            # Slabbed G->row all_to_all + D2H in <= 256 MiB/dev fixed-shape row slabs (1x acc + <= 512 MiB peak HBM!)
             ord_to_di = {oi: di for di, oi in enumerate(self._local_ords)}
-            r_slice = max(1, int(_HOST_STAGE_BYTES // max(1, len(cur["slots"]) * self.n_s * self.n_g * 16)))
-            for sh in shards:
-                r_start = 0 if sh.index[1].start is None else int(sh.index[1].start)
-                oi = r_start // self.rows_per_dev
-                di = ord_to_di[oi]
-                dst_off = di * self.rows_per_dev
-                if r_slice >= self.rows_per_dev:
-                    jax.block_until_ready(sh.data)
-                    self.out.local_data[cur["slots"], dst_off:dst_off + self.rows_per_dev] = np.asarray(sh.data)
-                else:
-                    with jax.default_device(sh.device):
-                        slicer = _row_slab_slice_program(sh.device, r_slice)
-                        for r0 in range(0, self.rows_per_dev, r_slice):
-                            r1 = min(self.rows_per_dev, r0 + r_slice)
-                            start = min(r0, self.rows_per_dev - r_slice)
-                            off = r0 - start
-                            sl_d = slicer(sh.data, int(start))
-                            jax.block_until_ready(sl_d)
-                            host_sl = np.asarray(sl_d)
-                            sl_d.delete()
+            r_step = int(cur["r_step"])
+            rep = NamedSharding(self.mesh, PartitionSpec())
+            try:
+                for r0 in range(0, self.rows_per_dev, r_step):
+                    r1 = min(self.rows_per_dev, r0 + r_step)
+                    start = min(r0, self.rows_per_dev - r_step)
+                    off = r0 - start
+                    start_d = device_put_process_local(np.int32(start), rep)
+                    sl_arr = cur["g_to_row_slab"](cur["acc"], start_d)
+                    start_d.delete()
+                    try:
+                        for sh in sl_arr.addressable_shards:
+                            s_start = 0 if sh.index[1].start is None else int(sh.index[1].start)
+                            oi = s_start // r_step
+                            di = ord_to_di[oi]
+                            dst_off = di * self.rows_per_dev
+                            jax.block_until_ready(sh.data)
+                            host_sl = np.asarray(sh.data)
                             self.out.local_data[
                                 cur["slots"], dst_off + r0:dst_off + r1
                             ] = host_sl[:, off:off + (r1 - r0)]
-            row_acc.delete()
+                    finally:
+                        sl_arr.delete()
+            finally:
+                cur["acc"].delete()
         else:
             res = cur["total"](cur["acc"])
             if self.out is None:

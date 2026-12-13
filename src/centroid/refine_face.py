@@ -1052,6 +1052,24 @@ def _stream_slot_slice_program(mesh, slots_per_dev: int):
     return _PROGRAMS[key]
 
 
+def _expand_slot0_mesh(mesh):
+    """Donate ``(n_dev, N1, N2, N3, ch_loc)`` at ``P(axes)`` -> ``(1, n_dev, N1, N2, N3, ch_loc)`` (1x HBM)."""
+    key = ("expand_slot0_mesh", mesh)
+    if key not in _PROGRAMS:
+        axes = tuple(mesh.axis_names)
+        sh_out = NamedSharding(mesh, P(None, axes, None, None, None, None))
+        _PROGRAMS[key] = jax.jit(lambda x: x[None], out_shardings=sh_out, donate_argnums=(0,))
+    return _PROGRAMS[key]
+
+
+def _expand_slot0_dev(dev):
+    """Donate per-device ``(1, N1, N2, N3, ch_loc)`` -> ``(1, 1, N1, N2, N3, ch_loc)`` (1x HBM)."""
+    key = ("expand_slot0_dev", id(dev))
+    if key not in _PROGRAMS:
+        _PROGRAMS[key] = jax.jit(lambda x: x[None], donate_argnums=(0,))
+    return _PROGRAMS[key]
+
+
 def _grids_kb_streamed_spill(read_psi_G, miller, live, kpts, shape, k_indices, g_bounds, mesh, w: int, sigma: float,
                              card: float | None = None):
     """Build 1-slot host-spilled ``u_grid`` (``QHostSpill``) keeping peak GPU HBM to ``1`` slot even during setup."""
@@ -1081,6 +1099,7 @@ def _grids_kb_streamed_spill(read_psi_G, miller, live, kpts, shape, k_indices, g
         layout = "by_k"
         slot_kpts_list = []
         u_cur = None
+        expand0 = _expand_slot0_mesh(mesh)
         for k_pos in range(nk_stored):
             k_real = int(k_indices[k_pos])
             u_k = carried.build_kb_grids(
@@ -1090,12 +1109,8 @@ def _grids_kb_streamed_spill(read_psi_G, miller, live, kpts, shape, k_indices, g
                 n_blk=n_blk, ch_loc=ch_loc, n_slots=n_dev, grid=grid,
                 grid_build_bytes=_GRID_BUILD_BYTES,
             )
-            # Wrap (n_dev, N1, N2, N3, ch_loc) at P(axes) as (1, n_dev, N1, N2, N3, ch_loc) at P(None, axes, ...)
-            u_k6 = jax.make_array_from_single_device_arrays(
-                (1, n_dev) + grid + (ch_loc,), sh_slot,
-                [sh.data[None] for sh in u_k.addressable_shards],
-            )
-            u_k.delete()
+            # Donate u_k in-place (n_dev, ...) -> (1, n_dev, ...) keeping strictly 1x slot_bytes HBM
+            u_k6 = expand0(u_k)
             keep_cur = (k_pos == 0)
             write_q_host_slice(u_spill, k_pos, u_k6, delete=not keep_cur)
             if keep_cur:
@@ -1105,32 +1120,93 @@ def _grids_kb_streamed_spill(read_psi_G, miller, live, kpts, shape, k_indices, g
         return u_spill, slot_kpts_list, slots_per_dev, layout, (0, u_cur)
 
     if carrier is not None:
-        # General n_blk != n_dev with carrier: build full grid then spill 1 slot at a time and delete
-        u_full = _grids_kb_sharded(read_psi_G, miller, live, kpts, shape, k_indices, g_bounds, mesh, w, sigma, card)
+        # General n_blk != n_dev (gcd(nk_stored, P) > 1) with ShardedCarriedBands:
+        # build strictly 1 local slot si at a time via lockstep gather_rows_lockstep (1x slot HBM even during setup!)
+        carried, row_off, _, slot_of_k, is_conj_of_k, k_par_of_k = carrier
         layout = "contiguous"
+        beta = _en.default_beta(w, sigma)
+        n_g = int(miller.shape[1])
+        per_ch = int(np.prod(grid)) * 16
+        raw_ch_step = ch_loc if ch_loc * per_ch <= _GRID_BUILD_BYTES else max(1, int(_GRID_BUILD_BYTES // per_ch))
+        ch_step = raw_ch_step
+        if ch_step < ch_loc:
+            cdiv = max(d for d in range(1, ch_step + 1) if ch_loc % d == 0)
+            if cdiv > 1 and cdiv >= max(1, ch_step // 2):
+                ch_step = cdiv
+        by_slot = NamedSharding(mesh, P(axes))
+        dev_s0 = []
+        for dev, idx in by_slot.addressable_devices_indices_map((n_slots,) + grid + (ch_loc,)).items():
+            s0 = 0 if idx[0].start is None else int(idx[0].start)
+            dev_s0.append((dev, s0))
         slot_kpts_h = np.ascontiguousarray(kpts[k_indices][np.repeat(np.arange(nk_stored), n_blk)])
+        b_step = max(1, min(nb, int(_HOST_STAGE_BYTES // max(1, ns * n_g * 16))))
         slot_kpts_list = []
         u_cur = None
-        slicer = _stream_slot_slice_program(mesh, slots_per_dev)
-        rep = NamedSharding(mesh, P())
-        try:
-            for si in range(slots_per_dev):
-                si_d = device_put_process_local(np.int32(si), rep)
-                sl_d = slicer(u_full, si_d)
-                si_d.delete()
-                u_s6 = jax.make_array_from_single_device_arrays(
-                    (1, n_dev) + grid + (ch_loc,), sh_slot,
-                    [sh.data[None] for sh in sl_d.addressable_shards],
-                )
-                sl_d.delete()
-                keep_cur = (si == 0)
-                write_q_host_slice(u_spill, si, u_s6, delete=not keep_cur)
-                if keep_cur:
-                    u_cur = u_s6
-                kv_si = np.ascontiguousarray([slot_kpts_h[d * slots_per_dev + si] for d in range(n_dev)])
-                slot_kpts_list.append(device_put_process_local(kv_si, sh_kv))
-        finally:
-            _safe_delete_arr(u_full)
+        for si in range(slots_per_dev):
+            local_plan = []
+            raw_by_dev: dict = {}
+            for dev, s0 in dev_s0:
+                k_pos_d, blk_d = divmod(s0 + si, n_blk)
+                c0_d = blk_d * ch_loc
+                c1_d = min(n_ch, c0_d + ch_loc)
+                local_plan.append((dev, k_pos_d, c0_d, c1_d))
+                raw_by_dev[dev] = np.zeros((ch_loc, n_g), dtype=np.complex128)
+
+            # Lockstep gather across ALL ranks for every k_pos needed by ANY device at local slot si
+            needed_kpos = sorted({(d * slots_per_dev + si) // n_blk for d in range(n_dev)})
+            for k_pos in needed_kpos:
+                blks_k = [((d * slots_per_dev + si) % n_blk) for d in range(n_dev)
+                          if (d * slots_per_dev + si) // n_blk == k_pos]
+                b_lo_k = (min(blks_k) * ch_loc) // ns
+                b_hi_k = min(nb, -(-min(n_ch, (max(blks_k) + 1) * ch_loc) // ns))
+                k_real = int(k_indices[k_pos])
+                sl_k = int(slot_of_k[k_real])
+                is_c = bool(is_conj_of_k[k_real])
+                k_par = int(k_par_of_k[k_real])
+                devs_here = [(dev, c0_d, c1_d) for dev, kp_d, c0_d, c1_d in local_plan if kp_d == k_pos and c0_d < c1_d]
+                for b0 in range(b_lo_k, b_hi_k, b_step):
+                    b1 = min(b_hi_k, b0 + b_step)
+                    chunk = carried.gather_rows_lockstep(sl_k, row_off + b0, row_off + b1)
+                    if devs_here:
+                        if is_c:
+                            from .refine_sketch import apply_trs_G
+                            chunk = apply_trs_G(
+                                chunk, miller[k_par], live[k_par], kpts[k_par],
+                                miller[k_real], live[k_real], kpts[k_real],
+                            )
+                        chunk_ch = np.where(live[k_real][None, None, :], chunk, 0.0).reshape((b1 - b0) * ns, n_g)
+                        gc0, gc1 = b0 * ns, b1 * ns
+                        for dev, c0_d, c1_d in devs_here:
+                            ov0, ov1 = max(c0_d, gc0), min(c1_d, gc1)
+                            if ov0 < ov1:
+                                raw_by_dev[dev][ov0 - c0_d:ov1 - c0_d] = chunk_ch[ov0 - gc0:ov1 - gc0]
+                    del chunk
+
+            shards_si = []
+            for dev, k_pos_d, _, _ in local_plan:
+                k_real = int(k_indices[k_pos_d])
+                g_k = np.where(live[k_real][:, None], miller[k_real], 0).astype(np.int32)
+                raw = raw_by_dev.pop(dev)
+                upd = _grid_slot_update_dev(dev)
+                exp_dev = _expand_slot0_dev(dev)
+                with jax.default_device(dev):
+                    piece = jnp.zeros((1,) + grid + (ch_loc,), dtype=jnp.complex128)
+                    for cs0 in range(0, ch_loc, ch_step):
+                        cs1 = min(ch_loc, cs0 + ch_step)
+                        part = _en.prepare_sparse(np.ascontiguousarray(raw[cs0:cs1]), g_k, g_bounds,
+                                                  w=w, sigma=sigma, beta=beta)
+                        piece = upd(piece, part, 0, cs0)
+                        jax.block_until_ready(piece)
+                        part.delete()
+                    shards_si.append(exp_dev(piece))
+            u_s6 = jax.make_array_from_single_device_arrays((1, n_dev) + grid + (ch_loc,), sh_slot, shards_si)
+            del shards_si
+            keep_cur = (si == 0)
+            write_q_host_slice(u_spill, si, u_s6, delete=not keep_cur)
+            if keep_cur:
+                u_cur = u_s6
+            kv_si = np.ascontiguousarray([slot_kpts_h[d * slots_per_dev + si] for d in range(n_dev)])
+            slot_kpts_list.append(device_put_process_local(kv_si, sh_kv))
         return u_spill, slot_kpts_list, slots_per_dev, layout, (0, u_cur)
 
     # Non-carrier reader: build strictly 1 local slot si at a time (1x slot HBM even during setup!)
@@ -1177,6 +1253,7 @@ def _grids_kb_streamed_spill(read_psi_G, miller, live, kpts, shape, k_indices, g
                         k_cache[k_real] = np.where(live[k_real][None, None, :], arr, 0.0).reshape(n_ch, n_g)
                     raw[:c1 - c0] = k_cache[k_real][c0:c1]
             upd = _grid_slot_update_dev(dev)
+            exp_dev = _expand_slot0_dev(dev)
             with jax.default_device(dev):
                 piece = jnp.zeros((1,) + grid + (ch_loc,), dtype=jnp.complex128)
                 for cs0 in range(0, ch_loc, ch_step):
@@ -1186,7 +1263,7 @@ def _grids_kb_streamed_spill(read_psi_G, miller, live, kpts, shape, k_indices, g
                     piece = upd(piece, part, 0, cs0)
                     jax.block_until_ready(piece)
                     part.delete()
-                shards_si.append(piece[None])
+                shards_si.append(exp_dev(piece))
         u_s6 = jax.make_array_from_single_device_arrays((1, n_dev) + grid + (ch_loc,), sh_slot, shards_si)
         del shards_si
         keep_cur = (si == 0)
@@ -2778,7 +2855,6 @@ def _col_inner_programs(mesh):
             dot_re=jax.jit(shard_map(col_dot_re, mesh=mesh, in_specs=(v_sp, v_sp), out_specs=P(), check_vma=False)),
             axpy=jax.jit(shard_map(axpy, mesh=mesh, in_specs=(v_sp, v_sp, P()), out_specs=v_sp, check_vma=False)),
             xpay=jax.jit(shard_map(xpay, mesh=mesh, in_specs=(v_sp, v_sp, P()), out_specs=v_sp, check_vma=False)),
-            add=jax.jit(shard_map(lambda a, b: a + b, mesh=mesh, in_specs=(v_sp, v_sp), out_specs=v_sp, check_vma=False)),
             sub=jax.jit(shard_map(lambda a, b: a - b, mesh=mesh, in_specs=(v_sp, v_sp), out_specs=v_sp, check_vma=False)),
             copy=jax.jit(shard_map(jnp.copy, mesh=mesh, in_specs=v_sp, out_specs=v_sp, check_vma=False)),
         )
@@ -2921,15 +2997,15 @@ def _pcg_disp_gate(ridge_rel: float, g_max: float, n_moved: int) -> float:
 
 
 def _ir_refine_solve(matvec_fn, precond_fn, b_loc, mesh, *,
-                     rtol: float = 1e-10, xtol: float = 1e-6,
+                     rtol: float = 1e-12, xtol: float = 1e-6,
                      rtol_floor: float = _PCG_RTOL_FLOOR, max_steps: int = 6):
     """FP64 PCG/IR polish preconditioned by FP32-stored (GPU-upcast) ``L_q`` at ``disp == 0``.
 
     Starts from ``x0 = M^-1 b`` (zero extra steps when ``L_host`` is FP64) and runs up to ``max_steps``
     FP64 preconditioned CG iterations.  Since ``kappa(L_32^-1 S L_32^-H) <= 1.014`` even at ``kappa = 1e11``,
-    FP64 PCG is unconditionally convergent and reaches the FP64 LAPACK accuracy floor in 2-3 steps (with
-    ``rtol=1e-10, xtol=1e-6`` accommodating the irreducible ``kappa * u_64`` floor in ``||M^-1 r||/||x||`` at
-    ``kappa = 1e10..1e11`` while keeping ``rel <= 1e-10``).  Returns ``(x_loc, converged, steps, rel)``.
+    FP64 PCG is unconditionally convergent: drives recursive residual to ``rtol = 1e-12`` (reaching ``< 1e-12``
+    on well-conditioned systems and the irreducible ``~ ||S|| ||x|| u_64 / ||b||`` LAPACK FP64 floor
+    ``<= 1e-10`` on ``kappa = 1e10..1e11`` ISDF RHS without false restarts).  Returns ``(x_loc, ok, steps, rel)``.
     """
     x0 = precond_fn(b_loc)
     x_sol = None
@@ -2937,6 +3013,7 @@ def _ir_refine_solve(matvec_fn, precond_fn, b_loc, mesh, *,
         x_sol, ok, steps, rel = _batched_pcg_solve(
             matvec_fn, precond_fn, b_loc, x0, mesh,
             rtol=rtol, xtol=xtol, rtol_floor=rtol_floor, max_iters=int(max_steps),
+            floor_rtol=max(float(rtol), 1e-10),
         )
         return x_sol, ok, steps, rel
     finally:
@@ -2947,7 +3024,8 @@ def _ir_refine_solve(matvec_fn, precond_fn, b_loc, mesh, *,
 def _batched_pcg_solve(matvec_fn, precond_fn, b_loc, x0_loc, mesh, *,
                        rtol: float = _PCG_RTOL, xtol: float = _PCG_XTOL,
                        rtol_floor: float = _PCG_RTOL_FLOOR,
-                       max_iters: int = _PCG_MAX_ITERS):
+                       max_iters: int = _PCG_MAX_ITERS,
+                       floor_rtol: float = 0.0):
     """Matrix-free batched independent-column Preconditioned CG for ``(G_q + lam_q I) X = B``.
 
     Each probe column ``p`` maintains its own scalar ``(alpha_p, beta_p)`` with dimensionally
@@ -3025,7 +3103,7 @@ def _batched_pcg_solve(matvec_fn, precond_fn, b_loc, x0_loc, mesh, *,
                 r_true.delete()
                 return _finish(x, True, it_done - 1, rel_t, r, z, p)
             z_t = precond_fn(r_true)
-            if rel_t <= rtol and _xrel(z_t, x) <= xtol:
+            if rel_t <= max(rtol, floor_rtol) and _xrel(z_t, x) <= xtol:
                 z_t.delete()
                 r_true.delete()
                 return _finish(x, True, it_done - 1, rel_t, r, z, p)
@@ -3081,7 +3159,7 @@ def _batched_pcg_solve(matvec_fn, precond_fn, b_loc, x0_loc, mesh, *,
                 r_true.delete()
                 return _finish(x, True, it_done, rel_t, r, z, p)
             z_t = precond_fn(r_true)
-            if rel_t <= rtol and _xrel(z_t, x) <= xtol:
+            if rel_t <= max(rtol, floor_rtol) and _xrel(z_t, x) <= xtol:
                 if z_new is not None:
                     z_new.delete()
                 z_t.delete()
@@ -4141,7 +4219,6 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
             real_trim_solves=0, allq_gram_passes=0, max_rel_res=0.0,
         )
         _STATE["pcg_cache"] = pcg
-    max_cached_q = int(pcg["max_cached_q"])
     u_host = np.asarray(u.addressable_data(0), dtype=np.float64)
     coup_id = id(problem.couplings)
     coup_refs = pcg["coup_refs"]
@@ -4168,10 +4245,30 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
     def _is_finite_v(v_arr) -> bool:
         return bool(fin_ops["v"](v_arr).addressable_data(0))
 
+    def _live_L_host_bytes() -> float:
+        total = 0.0
+        for ent in pcg["L_host"].values():
+            sp_e = ent[0] if isinstance(ent, tuple) and ent else ent
+            if isinstance(sp_e, QHostSpill) and sp_e.q_shards and sp_e.q_shards[0]:
+                total += sum(float(v.nbytes) for v in sp_e.q_shards[0].values())
+            elif isinstance(sp_e, dict):
+                total += sum(float(v.nbytes) for v in sp_e.values())
+        return total
+
+    n_local_dev = max(1, len(mesh.local_devices))
+
+    def _q_L_host_bytes(q: int) -> float:
+        elem_b = (4.0 if FACE_L_HOST_FP32 else 8.0) if q_is_real[q] else (8.0 if FACE_L_HOST_FP32 else 16.0)
+        return elem_b * float(n_pad) * float(n_pad) * float(n_local_dev) / float(n_dev)
+
     def _cache_L_host(q: int, L_handle) -> None:
-        if not (pcg_on and max_cached_q > 0 and (q in pcg["L_host"] or len(pcg["L_host"]) < max_cached_q)):
+        if not pcg_on:
             return
         _release_L_host_entry(pcg["L_host"].pop(q, None))
+        pcg["u_ref"].pop(q, None)
+        host_cap = _PCG_HOST_FRACTION * float(pcg.get("host_ram_per_rank", 0.0))
+        if host_cap <= 0.0 or (_live_L_host_bytes() + _q_L_host_bytes(q)) > host_cap:
+            return
         if FACE_L_HOST_FP32:
             h_dt = np.float32 if q_is_real[q] else np.complex64
         else:
@@ -4556,25 +4653,23 @@ def _evaluate_on_mesh_cholesky(problem: RefineProblem, t: dict, x_loc, src: dict
                 and (len(refresh_qs) >= 2 or nk_trs_eff < nk)
             )
             if can_allq:
-                # Reclaim stale host L_q slots for refresh_qs before allocating QHostSpill Gram tiles
+                # Reclaim stale host L_q slots for refresh_qs before allocating QHostSpill Gram tiles.
+                # Note: host_ram (MemAvailable) was measured AFTER _orbital_source() allocated u_grid_spill,
+                # so do NOT double-subtract u_grid_host_bytes; recompute g_width per group as live_l_bytes grows!
                 for q in refresh_qs:
                     _release_L_host_entry(pcg["L_host"].pop(q, None))
                     pcg["u_ref"].pop(q, None)
                 host_ram = float(pcg.get("host_ram_per_rank", 0.0))
-                live_l_bytes = 0.0
-                for ent in pcg["L_host"].values():
-                    sp_e = ent[0] if isinstance(ent, tuple) and ent else ent
-                    if isinstance(sp_e, QHostSpill) and sp_e.q_shards and sp_e.q_shards[0]:
-                        live_l_bytes += sum(float(v.nbytes) for v in sp_e.q_shards[0].values())
-                u_spill_bytes = float(src.get("u_grid_host_bytes", 0.0))
-                gram_room = max(0.0, _GRAM_HOST_FRACTION * host_ram - live_l_bytes - u_spill_bytes)
-                g_tile_bytes = 16.0 * n_pad * n_pad / n_dev
-                max_spill_q = int(gram_room // max(1.0, g_tile_bytes))
-                g_width = max(1, min(len(refresh_qs), 1 + max_spill_q))
-
+                g_tile_bytes = 16.0 * float(n_pad) * float(n_pad) / float(n_dev)
                 trace_prog = _trace_g_sharded_batch_program(mesh, left, right, n_log, ridge)
-                for g0 in range(0, len(refresh_qs), g_width):
-                    grp = refresh_qs[g0:g0 + g_width]
+                idx = 0
+                while idx < len(refresh_qs):
+                    live_l_bytes = _live_L_host_bytes()
+                    gram_room = max(0.0, _GRAM_HOST_FRACTION * host_ram - live_l_bytes)
+                    max_spill_q = int(gram_room // max(1.0, g_tile_bytes))
+                    g_width = max(1, min(len(refresh_qs) - idx, 1 + max_spill_q))
+                    grp = refresh_qs[idx:idx + g_width]
+                    idx += g_width
                     kq_grp_h = np.ascontiguousarray(t["kq_h"][grp], dtype=np.int32)
                     kq_grp_d = device_put_process_local(kq_grp_h, rep)
                     try:

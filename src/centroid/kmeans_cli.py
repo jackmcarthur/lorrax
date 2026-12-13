@@ -903,7 +903,11 @@ def select_points(args, wfn_path, *, keep_weight=None, stages=None, report=None)
         args.refine = "coulomb" if ok else "none"
     args.refine_mode, args.refine_reason = mode, reason
     refine = args.refine == "coulomb"
-    oversample_explicit = (report is not None and report.flag_source("--oversample") == "cli")
+    oversample_explicit = (
+        report.flag_source("--oversample") == "cli"
+        if report is not None
+        else (float(args.oversample) != 3.0)
+    )
     start_resolved, oversample = _resolve_start_and_oversample(
         args, deck=getattr(args, "sigma_deck", None),
         windows=(prune_left_init, prune_right_init), n_occ=int(n_val),

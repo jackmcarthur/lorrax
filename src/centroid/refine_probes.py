@@ -792,12 +792,10 @@ def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, ng_pad: int, 
     g_sp = PartitionSpec(None, None, axes)
     rep_sp = PartitionSpec()
 
-    def _make_w_q(xi_q, i_s):
-        # xi_q: (nbt, pb, ng_p) -> w_q: (nbt, pb, n1, n2, n3)
-        def one_b(xb):
-            wb = jnp.zeros((pb, mw), xb.dtype).at[:, i_s].add(xb)
-            return plan_w(wb.reshape(pb, w_sh[0], w_sh[1], w_sh[2]))
-        return lax.map(one_b, xi_q) if nbt > 1 else one_b(xi_q[0])[None]
+    def _make_w_batch(xb, i_s):
+        # xb: (pb, ng_p) -> w_b: (pb, n1, n2, n3)
+        wb = jnp.zeros((pb, mw), xb.dtype).at[:, i_s].add(xb)
+        return plan_w(wb.reshape(pb, w_sh[0], w_sh[1], w_sh[2]))
 
     def _make_ul(cl_loc, il_k):
         # cl_loc: (lb_loc, ns, ng) -> u_l: (lb_loc, ns, n1, n2, n3)
@@ -826,7 +824,7 @@ def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, ng_pad: int, 
         return out.reshape(nbt * pb, lb_tot, nr)[:n_p]
 
     fns = (
-        jax.jit(shard_map(_make_w_q, mesh=mesh, in_specs=(rep_sp, rep_sp), out_specs=rep_sp, check_vma=False)),
+        jax.jit(shard_map(_make_w_batch, mesh=mesh, in_specs=(rep_sp, rep_sp), out_specs=rep_sp, check_vma=False)),
         jax.jit(shard_map(_make_ul, mesh=mesh, in_specs=(sh_sp, rep_sp), out_specs=sh_sp, check_vma=False)),
         jax.jit(shard_map(_project_one_q, mesh=mesh, in_specs=(sh_sp, rep_sp, rep_sp, g_sp),
                           out_specs=rep_sp, check_vma=False)),
@@ -1170,7 +1168,8 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
     pb_by_tg = max(1, int((256 << 20) // max(1, lb_loc * n_s * ng_pad * 16)))
     pb_by_fft = max(1, int(min(2048 << 20, 0.12 * budget) // max(1, lb_loc * n_s * m_r * 16)))
     pb_by_c = max(1, int((256 << 20) // max(1, lb_tot * nr * 16)))
-    pb_cap = max(1, min(n_p, pb_by_tg, pb_by_fft, pb_by_c))
+    pb_by_xi = max(1, int((256 << 20) // max(1, ng_p * 16)))
+    pb_cap = max(1, min(n_p, pb_by_tg, pb_by_fft, pb_by_c, pb_by_xi))
     nbt = -(-n_p // pb_cap)
     pb = -(-n_p // nbt)
 
@@ -1184,14 +1183,36 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
     xi_b[:, :n_p] = xi
     xi_b = xi_b.reshape(nq, nbt, pb, ng_p)
 
+    def _stage_make_w_q(q_idx: int):
+        """Stage ``xi_b[q_idx]`` H2D in ``(pb, ng_p)`` batches ``<= 256 MiB`` (PJRT safe on ultra-large spheres)."""
+        parts = []
+        try:
+            for bt in range(nbt):
+                xb_d = device_put_process_local(np.ascontiguousarray(xi_b[q_idx, bt]), rep)
+                try:
+                    parts.append(make_w_fn(xb_d, i_s_d))
+                finally:
+                    xb_d.delete()
+            if len(parts) == 1:
+                w_out = parts[0][None]
+                parts[0].delete()
+                return w_out
+            w_out = jnp.stack(parts, axis=0)
+            for _p in parts:
+                _p.delete()
+            return w_out
+        except Exception:
+            for _p in parts:
+                if not _p.is_deleted():
+                    _p.delete()
+            raise
+
     # Hoist all w_q on GPU if total <= 0.18 * budget, else build per q
     hoist_w_all = (nq * nbt * pb * m_r * 16) <= int(0.18 * budget)
     w_q_list = []
     if hoist_w_all:
         for q in range(nq):
-            xi_qd = device_put_process_local(np.ascontiguousarray(xi_b[q]), rep)
-            w_q_list.append(make_w_fn(xi_qd, i_s_d))
-            xi_qd.delete()
+            w_q_list.append(_stage_make_w_q(q))
 
     # Precompute GPU TRS gather tables per conjugate k once (small int32/bool arrays)
     trs_g_maps: dict[int, tuple[np.ndarray, np.ndarray, bool]] = {}
@@ -1459,9 +1480,7 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
                         w_q = w_q_list[q]
                         c_blk = proj_q_fn(u_l, w_q, ir_qd, cr_all[kp])
                     else:
-                        xi_qd = device_put_process_local(np.ascontiguousarray(xi_b[q]), rep)
-                        w_q = make_w_fn(xi_qd, i_s_d)
-                        xi_qd.delete()
+                        w_q = _stage_make_w_q(q)
                         c_blk = proj_q_fn(u_l, w_q, ir_qd, cr_all[kp])
                         w_q.delete()
                     ir_qd.delete()
@@ -1495,9 +1514,7 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
                 if hoist_w_all:
                     w_q = w_q_list[q]
                 else:
-                    xi_qd = device_put_process_local(np.ascontiguousarray(xi_b[q]), rep)
-                    w_q = make_w_fn(xi_qd, i_s_d)
-                    xi_qd.delete()
+                    w_q = _stage_make_w_q(q)
                 for m0, m1 in active_blks:
                     m_real = m1 - m0
                     cl_d = _stage_cl_block(k_l, m0, m1)

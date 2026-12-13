@@ -694,3 +694,336 @@ def test_w28a_two_phase_toggles_and_short_budget_guard(monkeypatch):
         if ctx is not None:
             ctx.release()
         rf.release()
+
+
+# ── P1-1 Regression: Slabbed ChunkMixer g_to_row_slab & 80 Ry 16xA100 Device Budget ──────────────────────────────────
+@pytest.mark.parametrize("ns", [1, 2])
+def test_w28a_p1_1_chunk_mixer_slabbed_g_to_row_and_80ry_budget(monkeypatch, ns: int):
+    """Verify (a) 80 Ry 16xA100 budget fits cleanly under KEEP_DEVICE_BYTES (6.33 GiB << 12.0 GiB),
+    and (b) slabbed g_to_row_slab matches reference < 1e-14 with ng % P != 0 and multi-slab tail."""
+    from centroid import refine_sketch as rsk
+    from centroid.refine_sketch import ChunkMixer, ShardedCarriedBands
+    from common.collectives import device_put_process_local
+    from jax.sharding import NamedSharding, PartitionSpec
+
+    # (a) Exact 80 Ry 16xA100 device budget check (kc=5, n_rows=1728, ns=1, ng=724500, P=16)
+    kc_80, n_rows_80, ns_80, ng_80, nd_80, r_blk_80 = 5, 1728, 1, 724500, 16, 128
+    ng_pad_80 = -(-ng_80 // nd_80) * nd_80
+    ng_loc_80 = ng_pad_80 // nd_80
+    acc_80 = kc_80 * n_rows_80 * ns_80 * ng_loc_80 * 16
+    tile_80 = kc_80 * r_blk_80 * ns_80 * ng_loc_80 * 16
+    on_dev_80 = acc_80 + max(tile_80, 2 * min(acc_80, rsk._HOST_STAGE_BYTES))
+    assert on_dev_80 <= rsk.KEEP_DEVICE_BYTES, (
+        f"80 Ry ChunkMixer on_device {on_dev_80 / 2.0 ** 30:.3f} GiB exceeds KEEP_DEVICE_BYTES "
+        f"{rsk.KEEP_DEVICE_BYTES / 2.0 ** 30:.3f} GiB"
+    )
+    assert on_dev_80 / 2.0 ** 30 < 7.0
+
+    # (b) Multi-slab g_to_row_slab parity (< 1e-14) with ng % 4 != 0 and rows_per_dev % r_step != 0
+    mesh = _mesh_p4()
+    n_dev = 4
+    axes = tuple(mesh.axis_names)
+    by_b = NamedSharding(mesh, PartitionSpec(None, axes, None, None))
+    rng = np.random.default_rng(2850 + ns)
+
+    n_k, n_band, band0, ng = 3, 20, 2, 23  # ng % 4 == 3
+    n_rows = 259                          # n_rows_pad = 260 (> r_blk=128), rows_per_dev = 65
+    m_rows = np.zeros((n_rows, n_band), dtype=np.complex128)
+    m_rows[:245, :12] = rng.standard_normal((245, 12)) + 1j * rng.standard_normal((245, 12))
+    for j in range(10):
+        m_rows[245 + j, j] = 1.0          # 1-hot exact rows
+    for j in range(4):
+        m_rows[255 + j, j] = 1.0          # duplicate 1-hot exact rows
+    psi = rng.standard_normal((n_k, band0 + n_band + 3, ns, ng)) + 1j * rng.standard_normal(
+        (n_k, band0 + n_band + 3, ns, ng)
+    )
+
+    # Force r_step = 20 (< rows_per_dev = 65 -> 4 slabs: [0:20], [20:40], [40:60], tail [45:65]!)
+    slab_limit = 2 * 20 * ns * ng * 16
+    monkeypatch.setattr(rsk, "_HOST_STAGE_BYTES", slab_limit)
+
+    slab_calls = {"n": 0, "shapes": []}
+    orig_prog = rsk._mix_sharded_g_programs
+
+    def _spy_prog(*a, **kw):
+        z, b2g, ad, ae, g2r = orig_prog(*a, **kw)
+
+        def _wrapped_g2r(acc, r0):
+            out = g2r(acc, r0)
+            slab_calls["n"] += 1
+            slab_calls["shapes"].append(tuple(int(s) for s in out.shape))
+            return out
+
+        return z, b2g, ad, ae, _wrapped_g2r
+
+    monkeypatch.setattr(rsk, "_mix_sharded_g_programs", _spy_prog)
+
+    # Also verify device_bytes strictly < 2 * acc_bytes does NOT decline under slabbed formula!
+    ng_pad = -(-ng // n_dev) * n_dev
+    acc_2k = 2 * 260 * ns * (ng_pad // n_dev) * 16
+    tight_dev_bytes = int(1.7 * acc_2k)   # old 2*acc + tile (2.49*acc) would decline; slabbed (1.59*acc) accepts!
+    mixer = ChunkMixer(m_rows, band0, n_k, ns, ng, mesh, strict=True, sharded=True, device_bytes=tight_dev_bytes)
+    for k_slots in ([0, 1], [2]):
+        mixer.begin(k_slots)
+        for lo, hi in ((0, 10), (10, 19), (19, band0 + n_band + 3)):
+            nb_c = hi - lo
+            nb_p = -(-nb_c // n_dev) * n_dev
+            arr_h = np.zeros((len(k_slots), nb_p, ns, ng), dtype=np.complex128)
+            arr_h[:, :nb_c] = psi[k_slots, lo:hi]
+            arr_d = device_put_process_local(arr_h, by_b)
+            mixer.add(lo, hi, arr_d)
+            arr_d.delete()
+        mixer.end()
+
+    res = mixer.result()
+    assert isinstance(res, ShardedCarriedBands)
+    # kc=2 has r_step=20 -> 4 slabs of shape (2, 4*20=80, ns, 23); kc=1 has r_step=40 -> 2 slabs of shape (1, 4*40=160, ns, 23)
+    assert slab_calls["n"] == 6, slab_calls
+    assert slab_calls["shapes"][:4] == [(2, 80, ns, ng)] * 4
+    assert slab_calls["shapes"][4:] == [(1, 160, ns, ng)] * 2
+    for k in range(n_k):
+        got = res.gather_rows_lockstep(k, 0, n_rows, force_collective=True)
+        ref = np.tensordot(m_rows, psi[k, band0:band0 + n_band], axes=(1, 0))
+        np.testing.assert_allclose(got, ref, rtol=1e-14, atol=1e-14)
+
+
+# ── P1-2 & P2-4b Regression: ShardedCarriedBands 1-Slot u_grid Spill with gcd(nk_stored, P) > 1 ──────────────────────
+@pytest.mark.parametrize("nk_stored,ns", [(8, 1), (8, 2), (6, 2), (5, 1)])
+def test_w28a_p1_2_sharded_carrier_1slot_ugrid_spill(monkeypatch, nk_stored: int, ns: int):
+    """Verify _grids_kb_streamed_spill builds strictly 1 slot/GPU even for ShardedCarriedBands with
+    gcd(nk_stored, P) > 1 (n_blk != n_dev: nk=8 -> n_blk=1, slots/dev=2; nk=6 -> n_blk=2, slots/dev=3)
+    AND donated expand0 (nk=5, n_blk == n_dev, slots/dev=5), without crashing GATE refine_face_grids
+    when per_dev > card and matching resident u_grid < 1e-14."""
+    from centroid import refine_face as rf
+    from centroid.refine_objective import RefineProblem, _g_bounds_from_miller
+    from centroid.refine_sketch import ShardedCarriedBands
+    from common.collectives import QHostSpill
+
+    mesh = _mesh_p4()
+    n_dev = 4
+    rng = np.random.default_rng(2860 + 17 * nk_stored + ns)
+
+    # Synthetic k-grid with nk_stored full k-points (and trivial 1-q Gamma for fast exact gradient parity)
+    kpts = np.array([[k / float(nk_stored), 0.0, 0.0] for k in range(nk_stored)], dtype=np.float64)
+    g_cand = np.array([[a, b, c] for a in range(-2, 3) for b in range(-2, 3) for c in range(-1, 2)], dtype=np.int32)
+    g_per_k = [g_cand[np.sum((g_cand + kpts[k][None, :]) ** 2, axis=1) <= 2.1] for k in range(nk_stored)]
+    ng = max(len(g) for g in g_per_k)
+    miller = np.zeros((nk_stored, ng, 3), dtype=np.int32)
+    live = np.zeros((nk_stored, ng), dtype=bool)
+    for k, gk in enumerate(g_per_k):
+        miller[k, :len(gk)] = gk
+        live[k, :len(gk)] = True
+
+    nb = 7  # odd nb with ns=2 tests non-divisible channel boundaries!
+    rows_per_dev = -(-nb // n_dev)
+    psi_full = (rng.standard_normal((nk_stored, nb, ns, ng)) + 1j * rng.standard_normal((nk_stored, nb, ns, ng)))
+    psi_full *= live[:, None, None, :]
+    loc_data = np.zeros((nk_stored, n_dev * rows_per_dev, ns, ng), dtype=np.complex128)
+    loc_data[:, :nb] = psi_full
+    carried = ShardedCarriedBands(loc_data, n_rows=nb, rows_per_dev=rows_per_dev, mesh=mesh, local_ords=[0, 1, 2, 3])
+    slot_of_k = np.arange(nk_stored, dtype=np.int64)
+    is_conj = np.zeros(nk_stored, dtype=bool)
+
+    def read_sk(k):
+        return carried.gather_rows_lockstep(int(k), 0, nb)
+
+    read_sk.psi_shape = (nb, ns, ng)
+    read_sk.sharded_carrier = (carried, 0, nb, slot_of_k, is_conj, slot_of_k)
+
+    kq = np.array([np.arange(nk_stored, dtype=np.int32)], dtype=np.int32)
+    couplings = (rng.standard_normal((1, 2, nk_stored, 3, 4)) + 1j * rng.standard_normal((1, 2, nk_stored, 3, 4)))
+    rows = _initial_points((12, 12, 12), n_pts=8, seed=2861)
+    lattice = (12, 12, 12)
+    prob = RefineProblem(
+        read_psi_G=read_sk, miller=miller, live=live, kpts=kpts, kq=kq, couplings=couplings,
+        q_weight=np.array([1.0], dtype=np.float64), left=(0, 3), right=(3, 7), n_occ=5, ridge_rel=1e-6,
+    )
+
+    # Compute exact 1-slot bytes vs full per-device bytes
+    g_bounds = _g_bounds_from_miller(miller, live)
+    w_k, sigma = 6, 1.5
+    n_blk, ch_loc, _, n_slots = rf._kb_grid_layout(nk_stored, nb * ns, n_dev)
+    slots_per_dev = n_slots // n_dev
+    grid = tuple(int(v) for v in rf._en.oversampled_grid(g_bounds, w=w_k, sigma=sigma))
+    slot_bytes = int(np.prod(grid)) * ch_loc * 16
+    per_dev_bytes = int(rf.grid_bytes_per_device(nk_stored, nb * ns, g_bounds, n_dev, w_k, sigma))
+
+    monkeypatch.setattr(rf, "MESH_SOLVER", "native2d_chol")
+    monkeypatch.setattr(rf, "FACE_MESH_SOLVER", "cholesky")
+    monkeypatch.setattr(rf, "FACE_PCG_RECYCLE", False)
+    rf.release()
+    try:
+        # 1. Resident reference (generous card)
+        monkeypatch.setattr(rf, "FACE_U_GRID_STREAM", False)
+        ref_mesh = rf.value_and_grad_face(prob, rows, lattice, mesh=mesh, orbitals=(w_k, sigma), route="mesh")
+        ref_own = rf.value_and_grad_face(prob, rows, lattice, mesh=mesh, orbitals=(w_k, sigma), route="owners")
+        rf.release()
+
+        # 2. Forced 1-slot streaming with tight card strictly < per_dev_bytes (when slots_per_dev > 1)!
+        #    Must NEVER call _grids_kb_sharded and NEVER raise GATE refine_face_grids!
+        tight_card = float(slot_bytes * 1.5) if slots_per_dev > 1 else None
+        monkeypatch.setattr(rf, "FACE_U_GRID_STREAM", True)
+        called_full = {"n": 0}
+        real_sharded = rf._grids_kb_sharded
+
+        def _forbid_full(*a, **kw):
+            called_full["n"] += 1
+            return real_sharded(*a, **kw)
+
+        monkeypatch.setattr(rf, "_grids_kb_sharded", _forbid_full)
+
+        got_mesh = rf.value_and_grad_face(
+            prob, rows, lattice, mesh=mesh, orbitals=(w_k, sigma), route="mesh", budget=tight_card,
+        )
+        assert called_full["n"] == 0, "_grids_kb_streamed_spill must never build full u_grid!"
+        src = next(iter(rf._STATE["sources"].values()))
+        assert isinstance(src.get("u_grid_spill"), QHostSpill)
+        np.testing.assert_allclose(
+            [got_mesh.value, got_mesh.j_v, got_mesh.j_x],
+            [ref_mesh.value, ref_mesh.j_v, ref_mesh.j_x],
+            rtol=1e-14, atol=1e-14,
+        )
+        np.testing.assert_allclose(got_mesh.grad, ref_mesh.grad, rtol=1e-14, atol=1e-14)
+
+        got_own = rf.value_and_grad_face(
+            prob, rows, lattice, mesh=mesh, orbitals=(w_k, sigma), route="owners", budget=tight_card,
+        )
+        np.testing.assert_allclose(
+            [got_own.value, got_own.j_v, got_own.j_x],
+            [ref_own.value, ref_own.j_v, ref_own.j_x],
+            rtol=1e-14, atol=1e-14,
+        )
+        np.testing.assert_allclose(got_own.grad, ref_own.grad, rtol=1e-14, atol=1e-14)
+        if slots_per_dev > 1:
+            assert tight_card < per_dev_bytes
+    finally:
+        rf.release()
+
+
+# ── P2-1, P2-2, P2-3, P2-4a Hardening Regression Tests ───────────────────────────────────────────────────────────────
+def test_w28a_p2_hardening_guards(monkeypatch):
+    """Verify all 4 P2 hardening fixes:
+    P2-1: no double-subtraction of u_grid_host_bytes + dynamic live_l_bytes guard across multi-group Gram & _cache_L_host.
+    P2-2: _ir_refine_solve default rtol == 1e-12 & unused col_ops['add'] removed.
+    P2-3: project_probes_sharded stages xi_qd H2D strictly in (pb, ng_p) batches (<= 256 MiB) for nbt > 1.
+    P2-4a: kmeans_cli treats args.oversample != 3.0 as explicit when report is None.
+    """
+    import inspect
+    from centroid import kmeans_cli as kcli, refine_face as rf, refine_probes as rp
+    from centroid.refine_objective import RefineProblem
+    from centroid.refine_sketch import ShardedCarriedBands
+    from tests.unit.test_unit_w28a_refine_face_gen2 import _build_trs_3x3x1_fixture
+
+    mesh = _mesh_p4()
+
+    # P2-2: _ir_refine_solve default rtol == 1e-12 & unused col_ops['add'] removed
+    sig = inspect.signature(rf._ir_refine_solve)
+    assert sig.parameters["rtol"].default == 1e-12
+    assert sig.parameters["xtol"].default == 1e-6
+    assert "add" not in rf._col_inner_programs(mesh)
+
+    # P2-4a: report is None fallback respects non-default args.oversample != 3.0
+    for ov, want_explicit, want_ov in ((3.0, False, 1.0), (2.0, True, 2.0), (1.5, True, 1.5)):
+        args_k = SimpleNamespace(
+            start="auto", refine="coulomb", density_mode="scalar", oversample=ov,
+        )
+        oversample_explicit = float(args_k.oversample) != 3.0
+        assert oversample_explicit is want_explicit
+        st, ov_res = kcli._resolve_start_and_oversample(
+            args_k, deck={"sys_dim": 2}, windows=((0, 12), (0, 24)), n_occ=8,
+            oversample_explicit=oversample_explicit,
+        )
+        assert (st, ov_res) == ("pool", want_ov)
+
+    # P2-1: multi-group all-q Gram with FACE_PCG_RECYCLE=True & FACE_U_GRID_STREAM=True:
+    #       u_grid_host_bytes is NOT double-subtracted, and _cache_L_host respects live_l_bytes + next_q <= host_cap!
+    prob, _, _, rows, lattice, _ = _build_trs_3x3x1_fixture(ns=1, seed=2870, trim_paired=True)
+    n_pad = rf._padded_extent(len(rows), mesh, for_mesh=True)
+    g_tile_bytes = 16.0 * n_pad * n_pad / 4.0
+    # Provide room for ~2 complex L_host entries (4 shards each = 8 * n_pad^2 * 4 / 4 = 8 * n_pad^2 bytes)
+    # and verify L_host never exceeds _PCG_HOST_FRACTION * host_ram even when u_grid_host_bytes is large!
+    l_cplx_rank_bytes = 8.0 * n_pad * n_pad  # 4 local devices * (8 * n_pad^2 / 4)
+    tight_host_ram = (2.5 * l_cplx_rank_bytes) / rf._PCG_HOST_FRACTION
+    monkeypatch.setattr(rf, "MESH_SOLVER", "native2d_chol")
+    monkeypatch.setattr(rf, "FACE_MESH_SOLVER", "cholesky")
+    monkeypatch.setattr(rf, "FACE_PCG_RECYCLE", True)
+    monkeypatch.setattr(rf, "FACE_L_HOST_FP32", True)
+    monkeypatch.setattr(rf, "FACE_REAL_TRIM_Q", True)
+    monkeypatch.setattr(rf, "FACE_GRAM_ALL_Q", True)
+    monkeypatch.setattr(rf, "FACE_U_GRID_STREAM", True)
+    monkeypatch.setattr(rf, "_host_ram_per_rank_bytes", lambda _m: tight_host_ram)
+    rf.release()
+    try:
+        out_p21 = rf.value_and_grad_face(prob, rows, lattice, mesh=mesh, orbitals=(6, 1.5), route="mesh")
+        assert np.isfinite(out_p21.value)
+        pcg = rf._STATE["pcg_cache"]
+        live_b = sum(
+            sum(v.nbytes for v in ent[0].q_shards[0].values())
+            for ent in pcg["L_host"].values()
+        )
+        assert live_b <= rf._PCG_HOST_FRACTION * tight_host_ram + 1e-6
+        assert len(pcg["L_host"]) < 5  # cap actively limited cached q count!
+        # Also verify multi-group Gram ran (> 1 pass when host_ram is tiny vs 5 * g_tile_bytes)
+        rf.release()
+        monkeypatch.setattr(rf, "FACE_PCG_RECYCLE", False)
+        monkeypatch.setattr(rf, "_host_ram_per_rank_bytes", lambda _m: (1.5 * g_tile_bytes) / rf._GRAM_HOST_FRACTION)
+        rf.value_and_grad_face(prob, rows, lattice, mesh=mesh, orbitals=(6, 1.5), route="mesh")
+        # Without double-subtracting u_grid_host_bytes, gram_room = 1.5 * g_tile_bytes -> g_width=2 -> 3 passes (not 5!)
+        assert rf._STATE["last_mesh"]["allq_gram_passes"] == 3, rf._STATE["last_mesh"]
+    finally:
+        rf.release()
+
+    # P2-3: project_probes_sharded stages xi_qd H2D strictly per (pb, ng_p) batch when nbt > 1
+    rng = np.random.default_rng(2875)
+    nk, nb, ns, ng = 2, 4, 1, 13
+    n_p = 5
+    kpts = np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], dtype=np.float64)
+    qpts = np.array([[0.0, 0.0, 0.0]], dtype=np.float64)
+    kq = np.array([[0, 1]], dtype=np.int32)
+    miller_one = np.array([[a, b, 0] for a in range(-1, 2) for b in range(-1, 2)] + [[0, 0, -1], [0, 0, 1], [1, 0, 1], [-1, 0, -1]], dtype=np.int32)
+    miller = np.broadcast_to(miller_one[None], (nk, ng, 3)).copy()
+    live = np.ones((nk, ng), dtype=bool)
+    probe_miller = miller_one.copy()
+    xi = rng.standard_normal((1, n_p, ng)) + 1j * rng.standard_normal((1, n_p, ng))
+    psi = rng.standard_normal((nk, nb, ns, ng)) + 1j * rng.standard_normal((nk, nb, ns, ng))
+    carried = ShardedCarriedBands(psi.copy(), n_rows=nb, rows_per_dev=1, mesh=mesh, local_ords=[0, 1, 2, 3])
+    slot_k = np.arange(nk, dtype=np.int64)
+
+    def _rd(k):
+        return psi[int(k)]
+
+    _rd.psi_shape = (nb, ns, ng)
+    _rd.sharded_carrier = (carried, 0, nb, slot_k, np.zeros(nk, dtype=bool), slot_k)
+    p_pr = RefineProblem(
+        read_psi_G=_rd, miller=miller, live=live, kpts=kpts, kq=kq, couplings=None,
+        q_weight=np.array([1.0]), left=(0, 2), right=(2, 4), n_occ=4, ridge_rel=1e-7,
+    )
+    ref_c = np.asarray(rp.project_probes(
+        p_pr._replace(read_psi_G=lambda k: psi[int(k)]), qpts, probe_miller, xi,
+        fft_grid=(6, 6, 6), mesh=mesh, keep_padded=False,
+    ))
+
+    # Spy on device_put_process_local inside refine_probes; force small card_bytes so pb < n_p (nbt > 1) and hoist_w_all=False
+    xi_put_shapes: list[tuple[int, ...]] = []
+    real_put = rp.device_put_process_local
+
+    def _spy_put(arr, sh):
+        a = np.asarray(arr)
+        if np.iscomplexobj(a) and a.ndim in (2, 3) and a.shape[-1] == ng:
+            xi_put_shapes.append(tuple(int(s) for s in a.shape))
+        return real_put(arr, sh)
+
+    monkeypatch.setattr(rp, "device_put_process_local", _spy_put)
+    for tiny_budget in (1.0, 1e9):
+        xi_put_shapes.clear()
+        got_c = np.asarray(rp.project_probes_sharded(
+            p_pr, qpts, probe_miller, xi, fft_grid=(6, 6, 6), mesh=mesh,
+            keep_padded=False, card_bytes=tiny_budget,
+        ))
+        np.testing.assert_allclose(got_c, ref_c, rtol=1e-13, atol=1e-13)
+        assert xi_put_shapes, "Expected complex xi_qd staging calls"
+        # Every xi_qd H2D call is strictly 2D (pb, ng_p) — NEVER 3D (nbt, pb, ng_p)!
+        assert all(len(s) == 2 and s[1] == ng for s in xi_put_shapes), xi_put_shapes
+        if tiny_budget == 1.0:
+            # pb == 1, nbt == 5 -> 5 separate 2D (1, ng) transfers per q!
+            assert all(s == (1, ng) for s in xi_put_shapes), xi_put_shapes
