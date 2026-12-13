@@ -535,24 +535,45 @@ def _grid_slot_update_program(dev):
         import jax
         from jax import lax
 
-        def _upd(dst, src, si, ci):
+        def _refine_update_grid_slot(dst, src, si, ci):
             return lax.dynamic_update_slice(dst, src[None], (si, 0, 0, 0, ci))
 
-        _PROGRAMS[key] = jax.jit(_upd, donate_argnums=(0,))
+        _PROGRAMS[key] = jax.jit(_refine_update_grid_slot, donate_argnums=(0,))
     return _PROGRAMS[key]
 
 
-def _k_band_update_program(dev):
-    """In-place donated ``dynamic_update_slice`` for building ``(nk_dev, nb, n_s, n_g)`` without 2x HBM."""
-    key = ("k_band_upd", id(dev))
+def _k_band_update_mesh(mesh):
+    """Lockstep donated ``shard_map`` slice update into ``psi_d (nk_pad, nb, n_s, n_g)`` sharded ``P(axes)``."""
+    key = ("k_band_upd_mesh", mesh)
     if key not in _PROGRAMS:
         import jax
-        from jax import lax
+        import jax.numpy as jnp
+        from jax import lax, shard_map
+        from jax.sharding import PartitionSpec as P
 
-        def _upd(dst, src, ki, bi):
-            return lax.dynamic_update_slice(dst, src[None], (ki, bi, 0, 0))
+        axes = tuple(mesh.axis_names)
+        by_k = P(axes)
 
-        _PROGRAMS[key] = jax.jit(_upd, donate_argnums=(0,))
+        def _refine_update_k_band_mesh(dst_loc, ch_loc, pos_i, b0_i):
+            nk_loc = dst_loc.shape[0]
+            rank = jnp.int32(0)
+            for ax in axes:
+                rank = rank * jnp.int32(int(mesh.shape[ax])) + lax.axis_index(ax)
+            k0 = rank * nk_loc
+            is_owner = (pos_i >= k0) & (pos_i < k0 + nk_loc)
+            z0 = jnp.int32(0)
+            ki = jnp.where(is_owner, pos_i - k0, z0)
+            cur = lax.dynamic_slice(dst_loc, (ki, b0_i, z0, z0), (1, ch_loc.shape[1], ch_loc.shape[2], ch_loc.shape[3]))
+            upd = jnp.where(is_owner, ch_loc, cur)
+            return lax.dynamic_update_slice(dst_loc, upd, (ki, b0_i, z0, z0))
+
+        _PROGRAMS[key] = jax.jit(
+            shard_map(
+                _refine_update_k_band_mesh, mesh=mesh,
+                in_specs=(by_k, by_k, P(), P()), out_specs=by_k, check_vma=False,
+            ),
+            donate_argnums=(0,),
+        )
     return _PROGRAMS[key]
 
 
@@ -769,52 +790,64 @@ class ShardedCarriedBands:
         n_dev = int(mesh.devices.size)
         nk_pad = -(-nk // n_dev) * n_dev
         by_k = NamedSharding(mesh, P(tuple(mesh.axis_names)))
+        rep = NamedSharding(mesh, P())
         shape_psi = (nk_pad, nb, self.n_s, self.n_g)
 
-        # Map each local device -> its owned [k0, k1) range and pre-allocate 1x HBM target buffers
+        # Allocate 1x HBM target buffer sharded P(axes) in lockstep across all ranks
+        z_key = ("zeros_psi_k", mesh, shape_psi)
+        if z_key not in _PROGRAMS:
+            def _refine_alloc_psi_k():
+                return jnp.zeros(shape_psi, dtype=jnp.complex128)
+            _PROGRAMS[z_key] = jax.jit(_refine_alloc_psi_k, out_shardings=by_k)
+        psi_d = _PROGRAMS[z_key]()
+
+        # Map each local device -> its owned [k0, k1) range
         dev_ranges = []
-        dev_bufs: dict = {}
-        pos_to_dev: dict[int, list] = {}
         for dev, idx in by_k.addressable_devices_indices_map(shape_psi).items():
             k0 = 0 if idx[0].start is None else int(idx[0].start)
             k1 = nk_pad if idx[0].stop is None else int(idx[0].stop)
             dev_ranges.append((dev, k0, k1))
-            with jax.default_device(dev):
-                dev_bufs[dev] = jnp.zeros((k1 - k0, nb, self.n_s, self.n_g), dtype=jnp.complex128)
-            for pos in range(k0, k1):
-                if pos < nk:
-                    pos_to_dev.setdefault(pos, []).append((dev, pos - k0))
 
+        upd_fn = _k_band_update_mesh(mesh)
         b_step = max(1, min(nb, int((256 << 20) // max(1, self.n_s * self.n_g * 16))))
 
-        # Strict lockstep loop over ALL k and ALL band chunks across every process (donated 1x HBM updates)!
+        # Strict lockstep loop over ALL k and ALL band chunks across every process (1x HBM, compile-agreed)!
         for pos in range(nk):
             sl = int(k_slots[pos])
             is_c = bool(k_is_conj[pos])
             k_src = int(k_src_full[pos])
             k_dst = int(k_dst_full[pos])
-            owners = pos_to_dev.get(pos, ())
             for b0 in range(r0, r1, b_step):
                 b1 = min(r1, b0 + b_step)
+                m = b1 - b0
                 chunk = self.gather_rows_lockstep(sl, b0, b1, force_collective=force_collective)
-                if owners:
-                    if is_c and miller is not None and live is not None:
-                        chunk = apply_trs_G(chunk, miller[k_src], live[k_src], kpts[k_src],
-                                            miller[k_dst], live[k_dst], kpts[k_dst])
-                    chunk_c = np.ascontiguousarray(chunk, dtype=np.complex128)
-                    for dev, loc_k in owners:
-                        upd = _k_band_update_program(dev)
-                        with jax.default_device(dev):
-                            ch_d = device_put_process_local(chunk_c, SingleDeviceSharding(dev))
-                            dev_bufs[dev] = upd(dev_bufs[dev], ch_d, loc_k, b0 - r0)
-                            ch_d.delete()
-                    del chunk_c
-                del chunk
+                has_local_owner = any(k0 <= pos < k1 for _, k0, k1 in dev_ranges)
+                if has_local_owner and is_c and miller is not None and live is not None:
+                    chunk = apply_trs_G(chunk, miller[k_src], live[k_src], kpts[k_src],
+                                        miller[k_dst], live[k_dst], kpts[k_dst])
+                chunk_c = np.ascontiguousarray(chunk, dtype=np.complex128)[None] if has_local_owner else None
+                zeros_c = None
+                ch_shards = []
+                for dev, k0, k1 in dev_ranges:
+                    sd = SingleDeviceSharding(dev)
+                    if k0 <= pos < k1:
+                        ch_shards.append(device_put_process_local(chunk_c, sd))
+                    else:
+                        if zeros_c is None:
+                            zeros_c = np.zeros((1, m, self.n_s, self.n_g), dtype=np.complex128)
+                        ch_shards.append(device_put_process_local(zeros_c, sd))
+                del chunk, chunk_c, zeros_c
+                ch_arr = jax.make_array_from_single_device_arrays(
+                    (n_dev, m, self.n_s, self.n_g), by_k, ch_shards)
+                del ch_shards
+                psi_d = upd_fn(
+                    psi_d, ch_arr,
+                    device_put_process_local(np.int32(pos), rep),
+                    device_put_process_local(np.int32(b0 - r0), rep),
+                )
+                ch_arr.delete()
 
-        shards = [dev_bufs.pop(dev) for dev, _, _ in dev_ranges]
-        out = jax.make_array_from_single_device_arrays(shape_psi, by_k, shards)
-        del shards
-        return out
+        return psi_d
 
     def to_replicated_device(self, k_slots, k_is_conj, k_src_full, k_dst_full, miller, live, kpts,
                              r0: int, r1: int, mesh, *, force_collective: bool = False):
@@ -934,50 +967,43 @@ class ShardedCarriedBands:
         n_ch = nb * self.n_s
         beta = _en.default_beta(int(w), float(sigma))
         by_slot = NamedSharding(mesh, P(tuple(mesh.axis_names)))
-        shape_u = (int(n_slots),) + tuple(int(v) for v in grid) + (int(ch_loc),)
-        per_ch = int(np.prod(grid)) * 16
-        ch_step = ch_loc if ch_loc * per_ch <= grid_build_bytes else max(1, int(grid_build_bytes // max(1, per_ch)))
-
-        dev_slot_ranges = []
-        dev_bufs: dict = {}
-        slots_for_k: dict[int, list] = {}
         grid_t = tuple(int(v) for v in grid)
+        shape_u = (int(n_slots),) + grid_t + (int(ch_loc),)
+        per_ch = int(np.prod(grid_t)) * 16
+        raw_ch_step = int(ch_loc) if int(ch_loc) * per_ch <= grid_build_bytes else max(
+            1, int(grid_build_bytes // max(1, per_ch)))
+        # Align ch_step to a divisor of ch_loc so every rank executes ONE uniform prepare_sparse + upd shape!
+        ch_step = raw_ch_step
+        if ch_step < int(ch_loc):
+            cdiv = max(d for d in range(1, ch_step + 1) if int(ch_loc) % d == 0)
+            if cdiv >= max(1, ch_step // 2):
+                ch_step = cdiv
+
+        # Phase A: lockstep host staging of each local device's own (slots_per_dev, ch_loc, n_g) coefficients.
+        # ZERO device compiles inside Phase A -> zero cross-rank compile-agreement deadlocks!
+        dev_slot_ranges = []
+        local_raw: dict = {}
+        local_gk: dict = {}
+        slots_for_k: dict[int, list] = {}
         for dev, idx in by_slot.addressable_devices_indices_map(shape_u).items():
             s0 = 0 if idx[0].start is None else int(idx[0].start)
             s1 = int(n_slots) if idx[0].stop is None else int(idx[0].stop)
             dev_slot_ranges.append((dev, s0, s1))
-            with jax.default_device(dev):
-                dev_bufs[dev] = jnp.zeros((s1 - s0,) + grid_t + (int(ch_loc),), dtype=jnp.complex128)
+            local_raw[dev] = np.zeros((s1 - s0, int(ch_loc), self.n_g), dtype=np.complex128)
+            local_gk[dev] = [None] * (s1 - s0)
             for slot in range(s0, s1):
                 k_pos, blk = divmod(slot, int(n_blk))
+                k_dst = int(k_dst_full[k_pos])
+                local_gk[dev][slot - s0] = np.where(live[k_dst][:, None], miller[k_dst], 0).astype(np.int32)
                 slots_for_k.setdefault(k_pos, []).append((dev, slot, slot - s0, blk))
 
-        b_cap = max(1, min(nb, int(int(chunk_bytes) // max(1, self.n_s * self.n_g * 16))))
-        # Align b_step to ch_loc // n_s (largest divisor <= b_cap, or exact multiple when b_cap >= blk_bands)
-        # so every overlap [ov0, ov1) has one constant width -> 1 single XLA compile & cuFFT plan!
-        b_step = b_cap
-        if int(ch_loc) % self.n_s == 0:
-            blk_bands = max(1, int(ch_loc) // self.n_s)
-            if b_cap >= blk_bands:
-                b_step = min(nb, (b_cap // blk_bands) * blk_bands)
-            else:
-                div = max(d for d in range(1, b_cap + 1) if blk_bands % d == 0)
-                if div >= max(1, b_cap // 3):
-                    b_step = div
-        span_ch = min(int(ch_loc), b_step * self.n_s)
-        if ch_step < span_ch:
-            cdiv = max(d for d in range(1, ch_step + 1) if span_ch % d == 0)
-            if cdiv >= max(1, ch_step // 2):
-                ch_step = cdiv
-
-        # Lockstep loop over ALL k_pos and ALL band chunks across every process — in-place donated slice updates!
+        b_step = max(1, min(nb, int(int(chunk_bytes) // max(1, self.n_s * self.n_g * 16))))
         for k_pos in range(nk_stored):
             sl = int(k_slots[k_pos])
             is_c = bool(k_is_conj[k_pos])
             k_src = int(k_src_full[k_pos])
             k_dst = int(k_dst_full[k_pos])
             local_slots = slots_for_k.get(k_pos, ())
-            g_k = np.where(live[k_dst][:, None], miller[k_dst], 0).astype(np.int32) if local_slots else None
             lv_k = live[k_dst] if local_slots else None
             for b0 in range(r0, r1, b_step):
                 b1 = min(r1, b0 + b_step)
@@ -989,23 +1015,35 @@ class ShardedCarriedBands:
                     ch_g0 = (b0 - r0) * self.n_s
                     ch_g1 = (b1 - r0) * self.n_s
                     flat_c = np.where(lv_k[None, :], chunk.reshape(ch_g1 - ch_g0, self.n_g), 0.0)
-                    for dev, slot, loc_s, blk in local_slots:
+                    for dev, _, loc_s, blk in local_slots:
                         c0 = blk * int(ch_loc)
                         c1 = min(n_ch, c0 + int(ch_loc))
                         ov0, ov1 = max(c0, ch_g0), min(c1, ch_g1)
                         if ov0 < ov1:
-                            upd = _grid_slot_update_program(dev)
-                            with jax.default_device(dev):
-                                for cs0 in range(ov0, ov1, ch_step):
-                                    cs1 = min(ov1, cs0 + ch_step)
-                                    part = _en.prepare_sparse(
-                                        np.ascontiguousarray(flat_c[cs0 - ch_g0:cs1 - ch_g0]),
-                                        g_k, g_bounds, w=int(w), sigma=float(sigma), beta=beta)
-                                    dev_bufs[dev] = upd(dev_bufs[dev], part, loc_s, cs0 - c0)
-                                    part.delete()
+                            local_raw[dev][loc_s, ov0 - c0:ov1 - c0] = flat_c[ov0 - ch_g0:ov1 - ch_g0]
                 del chunk
 
-        shards = [dev_bufs.pop(dev) for dev, _, _ in dev_slot_ranges]
+        # Phase B: 100% uniform parallel lockstep across ALL P devices — every rank compiles identical shapes
+        # in identical order and runs all P cuFFT grid builds simultaneously!
+        shards = []
+        for dev, s0, s1 in dev_slot_ranges:
+            raw_d = local_raw.pop(dev)
+            gks_d = local_gk.pop(dev)
+            upd = _grid_slot_update_program(dev)
+            with jax.default_device(dev):
+                piece = jnp.zeros((s1 - s0,) + grid_t + (int(ch_loc),), dtype=jnp.complex128)
+                for loc_s in range(s1 - s0):
+                    g_k = gks_d[loc_s]
+                    for cs0 in range(0, int(ch_loc), ch_step):
+                        cs1 = min(int(ch_loc), cs0 + ch_step)
+                        part = _en.prepare_sparse(
+                            np.ascontiguousarray(raw_d[loc_s, cs0:cs1]),
+                            g_k, g_bounds, w=int(w), sigma=float(sigma), beta=beta)
+                        piece = upd(piece, part, loc_s, cs0)
+                        part.delete()
+                shards.append(piece)
+            del raw_d, gks_d
+
         out = jax.make_array_from_single_device_arrays(shape_u, by_slot, shards)
         del shards
         return out

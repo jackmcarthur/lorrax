@@ -780,20 +780,60 @@ def _sharded_probe_kernels(mesh, grid, supports, ns: int, ng: int, lb_loc: int, 
     return fns
 
 
-def _update_c_q_shard(dev):
-    """In-place donated ``dynamic_update_slice`` filling ``(nq_loc, n_p, nk, nl, nr)`` without 2x HBM."""
-    key = ("upd_c_q", id(dev))
+def _update_c_q_mesh(mesh, m_real: int):
+    """Lockstep donated ``shard_map`` slice update into ``c_pad (nq_pad, n_p, n_k, nl, nr)`` sharded ``P(axes, ...)``.
+
+    Every rank enters this jit in lockstep with identical shapes (zero cross-rank compile-agreement
+    deadlock and zero D2H/H2D bounce of ``c_blk``); only the owning rank writes ``c_blk[:, :m_real, :]``.
+    """
+    key = ("upd_c_q_mesh", mesh, int(m_real))
     hit = _SHARDED_PROBE_CACHE.get(key)
     if hit is not None:
         return hit
+    axes = tuple(mesh.axis_names)
+    by_q = PartitionSpec(axes)
+    rep_sp = PartitionSpec()
+    m_i = int(m_real)
 
-    def _upd(dst, blk, qi, ki, mi):
-        # blk: (n_p, m_blk, nr) -> dst[qi, :, ki, mi:mi+m_blk, :]
-        return lax.dynamic_update_slice(dst, blk[None, :, None, :, :], (qi, 0, ki, mi, 0))
+    def _refine_update_c_q_mesh(c_loc, c_blk, q_idx, k_idx, m0_idx):
+        nq_loc = c_loc.shape[0]
+        rank = jnp.int32(0)
+        for ax in axes:
+            rank = rank * jnp.int32(int(mesh.shape[ax])) + lax.axis_index(ax)
+        q0 = rank * nq_loc
+        is_owner = (q_idx >= q0) & (q_idx < q0 + nq_loc)
+        z0 = jnp.int32(0)
+        qi = jnp.where(is_owner, q_idx - q0, z0)
+        blk = c_blk[:, :m_i, :][None, :, None, :, :]
+        cur = lax.dynamic_slice(c_loc, (qi, z0, k_idx, m0_idx, z0), (1, blk.shape[1], 1, m_i, blk.shape[4]))
+        upd = jnp.where(is_owner, blk, cur)
+        return lax.dynamic_update_slice(c_loc, upd, (qi, z0, k_idx, m0_idx, z0))
 
-    fn = jax.jit(_upd, donate_argnums=(0,))
+    fn = jax.jit(
+        shard_map(
+            _refine_update_c_q_mesh, mesh=mesh,
+            in_specs=(by_q, rep_sp, rep_sp, rep_sp, rep_sp),
+            out_specs=by_q, check_vma=False,
+        ),
+        donate_argnums=(0,),
+    )
     _SHARDED_PROBE_CACHE[key] = fn
     return fn
+
+
+def _zeros_c_pad_mesh(mesh, shape_c: tuple[int, int, int, int, int]):
+    """Lockstep allocation of zero-initialized ``c_pad`` sharded ``P(axes, ...)``."""
+    key = ("zeros_c_pad_mesh", mesh, shape_c)
+    hit = _SHARDED_PROBE_CACHE.get(key)
+    if hit is None:
+        sh_by_ax = NamedSharding(mesh, PartitionSpec(tuple(mesh.axis_names)))
+
+        def _refine_alloc_c_pad():
+            return jnp.zeros(shape_c, dtype=jnp.complex128)
+
+        hit = jax.jit(_refine_alloc_c_pad, out_shardings=sh_by_ax)
+        _SHARDED_PROBE_CACHE[key] = hit
+    return hit()
 
 
 def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, keep_padded: bool = False,
@@ -921,19 +961,9 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
     hoist_cr_all = (n_k * nr_loc * n_s * n_g_sph * 16) <= int(0.20 * budget)
     cr_all = [_stage_crc_kp(kp) for kp in range(n_k)] if hoist_cr_all else None
 
-    # Pre-allocate output shards directly in by_q sharding (nq_pad, n_p, n_k, nl, nr) on owning devices!
+    # Pre-allocate output directly in by_q sharding (nq_pad, n_p, n_k, nl, nr) in lockstep across all ranks!
     shape_c = (nq_pad, n_p, n_k, nl, nr)
-    dev_q_ranges = []
-    q_owners: dict[int, list] = {}
-    c_dev_shards: dict = {}
-    for dev, idx in sh_by_ax.addressable_devices_indices_map(shape_c).items():
-        q0 = 0 if idx[0].start is None else int(idx[0].start)
-        q1 = nq_pad if idx[0].stop is None else int(idx[0].stop)
-        dev_q_ranges.append((dev, q0, q1))
-        with jax.default_device(dev):
-            c_dev_shards[dev] = jnp.zeros((q1 - q0, n_p, n_k, nl, nr), dtype=jnp.complex128)
-        for q in range(q0, min(q1, nq)):
-            q_owners.setdefault(q, []).append((dev, q - q0))
+    c_pad = _zeros_c_pad_mesh(mesh, shape_c)
 
     def _stage_cl_block(k_l: int, m0: int, m1: int):
         sl_kl = int(slot_of_k[k_l])
@@ -979,16 +1009,13 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
                         c_blk = proj_q_fn(u_l, w_q, ir_qd, cr_all[kp])
                         w_q.delete()
                     ir_qd.delete()
-                    owners = q_owners.get(q, ())
-                    if owners:
-                        c_blk_h = np.ascontiguousarray(np.asarray(c_blk.addressable_data(0))[:, :m_real, :])
-                        for dev, qi_loc in owners:
-                            upd = _update_c_q_shard(dev)
-                            with jax.default_device(dev):
-                                blk_d = device_put_process_local(c_blk_h, SingleDeviceSharding(dev))
-                                c_dev_shards[dev] = upd(c_dev_shards[dev], blk_d, qi_loc, k_l, m0)
-                                blk_d.delete()
-                        del c_blk_h
+                    upd_fn = _update_c_q_mesh(mesh, m_real)
+                    c_pad = upd_fn(
+                        c_pad, c_blk,
+                        device_put_process_local(np.int32(q), rep),
+                        device_put_process_local(np.int32(k_l), rep),
+                        device_put_process_local(np.int32(m0), rep),
+                    )
                     c_blk.delete()
                 u_l.delete()
             il_kd.delete()
@@ -1016,16 +1043,13 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
                     cl_d.delete()
                     c_blk = proj_q_fn(u_l, w_q, ir_qd, crc_kp)
                     u_l.delete()
-                    owners = q_owners.get(q, ())
-                    if owners:
-                        c_blk_h = np.ascontiguousarray(np.asarray(c_blk.addressable_data(0))[:, :m_real, :])
-                        for dev, qi_loc in owners:
-                            upd = _update_c_q_shard(dev)
-                            with jax.default_device(dev):
-                                blk_d = device_put_process_local(c_blk_h, SingleDeviceSharding(dev))
-                                c_dev_shards[dev] = upd(c_dev_shards[dev], blk_d, qi_loc, k_l, m0)
-                                blk_d.delete()
-                        del c_blk_h
+                    upd_fn = _update_c_q_mesh(mesh, m_real)
+                    c_pad = upd_fn(
+                        c_pad, c_blk,
+                        device_put_process_local(np.int32(q), rep),
+                        device_put_process_local(np.int32(k_l), rep),
+                        device_put_process_local(np.int32(m0), rep),
+                    )
                     c_blk.delete()
                 if not hoist_w_all:
                     w_q.delete()
@@ -1037,8 +1061,6 @@ def project_probes_sharded(problem, qpts, probe_miller, xi, *, fft_grid, mesh, k
         _w.delete()
     i_s_d.delete()
 
-    c_pad = jax.make_array_from_single_device_arrays(
-        shape_c, sh_by_ax, [c_dev_shards.pop(dev) for dev, _, _ in dev_q_ranges])
     if nq_pad == nq or keep_padded:
         return c_pad
     if n_dev > 1 and n_k % n_dev == 0:

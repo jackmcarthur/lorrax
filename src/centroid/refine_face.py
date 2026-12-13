@@ -550,9 +550,9 @@ def _grid_slot_update_dev(dev):
     """In-place donated ``dynamic_update_slice`` for building ``(n_slots_dev, N1, N2, N3, ch_loc)`` (1x HBM)."""
     key = ("grid_slot_upd_dev", id(dev))
     if key not in _PROGRAMS:
-        def _upd(dst, src, si, ci):
+        def _refine_update_grid_slot(dst, src, si, ci):
             return lax.dynamic_update_slice(dst, src[None], (si, 0, 0, 0, ci))
-        _PROGRAMS[key] = jax.jit(_upd, donate_argnums=(0,))
+        _PROGRAMS[key] = jax.jit(_refine_update_grid_slot, donate_argnums=(0,))
     return _PROGRAMS[key]
 
 
@@ -560,9 +560,9 @@ def _l_shard_update_dev(dev):
     """In-place donated ``dynamic_update_slice`` for staging ``L_q`` shards H2D (1x HBM, constant compile)."""
     key = ("l_shard_upd_dev", id(dev))
     if key not in _PROGRAMS:
-        def _upd(dst, src, r0):
+        def _refine_update_l_shard(dst, src, r0):
             return lax.dynamic_update_slice(dst, src, (0, r0, 0))
-        _PROGRAMS[key] = jax.jit(_upd, donate_argnums=(0,))
+        _PROGRAMS[key] = jax.jit(_refine_update_l_shard, donate_argnums=(0,))
     return _PROGRAMS[key]
 
 
@@ -570,9 +570,9 @@ def _band_slice_update_dev(dev):
     """In-place donated ``dynamic_update_slice`` for staging ``(nb, n_s, n_g)`` H2D (1x HBM)."""
     key = ("band_slice_upd_dev", id(dev))
     if key not in _PROGRAMS:
-        def _upd(dst, src, b0):
+        def _refine_update_band_slice(dst, src, b0):
             return lax.dynamic_update_slice(dst, src, (b0, 0, 0))
-        _PROGRAMS[key] = jax.jit(_upd, donate_argnums=(0,))
+        _PROGRAMS[key] = jax.jit(_refine_update_band_slice, donate_argnums=(0,))
     return _PROGRAMS[key]
 
 
@@ -617,7 +617,12 @@ def _grids_kb_sharded(read_psi_G, miller, live, kpts, shape, k_indices, g_bounds
     n_g = int(miller.shape[1])
     shape_u = (n_slots,) + grid + (ch_loc,)
     per_ch = int(np.prod(grid)) * 16
-    ch_step = ch_loc if ch_loc * per_ch <= _GRID_BUILD_BYTES else max(1, int(_GRID_BUILD_BYTES // per_ch))
+    raw_ch_step = ch_loc if ch_loc * per_ch <= _GRID_BUILD_BYTES else max(1, int(_GRID_BUILD_BYTES // per_ch))
+    ch_step = raw_ch_step
+    if ch_step < ch_loc:
+        cdiv = max(d for d in range(1, ch_step + 1) if ch_loc % d == 0)
+        if cdiv >= max(1, ch_step // 2):
+            ch_step = cdiv
     read_ch_slice = getattr(read_psi_G, "read_channel_slice", None)
 
     shards = []
@@ -634,21 +639,21 @@ def _grids_kb_sharded(read_psi_G, miller, live, kpts, shape, k_indices, g_bounds
                 k_real = int(k_indices[k_pos])
                 c0 = blk * ch_loc
                 c1 = min(n_ch, c0 + ch_loc)
-                if c0 >= n_ch:
-                    continue
                 g_k = np.where(live[k_real][:, None], miller[k_real], 0).astype(np.int32)
-                if read_ch_slice is not None:
-                    raw = np.asarray(read_ch_slice(k_real, c0, c1), dtype=np.complex128)
-                    raw = np.where(live[k_real][None, :], raw, 0.0)
-                else:
-                    if k_real not in k_cache:
-                        k_cache.clear()
-                        arr = np.asarray(read_psi_G(k_real), dtype=np.complex128)
-                        k_cache[k_real] = np.where(live[k_real][None, None, :], arr, 0.0).reshape(n_ch, n_g)
-                    raw = k_cache[k_real][c0:c1]
-                n_got = c1 - c0
-                for cs0 in range(0, n_got, ch_step):
-                    cs1 = min(n_got, cs0 + ch_step)
+                raw = np.zeros((ch_loc, n_g), dtype=np.complex128)
+                if c0 < c1:
+                    if read_ch_slice is not None:
+                        got = np.asarray(read_ch_slice(k_real, c0, c1), dtype=np.complex128)
+                        raw[:c1 - c0] = np.where(live[k_real][None, :], got, 0.0)
+                    else:
+                        if k_real not in k_cache:
+                            k_cache.clear()
+                            arr = np.asarray(read_psi_G(k_real), dtype=np.complex128)
+                            k_cache[k_real] = np.where(live[k_real][None, None, :], arr, 0.0).reshape(n_ch, n_g)
+                        raw[:c1 - c0] = k_cache[k_real][c0:c1]
+                # Uniform ch_loc loop across all ranks (zero-padded tail -> identical compile shapes on every rank!)
+                for cs0 in range(0, ch_loc, ch_step):
+                    cs1 = min(ch_loc, cs0 + ch_step)
                     part = _en.prepare_sparse(np.ascontiguousarray(raw[cs0:cs1]), g_k, g_bounds,
                                               w=w, sigma=sigma, beta=beta)
                     piece = upd(piece, part, slot - s0, cs0)
